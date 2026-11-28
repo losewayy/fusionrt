@@ -397,6 +397,29 @@ void run_gemv() {
 }
 #endif
 
+bool has_kblock_vec4(int dtype) {
+    return dtype == DTYPE_Q4_K || dtype == DTYPE_Q6_K;
+}
+
+// Four adjacent columns share one scale and occupy one packed word per plane.
+vec4 dequantize_kblock_vec4(int dtype, uint b, uint i) {
+    const uvec4 shifts = uvec4(0u, 8u, 16u, 24u);
+    uint group = i / 32u;
+    if (dtype == DTYPE_Q4_K) {
+        uvec2 sm = unpack_k_scale_min(b + 4u, group);
+        vec2 dm = unpackHalf2x16(read_u32(b));
+        uint bits = read_u32(b + 16u + group / 2u * 32u + i % 32u) >> (group % 2u * 4u);
+        vec4 q = vec4((uvec4(bits) >> shifts) & 15u);
+        return fma(vec4(dm.x * float(sm.x)), q, vec4(-dm.y * float(sm.y)));
+    }
+    uint half_block = i / 128u;
+    uint low = read_u32(b + half_block * 64u + i % 64u) >> (group / 2u % 2u * 4u);
+    uint high = read_u32(b + 128u + half_block * 32u + i % 32u) >> (group % 4u * 2u);
+    uint bits = (low & 0x0f0f0f0fu) | ((high & 0x03030303u) << 4u);
+    vec4 q = vec4((uvec4(bits) >> shifts) & 63u) - 32.0;
+    return (read_f16(b + 208u) * float(read_i8(b + 192u + i / 16u))) * q;
+}
+
 #if defined(FUSIONRT_BLOCK_GEMV)
 // A lane owns i, i + 64, i + 128, and i + 192, in the original FMA order.
 // Decode all of those values together so the block header stays in registers.
@@ -631,6 +654,7 @@ const uint GEMV_TOKENS = (GEMV_CONFIG & 7u) + 1u;
 shared vec4 tile_sums[GEMV_TOKENS][gl_WorkGroupSize.x];
 
 vec4 dequantize_adjacent4(int dtype, uint b, uint i) {
+    if (has_kblock_vec4(dtype)) return dequantize_kblock_vec4(dtype, b, i);
     float scale = read_f16(b);
     if (dtype == DTYPE_Q4_0) {
         uint bits = read_u32(b + 2u + i % 16u) >> (i / 16u * 4u);
@@ -646,7 +670,7 @@ vec4 dequantize_adjacent4(int dtype, uint b, uint i) {
 const uint PTQ_VERIFY_LANES = 16u;
 shared float ptq_sums[GEMV_TOKENS][gl_WorkGroupSize.x];
 
-void run_ptq_verify() {
+void run_ptq_gemv() {
     uint local = gl_LocalInvocationIndex;
     uint row = gl_WorkGroupID.x * GEMV_ROWS + local / PTQ_VERIFY_LANES;
     uint lane = local % PTQ_VERIFY_LANES;
@@ -697,8 +721,8 @@ void run_quant_gemv() {
         return;
     }
 #if !defined(FUSIONRT_MAINLINE_ONLY)
-    if (GEMV_DTYPE == DTYPE_PTQ1_0 && GEMV_TOKENS > 1u) {
-        run_ptq_verify();
+    if (GEMV_DTYPE == DTYPE_PTQ1_0) {
+        run_ptq_gemv();
         return;
     }
     load_codec_grid(GEMV_DTYPE);
@@ -709,7 +733,9 @@ void run_quant_gemv() {
     uint first = gl_WorkGroupID.x * GEMV_ROWS;
     uint count = min(GEMV_ROWS, uint(pc.N) - first);
     uint K = uint(pc.K);
-    bool adjacent = GEMV_DTYPE == DTYPE_Q4_0 || GEMV_DTYPE == DTYPE_Q8_0;
+    // Q6_K's two packed planes add register pressure alongside verification accumulators.
+    bool adjacent = GEMV_DTYPE == DTYPE_Q4_0 || GEMV_DTYPE == DTYPE_Q8_0 || GEMV_DTYPE == DTYPE_Q4_K ||
+                    (GEMV_DTYPE == DTYPE_Q6_K && GEMV_TOKENS <= 2u);
     vec4 sums[GEMV_TOKENS];
     [[unroll]] for (uint m = 0u; m < GEMV_TOKENS; ++m) sums[m] = vec4(0.0);
 

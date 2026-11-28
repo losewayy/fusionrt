@@ -15,26 +15,7 @@ namespace fusionrt {
 
 namespace {
 
-void apply_calibrated_gemv(const DeviceProfile& profile, std::span<VkBatchDispatch> ops) {
-    if (!profile.preferred_vk_gemv_rows) return;
-    constexpr int supported_rows[] = {1, 4};
-    const auto tuning = select_vulkan_gemv(profile, supported_rows, false);
-    if (tuning.rows != 1) return;
-    for (auto& op : ops) {
-        if (op.shader_name != "matmul/gemv_quant_k.spv" && op.shader_name != "matmul/gemv_weight_codec.spv") continue;
-        vk_ops::PushQuantMatmul shape{};
-        std::memcpy(&shape, op.push_data, sizeof(shape));
-        // The unspecialized shader dispatches one output row per group.
-        constexpr int min_device_group_limit = 65535;
-        if (shape.N <= 0 || shape.N > min_device_group_limit || shape.M <= 0 || shape.M > 8) continue;
-        op.specialization.reset();
-        op.gx = static_cast<uint32_t>(shape.N);
-        op.gy = static_cast<uint32_t>(shape.M);
-    }
-}
-
 void execute_batch(VkContext& ctx, VulkanDispatch::Batch& batch) {
-    apply_calibrated_gemv(ctx.device_profile(), batch.ops);
     auto* trace = ctx.op_trace();
     if (!trace) {
         ctx.dispatch_batched(batch.ops, false);

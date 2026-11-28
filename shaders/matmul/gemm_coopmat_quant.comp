@@ -6,7 +6,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
 
-// 32x32 output tile. Dispatch (ceil(N / 32), ceil(M / 32), 1).
+// Dispatch (ceil(N / 32), ceil(M / TILE_M), 1).
 // Runtime selects this kernel for 16x16x16 FP16/FP32 CoopMat and subgroup size 32.
 layout(local_size_x = 128) in;
 
@@ -17,16 +17,18 @@ layout(std430, binding = 1) readonly buffer W16 { f16vec4 w16[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
 
 layout(push_constant) uniform Push { int M; int N; int K; int dtype; } pc;
-layout(constant_id = 0) const int WEIGHT_DTYPE = -1;
+// Bit 8 selects the wide token tile. The low byte is the weight format.
+layout(constant_id = 0) const int GEMM_CONFIG = -1;
 
 #include "../epilogue/codec_common.glsl"
 
 // The host specializes for dense FP16 only when K and N are matrix-aligned.
-const bool DENSE_F16 = WEIGHT_DTYPE == DTYPE_F16;
-const uint TILE_M = 32u;
+const bool DENSE_F16 = GEMM_CONFIG == DTYPE_F16;
+const uint TILE_M = GEMM_CONFIG >= 256 ? 64u : 32u;
 const uint TILE_N = 32u;
 const uint TILE_K = 32u;
 const uint CM = 16u;
+const uint SUBTILES = TILE_M * TILE_N / (CM * CM);
 const uint VECTOR = 4u;
 const uint K_STRIDE = TILE_K / VECTOR;
 
@@ -37,27 +39,32 @@ shared vec4 tile_y[TILE_M * TILE_N / VECTOR];
 void load_inputs(uint slot, uint m_base, uint n_base, uint k_base, int dtype, uint stride, uvec2 block) {
     uint t = gl_LocalInvocationID.x;
     for (uint i = t; i < TILE_M * K_STRIDE; i += gl_WorkGroupSize.x) {
-        uint row = i / K_STRIDE;
-        uint m = m_base + row;
-        uint n = n_base + row;
+        uint m = m_base + i / K_STRIDE;
         uint k = k_base + (i % K_STRIDE) * VECTOR;
-        if (DENSE_F16) {
-            tile_x[slot * TILE_M * K_STRIDE + i] = m < uint(pc.M) && k < uint(pc.K)
-                ? f16vec4(x4[(m * uint(pc.K) + k) / VECTOR]) : f16vec4(0.0);
-            continue;
-        }
         vec4 a = vec4(0.0);
-        vec4 b = vec4(0.0);
-        for (uint j = 0u; j < VECTOR; ++j) {
-            if (k + j < uint(pc.K)) {
-                if (m < uint(pc.M)) a[j] = x[m * uint(pc.K) + k + j];
+        if (m < uint(pc.M) && k < uint(pc.K)) {
+            if (DENSE_F16 || uint(pc.K) % VECTOR == 0u) {
+                a = x4[(m * uint(pc.K) + k) / VECTOR];
+            } else {
+                for (uint j = 0u; j < VECTOR && k + j < uint(pc.K); ++j)
+                    a[j] = x[m * uint(pc.K) + k + j];
             }
         }
-        if (n < uint(pc.N) && stride != 0u) {
-            if (k < uint(pc.K)) b.xy = dequantize_weight_pair(dtype, n * stride, k, uint(pc.K), block);
-            if (k + 2u < uint(pc.K)) b.zw = dequantize_weight_pair(dtype, n * stride, k + 2u, uint(pc.K), block);
-        }
         tile_x[slot * TILE_M * K_STRIDE + i] = f16vec4(a);
+    }
+    if (DENSE_F16) return;
+    for (uint i = t; i < TILE_N * K_STRIDE; i += gl_WorkGroupSize.x) {
+        uint n = n_base + i / K_STRIDE;
+        uint k = k_base + (i % K_STRIDE) * VECTOR;
+        vec4 b = vec4(0.0);
+        if (n < uint(pc.N) && k < uint(pc.K) && stride != 0u) {
+            if (has_kblock_vec4(dtype)) {
+                b = dequantize_kblock_vec4(dtype, n * stride + k / block.x * block.y, k % block.x);
+            } else {
+                b.xy = dequantize_weight_pair(dtype, n * stride, k, uint(pc.K), block);
+                if (k + 2u < uint(pc.K)) b.zw = dequantize_weight_pair(dtype, n * stride, k + 2u, uint(pc.K), block);
+            }
+        }
         tile_w[slot * TILE_N * K_STRIDE + i] = f16vec4(b);
     }
 }
@@ -93,7 +100,7 @@ void store_tile(ACCUMULATOR sum, uint subtile) {
 }
 
 void main() {
-    int dtype = WEIGHT_DTYPE < 0 ? pc.dtype : WEIGHT_DTYPE;
+    int dtype = GEMM_CONFIG < 0 ? pc.dtype : (GEMM_CONFIG & 255);
     if (!DENSE_F16) load_codec_grid(dtype);
 
     uint m_base = gl_WorkGroupID.y * TILE_M;
@@ -116,15 +123,14 @@ void main() {
         bool has_next = k + TILE_K < K;
         if (has_next) load_inputs(slot ^ 1u, m_base, n_base, k + TILE_K, dtype, stride, block);
 
-        // A 64-lane subgroup owns two subtiles, a 32-lane subgroup owns one.
-        if (first_tile < 4u) multiply_tile(sum0, slot, first_tile, n_base, k);
-        if (second_tile < 4u) multiply_tile(sum1, slot, second_tile, n_base, k);
+        if (first_tile < SUBTILES) multiply_tile(sum0, slot, first_tile, n_base, k);
+        if (second_tile < SUBTILES) multiply_tile(sum1, slot, second_tile, n_base, k);
         if (has_next) barrier();
         slot ^= 1u;
     }
 
-    if (first_tile < 4u) store_tile(sum0, first_tile);
-    if (second_tile < 4u) store_tile(sum1, second_tile);
+    if (first_tile < SUBTILES) store_tile(sum0, first_tile);
+    if (second_tile < SUBTILES) store_tile(sum1, second_tile);
     barrier();
 
     for (uint i = gl_LocalInvocationID.x; i < TILE_M * TILE_N / VECTOR; i += gl_WorkGroupSize.x) {

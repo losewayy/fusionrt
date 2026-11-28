@@ -17,6 +17,10 @@ constexpr DType perf_c_formats[] = {
 
 void test_perf_c_verify(VkContext& vk) {
     constexpr int tokens = 8, n = 19;
+    const auto original_profile = vk.device_profile();
+    auto profile = original_profile;
+    profile.preferred_vk_gemv_rows = 1;
+    vk.set_device_profile(profile);
     auto& arena = vk.scratch_arena();
     for (const auto type : perf_c_formats) {
         const auto mark = arena.mark();
@@ -38,6 +42,9 @@ void test_perf_c_verify(VkContext& vk) {
             std::vector<VkBatchDispatch> ops;
             std::vector<std::vector<uint8_t>> pushes;
             vk_ops::append_linear_dispatch(ops, x, w, y, m, n, k, pushes, &vk);
+            if (m == 1 && (type == DType::Q4_0 || type == DType::Q4_K) &&
+                ops.front().gx != (type == DType::Q4_0 ? n : (n + 3) / 4))
+                throw std::runtime_error("The Q4_0 profile must only tune Q4_0 decode");
             if (m > 1 && (ops.size() != 1 || ops.front().gx != (n + 3) / 4 || ops.front().gy != 1))
                 throw std::runtime_error("Vulkan verification must share weight rows in one dispatch");
             vk.dispatch_batched(ops, false);
@@ -47,6 +54,7 @@ void test_perf_c_verify(VkContext& vk) {
         }
         arena.reset(mark);
     }
+    vk.set_device_profile(original_profile);
 }
 
 void bench_perf_c_verify(VkContext& vk) {

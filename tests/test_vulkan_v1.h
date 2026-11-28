@@ -95,7 +95,7 @@ void test_vk_native_matmul(VkContext& vk
         FUSIONRT_WEIGHT_CODEC_FORMATS(VULKAN_CODEC_TEST_FORMAT)
 #undef VULKAN_CODEC_TEST_FORMAT
     };
-    constexpr int max_rows = 35, n = 37;
+    constexpr int max_rows = 64, n = 37;
     const bool coop = vk.supports_coopmat() && vk.subgroup_size() == 32;
     auto& arena = vk.scratch_arena();
     for (const DType type : types) {
@@ -113,7 +113,8 @@ void test_vk_native_matmul(VkContext& vk
                 reference[m * n + i] = static_cast<float>(codec_reference_dot(decoded.data<float>() + i * k,
                                                                               values.data() + m * k, k));
         const auto weights = vk.upload(src, false), input = vk.upload(x, false);
-        for (const int m : {1, 8, 17, 35}) {
+        for (const int m : {1, 8, 17, 35, max_rows}) {
+            if (m == max_rows && type != DType::Q4_K && type != DType::Q6_K) continue;
             auto output = arena.alloc_tensor({m, n}, DType::F32);
             const auto check = [&](const VkContext* policy, const char* shader, double tolerance) {
                 std::vector<VkBatchDispatch> ops;

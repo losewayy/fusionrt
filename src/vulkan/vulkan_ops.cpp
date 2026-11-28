@@ -48,6 +48,13 @@ void append_linear_dispatch(std::vector<VkBatchDispatch>& ops,
     if (M <= 8) {
         const char* shader = is_weight_codec_dtype(w.dtype)
             ? "matmul/gemv_weight_codec.spv" : "matmul/gemv_quant_k.spv";
+        // The profile's row race uses Q4_0 at M=1. Verification must share
+        // packed weights across tokens regardless of that decode preference.
+        if (M == 1 && w.dtype == DType::Q4_0 && n <= 65535 && ctx &&
+            ctx->device_profile().preferred_vk_gemv_rows == 1) {
+            ops.push_back({shader, n, 1, 1, {x, w, y}, store_push(push_storage, push), sizeof(push)});
+            return;
+        }
         constexpr uint32_t rows_per_group = 4;
         ops.push_back({shader, (n + rows_per_group - 1) / rows_per_group, 1, 1,
                        {x, w, y}, store_push(push_storage, push), sizeof(push)});
@@ -56,11 +63,16 @@ void append_linear_dispatch(std::vector<VkBatchDispatch>& ops,
         const bool coop = ctx && ctx->supports_coopmat() && ctx->info().has_16bit_storage &&
                           ctx->subgroup_size() == 32 &&
                           M >= std::max(16, ctx->device_profile().mmq_crossover_m);
+        // Two token tiles share the same unpacked K-block weights. The wide
+        // variant reserves 20 KiB of tiles plus the common 4 KiB codec grid.
+        const bool wide = coop && m % 64 == 0 && ctx->info().shared_mem_bytes >= 24 * 1024 &&
+                          (w.dtype == DType::Q4_K || w.dtype == DType::Q6_K);
+        const uint32_t tile_m = wide ? 64 : 32;
         const char* shader = coop ? "matmul/gemm_coopmat_quant.spv" : "matmul/gemm_quant_prefill.spv";
-        ops.push_back({shader, (n + 31) / 32, (m + 31) / 32, 1, {x, w, y},
+        ops.push_back({shader, (n + 31) / 32, (m + tile_m - 1) / tile_m, 1, {x, w, y},
                        store_push(push_storage, push), sizeof(push)});
         if (!coop || w.dtype != DType::F16 || (K % 16 == 0 && N % 16 == 0))
-            ops.back().specialization = static_cast<uint32_t>(w.dtype);
+            ops.back().specialization = static_cast<uint32_t>(w.dtype) | (wide ? 0x100u : 0u);
     }
 }
 
