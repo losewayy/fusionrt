@@ -1,15 +1,18 @@
 #pragma once
 
+#include "fusionrt/device_profile.h"
 #include "fusionrt/types.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <queue>
 #include <span>
 #include <stdexcept>
@@ -41,6 +44,95 @@ struct CostHardware {
     double sm_clock_ghz = 0;
     int shared_bytes_per_sm = 100 * 1024;
     int shared_bytes_per_block = 96 * 1024;
+    // Set at the request boundary. The context exposes its hardware facts as const.
+    mutable std::array<int, 2> preferred_mmq_tile{};
+};
+
+struct CudaGemvTuning {
+    int warps, rows_per_warp, mmq_crossover_m;
+};
+
+inline CudaGemvTuning select_cuda_gemv(const DeviceProfile& profile) {
+    const int warps = profile.preferred_gemv_warps;
+    const int rows = profile.preferred_gemv_rows_per_warp;
+    return {warps == 4 || warps == 8 ? warps : 0, rows == 1 || rows == 2 ? rows : 0,
+            std::max(1, profile.mmq_crossover_m)};
+}
+
+struct VulkanGemvTuning {
+    int rows;
+    bool int_dot;
+};
+
+inline VulkanGemvTuning select_vulkan_gemv(const DeviceProfile& profile,
+                                           std::span<const int> supported_rows, bool supports_int_dot) {
+    const int rows = profile.preferred_vk_gemv_rows;
+    return {rows > 0 && std::find(supported_rows.begin(), supported_rows.end(), rows) != supported_rows.end() ? rows : 0,
+            supports_int_dot && profile.vk_supports_int_dot};
+}
+
+class RuntimeElasticityController {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    struct Memory {
+        size_t free = 0, budget = 0;
+    };
+    struct Decision {
+        DType kv_dtype;
+        bool pause_admission;
+    };
+
+    std::chrono::milliseconds cooldown_ms{5000};
+    double low_watermark_ratio = 0.12;
+    double recover_watermark_ratio = 0.25;
+    std::optional<Clock::time_point> last_adjust_time;
+    uint64_t adjust_count = 0;
+
+    size_t reserve(size_t budget) const {
+        if (low_watermark_ratio >= 1.0) return budget;
+        if (!(low_watermark_ratio > 0.0)) return wddm_residency_reserve(budget);
+        return std::max(wddm_residency_reserve(budget), static_cast<size_t>(budget * low_watermark_ratio));
+    }
+
+    bool begin_sample(Clock::time_point now) {
+        if (!cooled_down(now) || (last_sample_time_ && now - *last_sample_time_ < cooldown_ms)) return false;
+        last_sample_time_ = now;
+        return true;
+    }
+
+    std::optional<Decision> evaluate(Memory memory, Clock::time_point now, DType current, DType initial,
+                                     bool supports_k8v4, bool can_change_kv, bool dynamic_cache,
+                                     bool in_decode, bool full_session_reset) const {
+        if (in_decode || !memory.budget || !cooled_down(now)) return {};
+        Decision decision{current, admission_paused_};
+        if (memory.free < reserve(memory.budget)) {
+            decision.pause_admission = dynamic_cache;
+            if (can_change_kv && current == DType::F16) decision.kv_dtype = DType::Q8_0;
+            if (can_change_kv && current == DType::Q8_0 && supports_k8v4) decision.kv_dtype = DType::K8V4;
+        } else if (memory.free > memory.budget * recover_watermark_ratio) {
+            decision.pause_admission = false;
+            if (can_change_kv && full_session_reset) decision.kv_dtype = initial;
+        }
+        if (decision.kv_dtype == current && decision.pause_admission == admission_paused_) return {};
+        return decision;
+    }
+
+    void commit(Decision decision, Clock::time_point now) {
+        admission_paused_ = decision.pause_admission;
+        last_adjust_time = now;
+        ++adjust_count;
+    }
+
+    bool admission_paused() const { return admission_paused_; }
+
+private:
+    bool cooled_down(Clock::time_point now) const {
+        return !last_adjust_time || now - *last_adjust_time >= cooldown_ms;
+    }
+
+    std::optional<Clock::time_point> last_sample_time_;
+    bool admission_paused_ = false;
 };
 
 struct MoeLayerCost {
@@ -317,6 +409,18 @@ inline MmqTileConfig select_mmq_tile(const CostHardware& hw, int M, int N, int K
     using namespace cost_detail;
     if (M <= 0 || N <= 0 || K <= 0) return MmqTileConfig::M16N32;
 
+    const auto viable = [&](unsigned i, int shared) {
+        const auto& tile = mmq_tiles[i];
+        return (compiled_tiles & (1u << i)) && ((tile.m != 128 && tile.n != 128) || supports_128_tile) &&
+               shared > 0 && shared <= hw.shared_bytes_per_block;
+    };
+    const auto shared_for = [&](unsigned i) {
+        const auto& tile = mmq_tiles[i];
+        return shared_bytes ? shared_bytes[i] : 2 * tile.k_groups * (tile.m + tile.n) * 40;
+    };
+    const auto [preferred_m, preferred_n] = hw.preferred_mmq_tile;
+    const bool use_hint = preferred_m > 0 && preferred_n > 0 && preferred_m <= M && preferred_n <= N && K % 256 == 0;
+
     const int sm_count = std::max(1, hw.sm_count);
     const double hbm = std::max(1.0, hw.hbm_bw_gbps);
     const double l2 = l2_bandwidth(hw, hbm);
@@ -329,13 +433,13 @@ inline MmqTileConfig select_mmq_tile(const CostHardware& hw, int M, int N, int K
     const double cache_bytes = static_cast<double>(hw.l2_bytes);
 
     auto best = MmqTileConfig::M16N32;
+    auto calibrated = best;
     double best_us = std::numeric_limits<double>::infinity();
+    double calibrated_us = best_us;
     for (unsigned i = 0; i < sizeof(mmq_tiles) / sizeof(mmq_tiles[0]); ++i) {
         const auto& tile = mmq_tiles[i];
-        if (!(compiled_tiles & (1u << i)) || ((tile.m == 128 || tile.n == 128) && !supports_128_tile)) continue;
-
-        const int shared = shared_bytes ? shared_bytes[i] : 2 * tile.k_groups * (tile.m + tile.n) * 40;
-        if (shared > hw.shared_bytes_per_block) continue;
+        const int shared = shared_for(i);
+        if (!viable(i, shared)) continue;
         const int warps = tile.m / (16 * tile.warp_m) * (tile.n / (8 * tile.warp_n));
         // Two ready warps per each of four warp schedulers can hide issue latency.
         constexpr int issue_warps = 8;
@@ -374,8 +478,13 @@ inline MmqTileConfig select_mmq_tile(const CostHardware& hw, int M, int N, int K
             best_us = time_us;
             best = static_cast<MmqTileConfig>(i);
         }
+        // Several compiled pipelines can share the same calibrated M/N shape.
+        if (use_hint && tile.m == preferred_m && tile.n == preferred_n && time_us < calibrated_us) {
+            calibrated = static_cast<MmqTileConfig>(i);
+            calibrated_us = time_us;
+        }
     }
-    return best;
+    return std::isfinite(calibrated_us) ? calibrated : best;
 }
 
 inline bool should_repack_q6_a(const CostHardware& hw, int64_t N, int64_t K, bool is_vocab_head) {

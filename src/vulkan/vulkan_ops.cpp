@@ -33,37 +33,34 @@ void append_linear_dispatch(std::vector<VkBatchDispatch>& ops,
                             const Tensor& x, const Tensor& w, Tensor& y,
                             int M, int N, int K,
                             std::vector<std::vector<uint8_t>>& push_storage, const VkContext* ctx) {
+    if (M == 0 || N == 0) return;
     const auto n = static_cast<uint32_t>(N);
     const auto m = static_cast<uint32_t>(M);
-    if (M <= 8) {
-        const char* shader = nullptr;
-        if (w.dtype == DType::F32 && K % 4 == 0) shader = "gemv_vec4.comp";
-        else if (w.dtype == DType::Q8_0) shader = "gemv_q8_0.comp";
-        else if (w.dtype == DType::Q4_0) shader = "gemv_q4_0.comp";
-        if (shader) {
-            const PushGemm push{M, N, K};
-            ops.push_back({shader, n, 1, 1, {x, w, y}, store_push(push_storage, push), sizeof(push)});
-            return;
-        }
-        if (w.dtype == DType::F32) {
-            const PushGemm push{M, N, K};
-            ops.push_back({"gemm_tiled.comp", (n + 15) / 16, 1, 1, {x, w, y},
-                           store_push(push_storage, push), sizeof(push)});
-            return;
-        }
+    if (M == 1 && w.dtype == DType::F32) {
+        const bool vec4 = K % 4 == 0;
+        const PushGemm push{M, N, K};
+        ops.push_back({vec4 ? "gemv_vec4.comp" : "gemm_tiled.comp", vec4 ? n : (n + 15) / 16, 1, 1,
+                       {x, w, y}, store_push(push_storage, push), sizeof(push)});
+        return;
     }
 
     const PushQuantMatmul push{M, N, K, static_cast<int>(w.dtype)};
     if (M <= 8) {
         const char* shader = is_weight_codec_dtype(w.dtype)
             ? "matmul/gemv_weight_codec.spv" : "matmul/gemv_quant_k.spv";
-        ops.push_back({shader, n, m, 1, {x, w, y}, store_push(push_storage, push), sizeof(push)});
+        constexpr uint32_t rows_per_group = 4;
+        ops.push_back({shader, (n + rows_per_group - 1) / rows_per_group, 1, 1,
+                       {x, w, y}, store_push(push_storage, push), sizeof(push)});
+        ops.back().specialization = (static_cast<uint32_t>(w.dtype) + 1) * 8 + m - 1;
     } else {
-        const bool coop = ctx && ctx->supports_coopmat() && ctx->subgroup_size() == 32 &&
+        const bool coop = ctx && ctx->supports_coopmat() && ctx->info().has_16bit_storage &&
+                          ctx->subgroup_size() == 32 &&
                           M >= std::max(16, ctx->device_profile().mmq_crossover_m);
         const char* shader = coop ? "matmul/gemm_coopmat_quant.spv" : "matmul/gemm_quant_prefill.spv";
         ops.push_back({shader, (n + 31) / 32, (m + 31) / 32, 1, {x, w, y},
                        store_push(push_storage, push), sizeof(push)});
+        if (!coop || w.dtype != DType::F16 || (K % 16 == 0 && N % 16 == 0))
+            ops.back().specialization = static_cast<uint32_t>(w.dtype);
     }
 }
 
@@ -72,7 +69,8 @@ void append_rmsnorm_linear_dispatch(std::vector<VkBatchDispatch>& ops,
                                     Tensor& x_norm_scratch, Tensor& y,
                                     int M, int N, int K, float eps,
                                     std::vector<std::vector<uint8_t>>& push_storage, const VkContext* ctx) {
-    if (w.dtype == DType::F32 && M <= 8 && (K % 4) == 0) {
+    if (M == 0 || N == 0) return;
+    if (w.dtype == DType::F32 && M == 1 && (K % 4) == 0) {
         PushFusedNormGemv pc{M, N, K, eps};
         ops.push_back({"fused_rmsnorm_gemv_vec4.comp",
                        static_cast<uint32_t>(N), 1, 1,

@@ -83,6 +83,8 @@ public:
     const auto& dense_layers() const { return dense_layers_; }
     const auto& gdn_layers() const { return gdn_layers_; }
     const auto& moe_layers() const { return moe_layers_; }
+    bool has_dynamic_expert_cache() const;
+    void set_expert_admission_paused(bool paused) const;
     const auto& mtp() const { return mtp_; }
     HostTensor gather_mtp_embeddings(std::span<const int32_t> tokens) const;
 

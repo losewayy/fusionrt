@@ -21,6 +21,7 @@ std::vector<float> FusionModel::prefill_cached_cuda(CudaContext& ctx, const std:
     if (prompt.size() > static_cast<size_t>(cfg_.dense.max_seq_len))
         throw prompt_context_error(prompt.size(), cfg_.dense.max_seq_len);
     validate_token_ids(prompt, 0, cfg_.vocab_size);
+    sessions_->adjust_elasticity(ctx, true, false, static_cast<int>(prompt.size()));
     return executor_->prefill_cached(ctx, prompt, use_fused, prefilled_tokens, trace, op_trace, cancel);
 }
 
@@ -98,7 +99,6 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     }
     const int prompt_len = static_cast<int>(tokens.size());
     max_new_tokens = std::min(max_new_tokens, cfg_.dense.max_seq_len - start_pos - prompt_len);
-    validate_cuda_kv_capacity(start_pos + prompt_len + max_new_tokens);
     if (json && max_new_tokens == 0) throw std::invalid_argument("JSON generation needs room for output tokens");
     const int batch_limit = modes > 0 && max_new_tokens > 1
         ? std::min(prefill_batch_limit(ctx, true), native_mtp ? MtpDepthController::max_depth + 1 : cfg_.dense.max_seq_len) : 1;
@@ -107,14 +107,21 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         throw std::invalid_argument("Operation profiling is unavailable during speculative decoding");
     }
     const bool reuse = options.reuse_prefix && !keep_state && embeds.empty();
+    const int requested_tokens = start_pos + prompt_len + max_new_tokens;
+    if (!cancelled()) sessions_->adjust_elasticity(ctx, start_pos == 0, !keep_state && !reuse, requested_tokens);
+    validate_cuda_kv_capacity(requested_tokens);
+    if (!cancelled() && speculative && draft && prompt_len < draft->cfg_.dense.max_seq_len) {
+        draft->sessions_->adjust_elasticity(ctx, true, true,
+            prompt_len + std::min(max_new_tokens, draft->cfg_.dense.max_seq_len - prompt_len));
+    }
     struct RestoreHiddenCapture {
         CudaExecutor& executor;
         ~RestoreHiddenCapture() { executor.set_mtp_hidden_capture(false); }
     } restore_capture{*executor_};
     executor_->set_mtp_hidden_capture(native_mtp && speculative);
     if (keep_state) sessions_->clear_cuda_history();
-    else if (!reuse) reset_kv_and_state(ctx);
-    sessions_->promote_cuda_expert_slabs(ctx, start_pos + prompt_len + max_new_tokens, weights_->borrowable_experts());
+    else if (!reuse) sessions_->reset_kv_and_state(ctx, false);
+    sessions_->promote_cuda_expert_slabs(ctx, requested_tokens, weights_->borrowable_experts());
     auto* route_trace = ctx.moe_route_trace;
     if (route_trace) route_trace->begin(&weights_->moe_layers());
     const bool greedy = options.sampling.greedy() && !json;
@@ -152,13 +159,13 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     std::vector<float> logits;
     int draft_pos = 0;
     try {
-        logits = reuse ? prefill_cached_cuda(ctx, tokens, use_fused, &prefilled, options.layer_trace, prefill_trace, options.cancel)
+        logits = reuse ? executor_->prefill_cached(ctx, tokens, use_fused, &prefilled, options.layer_trace, prefill_trace, options.cancel)
                        : executor_->prefill_cuda_impl(ctx, tokens.data(), prompt_len, start_pos, use_fused,
                                              options.layer_trace, prefill_trace, false, embeds, options.cancel);
         // A failing callback or CUDA operation must not leave a reusable recurrent state.
         sessions_->forget_tokens();
         if (speculative && draft && prompt_len < draft->cfg_.dense.max_seq_len) {
-            draft->reset_kv_and_state(ctx);
+            draft->sessions_->reset_kv_and_state(ctx, false);
             // Leave the first generated token pending, as on the target.
             draft->executor_->execute_prefill_chunks(ctx, tokens.data(), prompt_len, 0, use_fused, nullptr, nullptr,
                                                      false, false, {}, options.cancel);
@@ -543,7 +550,7 @@ std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int
             std::clog << "CUDA Graph benchmark capture failed: " << error.what() << '\n';
         }
     };
-    reset_kv_and_state(ctx);
+    sessions_->reset_kv_and_state(ctx, false);
 
     if (pp > 0) {
         executor_->ensure_kv(ctx, 0, pp);
@@ -605,7 +612,7 @@ std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int
     }
     arena.reset(mark);
     if (trace) {
-        reset_kv_and_state(ctx);
+        sessions_->reset_kv_and_state(ctx, false);
         if (tg > 0) {
             trace->mode = "decode";
             executor_->ensure_kv(ctx, 0, decode_prefix + tg);

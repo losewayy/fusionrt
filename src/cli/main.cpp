@@ -44,6 +44,7 @@ void print_usage(std::string_view command = {}) {
                            "  CUDA: [--kv-vram-mb MiB] [--host-kv-mb MiB]\n"
                            "  [--moe-gpu-experts N] [--moe-route-profile FILE] [--moe-dynamic-cache]\n";
     const auto vulkan = "  Vulkan: [--kv-dtype auto|f32|f16|q8_0] [--profile FILE]\n";
+    const auto elastic = "  [--elastic-vram|--no-elastic-vram] (enabled by default)\n";
     const auto speculative = "  [--spec-ngram K | --draft-model GGUF | --spec-mtp] [--draft-tokens N|auto] [--spec-p-min N]\n"
                              "  --draft-tokens auto (or 0) requires --spec-mtp.\n";
     if (command.empty()) std::cout << "fusionrt " << FUSIONRT_VERSION
@@ -55,13 +56,13 @@ void print_usage(std::string_view command = {}) {
         << "  [--json|--json-grammar] [--mmproj GGUF] [--image PATH]...\n"
         << "  CUDA: [--slots N] [--warmup N]\n"
         << "  CUDA: [--profile-ops FILE] [--trace-layers FILE] [--trace-moe] [--trace-moe-routes FILE] [--cpu-moe-f32]\n"
-        << sampling << placement << vulkan << speculative << "  --steps defaults to 512 for real models and 16 for synthetic models.\n";
+        << sampling << placement << vulkan << elastic << speculative << "  --steps defaults to 512 for real models and 16 for synthetic models.\n";
     if (show("chat")) std::cout << "fusionrt chat --model PATH [--system TEXT] [--max-tokens N] [--max-seq N] [--graph|--no-graph]\n"
         << sampling << placement;
     if (show("serve")) std::cout << "fusionrt serve --model PATH [--host HOST] [--port N] [--max-seq N] [--slots N]\n"
         << "  [--backend cuda|vulkan] [--vk-device N] [--mmproj GGUF] [--image PATH]...\n"
         << "  CUDA: [--graph|--no-graph] [--trace-moe-routes FILE]\n"
-        << placement << vulkan << speculative;
+        << placement << vulkan << elastic << speculative;
     if (show("inspect")) std::cout << "fusionrt inspect --model PATH [--max-seq N] [--device-memory]\n"
         << "  CUDA placement flags require --device-memory.\n" << placement;
     if (show("bench-model")) std::cout << "fusionrt bench-model --model PATH [--pp N] [--tg N] [--decode-prefix N]\n"
@@ -107,6 +108,14 @@ int cmd_info() {
 std::filesystem::path utf8_path(const std::string& path) {
     return std::filesystem::path(std::u8string(path.begin(), path.end()));
 }
+
+#if defined(FUSIONRT_ENABLE_CUDA) || defined(FUSIONRT_ENABLE_VULKAN)
+DeviceProfile load_cli_profile(const std::string& path, bool elastic_vram) {
+    auto profile = DeviceProfile::load(path);
+    profile.elastic_vram = elastic_vram;
+    return profile;
+}
+#endif
 
 std::optional<DType> parse_kv_type(const std::string& value) {
     if (value == "auto") return std::nullopt;
@@ -312,8 +321,8 @@ std::unique_ptr<FusionModel> load_draft_model(CudaContext& ctx, const BpeTokeniz
 }
 
 void load_cuda_model(CudaContext& ctx, FusionModel& model, const std::string& path, int max_seq,
-                     const std::string& profile) {
-    model.set_device_profile(ctx, DeviceProfile::load(profile));
+                     const std::string& profile, bool elastic_vram = true) {
+    model.set_device_profile(ctx, load_cli_profile(profile, elastic_vram));
     std::string err;
     bool ok = is_gguf(path) ? model.load_gguf(ctx, path, &err, max_seq)
                            : model.load_safetensors(ctx, path, &err, max_seq);
@@ -422,6 +431,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     std::optional<int> vk_device;
     std::optional<bool> graph;
     bool inspect_device = false, kv_dtype_specified = false;
+    [[maybe_unused]] bool elastic_vram = true;
     SamplingParams sampling;
     sampling.temperature = 0.7f;
     sampling.top_p = 0.9f;
@@ -432,6 +442,10 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (placement.parse_flag(arg)) continue;
+        if (cmd == "serve" && (arg == "--elastic-vram" || arg == "--no-elastic-vram")) {
+            elastic_vram = arg == "--elastic-vram";
+            continue;
+        }
         if (arg == "--graph" || arg == "--no-graph") {
             if (cmd == "inspect") throw std::invalid_argument("inspect does not accept " + arg);
             graph = arg == "--graph";
@@ -598,7 +612,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             if (graph.value_or(false)) std::clog << "--graph requested, using eager decoding on Vulkan\n";
             VkContext ctx(static_cast<uint32_t>(vk_dev), 0, 0);
             ctx.set_kv_dtype(kv_dtype);
-            ctx.set_device_profile(DeviceProfile::load(profile));
+            ctx.set_device_profile(load_cli_profile(profile, elastic_vram));
             FusionModel model(placement.configure());
             model.set_moe_gpu_experts(ctx, placement.experts);
             model.enable_native_mtp(ctx, speculative.mtp);
@@ -626,7 +640,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     model.set_num_slots(slots);
     placement.apply(ctx, model);
     model.enable_native_mtp(speculative.mtp);
-    load_cuda_model(ctx, model, path, max_seq, profile);
+    load_cuda_model(ctx, model, path, max_seq, profile, elastic_vram);
     if (cmd == "inspect") {
         WeightSummary sizes;
         std::string err;
@@ -895,6 +909,7 @@ int cmd_run(int argc, char** argv) {
     bool chat_mode = false;
     bool ignore_eos = false;
     bool use_chatml = false;
+    [[maybe_unused]] bool elastic_vram = true;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -919,6 +934,7 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--cpu-moe-f32") cpu_moe_f32 = true;
         else if ((a == "--kv-type" || a == "--kv-dtype") && i + 1 < argc) kv_dtype = parse_kv_type(argv[++i]);
         else if (a == "--graph" || a == "--no-graph") graph_option = a == "--graph";
+        else if (a == "--elastic-vram" || a == "--no-elastic-vram") elastic_vram = a == "--elastic-vram";
         else if (a == "--stream") stream = true;
         else if (a == "--profile" && i + 1 < argc) profile = argv[++i];
         else if (a == "--profile-ops" && i + 1 < argc) profile_ops = argv[++i];
@@ -990,10 +1006,10 @@ int cmd_run(int argc, char** argv) {
                 model.set_kv_commitment_tokens(static_cast<int>(std::min(requested, static_cast<size_t>(max_seq))));
             }
             model.enable_native_mtp(speculative.mtp);
-            load_cuda_model(ctx, model, model_path, max_seq, profile);
+            load_cuda_model(ctx, model, model_path, max_seq, profile, elastic_vram);
         } else {
             model.init_synthetic(ctx, 42);
-            model.set_device_profile(ctx, DeviceProfile::load(profile));
+            model.set_device_profile(ctx, load_cli_profile(profile, elastic_vram));
         }
         std::unique_ptr<VisionEncoder> vision;
         if (!mmproj.empty()) vision = std::make_unique<VisionEncoder>(ctx, mmproj, model.config().dense.hidden_size);
@@ -1151,7 +1167,7 @@ int cmd_run(int argc, char** argv) {
         if (vk_dev < 0) throw std::invalid_argument("Expected --vk-device >= 0");
         VkContext ctx(static_cast<uint32_t>(vk_dev), 0, 0);
         ctx.set_kv_dtype(kv_dtype);
-        ctx.set_device_profile(DeviceProfile::load(profile));
+        ctx.set_device_profile(load_cli_profile(profile, elastic_vram));
         model.set_moe_gpu_experts(ctx, placement.experts);
         model.enable_native_mtp(ctx, speculative.mtp);
         if (!model_path.empty()) load_tokenizer(tok, model_path);

@@ -252,8 +252,9 @@ int codec_grid_byte(uint word, uint i) {
 }
 
 int codec_ternary(uint packed, uint digit) {
-    const uint pow3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
-    uint wrapped = (packed * pow3[digit]) & 255u;
+    // Keep the small lookup in an immediate instead of a lane-indexed array.
+    uint pow3 = digit == 4u ? 81u : bitfieldExtract(0x1b090301u, int(digit & 3u) * 8, 8);
+    uint wrapped = (packed * pow3) & 255u;
     return int((wrapped * 3u) >> 8u) - 1;
 }
 
@@ -618,6 +619,152 @@ void run_block_gemv() {
         for (uint s = gl_SubgroupInvocationID; s < gl_NumSubgroups; s += gl_SubgroupSize) partial += subgroup_sums[s];
         float result = subgroupAdd(partial);
         if (subgroupElect()) y[m * uint(pc.N) + n] = result;
+    }
+}
+
+const uint GEMV_ROWS = 4u;
+// ID 0 encodes (dtype + 1, M - 1) in the upper bits and low three bits.
+// Specializing the row count keeps the per-token accumulators in registers.
+layout(constant_id = 0) const uint GEMV_CONFIG = 0u;
+const int GEMV_DTYPE = int(GEMV_CONFIG >> 3u) - 1;
+const uint GEMV_TOKENS = (GEMV_CONFIG & 7u) + 1u;
+shared vec4 tile_sums[GEMV_TOKENS][gl_WorkGroupSize.x];
+
+vec4 dequantize_adjacent4(int dtype, uint b, uint i) {
+    float scale = read_f16(b);
+    if (dtype == DTYPE_Q4_0) {
+        uint bits = read_u32(b + 2u + i % 16u) >> (i / 16u * 4u);
+        uvec4 q = (uvec4(bits) >> uvec4(0u, 8u, 16u, 24u)) & 15u;
+        return scale * (vec4(q) - 8.0);
+    }
+    int bits = int(read_u32(b + 2u + i));
+    return scale * vec4(bitfieldExtract(bits, 0, 8), bitfieldExtract(bits, 8, 8),
+                        bitfieldExtract(bits, 16, 8), bitfieldExtract(bits, 24, 8));
+}
+
+#if !defined(FUSIONRT_MAINLINE_ONLY)
+const uint PTQ_VERIFY_LANES = 16u;
+shared float ptq_sums[GEMV_TOKENS][gl_WorkGroupSize.x];
+
+void run_ptq_verify() {
+    uint local = gl_LocalInvocationIndex;
+    uint row = gl_WorkGroupID.x * GEMV_ROWS + local / PTQ_VERIFY_LANES;
+    uint lane = local % PTQ_VERIFY_LANES;
+    uint K = uint(pc.K);
+    float sums[GEMV_TOKENS];
+    [[unroll]] for (uint m = 0u; m < GEMV_TOKENS; ++m) sums[m] = 0.0;
+    uint stride = row_bytes_for_dtype(DTYPE_PTQ1_0, pc.K);
+    if (row < uint(pc.N) && stride != 0u) {
+        for (uint k = lane, b = row * stride; k < K; k += 128u, b += 28u) {
+            float scale = read_f16(b + 26u);
+            // The first byte supplies five trits in planes of sixteen columns.
+            // The remaining planes interleave the two tail groups.
+            uint packed = read_u8(b + lane);
+            uint tail = read_u8(b + 16u + lane % 8u);
+            vec4 low = scale * vec4(codec_ternary(packed, 0u), codec_ternary(packed, 1u),
+                                    codec_ternary(packed, 2u), codec_ternary(packed, 3u));
+            vec4 high = scale * vec4(codec_ternary(packed, 4u), codec_ternary(tail, lane / 8u),
+                                     codec_ternary(tail, 2u + lane / 8u),
+                                     lane < 8u ? codec_ternary(tail, 4u)
+                                               : codec_ternary(read_u8(b + 24u + lane % 2u), (lane - 8u) / 2u));
+            [[unroll]] for (uint m = 0u; m < GEMV_TOKENS; ++m) {
+                uint x0 = m * K + k;
+                float acc = sums[m];
+                [[unroll]] for (uint i = 0u; i < 4u; ++i) acc = fma(x[x0 + i * 16u], low[i], acc);
+                [[unroll]] for (uint i = 0u; i < 4u; ++i) acc = fma(x[x0 + 64u + i * 16u], high[i], acc);
+                sums[m] = acc;
+            }
+        }
+    }
+    [[unroll]] for (uint m = 0u; m < GEMV_TOKENS; ++m) ptq_sums[m][local] = sums[m];
+    barrier();
+    if (lane == 0u && row < uint(pc.N)) {
+        [[unroll]] for (uint m = 0u; m < GEMV_TOKENS; ++m) {
+            float sum = 0.0;
+            [[unroll]] for (uint i = 0u; i < PTQ_VERIFY_LANES; ++i) sum += ptq_sums[m][local + i];
+            y[m * uint(pc.N) + row] = sum;
+        }
+    }
+}
+#endif
+
+// A lane keeps its activation scalars and each decoded weight vector in
+// registers. The four components of an accumulator address four weight rows.
+void run_quant_gemv() {
+    // The original dispatch shape is also used by direct shader callers.
+    if (GEMV_CONFIG == 0u) {
+        run_block_gemv();
+        return;
+    }
+#if !defined(FUSIONRT_MAINLINE_ONLY)
+    if (GEMV_DTYPE == DTYPE_PTQ1_0 && GEMV_TOKENS > 1u) {
+        run_ptq_verify();
+        return;
+    }
+    load_codec_grid(GEMV_DTYPE);
+#endif
+    uvec2 block = weight_block_layout(GEMV_DTYPE);
+    uint stride = row_bytes_for_dtype(GEMV_DTYPE, pc.K);
+    uint lane = gl_LocalInvocationID.x;
+    uint first = gl_WorkGroupID.x * GEMV_ROWS;
+    uint count = min(GEMV_ROWS, uint(pc.N) - first);
+    uint K = uint(pc.K);
+    bool adjacent = GEMV_DTYPE == DTYPE_Q4_0 || GEMV_DTYPE == DTYPE_Q8_0;
+    vec4 sums[GEMV_TOKENS];
+    [[unroll]] for (uint m = 0u; m < GEMV_TOKENS; ++m) sums[m] = vec4(0.0);
+
+    if (stride != 0u && block.x <= 64u && !adjacent) {
+        uint i = lane % block.x;
+        uint step = (64u / block.x) * block.y;
+        uint offset = first * stride + (lane / block.x) * block.y;
+        for (uint k = lane; k < K; k += 64u, offset += step) {
+            vec4 weight = vec4(0.0);
+            [[unroll]] for (uint n = 0u; n < GEMV_ROWS; ++n)
+                if (n < count) weight[n] = FUSIONRT_GEMV_DEQUANTIZE(GEMV_DTYPE, offset + n * stride, i);
+            [[unroll]] for (uint m = 0u; m < GEMV_TOKENS; ++m)
+                sums[m] = fma(vec4(x[m * K + k]), weight, sums[m]);
+        }
+    } else if (stride != 0u) {
+        uint first_k = adjacent ? lane * 4u : lane;
+        uint step_k = adjacent ? 256u : block.x;
+        uint step_x = adjacent ? 1u : 64u;
+        uint offset = first * stride + (adjacent ? first_k / block.x * block.y : 0u);
+        uint step_w = (step_k / block.x) * block.y;
+        for (uint k = first_k; k < K; k += step_k, offset += step_w) {
+            mat4 weight = mat4(0.0);
+            [[unroll]] for (uint n = 0u; n < GEMV_ROWS; ++n)
+                if (n < count) {
+                    uint b = offset + n * stride;
+                    weight[n] = adjacent ? dequantize_adjacent4(GEMV_DTYPE, b, first_k % block.x)
+                                         : FUSIONRT_BLOCK_GEMV(GEMV_DTYPE, b, lane);
+                }
+            weight = transpose(weight);
+            [[unroll]] for (uint m = 0u; m < GEMV_TOKENS; ++m) {
+                uint a = m * K + k;
+                vec4 acc = fma(vec4(x[a]), weight[0], sums[m]);
+                acc = fma(vec4(x[a + step_x]), weight[1], acc);
+                if (adjacent || block.x == 256u) {
+                    acc = fma(vec4(x[a + 2u * step_x]), weight[2], acc);
+                    acc = fma(vec4(x[a + 3u * step_x]), weight[3], acc);
+                }
+                sums[m] = acc;
+            }
+        }
+    }
+    [[unroll]] for (uint m = 0u; m < GEMV_TOKENS; ++m) {
+        vec4 sum = subgroupAdd(sums[m]);
+        if (subgroupElect()) tile_sums[m][gl_SubgroupID] = sum;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        [[unroll]] for (uint m = 0u; m < GEMV_TOKENS; ++m) {
+            vec4 partial = vec4(0.0);
+            for (uint s = gl_SubgroupInvocationID; s < gl_NumSubgroups; s += gl_SubgroupSize)
+                partial += tile_sums[m][s];
+            vec4 sum = subgroupAdd(partial);
+            if (subgroupElect())
+                for (uint n = 0u; n < count; ++n) y[m * uint(pc.N) + first + n] = sum[n];
+        }
     }
 }
 #endif

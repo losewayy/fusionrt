@@ -248,6 +248,15 @@ HostTensor VulkanModelWeights::gather_host_ple(std::span<const int32_t> tokens) 
     return gather_host_rows(host_ple_, tokens);
 }
 
+bool VulkanModelWeights::has_dynamic_expert_cache() const {
+    return std::any_of(moe_layers_.begin(), moe_layers_.end(), [](const auto& layer) { return layer.cache.has_value(); });
+}
+
+void VulkanModelWeights::set_expert_admission_paused(bool paused) const {
+    for (const auto& layer : moe_layers_)
+        if (layer.cache) layer.cache->set_admission_paused(paused);
+}
+
 void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const VulkanLoadHooks& hooks,
                                 DType default_kv_type) {
     const auto& cfg = raw.cfg;

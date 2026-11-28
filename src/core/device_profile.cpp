@@ -48,6 +48,14 @@ DeviceProfile DeviceProfile::load(std::string path) {
         }
         return number;
     };
+    auto boolean = [&](const char* name) {
+        auto it = fields.find(name);
+        if (it == fields.end()) return false;
+        if (!it->second.is_bool()) {
+            throw std::runtime_error(std::string("Invalid device profile field: ") + name);
+        }
+        return std::get<bool>(it->second.val);
+    };
     const auto crossover = integer("mmq_crossover_m", 0, 0, INT_MAX);
     if (crossover > 0) out.mmq_crossover_m = static_cast<int>(crossover);
     out.empirical_l2_bytes = static_cast<uint64_t>(integer("empirical_l2_bytes", 0, 0, INT64_MAX));
@@ -70,10 +78,12 @@ DeviceProfile DeviceProfile::load(std::string path) {
     out.pcie_h2d_gbps = measurement("pcie_h2d_gbps");
     out.pcie_d2h_gbps = measurement("pcie_d2h_gbps");
     out.pcie_latency_us = measurement("pcie_latency_us");
-    if (auto it = fields.find("recommend_cuda_graph"); it != fields.end()) {
-        if (!it->second.is_bool()) throw std::runtime_error("Invalid recommend_cuda_graph");
-        out.recommend_cuda_graph = std::get<bool>(it->second.val);
-    }
+    out.recommend_cuda_graph = boolean("recommend_cuda_graph");
+    out.preferred_mmq_tile_m = static_cast<int>(integer("preferred_mmq_tile_m", 0, 0, INT_MAX));
+    out.preferred_mmq_tile_n = static_cast<int>(integer("preferred_mmq_tile_n", 0, 0, INT_MAX));
+    out.preferred_vk_gemv_rows = static_cast<int>(integer("preferred_vk_gemv_rows", 0, 0, INT_MAX));
+    out.vk_supports_int_dot = boolean("vk_supports_int_dot");
+    out.calibrated = boolean("calibrated");
     return out;
 }
 

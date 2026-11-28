@@ -12,7 +12,7 @@ class VulkanSessionManager;
 
 class VulkanExecutor {
 public:
-    VulkanExecutor(const VulkanModelWeights& weights, const VulkanSessionManager& sessions)
+    VulkanExecutor(const VulkanModelWeights& weights, VulkanSessionManager& sessions)
         : weights_(weights), sessions_(sessions) {}
 
     std::vector<float> forward_batch_vulkan(VkContext&, std::span<const int32_t>, int start_pos,
@@ -37,7 +37,7 @@ private:
     size_t trunk_gdn_count() const;
 
     const VulkanModelWeights& weights_;
-    const VulkanSessionManager& sessions_;
+    VulkanSessionManager& sessions_;
     std::unique_ptr<CpuWorkers> moe_workers_;
     CpuMoeWorkspace moe_workspace_;
     VkDeviceSize scratch_bytes(const VkContext&, int rows, bool embeds, bool verify = false, bool mtp = false) const;

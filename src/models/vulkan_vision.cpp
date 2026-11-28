@@ -131,11 +131,7 @@ struct Scratch {
     VkContext& ctx;
     ~Scratch() { ctx.scratch_arena().release(ctx.device()); }
 };
-struct PushVision {
-    int mode, M, C, width, height, heads, merge, flags;
-    float eps, theta;
-};
-static_assert(sizeof(PushVision) == 40);
+using vk_ops::PushVision;
 uint32_t groups(int64_t elements, int lanes = 64) { return static_cast<uint32_t>((elements + lanes - 1) / lanes); }
 bool clipped(const std::array<float, 2>& range) { return range[0] != -INFINITY || range[1] != INFINITY; }
 
@@ -204,7 +200,8 @@ struct VulkanVisionEncoder::Weights {
     std::mutex mutex;
     VisionInfo info;
     Affine patch, temporal, pre_norm, post_norm, projector, projector_down, projector_norm;
-    HostTensor position, std_bias, std_scale;
+    HostTensor position;
+    Tensor std_bias, std_scale;
     std::vector<VisionBlock> layers;
     std::array<float, 3> mean{}, stddev{1, 1, 1};
     float eps = 1e-6f, theta = 0;
@@ -345,11 +342,8 @@ VulkanVisionEncoder::VulkanVisionEncoder(VkContext& ctx, const std::string& path
         w.layers.push_back(std::move(layer));
     }
     if (w.gemma4 && (file.find_tensor("v.std_bias") || file.find_tensor("v.std_scale"))) {
-        w.std_bias = model_io::to_f32_host(file.view_tensor("v.std_bias"));
-        w.std_scale = model_io::to_f32_host(file.view_tensor("v.std_scale"));
-        for (const auto* t : {&w.std_bias, &w.std_scale})
-            if (t->desc.ndim != 1 || t->desc.shape[0] != H)
-                throw std::invalid_argument("Invalid Gemma standardization vector");
+        w.std_bias = load("v.std_bias", H, 0, true);
+        w.std_scale = load("v.std_scale", H, 0, true);
     }
     w.projector_norm = affine("mm.input_norm", H, 0, false);
     const auto* last = projection(file);
@@ -388,7 +382,8 @@ HostTensor VulkanVisionEncoder::encode(VkContext& model_ctx, const Image& image,
     VkDeviceSize workspace = std::max(patch_size + std::max(size(rows, pixel_width), size(rows, H)), size(rows, H));
     const int ff_batch = std::min(rows, 1024);
     for (const auto& layer : w.layers) {
-        const auto packed = layer.qkv.weight.vk_buffer ? (clipped(layer.qkv.output_range) ? 6 : 3) * size(rows, H) : 0;
+        const auto packed = layer.qkv.weight.vk_buffer
+            ? (3 + clipped(layer.qkv.input_range)) * size(rows, H) : 0;
         const auto window = w.window_pattern ? 4 * size(std::min(gx, w.window), std::min(gy, w.window)) * H : 0;
         const auto attention = 5 * size(rows, H) + std::max({packed, window, w.gemma4 ? size(rows, H) : 0});
         const int I = static_cast<int>(layer.up.weight.shape[0]);
@@ -397,8 +392,8 @@ HostTensor VulkanVisionEncoder::encode(VkContext& model_ctx, const Image& image,
         workspace = std::max({workspace, attention, mlp});
     }
     const int projected_width = static_cast<int>(w.projector.weight.shape[0]);
-    const auto projection_size = size(count, merged_width + projected_width + g.output_size + (w.std_bias.bytes().empty() ? 0 : H) +
-                                              std::max({merged_width, projected_width, g.output_size}));
+    const auto projection_size = size(count, merged_width + projected_width + g.output_size +
+                                              std::max(merged_width, projected_width));
     const auto align = std::max<VkDeviceSize>(256, ctx.info().min_storage_offset_align);
     if (!ctx.try_reserve_scratch_memory((size(rows, H) + std::max(workspace, projection_size)) * sizeof(float) + 16 * align))
         throw std::runtime_error("Vulkan vision scratch exceeds the device budget");
@@ -413,24 +408,20 @@ HostTensor VulkanVisionEncoder::encode(VkContext& model_ctx, const Image& image,
     auto combine = [&](const Tensor& a, const Tensor& b, const Tensor& out, float sa, float sb) {
         batch.gemma({.mode = 3, .M = int(out.shape[0]), .N = int(out.shape[1]), .scale_a = sa, .scale_b = sb}, a, out, b);
     };
-    // Gemma clamping and optional per-channel standardization have no mode in the vision kernels.
-    auto transform = [&](const Tensor& x, auto fn) {
-        batch.flush();
-        auto host = ctx.download(x);
-        auto* ptr = host.data<float>();
-        for (int64_t i = 0; i < host.desc.numel(); ++i) ptr[i] = fn(ptr[i], i);
-        return ctx.upload(host, false);
-    };
-    auto clamp = [&](const Tensor& x, const std::array<float, 2>& range) {
-        return transform(x, [&](float v, int64_t) { return std::fmin(range[1], std::fmax(range[0], v)); });
+    auto clamp = [&](const Tensor& in, const Tensor& out, const std::array<float, 2>& range) {
+        batch.vision({.mode = 5, .M = int(in.shape[0]), .C = int(in.shape[1]),
+                      .eps = range[0], .theta = range[1]}, in, out);
     };
     auto linear = [&](const Tensor& in, const Affine& a, Tensor& out) {
         const int m = int(in.shape[0]), n = int(a.weight.shape[0]), k = int(a.weight.shape[1]);
         ArenaMark mark{scratch};
-        const auto input = clipped(a.input_range) ? clamp(in, a.input_range) : in;
+        auto input = in;
+        if (clipped(a.input_range)) {
+            input = alloc(m, k);
+            clamp(in, input, a.input_range);
+        }
         vk_ops::append_linear_dispatch(batch.ops, input, a.weight, out, m, n, k, batch.pushes, &ctx);
-        scratch.reset(mark.mark);
-        if (clipped(a.output_range)) batch.copy(clamp(out, a.output_range), out, 1, m * n, 0, 0);
+        if (clipped(a.output_range)) clamp(out, out, a.output_range);
         bias(out, a.bias);
     };
     auto rms = [&](const Tensor& in, const Tensor& weight, const Tensor& out) {
@@ -572,7 +563,6 @@ HostTensor VulkanVisionEncoder::encode(VkContext& model_ctx, const Image& image,
             linear(up, l.down, x);
             if (l.ffn_post.weight.vk_buffer) norm(x, l.ffn_post, x);
             combine(x, h, h, 1, 1);
-            batch.flush();
         }
     }
     Tensor features = hidden;
@@ -594,11 +584,8 @@ HostTensor VulkanVisionEncoder::encode(VkContext& model_ctx, const Image& image,
     }
     if (w.gemma4) {
         combine(features, {}, features, std::sqrt(static_cast<float>(H)), 0);
-        if (!w.std_bias.bytes().empty()) {
-            const auto& weights = std::as_const(w);
-            const auto* offset = weights.std_bias.data<float>(), *scale = weights.std_scale.data<float>();
-            features = transform(features, [&](float x, int64_t i) { return (x - offset[i % H]) * scale[i % H]; });
-        }
+        if (w.std_bias.vk_buffer)
+            batch.vision({.mode = 6, .M = count, .C = H}, features, features, w.std_scale, w.std_bias);
         rms(features, {}, features);
     }
     auto output = alloc(count, g.output_size);

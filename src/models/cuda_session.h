@@ -50,7 +50,8 @@ public:
     int mtp_kv_valid_len() const { return active().mtp_kv_valid_len; }
     void set_mtp_kv_valid_len(int tokens) { active().mtp_kv_valid_len = tokens; }
     void zero_cuda_gdn(CudaContext&);
-    void reset_kv_and_state(CudaContext&);
+    void reset_kv_and_state(CudaContext&, bool full_reset = true);
+    void adjust_elasticity(CudaContext&, bool fresh_prompt, bool full_reset, int requested_tokens);
     void ensure_cuda_kv(CudaContext&, int first_write, int tokens, std::span<CudaSparseMoELayer>);
     void validate_cuda_kv_capacity(int tokens) const;
     void promote_cuda_expert_slabs(CudaContext&, int budgeted_tokens, std::span<CudaSparseMoELayer>);
@@ -98,6 +99,9 @@ private:
     CudaKvPool cuda_kv_pool_;
     std::vector<std::unique_ptr<CudaSession>> cuda_slots_{1};
     DType cuda_kv_dtype_ = DType::F32;
+    DType initial_kv_dtype_ = DType::F32;
+    RuntimeElasticityController elasticity_;
+    bool full_reset_pending_ = false;
     size_t active_slot_ = 0;
     uint64_t slot_clock_ = 0;
     double prefix_prefill_ms_per_token_ = 0;

@@ -12,7 +12,9 @@
 // 4 spatial merge/pool: (ceil(output_elements/64),1,1), x[height,width,C].
 //   Merge divides both axes. Output row-major [height/merge,width/merge,merge*merge*C]
 //   (patches in row-major order within a cell) or [...,C] with flag 1 (average pool).
-// x/y may alias in modes 0..3.
+// 5 clamp: (ceil(M*C/64),1,1), x/y[M,C], eps/theta hold lower/upper bounds.
+// 6 standardize: (ceil(M*C/64),1,1), x/y[M,C], 1:scale, 2:offset.
+// x/y may alias except in mode 4.
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer X { float x[]; };
 layout(std430, binding = 1) readonly buffer W { float weight[]; };
@@ -132,6 +134,12 @@ void main() {
             if ((pc.flags & 1) != 0) v += weight[i % pc.C];
             if ((pc.flags & 2) != 0) v += bias[i];
             y[i] = v;
+        } else if (pc.mode == 5) {
+            float value = x[i];
+            y[i] = isnan(value) ? pc.eps : clamp(value, pc.eps, pc.theta);
+        } else if (pc.mode == 6) {
+            precise float centered = x[i] - bias[i % pc.C];
+            y[i] = centered * weight[i % pc.C];
         }
     }
 }

@@ -4,19 +4,25 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
 
 // 32x32 output tile. Dispatch (ceil(N / 32), ceil(M / 32), 1).
 // Runtime selects this kernel for 16x16x16 FP16/FP32 CoopMat and subgroup size 32.
 layout(local_size_x = 128) in;
 
 layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 0) readonly buffer X4 { vec4 x4[]; };
 layout(std430, binding = 1) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer W16 { f16vec4 w16[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
 
 layout(push_constant) uniform Push { int M; int N; int K; int dtype; } pc;
+layout(constant_id = 0) const int WEIGHT_DTYPE = -1;
 
 #include "../epilogue/codec_common.glsl"
 
+// The host specializes for dense FP16 only when K and N are matrix-aligned.
+const bool DENSE_F16 = WEIGHT_DTYPE == DTYPE_F16;
 const uint TILE_M = 32u;
 const uint TILE_N = 32u;
 const uint TILE_K = 32u;
@@ -28,13 +34,18 @@ shared f16vec4 tile_x[2u * TILE_M * K_STRIDE];
 shared f16vec4 tile_w[2u * TILE_N * K_STRIDE];
 shared vec4 tile_y[TILE_M * TILE_N / VECTOR];
 
-void load_inputs(uint slot, uint m_base, uint n_base, uint k_base, uint stride, uvec2 block) {
+void load_inputs(uint slot, uint m_base, uint n_base, uint k_base, int dtype, uint stride, uvec2 block) {
     uint t = gl_LocalInvocationID.x;
     for (uint i = t; i < TILE_M * K_STRIDE; i += gl_WorkGroupSize.x) {
         uint row = i / K_STRIDE;
         uint m = m_base + row;
         uint n = n_base + row;
         uint k = k_base + (i % K_STRIDE) * VECTOR;
+        if (DENSE_F16) {
+            tile_x[slot * TILE_M * K_STRIDE + i] = m < uint(pc.M) && k < uint(pc.K)
+                ? f16vec4(x4[(m * uint(pc.K) + k) / VECTOR]) : f16vec4(0.0);
+            continue;
+        }
         vec4 a = vec4(0.0);
         vec4 b = vec4(0.0);
         for (uint j = 0u; j < VECTOR; ++j) {
@@ -43,8 +54,8 @@ void load_inputs(uint slot, uint m_base, uint n_base, uint k_base, uint stride, 
             }
         }
         if (n < uint(pc.N) && stride != 0u) {
-            if (k < uint(pc.K)) b.xy = dequantize_weight_pair(pc.dtype, n * stride, k, uint(pc.K), block);
-            if (k + 2u < uint(pc.K)) b.zw = dequantize_weight_pair(pc.dtype, n * stride, k + 2u, uint(pc.K), block);
+            if (k < uint(pc.K)) b.xy = dequantize_weight_pair(dtype, n * stride, k, uint(pc.K), block);
+            if (k + 2u < uint(pc.K)) b.zw = dequantize_weight_pair(dtype, n * stride, k + 2u, uint(pc.K), block);
         }
         tile_x[slot * TILE_M * K_STRIDE + i] = f16vec4(a);
         tile_w[slot * TILE_N * K_STRIDE + i] = f16vec4(b);
@@ -53,16 +64,23 @@ void load_inputs(uint slot, uint m_base, uint n_base, uint k_base, uint stride, 
 
 #define ACCUMULATOR coopmat<float, gl_ScopeSubgroup, CM, CM, gl_MatrixUseAccumulator>
 
-void multiply_tile(inout ACCUMULATOR sum, uint slot, uint subtile) {
+void multiply_tile(inout ACCUMULATOR sum, uint slot, uint subtile, uint n_base, uint k_base) {
     uint row = subtile / 2u * CM;
     uint col = subtile % 2u * CM;
+    if (DENSE_F16 && n_base + col >= uint(pc.N)) return;
     for (uint k = 0u; k < TILE_K; k += CM) {
+        if (DENSE_F16 && k_base + k >= uint(pc.K)) break;
         coopmat<float16_t, gl_ScopeSubgroup, CM, CM, gl_MatrixUseA> a;
         coopmat<float16_t, gl_ScopeSubgroup, CM, CM, gl_MatrixUseB> b;
         coopMatLoad(a, tile_x, (slot * TILE_M + row) * K_STRIDE + k / VECTOR,
                     K_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(b, tile_w, (slot * TILE_N + col) * K_STRIDE + k / VECTOR,
-                    K_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        if (DENSE_F16) {
+            coopMatLoad(b, w16, ((n_base + col) * uint(pc.K) + k_base + k) / VECTOR,
+                        uint(pc.K) / VECTOR, gl_CooperativeMatrixLayoutColumnMajor);
+        } else {
+            coopMatLoad(b, tile_w, (slot * TILE_N + col) * K_STRIDE + k / VECTOR,
+                        K_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        }
         sum = coopMatMulAdd(a, b, sum);
     }
 }
@@ -75,12 +93,13 @@ void store_tile(ACCUMULATOR sum, uint subtile) {
 }
 
 void main() {
-    load_codec_grid(pc.dtype);
+    int dtype = WEIGHT_DTYPE < 0 ? pc.dtype : WEIGHT_DTYPE;
+    if (!DENSE_F16) load_codec_grid(dtype);
 
     uint m_base = gl_WorkGroupID.y * TILE_M;
     uint n_base = gl_WorkGroupID.x * TILE_N;
-    uint stride = row_bytes_for_dtype(pc.dtype, pc.K);
-    uvec2 block = weight_block_layout(pc.dtype);
+    uint stride = row_bytes_for_dtype(dtype, pc.K);
+    uvec2 block = weight_block_layout(dtype);
     uint first_tile = gl_SubgroupID;
     uint second_tile = first_tile + gl_NumSubgroups;
     ACCUMULATOR sum0 = ACCUMULATOR(0.0);
@@ -89,17 +108,17 @@ void main() {
     uint slot = 0u;
     uint K = uint(pc.K);
     if (K != 0u) {
-        load_inputs(slot, m_base, n_base, 0u, stride, block);
+        load_inputs(slot, m_base, n_base, 0u, dtype, stride, block);
         barrier();
     }
 
     for (uint k = 0u; k < K; k += TILE_K) {
         bool has_next = k + TILE_K < K;
-        if (has_next) load_inputs(slot ^ 1u, m_base, n_base, k + TILE_K, stride, block);
+        if (has_next) load_inputs(slot ^ 1u, m_base, n_base, k + TILE_K, dtype, stride, block);
 
         // A 64-lane subgroup owns two subtiles, a 32-lane subgroup owns one.
-        if (first_tile < 4u) multiply_tile(sum0, slot, first_tile);
-        if (second_tile < 4u) multiply_tile(sum1, slot, second_tile);
+        if (first_tile < 4u) multiply_tile(sum0, slot, first_tile, n_base, k);
+        if (second_tile < 4u) multiply_tile(sum1, slot, second_tile, n_base, k);
         if (has_next) barrier();
         slot ^= 1u;
     }

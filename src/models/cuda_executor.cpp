@@ -13,6 +13,14 @@
 namespace fusionrt {
 namespace {
 
+void apply_device_tuning(CudaContext& ctx) {
+    const auto& profile = ctx.device_profile();
+    ctx.cost_hardware().preferred_mmq_tile = {profile.preferred_mmq_tile_m, profile.preferred_mmq_tile_n};
+    const auto gemv = select_cuda_gemv(profile);
+    ctx.set_preferred_gemv_geometry({gemv.warps, gemv.rows_per_warp});
+    ctx.set_mmq_crossover_m(gemv.mmq_crossover_m);
+}
+
 constexpr int kPrefillCarrySlots = 8;
 constexpr int kMaxDecodeSplits = 128;
 
@@ -229,6 +237,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                                          std::span<const InputEmbedding> inputs_embeds,
                                          const std::atomic_bool* cancel) {
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
+    apply_device_tuning(ctx);
     const int H = static_cast<int>(weights_.embeddings().shape[1]);
     auto& arena = ctx.scratch_arena();
     struct RestoreArena {
@@ -349,6 +358,7 @@ void CudaExecutor::save_prefix_checkpoint(CudaContext& ctx, int tokens, const Te
 std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vector<int32_t>& prompt,
                                                bool fused, int* prefilled_tokens, LayerTrace* trace,
                                                OpTrace* op_trace, const std::atomic_bool* cancel) {
+    if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
     const int length = static_cast<int>(prompt.size());
     try {
         auto [prefix, checkpoint_pages] = sessions_.prepare_prefix(ctx, prompt, fused, !trace && !op_trace,
@@ -357,7 +367,7 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
             try {
                 ensure_kv(ctx, prefix, length);
             } catch (const KvVramExhausted&) {
-                sessions_.reset_kv_and_state(ctx);
+                sessions_.reset_kv_and_state(ctx, false);
                 prefix = 0;
             }
         }
@@ -729,7 +739,8 @@ struct CudaExecutor::Bench {
     explicit Bench(const MiniGraph& ir) : ws(ir) {}
 };
 
-CudaExecutor::Request<CudaExecutor::Bench> CudaExecutor::begin_bench(CudaContext&, int pp) {
+CudaExecutor::Request<CudaExecutor::Bench> CudaExecutor::begin_bench(CudaContext& ctx, int pp) {
+    apply_device_tuning(ctx);
     Request<Bench> bench(new Bench(weights_.fused_ir()), [](Bench* p) { delete p; });
     void* host_ptr = nullptr;
     bench->logits_bytes = work_.logits.nbytes();

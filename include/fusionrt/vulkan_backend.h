@@ -103,6 +103,7 @@ struct VkBatchDispatch {
     const void* push_data = nullptr;
     uint32_t push_size = 0;
     std::vector<VkBufferCopy> copies;  // Relative to buffers[0] and buffers[1].
+    std::optional<uint32_t> specialization;  // Value for specialization constant ID 0.
 };
 
 class VkContext {
@@ -117,6 +118,7 @@ public:
     VkQueue queue() const { return queue_; }
 
     bool supports_coopmat() const { return info_.coop_mat.supported && info_.has_fp16_int8; }
+    bool supports_int_dot() const { return int_dot_; }
     uint32_t subgroup_size() const { return info_.subgroup_size; }
     void set_device_profile(const DeviceProfile& profile) { profile_ = profile; }
     const DeviceProfile& device_profile() const { return profile_; }
@@ -167,6 +169,8 @@ public:
 
 private:
     struct BatchCache;
+    const VkPipelineEntry& get_pipeline_with_specialization(const std::string& shader_name, uint32_t num_bindings,
+                                                           uint32_t push_bytes, std::optional<uint32_t> specialization);
     double dispatch_cached(const std::vector<VkBatchDispatch>& dispatches, bool measure_timestamp);
     void record_batch(const std::vector<VkBatchDispatch>& dispatches, bool timed);
     VkDeviceSize available_device_bytes(uint32_t memory_type) const;
@@ -195,6 +199,7 @@ private:
     size_t last_batch_barriers_ = 0;
 
     VkDeviceInfo info_;
+    bool int_dot_ = false;
     DeviceProfile profile_;
     std::optional<DType> kv_dtype_;
     int prefill_batch_ = 512;

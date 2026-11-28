@@ -70,6 +70,7 @@ public:
 
     std::optional<Admission> observe(std::span<const int32_t> routes, std::span<const int32_t> expert_to_slot,
         const CostHardware& hw, size_t expert_bytes, int weight_copies) {
+        if (admission_paused_) return {};
         for (auto& value : heat_) value *= decay_;
         int32_t candidate = -1;
         for (const auto expert : routes) {
@@ -105,11 +106,13 @@ public:
 
     uint64_t moves() const { return moves_; }
     uint64_t moved_bytes() const { return moved_bytes_; }
+    void set_admission_paused(bool paused) { admission_paused_ = paused; }
 
 private:
     std::vector<int32_t> slot_to_expert_;
     std::vector<double> heat_;
     double decay_;
+    bool admission_paused_ = false;
     uint64_t moves_ = 0, moved_bytes_ = 0;
 };
 

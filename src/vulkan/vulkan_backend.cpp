@@ -332,6 +332,16 @@ void VkContext::create_instance_and_device(uint32_t device_index) {
 
     VkPhysicalDeviceVulkan13Features feat13{};
     feat13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    if (info_.api_version >= VK_API_VERSION_1_3) {
+        VkPhysicalDeviceFeatures2 available{};
+        available.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        available.pNext = &feat13;
+        vkGetPhysicalDeviceFeatures2(phys_, &available);
+        int_dot_ = feat13.shaderIntegerDotProduct == VK_TRUE;
+    }
+    feat13 = {};
+    feat13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    feat13.shaderIntegerDotProduct = int_dot_;
     feat13.subgroupSizeControl = VK_TRUE;
     feat13.computeFullSubgroups = VK_TRUE;
 
@@ -776,7 +786,7 @@ double VkContext::dispatch_cached(const std::vector<VkBatchDispatch>& dispatches
         }
 
         const auto count = static_cast<uint32_t>(d.buffers.size());
-        const auto& pipe = get_pipeline(d.shader_name, count, d.push_size);
+        const auto& pipe = get_pipeline_with_specialization(d.shader_name, count, d.push_size, d.specialization);
         c.descriptor_key.clear();
         append_key(c.descriptor_key, pipe.pipeline);
         c.buffers.clear();
@@ -884,10 +894,16 @@ static uint32_t readonly_bindings(std::span<const uint32_t> spv) {
 }
 
 const VkPipelineEntry& VkContext::get_pipeline(const std::string& shader_name, uint32_t num_bindings, uint32_t push_bytes) {
+    return get_pipeline_with_specialization(shader_name, num_bindings, push_bytes, std::nullopt);
+}
+
+const VkPipelineEntry& VkContext::get_pipeline_with_specialization(const std::string& shader_name, uint32_t num_bindings,
+                                                                  uint32_t push_bytes, std::optional<uint32_t> specialization) {
     auto& key = pipeline_key_;
     key = shader_name;
     append_key(key, num_bindings);
     append_key(key, push_bytes);
+    if (specialization) append_key(key, *specialization);
     auto it = pipelines_.find(key);
     if (it != pipelines_.end()) return it->second;
 
@@ -915,8 +931,9 @@ const VkPipelineEntry& VkContext::get_pipeline(const std::string& shader_name, u
     FUSIONRT_VK_CHECK(vkCreatePipelineLayout(device_, &plci, nullptr, &entry.pipe_layout));
 
     const uint32_t sg_size = 32;
+    const uint32_t spec_value = specialization.value_or(sg_size);
     const VkSpecializationMapEntry spec_entry{0, 0, sizeof(sg_size)};
-    const VkSpecializationInfo spec_info{1, &spec_entry, sizeof(sg_size), &sg_size};
+    const VkSpecializationInfo spec_info{1, &spec_entry, sizeof(spec_value), &spec_value};
     const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req_sg{
         VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, sg_size};
 
@@ -927,6 +944,8 @@ const VkPipelineEntry& VkContext::get_pipeline(const std::string& shader_name, u
         cpci.stage.pSpecializationInfo = &spec_info;
         cpci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
         cpci.stage.pNext = &req_sg;
+    } else if (specialization) {
+        cpci.stage.pSpecializationInfo = &spec_info;
     }
     FUSIONRT_VK_CHECK(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpci, nullptr, &entry.pipeline));
 

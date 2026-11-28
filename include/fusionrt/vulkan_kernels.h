@@ -49,8 +49,12 @@ struct PushGemma {
     int mode, M, N, num_q_heads, num_kv_heads, head_dim, rot_dim, start_pos, kv_dtype, flags;
     float theta, eps, scale_a, scale_b, cap;
 };
+struct PushVision {
+    int mode, M, C, width, height, heads, merge, flags;
+    float eps, theta;
+};
 static_assert(sizeof(PushGdnChunk) == 40 && sizeof(PushMla) == 52 && sizeof(PushHadamard) == 32 &&
-              sizeof(PushMoeQuant) == 72 && sizeof(PushGemma) == 60);
+              sizeof(PushMoeQuant) == 72 && sizeof(PushGemma) == 60 && sizeof(PushVision) == 40);
 
 struct PushResidual { int n; };
 struct PushEmbed { int M, hidden, dtype; };
@@ -70,7 +74,7 @@ void append_linear_dispatch(std::vector<VkBatchDispatch>& ops,
                             std::vector<std::vector<uint8_t>>& push_storage,
                             const VkContext* ctx = nullptr);
 
-// Helper to append Pre-Norm + Linear (uses fused vec4 when F32 and K%4==0, else rmsnorm + linear)
+// Fuse F32 vec4 decode for M=1. Verification shares weights after RMSNorm.
 void append_rmsnorm_linear_dispatch(std::vector<VkBatchDispatch>& ops,
                                     const Tensor& x, const Tensor& norm_w, const Tensor& w,
                                     Tensor& x_norm_scratch, Tensor& y,

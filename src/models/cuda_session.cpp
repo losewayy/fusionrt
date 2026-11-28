@@ -1,5 +1,6 @@
 #include "cuda_session.h"
 #include "cuda_weights.h"
+#include "../core/moe_residency.h"
 #include "../core/spec_cost.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -7,8 +8,47 @@
 #include <iostream>
 #include <tuple>
 #include <unordered_set>
+#include <utility>
+#ifdef _WIN32
+#include <dxgi1_4.h>
+#include <cstring>
+#endif
 
 namespace fusionrt {
+
+namespace {
+
+RuntimeElasticityController::Memory cuda_memory_headroom(const CudaContext& ctx) {
+    RuntimeElasticityController::Memory memory;
+    if (cudaMemGetInfo(&memory.free, &memory.budget) != cudaSuccess) return {};
+#ifdef _WIN32
+    cudaDeviceProp properties{};
+    if (cudaGetDeviceProperties(&properties, ctx.info().device_id) != cudaSuccess || !properties.luidDeviceNodeMask)
+        return memory;
+    LUID luid{};
+    static_assert(sizeof(luid) == sizeof(properties.luid));
+    std::memcpy(&luid, properties.luid, sizeof(luid));
+    IDXGIFactory4* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return memory;
+    IDXGIAdapter3* adapter = nullptr;
+    const auto found = factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter));
+    factory->Release();
+    if (FAILED(found)) return memory;
+    DXGI_QUERY_VIDEO_MEMORY_INFO budget{};
+    const auto queried = adapter->QueryVideoMemoryInfo(std::countr_zero(properties.luidDeviceNodeMask),
+        DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &budget);
+    adapter->Release();
+    if (SUCCEEDED(queried) && budget.Budget) {
+        memory.free = std::min(memory.free, static_cast<size_t>(budget.Budget - std::min(budget.Budget, budget.CurrentUsage)));
+        memory.budget = std::min(memory.budget, static_cast<size_t>(budget.Budget));
+    }
+#else
+    (void)ctx;
+#endif
+    return memory;
+}
+
+}  // namespace
 
 void CudaSessionManager::set_kv_commitment_tokens(int tokens) {
     if (tokens < 0) throw std::invalid_argument("KV commitment must be nonnegative");
@@ -99,11 +139,78 @@ void CudaSessionManager::zero_cuda_gdn(CudaContext& ctx) {
     }
 }
 
-void CudaSessionManager::reset_kv_and_state(CudaContext& ctx) {
+void CudaSessionManager::reset_kv_and_state(CudaContext& ctx, bool full_reset) {
     clear_cuda_history();
     truncate(0);
     zero_cuda_gdn(ctx);
     ctx.synchronize();
+    full_reset_pending_ |= full_reset;
+}
+
+void CudaSessionManager::adjust_elasticity(CudaContext& ctx, bool fresh_prompt, bool full_reset, int requested_tokens) {
+    const bool reset = std::exchange(full_reset_pending_, false) || full_reset;
+    if (!ctx.device_profile().elastic_vram) return;
+    const auto& moe = weights_.moe_layers();
+    const bool dynamic = std::any_of(moe.begin(), moe.end(), [](const auto& layer) { return layer.dynamic_cache != nullptr; });
+    bool quantizable = false;
+    if (fresh_prompt && (cuda_kv_dtype_ == DType::F16 || kv_key_dtype(cuda_kv_dtype_) == DType::Q8_0)) {
+        const auto& layers = weights_.dense_layers();
+        quantizable = std::any_of(layers.begin(), layers.end(), [](const auto& l) { return l.kv_source_layer < 0; }) &&
+            std::all_of(layers.begin(), layers.end(), [](const auto& l) {
+                return l.kv_source_layer >= 0 || (l.cfg.mla.latent_rank == 0 && l.cfg.head_dim % 32 == 0);
+            });
+    }
+    if (!dynamic && !quantizable) return;
+    const auto now = RuntimeElasticityController::Clock::now();
+    if (!elasticity_.begin_sample(now)) return;
+    const auto memory = cuda_memory_headroom(ctx);
+    auto next = elasticity_.evaluate(memory, now, cuda_kv_dtype_, initial_kv_dtype_, true, quantizable,
+                                     dynamic, false, reset);
+    if (!next) return;
+
+    const auto previous = cuda_kv_dtype_;
+    if (previous != initial_kv_dtype_ && next->kv_dtype == initial_kv_dtype_) {
+        size_t page_bytes = 0;
+        for (auto kv : active().kv) {
+            if (!kv.pages) continue;
+            kv.dtype = initial_kv_dtype_;
+            kv.plane_bytes = row_nbytes(kv_key_dtype(kv.dtype), kv.elements);
+            page_bytes += kv.page_bytes();
+        }
+        const size_t needed = static_cast<size_t>(1 + (requested_tokens - 1) / kKvPageTokens) * page_bytes;
+        const auto budget = cuda_kv_pool_.vram_budget_bytes();
+        const auto headroom = memory.free - elasticity_.reserve(memory.budget);
+        if ((budget && needed > budget) || needed > headroom + cuda_kv_pool_.reserved_bytes())
+            next->kv_dtype = previous;
+    }
+    if (next->kv_dtype != previous) {
+        ctx.synchronize();
+        invalidate_graph_();
+        clear_histories();
+        for (auto& slot : cuda_slots_) {
+            if (!slot) continue;
+            cuda_kv_pool_.truncate(slot->pages, 0);
+            for (auto& kv : slot->kv) {
+                if (!kv.pages) continue;
+                kv.dtype = next->kv_dtype;
+                kv.plane_bytes = row_nbytes(kv_key_dtype(kv.dtype), kv.elements);
+            }
+        }
+        cuda_kv_pool_.release();
+        cuda_kv_dtype_ = next->kv_dtype;
+        zero_cuda_gdn(ctx);
+    }
+    const bool admission_changed = next->pause_admission != elasticity_.admission_paused();
+    if (admission_changed) {
+        for (const auto& layer : moe)
+            if (layer.dynamic_cache) layer.dynamic_cache->set_admission_paused(next->pause_admission);
+    }
+    if (next->kv_dtype == previous && !admission_changed) return;
+    elasticity_.commit(*next, now);
+    std::clog << "Elasticity: CUDA free=" << memory.free << " reserve=" << elasticity_.reserve(memory.budget);
+    if (next->kv_dtype != previous) std::clog << ", KV " << dtype_name(previous) << " -> " << dtype_name(next->kv_dtype);
+    if (admission_changed) std::clog << ", MoE admission " << (next->pause_admission ? "paused" : "resumed");
+    std::clog << '\n';
 }
 
 size_t CudaSessionManager::cuda_kv_page_bytes() const {
@@ -133,7 +240,7 @@ void CudaSessionManager::validate_cuda_kv_capacity(int tokens) const {
 
 void CudaSessionManager::promote_cuda_expert_slabs(CudaContext& ctx, int budgeted_tokens,
                                                    std::span<CudaSparseMoELayer> moe_layers) {
-    if (expert_slabs_.empty()) return;
+    if (expert_slabs_.empty() || elasticity_.admission_paused()) return;
     if (cuda_kv_pool_.bytes() < cuda_kv_pool_.reserved_bytes()) {
         ctx.synchronize();
         cuda_kv_pool_.release_unused_tail();
@@ -474,6 +581,9 @@ void CudaSessionManager::configure_placement(DType dtype, size_t kv_budget) {
 
 void CudaSessionManager::start_sessions(DType dtype, size_t slab_count) {
     cuda_kv_dtype_ = dtype;
+    initial_kv_dtype_ = dtype;
+    elasticity_ = {};
+    full_reset_pending_ = false;
     if (slab_count) expert_slabs_.resize(slab_count);
     cuda_slots_[0] = make_cuda_session();
 }

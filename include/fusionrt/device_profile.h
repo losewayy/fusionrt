@@ -30,6 +30,15 @@ struct DeviceProfile {
     double pcie_d2h_gbps = 0;
     double pcie_latency_us = 0;
 
+    int preferred_mmq_tile_m = 0;
+    int preferred_mmq_tile_n = 0;
+    int preferred_vk_gemv_rows = 0;
+    bool vk_supports_int_dot = false;
+    bool calibrated = false;
+
+    // Runtime policy supplied by the caller, outside the profile file format.
+    bool elastic_vram = true;
+
     // An empty path checks FUSIONRT_DEVICE_PROFILE, then uses built-in defaults.
     static DeviceProfile load(std::string path = {});
 };
