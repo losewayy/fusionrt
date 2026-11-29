@@ -60,7 +60,7 @@ public:
     void end_ple();
     void collect(int first, int end, int rows, int pos, int start_pos, bool compute_logits, bool all_logits,
                  const int* image_bounds, const std::vector<CudaDenseGQALayer>& dense_layers,
-                 const std::vector<CudaKvView>& kv_states);
+                 const std::vector<CudaKvView>& kv_states, const std::vector<CudaSparseMoELayer>& moe_layers);
 
 private:
     double elapsed(size_t node) const;

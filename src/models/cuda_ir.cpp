@@ -750,7 +750,7 @@ void execute_ir_graph_cuda(
     }
     if constexpr (Observe) {
         observer->collect(first_node, num_nodes, M, pos_host, start_pos, compute_logits, all_logits,
-                          pos_dev ? nullptr : image_bounds, dense_layers, kv_states);
+                          pos_dev ? nullptr : image_bounds, dense_layers, kv_states, moe_layers);
     }
     if (segment && segment->boundary) {
         const auto& output = bufs[segment->boundary_value];

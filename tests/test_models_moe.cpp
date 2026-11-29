@@ -951,6 +951,22 @@ void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
         if (eager_logits != mixed.forward_token_cuda(ctx, 1, 0, true, true))
             throw std::runtime_error("CUDA MoE prefix graph must preserve logits");
         std::cout << "  [PASS] MoE full/hybrid/CPU prefix Graph logits and 8/8 token parity\n";
+
+        constexpr int prefill_rows = 3;
+        OpTrace trace;
+        mixed.bench_model_cuda(ctx, prefill_rows, 0, 1, false, &trace);
+        size_t traced = 0;
+        for (const auto& op : trace.ops) {
+            if (!op.moe) continue;
+            const auto& layer = mixed.moe_layers().at(traced++);
+            const int64_t h = layer.cfg.hidden_size, inter = layer.cfg.intermediate_size;
+            const int64_t projections = h * layer.cfg.num_experts +
+                3 * h * (inter * layer.cfg.top_k + layer.cfg.shared_intermediate_size);
+            if (op.flops != 2 * prefill_rows * projections || op.compute_class != "mixed")
+                throw std::runtime_error("CUDA MoE trace must count router and all active expert projections");
+        }
+        if (traced != mixed.moe_layers().size())
+            throw std::runtime_error("CUDA prefill trace must include every MoE layer");
     }
 
     // 5b. Sparse MoE all-GPU vs partial CPU-offload parity

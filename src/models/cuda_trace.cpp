@@ -26,7 +26,8 @@ const char* linear_compute_class(CudaLinearExecution execution) {
 }
 
 static OpTiming operator_work(const IRNode& node, int rows, int pos, const CudaDenseGQALayer* dense,
-                               DType kv_dtype, const CudaNodeObservation& observation) {
+                               DType kv_dtype, const CudaSparseMoELayer* moe_layer,
+                               const CudaNodeObservation& observation) {
     const auto& gqa = observation.gqa;
     const auto mla_splits = observation.mla_splits;
     const auto linear_execution = observation.linear.execution;
@@ -229,6 +230,13 @@ static OpTiming operator_work(const IRNode& node, int rows, int pos, const CudaD
             compute_class = "mixed";
             execution = moe.cpu_bytes ? (moe.grouped_routes ? "cuda_grouped_cpu_moe" : "cuda_cpu_moe") :
                         moe.grouped_routes ? "cuda_grouped_moe" : "cuda_indexed_moe";
+            const auto& cfg = moe_layer->cfg;
+            // Count logical matmul work for the router and the selected experts,
+            // independent of whether the experts run on the GPU or CPU.
+            const int64_t routed_cols = 3LL * cfg.top_k * cfg.intermediate_size;
+            const int64_t shared_cols = cfg.has_shared_expert ?
+                3LL * cfg.shared_intermediate_size + (moe_layer->shared_gate_w.data != nullptr) : 0;
+            work.flops = 2 * m * cfg.hidden_size * (cfg.num_experts + routed_cols + shared_cols);
             // Mixed traffic is available only by engine.
             work.bytes = work.working_set_bytes = 0;
             break;
@@ -299,7 +307,8 @@ double CudaTraceObserver::elapsed(size_t index) const {
 void CudaTraceObserver::collect(int first, int end, int rows, int pos, int start_pos, bool compute_logits,
                                 bool all_logits, const int* image_bounds,
                                 const std::vector<CudaDenseGQALayer>& dense_layers,
-                                const std::vector<CudaKvView>& kv_states) {
+                                const std::vector<CudaKvView>& kv_states,
+                                const std::vector<CudaSparseMoELayer>& moe_layers) {
     if (!timer_) return;
     std::vector<int> image_mask;
     if (image_bounds && rows > 1) {
@@ -336,8 +345,9 @@ void CudaTraceObserver::collect(int first, int end, int rows, int pos, int start
                                            image_mask.empty() ? nullptr : image_mask.data());
                 kv_dtype = kv_states[dense->kv_source_layer >= 0 ? dense->kv_source_layer : node.layer_index].dtype;
             }
+            const auto* moe = node.op == OpKind::MOE_FFN_BLOCK ? &moe_layers[node.layer_index] : nullptr;
             work = operator_work(node, node.output_logits && !all_logits ? 1 : rows, start_pos, dense,
-                                 kv_dtype, observation);
+                                 kv_dtype, moe, observation);
         }
         work.total_ms = elapsed(i);
         trace_->add(std::move(work));
