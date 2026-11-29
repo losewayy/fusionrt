@@ -5,13 +5,10 @@
 #if !defined(FUSIONRT_HAS_NVFP4) || FUSIONRT_HAS_NVFP4
 
 #include "../context_id.h"
+#include "nvfp4_quantize.cuh"
 
 #include <cublasLt.h>
 #include <cuda.h>
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_fp4.h>
-#include <cuda_fp8.h>
 
 #include <algorithm>
 #include <cmath>
@@ -19,36 +16,19 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <type_traits>
 #include <unordered_map>
 
 namespace fusionrt::cuda_ops {
 namespace {
 
-constexpr int kScaleBlock = 16;
-constexpr int kTileRows = 128;
-constexpr int kTileCols = 4;
-constexpr int kThreads = 256;
-constexpr int kQuantLanes = 4;
 constexpr int kReduceBlocks = 512;
 constexpr int kOutputTileRows = 1024;
 constexpr size_t kWorkspaceAlignment = 256;
 constexpr size_t kLtWorkspaceBytes = 16 * 1024 * 1024;
-constexpr float kE2M1Max = 6.0f;
-constexpr float kE4M3Max = 448.0f;
-
-void check_cuda(cudaError_t status, const char* operation) {
-    if (status != cudaSuccess)
-        throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
-}
 
 void check_lt(cublasStatus_t status, const char* operation) {
     if (status != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error(std::string(operation) + ": " + cublasLtGetStatusName(status));
-}
-
-__host__ __device__ bool aligned(const void* ptr, size_t alignment) {
-    return (reinterpret_cast<uintptr_t>(ptr) & (alignment - 1)) == 0;
 }
 
 void require_buffer(const void* ptr, size_t alignment, const char* name) {
@@ -70,94 +50,11 @@ size_t float_bytes(DType dtype) {
     }
 }
 
-template<class Fn>
-void visit_float_dtype(DType dtype, Fn&& fn) {
-    switch (dtype) {
-        case DType::F32: return fn.template operator()<DType::F32>();
-        case DType::F16: return fn.template operator()<DType::F16>();
-        case DType::BF16: return fn.template operator()<DType::BF16>();
-        default: throw std::invalid_argument("Unsupported NVFP4 floating-point dtype");
-    }
-}
-
-template<DType Type>
-using Element = std::conditional_t<Type == DType::F32, float, uint16_t>;
-
-template<DType Type>
-__device__ float to_float(Element<Type> value) {
-    if constexpr (Type == DType::F32) return value;
-    if constexpr (Type == DType::F16) return __half2float(__ushort_as_half(value));
-    if constexpr (Type == DType::BF16) return __uint_as_float(static_cast<uint32_t>(value) << 16);
-}
-
 template<DType Type>
 __device__ Element<Type> from_float(float value) {
     if constexpr (Type == DType::F32) return value;
     if constexpr (Type == DType::F16) return __half_as_ushort(__float2half_rn(value));
     if constexpr (Type == DType::BF16) return __bfloat16_as_ushort(__float2bfloat16_rn(value));
-}
-
-template<DType Type>
-__device__ void load_four(const Element<Type>* src, float (&v)[4]) {
-    if (aligned(src, 4 * sizeof(*src))) {
-        if constexpr (Type == DType::F32) {
-            const float4 data = *reinterpret_cast<const float4*>(src);
-            v[0] = data.x;
-            v[1] = data.y;
-            v[2] = data.z;
-            v[3] = data.w;
-        } else {
-            const uint2 data = *reinterpret_cast<const uint2*>(src);
-            v[0] = to_float<Type>(static_cast<uint16_t>(data.x));
-            v[1] = to_float<Type>(static_cast<uint16_t>(data.x >> 16));
-            v[2] = to_float<Type>(static_cast<uint16_t>(data.y));
-            v[3] = to_float<Type>(static_cast<uint16_t>(data.y >> 16));
-        }
-    } else {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = to_float<Type>(src[i]);
-    }
-}
-
-size_t round_up(size_t value, size_t multiple) {
-    return (value + multiple - 1) / multiple * multiple;
-}
-
-unsigned launch_blocks(size_t items, size_t items_per_cta, unsigned limit = 65535) {
-    return static_cast<unsigned>(std::min((items - 1) / items_per_cta + 1, size_t{limit}));
-}
-
-struct ScaleLayout {
-    size_t padded_rows;
-    int padded_cols;
-
-    size_t bytes() const { return padded_rows * padded_cols; }
-};
-
-ScaleLayout scale_layout(int rows, int cols) {
-    if (rows < 0 || cols < 0 || cols % kScaleBlock)
-        throw std::invalid_argument("NVFP4 requires nonnegative dimensions and complete 16-element blocks");
-    return {round_up(rows, kTileRows), static_cast<int>(round_up(cols / kScaleBlock, kTileCols))};
-}
-
-__device__ size_t scale_offset(size_t row, int block, int padded_cols) {
-    const size_t tile = row / kTileRows * (padded_cols / kTileCols) + block / kTileCols;
-    return tile * (kTileRows * kTileCols) + row % 32 * 16
-           + row % kTileRows / 32 * kTileCols + block % kTileCols;
-}
-
-__device__ float decode_scale(uint8_t value) {
-    __nv_fp8_e4m3 scale;
-    scale.__x = value & 0x7fu;
-    return static_cast<float>(scale);
-}
-
-__device__ float finite_or_zero(float value) {
-    return isfinite(value) ? value : 0.0f;
-}
-
-__device__ uint8_t pack_pair(float first, float second) {
-    return __nv_fp4x2_e2m1(make_float2(second, first)).__x;
 }
 
 __global__ void swizzle_scales(const uint8_t* in, uint8_t* out, int rows, int cols,
@@ -172,79 +69,28 @@ __global__ void swizzle_scales(const uint8_t* in, uint8_t* out, int rows, int co
     }
 }
 
-template<DType Type>
-__global__ void quantize(const Element<Type>* x, float global_scale, const float* dynamic_scale,
-                         uint8_t* qdata, uint8_t* scales, int rows, int cols, int packed_stride,
-                         ScaleLayout layout) {
-    const float tensor_scale = dynamic_scale ? *dynamic_scale : global_scale;
-    const size_t thread = blockIdx.x * blockDim.x + threadIdx.x;
-    const size_t threads = gridDim.x * blockDim.x;
-    const int packed_blocks = packed_stride / (kScaleBlock / 2);
-    const size_t count = static_cast<size_t>(rows) * packed_blocks;
-    const int lane = threadIdx.x % kQuantLanes;
-    const unsigned mask = 0xfu << ((threadIdx.x & 31) - lane);
-    const int num_blocks = cols / kScaleBlock;
-    for (size_t i = thread / kQuantLanes; i < count; i += threads / kQuantLanes) {
-        const size_t row = i / packed_blocks;
-        const int block = static_cast<int>(i % packed_blocks);
-        const size_t packed_offset = i * (kScaleBlock / 2) + lane * 2;
-        uint8_t scale = 0;
-        if (block < num_blocks) {
-            float values[4];
-            load_four<Type>(x + row * cols + block * kScaleBlock + lane * 4, values);
-            float amax = 0.0f;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                values[j] = finite_or_zero(values[j]);
-                amax = fmaxf(amax, fabsf(values[j]));
-            }
-            amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1, kQuantLanes));
-            amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 2, kQuantLanes));
-            scale = __nv_fp8_e4m3(fminf((amax / kE2M1Max) / tensor_scale, kE4M3Max)).__x;
-            const float total_scale = decode_scale(scale) * tensor_scale;
-            if (total_scale > 0.0f) {
-#pragma unroll
-                for (int j = 0; j < 4; ++j) values[j] /= total_scale;
-                qdata[packed_offset] = pack_pair(values[0], values[1]);
-                qdata[packed_offset + 1] = pack_pair(values[2], values[3]);
-            } else {
-                qdata[packed_offset] = 0;
-                qdata[packed_offset + 1] = 0;
-            }
-        } else {
-            qdata[packed_offset] = 0;
-            qdata[packed_offset + 1] = 0;
-        }
-        if (lane == 0) scales[scale_offset(row, block, layout.padded_cols)] = scale;
-    }
-
-    // Clear scale-only padding with one thread per byte. Active four-lane
-    // groups only visit blocks that also have packed output.
-    const int extra_cols = layout.padded_cols - packed_blocks;
-    if (extra_cols) {
-        for (size_t i = thread; i < static_cast<size_t>(rows) * extra_cols; i += threads) {
-            const int col = packed_blocks + static_cast<int>(i % extra_cols);
-            scales[scale_offset(i / extra_cols, col, layout.padded_cols)] = 0;
-        }
-    }
-    for (size_t i = thread; i < (layout.padded_rows - rows) * layout.padded_cols; i += threads) {
-        const size_t row = rows + i / layout.padded_cols;
-        const int col = static_cast<int>(i % layout.padded_cols);
-        scales[scale_offset(row, col, layout.padded_cols)] = 0;
-    }
-}
-
 void launch_quantize(const void* x, DType dtype, float global, const float* dynamic_scale,
                      uint8_t* qdata, uint8_t* scales, int rows, int cols, int packed_stride,
-                     ScaleLayout layout, cudaStream_t stream) {
-    const size_t packed_blocks = static_cast<size_t>(rows) * (packed_stride / (kScaleBlock / 2));
-    const unsigned blocks = launch_blocks(packed_blocks * kQuantLanes + layout.bytes() - packed_blocks, kThreads);
-    visit_float_dtype(dtype, [&]<DType Type> {
-        quantize<Type><<<blocks, kThreads, 0, stream>>>(
-            static_cast<const Element<Type>*>(x), global, dynamic_scale, qdata, scales,
-            rows, cols, packed_stride, layout);
-    });
-    check_cuda(cudaGetLastError(), "NVFP4 quantize launch");
+                     ScaleLayout layout, int device, cudaStream_t stream) {
+#ifdef FUSIONRT_NVFP4_SM120_QUANT
+    if (device < 0) check_cuda(cudaGetDevice(&device), "cudaGetDevice");
+    static thread_local int previous_device = -1;
+    static thread_local bool native = false;
+    if (device != previous_device) {
+        int major = 0, minor = 0;
+        check_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device), "NVFP4 major");
+        check_cuda(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device), "NVFP4 minor");
+        native = major == 12 && minor == 0;
+        previous_device = device;
+    }
+    if (native) {
+        launch_sm120_nvfp4_quantize(x, dtype, global, dynamic_scale, qdata, scales, rows, cols, packed_stride, stream);
+        return;
+    }
+#else
+    (void)device;
+#endif
+    launch_quantize_kernel(x, dtype, global, dynamic_scale, qdata, scales, rows, cols, packed_stride, layout, stream);
 }
 
 template<DType Type>
@@ -501,7 +347,7 @@ void nvfp4_quantize_2d(const void* x, DType x_dtype, float global_scale, uint8_t
     require_buffer(qdata_out, 1, "packed output");
     require_buffer(block_scales_swizzled_out, 1, "scale output");
     launch_quantize(x, x_dtype, global_scale, nullptr, qdata_out, block_scales_swizzled_out,
-                    M, K, K / 2, layout, stream);
+                    M, K, K / 2, layout, -1, stream);
 }
 
 void nvfp4_swizzle_scales(const uint8_t* linear_scales, uint8_t* swizzled_scales,
@@ -585,7 +431,7 @@ void nvfp4_linear(const void* x, DType x_dtype, const uint8_t* w_qdata,
     auto* x_scales = buf + ws.x_scales;
     const auto x_layout = scale_layout(M, K);
     launch_quantize(x, x_dtype, x_global_scale, scalars ? &scalars->global_scale : nullptr,
-                    qx, x_scales, M, K, ws.padded_k / 2, x_layout, stream);
+                    qx, x_scales, M, K, ws.padded_k / 2, x_layout, device, stream);
 
     if (ws.padded_n != N || ws.padded_k != K) {
         const int padded_blocks = ws.padded_k / kScaleBlock;

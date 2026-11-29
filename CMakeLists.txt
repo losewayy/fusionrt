@@ -121,6 +121,23 @@ if(FUSIONRT_ENABLE_CUDA)
         src/cuda/epilogue/hadamard_ops.cu
         src/cuda/epilogue/codec_moe_ops.cu
     )
+    set(nvfp4_architectures ${CMAKE_CUDA_ARCHITECTURES})
+    if(nvfp4_architectures STREQUAL "native")
+        set(nvfp4_architectures ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
+    endif()
+    if(FUSIONRT_HAS_NVFP4 AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND
+       CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.9" AND
+       nvfp4_architectures MATCHES "(^|;)(120[af]?(-real)?|all(-major)?)(;|$)")
+        # Compile the family cubin separately so the driver cannot bundle-select the
+        # generic sm_120 implementation for the native quantizer.
+        add_library(fusionrt_nvfp4_sm120 OBJECT src/cuda/matmul/nvfp4_sm120.cu)
+        set_target_properties(fusionrt_nvfp4_sm120 PROPERTIES CUDA_ARCHITECTURES OFF POSITION_INDEPENDENT_CODE ON)
+        target_include_directories(fusionrt_nvfp4_sm120 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        target_compile_options(fusionrt_nvfp4_sm120 PRIVATE --generate-code=arch=compute_120f,code=sm_120f)
+        target_sources(fusionrt_ops PRIVATE $<TARGET_OBJECTS:fusionrt_nvfp4_sm120>)
+        set_property(SOURCE src/cuda/matmul/nvfp4_gemm.cu APPEND PROPERTY
+            COMPILE_DEFINITIONS FUSIONRT_NVFP4_SM120_QUANT)
+    endif()
     target_compile_definitions(fusionrt_ops PUBLIC
         FUSIONRT_ENABLE_CUDA=1 FUSIONRT_HAS_NVFP4=${FUSIONRT_HAS_NVFP4})
     target_link_libraries(fusionrt_ops PUBLIC CUDA::cudart CUDA::cuda_driver CUDA::cublas)
