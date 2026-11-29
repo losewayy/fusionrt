@@ -228,6 +228,34 @@ void test_cuda_session_slots() {
         hybrid.arch = "hybrid";
         hybrid.num_layers = 4;
         FusionModel model(hybrid);
+        model.init_synthetic(ctx);
+        const std::vector<int32_t> original(300, 1);
+        auto branch = original;
+        std::fill(branch.begin() + 270, branch.end(), 2);
+        auto expected = model.generate_cuda(ctx, branch, 8);
+        GenerationOptions reuse;
+        reuse.reuse_prefix = true;
+        int cached = -1;
+        reuse.on_prefill = [&](int prompt, int hit) {
+            if (prompt != static_cast<int>(branch.size())) throw std::runtime_error("Unexpected prefill usage length");
+            cached = hit;
+            return true;
+        };
+        reuse.on_token = [&](int32_t) {
+            if (cached < 0) throw std::runtime_error("Output preceded prefill usage");
+            return true;
+        };
+        model.prefill_cached_cuda(ctx, original);
+        const auto actual = model.generate_cuda(ctx, branch, 8, true, false, nullptr, false, 0, -1, reuse);
+        if (actual != expected || cached != 2 * kKvPageTokens)
+            throw std::runtime_error("Single-slot late divergence must reuse the nearest GDN page and preserve greedy IDs");
+    }
+    ctx.weight_arena().reset(mark);
+    {
+        auto hybrid = cfg;
+        hybrid.arch = "hybrid";
+        hybrid.num_layers = 4;
+        FusionModel model(hybrid);
         model.set_num_slots(2);
         model.init_synthetic(ctx);
         const auto initial_ssm = model.cuda_cache_memory().ssm_bytes;
@@ -724,6 +752,20 @@ void test_dense_auto_kv_fallback() {
     if (!GgufFile::write_v3(fixture.path.string(), meta, weights, &error) ||
         !model.load_gguf(ctx, fixture.path.string(), &error, context) || model.cuda_kv_dtype() != DType::F16)
         throw std::runtime_error("Dense auto KV baseline: " + error);
+    const std::vector<int32_t> first{1, 2, 3}, second{4, 5, 6};
+    model.set_num_slots(2);
+    model.prefill_cached_cuda(ctx, first);
+    model.prefill_cached_cuda(ctx, second);
+    // Changing the requested precision applies to the next load, not to either cached slot.
+    ctx.set_kv_dtype(DType::Q8_0);
+    auto follow_up = first;
+    follow_up.push_back(7);
+    int prefilled = 0;
+    model.prefill_cached_cuda(ctx, follow_up, true, &prefilled);
+    if (model.cuda_kv_dtype() != DType::F16 || prefilled != 1)
+        throw std::runtime_error("Loaded Auto KV dtype or prefix changed between turns");
+    ctx.set_kv_dtype(std::nullopt);
+    model.set_num_slots(1);
     const size_t q8 = 2 * row_nbytes(DType::Q8_0, context * (H / 2));
     DeviceProfile profile;
     profile.vram_total_mb = (ctx.weight_arena().capacity() + ctx.scratch_arena().capacity() + 256 + q8) / 1048576.0;

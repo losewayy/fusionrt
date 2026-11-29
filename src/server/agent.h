@@ -61,11 +61,13 @@ struct AgentRequest {
     bool stream_usage = false;
 };
 
+enum class ToolSyntax { tagged_json, tagged_xml, llama_json };
+
 struct AgentPrompt {
     std::string text;
     std::string call_prefix;
     bool open_thought = false;
-    bool llama_calls = false;
+    ToolSyntax tool_syntax = ToolSyntax::tagged_json;
     std::vector<const Image*> images;
     std::vector<size_t> image_offsets;
 };
@@ -90,7 +92,8 @@ public:
 private:
     enum class Mode { text, thought, tagged, json };
     void emit_text(std::string_view text);
-    bool emit_call(std::string_view json);
+    bool emit_call(std::string_view payload);
+    void consume(size_t bytes);
     void drain(bool final);
 
     const AgentRequest& request_;
@@ -99,10 +102,13 @@ private:
     TextSink thought_;
     std::string pending_;
     Mode mode_ = Mode::text;
-    size_t scanned_ = 0;
+    size_t scanned_ = 0, payload_start_ = 0, injected_ = 0;
     int depth_ = 0;
+    enum class Tagged { undecided, json, xml, parameter };
+    Tagged tagged_ = Tagged::undecided;
+    ToolSyntax syntax_;
     bool quoted_ = false, escape_ = false;
-    bool llama_calls_ = false, explicit_json_ = false, saw_text_ = false, truncated_call_ = false;
+    bool saw_text_ = false, truncated_call_ = false;
 };
 
 enum class Finish { stop, length, truncated_tool_call, stop_sequence, cancelled };
@@ -115,7 +121,7 @@ using OutputBlock = std::variant<std::string, ToolCall, Thought>;
 
 struct AgentResult {
     std::vector<OutputBlock> output;
-    int input_tokens = 0, output_tokens = 0;
+    int input_tokens = 0, cached_input_tokens = 0, output_tokens = 0;
     Finish finish = Finish::stop;
     std::string stop_sequence;
 
@@ -128,7 +134,8 @@ class AgentResponse {
 public:
     AgentResponse(Protocol protocol, std::string id, std::string model, int64_t created,
                   bool stream_usage, EventSink event = {});
-    void start(int input_tokens);
+    void start(int input_tokens, int cached_input_tokens = 0);
+    void set_input_usage(int input_tokens, int cached_input_tokens);
     void text(std::string_view text);
     void thought(std::string_view text);
     void call(ToolCall call);

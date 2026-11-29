@@ -18,7 +18,7 @@ struct CudaLoadHooks {
     std::function<void(DType, size_t)> set_placement;
     std::function<void(CudaArena&, int, int, int)> allocate_workspace;
     std::function<void(DType, size_t)> start_sessions;
-    std::function<void(CudaArena&, int, int)> allocate_mtp_hidden;
+    std::function<void(CudaArena&, int)> allocate_mtp_seed;
 };
 
 class CudaModelWeights {

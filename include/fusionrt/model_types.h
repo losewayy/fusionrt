@@ -113,6 +113,8 @@ inline void validate_token_ids(std::span<const int32_t> ids, size_t start, int v
     for (size_t i = 0; i < ids.size(); ++i) validate_token_id(ids[i], start + i, vocab_size);
 }
 
+enum class DraftFallback { none, context_limit, kv_capacity };
+
 struct GenerationStats {
     int prompt_tokens = 0;
     int generated_tokens = 0;
@@ -132,6 +134,10 @@ struct GenerationStats {
     int mtp_cutoffs = 0;
     int mtp_verify_graph_steps = 0, mtp_draft_graph_steps = 0;
     int mtp_reused_kv_rows = 0, mtp_rewound_kv_rows = 0;
+    int mtp_prefill_kv_rows = 0;
+    int draft_cached_tokens = 0, draft_prefilled_tokens = 0, draft_cutoff_position = 0;
+    double draft_prefill_ms = 0.0;
+    DraftFallback draft_fallback = DraftFallback::none;
 };
 
 struct MoeTraceWork {

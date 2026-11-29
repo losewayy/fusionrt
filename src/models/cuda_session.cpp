@@ -139,78 +139,29 @@ void CudaSessionManager::zero_cuda_gdn(CudaContext& ctx) {
     }
 }
 
-void CudaSessionManager::reset_kv_and_state(CudaContext& ctx, bool full_reset) {
+void CudaSessionManager::reset_kv_and_state(CudaContext& ctx) {
     clear_cuda_history();
     truncate(0);
     zero_cuda_gdn(ctx);
     ctx.synchronize();
-    full_reset_pending_ |= full_reset;
 }
 
-void CudaSessionManager::adjust_elasticity(CudaContext& ctx, bool fresh_prompt, bool full_reset, int requested_tokens) {
-    const bool reset = std::exchange(full_reset_pending_, false) || full_reset;
+void CudaSessionManager::adjust_elasticity(CudaContext& ctx) {
     if (!ctx.device_profile().elastic_vram) return;
     const auto& moe = weights_.moe_layers();
-    const bool dynamic = std::any_of(moe.begin(), moe.end(), [](const auto& layer) { return layer.dynamic_cache != nullptr; });
-    bool quantizable = false;
-    if (fresh_prompt && (cuda_kv_dtype_ == DType::F16 || kv_key_dtype(cuda_kv_dtype_) == DType::Q8_0)) {
-        const auto& layers = weights_.dense_layers();
-        quantizable = std::any_of(layers.begin(), layers.end(), [](const auto& l) { return l.kv_source_layer < 0; }) &&
-            std::all_of(layers.begin(), layers.end(), [](const auto& l) {
-                return l.kv_source_layer >= 0 || (l.cfg.mla.latent_rank == 0 && l.cfg.head_dim % 32 == 0);
-            });
-    }
-    if (!dynamic && !quantizable) return;
+    if (std::none_of(moe.begin(), moe.end(), [](const auto& layer) { return layer.dynamic_cache != nullptr; })) return;
     const auto now = RuntimeElasticityController::Clock::now();
     if (!elasticity_.begin_sample(now)) return;
     const auto memory = cuda_memory_headroom(ctx);
-    auto next = elasticity_.evaluate(memory, now, cuda_kv_dtype_, initial_kv_dtype_, true, quantizable,
-                                     dynamic, false, reset);
+    // KV representation belongs to model placement, not runtime pressure policy.
+    const auto next = elasticity_.evaluate(memory, now, cuda_kv_dtype_, cuda_kv_dtype_,
+                                           false, false, true, false, false);
     if (!next) return;
-
-    const auto previous = cuda_kv_dtype_;
-    if (previous != initial_kv_dtype_ && next->kv_dtype == initial_kv_dtype_) {
-        size_t page_bytes = 0;
-        for (auto kv : active().kv) {
-            if (!kv.pages) continue;
-            kv.dtype = initial_kv_dtype_;
-            kv.plane_bytes = row_nbytes(kv_key_dtype(kv.dtype), kv.elements);
-            page_bytes += kv.page_bytes();
-        }
-        const size_t needed = static_cast<size_t>(1 + (requested_tokens - 1) / kKvPageTokens) * page_bytes;
-        const auto budget = cuda_kv_pool_.vram_budget_bytes();
-        const auto headroom = memory.free - elasticity_.reserve(memory.budget);
-        if ((budget && needed > budget) || needed > headroom + cuda_kv_pool_.reserved_bytes())
-            next->kv_dtype = previous;
-    }
-    if (next->kv_dtype != previous) {
-        ctx.synchronize();
-        invalidate_graph_();
-        clear_histories();
-        for (auto& slot : cuda_slots_) {
-            if (!slot) continue;
-            cuda_kv_pool_.truncate(slot->pages, 0);
-            for (auto& kv : slot->kv) {
-                if (!kv.pages) continue;
-                kv.dtype = next->kv_dtype;
-                kv.plane_bytes = row_nbytes(kv_key_dtype(kv.dtype), kv.elements);
-            }
-        }
-        cuda_kv_pool_.release();
-        cuda_kv_dtype_ = next->kv_dtype;
-        zero_cuda_gdn(ctx);
-    }
-    const bool admission_changed = next->pause_admission != elasticity_.admission_paused();
-    if (admission_changed) {
-        for (const auto& layer : moe)
-            if (layer.dynamic_cache) layer.dynamic_cache->set_admission_paused(next->pause_admission);
-    }
-    if (next->kv_dtype == previous && !admission_changed) return;
+    for (const auto& layer : moe)
+        if (layer.dynamic_cache) layer.dynamic_cache->set_admission_paused(next->pause_admission);
     elasticity_.commit(*next, now);
-    std::clog << "Elasticity: CUDA free=" << memory.free << " reserve=" << elasticity_.reserve(memory.budget);
-    if (next->kv_dtype != previous) std::clog << ", KV " << dtype_name(previous) << " -> " << dtype_name(next->kv_dtype);
-    if (admission_changed) std::clog << ", MoE admission " << (next->pause_admission ? "paused" : "resumed");
-    std::clog << '\n';
+    std::clog << "Elasticity: CUDA free=" << memory.free << " reserve=" << elasticity_.reserve(memory.budget)
+              << ", MoE admission " << (next->pause_admission ? "paused" : "resumed") << '\n';
 }
 
 size_t CudaSessionManager::cuda_kv_page_bytes() const {
@@ -385,6 +336,14 @@ void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, cons
                                               const Tensor& mtp_hidden) {
     auto& slot = active();
     if (slot.gdn.empty() && !mtp_hidden.data) return;
+    const size_t logits_bytes = logits ? logits->nbytes() : 0;
+    const size_t mtp_hidden_bytes = mtp_hidden.data ? mtp_hidden.nbytes() : 0;
+    const size_t snapshot_bytes = slot.ssm_bytes + logits_bytes + mtp_hidden_bytes;
+    const auto memory = cuda_memory_headroom(ctx);
+    const auto budget = cuda_kv_pool_.vram_budget_bytes();
+    const auto committed_growth = budget - std::min(budget, cuda_kv_pool_.reserved_bytes() + expert_slab_bytes_);
+    const size_t reserve = wddm_residency_reserve(memory.budget) + committed_growth;
+    if (memory.free < reserve || snapshot_bytes > memory.free - reserve) return;
     constexpr size_t max_checkpoints = 6;
     auto& checkpoints = slot.checkpoints;
     std::erase_if(checkpoints, [=](const auto& entry) { return entry.tokens == tokens; });
@@ -396,10 +355,15 @@ void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, cons
         checkpoints.erase(oldest);
     }
     auto snapshot = std::make_shared<GdnSnapshot>();
-    snapshot->logits_bytes = logits ? logits->nbytes() : 0;
-    snapshot->mtp_hidden_bytes = mtp_hidden.data ? mtp_hidden.nbytes() : 0;
+    snapshot->logits_bytes = logits_bytes;
+    snapshot->mtp_hidden_bytes = mtp_hidden_bytes;
     uint8_t* data = nullptr;
-    FUSIONRT_CUDA_CHECK(cudaMalloc(&data, slot.ssm_bytes + snapshot->logits_bytes + snapshot->mtp_hidden_bytes));
+    const auto allocated = cudaMalloc(&data, snapshot_bytes);
+    if (allocated == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        return;
+    }
+    FUSIONRT_CUDA_CHECK(allocated);
     snapshot->data.reset(data);
     if (slot.ssm_bytes) FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(data, slot.gdn_data, slot.ssm_bytes,
                                                           cudaMemcpyDeviceToDevice, ctx.stream()));
@@ -443,8 +407,10 @@ void CudaSessionManager::observe_prefix_prefill(int tokens, double ms) {
 }
 
 CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
-    const std::vector<int32_t>& prompt, bool use_fused, bool allow_cached_logits, const Tensor& logits,
+    const std::vector<int32_t>& prompt, bool use_fused, PrefixOutput output, const Tensor& logits,
     const Tensor* mtp_hidden) {
+    const bool state_only = output == PrefixOutput::state_only;
+    const bool allow_cached_logits = output == PrefixOutput::cached_logits;
     const int length = static_cast<int>(prompt.size());
     const auto& hw = ctx.cost_hardware();
     const auto page_bytes = mtp_hidden ? cuda_kv_page_bytes() : 0;
@@ -471,9 +437,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
                     continue;
                 const bool exact = checkpoint.tokens == length;
                 if (exact && (!snapshot.logits_bytes || !allow_cached_logits)) continue;
-                const int pages = 1 + (checkpoint.tokens - 1) / kKvPageTokens;
-                // The pool exposes total spill occupancy. Bound the candidate's host pages by that total.
-                const auto spills = std::min(cuda_kv_pool_.host_pages(), pages);
+                const auto spills = cuda_kv_pool_.spilled_pages(slot->pages, checkpoint.tokens);
                 const bool live_append = append && checkpoint.tokens == common;
                 const size_t state_bytes = live_append ? 0 : slot->ssm_bytes;
                 const size_t cow_bytes = !append && !exact && cuda_slots_.size() > 1 &&
@@ -484,19 +448,22 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
                     state_bytes + logits_bytes + snapshot.mtp_hidden_bytes + cow_bytes,
                     (state_bytes != 0) + (logits_bytes != 0) + 1 + (cow_bytes != 0),
                     hw.hbm_bw_gbps, ctx.device_profile().launch_floor_us);
-                if (!prefix_restore_worthwhile(restore_ms, checkpoint.tokens * prefix_prefill_ms_per_token_))
+                if (prefix_prefill_ms_per_token_ > 0
+                        ? !prefix_restore_worthwhile(restore_ms, checkpoint.tokens * prefix_prefill_ms_per_token_)
+                        : spills != 0)
                     continue;
                 candidate.prefix = checkpoint.tokens;
                 candidate.snapshot = checkpoint.snapshot;
             }
         } else if (slot->gdn.empty()) {
-            candidate.prefix = std::min(common, length - 1);
-        } else if (append && common < length) {
+            candidate.prefix = std::min(common, length - !state_only);
+        } else if (append && (common < length || state_only)) {
             candidate.prefix = common;
         } else {
             for (const auto& checkpoint : slot->checkpoints) {
                 if (checkpoint.tokens > common || checkpoint.tokens <= candidate.prefix) continue;
-                if (checkpoint.tokens == length && (!checkpoint.snapshot->logits_bytes || !allow_cached_logits)) continue;
+                if (checkpoint.tokens == length && !state_only &&
+                    (!checkpoint.snapshot->logits_bytes || !allow_cached_logits)) continue;
                 candidate.prefix = checkpoint.tokens;
                 candidate.snapshot = checkpoint.snapshot;
             }
@@ -552,19 +519,18 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(slot.gdn_data, data, slot.ssm_bytes,
                                                 cudaMemcpyDeviceToDevice, ctx.stream()));
         }
-        if (prefix == length) {
+        if (prefix == length && !state_only) {
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(logits.ptr(), data + slot.ssm_bytes,
                                                 logits.nbytes(), cudaMemcpyDeviceToDevice, ctx.stream()));
         }
         if (mtp_hidden) {
-            const auto row = mtp_hidden->slice_dim0(prefix - 1, 1);
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(row.ptr(), data + slot.ssm_bytes + best.snapshot->logits_bytes,
-                                                row.nbytes(), cudaMemcpyDeviceToDevice, ctx.stream()));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(mtp_hidden->ptr(), data + slot.ssm_bytes + best.snapshot->logits_bytes,
+                                                mtp_hidden->nbytes(), cudaMemcpyDeviceToDevice, ctx.stream()));
         }
     } else if (prefix == 0) {
         zero_cuda_gdn(ctx);
     }
-    return {prefix, cuda_slots_.size() > 1 && !slot.gdn.empty()};
+    return {prefix, !slot.gdn.empty() || mtp_hidden != nullptr};
 }
 
 CudaLoadSettings CudaSessionManager::load_settings() const {
@@ -581,9 +547,7 @@ void CudaSessionManager::configure_placement(DType dtype, size_t kv_budget) {
 
 void CudaSessionManager::start_sessions(DType dtype, size_t slab_count) {
     cuda_kv_dtype_ = dtype;
-    initial_kv_dtype_ = dtype;
     elasticity_ = {};
-    full_reset_pending_ = false;
     if (slab_count) expert_slabs_.resize(slab_count);
     cuda_slots_[0] = make_cuda_session();
 }

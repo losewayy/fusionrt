@@ -35,6 +35,7 @@ struct GenerationOptions {
     bool warn_on_graph_fallback = false;
     const std::atomic_bool* cancel = nullptr;
     bool auto_draft_tokens = false;  // Native MTP calibrates up to draft_tokens. Zero uses the full supported range.
+    std::function<bool(int prompt_tokens, int cached_tokens)> on_prefill;  // Before output; false cancels.
 };
 
 class FusionModel {

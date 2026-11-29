@@ -50,6 +50,7 @@ JsonObject messages_block(const OutputBlock& block, bool done) {
 
 JsonObject chat_usage(const AgentResult& result) {
     return {{"prompt_tokens", result.input_tokens}, {"completion_tokens", result.output_tokens},
+            {"prompt_tokens_details", JsonObject{{"cached_tokens", result.cached_input_tokens}}},
             {"total_tokens", result.input_tokens + result.output_tokens}};
 }
 
@@ -114,7 +115,7 @@ JsonObject AgentResponse::responses_body(const char* status) const {
                     {"incomplete_details", nullptr}, {"usage", nullptr}};
     if (std::string_view(status) != "in_progress") {
         body["usage"] = JsonObject{{"input_tokens", result_.input_tokens},
-            {"input_tokens_details", JsonObject{{"cached_tokens", 0}}},
+            {"input_tokens_details", JsonObject{{"cached_tokens", result_.cached_input_tokens}}},
             {"output_tokens", result_.output_tokens}, {"output_tokens_details", JsonObject{{"reasoning_tokens", 0}}},
             {"total_tokens", result_.input_tokens + result_.output_tokens}};
         if (std::string_view(status) == "incomplete") {
@@ -133,14 +134,21 @@ JsonObject AgentResponse::messages_body(bool starting) const {
     JsonObject body{{"id", id_}, {"type", "message"}, {"role", "assistant"}, {"model", model_},
             {"content", std::move(content)}, {"stop_reason", starting ? JsonValue() : messages_reason(result_)},
             {"stop_sequence", starting || result_.stop_sequence.empty() ? JsonValue() : JsonValue(result_.stop_sequence)},
-            {"usage", JsonObject{{"input_tokens", result_.input_tokens},
-                                            {"output_tokens", starting ? 0 : result_.output_tokens}}}};
+            {"usage", JsonObject{{"input_tokens", result_.input_tokens - result_.cached_input_tokens},
+                                 {"cache_read_input_tokens", result_.cached_input_tokens},
+                                 {"cache_creation_input_tokens", 0},
+                                 {"output_tokens", starting ? 0 : result_.output_tokens}}}};
     if (!starting && !diagnostics_.empty()) body["fusionrt_diagnostics"] = diagnostics_;
     return body;
 }
 
-void AgentResponse::start(int input_tokens) {
+void AgentResponse::set_input_usage(int input_tokens, int cached_input_tokens) {
     result_.input_tokens = input_tokens;
+    result_.cached_input_tokens = std::clamp(cached_input_tokens, 0, input_tokens);
+}
+
+void AgentResponse::start(int input_tokens, int cached_input_tokens) {
+    set_input_usage(input_tokens, cached_input_tokens);
     if (!event_) return;
     if (protocol_ == Protocol::chat) send("", chat_chunk({{"role", "assistant"}}, nullptr));
     else if (protocol_ == Protocol::responses) send("response.created", {{"response", responses_body("in_progress")}});

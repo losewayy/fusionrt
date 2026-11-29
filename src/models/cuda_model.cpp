@@ -44,7 +44,7 @@ static CudaLoadHooks load_hooks(CudaSessionManager& sessions, CudaExecutor& exec
             executor.allocate_workspace(arena, hidden, vocab, context);
         },
         [&](DType dtype, size_t slabs) { sessions.start_sessions(dtype, slabs); },
-        [&](CudaArena& arena, int context, int hidden) { executor.allocate_mtp_hidden(arena, context, hidden); }
+        [&](CudaArena& arena, int hidden) { executor.allocate_mtp_seed(arena, hidden); }
     };
 }
 

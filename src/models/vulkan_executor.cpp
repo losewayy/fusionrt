@@ -1,6 +1,7 @@
 #include "vulkan_executor.h"
 #include "vulkan_session.h"
 #include "vulkan_spec_moe.h"
+#include "../core/ngram_draft.h"
 
 #include "fusionrt/models.h"
 #include "fusionrt/vulkan_dispatch.h"
@@ -785,6 +786,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     int gen_count = 0;
     int decode_steps = 0;
     bool cancelled = prefilled < prompt_len || cancel();
+    if (!cancelled && options.on_prefill) cancelled = !options.on_prefill(prompt_len, 0);
     const auto td0 = Clock::now();
     const auto remaining = [&] { return max_new_tokens - gen_count; };
     const auto emit = [&](int32_t id) {
@@ -911,7 +913,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
             }
             spec_stats.mtp_rewound_kv_rows += tentative;
         } else if (limit > 0 && options.spec_ngram) {
-            vulkan_detail::lookup_draft(tokens, limit, input);
+            lookup_draft(tokens, limit, input, options.cancel);
         }
         if (cancel()) break;
 

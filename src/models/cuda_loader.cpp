@@ -543,7 +543,7 @@ static size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardwa
         for (const auto* tensor : {&raw.mtp_projection, &raw.mtp_embedding, &raw.mtp_enorm, &raw.mtp_hnorm,
                                    &raw.mtp_head_norm}) weight(*tensor);
         weight(raw.mtp_head, true);
-        reserve(static_cast<size_t>(d.max_seq_len) * d.hidden_size * sizeof(float));
+        reserve(static_cast<size_t>(d.hidden_size) * sizeof(float));
     }
     for (const auto& l : raw.layers) {
         for (const auto* t : {&l.attn_norm, &l.q_proj, &l.k_proj, &l.v_proj, &l.q_norm, &l.k_norm,
@@ -867,7 +867,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
         mtp_.head = raw.mtp_head.bytes().empty() ? lm_head_w_ : upload_cuda_matrix(ctx, weights, raw.mtp_head, true);
         mtp_.head_norm = raw.mtp_head_norm.bytes().empty() ?
             final_norm_w_ : upload_cuda_weight(ctx, weights, raw.mtp_head_norm);
-        hooks.allocate_mtp_hidden(weights, cfg_.dense.max_seq_len, cfg_.dense.hidden_size);
+        hooks.allocate_mtp_seed(weights, cfg_.dense.hidden_size);
         ctx.synchronize();
     }
     rebuild_ir();

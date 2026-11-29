@@ -1,5 +1,6 @@
 #include "test_support.h"
 #include "../src/core/spec_cost.h"
+#include "../src/core/ngram_draft.h"
 #include "../src/models/cuda_ir.h"
 #ifdef FUSIONRT_ENABLE_VULKAN
 #include "fusionrt/vulkan_dispatch.h"
@@ -210,7 +211,8 @@ void test_agent_protocols() {
             frames.push_back({std::string(e), std::string(d)});
             return true;
         });
-        output.start(10);
+        output.start(10, protocol == Protocol::messages ? 8 : 0);
+        if (protocol != Protocol::messages) output.set_input_usage(10, 8);
         ToolParser parser(chat, {}, [&](std::string_view text) { output.text(text); },
                           [&](ToolCall call) { output.call(std::move(call)); });
         const std::string generated = "<think>secret</think>ok<tool_call>"
@@ -225,16 +227,30 @@ void test_agent_protocols() {
               "fragmented markup and quoted delimiters");
         const auto& id = std::get<ToolCall>(blocks[1]).id;
         const auto body = output.body().as_object();
+        const auto& usage = body.at("usage").as_object();
         if (protocol == Protocol::chat) {
+            const auto terminal = JsonValue::parse(frames[frames.size() - 2].data).as_object();
+            check(usage.at("prompt_tokens").as_int() == 10 && usage.at("total_tokens").as_int() == 15 &&
+                  terminal.at("usage").as_object().at("prompt_tokens_details").as_object().at("cached_tokens").as_int() == 8,
+                  "Chat inclusive input and terminal cache usage");
             const auto& choice = body.at("choices").as_array()[0].as_object();
             const auto& message = choice.at("message").as_object();
             check(choice.at("finish_reason").as_string() == "tool_calls" && frames.back().data == "[DONE]" &&
                   message.at("tool_calls").as_array()[0].as_object().at("id").as_string() == id, "Chat completion");
         } else if (protocol == Protocol::responses) {
+            const auto terminal = JsonValue::parse(frames.back().data).as_object();
+            check(usage.at("input_tokens").as_int() == 10 &&
+                  terminal.at("response").as_object().at("usage").as_object().at("input_tokens_details")
+                      .as_object().at("cached_tokens").as_int() == 8, "Responses inclusive input and terminal cache usage");
             const auto& call = body.at("output").as_array()[1].as_object();
             check(frames.front().event == "response.created" && frames.back().event == "response.completed" &&
                   call.at("call_id").as_string() == id && call.at("id").as_string() != id, "Responses completion");
         } else {
+            const auto start = JsonValue::parse(frames.front().data).as_object();
+            const auto& starting_usage = start.at("message").as_object().at("usage").as_object();
+            check(usage.at("input_tokens").as_int() == 2 && usage.at("cache_read_input_tokens").as_int() == 8 &&
+                  starting_usage.at("input_tokens").as_int() == 2 && starting_usage.at("cache_read_input_tokens").as_int() == 8,
+                  "Messages uncached input and cache hit at stream start");
             const auto& call = body.at("content").as_array()[1].as_object();
             check(frames.front().event == "message_start" && frames.back().event == "message_stop" &&
                   body.at("stop_reason").as_string() == "tool_use" && call.at("id").as_string() == id,
@@ -263,11 +279,45 @@ void test_agent_protocols() {
     }
     int count = 0;
     AgentPrompt llama;
-    llama.llama_calls = true;
+    llama.tool_syntax = ToolSyntax::llama_json;
     ToolParser llama_parser(chat, llama, [](std::string_view) {}, [&](ToolCall) { ++count; });
     llama_parser.push(R"(<|python_tag|>{"name":"calc","parameters":{"number":391}})");
     llama_parser.finish();
     check(count == 1, "Llama native JSON tool call");
+    AgentPrompt xml;
+    xml.tool_syntax = ToolSyntax::tagged_xml;
+    chat.tools.front().parameters = JsonValue::parse(R"({"properties":{
+        "count":{"type":"integer"},"text":{"type":"string"},"options":{"type":["object","null"]},
+        "enabled":{"type":"boolean"}}})").as_object();
+    std::string plain;
+    std::vector<ToolCall> calls;
+    const auto on_text = [&](std::string_view v) { plain += v; };
+    const auto on_call = [&](ToolCall c) { calls.push_back(std::move(c)); };
+    ToolParser xml_parser(chat, xml, on_text, on_call);
+    const std::string malformed = "<tool_call><function=calc><parameter=count>1.5</parameter></function></tool_call>";
+    const std::string generated = malformed + "<tool_call>\n<function=calc>\n"
+        "<parameter=text>\r\n  \"</tool_call>&lt;/parameter&gt; &amp;lt;\r\n</parameter>\n"
+        "<parameter=count>391</parameter><parameter=enabled>true</parameter>"
+        "<parameter=options>{\"nested\":[false,2]}</parameter></function>\n</tool_call>"
+        R"(<tool_call>{"name":"calc","arguments":{}}</tool_call>)";
+    for (const char c : generated) xml_parser.push(std::string_view(&c, 1));
+    xml_parser.finish();
+    check(calls.size() == 2 && plain == malformed && !xml_parser.truncated_call(), "XML failure recovery and tagged JSON fallback");
+    const auto& args = calls.front().arguments;
+    check(args.at("text").as_string() == "  \"</tool_call></parameter> &lt;" && args.at("count").is_int() &&
+          args.at("count").as_int() == 391 && std::get<bool>(args.at("enabled").val) &&
+          args.at("options").as_object().at("nested").as_array()[1].as_int() == 2, "XML framing and typed values");
+    xml.call_prefix = "<tool_call>\n<function=calc>\n";
+    plain.clear();
+    const std::string broken_tail = "<parameter=text>incomplete";
+    ToolParser forced(chat, xml, on_text, on_call);
+    forced.push(broken_tail);
+    forced.finish();
+    check(forced.truncated_call() && calls.size() == 2 && plain == broken_tail, "XML truncation excludes injected prefix");
+    ToolParser named(chat, xml, on_text, on_call);
+    named.push("</function></tool_call>");
+    named.finish();
+    check(calls.size() == 3 && calls.back().arguments.empty(), "Forced XML zero-argument tool");
     std::cout << "[agent] Request replay, tool extraction, and SSE completion passed\n";
 }
 
@@ -1258,6 +1308,14 @@ void test_stage7a_speculative() {
         }
     }
     constexpr int steps = 40;
+    const std::vector<int32_t> repeated{1, 2, 3, 4, 1, 2, 3};
+    std::vector<int32_t> input{3};
+    std::atomic_bool cancel{true};
+    lookup_draft(repeated, 1, input, &cancel);
+    if (input.size() != 1) throw std::runtime_error("Cancelled prompt lookup must not emit a proposal");
+    cancel = false;
+    lookup_draft(repeated, 1, input, &cancel);
+    if (input != std::vector<int32_t>{3, 4}) throw std::runtime_error("Prompt lookup lost the matching proposal");
     for (const char* arch : {"dense", "hybrid"}) {
         const auto mark = ctx.weight_arena().mark();
         {
@@ -1273,14 +1331,42 @@ void test_stage7a_speculative() {
                 throw std::runtime_error(std::string(arch) + " prompt lookup must exercise rejection and match greedy IDs");
             }
 
-            FusionModel draft(cfg);
+            auto draft_cfg = cfg;
+            draft_cfg.dense.max_seq_len = static_cast<int>(prompt.size()) + 8;
+            FusionModel draft(draft_cfg);
             draft.init_synthetic(ctx, 505);
             options.spec_ngram = 0;
             options.draft_model = &draft;
-            const auto drafted = target.generate_cuda(ctx, prompt, steps, true, true, &stats, false, 0, -1, options);
-            if (drafted != baseline || stats.spec_accepted == 0) {
-                throw std::runtime_error(std::string(arch) + " draft model must accept proposals and match greedy IDs");
-            }
+            options.reuse_prefix = true;
+            const auto run = [&](const std::vector<int32_t>& ids) {
+                return target.generate_cuda(ctx, ids, steps, true, true, &stats, false, 0, -1, options);
+            };
+            const auto drafted = run(prompt);
+            if (drafted != baseline || stats.spec_accepted == 0 ||
+                stats.draft_prefilled_tokens != static_cast<int>(prompt.size()) || stats.draft_cached_tokens != 0 ||
+                stats.draft_cutoff_position != draft_cfg.dense.max_seq_len || stats.draft_fallback != DraftFallback::context_limit)
+                throw std::runtime_error(std::string(arch) + " draft cutoff must preserve accepted proposals and match greedy IDs" +
+                    " (parity=" + std::to_string(drafted == baseline) + ", accepted=" + std::to_string(stats.spec_accepted) +
+                    ", cached=" + std::to_string(stats.draft_cached_tokens) + ", prefilled=" +
+                    std::to_string(stats.draft_prefilled_tokens) + ", cutoff=" + std::to_string(stats.draft_cutoff_position) + ")");
+            if (run(prompt) != baseline || stats.draft_prefilled_tokens != 0 ||
+                stats.draft_cached_tokens != static_cast<int>(prompt.size()))
+                throw std::runtime_error(std::string(arch) + " draft replay must independently reuse the full prompt");
+
+            auto oversized = prompt;
+            oversized.resize(draft_cfg.dense.max_seq_len, 1);
+            const auto expected = target.generate_cuda(ctx, oversized, steps, true, true);
+            if (run(oversized) != expected || stats.speculative_active || stats.spec_proposed ||
+                stats.draft_fallback != DraftFallback::context_limit || stats.draft_prefilled_tokens)
+                throw std::runtime_error(std::string(arch) + " draft must skip prefill at its context limit");
+            options.on_prefill = [](int, int) { return false; };
+            options.on_token = [](int32_t) -> bool { throw std::runtime_error("Output after cancelled prefill"); };
+            (void)run(prompt);
+            if (!stats.cancelled) throw std::runtime_error("A false prefill callback must cancel generation");
+            options.on_prefill = {};
+            options.on_token = {};
+            if (run(prompt) != baseline || stats.draft_cached_tokens != 0 || stats.prefilled_tokens != prompt.size())
+                throw std::runtime_error("Cancelled target/draft histories must not be reused");
         }
         ctx.weight_arena().reset(mark);
     }

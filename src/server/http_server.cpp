@@ -174,15 +174,37 @@ struct ServeBackend {
 
 struct Completion {
     GenerationStats stats;
+    int cached_tokens = 0;
     agent::Finish finish = agent::Finish::length;
     std::string stop_sequence;
 };
 
+const char* draft_fallback(DraftFallback reason) {
+    switch (reason) {
+        case DraftFallback::context_limit: return "draft_context_limit";
+        case DraftFallback::kv_capacity: return "draft_kv_capacity";
+        default: return "";
+    }
+}
+
 JsonObject diagnostics(const Completion& result, const ServeSpeculation& speculation, bool image) {
-    const bool active = result.stats.speculative_active;
-    return {{"speculative_mode", speculation.mode()}, {"speculative_active", active},
-            {"spec_proposed", result.stats.spec_proposed}, {"spec_accepted", result.stats.spec_accepted},
-            {"speculative_disabled_reason", active ? "" : image && speculation.enabled() ? "vision" : "disabled"}};
+    const auto& stats = result.stats;
+    const char* reason = draft_fallback(stats.draft_fallback);
+    const bool active = stats.speculative_active;
+    JsonObject data{{"speculative_mode", speculation.mode()}, {"speculative_active", active},
+                    {"spec_proposed", stats.spec_proposed}, {"spec_accepted", stats.spec_accepted},
+                    {"speculative_disabled_reason", active ? "" : *reason ? reason :
+                        image && speculation.enabled() ? "vision" : "disabled"}};
+    if (speculation.draft && !image) {
+        data["draft_cached_tokens"] = stats.draft_cached_tokens;
+        data["draft_prefilled_tokens"] = stats.draft_prefilled_tokens;
+        data["draft_prefill_ms"] = stats.draft_prefill_ms;
+        if (stats.draft_cutoff_position) {
+            data["draft_cutoff_position"] = stats.draft_cutoff_position;
+            data["draft_cutoff_reason"] = reason;
+        }
+    }
+    return data;
 }
 
 template<class Emit>
@@ -190,7 +212,8 @@ Completion generate(const ServeBackend& backend, const BpeTokenizer& tokenizer,
                     const std::vector<int32_t>& prompt, const agent::GenerationParams& params,
                     int limit, Emit emit,
                     const JsonConstraint* constraint, std::span<const InputEmbedding> embeds,
-                    const ServeSpeculation& speculation, const std::atomic_bool& cancelled) {
+                    const ServeSpeculation& speculation, const std::atomic_bool& cancelled,
+                    const std::function<bool(int, int)>& on_prefill = {}) {
     StopBuffer stop{params.stops, {}, nullptr};
     Utf8StreamDecoder utf8;
     Completion completion;
@@ -200,6 +223,11 @@ Completion generate(const ServeBackend& backend, const BpeTokenizer& tokenizer,
     opts.reuse_prefix = true;
     opts.json_constraint = constraint;
     opts.cancel = &cancelled;
+    opts.on_prefill = [&](int input_tokens, int cached_tokens) {
+        completion.cached_tokens = cached_tokens;
+        connected = !on_prefill || on_prefill(input_tokens, cached_tokens);
+        return connected && !cancelled.load(std::memory_order_relaxed);
+    };
     opts.on_token = [&](int32_t id) {
         if (tokenizer.is_end_of_generation(id)) {
             completion.finish = agent::Finish::stop;
@@ -211,11 +239,19 @@ Completion generate(const ServeBackend& backend, const BpeTokenizer& tokenizer,
     backend.generate(prompt, limit, completion.stats, opts);
     const auto& stats = completion.stats;
     std::clog << "prompt_tokens=" << stats.prompt_tokens << " prefilled_tokens=" << stats.prefilled_tokens
-              << " cached_tokens=" << stats.prompt_tokens - stats.prefilled_tokens
+              << " cached_tokens=" << completion.cached_tokens
               << " prefill_ms=" << stats.prefill_ms << " decode_ms=" << stats.decode_ms
               << " decode_tok/s=" << stats.decode_tok_per_s << " spec_proposed=" << stats.spec_proposed
-              << " spec_accepted=" << stats.spec_accepted << " generated_tokens=" << stats.generated_tokens
-              << " cancelled=" << (stats.cancelled ? "true" : "false") << std::endl;
+              << " spec_accepted=" << stats.spec_accepted << " generated_tokens=" << stats.generated_tokens;
+    if (speculation.mtp && embeds.empty()) std::clog << " mtp_prefill_kv_rows=" << stats.mtp_prefill_kv_rows;
+    if (speculation.draft && embeds.empty()) {
+        std::clog << " draft_cached_tokens=" << stats.draft_cached_tokens
+                  << " draft_prefilled_tokens=" << stats.draft_prefilled_tokens << " draft_prefill_ms=" << stats.draft_prefill_ms;
+        if (stats.draft_fallback != DraftFallback::none)
+            std::clog << " draft_fallback=" << draft_fallback(stats.draft_fallback)
+                      << " draft_cutoff_position=" << stats.draft_cutoff_position;
+    }
+    std::clog << " cancelled=" << (stats.cancelled ? "true" : "false") << std::endl;
     if (!connected || stats.cancelled || cancelled.load(std::memory_order_relaxed)) {
         completion.finish = agent::Finish::cancelled;
         return completion;
@@ -294,7 +330,7 @@ void complete_agent(const Write& write, const ServeBackend& backend, const BpeTo
         event = [&write](std::string_view type, std::string_view data) { return send_event(write, type, data); };
     }
     agent::AgentResponse response(protocol, id, name, created, request.stream_usage, std::move(event));
-    response.start(static_cast<int>(prompt.size()));
+    if (protocol != agent::Protocol::messages) response.start(static_cast<int>(prompt.size()));
     if (!response.connected()) return;
     agent::ToolParser parser(request, rendered, [&](std::string_view text) { response.text(text); },
                              [&](agent::ToolCall call) { response.call(std::move(call)); },
@@ -305,7 +341,11 @@ void complete_agent(const Write& write, const ServeBackend& backend, const BpeTo
                 if (constraint) response.text(text);
                 else parser.push(text);
                 return response.connected();
-            }, constraint, embeds, speculation, cancelled);
+            }, constraint, embeds, speculation, cancelled, [&](int input_tokens, int cached_tokens) {
+                if (protocol == agent::Protocol::messages) response.start(input_tokens, cached_tokens);
+                else response.set_input_usage(input_tokens, cached_tokens);
+                return response.connected();
+            });
         if (!response.connected() || completion.finish == agent::Finish::cancelled) return;
         parser.finish();
         if ((request.choice == agent::Choice::required || request.choice == agent::Choice::named) &&

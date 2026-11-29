@@ -170,18 +170,6 @@ inline void update_expert_cache(VkContext& ctx, const VulkanMoeWeights& layer, s
     layer.cache->commit(*move, layer.expert_to_slot, bytes);
 }
 
-inline void lookup_draft(const std::vector<int32_t>& history, int limit, std::vector<int32_t>& input) {
-    const int count = static_cast<int>(history.size());
-    for (int n = std::min(3, count); n >= 2; --n) {
-        for (int end = count - 1; end >= n; --end) {
-            if (std::equal(history.end() - n, history.end(), history.begin() + end - n)) {
-                input.insert(input.end(), history.begin() + end, history.begin() + end + std::min(limit, count - end));
-                return;
-            }
-        }
-    }
-}
-
 inline int32_t verify_sample(const Sampler::Distribution& target, const Sampler::Distribution& draft,
                              int32_t proposal, std::mt19937_64& rng) {
     // Draft entries are sorted by token ID for residual probability lookups.

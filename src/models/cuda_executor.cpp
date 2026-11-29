@@ -227,7 +227,8 @@ int CudaExecutor::prefill_batch_limit(CudaContext& ctx, bool verify) const {
         const size_t live = std::max((kPrefillCarrySlots + 2) * d.hidden_size * layer_rows + layer + ple,
                                     d.hidden_size * layer_rows + 3 * ple) * sizeof(float);
         const size_t verify_logits = verify ? layer_rows * weights_.config().vocab_size * sizeof(float) : 0;
-        if (live + verify_logits + 64 * 1024 <= available) break;
+        const size_t nextn = capture_mtp_hidden_ ? (layer_rows + 1) * d.hidden_size * sizeof(float) : 0;
+        if (live + verify_logits + nextn + 64 * 1024 <= available) break;
     }
     return rows;
 }
@@ -283,6 +284,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     }
     Tensor ids = cuda_scratch(ctx, {capacity}, DType::I32);
     Tensor hidden = cuda_scratch(ctx, {capacity, H});
+    const auto nextn_rows = capture_mtp_hidden_ ? cuda_scratch(ctx, {capacity + 1, H}) : Tensor{};
     const auto& ir = use_fused ? weights_.fused_ir() : weights_.raw_ir();
     CudaIRWorkspace ws(ir);
     const auto prefix = replay && replay->enabled
@@ -302,10 +304,17 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     auto& pa = prof_acc();
 
     const int end = start_pos + count;
-    // Keep two recent page boundaries so a different question can reuse a long prompt.
-    int checkpoint = save_prefix_checkpoints ?
-        std::max((start_pos / kKvPageTokens + 1) * kKvPageTokens,
-                 ((end - 1) / kKvPageTokens - 1) * kKvPageTokens) : end;
+    // Keep the nearest page boundaries and space the earlier ones further apart.
+    constexpr std::array page_offsets{15, 7, 3, 1, 0};
+    size_t next_checkpoint = 0;
+    const auto checkpoint_after = [&](int position) {
+        while (save_prefix_checkpoints && next_checkpoint < page_offsets.size()) {
+            const int boundary = ((end - 1) / kKvPageTokens - page_offsets[next_checkpoint++]) * kKvPageTokens;
+            if (boundary > position) return boundary;
+        }
+        return end;
+    };
+    int checkpoint = checkpoint_after(start_pos);
     for (int begin = 0; begin < count;) {
         if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
         const int position = start_pos + begin;
@@ -344,7 +353,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                                                 cudaMemcpyDeviceToDevice, ctx.stream()));
         }
         if (pa.enabled) pa.reset();
-        auto* nextn = capture_mtp_hidden_ ? mtp_target_hidden_.ptr<float>() + static_cast<size_t>(position) * H : nullptr;
+        auto* nextn = nextn_rows.data ? nextn_rows.ptr<float>() + H : nullptr;
         if (layer_trace || op_trace) {
             execute_ir_graph_cuda<true>(ir, ws, ctx, hidden, ids, work_.logits, rows, position, position,
                 nullptr, nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(),
@@ -383,11 +392,24 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                 weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, last && compute_logits, false,
                 suffix ? &*suffix : nullptr, nextn, nullptr, image_mask);
         }
-        if (cancel) ctx.synchronize();
+        if (nextn) {
+            // The previous trunk row seeds the first token of this chunk.
+            auto* seeds = nextn_rows.ptr<float>();
+            if (position > 0) FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(seeds, mtp_seed_.ptr(), mtp_seed_.nbytes(),
+                                                               cudaMemcpyDeviceToDevice, ctx.stream()));
+            append_mtp_kv_rows(ctx, ids, position == 0 ? nextn : seeds, position, rows, use_fused);
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(mtp_seed_.ptr(), seeds + static_cast<size_t>(rows) * H, mtp_seed_.nbytes(),
+                                                cudaMemcpyDeviceToDevice, ctx.stream()));
+            sessions_.set_mtp_kv_valid_len(position + rows);
+        }
+        if (cancel) {
+            ctx.synchronize();
+            if (cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
+        }
         begin += rows;
         if (position + rows == checkpoint && checkpoint < end) {
             save_prefix_checkpoint(ctx, checkpoint, nullptr);
-            checkpoint += kKvPageTokens;
+            checkpoint = checkpoint_after(checkpoint);
         }
         if (pa.enabled) {
             std::cerr << "[PROF prefill M=" << rows << " ubatch=" << rows << " pos=" << position << "] x16=" << pa.x16_ms << "ms w16=" << pa.w16_ms
@@ -411,7 +433,7 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
 }
 
 void CudaExecutor::save_prefix_checkpoint(CudaContext& ctx, int tokens, const Tensor* logits) {
-    const auto hidden = capture_mtp_hidden_ ? mtp_target_hidden_.slice_dim0(tokens - 1, 1) : Tensor{};
+    const auto hidden = capture_mtp_hidden_ ? mtp_seed_ : Tensor{};
     sessions_.save_cuda_checkpoint(ctx, tokens, logits, hidden);
 }
 
@@ -421,13 +443,15 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
     const int length = static_cast<int>(prompt.size());
     try {
-        auto [prefix, checkpoint_pages] = sessions_.prepare_prefix(ctx, prompt, fused, !trace && !op_trace,
-            work_.logits, capture_mtp_hidden_ ? &mtp_target_hidden_ : nullptr);
+        using Output = CudaSessionManager::PrefixOutput;
+        auto [prefix, checkpoint_pages] = sessions_.prepare_prefix(ctx, prompt, fused,
+            trace || op_trace ? Output::recompute_logits : Output::cached_logits,
+            work_.logits, capture_mtp_hidden_ ? &mtp_seed_ : nullptr);
         if (prefix > 0 && capture_mtp_hidden_) {
             try {
                 ensure_kv(ctx, prefix, length);
             } catch (const KvVramExhausted&) {
-                sessions_.reset_kv_and_state(ctx, false);
+                sessions_.reset_kv_and_state(ctx);
                 prefix = 0;
             }
         }
@@ -454,11 +478,27 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
     }
 }
 
+int CudaExecutor::prefill_draft_cached(CudaContext& ctx, const std::vector<int32_t>& prompt, bool fused,
+                                       const std::atomic_bool* cancel) {
+    if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
+    const auto [prefix, checkpoints] =
+        sessions_.prepare_prefix(ctx, prompt, fused, CudaSessionManager::PrefixOutput::state_only);
+    const int length = static_cast<int>(prompt.size());
+    if (prefix == length) ensure_kv(ctx, length, length);
+    else {
+        execute_prefill_chunks(ctx, prompt.data() + prefix, length - prefix, prefix, fused, nullptr, nullptr,
+                               false, checkpoints, {}, cancel);
+        save_prefix_checkpoint(ctx, length, nullptr);
+    }
+    return prefix;
+}
+
 // Graphs are request-local. The device position, page-table addresses and scratch
 // layout stay valid across replays; admission and host copies stay outside capture.
 struct CudaExecutor::Verify {
     std::array<CudaSpecGraphEntry, 9> graphs;
     std::optional<GdnReplay> replay;
+    Tensor mtp_rows;
     bool enabled = false;
 };
 
@@ -505,7 +545,7 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
     std::array<int, 9> base{};
     if (capture) {
         positions = cuda_scratch(ctx, {rows + 1}, DType::I32);
-        nextn = cuda_scratch(ctx, {rows, H});
+        nextn = capture->mtp_rows.slice_dim0(1, rows);
         std::iota(base.begin(), base.begin() + rows + 1, pos);
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(positions.ptr(), base.data(), positions.nbytes(),
                                             cudaMemcpyHostToDevice, ctx.stream()));
@@ -553,10 +593,6 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
         arena.reset(body_mark);
         body();
     }
-    if (capture) {
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(mtp_target_hidden_.ptr<float>() + static_cast<size_t>(pos) * H,
-            nextn.ptr(), nextn.nbytes(), cudaMemcpyDeviceToDevice, ctx.stream()));
-    }
     if (retain_last_logits) {
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(work_.logits.ptr(), batch_logits.slice_dim0(rows - 1, 1).ptr(),
                                             vocab * sizeof(float), cudaMemcpyDeviceToDevice, ctx.stream()));
@@ -580,8 +616,10 @@ CudaExecutor::Request<CudaExecutor::Verify> CudaExecutor::begin_verify(
     CudaContext& ctx, bool native_mtp, bool use_graph, int batch_limit) {
     Request<Verify> verify(new Verify, [](Verify* p) { delete p; });
     verify->enabled = native_mtp && use_graph && can_use_cuda_graph() && !prof_acc().enabled;
-    if (native_mtp && sessions_.recurrent_bytes())
-        verify->replay.emplace(ctx, weights_.gdn_layers(), batch_limit);
+    if (native_mtp) {
+        verify->mtp_rows = cuda_scratch(ctx, {batch_limit + 1, weights_.config().dense.hidden_size});
+        if (sessions_.recurrent_bytes()) verify->replay.emplace(ctx, weights_.gdn_layers(), batch_limit);
+    }
     return verify;
 }
 
@@ -699,6 +737,82 @@ size_t CudaExecutor::inspect_scratch(CudaContext& ctx) {
     return arena.peak() - prior_used;
 }
 
+void CudaExecutor::project_mtp_input(CudaContext& ctx, const Tensor& ids, const float* seed, float* projected,
+                                     int rows, bool zero_first, bool fused) {
+    const auto& mtp = weights_.mtp();
+    const auto& cfg = weights_.config().dense;
+    const int H = cfg.hidden_size;
+    const auto stream = ctx.stream();
+    auto restore = ctx.scratch_arena().scoped_rewind();
+    auto emb = cuda_scratch(ctx, {rows, H});
+    auto concat = cuda_scratch(ctx, {rows, 2 * H});
+    const auto emit_normalized = [&](const float* input, const Tensor& norm, float* dest, int count) {
+        if (count == 1) {
+            cuda_ops::rmsnorm_f32(input, norm.ptr<float>(), dest, 1, H, cfg.rms_norm_eps, stream);
+        } else if (count > 1) {
+            cuda_ops::rmsnorm_f32(input, norm.ptr<float>(), projected, count, H, cfg.rms_norm_eps, stream);
+            const size_t width = H * sizeof(float);
+            FUSIONRT_CUDA_CHECK(cudaMemcpy2DAsync(dest, 2 * width, projected, width, width, count,
+                                                 cudaMemcpyDeviceToDevice, stream));
+        }
+    };
+    embed_tokens(ctx, mtp.embedding, ids, emb, rows, H, 1.f);
+    emit_normalized(emb.ptr<float>(), mtp.enorm, concat.ptr<float>(), rows);
+    auto* seed_dest = concat.ptr<float>() + H;
+    const int zero_rows = zero_first ? 1 : 0;
+    if (zero_first) FUSIONRT_CUDA_CHECK(cudaMemsetAsync(seed_dest, 0, H * sizeof(float), stream));
+    if (rows > zero_rows) emit_normalized(seed, mtp.hnorm, seed_dest + zero_rows * 2 * H, rows - zero_rows);
+    dispatch_linear(ctx, concat.ptr<float>(), mtp.projection, projected, rows, H, 2 * H, fused);
+    if (mtp.projection_scale != 1.f) cuda_ops::scale_f32(projected, rows * H, mtp.projection_scale, stream);
+}
+
+void CudaExecutor::append_mtp_kv_rows(CudaContext& ctx, const Tensor& ids, const float* seed,
+                                      int position, int rows, bool fused) {
+    auto restore = ctx.scratch_arena().scoped_rewind();
+    const auto& layer = weights_.dense_layers().back();
+    const auto& cache = sessions_.kv().back();
+    const auto& cfg = layer.cfg;
+    const int H = cfg.hidden_size, K = cfg.num_key_value_heads * cfg.head_dim;
+    auto projected = cuda_scratch(ctx, {rows, H});
+    project_mtp_input(ctx, ids, seed, projected.ptr<float>(), rows, position == 0, fused);
+    auto normalized = cuda_scratch(ctx, {rows, H});
+    auto key = cuda_scratch(ctx, {rows, K});
+    const auto value = layer.v_proj.data ? cuda_scratch(ctx, {rows, K}) : Tensor{};
+    const auto stream = ctx.stream();
+    cuda_ops::rmsnorm_f32(projected.ptr<float>(), layer.attn_norm_w.ptr<float>(), normalized.ptr<float>(),
+                          rows, H, cfg.rms_norm_eps, stream);
+    dispatch_linear(ctx, normalized.ptr<float>(), layer.k_proj, key.ptr<float>(), rows, K, H, fused);
+    if (value.data) dispatch_linear(ctx, normalized.ptr<float>(), layer.v_proj, value.ptr<float>(), rows, K, H, fused);
+    const int rotary = std::max(2, static_cast<int>(cfg.head_dim * cfg.partial_rotary_factor) & ~1);
+    // A verified row needs only K and V. The discarded query, attention and FFN never affect them.
+    cuda_ops::fused_bias_qk_norm_rope_kv_append_f32(nullptr, key.ptr<float>(), value.ptr<float>(),
+        nullptr, layer.k_norm_w.ptr<float>(), nullptr, layer.k_bias.ptr<float>(), layer.v_bias.ptr<float>(),
+        false, nullptr, nullptr, rows, 0, cfg.num_key_value_heads, cfg.head_dim, rotary, position, nullptr,
+        cfg.rope_theta, cfg.rms_norm_eps, cfg.rope_neox, stream, 0, K, K, layer.rope_factors.ptr<float>(), cache.dtype,
+        cache, layer.v_norm);
+}
+
+void CudaExecutor::commit_mtp_rows(CudaContext& ctx, const Verify& verify, std::span<const int32_t> tokens,
+                                    int position, bool pending_kv_written, bool fused) {
+    if (tokens.empty()) return;
+    auto restore = ctx.scratch_arena().scoped_rewind();
+    auto* seeds = verify.mtp_rows.ptr<float>();
+    const int H = weights_.config().dense.hidden_size;
+    const int rows = static_cast<int>(tokens.size());
+    const int first = pending_kv_written ? 1 : 0;
+    if (rows > first) {
+        auto ids = cuda_scratch(ctx, {rows - first}, DType::I32);
+        if (first == 0) FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(seeds, mtp_seed_.ptr(), mtp_seed_.nbytes(),
+                                                           cudaMemcpyDeviceToDevice, ctx.stream()));
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.ptr(), tokens.data() + first, (rows - first) * sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, ctx.stream()));
+        append_mtp_kv_rows(ctx, ids, seeds + first * H, position + first, rows - first, fused);
+    }
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(mtp_seed_.ptr(), seeds + static_cast<size_t>(rows) * H, mtp_seed_.nbytes(),
+                                        cudaMemcpyDeviceToDevice, ctx.stream()));
+    sessions_.set_mtp_kv_valid_len(position + rows);
+}
+
 struct CudaExecutor::MtpDraft {
     CudaIRWorkspace ws;
     CudaSpecGraphEntry graph;
@@ -719,54 +833,36 @@ CudaExecutor::Request<CudaExecutor::MtpDraft> CudaExecutor::begin_mtp(CudaContex
     return draft;
 }
 
-bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int32_t token, int seed_position,
-    bool use_draft_hidden, bool predict, bool use_fused, const Verify& verify) {
+bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int32_t token,
+    bool use_draft_hidden, bool use_fused, const Verify& verify) {
     const auto device = ctx.activate();
     const int H = weights_.config().dense.hidden_size;
-    const auto* seed = use_draft_hidden ? draft.hidden.ptr<float>() :
-        seed_position >= 0 ? mtp_target_hidden_.ptr<float>() + static_cast<size_t>(seed_position) * H : nullptr;
+    const auto* seed = use_draft_hidden ? draft.hidden.ptr<float>() : mtp_seed_.ptr<float>();
     auto& spec_arena = ctx.scratch_arena();
     const auto mark = spec_arena.mark();
     const int32_t args[] = {token, position, position + 1};
     auto* dev = draft.args.ptr<int32_t>();
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev, args, sizeof(args), cudaMemcpyHostToDevice, ctx.stream()));
-    if (predict && seed != draft.seed.ptr<float>())
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft.seed.ptr(), seed, H * sizeof(float),
-                                            cudaMemcpyDeviceToDevice, ctx.stream()));
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft.seed.ptr(), seed, H * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, ctx.stream()));
     auto ids = draft.args.slice_dim0(0, 1);
     auto body = [&] {
-        auto emb = cuda_scratch(ctx, {1, H});
-        auto concat = cuda_scratch(ctx, {1, 2 * H});
         auto projected = cuda_scratch(ctx, {1, H});
-        embed_tokens(ctx, weights_.mtp().embedding, ids, emb, 1, H, 1.f);
-        cuda_ops::rmsnorm_f32(emb.ptr<float>(), weights_.mtp().enorm.ptr<float>(), concat.ptr<float>(),
-                              1, H, weights_.config().dense.rms_norm_eps, ctx.stream());
-        auto* normalized_seed = concat.ptr<float>() + H;
-        if (seed) {
-            cuda_ops::rmsnorm_f32(predict ? draft.seed.ptr<float>() : seed, weights_.mtp().hnorm.ptr<float>(), normalized_seed,
-                                  1, H, weights_.config().dense.rms_norm_eps, ctx.stream());
-        } else {
-            FUSIONRT_CUDA_CHECK(cudaMemsetAsync(normalized_seed, 0, H * sizeof(float), ctx.stream()));
-        }
-        dispatch_linear(ctx, concat.ptr<float>(), weights_.mtp().projection, projected.ptr<float>(), 1, H, H * 2, use_fused);
-        if (weights_.mtp().projection_scale != 1.f)
-            cuda_ops::scale_f32(projected.ptr<float>(), H, weights_.mtp().projection_scale, ctx.stream());
+        project_mtp_input(ctx, ids, draft.seed.ptr<float>(), projected.ptr<float>(), 1, false, use_fused);
         execute_ir_graph_cuda(weights_.mtp().graph, draft.ws, ctx, projected, ids, work_.logits,
             1, position, position, dev + 1, dev + 2, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(),
-            sessions_.gdn(), weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, predict, false,
-            nullptr, predict ? draft.hidden.ptr<float>() : nullptr);
-        if (predict) {
-            if (weights_.mtp().head_scale != 1.f)
-                cuda_ops::scale_f32(work_.logits.ptr<float>(), weights_.config().vocab_size, weights_.mtp().head_scale, ctx.stream());
-            decode_argmax(ctx, work_.logits, ids, weights_.config().vocab_size);
-            if (draft.probability.data)
-                cuda_ops::argmax_probability_f32(work_.logits.ptr<float>(), weights_.config().vocab_size, dev,
-                    draft.probability.ptr<float>(), draft.mass.ptr<float>(), ctx.stream());
-        }
+            sessions_.gdn(), weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, true, false,
+            nullptr, draft.hidden.ptr<float>());
+        if (weights_.mtp().head_scale != 1.f)
+            cuda_ops::scale_f32(work_.logits.ptr<float>(), weights_.config().vocab_size, weights_.mtp().head_scale, ctx.stream());
+        decode_argmax(ctx, work_.logits, ids, weights_.config().vocab_size);
+        if (draft.probability.data)
+            cuda_ops::argmax_probability_f32(work_.logits.ptr<float>(), weights_.config().vocab_size, dev,
+                draft.probability.ptr<float>(), draft.mass.ptr<float>(), ctx.stream());
     };
     const auto bucket = static_cast<uint64_t>(
         decode_split_bucket(ctx, weights_.dense_layers().back().cfg, 1, position + 1, use_fused));
-    const bool captured = predict && verify.enabled && launch_cuda_spec_graph(ctx.stream(), draft.graph, {bucket, use_fused},
+    const bool captured = verify.enabled && launch_cuda_spec_graph(ctx.stream(), draft.graph, {bucket, use_fused},
         sessions_.expert_residency_generation(), can_use_cuda_graph(), body);
     if (!captured) {
         spec_arena.reset(mark);

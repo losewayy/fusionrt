@@ -15,8 +15,8 @@ public:
         : weights_(weights), sessions_(sessions) {}
 
     void allocate_workspace(CudaArena&, int hidden, int vocab, int context);
-    void allocate_mtp_hidden(CudaArena& arena, int context, int hidden) {
-        mtp_target_hidden_ = arena.alloc_tensor({context, hidden}, DType::F32);
+    void allocate_mtp_seed(CudaArena& arena, int hidden) {
+        mtp_seed_ = arena.alloc_tensor({1, hidden}, DType::F32);
     }
     void invalidate_graph() { work_.decode_graph.reset(); work_.graph_captured = false; }
     void invalidate_capture() { work_.graph_captured = false; }
@@ -26,6 +26,7 @@ public:
     void set_mtp_hidden_capture(bool capture) { capture_mtp_hidden_ = capture; }
     std::vector<float> prefill_cached(CudaContext&, const std::vector<int32_t>&, bool fused, int* prefilled_tokens,
                                       LayerTrace*, OpTrace*, const std::atomic_bool* cancel);
+    int prefill_draft_cached(CudaContext&, const std::vector<int32_t>&, bool fused, const std::atomic_bool* cancel);
     void save_prefix_checkpoint(CudaContext&, int tokens, const Tensor* logits);
     int prefill_batch_limit(CudaContext&, bool verify = false) const;
     static void validate_input_embeddings(std::span<const InputEmbedding>, size_t tokens, int width);
@@ -62,9 +63,10 @@ public:
                      std::vector<float>&, std::vector<int32_t>&, bool greedy, bool retain_last_logits,
                      Verify* = nullptr);
     bool restore_verified_recurrence(CudaContext&, const Verify&, int rows, bool fused);
+    void commit_mtp_rows(CudaContext&, const Verify&, std::span<const int32_t>, int position,
+                         bool pending_kv_written, bool fused);
     Request<MtpDraft> begin_mtp(CudaContext&, bool cutoff);
-    bool mtp_step(CudaContext&, MtpDraft&, int position, int32_t token, int seed_position,
-                  bool use_draft_hidden, bool predict, bool fused, const Verify&);
+    bool mtp_step(CudaContext&, MtpDraft&, int position, int32_t token, bool use_draft_hidden, bool fused, const Verify&);
     std::pair<int32_t, float> read_mtp(CudaContext&, const MtpDraft&);
 
     Request<Bench> begin_bench(CudaContext&, int pp);
@@ -79,6 +81,9 @@ public:
     void clear_bench_graph(Bench&);
 
 private:
+    void project_mtp_input(CudaContext&, const Tensor& ids, const float* seed, float* projected,
+                           int rows, bool zero_first, bool fused);
+    void append_mtp_kv_rows(CudaContext&, const Tensor& ids, const float* seed, int position, int rows, bool fused);
     friend struct CudaReviewTestAccess;
     CudaModelWeights& weights_;
     CudaSessionManager& sessions_;
@@ -90,7 +95,7 @@ private:
         bool graph_has_argmax = false;
         int graph_split_bucket = 0;
     } work_;
-    Tensor mtp_target_hidden_;
+    Tensor mtp_seed_;
     bool capture_mtp_hidden_ = false;
 };
 

@@ -260,6 +260,12 @@ void CudaKvPool::exchange_spilled_pages(CudaContext& ctx, Table& table, int requ
     table.published_ = std::min(table.published_, incoming.front());
 }
 
+int CudaKvPool::spilled_pages(const Table& table, int tokens) const {
+    if (!table.spilled_) return 0;
+    const auto end = table.pages_.begin() + std::min(kv_pages_for(tokens), static_cast<int>(table.pages_.size()));
+    return static_cast<int>(std::count_if(table.pages_.begin(), end, [](int id) { return id < 0; }));
+}
+
 void CudaKvPool::restore_pages_from_host(CudaContext& ctx, Table& table, int requested) {
     std::vector<std::pair<int, int>> batch;
     const int kept = std::min(requested, static_cast<int>(table.pages_.size()));

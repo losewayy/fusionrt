@@ -417,6 +417,25 @@ void test_cuda_frontier(CudaContext& ctx) {
     model.reset_kv_and_state(ctx);
     (void)model.generate_cuda(ctx, prompt, 0, true, false, nullptr, false, 0, -1, text);
     (void)turn("target-only prefix", branch_prompt, static_cast<int>(branch_prompt.size()));
+    const int context = 4 * kKvPageTokens;
+    model.set_kv_vram_budget_bytes(0);
+    if (!model.load_gguf(ctx, f.path, &error, context, true)) throw std::runtime_error(error);
+    std::vector<int32_t> long_prompt(2 * kKvPageTokens + 21, 1);
+    auto adaptive_warm = warm;
+    adaptive_warm.auto_draft_tokens = true;
+    auto run = [&](const auto& ids) {
+        return model.generate_cuda(ctx, ids, 8, true, false, &stats, false, 0, -1, adaptive_warm);
+    };
+    (void)run(long_prompt);
+    if (stats.mtp_prefill_kv_rows != static_cast<int>(long_prompt.size()))
+        throw std::runtime_error("Cold batched prefill must initialize all verified NextN rows before decode");
+    long_prompt.back() = 2;
+    const auto branched = run(long_prompt);
+    if (stats.prefilled_tokens != 21 || stats.mtp_prefill_kv_rows != 21)
+        throw std::runtime_error("Single-slot MTP divergence must restore NextN and prefill only the missing rows");
+    model.reset_kv_and_state(ctx);
+    if (run(long_prompt) != branched)
+        throw std::runtime_error("NextN restored page must preserve cold greedy IDs");
     std::cout << "  [PASS] Native MTP prefix reuse through a COW fork, slot switching and target-only turns\n";
 }
 #endif

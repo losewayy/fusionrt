@@ -252,12 +252,18 @@ bool parse_sampling(std::string_view option, const std::string& value, SamplingP
 }
 
 #if defined(FUSIONRT_ENABLE_CUDA) || defined(FUSIONRT_ENABLE_VULKAN)
-void load_tokenizer(BpeTokenizer& tok, const std::string& model_path) {
+void load_tokenizer(BpeTokenizer& tok, const std::string& model_path, int* context_length = nullptr) {
     std::string error;
     if (is_gguf(model_path)) {
         GgufFile gf;
         if (gf.load(model_path, &error)) {
-            if (tok.load_from_gguf(gf)) return;
+            if (tok.load_from_gguf(gf)) {
+                if (context_length) {
+                    const auto context = gf.get_int(gf.get_string("general.architecture") + ".context_length", 4096);
+                    if (context > 0 && std::in_range<int>(context)) *context_length = static_cast<int>(context);
+                }
+                return;
+            }
             error = "missing or empty tokenizer.ggml.tokens metadata";
         }
         throw std::runtime_error("Cannot load tokenizer from GGUF " + model_path + ": " + error);
@@ -310,7 +316,9 @@ std::unique_ptr<FusionModel> load_draft_model(CudaContext& ctx, const BpeTokeniz
                                               const cli::SpeculativeArgs& args, int max_seq) {
     if (args.draft_path.empty()) return {};
     BpeTokenizer tokenizer;
-    load_tokenizer(tokenizer, args.draft_path);
+    int draft_context = 0;
+    load_tokenizer(tokenizer, args.draft_path, &draft_context);
+    if (max_seq > 0 && draft_context > 0) max_seq = std::min(max_seq, draft_context);
     if (!target.has_compatible_vocab(tokenizer))
         throw std::invalid_argument("Draft tokenizer must have the same vocabulary and EOS as the target");
     auto draft = std::make_unique<FusionModel>(HybridModelConfig{});

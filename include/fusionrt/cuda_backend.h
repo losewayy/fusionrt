@@ -288,6 +288,7 @@ public:
     size_t reserved_bytes() const { return physical_.size() * page_bytes_; }
     size_t host_bytes() const { return host_pages_ * page_bytes_; }
     int host_pages() const { return host_pages_; }
+    int spilled_pages(const Table&, int tokens) const;
 
 private:
     friend struct CudaReviewTestAccess;

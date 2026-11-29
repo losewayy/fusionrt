@@ -3,6 +3,7 @@
 #include "cuda_profile.h"
 #include "../core/moe_route_trace.h"
 #include "../core/spec_cost.h"
+#include "../core/ngram_draft.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include <algorithm>
@@ -26,20 +27,8 @@ std::vector<float> FusionModel::prefill_cached_cuda(CudaContext& ctx, const std:
     if (prompt.size() > static_cast<size_t>(cfg_.dense.max_seq_len))
         throw prompt_context_error(prompt.size(), cfg_.dense.max_seq_len);
     validate_token_ids(prompt, 0, cfg_.vocab_size);
-    sessions_->adjust_elasticity(ctx, true, false, static_cast<int>(prompt.size()));
+    sessions_->adjust_elasticity(ctx);
     return executor_->prefill_cached(ctx, prompt, use_fused, prefilled_tokens, trace, op_trace, cancel);
-}
-
-static void lookup_draft(const std::vector<int32_t>& history, int limit, std::vector<int32_t>& input) {
-    const int count = static_cast<int>(history.size());
-    for (int n = std::min(3, count); n >= 2; --n) {
-        for (int end = count - 1; end >= n; --end) {
-            if (std::equal(history.end() - n, history.end(), history.begin() + end - n)) {
-                input.insert(input.end(), history.begin() + end, history.begin() + end + std::min(limit, count - end));
-                return;
-            }
-        }
-    }
 }
 
 static int32_t verify_sample(const Sampler::Distribution& target, const Sampler::Distribution& draft,
@@ -117,27 +106,42 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     const int prompt_len = static_cast<int>(tokens.size());
     max_new_tokens = std::min(max_new_tokens, cfg_.dense.max_seq_len - start_pos - prompt_len);
     if (json && max_new_tokens == 0) throw std::invalid_argument("JSON generation needs room for output tokens");
-    const int batch_limit = modes > 0 && max_new_tokens > 1
+    const int draft_end = draft ? draft->sessions_->cuda_max_active_tokens() : 0;
+    const auto draft_limit = draft && draft_end < draft->cfg_.dense.max_seq_len ?
+        DraftFallback::kv_capacity : DraftFallback::context_limit;
+    auto draft_fallback = draft && prompt_len >= draft_end ? draft_limit : DraftFallback::none;
+    const bool draft_eligible = !draft || (draft_fallback == DraftFallback::none && max_new_tokens > 2);
+    const int batch_limit = modes > 0 && draft_eligible && max_new_tokens > 1
         ? std::min(prefill_batch_limit(ctx, true), native_mtp ? MtpDepthController::max_depth + 1 : cfg_.dense.max_seq_len) : 1;
-    const bool speculative = batch_limit >= 2;
+    bool speculative = batch_limit >= 2;
     if (speculative && options.op_trace) {
         throw std::invalid_argument("Operation profiling is unavailable during speculative decoding");
     }
     const bool reuse = options.reuse_prefix && !keep_state && embeds.empty();
     const int requested_tokens = start_pos + prompt_len + max_new_tokens;
-    if (!cancelled()) sessions_->adjust_elasticity(ctx, start_pos == 0, !keep_state && !reuse, requested_tokens);
     validate_cuda_kv_capacity(requested_tokens);
-    if (!cancelled() && speculative && draft && prompt_len < draft->cfg_.dense.max_seq_len) {
-        draft->sessions_->adjust_elasticity(ctx, true, true,
-            prompt_len + std::min(max_new_tokens, draft->cfg_.dense.max_seq_len - prompt_len));
-    }
+    if (!cancelled()) sessions_->adjust_elasticity(ctx);
+    if (!cancelled() && speculative && draft)
+        draft->sessions_->adjust_elasticity(ctx);
     struct RestoreHiddenCapture {
         CudaExecutor& executor;
         ~RestoreHiddenCapture() { executor.set_mtp_hidden_capture(false); }
     } restore_capture{*executor_};
     executor_->set_mtp_hidden_capture(native_mtp && speculative);
+    struct TurnHistory {
+        CudaContext& ctx;
+        CudaSessionManager& target;
+        CudaSessionManager* draft = nullptr;
+        bool saved = false;
+        ~TurnHistory() {
+            if (saved) return;
+            (void)cudaStreamSynchronize(ctx.stream());
+            target.clear_cuda_history();
+            if (draft) draft->clear_cuda_history();
+        }
+    } history{ctx, *sessions_};
     if (keep_state) sessions_->clear_cuda_history();
-    else if (!reuse) sessions_->reset_kv_and_state(ctx, false);
+    else if (!reuse) sessions_->reset_kv_and_state(ctx);
     sessions_->promote_cuda_expert_slabs(ctx, requested_tokens, weights_->borrowable_experts());
     auto* route_trace = ctx.moe_route_trace;
     if (route_trace) route_trace->begin(&weights_->moe_layers());
@@ -174,23 +178,39 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     int prefilled = prompt_len;
     OpTrace* prefill_trace = options.op_trace ? &prefill_profile : nullptr;
     std::vector<float> logits;
-    int draft_pos = 0;
+    int draft_pos = 0, draft_cached = 0, draft_prefilled = 0, draft_cutoff = 0;
+    double draft_prefill_ms = 0.0;
     try {
         logits = reuse ? executor_->prefill_cached(ctx, tokens, use_fused, &prefilled, options.layer_trace, prefill_trace, options.cancel)
                        : executor_->prefill_cuda_impl(ctx, tokens.data(), prompt_len, start_pos, use_fused,
                                              options.layer_trace, prefill_trace, false, embeds, options.cancel);
         // A failing callback or CUDA operation must not leave a reusable recurrent state.
         sessions_->forget_tokens();
-        if (speculative && draft && prompt_len < draft->cfg_.dense.max_seq_len) {
-            draft->sessions_->reset_kv_and_state(ctx, false);
-            // Leave the first generated token pending, as on the target.
-            draft->executor_->execute_prefill_chunks(ctx, tokens.data(), prompt_len, 0, use_fused, nullptr, nullptr,
-                                                     false, false, {}, options.cancel);
-            draft_pos = prompt_len;
+        if (speculative && draft) {
+            if (cancelled()) throw CudaPrefillCancelled{};
+            history.draft = draft->sessions_.get();
+            const auto start = std::chrono::steady_clock::now();
+            try {
+                if (reuse) draft_cached = draft->executor_->prefill_draft_cached(ctx, tokens, use_fused, options.cancel);
+                else {
+                    draft->sessions_->reset_kv_and_state(ctx);
+                    draft->executor_->execute_prefill_chunks(ctx, tokens.data(), prompt_len, 0, use_fused,
+                                                             nullptr, nullptr, false, false, {}, options.cancel);
+                }
+                draft->sessions_->forget_tokens();
+                draft_pos = prompt_len;
+                draft_prefilled = prompt_len - draft_cached;
+            } catch (const KvVramExhausted&) {
+                draft->sessions_->reset_kv_and_state(ctx);
+                history.draft = nullptr;
+                draft_fallback = DraftFallback::kv_capacity;
+                speculative = false;
+            }
+            draft_prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         }
-        if (cancelled()) throw CudaPrefillCancelled{};
+        if (cancelled() || (options.on_prefill && !options.on_prefill(prompt_len, prompt_len - prefilled)))
+            throw CudaPrefillCancelled{};
     } catch (const CudaPrefillCancelled&) {
-        sessions_->clear_cuda_history();
         if (stats) {
             *stats = {};
             stats->prompt_tokens = prompt_len;
@@ -206,7 +226,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
     int pos = start_pos + prompt_len;
-    int mtp_pos = native_mtp ? sessions_->mtp_kv_valid_len() : 0;
+    if (native_mtp && speculative && sessions_->mtp_kv_valid_len() != pos)
+        throw std::logic_error("NextN prefill did not initialize the verified prompt");
+    const int mtp_prefilled = native_mtp && speculative ? prefilled : 0;
     int gen_count = 0;
     int spec_proposed = 0, spec_accepted = 0;
     GenerationStats mtp_stats;
@@ -265,7 +287,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         MtpDepthController depth_controller;
         std::array<int, 9> verify_calls{};
         std::array<double, 9> verify_ms{};
-        auto* draft_sessions = draft_pos > 0 ? draft->sessions_.get() : nullptr;
+        auto* draft_sessions = history.draft;
         const size_t draft_ssm = draft_sessions ? draft_sessions->recurrent_bytes() : 0;
         const size_t target_ssm = sessions_->recurrent_bytes();
         CudaArena snapshots;
@@ -287,13 +309,6 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         std::vector<Sampler::Distribution> draft_probs;
         auto mtp = native_mtp ? executor_->begin_mtp(ctx, options.spec_p_min > 0.f) :
             CudaExecutor::Request<CudaExecutor::MtpDraft>{nullptr, nullptr};
-        const auto fill_verified_mtp = [&](int end) {
-            while (mtp_pos < end && !cancelled()) {
-                executor_->mtp_step(ctx, *mtp, mtp_pos, tokens[mtp_pos], mtp_pos - 1,
-                                    false, false, use_fused, *verify);
-                ++mtp_pos;
-            }
-        };
         const int draft_cap = options.draft_tokens > 0 ? options.draft_tokens : MtpDepthController::max_depth;
         int ngram_depth = 1, ngram_misses = 0, ngram_pause = 0;
         bool pending_on_device = greedy, reset_decode_position = true;
@@ -308,8 +323,22 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             if (auto_mtp_depth) limit = depth_controller.choose_depth(limit);
             input.assign(1, tokens.back());
             draft_probs.clear();
-            if (draft_sessions && limit > 0 && start < draft->cfg_.dense.max_seq_len) {
-                limit = std::min(limit, draft->cfg_.dense.max_seq_len - start);
+            bool pending_mtp_kv_written = false;
+            if (draft_sessions && !draft_cutoff && limit > 0) {
+                if (start >= draft_end) {
+                    draft_cutoff = draft_end;
+                    draft_fallback = draft_limit;
+                } else {
+                    limit = std::min(limit, draft_end - start);
+                    try {
+                        draft->executor_->ensure_kv(ctx, draft_pos, start + limit);
+                    } catch (const KvVramExhausted&) {
+                        draft_cutoff = start;
+                        draft_fallback = DraftFallback::kv_capacity;
+                    }
+                }
+            }
+            if (draft_sessions && !draft_cutoff && limit > 0) {
                 while (draft_pos < start && !cancelled()) draft_step(&tokens[draft_pos], false);
                 if (cancelled()) break;
                 draft_sessions->save_recurrent(ctx, draft_snapshot);
@@ -339,19 +368,15 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     }
                 }
             } else if (native_mtp && limit > 0) {
-                executor_->ensure_kv(ctx, mtp_pos, start + limit);
-                const bool initial_mtp_fill = auto_mtp_depth && mtp_pos < prompt_len;
-                fill_verified_mtp(start);
-                if (initial_mtp_fill) ctx.synchronize();
+                executor_->ensure_kv(ctx, start, start + limit);
                 for (int i = 0; i < limit && !cancelled(); ++i) {
                     const auto draft_start = auto_mtp_depth ? std::chrono::steady_clock::now() :
                                                              std::chrono::steady_clock::time_point{};
-                    if (executor_->mtp_step(ctx, *mtp, start + i, input.back(), start - 1,
-                                            i != 0, true, use_fused, *verify))
+                    if (executor_->mtp_step(ctx, *mtp, start + i, input.back(), i != 0, use_fused, *verify))
                         ++mtp_stats.mtp_draft_graph_steps;
                     if (i == 0) {
                         // The pending token was seeded with the verified trunk row.
-                        mtp_pos = start + 1;
+                        pending_mtp_kv_written = true;
                         ++mtp_stats.mtp_reused_kv_rows;
                     } else {
                         // Later rows used draft hidden states. Refresh them from verified seeds before reuse.
@@ -368,7 +393,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     ++mtp_stats.mtp_proposed_by_depth[i];
                 }
             } else if (ngram_probe && limit > 0) {
-                lookup_draft(tokens, limit, input);
+                lookup_draft(tokens, limit, input, options.cancel);
             }
             if (cancelled()) break;
             const int proposed = static_cast<int>(input.size()) - 1;
@@ -449,6 +474,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     ngram_misses = 0;
                 }
             }
+            if (cancelled()) break;
             // The last emitted token is pending. Only earlier tokens belong to the live KV/SSM prefix.
             const int kept = start_pos + static_cast<int>(tokens.size()) - 1;
             pos = start + proposed + 1;
@@ -468,22 +494,20 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     depth_controller.observe_rewind(kept - start, std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - rewind_start).count());
                 }
-                mtp_pos = std::min(mtp_pos, kept);
                 pos = kept;
+            }
+            if (native_mtp) {
+                executor_->commit_mtp_rows(ctx, *verify, std::span(input).first(pos - start),
+                                          start, pending_mtp_kv_written, use_fused);
             }
             if (draft_sessions && draft_pos > kept) {
                 draft_sessions->truncate(kept);
                 if (draft_snapshot) {
                     draft_sessions->restore_recurrent(ctx, draft_snapshot);
                     draft_pos = start;
-                    while (draft_pos < kept) draft_step(&tokens[draft_pos], false);
+                    while (draft_pos < kept && !cancelled()) draft_step(&tokens[draft_pos], false);
                 } else draft_pos = kept;
             }
-        }
-        // Materialize NextN rows seeded by verified trunk states before sharing this prefix.
-        if (native_mtp && reuse && mtp_pos < pos && !cancelled()) {
-            executor_->ensure_kv(ctx, mtp_pos, pos);
-            fill_verified_mtp(pos);
         }
         ctx.synchronize();
         if (profile_verify) for (size_t m = 1; m < verify_calls.size(); ++m) {
@@ -491,9 +515,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 << " mean_ms=" << verify_ms[m] / verify_calls[m] << '\n';
         }
     }
-    if (cancelled()) sessions_->clear_cuda_history();
-    else {
-        if (native_mtp) sessions_->set_mtp_kv_valid_len(std::min(mtp_pos, pos));
+    if (!cancelled()) {
         // The most recently sampled token has not been forwarded into KV/SSM state.
         if (reuse) {
             if (pos > prompt_len) {
@@ -501,7 +523,13 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 executor_->save_prefix_checkpoint(ctx, pos, native_mtp && speculative ? nullptr : &executor_->logits());
             }
             sessions_->retain_tokens({tokens.data(), static_cast<size_t>(pos)}, use_fused);
+            if (history.draft) {
+                const int kept = std::min(draft_pos, pos);
+                if (kept > prompt_len) draft->executor_->save_prefix_checkpoint(ctx, kept, nullptr);
+                history.draft->retain_tokens(std::span(tokens).first(kept), use_fused);
+            }
         }
+        history.saved = true;
     }
     if (options.op_trace && options.op_trace->ops.empty()) *options.op_trace = std::move(prefill_profile);
     auto td1 = std::chrono::high_resolution_clock::now();
@@ -522,6 +550,12 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         stats->mtp_verify_graph_steps = mtp_stats.mtp_verify_graph_steps;
         stats->mtp_reused_kv_rows = mtp_stats.mtp_reused_kv_rows;
         stats->mtp_rewound_kv_rows = mtp_stats.mtp_rewound_kv_rows;
+        stats->mtp_prefill_kv_rows = mtp_prefilled;
+        stats->draft_cached_tokens = draft_cached;
+        stats->draft_prefilled_tokens = draft_prefilled;
+        stats->draft_prefill_ms = draft_prefill_ms;
+        stats->draft_cutoff_position = draft_cutoff;
+        stats->draft_fallback = draft_fallback;
         stats->used_cuda_graph = used_cuda_graph;
         stats->cancelled = cancelled();
         stats->json_complete = json && grammar.complete();
@@ -569,7 +603,7 @@ std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int
             std::clog << "CUDA Graph benchmark capture failed: " << error.what() << '\n';
         }
     };
-    sessions_->reset_kv_and_state(ctx, false);
+    sessions_->reset_kv_and_state(ctx);
 
     if (pp > 0) {
         executor_->ensure_kv(ctx, 0, pp);
@@ -642,7 +676,7 @@ std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int
     bench.reset();
     scratch.rewind();
     if (trace) {
-        sessions_->reset_kv_and_state(ctx, false);
+        sessions_->reset_kv_and_state(ctx);
         if (tg > 0) {
             trace->mode = "decode";
             executor_->ensure_kv(ctx, 0, decode_prefix + tg);

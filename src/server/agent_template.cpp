@@ -11,6 +11,94 @@ namespace {
 constexpr std::string_view tool_open = "<tool_call>", tool_close = "</tool_call>";
 constexpr std::string_view think_open = "<think>", think_close = "</think>";
 constexpr std::string_view python_tag = "<|python_tag|>";
+constexpr std::string_view function_open = "<function=", function_close = "</function>";
+constexpr std::string_view parameter_open = "<parameter=", parameter_close = "</parameter>";
+constexpr std::string_view whitespace = " \t\r\n";
+constexpr std::array entities{std::pair{'&', std::string_view("&amp;")},
+    std::pair{'<', std::string_view("&lt;")}, std::pair{'>', std::string_view("&gt;")},
+    std::pair{'\'', std::string_view("&apos;")}, std::pair{'"', std::string_view("&quot;")},
+    std::pair{'\r', std::string_view("&#13;")}};
+
+bool valid_tag_name(std::string_view name) {
+    return !name.empty() && name.find_first_of("<>\r\n") == name.npos;
+}
+
+std::string xml_escape(std::string_view value) {
+    std::string result;
+    for (char c : value) {
+        if (c == '&') result += "&amp;";
+        else if (c == '<') result += "&lt;";
+        else if (c == '\r') result += "&#13;";
+        else result += c;
+    }
+    return result;
+}
+
+std::string xml_value(std::string_view value) {
+    if (value.starts_with("\r\n")) value.remove_prefix(2);
+    else if (value.starts_with('\n')) value.remove_prefix(1);
+    if (value.ends_with("\r\n")) value.remove_suffix(2);
+    else if (value.ends_with('\n')) value.remove_suffix(1);
+    std::string result;
+    while (!value.empty()) {
+        if (value.front() == '&') {
+            const auto entity = std::find_if(entities.begin(), entities.end(),
+                [&](const auto& e) { return value.starts_with(e.second); });
+            if (entity != entities.end()) {
+                result += entity->first;
+                value.remove_prefix(entity->second.size());
+                continue;
+            }
+        }
+        result += value.front();
+        value.remove_prefix(1);
+    }
+    return result;
+}
+
+std::optional<JsonValue> parse_json(std::string_view raw) {
+    try { return JsonValue::parse(std::string(raw)); }
+    catch (const std::runtime_error&) { return {}; }
+    catch (const std::invalid_argument&) { return {}; }
+    catch (const std::out_of_range&) { return {}; }
+}
+
+std::optional<JsonValue> coerce(std::string raw, const JsonValue& schema) {
+    if (!schema.is_object()) return JsonValue(std::move(raw));
+    const auto& type = field(schema.as_object(), "type");
+    const JsonArray types = type.is_array() ? type.as_array() : JsonArray{type};
+    bool string_allowed = false, typed = false;
+    std::optional<JsonValue> parsed;
+    for (const auto& t : types) {
+        if (!t.is_string()) continue;
+        const auto& name = t.as_string();
+        if (name == "string") { string_allowed = true; continue; }
+        if (name != "integer" && name != "number" && name != "boolean" && name != "null" &&
+            name != "object" && name != "array") continue;
+        if (!typed) parsed = parse_json(raw);
+        typed = true;
+        if (parsed && ((name == "integer" && parsed->is_int()) ||
+                       (name == "number" && parsed->is_number() && std::isfinite(parsed->as_double())) ||
+                       (name == "boolean" && parsed->is_bool()) || (name == "null" && parsed->is_null()) ||
+                       (name == "object" && parsed->is_object()) || (name == "array" && parsed->is_array()))) return parsed;
+    }
+    if (!typed || string_allowed) return JsonValue(std::move(raw));
+    return {};
+}
+
+void skip_space(std::string_view& raw) {
+    raw.remove_prefix(std::min(raw.size(), raw.find_first_not_of(whitespace)));
+}
+
+std::optional<std::string_view> read_tag(std::string_view& raw, std::string_view opener) {
+    if (!raw.starts_with(opener)) return {};
+    const auto end = raw.find('>', opener.size());
+    if (end == raw.npos) return {};
+    const auto name = raw.substr(opener.size(), end - opener.size());
+    if (!valid_tag_name(name)) return {};
+    raw.remove_prefix(end + 1);
+    return name;
+}
 
 size_t partial_suffix(std::string_view s, std::string_view marker) {
     for (size_t n = std::min(s.size(), marker.size() - 1); n; --n) {
@@ -19,12 +107,25 @@ size_t partial_suffix(std::string_view s, std::string_view marker) {
     return 0;
 }
 
-std::string dump_call(const ToolCall& call, bool llama) {
-    return JsonValue(JsonObject{{"name", call.name},
-                                {llama ? "parameters" : "arguments", call.arguments}}).dump(0);
+std::string dump_call(const ToolCall& call, ToolSyntax syntax) {
+    const bool llama = syntax == ToolSyntax::llama_json;
+    if (syntax == ToolSyntax::tagged_xml) {
+        if (!valid_tag_name(call.name)) throw std::invalid_argument("Invalid XML tool name");
+        std::string out = "<tool_call>\n<function=" + call.name + ">\n";
+        for (const auto& [key, value] : call.arguments) {
+            if (!valid_tag_name(key)) throw std::invalid_argument("Invalid XML tool parameter name");
+            out += "<parameter=" + key + ">\n" + xml_escape(value.is_string() ? value.as_string() : value.dump(0)) +
+                   "\n</parameter>\n";
+        }
+        return out + "</function>\n</tool_call>";
+    }
+    auto json = JsonValue(JsonObject{{"name", call.name},
+                                     {llama ? "parameters" : "arguments", call.arguments}}).dump(0);
+    return llama ? json : "<tool_call>\n" + json + "\n</tool_call>";
 }
 
-std::string tool_instructions(const AgentRequest& req, bool llama) {
+std::string tool_instructions(const AgentRequest& req, ToolSyntax syntax) {
+    const bool llama = syntax == ToolSyntax::llama_json;
     if (req.tools.empty() || req.choice == Choice::none) return {};
     std::string tools;
     for (const auto& tool : req.tools) {
@@ -38,11 +139,18 @@ std::string tool_instructions(const AgentRequest& req, bool llama) {
                "Respond in the format {\"name\": function name, \"parameters\": dictionary of argument name "
                "and its value}.Do not use variables.\n\n" + tools;
     }
-    return "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
-           "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n" +
-           tools + "</tools>\n\nFor each function call, return a json object with function name and arguments "
-           "within <tool_call></tool_call> XML tags:\n<tool_call>\n"
-           "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
+    const auto header = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                        "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n" +
+                        tools + "</tools>\n\n";
+    if (syntax == ToolSyntax::tagged_xml) {
+        return header + "For each function call, use the following format. Use one parameter tag per argument. "
+                        "Write objects and arrays as JSON, and escape literal closing tags in values with &lt;.\n"
+                        "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_name>\n"
+                        "value\n</parameter>\n</function>\n</tool_call>";
+    }
+    return header + "For each function call, return a json object with function name and arguments "
+                    "within <tool_call></tool_call> XML tags:\n<tool_call>\n"
+                    "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
 }
 
 }  // namespace
@@ -63,8 +171,10 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
             has_system = true;
         }
     }
-    const auto instructions = tool_instructions(req, llama);
     const auto tmpl = tokenizer.chat_template();
+    prompt.tool_syntax = tmpl.find(function_open) != tmpl.npos && tmpl.find(parameter_close) != tmpl.npos
+        ? ToolSyntax::tagged_xml : llama ? ToolSyntax::llama_json : ToolSyntax::tagged_json;
+    const auto instructions = tool_instructions(req, prompt.tool_syntax);
     const bool llama_tools_in_user = llama && tmpl.find("tools_in_user_message") != std::string_view::npos;
     if (!instructions.empty() && !llama_tools_in_user) {
         if (!system.empty()) system += "\n\n";
@@ -105,8 +215,7 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
                 add_image(*image);
             } else if (const auto* call = std::get_if<ToolCall>(&block)) {
                 if (!content.empty()) content += '\n';
-                if (llama) content += dump_call(*call, true);
-                else content += "<tool_call>\n" + dump_call(*call, false) + "\n</tool_call>";
+                content += dump_call(*call, prompt.tool_syntax);
                 pending = true;
             } else if (const auto* result = std::get_if<ToolResult>(&block)) {
                 flush();
@@ -158,7 +267,6 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
             for (auto& offset : prompt.image_offsets) if (offset >= date) offset += environment.size();
         }
     }
-    prompt.llama_calls = llama && !req.tools.empty() && req.choice != Choice::none;
     prompt.open_thought = prompt.text.ends_with("<think>\n");
     if (prompt.open_thought && req.generation.json) {
         prompt.text += "\n</think>\n\n";
@@ -169,11 +277,18 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
             prompt.text += "\n</think>\n\n";
             prompt.open_thought = false;
         }
-        if (!llama) prompt.call_prefix = "<tool_call>\n";
-        if (req.choice == Choice::named) {
+        const bool bare_json = prompt.tool_syntax == ToolSyntax::llama_json;
+        if (!bare_json) prompt.call_prefix = "<tool_call>\n";
+        if (prompt.tool_syntax == ToolSyntax::tagged_xml) {
+            prompt.call_prefix += function_open;
+            if (req.choice == Choice::named) {
+                if (!valid_tag_name(req.tool_name)) throw std::invalid_argument("Invalid XML tool name");
+                prompt.call_prefix += req.tool_name + ">\n";
+            }
+        } else if (req.choice == Choice::named) {
             prompt.call_prefix += "{\"name\":" + JsonValue(req.tool_name).dump(0) +
-                                  (llama ? ",\"parameters\":" : ",\"arguments\":");
-        } else if (llama) prompt.call_prefix = "{";
+                                  (bare_json ? ",\"parameters\":" : ",\"arguments\":");
+        } else if (bare_json) prompt.call_prefix = "{";
         prompt.text += prompt.call_prefix;
     }
     return prompt;
@@ -181,7 +296,7 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
 
 ToolParser::ToolParser(const AgentRequest& request, const AgentPrompt& prompt, TextSink text, CallSink call, TextSink thought)
     : request_(request), text_(std::move(text)), call_(std::move(call)), thought_(std::move(thought)),
-      mode_(prompt.open_thought ? Mode::thought : Mode::text), llama_calls_(prompt.llama_calls) {
+      mode_(prompt.open_thought ? Mode::thought : Mode::text), injected_(prompt.call_prefix.size()), syntax_(prompt.tool_syntax) {
     push(prompt.call_prefix);
 }
 
@@ -192,11 +307,11 @@ void ToolParser::push(std::string_view chunk) {
 
 void ToolParser::finish() {
     drain(true);
-    if (mode_ == Mode::tagged) {
-        emit_text(tool_open);
-        truncated_call_ = true;
-        mode_ = Mode::text;
-    }
+}
+
+void ToolParser::consume(size_t bytes) {
+    injected_ -= std::min(bytes, injected_);
+    pending_.erase(0, bytes);
 }
 
 void ToolParser::emit_text(std::string_view text) {
@@ -208,23 +323,55 @@ void ToolParser::emit_text(std::string_view text) {
 bool ToolParser::emit_call(std::string_view raw) {
     if (request_.choice == Choice::none || request_.tools.empty()) return false;
     ToolCall call;
-    try {
-        const auto value = JsonValue::parse(std::string(raw));
-        if (!value.is_object()) return false;
-        const auto& obj = value.as_object();
+    const auto find_tool = [&](std::string_view name) -> const ToolDef* {
+        if (request_.choice == Choice::named && name != request_.tool_name) return nullptr;
+        const auto it = std::find_if(request_.tools.begin(), request_.tools.end(),
+                                     [&](const ToolDef& tool) { return tool.name == name; });
+        return it == request_.tools.end() ? nullptr : &*it;
+    };
+    skip_space(raw);
+    if (syntax_ == ToolSyntax::tagged_xml && raw.starts_with(function_open)) {
+        const auto name = read_tag(raw, function_open);
+        const auto* tool = name ? find_tool(*name) : nullptr;
+        if (!tool) return false;
+        call.name = *name;
+        skip_space(raw);
+        const auto& properties = field(tool->parameters, "properties");
+        const auto& additional = field(tool->parameters, "additionalProperties");
+        while (raw.starts_with(parameter_open)) {
+            const auto key = read_tag(raw, parameter_open);
+            const auto end = raw.find(parameter_close);
+            if (!key || end == raw.npos) return false;
+            const JsonValue* schema = &additional;
+            if (properties.is_object()) {
+                const auto it = properties.as_object().find(std::string(*key));
+                if (it != properties.as_object().end()) schema = &it->second;
+            }
+            auto value = coerce(xml_value(raw.substr(0, end)), *schema);
+            if (!value || !call.arguments.emplace(*key, std::move(*value)).second) return false;
+            raw.remove_prefix(end + parameter_close.size());
+            skip_space(raw);
+        }
+        if (!raw.starts_with(function_close)) return false;
+        raw.remove_prefix(function_close.size());
+        skip_space(raw);
+        if (!raw.empty()) return false;
+    } else {
+        const auto value = parse_json(raw);
+        if (!value || !value->is_object()) return false;
+        const auto& obj = value->as_object();
         const auto& name = field(obj, "name");
-        if (!name.is_string()) return false;
+        if (!name.is_string() || !find_tool(name.as_string())) return false;
         call.name = name.as_string();
-        if (request_.choice == Choice::named && call.name != request_.tool_name) return false;
-        if (std::none_of(request_.tools.begin(), request_.tools.end(),
-                         [&](const ToolDef& tool) { return tool.name == call.name; })) return false;
         auto arguments = field(obj, "arguments");
         if (arguments.is_null()) arguments = field(obj, "parameters");
-        if (arguments.is_string()) arguments = JsonValue::parse(arguments.as_string());
+        if (arguments.is_string()) {
+            auto parsed = parse_json(arguments.as_string());
+            if (!parsed) return false;
+            arguments = std::move(*parsed);
+        }
         if (!arguments.is_object()) return false;
-        call.arguments = arguments.as_object();
-    } catch (const std::runtime_error&) {
-        return false;
+        call.arguments = std::move(std::get<JsonObject>(arguments.val));
     }
     call_(std::move(call));
     return true;
@@ -247,8 +394,34 @@ void ToolParser::drain(bool final) {
             continue;
         }
         if (mode_ == Mode::tagged || mode_ == Mode::json) {
-            size_t end = 0, payload = 0;
+            size_t end = 0, payload_end = 0;
+            if (mode_ == Mode::tagged && tagged_ == Tagged::undecided) {
+                auto tail = view.substr(scanned_);
+                skip_space(tail);
+                scanned_ = view.size() - tail.size();
+                if (!final && (tail.empty() || (syntax_ == ToolSyntax::tagged_xml && function_open.starts_with(tail)))) return;
+                tagged_ = syntax_ == ToolSyntax::tagged_xml && tail.starts_with(function_open) ? Tagged::xml : Tagged::json;
+            }
             for (; scanned_ < view.size(); ++scanned_) {
+                const auto tail = view.substr(scanned_);
+                if (mode_ == Mode::tagged && tagged_ == Tagged::parameter) {
+                    if (tail.starts_with(parameter_close)) {
+                        scanned_ += parameter_close.size() - 1;
+                        tagged_ = Tagged::xml;
+                    } else if (!final && parameter_close.starts_with(tail)) return;
+                    continue;
+                }
+                if (mode_ == Mode::tagged && tagged_ == Tagged::xml && tail.front() == '<') {
+                    if (tail.starts_with(parameter_open)) {
+                        const auto tag_end = tail.find_first_of("<>\r\n", parameter_open.size());
+                        if (!final && tag_end == tail.npos) return;
+                        if (tag_end != tail.npos && tail[tag_end] == '>' && tag_end > parameter_open.size()) {
+                            scanned_ += tag_end;
+                            tagged_ = Tagged::parameter;
+                            continue;
+                        }
+                    } else if (!final && parameter_open.starts_with(tail)) return;
+                }
                 const char c = view[scanned_];
                 if (quoted_) {
                     if (escape_) escape_ = false;
@@ -256,11 +429,10 @@ void ToolParser::drain(bool final) {
                     else if (c == '"') quoted_ = false;
                     continue;
                 }
-                if (c == '"') quoted_ = true;
+                if (c == '"' && tagged_ != Tagged::xml) quoted_ = true;
                 if (mode_ == Mode::tagged && c == '<') {
-                    const auto tail = view.substr(scanned_);
                     if (tail.starts_with(tool_close)) {
-                        payload = scanned_;
+                        payload_end = scanned_;
                         end = scanned_ + tool_close.size();
                         break;
                     }
@@ -268,7 +440,7 @@ void ToolParser::drain(bool final) {
                 } else if (mode_ == Mode::json) {
                     if (c == '{') ++depth_;
                     else if (c == '}' && --depth_ == 0) {
-                        end = payload = scanned_ + 1;
+                        end = payload_end = scanned_ + 1;
                         break;
                     } else if (!depth_ && !std::isspace(static_cast<unsigned char>(c))) {
                         end = scanned_ + 1;
@@ -279,19 +451,16 @@ void ToolParser::drain(bool final) {
             if (!end && !final) return;
             if (!end) {
                 end = view.size();
-                if (mode_ == Mode::tagged) {
-                    emit_text(tool_open);
-                    emit_text(view);
-                    truncated_call_ = true;
-                }
+                truncated_call_ = true;
             }
-            const bool call = payload && emit_call(view.substr(0, payload));
-            if (!call && mode_ == Mode::json && !explicit_json_) emit_text(view.substr(0, end));
-            pending_.erase(0, end);
+            const bool call = payload_end > payload_start_ && emit_call(view.substr(payload_start_, payload_end - payload_start_));
+            if (!call && end > injected_) emit_text(view.substr(injected_, end - injected_));
+            consume(end);
             mode_ = Mode::text;
-            scanned_ = 0;
+            scanned_ = payload_start_ = 0;
             depth_ = 0;
-            quoted_ = escape_ = explicit_json_ = false;
+            tagged_ = Tagged::undecided;
+            quoted_ = escape_ = false;
             continue;
         }
 
@@ -306,7 +475,8 @@ void ToolParser::drain(bool final) {
             hold = std::max(hold, partial_suffix(view, candidate));
         }
         const auto first = view.find_first_not_of(" \t\r\n");
-        if (llama_calls_ && !saw_text_ && first < offset && view[first] == '{') {
+        if (syntax_ == ToolSyntax::llama_json && request_.choice != Choice::none && !request_.tools.empty() &&
+            !saw_text_ && first < offset && view[first] == '{') {
             mode_ = Mode::json;
             continue;
         }
@@ -317,12 +487,14 @@ void ToolParser::drain(bool final) {
             return;
         }
         emit_text(view.substr(0, offset));
-        pending_.erase(0, offset + marker.size());
-        if (marker == think_open) mode_ = Mode::thought;
-        else if (marker == tool_open) mode_ = Mode::tagged;
-        else if (marker == python_tag) {
-            mode_ = Mode::json;
-            explicit_json_ = true;
+        if (marker == tool_open || marker == python_tag) {
+            consume(offset);
+            mode_ = marker == tool_open ? Mode::tagged : Mode::json;
+            scanned_ = payload_start_ = marker.size();
+        } else {
+            if (marker == tool_close) emit_text(marker);
+            consume(offset + marker.size());
+            if (marker == think_open) mode_ = Mode::thought;
         }
     }
 }
