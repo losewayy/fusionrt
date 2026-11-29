@@ -1,0 +1,43 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Weights { uint w[]; };
+layout(std430, binding = 1) writeonly buffer Packed { uint planes[]; };
+layout(push_constant) uniform Shape { uint blocks; } pc;
+
+#define FUSIONRT_CODEC_PACKED_DOT
+#include "../epilogue/codec_common.glsl"
+
+uint pack_digits(uint word) {
+    const uint codes = ((word & 0x03030303u) + 0x01010101u) & 0x03030303u;
+    const uint pairs = (codes | (codes >> 6u)) & 0x000f000fu;
+    return (pairs | (pairs >> 12u)) & 255u;
+}
+
+void main() {
+    const uint group = gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.y;
+    const uint index = group * gl_WorkGroupSize.x + gl_LocalInvocationIndex;
+    const uint block = index / 4u;
+    const uint lane = index % 4u;
+    if (block >= pc.blocks) return;
+
+    const uvec3 encoded = load_ptq_dot_words(block * 28u, lane);
+    uvec2 packed = uvec2(0);
+    [[unroll]] for (uint sub = 0u; sub < 4u; ++sub) {
+        const uint offset = sub * 32u + lane * 4u;
+        packed.x |= pack_digits(uint(ptq_dot_word(encoded, offset))) << (8u * sub);
+        packed.y |= pack_digits(uint(ptq_dot_word(encoded, offset + 16u))) << (8u * sub);
+    }
+
+    // Eight source blocks form a stripe with one word per lane in each plane.
+    const uint base = (block / 8u) * 68u;
+    const uint slot = (block % 8u) * 4u + lane;
+    planes[base + slot] = packed.x;
+    planes[base + 32u + slot] = packed.y;
+    if (lane == 0u && block % 2u == 0u) {
+        const uint adjacent_scale = read_u32((block + 1u) * 28u + 24u) & 0xffff0000u;
+        planes[base + 64u + (block % 8u) / 2u] = (encoded.z >> 16u) | adjacent_scale;
+    }
+}

@@ -1,4 +1,9 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "gdn_activation.glsl"
 
 // Set 0, std430, float arrays. Mode 0 uses 0:qkv_in[M,C], 4:conv_w[C,kernel_size],
 // 5:conv_bias[C], 9:conv_state[C,kernel_size-1] (oldest first, RW), 12:qkv_conv[M,C] (RW).
@@ -7,10 +12,12 @@
 // (RW), 11:y[M,num_v_heads,dv]. C = 2*num_k_heads*dk + num_v_heads*dv, Q/K/V packed.
 // Push (40 bytes): int mode@0, M@4, num_k_heads@8, num_v_heads@12, dk@16, dv@20,
 // kernel_size@24, flags@28; float eps@32, q_scale@36.
-// Flags: 1 conv bias, 2 repeat-major V heads, 4 multiply the SiLU gate by z again.
-// Dispatch 0 (causal conv+SiLU): (ceil(C/64),1,1), taps 1..4, qkv_in may alias qkv_conv.
+// Flags: 1 conv bias, 2 repeat-major V heads, 4 multiply the SiLU gate by z again,
+// 8 checkpoint every prefix before the final token in bindings 13 and 14,
+// 16 use disjoint input and output for 16-token convolution tiles along Y.
+// Dispatch 0 (causal conv+SiLU): (ceil(C/64), tiles, 1), taps 1..4.
 // Dispatch 1 (recurrence+gated RMSNorm): (num_v_heads,1,1), dk 1..128, dv 1..256.
-layout(local_size_x = 64) in;
+layout(local_size_x = 64, local_size_x_id = 0) in;
 layout(std430, binding = 0) readonly buffer QkvIn { float qkv_in[]; };
 layout(std430, binding = 1) readonly buffer Gate { float z[]; };
 layout(std430, binding = 2) readonly buffer A { float a[]; };
@@ -24,6 +31,8 @@ layout(std430, binding = 9) buffer ConvState { float conv_state[]; };
 layout(std430, binding = 10) buffer SsmState { float ssm_state[]; };
 layout(std430, binding = 11) writeonly buffer Y { float y[]; };
 layout(std430, binding = 12) buffer QkvConv { float qkv_conv[]; };
+layout(std430, binding = 13) writeonly buffer ConvCheckpoint { float conv_checkpoint[]; };
+layout(std430, binding = 14) writeonly buffer SsmCheckpoint { float ssm_checkpoint[]; };
 
 layout(push_constant) uniform Push {
     int mode, M, num_k_heads, num_v_heads, dk, dv, kernel_size, flags;
@@ -33,6 +42,8 @@ layout(push_constant) uniform Push {
 shared vec2 sums[64];
 shared float query[128];
 shared float key[128];
+shared vec2 subgroup_sums[128];
+shared vec2 group_total;
 
 vec2 sum_group(vec2 value) {
     uint lane = gl_LocalInvocationIndex;
@@ -47,16 +58,21 @@ vec2 sum_group(vec2 value) {
     return result;
 }
 
-float silu(float x) {
-    return x / (1.0 + exp(-x));
+vec2 sum_subgroups(vec2 value) {
+    vec2 subtotal = subgroupAdd(value);
+    if (subgroupElect()) subgroup_sums[gl_SubgroupID] = subtotal;
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) {
+        vec2 total = vec2(0.0);
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) total += subgroup_sums[i];
+        group_total = total;
+    }
+    barrier();
+    return group_total;
 }
 
-float softplus(float x) {
-    if (x > 20.0) return x;
-    float e = exp(x);
-    float u = 1.0 + e;
-    // Correct the loss from adding a small e to 1, as in CUDA's log1pf.
-    return u == 1.0 ? e : log(u) * (e / (u - 1.0));
+float silu(float x) {
+    return x / (1.0 + exp(-x));
 }
 
 void causal_conv(int channels) {
@@ -64,14 +80,21 @@ void causal_conv(int channels) {
     if (ch >= channels) return;
 
     int history = pc.kernel_size - 1;
+    const int tile_rows = 16;
+    const bool tiled = (pc.flags & 16) != 0;
+    const int begin = int(gl_WorkGroupID.y) * tile_rows;
+    const int end = tiled ? min(pc.M, begin + tile_rows) : pc.M;
     int state = ch * history;
     int filter_base = ch * pc.kernel_size;
     float previous[3];
     float coeff[4];
-    for (int i = 0; i < history; ++i) previous[i] = conv_state[state + i];
+    for (int i = 0; i < history; ++i) {
+        const int token = begin + i - history;
+        previous[i] = token < 0 ? conv_state[state + i] : qkv_in[token * channels + ch];
+    }
     for (int i = 0; i < pc.kernel_size; ++i) coeff[i] = conv_w[filter_base + i];
     float bias = (pc.flags & 1) != 0 ? conv_bias[ch] : 0.0;
-    for (int t = 0; t < pc.M; ++t) {
+    for (int t = begin; t < end; ++t) {
         int index = t * channels + ch;
         float current = qkv_in[index];
         float value = 0.0;
@@ -80,8 +103,19 @@ void causal_conv(int channels) {
         for (int i = 1; i < history; ++i) previous[i - 1] = previous[i];
         if (history > 0) previous[history - 1] = current;
         qkv_conv[index] = silu(value + bias);
+        if ((pc.flags & 8) != 0 && t + 1 < pc.M) {
+            if (history > 0) {
+                for (int i = 0; i < history; ++i) conv_checkpoint[t * channels * history + state + i] = previous[i];
+            } else {
+                conv_checkpoint[t * channels + ch] = 0.0;
+            }
+        }
     }
-    for (int i = 0; i < history; ++i) conv_state[state + i] = previous[i];
+    // The first tile is the only reader of the incoming state and owns the final write.
+    if (begin == 0) {
+        for (int i = 0; i < history; ++i)
+            conv_state[state + i] = end == pc.M ? previous[i] : qkv_in[(pc.M + i - history) * channels + ch];
+    }
 }
 
 void recurrence(int q_dim, int channels) {
@@ -129,6 +163,8 @@ void recurrence(int q_dim, int channels) {
                 int index = state + i * pc.dv + j;
                 float next = ssm_state[index] * decay + key[i] * delta;
                 ssm_state[index] = next;
+                if ((pc.flags & 8) != 0 && t + 1 < pc.M)
+                    ssm_checkpoint[t * pc.num_v_heads * pc.dk * pc.dv + index] = next;
                 result += next * query[i];
             }
             out_col[j / 64] = result;
@@ -145,9 +181,61 @@ void recurrence(int q_dim, int channels) {
     }
 }
 
+void recurrence_registers(int q_dim, int channels) {
+    const int dim = 128;
+    int vh = int(gl_WorkGroupID.x);
+    int lane = int(gl_LocalInvocationIndex);
+    int kh = (pc.flags & 2) != 0 ? vh % pc.num_k_heads : vh / (pc.num_v_heads / pc.num_k_heads);
+    int state = vh * dim * dim + lane;
+    float rate = exp(a_log[vh]), dt = dt_bias[vh];
+    float norm = norm_w[lane];
+
+    // Each lane owns one state column for the whole token batch.
+    float column[dim];
+    [[unroll]] for (int i = 0; i < dim; ++i) column[i] = ssm_state[state + i * dim];
+    for (int t = 0; t < pc.M; ++t) {
+        int q_base = t * channels + kh * dim + lane;
+        int v_base = t * channels + 2 * q_dim + vh * dim + lane;
+        int gate = t * pc.num_v_heads + vh;
+        vec2 qk = vec2(qkv_conv[q_base], qkv_conv[q_base + q_dim]);
+        vec2 inv = inversesqrt(sum_subgroups(qk * qk) + vec2(1e-6));
+        query[lane] = qk.x * (inv.x * pc.q_scale);
+        key[lane] = qk.y * inv.y;
+        barrier();
+
+        float decay = exp(-rate * softplus(a[gate] + dt));
+        float beta = 1.0 / (1.0 + exp(-b[gate]));
+        float kv = 0.0;
+        [[unroll]] for (int i = 0; i < dim; ++i) {
+            column[i] *= decay;
+            kv += column[i] * key[i];
+        }
+        float delta = (qkv_conv[v_base] - kv) * beta;
+        float result = 0.0;
+        [[unroll]] for (int i = 0; i < dim; ++i) {
+            column[i] += key[i] * delta;
+            result += column[i] * query[i];
+        }
+        float ss = sum_subgroups(vec2(result * result, 0.0)).x;
+        int index = gate * dim + lane;
+        float zv = z[index];
+        float g = silu(zv);
+        if ((pc.flags & 4) != 0) g *= zv;
+        y[index] = result * inversesqrt(ss / float(dim) + pc.eps) * norm * g;
+        if ((pc.flags & 8) != 0 && t + 1 < pc.M) {
+            int base = t * pc.num_v_heads * dim * dim + state;
+            [[unroll]] for (int i = 0; i < dim; ++i) ssm_checkpoint[base + i * dim] = column[i];
+        }
+    }
+    [[unroll]] for (int i = 0; i < dim; ++i) ssm_state[state + i * dim] = column[i];
+}
+
 void main() {
     int q_dim = pc.num_k_heads * pc.dk;
     int channels = 2 * q_dim + pc.num_v_heads * pc.dv;
     if (pc.mode == 0) causal_conv(channels);
-    else if (pc.mode == 1) recurrence(q_dim, channels);
+    else if (pc.mode == 1) {
+        if (gl_WorkGroupSize.x == 128u) recurrence_registers(q_dim, channels);
+        else recurrence(q_dim, channels);
+    }
 }

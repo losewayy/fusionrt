@@ -157,6 +157,7 @@ struct OpTrace {
     std::string mode;
     std::vector<OpTiming> ops;
     DeviceIdentity device{};
+    double device_batch_ms = 0.0;
     void bind_device(DeviceIdentity identity);
     void add(OpTiming work);
     void write(const std::string& path, const std::string& model) const;

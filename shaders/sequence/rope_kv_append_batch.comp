@@ -9,6 +9,7 @@ layout(std430, binding = 3) writeonly buffer QOut { float q_out[]; };
 layout(std430, binding = 4) buffer KCache { uint k_cache[]; };
 layout(std430, binding = 5) buffer VCache { uint v_cache[]; };
 layout(std430, binding = 6) readonly buffer RopeFactors { float rope_factors[]; };
+layout(std430, binding = 7) readonly buffer DecodeArgs { ivec2 token_and_pos; } step;
 
 layout(push_constant) uniform Push {
     int M;
@@ -99,10 +100,10 @@ void main() {
     if (m >= pc.M || h >= pc.num_q_heads + pc.num_kv_heads) return;
 
     bool is_q = h < pc.num_q_heads;
-    int pos = pc.start_pos + m;
+    int pos = (pc.start_pos < 0 ? step.token_and_pos.y : pc.start_pos) + m;
     uint src_base = uint(m) * uint(pc.num_q_heads + 2 * pc.num_kv_heads) * uint(pc.head_dim)
                   + uint(h) * uint(pc.head_dim);
-    uint v_base = src_base + uint(pc.num_kv_heads) * uint(pc.head_dim);
+    uint v_base = (pc.flags & 128) != 0 ? src_base : src_base + uint(pc.num_kv_heads) * uint(pc.head_dim);
     bool normalize = (pc.flags & 1) != 0;
 
     float sq = 0.0;

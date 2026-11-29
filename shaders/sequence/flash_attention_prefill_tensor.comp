@@ -1,0 +1,104 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint HEAD_DIM = 256u;
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer K { float16_t keys[]; };
+layout(std430, binding = 2) readonly buffer V { float16_t values[]; };
+layout(std430, binding = 3) writeonly buffer O { float output_values[]; };
+
+layout(push_constant) uniform Push {
+    int M, num_q_heads, num_kv_heads, head_dim, start_pos, kv_len, kv_dtype, window, causal;
+    float scale;
+} pc;
+
+const uint ROWS = 32u;
+const uint KEYS = 32u;
+const float MASKED = -3.402823466e38;
+
+#define SCORES coopmat<float, gl_ScopeWorkgroup, ROWS, KEYS, gl_MatrixUseAccumulator>
+#define OUTPUT coopmat<float, gl_ScopeWorkgroup, ROWS, HEAD_DIM, gl_MatrixUseAccumulator>
+
+float keep_score(const in uint row, const in uint col, const in float value, const in uint m, const in uint base) {
+    int pos = pc.start_pos + int(m + row);
+    int key = int(base + col);
+    bool in_window = pc.window <= 0 || key > pos - pc.window;
+    bool before_end = pc.causal == 0 || key <= pos;
+    return in_window && before_end && key < pc.kv_len ? value * pc.scale : MASKED;
+}
+
+float maximum(const in float a, const in float b) { return max(a, b); }
+float add(const in float a, const in float b) { return a + b; }
+
+float maximum_element(const in uint row, const in uint col, const in float a, const in float b) { return max(a, b); }
+
+float probability(const in uint row, const in uint col, const in float score, const in float peak) {
+    return score == MASKED ? 0.0 : exp(score - peak);
+}
+
+float rescale(const in uint row, const in uint col, const in float old_peak, const in float peak) {
+    return exp(old_peak - peak);
+}
+
+void main() {
+    uint qh = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y * ROWS;
+    uint kvh = qh / uint(pc.num_q_heads / pc.num_kv_heads);
+    uint q_offset = qh * HEAD_DIM;
+    uint kv_offset = kvh * HEAD_DIM;
+    uint pos = uint(pc.start_pos) + m;
+    uint first = pc.window > 0 ? pos + 1u - min(uint(pc.window), pos + 1u) : 0u;
+    uint end = pc.causal != 0 ? min(uint(pc.kv_len), pos + min(ROWS, uint(pc.M) - m)) : uint(pc.kv_len);
+    const int clamp = gl_CooperativeMatrixClampModeConstantNV;
+    tensorLayoutNV<2, clamp> query_layout = createTensorLayoutNV(2, clamp);
+    query_layout = setTensorLayoutDimensionNV(query_layout, pc.M, HEAD_DIM);
+    query_layout = setTensorLayoutStrideNV(query_layout, uint(pc.num_q_heads) * HEAD_DIM, 1);
+    tensorLayoutNV<2, clamp> cache_layout = createTensorLayoutNV(2, clamp);
+    cache_layout = setTensorLayoutDimensionNV(cache_layout, pc.kv_len, HEAD_DIM);
+    cache_layout = setTensorLayoutStrideNV(cache_layout, uint(pc.num_kv_heads) * HEAD_DIM, 1);
+    tensorViewNV<2, false, 1, 0> transpose_view = createTensorViewNV(2, false, 1, 0);
+
+    OUTPUT query;
+    coopMatLoadTensorNV(query, q, q_offset, sliceTensorLayoutNV(query_layout, m, ROWS, 0, HEAD_DIM));
+    coopmat<float16_t, gl_ScopeWorkgroup, ROWS, HEAD_DIM, gl_MatrixUseA> query_f16 =
+        coopmat<float16_t, gl_ScopeWorkgroup, ROWS, HEAD_DIM, gl_MatrixUseA>(query);
+    OUTPUT result = OUTPUT(0.0);
+    SCORES row_max = SCORES(MASKED);
+    SCORES row_mass = SCORES(0.0);
+
+    for (uint base = first / KEYS * KEYS; base < end; base += KEYS) {
+        coopmat<float16_t, gl_ScopeWorkgroup, HEAD_DIM, KEYS, gl_MatrixUseB> key_tile;
+        coopMatLoadTensorNV(key_tile, keys, kv_offset,
+                            sliceTensorLayoutNV(cache_layout, base, KEYS, 0, HEAD_DIM), transpose_view);
+        SCORES score = coopMatMulAdd(query_f16, key_tile, SCORES(0.0));
+        coopMatPerElementNV(score, score, keep_score, m, base);
+
+        SCORES peak, weights, previous, mass;
+        coopMatReduceNV(peak, score, gl_CooperativeMatrixReduceRowNV, maximum);
+        coopMatPerElementNV(peak, peak, maximum_element, row_max);
+        coopMatPerElementNV(weights, score, probability, peak);
+        coopMatPerElementNV(previous, row_max, rescale, peak);
+        row_max = peak;
+        coopMatReduceNV(mass, weights, gl_CooperativeMatrixReduceRowNV, add);
+        row_mass = previous * row_mass + mass;
+
+        OUTPUT output_scale;
+        coopMatReduceNV(output_scale, previous, gl_CooperativeMatrixReduceRowNV, maximum);
+        coopmat<float16_t, gl_ScopeWorkgroup, ROWS, KEYS, gl_MatrixUseA> weights_f16 =
+            coopmat<float16_t, gl_ScopeWorkgroup, ROWS, KEYS, gl_MatrixUseA>(weights);
+        coopmat<float16_t, gl_ScopeWorkgroup, KEYS, HEAD_DIM, gl_MatrixUseB> value_tile;
+        coopMatLoadTensorNV(value_tile, values, kv_offset,
+                            sliceTensorLayoutNV(cache_layout, base, KEYS, 0, HEAD_DIM));
+        result = coopMatMulAdd(weights_f16, value_tile, result * output_scale);
+    }
+
+    OUTPUT mass;
+    coopMatReduceNV(mass, row_mass, gl_CooperativeMatrixReduceRowNV, maximum);
+    for (uint i = 0; i < result.length(); ++i) result[i] = mass[i] > 0.0 ? result[i] / mass[i] : 0.0;
+    coopMatStoreTensorNV(result, output_values, q_offset, sliceTensorLayoutNV(query_layout, m, ROWS, 0, HEAD_DIM));
+}

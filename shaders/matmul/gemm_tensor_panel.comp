@@ -1,0 +1,180 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_NV_cooperative_matrix_decode_vector : require
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float16_t x[]; };
+layout(std430, binding = 1) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer WeightWords { uvec4 weight_words[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+#ifdef TENSOR_PANEL_STREAM
+layout(std430, binding = 3) writeonly buffer Partial { float partial_y[]; };
+layout(push_constant) uniform Shape { int M, N, K, dtype; uint groups; } pc;
+#else
+layout(push_constant) uniform Shape { int M, N, K, dtype; } pc;
+#endif
+#define FUSIONRT_MAINLINE_ONLY
+#define FUSIONRT_KBLOCK_VECTOR_HEADER
+#include "../epilogue/codec_common.glsl"
+
+#include "gemm_tensor_panel_tiles.glsl"
+const uint INNER_TILE = 64;
+#ifdef TENSOR_PANEL_CLASSIC
+const uint BLOCK_K = 32;
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer Block { uint16_t words[9]; };
+
+f16vec4 convert4(const in Block block, const in uint coord[2], const in uint inner[2]) {
+    const uint k = inner[1];
+    const uint word = 1u + (k % 16u) / 2u;
+    const uint codes = uint(block.words[word]) | (uint(block.words[word + 1u]) << 16u);
+    const float scale = unpackHalf2x16(uint(block.words[0])).x;
+    return f16vec4(scale * q4_0_codes4(codes, k / 16u));
+}
+#elif defined(TENSOR_PANEL_Q6)
+const uint BLOCK_K = 256;
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer Block { uint16_t words[105]; };
+uint read_pair(Block block, uint word) {
+    return uint(block.words[word]) | (uint(block.words[word + 1u]) << 16u);
+}
+f16vec4 convert4(const in Block block, const in uint coord[2], const in uint inner[2]) {
+    const uint k = inner[1];
+    const uint low = (k / 128u * 64u + k % 64u) / 2u;
+    const uint high = (128u + k / 128u * 32u + k % 32u) / 2u;
+    const uint group = k / 32u % 4u;
+    const uint low_bits = read_pair(block, low);
+    const uint high_bits = read_pair(block, high);
+    const uint codes = ((low_bits >> ((group / 2u) * 4u)) & 0x0f0f0f0fu) |
+                       (((high_bits >> (group * 2u)) & 0x03030303u) << 4u);
+    const int s = bitfieldExtract(int(block.words[96u + k / 32u]), int(k / 16u % 2u) * 8, 8);
+    const float d = unpackHalf2x16(uint(block.words[104])).x * float(s);
+    return f16vec4((vec4(unpack8(codes)) - 32.0) * d);
+}
+#else
+const uint BLOCK_K = 256;
+#ifdef TENSOR_PANEL_Q5
+const int FORMAT = DTYPE_Q5_K;
+#else
+const int FORMAT = DTYPE_Q4_K;
+#endif
+#define TENSOR_PANEL_AFFINE
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Block {
+    uvec4 header;
+#ifdef TENSOR_PANEL_Q5
+    uint high[8];
+#endif
+    uint words[32];
+};
+shared vec2 scale_cache[8][OUT_TILE + 2];
+f16vec4 convert4(const in Block block, const in uint coord[2], const in uint inner[2]) {
+    const uint k = inner[1];
+    const uint group = k / 32u;
+    const uint words = block.words[(k / 64u * 32u + k % 32u) / 4u];
+    uint codes = (words >> ((group % 2u) * 4u)) & 0x0f0f0f0fu;
+#ifdef TENSOR_PANEL_Q5
+    codes |= ((block.high[(k % 32u) / 4u] >> group) & 0x01010101u) << 4u;
+#endif
+    const vec2 dm = scale_cache[group][coord[0] % OUT_TILE];
+    return f16vec4(fma(vec4(unpack8(codes)), vec4(dm.x), vec4(-dm.y)));
+}
+
+uvec4 read_header(uint output_base, uint slice, uint column) {
+    const uint blocks_per_row = uint(pc.K) / BLOCK_K;
+    const uint block_words = weight_block_layout(FORMAT).y / 16u;
+    return weight_words[((output_base + column) * blocks_per_row + slice) * block_words];
+}
+
+void stage_header(uvec4 header, uint column, uint first_group) {
+    barrier();
+    const vec2 base = unpackHalf2x16(header.x);
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        uint group = first_group + i;
+        scale_cache[group][column] = base * vec2(k45_vector_scales(header.yzw, group));
+    }
+    barrier();
+}
+#endif
+
+float16_t convert1(const in Block block, const in uint coord[2], const in uint inner[2]) {
+    return convert4(block, coord, uint[2](inner[0], inner[1] & ~3u))[inner[1] % 4u];
+}
+
+float16_t reduce_nonfinite(const in float16_t a, const in float16_t b) {
+    return isinf(float(a)) || isnan(float(a)) || isinf(float(b)) || isnan(float(b))
+        ? float16_t(uintBitsToFloat(0x7f800000u)) : float16_t(0.0);
+}
+
+void multiply_tile(uint m, uint n, uint first_block, uint last_block, bool partial) {
+    tensorLayoutNV<2> a_layout = createTensorLayoutNV(2);
+    a_layout = setTensorLayoutBlockSizeNV(a_layout, 1, BLOCK_K);
+    a_layout = setTensorLayoutDimensionNV(a_layout, pc.N, pc.K);
+    a_layout = setTensorLayoutStrideNV(a_layout, uint(pc.K) / BLOCK_K, 1);
+    tensorLayoutNV<2> b_layout = createTensorLayoutNV(2);
+    b_layout = setTensorLayoutDimensionNV(b_layout, pc.M, pc.K);
+    b_layout = setTensorLayoutStrideNV(b_layout, uint(pc.K) & ~7u, 1);
+    tensorLayoutNV<2> y_layout = createTensorLayoutNV(2);
+    y_layout = setTensorLayoutDimensionNV(y_layout, pc.M, pc.N);
+    y_layout = setTensorLayoutStrideNV(y_layout, pc.N, 1);
+    tensorViewNV<2, false, 1, 0> transpose = createTensorViewNV(2, false, 1, 0);
+#ifdef TENSOR_PANEL_STREAM
+    tensorLayoutNV<2> partial_layout = createTensorLayoutNV(2);
+    partial_layout = setTensorLayoutDimensionNV(partial_layout, TOKEN_TILE, OUT_TILE);
+    partial_layout = setTensorLayoutStrideNV(partial_layout, OUT_TILE, 1);
+    const uint partial_offset = gl_WorkGroupID.x * TOKEN_TILE * OUT_TILE;
+#endif
+    {
+#define ACC_TYPE float16_t
+#include "gemm_tensor_panel_loop.glsl"
+#undef ACC_TYPE
+        coopmat<float16_t, gl_ScopeWorkgroup, OUT_TILE, TOKEN_TILE, gl_MatrixUseAccumulator> reduced;
+        coopMatReduceNV(reduced, acc, gl_CooperativeMatrixReduceRowAndColumnNV, reduce_nonfinite);
+        if (!isinf(float(reduced[0]))) {
+            coopmat<float, gl_ScopeWorkgroup, OUT_TILE, TOKEN_TILE, gl_MatrixUseAccumulator> out_matrix =
+                coopmat<float, gl_ScopeWorkgroup, OUT_TILE, TOKEN_TILE, gl_MatrixUseAccumulator>(acc);
+#ifdef TENSOR_PANEL_STREAM
+            if (partial) coopMatStoreTensorNV(out_matrix, partial_y, partial_offset, partial_layout, transpose);
+            else
+#endif
+                coopMatStoreTensorNV(out_matrix, y, 0, sliceTensorLayoutNV(y_layout, m, TOKEN_TILE, n, OUT_TILE), transpose);
+            return;
+        }
+    }
+#define ACC_TYPE float
+#include "gemm_tensor_panel_loop.glsl"
+#undef ACC_TYPE
+#ifdef TENSOR_PANEL_STREAM
+    if (partial) coopMatStoreTensorNV(acc, partial_y, partial_offset, partial_layout, transpose);
+    else
+#endif
+        coopMatStoreTensorNV(acc, y, 0, sliceTensorLayoutNV(y_layout, m, TOKEN_TILE, n, OUT_TILE), transpose);
+}
+
+void main() {
+    const uint blocks = uint(pc.K) / PANEL_DEPTH;
+#ifdef TENSOR_PANEL_STREAM
+    const uint columns = uint(pc.N) / OUT_TILE;
+    const uint total = (uint(pc.M) / TOKEN_TILE) * columns * blocks;
+    const uint group = gl_WorkGroupID.x;
+    const uint units = total / pc.groups;
+    const uint extra = total % pc.groups;
+    uint current = group * units + min(group, extra);
+    const uint limit = current + units + uint(group < extra);
+    while (current < limit) {
+        const uint tile = current / blocks;
+        const uint first = current % blocks;
+        const uint last = min(blocks, first + limit - current);
+        // Only an unfinished tile at the end of a workgroup's range needs scratch.
+        multiply_tile(tile / columns * TOKEN_TILE, tile % columns * OUT_TILE, first, last, last < blocks);
+        current += last - first;
+    }
+#else
+    multiply_tile(gl_WorkGroupID.y * TOKEN_TILE, gl_WorkGroupID.x * OUT_TILE, 0u, blocks, false);
+#endif
+}

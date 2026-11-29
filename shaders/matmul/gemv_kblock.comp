@@ -1,0 +1,129 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifdef KBLOCK_WIDE
+layout(local_size_x = 128) in;
+#else
+layout(local_size_x = 32) in;
+#endif
+
+layout(std430, binding = 0) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 1) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer Halves { uint16_t halves[]; };
+layout(std430, binding = 1) readonly buffer WeightWords { uvec4 weight_words[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Shape { int M, N, K, dtype; } pc;
+layout(constant_id = 0) const uint CONFIG = 8u;
+const int FORMAT = int(CONFIG & 255u);
+
+#define FUSIONRT_MAINLINE_ONLY
+#define FUSIONRT_KBLOCK_VECTOR_HEADER
+#include "../epilogue/codec_common.glsl"
+#ifdef FUSIONRT_GATED_GEMV
+#include "../epilogue/activation.glsl"
+#endif
+
+const uint LANES_PER_BLOCK = 16u;
+const uint OUTPUT_ROWS = 2u;
+const bool AFFINE = FORMAT == DTYPE_Q4_K || FORMAT == DTYPE_Q5_K;
+
+uint load_pair(uint offset) {
+    return uint(halves[offset / 2u]) | (uint(halves[offset / 2u + 1u]) << 16u);
+}
+
+vec4 affine_codes(uint low, uint high, uint group) {
+    const uvec4 shifts = uvec4(0u, 8u, 16u, 24u);
+    uvec4 code = (uvec4(low >> ((group % 2u) * 4u)) >> shifts) & 15u;
+    if (FORMAT == DTYPE_Q5_K) code |= ((uvec4(high >> group) >> shifts) & 1u) << 4u;
+    return vec4(code);
+}
+
+float accumulate_block(vec4 activation[4], vec4 input_sums, uint base, uint plane, uint lane, float sum) {
+    if (AFFINE) {
+        const uvec4 header = weight_words[base / 16u];
+        const vec2 dm = unpackHalf2x16(header.x);
+        const uint code_word = (base + (FORMAT == DTYPE_Q5_K ? 48u : 16u) + 32u * plane) / 4u + lane;
+        const uint codes_a = w[code_word], codes_b = w[code_word + 16u];
+        const uint high = FORMAT == DTYPE_Q5_K ? w[(base + 16u) / 4u + lane] : 0u;
+        vec4 dots;
+        vec4 scales, minima;
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            const uint group = 2u * plane + (i / 2u) * 4u + i % 2u;
+            dots[i] = dot(activation[i], affine_codes(i < 2u ? codes_a : codes_b, high, group));
+            const uvec2 coefficients = k45_vector_scales(header.yzw, group);
+            scales[i] = float(coefficients.x);
+            minima[i] = float(coefficients.y);
+        }
+        return fma(dm.x, dot(dots, scales), fma(-dm.y, dot(input_sums, minima), sum));
+    }
+
+    const uint low_offset = base + plane * 64u + lane * 4u;
+    const uvec2 low = uvec2(load_pair(low_offset), load_pair(low_offset + 32u));
+    const uint high = load_pair(base + 128u + plane * 32u + lane * 4u);
+    const uint scale_base = (base + 192u + plane * 8u) / 2u;
+    const int scale_shift = int(lane / 4u) * 8;
+    vec4 dots, scales;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        dots[i] = dot(activation[i], q6_k_codes4(low[i % 2u], high, i));
+        scales[i] = float(bitfieldExtract(int(halves[scale_base + i]), scale_shift, 8));
+    }
+    const float d = unpackHalf2x16(uint(halves[(base + 208u) / 2u])).x;
+    return fma(d, dot(dots, scales), sum);
+}
+
+#ifdef KBLOCK_WIDE
+shared vec2 subgroup_sums[4];
+#endif
+
+void main() {
+#ifdef FUSIONRT_GATED_GEMV
+    const uint row = gl_WorkGroupID.x;
+#else
+    const uint row = gl_WorkGroupID.x * OUTPUT_ROWS;
+#endif
+    const uvec2 block_layout = weight_block_layout(FORMAT);
+    const uint blocks = uint(pc.K) / block_layout.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid % 8u;
+    const uint plane = (tid / 8u) % 2u;
+    vec2 sum = vec2(0.0);
+    for (uint block = tid / LANES_PER_BLOCK; block < blocks; block += gl_WorkGroupSize.x / LANES_PER_BLOCK) {
+        const uint first = block * 64u + lane + plane * (AFFINE ? 16u : 32u);
+        vec4 activation[4];
+        vec4 input_sums = vec4(0.0);
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            const uint offset = AFFINE ? (i / 2u) * 32u + (i % 2u) * 8u : i * 8u;
+            activation[i] = x4[first + offset];
+            if (AFFINE) input_sums[i] = dot(activation[i], vec4(1.0));
+        }
+        [[unroll]] for (uint i = 0u; i < OUTPUT_ROWS; ++i) {
+#ifdef FUSIONRT_GATED_GEMV
+            const uint weight_row = row + i * uint(pc.N);
+#else
+            const uint weight_row = row + i;
+            if (weight_row >= uint(pc.N)) continue;
+#endif
+            const uint base = (weight_row * blocks + block) * block_layout.y;
+            sum[i] = accumulate_block(activation, input_sums, base, plane, lane, sum[i]);
+        }
+    }
+    sum = subgroupAdd(sum);
+#ifdef KBLOCK_WIDE
+    if (subgroupElect()) subgroup_sums[gl_SubgroupID] = sum;
+    barrier();
+    if (gl_SubgroupID != 0u) return;
+    sum = subgroupAdd(gl_SubgroupInvocationID < gl_NumSubgroups ? subgroup_sums[gl_SubgroupInvocationID] : vec2(0.0));
+#endif
+    if (subgroupElect()) {
+#ifdef FUSIONRT_GATED_GEMV
+        y[row] = ((CONFIG & 256u) != 0u ? gelu_tanh(vec4(sum.x)).x : silu(sum.x)) * sum.y;
+#else
+        y[row] = sum.x;
+        if (row + 1u < uint(pc.N)) y[row + 1u] = sum.y;
+#endif
+    }
+}

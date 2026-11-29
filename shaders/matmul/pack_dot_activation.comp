@@ -1,0 +1,32 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, binding = 1) writeonly buffer Output { uint encoded[]; };
+layout(push_constant) uniform Shape { uint blocks; } pc;
+
+shared uvec2 limbs[64];
+
+void main() {
+    uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint block = group * gl_NumSubgroups + gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint local = gl_SubgroupID * gl_SubgroupSize + lane;
+    float value = block < pc.blocks ? x[block * 32u + lane] : 0.0;
+    float peak = subgroupMax(isnan(value) ? uintBitsToFloat(0x7f800000u) : abs(value));
+    // Two signed bytes carry a high digit and a centered low digit in base 128.
+    float scale = peak / 16256.0;
+    int q = scale > 0.0 && !isinf(scale) ? int(clamp(roundEven(value / scale), -16256.0, 16256.0)) : 0;
+    int high = int(roundEven(float(q) / 128.0));
+    limbs[local] = uvec2(high, q - high * 128) & 255u;
+    barrier();
+    if (block >= pc.blocks || lane % 4u != 0u) return;
+
+    uvec2 packed = limbs[local] | (limbs[local + 1u] << 8u) |
+                   (limbs[local + 2u] << 16u) | (limbs[local + 3u] << 24u);
+    uint base = block * 17u;
+    encoded[base + lane / 4u] = packed.x;
+    encoded[base + lane / 4u + 8u] = packed.y;
+    if (lane == 0u) encoded[base + 16u] = floatBitsToUint(scale);
+}

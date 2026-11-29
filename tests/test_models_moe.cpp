@@ -1187,9 +1187,19 @@ void test_phase2_loaders_prefill_and_vulkan_e2e(CudaContext& cuda_ctx) {
             m_vk.init_synthetic_vulkan(vk, 999);
             auto vk_gen = m_vk.generate_vulkan(vk, prompt, 3);
             if (cuda_gen != vk_gen) {
+                const auto [expected, actual] = std::mismatch(cuda_gen.begin(), cuda_gen.end(), vk_gen.begin(), vk_gen.end());
+                std::cerr << "  Token index " << (expected - cuda_gen.begin())
+                          << ", CUDA " << (expected == cuda_gen.end() ? -1 : *expected)
+                          << ", Vulkan " << (actual == vk_gen.end() ? -1 : *actual) << '\n';
                 throw std::runtime_error("Vulkan E2E generation diverged from CUDA on " + vd.name + " (" + arch + ")");
             }
             std::cout << "  [PASS/CHECK] Vulkan[" << vd.device_index << "] E2E " << arch << " token parity vs CUDA\n";
+            if (arch == "dense") {
+                m_vk.reset_kv_and_state_vulkan(vk);
+                const auto readback = m_vk.forward_prefill_vulkan(vk, prompt, 0);
+                expect_close(readback, ref_d, 1e-4, 1e-4,
+                             "Vulkan[" + std::to_string(vd.device_index) + "] dense prefill logits readback vs CUDA");
+            }
         }
     }
 

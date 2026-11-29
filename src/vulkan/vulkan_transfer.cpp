@@ -7,6 +7,19 @@
 
 namespace fusionrt {
 
+Tensor VkContext::update_decode_args(int32_t token, int32_t position) {
+    if (!decode_args_.buffer())
+        decode_args_.init(device_, phys_, info_.min_storage_offset_align, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          info_.min_storage_offset_align, {}, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    decode_args_.reset();
+    auto args = decode_args_.alloc_tensor({2}, DType::I32);
+    // Prior submissions have completed; queue submission makes these host writes visible.
+    const int32_t values[]{token, position};
+    std::memcpy(decode_args_.mapped(), values, sizeof(values));
+    return args;
+}
+
 void VkContext::copy_buffer(VkBuffer src, VkDeviceSize src_off, VkBuffer dst, VkDeviceSize dst_off, VkDeviceSize bytes) {
     submit_once([&](VkCommandBuffer cmd) {
         memory_barrier(cmd, compute_and_transfer, VK_PIPELINE_STAGE_TRANSFER_BIT, device_writes,
@@ -30,6 +43,16 @@ Tensor VkContext::upload(const HostTensor& ht, bool persistent) {
     auto rollback = arena.scoped_rewind();
     Tensor dst = arena.alloc_tensor({dims.begin(), dims.end()}, ht.desc.dtype, ht.desc.name);
     const auto nbytes = payload.size();
+    if (nbytes && arena.mapped()) {
+        readback_command_.reset();
+        // Coherent UMA memory becomes visible to the device at queue submission.
+        auto* target = static_cast<std::byte*>(arena.mapped()) + dst.vk_offset;
+        std::memcpy(target, payload.data(), nbytes);
+        const auto padded = (nbytes + 3) & ~size_t{3};
+        std::memset(target + nbytes, 0, padded - nbytes);
+        rollback.commit();
+        return dst;
+    }
     VkDeviceSize chunk_cap = std::max<VkDeviceSize>(4096, staging_arena_.capacity());
     for (size_t off = 0; off < nbytes; off += static_cast<size_t>(chunk_cap)) {
         size_t chunk = std::min<size_t>(nbytes - off, static_cast<size_t>(chunk_cap));
@@ -66,13 +89,36 @@ HostTensor VkContext::download(const Tensor& t) {
     return ht;
 }
 
-void VkContext::dispatch_readback(std::vector<VkBatchDispatch>& dispatches, const Tensor& source, std::span<int32_t> ids) {
+void VkContext::dispatch_readback(std::vector<VkBatchDispatch>& dispatches, const Tensor& source, std::span<int32_t> ids,
+                                  ReadbackReplay* replay) {
     if (source.dtype != DType::I32 || ids.empty() || source.nbytes() != ids.size_bytes() ||
         ids.size_bytes() > staging_arena_.capacity())
         throw std::invalid_argument("Invalid Vulkan token readback");
+    dispatch_readback_bytes(dispatches, source, std::as_writable_bytes(ids), replay);
+}
+
+std::vector<float> VkContext::dispatch_readback(std::vector<VkBatchDispatch>& dispatches, const Tensor& source,
+                                                ReadbackReplay* replay) {
+    const auto bytes = source.contiguous_bytes();
+    if (source.dtype != DType::F32 || bytes == 0)
+        throw std::invalid_argument("Invalid Vulkan logits readback");
+    if (bytes > staging_arena_.capacity()) {
+        if (replay) replay->command.reset();
+        dispatch_batched(dispatches, false);
+        const auto host = download(source);
+        return {host.data<float>(), host.data<float>() + bytes / sizeof(float)};
+    }
+    std::vector<float> logits(bytes / sizeof(float));
+    dispatch_readback_bytes(dispatches, source, std::as_writable_bytes(std::span(logits)), replay);
+    return logits;
+}
+
+void VkContext::dispatch_readback_bytes(std::vector<VkBatchDispatch>& dispatches, const Tensor& source,
+                                        std::span<std::byte> output, ReadbackReplay* replay) {
+    const auto handle = replay ? std::make_shared<VkCommandBuffer>(VK_NULL_HANDLE) : nullptr;
     staging_arena_.reset();
-    const auto staging = staging_arena_.alloc_tensor({static_cast<int64_t>(ids.size())}, DType::I32);
-    dispatches.push_back({"copy", 0, 0, 0, {source, staging}, nullptr, 0, {{0, 0, ids.size_bytes()}}});
+    const auto staging = staging_arena_.alloc_tensor({static_cast<int64_t>(output.size())}, DType::U8);
+    dispatches.push_back({"copy", 0, 0, 0, {source, staging}, nullptr, 0, {{0, 0, output.size()}}});
     try {
         dispatch_batched(dispatches, false);
     } catch (...) {
@@ -80,7 +126,80 @@ void VkContext::dispatch_readback(std::vector<VkBatchDispatch>& dispatches, cons
         throw;
     }
     dispatches.pop_back();
-    std::memcpy(ids.data(), static_cast<const std::byte*>(staging_arena_.mapped()) + staging.vk_offset, ids.size_bytes());
+    std::memcpy(output.data(), static_cast<const std::byte*>(staging_arena_.mapped()) + staging.vk_offset, output.size());
+    if (replay) {
+        replay->command.reset();
+        if (const auto command = reusable_readback_command()) {
+            *handle = command;
+            readback_command_ = handle;
+            replay->command = handle;
+            replay->staging_offset = staging.vk_offset;
+            replay->bytes = output.size();
+        }
+    }
+}
+
+bool VkContext::replay_readback(const ReadbackReplay& replay, int32_t token, int32_t position,
+                               std::span<std::byte> output) {
+    const auto command = replay.command.lock();
+    if (!command || command != readback_command_ || op_trace_ || replay.scratch_used != scratch_arena_.used() ||
+        replay.bytes != output.size()) return false;
+    update_decode_args(token, position);
+    last_batch_descriptor_allocs_ = 0;
+    last_batch_replay_hit_ = true;
+    try {
+        submit_recorded(*command);
+    } catch (...) {
+        readback_command_.reset();
+        throw;
+    }
+    const auto* staging = static_cast<const std::byte*>(staging_arena_.mapped()) + replay.staging_offset;
+    std::memcpy(output.data(), staging, output.size());
+    return true;
+}
+
+void VkContext::validate_batch_copy(const VkBatchDispatch& d) {
+    if (d.buffers.size() != 2 || d.copies.size() > UINT32_MAX)
+        throw std::invalid_argument("Vulkan batch copy requires source and destination bindings");
+    const auto& source = d.buffers[0];
+    const auto& target = d.buffers[1];
+    const auto checked_end = [](const Tensor& t) {
+        const auto bytes = t.contiguous_bytes();
+        if (t.backend != Backend::Vulkan || !t.vk_buffer ||
+            bytes > std::numeric_limits<VkDeviceSize>::max() - t.vk_offset)
+            throw std::invalid_argument("Invalid Vulkan batch copy binding");
+        return t.vk_offset + bytes;
+    };
+    const auto src_end = checked_end(source);
+    const auto dst_end = checked_end(target);
+    const auto src_size = src_end - source.vk_offset;
+    const auto dst_size = dst_end - target.vk_offset;
+    for (const auto& region : d.copies) {
+        if (!region.size || region.srcOffset > src_size || region.size > src_size - region.srcOffset ||
+            region.dstOffset > dst_size || region.size > dst_size - region.dstOffset)
+            throw std::out_of_range("Vulkan batch copy exceeds a tensor binding");
+    }
+    if (source.vk_buffer != target.vk_buffer || source.vk_offset >= dst_end || target.vk_offset >= src_end)
+        return;
+
+    using Range = std::pair<VkDeviceSize, VkDeviceSize>;
+    std::vector<Range> reads, writes;
+    reads.reserve(d.copies.size());
+    writes.reserve(d.copies.size());
+    for (const auto& region : d.copies) {
+        const auto src = source.vk_offset + region.srcOffset;
+        const auto dst = target.vk_offset + region.dstOffset;
+        reads.emplace_back(src, src + region.size);
+        writes.emplace_back(dst, dst + region.size);
+    }
+    std::sort(reads.begin(), reads.end());
+    std::sort(writes.begin(), writes.end());
+    auto i = reads.begin(), j = writes.begin();
+    while (i != reads.end() && j != writes.end()) {
+        if (i->second <= j->first) ++i;
+        else if (j->second <= i->first) ++j;
+        else throw std::invalid_argument("Vulkan batch copy has overlapping source and destination regions");
+    }
 }
 
 void VkContext::zero_buffers(std::span<const Tensor> tensors) {

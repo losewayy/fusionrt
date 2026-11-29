@@ -37,13 +37,92 @@ uint32_t vector_groups(int rows, int width) {
 
 void append_gemma(VulkanDispatch::Batch& batch, const Tensor& a, const Tensor& b, const Tensor& output,
                   const vk_ops::PushGemma& push, uint32_t groups) {
-    append(batch, "epilogue/gemma4_ops.spv", groups, {a, b, {}, output, {}, {}, {}}, push);
+    constexpr uint32_t max_groups = 65535;
+    if (push.mode != 1) groups = (groups + 3) / 4;
+    append(batch, "epilogue/gemma4_ops.spv", std::min(groups, max_groups), {a, b, {}, output, {}, {}, {}, {}}, push,
+           std::max(1u, (groups + max_groups - 1) / max_groups));
 }
 
 Tensor hadamard_sign_buffer(const VulkanDispatch::Batch& batch, const Tensor& weight) {
     if (!batch.hadamard_signs) return {};
     const auto it = batch.hadamard_signs->find(weight.vk_offset);
     return it == batch.hadamard_signs->end() ? Tensor{} : it->second;
+}
+
+bool packed_dot_candidate(const VulkanDispatch::Batch& batch, const Tensor& weight, int rows, int extent) {
+    return batch.dot_input.vk_buffer && weight.dtype == DType::PTQ1_0 &&
+           int64_t{rows} * (extent / vk_ops::dot_activation_block) * vk_ops::dot_activation_words <= batch.dot_input.shape[0];
+}
+
+const Tensor* find_ptq_planes(const VulkanDispatch::Batch& batch, const Tensor& weight) {
+    if (weight.dtype != DType::PTQ1_0 || !batch.ptq_planes) return nullptr;
+    const auto it = batch.ptq_planes->find(weight.vk_offset);
+    return it == batch.ptq_planes->end() ? nullptr : &it->second;
+}
+
+bool tensor_panel_candidate(const VulkanDispatch::Batch& batch, const Tensor& weight, int rows, int width, int extent) {
+    return batch.prefill_input.vk_buffer && int64_t{rows} * extent <= batch.prefill_input.shape[0] &&
+           vk_ops::can_use_tensor_panel(batch.ctx, weight, rows, width, extent);
+}
+
+void append_prepared_panel(VulkanDispatch::Batch& batch, const Tensor& input, const Tensor& weight,
+                           const Tensor& output, int rows, int width, int extent, const Tensor& partial) {
+    if (partial.vk_buffer)
+        vk_ops::append_tensor_panel_stream(batch.ops, input, weight, output, partial, rows, width, extent, batch.push);
+    else
+        vk_ops::append_tensor_panel(batch.ops, input, weight, output, rows, width, extent, batch.push);
+}
+
+void append_matrix(VulkanDispatch::Batch& batch, const Tensor& input, const Tensor& weight, Tensor& output,
+                   int rows, int width, int extent, bool reuse_packed = false, const Tensor& partial = {}) {
+    if (rows == 0 || width == 0) return;
+    if (input.dtype == DType::F32 && tensor_panel_candidate(batch, weight, rows, width, extent)) {
+        const auto elements = int64_t{rows} * extent;
+        const auto prepared = batch.prefill_input.slice_dim0(0, elements);
+        const auto pairs = static_cast<uint32_t>(elements / 2);
+        const auto groups = (pairs + 255u) / 256u;
+        const auto gx = std::min(groups, batch.ctx.info().max_compute_groups_x);
+        append(batch, "matmul/pack_fp16.spv", gx, {input, prepared}, pairs, (groups + gx - 1u) / gx);
+        batch.ops.back().compute_class = "bandwidth";
+        append_prepared_panel(batch, prepared, weight, output, rows, width, extent, partial);
+        return;
+    }
+    const auto* planes = find_ptq_planes(batch, weight);
+    if (!packed_dot_candidate(batch, weight, rows, extent)) {
+        if (planes) {
+            const bool cooperative = batch.ctx.supports_coopmat() && batch.ctx.info().has_16bit_storage &&
+                batch.ctx.subgroup_size() == 32 && rows >= std::max(16, batch.ctx.device_profile().mmq_crossover_m);
+            const auto* shader = cooperative ? "matmul/gemm_coopmat_quant_ptq_planes.spv" :
+                                               "matmul/gemm_quant_prefill_ptq_planes.spv";
+            append(batch, shader, (static_cast<uint32_t>(width) + 31) / 32, {input, *planes, output},
+                   vk_ops::PushQuantMatmul{rows, width, extent, static_cast<int>(weight.dtype)},
+                   (static_cast<uint32_t>(rows) + 31) / 32);
+            batch.ops.back().specialization = static_cast<uint32_t>(weight.dtype);
+            batch.ops.back().compute_class = cooperative ? "fp16" : "fp32";
+            return;
+        }
+        vk_ops::append_linear_dispatch(batch.ops, input, weight, output, rows, width, extent, batch.push, &batch.ctx);
+        return;
+    }
+    const auto blocks = static_cast<uint32_t>(int64_t{rows} * extent / vk_ops::dot_activation_block);
+    const auto packed = batch.dot_input.slice_dim0(0, int64_t{blocks} * vk_ops::dot_activation_words);
+    const auto group_grid = [](uint32_t count) {
+        const auto groups = (count + 1) / 2;
+        constexpr uint32_t max_x = 65535;
+        return std::pair{std::min(groups, max_x), (groups + max_x - 1) / max_x};
+    };
+    if (!reuse_packed) {
+        const auto [pack_x, pack_y] = group_grid(blocks);
+        append(batch, "matmul/pack_dot_activation.spv", pack_x, {input, packed}, blocks, pack_y);
+        batch.ops.back().compute_class = "fp32";
+    }
+    const uint32_t output_rows = rows == 1 ? 4u : rows <= 4 ? 2u : 1u;
+    const auto [dot_x, dot_y] = group_grid((static_cast<uint32_t>(width) + output_rows - 1u) / output_rows);
+    append(batch, planes ? "matmul/gemv_codec_dot_ptq_planes.spv" : "matmul/gemv_codec_dot.spv",
+           dot_x, {packed, planes ? *planes : weight, output},
+           vk_ops::PushQuantMatmul{rows, width, extent, static_cast<int>(weight.dtype)}, dot_y);
+    batch.ops.back().specialization = static_cast<uint32_t>(weight.dtype) * 16u + rows;
+    batch.ops.back().compute_class = "int8";
 }
 
 void append_norm_linear(VulkanDispatch::Batch& batch, const Tensor& input, const Tensor& norm,
@@ -58,7 +137,15 @@ void append_norm_linear(VulkanDispatch::Batch& batch, const Tensor& input, const
         const auto signs = hadamard_sign_buffer(batch, weight);
         const vk_ops::PushHadamard push{1, rows, extent, weight.hadamard_block, signs.vk_buffer ? 1 : 0, 0, 0, eps};
         append(batch, "epilogue/hadamard_fwht.spv", 1, {input, batch.rotated, norm, signs}, push, rows);
-        vk_ops::append_linear_dispatch(batch.ops, batch.rotated, weight, output, rows, width, extent, batch.push, &batch.ctx);
+        append_matrix(batch, batch.rotated, weight, output, rows, width, extent);
+    } else if (input.dtype == DType::F32 && tensor_panel_candidate(batch, weight, rows, width, extent)) {
+        const auto prepared = batch.prefill_input.slice_dim0(0, int64_t{rows} * extent);
+        append(batch, "rmsnorm_fp16.spv", rows, {input, norm, prepared}, vk_ops::PushRmsNorm{rows, extent, eps});
+        batch.ops.back().compute_class = "fp32";
+        vk_ops::append_tensor_panel(batch.ops, prepared, weight, output, rows, width, extent, batch.push);
+    } else if (packed_dot_candidate(batch, weight, rows, extent) || find_ptq_planes(batch, weight)) {
+        VulkanDispatch::append_norm(batch, input, norm, normalized, rows, extent, eps);
+        append_matrix(batch, normalized, weight, output, rows, width, extent);
     } else {
         vk_ops::append_rmsnorm_linear_dispatch(batch.ops, input, norm, weight, normalized, output,
                                                rows, width, extent, eps, batch.push, &batch.ctx);
@@ -107,14 +194,20 @@ void VulkanDispatch::append_copy(Batch& batch, const Tensor& source, const Tenso
     batch.ops.back().compute_class = "bandwidth";
 }
 
+void VulkanDispatch::append_store_token_row(Batch& batch, const Tensor& source, const Tensor& target, int width) {
+    append(batch, "epilogue/store_token_row.spv", element_groups(width), {source, batch.decode_args, target}, width);
+    batch.ops.back().compute_class = "bandwidth";
+}
+
 void VulkanDispatch::append_argmax(Batch& batch, const Tensor& logits, const Tensor& ids, int rows, int vocab) {
     append(batch, "epilogue/argmax.spv", rows, {logits, ids}, vocab);
 }
 
 void VulkanDispatch::append_embedding(Batch& batch, const Tensor& embeddings, const Tensor& token,
-                                      const Tensor& output, int hidden, int rows) {
+                                      const Tensor& output, int hidden, int rows, int token_id) {
     append(batch, "embed_lookup.comp", element_groups(rows * hidden), {embeddings, token, output},
-           vk_ops::PushEmbed{rows, hidden, static_cast<int>(embeddings.dtype)});
+           vk_ops::PushEmbed{rows, hidden, static_cast<int>(embeddings.dtype), token_id});
+    batch.ops.back().compute_class = "bandwidth";
 }
 
 void VulkanDispatch::append_norm(Batch& batch, const Tensor& input, const Tensor& weight,
@@ -139,8 +232,14 @@ void VulkanDispatch::append_scale_add(Batch& batch, const Tensor& a, const Tenso
 }
 
 void VulkanDispatch::append_geglu(Batch& batch, const Tensor& gate, const Tensor& up,
-                                  const Tensor& output, int rows, int width) {
-    append_gemma(batch, gate, up, output, {0, rows, width}, vector_groups(rows, width));
+                                  const Tensor& output, int rows, int width, int up_column) {
+    vk_ops::PushGemma push{0, rows, width};
+    push.flags = up.vk_buffer ? 0 : 1;
+    if (up.vk_buffer && up.shape[1] != width) {
+        push.num_q_heads = static_cast<int>(up.shape[1]);
+        push.num_kv_heads = up_column;
+    }
+    append_gemma(batch, gate, up, output, push, vector_groups(rows, width));
 }
 
 void VulkanDispatch::append_hadamard(Batch& batch, const Tensor& weight, const Tensor& input,
@@ -157,18 +256,45 @@ void VulkanDispatch::append_linear(Batch& batch, const Tensor& input, const Tens
                                    Tensor& output, int rows, int width, int extent) {
     const Tensor& x = weights.hadamard_block ? batch.rotated : input;
     append_hadamard(batch, weights, input, x, rows, extent, false);
-    vk_ops::append_linear_dispatch(batch.ops, x, weights, output, rows, width, extent, batch.push, &batch.ctx);
+    append_matrix(batch, x, weights, output, rows, width, extent);
+}
+
+void VulkanDispatch::append_mtp_input(Batch& batch, const VulkanMtpWeights& weights, MtpScratch& scratch,
+                                     const Tensor& embedding, Tensor& output, int rows, int hidden,
+                                     int pos, bool chained, float eps) {
+    const auto stride = static_cast<VkDeviceSize>(hidden) * sizeof(float);
+    const auto pack = [&](const Tensor& source, int column) {
+        if (rows == 1) append_copy(batch, source, scratch.concat, {{0, column ? stride : 0, stride}});
+        else append_pack_rows(batch, source, scratch.concat, rows, hidden, 2 * hidden, column);
+    };
+    append_norm(batch, embedding, weights.embedding_norm, scratch.normalized, rows, hidden, eps);
+    pack(scratch.normalized, 0);
+    const int first = pos == 0 ? 1 : 0;
+    if (first < rows) {
+        const auto& source = chained ? weights.draft_hidden : weights.trunk_hidden;
+        const auto offset = chained ? 0 : static_cast<VkDeviceSize>(std::max(0, pos - 1)) * stride;
+        append_copy(batch, source, scratch.seed, {{offset, first * stride, (rows - first) * stride}});
+        append_norm(batch, scratch.seed, weights.hidden_norm, scratch.normalized, rows, hidden, eps);
+        pack(scratch.normalized, hidden);
+    } else {
+        pack(scratch.seed, hidden);
+    }
+    append_linear(batch, scratch.concat, weights.projection, output, rows, hidden, 2 * hidden);
+    if (weights.projection_scale != 1.f)
+        append_scale_add(batch, output, {}, output, rows, hidden, weights.projection_scale, 0.f);
 }
 
 void VulkanDispatch::append_dense(Batch& batch, const VulkanDenseWeights& layer, const VulkanDenseKv& kv,
                                   DenseScratch& scratch, const Tensor& input, const Tensor& output,
-                                  int hidden, int pos, int rows, std::span<const AttentionSpan> image_spans, bool verify) {
+                                  int hidden, int pos, int rows, std::span<const AttentionSpan> image_spans,
+                                  bool verify, bool cache_only) {
     const auto& cfg = layer.cfg;
     const int nq = cfg.num_attention_heads, nkv = cfg.num_key_value_heads, hd = cfg.head_dim;
     const int q_dim = nq * hd, kv_dim = nkv * hd, qkv_dim = q_dim + 2 * kv_dim;
     const int rot_dim = std::clamp(static_cast<int>(hd * cfg.partial_rotary_factor) & ~1, 0, hd & ~1);
     const bool separate_qkv = !layer.qkv_proj_fused.vk_buffer;
     const int append_heads = layer.kv_source >= 0 ? 0 : nkv;
+    const bool shared_value = separate_qkv && append_heads && !layer.v_proj.vk_buffer;
 
     if (!separate_qkv) {
         append_norm_linear(batch, input, layer.attn_norm_w, layer.qkv_proj_fused,
@@ -177,46 +303,66 @@ void VulkanDispatch::append_dense(Batch& batch, const VulkanDenseWeights& layer,
         append(batch, "rmsnorm.comp", rows, {input, layer.attn_norm_w, scratch.normalized},
                vk_ops::PushRmsNorm{rows, hidden, cfg.rms_norm_eps});
         const int q_width = cfg.gated_q_attn ? 2 * q_dim : q_dim;
-        auto& q = cfg.gated_q_attn ? scratch.query_full : scratch.query;
+        const auto align = batch.ctx.info().min_storage_offset_align;
+        // A one-row projection can write into the packed QKV row directly.
+        const bool direct = rows == 1 && append_heads &&
+                            q_dim * sizeof(float) % align == 0 && (q_dim + kv_dim) * sizeof(float) % align == 0;
+        const auto packed = [&](int first, int count) {
+            return scratch.qkv.view({qkv_dim}).slice_dim0(first, count).view({1, count});
+        };
+        auto query = direct ? packed(0, q_dim) : append_heads ? scratch.query : scratch.qkv;
+        auto key = direct ? packed(q_dim, kv_dim) : scratch.key;
+        auto value = direct ? packed(q_dim + kv_dim, kv_dim) : scratch.value;
+        auto& q = cfg.gated_q_attn ? scratch.query_full : query;
         append_linear(batch, scratch.normalized, layer.q_proj, q, rows, q_width, hidden);
         if (append_heads) {
-            append_linear(batch, scratch.normalized, layer.k_proj, scratch.key, rows, kv_dim, hidden);
+            append_linear(batch, scratch.normalized, layer.k_proj, key, rows, kv_dim, hidden);
             if (layer.v_proj.vk_buffer)
-                append_linear(batch, scratch.normalized, layer.v_proj, scratch.value, rows, kv_dim, hidden);
+                append_linear(batch, scratch.normalized, layer.v_proj, value, rows, kv_dim, hidden);
         }
-        append_bias(batch, layer.q_bias, q, scratch.bias, rows, q_width);
-        append_bias(batch, layer.k_bias, scratch.key, scratch.bias, rows, kv_dim);
-        append_bias(batch, layer.v_bias, scratch.value, scratch.bias, rows, kv_dim);
+        const bool pack = append_heads && !direct;
+        if (!pack || cfg.gated_q_attn) {
+            append_bias(batch, layer.q_bias, q, scratch.bias, rows, q_width);
+        }
         if (cfg.gated_q_attn) {
             const int push[] = {rows * q_dim, hd};
             append(batch, "split_query_gate.comp", element_groups(rows * q_dim),
-                   {q, scratch.query, scratch.query_gate}, push);
+                   {q, query, scratch.query_gate}, push);
         }
-        if (append_heads) {
-            append_pack_rows(batch, scratch.query, scratch.qkv, rows, q_dim, qkv_dim, 0);
-            append_pack_rows(batch, scratch.key, scratch.qkv, rows, kv_dim, qkv_dim, q_dim);
-            append_pack_rows(batch, layer.v_proj.vk_buffer ? scratch.value : scratch.key,
-                             scratch.qkv, rows, kv_dim, qkv_dim, q_dim + kv_dim);
+        if (pack) {
+            const Tensor query_bias = cfg.gated_q_attn ? Tensor{} : layer.q_bias;
+            const int pack_flags = (query_bias.vk_buffer ? vk_ops::PushPackQkv::query_bias : 0) |
+                (layer.k_bias.vk_buffer ? vk_ops::PushPackQkv::key_bias : 0) |
+                (layer.v_bias.vk_buffer ? vk_ops::PushPackQkv::value_bias : 0) |
+                (shared_value ? vk_ops::PushPackQkv::shared_value : 0);
+            append(batch, "epilogue/pack_qkv.spv", element_groups(qkv_dim),
+                   {query, key, value, query_bias, layer.k_bias, layer.v_bias, scratch.qkv},
+                   vk_ops::PushPackQkv{q_dim, kv_dim, pack_flags}, rows);
+            batch.ops.back().compute_class = "bandwidth";
+        } else {
+            append_bias(batch, layer.k_bias, key, scratch.bias, rows, kv_dim);
+            append_bias(batch, layer.v_bias, value, scratch.bias, rows, kv_dim);
         }
     }
 
-    const int flags = (cfg.qk_norm ? 1 : 0) | (cfg.rope_neox ? 2 : 0);
+    const int flags = (cfg.qk_norm ? 1 : 0) | (cfg.rope_neox ? 2 : 0) | (shared_value ? 128 : 0);
     const int kv_type = static_cast<int>(kv.key.dtype);
+    const bool replay_step = batch.decode_args.vk_buffer != 0;
+    const int position = replay_step ? -1 : pos;
     if (layer.gemma4 || layer.rope_factors.vk_buffer) {
-        // Shared-KV layers rotate Q only. The shader takes separate input and output buffers.
-        if (!append_heads)
-            append_copy(batch, scratch.query, scratch.qkv, {{0, 0, scratch.query.nbytes()}});
-        const vk_ops::PushGemma push{4, rows, 0, nq, append_heads, hd, rot_dim, pos, kv_type,
+        const vk_ops::PushGemma push{4, rows, 0, nq, append_heads, hd, rot_dim, position, kv_type,
             flags | (layer.rope_factors.vk_buffer ? 4 : 0) | (layer.gemma4 ? 16 : 0),
             cfg.rope_theta, cfg.rms_norm_eps};
         append(batch, "epilogue/gemma4_ops.spv", nq + append_heads,
-               {scratch.qkv, layer.q_norm_w, layer.k_norm_w, scratch.query, kv.key, kv.value, layer.rope_factors},
+               {scratch.qkv, layer.q_norm_w, layer.k_norm_w, scratch.query, kv.key, kv.value, layer.rope_factors,
+                batch.decode_args},
                push, rows);
     } else {
         append(batch, "sequence/rope_kv_append_batch.spv", nq + nkv,
-               {scratch.qkv, layer.q_norm_w, layer.k_norm_w, scratch.query, kv.key, kv.value, {}},
-               vk_ops::PushRopeKvBatch{rows, nq, nkv, hd, rot_dim, pos, kv_type, flags, cfg.rope_theta, cfg.rms_norm_eps}, rows);
+               {scratch.qkv, layer.q_norm_w, layer.k_norm_w, scratch.query, kv.key, kv.value, {}, batch.decode_args},
+               vk_ops::PushRopeKvBatch{rows, nq, nkv, hd, rot_dim, position, kv_type, flags, cfg.rope_theta, cfg.rms_norm_eps}, rows);
     }
+    if (cache_only) return;
     const float scale = layer.gemma4 ? 1.0f : 1.0f / std::sqrt(static_cast<float>(hd));
     const int window = layer.sliding_window;
     if (rows == 1 || verify) {
@@ -232,8 +378,9 @@ void VulkanDispatch::append_dense(Batch& batch, const VulkanDenseWeights& layer,
                 result = scratch.image_attention;
                 append_copy(batch, scratch.query, query, {{offset, 0, bytes}});
             }
-            append(batch, "sequence/flash_attention_decode.spv", nq, {query, kv.key, kv.value, result},
-                   vk_ops::PushFaDecode{nq, nkv, hd, pos + row + 1, kv_type, window, scale});
+            append(batch, "sequence/flash_attention_decode.spv", nq, {query, kv.key, kv.value, result, batch.decode_args},
+                   vk_ops::PushFaDecode{nq, nkv, hd, replay_step ? -1 : pos + row + 1, kv_type, window, scale});
+            batch.ops.back().compute_class = "fp32";
             if (!aligned) append_copy(batch, result, scratch.attention, {{0, offset, bytes}});
         }
     } else {
@@ -251,12 +398,17 @@ void VulkanDispatch::append_dense(Batch& batch, const VulkanDenseWeights& layer,
             }
             const bool fast_f16 = kv.key.dtype == DType::F16 && (hd == 256 || hd == 512) &&
                 batch.ctx.info().can_require_subgroup32 && batch.ctx.info().has_subgroup_arithmetic;
-            append(batch, fast_f16 ? "sequence/flash_attention_prefill_f16.spv" : "sequence/flash_attention_prefill.spv",
+            const bool tensor = kv.key.dtype == DType::F16 && batch.ctx.info().has_tensor_matmul &&
+                hd % 32 == 0 && end - begin >= 32;
+            const char* shader = tensor ? "sequence/flash_attention_prefill_tensor.spv" :
+                fast_f16 ? "sequence/flash_attention_prefill_f16.spv" : "sequence/flash_attention_prefill.spv";
+            const int tile = tensor ? 32 : fast_f16 ? 4 : 1;
+            append(batch, shader,
                    nq, {query, kv.key, kv.value, result},
                    vk_ops::PushFaPrefill{end - begin, nq, nkv, hd, pos + begin, kv_len, kv_type, swin, causal, scale},
-                   fast_f16 ? (end - begin + 3) / 4 : end - begin);
-            batch.ops.back().compute_class = "fp32";
-            if (fast_f16) batch.ops.back().specialization = hd;
+                   (end - begin + tile - 1) / tile);
+            batch.ops.back().compute_class = tensor ? "fp16" : "fp32";
+            if (tensor || fast_f16) batch.ops.back().specialization = hd;
             if (!aligned) append_copy(batch, result, scratch.attention, {{0, offset, bytes}});
         };
         int begin = 0;
@@ -277,9 +429,15 @@ void VulkanDispatch::append_dense(Batch& batch, const VulkanDenseWeights& layer,
         append(batch, "sigmoid_gate.comp", element_groups(rows * q_dim), {scratch.attention, scratch.query_gate}, push);
     }
     append_linear(batch, scratch.attention, layer.o_proj, scratch.projected, rows, hidden, q_dim);
-    if (layer.attn_post_norm.vk_buffer)
-        append_gemma_norm(batch, scratch.projected, layer.attn_post_norm, scratch.projected, rows, hidden, cfg.rms_norm_eps);
-    append_residual(batch, input, scratch.projected, output, rows * hidden);
+    if (layer.attn_post_norm.vk_buffer) {
+        vk_ops::PushGemma push{1, rows, hidden};
+        push.flags = 8;
+        push.eps = cfg.rms_norm_eps;
+        append(batch, "epilogue/gemma4_ops.spv", rows,
+               {scratch.projected, layer.attn_post_norm, input, output, {}, {}, {}, {}}, push);
+    } else {
+        append_residual(batch, input, scratch.projected, output, rows * hidden);
+    }
 }
 
 void VulkanDispatch::append_mla(Batch& batch, const VulkanDenseWeights& layer, const VulkanDenseKv& kv,
@@ -329,8 +487,13 @@ void VulkanDispatch::append_mla(Batch& batch, const VulkanDenseWeights& layer, c
     append_residual(batch, input, s.projected, output, rows * hidden);
 }
 
+bool VulkanDispatch::use_gdn_chunks(const VkContext& ctx, int rows, int key_dim, int value_dim) {
+    return rows >= 64 && key_dim == 128 && value_dim == 128 && ctx.info().has_tensor_gdn;
+}
+
 void VulkanDispatch::append_gdn(Batch& batch, const VulkanGdnWeights& layer, const VulkanGdnState& state,
-                                GdnScratch& scratch, const Tensor& input, const Tensor& output, int hidden, int rows) {
+                                GdnScratch& scratch, const Tensor& input, const Tensor& output, int hidden, int rows,
+                                const VulkanGdnCheckpoint* checkpoint) {
     const auto& cfg = layer.cfg;
     const int nk = cfg.num_k_heads, nv = cfg.num_v_heads, dk = cfg.head_k_dim, dv = cfg.head_v_dim;
     const int v_dim = nv * dv, conv_dim = 2 * nk * dk + v_dim;
@@ -340,14 +503,37 @@ void VulkanDispatch::append_gdn(Batch& batch, const VulkanGdnWeights& layer, con
     append_linear(batch, scratch.normalized, layer.a_proj, scratch.a, rows, nv, hidden);
     append_linear(batch, scratch.normalized, layer.b_proj, scratch.b, rows, nv, hidden);
     vk_ops::PushGdnChunk push{0, rows, nk, nv, dk, dv, cfg.conv_kernel_size,
-                              (layer.conv_bias.vk_buffer ? 1 : 0) | (cfg.tiled_value_heads ? 2 : 0),
+                              (layer.conv_bias.vk_buffer ? 1 : 0) | (cfg.tiled_value_heads ? 2 : 0) | (checkpoint ? 8 : 0),
                               cfg.rms_norm_eps, 1.0f / std::sqrt(static_cast<float>(dk))};
+    const bool tiled = scratch.convolved.vk_buffer != 0;
+    const auto& convolved = tiled ? scratch.convolved : scratch.qkv;
+    constexpr int conv_rows = vk_ops::PushGdnChunk::conv_tile_rows;
+    if (tiled) push.flags |= vk_ops::PushGdnChunk::tiled_conv;
     const std::initializer_list<Tensor> buffers{
         scratch.qkv, scratch.z, scratch.a, scratch.b, layer.conv_w, layer.conv_bias, layer.A_log,
-        layer.dt_bias, layer.norm_w, state.conv, state.ssm, scratch.recurrent, scratch.qkv};
-    append(batch, "sequence/gdn_chunk_and_step.spv", vector_groups(1, conv_dim), buffers, push);
-    push.mode = 1;
-    append(batch, "sequence/gdn_chunk_and_step.spv", nv, buffers, push);
+        layer.dt_bias, layer.norm_w, state.conv, state.ssm, scratch.recurrent, convolved,
+        checkpoint ? checkpoint->conv : Tensor{}, checkpoint ? checkpoint->ssm : Tensor{}};
+    append(batch, "sequence/gdn_chunk_and_step.spv", vector_groups(1, conv_dim), buffers, push,
+           tiled ? (rows + conv_rows - 1) / conv_rows : 1);
+    batch.ops.back().compute_class = "fp32";
+    if (!checkpoint && use_gdn_chunks(batch.ctx, rows, dk, dv)) {
+        const std::initializer_list<Tensor> normalize{convolved, scratch.z, layer.norm_w, scratch.recurrent};
+        append(batch, "sequence/gdn_normalize.spv", (nk + 3) / 4, normalize, push, rows);
+        batch.ops.back().compute_class = "fp32";
+        push.mode = 1;
+        append(batch, "sequence/gdn_chunk_bf16.spv", 4,
+               {convolved, scratch.a, scratch.b, state.ssm, scratch.recurrent, layer.A_log, layer.dt_bias},
+               push, 1, nv);
+        batch.ops.back().compute_class = "bf16";
+        append(batch, "sequence/gdn_normalize.spv", (nv + 3) / 4, normalize, push, rows);
+        batch.ops.back().compute_class = "fp32";
+    } else {
+        push.mode = 1;
+        append(batch, "sequence/gdn_chunk_and_step.spv", nv, buffers, push);
+        batch.ops.back().compute_class = "fp32";
+        if (rows > 1 && dk == 128 && dv == 128 && batch.ctx.info().has_subgroup_arithmetic)
+            batch.ops.back().specialization = 128;
+    }
     append_linear(batch, scratch.recurrent, layer.o_proj, scratch.projected, rows, hidden, v_dim);
     append_residual(batch, input, scratch.projected, output, rows * hidden);
 }
@@ -356,13 +542,31 @@ void VulkanDispatch::append_ffn(Batch& batch, const Tensor& norm, const Tensor& 
                                 const Tensor& up, const Tensor& down, Tensor& normalized, FfnScratch& scratch,
                                 const Tensor& activation,
                                 int hidden, int inter, int rows, float eps, bool geglu) {
+    const auto append_down = [&] {
+        if (scratch.partial.vk_buffer)
+            append_matrix(batch, scratch.activated, down, scratch.down, rows, hidden, inter, false, scratch.partial);
+        else
+            append_linear(batch, scratch.activated, down, scratch.down, rows, hidden, inter);
+    };
+    if (vk_ops::can_fuse_decode_glu(batch.ctx, gate_up, rows, inter, hidden)) {
+        append_norm(batch, activation, norm, normalized, rows, hidden, eps);
+        vk_ops::append_decode_glu(batch.ops, batch.ctx, normalized, gate_up, scratch.activated, inter, hidden,
+                                  geglu, batch.push);
+        append_down();
+        return;
+    }
+    const int prefill_width = rows > 0 && batch.prefill_input.vk_buffer
+        ? static_cast<int>(batch.prefill_input.shape[0] / rows) : 0;
+    if (vk_ops::can_fuse_tensor_glu(batch.ctx, gate_up, rows, inter, hidden, prefill_width)) {
+        append_norm(batch, activation, norm, normalized, rows, hidden, eps);
+        vk_ops::append_tensor_glu(batch.ops, normalized, gate_up, scratch.activated, rows, inter, hidden, geglu,
+                                  batch.push, &batch.ctx);
+        append_down();
+        return;
+    }
     if (gate_up.vk_buffer) {
         append_norm_linear(batch, activation, norm, gate_up, normalized, scratch.gate_up,
                            rows, 2 * inter, hidden, eps);
-        if (geglu) {
-            append_columns(batch, scratch.gate_up, scratch.gate, rows, inter, 2 * inter, inter, 0, 0);
-            append_columns(batch, scratch.gate_up, scratch.up, rows, inter, 2 * inter, inter, inter, 0);
-        }
     } else {
         append_norm(batch, activation, norm, normalized, rows, hidden, eps);
         append_linear(batch, normalized, gate, scratch.gate, rows, inter, hidden);
@@ -372,17 +576,38 @@ void VulkanDispatch::append_ffn(Batch& batch, const Tensor& norm, const Tensor& 
             append_pack_rows(batch, scratch.up, scratch.gate_up, rows, inter, 2 * inter, inter);
         }
     }
-    if (geglu) append_geglu(batch, scratch.gate, scratch.up, scratch.activated, rows, inter);
+    if (!geglu && gate_up.vk_buffer && vk_ops::can_pack_swiglu_for_tensor_panel(batch.ctx, down, rows, hidden, inter, prefill_width)) {
+        const auto elements = int64_t{rows} * inter;
+        const auto packed = batch.prefill_input.slice_dim0(0, elements);
+        const auto groups = static_cast<uint32_t>((elements / 2 + 255) / 256);
+        const auto gx = std::min(groups, batch.ctx.info().max_compute_groups_x);
+        append(batch, "swiglu_fp16.spv", gx, {scratch.gate_up, packed}, vk_ops::PushSwiglu{rows, inter},
+               (groups + gx - 1u) / gx);
+        batch.ops.back().compute_class = "fp32";
+        append_prepared_panel(batch, packed, down, scratch.down, rows, hidden, inter, scratch.partial);
+        return;
+    }
+    if (geglu) {
+        if (gate_up.vk_buffer) append_geglu(batch, scratch.gate_up, {}, scratch.activated, rows, inter);
+        else append_geglu(batch, scratch.gate, scratch.up, scratch.activated, rows, inter);
+    }
     else append(batch, "swiglu.comp", element_groups(rows * inter), {scratch.gate_up, scratch.activated},
                 vk_ops::PushSwiglu{rows, inter});
-    append_linear(batch, scratch.activated, down, scratch.down, rows, hidden, inter);
+    append_down();
 }
 
 void VulkanDispatch::append_finish_ffn(Batch& batch, const Tensor& activation, const Tensor& update,
                                       const Tensor& post_norm, int hidden, int rows, float eps, float scale) {
-    if (post_norm.vk_buffer) append_norm(batch, update, post_norm, update, rows, hidden, eps);
-    if (scale == 1.f) append_residual(batch, activation, update, activation, rows * hidden);
-    else append_scale_add(batch, activation, update, activation, rows, hidden, scale, scale);
+    if (post_norm.vk_buffer) {
+        struct Params { int rows, columns; float epsilon, scale; };
+        append(batch, "rmsnorm_residual.comp", rows, {update, post_norm, activation, activation},
+               Params{rows, hidden, eps, scale});
+        batch.ops.back().compute_class = "fp32";
+    } else if (scale == 1.f) {
+        append_residual(batch, activation, update, activation, rows * hidden);
+    } else {
+        append_scale_add(batch, activation, update, activation, rows, hidden, scale, scale);
+    }
 }
 
 void VulkanDispatch::append_moe(Batch& batch, const VulkanMoeWeights& layer, MoeScratch& scratch,
@@ -459,11 +684,12 @@ void VulkanDispatch::append_moe_experts(Batch& batch, const VulkanMoeWeights& la
 
 int VulkanDispatch::head_chunk_width(const VkContext& ctx, const Tensor& head, int vocab) {
     const auto stride = row_nbytes(head.dtype, head.shape[1]);
-    const auto align = ctx.info().min_storage_offset_align;
-    const auto quantum = align / std::gcd(align, static_cast<uint64_t>(stride));
-    // Stay within the Vulkan minimum dispatch and storage descriptor limits.
-    const auto limit = std::min<uint64_t>(65535, (128ULL << 20) / stride);
+    const auto& device = ctx.info();
+    const auto range = device.max_storage_buffer_range & ~uint32_t{3};
+    const auto limit = std::min<uint64_t>(device.max_compute_groups_x, range / stride);
     if (static_cast<uint64_t>(vocab) <= limit) return vocab;
+    const auto align = device.min_storage_offset_align;
+    const auto quantum = align / std::gcd(align, static_cast<uint64_t>(stride));
     if (quantum > limit) throw std::invalid_argument("Vulkan vocabulary head cannot be split into aligned ranges");
     return static_cast<int>((limit / quantum) * quantum);
 }
@@ -472,16 +698,18 @@ void VulkanDispatch::append_head(Batch& batch, const Tensor& norm, const Tensor&
                                  Tensor& logits, const Tensor& input, int hidden, int vocab, float eps, float softcap,
                                  int rows, Tensor chunk) {
     if (!chunk.vk_buffer) {
-        append_norm_linear(batch, input, norm, head, normalized, logits, rows, vocab, hidden, eps);
+        if (norm.vk_buffer) append_norm_linear(batch, input, norm, head, normalized, logits, rows, vocab, hidden, eps);
+        else append_linear(batch, input, head, logits, rows, vocab, hidden);
     } else {
-        append_norm(batch, input, norm, normalized, rows, hidden, eps);
-        const auto& x = head.hadamard_block ? batch.rotated : normalized;
-        append_hadamard(batch, head, normalized, x, rows, hidden, false);
+        if (norm.vk_buffer) append_norm(batch, input, norm, normalized, rows, hidden, eps);
+        const auto& head_input = norm.vk_buffer ? normalized : input;
+        const auto& x = head.hadamard_block ? batch.rotated : head_input;
+        append_hadamard(batch, head, head_input, x, rows, hidden, false);
         const int capacity = static_cast<int>(chunk.shape[1]);
         for (int first = 0; first < vocab; first += capacity) {
             const int width = std::min(capacity, vocab - first);
             const auto weights = head.slice_dim0(first, width);
-            vk_ops::append_linear_dispatch(batch.ops, x, weights, chunk, rows, width, hidden, batch.push, &batch.ctx);
+            append_matrix(batch, x, weights, chunk, rows, width, hidden, first != 0);
             append_columns(batch, chunk, logits, rows, width, width, vocab, 0, first);
         }
     }

@@ -1,0 +1,38 @@
+#version 450
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Query { float q[]; };
+layout(std430, binding = 1) readonly buffer Key { float k[]; };
+layout(std430, binding = 2) readonly buffer Value { float v[]; };
+layout(std430, binding = 3) readonly buffer QueryBias { float qb[]; };
+layout(std430, binding = 4) readonly buffer KeyBias { float kb[]; };
+layout(std430, binding = 5) readonly buffer ValueBias { float vb[]; };
+layout(std430, binding = 6) writeonly buffer Packed { float qkv[]; };
+layout(push_constant) uniform Shape { int query_width, kv_width, flags; } pc;
+
+const int QUERY_BIAS = 1;
+const int KEY_BIAS = 2;
+const int VALUE_BIAS = 4;
+const int SHARED_VALUE = 8;
+
+void main() {
+    int col = int(gl_GlobalInvocationID.x);
+    int row = int(gl_WorkGroupID.y);
+    int width = pc.query_width + 2 * pc.kv_width;
+    int live_width = (pc.flags & SHARED_VALUE) != 0 ? width - pc.kv_width : width;
+    if (col >= live_width) return;
+
+    int dst = row * width + col;
+    if (col < pc.query_width) {
+        float query = q[row * pc.query_width + col];
+        qkv[dst] = (pc.flags & QUERY_BIAS) != 0 ? query + qb[col] : query;
+    } else if (col < pc.query_width + pc.kv_width) {
+        col -= pc.query_width;
+        float key = k[row * pc.kv_width + col];
+        qkv[dst] = (pc.flags & KEY_BIAS) != 0 ? key + kb[col] : key;
+    } else {
+        col -= pc.query_width + pc.kv_width;
+        float value = v[row * pc.kv_width + col];
+        qkv[dst] = (pc.flags & VALUE_BIAS) != 0 ? value + vb[col] : value;
+    }
+}

@@ -10,14 +10,18 @@ struct VulkanDenseWeights;
 struct VulkanDenseKv;
 struct VulkanGdnWeights;
 struct VulkanGdnState;
+struct VulkanGdnCheckpoint;
+struct VulkanMtpWeights;
 
 struct VulkanDispatch {
     struct Batch {
         const VkContext& ctx;
         std::vector<VkBatchDispatch> ops{};
         std::vector<std::vector<uint8_t>> push{};
-        Tensor dummy{}, rotated{};
+        Tensor dummy{}, rotated{}, decode_args{}, dot_input{};
         const std::unordered_map<uint64_t, Tensor>* hadamard_signs = nullptr;
+        const std::unordered_map<uint64_t, Tensor>* ptq_planes = nullptr;
+        Tensor prefill_input{};
     };
 
     struct DenseScratch {
@@ -30,20 +34,27 @@ struct VulkanDispatch {
         Tensor head_input, head_output;
     };
     struct GdnScratch {
-        Tensor normalized, qkv, z, a, b, recurrent, projected;
+        Tensor normalized, qkv, z, a, b, recurrent, projected, convolved;
     };
     struct FfnScratch {
-        Tensor gate_up, activated, down, gate, up;
+        Tensor gate_up, activated, down, gate, up, partial;
+    };
+    struct MtpScratch {
+        Tensor normalized, seed, concat;
     };
     struct MoeScratch {
         Tensor normalized, router_input, router_logits, indices, weights, intermediate;
         Tensor shared_gate_up, shared_activated, shared_down, shared_gate, gate_scalar, gated_row;
     };
 
-    static void append_embedding(Batch&, const Tensor& embeddings, const Tensor& token, const Tensor& output, int hidden, int rows);
+    static void append_embedding(Batch&, const Tensor& embeddings, const Tensor& token, const Tensor& output,
+                                 int hidden, int rows, int token_id);
     static void append_copy(Batch&, const Tensor& source, const Tensor& target, std::vector<VkBufferCopy>);
+    static void append_store_token_row(Batch&, const Tensor& source, const Tensor& target, int width);
     static void append_linear(Batch&, const Tensor& input, const Tensor& weights,
                               Tensor& output, int rows, int width, int extent);
+    static void append_mtp_input(Batch&, const VulkanMtpWeights&, MtpScratch&, const Tensor& embedding,
+                                 Tensor& output, int rows, int hidden, int pos, bool chained, float eps);
     static void append_norm(Batch&, const Tensor& input, const Tensor& weight, const Tensor& output,
                             int rows, int width, float eps);
     static void append_gemma_norm(Batch&, const Tensor& input, const Tensor& weight, const Tensor& output,
@@ -51,15 +62,19 @@ struct VulkanDispatch {
     static void append_scale_add(Batch&, const Tensor& a, const Tensor& b, const Tensor& output,
                                  int rows, int width, float scale_a, float scale_b);
     static void append_geglu(Batch&, const Tensor& gate, const Tensor& up, const Tensor& output,
-                             int rows, int width);
+                             int rows, int width, int up_column = 0);
     static void append_hadamard(Batch&, const Tensor& weight, const Tensor& input, const Tensor& output,
                                 int rows, int width, bool inverse);
     static void append_dense(Batch&, const VulkanDenseWeights&, const VulkanDenseKv&, DenseScratch&,
-                             const Tensor& input, const Tensor& output, int hidden, int pos, int rows, std::span<const AttentionSpan> image_spans = {}, bool verify = false);
+                             const Tensor& input, const Tensor& output, int hidden, int pos, int rows,
+                             std::span<const AttentionSpan> image_spans = {}, bool verify = false,
+                             bool cache_only = false);
     static void append_mla(Batch&, const VulkanDenseWeights&, const VulkanDenseKv&, MlaScratch&,
                            const Tensor& input, const Tensor& output, int hidden, int pos, int rows);
+    static bool use_gdn_chunks(const VkContext&, int rows, int key_dim, int value_dim);
     static void append_gdn(Batch&, const VulkanGdnWeights&, const VulkanGdnState&, GdnScratch&,
-                           const Tensor& input, const Tensor& output, int hidden, int rows);
+                           const Tensor& input, const Tensor& output, int hidden, int rows,
+                           const VulkanGdnCheckpoint* checkpoint = nullptr);
     static void append_ffn(Batch&, const Tensor& norm, const Tensor& gate_up, const Tensor& gate,
                            const Tensor& up, const Tensor& down,
                            Tensor& normalized, FfnScratch&, const Tensor& activation,

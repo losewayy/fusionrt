@@ -1,14 +1,32 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "epilogue/activation.glsl"
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(std430, binding = 0) readonly buffer GateUpBuf { float gate_up[]; };
-layout(std430, binding = 1) writeonly buffer OutBuf { float out_buf[]; };
 
 layout(push_constant) uniform Params {
     int rows;
     int inter_dim;
 };
+
+#ifdef FUSIONRT_SWIGLU_FP16
+layout(std430, binding = 0) readonly buffer GateUpBuf { vec2 gate_up[]; };
+layout(std430, binding = 1) writeonly buffer OutBuf { uint out_buf[]; };
+
+void main() {
+    const uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint index = group * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    const uint pairs = uint(inter_dim) / 2u;
+    if (index >= uint(rows) * pairs) return;
+    const uint row = index / pairs;
+    const vec2 gate = gate_up[index + row * pairs];
+    const vec2 up = gate_up[index + (row + 1u) * pairs];
+    out_buf[index] = packHalf2x16(vec2(silu(gate.x), silu(gate.y)) * up);
+}
+#else
+layout(std430, binding = 0) readonly buffer GateUpBuf { float gate_up[]; };
+layout(std430, binding = 1) writeonly buffer OutBuf { float out_buf[]; };
 
 void main() {
     int idx = int(gl_GlobalInvocationID.x);
@@ -18,5 +36,6 @@ void main() {
     int c = idx % inter_dim;
     float g = gate_up[r * (2 * inter_dim) + c];
     float u = gate_up[r * (2 * inter_dim) + inter_dim + c];
-    out_buf[idx] = (g / (1.0 + exp(-g))) * u;
+    out_buf[idx] = silu(g) * u;
 }
+#endif

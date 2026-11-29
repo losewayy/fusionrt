@@ -644,6 +644,15 @@ void test_vulkan_continued_turn() {
     if (vulkan_detail::available_heap_bytes(heaps, &heap_budget, 1, 0) != 12 ||
         vulkan_detail::available_heap_bytes(heaps, nullptr, 1, 500) != 12)
         throw std::runtime_error("Vulkan preflight must use the selected memory type's heap");
+    heaps.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    heaps.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    const VkMemoryRequirements request{256, 64, 3};
+    const auto budget_check = [&](uint32_t type, VkDeviceSize size) {
+        if (size > vulkan_detail::available_heap_bytes(heaps, &heap_budget, type, 0))
+            throw std::runtime_error("Test heap is out of budget");
+    };
+    if (vulkan_detail::select_memory_type(heaps, request, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, budget_check, true) != 0)
+        throw std::runtime_error("An integrated device must try the shared heap when dedicated memory runs out");
     VkContext capacity(0, 0, 32);
     FusionModel exact(cfg);
     exact.init_synthetic_vulkan(capacity, seed);

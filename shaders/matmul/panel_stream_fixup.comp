@@ -1,0 +1,36 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "gemm_tensor_panel_tiles.glsl"
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Partial { float partial_y[]; };
+layout(std430, binding = 1) buffer Output { float y[]; };
+layout(push_constant) uniform Shape { int M, N, K, dtype; uint groups; } pc;
+
+uint owner(uint unit, uint units_per_group, uint extra) {
+    const uint boundary = extra * (units_per_group + 1u);
+    return unit < boundary ? unit / (units_per_group + 1u) : extra + (unit - boundary) / units_per_group;
+}
+
+void main() {
+    const uint blocks = uint(pc.K) / PANEL_DEPTH;
+    const uint columns = uint(pc.N) / OUT_TILE;
+    const uint total = (uint(pc.M) / TOKEN_TILE) * columns * blocks;
+    const uint units = total / pc.groups;
+    const uint extra = total % pc.groups;
+    const uint tile = gl_WorkGroupID.x;
+    const uint begin = owner(tile * blocks, units, extra);
+    const uint end = owner((tile + 1u) * blocks - 1u, units, extra);
+    if (begin == end) return;
+
+    const uint tile_elements = TOKEN_TILE * OUT_TILE;
+    for (uint i = gl_LocalInvocationIndex; i < tile_elements; i += gl_WorkGroupSize.x) {
+        const uint row = tile / columns * TOKEN_TILE + i / OUT_TILE;
+        const uint col = tile % columns * OUT_TILE + i % OUT_TILE;
+        float sum = 0.0;
+        for (uint group = begin; group < end; ++group) sum += partial_y[group * tile_elements + i];
+        const uint index = row * uint(pc.N) + col;
+        y[index] = sum + y[index];
+    }
+}

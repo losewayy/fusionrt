@@ -16,6 +16,10 @@ struct VulkanGdnState {
     Tensor conv, ssm, conv_snapshot, ssm_snapshot;
 };
 
+struct VulkanGdnCheckpoint {
+    Tensor conv, ssm;
+};
+
 class VulkanSessionManager {
 public:
     VulkanSessionManager() = default;
@@ -27,6 +31,9 @@ public:
     void start_turn(VkContext&, const VulkanModelWeights&, bool fresh_prompt, bool full_reset);
     void snapshot_gdn_state(VkContext&, size_t first, size_t end) const;
     void restore_gdn_state(VkContext&, size_t first, size_t end) const;
+    VkDeviceSize gdn_checkpoint_bytes(const VkContext&, size_t layers, int prefixes) const;
+    std::vector<VulkanGdnCheckpoint> allocate_gdn_checkpoints(VkContext&, size_t layers, int prefixes) const;
+    void restore_gdn_checkpoint(VkContext&, std::span<const VulkanGdnCheckpoint>, int prefix) const;
     size_t gdn_count() const { return gdn_states_.size(); }
 
     const VulkanDenseKv& dense(size_t index) const { return dense_kv_[index]; }

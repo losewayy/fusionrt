@@ -183,7 +183,8 @@ struct Batch {
         row_dispatch(pc.M, pc.N, pc.mode == 1, x, y, [&](int first, int n, uint32_t gx, const auto& in, const auto& out) {
             pc.M = n;
             const auto aux = b.vk_buffer ? (pc.mode == 1 ? b : b.slice_dim0(first, n)) : in;
-            add("epilogue/gemma4_ops.spv", gx, 1, {in, aux, in, out, in, in, in}, pc);
+            if (pc.mode != 1) gx = (gx + 3) / 4;
+            add("epilogue/gemma4_ops.spv", gx, 1, {in, aux, in, out, in, in, in, in}, pc);
         });
     }
 };

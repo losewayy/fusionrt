@@ -104,6 +104,7 @@ public:
 
     void reset_kv_and_state_vulkan(VkContext& ctx);
     std::vector<float> forward_token_vulkan(VkContext& ctx, int32_t token_id, int pos);
+    std::vector<float> forward_prefill_vulkan(VkContext&, std::span<const int32_t> tokens, int start_pos);
     std::vector<int32_t> generate_vulkan(VkContext& ctx, const std::vector<int32_t>& prompt_ids,
                                          int max_new_tokens, GenerationStats* stats = nullptr,
                                          bool keep_state = false, int start_pos = 0,

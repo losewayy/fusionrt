@@ -26,7 +26,7 @@ This is a personal research codebase for exploring custom quantized GPU kernels,
 ## Backend scope & hardware matrix
 
 - **CUDA (`sm_80`–`sm_120`)** is the primary backend. Local builds default to `-DCMAKE_CUDA_ARCHITECTURES=native`. Multi-architecture builds use `-DCMAKE_CUDA_ARCHITECTURES="80;86;89;90;120"`. The runtime measurements above are from an RTX 5070 Ti Laptop (`sm_120`).
-- **Vulkan**: Retained as an experimental cross-vendor / iGPU baseline. It does not track CUDA's long-context FA2, quantized MMQ, multi-slot KV sharing, or heterogeneous MoE paths.
+- **Vulkan** is experimental and supports native quantized weights, F16 and Q8_0 KV caches, and Qwen3.5 GatedDeltaNet. Workgroup cooperative matrices accelerate prefill GEMM, F16 attention, and eligible GDN layers on supported devices. Prefill GEMM reads packed Q4_0, Q4_K, Q5_K and Q6_K directly and recomputes overflowing FP16 tiles in FP32. Selected feed-forward down projections divide the K dimension across workgroups when the output grid would leave much of the device idle. Eligible quantized feed-forward paths fuse the gate and up projections with GeGLU or SwiGLU. Gemma 4 per-layer input projection weights can use lossless BF16 storage with FP32 decode accumulation. Packed integer dots accelerate PTQ1_0 decode and speculative verification, with an optional GPU weight layout that lets adjacent lanes read adjacent packed words. Native MTP can advance its causal state over multiple committed tokens in one batch. The backend replays eligible single-token commands and reads back only the selected token for unconstrained greedy generation.
 
 ## Build
 

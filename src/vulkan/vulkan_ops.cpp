@@ -1,4 +1,5 @@
 #include "fusionrt/vulkan_kernels.h"
+#include "vulkan_tensor_matrix.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -12,6 +13,20 @@ const void* store_push(std::vector<std::vector<uint8_t>>& storage, const T& val)
     storage.emplace_back(sizeof(T));
     std::memcpy(storage.back().data(), &val, sizeof(T));
     return storage.back().data();
+}
+
+bool kblock_format(DType dtype) {
+    return dtype == DType::Q4_K || dtype == DType::Q5_K || dtype == DType::Q6_K;
+}
+
+bool wide_kblock(const VkContext& ctx, uint32_t blocks, uint32_t groups) {
+    return blocks >= 8 && groups <= ctx.info().tensor_matmul_sms * 32u;
+}
+
+bool wide_q4(const VkContext& ctx, uint32_t blocks, uint32_t groups) {
+    // Fill four subgroups along K and keep the expanded output grid bounded.
+    const auto& info = ctx.info();
+    return blocks >= 128u / 4u && groups <= info.max_compute_groups_x && groups <= info.tensor_matmul_sms * 128u;
 }
 
 }  // namespace
@@ -34,13 +49,21 @@ void append_linear_dispatch(std::vector<VkBatchDispatch>& ops,
                             int M, int N, int K,
                             std::vector<std::vector<uint8_t>>& push_storage, const VkContext* ctx) {
     if (M == 0 || N == 0) return;
+    const uint32_t max_groups_x = ctx ? ctx->info().max_compute_groups_x : 65535;
     const auto n = static_cast<uint32_t>(N);
     const auto m = static_cast<uint32_t>(M);
-    if (M == 1 && w.dtype == DType::F32) {
-        const bool vec4 = K % 4 == 0;
+    const bool dense_bf16 = M == 1 && w.dtype == DType::BF16 && K % 4 == 0 && n <= max_groups_x &&
+                            ctx && ctx->info().has_subgroup_arithmetic && ctx->subgroup_size() >= 16;
+    if ((M <= 8 && w.dtype == DType::F32) || dense_bf16) {
+        const bool vec4 = M == 1 && K % 4 == 0;
+        const bool subgroup_rows = vec4 && K <= 512 && ctx && ctx->subgroup_size() == 32 && ctx->info().can_require_subgroup32 &&
+                                   ctx->info().has_subgroup_arithmetic;
         const PushGemm push{M, N, K};
-        ops.push_back({vec4 ? "gemv_vec4.comp" : "gemm_tiled.comp", vec4 ? n : (n + 15) / 16, 1, 1,
+        const auto groups = subgroup_rows ? (n + 3) / 4 : vec4 ? n : (n + 15) / 16;
+        const char* shader = dense_bf16 ? "gemv_vec4_bf16.spv" : vec4 ? "gemv_vec4.comp" : "gemm_tiled.comp";
+        ops.push_back({shader, groups, 1, 1,
                        {x, w, y}, store_push(push_storage, push), sizeof(push)});
+        if (subgroup_rows) ops.back().specialization = 1;
         ops.back().compute_class = vec4 ? "bandwidth" : "fp32";
         return;
     }
@@ -51,18 +74,70 @@ void append_linear_dispatch(std::vector<VkBatchDispatch>& ops,
             ? "matmul/gemv_weight_codec.spv" : "matmul/gemv_quant_k.spv";
         // The profile's row race uses Q4_0 at M=1. Verification must share
         // packed weights across tokens regardless of that decode preference.
-        if (M == 1 && w.dtype == DType::Q4_0 && n <= 65535 && ctx &&
+        if (M == 1 && w.dtype == DType::Q4_0 && n <= max_groups_x && ctx &&
             ctx->device_profile().preferred_vk_gemv_rows == 1) {
             ops.push_back({shader, n, 1, 1, {x, w, y}, store_push(push_storage, push), sizeof(push)});
             ops.back().compute_class = "bandwidth";
             return;
         }
-        constexpr uint32_t rows_per_group = 4;
+        const bool kblock = kblock_format(w.dtype);
+        const bool kblock_rows = ctx && ctx->info().has_tensor_matmul && ctx->info().has_16bit_storage;
+        const bool subgroup = M == 1 && ctx && ctx->subgroup_size() == 32 && ctx->info().can_require_subgroup32 &&
+            ctx->info().has_subgroup_arithmetic && K > 0 &&
+            (w.dtype == DType::Q4_0 || w.dtype == DType::Q8_0 ||
+             (kblock && (w.dtype != DType::Q5_K || kblock_rows) &&
+              (n + 1u) / 2u <= max_groups_x)) &&
+            K % dtype_block_size(w.dtype) == 0;
+        if (subgroup && kblock_rows && kblock) {
+            const auto groups = (n + 1u) / 2u;
+            const auto blocks = static_cast<uint32_t>(K) / static_cast<uint32_t>(dtype_block_size(w.dtype));
+            const bool wide = wide_kblock(*ctx, blocks, groups);
+            shader = wide ? "matmul/gemv_kblock_wide.spv" : "matmul/gemv_kblock.spv";
+            ops.push_back({shader, groups, 1, 1, {x, w, y}, store_push(push_storage, push), sizeof(push)});
+            ops.back().specialization = static_cast<uint32_t>(w.dtype);
+            ops.back().compute_class = "bandwidth";
+            return;
+        }
+        const bool classic16 = subgroup && w.dtype == DType::Q4_0 && ctx->info().has_16bit_storage;
+        const bool wide_classic = classic16 && wide_q4(*ctx, static_cast<uint32_t>(K) / 32u, (n + 1u) / 2u);
+        if (classic16) shader = wide_classic ? "matmul/gemv_quant_k_storage16_wide.spv"
+                                            : "matmul/gemv_quant_k_storage16.spv";
+        const uint32_t rows_per_group = subgroup && (w.dtype != DType::Q4_0 || wide_classic) ? 2 : 4;
         ops.push_back({shader, (n + rows_per_group - 1) / rows_per_group, 1, 1,
                        {x, w, y}, store_push(push_storage, push), sizeof(push)});
         ops.back().specialization = (static_cast<uint32_t>(w.dtype) + 1) * 8 + m - 1;
+        if (subgroup) *ops.back().specialization |= 0x100u;
         ops.back().compute_class = m == 1 ? "bandwidth" : "fp32";
     } else {
+        if (ctx && ctx->info().has_bf16_tensor_matmul && w.dtype == DType::BF16 && M >= 16 && K % 32 == 0) {
+            constexpr auto tile = detail::tensor_matmul_tile;
+            ops.push_back({"matmul/gemm_tensor_quant_bf16.spv", (n + tile - 1) / tile, (m + tile - 1) / tile, 1,
+                           {x, w, y}, store_push(push_storage, push), sizeof(push)});
+            ops.back().compute_class = "bf16";
+            return;
+        }
+        if (ctx && ctx->info().has_tensor_matmul && M >= 16 && detail::tensor_matmul_format(w.dtype)) {
+            const auto sms = ctx->info().tensor_matmul_sms;
+            const auto wide_m = detail::tensor_matmul_wide_m;
+            const auto wide_n = detail::tensor_matmul_wide_n;
+            // Widen only when full tiles still fill the device.
+            const bool wide = ctx->info().has_wide_tensor_matmul && sms && K % 64 == 0 &&
+                              m % wide_m == 0 && n % wide_n == 0 &&
+                              uint64_t{m / wide_m} * (n / wide_n) >= sms;
+            const auto tm = wide ? wide_m : detail::tensor_matmul_tile;
+            const auto tn = wide ? wide_n : detail::tensor_matmul_tile;
+            const bool aligned = m % tm == 0 && n % tn == 0 && K % (wide ? 64 : 32) == 0;
+            const bool fp16_acc = wide ? ctx->info().has_wide_tensor_fp16_acc : ctx->info().has_tensor_fp16_acc;
+            std::string shader = "matmul/gemm_tensor_quant";
+            shader += wide ? "_wide" : aligned ? "_aligned" : "";
+            shader += fp16_acc ? "_checked_fp16.spv" : ".spv";
+            ops.push_back({std::move(shader), (n + tn - 1) / tn, (m + tm - 1) / tm, 1,
+                           {x, w, y}, store_push(push_storage, push), sizeof(push)});
+            ops.back().specialization = static_cast<uint32_t>(w.dtype) |
+                (static_cast<uint32_t>(dtype_type_size(w.dtype)) << 8u);
+            ops.back().compute_class = "fp16";
+            return;
+        }
         const bool coop = ctx && ctx->supports_coopmat() && ctx->info().has_16bit_storage &&
                           ctx->subgroup_size() == 32 &&
                           M >= std::max(16, ctx->device_profile().mmq_crossover_m);
@@ -78,6 +153,152 @@ void append_linear_dispatch(std::vector<VkBatchDispatch>& ops,
         if (!coop || w.dtype != DType::F16 || (K % 16 == 0 && N % 16 == 0))
             ops.back().specialization = static_cast<uint32_t>(w.dtype) | (wide ? 0x100u : 0u);
     }
+}
+
+static uint32_t tensor_panel_rows(DType type) {
+    return type == DType::Q4_0 ? detail::tensor_matmul_wide_m / 2 : detail::tensor_matmul_wide_m;
+}
+
+int tensor_panel_input_width(const VkContext& ctx, int loaded_width, int rows) {
+    const auto& info = ctx.info();
+    const auto tile = tensor_panel_rows(DType::Q4_0);
+    if (loaded_width <= 0 || !info.has_tensor_matmul || !info.has_wide_tensor_matmul || !info.has_wide_tensor_fp16_acc ||
+        rows < static_cast<int>(tile) || rows % tile != 0) return 0;
+    const auto max_width = info.max_storage_buffer_range / (sizeof(uint16_t) * uint64_t{static_cast<uint32_t>(rows)});
+    return static_cast<int>(std::min<uint64_t>(static_cast<uint32_t>(loaded_width), max_width));
+}
+
+bool can_use_tensor_panel(const VkContext& ctx, const Tensor& weight, int rows, int width, int extent) {
+    const auto& info = ctx.info();
+    if (!tensor_panel_format(weight.dtype) ||
+        !weight.vk_buffer || weight.vk_offset % 16 != 0 || width <= 0 || extent <= 0 ||
+        extent % 256 != 0 || tensor_panel_input_width(ctx, extent, rows) < extent ||
+        rows % tensor_panel_rows(weight.dtype) != 0 ||
+        width % detail::tensor_matmul_wide_n != 0) return false;
+    const auto gx = static_cast<uint32_t>(width) / detail::tensor_matmul_wide_n;
+    const auto gy = static_cast<uint32_t>(rows) / tensor_panel_rows(weight.dtype);
+    return gx <= info.max_compute_groups_x && gy <= 65535 && 2u * uint64_t{gx} * gy >= info.tensor_matmul_sms;
+}
+
+bool can_pack_swiglu_for_tensor_panel(const VkContext& ctx, const Tensor& weight,
+                                     int rows, int width, int extent, int input_width) {
+    if (input_width < extent || weight.hadamard_block || !can_use_tensor_panel(ctx, weight, rows, width, extent))
+        return false;
+    const auto tiles = uint64_t{static_cast<uint32_t>(width) / detail::tensor_matmul_wide_n} *
+                       (static_cast<uint32_t>(rows) / tensor_panel_rows(weight.dtype));
+    // Use fused packing when all down-projection tiles fit in one wave.
+    return tiles <= ctx.info().tensor_matmul_sms;
+}
+
+uint32_t tensor_panel_stream_elements(const VkContext& ctx, const Tensor& weight,
+                                      int rows, int width, int extent, int input_width) {
+    const auto& info = ctx.info();
+    const auto groups = info.tensor_matmul_sms;
+    if (!groups || weight.hadamard_block || weight.dtype == DType::Q4_0 || extent < 4096 ||
+        input_width < extent || !can_use_tensor_panel(ctx, weight, rows, width, extent)) return 0;
+    const auto tile_m = detail::tensor_matmul_wide_m;
+    const auto tile_n = detail::tensor_matmul_wide_n;
+    const auto tiles = uint64_t{static_cast<uint32_t>(rows) / tile_m} * (static_cast<uint32_t>(width) / tile_n);
+    const auto scheduled = ((tiles + groups - 1) / groups) * groups;
+    const auto elements = uint64_t{groups} * tile_m * tile_n;
+    if (tiles * 4 >= scheduled * 3 || tiles > info.max_compute_groups_x ||
+        tiles * (static_cast<uint32_t>(extent) / 256u) > UINT32_MAX ||
+        elements > info.max_storage_buffer_range / sizeof(float)) return 0;
+    return static_cast<uint32_t>(elements);
+}
+
+void append_tensor_panel(std::vector<VkBatchDispatch>& ops, const Tensor& x, const Tensor& weight,
+                         const Tensor& y, int rows, int width, int extent,
+                         std::vector<std::vector<uint8_t>>& push_storage) {
+    const PushQuantMatmul push{rows, width, extent, static_cast<int>(weight.dtype)};
+    const char* shader = "matmul/gemm_tensor_panel.spv";
+    switch (weight.dtype) {
+        case DType::Q4_0: shader = "matmul/gemm_tensor_panel_classic.spv"; break;
+        case DType::Q5_K: shader = "matmul/gemm_tensor_panel_q5.spv"; break;
+        case DType::Q6_K: shader = "matmul/gemm_tensor_panel_q6.spv"; break;
+        default: break;
+    }
+    ops.push_back({shader, static_cast<uint32_t>(width) / detail::tensor_matmul_wide_n,
+                   static_cast<uint32_t>(rows) / tensor_panel_rows(weight.dtype), 1,
+                   {x, weight, y}, store_push(push_storage, push), sizeof(push)});
+    ops.back().compute_class = "fp16";
+}
+
+void append_tensor_panel_stream(std::vector<VkBatchDispatch>& ops, const Tensor& x,
+                                const Tensor& weight, const Tensor& y, const Tensor& partial,
+                                int rows, int width, int extent, std::vector<std::vector<uint8_t>>& push_storage) {
+    struct StreamShape { PushQuantMatmul shape; uint32_t groups; };
+    const auto tile_m = detail::tensor_matmul_wide_m, tile_n = detail::tensor_matmul_wide_n;
+    const auto groups = static_cast<uint32_t>(partial.numel() / (tile_m * tile_n));
+    const auto tiles = (static_cast<uint32_t>(rows) / tile_m) * (static_cast<uint32_t>(width) / tile_n);
+    const StreamShape push{{rows, width, extent, static_cast<int>(weight.dtype)}, groups};
+    const char* shader = weight.dtype == DType::Q5_K ? "matmul/gemm_tensor_panel_q5_stream.spv" :
+                         weight.dtype == DType::Q6_K ? "matmul/gemm_tensor_panel_q6_stream.spv" :
+                         "matmul/gemm_tensor_panel_stream.spv";
+    const auto data = store_push(push_storage, push);
+    ops.push_back({shader, groups, 1, 1, {x, weight, y, partial}, data, sizeof(push)});
+    ops.back().compute_class = "fp16";
+    ops.push_back({"matmul/panel_stream_fixup.spv", tiles, 1, 1, {partial, y}, data, sizeof(push)});
+    ops.back().compute_class = "fp32";
+}
+
+bool can_fuse_tensor_glu(const VkContext& ctx, const Tensor& weight, int rows, int width, int extent,
+                         int prefill_input_width) {
+    const auto& info = ctx.info();
+    if (!info.has_tensor_matmul || !info.tensor_matmul_sms || !weight.vk_buffer || weight.hadamard_block ||
+        (weight.dtype != DType::Q4_0 && weight.dtype != DType::Q4_K) || rows <= 0 || width <= 0 || extent <= 0 ||
+        weight.ndim != 2 || weight.shape[0] != int64_t{2} * width || weight.shape[1] != extent ||
+        rows % detail::tensor_glu_m != 0 || width % detail::tensor_glu_n != 0 ||
+        extent % 64 != 0 || extent % dtype_block_size(weight.dtype) != 0) return false;
+    if (prefill_input_width >= extent && width <= INT32_MAX / 2 &&
+        can_use_tensor_panel(ctx, weight, rows, 2 * width, extent)) return false;
+    const auto gx = static_cast<uint32_t>(width) / detail::tensor_glu_n;
+    const auto gy = static_cast<uint32_t>(rows) / detail::tensor_glu_m;
+    return gx <= 65535 && gy <= 65535 && uint64_t{gx} * gy >= info.tensor_matmul_sms;
+}
+
+void append_tensor_glu(std::vector<VkBatchDispatch>& ops, const Tensor& x, const Tensor& weight,
+                       const Tensor& y, int rows, int width, int extent, bool geglu,
+                       std::vector<std::vector<uint8_t>>& push_storage, const VkContext* ctx) {
+    const PushQuantMatmul push{rows, width, extent, static_cast<int>(weight.dtype)};
+    const char* shader = ctx && ctx->info().has_tensor_fp16_acc ? "matmul/gemm_tensor_quant_glu_checked_fp16.spv"
+                                                             : "matmul/gemm_tensor_quant_glu.spv";
+    ops.push_back({shader, static_cast<uint32_t>(width) / detail::tensor_glu_n,
+                   static_cast<uint32_t>(rows) / detail::tensor_glu_m, 1, {x, weight, y},
+                   store_push(push_storage, push), sizeof(push)});
+    ops.back().specialization = static_cast<uint32_t>(weight.dtype) |
+        (static_cast<uint32_t>(dtype_type_size(weight.dtype)) << 8u) | (geglu ? 0x80000000u : 0u);
+    ops.back().compute_class = "fp16";
+}
+
+bool can_fuse_decode_glu(const VkContext& ctx, const Tensor& weight, int rows, int width, int extent) {
+    const auto& info = ctx.info();
+    return rows == 1 && weight.vk_buffer && !weight.hadamard_block && weight.ndim == 2 &&
+        weight.shape[0] == int64_t{2} * width && weight.shape[1] == extent &&
+        (weight.dtype == DType::Q4_0 || kblock_format(weight.dtype)) &&
+        extent > 0 && extent % dtype_block_size(weight.dtype) == 0 && width > 0 &&
+        static_cast<uint32_t>(width) <= info.max_compute_groups_x && ctx.subgroup_size() == 32 &&
+        info.has_subgroup_arithmetic && info.can_require_subgroup32 && info.has_tensor_matmul && info.has_16bit_storage;
+}
+
+void append_decode_glu(std::vector<VkBatchDispatch>& ops, const VkContext& ctx, const Tensor& x, const Tensor& weight,
+                       const Tensor& y, int width, int extent, bool geglu,
+                       std::vector<std::vector<uint8_t>>& push_storage) {
+    const auto n = static_cast<uint32_t>(width);
+    const auto type = static_cast<uint32_t>(weight.dtype);
+    const bool classic = weight.dtype == DType::Q4_0;
+    const auto blocks = static_cast<uint32_t>(extent) / static_cast<uint32_t>(dtype_block_size(weight.dtype));
+    const bool wide_classic = classic && wide_q4(ctx, blocks, n);
+    const bool wide = !classic && wide_kblock(ctx, blocks, n);
+    const char* shader = wide_classic ? "matmul/gemv_quant_k_storage16_wide_glu.spv" :
+                         classic ? "matmul/gemv_quant_k_storage16_glu.spv" :
+                         wide ? "matmul/gemv_kblock_glu_wide.spv" : "matmul/gemv_kblock_glu.spv";
+    const PushQuantMatmul push{1, width, extent, static_cast<int>(weight.dtype)};
+    ops.push_back({shader, classic && !wide_classic ? (n + 1u) / 2u : n, 1, 1,
+                   {x, weight, y}, store_push(push_storage, push), sizeof(push)});
+    ops.back().specialization = classic ? (type + 1u) * 8u + 256u + (geglu ? 512u : 0u)
+                                       : type | (geglu ? 256u : 0u);
+    ops.back().compute_class = "bandwidth";
 }
 
 void append_rmsnorm_linear_dispatch(std::vector<VkBatchDispatch>& ops,

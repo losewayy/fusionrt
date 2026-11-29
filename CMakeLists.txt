@@ -203,6 +203,37 @@ if(FUSIONRT_ENABLE_VULKAN)
         "${SHADER_SRC_DIR}/sequence/*.comp"
         "${SHADER_SRC_DIR}/epilogue/*.comp"
     )
+    file(CONFIGURE OUTPUT "${SHADER_INCLUDE_DIR}/coopmat2_probe.comp" CONTENT
+        "#version 450\n#extension GL_NV_cooperative_matrix2 : require\n#extension GL_NV_cooperative_matrix_decode_vector : require\nlayout(local_size_x=1) in;\nvoid main() {}\n")
+    execute_process(COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.3
+        "${SHADER_INCLUDE_DIR}/coopmat2_probe.comp" -o "${SHADER_INCLUDE_DIR}/coopmat2_probe.spv"
+        RESULT_VARIABLE COOPMAT2_SHADER_RESULT OUTPUT_QUIET ERROR_QUIET)
+    if(NOT COOPMAT2_SHADER_RESULT EQUAL 0)
+        list(REMOVE_ITEM SHADER_SOURCES "${SHADER_SRC_DIR}/matmul/gemm_tensor_quant.comp"
+            "${SHADER_SRC_DIR}/matmul/gemm_tensor_quant_aligned.comp"
+            "${SHADER_SRC_DIR}/matmul/gemm_tensor_quant_wide.comp"
+            "${SHADER_SRC_DIR}/matmul/gemm_tensor_quant_glu.comp"
+            "${SHADER_SRC_DIR}/matmul/gemm_tensor_panel.comp"
+            "${SHADER_SRC_DIR}/sequence/flash_attention_prefill_tensor.comp")
+    endif()
+    file(CONFIGURE OUTPUT "${SHADER_INCLUDE_DIR}/bfloat16_probe.comp" CONTENT
+        "#version 450\n#extension GL_EXT_bfloat16 : require\nlayout(local_size_x=1) in;\nvoid main() {}\n")
+    execute_process(COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.3
+        "${SHADER_INCLUDE_DIR}/bfloat16_probe.comp" -o "${SHADER_INCLUDE_DIR}/bfloat16_probe.spv"
+        RESULT_VARIABLE BFLOAT16_SHADER_RESULT OUTPUT_QUIET ERROR_QUIET)
+    if(NOT COOPMAT2_SHADER_RESULT EQUAL 0 OR NOT BFLOAT16_SHADER_RESULT EQUAL 0)
+        list(REMOVE_ITEM SHADER_SOURCES "${SHADER_SRC_DIR}/matmul/gemm_tensor_quant_bf16.comp"
+            "${SHADER_SRC_DIR}/sequence/gdn_chunk_bf16.comp")
+    endif()
+    file(CONFIGURE OUTPUT "${SHADER_INCLUDE_DIR}/packed_dot_probe.comp" CONTENT
+        "#version 450\n#extension GL_EXT_integer_dot_product : require\nlayout(local_size_x=1) in;\nvoid main() {}\n")
+    execute_process(COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.3
+        "${SHADER_INCLUDE_DIR}/packed_dot_probe.comp" -o "${SHADER_INCLUDE_DIR}/packed_dot_probe.spv"
+        RESULT_VARIABLE PACKED_DOT_SHADER_RESULT OUTPUT_QUIET ERROR_QUIET)
+    if(NOT PACKED_DOT_SHADER_RESULT EQUAL 0)
+        list(REMOVE_ITEM SHADER_SOURCES "${SHADER_SRC_DIR}/matmul/gemv_codec_dot.comp"
+            "${SHADER_SRC_DIR}/matmul/pack_dot_activation.comp" "${SHADER_SRC_DIR}/matmul/repack_ptq_planes.comp")
+    endif()
     set(SHADER_SPV_OUTPUTS "")
 
     foreach(SHADER_SRC ${SHADER_SOURCES})
@@ -213,21 +244,104 @@ if(FUSIONRT_ENABLE_VULKAN)
         else()
             set(SHADER_STEM "${SHADER_NAME}")
         endif()
-        set(SHADER_SPV "${SHADER_BIN_DIR}/${SHADER_STEM}.spv")
-        set(SHADER_DEPFILE "${SHADER_INCLUDE_DIR}/${SHADER_STEM}.d")
-        get_filename_component(SHADER_OUTPUT_DIR "${SHADER_SPV}" DIRECTORY)
-        get_filename_component(SHADER_DEPFILE_DIR "${SHADER_DEPFILE}" DIRECTORY)
-        add_custom_command(
-            OUTPUT "${SHADER_SPV}"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "${SHADER_OUTPUT_DIR}" "${SHADER_DEPFILE_DIR}"
-            COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O
-                -I "${SHADER_INCLUDE_DIR}" -MD -MF "${SHADER_DEPFILE}" "${SHADER_SRC}" -o "${SHADER_SPV}"
-            DEPENDS "${SHADER_SRC}"
-            DEPFILE "${SHADER_DEPFILE}"
-            COMMENT "Compiling Vulkan shader ${SHADER_NAME}"
-            VERBATIM
-        )
-        list(APPEND SHADER_SPV_OUTPUTS "${SHADER_SPV}")
+        set(SHADER_SPV_VERSION)
+        if(SHADER_NAME STREQUAL "sequence/gdn_chunk_and_step.comp" OR SHADER_NAME STREQUAL "gemm_coopmat.comp")
+            # Specialize WorkgroupSize without requiring Vulkan maintenance4.
+            set(SHADER_SPV_VERSION --target-spv=spv1.5)
+        endif()
+        set(SHADER_VARIANTS standard)
+        if(SHADER_STEM MATCHES "^matmul/gemm_tensor_quant(_aligned|_wide|_glu)?$")
+            list(APPEND SHADER_VARIANTS checked_fp16)
+        elseif(SHADER_STEM STREQUAL "gemv_vec4.comp")
+            list(APPEND SHADER_VARIANTS bf16_weights)
+        elseif(SHADER_STEM STREQUAL "matmul/gemv_quant_k")
+            list(APPEND SHADER_VARIANTS storage16 storage16_glu storage16_wide storage16_wide_glu)
+        elseif(SHADER_STEM STREQUAL "matmul/gemv_kblock")
+            list(APPEND SHADER_VARIANTS kblock_wide kblock_glu kblock_glu_wide)
+        elseif(SHADER_STEM MATCHES "^matmul/(gemv_codec_dot|gemm_coopmat_quant|gemm_quant_prefill)$"
+               AND PACKED_DOT_SHADER_RESULT EQUAL 0)
+            list(APPEND SHADER_VARIANTS ptq_planes)
+        elseif(SHADER_STEM STREQUAL "matmul/gemm_tensor_panel")
+            list(APPEND SHADER_VARIANTS panel_classic panel_q5 panel_q6 panel_stream panel_q5_stream panel_q6_stream)
+        elseif(SHADER_STEM STREQUAL "rmsnorm.comp")
+            list(APPEND SHADER_VARIANTS norm_fp16)
+        elseif(SHADER_STEM STREQUAL "swiglu.comp")
+            list(APPEND SHADER_VARIANTS swiglu_fp16)
+        endif()
+        foreach(SHADER_VARIANT IN LISTS SHADER_VARIANTS)
+            set(SHADER_OUTPUT_STEM "${SHADER_STEM}")
+            set(SHADER_DEFINE)
+            if(SHADER_VARIANT STREQUAL "checked_fp16")
+                string(APPEND SHADER_OUTPUT_STEM "_checked_fp16")
+                set(SHADER_DEFINE -DTENSOR_CHECKED_FP16)
+            elseif(SHADER_VARIANT STREQUAL "bf16_weights")
+                set(SHADER_OUTPUT_STEM "gemv_vec4_bf16")
+                set(SHADER_DEFINE -DBF16_WEIGHTS)
+            elseif(SHADER_VARIANT STREQUAL "storage16")
+                string(APPEND SHADER_OUTPUT_STEM "_storage16")
+                set(SHADER_DEFINE -DGEMV_STORAGE16)
+            elseif(SHADER_VARIANT STREQUAL "storage16_glu")
+                string(APPEND SHADER_OUTPUT_STEM "_storage16_glu")
+                set(SHADER_DEFINE -DGEMV_STORAGE16 -DFUSIONRT_GATED_GEMV)
+            elseif(SHADER_VARIANT MATCHES "^storage16_wide(_glu)?$")
+                string(APPEND SHADER_OUTPUT_STEM "_${SHADER_VARIANT}")
+                set(SHADER_DEFINE -DGEMV_STORAGE16 -DFUSIONRT_WIDE_Q4_GEMV)
+                if(SHADER_VARIANT STREQUAL "storage16_wide_glu")
+                    list(APPEND SHADER_DEFINE -DFUSIONRT_GATED_GEMV)
+                endif()
+            elseif(SHADER_VARIANT STREQUAL "kblock_wide")
+                string(APPEND SHADER_OUTPUT_STEM "_wide")
+                set(SHADER_DEFINE -DKBLOCK_WIDE)
+            elseif(SHADER_VARIANT STREQUAL "kblock_glu")
+                string(APPEND SHADER_OUTPUT_STEM "_glu")
+                set(SHADER_DEFINE -DFUSIONRT_GATED_GEMV)
+            elseif(SHADER_VARIANT STREQUAL "kblock_glu_wide")
+                string(APPEND SHADER_OUTPUT_STEM "_glu_wide")
+                set(SHADER_DEFINE -DKBLOCK_WIDE -DFUSIONRT_GATED_GEMV)
+            elseif(SHADER_VARIANT STREQUAL "ptq_planes")
+                string(APPEND SHADER_OUTPUT_STEM "_ptq_planes")
+                set(SHADER_DEFINE -DFUSIONRT_PTQ_PLANES)
+            elseif(SHADER_VARIANT STREQUAL "panel_classic")
+                string(APPEND SHADER_OUTPUT_STEM "_classic")
+                set(SHADER_DEFINE -DTENSOR_PANEL_CLASSIC)
+            elseif(SHADER_VARIANT STREQUAL "panel_q5")
+                string(APPEND SHADER_OUTPUT_STEM "_q5")
+                set(SHADER_DEFINE -DTENSOR_PANEL_Q5)
+            elseif(SHADER_VARIANT STREQUAL "panel_q6")
+                string(APPEND SHADER_OUTPUT_STEM "_q6")
+                set(SHADER_DEFINE -DTENSOR_PANEL_Q6)
+            elseif(SHADER_VARIANT STREQUAL "panel_stream")
+                string(APPEND SHADER_OUTPUT_STEM "_stream")
+                set(SHADER_DEFINE -DTENSOR_PANEL_STREAM)
+            elseif(SHADER_VARIANT STREQUAL "panel_q5_stream")
+                string(APPEND SHADER_OUTPUT_STEM "_q5_stream")
+                set(SHADER_DEFINE -DTENSOR_PANEL_Q5 -DTENSOR_PANEL_STREAM)
+            elseif(SHADER_VARIANT STREQUAL "panel_q6_stream")
+                string(APPEND SHADER_OUTPUT_STEM "_q6_stream")
+                set(SHADER_DEFINE -DTENSOR_PANEL_Q6 -DTENSOR_PANEL_STREAM)
+            elseif(SHADER_VARIANT STREQUAL "norm_fp16")
+                set(SHADER_OUTPUT_STEM "rmsnorm_fp16")
+                set(SHADER_DEFINE -DFUSIONRT_NORM_FP16)
+            elseif(SHADER_VARIANT STREQUAL "swiglu_fp16")
+                set(SHADER_OUTPUT_STEM "swiglu_fp16")
+                set(SHADER_DEFINE -DFUSIONRT_SWIGLU_FP16)
+            endif()
+            set(SHADER_SPV "${SHADER_BIN_DIR}/${SHADER_OUTPUT_STEM}.spv")
+            set(SHADER_DEPFILE "${SHADER_INCLUDE_DIR}/${SHADER_OUTPUT_STEM}.d")
+            get_filename_component(SHADER_OUTPUT_DIR "${SHADER_SPV}" DIRECTORY)
+            get_filename_component(SHADER_DEPFILE_DIR "${SHADER_DEPFILE}" DIRECTORY)
+            add_custom_command(
+                OUTPUT "${SHADER_SPV}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${SHADER_OUTPUT_DIR}" "${SHADER_DEPFILE_DIR}"
+                COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.3 ${SHADER_SPV_VERSION} ${SHADER_DEFINE} -O
+                    -I "${SHADER_INCLUDE_DIR}" -MD -MF "${SHADER_DEPFILE}" "${SHADER_SRC}" -o "${SHADER_SPV}"
+                DEPENDS "${SHADER_SRC}"
+                DEPFILE "${SHADER_DEPFILE}"
+                COMMENT "Compiling Vulkan shader ${SHADER_OUTPUT_STEM}"
+                VERBATIM
+            )
+            list(APPEND SHADER_SPV_OUTPUTS "${SHADER_SPV}")
+        endforeach()
     endforeach()
 
     add_custom_target(fusionrt_shaders ALL DEPENDS ${SHADER_SPV_OUTPUTS})
@@ -265,6 +379,16 @@ endif()
 if(FUSIONRT_ENABLE_VULKAN)
     add_dependencies(fusionrt_core fusionrt_shaders)
     target_compile_definitions(fusionrt_core PUBLIC FUSIONRT_ENABLE_VULKAN=1)
+    if(COOPMAT2_SHADER_RESULT EQUAL 0)
+        target_compile_definitions(fusionrt_core PRIVATE FUSIONRT_VULKAN_COOPMAT2=1)
+        if(BFLOAT16_SHADER_RESULT EQUAL 0)
+            set_property(SOURCE src/vulkan/vulkan_backend.cpp src/vulkan/vulkan_ops.cpp
+                APPEND PROPERTY COMPILE_DEFINITIONS FUSIONRT_VULKAN_BFLOAT16=1)
+        endif()
+    endif()
+    if(PACKED_DOT_SHADER_RESULT EQUAL 0)
+        target_compile_definitions(fusionrt_core PRIVATE FUSIONRT_VULKAN_PACKED_DOT=1)
+    endif()
     target_link_libraries(fusionrt_core PUBLIC Vulkan::Vulkan)
 endif()
 

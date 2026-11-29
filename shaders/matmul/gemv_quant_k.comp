@@ -2,19 +2,36 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
+#ifdef GEMV_STORAGE16
+#extension GL_EXT_shader_16bit_storage : require
+#endif
 
 // Packed mainline GEMV, M = 1..8. Dispatch (ceil(N / 4), 1, 1).
+#ifdef FUSIONRT_WIDE_Q4_GEMV
+layout(local_size_x = 128) in;
+#else
 layout(local_size_x = 64) in;
+#endif
 
 layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 0) readonly buffer X4 { vec4 x4[]; };
 layout(std430, binding = 1) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer WeightWords { uvec4 weight_words[]; };
+#ifdef GEMV_STORAGE16
+layout(std430, binding = 1) readonly buffer WeightHalves { uint16_t weight_halves[]; };
+#endif
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
 
 layout(push_constant) uniform Push { int M; int N; int K; int dtype; } pc;
 
 #define FUSIONRT_MAINLINE_ONLY
+#define FUSIONRT_SUBGROUP_GEMV
+#define FUSIONRT_KBLOCK_VECTOR_HEADER
 #define FUSIONRT_GEMV_DEQUANTIZE dequantize_mainline
 #define FUSIONRT_BLOCK_GEMV dequantize_mainline_block
+#ifdef FUSIONRT_GATED_GEMV
+#include "../epilogue/activation.glsl"
+#endif
 #include "../epilogue/codec_common.glsl"
 
 void main() {

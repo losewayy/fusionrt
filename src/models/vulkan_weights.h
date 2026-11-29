@@ -72,7 +72,10 @@ public:
     const Tensor& embeddings() const { return tok_embeddings_; }
     HostTensor gather_host_embeddings(std::span<const int32_t> tokens) const;
     const auto& hadamard_signs() const { return hadamard_signs_; }
+    const auto& ptq_planes() const { return ptq_planes_; }
     int hadamard_width() const { return hadamard_width_; }
+    int dot_input_width() const { return dot_input_width_; }
+    int prefill_input_width() const { return prefill_input_width_; }
     const auto& gemma_inputs() const { return gemma_inputs_; }
     HostTensor gather_host_ple(std::span<const int32_t> tokens) const;
     const Tensor& dummy() const { return dummy_; }
@@ -97,7 +100,10 @@ private:
     VulkanMtpWeights mtp_;
     Tensor dummy_;
     std::unordered_map<uint64_t, Tensor> hadamard_signs_;
+    std::unordered_map<uint64_t, Tensor> ptq_planes_;
     int hadamard_width_ = 0;
+    int dot_input_width_ = 0;
+    int prefill_input_width_ = 0;
     GemmaLayerInputWeights<Tensor> gemma_inputs_;
     HostTensor host_ple_;
     Tensor tok_embeddings_, final_norm_, lm_head_;

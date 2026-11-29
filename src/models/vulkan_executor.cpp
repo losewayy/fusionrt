@@ -27,30 +27,102 @@ void execute_batch(VkContext& ctx, VulkanDispatch::Batch& batch) {
         return;
     }
     trace->bind_device(ctx.device_identity());
-    for (const auto& d : batch.ops) {
+    std::vector<double> op_ms(batch.ops.size());
+    trace->device_batch_ms += ctx.dispatch_profiled(batch.ops, op_ms);
+    for (size_t i = 0; i < batch.ops.size(); ++i) {
+        const auto& d = batch.ops[i];
         auto name = std::filesystem::path(d.shader_name).stem().string();
         const auto kind = name;
         const bool linear = name.starts_with("gemv_") || name.starts_with("gemm_") || name == "fused_rmsnorm_gemv_vec4";
-        if (name.starts_with("flash_attention_prefill")) {
-            vk_ops::PushFaPrefill shape{};
+        vk_ops::PushFaPrefill attention{};
+        vk_ops::PushGdnChunk gdn{};
+        if (kind.starts_with("flash_attention_prefill")) {
+            std::memcpy(&attention, d.push_data, sizeof(attention));
+            name += "_hd" + std::to_string(attention.head_dim) + "_m" + std::to_string(attention.M);
+        } else if (kind == "flash_attention_decode") {
+            vk_ops::PushFaDecode shape{};
             std::memcpy(&shape, d.push_data, sizeof(shape));
-            name += "_hd" + std::to_string(shape.head_dim) + "_m" + std::to_string(shape.M);
+            attention = {1, shape.num_q_heads, shape.num_kv_heads, shape.head_dim, shape.kv_len - 1,
+                         shape.kv_len, shape.kv_dtype, shape.window, 1, shape.scale};
+        } else if (kind.starts_with("gdn_")) {
+            std::memcpy(&gdn, d.push_data, sizeof(gdn));
+            if (kind == "gdn_normalize") name += gdn.mode == 0 ? "_qk" : "_output";
+            if (kind == "gdn_chunk_and_step") name += gdn.mode == 0 ? "_conv" : "_recurrence";
         } else if (linear && d.buffers.size() >= 3) {
-            name += std::string("_") + dtype_name(d.buffers[name == "fused_rmsnorm_gemv_vec4" ? 2 : 1].dtype);
+            const auto type = name.ends_with("_ptq_planes") ? DType::PTQ1_0 :
+                              d.buffers[name == "fused_rmsnorm_gemv_vec4" ? 2 : 1].dtype;
+            name += std::string("_") + dtype_name(type);
         }
         OpTiming op{name, kind};
         op.compute_class = d.compute_class;
         op.execution = kind;
-        op.total_ms = ctx.dispatch_single(d, true);
+        op.total_ms = op_ms[i];
         op.calls = 1;
         if (!d.copies.empty()) {
             for (const auto& region : d.copies) op.bytes += 2 * region.size;
+        } else if (kind == "pack_qkv") {
+            vk_ops::PushPackQkv shape{};
+            std::memcpy(&shape, d.push_data, sizeof(shape));
+            const bool shared = (shape.flags & vk_ops::PushPackQkv::shared_value) != 0;
+            const int64_t width = shape.query_width + int64_t{shared ? 1 : 2} * shape.kv_width;
+            op.bytes = 2 * width * d.gy * sizeof(float);
+            const int bias_width = ((shape.flags & vk_ops::PushPackQkv::query_bias) ? shape.query_width : 0) +
+                ((shape.flags & vk_ops::PushPackQkv::key_bias) ? shape.kv_width : 0) +
+                ((!shared && (shape.flags & vk_ops::PushPackQkv::value_bias)) ? shape.kv_width : 0);
+            op.bytes += bias_width * sizeof(float);
+            op.flops = int64_t{bias_width} * d.gy;
+        } else if (kind == "embed_lookup") {
+            vk_ops::PushEmbed shape{};
+            std::memcpy(&shape, d.push_data, sizeof(shape));
+            op.bytes = d.buffers[2].nbytes() + shape.M * row_nbytes(d.buffers[0].dtype, shape.hidden);
+            if (shape.token_id < 0) op.bytes += d.buffers[1].nbytes();
+        } else if (kind == "gdn_chunk_bf16") {
+            for (const auto& tensor : d.buffers) op.bytes += tensor.nbytes();
+            op.bytes += d.buffers[3].nbytes();
+            op.flops = int64_t{7} * gdn.M * gdn.num_v_heads * gdn.dk * gdn.dv;
+        } else if (kind == "gdn_normalize") {
+            const int64_t qk = int64_t{2} * gdn.M * gdn.num_k_heads * gdn.dk;
+            op.bytes = gdn.mode == 0 ? 2 * qk * sizeof(float)
+                                     : d.buffers[1].nbytes() + d.buffers[2].nbytes() + 2 * d.buffers[3].nbytes();
+        } else if (kind == "gdn_chunk_and_step") {
+            if (gdn.mode == 0) {
+                op.bytes = d.buffers[0].nbytes() + d.buffers[12].nbytes() + d.buffers[4].nbytes() +
+                           2 * d.buffers[9].nbytes();
+                if (gdn.flags & 1) op.bytes += d.buffers[5].nbytes();
+                if (gdn.flags & 8) op.bytes += d.buffers[13].nbytes();
+                const int64_t channels = int64_t{2} * gdn.num_k_heads * gdn.dk + int64_t{gdn.num_v_heads} * gdn.dv;
+                op.flops = 2 * channels * gdn.M * gdn.kernel_size;
+            } else {
+                for (const int binding : {1, 2, 3, 6, 7, 8, 11, 12}) op.bytes += d.buffers[binding].nbytes();
+                op.bytes += 2 * d.buffers[10].nbytes();
+                if (gdn.flags & 8) op.bytes += d.buffers[14].nbytes();
+                op.flops = int64_t{7} * gdn.M * gdn.num_v_heads * gdn.dk * gdn.dv;
+            }
+        } else if (attention.M > 0) {
+            int64_t pairs = 0;
+            int first = attention.kv_len, last = 0;
+            for (int row = 0; row < attention.M; ++row) {
+                const int end = attention.start_pos + row + 1;
+                const int low = attention.window > 0 ? std::max(0, end - attention.window) : 0;
+                const int high = attention.causal ? std::min(attention.kv_len, end) : attention.kv_len;
+                if (low >= high) continue;
+                pairs += high - low;
+                first = std::min(first, low);
+                last = std::max(last, high);
+            }
+            const auto kv_bytes = row_nbytes(d.buffers[1].dtype, attention.head_dim);
+            op.bytes = d.buffers[0].nbytes() + d.buffers[3].nbytes() +
+                       2 * kv_bytes * attention.num_kv_heads * std::max(0, last - first);
+            op.flops = 4 * pairs * attention.num_q_heads * attention.head_dim;
         } else {
             for (const auto& tensor : d.buffers) op.bytes += tensor.nbytes();
             if (linear && d.push_size >= sizeof(vk_ops::PushGemm)) {
                 vk_ops::PushGemm shape{};
                 std::memcpy(&shape, d.push_data, sizeof(shape));
-                op.flops += int64_t{2} * shape.M * shape.N * shape.K;
+                const bool gated = kind.starts_with("gemm_tensor_quant_glu") || kind.starts_with("gemv_kblock_glu") ||
+                                   (kind.starts_with("gemv_quant_k_storage16") && kind.ends_with("_glu"));
+                const int projections = gated ? 2 : 1;
+                op.flops += int64_t{2} * projections * shape.M * shape.N * shape.K;
             }
         }
         trace->add(std::move(op));
@@ -59,17 +131,31 @@ void execute_batch(VkContext& ctx, VulkanDispatch::Batch& batch) {
 
 }  // namespace
 
+int64_t VulkanExecutor::dot_input_words(const VkContext& ctx, int rows) const {
+    return rows <= 8 && ctx.supports_packed_dot()
+        ? int64_t{rows} * (weights_.dot_input_width() / vk_ops::dot_activation_block) * vk_ops::dot_activation_words : 0;
+}
+
 VkDeviceSize VulkanExecutor::scratch_bytes(const VkContext& ctx, int rows, bool embeds, bool verify, bool mtp) const {
     const auto& cfg = weights_.config();
     const auto h = weights_.embeddings().shape[1];
+    const auto panel_width = vk_ops::tensor_panel_input_width(ctx, weights_.prefill_input_width(), rows);
     const auto align = ctx.info().min_storage_offset_align;
     const auto padded = [align](VkDeviceSize elements) {
         return ((elements * sizeof(float) + align - 1) / align) * align;
     };
     const auto tile = [&](int64_t width) { return padded(rows * width); };
-    const auto ffn = [&](const auto& layer, bool geglu) {
+    const auto ffn = [&](const auto& layer, bool geglu = false) {
         const auto inter = layer.cfg.intermediate_size;
-        return tile(2 * inter) + tile(inter) + tile(h) + ((layer.gate_proj.vk_buffer || geglu) ? 2 * tile(inter) : 0);
+        const bool packed = layer.gate_up_proj.vk_buffer != 0;
+        const bool fused = vk_ops::can_fuse_tensor_glu(ctx, layer.gate_up_proj, rows, inter, static_cast<int>(h), panel_width) ||
+                           vk_ops::can_fuse_decode_glu(ctx, layer.gate_up_proj, rows, inter, static_cast<int>(h));
+        const bool needs_gate_up = !fused && (packed || !geglu);
+        const bool packs_activation = packed && !fused && !geglu &&
+            vk_ops::can_pack_swiglu_for_tensor_panel(ctx, layer.down_proj, rows, static_cast<int>(h), inter, panel_width);
+        const auto partial = vk_ops::tensor_panel_stream_elements(ctx, layer.down_proj, rows, static_cast<int>(h), inter, panel_width);
+        return (needs_gate_up ? tile(2 * inter) : 0) + (packs_activation ? 0 : tile(inter)) +
+               tile(h) + (!packed ? 2 * tile(inter) : 0) + padded(partial);
     };
 
     VkDeviceSize moe_scratch = 0;
@@ -115,14 +201,15 @@ VkDeviceSize VulkanExecutor::scratch_bytes(const VkContext& ctx, int rows, bool 
         if (layer.moe_index >= 0) bytes += moe_scratch;
         if (layer.moe_index < 0 || layer.dense_post_norm.vk_buffer) bytes += ffn(layer, layer.gemma4);
         if (layer.dense_post_norm.vk_buffer) bytes += tile(h);
-        if (layer.ple_gate.vk_buffer) bytes += 2 * tile(layer.ple_gate.shape[0]) + tile(h);
+        if (layer.ple_gate.vk_buffer) bytes += tile(layer.ple_gate.shape[0]) + tile(h);
         layer_scratch = std::max(layer_scratch, bytes);
     }
     for (const auto& layer : weights_.gdn_layers()) {
         const auto& g = layer.cfg;
         const int v = g.num_v_heads * g.head_v_dim, conv = 2 * g.num_k_heads * g.head_k_dim + v;
-        const auto bytes = 2 * tile(h) + tile(conv) + 2 * tile(v) + 2 * tile(g.num_v_heads);
-        layer_scratch = std::max(layer_scratch, bytes + (layer.moe_index >= 0 ? moe_scratch : ffn(layer, false)));
+        const bool tiled = !verify && VulkanDispatch::use_gdn_chunks(ctx, rows, g.head_k_dim, g.head_v_dim);
+        const auto bytes = 2 * tile(h) + (tiled ? 2 : 1) * tile(conv) + 2 * tile(v) + 2 * tile(g.num_v_heads);
+        layer_scratch = std::max(layer_scratch, bytes + (layer.moe_index >= 0 ? moe_scratch : ffn(layer)));
     }
     const int head_rows = verify ? rows : 1;
     const auto& head_weight = mtp ? weights_.mtp().head : weights_.lm_head();
@@ -132,8 +219,10 @@ VkDeviceSize VulkanExecutor::scratch_bytes(const VkContext& ctx, int rows, bool 
     if (chunk < cfg.vocab_size) head += padded(int64_t{head_rows} * chunk);
     const auto& ple = weights_.gemma_inputs().token_embeddings;
     const auto ple_cols = ple.vk_buffer ? ple.shape[1] : 0;
-    const auto persistent = (embeds ? 3 : 2) * tile(h) + padded(rows) + tile(ple_cols) + tile(weights_.hadamard_width());
-    return persistent + std::max({head, layer_scratch, tile(ple_cols), mtp ? 6 * tile(h) : VkDeviceSize{0}});
+    const auto persistent = (embeds ? 3 : 2) * tile(h) + padded(rows) + tile(ple_cols) + tile(weights_.hadamard_width()) +
+                            padded(dot_input_words(ctx, rows));
+    const auto panel = padded(static_cast<VkDeviceSize>(rows) * static_cast<uint64_t>(panel_width) / 2);
+    return persistent + panel + std::max({head, layer_scratch, tile(ple_cols), mtp ? 6 * tile(h) : VkDeviceSize{0}});
 }
 
 std::vector<float> VulkanExecutor::forward_token_vulkan(VkContext& ctx, int32_t token_id, int pos) {
@@ -141,11 +230,23 @@ std::vector<float> VulkanExecutor::forward_token_vulkan(VkContext& ctx, int32_t 
     return forward_batch_vulkan(ctx, {&token_id, 1}, pos);
 }
 
+std::vector<float> VulkanExecutor::forward_prefill_vulkan(VkContext& ctx, std::span<const int32_t> tokens, int start_pos) {
+    validate_token_ids(tokens, start_pos, weights_.config().vocab_size);
+    if (tokens.empty()) return {};
+    if (start_pos < 0 || static_cast<size_t>(start_pos) + tokens.size() >
+                             static_cast<size_t>(weights_.config().dense.max_seq_len))
+        throw std::invalid_argument("Vulkan prefill exceeds model context");
+    sessions_.start_turn(ctx, weights_, start_pos == 0, false);
+    int prefilled = 0;
+    return prefill_vulkan(ctx, tokens, start_pos, {}, prefilled, true);
+}
+
 std::vector<float> VulkanExecutor::forward_verify_vulkan(VkContext& ctx, std::span<const int32_t> tokens, int start_pos,
-                                                          std::span<int32_t> greedy_ids) {
+                                                          std::span<int32_t> greedy_ids,
+                                                          std::span<const VulkanGdnCheckpoint> checkpoints) {
     if (tokens.empty() || tokens.size() > MtpDepthController::max_depth + 1)
         throw std::invalid_argument("Vulkan verification requires 1 to 8 tokens");
-    return forward_impl(ctx, tokens, start_pos, true, {}, 0, ForwardMode::Verify, greedy_ids);
+    return forward_impl(ctx, tokens, start_pos, true, {}, 0, ForwardMode::Verify, greedy_ids, checkpoints);
 }
 
 std::vector<float> VulkanExecutor::forward_mtp_step_vulkan(VkContext& ctx, int32_t token, int pos, bool chained, bool predict,
@@ -169,7 +270,8 @@ std::vector<float> VulkanExecutor::forward_batch_vulkan(VkContext& ctx, std::spa
 
 std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const int32_t> tokens, int start_pos,
                                                bool compute_logits, std::span<const InputEmbedding> embeds,
-                                               int prompt_offset, ForwardMode mode, std::span<int32_t> greedy_ids) {
+                                               int prompt_offset, ForwardMode mode, std::span<int32_t> greedy_ids,
+                                               std::span<const VulkanGdnCheckpoint> checkpoints) {
     const bool verify = mode == ForwardMode::Verify;
     const bool chained = mode == ForwardMode::ChainedDraft;
     const bool mtp = chained || mode == ForwardMode::Draft;
@@ -178,15 +280,28 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
         tokens.size() > static_cast<size_t>(cfg.dense.max_seq_len - start_pos))
         throw std::invalid_argument("Token batch exceeds context or is empty");
     validate_token_ids(tokens, start_pos, cfg.vocab_size);
-    const int rows = static_cast<int>(tokens.size());
+    int rows = static_cast<int>(tokens.size());
     const int head_rows = verify ? rows : 1;
     if (!greedy_ids.empty() && (!compute_logits || greedy_ids.size() != static_cast<size_t>(head_rows)))
         throw std::invalid_argument("Vulkan greedy output must hold one token per logit row");
+    const bool decode = rows == 1 && mode == ForwardMode::Trunk && compute_logits && embeds.empty() && !ctx.op_trace();
+    const bool greedy = !greedy_ids.empty();
+    if (decode && greedy == decode_replay_is_greedy_ && decode_replay_.available()) {
+        if (greedy) {
+            if (ctx.replay_readback(decode_replay_, tokens.front(), start_pos, std::as_writable_bytes(greedy_ids)))
+                return {};
+        } else {
+            std::vector<float> replayed(cfg.vocab_size);
+            if (ctx.replay_readback(decode_replay_, tokens.front(), start_pos, std::as_writable_bytes(std::span(replayed))))
+                return replayed;
+        }
+    }
     if (!ctx.try_reserve_scratch_memory(scratch_bytes(ctx, rows, !embeds.empty(), verify, mtp)))
         throw std::runtime_error("Vulkan scratch arena cannot fit the token batch");
 
     const int hidden = static_cast<int>(weights_.embeddings().shape[1]);
     auto& arena = ctx.scratch_arena();
+    const auto scratch_used = arena.used();
     auto restore = arena.scoped_rewind();
     auto scratch = [&](int width, int count = 0) {
         return arena.alloc_tensor({count ? count : rows, width}, DType::F32);
@@ -195,40 +310,38 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
     VulkanDispatch::Batch batch{ctx};
     batch.dummy = weights_.dummy();
     batch.hadamard_signs = &weights_.hadamard_signs();
+    batch.ptq_planes = &weights_.ptq_planes();
     if (weights_.hadamard_width()) batch.rotated = scratch(weights_.hadamard_width());
+    if (const auto words = dot_input_words(ctx, rows)) batch.dot_input = arena.alloc_tensor({words}, DType::I32);
+    const auto panel_width = vk_ops::tensor_panel_input_width(ctx, weights_.prefill_input_width(), rows);
+    if (panel_width) batch.prefill_input = arena.alloc_tensor({int64_t{rows} * panel_width}, DType::F16);
 
-    HostTensor ids({rows}, DType::I32);
-    std::copy(tokens.begin(), tokens.end(), ids.data<int32_t>());
-    const auto token = ctx.upload(ids, false);
     const auto& nextn = weights_.mtp();
+    if (rows == 1 && mode == ForwardMode::Trunk && embeds.empty() && !cfg.dense.mla.latent_rank &&
+        nextn.trunk_hidden.nbytes() <= ctx.info().max_storage_buffer_range && ctx.replay_enabled() && !ctx.op_trace())
+        batch.decode_args = ctx.update_decode_args(tokens.front(), start_pos);
+    Tensor token = batch.decode_args.vk_buffer ? batch.decode_args : batch.dummy;
+    const int token_id = rows == 1 && !batch.decode_args.vk_buffer ? tokens.front() : -1;
+    if (rows > 1) {
+        HostTensor ids({rows}, DType::I32);
+        std::copy(tokens.begin(), tokens.end(), ids.data<int32_t>());
+        token = ctx.upload(ids, false);
+    }
     const auto& embedding = mtp ? nextn.embedding : weights_.embeddings();
     const auto host_embeddings = mtp ? weights_.gather_mtp_embeddings(tokens) : weights_.gather_host_embeddings(tokens);
+    bool static_decode = decode && batch.decode_args.vk_buffer && host_embeddings.bytes().empty();
     Tensor hidden_a = host_embeddings.bytes().empty() || mtp ? scratch(hidden) : ctx.upload(host_embeddings, false);
     Tensor hidden_b = scratch(hidden);
     const auto embedding_mark = arena.mark();
     auto embedded = mtp ? (host_embeddings.bytes().empty() ? scratch(hidden) : ctx.upload(host_embeddings, false)) : hidden_a;
     if (host_embeddings.bytes().empty())
-        VulkanDispatch::append_embedding(batch, embedding, token, embedded, hidden, rows);
+        VulkanDispatch::append_embedding(batch, embedding, token, embedded, hidden, rows, token_id);
     VulkanDispatch::append_hadamard(batch, embedding, embedded, embedded, rows, hidden, true);
     if (mtp) {
-        auto normalized = scratch(hidden);
-        const auto seed = scratch(hidden);
-        auto concat = scratch(2 * hidden);
-        const auto bytes = seed.nbytes();
-        VulkanDispatch::append_norm(batch, embedded, nextn.embedding_norm, normalized, 1, hidden, cfg.dense.rms_norm_eps);
-        VulkanDispatch::append_copy(batch, normalized, concat, {{0, 0, bytes}});
-        if (start_pos > 0) {
-            const auto& source = chained ? nextn.draft_hidden : nextn.trunk_hidden;
-            VulkanDispatch::append_copy(batch, source, seed, {{chained ? 0 : (start_pos - 1) * bytes, 0, bytes}});
-            VulkanDispatch::append_norm(batch, seed, nextn.hidden_norm, normalized, 1, hidden, cfg.dense.rms_norm_eps);
-        } else {
-            ctx.zero_buffers(std::span{&seed, 1});
-            normalized = seed;
-        }
-        VulkanDispatch::append_copy(batch, normalized, concat, {{0, bytes, bytes}});
-        VulkanDispatch::append_linear(batch, concat, nextn.projection, hidden_a, 1, hidden, 2 * hidden);
-        if (nextn.projection_scale != 1.f)
-            VulkanDispatch::append_scale_add(batch, hidden_a, {}, hidden_a, 1, hidden, nextn.projection_scale, 0.f);
+        VulkanDispatch::MtpScratch input{scratch(hidden), scratch(hidden), scratch(2 * hidden)};
+        if (!start_pos) ctx.zero_buffers(std::span{&input.seed, 1});
+        VulkanDispatch::append_mtp_input(batch, nextn, input, embedded, hidden_a, rows, hidden,
+                                         start_pos, chained, cfg.dense.rms_norm_eps);
         arena.reset(embedding_mark);
     } else if (cfg.embed_scale != 1.0f) {
         VulkanDispatch::append_scale_add(batch, hidden_a, {}, hidden_a, rows, hidden, cfg.embed_scale, 0.f);
@@ -263,6 +376,7 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
         const int cols = static_cast<int>(g.token_embeddings.shape[1]);
         const int width = static_cast<int>(g.norm.shape[0]);
         const auto host_ple = weights_.gather_host_ple(tokens);
+        static_decode &= host_ple.bytes().empty();
         ple = host_ple.bytes().empty() ? scratch(cols) : ctx.upload(host_ple, false);
         const auto mark = arena.mark();
         auto projection = scratch(cols);
@@ -271,7 +385,7 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
         VulkanDispatch::append_gemma_norm(batch, projection, g.norm, projection, rows * (cols / width), width,
                                     cfg.dense.rms_norm_eps * hidden);
         if (host_ple.bytes().empty())
-            VulkanDispatch::append_embedding(batch, g.token_embeddings, token, ple, cols, rows);
+            VulkanDispatch::append_embedding(batch, g.token_embeddings, token, ple, cols, rows, token_id);
         const float mix = std::sqrt(0.5f);
         VulkanDispatch::append_scale_add(batch, ple, projection, ple, rows, cols, std::sqrt(static_cast<float>(width)) * mix, mix);
         arena.reset(mark);
@@ -302,6 +416,7 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
             VulkanDispatch::append_moe(batch, layer, moe, input, output, hidden, rows);
             return;
         }
+        static_decode = false;
         VulkanDispatch::append_moe_route(batch, layer, moe, input, hidden, rows);
         const auto flush = [&] {
             execute_batch(ctx, batch);
@@ -341,8 +456,17 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
     };
     const auto dense_ffn = [&](const auto& layer, Tensor& normalized, bool geglu) {
         const int inter = layer.cfg.intermediate_size;
-        VulkanDispatch::FfnScratch ffn{scratch(2 * inter), scratch(inter), scratch(hidden)};
-        if (layer.gate_proj.vk_buffer || geglu) {
+        const bool packed = layer.gate_up_proj.vk_buffer != 0;
+        const bool fused = vk_ops::can_fuse_tensor_glu(ctx, layer.gate_up_proj, rows, inter, hidden, panel_width) ||
+                           vk_ops::can_fuse_decode_glu(ctx, layer.gate_up_proj, rows, inter, hidden);
+        const bool needs_gate_up = !fused && (packed || !geglu);
+        const bool packs_activation = packed && !fused && !geglu &&
+            vk_ops::can_pack_swiglu_for_tensor_panel(ctx, layer.down_proj, rows, hidden, inter, panel_width);
+        VulkanDispatch::FfnScratch ffn{needs_gate_up ? scratch(2 * inter) : Tensor{},
+                                       packs_activation ? Tensor{} : scratch(inter), scratch(hidden)};
+        if (const auto partial = vk_ops::tensor_panel_stream_elements(ctx, layer.down_proj, rows, hidden, inter, panel_width))
+            ffn.partial = scratch(static_cast<int>(partial), 1);
+        if (!packed) {
             ffn.gate = scratch(inter);
             ffn.up = scratch(inter);
         }
@@ -351,11 +475,33 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
         return ffn.down;
     };
 
-    // Each layer's temporaries die before the next layer. The batch records barriers between all operations.
     const auto layer_mark = arena.mark();
     const auto first_layer = mtp ? static_cast<size_t>(cfg.num_layers) : 0;
-    const auto end_layer = mtp ? first_layer + 1 : static_cast<size_t>(cfg.num_layers);
+    auto end_layer = mtp ? first_layer + 1 : static_cast<size_t>(cfg.num_layers);
+    auto stateful_end = end_layer;
+    const auto align = ctx.info().min_storage_offset_align;
+    const auto aligned_tail = [&](const Tensor& tensor) {
+        return (tensor.stride[0] * sizeof(float) * (rows - 1)) % align == 0;
+    };
+    const bool tail_only = mode == ForwardMode::Trunk && !nextn.trunk_hidden.vk_buffer && embeds.empty();
+    if (tail_only && (!compute_logits || (rows > 1 && aligned_tail(hidden_a) && (!ple.vk_buffer || aligned_tail(ple))))) {
+        while (stateful_end > first_layer && weights_.layer_kinds()[stateful_end - 1] == 0) {
+            const auto& layer = weights_.dense_layers()[weights_.layer_indices()[stateful_end - 1]];
+            if (layer.kv_source < 0 || layer.moe_index >= 0 || layer.cfg.mla.latent_rank) break;
+            --stateful_end;
+        }
+        if (!compute_logits) end_layer = stateful_end;
+    }
+
     for (size_t i = first_layer; i < end_layer; ++i) {
+        // The remaining layers read earlier KV caches and do not advance model state.
+        if (i == stateful_end && rows > 1) {
+            hidden_a = hidden_a.slice_dim0(rows - 1, 1);
+            hidden_b = hidden_b.slice_dim0(rows - 1, 1);
+            if (ple.vk_buffer) ple = ple.slice_dim0(rows - 1, 1);
+            start_pos += rows - 1;
+            rows = 1;
+        }
         const int kind = weights_.layer_kinds()[i];
         const size_t index = weights_.layer_indices()[i];
         if (kind == 0) {
@@ -398,7 +544,10 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
                     dense.image_query = scratch(q_dim, verify ? 1 : rows);
                     dense.image_attention = scratch(q_dim, verify ? 1 : rows);
                 }
-                VulkanDispatch::append_dense(batch, layer, kv, dense, *current, *next, hidden, start_pos, rows, image_spans, verify);
+                const bool cache_only = tail_only && !compute_logits && i + 1 == end_layer;
+                VulkanDispatch::append_dense(batch, layer, kv, dense, *current, *next, hidden, start_pos,
+                                             rows, image_spans, verify, cache_only);
+                if (cache_only) break;
             }
             if (layer.moe_index >= 0 && !layer.dense_post_norm.vk_buffer) {
                 append_moe(weights_.moe_layers()[layer.moe_index], *next, *next);
@@ -417,17 +566,9 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
             if (layer.ple_gate.vk_buffer) {
                 const int width = static_cast<int>(layer.ple_gate.shape[0]);
                 auto gate = scratch(width);
-                const auto input = scratch(width);
                 auto update = scratch(hidden);
-                const auto stride = static_cast<VkDeviceSize>(ple.shape[1]) * sizeof(float);
-                const auto bytes = static_cast<VkDeviceSize>(width) * sizeof(float);
-                std::vector<VkBufferCopy> copies;
-                copies.reserve(rows);
-                for (int row = 0; row < rows; ++row)
-                    copies.push_back({row * stride + index * bytes, row * bytes, bytes});
-                VulkanDispatch::append_copy(batch, ple, input, std::move(copies));
                 VulkanDispatch::append_linear(batch, *next, layer.ple_gate, gate, rows, width, hidden);
-                VulkanDispatch::append_geglu(batch, gate, input, gate, rows, width);
+                VulkanDispatch::append_geglu(batch, gate, ple, gate, rows, width, static_cast<int>(index) * width);
                 VulkanDispatch::append_linear(batch, gate, layer.ple_projection, update, rows, hidden, width);
                 VulkanDispatch::append_finish_ffn(batch, *next, update, layer.ple_post_norm, hidden, rows,
                                                   d.rms_norm_eps, layer.output_scale);
@@ -437,10 +578,13 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
             const auto& gdn_cfg = layer.cfg;
             const int v_dim = gdn_cfg.num_v_heads * gdn_cfg.head_v_dim;
             const int conv_dim = 2 * gdn_cfg.num_k_heads * gdn_cfg.head_k_dim + v_dim;
+            const auto* checkpoint = index < checkpoints.size() ? &checkpoints[index] : nullptr;
+            const bool tiled = !verify && !checkpoint &&
+                VulkanDispatch::use_gdn_chunks(ctx, rows, gdn_cfg.head_k_dim, gdn_cfg.head_v_dim);
             VulkanDispatch::GdnScratch gdn{scratch(hidden), scratch(conv_dim), scratch(v_dim),
                                             scratch(gdn_cfg.num_v_heads), scratch(gdn_cfg.num_v_heads),
-                                            scratch(v_dim), scratch(hidden)};
-            VulkanDispatch::append_gdn(batch, layer, sessions_.gdn(index), gdn, *current, *next, hidden, rows);
+                                            scratch(v_dim), scratch(hidden), tiled ? scratch(conv_dim) : Tensor{}};
+            VulkanDispatch::append_gdn(batch, layer, sessions_.gdn(index), gdn, *current, *next, hidden, rows, checkpoint);
             if (layer.moe_index >= 0) append_moe(weights_.moe_layers()[layer.moe_index], *next, *next);
             else VulkanDispatch::append_finish_ffn(batch, *next, dense_ffn(layer, gdn.normalized, false), {},
                                                    hidden, rows, gdn_cfg.rms_norm_eps, 1.f);
@@ -451,27 +595,36 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
         arena.reset(layer_mark);
     }
 
-    if ((mtp && compute_logits) || (!mtp && nextn.trunk_hidden.vk_buffer)) {
+    const bool cache_head_input = mtp ? compute_logits : nextn.trunk_hidden.vk_buffer != 0;
+    if (cache_head_input) {
         // NextN is seeded from the head-normalized activation, as in the CUDA graph.
         const auto& norm = mtp ? nextn.head_norm : weights_.final_norm();
         VulkanDispatch::append_norm(batch, *current, norm, *next, rows, hidden, cfg.dense.rms_norm_eps);
-        const auto offset = mtp ? 0 : static_cast<VkDeviceSize>(start_pos) * hidden * sizeof(float);
-        VulkanDispatch::append_copy(batch, *next, mtp ? nextn.draft_hidden : nextn.trunk_hidden,
-                                    {{0, offset, next->nbytes()}});
+        if (batch.decode_args.vk_buffer) {
+            VulkanDispatch::append_store_token_row(batch, *next, nextn.trunk_hidden, hidden);
+        } else {
+            const auto offset = mtp ? 0 : static_cast<VkDeviceSize>(start_pos) * hidden * sizeof(float);
+            VulkanDispatch::append_copy(batch, *next, mtp ? nextn.draft_hidden : nextn.trunk_hidden,
+                                        {{0, offset, next->nbytes()}});
+        }
     }
     Tensor logits;
     Tensor token_ids;
     if (compute_logits) {
-        Tensor last = *current;
+        Tensor last = cache_head_input ? *next : *current;
         if (rows > 1 && !verify) {
-            last = scratch(hidden, 1);
-            const auto row_bytes = static_cast<VkDeviceSize>(hidden) * sizeof(float);
-            VulkanDispatch::append_copy(batch, *current, last, {{(rows - 1) * row_bytes, 0, row_bytes}});
+            const Tensor head_input = last;
+            last = head_input.slice_dim0(rows - 1, 1);
+            if (last.vk_offset % ctx.info().min_storage_offset_align) {
+                last = scratch(hidden, 1);
+                const auto row_bytes = static_cast<VkDeviceSize>(hidden) * sizeof(float);
+                VulkanDispatch::append_copy(batch, head_input, last, {{(rows - 1) * row_bytes, 0, row_bytes}});
+            }
         }
         auto final_normalized = scratch(hidden, head_rows);
         logits = scratch(cfg.vocab_size, head_rows);
         const auto& head = mtp ? nextn.head : weights_.lm_head();
-        const auto& norm = mtp ? nextn.head_norm : weights_.final_norm();
+        const auto norm = cache_head_input ? Tensor{} : weights_.final_norm();
         const int width = VulkanDispatch::head_chunk_width(ctx, head, cfg.vocab_size);
         auto chunk = width == cfg.vocab_size ? Tensor{} : scratch(width, head_rows);
         VulkanDispatch::append_head(batch, norm, head, final_normalized, logits, last, hidden, cfg.vocab_size,
@@ -483,10 +636,23 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
             VulkanDispatch::append_argmax(batch, logits, token_ids, head_rows, cfg.vocab_size);
         }
     }
-    if (!greedy_ids.empty()) {
-        ctx.dispatch_readback(batch.ops, token_ids, greedy_ids);
+    VkContext::ReadbackReplay* replay = nullptr;
+    if (static_decode) {
+        decode_replay_ = VkContext::ReadbackReplay{scratch_used};
+        decode_replay_is_greedy_ = greedy;
+        replay = &decode_replay_;
+    }
+    if (greedy) {
+        if (ctx.op_trace()) {
+            execute_batch(ctx, batch);
+            const auto host_ids = ctx.download(token_ids);
+            std::copy_n(host_ids.data<int32_t>(), greedy_ids.size(), greedy_ids.data());
+        } else {
+            ctx.dispatch_readback(batch.ops, token_ids, greedy_ids, replay);
+        }
         return {};
     }
+    if (compute_logits && !ctx.op_trace()) return ctx.dispatch_readback(batch.ops, logits, replay);
     execute_batch(ctx, batch);
     if (!compute_logits) return {};
     const HostTensor host_logits = ctx.download(logits);
@@ -494,7 +660,8 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
 }
 
 std::vector<float> VulkanExecutor::prefill_vulkan(VkContext& ctx, std::span<const int32_t> tokens, int start_pos,
-                                                 const GenerationOptions& options, int& prefilled, bool compute_logits) {
+                                                 const GenerationOptions& options, int& prefilled, bool compute_logits,
+                                                 std::span<int32_t> greedy_id) {
     const auto& cfg = weights_.config();
     const int hidden = static_cast<int>(weights_.embeddings().shape[1]);
     const auto cancel = [&] { return options.cancel && options.cancel->load(std::memory_order_relaxed); };
@@ -520,9 +687,6 @@ std::vector<float> VulkanExecutor::prefill_vulkan(VkContext& ctx, std::span<cons
     for (const auto& span : options.inputs_embeds)
         if (span.bidirectional) min_bidir = std::max(min_bidir, static_cast<int>(span.host_rows.desc.shape[0]));
     int capacity = std::min(std::max(ctx.prefill_batch(), min_bidir), static_cast<int>(tokens.size()));
-    const auto& ple = weights_.gemma_inputs().token_embeddings;
-    if (ple.vk_buffer)
-        capacity = std::min(capacity, static_cast<int>(65535LL * 64 / ple.shape[1]));
     capacity = std::max(1, capacity);
     while (capacity > 1 && !ctx.try_reserve_scratch_memory(scratch_bytes(ctx, capacity, !ranges.empty()))) capacity /= 2;
     for (const auto& span : options.inputs_embeds)
@@ -537,8 +701,10 @@ std::vector<float> VulkanExecutor::prefill_vulkan(VkContext& ctx, std::span<cons
             const int end = span.start + static_cast<int>(span.host_rows.desc.shape[0]);
             if (end > prefilled + rows && span.start != prefilled) rows = span.start - prefilled;
         }
-        logits = forward_batch_vulkan(ctx, tokens.subspan(prefilled, rows), start_pos + prefilled,
-                                     compute_logits && prefilled + rows == tokens.size(), options.inputs_embeds, prefilled);
+        const bool predict = compute_logits && prefilled + rows == tokens.size();
+        logits = forward_impl(ctx, tokens.subspan(prefilled, rows), start_pos + prefilled, predict,
+                              options.inputs_embeds, prefilled, ForwardMode::Trunk,
+                              predict ? greedy_id : std::span<int32_t>{});
         prefilled += rows;
     }
     return logits;
@@ -591,7 +757,8 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     spec_stats.speculative_active = speculative;
     options.sampling.validate();
     const auto* json = options.json_constraint;
-    const bool greedy_mtp = native_mtp && !stochastic && options.spec_p_min <= 0.f && !json;
+    const bool greedy = !stochastic && !json;
+    const bool greedy_mtp = native_mtp && greedy && options.spec_p_min <= 0.f;
     if (json && json->vocab_size() != static_cast<size_t>(cfg.vocab_size))
         throw std::invalid_argument("JSON grammar vocabulary does not match Vulkan model");
     if (json && max_new_tokens == 0) throw std::invalid_argument("JSON generation needs room for output tokens");
@@ -608,7 +775,9 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     using Clock = std::chrono::steady_clock;
     const auto tp0 = Clock::now();
     int prefilled = 0;
-    auto logits = prefill_vulkan(ctx, tokens, start_pos, options, prefilled, max_new_tokens > 0);
+    int32_t selected_id = -1;
+    const auto greedy_id = greedy ? std::span(&selected_id, 1) : std::span<int32_t>{};
+    auto logits = prefill_vulkan(ctx, tokens, start_pos, options, prefilled, max_new_tokens > 0, greedy_id);
     const auto tp1 = Clock::now();
     const double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
@@ -637,13 +806,16 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         const auto p = Sampler::distribution(row.data(), cfg.vocab_size, tokens, options.sampling);
         return vulkan_detail::verify_sample(p, *q, proposal, rng);
     };
-    const auto decode = [&](int32_t id, bool predict) {
+    const auto decode = [&](int32_t token, bool predict = true) {
         const MoeDecodeScope scope(&ctx);
         ++decode_steps;
-        return forward_batch_vulkan(ctx, {&id, 1}, pos++, predict);
+        logits = forward_impl(ctx, {&token, 1}, pos++, predict, {}, 0, ForwardMode::Trunk,
+                              predict ? greedy_id : std::span<int32_t>{});
+        if (!predict) return int32_t{-1};
+        return greedy ? selectable_id(selected_id) : choose(logits, nullptr, -1);
     };
 
-    bool running = max_new_tokens && !cancelled && emit(choose(logits, nullptr, -1));
+    bool running = max_new_tokens && !cancelled && emit(greedy ? selectable_id(selected_id) : choose(logits, nullptr, -1));
     int draft_pos = 0, mtp_pos = 0;
     if (speculative && running && draft && prompt_len < draft_context) {
         int prefilled_draft = 0;
@@ -661,8 +833,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     };
     while (running && !cancel()) {
         if (!speculative) {
-            logits = decode(tokens.back(), true);
-            running = emit(choose(logits, nullptr, -1));
+            running = emit(decode(tokens.back()));
             continue;
         }
         const int start = pos;
@@ -694,9 +865,15 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         } else if (limit > 0 && native_mtp) {
             const auto catchup_begin = Clock::now();
             const int previous_mtp_pos = mtp_pos;
+            const int crossover = std::max(32, ctx.device_profile().mmq_crossover_m);
+            int catchup_rows = std::min(start - mtp_pos, ctx.prefill_batch());
+            while (catchup_rows >= crossover && !ctx.try_reserve_scratch_memory(scratch_bytes(ctx, catchup_rows, false, false, true)))
+                catchup_rows /= 2;
             while (mtp_pos < start && !cancel()) {
-                forward_mtp_step_vulkan(ctx, tokens[mtp_pos], mtp_pos, false, false);
-                ++mtp_pos;
+                const int batch_rows = std::min(catchup_rows, start - mtp_pos);
+                const int count = batch_rows >= crossover ? batch_rows : 1;
+                forward_impl(ctx, std::span(tokens).subspan(mtp_pos, count), mtp_pos, false, {}, 0, ForwardMode::Draft);
+                mtp_pos += count;
             }
             if (auto_depth) controller.observe_catchup(mtp_pos - previous_mtp_pos, elapsed_ms(catchup_begin));
             const auto end_gdn = sessions_.gdn_count();
@@ -741,26 +918,24 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         const int proposed = static_cast<int>(input.size()) - 1;
         const auto begin = Clock::now();
         if (!proposed) {
-            int32_t id;
-            if (greedy_mtp) {
-                const MoeDecodeScope scope(&ctx);
-                ++decode_steps;
-                forward_impl(ctx, std::span(input), pos++, true, {}, 0, ForwardMode::Trunk, std::span(&id, 1));
-                id = selectable_id(id);
-            } else {
-                logits = decode(input.front(), true);
-                id = choose(logits, nullptr, -1);
-            }
+            const auto next = decode(input.front());
             if (auto_depth) controller.observe_verify(1, elapsed_ms(begin));
-            running = emit(id);
+            running = emit(next);
             continue;
         }
 
         spec_stats.spec_proposed += proposed;
+        const auto checkpoint_bytes = native_mtp ? sessions_.gdn_checkpoint_bytes(ctx, trunk_gdn, proposed) : 0;
+        auto& arena = ctx.scratch_arena();
+        const bool checkpoint = checkpoint_bytes &&
+            ctx.try_reserve_scratch_memory(checkpoint_bytes + scratch_bytes(ctx, proposed + 1, false, true));
+        auto checkpoint_scope = arena.scoped_rewind();
+        const auto checkpoints = checkpoint ? sessions_.allocate_gdn_checkpoints(ctx, trunk_gdn, proposed) :
+                                              std::vector<VulkanGdnCheckpoint>{};
         sessions_.snapshot_gdn_state(ctx, 0, trunk_gdn);
         std::array<int32_t, MtpDepthController::max_depth + 1> verified_ids;
         logits = forward_verify_vulkan(ctx, input, start,
-            greedy_mtp ? std::span(verified_ids).first(proposed + 1) : std::span<int32_t>{});
+            greedy ? std::span(verified_ids).first(proposed + 1) : std::span<int32_t>{}, checkpoints);
         if (auto_depth) controller.observe_verify(proposed + 1, elapsed_ms(begin));
         pos += proposed + 1;
         for (int i = 0; i <= proposed; ++i) {
@@ -768,7 +943,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
             const auto proposal = bonus ? -1 : input[i + 1];
             const Sampler::Distribution point_mass{{1.0, proposal}};
             const auto* q = !bonus && stochastic ? (draft ? &draft_probs[i] : &point_mass) : nullptr;
-            const auto id = greedy_mtp ? selectable_id(verified_ids[i]) :
+            const auto id = greedy ? selectable_id(verified_ids[i]) :
                 choose(std::span(logits).subspan(static_cast<size_t>(i) * cfg.vocab_size, cfg.vocab_size), q, proposal);
             const bool accepted = !bonus && id == proposal;
             const auto before = gen_count;
@@ -786,7 +961,9 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         const int kept = std::max(start, start_pos + static_cast<int>(tokens.size()) - 1);
         if (kept < pos) {
             const auto rewind = Clock::now();
-            if (trunk_gdn) {
+            if (kept > start && !checkpoints.empty()) {
+                sessions_.restore_gdn_checkpoint(ctx, checkpoints, kept - start);
+            } else if (trunk_gdn) {
                 sessions_.restore_gdn_state(ctx, 0, trunk_gdn);
                 if (kept > start)
                     forward_impl(ctx, std::span(input).first(kept - start), start, false, {}, 0, ForwardMode::Verify);

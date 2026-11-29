@@ -1,0 +1,12 @@
+#version 450
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Input { uint x[]; };
+layout(std430, binding = 1) readonly buffer DecodeArgs { ivec2 token_and_pos; } step;
+layout(std430, binding = 2) writeonly buffer State { uint state[]; };
+layout(push_constant) uniform Shape { uint width; } pc;
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    if (col < pc.width) state[uint(step.token_and_pos.y) * pc.width + col] = x[col];
+}

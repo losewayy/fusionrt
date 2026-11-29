@@ -83,6 +83,12 @@ std::vector<float> FusionModel::forward_token_vulkan(VkContext& ctx, int32_t tok
     return vulkan_->executor.forward_token_vulkan(ctx, token_id, pos);
 }
 
+std::vector<float> FusionModel::forward_prefill_vulkan(VkContext& ctx, std::span<const int32_t> tokens, int start_pos) {
+    if (!vulkan_) throw std::logic_error("Vulkan model is not loaded");
+    if (&vulkan_->context != &ctx) throw std::invalid_argument("Vulkan model was loaded on a different context");
+    return vulkan_->executor.forward_prefill_vulkan(ctx, tokens, start_pos);
+}
+
 std::vector<float> FusionModel::forward_verify_vulkan(VkContext& ctx, std::span<const int32_t> tokens, int pos) {
     if (!vulkan_) throw std::logic_error("Vulkan model is not loaded");
     if (&vulkan_->context != &ctx) throw std::invalid_argument("Vulkan model was loaded on a different context");

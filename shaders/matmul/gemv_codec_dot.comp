@@ -1,0 +1,88 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Input { int activation[]; };
+layout(std430, binding = 1) readonly buffer Weights { uint w[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Shape { int M, N, K, dtype; } pc;
+layout(constant_id = 0) const uint CONFIG = 29u * 16u + 1u;
+const uint TOKENS = CONFIG & 15u;
+const int FORMAT = int(CONFIG >> 4u);
+// Reuse packed activations across output rows while keeping M*rows accumulators small.
+const uint OUTPUT_ROWS = TOKENS == 1u ? 4u : TOKENS <= 4u ? 2u : 1u;
+
+#define FUSIONRT_CODEC_PACKED_DOT
+#include "../epilogue/codec_common.glsl"
+
+#ifdef FUSIONRT_PTQ_PLANES
+int expand_digits(uint packed, uint digit) {
+    const uint bits = (packed >> (digit * 8u)) & 255u;
+    const uint pairs = (bits | (bits << 12u)) & 0x000f000fu;
+    const uint codes = (pairs | (pairs << 6u)) & 0x03030303u;
+    return int((codes + 0x7f7f7f7fu) ^ 0x80808080u);
+}
+#endif
+
+void main() {
+    uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint row = (group * gl_NumSubgroups + gl_SubgroupID) * OUTPUT_ROWS;
+    if (row >= uint(pc.N)) return;
+    uvec2 block_layout = weight_block_layout(FORMAT);
+    uint lane = gl_SubgroupInvocationID;
+    uint word = lane % 4u;
+    uint block_count = uint(pc.K) / block_layout.x;
+    uint stride = uint(pc.K) / 32u;
+    float sums[TOKENS][OUTPUT_ROWS];
+    [[unroll]] for (uint m = 0u; m < TOKENS; ++m)
+        [[unroll]] for (uint r = 0u; r < OUTPUT_ROWS; ++r) sums[m][r] = 0.0;
+    for (uint block = lane / 4u; block < block_count; block += 8u) {
+        uvec3 codes[OUTPUT_ROWS];
+        float scales[OUTPUT_ROWS];
+        [[unroll]] for (uint r = 0u; r < OUTPUT_ROWS; ++r) {
+#ifdef FUSIONRT_PTQ_PLANES
+            const uint index = min(row + r, uint(pc.N) - 1u) * block_count + block;
+            const uint base = (index / 8u) * 68u;
+            const uint slot = (index % 8u) * 4u + word;
+            codes[r] = uvec3(w[base + slot], w[base + 32u + slot], 0u);
+            scales[r] = unpackHalf2x16(w[base + 64u + (index % 8u) / 2u])[index % 2u];
+#else
+            const uint base = (min(row + r, uint(pc.N) - 1u) * block_count + block) * block_layout.y;
+            codes[r] = load_ptq_dot_words(base, word);
+            scales[r] = unpackHalf2x16(codes[r].z).y;
+#endif
+        }
+        [[unroll]] for (uint sub = 0u; sub < 4u; ++sub) {
+            ivec2 decoded[OUTPUT_ROWS];
+            [[unroll]] for (uint r = 0u; r < OUTPUT_ROWS; ++r) {
+#ifdef FUSIONRT_PTQ_PLANES
+                decoded[r] = ivec2(expand_digits(codes[r].x, sub), expand_digits(codes[r].y, sub));
+#else
+                const uint offset = sub * 32u + word * 4u;
+                decoded[r] = ivec2(ptq_dot_word(codes[r], offset), ptq_dot_word(codes[r], offset + 16u));
+#endif
+            }
+            [[unroll]] for (uint m = 0u; m < TOKENS; ++m) {
+                uint x = (m * stride + 4u * block + sub) * 17u;
+                const ivec4 packed = ivec4(activation[x + word], activation[x + word + 4u],
+                                          activation[x + word + 8u], activation[x + word + 12u]);
+                const float scale = intBitsToFloat(activation[x + 16u]);
+                [[unroll]] for (uint r = 0u; r < OUTPUT_ROWS; ++r) {
+                    const ivec2 q = decoded[r];
+                    const int high = dotPacked4x8EXT(packed.x, q.x) + dotPacked4x8EXT(packed.y, q.y);
+                    const int low = dotPacked4x8EXT(packed.z, q.x) + dotPacked4x8EXT(packed.w, q.y);
+                    sums[m][r] = fma(float(high * 128 + low), scales[r] * scale, sums[m][r]);
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint m = 0u; m < TOKENS; ++m) {
+        [[unroll]] for (uint r = 0u; r < OUTPUT_ROWS; ++r) {
+            const float result = subgroupAdd(sums[m][r]);
+            if (subgroupElect() && row + r < uint(pc.N)) y[m * uint(pc.N) + row + r] = result;
+        }
+    }
+}

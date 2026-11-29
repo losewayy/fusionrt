@@ -1,5 +1,6 @@
 #include "vulkan_weights.h"
 #include "vulkan_spec_moe.h"
+#include "fusionrt/vulkan_kernels.h"
 
 #include <algorithm>
 #include <cmath>
@@ -12,9 +13,46 @@ using namespace model_io;
 
 namespace {
 
-bool shader_embedding(DType dtype) {
-    return dtype == DType::F32 || dtype == DType::F16 || dtype == DType::BF16 ||
-           dtype == DType::Q4_0 || dtype == DType::Q8_0;
+VkDeviceSize ptq_plane_bytes(const VkContext& ctx, const Tensor& source) {
+    if (source.dtype != DType::PTQ1_0 || source.ndim != 2 || source.shape[1] % 1024 != 0) return 0;
+    const auto bytes = source.nbytes();
+    const auto limit = ctx.info().max_storage_buffer_range;
+    if (bytes < 8u * 1024u * 1024u || bytes > limit) return 0;
+    const auto packed = bytes / 28u * 34u;
+    return packed <= limit ? packed : 0;
+}
+
+Tensor upload_ptq_planes(VkContext& ctx, const HostTensor& source, VkDeviceSize bytes) {
+    if (!ctx.try_reserve_scratch_memory(source.desc.nbytes() + ctx.info().min_storage_offset_align)) return {};
+    auto restore = ctx.scratch_arena().scoped_rewind();
+    const auto raw = ctx.upload(source, false);
+    auto encoded = ctx.weight_arena().alloc_tensor({static_cast<int64_t>(bytes / sizeof(uint32_t))}, DType::I32);
+    const auto blocks = static_cast<uint32_t>(source.desc.nbytes() / 28u);
+    const auto groups = (blocks + 31u) / 32u;
+    const auto x = std::min(groups, ctx.info().max_compute_groups_x);
+    const VkBatchDispatch pack{"matmul/repack_ptq_planes.spv", x, (groups + x - 1) / x, 1,
+                               {raw, encoded}, &blocks, sizeof(blocks)};
+    ctx.dispatch_single(pack, false);
+    return encoded;
+}
+
+bool shader_embedding(const Tensor& tensor, const VkContext& ctx) {
+    const auto dtype = tensor.dtype;
+    const auto range = ctx.info().max_storage_buffer_range & ~uint32_t{3};
+    return tensor.nbytes() <= range && (dtype == DType::F32 || dtype == DType::F16 ||
+           dtype == DType::BF16 || dtype_is_quantized(dtype));
+}
+
+bool fits_bf16_exactly(const HostTensor& tensor) {
+    if (tensor.desc.dtype != DType::F32 || tensor.desc.ndim != 2 || tensor.desc.hadamard_block) return false;
+    const auto bytes = tensor.payload();
+    if (bytes.empty()) return false;
+    for (size_t offset = 0; offset < bytes.size(); offset += sizeof(uint32_t)) {
+        uint32_t bits;
+        std::memcpy(&bits, bytes.data() + offset, sizeof(bits));
+        if ((bits & 0xffffu) || (bits & 0x7fffffffu) >= 0x7f800000u) return false;
+    }
+    return true;
 }
 
 bool pack_vk_qkv(const LoadedLayerRaw& l) {
@@ -48,15 +86,16 @@ DType mla_matrix_dtype(const HostTensor& source) {
 }
 
 std::pair<VkDeviceSize, VkDeviceSize> vulkan_model_bytes(const VkContext& ctx, const LoadedModelRaw& raw,
-                                                       DType kv_type, std::span<const int> resident) {
+                                                       DType kv_type, std::span<const int> resident, bool repack_ptq) {
     const auto align = ctx.info().min_storage_offset_align;
     VkDeviceSize bytes = 0, state = 0;
     auto add = [&](VkDeviceSize n) {
         if (n) bytes = aligned(bytes, align) + std::max<VkDeviceSize>(16, aligned(n, 4));
     };
     std::unordered_set<const void*> signs;
-    const auto matrix = [&](const HostTensor& t) {
-        add(t.desc.nbytes());
+    const auto matrix = [&](const HostTensor& t, bool linear = false) {
+        const auto packed = repack_ptq && linear ? ptq_plane_bytes(ctx, t.desc) : 0;
+        add(packed ? packed : t.desc.nbytes());
         if (t.hadamard_signs && signs.insert(t.hadamard_signs.get()).second) add(t.hadamard_signs->size());
     };
     const auto f32 = [&](const HostTensor& t) { add(static_cast<VkDeviceSize>(t.desc.numel()) * sizeof(float)); };
@@ -86,8 +125,9 @@ std::pair<VkDeviceSize, VkDeviceSize> vulkan_model_bytes(const VkContext& ctx, c
         const auto& l = raw.layers[i];
         f32(l.attn_norm);
         f32(l.mlp_norm);
-        for (const auto* t : {&l.o_proj, &l.gate_up, &l.gate, &l.up, &l.down, &l.ple_gate, &l.ple_projection})
-            matrix(*t);
+        for (const auto* t : {&l.o_proj, &l.gate_up, &l.gate, &l.up, &l.down}) matrix(*t, true);
+        matrix(l.ple_gate);
+        matrix(l.ple_projection);
         for (const auto* t : {&l.attn_post_norm, &l.ffn_post_norm, &l.ple_post_norm, &l.dense_post_norm, &l.routed_post_norm})
             f32(*t);
         if (!l.router_w.bytes().empty()) {
@@ -105,14 +145,17 @@ std::pair<VkDeviceSize, VkDeviceSize> vulkan_model_bytes(const VkContext& ctx, c
         if (l.kind == 0) {
             const auto d = dense_config(raw.cfg, l);
             if (pack_vk_qkv(l)) {
-                if (!l.qkv_proj.bytes().empty()) matrix(l.qkv_proj);
+                if (!l.qkv_proj.bytes().empty()) matrix(l.qkv_proj, true);
                 else {
-                    add(l.q_proj.desc.nbytes() + l.k_proj.desc.nbytes() + l.v_proj.desc.nbytes());
+                    auto shape = l.q_proj.desc;
+                    shape.shape[0] += l.k_proj.desc.shape[0] + l.v_proj.desc.shape[0];
+                    const auto packed = repack_ptq ? ptq_plane_bytes(ctx, shape) : 0;
+                    add(packed ? packed : l.q_proj.desc.nbytes() + l.k_proj.desc.nbytes() + l.v_proj.desc.nbytes());
                     if (l.q_proj.hadamard_signs && signs.insert(l.q_proj.hadamard_signs.get()).second)
                         add(l.q_proj.hadamard_signs->size());
                 }
             } else {
-                for (const auto* t : {&l.q_proj, &l.k_proj, &l.v_proj}) matrix(*t);
+                for (const auto* t : {&l.q_proj, &l.k_proj, &l.v_proj}) matrix(*t, d.mla.latent_rank == 0);
             }
             for (const auto* t : {&l.q_norm, &l.k_norm, &l.q_bias, &l.k_bias, &l.v_bias}) f32(*t);
             if (d.mla.latent_rank > 0) {
@@ -137,7 +180,7 @@ std::pair<VkDeviceSize, VkDeviceSize> vulkan_model_bytes(const VkContext& ctx, c
             }
         } else if (l.kind == 1) {
             const auto& g = raw.cfg.gdn;
-            for (const auto* t : {&l.qkv_proj, &l.z_proj, &l.a_proj, &l.b_proj}) matrix(*t);
+            for (const auto* t : {&l.qkv_proj, &l.z_proj, &l.a_proj, &l.b_proj}) matrix(*t, true);
             for (const auto* t : {&l.conv_w, &l.conv_bias, &l.A_log, &l.dt_bias, &l.gdn_norm_w}) f32(*t);
             for (int copy = 0; copy < 2; ++copy) {
                 state_tensor(static_cast<VkDeviceSize>(l.conv_w.desc.shape[0]) * std::max(1, g.conv_kernel_size - 1) * sizeof(float));
@@ -295,14 +338,16 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
     const auto heat = moe_layer_heat(costs, std::filesystem::path(std::u8string(route_profile.begin(), route_profile.end())),
                                      cfg.moe.dynamic_cache);
     std::vector<int> resident(costs.size());
-    if (std::any_of(costs.begin(), costs.end(), [](const auto& cost) { return cost.experts > 0; })) {
+    const bool has_experts = std::any_of(costs.begin(), costs.end(), [](const auto& cost) { return cost.experts > 0; });
+    if (has_experts) {
         const auto scratch = vulkan_detail::moe_scratch_reserve(ctx, raw, costs);
         if (!ctx.try_reserve_scratch_memory(scratch))
             throw std::runtime_error("Vulkan MoE scratch cannot fit the device budget");
     }
-    const auto reserve = [&](DType type) {
+    bool repack_ptq = !has_experts && ctx.supports_packed_dot() && ctx.info().has_tensor_matmul;
+    const auto reserve = [&](DType type, bool use_planes) {
         std::fill(resident.begin(), resident.end(), 0);
-        const auto [fixed, state] = vulkan_model_bytes(ctx, raw, type, resident);
+        const auto [fixed, state] = vulkan_model_bytes(ctx, raw, type, resident, use_planes);
         const auto available = vulkan_detail::model_budget(ctx);
         size_t budget = available - std::min(available, fixed + state);
         for (;;) {
@@ -312,7 +357,7 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
             } else {
                 for (size_t i = 0; i < costs.size(); ++i) resident[i] = std::min(costs[i].experts, gpu_experts_);
             }
-            const auto [weights, context] = vulkan_model_bytes(ctx, raw, type, resident);
+            const auto [weights, context] = vulkan_model_bytes(ctx, raw, type, resident, use_planes);
             try {
                 ctx.reserve_model_memory(weights, context);
                 return;
@@ -323,26 +368,53 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
             }
         }
     };
+    const auto reserve_layout = [&](DType type) {
+        if (repack_ptq) {
+            try {
+                reserve(type, true);
+                return;
+            } catch (const std::runtime_error&) {
+                repack_ptq = false;
+            }
+        }
+        reserve(type, false);
+    };
     try {
-        reserve(kv_type);
+        reserve_layout(kv_type);
     } catch (const std::runtime_error&) {
         if (!can_fallback || ctx.kv_dtype() || kv_type != DType::F16) throw;
         kv_type = DType::Q8_0;
-        reserve(kv_type);
+        reserve_layout(kv_type);
     }
 
     auto& arena = ctx.weight_arena();
     auto restore = arena.scoped_rewind();
     std::unordered_map<const void*, Tensor> sign_buffers;
     hadamard_signs_.clear();
+    ptq_planes_.clear();
     hadamard_width_ = 0;
-    const auto upload_vk_weight = [&](const HostTensor& ht) {
+    dot_input_width_ = 0;
+    prefill_input_width_ = 0;
+    const auto upload_vk_weight = [&](const HostTensor& ht, bool linear = false) {
         if (ht.bytes().empty()) return Tensor{};
-        auto t = ctx.upload(ht, true);
+        const auto bytes = repack_ptq && linear ? ptq_plane_bytes(ctx, ht.desc) : 0;
+        const auto encoded = bytes ? upload_ptq_planes(ctx, ht, bytes) : Tensor{};
+        auto t = encoded.vk_buffer ? ht.desc : ctx.upload(ht, true);
+        if (encoded.vk_buffer) {
+            t.backend = Backend::Vulkan;
+            t.data = nullptr;
+            t.vk_buffer = encoded.vk_buffer;
+            t.vk_offset = encoded.vk_offset;
+            ptq_planes_.emplace(t.vk_offset, encoded);
+        }
         t.hadamard_block = ht.desc.hadamard_block;
         t.hadamard_head_dim = ht.desc.hadamard_head_dim;
         t.hadamard_key_heads = ht.desc.hadamard_key_heads;
         if (t.hadamard_block) hadamard_width_ = std::max(hadamard_width_, static_cast<int>(t.shape[t.ndim - 1]));
+        if (t.dtype == DType::PTQ1_0 && t.ndim == 2)
+            dot_input_width_ = std::max(dot_input_width_, static_cast<int>(t.shape[1]));
+        if (t.ndim == 2 && vk_ops::tensor_panel_format(t.dtype))
+            prefill_input_width_ = std::max(prefill_input_width_, static_cast<int>(t.shape[1]));
         if (ht.hadamard_signs) {
             const auto& signs = *ht.hadamard_signs;
             auto [it, inserted] = sign_buffers.try_emplace(&signs);
@@ -358,9 +430,17 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
     const auto upload_f32 = [&](const HostTensor& ht) {
         return ht.bytes().empty() ? Tensor{} : ctx.upload(to_f32_host(ht), true);
     };
+    const auto upload_exact_linear = [&](const HostTensor& ht) {
+        if (ctx.info().has_bf16_tensor_matmul && fits_bf16_exactly(ht)) {
+            auto packed = quantize_host_matrix(ht, DType::BF16);
+            packed.desc.name = ht.desc.name;
+            return upload_vk_weight(packed);
+        }
+        return upload_vk_weight(ht);
+    };
     dummy_ = ctx.upload(make_zeros_f32({4}), true);
     tok_embeddings_ = upload_vk_weight(raw.tok_embeddings);
-    host_embeddings_ = shader_embedding(raw.tok_embeddings.desc.dtype) ? HostTensor{} : raw.tok_embeddings;
+    host_embeddings_ = shader_embedding(tok_embeddings_, ctx) ? HostTensor{} : raw.tok_embeddings;
     final_norm_ = upload_f32(raw.final_norm_w);
     lm_head_ = raw.lm_head_w.bytes().empty() ? tok_embeddings_ : upload_vk_weight(raw.lm_head_w);
     mtp_ = {};
@@ -368,7 +448,7 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
         mtp_.projection = upload_vk_weight(raw.mtp_projection);
         mtp_.embedding = raw.mtp_embedding.bytes().empty() ? tok_embeddings_ : upload_vk_weight(raw.mtp_embedding);
         mtp_.host_embedding = raw.mtp_embedding.bytes().empty() ? host_embeddings_ :
-            shader_embedding(raw.mtp_embedding.desc.dtype) ? HostTensor{} : raw.mtp_embedding;
+            shader_embedding(mtp_.embedding, ctx) ? HostTensor{} : raw.mtp_embedding;
         mtp_.embedding_norm = upload_f32(raw.mtp_enorm);
         mtp_.hidden_norm = upload_f32(raw.mtp_hnorm);
         mtp_.head = raw.mtp_head.bytes().empty() ? lm_head_ : upload_vk_weight(raw.mtp_head);
@@ -382,7 +462,7 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
     const auto rope_factors = upload_f32(raw.rope_factors);
     gemma_inputs_ = {upload_vk_weight(raw.gemma_inputs.token_embeddings),
                      upload_vk_weight(raw.gemma_inputs.projection), upload_f32(raw.gemma_inputs.norm)};
-    host_ple_ = shader_embedding(raw.gemma_inputs.token_embeddings.desc.dtype) ? HostTensor{} : raw.gemma_inputs.token_embeddings;
+    host_ple_ = shader_embedding(gemma_inputs_.token_embeddings, ctx) ? HostTensor{} : raw.gemma_inputs.token_embeddings;
 
     layer_kinds_.clear();
     layer_indices_.clear();
@@ -440,12 +520,12 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
     const auto upload_ffn = [&](auto& layer, const LoadedLayerRaw& lr) {
         layer.mlp_norm_w = upload_f32(lr.mlp_norm);
         if (lr.gate_up.bytes().empty()) {
-            layer.gate_proj = upload_vk_weight(lr.gate);
-            layer.up_proj = upload_vk_weight(lr.up);
+            layer.gate_proj = upload_vk_weight(lr.gate, true);
+            layer.up_proj = upload_vk_weight(lr.up, true);
         } else {
-            layer.gate_up_proj = upload_vk_weight(lr.gate_up);
+            layer.gate_up_proj = upload_vk_weight(lr.gate_up, true);
         }
-        layer.down_proj = upload_vk_weight(lr.down);
+        layer.down_proj = upload_vk_weight(lr.down, true);
     };
 
     for (const auto& lr : raw.layers) {
@@ -458,8 +538,8 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
             L.attn_norm_w = upload_f32(lr.attn_norm);
             L.attn_post_norm = upload_f32(lr.attn_post_norm);
             L.ffn_post_norm = upload_f32(lr.ffn_post_norm);
-            L.ple_gate = upload_vk_weight(lr.ple_gate);
-            L.ple_projection = upload_vk_weight(lr.ple_projection);
+            L.ple_gate = upload_exact_linear(lr.ple_gate);
+            L.ple_projection = upload_exact_linear(lr.ple_projection);
             L.ple_post_norm = upload_f32(lr.ple_post_norm);
             L.dense_post_norm = upload_f32(lr.dense_post_norm);
             L.routed_post_norm = upload_f32(lr.routed_post_norm);
@@ -479,18 +559,18 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
                 upload_mla_b(ctx, lr, L);
             } else if (pack_vk_qkv(lr)) {
                 L.qkv_proj_fused = upload_vk_weight(lr.qkv_proj.bytes().empty()
-                    ? concat_rows_same_dtype({lr.q_proj, lr.k_proj, lr.v_proj}) : lr.qkv_proj);
+                    ? concat_rows_same_dtype({lr.q_proj, lr.k_proj, lr.v_proj}) : lr.qkv_proj, true);
             } else {
-                L.q_proj = upload_vk_weight(lr.q_proj);
-                L.k_proj = upload_vk_weight(lr.k_proj);
-                L.v_proj = upload_vk_weight(lr.v_proj);
+                L.q_proj = upload_vk_weight(lr.q_proj, true);
+                L.k_proj = upload_vk_weight(lr.k_proj, true);
+                L.v_proj = upload_vk_weight(lr.v_proj, true);
             }
             L.q_bias = upload_f32(lr.q_bias);
             L.k_bias = upload_f32(lr.k_bias);
             L.v_bias = upload_f32(lr.v_bias);
             L.q_norm_w = upload_f32(lr.q_norm);
             L.k_norm_w = upload_f32(lr.k_norm);
-            L.o_proj = upload_vk_weight(lr.o_proj);
+            L.o_proj = upload_vk_weight(lr.o_proj, true);
             if (!lr.router_w.bytes().empty()) L.moe_index = upload_moe(lr);
             if (L.moe_index < 0 || L.dense_post_norm.vk_buffer) upload_ffn(L, lr);
             if (L.kv_source < 0) hooks.allocate_dense(L.cfg, kv_type);
@@ -501,16 +581,16 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
             VulkanGdnWeights L;
             L.cfg = cfg.gdn;
             L.attn_norm_w = ctx.upload(to_f32_host(lr.attn_norm), true);
-            L.qkv_proj = upload_vk_weight(lr.qkv_proj);
-            L.z_proj = upload_vk_weight(lr.z_proj);
-            L.a_proj = upload_vk_weight(lr.a_proj);
-            L.b_proj = upload_vk_weight(lr.b_proj);
+            L.qkv_proj = upload_vk_weight(lr.qkv_proj, true);
+            L.z_proj = upload_vk_weight(lr.z_proj, true);
+            L.a_proj = upload_vk_weight(lr.a_proj, true);
+            L.b_proj = upload_vk_weight(lr.b_proj, true);
             L.conv_w = ctx.upload(to_f32_host(lr.conv_w), true);
             L.conv_bias = upload_f32(lr.conv_bias);
             L.A_log = ctx.upload(to_f32_host(lr.A_log), true);
             L.dt_bias = ctx.upload(to_f32_host(lr.dt_bias), true);
             L.norm_w = ctx.upload(to_f32_host(lr.gdn_norm_w), true);
-            L.o_proj = upload_vk_weight(lr.o_proj);
+            L.o_proj = upload_vk_weight(lr.o_proj, true);
             if (lr.router_w.bytes().empty()) {
                 upload_ffn(L, lr);
             } else {

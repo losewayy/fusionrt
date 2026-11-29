@@ -177,12 +177,19 @@ void test_vk_v3_recurrent_snapshot(VkContext& vk) {
     const auto before_ssm = vk.download(gdn.ssm);
     sessions.snapshot_gdn_state(vk, 0, 1);
     const std::array<int32_t, 4> rejected{1, 2, 3, 4};
-    executor.forward_verify_vulkan(vk, rejected, 1);
+    auto scope = vk.scratch_arena().scoped_rewind();
+    const auto checkpoints = sessions.allocate_gdn_checkpoints(vk, 1, 3);
+    executor.forward_verify_vulkan(vk, rejected, 1, {}, checkpoints);
     if (vk.download(gdn.ssm).storage == before_ssm.storage)
         throw std::runtime_error("Vulkan rollback test did not change recurrent state");
+    sessions.restore_gdn_checkpoint(vk, checkpoints, 2);
+    const auto partial_conv = vk.download(gdn.conv), partial_ssm = vk.download(gdn.ssm);
     sessions.restore_gdn_state(vk, 0, 1);
     if (vk.download(gdn.conv).storage != before_conv.storage || vk.download(gdn.ssm).storage != before_ssm.storage)
         throw std::runtime_error("Vulkan recurrent snapshot did not restore the exact state");
+    executor.forward_verify_vulkan(vk, std::span(rejected).first(2), 1);
+    if (vk.download(gdn.conv).storage != partial_conv.storage || vk.download(gdn.ssm).storage != partial_ssm.storage)
+        throw std::runtime_error("Vulkan recurrent checkpoint did not match the verified prefix state");
 }
 
 void test_vk_v3_speculative_json(VkContext& vk) {

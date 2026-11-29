@@ -105,7 +105,7 @@ model_io::LoadedModelRaw v2_raw(int hidden, int vocab, int layers, std::mt19937_
     return raw;
 }
 
-void test_vk_v2_gdn(VkContext& vk) {
+void test_vk_v2_gdn(VkContext& vk, int head_dim) {
     HybridModelConfig cfg;
     cfg.arch = "hybrid";
     cfg.vocab_size = 33;
@@ -114,7 +114,7 @@ void test_vk_v2_gdn(VkContext& vk) {
     cfg.dense.hidden_size = cfg.gdn.hidden_size = 32;
     cfg.gdn.num_k_heads = 2;
     cfg.gdn.num_v_heads = 4;
-    cfg.gdn.head_k_dim = cfg.gdn.head_v_dim = 8;
+    cfg.gdn.head_k_dim = cfg.gdn.head_v_dim = head_dim;
     cfg.gdn.intermediate_size = 64;
     cfg.gdn.tiled_value_heads = true;
     VulkanSessionManager sessions;
@@ -142,6 +142,41 @@ void test_vk_v2_gdn(VkContext& vk) {
     require_vk_close(DType::F32, "GDN recurrent state",
                      {state.data<float>(), static_cast<size_t>(state.desc.numel())},
                      {seq_state.data<float>(), static_cast<size_t>(seq_state.desc.numel())}, 2e-5);
+}
+
+void test_vk_v2_gdn_tiled_conv(VkContext& vk) {
+    constexpr int rows = 37, channels = 12, taps = 4;
+    auto rewind = vk.scratch_arena().scoped_rewind();
+    HostTensor input({rows, channels}, DType::F32), state({channels, taps - 1}, DType::F32);
+    HostTensor filter({channels, taps}, DType::F32), bias({channels}, DType::F32);
+    auto fill = [](HostTensor& tensor) {
+        auto* actual = tensor.data<float>();
+        for (int64_t i = 0; i < tensor.desc.numel(); ++i)
+            actual[i] = static_cast<float>((i * 13) % 29 - 14) / 16.f;
+    };
+    for (auto* tensor : {&input, &state, &filter, &bias}) fill(*tensor);
+    const auto raw = vk.upload(input, false), serial = vk.upload(input, false);
+    const auto conv_w = vk.upload(filter, false), conv_b = vk.upload(bias, false);
+    const auto serial_state = vk.upload(state, false), tiled_state = vk.upload(state, false);
+    const auto tiled = vk.scratch_arena().alloc_tensor({rows, channels}, DType::F32);
+    vk_ops::PushGdnChunk push{0, rows, 1, 1, 4, 4, taps, 1, 1e-6f, .5f};
+    std::vector<Tensor> buffers(15, raw);
+    buffers[0] = buffers[12] = serial;
+    buffers[4] = conv_w;
+    buffers[5] = conv_b;
+    buffers[9] = serial_state;
+    VkBatchDispatch op{"sequence/gdn_chunk_and_step.spv", 1, 1, 1, buffers, &push, sizeof(push)};
+    vk.dispatch_single(op, false);
+    push.flags |= vk_ops::PushGdnChunk::tiled_conv;
+    constexpr int tile = vk_ops::PushGdnChunk::conv_tile_rows;
+    op.gy = (rows + tile - 1) / tile;
+    op.buffers[0] = raw;
+    op.buffers[9] = tiled_state;
+    op.buffers[12] = tiled;
+    vk.dispatch_single(op, false);
+    if (vk.download(tiled).storage != vk.download(serial).storage ||
+        vk.download(tiled_state).storage != vk.download(serial_state).storage)
+        throw std::runtime_error("Vulkan tiled GDN convolution changed outputs or history");
 }
 
 void test_vk_v2_fwht(VkContext& vk) {
@@ -265,7 +300,7 @@ V2Vector v2_moe(const model_io::LoadedModelRaw& raw, const model_io::LoadedLayer
 }
 
 void test_vk_v2_gemma(VkContext& vk) {
-    constexpr int H = 64, I = 32, P = 8, V = 24, L = 3;
+    constexpr int H = 64, I = 32, P = 64, V = 24, L = 3;
     std::mt19937_64 rng(80);
     const auto rand = [&](std::initializer_list<int64_t> dims) { return model_io::make_rand_f32(dims, rng, .12f); };
     auto raw = v2_raw(H, V, L, rng);
@@ -403,6 +438,28 @@ void test_vk_v2_gemma(VkContext& vk) {
     vk.set_prefill_batch(512);
     if (result.back() != Sampler::argmax(expected.data(), V))
         throw std::runtime_error("Gemma 4 image-aware chunked prefill changed the greedy token");
+
+    model.sessions.reset_kv_and_state_vulkan(vk);
+    const auto full = model.executor.forward_verify_vulkan(vk, prompt, 0);
+    model.sessions.reset_kv_and_state_vulkan(vk);
+    OpTrace state_only;
+    auto* previous_trace = vk.op_trace();
+    vk.set_op_trace(&state_only);
+    try {
+        model.executor.forward_batch_vulkan(vk, std::span(prompt).first(3), 0, false);
+    } catch (...) {
+        vk.set_op_trace(previous_trace);
+        throw;
+    }
+    vk.set_op_trace(previous_trace);
+    if (state_only.device_batch_ms > 0) {
+        int64_t calls = 0;
+        for (const auto& op : state_only.ops)
+            if (op.kind.starts_with("flash_attention_prefill")) calls += op.calls;
+        if (calls != 1) throw std::runtime_error("Gemma 4 state-only prefill must stop at its final KV write");
+    }
+    const auto last = model.executor.forward_batch_vulkan(vk, std::span(prompt).last(2), 3);
+    require_vk_close(DType::F32, "Gemma 4 last row of chunked text prefill", last, std::span(full).last(V), 5e-5);
 
     // Offset-form RMSNorm remains available for callers supplying zero-centered weights.
     const auto mark = vk.scratch_arena().mark();
@@ -604,7 +661,9 @@ void test_vulkan_v2() {
         run(vk);
         vk.weight_arena().reset(mark);
     };
-    test(test_vk_v2_gdn);
+    test([](VkContext& dev) { test_vk_v2_gdn(dev, 8); });
+    test([](VkContext& dev) { test_vk_v2_gdn(dev, 128); });
+    test(test_vk_v2_gdn_tiled_conv);
     test(test_vk_v2_fwht);
     test(test_vk_v2_gemma);
     test([](VkContext& ctx) { test_vk_v2_mla(ctx, false); });

@@ -98,7 +98,12 @@ uvec2 weight_block_layout(int dtype) {
         case DTYPE_MXFP4:  return uvec2(32, 17);
         case DTYPE_Q2_0:   return uvec2(64, 18);
         case DTYPE_PQ2_0:  return uvec2(128, 34);
-        case DTYPE_PTQ1_0: return uvec2(128, 28);
+        case DTYPE_PTQ1_0:
+#ifdef FUSIONRT_PTQ_PLANES
+            return uvec2(128, 34);
+#else
+            return uvec2(128, 28);
+#endif
         default:          return uvec2(1, 0); // Includes the K8V4 KV policy.
     }
 }
@@ -258,6 +263,28 @@ int codec_ternary(uint packed, uint digit) {
     return int((wrapped * 3u) >> 8u) - 1;
 }
 
+#ifdef FUSIONRT_CODEC_PACKED_DOT
+uint packed_ternary_word(uint packed, uint digit) {
+    uint power = digit == 4u ? 81u : bitfieldExtract(0x1b090301u, int(digit) * 8, 8);
+    // Split even and odd bytes to keep the base-three multiplication lane-local.
+    uint even = (packed & 0x00ff00ffu) * power & 0x00ff00ffu;
+    uint odd = ((packed >> 8u) & 0x00ff00ffu) * power & 0x00ff00ffu;
+    uint codes = ((3u * even) >> 8u & 0x00030003u) | (3u * odd & 0x03000300u);
+    return (codes + 0x7f7f7f7fu) ^ 0x80808080u;
+}
+
+uvec3 load_ptq_dot_words(uint base, uint word) {
+    return uvec3(read_u32(base + word * 4u), read_u32(base + 16u + (word % 2u) * 4u), read_u32(base + 24u));
+}
+
+int ptq_dot_word(uvec3 words, uint i) {
+    if (i < 80u) return int(packed_ternary_word(words.x, i / 16u));
+    if (i < 120u) return int(packed_ternary_word(words.y, (i - 80u) / 8u));
+    uint digit = (i - 120u) / 2u;
+    return int((packed_ternary_word(words.z, digit) & 65535u) | (packed_ternary_word(words.z, digit + 1u) << 16u));
+}
+#endif
+
 float dequantize_mxfp4(uint exponent, int quant) {
     if (exponent >= 2u) return codec_mul(uintBitsToFloat((exponent - 1u) << 23u), float(quant));
 
@@ -343,10 +370,19 @@ float dequantize_weight_codec(int dtype, uint b, uint i) {
             return codec_mul(read_f16(b), float(int(quant) - 1));
         }
         case DTYPE_PTQ1_0: {
+#ifdef FUSIONRT_PTQ_PLANES
+            const uint stripe = (b / 272u) * 68u;
+            const uint block = (b % 272u) / 34u;
+            const uint packed = w[stripe + block * 4u + (i / 16u % 2u) * 32u + i / 4u % 4u];
+            const int code = int((packed >> (8u * (i / 32u) + 2u * (i % 4u))) & 3u) - 1;
+            const float d = unpackHalf2x16(w[stripe + 64u + block / 2u])[block % 2u];
+            return codec_mul(d, float(code));
+#else
             float scale = read_f16(b + 26u);
             if (i < 80u)  return codec_mul(scale, float(codec_ternary(read_u8(b + i % 16u), i / 16u)));
             if (i < 120u) return codec_mul(scale, float(codec_ternary(read_u8(b + 16u + (i - 80u) % 8u), (i - 80u) / 8u)));
             return codec_mul(scale, float(codec_ternary(read_u8(b + 24u + (i - 120u) % 2u), (i - 120u) / 2u)));
+#endif
         }
         default: return 0.0;
     }
@@ -398,26 +434,81 @@ void run_gemv() {
 #endif
 
 bool has_kblock_vec4(int dtype) {
-    return dtype == DTYPE_Q4_K || dtype == DTYPE_Q6_K;
+    return dtype == DTYPE_Q4_K || dtype == DTYPE_Q5_K || dtype == DTYPE_Q6_K;
+}
+
+#ifdef FUSIONRT_KBLOCK_VECTOR_HEADER
+uvec2 k45_vector_scales(uvec3 words, uint group) {
+    uint shift = (group % 4u) * 8u;
+    uvec2 upper = words.xy >> shift;
+    if (group < 4u) return upper & 63u;
+    uint lower = words.z >> shift;
+    return (uvec2(lower, lower >> 4u) & 15u) | ((upper & 192u) >> 2u);
+}
+#endif
+
+vec4 q4_0_codes4(uint bits, uint half_block) {
+    const uvec4 shifts = uvec4(0u, 8u, 16u, 24u);
+    const uvec4 codes = (uvec4(bits >> (half_block * 4u)) >> shifts) & 15u;
+    return vec4(codes) - 8.0;
+}
+
+vec4 q6_k_codes4(uint low, uint high, uint group) {
+    low >>= group / 2u * 4u;
+    high >>= group * 2u;
+    uint bits = (low & 0x0f0f0f0fu) | ((high & 0x03030303u) << 4u);
+    const uvec4 shifts = uvec4(0u, 8u, 16u, 24u);
+    return vec4((uvec4(bits) >> shifts) & 63u) - 32.0;
+}
+
+// The affine block's row and the four-lane column are word aligned.
+vec4 dequantize_k45_vec4(int dtype, uint b, uint i, vec2 scale_min) {
+    const uvec4 shifts = uvec4(0u, 8u, 16u, 24u);
+    const uint group = i / 32u;
+    const uint low_offset = dtype == DTYPE_Q5_K ? 48u : 16u;
+    const uint bits = w[(b + low_offset + group / 2u * 32u + i % 32u) / 4u] >> (group % 2u * 4u);
+    uvec4 q = (uvec4(bits) >> shifts) & 15u;
+    if (dtype == DTYPE_Q5_K) {
+        const uint high = w[(b + 16u + i % 32u) / 4u] >> group;
+        q |= ((uvec4(high) >> shifts) & 1u) << 4u;
+    }
+    return fma(vec4(scale_min.x), vec4(q), vec4(-scale_min.y));
 }
 
 // Four adjacent columns share one scale and occupy one packed word per plane.
 vec4 dequantize_kblock_vec4(int dtype, uint b, uint i) {
-    const uvec4 shifts = uvec4(0u, 8u, 16u, 24u);
-    uint group = i / 32u;
-    if (dtype == DTYPE_Q4_K) {
+    const uint group = i / 32u;
+    if (dtype != DTYPE_Q6_K) {
+#ifdef FUSIONRT_KBLOCK_VECTOR_HEADER
+        // Q4_K and Q5_K have a 16-byte header and a 16-byte-aligned block stride.
+        uvec4 meta = weight_words[b / 16u];
+        uvec2 sm = k45_vector_scales(meta.yzw, group);
+        vec2 dm = unpackHalf2x16(meta.x);
+#else
         uvec2 sm = unpack_k_scale_min(b + 4u, group);
         vec2 dm = unpackHalf2x16(read_u32(b));
-        uint bits = read_u32(b + 16u + group / 2u * 32u + i % 32u) >> (group % 2u * 4u);
-        vec4 q = vec4((uvec4(bits) >> shifts) & 15u);
-        return fma(vec4(dm.x * float(sm.x)), q, vec4(-dm.y * float(sm.y)));
+#endif
+        return dequantize_k45_vec4(dtype, b, i, dm * vec2(sm));
     }
     uint half_block = i / 128u;
-    uint low = read_u32(b + half_block * 64u + i % 64u) >> (group / 2u % 2u * 4u);
-    uint high = read_u32(b + 128u + half_block * 32u + i % 32u) >> (group % 4u * 2u);
-    uint bits = (low & 0x0f0f0f0fu) | ((high & 0x03030303u) << 4u);
-    vec4 q = vec4((uvec4(bits) >> shifts) & 63u) - 32.0;
-    return (read_f16(b + 208u) * float(read_i8(b + 192u + i / 16u))) * q;
+    uint low = read_u32(b + half_block * 64u + i % 64u);
+    uint high = read_u32(b + 128u + half_block * 32u + i % 32u);
+    return (read_f16(b + 208u) * float(read_i8(b + 192u + i / 16u))) *
+           q6_k_codes4(low, high, group % 4u);
+}
+
+vec4 dequantize_adjacent4(int dtype, uint b, uint i) {
+    if (has_kblock_vec4(dtype)) return dequantize_kblock_vec4(dtype, b, i);
+    if (dtype == DTYPE_Q4_0) {
+        return read_f16(b) * q4_0_codes4(read_u32(b + 2u + i % 16u), i / 16u);
+    }
+    if (dtype == DTYPE_Q8_0) {
+        int bits = int(read_u32(b + 2u + i));
+        return read_f16(b) * vec4(bitfieldExtract(bits, 0, 8), bitfieldExtract(bits, 8, 8),
+                                 bitfieldExtract(bits, 16, 8), bitfieldExtract(bits, 24, 8));
+    }
+    return vec4(dequantize_mainline(dtype, b, i), dequantize_mainline(dtype, b, i + 1u),
+                dequantize_mainline(dtype, b, i + 2u), dequantize_mainline(dtype, b, i + 3u));
 }
 
 #if defined(FUSIONRT_BLOCK_GEMV)
@@ -649,22 +740,180 @@ const uint GEMV_ROWS = 4u;
 // ID 0 encodes (dtype + 1, M - 1) in the upper bits and low three bits.
 // Specializing the row count keeps the per-token accumulators in registers.
 layout(constant_id = 0) const uint GEMV_CONFIG = 0u;
-const int GEMV_DTYPE = int(GEMV_CONFIG >> 3u) - 1;
+const int GEMV_DTYPE = int((GEMV_CONFIG & 255u) >> 3u) - 1;
 const uint GEMV_TOKENS = (GEMV_CONFIG & 7u) + 1u;
 shared vec4 tile_sums[GEMV_TOKENS][gl_WorkGroupSize.x];
 
-vec4 dequantize_adjacent4(int dtype, uint b, uint i) {
-    if (has_kblock_vec4(dtype)) return dequantize_kblock_vec4(dtype, b, i);
-    float scale = read_f16(b);
-    if (dtype == DTYPE_Q4_0) {
-        uint bits = read_u32(b + 2u + i % 16u) >> (i / 16u * 4u);
-        uvec4 q = (uvec4(bits) >> uvec4(0u, 8u, 16u, 24u)) & 15u;
-        return scale * (vec4(q) - 8.0);
+#if defined(FUSIONRT_SUBGROUP_GEMV)
+#ifdef FUSIONRT_WIDE_Q4_GEMV
+shared vec2 q4_partials[4];
+#endif
+
+// Two output rows share the activation vectors. Deep dot products can use four subgroups.
+void dot_q4_0_rows(uint first_row) {
+    if (first_row >= uint(pc.N)) return;
+#ifdef FUSIONRT_WIDE_Q4_GEMV
+    const uint lane = gl_LocalInvocationIndex;
+    const uint lanes = gl_WorkGroupSize.x;
+#else
+    const uint lane = gl_SubgroupInvocationID;
+    const uint lanes = gl_SubgroupSize;
+#endif
+    const uint slice = lane % 4u;
+    const uvec2 block_layout = weight_block_layout(DTYPE_Q4_0);
+    const uint blocks = uint(pc.K) / block_layout.x;
+    vec2 sum = vec2(0.0);
+    for (uint block = lane / 4u; block < blocks; block += lanes / 4u) {
+        const uint first = block * 8u + slice;
+        const vec4 x0 = x4[first], x1 = x4[first + 4u];
+        [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+#ifdef FUSIONRT_GATED_GEMV
+            const uint row = first_row + j * uint(pc.N);
+#else
+            const uint row = first_row + j;
+            if (row >= uint(pc.N)) continue;
+#endif
+            const uint base = (row * blocks + block) * block_layout.y;
+#ifdef GEMV_STORAGE16
+            const uint word = base / 2u + 1u + slice * 2u;
+            const uint codes = uint(weight_halves[word]) | (uint(weight_halves[word + 1u]) << 16u);
+            const float scale = unpackHalf2x16(uint(weight_halves[base / 2u])).x;
+#else
+            const uint codes = read_u32(base + 2u + slice * 4u);
+            const float scale = read_f16(base);
+#endif
+            const float partial = dot(x0, q4_0_codes4(codes, 0u)) + dot(x1, q4_0_codes4(codes, 1u));
+            sum[j] = fma(partial, scale, sum[j]);
+        }
     }
-    int bits = int(read_u32(b + 2u + i));
-    return scale * vec4(bitfieldExtract(bits, 0, 8), bitfieldExtract(bits, 8, 8),
-                        bitfieldExtract(bits, 16, 8), bitfieldExtract(bits, 24, 8));
+    vec2 result = subgroupAdd(sum);
+#ifdef FUSIONRT_WIDE_Q4_GEMV
+    if (subgroupElect()) q4_partials[gl_SubgroupID] = result;
+    barrier();
+    if (gl_SubgroupID != 0u) return;
+    const uint index = gl_SubgroupInvocationID;
+    result = subgroupAdd(index < gl_NumSubgroups ? q4_partials[index] : vec2(0.0));
+#endif
+    if (subgroupElect()) {
+#ifdef FUSIONRT_GATED_GEMV
+        y[first_row] = ((GEMV_CONFIG & 512u) != 0u ? gelu_tanh(vec4(result.x)).x : silu(result.x)) * result.y;
+#else
+        y[first_row] = result.x;
+        if (first_row + 1u < uint(pc.N)) y[first_row + 1u] = result.y;
+#endif
+    }
 }
+
+float dot_q4_k_row(uint row) {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint slice = lane % 8u;
+    const uvec2 block_layout = weight_block_layout(DTYPE_Q4_K);
+    const uint blocks = uint(pc.K) / block_layout.x;
+    const uvec4 shifts = uvec4(0u, 8u, 16u, 24u);
+    float sum = 0.0;
+    // Eight lanes read a complete superblock of weights in aligned 16-byte loads.
+    // Factor the common scale and minimum out of each group of activation values.
+    for (uint block = lane / 8u; block < blocks; block += 4u) {
+        const uint base = (row * blocks + block) * (block_layout.y / 16u);
+        const uvec4 header = weight_words[base];
+        const vec2 dm = unpackHalf2x16(header.x);
+        const uvec4 codes = weight_words[base + 1u + slice];
+        [[unroll]] for (uint half_block = 0u; half_block < 2u; ++half_block) {
+            const uint group = slice / 2u * 2u + half_block;
+            const uint first = (block * 8u + group) * 8u + (slice % 2u) * 4u;
+            vec4 products = vec4(0.0), values = vec4(0.0);
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                const uint bits = (codes[i] >> (4u * half_block)) & 0x0f0f0f0fu;
+                const vec4 codes4 = vec4((uvec4(bits) >> shifts) & 15u);
+                const vec4 x = x4[first + i];
+                products = fma(x, codes4, products);
+                values += x;
+            }
+            const uvec2 scales = k45_vector_scales(header.yzw, group);
+            sum = fma(dot(products, vec4(1.0)), dm.x * float(scales.x),
+                      fma(-dot(values, vec4(1.0)), dm.y * float(scales.y), sum));
+        }
+    }
+    return subgroupAdd(sum);
+}
+
+float dot_q6_k_row(uint row) {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint half_block = lane / 8u % 2u;
+    const uint slice = lane % 8u;
+    const uvec2 block_layout = weight_block_layout(DTYPE_Q6_K);
+    const uint blocks = uint(pc.K) / block_layout.x;
+    float sum = 0.0;
+    // Two sets of 16 lanes cover two superblocks. Each lane uses both nibbles
+    // of its low-plane words and all four pairs of bits from its high plane.
+    for (uint block = lane / 16u; block < blocks; block += 2u) {
+        const uint base = (row * blocks + block) * block_layout.y;
+        const uint low_offset = base + half_block * 64u + slice * 4u;
+        const uvec2 low = uvec2(read_u32(low_offset), read_u32(low_offset + 32u));
+        const uint high = read_u32(base + 128u + half_block * 32u + slice * 4u);
+        const uint scale_offset = base + 192u + half_block * 8u + slice / 4u;
+        const uint first = block * 64u + half_block * 32u + slice;
+        float partial = 0.0;
+        [[unroll]] for (uint group = 0u; group < 4u; ++group) {
+            const vec4 q = q6_k_codes4(low[group % 2u], high, group);
+            const float scale = float(read_i8(scale_offset + group * 2u));
+            partial = fma(dot(x4[first + group * 8u], q), scale, partial);
+        }
+        sum = fma(partial, read_f16(base + 208u), sum);
+    }
+    return subgroupAdd(sum);
+}
+
+float accumulate_adjacent4(uint k, uint K, uint row, uvec2 block, float sum) {
+    if (k >= K) return sum;
+    vec4 weights = dequantize_adjacent4(GEMV_DTYPE, row + k / block.x * block.y, k % block.x);
+    vec4 activations = x4[k / 4u];
+    sum = fma(activations.x, weights.x, sum);
+    sum = fma(activations.y, weights.y, sum);
+    sum = fma(activations.z, weights.z, sum);
+    return fma(activations.w, weights.w, sum);
+}
+
+void run_subgroup_gemv() {
+#ifdef FUSIONRT_WIDE_Q4_GEMV
+    uint n = gl_WorkGroupID.x;
+#else
+    uint n = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+#endif
+    if (GEMV_DTYPE == DTYPE_Q4_0) {
+#ifdef FUSIONRT_GATED_GEMV
+        dot_q4_0_rows(n);
+#else
+        dot_q4_0_rows(n * 2u);
+#endif
+        return;
+    }
+    if (n >= uint(pc.N)) return;
+    float result;
+    switch (GEMV_DTYPE) {
+        case DTYPE_Q4_K: result = dot_q4_k_row(n); break;
+        case DTYPE_Q6_K: result = dot_q6_k_row(n); break;
+        default: {
+            uvec2 block = weight_block_layout(GEMV_DTYPE);
+            uint stride = row_bytes_for_dtype(GEMV_DTYPE, pc.K);
+            vec2 sum = vec2(0.0);
+            if (stride != 0u) {
+                uint row = n * stride;
+                // Keep the two 32-lane partial sums in the same order as the
+                // 64-lane workgroup reduction.
+                for (uint k = gl_SubgroupInvocationID * 4u; k < uint(pc.K); k += 256u) {
+                    sum.x = accumulate_adjacent4(k, uint(pc.K), row, block, sum.x);
+                    sum.y = accumulate_adjacent4(k + 128u, uint(pc.K), row, block, sum.y);
+                }
+            }
+            vec2 reduced = subgroupAdd(sum);
+            result = reduced.x + reduced.y;
+            break;
+        }
+    }
+    if (subgroupElect()) y[n] = result;
+}
+#endif
 
 #if !defined(FUSIONRT_MAINLINE_ONLY)
 const uint PTQ_VERIFY_LANES = 16u;
@@ -685,18 +934,18 @@ void run_ptq_gemv() {
             // The remaining planes interleave the two tail groups.
             uint packed = read_u8(b + lane);
             uint tail = read_u8(b + 16u + lane % 8u);
-            vec4 low = scale * vec4(codec_ternary(packed, 0u), codec_ternary(packed, 1u),
-                                    codec_ternary(packed, 2u), codec_ternary(packed, 3u));
-            vec4 high = scale * vec4(codec_ternary(packed, 4u), codec_ternary(tail, lane / 8u),
-                                     codec_ternary(tail, 2u + lane / 8u),
-                                     lane < 8u ? codec_ternary(tail, 4u)
-                                               : codec_ternary(read_u8(b + 24u + lane % 2u), (lane - 8u) / 2u));
+            vec4 low = vec4(codec_ternary(packed, 0u), codec_ternary(packed, 1u),
+                            codec_ternary(packed, 2u), codec_ternary(packed, 3u));
+            vec4 high = vec4(codec_ternary(packed, 4u), codec_ternary(tail, lane / 8u),
+                             codec_ternary(tail, 2u + lane / 8u),
+                             lane < 8u ? codec_ternary(tail, 4u)
+                                       : codec_ternary(read_u8(b + 24u + lane % 2u), (lane - 8u) / 2u));
             [[unroll]] for (uint m = 0u; m < GEMV_TOKENS; ++m) {
                 uint x0 = m * K + k;
-                float acc = sums[m];
+                float acc = 0.0;
                 [[unroll]] for (uint i = 0u; i < 4u; ++i) acc = fma(x[x0 + i * 16u], low[i], acc);
                 [[unroll]] for (uint i = 0u; i < 4u; ++i) acc = fma(x[x0 + 64u + i * 16u], high[i], acc);
-                sums[m] = acc;
+                sums[m] = fma(acc, scale, sums[m]);
             }
         }
     }
@@ -720,6 +969,12 @@ void run_quant_gemv() {
         run_block_gemv();
         return;
     }
+#if defined(FUSIONRT_SUBGROUP_GEMV)
+    if ((GEMV_CONFIG & 256u) != 0u) {
+        run_subgroup_gemv();
+        return;
+    }
+#endif
 #if !defined(FUSIONRT_MAINLINE_ONLY)
     if (GEMV_DTYPE == DTYPE_PTQ1_0) {
         run_ptq_gemv();

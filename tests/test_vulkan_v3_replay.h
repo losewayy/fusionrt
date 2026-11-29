@@ -90,6 +90,27 @@ void test_vk_v3_batch(VkContext& vk) {
     run({add(input, input, a)});
     check(!vk.last_batch_replay_hit() && vk.last_batch_descriptor_allocs() == 1, "Scratch replacement retained replay");
     expect(a, 0, 2.0f);
+
+    HostTensor embeddings({2, 4}, DType::F32);
+    std::fill_n(embeddings.data<float>(), 4, 1.f);
+    std::fill_n(embeddings.data<float>() + 4, 4, 2.f);
+    const auto weights = vk.upload(embeddings, false);
+    const auto args = vk.update_decode_args(0, 0);
+    auto row = arena.alloc_tensor({1, 4}, DType::F32);
+    const vk_ops::PushEmbed shape{1, 4, int(DType::F32), -1};
+    std::vector<VkBatchDispatch> embed{{"embed_lookup.comp", 1, 1, 1, {weights, args, row}, &shape, sizeof(shape)}};
+    VkContext::ReadbackReplay readback{arena.used()};
+    auto result = vk.dispatch_readback(embed, row, &readback);
+    check(result[0] == 1.f && readback.available(), "Vulkan decode readback was not recorded");
+    const auto bytes = std::as_writable_bytes(std::span(result));
+    {
+        auto frame = arena.scoped_rewind();
+        (void)arena.alloc(16);
+        check(!vk.replay_readback(readback, 1, 1, bytes), "Decode replay ignored the scratch arena boundary");
+    }
+    check(vk.replay_readback(readback, 1, 1, bytes) && result[0] == 2.f, "Decode replay used the previous token");
+    expect(row, 0, 2.f);
+    check(!vk.replay_readback(readback, 0, 2, bytes), "An intervening transfer retained decode replay");
 }
 
 void test_vk_v3_quant_gemv(VkContext& vk) {

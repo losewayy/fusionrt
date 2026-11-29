@@ -720,7 +720,13 @@ std::vector<GenerationStats> bench_model_vulkan(VkContext& ctx, FusionModel& mod
         std::generate(ids->begin(), ids->end(), [&] { return pick(rng); });
 
     const auto prefill = [&](const std::vector<int32_t>& ids, GenerationStats* stats) {
-        if (!ids.empty()) model.generate_vulkan(ctx, ids, 0, stats, true);
+        const auto begin = Clock::now();
+        model.forward_prefill_vulkan(ctx, ids, 0);
+        if (stats) {
+            stats->prompt_tokens = stats->prefilled_tokens = static_cast<int>(ids.size());
+            stats->prefill_ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+            stats->prefill_tok_per_s = 1000.0 * ids.size() / stats->prefill_ms;
+        }
     };
     const auto decode = [&] {
         for (int pos = 0; pos < tg; ++pos)

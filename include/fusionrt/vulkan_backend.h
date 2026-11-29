@@ -42,13 +42,23 @@ struct VkDeviceInfo {
     uint32_t shared_mem_bytes = 0;
     uint64_t device_local_vram_bytes = 0;
     uint64_t min_storage_offset_align = 256;
+    uint32_t max_storage_buffer_range = 128u << 20;
+    uint32_t max_compute_groups_x = 65535;
     float timestamp_period_ns = 1.0f;
     bool has_fp16_int8 = false;
     bool has_16bit_storage = false;
     bool has_8bit_storage = false;
     bool has_coop_matrix = false;
+    bool has_tensor_matmul = false;
+    bool has_bf16_tensor_matmul = false;
+    bool has_tensor_gdn = false;
+    bool has_wide_tensor_matmul = false;
+    bool has_tensor_fp16_acc = false;
+    bool has_wide_tensor_fp16_acc = false;
+    uint32_t tensor_matmul_sms = 0;
     VkCoopMatConfig coop_mat;
     bool has_subgroup_arithmetic = false;
+    bool has_packed_dot = false;
     bool can_require_subgroup32 = false;
     std::string device_uuid{};
 };
@@ -72,7 +82,7 @@ public:
 
     void init(VkDevice device, VkPhysicalDevice phys, VkDeviceSize capacity_bytes,
               VkBufferUsageFlags usage, VkMemoryPropertyFlags mem_props, VkDeviceSize align,
-              const Preflight& preflight = {});
+              const Preflight& preflight = {}, VkMemoryPropertyFlags preferred = 0);
     void release(VkDevice device);
 
     VkDeviceSize alloc(VkDeviceSize bytes);
@@ -133,9 +143,13 @@ public:
 
     bool supports_coopmat() const { return info_.coop_mat.supported && info_.has_fp16_int8 && info_.can_require_subgroup32; }
     bool supports_int_dot() const { return int_dot_; }
+    bool supports_packed_dot() const {
+        return int_dot_ && info_.has_packed_dot && info_.can_require_subgroup32 && info_.has_subgroup_arithmetic;
+    }
     uint32_t subgroup_size() const { return info_.subgroup_size; }
     DeviceIdentity device_identity() const { return {Backend::Vulkan, static_cast<int>(info_.device_index), info_.device_uuid}; }
     void set_device_profile(const DeviceProfile& profile) {
+        readback_command_.reset();
         profile_ = profile.device.matches(device_identity()) ? profile : DeviceProfile{};
         profile_.elastic_vram = profile.elastic_vram;
     }
@@ -154,6 +168,7 @@ public:
 
     Tensor upload(const HostTensor& ht, bool persistent = true);
     HostTensor download(const Tensor& t);
+    Tensor update_decode_args(int32_t token, int32_t position);
     // Clear nonempty, 4-byte-aligned tensor ranges in a single synchronous submission.
     void zero_buffers(std::span<const Tensor> tensors);
     void synchronize();
@@ -167,7 +182,23 @@ public:
     // Execute a sequence of compute dispatches and copies in one synchronous submission.
     // Returns total GPU execution time in milliseconds via VK_QUERY_TYPE_TIMESTAMP.
     double dispatch_batched(const std::vector<VkBatchDispatch>& dispatches, bool measure_timestamp = true);
-    void dispatch_readback(std::vector<VkBatchDispatch>& dispatches, const Tensor& source, std::span<int32_t> ids);
+    double dispatch_profiled(const std::vector<VkBatchDispatch>& dispatches, std::span<double> op_ms);
+    class ReadbackReplay {
+    public:
+        explicit ReadbackReplay(VkDeviceSize scratch = 0) : scratch_used(scratch) {}
+        bool available() const { return !command.expired(); }
+    private:
+        friend class VkContext;
+        std::weak_ptr<const VkCommandBuffer> command;
+        VkDeviceSize scratch_used = 0;
+        VkDeviceSize staging_offset = 0;
+        size_t bytes = 0;
+    };
+    void dispatch_readback(std::vector<VkBatchDispatch>& dispatches, const Tensor& source, std::span<int32_t> ids,
+                           ReadbackReplay* replay = nullptr);
+    std::vector<float> dispatch_readback(std::vector<VkBatchDispatch>& dispatches, const Tensor& source,
+                                         ReadbackReplay* replay = nullptr);
+    bool replay_readback(const ReadbackReplay& replay, int32_t token, int32_t position, std::span<std::byte> output);
 
     void set_replay_enabled(bool enabled);
     bool replay_enabled() const { return replay_enabled_; }
@@ -190,14 +221,20 @@ private:
     struct BatchCache;
     const VkPipelineEntry& get_pipeline_with_specialization(const std::string& shader_name, uint32_t num_bindings,
                                                            uint32_t push_bytes, std::optional<uint32_t> specialization);
-    double dispatch_cached(const std::vector<VkBatchDispatch>& dispatches, bool measure_timestamp);
-    void record_batch(const std::vector<VkBatchDispatch>& dispatches, bool timed);
+    double dispatch_cached(const std::vector<VkBatchDispatch>& dispatches, bool measure_timestamp,
+                           std::span<double> op_ms = {});
+    void record_batch(const std::vector<VkBatchDispatch>& dispatches, uint32_t query_count);
     VkDeviceSize available_device_bytes(uint32_t memory_type) const;
     void create_instance_and_device(uint32_t device_index);
     void release() noexcept;
     void submit_once(const std::function<void(VkCommandBuffer)>& record);
     void submit_recorded(VkCommandBuffer cmd);
+    static void validate_batch_copy(const VkBatchDispatch& dispatch);
     void copy_buffer(VkBuffer src, VkDeviceSize src_off, VkBuffer dst, VkDeviceSize dst_off, VkDeviceSize bytes);
+    void dispatch_readback_bytes(std::vector<VkBatchDispatch>& dispatches, const Tensor& source,
+                                 std::span<std::byte> output, ReadbackReplay* replay);
+    VkCommandBuffer reusable_readback_command() const;
+    std::shared_ptr<const VkCommandBuffer> readback_command_;
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice phys_ = VK_NULL_HANDLE;
@@ -206,8 +243,6 @@ private:
     uint32_t queue_family_ = 0;
 
     VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
-    VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
-    uint32_t descriptor_capacity_ = 0, descriptor_set_capacity_ = 0;
     uint32_t timestamp_bits_ = 0;
     VkQueryPool query_pool_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
@@ -226,6 +261,7 @@ private:
     VkArena weight_arena_;
     VkArena scratch_arena_;
     VkArena staging_arena_;
+    VkArena decode_args_;
     VkDeviceSize l2_flush_bytes_ = 0;
     VkBufferAllocation l2_flush_buf_;
 

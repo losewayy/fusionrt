@@ -1,8 +1,10 @@
 #pragma once
 
 #include "test_vulkan_v1.h"
+#include "fusionrt/vulkan_dispatch.h"
 
 #include <limits>
+#include <unordered_map>
 
 namespace fusionrt::test {
 namespace {
@@ -25,13 +27,22 @@ void test_perf_c_verify(VkContext& vk) {
     for (const auto type : perf_c_formats) {
         const auto mark = arena.mark();
         const int block = static_cast<int>(dtype_block_size(type));
-        const int k = block == 1 ? 135 : 3 * block;
+        const bool packed_ptq = type == DType::PTQ1_0 && vk.supports_packed_dot();
+        const int k = block == 1 ? 135 : (packed_ptq ? 8 : 3) * block;
         const auto packed = native_weight_fixture(type, n, k);
         const auto weight = model_io::to_f32_host(packed);
         const auto values = codec_input(tokens, k);
         HostTensor input({tokens, k}, DType::F32);
         std::copy(values.begin(), values.end(), input.data<float>());
         const auto x = vk.upload(input, false), w = vk.upload(packed, false);
+        std::unordered_map<uint64_t, Tensor> ptq_planes;
+        if (packed_ptq) {
+            const auto blocks = static_cast<uint32_t>(n * k / block);
+            const auto encoded = arena.alloc_tensor({int64_t{blocks} / 8 * 68}, DType::I32);
+            vk.dispatch_single({"matmul/repack_ptq_planes.spv", (blocks + 31u) / 32u, 1, 1,
+                                {w, encoded}, &blocks, sizeof(blocks)}, false);
+            ptq_planes.emplace(w.vk_offset, encoded);
+        }
         std::vector<float> reference(tokens * n);
         for (int m = 0; m < tokens; ++m)
             for (int col = 0; col < n; ++col)
@@ -42,15 +53,41 @@ void test_perf_c_verify(VkContext& vk) {
             std::vector<VkBatchDispatch> ops;
             std::vector<std::vector<uint8_t>> pushes;
             vk_ops::append_linear_dispatch(ops, x, w, y, m, n, k, pushes, &vk);
-            if (m == 1 && (type == DType::Q4_0 || type == DType::Q4_K) &&
-                ops.front().gx != static_cast<uint32_t>(type == DType::Q4_0 ? n : (n + 3) / 4))
-                throw std::runtime_error("The Q4_0 profile must only tune Q4_0 decode");
-            if (m > 1 && (ops.size() != 1 || ops.front().gx != static_cast<uint32_t>((n + 3) / 4) || ops.front().gy != 1))
+            if (m == 1 && type == DType::Q4_0 && ops.front().gx != n)
+                throw std::runtime_error("The Q4_0 profile must select one output per workgroup");
+            if (m == 1 && type == DType::Q4_K) {
+                std::vector<VkBatchDispatch> untuned;
+                vk.set_device_profile(original_profile);
+                vk_ops::append_linear_dispatch(untuned, x, w, y, m, n, k, pushes, &vk);
+                vk.set_device_profile(profile);
+                if (ops.front().gx != untuned.front().gx ||
+                    ops.front().specialization != untuned.front().specialization)
+                    throw std::runtime_error("The Q4_0 profile must only tune Q4_0 decode");
+            }
+            if (m > 1 && type != DType::F32 &&
+                (ops.size() != 1 || ops.front().gx != static_cast<uint32_t>((n + 3) / 4) || ops.front().gy != 1))
                 throw std::runtime_error("Vulkan verification must share weight rows in one dispatch");
             vk.dispatch_batched(ops, false);
             const auto actual = vk.download(y);
             const auto expected = std::span(reference).first(m * n);
             require_vk_close(type, "Vulkan M=1..8 GEMV", {actual.data<float>(), expected.size()}, expected, 2e-5);
+            if (packed_ptq) {
+                VulkanDispatch::Batch batch{vk};
+                const int words = m * k / vk_ops::dot_activation_block * vk_ops::dot_activation_words;
+                batch.dot_input = arena.alloc_tensor({words}, DType::I32);
+                VulkanDispatch::append_linear(batch, x, w, y, m, n, k);
+                vk.dispatch_batched(batch.ops, false);
+                const auto reduced = vk.download(y);
+                require_vk_close(type, "Vulkan packed PTQ dot", {reduced.data<float>(), expected.size()}, expected, 1.5e-4);
+                batch.ops.clear();
+                batch.push.clear();
+                batch.ptq_planes = &ptq_planes;
+                VulkanDispatch::append_linear(batch, x, w, y, m, n, k);
+                vk.dispatch_batched(batch.ops, false);
+                const auto striped = vk.download(y);
+                if (striped.storage != reduced.storage)
+                    throw std::runtime_error("Vulkan PTQ weight repacking changed the packed dot result");
+            }
         }
         arena.reset(mark);
     }
@@ -83,7 +120,14 @@ void bench_perf_c_verify(VkContext& vk) {
                 eager[i].front() = {shader, n, 1, 1, {x, w, y}, &simple_pushes[i], sizeof(vk_ops::PushGemm), {}};
             }
             vk.dispatch_batched(eager[i], false);
+            const bool compare_classic = m == 1 && type == DType::Q4_0;
+            const auto reference = compare_classic ? vk.download(y) : HostTensor{};
             vk.dispatch_batched(verify[i], false);
+            if (compare_classic) {
+                const auto actual = vk.download(y);
+                require_vk_close(type, "Vulkan Q4_0 decode dot", {actual.data<float>(), n},
+                                 {reference.data<float>(), n}, 2e-5);
+            }
         }
         const auto median = [&](const auto& ops) {
             std::array<double, 5> times{};
@@ -143,14 +187,17 @@ void test_perf_c_vision(VkContext& vk) {
     arena.reset(mark);
 }
 
-void test_perf_c_f16_projection(VkContext& vk) {
-    constexpr int m = 17, n = 48, k = 48;
+void test_perf_c_dense_projection(VkContext& vk, DType type, int k) {
+    constexpr int m = 17, n = 48;
     auto& arena = vk.scratch_arena();
     const auto mark = arena.mark();
     HostTensor input({m, k}, DType::F32);
-    const auto values = codec_input(m, k);
+    auto values = codec_input(m, k);
+    if (type == DType::BF16) {
+        for (auto& value : values) value = bf16_to_fp32(fp32_to_bf16(value));
+    }
     std::copy(values.begin(), values.end(), input.data<float>());
-    const auto packed = native_weight_fixture(DType::F16, n, k);
+    const auto packed = native_weight_fixture(type, n, k);
     const auto weight = model_io::to_f32_host(packed);
     const auto x = vk.upload(input, false), w = vk.upload(packed, false);
     auto y = arena.alloc_tensor({m, n}, DType::F32);
@@ -161,8 +208,152 @@ void test_perf_c_f16_projection(VkContext& vk) {
         for (int col = 0; col < n; ++col)
             reference[row * n + col] = static_cast<float>(codec_reference_dot(
                 weight.data<float>() + col * k, values.data() + row * k, k));
-    require_vk_close(DType::F16, "Vulkan vision projection", {out.data<float>(), reference.size()}, reference, 2e-5);
+    require_vk_close(type, "Vulkan dense projection tails", {out.data<float>(), reference.size()}, reference, 2e-5);
+    if (type == DType::BF16) {
+        const auto fp32 = vk.upload(weight, false);
+        auto row = y.slice_dim0(0, 1);
+        vk_ops::linear_auto(vk, x, fp32, row, 1, n, k);
+        const auto full = vk.download(row);
+        vk_ops::linear_auto(vk, x, w, row, 1, n, k);
+        const auto packed_result = vk.download(row);
+        require_vk_close(type, "Vulkan packed BF16 decode", {packed_result.data<float>(), n},
+                         {full.data<float>(), n}, 1e-7);
+    }
     arena.reset(mark);
+}
+
+void test_perf_c_tensor_glu(VkContext& vk) {
+    if (!vk.info().has_tensor_matmul || !vk.info().tensor_matmul_sms) return;
+    constexpr int m = 128, k = 256;
+    const int n = 64 * static_cast<int>(vk.info().tensor_matmul_sms);
+    auto& arena = vk.scratch_arena();
+    auto rewind = arena.scoped_rewind();
+    HostTensor input({m, k}, DType::F32);
+    const auto values = codec_input(m, k);
+    std::copy(values.begin(), values.end(), input.data<float>());
+    const auto x = vk.upload(input, false);
+    auto linear = arena.alloc_tensor({m, 2 * n}, DType::F32);
+    auto output = arena.alloc_tensor({m, n}, DType::F32);
+    for (const auto type : {DType::Q4_0, DType::Q4_K}) {
+        auto weight_scope = arena.scoped_rewind();
+        const auto w = vk.upload(native_weight_fixture(type, 2 * n, k), false);
+        if (!vk_ops::can_fuse_tensor_glu(vk, w, m, n, k))
+            throw std::runtime_error("Vulkan fused GLU rejected a complete tensor tile");
+        vk_ops::linear_auto(vk, x, w, linear, m, 2 * n, k);
+        const auto base = vk.download(linear);
+        for (const bool geglu : {false, true}) {
+            std::vector<VkBatchDispatch> ops;
+            std::vector<std::vector<uint8_t>> push;
+            vk_ops::append_tensor_glu(ops, x, w, output, m, n, k, geglu, push, &vk);
+            vk.dispatch_batched(ops, false);
+            const auto* projections = base.data<float>();
+            std::vector<float> reference(m * n);
+            for (int row = 0; row < m; ++row) {
+                for (int col = 0; col < n; ++col) {
+                    const float gate = projections[row * 2 * n + col];
+                    const float up = projections[row * 2 * n + n + col];
+                    const float arg = 0.7978845608028654f * gate * (1.f + 0.044715f * gate * gate);
+                    const float value = geglu ? (0.5f * gate) * (1.f + std::tanh(std::clamp(arg, -10.f, 10.f))) :
+                                                gate / (1.f + std::exp(-gate));
+                    reference[row * n + col] = value * up;
+                }
+            }
+            const auto actual = vk.download(output);
+            require_vk_close(type, "Vulkan fused tensor GLU", {actual.data<float>(), reference.size()}, reference, 2e-5);
+        }
+    }
+}
+
+void test_perf_c_tensor_overflow(VkContext& vk) {
+    if (!vk.info().has_tensor_matmul || !vk.info().has_tensor_fp16_acc) return;
+    constexpr int m = 128, n = 64, k = 256;
+    constexpr float dot = 100.f * 7.f * k;
+    auto& arena = vk.scratch_arena();
+    auto rewind = arena.scoped_rewind();
+    HostTensor input({m, k}, DType::F32), weights({2 * n, k}, DType::Q4_0);
+    std::fill_n(input.data<float>(), m * k, 100.f);
+    for (size_t offset = 0; offset < weights.storage.size(); offset += 18) {
+        weights.storage[offset] = 0;
+        weights.storage[offset + 1] = 0x3c; // Scale 1, with every quant equal to 7.
+        std::fill_n(weights.storage.data() + offset + 2, 16, uint8_t{255});
+    }
+    const auto x = vk.upload(input, false), w = vk.upload(weights, false);
+    auto projected = arena.alloc_tensor({m, 2 * n}, DType::F32);
+    auto activated = arena.alloc_tensor({m, n}, DType::F32);
+    vk_ops::linear_auto(vk, x, w, projected, m, 2 * n, k);
+    std::vector<VkBatchDispatch> ops;
+    std::vector<std::vector<uint8_t>> push;
+    vk_ops::append_tensor_glu(ops, x, w, activated, m, n, k, false, push, &vk);
+    vk.dispatch_batched(ops, false);
+    const auto linear = vk.download(projected), fused = vk.download(activated);
+    const auto* a = linear.data<float>();
+    const auto* b = fused.data<float>();
+    if (!std::all_of(a, a + m * 2 * n, [](float value) { return value == dot; }) ||
+        !std::all_of(b, b + m * n, [](float value) { return value == dot * dot; }))
+        throw std::runtime_error("Vulkan tensor matmul must preserve the FP32 output range");
+
+    if (!vk.info().has_wide_tensor_matmul || !vk.info().has_wide_tensor_fp16_acc) return;
+    constexpr int panel_rows = 256, panel_cols = 128;
+    HostTensor panel_input({panel_rows, k}, DType::F16);
+    std::fill_n(panel_input.data<uint16_t>(), panel_rows * k, fp32_to_fp16(100.f));
+    const auto prepared = vk.upload(panel_input, false);
+    auto panel_output = arena.alloc_tensor({panel_rows, panel_cols}, DType::F32);
+    for (const auto type : {DType::Q4_K, DType::Q6_K}) {
+        HostTensor panel_weights({panel_cols, k}, type);
+        for (int i = 0; i < panel_cols; ++i) {
+            if (type == DType::Q4_K) {
+                auto& block = panel_weights.data<BlockQ4_K>()[i];
+                block.d = fp32_to_fp16(1.f);
+                block.dmin = 0;
+                std::fill_n(block.scales, 4, uint8_t{1});
+                std::fill_n(block.scales + 4, 4, uint8_t{0});
+                std::fill_n(block.scales + 8, 4, uint8_t{1});
+                std::fill_n(block.qs, 128, uint8_t{0x77});
+            } else {
+                auto& block = panel_weights.data<BlockQ6_K>()[i];
+                block.d = fp32_to_fp16(1.f);
+                std::fill_n(block.scales, 16, int8_t{1});
+                std::fill_n(block.ql, 128, uint8_t{0x77});
+                std::fill_n(block.qh, 64, uint8_t{0xaa});
+            }
+        }
+        const auto panel_weight = vk.upload(panel_weights, false);
+        ops.clear();
+        push.clear();
+        vk_ops::append_tensor_panel(ops, prepared, panel_weight, panel_output, panel_rows, panel_cols, k, push);
+        vk.dispatch_batched(ops, false);
+        const auto output = vk.download(panel_output);
+        if (!std::all_of(output.data<float>(), output.data<float>() + panel_rows * panel_cols,
+                         [](float value) { return value == dot; }))
+            throw std::runtime_error("Vulkan packed tensor matmul must preserve the FP32 output range");
+    }
+
+    auto stream_scope = arena.scoped_rewind();
+    constexpr int stream_k = 4096, stream_cols = 2 * panel_cols;
+    constexpr int partial_elements = 3 * panel_rows * panel_cols;
+    HostTensor stream_weights({stream_cols, stream_k}, DType::Q4_K);
+    for (int i = 0; i < stream_cols * stream_k / k; ++i) {
+        auto& block = stream_weights.data<BlockQ4_K>()[i];
+        block.d = fp32_to_fp16(1.f);
+        block.dmin = 0;
+        std::fill_n(block.scales, 4, uint8_t{1});
+        std::fill_n(block.scales + 8, 4, uint8_t{1});
+        std::fill_n(block.qs, 128, uint8_t{0x77});
+    }
+    const auto stream_weight = vk.upload(stream_weights, false);
+    HostTensor activations({panel_rows, stream_k}, DType::F16);
+    std::fill_n(activations.data<uint16_t>(), panel_rows * stream_k, fp32_to_fp16(100.f));
+    const auto stream_input = vk.upload(activations, false);
+    const auto partial = arena.alloc_tensor({partial_elements}, DType::F32);
+    const auto output = arena.alloc_tensor({panel_rows, stream_cols}, DType::F32);
+    ops.clear();
+    push.clear();
+    vk_ops::append_tensor_panel_stream(ops, stream_input, stream_weight, output, partial, panel_rows, stream_cols, stream_k, push);
+    vk.dispatch_batched(ops, false);
+    const auto host = vk.download(output);
+    const auto* values = host.data<float>();
+    if (!std::all_of(values, values + panel_rows * stream_cols, [](float value) { return value == 100.f * 7.f * stream_k; }))
+        throw std::runtime_error("Vulkan streamed tensor matmul must sum every split tile without FP16 overflow");
 }
 
 }  // namespace
@@ -172,7 +363,10 @@ inline void test_vulkan_perf_c() {
         VkContext vk(device.device_index, 0, 48);
         test_perf_c_verify(vk);
         test_perf_c_vision(vk);
-        test_perf_c_f16_projection(vk);
+        test_perf_c_dense_projection(vk, DType::F16, 48);
+        if (vk.info().has_bf16_tensor_matmul) test_perf_c_dense_projection(vk, DType::BF16, 64);
+        test_perf_c_tensor_glu(vk);
+        test_perf_c_tensor_overflow(vk);
         std::cout << "  [PASS] Vulkan M=1..8 verification and batched vision on " << device.name
                   << " (integer dot " << (vk.supports_int_dot() ? "available" : "unavailable") << ")\n";
         bench_perf_c_verify(vk);

@@ -5,7 +5,11 @@
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer XBuf { vec4 x[]; };
+#ifdef BF16_WEIGHTS
+layout(std430, binding = 1) readonly buffer WBuf { uvec2 packed_weights[]; };
+#else
 layout(std430, binding = 1) readonly buffer WBuf { vec4 w[]; };
+#endif
 layout(std430, binding = 2) writeonly buffer YBuf { float y[]; };
 
 layout(push_constant) uniform Params {
@@ -14,9 +18,40 @@ layout(push_constant) uniform Params {
     int K;  // must be divisible by 4
 };
 
+layout(constant_id = 0) const bool SUBGROUP_ROWS = false;
 shared float smem[16];
 
+vec4 load_weight(uint index) {
+#ifdef BF16_WEIGHTS
+    uvec2 packed = packed_weights[index];
+    return uintBitsToFloat(uvec4(packed.x << 16u, packed.x & 0xffff0000u,
+                                 packed.y << 16u, packed.y & 0xffff0000u));
+#else
+    return w[index];
+#endif
+}
+
+void subgroup_rows() {
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= uint(N)) return;
+    uint k4 = uint(K) / 4u;
+    uint lane = gl_SubgroupInvocationID;
+    vec4 partial = vec4(0.0);
+    // Replicate the four original subgroups' partials before reducing them.
+    for (uint stripe = 0u; stripe < 4u; ++stripe) {
+        uint i = lane + 32u * stripe;
+        if (i < k4) partial[stripe] += dot(x[i], load_weight(row * k4 + i));
+    }
+    vec4 sums = subgroupAdd(partial);
+    float result = subgroupAdd(lane < 4u ? sums[lane] : 0.0);
+    if (subgroupElect()) y[row] = result;
+}
+
 void main() {
+    if (SUBGROUP_ROWS) {
+        subgroup_rows();
+        return;
+    }
     int n = int(gl_WorkGroupID.x);
     if (n >= N) return;
     int tid = int(gl_LocalInvocationID.x);
@@ -27,7 +62,7 @@ void main() {
 
     int w_row = n * k4;
     for (int i = tid; i < k4; i += 128) {
-        vec4 wv = w[w_row + i];
+        vec4 wv = load_weight(uint(w_row + i));
         for (int m = 0; m < M; ++m) {
             vec4 xv = x[m * k4 + i];
             acc[m] += dot(xv, wv);

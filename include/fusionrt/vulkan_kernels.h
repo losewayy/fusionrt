@@ -5,7 +5,14 @@
 
 namespace fusionrt::vk_ops {
 
+inline constexpr int dot_activation_block = 32;
+inline constexpr int dot_activation_words = 17;
+
 struct PushQuantMatmul { int M, N, K, dtype; };
+struct PushPackQkv {
+    enum : int { query_bias = 1, key_bias = 2, value_bias = 4, shared_value = 8 };
+    int query_width, kv_width, flags;
+};
 struct PushRopeKvBatch {
     int M, num_q_heads, num_kv_heads, head_dim, rot_dim, start_pos, kv_dtype, flags;
     float theta, eps;
@@ -28,6 +35,8 @@ struct PushSwiglu { int rows, inter_dim; };
 struct PushGdnStep { int num_k_heads, num_v_heads, dk, dv; float eps, q_scale; int has_conv_bias, tiled_value_heads; };
 // Wave B V2 shader push constants (std430 scalars, four bytes each).
 struct PushGdnChunk {
+    static constexpr int tiled_conv = 16;
+    static constexpr int conv_tile_rows = 16;
     int mode, M, num_k_heads, num_v_heads, dk, dv, kernel_size, flags;
     float eps, q_scale;
 };
@@ -58,7 +67,7 @@ static_assert(sizeof(PushGdnChunk) == 40 && sizeof(PushMla) == 52 && sizeof(Push
               sizeof(PushMoeQuant) == 72 && sizeof(PushGemma) == 60 && sizeof(PushVision) == 40);
 
 struct PushResidual { int n; };
-struct PushEmbed { int M, hidden, dtype; };
+struct PushEmbed { int M, hidden, dtype, token_id; };
 struct PushMoeTopk { int num_experts, top_k, norm_topk; float scale; };
 struct PushMoeSwiglu { int hidden, inter, top_k, mode; };
 
@@ -74,6 +83,32 @@ void append_linear_dispatch(std::vector<VkBatchDispatch>& ops,
                             int M, int N, int K,
                             std::vector<std::vector<uint8_t>>& push_storage,
                             const VkContext* ctx = nullptr);
+
+constexpr bool tensor_panel_format(DType type) {
+    return type == DType::Q4_0 || type == DType::Q4_K || type == DType::Q5_K || type == DType::Q6_K;
+}
+int tensor_panel_input_width(const VkContext& ctx, int loaded_width, int rows);
+bool can_use_tensor_panel(const VkContext& ctx, const Tensor& weight, int rows, int width, int extent);
+bool can_pack_swiglu_for_tensor_panel(const VkContext& ctx, const Tensor& weight,
+                                     int rows, int width, int extent, int input_width);
+void append_tensor_panel(std::vector<VkBatchDispatch>& ops, const Tensor& x, const Tensor& weight,
+                         const Tensor& y, int rows, int width, int extent,
+                         std::vector<std::vector<uint8_t>>& push_storage);
+uint32_t tensor_panel_stream_elements(const VkContext& ctx, const Tensor& weight,
+                                      int rows, int width, int extent, int input_width);
+void append_tensor_panel_stream(std::vector<VkBatchDispatch>& ops, const Tensor& x,
+                                const Tensor& weight, const Tensor& y, const Tensor& partial,
+                                int rows, int width, int extent, std::vector<std::vector<uint8_t>>& push_storage);
+
+bool can_fuse_tensor_glu(const VkContext& ctx, const Tensor& weight, int rows, int width, int extent,
+                         int prefill_input_width = 0);
+void append_tensor_glu(std::vector<VkBatchDispatch>& ops, const Tensor& x, const Tensor& weight,
+                       const Tensor& y, int rows, int width, int extent, bool geglu,
+                       std::vector<std::vector<uint8_t>>& push_storage, const VkContext* ctx = nullptr);
+bool can_fuse_decode_glu(const VkContext& ctx, const Tensor& weight, int rows, int width, int extent);
+void append_decode_glu(std::vector<VkBatchDispatch>& ops, const VkContext& ctx, const Tensor& x, const Tensor& weight,
+                       const Tensor& y, int width, int extent, bool geglu,
+                       std::vector<std::vector<uint8_t>>& push_storage);
 
 // Fuse F32 vec4 decode for M=1. Verification shares weights after RMSNorm.
 void append_rmsnorm_linear_dispatch(std::vector<VkBatchDispatch>& ops,

@@ -1,0 +1,12 @@
+#version 450
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Input { vec2 values[]; };
+layout(std430, binding = 1) writeonly buffer Output { uint packed[]; };
+layout(push_constant) uniform Shape { uint pairs; } pc;
+
+void main() {
+    uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint i = group * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    if (i < pc.pairs) packed[i] = packHalf2x16(values[i]);
+}

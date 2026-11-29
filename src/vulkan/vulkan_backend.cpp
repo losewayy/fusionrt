@@ -1,4 +1,7 @@
+#include "vulkan_memory.h"
+#include "vulkan_shader.h"
 #include "vulkan_sync.h"
+#include "vulkan_tensor_matrix.h"
 #include "fusionrt/vulkan_backend.h"
 #include "fusionrt/cost_model.h"
 #include <algorithm>
@@ -26,20 +29,10 @@ void check_vk(VkResult res, const char* expr, const char* file, int line) {
 
 namespace {
 
-uint32_t find_memory_type(const VkPhysicalDeviceMemoryProperties& mem_props, uint32_t type_filter,
-                          VkMemoryPropertyFlags props) {
-    for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
-        if ((type_filter & (1u << i)) &&
-            (mem_props.memoryTypes[i].propertyFlags & props) == props) {
-            return i;
-        }
-    }
-    throw std::runtime_error("Failed to find suitable Vulkan memory type");
-}
-
 VkBufferAllocation create_vk_buffer(VkDevice device, VkPhysicalDevice phys, VkDeviceSize size,
                                     VkBufferUsageFlags usage, VkMemoryPropertyFlags props, bool map_mem,
-                                    const VkArena::Preflight& preflight = {}) {
+                                    const VkArena::Preflight& preflight = {}, bool shared_uma = false,
+                                    VkMemoryPropertyFlags preferred = 0) {
     VkBufferAllocation out{};
     out.size = size;
 
@@ -59,13 +52,15 @@ VkBufferAllocation create_vk_buffer(VkDevice device, VkPhysicalDevice phys, VkDe
     try {
         VkPhysicalDeviceMemoryProperties memory{};
         vkGetPhysicalDeviceMemoryProperties(phys, &memory);
-        mai.memoryTypeIndex = find_memory_type(memory, req.memoryTypeBits, props);
-        out.heap_index = memory.memoryTypes[mai.memoryTypeIndex].heapIndex;
+        mai.memoryTypeIndex = vulkan_detail::select_memory_type(memory, req, props, preflight, shared_uma, preferred);
+        const auto& memory_type = memory.memoryTypes[mai.memoryTypeIndex];
+        out.heap_index = memory_type.heapIndex;
         out.allocation_size = req.size;
-        if (preflight) preflight(mai.memoryTypeIndex, req.size);
         FUSIONRT_VK_CHECK(vkAllocateMemory(device, &mai, nullptr, &out.memory));
         FUSIONRT_VK_CHECK(vkBindBufferMemory(device, out.buffer, out.memory, 0));
-        if (map_mem) FUSIONRT_VK_CHECK(vkMapMemory(device, out.memory, 0, size, 0, &out.mapped));
+        constexpr auto coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        const bool map_uma = shared_uma && (memory_type.propertyFlags & coherent) == coherent;
+        if (map_mem || map_uma) FUSIONRT_VK_CHECK(vkMapMemory(device, out.memory, 0, size, 0, &out.mapped));
     } catch (...) {
         vkDestroyBuffer(device, out.buffer, nullptr);
         if (out.memory) vkFreeMemory(device, out.memory, nullptr);
@@ -131,6 +126,9 @@ VkDeviceInfo query_vk_device_info(VkInstance instance, VkPhysicalDevice phys, ui
     id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
     driver.pNext = &id;
     id.pNext = &sg_control;
+    VkPhysicalDeviceShaderIntegerDotProductProperties dot{};
+    dot.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES;
+    sg_control.pNext = &dot;
     vkGetPhysicalDeviceProperties2(phys, &props2);
 
     const auto& p = props2.properties;
@@ -157,8 +155,13 @@ VkDeviceInfo query_vk_device_info(VkInstance instance, VkPhysicalDevice phys, ui
     }
     info.has_subgroup_arithmetic = (sg_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
                                    (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT);
+#ifdef FUSIONRT_VULKAN_PACKED_DOT
+    info.has_packed_dot = dot.integerDotProduct4x8BitPackedSignedAccelerated;
+#endif
     info.shared_mem_bytes = p.limits.maxComputeSharedMemorySize;
     info.min_storage_offset_align = std::max<uint64_t>(256, p.limits.minStorageBufferOffsetAlignment);
+    info.max_storage_buffer_range = p.limits.maxStorageBufferRange;
+    info.max_compute_groups_x = p.limits.maxComputeWorkGroupCount[0];
     info.timestamp_period_ns = p.limits.timestampPeriod;
 
     switch (p.deviceType) {
@@ -212,6 +215,32 @@ VkDeviceInfo query_vk_device_info(VkInstance instance, VkPhysicalDevice phys, ui
             }
         }
     }
+#if defined(FUSIONRT_VULKAN_COOPMAT2) && defined(VK_NV_cooperative_matrix_decode_vector)
+#if defined(FUSIONRT_VULKAN_BFLOAT16) && defined(VK_KHR_shader_bfloat16)
+    const bool has_bfloat16_extension = has_device_ext(phys, VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME);
+#else
+    const bool has_bfloat16_extension = false;
+#endif
+    info.has_tensor_matmul = info.coop_mat.supported && info.can_require_subgroup32 &&
+        info.has_fp16_int8 && info.has_16bit_storage && info.has_8bit_storage &&
+        has_device_ext(phys, VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME) &&
+        has_device_ext(phys, VK_NV_COOPERATIVE_MATRIX_DECODE_VECTOR_EXTENSION_NAME) &&
+        detail::supports_tensor_matmul(instance, phys, info, has_bfloat16_extension);
+    info.has_bf16_tensor_matmul &= info.has_tensor_matmul;
+    constexpr VkSubgroupFeatureFlags gdn_subgroup_ops = VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+        VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
+    info.has_tensor_gdn &= info.has_bf16_tensor_matmul && info.has_subgroup_arithmetic &&
+        (sg_props.supportedOperations & gdn_subgroup_ops) == gdn_subgroup_ops;
+    if (info.has_tensor_matmul && has_device_ext(phys, VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME)) {
+        VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sm{};
+        sm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV;
+        VkPhysicalDeviceProperties2 properties{};
+        properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        properties.pNext = &sm;
+        vkGetPhysicalDeviceProperties2(phys, &properties);
+        info.tensor_matmul_sms = sm.shaderSMCount;
+    }
+#endif
     return info;
 }
 
@@ -221,12 +250,15 @@ VkArena::~VkArena() { release(device_); }
 
 void VkArena::init(VkDevice device, VkPhysicalDevice phys, VkDeviceSize capacity_bytes,
                    VkBufferUsageFlags usage, VkMemoryPropertyFlags mem_props, VkDeviceSize align,
-                   const Preflight& preflight) {
+                   const Preflight& preflight, VkMemoryPropertyFlags preferred) {
     if (!std::has_single_bit(align)) throw std::invalid_argument("Invalid Vulkan arena alignment");
     release(device_);
     align_ = std::max<VkDeviceSize>(align, 256);
     bool map_mem = (mem_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
-    alloc_ = create_vk_buffer(device, phys, capacity_bytes, usage, mem_props, map_mem, preflight);
+    const bool shared_uma = owner_ && owner_->info().device_type == "integrated" &&
+                            mem_props == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    if (shared_uma) preferred |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    alloc_ = create_vk_buffer(device, phys, capacity_bytes, usage, mem_props, map_mem, preflight, shared_uma, preferred);
     device_ = device;
     offset_ = 0;
 }
@@ -395,6 +427,24 @@ void VkContext::create_instance_and_device(uint32_t device_index) {
     if (info_.has_coop_matrix) {
         feat16.pNext = &feat_cm;
     }
+#if defined(FUSIONRT_VULKAN_COOPMAT2) && defined(VK_NV_cooperative_matrix_decode_vector)
+    auto feat_cm2 = detail::tensor_matmul_features();
+    auto feat_decode = detail::tensor_decode_features();
+#if defined(FUSIONRT_VULKAN_BFLOAT16) && defined(VK_KHR_shader_bfloat16)
+    auto feat_bfloat16 = detail::tensor_bfloat16_features();
+    if (info_.has_bf16_tensor_matmul) {
+        exts.push_back(VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME);
+        feat_decode.pNext = &feat_bfloat16;
+    }
+#endif
+    if (info_.has_tensor_matmul) {
+        exts.push_back(VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME);
+        exts.push_back(VK_NV_COOPERATIVE_MATRIX_DECODE_VECTOR_EXTENSION_NAME);
+        feat_cm.pNext = &feat_cm2;
+        feat_cm2.pNext = &feat_decode;
+        feat12.bufferDeviceAddress = VK_TRUE;
+    }
+#endif
 
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -429,6 +479,8 @@ struct VkContext::BatchCache {
     std::vector<std::pair<const VkPipelineEntry*, VkDescriptorSet>> bindings;
     std::string recorded, key, recorded_bindings, binding_key, descriptor_key;
     std::vector<uint8_t> barriers;
+    std::vector<uint64_t> timestamps;
+    uint32_t query_capacity = 2;
     size_t recorded_barriers = 0;
     bool has_external_buffers = false;
 };
@@ -457,16 +509,23 @@ VkContext::VkContext(uint32_t device_index, size_t weight_arena_mb, size_t scrat
                                        VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
         weight_arena_.owner_ = scratch_arena_.owner_ = this;
+        VkArena::Preflight preflight;
+        if (info_.device_type == "integrated") {
+            preflight = [this](uint32_t type, VkDeviceSize required) {
+                if (required > available_device_bytes(type))
+                    throw std::runtime_error("Vulkan arena exceeds the integrated device heap budget");
+            };
+        }
         if (weight_arena_mb)
             weight_arena_.init(device_, phys_, weight_arena_mb * mib,
-                               buf_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, info_.min_storage_offset_align);
+                               buf_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, info_.min_storage_offset_align, preflight);
         if (scratch_arena_mb)
             scratch_arena_.init(device_, phys_, scratch_arena_mb * mib,
-                                buf_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, info_.min_storage_offset_align);
+                                buf_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, info_.min_storage_offset_align, preflight);
         staging_arena_.init(device_, phys_, 8ULL * 1024ULL * 1024ULL,
                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                            info_.min_storage_offset_align);
+                            info_.min_storage_offset_align, {}, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
     } catch (...) {
         release();
         throw;
@@ -542,8 +601,9 @@ void VkContext::reserve_model_memory(VkDeviceSize weight_bytes, VkDeviceSize con
                                VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         weight_arena_.init(device_, phys_, bytes, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, alignment,
                            [&](uint32_t type, VkDeviceSize required) {
-            available = available_device_bytes(type);
-            if (required > available) throw failure(available);
+                               const auto candidate = available_device_bytes(type);
+                               available = std::max(available, candidate);
+                               if (required > candidate) throw failure(candidate);
         });
     } catch (const std::runtime_error& e) {
         if (available >= bytes) throw std::runtime_error(std::string(failure(available).what()) + ". " + e.what());
@@ -589,12 +649,12 @@ void VkContext::release() noexcept {
         for (const auto& [name, entry] : pipelines_) destroy_pipeline(device_, entry);
         if (l2_flush_buf_.buffer) vkDestroyBuffer(device_, l2_flush_buf_.buffer, nullptr);
         if (l2_flush_buf_.memory) vkFreeMemory(device_, l2_flush_buf_.memory, nullptr);
+        decode_args_.release(device_);
         staging_arena_.release(device_);
         scratch_arena_.release(device_);
         weight_arena_.release(device_);
         if (fence_) vkDestroyFence(device_, fence_, nullptr);
         if (query_pool_) vkDestroyQueryPool(device_, query_pool_, nullptr);
-        if (desc_pool_) vkDestroyDescriptorPool(device_, desc_pool_, nullptr);
         vkDestroyDevice(device_, nullptr);
     }
     if (instance_ != VK_NULL_HANDLE) {
@@ -611,6 +671,7 @@ static VkCommandBuffer allocate_primary(VkDevice device, VkCommandPool pool) {
 }
 
 void VkContext::submit_once(const std::function<void(VkCommandBuffer)>& record) {
+    readback_command_.reset();
     VkCommandBuffer cmd = allocate_primary(device_, cmd_pool_);
     try {
         const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
@@ -642,11 +703,15 @@ void VkContext::synchronize() {
 }
 
 void VkContext::set_replay_enabled(bool enabled) {
-    if (replay_enabled_ != enabled && batch_) batch_->recorded.clear();
+    if (replay_enabled_ != enabled) {
+        readback_command_.reset();
+        if (batch_) batch_->recorded.clear();
+    }
     replay_enabled_ = enabled;
 }
 
 void VkContext::invalidate_replay() {
+    readback_command_.reset();
     if (!batch_) return;
     batch_->recorded.clear();
     batch_->recorded_bindings.clear();
@@ -669,7 +734,7 @@ static void append_key(std::string& key, const auto& value) {
     key.append(reinterpret_cast<const char*>(&value), sizeof(value));
 }
 
-void VkContext::record_batch(const std::vector<VkBatchDispatch>& dispatches, bool timed) {
+void VkContext::record_batch(const std::vector<VkBatchDispatch>& dispatches, uint32_t query_count) {
     auto& c = *batch_;
     c.recorded.clear();
     const bool plan_changed = c.binding_key != c.recorded_bindings;
@@ -681,8 +746,8 @@ void VkContext::record_batch(const std::vector<VkBatchDispatch>& dispatches, boo
     else FUSIONRT_VK_CHECK(vkResetCommandBuffer(c.cmd, 0));
     const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
     FUSIONRT_VK_CHECK(vkBeginCommandBuffer(c.cmd, &begin));
-    if (timed) {
-        vkCmdResetQueryPool(c.cmd, query_pool_, 0, 2);
+    if (query_count) {
+        vkCmdResetQueryPool(c.cmd, query_pool_, 0, query_count);
         vkCmdWriteTimestamp(c.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, query_pool_, 0);
     }
     c.previous.clear();
@@ -722,6 +787,8 @@ void VkContext::record_batch(const std::vector<VkBatchDispatch>& dispatches, boo
                 });
         }
         if (c.barriers[i]) barrier();
+        const auto query = 2 + 2 * static_cast<uint32_t>(i);
+        if (query_count > 2) vkCmdWriteTimestamp(c.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool_, query);
         if (!d.copies.empty()) {
             readback |= d.buffers[1].vk_buffer == reinterpret_cast<uint64_t>(staging_arena_.buffer());
             c.copies = d.copies;
@@ -740,63 +807,27 @@ void VkContext::record_batch(const std::vector<VkBatchDispatch>& dispatches, boo
                 vkCmdPushConstants(c.cmd, pipe->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, d.push_size, d.push_data);
             vkCmdDispatch(c.cmd, d.gx, d.gy, d.gz);
         }
+        if (query_count > 2) vkCmdWriteTimestamp(c.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool_, query + 1);
         if (plan_changed) c.previous.insert(c.previous.end(), c.current.begin(), c.current.end());
     }
     barrier();  // Make writes visible to later submissions on this queue.
     if (readback)
         memory_barrier(c.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
-    if (timed) vkCmdWriteTimestamp(c.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool_, 1);
+    if (query_count) vkCmdWriteTimestamp(c.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool_, 1);
     FUSIONRT_VK_CHECK(vkEndCommandBuffer(c.cmd));
     c.recorded_bindings.swap(c.binding_key);
     if (replay_enabled_) c.recorded.swap(c.key);
 }
 
-static void validate_batch_copy(const VkBatchDispatch& d) {
-    if (d.buffers.size() != 2 || d.copies.size() > UINT32_MAX)
-        throw std::invalid_argument("Vulkan batch copy requires source and destination bindings");
-    const auto& source = d.buffers[0];
-    const auto& target = d.buffers[1];
-    const auto checked_end = [](const Tensor& t) {
-        const auto bytes = t.contiguous_bytes();
-        if (t.backend != Backend::Vulkan || !t.vk_buffer ||
-            bytes > std::numeric_limits<VkDeviceSize>::max() - t.vk_offset)
-            throw std::invalid_argument("Invalid Vulkan batch copy binding");
-        return t.vk_offset + bytes;
-    };
-    const auto src_end = checked_end(source);
-    const auto dst_end = checked_end(target);
-    const auto src_size = src_end - source.vk_offset;
-    const auto dst_size = dst_end - target.vk_offset;
-    for (const auto& region : d.copies) {
-        if (!region.size || region.srcOffset > src_size || region.size > src_size - region.srcOffset ||
-            region.dstOffset > dst_size || region.size > dst_size - region.dstOffset)
-            throw std::out_of_range("Vulkan batch copy exceeds a tensor binding");
-    }
-    if (source.vk_buffer != target.vk_buffer || source.vk_offset >= dst_end || target.vk_offset >= src_end)
-        return;
-
-    using Range = std::pair<VkDeviceSize, VkDeviceSize>;
-    std::vector<Range> reads, writes;
-    reads.reserve(d.copies.size());
-    writes.reserve(d.copies.size());
-    for (const auto& region : d.copies) {
-        const auto src = source.vk_offset + region.srcOffset;
-        const auto dst = target.vk_offset + region.dstOffset;
-        reads.emplace_back(src, src + region.size);
-        writes.emplace_back(dst, dst + region.size);
-    }
-    std::sort(reads.begin(), reads.end());
-    std::sort(writes.begin(), writes.end());
-    auto i = reads.begin(), j = writes.begin();
-    while (i != reads.end() && j != writes.end()) {
-        if (i->second <= j->first) ++i;
-        else if (j->second <= i->first) ++j;
-        else throw std::invalid_argument("Vulkan batch copy has overlapping source and destination regions");
-    }
+double VkContext::dispatch_profiled(const std::vector<VkBatchDispatch>& dispatches, std::span<double> op_ms) {
+    if (op_ms.size() != dispatches.size() || op_ms.size() > (UINT32_MAX - 2) / 2)
+        throw std::invalid_argument("Vulkan profiling requires one timing slot per dispatch");
+    return dispatch_cached(dispatches, true, op_ms);
 }
 
-double VkContext::dispatch_cached(const std::vector<VkBatchDispatch>& dispatches, bool timed) {
+double VkContext::dispatch_cached(const std::vector<VkBatchDispatch>& dispatches, bool timed, std::span<double> op_ms) {
+    readback_command_.reset();
     last_batch_descriptor_allocs_ = last_batch_barriers_ = 0;
     last_batch_replay_hit_ = false;
     if (dispatches.empty()) return 0.0;
@@ -806,17 +837,27 @@ double VkContext::dispatch_cached(const std::vector<VkBatchDispatch>& dispatches
     auto& c = *batch_;
     // Keep ordinary scratch rewinds reusable, but cap growth across changing shapes.
     if (c.has_external_buffers || c.sets.size() >= 16384) invalidate_replay();
-    timed = timed && timestamp_bits_ > 0;
+    const uint32_t queries = timed && timestamp_bits_ > 0 ? 2 + 2 * static_cast<uint32_t>(op_ms.size()) : 0;
+    if (queries > c.query_capacity) {
+        const VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0,
+                                         VK_QUERY_TYPE_TIMESTAMP, queries, 0};
+        VkQueryPool next;
+        FUSIONRT_VK_CHECK(vkCreateQueryPool(device_, &info, nullptr, &next));
+        vkDestroyQueryPool(device_, query_pool_, nullptr);
+        query_pool_ = next;
+        c.query_capacity = queries;
+        c.recorded.clear();
+    }
     c.key.clear();
     c.binding_key.clear();
-    append_key(c.key, timed);
+    append_key(c.key, queries);
     c.bindings.resize(dispatches.size());
     for (size_t i = 0; i < dispatches.size(); ++i) {
         const auto& d = dispatches[i];
         for (const auto& b : d.buffers) {
             const auto handle = reinterpret_cast<VkBuffer>(b.vk_buffer);
             c.has_external_buffers |= handle != weight_arena_.buffer() && handle != scratch_arena_.buffer() &&
-                                      handle != staging_arena_.buffer();
+                                      handle != staging_arena_.buffer() && handle != decode_args_.buffer();
         }
         append_key(c.binding_key, d.copies.size());
         if (!d.copies.empty()) {
@@ -884,60 +925,29 @@ double VkContext::dispatch_cached(const std::vector<VkBatchDispatch>& dispatches
     }
 
     last_batch_replay_hit_ = replay_enabled_ && c.key == c.recorded && c.binding_key == c.recorded_bindings;
-    if (!last_batch_replay_hit_) record_batch(dispatches, timed);
+    if (!last_batch_replay_hit_) record_batch(dispatches, queries);
     last_batch_barriers_ = c.recorded_barriers;
     submit_recorded(c.cmd);
-    if (!timed) return 0.0;
-    uint64_t ts[2]{};
-    FUSIONRT_VK_CHECK(vkGetQueryPoolResults(device_, query_pool_, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+    if (!queries) {
+        std::fill(op_ms.begin(), op_ms.end(), 0.0);
+        return 0.0;
+    }
+    c.timestamps.resize(queries);
+    FUSIONRT_VK_CHECK(vkGetQueryPoolResults(device_, query_pool_, 0, queries, queries * sizeof(uint64_t),
+                                          c.timestamps.data(), sizeof(uint64_t),
                                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
-    return static_cast<double>((ts[1] - ts[0]) & (UINT64_MAX >> (64 - timestamp_bits_))) *
-           static_cast<double>(info_.timestamp_period_ns) * 1e-6;
+    const auto elapsed = [&](size_t query) {
+        const auto ticks = (c.timestamps[query + 1] - c.timestamps[query]) & (UINT64_MAX >> (64 - timestamp_bits_));
+        return static_cast<double>(ticks) * static_cast<double>(info_.timestamp_period_ns) * 1e-6;
+    };
+    for (size_t i = 0; i < op_ms.size(); ++i) op_ms[i] = elapsed(2 + 2 * i);
+    return elapsed(0);
 }
 
-// glslc emits GLSL readonly SSBOs as single-member structs with NonWritable.
-// Leave every other binding writable, including unfamiliar decorations/types.
-static uint32_t readonly_bindings(std::span<const uint32_t> spv) {
-    enum { TypeStruct = 30, TypePointer = 32, Variable = 59, Decorate = 71, MemberDecorate = 72,
-           GroupDecorate = 74, GroupMemberDecorate = 75 };
-    enum { NonWritable = 24, Binding = 33, DescriptorSet = 34 };
-    struct Id {
-        uint32_t type = 0, binding = 32, set = UINT32_MAX;
-        bool single_member = false, readonly = false, readonly_member = false;
-    };
-    if (spv.size() < 5 || spv[3] == 0 || spv[3] > 0x3fffff) return 0;
-    std::vector<Id> ids(spv[3]);
-    for (size_t i = 5; i < spv.size();) {
-        const auto* p = spv.data() + i;
-        const uint32_t count = p[0] >> 16;
-        if (!count || count > spv.size() - i) return 0;
-        if (count < 2 || p[1] >= ids.size()) {
-            i += count;
-            continue;
-        }
-        switch (p[0] & 0xffffu) {
-            case GroupDecorate: case GroupMemberDecorate: return 0;
-            case TypeStruct: ids[p[1]].single_member = count == 3; break;
-            case TypePointer: if (count == 4 && p[3] < ids.size()) ids[p[1]].type = p[3]; break;
-            case Variable: if (count >= 4 && p[2] < ids.size()) ids[p[2]].type = p[1]; break;
-            case Decorate:
-                if (count == 4 && p[2] == Binding) ids[p[1]].binding = p[3];
-                if (count == 4 && p[2] == DescriptorSet) ids[p[1]].set = p[3];
-                if (count == 3 && p[2] == NonWritable) ids[p[1]].readonly = true;
-                break;
-            case MemberDecorate:
-                if (count == 4 && p[2] == 0 && p[3] == NonWritable) ids[p[1]].readonly_member = true;
-                break;
-        }
-        i += count;
-    }
-    uint32_t readonly = 0, writable = 0;
-    for (const auto& id : ids) {
-        if (id.binding >= 32 || id.set != 0) continue;
-        const auto& block = ids[ids[id.type].type];
-        (id.readonly || (block.single_member && block.readonly_member) ? readonly : writable) |= 1u << id.binding;
-    }
-    return readonly & ~writable;
+VkCommandBuffer VkContext::reusable_readback_command() const {
+    if (!replay_enabled_ || op_trace_ || !decode_args_.mapped() || !batch_ || batch_->has_external_buffers)
+        return VK_NULL_HANDLE;
+    return batch_->cmd;
 }
 
 const VkPipelineEntry& VkContext::get_pipeline(const std::string& shader_name, uint32_t num_bindings, uint32_t push_bytes) {
@@ -955,6 +965,18 @@ const VkPipelineEntry& VkContext::get_pipeline_with_specialization(const std::st
     if (it != pipelines_.end()) return it->second;
 
     const bool require_subgroup32 = shader_name == "gemm_coopmat.comp" ||
+        shader_name == "matmul/pack_dot_activation.spv" || shader_name == "matmul/gemv_codec_dot.spv" ||
+        shader_name == "matmul/gemv_codec_dot_ptq_planes.spv" || shader_name == "matmul/gemm_coopmat_quant_ptq_planes.spv" ||
+        ((shader_name == "gemv_vec4.comp" || shader_name == "gemv_vec4_bf16.spv") && specialization.value_or(0) == 1) ||
+        ((shader_name == "matmul/gemv_quant_k.spv" || shader_name == "matmul/gemv_quant_k_storage16.spv") &&
+         (specialization.value_or(0) & 0x100u) != 0) ||
+        shader_name.starts_with("matmul/gemv_kblock") ||
+        shader_name == "matmul/gemv_quant_k_storage16_glu.spv" ||
+        shader_name.starts_with("matmul/gemv_quant_k_storage16_wide") ||
+        shader_name.starts_with("matmul/gemm_tensor_quant") ||
+        shader_name.starts_with("matmul/gemm_tensor_panel") ||
+        shader_name == "sequence/gdn_chunk_bf16.spv" || shader_name == "sequence/gdn_normalize.spv" ||
+        shader_name == "sequence/flash_attention_prefill_tensor.spv" ||
         std::filesystem::path(shader_name).filename() == "flash_attention_prefill_f16.spv";
     if (require_subgroup32 && !info_.can_require_subgroup32)
         throw std::runtime_error("Vulkan shader requires subgroup size 32: " + shader_name);
@@ -962,7 +984,7 @@ const VkPipelineEntry& VkContext::get_pipeline_with_specialization(const std::st
     try {
         entry.num_bindings = num_bindings;
         auto spv = read_spv_file(find_shader_path(shader_name));
-        entry.read_only_bindings = readonly_bindings(spv);
+        entry.read_only_bindings = vulkan_detail::readonly_bindings(spv);
 
         const VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
                                             spv.size() * sizeof(uint32_t), spv.data()};

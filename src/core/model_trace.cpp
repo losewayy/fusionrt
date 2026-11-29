@@ -88,6 +88,7 @@ void OpTrace::write(const std::string& path, const std::string& model) const {
     if (!std::isfinite(total_ms)) throw std::overflow_error("Operator trace total time overflow");
     JsonObject document{{"model", model}, {"mode", mode}, {"total_ms", total_ms}, {"ops", std::move(rows)},
                         {"timing_kind", "sum_of_operator_events"}, {"traffic_kind", "logical_estimate"}};
+    if (device_batch_ms > 0) document.emplace("device_batch_ms", device_batch_ms);
     if (device.backend) {
         document.emplace("backend", backend_name(*device.backend));
         document.emplace("device_index", device.index);

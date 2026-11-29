@@ -4,6 +4,7 @@
 #include "../src/models/vulkan_executor.h"
 #include "../src/models/vulkan_session.h"
 #include "../src/models/vulkan_weights.h"
+#include "../src/vulkan/vulkan_tensor_matrix.h"
 
 namespace fusionrt::test {
 namespace {
@@ -129,7 +130,14 @@ void test_vk_native_matmul(VkContext& vk
                                  std::span(reference).first(length), tolerance);
             };
             check(nullptr, m > 8 ? "matmul/gemm_quant_prefill.spv" : nullptr, 2e-5);
-            if (m >= 16 && coop) check(&vk, "matmul/gemm_coopmat_quant.spv", 2e-3);
+            if (m == 1 && vk.info().can_require_subgroup32)
+                check(&vk, nullptr, 2e-5);
+            if (m >= 16 && coop) {
+                const bool tensor = vk.info().has_tensor_matmul && detail::tensor_matmul_format(type);
+                const char* shader = vk.info().has_tensor_fp16_acc ? "matmul/gemm_tensor_quant_checked_fp16.spv"
+                                                                 : "matmul/gemm_tensor_quant.spv";
+                check(&vk, tensor ? shader : "matmul/gemm_coopmat_quant.spv", 2e-3);
+            }
         }
 #ifdef FUSIONRT_ENABLE_CUDA
         check_cuda_native_weight(cuda, src, x, decoded, reference);
@@ -196,7 +204,7 @@ void test_vk_attention_precision(VkContext& vk) {
         const int kv_type = static_cast<int>(type);
         const vk_ops::PushRopeKvBatch rope{length, nq, nkv, hd, 0, 0, kv_type, 0, 10000.f, 1e-6f};
         vk.dispatch_single({"sequence/rope_kv_append_batch.spv", nq + nkv, length, 1,
-                            {input, norm, norm, q, key, value, norm}, &rope, sizeof(rope)});
+                            {input, norm, norm, q, key, value, norm, norm}, &rope, sizeof(rope)});
         const auto key_ref = model_io::to_f32_host(model_io::quantize_host_matrix(keys, type));
         const auto value_ref = model_io::to_f32_host(model_io::quantize_host_matrix(values, type));
         for (const auto* cache : {&key, &value}) {
@@ -208,11 +216,12 @@ void test_vk_attention_precision(VkContext& vk) {
         for (const int window : {0, 11}) {
             const float scale = 1.f / std::sqrt(static_cast<float>(hd));
             const vk_ops::PushFaPrefill p{rows, nq, nkv, hd, start, length, kv_type, window, 1, scale};
-            const vk_ops::PushFaDecode d{nq, nkv, hd, length, kv_type, window, scale};
+            const vk_ops::PushFaDecode d{nq, nkv, hd, -1, kv_type, window, scale};
+            const auto step = vk.update_decode_args(0, length - 1);
             vk.dispatch_single({"sequence/flash_attention_prefill.spv", nq, rows, 1,
                                 {q.slice_dim0(start, rows), key, value, prefill}, &p, sizeof(p)});
             vk.dispatch_single({"sequence/flash_attention_decode.spv", nq, 1, 1,
-                                {q.slice_dim0(length - 1, 1), key, value, decode}, &d, sizeof(d)});
+                                {q.slice_dim0(length - 1, 1), key, value, decode, step}, &d, sizeof(d)});
             const auto expected = vk_attention_reference(qkv, key_ref, value_ref, nq, nkv, hd, start, rows, window);
             const auto p_actual = vk.download(prefill), d_actual = vk.download(decode);
             const double tolerance = type == DType::Q8_0 ? 3e-3 : 2e-5;
@@ -223,8 +232,8 @@ void test_vk_attention_precision(VkContext& vk) {
         arena.reset(mark);
     }
     arena.reset(initial);
-    if (vk.subgroup_size() == 32 && vk.info().has_subgroup_arithmetic) {
-        constexpr int prefix = 11, query_rows = 23, heads = 8, kv_heads = 2;
+    if (vk.info().can_require_subgroup32 && vk.info().has_subgroup_arithmetic) {
+        constexpr int prefix = 11, query_rows = 43, heads = 8, kv_heads = 2;
         for (const int dim : {256, 512}) {
             const auto query = vk.upload(rand_f32({query_rows, heads, dim}, rng, 0.3f), false);
             const auto cache = [&] {
@@ -248,6 +257,14 @@ void test_vk_attention_precision(VkContext& vk) {
                 const auto elements = static_cast<size_t>(out.numel());
                 require_vk_close(DType::F16, "Vulkan subgroup attention", {actual.data<float>(), elements},
                                  {expected.data<float>(), elements}, 2e-5);
+                if (vk.info().has_tensor_matmul) {
+                    op.shader_name = "sequence/flash_attention_prefill_tensor.spv";
+                    op.gy = (query_rows + 31) / 32;
+                    vk.dispatch_single(op);
+                    const auto tensor = vk.download(out);
+                    require_vk_close(DType::F16, "Vulkan tensor attention", {tensor.data<float>(), elements},
+                                     {expected.data<float>(), elements}, 1e-3);
+                }
             }
             arena.reset(initial);
         }

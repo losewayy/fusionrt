@@ -65,6 +65,47 @@ void VulkanSessionManager::restore_gdn_state(VkContext& ctx, size_t first, size_
     copy_gdn_state(ctx, first, end, true);
 }
 
+VkDeviceSize VulkanSessionManager::gdn_checkpoint_bytes(const VkContext& ctx, size_t layers, int prefixes) const {
+    const auto align = ctx.info().min_storage_offset_align;
+    VkDeviceSize bytes = 0;
+    for (size_t i = 0; i < layers; ++i) {
+        const auto& layer = gdn_states_[i];
+        for (const auto* state : {&layer.conv, &layer.ssm}) {
+            const auto size = VkDeviceSize{state->nbytes()} * prefixes;
+            if (size > ctx.info().max_storage_buffer_range) return 0;
+            bytes += detail::checked_align_up(std::max<VkDeviceSize>(size, 16), align);
+        }
+    }
+    return bytes;
+}
+
+std::vector<VulkanGdnCheckpoint> VulkanSessionManager::allocate_gdn_checkpoints(VkContext& ctx, size_t layers,
+                                                                               int prefixes) const {
+    auto& arena = ctx.scratch_arena();
+    std::vector<VulkanGdnCheckpoint> checkpoints;
+    checkpoints.reserve(layers);
+    for (size_t i = 0; i < layers; ++i) {
+        const auto& state = gdn_states_[i];
+        checkpoints.push_back({arena.alloc_tensor({prefixes, state.conv.numel()}, DType::F32),
+                               arena.alloc_tensor({prefixes, state.ssm.numel()}, DType::F32)});
+    }
+    return checkpoints;
+}
+
+void VulkanSessionManager::restore_gdn_checkpoint(VkContext& ctx, std::span<const VulkanGdnCheckpoint> checkpoints,
+                                                  int prefix) const {
+    VulkanDispatch::Batch batch{ctx};
+    const auto copy = [&](const Tensor& saved, const Tensor& live) {
+        const auto bytes = live.nbytes();
+        VulkanDispatch::append_copy(batch, saved, live, {{static_cast<VkDeviceSize>(prefix - 1) * bytes, 0, bytes}});
+    };
+    for (size_t i = 0; i < checkpoints.size(); ++i) {
+        copy(checkpoints[i].conv, gdn_states_[i].conv);
+        copy(checkpoints[i].ssm, gdn_states_[i].ssm);
+    }
+    ctx.dispatch_batched(batch.ops, false);
+}
+
 void VulkanSessionManager::reset_kv_and_state_vulkan(VkContext& ctx) {
     reset_state(ctx, dense_kv_);
     full_reset_pending_ = true;

@@ -1,0 +1,9 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#define TENSOR_THREADS 256
+#define TILE_M 256u
+#define TILE_N 128u
+#define TILE_K 64u
+#define TENSOR_CLAMP gl_CooperativeMatrixClampModeUndefinedNV
+#include "gemm_tensor_quant.glsl"

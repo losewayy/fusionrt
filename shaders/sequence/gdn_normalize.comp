@@ -1,0 +1,57 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "../epilogue/activation.glsl"
+
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) buffer Tokens { float qkv[]; };
+layout(std430, binding = 1) readonly buffer Gate { float z[]; };
+layout(std430, binding = 2) readonly buffer Norm { float norm_w[]; };
+layout(std430, binding = 3) buffer Output { float y[]; };
+
+layout(push_constant) uniform Shape {
+    int mode, M, num_k_heads, num_v_heads, dk, dv, kernel_size, flags;
+    float eps, q_scale;
+} pc;
+
+void main() {
+    const int head = int(gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID);
+    const int lane = int(gl_SubgroupInvocationID);
+    const int token = int(gl_WorkGroupID.y);
+    if (pc.mode == 0) {
+        if (head >= pc.num_k_heads) return;
+        const int q_width = pc.num_k_heads * pc.dk;
+        const int columns = 2 * q_width + pc.num_v_heads * pc.dv;
+        const int index = token * columns + head * pc.dk + lane;
+        vec2 qk[4];
+        vec2 squares = vec2(0.0);
+        [[unroll]] for (int i = 0; i < 4; ++i) {
+            const int offset = index + i * 32;
+            qk[i] = vec2(qkv[offset], qkv[offset + q_width]);
+            squares += subgroupAdd(qk[i] * qk[i]);
+        }
+        const vec2 inv = inversesqrt(squares + vec2(1e-6));
+        [[unroll]] for (int i = 0; i < 4; ++i) {
+            const int offset = index + i * 32;
+            qkv[offset] = qk[i].x * (inv.x * pc.q_scale);
+            qkv[offset + q_width] = qk[i].y * inv.y;
+        }
+        return;
+    }
+
+    if (head >= pc.num_v_heads) return;
+    const int base = (token * pc.num_v_heads + head) * pc.dv + lane;
+    vec4 value;
+    [[unroll]] for (int i = 0; i < 4; ++i) value[i] = y[base + i * 32];
+    const vec4 squares = subgroupAdd(value * value);
+    const float inv = inversesqrt((((squares.x + squares.y) + squares.z) + squares.w) / float(pc.dv) + pc.eps);
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        const int offset = i * 32;
+        const float input_gate = z[base + offset];
+        float gate = silu(input_gate);
+        if ((pc.flags & 4) != 0) gate *= input_gate;
+        y[base + offset] = value[i] * inv * norm_w[lane + offset] * gate;
+    }
+}
