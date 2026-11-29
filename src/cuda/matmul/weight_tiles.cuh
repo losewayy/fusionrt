@@ -128,6 +128,59 @@ __device__ __forceinline__ float dequant_weight_elem(const void* w, int n, int k
 
 constexpr unsigned kNibbleMask = 0x0f0f0f0fu;
 
+template <class W>
+__device__ __forceinline__ float affine_k_lane_dot(const float* x, const W* weights,
+                                                   int row, int cols, int lane) {
+    const int blocks = cols / 256;
+    const auto* w = weights + static_cast<int64_t>(row) * blocks;
+    float total = 0.0f;
+    for (int block = 0; block < blocks; ++block) {
+        const auto& b = w[block];
+        const float d = half_bits_to_f32(__ldg(&b.d));
+        const float m = half_bits_to_f32(__ldg(&b.dmin));
+        uint8_t high = 0;
+        if constexpr (std::is_same_v<W, BlockQ5_K>) high = __ldg(&b.qh[lane]);
+        #pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            const unsigned q = __ldg(&b.qs[pair * 32 + lane]);
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int sub = 2 * pair + half;
+                const unsigned factor = unpack_k_scale_min(b.scales, sub);
+                const unsigned quant = ((q >> (half * 4)) & 15u) | (((high >> sub) & 1u) << 4);
+                const float value = d * (factor & 255u) * quant - m * (factor >> 8);
+                total += __ldg(x + block * 256 + sub * 32 + lane) * value;
+            }
+        }
+    }
+    return total;
+}
+
+__device__ __forceinline__ float q6_k_lane_dot(const float* x, const BlockQ6_K* weights,
+                                              int row, int cols, int lane) {
+    const int blocks = cols / 256;
+    const auto* w = weights + static_cast<int64_t>(row) * blocks;
+    float total = 0.f;
+    for (int block = 0; block < blocks; ++block) {
+        const auto& b = w[block];
+        const float d = half_bits_to_f32(__ldg(&b.d));
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const auto lo0 = __ldg(&b.ql[half * 64 + lane]);
+            const auto lo1 = __ldg(&b.ql[half * 64 + lane + 32]);
+            const auto hi = __ldg(&b.qh[half * 32 + lane]);
+            #pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                const int lo = ((sub % 2 ? lo1 : lo0) >> (sub / 2 * 4)) & 15;
+                const int quant = (lo | (((hi >> (2 * sub)) & 3) << 4)) - 32;
+                const float scale = d * __ldg(&b.scales[half * 8 + sub * 2 + lane / 16]);
+                total += __ldg(x + block * 256 + half * 128 + sub * 32 + lane) * (scale * quant);
+            }
+        }
+    }
+    return total;
+}
+
 __device__ __forceinline__ int dot_q8_words(uint4 w, uint4 x) {
     int dot = __dp4a(static_cast<int>(w.x), static_cast<int>(x.x), 0);
     dot = __dp4a(static_cast<int>(w.y), static_cast<int>(x.y), dot);
@@ -347,8 +400,9 @@ __device__ __forceinline__ unsigned mmq_load_packed_q4(const unsigned* ptr) {
     return q;
 }
 
-template <class W, bool Gated = false>
+template <class W, bool Gated = false, bool ExpandQ4 = false>
 struct WeightTileCodec {
+    static_assert(!ExpandQ4 || (std::is_same_v<W, BlockQ4_KA> && !Gated));
     static constexpr bool universal = requires { typename W::Codec; };
     static constexpr bool q4_32 = std::is_same_v<W, BlockQ4_0> || std::is_same_v<W, BlockQ4_1>;
     static constexpr bool q6_k = std::is_same_v<W, BlockQ6_K>;
@@ -366,9 +420,13 @@ struct WeightTileCodec {
         else if constexpr (q4_32 || std::is_same_v<W, BlockQ8_0>) return 32;
         else return 256;
     }();
-    static constexpr bool packed_nibbles = TileQ4_144<W> || q4_32;
+    static constexpr bool packed_nibbles = !ExpandQ4 && (TileQ4_144<W> || q4_32);
     static constexpr int segments = packed_nibbles || q4_k ? 1 : 2;
     static constexpr bool expanded = segments == 2;
+    static constexpr bool fp16_activation_scale = [] {
+        if constexpr (universal) return W::Codec::kFp16ActivationScale;
+        else return false;
+    }();
 
     template <int Rows, int BK>
     using Tile = std::conditional_t<compact_q6, MmqQ6WeightTile<Rows, BK>,
@@ -392,7 +450,13 @@ struct WeightTileCodec {
         auto* dst = tile.segment(row, slot * segments);
         if constexpr (TileQ4_144<W>) {
             using Q4 = TileQ4Trait<W>;
-            mmq_copy_async<16>(dst, Q4::nibbles(src, sub));
+            if constexpr (ExpandQ4) {
+                const auto packed = Q4::load_nibbles(src, sub);
+                *reinterpret_cast<uint4*>(dst) = unpack_q4_words(packed, 0);
+                *reinterpret_cast<uint4*>(tile.segment(row, slot * 2 + 1)) = unpack_q4_words(packed, 4);
+            } else {
+                mmq_copy_async<16>(dst, Q4::nibbles(src, sub));
+            }
             const float2 scales = Q4::scales(src, sub);
             tile.set_scale(slot, row, scales.x, -scales.y);
         } else if constexpr (q4_k) {
@@ -564,10 +628,10 @@ __device__ __forceinline__ void load_codec_tile(const W* w, typename WeightTileC
     }
 }
 
-template <class W, int BM, int BN, int BK, int Stages = 2, bool Gated = false>
+template <class W, int BM, int BN, int BK, int Stages = 2, bool Gated = false, bool ExpandQ4 = false>
 struct MmqBuffers {
     static_assert(Stages == 1 || Stages == 2);
-    using Codec = WeightTileCodec<W, Gated>;
+    using Codec = WeightTileCodec<W, Gated, ExpandQ4>;
     MmqActivationTile<BM, BK, Codec::affine> xs[Stages];
     typename Codec::template Tile<BN, BK> ws[Stages];
 };
@@ -584,12 +648,12 @@ __device__ __forceinline__ int mmq_copy_row(int row) {
     return row;
 }
 
-template <class W, int BM, int BN, int BK, int Threads, bool Gated = false>
+template <class W, int BM, int BN, int BK, int Threads, bool Gated = false, bool ExpandQ4 = false>
 __device__ __forceinline__ void load_mmq_tile(
     const BlockQ8_1* x, const W* w, MmqActivationTile<BM, BK, WeightTileCodec<W, Gated>::affine>& xs,
-    typename WeightTileCodec<W, Gated>::template Tile<BN, BK>& ws,
-    int m0, int n0, int M, int N, int K, int kb) {
-    using Codec = WeightTileCodec<W, Gated>;
+    typename WeightTileCodec<W, Gated, ExpandQ4>::template Tile<BN, BK>& ws,
+    int m0, int n0, int M, int N, int K, int kb, const int32_t* rows = nullptr, int divisor = 1) {
+    using Codec = WeightTileCodec<W, Gated, ExpandQ4>;
     constexpr int subs = Codec::block_size / 32;
     constexpr bool tail = subs < BK;
     const int slot = threadIdx.x % BK;
@@ -598,10 +662,14 @@ __device__ __forceinline__ void load_mmq_tile(
     const bool valid = !tail || kb + slot < xstride;
     const int first_m = mmq_copy_row<2, BK>(threadIdx.x / BK);
     for (int m = first_m; m < BM; m += Threads / BK) {
-        const auto* src = x + static_cast<int64_t>(min(m0 + m, M - 1)) * xstride + xsub;
+        const int row = min(m0 + m, M - 1);
+        const int source = rows ? rows[row] / divisor : row;
+        const auto* src = x + static_cast<int64_t>(source) * xstride + xsub;
         mmq_copy_async<16, tail>(xs.segment(m, 2 * slot), src->qs, valid);
         mmq_copy_async<16, tail>(xs.segment(m, 2 * slot + 1), src->qs + 4, valid);
-        mmq_copy_async<4, tail>(&xs.scale[slot][m], &src->d, valid);
+        if constexpr (Codec::fp16_activation_scale)
+            xs.scale[slot][m] = valid ? W::Codec::activation_scale(src->d) : 0.f;
+        else mmq_copy_async<4, tail>(&xs.scale[slot][m], &src->d, valid);
         if constexpr (Codec::affine) mmq_copy_async<4, tail>(&xs.sum[slot][m], &src->s_all, valid);
     }
     if constexpr (Codec::universal) {

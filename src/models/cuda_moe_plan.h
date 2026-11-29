@@ -15,7 +15,6 @@ inline int resident_expert_slot(int expert, int experts, std::span<const int32_t
 
 struct GroupedMoePlan {
     std::vector<int> offsets;
-    std::vector<bool> small_rows;
     int largest = 0;
     bool has_small_routes = false;
 
@@ -58,16 +57,12 @@ struct GroupedMoePlan {
         for (int slot = 0; slot < base; ++slot)
             plan.offsets[slot + 1] = plan.offsets[slot] + (counts[slot] >= threshold ? counts[slot] : 0);
         auto next = plan.offsets;
-        plan.small_rows.resize(rows);
         for (size_t route = 0; route < ids.size(); ++route) {
             const int slot = slots[route];
             const bool grouped = slot >= 0 && counts[slot] >= threshold;
             remaining[route] = grouped ? -1 : ids[route];
             if (grouped) order[next[slot]++] = static_cast<int32_t>(route);
-            else if (slot >= 0) {
-                plan.small_rows[route / top_k] = true;
-                plan.has_small_routes = true;
-            }
+            else if (slot >= 0) plan.has_small_routes = true;
         }
         return plan;
     }

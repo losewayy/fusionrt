@@ -930,6 +930,21 @@ void test_cuda_gemma_epilogues(CudaContext& ctx) {
     cuda_ops::rmsnorm_f32(out.ptr<float>(), dw.ptr<float>(), normalized.ptr<float>(), rows, width, eps, ctx.stream());
     auto host = ctx.download(normalized);
     expect_close({host.data<float>(), host.data<float>() + rows * width}, post, 2e-6, 1e-6, "Gemma post RMSNorm");
+    auto mixed = arena.alloc_tensor({rows, width}, DType::F32);
+    auto split = arena.alloc_tensor({rows, width}, DType::F32);
+    for (auto* dst : {&mixed, &split}) {
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst->ptr(), out.ptr(), out.nbytes(),
+                                           cudaMemcpyDeviceToDevice, ctx.stream()));
+    }
+    constexpr float input_scale = 1.41421356f, output_scale = 0.70710678f;
+    cuda_ops::scale_f32(split.ptr<float>(), rows * width, input_scale, ctx.stream());
+    cuda_ops::add_residual_f32(split.ptr<float>(), normalized.ptr<float>(), split.ptr<float>(), rows * width, ctx.stream());
+    cuda_ops::scale_f32(split.ptr<float>(), rows * width, output_scale, ctx.stream());
+    cuda_ops::rmsnorm_mix_f32(out.ptr<float>(), dw.ptr<float>(), mixed.ptr<float>(), rows, width,
+                            eps, input_scale, output_scale, ctx.stream());
+    const auto mix_host = ctx.download(mixed), split_host = ctx.download(split);
+    if (!std::equal(mix_host.data<float>(), mix_host.data<float>() + rows * width, split_host.data<float>()))
+        throw std::runtime_error("Fused RMSNorm mix changes the split epilogue result");
     cuda_ops::softcap_f32(normalized.ptr<float>(), rows * width, cap, ctx.stream());
     for (auto& x : post) x = cap * std::tanh(x / cap);
     host = ctx.download(normalized);

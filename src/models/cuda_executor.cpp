@@ -246,11 +246,19 @@ void CudaExecutor::validate_input_embeddings(std::span<const InputEmbedding> spa
     }
 }
 
+struct CudaExecutor::PrefillReplay {
+    std::vector<std::unique_ptr<CudaGraphExec>> chunks;
+    uint64_t residency = 0;
+    int capacity = 0;
+    bool enabled = true;
+    bool replayed = false;
+};
+
 void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token_ids, int count,
                                          int start_pos, bool use_fused, LayerTrace* layer_trace,
                                          OpTrace* op_trace, bool compute_logits, bool save_prefix_checkpoints,
                                          std::span<const InputEmbedding> inputs_embeds,
-                                         const std::atomic_bool* cancel) {
+                                         const std::atomic_bool* cancel, PrefillReplay* replay) {
     const auto device = ctx.activate();
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
     apply_device_tuning(ctx);
@@ -277,6 +285,18 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     Tensor hidden = cuda_scratch(ctx, {capacity, H});
     const auto& ir = use_fused ? weights_.fused_ir() : weights_.raw_ir();
     CudaIRWorkspace ws(ir);
+    const auto prefix = replay && replay->enabled
+        ? moe_graph_prefix(ir, weights_.moe_layers(), &ws) : std::nullopt;
+    if (replay) replay->replayed = false;
+    if (prefix) {
+        const auto residency = sessions_.expert_residency_generation();
+        if (replay->capacity != capacity || replay->residency != residency) {
+            replay->chunks.clear();
+            replay->capacity = capacity;
+            replay->residency = residency;
+        }
+        replay->chunks.resize(1 + (count - 1) / capacity);
+    }
     std::unique_ptr<CudaOpTimer> timer;
     if (op_trace) timer = std::make_unique<CudaOpTimer>(ir.nodes.size());
     auto& pa = prof_acc();
@@ -331,9 +351,37 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                 weights_.moe_layers(), use_fused, op_trace, timer.get(), last ? layer_trace : nullptr,
                 last && compute_logits, false, nullptr, nextn, nullptr, image_mask);
         } else {
+            std::optional<CudaIRSegment> suffix;
+            if (prefix && replay->enabled) {
+                const auto [cut, boundary] = *prefix;
+                auto& exec = replay->chunks[begin / capacity];
+                try {
+                    if (!exec) {
+                        auto captured = std::make_unique<CudaGraphExec>();
+                        const CudaIRSegment segment{0, cut, ir.input_value, boundary, &hidden, true};
+                        prepare_cuda_ir_capture(ir, ctx, rows, use_fused, false);
+                        captured->capture(ctx.stream(), [&] {
+                            execute_ir_graph_cuda(ir, ws, ctx, hidden, ids, work_.logits, rows, position, position,
+                                nullptr, nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(),
+                                sessions_.gdn(), weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr,
+                                false, false, &segment);
+                        });
+                        exec = std::move(captured);
+                    }
+                } catch (const std::runtime_error& error) {
+                    replay->enabled = false;
+                    std::clog << "CUDA prefill prefix capture failed, using eager: " << error.what() << '\n';
+                }
+                if (exec) {
+                    exec->launch(ctx.stream());
+                    replay->replayed = true;
+                    suffix.emplace(cut, static_cast<int>(ir.nodes.size()), boundary);
+                }
+            }
             execute_ir_graph_cuda(ir, ws, ctx, hidden, ids, work_.logits, rows, position, position,
                 nullptr, nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(),
-                weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, last && compute_logits, false, nullptr, nextn, nullptr, image_mask);
+                weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, last && compute_logits, false,
+                suffix ? &*suffix : nullptr, nextn, nullptr, image_mask);
         }
         if (cancel) ctx.synchronize();
         begin += rows;
@@ -748,8 +796,10 @@ struct CudaExecutor::Bench {
     size_t logits_bytes = 0;
     Tensor args;
     CudaGraphExec graph;
+    PrefillReplay prefill_replay;
     cudaStream_t stream;
     int decode_bucket = -1;
+    bool prefix_captured = false;
     Bench(const MiniGraph& ir, cudaStream_t s) : ws(ir), stream(s) {}
     ~Bench() { (void)cudaStreamSynchronize(stream); }
 };
@@ -769,11 +819,13 @@ int32_t* CudaExecutor::bench_args(Bench& b) { return b.host_args; }
 
 void CudaExecutor::prepare_bench_decode(CudaContext& ctx, Bench& b) { b.args = cuda_scratch(ctx, {3}, DType::I32); }
 
-void CudaExecutor::bench_prefill(CudaContext& ctx, Bench& b, int pp) {
+bool CudaExecutor::bench_prefill(CudaContext& ctx, Bench& b, int pp, bool replay_prefix) {
     const auto device = ctx.activate();
-    execute_prefill_chunks(ctx, b.host_args, pp, 0, true, nullptr, nullptr);
+    execute_prefill_chunks(ctx, b.host_args, pp, 0, true, nullptr, nullptr, true, false, {}, nullptr,
+                         replay_prefix ? &b.prefill_replay : nullptr);
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(b.host_logits.get(), work_.logits.ptr(), b.logits_bytes,
                                        cudaMemcpyDeviceToHost, ctx.stream()));
+    return replay_prefix && b.prefill_replay.replayed;
 }
 
 void CudaExecutor::bench_decode(CudaContext& ctx, Bench& b, int pos, bool graph) {
@@ -787,6 +839,21 @@ void CudaExecutor::bench_decode(CudaContext& ctx, Bench& b, int pos, bool graph)
         weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(), weights_.moe_layers(), true);
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(b.host_logits.get(), work_.logits.ptr(), b.logits_bytes,
                                        cudaMemcpyDeviceToHost, ctx.stream()));
+}
+
+bool CudaExecutor::bench_decode_prefix(CudaContext& ctx, Bench& b, int pos) {
+    const auto device = ctx.activate();
+    set_token(ctx, b.host_args);
+    const MoeDecodeScope moe_decode(&ctx);
+    bool fused = true, has_argmax = false;
+    const bool replayed = run_forward_token_step_cuda(ctx, weights_.config(), weights_.embeddings(),
+        weights_.fused_ir(), b.ws, work_.hidden, work_.logits, work_.token_ids, work_.position,
+        work_.kv_length, nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(),
+        weights_.moe_layers(), b.graph, b.prefix_captured, fused, has_argmax, b.decode_bucket,
+        pos, true, true, false);
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(b.host_logits.get(), work_.logits.ptr(), b.logits_bytes,
+                                       cudaMemcpyDeviceToHost, ctx.stream()));
+    return replayed;
 }
 
 bool CudaExecutor::bench_decode_needs_capture(CudaContext& ctx, const Bench& b, int pos) const {
@@ -805,7 +872,11 @@ void CudaExecutor::capture_bench(CudaContext& ctx, Bench& b, int size_or_pos, bo
 
 void CudaExecutor::launch_bench(CudaContext& ctx, Bench& b) { b.graph.launch(ctx.stream()); }
 
-void CudaExecutor::clear_bench_graph(Bench& b) { b.graph.reset(); }
+void CudaExecutor::clear_bench_graph(Bench& b) {
+    b.graph.reset();
+    b.prefill_replay = {};
+    b.prefix_captured = false;
+}
 
 }  // namespace fusionrt
 #endif

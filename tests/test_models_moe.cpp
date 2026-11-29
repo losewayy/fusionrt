@@ -778,8 +778,8 @@ void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
             const std::array<int32_t, 4> slots{3, 2, 0, 1};
             const auto plan = GroupedMoePlan::build(ids, routes, 1, experts_with_cold, 2, slots, 16,
                 width, width, ctx.scratch_arena(), order.data(), remaining.data());
-            if (!plan || plan->offsets != std::vector<int>{0, 16, 16} || !plan->small_rows[16] ||
-                plan->small_rows[31] || plan->small_rows[32] || remaining[31] != 1 || remaining[32] != 0)
+            if (!plan || plan->offsets != std::vector<int>{0, 16, 16} || !plan->has_small_routes ||
+                remaining[15] != -1 || remaining[16] != 3 || remaining[31] != 1 || remaining[32] != 0)
                 throw std::runtime_error("Grouped MoE threshold or mapped resident plan is incorrect");
             const CudaArena empty;
             if (GroupedMoePlan::build(ids, routes, 1, experts_with_cold, 2, slots, 16,
@@ -842,6 +842,21 @@ void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
             expect_close({replayed.data<float>(), replayed.data<float>() + rows * width},
                          {expected.data<float>(), expected.data<float>() + rows * width}, 1e-6, 1e-6,
                          "Grouped-eligible MoE capture and indexed GEMV");
+        }
+        {
+            auto captured = ctx.upload(input, false);
+            MoeTraceWork graph_observation;
+            CudaGraphExec graph;
+            graph.capture(ctx.stream(), [&] {
+                layer.forward_prefill_cuda(ctx, captured, rows, true, -1, -1, true, &graph_observation, true);
+            });
+            graph.launch(ctx.stream());
+            const auto replayed = ctx.download(captured);
+            if (graph_observation.grouped_routes != rows * layer.cfg.top_k || graph_observation.pcie_d2h_bytes != 0)
+                throw std::runtime_error("Grouped MMQ capture must route all rows on the device");
+            expect_close({replayed.data<float>(), replayed.data<float>() + rows * width},
+                         {expected.data<float>(), expected.data<float>() + rows * width}, 1e-3, 2e-2,
+                         "Device grouped MoE graph and indexed GEMV");
         }
         ctx.set_mmq_crossover_m(crossover);
         ctx.scratch_arena().reset(sm);

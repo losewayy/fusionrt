@@ -1,5 +1,7 @@
 #include "../context_id.h"
 #include "weight_tiles.cuh"
+#include "mmq_stream_k.cuh"
+#include "moe_grouped_mmq.cuh"
 #include "../epilogue/epilogue_common.cuh"
 
 #include <mma.h>
@@ -214,15 +216,18 @@ __device__ __forceinline__ void store_mmq_gated(const float4 (&acc)[WM][8], Bloc
     }
 }
 
-template <typename W, int BM, int BN, int WN, int BK, int WM = BM / 16, bool Gated = false, int Stages = 2>
+template <typename W, int BM, int BN, int WN, int BK, int WM = BM / 16, bool Gated = false,
+          int Stages = 2, bool ExpandQ4 = false>
 __device__ __forceinline__ void mmq_q8_1_tile(const BlockQ8_1* __restrict__ x, const W* __restrict__ w,
     std::conditional_t<Gated, BlockQ8_1, float>* __restrict__ y, int M, int N, int K, int m0, int n0,
-    MmqBuffers<W, BM, BN, BK, Stages, Gated>& storage, bool geglu = false) {
+    MmqBuffers<W, BM, BN, BK, Stages, Gated, ExpandQ4>& storage, bool geglu = false,
+    float* partial = nullptr, int first_k = 0, int last_k = 0,
+    const int32_t* rows = nullptr, int input_divisor = 1, int output_stride = 0) {
     static_assert(!Gated || WN == 4);
     constexpr int fragments = Gated ? 2 * WN : WN;
     constexpr int warps_n = BN / (fragments * 8);
     constexpr int threads = (BM / (WM * 16)) * warps_n * 32;
-    using Codec = WeightTileCodec<W, Gated>;
+    using Codec = WeightTileCodec<W, Gated, ExpandQ4>;
     constexpr bool split_scale = Codec::split_scale;
     constexpr bool min_scale = Codec::affine;
     auto& xs = storage.xs;
@@ -233,24 +238,26 @@ __device__ __forceinline__ void mmq_q8_1_tile(const BlockQ8_1* __restrict__ x, c
     int lane = threadIdx.x % 32, group = lane / 4, word = lane % 4;
     float4 acc[WM][fragments] = {};
 
-    const int end_k = K / 32;
+    const int end_k = last_k ? last_k : K / 32;
     if constexpr (Stages == 2) {
-        load_mmq_tile<W, BM, BN, BK, threads, Gated>(x, w, xs[0], ws[0], m0, n0, M, N, K, 0);
+        load_mmq_tile<W, BM, BN, BK, threads, Gated, ExpandQ4>(x, w, xs[0], ws[0], m0, n0, M, N, K,
+            first_k, rows, input_divisor);
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
     }
-    for (int kb = 0; kb < end_k; kb += BK) {
-        const int stage = (kb / BK) % Stages;
+    for (int kb = first_k; kb < end_k; kb += BK) {
+        const int stage = ((kb - first_k) / BK) % Stages;
         const auto& a = xs[stage];
         const auto& b = ws[stage];
         const bool has_next = kb + BK < end_k;
         if constexpr (Stages == 1) {
-            load_mmq_tile<W, BM, BN, BK, threads, Gated>(x, w, xs[0], ws[0], m0, n0, M, N, K, kb);
+            load_mmq_tile<W, BM, BN, BK, threads, Gated, ExpandQ4>(x, w, xs[0], ws[0], m0, n0, M, N, K,
+                kb, rows, input_divisor);
             asm volatile("cp.async.wait_group 0;" ::: "memory");
             __syncthreads();
         } else if (has_next) {
-            load_mmq_tile<W, BM, BN, BK, threads, Gated>(x, w, xs[1 - stage], ws[1 - stage],
-                                                       m0, n0, M, N, K, kb + BK);
+            load_mmq_tile<W, BM, BN, BK, threads, Gated, ExpandQ4>(x, w, xs[1 - stage], ws[1 - stage],
+                                                       m0, n0, M, N, K, kb + BK, rows, input_divisor);
         }
 
         constexpr bool unroll_slots = !Gated && (WN != 4 || Codec::q5_k) &&
@@ -363,6 +370,16 @@ __device__ __forceinline__ void mmq_q8_1_tile(const BlockQ8_1* __restrict__ x, c
         if (geglu) store_mmq_gated<true>(acc, y, M, N, m0 + warp_m, n0 + warp_n / 2, lane);
         else store_mmq_gated<false>(acc, y, M, N, m0 + warp_m, n0 + warp_n / 2, lane);
     } else {
+        if (partial) {
+            y = partial;
+            m0 = n0 = 0;
+            M = BM;
+            N = BN;
+        }
+        const int stride = output_stride ? output_stride : N;
+        const auto out_row = [&](int row) -> int64_t {
+            return static_cast<int64_t>(rows ? rows[row] : row) * stride;
+        };
         #pragma unroll
         for (int mi = 0; mi < WM; ++mi) {
             int i0 = m0 + warp_m + mi * 16 + group, i1 = i0 + 8;
@@ -372,15 +389,15 @@ __device__ __forceinline__ void mmq_q8_1_tile(const BlockQ8_1* __restrict__ x, c
                 const auto& f = acc[mi][ni];
                 if constexpr (BN >= 64) {
                     if (N % 2 == 0 && reinterpret_cast<uintptr_t>(y) % alignof(float2) == 0) {
-                        if (i0 < M && j0 < N) *reinterpret_cast<float2*>(y + static_cast<int64_t>(i0) * N + j0) = make_float2(f.x, f.y);
-                        if (i1 < M && j0 < N) *reinterpret_cast<float2*>(y + static_cast<int64_t>(i1) * N + j0) = make_float2(f.z, f.w);
+                        if (i0 < M && j0 < N) *reinterpret_cast<float2*>(y + out_row(i0) + j0) = make_float2(f.x, f.y);
+                        if (i1 < M && j0 < N) *reinterpret_cast<float2*>(y + out_row(i1) + j0) = make_float2(f.z, f.w);
                         continue;
                     }
                 }
-                if (i0 < M && j0 < N) y[static_cast<int64_t>(i0) * N + j0] = f.x;
-                if (i0 < M && j1 < N) y[static_cast<int64_t>(i0) * N + j1] = f.y;
-                if (i1 < M && j0 < N) y[static_cast<int64_t>(i1) * N + j0] = f.z;
-                if (i1 < M && j1 < N) y[static_cast<int64_t>(i1) * N + j1] = f.w;
+                if (i0 < M && j0 < N) y[out_row(i0) + j0] = f.x;
+                if (i0 < M && j1 < N) y[out_row(i0) + j1] = f.y;
+                if (i1 < M && j0 < N) y[out_row(i1) + j0] = f.z;
+                if (i1 < M && j1 < N) y[out_row(i1) + j1] = f.w;
             }
         }
     }
@@ -400,40 +417,106 @@ __device__ __forceinline__ void mmq_swizzle(int& mt, int& nt, int rows_total, in
     }
 }
 
-template <typename W, int BM, int BN, int WN, int BK = 4, int WM = BM / 16, int Stages = 2>
+template<class W>
+struct MmqStreamTile {
+    using Weight = W;
+    static constexpr int m = 128, n = 128, bk = 4, wm = 4, wn = 2;
+    static constexpr int threads = (m / (wm * 16)) * (n / (wn * 8)) * 32;
+    using Storage = MmqBuffers<W, m, n, bk, 1>;
+
+    __device__ static void swizzle(int& mt, int& nt, int rows, int cols) {
+        mmq_swizzle<W, m>(mt, nt, rows, cols);
+    }
+
+    __device__ static void run(const BlockQ8_1* x, const W* w, float* y, int M, int N, int K,
+                               int mt, int nt, Storage& storage, float* partial, int first, int last) {
+        mmq_q8_1_tile<W, m, n, wn, bk, wm, false, 1>(x, w, y, M, N, K, mt * m, nt * n, storage,
+            false, partial, first * bk, last * bk);
+    }
+};
+
+template<class W>
+bool try_mmq_stream_k(const BlockQ8_1* x, const W* w, float* y, int M, int N, int K,
+                      const CostHardware& hw, const cost_detail::MmqTile& base, int resident,
+                      CudaArena* scratch, cudaStream_t stream) {
+    using Tile = MmqStreamTile<W>;
+    constexpr auto values = Tile::m * Tile::n;
+    static_assert(sizeof(typename Tile::Storage) <= 48 * 1024);
+    const int workers = hw.sm_count;
+    if (!scratch || workers <= 1 || resident != 1 || base.m != Tile::m || base.n != Tile::n ||
+        base.warp_m != Tile::wm || base.warp_n != Tile::wn ||
+        !hw.mmq_measurements.empty() || K < 2 * 256) return false;
+    const auto grid = matrix_grid(M, N, Tile::m, Tile::n);
+    const int64_t tiles = int64_t{grid.x} * grid.y;
+    const int stages = K / (32 * Tile::bk);
+    if (tiles * stages < workers) return false;
+    const int64_t slots = static_cast<int64_t>(workers) * resident;
+    const auto padded = cost_detail::ceil_div(tiles, slots) * slots;
+    if (tiles >= padded * 0.9) return false;
+    const auto aligned = fusionrt::detail::checked_align_up(scratch->used(), size_t{256});
+    const auto bytes = static_cast<size_t>(workers) * values * sizeof(float);
+    if (aligned > scratch->capacity() || bytes > scratch->capacity() - aligned) return false;
+    auto rewind = scratch->scoped_rewind();
+    auto* partial = static_cast<float*>(scratch->alloc(bytes));
+    const MmqStreamKPlan plan{static_cast<int>(grid.x), static_cast<int>(grid.y), stages, workers};
+    k_mmq_stream_k<Tile><<<workers, Tile::threads, 0, stream>>>(x, w, y, partial, M, N, K, plan);
+    k_mmq_stream_k_fixup<Tile><<<workers - 1, 256, 0, stream>>>(y, partial, M, N, plan);
+    return true;
+}
+
+template <typename W, int BM, int BN, int WN, int BK = 4, int WM = BM / 16, int Stages = 2, bool ExpandQ4 = false>
 __device__ __forceinline__ void mmq_q8_1_block(const BlockQ8_1* x, const W* w, float* y, int M, int N, int K) {
-    using Buffers = MmqBuffers<W, BM, BN, BK, Stages>;
+    using Buffers = MmqBuffers<W, BM, BN, BK, Stages, false, ExpandQ4>;
     int mt = blockIdx.y;
     int nt = blockIdx.x;
     mmq_swizzle<W, BM>(mt, nt, gridDim.y, gridDim.x);
     if constexpr (sizeof(Buffers) > 48 * 1024) {
         extern __shared__ __align__(16) unsigned char mmq_smem[];
         auto& storage = *reinterpret_cast<Buffers*>(mmq_smem);
-        mmq_q8_1_tile<W, BM, BN, WN, BK, WM, false, Stages>(x, w, y, M, N, K, mt * BM, nt * BN, storage);
+        mmq_q8_1_tile<W, BM, BN, WN, BK, WM, false, Stages, ExpandQ4>(x, w, y, M, N, K, mt * BM, nt * BN, storage);
     } else {
         __shared__ Buffers storage;
-        mmq_q8_1_tile<W, BM, BN, WN, BK, WM, false, Stages>(x, w, y, M, N, K, mt * BM, nt * BN, storage);
+        mmq_q8_1_tile<W, BM, BN, WN, BK, WM, false, Stages, ExpandQ4>(x, w, y, M, N, K, mt * BM, nt * BN, storage);
     }
 }
 
-template <typename W, int BM, int BN, int WN, int BK, int WM, int Stages>
+template <typename W, int BM, int BN, int WN, int BK, int WM, int Stages, bool ExpandQ4 = false>
 __global__ void k_mmq_q8_1(const BlockQ8_1* x, const W* w, float* y, int M, int N, int K) {
-    mmq_q8_1_block<W, BM, BN, WN, BK, WM, Stages>(x, w, y, M, N, K);
+    mmq_q8_1_block<W, BM, BN, WN, BK, WM, Stages, ExpandQ4>(x, w, y, M, N, K);
 }
 
-template <typename W, int BM, int BN, int WN, int BK, int WM, int Stages>
+template <typename W, int BM, int BN, int WN, int BK, int WM, int Stages, bool ExpandQ4 = false>
 __global__ __maxnreg__(128) void k_mmq_q8_1_wide(const BlockQ8_1* x, const W* w, float* y, int M, int N, int K) {
-    mmq_q8_1_block<W, BM, BN, WN, BK, WM, Stages>(x, w, y, M, N, K);
+    mmq_q8_1_block<W, BM, BN, WN, BK, WM, Stages, ExpandQ4>(x, w, y, M, N, K);
 }
 
-template <typename W, int BM, int BN, int WN, int BK, int WM, int Stages>
+template<class W>
+__global__ __launch_bounds__(128)
+void k_mmq_expert_tiles(const BlockQ8_1* x, const W* w, float* y, const int* counts, const int32_t* order,
+                        int M, int N, int K, int input_divisor, int output_stride) {
+    constexpr int BM = 32, BN = 64, WN = 2, BK = 4, WM = 2;
+    using Storage = MmqBuffers<W, BM, BN, BK>;
+    static_assert(sizeof(Storage) <= 48 * 1024);
+    const int expert = blockIdx.y, count = min(M, counts[expert]);
+    const int n0 = blockIdx.x * BN;
+    const auto* mapped_rows = order + static_cast<int64_t>(expert) * M;
+    const auto* weight = w + static_cast<int64_t>(expert) * N * (K / WeightTileCodec<W>::block_size);
+    __shared__ Storage storage;
+    for (int m0 = 0; m0 < count; m0 += BM) {
+        mmq_q8_1_tile<W, BM, BN, WN, BK, WM>(x, weight, y, count, N, K, m0, n0, storage,
+            false, nullptr, 0, 0, mapped_rows, input_divisor, output_stride);
+        if (m0 + BM < count) __syncthreads();
+    }
+}
+
+template <typename W, int BM, int BN, int WN, int BK, int WM, int Stages, bool ExpandQ4 = false>
 constexpr auto mmq_kernel() {
     // The 256-thread wide tile can fit two CTAs within the register budget.
     // Q6 keeps its natural register allocation to avoid spills.
-    if constexpr (Stages == 1 && WM == 8 && !WeightTileCodec<W>::compact_q6)
-        return k_mmq_q8_1_wide<W, BM, BN, WN, BK, WM, Stages>;
+    if constexpr (ExpandQ4 || (Stages == 1 && WM == 8 && !WeightTileCodec<W>::compact_q6))
+        return k_mmq_q8_1_wide<W, BM, BN, WN, BK, WM, Stages, ExpandQ4>;
     else
-        return k_mmq_q8_1<W, BM, BN, WN, BK, WM, Stages>;
+        return k_mmq_q8_1<W, BM, BN, WN, BK, WM, Stages, ExpandQ4>;
 }
 
 template <typename W, int BM, int InterTile, int WM>
@@ -557,11 +640,12 @@ constexpr MmqCandidate<W> mmq_candidate() {
     } else {
         constexpr auto t = cost_detail::mmq_tiles[static_cast<unsigned>(Config)];
         constexpr int threads = t.warps() * 32;
-        constexpr int bytes = sizeof(MmqBuffers<W, t.m, t.n, t.k_groups, t.stages>);
+        constexpr bool expand = Config == MmqTileConfig::M128N128Expanded;
+        constexpr int bytes = sizeof(MmqBuffers<W, t.m, t.n, t.k_groups, t.stages, false, expand>);
         constexpr int dynamic = bytes > 48 * 1024 ? bytes : 0;
         static_assert(t.stages != 1 || dynamic == 0);
         static_assert(Config != MmqTileConfig::M16N32 || dynamic == 0);
-        constexpr auto kernel = mmq_kernel<W, t.m, t.n, t.warp_n, t.k_groups, t.warp_m, t.stages>();
+        constexpr auto kernel = mmq_kernel<W, t.m, t.n, t.warp_n, t.k_groups, t.warp_m, t.stages, expand>();
         return {bytes,
             [](int optin) {
                 if (bytes > optin) return 0;
@@ -608,6 +692,7 @@ constexpr auto mmq_candidate_table() {
     add.template operator()<M128N96Single, wide>();
     add.template operator()<M128N128Single, wide>();
     add.template operator()<M128N128SingleW2, wide>();
+    add.template operator()<M128N128Expanded, std::is_same_v<W, BlockQ4_KA>>();
     return candidates;
 }
 
@@ -637,7 +722,7 @@ const cost_detail::MmqResidency& mmq_residency() {
 
 template <typename W>
 void launch_mmq(const void* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream,
-                const CostHardware& hw) {
+                const CostHardware& hw, CudaArena* scratch) {
     if constexpr (WeightTileCodec<W>::split_scale || std::is_same_v<W, BlockQ8_A>) {
         if (M < 0 || N < 0) throw std::invalid_argument("Invalid MMQ output dimensions");
         if (M == 0 || N == 0) return;
@@ -674,6 +759,10 @@ void launch_mmq(const void* x, const void* w, float* y, int M, int N, int K, cud
     if (tile == MmqTileConfig::Invalid)
         throw std::runtime_error("No eligible CUDA MMQ tile for the requested shape and shared memory limit");
     const auto id = static_cast<unsigned>(tile);
+    if constexpr (std::is_same_v<W, BlockQ4_KA> || std::is_same_v<W, BlockQ6_A> || std::is_same_v<W, BlockQ6_K>) {
+        if (try_mmq_stream_k(qx, qw, y, M, N, K, hw, cost_detail::mmq_tiles[id],
+                            (*residency.active_ctas)[id], scratch, stream)) return;
+    }
     candidates[id].launch(qx, qw, y, M, N, K, stream);
 }
 
@@ -782,6 +871,20 @@ __global__ void k_rmsnorm_or_copy_to_f16(const float* __restrict__ x,
 
 }  // namespace
 
+void launch_mmq_expert_tiles(const BlockQ8_1* x, const Tensor& w, float* y, const int* counts,
+                            const int32_t* order, int M, int divisor, int stride, cudaStream_t stream) {
+    const int n = static_cast<int>(w.shape[1]), k = static_cast<int>(w.shape[2]);
+    const dim3 grid((n - 1) / 64 + 1, static_cast<unsigned>(w.shape[0]));
+    switch (w.dtype) {
+#define FUSIONRT_MMQ_EXPERT(type, block, stem, alignment, wide) \
+        case DType::type: return k_mmq_expert_tiles<block><<<grid, 128, 0, stream>>>( \
+            x, w.ptr<block>(), y, counts, order, M, n, k, divisor, stride);
+        FUSIONRT_TUNED_MMQ_FORMATS(FUSIONRT_MMQ_EXPERT)
+#undef FUSIONRT_MMQ_EXPERT
+        default: throw std::invalid_argument("Unsupported indexed expert MMQ dtype");
+    }
+}
+
 namespace matmul {
 
 void launch_gemm_tiled_f32(const float* x, const float* w, float* y,
@@ -848,7 +951,7 @@ void prepare_mmq_capture(DType dtype, bool gated) {
 
 void mmq_q4_a_q8_1(const void* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream,
                      const CostHardware& hw) {
-    launch_mmq<BlockQ4_A>(x, w, y, M, N, K, stream, hw);
+    launch_mmq<BlockQ4_A>(x, w, y, M, N, K, stream, hw, nullptr);
 }
 
 void mmq_gated_q8_1(const void* x_q8, const void* w, DType weight_dtype, void* out_q8,
@@ -901,32 +1004,43 @@ void codec_mmq_q8_1(const void* x, const void* w, DType dtype, float* y, int M, 
 
 void mmq_q8_a_q8_1(const void* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream,
                      const CostHardware& hw) {
-    launch_mmq<BlockQ8_A>(x, w, y, M, N, K, stream, hw);
+    launch_mmq<BlockQ8_A>(x, w, y, M, N, K, stream, hw, nullptr);
 }
 
 void mmq_q6_k_q8_1(const void* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream,
                      const CostHardware& hw) {
-    launch_mmq<BlockQ6_K>(x, w, y, M, N, K, stream, hw);
+    launch_mmq<BlockQ6_K>(x, w, y, M, N, K, stream, hw, nullptr);
 }
 
 void mmq_q4_k_q8_1(const void* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream,
                      const CostHardware& hw) {
-    launch_mmq<BlockQ4_K>(x, w, y, M, N, K, stream, hw);
+    launch_mmq<BlockQ4_K>(x, w, y, M, N, K, stream, hw, nullptr);
 }
 
 void mmq_q4_ka_q8_1(const void* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream,
                      const CostHardware& hw) {
-    launch_mmq<BlockQ4_KA>(x, w, y, M, N, K, stream, hw);
+    launch_mmq<BlockQ4_KA>(x, w, y, M, N, K, stream, hw, nullptr);
 }
 
 void mmq_q6_a_q8_1(const void* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream,
                      const CostHardware& hw) {
-    launch_mmq<BlockQ6_A>(x, w, y, M, N, K, stream, hw);
+    launch_mmq<BlockQ6_A>(x, w, y, M, N, K, stream, hw, nullptr);
 }
 
 void mmq_q5_k_q8_1(const void* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream,
                      const CostHardware& hw) {
-    launch_mmq<BlockQ5_K>(x, w, y, M, N, K, stream, hw);
+    launch_mmq<BlockQ5_K>(x, w, y, M, N, K, stream, hw, nullptr);
+}
+
+void mmq_tuned_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,
+                    cudaStream_t stream, const CostHardware& hw, CudaArena* scratch) {
+    switch (dtype) {
+#define FUSIONRT_MMQ_LAUNCH(type, block, stem, alignment, wide) \
+        case DType::type: return launch_mmq<block>(x, w, y, M, N, K, stream, hw, scratch);
+        FUSIONRT_TUNED_MMQ_FORMATS(FUSIONRT_MMQ_LAUNCH)
+#undef FUSIONRT_MMQ_LAUNCH
+        default: throw std::invalid_argument("Unsupported tuned CUDA MMQ dtype");
+    }
 }
 
 void dequantize_to_f16(const void* w, DType dt, uint16_t* out_f16, int N, int K, cudaStream_t stream) {

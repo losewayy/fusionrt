@@ -393,7 +393,8 @@ inline MoeKvPlacement select_moe_kv_precision(std::span<const MoeLayerCost> laye
     X(M128N64Single, 14, "m128n64k128-w4x2-s1", 128, 64, 4, 2, 4, 1) \
     X(M128N96Single, 15, "m128n96k128-w4x2-s1", 128, 96, 4, 2, 4, 1) \
     X(M128N128Single, 16, "m128n128k128-w8x2-s1", 128, 128, 8, 2, 4, 1) \
-    X(M128N128SingleW2, 17, "m128n128k128-w4x2-s1", 128, 128, 4, 2, 4, 1)
+    X(M128N128SingleW2, 17, "m128n128k128-w4x2-s1", 128, 128, 4, 2, 4, 1) \
+    X(M128N128Expanded, 18, "m128n128k128-w4x4-s1-expanded", 128, 128, 4, 4, 4, 1)
 
 enum class MmqTileConfig : uint8_t {
 #define FUSIONRT_MMQ_ENUM(name, ordinal, key, m, n, wm, wn, k, stages) name = ordinal,
@@ -594,6 +595,11 @@ inline MmqTileConfig select_mmq_tile(const CostHardware& hw, int M, int N, int K
         const auto& tile = mmq_tiles[i];
         const int shared = shared_for(i);
         if (!viable(i, shared)) continue;
+        const auto id = static_cast<MmqTileConfig>(i);
+        const double observed = measured[i];
+        const bool expanded = id == MmqTileConfig::M128N128Expanded;
+        // Version 1 races lack the expanded tile. Require a measurement for it.
+        if (expanded && observed == 0.0) continue;
         const int warps = tile.warps();
         const auto resident_ctas = residency ? residency->ctas_per_sm(i, hw.shared_bytes_per_sm, shared) : 0;
         if (residency && resident_ctas == 0) continue;
@@ -659,15 +665,14 @@ inline MmqTileConfig select_mmq_tile(const CostHardware& hw, int M, int N, int K
             const double memory_us = std::max(hbm_us, l2_us);
             time_us = supports_async ? std::max(memory_us, compute_us) : memory_us + compute_us;
         }
-        if (time_us < best_us) {
+        if (!expanded && time_us < best_us) {
             best_us = time_us;
-            best = static_cast<MmqTileConfig>(i);
+            best = id;
         }
-        const double observed = measured[i];
         complete_measurements &= observed > 0.0;
         if (observed > 0.0 && (observed < measured_best_us ||
             (observed == measured_best_us && time_us < measured_best_estimate))) {
-            measured_best = static_cast<MmqTileConfig>(i);
+            measured_best = id;
             measured_best_us = observed;
             measured_best_estimate = time_us;
         }
@@ -744,12 +749,12 @@ inline int select_decode_splits(const CostHardware& hw, int kv_len, int blocks_p
 
 enum class ColdExpertPath { CpuInPlace, PcieStream };
 
-inline ColdExpertPath select_cold_expert_path(const CostHardware& hw, size_t expert_bytes) {
-    if (expert_bytes == 0 || hw.cpu_q4_gemv_gbps <= 0 || hw.pcie_h2d_gbps <= 0 || hw.hbm_bw_gbps <= 0) {
+inline ColdExpertPath select_cold_expert_path(const CostHardware& hw, size_t expert_bytes, int cpu_passes = 1) {
+    if (expert_bytes == 0 || cpu_passes <= 0 || hw.cpu_q4_gemv_gbps <= 0 || hw.pcie_h2d_gbps <= 0 || hw.hbm_bw_gbps <= 0) {
         return ColdExpertPath::CpuInPlace;
     }
     const double bytes = static_cast<double>(expert_bytes);
-    const double cpu_s = bytes / (hw.cpu_q4_gemv_gbps * 1e9);
+    const double cpu_s = cpu_passes * bytes / (hw.cpu_q4_gemv_gbps * 1e9);
     const double pcie_s = hw.pcie_latency_us * 1e-6 + bytes / (hw.pcie_h2d_gbps * 1e9) +
                           bytes / (hw.hbm_bw_gbps * 1e9);
     return pcie_s < cpu_s ? ColdExpertPath::PcieStream : ColdExpertPath::CpuInPlace;

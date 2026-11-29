@@ -87,6 +87,7 @@ struct CudaIRSegment {
     int input_value;
     int boundary_value = -1;
     Tensor* boundary = nullptr;
+    bool device_moe_routing = false;
 };
 
 struct GdnReplay {

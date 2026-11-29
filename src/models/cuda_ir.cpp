@@ -179,16 +179,13 @@ void execute_ir_graph_cuda(
         ple = cuda_scratch(ctx, {M, cols});
         auto ple_scratch = scratch.scoped_rewind();
         auto projected = cuda_scratch(ctx, {M, cols});
-        auto normalized = cuda_scratch(ctx, {M, cols});
         dispatch_linear(ctx, x_input.ptr<float>(), *g.gemma_inputs.projection, projected.ptr<float>(), M, cols, H, use_fused, all_logits, prep ? &prep->linear : nullptr);
-        // Absorb the 1/sqrt(H) projection scale into the RMSNorm epsilon.
-        cuda_ops::rmsnorm_f32(projected.ptr<float>(), g.gemma_inputs.norm->ptr<float>(), normalized.ptr<float>(),
-                              elements / width, width, g.gemma_input_eps * H, ctx.stream());
         cuda_ops::embed_lookup_f32(embedding->ptr(), embedding->dtype, token_ids.ptr<int32_t>(),
                                   ple.ptr<float>(), M, cols, static_cast<int>(embedding->shape[0]), ctx.stream());
-        cuda_ops::scale_f32(ple.ptr<float>(), elements, std::sqrt(static_cast<float>(width)), ctx.stream());
-        cuda_ops::add_residual_f32(ple.ptr<float>(), normalized.ptr<float>(), ple.ptr<float>(), elements, ctx.stream());
-        cuda_ops::scale_f32(ple.ptr<float>(), elements, 0.7071067811865475f, ctx.stream());
+        // Absorb the 1/sqrt(H) projection scale into the RMSNorm epsilon.
+        cuda_ops::rmsnorm_mix_f32(projected.ptr<float>(), g.gemma_inputs.norm->ptr<float>(), ple.ptr<float>(),
+            elements / width, width, g.gemma_input_eps * H, std::sqrt(static_cast<float>(width)),
+            0.7071067811865475f, ctx.stream());
         if constexpr (Observe) observer->end_ple();
     }
 
@@ -329,8 +326,8 @@ void execute_ir_graph_cuda(
                                                   ctx.stream(), ctx.preferred_gemv_geometry());
                         } else {
                             if constexpr (Observe) CudaLinearObservation::record(linear, CudaLinearExecution::Int8Tensor);
-                            prefill_mmq(w.dtype)(in_p, w.ptr(), out, rows, cols, node.input_cols,
-                                                 ctx.stream(), ctx.cost_hardware());
+                            cuda_ops::mmq_tuned_q8_1(in_p, w.ptr(), w.dtype, out, rows, cols, node.input_cols,
+                                                    ctx.stream(), ctx.cost_hardware(), all_logits ? nullptr : &scratch);
                         }
                     };
                     const Tensor& w = *node.weight;
@@ -678,7 +675,7 @@ void execute_ir_graph_cuda(
                     quantize(gate_up, q8, rows, node.input_cols, ctx.stream());
                     decode_gemv(node.weight->dtype)(q8, node.weight->ptr(), out, node.output_cols, node.input_cols, ctx.stream(),
                                                ctx.preferred_gemv_geometry());
-                } else if (auto mmq = rows >= ctx.mmq_crossover_m() ? prefill_mmq(node.weight->dtype) : nullptr) {
+                } else if (rows >= ctx.mmq_crossover_m() && prefill_mmq(node.weight->dtype)) {
                     if constexpr (Observe) CudaLinearObservation::record(linear, CudaLinearExecution::Int8Tensor);
                     const void* q8 = input.ptr();
                     if (input.dtype != DType::Q8_1) {
@@ -686,8 +683,8 @@ void execute_ir_graph_cuda(
                         quantize(gate_up, quantized, rows, node.input_cols, ctx.stream());
                         q8 = quantized;
                     }
-                    mmq(q8, node.weight->ptr(), out, rows, node.output_cols, node.input_cols,
-                        ctx.stream(), ctx.cost_hardware());
+                    cuda_ops::mmq_tuned_q8_1(q8, node.weight->ptr(), node.weight->dtype, out, rows, node.output_cols,
+                        node.input_cols, ctx.stream(), ctx.cost_hardware(), all_logits ? nullptr : &arena);
                 } else {
                     Tensor act = cuda_scratch(ctx, {rows, node.input_cols});
                     (geglu ? cuda_ops::geglu_interleaved_f32 : cuda_ops::swiglu_interleaved_f32)(gate_up, act.ptr<float>(), rows, node.input_cols, ctx.stream());
@@ -708,7 +705,8 @@ void execute_ir_graph_cuda(
                 const auto& L = moe_layers[static_cast<size_t>(node.layer_index)];
                 const bool trace_routes = ctx.moe_route_trace && ctx.moe_route_trace->enabled_for(&moe_layers);
                 const int index = trace_routes || (rows == 1 && !(segment && segment->boundary)) ? node.layer_index : -1;
-                L.forward_prefill_cuda(ctx, x_v, rows, use_fused, index, trace_routes ? start_pos : -1, !all_logits, observed ? &observed->moe : nullptr);
+                L.forward_prefill_cuda(ctx, x_v, rows, use_fused, index, trace_routes ? start_pos : -1,
+                    !all_logits, observed ? &observed->moe : nullptr, segment && segment->device_moe_routing);
                 break;
             }
         }

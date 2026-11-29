@@ -11,7 +11,7 @@
 namespace fusionrt {
 
 // Bump when the production codec-MMQ implementation or candidate IDs change.
-inline constexpr std::string_view kMmqCalibrationImplementation = "fusionrt.codec-mmq-int8.v1";
+inline constexpr std::string_view kMmqCalibrationImplementation = "fusionrt.codec-mmq-int8.v2";
 
 struct DeviceIdentity {
     std::optional<Backend> backend{};

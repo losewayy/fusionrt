@@ -1,5 +1,6 @@
 #include "fusionrt/models.h"
 #include "cuda_executor.h"
+#include "cuda_profile.h"
 #include "../core/moe_route_trace.h"
 #include "../core/spec_cost.h"
 
@@ -554,7 +555,10 @@ std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int
 
     auto bench = executor_->begin_bench(ctx, pp);
     auto* host_args = executor_->bench_args(*bench);
+    const bool graph_prefix = use_graph && !executor_->can_use_cuda_graph() &&
+        executor_->has_graph_prefix(true) && !prof_acc().enabled && !ctx.moe_route_trace;
     use_graph = use_graph && executor_->can_use_cuda_graph();
+    bool prefix_replayed = false;
     const auto capture = [&](int position, bool prefill) {
         if (!use_graph) return;
         try {
@@ -576,7 +580,10 @@ std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int
             ctx.synchronize();
             auto start = Clock::now();
             if (use_graph) executor_->launch_bench(ctx, *bench);
-            else executor_->bench_prefill(ctx, *bench, pp);
+            else {
+                const bool replayed = executor_->bench_prefill(ctx, *bench, pp, graph_prefix);
+                if (rep >= 0) prefix_replayed |= replayed;
+            }
             ctx.synchronize();
             if (rep >= 0) {
                 auto& s = results[rep];
@@ -617,7 +624,10 @@ std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int
                 if (use_graph && pos && executor_->bench_decode_needs_capture(ctx, *bench, decode_prefix + pos))
                     capture(decode_prefix + pos, false);
                 if (use_graph) executor_->launch_bench(ctx, *bench);
-                else executor_->bench_decode(ctx, *bench, decode_prefix + pos, false);
+                else if (graph_prefix) {
+                    const bool replayed = executor_->bench_decode_prefix(ctx, *bench, decode_prefix + pos);
+                    if (rep >= 0) prefix_replayed |= replayed;
+                } else executor_->bench_decode(ctx, *bench, decode_prefix + pos, false);
                 ctx.synchronize();
             }
             if (rep >= 0) {
@@ -645,7 +655,7 @@ std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int
             (void)executor_->prefill_cuda_impl(ctx, prompt.data(), pp, 0, true, nullptr, trace);
         }
     }
-    for (auto& result : results) result.used_cuda_graph = use_graph;
+    for (auto& result : results) result.used_cuda_graph = use_graph || prefix_replayed;
     return results;
 }
 

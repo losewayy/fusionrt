@@ -30,9 +30,11 @@ public:
     int prefill_batch_limit(CudaContext&, bool verify = false) const;
     static void validate_input_embeddings(std::span<const InputEmbedding>, size_t tokens, int width);
     void ensure_kv(CudaContext&, int first_write, int tokens);
+    struct PrefillReplay;
     void execute_prefill_chunks(CudaContext&, const int32_t*, int count, int start_pos, bool fused,
                                 LayerTrace*, OpTrace*, bool compute_logits = true, bool checkpoint_pages = false,
-                                std::span<const InputEmbedding> = {}, const std::atomic_bool* cancel = nullptr);
+                                std::span<const InputEmbedding> = {}, const std::atomic_bool* cancel = nullptr,
+                                PrefillReplay* = nullptr);
     std::vector<float> prefill_cuda_impl(CudaContext&, const int32_t*, int count, int start_pos, bool fused,
                                        LayerTrace* = nullptr, OpTrace* = nullptr, bool checkpoint_pages = false,
                                        std::span<const InputEmbedding> = {}, const std::atomic_bool* cancel = nullptr);
@@ -68,8 +70,9 @@ public:
     Request<Bench> begin_bench(CudaContext&, int pp);
     int32_t* bench_args(Bench&);
     void prepare_bench_decode(CudaContext&, Bench&);
-    void bench_prefill(CudaContext&, Bench&, int pp);
+    bool bench_prefill(CudaContext&, Bench&, int pp, bool replay_prefix = false);
     void bench_decode(CudaContext&, Bench&, int pos, bool graph);
+    bool bench_decode_prefix(CudaContext&, Bench&, int pos);
     bool bench_decode_needs_capture(CudaContext&, const Bench&, int pos) const;
     void capture_bench(CudaContext&, Bench&, int size_or_pos, bool prefill);
     void launch_bench(CudaContext&, Bench&);

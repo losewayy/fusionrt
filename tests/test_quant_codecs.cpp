@@ -339,7 +339,8 @@ void test_cuda_codec_int8(CudaContext& ctx) {
         std::vector<float> rounded(values.size());
         for (size_t i = 0; i < rounded.size(); ++i) {
             const auto& b = qblocks[i / 32];
-            rounded[i] = b.d * reinterpret_cast<const int8_t*>(b.qs)[i % 32];
+            const float d = f.type == DType::PTQ1_0 ? fp16_to_fp32(fp32_to_fp16(b.d)) : b.d;
+            rounded[i] = d * reinterpret_cast<const int8_t*>(b.qs)[i % 32];
         }
         double format_gemv = 0.0, format_mmq = 0.0;
         for (const int rows : {1, 2, 3, 4, 8, 16, 17, 37, 129, 256}) {

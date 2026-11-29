@@ -251,7 +251,7 @@ OpTiming ple_input_work(const MiniGraph& graph, int rows, const CudaNodeObservat
     work.flops = 2 * values * graph.hidden_size + 8 * values + 2 * (values / width);
     work.bytes = weights.projection->nbytes() + weights.norm->nbytes() +
                  rows * row_nbytes(weights.token_embeddings->dtype, cols) +
-                 sizeof(float) * (int64_t{rows} * graph.hidden_size + 11 * values) + rows * sizeof(int32_t);
+                 sizeof(float) * (int64_t{rows} * graph.hidden_size + 5 * values) + rows * sizeof(int32_t);
     if (observation.linear.execution == CudaLinearExecution::CublasFp16)
         work.bytes += 2 * sizeof(uint16_t) * (int64_t{rows} * graph.hidden_size +
             (weights.projection->dtype == DType::F16 ? 0 : cols * graph.hidden_size));

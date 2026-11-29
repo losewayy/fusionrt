@@ -533,11 +533,14 @@ __device__ __forceinline__ unsigned attention_mask_pair(unsigned x, int col, int
 template <int HD, int Warps, typename Cache>
 struct OnlineAttentionTile {
     static constexpr bool Async = std::is_same_v<Cache, half> && HD != 512;
-    static constexpr int Q = 16 * Warps, K = std::max(16, 4096 / HD);
+    // Pair warps for wide heads. Both compute the same scores, but each keeps
+    // only half of the FP32 output accumulators and shares the staged K/V.
+    static constexpr int ValueSlices = HD == 512 ? 2 : 1;
+    static constexpr int Q = 16 * Warps / ValueSlices, K = std::max(16, 4096 / HD);
     static constexpr int Stage = 2 * K * HD;
-    // Keep half the F16 query beside K/V. HD512 uses one stage to stay within 48 KiB.
-    // The register-backed half uses the first stage only until its initial load.
-    static constexpr int SharedQ = (Async && HD == 256) || HD == 512 ? HD / 2 : 0;
+    // Wide heads keep Q in shared memory beside a single K/V stage. For
+    // HD256 the register-backed half uses the first stage until its initial load.
+    static constexpr int SharedQ = HD == 512 ? HD : Async && HD == 256 ? HD / 2 : 0;
     static constexpr size_t Bytes = std::max(Q * HD, Q * SharedQ + (Async ? 2 : 1) * Stage) * sizeof(half);
 };
 
@@ -548,11 +551,14 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
                                                   int rows, int nq, int nkv, int start, float scale, half* sh, int sliding_window) {
     using Tile = OnlineAttentionTile<HD, Warps, Cache>;
     constexpr int Q = Tile::Q, K = Tile::K, SharedQ = Tile::SharedQ;
+    constexpr int ValueFragments = HD / (8 * Tile::ValueSlices);
     auto* const kv = sh + Q * SharedQ;
     constexpr bool HalfQK = HD == 256;
-    constexpr bool PairLoad = HalfQK && Tile::Async;
+    constexpr bool PairLoad = (HalfQK && Tile::Async) || HD == 512;
     constexpr unsigned mask = 0xffffffffu;
-    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    const int tid = threadIdx.x, lane = tid % 32;
+    const int warp = tid / (32 * Tile::ValueSlices);
+    const int first_value = (tid / 32 % Tile::ValueSlices) * ValueFragments;
     const int quad = lane / 4, col = 2 * (lane % 4);
     const int group = nq / nkv, head = blockIdx.x;
     // Start the longest causal blocks first so they do not form a tail.
@@ -564,7 +570,9 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
         const int j = min(qr + r, end - 1);
         const float* src = q + static_cast<int64_t>(j / group) * q_stride + (head * group + j % group) * HD + d;
         half* fragment;
-        if constexpr (SharedQ > 0) {
+        if constexpr (SharedQ == HD) {
+            fragment = sh + attention_offset<HD>(r, d);
+        } else if constexpr (SharedQ > 0) {
             fragment = d < SharedQ ? sh + attention_offset<SharedQ>(r, d)
                 : kv + attention_offset<HD - SharedQ>(r, d - SharedQ);
         } else {
@@ -582,14 +590,16 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
     const int last0 = start + min(j0, end - 1) / group, last1 = start + min(j1, end - 1) / group;
     const int first = start + qr / group, last = start + min(qr + Q - 1, end - 1) / group;
     const int arow = warp * 16 + lane % 16, acol = 8 * (lane / 16);
-    uint4 query[(HD - SharedQ) / 16];
-    #pragma unroll
-    for (int d = 0; d < (HD - SharedQ) / 16; ++d) {
-        query[d] = attention_load_x4(kv + attention_offset<HD - SharedQ>(arow, 16 * d + acol));
+    uint4 query[SharedQ == HD ? 1 : (HD - SharedQ) / 16];
+    if constexpr (SharedQ < HD) {
+        #pragma unroll
+        for (int d = 0; d < (HD - SharedQ) / 16; ++d) {
+            query[d] = attention_load_x4(kv + attention_offset<HD - SharedQ>(arow, 16 * d + acol));
+        }
+        __syncthreads();
     }
-    __syncthreads();
     float max0 = -INFINITY, max1 = -INFINITY, sum0 = 0.0f, sum1 = 0.0f;
-    float4 acc[HD / 8]{};
+    float4 acc[ValueFragments]{};
     const int first0 = Windowed ? max(0, last0 + 1 - sliding_window) : 0;
     const int first1 = Windowed ? max(0, last1 + 1 - sliding_window) : 0;
     const int warp_first = qr + warp * 16;
@@ -621,10 +631,12 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
         // The other warps still reach the stage boundary while this warp has no valid keys.
         if (warp_first < end && base <= warp_last && base + K > warp_first_key) {
             std::conditional_t<HalfQK, uint2, float4> scores[K / 8]{};
-            #pragma unroll
+            #pragma unroll (HD == 512 ? 4 : HD / 16)
             for (int d = 0; d < HD / 16; ++d) {
                 uint4 a;
-                if constexpr (SharedQ > 0) {
+                if constexpr (SharedQ == HD) {
+                    a = attention_load_x4(sh + attention_offset<HD>(arow, 16 * d + acol));
+                } else if constexpr (SharedQ > 0) {
                     a = d < SharedQ / 16
                         ? attention_load_x4(sh + attention_offset<SharedQ>(arow, 16 * d + acol))
                         : query[d - SharedQ / 16];
@@ -636,8 +648,13 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
                     static_assert(K == 16);
                     const auto b = attention_load_x4(sk + attention_offset<HD>(
                         lane % 8 + (lane & 16) / 2, 16 * d + (lane & 8)));
-                    attention_mma_f16(scores[0], a, make_uint2(b.x, b.y));
-                    attention_mma_f16(scores[1], a, make_uint2(b.z, b.w));
+                    if constexpr (HalfQK) {
+                        attention_mma_f16(scores[0], a, make_uint2(b.x, b.y));
+                        attention_mma_f16(scores[1], a, make_uint2(b.z, b.w));
+                    } else {
+                        attention_mma(scores[0], a, make_uint2(b.x, b.y));
+                        attention_mma(scores[1], a, make_uint2(b.z, b.w));
+                    }
                 } else {
                     #pragma unroll
                     for (int t = 0; t < K / 8; ++t) {
@@ -720,17 +737,18 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
             if constexpr (PairLoad) {
                 // Adjacent output-channel fragments also share one transposed load.
                 #pragma unroll
-                for (int d = 0; d < HD / 8; d += 2) {
-                    const auto b = attention_load_x4<true>(sv + attention_offset<HD>(lane % 16, 8 * d + 8 * (lane / 16)));
+                for (int d = 0; d < ValueFragments; d += 2) {
+                    const int channel = 8 * (first_value + d);
+                    const auto b = attention_load_x4<true>(sv + attention_offset<HD>(lane % 16, channel + 8 * (lane / 16)));
                     attention_mma(acc[d], p[0], make_uint2(b.x, b.y));
                     attention_mma(acc[d + 1], p[0], make_uint2(b.z, b.w));
                 }
             } else {
                 #pragma unroll
-                for (int d = 0; d < HD / 8; ++d) {
+                for (int d = 0; d < ValueFragments; ++d) {
                     #pragma unroll
                     for (int i = 0; i < K / 16; ++i) {
-                        const auto b = attention_load_b<true>(sv + attention_offset<HD>(16 * i + lane % 16, 8 * d));
+                        const auto b = attention_load_b<true>(sv + attention_offset<HD>(16 * i + lane % 16, 8 * (first_value + d)));
                         attention_mma(acc[d], p[i], b);
                     }
                 }
@@ -747,14 +765,15 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
     const float inv0 = sum0 > 0.0f ? 1.0f / sum0 : 0.0f;
     const float inv1 = sum1 > 0.0f ? 1.0f / sum1 : 0.0f;
     #pragma unroll
-    for (int d = 0; d < HD / 8; ++d) {
+    for (int d = 0; d < ValueFragments; ++d) {
         const auto a = acc[d];
+        const int channel = 8 * (first_value + d) + col;
         if (j0 < end) {
-            auto* dst = out + (static_cast<int64_t>(j0 / group) * nq + head * group + j0 % group) * HD + d * 8 + col;
+            auto* dst = out + (static_cast<int64_t>(j0 / group) * nq + head * group + j0 % group) * HD + channel;
             *reinterpret_cast<float2*>(dst) = {a.x * inv0, a.y * inv0};
         }
         if (j1 < end) {
-            auto* dst = out + (static_cast<int64_t>(j1 / group) * nq + head * group + j1 % group) * HD + d * 8 + col;
+            auto* dst = out + (static_cast<int64_t>(j1 / group) * nq + head * group + j1 % group) * HD + channel;
             *reinterpret_cast<float2*>(dst) = {a.z * inv1, a.w * inv1};
         }
     }

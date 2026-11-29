@@ -223,6 +223,13 @@ struct WeightCodec {
 #ifdef __CUDACC__
     static constexpr bool kHasWarpInt8Block = Format == DType::PTQ1_0;
     static constexpr int kInt8BlockLanes = kHasWarpInt8Block ? 4 : 8;
+    static constexpr bool kFp16ActivationScale = Format == DType::PTQ1_0;
+
+    static __device__ __forceinline__ float activation_scale(float value) {
+        // PTQ1_0 uses FP16 Q8 scales with FP32 dot accumulation.
+        if constexpr (kFp16ActivationScale) return __half2float(__float2half_rn(value));
+        else return value;
+    }
 
     static __device__ __forceinline__ codec_detail::Ptq1WarpBlock load_int8_block(const uint8_t* b, int lane) {
         static_assert(kHasWarpInt8Block);

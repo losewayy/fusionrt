@@ -154,6 +154,12 @@ __global__ void k_moe_topk_router(const float* __restrict__ logits, int* __restr
 template <int Format>
 __device__ float moe_warp_dot(const float* x, const void* weights, int row, int cols) {
     const int lane = threadIdx.x & 31;
+    if constexpr (Format == 5 || Format == 7) {
+        using W = std::conditional_t<Format == 5, BlockQ4_K, BlockQ5_K>;
+        return warp_reduce_sum(affine_k_lane_dot(x, static_cast<const W*>(weights), row, cols, lane));
+    } else if constexpr (Format == 6) {
+        return warp_reduce_sum(q6_k_lane_dot(x, static_cast<const BlockQ6_K*>(weights), row, cols, lane));
+    }
     float acc = 0.0f;
     for (int base = 0; base + lane < cols; base += 32) {
         float w;
@@ -212,7 +218,7 @@ __global__ void k_codec_gemv_q8_1(const BlockQ8_1* __restrict__ x, const uint8_t
                 const auto& a = qx[block * groups + sub];
                 const int lo = __dp4a(static_cast<int>(basis.word(sub, word)), a.qs[word], 0);
                 const int dot = __dp4a(static_cast<int>(basis.word(sub, word + 4)), a.qs[word + 4], lo);
-                inner = fmaf(a.d, dot, inner);
+                inner = fmaf(Codec::activation_scale(a.d), dot, inner);
             }
             sum = fmaf(basis.scale(), inner, sum);
         } else {
@@ -230,7 +236,7 @@ __global__ void k_codec_gemv_q8_1(const BlockQ8_1* __restrict__ x, const uint8_t
 
 // Interleave matching Q8 words from the same group so GEMV can load all
 // activation rows for one packed weight with a vector read.
-template<int Rows>
+template<class Codec, int Rows>
 __global__ void k_pack_verify_activations(const BlockQ8_1* x, int* y, int m, int groups) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= groups * 9 * Rows) return;
@@ -239,11 +245,11 @@ __global__ void k_pack_verify_activations(const BlockQ8_1* x, int* y, int m, int
         y[i] = 0;
     } else {
         const auto& src = x[static_cast<int64_t>(row) * groups + group];
-        y[i] = word < 8 ? src.qs[word] : __float_as_int(src.d);
+        y[i] = word < 8 ? src.qs[word] : __float_as_int(Codec::activation_scale(src.d));
     }
 }
 
-template<int Rows>
+template<class Codec, int Rows>
 __global__ void k_quantize_verify_activations(const float* x, int* y, int m, int k) {
     __shared__ BlockQ8_1 blocks[Rows];
     const int lane = threadIdx.x % 32, row = threadIdx.x / 32;
@@ -255,7 +261,7 @@ __global__ void k_quantize_verify_activations(const float* x, int* y, int m, int
     if (i < 9 * Rows) {
         const int word = i / Rows;
         const auto& source = blocks[i % Rows];
-        y[group * 9 * Rows + i] = word < 8 ? source.qs[word] : __float_as_int(source.d);
+        y[group * 9 * Rows + i] = word < 8 ? source.qs[word] : __float_as_int(Codec::activation_scale(source.d));
     }
 }
 
@@ -407,6 +413,10 @@ __global__ void k_moe_indexed_gate_up_swiglu(
     int total_rows = top_k * inter;
     if (wid >= total_rows) return;
 
+    const auto token = static_cast<int64_t>(blockIdx.y);
+    x += token * hidden;
+    topk_idx += token * top_k;
+    scratch_inter += token * total_rows;
     int k_slot = wid / inter;
     int c = wid % inter;
     const int eid = topk_idx[k_slot];
@@ -441,6 +451,11 @@ __global__ void k_moe_indexed_down_combine(
     int lane = threadIdx.x & 31;
     if (wid >= hidden) return;
 
+    const auto token = static_cast<int64_t>(blockIdx.y);
+    topk_idx += token * top_k;
+    topk_weight += token * top_k;
+    scratch_inter += token * top_k * inter;
+    out += token * hidden;
     float total = 0.0f;
     for (int k_slot = 0; k_slot < top_k; ++k_slot) {
         const int eid = topk_idx[k_slot];
@@ -820,11 +835,12 @@ void moe_indexed_swiglu_gemv(
     const void* up_w, DType up_type, const void* down_w, DType down_type,
     const float* topk_weight, float* out, float* scratch_inter,
     int hidden, int inter, int top_k, int resident, cudaStream_t stream, int first_expert,
-    bool geglu, const float* gate_scale, const float* up_scale, const int32_t* expert_to_slot)
+    bool geglu, const float* gate_scale, const float* up_scale, const int32_t* expert_to_slot, int rows)
 {
+    if (rows <= 0 || rows > 65535) throw std::invalid_argument("Invalid indexed MoE batch size");
     constexpr int WARPS = 8;
     int total_up_rows = top_k * inter;
-    int up_blocks = (total_up_rows + WARPS - 1) / WARPS;
+    const dim3 up_blocks((total_up_rows + WARPS - 1) / WARPS, rows);
     auto run = [&]<bool MappedSlots>() {
         auto gate_up = [&]<bool CodecWeights, bool ExpertOps>() {
             k_moe_indexed_gate_up_swiglu<CodecWeights, ExpertOps, MappedSlots><<<up_blocks, WARPS * 32, 0, stream>>>(
@@ -840,7 +856,7 @@ void moe_indexed_swiglu_gemv(
             if (transforms) gate_up.template operator()<false, true>();
             else gate_up.template operator()<false, false>();
         }
-        const int down_blocks = (hidden + WARPS - 1) / WARPS;
+        const dim3 down_blocks((hidden + WARPS - 1) / WARPS, rows);
         auto down = [&]<bool CodecWeights>() {
             k_moe_indexed_down_combine<CodecWeights, MappedSlots><<<down_blocks, WARPS * 32, 0, stream>>>(
                 scratch_inter, topk_idx, down_w, down_type, topk_weight, out, hidden, inter, top_k, resident,
@@ -907,10 +923,10 @@ void codec_gemv_q8_1(const void* x, const void* weight, DType dtype, float* out,
                     constexpr int threads = 128;
                     const int elements = K / 32 * 9 * Rows;
                     if (quantize_rows) {
-                        k_quantize_verify_activations<Rows><<<K / 32, Rows * 32, 0, stream>>>(
+                        k_quantize_verify_activations<Codec, Rows><<<K / 32, Rows * 32, 0, stream>>>(
                             quantize_rows, verification_scratch, M, K);
                     } else {
-                        k_pack_verify_activations<Rows><<<(elements + threads - 1) / threads, threads, 0, stream>>>(
+                        k_pack_verify_activations<Codec, Rows><<<(elements + threads - 1) / threads, threads, 0, stream>>>(
                             qx, verification_scratch, M, K / 32);
                     }
                     k_codec_verify_q8_1<Codec, Rows><<<blocks, warps * 32, 0, stream>>>(

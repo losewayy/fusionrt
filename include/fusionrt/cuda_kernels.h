@@ -38,6 +38,8 @@ void vision_standardize_f32(float* x, const float* bias, const float* scale, int
 // -----------------------------------------------------------------------------
 void rmsnorm_f32(const float* x, const float* weight, float* y,
                  int rows, int cols, float eps, cudaStream_t stream);
+void rmsnorm_mix_f32(const float* x, const float* weight, float* inout, int rows, int cols,
+                     float eps, float input_scale, float output_scale, cudaStream_t stream);
 
 void linear_f32(const float* x, const float* w, float* y,
                 int M, int N, int K, cudaStream_t stream);
@@ -115,6 +117,8 @@ void mmq_q6_a_q8_1(const void* x, const void* w, float* y, int M, int N, int K, 
                      const CostHardware& hw = {});
 void mmq_q5_k_q8_1(const void* x_q8, const void* w, float* y, int M, int N, int K, cudaStream_t stream,
                      const CostHardware& hw = {});
+void mmq_tuned_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,
+                    cudaStream_t stream, const CostHardware& hw, CudaArena* scratch);
 // The first inter_dim weight rows are gate and the next inter_dim are up.
 void mmq_gated_q8_1(const void* x_q8, const void* w, DType weight_dtype, void* out_q8,
                      int M, int inter_dim, int K, bool geglu, cudaStream_t stream);
@@ -390,10 +394,15 @@ void moe_indexed_swiglu_gemv(
     const void* up_w, DType up_type, const void* down_w, DType down_type,
     const float* topk_weight, float* out, float* scratch_inter,
     int hidden, int inter, int top_k, int resident, cudaStream_t stream, int first_expert = 0, bool geglu = false,
-    const float* gate_scale = nullptr, const float* up_scale = nullptr, const int32_t* expert_to_slot = nullptr);
+    const float* gate_scale = nullptr, const float* up_scale = nullptr, const int32_t* expert_to_slot = nullptr,
+    int rows = 1);
 void moe_gather_rows(const float* x, const int32_t* routes, float* gathered,
                      int rows, int width, int top_k, cudaStream_t stream);
 void moe_scatter_add(const float* projected, const int32_t* routes, const float* weights, float* out,
                      int rows, int width, int top_k, cudaStream_t stream);
+bool moe_grouped_mmq_f32(const float* x, const int32_t* ids, const float* route_weights,
+                          const int32_t* expert_to_slot, const Tensor& gate, const Tensor& up,
+                          const Tensor& down, float* output, int rows, int hidden, int inter,
+                          int top_k, int experts, bool geglu, CudaArena& arena, cudaStream_t stream);
 
 }  // namespace fusionrt::cuda_ops

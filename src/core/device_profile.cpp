@@ -173,10 +173,12 @@ DeviceProfile DeviceProfile::load(std::string path, DeviceIdentity device) {
     out.calibrated = boolean("calibrated");
     out.device = read_identity(fields, "device_uuid");
     const auto version = fields.find("mmq_implementation");
+    const auto implementation = version != fields.end() && version->second.is_string()
+        ? std::string_view(version->second.as_string()) : std::string_view{};
+    const bool legacy_mmq = implementation == "fusionrt.codec-mmq-int8.v1";
     const auto measurements = fields.find("mmq_measurements");
     if (out.device.backend == Backend::CUDA && !out.device.uuid.empty() &&
-        version != fields.end() && version->second.is_string() &&
-        version->second.as_string() == kMmqCalibrationImplementation &&
+        (legacy_mmq || implementation == kMmqCalibrationImplementation) &&
         measurements != fields.end() && measurements->second.is_array()) {
 
         for (const auto& row : measurements->second.as_array()) {
@@ -211,6 +213,7 @@ DeviceProfile DeviceProfile::load(std::string path, DeviceIdentity device) {
             const int shared = dimension("shared_bytes");
             if (!valid || !id || !dtype.is_string() || !resident.is_bool() || m < 0 || n < 0 || k < 0 ||
                 shared < 0 || !std::isfinite(us) || us <= 0) continue;
+            if (legacy_mmq && *id >= static_cast<unsigned>(MmqTileConfig::M128N128Expanded)) continue;
             for (const auto format : cost_detail::tuned_mmq_formats) {
                 if (dtype.as_string() == dtype_name(format)) {
                     out.mmq_measurements.push_back({format, m, n, k, *id,

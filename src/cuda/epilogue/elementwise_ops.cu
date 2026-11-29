@@ -68,8 +68,10 @@ __global__ void k_vision_standardize(float* x, const float* bias, const float* s
     if (i < count) x[i] = (x[i] - bias[i % cols]) * scale[i % cols];
 }
 
+template <bool Mix = false>
 __global__ void k_rmsnorm_f32(const float* __restrict__ x, const float* __restrict__ w,
-                              float* __restrict__ y, int cols, float eps) {
+                              float* __restrict__ y, int cols, float eps,
+                              float input_scale, float output_scale) {
     __shared__ float smem[32];
     int row = blockIdx.x;
     const float* xr = x + row * cols;
@@ -83,7 +85,13 @@ __global__ void k_rmsnorm_f32(const float* __restrict__ x, const float* __restri
     float total_sq = block_reduce_sum(sum_sq, smem);
     float inv_rms = rsqrtf(total_sq / static_cast<float>(cols) + eps);
     for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-        yr[c] = xr[c] * inv_rms * w[c];
+        const float norm = xr[c] * inv_rms * w[c];
+        if constexpr (Mix) {
+            // Match separate scale, add, and scale kernels at their FP32 rounding boundaries.
+            yr[c] = __fadd_rn(yr[c] * input_scale, norm) * output_scale;
+        } else {
+            yr[c] = norm;
+        }
     }
 }
 
@@ -447,7 +455,16 @@ void vision_standardize_f32(float* x, const float* bias, const float* scale, int
 void rmsnorm_f32(const float* x, const float* weight, float* y,
                  int rows, int cols, float eps, cudaStream_t stream) {
     int threads = std::min(1024, std::max(32, ((cols + 31) / 32) * 32));
-    k_rmsnorm_f32<<<rows, threads, 0, stream>>>(x, weight, y, cols, eps);
+    k_rmsnorm_f32<><<<rows, threads, 0, stream>>>(x, weight, y, cols, eps, 0.f, 0.f);
+}
+
+void rmsnorm_mix_f32(const float* x, const float* weight, float* inout, int rows, int cols,
+                     float eps, float input_scale, float output_scale, cudaStream_t stream) {
+    if (rows == 0) return;
+    if (rows < 0 || cols <= 0 || int64_t{rows} * cols > INT_MAX)
+        throw std::invalid_argument("Invalid RMSNorm mix geometry");
+    const int threads = std::min(1024, std::max(32, ((cols - 1) / 32 + 1) * 32));
+    k_rmsnorm_f32<true><<<rows, threads, 0, stream>>>(x, weight, inout, cols, eps, input_scale, output_scale);
 }
 
 void rope_f32(float* x, int num_heads, int head_dim, int rot_dim, int pos,

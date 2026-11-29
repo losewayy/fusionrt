@@ -275,7 +275,8 @@ struct CudaSparseMoELayer {
     void forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out, int M, bool use_fused = true,
                               int moe_index = -1, int route_pos = -1) const;
     void forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out, int M, bool use_fused,
-                              int moe_index, int route_pos, bool allow_grouped, MoeTraceWork* observation = nullptr) const;
+                              int moe_index, int route_pos, bool allow_grouped, MoeTraceWork* observation = nullptr,
+                              bool device_routing = false) const;
 };
 #endif
 
