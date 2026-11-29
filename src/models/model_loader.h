@@ -21,6 +21,7 @@ struct LoadedLayerRaw {
     HostTensor mla_q_a, mla_q_a_norm, mla_kv_a, mla_kv_a_norm, mla_kv_b, mla_k_b, mla_v_b;
     // GDN extras
     HostTensor z_proj, a_proj, b_proj, conv_w, conv_bias, A_log, dt_bias, gdn_norm_w;
+    GdnPreviewWeights<HostTensor> preview;
     // MoE extras
     HostTensor router_w, experts_gate_up, experts_up, experts_down, shared_gate_up, shared_down;
     HostTensor router_bias, shared_gate, router_scale, expert_gate_scale, expert_up_scale, expert_down_scale;

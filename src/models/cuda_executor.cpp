@@ -420,6 +420,26 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     }
 }
 
+void CudaExecutor::preview_block(CudaContext& ctx, std::span<const int32_t> tokens, int prefix,
+                                  bool fused, std::span<float> logits) {
+    const auto& cfg = weights_.config();
+    const int rows = static_cast<int>(tokens.size()), width = cfg.dense.hidden_size, vocab = cfg.vocab_size;
+    auto scratch = ctx.scratch_arena().scoped_rewind();
+    const auto ids = cuda_scratch(ctx, {rows}, DType::I32);
+    auto hidden = cuda_scratch(ctx, {rows, width});
+    auto batch_logits = cuda_scratch(ctx, {rows, vocab});
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.ptr(), tokens.data(), ids.nbytes(), cudaMemcpyHostToDevice, ctx.stream()));
+    embed_tokens(ctx, weights_.embeddings(), ids, hidden, rows, width, cfg.embed_scale);
+    const auto& ir = weights_.preview_ir(fused);
+    CudaIRWorkspace ws(ir);
+    execute_ir_graph_cuda(ir, ws, ctx, hidden, ids, batch_logits, rows, prefix, prefix, nullptr, nullptr,
+        weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(), weights_.moe_layers(),
+        fused, nullptr, nullptr, nullptr, true, true);
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(logits.data(), batch_logits.ptr(), batch_logits.nbytes(),
+                                        cudaMemcpyDeviceToHost, ctx.stream()));
+    ctx.synchronize();
+}
+
 std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32_t* token_ids, int count,
                                                  int start_pos, bool use_fused, LayerTrace* layer_trace,
                                                  OpTrace* op_trace, bool save_prefix_checkpoints,

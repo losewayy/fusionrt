@@ -25,6 +25,7 @@ enum class OpKind : uint8_t {
     GEGLU_Q8_LINEAR = 13,
     GEMMA_PLE_GATE = 14,
     MLA_ATTN_BLOCK = 15,
+    GDN_PREVIEW_BLOCK = 16,
 };
 
 inline const char* op_kind_name(OpKind op) {
@@ -37,6 +38,7 @@ inline const char* op_kind_name(OpKind op) {
         case OpKind::MLA_ATTN_BLOCK:           return "MLA_ATTN_BLOCK";
         case OpKind::GQA_ATTN_BLOCK:           return "GQA_ATTN_BLOCK";
         case OpKind::GDN_RECURRENT_BLOCK:      return "GDN_RECURRENT_BLOCK";
+        case OpKind::GDN_PREVIEW_BLOCK:        return "GDN_PREVIEW_BLOCK";
         case OpKind::SWIGLU_INTERLEAVED:       return "SWIGLU_INTERLEAVED";
         case OpKind::FUSED_ADD_RMSNORM:        return "FUSED_ADD_RMSNORM";
         case OpKind::SHARED_Q8_PROJECTIONS:    return "SHARED_Q8_PROJECTIONS";
@@ -127,6 +129,8 @@ struct MiniGraph {
     int hidden_size = 0;
     float final_logit_softcapping = 0.0f;
     int decode_split_kv_heads = 0;
+    bool block_preview = false;
+    float moe_coreset_top_p = 0.0f;
     GemmaLayerInputWeights<const Tensor*> gemma_inputs;
     float gemma_input_eps = 0.0f;
     std::vector<ValueMeta> values;

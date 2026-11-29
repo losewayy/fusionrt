@@ -1,4 +1,5 @@
 #include "model_loader.h"
+#include "clover_loader.h"
 #include "fusionrt/weight_codec.h"
 #include "fusionrt/hadamard.h"
 #include <unordered_set>
@@ -336,7 +337,7 @@ struct GgufHadamard {
 
 constexpr GgufArchitecture supported_architectures[] = {
     {"llama", false}, {"qwen2", true}, {"qwen3", true}, {"qwen35", true, true}, {"qwen35moe", true, true},
-    {"qwen3moe", true}, {"deepseek2", false}, {"mistral", true}, {"phi3", true},
+    {"clover_moe", true, true}, {"qwen3moe", true}, {"deepseek2", false}, {"mistral", true}, {"phi3", true},
     {"gemma", true}, {"gemma4", true}, {"dense", true}, {"hybrid", true, true}, {"moe", true},
 };
 
@@ -355,7 +356,9 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
     }
     out.cfg.model_architecture = arch;
     const bool gemma4 = arch == "gemma4";
-    const bool qwen35moe = arch == "qwen35moe";
+    const bool clover = arch == "clover_moe";
+    const bool gated_shared_moe = arch == "qwen35moe" || clover;
+    const auto clover_decay = clover ? clover_decay_format(gf) : CloverDecay::log;
     const bool deepseek2 = arch == "deepseek2";
     const std::string prefix = arch + ".";
     auto get_arch_int = [&](const std::string& suffix, int64_t def, bool allow_array = false) {
@@ -483,7 +486,7 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
     }
 
     out.cfg.vocab_size = static_cast<int>(emb_vocab);
-    const auto mtp_layers = (arch == "qwen35" || qwen35moe) ? get_arch_int("nextn_predict_layers", 0) : 0;
+    const auto mtp_layers = (arch == "qwen35" || arch == "qwen35moe") ? get_arch_int("nextn_predict_layers", 0) : 0;
     if (mtp_layers < 0 || mtp_layers > 1 || mtp_layers >= num_layers) {
         if (err) *err = "Qwen GGUF supports a single optional NextN block after the trunk";
         return false;
@@ -509,7 +512,7 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
     out.cfg.gdn.hidden_size = H;
     out.cfg.gdn.intermediate_size = inter;
     out.cfg.gdn.rms_norm_eps = eps;
-    out.cfg.gdn.tiled_value_heads = arch == "qwen35" || qwen35moe;
+    out.cfg.gdn.tiled_value_heads = arch == "qwen35" || gated_shared_moe;
     out.cfg.gdn.num_k_heads = dimension("ssm.group_count", nkv);
     out.cfg.gdn.num_v_heads = dimension("ssm.time_step_rank", nq);
     out.cfg.gdn.head_k_dim = dimension("ssm.state_size", hd);
@@ -525,10 +528,10 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
     out.cfg.moe.norm_topk_prob = gf.get_bool(prefix + "expert_weights_norm",
         gf.get_bool(prefix + "norm_topk_prob", !deepseek2));
     const int mla_experts = out.cfg.moe.num_experts;
-    if (qwen35moe) {
+    if (gated_shared_moe) {
         const auto scale = static_cast<float>(get_arch_float("expert_weights_scale", 1.0));
         if (!std::isfinite(scale) || scale < 0) {
-            if (err) *err = "Invalid Qwen expert_weights_scale";
+            if (err) *err = "Invalid gated MoE expert_weights_scale";
             return false;
         }
         out.cfg.moe.norm_topk_prob = true;
@@ -728,7 +731,7 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
             if (mtp && (!has_attn || has_gdn))
                 throw std::runtime_error("Qwen NextN requires a full-attention block: " + p);
             if (has_gdn && !spec->recurrent) throw std::runtime_error("Unexpected GGUF recurrent attention: " + arch);
-            if (qwen35moe && !has_moe) throw std::runtime_error("Missing Qwen MoE router: " + p);
+            if (gated_shared_moe && !has_moe) throw std::runtime_error("Missing gated MoE router: " + p);
             if (!has_attn && !has_gdn && !has_moe) throw std::runtime_error("GGUF layer has no supported attention: " + p);
             if (has_moe) {
                 saw_moe = true;
@@ -740,7 +743,7 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                     return t;
                 };
                 const auto ff_norm = p + "post_attention_norm.weight";
-                L.mlp_norm = f32_vector(qwen35moe && gf.find_tensor(ff_norm) ? "post_attention_norm.weight" : "ffn_norm.weight", H);
+                L.mlp_norm = f32_vector(gated_shared_moe && gf.find_tensor(ff_norm) ? "post_attention_norm.weight" : "ffn_norm.weight", H);
                 if (gemma4) {
                     L.routed_norm = f32_vector("pre_ffw_norm_2.weight", H);
                     L.dense_post_norm = f32_vector("post_ffw_norm_1.weight", H);
@@ -754,7 +757,7 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                 const int E = static_cast<int>(L.router_w.desc.shape[0]);
                 if (L.mlp_norm.desc.ndim != 1 || L.mlp_norm.desc.shape[0] != H ||
                     L.router_w.desc.ndim != 2 || L.router_w.desc.shape[1] != H || E < out.cfg.moe.top_k ||
-                    out.cfg.moe.top_k <= 0 || ((gemma4 || qwen35moe) && E != mla_experts)) {
+                    out.cfg.moe.top_k <= 0 || ((gemma4 || gated_shared_moe) && E != mla_experts)) {
                     throw std::runtime_error("Unsupported GGUF expert router shape: " + p);
                 }
                 if (deepseek2) {
@@ -844,13 +847,13 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                     auto up = req(p + "ffn_up_shexp.weight");
                     L.shared_down = req(p + "ffn_down_shexp.weight");
                     const int64_t width = deepseek2 ? int64_t{I} * shared_experts :
-                        qwen35moe ? get_arch_int("expert_shared_feed_forward_length", layer_inter) :
+                        gated_shared_moe ? get_arch_int("expert_shared_feed_forward_length", layer_inter) :
                                     L.shared_down.desc.shape[1];
                     if (width <= 0 || width > std::numeric_limits<int>::max() / 2 ||
                         !matrix(gate, width, H) || !matrix(up, width, H) || !matrix(L.shared_down, H, width)) {
                         throw std::runtime_error("Invalid MoE shared expert shapes: " + p);
                     }
-                    if ((deepseek2 || qwen35moe) && gate.desc.dtype != up.desc.dtype) {
+                    if ((deepseek2 || gated_shared_moe) && gate.desc.dtype != up.desc.dtype) {
                         gate = quantize_host_matrix(to_f32_host(gate), DType::F16);
                         up = quantize_host_matrix(to_f32_host(up), DType::F16);
                     }
@@ -862,13 +865,13 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                 if (deepseek2 && shared_experts > 0 && !L.has_shared) {
                     throw std::runtime_error("Missing DeepSeek MoE shared expert weights: " + p);
                 }
-                if (qwen35moe || gf.find_tensor(p + "ffn_gate_inp_shexp.weight")) {
+                if (gated_shared_moe || gf.find_tensor(p + "ffn_gate_inp_shexp.weight")) {
                     if (!L.has_shared) throw std::runtime_error("Incomplete GGUF gated shared expert: " + p);
                     L.shared_gate = f32_vector("ffn_gate_inp_shexp.weight", H);
                     L.shared_gate.desc = L.shared_gate.desc.view({1, H});
                 }
                 if (!has_attn && !has_gdn) {
-                    if (gemma4 || qwen35moe) throw std::runtime_error("Missing attention in GGUF MoE block: " + p);
+                    if (gemma4 || gated_shared_moe) throw std::runtime_error("Missing attention in GGUF MoE block: " + p);
                     L.kind = 2;
                     continue;
                 }
@@ -894,9 +897,13 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                 }
                 if (gf.find_tensor(p + "ssm_a")) {
                     L.A_log = to_f32_host(gf.view_tensor(p + "ssm_a"));
-                    float* ap = L.A_log.data<float>();
-                    for (int64_t k = 0; k < L.A_log.desc.numel(); ++k) {
-                        if (ap[k] < 0.0f) ap[k] = std::log(std::max(-ap[k], 1e-30f));
+                    if (clover) {
+                        normalize_clover_decay(L.A_log, clover_decay);
+                    } else {
+                        float* ap = L.A_log.data<float>();
+                        for (int64_t k = 0; k < L.A_log.desc.numel(); ++k) {
+                            if (ap[k] < 0.0f) ap[k] = std::log(std::max(-ap[k], 1e-30f));
+                        }
                     }
                 } else {
                     L.A_log = to_f32_host(req(p + "gdn_a_log"));
@@ -1108,6 +1115,8 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
             if (!out.mtp_head.bytes().empty()) out.mtp_head_scale = scale("shared_head_head");
         }
     }
+
+    if (clover) load_clover_preview(gf, path, out);
 
     if (!hadamard->pending.empty()) {
         if (err) *err = "Hadamard-folded tensor has no supported projection: " + *hadamard->pending.begin();

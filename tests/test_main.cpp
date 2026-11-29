@@ -17,6 +17,7 @@ int main() {
         test_quant_and_io();
         test_wave1_inputs();
         test_gdn_loader_shapes();
+        test_block_diffusion_cpu();
         test_frontier_gguf();
         test_q2_k_format();
         test_universal_weight_codecs();
@@ -44,6 +45,7 @@ int main() {
         test_cuda_codec_model(cuda_ctx);
         test_cuda_step1_fast_paths(cuda_ctx);
         test_cuda_gated_deltanet_fused_vs_unfused_and_fp64(cuda_ctx);
+        test_block_diffusion_cuda(cuda_ctx);
         test_cuda_qk_rope_and_gqa_64k(cuda_ctx);
         test_cuda_graph_and_moe_offload(cuda_ctx);
         test_cuda_wave1_decode(cuda_ctx);

@@ -31,6 +31,7 @@ public:
     int prefill_batch_limit(CudaContext&, bool verify = false) const;
     static void validate_input_embeddings(std::span<const InputEmbedding>, size_t tokens, int width);
     void ensure_kv(CudaContext&, int first_write, int tokens);
+    void preview_block(CudaContext&, std::span<const int32_t>, int prefix, bool fused, std::span<float> logits);
     struct PrefillReplay;
     void execute_prefill_chunks(CudaContext&, const int32_t*, int count, int start_pos, bool fused,
                                 LayerTrace*, OpTrace*, bool compute_logits = true, bool checkpoint_pages = false,

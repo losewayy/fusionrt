@@ -193,16 +193,21 @@ int append_dense(MiniGraph& graph, int input, int index, const CudaDenseGQALayer
 }
 
 int append_recurrent(MiniGraph& graph, int input, int index, const CudaGatedDeltaNetLayer& layer,
-                     const std::string& prefix) {
+                     const std::string& prefix, bool preview) {
     const auto& cfg = layer.cfg;
     const int normalized = norm(graph, input, layer.attn_norm_w, graph.hidden_size, cfg.rms_norm_eps,
                                 prefix + "n1", prefix + "anorm");
     const int output_cols = cfg.num_v_heads * cfg.head_v_dim;
     const int output = graph.new_value(output_cols, prefix + "gdn");
     IRNode node;
-    node.op = OpKind::GDN_RECURRENT_BLOCK;
-    node.inputs = projections<4>(graph, normalized, {&layer.qkv_proj, &layer.z_proj, &layer.a_proj, &layer.b_proj},
-                              layer.projection_packs, {prefix + "qkvzab", prefix + "z", prefix + "a", prefix + "b"});
+    node.op = preview ? OpKind::GDN_PREVIEW_BLOCK : OpKind::GDN_RECURRENT_BLOCK;
+    if (preview) {
+        node.inputs = projections<2>(graph, normalized, {&layer.qkv_proj, &layer.z_proj},
+                                      layer.projection_packs, {prefix + "qkvz", prefix + "z"});
+    } else {
+        node.inputs = projections<4>(graph, normalized, {&layer.qkv_proj, &layer.z_proj, &layer.a_proj, &layer.b_proj},
+                                      layer.projection_packs, {prefix + "qkvzab", prefix + "z", prefix + "a", prefix + "b"});
+    }
     node.out = output;
     node.output_cols = output_cols;
     node.layer_index = index;
@@ -227,18 +232,33 @@ void CudaModelWeights::rebuild_ir() {
         graph.gemma_inputs = {&gemma_inputs_.token_embeddings, &gemma_inputs_.projection, &gemma_inputs_.norm};
         graph.gemma_input_eps = cfg_.dense.rms_norm_eps;
     }
-    graph.input_value = graph.new_value(graph.hidden_size, "hidden_in");
-    int hidden = graph.input_value;
-    for (int i = 0; i < cfg_.num_layers; ++i) {
-        const auto index = static_cast<int>(layer_indices_[i]);
-        const std::string prefix = "L" + std::to_string(i) + "_";
-        if (layer_kinds_[i] == 0) hidden = append_dense(graph, hidden, index, dense_layers_[index], prefix);
-        else if (layer_kinds_[i] == 1) hidden = append_recurrent(graph, hidden, index, gdn_layers_[index], prefix);
-        else hidden = append_moe(graph, hidden, index, prefix);
+    auto append_trunk = [&](MiniGraph& plan, bool preview) {
+        plan.input_value = plan.new_value(plan.hidden_size, "hidden_in");
+        int hidden = plan.input_value;
+        for (int i = 0; i < cfg_.num_layers; ++i) {
+            const auto index = static_cast<int>(layer_indices_[i]);
+            const std::string prefix = "L" + std::to_string(i) + "_";
+            if (layer_kinds_[i] == 0) hidden = append_dense(plan, hidden, index, dense_layers_[index], prefix);
+            else if (layer_kinds_[i] == 1) hidden = append_recurrent(plan, hidden, index, gdn_layers_[index], prefix, preview);
+            else hidden = append_moe(plan, hidden, index, prefix);
+        }
+        const int normalized = norm(plan, hidden, final_norm_w_, plan.hidden_size, cfg_.dense.rms_norm_eps,
+                                    "final_norm", "fnorm");
+        plan.output_value = linear(plan, normalized, lm_head_w_, "lm_head", nullptr, true);
+        plan.stats.raw_nodes = plan.stats.opt_nodes = static_cast<int>(plan.nodes.size());
+        return normalized;
+    };
+    const int normalized = append_trunk(graph, false);
+    preview_ir_graph_ = {};
+    preview_fused_ir_graph_ = {};
+    if (cfg_.block_diffusion.block_size) {
+        preview_ir_graph_.hidden_size = graph.hidden_size;
+        preview_ir_graph_.block_preview = true;
+        preview_ir_graph_.moe_coreset_top_p = cfg_.block_diffusion.coreset_top_p;
+        append_trunk(preview_ir_graph_, true);
+        preview_fused_ir_graph_ = preview_ir_graph_;
+        optimize_graph(preview_fused_ir_graph_);
     }
-    const int normalized = norm(graph, hidden, final_norm_w_, graph.hidden_size, cfg_.dense.rms_norm_eps,
-                                "final_norm", "fnorm");
-    graph.output_value = linear(graph, normalized, lm_head_w_, "lm_head", nullptr, true);
     if (has_native_mtp()) {
         graph.nextn_hidden = normalized;
         MiniGraph draft;
@@ -252,7 +272,6 @@ void CudaModelWeights::rebuild_ir() {
         optimize_graph(draft);
         mtp_.graph = std::move(draft);
     }
-    graph.stats.raw_nodes = graph.stats.opt_nodes = static_cast<int>(graph.nodes.size());
     raw_ir_graph_ = std::move(graph);
     fused_ir_graph_ = raw_ir_graph_;
     optimize_graph(fused_ir_graph_);

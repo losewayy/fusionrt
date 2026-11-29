@@ -100,6 +100,7 @@ std::vector<int32_t> FusionModel::generate_vulkan(VkContext& ctx, const std::vec
                                                   int start_pos, int32_t stop_eos_id, const GenerationOptions& options) {
     if (!vulkan_) throw std::logic_error("Vulkan model is not loaded");
     if (&vulkan_->context != &ctx) throw std::invalid_argument("Vulkan model was loaded on a different context");
+    if (options.block_diffusion) throw std::invalid_argument("Block diffusion requires CUDA");
     auto generation = options;
     const auto& defaults = vulkan_->speculation;
     if (max_new_tokens > 0 && options.inputs_embeds.empty() && !options.spec_ngram && !options.spec_mtp && !options.draft_model) {

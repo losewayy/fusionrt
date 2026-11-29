@@ -53,6 +53,16 @@ cmake --build build -j
 ./build/fusionrt serve --model /path/to/model.gguf --kv-type q8_0 --slots 2 --max-seq 32768
 ```
 
+## Clover block diffusion (experimental)
+
+CUDA `run --block-diffusion` enables native LowConfidence decoding for Clover-35B-A3B-Preview. Keep `bd_gdn_conv_right_weight.safetensors` and `bd_gdn_softmax_scalars.safetensors` next to a stripped GGUF; GGUFs with the preview tensors embedded do not need companions. Both layouts use the same CUDA preview graph and the existing tiered GPU/CPU expert placement. For another conversion with ambiguous decay metadata, set the GGUF key `clover_moe.ssm_a_format` to `a_log` or `negative_exp` as appropriate for its converter.
+
+```bash
+./build/fusionrt run --model /path/to/clover.gguf --block-diffusion --chatml --prompt "What is photosynthesis?" --steps 64
+```
+
+Generation previews a whole block at once, then replays completed nonterminal blocks causally so the next block sees the correct KV and GDN state. `--max-seq` must fit the prompt plus the output limit rounded up to a whole block. This mode is eager CUDA, text-only, and starts from a fresh prompt. It does not change default autoregressive decoding or Serve behavior.
+
 ## License
 
 MIT ([LICENSE](LICENSE))

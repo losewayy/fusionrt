@@ -81,6 +81,24 @@ struct MoEConfig {
     bool dynamic_cache = false;
 };
 
+// Same-position preview followed by causal replay for each completed block.
+struct BlockDiffusionConfig {
+    static constexpr int max_block_size = 64;
+    int block_size = 0;
+    int32_t mask_token = -1;
+    int32_t alternate_eos = -1;
+    int32_t think_end_token = -1;
+    float presence_penalty = 0.0f;
+    float repetition_penalty = 1.0f;
+    float confidence_threshold = 0.95f;
+    float coreset_top_p = 0.0f;  // 0 disables block-wide expert selection.
+};
+
+template <class T>
+struct GdnPreviewWeights {
+    T right_conv, logit_scale, history_bias, history_length;
+};
+
 struct HybridModelConfig {
     std::string arch = "dense";  // "dense", "hybrid", "moe"
     int vocab_size = 512;
@@ -90,6 +108,7 @@ struct HybridModelConfig {
     MoEConfig moe;
     std::vector<int> gpu_experts;  // Per transformer layer, zero where there are no routed experts.
     std::string model_architecture;
+    BlockDiffusionConfig block_diffusion;
     float embed_scale = 1.0f;
     float final_logit_softcapping = 0.0f;
 };
@@ -138,6 +157,9 @@ struct GenerationStats {
     int draft_cached_tokens = 0, draft_prefilled_tokens = 0, draft_cutoff_position = 0;
     double draft_prefill_ms = 0.0;
     DraftFallback draft_fallback = DraftFallback::none;
+    int diffusion_blocks = 0, diffusion_rounds = 0, diffusion_confident = 0, diffusion_fallbacks = 0;
+    int diffusion_replay_rows = 0;
+    double diffusion_preview_ms = 0.0, diffusion_sampling_ms = 0.0, diffusion_replay_ms = 0.0;
 };
 
 struct MoeTraceWork {
@@ -235,6 +257,7 @@ struct CudaGatedDeltaNetLayer {
     std::array<Tensor, 4> projection_packs;
     Tensor conv_w;          // [conv_dim, 4]
     Tensor conv_bias;       // [conv_dim] (optional)
+    GdnPreviewWeights<Tensor> preview;
     Tensor A_log;           // [nv]
     Tensor dt_bias;         // [nv]
     Tensor norm_w;          // [dv]
@@ -282,7 +305,7 @@ struct CudaSparseMoELayer {
                               int moe_index = -1, int route_pos = -1) const;
     void forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out, int M, bool use_fused,
                               int moe_index, int route_pos, bool allow_grouped, MoeTraceWork* observation = nullptr,
-                              bool device_routing = false) const;
+                              bool device_routing = false, float coreset_top_p = 0.0f) const;
 };
 #endif
 

@@ -294,7 +294,9 @@ bool GgufFile::load(const std::string& path, std::string* err, bool read_tokeniz
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string key = read_str(ifs);
             uint32_t vtype = read_le<uint32_t>(ifs);
-            if (!read_tokenizer && key.starts_with("tokenizer.")) skip_gguf_val(ifs, vtype);
+            const bool generation_id = key == "tokenizer.ggml.mask_token_id" ||
+                key == "tokenizer.ggml.eos_token_id" || key == "tokenizer.ggml.padding_token_id";
+            if (!read_tokenizer && key.starts_with("tokenizer.") && !generation_id) skip_gguf_val(ifs, vtype);
             else metadata_.insert_or_assign(std::move(key), read_gguf_val(ifs, vtype));
         }
 

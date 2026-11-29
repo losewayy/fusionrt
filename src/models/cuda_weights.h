@@ -46,6 +46,7 @@ public:
     const auto& raw_ir() const { return raw_ir_graph_; }
     const auto& fused_ir() const { return fused_ir_graph_; }
     const auto& ir(bool fused) const { return fused ? fused_ir_graph_ : raw_ir_graph_; }
+    const auto& preview_ir(bool fused) const { return fused ? preview_fused_ir_graph_ : preview_ir_graph_; }
     bool has_per_layer_embeddings() const { return gemma_inputs_.token_embeddings.data != nullptr; }
 
     int64_t per_layer_embedding_width() const { return gemma_inputs_.token_embeddings.shape[1]; }
@@ -68,7 +69,7 @@ private:
     std::vector<CudaGatedDeltaNetLayer> gdn_layers_;
     std::vector<CudaSparseMoELayer> moe_layers_;
     NativeMtp mtp_;
-    MiniGraph raw_ir_graph_, fused_ir_graph_;
+    MiniGraph raw_ir_graph_, fused_ir_graph_, preview_ir_graph_, preview_fused_ir_graph_;
     CudaArena& select_load_arena(CudaContext& ctx, bool private_weights, bool& resize);
     std::shared_ptr<int> weight_arena_owner_ = std::make_shared<int>(0);
     int moe_gpu_experts_override_ = -1;

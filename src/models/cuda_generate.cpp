@@ -75,6 +75,13 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     options.sampling.validate();
     const auto cancelled = [&] { return options.cancel && options.cancel->load(std::memory_order_relaxed); };
     if (max_new_tokens < 0 || start_pos < 0) throw std::invalid_argument("Invalid generation length or start position");
+    if (options.block_diffusion) {
+        if (keep_state || start_pos != 0) throw std::invalid_argument("Block diffusion requires a fresh prompt");
+        if (stop_eos_id >= 0) validate_token_id(stop_eos_id, 0, cfg_.vocab_size);
+        if (use_graph && options.warn_on_graph_fallback)
+            std::clog << "--graph requested, using eager block diffusion\n";
+        return generate_block_diffusion_cuda(ctx, prompt_ids, max_new_tokens, use_fused, stats, stop_eos_id, options);
+    }
     const auto* json = options.json_constraint;
     if (json && json->vocab_size() != static_cast<size_t>(cfg_.vocab_size))
         throw std::invalid_argument("JSON constraint vocabulary does not match model");

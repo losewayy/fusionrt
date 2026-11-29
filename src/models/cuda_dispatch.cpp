@@ -1,6 +1,7 @@
 #include "cuda_ir.h"
 #include "cuda_profile.h"
 #include "cuda_moe_prefill.h"
+#include "../cuda/sequence/block_diffusion.h"
 #include "../core/cpu_moe.h"
 #include "../core/moe_residency.h"
 #include "../core/moe_route_trace.h"
@@ -375,7 +376,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
 
 void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out, int M, bool use_fused,
                                              int moe_index, int route_pos, bool allow_grouped, MoeTraceWork* observed,
-                                             bool device_routing) const {
+                                             bool device_routing, float coreset_top_p) const {
     auto& arena = ctx.scratch_arena();
     auto reset = arena.scoped_rewind();
     const int H = cfg.hidden_size, I = cfg.intermediate_size, E = cfg.num_experts, K = cfg.top_k;
@@ -401,12 +402,20 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     cuda_ops::linear_f32(router_input.ptr<float>(), router_w.ptr<float>(), logits.ptr<float>(), M, E, H, stream);
     Tensor topk_idx = cuda_scratch(ctx, {M, K}, DType::I32);
     Tensor topk_w = cuda_scratch(ctx, {M, K});
+    if (coreset_top_p > 0.0f) {
+        cuda_ops::moe_topk_router_f32(logits.ptr<float>(), topk_idx.ptr<int>(), topk_w.ptr<float>(),
+            E, K, false, stream, nullptr, false, 1.0f, 1, 1, M);
+        cuda_ops::moe_coreset_mask_f32(logits.ptr<float>(), topk_idx.ptr<int>(), topk_w.ptr<float>(),
+            M, E, K, coreset_top_p, stream);
+    }
     cuda_ops::moe_topk_router_f32(logits.ptr<float>(), topk_idx.ptr<int>(), topk_w.ptr<float>(),
         E, K, cfg.norm_topk_prob, stream, router_bias.ptr<float>(), cfg.sigmoid_router,
         cfg.expert_weights_scale, cfg.expert_groups, cfg.expert_groups_used, M);
     if (down_scale.data)
         cuda_ops::scale_moe_routes_f32(topk_w.ptr<float>(), topk_idx.ptr<int>(),
                                        down_scale.ptr<float>(), M * K, stream);
+    if (coreset_top_p > 0.0f)
+        cuda_ops::moe_skip_zero_routes(topk_idx.ptr<int32_t>(), topk_w.ptr<float>(), M * K, stream);
 
     float* host_x = nullptr;
     float* host_out = nullptr;

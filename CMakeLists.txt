@@ -117,6 +117,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/cuda/sequence/flash_attention.cu
         src/cuda/sequence/mla.cu
         src/cuda/sequence/linear_recurrence.cu
+        src/cuda/sequence/block_diffusion.cu
         src/cuda/epilogue/elementwise_ops.cu
         src/cuda/epilogue/hadamard_ops.cu
         src/cuda/epilogue/codec_moe_ops.cu
@@ -168,6 +169,8 @@ set(FUSIONRT_SOURCES
     src/io/safetensors.cpp
     src/io/tokenizer.cpp
     src/models/model_loader.cpp
+    src/models/clover_loader.cpp
+    src/core/block_diffusion.cpp
     src/models/model_graph.cpp
     src/models/cuda_model.cpp
     src/models/vulkan_model.cpp
@@ -183,6 +186,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/models/cuda_trace.cpp
         src/models/cuda_executor.cpp
         src/models/cuda_generate.cpp
+        src/models/cuda_block_diffusion.cpp
     )
 endif()
 
@@ -429,6 +433,7 @@ if(FUSIONRT_BUILD_TESTS)
         tests/test_mmq_gated_cuda.cpp
         tests/test_models_moe.cpp
         tests/test_model_state.cpp
+        tests/test_block_diffusion.cpp
         tests/test_spec_and_protocols.cpp
         tests/test_wave1.cpp
         tests/test_dit_ops.cpp

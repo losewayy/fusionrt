@@ -484,8 +484,20 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& arena, LoadedM
             CudaGatedDeltaNetLayer L;
             L.cfg = cfg_out.gdn;
             L.attn_norm_w = upload_cuda_weight(ctx, arena, lr.attn_norm);
-            upload_projections(ctx, arena, {&lr.qkv_proj, &lr.z_proj, &lr.a_proj, &lr.b_proj},
-                               {&L.qkv_proj, &L.z_proj, &L.a_proj, &L.b_proj}, L.projection_packs);
+            if (cfg_out.block_diffusion.block_size) {
+                // Preview needs QKV and Z without materializing the causal decay projections.
+                std::array<Tensor, 2> qkv_z, ab;
+                upload_projections(ctx, arena, {&lr.qkv_proj, &lr.z_proj}, {&L.qkv_proj, &L.z_proj}, qkv_z);
+                upload_projections(ctx, arena, {&lr.a_proj, &lr.b_proj}, {&L.a_proj, &L.b_proj}, ab);
+                L.projection_packs = {qkv_z[0], qkv_z[1], ab[0], ab[1]};
+                L.preview = {upload_cuda_weight(ctx, arena, lr.preview.right_conv),
+                             upload_cuda_weight(ctx, arena, lr.preview.logit_scale),
+                             upload_cuda_weight(ctx, arena, lr.preview.history_bias),
+                             upload_cuda_weight(ctx, arena, lr.preview.history_length)};
+            } else {
+                upload_projections(ctx, arena, {&lr.qkv_proj, &lr.z_proj, &lr.a_proj, &lr.b_proj},
+                                   {&L.qkv_proj, &L.z_proj, &L.a_proj, &L.b_proj}, L.projection_packs);
+            }
             L.conv_w = upload_cuda_weight(ctx, arena, lr.conv_w);
             L.conv_bias = upload_cuda_weight(ctx, arena, lr.conv_bias);
             L.A_log = upload_cuda_weight(ctx, arena, lr.A_log);
@@ -553,6 +565,7 @@ static size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardwa
                              &l.mla_q_a, &l.mla_q_a_norm, &l.mla_kv_a, &l.mla_kv_a_norm,
                              &l.gate, &l.up, &l.down, &l.z_proj, &l.a_proj, &l.b_proj,
                              &l.conv_w, &l.conv_bias, &l.A_log, &l.dt_bias, &l.gdn_norm_w,
+                             &l.preview.right_conv, &l.preview.logit_scale, &l.preview.history_bias, &l.preview.history_length,
                              &l.router_w, &l.router_bias, &l.shared_gate_up, &l.shared_down, &l.shared_gate,
                              &l.router_scale, &l.routed_norm, &l.dense_post_norm, &l.routed_post_norm,
                              &l.expert_gate_scale, &l.expert_up_scale, &l.expert_down_scale}) {

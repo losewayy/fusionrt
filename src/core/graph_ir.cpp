@@ -91,7 +91,8 @@ void MiniGraph::validate() const {
         require(node.id >= 0 && static_cast<size_t>(node.id) == i && arity >= 1 &&
                 arity <= node.input_offsets.size() && valid(node.out) &&
                 values[node.out].cols == node.output_cols);
-        const bool offsets = node.op == OpKind::GQA_ATTN_BLOCK || node.op == OpKind::GDN_RECURRENT_BLOCK;
+        const bool offsets = node.op == OpKind::GQA_ATTN_BLOCK || node.op == OpKind::GDN_RECURRENT_BLOCK ||
+            node.op == OpKind::GDN_PREVIEW_BLOCK;
         for (size_t j = 0; j < arity; ++j) {
             const int input = node.inputs[j];
             require(valid(input) && produced[input]);
@@ -171,14 +172,16 @@ void MiniGraph::validate() const {
                          (arity < 2 || fits(1, kv)) && (arity < 3 || fits(2, kv)));
             break;
         }
-        case OpKind::GDN_RECURRENT_BLOCK: {
+        case OpKind::GDN_RECURRENT_BLOCK:
+        case OpKind::GDN_PREVIEW_BLOCK: {
             const auto& r = node.recurrent;
-            require(arity == 4 && node.layer_index >= 0 && r.key_heads > 0 && r.key_dim > 0 &&
+            const bool preview = node.op == OpKind::GDN_PREVIEW_BLOCK;
+            require(arity == (preview ? 2 : 4) && node.layer_index >= 0 && r.key_heads > 0 && r.key_dim > 0 &&
                     r.value_heads > 0 && r.value_dim > 0 && r.value_heads % r.key_heads == 0);
             const int64_t k = int64_t{r.key_heads} * r.key_dim;
             const int64_t v = int64_t{r.value_heads} * r.value_dim;
             require(k <= INT_MAX && v == node.output_cols && fits(0, 2 * k + v) &&
-                    fits(1, v) && fits(2, r.value_heads) && fits(3, r.value_heads));
+                    fits(1, v) && (preview || (fits(2, r.value_heads) && fits(3, r.value_heads))));
             break;
         }
         case OpKind::MOE_FFN_BLOCK:
@@ -266,7 +269,8 @@ void optimize_graph(MiniGraph& g) {
         while (consumer_index < g.nodes.size() && g.nodes[consumer_index].op == OpKind::LINEAR) ++consumer_index;
         if (consumer_index == g.nodes.size()) continue;
         auto& block = g.nodes[consumer_index];
-        if (block.op != OpKind::GQA_ATTN_BLOCK && block.op != OpKind::GDN_RECURRENT_BLOCK) continue;
+        if (block.op != OpKind::GQA_ATTN_BLOCK && block.op != OpKind::GDN_RECURRENT_BLOCK &&
+            block.op != OpKind::GDN_PREVIEW_BLOCK) continue;
 
         bool valid = true;
         for (size_t j = i; j < end; ++j) {

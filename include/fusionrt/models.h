@@ -34,6 +34,7 @@ struct GenerationOptions {
     std::span<const InputEmbedding> inputs_embeds;
     bool warn_on_graph_fallback = false;
     const std::atomic_bool* cancel = nullptr;
+    bool block_diffusion = false;
     bool auto_draft_tokens = false;  // Native MTP calibrates up to draft_tokens. Zero uses the full supported range.
     std::function<bool(int prompt_tokens, int cached_tokens)> on_prefill;  // Before output; false cancels.
 };
@@ -118,6 +119,8 @@ private:
 #ifdef FUSIONRT_ENABLE_CUDA
     void require_cuda_context(const CudaContext& ctx) const;
     void bind_cuda_context(const CudaContext& ctx);
+    std::vector<int32_t> generate_block_diffusion_cuda(CudaContext&, const std::vector<int32_t>&, int max_new_tokens,
+        bool fused, GenerationStats*, int32_t stop_eos_id, const GenerationOptions&);
     mutable std::recursive_mutex cuda_mutex_;
     uint64_t cuda_context_id_ = 0;
     CUcontext cuda_driver_context_ = nullptr;

@@ -200,6 +200,8 @@ static OpTiming operator_work(const IRNode& node, int rows, int pos, const CudaD
             }
             break;
         }
+        case OpKind::GDN_PREVIEW_BLOCK:
+            break;  // Block preview does not use the causal operation profiler.
         case OpKind::GDN_RECURRENT_BLOCK: {
             compute_class = "mixed";
             execution = "cuda_gdn";

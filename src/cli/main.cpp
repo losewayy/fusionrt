@@ -53,6 +53,7 @@ void print_usage(std::string_view command = {}) {
     if (show("run")) std::cout << "fusionrt run [--model PATH] [--arch dense|hybrid|moe] [--dtype f32|f16|bf16|q4|q8]\n"
         << "  [--backend cuda|vulkan] [--vk-device N] [--prompt TEXT] [--steps N] [--max-seq N] [--chat]\n"
         << "  [--stream] [--ignore-eos] [--chatml] [--graph|--no-graph] [--unfused]\n"
+        << "  [--block-diffusion] (Clover preview weights, CUDA)\n"
         << "  [--json|--json-grammar] [--mmproj GGUF] [--image PATH]...\n"
         << "  CUDA: [--slots N] [--warmup N]\n"
         << "  CUDA: [--profile-ops FILE] [--trace-layers FILE] [--trace-moe] [--trace-moe-routes FILE] [--cpu-moe-f32]\n"
@@ -928,7 +929,7 @@ int cmd_run(int argc, char** argv) {
     bool use_fused = true;
     bool chat_mode = false;
     bool ignore_eos = false;
-    bool use_chatml = false;
+    bool use_chatml = false, block_diffusion = false;
     [[maybe_unused]] bool elastic_vram = true;
 
     for (int i = 2; i < argc; ++i) {
@@ -963,6 +964,7 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--chat") chat_mode = true;
         else if (a == "--ignore-eos") ignore_eos = true;
         else if (a == "--chatml") use_chatml = true;
+        else if (a == "--block-diffusion") block_diffusion = true;
         else if (i + 1 < argc && placement.parse(a, argv[i + 1])) ++i;
         else if (i + 1 < argc && parse_sampling(a, argv[i + 1], sampling)) {
             ++i;
@@ -976,6 +978,10 @@ int cmd_run(int argc, char** argv) {
     if ((slots != 1 || warmup || trace_moe || !route_trace_path.empty() || cpu_moe_f32) && (backend_s != "cuda" || chat_mode))
         throw std::invalid_argument("--slots, --warmup, --trace-moe and --cpu-moe-f32 require non-interactive CUDA run");
     if (trace_moe && speculative.enabled()) throw std::invalid_argument("--trace-moe requires standard decoding");
+    if (block_diffusion && (backend_s != "cuda" || model_path.empty() || chat_mode || speculative.enabled() ||
+                            json_grammar || !mmproj.empty() || !profile_ops.empty() || !layer_trace.empty() ||
+                            !route_trace_path.empty() || trace_moe))
+        throw std::invalid_argument("--block-diffusion requires a non-interactive CUDA text model without speculation or tracing");
     if (!image_paths.empty() && mmproj.empty()) throw std::invalid_argument("--image requires --mmproj");
     if (!mmproj.empty() && chat_mode)
         throw std::invalid_argument("--mmproj requires non-interactive run");
@@ -1022,7 +1028,8 @@ int cmd_run(int argc, char** argv) {
             load_tokenizer(tok, model_path);
             if (image_paths.empty() && !chat_mode) {
                 text_ids = tok.encode(format_run_prompt(prompt, tok, use_chatml, 0, {}), true);
-                const auto requested = std::max(size_t{1}, text_ids.size()) + std::max(steps, warmup);
+                auto requested = std::max(size_t{1}, text_ids.size()) + std::max(steps, warmup);
+                if (block_diffusion && std::max(steps, warmup) > 0) requested += BlockDiffusionConfig::max_block_size - 1;
                 model.set_kv_commitment_tokens(static_cast<int>(std::min(requested, static_cast<size_t>(max_seq))));
             }
             model.enable_native_mtp(speculative.mtp);
@@ -1074,6 +1081,7 @@ int cmd_run(int argc, char** argv) {
         options.op_trace = profile_ops.empty() ? nullptr : &op_trace;
         options.layer_trace = layer_trace.empty() ? nullptr : &trace;
         options.warn_on_graph_fallback = graph_option.value_or(false);
+        options.block_diffusion = block_diffusion;
         if (warmup > 0) {
             auto warm_options = options;
             warm_options.op_trace = nullptr;
@@ -1127,6 +1135,14 @@ int cmd_run(int argc, char** argv) {
                   << " prefill_tok/s=" << st.prefill_tok_per_s
                   << " decode_ms=" << st.decode_ms
                   << " decode_tok/s=" << st.decode_tok_per_s;
+        if (block_diffusion) {
+            std::cout << " diffusion_block_size=" << model.config().block_diffusion.block_size
+                      << " diffusion_blocks=" << st.diffusion_blocks << " diffusion_rounds=" << st.diffusion_rounds
+                      << " diffusion_confident=" << st.diffusion_confident << " diffusion_fallbacks=" << st.diffusion_fallbacks
+                      << " diffusion_replay_rows=" << st.diffusion_replay_rows
+                      << " diffusion_preview_ms=" << st.diffusion_preview_ms << " diffusion_sampling_ms=" << st.diffusion_sampling_ms
+                      << " diffusion_replay_ms=" << st.diffusion_replay_ms;
+        }
         if (!decode_samples.empty()) {
             std::sort(decode_samples.begin(), decode_samples.end());
             auto percentile = [&](size_t p) { return decode_samples[(decode_samples.size() * p + 99) / 100 - 1]; };
