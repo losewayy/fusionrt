@@ -526,7 +526,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const int32_t* indices, const float* weights, int first_cold, int host_first, int rows, int top_k,
     const float* input, float* output, CpuMoeMode mode, bool geglu, const float* gate_scale,
     const float* up_scale, const int32_t* expert_to_slot) {
-    auto activate = [&](float g, float u, int route) {
+    auto activate = [&](float g, float u, [[maybe_unused]] int route) {
         if constexpr (ExpertOps) {
             const int expert = indices[route];
             if (gate_scale) g *= gate_scale[expert];

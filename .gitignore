@@ -11,6 +11,8 @@ cmake-build-*/
 *.pdb
 *.ilk
 *.obj
+*.o
+*.so
 *.spv
 
 # Model weights & local artifacts

@@ -67,6 +67,7 @@ struct AttentionParams {
     const Tensor* query_norm = nullptr;
     const Tensor* key_norm = nullptr;
     const Tensor* rotary_factors = nullptr;
+    int latent_width = 0;
 };
 
 struct RecurrentParams {
@@ -91,18 +92,19 @@ struct IRNode {
     const Tensor* norm_weight = nullptr;
     bool share_quantized_activation = false;
     bool output_logits = false;
+    bool ple_projection = false;
     float output_scale = 1.0f;
 
     // Attention and recurrent nodes refer to session state by layer index.
     int layer_index = -1;
-    AttentionParams attention;
-    RecurrentParams recurrent;
+    AttentionParams attention{};
+    RecurrentParams recurrent{};
     std::array<int, 4> input_offsets{};
 
     const Tensor* packed_weight = nullptr;
     const Tensor* secondary_weight = nullptr;
     int secondary_out = -1;
-    std::string tag;
+    std::string tag{};
 };
 
 struct FusionPassStats {
@@ -134,6 +136,7 @@ struct MiniGraph {
     int new_value(int cols, std::string name = "");
     int add_node(IRNode node);
     void compact_dead_nodes();
+    void validate() const;
     std::string summary() const;
 };
 

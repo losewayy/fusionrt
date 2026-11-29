@@ -72,8 +72,8 @@ inline size_t model_budget(VkContext& ctx) {
     const auto& p = ctx.device_profile();
     const auto& arena = ctx.weight_arena();
     if (arena.used()) {
-        const auto align = ctx.info().min_storage_offset_align;
-        return arena.capacity() - std::min(arena.capacity(), (arena.used() + align - 1) & ~(align - 1));
+        const auto align = std::max<VkDeviceSize>(ctx.info().min_storage_offset_align, 256);
+        return arena.capacity() - std::min(arena.capacity(), detail::checked_align_up(arena.used(), align));
     }
     auto total = ctx.info().device_local_vram_bytes;
     if (p.vram_total_mb > 0 && p.vram_total_mb * 1048576.0 < static_cast<double>(total))
@@ -146,8 +146,7 @@ inline void update_expert_cache(VkContext& ctx, const VulkanMoeWeights& layer, s
     if (!move) return;
 
     auto& arena = ctx.scratch_arena();
-    const auto mark = arena.mark();
-    struct Restore { VkArena& arena; VkDeviceSize mark; ~Restore() { arena.reset(mark); } } restore{arena, mark};
+    auto restore = arena.scoped_rewind();
     VulkanDispatch::Batch batch{ctx};
     const auto copy = [&](const HostTensor& source, const Tensor& target) {
         if (source.bytes().empty()) return;

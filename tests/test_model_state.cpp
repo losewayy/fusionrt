@@ -461,7 +461,18 @@ void test_cuda_native_quantized_moe() {
         load(E, E);
         const size_t full_arena = ctx.weight_arena().capacity();
         const auto gpu = logits();
-        load(resident, resident);
+        if (dtype == DType::Q4_0) {
+            FusionModel second(HybridModelConfig{});
+            second.set_moe_gpu_experts(E);
+            if (!second.load_gguf(ctx, fixture.path.string(), &error, 32))
+                throw std::runtime_error("Two models must be able to load on one CUDA context: " + error);
+            const auto before = second.forward_prefill_cuda(ctx, {2, 3, 4}, 0);
+            load(resident, resident);
+            if (second.forward_prefill_cuda(ctx, {2, 3, 4}, 0) != before)
+                throw std::runtime_error("Reloading one model changed the other model's live CUDA weights");
+        } else {
+            load(resident, resident);
+        }
         const auto hybrid = logits();
         DeviceProfile profile;
         const size_t kv_bytes = 2 * kKvPageTokens * 64 * sizeof(float);

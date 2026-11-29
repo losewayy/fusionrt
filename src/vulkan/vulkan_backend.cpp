@@ -1,3 +1,4 @@
+#include "vulkan_sync.h"
 #include "fusionrt/vulkan_backend.h"
 #include "fusionrt/cost_model.h"
 #include <algorithm>
@@ -124,14 +125,38 @@ VkDeviceInfo query_vk_device_info(VkInstance instance, VkPhysicalDevice phys, ui
     VkPhysicalDeviceDriverProperties driver{};
     driver.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
     sg_props.pNext = &driver;
+    VkPhysicalDeviceSubgroupSizeControlProperties sg_control{};
+    sg_control.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+    VkPhysicalDeviceIDProperties id{};
+    id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+    driver.pNext = &id;
+    id.pNext = &sg_control;
     vkGetPhysicalDeviceProperties2(phys, &props2);
 
     const auto& p = props2.properties;
     info.name = p.deviceName;
     info.vendor_id = p.vendorID;
     info.device_id = p.deviceID;
+    info.device_uuid = format_device_uuid(id.deviceUUID);
     info.api_version = p.apiVersion;
     info.subgroup_size = sg_props.subgroupSize;
+    if (sg_control.minSubgroupSize) {
+        info.min_subgroup_size = sg_control.minSubgroupSize;
+        info.max_subgroup_size = sg_control.maxSubgroupSize;
+    }
+    if (p.apiVersion >= VK_API_VERSION_1_3) {
+        VkPhysicalDeviceVulkan13Features features{};
+        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        VkPhysicalDeviceFeatures2 available{};
+        available.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        available.pNext = &features;
+        vkGetPhysicalDeviceFeatures2(phys, &available);
+        info.can_require_subgroup32 = features.subgroupSizeControl && features.computeFullSubgroups &&
+            (sg_control.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+            info.min_subgroup_size <= 32 && info.max_subgroup_size >= 32;
+    }
+    info.has_subgroup_arithmetic = (sg_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                                   (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT);
     info.shared_mem_bytes = p.limits.maxComputeSharedMemorySize;
     info.min_storage_offset_align = std::max<uint64_t>(256, p.limits.minStorageBufferOffsetAlignment);
     info.timestamp_period_ns = p.limits.timestampPeriod;
@@ -192,19 +217,22 @@ VkDeviceInfo query_vk_device_info(VkInstance instance, VkPhysicalDevice phys, ui
 
 }  // namespace
 
-VkArena::~VkArena() = default;
+VkArena::~VkArena() { release(device_); }
 
 void VkArena::init(VkDevice device, VkPhysicalDevice phys, VkDeviceSize capacity_bytes,
                    VkBufferUsageFlags usage, VkMemoryPropertyFlags mem_props, VkDeviceSize align,
                    const Preflight& preflight) {
-    release(device);
+    if (!std::has_single_bit(align)) throw std::invalid_argument("Invalid Vulkan arena alignment");
+    release(device_);
     align_ = std::max<VkDeviceSize>(align, 256);
     bool map_mem = (mem_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
     alloc_ = create_vk_buffer(device, phys, capacity_bytes, usage, mem_props, map_mem, preflight);
+    device_ = device;
     offset_ = 0;
 }
 
-void VkArena::release(VkDevice device) {
+void VkArena::release(VkDevice) {
+    const auto device = device_;
     if (owner_ && alloc_.buffer) owner_->invalidate_replay();
     if (alloc_.mapped && device != VK_NULL_HANDLE) {
         vkUnmapMemory(device, alloc_.memory);
@@ -219,12 +247,13 @@ void VkArena::release(VkDevice device) {
         alloc_.memory = VK_NULL_HANDLE;
     }
     alloc_ = {};
-    offset_ = 0;
+    device_ = VK_NULL_HANDLE;
+    reset();
 }
 
 VkDeviceSize VkArena::alloc(VkDeviceSize bytes) {
-    VkDeviceSize aligned = (offset_ + align_ - 1) & ~(align_ - 1);
-    if (aligned + bytes > alloc_.size) {
+    const auto aligned = detail::checked_align_up(offset_, align_);
+    if (aligned > alloc_.size || bytes > alloc_.size - aligned) {
         std::ostringstream oss;
         oss << "VkArena OOM: requested " << bytes << " at " << aligned << " exceeds " << alloc_.size;
         throw std::runtime_error(oss.str());
@@ -237,7 +266,7 @@ Tensor VkArena::alloc_tensor(const std::vector<int64_t>& shape, DType dt, const 
     Tensor t = Tensor::from_shape(shape, dt, Backend::Vulkan);
     t.name = name;
     t.vk_buffer = reinterpret_cast<uint64_t>(alloc_.buffer);
-    t.vk_offset = alloc(std::max<VkDeviceSize>((t.nbytes() + 3) & ~VkDeviceSize{3}, 16));
+    t.vk_offset = alloc(std::max<VkDeviceSize>(detail::checked_align_up<VkDeviceSize>(t.nbytes(), 4), 16));
     return t;
 }
 
@@ -342,8 +371,8 @@ void VkContext::create_instance_and_device(uint32_t device_index) {
     feat13 = {};
     feat13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     feat13.shaderIntegerDotProduct = int_dot_;
-    feat13.subgroupSizeControl = VK_TRUE;
-    feat13.computeFullSubgroups = VK_TRUE;
+    feat13.subgroupSizeControl = info_.can_require_subgroup32;
+    feat13.computeFullSubgroups = info_.can_require_subgroup32;
 
     VkPhysicalDeviceVulkan12Features feat12{};
     feat12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -405,34 +434,43 @@ struct VkContext::BatchCache {
 };
 
 VkContext::VkContext(uint32_t device_index, size_t weight_arena_mb, size_t scratch_arena_mb) {
-    create_instance_and_device(device_index);
+    constexpr VkDeviceSize mib = 1024 * 1024;
+    if (weight_arena_mb > std::numeric_limits<VkDeviceSize>::max() / mib ||
+        scratch_arena_mb > std::numeric_limits<VkDeviceSize>::max() / mib)
+        throw std::invalid_argument("Vulkan arena size overflows");
+    try {
+        create_instance_and_device(device_index);
 
-    const VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
-                                       VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue_family_};
-    FUSIONRT_VK_CHECK(vkCreateCommandPool(device_, &cpci, nullptr, &cmd_pool_));
+        const VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                           VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue_family_};
+        FUSIONRT_VK_CHECK(vkCreateCommandPool(device_, &cpci, nullptr, &cmd_pool_));
 
-    const VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0,
-                                     VK_QUERY_TYPE_TIMESTAMP, 2, 0};
-    FUSIONRT_VK_CHECK(vkCreateQueryPool(device_, &qpci, nullptr, &query_pool_));
+        const VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0,
+                                         VK_QUERY_TYPE_TIMESTAMP, 2, 0};
+        FUSIONRT_VK_CHECK(vkCreateQueryPool(device_, &qpci, nullptr, &query_pool_));
 
-    const VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
-    FUSIONRT_VK_CHECK(vkCreateFence(device_, &fci, nullptr, &fence_));
+        const VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+        FUSIONRT_VK_CHECK(vkCreateFence(device_, &fci, nullptr, &fence_));
 
-    VkBufferUsageFlags buf_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VkBufferUsageFlags buf_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
-    weight_arena_.owner_ = scratch_arena_.owner_ = this;
-    if (weight_arena_mb)
-        weight_arena_.init(device_, phys_, weight_arena_mb * 1024ULL * 1024ULL,
-                           buf_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, info_.min_storage_offset_align);
-    if (scratch_arena_mb)
-        scratch_arena_.init(device_, phys_, scratch_arena_mb * 1024ULL * 1024ULL,
-                            buf_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, info_.min_storage_offset_align);
-    staging_arena_.init(device_, phys_, 8ULL * 1024ULL * 1024ULL,
-                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                        info_.min_storage_offset_align);
+        weight_arena_.owner_ = scratch_arena_.owner_ = this;
+        if (weight_arena_mb)
+            weight_arena_.init(device_, phys_, weight_arena_mb * mib,
+                               buf_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, info_.min_storage_offset_align);
+        if (scratch_arena_mb)
+            scratch_arena_.init(device_, phys_, scratch_arena_mb * mib,
+                                buf_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, info_.min_storage_offset_align);
+        staging_arena_.init(device_, phys_, 8ULL * 1024ULL * 1024ULL,
+                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                            info_.min_storage_offset_align);
+    } catch (...) {
+        release();
+        throw;
+    }
 }
 
 void VkContext::set_kv_dtype(std::optional<DType> dtype) {
@@ -444,6 +482,21 @@ void VkContext::set_kv_dtype(std::optional<DType> dtype) {
 void VkContext::set_prefill_batch(int rows) {
     if (rows < 1 || rows > 512) throw std::invalid_argument("--ubatch must be between 1 and 512");
     prefill_batch_ = rows;
+}
+
+std::optional<std::pair<VkDeviceSize, VkDeviceSize>> VkContext::weight_heap_budget() const {
+    if (!weight_arena_.alloc_.memory || !has_device_ext(phys_, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
+        return std::nullopt;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+    budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+    VkPhysicalDeviceMemoryProperties2 memory{};
+    memory.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+    memory.pNext = &budget;
+    vkGetPhysicalDeviceMemoryProperties2(phys_, &memory);
+    const auto heap = weight_arena_.alloc_.heap_index;
+    const auto limit = budget.heapBudget[heap];
+    if (!limit) return std::nullopt;
+    return std::pair{limit - std::min(limit, budget.heapUsage[heap]), limit};
 }
 
 VkDeviceSize VkContext::available_device_bytes(uint32_t memory_type) const {
@@ -469,9 +522,11 @@ VkDeviceSize VkContext::available_device_bytes(uint32_t memory_type) const {
 }
 
 void VkContext::reserve_model_memory(VkDeviceSize weight_bytes, VkDeviceSize context_bytes) {
+    if (context_bytes > std::numeric_limits<VkDeviceSize>::max() - weight_bytes)
+        throw std::overflow_error("Vulkan model allocation size overflow");
     const auto bytes = weight_bytes + context_bytes;
-    const auto alignment = info_.min_storage_offset_align;
-    const auto used = (weight_arena_.used() + alignment - 1) & ~(alignment - 1);
+    const auto alignment = std::max<VkDeviceSize>(info_.min_storage_offset_align, 256);
+    const auto used = detail::checked_align_up(weight_arena_.used(), alignment);
     const auto unused = weight_arena_.capacity() - std::min(used, weight_arena_.capacity());
     if (bytes <= unused) return;
     const auto failure = [&](VkDeviceSize available) {
@@ -497,8 +552,8 @@ void VkContext::reserve_model_memory(VkDeviceSize weight_bytes, VkDeviceSize con
 }
 
 bool VkContext::try_reserve_scratch_memory(VkDeviceSize bytes) {
-    const auto alignment = info_.min_storage_offset_align;
-    const auto used = (scratch_arena_.used() + alignment - 1) & ~(alignment - 1);
+    const auto alignment = std::max<VkDeviceSize>(info_.min_storage_offset_align, 256);
+    const auto used = detail::checked_align_up(scratch_arena_.used(), alignment);
     if (bytes <= scratch_arena_.capacity() - std::min(used, scratch_arena_.capacity())) return true;
     if (used) return false;
     constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
@@ -514,7 +569,16 @@ bool VkContext::try_reserve_scratch_memory(VkDeviceSize bytes) {
     }
 }
 
-VkContext::~VkContext() {
+static void destroy_pipeline(VkDevice device, const VkPipelineEntry& entry) noexcept {
+    if (entry.pipeline) vkDestroyPipeline(device, entry.pipeline, nullptr);
+    if (entry.pipe_layout) vkDestroyPipelineLayout(device, entry.pipe_layout, nullptr);
+    if (entry.desc_layout) vkDestroyDescriptorSetLayout(device, entry.desc_layout, nullptr);
+    if (entry.shader) vkDestroyShaderModule(device, entry.shader, nullptr);
+}
+
+VkContext::~VkContext() { release(); }
+
+void VkContext::release() noexcept {
     if (device_ != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device_);
         if (cmd_pool_) vkDestroyCommandPool(device_, cmd_pool_, nullptr);
@@ -522,12 +586,7 @@ VkContext::~VkContext() {
             for (const auto& pool : batch_->pools) vkDestroyDescriptorPool(device_, pool.handle, nullptr);
             batch_.reset();
         }
-        for (auto& [name, entry] : pipelines_) {
-            if (entry.pipeline) vkDestroyPipeline(device_, entry.pipeline, nullptr);
-            if (entry.pipe_layout) vkDestroyPipelineLayout(device_, entry.pipe_layout, nullptr);
-            if (entry.desc_layout) vkDestroyDescriptorSetLayout(device_, entry.desc_layout, nullptr);
-            if (entry.shader) vkDestroyShaderModule(device_, entry.shader, nullptr);
-        }
+        for (const auto& [name, entry] : pipelines_) destroy_pipeline(device_, entry);
         if (l2_flush_buf_.buffer) vkDestroyBuffer(device_, l2_flush_buf_.buffer, nullptr);
         if (l2_flush_buf_.memory) vkFreeMemory(device_, l2_flush_buf_.memory, nullptr);
         staging_arena_.release(device_);
@@ -551,95 +610,31 @@ static VkCommandBuffer allocate_primary(VkDevice device, VkCommandPool pool) {
     return cmd;
 }
 
-VkCommandBuffer VkContext::begin_one_time_commands() {
+void VkContext::submit_once(const std::function<void(VkCommandBuffer)>& record) {
     VkCommandBuffer cmd = allocate_primary(device_, cmd_pool_);
-    const VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
-                                        VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-    FUSIONRT_VK_CHECK(vkBeginCommandBuffer(cmd, &cbbi));
-    return cmd;
-}
-
-void VkContext::submit_and_wait(VkCommandBuffer cmd) {
-    FUSIONRT_VK_CHECK(vkEndCommandBuffer(cmd));
-    submit_recorded(cmd);
+    try {
+        const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                             VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        FUSIONRT_VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
+        record(cmd);
+        FUSIONRT_VK_CHECK(vkEndCommandBuffer(cmd));
+        submit_recorded(cmd);
+    } catch (...) {
+        vkFreeCommandBuffers(device_, cmd_pool_, 1, &cmd);
+        throw;
+    }
+    vkFreeCommandBuffers(device_, cmd_pool_, 1, &cmd);
 }
 
 void VkContext::submit_recorded(VkCommandBuffer cmd) {
     const VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
     FUSIONRT_VK_CHECK(vkResetFences(device_, 1, &fence_));
     FUSIONRT_VK_CHECK(vkQueueSubmit(queue_, 1, &si, fence_));
-    FUSIONRT_VK_CHECK(vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX));
-}
-
-static constexpr auto compute_and_transfer = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
-static constexpr auto device_writes = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-static constexpr auto device_accesses = device_writes | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-static void memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipelineStageFlags dst,
-                           VkAccessFlags src_access, VkAccessFlags dst_access) {
-    const VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, src_access, dst_access};
-    vkCmdPipelineBarrier(cmd, src, dst, 0, 1, &b, 0, nullptr, 0, nullptr);
-}
-
-void VkContext::copy_buffer(VkBuffer src, VkDeviceSize src_off, VkBuffer dst, VkDeviceSize dst_off, VkDeviceSize bytes) {
-    VkCommandBuffer cmd = begin_one_time_commands();
-    memory_barrier(cmd, compute_and_transfer, VK_PIPELINE_STAGE_TRANSFER_BIT, device_writes,
-                   VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-    const VkBufferCopy region{src_off, dst_off, bytes};
-    vkCmdCopyBuffer(cmd, src, dst, 1, &region);
-    memory_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, compute_and_transfer, VK_ACCESS_TRANSFER_WRITE_BIT, device_accesses);
-    submit_and_wait(cmd);
-    vkFreeCommandBuffers(device_, cmd_pool_, 1, &cmd);
-}
-
-Tensor VkContext::upload(const HostTensor& ht, bool persistent) {
-    VkArena& arena = persistent ? weight_arena_ : scratch_arena_;
-    std::vector<int64_t> dims(ht.desc.shape.begin(), ht.desc.shape.begin() + ht.desc.ndim);
-    Tensor dst = arena.alloc_tensor(dims, ht.desc.dtype, ht.desc.name);
-    size_t nbytes = ht.desc.nbytes();
-    VkDeviceSize chunk_cap = std::max<VkDeviceSize>(4096, staging_arena_.capacity());
-    for (size_t off = 0; off < nbytes; off += static_cast<size_t>(chunk_cap)) {
-        size_t chunk = std::min<size_t>(nbytes - off, static_cast<size_t>(chunk_cap));
-        staging_arena_.reset();
-        const auto padded = (chunk + 3) & ~size_t{3};
-        const auto st_off = staging_arena_.alloc(padded);
-        auto* stage = static_cast<uint8_t*>(staging_arena_.mapped()) + st_off;
-        std::memcpy(stage, ht.bytes().data() + off, chunk);
-        std::memset(stage + chunk, 0, padded - chunk);
-        copy_buffer(staging_arena_.buffer(), st_off,
-                    reinterpret_cast<VkBuffer>(dst.vk_buffer), dst.vk_offset + off, padded);
+    const auto result = vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
+    if (result != VK_SUCCESS) {
+        vkQueueWaitIdle(queue_);
+        FUSIONRT_VK_CHECK(result);
     }
-    return dst;
-}
-
-HostTensor VkContext::download(const Tensor& t) {
-    std::vector<int64_t> dims(t.shape.begin(), t.shape.begin() + t.ndim);
-    HostTensor ht = HostTensor::create(dims, t.dtype);
-    ht.desc.name = t.name;
-    size_t nbytes = t.nbytes();
-    VkDeviceSize chunk_cap = std::max<VkDeviceSize>(4096, staging_arena_.capacity());
-    for (size_t off = 0; off < nbytes; off += static_cast<size_t>(chunk_cap)) {
-        size_t chunk = std::min<size_t>(nbytes - off, static_cast<size_t>(chunk_cap));
-        staging_arena_.reset();
-        VkDeviceSize st_off = staging_arena_.alloc(chunk);
-        copy_buffer(reinterpret_cast<VkBuffer>(t.vk_buffer), t.vk_offset + off,
-                    staging_arena_.buffer(), st_off, chunk);
-        std::memcpy(ht.storage.data() + off, static_cast<uint8_t*>(staging_arena_.mapped()) + st_off, chunk);
-    }
-    return ht;
-}
-
-void VkContext::zero_buffers(std::span<const Tensor> tensors) {
-    if (tensors.empty()) return;
-
-    VkCommandBuffer cmd = begin_one_time_commands();
-    memory_barrier(cmd, compute_and_transfer, VK_PIPELINE_STAGE_TRANSFER_BIT, device_writes, VK_ACCESS_TRANSFER_WRITE_BIT);
-    for (const auto& tensor : tensors) {
-        const auto bytes = (tensor.nbytes() + 3) & ~VkDeviceSize{3};
-        if (bytes) vkCmdFillBuffer(cmd, reinterpret_cast<VkBuffer>(tensor.vk_buffer), tensor.vk_offset, bytes, 0);
-    }
-    memory_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, compute_and_transfer, VK_ACCESS_TRANSFER_WRITE_BIT, device_accesses);
-    submit_and_wait(cmd);
-    vkFreeCommandBuffers(device_, cmd_pool_, 1, &cmd);
 }
 
 void VkContext::synchronize() {
@@ -692,6 +687,7 @@ void VkContext::record_batch(const std::vector<VkBatchDispatch>& dispatches, boo
     }
     c.previous.clear();
     c.recorded_barriers = 0;
+    bool readback = false;
     const auto barrier = [&] {
         memory_barrier(c.cmd, compute_and_transfer, compute_and_transfer, device_writes, device_accesses);
         ++c.recorded_barriers;
@@ -727,6 +723,7 @@ void VkContext::record_batch(const std::vector<VkBatchDispatch>& dispatches, boo
         }
         if (c.barriers[i]) barrier();
         if (!d.copies.empty()) {
+            readback |= d.buffers[1].vk_buffer == reinterpret_cast<uint64_t>(staging_arena_.buffer());
             c.copies = d.copies;
             for (auto& r : c.copies) {
                 r.srcOffset += d.buffers[0].vk_offset;
@@ -746,16 +743,65 @@ void VkContext::record_batch(const std::vector<VkBatchDispatch>& dispatches, boo
         if (plan_changed) c.previous.insert(c.previous.end(), c.current.begin(), c.current.end());
     }
     barrier();  // Make writes visible to later submissions on this queue.
+    if (readback)
+        memory_barrier(c.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                       VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
     if (timed) vkCmdWriteTimestamp(c.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool_, 1);
     FUSIONRT_VK_CHECK(vkEndCommandBuffer(c.cmd));
     c.recorded_bindings.swap(c.binding_key);
     if (replay_enabled_) c.recorded.swap(c.key);
 }
 
+static void validate_batch_copy(const VkBatchDispatch& d) {
+    if (d.buffers.size() != 2 || d.copies.size() > UINT32_MAX)
+        throw std::invalid_argument("Vulkan batch copy requires source and destination bindings");
+    const auto& source = d.buffers[0];
+    const auto& target = d.buffers[1];
+    const auto checked_end = [](const Tensor& t) {
+        const auto bytes = t.contiguous_bytes();
+        if (t.backend != Backend::Vulkan || !t.vk_buffer ||
+            bytes > std::numeric_limits<VkDeviceSize>::max() - t.vk_offset)
+            throw std::invalid_argument("Invalid Vulkan batch copy binding");
+        return t.vk_offset + bytes;
+    };
+    const auto src_end = checked_end(source);
+    const auto dst_end = checked_end(target);
+    const auto src_size = src_end - source.vk_offset;
+    const auto dst_size = dst_end - target.vk_offset;
+    for (const auto& region : d.copies) {
+        if (!region.size || region.srcOffset > src_size || region.size > src_size - region.srcOffset ||
+            region.dstOffset > dst_size || region.size > dst_size - region.dstOffset)
+            throw std::out_of_range("Vulkan batch copy exceeds a tensor binding");
+    }
+    if (source.vk_buffer != target.vk_buffer || source.vk_offset >= dst_end || target.vk_offset >= src_end)
+        return;
+
+    using Range = std::pair<VkDeviceSize, VkDeviceSize>;
+    std::vector<Range> reads, writes;
+    reads.reserve(d.copies.size());
+    writes.reserve(d.copies.size());
+    for (const auto& region : d.copies) {
+        const auto src = source.vk_offset + region.srcOffset;
+        const auto dst = target.vk_offset + region.dstOffset;
+        reads.emplace_back(src, src + region.size);
+        writes.emplace_back(dst, dst + region.size);
+    }
+    std::sort(reads.begin(), reads.end());
+    std::sort(writes.begin(), writes.end());
+    auto i = reads.begin(), j = writes.begin();
+    while (i != reads.end() && j != writes.end()) {
+        if (i->second <= j->first) ++i;
+        else if (j->second <= i->first) ++j;
+        else throw std::invalid_argument("Vulkan batch copy has overlapping source and destination regions");
+    }
+}
+
 double VkContext::dispatch_cached(const std::vector<VkBatchDispatch>& dispatches, bool timed) {
     last_batch_descriptor_allocs_ = last_batch_barriers_ = 0;
     last_batch_replay_hit_ = false;
     if (dispatches.empty()) return 0.0;
+    for (const auto& d : dispatches)
+        if (!d.copies.empty()) validate_batch_copy(d);
     if (!batch_) batch_ = std::make_unique<BatchCache>();
     auto& c = *batch_;
     // Keep ordinary scratch rewinds reusable, but cap growth across changing shapes.
@@ -769,7 +815,8 @@ double VkContext::dispatch_cached(const std::vector<VkBatchDispatch>& dispatches
         const auto& d = dispatches[i];
         for (const auto& b : d.buffers) {
             const auto handle = reinterpret_cast<VkBuffer>(b.vk_buffer);
-            c.has_external_buffers |= handle != weight_arena_.buffer() && handle != scratch_arena_.buffer();
+            c.has_external_buffers |= handle != weight_arena_.buffer() && handle != scratch_arena_.buffer() &&
+                                      handle != staging_arena_.buffer();
         }
         append_key(c.binding_key, d.copies.size());
         if (!d.copies.empty()) {
@@ -907,50 +954,57 @@ const VkPipelineEntry& VkContext::get_pipeline_with_specialization(const std::st
     auto it = pipelines_.find(key);
     if (it != pipelines_.end()) return it->second;
 
+    const bool require_subgroup32 = shader_name == "gemm_coopmat.comp" ||
+        std::filesystem::path(shader_name).filename() == "flash_attention_prefill_f16.spv";
+    if (require_subgroup32 && !info_.can_require_subgroup32)
+        throw std::runtime_error("Vulkan shader requires subgroup size 32: " + shader_name);
     VkPipelineEntry entry;
-    entry.num_bindings = num_bindings;
-    auto spv = read_spv_file(find_shader_path(shader_name));
-    entry.read_only_bindings = readonly_bindings(spv);
+    try {
+        entry.num_bindings = num_bindings;
+        auto spv = read_spv_file(find_shader_path(shader_name));
+        entry.read_only_bindings = readonly_bindings(spv);
 
-    const VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
-                                        spv.size() * sizeof(uint32_t), spv.data()};
-    FUSIONRT_VK_CHECK(vkCreateShaderModule(device_, &smci, nullptr, &entry.shader));
+        const VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
+                                            spv.size() * sizeof(uint32_t), spv.data()};
+        FUSIONRT_VK_CHECK(vkCreateShaderModule(device_, &smci, nullptr, &entry.shader));
 
-    std::vector<VkDescriptorSetLayoutBinding> bindings(num_bindings);
-    for (uint32_t i = 0; i < num_bindings; ++i) {
-        bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        std::vector<VkDescriptorSetLayoutBinding> bindings(num_bindings);
+        for (uint32_t i = 0; i < num_bindings; ++i) {
+            bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        }
+
+        const VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                                    nullptr, 0, num_bindings, bindings.data()};
+        FUSIONRT_VK_CHECK(vkCreateDescriptorSetLayout(device_, &dslci, nullptr, &entry.desc_layout));
+
+        const VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes};
+        const VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1,
+                                              &entry.desc_layout, uint32_t(push_bytes > 0), push_bytes ? &pcr : nullptr};
+        FUSIONRT_VK_CHECK(vkCreatePipelineLayout(device_, &plci, nullptr, &entry.pipe_layout));
+
+        const uint32_t sg_size = 32;
+        const uint32_t spec_value = specialization.value_or(sg_size);
+        const VkSpecializationMapEntry spec_entry{0, 0, sizeof(sg_size)};
+        const VkSpecializationInfo spec_info{1, &spec_entry, sizeof(spec_value), &spec_value};
+        const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req_sg{
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, sg_size};
+
+        VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
+             entry.shader, "main", nullptr}, entry.pipe_layout, VK_NULL_HANDLE, -1};
+        if (require_subgroup32) {
+            cpci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+            cpci.stage.pNext = &req_sg;
+        }
+        if (specialization || shader_name == "gemm_coopmat.comp")
+            cpci.stage.pSpecializationInfo = &spec_info;
+        FUSIONRT_VK_CHECK(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpci, nullptr, &entry.pipeline));
+
+        return pipelines_.emplace(key, entry).first->second;
+    } catch (...) {
+        destroy_pipeline(device_, entry);
+        throw;
     }
-
-    const VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                                                nullptr, 0, num_bindings, bindings.data()};
-    FUSIONRT_VK_CHECK(vkCreateDescriptorSetLayout(device_, &dslci, nullptr, &entry.desc_layout));
-
-    const VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes};
-    const VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1,
-                                          &entry.desc_layout, uint32_t(push_bytes > 0), push_bytes ? &pcr : nullptr};
-    FUSIONRT_VK_CHECK(vkCreatePipelineLayout(device_, &plci, nullptr, &entry.pipe_layout));
-
-    const uint32_t sg_size = 32;
-    const uint32_t spec_value = specialization.value_or(sg_size);
-    const VkSpecializationMapEntry spec_entry{0, 0, sizeof(sg_size)};
-    const VkSpecializationInfo spec_info{1, &spec_entry, sizeof(spec_value), &spec_value};
-    const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req_sg{
-        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, sg_size};
-
-    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
-         entry.shader, "main", nullptr}, entry.pipe_layout, VK_NULL_HANDLE, -1};
-    if (shader_name == "gemm_coopmat.comp") {
-        cpci.stage.pSpecializationInfo = &spec_info;
-        cpci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
-        cpci.stage.pNext = &req_sg;
-    } else if (specialization) {
-        cpci.stage.pSpecializationInfo = &spec_info;
-    }
-    FUSIONRT_VK_CHECK(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpci, nullptr, &entry.pipeline));
-
-    auto [inserted, ok] = pipelines_.emplace(key, entry);
-    return inserted->second;
 }
 
 void VkContext::flush_l2() {
@@ -960,10 +1014,9 @@ void VkContext::flush_l2() {
                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
     }
-    VkCommandBuffer cmd = begin_one_time_commands();
-    vkCmdFillBuffer(cmd, l2_flush_buf_.buffer, 0, l2_flush_bytes_, 0x5A5A5A5Au);
-    submit_and_wait(cmd);
-    vkFreeCommandBuffers(device_, cmd_pool_, 1, &cmd);
+    submit_once([&](VkCommandBuffer cmd) {
+        vkCmdFillBuffer(cmd, l2_flush_buf_.buffer, 0, l2_flush_bytes_, 0x5A5A5A5Au);
+    });
 }
 
 }  // namespace fusionrt

@@ -104,6 +104,11 @@ void append_bias(VulkanDispatch::Batch& batch, const Tensor& bias, Tensor& proje
 void VulkanDispatch::append_copy(Batch& batch, const Tensor& source, const Tensor& target,
                                  std::vector<VkBufferCopy> regions) {
     batch.ops.push_back({"copy", 0, 0, 0, {source, target}, nullptr, 0, std::move(regions)});
+    batch.ops.back().compute_class = "bandwidth";
+}
+
+void VulkanDispatch::append_argmax(Batch& batch, const Tensor& logits, const Tensor& ids, int rows, int vocab) {
+    append(batch, "epilogue/argmax.spv", rows, {logits, ids}, vocab);
 }
 
 void VulkanDispatch::append_embedding(Batch& batch, const Tensor& embeddings, const Tensor& token,
@@ -244,9 +249,14 @@ void VulkanDispatch::append_dense(Batch& batch, const VulkanDenseWeights& layer,
                 result = scratch.image_attention.slice_dim0(0, end - begin);
                 append_copy(batch, scratch.query, query, {{offset, 0, bytes}});
             }
-            append(batch, "sequence/flash_attention_prefill.spv", nq, {query, kv.key, kv.value, result},
+            const bool fast_f16 = kv.key.dtype == DType::F16 && (hd == 256 || hd == 512) &&
+                batch.ctx.info().can_require_subgroup32 && batch.ctx.info().has_subgroup_arithmetic;
+            append(batch, fast_f16 ? "sequence/flash_attention_prefill_f16.spv" : "sequence/flash_attention_prefill.spv",
+                   nq, {query, kv.key, kv.value, result},
                    vk_ops::PushFaPrefill{end - begin, nq, nkv, hd, pos + begin, kv_len, kv_type, swin, causal, scale},
-                   end - begin);
+                   fast_f16 ? (end - begin + 3) / 4 : end - begin);
+            batch.ops.back().compute_class = "fp32";
+            if (fast_f16) batch.ops.back().specialization = hd;
             if (!aligned) append_copy(batch, result, scratch.attention, {{0, offset, bytes}});
         };
         int begin = 0;

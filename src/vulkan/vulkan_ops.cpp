@@ -41,6 +41,7 @@ void append_linear_dispatch(std::vector<VkBatchDispatch>& ops,
         const PushGemm push{M, N, K};
         ops.push_back({vec4 ? "gemv_vec4.comp" : "gemm_tiled.comp", vec4 ? n : (n + 15) / 16, 1, 1,
                        {x, w, y}, store_push(push_storage, push), sizeof(push)});
+        ops.back().compute_class = vec4 ? "bandwidth" : "fp32";
         return;
     }
 
@@ -53,12 +54,14 @@ void append_linear_dispatch(std::vector<VkBatchDispatch>& ops,
         if (M == 1 && w.dtype == DType::Q4_0 && n <= 65535 && ctx &&
             ctx->device_profile().preferred_vk_gemv_rows == 1) {
             ops.push_back({shader, n, 1, 1, {x, w, y}, store_push(push_storage, push), sizeof(push)});
+            ops.back().compute_class = "bandwidth";
             return;
         }
         constexpr uint32_t rows_per_group = 4;
         ops.push_back({shader, (n + rows_per_group - 1) / rows_per_group, 1, 1,
                        {x, w, y}, store_push(push_storage, push), sizeof(push)});
         ops.back().specialization = (static_cast<uint32_t>(w.dtype) + 1) * 8 + m - 1;
+        ops.back().compute_class = m == 1 ? "bandwidth" : "fp32";
     } else {
         const bool coop = ctx && ctx->supports_coopmat() && ctx->info().has_16bit_storage &&
                           ctx->subgroup_size() == 32 &&
@@ -71,6 +74,7 @@ void append_linear_dispatch(std::vector<VkBatchDispatch>& ops,
         const char* shader = coop ? "matmul/gemm_coopmat_quant.spv" : "matmul/gemm_quant_prefill.spv";
         ops.push_back({shader, (n + 31) / 32, (m + tile_m - 1) / tile_m, 1, {x, w, y},
                        store_push(push_storage, push), sizeof(push)});
+        ops.back().compute_class = coop ? "fp16" : "fp32";
         if (!coop || w.dtype != DType::F16 || (K % 16 == 0 && N % 16 == 0))
             ops.back().specialization = static_cast<uint32_t>(w.dtype) | (wide ? 0x100u : 0u);
     }
@@ -88,12 +92,14 @@ void append_rmsnorm_linear_dispatch(std::vector<VkBatchDispatch>& ops,
                        static_cast<uint32_t>(N), 1, 1,
                        {x, norm_w, w, y},
                        store_push(push_storage, pc), sizeof(pc)});
+        ops.back().compute_class = "bandwidth";
     } else {
         PushRmsNorm npc{M, K, eps};
         ops.push_back({"rmsnorm.comp",
                        static_cast<uint32_t>(M), 1, 1,
                        {x, norm_w, x_norm_scratch},
                        store_push(push_storage, npc), sizeof(npc)});
+        ops.back().compute_class = "fp32";
         append_linear_dispatch(ops, x_norm_scratch, w, y, M, N, K, push_storage, ctx);
     }
 }
@@ -108,7 +114,7 @@ double linear_auto(VkContext& ctx, const Tensor& x, const Tensor& w, Tensor& y, 
 double gemm_auto(VkContext& ctx, const Tensor& a, const Tensor& b, Tensor& c, int M, int N, int K, bool use_coopmat_if_avail) {
     PushGemm pc{M, N, K};
     VkBatchDispatch d;
-    if (use_coopmat_if_avail && ctx.info().coop_mat.supported && ctx.info().coop_mat.fp16_in_fp32_acc &&
+    if (use_coopmat_if_avail && ctx.supports_coopmat() && ctx.info().coop_mat.fp16_in_fp32_acc &&
         a.dtype == DType::F16 && b.dtype == DType::F16 &&
         (M % 16 == 0) && (N % 16 == 0) && (K % 16 == 0)) {
         d.shader_name = "gemm_coopmat.comp";

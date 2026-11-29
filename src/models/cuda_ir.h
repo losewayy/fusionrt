@@ -7,12 +7,49 @@
 
 namespace fusionrt {
 
+inline constexpr int kMaxDecodeSplits = 128;
+
+namespace cuda_ops {
+void prepare_mmq_capture(DType dtype, bool gated);
+}  // namespace cuda_ops
+
+struct CudaSpecGraphKey {
+    uint64_t bucket = 0;
+    bool fused = false;
+    bool operator==(const CudaSpecGraphKey&) const = default;
+};
+
+struct CudaSpecGraphEntry {
+    CudaGraphExec graph;
+    CudaSpecGraphKey key{};
+    uint64_t residency_generation = 0;
+    std::optional<CudaSpecGraphKey> failed_key{};
+};
+
+bool launch_cuda_spec_graph(cudaStream_t stream, CudaSpecGraphEntry& entry, CudaSpecGraphKey key,
+                            uint64_t residency_generation, bool eligible, const std::function<void()>& body,
+                            const std::function<void()>& prepare = {});
+bool cuda_ir_can_split(const MiniGraph& graph, int cut, int boundary);
+void prepare_cuda_ir_capture(const MiniGraph& graph, CudaContext& ctx, int rows, bool use_fused, bool verify);
+
+int mla_attention_splits(const CostHardware& hw, const DenseGQAConfig& cfg, int rows, int visible);
+
 struct CudaIRWorkspace {
+    const MiniGraph* plan_graph;
+    struct SplitProof { int cut, boundary; bool valid; };
+    std::optional<SplitProof> split;
+
+    bool can_split(int cut, int boundary) {
+        if (!split || split->cut != cut || split->boundary != boundary)
+            split = SplitProof{cut, boundary, cuda_ir_can_split(*plan_graph, cut, boundary)};
+        return split->valid;
+    }
     std::vector<int> last_use;
     std::vector<Tensor> bufs;
 
     explicit CudaIRWorkspace(const MiniGraph& graph)
-        : last_use(graph.values.size(), -1), bufs(graph.values.size()) {
+        : plan_graph(&graph), last_use(graph.values.size(), -1), bufs(graph.values.size()) {
+        graph.validate();
         int num_nodes = static_cast<int>(graph.nodes.size());
         for (int i = 0; i < num_nodes; ++i) {
             if (!graph.nodes[i].alive) continue;
@@ -23,7 +60,7 @@ struct CudaIRWorkspace {
 };
 class CudaOpTimer {
 public:
-    explicit CudaOpTimer(size_t count) : events_(count) {
+    explicit CudaOpTimer(size_t count) : events_(count + 1) {
         try {
             for (auto& pair : events_) {
                 FUSIONRT_CUDA_CHECK(cudaEventCreate(&pair[0]));
@@ -35,7 +72,7 @@ public:
         }
     }
     ~CudaOpTimer() { release(); }
-    cudaEvent_t event(int node, int endpoint) const { return events_[node][endpoint]; }
+    cudaEvent_t event(size_t node, int endpoint) const { return events_[node][endpoint]; }
 private:
     void release() {
         for (auto& pair : events_) for (auto e : pair) if (e) cudaEventDestroy(e);

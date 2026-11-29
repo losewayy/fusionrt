@@ -69,7 +69,8 @@ private:
     std::vector<CudaSparseMoELayer> moe_layers_;
     NativeMtp mtp_;
     MiniGraph raw_ir_graph_, fused_ir_graph_;
-    CudaContext* owned_gguf_arena_ = nullptr;
+    CudaArena& select_load_arena(CudaContext& ctx, bool private_weights, bool& resize);
+    std::shared_ptr<int> weight_arena_owner_ = std::make_shared<int>(0);
     int moe_gpu_experts_override_ = -1;
     bool load_mtp_ = false;
     bool recommend_cuda_graph_ = false;

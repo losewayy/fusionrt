@@ -6,6 +6,9 @@
 
 namespace fusionrt::cuda_ops {
 
+// Release cached cuBLASLt state before destroying a standalone driver context.
+void release_nvfp4_context() noexcept;
+
 bool nvfp4_device_supported(int device = 0);
 
 // cols is the number of unpacked elements and must be divisible by 16.

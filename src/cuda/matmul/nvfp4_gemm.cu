@@ -4,7 +4,10 @@
 
 #if !defined(FUSIONRT_HAS_NVFP4) || FUSIONRT_HAS_NVFP4
 
+#include "../context_id.h"
+
 #include <cublasLt.h>
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
@@ -13,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -173,17 +177,19 @@ __global__ void quantize(const Element<Type>* x, float global_scale, const float
                          uint8_t* qdata, uint8_t* scales, int rows, int cols, int packed_stride,
                          ScaleLayout layout) {
     const float tensor_scale = dynamic_scale ? *dynamic_scale : global_scale;
-    const size_t stride = gridDim.x * blockDim.x / kQuantLanes;
-    const size_t count = layout.padded_rows * layout.padded_cols;
+    const size_t thread = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t threads = gridDim.x * blockDim.x;
+    const int packed_blocks = packed_stride / (kScaleBlock / 2);
+    const size_t count = static_cast<size_t>(rows) * packed_blocks;
     const int lane = threadIdx.x % kQuantLanes;
     const unsigned mask = 0xfu << ((threadIdx.x & 31) - lane);
     const int num_blocks = cols / kScaleBlock;
-    for (size_t i = (blockIdx.x * blockDim.x + threadIdx.x) / kQuantLanes; i < count; i += stride) {
-        const size_t row = i / layout.padded_cols;
-        const int block = static_cast<int>(i % layout.padded_cols);
-        const size_t packed_offset = row * packed_stride + block * (kScaleBlock / 2) + lane * 2;
+    for (size_t i = thread / kQuantLanes; i < count; i += threads / kQuantLanes) {
+        const size_t row = i / packed_blocks;
+        const int block = static_cast<int>(i % packed_blocks);
+        const size_t packed_offset = i * (kScaleBlock / 2) + lane * 2;
         uint8_t scale = 0;
-        if (row < static_cast<size_t>(rows) && block < num_blocks) {
+        if (block < num_blocks) {
             float values[4];
             load_four<Type>(x + row * cols + block * kScaleBlock + lane * 4, values);
             float amax = 0.0f;
@@ -205,18 +211,34 @@ __global__ void quantize(const Element<Type>* x, float global_scale, const float
                 qdata[packed_offset] = 0;
                 qdata[packed_offset + 1] = 0;
             }
-        } else if (row < static_cast<size_t>(rows) && block < packed_stride / (kScaleBlock / 2)) {
+        } else {
             qdata[packed_offset] = 0;
             qdata[packed_offset + 1] = 0;
         }
         if (lane == 0) scales[scale_offset(row, block, layout.padded_cols)] = scale;
+    }
+
+    // Clear scale-only padding with one thread per byte. Active four-lane
+    // groups only visit blocks that also have packed output.
+    const int extra_cols = layout.padded_cols - packed_blocks;
+    if (extra_cols) {
+        for (size_t i = thread; i < static_cast<size_t>(rows) * extra_cols; i += threads) {
+            const int col = packed_blocks + static_cast<int>(i % extra_cols);
+            scales[scale_offset(i / extra_cols, col, layout.padded_cols)] = 0;
+        }
+    }
+    for (size_t i = thread; i < (layout.padded_rows - rows) * layout.padded_cols; i += threads) {
+        const size_t row = rows + i / layout.padded_cols;
+        const int col = static_cast<int>(i % layout.padded_cols);
+        scales[scale_offset(row, col, layout.padded_cols)] = 0;
     }
 }
 
 void launch_quantize(const void* x, DType dtype, float global, const float* dynamic_scale,
                      uint8_t* qdata, uint8_t* scales, int rows, int cols, int packed_stride,
                      ScaleLayout layout, cudaStream_t stream) {
-    const unsigned blocks = launch_blocks(layout.bytes(), kThreads / kQuantLanes);
+    const size_t packed_blocks = static_cast<size_t>(rows) * (packed_stride / (kScaleBlock / 2));
+    const unsigned blocks = launch_blocks(packed_blocks * kQuantLanes + layout.bytes() - packed_blocks, kThreads);
     visit_float_dtype(dtype, [&]<DType Type> {
         quantize<Type><<<blocks, kThreads, 0, stream>>>(
             static_cast<const Element<Type>*>(x), global, dynamic_scale, qdata, scales,
@@ -244,10 +266,15 @@ __global__ void dequantize(const uint8_t* qdata, const uint8_t* scales, float gl
 }
 
 __device__ float warp_max(float amax) {
+#if __CUDA_ARCH__ >= 800
+    // All inputs are finite and nonnegative, so their bit patterns have the same order.
+    return __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(amax)));
+#else
 #pragma unroll
     for (int delta = 16; delta > 0; delta /= 2)
         amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, delta));
     return amax;
+#endif
 }
 
 __device__ float block_max(float amax) {
@@ -261,8 +288,20 @@ __device__ float block_max(float amax) {
     return amax;
 }
 
+struct Scalars {
+    float global_scale;
+    float alpha;
+    float beta;
+};
+
+__device__ void write_scale(float amax, float weight_scale, Scalars* out) {
+    const float scale = amax / (kE2M1Max * kE4M3Max);
+    const float global = scale > 0.0f ? scale : 1.0f;
+    *out = {global, global * weight_scale, 0.0f};
+}
+
 template<DType Type>
-__global__ void reduce_amax(const Element<Type>* x, size_t count, float* partial) {
+__global__ void reduce_amax(const Element<Type>* x, size_t count, float* partial, float weight_scale, Scalars* out) {
     const size_t stride = gridDim.x * blockDim.x;
     float amax = 0.0f;
     for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count / 4; i += stride) {
@@ -272,24 +311,17 @@ __global__ void reduce_amax(const Element<Type>* x, size_t count, float* partial
         for (int j = 0; j < 4; ++j) amax = fmaxf(amax, fabsf(finite_or_zero(v[j])));
     }
     amax = block_max(amax);
-    if (threadIdx.x == 0) partial[blockIdx.x] = amax;
+    if (threadIdx.x == 0) {
+        if (gridDim.x == 1) write_scale(amax, weight_scale, out);
+        else partial[blockIdx.x] = amax;
+    }
 }
-
-struct Scalars {
-    float global_scale;
-    float alpha;
-    float beta;
-};
 
 __global__ void finish_amax(const float* partial, unsigned count, float weight_scale, Scalars* out) {
     float amax = 0.0f;
     for (unsigned i = threadIdx.x; i < count; i += blockDim.x) amax = fmaxf(amax, partial[i]);
     amax = block_max(amax);
-    if (threadIdx.x == 0) {
-        const float scale = amax / (kE2M1Max * kE4M3Max);
-        const float global = scale > 0.0f ? scale : 1.0f;
-        *out = {global, global * weight_scale, 0.0f};
-    }
+    if (threadIdx.x == 0) write_scale(amax, weight_scale, out);
 }
 
 // Each chunk contains one complete block of 16 FP4 weights.
@@ -371,17 +403,36 @@ public:
     cublasLtHandle_t handle{};
 };
 
-cublasLtHandle_t lt_handle_for(int device, cudaStream_t stream) {
-    static std::mutex mutex;
-    static std::unordered_map<int, LtHandle> handles;
-    const std::lock_guard lock(mutex);
-    if (auto it = handles.find(device); it != handles.end()) return it->second.handle;
+struct LtCache {
+    std::mutex mutex;
+    std::unordered_map<unsigned long long, std::shared_ptr<LtHandle>> handles;
+};
 
-    cudaStreamCaptureStatus status;
-    check_cuda(cudaStreamIsCapturing(stream, &status), "cudaStreamIsCapturing (NVFP4)");
-    if (status != cudaStreamCaptureStatusNone)
-        throw std::runtime_error("Run nvfp4_linear once before CUDA Graph capture to initialize cuBLASLt");
-    return handles.try_emplace(device).first->second.handle;
+LtCache& lt_cache() {
+    static LtCache cache;
+    return cache;
+}
+
+std::shared_ptr<LtHandle> lt_handle_for(cudaStream_t stream) {
+    const auto id = cuda_context_id();
+    static thread_local unsigned long long previous = 0;
+    static thread_local std::weak_ptr<LtHandle> cached;
+    if (previous == id)
+        if (auto handle = cached.lock()) return handle;
+
+    auto& cache = lt_cache();
+    const std::lock_guard lock(cache.mutex);
+    auto it = cache.handles.find(id);
+    if (it == cache.handles.end()) {
+        cudaStreamCaptureStatus status;
+        check_cuda(cudaStreamIsCapturing(stream, &status), "cudaStreamIsCapturing (NVFP4)");
+        if (status != cudaStreamCaptureStatusNone)
+            throw std::runtime_error("Run nvfp4_linear once before CUDA Graph capture to initialize cuBLASLt");
+        it = cache.handles.emplace(id, std::make_shared<LtHandle>()).first;
+    }
+    previous = id;
+    cached = it->second;
+    return it->second;
 }
 
 template<class T>
@@ -416,6 +467,17 @@ void fp4_matmul(cublasLtHandle_t handle, const uint8_t* w, const uint8_t* w_scal
 }
 
 }  // namespace
+
+void release_nvfp4_context() noexcept {
+    try {
+        const auto id = cuda_context_id();
+        auto& cache = lt_cache();
+        const std::lock_guard lock(cache.mutex);
+        cache.handles.erase(id);
+    } catch (...) {
+        // Cleanup is best effort if the driver context has already been lost.
+    }
+}
 
 bool nvfp4_device_supported(int device) {
     int count = 0, major = 0, runtime = 0, driver = 0;
@@ -499,7 +561,7 @@ void nvfp4_linear(const void* x, DType x_dtype, const uint8_t* w_qdata,
     check_cuda(cudaGetDevice(&device), "cudaGetDevice");
     if (!nvfp4_device_supported(device))
         throw std::runtime_error("NVFP4 linear requires an sm_120+ GPU and FP4-capable cuBLASLt");
-    const auto handle = lt_handle_for(device, stream);
+    const auto handle = lt_handle_for(stream);
 
     auto* buf = static_cast<uint8_t*>(workspace);
     Scalars* scalars = nullptr;
@@ -510,11 +572,13 @@ void nvfp4_linear(const void* x, DType x_dtype, const uint8_t* w_qdata,
         const unsigned blocks = launch_blocks(count / 4, kThreads, kReduceBlocks);
         visit_float_dtype(x_dtype, [&]<DType Type> {
             reduce_amax<Type><<<blocks, kThreads, 0, stream>>>(
-                static_cast<const Element<Type>*>(x), count, partial);
+                static_cast<const Element<Type>*>(x), count, partial, w_global_scale, scalars);
         });
         check_cuda(cudaGetLastError(), "NVFP4 amax reduction launch");
-        finish_amax<<<1, kThreads, 0, stream>>>(partial, blocks, w_global_scale, scalars);
-        check_cuda(cudaGetLastError(), "NVFP4 amax finalize launch");
+        if (blocks > 1) {
+            finish_amax<<<1, kThreads, 0, stream>>>(partial, blocks, w_global_scale, scalars);
+            check_cuda(cudaGetLastError(), "NVFP4 amax finalize launch");
+        }
     }
 
     auto* qx = buf + ws.qx;
@@ -543,7 +607,7 @@ void nvfp4_linear(const void* x, DType x_dtype, const uint8_t* w_qdata,
         const int rows = stage ? std::min(remaining, kOutputTileRows) : remaining;
         void* out = static_cast<uint8_t*>(y) + row * N * output_bytes;
         void* dst = stage ? buf + ws.output : out;
-        fp4_matmul(handle, w_qdata, w_scales_swizzled, qx + row * (ws.padded_k / 2),
+        fp4_matmul(handle->handle, w_qdata, w_scales_swizzled, qx + row * (ws.padded_k / 2),
                    x_scales + row * x_layout.padded_cols, scalars, w_global_scale * x_global_scale,
                    dst, type, rows, ws.padded_n, ws.padded_k, buf + ws.lt, stream);
         if (stage || bias) {
@@ -564,6 +628,8 @@ void nvfp4_linear(const void* x, DType x_dtype, const uint8_t* w_qdata,
 #else
 
 namespace fusionrt::cuda_ops {
+
+void release_nvfp4_context() noexcept {}
 namespace {
 
 [[noreturn]] void nvfp4_unavailable() {

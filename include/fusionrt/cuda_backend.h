@@ -1,5 +1,7 @@
 #pragma once
 
+#include "fusionrt/arena_mark.h"
+
 #include "fusionrt/cost_model.h"
 #include "fusionrt/device_profile.h"
 #include "fusionrt/tensor.h"
@@ -9,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -39,6 +42,21 @@ struct CudaDeviceInfo {
     int memory_bus_width_bits = 0;
     double peak_bandwidth_gbps = 0.0;
     std::string driver_version;
+    std::string device_uuid{};
+};
+
+class CudaDeviceGuard {
+public:
+    explicit CudaDeviceGuard(int device);
+    explicit CudaDeviceGuard(CUcontext context);
+    CudaDeviceGuard(CUcontext context, const std::nothrow_t&) noexcept;
+    ~CudaDeviceGuard();
+    CudaDeviceGuard(const CudaDeviceGuard&) = delete;
+    CudaDeviceGuard& operator=(const CudaDeviceGuard&) = delete;
+
+private:
+    CUcontext previous_ = nullptr;
+    bool restore_ = false;
 };
 
 class CudaMoeTiming {
@@ -78,8 +96,11 @@ public:
     void* alloc(size_t bytes, size_t alignment = 256);
     Tensor alloc_tensor(const std::vector<int64_t>& shape, DType dt, const std::string& name = "");
 
-    size_t mark() const { return offset_; }
-    void reset(size_t mark = 0) { offset_ = mark; }
+    using Mark = detail::ArenaMarks<size_t>::Mark;
+    [[nodiscard]] Mark mark() const { return marks_.save(offset_); }
+    [[nodiscard]] auto scoped_rewind() { return marks_.scoped_rewind(offset_); }
+    void reset(const Mark& mark) { offset_ = marks_.rewind(mark, offset_, capacity()); }
+    void reset() { marks_.clear(); offset_ = 0; }
     size_t used() const { return offset_; }
     size_t capacity() const { return capacity_; }
     void track_peak(bool enabled) { track_peak_ = enabled; peak_ = offset_; }
@@ -87,9 +108,11 @@ public:
     void* base() const { return base_; }
 
 private:
+    CUcontext context_ = nullptr;
     void* base_ = nullptr;
     size_t capacity_ = 0;
     size_t offset_ = 0;
+    detail::ArenaMarks<size_t> marks_;
     bool track_peak_ = false;
     size_t peak_ = 0;
 };
@@ -111,6 +134,7 @@ private:
     cudaError_t (*instantiate_)(cudaGraphExec_t*, cudaGraph_t) = [](cudaGraphExec_t* exec, cudaGraph_t graph) {
         return cudaGraphInstantiate(exec, graph, nullptr, nullptr, 0);
     };
+    CUcontext context_ = nullptr;
     cudaGraph_t graph_ = nullptr;
     cudaGraphExec_t exec_ = nullptr;
 };
@@ -128,6 +152,10 @@ public:
     CudaContext& operator=(const CudaContext&) = delete;
 
     const CudaDeviceInfo& info() const { return info_; }
+    [[nodiscard]] CudaDeviceGuard activate() const { return CudaDeviceGuard(context_); }
+    [[nodiscard]] auto lock_runtime() const { return std::unique_lock(runtime_mutex_); }
+    CUcontext driver_context() const { return context_; }
+    uint64_t instance_id() const { return instance_id_; }
     cudaStream_t stream() const { return stream_.get(); }
     cublasHandle_t cublas() const { return cublas_.get(); }
     int prefill_batch() const { return prefill_batch_; }
@@ -135,6 +163,7 @@ public:
     const DeviceProfile& device_profile() const { return device_profile_; }
     const CostHardware& cost_hardware() const { return cost_hardware_; }
     void set_device_profile(const DeviceProfile& profile);
+    DeviceIdentity device_identity() const { return {Backend::CUDA, info_.device_id, info_.device_uuid}; }
     int mmq_crossover_m() const { return device_profile_.mmq_crossover_m; }
     void set_mmq_crossover_m(int rows) { device_profile_.mmq_crossover_m = rows; }
     GemvGeometry preferred_gemv_geometry() const {
@@ -177,11 +206,18 @@ public:
     static std::vector<CudaDeviceInfo> enumerate_devices();
 
 private:
+    void release_device_resources() noexcept;
+    CUcontext context_ = nullptr;
+    uint64_t instance_id_ = 0;
+    mutable std::recursive_mutex runtime_mutex_;
     CudaDeviceInfo info_;
     DeviceProfile device_profile_;
     CostHardware cost_hardware_;
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, decltype(&cudaStreamDestroy)> stream_{nullptr, cudaStreamDestroy};
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, decltype(&cublasDestroy)> cublas_{nullptr, cublasDestroy};
+    friend class CudaModelWeights;
+    std::weak_ptr<int> weight_arena_owner_;
+    std::optional<size_t> owned_weight_end_;
     CudaArena weight_arena_;
     CudaArena scratch_arena_;
     void* l2_flush_buf_ = nullptr;
@@ -297,5 +333,24 @@ void check_cu(CUresult err, const char* expr, const char* file, int line);
 
 #define FUSIONRT_CUDA_CHECK(expr) ::fusionrt::check_cuda((expr), #expr, __FILE__, __LINE__)
 #define FUSIONRT_CU_CHECK(expr) ::fusionrt::check_cu((expr), #expr, __FILE__, __LINE__)
+
+class CudaTimingEvent {
+public:
+    CudaTimingEvent() { FUSIONRT_CUDA_CHECK(cudaEventCreate(&event_)); }
+    ~CudaTimingEvent() { cudaEventDestroy(event_); }
+    CudaTimingEvent(const CudaTimingEvent&) = delete;
+    CudaTimingEvent& operator=(const CudaTimingEvent&) = delete;
+
+    void record(cudaStream_t stream) { FUSIONRT_CUDA_CHECK(cudaEventRecord(event_, stream)); }
+    void synchronize() const { FUSIONRT_CUDA_CHECK(cudaEventSynchronize(event_)); }
+    double elapsed_since(const CudaTimingEvent& start) const {
+        float ms = 0;
+        FUSIONRT_CUDA_CHECK(cudaEventElapsedTime(&ms, start.event_, event_));
+        return ms;
+    }
+
+private:
+    cudaEvent_t event_ = nullptr;
+};
 
 }  // namespace fusionrt

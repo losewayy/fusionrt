@@ -2,6 +2,7 @@
 #include "../../core/gdn_shape.h"
 
 #include <algorithm>
+#include <cuda_bf16.h>
 
 namespace fusionrt::cuda_ops {
 
@@ -608,6 +609,7 @@ __global__ void k_fused_gated_deltanet_step_tile(
             red_sh[wid * 32 + lane] = kv_part;
             __syncthreads();
             float kv_mem = red_sh[lane] + red_sh[32 + lane] + red_sh[64 + lane] + red_sh[96 + lane];
+            __syncthreads();
             float delta = (v_sh[j] - kv_mem) * beta;
             float y_part = 0.0f;
             #pragma unroll 8
@@ -635,366 +637,7 @@ __global__ void k_fused_gated_deltanet_step_tile(
     }
 }
 
-__global__ void k_gdn_prefill_conv_silu(
-    const float* __restrict__ qkv_proj, int qkv_stride,
-    const float* __restrict__ conv_w,
-    const float* __restrict__ conv_bias,
-    float* __restrict__ conv_state,
-    float* __restrict__ qkv_act,
-    int M, int conv_dim)
-{
-    constexpr int Warps = 4;
-    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    int ch = min(static_cast<int>(blockIdx.x) * 32 + lane, conv_dim - 1);
-    float* cs = conv_state + ch * 3;
-    const float* cw = conv_w + ch * 4;
-    int first = (M * warp) / Warps, end = (M * (warp + 1)) / Warps;
-    auto prev = [&](int t) {
-        return t < 0 ? cs[t + 3] : qkv_proj[static_cast<int64_t>(t) * qkv_stride + ch];
-    };
-    float c0 = prev(first - 3), c1 = prev(first - 2), c2 = prev(first - 1);
-    __syncthreads();
-    if (blockIdx.x * 32 + lane >= conv_dim) return;
-    float w0 = cw[0], w1 = cw[1], w2 = cw[2], w3 = cw[3];
-    float cb = conv_bias ? conv_bias[ch] : 0.0f;
-    for (int m = first; m < end; ++m) {
-        float cur = qkv_proj[static_cast<int64_t>(m) * qkv_stride + ch];
-        qkv_act[static_cast<int64_t>(m) * conv_dim + ch] = silu_f(c0 * w0 + c1 * w1 + c2 * w2 + cur * w3 + cb);
-        c0 = c1; c1 = c2; c2 = cur;
-    }
-    if (warp == Warps - 1) {
-        cs[0] = c0; cs[1] = c1; cs[2] = c2;
-    }
-}
-
-__global__ void k_gdn_prefill_l2_norm(
-    float* __restrict__ qkv_act, int conv_dim, int num_k_heads, int dk, float q_scale)
-{
-    __shared__ float smem[32];
-    int kh = blockIdx.x;
-    int m = blockIdx.y;
-    int tid = threadIdx.x;
-    float* row = qkv_act + static_cast<int64_t>(m) * conv_dim;
-    float* qp = row + kh * dk;
-    float* kp = row + (num_k_heads + kh) * dk;
-    float q_sq = (tid < dk) ? (qp[tid] * qp[tid]) : 0.0f;
-    float k_sq = (tid < dk) ? (kp[tid] * kp[tid]) : 0.0f;
-    float q_inv = rsqrtf(block_reduce_sum(q_sq, smem) + 1e-6f) * q_scale;
-    __syncthreads();
-    float k_inv = rsqrtf(block_reduce_sum(k_sq, smem) + 1e-6f);
-    if (tid < dk) {
-        qp[tid] *= q_inv;
-        kp[tid] *= k_inv;
-    }
-}
-
-// Within a chunk, S[t] = D[t] S_prev + sum_j exp(logD[t] - logD[j]) k[j]^T delta[j].
-// Substitution into the delta rule yields a unit lower-triangular system.
-constexpr int kGdnChunk = 32;
-constexpr int kGdnCoeffStride = 2 * kGdnChunk * kGdnChunk + 2 * kGdnChunk;
-
-__device__ __forceinline__ unsigned round_tf32(float x) {
-#if __CUDA_ARCH__ >= 900
-    unsigned q;
-    asm("cvt.rn.tf32.f32 %0, %1;" : "=r"(q) : "f"(x));
-    return q;
-#else
-    // Pre-sm_90 lacks the ties-to-even conversion. Round the 13 discarded mantissa bits.
-    const unsigned bits = __float_as_uint(x);
-    if ((bits & 0x7fffffffu) > 0x7f800000u) return 0x7fc00000u;
-    const unsigned lsb = (bits >> 13) & 1u;
-    return (bits + 0xfffu + lsb) & ~0x1fffu;
-#endif
-}
-
-__device__ __forceinline__ unsigned residual_tf32(float x, unsigned hi) {
-    return round_tf32(x - __uint_as_float(hi));
-}
-
-__device__ __forceinline__ void mma_tf32(uint4 a, uint2 b, float4& c) {
-    asm("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(c.x), "+f"(c.y), "+f"(c.z), "+f"(c.w)
-        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
-}
-
-__device__ __forceinline__ void mma_gdn_f32(float4 a, float2 b, float4& main, float4& correction) {
-    uint4 ah = make_uint4(round_tf32(a.x), round_tf32(a.y), round_tf32(a.z), round_tf32(a.w));
-    uint2 bh = make_uint2(round_tf32(b.x), round_tf32(b.y));
-    uint4 al = make_uint4(residual_tf32(a.x, ah.x), residual_tf32(a.y, ah.y),
-                          residual_tf32(a.z, ah.z), residual_tf32(a.w, ah.w));
-    uint2 bl = make_uint2(residual_tf32(b.x, bh.x), residual_tf32(b.y, bh.y));
-    // Keep both first-order rounding corrections to preserve FP32 state accuracy.
-    mma_tf32(ah, bh, main);
-    mma_tf32(al, bh, correction);
-    mma_tf32(ah, bl, correction);
-}
-
-template <int DK>
-__global__ void k_gdn_chunk_coefficients(
-    const float* __restrict__ qkv, int conv_dim,
-    const float* __restrict__ a, int a_stride,
-    const float* __restrict__ b, int b_stride,
-    const float* __restrict__ A_log, const float* __restrict__ dt_bias,
-    float* __restrict__ coefficients, int M, int nk, int nv, bool tiled_value_heads)
-{
-    constexpr int C = kGdnChunk;
-    __shared__ float keys[C][DK + 4], queries[C][DK + 4];
-    __shared__ float lower[C][C + 4], inverse[C][C + 1];
-    __shared__ float decay[C], rate[C];
-    __shared__ bool direct_decays;
-    int vh = blockIdx.x, kh = tiled_value_heads ? vh % nk : vh / (nv / nk), base = blockIdx.y * C;
-    int count = min(C, M - base);
-    int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
-    float* coeff = coefficients + (static_cast<int64_t>(blockIdx.y) * nv + vh) * kGdnCoeffStride;
-    float* attention = coeff + C * C;
-    float* before = attention + C * C;
-    float* after = before + C;
-
-    for (int i = tid; i < C * DK; i += blockDim.x) {
-        int row = i / DK, d = i % DK;
-        float qt = 0.0f, kt = 0.0f;
-        if (row < count) {
-            const float* q = qkv + static_cast<int64_t>(base + row) * conv_dim + kh * DK + d;
-            qt = q[0];
-            kt = q[nk * DK];
-        }
-        queries[row][d] = qt;
-        keys[row][d] = kt;
-    }
-    if (warp == 0) {
-        float g = 0.0f;
-        if (lane < count) {
-            int m = base + lane;
-            g = -expf(A_log[vh]) * softplus_f(a[static_cast<int64_t>(m) * a_stride + vh] + dt_bias[vh]);
-            rate[lane] = 1.0f / (1.0f + expf(-b[static_cast<int64_t>(m) * b_stride + vh]));
-        }
-        const float log_step = g;
-        for (int step = 1; step < C; step *= 2) {
-            float prev = __shfl_up_sync(0xffffffffu, g, step);
-            if (lane >= step) g += prev;
-        }
-        const float last = __shfl_sync(0xffffffffu, g, count - 1);
-        // At this magnitude, FP32 prefix spacing can erase a measurable decay.
-        const bool direct = last <= -0x1p12f;
-        if (lane == 0) direct_decays = direct;
-        decay[lane] = direct ? log_step : g;
-        float tail = 0.0f;
-        if (direct) {
-            for (int i = 1; i < count; ++i) {
-                const float term = __shfl_sync(0xffffffffu, log_step, i);
-                if (i > lane) tail += term;
-            }
-        } else tail = last - g;
-        if (lane < count) {
-            before[lane] = expf(g);
-            after[lane] = expf(tail);
-        }
-    }
-    __syncthreads();
-
-    int row_base = (warp / 4) * 16, col_base = (warp % 4) * 8;
-    if (row_base < count && col_base < count && col_base < row_base + 16) {
-        int group = lane / 4, word = lane % 4;
-        int row = row_base + group;
-        float4 kk = {}, kk_error = {}, qk = {}, qk_error = {};
-        #pragma unroll 2
-        for (int d = 0; d < DK; d += 8) {
-            int k = d + word;
-            float4 kr = make_float4(keys[row][k], keys[row + 8][k], keys[row][k + 4], keys[row + 8][k + 4]);
-            float4 qr = make_float4(queries[row][k], queries[row + 8][k], queries[row][k + 4], queries[row + 8][k + 4]);
-            float2 kc = make_float2(keys[col_base + group][k], keys[col_base + group][k + 4]);
-            mma_gdn_f32(kr, kc, kk, kk_error);
-            mma_gdn_f32(qr, kc, qk, qk_error);
-        }
-        auto write = [&](int i, int j, float dot_kk, float dot_qk) {
-            if (i < count && j <= i) {
-                float interval = 0.f;
-                if (direct_decays) {
-                    for (int t = j + 1; t <= i; ++t) interval += decay[t];
-                } else interval = decay[i] - decay[j];
-                const float g = expf(interval);
-                lower[i][j] = rate[i] * g * dot_kk;
-                attention[i * C + j] = g * dot_qk;
-            }
-        };
-        int col = col_base + 2 * word;
-        write(row, col, kk.x + kk_error.x, qk.x + qk_error.x);
-        write(row, col + 1, kk.y + kk_error.y, qk.y + qk_error.y);
-        write(row + 8, col, kk.z + kk_error.z, qk.z + qk_error.z);
-        write(row + 8, col + 1, kk.w + kk_error.w, qk.w + qk_error.w);
-    }
-    __syncthreads();
-
-    // Invert the unit lower-triangular system, one column per lane. Multiplying
-    // by beta here gives (I + L)^-1 diag(beta) for all value columns.
-    if (warp == 0) {
-        for (int row = 0; row < count; ++row) {
-            if (lane <= row) {
-                float t = lane == row ? rate[row] : 0.0f;
-                for (int j = lane; j < row; ++j) t = fmaf(-lower[row][j], inverse[j][lane], t);
-                inverse[row][lane] = t;
-                coeff[row * C + lane] = t;
-            }
-            __syncwarp();
-        }
-    }
-}
-
-template <int DK>
-__global__ void k_gdn_chunkwise_ssm(
-    const float* __restrict__ qkv, int conv_dim,
-    const float* __restrict__ coefficients, float* __restrict__ ssm_state,
-    float* __restrict__ y_raw, int M, int nk, int nv, int dv, bool tiled_value_heads)
-{
-    constexpr int C = kGdnChunk, V = 16, Threads = 256;
-    __shared__ float state[DK][V];
-    __shared__ float keys[C][DK + 4], queries[C][DK + 4];
-    __shared__ float values[C][V], delta[C][V], output[C][V];
-    int vh = blockIdx.x, kh = tiled_value_heads ? vh % nk : vh / (nv / nk);
-    int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
-    int word = lane % 4, group = lane / 4;
-    int row_base = (warp / 2 % 2) * 16, row = row_base + group;
-    int tile_v = (warp % 2) * 8;
-    int vbase = blockIdx.y * V;
-    float* state_head = ssm_state + static_cast<int64_t>(vh) * DK * dv + vbase;
-    int v_dim = nv * dv;
-    // Swizzle the eight-column halves so the four K rows of a fragment use distinct banks.
-    auto state_at = [&](int d, int j) -> float& { return state[d][j ^ ((d & 2) * 4)]; };
-    bool nonzero = false;
-    for (int i = tid; i < DK * V; i += Threads) {
-        float s = state_head[(i / V) * dv + i % V];
-        nonzero |= s != 0.0f;
-        state_at(i / V, i % V) = s;
-    }
-    bool has_state = __syncthreads_or(nonzero);
-
-    for (int base = 0; base < M; base += C) {
-        int count = min(C, M - base);
-        const float* coeff = coefficients + (static_cast<int64_t>(base / C) * nv + vh) * kGdnCoeffStride;
-        const float* attention = coeff + C * C;
-        const float* before = attention + C * C;
-        const float* after = before + C;
-        for (int i = tid; i < C * DK; i += Threads) {
-            int t = i / DK, d = i % DK;
-            float qt = 0.0f, kt = 0.0f;
-            if (t < count) {
-                const float* q = qkv + static_cast<int64_t>(base + t) * conv_dim + kh * DK + d;
-                if (has_state) qt = q[0];
-                kt = q[nk * DK];
-            }
-            keys[t][d] = kt;
-            queries[t][d] = qt;
-        }
-        __syncthreads();
-
-        // Each warp projects S_prev onto 16 queries or keys.
-        if (has_state && row_base < count) {
-            auto* rows = warp < 4 ? queries : keys;
-            float4 main = {}, correction = {};
-            #pragma unroll 2
-            for (int d = 0; d < DK; d += 8) {
-                int k = d + word;
-                float4 a = make_float4(rows[row][k], rows[row + 8][k], rows[row][k + 4], rows[row + 8][k + 4]);
-                float2 b = make_float2(state_at(k, tile_v + group), state_at(k + 4, tile_v + group));
-                mma_gdn_f32(a, b, main, correction);
-            }
-            auto store_projection = [&](int t, int j, float result) {
-                if (t >= count) return;
-                float g = before[t];
-                if (warp < 4) {
-                    output[t][j] = g * result;
-                } else {
-                    const float* v = qkv + static_cast<int64_t>(base + t) * conv_dim + 2 * nk * DK + vh * dv + vbase;
-                    values[t][j] = fmaf(-g, result, v[j]);
-                }
-            };
-            store_projection(row, tile_v + 2 * word, main.x + correction.x);
-            store_projection(row, tile_v + 2 * word + 1, main.y + correction.y);
-            store_projection(row + 8, tile_v + 2 * word, main.z + correction.z);
-            store_projection(row + 8, tile_v + 2 * word + 1, main.w + correction.w);
-        }
-        if (!has_state) {
-            for (int i = tid; i < count * V; i += Threads) {
-                int t = i / V, j = i % V;
-                const float* v = qkv + static_cast<int64_t>(base + t) * conv_dim + 2 * nk * DK + vh * dv + vbase;
-                values[t][j] = v[j];
-                output[t][j] = 0.0f;
-            }
-        }
-        __syncthreads();
-
-        #pragma unroll
-        for (int n = 0; n < C * V / Threads; ++n) {
-            int i = tid + n * Threads, t = i / V, j = i % V;
-            float d = 0.0f;
-            if (t < count) {
-                for (int k = 0; k <= t; ++k) d = fmaf(coeff[t * C + k], values[k][j], d);
-            }
-            delta[t][j] = d;
-        }
-        __syncthreads();
-        #pragma unroll
-        for (int n = 0; n < C * V / Threads; ++n) {
-            int i = tid + n * Threads, t = i / V, j = i % V;
-            float d = 0.0f;
-            if (t < count) {
-                float y = output[t][j];
-                for (int k = 0; k <= t; ++k) y = fmaf(attention[t * C + k], delta[k][j], y);
-                y_raw[static_cast<int64_t>(base + t) * v_dim + vh * dv + vbase + j] = y;
-                d = after[t] * delta[t][j];
-            }
-            values[t][j] = d;
-        }
-        __syncthreads();
-
-        // Contract the keys with the decay-weighted deltas to carry state forward.
-        float g = before[count - 1];
-        #pragma unroll
-        for (int tile = 0; tile < DK / 16 / (Threads / 64); ++tile) {
-            int d = (warp / 2 + tile * (Threads / 64)) * 16 + group;
-            float4 updated = {}, error = {};
-            #pragma unroll
-            for (int k = 0; k < C; k += 8) {
-                if (k >= count) break;
-                int t = k + word;
-                float4 a = make_float4(keys[t][d], keys[t][d + 8], keys[t + 4][d], keys[t + 4][d + 8]);
-                float2 b = make_float2(values[t][tile_v + group], values[t + 4][tile_v + group]);
-                mma_gdn_f32(a, b, updated, error);
-            }
-            int j = tile_v + 2 * word;
-            state_at(d, j) = fmaf(g, state_at(d, j), updated.x + error.x);
-            state_at(d, j + 1) = fmaf(g, state_at(d, j + 1), updated.y + error.y);
-            state_at(d + 8, j) = fmaf(g, state_at(d + 8, j), updated.z + error.z);
-            state_at(d + 8, j + 1) = fmaf(g, state_at(d + 8, j + 1), updated.w + error.w);
-        }
-        __syncthreads();
-        has_state = true;
-    }
-    for (int i = tid; i < DK * V; i += Threads) state_head[(i / V) * dv + i % V] = state_at(i / V, i % V);
-}
-
-__global__ void k_gdn_prefill_gated_rmsnorm(
-    const float* __restrict__ y_raw,
-    const float* __restrict__ z, int z_stride,
-    const float* __restrict__ norm_w,
-    float* __restrict__ out,
-    int num_v_heads, int dv, float eps)
-{
-    __shared__ float smem[32];
-    int vh = blockIdx.x;
-    int m = blockIdx.y;
-    int j = threadIdx.x;
-    int v_dim = num_v_heads * dv;
-    const float* yh = y_raw + static_cast<int64_t>(m) * v_dim + vh * dv;
-    const float* zh = z + static_cast<int64_t>(m) * z_stride + vh * dv;
-    float* oh = out + static_cast<int64_t>(m) * v_dim + vh * dv;
-    float v = (j < dv) ? yh[j] : 0.0f;
-    float inv = rsqrtf(block_reduce_sum(v * v, smem) / static_cast<float>(dv) + eps);
-    if (j < dv) {
-        oh[j] = (v * inv * norm_w[j]) * silu_f(zh[j]);
-    }
-}
+#include "linear_recurrence_chunked.cuh"
 
 }  // namespace
 
@@ -1080,12 +723,13 @@ void unfused_gated_deltanet_step_f32(
 
 size_t gated_deltanet_prefill_scratch_floats(int M, int nk, int nv, int dk, int dv) {
     if (M <= 0) return 0;
-    size_t rows = static_cast<size_t>(M) * (2 * nk * dk + 2 * nv * dv);
-    size_t chunks = (static_cast<size_t>(M) + kGdnChunk - 1) / kGdnChunk;
-    return rows + chunks * nv * kGdnCoeffStride;
+    const size_t chunks = (static_cast<size_t>(M) + kGdnChunk - 1) / kGdnChunk;
+    const size_t qk_floats = chunks * kGdnChunk * 2 * nk * dk;
+    const size_t value_floats = static_cast<size_t>(M) * nv * dv;
+    return 1 + qk_floats + value_floats + chunks * nv * kGdnCoeffStride;
 }
 
-void fused_gated_deltanet_prefill_f32(
+int fused_gated_deltanet_prefill_f32(
     const float* qkv_proj, int qkv_stride,
     const float* z, int z_stride,
     const float* a, int a_stride,
@@ -1096,36 +740,51 @@ void fused_gated_deltanet_prefill_f32(
     float eps, float q_scale, cudaStream_t stream, float* scratch, size_t scratch_floats, bool tiled_value_heads, int conv_kernel)
 {
     validate_gdn_shape(conv_kernel, dk, dv, num_k_heads, num_v_heads);
-    if (M <= 0) return;
-    if (scratch != nullptr && M >= 4 && num_v_heads % num_k_heads == 0 && dv % 16 == 0 && (dk == 64 || dk == 128) &&
+    if (M <= 0) return 0;
+    const int64_t chunk_count = (static_cast<int64_t>(M) + kGdnChunk - 1) / kGdnChunk;
+    const int64_t preprocessing_rows = (static_cast<int64_t>(M) + kGdnConvTile - 1) / kGdnConvTile;
+    if (scratch != nullptr && M >= 4 && dv % kGdnStateTile == 0 && (dk == 64 || dk == 128) &&
         scratch_floats >= gated_deltanet_prefill_scratch_floats(M, num_k_heads, num_v_heads, dk, dv)) {
-        int q_dim = num_k_heads * dk;
-        int v_dim = num_v_heads * dv;
-        int conv_dim = 2 * q_dim + v_dim;
-        float* qkv_act = scratch;
-        float* y_raw = scratch + static_cast<size_t>(M) * conv_dim;
-
-        k_gdn_prefill_conv_silu<<<(conv_dim + 31) / 32, 128, 0, stream>>>(
-            qkv_proj, qkv_stride, conv_w, conv_bias, conv_state, qkv_act, M, conv_dim);
-        k_gdn_prefill_l2_norm<<<dim3(num_k_heads, M), dk, 0, stream>>>(
-            qkv_act, conv_dim, num_k_heads, dk, q_scale);
-        float* coefficients = y_raw + static_cast<size_t>(M) * v_dim;
-        dim3 chunks(num_v_heads, (M + kGdnChunk - 1) / kGdnChunk);
-        dim3 state_tiles(num_v_heads, dv / 16);
-        if (dk == 64) {
-            k_gdn_chunk_coefficients<64><<<chunks, 256, 0, stream>>>(
-                qkv_act, conv_dim, a, a_stride, b, b_stride, A_log, dt_bias, coefficients, M, num_k_heads, num_v_heads, tiled_value_heads);
-            k_gdn_chunkwise_ssm<64><<<state_tiles, 256, 0, stream>>>(
-                qkv_act, conv_dim, coefficients, ssm_state, y_raw, M, num_k_heads, num_v_heads, dv, tiled_value_heads);
-        } else {
-            k_gdn_chunk_coefficients<128><<<chunks, 256, 0, stream>>>(
-                qkv_act, conv_dim, a, a_stride, b, b_stride, A_log, dt_bias, coefficients, M, num_k_heads, num_v_heads, tiled_value_heads);
-            k_gdn_chunkwise_ssm<128><<<state_tiles, 256, 0, stream>>>(
-                qkv_act, conv_dim, coefficients, ssm_state, y_raw, M, num_k_heads, num_v_heads, dv, tiled_value_heads);
-        }
-        k_gdn_prefill_gated_rmsnorm<<<dim3(num_v_heads, M), ((dv + 31) / 32) * 32, 0, stream>>>(
-            y_raw, z, z_stride, norm_w, out, num_v_heads, dv, eps);
-        return;
+        constexpr int64_t max_grid_y = 65535;
+        const auto gate_blocks = (static_cast<int64_t>(M) * num_v_heads + kGdnGateWarps - 1) / kGdnGateWarps;
+        if (chunk_count > max_grid_y || preprocessing_rows > max_grid_y || gate_blocks > std::numeric_limits<int>::max())
+            throw std::invalid_argument("GDN prefill exceeds CUDA grid limits");
+        const int v_dim = num_v_heads * dv;
+        const int nk = num_k_heads, nv = num_v_heads;
+        const int packed_rows = static_cast<int>(chunk_count * kGdnChunk);
+        const size_t value_count = static_cast<size_t>(M) * v_dim;
+        // The caller only needs to provide float alignment for scratch.
+        auto* packed = reinterpret_cast<uint2*>(scratch + (reinterpret_cast<uintptr_t>(scratch) % alignof(uint2) != 0));
+        float* values = reinterpret_cast<float*>(packed + static_cast<size_t>(packed_rows) * nk * dk);
+        auto* coefficients = reinterpret_cast<unsigned*>(values + value_count);
+        const auto v_tiles = (static_cast<int64_t>(v_dim) + dk - 1) / dk;
+        const dim3 preprocessing(static_cast<unsigned>(2LL * nk + v_tiles), static_cast<unsigned>(preprocessing_rows));
+        const dim3 chunks(nv, static_cast<unsigned>(chunk_count));
+        const bool wide = dv % kGdnWideStateTile == 0;
+        auto launch_chunks = [&]<int DK>() {
+            k_gdn_prefill_prepare<DK><<<preprocessing, 128, 0, stream>>>(
+                qkv_proj, qkv_stride, conv_w, conv_bias, conv_state, packed, values, M, packed_rows, nk, v_dim, q_scale);
+            k_gdn_chunk_coefficients<DK><<<chunks, 128, 0, stream>>>(
+                packed, a, a_stride, b, b_stride, A_log, dt_bias, coefficients, M, packed_rows, nk, nv, tiled_value_heads);
+            auto launch_state = [&]<int V>() {
+                k_gdn_chunkwise_ssm<DK, V><<<dim3(nv, dv / V), kGdnStateThreads, 0, stream>>>(
+                    packed, values, coefficients, ssm_state, M, packed_rows, nk, nv, dv, tiled_value_heads);
+            };
+            if (wide) launch_state.template operator()<kGdnWideStateTile>();
+            else launch_state.template operator()<kGdnStateTile>();
+        };
+        if (dk == 64) launch_chunks.operator()<64>();
+        else launch_chunks.operator()<128>();
+        const auto addresses = reinterpret_cast<uintptr_t>(values) | reinterpret_cast<uintptr_t>(z) |
+                               reinterpret_cast<uintptr_t>(norm_w) | reinterpret_cast<uintptr_t>(out);
+        const bool aligned = addresses % alignof(float4) == 0 && z_stride % 4 == 0;
+        auto launch_gate = [&]<bool Aligned>() {
+            k_gdn_prefill_gated_rmsnorm<Aligned><<<static_cast<unsigned>(gate_blocks), kGdnGateWarps * 32, 0, stream>>>(
+                values, z, z_stride, norm_w, out, M, nv, dv, eps);
+        };
+        if (aligned) launch_gate.operator()<true>();
+        else launch_gate.operator()<false>();
+        return wide ? kGdnWideStateTile : kGdnStateTile;
     }
     if (num_k_heads == num_v_heads && dk == dv && dk <= 128) {
         int threads = std::min(256, std::max(32, ((dk + 31) / 32) * 32));
@@ -1141,7 +800,7 @@ void fused_gated_deltanet_prefill_f32(
                 conv_w, conv_bias, A_log, dt_bias, norm_w, conv_state, ssm_state, out,
                 M, num_k_heads, dk, eps, q_scale);
         }
-        return;
+        return 0;
     }
     int threads = std::min(256, std::max(32, ((std::max(dk, dv) + 31) / 32) * 32));
     size_t smem_bytes = (32 + 2 * static_cast<size_t>(dk) + static_cast<size_t>(dv)) * sizeof(float);
@@ -1156,6 +815,7 @@ void fused_gated_deltanet_prefill_f32(
             conv_w, conv_bias, A_log, dt_bias, norm_w, conv_state, ssm_state, out,
             M, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads);
     }
+    return 0;
 }
 
 }  // namespace fusionrt::cuda_ops

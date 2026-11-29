@@ -1,5 +1,6 @@
-#include "cuda_dispatch.h"
+#include "cuda_ir.h"
 #include "cuda_profile.h"
+#include "cuda_moe_plan.h"
 #include "../core/cpu_moe.h"
 #include "../core/moe_residency.h"
 #include "../core/moe_route_trace.h"
@@ -9,11 +10,12 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <iostream>
 
 namespace fusionrt {
 
 ProfAccum& prof_acc() {
-    static ProfAccum p = []() {
+    static thread_local ProfAccum p = []() {
         ProfAccum x;
         const char* e = std::getenv("FUSIONRT_PROFILE");
         x.enabled = (e && e[0] == '1');
@@ -22,61 +24,63 @@ ProfAccum& prof_acc() {
     return p;
 }
 double time_cuda_fn(cudaStream_t s, const std::function<void()>& fn) {
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0); cudaEventCreate(&e1);
-    cudaEventRecord(e0, s);
+    CudaTimingEvent start, end;
+    start.record(s);
     fn();
-    cudaEventRecord(e1, s);
-    cudaEventSynchronize(e1);
-    float ms = 0.0f;
-    cudaEventElapsedTime(&ms, e0, e1);
-    cudaEventDestroy(e0); cudaEventDestroy(e1);
-    return static_cast<double>(ms);
+    end.record(s);
+    end.synchronize();
+    return end.elapsed_since(start);
 }
 
 DecodeGemv decode_gemv(DType dtype) {
     switch (dtype) {
-        case DType::Q4_A: return cuda_ops::gemv_q4_a_q8_1;
-        case DType::Q8_A: return cuda_ops::gemv_q8_a_q8_1;
-        case DType::Q6_K: return cuda_ops::gemv_q6_k_q8_1;
-        case DType::Q4_KA: return cuda_ops::gemv_q4_ka_q8_1;
-        case DType::Q6_A: return cuda_ops::gemv_q6_a_q8_1;
-        case DType::Q4_K: return cuda_ops::gemv_q4_k_q8_1;
-        case DType::Q5_K: return cuda_ops::gemv_q5_k_q8_1;
+#define FUSIONRT_MMQ_FN(dtype, block, stem, alignment, wide) case DType::dtype: return cuda_ops::gemv_##stem##_q8_1;
+        FUSIONRT_TUNED_MMQ_FORMATS(FUSIONRT_MMQ_FN)
+#undef FUSIONRT_MMQ_FN
         default: return nullptr;
     }
 }
 PrefillMmq prefill_mmq(DType dtype) {
     switch (dtype) {
-        case DType::Q4_A: return cuda_ops::mmq_q4_a_q8_1;
-        case DType::Q8_A: return cuda_ops::mmq_q8_a_q8_1;
-        case DType::Q6_K: return cuda_ops::mmq_q6_k_q8_1;
-        case DType::Q4_KA: return cuda_ops::mmq_q4_ka_q8_1;
-        case DType::Q6_A: return cuda_ops::mmq_q6_a_q8_1;
-        case DType::Q4_K: return cuda_ops::mmq_q4_k_q8_1;
-        case DType::Q5_K: return cuda_ops::mmq_q5_k_q8_1;
+#define FUSIONRT_MMQ_FN(dtype, block, stem, alignment, wide) case DType::dtype: return cuda_ops::mmq_##stem##_q8_1;
+        FUSIONRT_TUNED_MMQ_FORMATS(FUSIONRT_MMQ_FN)
+#undef FUSIONRT_MMQ_FN
         default: return nullptr;
     }
 }
 
+bool use_batched_q8_1(const CudaContext& ctx, const Tensor& w, int rows, int cols, bool use_fused, bool verify) {
+    return use_fused && !verify && rows >= 2 && rows <= 8 && rows < ctx.mmq_crossover_m() &&
+           cols > 0 && cols % 256 == 0 && supports_q8_1_decode(w.dtype) &&
+           w.data && reinterpret_cast<uintptr_t>(w.ptr()) % 16 == 0;
+}
+
 static bool try_q8_1_linear(CudaContext& ctx, const float* x, const float* res_b,
                             const float* norm_w, float* res_out, const Tensor& w,
-                            float* y, int M, int N, int K, float eps, bool allow_mmq) {
+                            float* y, int M, int N, int K, float eps, bool use_fused, bool verify, CudaLinearObservation* observed) {
     auto gemv = M == 1 ? decode_gemv(w.dtype) : nullptr;
-    auto mmq = M > 1 && M >= ctx.mmq_crossover_m() && allow_mmq ? prefill_mmq(w.dtype) : nullptr;
-    if (!gemv && !mmq) return false;
+    auto mmq = M > 1 && M >= ctx.mmq_crossover_m() && (use_fused || verify) ? prefill_mmq(w.dtype) : nullptr;
+    const bool batched = N > 0 && use_batched_q8_1(ctx, w, M, K, use_fused, verify);
+    if (!gemv && !mmq && !batched) return false;
     auto& arena = ctx.scratch_arena();
-    size_t mark = arena.mark();
+    auto mark = arena.mark();
     void* q8 = arena.alloc(static_cast<size_t>(M) * row_nbytes(DType::Q8_1, K));
     cuda_ops::quantize_x_q8_1(x, res_b, norm_w, res_out, q8, M, K, eps, ctx.stream());
+    bool launched = true;
     if (gemv) gemv(q8, w.ptr(), y, N, K, ctx.stream(), ctx.preferred_gemv_geometry());
-    else mmq(q8, w.ptr(), y, M, N, K, ctx.stream(), ctx.cost_hardware());
+    else if (mmq) mmq(q8, w.ptr(), y, M, N, K, ctx.stream(), ctx.cost_hardware());
+    else launched = cuda_ops::gemv_batched_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(),
+                                                {ctx.preferred_gemv_geometry().warps, 1}, false);
+    if (launched && observed) {
+        observed->batched = !gemv && !mmq;
+        CudaLinearObservation::record(observed, mmq ? CudaLinearExecution::Int8Tensor : CudaLinearExecution::Dp4a);
+    }
     arena.reset(mark);
-    return true;
+    return launched;
 }
 
 static bool try_cublas_prefill(CudaContext& ctx, const float* x, const float* norm_w, const Tensor& w,
-                               float* y, int M, int N, int K, float eps) {
+                               float* y, int M, int N, int K, float eps, CudaLinearObservation* observed) {
     if (M < 4 || ctx.cublas() == nullptr || w.dtype == DType::F32 || w.dtype == DType::Q2_K || prefill_mmq(w.dtype)) return false;
     if (M < 16 && w.dtype != DType::F16 && w.dtype != DType::BF16 && w.dtype != DType::Q4_1) return false;
     size_t x_bytes = static_cast<size_t>(M) * K * sizeof(uint16_t);
@@ -84,7 +88,8 @@ static bool try_cublas_prefill(CudaContext& ctx, const float* x, const float* no
     size_t need = x_bytes + w_bytes + 4096;
     if (ctx.scratch_arena().used() + need > ctx.scratch_arena().capacity()) return false;
 
-    size_t mark = ctx.scratch_arena().mark();
+    CudaLinearObservation::record(observed, CudaLinearExecution::CublasFp16);
+    auto mark = ctx.scratch_arena().mark();
     Tensor x_f16 = ctx.scratch_arena().alloc_tensor({M, K}, DType::F16, "cb_x16");
     auto& pa = prof_acc();
     if (pa.enabled) {
@@ -120,27 +125,82 @@ static bool try_cublas_prefill(CudaContext& ctx, const float* x, const float* no
     return true;
 }
 
+bool try_dense_ple_prefill(CudaContext& ctx, const float* x, const Tensor& w, float* y, int M, int N, int K,
+                           CudaLinearObservation* observed) {
+    const auto handle = ctx.cublas();
+    if (M < 32 || w.dtype != DType::F32 || !handle) return false;
+    const float one = 1.f, zero = 0.f;
+    auto status = CUBLAS_STATUS_NOT_SUPPORTED;
+#if CUBLAS_VER_MAJOR >= 13
+    // The PLE weights and activations retain their FP32 precision.
+    status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one,
+                          w.ptr<float>(), CUDA_R_32F, K, x, CUDA_R_32F, K, &zero, y, CUDA_R_32F, N,
+                          CUBLAS_COMPUTE_32F_EMULATED_16BFX9, CUBLAS_GEMM_DEFAULT);
+#endif
+    const bool emulated = status == CUBLAS_STATUS_SUCCESS;
+    if (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH)
+        status = cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, w.ptr<float>(), K, x, K, &zero, y, N);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("cuBLAS PLE GEMM failed with status " + std::to_string(static_cast<int>(status)));
+    CudaLinearObservation::record(observed, emulated ? CudaLinearExecution::CublasBf16x9 : CudaLinearExecution::CublasSgemm);
+    return true;
+}
+
 bool use_codec_mmq(const CudaContext& ctx, int rows, bool allow_prefill) {
     return allow_prefill && rows >= std::max(16, ctx.mmq_crossover_m());
 }
 
+bool use_hadamard_q8_1(const CudaContext& ctx, const Tensor& w, int rows, bool use_fused, bool verify) {
+    return w.hadamard_block && use_fused && !verify &&
+           (use_codec_mmq(ctx, rows, true) || (rows == 1 && has_weight_codec_int8(w.dtype)));
+}
+
 static void codec_linear(CudaContext& ctx, const float* x, const float* norm, const Tensor& w,
-                         float* y, int M, int N, int K, float eps, bool allow_prefill) {
+                         float* y, int M, int N, int K, float eps, bool use_fused, bool verify,
+                         CudaLinearObservation* observed, bool allow_codebook_mmq = true) {
     auto& arena = ctx.scratch_arena();
-    const size_t mark = arena.mark();
-    if (has_weight_codec_int8(w.dtype)) {
-        const bool mmq = use_codec_mmq(ctx, M, allow_prefill);
+    const auto mark = arena.mark();
+    const bool allow_prefill = use_fused && !verify;
+    const bool codec_int8 = has_weight_codec_int8(w.dtype);
+    const bool mmq = (allow_codebook_mmq || codec_int8) && use_codec_mmq(ctx, M, allow_prefill);
+    const bool fused_rotation = (allow_codebook_mmq || codec_int8) &&
+        use_hadamard_q8_1(ctx, w, M, use_fused, verify);
+    if (observed) observed->fused_rotation = fused_rotation;
+    if (w.hadamard_block && !fused_rotation) {
+        auto rotated = cuda_scratch(ctx, {M, K});
+        if (norm) {
+            cuda_ops::fused_rmsnorm_hadamard_f32(x, norm, w.hadamard_signs, rotated.ptr<float>(),
+                                                 M, K, w.hadamard_block, eps, ctx.stream());
+            norm = nullptr;
+        } else {
+            cuda_ops::blockwise_hadamard_f32(x, w.hadamard_signs, rotated.ptr<float>(),
+                                             M, K, w.hadamard_block, ctx.stream(), false,
+                                             w.hadamard_head_dim, w.hadamard_key_heads);
+        }
+        x = rotated.ptr<float>();
+    }
+    if (mmq || codec_int8) {
         const size_t bytes = mmq ? 0 : cuda_ops::codec_verify_scratch_bytes(M, K);
         const auto* quantize_rows = bytes && !norm ? x : nullptr;
         void* q8 = nullptr;
         if (!quantize_rows) {
             q8 = arena.alloc(static_cast<size_t>(M) * row_nbytes(DType::Q8_1, K));
-            cuda_ops::quantize_x_q8_1(x, nullptr, norm, nullptr, q8, M, K, eps, ctx.stream());
+            if (!fused_rotation) {
+                cuda_ops::quantize_x_q8_1(x, nullptr, norm, nullptr, q8, M, K, eps, ctx.stream());
+            } else if (norm) {
+                cuda_ops::fused_rmsnorm_hadamard_q8_1(x, norm, w.hadamard_signs, q8, M, K,
+                                                       w.hadamard_block, eps, ctx.stream());
+            } else {
+                cuda_ops::blockwise_hadamard_q8_1(x, w.hadamard_signs, q8, M, K, w.hadamard_block, ctx.stream(),
+                                                   false, w.hadamard_head_dim, w.hadamard_key_heads);
+            }
         }
         if (mmq) {
+            CudaLinearObservation::record(observed, CudaLinearExecution::Int8Tensor);
             cuda_ops::codec_mmq_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream());
         } else {
             auto* scratch = bytes ? static_cast<int*>(arena.alloc(bytes)) : nullptr;
+            CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
             cuda_ops::codec_gemv_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), scratch, quantize_rows);
         }
         arena.reset(mark);
@@ -158,6 +218,7 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
         available >= x_bytes + row_bytes + 512) {
         const int tile = static_cast<int>(std::min({size_t{128}, static_cast<size_t>(N),
                                                    (available - x_bytes - 512) / row_bytes}));
+        CudaLinearObservation::record(observed, CudaLinearExecution::CublasFp16);
         auto* x16 = static_cast<uint16_t*>(arena.alloc(x_bytes));
         auto* w16 = static_cast<uint16_t*>(arena.alloc(row_bytes * tile));
         cuda_ops::rmsnorm_or_copy_to_f16(x, norm, x16, M, K, eps, ctx.stream());
@@ -172,36 +233,30 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
             cuda_ops::rmsnorm_f32(x, norm, normalized, M, K, eps, ctx.stream());
             x = normalized;
         }
+        CudaLinearObservation::record(observed, CudaLinearExecution::Fp32Simt);
         cuda_ops::codec_gemv_f32(x, w.ptr(), w.dtype, y, M, N, K, ctx.stream());
     }
     arena.reset(mark);
 }
 
 void dispatch_linear(CudaContext& ctx, const float* x, const Tensor& w, float* y, int M, int N, int K,
-                     bool use_fused, bool verify) {
+                     bool use_fused, bool verify, CudaLinearObservation* observed) {
     if (is_weight_codec_dtype(w.dtype)) {
-        auto& arena = ctx.scratch_arena();
-        const auto mark = arena.mark();
-        if (w.hadamard_block) {
-            auto rotated = cuda_scratch(ctx, {M, K});
-            cuda_ops::blockwise_hadamard_f32(x, w.hadamard_signs, rotated.ptr<float>(),
-                                             M, K, w.hadamard_block, ctx.stream(), false,
-                                             w.hadamard_head_dim, w.hadamard_key_heads);
-            x = rotated.ptr<float>();
-        }
-        codec_linear(ctx, x, nullptr, w, y, M, N, K, 0.0f, use_fused && !verify);
-        arena.reset(mark);
+        codec_linear(ctx, x, nullptr, w, y, M, N, K, 0.0f, use_fused, verify, observed);
         return;
     }
-    if (try_q8_1_linear(ctx, x, nullptr, nullptr, nullptr, w, y, M, N, K, 0.0f, use_fused || verify) ||
-        (use_fused && !verify && try_cublas_prefill(ctx, x, nullptr, w, y, M, N, K, 0.0f))) {
+    if (try_q8_1_linear(ctx, x, nullptr, nullptr, nullptr, w, y, M, N, K, 0.0f, use_fused, verify, observed) ||
+        (use_fused && !verify && try_cublas_prefill(ctx, x, nullptr, w, y, M, N, K, 0.0f, observed))) {
         return;
     }
     if (w.dtype == DType::F32) {
+        CudaLinearObservation::record(observed, CudaLinearExecution::Fp32Simt);
         cuda_ops::linear_f32(x, w.ptr<float>(), y, M, N, K, ctx.stream());
     } else if (w.dtype == DType::F16) {
+        CudaLinearObservation::record(observed, M >= 16 && K % 32 == 0 ? CudaLinearExecution::Fp16Tensor : CudaLinearExecution::Fp32Simt);
         cuda_ops::linear_w_f16_f32(x, w.ptr<uint16_t>(), y, M, N, K, ctx.stream());
     } else if (w.dtype == DType::BF16) {
+        CudaLinearObservation::record(observed, M >= 16 && K % 32 == 0 ? CudaLinearExecution::Bf16Tensor : CudaLinearExecution::Fp32Simt);
         cuda_ops::linear_w_bf16_f32(x, w.ptr<uint16_t>(), y, M, N, K, ctx.stream());
     } else if (w.dtype == DType::Q8_0) {
         if (use_fused) {
@@ -239,34 +294,26 @@ void dispatch_linear(CudaContext& ctx, const float* x, const Tensor& w, float* y
 }
 
 void dispatch_rmsnorm_linear(CudaContext& ctx, const float* x, const Tensor& norm_w, const Tensor& w,
-                             float* y, int M, int N, int K, float eps, bool use_fused, bool verify) {
+                             float* y, int M, int N, int K, float eps, bool use_fused, bool verify, CudaLinearObservation* observed) {
     if (is_weight_codec_dtype(w.dtype)) {
-        auto& arena = ctx.scratch_arena();
-        const auto mark = arena.mark();
-        const auto* norm = norm_w.ptr<float>();
-        if (w.hadamard_block) {
-            auto rotated = cuda_scratch(ctx, {M, K});
-            cuda_ops::fused_rmsnorm_hadamard_f32(x, norm, w.hadamard_signs, rotated.ptr<float>(),
-                                                  M, K, w.hadamard_block, eps, ctx.stream());
-            x = rotated.ptr<float>();
-            norm = nullptr;
-        }
-        codec_linear(ctx, x, norm, w, y, M, N, K, eps, use_fused && !verify);
-        arena.reset(mark);
+        codec_linear(ctx, x, norm_w.ptr<float>(), w, y, M, N, K, eps, use_fused, verify, observed);
         return;
     }
-    if (try_q8_1_linear(ctx, x, nullptr, norm_w.ptr<float>(), nullptr, w, y, M, N, K, eps, use_fused || verify) ||
-        (use_fused && !verify && try_cublas_prefill(ctx, x, norm_w.ptr<float>(), w, y, M, N, K, eps))) {
+    if (try_q8_1_linear(ctx, x, nullptr, norm_w.ptr<float>(), nullptr, w, y, M, N, K, eps, use_fused, verify, observed) ||
+        (use_fused && !verify && try_cublas_prefill(ctx, x, norm_w.ptr<float>(), w, y, M, N, K, eps, observed))) {
         return;
     }
     if (use_fused) {
         if (w.dtype == DType::F32) {
+            CudaLinearObservation::record(observed, CudaLinearExecution::Fp32Simt);
             cuda_ops::fused_rmsnorm_linear_f32(x, norm_w.ptr<float>(), w.ptr<float>(), y, M, N, K, eps, ctx.stream());
             return;
         } else if (w.dtype == DType::F16) {
+            CudaLinearObservation::record(observed, M >= 16 && K % 32 == 0 ? CudaLinearExecution::Fp16Tensor : CudaLinearExecution::Fp32Simt);
             cuda_ops::fused_rmsnorm_linear_f16(x, norm_w.ptr<float>(), w.ptr<uint16_t>(), y, M, N, K, eps, ctx.stream());
             return;
         } else if (w.dtype == DType::BF16) {
+            CudaLinearObservation::record(observed, M >= 16 && K % 32 == 0 ? CudaLinearExecution::Bf16Tensor : CudaLinearExecution::Fp32Simt);
             cuda_ops::fused_rmsnorm_linear_bf16(x, norm_w.ptr<float>(), w.ptr<uint16_t>(), y, M, N, K, eps, ctx.stream());
             return;
         } else if (w.dtype == DType::Q8_0) {
@@ -294,38 +341,49 @@ void dispatch_rmsnorm_linear(CudaContext& ctx, const float* x, const Tensor& nor
     }
     Tensor x_norm = cuda_scratch(ctx, {M, K});
     cuda_ops::rmsnorm_f32(x, norm_w.ptr<float>(), x_norm.ptr<float>(), M, K, eps, ctx.stream());
-    dispatch_linear(ctx, x_norm.ptr<float>(), w, y, M, N, K, use_fused, verify);
+    dispatch_linear(ctx, x_norm.ptr<float>(), w, y, M, N, K, use_fused, verify, observed);
 }
 
 void dispatch_add_rmsnorm_linear(CudaContext& ctx, const float* a, const float* b,
                                  const Tensor& norm_w, const Tensor& w,
-                                 float* res_out, float* y, int M, int N, int K, float eps, bool use_fused, bool verify) {
-    if (try_q8_1_linear(ctx, a, b, norm_w.ptr<float>(), res_out, w, y, M, N, K, eps, use_fused || verify)) return;
+                                 float* res_out, float* y, int M, int N, int K, float eps, bool use_fused, bool verify, CudaLinearObservation* observed) {
+    if (try_q8_1_linear(ctx, a, b, norm_w.ptr<float>(), res_out, w, y, M, N, K, eps, use_fused, verify, observed)) return;
     Tensor x_norm = cuda_scratch(ctx, {M, K});
     cuda_ops::add_rmsnorm_f32(a, b, norm_w.ptr<float>(), res_out, x_norm.ptr<float>(), M, K, eps, ctx.stream());
-    dispatch_linear(ctx, x_norm.ptr<float>(), w, y, M, N, K, use_fused, verify);
+    dispatch_linear(ctx, x_norm.ptr<float>(), w, y, M, N, K, use_fused, verify, observed);
 }
 
 namespace model_io {
 void vision_linear_cuda(CudaContext& ctx, const Tensor& input, const Tensor& weight, Tensor& output, int rows) {
-    dispatch_linear(ctx, input.ptr<float>(), weight, output.ptr<float>(), rows,
-                    static_cast<int>(weight.shape[0]), static_cast<int>(weight.shape[1]), true);
+    const int N = static_cast<int>(weight.shape[0]), K = static_cast<int>(weight.shape[1]);
+    if (is_weight_codec_dtype(weight.dtype)) {
+        // Keep the vision projection's existing activation precision for codebook weights.
+        codec_linear(ctx, input.ptr<float>(), nullptr, weight, output.ptr<float>(), rows, N, K, 0.f,
+                     true, false, nullptr, false);
+    } else {
+        dispatch_linear(ctx, input.ptr<float>(), weight, output.ptr<float>(), rows, N, K, true);
+    }
 }
 
 }  // namespace model_io
 
 void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out, int M, bool use_fused,
                                              int moe_index, int route_pos) const {
+    forward_prefill_cuda(ctx, x_in_out, M, use_fused, moe_index, route_pos, true);
+}
+
+void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out, int M, bool use_fused,
+                                             int moe_index, int route_pos, bool allow_grouped, MoeTraceWork* observed) const {
     auto& arena = ctx.scratch_arena();
-    struct ResetMoEScratch {
-        CudaArena& arena;
-        size_t mark;
-        ~ResetMoEScratch() { arena.reset(mark); }
-    } reset{arena, arena.mark()};
+    auto reset = arena.scoped_rewind();
     const int H = cfg.hidden_size, I = cfg.intermediate_size, E = cfg.num_experts, K = cfg.top_k;
     const int gpu_E = cfg.gpu_resident_experts;
     const int borrowed = borrowed_gate_up_w.data ? static_cast<int>(borrowed_gate_up_w.shape[0]) : 0;
     const int base = gpu_E - borrowed;
+    if (M <= 0 || H <= 0 || I <= 0 || E <= 0 || K <= 0 || K > E || base < 0 || gpu_E > E ||
+        (!expert_to_slot.empty() && expert_to_slot.size() != static_cast<size_t>(E)) ||
+        int64_t{M} * std::max({H, E, K}) > INT_MAX - 255)
+        throw std::invalid_argument("Invalid CUDA MoE dimensions");
     const auto stream = ctx.stream();
     auto* timing = ctx.moe_timing && moe_index >= 0 ? &ctx.moe_timing->layer(moe_index) : nullptr;
 
@@ -352,15 +410,33 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     float* host_out = nullptr;
     float* host_weights = nullptr;
     int32_t* host_indices = nullptr;
-    if (gpu_E < E) {
-        host_x = ctx.moe_transfer_buffer(2 * x_norm.nbytes() + topk_w.nbytes() + topk_idx.nbytes());
-        host_out = host_x + static_cast<size_t>(M) * H;
-        host_weights = host_out + static_cast<size_t>(M) * H;
-        host_indices = reinterpret_cast<int32_t*>(host_weights + static_cast<size_t>(M) * K);
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(host_x, x_norm.ptr(), x_norm.nbytes(), cudaMemcpyDeviceToHost, stream));
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(host_weights, topk_w.ptr(), topk_w.nbytes(), cudaMemcpyDeviceToHost, stream));
+    const int batch_min = std::max(16, ctx.mmq_crossover_m());
+    bool group_hot = allow_grouped && use_fused && M >= batch_min && base > 0 && topk_idx.numel() <= INT_MAX &&
+        H % 256 == 0 && I % 256 == 0 &&
+        !gate_scale.data && !up_scale.data && prefill_mmq(gpu_gate_up_w.dtype) && prefill_mmq(gpu_down_w.dtype) &&
+        (!gpu_up_w.data || prefill_mmq(gpu_up_w.dtype));
+    if (group_hot) {
+        cudaStreamCaptureStatus capture;
+        FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+        group_hot = capture == cudaStreamCaptureStatusNone;
+    }
+    const bool cold_experts = gpu_E < E;
+    const bool observe_mapped_routes = observed && borrowed > 0;
+    if (cold_experts || group_hot || observe_mapped_routes) {
+        const size_t cold_bytes = cold_experts ? 2 * x_norm.nbytes() + topk_w.nbytes() : 0;
+        auto* transfer = ctx.moe_transfer_buffer(cold_bytes + (group_hot ? 3 : 1) * topk_idx.nbytes());
+        if (cold_experts) {
+            host_x = transfer;
+            host_out = host_x + static_cast<size_t>(M) * H;
+            host_weights = host_out + static_cast<size_t>(M) * H;
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(host_x, x_norm.ptr(), x_norm.nbytes(), cudaMemcpyDeviceToHost, stream));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(host_weights, topk_w.ptr(), topk_w.nbytes(), cudaMemcpyDeviceToHost, stream));
+        }
+        host_indices = reinterpret_cast<int32_t*>(reinterpret_cast<std::byte*>(transfer) + cold_bytes);
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(host_indices, topk_idx.ptr(), topk_idx.nbytes(), cudaMemcpyDeviceToHost, stream));
         FUSIONRT_CUDA_CHECK(cudaEventRecord(ctx.moe_input_ready(), stream));
+        if (observed) observed->pcie_d2h_bytes = topk_idx.nbytes() +
+            (cold_experts ? x_norm.nbytes() + topk_w.nbytes() : 0);
     } else if (route_pos >= 0) {
         auto* trace = ctx.moe_route_trace;
         auto* ids = trace->staging(static_cast<size_t>(M) * K);
@@ -370,24 +446,87 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     }
 
     Tensor moe_out = cuda_scratch(ctx, {M, H});
+    using Clock = std::chrono::steady_clock;
+    double grouping_wait_ms = 0.0;
     if (gpu_E > 0) {
         Tensor scratch_inter = cuda_scratch(ctx, {K, I});
-        auto run_hot = [&](const Tensor& gate, const Tensor& up, const Tensor& down, Tensor& out, int first, int count) {
+        auto run_hot = [&](const Tensor& gate, const Tensor& up, const Tensor& down, Tensor& out,
+                           int first, int count, const int32_t* indices, const std::vector<bool>* active = nullptr) {
             for (int row = 0; row < M; ++row) {
+                if (active && !(*active)[row]) continue;
                 const auto hidden_offset = static_cast<size_t>(row) * H;
                 const auto route_offset = static_cast<size_t>(row) * K;
                 cuda_ops::moe_indexed_swiglu_gemv(
-                    x_norm.ptr<float>() + hidden_offset, topk_idx.ptr<int>() + route_offset, gate.ptr(), gate.dtype,
+                    x_norm.ptr<float>() + hidden_offset, indices + route_offset, gate.ptr(), gate.dtype,
                     up.data ? up.ptr() : nullptr, up.dtype, down.ptr(), down.dtype, topk_w.ptr<float>() + route_offset,
                     out.ptr<float>() + hidden_offset, scratch_inter.ptr<float>(), H, I, K, count, stream, first,
                     geglu, gate_scale.ptr<float>(), up_scale.ptr<float>(), d_expert_to_slot.ptr<int32_t>());
             }
         };
-        if (base) run_hot(gpu_gate_up_w, gpu_up_w, gpu_down_w, moe_out, 0, base);
+        auto try_grouped = [&] {
+            const auto wait_start = Clock::now();
+            FUSIONRT_CUDA_CHECK(cudaEventSynchronize(ctx.moe_input_ready()));
+            grouping_wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - wait_start).count();
+            if (!cold_experts && route_pos >= 0) ctx.moe_route_trace->record(model_layer_index, route_pos, M, K, host_indices);
+            const int routes = static_cast<int>(topk_idx.numel());
+            auto* ordered_routes = host_indices + routes;
+            auto* small_routes = ordered_routes + routes;
+            const auto plan = GroupedMoePlan::build({host_indices, static_cast<size_t>(routes)}, M, K, E, base,
+                expert_to_slot, batch_min, H, I, arena, ordered_routes, small_routes);
+            if (!plan) return false;
+            auto grouped_scratch = arena.scoped_rewind();
+            auto workspace = plan->workspace(routes, H, I);
+            for (size_t i = 0; i + 1 < workspace.size(); ++i)
+                workspace[i].data = arena.alloc(workspace[i].nbytes());
+            auto& [reordered, remaining, input, gate_up, activated, projected, mmq_scratch] = workspace;
+            const auto& offsets = plan->offsets;
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(reordered.ptr(), ordered_routes,
+                static_cast<size_t>(offsets.back()) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            FUSIONRT_CUDA_CHECK(cudaMemsetAsync(moe_out.ptr(), 0, moe_out.nbytes(), stream));
+            if (plan->has_small_routes) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(remaining.ptr(), small_routes, remaining.nbytes(), cudaMemcpyHostToDevice, stream));
+                if (observed) observed->pcie_h2d_bytes += remaining.nbytes();
+                run_hot(gpu_gate_up_w, gpu_up_w, gpu_down_w, moe_out, 0, base, remaining.ptr<int32_t>(), &plan->small_rows);
+            }
+            if (observed) {
+                observed->grouped_routes = offsets.back();
+                observed->pcie_h2d_bytes += int64_t{offsets.back()} * sizeof(int32_t);
+                observed->gpu_bytes += moe_out.nbytes();
+            }
+            for (int slot = 0; slot < base; ++slot) {
+                const int rows = offsets[slot + 1] - offsets[slot];
+                if (!rows) continue;
+                const auto* route = reordered.ptr<int32_t>() + offsets[slot];
+                if (observed) {
+                    const auto weight_bytes = (gpu_gate_up_w.nbytes() + gpu_up_w.nbytes() + gpu_down_w.nbytes()) / base;
+                    observed->gpu_bytes += weight_bytes + int64_t{rows} *
+                        ((7LL * H + 4LL * I) * sizeof(float) + 3 * sizeof(int32_t) +
+                         2 * (row_nbytes(DType::Q8_1, H) + row_nbytes(DType::Q8_1, I)));
+                }
+                auto* gate = gate_up.ptr<float>();
+                cuda_ops::moe_gather_rows(x_norm.ptr<float>(), route, input.ptr<float>(), rows, H, K, stream);
+                dispatch_linear(ctx, input.ptr<float>(), gpu_gate_up_w.slice_dim0(slot, 1), gate,
+                                rows, gpu_up_w.data ? I : 2 * I, H, true);
+                if (gpu_up_w.data) {
+                    auto* up = gate + static_cast<size_t>(rows) * I;
+                    dispatch_linear(ctx, input.ptr<float>(), gpu_up_w.slice_dim0(slot, 1), up, rows, I, H, true);
+                    (geglu ? cuda_ops::geglu_f32 : cuda_ops::swiglu_f32)(gate, up, activated.ptr<float>(), int64_t{rows} * I, stream);
+                } else {
+                    (geglu ? cuda_ops::geglu_interleaved_f32 : cuda_ops::swiglu_interleaved_f32)(
+                        gate, activated.ptr<float>(), rows, I, stream);
+                }
+                dispatch_linear(ctx, activated.ptr<float>(), gpu_down_w.slice_dim0(slot, 1), projected.ptr<float>(), rows, H, I, true);
+                // Each token selects an expert once. One expert's dispatch therefore has no conflicting output rows.
+                cuda_ops::moe_scatter_add(projected.ptr<float>(), route, topk_w.ptr<float>(), moe_out.ptr<float>(), rows, H, K, stream);
+            }
+            return true;
+        };
+        if (base && (!group_hot || !try_grouped()))
+            run_hot(gpu_gate_up_w, gpu_up_w, gpu_down_w, moe_out, 0, base, topk_idx.ptr<int32_t>());
         if (borrowed) {
-            const size_t mark = arena.mark();
+            const auto mark = arena.mark();
             Tensor tail = base ? cuda_scratch(ctx, {M, H}) : moe_out;
-            run_hot(borrowed_gate_up_w, borrowed_up_w, borrowed_down_w, tail, base, borrowed);
+            run_hot(borrowed_gate_up_w, borrowed_up_w, borrowed_down_w, tail, base, borrowed, topk_idx.ptr<int32_t>());
             if (base) cuda_ops::add_residual_f32(moe_out.ptr<float>(), tail.ptr<float>(), moe_out.ptr<float>(), M * H, stream);
             arena.reset(mark);
         }
@@ -421,11 +560,10 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     const auto weight_bytes = admit ? (gpu_gate_up_w.nbytes() + (gpu_up_w.data ? gpu_up_w.nbytes() : 0) +
                                         gpu_down_w.nbytes()) / base : 0;
     if (host_x) {
-        using Clock = std::chrono::steady_clock;
         if (timing) ctx.moe_timing->begin_gap(*timing, stream);
         const auto wait_start = timing ? Clock::now() : Clock::time_point{};
         // The event covers only the inputs. Hot and shared experts can run while the CPU works.
-        FUSIONRT_CUDA_CHECK(cudaEventSynchronize(ctx.moe_input_ready()));
+        if (!group_hot) FUSIONRT_CUDA_CHECK(cudaEventSynchronize(ctx.moe_input_ready()));
         if (route_pos >= 0) ctx.moe_route_trace->record(model_layer_index, route_pos, M, K, host_indices);
         const bool calibrate = admit && ctx.cost_hardware().cpu_q4_gemv_gbps <= 0.0 && measured_cpu_gbps <= 0.0;
         const auto compute_start = timing || calibrate ? Clock::now() : Clock::time_point{};
@@ -442,15 +580,50 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             ctx.moe_timing->end_gap(*timing, stream);
             timing->hot += M * K - cold;
             timing->cold += cold;
-            timing->input_wait_ms += std::chrono::duration<double, std::milli>(compute_start - wait_start).count();
+            timing->input_wait_ms += grouping_wait_ms + std::chrono::duration<double, std::milli>(compute_start - wait_start).count();
             timing->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - compute_start).count();
         }
         if (cold > 0) {
             Tensor cold_out = cuda_scratch(ctx, {M, H});
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(cold_out.ptr(), host_out, cold_out.nbytes(), cudaMemcpyHostToDevice, stream));
+            if (observed) {
+                observed->pcie_h2d_bytes += cold_out.nbytes();
+                observed->gpu_bytes += 3 * cold_out.nbytes();
+            }
             cuda_ops::add_residual_f32(moe_out.ptr<float>(), cold_out.ptr<float>(), moe_out.ptr<float>(), M * H, stream);
         }
     } else if (timing) timing->hot += M * K;
+    if (observed) {
+        if (host_indices) {
+            if (!cold_experts && !group_hot) FUSIONRT_CUDA_CHECK(cudaEventSynchronize(ctx.moe_input_ready()));
+            for (int i = 0; i < M * K; ++i) {
+                const int slot = resident_expert_slot(host_indices[i], E, expert_to_slot);
+                if (slot < 0 || slot >= gpu_E) ++observed->cold_routes;
+                else if (slot < base) ++observed->hot_routes;
+                else ++observed->borrowed_routes;
+            }
+        } else {
+            observed->hot_routes = int64_t{M} * K;
+        }
+        const auto per_expert = [](const Tensor& gate, const Tensor& up, const Tensor& down, int64_t count) -> int64_t {
+            return count ? (gate.nbytes() + up.nbytes() + down.nbytes()) / count : 0;
+        };
+        const auto indexed = observed->hot_routes - observed->grouped_routes + observed->borrowed_routes;
+        observed->gpu_bytes += (observed->hot_routes - observed->grouped_routes) *
+                per_expert(gpu_gate_up_w, gpu_up_w, gpu_down_w, base) +
+            observed->borrowed_routes * per_expert(borrowed_gate_up_w, borrowed_up_w, borrowed_down_w, borrowed) +
+            indexed * (H + 2LL * I) * sizeof(float);
+        observed->gpu_bytes += norm_w.nbytes() + router_w.nbytes() + 4 * x_norm.nbytes() +
+            2 * logits.nbytes() + topk_idx.nbytes() + topk_w.nbytes();
+        if (borrowed && base) observed->gpu_bytes += 3 * moe_out.nbytes();
+        if (cpu_down_w.desc.ndim) {
+            const auto per_cold = per_expert(cpu_gate_up_w.desc, cpu_up_w.desc, cpu_down_w.desc, cpu_down_w.desc.shape[0]);
+            observed->cpu_bytes = observed->cold_routes * (per_cold + (H + 2LL * I) * sizeof(float)) +
+                (observed->cold_routes ? moe_out.nbytes() : 0);
+        }
+        if (cfg.has_shared_expert) observed->gpu_bytes += shared_gate_up_w.nbytes() + shared_down_w.nbytes() +
+            4 * moe_out.nbytes() + 6LL * M * cfg.shared_intermediate_size * sizeof(float);
+    }
     if (router_scale.data)
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(x_in_out.ptr(), moe_out.ptr(), moe_out.nbytes(),
                                             cudaMemcpyDeviceToDevice, stream));
@@ -475,6 +648,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             upload(cpu_gate_up_w, gpu_gate_up_w);
             upload(cpu_up_w, gpu_up_w);
             upload(cpu_down_w, gpu_down_w);
+            if (observed) observed->pcie_h2d_bytes += weight_bytes + d_expert_to_slot.nbytes();
             dynamic_cache->commit(*move, expert_to_slot, weight_bytes);
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_expert_to_slot.ptr(), expert_to_slot.data(),
                 d_expert_to_slot.nbytes(), cudaMemcpyHostToDevice, stream));

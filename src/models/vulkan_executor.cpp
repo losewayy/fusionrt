@@ -15,31 +15,45 @@ namespace fusionrt {
 
 namespace {
 
+int32_t selectable_id(int32_t id) {
+    if (id < 0) throw std::invalid_argument("Sampling found no selectable logits");
+    return id;
+}
+
 void execute_batch(VkContext& ctx, VulkanDispatch::Batch& batch) {
     auto* trace = ctx.op_trace();
     if (!trace) {
         ctx.dispatch_batched(batch.ops, false);
         return;
     }
+    trace->bind_device(ctx.device_identity());
     for (const auto& d : batch.ops) {
-        const auto name = std::filesystem::path(d.shader_name).stem().string();
-        auto op = std::find_if(trace->ops.begin(), trace->ops.end(), [&](const auto& entry) { return entry.name == name; });
-        if (op == trace->ops.end()) {
-            trace->ops.push_back({name, name});
-            op = trace->ops.end() - 1;
+        auto name = std::filesystem::path(d.shader_name).stem().string();
+        const auto kind = name;
+        const bool linear = name.starts_with("gemv_") || name.starts_with("gemm_") || name == "fused_rmsnorm_gemv_vec4";
+        if (name.starts_with("flash_attention_prefill")) {
+            vk_ops::PushFaPrefill shape{};
+            std::memcpy(&shape, d.push_data, sizeof(shape));
+            name += "_hd" + std::to_string(shape.head_dim) + "_m" + std::to_string(shape.M);
+        } else if (linear && d.buffers.size() >= 3) {
+            name += std::string("_") + dtype_name(d.buffers[name == "fused_rmsnorm_gemv_vec4" ? 2 : 1].dtype);
         }
-        op->total_ms += ctx.dispatch_single(d, true);
-        ++op->calls;
+        OpTiming op{name, kind};
+        op.compute_class = d.compute_class;
+        op.execution = kind;
+        op.total_ms = ctx.dispatch_single(d, true);
+        op.calls = 1;
         if (!d.copies.empty()) {
-            for (const auto& region : d.copies) op->bytes += 2 * region.size;
+            for (const auto& region : d.copies) op.bytes += 2 * region.size;
         } else {
-            for (const auto& tensor : d.buffers) op->bytes += tensor.nbytes();
-            if (name.starts_with("gemv_") || name.starts_with("gemm_") || name == "fused_rmsnorm_gemv_vec4") {
+            for (const auto& tensor : d.buffers) op.bytes += tensor.nbytes();
+            if (linear && d.push_size >= sizeof(vk_ops::PushGemm)) {
                 vk_ops::PushGemm shape{};
                 std::memcpy(&shape, d.push_data, sizeof(shape));
-                op->flops += int64_t{2} * shape.M * shape.N * shape.K;
+                op.flops += int64_t{2} * shape.M * shape.N * shape.K;
             }
         }
+        trace->add(std::move(op));
     }
 }
 
@@ -113,7 +127,7 @@ VkDeviceSize VulkanExecutor::scratch_bytes(const VkContext& ctx, int rows, bool 
     const int head_rows = verify ? rows : 1;
     const auto& head_weight = mtp ? weights_.mtp().head : weights_.lm_head();
     const auto chunk = VulkanDispatch::head_chunk_width(ctx, head_weight, cfg.vocab_size);
-    auto head = padded(int64_t{head_rows} * cfg.vocab_size) + padded(head_rows * h);
+    auto head = padded(int64_t{head_rows} * cfg.vocab_size) + padded(head_rows * h) + padded(head_rows);
     if (rows > 1 && !verify) head += padded(h);
     if (chunk < cfg.vocab_size) head += padded(int64_t{head_rows} * chunk);
     const auto& ple = weights_.gemma_inputs().token_embeddings;
@@ -127,15 +141,18 @@ std::vector<float> VulkanExecutor::forward_token_vulkan(VkContext& ctx, int32_t 
     return forward_batch_vulkan(ctx, {&token_id, 1}, pos);
 }
 
-std::vector<float> VulkanExecutor::forward_verify_vulkan(VkContext& ctx, std::span<const int32_t> tokens, int start_pos) {
+std::vector<float> VulkanExecutor::forward_verify_vulkan(VkContext& ctx, std::span<const int32_t> tokens, int start_pos,
+                                                          std::span<int32_t> greedy_ids) {
     if (tokens.empty() || tokens.size() > MtpDepthController::max_depth + 1)
         throw std::invalid_argument("Vulkan verification requires 1 to 8 tokens");
-    return forward_impl(ctx, tokens, start_pos, true, {}, 0, true, false, false);
+    return forward_impl(ctx, tokens, start_pos, true, {}, 0, ForwardMode::Verify, greedy_ids);
 }
 
-std::vector<float> VulkanExecutor::forward_mtp_step_vulkan(VkContext& ctx, int32_t token, int pos, bool chained, bool predict) {
+std::vector<float> VulkanExecutor::forward_mtp_step_vulkan(VkContext& ctx, int32_t token, int pos, bool chained, bool predict,
+                                                            std::span<int32_t> greedy_ids) {
     if (!weights_.mtp().projection.vk_buffer) throw std::logic_error("Vulkan NextN weights are missing");
-    return forward_impl(ctx, {&token, 1}, pos, predict, {}, 0, false, true, chained);
+    return forward_impl(ctx, {&token, 1}, pos, predict, {}, 0,
+                        chained ? ForwardMode::ChainedDraft : ForwardMode::Draft, greedy_ids);
 }
 
 size_t VulkanExecutor::trunk_gdn_count() const {
@@ -147,28 +164,30 @@ size_t VulkanExecutor::trunk_gdn_count() const {
 std::vector<float> VulkanExecutor::forward_batch_vulkan(VkContext& ctx, std::span<const int32_t> tokens, int start_pos,
                                                        bool compute_logits, std::span<const InputEmbedding> embeds,
                                                        int prompt_offset) {
-    return forward_impl(ctx, tokens, start_pos, compute_logits, embeds, prompt_offset, false, false, false);
+    return forward_impl(ctx, tokens, start_pos, compute_logits, embeds, prompt_offset, ForwardMode::Trunk);
 }
 
 std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const int32_t> tokens, int start_pos,
                                                bool compute_logits, std::span<const InputEmbedding> embeds,
-                                               int prompt_offset, bool verify, bool mtp, bool chained) {
+                                               int prompt_offset, ForwardMode mode, std::span<int32_t> greedy_ids) {
+    const bool verify = mode == ForwardMode::Verify;
+    const bool chained = mode == ForwardMode::ChainedDraft;
+    const bool mtp = chained || mode == ForwardMode::Draft;
     const auto& cfg = weights_.config();
     if (start_pos < 0 || start_pos >= cfg.dense.max_seq_len || tokens.empty() ||
         tokens.size() > static_cast<size_t>(cfg.dense.max_seq_len - start_pos))
         throw std::invalid_argument("Token batch exceeds context or is empty");
     validate_token_ids(tokens, start_pos, cfg.vocab_size);
     const int rows = static_cast<int>(tokens.size());
+    const int head_rows = verify ? rows : 1;
+    if (!greedy_ids.empty() && (!compute_logits || greedy_ids.size() != static_cast<size_t>(head_rows)))
+        throw std::invalid_argument("Vulkan greedy output must hold one token per logit row");
     if (!ctx.try_reserve_scratch_memory(scratch_bytes(ctx, rows, !embeds.empty(), verify, mtp)))
         throw std::runtime_error("Vulkan scratch arena cannot fit the token batch");
 
     const int hidden = static_cast<int>(weights_.embeddings().shape[1]);
     auto& arena = ctx.scratch_arena();
-    struct RestoreArena {
-        VkArena& arena;
-        VkDeviceSize mark;
-        ~RestoreArena() { arena.reset(mark); }
-    } restore{arena, arena.mark()};
+    auto restore = arena.scoped_rewind();
     auto scratch = [&](int width, int count = 0) {
         return arena.alloc_tensor({count ? count : rows, width}, DType::F32);
     };
@@ -441,7 +460,7 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
                                     {{0, offset, next->nbytes()}});
     }
     Tensor logits;
-    const int head_rows = verify ? rows : 1;
+    Tensor token_ids;
     if (compute_logits) {
         Tensor last = *current;
         if (rows > 1 && !verify) {
@@ -459,6 +478,14 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
                                     cfg.dense.rms_norm_eps, mtp ? 0.f : cfg.final_logit_softcapping, head_rows, chunk);
         if (mtp && nextn.head_scale != 1.f)
             VulkanDispatch::append_scale_add(batch, logits, {}, logits, 1, cfg.vocab_size, nextn.head_scale, 0.f);
+        if (!greedy_ids.empty()) {
+            token_ids = arena.alloc_tensor({head_rows}, DType::I32);
+            VulkanDispatch::append_argmax(batch, logits, token_ids, head_rows, cfg.vocab_size);
+        }
+    }
+    if (!greedy_ids.empty()) {
+        ctx.dispatch_readback(batch.ops, token_ids, greedy_ids);
+        return {};
     }
     execute_batch(ctx, batch);
     if (!compute_logits) return {};
@@ -564,6 +591,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     spec_stats.speculative_active = speculative;
     options.sampling.validate();
     const auto* json = options.json_constraint;
+    const bool greedy_mtp = native_mtp && !stochastic && options.spec_p_min <= 0.f && !json;
     if (json && json->vocab_size() != static_cast<size_t>(cfg.vocab_size))
         throw std::invalid_argument("JSON grammar vocabulary does not match Vulkan model");
     if (json && max_new_tokens == 0) throw std::invalid_argument("JSON generation needs room for output tokens");
@@ -639,7 +667,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         }
         const int start = pos;
         int limit = std::min(remaining() - 1, batch_limit - 1);
-        if (auto_depth) limit = controller.choose_depth(limit);
+        if (auto_depth) limit = controller.choose_depth(limit, std::max(0, start - mtp_pos));
         std::vector<int32_t> input{tokens.back()};
         std::vector<Sampler::Distribution> draft_probs;
         if (limit > 0 && draft && start < draft_context) {
@@ -664,24 +692,34 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
                 }
             }
         } else if (limit > 0 && native_mtp) {
+            const auto catchup_begin = Clock::now();
+            const int previous_mtp_pos = mtp_pos;
             while (mtp_pos < start && !cancel()) {
                 forward_mtp_step_vulkan(ctx, tokens[mtp_pos], mtp_pos, false, false);
                 ++mtp_pos;
             }
+            if (auto_depth) controller.observe_catchup(mtp_pos - previous_mtp_pos, elapsed_ms(catchup_begin));
             const auto end_gdn = sessions_.gdn_count();
             int tentative = 0;
+            double state_ms = 0;
             for (int i = 0; i < limit && !cancel(); ++i) {
-                const auto begin = Clock::now();
-                if (i == 1) sessions_.snapshot_gdn_state(ctx, trunk_gdn, end_gdn);
-                const auto row = forward_mtp_step_vulkan(ctx, input.back(), start + i, i != 0, true);
+                if (i == 1) {
+                    const auto snapshot = Clock::now();
+                    sessions_.snapshot_gdn_state(ctx, trunk_gdn, end_gdn);
+                    if (auto_depth) state_ms = elapsed_ms(snapshot);
+                }
+                const auto draft_begin = Clock::now();
+                int32_t proposal = -1;
+                const auto row = forward_mtp_step_vulkan(ctx, input.back(), start + i, i != 0, true,
+                    greedy_mtp ? std::span(&proposal, 1) : std::span<int32_t>{});
+                proposal = greedy_mtp ? selectable_id(proposal) : Sampler::argmax(row.data(), cfg.vocab_size);
+                if (auto_depth) controller.observe_draft(elapsed_ms(draft_begin));
                 if (i == 0) {
                     mtp_pos = start + 1;
                     ++spec_stats.mtp_reused_kv_rows;
                 } else {
                     ++tentative;
                 }
-                if (auto_depth) controller.observe_draft(elapsed_ms(begin));
-                const auto proposal = Sampler::argmax(row.data(), cfg.vocab_size);
                 if (options.spec_p_min > 0.f && vulkan_detail::draft_confidence(row, proposal) < options.spec_p_min) {
                     ++spec_stats.mtp_cutoffs;
                     break;
@@ -689,7 +727,11 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
                 input.push_back(proposal);
                 ++spec_stats.mtp_proposed_by_depth[i];
             }
-            if (tentative) sessions_.restore_gdn_state(ctx, trunk_gdn, end_gdn);
+            if (tentative) {
+                const auto restore = Clock::now();
+                sessions_.restore_gdn_state(ctx, trunk_gdn, end_gdn);
+                if (auto_depth) controller.observe_draft_state(state_ms + elapsed_ms(restore));
+            }
             spec_stats.mtp_rewound_kv_rows += tentative;
         } else if (limit > 0 && options.spec_ngram) {
             vulkan_detail::lookup_draft(tokens, limit, input);
@@ -699,15 +741,26 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         const int proposed = static_cast<int>(input.size()) - 1;
         const auto begin = Clock::now();
         if (!proposed) {
-            logits = decode(input.front(), true);
+            int32_t id;
+            if (greedy_mtp) {
+                const MoeDecodeScope scope(&ctx);
+                ++decode_steps;
+                forward_impl(ctx, std::span(input), pos++, true, {}, 0, ForwardMode::Trunk, std::span(&id, 1));
+                id = selectable_id(id);
+            } else {
+                logits = decode(input.front(), true);
+                id = choose(logits, nullptr, -1);
+            }
             if (auto_depth) controller.observe_verify(1, elapsed_ms(begin));
-            running = emit(choose(logits, nullptr, -1));
+            running = emit(id);
             continue;
         }
 
         spec_stats.spec_proposed += proposed;
         sessions_.snapshot_gdn_state(ctx, 0, trunk_gdn);
-        logits = forward_verify_vulkan(ctx, input, start);
+        std::array<int32_t, MtpDepthController::max_depth + 1> verified_ids;
+        logits = forward_verify_vulkan(ctx, input, start,
+            greedy_mtp ? std::span(verified_ids).first(proposed + 1) : std::span<int32_t>{});
         if (auto_depth) controller.observe_verify(proposed + 1, elapsed_ms(begin));
         pos += proposed + 1;
         for (int i = 0; i <= proposed; ++i) {
@@ -715,8 +768,8 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
             const auto proposal = bonus ? -1 : input[i + 1];
             const Sampler::Distribution point_mass{{1.0, proposal}};
             const auto* q = !bonus && stochastic ? (draft ? &draft_probs[i] : &point_mass) : nullptr;
-            auto row = std::span(logits).subspan(static_cast<size_t>(i) * cfg.vocab_size, cfg.vocab_size);
-            const auto id = choose(row, q, proposal);
+            const auto id = greedy_mtp ? selectable_id(verified_ids[i]) :
+                choose(std::span(logits).subspan(static_cast<size_t>(i) * cfg.vocab_size, cfg.vocab_size), q, proposal);
             const bool accepted = !bonus && id == proposal;
             const auto before = gen_count;
             running = emit(id);
@@ -736,9 +789,9 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
             if (trunk_gdn) {
                 sessions_.restore_gdn_state(ctx, 0, trunk_gdn);
                 if (kept > start)
-                    forward_impl(ctx, std::span(input).first(kept - start), start, false, {}, 0, true, false, false);
+                    forward_impl(ctx, std::span(input).first(kept - start), start, false, {}, 0, ForwardMode::Verify);
             }
-            if (auto_depth) controller.observe_rewind(pos - kept, elapsed_ms(rewind));
+            if (auto_depth) controller.observe_rewind(kept - start, elapsed_ms(rewind));
             pos = kept;
         }
         decode_steps += kept - start;

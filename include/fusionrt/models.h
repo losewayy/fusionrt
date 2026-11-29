@@ -3,6 +3,7 @@
 #include "fusionrt/model_types.h"
 #include "fusionrt/sampler.h"
 #include <atomic>
+#include <mutex>
 
 namespace fusionrt {
 
@@ -113,6 +114,11 @@ private:
     HybridModelConfig cfg_;
 
 #ifdef FUSIONRT_ENABLE_CUDA
+    void require_cuda_context(const CudaContext& ctx) const;
+    void bind_cuda_context(const CudaContext& ctx);
+    mutable std::recursive_mutex cuda_mutex_;
+    uint64_t cuda_context_id_ = 0;
+    CUcontext cuda_driver_context_ = nullptr;
     std::unique_ptr<CudaModelWeights> weights_;
     std::unique_ptr<CudaSessionManager> sessions_;
     std::unique_ptr<CudaExecutor> executor_;

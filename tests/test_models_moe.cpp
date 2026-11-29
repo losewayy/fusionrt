@@ -1,5 +1,7 @@
+#include "../src/models/cuda_moe_plan.h"
 #include "test_support.h"
 #include "test_moe_residency.h"
+#include "../src/models/cuda_ir.h"
 
 namespace fusionrt::test {
 
@@ -660,9 +662,191 @@ void test_cuda_gemma4_gguf() {
 #endif
 
 #ifdef FUSIONRT_ENABLE_CUDA
+static void test_wave_d_gqa_bias(CudaContext& ctx) {
+    constexpr int hd = 64, nq = 2, capacity = 2 * kKvPageTokens;
+    auto& arena = ctx.scratch_arena();
+    const auto mark = arena.mark();
+    std::mt19937_64 rng(604);
+    double max_relative = 0;
+    for (const bool gated : {false, true}) {
+        const int q_cols = nq * hd * (gated ? 2 : 1);
+        const int stride = q_cols + 2 * hd + 8;
+        const auto data = rand_f32({3, stride}, rng);
+        const auto input = arena.alloc_tensor({3, stride}, DType::F32);
+        auto output = arena.alloc_tensor({3, nq * hd}, DType::F32);
+        auto pos = arena.alloc_tensor({2}, DType::I32);
+        std::vector<CudaDenseGQALayer> layers(1);
+        auto& layer = layers[0];
+        layer.cfg.num_attention_heads = nq;
+        layer.cfg.num_key_value_heads = 1;
+        layer.cfg.head_dim = hd;
+        layer.q_bias = ctx.upload(rand_f32({q_cols}, rng), false);
+        layer.k_bias = ctx.upload(rand_f32({hd}, rng), false);
+        layer.v_bias = ctx.upload(rand_f32({hd}, rng), false);
+        layer.q_norm_w = ctx.upload(make_ones_f32({hd}), false);
+        layer.k_norm_w = layer.q_norm_w;
+        layer.v_norm = !gated;
+
+        MiniGraph ir;
+        ir.hidden_size = stride;
+        ir.input_value = ir.new_value(stride, "projections");
+        ir.output_value = ir.new_value(nq * hd, "attention");
+        IRNode node;
+        node.op = OpKind::GQA_ATTN_BLOCK;
+        node.inputs = {ir.input_value, ir.input_value, ir.input_value};
+        node.input_offsets = {0, q_cols, q_cols + hd};
+        node.out = ir.output_value;
+        node.output_cols = nq * hd;
+        node.layer_index = 0;
+        node.attention = {nq, 1, hd, hd / 2, capacity, 10000.f, gated, true,
+                          &layer.q_norm_w, &layer.k_norm_w};
+        ir.add_node(std::move(node));
+        CudaIRWorkspace ws(ir);
+        const CudaIRSegment segment{0, 1, ir.input_value, ir.output_value, &output};
+
+        for (const auto dtype : {DType::F32, DType::F16, DType::Q8_0, DType::K8V4}) {
+            const auto cache_mark = arena.mark();
+            std::vector<CudaKvView> eager{make_cuda_kv_view(arena, dtype, capacity, 1, hd)};
+            std::vector<CudaKvView> captured{make_cuda_kv_view(arena, dtype, capacity, 1, hd)};
+            CudaKvPool pool;
+            CudaKvPool::Table eager_pages, graph_pages;
+            pool.ensure(ctx, eager, eager_pages, 0, capacity);
+            pool.ensure(ctx, captured, graph_pages, 0, capacity);
+            const auto reset_input = [&] {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(input.ptr(), data.storage.data(), data.storage.size(),
+                                                    cudaMemcpyHostToDevice, ctx.stream()));
+            };
+            const auto run = [&](const auto& kv, int rows, int position, const int* dev, bool fused) {
+                execute_ir_graph_cuda(ir, ws, ctx, input, {}, output, rows, position, position, dev,
+                    dev ? dev + 1 : nullptr, layers, {}, kv, {}, {}, fused,
+                    nullptr, nullptr, nullptr, false, false, &segment);
+            };
+            auto compare = [&](const HostTensor& expected, int rows) {
+                const auto actual = ctx.download(output);
+                const auto n = static_cast<size_t>(rows * nq * hd);
+                const double rel = codec_rel_l2({actual.data<float>(), n}, {expected.data<float>(), n});
+                if (!(rel < 1e-5)) throw std::runtime_error("Fused GQA bias changed attention output");
+                max_relative = std::max(max_relative, rel);
+            };
+            reset_input();
+            run(eager, 3, 0, nullptr, false);
+            const auto expected = ctx.download(output);
+            reset_input();
+            run(captured, 3, 0, nullptr, true);
+            compare(expected, 3);
+
+            {
+                CudaGraphExec graph;
+                graph.capture(ctx.stream(), [&] { run(captured, 1, 3, pos.ptr<int>(), true); });
+                for (int step : {3, 4}) {
+                    reset_input();
+                    run(eager, 1, step, nullptr, false);
+                    const auto ref = ctx.download(output);
+                    reset_input();
+                    const int args[] = {step, step + 1};
+                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(pos.ptr(), args, sizeof(args), cudaMemcpyHostToDevice, ctx.stream()));
+                    graph.launch(ctx.stream());
+                    compare(ref, 1);
+                }
+            }
+            pool.release();
+            arena.reset(cache_mark);
+        }
+        arena.reset(mark);
+    }
+    std::cout << "  [PASS] Wave D GQA fused bias, gated Q and Graph replay across 4 KV formats, relative L2="
+              << max_relative << '\n';
+}
+
 void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
+    test_wave_d_gqa_bias(ctx);
     std::cout << "[5/7] Testing CUDA Graph full-decode parity & Sparse MoE CPU-offload parity...\n";
     test_cuda_moe_slot_swap(ctx);
+    {
+        constexpr int width = 256, rows = 38, experts = 3;
+        const auto sm = ctx.scratch_arena().mark();
+        const auto wm = ctx.weight_arena().mark();
+        const int crossover = ctx.mmq_crossover_m();
+        ctx.set_mmq_crossover_m(16);
+        {
+            constexpr int routes = 33, experts_with_cold = 4;
+            std::array<int32_t, routes> ids{}, order{}, remaining{};
+            std::fill_n(ids.begin(), 16, 2);
+            std::fill_n(ids.begin() + 16, 15, 3);
+            ids[31] = 1;  // Borrowed slot.
+            ids[32] = 0;  // Cold expert.
+            const std::array<int32_t, 4> slots{3, 2, 0, 1};
+            const auto plan = GroupedMoePlan::build(ids, routes, 1, experts_with_cold, 2, slots, 16,
+                width, width, ctx.scratch_arena(), order.data(), remaining.data());
+            if (!plan || plan->offsets != std::vector<int>{0, 16, 16} || !plan->small_rows[16] ||
+                plan->small_rows[31] || plan->small_rows[32] || remaining[31] != 1 || remaining[32] != 0)
+                throw std::runtime_error("Grouped MoE threshold or mapped resident plan is incorrect");
+            const CudaArena empty;
+            if (GroupedMoePlan::build(ids, routes, 1, experts_with_cold, 2, slots, 16,
+                    width, width, empty, order.data(), remaining.data()))
+                throw std::runtime_error("Grouped MoE plan must fall back when scratch does not fit");
+        }
+        std::mt19937_64 rng(591);
+        auto make_weight = [&](int width_out) {
+            HostTensor weight({experts, width_out, width}, DType::Q4_K);
+            auto* blocks = weight.data<BlockQ4_K>();
+            for (int i = 0; i < experts * width_out; ++i) {
+                blocks[i].d = fp32_to_fp16(0.002f);
+                blocks[i].dmin = fp32_to_fp16(0.014f);
+                std::fill_n(blocks[i].scales, 12, uint8_t{1});
+                for (auto& q : blocks[i].qs) q = static_cast<uint8_t>(rng());
+            }
+            return ctx.upload(weight);
+        };
+        CudaSparseMoELayer layer;
+        layer.cfg.hidden_size = layer.cfg.intermediate_size = width;
+        layer.cfg.num_experts = layer.cfg.gpu_resident_experts = experts;
+        layer.cfg.top_k = 2;
+        layer.cfg.norm_topk_prob = true;
+        layer.cfg.has_shared_expert = false;
+        layer.norm_w = ctx.upload(make_ones_f32({width}));
+        HostTensor router({experts, width}, DType::F32);
+        router.data<float>()[width] = 2.f;
+        router.data<float>()[2 * width] = -2.f;
+        layer.router_w = ctx.upload(router);
+        layer.gpu_gate_up_w = make_weight(2 * width);
+        layer.gpu_down_w = make_weight(width);
+        auto input = rand_f32({rows, width}, rng, 0.3f);
+        for (int i = 0; i < rows; ++i) input.data<float>()[i * width] = i == 7 ? -0.2f : 0.2f;
+        const auto reference = ctx.upload(input, false);
+        const auto batched = ctx.upload(input, false);
+        auto indexed = reference, grouped = batched;
+        layer.forward_prefill_cuda(ctx, indexed, rows, false);
+        MoeTraceWork observation;
+        layer.forward_prefill_cuda(ctx, grouped, rows, true, -1, -1, true, &observation);
+        if (observation.hot_routes != rows * layer.cfg.top_k || observation.grouped_routes == 0 ||
+            observation.grouped_routes == observation.hot_routes || !observation.pcie_d2h_bytes ||
+            !observation.pcie_h2d_bytes || observation.cpu_bytes != 0)
+            throw std::runtime_error("Grouped MoE trace must distinguish grouped and indexed routes and staging");
+        const auto expected = ctx.download(indexed);
+        const auto actual = ctx.download(grouped);
+        expect_close({actual.data<float>(), actual.data<float>() + rows * width},
+                     {expected.data<float>(), expected.data<float>() + rows * width}, 1e-3, 2e-2,
+                     "Grouped Q4_K MoE prefill and indexed GEMV");
+        {
+            auto captured = ctx.upload(input, false);
+            MoeTraceWork graph_observation;
+            CudaGraphExec graph;
+            graph.capture(ctx.stream(), [&] {
+                layer.forward_prefill_cuda(ctx, captured, rows, true, -1, -1, true, &graph_observation);
+            });
+            graph.launch(ctx.stream());
+            const auto replayed = ctx.download(captured);
+            if (graph_observation.grouped_routes != 0 || graph_observation.pcie_d2h_bytes != 0)
+                throw std::runtime_error("CUDA Graph capture must use indexed MoE without staging");
+            expect_close({replayed.data<float>(), replayed.data<float>() + rows * width},
+                         {expected.data<float>(), expected.data<float>() + rows * width}, 1e-6, 1e-6,
+                         "Grouped-eligible MoE capture and indexed GEMV");
+        }
+        ctx.set_mmq_crossover_m(crossover);
+        ctx.scratch_arena().reset(sm);
+        ctx.weight_arena().reset(wm);
+    }
     // 5a. Hybrid 3:1 CUDA Graph vs Eager parity
     {
         HybridModelConfig cfg;
@@ -1019,6 +1203,22 @@ void test_review_gguf_validation() {
         ~Fixture() { std::error_code error; std::filesystem::remove(path, error); }
     } fixture;
     std::string error;
+    {
+        HostTensor weight({6}, DType::F32);
+        weight.data<float>()[5] = 23.f;
+        weight.storage.push_back(0xff);
+        const std::map<std::string, GgufMetaValue> meta{{"general.alignment", uint32_t{64}}};
+        GgufFile gguf;
+        if (!GgufFile::write_v3(fixture.path, meta, {{"first", weight}, {"second", weight}}, &error) ||
+            !gguf.load(fixture.path, &error) || gguf.find_tensor("second")->offset != 64 ||
+            gguf.read_tensor("second").data<float>()[5] != 23.f)
+            throw std::runtime_error("GGUF writer must use the configured alignment and bounded payload: " + error);
+        gguf = {};
+        weight.storage.resize(20);
+        if (GgufFile::write_v3(fixture.path, meta, {{"truncated", weight}}, &error) ||
+            !gguf.load(fixture.path, &error) || !gguf.find_tensor("second"))
+            throw std::runtime_error("GGUF writer must validate payloads before replacing the file");
+    }
     for (const auto dtype : {DType::F16, DType::BF16, DType::F32, DType::I32, DType::Q6_K}) {
         const int cols = dtype == DType::Q6_K ? 256 : 4;
         const HostTensor weight({cols}, dtype);
@@ -1061,6 +1261,16 @@ void test_review_gguf_validation() {
         weights.emplace_back("blk.0.ffn_gate." + suffix, HostTensor({4,8}, DType::F32));
         weights.emplace_back("blk.0.ffn_up." + suffix, HostTensor({4,8}, DType::F32));
         weights.emplace_back("blk.0.ffn_down." + suffix, HostTensor({8,4}, DType::F32));
+    }
+    for (const auto* key : {"moe.block_count", "moe.embedding_length", "moe.attention.head_count",
+                            "moe.context_length", "moe.ssm.inner_size", "moe.expert_count"}) {
+        auto malformed = meta;
+        malformed[key] = INT64_C(0x100000001);
+        model_io::LoadedModelRaw raw;
+        if (!GgufFile::write_v3(fixture.path, malformed, weights, &error))
+            throw std::runtime_error(error);
+        if (model_io::parse_gguf_model_raw(fixture.path, 16, raw, &error) || !error.ends_with(key))
+            throw std::runtime_error(std::string("GGUF accepted out-of-range metadata: ") + key);
     }
     if (!GgufFile::write_v3(fixture.path, meta, weights, &error)) throw std::runtime_error(error);
     {

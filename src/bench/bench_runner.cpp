@@ -71,7 +71,15 @@ NvmlSample read_nvml(int dev_idx) {
             unsigned int sm_c = 0, mem_c = 0, temp = 0, pwr = 0;
             if (nvmlDeviceGetClockInfo(dev, NVML_CLOCK_SM, &sm_c) == NVML_SUCCESS) s.sm_clock_mhz = sm_c;
             if (nvmlDeviceGetClockInfo(dev, NVML_CLOCK_MEM, &mem_c) == NVML_SUCCESS) s.mem_clock_mhz = mem_c;
+            // Retain temperature sampling with older NVML drivers.
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
             if (nvmlDeviceGetTemperature(dev, NVML_TEMPERATURE_GPU, &temp) == NVML_SUCCESS) s.temp_c = temp;
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
             if (nvmlDeviceGetPowerUsage(dev, &pwr) == NVML_SUCCESS) s.power_w = pwr / 1000.0;
             s.available = true;
         }
@@ -215,24 +223,38 @@ TimingStats compute_timing_stats(std::vector<double> samples_ms, uint64_t seed) 
     return ts;
 }
 
-NumericalAudit audit_arrays_f32(const float* target, const double* ref_f64,
+NumericalAudit audit_arrays_f32(std::span<const float> target, std::span<const double> ref_f64,
                                 const std::vector<int64_t>& shape,
                                 const std::string& target_dtype,
                                 double max_abs_tol, double rel_l2_tol) {
     NumericalAudit na;
     na.reference_dtype = "fp64";
     na.target_dtype = target_dtype;
-    int64_t n = 1;
-    for (int64_t d : shape) n *= d;
+    const auto n = checked_product(shape, true);
+    if (static_cast<uint64_t>(n) != target.size() || static_cast<uint64_t>(n) != ref_f64.size())
+        throw std::invalid_argument("Numerical audit input lengths do not match the shape");
     na.num_elements = n;
+    if (n == 0) return na;
 
     double diff_sq = 0.0, ref_sq = 0.0, tgt_sq = 0.0, dot = 0.0;
+    const auto error_coords = [&](int64_t index) {
+        na.max_error_coords.resize(shape.size());
+        for (size_t d = shape.size(); d-- > 0;) {
+            na.max_error_coords[d] = index % shape[d];
+            index /= shape[d];
+        }
+    };
     int64_t max_idx = 0;
     std::vector<double> ulps(static_cast<size_t>(n), 0.0);
 
     for (int64_t i = 0; i < n; ++i) {
         double r = ref_f64[i];
         double t = static_cast<double>(target[i]);
+        if (!std::isfinite(r) || !std::isfinite(t)) {
+            na.passed = false;
+            error_coords(i);
+            return na;
+        }
         double d = std::fabs(t - r);
         if (d > na.max_abs) {
             na.max_abs = d;
@@ -260,13 +282,9 @@ NumericalAudit audit_arrays_f32(const float* target, const double* ref_f64,
     na.ulp_p99 = percentile_sorted(ulps, 0.99);
     na.ulp_max = ulps.empty() ? 0.0 : ulps.back();
 
-    na.max_error_coords.resize(shape.size());
-    int64_t rem = max_idx;
-    for (int d = static_cast<int>(shape.size()) - 1; d >= 0; --d) {
-        na.max_error_coords[static_cast<size_t>(d)] = rem % shape[static_cast<size_t>(d)];
-        rem /= shape[static_cast<size_t>(d)];
-    }
-    na.passed = (na.max_abs <= max_abs_tol) || (na.rel_l2 <= rel_l2_tol);
+    error_coords(max_idx);
+    na.passed = std::isfinite(na.max_abs) && std::isfinite(na.rel_l2) &&
+                (na.max_abs <= max_abs_tol || na.rel_l2 <= rel_l2_tol);
     return na;
 }
 
@@ -277,9 +295,8 @@ AbTimingResult measure_cuda_ab_interleaved(
     const std::function<void(cudaStream_t)>& fn_b,
     int warmup_iters, int measured_iters, bool flush_l2)
 {
-    cudaEvent_t ev0{}, ev1{};
-    FUSIONRT_CUDA_CHECK(cudaEventCreate(&ev0));
-    FUSIONRT_CUDA_CHECK(cudaEventCreate(&ev1));
+    const auto device = ctx.activate();
+    CudaTimingEvent start, end;
 
     for (int i = 0; i < warmup_iters; ++i) {
         fn_a(ctx.stream());
@@ -297,20 +314,15 @@ AbTimingResult measure_cuda_ab_interleaved(
         for (int pass = 0; pass < 2; ++pass) {
             bool run_a = (a_first ? (pass == 0) : (pass == 1));
             if (flush_l2) ctx.flush_l2();
-            FUSIONRT_CUDA_CHECK(cudaEventRecord(ev0, ctx.stream()));
+            start.record(ctx.stream());
             if (run_a) fn_a(ctx.stream());
             else fn_b(ctx.stream());
-            FUSIONRT_CUDA_CHECK(cudaEventRecord(ev1, ctx.stream()));
-            FUSIONRT_CUDA_CHECK(cudaEventSynchronize(ev1));
-            float ms = 0.0f;
-            FUSIONRT_CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
-            if (run_a) a_ms.push_back(static_cast<double>(ms));
-            else b_ms.push_back(static_cast<double>(ms));
+            end.record(ctx.stream());
+            end.synchronize();
+            (run_a ? a_ms : b_ms).push_back(end.elapsed_since(start));
         }
     }
 
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
     return {compute_timing_stats(a_ms), compute_timing_stats(b_ms)};
 }
 #endif
@@ -390,6 +402,7 @@ int run_benchmark_suite(const std::string& suite, const std::string& output_json
     // -------------------------------------------------------------------------
     if (run_all || suite == "fusions") {
         auto& cuda_ctx = *cuda;
+        const auto device = cuda_ctx.activate();
         // 1a. Fused Pre-Norm + Linear (K=4096, N=6144, M=1, F32)
         {
             int M = 1, K = 4096, N = 6144;
@@ -654,6 +667,7 @@ int run_benchmark_suite(const std::string& suite, const std::string& output_json
     // -------------------------------------------------------------------------
     if (run_all || suite == "blocks") {
         auto& cuda_ctx = *cuda;
+        const auto device = cuda_ctx.activate();
         for (const std::string& arch : {"dense", "hybrid", "moe"}) {
             cuda_ctx.weight_arena().reset();
             cuda_ctx.scratch_arena().reset();
@@ -677,27 +691,21 @@ int run_benchmark_suite(const std::string& suite, const std::string& output_json
                 for (int w = 0; w < 5; ++w) {
                     model.forward_token_cuda(cuda_ctx, 1 + w, w, use_fused, use_graph);
                 }
-                cudaEvent_t ev0{}, ev1{};
-                FUSIONRT_CUDA_CHECK(cudaEventCreate(&ev0));
-                FUSIONRT_CUDA_CHECK(cudaEventCreate(&ev1));
+                CudaTimingEvent start, end;
                 std::vector<double> wall_ms;
                 std::vector<double> gpu_ms;
                 for (int i = 0; i < 20; ++i) {
                     cuda_ctx.flush_l2();
                     cuda_ctx.synchronize();
                     auto t0 = std::chrono::high_resolution_clock::now();
-                    FUSIONRT_CUDA_CHECK(cudaEventRecord(ev0, cuda_ctx.stream()));
+                    start.record(cuda_ctx.stream());
                     model.forward_token_cuda(cuda_ctx, 1 + (i % 10), 5 + i, use_fused, use_graph);
-                    FUSIONRT_CUDA_CHECK(cudaEventRecord(ev1, cuda_ctx.stream()));
-                    FUSIONRT_CUDA_CHECK(cudaEventSynchronize(ev1));
+                    end.record(cuda_ctx.stream());
+                    end.synchronize();
                     auto t1 = std::chrono::high_resolution_clock::now();
                     wall_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
-                    float gms = 0.0f;
-                    FUSIONRT_CUDA_CHECK(cudaEventElapsedTime(&gms, ev0, ev1));
-                    gpu_ms.push_back(static_cast<double>(gms));
+                    gpu_ms.push_back(end.elapsed_since(start));
                 }
-                cudaEventDestroy(ev0);
-                cudaEventDestroy(ev1);
                 if (pure_gpu_ms_out) {
                     *pure_gpu_ms_out = compute_timing_stats(gpu_ms).median;
                 }

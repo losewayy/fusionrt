@@ -1,4 +1,7 @@
 #include "test_support.h"
+#include "../src/models/cuda_ir.h"
+
+#include <cstring>
 
 namespace fusionrt::test {
 
@@ -164,9 +167,10 @@ void test_cuda_step1_fast_paths(CudaContext& ctx) {
         expect_close(std::vector<float>(hycb.data<float>(), hycb.data<float>() + MP * N), refp, 0.15, 0.02, "CUDA cuBLAS prefill M=32 Q8_A");
     }
 
-    // GDN prefill r1 (M=12, nk=nv=4, dk=dv=64) 3-stage vs M x single-step
-    {
-        int M = 12, nk = 4, nv = 4, dk = 64, dv = 64;
+    // Cover both short prefill fallbacks and the chunked path under racecheck.
+    for (const auto& [M, nk, nv, dk, dv] : {std::array{2, 4, 4, 128, 128},
+                                            std::array{2, 4, 16, 128, 80},
+                                            std::array{17, 1, 3, 64, 80}}) {
         int conv_dim = 2 * nk * dk + nv * dv;
         int v_dim = nv * dv;
         HostTensor hqkv = rand_f32({M, conv_dim}, rng, 0.25f);
@@ -221,7 +225,41 @@ void test_cuda_step1_fast_paths(CudaContext& ctx) {
         HostTensor h2 = ctx.download(out_pf);
         std::vector<double> ref_v(h1.data<float>(), h1.data<float>() + M * v_dim);
         expect_close(std::vector<float>(h2.data<float>(), h2.data<float>() + M * v_dim),
-                     ref_v, 1e-4, 1e-4, "CUDA GDN extreme decay prefill vs step-by-step");
+                     ref_v, 1e-4, 1e-4, "CUDA GDN prefill vs scratchless decode M=" + std::to_string(M) +
+                         " nk=" + std::to_string(nk) + " nv=" + std::to_string(nv) + " dk=" + std::to_string(dk) +
+                         " dv=" + std::to_string(dv));
+        if (M == 2) continue;
+
+        HostTensor odd_qkv = HostTensor::create({M, conv_dim + 1}, DType::F32);
+        for (int row = 0; row < M; ++row) {
+            std::copy_n(hqkv.data<float>() + row * conv_dim, conv_dim,
+                        odd_qkv.data<float>() + row * (conv_dim + 1));
+        }
+        const auto d_odd_qkv = ctx.upload(odd_qkv, false);
+        const auto bit_equal = [](const HostTensor& lhs, const HostTensor& rhs) {
+            return lhs.storage.size() == rhs.storage.size() &&
+                   std::memcmp(lhs.storage.data(), rhs.storage.data(), lhs.storage.size()) == 0;
+        };
+        const auto prefill = [&](const Tensor& projection, int stride, int rows) {
+            FUSIONRT_CUDA_CHECK(cudaMemsetAsync(d_cs2.ptr(), 0, d_cs2.nbytes(), ctx.stream()));
+            FUSIONRT_CUDA_CHECK(cudaMemsetAsync(d_ss2.ptr(), 0, d_ss2.nbytes(), ctx.stream()));
+            cuda_ops::fused_gated_deltanet_prefill_f32(
+                projection.ptr<float>(), stride, d_z.ptr<float>(), v_dim, d_a.ptr<float>(), nv, d_b.ptr<float>(), nv,
+                d_cw.ptr<float>(), d_cb.ptr<float>(), d_al.ptr<float>(), d_dt.ptr<float>(), d_nwg.ptr<float>(),
+                d_cs2.ptr<float>(), d_ss2.ptr<float>(), out_pf.ptr<float>(), rows, nk, nv, dk, dv, 1e-6f, qs,
+                ctx.stream(), gdn_ws.ptr<float>(), gdn_ws.numel());
+        };
+        for (int rows : {15, 16, 17}) {
+            prefill(d_qkv, conv_dim, rows);
+            const auto expected = ctx.download(out_pf.slice_dim0(0, rows));
+            const auto expected_conv = ctx.download(d_cs2);
+            const auto expected_ssm = ctx.download(d_ss2);
+            prefill(d_odd_qkv, conv_dim + 1, rows);
+            if (!bit_equal(expected, ctx.download(out_pf.slice_dim0(0, rows))) ||
+                !bit_equal(expected_conv, ctx.download(d_cs2)) || !bit_equal(expected_ssm, ctx.download(d_ss2))) {
+                throw std::runtime_error("GDN aligned and scalar preparation must be bit-exact");
+            }
+        }
     }
 
     // Step 2: Fused Add+RMSNorm+Linear Q4_A/Q8_A + MiniGraph optimization stats & IR parity
@@ -237,6 +275,50 @@ void test_cuda_step1_fast_paths(CudaContext& ctx) {
         cuda_ops::fused_add_rmsnorm_linear_q8_a(dx1.ptr<float>(), db.ptr<float>(), dnw.ptr<float>(),
                                                 dq8a.ptr(), d_res_out.ptr<float>(), dy_add_q8a.ptr<float>(),
                                                 N, K, 1e-6f, ctx.stream());
+
+        const auto reject = [](const auto& call) {
+            try { call(); } catch (const std::invalid_argument&) { return; }
+            throw std::runtime_error("Fused projection accepted an invalid buffer or incomplete K256 block");
+        };
+        for (const auto& [launch, weight] : {std::pair{&cuda_ops::fused_add_rmsnorm_linear_q4_a, dq4a.ptr()},
+                                             std::pair{&cuda_ops::fused_add_rmsnorm_linear_q8_a, dq8a.ptr()}}) {
+            auto* x = dx1.ptr<float>();
+            auto* residual = db.ptr<float>();
+            auto* norm = dnw.ptr<float>();
+            auto* out = d_res_out.ptr<float>();
+            auto run = [&](const float* a, const float* b, const float* w, float* res, int cols) {
+                launch(a, b, w, weight, res, dy_add_q4a.ptr<float>(), N, cols, 1e-6f, ctx.stream());
+            };
+            reject([&] { run(x, residual, norm, out, 288); });
+            reject([&] { run(x + 1, residual, norm, out, K); });
+            reject([&] { run(x, residual + 1, norm, out, K); });
+            reject([&] { run(x, residual, norm + 1, out, K); });
+            reject([&] { run(x, residual, norm, out + 1, K); });
+            reject([&] { run(x, residual, norm, x, K); });
+            reject([&] { run(x, residual, norm, x + 4, K); });
+            reject([&] { run(x, residual, norm, residual, K); });
+        }
+        auto* y4 = dy_add_q4a.ptr<float>();
+        auto* y8 = dy_add_q8a.ptr<float>();
+        auto dual = [&](const void* x, float* extra, int rows, int cols) {
+            cuda_ops::project_q4_a_and_q8_a(x, dq4a.ptr(), dq8a.ptr(), y4, extra,
+                                            rows, 4096, 64, cols, ctx.stream(), {});
+        };
+        reject([&] { dual(dx1.ptr(), y8, 64, 288); });
+        reject([&] { dual(dx1.ptr(), y8, 1, 1056); });
+        reject([&] { dual(dx1.ptr<float>() + 1, y8, 1, 1280); });
+        reject([&] { dual(dx1.ptr<float>() + 1, y8, 64, 512); });
+        reject([&] { dual(dx1.ptr(), y4, 1, 1280); });
+        reject([&] { dual(dx1.ptr(), y4, 64, 512); });
+        reject([&] { dual(dx1.ptr(), y4 + 1, 1, 1280); });
+        reject([&] { dual(dx1.ptr(), y4 + 1, 64, 512); });
+
+        constexpr int wide_K = 36864;
+        auto wide = ctx.scratch_arena().alloc_tensor({3, wide_K}, DType::F32);
+        auto wide_w = ctx.scratch_arena().alloc_tensor({N, wide_K}, DType::Q4_A);
+        auto* w_input = wide.ptr<float>();
+        reject([&] { cuda_ops::fused_add_rmsnorm_linear_q4_a(w_input, w_input + wide_K, w_input + 2 * wide_K,
+            wide_w.ptr(), nullptr, y4, N, wide_K, 1e-6f, ctx.stream()); });
 
         std::vector<double> ref_sum(static_cast<size_t>(K));
         double ss = 0.0;
@@ -394,7 +476,7 @@ void test_cuda_wave1_decode(CudaContext& ctx) {
     std::cout << "Testing Q8_1 decode kernels and CUDA Graph replay...\n";
     std::mt19937_64 rng(451);
     auto& arena = ctx.scratch_arena();
-    size_t mark = arena.mark();
+    auto mark = arena.mark();
     constexpr int M = 2, N = 19, K = 1280;
     constexpr int blocks = K / 256;
     const float eps = 1e-6f;
@@ -483,7 +565,8 @@ void test_cuda_wave1_decode(CudaContext& ctx) {
                 for (auto& d : block.d) d = fp32_to_fp16(0.002f + 0.0001f * (b % 7));
             } else {
                 block.d = fp32_to_fp16(0.00002f + 0.000001f * (b % 7));
-                if constexpr (!std::is_same_v<W, BlockQ6_K>) block.dmin = fp32_to_fp16(0.0001f);
+                if constexpr (!std::is_same_v<W, BlockQ6_K> && !std::is_same_v<W, BlockQ6_A>)
+                    block.dmin = fp32_to_fp16(0.0001f);
             }
         }
         Tensor dw = ctx.upload(w, false);
@@ -582,7 +665,7 @@ void test_cuda_wave1_decode(CudaContext& ctx) {
     cfg.gdn.num_v_heads = 16;
     cfg.gdn.head_k_dim = cfg.gdn.head_v_dim = 128;
     FusionModel model(cfg);
-    size_t weights_mark = ctx.weight_arena().mark();
+    auto weights_mark = ctx.weight_arena().mark();
     model.init_synthetic(ctx, 452);
     int swiglu_fusions = 0;
     for (const auto& node : model.fused_ir_graph().nodes) {
@@ -857,7 +940,10 @@ void test_cuda_gemma_epilogues(CudaContext& ctx) {
 #endif
 
 #ifdef FUSIONRT_ENABLE_CUDA
+void test_wave_d_gated_mmq(CudaContext& ctx);
+
 void test_cuda_wave2_prefill(CudaContext& ctx) {
+    test_wave_d_gated_mmq(ctx);
     std::cout << "Testing INT8 MMQ, chunkwise GatedDeltaNet, and tiled GQA prefill...\n";
     std::mt19937_64 rng(452);
     auto& arena = ctx.scratch_arena();
@@ -868,7 +954,7 @@ void test_cuda_wave2_prefill(CudaContext& ctx) {
         auto h = ctx.download(t);
         return std::vector<float>(h.data<float>(), h.data<float>() + h.desc.numel());
     };
-    size_t mark = arena.mark();
+    auto mark = arena.mark();
     constexpr int M = 128, N = 73, K = 768;
     HostTensor x = rand_f32({M, K}, rng);
     auto dx = ctx.upload(x, false);
@@ -892,7 +978,8 @@ void test_cuda_wave2_prefill(CudaContext& ctx) {
                 for (int sub = 0; sub < 8; ++sub) block.d[sub] = fp32_to_fp16(0.002f + 0.0001f * sub);
             } else {
                 block.d = fp32_to_fp16(0.00002f + 0.000001f * (i % 7));
-                if constexpr (!std::is_same_v<W, BlockQ6_K>) block.dmin = fp32_to_fp16(0.0001f);
+                if constexpr (!std::is_same_v<W, BlockQ6_K> && !std::is_same_v<W, BlockQ6_A>)
+                    block.dmin = fp32_to_fp16(0.0001f);
             }
         }
         auto dw = ctx.upload(w, false);
@@ -922,6 +1009,7 @@ void test_cuda_wave2_prefill(CudaContext& ctx) {
     check_mmq.operator()<BlockQ6_K>(DType::Q6_K, cuda_ops::mmq_q6_k_q8_1, dequantize_row_q6_k);
     check_mmq.operator()<BlockQ4_K>(DType::Q4_K, cuda_ops::mmq_q4_k_q8_1, dequantize_row_q4_k);
     check_mmq.operator()<BlockQ5_K>(DType::Q5_K, cuda_ops::mmq_q5_k_q8_1, dequantize_row_q5_k);
+    check_mmq.operator()<BlockQ6_A>(DType::Q6_A, cuda_ops::mmq_q6_a_q8_1, dequantize_row_q6_a);
     arena.reset(mark);
 
     constexpr int nk = 2, nv = 4, dk = 128, dv = 128;
@@ -1011,10 +1099,10 @@ void test_cuda_wave2_prefill(CudaContext& ctx) {
         arena.reset(mark);
     }
     const auto old_kv_dtype = ctx.kv_dtype();
-    for (int hd : {64, 128, 256}) {
+    for (int hd : {64, 128, 256, 512}) {
         const int prefix = kKvPageTokens - 3, rows = 23, total = prefix + rows;
         const int stride = nq * hd + 64;
-        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        const float scale = hd == 512 ? 1.f : 1.0f / std::sqrt(static_cast<float>(hd));
         const auto q = upload_random({total, stride}, 0.5f);
         const auto k = upload_random({total, nkv * hd}, 0.5f);
         const auto v = upload_random({total, nkv * hd}, 0.25f);
@@ -1022,6 +1110,7 @@ void test_cuda_wave2_prefill(CudaContext& ctx) {
         const auto online_out = arena.alloc_tensor({rows, nq * hd}, DType::F32);
         std::vector<double> f16;
         for (auto dtype : {DType::F16, DType::F32, DType::Q8_0}) {
+            if (hd == 512 && dtype != DType::F16) continue;
             ctx.set_kv_dtype(dtype);
             const auto persistent_mark = ctx.weight_arena().mark();
             {
@@ -1056,7 +1145,18 @@ void test_cuda_wave2_prefill(CudaContext& ctx) {
                     nq, nkv, hd, prefix, scale, ctx.stream());
                 const auto reference = read(reference_out);
                 const auto online = read(online_out);
-                expect_close(online, {reference.begin(), reference.end()}, 2e-4, 1e-3, "Paged online attention");
+                const auto tolerance = hd == 512 ? 6e-4 : 2e-4;
+                expect_close(online, {reference.begin(), reference.end()}, tolerance, 1e-3, "Paged online attention");
+                if (hd == 512 && dtype == DType::F16) {
+                    constexpr int window = 37;
+                    cuda_ops::gqa_prefill_causal_f32(query, nullptr, nullptr, reference_out.ptr<float>(), rows,
+                        nq, nkv, hd, prefix, total, scale, ctx.stream(), stride, dtype, cache, window);
+                    cuda_ops::gqa_prefill_online_f32(query, stride, cache, online_out.ptr<float>(), rows,
+                        nq, nkv, hd, prefix, scale, ctx.stream(), window);
+                    const auto causal = read(reference_out);
+                    expect_close(read(online_out), {causal.begin(), causal.end()}, tolerance, 1e-3,
+                                 "HD512 online attention with Gemma scale and sliding window");
+                }
                 if (dtype == DType::F16) f16.assign(reference.begin(), reference.end());
                 if (dtype == DType::Q8_0) expect_close(online, f16, 1.5e-3, 1e-2, "Q8 KV attention accuracy");
             }
@@ -1108,6 +1208,23 @@ void test_cuda_qk_rope_and_gqa_64k(CudaContext& ctx) {
     HostTensor h16 = ctx.download(out_s16);
     std::vector<double> ref(h1.data<float>(), h1.data<float>() + nq * hd);
     expect_close(std::vector<float>(h16.data<float>(), h16.data<float>() + nq * hd), ref, 1e-5, 1e-5, "CUDA GQA 64K Split-K=16 vs Split-K=1");
+    {
+        auto packed = ctx.scratch_arena().alloc_tensor({nq, hd}, DType::Q8_1);
+        CudaGraphExec graph;
+        graph.capture(ctx.stream(), [&] {
+            cuda_ops::gqa_splitk_decode_f32(dq.ptr<float>(), dkc.ptr<float>(), dvc.ptr<float>(), nullptr,
+                part_out.ptr<float>(), part_ml.ptr<float>(), nq, nkv, hd, nullptr, max_seq, max_seq,
+                scale, 1, ctx.stream(), true, DType::F32, packed.ptr<BlockQ8_1>());
+        });
+        graph.launch(ctx.stream());
+        const auto actual = ctx.download(packed);
+        std::vector<float> unpacked(nq * hd);
+        for (int i = 0; i < nq * hd; ++i) {
+            const auto& b = actual.data<BlockQ8_1>()[i / 32];
+            unpacked[i] = b.d * reinterpret_cast<const int8_t*>(b.qs)[i % 32];
+        }
+        expect_close(unpacked, ref, 1e-6, 0.012, "CUDA GQA single split Q8_1 Graph output");
+    }
     const auto old_kv_dtype = ctx.kv_dtype();
     const auto mark = ctx.weight_arena().mark();
     ctx.set_kv_dtype(DType::Q8_0);
@@ -1138,7 +1255,292 @@ void test_cuda_qk_rope_and_gqa_64k(CudaContext& ctx) {
 #endif
 
 #ifdef FUSIONRT_ENABLE_CUDA
+static void test_wave_d_fused_projection(CudaContext& ctx) {
+    constexpr int N = 131, K = 256, max_rows = 16, block = 128;
+    constexpr float eps = 1e-6f;
+    auto& arena = ctx.scratch_arena();
+    const auto mark = arena.mark();
+    std::mt19937_64 rng(224);
+    const auto hx = rand_f32({max_rows, K}, rng);
+    const auto hn = rand_f32({K}, rng, 1.0f);
+    const auto x = ctx.upload(hx, false), norm = ctx.upload(hn, false);
+    std::array<int8_t, K> signs;
+    for (auto& s : signs) s = (rng() & 1) ? 1 : -1;
+    auto* dev_signs = static_cast<int8_t*>(arena.alloc(signs.size()));
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev_signs, signs.data(), signs.size(), cudaMemcpyHostToDevice, ctx.stream()));
+    const auto rotated = arena.alloc_tensor({max_rows, K}, DType::F32);
+    const auto q = arena.alloc_tensor({max_rows, K}, DType::Q8_1);
+    const auto out = arena.alloc_tensor({max_rows, N}, DType::F32);
+    HostTensor iq4({N, K}, DType::IQ4_NL);
+    for (auto& byte : iq4.storage) byte = static_cast<uint8_t>(rng());
+    for (int i = 0; i < N * K / 32; ++i) {
+        const auto d = fp32_to_fp16(0.002f);
+        std::memcpy(iq4.storage.data() + i * dtype_type_size(iq4.desc.dtype), &d, sizeof(d));
+    }
+    auto codec = ctx.upload(iq4, false);
+    codec.hadamard_block = block;
+    codec.hadamard_signs = dev_signs;
+    const auto expected_out = arena.alloc_tensor({max_rows, N}, DType::F32);
+    const auto scratch_mark = arena.mark();
+    for (const int rows : {1, max_rows}) for (const bool with_norm : {false, true}) {
+        const float* scale = with_norm ? norm.ptr<float>() : nullptr;
+        if (with_norm) {
+            cuda_ops::rmsnorm_f32(x.ptr<float>(), scale, rotated.ptr<float>(), rows, K, eps, ctx.stream());
+            cuda_ops::blockwise_hadamard_f32(rotated.ptr<float>(), dev_signs, rotated.ptr<float>(),
+                                              rows, K, block, ctx.stream());
+        } else {
+            cuda_ops::blockwise_hadamard_f32(x.ptr<float>(), dev_signs, rotated.ptr<float>(),
+                                              rows, K, block, ctx.stream());
+        }
+        cuda_ops::quantize_x_q8_1(rotated.ptr<float>(), nullptr, nullptr, nullptr, q.ptr(), rows, K, 0, ctx.stream());
+        if (rows == 1) {
+            cuda_ops::codec_gemv_q8_1(q.ptr(), codec.ptr(), codec.dtype, expected_out.ptr<float>(), rows, N, K,
+                                      ctx.stream(), nullptr);
+        } else {
+            cuda_ops::codec_mmq_q8_1(q.ptr(), codec.ptr(), codec.dtype, expected_out.ptr<float>(), rows, N, K, ctx.stream());
+        }
+        CudaGraphExec graph;
+        graph.capture(ctx.stream(), [&] {
+            if (with_norm) {
+                dispatch_rmsnorm_linear(ctx, x.ptr<float>(), norm, codec, out.ptr<float>(), rows, N, K, eps, true);
+            } else {
+                dispatch_linear(ctx, x.ptr<float>(), codec, out.ptr<float>(), rows, N, K, true);
+            }
+        });
+        graph.launch(ctx.stream());
+        const auto got = ctx.download(out), expected = ctx.download(expected_out);
+        require_codec_close(codec.dtype, "FWHT fused Q8_1 Graph vs separate FP32 transform and quantize",
+            {got.data<float>(), static_cast<size_t>(rows * N)}, {expected.data<float>(), static_cast<size_t>(rows * N)});
+        if (arena.mark() != scratch_mark) throw std::runtime_error("FWHT projection leaked scratch");
+    }
+
+    HostTensor packed({N, K}, DType::Q4_K);
+    for (auto& byte : packed.storage) byte = static_cast<uint8_t>(rng());
+    for (int i = 0; i < N; ++i) {
+        packed.data<BlockQ4_K>()[i].d = fp32_to_fp16(0.0002f);
+        packed.data<BlockQ4_K>()[i].dmin = fp32_to_fp16(0.001f);
+    }
+    const auto w = ctx.upload(packed, false);
+    const auto decoded = model_io::to_f32_host(packed);
+    const int crossover = ctx.mmq_crossover_m();
+    ctx.set_mmq_crossover_m(9);
+    cuda_ops::quantize_x_q8_1(x.ptr<float>(), nullptr, nullptr, nullptr, q.ptr(), 8, K, 0, ctx.stream());
+    const auto hq = ctx.download(q);
+    const auto gemv_mark = arena.mark();
+    double max_raw = 0, max_quantized = 0;
+    for (int rows = 2; rows <= 8; ++rows) {
+        CudaGraphExec graph;
+        graph.capture(ctx.stream(), [&] {
+            dispatch_linear(ctx, x.ptr<float>(), w, out.ptr<float>(), rows, N, K, true);
+        });
+        graph.launch(ctx.stream());
+        const auto actual = ctx.download(out);
+        std::vector<float> ref(rows * N), raw(rows * N);
+        for (int m = 0; m < rows; ++m) {
+            std::array<float, K> rounded;
+            for (int i = 0; i < K; ++i) {
+                const auto& b = hq.data<BlockQ8_1>()[(m * K + i) / 32];
+                rounded[i] = b.d * reinterpret_cast<const int8_t*>(b.qs)[i % 32];
+            }
+            for (int n = 0; n < N; ++n) {
+                const auto* weights = decoded.data<float>() + n * K;
+                ref[m * N + n] = static_cast<float>(codec_reference_dot(weights, rounded.data(), K));
+                raw[m * N + n] = static_cast<float>(codec_reference_dot(weights, hx.data<float>() + m * K, K));
+            }
+        }
+        const std::span<const float> got(actual.data<float>(), ref.size());
+        require_codec_close(w.dtype, "batched Q8_1 GEMV Graph vs FP64 dot", got, ref);
+        max_quantized = std::max(max_quantized, codec_rel_l2(got, ref));
+        max_raw = std::max(max_raw, codec_rel_l2(got, raw));
+    }
+    ctx.set_mmq_crossover_m(crossover);
+    if (!(max_raw < 0.012))
+        throw std::runtime_error("Batched GEMV FP32 relative L2=" + std::to_string(max_raw));
+    if (arena.mark() != gemv_mark) throw std::runtime_error("Batched GEMV projection leaked scratch");
+    arena.reset(mark);
+    std::cout << "  [PASS] Wave D FWHT/Q8_1 and batched GEMV Graph parity, relative L2 Q8_1=" << max_quantized
+              << " FP32=" << max_raw << '\n';
+}
+
+static void test_wave_d_mla(CudaContext& ctx) {
+    constexpr int rank = 32, heads = 5, rope = 2, width = rank + rope, rows = 2;
+    constexpr int capacity = 3 * kKvPageTokens, start = 2 * kKvPageTokens - 1;
+    constexpr float eps = 1e-6f, scale = 0.2f;
+    auto& arena = ctx.scratch_arena();
+    const auto mark = arena.mark();
+    std::mt19937_64 rng(418);
+    const auto hx = rand_f32({capacity, width}, rng);
+    auto hq = rand_f32({rows, heads, 1 + rope}, rng);
+    const auto hk = rand_f32({heads, rank, 1}, rng);
+    const auto hv = rand_f32({heads, 1, rank}, rng);
+    auto latent_cache = model_io::make_zeros_f32({capacity, width});
+    for (int t = 0; t < capacity; ++t) {
+        const auto* x = hx.data<float>() + t * width;
+        const double inv = 1.0 / std::sqrt(codec_reference_dot(x, x, rank) / rank + eps);
+        for (int d = 0; d < rank; ++d) latent_cache.data<float>()[t * width + d] = static_cast<float>(inv * x[d]);
+    }
+    for (int j = 0; j < rows * heads; ++j) {
+        hq.data<float>()[j * (1 + rope) + 1] = 0;
+        hq.data<float>()[j * (1 + rope) + 2] = 0;
+    }
+    const auto q = ctx.upload(hq, false), norm = ctx.upload(make_ones_f32({rank}), false);
+    const auto k = ctx.upload(hk, false), v = ctx.upload(hv, false);
+    const auto freq = ctx.upload(make_ones_f32({rope / 2}), false);
+    const auto kv = arena.alloc_tensor({rows, width}, DType::F32);
+    const auto pos = arena.alloc_tensor({1}, DType::I32);
+    const auto cache = make_cuda_kv_view(arena, DType::F32, capacity, 1, width, true);
+    std::array<uint8_t*, capacity / kKvPageTokens> pages;
+    for (size_t i = 0; i < pages.size(); ++i) {
+        pages[i] = static_cast<uint8_t*>(arena.alloc(cache.page_bytes()));
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(pages[i], latent_cache.storage.data() + i * cache.page_bytes(),
+                                            cache.page_bytes(), cudaMemcpyHostToDevice, ctx.stream()));
+    }
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(cache.pages, pages.data(), sizeof(pages), cudaMemcpyHostToDevice, ctx.stream()));
+    const auto absorbed = arena.alloc_tensor({rows, heads, width}, DType::F32);
+    const auto latent = arena.alloc_tensor({rows, heads, rank}, DType::F32);
+    const auto output = arena.alloc_tensor({rows, heads}, DType::F32);
+    DenseGQAConfig cfg;
+    cfg.num_attention_heads = heads;
+    cfg.mla.latent_rank = rank;
+    cfg.mla.rope_dims = rope;
+    const int splits = mla_attention_splits(ctx.cost_hardware(), cfg, rows, start + rows);
+    if (splits != 2 || mla_attention_splits(ctx.cost_hardware(), cfg, rows, start + rows + 1) != splits ||
+        mla_attention_splits(ctx.cost_hardware(), cfg, rows, start) != 1 ||
+        cuda_ops::mla_attention_splitk_workspace_bytes(rows, heads, rank, 1) != 0)
+        throw std::runtime_error("Invalid MLA context bucket or workspace");
+    auto* partial = static_cast<float*>(arena.alloc(cuda_ops::mla_attention_splitk_workspace_bytes(rows, heads, rank, splits)));
+    auto run = [&](int position, const int* dev, int parts, float* scratch) {
+        cuda_ops::mla_attention_splitk_f32(q.ptr<float>(), kv.ptr<float>(), norm.ptr<float>(), k, v, freq.ptr<float>(),
+            absorbed.ptr<float>(), latent.ptr<float>(), output.ptr<float>(), cache,
+            rows, heads, 1 + rope, position, dev, eps, scale, 1.f, parts, scratch, ctx.stream());
+    };
+    {
+        CudaGraphExec graph;
+        graph.capture(ctx.stream(), [&] { run(start, pos.ptr<int>(), splits, partial); });
+        for (const int position : {start, start + 1}) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(kv.ptr(), hx.data<float>() + position * width, kv.nbytes(),
+                                                cudaMemcpyHostToDevice, ctx.stream()));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(pos.ptr(), &position, sizeof(position),
+                                                cudaMemcpyHostToDevice, ctx.stream()));
+            run(position, nullptr, 1, nullptr);
+            const auto single = ctx.download(output);
+            graph.launch(ctx.stream());
+            const auto actual = ctx.download(output);
+            require_codec_close(DType::F32, "MLA split Graph vs single split", {actual.data<float>(), rows * heads},
+                                {single.data<float>(), rows * heads});
+            std::vector<double> expected(rows * heads);
+            for (int m = 0; m < rows; ++m) for (int head = 0; head < heads; ++head) {
+                double mass = 0, value = 0;
+                for (int t = 0; t <= position + m; ++t) {
+                    const auto* item = latent_cache.data<float>() + t * width;
+                    const double score = scale * hq.data<float>()[(m * heads + head) * (1 + rope)] *
+                        codec_reference_dot(hk.data<float>() + head * rank, item, rank);
+                    const double p = std::exp(score);
+                    mass += p;
+                    value += p * codec_reference_dot(hv.data<float>() + head * rank, item, rank);
+                }
+                expected[m * heads + head] = value / mass;
+            }
+            expect_close({actual.data<float>(), actual.data<float>() + rows * heads}, expected,
+                         1e-6, 1e-5, "Wave D MLA split Graph vs FP64");
+        }
+    }
+    arena.reset(mark);
+}
+
+static void test_gqa_dispatch_trace(CudaContext& ctx) {
+    constexpr int hd = 96, nq = 2, nkv = 1, rows = 3, start = 7, max_seq = 16, window = 3;
+    constexpr int q_dim = nq * hd, width = q_dim + 2 * hd;
+    constexpr int64_t kv_bytes = 2 * hd * sizeof(float);
+    auto& arena = ctx.scratch_arena();
+    const auto mark = arena.mark();
+    std::mt19937_64 rng(772);
+    auto input = ctx.upload(rand_f32({rows, width}, rng), false);
+    auto output = arena.alloc_tensor({rows, q_dim}, DType::F32);
+    auto query = ctx.upload(rand_f32({nq, hd}, rng), false);
+    auto key = ctx.upload(rand_f32({max_seq, hd}, rng), false);
+    auto value = ctx.upload(rand_f32({max_seq, hd}, rng), false);
+    auto decode = arena.alloc_tensor({nq, hd}, DType::F32);
+    auto prefill = arena.alloc_tensor({nq, hd}, DType::F32);
+    cuda_ops::gqa_splitk_decode_f32(query.ptr<float>(), key.ptr(), value.ptr(), decode.ptr<float>(),
+        nullptr, nullptr, nq, nkv, hd, nullptr, start + 1, max_seq, 0.25f, 1, ctx.stream(), true, DType::F32,
+        nullptr, nullptr, {}, window);
+    cuda_ops::gqa_prefill_causal_f32(query.ptr<float>(), key.ptr(), value.ptr(), prefill.ptr<float>(),
+        1, nq, nkv, hd, start, max_seq, 0.25f, ctx.stream(), q_dim, DType::F32, {}, window);
+    if (ctx.download(decode).storage != ctx.download(prefill).storage)
+        throw std::runtime_error("Scalar CUDA decode and prefill softmax must be bit-exact");
+
+    MiniGraph ir;
+    ir.hidden_size = width;
+    ir.input_value = ir.new_value(width);
+    ir.output_value = ir.new_value(q_dim);
+    ir.add_node({.op = OpKind::GQA_ATTN_BLOCK, .inputs = {ir.input_value, ir.input_value, ir.input_value},
+        .out = ir.output_value, .output_cols = q_dim, .layer_index = 0,
+        .attention = {nq, nkv, hd, 0, max_seq}, .input_offsets = {0, q_dim, q_dim + hd}, .tag = "gqa"});
+    CudaIRWorkspace ws(ir);
+    CudaOpTimer timer(1);
+    std::vector<CudaDenseGQALayer> layers(1);
+    layers[0].sliding_window = window;
+    layers[0].cfg.num_attention_heads = nq;
+    layers[0].cfg.num_key_value_heads = nkv;
+    layers[0].cfg.head_dim = hd;
+    std::vector<CudaKvView> kv{make_cuda_kv_view(arena, DType::F32, max_seq, nkv, hd)};
+    CudaKvPool pool;
+    CudaKvPool::Table pages;
+    pool.ensure(ctx, kv, pages, 0, max_seq);
+    // Initialize the prefix; the trace case deliberately supplies a different pos_host from start_pos.
+    const CudaIRSegment segment{0, 1, ir.input_value, ir.output_value, &output};
+    auto run = [&](int count, int pos, int begin, OpTrace* trace) {
+        execute_ir_graph_cuda<true>(ir, ws, ctx, input, {}, output, count, pos, begin, nullptr, nullptr,
+            layers, {}, kv, {}, {}, true, trace, trace ? &timer : nullptr, nullptr, true, false, &segment);
+    };
+    run(rows, 0, 0, nullptr);
+    run(rows, 3, 3, nullptr);
+    run(1, 6, 6, nullptr);
+    OpTrace prefill_trace;
+    run(rows, 1, start, &prefill_trace);
+    const int64_t base = 2 * rows * (q_dim + hd) * sizeof(float);
+    if (prefill_trace.ops.size() != 1 || prefill_trace.ops[0].flops != nq * rows * window * (4 * hd + 4) ||
+        prefill_trace.ops[0].bytes != base + (window + 2 + rows) * kv_bytes ||
+        prefill_trace.ops[0].working_set_bytes != base + (window + 2) * kv_bytes)
+        throw std::runtime_error("CUDA GQA prefill trace must account for the dispatched window and start position");
+
+    const auto path = std::filesystem::temp_directory_path() / "fusionrt_gqa_dispatch_trace.json";
+    struct RemoveTrace {
+        std::filesystem::path path;
+        ~RemoveTrace() {
+            std::error_code ignored;
+            std::filesystem::remove(path, ignored);
+        }
+    } cleanup{path};
+    const auto utf8 = path.u8string();
+    prefill_trace.write(std::string(utf8.begin(), utf8.end()), "fixture");
+    std::ifstream trace_file(path);
+    std::string json((std::istreambuf_iterator<char>(trace_file)), std::istreambuf_iterator<char>());
+    const auto trace = JsonValue::parse(json);
+    const auto& op = trace.as_object().at("ops").as_array().front().as_object();
+    if (op.at("kind").as_string() != "GQA_ATTN_BLOCK" || op.at("backend").as_string() != "cuda" ||
+        op.at("compute_class").as_string() != "fp32" || op.at("execution").as_string() != "cuda_gqa_prefill_causal")
+        throw std::runtime_error("CUDA GQA trace must export the dispatched compute class and execution path");
+
+    OpTrace decode_trace;
+    run(1, start + rows, start + rows, &decode_trace);
+    const int splits = select_decode_splits(ctx.cost_hardware(), start + rows + 1, nkv, kMaxDecodeSplits);
+    const int64_t partial = splits > 1 ? nq * splits * (hd + 2) * sizeof(float) : 0;
+    const int64_t decode_base = 2 * (q_dim + hd) * sizeof(float);
+    const int64_t merge = splits > 1 ? nq * (2 * splits + hd * std::min(window, splits)) * sizeof(float) : 0;
+    const int64_t queries = int64_t{splits - 1} * nq * hd * sizeof(float);
+    if (decode_trace.ops.size() != 1 ||
+        decode_trace.ops[0].bytes != decode_base + (window + 1) * kv_bytes + partial + merge + queries ||
+        decode_trace.ops[0].working_set_bytes != decode_base + window * kv_bytes + partial)
+        throw std::runtime_error("CUDA GQA trace must count split writes and merge reads with a distinct footprint");
+    arena.reset(mark);
+}
+
 void test_review_cuda_kernels(CudaContext& ctx) {
+    test_wave_d_fused_projection(ctx);
+    test_wave_d_mla(ctx);
+    test_gqa_dispatch_trace(ctx);
     auto& arena = ctx.scratch_arena();
     const auto mark = arena.mark();
     auto buffer = arena.alloc_tensor({4}, DType::F32);
@@ -1161,10 +1563,23 @@ void test_review_cuda_kernels(CudaContext& ctx) {
         cuda_ops::gqa_prefill_causal_f32(p, p, p, p, 32768, 32, 2, 512, 0, 32768, 1.0f, ctx.stream());
     });
     if (gqa.x != 65536 || gqa.y != 2) throw std::runtime_error("HD512 prefill grid must fit CUDA's Y dimension");
+    const auto online = make_cuda_kv_view(arena, DType::F16, 131072, 1, 512);
+    auto* ptr = buffer.ptr<float>();
+    cuda_ops::gqa_prefill_online_f32(nullptr, 0, {}, nullptr, 0, 0, 0, 0, 0, 1.f, ctx.stream());
+    const auto reject_online = [&](int rows, float* out) {
+        try {
+            cuda_ops::gqa_prefill_online_f32(ptr, 16 * 512, online, out, rows, 16, 1, 512, 0, 1.f, ctx.stream());
+        } catch (const std::invalid_argument&) {
+            return;
+        }
+        throw std::runtime_error("Online HD512 accepted invalid output alignment or grid Y");
+    };
+    reject_online(131072, ptr);
+    reject_online(2, ptr + 1);
     const auto ple = captured_grid([&](float* p) {
         cuda_ops::gemma_ple_gate_f32(p, p, p, 65536, 32769, 32769, 0, ctx.stream());
     });
-    if (ple.x != (uint64_t{65536} * 32769 + 255) / 256) throw std::runtime_error("Large Gemma PLE grid overflow");
+    if (ple.x != 65535) throw std::runtime_error("Large Gemma PLE launch must use a bounded grid");
 
     bool invalid_router = false;
     try {

@@ -33,7 +33,9 @@ __device__ __forceinline__ float block_reduce_sum(float v, float* smem) {
         if (tid == 0) smem[0] = total;
     }
     __syncthreads();
-    return smem[0];
+    total = smem[0];
+    __syncthreads();
+    return total;
 }
 
 __device__ __forceinline__ float silu_f(float x) {

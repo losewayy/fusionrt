@@ -134,6 +134,12 @@ struct GenerationStats {
     int mtp_reused_kv_rows = 0, mtp_rewound_kv_rows = 0;
 };
 
+struct MoeTraceWork {
+    int64_t hot_routes = 0, borrowed_routes = 0, cold_routes = 0, grouped_routes = 0;
+    int64_t gpu_bytes = 0, cpu_bytes = 0, pcie_d2h_bytes = 0, pcie_h2d_bytes = 0;
+    void add(const MoeTraceWork& other);
+};
+
 struct OpTiming {
     std::string name;
     std::string kind;
@@ -141,11 +147,18 @@ struct OpTiming {
     double total_ms = 0.0;
     int64_t bytes = 0;
     int64_t flops = 0;
+    int64_t working_set_bytes = 0;  // Peak per-call footprint when available.
+    std::string compute_class{};
+    std::string execution{};
+    std::optional<MoeTraceWork> moe{};
 };
 
 struct OpTrace {
     std::string mode;
     std::vector<OpTiming> ops;
+    DeviceIdentity device{};
+    void bind_device(DeviceIdentity identity);
+    void add(OpTiming work);
     void write(const std::string& path, const std::string& model) const;
 };
 
@@ -158,7 +171,7 @@ struct InputEmbedding {
     int start = 0;  // Offset into prompt token IDs.
     Tensor rows;
     bool bidirectional = false;
-    HostTensor host_rows;
+    HostTensor host_rows{};
 };
 
 struct ModelMemory {
@@ -260,6 +273,8 @@ struct CudaSparseMoELayer {
     }
     void forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out, int M, bool use_fused = true,
                               int moe_index = -1, int route_pos = -1) const;
+    void forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out, int M, bool use_fused,
+                              int moe_index, int route_pos, bool allow_grouped, MoeTraceWork* observation = nullptr) const;
 };
 #endif
 

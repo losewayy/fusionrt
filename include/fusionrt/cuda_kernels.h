@@ -67,10 +67,10 @@ void scale_f32(float* x, int n, float scale, cudaStream_t stream);
 void gemma_ple_gate_f32(const float* gate, const float* inputs, float* out,
                        int rows, int width, int input_stride, int input_offset, cudaStream_t stream);
 void softcap_f32(float* x, int n, float cap, cudaStream_t stream);
-void geglu_f32(const float* gate, const float* up, float* out, int n, cudaStream_t stream);
+void geglu_f32(const float* gate, const float* up, float* out, int64_t n, cudaStream_t stream);
 void geglu_interleaved_f32(const float* gate_up, float* out, int rows, int inter_dim, cudaStream_t stream);
 void geglu_interleaved_q8_1(const float* gate_up, void* q8_out, int M, int inter_dim, cudaStream_t stream);
-void swiglu_f32(const float* gate, const float* up, float* out, int n, cudaStream_t stream);
+void swiglu_f32(const float* gate, const float* up, float* out, int64_t n, cudaStream_t stream);
 void swiglu_interleaved_f32(const float* gate_up, float* out, int rows, int inter_dim, cudaStream_t stream);
 // Q8_1 buffers must be 16-byte aligned, with one block per 32 columns.
 void quantize_x_q8_1(const float* x, const float* res_b, const float* norm_w, float* res_out,
@@ -90,6 +90,9 @@ void gemv_q6_a_q8_1(const void* x, const void* w, float* y, int N, int K, cudaSt
                      GemvGeometry geometry = {});
 void gemv_q5_k_q8_1(const void* x_q8, const void* w_q5_k, float* y, int N, int K, cudaStream_t stream,
                    GemvGeometry geometry = {});
+
+bool gemv_batched_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,
+                       cudaStream_t stream, GemvGeometry geometry, bool cache_activations);
 
 bool project_q4_a_and_q8_a(const void* x, const void* q4, const void* q8, float* y4, float* y8,
                           int M, int N4, int N8, int K, cudaStream_t stream, GemvGeometry geometry);
@@ -112,6 +115,9 @@ void mmq_q6_a_q8_1(const void* x, const void* w, float* y, int M, int N, int K, 
                      const CostHardware& hw = {});
 void mmq_q5_k_q8_1(const void* x_q8, const void* w, float* y, int M, int N, int K, cudaStream_t stream,
                      const CostHardware& hw = {});
+// The first inter_dim weight rows are gate and the next inter_dim are up.
+void mmq_gated_q8_1(const void* x_q8, const void* w, DType weight_dtype, void* out_q8,
+                     int M, int inter_dim, int K, bool geglu, cudaStream_t stream);
 void add_residual_f32(const float* a, const float* b, float* out, int n, cudaStream_t stream);
 void add_bias_f32(float* out, const float* bias, int rows, int cols, int stride, cudaStream_t stream);
 void add_rmsnorm_f32(const float* a, const float* b, const float* norm_w,
@@ -143,6 +149,11 @@ void blockwise_hadamard_f32(const float* x, const int8_t* signs, float* out, int
                             int head_dim = 0, int key_heads = 0);
 void fused_rmsnorm_hadamard_f32(const float* x, const float* weight, const int8_t* signs, float* out,
                                int rows, int cols, int block, float eps, cudaStream_t stream);
+
+void blockwise_hadamard_q8_1(const float* x, const int8_t* signs, void* q8_out, int rows, int cols,
+                             int block, cudaStream_t stream, bool inverse, int head_dim, int key_heads);
+void fused_rmsnorm_hadamard_q8_1(const float* x, const float* weight, const int8_t* signs, void* q8_out,
+                                 int rows, int cols, int block, float eps, cudaStream_t stream);
 
 void codec_gemv_f32(const float* x, const void* weight, DType dtype, float* out,
                      int rows, int out_cols, int in_cols, cudaStream_t stream);
@@ -218,7 +229,8 @@ void fused_gated_deltanet_step_f32(
 
 // Allocate this many floats to enable chunkwise prefill.
 size_t gated_deltanet_prefill_scratch_floats(int M, int nk, int nv, int dk, int dv);
-void fused_gated_deltanet_prefill_f32(
+// Returns the selected chunked state tile width, or zero for a scalar fallback.
+int fused_gated_deltanet_prefill_f32(
     const float* qkv_proj, int qkv_stride,
     const float* z, int z_stride,
     const float* a, int a_stride,
@@ -272,6 +284,14 @@ void batched_qk_norm_rope_kv_append_f32(
     const float* rotary_factors = nullptr, DType kv_dtype = DType::F32, CudaKvView cache = {}, bool v_norm = false,
     const int* start_dev = nullptr);
 
+void fused_bias_qk_norm_rope_kv_append_f32(
+    float* q, float* k, const float* v, const float* q_norm_w, const float* k_norm_w,
+    const float* q_bias, const float* k_bias, const float* v_bias, bool write_k,
+    void* k_cache, void* v_cache, int M, int num_q_heads, int num_kv_heads, int head_dim, int rot_dim,
+    int start_pos, const int* start_dev, float theta, float eps, bool neox, cudaStream_t stream,
+    int q_row_stride, int k_row_stride, int v_row_stride, const float* rotary_factors, DType kv_dtype,
+    CudaKvView cache, bool v_norm);
+
 // Fusion 4: Fused W4/Q8 Dequantize-GEMV/GEMM (supports arbitrary M >= 1)
 void fused_gemv_q8_0(const float* x, const void* w_q8, float* y,
                      int M, int N, int K, cudaStream_t stream);
@@ -309,7 +329,12 @@ void cublas_linear_f16_f32(cublasHandle_t handle, const uint16_t* x_f16, const u
 
 // GQA Flash / Split-K Decode.
 // A Q8_1 output uses at least two splits and a head_dim divisible by 32.
-void gqa_splitk_decode_f32(
+struct GqaDecodeLaunch {
+    int splits, populated_splits, keys_per_tile;
+    bool grouped;
+};
+
+GqaDecodeLaunch gqa_splitk_decode_f32(
     const float* q,
     const void* k_cache,
     const void* v_cache,
@@ -346,6 +371,15 @@ void mla_attention_f32(const float* q, const float* kv, const float* kv_norm,
                        int rows, int heads, int head_dim, int start_pos, const int* pos_dev,
                        float eps, float scale, float rotary_amplitude, cudaStream_t stream);
 
+// Workspace is caller-owned and may be null for one split.
+size_t mla_attention_splitk_workspace_bytes(int rows, int heads, int rank, int splits);
+void mla_attention_splitk_f32(const float* q, const float* kv, const float* kv_norm,
+                             const Tensor& k_b, const Tensor& v_b, const float* frequencies,
+                             float* q_absorbed, float* latent_out, float* out, CudaKvView cache,
+                             int rows, int heads, int head_dim, int start_pos, const int* pos_dev,
+                             float eps, float scale, float rotary_amplitude,
+                             int splits, float* split_workspace, cudaStream_t stream);
+
 void moe_topk_router_f32(const float* logits, int* topk_idx, float* topk_weight,
                         int num_experts, int top_k, bool norm_topk, cudaStream_t stream,
                         const float* selection_bias = nullptr, bool sigmoid = false, float scale = 1.0f,
@@ -357,13 +391,9 @@ void moe_indexed_swiglu_gemv(
     const float* topk_weight, float* out, float* scratch_inter,
     int hidden, int inter, int top_k, int resident, cudaStream_t stream, int first_expert = 0, bool geglu = false,
     const float* gate_scale = nullptr, const float* up_scale = nullptr, const int32_t* expert_to_slot = nullptr);
-
-inline void moe_indexed_swiglu_gemv_f32(
-    const float* x, const int* topk_idx, const float* gate_up_w, const float* down_w,
-    const float* topk_weight, float* out, float* scratch_inter,
-    int hidden, int inter, int top_k, cudaStream_t stream) {
-    moe_indexed_swiglu_gemv(x, topk_idx, gate_up_w, DType::F32, nullptr, DType::F32, down_w, DType::F32,
-                            topk_weight, out, scratch_inter, hidden, inter, top_k, 256, stream);
-}
+void moe_gather_rows(const float* x, const int32_t* routes, float* gathered,
+                     int rows, int width, int top_k, cudaStream_t stream);
+void moe_scatter_add(const float* projected, const int32_t* routes, const float* weights, float* out,
+                     int rows, int width, int top_k, cudaStream_t stream);
 
 }  // namespace fusionrt::cuda_ops

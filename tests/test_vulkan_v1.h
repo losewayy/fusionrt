@@ -223,6 +223,35 @@ void test_vk_attention_precision(VkContext& vk) {
         arena.reset(mark);
     }
     arena.reset(initial);
+    if (vk.subgroup_size() == 32 && vk.info().has_subgroup_arithmetic) {
+        constexpr int prefix = 11, query_rows = 23, heads = 8, kv_heads = 2;
+        for (const int dim : {256, 512}) {
+            const auto query = vk.upload(rand_f32({query_rows, heads, dim}, rng, 0.3f), false);
+            const auto cache = [&] {
+                return vk.upload(model_io::quantize_host_matrix(
+                    rand_f32({prefix + query_rows, kv_heads, dim}, rng, 0.3f), DType::F16), false);
+            };
+            const auto key = cache(), value = cache();
+            const auto out = arena.alloc_tensor({query_rows, heads, dim}, DType::F32);
+            for (const int window : {0, 17}) {
+                const vk_ops::PushFaPrefill p{query_rows, heads, kv_heads, dim, prefix, prefix + query_rows,
+                                             static_cast<int>(DType::F16), window, 1, 1.f};
+                VkBatchDispatch op{"sequence/flash_attention_prefill.spv", heads, query_rows, 1,
+                                   {query, key, value, out}, &p, sizeof(p)};
+                vk.dispatch_single(op);
+                const auto expected = vk.download(out);
+                op.shader_name = "sequence/flash_attention_prefill_f16.spv";
+                op.gy = (query_rows + 3) / 4;
+                op.specialization = dim;
+                vk.dispatch_single(op);
+                const auto actual = vk.download(out);
+                const auto elements = static_cast<size_t>(out.numel());
+                require_vk_close(DType::F16, "Vulkan subgroup attention", {actual.data<float>(), elements},
+                                 {expected.data<float>(), elements}, 2e-5);
+            }
+            arena.reset(initial);
+        }
+    }
     std::cout << "  [PASS] Vulkan KV append and FA prefill/decode vs CPU for F32, F16 and Q8_0\n";
 }
 

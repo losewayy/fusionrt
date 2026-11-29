@@ -1,4 +1,5 @@
 #include "fusionrt/gguf.h"
+#include "fusionrt/arena_mark.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -91,59 +92,20 @@ enum class GgufValType : uint32_t {
     FLOAT64 = 12,
 };
 
-enum class GgmlType : uint32_t {
-    F32 = 0,
-    F16 = 1,
-    Q4_0 = 2,
-    Q4_1 = 3,
-    Q8_0 = 8,
-    Q2_K = 10,
-    Q4_K = 12,
-    Q5_K = 13,
-    Q6_K = 14,
-    I32 = 26,
-    BF16 = 30,
-#define FUSIONRT_CODEC_CASE(name, id, block, bytes) name = id,
-    FUSIONRT_WEIGHT_CODEC_FORMATS(FUSIONRT_CODEC_CASE)
-#undef FUSIONRT_CODEC_CASE
-};
-
 DType ggml_to_dtype(uint32_t t) {
     switch (t) {
-        case 0: return DType::F32;
-        case 1: return DType::F16;
-        case 2: return DType::Q4_0;
-        case 3: return DType::Q4_1;
-        case 8: return DType::Q8_0;
-        case 10: return DType::Q2_K;
-        case 12: return DType::Q4_K;
-        case 13: return DType::Q5_K;
-        case 14: return DType::Q6_K;
-        case 26: return DType::I32;
-        case 30: return DType::BF16;
-#define FUSIONRT_CODEC_CASE(name, id, block, bytes) case id: return DType::name;
-        FUSIONRT_WEIGHT_CODEC_FORMATS(FUSIONRT_CODEC_CASE)
-#undef FUSIONRT_CODEC_CASE
+#define FUSIONRT_GGML_CASE(name, id, block, bytes) case id: return DType::name;
+        FUSIONRT_GGML_FORMATS(FUSIONRT_GGML_CASE)
+#undef FUSIONRT_GGML_CASE
         default: throw std::runtime_error("Unsupported GGML tensor type: " + std::to_string(t));
     }
 }
 
 uint32_t dtype_to_ggml(DType dt) {
     switch (dt) {
-        case DType::F32: return 0;
-        case DType::F16: return 1;
-        case DType::Q4_0: return 2;
-        case DType::Q4_1: return 3;
-        case DType::Q8_0: return 8;
-        case DType::Q2_K: return 10;
-        case DType::Q4_K: return 12;
-        case DType::Q5_K: return 13;
-        case DType::Q6_K: return 14;
-        case DType::I32: return 26;
-        case DType::BF16: return 30;
-#define FUSIONRT_CODEC_CASE(name, id, block, bytes) case DType::name: return id;
-        FUSIONRT_WEIGHT_CODEC_FORMATS(FUSIONRT_CODEC_CASE)
-#undef FUSIONRT_CODEC_CASE
+#define FUSIONRT_GGML_CASE(name, id, block, bytes) case DType::name: return id;
+        FUSIONRT_GGML_FORMATS(FUSIONRT_GGML_CASE)
+#undef FUSIONRT_GGML_CASE
         default: throw std::runtime_error("Unsupported DType for GGUF export");
     }
 }
@@ -426,7 +388,7 @@ HostTensor GgufFile::view_tensor(const std::string& name) const {
     if (!info) throw std::runtime_error("GGUF tensor not found: " + name);
     auto desc = Tensor::from_shape(info->shape, info->dtype, Backend::CPU);
     desc.name = name;
-    return HostTensor::mapped(std::move(desc), {mapping_, mapping_.get() + data_offset_ + info->offset});
+    return HostTensor::mapped(std::move(desc), {mapping_, mapping_.get() + data_offset_ + info->offset}, info->nbytes);
 }
 
 std::string GgufFile::get_string(const std::string& key, const std::string& def) const {
@@ -500,12 +462,41 @@ bool GgufFile::write_v3(const std::string& path,
                         const std::vector<std::pair<std::string, HostTensor>>& tensors,
                         std::string* err) {
     try {
+        uint64_t align = 32;
+        if (auto it = meta.find("general.alignment"); it != meta.end()) {
+            align = std::visit([](const auto& value) -> uint64_t {
+                using T = std::decay_t<decltype(value)>;
+                if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+                    if (value > 0 && static_cast<uint64_t>(value) <= UINT32_MAX &&
+                        std::has_single_bit(static_cast<uint64_t>(value)))
+                        return static_cast<uint64_t>(value);
+                }
+                throw std::invalid_argument("Invalid GGUF alignment");
+            }, it->second);
+        }
+        struct Payload {
+            std::span<const uint8_t> bytes;
+            uint32_t type;
+            uint64_t offset, padding;
+        };
+        std::vector<Payload> payloads;
+        payloads.reserve(tensors.size());
+        uint64_t offset = 0;
+        for (const auto& [name, tensor] : tensors) {
+            const auto bytes = tensor.payload();
+            if (bytes.empty() || bytes.size() > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max()))
+                throw std::invalid_argument("Invalid GGUF tensor payload: " + name);
+            const auto padded = detail::checked_align_up(static_cast<uint64_t>(bytes.size()), align);
+            if (padded > std::numeric_limits<uint64_t>::max() - offset)
+                throw std::overflow_error("GGUF payload offsets overflow");
+            payloads.push_back({bytes, dtype_to_ggml(tensor.desc.dtype), offset, padded - bytes.size()});
+            offset += padded;
+        }
         std::ofstream ofs(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
         if (!ofs) {
             if (err) *err = "Cannot create GGUF file: " + path;
             return false;
         }
-        constexpr uint64_t align = 32;
         ofs.write("GGUF", 4);
         write_le<uint32_t>(ofs, 3);
         write_le<uint64_t>(ofs, tensors.size());
@@ -516,37 +507,37 @@ bool GgufFile::write_v3(const std::string& path,
             write_gguf_val(ofs, v);
         }
 
-        uint64_t offset = 0;
-        std::vector<uint64_t> offsets;
-        offsets.reserve(tensors.size());
-        for (const auto& [name, ht] : tensors) {
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            const auto& [name, ht] = tensors[i];
             write_str(ofs, name);
             write_le<uint32_t>(ofs, static_cast<uint32_t>(ht.desc.ndim));
             for (int d = ht.desc.ndim - 1; d >= 0; --d) {
                 write_le<uint64_t>(ofs, static_cast<uint64_t>(ht.desc.shape[d]));
             }
-            write_le<uint32_t>(ofs, dtype_to_ggml(ht.desc.dtype));
-            write_le<uint64_t>(ofs, offset);
-            offsets.push_back(offset);
-            uint64_t sz = ht.desc.nbytes();
-            offset += ((sz + align - 1) / align) * align;
+            write_le<uint32_t>(ofs, payloads[i].type);
+            write_le<uint64_t>(ofs, payloads[i].offset);
         }
 
-        uint64_t cur = static_cast<uint64_t>(ofs.tellp());
-        uint64_t pad_hdr = (((cur + align - 1) / align) * align) - cur;
-        for (uint64_t i = 0; i < pad_hdr; ++i) ofs.put('\0');
-
-        for (size_t i = 0; i < tensors.size(); ++i) {
-            const auto& ht = tensors[i].second;
-            const auto bytes = ht.bytes();
-            if (!bytes.empty()) {
-                ofs.write(reinterpret_cast<const char*>(bytes.data()),
-                          static_cast<std::streamsize>(bytes.size()));
+        const auto position = ofs.tellp();
+        if (position == std::streampos(-1)) throw std::runtime_error("Cannot write GGUF file: " + path);
+        const auto pad = [&](uint64_t size) {
+            const std::array<char, 256> zeros{};
+            while (size) {
+                const auto chunk = std::min<uint64_t>(size, zeros.size());
+                ofs.write(zeros.data(), static_cast<std::streamsize>(chunk));
+                size -= chunk;
             }
-            uint64_t sz = bytes.size();
-            uint64_t pad = (((sz + align - 1) / align) * align) - sz;
-            for (uint64_t p = 0; p < pad; ++p) ofs.put('\0');
+        };
+        const auto header_bytes = static_cast<uint64_t>(position);
+        pad(detail::checked_align_up(header_bytes, align) - header_bytes);
+        for (const auto& payload : payloads) {
+            ofs.write(reinterpret_cast<const char*>(payload.bytes.data()),
+                      static_cast<std::streamsize>(payload.bytes.size()));
+            pad(payload.padding);
         }
+        ofs.flush();
+        ofs.close();
+        if (!ofs) throw std::runtime_error("Cannot write GGUF file: " + path);
         return true;
     } catch (const std::exception& e) {
         if (err) *err = e.what();

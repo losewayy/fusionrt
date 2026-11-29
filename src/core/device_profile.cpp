@@ -1,5 +1,6 @@
 #include "fusionrt/device_profile.h"
 #include "fusionrt/json.h"
+#include "fusionrt/cost_model.h"
 
 #include <climits>
 #include <cmath>
@@ -11,7 +12,50 @@
 
 namespace fusionrt {
 
-DeviceProfile DeviceProfile::load(std::string path) {
+bool DeviceIdentity::matches(const DeviceIdentity& actual) const {
+    if (backend && backend != actual.backend) return false;
+    if (index >= 0 && index != actual.index) return false;
+    return uuid.empty() || std::ranges::equal(uuid, actual.uuid, [](unsigned char a, unsigned char b) {
+        const auto lower = [](unsigned char c) { return c >= 'A' && c <= 'F' ? c + ('a' - 'A') : c; };
+        return lower(a) == lower(b);
+    });
+}
+
+std::string format_device_uuid(const void* bytes) {
+    const auto* uuid = static_cast<const uint8_t*>(bytes);
+    constexpr char hex[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(36);
+    for (size_t i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) result += '-';
+        result += hex[uuid[i] >> 4];
+        result += hex[uuid[i] & 15];
+    }
+    return result;
+}
+
+static DeviceIdentity read_identity(const JsonObject& fields, const char* uuid_key) {
+    DeviceIdentity result;
+    if (const auto it = fields.find("backend"); it != fields.end()) {
+        const auto& value = it->second;
+        if (!value.is_string()) throw std::runtime_error("Invalid calibration backend");
+        for (const auto backend : {Backend::CPU, Backend::CUDA, Backend::Vulkan})
+            if (value.as_string() == backend_name(backend)) result.backend = backend;
+        if (!result.backend) throw std::runtime_error("Unknown calibration backend: " + value.as_string());
+    }
+    if (const auto it = fields.find("device_index"); it != fields.end()) {
+        if (!it->second.is_int() || it->second.as_int() < 0 || it->second.as_int() > INT_MAX)
+            throw std::runtime_error("Invalid calibration device index");
+        result.index = static_cast<int>(it->second.as_int());
+    }
+    if (const auto it = fields.find(uuid_key); it != fields.end()) {
+        if (!it->second.is_string()) throw std::runtime_error("Invalid calibration UUID");
+        result.uuid = it->second.as_string();
+    }
+    return result;
+}
+
+DeviceProfile DeviceProfile::load(std::string path, DeviceIdentity device) {
     if (path.empty()) {
         if (const char* env = std::getenv("FUSIONRT_DEVICE_PROFILE")) path = env;
     }
@@ -24,6 +68,48 @@ DeviceProfile DeviceProfile::load(std::string path) {
     const auto root = JsonValue::parse(text.str());
     if (!root.is_object()) throw std::runtime_error("Expected a device_profile.v1 object");
     const auto& fields = root.as_object();
+    if (const auto it = fields.find("roofline_by_device"); it != fields.end()) {
+        if (!it->second.is_array()) throw std::runtime_error("Expected per-device roofline measurements");
+        const JsonObject* selected = nullptr;
+        for (const auto& row : it->second.as_array()) {
+            if (!row.is_object()) continue;
+            const auto identity = read_identity(row.as_object(), "uuid");
+            if (!identity.backend || identity.index < 0 || !device.matches(identity)) continue;
+            if (selected) throw std::runtime_error("Multiple matching roofline device summaries");
+            selected = &row.as_object();
+            out.device = identity;
+        }
+        if (!selected) throw std::runtime_error("No matching roofline device summary");
+        const auto number = [&](const char* key) {
+            const auto value = selected->find(key);
+            if (value == selected->end() || !value->second.is_number()) return 0.0;
+            const auto n = value->second.as_double();
+            if (!(std::isfinite(n) && n >= 0)) throw std::runtime_error("Invalid roofline measurement");
+            return n;
+        };
+        const auto capacity = [&](const char* key) -> uint64_t {
+            const auto value = selected->find(key);
+            if (value == selected->end()) return 0;
+            if (!value->second.is_int() || value->second.as_int() < 0)
+                throw std::runtime_error("Invalid roofline cache capacity");
+            return static_cast<uint64_t>(value->second.as_int());
+        };
+        out.measured_hbm_bw_gbps = number("hbm_bw_gbs");
+        out.measured_l2_bw_gbps = number("l2_bw_gbs");
+        out.measured_fp16_tc_tflops = number("fp16_tflops");
+        out.measured_int8_tc_tflops = number("int8_tops");
+        out.measured_vram_copy_bw_gbps = number("vram_copy_bw_gbs");
+        out.measured_dp4a_gemv_gbps = number("dp4a_gemv_gbs");
+        out.launch_floor_us = number("launch_floor_us");
+        out.empirical_l2_bytes = capacity("empirical_l2_bytes");
+        out.reported_l2_bytes = capacity("reported_l2_bytes");
+        if (!out.empirical_l2_bytes && !out.reported_l2_bytes) {
+            const auto heuristic = selected->find("l2_size_heuristic");
+            if (heuristic == selected->end() || !(heuristic->second.is_bool() && std::get<bool>(heuristic->second.val)))
+                out.reported_l2_bytes = capacity("l2_size_bytes");
+        }
+        return out;
+    }
     auto schema = fields.find("schema_version");
     if (schema == fields.end() || !schema->second.is_string() ||
         schema->second.as_string() != "device_profile.v1") {
@@ -64,6 +150,7 @@ DeviceProfile DeviceProfile::load(std::string path) {
     out.sm_count = static_cast<int>(integer("sm_count", 0, 0, INT_MAX));
     out.vram_total_mb = measurement("vram_total_mb");
     out.measured_hbm_bw_gbps = measurement("measured_hbm_bw_gbps");
+    out.measured_vram_copy_bw_gbps = measurement("measured_vram_copy_bw_gbps");
     out.measured_l2_bw_gbps = measurement("measured_l2_bw_gbps");
     out.measured_fp16_tc_tflops = measurement("measured_fp16_tc_tflops");
     out.measured_int8_tc_tflops = measurement("measured_int8_tc_tflops");
@@ -84,6 +171,55 @@ DeviceProfile DeviceProfile::load(std::string path) {
     out.preferred_vk_gemv_rows = static_cast<int>(integer("preferred_vk_gemv_rows", 0, 0, INT_MAX));
     out.vk_supports_int_dot = boolean("vk_supports_int_dot");
     out.calibrated = boolean("calibrated");
+    out.device = read_identity(fields, "device_uuid");
+    const auto version = fields.find("mmq_implementation");
+    const auto measurements = fields.find("mmq_measurements");
+    if (out.device.backend == Backend::CUDA && !out.device.uuid.empty() &&
+        version != fields.end() && version->second.is_string() &&
+        version->second.as_string() == kMmqCalibrationImplementation &&
+        measurements != fields.end() && measurements->second.is_array()) {
+
+        for (const auto& row : measurements->second.as_array()) {
+            if (!row.is_object()) continue;
+            const auto field = [&](const char* key) -> const JsonValue& {
+                static const JsonValue missing;
+                const auto& object = row.as_object();
+                const auto it = object.find(key);
+                return it != object.end() ? it->second : missing;
+            };
+            const auto dimension = [&](const char* key, int min = 1) {
+                const auto& value = field(key);
+                return value.is_int() && value.as_int() >= min && value.as_int() <= INT_MAX
+                    ? static_cast<int>(value.as_int()) : -1;
+            };
+            const auto& dtype = field("dtype");
+            const auto& resident = field("l2_resident");
+            const double us = field("median_us").as_double();
+            const int m = dimension("m"), n = dimension("n"), k = dimension("k");
+            std::optional<unsigned> id;
+            bool valid = true;
+            for (const auto* key : {"stable_candidate_id", "candidate_id", "candidate_key"}) {
+                const auto& value = field(key);
+                if (value.is_null()) continue;
+                const auto resolved = value.is_string() ? cost_detail::mmq_candidate_id(value.as_string()) :
+                    value.is_int() && std::string_view(key) == "candidate_id" && value.as_int() >= 0 &&
+                    static_cast<uint64_t>(value.as_int()) < std::size(cost_detail::mmq_tiles)
+                        ? std::optional<unsigned>(static_cast<unsigned>(value.as_int())) : std::nullopt;
+                if (!resolved || (id && id != resolved)) { valid = false; break; }
+                id = resolved;
+            }
+            const int shared = dimension("shared_bytes");
+            if (!valid || !id || !dtype.is_string() || !resident.is_bool() || m < 0 || n < 0 || k < 0 ||
+                shared < 0 || !std::isfinite(us) || us <= 0) continue;
+            for (const auto format : cost_detail::tuned_mmq_formats) {
+                if (dtype.as_string() == dtype_name(format)) {
+                    out.mmq_measurements.push_back({format, m, n, k, *id,
+                                                   shared, std::get<bool>(resident.val), us});
+                    break;
+                }
+            }
+        }
+    }
     return out;
 }
 

@@ -803,6 +803,18 @@ void CudaModelWeights::set_moe_gpu_experts(int count) {
     moe_gpu_experts_override_ = count;
 }
 
+CudaArena& CudaModelWeights::select_load_arena(CudaContext& ctx, bool private_weights, bool& resize) {
+    auto& arena = ctx.weight_arena();
+    const auto owner = ctx.weight_arena_owner_.lock();
+    if (private_weights || (owner && owner != weight_arena_owner_) ||
+        (arena.capacity() && ctx.owned_weight_end_ && *ctx.owned_weight_end_ != arena.used())) {
+        resize = true;
+        return gguf_weights_;
+    }
+    resize = arena.capacity() == 0 || ctx.owned_weight_end_.has_value();
+    return arena;
+}
+
 bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std::string* err,
                             int max_seq_override, bool own_weights, CudaLoadSettings settings,
                             const CudaLoadHooks& hooks) {
@@ -813,9 +825,10 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
         return false;
     }
     if (!load_mtp_) raw.layers.resize(raw.cfg.num_layers);
-    auto& weights = own_weights ? gguf_weights_ : ctx.weight_arena();
-    if (!own_weights) settings.releasable_session_bytes += gguf_weights_.capacity();
-    const bool resize = own_weights || weights.capacity() == 0 || owned_gguf_arena_ == &ctx;
+    bool resize = false;
+    auto& weights = select_load_arena(ctx, own_weights, resize);
+    const bool private_weights = &weights == &gguf_weights_;
+    if (!private_weights) settings.releasable_session_bytes += gguf_weights_.capacity();
     raw.cfg.moe.route_profile = cfg_.moe.route_profile;
     raw.cfg.moe.dynamic_cache = cfg_.moe.dynamic_cache;
     DType kv_dtype;
@@ -827,12 +840,15 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     ctx.synchronize();
     hooks.release_sessions();
     mtp_ = {};
-    if (!own_weights) gguf_weights_.release();
+    if (!private_weights) gguf_weights_.release();
     hooks.set_placement(kv_dtype, kv_budget);
     if (resize) {
         if (weights.capacity() != bytes) weights.init(bytes);
         else weights.reset();
-        if (!own_weights) owned_gguf_arena_ = &ctx;
+        if (!private_weights) {
+            ctx.weight_arena_owner_ = weight_arena_owner_;
+            ctx.owned_weight_end_ = weights.used();
+        }
     }
     if (!upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     hooks,
@@ -857,6 +873,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     rebuild_ir();
     const bool borrow = resize && moe_gpu_experts_override_ < 0 && kv_budget && !mapped_moe_slots(cfg_.moe);
     hooks.start_sessions(kv_dtype, borrow ? moe_layers_.size() : 0);
+    if (!private_weights && resize) ctx.owned_weight_end_ = weights.used();
     return true;
 }
 
@@ -868,8 +885,10 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
         return false;
     }
     if (!parse_safetensors_model_raw(path, max_seq_override, raw, err)) return false;
-    auto& weights = ctx.weight_arena();
-    const bool resize = weights.capacity() == 0 || owned_gguf_arena_ == &ctx;
+    bool resize = false;
+    auto& weights = select_load_arena(ctx, false, resize);
+    const bool private_weights = &weights == &gguf_weights_;
+    if (!private_weights) settings.releasable_session_bytes += gguf_weights_.capacity();
     raw.cfg.moe.route_profile = cfg_.moe.route_profile;
     raw.cfg.moe.dynamic_cache = cfg_.moe.dynamic_cache;
     DType kv_dtype;
@@ -881,11 +900,15 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     ctx.synchronize();
     hooks.release_sessions();
     mtp_ = {};
+    if (!private_weights) gguf_weights_.release();
     hooks.set_placement(kv_dtype, kv_budget);
     if (resize) {
         if (weights.capacity() != bytes) weights.init(bytes);
         else weights.reset();
-        owned_gguf_arena_ = &ctx;
+        if (!private_weights) {
+            ctx.weight_arena_owner_ = weight_arena_owner_;
+            ctx.owned_weight_end_ = weights.used();
+        }
     }
     if (!upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     hooks,
@@ -896,12 +919,13 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     rebuild_ir();
     const bool borrow = resize && moe_gpu_experts_override_ < 0 && kv_budget && !mapped_moe_slots(cfg_.moe);
     hooks.start_sessions(kv_dtype, borrow ? moe_layers_.size() : 0);
+    if (!private_weights && resize) ctx.owned_weight_end_ = weights.used();
     return true;
 }
 
 void CudaModelWeights::set_device_profile(CudaContext& ctx, const DeviceProfile& profile) {
     ctx.set_device_profile(profile);
-    recommend_cuda_graph_ = profile.recommend_cuda_graph;
+    recommend_cuda_graph_ = ctx.device_profile().recommend_cuda_graph;
 }
 
 void CudaModelWeights::inspect_cuda(CudaContext& ctx, ModelMemory& result) const {

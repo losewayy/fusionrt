@@ -332,12 +332,7 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
     }
 
     auto& arena = ctx.weight_arena();
-    struct RestoreOnFailure {
-        VkArena& arena;
-        VkDeviceSize mark;
-        bool committed = false;
-        ~RestoreOnFailure() { if (!committed) arena.reset(mark); }
-    } restore{arena, arena.mark()};
+    auto restore = arena.scoped_rewind();
     std::unordered_map<const void*, Tensor> sign_buffers;
     hadamard_signs_.clear();
     hadamard_width_ = 0;
@@ -534,7 +529,7 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
     cfg_.gpu_experts = resident;
     if (!moe_layers_.empty())
         cfg_.moe.gpu_resident_experts = *std::max_element(resident.begin(), resident.end());
-    restore.committed = true;
+    restore.commit();
 }
 
 void VulkanModelWeights::init_synthetic_vulkan(VkContext& ctx, uint64_t seed, const VulkanLoadHooks& hooks) {

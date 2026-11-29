@@ -19,7 +19,6 @@ struct VulkanGdnState {
 class VulkanSessionManager {
 public:
     VulkanSessionManager() = default;
-    ~VulkanSessionManager();
     VulkanSessionManager(const VulkanSessionManager&) = delete;
     VulkanSessionManager& operator=(const VulkanSessionManager&) = delete;
     void allocate_dense(VkContext&, const DenseGQAConfig&, DType dtype = DType::F32, int source = -1);
@@ -43,10 +42,6 @@ private:
     RuntimeElasticityController elasticity_;
     DType initial_dtype_ = DType::F32;
     bool full_reset_pending_ = false;
-    bool budget_probe_initialized_ = false;
-    VkInstance budget_instance_ = VK_NULL_HANDLE;
-    VkPhysicalDevice budget_device_ = VK_NULL_HANDLE;
-    uint32_t budget_heap_ = 0;
 };
 
 }  // namespace fusionrt

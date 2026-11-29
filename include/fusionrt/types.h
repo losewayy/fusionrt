@@ -25,6 +25,20 @@ namespace fusionrt {
     X(PQ2_0,  142, 128,  34) \
     X(PTQ1_0, 143, 128,  28)
 
+#define FUSIONRT_GGML_FORMATS(X) \
+    X(F32,   0,   1, 4) \
+    X(F16,   1,   1, 2) \
+    X(Q4_0,  2,  32, sizeof(BlockQ4_0)) \
+    X(Q4_1,  3,  32, sizeof(BlockQ4_1)) \
+    X(Q8_0,  8,  32, sizeof(BlockQ8_0)) \
+    X(Q2_K, 10, 256, sizeof(BlockQ2_K)) \
+    X(Q4_K, 12, 256, sizeof(BlockQ4_K)) \
+    X(Q5_K, 13, 256, sizeof(BlockQ5_K)) \
+    X(Q6_K, 14, 256, sizeof(BlockQ6_K)) \
+    X(I32,  26,   1, 4) \
+    X(BF16, 30,   1, 2) \
+    FUSIONRT_WEIGHT_CODEC_FORMATS(X)
+
 enum class DType : uint8_t {
     F32 = 0,
     F16 = 1,
@@ -163,6 +177,7 @@ struct alignas(16) BlockQ6_A {
     uint8_t qh[4][16];
     int8_t scale[16];
     uint16_t d;
+    uint8_t padding[14];
 };
 static_assert(sizeof(BlockQ6_A) == 224);
 
@@ -177,21 +192,14 @@ inline constexpr bool is_weight_codec_dtype(DType dt) {
 
 inline constexpr size_t dtype_block_size(DType dt) {
     switch (dt) {
-        case DType::Q8_0: return 32;
         case DType::Q8_1: return 32;
-        case DType::Q4_0: return 32;
-        case DType::Q4_1: return 32;
-        case DType::Q2_K:
-        case DType::Q4_K: return 256;
-        case DType::Q5_K: return 256;
-        case DType::Q6_K:
         case DType::Q4_KA:
-        case DType::Q6_A: return 256;
-        case DType::Q4_A: return 256;
+        case DType::Q6_A:
+        case DType::Q4_A:
         case DType::Q8_A: return 256;
-#define FUSIONRT_CODEC_CASE(name, id, block, bytes) case DType::name: return block;
-        FUSIONRT_WEIGHT_CODEC_FORMATS(FUSIONRT_CODEC_CASE)
-#undef FUSIONRT_CODEC_CASE
+#define FUSIONRT_GGML_BLOCK(name, id, block, bytes) case DType::name: return block;
+        FUSIONRT_GGML_FORMATS(FUSIONRT_GGML_BLOCK)
+#undef FUSIONRT_GGML_BLOCK
         default: return 1;
     }
 }
@@ -205,27 +213,16 @@ inline constexpr bool dtype_is_quantized(DType dt) {
 
 inline constexpr size_t dtype_type_size(DType dt) {
     switch (dt) {
-        case DType::F32:  return 4;
-        case DType::F16:  return 2;
-        case DType::BF16: return 2;
-        case DType::Q8_0: return sizeof(BlockQ8_0);
+        case DType::U8: return 1;
         case DType::K8V4: return 0;
-        case DType::Q4_0: return sizeof(BlockQ4_0);
-        case DType::I32:  return 4;
-        case DType::U8:   return 1;
-        case DType::Q4_1: return sizeof(BlockQ4_1);
-        case DType::Q2_K: return sizeof(BlockQ2_K);
-        case DType::Q4_K: return sizeof(BlockQ4_K);
-        case DType::Q5_K: return sizeof(BlockQ5_K);
-        case DType::Q6_K: return sizeof(BlockQ6_K);
         case DType::Q4_KA: return sizeof(BlockQ4_KA);
         case DType::Q6_A: return sizeof(BlockQ6_A);
         case DType::Q4_A: return sizeof(BlockQ4_A);
         case DType::Q8_A: return sizeof(BlockQ8_A);
         case DType::Q8_1: return sizeof(BlockQ8_1);
-#define FUSIONRT_CODEC_CASE(name, id, block, bytes) case DType::name: return bytes;
-        FUSIONRT_WEIGHT_CODEC_FORMATS(FUSIONRT_CODEC_CASE)
-#undef FUSIONRT_CODEC_CASE
+#define FUSIONRT_GGML_BYTES(name, id, block, bytes) case DType::name: return bytes;
+        FUSIONRT_GGML_FORMATS(FUSIONRT_GGML_BYTES)
+#undef FUSIONRT_GGML_BYTES
     }
     return 0;
 }

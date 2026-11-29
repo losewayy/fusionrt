@@ -1,9 +1,36 @@
 #pragma once
 
+#include "fusionrt/types.h"
+
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace fusionrt {
+
+// Bump when the production codec-MMQ implementation or candidate IDs change.
+inline constexpr std::string_view kMmqCalibrationImplementation = "fusionrt.codec-mmq-int8.v1";
+
+struct DeviceIdentity {
+    std::optional<Backend> backend{};
+    int index = -1;
+    std::string uuid{};
+
+    bool matches(const DeviceIdentity& actual) const;
+};
+
+std::string format_device_uuid(const void* bytes);
+
+struct MmqMeasurement {
+    DType dtype;
+    int m, n, k;
+    unsigned candidate_id;
+    int shared_bytes;
+    bool l2_resident;
+    double median_us;
+};
 
 struct DeviceProfile {
     int mmq_crossover_m = 4;
@@ -15,6 +42,7 @@ struct DeviceProfile {
     int sm_count = 0;
     double vram_total_mb = 0;
     double measured_hbm_bw_gbps = 0;
+    double measured_vram_copy_bw_gbps = 0;
     double measured_l2_bw_gbps = 0;
     double measured_fp16_tc_tflops = 0;
     double measured_int8_tc_tflops = 0;
@@ -35,12 +63,14 @@ struct DeviceProfile {
     int preferred_vk_gemv_rows = 0;
     bool vk_supports_int_dot = false;
     bool calibrated = false;
+    DeviceIdentity device{};
+    std::vector<MmqMeasurement> mmq_measurements{};
 
     // Runtime policy supplied by the caller, outside the profile file format.
     bool elastic_vram = true;
 
     // An empty path checks FUSIONRT_DEVICE_PROFILE, then uses built-in defaults.
-    static DeviceProfile load(std::string path = {});
+    static DeviceProfile load(std::string path = {}, DeviceIdentity device = {});
 };
 
 }  // namespace fusionrt

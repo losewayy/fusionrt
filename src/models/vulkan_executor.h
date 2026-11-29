@@ -18,8 +18,10 @@ public:
     std::vector<float> forward_batch_vulkan(VkContext&, std::span<const int32_t>, int start_pos,
                                             bool compute_logits = true, std::span<const InputEmbedding> embeds = {},
                                             int prompt_offset = 0);
-    std::vector<float> forward_verify_vulkan(VkContext&, std::span<const int32_t>, int start_pos);
-    std::vector<float> forward_mtp_step_vulkan(VkContext&, int32_t token, int pos, bool chained, bool predict);
+    std::vector<float> forward_verify_vulkan(VkContext&, std::span<const int32_t>, int start_pos,
+                                             std::span<int32_t> greedy_ids = {});
+    std::vector<float> forward_mtp_step_vulkan(VkContext&, int32_t token, int pos, bool chained, bool predict,
+                                               std::span<int32_t> greedy_ids = {});
     std::vector<float> forward_token_vulkan(VkContext&, int32_t token_id, int pos);
     std::vector<int32_t> generate_vulkan(VkContext&, const std::vector<int32_t>& prompt_ids, int max_new_tokens,
                                          GenerationStats*, bool keep_state, int start_pos, int32_t stop_eos_id);
@@ -31,9 +33,10 @@ private:
     std::vector<float> prefill_vulkan(VkContext&, std::span<const int32_t>, int start_pos,
                                       const GenerationOptions&, int& prefilled, bool compute_logits);
 
+    enum class ForwardMode { Trunk, Verify, Draft, ChainedDraft };
     std::vector<float> forward_impl(VkContext&, std::span<const int32_t>, int start_pos,
                                     bool compute_logits, std::span<const InputEmbedding>, int prompt_offset,
-                                    bool verify, bool mtp, bool chained);
+                                    ForwardMode mode, std::span<int32_t> greedy_ids = {});
     size_t trunk_gdn_count() const;
 
     const VulkanModelWeights& weights_;

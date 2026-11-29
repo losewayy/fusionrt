@@ -1,10 +1,13 @@
 #pragma once
 
+#include "fusionrt/arena_mark.h"
+
 #include "fusionrt/device_profile.h"
 #include "fusionrt/tensor.h"
 #include <vulkan/vulkan.h>
 #include <cstdint>
 #include <functional>
+#include <utility>
 #include <memory>
 #include <optional>
 #include <span>
@@ -45,6 +48,9 @@ struct VkDeviceInfo {
     bool has_8bit_storage = false;
     bool has_coop_matrix = false;
     VkCoopMatConfig coop_mat;
+    bool has_subgroup_arithmetic = false;
+    bool can_require_subgroup32 = false;
+    std::string device_uuid{};
 };
 
 struct VkBufferAllocation {
@@ -72,8 +78,11 @@ public:
     VkDeviceSize alloc(VkDeviceSize bytes);
     Tensor alloc_tensor(const std::vector<int64_t>& shape, DType dt, const std::string& name = "");
 
-    VkDeviceSize mark() const { return offset_; }
-    void reset(VkDeviceSize mark = 0) { offset_ = mark; }
+    using Mark = detail::ArenaMarks<VkDeviceSize>::Mark;
+    [[nodiscard]] Mark mark() const { return marks_.save(offset_); }
+    [[nodiscard]] auto scoped_rewind() { return marks_.scoped_rewind(offset_); }
+    void reset(const Mark& mark) { offset_ = marks_.rewind(mark, offset_, capacity()); }
+    void reset() { marks_.clear(); offset_ = 0; }
     VkBuffer buffer() const { return alloc_.buffer; }
     VkDeviceSize capacity() const { return alloc_.size; }
     VkDeviceSize used() const { return offset_; }
@@ -82,8 +91,10 @@ public:
 private:
     friend class VkContext;
     VkContext* owner_ = nullptr;
+    VkDevice device_ = VK_NULL_HANDLE;
     VkBufferAllocation alloc_;
     VkDeviceSize offset_ = 0;
+    detail::ArenaMarks<VkDeviceSize> marks_;
     VkDeviceSize align_ = 256;
 };
 
@@ -102,8 +113,9 @@ struct VkBatchDispatch {
     std::vector<Tensor> buffers;
     const void* push_data = nullptr;
     uint32_t push_size = 0;
-    std::vector<VkBufferCopy> copies;  // Relative to buffers[0] and buffers[1].
-    std::optional<uint32_t> specialization;  // Value for specialization constant ID 0.
+    std::vector<VkBufferCopy> copies{};  // Relative to buffers[0] and buffers[1].
+    std::optional<uint32_t> specialization{};  // Value for specialization constant ID 0.
+    const char* compute_class = "unknown";
 };
 
 class VkContext {
@@ -115,12 +127,18 @@ public:
 
     const VkDeviceInfo& info() const { return info_; }
     VkDevice device() const { return device_; }
+    // Available bytes and total budget for the weight arena's current heap.
+    std::optional<std::pair<VkDeviceSize, VkDeviceSize>> weight_heap_budget() const;
     VkQueue queue() const { return queue_; }
 
-    bool supports_coopmat() const { return info_.coop_mat.supported && info_.has_fp16_int8; }
+    bool supports_coopmat() const { return info_.coop_mat.supported && info_.has_fp16_int8 && info_.can_require_subgroup32; }
     bool supports_int_dot() const { return int_dot_; }
     uint32_t subgroup_size() const { return info_.subgroup_size; }
-    void set_device_profile(const DeviceProfile& profile) { profile_ = profile; }
+    DeviceIdentity device_identity() const { return {Backend::Vulkan, static_cast<int>(info_.device_index), info_.device_uuid}; }
+    void set_device_profile(const DeviceProfile& profile) {
+        profile_ = profile.device.matches(device_identity()) ? profile : DeviceProfile{};
+        profile_.elastic_vram = profile.elastic_vram;
+    }
     const DeviceProfile& device_profile() const { return profile_; }
     void set_kv_dtype(std::optional<DType> dtype);
     std::optional<DType> kv_dtype() const { return kv_dtype_; }
@@ -149,6 +167,7 @@ public:
     // Execute a sequence of compute dispatches and copies in one synchronous submission.
     // Returns total GPU execution time in milliseconds via VK_QUERY_TYPE_TIMESTAMP.
     double dispatch_batched(const std::vector<VkBatchDispatch>& dispatches, bool measure_timestamp = true);
+    void dispatch_readback(std::vector<VkBatchDispatch>& dispatches, const Tensor& source, std::span<int32_t> ids);
 
     void set_replay_enabled(bool enabled);
     bool replay_enabled() const { return replay_enabled_; }
@@ -175,8 +194,8 @@ private:
     void record_batch(const std::vector<VkBatchDispatch>& dispatches, bool timed);
     VkDeviceSize available_device_bytes(uint32_t memory_type) const;
     void create_instance_and_device(uint32_t device_index);
-    VkCommandBuffer begin_one_time_commands();
-    void submit_and_wait(VkCommandBuffer cmd);
+    void release() noexcept;
+    void submit_once(const std::function<void(VkCommandBuffer)>& record);
     void submit_recorded(VkCommandBuffer cmd);
     void copy_buffer(VkBuffer src, VkDeviceSize src_off, VkBuffer dst, VkDeviceSize dst_off, VkDeviceSize bytes);
 

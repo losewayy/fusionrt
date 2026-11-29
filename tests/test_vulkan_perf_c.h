@@ -43,9 +43,9 @@ void test_perf_c_verify(VkContext& vk) {
             std::vector<std::vector<uint8_t>> pushes;
             vk_ops::append_linear_dispatch(ops, x, w, y, m, n, k, pushes, &vk);
             if (m == 1 && (type == DType::Q4_0 || type == DType::Q4_K) &&
-                ops.front().gx != (type == DType::Q4_0 ? n : (n + 3) / 4))
+                ops.front().gx != static_cast<uint32_t>(type == DType::Q4_0 ? n : (n + 3) / 4))
                 throw std::runtime_error("The Q4_0 profile must only tune Q4_0 decode");
-            if (m > 1 && (ops.size() != 1 || ops.front().gx != (n + 3) / 4 || ops.front().gy != 1))
+            if (m > 1 && (ops.size() != 1 || ops.front().gx != static_cast<uint32_t>((n + 3) / 4) || ops.front().gy != 1))
                 throw std::runtime_error("Vulkan verification must share weight rows in one dispatch");
             vk.dispatch_batched(ops, false);
             const auto actual = vk.download(y);

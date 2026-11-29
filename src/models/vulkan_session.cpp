@@ -4,65 +4,14 @@
 
 #include <algorithm>
 #include <iostream>
-#include <string_view>
 #include <utility>
 
 namespace fusionrt {
 
-VulkanSessionManager::~VulkanSessionManager() {
-    if (budget_instance_) vkDestroyInstance(budget_instance_, nullptr);
-}
-
 RuntimeElasticityController::Memory VulkanSessionManager::memory_headroom(VkContext& ctx) {
-    if (!budget_probe_initialized_) {
-        budget_probe_initialized_ = true;
-        // The context keeps its physical device private. An instance with the same
-        // device ordering can query the process's live heap budget without a queue.
-        const VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "fusionrt",
-                                    VK_MAKE_VERSION(0, 1, 0), nullptr, 0, VK_API_VERSION_1_3};
-        const VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app, 0, nullptr, 0, nullptr};
-        if (vkCreateInstance(&info, nullptr, &budget_instance_) != VK_SUCCESS) return {};
-        uint32_t count = 0;
-        if (vkEnumeratePhysicalDevices(budget_instance_, &count, nullptr) != VK_SUCCESS || ctx.info().device_index >= count)
-            return {};
-        std::vector<VkPhysicalDevice> devices(count);
-        if (vkEnumeratePhysicalDevices(budget_instance_, &count, devices.data()) != VK_SUCCESS ||
-            ctx.info().device_index >= count) return {};
-        const auto device = devices[ctx.info().device_index];
-        VkPhysicalDeviceProperties properties{};
-        vkGetPhysicalDeviceProperties(device, &properties);
-        if (properties.vendorID != ctx.info().vendor_id || properties.deviceID != ctx.info().device_id ||
-            properties.deviceName != ctx.info().name) return {};
-        if (vkEnumerateDeviceExtensionProperties(device, nullptr, &count, nullptr) != VK_SUCCESS) return {};
-        std::vector<VkExtensionProperties> extensions(count);
-        if (vkEnumerateDeviceExtensionProperties(device, nullptr, &count, extensions.data()) != VK_SUCCESS ||
-            std::none_of(extensions.begin(), extensions.end(), [](const auto& ext) {
-                return std::string_view(ext.extensionName) == VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
-            })) return {};
-
-        VkMemoryRequirements requirements{};
-        if (!ctx.weight_arena().buffer()) return {};
-        vkGetBufferMemoryRequirements(ctx.device(), ctx.weight_arena().buffer(), &requirements);
-        VkPhysicalDeviceMemoryProperties memory{};
-        vkGetPhysicalDeviceMemoryProperties(device, &memory);
-        for (uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
-            const auto& type = memory.memoryTypes[i];
-            if ((requirements.memoryTypeBits & (1u << i)) && (type.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
-                budget_device_ = device;
-                budget_heap_ = type.heapIndex;
-                break;
-            }
-        }
-    }
-    if (!budget_device_) return {};
-    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
-    budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
-    VkPhysicalDeviceMemoryProperties2 memory{};
-    memory.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
-    memory.pNext = &budget;
-    vkGetPhysicalDeviceMemoryProperties2(budget_device_, &memory);
-    const auto limit = budget.heapBudget[budget_heap_];
-    return {static_cast<size_t>(limit - std::min(limit, budget.heapUsage[budget_heap_])), static_cast<size_t>(limit)};
+    const auto budget = ctx.weight_heap_budget();
+    if (!budget) return {};
+    return {static_cast<size_t>(budget->first), static_cast<size_t>(budget->second)};
 }
 
 void VulkanSessionManager::allocate_dense(VkContext& ctx, const DenseGQAConfig& cfg, DType dtype, int source) {

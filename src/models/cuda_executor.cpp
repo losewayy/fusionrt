@@ -15,21 +15,27 @@ namespace {
 
 void apply_device_tuning(CudaContext& ctx) {
     const auto& profile = ctx.device_profile();
-    ctx.cost_hardware().preferred_mmq_tile = {profile.preferred_mmq_tile_m, profile.preferred_mmq_tile_n};
     const auto gemv = select_cuda_gemv(profile);
     ctx.set_preferred_gemv_geometry({gemv.warps, gemv.rows_per_warp});
     ctx.set_mmq_crossover_m(gemv.mmq_crossover_m);
 }
 
 constexpr int kPrefillCarrySlots = 8;
-constexpr int kMaxDecodeSplits = 128;
+int decode_split_bucket(const CudaContext& ctx, const DenseGQAConfig& cfg, int rows, int visible, bool use_fused) {
+    if (cfg.mla.latent_rank > 0)
+        return use_fused ? mla_attention_splits(ctx.cost_hardware(), cfg, rows, visible) : 1;
+    const int capacity = select_decode_splits(ctx.cost_hardware(), visible, cfg.num_key_value_heads, kMaxDecodeSplits);
+    // Preserve the scratch layout in the graph key and recapture at the
+    // T32 launch boundary. Layer-local KV dtype and window are capture invariant.
+    return capacity - 1 + (visible >= 4096 ? kMaxDecodeSplits : 0);
+}
 
 }  // namespace
 
 static void decode_argmax(CudaContext& ctx, const Tensor& logits, Tensor& token, int vocab_size,
                           int* graph_pos = nullptr, int* graph_kv_len = nullptr) {
     auto& arena = ctx.scratch_arena();
-    size_t mark = arena.mark();
+    auto mark = arena.mark();
     void* scratch = vocab_size >= 32768 ? arena.alloc(cuda_ops::kArgmaxScratchBytes) : nullptr;
     cuda_ops::argmax_f32(logits.ptr<float>(), vocab_size, token.ptr<int32_t>(), ctx.stream(),
                          scratch, graph_pos, graph_kv_len, static_cast<int>(token.shape[0] - 1));
@@ -43,14 +49,24 @@ static bool all_experts_resident(const std::vector<CudaSparseMoELayer>& layers) 
 }
 
 static std::optional<std::pair<int, int>> moe_graph_prefix(const MiniGraph& graph,
-                                                          const std::vector<CudaSparseMoELayer>& layers) {
+                                                          const std::vector<CudaSparseMoELayer>& layers,
+                                                          CudaIRWorkspace* ws = nullptr) {
     if (graph.gemma_inputs.token_embeddings) return std::nullopt;
     std::optional<std::pair<int, int>> prefix;
     for (int i = 0; i < static_cast<int>(graph.nodes.size()); ++i) {
         const auto& node = graph.nodes[i];
         if (!node.alive || node.op != OpKind::MOE_FFN_BLOCK) continue;
+        if (static_cast<size_t>(node.layer_index) >= layers.size() ||
+            layers[node.layer_index].cfg.hidden_size != node.output_cols)
+            throw std::invalid_argument("Invalid CUDA MoE graph layer");
         const auto& cfg = layers[node.layer_index].cfg;
-        if (cfg.gpu_resident_experts != cfg.num_experts) return prefix;
+        if (cfg.gpu_resident_experts != cfg.num_experts) {
+            if (prefix) {
+                const auto [cut, boundary] = *prefix;
+                if (ws ? ws->can_split(cut, boundary) : cuda_ir_can_split(graph, cut, boundary)) return prefix;
+            }
+            return std::nullopt;
+        }
         prefix = {i + 1, node.out};
     }
     return std::nullopt;
@@ -116,8 +132,7 @@ static bool run_forward_token_step_cuda(
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(pos_dev.ptr(), &pos, sizeof(int), cudaMemcpyHostToDevice, ctx.stream()));
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(kv_len_dev.ptr(), &kv_len, sizeof(int), cudaMemcpyHostToDevice, ctx.stream()));
         }
-        const int bucket = select_decode_splits(ctx.cost_hardware(), pos + 1,
-                                                cfg.dense.num_key_value_heads, kMaxDecodeSplits);
+        const int bucket = decode_split_bucket(ctx, cfg.dense, 1, pos + 1, use_fused);
         if (!graph_captured || graph_fused_flag != use_fused || graph_has_argmax != with_argmax ||
             graph_split_bucket != bucket) {
             if (!capture([&] { run_body(true); })) return false;
@@ -130,12 +145,12 @@ static bool run_forward_token_step_cuda(
         return true;
     }
     if (use_graph && !timer) {
-        if (const auto prefix = moe_graph_prefix(ir, moe_layers)) {
+        if (const auto prefix = moe_graph_prefix(ir, moe_layers, &ws)) {
             const auto [cut, boundary] = *prefix;
             const int kv_len = pos + 1;
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(pos_dev.ptr(), &pos, sizeof(pos), cudaMemcpyHostToDevice, ctx.stream()));
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(kv_len_dev.ptr(), &kv_len, sizeof(kv_len), cudaMemcpyHostToDevice, ctx.stream()));
-            const int bucket = select_decode_splits(ctx.cost_hardware(), kv_len, cfg.dense.num_key_value_heads, kMaxDecodeSplits);
+            const int bucket = decode_split_bucket(ctx, cfg.dense, 1, kv_len, use_fused);
             if (!graph_captured || graph_fused_flag != use_fused || graph_has_argmax != with_argmax ||
                 graph_split_bucket != bucket) {
                 const CudaIRSegment captured{0, cut, ir.input_value, boundary, &hidden_buf};
@@ -236,15 +251,12 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                                          OpTrace* op_trace, bool compute_logits, bool save_prefix_checkpoints,
                                          std::span<const InputEmbedding> inputs_embeds,
                                          const std::atomic_bool* cancel) {
+    const auto device = ctx.activate();
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
     apply_device_tuning(ctx);
     const int H = static_cast<int>(weights_.embeddings().shape[1]);
     auto& arena = ctx.scratch_arena();
-    struct RestoreArena {
-        CudaArena& arena;
-        size_t mark;
-        ~RestoreArena() { arena.reset(mark); }
-    } restore{arena, arena.mark()};
+    auto restore = arena.scoped_rewind();
 
     ensure_kv(ctx, start_pos, start_pos + count);
     const int capacity = std::min(count, prefill_batch_limit(ctx));
@@ -330,7 +342,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             checkpoint += kKvPageTokens;
         }
         if (pa.enabled) {
-            std::cerr << "[PROF prefill M=" << rows << "] x16=" << pa.x16_ms << "ms w16=" << pa.w16_ms
+            std::cerr << "[PROF prefill M=" << rows << " ubatch=" << rows << " pos=" << position << "] x16=" << pa.x16_ms << "ms w16=" << pa.w16_ms
                       << "ms cublas=" << pa.cublas_ms << "ms (calls=" << pa.calls_cublas
                       << ") total_gqa=" << pa.attn_ms << "ms total_gdn=" << pa.gdn_ms
                       << "ms lm=" << pa.lm_ms << "ms\n";
@@ -397,31 +409,28 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
 // Graphs are request-local. The device position, page-table addresses and scratch
 // layout stay valid across replays; admission and host copies stay outside capture.
 struct CudaExecutor::Verify {
-    struct Entry {
-        CudaGraphExec graph;
-        uint64_t bucket = 0;
-        uint64_t residency_generation = 0;
-        bool failed = false;
-    };
-    std::array<Entry, 9> graphs;
+    std::array<CudaSpecGraphEntry, 9> graphs;
     std::optional<GdnReplay> replay;
     bool enabled = false;
 };
 
-static bool launch_spec_graph(cudaStream_t stream, auto& entry, uint64_t bucket,
-                              uint64_t residency_generation, bool eligible, const auto& body) {
+bool launch_cuda_spec_graph(cudaStream_t stream, CudaSpecGraphEntry& entry, CudaSpecGraphKey key,
+                            uint64_t residency_generation, bool eligible, const std::function<void()>& body,
+                            const std::function<void()>& prepare) {
     if (entry.residency_generation != residency_generation) {
         entry.graph.reset();
         entry.residency_generation = residency_generation;
-        entry.failed = false;
+        entry.failed_key.reset();
     }
-    if (!eligible || entry.failed) return false;
-    if (!entry.graph.valid() || entry.bucket != bucket) {
+    if (!eligible) return false;
+    if (!entry.graph.valid() || entry.key != key) {
+        if (entry.failed_key == key) return false;
         try {
+            if (prepare) prepare();
             entry.graph.capture(stream, body);
-            entry.bucket = bucket;
+            entry.key = key;
         } catch (const std::exception& e) {
-            entry.failed = true;
+            entry.failed_key = key;
             std::clog << "Speculative CUDA Graph capture failed, using eager: " << e.what() << '\n';
             return false;
         }
@@ -433,12 +442,9 @@ static bool launch_spec_graph(cudaStream_t stream, auto& entry, uint64_t bucket,
 bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& input, int pos, bool use_fused,
                                std::vector<float>& logits, std::vector<int32_t>& argmax, bool greedy,
                                bool retain_last_logits, Verify* capture) {
+    const auto device = ctx.activate();
     auto& arena = ctx.scratch_arena();
-    struct RestoreArena {
-        CudaArena& arena;
-        size_t mark;
-        ~RestoreArena() { arena.reset(mark); }
-    } restore{arena, arena.mark()};
+    auto restore = arena.scoped_rewind();
     const int rows = static_cast<int>(input.size());
     const int vocab = weights_.config().vocab_size;
     validate_token_ids(input, pos, vocab);
@@ -483,13 +489,17 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
     };
     bool used_graph = false;
     if (capture && capture->enabled) {
+        const auto& cfg = weights_.config().dense;
         uint64_t bucket = 0;
-        for (int i = 0; i < rows; ++i) {
-            bucket = bucket * (kMaxDecodeSplits + 1) + select_decode_splits(ctx.cost_hardware(),
-                pos + i + 1, weights_.config().dense.num_key_value_heads, kMaxDecodeSplits);
+        if (cfg.mla.latent_rank > 0) {
+            bucket = decode_split_bucket(ctx, cfg, rows, pos + rows, use_fused);
+        } else {
+            for (int i = 0; i < rows; ++i)
+                bucket = bucket * (2 * kMaxDecodeSplits) + decode_split_bucket(ctx, cfg, 1, pos + i + 1, use_fused);
         }
-        used_graph = launch_spec_graph(ctx.stream(), capture->graphs[rows], bucket,
-            sessions_.expert_residency_generation(), can_use_cuda_graph(), body);
+        used_graph = launch_cuda_spec_graph(ctx.stream(), capture->graphs[rows], {bucket, use_fused},
+            sessions_.expert_residency_generation(), can_use_cuda_graph(), body,
+            [&] { prepare_cuda_ir_capture(ir, ctx, rows, use_fused, true); });
     }
     if (!used_graph) {
         arena.reset(body_mark);
@@ -569,6 +579,7 @@ CudaExecutor::Request<CudaExecutor::Decode> CudaExecutor::begin_decode(bool fuse
 
 bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool argmax, bool first_step,
                           const int32_t* token, bool ensure) {
+    const auto device = ctx.activate();
     if (ensure) ensure_kv(ctx, pos, pos + 1);
     if (token) set_token(ctx, token);
     const MoeDecodeScope moe_decode(&ctx);
@@ -620,7 +631,7 @@ size_t CudaExecutor::inspect_scratch(CudaContext& ctx) {
     auto& arena = ctx.scratch_arena();
     struct RestoreProbe {
         CudaArena& arena;
-        size_t mark;
+        CudaArena::Mark mark;
         ~RestoreProbe() { arena.track_peak(false); arena.reset(mark); }
     } restore{arena, arena.mark()};
     CudaSessionManager probe_session(weights_, [] {});
@@ -630,19 +641,19 @@ size_t CudaExecutor::inspect_scratch(CudaContext& ctx) {
     probe.work_.token_ids = cuda_scratch(ctx, {1}, DType::I32);
     const int rows = probe.prefill_batch_limit(ctx);
     const std::vector<int32_t> tokens(rows, 0);
-    const size_t mark = arena.mark();
+    const auto prior_used = arena.used();
     arena.track_peak(true);
     (void)probe.prefill_cuda_impl(ctx, tokens.data(), rows, 0, true);
     probe_session.reset_kv_and_state(ctx);
     (void)probe.prefill_cuda_impl(ctx, tokens.data(), 1, 0, true);
     decode_argmax(ctx, probe.work_.logits, probe.work_.token_ids, weights_.config().vocab_size);
     ctx.synchronize();
-    return arena.peak() - mark;
+    return arena.peak() - prior_used;
 }
 
 struct CudaExecutor::MtpDraft {
     CudaIRWorkspace ws;
-    Verify::Entry graph;
+    CudaSpecGraphEntry graph;
     Tensor args, seed, hidden, probability, mass;
     explicit MtpDraft(const MiniGraph& ir) : ws(ir) {}
 };
@@ -662,6 +673,7 @@ CudaExecutor::Request<CudaExecutor::MtpDraft> CudaExecutor::begin_mtp(CudaContex
 
 bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int32_t token, int seed_position,
     bool use_draft_hidden, bool predict, bool use_fused, const Verify& verify) {
+    const auto device = ctx.activate();
     const int H = weights_.config().dense.hidden_size;
     const auto* seed = use_draft_hidden ? draft.hidden.ptr<float>() :
         seed_position >= 0 ? mtp_target_hidden_.ptr<float>() + static_cast<size_t>(seed_position) * H : nullptr;
@@ -704,9 +716,9 @@ bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int
                     draft.probability.ptr<float>(), draft.mass.ptr<float>(), ctx.stream());
         }
     };
-    const int bucket = select_decode_splits(ctx.cost_hardware(), position + 1,
-        weights_.dense_layers().back().cfg.num_key_value_heads, kMaxDecodeSplits);
-    const bool captured = predict && verify.enabled && launch_spec_graph(ctx.stream(), draft.graph, bucket,
+    const auto bucket = static_cast<uint64_t>(
+        decode_split_bucket(ctx, weights_.dense_layers().back().cfg, 1, position + 1, use_fused));
+    const bool captured = predict && verify.enabled && launch_cuda_spec_graph(ctx.stream(), draft.graph, {bucket, use_fused},
         sessions_.expert_residency_generation(), can_use_cuda_graph(), body);
     if (!captured) {
         spec_arena.reset(mark);
@@ -736,12 +748,15 @@ struct CudaExecutor::Bench {
     size_t logits_bytes = 0;
     Tensor args;
     CudaGraphExec graph;
-    explicit Bench(const MiniGraph& ir) : ws(ir) {}
+    cudaStream_t stream;
+    int decode_bucket = -1;
+    Bench(const MiniGraph& ir, cudaStream_t s) : ws(ir), stream(s) {}
+    ~Bench() { (void)cudaStreamSynchronize(stream); }
 };
 
 CudaExecutor::Request<CudaExecutor::Bench> CudaExecutor::begin_bench(CudaContext& ctx, int pp) {
     apply_device_tuning(ctx);
-    Request<Bench> bench(new Bench(weights_.fused_ir()), [](Bench* p) { delete p; });
+    Request<Bench> bench(new Bench(weights_.fused_ir(), ctx.stream()), [](Bench* p) { delete p; });
     void* host_ptr = nullptr;
     bench->logits_bytes = work_.logits.nbytes();
     FUSIONRT_CUDA_CHECK(cudaMallocHost(&host_ptr, bench->logits_bytes + sizeof(int32_t) * std::max(pp, 3)));
@@ -755,12 +770,14 @@ int32_t* CudaExecutor::bench_args(Bench& b) { return b.host_args; }
 void CudaExecutor::prepare_bench_decode(CudaContext& ctx, Bench& b) { b.args = cuda_scratch(ctx, {3}, DType::I32); }
 
 void CudaExecutor::bench_prefill(CudaContext& ctx, Bench& b, int pp) {
+    const auto device = ctx.activate();
     execute_prefill_chunks(ctx, b.host_args, pp, 0, true, nullptr, nullptr);
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(b.host_logits.get(), work_.logits.ptr(), b.logits_bytes,
                                        cudaMemcpyDeviceToHost, ctx.stream()));
 }
 
 void CudaExecutor::bench_decode(CudaContext& ctx, Bench& b, int pos, bool graph) {
+    const auto device = ctx.activate();
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(b.args.ptr(), b.host_args, b.args.nbytes(), cudaMemcpyHostToDevice, ctx.stream()));
     const int H = static_cast<int>(weights_.embeddings().shape[1]);
     embed_tokens(ctx, weights_.embeddings(), b.args, work_.hidden, 1, H, weights_.config().embed_scale);
@@ -772,11 +789,18 @@ void CudaExecutor::bench_decode(CudaContext& ctx, Bench& b, int pos, bool graph)
                                        cudaMemcpyDeviceToHost, ctx.stream()));
 }
 
+bool CudaExecutor::bench_decode_needs_capture(CudaContext& ctx, const Bench& b, int pos) const {
+    return b.decode_bucket != decode_split_bucket(ctx, weights_.config().dense, 1, pos + 1, true);
+}
+
 void CudaExecutor::capture_bench(CudaContext& ctx, Bench& b, int size_or_pos, bool prefill) {
+    if (prof_acc().enabled) throw std::runtime_error("FUSIONRT_PROFILE uses event timing outside CUDA Graph capture");
+    if (prefill) prepare_cuda_ir_capture(weights_.fused_ir(), ctx, size_or_pos, true, false);
     b.graph.capture(ctx.stream(), [&] {
         if (prefill) bench_prefill(ctx, b, size_or_pos);
         else bench_decode(ctx, b, size_or_pos, true);
     });
+    if (!prefill) b.decode_bucket = decode_split_bucket(ctx, weights_.config().dense, 1, size_or_pos + 1, true);
 }
 
 void CudaExecutor::launch_bench(CudaContext& ctx, Bench& b) { b.graph.launch(ctx.stream()); }

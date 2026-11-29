@@ -1,9 +1,11 @@
+#include "../context_id.h"
 #include "weight_tiles.cuh"
-#include "fusionrt/weight_codec.h"
+#include "../epilogue/epilogue_common.cuh"
 
 #include <mma.h>
 
 #include <algorithm>
+#include <cuda.h>
 #include <iterator>
 #include <limits>
 #include <stdexcept>
@@ -143,45 +145,6 @@ __global__ void k_gemm_wmma(const float* __restrict__ x,
     }
 }
 
-template <class WC>
-struct MmqCodecBlock {
-    using Codec = WC;
-    uint8_t packed[WC::kBlockBytes];
-};
-
-template <class W>
-constexpr bool mmq_codec = requires { typename W::Codec; };
-
-template <typename W>
-constexpr bool mmq_packed_q4 =
-    std::is_same_v<W, BlockQ4_A> || std::is_same_v<W, BlockQ4_K> || std::is_same_v<W, BlockQ4_KA>;
-
-template <typename W>
-constexpr bool mmq_has_min =
-    std::is_same_v<W, BlockQ4_K> || std::is_same_v<W, BlockQ4_KA> || std::is_same_v<W, BlockQ5_K>;
-
-template <typename W>
-constexpr bool mmq_split_scale = std::is_same_v<W, BlockQ6_K> || std::is_same_v<W, BlockQ6_A>;
-
-template <typename W>
-constexpr bool mmq_async = mmq_packed_q4<W> || mmq_split_scale<W> ||
-                           std::is_same_v<W, BlockQ5_K> || std::is_same_v<W, BlockQ8_A>;
-
-template <typename W>
-__device__ __forceinline__ float2 mmq_k_scales(const W& w, int sub) {
-    const unsigned scale_min = unpack_k_scale_min(w.scales, sub);
-    return make_float2(half_bits_to_f32(w.d) * (scale_min & 255),
-                      -half_bits_to_f32(w.dmin) * (scale_min >> 8));
-}
-
-__device__ __forceinline__ unsigned mmq_signed_q4(unsigned q) {
-    return ((q & kNibbleMask) + 0x78787878u) ^ 0x80808080u;
-}
-
-__device__ __forceinline__ unsigned mmq_signed_q6(unsigned q) {
-    return (q + 0x60606060u) ^ 0x80808080u;
-}
-
 __device__ __forceinline__ int4 mma_s8(unsigned a0, unsigned a1, unsigned a2, unsigned a3,
                                        unsigned b0, unsigned b1) {
     int4 c;
@@ -201,306 +164,153 @@ __device__ __forceinline__ int4 mma_s8_k16(unsigned a0, unsigned a1, unsigned b0
     return c;
 }
 
-template <int Rows, int BK, int Words, bool Other, bool Split = false>
-struct MmqTile {
-    // One extra 16-byte segment disjoins the eight rows of an ldmatrix across banks.
-    alignas(16) unsigned qs[Rows][BK * Words + 4];
-    alignas(16) float scale[BK][(Split ? 2 : 1) * (Rows + 32 / BK)];
-    float other[Other ? BK : 1][Other ? Rows + 32 / BK : 1];
-};
-
-template <int Bytes>
-__device__ __forceinline__ void mmq_copy_async(void* dst, const void* src) {
-    unsigned smem = static_cast<unsigned>(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.ca.shared.global [%0], [%1], %2;" :: "r"(smem), "l"(src), "n"(Bytes) : "memory");
-}
-
-__device__ __forceinline__ unsigned load_raw_q6_word(const uint8_t* p) {
-    // Consecutive 210-byte blocks alternate between 32-bit and 16-bit alignment.
-    const auto* halves = reinterpret_cast<const uint16_t*>(p);
-    return __ldg(halves) | (static_cast<unsigned>(__ldg(halves + 1)) << 16);
-}
-
-template <int BN, int BK, int Threads>
-__device__ __forceinline__ void load_raw_q6_tile(const BlockQ6_K* w, MmqTile<BN, BK, 8, false, true>& ws,
-                                                int n0, int N, int K, int kb) {
-    static_assert(BK == 4 || BK == 8);
-    constexpr int groups = BK / 4;
-    // Eight lanes share each 128-value half-block. The two low planes and
-    // the high plane each contribute to multiple 32-value groups.
-    const int lane = threadIdx.x % 8;
-    const int half = lane / 4;
-    const int word = lane % 4;
-    const int group = (threadIdx.x / 8) % groups;
-    const int sub = (kb + group * 4) % 8;
-    const int part = sub / 4;
-    const int stride = K / 256;
-    constexpr int rows_per_pass = Threads / (8 * groups);
-    const int row = threadIdx.x / (8 * groups);
+template <bool Gelu, bool Upper>
+__device__ __forceinline__ void store_mmq_gated_row(const float4 (&acc)[8], BlockQ8_1* out, int lane) {
+    float2 values[4];
+    int max_bits = 0;
     #pragma unroll
-    for (int base = 0; base < BN; base += rows_per_pass) {
-        const int n = base + row;
-        if (BN % rows_per_pass != 0 && n >= BN) break;
-        const auto* src = w + static_cast<int64_t>(n0 + min(n, N - 1 - n0)) * stride + kb / 8;
-        const auto* low = src->ql + part * 64 + half * 16 + word * 4;
-        const auto* high = src->qh + part * 32 + half * 16 + word * 4;
-        const unsigned ql0 = load_raw_q6_word(low);
-        const unsigned ql1 = load_raw_q6_word(low + 32);
-        const unsigned qh = load_raw_q6_word(high);
-        #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const unsigned lo = ((q % 2 ? ql1 : ql0) >> (q / 2 * 4)) & kNibbleMask;
-            const unsigned hi = ((qh >> (q * 2)) & 0x03030303u) << 4;
-            ws.qs[n][(group * 4 + q) * 8 + half * 4 + word] = mmq_signed_q6(lo | hi);
-        }
-        const float d = half_bits_to_f32(__ldg(&src->d));
-        const float scale = d * __ldg(src->scales + 2 * (sub + word) + half);
-        ws.scale[group * 4 + word][n + (n & ~1) + half * 2] = scale;
+    for (int ni = 0; ni < 4; ++ni) {
+        const auto g = acc[ni], u = acc[ni + 4];
+        const float v0 = gated_activation<Gelu>(Upper ? g.z : g.x, Upper ? u.z : u.x);
+        const float v1 = gated_activation<Gelu>(Upper ? g.w : g.y, Upper ? u.w : u.y);
+        values[ni] = make_float2(v0, v1);
+        max_bits = max(max_bits, max(__float_as_int(fabsf(v0)), __float_as_int(fabsf(v1))));
+    }
+    max_bits = max(max_bits, __shfl_xor_sync(0xffffffffu, max_bits, 1, 4));
+    max_bits = max(max_bits, __shfl_xor_sync(0xffffffffu, max_bits, 2, 4));
+    const float amax = __int_as_float(max_bits);
+    const float mul = amax > 0.0f ? __fdividef(127.0f, amax) : 0.0f;
+    const int word = lane % 4;
+    int lo = 0, hi = 0;
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        const int q0 = __float2int_rn(values[ni].x * mul);
+        const int q1 = __float2int_rn(values[ni].y * mul);
+        if (ni < 2) lo += q0 + q1;
+        else hi += q0 + q1;
+        if (out) reinterpret_cast<uint16_t*>(out->qs)[ni * 4 + word] = (q0 & 255u) | ((q1 & 255u) << 8);
+    }
+    const unsigned mask = 0xfu << (lane & ~3);
+    lo = __reduce_add_sync(mask, lo);
+    hi = __reduce_add_sync(mask, hi);
+    if (out && word == 0) {
+        const float d = amax * (1.0f / 127.0f);
+        *reinterpret_cast<float4*>(&out->d) = make_float4(d, d * lo, d * hi, d * (lo + hi));
     }
 }
 
-template <typename W, int BM, int BN, int BK, int Threads>
-__device__ __forceinline__ void load_mmq_tile(
-    const BlockQ8_1* x, const W* w,
-    MmqTile<BM, BK, 8, mmq_has_min<W>>& xs,
-    MmqTile<BN, BK, mmq_packed_q4<W> ? 4 : 8, mmq_has_min<W>, mmq_split_scale<W>>& ws,
-    int m0, int n0, int M, int N, int K, int kb) {
-    constexpr bool async = mmq_async<W>;
-    const int slot = threadIdx.x % BK;
-    int xstride = K / 32;
-    const int xsub = mmq_codec<W> ? min(kb + slot, xstride - 1) : kb + slot;
-    const int sub = (kb + slot) % 8;
-    for (int m = threadIdx.x / BK; m < BM; m += blockDim.x / BK) {
-        const auto* src = reinterpret_cast<const uint4*>(x + static_cast<int64_t>(min(m0 + m, M - 1)) * xstride + xsub);
-        auto* dst = reinterpret_cast<uint4*>(xs.qs[m] + slot * 8);
-        if constexpr (async) {
-            mmq_copy_async<16>(dst, src);
-            mmq_copy_async<16>(dst + 1, src + 1);
-            mmq_copy_async<4>(&xs.scale[slot][m], &src[2].x);
-        } else {
-            dst[0] = __ldg(src);
-            dst[1] = __ldg(src + 1);
-            xs.scale[slot][m] = !mmq_codec<W> || kb + slot < xstride ?
-                                __uint_as_float(__ldg(&src[2].x)) : 0.0f;
-        }
-        if constexpr (mmq_has_min<W>) {
-            if constexpr (async) mmq_copy_async<4>(&xs.other[slot][m], &src[2].w);
-            else xs.other[slot][m] = __uint_as_float(__ldg(&src[2].w));
-        }
+template <bool Gelu, int WM>
+__device__ __forceinline__ void store_mmq_gated(const float4 (&acc)[WM][8], BlockQ8_1* y,
+    int M, int N, int m, int n, int lane) {
+    #pragma unroll
+    for (int mi = 0; mi < WM; ++mi) {
+        const int i0 = m + mi * 16 + lane / 4, i1 = i0 + 8;
+        const int64_t stride = N / 32;
+        // Even padded rows and column groups participate in the warp reductions.
+        auto* lo = i0 < M && n < N ? y + i0 * stride + n / 32 : nullptr;
+        auto* hi = i1 < M && n < N ? y + i1 * stride + n / 32 : nullptr;
+        store_mmq_gated_row<Gelu, false>(acc[mi], lo, lane);
+        store_mmq_gated_row<Gelu, true>(acc[mi], hi, lane);
     }
-    if constexpr (std::is_same_v<W, BlockQ6_K>) {
-        load_raw_q6_tile<BN, BK, Threads>(w, ws, n0, N, K, kb);
-    } else {
-        for (int n = threadIdx.x / BK; n < BN; n += blockDim.x / BK) {
-            constexpr int block_elems = [] {
-                if constexpr (mmq_codec<W>) return W::Codec::kBlockSize;
-                else return 256;
-            }();
-            const W& src = w[static_cast<int64_t>(n0 + min(n, N - 1 - n0)) * (K / block_elems) + xsub / (block_elems / 32)];
-            constexpr int words = mmq_packed_q4<W> ? 4 : 8;
-            auto* dst = reinterpret_cast<uint4*>(ws.qs[n] + slot * words);
-            if constexpr (mmq_codec<W>) {
-                using Codec = typename W::Codec;
-                const int part = xsub % (block_elems / 32);
-                dst[0] = make_uint4(Codec::int8_word(src.packed, part, 0), Codec::int8_word(src.packed, part, 1),
-                                    Codec::int8_word(src.packed, part, 2), Codec::int8_word(src.packed, part, 3));
-                dst[1] = make_uint4(Codec::int8_word(src.packed, part, 4), Codec::int8_word(src.packed, part, 5),
-                                    Codec::int8_word(src.packed, part, 6), Codec::int8_word(src.packed, part, 7));
-                ws.scale[slot][n] = Codec::int8_scale(src.packed, part);
-            } else if constexpr (TileQ4_144<W>) {
-                using Tile = TileQ4Trait<W>;
-                mmq_copy_async<16>(dst, Tile::nibbles(src, sub));
-                if constexpr (Tile::symmetric) {
-                    const auto* scale = reinterpret_cast<const unsigned*>(src.d) + sub / 2;
-                    mmq_copy_async<4>(&ws.scale[slot][n], scale);
-                } else {
-                    const float2 scales = Tile::scales(src, sub);
-                    ws.scale[slot][n] = scales.x;
-                    ws.other[slot][n] = -scales.y;
-                }
-            } else if constexpr (std::is_same_v<W, BlockQ4_K>) {
-                // Adjacent slots stage the two aligned halves of a packed Q4_K pair.
-                mmq_copy_async<16>(dst, reinterpret_cast<const uint4*>(src.qs) + sub);
-                const float2 scales = mmq_k_scales(src, sub);
-                ws.scale[slot][n] = scales.x;
-                ws.other[slot][n] = scales.y;
-            } else if constexpr (std::is_same_v<W, BlockQ6_A>) {
-                if constexpr (BM >= 128) {
-                    const auto low = __ldg(reinterpret_cast<const uint4*>(src.ql[sub]));
-                    const auto high = __ldg(reinterpret_cast<const uint4*>(src.qh[sub / 2]));
-                    #pragma unroll
-                    for (int half = 0; half < 2; ++half) {
-                        const uint4 q = unpack_q6_a(low, high, half, sub % 2);
-                        dst[half] = make_uint4(mmq_signed_q6(q.x), mmq_signed_q6(q.y),
-                                               mmq_signed_q6(q.z), mmq_signed_q6(q.w));
-                    }
-                } else {
-                    mmq_copy_async<16>(dst, src.ql[sub]);
-                    mmq_copy_async<16>(dst + 1, src.qh[sub / 2]);
-                }
-                const float d = half_bits_to_f32(src.d);
-                const int column = n + (n & ~1);
-                ws.scale[slot][column] = d * src.scale[2 * sub];
-                ws.scale[slot][column + 2] = d * src.scale[2 * sub + 1];
-            } else if constexpr (std::is_same_v<W, BlockQ5_K>) {
-                // Adjacent slots stage the low/high halves consumed by each 32-element dot.
-                mmq_copy_async<16>(dst, reinterpret_cast<const uint4*>(src.qs) + sub);
-                mmq_copy_async<16>(dst + 1, reinterpret_cast<const uint4*>(src.qh) + sub % 2);
-                const float2 scales = mmq_k_scales(src, sub);
-                ws.scale[slot][n] = scales.x;
-                ws.other[slot][n] = scales.y;
-            } else if constexpr (std::is_same_v<W, BlockQ8_A>) {
-                auto* ptr = reinterpret_cast<const uint4*>(src.qs) + 2 * sub;
-                mmq_copy_async<16>(dst, ptr);
-                mmq_copy_async<16>(dst + 1, ptr + 1);
-                ws.scale[slot][n] = half_bits_to_f32(__ldg(src.d + sub));
-            }
-        }
-    }
-    if constexpr (async) asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
-__device__ __forceinline__ uint4 mmq_load_a(const unsigned* ptr) {
-    uint4 r;
-    unsigned shared = static_cast<unsigned>(__cvta_generic_to_shared(ptr));
-    asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "r"(shared));
-    return r;
-}
-
-__device__ __forceinline__ uint2 mmq_load_b(const unsigned* ptr) {
-    uint2 r;
-    unsigned shared = static_cast<unsigned>(__cvta_generic_to_shared(ptr));
-    asm("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
-        : "=r"(r.x), "=r"(r.y) : "r"(shared));
-    return r;
-}
-
-__device__ __forceinline__ unsigned mmq_load_packed_q4(const unsigned* ptr) {
-    unsigned q;
-    unsigned shared = static_cast<unsigned>(__cvta_generic_to_shared(ptr));
-    asm("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];" : "=r"(q) : "r"(shared));
-    return q;
-}
-
-template <typename W, int BM, int BN, int BK>
-struct MmqBuffers {
-    static constexpr bool split_scale = mmq_split_scale<W>;
-    static constexpr bool min_scale = mmq_has_min<W>;
-    static constexpr int weight_words = mmq_packed_q4<W> ? 4 : 8;
-
-    MmqTile<BM, BK, 8, min_scale> xs[2];
-    MmqTile<BN, BK, weight_words, min_scale, split_scale> ws[2];
-};
-
-template <typename W, int BM, int BN, int WN, int BK, int WM = BM / 16>
+template <typename W, int BM, int BN, int WN, int BK, int WM = BM / 16, bool Gated = false, int Stages = 2>
 __device__ __forceinline__ void mmq_q8_1_tile(const BlockQ8_1* __restrict__ x, const W* __restrict__ w,
-    float* __restrict__ y, int M, int N, int K, int m0, int n0, MmqBuffers<W, BM, BN, BK>& storage) {
-    constexpr int warps_n = BN / (WN * 8);
+    std::conditional_t<Gated, BlockQ8_1, float>* __restrict__ y, int M, int N, int K, int m0, int n0,
+    MmqBuffers<W, BM, BN, BK, Stages, Gated>& storage, bool geglu = false) {
+    static_assert(!Gated || WN == 4);
+    constexpr int fragments = Gated ? 2 * WN : WN;
+    constexpr int warps_n = BN / (fragments * 8);
     constexpr int threads = (BM / (WM * 16)) * warps_n * 32;
-    constexpr bool split_scale = MmqBuffers<W, BM, BN, BK>::split_scale;
-    constexpr bool min_scale = MmqBuffers<W, BM, BN, BK>::min_scale;
+    using Codec = WeightTileCodec<W, Gated>;
+    constexpr bool split_scale = Codec::split_scale;
+    constexpr bool min_scale = Codec::affine;
     auto& xs = storage.xs;
     auto& ws = storage.ws;
     int warp = threadIdx.x / 32;
-    int warp_n = (warp % warps_n) * (WN * 8);
+    int warp_n = (warp % warps_n) * (fragments * 8);
     int warp_m = (warp / warps_n) * (WM * 16);
     int lane = threadIdx.x % 32, group = lane / 4, word = lane % 4;
-    float4 acc[WM][WN] = {};
+    float4 acc[WM][fragments] = {};
 
-    load_mmq_tile<W, BM, BN, BK, threads>(x, w, xs[0], ws[0], m0, n0, M, N, K, 0);
-    if constexpr (mmq_async<W>) asm volatile("cp.async.wait_group 0;" ::: "memory");
-    __syncthreads();
-    for (int kb = 0; kb < K / 32; kb += BK) {
-        const auto& a = xs[(kb / BK) & 1];
-        const auto& b = ws[(kb / BK) & 1];
-        if (kb + BK < K / 32) {
-            const int next = 1 - ((kb / BK) & 1);
-            load_mmq_tile<W, BM, BN, BK, threads>(x, w, xs[next], ws[next], m0, n0, M, N, K, kb + BK);
+    const int end_k = K / 32;
+    if constexpr (Stages == 2) {
+        load_mmq_tile<W, BM, BN, BK, threads, Gated>(x, w, xs[0], ws[0], m0, n0, M, N, K, 0);
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+    }
+    for (int kb = 0; kb < end_k; kb += BK) {
+        const int stage = (kb / BK) % Stages;
+        const auto& a = xs[stage];
+        const auto& b = ws[stage];
+        const bool has_next = kb + BK < end_k;
+        if constexpr (Stages == 1) {
+            load_mmq_tile<W, BM, BN, BK, threads, Gated>(x, w, xs[0], ws[0], m0, n0, M, N, K, kb);
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+        } else if (has_next) {
+            load_mmq_tile<W, BM, BN, BK, threads, Gated>(x, w, xs[1 - stage], ws[1 - stage],
+                                                       m0, n0, M, N, K, kb + BK);
         }
 
-        #pragma unroll
+        constexpr bool unroll_slots = !Gated && (WN != 4 || Codec::q5_k) &&
+                                      (Stages == 2 || (WM < 8 && !Codec::compact_q6));
+        #pragma unroll (unroll_slots ? BK : 1)
         for (int slot = 0; slot < BK; ++slot) {
-            uint2 weights[WN];
-            float2 scales[WN], other[WN];
-            constexpr bool load_weight_pairs = split_scale && BM >= 128 && WN % 2 == 0;
-            if constexpr (load_weight_pairs) {
+            uint2 weights[fragments];
+            std::conditional_t<Codec::compact_q6, float2, float4> scales[fragments];
+            unsigned subgroup_pairs[fragments];
+            if constexpr (Codec::expanded) {
                 #pragma unroll
-                for (int ni = 0; ni < WN; ni += 2) {
+                for (int ni = 0; ni + 1 < fragments; ni += 2) {
                     const int j = warp_n + ni * 8 + lane % 8 + lane / 16 * 8;
-                    const auto q = mmq_load_a(b.qs[j] + slot * 8 + (lane / 8) % 2 * 4);
+                    const auto q = mmq_load_a(b.segment(j, slot * 2 + (lane / 8) % 2));
                     weights[ni] = make_uint2(q.x, q.y);
                     weights[ni + 1] = make_uint2(q.z, q.w);
                 }
+            } else if constexpr (Codec::packed_nibbles) {
+                #pragma unroll
+                for (int ni = 0; ni + 3 < fragments; ni += 4) {
+                    const auto q = mmq_load_a(b.segment(warp_n + ni * 8 + lane, slot));
+                    weights[ni] = Codec::unpack_nibbles(q.x);
+                    weights[ni + 1] = Codec::unpack_nibbles(q.y);
+                    weights[ni + 2] = Codec::unpack_nibbles(q.z);
+                    weights[ni + 3] = Codec::unpack_nibbles(q.w);
+                }
+                if constexpr (fragments % 4 >= 2) {
+                    constexpr int ni = fragments / 4 * 4;
+                    const auto q = mmq_load_b(b.segment(warp_n + ni * 8 + lane % 16, slot));
+                    weights[ni] = Codec::unpack_nibbles(q.x);
+                    weights[ni + 1] = Codec::unpack_nibbles(q.y);
+                }
             }
+            constexpr int loaded = Codec::expanded || Codec::packed_nibbles ? fragments / 2 * 2 : 0;
             #pragma unroll
-            for (int ni = 0; ni < WN; ++ni) {
-                int j = warp_n + ni * 8;
-                int j0 = j + word * 2, j1 = j0 + 1;
-                uint2 bv;
-                if constexpr (load_weight_pairs) {
-                    bv = weights[ni];
-                } else if constexpr (TileQ4_144<W>) {
-                    const unsigned packed = mmq_load_packed_q4(b.qs[j + lane % 8] + slot * 4);
-                    if constexpr (TileQ4Trait<W>::symmetric)
-                        bv = make_uint2(mmq_signed_q4(packed), mmq_signed_q4(packed >> 4));
-                    else
-                        bv = make_uint2(unpack_q4_words(packed, 0), unpack_q4_words(packed, 4));
-                } else if constexpr (std::is_same_v<W, BlockQ6_A> && BM < 128) {
-                    const unsigned* row = b.qs[j + lane % 8] + slot * 8;
-                    const auto low = mmq_load_packed_q4(row);
-                    const auto high = mmq_load_packed_q4(row + 4);
-                    bv = make_uint2(mmq_signed_q6(unpack_q6_a(low, high, 0, slot % 2)),
-                                    mmq_signed_q6(unpack_q6_a(low, high, 1, slot % 2)));
-                } else if constexpr (std::is_same_v<W, BlockQ4_K>) {
-                    const auto* row = b.qs[j + lane % 8] + (slot & ~1) * 4;
-                    const uint2 packed = mmq_load_b(row + ((lane / 8) % 2) * 4);
-                    const int shift = (slot & 1) * 4;
-                    bv = make_uint2((packed.x >> shift) & kNibbleMask, (packed.y >> shift) & kNibbleMask);
-                } else if constexpr (std::is_same_v<W, BlockQ5_K>) {
-                    const auto* row = b.qs[j + lane % 8] + ((slot & ~1) + (lane / 8) % 2) * 8;
-                    const uint2 packed = mmq_load_b(row);
-                    const uint2 high = mmq_load_b(row + 4);
-                    const int shift = (slot & 1) * 4;
-                    const int bit = (kb + slot) % 8;
-                    bv = make_uint2(((packed.x >> shift) & kNibbleMask) | (((high.x >> bit) & 0x01010101u) << 4),
-                                    ((packed.y >> shift) & kNibbleMask) | (((high.y >> bit) & 0x01010101u) << 4));
+            for (int ni = 0; ni < fragments; ++ni) {
+                const int j = warp_n + ni * 8;
+                if (ni >= loaded)
+                    weights[ni] = Codec::template fragment<BN, BK>(b, j + lane % 8, slot, lane);
+                const int col = j + word * 2;
+                if constexpr (Codec::compact_q6) {
+                    scales[ni] = b.base_pair(col);
+                    subgroup_pairs[ni] = b.subgroup_pair(slot, col);
                 } else {
-                    bv = mmq_load_b(b.qs[j + lane % 8] + slot * 8 + ((lane / 8) % 2) * 4);
-                }
-                weights[ni] = bv;
-                if constexpr (std::is_same_v<W, BlockQ4_A>) {
-                    int shift = (slot % 2) * 16;
-                    scales[ni] = make_float2(
-                        half_bits_to_f32(static_cast<uint16_t>(__float_as_uint(b.scale[slot][j0]) >> shift)),
-                        half_bits_to_f32(static_cast<uint16_t>(__float_as_uint(b.scale[slot][j1]) >> shift)));
-                } else if constexpr (split_scale) {
-                    // Keep the two K16 scales for each of two adjacent columns together.
-                    const auto pair = *reinterpret_cast<const float4*>(&b.scale[slot][2 * j0]);
-                    scales[ni] = make_float2(pair.x, pair.y);
-                    other[ni] = make_float2(pair.z, pair.w);
-                } else if constexpr (std::is_same_v<W, BlockQ8_A>) {
-                    scales[ni] = *reinterpret_cast<const float2*>(&b.scale[slot][j0]);
-                } else {
-                    scales[ni] = make_float2(b.scale[slot][j0], b.scale[slot][j1]);
-                }
-                if constexpr (min_scale) {
-                    other[ni] = make_float2(b.other[slot][j0], b.other[slot][j1]);
+                    scales[ni] = b.scale_pair(slot, col);
                 }
             }
             #pragma unroll
             for (int mi = 0; mi < WM; ++mi) {
                 const int row = warp_m + mi * 16;
                 const int i0 = row + group, i1 = i0 + 8;
-                const uint4 av = mmq_load_a(a.qs[row + lane % 16] + slot * 8 + (lane / 16) * 4);
+                const uint4 av = mmq_load_a(a.segment(row + lane % 16, slot * 2 + lane / 16));
                 const float ax = a.scale[slot][i0], ay = a.scale[slot][i1];
                 float sx, sy;
                 if constexpr (min_scale) {
-                    sx = a.other[slot][i0];
-                    sy = a.other[slot][i1];
+                    sx = a.sum[slot][i0];
+                    sy = a.sum[slot][i1];
                 }
                 #pragma unroll
-                for (int ni = 0; ni < WN; ++ni) {
+                for (int ni = 0; ni < fragments; ++ni) {
                     const uint2 bv = weights[ni];
                     const float bx = scales[ni].x, by = scales[ni].y;
                     int4 c;
@@ -508,9 +318,21 @@ __device__ __forceinline__ void mmq_q8_1_tile(const BlockQ8_1* __restrict__ x, c
                     if constexpr (split_scale) c = mma_s8_k16(av.x, av.y, bv.x);
                     else c = mma_s8(av.x, av.y, av.z, av.w, bv.x, bv.y);
                     auto& f = acc[mi][ni];
-                    if constexpr (split_scale) {
+                    if constexpr (Codec::compact_q6) {
                         const int4 hi = mma_s8_k16(av.z, av.w, bv.y);
-                        float hx = other[ni].x, hy = other[ni].y;
+                        const unsigned packed = subgroup_pairs[ni];
+                        const int sc0 = static_cast<int8_t>(packed);
+                        const int sc1 = static_cast<int8_t>(packed >> 8);
+                        const int sc2 = static_cast<int8_t>(packed >> 16);
+                        const int sc3 = static_cast<int8_t>(packed >> 24);
+                        // Keep the FP32 subgroup scaling order used by the expanded Q6 tile.
+                        f.x = fmaf(ax, fmaf(bx * sc1, hi.x, (bx * sc0) * c.x), f.x);
+                        f.y = fmaf(ax, fmaf(by * sc3, hi.y, (by * sc2) * c.y), f.y);
+                        f.z = fmaf(ay, fmaf(bx * sc1, hi.z, (bx * sc0) * c.z), f.z);
+                        f.w = fmaf(ay, fmaf(by * sc3, hi.w, (by * sc2) * c.w), f.w);
+                    } else if constexpr (split_scale) {
+                        const int4 hi = mma_s8_k16(av.z, av.w, bv.y);
+                        float hx = scales[ni].z, hy = scales[ni].w;
                         f.x = fmaf(ax, fmaf(hx, hi.x, bx * c.x), f.x);
                         f.y = fmaf(ax, fmaf(hy, hi.y, by * c.y), f.y);
                         f.z = fmaf(ay, fmaf(hx, hi.z, bx * c.z), f.z);
@@ -521,7 +343,7 @@ __device__ __forceinline__ void mmq_q8_1_tile(const BlockQ8_1* __restrict__ x, c
                         f.z = fmaf(ay * bx, c.z, f.z);
                         f.w = fmaf(ay * by, c.w, f.w);
                         if constexpr (min_scale) {
-                            float dx = other[ni].x, dy = other[ni].y;
+                            float dx = scales[ni].z, dy = scales[ni].w;
                             f.x = fmaf(sx, dx, f.x);
                             f.y = fmaf(sx, dy, f.y);
                             f.z = fmaf(sy, dx, f.z);
@@ -531,52 +353,102 @@ __device__ __forceinline__ void mmq_q8_1_tile(const BlockQ8_1* __restrict__ x, c
                 }
             }
         }
-        if constexpr (mmq_async<W>) asm volatile("cp.async.wait_group 0;" ::: "memory");
-        __syncthreads();
+        if (has_next) {
+            if constexpr (Stages == 2) asm volatile("cp.async.wait_group 0;" ::: "memory");
+            // All readers must finish before a subsequent load can overwrite this stage.
+            __syncthreads();
+        }
     }
-    #pragma unroll
-    for (int mi = 0; mi < WM; ++mi) {
-        int i0 = m0 + warp_m + mi * 16 + group, i1 = i0 + 8;
+    if constexpr (Gated) {
+        if (geglu) store_mmq_gated<true>(acc, y, M, N, m0 + warp_m, n0 + warp_n / 2, lane);
+        else store_mmq_gated<false>(acc, y, M, N, m0 + warp_m, n0 + warp_n / 2, lane);
+    } else {
         #pragma unroll
-        for (int ni = 0; ni < WN; ++ni) {
-            const int64_t j0 = static_cast<int64_t>(n0) + warp_n + ni * 8 + word * 2, j1 = j0 + 1;
-            const auto& f = acc[mi][ni];
-            if constexpr (BM == 128 && (split_scale || std::is_same_v<W, BlockQ8_A>)) {
-                if (N % 2 == 0 && reinterpret_cast<uintptr_t>(y) % alignof(float2) == 0) {
-                    if (i0 < M && j0 < N) *reinterpret_cast<float2*>(y + static_cast<int64_t>(i0) * N + j0) = make_float2(f.x, f.y);
-                    if (i1 < M && j0 < N) *reinterpret_cast<float2*>(y + static_cast<int64_t>(i1) * N + j0) = make_float2(f.z, f.w);
-                    continue;
+        for (int mi = 0; mi < WM; ++mi) {
+            int i0 = m0 + warp_m + mi * 16 + group, i1 = i0 + 8;
+            #pragma unroll
+            for (int ni = 0; ni < fragments; ++ni) {
+                const int64_t j0 = static_cast<int64_t>(n0) + warp_n + ni * 8 + word * 2, j1 = j0 + 1;
+                const auto& f = acc[mi][ni];
+                if constexpr (BN >= 64) {
+                    if (N % 2 == 0 && reinterpret_cast<uintptr_t>(y) % alignof(float2) == 0) {
+                        if (i0 < M && j0 < N) *reinterpret_cast<float2*>(y + static_cast<int64_t>(i0) * N + j0) = make_float2(f.x, f.y);
+                        if (i1 < M && j0 < N) *reinterpret_cast<float2*>(y + static_cast<int64_t>(i1) * N + j0) = make_float2(f.z, f.w);
+                        continue;
+                    }
                 }
+                if (i0 < M && j0 < N) y[static_cast<int64_t>(i0) * N + j0] = f.x;
+                if (i0 < M && j1 < N) y[static_cast<int64_t>(i0) * N + j1] = f.y;
+                if (i1 < M && j0 < N) y[static_cast<int64_t>(i1) * N + j0] = f.z;
+                if (i1 < M && j1 < N) y[static_cast<int64_t>(i1) * N + j1] = f.w;
             }
-            if (i0 < M && j0 < N) y[static_cast<int64_t>(i0) * N + j0] = f.x;
-            if (i0 < M && j1 < N) y[static_cast<int64_t>(i0) * N + j1] = f.y;
-            if (i1 < M && j0 < N) y[static_cast<int64_t>(i1) * N + j0] = f.z;
-            if (i1 < M && j1 < N) y[static_cast<int64_t>(i1) * N + j1] = f.w;
         }
     }
 }
 
-template <typename W, int BM, int BN, int WN, int BK = 4, int WM = BM / 16>
-__global__ void k_mmq_q8_1(const BlockQ8_1* x, const W* w, float* y, int M, int N, int K) {
-    using Buffers = MmqBuffers<W, BM, BN, BK>;
-    int mt = blockIdx.y;
-    int nt = blockIdx.x;
-    if constexpr (BM == 128 && (mmq_split_scale<W> || std::is_same_v<W, BlockQ8_A>)) {
+template <typename W, int BM>
+__device__ __forceinline__ void mmq_swizzle(int& mt, int& nt, int rows_total, int cols_total) {
+    if constexpr (BM >= 64 && (WeightTileCodec<W>::affine || WeightTileCodec<W>::split_scale ||
+                               std::is_same_v<W, BlockQ8_A>)) {
         // Schedule nearby CTAs on the same weight rows before advancing across N.
         constexpr int rows_per_group = 4;
         const int first = mt / rows_per_group * rows_per_group;
-        const int rows = min(rows_per_group, static_cast<int>(gridDim.y) - first);
-        const int64_t tile = static_cast<int64_t>(mt - first) * gridDim.x + nt;
+        const int rows = min(rows_per_group, rows_total - first);
+        const int64_t tile = static_cast<int64_t>(mt - first) * cols_total + nt;
         mt = first + static_cast<int>(tile % rows);
         nt = static_cast<int>(tile / rows);
     }
+}
+
+template <typename W, int BM, int BN, int WN, int BK = 4, int WM = BM / 16, int Stages = 2>
+__device__ __forceinline__ void mmq_q8_1_block(const BlockQ8_1* x, const W* w, float* y, int M, int N, int K) {
+    using Buffers = MmqBuffers<W, BM, BN, BK, Stages>;
+    int mt = blockIdx.y;
+    int nt = blockIdx.x;
+    mmq_swizzle<W, BM>(mt, nt, gridDim.y, gridDim.x);
     if constexpr (sizeof(Buffers) > 48 * 1024) {
         extern __shared__ __align__(16) unsigned char mmq_smem[];
         auto& storage = *reinterpret_cast<Buffers*>(mmq_smem);
-        mmq_q8_1_tile<W, BM, BN, WN, BK, WM>(x, w, y, M, N, K, mt * BM, nt * BN, storage);
+        mmq_q8_1_tile<W, BM, BN, WN, BK, WM, false, Stages>(x, w, y, M, N, K, mt * BM, nt * BN, storage);
     } else {
         __shared__ Buffers storage;
-        mmq_q8_1_tile<W, BM, BN, WN, BK, WM>(x, w, y, M, N, K, mt * BM, nt * BN, storage);
+        mmq_q8_1_tile<W, BM, BN, WN, BK, WM, false, Stages>(x, w, y, M, N, K, mt * BM, nt * BN, storage);
+    }
+}
+
+template <typename W, int BM, int BN, int WN, int BK, int WM, int Stages>
+__global__ void k_mmq_q8_1(const BlockQ8_1* x, const W* w, float* y, int M, int N, int K) {
+    mmq_q8_1_block<W, BM, BN, WN, BK, WM, Stages>(x, w, y, M, N, K);
+}
+
+template <typename W, int BM, int BN, int WN, int BK, int WM, int Stages>
+__global__ __maxnreg__(128) void k_mmq_q8_1_wide(const BlockQ8_1* x, const W* w, float* y, int M, int N, int K) {
+    mmq_q8_1_block<W, BM, BN, WN, BK, WM, Stages>(x, w, y, M, N, K);
+}
+
+template <typename W, int BM, int BN, int WN, int BK, int WM, int Stages>
+constexpr auto mmq_kernel() {
+    // The 256-thread wide tile can fit two CTAs within the register budget.
+    // Q6 keeps its natural register allocation to avoid spills.
+    if constexpr (Stages == 1 && WM == 8 && !WeightTileCodec<W>::compact_q6)
+        return k_mmq_q8_1_wide<W, BM, BN, WN, BK, WM, Stages>;
+    else
+        return k_mmq_q8_1<W, BM, BN, WN, BK, WM, Stages>;
+}
+
+template <typename W, int BM, int InterTile, int WM>
+__global__ void k_mmq_gated_q8_1(const BlockQ8_1* x, const W* w, BlockQ8_1* y,
+    int M, int inter_dim, int K, bool geglu) {
+    using Buffers = MmqBuffers<W, BM, 2 * InterTile, 4, 2, true>;
+    const int m = blockIdx.y * BM;
+    const int n = blockIdx.x * InterTile;
+    if constexpr (sizeof(Buffers) > 48 * 1024) {
+        extern __shared__ __align__(16) unsigned char gated_smem[];
+        auto& storage = *reinterpret_cast<Buffers*>(gated_smem);
+        mmq_q8_1_tile<W, BM, 2 * InterTile, 4, 4, WM, true>(x, w, y, M, inter_dim, K, m, n, storage, geglu);
+    } else {
+        __shared__ Buffers storage;
+        mmq_q8_1_tile<W, BM, 2 * InterTile, 4, 4, WM, true>(x, w, y, M, inter_dim, K, m, n, storage, geglu);
     }
 }
 
@@ -598,106 +470,211 @@ __global__ void k_mmq_q4_a_and_q8_a(const BlockQ8_1* x, const BlockQ4_A* w4, con
     }
 }
 
-template <typename W, int BM, int BN, int WN, int BK = 4, int WM = BM / 16>
-void launch_mmq_tile(const BlockQ8_1* x, const W* w, float* y, int M, int N, int K, cudaStream_t stream) {
-    constexpr int threads = (BM / (WM * 16)) * (BN / (WN * 8)) * 32;
-    const dim3 grid = matrix_grid(M, N, BM, BN);
-    constexpr int bytes = sizeof(MmqBuffers<W, BM, BN, BK>);
-    constexpr int dynamic_bytes = bytes > 48 * 1024 ? bytes : 0;
-    if constexpr (dynamic_bytes > 0) {
-        static thread_local int configured_device = -1;
+template <int SharedBytes, class Configure>
+bool mmq_shared_available(Configure configure) {
+    if constexpr (SharedBytes <= 48 * 1024) {
+        return true;
+    } else {
+        static thread_local unsigned long long configured_context = 0;
         static thread_local bool fits = false;
-        int device = 0;
-        FUSIONRT_CUDA_CHECK(cudaGetDevice(&device));
-        if (configured_device != device) {
-            int limit = 0;
+        const auto context = cuda_context_id();
+        if (configured_context != context) {
+            int device = 0, limit = 0;
+            FUSIONRT_CUDA_CHECK(cudaGetDevice(&device));
             FUSIONRT_CUDA_CHECK(cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-            fits = dynamic_bytes <= limit;
-            if (fits) {
-                FUSIONRT_CUDA_CHECK(cudaFuncSetAttribute(k_mmq_q8_1<W, BM, BN, WN, BK, WM>,
-                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, dynamic_bytes));
-            }
-            configured_device = device;
+            const bool supported = SharedBytes <= limit;
+            if (supported) FUSIONRT_CUDA_CHECK(configure(SharedBytes));
+            fits = supported;
+            configured_context = context;
         }
-        if (!fits) {
-            launch_mmq_tile<W, 64, 64, 2, 4, 2>(x, w, y, M, N, K, stream);
-            return;
-        }
+        return fits;
     }
-    k_mmq_q8_1<W, BM, BN, WN, BK, WM><<<grid, threads, dynamic_bytes, stream>>>(x, w, y, M, N, K);
 }
 
-template <typename W, MmqTileConfig Config>
-constexpr bool mmq_tile_compiled() {
+template <typename W, int InterTile>
+bool configure_gated_mmq() {
+    constexpr int bytes = sizeof(MmqBuffers<W, 64, 2 * InterTile, 4, 2, true>);
+    static_assert(InterTile != 32 || bytes <= 48 * 1024);
+    return mmq_shared_available<bytes>([](int size) {
+        return cudaFuncSetAttribute(k_mmq_gated_q8_1<W, 64, InterTile, 1>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, size);
+    });
+}
+
+template <typename W, int InterTile>
+bool try_launch_gated_mmq(const BlockQ8_1* x, const W* w, BlockQ8_1* out, int M, int N, int K,
+                          bool geglu, cudaStream_t stream) {
+    constexpr int BM = 64, WM = 1, threads = (BM / 16) * InterTile;
+    constexpr int bytes = sizeof(MmqBuffers<W, BM, 2 * InterTile, 4, 2, true>);
+    constexpr int dynamic_bytes = bytes > 48 * 1024 ? bytes : 0;
+    if (!configure_gated_mmq<W, InterTile>()) return false;
+    const dim3 grid = matrix_grid(M, N, BM, InterTile);
+    k_mmq_gated_q8_1<W, BM, InterTile, WM><<<grid, threads, dynamic_bytes, stream>>>(x, w, out, M, N, K, geglu);
+    return true;
+}
+
+// The WeightCodec path has its own fixed static-shared kernels.
+template <typename W, int BM, int BN, int WN, int WM = BM / 16>
+void launch_codec_mmq_tile(const BlockQ8_1* x, const W* w, float* y, int M, int N, int K, cudaStream_t stream) {
+    static_assert(sizeof(MmqBuffers<W, BM, BN, 4>) <= 48 * 1024);
+    constexpr int threads = (BM / (WM * 16)) * (BN / (WN * 8)) * 32;
+    constexpr auto kernel = mmq_kernel<W, BM, BN, WN, 4, WM, 2>();
+    kernel<<<matrix_grid(M, N, BM, BN), threads, 0, stream>>>(x, w, y, M, N, K);
+}
+
+template <class W> struct TunedMmqFormat;
+
+#define FUSIONRT_MMQ_FORMAT(dtype, block, stem, alignment, wide) \
+    template <> struct TunedMmqFormat<block> { \
+        static constexpr DType type = DType::dtype; \
+        static constexpr bool wide_menu = wide; \
+    };
+FUSIONRT_TUNED_MMQ_FORMATS(FUSIONRT_MMQ_FORMAT)
+#undef FUSIONRT_MMQ_FORMAT
+
+template <class Fn>
+void visit_tuned_mmq(DType type, Fn&& fn) {
+    switch (type) {
+#define FUSIONRT_MMQ_VISIT(dtype, block, stem, alignment, wide) \
+        case DType::dtype: return fn.template operator()<block>();
+        FUSIONRT_TUNED_MMQ_FORMATS(FUSIONRT_MMQ_VISIT)
+#undef FUSIONRT_MMQ_VISIT
+        default: return;
+    }
+}
+
+template <typename W>
+struct MmqCandidate {
+    int shared = 0;
+    int (*probe)(int) = nullptr;
+    void (*launch)(const BlockQ8_1*, const W*, float*, int, int, int, cudaStream_t) = nullptr;
+};
+
+template <typename W, MmqTileConfig Config, bool Compiled = true>
+constexpr MmqCandidate<W> mmq_candidate() {
+    if constexpr (!Compiled) {
+        return {};
+    } else {
+        constexpr auto t = cost_detail::mmq_tiles[static_cast<unsigned>(Config)];
+        constexpr int threads = t.warps() * 32;
+        constexpr int bytes = sizeof(MmqBuffers<W, t.m, t.n, t.k_groups, t.stages>);
+        constexpr int dynamic = bytes > 48 * 1024 ? bytes : 0;
+        static_assert(t.stages != 1 || dynamic == 0);
+        static_assert(Config != MmqTileConfig::M16N32 || dynamic == 0);
+        constexpr auto kernel = mmq_kernel<W, t.m, t.n, t.warp_n, t.k_groups, t.warp_m, t.stages>();
+        return {bytes,
+            [](int optin) {
+                if (bytes > optin) return 0;
+                if constexpr (dynamic > 0) {
+                    FUSIONRT_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dynamic));
+                }
+                int active = 0;
+                FUSIONRT_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, threads, dynamic));
+                return active;
+            },
+            [](const BlockQ8_1* x, const W* w, float* y, int M, int N, int K, cudaStream_t stream) {
+                constexpr auto tile = cost_detail::mmq_tiles[static_cast<unsigned>(Config)];
+                kernel<<<matrix_grid(M, N, tile.m, tile.n), threads, dynamic, stream>>>(x, w, y, M, N, K);
+            }};
+    }
+}
+
+template <typename W>
+constexpr auto mmq_candidate_table() {
     using enum MmqTileConfig;
-    constexpr bool wide = std::is_same_v<W, BlockQ4_KA> || std::is_same_v<W, BlockQ5_K> ||
-                          mmq_split_scale<W> || std::is_same_v<W, BlockQ8_A>;
-    switch (Config) {
-        case M128N96: case M128N128: return wide;
-        case M128N64: case M64N64: return wide;
-        case M64N128: return std::is_same_v<W, BlockQ4_A>;
-        case M64N64K256: return std::is_same_v<W, BlockQ8_A>;
-        case M64N64W1: return std::is_same_v<W, BlockQ4_K>;
-        default: return true;
-    }
+    constexpr bool wide = TunedMmqFormat<W>::wide_menu;
+    constexpr bool q8 = std::is_same_v<W, BlockQ8_A>;
+    constexpr bool reuse = std::is_same_v<W, BlockQ4_KA> || q8;
+    constexpr bool n128 = std::is_same_v<W, BlockQ4_A> || (wide && !TileQ4_144<W> && !WeightTileCodec<W>::q6_k);
+    std::array<MmqCandidate<W>, std::size(cost_detail::mmq_tiles)> candidates{};
+    auto add = [&]<MmqTileConfig Tile, bool Compiled = true> {
+        candidates[static_cast<unsigned>(Tile)] = mmq_candidate<W, Tile, Compiled>();
+    };
+    add.template operator()<M16N32>();
+    add.template operator()<M32N32>();
+    add.template operator()<M32N64>();
+    add.template operator()<M64N32>();
+    add.template operator()<M64N64, wide>();
+    add.template operator()<M64N64K256, q8>();
+    add.template operator()<M64N64W1, std::is_same_v<W, BlockQ4_K>>();
+    add.template operator()<M64N128, n128>();
+    add.template operator()<M128N64, wide>();
+    add.template operator()<M128N96, wide>();
+    add.template operator()<M128N128, wide>();
+    add.template operator()<M128N96Reuse, reuse>();
+    add.template operator()<M128N128Reuse, reuse>();
+    add.template operator()<M64N128Single, wide>();
+    add.template operator()<M128N64Single, wide>();
+    add.template operator()<M128N96Single, wide>();
+    add.template operator()<M128N128Single, wide>();
+    add.template operator()<M128N128SingleW2, wide>();
+    return candidates;
 }
 
-template <typename W, size_t... I>
-constexpr auto mmq_tile_menu(std::index_sequence<I...>) {
-    struct Menu {
-        unsigned mask;
-        int shared[sizeof...(I)];
-    };
-    constexpr auto& tiles = cost_detail::mmq_tiles;
-    return Menu{
-        (0u | ... | (mmq_tile_compiled<W, static_cast<MmqTileConfig>(I)>() ? 1u << I : 0u)),
-        {sizeof(MmqBuffers<W, tiles[I].m, tiles[I].n, tiles[I].k_groups>)...},
-    };
+template <typename W>
+constexpr auto mmq_candidates = mmq_candidate_table<W>();
+
+template <typename W>
+const cost_detail::MmqResidency& mmq_residency() {
+    static thread_local unsigned long long cached_context = 0;
+    static thread_local cost_detail::MmqResidency residency;
+    const auto context = cuda_context_id();
+    if (context != cached_context) {
+        // Direct capture callers use the same occupancy and shared-memory setup as eager.
+        int device = 0, optin = 0;
+        FUSIONRT_CUDA_CHECK(cudaGetDevice(&device));
+        FUSIONRT_CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+        std::array<int, std::size(cost_detail::mmq_tiles)> active_ctas{};
+        for (size_t i = 0; i < mmq_candidates<W>.size(); ++i) {
+            const auto& candidate = mmq_candidates<W>[i];
+            active_ctas[i] = candidate.probe ? candidate.probe(optin) : 0;
+        }
+        residency.active_ctas = active_ctas;
+        cached_context = context;
+    }
+    return residency;
 }
 
 template <typename W>
 void launch_mmq(const void* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream,
                 const CostHardware& hw) {
-    if constexpr (mmq_split_scale<W> || std::is_same_v<W, BlockQ8_A>) {
+    if constexpr (WeightTileCodec<W>::split_scale || std::is_same_v<W, BlockQ8_A>) {
         if (M < 0 || N < 0) throw std::invalid_argument("Invalid MMQ output dimensions");
         if (M == 0 || N == 0) return;
-        if (K <= 0 || K % 256 != 0) throw std::invalid_argument("MMQ K must be a positive multiple of 256");
-        constexpr size_t weight_alignment = std::is_same_v<W, BlockQ6_K> ? 2 : 16;
-        if (!x || !w || !y || reinterpret_cast<uintptr_t>(x) % alignof(BlockQ8_1) != 0 ||
-            reinterpret_cast<uintptr_t>(w) % weight_alignment != 0 ||
-            reinterpret_cast<uintptr_t>(y) % alignof(float) != 0) {
-            throw std::invalid_argument("Missing or misaligned MMQ buffer");
-        }
     } else if (M <= 0 || N <= 0 || K <= 0) {
         return;
     }
+    if (K <= 0 || K % WeightTileCodec<W>::block_size != 0)
+        throw std::invalid_argument("MMQ K must contain complete weight blocks");
+    constexpr size_t weight_alignment = cost_detail::mmq_weight_alignment(TunedMmqFormat<W>::type);
+    if (!x || !w || !y || reinterpret_cast<uintptr_t>(x) % alignof(BlockQ8_1) != 0 ||
+        reinterpret_cast<uintptr_t>(w) % weight_alignment != 0 ||
+        reinterpret_cast<uintptr_t>(y) % alignof(float) != 0) {
+        throw std::invalid_argument("Missing or misaligned MMQ buffer");
+    }
     auto* qx = static_cast<const BlockQ8_1*>(x);
     auto* qw = static_cast<const W*>(w);
-    constexpr auto menu = mmq_tile_menu<W>(std::make_index_sequence<std::size(cost_detail::mmq_tiles)>{});
-    constexpr bool wide = mmq_tile_compiled<W, MmqTileConfig::M128N64>() ||
-                          mmq_tile_compiled<W, MmqTileConfig::M64N128>();
-    const auto tile = select_mmq_tile(hw, M, N, K, sizeof(W), wide, mmq_async<W>, menu.mask, menu.shared);
-
-    auto launch = [&]<MmqTileConfig Config> {
-        if constexpr (mmq_tile_compiled<W, Config>()) {
-            constexpr auto t = cost_detail::mmq_tiles[static_cast<unsigned>(Config)];
-            launch_mmq_tile<W, t.m, t.n, t.warp_n, t.k_groups, t.warp_m>(qx, qw, y, M, N, K, stream);
+    constexpr auto& candidates = mmq_candidates<W>;
+    constexpr auto menu = [] {
+        struct Menu {
+            unsigned mask = 0;
+            std::array<int, std::size(cost_detail::mmq_tiles)> shared{};
+        } result;
+        for (size_t i = 0; i < mmq_candidates<W>.size(); ++i) {
+            result.shared[i] = mmq_candidates<W>[i].shared;
+            if (result.shared[i] > 0) result.mask |= 1u << i;
         }
-    };
-    using enum MmqTileConfig;
-    switch (tile) {
-        case M16N32:   return launch.template operator()<M16N32>();
-        case M32N32:   return launch.template operator()<M32N32>();
-        case M32N64:   return launch.template operator()<M32N64>();
-        case M64N32:   return launch.template operator()<M64N32>();
-        case M64N64:   return launch.template operator()<M64N64>();
-        case M64N64K256: return launch.template operator()<M64N64K256>();
-        case M64N64W1: return launch.template operator()<M64N64W1>();
-        case M64N128:  return launch.template operator()<M64N128>();
-        case M128N64:  return launch.template operator()<M128N64>();
-        case M128N96:  return launch.template operator()<M128N96>();
-        case M128N128: return launch.template operator()<M128N128>();
-    }
+        return result;
+    }();
+    constexpr auto dtype = TunedMmqFormat<W>::type;
+    constexpr bool wide = TunedMmqFormat<W>::wide_menu || std::is_same_v<W, BlockQ4_A>;
+    const auto& residency = mmq_residency<W>();
+    const auto tile = select_mmq_tile(hw, M, N, K, sizeof(W), wide, true, menu.mask, menu.shared.data(),
+                                      dtype, &residency);
+    if (tile == MmqTileConfig::Invalid)
+        throw std::runtime_error("No eligible CUDA MMQ tile for the requested shape and shared memory limit");
+    const auto id = static_cast<unsigned>(tile);
+    candidates[id].launch(qx, qw, y, M, N, K, stream);
 }
 
 __global__ void k_dequant_q8_a_to_f16(const BlockQ8_A* __restrict__ w, half* __restrict__ out, int N, int K) {
@@ -843,6 +820,10 @@ template void launch_wmma<10, false>(const float*, const float*, const void*, fl
 
 void launch_mmq_q4_a_and_q8_a(const BlockQ8_1* x, const BlockQ4_A* w4, const BlockQ8_A* w8,
                               float* y4, float* y8, int M, int N4, int N8, int K, cudaStream_t stream) {
+    if (K <= 0 || K % 256 != 0)
+        throw std::invalid_argument("Fused MMQ requires complete K256 blocks");
+    if (M <= 0 || N4 <= 0 || N8 <= 0 || N8 > 64)
+        throw std::invalid_argument("Invalid fused MMQ dimensions");
     const auto q4_tiles = cost_detail::ceil_div(N4, 128);
     const auto q4_blocks = q4_tiles * cost_detail::ceil_div(M, 64);
     const auto blocks = q4_blocks + cost_detail::ceil_div(M, 16);
@@ -854,25 +835,68 @@ void launch_mmq_q4_a_and_q8_a(const BlockQ8_1* x, const BlockQ4_A* w4, const Blo
 
 }  // namespace matmul
 
+// Prepare exactly the kernels the model's prefill/verification graph can use.
+void prepare_mmq_capture(DType dtype, bool gated) {
+    auto prepare = [&]<typename W> {
+        mmq_residency<W>();
+        if constexpr (WeightTileCodec<W>::segments == 1 || std::is_same_v<W, BlockQ8_A>) {
+            if (gated) configure_gated_mmq<W, 64>();
+        }
+    };
+    visit_tuned_mmq(dtype, prepare);
+}
+
 void mmq_q4_a_q8_1(const void* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream,
                      const CostHardware& hw) {
     launch_mmq<BlockQ4_A>(x, w, y, M, N, K, stream, hw);
 }
 
+void mmq_gated_q8_1(const void* x_q8, const void* w, DType weight_dtype, void* out_q8,
+                    int M, int inter_dim, int K, bool geglu, cudaStream_t stream) {
+    if (M < 0 || inter_dim < 0) throw std::invalid_argument("Invalid gated MMQ output dimensions");
+    if (M == 0 || inter_dim == 0) return;
+    if (inter_dim % 32 != 0 || K <= 0 || K % 256 != 0)
+        throw std::invalid_argument("Gated MMQ requires inter_dim divisible by 32 and K divisible by 256");
+    const size_t weight_alignment = cost_detail::mmq_weight_alignment(weight_dtype);
+    if (!weight_alignment) throw std::invalid_argument("Unsupported gated MMQ weight type");
+    if (!x_q8 || !w || !out_q8 || reinterpret_cast<uintptr_t>(x_q8) % alignof(BlockQ8_1) != 0 ||
+        reinterpret_cast<uintptr_t>(w) % weight_alignment != 0 ||
+        reinterpret_cast<uintptr_t>(out_q8) % alignof(BlockQ8_1) != 0)
+        throw std::invalid_argument("Missing or misaligned gated MMQ buffer");
+
+    const auto* x = static_cast<const BlockQ8_1*>(x_q8);
+    auto* out = static_cast<BlockQ8_1*>(out_q8);
+    auto launch = [&]<class W> {
+        const auto* weights = static_cast<const W*>(w);
+        if constexpr (WeightTileCodec<W>::segments == 1 || std::is_same_v<W, BlockQ8_A>) {
+            if (M >= 64 && inter_dim >= 64 &&
+                try_launch_gated_mmq<W, 64>(x, weights, out, M, inter_dim, K, geglu, stream)) return;
+        }
+        try_launch_gated_mmq<W, 32>(x, weights, out, M, inter_dim, K, geglu, stream);
+    };
+    visit_tuned_mmq(weight_dtype, launch);
+}
+
 void codec_mmq_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,
                      cudaStream_t stream) {
     if (M <= 0 || N <= 0 || K <= 0) return;
-    visit_weight_codec(dtype, [&]<class Codec>() {
-        if constexpr (Codec::kHasInt8Sub32) {
-            if (K % Codec::kBlockSize) throw std::invalid_argument("Invalid WeightCodec MMQ column count");
-            using W = MmqCodecBlock<Codec>;
-            const auto* qx = static_cast<const BlockQ8_1*>(x);
-            const auto* qw = static_cast<const W*>(w);
-            if (M <= 16) launch_mmq_tile<W, 16, 32, 1>(qx, qw, y, M, N, K, stream);
-            else if (M <= 32) launch_mmq_tile<W, 32, 64, 2>(qx, qw, y, M, N, K, stream);
-            else launch_mmq_tile<W, 64, 64, 2, 4, 2>(qx, qw, y, M, N, K, stream);
-        } else throw std::invalid_argument("WeightCodec has no INT8 MMQ basis");
-    });
+    auto launch = [&]<class W> {
+        if (K % WeightTileCodec<W>::block_size)
+            throw std::invalid_argument("Invalid WeightCodec MMQ column count");
+        const auto* qx = static_cast<const BlockQ8_1*>(x);
+        const auto* qw = static_cast<const W*>(w);
+        if (M <= 16) launch_codec_mmq_tile<W, 16, 32, 1>(qx, qw, y, M, N, K, stream);
+        else if (M <= 32) launch_codec_mmq_tile<W, 32, 64, 2>(qx, qw, y, M, N, K, stream);
+        else launch_codec_mmq_tile<W, 64, 64, 2, 2>(qx, qw, y, M, N, K, stream);
+    };
+    switch (dtype) {
+        case DType::Q4_0: return launch.template operator()<BlockQ4_0>();
+        case DType::Q4_1: return launch.template operator()<BlockQ4_1>();
+        case DType::Q8_0: return launch.template operator()<BlockQ8_0>();
+        default: return visit_weight_codec(dtype, [&]<class Codec> {
+            launch.template operator()<MmqCodecBlock<Codec>>();
+        });
+    }
 }
 
 void mmq_q8_a_q8_1(const void* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream,

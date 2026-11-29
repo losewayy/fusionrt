@@ -17,11 +17,28 @@ FusionModel::FusionModel(HybridModelConfig cfg) : cfg_(std::move(cfg))
 {}
 
 #ifdef FUSIONRT_ENABLE_CUDA
-FusionModel::~FusionModel() = default;
+FusionModel::~FusionModel() {
+    const CudaDeviceGuard device(cuda_driver_context_, std::nothrow);
+    executor_.reset();
+    sessions_.reset();
+    weights_.reset();
+}
 
-static CudaLoadHooks load_hooks(CudaSessionManager& sessions, CudaExecutor& executor) {
+void FusionModel::require_cuda_context(const CudaContext& ctx) const {
+    if (cuda_context_id_ != ctx.instance_id())
+        throw std::invalid_argument("CUDA model belongs to a different context or is not loaded");
+}
+
+void FusionModel::bind_cuda_context(const CudaContext& ctx) {
+    if (cuda_context_id_) require_cuda_context(ctx);
+    cuda_context_id_ = ctx.instance_id();
+    cuda_driver_context_ = ctx.driver_context();
+}
+
+static CudaLoadHooks load_hooks(CudaSessionManager& sessions, CudaExecutor& executor,
+                                const std::function<void()>& bind) {
     return {
-        [&] { sessions.release_cuda_sessions(); },
+        [bind, &sessions] { bind(); sessions.release_cuda_sessions(); },
         [&](DType dtype, size_t budget) { sessions.configure_placement(dtype, budget); },
         [&](CudaArena& arena, int hidden, int vocab, int context) {
             executor.allocate_workspace(arena, hidden, vocab, context);
@@ -32,54 +49,135 @@ static CudaLoadHooks load_hooks(CudaSessionManager& sessions, CudaExecutor& exec
 }
 
 void FusionModel::init_synthetic(CudaContext& ctx, uint64_t seed) {
-    weights_->init_synthetic(ctx, seed, load_hooks(*sessions_, *executor_));
+    const std::lock_guard lock(cuda_mutex_);
+    if (cuda_context_id_) require_cuda_context(ctx);
+    const auto runtime = ctx.lock_runtime();
+    const auto device = ctx.activate();
+    weights_->init_synthetic(ctx, seed, load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
 }
 
 bool FusionModel::load_gguf(CudaContext& ctx, const std::string& path, std::string* err, int context, bool own_weights) {
+    const std::lock_guard lock(cuda_mutex_);
+    const auto runtime = ctx.lock_runtime();
+    if (cuda_context_id_ && cuda_context_id_ != ctx.instance_id()) {
+        if (err) *err = "CUDA model belongs to a different context";
+        return false;
+    }
+    const auto device = ctx.activate();
     return weights_->load_gguf(ctx, path, err, context, own_weights, sessions_->load_settings(),
-                               load_hooks(*sessions_, *executor_));
+                               load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
 }
 
 bool FusionModel::load_safetensors(CudaContext& ctx, const std::string& path, std::string* err, int context) {
+    const std::lock_guard lock(cuda_mutex_);
+    const auto runtime = ctx.lock_runtime();
+    if (cuda_context_id_ && cuda_context_id_ != ctx.instance_id()) {
+        if (err) *err = "CUDA model belongs to a different context";
+        return false;
+    }
+    const auto device = ctx.activate();
     return weights_->load_safetensors(ctx, path, err, context, sessions_->load_settings(),
-                                      load_hooks(*sessions_, *executor_));
+                                      load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
 }
 
-void FusionModel::set_num_slots(int n) { sessions_->set_num_slots(n); }
-int FusionModel::num_slots() const { return sessions_->num_slots(); }
-void FusionModel::set_kv_vram_budget_bytes(size_t bytes) { sessions_->set_kv_vram_budget_bytes(bytes); }
-void FusionModel::set_kv_host_budget_bytes(size_t bytes) { sessions_->set_kv_host_budget_bytes(bytes); }
-void FusionModel::set_kv_commitment_tokens(int tokens) { sessions_->set_kv_commitment_tokens(tokens); }
-void FusionModel::enable_native_mtp(bool enabled) { weights_->enable_native_mtp(enabled); }
-bool FusionModel::has_native_mtp() const { return sessions_->initialized() && weights_->has_native_mtp(); }
-void FusionModel::validate_cuda_kv_capacity(int tokens) const { sessions_->validate_cuda_kv_capacity(tokens); }
-void FusionModel::set_moe_gpu_experts(int count) { weights_->set_moe_gpu_experts(count); }
-void FusionModel::reset_kv_and_state(CudaContext& ctx) { sessions_->reset_kv_and_state(ctx); }
-int FusionModel::cuda_max_active_tokens() const { return sessions_->cuda_max_active_tokens(); }
-DType FusionModel::cuda_kv_dtype() const { return sessions_->dtype(); }
-bool FusionModel::recommended_cuda_graph() const { return weights_->recommended_cuda_graph(); }
+void FusionModel::set_num_slots(int n) {
+    const std::lock_guard lock(cuda_mutex_);
+    std::optional<CudaDeviceGuard> device;
+    if (cuda_driver_context_) device.emplace(cuda_driver_context_);
+    sessions_->set_num_slots(n);
+}
+int FusionModel::num_slots() const {
+    const std::lock_guard lock(cuda_mutex_);
+    return sessions_->num_slots();
+}
+void FusionModel::set_kv_vram_budget_bytes(size_t bytes) {
+    const std::lock_guard lock(cuda_mutex_);
+    sessions_->set_kv_vram_budget_bytes(bytes);
+}
+void FusionModel::set_kv_host_budget_bytes(size_t bytes) {
+    const std::lock_guard lock(cuda_mutex_);
+    sessions_->set_kv_host_budget_bytes(bytes);
+}
+void FusionModel::set_kv_commitment_tokens(int tokens) {
+    const std::lock_guard lock(cuda_mutex_);
+    sessions_->set_kv_commitment_tokens(tokens);
+}
+void FusionModel::enable_native_mtp(bool enabled) {
+    const std::lock_guard lock(cuda_mutex_);
+    weights_->enable_native_mtp(enabled);
+}
+bool FusionModel::has_native_mtp() const {
+    const std::lock_guard lock(cuda_mutex_);
+    return sessions_->initialized() && weights_->has_native_mtp();
+}
+void FusionModel::validate_cuda_kv_capacity(int tokens) const {
+    const std::lock_guard lock(cuda_mutex_);
+    sessions_->validate_cuda_kv_capacity(tokens);
+}
+void FusionModel::set_moe_gpu_experts(int count) {
+    const std::lock_guard lock(cuda_mutex_);
+    weights_->set_moe_gpu_experts(count);
+}
+void FusionModel::reset_kv_and_state(CudaContext& ctx) {
+    const std::lock_guard lock(cuda_mutex_);
+    const auto runtime = ctx.lock_runtime();
+    require_cuda_context(ctx);
+    const auto device = ctx.activate();
+    sessions_->reset_kv_and_state(ctx);
+}
+int FusionModel::cuda_max_active_tokens() const {
+    const std::lock_guard lock(cuda_mutex_);
+    return sessions_->cuda_max_active_tokens();
+}
+DType FusionModel::cuda_kv_dtype() const {
+    const std::lock_guard lock(cuda_mutex_);
+    return sessions_->dtype();
+}
+bool FusionModel::recommended_cuda_graph() const {
+    const std::lock_guard lock(cuda_mutex_);
+    return weights_->recommended_cuda_graph();
+}
 const std::vector<CudaDenseGQALayer>& FusionModel::dense_layers() const { return weights_->dense_layers(); }
 const std::vector<CudaGatedDeltaNetLayer>& FusionModel::gdn_layers() const { return weights_->gdn_layers(); }
 const std::vector<CudaSparseMoELayer>& FusionModel::moe_layers() const { return weights_->moe_layers(); }
-size_t FusionModel::cuda_borrowed_expert_bytes() const { return sessions_->borrowed_bytes(); }
+size_t FusionModel::cuda_borrowed_expert_bytes() const {
+    const std::lock_guard lock(cuda_mutex_);
+    return sessions_->borrowed_bytes();
+}
 const MiniGraph& FusionModel::raw_ir_graph() const { return weights_->raw_ir(); }
 const MiniGraph& FusionModel::fused_ir_graph() const { return weights_->fused_ir(); }
-void FusionModel::rebuild_cuda_ir() { weights_->rebuild_ir(); }
+void FusionModel::rebuild_cuda_ir() {
+    const std::lock_guard lock(cuda_mutex_);
+    weights_->rebuild_ir();
+}
 int FusionModel::prefill_batch_limit(CudaContext& ctx, bool verify) const {
+    const std::lock_guard lock(cuda_mutex_);
+    const auto runtime = ctx.lock_runtime();
+    require_cuda_context(ctx);
     return executor_->prefill_batch_limit(ctx, verify);
 }
 
 void FusionModel::set_device_profile(CudaContext& ctx, const DeviceProfile& profile) {
+    const std::lock_guard lock(cuda_mutex_);
+    const auto runtime = ctx.lock_runtime();
+    if (cuda_context_id_) require_cuda_context(ctx);
+    const auto device = ctx.activate();
     weights_->set_device_profile(ctx, profile);
     executor_->invalidate_capture();
     sessions_->clear_histories();
 }
 
 ModelMemory FusionModel::cuda_cache_memory() const {
+    const std::lock_guard lock(cuda_mutex_);
+
     return sessions_->cache_memory();
 }
 
 ModelMemory FusionModel::inspect_cuda(CudaContext& ctx) {
+    const std::lock_guard lock(cuda_mutex_);
+    const auto runtime = ctx.lock_runtime();
+    require_cuda_context(ctx);
+    const auto device = ctx.activate();
     sessions_->require_loaded();
     auto result = cuda_cache_memory();
     weights_->inspect_cuda(ctx, result);
@@ -89,6 +187,10 @@ ModelMemory FusionModel::inspect_cuda(CudaContext& ctx) {
 
 std::vector<float> FusionModel::forward_token_cuda(CudaContext& ctx, int32_t token_id, int pos,
                                                    bool use_fused, bool use_graph) {
+    const std::lock_guard lock(cuda_mutex_);
+    const auto runtime = ctx.lock_runtime();
+    require_cuda_context(ctx);
+    const auto device = ctx.activate();
     if (pos < 0 || pos >= cfg_.dense.max_seq_len) throw std::invalid_argument("Token position exceeds context");
     validate_token_id(token_id, pos, cfg_.vocab_size);
     sessions_->clear_cuda_history();
@@ -102,6 +204,10 @@ std::vector<float> FusionModel::forward_token_cuda(CudaContext& ctx, int32_t tok
 std::vector<float> FusionModel::forward_prefill_cuda(CudaContext& ctx, const std::vector<int32_t>& token_ids,
                                                      int start_pos, bool use_fused,
                                                      std::span<const InputEmbedding> inputs_embeds) {
+    const std::lock_guard lock(cuda_mutex_);
+    const auto runtime = ctx.lock_runtime();
+    require_cuda_context(ctx);
+    const auto device = ctx.activate();
     CudaExecutor::validate_input_embeddings(inputs_embeds, token_ids.size(), static_cast<int>(weights_->embeddings().shape[1]));
     if (token_ids.empty()) return {};
     if (start_pos < 0) throw std::invalid_argument("Invalid prefill start position");

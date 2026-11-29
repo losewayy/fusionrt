@@ -48,6 +48,7 @@ using namespace fusionrt;
 namespace fusionrt {
 struct CudaReviewTestAccess {
     static auto& instantiate(CudaGraphExec& graph) { return graph.instantiate_; }
+    static cudaGraph_t captured(const CudaGraphExec& graph) { return graph.graph_; }
     static decltype(CudaKvPool::allocate_)& allocator(FusionModel& model);
     static CudaGraphExec& graph(FusionModel& model);
     static uint64_t residency(FusionModel& model);
@@ -89,7 +90,7 @@ inline double codec_reference_dot(const float* w, const float* x, int cols) {
 
 inline void expect_close(const std::vector<float>& got, const std::vector<double>& ref,
                   double max_abs_tol, double rel_l2_tol, const std::string& label) {
-    auto audit = bench::audit_arrays_f32(got.data(), ref.data(), {static_cast<int64_t>(got.size())},
+    auto audit = bench::audit_arrays_f32(got, ref, {static_cast<int64_t>(got.size())},
                                          "fp32", max_abs_tol, rel_l2_tol);
     std::cout << "  [PASS/CHECK] " << label
               << " max_abs=" << audit.max_abs

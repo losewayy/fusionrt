@@ -1,7 +1,9 @@
 #include "fusionrt/cuda_backend.h"
+#include "fusionrt/nvfp4_ops.h"
 #include "fusionrt/weight_codec.h"
 #include "../core/cpu_moe.h"
 #include <algorithm>
+#include <atomic>
 #include <sstream>
 #include <stdexcept>
 
@@ -35,6 +37,37 @@ void check_cu(CUresult err, const char* expr, const char* file, int line) {
             << (msg ? msg : "unknown");
         throw std::runtime_error(oss.str());
     }
+}
+
+CudaDeviceGuard::CudaDeviceGuard(int device) {
+    FUSIONRT_CU_CHECK(cuCtxGetCurrent(&previous_));
+    FUSIONRT_CUDA_CHECK(cudaSetDevice(device));
+    restore_ = true;
+}
+
+CudaDeviceGuard::CudaDeviceGuard(CUcontext context) {
+    FUSIONRT_CU_CHECK(cuCtxGetCurrent(&previous_));
+    if (!context) throw std::invalid_argument("Missing CUDA context");
+    if (previous_ != context) {
+        FUSIONRT_CU_CHECK(cuCtxSetCurrent(context));
+        restore_ = true;
+    }
+}
+
+CudaDeviceGuard::CudaDeviceGuard(CUcontext context, const std::nothrow_t&) noexcept {
+    restore_ = context && cuCtxGetCurrent(&previous_) == CUDA_SUCCESS &&
+               previous_ != context && cuCtxSetCurrent(context) == CUDA_SUCCESS;
+}
+
+CudaDeviceGuard::~CudaDeviceGuard() {
+    if (restore_) (void)cuCtxSetCurrent(previous_);
+}
+
+static CUcontext stream_context(cudaStream_t stream) {
+    CUcontext context = nullptr;
+    if (stream) FUSIONRT_CU_CHECK(cuStreamGetCtx(stream, &context));
+    else FUSIONRT_CU_CHECK(cuCtxGetCurrent(&context));
+    return context;
 }
 
 void CudaContext::set_kv_dtype(std::optional<DType> dtype) {
@@ -192,8 +225,8 @@ void CudaKvPool::exchange_spilled_pages(CudaContext& ctx, Table& table, int requ
     }
     // With both tiers full, reuse the incoming pinned pages for the outgoing pages.
     auto& arena = ctx.scratch_arena();
-    const size_t mark = arena.mark();
-    const size_t aligned = (mark + 255) & ~size_t{255};
+    const auto mark = arena.mark();
+    const size_t aligned = detail::checked_align_up(arena.used(), size_t{256});
     const size_t chunk = std::min(page_bytes_, arena.capacity() - std::min(arena.capacity(), aligned));
     if (chunk == 0) throw KvVramExhausted("No CUDA scratch available for a full-tier KV exchange");
     auto* scratch = arena.alloc(chunk);
@@ -407,6 +440,7 @@ void CudaArena::init(size_t capacity_bytes) {
     release();
     if (capacity_bytes == 0) return;
     FUSIONRT_CUDA_CHECK(cudaMalloc(&base_, capacity_bytes));
+    FUSIONRT_CU_CHECK(cuCtxGetCurrent(&context_));
     FUSIONRT_CUDA_CHECK(cudaMemset(base_, 0, capacity_bytes));
     // Uploads use a non-blocking stream and do not wait for the default-stream memset.
     FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(nullptr));
@@ -416,22 +450,24 @@ void CudaArena::init(size_t capacity_bytes) {
 
 void CudaArena::release() {
     if (base_) {
+        const CudaDeviceGuard device(context_, std::nothrow);
         cudaFree(base_);
         base_ = nullptr;
     }
     capacity_ = 0;
-    offset_ = 0;
+    context_ = nullptr;
+    reset();
 }
 
 void* CudaArena::alloc(size_t bytes, size_t alignment) {
-    size_t aligned = (offset_ + alignment - 1) & ~(alignment - 1);
-    if (aligned + bytes > capacity_) {
+    const auto aligned = detail::checked_align_up(offset_, alignment);
+    if (aligned > capacity_ || bytes > capacity_ - aligned) {
         std::ostringstream oss;
         oss << "CudaArena OOM: requested " << bytes << " bytes at offset " << aligned
             << " exceeds capacity " << capacity_;
         throw std::runtime_error(oss.str());
     }
-    void* ptr = static_cast<uint8_t*>(base_) + aligned;
+    void* ptr = base_ ? static_cast<uint8_t*>(base_) + aligned : nullptr;
     offset_ = aligned + bytes;
     if (track_peak_) peak_ = std::max(peak_, offset_);
     return ptr;
@@ -449,6 +485,7 @@ CudaGraphExec::~CudaGraphExec() {
 }
 
 void CudaGraphExec::reset() {
+    const CudaDeviceGuard device(context_, std::nothrow);
     if (exec_) {
         cudaGraphExecDestroy(exec_);
         exec_ = nullptr;
@@ -457,10 +494,15 @@ void CudaGraphExec::reset() {
         cudaGraphDestroy(graph_);
         graph_ = nullptr;
     }
+    context_ = nullptr;
 }
 
 void CudaGraphExec::capture(cudaStream_t stream, const std::function<void()>& fn) {
+    const auto context = stream_context(stream);
+    if (context_ && context_ != context) throw std::invalid_argument("CUDA graph belongs to a different context");
+    const CudaDeviceGuard device(context);
     CudaGraphExec next;
+    next.context_ = context;
     FUSIONRT_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
     try {
         fn();
@@ -472,12 +514,15 @@ void CudaGraphExec::capture(cudaStream_t stream, const std::function<void()>& fn
     }
     FUSIONRT_CUDA_CHECK(cudaStreamEndCapture(stream, &next.graph_));
     FUSIONRT_CUDA_CHECK(instantiate_(&next.exec_, next.graph_));
+    std::swap(context_, next.context_);
     std::swap(graph_, next.graph_);
     std::swap(exec_, next.exec_);
 }
 
 void CudaGraphExec::launch(cudaStream_t stream) {
     if (!exec_) throw std::runtime_error("CudaGraphExec::launch called before capture");
+    if (stream_context(stream) != context_) throw std::invalid_argument("CUDA graph belongs to a different context");
+    const CudaDeviceGuard device(context_);
     FUSIONRT_CUDA_CHECK(cudaGraphLaunch(exec_, stream));
 }
 
@@ -498,6 +543,7 @@ std::vector<CudaDeviceInfo> CudaContext::enumerate_devices() {
         CudaDeviceInfo info;
         info.device_id = i;
         info.name = prop.name;
+        info.device_uuid = format_device_uuid(prop.uuid.bytes);
         info.sm_major = prop.major;
         info.sm_minor = prop.minor;
         info.total_vram_bytes = prop.totalGlobalMem;
@@ -532,40 +578,52 @@ CudaContext::CudaContext(int device_id, size_t weight_arena_mb, size_t scratch_a
     }
     info_ = devs[device_id];
     set_device_profile({});
-    FUSIONRT_CUDA_CHECK(cudaSetDevice(device_id));
-    cudaStream_t stream_handle = nullptr;
-    FUSIONRT_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_handle, cudaStreamNonBlocking));
-    stream_.reset(stream_handle);
-    cublasHandle_t cublas_handle = nullptr;
-    FUSIONRT_CUBLAS_CHECK(cublasCreate(&cublas_handle));
-    cublas_.reset(cublas_handle);
-    FUSIONRT_CUBLAS_CHECK(cublasSetStream(cublas(), stream()));
-    FUSIONRT_CUBLAS_CHECK(cublasSetMathMode(cublas(), CUBLAS_DEFAULT_MATH));
-    weight_arena_.init(weight_arena_mb * 1024ULL * 1024ULL);
-    scratch_arena_.init(scratch_arena_mb * 1024ULL * 1024ULL);
+    constexpr size_t mib = 1024 * 1024;
+    if (weight_arena_mb > SIZE_MAX / mib || scratch_arena_mb > SIZE_MAX / mib)
+        throw std::overflow_error("CUDA arena size overflow");
+    const CudaDeviceGuard device(device_id);
+    FUSIONRT_CU_CHECK(cuCtxGetCurrent(&context_));
+    static std::atomic<uint64_t> next_id{1};
+    instance_id_ = next_id.fetch_add(1, std::memory_order_relaxed);
+    try {
+        cudaStream_t stream_handle = nullptr;
+        FUSIONRT_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_handle, cudaStreamNonBlocking));
+        stream_.reset(stream_handle);
+        cublasHandle_t cublas_handle = nullptr;
+        FUSIONRT_CUBLAS_CHECK(cublasCreate(&cublas_handle));
+        cublas_.reset(cublas_handle);
+        FUSIONRT_CUBLAS_CHECK(cublasSetStream(cublas(), stream()));
+        FUSIONRT_CUBLAS_CHECK(cublasSetMathMode(cublas(), CUBLAS_DEFAULT_MATH));
+        weight_arena_.init(weight_arena_mb * mib);
+        scratch_arena_.init(scratch_arena_mb * mib);
 
-    // One-time cuBLAS heuristic warmup using scratch arena so first prefill pays 0 init cost
-    if (scratch_arena_.capacity() >= 4096) {
-        size_t mark = scratch_arena_.mark();
-        void* a = scratch_arena_.alloc(16 * 16 * sizeof(uint16_t));
-        void* b = scratch_arena_.alloc(16 * 16 * sizeof(uint16_t));
-        void* c = scratch_arena_.alloc(16 * 16 * sizeof(float));
-        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(a, 0, 512, stream()));
-        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(b, 0, 512, stream()));
-        const float alpha = 1.0f, beta = 0.0f;
-        cublasGemmEx(cublas(), CUBLAS_OP_T, CUBLAS_OP_N, 16, 16, 16, &alpha,
-                     a, CUDA_R_16F, 16, b, CUDA_R_16F, 16, &beta, c, CUDA_R_32F, 16,
-                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-        scratch_arena_.reset(mark);
+        // One-time cuBLAS heuristic warmup using scratch arena so first prefill pays 0 init cost
+        if (scratch_arena_.capacity() >= 4096) {
+            auto mark = scratch_arena_.mark();
+            void* a = scratch_arena_.alloc(16 * 16 * sizeof(uint16_t));
+            void* b = scratch_arena_.alloc(16 * 16 * sizeof(uint16_t));
+            void* c = scratch_arena_.alloc(16 * 16 * sizeof(float));
+            FUSIONRT_CUDA_CHECK(cudaMemsetAsync(a, 0, 512, stream()));
+            FUSIONRT_CUDA_CHECK(cudaMemsetAsync(b, 0, 512, stream()));
+            const float alpha = 1.0f, beta = 0.0f;
+            cublasGemmEx(cublas(), CUBLAS_OP_T, CUBLAS_OP_N, 16, 16, 16, &alpha,
+                         a, CUDA_R_16F, 16, b, CUDA_R_16F, 16, &beta, c, CUDA_R_32F, 16,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            scratch_arena_.reset(mark);
+        }
+
+        // Allocate L2 flush buffer >= 2x device L2 (or at least 64 MiB)
+        l2_flush_bytes_ = std::max<size_t>(info_.l2_cache_bytes * 2, 64ULL * 1024ULL * 1024ULL);
+        FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream()));
+    } catch (...) {
+        release_device_resources();
+        throw;
     }
-
-    // Allocate L2 flush buffer >= 2x device L2 (or at least 64 MiB)
-    l2_flush_bytes_ = std::max<size_t>(info_.l2_cache_bytes * 2, 64ULL * 1024ULL * 1024ULL);
-    FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream()));
 }
 
 void CudaContext::set_device_profile(const DeviceProfile& profile) {
-    device_profile_ = profile;
+    device_profile_ = profile.device.matches(device_identity()) ? profile : DeviceProfile{};
+    device_profile_.elastic_vram = profile.elastic_vram;
     auto& p = device_profile_;
     if (p.sm_count == 0) p.sm_count = info_.multi_processor_count;
     if (p.vram_total_mb == 0) p.vram_total_mb = static_cast<double>(info_.total_vram_bytes) / (1024 * 1024);
@@ -591,19 +649,29 @@ void CudaContext::set_device_profile(const DeviceProfile& profile) {
         .shared_bytes_per_sm = info_.shared_mem_per_sm,
         .shared_bytes_per_block = std::max(info_.shared_mem_per_block_optin, info_.shared_mem_per_block),
     };
+    if (!p.device.uuid.empty())
+        cost_hardware_.mmq_measurements = p.mmq_measurements;
 }
 
 CudaContext::~CudaContext() {
-    if (moe_input_ready_) {
-        (void)cudaStreamSynchronize(stream());
-        cudaEventDestroy(moe_input_ready_);
-    }
+    release_device_resources();
+}
+
+void CudaContext::release_device_resources() noexcept {
+    const CudaDeviceGuard device(context_, std::nothrow);
+    if (stream_) (void)cudaStreamSynchronize(stream());
+    if (moe_input_ready_) cudaEventDestroy(moe_input_ready_);
     if (l2_flush_buf_) cudaFree(l2_flush_buf_);
     scratch_arena_.release();
     weight_arena_.release();
+    moe_transfer_.reset();
+    if (context_) cuda_ops::release_nvfp4_context();
+    cublas_.reset();
+    stream_.reset();
 }
 
 float* CudaContext::moe_transfer_buffer(size_t bytes) {
+    const auto device = activate();
     if (bytes > moe_transfer_bytes_) {
         if (moe_transfer_) synchronize();
         if (!moe_input_ready_) {
@@ -618,16 +686,24 @@ float* CudaContext::moe_transfer_buffer(size_t bytes) {
 }
 
 Tensor CudaContext::upload(const HostTensor& ht, bool persistent) {
+    const auto device = activate();
     CudaArena& arena = persistent ? weight_arena_ : scratch_arena_;
+    ht.payload();
+    const auto dims = ht.desc.dimensions();
+    auto rollback = arena.scoped_rewind();
     Tensor dst = arena.alloc_tensor(
-        std::vector<int64_t>(ht.desc.shape.begin(), ht.desc.shape.begin() + ht.desc.ndim),
+        {dims.begin(), dims.end()},
         ht.desc.dtype, ht.desc.name);
     upload_into(ht, dst);
+    rollback.commit();
     return dst;
 }
 
 void CudaContext::upload_into(const HostTensor& ht, Tensor& dst) {
-    if (ht.desc.nbytes() != dst.nbytes()) {
+    const auto device = activate();
+    const auto packed = ht.payload();
+    if (dst.backend != Backend::CUDA || dst.dtype != ht.desc.dtype ||
+        packed.size() != dst.contiguous_bytes() || (!packed.empty() && !dst.data)) {
         throw std::runtime_error("upload_into size mismatch");
     }
     dst.codec_tile_scale = 1.f;
@@ -636,7 +712,6 @@ void CudaContext::upload_into(const HostTensor& ht, Tensor& dst) {
         const size_t stride = dtype_type_size(type);
         const size_t scale_offset = type == DType::Q3_K ? 108 : 0;
         constexpr float coefficient_bound = 2048.f;
-        const auto packed = ht.bytes();
         for (size_t block = 0; block < packed.size(); block += stride) {
             uint16_t bits;
             std::memcpy(&bits, packed.data() + block + scale_offset, sizeof(bits));
@@ -646,19 +721,23 @@ void CudaContext::upload_into(const HostTensor& ht, Tensor& dst) {
             }
         }
     }
-    if (ht.desc.nbytes() > 0) {
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst.ptr(), ht.bytes().data(), ht.desc.nbytes(),
+    if (!packed.empty()) {
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst.ptr(), packed.data(), packed.size(),
                                             cudaMemcpyHostToDevice, stream()));
         FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream()));
     }
 }
 
 HostTensor CudaContext::download(const Tensor& t) {
-    std::vector<int64_t> dims(t.shape.begin(), t.shape.begin() + t.ndim);
-    HostTensor ht = HostTensor::create(dims, t.dtype);
+    const auto device = activate();
+    const auto bytes = t.contiguous_bytes();
+    if (t.backend != Backend::CUDA || (bytes && !t.data))
+        throw std::invalid_argument("Invalid CUDA download source");
+    const auto dims = t.dimensions();
+    HostTensor ht = HostTensor::create({dims.begin(), dims.end()}, t.dtype);
     ht.desc.name = t.name;
-    if (t.nbytes() > 0) {
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ht.storage.data(), t.ptr(), t.nbytes(),
+    if (bytes) {
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ht.storage.data(), t.ptr(), bytes,
                                             cudaMemcpyDeviceToHost, stream()));
         FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream()));
     }
@@ -685,10 +764,12 @@ CpuMoeWorkspace& CudaContext::cpu_moe_workspace() {
 }
 
 void CudaContext::synchronize() {
+    const auto device = activate();
     FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream()));
 }
 
 void CudaContext::flush_l2() {
+    const auto device = activate();
     if (!l2_flush_buf_) FUSIONRT_CUDA_CHECK(cudaMalloc(&l2_flush_buf_, l2_flush_bytes_));
     FUSIONRT_CUDA_CHECK(cudaMemsetAsync(l2_flush_buf_, 0x5A, l2_flush_bytes_, stream()));
 }

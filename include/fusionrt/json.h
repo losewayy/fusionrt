@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cmath>
+
 #include <cstdint>
 #include <map>
 #include <string>
@@ -45,7 +47,11 @@ struct JsonValue {
     }
     int64_t as_int(int64_t def = 0) const {
         if (is_int()) return std::get<int64_t>(val);
-        if (is_double()) return static_cast<int64_t>(std::get<double>(val));
+        if (is_double()) {
+            const double value = std::get<double>(val);
+            constexpr double limit = 0x1p63;
+            if (std::isfinite(value) && value >= -limit && value < limit) return static_cast<int64_t>(value);
+        }
         return def;
     }
     const std::string& as_string() const { return std::get<std::string>(val); }

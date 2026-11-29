@@ -77,12 +77,6 @@ struct VisionBlock {
     Affine ffn_norm, up, gate, down, ffn_post;
 };
 
-struct ArenaMark {
-    CudaArena& arena;
-    size_t mark = arena.mark();
-    ~ArenaMark() { arena.reset(mark); }
-};
-
 float lerp(float a, float b, float t) { return a + (b - a) * t; }
 
 template<class Sample>
@@ -191,6 +185,7 @@ struct VisionEncoder::Weights {
 
 VisionEncoder::VisionEncoder(CudaContext& ctx, const std::string& path, int text_hidden_size)
     : weights_(std::make_unique<Weights>()) {
+    const auto device = ctx.activate();
     GgufFile file;
     std::string error;
     if (!file.load(path, &error, false)) throw std::invalid_argument("Cannot load mmproj: " + error);
@@ -374,6 +369,7 @@ VisionEncoder::~VisionEncoder() = default;
 const VisionInfo& VisionEncoder::info() const { return weights_->info; }
 
 VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int max_tokens) const {
+    const auto device = ctx.activate();
     const auto& w = *weights_;
     const auto& g = w.info;
     const int P = g.patch_size, H = g.hidden_size, merge = g.spatial_merge, hd = H / g.heads;
@@ -419,10 +415,10 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
     const int patches = static_cast<int>(patch_count), count = patches / (merge * merge);
     const int cls = w.cls.data ? 1 : 0, rows = patches + cls;
     auto& scratch = ctx.scratch_arena();
-    ArenaMark restore{scratch};
+    auto restore = scratch.scoped_rewind();
     auto alloc = [&](int n, int d) { return scratch.alloc_tensor({n, d}, DType::F32); };
     auto linear = [&](const Tensor& in, const Affine& a, Tensor& out, int n) {
-        ArenaMark temporary{scratch};
+        auto temporary = scratch.scoped_rewind();
         const int cols = static_cast<int>(a.weight.shape[0]);
         if (a.clamp_input) {
             const int input = static_cast<int>(a.weight.shape[1]);
@@ -444,7 +440,7 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
     };
     Tensor hidden = alloc(rows, H);
     {
-        ArenaMark temporary{scratch};
+        auto temporary = scratch.scoped_rewind();
         HostTensor pixels({patches, 3 * P * P}, DType::F32);
         auto* dst = pixels.data<float>();
         Image resized;
@@ -479,7 +475,7 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
         if (cls) copy_rows(ctx, hidden.ptr<float>(), w.cls.ptr<float>(), H);
     }
     if (!w.position.bytes().empty()) {
-        ArenaMark temporary{scratch};
+        auto temporary = scratch.scoped_rewind();
         HostTensor pos({rows, H}, DType::F32);
         auto* out = pos.data<float>();
         const auto* table = w.position.data<float>();
@@ -508,7 +504,7 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
         hidden = tmp;
     }
     for (size_t i = 0; i < w.layers.size(); ++i) {
-        ArenaMark temporary{scratch};
+        auto temporary = scratch.scoped_rewind();
         const auto& l = w.layers[i];
         auto x = alloc(rows, H), q = alloc(rows, H), k = alloc(rows, H), v = alloc(rows, H), a = alloc(rows, H);
         norm(hidden, l.attn_norm, x, rows, H);
@@ -541,7 +537,7 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
         if (w.window_pattern && (i + 1) % w.window_pattern != 0) {
             if (cls) throw std::invalid_argument("Windowed vision attention does not support a class token");
             for (int y = 0; y < gy; y += w.window) for (int xx = 0; xx < gx; xx += w.window) {
-                ArenaMark window{scratch};
+                auto window = scratch.scoped_rewind();
                 const int height = std::min(w.window, gy - y), width = std::min(w.window, gx - xx);
                 const int n = height * width;
                 auto tq = alloc(n, H), tk = alloc(n, H), tv = alloc(n, H), to = alloc(n, H);
@@ -560,12 +556,12 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
         linear(a, l.o, x, rows);
         if (l.attn_post.weight.data) { norm(x, l.attn_post, a, rows, H); std::swap(x, a); }
         cuda_ops::add_residual_f32(x.ptr<float>(), hidden.ptr<float>(), hidden.ptr<float>(), rows * H, ctx.stream());
-        scratch.reset(temporary.mark);
+        temporary.rewind();
         const int I = static_cast<int>(l.up.weight.shape[0]);
         // The ViT MLP is independent across patches, so tile it to bound scratch at high resolutions.
         const int batch = w.gemma4 ? std::min(rows, 1024) : rows;
         for (int first = 0; first < rows; first += batch) {
-            ArenaMark tile{scratch};
+            auto tile = scratch.scoped_rewind();
             const int n = std::min(batch, rows - first);
             auto h = hidden.slice_dim0(first, n);
             auto ffn_in = alloc(n, H), up = alloc(n, I);

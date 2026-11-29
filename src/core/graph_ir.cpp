@@ -1,5 +1,8 @@
 #include "fusionrt/graph_ir.h"
 #include <algorithm>
+#include <climits>
+#include <cmath>
+#include <utility>
 #include <sstream>
 #include <unordered_map>
 
@@ -28,6 +31,177 @@ void MiniGraph::compact_dead_nodes() {
         }
     }
     nodes = std::move(kept);
+}
+
+namespace {
+
+bool linear_weight(const Tensor* w, int64_t rows, int cols) {
+    return w && w->data && w->ndim == 2 && w->shape[0] == rows && w->shape[1] == cols &&
+           (w->dtype == DType::F32 || w->dtype == DType::F16 || w->dtype == DType::BF16 ||
+            (dtype_is_quantized(w->dtype) && w->dtype != DType::Q8_1)) &&
+           w->is_contiguous() && w->nbytes() != 0;
+}
+
+bool norm_weight(const Tensor* w, int cols) {
+    return w && w->data && w->dtype == DType::F32 && w->numel() == cols &&
+           w->is_contiguous() && w->nbytes() != 0;
+}
+
+}  // namespace
+
+void MiniGraph::validate() const {
+    const auto valid = [&](int value) { return value >= 0 && static_cast<size_t>(value) < values.size(); };
+    if (!valid(input_value) || !valid(output_value) || hidden_size <= 0 ||
+        values[input_value].cols != hidden_size || nextn_hidden < -1 ||
+        (nextn_hidden >= 0 && (!valid(nextn_hidden) || values[nextn_hidden].cols != hidden_size)))
+        throw std::invalid_argument("Invalid graph entry, output or hidden width");
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (values[i].id < 0 || static_cast<size_t>(values[i].id) != i || values[i].cols <= 0)
+            throw std::invalid_argument("Invalid graph value");
+    }
+    const auto& gemma = gemma_inputs;
+    int ple_width = 0;
+    int64_t ple_cols = 0;
+    if (gemma.token_embeddings || gemma.projection || gemma.norm) {
+        if (!gemma.norm || !gemma.token_embeddings || !gemma.projection ||
+            !std::in_range<int>(gemma.norm->shape[0]) ||
+            !std::in_range<int>(gemma.token_embeddings->shape[0]) ||
+            !std::in_range<int>(gemma.token_embeddings->shape[1]))
+            throw std::invalid_argument("Invalid graph per-layer embeddings");
+        ple_width = static_cast<int>(gemma.norm->shape[0]);
+        ple_cols = gemma.token_embeddings->shape[1];
+        if (ple_width <= 0 || ple_cols <= 0 || ple_cols % ple_width ||
+            !norm_weight(gemma.norm, ple_width) ||
+            !linear_weight(gemma.token_embeddings, gemma.token_embeddings->shape[0], static_cast<int>(ple_cols)) ||
+            !linear_weight(gemma.projection, ple_cols, hidden_size))
+            throw std::invalid_argument("Invalid graph per-layer embedding layout");
+    }
+
+    std::vector<bool> produced(values.size());
+    std::vector<bool> packed(values.size());
+    produced[input_value] = true;
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const auto& node = nodes[i];
+        if (!node.alive) continue;
+        const auto require = [&](bool ok) {
+            if (!ok) throw std::invalid_argument("Invalid graph node " + std::to_string(i) +
+                                                 " (" + op_kind_name(node.op) + "): " + node.tag);
+        };
+        const auto arity = node.inputs.size();
+        require(node.id >= 0 && static_cast<size_t>(node.id) == i && arity >= 1 &&
+                arity <= node.input_offsets.size() && valid(node.out) &&
+                values[node.out].cols == node.output_cols);
+        const bool offsets = node.op == OpKind::GQA_ATTN_BLOCK || node.op == OpKind::GDN_RECURRENT_BLOCK;
+        for (size_t j = 0; j < arity; ++j) {
+            const int input = node.inputs[j];
+            require(valid(input) && produced[input]);
+            const int offset = node.input_offsets[j];
+            require(offset >= 0 && offset < values[input].cols && (offsets || offset == 0));
+            if (packed[input]) {
+                require((node.op == OpKind::LINEAR || node.op == OpKind::SHARED_Q8_PROJECTIONS) &&
+                        node.weight && supports_q8_1_decode(node.weight->dtype));
+            }
+        }
+        const auto fits = [&](size_t j, int64_t width) {
+            return width > 0 && width <= values[node.inputs[j]].cols - node.input_offsets[j];
+        };
+        const auto width = [&](size_t j, int64_t expected) { return values[node.inputs[j]].cols == expected; };
+        const bool add_norm = node.op == OpKind::FUSED_ADD_RMSNORM ||
+                              node.op == OpKind::FUSED_ADD_RMSNORM_LINEAR;
+        const bool shared = node.op == OpKind::SHARED_Q8_PROJECTIONS;
+        const bool linear = shared || node.op == OpKind::LINEAR || node.op == OpKind::FUSED_RMSNORM_LINEAR ||
+                            node.op == OpKind::FUSED_ADD_RMSNORM_LINEAR || node.op == OpKind::SWIGLU_Q8_LINEAR ||
+                            node.op == OpKind::GEGLU_Q8_LINEAR;
+        require(add_norm == (node.residual_out >= 0) && shared == (node.secondary_out >= 0) &&
+                shared == (node.secondary_weight != nullptr) &&
+                (!node.output_logits || (linear && node.out == output_value)));
+        if (linear) require(linear_weight(node.weight, node.output_cols, node.input_cols));
+        if (node.packed_weight)
+            require(linear_weight(node.packed_weight, node.packed_weight->shape[0], node.input_cols) &&
+                    node.packed_weight->shape[0] <= INT_MAX &&
+                    node.weight && node.packed_weight->dtype == node.weight->dtype);
+        if (node.share_quantized_activation)
+            require((node.op == OpKind::RMSNORM || node.op == OpKind::FUSED_ADD_RMSNORM) &&
+                    node.input_cols > 0 && node.input_cols % 256 == 0 &&
+                    node.out != nextn_hidden && node.out != output_value);
+        switch (node.op) {
+        case OpKind::RMSNORM:
+        case OpKind::FUSED_ADD_RMSNORM:
+        case OpKind::FUSED_RMSNORM_LINEAR:
+        case OpKind::FUSED_ADD_RMSNORM_LINEAR:
+            require(arity == (add_norm ? 2u : 1u) && width(0, node.input_cols) &&
+                    (!add_norm || width(1, node.input_cols)) && (linear || node.output_cols == node.input_cols) &&
+                    norm_weight(node.norm_weight, node.input_cols) && std::isfinite(node.norm_eps) && node.norm_eps >= 0);
+            break;
+        case OpKind::SHARED_Q8_PROJECTIONS:
+            require(valid(node.secondary_out) && node.weight->dtype == DType::Q4_A &&
+                    node.secondary_weight->dtype == DType::Q8_A &&
+                    linear_weight(node.secondary_weight, values[node.secondary_out].cols, node.input_cols));
+            [[fallthrough]];
+        case OpKind::LINEAR:
+            require(arity == 1 && width(0, node.input_cols));
+            break;
+        case OpKind::ADD_RESIDUAL:
+            require(arity == 2 && width(0, node.output_cols) && width(1, node.output_cols) &&
+                    std::isfinite(node.output_scale));
+            break;
+        case OpKind::SWIGLU_INTERLEAVED:
+        case OpKind::GEGLU_INTERLEAVED:
+            require((arity == 1 && width(0, 2LL * node.output_cols)) ||
+                    (arity == 2 && width(0, node.output_cols) && width(1, node.output_cols)));
+            break;
+        case OpKind::SWIGLU_Q8_LINEAR:
+        case OpKind::GEGLU_Q8_LINEAR:
+            require(arity == 1 && width(0, 2LL * node.input_cols) && supports_q8_1_decode(node.weight->dtype));
+            break;
+        case OpKind::GQA_ATTN_BLOCK:
+        case OpKind::MLA_ATTN_BLOCK: {
+            const auto& a = node.attention;
+            const bool mla = node.op == OpKind::MLA_ATTN_BLOCK;
+            require(node.layer_index >= 0 && a.head_dim > 0 && a.query_heads > 0 && a.kv_heads > 0 &&
+                    a.query_heads % a.kv_heads == 0 && a.max_context > 0 &&
+                    a.rotary_dims >= 0 && a.rotary_dims <= a.head_dim && a.rotary_dims % 2 == 0 &&
+                    (!a.query_norm || norm_weight(a.query_norm, a.head_dim)) &&
+                    (!a.key_norm || norm_weight(a.key_norm, a.head_dim)) &&
+                    (!a.rotary_factors || norm_weight(a.rotary_factors, a.rotary_dims / 2)));
+            const int64_t q = int64_t{a.query_heads} * a.head_dim;
+            const int64_t kv = int64_t{a.kv_heads} * a.head_dim;
+            if (mla) require(arity == 2 && width(0, q) && a.latent_width > 0 && width(1, a.latent_width));
+            else require(arity <= 3 && q == node.output_cols && fits(0, a.gated ? 2 * q : q) &&
+                         (arity < 2 || fits(1, kv)) && (arity < 3 || fits(2, kv)));
+            break;
+        }
+        case OpKind::GDN_RECURRENT_BLOCK: {
+            const auto& r = node.recurrent;
+            require(arity == 4 && node.layer_index >= 0 && r.key_heads > 0 && r.key_dim > 0 &&
+                    r.value_heads > 0 && r.value_dim > 0 && r.value_heads % r.key_heads == 0);
+            const int64_t k = int64_t{r.key_heads} * r.key_dim;
+            const int64_t v = int64_t{r.value_heads} * r.value_dim;
+            require(k <= INT_MAX && v == node.output_cols && fits(0, 2 * k + v) &&
+                    fits(1, v) && fits(2, r.value_heads) && fits(3, r.value_heads));
+            break;
+        }
+        case OpKind::MOE_FFN_BLOCK:
+            require(arity == 1 && node.layer_index >= 0 && width(0, node.output_cols));
+            break;
+        case OpKind::GEMMA_PLE_GATE:
+            require(arity == 1 && node.layer_index >= 0 && node.output_cols == ple_width &&
+                    width(0, ple_width) && (int64_t{node.layer_index} + 1) * ple_width <= ple_cols);
+            break;
+        default:
+            require(false);
+        }
+        const auto produce = [&](int value, int cols) {
+            require(valid(value) && !produced[value] && values[value].cols == cols);
+            produced[value] = true;
+        };
+        produce(node.out, node.output_cols);
+        if (add_norm) produce(node.residual_out, node.input_cols);
+        if (shared) produce(node.secondary_out, values[node.secondary_out].cols);
+        packed[node.out] = node.share_quantized_activation;
+    }
+    if (!produced[output_value] || (nextn_hidden >= 0 && !produced[nextn_hidden]))
+        throw std::invalid_argument("Graph output has no producer");
 }
 
 std::string MiniGraph::summary() const {
@@ -70,6 +244,7 @@ void replace_value_uses_after(MiniGraph& g, size_t start_idx, int old_val, int n
 }  // namespace
 
 void optimize_graph(MiniGraph& g) {
+    g.validate();
     int alive0 = 0;
     for (const auto& n : g.nodes) {
         if (n.alive) ++alive0;
@@ -101,6 +276,9 @@ void optimize_graph(MiniGraph& g) {
         }
         if (!valid) continue;
         const int cols = static_cast<int>(first.packed_weight->shape[0]);
+        int64_t projected = 0;
+        for (size_t j = i; j < end; ++j) projected += g.nodes[j].output_cols;
+        if (projected != cols) continue;
         const int packed = g.new_value(cols, first.tag + "_packed");
         int offset = 0;
         for (size_t j = i; j < end; ++j) {
@@ -222,6 +400,7 @@ void optimize_graph(MiniGraph& g) {
 
     g.compact_dead_nodes();
     g.stats.opt_nodes = static_cast<int>(g.nodes.size());
+    g.validate();
 }
 
 }  // namespace fusionrt

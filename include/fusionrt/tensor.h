@@ -1,15 +1,32 @@
 #pragma once
 
 #include "fusionrt/types.h"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
 #include <vector>
 
 namespace fusionrt {
+
+inline int64_t checked_product(std::span<const int64_t> dims, bool allow_empty = false) {
+    bool empty = false;
+    for (const auto dim : dims) {
+        if (dim < 0 || (!allow_empty && dim == 0)) throw std::invalid_argument("Invalid extent");
+        empty |= dim == 0;
+    }
+    if (empty) return 0;
+    int64_t product = 1;
+    for (const auto dim : dims) {
+        if (product > std::numeric_limits<int64_t>::max() / dim) throw std::overflow_error("Shape product overflow");
+        product *= dim;
+    }
+    return product;
+}
 
 struct Tensor {
     int ndim = 0;
@@ -30,59 +47,53 @@ struct Tensor {
     Tensor() = default;
 
     static Tensor make_contiguous(std::initializer_list<int64_t> dims, DType dt, Backend b, void* ptr = nullptr) {
-        Tensor t;
-        t.ndim = static_cast<int>(dims.size());
-        if (t.ndim < 1 || t.ndim > 4) {
-            throw std::runtime_error("Tensor rank must be 1..4");
-        }
-        int i = 0;
-        for (int64_t d : dims) t.shape[i++] = d;
-        t.dtype = dt;
-        t.backend = b;
-        t.data = ptr;
-        t.recompute_contiguous_strides();
-        return t;
+        return from_dims(dims, dt, b, ptr);
     }
 
     static Tensor from_shape(const std::vector<int64_t>& dims, DType dt, Backend b) {
-        Tensor t;
-        t.ndim = static_cast<int>(dims.size());
-        if (t.ndim < 1 || t.ndim > 4) {
-            throw std::runtime_error("Tensor rank must be 1..4");
-        }
-        for (int i = 0; i < t.ndim; ++i) t.shape[i] = dims[i];
-        t.dtype = dt;
-        t.backend = b;
-        t.recompute_contiguous_strides();
-        return t;
+        return from_dims(dims, dt, b, nullptr);
     }
 
     void recompute_contiguous_strides() {
+        const auto dims = dimensions();
+        nbytes();
+        auto next = stride;
         int64_t acc = 1;
-        for (int i = ndim - 1; i >= 0; --i) {
-            stride[i] = acc;
-            acc *= shape[i];
+        for (size_t i = dims.size(); i > 0; --i) {
+            next[i - 1] = acc;
+            const auto dim = dims[i - 1];
+            if (dim && acc > std::numeric_limits<int64_t>::max() / dim)
+                throw std::overflow_error("Tensor stride overflow");
+            acc *= dim;
         }
+        stride = next;
     }
 
     int64_t numel() const {
         if (ndim == 0) return 0;
-        int64_t n = 1;
-        for (int i = 0; i < ndim; ++i) n *= shape[i];
-        return n;
+        const auto dims = dimensions();
+        const auto row = checked_product(dims.subspan(1));
+        if (dims[0] < 0) throw std::invalid_argument("Invalid tensor extent");
+        if (dims[0] > std::numeric_limits<int64_t>::max() / row)
+            throw std::overflow_error("Tensor element count overflow");
+        return dims[0] * row;
     }
 
     size_t nbytes() const {
         if (ndim == 0) return 0;
-        if (dtype_is_quantized(dtype)) {
-            int64_t cols = shape[ndim - 1];
-            int64_t rows = numel() / cols;
-            return static_cast<size_t>(rows) * row_nbytes(dtype, cols);
-        }
-        return static_cast<size_t>(numel()) * dtype_type_size(dtype);
+        const auto elements = numel();
+        const auto block = dtype_block_size(dtype);
+        const auto type_size = dtype_type_size(dtype);
+        const auto cols = shape[ndim - 1];
+        if (block == 0 || type_size == 0 ||
+            (dtype_is_quantized(dtype) && (cols <= 0 || static_cast<uint64_t>(cols) % block != 0)))
+            throw std::invalid_argument("Invalid tensor dtype or row layout");
+        return byte_count(elements, block, type_size);
     }
 
     bool is_contiguous() const {
+        if (ndim == 0) return true;
+        numel();
         int64_t expected = 1;
         for (int i = ndim - 1; i >= 0; --i) {
             if (shape[i] != 1 && stride[i] != expected) return false;
@@ -93,49 +104,81 @@ struct Tensor {
 
     template <typename T = void>
     T* ptr() const {
-        return reinterpret_cast<T*>(static_cast<uint8_t*>(data) + byte_offset);
+        return data ? reinterpret_cast<T*>(static_cast<uint8_t*>(data) + byte_offset) : nullptr;
     }
 
     Tensor view(std::initializer_list<int64_t> new_dims) const {
         if (!is_contiguous()) {
             throw std::runtime_error("Cannot view non-contiguous tensor without copy");
         }
+        const std::span<const int64_t> dims(new_dims);
+        validate_rank(dims.size());
+        if (checked_product(dims) != numel())
+            throw std::invalid_argument("Tensor view element count mismatch");
+        nbytes();
         Tensor v = *this;
-        v.ndim = static_cast<int>(new_dims.size());
-        int64_t total = 1;
-        int i = 0;
-        for (int64_t d : new_dims) {
-            v.shape[i++] = d;
-            total *= d;
-        }
-        if (total != numel()) {
-            throw std::runtime_error("Tensor view element count mismatch");
-        }
-        v.recompute_contiguous_strides();
+        v.set_dimensions(dims);
         return v;
     }
 
     Tensor slice_dim0(int64_t start, int64_t count) const {
-        if (start < 0 || start + count > shape[0]) {
-            throw std::runtime_error("slice_dim0 out of range");
-        }
-        if (dtype_is_quantized(dtype)) {
-            if (ndim < 2) throw std::runtime_error("Cannot slice 1D quantized tensor along dim0");
-        }
+        if (ndim < 1 || !is_contiguous() || start < 0 || count < 0 ||
+            start > shape[0] || count > shape[0] - start)
+            throw std::invalid_argument("slice_dim0 out of range or non-contiguous");
+        if (dtype_is_quantized(dtype) && ndim < 2)
+            throw std::invalid_argument("Cannot slice 1D quantized tensor along dim0");
+        nbytes();
+        const auto bytes_off = byte_count(start * checked_product(dimensions().subspan(1)),
+                                          dtype_block_size(dtype), dtype_type_size(dtype));
+        if (bytes_off > std::numeric_limits<size_t>::max() - byte_offset ||
+            bytes_off > std::numeric_limits<uint64_t>::max() - vk_offset)
+            throw std::overflow_error("Tensor slice offset overflow");
         Tensor s = *this;
         s.shape[0] = count;
-        size_t elem_off = static_cast<size_t>(start) * static_cast<size_t>(stride[0]);
-        size_t bytes_off = 0;
-        if (dtype_is_quantized(dtype)) {
-            size_t bs = dtype_block_size(dtype);
-            size_t ts = dtype_type_size(dtype);
-            bytes_off = (elem_off / bs) * ts;
-        } else {
-            bytes_off = elem_off * dtype_type_size(dtype);
-        }
         s.byte_offset += bytes_off;
         s.vk_offset += bytes_off;
         return s;
+    }
+
+    std::span<const int64_t> dimensions() const {
+        validate_rank(static_cast<size_t>(ndim));
+        return {shape.data(), static_cast<size_t>(ndim)};
+    }
+
+    size_t contiguous_bytes() const {
+        dimensions();
+        if (!is_contiguous()) throw std::invalid_argument("Expected a contiguous tensor");
+        return nbytes();
+    }
+
+private:
+    static void validate_rank(size_t rank) {
+        if (rank < 1 || rank > 4) throw std::invalid_argument("Tensor rank must be 1..4");
+    }
+
+    static size_t byte_count(int64_t elements, size_t block, size_t type_size) {
+        const auto blocks = static_cast<uint64_t>(elements) / block;
+        if (blocks > std::numeric_limits<size_t>::max() / type_size)
+            throw std::overflow_error("Tensor byte count overflow");
+        return static_cast<size_t>(blocks) * type_size;
+    }
+
+    void set_dimensions(std::span<const int64_t> dims) {
+        ndim = static_cast<int>(dims.size());
+        shape.fill(1);
+        std::copy(dims.begin(), dims.end(), shape.begin());
+        recompute_contiguous_strides();
+    }
+
+    static Tensor from_dims(std::span<const int64_t> dims, DType dtype, Backend backend, void* data) {
+        validate_rank(dims.size());
+        checked_product(dims);
+        Tensor t;
+        t.dtype = dtype;
+        t.backend = backend;
+        t.data = data;
+        t.set_dimensions(dims);
+        return t;
     }
 };
 
@@ -158,23 +201,38 @@ struct HostTensor {
         ht.desc.data = ht.storage.data();
         return ht;
     }
-    static HostTensor mapped(Tensor desc, std::shared_ptr<const uint8_t> view) {
+    static HostTensor mapped(Tensor desc, std::shared_ptr<const uint8_t> view, size_t size) {
         HostTensor ht;
+        if (!view || desc.byte_offset != 0 || desc.contiguous_bytes() > size)
+            throw std::invalid_argument("Host tensor view exceeds mapped storage");
         ht.desc = std::move(desc);
         ht.mapped_ = std::move(view);
+        ht.mapped_size_ = size;
         return ht;
     }
     std::span<const uint8_t> bytes() const {
-        return mapped_ ? std::span<const uint8_t>(mapped_.get(), desc.nbytes()) :
+        return mapped_ ? std::span<const uint8_t>(mapped_.get(), mapped_size_) :
                          std::span<const uint8_t>(storage);
+    }
+    // Host backing spans begin at the tensor data. Slices rebase their own spans.
+    std::span<const uint8_t> payload() const {
+        const auto size = desc.contiguous_bytes();
+        const auto backing = bytes();
+        if (desc.backend != Backend::CPU || desc.byte_offset != 0 || size > backing.size())
+            throw std::invalid_argument("Host tensor layout exceeds its backing storage");
+        return backing.first(size);
     }
     HostTensor slice_dim0(int64_t start, int64_t count) const {
         auto slice = desc.slice_dim0(start, count);
-        const auto part = bytes().subspan(slice.byte_offset, slice.nbytes());
+        const auto backing = bytes();
+        const auto count_bytes = slice.nbytes();
+        if (slice.byte_offset > backing.size() || count_bytes > backing.size() - slice.byte_offset)
+            throw std::out_of_range("Host tensor slice exceeds backing storage");
+        const auto part = backing.subspan(slice.byte_offset, count_bytes);
         slice.byte_offset = 0;
         HostTensor out;
         if (mapped_) {
-            out = mapped(std::move(slice), {mapped_, part.data()});
+            out = mapped(std::move(slice), {mapped_, part.data()}, part.size());
         } else {
             out.desc = std::move(slice);
             out.storage.assign(part.begin(), part.end());
@@ -198,6 +256,7 @@ struct HostTensor {
 
 private:
     std::shared_ptr<const uint8_t> mapped_;
+    size_t mapped_size_ = 0;
 };
 
 // Host quantization / conversion utilities for tests & weight loading

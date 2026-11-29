@@ -14,9 +14,9 @@ struct VulkanGdnState;
 struct VulkanDispatch {
     struct Batch {
         const VkContext& ctx;
-        std::vector<VkBatchDispatch> ops;
-        std::vector<std::vector<uint8_t>> push;
-        Tensor dummy, rotated;
+        std::vector<VkBatchDispatch> ops{};
+        std::vector<std::vector<uint8_t>> push{};
+        Tensor dummy{}, rotated{};
         const std::unordered_map<uint64_t, Tensor>* hadamard_signs = nullptr;
     };
 
@@ -75,6 +75,7 @@ struct VulkanDispatch {
                             const Tensor& input, int hidden, int vocab, float eps, float softcap,
                             int rows = 1, Tensor chunk = {});
     static int head_chunk_width(const VkContext&, const Tensor&, int vocab);
+    static void append_argmax(Batch&, const Tensor& logits, const Tensor& ids, int rows, int vocab);
 };
 
 }  // namespace fusionrt

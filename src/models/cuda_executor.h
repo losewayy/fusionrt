@@ -70,6 +70,7 @@ public:
     void prepare_bench_decode(CudaContext&, Bench&);
     void bench_prefill(CudaContext&, Bench&, int pp);
     void bench_decode(CudaContext&, Bench&, int pos, bool graph);
+    bool bench_decode_needs_capture(CudaContext&, const Bench&, int pos) const;
     void capture_bench(CudaContext&, Bench&, int size_or_pos, bool prefill);
     void launch_bench(CudaContext&, Bench&);
     void clear_bench_graph(Bench&);

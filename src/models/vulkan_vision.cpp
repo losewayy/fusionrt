@@ -122,11 +122,6 @@ Image resize_bicubic(const Image& src, int width, int height) {
     return src.height == height ? std::move(horizontal) : resize_cubic_axis(horizontal, height, false);
 }
 
-struct ArenaMark {
-    VkArena& arena;
-    VkDeviceSize mark = arena.mark();
-    ~ArenaMark() { arena.reset(mark); }
-};
 struct Scratch {
     VkContext& ctx;
     ~Scratch() { ctx.scratch_arena().release(ctx.device()); }
@@ -414,7 +409,7 @@ HostTensor VulkanVisionEncoder::encode(VkContext& model_ctx, const Image& image,
     };
     auto linear = [&](const Tensor& in, const Affine& a, Tensor& out) {
         const int m = int(in.shape[0]), n = int(a.weight.shape[0]), k = int(a.weight.shape[1]);
-        ArenaMark mark{scratch};
+        auto mark = scratch.scoped_rewind();
         auto input = in;
         if (clipped(a.input_range)) {
             input = alloc(m, k);
@@ -440,7 +435,7 @@ HostTensor VulkanVisionEncoder::encode(VkContext& model_ctx, const Image& image,
     };
     Tensor hidden = alloc(rows, H);
     {
-        ArenaMark mark{scratch};
+        auto mark = scratch.scoped_rewind();
         HostTensor pixels({rows, 3 * P * P}, DType::F32);
         auto* dst = pixels.data<float>();
         const bool cubic = w.gemma4 || w.max_pixels > 0;
@@ -468,7 +463,7 @@ HostTensor VulkanVisionEncoder::encode(VkContext& model_ctx, const Image& image,
         batch.flush();
     }
     if (!w.position.bytes().empty()) {
-        ArenaMark mark{scratch};
+        auto mark = scratch.scoped_rewind();
         HostTensor pos({rows, H}, DType::F32);
         auto* out = pos.data<float>();
         const auto* table = std::as_const(w.position).data<float>();
@@ -493,11 +488,11 @@ HostTensor VulkanVisionEncoder::encode(VkContext& model_ctx, const Image& image,
     for (size_t i = 0; i < w.layers.size(); ++i) {
         const auto& l = w.layers[i];
         {
-            ArenaMark mark{scratch};
+            auto mark = scratch.scoped_rewind();
             auto x = alloc(rows, H), q = alloc(rows, H), k = alloc(rows, H), v = alloc(rows, H), a = alloc(rows, H);
             norm(hidden, l.attn_norm, x);
             if (l.qkv.weight.vk_buffer) {
-                ArenaMark packed_scope{scratch};
+                auto packed_scope = scratch.scoped_rewind();
                 auto packed = alloc(rows, 3 * H);
                 linear(x, l.qkv, packed);
                 batch.copy(packed, q, rows, H, 3 * H, H);
@@ -525,7 +520,7 @@ HostTensor VulkanVisionEncoder::encode(VkContext& model_ctx, const Image& image,
             };
             if (w.window_pattern && (i + 1) % w.window_pattern) {
                 for (int y = 0; y < gy; y += w.window) for (int col = 0; col < gx; col += w.window) {
-                    ArenaMark window{scratch};
+                    auto window = scratch.scoped_rewind();
                     const int height = std::min(w.window, gy - y), width = std::min(w.window, gx - col);
                     const int n = height * width, first = (y * gx + col) * H;
                     auto tq = alloc(n, H), tk = alloc(n, H), tv = alloc(n, H), out = alloc(n, H);
@@ -543,7 +538,7 @@ HostTensor VulkanVisionEncoder::encode(VkContext& model_ctx, const Image& image,
         const int I = int(l.up.weight.shape[0]);
         const int tile = batch.row_batch(rows, H, w.gelu ? ff_batch : std::min(ff_batch, 65535 * 256 / I));
         for (int first = 0; first < rows; first += tile) {
-            ArenaMark mark{scratch};
+            auto mark = scratch.scoped_rewind();
             const int n = std::min(tile, rows - first);
             const auto h = hidden.slice_dim0(first, n);
             auto x = alloc(n, H), up = alloc(n, I);

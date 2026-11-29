@@ -3,87 +3,151 @@
 #include "fusionrt/weight_codec.h"
 
 #include <algorithm>
+#include <climits>
 
 namespace fusionrt::cuda_ops {
 
 namespace {
 
-template<int StaticExperts>
-__global__ void k_moe_topk_router(const float* __restrict__ logits,
-                                  int* __restrict__ topk_idx,
-                                  float* __restrict__ topk_weight,
-                                  int num_experts, int top_k, bool norm_topk,
-                                  const float* selection_bias, bool sigmoid, float scale,
-                                  int groups, int groups_used) {
-    logits += static_cast<size_t>(blockIdx.x) * num_experts;
-    topk_idx += static_cast<size_t>(blockIdx.x) * top_k;
-    topk_weight += static_cast<size_t>(blockIdx.x) * top_k;
-    extern __shared__ float dynamic_probs[];
-    float static_probs[StaticExperts > 0 ? StaticExperts : 1];
-    float* probs = StaticExperts > 0 ? static_probs : dynamic_probs;
-    const int ne = StaticExperts > 0 ? min(num_experts, StaticExperts) : num_experts;
-    if (sigmoid) {
-        for (int e = 0; e < ne; ++e) probs[e] = 1.0f / (1.0f + expf(-logits[e]));
-    } else {
-        float max_l = -INFINITY;
-        for (int e = 0; e < ne; ++e) max_l = fmaxf(max_l, logits[e]);
-        float sum_e = 0.0f;
-        for (int e = 0; e < ne; ++e) {
-            probs[e] = expf(logits[e] - max_l);
-            sum_e += probs[e];
+struct RouterChoice {
+    int index = INT_MAX;
+    float score = -INFINITY;
+
+    __device__ void consider(int i, float s) {
+        if (!isnan(s) && (s > score || (s == score && i < index))) {
+            index = i;
+            score = s;
         }
-        for (int e = 0; e < ne; ++e) probs[e] /= sum_e;
     }
 
-    const int group_width = ne / groups;
-    bool selected_groups[128]{};
-    if (groups_used < groups) {
-        float group_scores[128];
-        for (int g = 0; g < groups; ++g) {
-            float first = -INFINITY, second = -INFINITY;
-            for (int e = g * group_width; e < (g + 1) * group_width; ++e) {
-                const float score = selection_bias ? probs[e] + selection_bias[e] : probs[e];
+    __device__ int select(int first, bool first_nan) {
+        constexpr unsigned warp = 0xffffffffu;
+        // The original ordered scan keeps a NaN only if it is the first eligible entry.
+        const int earliest = __reduce_min_sync(warp, first);
+        if (__any_sync(warp, first == earliest && first_nan)) return earliest;
+        for (int off = 16; off > 0; off /= 2) {
+            const int other = __shfl_down_sync(warp, index, off);
+            const float value = __shfl_down_sync(warp, score, off);
+            consider(other, value);
+        }
+        return __shfl_sync(warp, index, 0);
+    }
+};
+
+__device__ void filter_router_groups(float* probs, const float* bias, int ne, int groups, int groups_used) {
+    const int lane = threadIdx.x;
+    constexpr int slots = 4;
+    constexpr unsigned warp = 0xffffffffu;
+    const int width = ne / groups;
+    float scores[slots];
+    #pragma unroll
+    for (int slot = 0; slot < slots; ++slot) {
+        const int g = slot * 32 + lane;
+        float first = -INFINITY, second = -INFINITY;
+        if (g < groups) {
+            for (int e = g * width; e < (g + 1) * width; ++e) {
+                const float score = load_with_bias<true>(probs, bias, e);
                 second = fmaxf(second, fminf(first, score));
                 first = fmaxf(first, score);
             }
-            group_scores[g] = first + second;
         }
-        for (int i = 0; i < groups_used; ++i) {
-            int best = -1;
-            for (int g = 0; g < groups; ++g) {
-                if (!selected_groups[g] && (best < 0 || group_scores[g] > group_scores[best])) best = g;
-            }
-            selected_groups[best] = true;
-        }
+        scores[slot] = first + second;
     }
+    unsigned picked = 0;
+    for (int rank = 0; rank < groups_used; ++rank) {
+        RouterChoice best;
+        int first = INT_MAX;
+        bool first_nan = false;
+        #pragma unroll
+        for (int slot = 0; slot < slots; ++slot) {
+            const int g = slot * 32 + lane;
+            if (g < groups && !(picked & (1u << slot))) {
+                if (first == INT_MAX) {
+                    first = g;
+                    first_nan = isnan(scores[slot]);
+                }
+                best.consider(g, scores[slot]);
+            }
+        }
+        const int g = best.select(first, first_nan);
+        if (lane == g % 32) picked |= 1u << (g / 32);
+    }
+    const unsigned g0 = __ballot_sync(warp, picked & 1u);
+    const unsigned g1 = __ballot_sync(warp, picked & 2u);
+    const unsigned g2 = __ballot_sync(warp, picked & 4u);
+    const unsigned g3 = __ballot_sync(warp, picked & 8u);
+    for (int e = lane; e < ne; e += 32) {
+        const int g = e / width;
+        const unsigned mask = g < 64 ? (g < 32 ? g0 : g1) : (g < 96 ? g2 : g3);
+        if (!(mask & (1u << (g % 32)))) probs[e] = -1.0f;
+    }
+    __syncwarp();
+}
+
+__global__ void k_moe_topk_router(const float* __restrict__ logits, int* __restrict__ topk_idx,
+                                  float* __restrict__ topk_weight, int ne, int top_k, bool norm_topk,
+                                  const float* selection_bias, bool sigmoid, float scale,
+                                  int groups, int groups_used) {
+    logits += static_cast<size_t>(blockIdx.x) * ne;
+    topk_idx += static_cast<size_t>(blockIdx.x) * top_k;
+    topk_weight += static_cast<size_t>(blockIdx.x) * top_k;
+    extern __shared__ float probs[];
+    const int lane = threadIdx.x;
+    if (sigmoid) {
+        for (int e = lane; e < ne; e += 32) probs[e] = 1.0f / (1.0f + expf(-logits[e]));
+    } else {
+        for (int e = lane; e < ne; e += 32) probs[e] = logits[e];
+        __syncwarp();
+        float max_l = -INFINITY;
+        if (lane == 0) {
+            for (int e = 0; e < ne; ++e) max_l = fmaxf(max_l, probs[e]);
+        }
+        max_l = __shfl_sync(0xffffffffu, max_l, 0);
+        for (int e = lane; e < ne; e += 32) probs[e] = expf(probs[e] - max_l);
+        __syncwarp();
+        // Preserve the original FP32 summation order.
+        float sum = 0.0f;
+        if (lane == 0) {
+            for (int e = 0; e < ne; ++e) sum += probs[e];
+        }
+        sum = __shfl_sync(0xffffffffu, sum, 0);
+        for (int e = lane; e < ne; e += 32) probs[e] /= sum;
+    }
+    __syncwarp();
+    if (groups_used < groups) filter_router_groups(probs, selection_bias, ne, groups, groups_used);
 
     float weight_sum = 0.0f;
     for (int k = 0; k < top_k; ++k) {
-        int best_e = -1;
-        float best_score = -INFINITY;
-        for (int e = 0; e < ne; ++e) {
-            if (groups_used < groups && !selected_groups[e / group_width]) continue;
-            bool used = false;
-            for (int prev = 0; prev < k; ++prev) {
-                if (topk_idx[prev] == e) used = true;
+        RouterChoice best;
+        int first = INT_MAX;
+        bool first_nan = false;
+        for (int e = lane; e < ne; e += 32) {
+            const float p = probs[e];
+            if (p == -1.0f) continue;
+            const float score = selection_bias ? p + selection_bias[e] : p;
+            if (first == INT_MAX) {
+                first = e;
+                first_nan = isnan(score);
             }
-            const float score = selection_bias ? probs[e] + selection_bias[e] : probs[e];
-            if (!used && (best_e < 0 || score > best_score)) {
-                best_score = score;
-                best_e = e;
-            }
+            best.consider(e, score);
         }
-        if (best_e < 0) break;
-        topk_idx[k] = best_e;
-        topk_weight[k] = probs[best_e];
-        weight_sum += topk_weight[k];
+        const int e = best.select(first, first_nan);
+        if (lane == 0) {
+            topk_idx[k] = e;
+            topk_weight[k] = probs[e];
+            weight_sum += probs[e];
+            probs[e] = -1.0f;
+        }
+        __syncwarp();
     }
-    if (norm_topk) {
-        weight_sum = fmaxf(weight_sum, 0x1p-14f);
-        for (int k = 0; k < top_k; ++k) topk_weight[k] /= weight_sum;
-    }
-    if (scale != 1.0f) {
-        for (int k = 0; k < top_k; ++k) topk_weight[k] *= scale;
+    if (lane == 0) {
+        if (norm_topk) {
+            weight_sum = fmaxf(weight_sum, 0x1p-14f);
+            for (int k = 0; k < top_k; ++k) topk_weight[k] /= weight_sum;
+        }
+        if (scale != 1.0f) {
+            for (int k = 0; k < top_k; ++k) topk_weight[k] *= scale;
+        }
     }
 }
 
@@ -93,9 +157,9 @@ __device__ float moe_warp_dot(const float* x, const void* weights, int row, int 
     float acc = 0.0f;
     for (int base = 0; base + lane < cols; base += 32) {
         float w;
-        if constexpr (Format == -1) w = static_cast<const float*>(weights)[static_cast<int64_t>(row) * cols + base + lane];
+        if constexpr (Format == -1) w = __ldg(static_cast<const float*>(weights) + static_cast<int64_t>(row) * cols + base + lane);
         else w = dequant_weight_elem<Format>(weights, row, base, lane, cols);
-        acc += x[base + lane] * w;
+        acc += __ldg(x + base + lane) * w;
     }
     return warp_reduce_sum(acc);
 }
@@ -181,17 +245,18 @@ __global__ void k_pack_verify_activations(const BlockQ8_1* x, int* y, int m, int
 
 template<int Rows>
 __global__ void k_quantize_verify_activations(const float* x, int* y, int m, int k) {
-    constexpr int warps = 4;
-    __shared__ BlockQ8_1 blocks[warps];
-    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    const int group = blockIdx.x * warps + warp;
-    if (group >= k / 32) return;
-    const int row = blockIdx.y;
-    auto& block = blocks[warp];
+    __shared__ BlockQ8_1 blocks[Rows];
+    const int lane = threadIdx.x % 32, row = threadIdx.x / 32;
+    const int group = blockIdx.x;
     const float value = row < m ? x[static_cast<int64_t>(row) * k + group * 32 + lane] : 0.f;
-    store_q8_1(value, &block);
-    __syncwarp();
-    if (lane < 9) y[(group * 9 + lane) * Rows + row] = lane < 8 ? block.qs[lane] : __float_as_int(block.d);
+    store_q8_1(value, &blocks[row]);
+    __syncthreads();
+    const int i = threadIdx.x;
+    if (i < 9 * Rows) {
+        const int word = i / Rows;
+        const auto& source = blocks[i % Rows];
+        y[group * 9 * Rows + i] = word < 8 ? source.qs[word] : __float_as_int(source.d);
+    }
 }
 
 template<int Rows>
@@ -350,8 +415,8 @@ __global__ void k_moe_indexed_gate_up_swiglu(
     if (e < 0 || e >= resident) return;
     const int gate_row = (up_w ? e : 2 * e) * inter + c;
     const float g_acc = moe_warp_dot<CodecWeights>(x, gate_w, gate_type, gate_row, hidden);
-    const float u_acc = up_w ? moe_warp_dot<CodecWeights>(x, up_w, up_type, gate_row, hidden) :
-                               moe_warp_dot<CodecWeights>(x, gate_w, gate_type, gate_row + inter, hidden);
+    const float u_acc = moe_warp_dot<CodecWeights>(x, up_w ? up_w : gate_w, up_w ? up_type : gate_type,
+                                                  up_w ? gate_row : gate_row + inter, hidden);
     if (lane == 0) {
         float gate = g_acc, up = u_acc;
         if constexpr (ExpertOps) {
@@ -386,6 +451,18 @@ __global__ void k_moe_indexed_down_combine(
                               e * hidden + wid, inter) * topk_weight[k_slot];
     }
     if (lane == 0) out[wid] = total;
+}
+
+template<bool Scatter>
+__global__ void k_moe_batch_rows(const float* x, const int32_t* routes, const float* weights, float* y,
+                                 int64_t elements, int width, int top_k) {
+    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < elements; i += step) {
+        const int route = routes[i / width];
+        const auto offset = static_cast<int64_t>(route / top_k) * width + i % width;
+        if constexpr (Scatter) y[offset] = fmaf(x[i], weights[route], y[offset]);
+        else y[i] = x[offset];
+    }
 }
 
 __global__ void k_embed_lookup_f32(const uint8_t* __restrict__ table, int dtype,
@@ -505,159 +582,224 @@ __device__ __forceinline__ void store_q8_1x4(float4 v, BlockQ8_1* out) {
     }
 }
 
-template <int K, bool Add>
-__global__ void k_quantize_x_q8_1_decode(const float4* x, const float4* res_b, const float4* norm,
-                                        float4* res_out, BlockQ8_1* out, float eps) {
-    constexpr int threads = 256;
-    constexpr int vectors = K / (4 * threads);
-    __shared__ float reduce[32];
-    float4 residual[vectors];
-    float squares = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < vectors; ++i) {
-        const int col = threadIdx.x + i * threads;
-        float4 v = x[col];
-        if constexpr (Add) {
-            const float4 r = res_b[col];
-            v.x += r.x;
-            v.y += r.y;
-            v.z += r.z;
-            v.w += r.w;
-        }
-        squares += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-        residual[i] = v;
-    }
-    const float inv_rms = rsqrtf(block_reduce_sum(squares, reduce) / K + eps);
-    #pragma unroll
-    for (int i = 0; i < vectors; ++i) {
-        const int col = threadIdx.x + i * threads;
-        float4 v = residual[i];
-        if constexpr (!Add) {
-            v.x += 0.0f;
-            v.y += 0.0f;
-            v.z += 0.0f;
-            v.w += 0.0f;
-        }
-        if (res_out) res_out[col] = v;
-        const float4 w = norm[col];
-        store_q8_1x4(make_float4(v.x * inv_rms * w.x, v.y * inv_rms * w.y,
-                                 v.z * inv_rms * w.z, v.w * inv_rms * w.w), out + col / 8);
-    }
+constexpr int kQuantThreads = 256;
+constexpr int kQuantTile = 4 * kQuantThreads;
+
+template<bool Aligned>
+__device__ __forceinline__ float4 load_quant_input(const float* x, int i) {
+    if constexpr (Aligned) return reinterpret_cast<const float4*>(x)[i];
+    else return make_float4(x[4 * i], x[4 * i + 1], x[4 * i + 2], x[4 * i + 3]);
 }
 
-template <int StaticK = 0>
-__global__ void k_quantize_x_q8_1(const float* x, const float* res_b, const float* norm_w,
-                                  float* res_out, BlockQ8_1* out, int K, float eps) {
+template<bool Aligned>
+__device__ __forceinline__ float4 quant_residual(const float* x, const float* res, int i, bool add_zero) {
+    float4 v = load_quant_input<Aligned>(x, i);
+    if (res || add_zero) {
+        const float4 r = res ? load_quant_input<Aligned>(res, i) : make_float4(0.f, 0.f, 0.f, 0.f);
+        v = make_float4(v.x + r.x, v.y + r.y, v.z + r.z, v.w + r.w);
+    }
+    return v;
+}
+
+template<bool Aligned, bool Normalize>
+__device__ __forceinline__ void emit_quant_x(float4 v, const float* norm, float* res_out,
+                                             BlockQ8_1* out, int i, float inv) {
+    if (res_out) {
+        if constexpr (Aligned) reinterpret_cast<float4*>(res_out)[i] = v;
+        else {
+            res_out[4 * i] = v.x;
+            res_out[4 * i + 1] = v.y;
+            res_out[4 * i + 2] = v.z;
+            res_out[4 * i + 3] = v.w;
+        }
+    }
+    if constexpr (Normalize) {
+        const float4 w = load_quant_input<Aligned>(norm, i);
+        v = make_float4(v.x * inv * w.x, v.y * inv * w.y, v.z * inv * w.z, v.w * inv * w.w);
+    }
+    store_q8_1x4(v, out + i / 8);
+}
+
+// Keep the 256-thread RMS reduction and the order within each float4.
+template<int Vectors, bool Aligned, int StaticK = 0>
+__global__ void k_quantize_x_q8_1_norm(const float* x, const float* res, const float* norm,
+                                       float* res_out, BlockQ8_1* out, int K, float eps) {
     __shared__ float reduce[32];
     if constexpr (StaticK != 0) K = StaticK;
-    int row = blockIdx.x;
-    x += static_cast<int64_t>(row) * K;
-    if (res_b) res_b += static_cast<int64_t>(row) * K;
-    if (res_out) res_out += static_cast<int64_t>(row) * K;
-    out += static_cast<int64_t>(row) * (K / 32);
-    if constexpr (StaticK != 0) {
-        constexpr int threads = 256;
-        constexpr int count = StaticK / threads;
-        float residual[count];
-        float squares = 0.0f;
+    const int64_t row = int64_t{blockIdx.x} * K;
+    x += row;
+    if (res) res += row;
+    if (res_out) res_out += row;
+    out += row / 32;
+    float4 held[Vectors > 0 ? Vectors : 1];
+    float squares = 0.0f;
+    const auto accumulate = [&](float4 v) {
+        squares += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    };
+    if constexpr (Vectors > 0) {
         #pragma unroll
-        for (int k = 0; k < count; ++k) {
-            int col = threadIdx.x + k * threads;
-            float v = x[col] + (res_b ? res_b[col] : 0.0f);
-            if (res_out) res_out[col] = v;
-            residual[k] = v;
-            squares += v * v;
-        }
-        float inv_rms = norm_w ? rsqrtf(block_reduce_sum(squares, reduce) / StaticK + eps) : 1.0f;
-        #pragma unroll
-        for (int k = 0; k < count; ++k) {
-            int col = threadIdx.x + k * threads;
-            float v = residual[k];
-            if (norm_w) v = v * inv_rms * norm_w[col];
-            store_q8_1(v, out + col / 32);
-        }
-        return;
-    }
-    float inv_rms = 1.0f;
-    if (norm_w) {
-        float squares = 0.0f;
-        uintptr_t alignment = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(res_b);
-        if ((alignment & 15) == 0) {
-            auto* x4 = reinterpret_cast<const float4*>(x);
-            auto* res4 = reinterpret_cast<const float4*>(res_b);
-            for (int i = threadIdx.x; i < K / 4; i += blockDim.x) {
-                float4 v = x4[i];
-                if (res4) {
-                    float4 r = res4[i];
-                    v.x += r.x; v.y += r.y; v.z += r.z; v.w += r.w;
-                }
-                squares += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-            }
-        } else {
-            for (int i = threadIdx.x; i < K; i += blockDim.x) {
-                float v = x[i] + (res_b ? res_b[i] : 0.0f);
-                squares += v * v;
+        for (int t = 0; t < Vectors; ++t) {
+            const int i = threadIdx.x + t * kQuantThreads;
+            if (i < K / 4) {
+                const float4 v = quant_residual<Aligned>(x, res, i, false);
+                held[t] = v;
+                accumulate(v);
             }
         }
-        inv_rms = rsqrtf(block_reduce_sum(squares, reduce) / K + eps);
+    } else {
+        for (int i = threadIdx.x; i < K / 4; i += kQuantThreads)
+            accumulate(quant_residual<Aligned>(x, res, i, false));
     }
-    for (int i = threadIdx.x; i < K; i += blockDim.x) {
-        float v = x[i] + (res_b ? res_b[i] : 0.0f);
-        if (res_out) res_out[i] = v;
-        if (norm_w) v = v * inv_rms * norm_w[i];
-        store_q8_1(v, out + i / 32);
+    const float inv = rsqrtf(block_reduce_sum(squares, reduce) / K + eps);
+    if constexpr (Vectors > 0) {
+        #pragma unroll
+        for (int t = 0; t < Vectors; ++t) {
+            const int i = threadIdx.x + t * kQuantThreads;
+            if (i < K / 4) {
+                float4 v = held[t];
+                // With no residual, RMS saw x directly but the emitted activation used x + 0.
+                if (!res) v = make_float4(v.x + 0.f, v.y + 0.f, v.z + 0.f, v.w + 0.f);
+                emit_quant_x<Aligned, true>(v, norm, res_out, out, i, inv);
+            }
+        }
+    } else {
+        for (int i = threadIdx.x; i < K / 4; i += kQuantThreads)
+            emit_quant_x<Aligned, true>(quant_residual<Aligned>(x, res, i, true), norm, res_out, out, i, inv);
     }
 }
 
-template <bool Gelu>
+// Match the scalar RMSNorm accumulation in elementwise_ops.cu for each row.
+__global__ void k_quantize_x_q8_1_decode_norm(const float* x, const float* res_b, const float* norm_w,
+                                              float* res_out, BlockQ8_1* out, int K, float eps) {
+    __shared__ float reduce[32];
+    const int64_t row = int64_t{blockIdx.x} * K;
+    x += row;
+    if (res_b) res_b += row;
+    if (res_out) res_out += row;
+    out += row / 32;
+    const int tid = threadIdx.x;
+    float sum_sq = 0.0f;
+    for (int c = tid; c < K; c += blockDim.x) {
+        float v = __ldg(&x[c]);
+        if (res_b) v += __ldg(&res_b[c]);
+        if (res_out) res_out[c] = v;
+        sum_sq += v * v;
+    }
+    const float total_sq = block_reduce_sum(sum_sq, reduce);
+    const float inv = rsqrtf(total_sq / static_cast<float>(K) + eps);
+    for (int c = tid; c < K; c += blockDim.x) {
+        const float v = res_out ? res_out[c] : (res_b ? __ldg(&x[c]) + __ldg(&res_b[c]) : __ldg(&x[c]));
+        store_q8_1(v * inv * __ldg(&norm_w[c]), out + c / 32);
+    }
+}
+
+template<bool Aligned>
+__global__ void k_quantize_x_q8_1_pointwise(const float* x, const float* res, float* res_out,
+                                            BlockQ8_1* out, int K, bool add_zero) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= K / 4) return;
+    const auto row = static_cast<int64_t>(blockIdx.y) * K;
+    const float4 v = quant_residual<Aligned>(x + row, res ? res + row : nullptr, i, add_zero);
+    emit_quant_x<Aligned, false>(v, nullptr, res_out ? res_out + row : nullptr, out + row / 32, i, 1.f);
+}
+
+template <bool Gelu, bool Aligned>
 __global__ void k_gated_interleaved_q8_1(const float* gate_up, BlockQ8_1* out, int inter_dim) {
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= inter_dim) return;
-    int row = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= inter_dim / 4) return;
+    const int row = blockIdx.y;
     const float* gate = gate_up + static_cast<int64_t>(row) * 2 * inter_dim;
-    store_q8_1(gated_activation<Gelu>(gate[col], gate[inter_dim + col]),
-               out + (static_cast<int64_t>(row) * inter_dim + col) / 32);
+    const auto g = load_quant_input<Aligned>(gate, i);
+    const auto u = load_quant_input<Aligned>(gate + inter_dim, i);
+    store_q8_1x4(make_float4(gated_activation<Gelu>(g.x, u.x), gated_activation<Gelu>(g.y, u.y),
+                             gated_activation<Gelu>(g.z, u.z), gated_activation<Gelu>(g.w, u.w)),
+                 out + static_cast<int64_t>(row) * (inter_dim / 32) + i / 8);
 }
 
-__global__ void k_quantize_vector_q8_1(const float* x, BlockQ8_1* out, int K) {
-    const int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col < K) store_q8_1(x[col], out + col / 32);
+template<bool Gelu>
+void launch_gated_q8_1(const float* gate_up, void* q8_out, int M, int inter_dim, cudaStream_t stream) {
+    constexpr int threads = 128;
+    const dim3 grid((inter_dim + 4 * threads - 1) / (4 * threads), M);
+    auto* out = static_cast<BlockQ8_1*>(q8_out);
+    if ((reinterpret_cast<uintptr_t>(gate_up) & 15) == 0)
+        k_gated_interleaved_q8_1<Gelu, true><<<grid, threads, 0, stream>>>(gate_up, out, inter_dim);
+    else
+        k_gated_interleaved_q8_1<Gelu, false><<<grid, threads, 0, stream>>>(gate_up, out, inter_dim);
 }
 
 }  // namespace
 
 void geglu_interleaved_q8_1(const float* gate_up, void* q8_out, int M, int inter_dim, cudaStream_t stream) {
-    const dim3 grid((inter_dim + 255) / 256, M);
-    k_gated_interleaved_q8_1<true><<<grid, 256, 0, stream>>>(gate_up, static_cast<BlockQ8_1*>(q8_out), inter_dim);
+    launch_gated_q8_1<true>(gate_up, q8_out, M, inter_dim, stream);
 }
 
 void quantize_x_q8_1(const float* x, const float* res_b, const float* norm_w, float* res_out,
                      void* q8_out, int M, int K, float eps, cudaStream_t stream) {
     auto* out = static_cast<BlockQ8_1*>(q8_out);
-    if (M == 1 && !res_b && !norm_w && !res_out && K >= 1024) {
-        k_quantize_vector_q8_1<<<(K + 127) / 128, 128, 0, stream>>>(x, out, K);
+    if (M <= 0) return;
+    if (norm_w && (M < 4 || K % 32 != 0)) {
+        const int threads = std::min(1024, std::max(32, K));
+        for (int first = 0; first < M;) {
+            const int rows = std::min(65535, M - first);
+            const auto offset = static_cast<int64_t>(first) * K;
+            k_quantize_x_q8_1_decode_norm<<<rows, threads, 0, stream>>>(
+                x + offset, res_b ? res_b + offset : nullptr, norm_w,
+                res_out ? res_out + offset : nullptr, out + offset / 32, K, eps);
+            first += rows;
+        }
         return;
     }
     const auto alignment = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(res_b) |
                            reinterpret_cast<uintptr_t>(norm_w) | reinterpret_cast<uintptr_t>(res_out);
-    if (M == 1 && K == 4096 && norm_w && (alignment & 15) == 0) {
-        const auto* x4 = reinterpret_cast<const float4*>(x);
-        const auto* n4 = reinterpret_cast<const float4*>(norm_w);
-        auto* r4 = reinterpret_cast<float4*>(res_out);
-        if (res_b) k_quantize_x_q8_1_decode<4096, true><<<1, 256, 0, stream>>>(
-            x4, reinterpret_cast<const float4*>(res_b), n4, r4, out, eps);
-        else k_quantize_x_q8_1_decode<4096, false><<<1, 256, 0, stream>>>(x4, nullptr, n4, r4, out, eps);
-        return;
-    }
-    if (K == 1024) k_quantize_x_q8_1<1024><<<M, 256, 0, stream>>>(x, res_b, norm_w, res_out, out, K, eps);
-    else if (K == 2048) k_quantize_x_q8_1<2048><<<M, 256, 0, stream>>>(x, res_b, norm_w, res_out, out, K, eps);
-    else k_quantize_x_q8_1<<<M, 256, 0, stream>>>(x, res_b, norm_w, res_out, out, K, eps);
+    const auto dispatch = [&]<bool Aligned>() {
+        if (!norm_w) {
+            const int threads = M == 1 ? 32 : 128;
+            const int tiles = (K - 1) / (4 * threads) + 1;
+            const bool add_zero = res_out || M != 1 || K < 1024;
+            for (int first = 0; first < M;) {
+                const int rows = std::min(65535, M - first);
+                const auto offset = static_cast<int64_t>(first) * K;
+                k_quantize_x_q8_1_pointwise<Aligned><<<dim3(tiles, rows), threads, 0, stream>>>(
+                    x + offset, res_b ? res_b + offset : nullptr, res_out ? res_out + offset : nullptr,
+                    out + offset / 32, K, add_zero);
+                first += rows;
+            }
+            return;
+        }
+        // Preserve constant bounds for the established 4096-column fast path.
+        if constexpr (Aligned) {
+            if (K == 4096) {
+                k_quantize_x_q8_1_norm<4, true, 4096><<<M, kQuantThreads, 0, stream>>>(
+                    x, res_b, norm_w, res_out, out, K, eps);
+                return;
+            }
+        }
+        const auto launch = [&]<int Vectors>() {
+            k_quantize_x_q8_1_norm<Vectors, Aligned><<<M, kQuantThreads, 0, stream>>>(
+                x, res_b, norm_w, res_out, out, K, eps);
+        };
+        const int tiles = (K - 1) / kQuantTile + 1;
+        switch (tiles) {
+            case 1: launch.template operator()<1>(); break;
+            case 2: launch.template operator()<2>(); break;
+            case 3: launch.template operator()<3>(); break;
+            case 4: launch.template operator()<4>(); break;
+            case 5: launch.template operator()<5>(); break;
+            case 6: launch.template operator()<6>(); break;
+            case 7: case 8: launch.template operator()<8>(); break;
+            case 9: launch.template operator()<9>(); break;
+            case 10: case 11: case 12: launch.template operator()<12>(); break;
+            default:
+                if (tiles <= 16) launch.template operator()<16>();
+                else launch.template operator()<0>();
+        }
+    };
+    if ((alignment & 15) == 0) dispatch.template operator()<true>();
+    else dispatch.template operator()<false>();
 }
 
 void swiglu_interleaved_q8_1(const float* gate_up, void* q8_out, int M, int inter_dim, cudaStream_t stream) {
-    constexpr int threads = 128;
-    k_gated_interleaved_q8_1<false><<<dim3((inter_dim + threads - 1) / threads, M), threads, 0, stream>>>(
-        gate_up, static_cast<BlockQ8_1*>(q8_out), inter_dim);
+    launch_gated_q8_1<false>(gate_up, q8_out, M, inter_dim, stream);
 }
 
 void moe_topk_router_f32(const float* logits, int* topk_idx, float* topk_weight,
@@ -668,14 +810,9 @@ void moe_topk_router_f32(const float* logits, int* topk_idx, float* topk_weight,
         groups_used * (num_experts / groups) < top_k) {
         throw std::invalid_argument("Invalid CUDA MoE router dimensions");
     }
-    constexpr int local_capacity = 256;
-    if (num_experts <= local_capacity) {
-        k_moe_topk_router<local_capacity><<<rows, 1, 0, stream>>>(logits, topk_idx, topk_weight, num_experts,
-            top_k, norm_topk, selection_bias, sigmoid, scale, groups, groups_used);
-    } else {
-        k_moe_topk_router<0><<<rows, 1, num_experts * sizeof(float), stream>>>(logits, topk_idx, topk_weight,
-            num_experts, top_k, norm_topk, selection_bias, sigmoid, scale, groups, groups_used);
-    }
+    k_moe_topk_router<<<rows, 32, num_experts * sizeof(float), stream>>>(
+        logits, topk_idx, topk_weight, num_experts, top_k, norm_topk, selection_bias,
+        sigmoid, scale, groups, groups_used);
 }
 
 void moe_indexed_swiglu_gemv(
@@ -714,6 +851,20 @@ void moe_indexed_swiglu_gemv(
     };
     if (expert_to_slot) run.template operator()<true>();
     else run.template operator()<false>();
+}
+
+void moe_gather_rows(const float* x, const int32_t* routes, float* gathered,
+                     int rows, int width, int top_k, cudaStream_t stream) {
+    const int64_t elements = static_cast<int64_t>(rows) * width;
+    const auto blocks = static_cast<int>(std::min<int64_t>((elements + 255) / 256, 65535));
+    k_moe_batch_rows<false><<<blocks, 256, 0, stream>>>(x, routes, nullptr, gathered, elements, width, top_k);
+}
+
+void moe_scatter_add(const float* projected, const int32_t* routes, const float* weights, float* out,
+                     int rows, int width, int top_k, cudaStream_t stream) {
+    const int64_t elements = static_cast<int64_t>(rows) * width;
+    const auto blocks = static_cast<int>(std::min<int64_t>((elements + 255) / 256, 65535));
+    k_moe_batch_rows<true><<<blocks, 256, 0, stream>>>(projected, routes, weights, out, elements, width, top_k);
 }
 
 void codec_gemv_f32(const float* x, const void* weight, DType dtype, float* out,
@@ -756,8 +907,7 @@ void codec_gemv_q8_1(const void* x, const void* weight, DType dtype, float* out,
                     constexpr int threads = 128;
                     const int elements = K / 32 * 9 * Rows;
                     if (quantize_rows) {
-                        const dim3 grid((K + threads - 1) / threads, Rows);
-                        k_quantize_verify_activations<Rows><<<grid, threads, 0, stream>>>(
+                        k_quantize_verify_activations<Rows><<<K / 32, Rows * 32, 0, stream>>>(
                             quantize_rows, verification_scratch, M, K);
                     } else {
                         k_pack_verify_activations<Rows><<<(elements + threads - 1) / threads, threads, 0, stream>>>(

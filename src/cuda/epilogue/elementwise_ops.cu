@@ -132,24 +132,29 @@ __global__ void k_vision_activation(float* x, int count, bool gelu, bool quick) 
     }
 }
 
-template <bool Gelu>
-__global__ void k_gated_f32(const float* gate, const float* up,
-                             float* out, int n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) out[idx] = gated_activation<Gelu>(gate[idx], up[idx]);
+constexpr int kElementwiseThreads = 256;
+
+int elementwise_blocks(int64_t count) {
+    return static_cast<int>(std::min<int64_t>(1 + (count - 1) / kElementwiseThreads, 65535));
 }
 
 template <bool Gelu>
+__global__ void k_gated_f32(const float* gate, const float* up, float* out, int64_t n) {
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride)
+        out[i] = gated_activation<Gelu>(gate[i], up[i]);
+}
+
+
+template <bool Gelu>
 __global__ void k_gated_interleaved_f32(const float* __restrict__ gate_up, float* __restrict__ out,
-                                         int rows, int inter_dim) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = rows * inter_dim;
-    if (idx >= total) return;
-    int r = idx / inter_dim;
-    int c = idx % inter_dim;
-    float g = gate_up[r * (2 * inter_dim) + c];
-    float u = gate_up[r * (2 * inter_dim) + inter_dim + c];
-    out[idx] = gated_activation<Gelu>(g, u);
+                                         int64_t total, int inter_dim) {
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t row_stride = 2LL * inter_dim;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += stride) {
+        const auto input = i / inter_dim * row_stride + i % inter_dim;
+        out[i] = gated_activation<Gelu>(gate_up[input], gate_up[input + inter_dim]);
+    }
 }
 
 template <bool Softcap>
@@ -264,7 +269,7 @@ __device__ __forceinline__ void kv_quantize_q4(float value, BlockQ4_0& block, in
     if (lane == 0) block.d = __half_as_ushort(__float2half_rn(d));
 }
 
-template <typename Cache, bool ValueNorm>
+template <typename Cache, bool ValueNorm, bool Bias>
 __global__ void k_qk_norm_rope_kv_append(
     float* __restrict__ q,
     float* __restrict__ k,
@@ -272,6 +277,8 @@ __global__ void k_qk_norm_rope_kv_append(
     const float* __restrict__ q_norm_w,
     const float* __restrict__ k_norm_w,
     const float* __restrict__ rotary_factors,
+    const float* __restrict__ q_bias, const float* __restrict__ k_bias, const float* __restrict__ v_bias,
+    bool write_k,
     Cache* __restrict__ k_cache,
     Cache* __restrict__ v_cache,
     int num_q_heads, int num_kv_heads, int head_dim, int rot_dim,
@@ -290,12 +297,16 @@ __global__ void k_qk_norm_rope_kv_append(
     int kh = is_q ? h : (h - num_q_heads);
     if (!is_q && kh >= num_kv_heads) return;
 
-    float* vec = is_q ? (q + m * q_stride + h * head_dim) : (k + m * k_stride + kh * head_dim);
+    const int col = (is_q ? h : kh) * head_dim;
+    float* vec = is_q ? q + static_cast<int64_t>(m) * q_stride + col :
+                       k + static_cast<int64_t>(m) * k_stride + col;
     const float* nw = is_q ? q_norm_w : k_norm_w;
+    const float* bias = is_q ? q_bias : k_bias;
+    if (bias) bias += col;
 
     float sq = 0.0f;
     for (int i = tid; i < head_dim; i += blockDim.x) {
-        float val = vec[i];
+        const float val = load_with_bias<Bias>(vec, bias, i);
         h_buf[i] = val;
         sq += val * val;
     }
@@ -342,16 +353,22 @@ __global__ void k_qk_norm_rope_kv_append(
     };
     auto* keys = rows.template operator()<false>(k_cache);
     auto* values = rows.template operator()<true>(v_cache);
-    const auto* src_v = ValueNorm && !v ? vec : v + m * v_stride + kh * head_dim;
+    const auto* src_v = ValueNorm && !v ? vec : v + static_cast<int64_t>(m) * v_stride + col;
+    const auto* value_bias = ValueNorm && !v ? bias : v_bias;
+    if (value_bias && v) value_bias += col;
     float v_inv = 1.0f;
     if constexpr (ValueNorm) {
         float v_sq = 0.0f;
-        for (int i = tid; i < head_dim; i += blockDim.x) v_sq += src_v[i] * src_v[i];
+        for (int i = tid; i < head_dim; i += blockDim.x) {
+            const float value = load_with_bias<Bias>(src_v, value_bias, i);
+            v_sq += value * value;
+        }
         v_inv = rsqrtf(block_reduce_sum(v_sq, red_buf) / static_cast<float>(head_dim) + eps);
     }
     for (int i = tid; i < head_dim; i += blockDim.x) {
-        const float value = ValueNorm ? src_v[i] * v_inv : src_v[i];
-        vec[i] = h_buf[i];
+        float value = load_with_bias<Bias>(src_v, value_bias, i);
+        if constexpr (ValueNorm) value *= v_inv;
+        if (!Bias || write_k) vec[i] = h_buf[i];
         if constexpr (std::is_same_v<Cache, int8_t>) {
             kv_quantize(h_buf[i], keys, kv_scales<false>(cache, pos, kh, num_kv_heads, head_dim), i);
             kv_quantize(value, values, kv_scales<true>(cache, pos, kh, num_kv_heads, head_dim), i);
@@ -457,14 +474,15 @@ void softcap_f32(float* x, int n, float cap, cudaStream_t stream) {
     k_scale_f32<true><<<(n + 255) / 256, 256, 0, stream>>>(x, n, cap);
 }
 
-void geglu_f32(const float* gate, const float* up, float* out, int n, cudaStream_t stream) {
-    k_gated_f32<true><<<(n + 255) / 256, 256, 0, stream>>>(gate, up, out, n);
+void geglu_f32(const float* gate, const float* up, float* out, int64_t n, cudaStream_t stream) {
+    if (n <= 0) return;
+    k_gated_f32<true><<<elementwise_blocks(n), kElementwiseThreads, 0, stream>>>(gate, up, out, n);
 }
 
 __global__ void k_gemma_ple_gate(const float* gate, const float* inputs, float* out,
                                  int64_t count, int width, int stride, int offset) {
-    const int64_t i = int64_t{blockIdx.x} * blockDim.x + threadIdx.x;
-    if (i < count) {
+    const int64_t step = int64_t{gridDim.x} * blockDim.x;
+    for (int64_t i = int64_t{blockIdx.x} * blockDim.x + threadIdx.x; i < count; i += step) {
         const float x = gate[i];
         const float gelu = (0.5f * x) * (1.0f + tanhf(0.7978845608028654f * x * (1.0f + 0.044715f * x * x)));
         out[i] = gelu * inputs[(i / width) * int64_t{stride} + offset + i % width];
@@ -473,32 +491,44 @@ __global__ void k_gemma_ple_gate(const float* gate, const float* inputs, float* 
 
 void gemma_ple_gate_f32(const float* gate, const float* inputs, float* out,
                        int rows, int width, int input_stride, int input_offset, cudaStream_t stream) {
+    if (rows == 0) return;
+    if (rows < 0 || width <= 0 || input_offset < 0 || int64_t{input_offset} + width > input_stride)
+        throw std::invalid_argument("Invalid Gemma PLE gate geometry");
     const int64_t count = int64_t{rows} * width;
-    k_gemma_ple_gate<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
+    k_gemma_ple_gate<<<elementwise_blocks(count), kElementwiseThreads, 0, stream>>>(
         gate, inputs, out, count, width, input_stride, input_offset);
 }
 
 void geglu_interleaved_f32(const float* gate_up, float* out, int rows, int inter_dim, cudaStream_t stream) {
-    const int total = rows * inter_dim;
-    k_gated_interleaved_f32<true><<<(total + 255) / 256, 256, 0, stream>>>(gate_up, out, rows, inter_dim);
+    if (rows <= 0 || inter_dim <= 0) return;
+    const int64_t total = static_cast<int64_t>(rows) * inter_dim;
+    k_gated_interleaved_f32<true><<<elementwise_blocks(total), kElementwiseThreads, 0, stream>>>(
+        gate_up, out, total, inter_dim);
 }
 
-void swiglu_f32(const float* gate, const float* up, float* out, int n, cudaStream_t stream) {
-    k_gated_f32<false><<<(n + 255) / 256, 256, 0, stream>>>(gate, up, out, n);
+void swiglu_f32(const float* gate, const float* up, float* out, int64_t n, cudaStream_t stream) {
+    if (n <= 0) return;
+    k_gated_f32<false><<<elementwise_blocks(n), kElementwiseThreads, 0, stream>>>(gate, up, out, n);
 }
 
 void swiglu_interleaved_f32(const float* gate_up, float* out, int rows, int inter_dim, cudaStream_t stream) {
-    int total = rows * inter_dim;
-    k_gated_interleaved_f32<false><<<(total + 255) / 256, 256, 0, stream>>>(gate_up, out, rows, inter_dim);
+    if (rows <= 0 || inter_dim <= 0) return;
+    const int64_t total = static_cast<int64_t>(rows) * inter_dim;
+    k_gated_interleaved_f32<false><<<elementwise_blocks(total), kElementwiseThreads, 0, stream>>>(
+        gate_up, out, total, inter_dim);
 }
 
-__global__ void k_add_bias_f32(float* out, const float* bias, int rows, int cols, int stride) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < rows * cols) out[static_cast<size_t>(i / cols) * stride + i % cols] += bias[i % cols];
+__global__ void k_add_bias_f32(float* out, const float* bias, int64_t total, int cols, int stride) {
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += step) {
+        out[i / cols * stride + i % cols] += bias[i % cols];
+    }
 }
 
 void add_bias_f32(float* out, const float* bias, int rows, int cols, int stride, cudaStream_t stream) {
-    k_add_bias_f32<<<(rows * cols + 255) / 256, 256, 0, stream>>>(out, bias, rows, cols, stride);
+    if (rows <= 0 || cols <= 0) return;
+    const int64_t total = static_cast<int64_t>(rows) * cols;
+    k_add_bias_f32<<<elementwise_blocks(total), kElementwiseThreads, 0, stream>>>(out, bias, total, cols, stride);
 }
 
 void add_residual_f32(const float* a, const float* b, float* out, int n, cudaStream_t stream) {
@@ -548,23 +578,28 @@ void add_rmsnorm_f32(const float* a, const float* b, const float* norm_w,
     k_add_rmsnorm_f32<<<rows, threads, 0, stream>>>(a, b, norm_w, res_out, norm_out, cols, eps);
 }
 
-void fused_qk_norm_rope_kv_append_f32(
-    float* q, float* k, const float* v,
-    const float* q_norm_w, const float* k_norm_w,
-    void* k_cache, void* v_cache,
-    int num_q_heads, int num_kv_heads, int head_dim, int rot_dim,
-    const int* pos_dev, int pos_host, int /*max_seq*/,
-    float theta, float eps, bool neox, cudaStream_t stream, const float* rotary_factors, DType kv_dtype, CudaKvView cache, bool v_norm)
-{
-    int total_heads = num_q_heads + num_kv_heads;
-    int threads = std::min(256, std::max(32, ((head_dim + 31) / 32) * 32));
-    size_t smem_bytes = (32 + static_cast<size_t>(head_dim)) * sizeof(float);
+namespace {
+
+template<bool Bias>
+void launch_qk_norm_rope_kv_append(
+    float* q, float* k, const float* v, const float* q_norm_w, const float* k_norm_w,
+    const float* q_bias, const float* k_bias, const float* v_bias, bool write_k,
+    void* k_cache, void* v_cache, int M, int num_q_heads, int num_kv_heads, int head_dim, int rot_dim,
+    int start_pos, const int* start_dev, float theta, float eps, bool neox, cudaStream_t stream,
+    int q_row_stride, int k_row_stride, int v_row_stride, const float* rotary_factors, DType kv_dtype,
+    CudaKvView cache, bool v_norm) {
+    const int threads = std::min(256, std::max(32, ((head_dim + 31) / 32) * 32));
+    const size_t smem = (32 + static_cast<size_t>(head_dim)) * sizeof(float);
+    const dim3 grid(num_q_heads + num_kv_heads, M);
+    const int qs = q_row_stride > 0 ? q_row_stride : num_q_heads * head_dim;
+    const int ks = k_row_stride > 0 ? k_row_stride : num_kv_heads * head_dim;
+    const int vs = v_row_stride > 0 ? v_row_stride : ks;
     auto launch = [&]<typename Cache>() {
         auto run = [&]<bool ValueNorm>() {
-            k_qk_norm_rope_kv_append<Cache, ValueNorm><<<total_heads, threads, smem_bytes, stream>>>(
-                q, k, v, q_norm_w, k_norm_w, rotary_factors, static_cast<Cache*>(k_cache), static_cast<Cache*>(v_cache),
-                num_q_heads, num_kv_heads, head_dim, rot_dim, pos_dev, pos_host, theta, eps, neox,
-                num_q_heads * head_dim, num_kv_heads * head_dim, num_kv_heads * head_dim, cache);
+            k_qk_norm_rope_kv_append<Cache, ValueNorm, Bias><<<grid, threads, smem, stream>>>(
+                q, k, v, q_norm_w, k_norm_w, rotary_factors, q_bias, k_bias, v_bias, write_k,
+                static_cast<Cache*>(k_cache), static_cast<Cache*>(v_cache), num_q_heads, num_kv_heads, head_dim,
+                rot_dim, start_dev, start_pos, theta, eps, neox, qs, ks, vs, cache);
         };
         if (v_norm) run.template operator()<true>();
         else run.template operator()<false>();
@@ -573,6 +608,21 @@ void fused_qk_norm_rope_kv_append_f32(
     else if (kv_dtype == DType::Q8_0) launch.template operator()<int8_t>();
     else if (kv_dtype == DType::F16) launch.template operator()<half>();
     else launch.template operator()<float>();
+}
+
+}  // namespace
+
+void fused_qk_norm_rope_kv_append_f32(
+    float* q, float* k, const float* v,
+    const float* q_norm_w, const float* k_norm_w,
+    void* k_cache, void* v_cache,
+    int num_q_heads, int num_kv_heads, int head_dim, int rot_dim,
+    const int* pos_dev, int pos_host, int /*max_seq*/,
+    float theta, float eps, bool neox, cudaStream_t stream, const float* rotary_factors, DType kv_dtype, CudaKvView cache, bool v_norm)
+{
+    launch_qk_norm_rope_kv_append<false>(q, k, v, q_norm_w, k_norm_w, nullptr, nullptr, nullptr, true,
+        k_cache, v_cache, 1, num_q_heads, num_kv_heads, head_dim, rot_dim, pos_host, pos_dev, theta, eps, neox,
+        stream, 0, 0, 0, rotary_factors, kv_dtype, cache, v_norm);
 }
 
 void batched_qk_norm_rope_kv_append_f32(
@@ -584,26 +634,21 @@ void batched_qk_norm_rope_kv_append_f32(
     int q_row_stride, int k_row_stride, int v_row_stride, const float* rotary_factors, DType kv_dtype,
     CudaKvView cache, bool v_norm, const int* start_dev)
 {
-    int total_heads = num_q_heads + num_kv_heads;
-    int threads = std::min(256, std::max(32, ((head_dim + 31) / 32) * 32));
-    size_t smem_bytes = (32 + static_cast<size_t>(head_dim)) * sizeof(float);
-    dim3 grid(total_heads, M);
-    int qs = (q_row_stride > 0) ? q_row_stride : (num_q_heads * head_dim);
-    int ks = k_row_stride > 0 ? k_row_stride : num_kv_heads * head_dim;
-    int vs = v_row_stride > 0 ? v_row_stride : ks;
-    auto launch = [&]<typename Cache>() {
-        auto run = [&]<bool ValueNorm>() {
-            k_qk_norm_rope_kv_append<Cache, ValueNorm><<<grid, threads, smem_bytes, stream>>>(
-                q, k, v, q_norm_w, k_norm_w, rotary_factors, static_cast<Cache*>(k_cache), static_cast<Cache*>(v_cache),
-                num_q_heads, num_kv_heads, head_dim, rot_dim, start_dev, start_pos, theta, eps, neox, qs, ks, vs, cache);
-        };
-        if (v_norm) run.template operator()<true>();
-        else run.template operator()<false>();
-    };
-    if (kv_dtype == DType::K8V4) launch.template operator()<BlockQ8_0>();
-    else if (kv_dtype == DType::Q8_0) launch.template operator()<int8_t>();
-    else if (kv_dtype == DType::F16) launch.template operator()<half>();
-    else launch.template operator()<float>();
+    launch_qk_norm_rope_kv_append<false>(q, k, v, q_norm_w, k_norm_w, nullptr, nullptr, nullptr, true,
+        k_cache, v_cache, M, num_q_heads, num_kv_heads, head_dim, rot_dim, start_pos, start_dev, theta, eps, neox,
+        stream, q_row_stride, k_row_stride, v_row_stride, rotary_factors, kv_dtype, cache, v_norm);
+}
+
+void fused_bias_qk_norm_rope_kv_append_f32(
+    float* q, float* k, const float* v, const float* q_norm_w, const float* k_norm_w,
+    const float* q_bias, const float* k_bias, const float* v_bias, bool write_k,
+    void* k_cache, void* v_cache, int M, int num_q_heads, int num_kv_heads, int head_dim, int rot_dim,
+    int start_pos, const int* start_dev, float theta, float eps, bool neox, cudaStream_t stream,
+    int q_row_stride, int k_row_stride, int v_row_stride, const float* rotary_factors, DType kv_dtype,
+    CudaKvView cache, bool v_norm) {
+    launch_qk_norm_rope_kv_append<true>(q, k, v, q_norm_w, k_norm_w, q_bias, k_bias, v_bias, write_k,
+        k_cache, v_cache, M, num_q_heads, num_kv_heads, head_dim, rot_dim, start_pos, start_dev, theta, eps, neox,
+        stream, q_row_stride, k_row_stride, v_row_stride, rotary_factors, kv_dtype, cache, v_norm);
 }
 
 void split_q_gate_f32(const float* q_full, float* q_out, float* gate_out,

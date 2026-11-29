@@ -162,6 +162,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/models/cuda_loader.cpp
         src/models/cuda_session.cpp
         src/models/cuda_ir.cpp
+        src/models/cuda_trace.cpp
         src/models/cuda_executor.cpp
         src/models/cuda_generate.cpp
     )
@@ -237,6 +238,7 @@ if(FUSIONRT_ENABLE_VULKAN)
         src/models/vulkan_dispatch.cpp
         src/models/vulkan_vision.cpp
         src/vulkan/vulkan_backend.cpp
+        src/vulkan/vulkan_transfer.cpp
         src/vulkan/vulkan_ops.cpp
     )
 endif()
@@ -282,6 +284,7 @@ if(FUSIONRT_BUILD_TESTS)
         tests/test_main.cpp
         tests/test_quant_codecs.cpp
         tests/test_kernels_cuda.cpp
+        tests/test_mmq_gated_cuda.cpp
         tests/test_models_moe.cpp
         tests/test_model_state.cpp
         tests/test_spec_and_protocols.cpp

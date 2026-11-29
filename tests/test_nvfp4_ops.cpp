@@ -331,6 +331,43 @@ void test_small_linear(cudaStream_t stream) {
     std::cout << "  [PASS] NVFP4 UE4M3 bit-7 GEMM parity, cold capture rejection and warm graph replay\n";
 }
 
+void test_output_tile_tail(cudaStream_t stream) {
+    constexpr Shape s{1025, 9, 48};
+    constexpr float global = 0.25f;
+    const auto x_value = [](int row) { return 1.5f * (1 << ((row + row / 128) % 4)); };
+    const auto w_value = [](int col) { return 1.5f * (1 << (col % 3)); };
+    std::vector<float> x(s.m * s.k), w(s.n * s.k);
+    for (int row = 0; row < s.m; ++row) std::fill_n(x.data() + row * s.k, s.k, x_value(row));
+    for (int col = 0; col < s.n; ++col) std::fill_n(w.data() + col * s.k, s.k, w_value(col));
+
+    Buffer<uint16_t> dx(x.size());
+    Buffer<float> dw(w.size()), dy(s.m * s.n + 2);
+    Buffer<> qw(w.size() / 2), scales(nvfp4_swizzled_scale_bytes(s.n, s.k));
+    const size_t bytes = nvfp4_linear_workspace_bytes(s.m, s.n, s.k);
+    Buffer<> work(bytes);
+    dx.upload(narrow(x, DType::F16), stream);
+    dw.upload(w, stream);
+    constexpr float guard = -123.0f;
+    dy.upload(std::vector<float>(s.m * s.n + 2, guard), stream);
+    nvfp4_quantize_2d(dw.ptr, DType::F32, global, qw.ptr, scales.ptr, s.n, s.k, stream);
+    nvfp4_linear(dx.ptr, DType::F16, qw.ptr, scales.ptr, global, global, nullptr, DType::F32,
+                 dy.ptr + 1, DType::F32, s.m, s.n, s.k, work.ptr, bytes, stream);
+    const auto output = dy.download(s.m * s.n + 2, stream);
+    require(output.front() == guard && output.back() == guard, "NVFP4 padded output overwrote its guards");
+    for (int row = 0; row < s.m; ++row)
+        for (int col = 0; col < s.n; ++col)
+            require(output[1 + row * s.n + col] == s.k * x_value(row) * w_value(col),
+                    "NVFP4 padded output tile mismatch");
+
+    bool rejected = false;
+    try {
+        nvfp4_linear_workspace_bytes(s.m, s.n, s.k - 1);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "NVFP4 accepted an incomplete 16-value weight block");
+}
+
 void test_accuracy(cudaStream_t stream) {
     const Blas blas(stream);
     constexpr std::array shapes{
@@ -497,6 +534,7 @@ void run_nvfp4_ops_tests() {
     const Stream stream;
     test_format(stream.value);
     test_small_linear(stream.value);
+    test_output_tile_tail(stream.value);
     test_accuracy(stream.value);
 }
 

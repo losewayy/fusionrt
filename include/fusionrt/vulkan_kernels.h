@@ -46,8 +46,9 @@ struct PushMoeQuant {
     float route_scale;
 };
 struct PushGemma {
-    int mode, M, N, num_q_heads, num_kv_heads, head_dim, rot_dim, start_pos, kv_dtype, flags;
-    float theta, eps, scale_a, scale_b, cap;
+    int mode = 0, M = 0, N = 0, num_q_heads = 0, num_kv_heads = 0, head_dim = 0;
+    int rot_dim = 0, start_pos = 0, kv_dtype = 0, flags = 0;
+    float theta = 0, eps = 0, scale_a = 0, scale_b = 0, cap = 0;
 };
 struct PushVision {
     int mode, M, C, width, height, heads, merge, flags;

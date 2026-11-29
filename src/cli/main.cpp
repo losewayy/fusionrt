@@ -110,8 +110,8 @@ std::filesystem::path utf8_path(const std::string& path) {
 }
 
 #if defined(FUSIONRT_ENABLE_CUDA) || defined(FUSIONRT_ENABLE_VULKAN)
-DeviceProfile load_cli_profile(const std::string& path, bool elastic_vram) {
-    auto profile = DeviceProfile::load(path);
+DeviceProfile load_cli_profile(const std::string& path, bool elastic_vram, const DeviceIdentity& device) {
+    auto profile = DeviceProfile::load(path, device);
     profile.elastic_vram = elastic_vram;
     return profile;
 }
@@ -322,7 +322,7 @@ std::unique_ptr<FusionModel> load_draft_model(CudaContext& ctx, const BpeTokeniz
 
 void load_cuda_model(CudaContext& ctx, FusionModel& model, const std::string& path, int max_seq,
                      const std::string& profile, bool elastic_vram = true) {
-    model.set_device_profile(ctx, load_cli_profile(profile, elastic_vram));
+    model.set_device_profile(ctx, load_cli_profile(profile, elastic_vram, ctx.device_identity()));
     std::string err;
     bool ok = is_gguf(path) ? model.load_gguf(ctx, path, &err, max_seq)
                            : model.load_safetensors(ctx, path, &err, max_seq);
@@ -392,6 +392,13 @@ struct WeightSummary {
         }
     }
 };
+
+int benchmark_context(int pp, int prefix, int tg) {
+    const int64_t total = int64_t{prefix} + tg;
+    if (pp < 0 || prefix < 0 || tg < 0 || total > std::numeric_limits<int>::max())
+        throw std::invalid_argument("Benchmark context is too large or invalid");
+    return std::max(pp, static_cast<int>(total));
+}
 
 #ifdef FUSIONRT_ENABLE_VULKAN
 void load_vulkan_model(VkContext& ctx, FusionModel& model, const std::string& path, int max_seq);
@@ -612,7 +619,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             if (graph.value_or(false)) std::clog << "--graph requested, using eager decoding on Vulkan\n";
             VkContext ctx(static_cast<uint32_t>(vk_dev), 0, 0);
             ctx.set_kv_dtype(kv_dtype);
-            ctx.set_device_profile(load_cli_profile(profile, elastic_vram));
+            ctx.set_device_profile(load_cli_profile(profile, elastic_vram, ctx.device_identity()));
             FusionModel model(placement.configure());
             model.set_moe_gpu_experts(ctx, placement.experts);
             model.enable_native_mtp(ctx, speculative.mtp);
@@ -704,7 +711,7 @@ void load_vulkan_model(VkContext& ctx, FusionModel& model, const std::string& pa
 std::vector<GenerationStats> bench_model_vulkan(VkContext& ctx, FusionModel& model, int pp, int tg,
                                                  int reps, int decode_prefix, OpTrace* trace, bool speculative) {
     using Clock = std::chrono::steady_clock;
-    if (std::max(pp, decode_prefix + tg) > model.config().dense.max_seq_len)
+    if (benchmark_context(pp, decode_prefix, tg) > model.config().dense.max_seq_len)
         throw std::invalid_argument("Benchmark exceeds model context");
     std::mt19937 rng(42);
     std::uniform_int_distribution<int32_t> pick(0, model.config().vocab_size - 1);
@@ -798,15 +805,14 @@ int cmd_bench_model(int argc, char** argv) {
         throw std::invalid_argument("bench-model requires --model, positive --reps and at least one nonzero token count");
     }
     if (ubatch <= 0 || ubatch > 512) throw std::invalid_argument("--ubatch must be between 1 and 512");
-    if (decode_prefix > std::numeric_limits<int>::max() - tg || (decode_prefix != 0 && tg == 0)) {
+    if (decode_prefix != 0 && tg == 0) {
         throw std::invalid_argument("--decode-prefix requires a positive generation count and a valid context length");
     }
     speculative.validate(true);
     if (speculative.enabled() && (backend != "vulkan" || tg == 0 || !profile_ops.empty()))
         throw std::invalid_argument("Speculative benchmark requires Vulkan generation without operation profiling");
     const int prefix_len = speculative.enabled() ? std::max(1, decode_prefix) : decode_prefix;
-    if (prefix_len > std::numeric_limits<int>::max() - tg) throw std::invalid_argument("Benchmark context is too large");
-    const auto max_seq = std::max(pp, prefix_len + tg);
+    [[maybe_unused]] const auto max_seq = benchmark_context(pp, prefix_len, tg);
     std::vector<GenerationStats> samples;
     double load_ms = 0.0;
     bool graph_used = false;
@@ -833,7 +839,7 @@ int cmd_bench_model(int argc, char** argv) {
             std::clog << "--graph requested, benchmark used eager because "
                       << (cold ? "some MoE experts are CPU-resident" : "CUDA Graph capture failed") << '\n';
         }
-        ubatch = model.prefill_batch_limit(ctx);
+        ubatch = std::min(pp, model.prefill_batch_limit(ctx));
 #else
         throw std::runtime_error("CUDA backend was not enabled in this build");
 #endif
@@ -843,7 +849,7 @@ int cmd_bench_model(int argc, char** argv) {
         VkContext ctx(static_cast<uint32_t>(vk_dev), 0, 0);
         ctx.set_kv_dtype(kv_dtype);
         ctx.set_prefill_batch(ubatch);
-        ctx.set_device_profile(DeviceProfile::load(profile));
+        ctx.set_device_profile(DeviceProfile::load(profile, ctx.device_identity()));
         FusionModel model(placement.configure());
         model.set_moe_gpu_experts(ctx, placement.experts);
         model.enable_native_mtp(ctx, speculative.mtp);
@@ -1009,7 +1015,7 @@ int cmd_run(int argc, char** argv) {
             load_cuda_model(ctx, model, model_path, max_seq, profile, elastic_vram);
         } else {
             model.init_synthetic(ctx, 42);
-            model.set_device_profile(ctx, load_cli_profile(profile, elastic_vram));
+            model.set_device_profile(ctx, load_cli_profile(profile, elastic_vram, ctx.device_identity()));
         }
         std::unique_ptr<VisionEncoder> vision;
         if (!mmproj.empty()) vision = std::make_unique<VisionEncoder>(ctx, mmproj, model.config().dense.hidden_size);
@@ -1167,7 +1173,7 @@ int cmd_run(int argc, char** argv) {
         if (vk_dev < 0) throw std::invalid_argument("Expected --vk-device >= 0");
         VkContext ctx(static_cast<uint32_t>(vk_dev), 0, 0);
         ctx.set_kv_dtype(kv_dtype);
-        ctx.set_device_profile(load_cli_profile(profile, elastic_vram));
+        ctx.set_device_profile(load_cli_profile(profile, elastic_vram, ctx.device_identity()));
         model.set_moe_gpu_experts(ctx, placement.experts);
         model.enable_native_mtp(ctx, speculative.mtp);
         if (!model_path.empty()) load_tokenizer(tok, model_path);

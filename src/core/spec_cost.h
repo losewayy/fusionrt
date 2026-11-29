@@ -27,20 +27,34 @@ public:
     void observe_acceptance(int depth, double probability) { acceptance_[depth - 1].add(probability); }
     void observe_verify(int width, double ms) { verify_[width - 1].add(ms); }
     void observe_draft(double ms) { draft_.add(ms); }
-    void observe_rewind(int rows, double ms) { rewind_.add(ms / rows); }
+    void observe_draft_state(double ms) { draft_state_.add(ms); }
+    void observe_catchup(int rows, double ms) { if (rows > 0) catchup_.add(ms / rows); }
+    void observe_rewind(int kept_rows, double ms) {
+        if (kept_rows >= 0 && kept_rows <= max_depth) {
+            rewind_[kept_rows].add(ms);
+            typical_rewind_.add(ms);
+        }
+    }
 
-    int best_depth(int cap) const {
+    int best_depth(int cap, int catchup_rows = 0) const {
+        cap = std::clamp(cap, 0, max_depth);
         int best = 0;
         double best_rate = 0;
         double survival = 1;
         double accepted = 0;
+        double expected_rewind = 0;
         for (int k = 0; k <= cap; ++k) {
             if (k > 0) {
-                survival *= acceptance_[k - 1].mean;
+                const double next_survival = survival * acceptance_[k - 1].mean;
+                const auto& rewind = rewind_[k];
+                expected_rewind += (survival - next_survival) * (rewind.measured ? rewind.mean : typical_rewind_.mean);
+                survival = next_survival;
                 accepted += survival;
             }
             if (!verify_[k].measured || (k > 0 && !draft_.measured)) continue;
-            const double ms = k * draft_.mean + verify_[k].mean + (k - accepted) * rewind_.mean;
+            const double draft_ms = k > 0 ? k * draft_.mean + catchup_rows * catchup_.mean +
+                (k > 1 ? draft_state_.mean : 0.0) : 0.0;
+            const double ms = draft_ms + verify_[k].mean + expected_rewind;
             if (ms <= 0) continue;
             const double rate = (1 + accepted) / ms;
             if (rate > best_rate) {
@@ -51,11 +65,12 @@ public:
         return best;
     }
 
-    int choose_depth(int cap) {
+    int choose_depth(int cap, int catchup_rows = 0) {
+        cap = std::clamp(cap, 0, max_depth);
         const auto round = rounds_++;
         if (cap == 0 || round == 0) return 0;
         if (round == 1) return 1;
-        const int best = best_depth(cap);
+        const int best = best_depth(cap, catchup_rows);
         constexpr unsigned exploration_interval = 8;
         if (round % exploration_interval != 0) return best;
         // Visit unmeasured widths even when a local optimum borders a slow width.
@@ -75,6 +90,7 @@ private:
         double mean = 0;
         bool measured = false;
         void add(double value) {
+            if (!std::isfinite(value) || value < 0) return;
             constexpr double alpha = 0.125;
             mean = measured ? std::lerp(mean, value, alpha) : value;
             measured = true;
@@ -83,7 +99,10 @@ private:
     std::array<Average, max_depth> acceptance_{};
     std::array<Average, max_depth + 1> verify_{};
     Average draft_;
-    Average rewind_;
+    Average draft_state_;
+    Average catchup_;
+    std::array<Average, max_depth + 1> rewind_{};
+    Average typical_rewind_;
     uint64_t rounds_ = 0;
     int next_probe_ = 2;
 };

@@ -11,6 +11,7 @@
 #include <functional>
 #include <iosfwd>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -79,7 +80,7 @@ struct BenchmarkEntry {
 
 TimingStats compute_timing_stats(std::vector<double> samples_ms, uint64_t seed = 1337);
 
-NumericalAudit audit_arrays_f32(const float* target, const double* ref_f64,
+NumericalAudit audit_arrays_f32(std::span<const float> target, std::span<const double> ref_f64,
                                 const std::vector<int64_t>& shape,
                                 const std::string& target_dtype = "fp32",
                                 double max_abs_tol = 1e-3, double rel_l2_tol = 1e-3);

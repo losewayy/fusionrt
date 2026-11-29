@@ -63,8 +63,8 @@ __device__ __forceinline__ unsigned signed_two_bit_word(unsigned x) {
 }
 
 __device__ __forceinline__ unsigned ternary_word(unsigned packed, int digit) {
-    constexpr unsigned pow3[] = {1, 3, 9, 27, 81};
-    const unsigned power = pow3[digit];
+    constexpr uint64_t powers = 1ull | (3ull << 8) | (9ull << 16) | (27ull << 24) | (81ull << 32);
+    const unsigned power = static_cast<unsigned>(powers >> (8 * digit)) & 255;
     // Separate adjacent bytes so the base-3 multiply cannot carry across digits.
     const unsigned even = (packed & 0x00ff00ffu) * power & 0x00ff00ffu;
     const unsigned odd = (packed >> 8 & 0x00ff00ffu) * power & 0x00ff00ffu;
@@ -111,41 +111,88 @@ struct WeightCodec {
     static constexpr int kBlockSize = static_cast<int>(dtype_block_size(Format));
     static constexpr int kBlockBytes = static_cast<int>(dtype_type_size(Format));
     static constexpr bool kHasInt8Sub32 = has_weight_codec_int8(Format);
+    static constexpr int kMmqScaleSize = Format == DType::Q3_K || Format == DType::IQ2_XS ? 16 : 32;
+
+    static FUSIONRT_CODEC_INLINE float codebook_scale(const uint8_t* b, int sub, int half_index) {
+        using namespace codec_detail;
+        static_assert(!kHasInt8Sub32);
+        if constexpr (Format == DType::Q3_K) {
+            const int group = 2 * sub + half_index;
+            const int low = (b[96 + group % 8] >> (4 * (group / 8))) & 15;
+            const int high = (b[104 + group % 4] >> (2 * (group / 4))) & 3;
+            return half(b + 108) * ((low | (high << 4)) - 32);
+        } else if constexpr (Format == DType::IQ2_XS) {
+            return half(b) * (0.5f + ((b[66 + sub] >> (4 * half_index)) & 15)) * 0.25f;
+        } else if constexpr (Format == DType::IQ3_S) {
+            return half(b) * (1 + 2 * ((b[106 + sub / 2] >> (4 * (sub % 2))) & 15));
+        } else {
+            constexpr bool iq2 = Format == DType::IQ2_XXS;
+            const auto* aux = iq2 ? b + 6 + sub * 8 : b + 66 + sub * 4;
+            return half(b) * (0.5f + (aux[3] >> 4)) * (iq2 ? 0.25f : 0.5f);
+        }
+    }
+
+    static FUSIONRT_CODEC_INLINE unsigned mmq_codebook_word(const uint8_t* b, int sub, int word) {
+        using namespace codec_detail;
+        static_assert(!kHasInt8Sub32);
+        if constexpr (Format == DType::Q3_K) {
+            const unsigned low = (le32(b + 32 + (sub / 4) * 32 + word * 4) >> (2 * (sub % 4))) & 0x03030303u;
+            const unsigned high = (le32(b + word * 4) >> sub) & 0x01010101u;
+            return (low + (high << 2) + 0x7c7c7c7cu) ^ 0x80808080u;
+        } else {
+            unsigned grid, signs;
+            if constexpr (Format == DType::IQ2_XXS) {
+                const auto* group = b + 2 + sub * 8;
+                grid = static_cast<unsigned>(iq2xxs_grid[group[word / 2]] >> (32 * (word % 2)));
+                signs = ksigns_iq2xs[(le32(group + 4) >> (7 * (word / 2))) & 127];
+            } else if constexpr (Format == DType::IQ2_XS) {
+                const unsigned packed = le16(b + 2 + sub * 8 + (word / 2) * 2);
+                grid = static_cast<unsigned>(iq2xs_grid[packed & 511] >> (32 * (word % 2)));
+                signs = ksigns_iq2xs[packed >> 9];
+            } else if constexpr (Format == DType::IQ3_XXS) {
+                grid = iq3xxs_grid[b[2 + sub * 8 + word]];
+                signs = ksigns_iq2xs[(le32(b + 66 + sub * 4) >> (7 * (word / 2))) & 127];
+            } else {
+                const unsigned index = b[2 + sub * 8 + word] | (((b[66 + sub] >> word) & 1) << 8);
+                grid = iq3s_grid[index];
+                signs = b[74 + sub * 4 + word / 2];
+            }
+            const unsigned bits = (signs >> (4 * (word % 2))) & 15;
+            const unsigned ones = (bits | (bits << 7) | (bits << 14) | (bits << 21)) & 0x01010101u;
+            // These grids contain positive magnitudes, so negating a byte cannot carry.
+            return (grid ^ (ones * 255)) + ones;
+        }
+    }
 
     static FUSIONRT_CODEC_INLINE float value(const uint8_t* b, int i) {
         using namespace codec_detail;
         if constexpr (Format == DType::Q3_K) {
-            const int group = i / 16;
-            const int low = (b[96 + group % 8] >> (4 * (group / 8))) & 15;
-            const int high = (b[104 + group % 4] >> (2 * (group / 4))) & 3;
             const int quant = ((b[32 + 32 * (i / 128) + i % 32] >> (2 * (i / 32 % 4))) & 3)
                 - ((b[i % 32] >> (i / 32) & 1) ? 0 : 4);
-            return (half(b + 108) * ((low | (high << 4)) - 32)) * quant;
+            return codebook_scale(b, i / 32, i / 16 % 2) * quant;
         } else if constexpr (Format == DType::IQ2_XXS) {
             const auto* group = b + 2 + (i / 32) * 8;
             const unsigned aux = le32(group + 4);
             const int sub = i / 8 % 4;
             const auto grid = iq2xxs_grid[group[sub]];
             const auto signs = ksigns_iq2xs[(aux >> (7 * sub)) & 127];
-            const float scale = half(b) * (0.5f + (aux >> 28)) * 0.25f;
+            const float scale = codebook_scale(b, i / 32, 0);
             return scale * static_cast<uint8_t>(grid >> (8 * (i % 8))) * sign(signs, i % 8);
         } else if constexpr (Format == DType::IQ2_XS) {
             const unsigned packed = le16(b + 2 + (i / 8) * 2);
             const auto grid = iq2xs_grid[packed & 511];
-            const unsigned scale = (b[66 + i / 32] >> (4 * (i / 16 % 2))) & 15;
-            return (half(b) * (0.5f + scale) * 0.25f)
+            return codebook_scale(b, i / 32, i / 16 % 2)
                 * static_cast<uint8_t>(grid >> (8 * (i % 8))) * sign(ksigns_iq2xs[packed >> 9], i % 8);
         } else if constexpr (Format == DType::IQ3_XXS) {
             const unsigned aux = le32(b + 66 + (i / 32) * 4);
             const auto grid = iq3xxs_grid[b[2 + i / 4]];
             const auto signs = ksigns_iq2xs[(aux >> (7 * (i / 8 % 4))) & 127];
-            return (half(b) * (0.5f + (aux >> 28)) * 0.5f)
+            return codebook_scale(b, i / 32, 0)
                 * static_cast<uint8_t>(grid >> (8 * (i % 4))) * sign(signs, i % 8);
         } else if constexpr (Format == DType::IQ3_S) {
             const int group = i / 32;
             const int index = b[2 + i / 4] | (((b[66 + group] >> (i / 4 % 8)) & 1) << 8);
-            const int scale = (b[106 + group / 2] >> (4 * (group % 2))) & 15;
-            return (half(b) * (1 + 2 * scale))
+            return codebook_scale(b, group, 0)
                 * static_cast<uint8_t>(iq3s_grid[index] >> (8 * (i % 4))) * sign(b[74 + i / 8], i % 8);
         } else if constexpr (Format == DType::IQ4_NL) {
             return half(b) * kvalues_iq4nl[nibble(b + 2, i)];

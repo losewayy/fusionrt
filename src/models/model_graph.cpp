@@ -23,7 +23,7 @@ int norm(MiniGraph& graph, int input, const Tensor& weight, int width, float eps
 }
 
 int linear(MiniGraph& graph, int input, const Tensor& weight, const std::string& tag,
-           const Tensor* packed_weight = nullptr, bool output_logits = false) {
+           const Tensor* packed_weight = nullptr, bool output_logits = false, bool ple_projection = false) {
     const int output = graph.new_value(static_cast<int>(weight.shape[0]), tag);
     IRNode node;
     node.inputs = {input};
@@ -33,6 +33,7 @@ int linear(MiniGraph& graph, int input, const Tensor& weight, const std::string&
     node.weight = &weight;
     node.packed_weight = packed_weight;
     node.output_logits = output_logits;
+    node.ple_projection = ple_projection;
     node.tag = tag;
     graph.add_node(std::move(node));
     return output;
@@ -129,7 +130,6 @@ int append_dense(MiniGraph& graph, int input, int index, const CudaDenseGQALayer
         }
         node.inputs = {linear(graph, query_input, layer.q_proj, prefix + "q"),
                        linear(graph, normalized, layer.mla_kv_a, prefix + "kv_a")};
-        node.output_cols = output_cols;
     } else if (layer.kv_source_layer >= 0) {
         node.inputs = {linear(graph, normalized, layer.q_proj, prefix + "q")};
     } else if (!layer.v_proj.data) {
@@ -140,13 +140,15 @@ int append_dense(MiniGraph& graph, int input, int index, const CudaDenseGQALayer
                                   layer.projection_packs, {prefix + "qkv", prefix + "k", prefix + "v"});
     }
     node.out = output;
+    node.output_cols = output_cols;
     node.layer_index = index;
     node.attention = {cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
                       std::max(2, static_cast<int>(cfg.head_dim * cfg.partial_rotary_factor) & ~1),
                       cfg.max_seq_len, cfg.rope_theta, cfg.gated_q_attn, cfg.rope_neox,
                       layer.q_norm_w.data ? &layer.q_norm_w : nullptr,
                       layer.k_norm_w.data ? &layer.k_norm_w : nullptr,
-                      layer.rope_factors.data ? &layer.rope_factors : nullptr};
+                      layer.rope_factors.data ? &layer.rope_factors : nullptr,
+                      mla ? cfg.mla.latent_width() : 0};
     node.norm_eps = cfg.rms_norm_eps;
     node.tag = prefix + (mla ? "mla" : "gqa");
     graph.add_node(std::move(node));
@@ -174,7 +176,7 @@ int append_dense(MiniGraph& graph, int input, int index, const CudaDenseGQALayer
         ffn = append_ffn(graph, next, layer, prefix, &layer.ffn_post_norm_w, layer.geglu);
     }
     if (!layer.ple_gate.data) return ffn;
-    const int gate = linear(graph, ffn, layer.ple_gate, prefix + "ple_gate");
+    const int gate = linear(graph, ffn, layer.ple_gate, prefix + "ple_gate", nullptr, false, true);
     IRNode gated;
     gated.op = OpKind::GEMMA_PLE_GATE;
     gated.inputs = {gate};
@@ -184,7 +186,7 @@ int append_dense(MiniGraph& graph, int input, int index, const CudaDenseGQALayer
     gated.tag = prefix + "ple_gelu_mul";
     const int activated = gated.out;
     graph.add_node(std::move(gated));
-    int update = linear(graph, activated, layer.ple_projection, prefix + "ple_proj");
+    int update = linear(graph, activated, layer.ple_projection, prefix + "ple_proj", nullptr, false, true);
     update = norm(graph, update, layer.ple_post_norm, graph.hidden_size, cfg.rms_norm_eps,
                   prefix + "ple_post_norm", prefix + "ple_post_norm");
     return residual(graph, ffn, update, prefix + "h2_ple", prefix + "ple_add", layer.output_scale);
@@ -195,12 +197,14 @@ int append_recurrent(MiniGraph& graph, int input, int index, const CudaGatedDelt
     const auto& cfg = layer.cfg;
     const int normalized = norm(graph, input, layer.attn_norm_w, graph.hidden_size, cfg.rms_norm_eps,
                                 prefix + "n1", prefix + "anorm");
-    const int output = graph.new_value(cfg.num_v_heads * cfg.head_v_dim, prefix + "gdn");
+    const int output_cols = cfg.num_v_heads * cfg.head_v_dim;
+    const int output = graph.new_value(output_cols, prefix + "gdn");
     IRNode node;
     node.op = OpKind::GDN_RECURRENT_BLOCK;
     node.inputs = projections<4>(graph, normalized, {&layer.qkv_proj, &layer.z_proj, &layer.a_proj, &layer.b_proj},
                               layer.projection_packs, {prefix + "qkvzab", prefix + "z", prefix + "a", prefix + "b"});
     node.out = output;
+    node.output_cols = output_cols;
     node.layer_index = index;
     node.recurrent = {cfg.num_k_heads, cfg.num_v_heads, cfg.head_k_dim, cfg.head_v_dim, cfg.tiled_value_heads};
     node.norm_eps = cfg.rms_norm_eps;

@@ -100,6 +100,22 @@ void test_universal_weight_codecs() {
             hash = (hash ^ (v == 0.0f ? 0u : std::bit_cast<uint32_t>(v))) * 1099511628211ull;
         }
         if (hash != f.hash) throw std::runtime_error(std::string(dtype_name(f.type)) + " ggml reference fingerprint");
+        visit_weight_codec(f.type, [&]<class Codec> {
+            if constexpr (!Codec::kHasInt8Sub32) {
+                for (int block = 0; block < 16; ++block) {
+                    const auto* packed = bits.storage.data() + block * Codec::kBlockBytes;
+                    for (int i = 0; i < Codec::kBlockSize; i += 4) {
+                        const unsigned word = Codec::mmq_codebook_word(packed, i / 32, i / 4 % 8);
+                        const float scale = Codec::codebook_scale(packed, i / 32, i / Codec::kMmqScaleSize % (32 / Codec::kMmqScaleSize));
+                        for (int lane = 0; lane < 4; ++lane) {
+                            const float q = std::bit_cast<int8_t>(static_cast<uint8_t>(word >> (8 * lane)));
+                            if (q * scale != unpacked.data<float>()[block * Codec::kBlockSize + i + lane])
+                                throw std::runtime_error(std::string(dtype_name(f.type)) + " exact MMQ integer basis");
+                        }
+                    }
+                }
+            }
+        });
         weights.emplace_back(dtype_name(f.type), bits);
 
         const int H = f.elements * 2, I = f.elements;
@@ -252,14 +268,59 @@ void test_cuda_weight_codecs(CudaContext& ctx) {
               << " tiled cuBLAS=" << max_gemm << " indexed/hybrid MoE=" << max_moe << '\n';
 }
 
+static void test_legacy_k32_mmq(CudaContext& ctx) {
+    constexpr int M = 17, N = 19, K = 5 * 32;
+    HostTensor input({M, K}, DType::F32);
+    const auto values = codec_input(M, K);
+    std::copy(values.begin(), values.end(), input.data<float>());
+    std::fill_n(input.data<float>(), 32, 0.0f);
+    const auto x = ctx.upload(input, false);
+    auto& arena = ctx.scratch_arena();
+    const auto mark = arena.mark();
+    const auto q = arena.alloc_tensor({M, K}, DType::Q8_1);
+    const auto out = arena.alloc_tensor({M, N}, DType::F32);
+    cuda_ops::quantize_x_q8_1(x.ptr<float>(), nullptr, nullptr, nullptr, q.ptr(), M, K, 0, ctx.stream());
+    const auto qhost = ctx.download(q);
+    std::vector<float> rounded(M * K);
+    for (int i = 0; i < M * K; ++i) {
+        const auto& block = qhost.data<BlockQ8_1>()[i / 32];
+        rounded[i] = block.d * reinterpret_cast<const int8_t*>(block.qs)[i % 32];
+    }
+    auto check = [&]<class W>(DType dtype) {
+        auto packed = HostTensor::create({N, K}, dtype);
+        for (int i = 0; i < N * (K / 32); ++i) {
+            auto& block = packed.data<W>()[i];
+            for (size_t j = 0; j < sizeof(block.qs); ++j)
+                reinterpret_cast<uint8_t*>(block.qs)[j] = static_cast<uint8_t>(i * 31 + j * 73);
+            constexpr uint16_t scales[] = {0x0001, 0x8000, 0x2c00, 0xb000};
+            block.d = scales[i % 4];
+            if constexpr (std::is_same_v<W, BlockQ4_1>) block.m = scales[(i + 2) % 4];
+        }
+        const auto weights = model_io::to_f32_host(packed);
+        const auto w = ctx.upload(packed, false);
+        cuda_ops::codec_mmq_q8_1(q.ptr(), w.ptr(), dtype, out.ptr<float>(), M, N, K, ctx.stream());
+        const auto actual = ctx.download(out);
+        std::vector<float> expected(M * N);
+        for (int m = 0; m < M; ++m) for (int n = 0; n < N; ++n)
+            expected[m * N + n] = static_cast<float>(
+                codec_reference_dot(weights.data<float>() + n * K, rounded.data() + m * K, K));
+        require_codec_close(dtype, "legacy K32 MMQ with K/M/N tails", {actual.data<float>(), M * N}, expected);
+    };
+    check.template operator()<BlockQ4_0>(DType::Q4_0);
+    check.template operator()<BlockQ4_1>(DType::Q4_1);
+    check.template operator()<BlockQ8_0>(DType::Q8_0);
+    arena.reset(mark);
+}
+
 void test_cuda_codec_int8(CudaContext& ctx) {
+    test_legacy_k32_mmq(ctx);
     auto& arena = ctx.scratch_arena();
     const auto mark = arena.mark();
     const int crossover = ctx.mmq_crossover_m();
     ctx.set_mmq_crossover_m(16);
     double max_gemv = 0.0, max_mmq = 0.0, max_integer = 0.0;
     for (const auto& f : codec_fixtures) {
-        if (!has_weight_codec_int8(f.type)) continue;
+        const bool has_gemv = has_weight_codec_int8(f.type);
         constexpr int N = 71, max_rows = 256;
         const int K = 3 * f.elements;
         const auto src = packed_fixture(f, {N, K});
@@ -281,10 +342,14 @@ void test_cuda_codec_int8(CudaContext& ctx) {
             rounded[i] = b.d * reinterpret_cast<const int8_t*>(b.qs)[i % 32];
         }
         double format_gemv = 0.0, format_mmq = 0.0;
-        for (const int rows : {1, 2, 3, 4, 8, 16, 37, 128, 256}) {
+        for (const int rows : {1, 2, 3, 4, 8, 16, 17, 37, 129, 256}) {
+            if (!has_gemv && rows != 1 && rows != 17 && rows != 37 && rows != 129) continue;
             const auto saved = arena.mark();
             auto out = arena.alloc_tensor({rows, N}, DType::F32);
-            auto linear = [&] { model_io::vision_linear_cuda(ctx, x, w, out, rows); };
+            auto linear = [&] {
+                if (has_gemv) model_io::vision_linear_cuda(ctx, x, w, out, rows);
+                else cuda_ops::codec_mmq_q8_1(q.ptr(), w.ptr(), f.type, out.ptr<float>(), rows, N, K, ctx.stream());
+            };
             linear();
             const auto eager = ctx.download(out);
             CudaGraphExec graph;
@@ -294,7 +359,7 @@ void test_cuda_codec_int8(CudaContext& ctx) {
             const size_t count = static_cast<size_t>(rows) * N;
             if (!std::equal(eager.data<float>(), eager.data<float>() + count, replay.data<float>()))
                 throw std::runtime_error(std::string(dtype_name(f.type)) + " INT8 graph differs from eager");
-            if (rows > 1 && rows <= 8) {
+            if (has_gemv && rows > 1 && rows <= 8) {
                 auto single = arena.alloc_tensor({1, N}, DType::F32);
                 for (int row = 0; row < rows; ++row) {
                     const auto x_row = x.slice_dim0(row, 1);
@@ -317,7 +382,7 @@ void test_cuda_codec_int8(CudaContext& ctx) {
                                          std::to_string(error) + " at M=" + std::to_string(rows));
             require_codec_close(f.type, "INT8 vs dequantized Q8_1 reference", actual, int_ref);
             max_integer = std::max(max_integer, codec_rel_l2(actual, int_ref));
-            auto& max_error = rows <= 8 ? format_gemv : format_mmq;
+            auto& max_error = has_gemv && rows < 16 ? format_gemv : format_mmq;
             max_error = std::max(max_error, error);
             arena.reset(saved);
         }
@@ -328,7 +393,7 @@ void test_cuda_codec_int8(CudaContext& ctx) {
         arena.reset(mark);
     }
     ctx.set_mmq_crossover_m(crossover);
-    std::cout << "  [PASS] 8 integer codecs GEMV rel_l2=" << max_gemv << " MMQ rel_l2=" << max_mmq
+    std::cout << "  [PASS] 13 integer MMQ codecs, legacy INT8 GEMV rel_l2=" << max_gemv << " MMQ rel_l2=" << max_mmq
               << " exact Q8_1 reference rel_l2=" << max_integer << " and exact graph replay\n";
 }
 
@@ -576,8 +641,46 @@ static void test_host_repacking() {
     }
 }
 
+static void test_tensor_bounds() {
+    const auto rejects = [](auto&& operation) {
+        try {
+            operation();
+        } catch (const std::exception&) {
+            return;
+        }
+        throw std::runtime_error("Tensor accepted an invalid shape or view");
+    };
+    constexpr auto limit = std::numeric_limits<int64_t>::max();
+    rejects([] { Tensor::make_contiguous({-1, -1}, DType::F32, Backend::CPU); });
+    rejects([] { Tensor::make_contiguous({limit, 2}, DType::U8, Backend::CPU); });
+    rejects([] { Tensor::make_contiguous({limit}, DType::F32, Backend::CPU); });
+    rejects([] { Tensor::make_contiguous({2, 0}, DType::Q8_0, Backend::CPU); });
+    rejects([] { Tensor::make_contiguous({2, 33}, DType::Q8_0, Backend::CPU); });
+    const HostTensor tensor({4, 32}, DType::Q8_0);
+    rejects([&] { tensor.desc.view({1, 1, 1, 4, 32}); });
+    rejects([&] { tensor.desc.view({1, 32}); });
+    rejects([&] { tensor.desc.view({8, 16}); });
+    rejects([&] { tensor.desc.slice_dim0(1, -1); });
+    rejects([&] { tensor.desc.slice_dim0(2, limit); });
+    if (tensor.desc.view({2, 2, 32}).nbytes() != tensor.storage.size() ||
+        tensor.slice_dim0(4, 0).desc.nbytes() != 0 ||
+        tensor.slice_dim0(2, 2).bytes().size() != 2 * sizeof(BlockQ8_0))
+        throw std::runtime_error("Valid tensor views must preserve their byte ranges");
+
+    auto truncated = tensor;
+    truncated.storage.pop_back();
+    rejects([&] { truncated.slice_dim0(3, 1); });
+    auto backing = std::make_shared<const std::vector<uint8_t>>(tensor.storage);
+    auto mapped = HostTensor::mapped(tensor.desc, {backing, backing->data()}, backing->size());
+    mapped.desc = Tensor::make_contiguous({5, 32}, DType::Q8_0, Backend::CPU);
+    rejects([&] { mapped.slice_dim0(4, 1); });
+    if (mapped.bytes().size() != backing->size())
+        throw std::runtime_error("Mapped tensor must retain its backing size");
+}
+
 void test_quant_and_io() {
     std::cout << "[1/7] Testing Q8_0 / Q4_0 quantization, GGUF v3, Safetensors, BPE...\n";
+    test_tensor_bounds();
     test_host_repacking();
     std::mt19937_64 rng(101);
     HostTensor src = rand_f32({4, 128}, rng, 0.5f);

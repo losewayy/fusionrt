@@ -5,6 +5,14 @@
 namespace fusionrt::cuda_ops {
 namespace {
 
+template <bool Bias>
+__device__ __forceinline__ float load_with_bias(const float* row, const float* bias, int col) {
+    if constexpr (Bias) {
+        if (bias) return row[col] + bias[col];
+    }
+    return row[col];
+}
+
 template <bool Gelu>
 __device__ __forceinline__ float gated_activation(float gate, float up) {
     if constexpr (Gelu)

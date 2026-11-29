@@ -1,5 +1,9 @@
 #include "test_support.h"
 #include "../src/core/spec_cost.h"
+#include "../src/models/cuda_ir.h"
+#ifdef FUSIONRT_ENABLE_VULKAN
+#include "fusionrt/vulkan_dispatch.h"
+#endif
 
 namespace fusionrt::test {
 
@@ -510,6 +514,41 @@ void test_vulkan_all_devices() {
 void test_vulkan_batched_vs_unbatched() {
     std::cout << "[7/7] Testing Vulkan Single-Command-Buffer Batched vs Unbatched layer parity...\n";
     VkContext vk(0, 64, 64);
+    {
+        constexpr int rows = 3, vocab = 521;
+        const float inf = std::numeric_limits<float>::infinity();
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        HostTensor logits({rows, vocab}, DType::F32);
+        std::fill_n(logits.data<float>(), rows * vocab, -inf);
+        logits.data<float>()[2] = 3.f;
+        logits.data<float>()[257] = 3.f;
+        logits.data<float>()[vocab] = nan;
+        logits.data<float>()[vocab + vocab - 1] = inf;
+        logits.data<float>()[2 * vocab + 256] = nan;
+        const auto device_logits = vk.upload(logits);
+        const auto ids = vk.scratch_arena().alloc_tensor({rows}, DType::I32);
+        VulkanDispatch::Batch batch{vk};
+        VulkanDispatch::append_argmax(batch, device_logits, ids, rows, vocab);
+        std::array<int32_t, rows> actual;
+        vk.dispatch_readback(batch.ops, ids, actual);
+        if (actual[0] != Sampler::argmax(logits.data<float>(), vocab) ||
+            actual[1] != Sampler::argmax(logits.data<float>() + vocab, vocab) || actual[2] != -1)
+            throw std::runtime_error("Vulkan argmax must retain CPU ties and invalid rows");
+        const auto before = vk.scratch_arena().used();
+        HostTensor truncated({4}, DType::F32);
+        truncated.storage.pop_back();
+        bool rejected = false;
+        try { vk.upload(truncated, false); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        if (!rejected || vk.scratch_arena().used() != before)
+            throw std::runtime_error("Vulkan must reject a truncated host tensor before allocating");
+        batch.ops.clear();
+        VulkanDispatch::append_copy(batch, ids, ids, {{0, sizeof(int32_t), ids.nbytes()}});
+        rejected = false;
+        try { vk.dispatch_batched(batch.ops, false); }
+        catch (const std::out_of_range&) { rejected = true; }
+        if (!rejected) throw std::runtime_error("Vulkan copy must stay inside the tensor suballocation");
+    }
     std::mt19937_64 rng(808);
     int H = 128, nq = 4, nkv = 2, hd = 32, inter = 256, max_seq = 64;
     int q_dim = nq * hd, kv_dim = nkv * hd, qkv_dim = q_dim + 2 * kv_dim;
@@ -982,6 +1021,11 @@ void test_review_input_validation() {
         catch (const std::invalid_argument&) { return; }
         throw std::runtime_error("Invalid input was accepted");
     };
+    auto malformed = HostTensor::create({4}, DType::F32);
+    malformed.storage.pop_back();
+    reject([&] { (void)malformed.payload(); });
+    malformed.desc.ndim = 5;
+    reject([&] { (void)malformed.payload(); });
     for (const bool object : {false, true}) {
         std::string opening;
         for (int depth = 0; depth < 128; ++depth) opening += object ? "{\"k\":" : "[";
@@ -1143,6 +1187,41 @@ void test_cuda_failed_graph_recapture(CudaContext& ctx) {
     instantiate = real_instantiate;
     capture(3);
     check(0x03030303);
+    CudaSpecGraphEntry spec_entry;
+    int captures = 0;
+    for (bool fused : {true, false, false, true}) {
+        const int byte = fused ? 4 : 5;
+        if (!launch_cuda_spec_graph(ctx.stream(), spec_entry, {17, fused}, 1, true, [&] {
+                ++captures;
+                FUSIONRT_CUDA_CHECK(cudaMemsetAsync(value.ptr(), byte, value.nbytes(), ctx.stream()));
+            }) || *ctx.download(value).data<int32_t>() != byte * 0x01010101) {
+            throw std::runtime_error("Speculative graph replay used a previous execution mode");
+        }
+    }
+    const auto failing = [] { throw std::runtime_error("intentional capture failure"); };
+    if (launch_cuda_spec_graph(ctx.stream(), spec_entry, {18, true}, 1, true, failing) ||
+        !launch_cuda_spec_graph(ctx.stream(), spec_entry, {17, true}, 1, true, failing))
+        throw std::runtime_error("A failed speculative capture must preserve the previous key's graph");
+    ctx.synchronize();
+    if (captures != 3) throw std::runtime_error("Speculative graph key did not reuse exactly the matching mode");
+
+    MiniGraph ir;
+    ir.hidden_size = 32;
+    ir.input_value = ir.new_value(32);
+    const int boundary = ir.new_value(32);
+    ir.output_value = ir.new_value(32);
+    ir.add_node({.op = OpKind::MOE_FFN_BLOCK, .inputs = {ir.input_value}, .out = boundary, .output_cols = 32});
+    ir.add_node({.op = OpKind::ADD_RESIDUAL, .inputs = {boundary, boundary}, .out = ir.output_value, .output_cols = 32});
+    if (!cuda_ir_can_split(ir, 1, boundary))
+        throw std::runtime_error("Valid single-activation MoE graph split rejected");
+    ir.nodes.back().inputs.back() = ir.input_value;
+    if (cuda_ir_can_split(ir, 1, boundary))
+        throw std::runtime_error("MoE graph split lost a live input across the boundary");
+    ir.nodes.back().inputs.back() = boundary;
+    ir.values[boundary].cols = 16;
+    if (cuda_ir_can_split(ir, 1, boundary))
+        throw std::runtime_error("MoE graph split accepted a boundary with the wrong width");
+
     ctx.synchronize();
     graph.reset();
     arena.reset(mark);

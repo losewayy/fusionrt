@@ -1,9 +1,9 @@
 #include "weight_tiles.cuh"
+#include "../byte_interval.h"
 
 #include <algorithm>
 
 namespace fusionrt::cuda_ops {
-
 namespace {
 
 template<bool Aligned>
@@ -24,596 +24,495 @@ bool aligned_rows(const float* a, const float* b, const void* c, int stride) {
         ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b) | reinterpret_cast<uintptr_t>(c)) & 15u) == 0;
 }
 
-// Unfused GEMV for M=1..8 (warp-per-row for each output row)
-template<bool Aligned>
-__global__ void k_linear_gemv_f32(const float* __restrict__ x, const float* __restrict__ w,
-                                  float* __restrict__ y, int M, int N, int K) {
-    int wid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    int lane = threadIdx.x & 31;
-    if (wid >= N) return;
+template<class W>
+void validate_residual_gemv(const float* x, const float* residual, const float* norm,
+                            const void* weight, const float* out, const float* y, int N, int K) {
+    if (K <= 0 || K % 256 != 0)
+        throw std::invalid_argument("Fused residual GEMV requires complete K256 blocks");
+    if (!x || !residual || !norm || !weight || !y || !aligned_rows(x, residual, norm, K) ||
+        !aligned_rows(out, nullptr, weight, K) || reinterpret_cast<uintptr_t>(y) % alignof(float) != 0)
+        throw std::invalid_argument("Missing or misaligned fused residual GEMV buffer");
+    const size_t row_bytes = static_cast<size_t>(K) * sizeof(float);
+    const ByteInterval projection(y, N, sizeof(float));
+    const ByteInterval sum(out, 1, row_bytes);
+    for (const auto input : {ByteInterval(x, 1, row_bytes), ByteInterval(residual, 1, row_bytes),
+                             ByteInterval(norm, 1, row_bytes), ByteInterval(weight, N, K / 256 * sizeof(W))}) {
+        if (projection.overlaps(input) || sum.overlaps(input))
+            throw std::invalid_argument("Fused residual GEMV requires disjoint input and output buffers");
+    }
+    if (projection.overlaps(sum))
+        throw std::invalid_argument("Fused residual GEMV requires disjoint outputs");
+}
 
-    const float* wr = w + static_cast<int64_t>(wid) * K;
-    float acc[8] = {0.f};
-
-    int k4 = K >> 2;
-    for (int i = lane; i < k4; i += 32) {
-        float4 wv = load_f32x4<Aligned>(wr + 4 * i);
-        int base_k = i << 2;
-        for (int m = 0; m < M; ++m) {
-            float4 xv = load_f32x4<Aligned>(x + static_cast<int64_t>(m) * K + base_k);
-            acc[m] += xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w;
+template<class W>
+__global__ void k_dequant_f32(const W* src, float* dst, int K) {
+    const int row = blockIdx.y;
+    const int blk = blockIdx.x * blockDim.x + threadIdx.x;
+    const int nb = K / 32;
+    if (blk >= nb) return;
+    const auto& b = src[static_cast<int64_t>(row) * nb + blk];
+    const float d = half_bits_to_f32(b.d);
+    auto* out = dst + static_cast<int64_t>(row) * K + blk * 32;
+    if constexpr (std::is_same_v<W, BlockQ8_0>) {
+        for (int i = 0; i < 32; ++i) out[i] = static_cast<float>(b.qs[i]) * d;
+    } else {
+        for (int i = 0; i < 16; ++i) {
+            const uint8_t q = b.qs[i];
+            out[i] = static_cast<float>((q & 15) - 8) * d;
+            out[i + 16] = static_cast<float>((q >> 4) - 8) * d;
         }
     }
-    for (int k = (k4 << 2) + lane; k < K; k += 32) {
-        float wv = wr[k];
+}
+
+template<bool Aligned, bool Add = false>
+__device__ __forceinline__ float row_inverse_rms(const float* x, int K, float eps, float* reduce,
+                                                  const float* residual = nullptr, float* out = nullptr) {
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < K / 4; i += blockDim.x) {
+        float4 v = load_f32x4<Aligned>(x + 4 * i);
+        if constexpr (Add) {
+            const float4 r = load_f32x4<Aligned>(residual + 4 * i);
+            v.x += r.x; v.y += r.y; v.z += r.z; v.w += r.w;
+            if (out) reinterpret_cast<float4*>(out)[i] = v;
+        }
+        sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    for (int i = (K & ~3) + threadIdx.x; i < K; i += blockDim.x) sum += x[i] * x[i];
+    return rsqrtf(block_reduce_sum(sum, reduce) / static_cast<float>(K) + eps);
+}
+
+__device__ __forceinline__ float w_to_f32(half v) { return __half2float(v); }
+__device__ __forceinline__ float w_to_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
+
+template<class W, int Rows, int Warps, bool HAS_NORM, bool Aligned, bool CacheX = false>
+__global__ void k_gemv_float(const float* __restrict__ x, const float* __restrict__ norm_w,
+                             const W* __restrict__ w, float* __restrict__ y, int M, int N, int K, float eps) {
+    __shared__ float reduce[32];
+    __shared__ float inv_rms[Rows];
+    extern __shared__ float cached_x[];
+    const int lane = threadIdx.x % 32;
+    if constexpr (HAS_NORM) {
         for (int m = 0; m < M; ++m) {
-            acc[m] += x[m * K + k] * wv;
+            const float inv = row_inverse_rms<Aligned>(x + static_cast<int64_t>(m) * K, K, eps, reduce);
+            if (threadIdx.x == 0) inv_rms[m] = inv;
+            __syncthreads();
         }
     }
-    for (int m = 0; m < M; ++m) {
-        float s = warp_reduce_sum(acc[m]);
-        if (lane == 0) y[m * N + wid] = s;
+    if constexpr (CacheX) {
+        for (int i = threadIdx.x; i < K / 4; i += blockDim.x) {
+            float4 v = load_f32x4<Aligned>(x + 4 * i);
+            if constexpr (HAS_NORM) {
+                const float4 nw = load_f32x4<Aligned>(norm_w + 4 * i);
+                const float inv = inv_rms[0];
+                v = {v.x * inv * nw.x, v.y * inv * nw.y, v.z * inv * nw.z, v.w * inv * nw.w};
+            }
+            reinterpret_cast<float4*>(cached_x)[i] = v;
+        }
+        __syncthreads();
     }
-}
-
-__global__ void k_dequant_q8_0_to_f32(const BlockQ8_0* __restrict__ src, float* __restrict__ dst, int N, int K) {
-    int row = blockIdx.y;
-    int blk = blockIdx.x * blockDim.x + threadIdx.x;
-    int nb = K >> 5;
-    if (row >= N || blk >= nb) return;
-    const BlockQ8_0 b = src[static_cast<int64_t>(row) * nb + blk];
-    float d = __half2float(*reinterpret_cast<const half*>(&b.d));
-    float* out = dst + static_cast<int64_t>(row) * K + blk * 32;
-    for (int i = 0; i < 32; ++i) {
-        out[i] = static_cast<float>(b.qs[i]) * d;
-    }
-}
-
-__global__ void k_dequant_q4_0_to_f32(const BlockQ4_0* __restrict__ src, float* __restrict__ dst, int N, int K) {
-    int row = blockIdx.y;
-    int blk = blockIdx.x * blockDim.x + threadIdx.x;
-    int nb = K >> 5;
-    if (row >= N || blk >= nb) return;
-    const BlockQ4_0 b = src[static_cast<int64_t>(row) * nb + blk];
-    float d = __half2float(*reinterpret_cast<const half*>(&b.d));
-    float* out = dst + static_cast<int64_t>(row) * K + blk * 32;
-    for (int i = 0; i < 16; ++i) {
-        uint8_t byte = b.qs[i];
-        int q0 = static_cast<int>(byte & 0x0Fu) - 8;
-        int q1 = static_cast<int>(byte >> 4) - 8;
-        out[i] = static_cast<float>(q0) * d;
-        out[i + 16] = static_cast<float>(q1) * d;
-    }
-}
-
-// Each CTA has WARPS_PER_BLOCK = 8 warps (256 threads) computing 8 output channels.
-// Uses dot(x * inv_rms * norm_w, w) == inv_rms * dot(x * norm_w, w) so only
-// inv_rms[M] (32B) needs shared memory, preserving full SM occupancy on sm_120.
-template <int WARPS_PER_BLOCK, bool Aligned>
-__global__ void k_fused_rmsnorm_linear_f32(const float* __restrict__ x,
-                                           const float* __restrict__ norm_w,
-                                           const float* __restrict__ w,
-                                           float* __restrict__ y,
-                                           int M, int N, int K, float eps) {
-    __shared__ float red_buf[32];
-    __shared__ float inv_rms_sh[8];
-
-    int tid = threadIdx.x;
-    int wid = tid >> 5;
-    int lane = tid & 31;
-
-    for (int m = 0; m < M; ++m) {
-        const float* xm = x + m * K;
-        float sum_sq = 0.0f;
+    const int n = blockIdx.x * Warps + threadIdx.x / 32;
+    if (n >= N) return;
+    float acc[Rows] = {};
+    if constexpr (std::is_same_v<W, float>) {
+        const W* wr = w + static_cast<int64_t>(n) * K;
         int k4 = K >> 2;
-        for (int i = tid; i < k4; i += blockDim.x) {
-            float4 v = load_f32x4<Aligned>(xm + 4 * i);
-            sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-        }
-        for (int k = (k4 << 2) + tid; k < K; k += blockDim.x) {
-            float v = xm[k];
-            sum_sq += v * v;
-        }
-        float total_sq = block_reduce_sum(sum_sq, red_buf);
-        if (tid == 0) {
-            inv_rms_sh[m] = rsqrtf(total_sq / static_cast<float>(K) + eps);
-        }
-    }
-    __syncthreads();
-
-    int n = blockIdx.x * WARPS_PER_BLOCK + wid;
-    if (n >= N) return;
-
-    const float* wr = w + static_cast<int64_t>(n) * K;
-    float acc[8] = {0.f};
-
-    int k4 = K >> 2;
-    for (int i = lane; i < k4; i += 32) {
-        float4 wv = load_f32x4<Aligned>(wr + 4 * i);
-        float4 nw = load_f32x4<Aligned>(norm_w + 4 * i);
-        wv.x *= nw.x; wv.y *= nw.y; wv.z *= nw.z; wv.w *= nw.w;
-        for (int m = 0; m < M; ++m) {
-            float4 xv = load_f32x4<Aligned>(x + static_cast<int64_t>(m) * K + 4 * i);
-            acc[m] += xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w;
-        }
-    }
-    for (int k = (k4 << 2) + lane; k < K; k += 32) {
-        float wv = wr[k] * norm_w[k];
-        for (int m = 0; m < M; ++m) {
-            acc[m] += x[m * K + k] * wv;
-        }
-    }
-
-    for (int m = 0; m < M; ++m) {
-        float s = warp_reduce_sum(acc[m]) * inv_rms_sh[m];
-        if (lane == 0) y[m * N + n] = s;
-    }
-}
-
-template <int WARPS_PER_BLOCK, bool HAS_NORM, bool AlignedX = true>
-__global__ void k_quant_gemv_q8_0(const float* __restrict__ x,
-                                  const float* __restrict__ norm_w,
-                                  const BlockQ8_0* __restrict__ w,
-                                  float* __restrict__ y,
-                                  int M, int N, int K, float eps) {
-    __shared__ float red_buf[32];
-    __shared__ float inv_rms_sh[8];
-    int tid = threadIdx.x;
-    int wid = tid >> 5;
-    int lane = tid & 31;
-
-    if constexpr (HAS_NORM) {
-        for (int m = 0; m < M; ++m) {
-            const float* xm = x + static_cast<int64_t>(m) * K;
-            float sum_sq = 0.0f;
-            int k4 = K >> 2;
-            const float4* xm4 = reinterpret_cast<const float4*>(xm);
-            for (int i = tid; i < k4; i += blockDim.x) {
-                float4 v = __ldg(xm4 + i);
-                sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-            }
-            for (int k = (k4 << 2) + tid; k < K; k += blockDim.x) {
-                float v = __ldg(xm + k);
-                sum_sq += v * v;
-            }
-            float total_sq = block_reduce_sum(sum_sq, red_buf);
-            if (tid == 0) inv_rms_sh[m] = rsqrtf(total_sq / static_cast<float>(K) + eps);
-        }
-        __syncthreads();
-    }
-
-    int n = blockIdx.x * WARPS_PER_BLOCK + wid;
-    if (n >= N) return;
-
-    int nb = K >> 5;
-    const BlockQ8_0* wb = w + static_cast<int64_t>(n) * nb;
-    float acc[8] = {0.f};
-
-    // 8 threads per 32-elem Q8_0 block -> 4 blocks processed in parallel per warp step
-    int sub = lane & 7;
-    int bi = lane >> 3;
-    for (int b = bi; b < nb; b += 4) {
-        const BlockQ8_0* bp = wb + b;
-        float d = half_bits_to_f32(__ldg(&bp->d));
-        const uint16_t* q16 = reinterpret_cast<const uint16_t*>(bp->qs) + (sub << 1);
-        uint16_t u0 = __ldg(q16);
-        uint16_t u1 = __ldg(q16 + 1);
-        float q0 = static_cast<float>(static_cast<int8_t>(u0 & 0xFFu)) * d;
-        float q1 = static_cast<float>(static_cast<int8_t>(u0 >> 8)) * d;
-        float q2 = static_cast<float>(static_cast<int8_t>(u1 & 0xFFu)) * d;
-        float q3 = static_cast<float>(static_cast<int8_t>(u1 >> 8)) * d;
-        int k_off = (b << 5) + (sub << 2);
-        if constexpr (HAS_NORM) {
-            float4 nw4 = __ldg(reinterpret_cast<const float4*>(norm_w + k_off));
-            q0 *= nw4.x; q1 *= nw4.y; q2 *= nw4.z; q3 *= nw4.w;
-        }
-        for (int m = 0; m < M; ++m) {
-            float4 x4 = load_f32x4<AlignedX>(x + static_cast<int64_t>(m) * K + k_off);
-            acc[m] += q0 * x4.x + q1 * x4.y + q2 * x4.z + q3 * x4.w;
-        }
-    }
-    for (int m = 0; m < M; ++m) {
-        float s = warp_reduce_sum(acc[m]);
-        if constexpr (HAS_NORM) s *= inv_rms_sh[m];
-        if (lane == 0) y[static_cast<int64_t>(m) * N + n] = s;
-    }
-}
-
-template <int WARPS_PER_BLOCK, bool HAS_NORM, bool AlignedX = true>
-__global__ void k_quant_gemv_q4_0(const float* __restrict__ x,
-                                  const float* __restrict__ norm_w,
-                                  const BlockQ4_0* __restrict__ w,
-                                  float* __restrict__ y,
-                                  int M, int N, int K, float eps) {
-    __shared__ float red_buf[32];
-    __shared__ float inv_rms_sh[8];
-    int tid = threadIdx.x;
-    int wid = tid >> 5;
-    int lane = tid & 31;
-
-    if constexpr (HAS_NORM) {
-        for (int m = 0; m < M; ++m) {
-            const float* xm = x + static_cast<int64_t>(m) * K;
-            float sum_sq = 0.0f;
-            int k4 = K >> 2;
-            const float4* xm4 = reinterpret_cast<const float4*>(xm);
-            for (int i = tid; i < k4; i += blockDim.x) {
-                float4 v = __ldg(xm4 + i);
-                sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-            }
-            for (int k = (k4 << 2) + tid; k < K; k += blockDim.x) {
-                float v = __ldg(xm + k);
-                sum_sq += v * v;
-            }
-            float total_sq = block_reduce_sum(sum_sq, red_buf);
-            if (tid == 0) inv_rms_sh[m] = rsqrtf(total_sq / static_cast<float>(K) + eps);
-        }
-        __syncthreads();
-    }
-
-    int n = blockIdx.x * WARPS_PER_BLOCK + wid;
-    if (n >= N) return;
-
-    int nb = K >> 5;
-    const BlockQ4_0* wb = w + static_cast<int64_t>(n) * nb;
-    float acc[8] = {0.f};
-
-    // 8 threads per 32-elem Q4_0 block -> each thread reads 1 aligned uint16_t (4 nibbles)
-    int sub = lane & 7;
-    int bi = lane >> 3;
-    for (int b = bi; b < nb; b += 4) {
-        const BlockQ4_0* bp = wb + b;
-        float d = half_bits_to_f32(__ldg(&bp->d));
-        uint16_t raw2 = __ldg(reinterpret_cast<const uint16_t*>(bp->qs) + sub);
-        uint8_t b0 = raw2 & 0xFFu;
-        uint8_t b1 = raw2 >> 8;
-        float q0 = static_cast<float>(static_cast<int>(b0 & 0x0Fu) - 8) * d;
-        float q1 = static_cast<float>(static_cast<int>(b1 & 0x0Fu) - 8) * d;
-        float q2 = static_cast<float>(static_cast<int>(b0 >> 4) - 8) * d;
-        float q3 = static_cast<float>(static_cast<int>(b1 >> 4) - 8) * d;
-        int k_lo = (b << 5) + (sub << 1);
-        int k_hi = k_lo + 16;
-        if constexpr (HAS_NORM) {
-            float2 nwl = __ldg(reinterpret_cast<const float2*>(norm_w + k_lo));
-            float2 nwh = __ldg(reinterpret_cast<const float2*>(norm_w + k_hi));
-            q0 *= nwl.x; q1 *= nwl.y;
-            q2 *= nwh.x; q3 *= nwh.y;
-        }
-        for (int m = 0; m < M; ++m) {
-            const float* xm = x + static_cast<int64_t>(m) * K;
-            float2 xl = load_f32x2<AlignedX>(xm + k_lo);
-            float2 xh = load_f32x2<AlignedX>(xm + k_hi);
-            acc[m] += q0 * xl.x + q1 * xl.y + q2 * xh.x + q3 * xh.y;
-        }
-    }
-    for (int m = 0; m < M; ++m) {
-        float s = warp_reduce_sum(acc[m]);
-        if constexpr (HAS_NORM) s *= inv_rms_sh[m];
-        if (lane == 0) y[static_cast<int64_t>(m) * N + n] = s;
-    }
-}
-
-template <int WARPS_PER_BLOCK, bool HAS_NORM, bool AlignedX = true>
-__global__ void k_quant_gemv_q4_1(const float* __restrict__ x,
-                                  const float* __restrict__ norm_w,
-                                  const BlockQ4_1* __restrict__ w,
-                                  float* __restrict__ y,
-                                  int M, int N, int K, float eps) {
-    __shared__ float red_buf[32];
-    __shared__ float inv_rms_sh[8];
-    int tid = threadIdx.x;
-    int wid = tid >> 5;
-    int lane = tid & 31;
-
-    if constexpr (HAS_NORM) {
-        for (int m = 0; m < M; ++m) {
-            const float* xm = x + static_cast<int64_t>(m) * K;
-            float sum_sq = 0.0f;
-            int k4 = K >> 2;
-            const float4* xm4 = reinterpret_cast<const float4*>(xm);
-            for (int i = tid; i < k4; i += blockDim.x) {
-                float4 v = __ldg(xm4 + i);
-                sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-            }
-            for (int k = (k4 << 2) + tid; k < K; k += blockDim.x) {
-                float v = __ldg(xm + k);
-                sum_sq += v * v;
-            }
-            float total_sq = block_reduce_sum(sum_sq, red_buf);
-            if (tid == 0) inv_rms_sh[m] = rsqrtf(total_sq / static_cast<float>(K) + eps);
-        }
-        __syncthreads();
-    }
-
-    int n = blockIdx.x * WARPS_PER_BLOCK + wid;
-    if (n >= N) return;
-
-    int nb = K >> 5;
-    const BlockQ4_1* wb = w + static_cast<int64_t>(n) * nb;
-    float acc[8] = {0.f};
-
-    int sub = lane & 7;
-    int bi = lane >> 3;
-    for (int b = bi; b < nb; b += 4) {
-        const BlockQ4_1* bp = wb + b;
-        float d = half_bits_to_f32(__ldg(&bp->d));
-        float mb = half_bits_to_f32(__ldg(&bp->m));
-        uint16_t raw2 = __ldg(reinterpret_cast<const uint16_t*>(bp->qs) + sub);
-        uint8_t b0 = raw2 & 0xFFu;
-        uint8_t b1 = raw2 >> 8;
-        float q0 = static_cast<float>(b0 & 0x0Fu) * d + mb;
-        float q1 = static_cast<float>(b1 & 0x0Fu) * d + mb;
-        float q2 = static_cast<float>(b0 >> 4) * d + mb;
-        float q3 = static_cast<float>(b1 >> 4) * d + mb;
-        int k_lo = (b << 5) + (sub << 1);
-        int k_hi = k_lo + 16;
-        if constexpr (HAS_NORM) {
-            float2 nwl = __ldg(reinterpret_cast<const float2*>(norm_w + k_lo));
-            float2 nwh = __ldg(reinterpret_cast<const float2*>(norm_w + k_hi));
-            q0 *= nwl.x; q1 *= nwl.y;
-            q2 *= nwh.x; q3 *= nwh.y;
-        }
-        for (int m = 0; m < M; ++m) {
-            const float* xm = x + static_cast<int64_t>(m) * K;
-            float2 xl = load_f32x2<AlignedX>(xm + k_lo);
-            float2 xh = load_f32x2<AlignedX>(xm + k_hi);
-            acc[m] += q0 * xl.x + q1 * xl.y + q2 * xh.x + q3 * xh.y;
-        }
-    }
-    for (int m = 0; m < M; ++m) {
-        float s = warp_reduce_sum(acc[m]);
-        if constexpr (HAS_NORM) s *= inv_rms_sh[m];
-        if (lane == 0) y[static_cast<int64_t>(m) * N + n] = s;
-    }
-}
-
-template <int WARPS_PER_BLOCK, bool HAS_NORM, typename W = BlockQ4_K>
-__global__ void k_quant_gemv_q4_q5_k(const float* __restrict__ x,
-                                  const float* __restrict__ norm_w,
-                                  const W* __restrict__ w,
-                                  float* __restrict__ y,
-                                  int M, int N, int K, float eps) {
-    __shared__ float red_buf[32];
-    __shared__ float inv_rms_sh[8];
-    int tid = threadIdx.x;
-    int wid = tid >> 5;
-    int lane = tid & 31;
-
-    if constexpr (HAS_NORM) {
-        for (int m = 0; m < M; ++m) {
-            const float* xm = x + static_cast<int64_t>(m) * K;
-            float sum_sq = 0.0f;
-            int k4 = K >> 2;
-            const float4* xm4 = reinterpret_cast<const float4*>(xm);
-            for (int i = tid; i < k4; i += blockDim.x) {
-                float4 v = __ldg(xm4 + i);
-                sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-            }
-            float total_sq = block_reduce_sum(sum_sq, red_buf);
-            if (tid == 0) inv_rms_sh[m] = rsqrtf(total_sq / static_cast<float>(K) + eps);
-        }
-        __syncthreads();
-    }
-
-    int n = blockIdx.x * WARPS_PER_BLOCK + wid;
-    if (n >= N) return;
-
-    int nb = K >> 8;
-    const W* wb = w + static_cast<int64_t>(n) * nb;
-    float acc[8] = {0.f};
-    auto get_sc = [](int j, const uint8_t* q, uint8_t& sc, uint8_t& mn) {
-        if (j < 4) {
-            sc = q[j] & 63u;
-            mn = q[j + 4] & 63u;
-        } else {
-            sc = static_cast<uint8_t>((q[j + 4] & 0xFu) | ((q[j - 4] >> 6) << 4));
-            mn = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
-        }
-    };
-
-    for (int b = 0; b < nb; ++b) {
-        const W* bp = wb + b;
-        float d = half_bits_to_f32(__ldg(&bp->d));
-        float dmin = half_bits_to_f32(__ldg(&bp->dmin));
-        for (int g = 0; g < 4; ++g) {
-            uint8_t sc0, m0, sc1, m1;
-            get_sc(2 * g, bp->scales, sc0, m0);
-            get_sc(2 * g + 1, bp->scales, sc1, m1);
-            float d1 = d * static_cast<float>(sc0), mv1 = dmin * static_cast<float>(m0);
-            float d2 = d * static_cast<float>(sc1), mv2 = dmin * static_cast<float>(m1);
-            uint8_t qb = __ldg(&bp->qs[g * 32 + lane]);
-            int lo = qb & 15;
-            int hi = qb >> 4;
-            if constexpr (std::is_same_v<W, BlockQ5_K>) {
-                int bits = __ldg(&bp->qh[lane]) >> (2 * g);
-                lo |= (bits & 1) << 4;
-                hi |= (bits & 2) << 3;
-            }
-            float w0 = d1 * lo - mv1;
-            float w1 = d2 * hi - mv2;
-            int k0 = (b << 8) + g * 64 + lane;
-            int k1 = k0 + 32;
+        for (int i = lane; i < k4; i += 32) {
+            float4 wv = load_f32x4<Aligned>(wr + 4 * i);
             if constexpr (HAS_NORM) {
-                w0 *= __ldg(&norm_w[k0]);
-                w1 *= __ldg(&norm_w[k1]);
+                float4 nw = load_f32x4<Aligned>(norm_w + 4 * i);
+                wv.x *= nw.x; wv.y *= nw.y; wv.z *= nw.z; wv.w *= nw.w;
             }
-            for (int m = 0; m < M; ++m) {
-                const float* xm = x + static_cast<int64_t>(m) * K;
-                acc[m] += w0 * __ldg(&xm[k0]) + w1 * __ldg(&xm[k1]);
-            }
-        }
-    }
-    for (int m = 0; m < M; ++m) {
-        float s = warp_reduce_sum(acc[m]);
-        if constexpr (HAS_NORM) s *= inv_rms_sh[m];
-        if (lane == 0) y[static_cast<int64_t>(m) * N + n] = s;
-    }
-}
-
-template <int WARPS_PER_BLOCK, bool HAS_NORM>
-__global__ void k_quant_gemv_q6_k(const float* __restrict__ x,
-                                  const float* __restrict__ norm_w,
-                                  const BlockQ6_K* __restrict__ w,
-                                  float* __restrict__ y,
-                                  int M, int N, int K, float eps) {
-    __shared__ float red_buf[32];
-    __shared__ float inv_rms_sh[8];
-    int tid = threadIdx.x;
-    int wid = tid >> 5;
-    int lane = tid & 31;
-
-    if constexpr (HAS_NORM) {
-        for (int m = 0; m < M; ++m) {
-            const float* xm = x + static_cast<int64_t>(m) * K;
-            float sum_sq = 0.0f;
-            int k4 = K >> 2;
-            const float4* xm4 = reinterpret_cast<const float4*>(xm);
-            for (int i = tid; i < k4; i += blockDim.x) {
-                float4 v = __ldg(xm4 + i);
-                sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-            }
-            float total_sq = block_reduce_sum(sum_sq, red_buf);
-            if (tid == 0) inv_rms_sh[m] = rsqrtf(total_sq / static_cast<float>(K) + eps);
-        }
-        __syncthreads();
-    }
-
-    int n = blockIdx.x * WARPS_PER_BLOCK + wid;
-    if (n >= N) return;
-
-    int nb = K >> 8;
-    const BlockQ6_K* wb = w + static_cast<int64_t>(n) * nb;
-    float acc[8] = {0.f};
-    int is = lane >> 4;
-
-    for (int b = 0; b < nb; ++b) {
-        const BlockQ6_K* bp = wb + b;
-        float d = half_bits_to_f32(__ldg(&bp->d));
-        for (int half_idx = 0; half_idx < 2; ++half_idx) {
-            const uint8_t* ql = bp->ql + half_idx * 64;
-            const uint8_t* qh = bp->qh + half_idx * 32;
-            const int8_t* sc = bp->scales + half_idx * 8;
-            uint8_t ql0 = __ldg(&ql[lane]);
-            uint8_t ql1 = __ldg(&ql[lane + 32]);
-            uint8_t qhv = __ldg(&qh[lane]);
-            float s0 = d * static_cast<float>(__ldg(&sc[is + 0]));
-            float s2 = d * static_cast<float>(__ldg(&sc[is + 2]));
-            float s4 = d * static_cast<float>(__ldg(&sc[is + 4]));
-            float s6 = d * static_cast<float>(__ldg(&sc[is + 6]));
-            float w0 = s0 * static_cast<float>(static_cast<int>((ql0 & 0xFu) | (((qhv >> 0) & 3u) << 4)) - 32);
-            float w1 = s2 * static_cast<float>(static_cast<int>((ql1 & 0xFu) | (((qhv >> 2) & 3u) << 4)) - 32);
-            float w2 = s4 * static_cast<float>(static_cast<int>((ql0 >> 4) | (((qhv >> 4) & 3u) << 4)) - 32);
-            float w3 = s6 * static_cast<float>(static_cast<int>((ql1 >> 4) | (((qhv >> 6) & 3u) << 4)) - 32);
-            int kbase = (b << 8) + half_idx * 128 + lane;
-            if constexpr (HAS_NORM) {
-                w0 *= __ldg(&norm_w[kbase + 0]);
-                w1 *= __ldg(&norm_w[kbase + 32]);
-                w2 *= __ldg(&norm_w[kbase + 64]);
-                w3 *= __ldg(&norm_w[kbase + 96]);
-            }
-            for (int m = 0; m < M; ++m) {
-                const float* xm = x + static_cast<int64_t>(m) * K + kbase;
-                acc[m] += w0 * __ldg(&xm[0]) + w1 * __ldg(&xm[32]) + w2 * __ldg(&xm[64]) + w3 * __ldg(&xm[96]);
-            }
-        }
-    }
-    for (int m = 0; m < M; ++m) {
-        float s = warp_reduce_sum(acc[m]);
-        if constexpr (HAS_NORM) s *= inv_rms_sh[m];
-        if (lane == 0) y[static_cast<int64_t>(m) * N + n] = s;
-    }
-}
-
-template <typename WType>
-__device__ __forceinline__ float w_to_f32(WType v);
-
-template <>
-__device__ __forceinline__ float w_to_f32<half>(half v) { return __half2float(v); }
-
-template <>
-__device__ __forceinline__ float w_to_f32<__nv_bfloat16>(__nv_bfloat16 v) { return __bfloat162float(v); }
-
-template <typename WType, int WARPS_PER_BLOCK, bool HAS_NORM, bool Aligned>
-__global__ void k_linear_gemv_w16_vec(const float* __restrict__ x, const float* __restrict__ norm_w,
-                                      const WType* __restrict__ w, float* __restrict__ y,
-                                      int M, int N, int K, float eps) {
-    __shared__ float red_buf[32];
-    __shared__ float inv_rms_sh[8];
-    int tid = threadIdx.x;
-    int wid = tid >> 5;
-    int lane = tid & 31;
-
-    if constexpr (HAS_NORM) {
-        for (int m = 0; m < M; ++m) {
-            const float* xm = x + static_cast<int64_t>(m) * K;
-            float sum_sq = 0.0f;
-            int k4 = K >> 2;
-            for (int i = tid; i < k4; i += blockDim.x) {
-                float4 v = load_f32x4<Aligned>(xm + 4 * i);
-                sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-            }
-            for (int k = (k4 << 2) + tid; k < K; k += blockDim.x) {
-                float v = __ldg(xm + k);
-                sum_sq += v * v;
-            }
-            float total_sq = block_reduce_sum(sum_sq, red_buf);
-            if (tid == 0) inv_rms_sh[m] = rsqrtf(total_sq / static_cast<float>(K) + eps);
-        }
-        __syncthreads();
-    }
-
-    int n = blockIdx.x * WARPS_PER_BLOCK + wid;
-    if (n >= N) return;
-    const WType* wr = w + static_cast<int64_t>(n) * K;
-    float acc[8] = {0.f};
-
-    if constexpr (Aligned) {
-        int k8 = K >> 3;
-        const uint4* wr8 = reinterpret_cast<const uint4*>(wr);
-        for (int i = lane; i < k8; i += 32) {
-            uint4 pack = __ldg(wr8 + i);
-            const WType* wp = reinterpret_cast<const WType*>(&pack);
-            float wv[8];
-            int bk = i << 3;
             #pragma unroll
-            for (int j = 0; j < 8; ++j) wv[j] = w_to_f32<WType>(wp[j]);
-            if constexpr (HAS_NORM) {
-                float4 nw0 = load_f32x4<Aligned>(norm_w + bk);
-                float4 nw1 = load_f32x4<Aligned>(norm_w + bk + 4);
-                wv[0] *= nw0.x; wv[1] *= nw0.y; wv[2] *= nw0.z; wv[3] *= nw0.w;
-                wv[4] *= nw1.x; wv[5] *= nw1.y; wv[6] *= nw1.z; wv[7] *= nw1.w;
+            for (int m = 0; m < Rows; ++m) if (m < M) {
+                float4 xv = load_f32x4<Aligned>(x + static_cast<int64_t>(m) * K + 4 * i);
+                acc[m] += xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w;
             }
-            for (int m = 0; m < M; ++m) {
-                const float* xm = x + static_cast<int64_t>(m) * K + bk;
-                float4 x0 = __ldg(reinterpret_cast<const float4*>(xm));
-                float4 x1 = __ldg(reinterpret_cast<const float4*>(xm + 4));
-                acc[m] += x0.x * wv[0] + x0.y * wv[1] + x0.z * wv[2] + x0.w * wv[3]
-                        + x1.x * wv[4] + x1.y * wv[5] + x1.z * wv[6] + x1.w * wv[7];
+        }
+        for (int k = (k4 << 2) + lane; k < K; k += 32) {
+            float wv = wr[k];
+            if constexpr (HAS_NORM) wv *= norm_w[k];
+            #pragma unroll
+            for (int m = 0; m < Rows; ++m) if (m < M) {
+                acc[m] += x[static_cast<int64_t>(m) * K + k] * wv;
+            }
+        }
+    } else if constexpr (sizeof(W) == 2) {
+        const W* wr = w + static_cast<int64_t>(n) * K;
+        if constexpr (Aligned) {
+            int k8 = K >> 3;
+            const uint4* wr8 = reinterpret_cast<const uint4*>(wr);
+            for (int i = lane; i < k8; i += 32) {
+                uint4 pack = __ldg(wr8 + i);
+                const W* wp = reinterpret_cast<const W*>(&pack);
+                float wv[8];
+                int bk = i << 3;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) wv[j] = w_to_f32(wp[j]);
+                if constexpr (HAS_NORM) {
+                    float4 nw0 = load_f32x4<Aligned>(norm_w + bk);
+                    float4 nw1 = load_f32x4<Aligned>(norm_w + bk + 4);
+                    wv[0] *= nw0.x; wv[1] *= nw0.y; wv[2] *= nw0.z; wv[3] *= nw0.w;
+                    wv[4] *= nw1.x; wv[5] *= nw1.y; wv[6] *= nw1.z; wv[7] *= nw1.w;
+                }
+                #pragma unroll
+                for (int m = 0; m < Rows; ++m) if (m < M) {
+                    const float* xm = x + static_cast<int64_t>(m) * K + bk;
+                    float4 x0 = __ldg(reinterpret_cast<const float4*>(xm));
+                    float4 x1 = __ldg(reinterpret_cast<const float4*>(xm + 4));
+                    acc[m] += x0.x * wv[0] + x0.y * wv[1] + x0.z * wv[2] + x0.w * wv[3]
+                            + x1.x * wv[4] + x1.y * wv[5] + x1.z * wv[6] + x1.w * wv[7];
+                }
+            }
+        } else {
+            for (int k = lane; k < K; k += 32) {
+                float wv = w_to_f32(__ldg(&wr[k]));
+                if constexpr (HAS_NORM) wv *= __ldg(&norm_w[k]);
+                #pragma unroll
+                for (int m = 0; m < Rows; ++m) if (m < M) acc[m] += __ldg(&x[static_cast<int64_t>(m) * K + k]) * wv;
+            }
+        }
+    } else if constexpr (std::is_same_v<W, BlockQ4_K> || std::is_same_v<W, BlockQ5_K>) {
+        const int nb = K / 256;
+        const W* wb = w + static_cast<int64_t>(n) * nb;
+
+        for (int b = 0; b < nb; ++b) {
+            const W* bp = wb + b;
+            float d = half_bits_to_f32(__ldg(&bp->d));
+            float dmin = half_bits_to_f32(__ldg(&bp->dmin));
+            for (int g = 0; g < 4; ++g) {
+                const unsigned sc0 = unpack_k_scale_min(bp->scales, 2 * g);
+                const unsigned sc1 = unpack_k_scale_min(bp->scales, 2 * g + 1);
+                const float d1 = d * (sc0 & 63), mv1 = dmin * (sc0 >> 8);
+                const float d2 = d * (sc1 & 63), mv2 = dmin * (sc1 >> 8);
+                uint8_t qb = __ldg(&bp->qs[g * 32 + lane]);
+                int lo = qb & 15;
+                int hi = qb >> 4;
+                if constexpr (std::is_same_v<W, BlockQ5_K>) {
+                    int bits = __ldg(&bp->qh[lane]) >> (2 * g);
+                    lo |= (bits & 1) << 4;
+                    hi |= (bits & 2) << 3;
+                }
+                float w0 = d1 * lo - mv1;
+                float w1 = d2 * hi - mv2;
+                int k0 = (b << 8) + g * 64 + lane;
+                int k1 = k0 + 32;
+                if constexpr (HAS_NORM) {
+                    w0 *= __ldg(&norm_w[k0]);
+                    w1 *= __ldg(&norm_w[k1]);
+                }
+                #pragma unroll
+                for (int m = 0; m < Rows; ++m) if (m < M) {
+                    const float* xm = x + static_cast<int64_t>(m) * K;
+                    acc[m] += w0 * __ldg(&xm[k0]) + w1 * __ldg(&xm[k1]);
+                }
+            }
+        }
+    } else if constexpr (std::is_same_v<W, BlockQ6_K>) {
+        const int nb = K / 256;
+        const W* wb = w + static_cast<int64_t>(n) * nb;
+        int is = lane >> 4;
+
+        for (int b = 0; b < nb; ++b) {
+            const BlockQ6_K* bp = wb + b;
+            float d = half_bits_to_f32(__ldg(&bp->d));
+            for (int half_idx = 0; half_idx < 2; ++half_idx) {
+                const uint8_t* ql = bp->ql + half_idx * 64;
+                const uint8_t* qh = bp->qh + half_idx * 32;
+                const int8_t* sc = bp->scales + half_idx * 8;
+                uint8_t ql0 = __ldg(&ql[lane]);
+                uint8_t ql1 = __ldg(&ql[lane + 32]);
+                uint8_t qhv = __ldg(&qh[lane]);
+                float s0 = d * static_cast<float>(__ldg(&sc[is + 0]));
+                float s2 = d * static_cast<float>(__ldg(&sc[is + 2]));
+                float s4 = d * static_cast<float>(__ldg(&sc[is + 4]));
+                float s6 = d * static_cast<float>(__ldg(&sc[is + 6]));
+                float w0 = s0 * static_cast<float>(static_cast<int>((ql0 & 0xFu) | (((qhv >> 0) & 3u) << 4)) - 32);
+                float w1 = s2 * static_cast<float>(static_cast<int>((ql1 & 0xFu) | (((qhv >> 2) & 3u) << 4)) - 32);
+                float w2 = s4 * static_cast<float>(static_cast<int>((ql0 >> 4) | (((qhv >> 4) & 3u) << 4)) - 32);
+                float w3 = s6 * static_cast<float>(static_cast<int>((ql1 >> 4) | (((qhv >> 6) & 3u) << 4)) - 32);
+                int kbase = (b << 8) + half_idx * 128 + lane;
+                if constexpr (HAS_NORM && !CacheX) {
+                    w0 *= __ldg(&norm_w[kbase + 0]);
+                    w1 *= __ldg(&norm_w[kbase + 32]);
+                    w2 *= __ldg(&norm_w[kbase + 64]);
+                    w3 *= __ldg(&norm_w[kbase + 96]);
+                }
+                #pragma unroll
+                for (int m = 0; m < Rows; ++m) if (m < M) {
+                    if constexpr (CacheX) {
+                        const float* xm = cached_x + kbase;
+                        acc[m] += w0 * xm[0] + w1 * xm[32] + w2 * xm[64] + w3 * xm[96];
+                    } else {
+                        const float* xm = x + static_cast<int64_t>(m) * K + kbase;
+                        acc[m] += w0 * __ldg(&xm[0]) + w1 * __ldg(&xm[32]) + w2 * __ldg(&xm[64]) + w3 * __ldg(&xm[96]);
+                    }
+                }
+            }
+        }
+    } else if constexpr (std::is_same_v<W, BlockQ8_0> || std::is_same_v<W, BlockQ8_A>) {
+        const int nb = K / 32;
+        const W* wb = w + static_cast<int64_t>(n) * (std::is_same_v<W, BlockQ8_A> ? K / 256 : nb);
+        // 8 threads per 32-elem Q8_0 block -> 4 blocks processed in parallel per warp step
+        int sub = lane & 7;
+        int bi = lane >> 3;
+        for (int b = bi; b < nb; b += 4) {
+            unsigned word;
+            float d;
+            if constexpr (std::is_same_v<W, BlockQ8_0>) {
+                const auto& bp = wb[b];
+                d = half_bits_to_f32(__ldg(&bp.d));
+                const auto* q16 = reinterpret_cast<const uint16_t*>(bp.qs) + 2 * sub;
+                word = __ldg(q16) | (static_cast<unsigned>(__ldg(q16 + 1)) << 16);
+            } else {
+                const auto& bp = wb[b / 8];
+                d = half_bits_to_f32(__ldg(&bp.d[b % 8]));
+                word = __ldg(&bp.qs[(b % 8) * 8 + sub]);
+            }
+            float q0 = static_cast<float>(static_cast<int8_t>(word)) * d;
+            float q1 = static_cast<float>(static_cast<int8_t>(word >> 8)) * d;
+            float q2 = static_cast<float>(static_cast<int8_t>(word >> 16)) * d;
+            float q3 = static_cast<float>(static_cast<int8_t>(word >> 24)) * d;
+            int k_off = (b << 5) + (sub << 2);
+            if constexpr (HAS_NORM) {
+                float4 nw4 = __ldg(reinterpret_cast<const float4*>(norm_w + k_off));
+                q0 *= nw4.x; q1 *= nw4.y; q2 *= nw4.z; q3 *= nw4.w;
+            }
+            #pragma unroll
+            for (int m = 0; m < Rows; ++m) if (m < M) {
+                float4 x4 = load_f32x4<Aligned>(x + static_cast<int64_t>(m) * K + k_off);
+                acc[m] += q0 * x4.x + q1 * x4.y + q2 * x4.z + q3 * x4.w;
             }
         }
     } else {
-        for (int k = lane; k < K; k += 32) {
-            float wv = w_to_f32<WType>(__ldg(&wr[k]));
-            if constexpr (HAS_NORM) wv *= __ldg(&norm_w[k]);
-            for (int m = 0; m < M; ++m) acc[m] += __ldg(&x[static_cast<int64_t>(m) * K + k]) * wv;
+        const int nb = K / 32;
+        const W* wb = w + static_cast<int64_t>(n) * (std::is_same_v<W, BlockQ4_A> ? K / 256 : nb);
+        // 8 threads per 32-elem Q4_0 block -> each thread reads 1 aligned uint16_t (4 nibbles)
+        int sub = lane & 7;
+        int bi = lane >> 3;
+        for (int b = bi; b < nb; b += 4) {
+            const uint16_t* qs;
+            float d;
+            if constexpr (std::is_same_v<W, BlockQ4_A>) {
+                const auto& bp = wb[b / 8];
+                d = TileQ4Trait<W>::scales(bp, b % 8).x;
+                qs = reinterpret_cast<const uint16_t*>(TileQ4Trait<W>::nibbles(bp, b % 8));
+            } else {
+                d = half_bits_to_f32(__ldg(&wb[b].d));
+                qs = reinterpret_cast<const uint16_t*>(wb[b].qs);
+            }
+            const uint16_t raw2 = __ldg(qs + sub);
+            const auto dequant = [&](int q) {
+                if constexpr (std::is_same_v<W, BlockQ4_1>) return q * d + half_bits_to_f32(__ldg(&wb[b].m));
+                else return (q - 8) * d;
+            };
+            uint8_t b0 = raw2 & 0xFFu;
+            uint8_t b1 = raw2 >> 8;
+            float q0 = dequant(b0 & 0x0Fu);
+            float q1 = dequant(b1 & 0x0Fu);
+            float q2 = dequant(b0 >> 4);
+            float q3 = dequant(b1 >> 4);
+            int k_lo = (b << 5) + (sub << 1);
+            int k_hi = k_lo + 16;
+            if constexpr (HAS_NORM) {
+                float2 nwl = load_f32x2<Aligned>(norm_w + k_lo);
+                float2 nwh = load_f32x2<Aligned>(norm_w + k_hi);
+                q0 *= nwl.x; q1 *= nwl.y;
+                q2 *= nwh.x; q3 *= nwh.y;
+            }
+            #pragma unroll
+            for (int m = 0; m < Rows; ++m) if (m < M) {
+                const float* xm = x + static_cast<int64_t>(m) * K;
+                float2 xl = load_f32x2<Aligned>(xm + k_lo);
+                float2 xh = load_f32x2<Aligned>(xm + k_hi);
+                acc[m] += q0 * xl.x + q1 * xl.y + q2 * xh.x + q3 * xh.y;
+            }
         }
     }
-    for (int m = 0; m < M; ++m) {
-        float s = warp_reduce_sum(acc[m]);
-        if constexpr (HAS_NORM) s *= inv_rms_sh[m];
-        if (lane == 0) y[static_cast<int64_t>(m) * N + n] = s;
+    #pragma unroll
+    for (int m = 0; m < Rows; ++m) {
+        if (m >= M) break;
+        float sum = warp_reduce_sum(acc[m]);
+        if constexpr (HAS_NORM && !CacheX) sum *= inv_rms[m];
+        if (lane == 0) y[static_cast<int64_t>(m) * N + n] = sum;
     }
 }
 
-template <typename W, int NR, int WARPS>
+template<class W, bool Norm, bool CacheX = false>
+void launch_float_gemv(const float* x, const float* norm, const void* weight, float* y,
+                       int M, int N, int K, float eps, cudaStream_t stream) {
+    const auto* w = static_cast<const W*>(weight);
+    const bool aligned = (sizeof(W) != 2 || K % 8 == 0) &&
+                         aligned_rows(x, norm, std::is_same_v<W, float> || sizeof(W) == 2 ? w : nullptr, K);
+    auto launch = [&]<int Warps, int Rows, bool Aligned>(int first, int count) {
+        const size_t smem = CacheX ? static_cast<size_t>(K) * sizeof(float) : 0;
+        k_gemv_float<W, Rows, Warps, Norm, Aligned, CacheX><<<(N + Warps - 1) / Warps, Warps * 32, smem, stream>>>(
+            x + static_cast<int64_t>(first) * K, norm, w, y + static_cast<int64_t>(first) * N, count, N, K, eps);
+    };
+    for (int m = 0; m < M; m += 8) {
+        const int count = std::min(8, M - m);
+        if constexpr (CacheX) {
+            if constexpr (Norm) {
+                if (N >= 16384) {
+                    launch.template operator()<16, 1, true>(m, count);
+                    continue;
+                }
+            }
+            launch.template operator()<8, 1, true>(m, count);
+        } else if (aligned) {
+            if (count == 1) launch.template operator()<8, 1, true>(m, count);
+            else launch.template operator()<8, 8, true>(m, count);
+        } else {
+            if (count == 1) launch.template operator()<8, 1, false>(m, count);
+            else launch.template operator()<8, 8, false>(m, count);
+        }
+    }
+}
+
+struct Q8DotWeight {
+    uint4 lo, hi;
+    float d, lo_scale, hi_scale;
+};
+
+// A two-byte misalignment uses the preceding word and a bounded final halfword.
+__device__ __forceinline__ uint4 load_quant16(const void* p) {
+    const auto address = reinterpret_cast<uintptr_t>(p);
+    const auto* src = reinterpret_cast<const unsigned*>(address & ~uintptr_t{3});
+    const unsigned shift = (address & 2) * 8;
+    const unsigned a = __ldg(src), b = __ldg(src + 1), c = __ldg(src + 2), d = __ldg(src + 3);
+    const unsigned end = __ldg(reinterpret_cast<const uint16_t*>(p) + 7);
+    return make_uint4(__funnelshift_r(a, b, shift), __funnelshift_r(b, c, shift),
+                      __funnelshift_r(c, d, shift), __funnelshift_r(d, end, shift));
+}
+
+template<class W>
+constexpr bool short_quant = std::is_same_v<W, BlockQ4_0> || std::is_same_v<W, BlockQ8_0>;
+template<class W>
+constexpr bool q6_quant = std::is_same_v<W, BlockQ6_K> || std::is_same_v<W, BlockQ6_A>;
+
+template<class W>
+__device__ __forceinline__ Q8DotWeight load_dot_weight(const W& w, int sub) {
+    if constexpr (q6_quant<W>) {
+        if constexpr (std::is_same_v<W, BlockQ6_A>) {
+            const auto lo = __ldg(reinterpret_cast<const uint4*>(w.ql[sub]));
+            const auto hi = __ldg(reinterpret_cast<const uint4*>(w.qh[sub / 2]));
+            return {unpack_q6_a(lo, hi, 0, sub % 2), unpack_q6_a(lo, hi, 1, sub % 2),
+                    half_bits_to_f32(w.d), float(w.scale[2 * sub]), float(w.scale[2 * sub + 1])};
+        } else {
+            const int part = sub % 4;
+            const auto* ql = w.ql + sub / 4 * 64 + part % 2 * 32;
+            const auto* qh = w.qh + sub / 4 * 32;
+            return {unpack_q6_words(ql, qh, part), unpack_q6_words(ql + 16, qh + 16, part),
+                    half_bits_to_f32(w.d), float(w.scales[2 * sub]), float(w.scales[2 * sub + 1])};
+        }
+    } else if constexpr (std::is_same_v<W, BlockQ8_0>) {
+        return {load_quant16(w.qs), load_quant16(w.qs + 16), half_bits_to_f32(w.d), 0.f, 0.f};
+    } else if constexpr (std::is_same_v<W, BlockQ8_A>) {
+        const auto* q = reinterpret_cast<const uint4*>(w.qs + 8 * sub);
+        return {__ldg(q), __ldg(q + 1), half_bits_to_f32(w.d[sub]), 0.f, 0.f};
+    } else if constexpr (TileQ4_144<W> || std::is_same_v<W, BlockQ4_0>) {
+        uint4 q;
+        float2 scales;
+        if constexpr (TileQ4_144<W>) {
+            q = TileQ4Trait<W>::load_nibbles(w, sub);
+            scales = TileQ4Trait<W>::scales(w, sub);
+        } else {
+            q = load_quant16(w.qs);
+            scales = make_float2(half_bits_to_f32(w.d), 0.f);
+        }
+        return {unpack_q4_words(q, 0), unpack_q4_words(q, 4), scales.x, scales.y, 0.f};
+    } else {
+        const auto* q = reinterpret_cast<const uint4*>(w.qs + sub / 2 * 32);
+        auto lo = unpack_q4_words(__ldg(q), sub % 2 * 4);
+        auto hi = unpack_q4_words(__ldg(q + 1), sub % 2 * 4);
+        if constexpr (std::is_same_v<W, BlockQ5_K>) {
+            auto extend = [sub](uint4 low, uint4 high) {
+                constexpr unsigned mask = 0x01010101u;
+                return make_uint4(low.x | (((high.x >> sub) & mask) << 4),
+                                  low.y | (((high.y >> sub) & mask) << 4),
+                                  low.z | (((high.z >> sub) & mask) << 4),
+                                  low.w | (((high.w >> sub) & mask) << 4));
+            };
+            const auto* high = reinterpret_cast<const uint4*>(w.qh);
+            lo = extend(lo, __ldg(high));
+            hi = extend(hi, __ldg(high + 1));
+        }
+        const unsigned scales = unpack_k_scale_min(w.scales, sub);
+        return {lo, hi, half_bits_to_f32(w.d) * (scales & 63), half_bits_to_f32(w.dmin) * (scales >> 8), 0.f};
+    }
+}
+
+template<class W>
+__device__ __forceinline__ float dot_prepared(Q8DotWeight w, uint4 lo, uint4 hi, float4 stats) {
+    const int l = dot_q8_words(w.lo, lo), h = dot_q8_words(w.hi, hi);
+    if constexpr (q6_quant<W>)
+        return w.d * (w.lo_scale * (stats.x * l - 32.f * stats.y) + w.hi_scale * (stats.x * h - 32.f * stats.z));
+    else if constexpr (std::is_same_v<W, BlockQ4_A> || std::is_same_v<W, BlockQ4_0>)
+        return w.d * (stats.x * (l + h) - 8.f * stats.w);
+    else if constexpr (std::is_same_v<W, BlockQ8_A> || std::is_same_v<W, BlockQ8_0>)
+        return w.d * stats.x * (l + h);
+    else
+        return w.d * stats.x * (l + h) - w.lo_scale * stats.w;
+}
+
+__device__ __forceinline__ uint4 load_q6_slice(const uint8_t* p) {
+    // Q6_K's quant payload has scale bytes after it, so the final aligned window fits.
+    const auto address = reinterpret_cast<uintptr_t>(p);
+    const auto* src = reinterpret_cast<const uint2*>(address & ~uintptr_t{7});
+    const uint2 a = __ldg(src), b = __ldg(src + 1), c = __ldg(src + 2);
+    const bool word = (address & 4) != 0;
+    const unsigned shift = (address & 2) * 8;
+    return make_uint4(__funnelshift_r(word ? a.y : a.x, word ? b.x : a.y, shift),
+                      __funnelshift_r(word ? b.x : a.y, word ? b.y : b.x, shift),
+                      __funnelshift_r(word ? b.y : b.x, word ? c.x : b.y, shift),
+                      __funnelshift_r(word ? c.x : b.y, word ? c.y : c.x, shift));
+}
+
+// Four lanes consume a block. Each loads three 16-byte slices once and reuses
+// them across the four planes of its half block.
+__device__ __forceinline__ float stream_q6_k(const BlockQ8_1* x, const BlockQ6_K* w, int blocks, int lane) {
+    const int half = lane / 2 % 2, slice = lane % 2;
+    float sum = 0.f;
+    #pragma unroll 2
+    for (int b = lane / 4; b < blocks; b += 8) {
+        const auto& weight = w[b];
+        const int offset = 16 * slice;
+        const uint4 l0 = load_q6_slice(weight.ql + half * 64 + offset);
+        const uint4 l1 = load_q6_slice(weight.ql + half * 64 + offset + 32);
+        const uint4 h = load_q6_slice(weight.qh + half * 32 + offset);
+        const auto* act = x + b * 8 + half * 4;
+        float partial = 0.f;
+        #pragma unroll
+        for (int part = 0; part < 4; ++part) {
+            const uint4 low = unpack_q4_words(part % 2 ? l1 : l0, part / 2 * 4);
+            const auto bits = [part](unsigned q) { return ((q >> (part * 2)) & 0x03030303u) << 4; };
+            const uint4 q = make_uint4(low.x | bits(h.x), low.y | bits(h.y), low.z | bits(h.z), low.w | bits(h.w));
+            const uint4 a = __ldg(reinterpret_cast<const uint4*>(act + part) + slice);
+            const float d = __ldg(&act[part].d);
+            const float correction = __ldg(slice ? &act[part].s_hi : &act[part].s_lo);
+            const float scale = __ldg(&weight.scales[half * 8 + 2 * part + slice]);
+            partial += scale * (d * dot_q8_words(q, a) - 32.f * correction);
+        }
+        sum += half_bits_to_f32(weight.d) * partial;
+    }
+    return sum;
+}
+
+template <typename W, int NR, int WARPS, bool StreamQ6 = false>
 __device__ __forceinline__ void gemv_q8_1_rows(const BlockQ8_1* __restrict__ x, const W* __restrict__ w,
                                                 float* __restrict__ y, int N, int K, int block) {
     int row = (block * WARPS + threadIdx.x / 32) * NR;
     if (row >= N) return;
     int lane = threadIdx.x & 31;
-    int blocks = K / 256;
-    w += static_cast<int64_t>(row) * blocks;
+    constexpr int groups = short_quant<W> ? 1 : 8;
+    const int blocks = K / (32 * groups);
+    const auto* wr = w + static_cast<int64_t>(row) * blocks;
+    if constexpr (StreamQ6) {
+        const float total = warp_reduce_sum(stream_q6_k(x, wr, blocks, lane));
+        if (lane == 0) y[row] = total;
+        return;
+    }
     float acc[NR] = {};
+    #pragma unroll (short_quant<W> ? 2 : 1)
     for (int b = lane; b < K / 32; b += 32) {
         const auto* qs = reinterpret_cast<const uint4*>(x + b);
         uint4 lo = __ldg(qs);
@@ -622,7 +521,8 @@ __device__ __forceinline__ void gemv_q8_1_rows(const BlockQ8_1* __restrict__ x, 
         #pragma unroll
         for (int r = 0; r < NR; ++r) {
             if (r == 0 || row + r < N) {
-                acc[r] += dot_q8_1(w[r * blocks + b / 8], b & 7, lo, hi, stats);
+                const auto basis = load_dot_weight(wr[r * blocks + b / groups], b % groups);
+                acc[r] += dot_prepared<W>(basis, lo, hi, stats);
             }
         }
     }
@@ -633,9 +533,9 @@ __device__ __forceinline__ void gemv_q8_1_rows(const BlockQ8_1* __restrict__ x, 
     }
 }
 
-template <typename W, int NR, int WARPS>
+template <typename W, int NR, int WARPS, bool StreamQ6>
 __global__ void k_gemv_q8_1(const BlockQ8_1* x, const W* w, float* y, int N, int K) {
-    gemv_q8_1_rows<W, NR, WARPS>(x, w, y, N, K, blockIdx.x);
+    gemv_q8_1_rows<W, NR, WARPS, StreamQ6>(x, w, y, N, K, blockIdx.x);
 }
 
 template <int NR, int WARPS>
@@ -649,21 +549,111 @@ __global__ void k_gemv_q4_a_and_q8_a(const BlockQ8_1* x, const BlockQ4_A* w4, co
 template <typename W, int NR = 2, int WARPS = 4>
 void launch_gemv_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream) {
     constexpr int rows = NR * WARPS;
-    k_gemv_q8_1<W, NR, WARPS><<<(N + rows - 1) / rows, WARPS * 32, 0, stream>>>(
-        static_cast<const BlockQ8_1*>(x), static_cast<const W*>(w), y, N, K);
+    const auto run = [&]<bool StreamQ6>() {
+        k_gemv_q8_1<W, NR, WARPS, StreamQ6><<<(N + rows - 1) / rows, WARPS * 32, 0, stream>>>(
+            static_cast<const BlockQ8_1*>(x), static_cast<const W*>(w), y, N, K);
+    };
+    if constexpr (std::is_same_v<W, BlockQ6_K> && NR == 1)
+        if (N >= 100000 && K >= 4096 && (reinterpret_cast<uintptr_t>(w) & 7) == 0) return run.template operator()<true>();
+    run.template operator()<false>();
+}
+
+template<int DefaultWarps = 4, class Launch>
+void with_gemv_geometry(GemvGeometry geometry, const Launch& launch) {
+    const int warps = geometry.warps == 4 || geometry.warps == 8 ? geometry.warps : DefaultWarps;
+    if (warps == 4) {
+        if (geometry.rows_per_warp == 1) launch.template operator()<1, 4>();
+        else launch.template operator()<2, 4>();
+    } else {
+        if (geometry.rows_per_warp == 1) launch.template operator()<1, 8>();
+        else launch.template operator()<2, 8>();
+    }
 }
 
 template <typename W, int DefaultWarps = 4>
-void launch_gemv_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
-                      GemvGeometry geometry) {
-    if (geometry.warps != 4 && geometry.warps != 8) geometry.warps = DefaultWarps;
-    if (geometry.warps == 4) {
-        if (geometry.rows_per_warp == 1) launch_gemv_q8_1<W, 1, 4>(x, w, y, N, K, stream);
-        else launch_gemv_q8_1<W, 2, 4>(x, w, y, N, K, stream);
-    } else {
-        if (geometry.rows_per_warp == 1) launch_gemv_q8_1<W, 1, 8>(x, w, y, N, K, stream);
-        else launch_gemv_q8_1<W, 2, 8>(x, w, y, N, K, stream);
+void launch_gemv_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream, GemvGeometry geometry) {
+    with_gemv_geometry<DefaultWarps>(geometry, [&]<int Rows, int Warps>() {
+        launch_gemv_q8_1<W, Rows, Warps>(x, w, y, N, K, stream);
+    });
+}
+
+template<class W, int Rows, int OutputRows, bool Cache>
+__global__ void k_gemv_batched_q8_1(const uint4* __restrict__ x, const W* __restrict__ w,
+                                    float* __restrict__ y, int M, int N, int K) {
+    constexpr int groups_per_block = short_quant<W> ? 1 : 8;
+    const int groups = K / 32;
+    const int kblocks = groups / groups_per_block;
+    extern __shared__ uint4 cache[];
+    if constexpr (Cache) {
+        for (int i = threadIdx.x; i < 3 * M * groups; i += blockDim.x) cache[i] = __ldg(x + i);
+        __syncthreads();
     }
+    const int n = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * OutputRows;
+    if (n >= N) return;
+    const int lane = threadIdx.x % 32;
+    float acc[OutputRows][Rows] = {};
+    for (int b = lane; b < groups; b += 32) {
+        #pragma unroll
+        for (int r = 0; r < OutputRows; ++r) if (n + r < N) {
+            const auto& weight = w[static_cast<int64_t>(n + r) * kblocks + b / groups_per_block];
+            const auto basis = load_dot_weight(weight, b % groups_per_block);
+            #pragma unroll
+            for (int m = 0; m < Rows; ++m) if (m < M) {
+                const int i = 3 * (m * groups + b);
+                const uint4 lo = Cache ? cache[i] : __ldg(x + i);
+                const uint4 hi = Cache ? cache[i + 1] : __ldg(x + i + 1);
+                const uint4 v = Cache ? cache[i + 2] : __ldg(x + i + 2);
+                const float4 stats = make_float4(__uint_as_float(v.x), __uint_as_float(v.y),
+                                                  __uint_as_float(v.z), __uint_as_float(v.w));
+                acc[r][m] += dot_prepared<W>(basis, lo, hi, stats);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < OutputRows; ++r) {
+        #pragma unroll
+        for (int m = 0; m < Rows; ++m) if (m < M) {
+            const float sum = warp_reduce_sum(acc[r][m]);
+            if (lane == 0 && n + r < N) y[static_cast<int64_t>(m) * N + n + r] = sum;
+        }
+    }
+}
+
+template<class W>
+void launch_batched_q8_1(const void* x, const void* w, float* y, int M, int N, int K,
+                         cudaStream_t stream, GemvGeometry geometry, bool cache) {
+    const bool lm_head = (std::is_same_v<W, BlockQ4_K> || q6_quant<W>) && N >= 100000;
+    if (geometry.warps != 4 && geometry.warps != 8)
+        geometry.warps = std::is_same_v<W, BlockQ6_K> && lm_head && K <= 1024 ? 8 : 4;
+    if (geometry.rows_per_warp != 1 && geometry.rows_per_warp != 2) {
+        const bool wide_q6_a = std::is_same_v<W, BlockQ6_A> && N >= 4096 && K >= 4096;
+        geometry.rows_per_warp = M == 1 && !lm_head && !wide_q6_a ? 2 : 1;
+    }
+    if (M == 1 && !cache) {
+        launch_gemv_q8_1<W>(x, w, y, N, K, stream, geometry);
+        return;
+    }
+    const int warps = geometry.warps;
+    const size_t bytes = static_cast<size_t>(M) * (K / 32) * sizeof(BlockQ8_1);
+    cache = cache && bytes <= 48 * 1024;
+    auto launch = [&]<int Rows>() {
+        auto run = [&]<int OutputRows, bool Cache>() {
+            const int cols = warps * OutputRows;
+            k_gemv_batched_q8_1<W, Rows, OutputRows, Cache><<<(N - 1) / cols + 1, warps * 32, Cache ? bytes : 0, stream>>>(
+                static_cast<const uint4*>(x), static_cast<const W*>(w), y, M, N, K);
+        };
+        if (geometry.rows_per_warp == 2) {
+            if (cache) run.template operator()<2, true>();
+            else run.template operator()<2, false>();
+        } else {
+            if (cache) run.template operator()<1, true>();
+            else run.template operator()<1, false>();
+        }
+    };
+    if (M == 1) launch.template operator()<1>();
+    else if (M == 2) launch.template operator()<2>();
+    else if (M <= 4) launch.template operator()<4>();
+    else launch.template operator()<8>();
 }
 
 template <int WARPS_PER_BLOCK, bool HAS_NORM, bool HAS_RES = false>
@@ -678,42 +668,19 @@ __device__ __forceinline__ void prepare_q8_smem(
     int32_t* __restrict__ sh_q8_qs)
 {
     __shared__ float red_buf[32];
-    __shared__ float inv_rms_sh;
     int tid = threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
 
-    if constexpr (HAS_NORM) {
-        float sum_sq = 0.0f;
-        int k4 = K >> 2;
-        const float4* xm4 = reinterpret_cast<const float4*>(x);
-        const float4* bm4 = HAS_RES ? reinterpret_cast<const float4*>(res_b) : nullptr;
-        float4* rm4 = (HAS_RES && blockIdx.x == 0 && res_out != nullptr) ? reinterpret_cast<float4*>(res_out) : nullptr;
-        for (int i = tid; i < k4; i += blockDim.x) {
-            float4 v = __ldg(xm4 + i);
-            if constexpr (HAS_RES) {
-                float4 bv = __ldg(bm4 + i);
-                v.x += bv.x; v.y += bv.y; v.z += bv.z; v.w += bv.w;
-                if (rm4) rm4[i] = v;
-            }
-            sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-        }
-        float total_sq = block_reduce_sum(sum_sq, red_buf);
-        if (tid == 0) inv_rms_sh = rsqrtf(total_sq / static_cast<float>(K) + eps);
-        __syncthreads();
-    }
-
-    int nb = K >> 5;
-    float inv = HAS_NORM ? inv_rms_sh : 1.0f;
+    float inv = 1.0f;
+    if constexpr (HAS_NORM)
+        inv = row_inverse_rms<true, HAS_RES>(x, K, eps, red_buf, res_b, blockIdx.x == 0 ? res_out : nullptr);
+    const int nb = K / 32;
     for (int b = wid; b < nb; b += WARPS_PER_BLOCK) {
         int idx = (b << 5) + lane;
         float v = __ldg(&x[idx]);
-        if constexpr (HAS_RES) {
-            v += __ldg(&res_b[idx]);
-        }
-        if constexpr (HAS_NORM) {
-            v *= inv * __ldg(&norm_w[idx]);
-        }
+        if constexpr (HAS_RES) v += __ldg(&res_b[idx]);
+        if constexpr (HAS_NORM) v *= inv * __ldg(&norm_w[idx]);
         float amax = fabsf(v);
         for (int off = 16; off > 0; off >>= 1) {
             amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
@@ -722,678 +689,99 @@ __device__ __forceinline__ void prepare_q8_smem(
         float id_x = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
         int q = max(-127, min(127, __float2int_rn(v * id_x)));
 
-        int q_sum = q;
-        if (sh_neg8sum != nullptr) {
-            for (int off = 16; off > 0; off >>= 1) {
-                q_sum += __shfl_xor_sync(0xFFFFFFFFu, q_sum, off);
-            }
-        }
-        int q0 = q;
+        const int q_sum = sh_neg8sum ? __reduce_add_sync(0xffffffffu, q) : 0;
         int q1 = __shfl_down_sync(0xFFFFFFFFu, q, 1);
         int q2 = __shfl_down_sync(0xFFFFFFFFu, q, 2);
         int q3 = __shfl_down_sync(0xFFFFFFFFu, q, 3);
         if ((lane & 3) == 0) {
             sh_q8_qs[b * 9 + (lane >> 2)] =
-                (q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) | ((q3 & 0xFF) << 24);
+                (q & 255u) | ((q1 & 255u) << 8) | ((q2 & 255u) << 16) | ((q3 & 255u) << 24);
         }
         if (lane == 0) {
             sh_d[b] = d_x;
-            if (sh_neg8sum != nullptr) {
-                sh_neg8sum[b] = -8.0f * d_x * static_cast<float>(q_sum);
-            }
+            if (sh_neg8sum) sh_neg8sum[b] = -8.0f * d_x * static_cast<float>(q_sum);
         }
     }
     __syncthreads();
 }
 
-template <int WARPS_PER_BLOCK, bool HAS_NORM, bool HAS_RES = false>
-__global__ void k_gemv_q4_a_dp4a(const float* __restrict__ x,
-                                 const float* __restrict__ res_b,
-                                 const float* __restrict__ norm_w,
-                                 const BlockQ4_A* __restrict__ w,
-                                 float* __restrict__ res_out,
-                                 float* __restrict__ y,
-                                 int N, int K, float eps) {
-    extern __shared__ uint8_t dyn_smem[];
-    int nb = K >> 5;
-    float* sh_d = reinterpret_cast<float*>(dyn_smem);
-    float* sh_neg8sum = sh_d + nb;
-    int32_t* sh_q8_qs = reinterpret_cast<int32_t*>(sh_neg8sum + nb);
+template<class W, int Warps, bool Norm, bool Residual>
+__global__ void k_gemv_a_dp4a(const float* x, const float* res_b, const float* norm_w, const W* w,
+                             float* res_out, float* y, int N, int K, float eps) {
+    constexpr bool q4 = std::is_same_v<W, BlockQ4_A>;
+    extern __shared__ float smem[];
+    const int nb = K / 32;
+    float* neg8sum = q4 ? smem + nb : nullptr;
+    auto* words = reinterpret_cast<int*>(smem + (q4 ? 2 * nb : nb));
+    prepare_q8_smem<Warps, Norm, Residual>(x, res_b, norm_w, res_out, K, eps, smem, neg8sum, words);
 
-    prepare_q8_smem<WARPS_PER_BLOCK, HAS_NORM, HAS_RES>(x, res_b, norm_w, res_out, K, eps, sh_d, sh_neg8sum, sh_q8_qs);
-
-    int tid = threadIdx.x;
-    int wid = tid >> 5;
-    int lane = tid & 31;
-    int n = blockIdx.x * WARPS_PER_BLOCK + wid;
+    const int n = blockIdx.x * Warps + threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
     if (n >= N) return;
-
-    int ns = K >> 8;
-    const BlockQ4_A* wb = w + static_cast<int64_t>(n) * ns;
+    const auto* wb = w + static_cast<int64_t>(n) * (K / 256);
     float acc = 0.0f;
     for (int b = lane; b < nb; b += 32) {
-        int s = b >> 3;
-        int sb = b & 7;
-        uint4 qw = *TileQ4Trait<BlockQ4_A>::nibbles(wb[s], sb);
-        const int32_t* xb = &sh_q8_qs[b * 9];
-        int dot = 0;
-        dot = __dp4a(static_cast<int>(unpack_q4_words(qw.x, 0)), xb[0], dot);
-        dot = __dp4a(static_cast<int>(unpack_q4_words(qw.x, 4)), xb[4], dot);
-        dot = __dp4a(static_cast<int>(unpack_q4_words(qw.y, 0)), xb[1], dot);
-        dot = __dp4a(static_cast<int>(unpack_q4_words(qw.y, 4)), xb[5], dot);
-        dot = __dp4a(static_cast<int>(unpack_q4_words(qw.z, 0)), xb[2], dot);
-        dot = __dp4a(static_cast<int>(unpack_q4_words(qw.z, 4)), xb[6], dot);
-        dot = __dp4a(static_cast<int>(unpack_q4_words(qw.w, 0)), xb[3], dot);
-        dot = __dp4a(static_cast<int>(unpack_q4_words(qw.w, 4)), xb[7], dot);
-        float d_w = TileQ4Trait<BlockQ4_A>::scales(wb[s], sb).x;
-        acc += d_w * (static_cast<float>(dot) * sh_d[b] + sh_neg8sum[b]);
-    }
-    float s = warp_reduce_sum(acc);
-    if (lane == 0) y[n] = s;
-}
-
-template <int WARPS_PER_BLOCK, bool HAS_NORM, bool HAS_RES = false>
-__global__ void k_gemv_q8_a_dp4a(const float* __restrict__ x,
-                                 const float* __restrict__ res_b,
-                                 const float* __restrict__ norm_w,
-                                 const BlockQ8_A* __restrict__ w,
-                                 float* __restrict__ res_out,
-                                 float* __restrict__ y,
-                                 int N, int K, float eps) {
-    extern __shared__ uint8_t dyn_smem[];
-    int nb = K >> 5;
-    float* sh_d = reinterpret_cast<float*>(dyn_smem);
-    int32_t* sh_q8_qs = reinterpret_cast<int32_t*>(sh_d + nb);
-
-    prepare_q8_smem<WARPS_PER_BLOCK, HAS_NORM, HAS_RES>(x, res_b, norm_w, res_out, K, eps, sh_d, nullptr, sh_q8_qs);
-
-    int tid = threadIdx.x;
-    int wid = tid >> 5;
-    int lane = tid & 31;
-    int n = blockIdx.x * WARPS_PER_BLOCK + wid;
-    if (n >= N) return;
-
-    int ns = K >> 8;
-    const BlockQ8_A* wb = w + static_cast<int64_t>(n) * ns;
-    float acc = 0.0f;
-    for (int b = lane; b < nb; b += 32) {
-        int s = b >> 3;
-        int sb = b & 7;
-        const uint4* wp = reinterpret_cast<const uint4*>(&wb[s].qs[sb * 8]);
-        uint4 qw0 = wp[0];
-        uint4 qw1 = wp[1];
-        const int32_t* xb = &sh_q8_qs[b * 9];
-        int dot = 0;
-        dot = __dp4a(static_cast<int>(qw0.x), xb[0], dot);
-        dot = __dp4a(static_cast<int>(qw0.y), xb[1], dot);
-        dot = __dp4a(static_cast<int>(qw0.z), xb[2], dot);
-        dot = __dp4a(static_cast<int>(qw0.w), xb[3], dot);
-        dot = __dp4a(static_cast<int>(qw1.x), xb[4], dot);
-        dot = __dp4a(static_cast<int>(qw1.y), xb[5], dot);
-        dot = __dp4a(static_cast<int>(qw1.z), xb[6], dot);
-        dot = __dp4a(static_cast<int>(qw1.w), xb[7], dot);
-        float d_w = half_bits_to_f32(__ldg(&wb[s].d[sb]));
-        acc += d_w * sh_d[b] * static_cast<float>(dot);
-    }
-    float s = warp_reduce_sum(acc);
-    if (lane == 0) y[n] = s;
-}
-
-template <int WARPS_PER_BLOCK, bool HAS_NORM>
-__global__ void k_quant_gemv_q4_a_f32(const float* __restrict__ x,
-                                      const float* __restrict__ norm_w,
-                                      const BlockQ4_A* __restrict__ w,
-                                      float* __restrict__ y,
-                                      int M, int N, int K, float eps) {
-    __shared__ float red_buf[32];
-    __shared__ float inv_rms_sh[8];
-    int tid = threadIdx.x;
-    int wid = tid >> 5;
-    int lane = tid & 31;
-
-    if constexpr (HAS_NORM) {
-        for (int m = 0; m < M; ++m) {
-            const float* xm = x + static_cast<int64_t>(m) * K;
-            float sum_sq = 0.0f;
-            int k4 = K >> 2;
-            const float4* xm4 = reinterpret_cast<const float4*>(xm);
-            for (int i = tid; i < k4; i += blockDim.x) {
-                float4 v = __ldg(xm4 + i);
-                sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-            }
-            float total_sq = block_reduce_sum(sum_sq, red_buf);
-            if (tid == 0) inv_rms_sh[m] = rsqrtf(total_sq / static_cast<float>(K) + eps);
-        }
-        __syncthreads();
-    }
-
-    int n = blockIdx.x * WARPS_PER_BLOCK + wid;
-    if (n >= N) return;
-
-    int nb = K >> 5;
-    const BlockQ4_A* wb = w + static_cast<int64_t>(n) * (K >> 8);
-    float acc[8] = {0.f};
-
-    int sub = lane & 7;
-    int bi = lane >> 3;
-    for (int b = bi; b < nb; b += 4) {
-        int s = b >> 3;
-        int sb = b & 7;
-        float d = TileQ4Trait<BlockQ4_A>::scales(wb[s], sb).x;
-        uint16_t raw2 = __ldg(reinterpret_cast<const uint16_t*>(TileQ4Trait<BlockQ4_A>::nibbles(wb[s], sb)) + sub);
-        uint8_t b0 = raw2 & 0xFFu;
-        uint8_t b1 = raw2 >> 8;
-        float q0 = static_cast<float>(static_cast<int>(b0 & 0x0Fu) - 8) * d;
-        float q1 = static_cast<float>(static_cast<int>(b1 & 0x0Fu) - 8) * d;
-        float q2 = static_cast<float>(static_cast<int>(b0 >> 4) - 8) * d;
-        float q3 = static_cast<float>(static_cast<int>(b1 >> 4) - 8) * d;
-        int k_lo = (b << 5) + (sub << 1);
-        int k_hi = k_lo + 16;
-        if constexpr (HAS_NORM) {
-            float2 nwl = __ldg(reinterpret_cast<const float2*>(norm_w + k_lo));
-            float2 nwh = __ldg(reinterpret_cast<const float2*>(norm_w + k_hi));
-            q0 *= nwl.x; q1 *= nwl.y;
-            q2 *= nwh.x; q3 *= nwh.y;
-        }
-        for (int m = 0; m < M; ++m) {
-            const float* xm = x + static_cast<int64_t>(m) * K;
-            float2 xl = __ldg(reinterpret_cast<const float2*>(xm + k_lo));
-            float2 xh = __ldg(reinterpret_cast<const float2*>(xm + k_hi));
-            acc[m] += q0 * xl.x + q1 * xl.y + q2 * xh.x + q3 * xh.y;
-        }
-    }
-    for (int m = 0; m < M; ++m) {
-        float s = warp_reduce_sum(acc[m]);
-        if constexpr (HAS_NORM) s *= inv_rms_sh[m];
-        if (lane == 0) y[static_cast<int64_t>(m) * N + n] = s;
-    }
-}
-
-template <int WARPS_PER_BLOCK, bool HAS_NORM>
-__global__ void k_quant_gemv_q8_a_f32(const float* __restrict__ x,
-                                      const float* __restrict__ norm_w,
-                                      const BlockQ8_A* __restrict__ w,
-                                      float* __restrict__ y,
-                                      int M, int N, int K, float eps) {
-    __shared__ float red_buf[32];
-    __shared__ float inv_rms_sh[8];
-    int tid = threadIdx.x;
-    int wid = tid >> 5;
-    int lane = tid & 31;
-
-    if constexpr (HAS_NORM) {
-        for (int m = 0; m < M; ++m) {
-            const float* xm = x + static_cast<int64_t>(m) * K;
-            float sum_sq = 0.0f;
-            int k4 = K >> 2;
-            const float4* xm4 = reinterpret_cast<const float4*>(xm);
-            for (int i = tid; i < k4; i += blockDim.x) {
-                float4 v = __ldg(xm4 + i);
-                sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-            }
-            float total_sq = block_reduce_sum(sum_sq, red_buf);
-            if (tid == 0) inv_rms_sh[m] = rsqrtf(total_sq / static_cast<float>(K) + eps);
-        }
-        __syncthreads();
-    }
-
-    int n = blockIdx.x * WARPS_PER_BLOCK + wid;
-    if (n >= N) return;
-
-    int nb = K >> 5;
-    const BlockQ8_A* wb = w + static_cast<int64_t>(n) * (K >> 8);
-    float acc[8] = {0.f};
-
-    int sub = lane & 7;
-    int bi = lane >> 3;
-    for (int b = bi; b < nb; b += 4) {
-        int s = b >> 3;
-        int sb = b & 7;
-        float d = half_bits_to_f32(__ldg(&wb[s].d[sb]));
-        int32_t raw4 = __ldg(&wb[s].qs[sb * 8 + sub]);
-        float q0 = static_cast<float>(static_cast<int8_t>(raw4 & 0xFF)) * d;
-        float q1 = static_cast<float>(static_cast<int8_t>((raw4 >> 8) & 0xFF)) * d;
-        float q2 = static_cast<float>(static_cast<int8_t>((raw4 >> 16) & 0xFF)) * d;
-        float q3 = static_cast<float>(static_cast<int8_t>((raw4 >> 24) & 0xFF)) * d;
-        int k_off = (b << 5) + (sub << 2);
-        if constexpr (HAS_NORM) {
-            float4 nw4 = __ldg(reinterpret_cast<const float4*>(norm_w + k_off));
-            q0 *= nw4.x; q1 *= nw4.y; q2 *= nw4.z; q3 *= nw4.w;
-        }
-        for (int m = 0; m < M; ++m) {
-            float4 x4 = __ldg(reinterpret_cast<const float4*>(x + static_cast<int64_t>(m) * K + k_off));
-            acc[m] += q0 * x4.x + q1 * x4.y + q2 * x4.z + q3 * x4.w;
-        }
-    }
-    for (int m = 0; m < M; ++m) {
-        float s = warp_reduce_sum(acc[m]);
-        if constexpr (HAS_NORM) s *= inv_rms_sh[m];
-        if (lane == 0) y[static_cast<int64_t>(m) * N + n] = s;
-    }
-}
-
-template <int WARPS_PER_BLOCK, bool HAS_NORM, bool HAS_RES = false>
-__global__ void k_quant_gemv_q6_k_m1(const float* __restrict__ x,
-                                     const float* __restrict__ res_b,
-                                     const float* __restrict__ norm_w,
-                                     const BlockQ6_K* __restrict__ w,
-                                     float* __restrict__ res_out,
-                                     float* __restrict__ y,
-                                     int N, int K, float eps) {
-    extern __shared__ float sh_x[];
-    __shared__ float red_buf[32];
-    __shared__ float inv_rms_sh;
-    int tid = threadIdx.x;
-    int wid = tid >> 5;
-    int lane = tid & 31;
-
-    int k4 = K >> 2;
-    const float4* xm4 = reinterpret_cast<const float4*>(x);
-    const float4* bm4 = HAS_RES ? reinterpret_cast<const float4*>(res_b) : nullptr;
-    float4* rm4 = (HAS_RES && blockIdx.x == 0 && res_out != nullptr) ? reinterpret_cast<float4*>(res_out) : nullptr;
-    if constexpr (HAS_NORM) {
-        float sum_sq = 0.0f;
-        for (int i = tid; i < k4; i += blockDim.x) {
-            float4 v = __ldg(xm4 + i);
-            if constexpr (HAS_RES) {
-                float4 bv = __ldg(bm4 + i);
-                v.x += bv.x; v.y += bv.y; v.z += bv.z; v.w += bv.w;
-                if (rm4) rm4[i] = v;
-            }
-            sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-        }
-        float total_sq = block_reduce_sum(sum_sq, red_buf);
-        if (tid == 0) inv_rms_sh = rsqrtf(total_sq / static_cast<float>(K) + eps);
-        __syncthreads();
-        float inv = inv_rms_sh;
-        const float4* nw4 = reinterpret_cast<const float4*>(norm_w);
-        for (int i = tid; i < k4; i += blockDim.x) {
-            float4 xv = __ldg(xm4 + i);
-            if constexpr (HAS_RES) {
-                float4 bv = __ldg(bm4 + i);
-                xv.x += bv.x; xv.y += bv.y; xv.z += bv.z; xv.w += bv.w;
-            }
-            float4 nwv = __ldg(nw4 + i);
-            int k0 = i << 2;
-            sh_x[k0 + 0] = xv.x * inv * nwv.x;
-            sh_x[k0 + 1] = xv.y * inv * nwv.y;
-            sh_x[k0 + 2] = xv.z * inv * nwv.z;
-            sh_x[k0 + 3] = xv.w * inv * nwv.w;
-        }
-    } else {
-        for (int i = tid; i < k4; i += blockDim.x) {
-            float4 xv = __ldg(xm4 + i);
-            int k0 = i << 2;
-            sh_x[k0 + 0] = xv.x;
-            sh_x[k0 + 1] = xv.y;
-            sh_x[k0 + 2] = xv.z;
-            sh_x[k0 + 3] = xv.w;
-        }
-    }
-    __syncthreads();
-
-    int n = blockIdx.x * WARPS_PER_BLOCK + wid;
-    if (n >= N) return;
-
-    int nb = K >> 8;
-    const BlockQ6_K* wb = w + static_cast<int64_t>(n) * nb;
-    float acc = 0.0f;
-    int is = lane >> 4;
-    for (int b = 0; b < nb; ++b) {
-        const BlockQ6_K* bp = wb + b;
-        float d = half_bits_to_f32(__ldg(&bp->d));
-        for (int half_idx = 0; half_idx < 2; ++half_idx) {
-            const uint8_t* ql = bp->ql + half_idx * 64;
-            const uint8_t* qh = bp->qh + half_idx * 32;
-            const int8_t* sc = bp->scales + half_idx * 8;
-            uint8_t ql0 = __ldg(&ql[lane]);
-            uint8_t ql1 = __ldg(&ql[lane + 32]);
-            uint8_t qhv = __ldg(&qh[lane]);
-            float s0 = d * static_cast<float>(__ldg(&sc[is + 0]));
-            float s2 = d * static_cast<float>(__ldg(&sc[is + 2]));
-            float s4 = d * static_cast<float>(__ldg(&sc[is + 4]));
-            float s6 = d * static_cast<float>(__ldg(&sc[is + 6]));
-            int kbase = (b << 8) + half_idx * 128 + lane;
-            acc += s0 * static_cast<float>(static_cast<int>((ql0 & 0xFu) | (((qhv >> 0) & 3u) << 4)) - 32) * sh_x[kbase + 0]
-                 + s2 * static_cast<float>(static_cast<int>((ql1 & 0xFu) | (((qhv >> 2) & 3u) << 4)) - 32) * sh_x[kbase + 32]
-                 + s4 * static_cast<float>(static_cast<int>((ql0 >> 4) | (((qhv >> 4) & 3u) << 4)) - 32) * sh_x[kbase + 64]
-                 + s6 * static_cast<float>(static_cast<int>((ql1 >> 4) | (((qhv >> 6) & 3u) << 4)) - 32) * sh_x[kbase + 96];
-        }
-    }
-    float s = warp_reduce_sum(acc);
-    if (lane == 0) y[n] = s;
-}
-
-}  // namespace
-
-void linear_f32(const float* x, const float* w, float* y,
-                int M, int N, int K, cudaStream_t stream) {
-    if (M <= 8) {
-        constexpr int WARPS = 8;
-        int blocks = (N + WARPS - 1) / WARPS;
-        if (aligned_rows(x, w, nullptr, K))
-            k_linear_gemv_f32<true><<<blocks, WARPS * 32, 0, stream>>>(x, w, y, M, N, K);
+        const auto& block = wb[b / 8];
+        const int sub = b % 8;
+        const int* a = words + b * 9;
+        const uint4 lo = make_uint4(a[0], a[1], a[2], a[3]);
+        const uint4 hi = make_uint4(a[4], a[5], a[6], a[7]);
+        const auto basis = load_dot_weight(block, sub);
+        const int dot = dot_q8_words(basis.lo, lo) + dot_q8_words(basis.hi, hi);
+        if constexpr (q4)
+            acc += basis.d * (static_cast<float>(dot) * smem[b] + neg8sum[b]);
         else
-            k_linear_gemv_f32<false><<<blocks, WARPS * 32, 0, stream>>>(x, w, y, M, N, K);
-    } else {
-        matmul::launch_gemm_tiled_f32(x, w, y, M, N, K, stream);
+            acc += basis.d * smem[b] * static_cast<float>(dot);
     }
+    const float sum = warp_reduce_sum(acc);
+    if (lane == 0) y[n] = sum;
 }
 
-void linear_q8_0_unfused(const float* x, const void* w_q8, float* y,
-                         int M, int N, int K, void* scratch_f32_w, cudaStream_t stream) {
-    int nb = K >> 5;
-    dim3 block(128, 1);
-    dim3 grid((nb + 127) / 128, N);
-    float* w_f32 = static_cast<float*>(scratch_f32_w);
-    k_dequant_q8_0_to_f32<<<grid, block, 0, stream>>>(static_cast<const BlockQ8_0*>(w_q8), w_f32, N, K);
-    linear_f32(x, w_f32, y, M, N, K, stream);
+template<class W, bool Norm, bool Residual>
+void launch_a_dp4a(const float* x, const float* res_b, const float* norm, const void* weight,
+                    float* res_out, float* y, int N, int K, float eps, cudaStream_t stream) {
+    const size_t smem = static_cast<size_t>(K / 32) * (std::is_same_v<W, BlockQ4_A> ? 44 : 40);
+    // The reduction buffer in prepare_q8_smem also counts against default shared memory.
+    if (smem > 48 * 1024 - (Norm ? 32 * sizeof(float) : 0))
+        throw std::invalid_argument("Fused GEMV exceeds the default CUDA shared-memory limit");
+    const auto* w = static_cast<const W*>(weight);
+    if (N <= 512)
+        k_gemv_a_dp4a<W, 4, Norm, Residual><<<(N + 3) / 4, 128, smem, stream>>>(x, res_b, norm, w, res_out, y, N, K, eps);
+    else
+        k_gemv_a_dp4a<W, 8, Norm, Residual><<<(static_cast<int64_t>(N) + 7) / 8, 256, smem, stream>>>(x, res_b, norm, w, res_out, y, N, K, eps);
 }
 
-void linear_q4_0_unfused(const float* x, const void* w_q4, float* y,
-                         int M, int N, int K, void* scratch_f32_w, cudaStream_t stream) {
-    int nb = K >> 5;
-    dim3 block(128, 1);
-    dim3 grid((nb + 127) / 128, N);
-    float* w_f32 = static_cast<float*>(scratch_f32_w);
-    k_dequant_q4_0_to_f32<<<grid, block, 0, stream>>>(static_cast<const BlockQ4_0*>(w_q4), w_f32, N, K);
-    linear_f32(x, w_f32, y, M, N, K, stream);
-}
-
-void gemv_q4_a_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
-                    GemvGeometry geometry) {
-    if (K <= 1024 || N <= 1024) launch_gemv_q8_1<BlockQ4_A, 1, 8>(x, w, y, N, K, stream);
-    else launch_gemv_q8_1<BlockQ4_A, 8>(x, w, y, N, K, stream, geometry);
-}
-
-void gemv_q8_a_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
-                    GemvGeometry geometry) {
-    launch_gemv_q8_1<BlockQ8_A>(x, w, y, N, K, stream, geometry);
-}
-
-void gemv_q6_k_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
-                    GemvGeometry geometry) {
-    // The narrow Qwen3 vocabulary projection benefits from more warps per CTA.
-    if (N >= 100000 && K <= 1024) launch_gemv_q8_1<BlockQ6_K, 1, 8>(x, w, y, N, K, stream);
-    else launch_gemv_q8_1<BlockQ6_K>(x, w, y, N, K, stream, geometry);
-}
-
-void gemv_q4_k_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
-                    GemvGeometry geometry) {
-    launch_gemv_q8_1<BlockQ4_K>(x, w, y, N, K, stream, geometry);
-}
-
-void gemv_q4_ka_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
-                     GemvGeometry geometry) {
-    // Fewer rows per warp expose more parallel loads on wide projections.
-    if (N >= 4096 && N < 100000 && K >= 4096) geometry.rows_per_warp = 1;
-    launch_gemv_q8_1<BlockQ4_KA>(x, w, y, N, K, stream, geometry);
-}
-
-void gemv_q6_a_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
-                     GemvGeometry geometry) {
-    // An extra output row per warp costs HBM throughput on large packed Q6 matrices.
-    if ((N >= 4096 && K >= 4096) || N >= 100000) geometry.rows_per_warp = 1;
-    launch_gemv_q8_1<BlockQ6_A>(x, w, y, N, K, stream, geometry);
-}
-
-void gemv_q5_k_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
-                    GemvGeometry geometry) {
-    launch_gemv_q8_1<BlockQ5_K, 8>(x, w, y, N, K, stream, geometry);
-}
-
-bool project_q4_a_and_q8_a(const void* x, const void* q4, const void* q8, float* y4, float* y8,
-                          int M, int N4, int N8, int K, cudaStream_t stream, GemvGeometry geometry) {
-    const auto* xq = static_cast<const BlockQ8_1*>(x);
-    const auto* w4 = static_cast<const BlockQ4_A*>(q4);
-    const auto* w8 = static_cast<const BlockQ8_A*>(q8);
-    if (M == 1 && K > 1024) {
-        auto launch = [&]<int Rows, int Warps>() {
-            constexpr int tile = Rows * Warps;
-            const int q4_blocks = (N4 + tile - 1) / tile;
-            const int blocks = q4_blocks + (N8 + tile - 1) / tile;
-            k_gemv_q4_a_and_q8_a<Rows, Warps><<<blocks, Warps * 32, 0, stream>>>(
-                xq, w4, w8, y4, y8, N4, N8, K, q4_blocks);
-        };
-        if (geometry.warps == 4) {
-            if (geometry.rows_per_warp == 1) launch.template operator()<1, 4>();
-            else launch.template operator()<2, 4>();
-        } else {
-            if (geometry.rows_per_warp == 1) launch.template operator()<1, 8>();
-            else launch.template operator()<2, 8>();
+template<class W, bool Norm, int Kind = -1>
+void linear_decode(const float* x, const float* norm, const void* w, float* y,
+                   int M, int N, int K, float eps, cudaStream_t stream) {
+    if constexpr (Kind >= 0) {
+        if ((Kind == 7 && M > 8) || (M >= 16 && K % (Kind >= 5 ? 256 : 32) == 0)) {
+            matmul::launch_wmma<Kind, Norm>(x, norm, w, y, M, N, K, eps, stream);
+            return;
         }
-        return true;
     }
-    if (M < 64 || N4 < 4096 || N8 > 64) return false;
-    matmul::launch_mmq_q4_a_and_q8_a(xq, w4, w8, y4, y8, M, N4, N8, K, stream);
-    return true;
-}
-
-void fused_rmsnorm_linear_f32(const float* x, const float* norm_w, const float* weight,
-                              float* y, int M, int N, int K, float eps, cudaStream_t stream) {
-    constexpr int WARPS = 8;
-    int blocks = (N + WARPS - 1) / WARPS;
-    for (int m0 = 0; m0 < M; m0 += 8) {
-        int mc = std::min(8, M - m0);
-        const auto launch = [&]<bool Aligned>() {
-            k_fused_rmsnorm_linear_f32<WARPS, Aligned><<<blocks, WARPS * 32, 0, stream>>>(
-                x + static_cast<int64_t>(m0) * K, norm_w, weight,
-                y + static_cast<int64_t>(m0) * N, mc, N, K, eps);
-        };
-        if (aligned_rows(x, norm_w, weight, K)) launch.template operator()<true>();
-        else launch.template operator()<false>();
-    }
-}
-
-void fused_rmsnorm_linear_q8_0(const float* x, const float* norm_w, const void* weight_q8,
-                               float* y, int M, int N, int K, float eps, cudaStream_t stream) {
-    if (M >= 16 && (K & 31) == 0) {
-        matmul::launch_wmma<2, true>(x, norm_w, weight_q8, y, M, N, K, eps, stream);
-        return;
-    }
-    constexpr int WARPS = 8;
-    int blocks = (N + WARPS - 1) / WARPS;
-    for (int m0 = 0; m0 < M; m0 += 8) {
-        int mc = std::min(8, M - m0);
-        k_quant_gemv_q8_0<WARPS, true><<<blocks, WARPS * 32, 0, stream>>>(
-            x + static_cast<int64_t>(m0) * K, norm_w, static_cast<const BlockQ8_0*>(weight_q8),
-            y + static_cast<int64_t>(m0) * N, mc, N, K, eps);
-    }
-}
-
-void fused_rmsnorm_linear_q4_0(const float* x, const float* norm_w, const void* weight_q4,
-                               float* y, int M, int N, int K, float eps, cudaStream_t stream) {
-    if (M >= 16 && (K & 31) == 0) {
-        matmul::launch_wmma<3, true>(x, norm_w, weight_q4, y, M, N, K, eps, stream);
-        return;
-    }
-    constexpr int WARPS = 8;
-    int blocks = (N + WARPS - 1) / WARPS;
-    for (int m0 = 0; m0 < M; m0 += 8) {
-        int mc = std::min(8, M - m0);
-        k_quant_gemv_q4_0<WARPS, true><<<blocks, WARPS * 32, 0, stream>>>(
-            x + static_cast<int64_t>(m0) * K, norm_w, static_cast<const BlockQ4_0*>(weight_q4),
-            y + static_cast<int64_t>(m0) * N, mc, N, K, eps);
-    }
-}
-
-void fused_rmsnorm_linear_q4_1(const float* x, const float* norm_w, const void* weight_q4_1,
-                               float* y, int M, int N, int K, float eps, cudaStream_t stream) {
-    if (M >= 16 && (K & 31) == 0) {
-        matmul::launch_wmma<4, true>(x, norm_w, weight_q4_1, y, M, N, K, eps, stream);
-        return;
-    }
-    constexpr int WARPS = 8;
-    int blocks = (N + WARPS - 1) / WARPS;
-    for (int m0 = 0; m0 < M; m0 += 8) {
-        int mc = std::min(8, M - m0);
-        k_quant_gemv_q4_1<WARPS, true><<<blocks, WARPS * 32, 0, stream>>>(
-            x + static_cast<int64_t>(m0) * K, norm_w, static_cast<const BlockQ4_1*>(weight_q4_1),
-            y + static_cast<int64_t>(m0) * N, mc, N, K, eps);
-    }
-}
-
-void fused_rmsnorm_linear_q4_k(const float* x, const float* norm_w, const void* weight_q4_k,
-                               float* y, int M, int N, int K, float eps, cudaStream_t stream) {
-    if (M >= 16 && (K & 255) == 0) {
-        matmul::launch_wmma<5, true>(x, norm_w, weight_q4_k, y, M, N, K, eps, stream);
-        return;
-    }
-    constexpr int WARPS = 8;
-    int blocks = (N + WARPS - 1) / WARPS;
-    for (int m0 = 0; m0 < M; m0 += 8) {
-        int mc = std::min(8, M - m0);
-        k_quant_gemv_q4_q5_k<WARPS, true><<<blocks, WARPS * 32, 0, stream>>>(
-            x + static_cast<int64_t>(m0) * K, norm_w, static_cast<const BlockQ4_K*>(weight_q4_k),
-            y + static_cast<int64_t>(m0) * N, mc, N, K, eps);
-    }
-}
-
-void fused_rmsnorm_linear_q6_k(const float* x, const float* norm_w, const void* weight_q6_k,
-                               float* y, int M, int N, int K, float eps, cudaStream_t stream) {
-    if (M >= 16 && (K & 255) == 0) {
-        matmul::launch_wmma<6, true>(x, norm_w, weight_q6_k, y, M, N, K, eps, stream);
-        return;
-    }
-    if (M == 1 && K <= 8192 && (K & 255) == 0) {
-        size_t smem = static_cast<size_t>(K) * sizeof(float);
-        if (N >= 16384) {
-            constexpr int WARPS = 16;
-            int blocks = (N + WARPS - 1) / WARPS;
-            k_quant_gemv_q6_k_m1<WARPS, true, false><<<blocks, WARPS * 32, smem, stream>>>(
-                x, nullptr, norm_w, static_cast<const BlockQ6_K*>(weight_q6_k), nullptr, y, N, K, eps);
-        } else {
-            constexpr int WARPS = 8;
-            int blocks = (N + WARPS - 1) / WARPS;
-            k_quant_gemv_q6_k_m1<WARPS, true, false><<<blocks, WARPS * 32, smem, stream>>>(
-                x, nullptr, norm_w, static_cast<const BlockQ6_K*>(weight_q6_k), nullptr, y, N, K, eps);
+    if (M == 1 && K <= 8192 && K % 256 == 0) {
+        if constexpr (std::is_same_v<W, BlockQ4_A> || std::is_same_v<W, BlockQ8_A>) {
+            if (aligned_rows(x, norm, w, K)) {
+                launch_a_dp4a<W, Norm, false>(x, nullptr, norm, w, nullptr, y, N, K, eps, stream);
+                return;
+            }
+        } else if constexpr (std::is_same_v<W, BlockQ6_K>) {
+            if (aligned_rows(x, norm, nullptr, K)) {
+                launch_float_gemv<W, Norm, true>(x, norm, w, y, M, N, K, eps, stream);
+                return;
+            }
         }
-        return;
     }
-    constexpr int WARPS = 8;
-    int blocks = (N + WARPS - 1) / WARPS;
-    for (int m0 = 0; m0 < M; m0 += 8) {
-        int mc = std::min(8, M - m0);
-        k_quant_gemv_q6_k<WARPS, true><<<blocks, WARPS * 32, 0, stream>>>(
-            x + static_cast<int64_t>(m0) * K, norm_w, static_cast<const BlockQ6_K*>(weight_q6_k),
-            y + static_cast<int64_t>(m0) * N, mc, N, K, eps);
-    }
+    launch_float_gemv<W, Norm>(x, norm, w, y, M, N, K, eps, stream);
 }
 
-template <bool HAS_NORM, bool HAS_RES>
-static void launch_dp4a_q4_a(const float* x, const float* res_b, const float* norm_w,
-                             const BlockQ4_A* w, float* res_out, float* y,
-                             int N, int K, float eps, cudaStream_t stream) {
-    size_t smem = static_cast<size_t>(K >> 5) * (2 * sizeof(float) + 9 * sizeof(int32_t));
-    if (N <= 512) {
-        constexpr int WARPS = 4;
-        k_gemv_q4_a_dp4a<WARPS, HAS_NORM, HAS_RES><<<(N + WARPS - 1) / WARPS, WARPS * 32, smem, stream>>>(
-            x, res_b, norm_w, w, res_out, y, N, K, eps);
-    } else {
-        constexpr int WARPS = 8;
-        k_gemv_q4_a_dp4a<WARPS, HAS_NORM, HAS_RES><<<(N + WARPS - 1) / WARPS, WARPS * 32, smem, stream>>>(
-            x, res_b, norm_w, w, res_out, y, N, K, eps);
-    }
-}
-
-template <bool HAS_NORM, bool HAS_RES>
-static void launch_dp4a_q8_a(const float* x, const float* res_b, const float* norm_w,
-                             const BlockQ8_A* w, float* res_out, float* y,
-                             int N, int K, float eps, cudaStream_t stream) {
-    size_t smem = static_cast<size_t>(K >> 5) * (sizeof(float) + 9 * sizeof(int32_t));
-    if (N <= 512) {
-        constexpr int WARPS = 4;
-        k_gemv_q8_a_dp4a<WARPS, HAS_NORM, HAS_RES><<<(N + WARPS - 1) / WARPS, WARPS * 32, smem, stream>>>(
-            x, res_b, norm_w, w, res_out, y, N, K, eps);
-    } else {
-        constexpr int WARPS = 8;
-        k_gemv_q8_a_dp4a<WARPS, HAS_NORM, HAS_RES><<<(N + WARPS - 1) / WARPS, WARPS * 32, smem, stream>>>(
-            x, res_b, norm_w, w, res_out, y, N, K, eps);
-    }
-}
-
-void fused_rmsnorm_linear_q4_a(const float* x, const float* norm_w, const void* weight_q4_a,
-                               float* y, int M, int N, int K, float eps, cudaStream_t stream) {
-    if (M == 1 && K <= 8192 && (K & 255) == 0) {
-        launch_dp4a_q4_a<true, false>(x, nullptr, norm_w, static_cast<const BlockQ4_A*>(weight_q4_a), nullptr, y, N, K, eps, stream);
-        return;
-    }
-    constexpr int WARPS = 8;
-    int blocks = (N + WARPS - 1) / WARPS;
-    for (int m0 = 0; m0 < M; m0 += 8) {
-        int mc = std::min(8, M - m0);
-        k_quant_gemv_q4_a_f32<WARPS, true><<<blocks, WARPS * 32, 0, stream>>>(
-            x + static_cast<int64_t>(m0) * K, norm_w, static_cast<const BlockQ4_A*>(weight_q4_a),
-            y + static_cast<int64_t>(m0) * N, mc, N, K, eps);
-    }
-}
-
-void fused_rmsnorm_linear_q8_a(const float* x, const float* norm_w, const void* weight_q8_a,
-                               float* y, int M, int N, int K, float eps, cudaStream_t stream) {
-    if (M == 1 && K <= 8192 && (K & 255) == 0) {
-        launch_dp4a_q8_a<true, false>(x, nullptr, norm_w, static_cast<const BlockQ8_A*>(weight_q8_a), nullptr, y, N, K, eps, stream);
-        return;
-    }
-    constexpr int WARPS = 8;
-    int blocks = (N + WARPS - 1) / WARPS;
-    for (int m0 = 0; m0 < M; m0 += 8) {
-        int mc = std::min(8, M - m0);
-        k_quant_gemv_q8_a_f32<WARPS, true><<<blocks, WARPS * 32, 0, stream>>>(
-            x + static_cast<int64_t>(m0) * K, norm_w, static_cast<const BlockQ8_A*>(weight_q8_a),
-            y + static_cast<int64_t>(m0) * N, mc, N, K, eps);
-    }
-}
-
-void fused_add_rmsnorm_linear_q4_a(const float* a, const float* b, const float* norm_w,
-                                   const void* weight_q4_a, float* res_out, float* y,
-                                   int N, int K, float eps, cudaStream_t stream) {
-    launch_dp4a_q4_a<true, true>(a, b, norm_w, static_cast<const BlockQ4_A*>(weight_q4_a), res_out, y, N, K, eps, stream);
-}
-
-void fused_add_rmsnorm_linear_q8_a(const float* a, const float* b, const float* norm_w,
-                                   const void* weight_q8_a, float* res_out, float* y,
-                                   int N, int K, float eps, cudaStream_t stream) {
-    launch_dp4a_q8_a<true, true>(a, b, norm_w, static_cast<const BlockQ8_A*>(weight_q8_a), res_out, y, N, K, eps, stream);
-}
-
-void fused_gemv_q8_0(const float* x, const void* w_q8, float* y,
-                     int M, int N, int K, cudaStream_t stream) {
-    if (M >= 16 && (K & 31) == 0) {
-        matmul::launch_wmma<2, false>(x, nullptr, w_q8, y, M, N, K, 0.0f, stream);
-        return;
-    }
-    constexpr int WARPS = 8;
-    int blocks = (N + WARPS - 1) / WARPS;
-    auto launch = [&]<bool Aligned>() {
-        for (int m0 = 0; m0 < M; m0 += 8) {
-            int mc = std::min(8, M - m0);
-            k_quant_gemv_q8_0<WARPS, false, Aligned><<<blocks, WARPS * 32, 0, stream>>>(
-                x + static_cast<int64_t>(m0) * K, nullptr, static_cast<const BlockQ8_0*>(w_q8),
-                y + static_cast<int64_t>(m0) * N, mc, N, K, 0.0f);
-        }
-    };
-    if (aligned_rows(x, nullptr, nullptr, K)) launch.template operator()<true>();
-    else launch.template operator()<false>();
-}
-
-void fused_gemv_q4_0(const float* x, const void* w_q4, float* y,
-                     int M, int N, int K, cudaStream_t stream) {
-    if (M >= 16 && (K & 31) == 0) {
-        matmul::launch_wmma<3, false>(x, nullptr, w_q4, y, M, N, K, 0.0f, stream);
-        return;
-    }
-    constexpr int WARPS = 8;
-    int blocks = (N + WARPS - 1) / WARPS;
-    auto launch = [&]<bool Aligned>() {
-        for (int m0 = 0; m0 < M; m0 += 8) {
-            int mc = std::min(8, M - m0);
-            k_quant_gemv_q4_0<WARPS, false, Aligned><<<blocks, WARPS * 32, 0, stream>>>(
-                x + static_cast<int64_t>(m0) * K, nullptr, static_cast<const BlockQ4_0*>(w_q4),
-                y + static_cast<int64_t>(m0) * N, mc, N, K, 0.0f);
-        }
-    };
-    if (K % 2 == 0 && reinterpret_cast<uintptr_t>(x) % alignof(float2) == 0) launch.template operator()<true>();
-    else launch.template operator()<false>();
+template<class W>
+void linear_unfused(const float* x, const void* w, float* y, int M, int N, int K,
+                    void* scratch, cudaStream_t stream) {
+    auto* weights = static_cast<float*>(scratch);
+    k_dequant_f32<<<dim3((K / 32 + 127) / 128, N), 128, 0, stream>>>(static_cast<const W*>(w), weights, K);
+    linear_f32(x, weights, y, M, N, K, stream);
 }
 
 template <int WK>
@@ -1410,187 +798,249 @@ __global__ void k_repacked_k_linear(const float* x, const void* w, float* y, int
     if (lane == 0) y[static_cast<int64_t>(m) * N + n] = sum;
 }
 
+template<int Kind>
+void launch_repacked_k(const float* x, const void* w, float* y, int M, int N, int K,
+                        cudaStream_t stream, bool allow_wmma) {
+    if (M >= 16 && allow_wmma) {
+        matmul::launch_wmma<Kind, false>(x, nullptr, w, y, M, N, K, 0.f, stream);
+        return;
+    }
+    for (int row = 0; row < M;) {
+        const int count = std::min(M - row, 65535);
+        k_repacked_k_linear<Kind><<<dim3((N + 3) / 4, count), 128, 0, stream>>>(
+            x + static_cast<int64_t>(row) * K, w, y + static_cast<int64_t>(row) * N, N, K);
+        row += count;
+    }
+}
+
+}  // namespace
+
+void linear_f32(const float* x, const float* w, float* y,
+                int M, int N, int K, cudaStream_t stream) {
+    if (M <= 8) launch_float_gemv<float, false>(x, nullptr, w, y, M, N, K, 0.0f, stream);
+    else matmul::launch_gemm_tiled_f32(x, w, y, M, N, K, stream);
+}
+
+void linear_q8_0_unfused(const float* x, const void* w, float* y,
+                         int M, int N, int K, void* scratch, cudaStream_t stream) {
+    linear_unfused<BlockQ8_0>(x, w, y, M, N, K, scratch, stream);
+}
+
+void linear_q4_0_unfused(const float* x, const void* w, float* y,
+                         int M, int N, int K, void* scratch, cudaStream_t stream) {
+    linear_unfused<BlockQ4_0>(x, w, y, M, N, K, scratch, stream);
+}
+
+bool gemv_batched_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,
+                       cudaStream_t stream, GemvGeometry geometry, bool cache_activations) {
+    if (!x || !w || !y || M <= 0 || M > 8 || N <= 0 || K <= 0 || K % 32 != 0 ||
+        ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15) != 0) return false;
+    if (K % 256 != 0 && dtype != DType::Q4_0 && dtype != DType::Q8_0) return false;
+    auto launch = [&]<class W>() {
+        launch_batched_q8_1<W>(x, w, y, M, N, K, stream, geometry, cache_activations);
+        return true;
+    };
+    switch (dtype) {
+        case DType::Q4_0: return launch.template operator()<BlockQ4_0>();
+        case DType::Q8_0: return launch.template operator()<BlockQ8_0>();
+        case DType::Q4_K: return launch.template operator()<BlockQ4_K>();
+        case DType::Q5_K: return launch.template operator()<BlockQ5_K>();
+        case DType::Q6_K: return launch.template operator()<BlockQ6_K>();
+        case DType::Q4_A: return launch.template operator()<BlockQ4_A>();
+        case DType::Q8_A: return launch.template operator()<BlockQ8_A>();
+        case DType::Q4_KA: return launch.template operator()<BlockQ4_KA>();
+        case DType::Q6_A: return launch.template operator()<BlockQ6_A>();
+        default: return false;
+    }
+}
+
+void gemv_q4_a_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
+                    GemvGeometry geometry) {
+    if (K <= 1024 || N <= 1024) launch_gemv_q8_1<BlockQ4_A, 1, 8>(x, w, y, N, K, stream);
+    else launch_gemv_q8_1<BlockQ4_A, 8>(x, w, y, N, K, stream, geometry);
+}
+
+void gemv_q8_a_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
+                    GemvGeometry geometry) {
+    launch_gemv_q8_1<BlockQ8_A>(x, w, y, N, K, stream, geometry);
+}
+
+void gemv_q6_k_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
+                    GemvGeometry geometry) {
+    if (N >= 100000) {
+        // The device-wide 8x2 profile loses on cold Q6_K vocabulary matrices.
+        if (geometry.warps == 8 && geometry.rows_per_warp == 2) geometry = {};
+        if (geometry.warps == 0) geometry.warps = K <= 1024 ? 8 : 4;
+        if (geometry.rows_per_warp == 0) geometry.rows_per_warp = 1;
+    }
+    launch_gemv_q8_1<BlockQ6_K>(x, w, y, N, K, stream, geometry);
+}
+
+void gemv_q4_k_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
+                    GemvGeometry geometry) {
+    launch_gemv_q8_1<BlockQ4_K>(x, w, y, N, K, stream, geometry);
+}
+
+void gemv_q4_ka_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
+                     GemvGeometry geometry) {
+    if (N >= 4096 && K >= 4096 && geometry.warps == 8 && geometry.rows_per_warp != 1)
+        geometry.warps = 4;
+    launch_gemv_q8_1<BlockQ4_KA>(x, w, y, N, K, stream, geometry);
+}
+void gemv_q6_a_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
+                     GemvGeometry geometry) {
+    if (geometry.rows_per_warp == 0 && ((N >= 4096 && K >= 4096) || N >= 100000))
+        geometry.rows_per_warp = 1;
+    launch_gemv_q8_1<BlockQ6_A>(x, w, y, N, K, stream, geometry);
+}
+
+void gemv_q5_k_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
+                    GemvGeometry geometry) {
+    launch_gemv_q8_1<BlockQ5_K, 8>(x, w, y, N, K, stream, geometry);
+}
+
+bool project_q4_a_and_q8_a(const void* x, const void* q4, const void* q8, float* y4, float* y8,
+                          int M, int N4, int N8, int K, cudaStream_t stream, GemvGeometry geometry) {
+    const bool decode = M == 1 && K > 1024;
+    if (!decode && (M < 64 || N4 < 4096 || N8 > 64)) return false;
+    if (N4 <= 0 || N8 <= 0 || K <= 0 || K % 256 != 0)
+        throw std::invalid_argument("Fused projection requires positive dimensions and complete K256 blocks");
+    if (!x || !q4 || !q8 || !y4 || !y8 || reinterpret_cast<uintptr_t>(x) % alignof(BlockQ8_1) != 0 ||
+        (reinterpret_cast<uintptr_t>(q4) | reinterpret_cast<uintptr_t>(q8)) % 16 != 0 ||
+        (reinterpret_cast<uintptr_t>(y4) | reinterpret_cast<uintptr_t>(y8)) % alignof(float) != 0)
+        throw std::invalid_argument("Missing or misaligned fused projection buffer");
+    const ByteInterval out4(y4, M, static_cast<size_t>(N4) * sizeof(float));
+    const ByteInterval out8(y8, M, static_cast<size_t>(N8) * sizeof(float));
+    for (const auto input : {ByteInterval(x, M, K / 32 * sizeof(BlockQ8_1)),
+                             ByteInterval(q4, N4, K / 256 * sizeof(BlockQ4_A)),
+                             ByteInterval(q8, N8, K / 256 * sizeof(BlockQ8_A))}) {
+        if (out4.overlaps(input) || out8.overlaps(input))
+            throw std::invalid_argument("Fused projection requires disjoint input and output buffers");
+    }
+    if (out4.overlaps(out8)) throw std::invalid_argument("Fused projection requires disjoint outputs");
+    const auto* xq = static_cast<const BlockQ8_1*>(x);
+    const auto* w4 = static_cast<const BlockQ4_A*>(q4);
+    const auto* w8 = static_cast<const BlockQ8_A*>(q8);
+    if (decode) {
+        auto launch = [&]<int Rows, int Warps>() {
+            constexpr int tile = Rows * Warps;
+            const int q4_blocks = (static_cast<int64_t>(N4) + tile - 1) / tile;
+            const int blocks = q4_blocks + (static_cast<int64_t>(N8) + tile - 1) / tile;
+            k_gemv_q4_a_and_q8_a<Rows, Warps><<<blocks, Warps * 32, 0, stream>>>(
+                xq, w4, w8, y4, y8, N4, N8, K, q4_blocks);
+        };
+        with_gemv_geometry<8>(geometry, launch);
+        return true;
+    }
+    matmul::launch_mmq_q4_a_and_q8_a(xq, w4, w8, y4, y8, M, N4, N8, K, stream);
+    return true;
+}
+
+void fused_rmsnorm_linear_f32(const float* x, const float* norm_w, const float* weight,
+                              float* y, int M, int N, int K, float eps, cudaStream_t stream) {
+    linear_decode<float, true>(x, norm_w, weight, y, M, N, K, eps, stream);
+}
+void fused_rmsnorm_linear_f16(const float* x, const float* norm_w, const uint16_t* weight_f16,
+                              float* y, int M, int N, int K, float eps, cudaStream_t stream) {
+    linear_decode<half, true, 0>(x, norm_w, weight_f16, y, M, N, K, eps, stream);
+}
+void fused_rmsnorm_linear_bf16(const float* x, const float* norm_w, const uint16_t* weight_bf16,
+                               float* y, int M, int N, int K, float eps, cudaStream_t stream) {
+    linear_decode<__nv_bfloat16, true, 1>(x, norm_w, weight_bf16, y, M, N, K, eps, stream);
+}
+void fused_rmsnorm_linear_q8_0(const float* x, const float* norm_w, const void* weight_q8,
+                               float* y, int M, int N, int K, float eps, cudaStream_t stream) {
+    linear_decode<BlockQ8_0, true, 2>(x, norm_w, weight_q8, y, M, N, K, eps, stream);
+}
+void fused_rmsnorm_linear_q4_0(const float* x, const float* norm_w, const void* weight_q4,
+                               float* y, int M, int N, int K, float eps, cudaStream_t stream) {
+    linear_decode<BlockQ4_0, true, 3>(x, norm_w, weight_q4, y, M, N, K, eps, stream);
+}
+void fused_rmsnorm_linear_q4_1(const float* x, const float* norm_w, const void* weight_q4_1,
+                               float* y, int M, int N, int K, float eps, cudaStream_t stream) {
+    linear_decode<BlockQ4_1, true, 4>(x, norm_w, weight_q4_1, y, M, N, K, eps, stream);
+}
+void fused_rmsnorm_linear_q4_k(const float* x, const float* norm_w, const void* weight_q4_k,
+                               float* y, int M, int N, int K, float eps, cudaStream_t stream) {
+    linear_decode<BlockQ4_K, true, 5>(x, norm_w, weight_q4_k, y, M, N, K, eps, stream);
+}
+void fused_rmsnorm_linear_q6_k(const float* x, const float* norm_w, const void* weight_q6_k,
+                               float* y, int M, int N, int K, float eps, cudaStream_t stream) {
+    linear_decode<BlockQ6_K, true, 6>(x, norm_w, weight_q6_k, y, M, N, K, eps, stream);
+}
+void fused_rmsnorm_linear_q4_a(const float* x, const float* norm_w, const void* weight_q4_a,
+                               float* y, int M, int N, int K, float eps, cudaStream_t stream) {
+    linear_decode<BlockQ4_A, true>(x, norm_w, weight_q4_a, y, M, N, K, eps, stream);
+}
+void fused_rmsnorm_linear_q8_a(const float* x, const float* norm_w, const void* weight_q8_a,
+                               float* y, int M, int N, int K, float eps, cudaStream_t stream) {
+    linear_decode<BlockQ8_A, true>(x, norm_w, weight_q8_a, y, M, N, K, eps, stream);
+}
+void fused_gemv_q8_0(const float* x, const void* w_q8, float* y,
+                     int M, int N, int K, cudaStream_t stream) {
+    linear_decode<BlockQ8_0, false, 2>(x, nullptr, w_q8, y, M, N, K, 0.0f, stream);
+}
+void fused_gemv_q4_0(const float* x, const void* w_q4, float* y,
+                     int M, int N, int K, cudaStream_t stream) {
+    linear_decode<BlockQ4_0, false, 3>(x, nullptr, w_q4, y, M, N, K, 0.0f, stream);
+}
+void fused_gemv_q4_1(const float* x, const void* w_q4_1, float* y,
+                     int M, int N, int K, cudaStream_t stream) {
+    linear_decode<BlockQ4_1, false, 4>(x, nullptr, w_q4_1, y, M, N, K, 0.0f, stream);
+}
+void fused_gemv_q4_k(const float* x, const void* w_q4_k, float* y,
+                     int M, int N, int K, cudaStream_t stream) {
+    linear_decode<BlockQ4_K, false, 5>(x, nullptr, w_q4_k, y, M, N, K, 0.0f, stream);
+}
+void fused_gemv_q6_k(const float* x, const void* w_q6_k, float* y,
+                     int M, int N, int K, cudaStream_t stream) {
+    linear_decode<BlockQ6_K, false, 6>(x, nullptr, w_q6_k, y, M, N, K, 0.0f, stream);
+}
+void fused_gemv_q5_k(const float* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream) {
+    linear_decode<BlockQ5_K, false, 7>(x, nullptr, w, y, M, N, K, 0.0f, stream);
+}
+void fused_gemv_q4_a(const float* x, const void* w_q4_a, float* y,
+                     int M, int N, int K, cudaStream_t stream) {
+    linear_decode<BlockQ4_A, false>(x, nullptr, w_q4_a, y, M, N, K, 0.0f, stream);
+}
+void fused_gemv_q8_a(const float* x, const void* w_q8_a, float* y,
+                     int M, int N, int K, cudaStream_t stream) {
+    linear_decode<BlockQ8_A, false>(x, nullptr, w_q8_a, y, M, N, K, 0.0f, stream);
+}
+void linear_w_f16_f32(const float* x, const uint16_t* w, float* y,
+                      int M, int N, int K, cudaStream_t stream) {
+    linear_decode<half, false, 0>(x, nullptr, w, y, M, N, K, 0.0f, stream);
+}
+void linear_w_bf16_f32(const float* x, const uint16_t* w, float* y,
+                       int M, int N, int K, cudaStream_t stream) {
+    linear_decode<__nv_bfloat16, false, 1>(x, nullptr, w, y, M, N, K, 0.0f, stream);
+}
+
+void fused_add_rmsnorm_linear_q4_a(const float* a, const float* b, const float* norm_w,
+                                   const void* weight_q4_a, float* res_out, float* y,
+                                   int N, int K, float eps, cudaStream_t stream) {
+    if (N <= 0) return;
+    validate_residual_gemv<BlockQ4_A>(a, b, norm_w, weight_q4_a, res_out, y, N, K);
+    launch_a_dp4a<BlockQ4_A, true, true>(a, b, norm_w, weight_q4_a, res_out, y, N, K, eps, stream);
+}
+
+void fused_add_rmsnorm_linear_q8_a(const float* a, const float* b, const float* norm_w,
+                                   const void* weight_q8_a, float* res_out, float* y,
+                                   int N, int K, float eps, cudaStream_t stream) {
+    if (N <= 0) return;
+    validate_residual_gemv<BlockQ8_A>(a, b, norm_w, weight_q8_a, res_out, y, N, K);
+    launch_a_dp4a<BlockQ8_A, true, true>(a, b, norm_w, weight_q8_a, res_out, y, N, K, eps, stream);
+}
+
 void linear_repacked_k_f32(const float* x, const void* w, DType dtype, float* y,
                            int M, int N, int K, cudaStream_t stream) {
-    auto launch = [&]<int WK>() {
-        if (M >= 16) {
-            matmul::launch_wmma<WK, false>(x, nullptr, w, y, M, N, K, 0, stream);
-        } else {
-            k_repacked_k_linear<WK><<<dim3((N + 3) / 4, M), 128, 0, stream>>>(x, w, y, N, K);
-        }
-    };
-    if (dtype == DType::Q4_KA) launch.template operator()<8>();
-    else launch.template operator()<9>();
+    if (dtype == DType::Q4_KA) launch_repacked_k<8>(x, w, y, M, N, K, stream, true);
+    else launch_repacked_k<9>(x, w, y, M, N, K, stream, true);
 }
 
 void linear_q2_k_f32(const float* x, const void* w, float* y,
                      int M, int N, int K, cudaStream_t stream, bool allow_wmma) {
-    if (M >= 16 && allow_wmma) {
-        matmul::launch_wmma<10, false>(x, nullptr, w, y, M, N, K, 0.0f, stream);
-    } else {
-        for (int row = 0; row < M;) {
-            const int count = std::min(M - row, 65535);
-            k_repacked_k_linear<10><<<dim3((N + 3) / 4, count), 128, 0, stream>>>(
-                x + static_cast<int64_t>(row) * K, w, y + static_cast<int64_t>(row) * N, N, K);
-            row += count;
-        }
-    }
-}
-
-void fused_gemv_q4_1(const float* x, const void* w_q4_1, float* y,
-                     int M, int N, int K, cudaStream_t stream) {
-    if (M >= 16 && (K & 31) == 0) {
-        matmul::launch_wmma<4, false>(x, nullptr, w_q4_1, y, M, N, K, 0.0f, stream);
-        return;
-    }
-    constexpr int WARPS = 8;
-    int blocks = (N + WARPS - 1) / WARPS;
-    auto launch = [&]<bool Aligned>() {
-        for (int m0 = 0; m0 < M; m0 += 8) {
-            int mc = std::min(8, M - m0);
-            k_quant_gemv_q4_1<WARPS, false, Aligned><<<blocks, WARPS * 32, 0, stream>>>(
-                x + static_cast<int64_t>(m0) * K, nullptr, static_cast<const BlockQ4_1*>(w_q4_1),
-                y + static_cast<int64_t>(m0) * N, mc, N, K, 0.0f);
-        }
-    };
-    if (K % 2 == 0 && reinterpret_cast<uintptr_t>(x) % alignof(float2) == 0) launch.template operator()<true>();
-    else launch.template operator()<false>();
-}
-
-void fused_gemv_q4_k(const float* x, const void* w_q4_k, float* y,
-                     int M, int N, int K, cudaStream_t stream) {
-    if (M >= 16 && (K & 255) == 0) {
-        matmul::launch_wmma<5, false>(x, nullptr, w_q4_k, y, M, N, K, 0.0f, stream);
-        return;
-    }
-    constexpr int WARPS = 8;
-    int blocks = (N + WARPS - 1) / WARPS;
-    for (int m0 = 0; m0 < M; m0 += 8) {
-        int mc = std::min(8, M - m0);
-        k_quant_gemv_q4_q5_k<WARPS, false><<<blocks, WARPS * 32, 0, stream>>>(
-            x + static_cast<int64_t>(m0) * K, nullptr, static_cast<const BlockQ4_K*>(w_q4_k),
-            y + static_cast<int64_t>(m0) * N, mc, N, K, 0.0f);
-    }
-}
-
-void fused_gemv_q5_k(const float* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream) {
-    if (M <= 8) {
-        constexpr int warps = 8;
-        k_quant_gemv_q4_q5_k<warps, false, BlockQ5_K><<<(N + warps - 1) / warps, warps * 32, 0, stream>>>(
-            x, nullptr, static_cast<const BlockQ5_K*>(w), y, M, N, K, 0.0f);
-        return;
-    }
-    matmul::launch_wmma<7, false>(x, nullptr, w, y, M, N, K, 0.0f, stream);
-}
-
-void fused_gemv_q6_k(const float* x, const void* w_q6_k, float* y,
-                     int M, int N, int K, cudaStream_t stream) {
-    if (M >= 16 && (K & 255) == 0) {
-        matmul::launch_wmma<6, false>(x, nullptr, w_q6_k, y, M, N, K, 0.0f, stream);
-        return;
-    }
-    if (M == 1 && K <= 8192 && (K & 255) == 0) {
-        constexpr int WARPS = 8;
-        int blocks = (N + WARPS - 1) / WARPS;
-        size_t smem = static_cast<size_t>(K) * sizeof(float);
-        k_quant_gemv_q6_k_m1<WARPS, false, false><<<blocks, WARPS * 32, smem, stream>>>(
-            x, nullptr, nullptr, static_cast<const BlockQ6_K*>(w_q6_k), nullptr, y, N, K, 0.0f);
-        return;
-    }
-    constexpr int WARPS = 8;
-    int blocks = (N + WARPS - 1) / WARPS;
-    for (int m0 = 0; m0 < M; m0 += 8) {
-        int mc = std::min(8, M - m0);
-        k_quant_gemv_q6_k<WARPS, false><<<blocks, WARPS * 32, 0, stream>>>(
-            x + static_cast<int64_t>(m0) * K, nullptr, static_cast<const BlockQ6_K*>(w_q6_k),
-            y + static_cast<int64_t>(m0) * N, mc, N, K, 0.0f);
-    }
-}
-
-void fused_gemv_q4_a(const float* x, const void* w_q4_a, float* y,
-                     int M, int N, int K, cudaStream_t stream) {
-    if (M == 1 && K <= 8192 && (K & 255) == 0) {
-        launch_dp4a_q4_a<false, false>(x, nullptr, nullptr, static_cast<const BlockQ4_A*>(w_q4_a), nullptr, y, N, K, 0.0f, stream);
-        return;
-    }
-    constexpr int WARPS = 8;
-    int blocks = (N + WARPS - 1) / WARPS;
-    for (int m0 = 0; m0 < M; m0 += 8) {
-        int mc = std::min(8, M - m0);
-        k_quant_gemv_q4_a_f32<WARPS, false><<<blocks, WARPS * 32, 0, stream>>>(
-            x + static_cast<int64_t>(m0) * K, nullptr, static_cast<const BlockQ4_A*>(w_q4_a),
-            y + static_cast<int64_t>(m0) * N, mc, N, K, 0.0f);
-    }
-}
-
-void fused_gemv_q8_a(const float* x, const void* w_q8_a, float* y,
-                     int M, int N, int K, cudaStream_t stream) {
-    if (M == 1 && K <= 8192 && (K & 255) == 0) {
-        launch_dp4a_q8_a<false, false>(x, nullptr, nullptr, static_cast<const BlockQ8_A*>(w_q8_a), nullptr, y, N, K, 0.0f, stream);
-        return;
-    }
-    constexpr int WARPS = 8;
-    int blocks = (N + WARPS - 1) / WARPS;
-    for (int m0 = 0; m0 < M; m0 += 8) {
-        int mc = std::min(8, M - m0);
-        k_quant_gemv_q8_a_f32<WARPS, false><<<blocks, WARPS * 32, 0, stream>>>(
-            x + static_cast<int64_t>(m0) * K, nullptr, static_cast<const BlockQ8_A*>(w_q8_a),
-            y + static_cast<int64_t>(m0) * N, mc, N, K, 0.0f);
-    }
-}
-
-template<class W, bool Norm>
-static void linear_w16_decode(const float* x, const float* norm, const uint16_t* w, float* y,
-                              int M, int N, int K, float eps, cudaStream_t stream) {
-    constexpr int warps = 8;
-    const int blocks = (N + warps - 1) / warps;
-    const bool aligned = K % 8 == 0 && aligned_rows(x, norm, w, K);
-    for (int m = 0; m < M; m += 8) {
-        const int rows = std::min(8, M - m);
-        const auto launch = [&]<bool Aligned>() {
-            k_linear_gemv_w16_vec<W, warps, Norm, Aligned><<<blocks, warps * 32, 0, stream>>>(
-                x + static_cast<int64_t>(m) * K, norm, reinterpret_cast<const W*>(w),
-                y + static_cast<int64_t>(m) * N, rows, N, K, eps);
-        };
-        if (aligned) launch.template operator()<true>();
-        else launch.template operator()<false>();
-    }
-}
-
-void linear_w_f16_f32(const float* x, const uint16_t* w, float* y,
-                      int M, int N, int K, cudaStream_t stream) {
-    if (M >= 16 && (K & 31) == 0) {
-        matmul::launch_wmma<0, false>(x, nullptr, w, y, M, N, K, 0.0f, stream);
-        return;
-    }
-    linear_w16_decode<half, false>(x, nullptr, w, y, M, N, K, 0.0f, stream);
-}
-
-void linear_w_bf16_f32(const float* x, const uint16_t* w, float* y,
-                       int M, int N, int K, cudaStream_t stream) {
-    if (M >= 16 && (K & 31) == 0) {
-        matmul::launch_wmma<1, false>(x, nullptr, w, y, M, N, K, 0.0f, stream);
-        return;
-    }
-    linear_w16_decode<__nv_bfloat16, false>(x, nullptr, w, y, M, N, K, 0.0f, stream);
-}
-
-void fused_rmsnorm_linear_f16(const float* x, const float* norm_w, const uint16_t* weight_f16,
-                              float* y, int M, int N, int K, float eps, cudaStream_t stream) {
-    if (M >= 16 && (K & 31) == 0) {
-        matmul::launch_wmma<0, true>(x, norm_w, weight_f16, y, M, N, K, eps, stream);
-        return;
-    }
-    linear_w16_decode<half, true>(x, norm_w, weight_f16, y, M, N, K, eps, stream);
-}
-
-void fused_rmsnorm_linear_bf16(const float* x, const float* norm_w, const uint16_t* weight_bf16,
-                               float* y, int M, int N, int K, float eps, cudaStream_t stream) {
-    if (M >= 16 && (K & 31) == 0) {
-        matmul::launch_wmma<1, true>(x, norm_w, weight_bf16, y, M, N, K, eps, stream);
-        return;
-    }
-    linear_w16_decode<__nv_bfloat16, true>(x, norm_w, weight_bf16, y, M, N, K, eps, stream);
+    launch_repacked_k<10>(x, w, y, M, N, K, stream, allow_wmma);
 }
 
 }  // namespace fusionrt::cuda_ops

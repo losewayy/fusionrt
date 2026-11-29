@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -44,8 +45,7 @@ struct CostHardware {
     double sm_clock_ghz = 0;
     int shared_bytes_per_sm = 100 * 1024;
     int shared_bytes_per_block = 96 * 1024;
-    // Set at the request boundary. The context exposes its hardware facts as const.
-    mutable std::array<int, 2> preferred_mmq_tile{};
+    std::vector<MmqMeasurement> mmq_measurements{};
 };
 
 struct CudaGemvTuning {
@@ -239,6 +239,9 @@ inline double moe_layer_us(const MoeLayerCost& l, int gpu, double bytes, double 
 
 inline MoePlacement select_moe_placement(std::span<const MoeLayerCost> layers, size_t available,
                                         const CostHardware& hw, double cpu_dispatch_us) {
+    for (const auto& layer : layers)
+        if (layer.experts < 0 || layer.top_k < 0 || layer.top_k > layer.experts)
+            throw std::invalid_argument("Invalid MoE placement geometry");
     auto counts = cost_detail::moe_legacy_counts(layers, available);
     MoePlacement result;
     for (size_t candidate = 0; candidate < counts.size(); ++candidate) {
@@ -372,25 +375,125 @@ inline MoeKvPlacement select_moe_kv_precision(std::span<const MoeLayerCost> laye
     return select_moe_kv_precision(layers, available, arena_limit, f16_bytes, q8_bytes, hw, dispatch_us, {}, false);
 }
 
+#define FUSIONRT_MMQ_TILES(X) \
+    X(M16N32, 0, "m16n32k256-w1x1-s2", 16, 32, 1, 1, 8, 2) \
+    X(M32N32, 1, "m32n32k256-w2x1-s2", 32, 32, 2, 1, 8, 2) \
+    X(M32N64, 2, "m32n64k128-w2x2-s2", 32, 64, 2, 2, 4, 2) \
+    X(M64N32, 3, "m64n32k128-w4x1-s2", 64, 32, 4, 1, 4, 2) \
+    X(M64N64, 4, "m64n64k128-w2x2-s2", 64, 64, 2, 2, 4, 2) \
+    X(M64N64K256, 5, "m64n64k256-w2x2-s2", 64, 64, 2, 2, 8, 2) \
+    X(M64N64W1, 6, "m64n64k128-w4x1-s2", 64, 64, 4, 1, 4, 2) \
+    X(M64N128, 7, "m64n128k128-w4x2-s2", 64, 128, 4, 2, 4, 2) \
+    X(M128N64, 8, "m128n64k128-w2x2-s2", 128, 64, 2, 2, 4, 2) \
+    X(M128N96, 9, "m128n96k128-w4x2-s2", 128, 96, 4, 2, 4, 2) \
+    X(M128N128, 10, "m128n128k128-w4x2-s2", 128, 128, 4, 2, 4, 2) \
+    X(M128N96Reuse, 11, "m128n96k128-w4x3-s2", 128, 96, 4, 3, 4, 2) \
+    X(M128N128Reuse, 12, "m128n128k128-w4x4-s2", 128, 128, 4, 4, 4, 2) \
+    X(M64N128Single, 13, "m64n128k128-w4x2-s1", 64, 128, 4, 2, 4, 1) \
+    X(M128N64Single, 14, "m128n64k128-w4x2-s1", 128, 64, 4, 2, 4, 1) \
+    X(M128N96Single, 15, "m128n96k128-w4x2-s1", 128, 96, 4, 2, 4, 1) \
+    X(M128N128Single, 16, "m128n128k128-w8x2-s1", 128, 128, 8, 2, 4, 1) \
+    X(M128N128SingleW2, 17, "m128n128k128-w4x2-s1", 128, 128, 4, 2, 4, 1)
+
 enum class MmqTileConfig : uint8_t {
-    M16N32, M32N32, M32N64, M64N32, M64N64, M64N64K256,
-    M64N64W1, M64N128, M128N64, M128N96, M128N128
+#define FUSIONRT_MMQ_ENUM(name, ordinal, key, m, n, wm, wn, k, stages) name = ordinal,
+    FUSIONRT_MMQ_TILES(FUSIONRT_MMQ_ENUM)
+#undef FUSIONRT_MMQ_ENUM
+    Invalid = 255
 };
 
 namespace cost_detail {
 
 struct MmqTile {
+    const char* id;
     int m, n;
     int warp_m, warp_n;  // 16x8 MMA fragments per warp
     int k_groups;       // 32-element quant groups per pipeline stage
+    int stages = 2;
+
+    constexpr int warps() const { return (m / (16 * warp_m)) * (n / (8 * warp_n)); }
 };
 
-inline constexpr MmqTile mmq_tiles[] = {
-    { 16,  32, 1, 1, 8}, { 32,  32, 2, 1, 8}, { 32,  64, 2, 2, 4},
-    { 64,  32, 4, 1, 4}, { 64,  64, 2, 2, 4}, { 64,  64, 2, 2, 8},
-    { 64,  64, 4, 1, 4}, { 64, 128, 4, 2, 4}, {128,  64, 2, 2, 4},
-    {128,  96, 4, 2, 4}, {128, 128, 4, 2, 4},
+inline constexpr auto mmq_tiles = [] {
+    std::array<MmqTile, 0
+#define FUSIONRT_MMQ_COUNT(...) + 1
+        FUSIONRT_MMQ_TILES(FUSIONRT_MMQ_COUNT)
+#undef FUSIONRT_MMQ_COUNT
+    > tiles{};
+#define FUSIONRT_MMQ_GEOMETRY(name, ordinal, key, m, n, wm, wn, k, stages) \
+    tiles[ordinal] = {key, m, n, wm, wn, k, stages};
+    FUSIONRT_MMQ_TILES(FUSIONRT_MMQ_GEOMETRY)
+#undef FUSIONRT_MMQ_GEOMETRY
+    return tiles;
+}();
+#undef FUSIONRT_MMQ_TILES
+
+// dtype, block type, wrapper stem, weight alignment, wide candidate menu.
+#define FUSIONRT_TUNED_MMQ_FORMATS(X) \
+    X(Q4_A, BlockQ4_A, q4_a, 16, false) \
+    X(Q4_KA, BlockQ4_KA, q4_ka, 16, true) \
+    X(Q4_K, BlockQ4_K, q4_k, 16, false) \
+    X(Q5_K, BlockQ5_K, q5_k, 16, true) \
+    X(Q6_A, BlockQ6_A, q6_a, 16, true) \
+    X(Q6_K, BlockQ6_K, q6_k, 2, true) \
+    X(Q8_A, BlockQ8_A, q8_a, 16, true)
+
+inline constexpr DType tuned_mmq_formats[] = {
+#define FUSIONRT_MMQ_DTYPE(dtype, block, stem, alignment, wide) DType::dtype,
+    FUSIONRT_TUNED_MMQ_FORMATS(FUSIONRT_MMQ_DTYPE)
+#undef FUSIONRT_MMQ_DTYPE
 };
+
+inline constexpr size_t mmq_weight_alignment(DType type) {
+    switch (type) {
+#define FUSIONRT_MMQ_ALIGN(dtype, block, stem, alignment, wide) case DType::dtype: return alignment;
+        FUSIONRT_TUNED_MMQ_FORMATS(FUSIONRT_MMQ_ALIGN)
+#undef FUSIONRT_MMQ_ALIGN
+        default: return 0;
+    }
+}
+
+inline std::optional<unsigned> mmq_candidate_id(std::string_view stable_id) {
+    for (unsigned i = 0; i < std::size(mmq_tiles); ++i)
+        if (stable_id == mmq_tiles[i].id) return i;
+    return std::nullopt;
+}
+
+struct MmqResidency {
+    int registers_per_sm = 0;
+    int warps_per_sm = 0;
+    int blocks_per_sm = 0;
+    int reserved_shared_per_block = 0;
+    std::array<int, std::size(mmq_tiles)> registers_per_thread{};
+    std::optional<std::array<int, std::size(mmq_tiles)>> active_ctas{};
+
+    int ctas_per_sm(unsigned id, int shared_per_sm, int shared_per_block) const {
+        if (active_ctas) return (*active_ctas)[id];
+        // Retain the analytical estimate for callers without CUDA occupancy.
+        const int regs = (registers_per_thread[id] + 7) / 8 * 8;
+        if (regs == 0) return 0;
+        const int warps = mmq_tiles[id].warps();
+        return std::min({blocks_per_sm, warps_per_sm / warps, registers_per_sm / (regs * warps * 32),
+                         shared_per_sm / (shared_per_block + reserved_shared_per_block)});
+    }
+};
+
+inline std::optional<DType> codec_mmq_dtype(size_t bytes_per_256, unsigned compiled_tiles) {
+    if (bytes_per_256 == sizeof(BlockQ4_K)) {
+        const auto has = [&](MmqTileConfig tile) {
+            return (compiled_tiles & (1u << static_cast<unsigned>(tile))) != 0;
+        };
+        // The three 144-byte encodings are distinguished by their compiled menus.
+        if (has(MmqTileConfig::M64N64W1)) return DType::Q4_K;
+        if (has(MmqTileConfig::M64N128)) return DType::Q4_A;
+        if (has(MmqTileConfig::M128N96)) return DType::Q4_KA;
+    }
+    if (bytes_per_256 == sizeof(BlockQ5_K)) return DType::Q5_K;
+    if (bytes_per_256 == sizeof(BlockQ6_K)) return DType::Q6_K;
+    if (bytes_per_256 == sizeof(BlockQ6_A)) return DType::Q6_A;
+    if (bytes_per_256 == sizeof(BlockQ8_A)) return DType::Q8_A;
+    return std::nullopt;
+}
 
 constexpr int64_t ceil_div(int64_t n, int64_t d) {
     return n / d + (n % d != 0);
@@ -401,26 +504,59 @@ inline double l2_bandwidth(const CostHardware& hw, double hbm) {
     return std::max(hbm, hw.l2_bw_gbps > 0 ? hw.l2_bw_gbps : estimated);
 }
 
+struct MmqIssueCost {
+    double dense_mma_periods;
+    int ready_warps;
+    int extra_registers;
+};
+
+inline std::optional<MmqIssueCost> mmq_issue_cost(std::optional<DType> dtype) {
+    // Estimate issue time in multiples of a dense INT8 MMA period. Affine
+    // weights add integer-to-float conversion, scale and min correction; Q5
+    // also expands a high bit plane. Split-scale Q6 issues two dependent
+    // K16 dot/scale chains and needs more eligible warps to hide their latency.
+    if (dtype == DType::Q4_KA) return MmqIssueCost{4.0, 12, 0};
+    if (dtype == DType::Q5_K) return MmqIssueCost{4.25, 12, 0};
+    if (dtype == DType::Q6_A || dtype == DType::Q6_K) return MmqIssueCost{5.0, 20, 12};
+    if (dtype == DType::Q8_A) return MmqIssueCost{3.5, 12, 0};
+    return std::nullopt;
+}
+
+inline int64_t mmq_ctas_per_sm(const CostHardware& hw, const MmqIssueCost& issue, const MmqTile& tile,
+                               int warps, int shared) {
+    constexpr int warp_size = 32;
+    constexpr int registers_per_sm = 64 * 1024;
+    constexpr int register_granularity = 8;
+    // Allow for staged operands and addressing, plus four FP32 accumulators
+    // per warp fragment. This is a residency estimate for the codec launcher.
+    const int registers_per_thread = 48 + 4 * tile.warp_m * tile.warp_n + issue.extra_registers;
+    const auto registers = register_granularity * ceil_div(registers_per_thread, register_granularity);
+    return std::max<int64_t>(1, std::min<int64_t>(
+        hw.shared_bytes_per_sm / shared, registers_per_sm / (registers * warps * warp_size)));
+}
+
 }  // namespace cost_detail
 
 inline MmqTileConfig select_mmq_tile(const CostHardware& hw, int M, int N, int K,
                                      size_t bytes_per_256, bool supports_128_tile, bool supports_async,
-                                     unsigned compiled_tiles = ~0u, const int* shared_bytes = nullptr) {
+                                     unsigned compiled_tiles, const int* shared_bytes,
+                                     std::optional<DType> weight_dtype, const cost_detail::MmqResidency* residency) {
     using namespace cost_detail;
-    if (M <= 0 || N <= 0 || K <= 0) return MmqTileConfig::M16N32;
+    if (M <= 0 || N <= 0 || K <= 0) return MmqTileConfig::Invalid;
 
+    // The legacy overload also accepts shared-memory arrays for the original menu.
+    constexpr unsigned legacy_count = static_cast<unsigned>(MmqTileConfig::M128N128) + 1;
+    const unsigned count = residency ? std::size(mmq_tiles) : legacy_count;
     const auto viable = [&](unsigned i, int shared) {
         const auto& tile = mmq_tiles[i];
         return (compiled_tiles & (1u << i)) && ((tile.m != 128 && tile.n != 128) || supports_128_tile) &&
-               shared > 0 && shared <= hw.shared_bytes_per_block;
+               shared > 0 && shared <= hw.shared_bytes_per_block &&
+               (tile.stages == 2 || M >= 256);
     };
     const auto shared_for = [&](unsigned i) {
         const auto& tile = mmq_tiles[i];
-        return shared_bytes ? shared_bytes[i] : 2 * tile.k_groups * (tile.m + tile.n) * 40;
+        return shared_bytes ? shared_bytes[i] : tile.stages * tile.k_groups * (tile.m + tile.n) * 40;
     };
-    const auto [preferred_m, preferred_n] = hw.preferred_mmq_tile;
-    const bool use_hint = preferred_m > 0 && preferred_n > 0 && preferred_m <= M && preferred_n <= N && K % 256 == 0;
-
     const int sm_count = std::max(1, hw.sm_count);
     const double hbm = std::max(1.0, hw.hbm_bw_gbps);
     const double l2 = l2_bandwidth(hw, hbm);
@@ -431,60 +567,120 @@ inline MmqTileConfig select_mmq_tile(const CostHardware& hw, int M, int N, int K
     const double w_bytes = N * w_row;
     const double output_bytes = static_cast<double>(M) * N * sizeof(float);
     const double cache_bytes = static_cast<double>(hw.l2_bytes);
+    const auto dtype = weight_dtype ? weight_dtype :
+        shared_bytes ? codec_mmq_dtype(bytes_per_256, compiled_tiles) : std::nullopt;
+    const auto issue = hw.sm_count > 0 && hw.int8_tc_tflops > 0 ? mmq_issue_cost(dtype) : std::nullopt;
 
-    auto best = MmqTileConfig::M16N32;
-    auto calibrated = best;
+    std::array<double, std::size(mmq_tiles)> measured{};
+    if (!hw.mmq_measurements.empty() && shared_bytes && K % 256 == 0) {
+        const bool l2_resident = x_bytes + w_bytes + output_bytes <= cache_bytes;
+        for (const auto& sample : hw.mmq_measurements) {
+            const unsigned id = sample.candidate_id;
+            if (dtype == sample.dtype && sample.m == M && sample.n == N && sample.k == K &&
+                sample.l2_resident == l2_resident && id < count && sample.shared_bytes == shared_bytes[id] &&
+                std::isfinite(sample.median_us) && sample.median_us > 0) {
+                // Multiple observations of the same candidate must be reduced offline.
+                measured[id] = measured[id] == 0.0 ? sample.median_us : -1.0;
+            }
+        }
+    }
+
+    auto best = MmqTileConfig::Invalid;
+    auto measured_best = best;
     double best_us = std::numeric_limits<double>::infinity();
-    double calibrated_us = best_us;
-    for (unsigned i = 0; i < sizeof(mmq_tiles) / sizeof(mmq_tiles[0]); ++i) {
+    double measured_best_us = best_us, measured_best_estimate = best_us;
+    bool complete_measurements = true;
+    for (unsigned i = 0; i < count; ++i) {
         const auto& tile = mmq_tiles[i];
         const int shared = shared_for(i);
         if (!viable(i, shared)) continue;
-        const int warps = tile.m / (16 * tile.warp_m) * (tile.n / (8 * tile.warp_n));
-        // Two ready warps per each of four warp schedulers can hide issue latency.
-        constexpr int issue_warps = 8;
-        const int occ = std::max(1, std::min(hw.shared_bytes_per_sm / shared,
-                                            (issue_warps + warps - 1) / warps));
+        const int warps = tile.warps();
+        const auto resident_ctas = residency ? residency->ctas_per_sm(i, hw.shared_bytes_per_sm, shared) : 0;
+        if (residency && resident_ctas == 0) continue;
         const int64_t m_tiles = ceil_div(M, tile.m);
         const int64_t n_tiles = ceil_div(N, tile.n);
         const int64_t tiles = m_tiles * n_tiles;
-        const int64_t slots = static_cast<int64_t>(sm_count) * occ;
-        const double wave_eff = static_cast<double>(tiles) / (ceil_div(tiles, slots) * static_cast<double>(slots));
-        const double issue_eff = std::min(1.0, static_cast<double>(warps * occ) / issue_warps);
 
-        // All CTAs stage their operands. Repeated reads can hit L2 when the
-        // operand fits; otherwise only the activation is likely to be reused.
+        // All CTAs stage their operands. A is repeated across columns and
+        // packed weights are repeated across rows.
         const double x_staged = x_bytes * static_cast<double>(n_tiles);
         const double w_staged = w_bytes * static_cast<double>(m_tiles);
-        const double x_hbm = x_bytes <= cache_bytes ? x_bytes : x_staged;
-        const double w_hbm = w_bytes <= cache_bytes ? w_bytes : w_staged;
-        const double hbm_us = (x_hbm + w_hbm + output_bytes) / (hbm * 1e3);
         const double l2_us = (x_staged + w_staged + output_bytes) / (l2 * 1e3);
-        // Charge padded MMA work and amortize A/B fragment loads over reuse
-        // along the two warp dimensions.
-        const double flops = 2.0 * tile.m * tile.n * K * static_cast<double>(tiles);
-        const double mma_us = flops / (int8_tc * 1e6) *
-            (1.0 + 0.5 / tile.warp_m + 0.5 / tile.warp_n) / issue_eff;
-        // Async staging hides DRAM latency, but staging and MMA operand
-        // loads still share on-chip resources.
-        const double pipeline_us = supports_async ? std::max(hbm_us, l2_us + mma_us)
-                                                   : std::max(hbm_us, l2_us) + mma_us;
-        // Each stage ends with a CTA barrier. Account for its warp arrivals.
-        const double sync_us = hw.sm_clock_ghz > 0
-            ? static_cast<double>(ceil_div(K, 32 * tile.k_groups) * warps) / (hw.sm_clock_ghz * 1e3)
-            : 0.0;
-        const double time_us = (pipeline_us + sync_us * static_cast<double>(tiles) / sm_count) / wave_eff;
+        const double padded_ops = 2.0 * tile.m * tile.n * K * static_cast<double>(tiles);
+        const double fragment_load_periods = 0.5 / tile.warp_m + 0.5 / tile.warp_n;
+        const int64_t k_stages = ceil_div(K, 32 * tile.k_groups);
+        const int64_t barriers = tile.stages == 1 ? 2 * k_stages - 1 : k_stages;
+        const double cta_sync_us = hw.sm_clock_ghz > 0
+            ? static_cast<double>(barriers * warps) / (hw.sm_clock_ghz * 1e3) : 0.0;
+        double time_us;
+        if (issue) {
+            const auto ctas = residency ? resident_ctas : mmq_ctas_per_sm(hw, *issue, tile, warps, shared);
+            const auto slots = sm_count * ctas;
+            const auto waves = ceil_div(tiles, slots);
+            const double active_slots = static_cast<double>(std::min(tiles, slots));
+            const double active_warps = active_slots * warps / sm_count;
+            // With raw Q6 weights spilling out of L2, staging dominates sooner.
+            // Wider tiles cut the repeated reads without needing as many ready warps.
+            const int ready_warps = dtype == DType::Q6_K && cache_bytes > 0 && w_bytes > cache_bytes
+                ? 12 : issue->ready_warps;
+            const double issue_eff = std::min(1.0, active_warps / ready_warps);
+            const double periods = issue->dense_mma_periods + fragment_load_periods;
+            double math_us = padded_ops * periods / (int8_tc * 1e6 * issue_eff);
+            if (residency) {
+                const auto tail = ceil_div(tiles - (waves - 1) * slots, sm_count);
+                const auto padded_slots = ((waves - 1) * ctas + tail) * sm_count - tiles;
+                // With multiple resident CTAs, their slots turn over independently.
+                // Charge one resident CTA's share of the idle slots to math.
+                math_us *= 1.0 + static_cast<double>(padded_slots) / (ctas * static_cast<double>(tiles));
+            }
+            const double compute_us = math_us + cta_sync_us * waves;
+            // Additional sweeps refill the portion that spilled past L2.
+            // Refills sit on the staging path, alongside the L2 reads.
+            const double refill_bytes = std::max(0.0, w_bytes - cache_bytes) * (m_tiles - 1) +
+                                        std::max(0.0, x_bytes - cache_bytes) * (n_tiles - 1);
+            const double refill_us = refill_bytes / (hbm * 1e3);
+            const double dram_us = (x_bytes + w_bytes + output_bytes) / (hbm * 1e3) + refill_us;
+            const double staging_us = l2_us + refill_us;
+            time_us = supports_async ? std::max(dram_us, compute_us + staging_us)
+                                    : compute_us + std::max(dram_us, staging_us);
+        } else {
+            constexpr int issue_warps = 8;
+            const auto occ = residency ? resident_ctas : std::max<int64_t>(1, std::min<int64_t>(
+                hw.shared_bytes_per_sm / shared, ceil_div(issue_warps, warps)));
+            const int64_t slots = sm_count * occ;
+            const double wave_eff = static_cast<double>(tiles) / (ceil_div(tiles, slots) * static_cast<double>(slots));
+            const double issue_eff = std::min(1.0, static_cast<double>(warps * occ) / issue_warps);
+            const double mma_us = padded_ops * (1.0 + fragment_load_periods) / (int8_tc * 1e6 * issue_eff);
+            const double compute_us = (mma_us + cta_sync_us * static_cast<double>(tiles) / sm_count) / wave_eff;
+            const bool operands_fit = x_bytes + w_bytes + output_bytes <= cache_bytes;
+            const double x_hbm = operands_fit ? x_bytes : x_staged;
+            const double w_hbm = operands_fit ? w_bytes : w_staged;
+            const double hbm_us = (x_hbm + w_hbm + output_bytes) / (hbm * 1e3);
+            const double memory_us = std::max(hbm_us, l2_us);
+            time_us = supports_async ? std::max(memory_us, compute_us) : memory_us + compute_us;
+        }
         if (time_us < best_us) {
             best_us = time_us;
             best = static_cast<MmqTileConfig>(i);
         }
-        // Several compiled pipelines can share the same calibrated M/N shape.
-        if (use_hint && tile.m == preferred_m && tile.n == preferred_n && time_us < calibrated_us) {
-            calibrated = static_cast<MmqTileConfig>(i);
-            calibrated_us = time_us;
+        const double observed = measured[i];
+        complete_measurements &= observed > 0.0;
+        if (observed > 0.0 && (observed < measured_best_us ||
+            (observed == measured_best_us && time_us < measured_best_estimate))) {
+            measured_best = static_cast<MmqTileConfig>(i);
+            measured_best_us = observed;
+            measured_best_estimate = time_us;
         }
     }
-    return std::isfinite(calibrated_us) ? calibrated : best;
+    // Compare timings only for a complete race across the viable candidates.
+    return complete_measurements ? measured_best : best;
+}
+
+inline MmqTileConfig select_mmq_tile(const CostHardware& hw, int M, int N, int K,
+                                     size_t bytes_per_256, bool supports_128_tile, bool supports_async,
+                                     unsigned compiled_tiles = ~0u, const int* shared_bytes = nullptr) {
+    return select_mmq_tile(hw, M, N, K, bytes_per_256, supports_128_tile, supports_async,
+                           compiled_tiles, shared_bytes, std::nullopt, nullptr);
 }
 
 inline bool should_repack_q6_a(const CostHardware& hw, int64_t N, int64_t K, bool is_vocab_head) {
@@ -501,9 +697,13 @@ inline bool should_repack_q6_a(const CostHardware& hw, int64_t N, int64_t K, boo
     return prefill_savings > decode_tax;
 }
 
-inline int select_decode_splits(const CostHardware& hw, int kv_len, int n_kv_heads, int max_splits) {
+inline int select_decode_splits(const CostHardware& hw, int kv_len, int blocks_per_split, int max_splits,
+                                bool long_paged_f16 = false) {
     using cost_detail::ceil_div;
-    if (kv_len <= 0 || n_kv_heads <= 0 || max_splits <= 1) return 1;
+    if (kv_len <= 0 || blocks_per_split <= 0 || max_splits <= 1) return 1;
+    // T32 can keep more tokens per CTA and needs fewer partials in the merge.
+    // Keep the launch size fixed across the long decode window, bounded by scratch capacity.
+    if (long_paged_f16 && kv_len >= 4096) return std::min(max_splits, 17);
     constexpr int page_tokens = 128;
     if (hw.sm_count <= 0) return static_cast<int>(std::min<int64_t>(max_splits, ceil_div(kv_len, page_tokens)));
 
@@ -516,9 +716,30 @@ inline int select_decode_splits(const CostHardware& hw, int kv_len, int n_kv_hea
     // Short reductions have little KV traffic per CTA and pay for every
     // partial in the merge. Longer contexts benefit from more resident work.
     const int64_t ctas_per_sm = std::min<int64_t>(4, 1 + window / bucket_tokens);
-    const int64_t fill = ceil_div(ctas_per_sm * hw.sm_count, n_kv_heads);
-    return static_cast<int>(std::min({static_cast<int64_t>(max_splits), window / split_tokens,
-                                      std::max(fill, window / (2 * split_tokens))}));
+    const int64_t slots = ctas_per_sm * hw.sm_count;
+    const int64_t fill = ceil_div(slots, blocks_per_split);
+    const auto cap = std::min<int64_t>(max_splits, window / split_tokens);
+    if (window == bucket_tokens)
+        return static_cast<int>(std::min(cap, std::max(fill, window / (2 * split_tokens))));
+
+    // Align long reductions to the context bucket, with enough CTAs for
+    // latency hiding. Score complete waves at the longest split's page count.
+    // Ties favor fewer partials for the merge.
+    const auto pages = window / page_tokens;
+    const auto minimum = std::min(cap, std::max(fill, window / (4 * split_tokens)));
+    const auto wave_work = [&](int64_t splits) {
+        return ceil_div(splits * blocks_per_split, slots) * ceil_div(pages, splits);
+    };
+    int64_t best = cap;
+    int64_t best_work = wave_work(cap);
+    for (int64_t splits = std::bit_ceil(static_cast<uint64_t>(minimum)); splits < cap; splits *= 2) {
+        const auto work = wave_work(splits);
+        if (work < best_work || (work == best_work && splits < best)) {
+            best = splits;
+            best_work = work;
+        }
+    }
+    return static_cast<int>(best);
 }
 
 enum class ColdExpertPath { CpuInPlace, PcieStream };

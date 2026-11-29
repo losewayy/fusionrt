@@ -1,0 +1,172 @@
+#include <cstring>
+
+#include "test_support.h"
+#include "../src/models/cuda_ir.h"
+
+#ifdef FUSIONRT_ENABLE_CUDA
+namespace fusionrt::test {
+namespace {
+
+constexpr int kInput = 512, kInter = 512;
+
+template<class Block>
+Tensor make_gated_weight(CudaContext& ctx, std::mt19937_64& rng, DType dtype, int rows, int cols) {
+    HostTensor host({rows, cols}, dtype);
+    for (auto& byte : host.storage) byte = static_cast<uint8_t>(rng());
+    for (auto& block : std::span(host.data<Block>(), host.storage.size() / sizeof(Block))) {
+        if constexpr (std::is_array_v<decltype(block.d)>) {
+            for (auto& scale : block.d) scale = fp32_to_fp16(0.0005f);
+        } else {
+            block.d = fp32_to_fp16(0.00002f);
+            if constexpr (requires { block.dmin; }) block.dmin = fp32_to_fp16(0.0001f);
+        }
+    }
+    return ctx.upload(host, false);
+}
+
+void check_gated_ir(CudaContext& ctx, std::mt19937_64& rng, const Tensor& gate, const Tensor& down,
+                    int rows, OpKind producer, bool packed, bool geglu) {
+    const bool add = producer == OpKind::FUSED_ADD_RMSNORM_LINEAR;
+    const bool norm = producer != OpKind::LINEAR;
+    auto& arena = ctx.scratch_arena();
+    const auto mark = arena.mark();
+    const auto host_x = rand_f32({rows, kInput}, rng);
+    const auto x = ctx.upload(host_x, false);
+    const auto norm_w = ctx.upload(rand_f32({kInput}, rng, 1.f), false);
+    auto output = arena.alloc_tensor({rows, kInput}, DType::F32);
+    Tensor unused;
+    MiniGraph graph;
+    graph.hidden_size = kInput;
+    const int input = graph.input_value = graph.new_value(kInput);
+    int activation = input;
+    if (packed) {
+        activation = graph.new_value(kInput);
+        graph.add_node({.op = OpKind::RMSNORM, .inputs = {input}, .out = activation, .output_cols = kInput,
+                        .input_cols = kInput, .norm_weight = &norm_w, .share_quantized_activation = true});
+    }
+    const int gate_up = graph.new_value(2 * kInter);
+    const int residual = add ? graph.new_value(kInput) : -1;
+    const int projected = graph.new_value(kInput);
+    graph.add_node({.op = producer, .inputs = add ? std::vector{input, input} : std::vector{activation},
+                    .out = gate_up, .residual_out = residual, .output_cols = 2 * kInter, .input_cols = kInput,
+                    .weight = &gate, .norm_weight = norm ? &norm_w : nullptr, .tag = "gate_up"});
+    // The first live consumer can be separated from its producer by a dead node.
+    const int dead = graph.add_node({.inputs = {gate_up}});
+    graph.nodes[dead].alive = false;
+    graph.add_node({.op = geglu ? OpKind::GEGLU_Q8_LINEAR : OpKind::SWIGLU_Q8_LINEAR,
+                    .inputs = {gate_up}, .out = projected, .output_cols = kInput, .input_cols = kInter,
+                    .weight = &down, .tag = "down"});
+    graph.output_value = projected;
+    if (add) {
+        graph.output_value = graph.new_value(kInput);
+        graph.add_node({.op = OpKind::ADD_RESIDUAL, .inputs = {projected, residual},
+                        .out = graph.output_value, .output_cols = kInput});
+    }
+    const auto end = static_cast<int>(graph.nodes.size());
+    CudaIRSegment segment{0, end, input, graph.output_value, &output};
+    CudaIRWorkspace ws(graph);
+    CudaOpTimer timer(end);
+    const auto scratch_mark = arena.mark();
+
+    auto execute = [&](OpTrace* trace = nullptr) {
+        if (trace) {
+            execute_ir_graph_cuda<true>(graph, ws, ctx, x, unused, unused, rows, 0, 0,
+                nullptr, nullptr, {}, {}, {}, {}, {}, true, trace, &timer, nullptr, true, false, &segment);
+        } else {
+            execute_ir_graph_cuda(graph, ws, ctx, x, unused, unused, rows, 0, 0,
+                nullptr, nullptr, {}, {}, {}, {}, {}, true, nullptr, nullptr, nullptr, true, false, &segment);
+        }
+        const auto dtype = graph.nextn_hidden == gate_up ? DType::F32 : DType::Q8_1;
+        if (ws.bufs[gate_up].dtype != dtype || arena.mark() != scratch_mark)
+            throw std::runtime_error("Gated MMQ IR selected the wrong path or leaked scratch");
+    };
+    auto capture = [&](CudaGraphExec& executable) {
+        executable.capture(ctx.stream(), [&] { execute(); });
+        size_t nodes = 0;
+        FUSIONRT_CUDA_CHECK(cudaGraphGetNodes(CudaReviewTestAccess::captured(executable), nullptr, &nodes));
+        return nodes;
+    };
+    auto compare = [&](const HostTensor& actual, const HostTensor& expected, const char* what) {
+        const size_t count = rows * kInput;
+        const double error = codec_rel_l2({actual.data<float>(), count}, {expected.data<float>(), count});
+        if (!(error < 0.002))
+            throw std::runtime_error(std::string(dtype_name(gate.dtype)) + " M=" + std::to_string(rows) +
+                                     " " + what + " relative L2=" + std::to_string(error));
+    };
+    {
+        // Capture before any gated launch of this dtype/shape to exercise cold shared-memory opt-in.
+        CudaGraphExec cold;
+        const auto fused_nodes = capture(cold);
+        cold.launch(ctx.stream());
+        const auto cold_output = ctx.download(output);
+
+        // An externally visible gate/up value forces the original FP32 path.
+        graph.nextn_hidden = gate_up;
+        OpTrace reference_trace;
+        execute(&reference_trace);
+        const auto expected = ctx.download(output);
+        compare(cold_output, expected, "cold Graph vs separate gate/up");
+        CudaGraphExec separate;
+        if (capture(separate) != fused_nodes + 1)
+            throw std::runtime_error("Gated MMQ should remove one CUDA Graph node");
+
+        graph.nextn_hidden = -1;
+        OpTrace fused_trace;
+        execute(&fused_trace);
+        compare(ctx.download(output), expected, "eager vs separate gate/up");
+        auto bytes = [](const OpTrace& trace) {
+            int64_t total = 0;
+            for (const auto& op : trace.ops) total += op.bytes;
+            return total;
+        };
+        if (bytes(reference_trace) - bytes(fused_trace) != int64_t{16} * rows * kInter)
+            throw std::runtime_error("Gated MMQ OpTrace did not account for the removed FP32 intermediate");
+
+        CudaGraphExec warm;
+        if (capture(warm) != fused_nodes)
+            throw std::runtime_error("Gated MMQ warm capture changed the graph node count");
+        const auto updated = rand_f32({rows, kInput}, rng);
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(x.ptr(), updated.storage.data(), x.nbytes(),
+                                           cudaMemcpyHostToDevice, ctx.stream()));
+        separate.launch(ctx.stream());
+        const auto updated_expected = ctx.download(output);
+        cold.launch(ctx.stream());
+        compare(ctx.download(output), updated_expected, "cold Graph replay with new input");
+        warm.launch(ctx.stream());
+        compare(ctx.download(output), updated_expected, "warm Graph replay with new input");
+    }
+    arena.reset(mark);
+}
+
+}  // namespace
+
+void test_wave_d_gated_mmq(CudaContext& ctx) {
+    auto& arena = ctx.scratch_arena();
+    const auto mark = arena.mark();
+    const int crossover = ctx.mmq_crossover_m();
+    ctx.set_mmq_crossover_m(4);
+    std::mt19937_64 rng(502);
+    const auto down = make_gated_weight<BlockQ5_K>(ctx, rng, DType::Q5_K, kInput, kInter);
+    auto check = [&]<class Block>(DType dtype) {
+        const auto dtype_mark = arena.mark();
+        const auto gate = make_gated_weight<Block>(ctx, rng, dtype, 2 * kInter, kInput);
+        check_gated_ir(ctx, rng, gate, down, 65, OpKind::FUSED_ADD_RMSNORM_LINEAR, false, true);
+        check_gated_ir(ctx, rng, gate, down, 5, OpKind::FUSED_RMSNORM_LINEAR, false, false);
+        check_gated_ir(ctx, rng, gate, down, 5, OpKind::LINEAR, false, false);
+        check_gated_ir(ctx, rng, gate, down, 5, OpKind::LINEAR, true, true);
+        arena.reset(dtype_mark);
+    };
+    check.operator()<BlockQ4_KA>(DType::Q4_KA);
+    check.operator()<BlockQ4_K>(DType::Q4_K);
+    check.operator()<BlockQ4_A>(DType::Q4_A);
+    check.operator()<BlockQ5_K>(DType::Q5_K);
+    check.operator()<BlockQ6_K>(DType::Q6_K);
+    check.operator()<BlockQ6_A>(DType::Q6_A);
+    check.operator()<BlockQ8_A>(DType::Q8_A);
+    ctx.set_mmq_crossover_m(crossover);
+    arena.reset(mark);
+    std::cout << "  [PASS] Wave D-2 gated MMQ eager, cold capture and Graph replay parity\n";
+}
+
+}  // namespace fusionrt::test
+#endif

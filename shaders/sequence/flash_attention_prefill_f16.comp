@@ -1,0 +1,77 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint HEAD_DIM = 512u;
+layout(std430, binding = 0) readonly buffer Q { vec2 q[]; };
+layout(std430, binding = 1) readonly buffer KCache { uint k_cache[]; };
+layout(std430, binding = 2) readonly buffer VCache { uint v_cache[]; };
+layout(std430, binding = 3) writeonly buffer O { vec2 o[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int num_q_heads;
+    int num_kv_heads;
+    int head_dim;
+    int start_pos;
+    int kv_len;
+    int kv_dtype;
+    int window;
+    int causal;
+    float scale;
+} pc;
+
+const uint LANES = 32u;
+const uint PAIRS = HEAD_DIM / 2u;
+const uint VALUES = PAIRS / LANES;
+const uint KEY_TILE = 4u;
+
+void main() {
+    uint qh = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= uint(pc.M)) return;
+
+    uint kvh = qh / uint(pc.num_q_heads / pc.num_kv_heads);
+    uint lane = gl_SubgroupInvocationID;
+    uint q_base = (row * uint(pc.num_q_heads) + qh) * PAIRS + lane;
+    uint stride = uint(pc.num_kv_heads) * PAIRS;
+    uint kv_base = kvh * PAIRS + lane;
+    uint pos = uint(pc.start_pos) + row;
+    uint first = pc.window > 0 ? pos + 1u - min(uint(pc.window), pos + 1u) : 0u;
+    uint last = pc.causal != 0 ? min(uint(pc.kv_len), pos + 1u) : uint(pc.kv_len);
+
+    vec2 query[VALUES], accum[VALUES];
+    for (uint i = 0u; i < VALUES; ++i) {
+        query[i] = q[q_base + i * LANES] * pc.scale;
+        accum[i] = vec2(0.0);
+    }
+    float max_score = uintBitsToFloat(0xff800000u);
+    float mass = 0.0;
+    for (uint tile = first; tile < last; tile += KEY_TILE) {
+        uint keys = min(KEY_TILE, last - tile);
+        uint base = kv_base + tile * stride;
+        vec4 dots = vec4(0.0);
+        for (uint k = 0u; k < keys; ++k)
+            for (uint i = 0u; i < VALUES; ++i)
+                dots[k] += dot(query[i], unpackHalf2x16(k_cache[base + k * stride + i * LANES]));
+        vec4 scores = subgroupAdd(dots);
+        float next_max = max_score;
+        for (uint k = 0u; k < keys; ++k) next_max = max(next_max, scores[k]);
+        float previous = mass > 0.0 ? exp(max_score - next_max) : 0.0;
+        max_score = next_max;
+        mass *= previous;
+        vec4 weight = exp(scores - next_max);
+        for (uint k = 0u; k < keys; ++k) mass += weight[k];
+
+        for (uint i = 0u; i < VALUES; ++i) {
+            vec2 result = previous * accum[i];
+            for (uint k = 0u; k < keys; ++k)
+                result += weight[k] * unpackHalf2x16(v_cache[base + k * stride + i * LANES]);
+            accum[i] = result;
+        }
+    }
+
+    float inv_mass = first < last ? 1.0 / mass : 0.0;
+    for (uint i = 0u; i < VALUES; ++i) o[q_base + i * LANES] = accum[i] * inv_mass;
+}

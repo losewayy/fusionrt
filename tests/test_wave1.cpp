@@ -82,6 +82,18 @@ void test_vulkan_dense_kv_reset() {
 }  // namespace
 
 void test_wave1_inputs() {
+    const CostHardware hw{.sm_count = 46, .hbm_bw_gbps = 600, .int8_tc_tflops = 30,
+                          .l2_bytes = 32 * 1024 * 1024};
+    cost_detail::MmqResidency residency{65536, 48, 16, 1024};
+    residency.registers_per_thread.fill(64);
+    constexpr auto small_tile = MmqTileConfig::M128N64;
+    constexpr auto large_tile = MmqTileConfig::M128N128;
+    constexpr unsigned menu = (1u << static_cast<unsigned>(small_tile)) | (1u << static_cast<unsigned>(large_tile));
+    // The large tile launches only 32 CTAs across 46 SMs.
+    require(select_mmq_tile(hw, 128, 4096, 4096, sizeof(BlockQ4_KA), true, true,
+                            menu, nullptr, DType::Q4_KA, &residency) == small_tile,
+            "MMQ residency overestimated active warps for an underfilled grid");
+
     test_adaptive_tier23();
     require(fp32_to_fp16(1.f + std::ldexp(1.f, -11)) == 0x3c00 &&
             fp32_to_fp16(1.f + 3 * std::ldexp(1.f, -11)) == 0x3c02 &&
@@ -186,12 +198,94 @@ void test_wave1_inputs() {
 }
 
 #ifdef FUSIONRT_ENABLE_CUDA
+static void test_wave_d_codec_prefill(CudaContext& ctx) {
+    constexpr int max_rows = 65, N = 19, K = 768;
+    auto& arena = ctx.scratch_arena();
+    const auto mark = arena.mark();
+    std::mt19937_64 rng(733);
+    const auto hx = rand_f32({max_rows, K}, rng);
+    const auto x = ctx.upload(hx, false);
+    const auto q = arena.alloc_tensor({max_rows, K}, DType::Q8_1);
+    const auto out = arena.alloc_tensor({max_rows, N}, DType::F32);
+    cuda_ops::quantize_x_q8_1(x.ptr<float>(), nullptr, nullptr, nullptr, q.ptr(), max_rows, K, 0, ctx.stream());
+    const auto hq = ctx.download(q);
+    std::vector<float> rounded(max_rows * K);
+    for (size_t i = 0; i < rounded.size(); ++i) {
+        const auto& b = hq.data<BlockQ8_1>()[i / 32];
+        rounded[i] = b.d * reinterpret_cast<const int8_t*>(b.qs)[i % 32];
+    }
+    double max_mmq = 0, max_fp32 = 0, max_verify = 0;
+    for (const auto type : {DType::Q3_K, DType::IQ2_XXS, DType::IQ2_XS, DType::IQ3_XXS, DType::IQ3_S}) {
+        HostTensor packed({N, K}, type);
+        const auto block_bytes = dtype_type_size(type);
+        for (auto& b : packed.storage) b = static_cast<uint8_t>(rng());
+        for (size_t off = 0; off < packed.storage.size(); off += block_bytes) {
+            const auto scale = fp32_to_fp16(0.001f + 0.0002f * static_cast<float>(off / block_bytes % 7));
+            std::memcpy(packed.storage.data() + off + (type == DType::Q3_K ? 108 : 0), &scale, sizeof(scale));
+        }
+        const auto expanded = model_io::to_f32_host(packed);
+        const auto weight = ctx.upload(packed, false);
+        auto dispatch = [&](int rows, bool verify) {
+            dispatch_linear(ctx, x.ptr<float>(), weight, out.ptr<float>(), rows, N, K, true, verify);
+        };
+        for (const int rows : {1, 8, 16, 23, max_rows}) {
+            const bool verify = rows <= 8;
+            CudaGraphExec graph;
+            graph.capture(ctx.stream(), [&] { dispatch(rows, verify); });
+            graph.launch(ctx.stream());
+            const auto actual = ctx.download(out);
+            std::vector<float> ref(rows * N), fp32(rows * N);
+            for (int m = 0; m < rows; ++m) for (int n = 0; n < N; ++n) {
+                const float* wf = expanded.data<float>() + n * K;
+                fp32[m * N + n] = static_cast<float>(codec_reference_dot(wf, hx.data<float>() + m * K, K));
+                ref[m * N + n] = verify ? fp32[m * N + n] :
+                    static_cast<float>(codec_reference_dot(wf, rounded.data() + m * K, K));
+            }
+            const std::span<const float> got(actual.data<float>(), ref.size());
+            require_codec_close(type, "production MMQ or verify vs FP64", got, ref);
+            if (verify) max_verify = std::max(max_verify, codec_rel_l2(got, fp32));
+            else {
+                max_mmq = std::max(max_mmq, codec_rel_l2(got, ref));
+                max_fp32 = std::max(max_fp32, codec_rel_l2(got, fp32));
+            }
+        }
+    }
+    require(max_fp32 < 0.012, "Codec MMQ activation quantization exceeded the FP32 error budget");
+    arena.reset(mark);
+    std::cout << "  [PASS] Wave D five codec prefill/verify Graph cases, relative L2 MMQ/Q8_1=" << max_mmq
+              << " MMQ/FP32=" << max_fp32 << " verify/FP32=" << max_verify << '\n';
+}
+
 void test_wave1_cuda(CudaContext& ctx) {
+    test_wave_d_codec_prefill(ctx);
 #ifdef FUSIONRT_ENABLE_VULKAN
     test_vulkan_v1(ctx);
 #endif
     auto& arena = ctx.scratch_arena();
-    const size_t mark = arena.mark();
+    const auto mark = arena.mark();
+    const auto rejects = [](auto&& op) {
+        try {
+            op();
+        } catch (const std::exception&) {
+            return true;
+        }
+        return false;
+    };
+    {
+        const auto foreign = ctx.weight_arena().mark();
+        require(rejects([&] { arena.reset(foreign); }), "CUDA arena accepted a foreign mark");
+        require(rejects([&] { arena.alloc(1, 0); }) && rejects([&] { arena.alloc(1, 3); }),
+                "CUDA arena accepted invalid alignment");
+        arena.alloc(1);
+        const auto discarded = arena.mark();
+        require(rejects([&] { arena.alloc(std::numeric_limits<size_t>::max()); }),
+                "CUDA arena accepted an overflowing allocation");
+        arena.reset(mark);
+        arena.alloc(1);
+        require(rejects([&] { arena.reset(discarded); }), "CUDA arena accepted a discarded mark after address reuse");
+        arena.reset(mark);
+    }
+
     const auto ids = [&] {
         HostTensor tokens({3}, DType::I32);
         const int32_t values[] = {-1, 1, 2};
@@ -303,6 +397,21 @@ void test_wave1_cuda(CudaContext& ctx) {
     model.init_synthetic(ctx);
     const std::vector<int32_t> prompt{5,6,7};
     const auto reference_ids = model.generate_cuda(ctx, prompt, 8);
+    {
+        CudaContext foreign(ctx.info().device_id, 0, 0);
+        require(rejects([&] { model.forward_token_cuda(foreign, prompt.front(), 0); }),
+                "CUDA model accepted a different runtime context on the same device");
+        auto result = std::async(std::launch::async, [&] {
+            CUcontext before = nullptr, after = nullptr;
+            FUSIONRT_CU_CHECK(cuCtxGetCurrent(&before));
+            auto tokens = model.generate_cuda(ctx, prompt, 8);
+            FUSIONRT_CU_CHECK(cuCtxGetCurrent(&after));
+            require(before == after, "CUDA execution did not restore the worker thread context");
+            return tokens;
+        });
+        require(result.get() == reference_ids, "Moving CUDA execution to a worker thread changed token IDs");
+    }
+
     auto& instantiate = CudaReviewTestAccess::instantiate(CudaReviewTestAccess::graph(model));
     const auto original = instantiate;
     instantiate = [](cudaGraphExec_t*, cudaGraph_t) { return cudaErrorMemoryAllocation; };

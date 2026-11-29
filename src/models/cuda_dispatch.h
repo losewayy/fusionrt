@@ -7,18 +7,39 @@
 
 namespace fusionrt {
 
+enum class CudaLinearExecution {
+    Unobserved, Fp32Simt, Fp16Tensor, Bf16Tensor, CublasFp16, CublasSgemm, CublasBf16x9,
+    Int8Tensor, Dp4a, Mixed
+};
+
+struct CudaLinearObservation {
+    CudaLinearExecution execution = CudaLinearExecution::Unobserved;
+    bool batched = false;
+    bool fused_rotation = false;
+
+    static void record(CudaLinearObservation* out, CudaLinearExecution value) {
+        if (!out) return;
+        if (out->execution == CudaLinearExecution::Unobserved) out->execution = value;
+        else if (out->execution != value) out->execution = CudaLinearExecution::Mixed;
+    }
+};
+
 using DecodeGemv = decltype(&cuda_ops::gemv_q4_a_q8_1);
 using PrefillMmq = decltype(&cuda_ops::mmq_q4_a_q8_1);
 DecodeGemv decode_gemv(DType dtype);
 PrefillMmq prefill_mmq(DType dtype);
 bool use_codec_mmq(const CudaContext& ctx, int rows, bool allow_prefill);
+bool use_batched_q8_1(const CudaContext& ctx, const Tensor& w, int rows, int cols, bool use_fused, bool verify);
+bool use_hadamard_q8_1(const CudaContext& ctx, const Tensor& w, int rows, bool use_fused, bool verify);
 void dispatch_linear(CudaContext& ctx, const float* x, const Tensor& w, float* y, int M, int N, int K,
-                     bool use_fused, bool verify = false);
+                     bool use_fused, bool verify = false, CudaLinearObservation* observed = nullptr);
+bool try_dense_ple_prefill(CudaContext& ctx, const float* x, const Tensor& w, float* y, int M, int N, int K,
+                           CudaLinearObservation* observed = nullptr);
 void dispatch_rmsnorm_linear(CudaContext& ctx, const float* x, const Tensor& norm_w, const Tensor& w,
-                             float* y, int M, int N, int K, float eps, bool use_fused, bool verify = false);
+                             float* y, int M, int N, int K, float eps, bool use_fused, bool verify = false, CudaLinearObservation* observed = nullptr);
 void dispatch_add_rmsnorm_linear(CudaContext& ctx, const float* a, const float* b,
                                  const Tensor& norm_w, const Tensor& w,
-                                 float* res_out, float* y, int M, int N, int K, float eps, bool use_fused, bool verify = false);
+                                 float* res_out, float* y, int M, int N, int K, float eps, bool use_fused, bool verify = false, CudaLinearObservation* observed = nullptr);
 
 inline Tensor cuda_scratch(CudaContext& ctx, std::initializer_list<int64_t> shape, DType dtype = DType::F32) {
     Tensor t = Tensor::make_contiguous(shape, dtype, Backend::CUDA);

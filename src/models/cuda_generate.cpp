@@ -15,6 +15,10 @@ namespace fusionrt {
 std::vector<float> FusionModel::prefill_cached_cuda(CudaContext& ctx, const std::vector<int32_t>& prompt,
                                                     bool use_fused, int* prefilled_tokens, LayerTrace* trace,
                                                     OpTrace* op_trace, const std::atomic_bool* cancel) {
+    const std::lock_guard lock(cuda_mutex_);
+    require_cuda_context(ctx);
+    const auto runtime = ctx.lock_runtime();
+    const auto device = ctx.activate();
     sessions_->require_loaded();
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
     if (prompt.empty()) throw std::invalid_argument("Prompt is empty");
@@ -64,11 +68,23 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                                                 int max_new_tokens, bool use_fused, bool use_graph,
                                                 GenerationStats* stats, bool keep_state, int start_pos,
                                                 int32_t stop_eos_id, const GenerationOptions& options) {
+    auto* draft = options.draft_model;
+    std::unique_lock lock(cuda_mutex_, std::defer_lock);
+    std::unique_lock<std::recursive_mutex> draft_lock;
+    if (draft && draft != this) {
+        draft_lock = std::unique_lock(draft->cuda_mutex_, std::defer_lock);
+        std::lock(lock, draft_lock);
+        draft->require_cuda_context(ctx);
+    } else {
+        lock.lock();
+    }
+    require_cuda_context(ctx);
+    const auto runtime = ctx.lock_runtime();
+    const auto device = ctx.activate();
     sessions_->require_loaded();
     options.sampling.validate();
     const auto cancelled = [&] { return options.cancel && options.cancel->load(std::memory_order_relaxed); };
     if (max_new_tokens < 0 || start_pos < 0) throw std::invalid_argument("Invalid generation length or start position");
-    auto* draft = options.draft_model;
     const auto* json = options.json_constraint;
     if (json && json->vocab_size() != static_cast<size_t>(cfg_.vocab_size))
         throw std::invalid_argument("JSON constraint vocabulary does not match model");
@@ -241,11 +257,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         }
     } else {
         auto& spec_arena = ctx.scratch_arena();
-        struct RestoreArena {
-            CudaArena& arena;
-            size_t mark;
-            ~RestoreArena() { arena.reset(mark); }
-        } restore{spec_arena, spec_arena.mark()};
+        auto restore = spec_arena.scoped_rewind();
         auto verify = executor_->begin_verify(ctx, native_mtp, use_graph, batch_limit);
         const bool profile_verify = native_mtp && std::getenv("FUSIONRT_MTP_PROFILE");
         const bool time_verify = profile_verify || auto_mtp_depth;
@@ -452,7 +464,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 }
                 if (auto_mtp_depth) {
                     if (target_snapshot) ctx.synchronize();
-                    depth_controller.observe_rewind(pos - kept, std::chrono::duration<double, std::milli>(
+                    depth_controller.observe_rewind(kept - start, std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - rewind_start).count());
                 }
                 mtp_pos = std::min(mtp_pos, kept);
@@ -523,12 +535,15 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
 
 std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int pp, int tg, int reps, bool use_graph,
                                                            OpTrace* trace, int decode_prefix) {
+    const std::lock_guard lock(cuda_mutex_);
+    require_cuda_context(ctx);
+    const auto runtime = ctx.lock_runtime();
+    const auto device = ctx.activate();
     if (decode_prefix < 0 || tg < 0 || decode_prefix > cfg_.dense.max_seq_len - tg) {
         throw std::invalid_argument("Decode benchmark exceeds model context");
     }
     using Clock = std::chrono::steady_clock;
-    auto& arena = ctx.scratch_arena();
-    size_t mark = arena.mark();
+    auto scratch = ctx.scratch_arena().scoped_rewind();
     std::mt19937 rng(42);
     std::uniform_int_distribution<int32_t> token_id(0, cfg_.vocab_size - 1);
     std::vector<int32_t> prompt(pp), steps(tg), prefix(decode_prefix);
@@ -570,8 +585,8 @@ std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int
                 s.prefill_tok_per_s = 1000.0 * pp / s.prefill_ms;
             }
         }
-        arena.reset(mark);
         executor_->clear_bench_graph(*bench);
+        scratch.rewind();
     }
 
     if (tg > 0) {
@@ -592,11 +607,15 @@ std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int
             }
             // Decode only overwrites KV after the prefix. GDN state must be restored in place.
             sessions_->upload_recurrent(ctx, recurrent_prefix);
+            if (use_graph && executor_->bench_decode_needs_capture(ctx, *bench, decode_prefix))
+                capture(decode_prefix, false);
             auto start = Clock::now();
             for (int pos = 0; pos < tg; ++pos) {
                 host_args[0] = steps[pos];
                 host_args[1] = decode_prefix + pos;
                 host_args[2] = decode_prefix + pos + 1;
+                if (use_graph && pos && executor_->bench_decode_needs_capture(ctx, *bench, decode_prefix + pos))
+                    capture(decode_prefix + pos, false);
                 if (use_graph) executor_->launch_bench(ctx, *bench);
                 else executor_->bench_decode(ctx, *bench, decode_prefix + pos, false);
                 ctx.synchronize();
@@ -610,7 +629,8 @@ std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int
         }
         executor_->clear_bench_graph(*bench);
     }
-    arena.reset(mark);
+    bench.reset();
+    scratch.rewind();
     if (trace) {
         sessions_->reset_kv_and_state(ctx, false);
         if (tg > 0) {
