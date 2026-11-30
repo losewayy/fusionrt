@@ -168,7 +168,8 @@ void test_wave3() {
         const auto scores = recurrent.forward_prefill_cuda(ctx, ids, 0);
         return std::vector<double>(scores.begin(), scores.end());
     };
-    expect_close(appended, fresh(extended), 1e-5, 1e-5, "Hybrid appending cached state");
+    // Fresh M>=4 GDN prefill uses paired-BF16 chunked MMA (2^-15 precision) vs FP32 step replay.
+    expect_close(appended, fresh(extended), 5e-5, 5e-5, "Hybrid appending cached state");
     expect_close(reset, fresh(branched), 1e-5, 1e-5, "Hybrid divergence resets cached state");
 #endif
 }
@@ -280,7 +281,8 @@ void test_cuda_session_slots() {
         }
         model.reset_kv_and_state(ctx);
         const auto cold = model.forward_prefill_cuda(ctx, b, 0);
-        expect_close(forked, {cold.begin(), cold.end()}, 1e-5, 1e-5,
+        // Cold M=157 uses paired-BF16 chunked GDN (2^-15 precision) across 3 layers vs FP32 step replay.
+        expect_close(forked, {cold.begin(), cold.end()}, 1e-4, 1e-4,
                      "Hybrid GDN turn checkpoint fork against cold prefill");
     }
     ctx.weight_arena().reset(mark);

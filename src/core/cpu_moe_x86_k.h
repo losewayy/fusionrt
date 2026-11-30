@@ -351,19 +351,27 @@ void basis_q8_rows(const uint8_t* w, const CpuQ8Small* const* input, int cols, f
         low_bit_q8_rows<Type, Vnni, Rows>(w, input, cols, result);
     } else {
         using Basis = IntegerWeightBasis<Type>;
-        static_assert(Basis::kMmqScaleSize == 32);
+        static_assert(Basis::kMmqScaleSize == 32 || (Basis::kMmqScaleSize == 16 && !Basis::kAffine));
         float accum[Rows]{};
         for (int block = 0; block < cols; block += Basis::kBlockSize, w += Basis::kBlockBytes) {
             for (int first = 0; first < Basis::kBlockSize; first += 32) {
-                const auto scale = Basis::group_params(w, first);
+                const auto lo = Basis::group_params(w, first);
+                const float hi_scale = Basis::kMmqScaleSize == 16 ? Basis::group_params(w, first + 16).scale : 0.f;
                 const auto bytes = _mm256_set_m128i(basis16<Type>(w, first + 16), basis16<Type>(w, first));
                 const auto magnitude = _mm256_abs_epi8(bytes);
                 for (int row = 0; row < Rows; ++row) {
                     const auto& x = input[row][(block + first) / 32];
-                    const int dot = dot_signed_bytes<Vnni>(bytes, magnitude, x.values);
-                    if constexpr (Basis::kAffine)
-                        accum[row] += x.scale * (scale.scale * dot + scale.offset * x.sum);
-                    else accum[row] += (scale.scale * x.scale) * static_cast<float>(dot);
+                    if constexpr (Basis::kMmqScaleSize == 16) {
+                        const auto dot = dot_unsigned_halves<Vnni>(
+                            magnitude, _mm256_sign_epi8(load_bytes(x.values), bytes));
+                        accum[row] += (lo.scale * x.scale) * static_cast<float>(dot[0]) +
+                                      (hi_scale * x.scale) * static_cast<float>(dot[1]);
+                    } else {
+                        const int dot = dot_signed_bytes<Vnni>(bytes, magnitude, x.values);
+                        if constexpr (Basis::kAffine)
+                            accum[row] += x.scale * (lo.scale * dot + lo.offset * x.sum);
+                        else accum[row] += (lo.scale * x.scale) * static_cast<float>(dot);
+                    }
                 }
             }
         }

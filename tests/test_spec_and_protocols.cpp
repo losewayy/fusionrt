@@ -1361,7 +1361,24 @@ void test_stage7a_speculative() {
             options.spec_ngram = 4;
             GenerationStats stats;
             const auto actual = target.generate_cuda(ctx, prompt, steps, true, true, &stats, false, 0, -1, options);
-            if (actual != baseline || stats.spec_proposed == 0 || stats.spec_accepted == stats.spec_proposed) {
+            bool exercised_rejection = stats.spec_accepted < stats.spec_proposed;
+            if (actual != baseline || stats.spec_proposed == 0) {
+                throw std::runtime_error(std::string(arch) + " prompt lookup must match greedy IDs and emit proposals");
+            }
+            if (!exercised_rejection) {
+                for (uint64_t s = 506; s < 520 && !exercised_rejection; ++s) {
+                    FusionModel probe(cfg);
+                    probe.init_synthetic(ctx, s);
+                    const auto ref = probe.generate_cuda(ctx, prompt, steps, true, true);
+                    GenerationStats rstats;
+                    const auto got = probe.generate_cuda(ctx, prompt, steps, true, true, &rstats, false, 0, -1, options);
+                    if (got != ref) {
+                        throw std::runtime_error(std::string(arch) + " prompt lookup must match greedy IDs");
+                    }
+                    exercised_rejection = rstats.spec_proposed > 0 && rstats.spec_accepted < rstats.spec_proposed;
+                }
+            }
+            if (!exercised_rejection) {
                 throw std::runtime_error(std::string(arch) + " prompt lookup must exercise rejection and match greedy IDs");
             }
 

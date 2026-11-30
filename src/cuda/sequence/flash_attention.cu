@@ -466,14 +466,18 @@ __global__ void k_gqa_prefill_tiled(
                     next_max = fmaxf(next_max, scores[t + j]);
                 }
             }
-            float rescale = __expf(max_score - next_max);
+            const auto exp_fn = [](float x) {
+                if constexpr (std::is_same_v<Cache, float>) return expf(x);
+                else return __expf(x);
+            };
+            float rescale = exp_fn(max_score - next_max);
             max_score = next_max;
             sum *= rescale;
             #pragma unroll
             for (int d = 0; d < DP; ++d) o_reg[d] *= rescale;
             #pragma unroll
             for (int t = 0; t < BKV; ++t) {
-                float p = __expf(scores[t] - max_score);
+                float p = exp_fn(scores[t] - max_score);
                 sum += p;
                 #pragma unroll
                 for (int d = 0; d < DP; ++d) o_reg[d] = fmaf(p, value_at(t, d * 32 + lane), o_reg[d]);

@@ -961,7 +961,7 @@ bool try_codebook_gemv(const float* x, const uint8_t* w, DType type, float* y,
     // Q3_K already unpacks one byte into several dot terms in the single-row path.
     if (M > 8 || (M == 1 && type == DType::Q3_K)) return false;
     return visit_weight_codec(type, [&]<class Codec> {
-        if constexpr (Codec::kHasInt8Sub32) return false;
+        if constexpr (Codec::kHasInt8Sub32 || Codec::kFloatOnly) return false;
         else {
             launch_packed_gemv_f32<Codec>(x, w, y, M, N, K, stream);
             return true;

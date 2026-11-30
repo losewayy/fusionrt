@@ -183,7 +183,10 @@ void execute_ir_graph_cuda(
         ple = cuda_scratch(ctx, {M, cols});
         auto ple_scratch = scratch.scoped_rewind();
         auto projected = cuda_scratch(ctx, {M, cols});
-        dispatch_linear(ctx, x_input.ptr<float>(), *g.gemma_inputs.projection, projected.ptr<float>(), M, cols, H, use_fused, verify, prep ? &prep->linear : nullptr);
+        if (!use_fused || verify || !try_dense_ple_prefill(ctx, x_input.ptr<float>(), *g.gemma_inputs.projection,
+                projected.ptr<float>(), M, cols, H, prep ? &prep->linear : nullptr))
+            dispatch_linear(ctx, x_input.ptr<float>(), *g.gemma_inputs.projection, projected.ptr<float>(),
+                M, cols, H, use_fused, verify, prep ? &prep->linear : nullptr);
         cuda_ops::embed_lookup_f32(embedding->ptr(), embedding->dtype, token_ids.ptr<int32_t>(),
                                   ple.ptr<float>(), M, cols, static_cast<int>(embedding->shape[0]), ctx.stream());
         // Absorb the 1/sqrt(H) projection scale into the RMSNorm epsilon.
@@ -393,7 +396,7 @@ void execute_ir_graph_cuda(
                 break;
             }
             case OpKind::FUSED_RMSNORM_RESIDUAL: {
-                auto& out = get_out_buf(node.out, node.output_cols, rows);
+                Tensor& out = get_out_buf(node.out, node.output_cols, rows);
                 cuda_ops::rmsnorm_residual_f32(bufs[node.inputs[1]].ptr<float>(), node.norm_weight->ptr<float>(),
                     bufs[node.inputs[0]].ptr<float>(), out.ptr<float>(), rows, node.output_cols,
                     node.norm_eps, node.output_scale, ctx.stream());
