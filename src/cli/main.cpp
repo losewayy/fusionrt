@@ -664,7 +664,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             if (!header.load(path, &err, false)) throw std::runtime_error(err);
             for (const auto& t : header.tensors()) sizes.add(t.dtype, t.shape, t.nbytes);
         } else {
-            SafetensorsFile sf;
+            SafetensorsArchive sf;
             if (!sf.load(path, &err)) throw std::runtime_error(err);
             for (const auto& t : sf.tensors()) sizes.add(t.dtype, t.shape, t.end - t.begin);
         }

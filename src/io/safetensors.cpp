@@ -209,4 +209,67 @@ bool SafetensorsFile::write(const std::string& path,
     }
 }
 
+bool SafetensorsArchive::load(const std::string& path, std::string* err) try {
+    namespace fs = std::filesystem;
+    auto utf8 = [](const fs::path& p) {
+        const auto s = p.u8string();
+        return std::string(s.begin(), s.end());
+    };
+    fs::path source(std::u8string(path.begin(), path.end()));
+    if (fs::is_directory(source)) {
+        const auto shard_index = source / "model.safetensors.index.json";
+        source = fs::exists(shard_index) ? shard_index : source / "model.safetensors";
+    }
+    SafetensorsArchive loaded;
+    auto add = [&](size_t file, const SafetensorsEntry& t) {
+        loaded.index_.emplace(t.name, Location{file, loaded.tensors_.size()});
+        loaded.tensors_.push_back(t);
+    };
+    if (source.extension() != ".json") {
+        auto& file = loaded.files_.emplace_back();
+        if (!file.load(utf8(source), err)) return false;
+        for (const auto& tensor : file.tensors()) add(0, tensor);
+    } else {
+        std::ifstream input(source, std::ios::binary | std::ios::ate);
+        const auto size = input.tellg();
+        if (size <= 0 || size > 64 * 1024 * 1024)
+            throw std::runtime_error("Cannot open Safetensors index or index is too large");
+        std::string json(static_cast<size_t>(size), '\0');
+        input.seekg(0);
+        if (!input.read(json.data(), static_cast<std::streamsize>(json.size())))
+            throw std::runtime_error("Cannot read Safetensors index");
+        const auto document = JsonValue::parse(json);
+        const auto& index = document.as_object().at("weight_map").as_object();
+        if (index.empty()) throw std::runtime_error("Empty Safetensors weight_map");
+        std::map<fs::path, size_t> shards;
+        for (const auto& [name, value] : index) {
+            const auto relative = value.as_string();
+            const fs::path file(std::u8string(relative.begin(), relative.end()));
+            if (file.has_root_path() || file.has_parent_path() || file.extension() != ".safetensors")
+                throw std::runtime_error("Safetensors weight_map requires a shard filename: " + name);
+            const auto [it, insert] = shards.try_emplace(file, loaded.files_.size());
+            if (insert && !loaded.files_.emplace_back().load(utf8(source.parent_path() / file), err)) return false;
+            const auto* tensor = loaded.files_[it->second].find_tensor(name);
+            if (!tensor) throw std::runtime_error("Safetensors shard missing indexed tensor: " + name);
+            add(it->second, *tensor);
+        }
+    }
+    *this = std::move(loaded);
+    return true;
+} catch (const std::exception& e) {
+    if (err) *err = e.what();
+    return false;
+}
+
+const SafetensorsEntry* SafetensorsArchive::find_tensor(const std::string& name) const {
+    const auto it = index_.find(name);
+    return it == index_.end() ? nullptr : &tensors_[it->second.tensor];
+}
+
+HostTensor SafetensorsArchive::read_tensor(const std::string& name) const {
+    const auto it = index_.find(name);
+    if (it == index_.end()) throw std::runtime_error("Safetensors tensor not indexed: " + name);
+    return files_[it->second.file].read_tensor(name);
+}
+
 }  // namespace fusionrt

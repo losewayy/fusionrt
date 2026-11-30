@@ -1132,11 +1132,11 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
 }
 
 bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, LoadedModelRaw& out, std::string* err) try {
-    SafetensorsFile sf;
+    SafetensorsArchive sf;
     if (!sf.load(path, err)) return false;
 
-    std::filesystem::path p(std::u8string(path.begin(), path.end()));
-    std::filesystem::path cfg_path = p.parent_path() / "config.json";
+    const std::filesystem::path p(std::u8string(path.begin(), path.end()));
+    const auto cfg_path = (std::filesystem::is_directory(p) ? p : p.parent_path()) / "config.json";
     if (!std::filesystem::exists(cfg_path)) {
         if (err) *err = "Safetensors directory missing required config.json next to " + path;
         return false;

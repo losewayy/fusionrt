@@ -38,4 +38,19 @@ private:
     std::map<std::string, size_t> tensor_index_;
 };
 
+// A single file or a Hugging Face weight_map index. Tensor payloads are read on demand.
+class SafetensorsArchive {
+public:
+    bool load(const std::string& path, std::string* err = nullptr);
+    const std::vector<SafetensorsEntry>& tensors() const { return tensors_; }
+    const SafetensorsEntry* find_tensor(const std::string& name) const;
+    HostTensor read_tensor(const std::string& name) const;
+
+private:
+    struct Location { size_t file, tensor; };
+    std::vector<SafetensorsFile> files_;
+    std::vector<SafetensorsEntry> tensors_;
+    std::map<std::string, Location> index_;
+};
+
 }  // namespace fusionrt
