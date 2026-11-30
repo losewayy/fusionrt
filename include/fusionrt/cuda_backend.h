@@ -308,8 +308,9 @@ private:
     int acquire();
     void drop(int id);
     using SlotPage = std::pair<Table*, int>;
-    struct SpillPage { int device_id; std::vector<SlotPage> owners; };
-    std::vector<SpillPage> select_spill_pages(std::span<Table* const> paused, int count) const;
+    struct SpillPage { int device_id; std::vector<SlotPage> owners; bool keep_active = false; };
+    std::vector<SpillPage> select_spill_pages(std::span<Table* const> paused, int count,
+        const Table& active, int first, int requested, size_t host_free) const;
     static void publish_spilled_page(const SpillPage& page, int host_id);
     void spill_pages_to_host(CudaContext& ctx, std::span<const SpillPage> victims);
     void exchange_spilled_pages(CudaContext& ctx, Table& table, int requested, std::span<const SpillPage> victims);

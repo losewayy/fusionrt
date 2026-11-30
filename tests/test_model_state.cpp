@@ -402,6 +402,20 @@ void test_tiered_cuda_kv() {
         pool.ensure(ctx, std::span(&b_view, 1), b_slot, kKvPageTokens, kKvPageTokens, pause_a);
         if (byte(b_view) != 71 || pool.host_pages() != 2)
             throw std::runtime_error("Full-tier exchange must not overwrite another slot's shared prefix");
+
+        pool.truncate(a_slot, 0);
+        pool.truncate(b_slot, 0);
+        pool.truncate(c_slot, 0);
+        pool.ensure(ctx, std::span(&a_view, 1), a_slot, 0, kKvPageTokens);
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(page(a_view), 37, a_view.page_bytes(), ctx.stream()));
+        pool.fork(b_slot, a_slot, kKvPageTokens / 2);
+        pool.ensure(ctx, std::span(&b_view, 1), b_slot, kKvPageTokens / 2, kKvPageTokens, pause_a);
+        if (byte(b_view) != 37 || pool.spilled_pages(a_slot, kKvPageTokens) != 1 || pool.pages() != 1)
+            throw std::runtime_error("A fork should preserve the paused parent even with no spare device page for COW");
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(page(b_view), 63, b_view.page_bytes(), ctx.stream()));
+        const std::array pause_b{&b_slot};
+        pool.ensure(ctx, std::span(&a_view, 1), a_slot, kKvPageTokens, kKvPageTokens, pause_b);
+        if (byte(a_view) != 37) throw std::runtime_error("Copy-on-write changed the parent's saved KV bytes");
         std::cout << "  [PASS] " << dtype_name(dtype) << " KV shared-prefix spill and full-tier exchange\n";
     }
 }

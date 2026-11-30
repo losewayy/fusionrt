@@ -7,6 +7,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace fusionrt {
 
@@ -155,9 +156,17 @@ void CudaKvPool::drop(int id) {
     }
 }
 
-std::vector<CudaKvPool::SpillPage> CudaKvPool::select_spill_pages(std::span<Table* const> paused, int count) const {
+std::vector<CudaKvPool::SpillPage> CudaKvPool::select_spill_pages(std::span<Table* const> paused, int count,
+        const Table& active, int first, int requested, size_t host_free) const {
     std::vector<SpillPage> victims;
     std::unordered_map<int, std::vector<SlotPage>> shared;
+    std::unordered_set<int> active_writes;
+    if (host_free) {
+        for (int p = first; p < std::min(requested, static_cast<int>(active.pages_.size())); ++p) {
+            const int id = active.pages_[p];
+            if (id >= 0 && physical_[id].refs > 1) active_writes.insert(id);
+        }
+    }
     for (auto* table : paused) {
         for (int p = static_cast<int>(table->pages_.size()) - 1; p >= 0; --p) {
             const int id = table->pages_[p];
@@ -167,13 +176,21 @@ std::vector<CudaKvPool::SpillPage> CudaKvPool::select_spill_pages(std::span<Tabl
             else {
                 auto& owners = shared[id];
                 owners.emplace_back(table, p);
-                // A shared page is safe to move only if none of its owners is active.
                 if (owners.size() == refs) victims.push_back({id, std::move(owners)});
+                else if (host_free && owners.size() + 1 == refs && active_writes.contains(id)) {
+                    // Save the paused owners' old data, then let the active writer keep its device page.
+                    victims.push_back({id, std::move(owners), true});
+                    --host_free;
+                }
             }
-            if (victims.size() == static_cast<size_t>(count)) return victims;
+            if (victims.size() == static_cast<size_t>(count)) {
+                // A page retained by the active writer needs new host storage, not a tier exchange.
+                std::stable_partition(victims.begin(), victims.end(), [](const auto& page) { return page.keep_active; });
+                return victims;
+            }
         }
     }
-    throw KvVramExhausted("KV VRAM exhausted with too few pages owned only by paused slots");
+    throw KvVramExhausted("KV VRAM exhausted with too few spillable paused or copy-on-write pages");
 }
 
 void CudaKvPool::publish_spilled_page(const SpillPage& page, int host_id) {
@@ -350,9 +367,9 @@ void CudaKvPool::ensure(CudaContext& ctx, std::span<const CudaKvView> layers, Ta
             to_spill += remaining;
         }
         if (to_spill > 0) {
-            const auto victims = select_spill_pages(paused, to_spill);
-            const std::span<const SpillPage> batch(victims);
             const size_t host_free = (host_budget_bytes_ - host_bytes()) / page_bytes_;
+            const auto victims = select_spill_pages(paused, to_spill, table, first, requested, host_free);
+            const std::span<const SpillPage> batch(victims);
             const size_t spill = std::min(host_free, batch.size());
             exchange_spilled_pages(ctx, table, requested, batch.subspan(spill));
             spill_pages_to_host(ctx, batch.first(spill));
