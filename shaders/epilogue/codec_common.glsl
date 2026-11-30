@@ -127,7 +127,19 @@ float dequantize_affine(float scale, int quant, float bias) {
     return uintBitsToFloat(bits);
 }
 
-float dequantize_k45(uint b, uint i, bool has_high_bits) {
+// The GLSL lowering of IntegerWeightGroup: quantized weights are scale * q + offset.
+struct WeightSample {
+    int q;
+    float scale;
+    float offset;
+};
+
+bool weight_has_offset(int dtype) {
+    return dtype == DTYPE_Q4_1 || dtype == DTYPE_Q2_K || dtype == DTYPE_Q4_K ||
+           dtype == DTYPE_Q5_K || dtype == DTYPE_Q4_KA;
+}
+
+WeightSample weight_sample_k45(uint b, uint i, bool has_high_bits) {
     uint group = i / 32u;
     uvec2 scale_min = unpack_k_scale_min(b + 4u, group);
     uint low_offset = has_high_bits ? 48u : 16u;
@@ -136,8 +148,61 @@ float dequantize_k45(uint b, uint i, bool has_high_bits) {
     if (has_high_bits) {
         quant |= int(bitfieldExtract(read_u8(b + 16u + i % 32u), int(group), 1)) << 4;
     }
-    return dequantize_affine(codec_mul(read_f16(b), float(scale_min.x)), quant,
-                            codec_mul(read_f16(b + 2u), -float(scale_min.y)));
+    return WeightSample(quant,
+                                codec_mul(read_f16(b), float(scale_min.x)), codec_mul(read_f16(b + 2u), -float(scale_min.y)));
+}
+
+WeightSample weight_sample_mainline(int dtype, uint b, uint i) {
+    switch (dtype) {
+        case DTYPE_Q8_0: return WeightSample(read_i8(b + 2u + i), read_f16(b), 0.0);
+        case DTYPE_Q4_0: return WeightSample(read_nibble(b + 2u, i) - 8, read_f16(b), 0.0);
+        case DTYPE_Q4_1: return WeightSample(read_nibble(b + 4u, i),
+                                read_f16(b), read_f16(b + 2u));
+        case DTYPE_Q2_K: {
+            uint sm = read_u8(b + i / 16u);
+            return WeightSample(read_packed_k2(b + 16u, i),
+                                codec_mul(read_f16(b + 80u), float(sm & 15u)), codec_mul(read_f16(b + 82u), -float(sm >> 4u)));
+        }
+        case DTYPE_Q4_K: return weight_sample_k45(b, i, false);
+        case DTYPE_Q5_K: return weight_sample_k45(b, i, true);
+        case DTYPE_Q6_K: {
+            uint group = i / 32u;
+            uint low = read_u8(b + (i / 128u) * 64u + i % 64u);
+            int ql = int(bitfieldExtract(low, int(group / 2u % 2u) * 4, 4));
+            uint high = read_u8(b + 128u + (i / 128u) * 32u + i % 32u);
+            int qh = int(bitfieldExtract(high, int(group % 4u) * 2, 2));
+            float scale = codec_mul(read_f16(b + 208u), float(read_i8(b + 192u + i / 16u)));
+            return WeightSample((ql | (qh << 4)) - 32, scale, 0.0);
+        }
+        case DTYPE_Q4_A: {
+            uint group = i / 32u;
+            return WeightSample(read_nibble(b + 16u + group * 16u, i % 32u) - 8, read_f16(b + group * 2u), 0.0);
+        }
+        case DTYPE_Q8_A:
+            return WeightSample(read_i8(b + 16u + i), read_f16(b + (i / 32u) * 2u), 0.0);
+        case DTYPE_Q8_1:
+            return WeightSample(read_i8(b + i), uintBitsToFloat(w[(b + 32u) >> 2u]), 0.0);
+        case DTYPE_Q4_KA: {
+            uint group = i / 32u;
+            uint sm = (read_u16(b + 132u + group + group / 2u) >> ((group & 1u) * 4u)) & 4095u;
+            return WeightSample(read_nibble(b + group * 16u, i % 32u),
+                                codec_mul(read_f16(b + 128u), float(sm & 63u)), codec_mul(read_f16(b + 130u), -float(sm >> 6u)));
+        }
+        case DTYPE_Q6_A: {
+            uint group = i / 32u;
+            int low = read_nibble(b + group * 16u, i % 32u);
+            uint packed = read_u8(b + 128u + (group / 2u) * 16u + i % 16u);
+            int high = int(bitfieldExtract(packed, int(i / 16u % 4u) * 2, 2));
+            float scale = codec_mul(read_f16(b + 208u), float(read_i8(b + 192u + i / 16u)));
+            return WeightSample((low | (high << 4)) - 32, scale, 0.0);
+        }
+        default: return WeightSample(0, 0.0, 0.0);
+    }
+}
+
+float dequantize_k45(uint b, uint i, bool has_high_bits) {
+    const WeightSample v = weight_sample_k45(b, i, has_high_bits);
+    return dequantize_affine(v.scale, v.q, v.offset);
 }
 
 float dequantize_mainline(int dtype, uint b, uint i) {
@@ -147,50 +212,10 @@ float dequantize_mainline(int dtype, uint b, uint i) {
         case DTYPE_BF16: return read_bf16(b);
         case DTYPE_I32:  return float(int(w[b >> 2u]));
         case DTYPE_U8:   return float(read_u8(b));
-        case DTYPE_Q8_0: return codec_mul(read_f16(b), float(read_i8(b + 2u + i)));
-        case DTYPE_Q4_0: return codec_mul(read_f16(b), float(read_nibble(b + 2u, i) - 8));
-        case DTYPE_Q4_1: return dequantize_affine(read_f16(b), read_nibble(b + 4u, i), read_f16(b + 2u));
-        case DTYPE_Q2_K: {
-            uint sm = read_u8(b + i / 16u);
-            return dequantize_affine(codec_mul(read_f16(b + 80u), float(sm & 15u)),
-                                    read_packed_k2(b + 16u, i),
-                                    codec_mul(read_f16(b + 82u), -float(sm >> 4u)));
+        default: {
+            const WeightSample v = weight_sample_mainline(dtype, b, i);
+            return weight_has_offset(dtype) ? dequantize_affine(v.scale, v.q, v.offset) : codec_mul(v.scale, float(v.q));
         }
-        case DTYPE_Q4_K: return dequantize_k45(b, i, false);
-        case DTYPE_Q5_K: return dequantize_k45(b, i, true);
-        case DTYPE_Q6_K: {
-            uint group = i / 32u;
-            uint low = read_u8(b + (i / 128u) * 64u + i % 64u);
-            int ql = int(bitfieldExtract(low, int(group / 2u % 2u) * 4, 4));
-            uint high = read_u8(b + 128u + (i / 128u) * 32u + i % 32u);
-            int qh = int(bitfieldExtract(high, int(group % 4u) * 2, 2));
-            float scale = codec_mul(read_f16(b + 208u), float(read_i8(b + 192u + i / 16u)));
-            return codec_mul(scale, float((ql | (qh << 4)) - 32));
-        }
-        case DTYPE_Q4_A: {
-            uint group = i / 32u;
-            return codec_mul(read_f16(b + group * 2u), float(read_nibble(b + 16u + group * 16u, i % 32u) - 8));
-        }
-        case DTYPE_Q8_A:
-            return codec_mul(read_f16(b + (i / 32u) * 2u), float(read_i8(b + 16u + i)));
-        case DTYPE_Q8_1:
-            return codec_mul(uintBitsToFloat(w[(b + 32u) >> 2u]), float(read_i8(b + i)));
-        case DTYPE_Q4_KA: {
-            uint group = i / 32u;
-            uint sm = (read_u16(b + 132u + group + group / 2u) >> ((group & 1u) * 4u)) & 4095u;
-            return dequantize_affine(codec_mul(read_f16(b + 128u), float(sm & 63u)),
-                                    read_nibble(b + group * 16u, i % 32u),
-                                    codec_mul(read_f16(b + 130u), -float(sm >> 6u)));
-        }
-        case DTYPE_Q6_A: {
-            uint group = i / 32u;
-            int low = read_nibble(b + group * 16u, i % 32u);
-            uint packed = read_u8(b + 128u + (group / 2u) * 16u + i % 16u);
-            int high = int(bitfieldExtract(packed, int(i / 16u % 4u) * 2, 2));
-            float scale = codec_mul(read_f16(b + 208u), float(read_i8(b + 192u + i / 16u)));
-            return codec_mul(scale, float((low | (high << 4)) - 32));
-        }
-        default: return 0.0;
     }
 }
 
@@ -265,31 +290,32 @@ int ptq_dot_word(uvec3 words, uint i) {
 }
 #endif
 
-float dequantize_mxfp4(uint exponent, int quant) {
-    if (exponent >= 2u) return codec_mul(uintBitsToFloat((exponent - 1u) << 23u), float(quant));
+float dequantize_mxfp4(WeightSample v) {
+    const uint scale_bits = floatBitsToUint(v.scale);
+    if (scale_bits >= 0x00800000u) return codec_mul(v.scale, float(v.q));
 
     // E8M0 exponents 0 and 1 use a subnormal FP32 scale. Build the exact
     // product bits even on hardware that flushes FP32 subnormal operands.
-    uint magnitude = uint(abs(quant)) << (21u + exponent);
+    uint magnitude = uint(abs(v.q)) * scale_bits;
     uint bits = magnitude;
     if (magnitude >= 0x00800000u) {
         uint shift = uint(findMSB(magnitude) - 23);
         bits = ((shift + 1u) << 23u) | ((magnitude >> shift) & 0x007fffffu);
     }
-    return uintBitsToFloat(bits | (quant < 0 ? 0x80000000u : 0u));
+    return uintBitsToFloat(bits | (v.q < 0 ? 0x80000000u : 0u));
 }
 
-float dequantize_iq2_s(uint b, uint i) {
+WeightSample weight_sample_iq2_s(uint b, uint i) {
     uint sub = i / 8u;
     uint high = (read_u8(b + 66u + i / 32u) >> (2u * (sub % 4u))) & 3u;
     uvec2 grid = codec_grid[read_u8(b + 2u + sub) | (high << 8u)];
     uint scale = (read_u8(b + 74u + i / 32u) >> (4u * (i / 16u % 2u))) & 15u;
     float factor = codec_mul(read_f16(b), (0.5 + float(scale)) * 0.25);
-    return codec_mul(factor, float(codec_grid_byte(grid[i / 4u % 2u], i) * codec_sign(read_u8(b + 34u + sub), i % 8u)));
+    return WeightSample(codec_grid_byte(grid[i / 4u % 2u], i) * codec_sign(read_u8(b + 34u + sub), i % 8u), factor, 0.0);
 }
 
 // Mirrors WeightCodec<Format>::value in fusionrt/weight_codec.h.
-float dequantize_weight_codec(int dtype, uint b, uint i) {
+WeightSample weight_sample_codec(int dtype, uint b, uint i) {
     switch (dtype) {
         case DTYPE_Q3_K: {
             uint group = i / 16u;
@@ -298,7 +324,7 @@ float dequantize_weight_codec(int dtype, uint b, uint i) {
             int quant = read_packed_k2(b + 32u, i) -
                         (((read_u8(b + i % 32u) >> (i / 32u)) & 1u) == 0u ? 4 : 0);
             float scale = codec_mul(read_f16(b + 108u), float(int(low | (high << 4u)) - 32));
-            return codec_mul(scale, float(quant));
+            return WeightSample(quant, scale, 0.0);
         }
         case DTYPE_IQ2_XXS: {
             uint group = b + 2u + (i / 32u) * 8u;
@@ -308,7 +334,7 @@ float dequantize_weight_codec(int dtype, uint b, uint i) {
             uint signs = ksigns_iq2xs[(aux >> (7u * sub)) & 127u];
             float scale = codec_mul(read_f16(b), (0.5 + float(aux >> 28u)) * 0.25);
             int quant = codec_grid_byte(grid[i / 4u % 2u], i) * codec_sign(signs, i % 8u);
-            return codec_mul(scale, float(quant));
+            return WeightSample(quant, scale, 0.0);
         }
         case DTYPE_IQ2_XS: {
             uint packed = read_u16(b + 2u + (i / 8u) * 2u);
@@ -316,15 +342,15 @@ float dequantize_weight_codec(int dtype, uint b, uint i) {
             uint scale = (read_u8(b + 66u + i / 32u) >> (4u * (i / 16u % 2u))) & 15u;
             float factor = codec_mul(read_f16(b), (0.5 + float(scale)) * 0.25);
             int quant = codec_grid_byte(grid[i / 4u % 2u], i) * codec_sign(ksigns_iq2xs[packed >> 9u], i % 8u);
-            return codec_mul(factor, float(quant));
+            return WeightSample(quant, factor, 0.0);
         }
-        case DTYPE_IQ2_S: return dequantize_iq2_s(b, i);
+        case DTYPE_IQ2_S: return weight_sample_iq2_s(b, i);
         case DTYPE_IQ3_XXS: {
             uint aux = read_u32(b + 66u + (i / 32u) * 4u);
             uint grid = codec_grid[read_u8(b + 2u + i / 4u)].x;
             uint signs = ksigns_iq2xs[(aux >> (7u * (i / 8u % 4u))) & 127u];
             float scale = codec_mul(read_f16(b), (0.5 + float(aux >> 28u)) * 0.5);
-            return codec_mul(scale, float(codec_grid_byte(grid, i) * codec_sign(signs, i % 8u)));
+            return WeightSample(codec_grid_byte(grid, i) * codec_sign(signs, i % 8u), scale, 0.0);
         }
         case DTYPE_IQ3_S: {
             uint group = i / 32u;
@@ -333,31 +359,34 @@ float dequantize_weight_codec(int dtype, uint b, uint i) {
             uint scale = (read_u8(b + 106u + group / 2u) >> (4u * (group % 2u))) & 15u;
             float factor = codec_mul(read_f16(b), float(1u + 2u * scale));
             int quant = codec_grid_byte(codec_grid[index].x, i) * codec_sign(read_u8(b + 74u + i / 8u), i % 8u);
-            return codec_mul(factor, float(quant));
+            return WeightSample(quant, factor, 0.0);
         }
         case DTYPE_IQ4_NL:
-            return codec_mul(read_f16(b), float(kvalues_iq4nl[read_nibble(b + 2u, i)]));
+            return WeightSample(kvalues_iq4nl[read_nibble(b + 2u, i)], read_f16(b), 0.0);
         case DTYPE_IQ4_XS: {
             uint group = i / 32u;
             uint low = (read_u8(b + 4u + group / 2u) >> (4u * (group % 2u))) & 15u;
             uint high = (read_u16(b + 2u) >> (2u * group)) & 3u;
             float scale = codec_mul(read_f16(b), float(int(low | (high << 4u)) - 32));
-            return codec_mul(scale, float(kvalues_iq4nl[read_nibble(b + 8u + group * 16u, i % 32u)]));
+            return WeightSample(kvalues_iq4nl[read_nibble(b + 8u + group * 16u, i % 32u)], scale, 0.0);
         }
-        case DTYPE_MXFP4:
-            return dequantize_mxfp4(read_u8(b), kvalues_fp4[read_nibble(b + 1u, i)]);
+        case DTYPE_MXFP4: {
+            const uint e = read_u8(b);
+            const uint d = e < 2u ? 0x00200000u << e : (e - 1u) << 23u;
+            return WeightSample(kvalues_fp4[read_nibble(b + 1u, i)], uintBitsToFloat(d), 0.0);
+        }
         case DTYPE_TQ1_0: {
             float scale = read_f16(b + 52u);
-            if (i < 160u) return codec_mul(scale, float(codec_ternary(read_u8(b + i % 32u), i / 32u)));
-            if (i < 240u) return codec_mul(scale, float(codec_ternary(read_u8(b + 32u + (i - 160u) % 16u), (i - 160u) / 16u)));
-            return codec_mul(scale, float(codec_ternary(read_u8(b + 48u + (i - 240u) % 4u), (i - 240u) / 4u)));
+            if (i < 160u) return WeightSample(codec_ternary(read_u8(b + i % 32u), i / 32u), scale, 0.0);
+            if (i < 240u) return WeightSample(codec_ternary(read_u8(b + 32u + (i - 160u) % 16u), (i - 160u) / 16u), scale, 0.0);
+            return WeightSample(codec_ternary(read_u8(b + 48u + (i - 240u) % 4u), (i - 240u) / 4u), scale, 0.0);
         }
         case DTYPE_TQ2_0:
-            return codec_mul(read_f16(b + 64u), float(read_packed_k2(b, i) - 1));
+            return WeightSample(read_packed_k2(b, i) - 1, read_f16(b + 64u), 0.0);
         case DTYPE_Q2_0:
         case DTYPE_PQ2_0: {
             uint quant = (read_u8(b + 2u + i / 4u) >> (2u * (i % 4u))) & 3u;
-            return codec_mul(read_f16(b), float(int(quant) - 1));
+            return WeightSample(int(quant) - 1, read_f16(b), 0.0);
         }
         case DTYPE_PTQ1_0: {
 #ifdef FUSIONRT_PTQ_PLANES
@@ -366,16 +395,27 @@ float dequantize_weight_codec(int dtype, uint b, uint i) {
             const uint packed = w[stripe + block * 4u + (i / 16u % 2u) * 32u + i / 4u % 4u];
             const int code = int((packed >> (8u * (i / 32u) + 2u * (i % 4u))) & 3u) - 1;
             const float d = unpackHalf2x16(w[stripe + 64u + block / 2u])[block % 2u];
-            return codec_mul(d, float(code));
+            return WeightSample(code, d, 0.0);
 #else
             float scale = read_f16(b + 26u);
-            if (i < 80u)  return codec_mul(scale, float(codec_ternary(read_u8(b + i % 16u), i / 16u)));
-            if (i < 120u) return codec_mul(scale, float(codec_ternary(read_u8(b + 16u + (i - 80u) % 8u), (i - 80u) / 8u)));
-            return codec_mul(scale, float(codec_ternary(read_u8(b + 24u + (i - 120u) % 2u), (i - 120u) / 2u)));
+            if (i < 80u)  return WeightSample(codec_ternary(read_u8(b + i % 16u), i / 16u), scale, 0.0);
+            if (i < 120u) return WeightSample(codec_ternary(read_u8(b + 16u + (i - 80u) % 8u), (i - 80u) / 8u), scale, 0.0);
+            return WeightSample(codec_ternary(read_u8(b + 24u + (i - 120u) % 2u), (i - 120u) / 2u), scale, 0.0);
 #endif
         }
-        default: return 0.0;
+        default: return WeightSample(0, 0.0, 0.0);
     }
+}
+
+float dequantize_iq2_s(uint b, uint i) {
+    const WeightSample v = weight_sample_iq2_s(b, i);
+    return codec_mul(v.scale, float(v.q));
+}
+
+float dequantize_weight_codec(int dtype, uint b, uint i) {
+    const WeightSample v = weight_sample_codec(dtype, b, i);
+    if (dtype == DTYPE_MXFP4) return dequantize_mxfp4(v);
+    return codec_mul(v.scale, float(v.q));
 }
 
 float dequantize_weight(int dtype, uint row, uint k, uvec2 block) {
