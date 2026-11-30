@@ -25,6 +25,7 @@ constexpr CodecFixture codec_fixtures[] = {
     {DType::Q2_0,    64,  18,   0, 0xa6cb4cc8f0073325ull},
     {DType::PQ2_0,  128,  34,   0, 0xab129627b52e2325ull},
     {DType::PTQ1_0, 128,  28,  26, 0x6b64a37572418325ull},
+    {DType::IQ2_S,  256,  82,   0, 0x4ac955ba6cd5eb25ull},
 };
 
 HostTensor packed_fixture(const CodecFixture& f, const std::vector<int64_t>& shape, bool reference_bits = false) {
@@ -77,7 +78,77 @@ std::vector<float> codec_reference_moe(const HostTensor& gate, const HostTensor&
     return out;
 }
 
+static void test_integer_basis() {
+    auto check_native = []<DType Format, class Block>(Block& b, void (*dequant)(const Block*, float*, int64_t),
+                                                     std::initializer_list<int> scales) {
+        using Basis = IntegerWeightBasis<Format>;
+        float expected[Basis::kBlockSize];
+        auto* bytes = reinterpret_cast<uint8_t*>(&b);
+        for (int i = 0; i < Basis::kBlockBytes; ++i) bytes[i] = static_cast<uint8_t>(i * 179 + i * i);
+        for (const int offset : scales) {
+            bytes[offset] = 0x12;
+            bytes[offset + 1] = offset % 4 == 0 ? 0x31 : 0xb1;
+        }
+        dequant(&b, expected, Basis::kBlockSize);
+        for (int i = 0; i < Basis::kBlockSize; i += 4) {
+            const auto g = Basis::group_params(bytes, i);
+            const auto word = Basis::decode_word(bytes, i / 4);
+            for (int lane = 0; lane < 4; ++lane)
+                if (g.scale * static_cast<float>(codec_detail::signed_byte(word >> (8 * lane))) + g.offset != expected[i + lane])
+                    throw std::runtime_error(std::string(dtype_name(Format)) + " integer basis");
+        }
+    };
+    BlockQ4_0 q4_0; BlockQ8_0 q8_0; BlockQ4_1 q4_1; BlockQ2_K q2_k;
+    BlockQ4_K q4_k; BlockQ5_K q5_k; BlockQ6_K q6_k; BlockQ4_KA q4_ka; BlockQ6_A q6_a;
+    BlockQ4_A q4_a; BlockQ8_A q8_a;
+    check_native.template operator()<DType::Q4_0>(q4_0, dequantize_row_q4_0, {0});
+    check_native.template operator()<DType::Q8_0>(q8_0, dequantize_row_q8_0, {0});
+    check_native.template operator()<DType::Q4_1>(q4_1, dequantize_row_q4_1, {0, 2});
+    check_native.template operator()<DType::Q2_K>(q2_k, dequantize_row_q2_k, {80, 82});
+    check_native.template operator()<DType::Q4_K>(q4_k, dequantize_row_q4_k, {0, 2});
+    check_native.template operator()<DType::Q5_K>(q5_k, dequantize_row_q5_k, {0, 2});
+    check_native.template operator()<DType::Q6_K>(q6_k, dequantize_row_q6_k, {208});
+    check_native.template operator()<DType::Q4_KA>(q4_ka, dequantize_row_q4_ka, {128, 130});
+    check_native.template operator()<DType::Q6_A>(q6_a, dequantize_row_q6_a, {208});
+    check_native.template operator()<DType::Q4_A>(q4_a, dequantize_row_q4_a, {0, 2, 4, 6, 8, 10, 12, 14});
+    check_native.template operator()<DType::Q8_A>(q8_a, dequantize_row_q8_a, {0, 2, 4, 6, 8, 10, 12, 14});
+
+    constexpr int powers[] = {1, 3, 9, 27, 81};
+    for (int b = 0; b < 256; ++b) for (int t = 0; t < 5; ++t) {
+        const int x = b * powers[t];
+        const int expected = 3 * x / 256 - 3 * (x / 256) - 1;
+        if (codec_detail::ternary(static_cast<uint8_t>(b), t) != expected)
+            throw std::runtime_error("Base-3 packed weight digit");
+    }
+    using Codec = WeightCodec<DType::IQ2_S>;
+    uint64_t hash = 14695981039346656037ull;
+    for (int block = 0; block < 32; ++block) {
+        uint8_t bytes[Codec::kBlockBytes]{};
+        bytes[1] = block % 2 ? 0xac : 0x28;
+        for (int slot = 0; slot < 32; ++slot) {
+            const int index = block * 32 + slot;
+            bytes[2 + slot] = static_cast<uint8_t>(index);
+            bytes[34 + slot] = static_cast<uint8_t>(block * 13 + slot * 17);
+            bytes[66 + slot / 4] |= static_cast<uint8_t>((index >> 8) << (2 * (slot % 4)));
+            bytes[74 + slot / 4] = static_cast<uint8_t>((block + slot / 4) * 37);
+        }
+        for (int i = 0; i < Codec::kBlockSize; i += 4) {
+            auto word = Codec::decode_word(bytes, i / 4);
+            auto group = Codec::group_params(bytes, i);
+            for (int lane = 0; lane < 4; ++lane) {
+                const int q = codec_detail::signed_byte(word >> (8 * lane));
+                const float value = group.scale * static_cast<float>(q) + group.offset;
+                if (value != Codec::value(bytes, i + lane)) throw std::runtime_error("IQ2_S word order");
+                hash = (hash ^ std::bit_cast<uint32_t>(value)) * 1099511628211ull;
+            }
+        }
+    }
+    // Independent GGML decoder, all 1024 grid indices, both subscales and both scale signs.
+    if (hash != 0x67be787fc95b6325ull) throw std::runtime_error("IQ2_S exhaustive GGML fingerprint");
+}
+
 void test_universal_weight_codecs() {
+    test_integer_basis();
     struct FixtureFile {
         const char* path = "test-weight-codecs.gguf";
         ~FixtureFile() { std::error_code ec; std::filesystem::remove(path, ec); }
@@ -101,17 +172,15 @@ void test_universal_weight_codecs() {
         }
         if (hash != f.hash) throw std::runtime_error(std::string(dtype_name(f.type)) + " ggml reference fingerprint");
         visit_weight_codec(f.type, [&]<class Codec> {
-            if constexpr (!Codec::kHasInt8Sub32) {
-                for (int block = 0; block < 16; ++block) {
-                    const auto* packed = bits.storage.data() + block * Codec::kBlockBytes;
-                    for (int i = 0; i < Codec::kBlockSize; i += 4) {
-                        const unsigned word = Codec::mmq_codebook_word(packed, i / 32, i / 4 % 8);
-                        const float scale = Codec::codebook_scale(packed, i / 32, i / Codec::kMmqScaleSize % (32 / Codec::kMmqScaleSize));
-                        for (int lane = 0; lane < 4; ++lane) {
-                            const float q = std::bit_cast<int8_t>(static_cast<uint8_t>(word >> (8 * lane)));
-                            if (q * scale != unpacked.data<float>()[block * Codec::kBlockSize + i + lane])
-                                throw std::runtime_error(std::string(dtype_name(f.type)) + " exact MMQ integer basis");
-                        }
+            for (int block = 0; block < 16; ++block) {
+                const auto* packed = bits.storage.data() + block * Codec::kBlockBytes;
+                for (int i = 0; i < Codec::kBlockSize; i += 4) {
+                    const unsigned word = Codec::decode_word(packed, i / 4);
+                    const auto group = Codec::group_params(packed, i);
+                    for (int lane = 0; lane < 4; ++lane) {
+                        const float q = static_cast<float>(codec_detail::signed_byte(word >> (8 * lane)));
+                        if (q * group.scale + group.offset != unpacked.data<float>()[block * Codec::kBlockSize + i + lane])
+                            throw std::runtime_error(std::string(dtype_name(f.type)) + " exact integer basis");
                     }
                 }
             }
@@ -149,7 +218,7 @@ void test_universal_weight_codecs() {
         if (actual.desc.dtype != weight.desc.dtype || !std::ranges::equal(actual.bytes(), weight.bytes()))
             throw std::runtime_error("Universal codec GGUF roundtrip");
     }
-    std::cout << "  [PASS] 13 GGML codecs, bit-exact fingerprints, mapped GGUF, CPU multi-row MoE and placement\n";
+    std::cout << "  [PASS] GGML codec fingerprints, integer basis, mapped GGUF, CPU multi-row MoE and placement\n";
 }
 
 void test_hadamard_cpu() {

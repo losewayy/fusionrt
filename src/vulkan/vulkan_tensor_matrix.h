@@ -4,6 +4,10 @@
 
 namespace fusionrt::detail {
 
+// GEMV_CONFIG in codec_common.glsl: 3 token bits, 6 dtype bits (zero is unset).
+inline constexpr uint32_t gemv_subgroup_flag = 1u << 9;
+inline constexpr uint32_t gemv_geglu_flag = 1u << 10;
+
 inline constexpr uint32_t tensor_matmul_tile = 64;
 inline constexpr uint32_t tensor_matmul_wide_m = 256;
 inline constexpr uint32_t tensor_matmul_wide_n = 128;

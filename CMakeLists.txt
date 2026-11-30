@@ -219,6 +219,37 @@ if(FUSIONRT_ENABLE_VULKAN)
     file(CONFIGURE OUTPUT "${SHADER_INCLUDE_DIR}/weight_codebooks.glsl" CONTENT
         "#define FUSIONRT_CODEBOOK(type, name, count) const type name[count] = {\n${WEIGHT_CODEBOOK_GLSL}\n#undef FUSIONRT_CODEBOOK\n" @ONLY)
 
+    set(WEIGHT_TYPES "${CMAKE_CURRENT_SOURCE_DIR}/include/fusionrt/types.h")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${WEIGHT_TYPES}")
+    file(READ "${WEIGHT_TYPES}" WEIGHT_TYPES_SOURCE)
+    string(FIND "${WEIGHT_TYPES_SOURCE}" "#define FUSIONRT_GGML_FORMATS" GGML_FORMATS_START)
+    string(SUBSTRING "${WEIGHT_TYPES_SOURCE}" 0 ${GGML_FORMATS_START} WEIGHT_TYPES_SOURCE)
+    string(REGEX MATCHALL "    X\\([A-Z0-9_]+, *[0-9]+, *[0-9]+, *[0-9]+\\)"
+        WEIGHT_CODEC_ROWS "${WEIGHT_TYPES_SOURCE}")
+    set(CODEC_ENUM 17)
+    set(CODEC_CONSTANTS "")
+    set(CODEC_CASES "")
+    foreach(ROW IN LISTS WEIGHT_CODEC_ROWS)
+        if(ROW MATCHES "^    X\\(([A-Z0-9_]+), *[0-9]+, *([0-9]+), *([0-9]+)\\)")
+            set(NAME "${CMAKE_MATCH_1}")
+            set(ELEMENTS "${CMAKE_MATCH_2}")
+            set(BYTES "${CMAKE_MATCH_3}")
+            if(CODEC_ENUM EQUAL 30)
+                # K8V4 is a KV storage policy, not a weight format.
+                set(CODEC_ENUM 31)
+            endif()
+            string(APPEND CODEC_CONSTANTS "const int DTYPE_${NAME} = ${CODEC_ENUM};\n")
+            if(NAME STREQUAL "PTQ1_0")
+                string(APPEND CODEC_CONSTANTS "const uvec2 PTQ1_0_LAYOUT = uvec2(${ELEMENTS}, ${BYTES});\n")
+            else()
+                string(APPEND CODEC_CASES "case DTYPE_${NAME}: return uvec2(${ELEMENTS}, ${BYTES}); ")
+            endif()
+            math(EXPR CODEC_ENUM "${CODEC_ENUM} + 1")
+        endif()
+    endforeach()
+    file(CONFIGURE OUTPUT "${SHADER_INCLUDE_DIR}/weight_codec_formats.glsl" CONTENT
+        "${CODEC_CONSTANTS}#define FUSIONRT_CODEC_LAYOUT_CASES ${CODEC_CASES}\n" @ONLY)
+
     file(GLOB SHADER_SOURCES CONFIGURE_DEPENDS
         "${SHADER_SRC_DIR}/*.comp"
         "${SHADER_SRC_DIR}/matmul/*.comp"

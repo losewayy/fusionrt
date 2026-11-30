@@ -10,7 +10,7 @@
 namespace fusionrt {
 
 // Runtime dtype, GGML tensor ID, elements per block, bytes per block.
-#define FUSIONRT_WEIGHT_CODEC_FORMATS(X) \
+#define FUSIONRT_INITIAL_WEIGHT_CODECS(X) \
     X(Q3_K,    11, 256, 110) \
     X(IQ2_XXS,  16, 256,  66) \
     X(IQ2_XS,  17, 256,  74) \
@@ -24,6 +24,13 @@ namespace fusionrt {
     X(Q2_0,    42,  64,  18) \
     X(PQ2_0,  142, 128,  34) \
     X(PTQ1_0, 143, 128,  28)
+
+#define FUSIONRT_ADDED_WEIGHT_CODECS(X) \
+    X(IQ2_S,   22, 256,  82)
+
+#define FUSIONRT_WEIGHT_CODEC_FORMATS(X) \
+    FUSIONRT_INITIAL_WEIGHT_CODECS(X) \
+    FUSIONRT_ADDED_WEIGHT_CODECS(X)
 
 #define FUSIONRT_GGML_FORMATS(X) \
     X(F32,   0,   1, 4) \
@@ -58,10 +65,15 @@ enum class DType : uint8_t {
     Q6_A = 15,  // CUDA: 256 weights in 224 aligned bytes
     Q2_K = 16,  // 256 weights in 84 bytes
 #define FUSIONRT_CODEC_ENUM(name, id, block, bytes) name,
-    FUSIONRT_WEIGHT_CODEC_FORMATS(FUSIONRT_CODEC_ENUM)
-#undef FUSIONRT_CODEC_ENUM
+    FUSIONRT_INITIAL_WEIGHT_CODECS(FUSIONRT_CODEC_ENUM)
     K8V4,      // KV policy: Q8_0 keys and Q4_0 values.
+    FUSIONRT_ADDED_WEIGHT_CODECS(FUSIONRT_CODEC_ENUM)
+#undef FUSIONRT_CODEC_ENUM
 };
+
+static_assert(static_cast<unsigned>(DType::PTQ1_0) == 29);
+static_assert(static_cast<unsigned>(DType::K8V4) == 30);
+static_assert(static_cast<unsigned>(DType::IQ2_S) == 31);
 
 enum class Backend : uint8_t {
     CPU = 0,

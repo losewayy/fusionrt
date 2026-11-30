@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fusionrt/quant_basis.h"
 #include "fusionrt/types.h"
 #include <bit>
 #ifdef __CUDACC__
@@ -43,8 +44,8 @@ FUSIONRT_CODEC_INLINE float e8m0_half(uint8_t exponent) {
 #endif
 }
 
-FUSIONRT_CODEC_INLINE int sign(uint8_t bits, int i) {
-    return (bits >> i & 1) ? -1 : 1;
+FUSIONRT_CODEC_INLINE int signed_byte(unsigned n) {
+    return static_cast<int>((n & 255u) ^ 128u) - 128;
 }
 
 FUSIONRT_CODEC_INLINE int nibble(const uint8_t* p, int i) {
@@ -111,7 +112,7 @@ struct WeightCodec {
     static constexpr int kBlockSize = static_cast<int>(dtype_block_size(Format));
     static constexpr int kBlockBytes = static_cast<int>(dtype_type_size(Format));
     static constexpr bool kHasInt8Sub32 = has_weight_codec_int8(Format);
-    static constexpr int kMmqScaleSize = Format == DType::Q3_K || Format == DType::IQ2_XS ? 16 : 32;
+    static constexpr int kMmqScaleSize = Format == DType::Q3_K || Format == DType::IQ2_XS || Format == DType::IQ2_S ? 16 : 32;
 
     static FUSIONRT_CODEC_INLINE float codebook_scale(const uint8_t* b, int sub, int half_index) {
         using namespace codec_detail;
@@ -121,8 +122,9 @@ struct WeightCodec {
             const int low = (b[96 + group % 8] >> (4 * (group / 8))) & 15;
             const int high = (b[104 + group % 4] >> (2 * (group / 4))) & 3;
             return half(b + 108) * ((low | (high << 4)) - 32);
-        } else if constexpr (Format == DType::IQ2_XS) {
-            return half(b) * (0.5f + ((b[66 + sub] >> (4 * half_index)) & 15)) * 0.25f;
+        } else if constexpr (Format == DType::IQ2_XS || Format == DType::IQ2_S) {
+            constexpr int scales = Format == DType::IQ2_S ? 74 : 66;
+            return half(b) * (0.5f + ((b[scales + sub] >> (4 * half_index)) & 15)) * 0.25f;
         } else if constexpr (Format == DType::IQ3_S) {
             return half(b) * (1 + 2 * ((b[106 + sub / 2] >> (4 * (sub % 2))) & 15));
         } else {
@@ -149,6 +151,11 @@ struct WeightCodec {
                 const unsigned packed = le16(b + 2 + sub * 8 + (word / 2) * 2);
                 grid = static_cast<unsigned>(iq2xs_grid[packed & 511] >> (32 * (word % 2)));
                 signs = ksigns_iq2xs[packed >> 9];
+            } else if constexpr (Format == DType::IQ2_S) {
+                const int i = 4 * sub + word / 2;
+                const unsigned index = b[2 + i] | (((b[66 + sub] >> (2 * (word / 2))) & 3) << 8);
+                grid = static_cast<unsigned>(iq2s_grid[index] >> (32 * (word % 2)));
+                signs = b[34 + i];
             } else if constexpr (Format == DType::IQ3_XXS) {
                 grid = iq3xxs_grid[b[2 + sub * 8 + word]];
                 signs = ksigns_iq2xs[(le32(b + 66 + sub * 4) >> (7 * (word / 2))) & 127];
@@ -164,60 +171,66 @@ struct WeightCodec {
         }
     }
 
-    static FUSIONRT_CODEC_INLINE float value(const uint8_t* b, int i) {
+    // Positions are logical element indices, independent of the packed layout.
+    static FUSIONRT_CODEC_INLINE IntegerWeightGroup group_params(const uint8_t* b, int i) {
         using namespace codec_detail;
-        if constexpr (Format == DType::Q3_K) {
-            const int quant = ((b[32 + 32 * (i / 128) + i % 32] >> (2 * (i / 32 % 4))) & 3)
-                - ((b[i % 32] >> (i / 32) & 1) ? 0 : 4);
-            return codebook_scale(b, i / 32, i / 16 % 2) * quant;
-        } else if constexpr (Format == DType::IQ2_XXS) {
-            const auto* group = b + 2 + (i / 32) * 8;
-            const unsigned aux = le32(group + 4);
-            const int sub = i / 8 % 4;
-            const auto grid = iq2xxs_grid[group[sub]];
-            const auto signs = ksigns_iq2xs[(aux >> (7 * sub)) & 127];
-            const float scale = codebook_scale(b, i / 32, 0);
-            return scale * static_cast<uint8_t>(grid >> (8 * (i % 8))) * sign(signs, i % 8);
-        } else if constexpr (Format == DType::IQ2_XS) {
-            const unsigned packed = le16(b + 2 + (i / 8) * 2);
-            const auto grid = iq2xs_grid[packed & 511];
-            return codebook_scale(b, i / 32, i / 16 % 2)
-                * static_cast<uint8_t>(grid >> (8 * (i % 8))) * sign(ksigns_iq2xs[packed >> 9], i % 8);
-        } else if constexpr (Format == DType::IQ3_XXS) {
-            const unsigned aux = le32(b + 66 + (i / 32) * 4);
-            const auto grid = iq3xxs_grid[b[2 + i / 4]];
-            const auto signs = ksigns_iq2xs[(aux >> (7 * (i / 8 % 4))) & 127];
-            return codebook_scale(b, i / 32, 0)
-                * static_cast<uint8_t>(grid >> (8 * (i % 4))) * sign(signs, i % 8);
-        } else if constexpr (Format == DType::IQ3_S) {
-            const int group = i / 32;
-            const int index = b[2 + i / 4] | (((b[66 + group] >> (i / 4 % 8)) & 1) << 8);
-            return codebook_scale(b, group, 0)
-                * static_cast<uint8_t>(iq3s_grid[index] >> (8 * (i % 4))) * sign(b[74 + i / 8], i % 8);
-        } else if constexpr (Format == DType::IQ4_NL) {
-            return half(b) * kvalues_iq4nl[nibble(b + 2, i)];
-        } else if constexpr (Format == DType::IQ4_XS) {
+        if constexpr (!kHasInt8Sub32)
+            return {codebook_scale(b, i / 32, kMmqScaleSize == 16 ? i / 16 % 2 : 0)};
+        else if constexpr (Format == DType::PTQ1_0) return {half(b + 26)};
+        else if constexpr (Format == DType::TQ1_0) return {half(b + 52)};
+        else if constexpr (Format == DType::TQ2_0) return {half(b + 64)};
+        else if constexpr (Format == DType::MXFP4) return {e8m0_half(b[0])};
+        else if constexpr (Format == DType::IQ4_XS) {
             const int group = i / 32;
             const int low = (b[4 + group / 2] >> (4 * (group % 2))) & 15;
             const int high = (le16(b + 2) >> (2 * group)) & 3;
-            return (half(b) * ((low | (high << 4)) - 32)) * kvalues_iq4nl[nibble(b + 8 + group * 16, i % 32)];
+            return {half(b) * ((low | (high << 4)) - 32)};
+        } else return {half(b)};
+    }
+
+    static FUSIONRT_CODEC_INLINE int quant(const uint8_t* b, int i) {
+        using namespace codec_detail;
+        if constexpr (!kHasInt8Sub32) {
+            const auto word = mmq_codebook_word(b, i / 32, i / 4 % 8);
+            return signed_byte(word >> (8 * (i % 4)));
+        } else if constexpr (Format == DType::IQ4_NL) {
+            return kvalues_iq4nl[nibble(b + 2, i)];
+        } else if constexpr (Format == DType::IQ4_XS) {
+            return kvalues_iq4nl[nibble(b + 8 + i / 32 * 16, i % 32)];
         } else if constexpr (Format == DType::MXFP4) {
-            return e8m0_half(b[0]) * kvalues_fp4[nibble(b + 1, i)];
+            return kvalues_fp4[nibble(b + 1, i)];
         } else if constexpr (Format == DType::TQ1_0) {
-            if (i < 160) return half(b + 52) * ternary(b[i % 32], i / 32);
-            if (i < 240) return half(b + 52) * ternary(b[32 + (i - 160) % 16], (i - 160) / 16);
-            return half(b + 52) * ternary(b[48 + (i - 240) % 4], (i - 240) / 4);
+            if (i < 160) return ternary(b[i % 32], i / 32);
+            if (i < 240) return ternary(b[32 + (i - 160) % 16], (i - 160) / 16);
+            return ternary(b[48 + (i - 240) % 4], (i - 240) / 4);
         } else if constexpr (Format == DType::TQ2_0) {
-            const int packed = b[(i / 128) * 32 + i % 32];
-            return half(b + 64) * (((packed >> (2 * (i / 32 % 4))) & 3) - 1);
+            return ((b[i / 128 * 32 + i % 32] >> (2 * (i / 32 % 4))) & 3) - 1;
         } else if constexpr (Format == DType::PTQ1_0) {
-            if (i < 80) return half(b + 26) * ternary(b[i % 16], i / 16);
-            if (i < 120) return half(b + 26) * ternary(b[16 + (i - 80) % 8], (i - 80) / 8);
-            return half(b + 26) * ternary(b[24 + (i - 120) % 2], (i - 120) / 2);
+            if (i < 80) return ternary(b[i % 16], i / 16);
+            if (i < 120) return ternary(b[16 + (i - 80) % 8], (i - 80) / 8);
+            return ternary(b[24 + (i - 120) % 2], (i - 120) / 2);
         } else {
             static_assert(Format == DType::Q2_0 || Format == DType::PQ2_0);
-            return half(b) * (((b[2 + i / 4] >> (2 * (i % 4))) & 3) - 1);
+            return ((b[2 + i / 4] >> (2 * (i % 4))) & 3) - 1;
         }
+    }
+
+    static FUSIONRT_CODEC_INLINE unsigned decode_word(const uint8_t* b, int word) {
+        if constexpr (!kHasInt8Sub32) return mmq_codebook_word(b, word / 8, word % 8);
+#ifdef __CUDACC__
+        else return int8_word(b, word / 8, word % 8);
+#else
+        else {
+            unsigned packed = 0;
+            for (int lane = 0; lane < 4; ++lane)
+                packed |= static_cast<unsigned>(static_cast<uint8_t>(quant(b, 4 * word + lane))) << (8 * lane);
+            return packed;
+        }
+#endif
+    }
+
+    static FUSIONRT_CODEC_INLINE float value(const uint8_t* b, int i) {
+        return group_params(b, i).scale * static_cast<float>(quant(b, i));
     }
 
 #ifdef __CUDACC__
@@ -239,17 +252,8 @@ struct WeightCodec {
     }
 
     static __device__ __forceinline__ float int8_scale(const uint8_t* b, int sub) {
-        using namespace codec_detail;
         static_assert(kHasInt8Sub32);
-        if constexpr (Format == DType::PTQ1_0) return half(b + 26);
-        else if constexpr (Format == DType::TQ1_0) return half(b + 52);
-        else if constexpr (Format == DType::TQ2_0) return half(b + 64);
-        else if constexpr (Format == DType::MXFP4) return e8m0_half(b[0]);
-        else if constexpr (Format == DType::IQ4_XS) {
-            const int low = (b[4 + sub / 2] >> (4 * (sub % 2))) & 15;
-            const int high = (le16(b + 2) >> (2 * sub)) & 3;
-            return half(b) * ((low | (high << 4)) - 32);
-        } else return half(b);
+        return group_params(b, sub * 32).scale;
     }
 
     // Four consecutive signed weights, byte-packed for dp4a and the INT8 MMA tile.
@@ -384,6 +388,84 @@ struct WeightCodec {
         float sum = 0.0f;
         for (int i = 0; i < kBlockSize; ++i) sum += value(b, i) * x[i];
         return sum;
+    }
+};
+
+// The native formats use the same logical group and signed word interface as
+// WeightCodec. The existing optimized kernels can lower that basis separately.
+template<DType Format, bool Codec = is_weight_codec_dtype(Format)>
+struct IntegerWeightBasis : WeightCodec<Format> {};
+
+template<DType Format>
+struct IntegerWeightBasis<Format, false> {
+    static constexpr int kBlockSize = static_cast<int>(dtype_block_size(Format));
+    static constexpr int kBlockBytes = static_cast<int>(dtype_type_size(Format));
+    static constexpr bool kK4 = Format == DType::Q4_K || Format == DType::Q5_K || Format == DType::Q4_KA;
+    static constexpr bool kK6 = Format == DType::Q6_K || Format == DType::Q6_A;
+    static constexpr bool kAffine = kK4 || Format == DType::Q4_1 || Format == DType::Q2_K;
+    static constexpr int kMmqScaleSize = kK6 || Format == DType::Q2_K ? 16 : 32;
+    static_assert(kAffine || kK6 || Format == DType::Q4_0 || Format == DType::Q4_A ||
+                  Format == DType::Q8_0 || Format == DType::Q8_A);
+
+    static FUSIONRT_CODEC_INLINE IntegerWeightGroup group_params(const uint8_t* b, int i) {
+        using namespace codec_detail;
+        if constexpr (Format == DType::Q2_K) {
+            const int sm = b[i / 16];
+            return {half(b + 80) * static_cast<float>(sm & 15), -half(b + 82) * static_cast<float>(sm >> 4)};
+        } else if constexpr (kK6) {
+            return {half(b + 208) * static_cast<float>(signed_byte(b[192 + i / 16]))};
+        } else if constexpr (kK4) {
+            if constexpr (Format == DType::Q4_KA) {
+                const int sub = i / 32;
+                const unsigned pair = (le16(b + 132 + sub + sub / 2) >> ((sub & 1) * 4)) & 4095;
+                return {half(b + 128) * static_cast<float>(pair & 63), -half(b + 130) * static_cast<float>(pair >> 6)};
+            } else {
+                const unsigned sm = unpack_k_scale_min(b + 4, i / 32);
+                return {half(b) * static_cast<float>(sm & 63), -half(b + 2) * static_cast<float>(sm >> 8)};
+            }
+        } else if constexpr (Format == DType::Q4_1) return {half(b), half(b + 2)};
+        else if constexpr (Format == DType::Q4_A || Format == DType::Q8_A) return {half(b + 2 * (i / 32))};
+        else return {half(b)};
+    }
+
+    static FUSIONRT_CODEC_INLINE int quant(const uint8_t* b, int i) {
+        using namespace codec_detail;
+        if constexpr (Format == DType::Q2_K) {
+            return (b[16 + 32 * (i / 128) + i % 32] >> (2 * (i / 32 % 4))) & 3;
+        } else if constexpr (Format == DType::Q6_K) {
+            const int low = (b[i / 128 * 64 + i % 64] >> (4 * (i / 64 % 2))) & 15;
+            const int high = (b[128 + i / 128 * 32 + i % 32] >> (2 * (i / 32 % 4))) & 3;
+            return (low | (high << 4)) - 32;
+        } else if constexpr (Format == DType::Q6_A) {
+            const int low = nibble(b + i / 32 * 16, i % 32);
+            const int high = (b[128 + i / 64 * 16 + i % 16] >> (2 * (i / 16 % 4))) & 3;
+            return (low | (high << 4)) - 32;
+        } else if constexpr (Format == DType::Q4_KA) {
+            return nibble(b + i / 32 * 16, i % 32);
+        } else if constexpr (Format == DType::Q4_K || Format == DType::Q5_K) {
+            constexpr int qs = Format == DType::Q5_K ? 48 : 16;
+            const int lo = (b[qs + i / 64 * 32 + i % 32] >> (4 * (i / 32 % 2))) & 15;
+            if constexpr (Format == DType::Q5_K) return lo | (((b[16 + i % 32] >> (i / 32)) & 1) << 4);
+            else return lo;
+        } else if constexpr (Format == DType::Q4_A) return nibble(b + 16 + i / 32 * 16, i % 32) - 8;
+        else if constexpr (Format == DType::Q4_0) return nibble(b + 2, i) - 8;
+        else if constexpr (Format == DType::Q4_1) return nibble(b + 4, i);
+        else if constexpr (Format == DType::Q8_A) return signed_byte(b[16 + i]);
+        else return signed_byte(b[2 + i]);
+    }
+
+    static FUSIONRT_CODEC_INLINE unsigned decode_word(const uint8_t* b, int word) {
+        unsigned packed = 0;
+        for (int lane = 0; lane < 4; ++lane)
+            packed |= static_cast<unsigned>(static_cast<uint8_t>(quant(b, 4 * word + lane))) << (8 * lane);
+        return packed;
+    }
+
+    static FUSIONRT_CODEC_INLINE float value(const uint8_t* b, int i) {
+        const auto g = group_params(b, i);
+        const float q = static_cast<float>(quant(b, i));
+        if constexpr (kAffine) return g.scale * q + g.offset;
+        else return g.scale * q;
     }
 };
 

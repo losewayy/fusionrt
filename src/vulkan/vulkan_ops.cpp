@@ -106,7 +106,7 @@ void append_linear_dispatch(std::vector<VkBatchDispatch>& ops,
         ops.push_back({shader, (n + rows_per_group - 1) / rows_per_group, 1, 1,
                        {x, w, y}, store_push(push_storage, push), sizeof(push)});
         ops.back().specialization = (static_cast<uint32_t>(w.dtype) + 1) * 8 + m - 1;
-        if (subgroup) *ops.back().specialization |= 0x100u;
+        if (subgroup) *ops.back().specialization |= detail::gemv_subgroup_flag;
         ops.back().compute_class = m == 1 ? "bandwidth" : "fp32";
     } else {
         if (ctx && ctx->info().has_bf16_tensor_matmul && w.dtype == DType::BF16 && M >= 16 && K % 32 == 0) {
@@ -296,7 +296,7 @@ void append_decode_glu(std::vector<VkBatchDispatch>& ops, const VkContext& ctx, 
     const PushQuantMatmul push{1, width, extent, static_cast<int>(weight.dtype)};
     ops.push_back({shader, classic && !wide_classic ? (n + 1u) / 2u : n, 1, 1,
                    {x, weight, y}, store_push(push_storage, push), sizeof(push)});
-    ops.back().specialization = classic ? (type + 1u) * 8u + 256u + (geglu ? 512u : 0u)
+    ops.back().specialization = classic ? ((type + 1u) * 8u) | detail::gemv_subgroup_flag | (geglu ? detail::gemv_geglu_flag : 0u)
                                        : type | (geglu ? 256u : 0u);
     ops.back().compute_class = "bandwidth";
 }

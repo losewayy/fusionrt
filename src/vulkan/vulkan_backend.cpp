@@ -969,7 +969,7 @@ const VkPipelineEntry& VkContext::get_pipeline_with_specialization(const std::st
         shader_name == "matmul/gemv_codec_dot_ptq_planes.spv" || shader_name == "matmul/gemm_coopmat_quant_ptq_planes.spv" ||
         ((shader_name == "gemv_vec4.comp" || shader_name == "gemv_vec4_bf16.spv") && specialization.value_or(0) == 1) ||
         ((shader_name == "matmul/gemv_quant_k.spv" || shader_name == "matmul/gemv_quant_k_storage16.spv") &&
-         (specialization.value_or(0) & 0x100u) != 0) ||
+         (specialization.value_or(0) & detail::gemv_subgroup_flag) != 0) ||
         shader_name.starts_with("matmul/gemv_kblock") ||
         shader_name == "matmul/gemv_quant_k_storage16_glu.spv" ||
         shader_name.starts_with("matmul/gemv_quant_k_storage16_wide") ||

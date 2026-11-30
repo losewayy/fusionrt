@@ -19,19 +19,7 @@ const int DTYPE_Q8_1 = 13;
 const int DTYPE_Q4_KA = 14;
 const int DTYPE_Q6_A = 15;
 const int DTYPE_Q2_K = 16;
-const int DTYPE_Q3_K = 17;
-const int DTYPE_IQ2_XXS = 18;
-const int DTYPE_IQ2_XS = 19;
-const int DTYPE_IQ3_XXS = 20;
-const int DTYPE_IQ4_NL = 21;
-const int DTYPE_IQ3_S = 22;
-const int DTYPE_IQ4_XS = 23;
-const int DTYPE_TQ1_0 = 24;
-const int DTYPE_TQ2_0 = 25;
-const int DTYPE_MXFP4 = 26;
-const int DTYPE_Q2_0 = 27;
-const int DTYPE_PQ2_0 = 28;
-const int DTYPE_PTQ1_0 = 29;
+#include "weight_codec_formats.glsl"
 
 // The buffer contains tightly packed little-endian rows. Its last word is
 // padded to four bytes; no padding is inserted between rows or blocks.
@@ -75,8 +63,7 @@ uvec2 weight_block_layout(int dtype) {
         case DTYPE_BF16:   return uvec2(1, 2);
         case DTYPE_U8:     return uvec2(1, 1);
         case DTYPE_Q8_0:   return uvec2(32, 34);
-        case DTYPE_Q4_0:
-        case DTYPE_IQ4_NL: return uvec2(32, 18);
+        case DTYPE_Q4_0:   return uvec2(32, 18);
         case DTYPE_Q4_1:   return uvec2(32, 20);
         case DTYPE_Q4_K:
         case DTYPE_Q4_A:
@@ -87,22 +74,12 @@ uvec2 weight_block_layout(int dtype) {
         case DTYPE_Q8_1:   return uvec2(32, 48);
         case DTYPE_Q6_A:   return uvec2(256, 224);
         case DTYPE_Q2_K:   return uvec2(256, 84);
-        case DTYPE_Q3_K:
-        case DTYPE_IQ3_S:  return uvec2(256, 110);
-        case DTYPE_IQ2_XXS:
-        case DTYPE_TQ2_0:  return uvec2(256, 66);
-        case DTYPE_IQ2_XS: return uvec2(256, 74);
-        case DTYPE_IQ3_XXS: return uvec2(256, 98);
-        case DTYPE_IQ4_XS: return uvec2(256, 136);
-        case DTYPE_TQ1_0:  return uvec2(256, 54);
-        case DTYPE_MXFP4:  return uvec2(32, 17);
-        case DTYPE_Q2_0:   return uvec2(64, 18);
-        case DTYPE_PQ2_0:  return uvec2(128, 34);
+        FUSIONRT_CODEC_LAYOUT_CASES
         case DTYPE_PTQ1_0:
 #ifdef FUSIONRT_PTQ_PLANES
             return uvec2(128, 34);
 #else
-            return uvec2(128, 28);
+            return PTQ1_0_LAYOUT;
 #endif
         default:          return uvec2(1, 0); // Includes the K8V4 KV policy.
     }
@@ -224,7 +201,7 @@ float dequantize_mainline(int dtype, uint b, uint i) {
 
 // Stage only the active grid. This keeps dynamically indexed constant arrays
 // out of the inner loop and bounds shared memory even in the tiled kernels.
-shared uvec2 codec_grid[512];
+shared uvec2 codec_grid[1024];
 
 // Call uniformly across the workgroup before decoding grid-based formats.
 void load_codec_grid(int dtype) {
@@ -236,6 +213,9 @@ void load_codec_grid(int dtype) {
             break;
         case DTYPE_IQ2_XS:
             for (uint i = lane; i < iq2xs_grid.length(); i += step) codec_grid[i] = iq2xs_grid[i];
+            break;
+        case DTYPE_IQ2_S:
+            for (uint i = lane; i < iq2s_grid.length(); i += step) codec_grid[i] = iq2s_grid[i];
             break;
         case DTYPE_IQ3_XXS:
             for (uint i = lane; i < iq3xxs_grid.length(); i += step) codec_grid[i].x = iq3xxs_grid[i];
@@ -299,6 +279,15 @@ float dequantize_mxfp4(uint exponent, int quant) {
     return uintBitsToFloat(bits | (quant < 0 ? 0x80000000u : 0u));
 }
 
+float dequantize_iq2_s(uint b, uint i) {
+    uint sub = i / 8u;
+    uint high = (read_u8(b + 66u + i / 32u) >> (2u * (sub % 4u))) & 3u;
+    uvec2 grid = codec_grid[read_u8(b + 2u + sub) | (high << 8u)];
+    uint scale = (read_u8(b + 74u + i / 32u) >> (4u * (i / 16u % 2u))) & 15u;
+    float factor = codec_mul(read_f16(b), (0.5 + float(scale)) * 0.25);
+    return codec_mul(factor, float(codec_grid_byte(grid[i / 4u % 2u], i) * codec_sign(read_u8(b + 34u + sub), i % 8u)));
+}
+
 // Mirrors WeightCodec<Format>::value in fusionrt/weight_codec.h.
 float dequantize_weight_codec(int dtype, uint b, uint i) {
     switch (dtype) {
@@ -329,6 +318,7 @@ float dequantize_weight_codec(int dtype, uint b, uint i) {
             int quant = codec_grid_byte(grid[i / 4u % 2u], i) * codec_sign(ksigns_iq2xs[packed >> 9u], i % 8u);
             return codec_mul(factor, float(quant));
         }
+        case DTYPE_IQ2_S: return dequantize_iq2_s(b, i);
         case DTYPE_IQ3_XXS: {
             uint aux = read_u32(b + 66u + (i / 32u) * 4u);
             uint grid = codec_grid[read_u8(b + 2u + i / 4u)].x;
@@ -661,6 +651,7 @@ vec4 dequantize_codec_block(int dtype, uint b, uint lane) {
                         values[j] = codec_mul(factor, float(q));
                         break;
                     }
+                    case DTYPE_IQ2_S: values[j] = dequantize_iq2_s(b, i); break;
                     case DTYPE_IQ3_XXS: {
                         uint aux = read_u32(b + 66u + group * 4u);
                         uint grid = codec_grid[read_u8(b + 2u + i / 4u)].x;
@@ -740,7 +731,7 @@ const uint GEMV_ROWS = 4u;
 // ID 0 encodes (dtype + 1, M - 1) in the upper bits and low three bits.
 // Specializing the row count keeps the per-token accumulators in registers.
 layout(constant_id = 0) const uint GEMV_CONFIG = 0u;
-const int GEMV_DTYPE = int((GEMV_CONFIG & 255u) >> 3u) - 1;
+const int GEMV_DTYPE = int((GEMV_CONFIG & 511u) >> 3u) - 1;
 const uint GEMV_TOKENS = (GEMV_CONFIG & 7u) + 1u;
 shared vec4 tile_sums[GEMV_TOKENS][gl_WorkGroupSize.x];
 
@@ -796,7 +787,7 @@ void dot_q4_0_rows(uint first_row) {
 #endif
     if (subgroupElect()) {
 #ifdef FUSIONRT_GATED_GEMV
-        y[first_row] = ((GEMV_CONFIG & 512u) != 0u ? gelu_tanh(vec4(result.x)).x : silu(result.x)) * result.y;
+        y[first_row] = ((GEMV_CONFIG & 1024u) != 0u ? gelu_tanh(vec4(result.x)).x : silu(result.x)) * result.y;
 #else
         y[first_row] = result.x;
         if (first_row + 1u < uint(pc.N)) y[first_row + 1u] = result.y;
@@ -970,7 +961,7 @@ void run_quant_gemv() {
         return;
     }
 #if defined(FUSIONRT_SUBGROUP_GEMV)
-    if ((GEMV_CONFIG & 256u) != 0u) {
+    if ((GEMV_CONFIG & 512u) != 0u) {
         run_subgroup_gemv();
         return;
     }
