@@ -45,6 +45,7 @@ struct DenseGQAConfig {
     bool qk_norm = true;                 // Qwen3/Gemma3 style Q/K RMSNorm before RoPE
     bool rope_neox = true;               // NeoX split-half RoPE vs interleaved
     bool gated_q_attn = false;           // Qwen3.5 full-attn joint [Q, gate] projection
+    std::array<int, 3> mrope_sections{}; // Interleaved temporal, height and width frequency pairs.
     MlaConfig mla;
     DType weight_dtype = DType::F32;     // F32, F16, BF16, Q8_0, or Q4_0
 };
@@ -108,6 +109,7 @@ struct HybridModelConfig {
     MoEConfig moe;
     std::vector<int> gpu_experts;  // Per transformer layer, zero where there are no routed experts.
     std::string model_architecture;
+    int deepstack_layers = 0;
     BlockDiffusionConfig block_diffusion;
     float embed_scale = 1.0f;
     float final_logit_softcapping = 0.0f;
@@ -201,6 +203,8 @@ struct InputEmbedding {
     Tensor rows;
     bool bidirectional = false;
     HostTensor host_rows{};
+    int grid_width = 0, grid_height = 0;
+    std::span<const Tensor> deepstack{};
 };
 
 struct ModelMemory {

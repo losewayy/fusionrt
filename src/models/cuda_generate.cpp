@@ -1,5 +1,6 @@
 #include "fusionrt/models.h"
 #include "cuda_executor.h"
+#include "multimodal_positions.h"
 #include "cuda_profile.h"
 #include "../core/moe_route_trace.h"
 #include "../core/spec_cost.h"
@@ -78,9 +79,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     if (options.block_diffusion) {
         if (keep_state || start_pos != 0) throw std::invalid_argument("Block diffusion requires a fresh prompt");
         if (stop_eos_id >= 0) validate_token_id(stop_eos_id, 0, cfg_.vocab_size);
-        if (use_graph && options.warn_on_graph_fallback)
-            std::clog << "--graph requested, using eager block diffusion\n";
-        return generate_block_diffusion_cuda(ctx, prompt_ids, max_new_tokens, use_fused, stats, stop_eos_id, options);
+        return generate_block_diffusion_cuda(ctx, prompt_ids, max_new_tokens, use_fused, use_graph, stats, stop_eos_id, options);
     }
     const auto* json = options.json_constraint;
     if (json && json->vocab_size() != static_cast<size_t>(cfg_.vocab_size))
@@ -103,7 +102,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     if (tokens.empty()) tokens.push_back(std::min(1, cfg_.vocab_size - 1));
     validate_token_ids(tokens, start_pos, cfg_.vocab_size);
     const auto embeds = options.inputs_embeds;
-    CudaExecutor::validate_input_embeddings(embeds, prompt_ids.size(), static_cast<int>(weights_->embeddings().shape[1]));
+    executor_->validate_input_embeddings(embeds, prompt_ids.size());
     if (!embeds.empty() && (keep_state || modes > 0))
         throw std::invalid_argument("Image input requires a fresh prompt and standard decoding");
     const auto total_tokens = static_cast<size_t>(start_pos) + tokens.size();
@@ -239,7 +238,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     int gen_count = 0;
     int spec_proposed = 0, spec_accepted = 0;
     GenerationStats mtp_stats;
-    auto request = executor_->begin_decode(use_fused, options.op_trace, max_new_tokens > 1);
+    auto request = executor_->begin_decode(use_fused, options.op_trace, max_new_tokens > 1, image_rope_offset(embeds));
     if (options.op_trace && max_new_tokens > 1) options.op_trace->mode = "decode";
     bool used_cuda_graph = false;
     auto decode = [&](bool first_step) {

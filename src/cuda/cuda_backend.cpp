@@ -6,6 +6,7 @@
 #include <atomic>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace fusionrt {
 
@@ -154,19 +155,36 @@ void CudaKvPool::drop(int id) {
     }
 }
 
-std::vector<CudaKvPool::SlotPage> CudaKvPool::select_spill_pages(std::span<Table* const> paused, int count) const {
-    std::vector<SlotPage> victims;
+std::vector<CudaKvPool::SpillPage> CudaKvPool::select_spill_pages(std::span<Table* const> paused, int count) const {
+    std::vector<SpillPage> victims;
+    std::unordered_map<int, std::vector<SlotPage>> shared;
     for (auto* table : paused) {
         for (int p = static_cast<int>(table->pages_.size()) - 1; p >= 0; --p) {
             const int id = table->pages_[p];
-            if (id >= 0 && physical_[id].refs == 1) victims.emplace_back(table, p);
+            if (id < 0) continue;
+            const auto refs = physical_[id].refs;
+            if (refs == 1) victims.push_back({id, {{table, p}}});
+            else {
+                auto& owners = shared[id];
+                owners.emplace_back(table, p);
+                // A shared page is safe to move only if none of its owners is active.
+                if (owners.size() == refs) victims.push_back({id, std::move(owners)});
+            }
             if (victims.size() == static_cast<size_t>(count)) return victims;
         }
     }
-    throw KvVramExhausted("KV VRAM exhausted with too few private pages in paused slots");
+    throw KvVramExhausted("KV VRAM exhausted with too few pages owned only by paused slots");
 }
 
-void CudaKvPool::spill_pages_to_host(CudaContext& ctx, std::span<const SlotPage> victims) {
+void CudaKvPool::publish_spilled_page(const SpillPage& page, int host_id) {
+    for (const auto& [table, index] : page.owners) {
+        table->pages_[index] = -host_id - 1;
+        table->published_ = std::min(table->published_, index);
+        ++table->spilled_;
+    }
+}
+
+void CudaKvPool::spill_pages_to_host(CudaContext& ctx, std::span<const SpillPage> victims) {
     if (victims.empty()) return;
     host_.reserve(host_.size() + victims.size());
     std::vector<PinnedPage> batch;
@@ -183,8 +201,7 @@ void CudaKvPool::spill_pages_to_host(CudaContext& ctx, std::span<const SlotPage>
     }
     try {
         for (size_t i = 0; i < victims.size(); ++i) {
-            const auto [table, index] = victims[i];
-            const auto& page = physical_[table->pages_[index]];
+            const auto& page = physical_[victims[i].device_id];
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(batch[i].get(), page.data, page_bytes_,
                                                 cudaMemcpyDeviceToHost, ctx.stream()));
         }
@@ -194,7 +211,7 @@ void CudaKvPool::spill_pages_to_host(CudaContext& ctx, std::span<const SlotPage>
         throw;
     }
     for (size_t i = 0; i < victims.size(); ++i) {
-        const auto [table, index] = victims[i];
+        const auto& victim = victims[i];
         int id = host_free_;
         if (id < 0) {
             id = static_cast<int>(host_.size());
@@ -202,17 +219,15 @@ void CudaKvPool::spill_pages_to_host(CudaContext& ctx, std::span<const SlotPage>
         } else {
             host_free_ = host_[id].next_free;
         }
-        host_[id] = {std::move(batch[i]), 1, -1};
+        host_[id] = {std::move(batch[i]), victim.owners.size(), -1};
         ++host_pages_;
-        drop(table->pages_[index]);
-        table->pages_[index] = -id - 1;
-        table->published_ = std::min(table->published_, index);
-        ++table->spilled_;
+        for (size_t j = 0; j < victim.owners.size(); ++j) drop(victim.device_id);
+        publish_spilled_page(victim, id);
     }
 }
 
 void CudaKvPool::exchange_spilled_pages(CudaContext& ctx, Table& table, int requested,
-                                       std::span<const SlotPage> victims) {
+                                       std::span<const SpillPage> victims) {
     if (victims.empty()) return;
     std::vector<int> incoming;
     const int kept = std::min(requested, static_cast<int>(table.pages_.size()));
@@ -233,8 +248,7 @@ void CudaKvPool::exchange_spilled_pages(CudaContext& ctx, Table& table, int requ
     try {
         const auto stream = ctx.stream();
         for (size_t i = 0; i < victims.size(); ++i) {
-            const auto [paused, index] = victims[i];
-            auto* gpu = physical_[paused->pages_[index]].data;
+            auto* gpu = physical_[victims[i].device_id].data;
             auto* host = host_[-table.pages_[incoming[i]] - 1].data.get();
             for (size_t offset = 0; offset < page_bytes_; offset += chunk) {
                 const size_t bytes = std::min(chunk, page_bytes_ - offset);
@@ -251,10 +265,12 @@ void CudaKvPool::exchange_spilled_pages(CudaContext& ctx, Table& table, int requ
     }
     arena.reset(mark);
     for (size_t i = 0; i < victims.size(); ++i) {
-        const auto [paused, index] = victims[i];
-        std::swap(table.pages_[incoming[i]], paused->pages_[index]);
-        paused->published_ = std::min(paused->published_, index);
-        ++paused->spilled_;
+        const auto& victim = victims[i];
+        const int host_id = -table.pages_[incoming[i]] - 1;
+        table.pages_[incoming[i]] = victim.device_id;
+        physical_[victim.device_id].refs = 1;
+        host_[host_id].refs = victim.owners.size();
+        publish_spilled_page(victim, host_id);
     }
     table.spilled_ -= static_cast<int>(incoming.size());
     table.published_ = std::min(table.published_, incoming.front());
@@ -335,7 +351,7 @@ void CudaKvPool::ensure(CudaContext& ctx, std::span<const CudaKvView> layers, Ta
         }
         if (to_spill > 0) {
             const auto victims = select_spill_pages(paused, to_spill);
-            const std::span<const SlotPage> batch(victims);
+            const std::span<const SpillPage> batch(victims);
             const size_t host_free = (host_budget_bytes_ - host_bytes()) / page_bytes_;
             const size_t spill = std::min(host_free, batch.size());
             exchange_spilled_pages(ctx, table, requested, batch.subspan(spill));

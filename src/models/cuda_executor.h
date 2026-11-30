@@ -29,9 +29,10 @@ public:
     int prefill_draft_cached(CudaContext&, const std::vector<int32_t>&, bool fused, const std::atomic_bool* cancel);
     void save_prefix_checkpoint(CudaContext&, int tokens, const Tensor* logits);
     int prefill_batch_limit(CudaContext&, bool verify = false) const;
-    static void validate_input_embeddings(std::span<const InputEmbedding>, size_t tokens, int width);
+    void validate_input_embeddings(std::span<const InputEmbedding>, size_t tokens) const;
     void ensure_kv(CudaContext&, int first_write, int tokens);
-    void preview_block(CudaContext&, std::span<const int32_t>, int prefix, bool fused, std::span<float> logits);
+    bool preview_block(CudaContext&, std::span<const int32_t>, int prefix, bool fused, std::span<float> logits,
+                       CudaGraphExec* graph);
     struct PrefillReplay;
     void execute_prefill_chunks(CudaContext&, const int32_t*, int count, int start_pos, bool fused,
                                 LayerTrace*, OpTrace*, bool compute_logits = true, bool checkpoint_pages = false,
@@ -55,7 +56,7 @@ public:
     struct MtpDraft;
     struct Bench;
     template<class T> using Request = std::unique_ptr<T, void(*)(T*)>;
-    Request<Decode> begin_decode(bool fused, OpTrace* trace = nullptr, bool allocate_timer = false);
+    Request<Decode> begin_decode(bool fused, OpTrace* trace = nullptr, bool allocate_timer = false, int rope_offset = 0);
     bool decode(CudaContext&, Decode&, int pos, bool graph, bool argmax, bool first_step = true,
                 const int32_t* token = nullptr, bool ensure = true);
 
@@ -95,6 +96,7 @@ private:
         bool graph_fused = true;
         bool graph_has_argmax = false;
         int graph_split_bucket = 0;
+        int graph_rope_offset = 0;
     } work_;
     Tensor mtp_seed_;
     bool capture_mtp_hidden_ = false;

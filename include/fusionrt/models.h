@@ -120,7 +120,7 @@ private:
     void require_cuda_context(const CudaContext& ctx) const;
     void bind_cuda_context(const CudaContext& ctx);
     std::vector<int32_t> generate_block_diffusion_cuda(CudaContext&, const std::vector<int32_t>&, int max_new_tokens,
-        bool fused, GenerationStats*, int32_t stop_eos_id, const GenerationOptions&);
+        bool fused, bool graph, GenerationStats*, int32_t stop_eos_id, const GenerationOptions&);
     mutable std::recursive_mutex cuda_mutex_;
     uint64_t cuda_context_id_ = 0;
     CUcontext cuda_driver_context_ = nullptr;

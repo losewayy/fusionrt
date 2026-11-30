@@ -346,6 +346,11 @@ void test_block_diffusion_cuda(CudaContext& ctx) {
             stats.diffusion_rounds == 8 && stats.diffusion_fallbacks == 8 && stats.diffusion_replay_rows == 4,
             "Block generation resolves full blocks and replays only when another block needs the state");
     emitted.clear();
+    const auto graph = model.generate_cuda(ctx, prompt, 5, true, true, &stats, false, 0, -1, options);
+    require(graph == out && emitted == std::vector<int32_t>(5, 2) && stats.used_cuda_graph &&
+            stats.diffusion_rounds == 8 && stats.diffusion_replay_rows == 4,
+            "Clover graph replays each preview without changing resolved block tokens");
+    emitted.clear();
     const auto eos = model.generate_cuda(ctx, prompt, 5, true, false, &stats, false, 0, 2, options);
     require(eos == std::vector<int32_t>({1, 2, 3, 2}) && emitted.empty() &&
             stats.diffusion_rounds == 4 && stats.diffusion_replay_rows == 0, "Diffusion EOS stops after full block resolution");

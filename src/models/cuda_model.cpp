@@ -208,7 +208,7 @@ std::vector<float> FusionModel::forward_prefill_cuda(CudaContext& ctx, const std
     const auto runtime = ctx.lock_runtime();
     require_cuda_context(ctx);
     const auto device = ctx.activate();
-    CudaExecutor::validate_input_embeddings(inputs_embeds, token_ids.size(), static_cast<int>(weights_->embeddings().shape[1]));
+    executor_->validate_input_embeddings(inputs_embeds, token_ids.size());
     if (token_ids.empty()) return {};
     if (start_pos < 0) throw std::invalid_argument("Invalid prefill start position");
     const auto total_tokens = static_cast<size_t>(start_pos) + token_ids.size();

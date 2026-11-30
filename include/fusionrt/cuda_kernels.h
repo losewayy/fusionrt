@@ -269,6 +269,12 @@ void fused_qk_norm_rope_kv_append_f32(
     float theta, float eps, bool neox, cudaStream_t stream, const float* rotary_factors = nullptr,
     DType kv_dtype = DType::F32, CudaKvView cache = {}, bool v_norm = false);
 
+struct CudaMultimodalRope {
+    const int32_t* positions = nullptr;  // [M, 4], temporal/height/width/unused.
+    int offset = 0;                     // Text RoPE position minus its physical KV index.
+    int temporal_pairs = 0, height_pairs = 0, width_pairs = 0;
+};
+
 // Batched Q/K Norm + RoPE + KV Cache Append for M > 1 prompt prefill
 void batched_qk_norm_rope_kv_append_f32(
     float* q,                // [M, num_q_heads, head_dim]
@@ -282,7 +288,7 @@ void batched_qk_norm_rope_kv_append_f32(
     int start_pos, int max_seq, float theta, float eps, bool neox, cudaStream_t stream,
     int q_row_stride = 0, int k_row_stride = 0, int v_row_stride = 0,
     const float* rotary_factors = nullptr, DType kv_dtype = DType::F32, CudaKvView cache = {}, bool v_norm = false,
-    const int* start_dev = nullptr);
+    const int* start_dev = nullptr, CudaMultimodalRope mrope = {});
 
 void fused_bias_qk_norm_rope_kv_append_f32(
     float* q, float* k, const float* v, const float* q_norm_w, const float* k_norm_w,
@@ -290,7 +296,7 @@ void fused_bias_qk_norm_rope_kv_append_f32(
     void* k_cache, void* v_cache, int M, int num_q_heads, int num_kv_heads, int head_dim, int rot_dim,
     int start_pos, const int* start_dev, float theta, float eps, bool neox, cudaStream_t stream,
     int q_row_stride, int k_row_stride, int v_row_stride, const float* rotary_factors, DType kv_dtype,
-    CudaKvView cache, bool v_norm);
+    CudaKvView cache, bool v_norm, CudaMultimodalRope mrope = {});
 
 // Fusion 4: Fused W4/Q8 Dequantize-GEMV/GEMM (supports arbitrary M >= 1)
 void fused_gemv_q8_0(const float* x, const void* w_q8, float* y,

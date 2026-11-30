@@ -165,6 +165,7 @@ struct ServeBackend {
     const char* backend_name;
     std::string device_name;
     int max_context;
+    int diffusion_block = 0;
     std::function<void(const std::vector<int32_t>&, int, GenerationStats&, const GenerationOptions&)> generate;
     std::function<ServePrompt(std::string_view, std::span<const Image* const>, std::span<const size_t>, int)> encode_vision;
     std::function<void(int)> validate_capacity;
@@ -178,6 +179,24 @@ struct Completion {
     agent::Finish finish = agent::Finish::length;
     std::string stop_sequence;
 };
+
+int validate_output_budget(const ServeBackend& backend, const agent::GenerationParams& params, int context, size_t prompt) {
+    const int limit = agent::generation_limit(params, context, prompt);
+    int reserved = limit;
+    if (const int width = backend.diffusion_block) {
+        const int available = context - static_cast<int>(prompt);
+        const int aligned = available - available % width;
+        if (limit > 0 && aligned == 0)
+            throw prompt_context_error(prompt + width, context);
+        // A partial final block still needs its entire preview in the KV cache.
+        const int output = std::min(limit, aligned);
+        reserved = output + (width - output % width) % width;
+        if (backend.validate_capacity) backend.validate_capacity(static_cast<int>(prompt) + reserved);
+        return output;
+    }
+    if (backend.validate_capacity) backend.validate_capacity(static_cast<int>(prompt) + reserved);
+    return limit;
+}
 
 const char* draft_fallback(DraftFallback reason) {
     switch (reason) {
@@ -195,6 +214,10 @@ JsonObject diagnostics(const Completion& result, const ServeSpeculation& specula
                     {"spec_proposed", stats.spec_proposed}, {"spec_accepted", stats.spec_accepted},
                     {"speculative_disabled_reason", active ? "" : *reason ? reason :
                         image && speculation.enabled() ? "vision" : "disabled"}};
+    if (stats.diffusion_blocks > 0) {
+        data["diffusion_rounds"] = stats.diffusion_rounds;
+        data["cuda_graph"] = stats.used_cuda_graph;
+    }
     if (speculation.draft && !image) {
         data["draft_cached_tokens"] = stats.draft_cached_tokens;
         data["draft_prefilled_tokens"] = stats.draft_prefilled_tokens;
@@ -277,8 +300,7 @@ void complete(const Write& write, const ServeBackend& backend, const BpeTokenize
                           {"choices", JsonArray{std::move(choice)}}};
     };
     auto event = [&](const JsonValue& v) { return send_event(write, "", v.dump(0)); };
-    const int limit = agent::generation_limit(params, context, prompt.size());
-    if (backend.validate_capacity) backend.validate_capacity(static_cast<int>(prompt.size()) + limit);
+    const int limit = validate_output_budget(backend, params, context, prompt.size());
     if (params.stream && !start_stream(write)) return;
     std::string result;
     bool connected = true;
@@ -322,8 +344,7 @@ void complete_agent(const Write& write, const ServeBackend& backend, const BpeTo
     const char* prefix = protocol == agent::Protocol::chat ? "chatcmpl-" :
                          protocol == agent::Protocol::responses ? "resp_" : "msg_";
     const auto id = prefix + std::to_string(created) + "-" + std::to_string(request_id);
-    const int limit = agent::generation_limit(request.generation, context, prompt.size());
-    if (backend.validate_capacity) backend.validate_capacity(static_cast<int>(prompt.size()) + limit);
+    const int limit = validate_output_budget(backend, request.generation, context, prompt.size());
     agent::EventSink event;
     if (request.generation.stream) {
         if (!start_stream(write)) return;
@@ -405,6 +426,7 @@ void serve(const ServeBackend& backend, const HybridModelConfig& cfg, const BpeT
         health["backend"] = backend.backend_name;
         health["device"] = backend.device_name;
         health["vision"] = vision;
+        health["block_diffusion"] = backend.diffusion_block != 0;
         health["speculative"] = speculation.enabled();
         health["speculative_mode"] = speculation.mode();
         std::lock_guard lock(health_mutex);
@@ -433,6 +455,7 @@ void serve(const ServeBackend& backend, const HybridModelConfig& cfg, const BpeT
             else prompt = backend.encode_vision(rendered.text, rendered.images, rendered.image_offsets, context);
             const JsonConstraint* constraint = nullptr;
             if (input.generation.json) {
+                if (backend.diffusion_block) throw std::invalid_argument("JSON grammar is unavailable with block diffusion");
                 const auto root = *input.generation.json;
                 constraint = &json_constraints.try_emplace(root, tokenizer, cfg.vocab_size, root).first->second;
             }
@@ -565,13 +588,18 @@ void serve(const ServeBackend& backend, const HybridModelConfig& cfg, const BpeT
 void serve_http(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tokenizer,
                 const std::string& model_name, const std::string& host, int port, std::optional<bool> graph,
                 const VisionEncoder* vision, std::span<const Image> preset_images, ServeSpeculation speculation,
-                std::stop_token shutdown) {
+                std::stop_token shutdown, bool block_diffusion) {
     const auto& cfg = model.config();
+    if (block_diffusion && (!cfg.block_diffusion.block_size || vision || speculation.enabled()))
+        throw std::invalid_argument("Block diffusion serving requires Clover preview weights without images or speculation");
     ServeBackend backend{};
     backend.backend_name = "cuda";
     backend.device_name = ctx.info().name;
     backend.max_context = std::min(cfg.dense.max_seq_len, model.cuda_max_active_tokens());
+    backend.diffusion_block = block_diffusion ? cfg.block_diffusion.block_size : 0;
     backend.generate = [&](const auto& prompt, int limit, auto& stats, GenerationOptions options) {
+        options.block_diffusion = block_diffusion;
+        if (block_diffusion) options.reuse_prefix = false;
         options.warn_on_graph_fallback = graph.value_or(false);
         model.generate_cuda(ctx, prompt, limit, true, graph.value_or(model.recommended_cuda_graph()),
                             &stats, false, 0, -1, options);

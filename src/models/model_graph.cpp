@@ -241,6 +241,7 @@ void CudaModelWeights::rebuild_ir() {
             if (layer_kinds_[i] == 0) hidden = append_dense(plan, hidden, index, dense_layers_[index], prefix);
             else if (layer_kinds_[i] == 1) hidden = append_recurrent(plan, hidden, index, gdn_layers_[index], prefix, preview);
             else hidden = append_moe(plan, hidden, index, prefix);
+            if (i < cfg_.deepstack_layers) plan.nodes.back().deepstack_index = i;
         }
         const int normalized = norm(plan, hidden, final_norm_w_, plan.hidden_size, cfg_.dense.rms_norm_eps,
                                     "final_norm", "fnorm");

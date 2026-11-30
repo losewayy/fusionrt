@@ -62,7 +62,7 @@ void print_usage(std::string_view command = {}) {
         << sampling << placement;
     if (show("serve")) std::cout << "fusionrt serve --model PATH [--host HOST] [--port N] [--max-seq N] [--slots N]\n"
         << "  [--backend cuda|vulkan] [--vk-device N] [--mmproj GGUF] [--image PATH]...\n"
-        << "  CUDA: [--graph|--no-graph] [--trace-moe-routes FILE]\n"
+        << "  CUDA: [--graph|--no-graph] [--block-diffusion] [--trace-moe-routes FILE]\n"
         << placement << vulkan << elastic << speculative;
     if (show("inspect")) std::cout << "fusionrt inspect --model PATH [--max-seq N] [--device-memory]\n"
         << "  CUDA placement flags require --device-memory.\n" << placement;
@@ -446,7 +446,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     int max_seq = 4096, steps = 512, port = 8080, slots = 1;
     std::optional<int> vk_device;
     std::optional<bool> graph;
-    bool inspect_device = false, kv_dtype_specified = false;
+    bool inspect_device = false, kv_dtype_specified = false, block_diffusion = false;
     [[maybe_unused]] bool elastic_vram = true;
     SamplingParams sampling;
     sampling.temperature = 0.7f;
@@ -465,6 +465,10 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         if (arg == "--graph" || arg == "--no-graph") {
             if (cmd == "inspect") throw std::invalid_argument("inspect does not accept " + arg);
             graph = arg == "--graph";
+            continue;
+        }
+        if (cmd == "serve" && arg == "--block-diffusion") {
+            block_diffusion = true;
             continue;
         }
         if (cmd == "serve" && arg == "--spec-mtp") {
@@ -617,6 +621,9 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     if (cmd == "serve") {
         if (backend != "cuda" && backend != "vulkan") throw std::invalid_argument("Unknown --backend: " + backend);
         if (vk_device && backend != "vulkan") throw std::invalid_argument("--vk-device requires the Vulkan backend");
+        if (block_diffusion && (backend != "cuda" || !is_gguf(path) || !mmproj.empty() ||
+                                speculative.enabled() || !route_trace_path.empty()))
+            throw std::invalid_argument("Block diffusion serves Clover preview GGUF on CUDA without images, speculation or tracing");
         if (backend == "vulkan") {
 #ifndef FUSIONRT_ENABLE_VULKAN
             throw std::invalid_argument("Vulkan backend was not enabled in this build");
@@ -704,7 +711,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     ctx.moe_route_trace = route_trace.get();
     serve_http(ctx, model, tokenizer, model_filename(path), host, port, graph, vision.get(), preset_images,
                {speculative.ngram, draft.get(), speculative.draft_tokens, speculative.mtp, speculative.p_min,
-                speculative.auto_draft_tokens()});
+                speculative.auto_draft_tokens()}, {}, block_diffusion);
     return 0;
 #endif
 }

@@ -39,7 +39,7 @@ bool cuda_ir_can_split(const MiniGraph& graph, int cut, int boundary) {
     std::vector<bool> available(graph.values.size());
     const auto& producer = graph.nodes[cut - 1];
     if (!producer.alive || producer.out != boundary || producer.output_cols != graph.hidden_size ||
-        producer.op != OpKind::MOE_FFN_BLOCK)
+        (producer.op != OpKind::MOE_FFN_BLOCK && !(graph.block_preview && producer.op == OpKind::ADD_RESIDUAL)))
         return false;
     available[boundary] = true;
     for (size_t i = cut; i < graph.nodes.size(); ++i) {
@@ -131,7 +131,7 @@ void execute_ir_graph_cuda(
     const std::vector<CudaSparseMoELayer>& moe_layers,
     bool use_fused, OpTrace* op_trace, CudaOpTimer* timer,
     LayerTrace* layer_trace, bool compute_logits, bool all_logits,
-    const CudaIRSegment* segment, float* nextn_out, GdnReplay* replay, const int* image_bounds) {
+    const CudaIRSegment* segment, float* nextn_out, GdnReplay* replay, const int* image_bounds, CudaIRVision vision) {
     const bool verify = all_logits && !g.block_preview;
     const auto valid_id = [&](int id) { return id >= 0 && static_cast<size_t>(id) < g.values.size(); };
     if (M <= 0 || !x_input.data || x_input.backend != Backend::CUDA ||
@@ -492,17 +492,20 @@ void execute_ir_graph_cuda(
                     const float* qnw = cfg.query_norm ? cfg.query_norm->ptr<float>() : nullptr;
                     const float* knw = cfg.key_norm ? cfg.key_norm->ptr<float>() : nullptr;
                     const float* rotary = cfg.rotary_factors ? cfg.rotary_factors->ptr<float>() : nullptr;
+                    const auto& sections = L.cfg.mrope_sections;
+                    const cuda_ops::CudaMultimodalRope mrope{vision.positions, vision.rope_offset,
+                        sections[0], sections[1], sections[2]};
                     if (fuse_bias) {
                         cuda_ops::fused_bias_qk_norm_rope_kv_append_f32(q_p, k_p, v_p, qnw, knw,
                             cfg.gated ? nullptr : q_bias, k_bias, v_bias, false, nullptr, nullptr,
                             rows, nq, project_kv_heads, hd, cfg.rotary_dims, start_pos, pos_dev,
                             cfg.rope_theta, node.norm_eps, cfg.rope_neox, ctx.stream(),
-                            q_stride, k_stride, v_stride, rotary, state.dtype, state, L.v_norm);
+                            q_stride, k_stride, v_stride, rotary, state.dtype, state, L.v_norm, mrope);
                     } else {
                         cuda_ops::batched_qk_norm_rope_kv_append_f32(q_p, k_p, v_p, qnw, knw,
                             nullptr, nullptr, rows, nq, project_kv_heads, hd, cfg.rotary_dims, start_pos,
                             cfg.max_context, cfg.rope_theta, node.norm_eps, cfg.rope_neox, ctx.stream(),
-                            q_stride, k_stride, v_stride, rotary, state.dtype, state, L.v_norm, pos_dev);
+                            q_stride, k_stride, v_stride, rotary, state.dtype, state, L.v_norm, pos_dev, mrope);
                     }
                     auto record_gqa = [&]([[maybe_unused]] const char* execution,
                                           [[maybe_unused]] const char* compute_class = "fp32") {
@@ -736,6 +739,18 @@ void execute_ir_graph_cuda(
                 break;
             }
         }
+        if (node.deepstack_index >= 0) {
+            for (const auto& span : vision.spans) {
+                if (static_cast<size_t>(node.deepstack_index) >= span.deepstack.size()) continue;
+                const auto& features = span.deepstack[node.deepstack_index];
+                const int first = std::max(span.start, vision.chunk_begin);
+                const int end = std::min(span.start + static_cast<int>(features.shape[0]), vision.chunk_begin + rows);
+                if (end <= first) continue;
+                const auto* src = features.ptr<float>() + static_cast<size_t>(first - span.start) * H;
+                auto* dst = bufs[node.out].ptr<float>() + static_cast<size_t>(first - vision.chunk_begin) * H;
+                cuda_ops::add_residual_f32(src, dst, dst, (end - first) * H, ctx.stream());
+            }
+        }
         if (nextn_out && node.out == g.nextn_hidden) {
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(nextn_out, bufs[node.out].ptr(),
                                                 static_cast<size_t>(M) * H * sizeof(float),
@@ -799,7 +814,7 @@ template void execute_ir_graph_cuda<false>(
     const std::vector<CudaSparseMoELayer>& moe_layers,
     bool use_fused, OpTrace* op_trace, CudaOpTimer* timer,
     LayerTrace* layer_trace, bool compute_logits, bool all_logits,
-    const CudaIRSegment* segment, float* nextn_out, GdnReplay* replay, const int* image_bounds);
+    const CudaIRSegment* segment, float* nextn_out, GdnReplay* replay, const int* image_bounds, CudaIRVision vision);
 template void execute_ir_graph_cuda<true>(
     const MiniGraph& g, CudaIRWorkspace& ws, CudaContext& ctx,
     const Tensor& x_input, const Tensor& token_ids, Tensor& logits_buf,
@@ -811,7 +826,7 @@ template void execute_ir_graph_cuda<true>(
     const std::vector<CudaSparseMoELayer>& moe_layers,
     bool use_fused, OpTrace* op_trace, CudaOpTimer* timer,
     LayerTrace* layer_trace, bool compute_logits, bool all_logits,
-    const CudaIRSegment* segment, float* nextn_out, GdnReplay* replay, const int* image_bounds);
+    const CudaIRSegment* segment, float* nextn_out, GdnReplay* replay, const int* image_bounds, CudaIRVision vision);
 
 }  // namespace fusionrt
 #endif

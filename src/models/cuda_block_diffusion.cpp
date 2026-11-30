@@ -3,6 +3,7 @@
 #include "../core/block_diffusion.h"
 #include <algorithm>
 #include <chrono>
+#include <iostream>
 #include <limits>
 
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -21,7 +22,7 @@ float penalty_ramp(int pos, int start, int window, float strength) {
 }  // namespace
 
 std::vector<int32_t> FusionModel::generate_block_diffusion_cuda(CudaContext& ctx, const std::vector<int32_t>& prompt,
-    int max_new_tokens, bool fused, GenerationStats* stats, int32_t stop_eos, const GenerationOptions& options) {
+    int max_new_tokens, bool fused, bool use_graph, GenerationStats* stats, int32_t stop_eos, const GenerationOptions& options) {
     const auto& bd = cfg_.block_diffusion;
     if (!bd.block_size)
         throw std::invalid_argument("Block diffusion requires Clover preview weights (embedded or both companions)");
@@ -100,10 +101,19 @@ std::vector<int32_t> FusionModel::generate_block_diffusion_cuda(CudaContext& ctx
         const int prefix = tail.committed;
         std::fill(block.begin(), block.end(), bd.mask_token);
         executor_->ensure_kv(ctx, prefix, prefix + width);
+        // A graph's captured prefix length and scratch addresses are constant only within this block.
+        CudaGraphExec preview_graph;
         int pending = width;
         while (pending && !cancelled()) {
             const auto preview_start = Clock::now();
-            executor_->preview_block(ctx, block, prefix, fused, logits);
+            const bool graph_used = executor_->preview_block(ctx, block, prefix, fused, logits,
+                                                             use_graph ? &preview_graph : nullptr);
+            result.used_cuda_graph |= graph_used;
+            if (use_graph && !graph_used) {
+                if (options.warn_on_graph_fallback)
+                    std::clog << "--graph requested, no eligible block preview could be captured\n";
+                use_graph = false;
+            }
             result.diffusion_preview_ms += elapsed_ms(preview_start);
             const auto sample_start = Clock::now();
             if (cancelled()) break;

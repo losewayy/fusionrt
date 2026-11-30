@@ -1,4 +1,5 @@
 #include "cuda_executor.h"
+#include "multimodal_positions.h"
 #include "cuda_ir.h"
 #include "cuda_profile.h"
 #include "../core/moe_residency.h"
@@ -65,6 +66,10 @@ static std::optional<std::pair<int, int>> moe_graph_prefix(const MiniGraph& grap
                 const auto [cut, boundary] = *prefix;
                 if (ws ? ws->can_split(cut, boundary) : cuda_ir_can_split(graph, cut, boundary)) return prefix;
             }
+            if (graph.block_preview && node.inputs.size() == 1) {
+                const int boundary = node.inputs.front();
+                if (ws ? ws->can_split(i, boundary) : cuda_ir_can_split(graph, i, boundary)) return {{i, boundary}};
+            }
             return std::nullopt;
         }
         prefix = {i + 1, node.out};
@@ -94,7 +99,8 @@ static bool run_forward_token_step_cuda(
     CudaGraphExec& decode_graph, bool& graph_captured, bool& graph_fused_flag, bool& graph_has_argmax,
     int& graph_split_bucket,
     int pos, bool use_fused, bool use_graph, bool with_argmax, bool first_step = true,
-    OpTrace* trace = nullptr, CudaOpTimer* timer = nullptr) {
+    OpTrace* trace = nullptr, CudaOpTimer* timer = nullptr, int rope_offset = 0) {
+    const CudaIRVision vision{nullptr, rope_offset, {}, 0};
     int H = static_cast<int>(hidden_buf.shape[0]);
 
     auto run_body = [&](bool graph_mode) {
@@ -103,10 +109,12 @@ static bool run_forward_token_step_cuda(
         int* kl_dev = graph_mode ? kv_len_dev.ptr<int>() : nullptr;
         if (timer) {
             execute_ir_graph_cuda<true>(ir, ws, ctx, hidden_buf, tok_id_dev, logits_buf, 1, pos, pos, p_dev, kl_dev,
-                                        dense_layers, gdn_layers, kv_states, gdn_states, moe_layers, use_fused, trace, timer);
+                                        dense_layers, gdn_layers, kv_states, gdn_states, moe_layers, use_fused, trace, timer,
+                                        nullptr, true, false, nullptr, nullptr, nullptr, nullptr, vision);
         } else {
             execute_ir_graph_cuda(ir, ws, ctx, hidden_buf, tok_id_dev, logits_buf, 1, pos, pos, p_dev, kl_dev,
-                                  dense_layers, gdn_layers, kv_states, gdn_states, moe_layers, use_fused);
+                                  dense_layers, gdn_layers, kv_states, gdn_states, moe_layers, use_fused,
+                                  nullptr, nullptr, nullptr, true, false, nullptr, nullptr, nullptr, nullptr, vision);
         }
         if (with_argmax) {
             decode_argmax(ctx, logits_buf, tok_id_dev, cfg.vocab_size, p_dev, kl_dev);
@@ -158,7 +166,7 @@ static bool run_forward_token_step_cuda(
                     embed_tokens(ctx, tok_embeddings, tok_id_dev, hidden_buf, 1, H, cfg.embed_scale, invalid_token);
                     execute_ir_graph_cuda(ir, ws, ctx, hidden_buf, tok_id_dev, logits_buf, 1, pos, pos,
                         pos_dev.ptr<int>(), kv_len_dev.ptr<int>(), dense_layers, gdn_layers, kv_states, gdn_states,
-                        moe_layers, use_fused, nullptr, nullptr, nullptr, false, false, &captured);
+                        moe_layers, use_fused, nullptr, nullptr, nullptr, false, false, &captured, nullptr, nullptr, nullptr, vision);
                 })) return false;
                 graph_captured = true;
                 graph_fused_flag = use_fused;
@@ -176,7 +184,7 @@ static bool run_forward_token_step_cuda(
             const CudaIRSegment eager{cut, static_cast<int>(ir.nodes.size()), boundary};
             execute_ir_graph_cuda(ir, ws, ctx, hidden_buf, tok_id_dev, logits_buf, 1, pos, pos, nullptr, nullptr,
                 dense_layers, gdn_layers, kv_states, gdn_states, moe_layers, use_fused,
-                nullptr, nullptr, nullptr, true, false, &eager);
+                nullptr, nullptr, nullptr, true, false, &eager, nullptr, nullptr, nullptr, vision);
             if (with_argmax) decode_argmax(ctx, logits_buf, tok_id_dev, cfg.vocab_size);
             return true;
         }
@@ -233,7 +241,9 @@ int CudaExecutor::prefill_batch_limit(CudaContext& ctx, bool verify) const {
     return rows;
 }
 
-void CudaExecutor::validate_input_embeddings(std::span<const InputEmbedding> spans, size_t tokens, int width) {
+void CudaExecutor::validate_input_embeddings(std::span<const InputEmbedding> spans, size_t tokens) const {
+    const auto& cfg = weights_.config();
+    const auto width = weights_.embeddings().shape[1];
     size_t end = 0;
     for (const auto& span : spans) {
         const auto& t = span.rows;
@@ -242,6 +252,19 @@ void CudaExecutor::validate_input_embeddings(std::span<const InputEmbedding> spa
             static_cast<uint64_t>(t.shape[0]) > tokens - span.start ||
             t.dtype != DType::F32 || t.backend != Backend::CUDA || !t.data || !t.is_contiguous()) {
             throw std::invalid_argument("Invalid CUDA input embedding range or shape");
+        }
+        if (span.grid_width || span.grid_height || !span.deepstack.empty()) {
+            const auto& sections = cfg.dense.mrope_sections;
+            if (span.grid_width <= 0 || span.grid_height <= 0 ||
+                int64_t{span.grid_width} * span.grid_height != t.shape[0] ||
+                (!sections[0] && !sections[1] && !sections[2]) ||
+                span.deepstack.size() != static_cast<size_t>(cfg.deepstack_layers))
+                throw std::invalid_argument("Image grid or DeepStack does not match the text model");
+            for (const auto& feature : span.deepstack) {
+                if (feature.ndim != 2 || feature.shape[0] != t.shape[0] || feature.shape[1] != width ||
+                    feature.dtype != DType::F32 || feature.backend != Backend::CUDA || !feature.data || !feature.is_contiguous())
+                    throw std::invalid_argument("Invalid CUDA DeepStack embedding shape");
+            }
         }
         end = static_cast<size_t>(span.start) + static_cast<size_t>(t.shape[0]);
     }
@@ -282,12 +305,19 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         bounds = cuda_scratch(ctx, {capacity, 2}, DType::I32);
         image_bounds.resize(static_cast<size_t>(capacity) * 2);
     }
+    const auto positions = image_rope_positions(start_pos, count, inputs_embeds);
+    Tensor rope_positions;
+    if (!positions.empty()) {
+        rope_positions = cuda_scratch(ctx, {count, 4}, DType::I32);
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(rope_positions.ptr(), positions.data(), rope_positions.nbytes(),
+                                           cudaMemcpyHostToDevice, ctx.stream()));
+    }
     Tensor ids = cuda_scratch(ctx, {capacity}, DType::I32);
     Tensor hidden = cuda_scratch(ctx, {capacity, H});
     const auto nextn_rows = capture_mtp_hidden_ ? cuda_scratch(ctx, {capacity + 1, H}) : Tensor{};
     const auto& ir = use_fused ? weights_.fused_ir() : weights_.raw_ir();
     CudaIRWorkspace ws(ir);
-    const auto prefix = replay && replay->enabled
+    const auto prefix = replay && replay->enabled && inputs_embeds.empty()
         ? moe_graph_prefix(ir, weights_.moe_layers(), &ws) : std::nullopt;
     if (replay) replay->replayed = false;
     if (prefix) {
@@ -352,13 +382,15 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, src, static_cast<size_t>(span_end - first) * H * sizeof(float),
                                                 cudaMemcpyDeviceToDevice, ctx.stream()));
         }
+        const CudaIRVision vision{rope_positions.data ? rope_positions.ptr<int32_t>() + 4 * begin : nullptr,
+                                 0, inputs_embeds, begin};
         if (pa.enabled) pa.reset();
         auto* nextn = nextn_rows.data ? nextn_rows.ptr<float>() + H : nullptr;
         if (layer_trace || op_trace) {
             execute_ir_graph_cuda<true>(ir, ws, ctx, hidden, ids, work_.logits, rows, position, position,
                 nullptr, nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(),
                 weights_.moe_layers(), use_fused, op_trace, timer.get(), last ? layer_trace : nullptr,
-                last && compute_logits, false, nullptr, nextn, nullptr, image_mask);
+                last && compute_logits, false, nullptr, nextn, nullptr, image_mask, vision);
         } else {
             std::optional<CudaIRSegment> suffix;
             if (prefix && replay->enabled) {
@@ -390,7 +422,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             execute_ir_graph_cuda(ir, ws, ctx, hidden, ids, work_.logits, rows, position, position,
                 nullptr, nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(),
                 weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, last && compute_logits, false,
-                suffix ? &*suffix : nullptr, nextn, nullptr, image_mask);
+                suffix ? &*suffix : nullptr, nextn, nullptr, image_mask, vision);
         }
         if (nextn) {
             // The previous trunk row seeds the first token of this chunk.
@@ -420,8 +452,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     }
 }
 
-void CudaExecutor::preview_block(CudaContext& ctx, std::span<const int32_t> tokens, int prefix,
-                                  bool fused, std::span<float> logits) {
+bool CudaExecutor::preview_block(CudaContext& ctx, std::span<const int32_t> tokens, int prefix,
+                                 bool fused, std::span<float> logits, CudaGraphExec* graph) {
     const auto& cfg = weights_.config();
     const int rows = static_cast<int>(tokens.size()), width = cfg.dense.hidden_size, vocab = cfg.vocab_size;
     auto scratch = ctx.scratch_arena().scoped_rewind();
@@ -429,15 +461,51 @@ void CudaExecutor::preview_block(CudaContext& ctx, std::span<const int32_t> toke
     auto hidden = cuda_scratch(ctx, {rows, width});
     auto batch_logits = cuda_scratch(ctx, {rows, vocab});
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.ptr(), tokens.data(), ids.nbytes(), cudaMemcpyHostToDevice, ctx.stream()));
-    embed_tokens(ctx, weights_.embeddings(), ids, hidden, rows, width, cfg.embed_scale);
     const auto& ir = weights_.preview_ir(fused);
+    const auto& moe = weights_.moe_layers();
     CudaIRWorkspace ws(ir);
-    execute_ir_graph_cuda(ir, ws, ctx, hidden, ids, batch_logits, rows, prefix, prefix, nullptr, nullptr,
-        weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(), weights_.moe_layers(),
-        fused, nullptr, nullptr, nullptr, true, true);
+    const auto run = [&](const CudaIRSegment* segment, bool compute_logits) {
+        if (!segment || segment->first == 0)
+            embed_tokens(ctx, weights_.embeddings(), ids, hidden, rows, width, cfg.embed_scale);
+        execute_ir_graph_cuda(ir, ws, ctx, hidden, ids, batch_logits, rows, prefix, prefix, nullptr, nullptr,
+            weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(), moe,
+            fused, nullptr, nullptr, nullptr, compute_logits, true, segment);
+    };
+    bool replayed = false;
+    if (graph && !prof_acc().enabled) {
+        const bool full = all_experts_resident(moe);
+        const auto split = full ? std::nullopt : moe_graph_prefix(ir, moe, &ws);
+        if (full || split) {
+            try {
+                if (!graph->valid()) {
+                    prepare_cuda_ir_capture(ir, ctx, rows, fused, true);
+                    graph->capture(ctx.stream(), [&] {
+                        if (split) {
+                            const auto [cut, boundary] = *split;
+                            const CudaIRSegment segment{0, cut, ir.input_value, boundary, &hidden};
+                            run(&segment, false);
+                        } else run(nullptr, true);
+                    });
+                }
+            } catch (const std::runtime_error& error) {
+                std::clog << "CUDA Graph capture failed, using eager block preview: " << error.what() << '\n';
+            }
+            if (graph->valid()) {
+                graph->launch(ctx.stream());
+                replayed = true;
+                if (split) {
+                    const auto [cut, boundary] = *split;
+                    const CudaIRSegment suffix{cut, static_cast<int>(ir.nodes.size()), boundary};
+                    run(&suffix, true);
+                }
+            }
+        }
+    }
+    if (!replayed) run(nullptr, true);
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(logits.data(), batch_logits.ptr(), batch_logits.nbytes(),
                                         cudaMemcpyDeviceToHost, ctx.stream()));
     ctx.synchronize();
+    return replayed;
 }
 
 std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32_t* token_ids, int count,
@@ -674,11 +742,13 @@ struct CudaExecutor::Decode {
     std::unique_ptr<CudaOpTimer> timer;
     OpTrace* trace;
     bool fused;
-    Decode(const MiniGraph& graph, OpTrace* t, bool f) : ir(graph), ws(graph), trace(t), fused(f) {}
+    int rope_offset;
+    Decode(const MiniGraph& graph, OpTrace* t, bool f, int offset) : ir(graph), ws(graph), trace(t), fused(f), rope_offset(offset) {}
 };
 
-CudaExecutor::Request<CudaExecutor::Decode> CudaExecutor::begin_decode(bool fused, OpTrace* trace, bool allocate_timer) {
-    Request<Decode> request(new Decode(weights_.ir(fused), trace, fused), [](Decode* p) { delete p; });
+CudaExecutor::Request<CudaExecutor::Decode> CudaExecutor::begin_decode(bool fused, OpTrace* trace, bool allocate_timer,
+                                                                       int rope_offset) {
+    Request<Decode> request(new Decode(weights_.ir(fused), trace, fused, rope_offset), [](Decode* p) { delete p; });
     if (trace && allocate_timer) request->timer = std::make_unique<CudaOpTimer>(request->ir.nodes.size());
     return request;
 }
@@ -688,12 +758,16 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
     const auto device = ctx.activate();
     if (ensure) ensure_kv(ctx, pos, pos + 1);
     if (token) set_token(ctx, token);
+    if (work_.graph_rope_offset != r.rope_offset) {
+        work_.graph_captured = false;
+        work_.graph_rope_offset = r.rope_offset;
+    }
     const MoeDecodeScope moe_decode(&ctx);
     return run_forward_token_step_cuda(ctx, weights_.config(), weights_.embeddings(), r.ir, r.ws,
         work_.hidden, work_.logits, work_.token_ids, work_.position, work_.kv_length, work_.invalid_token.ptr<int>(),
         weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(), weights_.moe_layers(),
         work_.decode_graph, work_.graph_captured, work_.graph_fused, work_.graph_has_argmax,
-        work_.graph_split_bucket, pos, r.fused, graph, argmax, first_step, r.trace, r.timer.get());
+        work_.graph_split_bucket, pos, r.fused, graph, argmax, first_step, r.trace, r.timer.get(), r.rope_offset);
 }
 
 void CudaExecutor::set_token(CudaContext& ctx, const int32_t* token) {
