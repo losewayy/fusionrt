@@ -378,7 +378,7 @@ void optimize_graph(MiniGraph& g) {
         if (!act.alive || (act.op != OpKind::SWIGLU_INTERLEAVED && !geglu) || act.inputs.size() != 1 || uses[act.out] != 1 ||
             !lin.alive || lin.op != OpKind::LINEAR || lin.inputs.size() != 1 ||
             lin.inputs[0] != act.out || lin.input_cols != act.output_cols || !lin.weight ||
-            !supports_q8_1_decode(lin.weight->dtype)) continue;
+            !(supports_q8_1_decode(lin.weight->dtype) || (lin.weight->dtype == DType::PTQ1_0 && lin.weight->hadamard_block))) continue;
         lin.op = geglu ? OpKind::GEGLU_Q8_LINEAR : OpKind::SWIGLU_Q8_LINEAR;
         lin.inputs[0] = act.inputs[0];
         act.alive = false;

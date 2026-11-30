@@ -783,7 +783,7 @@ void test_cuda_hadamard(CudaContext& ctx) {
     const auto rotated = arena.alloc_tensor({rows, K}, DType::F32);
     auto* scratch = static_cast<int32_t*>(arena.alloc(cuda_ops::codec_verify_scratch_bytes(rows, K)));
     auto* planar = static_cast<int32_t*>(arena.alloc(cuda_ops::codec_verify_scratch_bytes(rows, K)));
-    for (const int m : {2, 3, 4, 5, 8}) for (const bool rms : {false, true}) {
+    for (int m = 2; m <= rows; ++m) for (const bool rms : {false, true}) {
         const auto checkpoint = arena.mark();
         const auto expected = arena.alloc_tensor({m, N}, DType::F32);
         const auto actual = arena.alloc_tensor({m, N}, DType::F32);
@@ -801,8 +801,14 @@ void test_cuda_hadamard(CudaContext& ctx) {
         cuda_ops::hadamard_pack_decode_q8(x.ptr<float>(), n, sign.ptr<int8_t>(), planar, m, K, B,
                                          1e-6f, 64, key_heads, spec, stream);
         cuda_ops::ptq_gemv_packed_decode_q8(planar, packed_w.ptr(), actual.ptr<float>(), m, N, K, stream);
-        if (ctx.download(actual).storage != ctx.download(expected).storage)
+        const auto reference = ctx.download(expected);
+        if (ctx.download(actual).storage != reference.storage)
             throw std::runtime_error("PTQ1_0 packed decode changed FP32 output");
+        for (const auto geometry : {GemvGeometry{4, 1}, GemvGeometry{4, 2}}) {
+            cuda_ops::ptq_gemv_planar_q8(planar, packed_w.ptr(), actual.ptr<float>(), m, N, K, stream, geometry);
+            if (ctx.download(actual).storage != reference.storage)
+                throw std::runtime_error("PTQ1_0 planar DP4A changed FP32 output");
+        }
         arena.reset(checkpoint);
     }
     constexpr int wide = 4098;
@@ -854,6 +860,41 @@ void test_cuda_hadamard(CudaContext& ctx) {
             cuda_ops::ptq_gemv_soa(grouped_soa, packed.ptr(), actual.ptr<float>(), out_cols, width, ctx.stream());
             if (ctx.download(actual).storage != ctx.download(expected).storage)
                 throw std::runtime_error("Warp PTQ decode FWHT changed the grouped projection");
+        }
+        const auto b = ctx.upload(rand_f32({1, width}, rng), false);
+        const auto weight = ctx.upload(rand_f32({width}, rng), false);
+        auto residual = arena.alloc_tensor({1, width}, DType::F32);
+        auto reference_residual = arena.alloc_tensor({1, width}, DType::F32);
+        auto normalized = arena.alloc_tensor({1, width}, DType::F32);
+        const auto stream = ctx.stream();
+        constexpr auto eps = 1e-6f;
+        cuda_ops::add_rmsnorm_f32(input.ptr<float>(), b.ptr<float>(), weight.ptr<float>(), reference_residual.ptr<float>(),
+                                   normalized.ptr<float>(), 1, width, eps, stream);
+        cuda_ops::hadamard_pack_ptq_decode(normalized.ptr<float>(), nullptr, nullptr, grouped_soa, width, 1024,
+                                           0.f, 64, 3, stream);
+        cuda_ops::ptq_gemv_soa(grouped_soa, packed.ptr(), expected.ptr<float>(), out_cols, width, stream);
+        if (!cuda_ops::try_add_rmsnorm_pack_ptq_decode(input.ptr<float>(), b.ptr<float>(), weight.ptr<float>(), residual.ptr<float>(),
+                nullptr, grouped_soa, width, 1024, eps, 64, 3, stream))
+            throw std::runtime_error("Non-aliasing PTQ residual failed to fuse");
+        cuda_ops::ptq_gemv_soa(grouped_soa, packed.ptr(), actual.ptr<float>(), out_cols, width, stream);
+        if (ctx.download(residual).storage != ctx.download(reference_residual).storage ||
+            ctx.download(actual).storage != ctx.download(expected).storage)
+            throw std::runtime_error("Fused residual PTQ decode did not match the separate operations");
+        if (cuda_ops::try_add_rmsnorm_pack_ptq_decode(input.ptr<float>(), b.ptr<float>(), weight.ptr<float>(), input.ptr<float>(),
+                nullptr, grouped_soa, width, 1024, eps, 64, 3, stream))
+            throw std::runtime_error("Fused residual PTQ decode accepted aliasing across CTAs");
+        const auto gate_up = ctx.upload(rand_f32({1, 2 * width}, rng), false);
+        for (bool gelu : {false, true}) {
+            (gelu ? cuda_ops::geglu_interleaved_f32 : cuda_ops::swiglu_interleaved_f32)(
+                gate_up.ptr<float>(), normalized.ptr<float>(), 1, width, stream);
+            cuda_ops::hadamard_pack_ptq_decode(normalized.ptr<float>(), nullptr, nullptr, grouped_soa, width, 1024,
+                                               0.f, 64, 3, stream);
+            cuda_ops::ptq_gemv_soa(grouped_soa, packed.ptr(), expected.ptr<float>(), out_cols, width, stream);
+            if (!cuda_ops::try_gated_pack_ptq_decode(gate_up.ptr<float>(), nullptr, grouped_soa, width, 1024, 64, 3, gelu, stream))
+                throw std::runtime_error("PTQ decode rejected gated activations");
+            cuda_ops::ptq_gemv_soa(grouped_soa, packed.ptr(), actual.ptr<float>(), out_cols, width, stream);
+            if (ctx.download(actual).storage != ctx.download(expected).storage)
+                throw std::runtime_error("Fused gated PTQ decode changed the projection");
         }
         arena.reset(checkpoint);
     }

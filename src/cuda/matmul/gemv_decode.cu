@@ -865,28 +865,8 @@ __global__ void k_codebook_gemv(const float* __restrict__ x, const uint8_t* __re
     }
 }
 
-// PTQ bytes store five digits in base three. Multiplication advances the
-// remainder and places the next digit in the high byte of each 16-bit lane.
-struct PtqDigits {
-    unsigned lo, hi;
-
-    __device__ __forceinline__ unsigned next() {
-        const unsigned l = lo * 3, h = hi * 3;
-        lo = l & 0x00ff00ffu;
-        hi = h & 0x00ff00ffu;
-        return __byte_perm(l, h, 0x7531);
-    }
-};
-
-__device__ __forceinline__ PtqDigits ptq_digits(unsigned packed, unsigned factor = 1) {
-    return {__byte_perm(packed, 0, 0x4140) * factor & 0x00ff00ffu,
-            __byte_perm(packed, 0, 0x4342) * factor & 0x00ff00ffu};
-}
-
-__device__ __forceinline__ int dot_ptq_digits(unsigned w, int x, int acc) {
-    asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(acc) : "r"(w), "r"(x));
-    return acc;
-}
+#include "ptq_decode_digits.cuh"
+#include "ptq_decode_batched.cuh"
 
 template<int Warps, int Rows, bool Prepacked = false>
 __global__ void k_ptq_gemv_cached(const void* __restrict__ x, const uint8_t* __restrict__ w,
@@ -926,8 +906,8 @@ __global__ void k_ptq_gemv_cached(const void* __restrict__ x, const uint8_t* __r
             primary[r] = ptq_digits(packed[r].primary);
             secondary[r] = ptq_digits(packed[r].secondary, word < 2 ? 1 : 3);
         }
-        #pragma unroll
-        for (int sub = 0; sub < 4; ++sub) {
+        auto group = [&]<int Sub> {
+            constexpr int sub = Sub;
             int4 a;
             if constexpr (Prepacked) {
                 a = __ldg(static_cast<const int4*>(x) + (k * 4 + sub) * 4 + word);
@@ -938,29 +918,15 @@ __global__ void k_ptq_gemv_cached(const void* __restrict__ x, const uint8_t* __r
             const float scale = __int_as_float(a.w);
             #pragma unroll
             for (int r = 0; r < Rows; ++r) {
-                unsigned u, v;
-                if (sub < 2) {
-                    u = primary[r].next();
-                    v = primary[r].next();
-                } else if (sub == 2) {
-                    u = primary[r].next();
-                    v = secondary[r].next();
-                    secondary[r].next();
-                } else {
-                    u = secondary[r].next();
-                    if (word < 2) {
-                        secondary[r].next();
-                        v = secondary[r].next();
-                    } else {
-                        auto tail = ptq_digits(packed[r].tail, word == 2 ? 1 : 9);
-                        const unsigned first = tail.next(), second = tail.next();
-                        v = (first & 0xffffu) | (second << 16);
-                    }
-                }
-                const int dot = dot_ptq_digits(v, a.y, dot_ptq_digits(u, a.x, a.z));
+                const auto q = ptq_next_words<Sub>(primary[r], secondary[r], packed[r].tail, word);
+                const int dot = dot_ptq_digits(q.y, a.y, dot_ptq_digits(q.x, a.x, a.z));
                 inner[r] = fmaf(scale, dot, inner[r]);
             }
-        }
+        };
+        group.template operator()<0>();
+        group.template operator()<1>();
+        group.template operator()<2>();
+        group.template operator()<3>();
         #pragma unroll
         for (int r = 0; r < Rows; ++r) accum[r] = fmaf(packed[r].scale(), inner[r], accum[r]);
     }
@@ -1013,6 +979,32 @@ bool try_ptq_gemv_cached(const BlockQ8_1* x, const uint8_t* w, float* y, int N, 
     else
         k_ptq_gemv_cached<warps, 1><<<1 + (N - 1) / warps, warps * 32, shared, stream>>>(x, w, y, N, blocks);
     return true;
+}
+
+void ptq_gemv_planar_q8(const int32_t* packed, const void* weights, float* out,
+                        int M, int N, int K, cudaStream_t stream, GemvGeometry geometry) {
+    if (M < 2 || M > 8 || N <= 0 || K <= 0 || K % 128)
+        throw std::invalid_argument("Invalid planar PTQ GEMV shape");
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const int warps = geometry.warps == 8 ? 8 : geometry.warps == 2 ? 2 : 4;
+    auto launch = [&]<int Tokens, int Outputs, bool Even> {
+        const int grid = 1 + (N - 1) / (warps * Outputs);
+        k_ptq_planar_pair<Tokens, Outputs, Even><<<grid, warps * 32, 0, stream>>>(packed, w, out, N, K / 128);
+    };
+    auto rows = [&]<int Tokens> {
+        if (geometry.rows_per_warp != 2) launch.template operator()<Tokens, 1, true>();
+        else if (N % 2 == 0) launch.template operator()<Tokens, 2, true>();
+        else launch.template operator()<Tokens, 2, false>();
+    };
+    switch (M) {
+        case 2: rows.template operator()<2>(); break;
+        case 3: rows.template operator()<3>(); break;
+        case 4: rows.template operator()<4>(); break;
+        case 5: rows.template operator()<5>(); break;
+        case 6: rows.template operator()<6>(); break;
+        case 7: rows.template operator()<7>(); break;
+        case 8: rows.template operator()<8>(); break;
+    }
 }
 
 void ptq_gemv_soa(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream) {

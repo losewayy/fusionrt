@@ -275,6 +275,34 @@ void hadamard_pack_ptq_decode(const float* x, const float* norm, const int8_t* s
     }
 }
 
+bool try_gated_pack_ptq_decode(const float* gate_up, const int8_t* signs, void* out, int K, int block,
+                                int head_dim, int key_heads, bool gelu, cudaStream_t stream) {
+    if (!gate_up || !out || block != 1024 || K < block || K % block) return false;
+    const int groups = hadamard_groups(1, K, block, false, false, head_dim, key_heads);
+    auto launch = [&]<bool Gelu> {
+        k_ptq_decode_fwht<1024, false, Gelu ? 1 : 0><<<groups, 256, 0, stream>>>(
+            gate_up, signs, static_cast<int4*>(out), K, head_dim, key_heads);
+    };
+    if (gelu) launch.template operator()<true>();
+    else launch.template operator()<false>();
+    return true;
+}
+
+bool try_add_rmsnorm_pack_ptq_decode(const float* a, const float* b, const float* norm, float* residual,
+                                     const int8_t* signs, void* out, int K, int block, float eps,
+                                     int head_dim, int key_heads, cudaStream_t stream) {
+    if (!a || !b || !norm || !out || block != 1024 || K < block || K % block) return false;
+    const auto overlaps = [&](const void* p) {
+        const auto x = reinterpret_cast<uintptr_t>(p), y = reinterpret_cast<uintptr_t>(residual);
+        return residual && (x > y ? x - y : y - x) < static_cast<size_t>(K) * sizeof(float);
+    };
+    if (overlaps(a) || overlaps(b) || overlaps(norm)) return false;
+    const int groups = hadamard_groups(1, K, block, false, false, head_dim, key_heads);
+    k_ptq_decode_fwht<1024, true><<<groups, 1024, 0, stream>>>(
+        a, signs, static_cast<int4*>(out), K, head_dim, key_heads, b, norm, residual, eps);
+    return true;
+}
+
 void hadamard_pack_decode_q8(const float* x, const float* norm, const int8_t* signs, int32_t* packed,
                              int rows, int cols, int block, float eps, int head_dim, int key_heads,
                              const Q8ActivationSpec& spec, cudaStream_t stream) {

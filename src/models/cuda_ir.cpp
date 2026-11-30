@@ -694,7 +694,25 @@ void execute_ir_graph_cuda(
                 float* out = get_out_buf(node.out, node.output_cols, rows).template ptr<float>();
                 auto& arena = ctx.scratch_arena();
                 auto scratch_mark = arena.mark();
-                if (rows == 1) {
+                if (node.weight->dtype == DType::PTQ1_0) {
+                    const auto& w = *node.weight;
+                    if (rows == 1 && use_fused && !verify && ctx.info().sm_major == 12 && w.hadamard_block == 1024) {
+                        auto* packed = arena.alloc(cuda_ops::ptq_decode_activation_bytes(node.input_cols));
+                        if (cuda_ops::try_gated_pack_ptq_decode(gate_up, w.hadamard_signs, packed, node.input_cols,
+                                w.hadamard_block, w.hadamard_head_dim, w.hadamard_key_heads, geglu, ctx.stream())) {
+                            cuda_ops::ptq_gemv_soa(packed, w.ptr(), out, node.output_cols, node.input_cols, ctx.stream());
+                            if constexpr (Observe) if (linear) {
+                                linear->fused_rotation = true;
+                                CudaLinearObservation::record(linear, CudaLinearExecution::Dp4a);
+                            }
+                            arena.reset(scratch_mark);
+                            break;
+                        }
+                    }
+                    Tensor act = cuda_scratch(ctx, {rows, node.input_cols});
+                    (geglu ? cuda_ops::geglu_interleaved_f32 : cuda_ops::swiglu_interleaved_f32)(gate_up, act.ptr<float>(), rows, node.input_cols, ctx.stream());
+                    dispatch_linear(ctx, act.ptr<float>(), w, out, rows, node.output_cols, node.input_cols, use_fused, verify, linear);
+                } else if (rows == 1) {
                     if constexpr (Observe) CudaLinearObservation::record(linear, CudaLinearExecution::Dp4a);
                     void* q8 = arena.alloc(row_nbytes(DType::Q8_1, node.input_cols));
                     quantize(gate_up, q8, rows, node.input_cols, ctx.stream());

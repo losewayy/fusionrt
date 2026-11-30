@@ -217,7 +217,10 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
         auto* packed = static_cast<int32_t*>(arena.alloc(cuda_ops::codec_verify_scratch_bytes(M, K)));
         cuda_ops::hadamard_pack_decode_q8(x, norm, w.hadamard_signs, packed, M, K, w.hadamard_block, eps,
                                          w.hadamard_head_dim, w.hadamard_key_heads, spec, ctx.stream());
-        cuda_ops::ptq_gemv_packed_decode_q8(packed, w.ptr(), y, M, N, K, ctx.stream());
+        if (ctx.info().sm_major == 12)
+            cuda_ops::ptq_gemv_planar_q8(packed, w.ptr(), y, M, N, K, ctx.stream(), {M >= 5 ? 2 : 4, 2});
+        else
+            cuda_ops::ptq_gemv_packed_decode_q8(packed, w.ptr(), y, M, N, K, ctx.stream());
         if (observed) {
             observed->fused_rotation = true;
             observed->batched = true;
@@ -431,6 +434,19 @@ void dispatch_rmsnorm_linear(CudaContext& ctx, const float* x, const Tensor& nor
 void dispatch_add_rmsnorm_linear(CudaContext& ctx, const float* a, const float* b,
                                  const Tensor& norm_w, const Tensor& w,
                                  float* res_out, float* y, int M, int N, int K, float eps, bool use_fused, bool verify, CudaLinearObservation* observed) {
+    if (use_fused && !verify && M == 1 && w.dtype == DType::PTQ1_0 &&
+        w.hadamard_block == 1024 && ctx.info().sm_major == 12) {
+        auto& arena = ctx.scratch_arena();
+        const auto mark = arena.scoped_rewind();
+        auto* packed = arena.alloc(cuda_ops::ptq_decode_activation_bytes(K));
+        if (cuda_ops::try_add_rmsnorm_pack_ptq_decode(a, b, norm_w.ptr<float>(), res_out, w.hadamard_signs,
+                packed, K, w.hadamard_block, eps, w.hadamard_head_dim, w.hadamard_key_heads, ctx.stream())) {
+            cuda_ops::ptq_gemv_soa(packed, w.ptr(), y, N, K, ctx.stream());
+            if (observed) observed->fused_rotation = true;
+            CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
+            return;
+        }
+    }
     if (try_q8_1_linear(ctx, a, b, norm_w.ptr<float>(), res_out, w, y, M, N, K, eps, use_fused, verify, observed)) return;
     Tensor x_norm = cuda_scratch(ctx, {M, K});
     cuda_ops::add_rmsnorm_f32(a, b, norm_w.ptr<float>(), res_out, x_norm.ptr<float>(), M, K, eps, ctx.stream());
