@@ -17,6 +17,17 @@ __device__ __forceinline__ float2 scalar_softmax_update(float score, bool first,
     return {keep, weight};
 }
 
+struct MixedKv8 {
+    uint2 keys, values;
+};
+
+__device__ __forceinline__ MixedKv8 load_mixed_kv8(const uint8_t* k, const uint8_t* v, int d) {
+    const auto keys = __ldg(reinterpret_cast<const uint2*>(k + d));
+    const auto bytes = __ldg(reinterpret_cast<const uint2*>(v + d / 32 * 16 + d % 16));
+    const int shift = (d & 16) / 4;
+    return {keys, {(bytes.x >> shift) & 0x0f0f0f0fu, (bytes.y >> shift) & 0x0f0f0f0fu}};
+}
+
 bool gqa_long_paged_f16(int group, int head_dim, int visible, int max_splits, DType dtype, CudaKvView cache) {
     return dtype == DType::F16 && cache.pages && head_dim == 128 && group == 4 &&
            visible >= 4096 && max_splits > 1;
@@ -89,6 +100,82 @@ __global__ void k_gqa_splitk_part1(
     if (tid < head_dim) {
         int64_t o_off = (static_cast<int64_t>(qh) * num_splits + split_id) * head_dim + tid;
         partial_out[o_off] = o_j;
+    }
+}
+
+template <int HD, int Heads, int Stripes = 4>
+__global__ __launch_bounds__(Heads * HD / Stripes, 2)
+void k_gqa_decode_ordered_k8(const float* q, float* partial_out, float* partial_ml,
+                            int nq, int nkv, const int* kv_len_dev, int kv_len_host, float scale,
+                            int splits, CudaKvView cache, int sliding_window) {
+    constexpr int Threads = Heads * HD / Stripes, HeadThreads = HD / Stripes, HeadWarps = HeadThreads / 32;
+    constexpr int Tile = 8;
+    static_assert(HeadThreads % 32 == 0 && HD % 32 == 0 && HD <= 1024);
+    __shared__ float keys[Tile][HD], values[Tile][HD], dot[Heads][HD / 32];
+    const int group = nq / nkv, blocks_per_group = (group + Heads - 1) / Heads;
+    const int h = blockIdx.x / blocks_per_group, split = blockIdx.y;
+    const int tid = threadIdx.x, local = tid % HeadThreads, lane = local % 32, warp = local / 32;
+    const int slot = tid / HeadThreads, local_head = (blockIdx.x % blocks_per_group) * Heads + slot;
+    const bool active = local_head < group;
+    const int qh = h * group + local_head;
+    float query[Stripes], output[Stripes]{};
+    #pragma unroll
+    for (int d = 0; d < Stripes; ++d) {
+        query[d] = active ? q[static_cast<int64_t>(qh) * HD + local + d * HeadThreads] * scale : 0.0f;
+    }
+    const int len = kv_len_dev ? *kv_len_dev : kv_len_host;
+    const int first = sliding_window > 0 ? max(0, len - sliding_window) : 0;
+    const int visible = len - first;
+    const int begin = first + static_cast<int>(static_cast<int64_t>(visible) * split / splits);
+    const int end = first + static_cast<int>(static_cast<int64_t>(visible) * (split + 1) / splits);
+    float peak = -1e30f, mass = 0.0f;
+    for (int base = begin; base < end; base += Tile) {
+        const int count = min(Tile, end - base);
+        for (int i = tid; i < count * HD / 8; i += Threads) {
+            const int r = i / (HD / 8), d = 8 * (i % (HD / 8));
+            const int pos = base + r;
+            const auto* kr = kv_row<false, const uint8_t>(nullptr, cache, pos, h, nkv, HD);
+            const auto* vr = kv_row<true, const uint8_t>(nullptr, cache, pos, h, nkv, HD);
+            const float dk = __half2float(kv_scales<false>(cache, pos, h, HD)[d / 32]);
+            const float dv = __half2float(kv_scales<true, true>(cache, pos, h, HD)[d / 32]);
+            const auto packed = load_mixed_kv8(kr, vr, d);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                keys[r][d + j] = float(reinterpret_cast<const int8_t*>(&packed.keys)[j]) * dk;
+                values[r][d + j] = float(int(reinterpret_cast<const uint8_t*>(&packed.values)[j]) - 8) * dv;
+            }
+        }
+        __syncthreads();
+        for (int r = 0; r < count; ++r) {
+            // Preserve each 32-channel stripe and the original cross-stripe tree.
+            #pragma unroll
+            for (int d = 0; d < Stripes; ++d) {
+                const float p = warp_reduce_sum(query[d] * keys[r][local + d * HeadThreads]);
+                if (lane == 0) dot[slot][warp + d * HeadWarps] = p;
+            }
+            __syncthreads();
+            if (warp == 0) {
+                const float total = warp_reduce_sum(lane < HD / 32 ? dot[slot][lane] : 0.0f);
+                if (lane == 0) dot[slot][0] = total;
+            }
+            __syncthreads();
+            const float2 update = scalar_softmax_update(dot[slot][0], base == begin && r == 0, peak, mass);
+            #pragma unroll
+            for (int d = 0; d < Stripes; ++d) {
+                output[d] = output[d] * update.x + update.y * values[r][local + d * HeadThreads];
+            }
+            __syncthreads();
+        }
+    }
+    if (active) {
+        const int64_t row = static_cast<int64_t>(qh) * splits + split;
+        if (local == 0) {
+            partial_ml[2 * row] = peak;
+            partial_ml[2 * row + 1] = mass;
+        }
+        #pragma unroll
+        for (int d = 0; d < Stripes; ++d)
+            partial_out[row * HD + local + d * HeadThreads] = output[d];
     }
 }
 
@@ -269,10 +356,19 @@ __global__ void k_gqa_prefill_tiled(
             if constexpr (Mixed) {
                 const float dk = __half2float(kv_scales<false>(cache, pos, kvh, HD)[d / 32]);
                 const float dv = __half2float(kv_scales<true, true>(cache, pos, kvh, HD)[d / 32]);
-                #pragma unroll
-                for (int j = 0; j < V; ++j) {
-                    keys[t][d + j] = static_cast<int8_t>(kr[d + j]) * dk;
-                    values[t][d + j] = kv_q4_nibble(vr, d + j) * dv;
+                if constexpr (Decode) {
+                    const auto packed = load_mixed_kv8(kr, vr, d);
+                    #pragma unroll
+                    for (int j = 0; j < V; ++j) {
+                        keys[t][d + j] = float(reinterpret_cast<const int8_t*>(&packed.keys)[j]) * dk;
+                        values[t][d + j] = float(int(reinterpret_cast<const uint8_t*>(&packed.values)[j]) - 8) * dv;
+                    }
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < V; ++j) {
+                        keys[t][d + j] = static_cast<int8_t>(kr[d + j]) * dk;
+                        values[t][d + j] = kv_q4_nibble(vr, d + j) * dv;
+                    }
                 }
             } else if constexpr (std::is_same_v<Cache, int8_t>) {
                 const uint4 k = *reinterpret_cast<const uint4*>(kr + d);
@@ -408,7 +504,7 @@ __device__ __forceinline__ AttentionQ8Pairs attention_dequantize(unsigned bytes,
             __hmul2(__hsub2(reinterpret_cast<const half2&>(hi), bias), scale)};
 }
 
-template <int HD, typename Cache, bool Value>
+template <int HD, typename Cache, bool Value, bool Residual = false>
 __device__ __forceinline__ void attention_stage_kv_row(half* dst, const uint8_t* plane, int elements,
                                                       int row, int d, bool valid) {
     if constexpr (std::is_same_v<Cache, half>) {
@@ -427,8 +523,23 @@ __device__ __forceinline__ void attention_stage_kv_row(half* dst, const uint8_t*
         } else {
             packed = *reinterpret_cast<const uint2*>(plane + row * HD + d);
         }
-        const auto lo = attention_dequantize<q4>(packed.x, scale2);
-        const auto hi = attention_dequantize<q4>(packed.y, scale2);
+        auto unpack = [&](unsigned bits) {
+            if constexpr (Residual) {
+                static_assert(q4);
+                const auto units = attention_dequantize<q4>(bits, __float2half2_rn(1.f));
+                const auto rounded = attention_dequantize<q4>(bits, scale2);
+                auto diff = [&](half2 q, half2 high) {
+                    const auto f = __half22float2(q), h = __half22float2(high);
+                    const float s = __half2float(scale);
+                    return __floats2half2_rn(__fmul_rn(f.x, s) - h.x, __fmul_rn(f.y, s) - h.y);
+                };
+                return AttentionQ8Pairs{diff(units.lo, rounded.lo), diff(units.hi, rounded.hi)};
+            } else {
+                return attention_dequantize<q4>(bits, scale2);
+            }
+        };
+        const auto lo = unpack(packed.x);
+        const auto hi = unpack(packed.y);
         *reinterpret_cast<uint4*>(dst) = {
             reinterpret_cast<const unsigned&>(lo.lo), reinterpret_cast<const unsigned&>(lo.hi),
             reinterpret_cast<const unsigned&>(hi.lo), reinterpret_cast<const unsigned&>(hi.hi)};
@@ -532,6 +643,16 @@ struct AttentionPackedTile {
             attention_stage_kv_row<HD, Cache, true>(dst + Elements + offset, src + KeyBytes, Elements, r, d, true);
         }
     }
+
+    __device__ static void unpack_value_residual(half* dst, const uint8_t* src) {
+        constexpr int Elements = K * HD, Columns = HD / 8, RowsPerStep = 32 * Warps / Columns;
+        const int d = threadIdx.x % Columns * 8;
+        #pragma unroll 1
+        for (int r = threadIdx.x / Columns; r < K; r += RowsPerStep) {
+            attention_stage_kv_row<HD, Cache, true, true>(dst + attention_offset<HD>(r, d),
+                src + KeyBytes, Elements, r, d, true);
+        }
+    }
 };
 
 template <bool Transpose = false>
@@ -557,6 +678,11 @@ __device__ __forceinline__ float attention_exp2(float x) {
 __device__ __forceinline__ unsigned attention_prob(float a, float b) {
     const auto value = __floats2half2_rn(a, b);
     return reinterpret_cast<const unsigned&>(value);
+}
+
+__device__ __forceinline__ unsigned attention_prob_residual(float a, float b, unsigned high) {
+    const auto rounded = __half22float2(reinterpret_cast<const half2&>(high));
+    return attention_prob(a - rounded.x, b - rounded.y);
 }
 
 __device__ __forceinline__ float4 attention_unpack(uint2 x) {
@@ -601,6 +727,8 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
     using Tile = OnlineAttentionTile<HD, Warps, Cache>;
     constexpr int Q = Tile::Q, K = Tile::K, SharedQ = Tile::SharedQ;
     constexpr int ValueFragments = HD / (8 * Tile::ValueSlices);
+    // Wide mixed KV uses the first-order half rounding terms of P times V.
+    constexpr bool CompensatePV = HD == 512 && std::is_same_v<Cache, uint8_t>;
     auto* const kv = sh + Q * SharedQ;
     constexpr bool HalfQK = HD == 256;
     constexpr bool PairLoad = (HalfQK && (Tile::HalfAsync || Tile::PackedAsync)) || HD == 512;
@@ -674,6 +802,7 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
     }
     for (int base = start_tile; base <= last; base += K) {
         const bool more = base + K <= last;
+        const auto* current_raw = raw;
         half* next = sk == kv ? kv + Tile::Stage : kv;
         if constexpr (Tile::PackedAsync) {
             // The first barrier completes the copy and protects the previous half tile.
@@ -693,7 +822,9 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
             __syncthreads();
         }
         // The other warps still reach the stage boundary while this warp has no valid keys.
-        if (warp_first < end && base <= warp_last && base + K > warp_first_key) {
+        const bool consume = warp_first < end && base <= warp_last && base + K > warp_first_key;
+        uint4 p[K / 16], p_error[CompensatePV ? K / 16 : 1];
+        if (consume) {
             std::conditional_t<HalfQK, uint2, float4> scores[K / 8]{};
             #pragma unroll (HD == 512 ? 4 : HD / 16)
             for (int d = 0; d < HD / 16; ++d) {
@@ -773,7 +904,6 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
             const float ref0 = max0 == -INFINITY ? 0.0f : max0;
             const float ref1 = max1 == -INFINITY ? 0.0f : max1;
             float tile0 = 0.0f, tile1 = 0.0f;
-            uint4 p[K / 16];
             #pragma unroll
             for (int i = 0; i < K / 16; ++i) {
                 const auto a = score(scores[2 * i]), b = score(scores[2 * i + 1]);
@@ -785,6 +915,10 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
                 tile1 += az + aw + bz + bw;
                 p[i] = {attention_prob(ax, ay), attention_prob(az, aw),
                         attention_prob(bx, by), attention_prob(bz, bw)};
+                if constexpr (CompensatePV) {
+                    p_error[i] = {attention_prob_residual(ax, ay, p[i].x), attention_prob_residual(az, aw, p[i].y),
+                                  attention_prob_residual(bx, by, p[i].z), attention_prob_residual(bz, bw, p[i].w)};
+                }
             }
             #pragma unroll
             for (int x = 1; x <= 2; x *= 2) {
@@ -797,15 +931,16 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
                 #pragma unroll
                 for (auto& a : acc) a = {a.x * alpha0, a.y * alpha0, a.z * alpha1, a.w * alpha1};
             }
-            const auto* sv = sk + K * HD;
+        }
+        auto accumulate_values = [&](const half* sv, const uint4* weights) {
             if constexpr (PairLoad) {
                 // Adjacent output-channel fragments also share one transposed load.
                 #pragma unroll
                 for (int d = 0; d < ValueFragments; d += 2) {
                     const int channel = 8 * (first_value + d);
                     const auto b = attention_load_x4<true>(sv + attention_offset<HD>(lane % 16, channel + 8 * (lane / 16)));
-                    attention_mma(acc[d], p[0], make_uint2(b.x, b.y));
-                    attention_mma(acc[d + 1], p[0], make_uint2(b.z, b.w));
+                    attention_mma(acc[d], weights[0], make_uint2(b.x, b.y));
+                    attention_mma(acc[d + 1], weights[0], make_uint2(b.z, b.w));
                 }
             } else {
                 #pragma unroll
@@ -813,10 +948,21 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
                     #pragma unroll
                     for (int i = 0; i < K / 16; ++i) {
                         const auto b = attention_load_b<true>(sv + attention_offset<HD>(16 * i + lane % 16, 8 * (first_value + d)));
-                        attention_mma(acc[d], p[i], b);
+                        attention_mma(acc[d], weights[i], b);
                     }
                 }
             }
+        };
+        if (consume) {
+            accumulate_values(sk + K * HD, p);
+            if constexpr (CompensatePV) accumulate_values(sk + K * HD, p_error);
+        }
+        if constexpr (CompensatePV) {
+            // Reuse the dead K fragments rather than allocating a third half tile.
+            __syncthreads();
+            Packed::unpack_value_residual(sk, current_raw);
+            __syncthreads();
+            if (consume) accumulate_values(sk, p);
         }
         if (more && !Tile::PackedAsync) {
             if constexpr (Tile::HalfAsync) {
@@ -889,10 +1035,10 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
         max_splits, fixed_splits, kv_len_dev != nullptr, q8_out != nullptr, kv_dtype, cache, sliding_window);
     const bool write_partials = num_splits > 1 || q8_out;
     const bool paged_f16 = kv_dtype == DType::F16 && cache.pages;
-    // Keep the split-K reduction order for wide mixed caches.
     const bool grouped_wide = head_dim == 512 && (paged_f16 || (kv_dtype == DType::Q8_0 && cache.pages));
     const bool grouped_kernel = kv_dtype != DType::F32 && num_splits > 1 && group <= 8 &&
         (head_dim == 64 || head_dim == 128 || head_dim == 256 || grouped_wide);
+    const bool ordered_k8 = kv_dtype == DType::K8V4 && cache.pages && head_dim == 512 && write_partials && group > 1;
     const int tile = paged_f16 && grouped_kernel ? (long_paged_f16 ? 32 : head_dim == 512 ? 8 : 16) : 1;
     int threads = std::min(1024, std::max(32, ((head_dim + 31) / 32) * 32));
     size_t smem_bytes = (32 + static_cast<size_t>(head_dim)) * sizeof(float);
@@ -900,6 +1046,16 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
     auto launch = [&]<typename Cache>() {
         const auto* keys = static_cast<const Cache*>(k_cache);
         const auto* values = static_cast<const Cache*>(v_cache);
+        if constexpr (std::is_same_v<Cache, uint8_t>) {
+            if (ordered_k8) {
+                constexpr int HD = 512, Heads = 4, Stripes = 4;
+                const dim3 grid(num_kv_heads * ((group + Heads - 1) / Heads), num_splits);
+                k_gqa_decode_ordered_k8<HD, Heads, Stripes><<<grid, Heads * HD / Stripes, 0, stream>>>(
+                    q, partial_out, partial_ml, num_q_heads, num_kv_heads, kv_len_dev, kv_len_host,
+                    scale, num_splits, cache, sliding_window);
+                return;
+            }
+        }
         if constexpr (!std::is_same_v<Cache, float>) {
             if (grouped_kernel) {
                 const dim3 grid(num_kv_heads, num_splits);
@@ -961,7 +1117,7 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
     }
     const int first = kv_len_host - visible;
     const int populated = visible > 0 ? std::min(num_splits, (kv_len_host - 1) / tile - first / tile + 1) : 0;
-    return {num_splits, populated, tile, grouped_kernel};
+    return {num_splits, populated, tile, grouped_kernel || ordered_k8};
 }
 
 void gqa_prefill_causal_f32(
@@ -1091,7 +1247,7 @@ void gqa_prefill_online_f32(const float* q, int q_stride, CudaKvView cache, floa
     else if (head_dim == 512) {
         if (cache.dtype == DType::F16) launch.template operator()<512, 2, half>();
         else if (cache.dtype == DType::Q8_0) launch.template operator()<512, 4, int8_t>();
-        // Keep FP32 staging for wide mixed caches; FP16 staging can change generation.
+        else if (cache.dtype == DType::K8V4) launch.template operator()<512, 4, uint8_t>();
         else gqa_prefill_causal_f32(q, nullptr, nullptr, out, rows, q_heads, kv_heads, head_dim, start_pos, 0,
                                    scale, stream, q_stride, cache.dtype, cache, sliding_window, true, nullptr);
     }
