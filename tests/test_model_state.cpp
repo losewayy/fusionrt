@@ -68,6 +68,67 @@ void test_wave3() {
 
 #ifdef FUSIONRT_ENABLE_CUDA
     CudaContext ctx(0, 64, 64);
+    {
+        auto verify_topk = [&](const std::vector<float>& host_logits, int k) {
+            const int n = static_cast<int>(host_logits.size());
+            HostTensor ht = HostTensor::create({n}, DType::F32);
+            std::copy(host_logits.begin(), host_logits.end(), ht.data<float>());
+            auto dev_logits = ctx.upload(ht, false);
+            auto& arena = ctx.scratch_arena();
+            const auto mark = arena.mark();
+            auto* out_v = static_cast<float*>(arena.alloc(static_cast<size_t>(k) * sizeof(float)));
+            auto* out_i = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(k) * sizeof(int32_t)));
+            void* scratch = n > 4096 ? arena.alloc(cuda_ops::kTopKScratchBytes) : nullptr;
+            cuda_ops::topk_f32(dev_logits.ptr<float>(), n, k, out_v, out_i, ctx.stream(), scratch);
+            std::vector<float> got_v(k);
+            std::vector<int32_t> got_i(k);
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(got_v.data(), out_v, got_v.size() * sizeof(float),
+                                               cudaMemcpyDeviceToHost, ctx.stream()));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(got_i.data(), out_i, got_i.size() * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, ctx.stream()));
+            ctx.synchronize();
+            arena.reset(mark);
+
+            SamplingParams tp;
+            tp.temperature = 0.7f;
+            tp.top_k = k;
+            tp.top_p = 0.95f;
+            tp.min_p = 0.05f;
+            for (uint64_t seed = 100; seed < 116; ++seed) {
+                std::mt19937_64 r1(seed), r2(seed);
+                const int32_t gpu_tok = Sampler::sample_topk(got_v, got_i, tp, r1);
+                const int32_t cpu_tok = Sampler::sample(host_logits.data(), n, {}, tp, r2);
+                if (gpu_tok != cpu_tok) {
+                    throw std::runtime_error("GPU topk_f32 diverged from CPU Sampler::sample");
+                }
+            }
+        };
+
+        std::vector<float> small_logits(257, -std::numeric_limits<float>::infinity());
+        small_logits[199] = 4.25f;
+        small_logits[5] = 4.25f;
+        small_logits[42] = 4.25f;
+        small_logits[17] = std::numeric_limits<float>::quiet_NaN();
+        small_logits[3] = 1.5f;
+        for (int k : {1, 7, 40, 256}) verify_topk(small_logits, k);
+
+        std::vector<float> large_logits(262144);
+        for (size_t i = 0; i < large_logits.size(); ++i) {
+            large_logits[i] = -5.0f + 0.0001f * static_cast<float>(i);
+        }
+        large_logits[12345] = 9.0f;
+        large_logits[54321] = std::numeric_limits<float>::quiet_NaN();
+        for (int k : {1, 40, 256}) verify_topk(large_logits, k);
+
+        auto random_ht = rand_f32({262144}, rng, 5.0f);
+        std::vector<float> random_logits(random_ht.data<float>(), random_ht.data<float>() + 262144);
+        for (size_t i = 0; i < random_logits.size(); i += 137) {
+            random_logits[i] = random_logits[i % 19] + 25.0f;
+        }
+        random_logits[777] = random_logits[200001] = 40.0f;
+        for (int k : {1, 40, 256}) verify_topk(random_logits, k);
+        std::cout << "  [PASS] CUDA topk_f32 matches CPU Sampler across 257 and 262144 vocabs\n";
+    }
     std::map<std::string, GgufMetaValue> metadata{
         {"general.architecture", std::string("qwen2")}, {"qwen2.block_count", uint32_t{1}},
         {"qwen2.embedding_length", uint32_t{256}}, {"qwen2.attention.head_count", uint32_t{8}},

@@ -2,7 +2,9 @@
 
 #include "cuda_session.h"
 #include "cuda_weights.h"
+#include "fusionrt/sampler.h"
 #include <atomic>
+#include <random>
 
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace fusionrt {
@@ -44,6 +46,7 @@ public:
     size_t inspect_scratch(CudaContext&);
     int32_t download_argmax(CudaContext&);
     int32_t sample_gpu(CudaContext&);
+    int32_t sample_topk_gpu(CudaContext&, const SamplingParams&, std::mt19937_64&);
     void set_token(CudaContext&, const int32_t*);
     int64_t token_history_capacity() const { return work_.token_ids.shape[0]; }
     void clear_invalid_token(CudaContext&);

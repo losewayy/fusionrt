@@ -21,29 +21,10 @@ void SamplingParams::validate() const {
     }
 }
 
-static Sampler::Distribution sampling_weights(const float* logits, int vocab_size,
-                                               const std::vector<int32_t>& recent_tokens,
-                                               const SamplingParams& params, bool& draw_required) {
-    if (!logits || vocab_size <= 0) throw std::invalid_argument("Sampling requires logits");
-    std::unordered_set<int32_t> repeats;
-    if (params.repeat_penalty > 1.0f && params.repeat_last_n > 0) {
-        size_t count = std::min(recent_tokens.size(), static_cast<size_t>(params.repeat_last_n));
-        repeats.insert(recent_tokens.end() - count, recent_tokens.end());
-    }
-
-    using Candidate = std::pair<double, int32_t>;
-    std::vector<Candidate> candidates;
-    candidates.reserve(vocab_size);
-    for (int32_t id = 0; id < vocab_size; ++id) {
-        double score = logits[id];
-        if (std::isnan(score) || score == -std::numeric_limits<double>::infinity()) continue;
-        if (repeats.contains(id)) {
-            score = score < 0 ? score * params.repeat_penalty : score / params.repeat_penalty;
-        }
-        candidates.emplace_back(score, id);
-    }
+static Sampler::Distribution finalize_candidates(Sampler::Distribution candidates,
+                                                 const SamplingParams& params, bool& draw_required) {
     if (candidates.empty()) throw std::invalid_argument("Sampling found no selectable logits");
-    auto better = [](const Candidate& a, const Candidate& b) {
+    auto better = [](const std::pair<double, int32_t>& a, const std::pair<double, int32_t>& b) {
         return a.first != b.first ? a.first > b.first : a.second < b.second;
     };
     size_t k = params.temperature <= 0 ? 1 : candidates.size();
@@ -69,6 +50,29 @@ static Sampler::Distribution sampling_weights(const float* logits, int vocab_siz
 
     candidates.resize(kept);
     return candidates;
+}
+
+static Sampler::Distribution sampling_weights(const float* logits, int vocab_size,
+                                               const std::vector<int32_t>& recent_tokens,
+                                               const SamplingParams& params, bool& draw_required) {
+    if (!logits || vocab_size <= 0) throw std::invalid_argument("Sampling requires logits");
+    std::unordered_set<int32_t> repeats;
+    if (params.repeat_penalty > 1.0f && params.repeat_last_n > 0) {
+        size_t count = std::min(recent_tokens.size(), static_cast<size_t>(params.repeat_last_n));
+        repeats.insert(recent_tokens.end() - count, recent_tokens.end());
+    }
+
+    Sampler::Distribution candidates;
+    candidates.reserve(vocab_size);
+    for (int32_t id = 0; id < vocab_size; ++id) {
+        double score = logits[id];
+        if (std::isnan(score) || score == -std::numeric_limits<double>::infinity()) continue;
+        if (repeats.contains(id)) {
+            score = score < 0 ? score * params.repeat_penalty : score / params.repeat_penalty;
+        }
+        candidates.emplace_back(score, id);
+    }
+    return finalize_candidates(std::move(candidates), params, draw_required);
 }
 
 Sampler::Distribution Sampler::distribution(const float* logits, int vocab_size,
@@ -113,6 +117,24 @@ int32_t Sampler::sample(const float* logits, int vocab_size, const std::vector<i
                         const SamplingParams& params, std::mt19937_64& rng) {
     bool draw_required = false;
     const auto weights = sampling_weights(logits, vocab_size, recent_tokens, params, draw_required);
+    return draw_required ? draw(weights, rng) : weights.front().second;
+}
+
+int32_t Sampler::sample_topk(std::span<const float> scores, std::span<const int32_t> ids,
+                             const SamplingParams& params, std::mt19937_64& rng) {
+    if (scores.size() != ids.size() || scores.empty()) {
+        throw std::invalid_argument("Sampling requires matching nonempty candidate scores and ids");
+    }
+    Distribution candidates;
+    candidates.reserve(scores.size());
+    for (size_t i = 0; i < scores.size(); ++i) {
+        if (ids[i] < 0) continue;
+        double score = scores[i];
+        if (std::isnan(score) || score == -std::numeric_limits<double>::infinity()) continue;
+        candidates.emplace_back(score, ids[i]);
+    }
+    bool draw_required = false;
+    const auto weights = finalize_candidates(std::move(candidates), params, draw_required);
     return draw_required ? draw(weights, rng) : weights.front().second;
 }
 

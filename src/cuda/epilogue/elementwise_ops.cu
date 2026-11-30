@@ -2,6 +2,7 @@
 #include "elementwise_ops.h"
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace fusionrt::cuda_ops {
 
@@ -608,6 +609,126 @@ void argmax_probability_f32(const float* x, int n, const int32_t* idx, float* pr
                             float* scratch, cudaStream_t stream) {
     k_argmax_mass<<<kArgmaxParts, 128, 0, stream>>>(x, n, idx, scratch);
     k_argmax_probability<<<1, kArgmaxParts, 0, stream>>>(scratch, probability);
+}
+
+__device__ __forceinline__ bool topk_better(float av, int32_t ai, float bv, int32_t bi) {
+    if (ai < 0) return false;
+    if (bi < 0) return true;
+    return av != bv ? (av > bv) : (ai < bi);
+}
+
+__device__ void sort_top512(float* sv, int32_t* si, int tid) {
+    for (int size = 2; size <= 512; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const int a = 2 * tid - (tid & (stride - 1));
+            const int b = a + stride;
+            const bool ascending = (a & size) != 0;
+            const float av = sv[a], bv = sv[b];
+            const int32_t ai = si[a], bi = si[b];
+            const bool swap = ascending ? topk_better(av, ai, bv, bi) : topk_better(bv, bi, av, ai);
+            if (swap) {
+                sv[a] = bv;
+                si[a] = bi;
+                sv[b] = av;
+                si[b] = ai;
+            }
+            __syncthreads();
+        }
+    }
+}
+
+template <bool FromPairs>
+__global__ void k_topk_f32(const float* __restrict__ in_v, const int32_t* __restrict__ in_i,
+                           int n, int k, float* __restrict__ out_v, int32_t* __restrict__ out_i) {
+    __shared__ float sv[512];
+    __shared__ int32_t si[512];
+    __shared__ int warp_cnt[8];
+    __shared__ int warp_off[8];
+    __shared__ int batch_total;
+    __shared__ int fill_count;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+
+    sv[tid] = -INFINITY;
+    si[tid] = -1;
+    sv[256 + tid] = -INFINITY;
+    si[256 + tid] = -1;
+    if (tid == 0) fill_count = 0;
+    __syncthreads();
+
+    const int step = gridDim.x * 256;
+    const int base_start = blockIdx.x * 256;
+    for (int base = base_start; base < n; base += step) {
+        const int idx = base + tid;
+        float v = -INFINITY;
+        int32_t id = -1;
+        bool pass = false;
+        if (idx < n) {
+            v = __ldg(in_v + idx);
+            id = FromPairs ? __ldg(in_i + idx) : idx;
+            if (id >= 0 && !isnan(v) && v != -INFINITY) {
+                pass = topk_better(v, id, sv[k - 1], si[k - 1]);
+            }
+        }
+
+        const unsigned mask = __ballot_sync(0xFFFFFFFFu, pass);
+        const int lane_off = __popc(mask & ((1u << lane) - 1u));
+        if (lane == 0) warp_cnt[wid] = __popc(mask);
+        __syncthreads();
+
+        if (tid == 0) {
+            int total = 0;
+            for (int w = 0; w < 8; ++w) {
+                warp_off[w] = total;
+                total += warp_cnt[w];
+            }
+            batch_total = total;
+        }
+        __syncthreads();
+
+        if (batch_total > 0) {
+            if (fill_count + batch_total > 256) {
+                sort_top512(sv, si, tid);
+                sv[256 + tid] = -INFINITY;
+                si[256 + tid] = -1;
+                if (tid == 0) fill_count = 0;
+                __syncthreads();
+            }
+            if (pass) {
+                const int dst = 256 + fill_count + warp_off[wid] + lane_off;
+                sv[dst] = v;
+                si[dst] = id;
+            }
+            __syncthreads();
+            if (tid == 0) fill_count += batch_total;
+            __syncthreads();
+        }
+    }
+
+    if (fill_count > 0) {
+        sort_top512(sv, si, tid);
+    }
+    if (tid < k) {
+        out_v[blockIdx.x * k + tid] = sv[tid];
+        out_i[blockIdx.x * k + tid] = si[tid];
+    }
+}
+
+void topk_f32(const float* x, int n, int k, float* out_values, int32_t* out_indices,
+              cudaStream_t stream, void* scratch) {
+    if (n <= 0 || k <= 0 || k > kTopKMax) {
+        throw std::invalid_argument("Invalid topk_f32 dimensions");
+    }
+    if (scratch && n > 4096) {
+        auto* part_v = static_cast<float*>(scratch);
+        auto* part_i = reinterpret_cast<int32_t*>(part_v + kTopKParts * kTopKMax);
+        k_topk_f32<false><<<kTopKParts, 256, 0, stream>>>(x, nullptr, n, k, part_v, part_i);
+        k_topk_f32<true><<<1, 256, 0, stream>>>(part_v, part_i, kTopKParts * k, k, out_values, out_indices);
+    } else {
+        k_topk_f32<false><<<1, 256, 0, stream>>>(x, nullptr, n, k, out_values, out_indices);
+    }
 }
 
 void add_rmsnorm_f32(const float* a, const float* b, const float* norm_w,

@@ -147,6 +147,12 @@ void argmax_f32(const float* x, int n, int32_t* out_idx, cudaStream_t stream,
 void argmax_probability_f32(const float* x, int n, const int32_t* idx, float* probability,
                             float* scratch, cudaStream_t stream);
 
+inline constexpr int kTopKMax = 256;
+inline constexpr int kTopKParts = 64;
+inline constexpr size_t kTopKScratchBytes = kTopKParts * kTopKMax * (sizeof(float) + sizeof(int32_t));
+void topk_f32(const float* x, int n, int k, float* out_values, int32_t* out_indices,
+              cudaStream_t stream, void* scratch = nullptr);
+
 // GPU embedding lookup supporting F32, F16, BF16, Q8_0, Q4_0 tables -> F32 [M, hidden]
 void blockwise_hadamard_f32(const float* x, const int8_t* signs, float* out, int rows, int cols,
                             int block, cudaStream_t stream, bool inverse = false,

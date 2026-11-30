@@ -4,10 +4,12 @@
 #include "cuda_profile.h"
 #include "../core/moe_residency.h"
 #include "../core/moe_route_trace.h"
+#include "fusionrt/sampler.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 
 #include <algorithm>
+#include <array>
 #include <iostream>
 #include <numeric>
 
@@ -805,6 +807,27 @@ int32_t CudaExecutor::download_argmax(CudaContext& ctx) {
 int32_t CudaExecutor::sample_gpu(CudaContext& ctx) {
     decode_argmax(ctx, work_.logits, work_.token_ids, weights_.config().vocab_size);
     return download_argmax(ctx);
+}
+
+int32_t CudaExecutor::sample_topk_gpu(CudaContext& ctx, const SamplingParams& params, std::mt19937_64& rng) {
+    const int vocab_size = weights_.config().vocab_size;
+    const int k = std::min(vocab_size, params.top_k);
+    auto& arena = ctx.scratch_arena();
+    const auto mark = arena.mark();
+    auto* out_values = static_cast<float*>(arena.alloc(static_cast<size_t>(k) * sizeof(float)));
+    auto* out_indices = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(k) * sizeof(int32_t)));
+    void* scratch = vocab_size > 4096 ? arena.alloc(cuda_ops::kTopKScratchBytes) : nullptr;
+    cuda_ops::topk_f32(work_.logits.ptr<float>(), vocab_size, k, out_values, out_indices, ctx.stream(), scratch);
+    std::array<float, cuda_ops::kTopKMax> scores{};
+    std::array<int32_t, cuda_ops::kTopKMax> ids{};
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(scores.data(), out_values, static_cast<size_t>(k) * sizeof(float),
+                                       cudaMemcpyDeviceToHost, ctx.stream()));
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.data(), out_indices, static_cast<size_t>(k) * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, ctx.stream()));
+    ctx.synchronize();
+    arena.reset(mark);
+    return Sampler::sample_topk({scores.data(), static_cast<size_t>(k)}, {ids.data(), static_cast<size_t>(k)},
+                                params, rng);
 }
 
 size_t CudaExecutor::inspect_scratch(CudaContext& ctx) {

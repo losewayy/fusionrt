@@ -2,6 +2,7 @@
 #include "cuda_executor.h"
 #include "multimodal_positions.h"
 #include "cuda_profile.h"
+#include "fusionrt/cuda_kernels.h"
 #include "../core/moe_route_trace.h"
 #include "../core/spec_cost.h"
 #include "../core/ngram_draft.h"
@@ -153,6 +154,11 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     if (route_trace) route_trace->begin(&weights_->moe_layers());
     const bool greedy = options.sampling.greedy() && !json;
     const bool stochastic = options.sampling.temperature > 0;
+    const bool gpu_topk = !greedy && !json &&
+        options.sampling.temperature > 0.0f &&
+        options.sampling.repeat_penalty == 1.0f &&
+        options.sampling.top_k > 0 &&
+        options.sampling.top_k <= cuda_ops::kTopKMax;
     if (use_graph) {
         const char* fallback = nullptr;
         if (options.op_trace) fallback = "operation tracing is enabled";
@@ -279,6 +285,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             decode(step == 0);
             if (greedy) {
                 next_tok = executor_->download_argmax(ctx);
+            } else if (gpu_topk) {
+                next_tok = executor_->sample_topk_gpu(ctx, options.sampling, rng);
             } else {
                 HostTensor host_logits = ctx.download(executor_->logits());
                 next_tok = sample_cpu(host_logits.data<float>(), max_new_tokens - gen_count);

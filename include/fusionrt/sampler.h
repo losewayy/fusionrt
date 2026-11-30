@@ -35,6 +35,8 @@ struct Sampler {
     static int32_t argmax(const float* logits, int vocab_size);
     static int32_t sample(const float* logits, int vocab_size, const std::vector<int32_t>& recent_tokens,
                           const SamplingParams& params, std::mt19937_64& rng);
+    static int32_t sample_topk(std::span<const float> scores, std::span<const int32_t> ids,
+                               const SamplingParams& params, std::mt19937_64& rng);
 };
 
 enum class JsonRoot { value, object, array, string, number, integer, boolean, null };
