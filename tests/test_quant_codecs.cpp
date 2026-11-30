@@ -885,6 +885,22 @@ void test_cuda_hadamard(CudaContext& ctx) {
             throw std::runtime_error("Fused residual PTQ decode accepted aliasing across CTAs");
         const auto gate_up = ctx.upload(rand_f32({1, 2 * width}, rng), false);
         for (bool gelu : {false, true}) {
+            auto folded = packed;
+            folded.hadamard_block = 1024;
+            MiniGraph graph;
+            graph.hidden_size = 2 * width;
+            const int gates = graph.input_value = graph.new_value(2 * width);
+            const int activated = graph.new_value(width);
+            const int projected = graph.output_value = graph.new_value(out_cols);
+            graph.add_node({.op = gelu ? OpKind::GEGLU_INTERLEAVED : OpKind::SWIGLU_INTERLEAVED,
+                            .inputs = {gates}, .out = activated, .output_cols = width});
+            graph.add_node({.op = OpKind::LINEAR, .inputs = {activated}, .out = projected,
+                            .output_cols = out_cols, .input_cols = width, .weight = &folded});
+            optimize_graph(graph);
+            if (graph.nodes.size() != 1 ||
+                graph.nodes.front().op != (gelu ? OpKind::GEGLU_Q8_LINEAR : OpKind::SWIGLU_Q8_LINEAR))
+                throw std::runtime_error("PTQ gate and rotated projection were not folded");
+            graph.validate();
             (gelu ? cuda_ops::geglu_interleaved_f32 : cuda_ops::swiglu_interleaved_f32)(
                 gate_up.ptr<float>(), normalized.ptr<float>(), 1, width, stream);
             cuda_ops::hadamard_pack_ptq_decode(normalized.ptr<float>(), nullptr, nullptr, grouped_soa, width, 1024,
