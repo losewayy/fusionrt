@@ -46,26 +46,44 @@ __device__ __forceinline__ float half_bits_to_f32(uint16_t bits) {
     return __half2float(__ushort_as_half(bits));
 }
 
+// Packed pages are head-major, with payload followed by 16-bit scales in each plane.
+__device__ __forceinline__ int kv_packed_row(int token, int head) {
+    return head * kKvPageTokens + token % kKvPageTokens;
+}
+
 template <bool Value, typename T>
 __device__ __forceinline__ T* kv_row(T* contiguous, CudaKvView cache, int token, int head, int heads, int dim) {
     if (!cache.pages) return contiguous + (static_cast<int64_t>(token) * heads + head) * dim;
     auto* page = cache.pages[token / kKvPageTokens];
-    return reinterpret_cast<T*>(page + (Value ? cache.plane_bytes : 0)) +
-           ((token % kKvPageTokens) * heads + head) * dim;
+    if constexpr (sizeof(T) == 1) {
+        // uint8_t tags K8V4: K is signed bytes and V holds two nibbles per byte.
+        constexpr int packing = Value && std::is_same_v<std::remove_cv_t<T>, uint8_t> ? 2 : 1;
+        return reinterpret_cast<T*>(page + (Value ? cache.plane_bytes : 0)) +
+               kv_packed_row(token, head) * (dim / packing);
+    } else {
+        return reinterpret_cast<T*>(page + (Value ? cache.plane_bytes : 0)) +
+               ((token % kKvPageTokens) * heads + head) * dim;
+    }
 }
 
-template <bool Value>
-__device__ __forceinline__ half* kv_scales(CudaKvView cache, int token, int head, int heads, int dim) {
+template <bool Value, bool Q4 = false>
+__device__ __forceinline__ half* kv_scales(CudaKvView cache, int token, int head, int dim) {
     auto* page = cache.pages[token / kKvPageTokens];
-    return reinterpret_cast<half*>(page + (Value ? cache.plane_bytes : 0) + cache.elements) +
-           ((token % kKvPageTokens) * heads + head) * (dim / 32);
+    return reinterpret_cast<half*>(page + (Value ? cache.plane_bytes : 0) + cache.elements / (Q4 ? 2 : 1)) +
+           kv_packed_row(token, head) * (dim / 32);
+}
+
+__device__ __forceinline__ int kv_q4_nibble(const uint8_t* row, int d) {
+    return ((row[d / 32 * 16 + d % 16] >> ((d & 16) / 4)) & 15) - 8;
 }
 
 template <bool Value, typename Cache>
 __device__ __forceinline__ float kv_value(const Cache* row, CudaKvView cache,
-                                         int token, int head, int heads, int dim, int d) {
-    if constexpr (std::is_same_v<Cache, int8_t>) {
-        return float(row[d]) * __half2float(kv_scales<Value>(cache, token, head, heads, dim)[d / 32]);
+                                         int token, int head, int dim, int d) {
+    if constexpr (sizeof(Cache) == 1) {
+        constexpr bool q4 = Value && std::is_same_v<Cache, uint8_t>;
+        const int q = q4 ? kv_q4_nibble(reinterpret_cast<const uint8_t*>(row), d) : static_cast<int8_t>(row[d]);
+        return float(q) * __half2float(kv_scales<Value, q4>(cache, token, head, dim)[d / 32]);
     } else {
         return static_cast<float>(row[d]);
     }
