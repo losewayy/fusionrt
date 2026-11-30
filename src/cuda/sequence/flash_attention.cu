@@ -1,3 +1,4 @@
+#include "flash_attention.h"
 #include "flash_attention_decode.cuh"
 
 #include "../context_id.h"
@@ -721,9 +722,10 @@ struct OnlineAttentionTile {
 
 // Keep scores, softmax state and output fragments on chip; K and V are shared
 // by all query rows and heads in this KV group.
-template <int HD, int Warps, typename Cache, bool Windowed>
+template <int HD, int Warps, typename Cache, bool Windowed, bool Split = false>
 __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride, CudaKvView cache, float* out,
-                                                  int rows, int nq, int nkv, int start, float scale, half* sh, int sliding_window) {
+                                                  int rows, int nq, int nkv, int start, float scale, half* sh,
+                                                  int sliding_window, float2* stats = nullptr) {
     using Tile = OnlineAttentionTile<HD, Warps, Cache>;
     constexpr int Q = Tile::Q, K = Tile::K, SharedQ = Tile::SharedQ;
     constexpr int ValueFragments = HD / (8 * Tile::ValueSlices);
@@ -785,7 +787,18 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
     const int warp_first_key = Windowed ? max(0, start + warp_first / group + 1 - sliding_window) : 0;
     const int warp_interior_first = Windowed ? max(0, warp_last + 1 - sliding_window) : 0;
     const int warp_interior_last = start + warp_first / group;
-    const int start_tile = first_key / K * K;
+    int start_tile = first_key / K * K;
+    int through = last;
+    if constexpr (Split) {
+        const int tiles = (last - start_tile) / K + 1;
+        const int begin = static_cast<int>(int64_t{tiles} * blockIdx.z / gridDim.z);
+        const int end = static_cast<int>(int64_t{tiles} * (blockIdx.z + 1) / gridDim.z);
+        const int64_t row_base = int64_t{blockIdx.z} * rows * nq;
+        through = min(last, start_tile + end * K - 1);
+        start_tile += begin * K;
+        out += row_base * HD;
+        stats += row_base;
+    }
     auto load = [&](half* stage, int base) {
         attention_stage_kv_tile<Cache, HD, K, Warps>(stage, cache, base, first_key, last, head, nkv);
     };
@@ -794,14 +807,16 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
     auto* raw_start = reinterpret_cast<uint8_t*>(kv + Tile::Stage);
     auto* raw = raw_start;
     if constexpr (Tile::PackedAsync) {
-        Packed::copy(raw, cache, start_tile, first_key, last, head);
+        if (!Split || start_tile <= through) Packed::copy(raw, cache, start_tile, first_key, last, head);
     } else if constexpr (Tile::HalfAsync) {
-        load(sk, start_tile);
-        attention_wait();
-        __syncthreads();
+        if (!Split || start_tile <= through) {
+            load(sk, start_tile);
+            attention_wait();
+            __syncthreads();
+        }
     }
-    for (int base = start_tile; base <= last; base += K) {
-        const bool more = base + K <= last;
+    for (int base = start_tile; base <= through; base += K) {
+        const bool more = base + K <= through;
         const auto* current_raw = raw;
         half* next = sk == kv ? kv + Tile::Stage : kv;
         if constexpr (Tile::PackedAsync) {
@@ -972,8 +987,14 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
             __syncthreads();
         }
     }
-    const float inv0 = sum0 > 0.0f ? 1.0f / sum0 : 0.0f;
-    const float inv1 = sum1 > 0.0f ? 1.0f / sum1 : 0.0f;
+    if constexpr (Split) {
+        if ((tid / 32) % Tile::ValueSlices == 0 && lane % 4 == 0) {
+            if (j0 < end) stats[static_cast<int64_t>(j0 / group) * nq + head * group + j0 % group] = {max0, sum0};
+            if (j1 < end) stats[static_cast<int64_t>(j1 / group) * nq + head * group + j1 % group] = {max1, sum1};
+        }
+    }
+    const float inv0 = Split ? 1.0f : sum0 > 0.0f ? 1.0f / sum0 : 0.0f;
+    const float inv1 = Split ? 1.0f : sum1 > 0.0f ? 1.0f / sum1 : 0.0f;
     #pragma unroll
     for (int d = 0; d < ValueFragments; ++d) {
         const auto a = acc[d];
@@ -995,6 +1016,48 @@ void k_gqa_prefill_online(const float* q, int q_stride, CudaKvView cache, float*
                            int rows, int nq, int nkv, int start, float scale, int sliding_window) {
     extern __shared__ __align__(16) half sh[];
     gqa_prefill_online<HD, Warps, Cache, Windowed>(q, q_stride, cache, out, rows, nq, nkv, start, scale, sh, sliding_window);
+}
+
+constexpr int kWideF16Warps = 8;
+constexpr int kWideF16Splits = 2;
+constexpr int kWideF16HeadDim = 512;
+using WideF16Tile = OnlineAttentionTile<kWideF16HeadDim, kWideF16Warps, half>;
+
+__global__ __launch_bounds__(32 * kWideF16Warps)
+void k_gqa_prefill_hd512_f16_parts(const float* q, int q_stride, CudaKvView cache, float* partial, float2* stats,
+                                   int rows, int nq, int nkv, int start, float scale) {
+    extern __shared__ __align__(16) half sh[];
+    gqa_prefill_online<kWideF16HeadDim, kWideF16Warps, half, false, true>(q, q_stride, cache, partial,
+        rows, nq, nkv, start, scale, sh, 0, stats);
+}
+
+__global__ void k_gqa_merge_wide_f16_prefill(const float* partial, const float2* stats, float* out, int row_count) {
+    __shared__ float weights[kWideF16Splits], inv;
+    const int row = blockIdx.x;
+    if (threadIdx.x == 0) {
+        float max_score = -INFINITY, mass = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < kWideF16Splits; ++s) {
+            const auto v = stats[int64_t{s} * row_count + row];
+            if (v.y > 0.0f) max_score = fmaxf(max_score, v.x);
+        }
+        #pragma unroll
+        for (int s = 0; s < kWideF16Splits; ++s) {
+            const auto v = stats[int64_t{s} * row_count + row];
+            weights[s] = v.y > 0.0f ? attention_exp2(v.x - max_score) : 0.0f;
+            mass = fmaf(weights[s], v.y, mass);
+        }
+        inv = mass > 0.0f ? 1.0f / mass : 0.0f;
+    }
+    __syncthreads();
+    for (int d = threadIdx.x; d < kWideF16HeadDim; d += blockDim.x) {
+        float value = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < kWideF16Splits; ++s) {
+            value = fmaf(weights[s], partial[(int64_t{s} * row_count + row) * kWideF16HeadDim + d], value);
+        }
+        out[int64_t{row} * kWideF16HeadDim + d] = value * inv;
+    }
 }
 
 // Limit software prefetching so the shared Q tile reduces register use.
@@ -1251,6 +1314,46 @@ void gqa_prefill_online_f32(const float* q, int q_stride, CudaKvView cache, floa
         else gqa_prefill_causal_f32(q, nullptr, nullptr, out, rows, q_heads, kv_heads, head_dim, start_pos, 0,
                                    scale, stream, q_stride, cache.dtype, cache, sliding_window, true, nullptr);
     }
+}
+
+int try_gqa_prefill_hd512_f16_split(CudaContext& ctx, const float* q, int q_stride, CudaKvView cache,
+                                   float* out, int rows, int nq, int nkv, int start, float scale) {
+    const auto& device = ctx.info();
+    constexpr int HD = kWideF16HeadDim;
+    const int64_t last = int64_t{start} + rows - 1;
+    const int64_t q_rows = int64_t{rows} * nq;
+    if (device.sm_major != 12 || device.sm_minor != 0 ||
+        device.shared_mem_per_block_optin < static_cast<int>(WideF16Tile::Bytes) ||
+        rows <= 0 || start < rows || nq <= 0 || nkv <= 0 || nq % nkv || !q || !out ||
+        q_stride < int64_t{nq} * HD || q_rows > INT_MAX || reinterpret_cast<uintptr_t>(out) % alignof(float2) ||
+        !cache.pages || cache.latent || cache.dtype != DType::F16 || cache.elements != int64_t{kKvPageTokens} * nkv * HD ||
+        cache.plane_bytes != row_nbytes(DType::F16, cache.elements) || last >= INT_MAX - kKvPageTokens ||
+        last / kKvPageTokens >= cache.max_pages)
+        return 0;
+    const int64_t tiles = (int64_t{rows} * (nq / nkv) + WideF16Tile::Q - 1) / WideF16Tile::Q;
+    // Give every SM a wide query tile before duplicating its Q reads for two KV ranges.
+    if (tiles > 65535 || tiles * nkv < device.multi_processor_count) return 0;
+    auto& scratch = ctx.scratch_arena();
+    constexpr size_t alignment_margin = 2 * 256;
+    const size_t needed = static_cast<size_t>(q_rows) * kWideF16Splits * (HD + 2) * sizeof(float);
+    if (needed + alignment_margin > scratch.capacity() - scratch.used()) return 0;
+
+    auto release = scratch.scoped_rewind();
+    auto part = scratch.alloc_tensor({kWideF16Splits, rows, nq, HD}, DType::F32);
+    auto stats = scratch.alloc_tensor({kWideF16Splits, rows, nq, 2}, DType::F32);
+    static thread_local unsigned long long configured = 0;
+    const auto context = cuda_context_id();
+    if (configured != context) {
+        FUSIONRT_CUDA_CHECK(cudaFuncSetAttribute(k_gqa_prefill_hd512_f16_parts,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(WideF16Tile::Bytes)));
+        configured = context;
+    }
+    const dim3 grid(nkv, static_cast<unsigned>(tiles), kWideF16Splits);
+    k_gqa_prefill_hd512_f16_parts<<<grid, 32 * kWideF16Warps, WideF16Tile::Bytes, ctx.stream()>>>(q, q_stride,
+        cache, part.ptr<float>(), stats.ptr<float2>(), rows, nq, nkv, start, scale * 1.4426950408889634f);
+    k_gqa_merge_wide_f16_prefill<<<static_cast<unsigned>(q_rows), 256, 0, ctx.stream()>>>(part.ptr<float>(),
+        stats.ptr<float2>(), out, static_cast<int>(q_rows));
+    return kWideF16Splits;
 }
 
 }  // namespace fusionrt::cuda_ops

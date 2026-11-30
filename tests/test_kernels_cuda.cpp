@@ -1,4 +1,5 @@
 #include "test_support.h"
+#include "../src/cuda/sequence/flash_attention.h"
 #include "../src/models/cuda_ir.h"
 
 #include <cstring>
@@ -1184,6 +1185,36 @@ void test_cuda_wave2_prefill(CudaContext& ctx) {
             }
             ctx.weight_arena().reset(persistent_mark);
         }
+        arena.reset(mark);
+    }
+    const auto& gpu = ctx.info();
+    if (gpu.sm_major == 12 && gpu.sm_minor == 0 && gpu.shared_mem_per_block_optin >= 96 * 1024) {
+        constexpr int hd = 512, nq = 8, nkv = 2, stride = nq * hd + 64;
+        const int rows = 16 * ((gpu.multi_processor_count + 1) / 2) + 1;
+        const int prefix = rows + 17, total = prefix + rows;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        const auto q = upload_random({total, stride}, 0.5f);
+        const auto k = upload_random({total, nkv * hd}, 0.5f);
+        const auto v = upload_random({total, nkv * hd}, 0.25f);
+        const auto out = arena.alloc_tensor({rows, nq * hd}, DType::F32);
+        auto persistent = ctx.weight_arena().scoped_rewind();
+        const auto cache = make_cuda_kv_view(ctx.weight_arena(), DType::F16, total, nkv, hd);
+        CudaKvPool pool;
+        CudaKvPool::Table pages;
+        pool.ensure(ctx, std::span(&cache, 1), pages, 0, total);
+        cuda_ops::batched_qk_norm_rope_kv_append_f32(q.ptr<float>(), k.ptr<float>(), v.ptr<float>(),
+            nullptr, nullptr, nullptr, nullptr, total, nq, nkv, hd, 0, 0, total, 10000.0f, 1e-6f,
+            true, ctx.stream(), stride, nkv * hd, nkv * hd, nullptr, cache.dtype, cache);
+        const float* query = q.ptr<float>() + prefix * stride;
+        cuda_ops::gqa_prefill_online_f32(query, stride, cache, out.ptr<float>(), rows, nq, nkv, hd,
+            prefix, scale, ctx.stream());
+        const auto expected = read(out);
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(out.ptr(), 0, out.nbytes(), ctx.stream()));
+        const auto used = arena.used();
+        if (!cuda_ops::try_gqa_prefill_hd512_f16_split(ctx, query, stride, cache, out.ptr<float>(),
+            rows, nq, nkv, prefix, scale) || arena.used() != used)
+            throw std::runtime_error("HD512 split prefill did not launch or did not release its scratch");
+        expect_close(read(out), {expected.begin(), expected.end()}, 1e-4, 1e-3, "HD512 F16 split prefill");
         arena.reset(mark);
     }
     ctx.set_kv_dtype(old_kv_dtype);

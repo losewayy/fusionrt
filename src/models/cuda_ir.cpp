@@ -1,6 +1,7 @@
 #include "cuda_ir.h"
 #include "../cuda/epilogue/elementwise_ops.h"
 #include "../cuda/sequence/block_diffusion.h"
+#include "../cuda/sequence/flash_attention.h"
 #include "cuda_trace.h"
 #include "cuda_profile.h"
 #include "../core/moe_route_trace.h"
@@ -583,9 +584,22 @@ void execute_ir_graph_cuda(
                         } else if (!image_bounds && (hd == 64 || hd == 128 || hd == 256 ||
                                    (hd == 512 && (state.dtype == DType::F16 || state.dtype == DType::Q8_0 ||
                                                   state.dtype == DType::K8V4))) && start_pos + rows >= 512) {
-                            record_gqa("cuda_gqa_prefill_online", "fp16");
-                            cuda_ops::gqa_prefill_online_f32(q_p, q_stride, state, attn_out.ptr<float>(),
-                                rows, nq, nkv, hd, start_pos, scale, ctx.stream(), L.sliding_window);
+                            const int splits = hd == 512 && state.dtype == DType::F16 && L.sliding_window <= 0
+                                ? cuda_ops::try_gqa_prefill_hd512_f16_split(ctx, q_p, q_stride, state,
+                                    attn_out.ptr<float>(), rows, nq, nkv, start_pos, scale)
+                                : 0;
+                            if (splits > 0) {
+                                record_gqa("cuda_gqa_prefill_hd512_f16_split", "fp16");
+                                if (observed) {
+                                    observed->gqa.add_partials(rows * nq, hd, splits, splits);
+                                    observed->gqa.repeated_queries += int64_t{rows - 1} * (splits - 1);
+                                    observed->gqa.merge_splits += int64_t{rows - 1} * splits;
+                                }
+                            } else {
+                                record_gqa("cuda_gqa_prefill_online", "fp16");
+                                cuda_ops::gqa_prefill_online_f32(q_p, q_stride, state, attn_out.ptr<float>(),
+                                    rows, nq, nkv, hd, start_pos, scale, ctx.stream(), L.sliding_window);
+                            }
                         } else {
                             record_gqa(image_bounds ? "cuda_gqa_prefill_image_mask" : "cuda_gqa_prefill_causal");
                             cuda_ops::gqa_prefill_causal_f32(q_p, nullptr, nullptr, attn_out.ptr<float>(),
