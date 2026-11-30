@@ -252,8 +252,18 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
             }
         }
         if (mmq) {
-            CudaLinearObservation::record(observed, CudaLinearExecution::Int8Tensor);
-            cuda_ops::codec_mmq_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), ctx.cost_hardware());
+            // MXFP4 activation rounding is an explicit inference policy.
+            static const bool allow_mxfp4_mma = [] {
+                const char* value = std::getenv("FUSIONRT_MXFP4_NATIVE");
+                return value && value[0] == '1' && value[1] == '\0';
+            }();
+            if (w.dtype == DType::MXFP4 && allow_mxfp4_mma &&
+                cuda_ops::try_mxfp4_native_q8_1(q8, w.ptr(), y, M, N, K, arena, ctx.stream())) {
+                CudaLinearObservation::record(observed, CudaLinearExecution::Mxfp4Tensor);
+            } else {
+                CudaLinearObservation::record(observed, CudaLinearExecution::Int8Tensor);
+                cuda_ops::codec_mmq_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), ctx.cost_hardware());
+            }
         } else {
             auto* scratch = bytes ? static_cast<int*>(arena.alloc(bytes)) : nullptr;
             CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);

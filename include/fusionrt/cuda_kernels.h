@@ -171,6 +171,9 @@ struct alignas(16) BlockQ8MmqD4 {
 static_assert(sizeof(BlockQ8MmqD4) == 144);
 void hadamard_pack_mmq_q8(const float* x, const float* norm, const int8_t* signs, BlockQ8MmqD4* out,
                           int rows, int cols, int block, float eps, int head_dim, int key_heads, cudaStream_t stream);
+// Rounds Q8_1 activations to MXFP4 before MMA. Returns false on unsupported configurations.
+bool try_mxfp4_native_q8_1(const void* x, const void* weight, float* out, int M, int N, int K,
+                            CudaArena& scratch, cudaStream_t stream);
 void codec_mmq_q8_1(const void* x, const void* weight, DType dtype, float* out,
                      int M, int N, int K, cudaStream_t stream, const CostHardware& hw = {},
                      Q8Layout layout = Q8Layout::LegacyAoS);

@@ -20,6 +20,7 @@ const char* linear_compute_class(CudaLinearExecution execution) {
         case CudaLinearExecution::Fp16Tensor: return "fp16";
         case CudaLinearExecution::CublasFp16: return "fp16";
         case CudaLinearExecution::Int8Tensor: return "int8";
+        case CudaLinearExecution::Mxfp4Tensor: return "mxfp4";
         case CudaLinearExecution::Dp4a: return "dp4a";
         case CudaLinearExecution::Mixed: return "mixed";
         default: return "unknown";
@@ -57,10 +58,12 @@ static OpTiming operator_work(const IRNode& node, int rows, int pos, const CudaD
         if (linear_execution == CudaLinearExecution::CublasBf16) execution = "cublas_bf16_pair";
         if (linear_execution == CudaLinearExecution::Int8Tensor) execution = packed_output ? "cuda_gated_mmq" : "cuda_mmq";
         if (linear_execution == CudaLinearExecution::Dp4a) execution = "cuda_dp4a";
+        if (linear_execution == CudaLinearExecution::Mxfp4Tensor) execution = "cuda_mxfp4_mma";
 
         const bool batched = observation.linear.batched;
         const bool mmq = linear_execution == CudaLinearExecution::Int8Tensor;
-        const bool q8 = mmq || linear_execution == CudaLinearExecution::Dp4a || packed_input;
+        const bool q8 = mmq || linear_execution == CudaLinearExecution::Dp4a ||
+                        linear_execution == CudaLinearExecution::Mxfp4Tensor || packed_input;
         if (w.hadamard_block) {
             const bool fused = observation.linear.fused_rotation;
             if (fused) work.kind += "_FWHT_Q8_1";
@@ -79,6 +82,7 @@ static OpTiming operator_work(const IRNode& node, int rows, int pos, const CudaD
             if (!packed_input) work.working_set_bytes += quantized;
         }
         if (mmq) work.kind += "_MMQ_INT8";
+        else if (linear_execution == CudaLinearExecution::Mxfp4Tensor) work.kind += "_MMQ_MXFP4";
         else if (batched) work.kind += "_BATCHED_GEMV_INT8";
         else if (q8) work.kind += "_GEMV_INT8";
         else if (m == 1) work.kind += "_GEMV";

@@ -16,6 +16,13 @@
 
 namespace fusionrt::cuda_ops {
 
+#ifdef FUSIONRT_MXFP4_SM120
+namespace mxfp4_sm120 {
+size_t workspace_bytes(int M, int N, int K);
+void launch(const BlockQ8_1* x, const void* w, float* y, int M, int N, int K, void* scratch, cudaStream_t stream);
+}
+#endif
+
 namespace {
 
 dim3 matrix_grid(int M, int N, int tile_m, int tile_n) {
@@ -1055,6 +1062,38 @@ void mmq_gated_q8_1(const void* x_q8, const void* w, DType weight_dtype, void* o
         try_launch_gated_mmq<W, 32>(x, weights, out, M, inter_dim, K, geglu, stream);
     };
     visit_tuned_mmq(weight_dtype, launch);
+}
+
+bool try_mxfp4_native_q8_1(const void* x, const void* w, float* y, int M, int N, int K,
+                            CudaArena& scratch, cudaStream_t stream) {
+#ifdef FUSIONRT_MXFP4_SM120
+    if (M < 16 || N <= 0 || K <= 0 || K % 64 || !x || !w || !y ||
+        reinterpret_cast<uintptr_t>(x) % alignof(BlockQ8_1) || reinterpret_cast<uintptr_t>(y) % alignof(float) ||
+        (M - 1) / 64 >= 65535)
+        return false;
+    static thread_local unsigned long long known_context = 0;
+    static thread_local bool native = false;
+    const auto context = cuda_context_id();
+    if (context != known_context) {
+        int device = 0, major = 0, minor = 0;
+        FUSIONRT_CUDA_CHECK(cudaGetDevice(&device));
+        FUSIONRT_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+        FUSIONRT_CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
+        native = major == 12 && minor == 0;
+        known_context = context;
+    }
+    if (!native) return false;
+    const auto aligned = fusionrt::detail::checked_align_up(scratch.used(), size_t{256});
+    const auto bytes = mxfp4_sm120::workspace_bytes(M, N, K);
+    if (aligned > scratch.capacity() || bytes > scratch.capacity() - aligned) return false;
+    auto rewind = scratch.scoped_rewind();
+    mxfp4_sm120::launch(static_cast<const BlockQ8_1*>(x), w, y, M, N, K, scratch.alloc(bytes), stream);
+    FUSIONRT_CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    (void)x; (void)w; (void)y; (void)M; (void)N; (void)K; (void)scratch; (void)stream;
+    return false;
+#endif
 }
 
 void codec_mmq_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,
