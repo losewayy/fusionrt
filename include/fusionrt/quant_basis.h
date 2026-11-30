@@ -12,7 +12,7 @@ struct IntegerWeightGroup {
 
 // Layout describes storage, not how activation values are quantized.
 enum class Q8Layout : uint8_t { LegacyAoS, WarpSoA, TokenPlanar, MmqD4, CpuTile };
-enum class Q8ScaleEncoding : uint8_t { F32, F16 };
+enum class Q8ScaleEncoding : uint8_t { F32, F16, F16RoundedF32 };
 enum class Q8SumEncoding : uint8_t { None, ExactInteger, ScaledInteger, InputFloat };
 enum class Q8Rounding : uint8_t { NearestEven, NearestAway };
 

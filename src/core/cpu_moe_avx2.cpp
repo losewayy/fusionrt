@@ -1,4 +1,5 @@
 #include "cpu_moe.h"
+#include "fusionrt/weight_codec.h"
 
 #ifdef __AVX2__
 #include "cpu_moe_x86_k.h"
@@ -188,6 +189,129 @@ float dot_q6_k_q8(const uint8_t* row, const CpuQ8K* input, int cols) {
     return result;
 }
 
+template<class Basis>
+__m128i basis_bytes(const uint8_t* weight, int word) {
+    if constexpr (Basis::kNibbleGrid) {
+        const uint64_t indices = Basis::nibble_word(weight, word) |
+            (uint64_t{Basis::nibble_word(weight, word + 1)} << 32);
+        const auto grid = _mm_loadu_si128(reinterpret_cast<const __m128i*>(Basis::nibble_grid()));
+        return _mm_shuffle_epi8(grid, _mm_cvtsi64_si128(static_cast<int64_t>(indices)));
+    } else {
+        const uint64_t packed = Basis::decode_word(weight, word) |
+            (uint64_t{Basis::decode_word(weight, word + 1)} << 32);
+        return _mm_cvtsi64_si128(static_cast<int64_t>(packed));
+    }
+}
+
+#if defined(_MSC_VER)
+#pragma float_control(precise, on, push)
+#pragma fp_contract(off)
+#elif defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize ("fp-contract=off")
+#endif
+template<DType Type, int Rows>
+void basis_f32_rows(const uint8_t* weight, const float* const* input, int cols, float* result) {
+    using Basis = IntegerWeightBasis<Type>;
+    std::fill_n(result, Rows, 0.f);
+    for (int block = 0; block < cols; block += Basis::kBlockSize, weight += Basis::kBlockBytes) {
+        float sum[Rows]{};
+        if constexpr (!is_weight_codec_dtype(Type)) std::copy_n(result, Rows, sum);
+        for (int first = 0; first < Basis::kBlockSize; first += Basis::kMmqScaleSize) {
+            const auto group = Basis::group_params(weight, first);
+            const auto scale = _mm256_set1_ps(group.scale);
+            for (int i = first; i < first + Basis::kMmqScaleSize; i += 8) {
+                const auto word = basis_bytes<Basis>(weight, i / 4);
+                auto value = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(word)), scale);
+                if constexpr (Basis::kAffine)
+                    value = _mm256_add_ps(value, _mm256_set1_ps(group.offset));
+                for (int m = 0; m < Rows; ++m) {
+                    const auto product = _mm256_mul_ps(value, _mm256_loadu_ps(input[m] + block + i));
+                    alignas(32) float terms[8];
+                    _mm256_store_ps(terms, product);
+                    // Match the scalar reference's block or row reduction.
+                    for (const float term : terms) sum[m] += term;
+                }
+            }
+        }
+        if constexpr (is_weight_codec_dtype(Type)) {
+            for (int m = 0; m < Rows; ++m) result[m] += sum[m];
+        } else std::copy_n(sum, Rows, result);
+    }
+}
+
+#if defined(_MSC_VER)
+#pragma float_control(pop)
+#elif defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
+
+template<DType Type>
+float basis_f32_dot(const uint8_t* w, const float* x, int cols) {
+    float out;
+    basis_f32_rows<Type, 1>(w, &x, cols, &out);
+    return out;
+}
+
+template<DType Type>
+void basis_f32_dispatch(const uint8_t* w, const float* const* x, int cols, int count, float* out) {
+    switch (count) {
+        case 1: return basis_f32_rows<Type, 1>(w, x, cols, out);
+        case 2: return basis_f32_rows<Type, 2>(w, x, cols, out);
+        case 3: return basis_f32_rows<Type, 3>(w, x, cols, out);
+        case 4: return basis_f32_rows<Type, 4>(w, x, cols, out);
+        default: throw std::invalid_argument("Invalid CPU expert microbatch");
+    }
+}
+
+template<DType Type>
+void basis_q8_rows(const uint8_t* weight, const CpuQ8Small* const* input, int cols, int count, float* result) {
+    using Basis = IntegerWeightBasis<Type>;
+    std::fill_n(result, count, 0.f);
+    const auto ones = _mm_set1_epi16(1);
+    for (int block = 0; block < cols; block += Basis::kBlockSize, weight += Basis::kBlockBytes) {
+        for (int first = 0; first < Basis::kBlockSize; first += Basis::kMmqScaleSize) {
+            const auto g = Basis::group_params(weight, first);
+            const auto w0 = _mm_unpacklo_epi64(basis_bytes<Basis>(weight, first / 4), basis_bytes<Basis>(weight, first / 4 + 2));
+            __m128i w1;
+            if constexpr (Basis::kMmqScaleSize == 32)
+                w1 = _mm_unpacklo_epi64(basis_bytes<Basis>(weight, first / 4 + 4), basis_bytes<Basis>(weight, first / 4 + 6));
+            const int at = block + first;
+            for (int row = 0; row < count; ++row) {
+                const auto& a = input[row][at / 32];
+                const auto dot16 = [&](const uint8_t* x, __m128i w) {
+                    const auto signed_x = _mm_sign_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x)), w);
+                    // Two products fit int16 when abs(x) <= 127, including a -128 weight.
+                    return _mm_madd_epi16(_mm_maddubs_epi16(_mm_abs_epi8(w), signed_x), ones);
+                };
+                const auto* q = reinterpret_cast<const uint8_t*>(a.values) + at % 32;
+                auto partial = dot16(q, w0);
+                if constexpr (Basis::kMmqScaleSize == 32) partial = _mm_add_epi32(partial, dot16(q + 16, w1));
+                partial = _mm_add_epi32(partial, _mm_srli_si128(partial, 8));
+                const int dot = _mm_cvtsi128_si32(_mm_add_epi32(partial, _mm_srli_si128(partial, 4)));
+                float scaled = g.scale * static_cast<float>(dot);
+                if constexpr (Basis::kAffine) {
+                    static_assert(Basis::kMmqScaleSize == 32);
+                    scaled += g.offset * static_cast<float>(a.sum);
+                }
+                result[row] += a.scale * scaled;
+            }
+        }
+    }
+}
+
+template<class Visitor>
+auto visit_slow_basis(DType dtype, Visitor visit) -> decltype(visit.template operator()<DType::Q4_1>()) {
+    switch (dtype) {
+        case DType::Q4_1: return visit.template operator()<DType::Q4_1>();
+        case DType::Q5_K: return visit.template operator()<DType::Q5_K>();
+#define FUSIONRT_SLOW_BASIS(name, id, block, bytes) case DType::name: return visit.template operator()<DType::name>();
+        FUSIONRT_WEIGHT_CODEC_FORMATS(FUSIONRT_SLOW_BASIS)
+#undef FUSIONRT_SLOW_BASIS
+        default: return nullptr;
+    }
+}
+
 }  // namespace
 #endif
 
@@ -199,12 +323,30 @@ CpuMoeDot cpu_moe_avx2_dot(DType dtype) {
         case DType::Q4_K: return dot_q4_k;
         case DType::Q6_K: return dot_q6_k;
         case DType::Q8_0: return dot_q8_0;
-        default: break;
+        default: return visit_slow_basis(dtype, []<DType Type> { return basis_f32_dot<Type>; });
     }
 #else
     (void)dtype;
-#endif
     return nullptr;
+#endif
+}
+
+CpuMoeF32Rows cpu_moe_avx2_f32_rows(DType dtype) {
+#ifdef __AVX2__
+    return visit_slow_basis(dtype, []<DType Type> { return basis_f32_dispatch<Type>; });
+#else
+    (void)dtype;
+    return nullptr;
+#endif
+}
+
+CpuMoeQ8SmallRows cpu_moe_avx2_basis_q8_rows(DType dtype) {
+#ifdef __AVX2__
+    return visit_slow_basis(dtype, []<DType Type> { return basis_q8_rows<Type>; });
+#else
+    (void)dtype;
+    return nullptr;
+#endif
 }
 
 CpuMoeQ8Dot cpu_moe_avx2_q8_dot(DType dtype) {

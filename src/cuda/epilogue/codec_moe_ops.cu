@@ -195,11 +195,11 @@ __global__ void k_codec_gemv(const float* x, const uint8_t* w, float* out, int r
     }
 }
 
-template<class Codec>
+template<class Codec, int WeightRows = 1>
 __global__ void k_codec_gemv_q8_1(const BlockQ8_1* __restrict__ x, const uint8_t* __restrict__ w,
                                   float* __restrict__ out, int n, int k) {
     constexpr int groups = Codec::kBlockSize / 32;
-    const int col = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const int col = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * WeightRows;
     if (col >= n) return;
     const int lane = threadIdx.x & 31;
     constexpr int block_lanes = Codec::kInt8BlockLanes;
@@ -207,31 +207,43 @@ __global__ void k_codec_gemv_q8_1(const BlockQ8_1* __restrict__ x, const uint8_t
     const int blocks = k / Codec::kBlockSize;
     const auto* qx = x + static_cast<int64_t>(blockIdx.y) * (k / 32);
     const auto* b = w + static_cast<int64_t>(col) * blocks * Codec::kBlockBytes;
-    float sum = 0.0f;
+    float sum[WeightRows]{};
     for (int block = lane / block_lanes; block < blocks; block += 32 / block_lanes) {
         const auto* packed = b + block * Codec::kBlockBytes;
         if constexpr (Codec::kHasWarpInt8Block) {
-            const auto basis = Codec::load_int8_block(packed, word);
-            float inner = 0.0f;
+            codec_detail::Ptq1WarpBlock basis[WeightRows];
+            #pragma unroll
+            for (int r = 0; r < WeightRows; ++r)
+                basis[r] = Codec::load_int8_block(packed + static_cast<int64_t>(r) * blocks * Codec::kBlockBytes, word);
+            float inner[WeightRows]{};
             #pragma unroll
             for (int sub = 0; sub < groups; ++sub) {
                 const auto& a = qx[block * groups + sub];
-                const int lo = __dp4a(static_cast<int>(basis.word(sub, word)), a.qs[word], 0);
-                const int dot = __dp4a(static_cast<int>(basis.word(sub, word + 4)), a.qs[word + 4], lo);
-                inner = fmaf(Codec::activation_scale(a.d), dot, inner);
+                const int a0 = a.qs[word], a1 = a.qs[word + 4];
+                const float d = Codec::activation_scale(a.d);
+                #pragma unroll
+                for (int r = 0; r < WeightRows; ++r) {
+                    const int lo = __dp4a(static_cast<int>(basis[r].word(sub, word)), a0, 0);
+                    const int dot = __dp4a(static_cast<int>(basis[r].word(sub, word + 4)), a1, lo);
+                    inner[r] = fmaf(d, dot, inner[r]);
+                }
             }
-            sum = fmaf(basis.scale(), inner, sum);
+            #pragma unroll
+            for (int r = 0; r < WeightRows; ++r) sum[r] = fmaf(basis[r].scale(), inner[r], sum[r]);
         } else {
             #pragma unroll
             for (int sub = 0; sub < groups; ++sub) {
                 const auto& a = qx[block * groups + sub];
                 const int dot = __dp4a(static_cast<int>(Codec::int8_word(packed, sub, word)), a.qs[word], 0);
-                sum = fmaf(Codec::int8_scale(packed, sub) * a.d, dot, sum);
+                sum[0] = fmaf(Codec::int8_scale(packed, sub) * a.d, dot, sum[0]);
             }
         }
     }
-    const float result = warp_reduce_sum(sum);
-    if (lane == 0) out[static_cast<int64_t>(blockIdx.y) * n + col] = result;
+    #pragma unroll
+    for (int r = 0; r < WeightRows; ++r) {
+        const float result = warp_reduce_sum(sum[r]);
+        if (lane == 0) out[static_cast<int64_t>(blockIdx.y) * n + col + r] = result;
+    }
 }
 
 // Interleave matching Q8 words from the same group so GEMV can load all
@@ -908,7 +920,7 @@ void codec_dequant_tile_f16(const void* weight, DType dtype, uint16_t* out,
 
 void codec_gemv_q8_1(const void* x, const void* weight, DType dtype, float* out,
                       int M, int N, int K, cudaStream_t stream, int* verification_scratch,
-                      const float* quantize_rows) {
+                      const float* quantize_rows, bool reuse_activation) {
     if (M <= 0 || N <= 0 || K <= 0) return;
     visit_weight_codec(dtype, [&]<class Codec>() {
         if constexpr (Codec::kHasInt8Sub32) {
@@ -937,10 +949,30 @@ void codec_gemv_q8_1(const void* x, const void* weight, DType dtype, float* out,
                 else launch.template operator()<8>();
                 return;
             }
+            if constexpr (Codec::kHasWarpInt8Block) {
+                if (reuse_activation && M == 1 && N >= 4096 && N % 2 == 0) {
+                    k_codec_gemv_q8_1<Codec, 2><<<(N / 2 + warps - 1) / warps, warps * 32, 0, stream>>>(qx, w, out, N, K);
+                    return;
+                }
+            }
             const dim3 grid(blocks, M);
             k_codec_gemv_q8_1<Codec><<<grid, warps * 32, 0, stream>>>(qx, w, out, N, K);
         } else throw std::invalid_argument("WeightCodec has no INT8 GEMV basis");
     });
+}
+
+void ptq_gemv_packed_decode_q8(const int32_t* packed, const void* weights, float* out,
+                              int M, int N, int K, cudaStream_t stream) {
+    using Codec = WeightCodec<DType::PTQ1_0>;
+    if (M < 2 || M > 8 || N <= 0 || K <= 0 || K % Codec::kBlockSize)
+        throw std::invalid_argument("Invalid packed PTQ GEMV shape");
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const int blocks = (N + 3) / 4;
+    if (M == 2)
+        k_codec_verify_q8_1<Codec, 2><<<blocks, 128, 0, stream>>>(packed, w, out, M, N, K);
+    else if (M <= 4)
+        k_codec_verify_q8_1<Codec, 4><<<blocks, 128, 0, stream>>>(packed, w, out, M, N, K);
+    else k_codec_verify_q8_1<Codec, 8><<<blocks, 128, 0, stream>>>(packed, w, out, M, N, K);
 }
 
 void embed_lookup_f32(const void* emb_table, DType table_dtype,

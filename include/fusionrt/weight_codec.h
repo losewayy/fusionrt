@@ -58,12 +58,11 @@ FUSIONRT_CODEC_INLINE int ternary(uint8_t packed, int digit) {
     return ((wrapped * 3) >> 8) - 1;
 }
 
-#ifdef __CUDACC__
-__device__ __forceinline__ unsigned signed_two_bit_word(unsigned x) {
+FUSIONRT_CODEC_INLINE unsigned signed_two_bit_word(unsigned x) {
     return ((x & 0x03030303u) + 0x7f7f7f7fu) ^ 0x80808080u;
 }
 
-__device__ __forceinline__ unsigned ternary_word(unsigned packed, int digit) {
+FUSIONRT_CODEC_INLINE unsigned ternary_word(unsigned packed, int digit) {
     constexpr uint64_t powers = 1ull | (3ull << 8) | (9ull << 16) | (27ull << 24) | (81ull << 32);
     const unsigned power = static_cast<unsigned>(powers >> (8 * digit)) & 255;
     // Separate adjacent bytes so the base-3 multiply cannot carry across digits.
@@ -72,11 +71,13 @@ __device__ __forceinline__ unsigned ternary_word(unsigned packed, int digit) {
     return signed_two_bit_word(((3 * even) >> 8 & 0x00030003u) | (3 * odd & 0x03000300u));
 }
 
-__device__ __forceinline__ unsigned ptq1_tail_word(unsigned pair, int i) {
+FUSIONRT_CODEC_INLINE unsigned ptq1_tail_word(unsigned pair, int i) {
     const int digit = (i - 120) / 2;
-    return __byte_perm(ternary_word(pair, digit), ternary_word(pair, digit + 1), 0x5410);
+    const unsigned a = ternary_word(pair, digit), b = ternary_word(pair, digit + 1);
+    return (a & 0xffffu) | (b << 16);
 }
 
+#ifdef __CUDACC__
 struct Ptq1WarpBlock {
     unsigned primary, secondary, tail;
 
@@ -112,6 +113,20 @@ struct WeightCodec {
     static constexpr int kBlockSize = static_cast<int>(dtype_block_size(Format));
     static constexpr int kBlockBytes = static_cast<int>(dtype_type_size(Format));
     static constexpr bool kHasInt8Sub32 = has_weight_codec_int8(Format);
+    static constexpr bool kAffine = false;
+    static constexpr bool kNibbleGrid = Format == DType::IQ4_NL || Format == DType::IQ4_XS || Format == DType::MXFP4;
+
+    static FUSIONRT_CODEC_INLINE const int8_t* nibble_grid() {
+        static_assert(kNibbleGrid);
+        if constexpr (Format == DType::MXFP4) return codec_detail::kvalues_fp4;
+        else return codec_detail::kvalues_iq4nl;
+    }
+
+    static FUSIONRT_CODEC_INLINE unsigned nibble_word(const uint8_t* b, int word) {
+        static_assert(kNibbleGrid);
+        const int offset = Format == DType::IQ4_XS ? 8 + word / 8 * 16 : Format == DType::MXFP4 ? 1 : 2;
+        return (codec_detail::le32(b + offset + word % 4 * 4) >> (4 * (word / 4 % 2))) & 0x0f0f0f0fu;
+    }
     static constexpr int kMmqScaleSize = Format == DType::Q3_K || Format == DType::IQ2_XS || Format == DType::IQ2_S ? 16 : 32;
 
     static FUSIONRT_CODEC_INLINE float codebook_scale(const uint8_t* b, int sub, int half_index) {
@@ -217,16 +232,7 @@ struct WeightCodec {
 
     static FUSIONRT_CODEC_INLINE unsigned decode_word(const uint8_t* b, int word) {
         if constexpr (!kHasInt8Sub32) return mmq_codebook_word(b, word / 8, word % 8);
-#ifdef __CUDACC__
         else return int8_word(b, word / 8, word % 8);
-#else
-        else {
-            unsigned packed = 0;
-            for (int lane = 0; lane < 4; ++lane)
-                packed |= static_cast<unsigned>(static_cast<uint8_t>(quant(b, 4 * word + lane))) << (8 * lane);
-            return packed;
-        }
-#endif
     }
 
     static FUSIONRT_CODEC_INLINE float value(const uint8_t* b, int i) {
@@ -256,15 +262,16 @@ struct WeightCodec {
         return group_params(b, sub * 32).scale;
     }
 
-    // Four consecutive signed weights, byte-packed for dp4a and the INT8 MMA tile.
-    static __device__ __forceinline__ unsigned int8_word(const uint8_t* b, int sub, int word) {
+#endif
+
+    // Four consecutive signed weights, byte-packed for SIMD, dp4a and INT8 MMA.
+    static FUSIONRT_CODEC_INLINE unsigned int8_word(const uint8_t* b, int sub, int word) {
         using namespace codec_detail;
         static_assert(kHasInt8Sub32);
         const int i = sub * 32 + word * 4;
         if constexpr (Format == DType::PTQ1_0) {
-            if (i < 80) return ternary_word(__ldg(reinterpret_cast<const unsigned*>(b) + word % 4), i / 16);
-            if (i < 120) return ternary_word(__ldg(reinterpret_cast<const unsigned*>(b + 16) + word % 2),
-                                            (i - 80) / 8);
+            if (i < 80) return ternary_word(le32(b + 4 * (word % 4)), i / 16);
+            if (i < 120) return ternary_word(le32(b + 16 + 4 * (word % 2)), (i - 80) / 8);
             return ptq1_tail_word(le16(b + 24), i);
         } else if constexpr (Format == DType::TQ1_0) {
             if (i < 160) return ternary_word(le32(b + word * 4), sub);
@@ -276,18 +283,21 @@ struct WeightCodec {
             const unsigned q = b[2 + sub * 8 + word];
             return signed_two_bit_word(q | (q << 6) | (q << 12) | (q << 18));
         } else {
-            const uint8_t* qs = b + (Format == DType::IQ4_XS ? 8 + sub * 16 : Format == DType::MXFP4 ? 1 : 2);
+            const auto indices = nibble_word(b, sub * 8 + word);
+            const auto* grid = nibble_grid();
             unsigned result = 0;
+#ifdef __CUDACC__
 #pragma unroll
+#endif
             for (int j = 0; j < 4; ++j) {
-                const int index = nibble(qs, 4 * word + j);
-                const int8_t q = Format == DType::MXFP4 ? kvalues_fp4[index] : kvalues_iq4nl[index];
+                const auto q = grid[(indices >> (8 * j)) & 15];
                 result |= static_cast<unsigned>(static_cast<uint8_t>(q)) << (8 * j);
             }
             return result;
         }
     }
 
+#ifdef __CUDACC__
     static constexpr int kWarpBlockLanes = Format == DType::PTQ1_0 ? 8 : 32;
 
     // Each lane unpacks the weights that share a packed byte or sub-block scale.
@@ -403,6 +413,7 @@ struct IntegerWeightBasis<Format, false> {
     static constexpr bool kK4 = Format == DType::Q4_K || Format == DType::Q5_K || Format == DType::Q4_KA;
     static constexpr bool kK6 = Format == DType::Q6_K || Format == DType::Q6_A;
     static constexpr bool kAffine = kK4 || Format == DType::Q4_1 || Format == DType::Q2_K;
+    static constexpr bool kNibbleGrid = false;
     static constexpr int kMmqScaleSize = kK6 || Format == DType::Q2_K ? 16 : 32;
     static_assert(kAffine || kK6 || Format == DType::Q4_0 || Format == DType::Q4_A ||
                   Format == DType::Q8_0 || Format == DType::Q8_A);
@@ -455,10 +466,19 @@ struct IntegerWeightBasis<Format, false> {
     }
 
     static FUSIONRT_CODEC_INLINE unsigned decode_word(const uint8_t* b, int word) {
-        unsigned packed = 0;
-        for (int lane = 0; lane < 4; ++lane)
-            packed |= static_cast<unsigned>(static_cast<uint8_t>(quant(b, 4 * word + lane))) << (8 * lane);
-        return packed;
+        using namespace codec_detail;
+        if constexpr (Format == DType::Q4_1) {
+            return (le32(b + 4 + word % 4 * 4) >> (4 * (word / 4))) & 0x0f0f0f0fu;
+        } else if constexpr (Format == DType::Q5_K) {
+            const unsigned lo = (le32(b + 48 + word / 16 * 32 + word % 8 * 4) >> (4 * (word / 8 % 2))) & 0x0f0f0f0fu;
+            const unsigned hi = (le32(b + 16 + word % 8 * 4) >> (word / 8)) & 0x01010101u;
+            return lo | hi << 4;
+        } else {
+            unsigned packed = 0;
+            for (int lane = 0; lane < 4; ++lane)
+                packed |= static_cast<unsigned>(static_cast<uint8_t>(quant(b, 4 * word + lane))) << (8 * lane);
+            return packed;
+        }
     }
 
     static FUSIONRT_CODEC_INLINE float value(const uint8_t* b, int i) {

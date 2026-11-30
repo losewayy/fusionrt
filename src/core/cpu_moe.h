@@ -68,18 +68,23 @@ void cpu_moe_accumulate(const HostTensor& gate, const HostTensor& up, const Host
                         CpuMoeMode mode = CpuMoeMode::ParallelF32);
 
 using CpuMoeDot = float (*)(const uint8_t*, const float*, int);
+using CpuMoeF32Rows = void (*)(const uint8_t*, const float* const*, int, int, float*);
 using CpuMoeQ8Dot = float (*)(const uint8_t*, const CpuQ8K*, int);
 using CpuMoeQ8Rows = void (*)(const uint8_t*, const CpuQ8K* const*, int, int, float*);
 using CpuMoeQ8SmallDot = float (*)(const uint8_t*, const CpuQ8Small*, int);
+using CpuMoeQ8SmallRows = void (*)(const uint8_t*, const CpuQ8Small* const*, int, int, float*);
 CpuMoeQ8Dot cpu_moe_q8_dot(DType dtype);
 CpuMoeQ8Dot cpu_moe_avx2_integer_dot(DType dtype);
 CpuMoeQ8Rows cpu_moe_q8_rows(DType dtype);
 CpuMoeQ8Dot cpu_moe_vnni_dot(DType dtype, bool wide = false);
 CpuMoeQ8SmallDot cpu_moe_vnni_small_dot(DType dtype);
+CpuMoeQ8SmallRows cpu_moe_basis_q8_rows(DType dtype);
 void cpu_moe_quantize_q8(const float* input, CpuQ8K* output, int cols);
 void cpu_moe_quantize_q8_small(const float* input, CpuQ8Small* output, int cols);
 #ifdef FUSIONRT_CPU_MOE_AVX2
 CpuMoeDot cpu_moe_avx2_dot(DType dtype);
+CpuMoeF32Rows cpu_moe_avx2_f32_rows(DType dtype);
+CpuMoeQ8SmallRows cpu_moe_avx2_basis_q8_rows(DType dtype);
 CpuMoeQ8Dot cpu_moe_avx2_q8_dot(DType dtype);
 CpuMoeQ8Rows cpu_moe_avx2_q8_rows(DType dtype);
 void cpu_moe_avx2_quantize_q8(const float* input, CpuQ8K* output, int cols);

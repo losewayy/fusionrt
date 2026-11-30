@@ -162,6 +162,21 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
                          CudaLinearObservation* observed, bool allow_codebook_mmq = true) {
     auto& arena = ctx.scratch_arena();
     const auto mark = arena.mark();
+    if (use_fused && w.dtype == DType::PTQ1_0 && w.hadamard_block && M >= 2 && M <= 8) {
+        constexpr auto layout = Q8Layout::TokenPlanar;
+        const Q8ActivationSpec spec{layout, Q8ScaleEncoding::F16RoundedF32, Q8Rounding::NearestEven, 32};
+        auto* packed = static_cast<int32_t*>(arena.alloc(cuda_ops::codec_verify_scratch_bytes(M, K)));
+        cuda_ops::hadamard_pack_decode_q8(x, norm, w.hadamard_signs, packed, M, K, w.hadamard_block, eps,
+                                         w.hadamard_head_dim, w.hadamard_key_heads, spec, ctx.stream());
+        cuda_ops::ptq_gemv_packed_decode_q8(packed, w.ptr(), y, M, N, K, ctx.stream());
+        if (observed) {
+            observed->fused_rotation = true;
+            observed->batched = true;
+            CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
+        }
+        arena.reset(mark);
+        return;
+    }
     const bool allow_prefill = use_fused && !verify;
     const bool codec_int8 = has_weight_codec_int8(w.dtype);
     const bool mmq = (allow_codebook_mmq || codec_int8) && use_codec_mmq(ctx, M, allow_prefill);
@@ -203,7 +218,8 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
         } else {
             auto* scratch = bytes ? static_cast<int*>(arena.alloc(bytes)) : nullptr;
             CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
-            cuda_ops::codec_gemv_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), scratch, quantize_rows);
+            cuda_ops::codec_gemv_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), scratch, quantize_rows,
+                                      use_fused && ctx.info().sm_major == 12);
         }
         arena.reset(mark);
         return;

@@ -12,10 +12,23 @@ __device__ int hadamard_source(int col, int cols, int head_dim, int key_heads) {
     return (head % repeats * key_heads + head / repeats) * head_dim + col % head_dim;
 }
 
-template<bool Normalize, bool Quantize = false>
+__device__ void store_decode_q8(float v, int32_t* dst, int row, int group, int padded_rows, int rows) {
+    const int lane = threadIdx.x % 32;
+    float scale;
+    const unsigned word = pack_q8_1_word(quantize_q8_1_lane(v, scale));
+    const auto offset = [&](int q) { return (group * 9 + q) * padded_rows + row; };
+    if (lane % 4 == 0) dst[offset(lane / 4)] = static_cast<int32_t>(word);
+    if (lane == 0) dst[offset(8)] = __float_as_int(__half2float(__float2half_rn(scale)));
+    if (row == rows - 1) {
+        if (lane % 4 == 0) for (int p = rows; p < padded_rows; ++p) dst[offset(lane / 4) + p - row] = 0;
+        if (lane == 0) for (int p = rows; p < padded_rows; ++p) dst[offset(8) + p - row] = 0;
+    }
+}
+
+template<bool Normalize, bool Quantize = false, Q8Layout Layout = Q8Layout::LegacyAoS>
 __global__ void k_hadamard(const float* x, const float* weight, const int8_t* signs,
                            void* out, int cols, int block, float eps, bool inverse,
-                           int head_dim, int key_heads, bool add_zero = false) {
+                           int head_dim, int key_heads, bool add_zero = false, int padded_rows = 0, int rows = 0) {
     __shared__ float values[1024];
     __shared__ float reduction[32];
     const int groups = cols / block;
@@ -54,7 +67,12 @@ __global__ void k_hadamard(const float* x, const float* weight, const int8_t* si
             const int64_t index = static_cast<int64_t>(row) * cols + start + i;
             if constexpr (Quantize) {
                 // The generic standalone quantizer adds +0 before quantizing.
-                store_q8_1(add_zero ? v + 0.0f : v, static_cast<BlockQ8_1*>(out) + index / 32);
+                if constexpr (Layout == Q8Layout::LegacyAoS) {
+                    store_q8_1(add_zero ? v + 0.0f : v, static_cast<BlockQ8_1*>(out) + index / 32);
+                } else {
+                    store_decode_q8(add_zero ? v + 0.0f : v, static_cast<int32_t*>(out),
+                                             row, (start + i) / 32, padded_rows, rows);
+                }
             } else {
                 static_cast<float*>(out)[index] = v;
             }
@@ -189,6 +207,23 @@ void fused_rmsnorm_hadamard_q8_1(const float* x, const float* weight, const int8
                                      false, 0, 0, stream)) return;
     k_hadamard<true, true><<<rows, std::min(256, block / 2), 0, stream>>>(
         x, weight, signs, q8_out, cols, block, eps, false, 0, 0, rows != 1 || cols < 1024);
+}
+
+void hadamard_pack_decode_q8(const float* x, const float* norm, const int8_t* signs, int32_t* packed,
+                             int rows, int cols, int block, float eps, int head_dim, int key_heads,
+                             const Q8ActivationSpec& spec, cudaStream_t stream) {
+    if (rows < 2 || rows > 8 || spec.scale != Q8ScaleEncoding::F16RoundedF32 || spec.quant_group != 32 ||
+        spec.rounding != Q8Rounding::NearestEven || spec.layout != Q8Layout::TokenPlanar ||
+        spec.sum16 != Q8SumEncoding::None || spec.sum32 != Q8SumEncoding::None)
+        throw std::invalid_argument("Unsupported packed Hadamard activation layout");
+    const int groups = hadamard_groups(rows, cols, block, false, false, head_dim, key_heads);
+    // The batch dot reads padding rows as part of vector loads.
+    const int padded = rows == 2 ? 2 : rows <= 4 ? 4 : 8;
+    const int threads = std::min(256, block / 2);
+    if (norm) k_hadamard<true, true, Q8Layout::TokenPlanar><<<rows, threads, 0, stream>>>(
+        x, norm, signs, packed, cols, block, eps, false, 0, 0, false, padded, rows);
+    else k_hadamard<false, true, Q8Layout::TokenPlanar><<<groups, threads, 0, stream>>>(
+        x, nullptr, signs, packed, cols, block, 0.f, false, head_dim, key_heads, false, padded, rows);
 }
 
 }  // namespace fusionrt::cuda_ops

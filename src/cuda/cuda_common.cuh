@@ -96,18 +96,28 @@ __device__ __forceinline__ void kv_quantize(float value, int8_t* bytes, half* sc
     if ((i & 31) == 0) scales[i / 32] = __float2half_rn(d);
 }
 
-__device__ __forceinline__ void store_q8_1(float v, BlockQ8_1* out) {
+__device__ __forceinline__ int quantize_q8_1_lane(float v, float& d) {
+    const float amax = __int_as_float(__reduce_max_sync(0xffffffffu, __float_as_int(fabsf(v))));
+    d = amax * (1.0f / 127.0f);
+    return __float2int_rn(v * (amax > 0.0f ? __fdividef(127.0f, amax) : 0.0f));
+}
+
+__device__ __forceinline__ unsigned pack_q8_1_word(int q) {
     constexpr unsigned mask = 0xffffffffu;
-    int lane = threadIdx.x & 31;
-    float amax = __int_as_float(__reduce_max_sync(mask, __float_as_int(fabsf(v))));
-    float d = amax * (1.0f / 127.0f);
-    int q = __float2int_rn(v * (amax > 0.0f ? __fdividef(127.0f, amax) : 0.0f));
     unsigned q0 = static_cast<unsigned>(q) & 255;
     unsigned q1 = __shfl_down_sync(mask, q0, 1);
     unsigned q2 = __shfl_down_sync(mask, q0, 2);
     unsigned q3 = __shfl_down_sync(mask, q0, 3);
-    if ((lane & 3) == 0) out->qs[lane >> 2] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    return q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+}
 
+__device__ __forceinline__ void store_q8_1(float v, BlockQ8_1* out) {
+    constexpr unsigned mask = 0xffffffffu;
+    const int lane = threadIdx.x & 31;
+    float d;
+    const int q = quantize_q8_1_lane(v, d);
+    const unsigned word = pack_q8_1_word(q);
+    if ((lane & 3) == 0) out->qs[lane >> 2] = word;
     unsigned half_warp = 0xffffu << (lane & 16);
     int sum = __reduce_add_sync(half_warp, q);
     int sum_hi = __shfl_sync(mask, sum, 16);

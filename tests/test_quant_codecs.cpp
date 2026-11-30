@@ -78,6 +78,33 @@ std::vector<float> codec_reference_moe(const HostTensor& gate, const HostTensor&
     return out;
 }
 
+static void check_q8_basis_dot(DType dtype, const uint8_t* packed, const float* weights, int cols) {
+    const auto dot = cpu_moe_basis_q8_rows(dtype);
+    if (!dot) return;
+    constexpr int rows = 4;
+    const auto fp = codec_input(rows, cols);
+    std::vector<CpuQ8Small> q8(static_cast<size_t>(rows) * cols / 32);
+    const CpuQ8Small* input[rows];
+    for (int m = 0; m < rows; ++m) {
+        auto* row = q8.data() + static_cast<size_t>(m) * cols / 32;
+        cpu_moe_quantize_q8_small(fp.data() + m * cols, row, cols);
+        input[m] = row;
+    }
+    float actual[rows];
+    dot(packed, input, cols, rows, actual);
+    for (int m = 0; m < rows; ++m) {
+        double expected = 0.0, magnitude = 0.0;
+        for (int k = 0; k < cols; ++k) {
+            const auto& a = input[m][k / 32];
+            const double term = static_cast<double>(weights[k]) * a.scale * a.values[k % 32];
+            expected += term;
+            magnitude += std::abs(term);
+        }
+        if (!(std::abs(actual[m] - expected) <= 4e-6 * magnitude))
+            throw std::runtime_error(std::string(dtype_name(dtype)) + " CPU integer dot versus Q8 reference");
+    }
+}
+
 static void test_integer_basis() {
     auto check_native = []<DType Format, class Block>(Block& b, void (*dequant)(const Block*, float*, int64_t),
                                                      std::initializer_list<int> scales) {
@@ -90,6 +117,7 @@ static void test_integer_basis() {
             bytes[offset + 1] = offset % 4 == 0 ? 0x31 : 0xb1;
         }
         dequant(&b, expected, Basis::kBlockSize);
+        check_q8_basis_dot(Format, bytes, expected, Basis::kBlockSize);
         for (int i = 0; i < Basis::kBlockSize; i += 4) {
             const auto g = Basis::group_params(bytes, i);
             const auto word = Basis::decode_word(bytes, i / 4);
@@ -165,6 +193,7 @@ void test_universal_weight_codecs() {
             bits.desc.nbytes() != static_cast<size_t>(16 * f.bytes))
             throw std::runtime_error("Universal packed tensor geometry");
         const auto unpacked = model_io::to_f32_host(bits);
+        check_q8_basis_dot(f.type, bits.storage.data(), unpacked.data<float>(), static_cast<int>(bits.desc.numel()));
         uint64_t hash = 14695981039346656037ull;
         for (int i = 0; i < bits.desc.numel(); ++i) {
             const float v = unpacked.data<float>()[i];
@@ -192,12 +221,13 @@ void test_universal_weight_codecs() {
         const auto down = packed_fixture(f, {2, H, I});
         const auto input = codec_input(rows, H);
         const auto expected = codec_reference_moe(gate, up, down, input, ids, routes, rows, top_k);
-        std::vector<float> output(expected.size());
-        for (const auto mode : {CpuMoeMode::Scalar, CpuMoeMode::Parallel}) {
-            cpu_moe_accumulate_layer(nullptr, scratch, gate, up, down, ids, routes, 0, 0, rows, top_k,
-                                      input.data(), output.data(), mode);
-            require_codec_close(f.type, "CPU cold experts", output, expected);
-        }
+        std::vector<float> output(expected.size()), scalar(expected.size());
+        cpu_moe_accumulate_layer(nullptr, scratch, gate, up, down, ids, routes, 0, 0, rows, top_k,
+                                  input.data(), scalar.data(), CpuMoeMode::Scalar);
+        cpu_moe_accumulate_layer(nullptr, scratch, gate, up, down, ids, routes, 0, 0, rows, top_k,
+                                  input.data(), output.data(), CpuMoeMode::Parallel);
+        require_codec_close(f.type, "CPU cold experts", output, expected);
+        if (output != scalar) throw std::runtime_error(std::string(dtype_name(f.type)) + " CPU F32 basis changed reduction");
 
         MoeLayerCost placement{2, 1, H, {gate.desc.nbytes() / 2, up.desc.nbytes() / 2, down.desc.nbytes() / 2}};
         const auto bytes = placement.gpu_bytes(1);
@@ -208,6 +238,21 @@ void test_universal_weight_codecs() {
         if (select_moe_placement(costs, bytes - 1, hardware, 1).gpu_experts[0] != 0 ||
             select_moe_placement(costs, placement.gpu_bytes(2), hardware, 1).gpu_experts[0] != 2)
             throw std::runtime_error("Universal codec expert byte budget");
+    }
+    for (const auto f : {CodecFixture{DType::Q4_1, 32, 20, 0, 0}, CodecFixture{DType::Q5_K, 256, 176, 0, 0}}) {
+        const int H = 3 * f.elements, I = 2 * f.elements;
+        auto g = packed_fixture(f, {2, 2 * I, H}), d = packed_fixture(f, {2, H, I});
+        for (auto* w : {&g, &d}) for (size_t b = 0; b < w->storage.size(); b += f.bytes) {
+            w->storage[b + 2] = 0x53;
+            w->storage[b + 3] = 0x10;
+        }
+        const auto x = codec_input(rows, H);
+        std::vector<float> scalar(rows * H), simd(rows * H);
+        cpu_moe_accumulate_layer(nullptr, scratch, g, {}, d, ids, routes, 0, 0, rows, top_k,
+                                  x.data(), scalar.data(), CpuMoeMode::Scalar);
+        cpu_moe_accumulate_layer(nullptr, scratch, g, {}, d, ids, routes, 0, 0, rows, top_k,
+                                  x.data(), simd.data(), CpuMoeMode::ParallelF32);
+        if (scalar != simd) throw std::runtime_error(std::string(dtype_name(f.type)) + " CPU affine basis changed reduction");
     }
     std::string error;
     GgufFile mapped;
@@ -636,7 +681,62 @@ void test_cuda_hadamard(CudaContext& ctx) {
         require_codec_close(DType::F32, "CUDA grouped GDN FWHT", {h.data<float>(), input.size()}, ref);
         arena.reset(mark);
     }
-    std::cout << "  [PASS] FWHT 64-1024 CUDA max_rel_l2=" << max_error << '\n';
+    constexpr int K = 1152, N = 5, rows = 8, B = 128;
+    const auto fixture = std::find_if(std::begin(codec_fixtures), std::end(codec_fixtures),
+                                      [](const auto& f) { return f.type == DType::PTQ1_0; });
+    auto packed_w = ctx.upload(packed_fixture(*fixture, {N, K}), false);
+    HostTensor host({rows, K}, DType::F32), hsigns({K}, DType::U8), hnorm({K}, DType::F32);
+    const auto values = codec_input(rows, K);
+    std::copy(values.begin(), values.end(), host.data<float>());
+    for (int i = 0; i < K; ++i) {
+        hsigns.data<int8_t>()[i] = i % 3 == 0 ? -1 : 1;
+        hnorm.data<float>()[i] = 0.625f + (i % 7) / 16.f;
+    }
+    const auto x = ctx.upload(host, false), sign = ctx.upload(hsigns, false), norm = ctx.upload(hnorm, false);
+    const auto rotated = arena.alloc_tensor({rows, K}, DType::F32);
+    auto* scratch = static_cast<int32_t*>(arena.alloc(cuda_ops::codec_verify_scratch_bytes(rows, K)));
+    auto* planar = static_cast<int32_t*>(arena.alloc(cuda_ops::codec_verify_scratch_bytes(rows, K)));
+    for (const int m : {2, 3, 4, 5, 8}) for (const bool rms : {false, true}) {
+        const auto checkpoint = arena.mark();
+        const auto expected = arena.alloc_tensor({m, N}, DType::F32);
+        const auto actual = arena.alloc_tensor({m, N}, DType::F32);
+        auto stream = ctx.stream();
+        const auto* n = rms ? norm.ptr<float>() : nullptr;
+        const int key_heads = rms ? 0 : 3;
+        if (rms) {
+            cuda_ops::fused_rmsnorm_hadamard_f32(x.ptr<float>(), n, sign.ptr<int8_t>(), rotated.ptr<float>(), m, K, B, 1e-6f, stream);
+        } else {
+            cuda_ops::blockwise_hadamard_f32(x.ptr<float>(), sign.ptr<int8_t>(), rotated.ptr<float>(), m, K, B, stream, false, 64, key_heads);
+        }
+        cuda_ops::codec_gemv_q8_1(nullptr, packed_w.ptr(), DType::PTQ1_0, expected.ptr<float>(), m, N, K,
+                                  stream, scratch, rotated.ptr<float>());
+        const Q8ActivationSpec spec{Q8Layout::TokenPlanar, Q8ScaleEncoding::F16RoundedF32, Q8Rounding::NearestEven, 32};
+        cuda_ops::hadamard_pack_decode_q8(x.ptr<float>(), n, sign.ptr<int8_t>(), planar, m, K, B,
+                                         1e-6f, 64, key_heads, spec, stream);
+        cuda_ops::ptq_gemv_packed_decode_q8(planar, packed_w.ptr(), actual.ptr<float>(), m, N, K, stream);
+        if (ctx.download(actual).storage != ctx.download(expected).storage)
+            throw std::runtime_error("PTQ1_0 packed decode changed FP32 output");
+        arena.reset(checkpoint);
+    }
+    constexpr int wide = 4098;
+    const auto w = ctx.upload(packed_fixture(*fixture, {wide, K}), false);
+    const auto q = arena.alloc_tensor({1, K}, DType::Q8_1);
+    const auto wide_actual = arena.alloc_tensor({1, wide}, DType::F32);
+    const auto wide_reference = arena.alloc_tensor({1, wide}, DType::F32);
+    cuda_ops::blockwise_hadamard_q8_1(x.ptr<float>(), sign.ptr<int8_t>(), q.ptr(), 1, K, B, ctx.stream(), false, 0, 0);
+    cuda_ops::codec_gemv_q8_1(q.ptr(), w.ptr(), DType::PTQ1_0, wide_actual.ptr<float>(), 1, wide, K, ctx.stream(), nullptr,
+                              nullptr, true);
+    for (int start = 0; start < wide;) {
+        const int count = std::min(2048, wide - start);
+        const auto slice = w.slice_dim0(start, count);
+        cuda_ops::codec_gemv_q8_1(q.ptr(), slice.ptr(), DType::PTQ1_0, wide_reference.ptr<float>() + start, 1, count, K,
+                                  ctx.stream(), nullptr);
+        start += count;
+    }
+    if (ctx.download(wide_actual).storage != ctx.download(wide_reference).storage)
+        throw std::runtime_error("PTQ1_0 activation reuse changed FP32 output");
+    arena.reset(mark);
+    std::cout << "  [PASS] FWHT 64-1024 CUDA and exact PTQ decode layouts max_rel_l2=" << max_error << '\n';
 }
 #endif
 void test_q2_k_format() {

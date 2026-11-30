@@ -304,15 +304,18 @@ void codec_dot_rows(const uint8_t* row, const float* const* x, int cols, int cou
     }
 }
 
-using CodecRows = decltype(&codec_dot_rows<WeightCodec<DType::Q3_K>>);
-CodecRows codec_rows(DType type, int rows, CpuMoeMode mode) {
-    if (rows <= 1 || mode == CpuMoeMode::Scalar || !is_weight_codec_dtype(type)) return nullptr;
-    return visit_weight_codec(type, []<class Codec>() -> CodecRows { return codec_dot_rows<Codec>; });
+CpuMoeF32Rows f32_rows(DType type, int rows, CpuMoeMode mode) {
+    if (rows <= 1 || mode == CpuMoeMode::Scalar) return nullptr;
+#ifdef FUSIONRT_CPU_MOE_AVX2
+    if (use_avx2()) {
+        if (const auto dot = cpu_moe_avx2_f32_rows(type)) return dot;
+    }
+#endif
+    if (!is_weight_codec_dtype(type)) return nullptr;
+    return visit_weight_codec(type, []<class Codec>() -> CpuMoeF32Rows { return codec_dot_rows<Codec>; });
 }
 
 CpuMoeDot row_dot(DType type, CpuMoeMode mode) {
-    if (is_weight_codec_dtype(type))
-        return visit_weight_codec(type, []<class Codec>() -> CpuMoeDot { return codec_dot<Codec>; });
 #ifdef FUSIONRT_CPU_MOE_AVX2
     if (mode != CpuMoeMode::Scalar && use_avx2()) {
         if (const auto dot = cpu_moe_avx2_dot(type)) return dot;
@@ -320,6 +323,8 @@ CpuMoeDot row_dot(DType type, CpuMoeMode mode) {
 #else
     (void)mode;
 #endif
+    if (is_weight_codec_dtype(type))
+        return visit_weight_codec(type, []<class Codec>() -> CpuMoeDot { return codec_dot<Codec>; });
     switch (type) {
         case DType::F32: return scalar_dense_dot<DType::F32>;
         case DType::F16: return scalar_dense_dot<DType::F16>;
@@ -478,6 +483,15 @@ CpuMoeQ8SmallDot cpu_moe_vnni_small_dot(DType dtype) {
     return nullptr;
 }
 
+CpuMoeQ8SmallRows cpu_moe_basis_q8_rows(DType dtype) {
+#ifdef FUSIONRT_CPU_MOE_AVX2
+    if (use_avx2()) return cpu_moe_avx2_basis_q8_rows(dtype);
+#else
+    (void)dtype;
+#endif
+    return nullptr;
+}
+
 static float finite_activation(float x) { return std::isfinite(x) ? x : 0.0f; }
 
 void cpu_moe_quantize_q8_small(const float* input, CpuQ8Small* output, int cols) {
@@ -609,9 +623,9 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     }
     if (down_q8) scratch.activation_q8.resize(static_cast<size_t>(cold) * inter_blocks);
     if (down_small) scratch.activation_q8_small.resize(static_cast<size_t>(cold) * inter_small_blocks);
-    const auto gate_codec = codec_rows(gate.desc.dtype, rows, mode);
-    const auto up_codec = packed ? gate_codec : codec_rows(up.desc.dtype, rows, mode);
-    const auto down_codec = codec_rows(down.desc.dtype, rows, mode);
+    const auto gate_codec = f32_rows(gate.desc.dtype, rows, mode);
+    const auto up_codec = packed ? gate_codec : f32_rows(up.desc.dtype, rows, mode);
+    const auto down_codec = f32_rows(down.desc.dtype, rows, mode);
     const bool batched_gate = gate_rows_q8 || up_rows_q8 || gate_codec || up_codec;
     const bool batched_down = down_rows_q8 || down_codec;
     if (batched_gate || batched_down) {

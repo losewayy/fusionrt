@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fusionrt/cuda_backend.h"
+#include "fusionrt/quant_basis.h"
 #include "fusionrt/tensor.h"
 
 namespace fusionrt::cuda_ops {
@@ -150,7 +151,12 @@ constexpr size_t codec_verify_scratch_bytes(int rows, int cols) {
 }
 void codec_gemv_q8_1(const void* x, const void* weight, DType dtype, float* out,
                      int M, int N, int K, cudaStream_t stream, int* verification_scratch,
-                     const float* quantize_rows = nullptr);
+                     const float* quantize_rows = nullptr, bool reuse_activation = false);
+void hadamard_pack_decode_q8(const float* x, const float* norm, const int8_t* signs, int32_t* packed,
+                             int rows, int cols, int block, float eps, int head_dim, int key_heads,
+                             const Q8ActivationSpec& spec, cudaStream_t stream);
+void ptq_gemv_packed_decode_q8(const int32_t* packed, const void* weights, float* out,
+                              int M, int N, int K, cudaStream_t stream);
 void codec_mmq_q8_1(const void* x, const void* weight, DType dtype, float* out,
                      int M, int N, int K, cudaStream_t stream, const CostHardware& hw = {});
 void codec_dequant_tile_f16(const void* weight, DType dtype, uint16_t* out,
