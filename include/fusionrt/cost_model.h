@@ -442,6 +442,7 @@ inline constexpr auto mmq_tiles = [] {
     X(Q4_KA, BlockQ4_KA, q4_ka, 16, true) \
     X(Q4_K, BlockQ4_K, q4_k, 16, false) \
     X(Q5_K, BlockQ5_K, q5_k, 16, true) \
+    X(Q5_KA, BlockQ5_KA, q5_ka, 16, true) \
     X(Q6_A, BlockQ6_A, q6_a, 16, true) \
     X(Q6_K, BlockQ6_K, q6_k, 2, true) \
     X(Q8_A, BlockQ8_A, q8_a, 16, true)
@@ -524,7 +525,7 @@ inline std::optional<MmqIssueCost> mmq_issue_cost(std::optional<DType> dtype) {
     // also expands a high bit plane. Split-scale Q6 issues two dependent
     // K16 dot/scale chains and needs more eligible warps to hide their latency.
     if (dtype == DType::Q4_KA) return MmqIssueCost{4.0, 12, 0};
-    if (dtype == DType::Q5_K) return MmqIssueCost{4.25, 12, 0};
+    if (dtype == DType::Q5_K || dtype == DType::Q5_KA) return MmqIssueCost{4.25, 12, 0};
     if (dtype == DType::Q6_A || dtype == DType::Q6_K) return MmqIssueCost{5.0, 20, 12};
     if (dtype == DType::Q8_A) return MmqIssueCost{3.5, 12, 0};
     return std::nullopt;

@@ -67,6 +67,8 @@
 
 需要 CMake 3.24+ 与 C++20 编译器。CUDA（`sm_80`–`sm_120`，Toolkit 12.0+；`sm_120` NVFP4 需 12.8+）与 Vulkan（`VULKAN_SDK` 与 `glslc`）为可选项。
 
+用 NVIDIA CUDA 12.9+ 为 `sm_120` 构建后，可在启动 FusionRT 前设置 `FUSIONRT_MXFP4_NATIVE=1`，为支持的 MXFP4 prefill 投影开启原生 FP4 MMA。它会把激活舍入到 FP4，可能改变生成的 token。由 FusionRT 分配 GGUF 权重 arena 时，符合条件的投影会额外保留一份预打包权重，供 prefill 重用。默认情况下，或设备和形状不支持时，MXFP4 仍使用 Q8_1 激活路径。
+
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j

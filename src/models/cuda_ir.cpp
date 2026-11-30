@@ -336,7 +336,15 @@ void execute_ir_graph_cuda(
                         if (!packed) {
                             if (use_fused && !verify && node.ple_projection &&
                                 try_dense_ple_prefill(ctx, in_p, w, out, rows, cols, node.input_cols, linear)) return;
-                            if (pos_dev && rows > 1 && w.dtype == DType::F32) {
+                            // Keep the SIMT/F32-activation fallback for BF16 PLE,
+                            // including the rows used by greedy verification.
+                            if (node.ple_projection && w.dtype == DType::BF16) {
+                                if constexpr (Observe) CudaLinearObservation::record(linear, CudaLinearExecution::Fp32Simt);
+                                for (int r = 0; r < rows; ++r)
+                                    cuda_ops::linear_w_bf16_f32(in_p + static_cast<size_t>(r) * node.input_cols,
+                                        w.ptr<uint16_t>(), out + static_cast<size_t>(r) * cols,
+                                        1, cols, node.input_cols, ctx.stream());
+                            } else if (pos_dev && rows > 1 && w.dtype == DType::F32) {
                                 for (int r = 0; r < rows; ++r)
                                     dispatch_linear(ctx, in_p + static_cast<size_t>(r) * node.input_cols, w,
                                         out + static_cast<size_t>(r) * cols, 1, cols, node.input_cols, use_fused, true, linear);
@@ -382,6 +390,13 @@ void execute_ir_graph_cuda(
                 };
                 if (pa.enabled && is_lm_head && M > 1) pa.lm_ms += time_cuda_fn(ctx.stream(), fn);
                 else fn();
+                break;
+            }
+            case OpKind::FUSED_RMSNORM_RESIDUAL: {
+                auto& out = get_out_buf(node.out, node.output_cols, rows);
+                cuda_ops::rmsnorm_residual_f32(bufs[node.inputs[1]].ptr<float>(), node.norm_weight->ptr<float>(),
+                    bufs[node.inputs[0]].ptr<float>(), out.ptr<float>(), rows, node.output_cols,
+                    node.norm_eps, node.output_scale, ctx.stream());
                 break;
             }
             case OpKind::ADD_RESIDUAL: {
@@ -707,6 +722,42 @@ void execute_ir_graph_cuda(
                 };
                 if (pa.enabled && M > 1) pa.gdn_ms += time_cuda_fn(ctx.stream(), run_gdn);
                 else run_gdn();
+                break;
+            }
+            case OpKind::GEMMA_PLE_PROJECT: {
+                const int width = node.input_cols, cols = node.output_cols, offset = node.layer_index * width;
+                const int stride = static_cast<int>(ple.shape[1]);
+                const auto gate = bufs[node.inputs[0]].ptr<float>();
+                const auto& w = *node.weight;
+                auto* out = get_out_buf(node.out, cols, rows).template ptr<float>();
+                if (use_fused && !verify && try_dense_ple_prefill(ctx, gate, w, out, rows, cols, width, linear,
+                    {ple.ptr<float>(), stride, offset})) break;
+                auto rewind = scratch.scoped_rewind();
+                if (use_fused && !verify && rows > 1 && rows <= 65535 && rows >= ctx.mmq_crossover_m() &&
+                    width % 32 == 0 && prefill_mmq(w.dtype)) {
+                    auto q8 = scratch.alloc_tensor({rows, width}, DType::Q8_1);
+                    cuda_ops::gemma_ple_gate_q8_1(gate, ple.ptr<float>(), q8.ptr(), rows, width, stride, offset, ctx.stream());
+                    cuda_ops::mmq_tuned_q8_1(q8.ptr(), w.ptr(), w.dtype, out, rows, cols, width, ctx.stream(),
+                                             ctx.cost_hardware(), &scratch);
+                    if constexpr (Observe) CudaLinearObservation::record(linear, CudaLinearExecution::Int8Tensor);
+                    break;
+                }
+                auto activated = cuda_scratch(ctx, {rows, width});
+                const auto* input = activated.ptr<float>();
+                cuda_ops::gemma_ple_gate_f32(gate, ple.ptr<float>(), activated.ptr<float>(), rows, width, stride, offset, ctx.stream());
+                if (use_fused && !verify && try_dense_ple_prefill(ctx, input, w, out, rows, cols, width, linear)) break;
+                if (w.dtype == DType::BF16) {
+                    if constexpr (Observe) CudaLinearObservation::record(linear, CudaLinearExecution::Fp32Simt);
+                    for (int r = 0; r < rows; ++r)
+                        cuda_ops::linear_w_bf16_f32(input + static_cast<size_t>(r) * width, w.ptr<uint16_t>(),
+                                                   out + static_cast<size_t>(r) * cols, 1, cols, width, ctx.stream());
+                } else if (pos_dev && rows > 1 && w.dtype == DType::F32) {
+                    for (int r = 0; r < rows; ++r)
+                        dispatch_linear(ctx, input + static_cast<size_t>(r) * width, w,
+                                        out + static_cast<size_t>(r) * cols, 1, cols, width, use_fused, true, linear);
+                } else {
+                    dispatch_linear(ctx, input, w, out, rows, cols, width, use_fused, verify, linear);
+                }
                 break;
             }
             case OpKind::GEMMA_PLE_GATE: {

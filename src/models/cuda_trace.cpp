@@ -15,10 +15,12 @@ const char* linear_compute_class(CudaLinearExecution execution) {
     switch (execution) {
         case CudaLinearExecution::Fp32Simt: return "fp32";
         case CudaLinearExecution::CublasSgemm: return "fp32";
+        case CudaLinearExecution::CublasBf16:
         case CudaLinearExecution::Bf16Tensor: return "bf16";
         case CudaLinearExecution::Fp16Tensor: return "fp16";
         case CudaLinearExecution::CublasFp16: return "fp16";
         case CudaLinearExecution::Int8Tensor: return "int8";
+        case CudaLinearExecution::Mxfp4Tensor: return "mxfp4";
         case CudaLinearExecution::Dp4a: return "dp4a";
         case CudaLinearExecution::Mixed: return "mixed";
         default: return "unknown";
@@ -53,12 +55,15 @@ static OpTiming operator_work(const IRNode& node, int rows, int pos, const CudaD
         execution = linear_execution == CudaLinearExecution::CublasFp16 ? "cublas_fp16" : "cuda_linear";
         if (linear_execution == CudaLinearExecution::CublasSgemm) execution = "cublas_sgemm";
         if (linear_execution == CudaLinearExecution::CublasBf16x9) execution = "cublas_bf16x9";
+        if (linear_execution == CudaLinearExecution::CublasBf16) execution = "cublas_bf16_pair";
         if (linear_execution == CudaLinearExecution::Int8Tensor) execution = packed_output ? "cuda_gated_mmq" : "cuda_mmq";
         if (linear_execution == CudaLinearExecution::Dp4a) execution = "cuda_dp4a";
+        if (linear_execution == CudaLinearExecution::Mxfp4Tensor) execution = "cuda_mxfp4_mma";
 
         const bool batched = observation.linear.batched;
         const bool mmq = linear_execution == CudaLinearExecution::Int8Tensor;
-        const bool q8 = mmq || linear_execution == CudaLinearExecution::Dp4a || packed_input;
+        const bool q8 = mmq || linear_execution == CudaLinearExecution::Dp4a ||
+                        linear_execution == CudaLinearExecution::Mxfp4Tensor || packed_input;
         if (w.hadamard_block) {
             const bool fused = observation.linear.fused_rotation;
             if (fused) work.kind += "_FWHT_Q8_1";
@@ -77,6 +82,7 @@ static OpTiming operator_work(const IRNode& node, int rows, int pos, const CudaD
             if (!packed_input) work.working_set_bytes += quantized;
         }
         if (mmq) work.kind += "_MMQ_INT8";
+        else if (linear_execution == CudaLinearExecution::Mxfp4Tensor) work.kind += "_MMQ_MXFP4";
         else if (batched) work.kind += "_BATCHED_GEMV_INT8";
         else if (q8) work.kind += "_GEMV_INT8";
         else if (m == 1) work.kind += "_GEMV";
@@ -84,6 +90,9 @@ static OpTiming operator_work(const IRNode& node, int rows, int pos, const CudaD
             work.bytes += 2 * sizeof(uint16_t) * m * k;
             if (w.dtype != DType::F16) work.bytes += 2 * sizeof(uint16_t) * n * k;
             work.kind += "_GEMM_FP16";
+        } else if (linear_execution == CudaLinearExecution::CublasBf16) {
+            work.bytes += 4 * sizeof(uint16_t) * (m + n) * k;
+            work.kind += "_GEMM_BF16";
         } else work.kind += "_LINEAR";
         if (packed_output) {
             const auto inter = n / 2;
@@ -125,9 +134,19 @@ static OpTiming operator_work(const IRNode& node, int rows, int pos, const CudaD
             norm(k, m, false);
             linear(*node.weight, false);
             break;
+        case OpKind::FUSED_RMSNORM_RESIDUAL:
+            work.working_set_bytes = f32 * (3 * m * n + n);
+            work.bytes = work.working_set_bytes + f32 * m * n;
+            work.flops = 6 * m * n;
+            break;
         case OpKind::ADD_RESIDUAL:
             work.bytes = work.working_set_bytes = 3 * f32 * m * n;
             work.flops = m * n;
+            break;
+        case OpKind::GEMMA_PLE_PROJECT:
+            work.bytes = work.working_set_bytes = f32 * m * k;
+            work.flops = 5 * m * k;
+            linear(*node.weight, true);
             break;
         case OpKind::GEMMA_PLE_GATE:
         case OpKind::GEGLU_INTERLEAVED:

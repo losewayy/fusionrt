@@ -1,6 +1,7 @@
 #include <cstring>
 
 #include "test_support.h"
+#include "fusionrt/repack.h"
 #include "../src/models/cuda_ir.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -138,6 +139,54 @@ void check_gated_ir(CudaContext& ctx, std::mt19937_64& rng, const Tensor& gate, 
     arena.reset(mark);
 }
 
+void check_repacked_q5(CudaContext& ctx, std::mt19937_64& rng) {
+    auto rewind = ctx.scratch_arena().scoped_rewind();
+    constexpr int M = 257, N = 149, K = 768;
+    HostTensor raw({N, K}, DType::Q5_K);
+    auto blocks = std::span(raw.data<BlockQ5_K>(), N * K / 256);
+    for (auto& b : blocks) {
+        for (auto& v : std::span(reinterpret_cast<uint8_t*>(&b), sizeof(b))) v = static_cast<uint8_t>(rng());
+        b.d = fp32_to_fp16(0.002f);
+        b.dmin = fp32_to_fp16(0.01f);
+    }
+    HostTensor packed({N, K}, DType::Q5_KA);
+    if (!repack::repack_matrix_blocks(raw.data<BlockQ5_K>(), DType::Q5_K,
+                                      packed.data<BlockQ5_KA>(), DType::Q5_KA, N, K))
+        throw std::runtime_error("Q5_KA repack failed");
+    const auto rw = ctx.upload(raw, false), pw = ctx.upload(packed, false);
+    const auto x = ctx.upload(rand_f32({M, K}, rng), false);
+    auto y = ctx.scratch_arena().alloc_tensor({M, N}, DType::F32);
+    auto q8 = ctx.scratch_arena().alloc_tensor({M, K}, DType::Q8_1);
+    const auto s = ctx.stream();
+    cuda_ops::quantize_x_q8_1(x.ptr<float>(), nullptr, nullptr, nullptr, q8.ptr(), M, K, 0.f, s);
+    auto compare = [&](const HostTensor& expected, int count, const char* which) {
+        const auto actual = ctx.download(y);
+        if (!(codec_rel_l2({actual.data<float>(), static_cast<size_t>(count)},
+                           {expected.data<float>(), static_cast<size_t>(count)}) < 2e-6))
+            throw std::runtime_error(which);
+    };
+    cuda_ops::mmq_q5_k_q8_1(q8.ptr(), rw.ptr(), y.ptr<float>(), M, N, K, s, ctx.cost_hardware());
+    const auto mmq = ctx.download(y);
+    cuda_ops::mmq_q5_ka_q8_1(q8.ptr(), pw.ptr(), y.ptr<float>(), M, N, K, s, ctx.cost_hardware());
+    compare(mmq, M * N, "Q5_KA MMQ vs GGUF Q5_K");
+    cuda_ops::gemv_q5_k_q8_1(q8.ptr(), rw.ptr(), y.ptr<float>(), N, K, s, ctx.preferred_gemv_geometry());
+    const auto gemv = ctx.download(y);
+    cuda_ops::gemv_q5_ka_q8_1(q8.ptr(), pw.ptr(), y.ptr<float>(), N, K, s, ctx.preferred_gemv_geometry());
+    compare(gemv, N, "Q5_KA DP4A vs GGUF Q5_K");
+    constexpr int batch = 5;
+    for (int row = 0; row < batch; ++row)
+        cuda_ops::gemv_q5_k_q8_1(q8.ptr<BlockQ8_1>() + row * (K / 32), rw.ptr(), y.ptr<float>() + row * N,
+                                N, K, s, ctx.preferred_gemv_geometry());
+    const auto batched = ctx.download(y);
+    cuda_ops::gemv_batched_q5_ka_q8_1(q8.ptr(), pw.ptr(), y.ptr<float>(), batch, N, K,
+                                     s, ctx.preferred_gemv_geometry());
+    compare(batched, batch * N, "Q5_KA batched DP4A vs GGUF Q5_K");
+    cuda_ops::fused_gemv_q5_k(x.ptr<float>(), rw.ptr(), y.ptr<float>(), 1, N, K, s);
+    const auto f32 = ctx.download(y);
+    cuda_ops::linear_q5_ka_f32(x.ptr<float>(), pw.ptr(), y.ptr<float>(), 1, N, K, s);
+    compare(f32, N, "Q5_KA F32 fallback vs GGUF Q5_K");
+}
+
 }  // namespace
 
 void test_wave_d_gated_mmq(CudaContext& ctx) {
@@ -146,6 +195,7 @@ void test_wave_d_gated_mmq(CudaContext& ctx) {
     const int crossover = ctx.mmq_crossover_m();
     ctx.set_mmq_crossover_m(4);
     std::mt19937_64 rng(502);
+    check_repacked_q5(ctx, rng);
     const auto down = make_gated_weight<BlockQ5_K>(ctx, rng, DType::Q5_K, kInput, kInter);
     auto check = [&]<class Block>(DType dtype) {
         const auto dtype_mark = arena.mark();
@@ -160,6 +210,7 @@ void test_wave_d_gated_mmq(CudaContext& ctx) {
     check.operator()<BlockQ4_K>(DType::Q4_K);
     check.operator()<BlockQ4_A>(DType::Q4_A);
     check.operator()<BlockQ5_K>(DType::Q5_K);
+    check.operator()<BlockQ5_KA>(DType::Q5_KA);
     check.operator()<BlockQ6_K>(DType::Q6_K);
     check.operator()<BlockQ6_A>(DType::Q6_A);
     check.operator()<BlockQ8_A>(DType::Q8_A);

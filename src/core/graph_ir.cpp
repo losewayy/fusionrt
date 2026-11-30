@@ -112,7 +112,7 @@ void MiniGraph::validate() const {
         const bool shared = node.op == OpKind::SHARED_Q8_PROJECTIONS;
         const bool linear = shared || node.op == OpKind::LINEAR || node.op == OpKind::FUSED_RMSNORM_LINEAR ||
                             node.op == OpKind::FUSED_ADD_RMSNORM_LINEAR || node.op == OpKind::SWIGLU_Q8_LINEAR ||
-                            node.op == OpKind::GEGLU_Q8_LINEAR;
+                            node.op == OpKind::GEGLU_Q8_LINEAR || node.op == OpKind::GEMMA_PLE_PROJECT;
         require(add_norm == (node.residual_out >= 0) && shared == (node.secondary_out >= 0) &&
                 shared == (node.secondary_weight != nullptr) &&
                 (!node.output_logits || (linear && node.out == output_value)));
@@ -142,6 +142,10 @@ void MiniGraph::validate() const {
         case OpKind::LINEAR:
             require(arity == 1 && width(0, node.input_cols));
             break;
+        case OpKind::FUSED_RMSNORM_RESIDUAL:
+            require(norm_weight(node.norm_weight, node.output_cols) &&
+                    std::isfinite(node.norm_eps) && node.norm_eps >= 0);
+            [[fallthrough]];
         case OpKind::ADD_RESIDUAL:
             require(arity == 2 && width(0, node.output_cols) && width(1, node.output_cols) &&
                     std::isfinite(node.output_scale));
@@ -186,6 +190,10 @@ void MiniGraph::validate() const {
         }
         case OpKind::MOE_FFN_BLOCK:
             require(arity == 1 && node.layer_index >= 0 && width(0, node.output_cols));
+            break;
+        case OpKind::GEMMA_PLE_PROJECT:
+            require(arity == 1 && node.layer_index >= 0 && node.input_cols == ple_width &&
+                    width(0, ple_width) && (int64_t{node.layer_index} + 1) * ple_width <= ple_cols);
             break;
         case OpKind::GEMMA_PLE_GATE:
             require(arity == 1 && node.layer_index >= 0 && node.output_cols == ple_width &&

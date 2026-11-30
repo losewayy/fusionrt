@@ -15,7 +15,7 @@ DType repacked_dtype_for(DType src_dtype, int out_features, int in_features, boo
 size_t repacked_nbytes(DType dst_dtype, int out_features, int in_features);
 
 // Converts contiguous row-major blocks without allocating. The host buffers
-// must have sufficient capacity and must not overlap. Q4_KA and Q6_A
+// must have sufficient capacity and must not overlap. Q4_KA, Q5_KA and Q6_A
 // destinations must be 16-byte aligned. Q6_A padding is written as zero.
 // An explicit conversion accepts any positive row count.
 bool repack_matrix_blocks(const void* src, DType src_dtype, void* dst, DType dst_dtype,

@@ -53,6 +53,13 @@ HostTensor packed_fixture(const CodecFixture& f, const std::vector<int64_t>& sha
             b[2] = 0x99;
             b[3] = 0x66;
         }
+        if (!reference_bits && f.type == DType::Q3_K) {
+            // The first Q3 weight has value -4 and subgroup scale -32.
+            b[0] &= 0xfe;
+            b[32] &= 0xfc;
+            b[96] &= 0xf0;
+            b[104] &= 0xfc;
+        }
         if (f.type == DType::MXFP4) b[0] = (reference_bits ? reference_exponents : op_exponents)[j % 4];
         else {
             const uint16_t h = (reference_bits ? reference_scales : op_scales)[j % 4];
@@ -555,9 +562,76 @@ static void test_wide_ptq_mmq(CudaContext& ctx) {
         throw std::runtime_error("Wide PTQ1_0 D4 MMQ must round like its AoS reference");
 }
 
+static void test_native_mxfp4(CudaContext& ctx, int M, int N) {
+    constexpr int K = 192;
+    auto& arena = ctx.scratch_arena();
+    auto rewind = arena.scoped_rewind();
+    const auto fixture = std::find_if(std::begin(codec_fixtures), std::end(codec_fixtures),
+        [](const CodecFixture& f) { return f.type == DType::MXFP4; });
+    const auto w = ctx.upload(packed_fixture(*fixture, {N, K}), false);
+    HostTensor input({M, K}, DType::Q8_1);
+    HostTensor reference({M, K}, DType::Q8_1);
+    constexpr int8_t values[] = {0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6};
+    for (int i = 0; i < M * (K / 32); ++i) {
+        auto& a = input.data<BlockQ8_1>()[i];
+        auto& b = reference.data<BlockQ8_1>()[i];
+        a.d = b.d = 0.5f * (1 << (i % 3));
+        for (int j = 0; j < 32; ++j) {
+            const int8_t v = values[(i * 7 + j * 3) % std::size(values)];
+            reinterpret_cast<int8_t*>(a.qs)[j] = v;
+            // E2M1 rounds 5 to 4 (nearest even) with the scale chosen by maxq=6.
+            reinterpret_cast<int8_t*>(b.qs)[j] = v == 5 ? 4 : v == -5 ? -4 : v;
+        }
+    }
+    const auto x = ctx.upload(input, false), ref = ctx.upload(reference, false);
+    auto actual = arena.alloc_tensor({M, N}, DType::F32);
+    auto expected = arena.alloc_tensor({M, N}, DType::F32);
+    if (!cuda_ops::try_mxfp4_native_q8_1(x.ptr(), w.ptr(), actual.ptr<float>(), M, N, K, arena, ctx.stream())) return;
+    cuda_ops::codec_mmq_q8_1(ref.ptr(), w.ptr(), DType::MXFP4, expected.ptr<float>(), M, N, K, ctx.stream());
+    const auto a = ctx.download(actual), e = ctx.download(expected);
+    const size_t count = static_cast<size_t>(M) * N;
+    require_codec_close(DType::MXFP4, "native FP4 MMA with rounded activations and tail tiles",
+                        {a.data<float>(), count}, {e.data<float>(), count});
+    auto* packed = arena.alloc(cuda_ops::mxfp4_native_weight_bytes(N, K));
+    cuda_ops::pack_mxfp4_native_weights(w.ptr(), packed, N, K, ctx.stream());
+    if (!cuda_ops::try_mxfp4_native_q8_1(x.ptr(), nullptr, actual.ptr<float>(), M, N, K,
+                                         arena, ctx.stream(), packed) || ctx.download(actual).storage != a.storage)
+        throw std::runtime_error("Prepacked MXFP4 changes the native projection output");
+    std::cout << "  [PASS] native sm_120f MXFP4 MMA vs rounded activation reference\n";
+}
+
+static void test_wide_codec_mmq(CudaContext& ctx) {
+    constexpr int M = 512, N = 4097, reference_rows = 65;
+    for (const auto& f : codec_fixtures) {
+        if (f.type != DType::IQ4_NL && f.type != DType::Q3_K && f.type != DType::IQ2_S) continue;
+        auto& arena = ctx.scratch_arena();
+        auto rewind = arena.scoped_rewind();
+        const int K = 3 * f.elements;
+        const auto w = ctx.upload(packed_fixture(f, {N, K}), false);
+        HostTensor input({M, K}, DType::F32);
+        const auto values = codec_input(M, K);
+        std::copy(values.begin(), values.end(), input.data<float>());
+        const auto x = ctx.upload(input, false);
+        auto q = arena.alloc_tensor({M, K}, DType::Q8_1);
+        auto wide = arena.alloc_tensor({M, N}, DType::F32);
+        auto narrow = arena.alloc_tensor({reference_rows, N}, DType::F32);
+        cuda_ops::quantize_x_q8_1(x.ptr<float>(), nullptr, nullptr, nullptr, q.ptr(), M, K, 0, ctx.stream());
+        cuda_ops::codec_mmq_q8_1(q.ptr(), w.ptr(), f.type, wide.ptr<float>(), M, N, K, ctx.stream(), ctx.cost_hardware());
+        cuda_ops::codec_mmq_q8_1(q.ptr(), w.ptr(), f.type, narrow.ptr<float>(), reference_rows, N, K,
+                                ctx.stream(), ctx.cost_hardware());
+        const auto actual = ctx.download(wide), expected = ctx.download(narrow);
+        constexpr size_t count = reference_rows * N;
+        require_codec_close(f.type, "wide MMQ vs narrow MMQ with tail tile",
+                            {actual.data<float>(), count}, {expected.data<float>(), count});
+    }
+}
+
 void test_cuda_codec_int8(CudaContext& ctx) {
     test_legacy_k32_mmq(ctx);
     test_wide_ptq_mmq(ctx);
+    test_wide_codec_mmq(ctx);
+    test_native_mxfp4(ctx, 67, 73);
+    test_native_mxfp4(ctx, 129, 131);
     auto& arena = ctx.scratch_arena();
     const auto mark = arena.mark();
     const int crossover = ctx.mmq_crossover_m();

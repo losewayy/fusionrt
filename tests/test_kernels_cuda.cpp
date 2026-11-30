@@ -1082,6 +1082,33 @@ void test_cuda_gemma_epilogues(CudaContext& ctx) {
     const auto mix_host = ctx.download(mixed), split_host = ctx.download(split);
     if (!std::equal(mix_host.data<float>(), mix_host.data<float>() + rows * width, split_host.data<float>()))
         throw std::runtime_error("Fused RMSNorm mix changes the split epilogue result");
+    cuda_ops::add_residual_f32(out.ptr<float>(), normalized.ptr<float>(), split.ptr<float>(), rows * width, ctx.stream());
+    cuda_ops::scale_f32(split.ptr<float>(), rows * width, output_scale, ctx.stream());
+    cuda_ops::rmsnorm_residual_f32(out.ptr<float>(), dw.ptr<float>(), out.ptr<float>(), mixed.ptr<float>(),
+                                 rows, width, eps, output_scale, ctx.stream());
+    if (ctx.download(mixed).storage != ctx.download(split).storage)
+        throw std::runtime_error("Fused RMSNorm residual changes the split epilogue result");
+    constexpr int out_cols = 7, stride = 2 * width + 3, offset = width + 3;
+    const auto ple = ctx.upload(rand_f32({rows, stride}, rng), false);
+    const auto bf16_w = arena.alloc_tensor({out_cols, width}, DType::BF16);
+    FUSIONRT_CUDA_CHECK(cudaMemsetAsync(bf16_w.ptr(), 0, bf16_w.nbytes(), ctx.stream()));
+    const auto x1 = arena.alloc_tensor({rows, 2 * width}, DType::BF16);
+    const auto x2 = arena.alloc_tensor({rows, 2 * width}, DType::BF16);
+    const auto w1 = arena.alloc_tensor({out_cols, 2 * width}, DType::BF16);
+    const auto w2 = arena.alloc_tensor({out_cols, 2 * width}, DType::BF16);
+    cuda_ops::gemma_ple_gate_f32(out.ptr<float>(), ple.ptr<float>(), mixed.ptr<float>(),
+                                rows, width, stride, offset, ctx.stream());
+    const auto packed_ref = arena.alloc_tensor({rows, width}, DType::Q8_1);
+    cuda_ops::quantize_x_q8_1(mixed.ptr<float>(), nullptr, nullptr, nullptr, packed_ref.ptr(), rows, width, 0.f, ctx.stream());
+    cuda_ops::gemma_ple_gate_q8_1(out.ptr<float>(), ple.ptr<float>(), q8.ptr(), rows, width, stride, offset, ctx.stream());
+    if (ctx.download(q8).storage != ctx.download(packed_ref).storage)
+        throw std::runtime_error("Gated Q8_1 changes the split projection input");
+    cuda_ops::pack_bf16_gemm_pair(mixed.ptr<float>(), bf16_w.ptr<uint16_t>(), x1.ptr<uint16_t>(), w1.ptr<uint16_t>(),
+                                  rows, out_cols, width, ctx.stream());
+    cuda_ops::pack_gated_bf16_gemm_pair(out.ptr<float>(), bf16_w.ptr<uint16_t>(), x2.ptr<uint16_t>(), w2.ptr<uint16_t>(),
+                                        rows, out_cols, width, ple.ptr<float>(), stride, offset, ctx.stream());
+    if (ctx.download(x1).storage != ctx.download(x2).storage || ctx.download(w1).storage != ctx.download(w2).storage)
+        throw std::runtime_error("Gated BF16 pair changes the split projection input");
     cuda_ops::softcap_f32(normalized.ptr<float>(), rows * width, cap, ctx.stream());
     for (auto& x : post) x = cap * std::tanh(x / cap);
     host = ctx.download(normalized);

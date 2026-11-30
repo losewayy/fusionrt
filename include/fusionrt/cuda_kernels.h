@@ -23,6 +23,8 @@ void rmsnorm_f32(const float* x, const float* weight, float* y,
                  int rows, int cols, float eps, cudaStream_t stream);
 void rmsnorm_mix_f32(const float* x, const float* weight, float* inout, int rows, int cols,
                      float eps, float input_scale, float output_scale, cudaStream_t stream);
+void rmsnorm_residual_f32(const float* x, const float* weight, const float* residual, float* out,
+                          int rows, int cols, float eps, float output_scale, cudaStream_t stream);
 
 void linear_f32(const float* x, const float* w, float* y,
                 int M, int N, int K, cudaStream_t stream);
@@ -51,6 +53,8 @@ void kv_append_f32(const float* k_in, const float* v_in,
 void scale_f32(float* x, int n, float scale, cudaStream_t stream);
 void gemma_ple_gate_f32(const float* gate, const float* inputs, float* out,
                        int rows, int width, int input_stride, int input_offset, cudaStream_t stream);
+void gemma_ple_gate_q8_1(const float* gate, const float* inputs, void* out,
+                        int rows, int width, int input_stride, int input_offset, cudaStream_t stream);
 void softcap_f32(float* x, int n, float cap, cudaStream_t stream);
 void geglu_f32(const float* gate, const float* up, float* out, int64_t n, cudaStream_t stream);
 void geglu_interleaved_f32(const float* gate_up, float* out, int rows, int inter_dim, cudaStream_t stream);
@@ -73,6 +77,11 @@ void gemv_q4_ka_q8_1(const void* x, const void* w, float* y, int N, int K, cudaS
                      GemvGeometry geometry = {});
 void gemv_q6_a_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
                      GemvGeometry geometry = {});
+void gemv_q5_ka_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
+                      GemvGeometry geometry);
+void gemv_batched_q5_ka_q8_1(const void* x, const void* w, float* y, int M, int N, int K,
+                              cudaStream_t stream, GemvGeometry geometry);
+void linear_q5_ka_f32(const float* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream);
 void gemv_q5_k_q8_1(const void* x_q8, const void* w_q5_k, float* y, int N, int K, cudaStream_t stream,
                    GemvGeometry geometry = {});
 
@@ -98,6 +107,8 @@ void mmq_q4_ka_q8_1(const void* x, const void* w, float* y, int M, int N, int K,
                      const CostHardware& hw = {});
 void mmq_q6_a_q8_1(const void* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream,
                      const CostHardware& hw = {});
+void mmq_q5_ka_q8_1(const void* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream,
+                     const CostHardware& hw);
 void mmq_q5_k_q8_1(const void* x_q8, const void* w, float* y, int M, int N, int K, cudaStream_t stream,
                      const CostHardware& hw = {});
 void mmq_tuned_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,
@@ -164,6 +175,13 @@ struct alignas(16) BlockQ8MmqD4 {
 static_assert(sizeof(BlockQ8MmqD4) == 144);
 void hadamard_pack_mmq_q8(const float* x, const float* norm, const int8_t* signs, BlockQ8MmqD4* out,
                           int rows, int cols, int block, float eps, int head_dim, int key_heads, cudaStream_t stream);
+bool mxfp4_native_enabled();
+bool mxfp4_native_supported();
+size_t mxfp4_native_weight_bytes(int N, int K);
+void pack_mxfp4_native_weights(const void* weight, void* packed, int N, int K, cudaStream_t stream);
+// Rounds activations to MXFP4 before MMA. Returns false on unsupported configurations.
+bool try_mxfp4_native_q8_1(const void* x, const void* weight, float* out, int M, int N, int K,
+                          CudaArena& scratch, cudaStream_t stream, const void* prepacked = nullptr);
 void codec_mmq_q8_1(const void* x, const void* weight, DType dtype, float* out,
                      int M, int N, int K, cudaStream_t stream, const CostHardware& hw = {},
                      Q8Layout layout = Q8Layout::LegacyAoS);
@@ -328,6 +346,10 @@ void fused_gemv_q8_a(const float* x, const void* w_q8_a, float* y,
 
 // Prefill cuBLAS FP16 Tensor Core helpers (M >= 16)
 void dequantize_to_f16(const void* w, DType dt, uint16_t* out_f16, int N, int K, cudaStream_t stream);
+void pack_bf16_gemm_pair(const float* x, const uint16_t* w, uint16_t* x_pair, uint16_t* w_pair,
+                         int M, int N, int K, cudaStream_t stream);
+void pack_gated_bf16_gemm_pair(const float* x, const uint16_t* w, uint16_t* x_pair, uint16_t* w_pair,
+                               int M, int N, int K, const float* input, int stride, int offset, cudaStream_t stream);
 void rmsnorm_or_copy_to_f16(const float* x, const float* norm_w, uint16_t* out_f16,
                             int M, int K, float eps, cudaStream_t stream);
 void cublas_linear_f16_f32(cublasHandle_t handle, const uint16_t* x_f16, const uint16_t* w_f16,

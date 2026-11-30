@@ -9,7 +9,7 @@ namespace fusionrt {
 
 enum class CudaLinearExecution {
     Unobserved, Fp32Simt, Fp16Tensor, Bf16Tensor, CublasFp16, CublasSgemm, CublasBf16x9,
-    Int8Tensor, Dp4a, Mixed
+    Int8Tensor, Dp4a, Mixed, CublasBf16, Mxfp4Tensor
 };
 
 struct CudaLinearObservation {
@@ -33,8 +33,13 @@ bool use_batched_q8_1(const CudaContext& ctx, const Tensor& w, int rows, int col
 bool use_hadamard_q8_1(const CudaContext& ctx, const Tensor& w, int rows, bool use_fused, bool verify);
 void dispatch_linear(CudaContext& ctx, const float* x, const Tensor& w, float* y, int M, int N, int K,
                      bool use_fused, bool verify = false, CudaLinearObservation* observed = nullptr);
+struct Bf16PairGate {
+    const float* input = nullptr;
+    int stride = 0;
+    int offset = 0;
+};
 bool try_dense_ple_prefill(CudaContext& ctx, const float* x, const Tensor& w, float* y, int M, int N, int K,
-                           CudaLinearObservation* observed = nullptr);
+                           CudaLinearObservation* observed = nullptr, Bf16PairGate gate = {});
 void dispatch_rmsnorm_linear(CudaContext& ctx, const float* x, const Tensor& norm_w, const Tensor& w,
                              float* y, int M, int N, int K, float eps, bool use_fused, bool verify = false, CudaLinearObservation* observed = nullptr);
 void dispatch_add_rmsnorm_linear(CudaContext& ctx, const float* a, const float* b,

@@ -71,6 +71,8 @@ static bool try_q8_1_linear(CudaContext& ctx, const float* x, const float* res_b
     if (gemv) gemv(q8, w.ptr(), y, N, K, ctx.stream(), ctx.preferred_gemv_geometry());
     else if (mmq) cuda_ops::mmq_tuned_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), ctx.cost_hardware(),
                                           verify ? nullptr : &arena);
+    else if (w.dtype == DType::Q5_KA)
+        cuda_ops::gemv_batched_q5_ka_q8_1(q8, w.ptr(), y, M, N, K, ctx.stream(), ctx.preferred_gemv_geometry());
     else launched = cuda_ops::gemv_batched_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(),
                                                 {ctx.preferred_gemv_geometry().warps, 1}, false);
     if (launched && observed) {
@@ -128,9 +130,40 @@ static bool try_cublas_prefill(CudaContext& ctx, const float* x, const float* no
 }
 
 bool try_dense_ple_prefill(CudaContext& ctx, const float* x, const Tensor& w, float* y, int M, int N, int K,
-                           CudaLinearObservation* observed) {
+                           CudaLinearObservation* observed, Bf16PairGate gate) {
     const auto handle = ctx.cublas();
-    if (M < 32 || w.dtype != DType::F32 || !handle) return false;
+    if (M < 32 || !handle) return false;
+    if (w.dtype == DType::BF16) {
+        auto& arena = ctx.scratch_arena();
+        if (K <= 0 || K % 8 || K > INT_MAX / 2) return false;
+        const int pair_k = 2 * K;
+        const size_t input_count = static_cast<size_t>(M) * pair_k;
+        const size_t weight_count = static_cast<size_t>(N) * pair_k;
+        const size_t aligned = detail::checked_align_up(arena.used(), size_t{256});
+        if (aligned > arena.capacity() || input_count + weight_count > (arena.capacity() - aligned) / sizeof(uint16_t))
+            return false;
+        auto rewind = arena.scoped_rewind();
+        auto* input = static_cast<uint16_t*>(arena.alloc((input_count + weight_count) * sizeof(uint16_t)));
+        auto* weights = input + input_count;
+        // [x_hi, x_residual] times [w, w]^T uses one FP32 accumulation,
+        // without rounding a full-precision activation to a single BF16.
+        if (gate.input) {
+            cuda_ops::pack_gated_bf16_gemm_pair(x, w.ptr<uint16_t>(), input, weights, M, N, K,
+                                                gate.input, gate.stride, gate.offset, ctx.stream());
+        } else {
+            cuda_ops::pack_bf16_gemm_pair(x, w.ptr<uint16_t>(), input, weights, M, N, K, ctx.stream());
+        }
+        const float one = 1.f, zero = 0.f;
+        const auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, pair_k, &one,
+            weights, CUDA_R_16BF, pair_k, input, CUDA_R_16BF, pair_k, &zero,
+            y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH) return false;
+        if (status != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("cuBLAS BF16 PLE GEMM failed with status " + std::to_string(static_cast<int>(status)));
+        CudaLinearObservation::record(observed, CudaLinearExecution::CublasBf16);
+        return true;
+    }
+    if (w.dtype != DType::F32 || gate.input) return false;
     const float one = 1.f, zero = 0.f;
     auto status = CUBLAS_STATUS_NOT_SUPPORTED;
 #if CUBLAS_VER_MAJOR >= 13
@@ -225,8 +258,13 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
             }
         }
         if (mmq) {
-            CudaLinearObservation::record(observed, CudaLinearExecution::Int8Tensor);
-            cuda_ops::codec_mmq_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), ctx.cost_hardware());
+            if (w.dtype == DType::MXFP4 && cuda_ops::mxfp4_native_enabled() &&
+                cuda_ops::try_mxfp4_native_q8_1(q8, w.ptr(), y, M, N, K, arena, ctx.stream(), w.mxfp4_panel)) {
+                CudaLinearObservation::record(observed, CudaLinearExecution::Mxfp4Tensor);
+            } else {
+                CudaLinearObservation::record(observed, CudaLinearExecution::Int8Tensor);
+                cuda_ops::codec_mmq_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), ctx.cost_hardware());
+            }
         } else {
             auto* scratch = bytes ? static_cast<int*>(arena.alloc(bytes)) : nullptr;
             CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
@@ -310,6 +348,9 @@ void dispatch_linear(CudaContext& ctx, const float* x, const Tensor& w, float* y
         cuda_ops::linear_repacked_k_f32(x, w.ptr(), w.dtype, y, M, N, K, ctx.stream());
     } else if (w.dtype == DType::Q4_K) {
         cuda_ops::fused_gemv_q4_k(x, w.ptr(), y, M, N, K, ctx.stream());
+    } else if (w.dtype == DType::Q5_KA) {
+        CudaLinearObservation::record(observed, CudaLinearExecution::Fp32Simt);
+        cuda_ops::linear_q5_ka_f32(x, w.ptr(), y, M, N, K, ctx.stream());
     } else if (w.dtype == DType::Q5_K) {
         cuda_ops::fused_gemv_q5_k(x, w.ptr(), y, M, N, K, ctx.stream());
     } else if (w.dtype == DType::Q6_K) {
