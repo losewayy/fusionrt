@@ -312,8 +312,39 @@ static void test_legacy_k32_mmq(CudaContext& ctx) {
     arena.reset(mark);
 }
 
+static void test_wide_ptq_mmq(CudaContext& ctx) {
+    constexpr int M = 129, N = 257, K = 384;
+    const auto fixture = std::find_if(std::begin(codec_fixtures), std::end(codec_fixtures),
+                                      [](const auto& f) { return f.type == DType::PTQ1_0; });
+    auto& arena = ctx.scratch_arena();
+    auto mark = arena.scoped_rewind();
+    const auto w = ctx.upload(packed_fixture(*fixture, {N, K}), false);
+    HostTensor host({M, K}, DType::F32);
+    const auto values = codec_input(M, K);
+    std::copy(values.begin(), values.end(), host.data<float>());
+    const auto x = ctx.upload(host, false);
+    const auto q = arena.alloc_tensor({M, K}, DType::Q8_1);
+    const auto narrow = arena.alloc_tensor({M, N}, DType::F32), wide = arena.alloc_tensor({M, N}, DType::F32);
+    auto hw = ctx.cost_hardware();
+    hw.sm_count = 0;
+    if (use_wide_codec_mmq(DType::PTQ1_0, M, N, hw))
+        throw std::runtime_error("Wide PTQ tile selection requires a known SM count");
+    cuda_ops::quantize_x_q8_1(x.ptr<float>(), nullptr, nullptr, nullptr, q.ptr(), M, K, 0.f, ctx.stream());
+    cuda_ops::codec_mmq_q8_1(q.ptr(), w.ptr(), DType::PTQ1_0, narrow.ptr<float>(), M, N, K, ctx.stream(), hw);
+    hw.sm_count = 2;
+    CudaGraphExec graph;
+    graph.capture(ctx.stream(), [&] {
+        cuda_ops::codec_mmq_q8_1(q.ptr(), w.ptr(), DType::PTQ1_0, wide.ptr<float>(), M, N, K, ctx.stream(), hw);
+    });
+    graph.launch(ctx.stream());
+    const auto a = ctx.download(narrow), b = ctx.download(wide);
+    if (!std::equal(a.bytes().begin(), a.bytes().end(), b.bytes().begin()))
+        throw std::runtime_error("Wide PTQ1_0 MMQ must round like the narrow tile");
+}
+
 void test_cuda_codec_int8(CudaContext& ctx) {
     test_legacy_k32_mmq(ctx);
+    test_wide_ptq_mmq(ctx);
     auto& arena = ctx.scratch_arena();
     const auto mark = arena.mark();
     const int crossover = ctx.mmq_crossover_m();

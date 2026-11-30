@@ -198,7 +198,7 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
         }
         if (mmq) {
             CudaLinearObservation::record(observed, CudaLinearExecution::Int8Tensor);
-            cuda_ops::codec_mmq_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream());
+            cuda_ops::codec_mmq_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), ctx.cost_hardware());
         } else {
             auto* scratch = bytes ? static_cast<int*>(arena.alloc(bytes)) : nullptr;
             CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);

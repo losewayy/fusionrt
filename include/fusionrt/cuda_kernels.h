@@ -170,7 +170,7 @@ void codec_gemv_q8_1(const void* x, const void* weight, DType dtype, float* out,
                      int M, int N, int K, cudaStream_t stream, int* verification_scratch,
                      const float* quantize_rows = nullptr);
 void codec_mmq_q8_1(const void* x, const void* weight, DType dtype, float* out,
-                     int M, int N, int K, cudaStream_t stream);
+                     int M, int N, int K, cudaStream_t stream, const CostHardware& hw = {});
 void codec_dequant_tile_f16(const void* weight, DType dtype, uint16_t* out,
                              int first_row, int rows, int cols, cudaStream_t stream, float weight_scale = 1.f);
 

@@ -1296,6 +1296,26 @@ static void test_wave_d_fused_projection(CudaContext& ctx) {
     codec.hadamard_block = block;
     codec.hadamard_signs = dev_signs;
     const auto expected_out = arena.alloc_tensor({max_rows, N}, DType::F32);
+    {
+        const auto other = arena.alloc_tensor({max_rows, K}, DType::Q8_1);
+        for (const bool normalize : {false, true}) {
+            auto rotate = [&](const float* in, void* out, int rows) {
+                if (normalize) {
+                    cuda_ops::fused_rmsnorm_hadamard_q8_1(in, norm.ptr<float>(), dev_signs, out, rows, K, block,
+                                                          eps, ctx.stream());
+                } else {
+                    cuda_ops::blockwise_hadamard_q8_1(in, dev_signs, out, rows, K, block, ctx.stream(), false, 32, 2);
+                }
+            };
+            rotate(x.ptr<float>(), q.ptr(), max_rows);
+            for (int row = 0; row < max_rows; ++row)
+                rotate(x.ptr<float>() + row * K, other.ptr<BlockQ8_1>() + row * K / 32, 1);
+            const auto a = ctx.download(q), b = ctx.download(other);
+            if (!std::equal(a.bytes().begin(), a.bytes().end(), b.bytes().begin()))
+                throw std::runtime_error(normalize ? "Signed FWHT with RMS changed Q8_1 bytes" :
+                                                     "Signed FWHT with head permutation changed Q8_1 bytes");
+        }
+    }
     const auto scratch_mark = arena.mark();
     for (const int rows : {1, max_rows}) for (const bool with_norm : {false, true}) {
         const float* scale = with_norm ? norm.ptr<float>() : nullptr;

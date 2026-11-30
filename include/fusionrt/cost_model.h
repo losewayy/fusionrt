@@ -375,6 +375,13 @@ inline MoeKvPlacement select_moe_kv_precision(std::span<const MoeLayerCost> laye
     return select_moe_kv_precision(layers, available, arena_limit, f16_bytes, q8_bytes, hw, dispatch_us, {}, false);
 }
 
+inline bool use_wide_codec_mmq(DType dtype, int m, int n, const CostHardware& hw) {
+    // Wide PTQ tiles reuse the same ternary expansion across more queries.
+    // Keep the small tile if a wide grid cannot fill one wave.
+    return dtype == DType::PTQ1_0 && hw.sm_count > 0 && m >= 128 && n >= 128 &&
+           int64_t{m / 128} * (n / 128) >= hw.sm_count;
+}
+
 #define FUSIONRT_MMQ_TILES(X) \
     X(M16N32, 0, "m16n32k256-w1x1-s2", 16, 32, 1, 1, 8, 2) \
     X(M32N32, 1, "m32n32k256-w2x1-s2", 32, 32, 2, 1, 8, 2) \

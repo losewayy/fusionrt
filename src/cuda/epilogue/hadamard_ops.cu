@@ -5,6 +5,13 @@ namespace fusionrt::cuda_ops {
 
 namespace {
 
+__device__ int hadamard_source(int col, int cols, int head_dim, int key_heads) {
+    if (!key_heads) return col;
+    // The recurrent state is tiled by repeat; the folded projection groups by key head.
+    const int repeats = cols / head_dim / key_heads, head = col / head_dim;
+    return (head % repeats * key_heads + head / repeats) * head_dim + col % head_dim;
+}
+
 template<bool Normalize, bool Quantize = false>
 __global__ void k_hadamard(const float* x, const float* weight, const int8_t* signs,
                            void* out, int cols, int block, float eps, bool inverse,
@@ -28,14 +35,7 @@ __global__ void k_hadamard(const float* x, const float* weight, const int8_t* si
         const int start = group * block;
         for (int i = threadIdx.x; i < block; i += blockDim.x) {
             const int col = start + i;
-            int src = col;
-            if (key_heads) {
-                // The GDN state is tiled by repeat, while the folded SSM projection groups repeats by key head.
-                const int repeats = cols / head_dim / key_heads;
-                const int head = col / head_dim;
-                src = (head % repeats * key_heads + head / repeats) * head_dim + col % head_dim;
-            }
-            float v = x[src];
+            float v = x[hadamard_source(col, cols, head_dim, key_heads)];
             if constexpr (Normalize) v *= inv_rms * weight[col];
             values[i] = signs && !inverse ? v * signs[col] : v;
         }
@@ -60,6 +60,87 @@ __global__ void k_hadamard(const float* x, const float* weight, const int8_t* si
             }
         }
         __syncthreads();
+    }
+}
+
+template <int Block, bool Normalize>
+__global__ void k_hadamard_warp_q8(const float* x, const float* weight, const int8_t* signs, BlockQ8_1* out,
+                                   int cols, int total_groups, float scale_arg, float eps, bool inverse,
+                                   int head_dim, int key_heads) {
+    constexpr int values_per_lane = Block / 32;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int groups = cols / Block;
+    const int index = blockIdx.x * (blockDim.x / 32) + warp;
+    if constexpr (!Normalize) if (index >= total_groups) return;
+    const int row = Normalize ? blockIdx.x : index / groups;
+    x += static_cast<int64_t>(row) * cols;
+    out += static_cast<int64_t>(row) * (cols / 32);
+    float inv_rms = 1.f;
+    if constexpr (Normalize) {
+        __shared__ float reduction[32];
+        float sum = 0.f;
+        for (int i = threadIdx.x; i < cols; i += blockDim.x) sum += x[i] * x[i];
+        inv_rms = rsqrtf(block_reduce_sum(sum, reduction) / cols + eps);
+    }
+    const int first = Normalize ? warp : index % groups;
+    const int last = Normalize ? groups : first + 1;
+    const float scale = rsqrtf(scale_arg);
+    for (int group = first; group < last; group += blockDim.x / 32) {
+        float values[values_per_lane];
+        #pragma unroll
+        for (int i = 0; i < values_per_lane; ++i) {
+            const int col = group * Block + i * 32 + lane;
+            float v = x[hadamard_source(col, cols, head_dim, key_heads)];
+            if constexpr (Normalize) v *= inv_rms * weight[col];
+            values[i] = signs && !inverse ? v * signs[col] : v;
+        }
+        #pragma unroll
+        for (int span = 1; span < 32; span *= 2) {
+            #pragma unroll
+            for (int i = 0; i < values_per_lane; ++i) {
+                const float other = __shfl_xor_sync(0xffffffffu, values[i], span);
+                const bool upper = (lane & span) != 0;
+                values[i] = upper ? other - values[i] : values[i] + other;
+            }
+        }
+        #pragma unroll
+        for (int span = 1; span < values_per_lane; span *= 2) {
+            #pragma unroll
+            for (int i = 0; i < values_per_lane; ++i) if (!(i & span)) {
+                const float a = values[i], b = values[i + span];
+                values[i] = a + b;
+                values[i + span] = a - b;
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < values_per_lane; ++i) {
+            const int col = group * Block + i * 32 + lane;
+            const float v = values[i] * scale * (signs && inverse ? signs[col] : 1);
+            store_q8_1(v + 0.f, out + col / 32);
+        }
+    }
+}
+
+template <bool Normalize>
+bool launch_hadamard_warp_q8(const float* x, const float* weight, const int8_t* signs, void* out,
+                             int rows, int cols, int block, int groups, float eps, bool inverse,
+                             int head_dim, int key_heads, cudaStream_t stream) {
+    if (rows < 16) return false;
+    auto launch = [&]<int Block>() {
+        // Keep the RMS reduction order of the original kernel.
+        constexpr int threads = Normalize ? std::min(256, Block / 2) : 128;
+        const int grid = Normalize ? rows : 1 + (groups - 1) / (threads / 32);
+        k_hadamard_warp_q8<Block, Normalize><<<grid, threads, 0, stream>>>(x, weight, signs,
+            static_cast<BlockQ8_1*>(out), cols, groups, static_cast<float>(block), eps, inverse, head_dim, key_heads);
+        return true;
+    };
+    switch (block) {
+        case 64: return launch.template operator()<64>();
+        case 128: return launch.template operator()<128>();
+        case 256: return launch.template operator()<256>();
+        case 512: return launch.template operator()<512>();
+        case 1024: return launch.template operator()<1024>();
+        default: return false;
     }
 }
 
@@ -94,6 +175,8 @@ void blockwise_hadamard_q8_1(const float* x, const int8_t* signs, void* q8_out, 
                              int block, cudaStream_t stream, bool inverse, int head_dim, int key_heads) {
     if (x == q8_out) throw std::invalid_argument("CUDA Hadamard Q8_1 output must be separate");
     const int groups = hadamard_groups(rows, cols, block, inverse, false, head_dim, key_heads);
+    if (launch_hadamard_warp_q8<false>(x, nullptr, signs, q8_out, rows, cols, block, groups, 0.f,
+                                      inverse, head_dim, key_heads, stream)) return;
     k_hadamard<false, true><<<groups, std::min(256, block / 2), 0, stream>>>(
         x, nullptr, signs, q8_out, cols, block, 0.0f, inverse, head_dim, key_heads, rows != 1 || cols < 1024);
 }
@@ -102,6 +185,8 @@ void fused_rmsnorm_hadamard_q8_1(const float* x, const float* weight, const int8
                                  int rows, int cols, int block, float eps, cudaStream_t stream) {
     validate_hadamard_shape(rows, cols, block);
     if (x == q8_out) throw std::invalid_argument("CUDA Hadamard Q8_1 output must be separate");
+    if (launch_hadamard_warp_q8<true>(x, weight, signs, q8_out, rows, cols, block, 0, eps,
+                                     false, 0, 0, stream)) return;
     k_hadamard<true, true><<<rows, std::min(256, block / 2), 0, stream>>>(
         x, weight, signs, q8_out, cols, block, eps, false, 0, 0, rows != 1 || cols < 1024);
 }
