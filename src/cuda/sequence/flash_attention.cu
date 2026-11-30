@@ -889,8 +889,10 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
         max_splits, fixed_splits, kv_len_dev != nullptr, q8_out != nullptr, kv_dtype, cache, sliding_window);
     const bool write_partials = num_splits > 1 || q8_out;
     const bool paged_f16 = kv_dtype == DType::F16 && cache.pages;
+    // Keep the split-K reduction order for wide mixed caches.
+    const bool grouped_wide = head_dim == 512 && (paged_f16 || (kv_dtype == DType::Q8_0 && cache.pages));
     const bool grouped_kernel = kv_dtype != DType::F32 && num_splits > 1 && group <= 8 &&
-        (head_dim == 64 || head_dim == 128 || head_dim == 256 || (cache.pages && head_dim == 512));
+        (head_dim == 64 || head_dim == 128 || head_dim == 256 || grouped_wide);
     const int tile = paged_f16 && grouped_kernel ? (long_paged_f16 ? 32 : head_dim == 512 ? 8 : 16) : 1;
     int threads = std::min(1024, std::max(32, ((head_dim + 31) / 32) * 32));
     size_t smem_bytes = (32 + static_cast<size_t>(head_dim)) * sizeof(float);
@@ -937,7 +939,7 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
                 if (head_dim == 64) grouped.template operator()<64>();
                 else if (head_dim == 128) grouped.template operator()<128>();
                 else if (head_dim == 256) grouped.template operator()<256>();
-                else grouped.template operator()<512>();
+                else if constexpr (!std::is_same_v<Cache, uint8_t>) grouped.template operator()<512>();
                 return;
             }
         }
@@ -1089,7 +1091,7 @@ void gqa_prefill_online_f32(const float* q, int q_stride, CudaKvView cache, floa
     else if (head_dim == 512) {
         if (cache.dtype == DType::F16) launch.template operator()<512, 2, half>();
         else if (cache.dtype == DType::Q8_0) launch.template operator()<512, 4, int8_t>();
-        else if (cache.dtype == DType::K8V4) launch.template operator()<512, 4, uint8_t>();
+        // Keep FP32 staging for wide mixed caches; FP16 staging can change generation.
         else gqa_prefill_causal_f32(q, nullptr, nullptr, out, rows, q_heads, kv_heads, head_dim, start_pos, 0,
                                    scale, stream, q_stride, cache.dtype, cache, sliding_window, true, nullptr);
     }
