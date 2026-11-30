@@ -183,6 +183,17 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
     const bool fused_rotation = (allow_codebook_mmq || codec_int8) &&
         use_hadamard_q8_1(ctx, w, M, use_fused, verify);
     if (observed) observed->fused_rotation = fused_rotation;
+    if (mmq && fused_rotation && w.dtype == DType::PTQ1_0 && K % 128 == 0 &&
+        w.hadamard_block >= 64 && w.hadamard_block <= 1024) {
+        auto* packed = static_cast<cuda_ops::BlockQ8MmqD4*>(arena.alloc(
+            static_cast<size_t>(M) * (K / 128) * sizeof(cuda_ops::BlockQ8MmqD4)));
+        cuda_ops::hadamard_pack_mmq_q8(x, norm, w.hadamard_signs, packed, M, K, w.hadamard_block, eps,
+                                      w.hadamard_head_dim, w.hadamard_key_heads, ctx.stream());
+        cuda_ops::codec_mmq_q8_1(packed, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), ctx.cost_hardware(), Q8Layout::MmqD4);
+        CudaLinearObservation::record(observed, CudaLinearExecution::Int8Tensor);
+        arena.reset(mark);
+        return;
+    }
     if (w.hadamard_block && !fused_rotation) {
         auto rotated = cuda_scratch(ctx, {M, K});
         if (norm) {
@@ -259,7 +270,7 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
 
 void dispatch_linear(CudaContext& ctx, const float* x, const Tensor& w, float* y, int M, int N, int K,
                      bool use_fused, bool verify, CudaLinearObservation* observed) {
-    if (is_weight_codec_dtype(w.dtype)) {
+    if (is_weight_codec_dtype(w.dtype) || (w.dtype == DType::Q2_K && use_codec_mmq(ctx, M, use_fused && !verify))) {
         codec_linear(ctx, x, nullptr, w, y, M, N, K, 0.0f, use_fused, verify, observed);
         return;
     }
@@ -313,7 +324,7 @@ void dispatch_linear(CudaContext& ctx, const float* x, const Tensor& w, float* y
 
 void dispatch_rmsnorm_linear(CudaContext& ctx, const float* x, const Tensor& norm_w, const Tensor& w,
                              float* y, int M, int N, int K, float eps, bool use_fused, bool verify, CudaLinearObservation* observed) {
-    if (is_weight_codec_dtype(w.dtype)) {
+    if (is_weight_codec_dtype(w.dtype) || (w.dtype == DType::Q2_K && use_codec_mmq(ctx, M, use_fused && !verify))) {
         codec_linear(ctx, x, norm_w.ptr<float>(), w, y, M, N, K, eps, use_fused, verify, observed);
         return;
     }
@@ -440,15 +451,19 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     int32_t* cold_order = nullptr;
     Tensor moe_out = cuda_scratch(ctx, {M, H});
     const int batch_min = std::max(16, ctx.mmq_crossover_m());
-    bool group_hot = allow_grouped && use_fused && M >= batch_min && base > 0 && topk_idx.numel() <= INT_MAX &&
-        H % 256 == 0 && I % 256 == 0 &&
-        !gate_scale.data && !up_scale.data && prefill_mmq(gpu_gate_up_w.dtype) && prefill_mmq(gpu_down_w.dtype) &&
+    const bool tuned_experts = prefill_mmq(gpu_gate_up_w.dtype) && prefill_mmq(gpu_down_w.dtype) &&
         (!gpu_up_w.data || prefill_mmq(gpu_up_w.dtype));
+    const auto supports_group = [](const Tensor& w) {
+        return !w.hadamard_block && (prefill_mmq(w.dtype) || is_weight_codec_dtype(w.dtype) || w.dtype == DType::Q2_K);
+    };
+    bool group_hot = allow_grouped && use_fused && M >= batch_min && base > 0 && topk_idx.numel() <= INT_MAX &&
+        H % 256 == 0 && I % 256 == 0 && !gate_scale.data && !up_scale.data &&
+        supports_group(gpu_gate_up_w) && supports_group(gpu_down_w) && (!gpu_up_w.data || supports_group(gpu_up_w));
     bool grouped_device = false;
     if (group_hot) {
         cudaStreamCaptureStatus capture;
         FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
-        if (device_routing && capture != cudaStreamCaptureStatusNone && base == E && E <= 65535) {
+        if (tuned_experts && device_routing && capture != cudaStreamCaptureStatusNone && base == E && E <= 65535) {
             grouped_device = cuda_ops::moe_grouped_mmq_f32(x_norm.ptr<float>(), topk_idx.ptr<int32_t>(),
                 topk_w.ptr<float>(), d_expert_to_slot.ptr<int32_t>(), gpu_gate_up_w, gpu_up_w, gpu_down_w,
                 moe_out.ptr<float>(), M, H, I, K, E, geglu, arena, stream);

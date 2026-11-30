@@ -454,6 +454,14 @@ static void test_wide_ptq_mmq(CudaContext& ctx) {
     const auto a = ctx.download(narrow), b = ctx.download(wide);
     if (!std::equal(a.bytes().begin(), a.bytes().end(), b.bytes().begin()))
         throw std::runtime_error("Wide PTQ1_0 MMQ must round like the narrow tile");
+    constexpr int block = 128;
+    auto* d4 = static_cast<cuda_ops::BlockQ8MmqD4*>(arena.alloc(M * (K / block) * sizeof(cuda_ops::BlockQ8MmqD4)));
+    cuda_ops::blockwise_hadamard_q8_1(x.ptr<float>(), nullptr, q.ptr(), M, K, block, ctx.stream(), false, 0, 0);
+    cuda_ops::hadamard_pack_mmq_q8(x.ptr<float>(), nullptr, nullptr, d4, M, K, block, 0.f, 0, 0, ctx.stream());
+    cuda_ops::codec_mmq_q8_1(q.ptr(), w.ptr(), DType::PTQ1_0, narrow.ptr<float>(), M, N, K, ctx.stream(), hw);
+    cuda_ops::codec_mmq_q8_1(d4, w.ptr(), DType::PTQ1_0, wide.ptr<float>(), M, N, K, ctx.stream(), hw, Q8Layout::MmqD4);
+    if (ctx.download(narrow).storage != ctx.download(wide).storage)
+        throw std::runtime_error("Wide PTQ1_0 D4 MMQ must round like its AoS reference");
 }
 
 void test_cuda_codec_int8(CudaContext& ctx) {
@@ -735,8 +743,25 @@ void test_cuda_hadamard(CudaContext& ctx) {
     }
     if (ctx.download(wide_actual).storage != ctx.download(wide_reference).storage)
         throw std::runtime_error("PTQ1_0 activation reuse changed FP32 output");
+    constexpr int prefill = 19;
+    std::mt19937_64 rng(74);
+    const auto prefill_input = ctx.upload(rand_f32({prefill, K}, rng), false);
+    const auto aos_prefill = arena.alloc_tensor({prefill, K}, DType::Q8_1);
+    auto* packed_d4 = static_cast<cuda_ops::BlockQ8MmqD4*>(arena.alloc(
+        prefill * (K / 128) * sizeof(cuda_ops::BlockQ8MmqD4)));
+    const auto out_aos = arena.alloc_tensor({prefill, N}, DType::F32);
+    const auto out_d4 = arena.alloc_tensor({prefill, N}, DType::F32);
+    cuda_ops::blockwise_hadamard_q8_1(prefill_input.ptr<float>(), sign.ptr<int8_t>(), aos_prefill.ptr(), prefill, K, B,
+                                      ctx.stream(), false, 64, 3);
+    cuda_ops::hadamard_pack_mmq_q8(prefill_input.ptr<float>(), nullptr, sign.ptr<int8_t>(), packed_d4, prefill, K, B,
+                                   0.f, 64, 3, ctx.stream());
+    cuda_ops::codec_mmq_q8_1(aos_prefill.ptr(), packed_w.ptr(), DType::PTQ1_0, out_aos.ptr<float>(), prefill, N, K, ctx.stream());
+    cuda_ops::codec_mmq_q8_1(packed_d4, packed_w.ptr(), DType::PTQ1_0, out_d4.ptr<float>(), prefill, N, K,
+                             ctx.stream(), {}, Q8Layout::MmqD4);
+    if (ctx.download(out_aos).storage != ctx.download(out_d4).storage)
+        throw std::runtime_error("PTQ1_0 D4 MMQ changed FP32 output");
     arena.reset(mark);
-    std::cout << "  [PASS] FWHT 64-1024 CUDA and exact PTQ decode layouts max_rel_l2=" << max_error << '\n';
+    std::cout << "  [PASS] FWHT 64-1024 CUDA and exact PTQ activation layouts max_rel_l2=" << max_error << '\n';
 }
 #endif
 void test_q2_k_format() {
@@ -1041,6 +1066,26 @@ void test_cuda_q2_k(CudaContext& ctx) {
     };
     check(1, 1e-6, "Q2_K CUDA decode vs FP64");
     check(rows, 0.001, "Q2_K CUDA prefill vs FP64");
+    const auto q = arena.alloc_tensor({rows, width}, DType::Q8_1);
+    cuda_ops::quantize_x_q8_1(dx.ptr<float>(), nullptr, nullptr, nullptr, q.ptr(), rows, width, 0.f, ctx.stream());
+    const auto qh = ctx.download(q);
+    const auto y = arena.alloc_tensor({rows, out}, DType::F32);
+    CudaLinearObservation observed;
+    dispatch_linear(ctx, dx.ptr<float>(), dw, y.ptr<float>(), rows, out, width, true, false, &observed);
+    if (observed.execution != CudaLinearExecution::Int8Tensor)
+        throw std::runtime_error("Q2_K dense prefill did not select INT8 MMQ");
+    const auto dots = ctx.download(y);
+    std::vector<float> reference(rows * out);
+    for (int r = 0; r < rows; ++r) for (int c = 0; c < out; ++c) {
+        double value = 0.0;
+        for (int k = 0; k < width; ++k) {
+            const auto& a = qh.data<BlockQ8_1>()[(r * width + k) / 32];
+            const auto act = a.d * reinterpret_cast<const int8_t*>(a.qs)[k % 32];
+            value += static_cast<double>(act) * w_f32.data<float>()[c * width + k];
+        }
+        reference[r * out + c] = static_cast<float>(value);
+    }
+    require_codec_close(DType::Q2_K, "affine K16 MMQ versus Q8 reference", {dots.data<float>(), reference.size()}, reference);
     auto ids = arena.alloc_tensor({1}, DType::I32);
     const int32_t id = 4;
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.ptr(), &id, sizeof(id), cudaMemcpyHostToDevice, ctx.stream()));

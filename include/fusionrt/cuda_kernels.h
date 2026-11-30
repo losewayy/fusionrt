@@ -157,8 +157,16 @@ void hadamard_pack_decode_q8(const float* x, const float* norm, const int8_t* si
                              const Q8ActivationSpec& spec, cudaStream_t stream);
 void ptq_gemv_packed_decode_q8(const int32_t* packed, const void* weights, float* out,
                               int M, int N, int K, cudaStream_t stream);
+struct alignas(16) BlockQ8MmqD4 {
+    int32_t qs[4][8];
+    float scales[4];
+};
+static_assert(sizeof(BlockQ8MmqD4) == 144);
+void hadamard_pack_mmq_q8(const float* x, const float* norm, const int8_t* signs, BlockQ8MmqD4* out,
+                          int rows, int cols, int block, float eps, int head_dim, int key_heads, cudaStream_t stream);
 void codec_mmq_q8_1(const void* x, const void* weight, DType dtype, float* out,
-                     int M, int N, int K, cudaStream_t stream, const CostHardware& hw = {});
+                     int M, int N, int K, cudaStream_t stream, const CostHardware& hw = {},
+                     Q8Layout layout = Q8Layout::LegacyAoS);
 void codec_dequant_tile_f16(const void* weight, DType dtype, uint16_t* out,
                              int first_row, int rows, int cols, cudaStream_t stream, float weight_scale = 1.f);
 

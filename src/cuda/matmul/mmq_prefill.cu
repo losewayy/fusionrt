@@ -7,6 +7,7 @@
 #include <mma.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cuda.h>
 #include <iterator>
 #include <limits>
@@ -344,6 +345,14 @@ __device__ __forceinline__ void mmq_q8_1_tile(const BlockQ8_1* __restrict__ x, c
                         f.y = fmaf(ax, fmaf(hy, hi.y, by * c.y), f.y);
                         f.z = fmaf(ay, fmaf(hx, hi.z, bx * c.z), f.z);
                         f.w = fmaf(ay, fmaf(hy, hi.w, by * c.w), f.w);
+                        if constexpr (Codec::split_affine) {
+                            const auto o = b.offset_pair(slot, warp_n + ni * 8 + word * 2);
+                            const float shx = a.sum_hi[slot][i0], shy = a.sum_hi[slot][i1];
+                            f.x = fmaf(shx, o.z, fmaf(sx, o.x, f.x));
+                            f.y = fmaf(shx, o.w, fmaf(sx, o.y, f.y));
+                            f.z = fmaf(shy, o.z, fmaf(sy, o.x, f.z));
+                            f.w = fmaf(shy, o.w, fmaf(sy, o.y, f.w));
+                        }
                     } else {
                         f.x = fmaf(ax * bx, c.x, f.x);
                         f.y = fmaf(ax * by, c.y, f.y);
@@ -596,12 +605,12 @@ bool try_launch_gated_mmq(const BlockQ8_1* x, const W* w, BlockQ8_1* out, int M,
     return true;
 }
 
-template <typename W, int BM, int BN, int WN, int WM = BM / 16>
+template <typename W, int BM, int BN, int WN, int WM = BM / 16, int Stages = 2>
 bool launch_codec_mmq_tile(const BlockQ8_1* x, const W* w, float* y, int M, int N, int K, cudaStream_t stream) {
-    constexpr int bytes = sizeof(MmqBuffers<W, BM, BN, 4>);
+    constexpr int bytes = sizeof(MmqBuffers<W, BM, BN, 4, Stages>);
     constexpr int dynamic = bytes > 48 * 1024 ? bytes : 0;
     constexpr int threads = (BM / (WM * 16)) * (BN / (WN * 8)) * 32;
-    constexpr auto kernel = mmq_kernel<W, BM, BN, WN, 4, WM, 2>();
+    constexpr auto kernel = mmq_kernel<W, BM, BN, WN, 4, WM, Stages>();
     if (!mmq_shared_available<bytes>([&](int size) {
         return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, size);
     })) return false;
@@ -985,22 +994,37 @@ void mmq_gated_q8_1(const void* x_q8, const void* w, DType weight_dtype, void* o
 }
 
 void codec_mmq_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,
-                     cudaStream_t stream, const CostHardware& hw) {
+                     cudaStream_t stream, const CostHardware& hw, Q8Layout layout) {
     if (M <= 0 || N <= 0 || K <= 0) return;
+    using Ptq = WeightCodec<DType::PTQ1_0>;
     auto launch = [&]<class W> {
         if (K % WeightTileCodec<W>::block_size)
             throw std::invalid_argument("Invalid WeightCodec MMQ column count");
         const auto* qx = static_cast<const BlockQ8_1*>(x);
         const auto* qw = static_cast<const W*>(w);
-        if constexpr (std::is_same_v<W, MmqCodecBlock<WeightCodec<DType::PTQ1_0>>>) {
-            if (use_wide_codec_mmq(dtype, M, N, hw) &&
-                launch_codec_mmq_tile<W, 128, 128, 8, 2>(qx, qw, y, M, N, K, stream)) return;
+        if constexpr (std::is_same_v<W, MmqCodecBlock<Ptq>> || std::is_same_v<W, MmqCodecBlock<Ptq, true>>) {
+            if (use_wide_codec_mmq(dtype, M, N, hw)) {
+                if constexpr (W::packed_d4) {
+                    // A single stage leaves room for more resident CTAs on the packed path.
+                    if (launch_codec_mmq_tile<W, 64, 128, 4, 2, 1>(qx, qw, y, M, N, K, stream)) return;
+                }
+                if (launch_codec_mmq_tile<W, 128, 128, 8, 2>(qx, qw, y, M, N, K, stream)) return;
+            }
+        }
+        if constexpr (WeightTileCodec<W>::split_scale) {
+            // Wider M amortizes the two sets of K16 parameters over more queries.
+            if ((dtype == DType::Q2_K || dtype == DType::IQ2_S) && M >= 512 && N >= 4096 &&
+                launch_codec_mmq_tile<W, 128, 64, 4, 2>(qx, qw, y, M, N, K, stream)) return;
         }
         if (M <= 16) launch_codec_mmq_tile<W, 16, 32, 1>(qx, qw, y, M, N, K, stream);
         else if (M <= 32) launch_codec_mmq_tile<W, 32, 64, 2>(qx, qw, y, M, N, K, stream);
         else launch_codec_mmq_tile<W, 64, 64, 2, 2>(qx, qw, y, M, N, K, stream);
     };
+    if (layout == Q8Layout::MmqD4 && dtype == DType::PTQ1_0)
+        return launch.template operator()<MmqCodecBlock<Ptq, true>>();
+    if (layout != Q8Layout::LegacyAoS) throw std::invalid_argument("Unsupported activation layout for codec MMQ");
     switch (dtype) {
+        case DType::Q2_K: return launch.template operator()<MmqCodecBlock<IntegerWeightBasis<DType::Q2_K>>>();
         case DType::Q4_0: return launch.template operator()<BlockQ4_0>();
         case DType::Q4_1: return launch.template operator()<BlockQ4_1>();
         case DType::Q8_0: return launch.template operator()<BlockQ8_0>();

@@ -414,6 +414,8 @@ struct IntegerWeightBasis<Format, false> {
     static constexpr bool kK6 = Format == DType::Q6_K || Format == DType::Q6_A;
     static constexpr bool kAffine = kK4 || Format == DType::Q4_1 || Format == DType::Q2_K;
     static constexpr bool kNibbleGrid = false;
+    static constexpr bool kHasWarpInt8Block = false;
+    static constexpr bool kFp16ActivationScale = false;
     static constexpr int kMmqScaleSize = kK6 || Format == DType::Q2_K ? 16 : 32;
     static_assert(kAffine || kK6 || Format == DType::Q4_0 || Format == DType::Q4_A ||
                   Format == DType::Q8_0 || Format == DType::Q8_A);
@@ -467,7 +469,9 @@ struct IntegerWeightBasis<Format, false> {
 
     static FUSIONRT_CODEC_INLINE unsigned decode_word(const uint8_t* b, int word) {
         using namespace codec_detail;
-        if constexpr (Format == DType::Q4_1) {
+        if constexpr (Format == DType::Q2_K) {
+            return (le32(b + 16 + word / 32 * 32 + word % 8 * 4) >> (2 * (word / 8 % 4))) & 0x03030303u;
+        } else if constexpr (Format == DType::Q4_1) {
             return (le32(b + 4 + word % 4 * 4) >> (4 * (word / 4))) & 0x0f0f0f0fu;
         } else if constexpr (Format == DType::Q5_K) {
             const unsigned lo = (le32(b + 48 + word / 16 * 32 + word % 8 * 4) >> (4 * (word / 8 % 2))) & 0x0f0f0f0fu;

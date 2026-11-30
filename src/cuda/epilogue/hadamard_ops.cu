@@ -81,8 +81,8 @@ __global__ void k_hadamard(const float* x, const float* weight, const int8_t* si
     }
 }
 
-template <int Block, bool Normalize>
-__global__ void k_hadamard_warp_q8(const float* x, const float* weight, const int8_t* signs, BlockQ8_1* out,
+template <int Block, bool Normalize, Q8Layout Layout>
+__global__ void k_hadamard_warp_q8(const float* x, const float* weight, const int8_t* signs, void* out,
                                    int cols, int total_groups, float scale_arg, float eps, bool inverse,
                                    int head_dim, int key_heads) {
     constexpr int values_per_lane = Block / 32;
@@ -92,7 +92,7 @@ __global__ void k_hadamard_warp_q8(const float* x, const float* weight, const in
     if constexpr (!Normalize) if (index >= total_groups) return;
     const int row = Normalize ? blockIdx.x : index / groups;
     x += static_cast<int64_t>(row) * cols;
-    out += static_cast<int64_t>(row) * (cols / 32);
+    const int64_t base = static_cast<int64_t>(row) * (cols / 32);
     float inv_rms = 1.f;
     if constexpr (Normalize) {
         __shared__ float reduction[32];
@@ -134,12 +134,19 @@ __global__ void k_hadamard_warp_q8(const float* x, const float* weight, const in
         for (int i = 0; i < values_per_lane; ++i) {
             const int col = group * Block + i * 32 + lane;
             const float v = values[i] * scale * (signs && inverse ? signs[col] : 1);
-            store_q8_1(v + 0.f, out + col / 32);
+            if constexpr (Layout == Q8Layout::MmqD4) {
+                const int64_t group = base + col / 32;
+                auto& dst = static_cast<BlockQ8MmqD4*>(out)[group / 4];
+                float d;
+                const auto word = pack_q8_1_word(quantize_q8_1_lane(v + 0.f, d));
+                if (lane % 4 == 0) dst.qs[group % 4][lane / 4] = static_cast<int32_t>(word);
+                if (lane == 0) dst.scales[group % 4] = __half2float(__float2half_rn(d));
+            } else store_q8_1(v + 0.f, static_cast<BlockQ8_1*>(out) + base + col / 32);
         }
     }
 }
 
-template <bool Normalize>
+template <bool Normalize, Q8Layout Layout = Q8Layout::LegacyAoS>
 bool launch_hadamard_warp_q8(const float* x, const float* weight, const int8_t* signs, void* out,
                              int rows, int cols, int block, int groups, float eps, bool inverse,
                              int head_dim, int key_heads, cudaStream_t stream) {
@@ -148,8 +155,8 @@ bool launch_hadamard_warp_q8(const float* x, const float* weight, const int8_t* 
         // Keep the RMS reduction order of the original kernel.
         constexpr int threads = Normalize ? std::min(256, Block / 2) : 128;
         const int grid = Normalize ? rows : 1 + (groups - 1) / (threads / 32);
-        k_hadamard_warp_q8<Block, Normalize><<<grid, threads, 0, stream>>>(x, weight, signs,
-            static_cast<BlockQ8_1*>(out), cols, groups, static_cast<float>(block), eps, inverse, head_dim, key_heads);
+        k_hadamard_warp_q8<Block, Normalize, Layout><<<grid, threads, 0, stream>>>(x, weight, signs,
+            out, cols, groups, static_cast<float>(block), eps, inverse, head_dim, key_heads);
         return true;
     };
     switch (block) {
@@ -207,6 +214,17 @@ void fused_rmsnorm_hadamard_q8_1(const float* x, const float* weight, const int8
                                      false, 0, 0, stream)) return;
     k_hadamard<true, true><<<rows, std::min(256, block / 2), 0, stream>>>(
         x, weight, signs, q8_out, cols, block, eps, false, 0, 0, rows != 1 || cols < 1024);
+}
+
+void hadamard_pack_mmq_q8(const float* x, const float* norm, const int8_t* signs, BlockQ8MmqD4* out,
+                          int rows, int cols, int block, float eps, int head_dim, int key_heads, cudaStream_t stream) {
+    const int groups = hadamard_groups(rows, cols, block, false, false, head_dim, key_heads);
+    if (cols % 128) throw std::invalid_argument("MMQ D4 row must be divisible by 128");
+    const auto ok = norm ? launch_hadamard_warp_q8<true, Q8Layout::MmqD4>(x, norm, signs, out,
+        rows, cols, block, groups, eps, false, 0, 0, stream) :
+        launch_hadamard_warp_q8<false, Q8Layout::MmqD4>(x, nullptr, signs, out,
+        rows, cols, block, groups, 0.f, false, head_dim, key_heads, stream);
+    if (!ok) throw std::invalid_argument("Unsupported MMQ D4 Hadamard shape");
 }
 
 void hadamard_pack_decode_q8(const float* x, const float* norm, const int8_t* signs, int32_t* packed,
