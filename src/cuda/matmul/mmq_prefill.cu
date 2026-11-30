@@ -158,6 +158,16 @@ __device__ __forceinline__ int4 mma_s8(unsigned a0, unsigned a1, unsigned a2, un
     return c;
 }
 
+__device__ __forceinline__ int4 mma_s8_u8(unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                          unsigned b0, unsigned b1, int correction0, int correction1) {
+    int4 c;
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.u8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%11,%11};"
+        : "=r"(c.x), "=r"(c.y), "=r"(c.z), "=r"(c.w)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(correction0), "r"(correction1));
+    return c;
+}
+
 __device__ __forceinline__ int4 mma_s8_k16(unsigned a0, unsigned a1, unsigned b0) {
     int4 c;
     asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
@@ -312,6 +322,11 @@ __device__ __forceinline__ void mmq_q8_1_tile(const BlockQ8_1* __restrict__ x, c
                 const int i0 = row + group, i1 = i0 + 8;
                 const uint4 av = mmq_load_a(a.segment(row + lane % 16, slot * 2 + lane / 16));
                 const float ax = a.scale[slot][i0], ay = a.scale[slot][i1];
+                int correction0, correction1;
+                if constexpr (Codec::folded_q3) {
+                    correction0 = a.correction[slot][i0];
+                    correction1 = a.correction[slot][i1];
+                }
                 float sx, sy;
                 if constexpr (min_scale) {
                     sx = a.sum[slot][i0];
@@ -324,6 +339,8 @@ __device__ __forceinline__ void mmq_q8_1_tile(const BlockQ8_1* __restrict__ x, c
                     int4 c;
                     // Q6 scales each 16-value dot separately.
                     if constexpr (split_scale && !Codec::folded_q2) c = mma_s8_k16(av.x, av.y, bv.x);
+                    else if constexpr (Codec::folded_q3)
+                        c = mma_s8_u8(av.x, av.y, av.z, av.w, bv.x, bv.y, correction0, correction1);
                     else c = mma_s8(av.x, av.y, av.z, av.w, bv.x, bv.y);
                     auto& f = acc[mi][ni];
                     if constexpr (Codec::compact_q6) {
@@ -415,7 +432,7 @@ __device__ __forceinline__ void mmq_q8_1_tile(const BlockQ8_1* __restrict__ x, c
 template <typename W, int BM>
 __device__ __forceinline__ void mmq_swizzle(int& mt, int& nt, int rows_total, int cols_total) {
     if constexpr (BM >= 64 && (WeightTileCodec<W>::affine || WeightTileCodec<W>::split_scale ||
-                               std::is_same_v<W, BlockQ8_A>)) {
+                               WeightTileCodec<W>::folded_q3 || std::is_same_v<W, BlockQ8_A>)) {
         // Schedule nearby CTAs on the same weight rows before advancing across N.
         constexpr int rows_per_group = 4;
         const int first = mt / rows_per_group * rows_per_group;
@@ -1061,8 +1078,13 @@ void codec_mmq_q8_1(const void* x, const void* w, DType dtype, float* y, int M, 
         if constexpr (!WeightTileCodec<W>::packed_d4) {
             // Wide tiles amortize codec expansion across more queries. Single
             // buffering keeps the extra columns within the shared-memory budget.
-            if (M >= 512 && N >= 4096 &&
-                launch_codec_mmq_tile<W, 128, 128, 4, 4, 1>(qx, qw, y, M, N, K, stream)) return;
+            if (M >= 512 && N >= 4096) {
+                if constexpr (WeightTileCodec<W>::folded_q3) {
+                    if (launch_codec_mmq_tile<W, 64, 128, 4, 2, 1>(qx, qw, y, M, N, K, stream)) return;
+                } else {
+                    if (launch_codec_mmq_tile<W, 128, 128, 4, 4, 1>(qx, qw, y, M, N, K, stream)) return;
+                }
+            }
         }
         if (M <= 16) launch_codec_mmq_tile<W, 16, 32, 1>(qx, qw, y, M, N, K, stream);
         else if (M <= 32) launch_codec_mmq_tile<W, 32, 64, 2>(qx, qw, y, M, N, K, stream);

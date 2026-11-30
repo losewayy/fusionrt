@@ -325,6 +325,11 @@ struct MmqActivationTile : MmqQuants<Rows, 2 * BK> {
     float sum[Affine ? BK : 1][Affine ? Rows : 1];
 };
 
+template <int Rows, int BK>
+struct MmqZeroPointActivationTile : MmqActivationTile<Rows, BK, false> {
+    int correction[BK][Rows];
+};
+
 template <int Rows, int BK, int Segments, bool ExtraScale>
 struct MmqWeightTile : MmqQuants<Rows, BK * Segments> {
     alignas(16) float scale[BK][Rows * (ExtraScale ? 2 : 1)];
@@ -429,6 +434,10 @@ template <class W, bool Gated = false, bool ExpandQ4 = false>
 struct WeightTileCodec {
     static_assert(!ExpandQ4 || (std::is_same_v<W, BlockQ4_KA> && !Gated));
     static constexpr bool universal = requires { typename W::Codec; };
+    static constexpr bool folded_q3 = [] {
+        if constexpr (universal) return std::is_same_v<typename W::Codec, WeightCodec<DType::Q3_K>>;
+        return false;
+    }();
     static constexpr bool folded_q2 = [] {
         if constexpr (universal) return std::is_same_v<typename W::Codec, IntegerWeightBasis<DType::Q2_K>>;
         return false;
@@ -446,7 +455,7 @@ struct WeightTileCodec {
         else return q4_k || q5 || std::is_same_v<W, BlockQ4_KA> || std::is_same_v<W, BlockQ4_1>;
     }();
     static constexpr bool split_scale = [] {
-        if constexpr (universal) return W::Codec::kMmqScaleSize == 16;
+        if constexpr (universal) return W::Codec::kMmqScaleSize == 16 && !folded_q3;
         else return q6_k || q6_a;
     }();
     static constexpr int block_size = [] {
@@ -474,8 +483,9 @@ struct WeightTileCodec {
                                     MmqWeightTile<Rows, BK, segments, affine || split_scale>>>;
 
     template <int Rows, int BK>
-    using ActivationTile = std::conditional_t<split_affine, MmqSplitAffineActivationTile<Rows, BK>,
-                                              MmqActivationTile<Rows, BK, affine>>;
+    using ActivationTile = std::conditional_t<folded_q3, MmqZeroPointActivationTile<Rows, BK>,
+                           std::conditional_t<split_affine, MmqSplitAffineActivationTile<Rows, BK>,
+                                              MmqActivationTile<Rows, BK, affine>>>;
 
     template <int Rows, int BK>
     __device__ __forceinline__ static void stage_q6_a(Tile<Rows, BK>& tile, const W& src, int row,
@@ -652,6 +662,12 @@ __device__ __forceinline__ void load_raw_q6_tile(const BlockQ6_K* w,
     }
 }
 
+__device__ __forceinline__ int q3_mm_tile_scale(const uint8_t* block, int group) {
+    const unsigned lo = (block[96 + group % 8] >> (4 * (group / 8))) & 15u;
+    const unsigned hi = (block[104 + group % 4] >> (2 * (group / 4))) & 3u;
+    return static_cast<int>(lo | (hi << 4)) - 32;
+}
+
 template <class W, int BN, int Threads>
 __device__ __forceinline__ void load_subbyte_k_tile(const W* w,
     typename WeightTileCodec<W>::template Tile<BN, 4>& ws, int n0, int N, int K, int kb) {
@@ -669,7 +685,14 @@ __device__ __forceinline__ void load_subbyte_k_tile(const W* w,
         for (int slot = 0; slot < 4; ++slot) {
             unsigned q = (lo >> (2 * slot)) & 0x03030303u;
             if constexpr (q3) {
-                q = (q + (((hi >> slot) & 0x01010101u) << 2) + 0x7c7c7c7cu) ^ 0x80808080u;
+                q |= ((hi >> slot) & 0x01010101u) << 2;
+                const int scale = q3_mm_tile_scale(src, 2 * (sub_base + slot) + word / 4);
+                const unsigned magnitude = abs(scale);
+                const unsigned product = q * magnitude;
+                // (q - 4) * scale lies in [-124, 128]. Add 127 to fit
+                // u8; each byte result stays in [3, 255] without carry.
+                const unsigned bias = static_cast<unsigned>(127 - 4 * scale) * 0x01010101u;
+                q = scale < 0 ? bias - product : bias + product;
             } else {
                 // A 2-bit quant times its 4-bit scale still fits in a signed byte.
                 // The packed multiply cannot carry into the neighboring bytes.
@@ -678,11 +701,11 @@ __device__ __forceinline__ void load_subbyte_k_tile(const W* w,
             ws.segment(row, slot * 2 + word / 4)[word % 4] = q;
         }
         if (word < 4) {
-            const auto l = Codec::group_params(src, (sub_base + word) * 32);
-            const auto h = Codec::group_params(src, (sub_base + word) * 32 + 16);
             if constexpr (q3) {
-                ws.set_scale(word, row, l.scale, h.scale);
+                ws.set_scale(word, row, codec_detail::half(src + 108));
             } else {
+                const auto l = Codec::group_params(src, (sub_base + word) * 32);
+                const auto h = Codec::group_params(src, (sub_base + word) * 32 + 16);
                 ws.set_scale(word, row, codec_detail::half(src + 80));
                 ws.set_offset(word, row, l.offset, h.offset);
             }
@@ -777,8 +800,19 @@ __device__ __forceinline__ void load_mmq_tile(
             mmq_copy_async<4, tail>(&xs.scale[slot][m], &src.scales[part], valid);
         } else {
             const auto* src = x + index;
-            mmq_copy_async<16, tail>(xs.segment(m, 2 * slot), src->qs, valid);
-            mmq_copy_async<16, tail>(xs.segment(m, 2 * slot + 1), src->qs + 4, valid);
+            if constexpr (Codec::folded_q3) {
+                static_assert(!tail);
+                const auto* words = reinterpret_cast<const uint4*>(src->qs);
+                const uint4 lo = __ldg(words), hi = __ldg(words + 1);
+                *reinterpret_cast<uint4*>(xs.segment(m, 2 * slot)) = lo;
+                *reinterpret_cast<uint4*>(xs.segment(m, 2 * slot + 1)) = hi;
+                constexpr unsigned ones = 0x01010101u;
+                const auto unit = make_uint4(ones, ones, ones, ones);
+                xs.correction[slot][m] = -127 * (dot_q8_words(unit, lo) + dot_q8_words(unit, hi));
+            } else {
+                mmq_copy_async<16, tail>(xs.segment(m, 2 * slot), src->qs, valid);
+                mmq_copy_async<16, tail>(xs.segment(m, 2 * slot + 1), src->qs + 4, valid);
+            }
             if constexpr (Codec::fp16_activation_scale)
                 xs.scale[slot][m] = valid ? W::Codec::activation_scale(src->d) : 0.f;
             else mmq_copy_async<4, tail>(&xs.scale[slot][m], &src->d, valid);

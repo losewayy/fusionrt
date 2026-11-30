@@ -45,6 +45,13 @@ HostTensor packed_fixture(const CodecFixture& f, const std::vector<int64_t>& sha
             b[2] = 0x99;
             b[3] = 0x66;
         }
+        if (!reference_bits && f.type == DType::Q3_K) {
+            // The first Q3 weight has value -4 and subgroup scale -32.
+            b[0] &= 0xfe;
+            b[32] &= 0xfc;
+            b[96] &= 0xf0;
+            b[104] &= 0xfc;
+        }
         if (f.type == DType::MXFP4) b[0] = (reference_bits ? reference_exponents : op_exponents)[j % 4];
         else {
             const uint16_t h = (reference_bits ? reference_scales : op_scales)[j % 4];
