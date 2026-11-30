@@ -233,6 +233,10 @@ __device__ __forceinline__ uint4 unpack_q6_a(uint4 low, uint4 high, int half, in
                       unpack_q6_a(low.z, high.z, half, parity), unpack_q6_a(low.w, high.w, half, parity));
 }
 
+__device__ __forceinline__ unsigned unpack_q5_ka(unsigned low, unsigned high, int sub, int half) {
+    return unpack_q4_words(low, half * 4) | (((high >> ((sub % 4) + half * 4)) & 0x01010101u) << 4);
+}
+
 template <typename W>
 __device__ __forceinline__ float dot_q8_1(const W& w, int sub, uint4 lo, uint4 hi, float4 x) {
     if constexpr (TileQ4_144<W>) {
@@ -425,15 +429,21 @@ template <class W, bool Gated = false, bool ExpandQ4 = false>
 struct WeightTileCodec {
     static_assert(!ExpandQ4 || (std::is_same_v<W, BlockQ4_KA> && !Gated));
     static constexpr bool universal = requires { typename W::Codec; };
+    static constexpr bool folded_q2 = [] {
+        if constexpr (universal) return std::is_same_v<typename W::Codec, IntegerWeightBasis<DType::Q2_K>>;
+        return false;
+    }();
     static constexpr bool q4_32 = std::is_same_v<W, BlockQ4_0> || std::is_same_v<W, BlockQ4_1>;
     static constexpr bool q6_k = std::is_same_v<W, BlockQ6_K>;
     static constexpr bool q6_a = std::is_same_v<W, BlockQ6_A>;
     static constexpr bool compact_q6 = !Gated && (q6_a || q6_k);
     static constexpr bool q4_k = std::is_same_v<W, BlockQ4_K>;
     static constexpr bool q5_k = std::is_same_v<W, BlockQ5_K>;
+    static constexpr bool q5_ka = std::is_same_v<W, BlockQ5_KA>;
+    static constexpr bool q5 = q5_k || q5_ka;
     static constexpr bool affine = [] {
         if constexpr (universal) return W::Codec::kAffine;
-        else return q4_k || q5_k || std::is_same_v<W, BlockQ4_KA> || std::is_same_v<W, BlockQ4_1>;
+        else return q4_k || q5 || std::is_same_v<W, BlockQ4_KA> || std::is_same_v<W, BlockQ4_1>;
     }();
     static constexpr bool split_scale = [] {
         if constexpr (universal) return W::Codec::kMmqScaleSize == 16;
@@ -547,6 +557,25 @@ struct WeightTileCodec {
     }
 
     template <int Rows, int BK>
+    __device__ __forceinline__ static void stage_q5_ka(Tile<Rows, BK>& tile, const W& src, int row, int sub, int word) {
+        static_assert(BK % 4 == 0);
+        #pragma unroll
+        for (int slot_base = 0; slot_base < BK; slot_base += 4) {
+            const unsigned high = __ldg(reinterpret_cast<const unsigned*>(src.qh[(sub + slot_base) / 4]) + word);
+            #pragma unroll
+            for (int part = 0; part < 4; ++part) {
+                const int slot = slot_base + part;
+                const unsigned low = __ldg(reinterpret_cast<const unsigned*>(src.ql[sub + slot]) + word);
+                tile.segment(row, slot * 2)[word] = unpack_q5_ka(low, high, part, 0);
+                tile.segment(row, slot * 2 + 1)[word] = unpack_q5_ka(low, high, part, 1);
+            }
+            const auto base = __half22float2(*reinterpret_cast<const half2*>(&src.d));
+            const unsigned factors = unpack_repacked_k_scales(src.scales, sub + slot_base + word);
+            tile.set_scale(slot_base + word, row, base.x * (factors & 63u), -base.y * (factors >> 6));
+        }
+    }
+
+    template <int Rows, int BK>
     __device__ __forceinline__ static uint2 fragment(const Tile<Rows, BK>& tile, int row, int slot, int lane) {
         const int half = (lane / 8) % 2;
         if constexpr (packed_nibbles) {
@@ -619,6 +648,44 @@ __device__ __forceinline__ void load_raw_q6_tile(const BlockQ6_K* w,
                                  __ldg(reinterpret_cast<const uint16_t*>(src->scales) + sub + word));
             }
             if (lane == 0 && group == 0) ws.base[n] = __ldg(&src->d);
+        }
+    }
+}
+
+template <class W, int BN, int Threads>
+__device__ __forceinline__ void load_subbyte_k_tile(const W* w,
+    typename WeightTileCodec<W>::template Tile<BN, 4>& ws, int n0, int N, int K, int kb) {
+    using Codec = typename W::Codec;
+    constexpr bool q3 = std::is_same_v<Codec, WeightCodec<DType::Q3_K>>;
+    constexpr int low_offset = q3 ? 32 : 16;
+    const int word = threadIdx.x % 8;
+    const int sub_base = kb % 8;
+    for (int row = threadIdx.x / 8; row < BN; row += Threads / 8) {
+        const auto* src = w[mmq_weight_row<false>(row, n0, N) * (K / 256) + kb / 8].packed;
+        const unsigned lo = codec_detail::le32(src + low_offset + (sub_base / 4) * 32 + word * 4);
+        unsigned hi = 0;
+        if constexpr (q3) hi = codec_detail::le32(src + word * 4) >> sub_base;
+        #pragma unroll
+        for (int slot = 0; slot < 4; ++slot) {
+            unsigned q = (lo >> (2 * slot)) & 0x03030303u;
+            if constexpr (q3) {
+                q = (q + (((hi >> slot) & 0x01010101u) << 2) + 0x7c7c7c7cu) ^ 0x80808080u;
+            } else {
+                // A 2-bit quant times its 4-bit scale still fits in a signed byte.
+                // The packed multiply cannot carry into the neighboring bytes.
+                q *= src[2 * (sub_base + slot) + word / 4] & 15u;
+            }
+            ws.segment(row, slot * 2 + word / 4)[word % 4] = q;
+        }
+        if (word < 4) {
+            const auto l = Codec::group_params(src, (sub_base + word) * 32);
+            const auto h = Codec::group_params(src, (sub_base + word) * 32 + 16);
+            if constexpr (q3) {
+                ws.set_scale(word, row, l.scale, h.scale);
+            } else {
+                ws.set_scale(word, row, codec_detail::half(src + 80));
+                ws.set_offset(word, row, l.offset, h.offset);
+            }
         }
     }
 }
@@ -722,7 +789,12 @@ __device__ __forceinline__ void load_mmq_tile(
         }
     }
     if constexpr (Codec::universal) {
-        load_codec_tile<W, BN, BK, Threads>(w, ws, n0, N, K, kb);
+        if constexpr (BK == 4 && (std::is_same_v<typename W::Codec, IntegerWeightBasis<DType::Q2_K>> ||
+                                  std::is_same_v<typename W::Codec, WeightCodec<DType::Q3_K>>)) {
+            load_subbyte_k_tile<W, BN, Threads>(w, ws, n0, N, K, kb);
+        } else {
+            load_codec_tile<W, BN, BK, Threads>(w, ws, n0, N, K, kb);
+        }
     } else if constexpr (Codec::q6_k) {
         load_raw_q6_tile<BN, BK, Threads, Gated>(w, ws, n0, N, K, kb);
     } else if constexpr (Codec::q6_a && Codec::compact_q6) {
@@ -741,6 +813,12 @@ __device__ __forceinline__ void load_mmq_tile(
                                  __ldg(reinterpret_cast<const uint16_t*>(src.scale) + sub + parity));
             }
             if (first_slot == 0) ws.base[n] = __ldg(&src.d);
+        }
+    } else if constexpr (Codec::q5_ka) {
+        constexpr int words = 4;
+        for (int n = threadIdx.x / words; n < BN; n += Threads / words) {
+            const W& src = w[mmq_weight_row<Gated>(n, n0, N) * (K / 256) + kb / 8];
+            Codec::template stage_q5_ka<BN, BK>(ws, src, n, kb % 8, threadIdx.x % words);
         }
     } else if constexpr (Codec::q5_k) {
         constexpr int words = 8;

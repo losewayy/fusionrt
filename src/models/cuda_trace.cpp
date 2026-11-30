@@ -15,6 +15,7 @@ const char* linear_compute_class(CudaLinearExecution execution) {
     switch (execution) {
         case CudaLinearExecution::Fp32Simt: return "fp32";
         case CudaLinearExecution::CublasSgemm: return "fp32";
+        case CudaLinearExecution::CublasBf16:
         case CudaLinearExecution::Bf16Tensor: return "bf16";
         case CudaLinearExecution::Fp16Tensor: return "fp16";
         case CudaLinearExecution::CublasFp16: return "fp16";
@@ -53,6 +54,7 @@ static OpTiming operator_work(const IRNode& node, int rows, int pos, const CudaD
         execution = linear_execution == CudaLinearExecution::CublasFp16 ? "cublas_fp16" : "cuda_linear";
         if (linear_execution == CudaLinearExecution::CublasSgemm) execution = "cublas_sgemm";
         if (linear_execution == CudaLinearExecution::CublasBf16x9) execution = "cublas_bf16x9";
+        if (linear_execution == CudaLinearExecution::CublasBf16) execution = "cublas_bf16_pair";
         if (linear_execution == CudaLinearExecution::Int8Tensor) execution = packed_output ? "cuda_gated_mmq" : "cuda_mmq";
         if (linear_execution == CudaLinearExecution::Dp4a) execution = "cuda_dp4a";
 
@@ -84,6 +86,9 @@ static OpTiming operator_work(const IRNode& node, int rows, int pos, const CudaD
             work.bytes += 2 * sizeof(uint16_t) * m * k;
             if (w.dtype != DType::F16) work.bytes += 2 * sizeof(uint16_t) * n * k;
             work.kind += "_GEMM_FP16";
+        } else if (linear_execution == CudaLinearExecution::CublasBf16) {
+            work.bytes += 4 * sizeof(uint16_t) * (m + n) * k;
+            work.kind += "_GEMM_BF16";
         } else work.kind += "_LINEAR";
         if (packed_output) {
             const auto inter = n / 2;

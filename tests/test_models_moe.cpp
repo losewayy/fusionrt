@@ -597,7 +597,13 @@ void test_cuda_gemma4_gguf() {
         const int hd = swa[i] ? 256 : 512, kv_heads = swa[i] ? 2 : 1;
         const int width = static_cast<int>(ff[i]);
         auto matrix = [&](const char* name, int r, int c) {
-            weights.emplace_back(p + name, rand_f32({r, c}, rng, 0.035f));
+            auto weight = rand_f32({r, c}, rng, 0.035f);
+            if (i == 0 && (std::string_view(name) == "inp_gate.weight" || std::string_view(name) == "proj.weight")) {
+                std::vector<uint16_t> bf16(r * c);
+                convert_f32_to_bf16(weight.data<float>(), bf16.data(), r * c);
+                convert_bf16_to_f32(bf16.data(), weight.data<float>(), r * c);
+            }
+            weights.emplace_back(p + name, std::move(weight));
         };
         auto norm = [&](const char* name, int n, float value = 1.0f) {
             auto weight = make_ones_f32({n});
@@ -642,10 +648,12 @@ void test_cuda_gemma4_gguf() {
         throw std::runtime_error("Gemma 4 GGUF layer wiring");
     }
 
+    if (loaded[0].ple_gate.dtype != DType::BF16 || loaded[0].ple_projection.dtype != DType::BF16 ||
+        loaded[1].ple_gate.dtype != DType::F32 || loaded[1].ple_projection.dtype != DType::F32)
+        throw std::runtime_error("PLE loader must narrow only exactly representable weights");
     std::vector<int32_t> prompt(seq);
     for (auto& token : prompt) token = static_cast<int32_t>(rng() % vocab);
     const int prefill_batch = ctx.prefill_batch();
-    // Small chunks keep the BF16 projection on the FP32-input GEMV path.
     ctx.set_prefill_batch(8);
     const auto batched = model.forward_prefill_cuda(ctx, prompt, 0, false);
     ctx.set_prefill_batch(prefill_batch);
@@ -667,7 +675,6 @@ void test_cuda_gemma4_gguf() {
     if (!(rel_l2 < 1e-5)) throw std::runtime_error("Gemma 4 batched/sequential rel_l2: " + std::to_string(rel_l2));
     model.reset_kv_and_state(ctx);
     const auto optimized = model.forward_prefill_cuda(ctx, prompt, 0);
-    // Batched cuBLAS uses FP16 activations for the BF16 PLE projection.
     expect_close(optimized, {batched.begin(), batched.end()}, 3e-4, 3e-4, "Gemma 4 optimized prefill");
 
     const auto eager = model.generate_cuda(ctx, prompt, 16, true, false);

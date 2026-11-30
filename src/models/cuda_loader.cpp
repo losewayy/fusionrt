@@ -34,6 +34,8 @@ DType cuda_matrix_dtype(const CostHardware& hw, const HostTensor& t, bool is_voc
         return desc.dtype;
     }
     const int rows = static_cast<int>(desc.shape[0]), cols = static_cast<int>(desc.shape[1]);
+    // Q5 token lookups still consume the original GGUF layout.
+    if (is_vocab_head && desc.dtype == DType::Q5_K) return desc.dtype;
     const bool allow_q6_a = desc.dtype == DType::Q6_K && should_repack_q6_a(hw, rows, cols, is_vocab_head);
     return repack::repacked_dtype_for(desc.dtype, rows, cols, allow_q6_a);
 }
@@ -84,6 +86,25 @@ Tensor upload_cuda_matrix(CudaContext& ctx, CudaArena& arena, const HostTensor& 
     const auto dtype = cuda_matrix_dtype(ctx.cost_hardware(), src, is_vocab_head);
     return dtype == src.desc.dtype ? upload_cuda_weight(ctx, arena, src) :
                                      upload_cuda_weight(ctx, arena, repack_matrix_for_cuda(ctx.cpu_workers(), src, dtype));
+}
+
+Tensor upload_cuda_ple_matrix(CudaContext& ctx, CudaArena& arena, const HostTensor& src) {
+    if (src.desc.dtype == DType::F32) {
+        const auto count = src.desc.numel();
+        const auto* input = src.data<float>();
+        const auto exactly_bf16 = [](float v) {
+            const uint32_t bits = std::bit_cast<uint32_t>(v);
+            return (bits & 0xffffu) == 0 && (bits & 0x7f800000u) != 0x7f800000u;
+        };
+        // Some exports store BF16 weights in F32 tensors. Narrow only losslessly.
+        if (std::all_of(input, input + count, exactly_bf16)) {
+            auto packed = HostTensor::create({src.desc.shape[0], src.desc.shape[1]}, DType::BF16);
+            packed.desc.name = src.desc.name;
+            convert_f32_to_bf16(input, packed.data<uint16_t>(), count);
+            return upload_cuda_weight(ctx, arena, packed);
+        }
+    }
+    return upload_cuda_matrix(ctx, arena, src);
 }
 
 DType mla_weight_dtype(DType source) {
@@ -430,8 +451,8 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& arena, LoadedM
             if (!lr.attn_post_norm.bytes().empty()) L.attn_post_norm_w = upload_cuda_weight(ctx, arena, lr.attn_post_norm);
             if (!lr.ffn_post_norm.bytes().empty()) L.ffn_post_norm_w = upload_cuda_weight(ctx, arena, lr.ffn_post_norm);
             if (!lr.ple_gate.bytes().empty()) {
-                L.ple_gate = upload_cuda_matrix(ctx, arena, lr.ple_gate);
-                L.ple_projection = upload_cuda_matrix(ctx, arena, lr.ple_projection);
+                L.ple_gate = upload_cuda_ple_matrix(ctx, arena, lr.ple_gate);
+                L.ple_projection = upload_cuda_ple_matrix(ctx, arena, lr.ple_projection);
                 L.ple_post_norm = upload_cuda_weight(ctx, arena, lr.ple_post_norm);
             }
             if (L.cfg.mla.latent_rank > 0) {

@@ -151,6 +151,49 @@ __global__ void k_dit_quantize(const Element<Format>* x, BlockQ8_1* out, size_t 
     }
 }
 
+__global__ void k_pack_bf16_gemm_pair(const float* x, const uint16_t* w, uint16_t* x_pair, uint16_t* w_pair,
+                                      size_t input_vectors, size_t total_vectors, int vectors_per_row) {
+    const size_t start = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride = gridDim.x * blockDim.x;
+    for (size_t index = start; index < total_vectors; index += stride) {
+        const bool activation = index < input_vectors;
+        const size_t i = activation ? index : index - input_vectors;
+        const size_t destination = i + (i / vectors_per_row) * vectors_per_row;
+        auto* first = reinterpret_cast<uint4*>(activation ? x_pair : w_pair) + destination;
+        auto* second = first + vectors_per_row;
+        uint4 lo, hi;
+        if (activation) {
+            float v[kVector];
+            load_vector<DType::F32>(x + i * kVector, v);
+            unsigned high[kVector / 2], low[kVector / 2];
+            #pragma unroll
+            for (int j = 0; j < kVector; ++j) {
+                auto h = __float2bfloat16_rn(v[j]);
+                float round = __bfloat162float(h);
+                if (isfinite(v[j]) && !isfinite(round)) {
+                    h = __float2bfloat16_rz(v[j]);
+                    round = __bfloat162float(h);
+                }
+                const unsigned l = isfinite(v[j]) ? from_float<DType::BF16>(v[j] - round) : 0u;
+                const unsigned hbits = __bfloat16_as_ushort(h);
+                if (j % 2 == 0) {
+                    high[j / 2] = hbits;
+                    low[j / 2] = l;
+                } else {
+                    high[j / 2] |= hbits << 16;
+                    low[j / 2] |= l << 16;
+                }
+            }
+            hi = make_uint4(high[0], high[1], high[2], high[3]);
+            lo = make_uint4(low[0], low[1], low[2], low[3]);
+        } else {
+            hi = lo = reinterpret_cast<const uint4*>(w)[i];
+        }
+        *first = hi;
+        *second = lo;
+    }
+}
+
 template<DType Src>
 __global__ void k_dit_cast(const Element<Src>* src, float* dst, size_t count) {
     const size_t start = (blockIdx.x * blockDim.x + threadIdx.x) * kVector;
@@ -213,6 +256,7 @@ Int8Linear int8_linear(DType dtype) {
         case DType::Q6_A:  return {mmq_q6_a_q8_1, gemv_q6_a_q8_1};
         case DType::Q4_K:  return {mmq_q4_k_q8_1, gemv_q4_k_q8_1};
         case DType::Q5_K:  return {mmq_q5_k_q8_1, gemv_q5_k_q8_1};
+        case DType::Q5_KA: return {mmq_q5_ka_q8_1, gemv_q5_ka_q8_1};
         case DType::Q6_K:  return {mmq_q6_k_q8_1, gemv_q6_k_q8_1};
         default: return {};
     }
@@ -272,6 +316,22 @@ WorkspaceLayout workspace_layout(int M, int N, int K, DType w_dtype, DType x_dty
 }
 
 }  // namespace
+
+void pack_bf16_gemm_pair(const float* x, const uint16_t* w, uint16_t* x_pair, uint16_t* w_pair,
+                         int M, int N, int K, cudaStream_t stream) {
+    if (M <= 0 || N <= 0 || K <= 0 || K % kVector)
+        throw std::invalid_argument("Invalid BF16 pair dimensions");
+    require_buffer(x, alignof(float));
+    require_buffer(w, alignof(uint4));
+    require_buffer(x_pair, alignof(uint4));
+    require_buffer(w_pair, alignof(uint4));
+    const int columns = K / kVector;
+    const size_t input = static_cast<size_t>(M) * columns;
+    const size_t total = input + static_cast<size_t>(N) * columns;
+    k_pack_bf16_gemm_pair<<<launch_blocks(total, kThreads), kThreads, 0, stream>>>(x, w, x_pair, w_pair,
+        input, total, columns);
+    FUSIONRT_CUDA_CHECK(cudaGetLastError());
+}
 
 bool dit_supports_weight_dtype(DType w_dtype) {
     return is_weight_codec_dtype(w_dtype) || int8_linear(w_dtype).mmq || f32_linear(w_dtype);

@@ -315,7 +315,15 @@ void execute_ir_graph_cuda(
                         if (!packed) {
                             if (use_fused && !verify && node.ple_projection &&
                                 try_dense_ple_prefill(ctx, in_p, w, out, rows, cols, node.input_cols, linear)) return;
-                            if (pos_dev && rows > 1 && w.dtype == DType::F32) {
+                            // Keep the SIMT/F32-activation fallback for BF16 PLE,
+                            // including the rows used by greedy verification.
+                            if (node.ple_projection && w.dtype == DType::BF16) {
+                                if constexpr (Observe) CudaLinearObservation::record(linear, CudaLinearExecution::Fp32Simt);
+                                for (int r = 0; r < rows; ++r)
+                                    cuda_ops::linear_w_bf16_f32(in_p + static_cast<size_t>(r) * node.input_cols,
+                                        w.ptr<uint16_t>(), out + static_cast<size_t>(r) * cols,
+                                        1, cols, node.input_cols, ctx.stream());
+                            } else if (pos_dev && rows > 1 && w.dtype == DType::F32) {
                                 for (int r = 0; r < rows; ++r)
                                     dispatch_linear(ctx, in_p + static_cast<size_t>(r) * node.input_cols, w,
                                         out + static_cast<size_t>(r) * cols, 1, cols, node.input_cols, use_fused, true, linear);

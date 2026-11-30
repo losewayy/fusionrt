@@ -73,6 +73,11 @@ void gemv_q4_ka_q8_1(const void* x, const void* w, float* y, int N, int K, cudaS
                      GemvGeometry geometry = {});
 void gemv_q6_a_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
                      GemvGeometry geometry = {});
+void gemv_q5_ka_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
+                      GemvGeometry geometry);
+void gemv_batched_q5_ka_q8_1(const void* x, const void* w, float* y, int M, int N, int K,
+                              cudaStream_t stream, GemvGeometry geometry);
+void linear_q5_ka_f32(const float* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream);
 void gemv_q5_k_q8_1(const void* x_q8, const void* w_q5_k, float* y, int N, int K, cudaStream_t stream,
                    GemvGeometry geometry = {});
 
@@ -98,6 +103,8 @@ void mmq_q4_ka_q8_1(const void* x, const void* w, float* y, int M, int N, int K,
                      const CostHardware& hw = {});
 void mmq_q6_a_q8_1(const void* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream,
                      const CostHardware& hw = {});
+void mmq_q5_ka_q8_1(const void* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream,
+                     const CostHardware& hw);
 void mmq_q5_k_q8_1(const void* x_q8, const void* w, float* y, int M, int N, int K, cudaStream_t stream,
                      const CostHardware& hw = {});
 void mmq_tuned_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,
@@ -322,6 +329,8 @@ void fused_gemv_q8_a(const float* x, const void* w_q8_a, float* y,
 
 // Prefill cuBLAS FP16 Tensor Core helpers (M >= 16)
 void dequantize_to_f16(const void* w, DType dt, uint16_t* out_f16, int N, int K, cudaStream_t stream);
+void pack_bf16_gemm_pair(const float* x, const uint16_t* w, uint16_t* x_pair, uint16_t* w_pair,
+                         int M, int N, int K, cudaStream_t stream);
 void rmsnorm_or_copy_to_f16(const float* x, const float* norm_w, uint16_t* out_f16,
                             int M, int K, float eps, cudaStream_t stream);
 void cublas_linear_f16_f32(cublasHandle_t handle, const uint16_t* x_f16, const uint16_t* w_f16,

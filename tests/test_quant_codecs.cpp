@@ -464,9 +464,36 @@ static void test_wide_ptq_mmq(CudaContext& ctx) {
         throw std::runtime_error("Wide PTQ1_0 D4 MMQ must round like its AoS reference");
 }
 
+static void test_wide_codec_mmq(CudaContext& ctx) {
+    constexpr int M = 512, N = 4097, reference_rows = 65;
+    for (const auto& f : codec_fixtures) {
+        if (f.type != DType::IQ4_NL && f.type != DType::Q3_K && f.type != DType::IQ2_S) continue;
+        auto& arena = ctx.scratch_arena();
+        auto rewind = arena.scoped_rewind();
+        const int K = 3 * f.elements;
+        const auto w = ctx.upload(packed_fixture(f, {N, K}), false);
+        HostTensor input({M, K}, DType::F32);
+        const auto values = codec_input(M, K);
+        std::copy(values.begin(), values.end(), input.data<float>());
+        const auto x = ctx.upload(input, false);
+        auto q = arena.alloc_tensor({M, K}, DType::Q8_1);
+        auto wide = arena.alloc_tensor({M, N}, DType::F32);
+        auto narrow = arena.alloc_tensor({reference_rows, N}, DType::F32);
+        cuda_ops::quantize_x_q8_1(x.ptr<float>(), nullptr, nullptr, nullptr, q.ptr(), M, K, 0, ctx.stream());
+        cuda_ops::codec_mmq_q8_1(q.ptr(), w.ptr(), f.type, wide.ptr<float>(), M, N, K, ctx.stream(), ctx.cost_hardware());
+        cuda_ops::codec_mmq_q8_1(q.ptr(), w.ptr(), f.type, narrow.ptr<float>(), reference_rows, N, K,
+                                ctx.stream(), ctx.cost_hardware());
+        const auto actual = ctx.download(wide), expected = ctx.download(narrow);
+        constexpr size_t count = reference_rows * N;
+        require_codec_close(f.type, "wide MMQ vs narrow MMQ with tail tile",
+                            {actual.data<float>(), count}, {expected.data<float>(), count});
+    }
+}
+
 void test_cuda_codec_int8(CudaContext& ctx) {
     test_legacy_k32_mmq(ctx);
     test_wide_ptq_mmq(ctx);
+    test_wide_codec_mmq(ctx);
     auto& arena = ctx.scratch_arena();
     const auto mark = arena.mark();
     const int crossover = ctx.mmq_crossover_m();

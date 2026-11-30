@@ -9,7 +9,7 @@ namespace fusionrt {
 
 enum class CudaLinearExecution {
     Unobserved, Fp32Simt, Fp16Tensor, Bf16Tensor, CublasFp16, CublasSgemm, CublasBf16x9,
-    Int8Tensor, Dp4a, Mixed
+    Int8Tensor, Dp4a, Mixed, CublasBf16
 };
 
 struct CudaLinearObservation {

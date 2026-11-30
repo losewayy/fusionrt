@@ -69,6 +69,7 @@ enum class DType : uint8_t {
     K8V4,      // KV policy: Q8_0 keys and Q4_0 values.
     FUSIONRT_ADDED_WEIGHT_CODECS(FUSIONRT_CODEC_ENUM)
 #undef FUSIONRT_CODEC_ENUM
+    Q5_KA,     // CUDA: 256 Q5_K weights with aligned K32 quants
 };
 
 static_assert(static_cast<unsigned>(DType::PTQ1_0) == 29);
@@ -178,11 +179,26 @@ inline constexpr unsigned unpack_k_scale_min(const uint8_t* s, int sub) {
 #if defined(__CUDACC__)
 __host__ __device__
 #endif
-inline constexpr unsigned unpack_q4_ka_scales(const BlockQ4_KA& b, int sub) {
+inline constexpr unsigned unpack_repacked_k_scales(const uint8_t* scales, int sub) {
     const int byte = sub + sub / 2;
-    const unsigned pair = b.scales[byte] | (static_cast<unsigned>(b.scales[byte + 1]) << 8);
+    const unsigned pair = scales[byte] | (static_cast<unsigned>(scales[byte + 1]) << 8);
     return (pair >> ((sub & 1) * 4)) & 4095;
 }
+
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline constexpr unsigned unpack_q4_ka_scales(const BlockQ4_KA& b, int sub) {
+    return unpack_repacked_k_scales(b.scales, sub);
+}
+
+struct alignas(16) BlockQ5_KA {
+    uint8_t ql[8][16];  // Low bits for the first and second K16 in each nibble.
+    uint8_t qh[2][16];  // Four K32 groups per byte, one nibble for each K16.
+    uint16_t d, dmin;
+    uint8_t scales[12]; // Consecutive 12-bit scale/minimum pairs.
+};
+static_assert(sizeof(BlockQ5_KA) == sizeof(BlockQ5_K));
 
 struct alignas(16) BlockQ6_A {
     uint8_t ql[8][16];
@@ -206,6 +222,7 @@ inline constexpr size_t dtype_block_size(DType dt) {
     switch (dt) {
         case DType::Q8_1: return 32;
         case DType::Q4_KA:
+        case DType::Q5_KA:
         case DType::Q6_A:
         case DType::Q4_A:
         case DType::Q8_A: return 256;
@@ -220,7 +237,7 @@ inline constexpr bool dtype_is_quantized(DType dt) {
     return dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_1 ||
            dt == DType::Q2_K || dt == DType::Q4_K || dt == DType::Q5_K || dt == DType::Q6_K ||
            dt == DType::Q4_A || dt == DType::Q8_A || dt == DType::Q8_1 ||
-           dt == DType::Q4_KA || dt == DType::Q6_A || is_weight_codec_dtype(dt);
+           dt == DType::Q4_KA || dt == DType::Q5_KA || dt == DType::Q6_A || is_weight_codec_dtype(dt);
 }
 
 inline constexpr size_t dtype_type_size(DType dt) {
@@ -228,6 +245,7 @@ inline constexpr size_t dtype_type_size(DType dt) {
         case DType::U8: return 1;
         case DType::K8V4: return 0;
         case DType::Q4_KA: return sizeof(BlockQ4_KA);
+        case DType::Q5_KA: return sizeof(BlockQ5_KA);
         case DType::Q6_A: return sizeof(BlockQ6_A);
         case DType::Q4_A: return sizeof(BlockQ4_A);
         case DType::Q8_A: return sizeof(BlockQ8_A);
@@ -276,6 +294,7 @@ inline const char* dtype_name(DType dt) {
         case DType::Q5_K: return "Q5_K";
         case DType::Q6_K: return "Q6_K";
         case DType::Q4_KA: return "Q4_KA";
+        case DType::Q5_KA: return "Q5_KA";
         case DType::Q6_A: return "Q6_A";
         case DType::Q4_A: return "Q4_A";
         case DType::Q8_A: return "Q8_A";
