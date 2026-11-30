@@ -1,0 +1,91 @@
+# fusionrt
+
+实验性的 C++20 / CUDA / Vulkan 大语言模型推理引擎（WIP）。
+
+[English](README.md) | 简体中文
+
+这是一个聚焦单卡显存量化核函数、分页 KV 缓存与硬件成本模型调度的个人研究项目，主要在 RTX 5070 Ti Laptop（`sm_120`）上测试验证。目前仍在持续开发中，不作为开箱即用的生产替代方案。
+
+## 关联项目（均处于 WIP 开发阶段）
+
+- [inferpeak](https://github.com/losewayy/inferpeak)：硬件显存带宽、缓存层级与计算吞吐测试工具，导出 `device_profile.json`。
+- [kernprobe](https://github.com/losewayy/kernprobe)：差分数值校验、跨引擎对拍与算子 Roofline 分析工具。
+- [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT)：基于 `fusionrt_ops` 算子库的 ComfyUI 低比特量化与 `NVFP4` DiT 扩展节点。
+- `fusionrt-ui`（`fusionrt-web`）：直接请求 `fusionrt serve` 的纯静态本地 Web 对话前端。
+
+## 架构与实现
+
+项目聚焦单卡消费级显存环境，主要围绕这几处结构实现：
+
+- **权重解包与矩阵乘解耦**：不为每种量化格式单独维护一套完整的 CUDA / CPU 乘加与激活流水线。除了少数高频格式（`Q4_0`、`Q8_0`、`Q2_K`、`Q4_K`、`Q5_K`、`Q6_K` 与 `Q4_1`）保留调优路径外，其余格式统一通过 `IntegerWeightBasis` / `WeightCodec` 拆成标准整数元素与缩放/偏移，再由 `Q8ActivationSpec` 显式约定激活排布与分组求和编码，复用到 CUDA MMQ D4、CPU AVX2 和 GLSL `WeightSample` 流水线上。新增格式时不必重写一遍各后端矩阵乘。
+- **按实测硬件参数调度**：不依赖单纯手填固定卸载层数来切分模型，而是用 `inferpeak` 测出的真实设备带宽、L2 拐点与计算吞吐（`device_profile.json`）驱动 `cost_model.h`，结合按需增长的分页 KV、锁页内存换出以及热 GPU / 冷 CPU MoE 专家分层（`moe_residency.h`）在可用显存边界内分配计算与存储。
+- **算子库可脱离推理循环独立链接（`fusionrt_ops`）**：`src/cuda/` 下的核函数按 `matmul/`、`sequence/`、`epilogue/` 拆层，并独立编成静态库，不与模型会话调度绑死，因此 `ComfyUI-FusionRT` 等外部宿主可以直接链接它的紧致量化线性核与 `NVFP4` 转换路径。
+
+## 实测对比
+
+测试环境：单卡 RTX 5070 Ti Laptop GPU（`sm_120`，12 GB 显存，CUDA 13.4，Windows WDDM）；统一使用 `F16` KV、`ubatch=512`，取 3 次均值，开启 CUDA Graph。MoE 模型超出单卡显存，对照组 `llama-bench` 使用 `-fitt 1024 -fitc 2048` 自动分配，`fusionrt` 使用 `inferpeak` 设备档案自动放置；`Bonsai PTQ1_0` 对照的是带三元核分支的 `PrismML llama.cpp`（`43f31f4`），其余模型对照标准 `llama.cpp`（`7874988b4`）。
+
+| 模型与格式 | 对照版本 | 对照 `pp2048` / `tg64`（tok/s） | `fusionrt` `pp2048` / `tg64`（tok/s） | 差异（prefill / decode） |
+| :--- | :--- | ---: | ---: | :--- |
+| `Qwen3-0.6B`（`Q4_K_M`） | `llama.cpp` `7874988b4` | 20273.42 / 496.89 | 29131.61 / 604.13 | +43.7% / +21.6% |
+| `Qwen3.5-2B`（`Q4_K_M`，GDN） | `llama.cpp` `7874988b4` | 10818.51 / 231.91 | 12568.55 / 276.08 | +16.2% / +19.0% |
+| `Gemma 4 E4B`（`Q4_K_M`） | `llama.cpp` `7874988b4` | 8054.11 / 106.46 | 4805.82 / 117.33 | -40.3% / +10.2% |
+| `Qwen3-30B-A3B`（`Q4_K_M`，MoE 卸载） | `llama.cpp` `7874988b4` | 647.07 / 32.03 | 827.28 / 27.14 | +27.9% / -15.3% |
+| `Ternary-Bonsai-2.5-27B`（`PTQ1_0`） | `PrismML llama.cpp` `43f31f4` | 1215.66 / 62.25 | 998.74 / 50.86 | -17.8% / -18.3% |
+
+## 支持范围与当前状态
+
+### 主路径（已在真实权重上验证）
+
+- **模型架构**：Dense GQA（Llama 3、Qwen2 / 2.5 / 3、SmolLM2）、Qwen3.5 GatedDeltaNet 混合架构、Gemma 4 E4B（`head_dim` 512/256、共享 KV、PLE 逐层嵌入），以及稀疏 MoE（已在 `Qwen3-30B-A3B` 真实权重上运行 GPU 热专家 + CPU 冷专家分层调度）。
+- **量化格式（21 种 GGUF 格式）**：保留 `Q4_0`、`Q8_0`、`Q2_K`、`Q4_K`、`Q5_K`、`Q6_K`（及 `Q4_1`）调优路径，并通过 `IntegerWeightBasis` / `WeightCodec` 覆盖 `Q3_K`、`IQ2_XXS`、`IQ2_XS`、`IQ2_S`、`IQ3_XXS`、`IQ3_S`、`IQ4_NL`、`IQ4_XS`、`MXFP4`、`TQ1_0`、`TQ2_0`、`Q2_0`、`PQ2_0` 与 `PTQ1_0`（14 个通用 codec 均带合成一致性回归）。支持 `PTQ1_0` / `Q2_K` / `IQ2_S` INT8 MMQ 预填、分块 FWHT 直接写入 D4 MMA 瓦片、CPU MoE 卸载路径的 AVX2 整数基权重跨行复用，以及 `fusionrt_ops` 内的 `sm_120f` 原生 `NVFP4` 转换。
+- **KV 缓存与调度**：按需增长的分页 `F16`、`Q8_0` 与 `K8V4`（`Q8_0` Key / `Q4_0` Value）KV 缓存、按 head 连续排布的压缩 KV 预填流水线、`--slots N` 写时复制前缀复用、有界 GDN 轮次检查点、锁页内存 KV 换出（`--kv-vram-mb`、`--host-kv-mb`）、CUDA Graph 解码捕获，以及由 `inferpeak` 档案驱动的硬件成本模型（`cost_model.h`）。
+- **投机解码与协议层**：支持提示词前缀查表（`--spec-ngram`）、GGUF 草稿模型（`--draft-model`）以及原生 NextN MTP（`--spec-mtp`，支持 Graph 验证与 `--draft-tokens auto`）。内置本地 HTTP 服务，兼容 `/v1/completions`、OpenAI `/v1/chat/completions` 与 `/v1/responses`、Anthropic `/v1/messages`，支持 Qwen XML/JSON 工具调用语法、前缀命中统计与单根 JSON 文法约束。
+- **多模态输入（CUDA）**：支持通过 `--mmproj` 与 `--image` / base64 输入图像（仅限非交错 8-bit PNG、24/32-bit 未压缩 BMP、PPM、PGM），已在 Gemma 4 E4B（`gemma4v`）真实权重上验证。
+
+### 实验性 / 未完成边界（WIP）
+
+- **Vulkan 后端**：支持紧凑量化解码、CoopMat 预填、`F16`/`Q8_0` KV、分块 GDN、MoE、视觉编码与投机解码（`--backend vulkan`），并已将 GLSL 兜底解码统一为 `WeightSample` 整数合同。目前尚未接入 Vulkan INT8 协同矩阵预填路径，大模型的整体吞吐仍低于 CUDA。
+- **Clover 块扩散**：CUDA `run --block-diffusion` 已实现 `Clover-35B-A3B-Preview` 原生低置信度块扩散解码（`BD-GDN` 预览与非终止块因果重放）。目前仅限 eager CUDA 纯文本命令行使用，尚未接入 `serve`、Vulkan 与 CUDA Graph。
+- **合成覆盖或部分支持**：DeepSeek MLA 吸收式注意力、以及 `Qwen3.5 MoE` / `Gemma 4 MoE` 加载器目前主要为合成测试覆盖；除 Gemma 4 外的其它多模态投影器尚缺真实权重完整验证。暂不支持原生 Qwen-VL 文本 M-RoPE 与 Qwen3-VL DeepStack。
+- **已知限制**：仅面向单卡环境，不支持多卡张量或流水线并行。模型加载会检查当前设备的可用显存与预留余量，超出容量时会拒绝加载。`MTP` 验证与 `PTQ1_0` 预填路径目前仍有优化空间。
+
+## 模块结构
+
+- `src/io/`：GGUF / Safetensors 读取器、分词器与位图解码器。
+- `src/core/`：张量管理、`IntegerWeightBasis`、计算图 IR、采样器、硬件成本模型与 AVX2/AVX-512 CPU MoE 执行器。
+- `src/cuda/`：拆分为 `matmul/`、`sequence/`、`epilogue/` 的核函数库（独立产出 `fusionrt_ops` 静态库）。
+- `src/vulkan/`：实验性 Vulkan 后端及 `shaders/` 下的 GLSL 计算着色器。
+- `src/models/`：权重放置与切分、会话与 KV/GDN 状态、CUDA Graph/IR 执行器、Clover 加载器与 Vulkan 运行时。
+- `src/server/`、`src/cli/`、`src/bench/`：HTTP 服务适配层、命令行入口与基准测试工具。
+
+## 编译构建
+
+需要 CMake 3.24+ 与 C++20 编译器。CUDA（`sm_80`–`sm_120`，Toolkit 12.0+；`sm_120` NVFP4 需 12.8+）与 Vulkan（`VULKAN_SDK` 与 `glslc`）为可选项。
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+多架构 CUDA 联合编译（`sm_80` 到 `sm_120`）：
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFUSIONRT_ENABLE_CUDA=ON -DFUSIONRT_ENABLE_VULKAN=OFF -DCMAKE_CUDA_ARCHITECTURES="80;86;89;90;120"
+cmake --build build -j
+```
+
+## 使用示例
+
+```bash
+./build/fusionrt inspect --model /path/to/model.gguf
+./build/fusionrt serve --model /path/to/model.gguf --kv-dtype q8_0 --slots 2 --max-seq 32768
+./build/fusionrt run --model /path/to/clover.gguf --block-diffusion --chatml --prompt "What is photosynthesis?" --steps 64
+```
+
+对于未内嵌预览张量的裁减版 Clover GGUF，请将官方配套的 `bd_gdn_conv_right_weight.safetensors` 和 `bd_gdn_softmax_scalars.safetensors` 放在同级目录下。
+
+## License
+
+MIT（见 [LICENSE](LICENSE)）
