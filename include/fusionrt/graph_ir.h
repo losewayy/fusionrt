@@ -26,6 +26,8 @@ enum class OpKind : uint8_t {
     GEMMA_PLE_GATE = 14,
     MLA_ATTN_BLOCK = 15,
     GDN_PREVIEW_BLOCK = 16,
+    FUSED_RMSNORM_RESIDUAL = 17,
+    GEMMA_PLE_PROJECT = 18,
 };
 
 inline const char* op_kind_name(OpKind op) {
@@ -34,6 +36,7 @@ inline const char* op_kind_name(OpKind op) {
         case OpKind::LINEAR:                   return "LINEAR";
         case OpKind::FUSED_RMSNORM_LINEAR:     return "FUSED_RMSNORM_LINEAR";
         case OpKind::ADD_RESIDUAL:             return "ADD_RESIDUAL";
+        case OpKind::FUSED_RMSNORM_RESIDUAL:   return "FUSED_RMSNORM_RESIDUAL";
         case OpKind::FUSED_ADD_RMSNORM_LINEAR: return "FUSED_ADD_RMSNORM_LINEAR";
         case OpKind::MLA_ATTN_BLOCK:           return "MLA_ATTN_BLOCK";
         case OpKind::GQA_ATTN_BLOCK:           return "GQA_ATTN_BLOCK";
@@ -47,6 +50,7 @@ inline const char* op_kind_name(OpKind op) {
         case OpKind::GEGLU_Q8_LINEAR:          return "GEGLU_Q8_LINEAR";
         case OpKind::MOE_FFN_BLOCK:            return "MOE_FFN_BLOCK";
         case OpKind::GEMMA_PLE_GATE:           return "GEMMA_PLE_GATE";
+        case OpKind::GEMMA_PLE_PROJECT:        return "GEMMA_PLE_PROJECT";
     }
     return "UNKNOWN";
 }

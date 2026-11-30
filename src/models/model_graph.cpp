@@ -178,18 +178,28 @@ int append_dense(MiniGraph& graph, int input, int index, const CudaDenseGQALayer
     if (!layer.ple_gate.data) return ffn;
     const int gate = linear(graph, ffn, layer.ple_gate, prefix + "ple_gate", nullptr, false, true);
     IRNode gated;
-    gated.op = OpKind::GEMMA_PLE_GATE;
+    gated.op = OpKind::GEMMA_PLE_PROJECT;
     gated.inputs = {gate};
-    gated.output_cols = static_cast<int>(layer.ple_gate.shape[0]);
-    gated.out = graph.new_value(gated.output_cols, prefix + "ple_gate_out");
+    gated.input_cols = static_cast<int>(layer.ple_projection.shape[1]);
+    gated.output_cols = static_cast<int>(layer.ple_projection.shape[0]);
+    gated.out = graph.new_value(gated.output_cols, prefix + "ple_proj");
+    gated.weight = &layer.ple_projection;
     gated.layer_index = index;
-    gated.tag = prefix + "ple_gelu_mul";
-    const int activated = gated.out;
+    gated.tag = prefix + "ple_gelu_proj";
+    const int update = gated.out;
     graph.add_node(std::move(gated));
-    int update = linear(graph, activated, layer.ple_projection, prefix + "ple_proj", nullptr, false, true);
-    update = norm(graph, update, layer.ple_post_norm, graph.hidden_size, cfg.rms_norm_eps,
-                  prefix + "ple_post_norm", prefix + "ple_post_norm");
-    return residual(graph, ffn, update, prefix + "h2_ple", prefix + "ple_add", layer.output_scale);
+    IRNode finish;
+    finish.op = OpKind::FUSED_RMSNORM_RESIDUAL;
+    finish.inputs = {ffn, update};
+    finish.input_cols = finish.output_cols = graph.hidden_size;
+    finish.out = graph.new_value(finish.output_cols, prefix + "h2_ple");
+    finish.norm_eps = cfg.rms_norm_eps;
+    finish.norm_weight = &layer.ple_post_norm;
+    finish.output_scale = layer.output_scale;
+    finish.tag = prefix + "ple_norm_add";
+    const int updated = finish.out;
+    graph.add_node(std::move(finish));
+    return updated;
 }
 
 int append_recurrent(MiniGraph& graph, int input, int index, const CudaGatedDeltaNetLayer& layer,

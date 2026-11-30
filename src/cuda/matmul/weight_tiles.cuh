@@ -352,8 +352,8 @@ struct MmqSplitAffineActivationTile : MmqActivationTile<Rows, BK, true> {
     float sum_hi[BK][Rows];
 };
 
-template <int Rows, int BK, int Segments>
-struct MmqSplitAffineWeightTile : MmqWeightTile<Rows, BK, Segments, true> {
+template <int Rows, int BK>
+struct MmqSplitAffineOffsets {
     alignas(16) float offset[BK][2 * Rows];
 
     __device__ __forceinline__ void set_offset(int slot, int row, float lo, float hi) {
@@ -364,6 +364,21 @@ struct MmqSplitAffineWeightTile : MmqWeightTile<Rows, BK, Segments, true> {
 
     __device__ __forceinline__ float4 offset_pair(int slot, int row) const {
         return *reinterpret_cast<const float4*>(&offset[slot][2 * row]);
+    }
+};
+
+template <int Rows, int BK, int Segments>
+struct MmqSplitAffineWeightTile : MmqWeightTile<Rows, BK, Segments, true>, MmqSplitAffineOffsets<Rows, BK> {};
+
+template <int Rows, int BK>
+struct MmqQ2WeightTile : MmqQuants<Rows, 2 * BK>, MmqSplitAffineOffsets<Rows, BK> {
+    // A K128 stage does not cross a Q2_K block. The K16 scales are
+    // already folded into the expanded bytes, leaving one base per row.
+    alignas(8) float base[Rows];
+
+    __device__ __forceinline__ float4 scale_pair(int, int row) const {
+        const auto pair = *reinterpret_cast<const float2*>(base + row);
+        return make_float4(pair.x, pair.y, 0.f, 0.f);
     }
 };
 
@@ -479,8 +494,9 @@ struct WeightTileCodec {
 
     template <int Rows, int BK>
     using Tile = std::conditional_t<compact_q6, MmqQ6WeightTile<Rows, BK>,
+                 std::conditional_t<folded_q2, MmqQ2WeightTile<Rows, BK>,
                  std::conditional_t<split_affine, MmqSplitAffineWeightTile<Rows, BK, segments>,
-                                    MmqWeightTile<Rows, BK, segments, affine || split_scale>>>;
+                                    MmqWeightTile<Rows, BK, segments, affine || split_scale>>>>;
 
     template <int Rows, int BK>
     using ActivationTile = std::conditional_t<folded_q3, MmqZeroPointActivationTile<Rows, BK>,
@@ -530,14 +546,27 @@ struct WeightTileCodec {
             mmq_copy_async<16>(tile.segment(row, slot * 2 + 1), ptr + 1);
             tile.set_scale(slot, row, half_bits_to_f32(__ldg(src.d + sub)));
         } else {
-            // Legacy K32 GGUF blocks can have only byte-aligned payloads.
             const auto* bytes = reinterpret_cast<const uint8_t*>(src.qs);
+            const auto alignment = reinterpret_cast<uintptr_t>(bytes) & 3u;
             #pragma unroll
             for (int part = 0; part < segments; ++part) {
                 auto* segment = tile.segment(row, slot * segments + part);
                 #pragma unroll
-                for (int word = 0; word < 4; ++word)
-                    segment[word] = codec_detail::le32(bytes + part * 16 + word * 4);
+                for (int word = 0; word < 4; ++word) {
+                    const auto* p = bytes + part * 16 + word * 4;
+                    if constexpr (std::is_same_v<W, BlockQ4_1>) {
+                        if (alignment == 0) {
+                            segment[word] = __ldg(reinterpret_cast<const unsigned*>(p));
+                            continue;
+                        }
+                        if (alignment == 2) {
+                            const auto* h = reinterpret_cast<const uint16_t*>(p);
+                            segment[word] = __ldg(h) | (static_cast<unsigned>(__ldg(h + 1)) << 16);
+                            continue;
+                        }
+                    }
+                    segment[word] = codec_detail::le32(p);
+                }
             }
             float offset = 0.0f;
             if constexpr (affine) offset = half_bits_to_f32(src.m);
@@ -706,11 +735,59 @@ __device__ __forceinline__ void load_subbyte_k_tile(const W* w,
             } else {
                 const auto l = Codec::group_params(src, (sub_base + word) * 32);
                 const auto h = Codec::group_params(src, (sub_base + word) * 32 + 16);
-                ws.set_scale(word, row, codec_detail::half(src + 80));
+                if (word == 0) ws.base[row] = codec_detail::half(src + 80);
                 ws.set_offset(word, row, l.offset, h.offset);
             }
         }
     }
+}
+
+template <class Codec>
+__device__ __forceinline__ uint2 iq_signed_pair(const uint8_t* b, int sub, int pair) {
+    using namespace codec_detail;
+    uint64_t grid;
+    unsigned signs;
+    if constexpr (std::is_same_v<Codec, WeightCodec<DType::IQ2_XXS>>) {
+        const auto* group = b + 2 + sub * 8;
+        grid = iq2xxs_grid[group[pair]];
+        signs = ksigns_iq2xs[(le32(group + 4) >> (7 * pair)) & 127];
+    } else if constexpr (std::is_same_v<Codec, WeightCodec<DType::IQ2_XS>>) {
+        const unsigned packed = le16(b + 2 + sub * 8 + pair * 2);
+        grid = iq2xs_grid[packed & 511u];
+        signs = ksigns_iq2xs[packed >> 9];
+    } else if constexpr (std::is_same_v<Codec, WeightCodec<DType::IQ2_S>>) {
+        const int i = 4 * sub + pair;
+        grid = iq2s_grid[b[2 + i] | (((b[66 + sub] >> (2 * pair)) & 3) << 8)];
+        signs = b[34 + i];
+    } else if constexpr (std::is_same_v<Codec, WeightCodec<DType::IQ3_XXS>>) {
+        const auto* ids = b + 2 + sub * 8 + pair * 2;
+        grid = iq3xxs_grid[ids[0]] | (static_cast<uint64_t>(iq3xxs_grid[ids[1]]) << 32);
+        signs = ksigns_iq2xs[(le32(b + 66 + sub * 4) >> (7 * pair)) & 127];
+    } else {
+        static_assert(std::is_same_v<Codec, WeightCodec<DType::IQ3_S>>);
+        const auto* ids = b + 2 + sub * 8 + pair * 2;
+        const unsigned hi = b[66 + sub] >> (2 * pair);
+        grid = iq3s_grid[ids[0] | ((hi & 1u) << 8)] |
+               (static_cast<uint64_t>(iq3s_grid[ids[1] | ((hi & 2u) << 7)]) << 32);
+        signs = b[74 + sub * 4 + pair];
+    }
+    auto apply_signs = [](unsigned word, unsigned bits) {
+        const unsigned ones = (bits | (bits << 7) | (bits << 14) | (bits << 21)) & 0x01010101u;
+        return (word ^ (ones * 255)) + ones;
+    };
+    return make_uint2(apply_signs(static_cast<unsigned>(grid), signs & 15),
+                      apply_signs(static_cast<unsigned>(grid >> 32), signs >> 4));
+}
+
+__device__ __forceinline__ unsigned iq4_lookup_word(unsigned indices) {
+    // Four byte indices are packed into the PRMT selector. Its high bit
+    // controls sign replication, so the two banks are selected separately.
+    const unsigned selector = (indices & 0x0fu) | ((indices >> 4) & 0x00f0u) |
+                              ((indices >> 8) & 0x0f00u) | ((indices >> 12) & 0xf000u);
+    const unsigned first = __byte_perm(0xbfad9881u, 0xf6eaddcfu, selector & 0x7777u);
+    const unsigned second = __byte_perm(0x26190d01u, 0x71594535u, selector & 0x7777u);
+    const unsigned mask = ((indices >> 3) & 0x01010101u) * 255u;
+    return (first & ~mask) | (second & mask);
 }
 
 template <class W, int BN, int BK, int Threads>
@@ -718,7 +795,11 @@ __device__ __forceinline__ void load_codec_tile(const W* w, typename WeightTileC
                                                int n0, int N, int K, int kb) {
     using Codec = typename W::Codec;
     constexpr int subs = Codec::kBlockSize / 32;
-    constexpr int lanes = Codec::kHasWarpInt8Block ? 4 : 8;
+    constexpr bool iq_pair = std::is_same_v<Codec, WeightCodec<DType::IQ2_XXS>> ||
+                             std::is_same_v<Codec, WeightCodec<DType::IQ2_XS>> || std::is_same_v<Codec, WeightCodec<DType::IQ2_S>> ||
+                             std::is_same_v<Codec, WeightCodec<DType::IQ3_XXS>> || std::is_same_v<Codec, WeightCodec<DType::IQ3_S>>;
+    constexpr bool iq4 = std::is_same_v<Codec, WeightCodec<DType::IQ4_NL>> || std::is_same_v<Codec, WeightCodec<DType::IQ4_XS>>;
+    constexpr int lanes = Codec::kHasWarpInt8Block || iq_pair ? 4 : 8;
     const int word = threadIdx.x % lanes;
     const int last = K / 32 - 1;
     for (int n = threadIdx.x / lanes; n < BN; n += Threads / lanes) {
@@ -738,9 +819,16 @@ __device__ __forceinline__ void load_codec_tile(const W* w, typename WeightTileC
                 const int sub = subs < BK ? min(kb + slot, last) : kb + slot;
                 const auto* src = row[sub / subs].packed;
                 const int part = sub % subs;
-                ws.segment(n, slot * 2 + word / 4)[word % 4] = Codec::decode_word(src, part * 8 + word);
-                if constexpr (lanes == 4)
-                    ws.segment(n, slot * 2 + 1)[word] = Codec::decode_word(src, part * 8 + word + 4);
+                if constexpr (iq_pair) {
+                    *reinterpret_cast<uint2*>(ws.segment(n, slot * 2 + word / 2) + (word % 2) * 2) =
+                        iq_signed_pair<Codec>(src, part, word);
+                } else if constexpr (iq4) {
+                    ws.segment(n, slot * 2 + word / 4)[word % 4] = iq4_lookup_word(Codec::nibble_word(src, part * 8 + word));
+                } else {
+                    ws.segment(n, slot * 2 + word / 4)[word % 4] = Codec::decode_word(src, part * 8 + word);
+                    if constexpr (lanes == 4)
+                        ws.segment(n, slot * 2 + 1)[word] = Codec::decode_word(src, part * 8 + word + 4);
+                }
                 if (word == 0) {
                     const auto lo = Codec::group_params(src, part * 32);
                     if constexpr (Codec::kMmqScaleSize == 16) {

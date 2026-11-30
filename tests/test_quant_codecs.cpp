@@ -501,6 +501,11 @@ static void test_native_mxfp4(CudaContext& ctx, int M, int N) {
     const size_t count = static_cast<size_t>(M) * N;
     require_codec_close(DType::MXFP4, "native FP4 MMA with rounded activations and tail tiles",
                         {a.data<float>(), count}, {e.data<float>(), count});
+    auto* packed = arena.alloc(cuda_ops::mxfp4_native_weight_bytes(N, K));
+    cuda_ops::pack_mxfp4_native_weights(w.ptr(), packed, N, K, ctx.stream());
+    if (!cuda_ops::try_mxfp4_native_q8_1(x.ptr(), nullptr, actual.ptr<float>(), M, N, K,
+                                         arena, ctx.stream(), packed) || ctx.download(actual).storage != a.storage)
+        throw std::runtime_error("Prepacked MXFP4 changes the native projection output");
     std::cout << "  [PASS] native sm_120f MXFP4 MMA vs rounded activation reference\n";
 }
 

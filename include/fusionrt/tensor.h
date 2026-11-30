@@ -40,6 +40,7 @@ struct Tensor {
     size_t byte_offset = 0;      // byte offset on CPU/CUDA base pointer
     std::string name;
     float codec_tile_scale = 1.0f;
+    const void* mxfp4_panel = nullptr;  // Optional native CUDA layout for the entire matrix.
     int hadamard_block = 0;
     const int8_t* hadamard_signs = nullptr;  // Device vector on uploaded rotated weights.
     int hadamard_head_dim = 0, hadamard_key_heads = 0;
@@ -118,6 +119,7 @@ struct Tensor {
         nbytes();
         Tensor v = *this;
         v.set_dimensions(dims);
+        v.mxfp4_panel = nullptr;
         return v;
     }
 
@@ -136,6 +138,7 @@ struct Tensor {
         Tensor s = *this;
         s.shape[0] = count;
         s.byte_offset += bytes_off;
+        s.mxfp4_panel = nullptr;
         s.vk_offset += bytes_off;
         return s;
     }

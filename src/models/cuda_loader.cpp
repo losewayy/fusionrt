@@ -3,6 +3,7 @@
 #include "../core/cpu_moe.h"
 #include "../core/moe_residency.h"
 #include "fusionrt/repack.h"
+#include "fusionrt/cuda_kernels.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include <algorithm>
@@ -82,10 +83,27 @@ Tensor upload_cuda_weight(CudaContext& ctx, CudaArena& arena, const HostTensor& 
     return dst;
 }
 
-Tensor upload_cuda_matrix(CudaContext& ctx, CudaArena& arena, const HostTensor& src, bool is_vocab_head = false) {
+size_t cuda_mxfp4_panel_bytes(const HostTensor& src) {
+    const auto& d = src.desc;
+    if (d.dtype != DType::MXFP4 || d.ndim != 2 || !std::in_range<int>(d.shape[0]) ||
+        !std::in_range<int>(d.shape[1]) || !cuda_ops::mxfp4_native_enabled() || !cuda_ops::mxfp4_native_supported()) return 0;
+    return cuda_ops::mxfp4_native_weight_bytes(static_cast<int>(d.shape[0]), static_cast<int>(d.shape[1]));
+}
+
+Tensor upload_cuda_matrix(CudaContext& ctx, CudaArena& arena, const HostTensor& src,
+                          bool is_vocab_head = false, bool pack_native = false) {
     const auto dtype = cuda_matrix_dtype(ctx.cost_hardware(), src, is_vocab_head);
-    return dtype == src.desc.dtype ? upload_cuda_weight(ctx, arena, src) :
-                                     upload_cuda_weight(ctx, arena, repack_matrix_for_cuda(ctx.cpu_workers(), src, dtype));
+    auto dst = dtype == src.desc.dtype ? upload_cuda_weight(ctx, arena, src) :
+                                       upload_cuda_weight(ctx, arena, repack_matrix_for_cuda(ctx.cpu_workers(), src, dtype));
+    const auto panel_bytes = pack_native && !is_vocab_head ? cuda_mxfp4_panel_bytes(src) : 0;
+    const auto aligned = detail::checked_align_up(arena.used(), size_t{256});
+    if (panel_bytes && aligned <= arena.capacity() && panel_bytes <= arena.capacity() - aligned) {
+        auto* packed = arena.alloc(panel_bytes);
+        cuda_ops::pack_mxfp4_native_weights(dst.ptr(), packed, static_cast<int>(dst.shape[0]),
+                                            static_cast<int>(dst.shape[1]), ctx.stream());
+        dst.mxfp4_panel = packed;
+    }
+    return dst;
 }
 
 Tensor upload_cuda_ple_matrix(CudaContext& ctx, CudaArena& arena, const HostTensor& src) {
@@ -142,17 +160,18 @@ void upload_mla_weights(CudaContext& ctx, CudaArena& arena, const LoadedLayerRaw
 
 template <size_t Count>
 void upload_projections(CudaContext& ctx, CudaArena& arena, const std::array<const HostTensor*, Count>& sources,
-                        const std::array<Tensor*, Count>& weights, std::array<Tensor, Count>& packs) {
+                        const std::array<Tensor*, Count>& weights, std::array<Tensor, Count>& packs,
+                        bool pack_native = false) {
     for (size_t begin = 0; begin < Count;) {
         size_t end = begin + 1;
         while (end < Count && sources[end]->desc.dtype == sources[begin]->desc.dtype &&
                same_weight_basis(*sources[end], *sources[begin])) ++end;
         if (end == begin + 1) {
-            *weights[begin] = upload_cuda_matrix(ctx, arena, *sources[begin]);
+            *weights[begin] = upload_cuda_matrix(ctx, arena, *sources[begin], false, pack_native);
         } else {
             std::vector<HostTensor> parts;
             for (size_t i = begin; i < end; ++i) parts.push_back(*sources[i]);
-            packs[begin] = upload_cuda_matrix(ctx, arena, concat_rows_same_dtype(parts));
+            packs[begin] = upload_cuda_matrix(ctx, arena, concat_rows_same_dtype(parts), false, pack_native);
             int64_t offset = 0;
             for (size_t i = begin; i < end; ++i) {
                 const int64_t rows = sources[i]->desc.shape[0];
@@ -369,8 +388,9 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& arena, LoadedM
                                      std::vector<CudaDenseGQALayer>& dense_layers,
                                      std::vector<CudaGatedDeltaNetLayer>& gdn_layers,
                                      std::vector<CudaSparseMoELayer>& moe_layers,
-                                     const std::vector<std::vector<int32_t>>& ranked_experts) {
+                                     const std::vector<std::vector<int32_t>>& ranked_experts, bool pack_native) {
     cfg_out = raw.cfg;
+    auto matrix = [&](const HostTensor& src) { return upload_cuda_matrix(ctx, arena, src, false, pack_native); };
     const Tensor rope_factors = raw.rope_factors.bytes().empty() ? Tensor{} : upload_cuda_weight(ctx, arena, raw.rope_factors);
     int H = cfg_out.dense.hidden_size;
     const bool tied = raw.lm_head_w.bytes().empty();
@@ -381,7 +401,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& arena, LoadedM
     gemma_inputs = {};
     if (!raw.gemma_inputs.token_embeddings.bytes().empty()) {
         gemma_inputs.token_embeddings = upload_cuda_weight(ctx, arena, raw.gemma_inputs.token_embeddings);
-        gemma_inputs.projection = upload_cuda_matrix(ctx, arena, raw.gemma_inputs.projection);
+        gemma_inputs.projection = matrix(raw.gemma_inputs.projection);
         gemma_inputs.norm = upload_cuda_weight(ctx, arena, raw.gemma_inputs.norm);
     }
     cfg_out.dense.weight_dtype = lm_head.dtype;
@@ -456,23 +476,23 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& arena, LoadedM
                 L.ple_post_norm = upload_cuda_weight(ctx, arena, lr.ple_post_norm);
             }
             if (L.cfg.mla.latent_rank > 0) {
-                L.q_proj = upload_cuda_matrix(ctx, arena, lr.q_proj);
+                L.q_proj = matrix(lr.q_proj);
                 if (L.cfg.mla.query_rank > 0) {
-                    L.mla_q_a = upload_cuda_matrix(ctx, arena, lr.mla_q_a);
+                    L.mla_q_a = matrix(lr.mla_q_a);
                     L.mla_q_a_norm = upload_cuda_weight(ctx, arena, lr.mla_q_a_norm);
                 }
-                L.mla_kv_a = upload_cuda_matrix(ctx, arena, lr.mla_kv_a);
+                L.mla_kv_a = matrix(lr.mla_kv_a);
                 L.mla_kv_a_norm = upload_cuda_weight(ctx, arena, lr.mla_kv_a_norm);
                 upload_mla_weights(ctx, arena, lr, L);
             } else if (L.kv_source_layer >= 0) {
-                L.q_proj = upload_cuda_matrix(ctx, arena, lr.q_proj);
+                L.q_proj = matrix(lr.q_proj);
             } else if (lr.v_proj.bytes().empty()) {
                 std::array<Tensor, 2> packs;
-                upload_projections(ctx, arena, {&lr.q_proj, &lr.k_proj}, {&L.q_proj, &L.k_proj}, packs);
+                upload_projections(ctx, arena, {&lr.q_proj, &lr.k_proj}, {&L.q_proj, &L.k_proj}, packs, pack_native);
                 std::move(packs.begin(), packs.end(), L.projection_packs.begin());
             } else {
                 upload_projections(ctx, arena, {&lr.q_proj, &lr.k_proj, &lr.v_proj},
-                                   {&L.q_proj, &L.k_proj, &L.v_proj}, L.projection_packs);
+                                   {&L.q_proj, &L.k_proj, &L.v_proj}, L.projection_packs, pack_native);
             }
             if (!lr.q_bias.bytes().empty()) L.q_bias = upload_cuda_weight(ctx, arena, lr.q_bias);
             if (!lr.k_bias.bytes().empty()) L.k_bias = upload_cuda_weight(ctx, arena, lr.k_bias);
@@ -481,7 +501,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& arena, LoadedM
                 L.q_norm_w = upload_cuda_weight(ctx, arena, lr.q_norm);
                 if (!lr.k_norm.bytes().empty()) L.k_norm_w = upload_cuda_weight(ctx, arena, lr.k_norm);
             }
-            L.o_proj = upload_cuda_matrix(ctx, arena, lr.o_proj);
+            L.o_proj = matrix(lr.o_proj);
             if (!lr.router_w.bytes().empty()) {
                 L.moe_index = upload_moe(lr);
                 if (!lr.dense_post_norm.bytes().empty()) {
@@ -492,12 +512,12 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& arena, LoadedM
             if (L.moe_index < 0 || L.dense_post_norm_w.data) {
                 L.mlp_norm_w = upload_cuda_weight(ctx, arena, lr.mlp_norm);
                 if (!lr.gate_up.bytes().empty()) {
-                    L.gate_up_proj = upload_cuda_matrix(ctx, arena, lr.gate_up);
+                    L.gate_up_proj = matrix(lr.gate_up);
                 } else {
-                    L.gate_proj = upload_cuda_matrix(ctx, arena, lr.gate);
-                    L.up_proj = upload_cuda_matrix(ctx, arena, lr.up);
+                    L.gate_proj = matrix(lr.gate);
+                    L.up_proj = matrix(lr.up);
                 }
-                L.down_proj = upload_cuda_matrix(ctx, arena, lr.down);
+                L.down_proj = matrix(lr.down);
             }
             layer_indices.push_back(dense_layers.size());
             dense_layers.push_back(std::move(L));
@@ -508,8 +528,8 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& arena, LoadedM
             if (cfg_out.block_diffusion.block_size) {
                 // Preview needs QKV and Z without materializing the causal decay projections.
                 std::array<Tensor, 2> qkv_z, ab;
-                upload_projections(ctx, arena, {&lr.qkv_proj, &lr.z_proj}, {&L.qkv_proj, &L.z_proj}, qkv_z);
-                upload_projections(ctx, arena, {&lr.a_proj, &lr.b_proj}, {&L.a_proj, &L.b_proj}, ab);
+                upload_projections(ctx, arena, {&lr.qkv_proj, &lr.z_proj}, {&L.qkv_proj, &L.z_proj}, qkv_z, pack_native);
+                upload_projections(ctx, arena, {&lr.a_proj, &lr.b_proj}, {&L.a_proj, &L.b_proj}, ab, pack_native);
                 L.projection_packs = {qkv_z[0], qkv_z[1], ab[0], ab[1]};
                 L.preview = {upload_cuda_weight(ctx, arena, lr.preview.right_conv),
                              upload_cuda_weight(ctx, arena, lr.preview.logit_scale),
@@ -517,25 +537,25 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& arena, LoadedM
                              upload_cuda_weight(ctx, arena, lr.preview.history_length)};
             } else {
                 upload_projections(ctx, arena, {&lr.qkv_proj, &lr.z_proj, &lr.a_proj, &lr.b_proj},
-                                   {&L.qkv_proj, &L.z_proj, &L.a_proj, &L.b_proj}, L.projection_packs);
+                                   {&L.qkv_proj, &L.z_proj, &L.a_proj, &L.b_proj}, L.projection_packs, pack_native);
             }
             L.conv_w = upload_cuda_weight(ctx, arena, lr.conv_w);
             L.conv_bias = upload_cuda_weight(ctx, arena, lr.conv_bias);
             L.A_log = upload_cuda_weight(ctx, arena, lr.A_log);
             L.dt_bias = upload_cuda_weight(ctx, arena, lr.dt_bias);
             L.norm_w = upload_cuda_weight(ctx, arena, lr.gdn_norm_w);
-            L.o_proj = upload_cuda_matrix(ctx, arena, lr.o_proj);
+            L.o_proj = matrix(lr.o_proj);
             if (!lr.router_w.bytes().empty()) {
                 L.moe_index = upload_moe(lr);
             } else {
                 L.mlp_norm_w = upload_cuda_weight(ctx, arena, lr.mlp_norm);
                 if (!lr.gate_up.bytes().empty()) {
-                    L.gate_up_proj = upload_cuda_matrix(ctx, arena, lr.gate_up);
+                    L.gate_up_proj = matrix(lr.gate_up);
                 } else {
-                    L.gate_proj = upload_cuda_matrix(ctx, arena, lr.gate);
-                    L.up_proj = upload_cuda_matrix(ctx, arena, lr.up);
+                    L.gate_proj = matrix(lr.gate);
+                    L.up_proj = matrix(lr.up);
                 }
-                L.down_proj = upload_cuda_matrix(ctx, arena, lr.down);
+                L.down_proj = matrix(lr.down);
             }
             layer_indices.push_back(gdn_layers.size());
             gdn_layers.push_back(std::move(L));
@@ -548,13 +568,14 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& arena, LoadedM
 }
 
 static size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
-                                     std::span<const int> placements = {}) {
+                                     std::span<const int> placements = {}, bool pack_native = false) {
     size_t bytes = 0;
     auto reserve = [&](size_t n) { bytes += (n + 255) & ~size_t{255}; };
     auto weight = [&](const HostTensor& t, bool is_vocab_head = false) {
         if (t.bytes().empty()) return;
         const auto dtype = cuda_matrix_dtype(hw, t, is_vocab_head);
         reserve(t.desc.numel() / dtype_block_size(dtype) * dtype_type_size(dtype));
+        if (pack_native && !is_vocab_head) reserve(cuda_mxfp4_panel_bytes(t));
         if (t.hadamard_signs) reserve(t.hadamard_signs->size());
     };
     if (raw.lm_head_w.bytes().empty()) weight(raw.tok_embeddings, true);
@@ -644,7 +665,8 @@ static size_t wddm_available_vram(int device, DXGI_QUERY_VIDEO_MEMORY_INFO& memo
 
 static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int override_count,
                                  size_t requested_kv_bytes, int active_tokens, int slots,
-                                 DType& dtype, bool owns_arena, size_t reclaim_bytes, MoePlacement& choice) {
+                                 DType& dtype, bool owns_arena, size_t reclaim_bytes, MoePlacement& choice,
+                                 bool* pack_native = nullptr) {
     const auto& d = raw.cfg.dense;
     const auto requested_dtype = ctx.requested_kv_dtype();
     const bool mla = d.mla.latent_rank > 0;
@@ -776,7 +798,15 @@ static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int over
     const size_t mandatory = overhead + kv_bytes;
     if (mandatory > available) throw std::runtime_error("Model shared weights, KV commitment, and session state need " +
         std::to_string(mandatory) + " VRAM bytes, but the current budget is " + std::to_string(available));
-    if (!expert_layers) return kv_bytes;
+    auto consider_native_panels = [&](size_t margin) {
+        if (!pack_native || !owns_arena || !cuda_ops::mxfp4_native_enabled() || !cuda_ops::mxfp4_native_supported()) return;
+        const auto additional = cuda_model_arena_bytes(raw, ctx.cost_hardware(), {}, true) - fixed;
+        *pack_native = additional > 0 && additional <= margin;
+    };
+    if (!expert_layers) {
+        consider_native_panels(available - mandatory);
+        return kv_bytes;
+    }
     const size_t expert_budget = owns_arena ? available - mandatory : arena_limit;
     if (override_count < 0) {
         if (choice.gpu_experts.empty())
@@ -804,6 +834,7 @@ static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int over
     }
     if (expert_gpu > expert_budget) throw std::invalid_argument("Requested GPU expert placement needs " +
         std::to_string(expert_gpu) + " bytes, but the expert budget is " + std::to_string(expert_budget));
+    consider_native_panels(expert_budget - expert_gpu);
     raw.cfg.moe.gpu_resident_experts = *std::max_element(raw.cfg.gpu_experts.begin(), raw.cfg.gpu_experts.end());
     std::clog << "MoE VRAM snapshot cuda_free_bytes=" << cuda_free << " cuda_total_bytes=" << cuda_total;
 #ifdef _WIN32
@@ -867,10 +898,11 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     raw.cfg.moe.dynamic_cache = cfg_.moe.dynamic_cache;
     DType kv_dtype;
     MoePlacement placement;
+    bool pack_native = false;
     const auto kv_budget = place_cuda_experts(ctx, raw, moe_gpu_experts_override_, settings.requested_kv_bytes,
         settings.commitment_tokens, settings.slots, kv_dtype, resize,
-        settings.releasable_session_bytes + (resize ? weights.capacity() : 0), placement);
-    const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts) : 0;
+        settings.releasable_session_bytes + (resize ? weights.capacity() : 0), placement, &pack_native);
+    const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, pack_native) : 0;
     ctx.synchronize();
     hooks.release_sessions();
     mtp_ = {};
@@ -887,11 +919,11 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     if (!upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     hooks,
                                     layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
-                                    placement.ranked_experts)) {
+                                    placement.ranked_experts, pack_native)) {
         return false;
     }
     if (load_mtp_) {
-        mtp_.projection = upload_cuda_matrix(ctx, weights, raw.mtp_projection);
+        mtp_.projection = upload_cuda_matrix(ctx, weights, raw.mtp_projection, false, pack_native);
         mtp_.projection_scale = raw.mtp_projection_scale;
         mtp_.head_scale = raw.mtp_head_scale;
         mtp_.enorm = upload_cuda_weight(ctx, weights, raw.mtp_enorm);
@@ -947,7 +979,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     if (!upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     hooks,
                                     layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
-                                    placement.ranked_experts)) {
+                                    placement.ranked_experts, false)) {
         return false;
     }
     rebuild_ir();

@@ -18,8 +18,10 @@ namespace fusionrt::cuda_ops {
 
 #ifdef FUSIONRT_MXFP4_SM120
 namespace mxfp4_sm120 {
-size_t workspace_bytes(int M, int N, int K);
-void launch(const BlockQ8_1* x, const void* w, float* y, int M, int N, int K, void* scratch, cudaStream_t stream);
+size_t panel_bytes(int rows, int K);
+void pack_weights(const void* w, void* packed, int N, int K, cudaStream_t stream);
+void launch(const BlockQ8_1* x, const void* w, const void* prepacked, float* y, int M, int N, int K,
+            void* scratch, cudaStream_t stream);
 }
 #endif
 
@@ -1064,13 +1066,16 @@ void mmq_gated_q8_1(const void* x_q8, const void* w, DType weight_dtype, void* o
     visit_tuned_mmq(weight_dtype, launch);
 }
 
-bool try_mxfp4_native_q8_1(const void* x, const void* w, float* y, int M, int N, int K,
-                            CudaArena& scratch, cudaStream_t stream) {
+bool mxfp4_native_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("FUSIONRT_MXFP4_NATIVE");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
+bool mxfp4_native_supported() {
 #ifdef FUSIONRT_MXFP4_SM120
-    if (M < 16 || N <= 0 || K <= 0 || K % 64 || !x || !w || !y ||
-        reinterpret_cast<uintptr_t>(x) % alignof(BlockQ8_1) || reinterpret_cast<uintptr_t>(y) % alignof(float) ||
-        (M - 1) / 64 >= 65535)
-        return false;
     static thread_local unsigned long long known_context = 0;
     static thread_local bool native = false;
     const auto context = cuda_context_id();
@@ -1082,16 +1087,49 @@ bool try_mxfp4_native_q8_1(const void* x, const void* w, float* y, int M, int N,
         native = major == 12 && minor == 0;
         known_context = context;
     }
-    if (!native) return false;
+    return native;
+#else
+    return false;
+#endif
+}
+
+size_t mxfp4_native_weight_bytes(int N, int K) {
+#ifdef FUSIONRT_MXFP4_SM120
+    if (N > 0 && K > 0 && K % 64 == 0) return mxfp4_sm120::panel_bytes(N, K);
+#endif
+    (void)N; (void)K;
+    return 0;
+}
+
+void pack_mxfp4_native_weights(const void* w, void* packed, int N, int K, cudaStream_t stream) {
+#ifdef FUSIONRT_MXFP4_SM120
+    if (w && packed && reinterpret_cast<uintptr_t>(packed) % 16 == 0 &&
+        mxfp4_native_weight_bytes(N, K) && mxfp4_native_supported()) {
+        mxfp4_sm120::pack_weights(w, packed, N, K, stream);
+        FUSIONRT_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif
+    (void)w; (void)packed; (void)N; (void)K; (void)stream;
+    throw std::invalid_argument("Cannot prepack MXFP4 for native MMA");
+}
+
+bool try_mxfp4_native_q8_1(const void* x, const void* w, float* y, int M, int N, int K,
+                          CudaArena& scratch, cudaStream_t stream, const void* prepacked) {
+#ifdef FUSIONRT_MXFP4_SM120
+    if (M < 16 || N <= 0 || K <= 0 || K % 64 || !x || (!w && !prepacked) || !y ||
+        reinterpret_cast<uintptr_t>(x) % alignof(BlockQ8_1) || reinterpret_cast<uintptr_t>(y) % alignof(float) ||
+        reinterpret_cast<uintptr_t>(prepacked) % 16 || (M - 1) / 64 >= 65535 || !mxfp4_native_supported())
+        return false;
     const auto aligned = fusionrt::detail::checked_align_up(scratch.used(), size_t{256});
-    const auto bytes = mxfp4_sm120::workspace_bytes(M, N, K);
+    const auto bytes = mxfp4_sm120::panel_bytes(M, K) + (prepacked ? 0 : mxfp4_sm120::panel_bytes(N, K));
     if (aligned > scratch.capacity() || bytes > scratch.capacity() - aligned) return false;
     auto rewind = scratch.scoped_rewind();
-    mxfp4_sm120::launch(static_cast<const BlockQ8_1*>(x), w, y, M, N, K, scratch.alloc(bytes), stream);
+    mxfp4_sm120::launch(static_cast<const BlockQ8_1*>(x), w, prepacked, y, M, N, K, scratch.alloc(bytes), stream);
     FUSIONRT_CUDA_CHECK(cudaGetLastError());
     return true;
 #else
-    (void)x; (void)w; (void)y; (void)M; (void)N; (void)K; (void)scratch; (void)stream;
+    (void)x; (void)w; (void)prepacked; (void)y; (void)M; (void)N; (void)K; (void)scratch; (void)stream;
     return false;
 #endif
 }

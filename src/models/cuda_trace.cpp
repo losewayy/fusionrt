@@ -134,9 +134,19 @@ static OpTiming operator_work(const IRNode& node, int rows, int pos, const CudaD
             norm(k, m, false);
             linear(*node.weight, false);
             break;
+        case OpKind::FUSED_RMSNORM_RESIDUAL:
+            work.working_set_bytes = f32 * (3 * m * n + n);
+            work.bytes = work.working_set_bytes + f32 * m * n;
+            work.flops = 6 * m * n;
+            break;
         case OpKind::ADD_RESIDUAL:
             work.bytes = work.working_set_bytes = 3 * f32 * m * n;
             work.flops = m * n;
+            break;
+        case OpKind::GEMMA_PLE_PROJECT:
+            work.bytes = work.working_set_bytes = f32 * m * k;
+            work.flops = 5 * m * k;
+            linear(*node.weight, true);
             break;
         case OpKind::GEMMA_PLE_GATE:
         case OpKind::GEGLU_INTERLEAVED:

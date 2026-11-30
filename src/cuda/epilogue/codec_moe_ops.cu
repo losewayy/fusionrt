@@ -730,6 +730,18 @@ __global__ void k_quantize_x_q8_1_pointwise(const float* x, const float* res, fl
     emit_quant_x<Aligned, false>(v, nullptr, res_out ? res_out + row : nullptr, out + row / 32, i, 1.f);
 }
 
+template<bool Aligned>
+__global__ void k_ple_gate_q8_1(const float* gate, const float* inputs, BlockQ8_1* out, int width, int stride) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width / 4) return;
+    const int64_t row = blockIdx.y;
+    const auto g = load_quant_input<Aligned>(gate + row * width, i);
+    const auto u = load_quant_input<Aligned>(inputs + row * stride, i);
+    store_q8_1x4(make_float4(gated_activation<true>(g.x, u.x), gated_activation<true>(g.y, u.y),
+                             gated_activation<true>(g.z, u.z), gated_activation<true>(g.w, u.w)),
+                 out + row * (width / 32) + i / 8);
+}
+
 template <bool Gelu, bool Aligned>
 __global__ void k_gated_interleaved_q8_1(const float* gate_up, BlockQ8_1* out, int inter_dim) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -758,6 +770,22 @@ void launch_gated_q8_1(const float* gate_up, void* q8_out, int M, int inter_dim,
 
 void geglu_interleaved_q8_1(const float* gate_up, void* q8_out, int M, int inter_dim, cudaStream_t stream) {
     launch_gated_q8_1<true>(gate_up, q8_out, M, inter_dim, stream);
+}
+
+void gemma_ple_gate_q8_1(const float* gate, const float* inputs, void* out,
+                        int rows, int width, int input_stride, int input_offset, cudaStream_t stream) {
+    if (rows == 0) return;
+    if (rows < 0 || rows > 65535 || width <= 0 || width % 32 ||
+        input_offset < 0 || int64_t{input_offset} + width > input_stride)
+        throw std::invalid_argument("Invalid Gemma PLE quantization geometry");
+    inputs += input_offset;
+    constexpr int threads = 128;
+    const dim3 grid((width - 1) / (4 * threads) + 1, rows);
+    const auto alignment = reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(inputs);
+    if (alignment % 16 == 0 && input_stride % 4 == 0)
+        k_ple_gate_q8_1<true><<<grid, threads, 0, stream>>>(gate, inputs, static_cast<BlockQ8_1*>(out), width, input_stride);
+    else
+        k_ple_gate_q8_1<false><<<grid, threads, 0, stream>>>(gate, inputs, static_cast<BlockQ8_1*>(out), width, input_stride);
 }
 
 void quantize_x_q8_1(const float* x, const float* res_b, const float* norm_w, float* res_out,

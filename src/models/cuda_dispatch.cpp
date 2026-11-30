@@ -130,7 +130,7 @@ static bool try_cublas_prefill(CudaContext& ctx, const float* x, const float* no
 }
 
 bool try_dense_ple_prefill(CudaContext& ctx, const float* x, const Tensor& w, float* y, int M, int N, int K,
-                           CudaLinearObservation* observed) {
+                           CudaLinearObservation* observed, Bf16PairGate gate) {
     const auto handle = ctx.cublas();
     if (M < 32 || !handle) return false;
     if (w.dtype == DType::BF16) {
@@ -147,7 +147,12 @@ bool try_dense_ple_prefill(CudaContext& ctx, const float* x, const Tensor& w, fl
         auto* weights = input + input_count;
         // [x_hi, x_residual] times [w, w]^T uses one FP32 accumulation,
         // without rounding a full-precision activation to a single BF16.
-        cuda_ops::pack_bf16_gemm_pair(x, w.ptr<uint16_t>(), input, weights, M, N, K, ctx.stream());
+        if (gate.input) {
+            cuda_ops::pack_gated_bf16_gemm_pair(x, w.ptr<uint16_t>(), input, weights, M, N, K,
+                                                gate.input, gate.stride, gate.offset, ctx.stream());
+        } else {
+            cuda_ops::pack_bf16_gemm_pair(x, w.ptr<uint16_t>(), input, weights, M, N, K, ctx.stream());
+        }
         const float one = 1.f, zero = 0.f;
         const auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, pair_k, &one,
             weights, CUDA_R_16BF, pair_k, input, CUDA_R_16BF, pair_k, &zero,
@@ -158,7 +163,7 @@ bool try_dense_ple_prefill(CudaContext& ctx, const float* x, const Tensor& w, fl
         CudaLinearObservation::record(observed, CudaLinearExecution::CublasBf16);
         return true;
     }
-    if (w.dtype != DType::F32) return false;
+    if (w.dtype != DType::F32 || gate.input) return false;
     const float one = 1.f, zero = 0.f;
     auto status = CUBLAS_STATUS_NOT_SUPPORTED;
 #if CUBLAS_VER_MAJOR >= 13
@@ -252,13 +257,8 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
             }
         }
         if (mmq) {
-            // MXFP4 activation rounding is an explicit inference policy.
-            static const bool allow_mxfp4_mma = [] {
-                const char* value = std::getenv("FUSIONRT_MXFP4_NATIVE");
-                return value && value[0] == '1' && value[1] == '\0';
-            }();
-            if (w.dtype == DType::MXFP4 && allow_mxfp4_mma &&
-                cuda_ops::try_mxfp4_native_q8_1(q8, w.ptr(), y, M, N, K, arena, ctx.stream())) {
+            if (w.dtype == DType::MXFP4 && cuda_ops::mxfp4_native_enabled() &&
+                cuda_ops::try_mxfp4_native_q8_1(q8, w.ptr(), y, M, N, K, arena, ctx.stream(), w.mxfp4_panel)) {
                 CudaLinearObservation::record(observed, CudaLinearExecution::Mxfp4Tensor);
             } else {
                 CudaLinearObservation::record(observed, CudaLinearExecution::Int8Tensor);

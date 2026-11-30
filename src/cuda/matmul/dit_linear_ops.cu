@@ -2,6 +2,7 @@
 
 #include "fusionrt/cuda_kernels.h"
 #include "fusionrt/weight_codec.h"
+#include "../epilogue/epilogue_common.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -151,8 +152,15 @@ __global__ void k_dit_quantize(const Element<Format>* x, BlockQ8_1* out, size_t 
     }
 }
 
+struct Bf16PairGate {
+    const float* input;
+    int stride;
+    int offset;
+};
+
+template<bool Gated>
 __global__ void k_pack_bf16_gemm_pair(const float* x, const uint16_t* w, uint16_t* x_pair, uint16_t* w_pair,
-                                      size_t input_vectors, size_t total_vectors, int vectors_per_row) {
+                                      size_t input_vectors, size_t total_vectors, int vectors_per_row, Bf16PairGate gate) {
     const size_t start = blockIdx.x * blockDim.x + threadIdx.x;
     const size_t stride = gridDim.x * blockDim.x;
     for (size_t index = start; index < total_vectors; index += stride) {
@@ -165,6 +173,12 @@ __global__ void k_pack_bf16_gemm_pair(const float* x, const uint16_t* w, uint16_
         if (activation) {
             float v[kVector];
             load_vector<DType::F32>(x + i * kVector, v);
+            if constexpr (Gated) {
+                const auto* up = gate.input + (i / vectors_per_row) * gate.stride +
+                                 gate.offset + (i % vectors_per_row) * kVector;
+                #pragma unroll
+                for (int j = 0; j < kVector; ++j) v[j] = gated_activation<true>(v[j], up[j]);
+            }
             unsigned high[kVector / 2], low[kVector / 2];
             #pragma unroll
             for (int j = 0; j < kVector; ++j) {
@@ -317,9 +331,10 @@ WorkspaceLayout workspace_layout(int M, int N, int K, DType w_dtype, DType x_dty
 
 }  // namespace
 
-void pack_bf16_gemm_pair(const float* x, const uint16_t* w, uint16_t* x_pair, uint16_t* w_pair,
-                         int M, int N, int K, cudaStream_t stream) {
-    if (M <= 0 || N <= 0 || K <= 0 || K % kVector)
+static void launch_bf16_gemm_pair(const float* x, const uint16_t* w, uint16_t* x_pair, uint16_t* w_pair,
+                                  int M, int N, int K, cudaStream_t stream, Bf16PairGate gate) {
+    if (M <= 0 || N <= 0 || K <= 0 || K % kVector ||
+        (gate.input && (gate.offset < 0 || int64_t{gate.offset} + K > gate.stride)))
         throw std::invalid_argument("Invalid BF16 pair dimensions");
     require_buffer(x, alignof(float));
     require_buffer(w, alignof(uint4));
@@ -328,9 +343,22 @@ void pack_bf16_gemm_pair(const float* x, const uint16_t* w, uint16_t* x_pair, ui
     const int columns = K / kVector;
     const size_t input = static_cast<size_t>(M) * columns;
     const size_t total = input + static_cast<size_t>(N) * columns;
-    k_pack_bf16_gemm_pair<<<launch_blocks(total, kThreads), kThreads, 0, stream>>>(x, w, x_pair, w_pair,
-        input, total, columns);
+    const int blocks = launch_blocks(total, kThreads);
+    if (gate.input)
+        k_pack_bf16_gemm_pair<true><<<blocks, kThreads, 0, stream>>>(x, w, x_pair, w_pair, input, total, columns, gate);
+    else
+        k_pack_bf16_gemm_pair<false><<<blocks, kThreads, 0, stream>>>(x, w, x_pair, w_pair, input, total, columns, gate);
     FUSIONRT_CUDA_CHECK(cudaGetLastError());
+}
+
+void pack_bf16_gemm_pair(const float* x, const uint16_t* w, uint16_t* x_pair, uint16_t* w_pair,
+                         int M, int N, int K, cudaStream_t stream) {
+    launch_bf16_gemm_pair(x, w, x_pair, w_pair, M, N, K, stream, {});
+}
+
+void pack_gated_bf16_gemm_pair(const float* x, const uint16_t* w, uint16_t* x_pair, uint16_t* w_pair,
+                               int M, int N, int K, const float* input, int stride, int offset, cudaStream_t stream) {
+    launch_bf16_gemm_pair(x, w, x_pair, w_pair, M, N, K, stream, {input, stride, offset});
 }
 
 bool dit_supports_weight_dtype(DType w_dtype) {
