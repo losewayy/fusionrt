@@ -2,7 +2,9 @@
 
 #include "cpu_moe.h"
 #include "fusionrt/weight_codec.h"
+#include <array>
 #include <immintrin.h>
+#include <utility>
 
 namespace fusionrt::cpu_moe_x86 {
 namespace {
@@ -132,6 +134,24 @@ IqGrid8 iq_grid8(const uint8_t* w, int part, int slot) {
     }
 }
 
+inline __m256i iq_sign_mask(unsigned signs) {
+    const auto sources = _mm256_setr_epi64x(0, 0x0101010101010101LL, 0x0202020202020202LL, 0x0303030303030303LL);
+    const auto bits = _mm256_set1_epi64x(static_cast<int64_t>(0x8040201008040201ULL));
+    const auto expanded = _mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int32_t>(signs)), sources);
+    return _mm256_cmpeq_epi8(_mm256_and_si256(expanded, bits), bits);
+}
+
+template<DType Type>
+auto iq_group(const uint8_t* w, int part) {
+    const auto a = iq_grid8<Type>(w, part, 0), b = iq_grid8<Type>(w, part, 1);
+    const auto c = iq_grid8<Type>(w, part, 2), d = iq_grid8<Type>(w, part, 3);
+    const auto magnitudes = _mm256_setr_epi64x(static_cast<int64_t>(a.values), static_cast<int64_t>(b.values),
+                                             static_cast<int64_t>(c.values), static_cast<int64_t>(d.values));
+    // A codebook can exceed a shuffle lane. Fetch grids by index, then expand their signs in registers.
+    const auto signs = iq_sign_mask(a.signs | (b.signs << 8) | (c.signs << 16) | (d.signs << 24));
+    return std::pair{magnitudes, signs};
+}
+
 inline __m128i ternary16(__m128i input, __m256i power) {
     const auto packed = _mm256_cvtepu8_epi16(input);
     const auto wrapped = _mm256_and_si256(_mm256_mullo_epi16(packed, power), _mm256_set1_epi16(255));
@@ -139,44 +159,40 @@ inline __m128i ternary16(__m128i input, __m256i power) {
     return _mm_packus_epi16(_mm256_castsi256_si128(digits), _mm256_extracti128_si256(digits, 1));
 }
 
+// PTQ1_0 stores base-3 digits, not independent two-bit codes. Shuffle the
+// packed source bytes, then extract all digits for this group in parallel.
+template<int Group>
+__m256i ptq_group(__m128i primary, __m128i secondary) {
+    static constexpr auto index = [] {
+        std::array<uint8_t, 32> result{};
+        for (int i = 0; i < 32; ++i) {
+            const int at = Group * 32 + i;
+            if (at < 80) result[i] = at % 16;
+            else if (at < 120) result[i] = (at - 80) % 8;
+            else result[i] = 8 + (at - 120) % 2;
+        }
+        return result;
+    }();
+    static constexpr auto powers = [] {
+        constexpr uint16_t power[] = {1, 3, 9, 27, 81};
+        std::array<uint16_t, 32> result{};
+        for (int i = 0; i < 32; ++i) {
+            const int at = Group * 32 + i;
+            result[i] = power[at < 80 ? at / 16 : at < 120 ? (at - 80) / 8 : (at - 120) / 2];
+        }
+        return result;
+    }();
+    const auto packed = _mm256_shuffle_epi8(_mm256_set_m128i(Group < 2 ? primary : secondary,
+        Group < 3 ? primary : secondary), load_bytes(index.data()));
+    return _mm256_set_m128i(ternary16(_mm256_extracti128_si256(packed, 1), load_bytes(powers.data() + 16)),
+                            ternary16(_mm256_castsi256_si128(packed), load_bytes(powers.data())));
+}
+
 template<DType Type>
 __m128i basis16(const uint8_t* w, int first) {
     using Basis = IntegerWeightBasis<Type>;
-    if constexpr (Type == DType::Q3_K) {
-        const int part = first / 32, half = first % 32;
-        const auto low = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 32 + part / 4 * 32 + half));
-        const auto high = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + half));
-        const auto lo = _mm_and_si128(_mm_srl_epi16(low, _mm_cvtsi32_si128((part % 4) * 2)), _mm_set1_epi8(3));
-        const auto hi = _mm_and_si128(_mm_srl_epi16(high, _mm_cvtsi32_si128(part)), _mm_set1_epi8(1));
-        return _mm_sub_epi8(_mm_or_si128(lo, _mm_slli_epi16(hi, 2)), _mm_set1_epi8(4));
-    } else if constexpr (Type == DType::IQ2_XXS || Type == DType::IQ2_XS || Type == DType::IQ2_S ||
-                         Type == DType::IQ3_XXS || Type == DType::IQ3_S) {
-        // One grid lookup per eight weights; apply the sign bits to all sixteen bytes together.
-        const int part = first / 32, slot = (first % 32) / 8;
-        const auto lo = iq_grid8<Type>(w, part, slot), hi = iq_grid8<Type>(w, part, slot + 1);
-        const auto values = _mm_set_epi64x(static_cast<int64_t>(hi.values), static_cast<int64_t>(lo.values));
-        constexpr uint64_t broadcast = 0x0101010101010101ULL;
-        const auto signs = _mm_set_epi64x(static_cast<int64_t>(broadcast * hi.signs),
-                                          static_cast<int64_t>(broadcast * lo.signs));
-        const auto bits = _mm_set1_epi64x(static_cast<int64_t>(0x8040201008040201ULL));
-        const auto negative = _mm_cmpeq_epi8(_mm_and_si128(signs, bits), bits);
-        return _mm_sub_epi8(_mm_xor_si128(values, negative), negative);
-    } else if constexpr (Type == DType::Q8_0) {
+    if constexpr (Type == DType::Q8_0) {
         return _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + offsetof(BlockQ8_0, qs) + first));
-    } else if constexpr (Type == DType::PTQ1_0) {
-        constexpr short powers[] = {1, 3, 9, 27, 81};
-        if (first < 80)
-            return ternary16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w)),
-                             _mm256_set1_epi16(powers[first / 16]));
-        const auto secondary = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(w + 16));
-        if (first < 112) {
-            const int digit = (first - 80) / 8;
-            return ternary16(_mm_unpacklo_epi64(secondary, secondary),
-                _mm256_set_m128i(_mm_set1_epi16(powers[digit + 1]), _mm_set1_epi16(powers[digit])));
-        }
-        const auto tail = _mm_set1_epi16(static_cast<int16_t>(codec_detail::le16(w + 24)));
-        return ternary16(_mm_unpacklo_epi64(secondary, tail),
-            _mm256_set_m128i(_mm_setr_epi16(1, 1, 3, 3, 9, 9, 27, 27), _mm_set1_epi16(powers[4])));
     } else if constexpr (Basis::kNibbleGrid) {
         const int offset = Type == DType::IQ4_XS ? 8 + first / 32 * 16 : Type == DType::MXFP4 ? 1 : 2;
         const auto packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + offset));
@@ -192,16 +208,6 @@ __m128i basis16(const uint8_t* w, int first) {
 }
 
 template<bool Vnni>
-int dot_signed_bytes(__m128i w, __m128i magnitude, const int8_t* x) {
-    const auto a = _mm_sign_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x)), w);
-    __m128i dot;
-    if constexpr (Vnni) dot = _mm_dpbusd_epi32(_mm_setzero_si128(), magnitude, a);
-    else dot = _mm_madd_epi16(_mm_maddubs_epi16(magnitude, a), _mm_set1_epi16(1));
-    dot = _mm_hadd_epi32(dot, dot);
-    return _mm_cvtsi128_si32(_mm_hadd_epi32(dot, dot));
-}
-
-template<bool Vnni>
 int dot_unsigned_bytes(__m256i magnitude, __m256i a) {
     if constexpr (Vnni) return horizontal_sum(_mm256_dpbusd_epi32(_mm256_setzero_si256(), magnitude, a));
     else return horizontal_sum(_mm256_madd_epi16(_mm256_maddubs_epi16(magnitude, a), _mm256_set1_epi16(1)));
@@ -212,42 +218,131 @@ int dot_signed_bytes(__m256i w, __m256i magnitude, const int8_t* x) {
     return dot_unsigned_bytes<Vnni>(magnitude, _mm256_sign_epi8(load_bytes(x), w));
 }
 
-template<DType Type, bool Vnni, int Rows>
-void basis_q8_rows(const uint8_t* w, const CpuQ8Small* const* input, int cols, float* result) {
-    using Basis = IntegerWeightBasis<Type>;
-    constexpr int group_size = Basis::kMmqScaleSize;
+template<bool Vnni>
+std::array<int, 2> dot_unsigned_halves(__m256i w, __m256i a) {
+    const auto partial = [&] {
+        if constexpr (Vnni) return _mm256_dpbusd_epi32(_mm256_setzero_si256(), w, a);
+        else return _mm256_madd_epi16(_mm256_maddubs_epi16(w, a), _mm256_set1_epi16(1));
+    }();
+    const auto sum = _mm256_hadd_epi32(partial, partial);
+    const auto halves = _mm256_hadd_epi32(sum, sum);
+    return {_mm_cvtsi128_si32(_mm256_castsi256_si128(halves)), _mm_cvtsi128_si32(_mm256_extracti128_si256(halves, 1))};
+}
+
+template<bool Vnni, int Rows>
+void ptq_q8_rows(const uint8_t* w, const CpuQ8Small* const* input, int cols, float* result) {
+    using Basis = IntegerWeightBasis<DType::PTQ1_0>;
     float accum[Rows]{};
-    for (int block = 0; block < cols; block += Basis::kBlockSize, w += Basis::kBlockBytes) {
-        for (int first = 0; first < Basis::kBlockSize; first += group_size) {
-            const auto scale = Basis::group_params(w, first);
-            const auto bytes = [&] {
-                const auto lo = basis16<Type>(w, first);
-                if constexpr (group_size == 16) return lo;
-                else return _mm256_set_m128i(basis16<Type>(w, first + 16), lo);
-            }();
-            const auto magnitude = [&] {
-                if constexpr (group_size == 16) return _mm_abs_epi8(bytes);
-                else if constexpr (Type == DType::PTQ1_0) return bytes;
-                else return _mm256_abs_epi8(bytes);
-            }();
-            const int at = block + first;
+    for (int block = 0; block < cols / Basis::kBlockSize; ++block, w += Basis::kBlockBytes) {
+        const float scale = Basis::group_params(w, 0).scale;
+        const auto primary = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w));
+        const auto tail = _mm_unpacklo_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(w + 16)),
+                                            _mm_cvtsi32_si128(codec_detail::le16(w + 24)));
+        const auto dot_group = [&]<int Group> {
+            const auto weights = ptq_group<Group>(primary, tail);
             for (int row = 0; row < Rows; ++row) {
-                const auto& x = input[row][at / 32];
-                // Q8 activations are in [-127,127], so the AVX2 two-product sums fit int16.
-                const int dot = [&] {
-                    if constexpr (Type == DType::PTQ1_0) {
-                        // Keep the ternary digits unsigned and subtract their zero point in the reduction.
-                        return dot_unsigned_bytes<Vnni>(magnitude, load_bytes(x.values)) - x.sum;
-                    } else return dot_signed_bytes<Vnni>(bytes, magnitude, x.values + at % 32);
-                }();
-                if constexpr (Basis::kAffine) {
-                    static_assert(group_size == 32);
-                    accum[row] += x.scale * (scale.scale * dot + scale.offset * x.sum);
-                } else accum[row] += (scale.scale * x.scale) * static_cast<float>(dot);
+                const auto& x = input[row][block * 4 + Group];
+                const int dot = dot_unsigned_bytes<Vnni>(weights, load_bytes(x.values)) - x.sum;
+                accum[row] += (scale * x.scale) * static_cast<float>(dot);
+            }
+        };
+        dot_group.template operator()<0>();
+        dot_group.template operator()<1>();
+        dot_group.template operator()<2>();
+        dot_group.template operator()<3>();
+    }
+    for (int row = 0; row < Rows; ++row) result[row] = accum[row];
+}
+
+template<DType Type, bool Vnni, int Rows>
+void low_bit_q8_rows(const uint8_t* w, const CpuQ8Small* const* inputs, int cols, float* result) {
+    using Basis = IntegerWeightBasis<Type>;
+    constexpr bool q3k = Type == DType::Q3_K;
+    constexpr bool split = Basis::kMmqScaleSize == 16;
+    float accum[Rows]{};
+    for (int block = 0; block < cols / Basis::kBlockSize; ++block, w += Basis::kBlockBytes) {
+        const float d = codec_detail::half(w + (q3k ? 108 : 0));
+        for (int g = 0; g < Basis::kBlockSize / 32; ++g) {
+            __m256i values, signs;
+            if constexpr (q3k) {
+                const auto low = _mm256_srl_epi16(load_bytes(w + 32 + 32 * (g / 4)), _mm_cvtsi32_si128(2 * (g % 4)));
+                const auto high = _mm256_srl_epi16(load_bytes(w), _mm_cvtsi32_si128(g));
+                const auto codes = _mm256_or_si256(_mm256_and_si256(low, _mm256_set1_epi8(3)),
+                    _mm256_slli_epi16(_mm256_and_si256(high, _mm256_set1_epi8(1)), 2));
+                const auto sign_lut = _mm256_set1_epi64x(0x01010101ffffffffLL);
+                signs = _mm256_shuffle_epi8(sign_lut, codes);
+                const auto abs_lut = _mm256_set1_epi64x(0x0302010001020304LL);
+                values = _mm256_shuffle_epi8(abs_lut, codes);
+                // The same negate-mask operation is used for IQ and K-quants below.
+                signs = _mm256_cmpgt_epi8(_mm256_setzero_si256(), signs);
+            } else {
+                const auto decoded = iq_group<Type>(w, g);
+                values = decoded.first;
+                signs = decoded.second;
+            }
+            const auto scale = [&]([[maybe_unused]] int half) {
+                if constexpr (q3k) {
+                    const int i = 2 * g + half;
+                    const int lo = (w[96 + i % 8] >> (4 * (i / 8))) & 15;
+                    const int hi = (w[104 + i % 4] >> (2 * (i / 4))) & 3;
+                    return d * ((lo | (hi << 4)) - 32);
+                } else if constexpr (Type == DType::IQ2_XS || Type == DType::IQ2_S) {
+                    constexpr int offset = Type == DType::IQ2_S ? 74 : 66;
+                    return d * (0.5f + ((w[offset + g] >> (4 * half)) & 15)) * 0.25f;
+                } else if constexpr (Type == DType::IQ3_S) {
+                    return d * (1 + 2 * ((w[106 + g / 2] >> (4 * (g % 2))) & 15));
+                } else {
+                    constexpr bool iq2 = Type == DType::IQ2_XXS;
+                    const auto aux = iq2 ? w[9 + g * 8] : w[69 + g * 4];
+                    return d * (0.5f + (aux >> 4)) * (iq2 ? 0.25f : 0.5f);
+                }
+            };
+            const float lo = scale(0), hi = split ? scale(1) : 0.f;
+            for (int r = 0; r < Rows; ++r) {
+                const auto& x = inputs[r][block * (Basis::kBlockSize / 32) + g];
+                // Activations exclude -128, so negating them is exact and leaves unsigned grid magnitudes reusable.
+                const auto a = _mm256_sub_epi8(_mm256_xor_si256(load_bytes(x.values), signs), signs);
+                if constexpr (split) {
+                    const auto dot = dot_unsigned_halves<Vnni>(values, a);
+                    accum[r] += (lo * x.scale) * static_cast<float>(dot[0]);
+                    accum[r] += (hi * x.scale) * static_cast<float>(dot[1]);
+                } else {
+                    const auto dot = dot_unsigned_bytes<Vnni>(values, a);
+                    accum[r] += (lo * x.scale) * static_cast<float>(dot);
+                }
             }
         }
     }
-    for (int row = 0; row < Rows; ++row) result[row] = accum[row];
+    for (int r = 0; r < Rows; ++r) result[r] = accum[r];
+}
+
+template<DType Type, bool Vnni, int Rows>
+void basis_q8_rows(const uint8_t* w, const CpuQ8Small* const* input, int cols, float* result) {
+    if constexpr (Type == DType::PTQ1_0) {
+        ptq_q8_rows<Vnni, Rows>(w, input, cols, result);
+    } else if constexpr (Type == DType::Q3_K || Type == DType::IQ2_XXS || Type == DType::IQ2_XS ||
+                         Type == DType::IQ2_S || Type == DType::IQ3_XXS || Type == DType::IQ3_S) {
+        low_bit_q8_rows<Type, Vnni, Rows>(w, input, cols, result);
+    } else {
+        using Basis = IntegerWeightBasis<Type>;
+        static_assert(Basis::kMmqScaleSize == 32);
+        float accum[Rows]{};
+        for (int block = 0; block < cols; block += Basis::kBlockSize, w += Basis::kBlockBytes) {
+            for (int first = 0; first < Basis::kBlockSize; first += 32) {
+                const auto scale = Basis::group_params(w, first);
+                const auto bytes = _mm256_set_m128i(basis16<Type>(w, first + 16), basis16<Type>(w, first));
+                const auto magnitude = _mm256_abs_epi8(bytes);
+                for (int row = 0; row < Rows; ++row) {
+                    const auto& x = input[row][(block + first) / 32];
+                    const int dot = dot_signed_bytes<Vnni>(bytes, magnitude, x.values);
+                    if constexpr (Basis::kAffine)
+                        accum[row] += x.scale * (scale.scale * dot + scale.offset * x.sum);
+                    else accum[row] += (scale.scale * x.scale) * static_cast<float>(dot);
+                }
+            }
+        }
+        for (int row = 0; row < Rows; ++row) result[row] = accum[row];
+    }
 }
 
 template<DType Type, bool Vnni>

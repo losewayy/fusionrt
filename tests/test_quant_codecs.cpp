@@ -152,6 +152,19 @@ static void test_integer_basis() {
         if (codec_detail::ternary(static_cast<uint8_t>(b), t) != expected)
             throw std::runtime_error("Base-3 packed weight digit");
     }
+    // Cover every possible packed byte in the primary, secondary and tail regions.
+    constexpr int blocks = 256;
+    using Ptq = WeightCodec<DType::PTQ1_0>;
+    auto ternary = HostTensor::create({1, blocks * Ptq::kBlockSize}, DType::PTQ1_0);
+    for (int block = 0; block < blocks; ++block) {
+        auto* dst = ternary.storage.data() + block * Ptq::kBlockBytes;
+        for (int i = 0; i < 26; ++i) dst[i] = static_cast<uint8_t>(block + 193 * i);
+        dst[26] = 0;
+        dst[27] = 0x30;
+    }
+    const auto ternary_reference = model_io::to_f32_host(ternary);
+    check_q8_basis_dot(DType::PTQ1_0, ternary.storage.data(), ternary_reference.data<float>(), blocks * Ptq::kBlockSize);
+
     using Codec = WeightCodec<DType::IQ2_S>;
     uint64_t hash = 14695981039346656037ull;
     for (int block = 0; block < 32; ++block) {
