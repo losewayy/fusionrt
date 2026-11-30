@@ -586,7 +586,7 @@ void execute_ir_graph_cuda(
                 const auto& cfg = node.recurrent;
                 const int nk = cfg.key_heads, nv = cfg.value_heads, dk = cfg.key_dim, dv = cfg.value_dim;
                 const Tensor conv = cuda_scratch(ctx, {rows, 2 * nk * dk + nv * dv});
-                auto& out = get_out_buf(node.out, nv * dv, rows);
+                Tensor& out = get_out_buf(node.out, nv * dv, rows);
                 const int qkv = node.inputs[0], z = node.inputs[1];
                 const auto& w = L.preview;
                 cuda_ops::gdn_preview_f32(bufs[qkv].ptr<float>() + node.input_offsets[0], g.values[qkv].cols,
