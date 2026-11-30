@@ -802,6 +802,29 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const auto gate_units = static_cast<int64_t>(cold) * inter;
     if (rows == 1 && workers && workers->count() > 1) {
         const auto lanes = workers->count();
+        constexpr int64_t tile = 64;
+        const int64_t gate_tiles = (gate_units + tile - 1) / tile;
+        if (gate_tiles >= 2LL * lanes && hidden / tile >= lanes) {
+            std::atomic<int64_t> gate_cursor{0}, down_cursor{0}, pending{gate_tiles};
+            std::atomic<bool> gate_ready{false};
+            workers->run(lanes, [&](int64_t, int64_t) {
+                for (auto begin = gate_cursor.fetch_add(tile, std::memory_order_relaxed); begin < gate_units;
+                     begin = gate_cursor.fetch_add(tile, std::memory_order_relaxed)) {
+                    gate_up(begin, std::min(begin + tile, gate_units));
+                    // A worker that has not started cannot hold a fixed share of either projection.
+                    if (pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        quantize_down();
+                        gate_ready.store(true, std::memory_order_release);
+                        gate_ready.notify_all();
+                    }
+                }
+                gate_ready.wait(false, std::memory_order_acquire);
+                for (auto begin = down_cursor.fetch_add(tile, std::memory_order_relaxed); begin < hidden;
+                     begin = down_cursor.fetch_add(tile, std::memory_order_relaxed))
+                    down_decode(begin, std::min(begin + tile, static_cast<int64_t>(hidden)));
+            });
+            return cold;
+        }
         // The last gate worker quantizes the activation and releases the down pass without a second dispatch.
         std::barrier gate_ready(lanes, quantize_down);
         workers->run(lanes, [&](int64_t begin, int64_t end) {
