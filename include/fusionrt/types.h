@@ -26,11 +26,22 @@ namespace fusionrt {
     X(PTQ1_0, 143, 128,  28)
 
 #define FUSIONRT_ADDED_WEIGHT_CODECS(X) \
-    X(IQ2_S,   22, 256,  82)
+    X(IQ2_S,   22, 256,  82) \
+    X(IQ1_S,   19, 256,  50) \
+    X(IQ1_M,   29, 256,  56) \
+    X(Q8_K,    15, 256, 292) \
+    X(NVFP4,   40,  64,  36) \
+    X(F8_E4M3, 43,   1,   1)
+
+// Safetensors and runtime only; GGML has not assigned an E5M2 type ID.
+#define FUSIONRT_EXTRA_WEIGHT_CODECS(X) \
+    X(F8_E5M2, none, 1,   1) \
+    X(NVFP4_SCALED, none, 64, 40)
 
 #define FUSIONRT_WEIGHT_CODEC_FORMATS(X) \
     FUSIONRT_INITIAL_WEIGHT_CODECS(X) \
-    FUSIONRT_ADDED_WEIGHT_CODECS(X)
+    FUSIONRT_ADDED_WEIGHT_CODECS(X) \
+    FUSIONRT_EXTRA_WEIGHT_CODECS(X)
 
 #define FUSIONRT_GGML_FORMATS(X) \
     X(F32,   0,   1, 4) \
@@ -44,7 +55,8 @@ namespace fusionrt {
     X(Q6_K, 14, 256, sizeof(BlockQ6_K)) \
     X(I32,  26,   1, 4) \
     X(BF16, 30,   1, 2) \
-    FUSIONRT_WEIGHT_CODEC_FORMATS(X)
+    FUSIONRT_INITIAL_WEIGHT_CODECS(X) \
+    FUSIONRT_ADDED_WEIGHT_CODECS(X)
 
 enum class DType : uint8_t {
     F32 = 0,
@@ -68,6 +80,9 @@ enum class DType : uint8_t {
     FUSIONRT_INITIAL_WEIGHT_CODECS(FUSIONRT_CODEC_ENUM)
     K8V4,      // KV policy: Q8_0 keys and Q4_0 values.
     FUSIONRT_ADDED_WEIGHT_CODECS(FUSIONRT_CODEC_ENUM)
+    FUSIONRT_EXTRA_WEIGHT_CODECS(FUSIONRT_CODEC_ENUM)
+    K4V4,      // KV policy: Q4_0 keys and values.
+    I8,
 #undef FUSIONRT_CODEC_ENUM
 };
 
@@ -193,6 +208,10 @@ struct alignas(16) BlockQ6_A {
 };
 static_assert(sizeof(BlockQ6_A) == 224);
 
+inline constexpr bool dtype_is_fp8(DType dt) {
+    return dt == DType::F8_E4M3 || dt == DType::F8_E5M2;
+}
+
 inline constexpr bool is_weight_codec_dtype(DType dt) {
     switch (dt) {
 #define FUSIONRT_CODEC_CASE(name, id, block, bytes) case DType::name: return true;
@@ -211,6 +230,7 @@ inline constexpr size_t dtype_block_size(DType dt) {
         case DType::Q8_A: return 256;
 #define FUSIONRT_GGML_BLOCK(name, id, block, bytes) case DType::name: return block;
         FUSIONRT_GGML_FORMATS(FUSIONRT_GGML_BLOCK)
+        FUSIONRT_EXTRA_WEIGHT_CODECS(FUSIONRT_GGML_BLOCK)
 #undef FUSIONRT_GGML_BLOCK
         default: return 1;
     }
@@ -225,8 +245,10 @@ inline constexpr bool dtype_is_quantized(DType dt) {
 
 inline constexpr size_t dtype_type_size(DType dt) {
     switch (dt) {
-        case DType::U8: return 1;
-        case DType::K8V4: return 0;
+        case DType::U8:
+        case DType::I8: return 1;
+        case DType::K8V4:
+        case DType::K4V4: return 0;
         case DType::Q4_KA: return sizeof(BlockQ4_KA);
         case DType::Q6_A: return sizeof(BlockQ6_A);
         case DType::Q4_A: return sizeof(BlockQ4_A);
@@ -234,6 +256,7 @@ inline constexpr size_t dtype_type_size(DType dt) {
         case DType::Q8_1: return sizeof(BlockQ8_1);
 #define FUSIONRT_GGML_BYTES(name, id, block, bytes) case DType::name: return bytes;
         FUSIONRT_GGML_FORMATS(FUSIONRT_GGML_BYTES)
+        FUSIONRT_EXTRA_WEIGHT_CODECS(FUSIONRT_GGML_BYTES)
 #undef FUSIONRT_GGML_BYTES
     }
     return 0;
@@ -249,11 +272,20 @@ inline size_t row_nbytes(DType dt, int64_t cols) {
 }
 
 inline constexpr DType kv_key_dtype(DType dtype) {
-    return dtype == DType::K8V4 ? DType::Q8_0 : dtype;
+    return dtype == DType::K8V4 ? DType::Q8_0 : dtype == DType::K4V4 ? DType::Q4_0 : dtype;
 }
 
 inline constexpr DType kv_value_dtype(DType dtype) {
-    return dtype == DType::K8V4 ? DType::Q4_0 : dtype;
+    return dtype == DType::K8V4 || dtype == DType::K4V4 ? DType::Q4_0 : dtype;
+}
+
+inline constexpr bool kv_is_block_quantized(DType dtype) {
+    return dtype == DType::Q8_0 || dtype == DType::K8V4 || dtype == DType::K4V4;
+}
+
+inline constexpr bool is_kv_dtype(DType dtype) {
+    return kv_is_block_quantized(dtype) || dtype == DType::F16 || dtype == DType::F32 ||
+        dtype == DType::BF16 || dtype == DType::F8_E4M3;
 }
 
 inline size_t kv_row_nbytes(DType dtype, int64_t cols) {
@@ -267,9 +299,11 @@ inline const char* dtype_name(DType dt) {
         case DType::BF16: return "BF16";
         case DType::Q8_0: return "Q8_0";
         case DType::K8V4: return "K8V4";
+        case DType::K4V4: return "K4V4";
         case DType::Q4_0: return "Q4_0";
         case DType::I32:  return "I32";
         case DType::U8:   return "U8";
+        case DType::I8:   return "I8";
         case DType::Q4_1: return "Q4_1";
         case DType::Q2_K: return "Q2_K";
         case DType::Q4_K: return "Q4_K";
@@ -323,6 +357,25 @@ inline uint16_t fp32_to_fp16(float f) {
         if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
     }
     return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (rounded >> 13));
+}
+
+// OCP E4M3 finite encoding, rounded to nearest even and saturated at 448.
+inline uint8_t fp32_to_f8_e4m3(float value) {
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    const unsigned sign = bits >> 24 & 128u;
+    const float magnitude = std::abs(value);
+    if (std::isnan(value)) return 127;
+    if (magnitude >= 448.f) return static_cast<uint8_t>(sign | 126u);
+    if (magnitude < 0.015625f) {
+        const float scaled = magnitude * 512.f;
+        const auto integer = static_cast<unsigned>(scaled);
+        const float fraction = scaled - integer;
+        return static_cast<uint8_t>(sign | (integer + (fraction > 0.5f || (fraction == 0.5f && (integer & 1)))));
+    }
+    bits &= 0x7fffffffu;
+    bits += 0x7ffffu + ((bits >> 20) & 1);
+    return static_cast<uint8_t>(sign | ((bits >> 20) - 960u));
 }
 
 inline float fp16_to_fp32(uint16_t h) {

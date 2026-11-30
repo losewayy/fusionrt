@@ -45,7 +45,10 @@ Measured on a single RTX 5070 Ti Laptop GPU (`sm_120`, 12 GB VRAM, CUDA 13.4, Wi
 
 ### Experimental / incomplete (WIP)
 
-- **Vulkan backend**: Supports quantized decode, cooperative-matrix prefill, F16/Q8 KV, GDN, MoE, vision encoding, and speculative decoding (`--backend vulkan`), with a shared GLSL `WeightSample` fallback. Vulkan INT8 cooperative-matrix prefill is not yet implemented, and end-to-end throughput trails CUDA on large models.
+- **Additional weight formats**: GGUF `IQ1_S`, `IQ1_M`, `Q8_K`, `F8_E4M3`, and `NVFP4` use the shared weight codecs. CUDA runs packed LLM NVFP4 through the portable GEMV/MMQ paths.
+- **Hugging Face checkpoints**: Pass a Safetensors file, a directory with `config.json` and `tokenizer.json`, or its `model.safetensors.index.json` to `--model`. Supported model architectures can use FP16, BF16, FP8 (E4M3/E5M2) and ModelOpt or compressed-tensors NVFP4 weights. FP8 weights with nontrivial scale sidecars are expanded on load.
+- **KV cache types**: CUDA and Vulkan GQA accept `--kv-dtype bf16|fp8|k4v4` in addition to `f32|f16|q8_0|k8v4`. `fp8` uses E4M3. The block formats require a head dimension divisible by 32. Host spill and prefix slots still require CUDA.
+- **Vulkan backend**: Supports cooperative-matrix prefill, GDN, MoE, vision encoding, and speculative decoding (`--backend vulkan`). INT8 cooperative-matrix prefill for Q8 weights requires a supported 16×16×32 signed INT8 device shape; the FP16 and scalar paths remain available.
 - **Clover block diffusion**: `run --block-diffusion` runs `Clover-35B-A3B-Preview` in eager CUDA mode (`BD-GDN` preview + causal block replay). Text-only CLI; Serve, Vulkan, and Graph support are not wired.
 - **Synthetic or partial coverage**: DeepSeek MLA absorbed attention (`test_kernels_cuda` / synthetic fixtures), `Qwen3.5 MoE` / `Gemma 4 MoE` loaders, and non-Gemma4 vision projectors lack full real-weight validation. Native Qwen-VL text M-RoPE and Qwen3-VL DeepStack are unsupported.
 - **Known limits**: Single-GPU focus only (no multi-GPU tensor or pipeline parallelism). Model loading checks available device VRAM plus reserved headroom and refuses allocations that exceed capacity. `MTP` verification and `PTQ1_0` prefill still have tuning headroom compared with per-model hand-written kernels.

@@ -201,7 +201,7 @@ __global__ void k_gqa_prefill_tiled(
     int qh = kvh * group + query % group;
     int lane = threadIdx.x & 31;
     const int kv_len = Decode ? (kv_len_dev ? *kv_len_dev : start_pos) : 0;
-    if constexpr (!Mixed && (FirstPage || (Decode && !std::is_same_v<Cache, int8_t>))) {
+    if constexpr (!kv_block_packed<Cache> && (FirstPage || Decode)) {
         if (FirstPage || (cache.pages && kv_len <= kKvPageTokens)) {
             const auto* page = cache.pages[0];
             k_cache = reinterpret_cast<const Cache*>(page);
@@ -259,7 +259,7 @@ __global__ void k_gqa_prefill_tiled(
 
     float max_score = -INFINITY, sum = 0.0f;
     for (int base = tile_start; base < tile_end; base += BKV) {
-        constexpr int V = Mixed ? 8 :
+        constexpr int V = Mixed || std::is_same_v<Cache, KvQ4> ? 8 :
             (Decode || FirstPage || std::is_same_v<Cache, int8_t>) ? 16 / sizeof(Cache) : 1;
         for (int i = threadIdx.x; i < BKV * HD / V; i += Warps * 32) {
             const int t = (V * i) / HD, d = (V * i) % HD;
@@ -296,8 +296,11 @@ __global__ void k_gqa_prefill_tiled(
                 *reinterpret_cast<float4*>(keys[t] + d) = *reinterpret_cast<const float4*>(kr + d);
                 *reinterpret_cast<float4*>(values[t] + d) = *reinterpret_cast<const float4*>(vr + d);
             } else {
-                keys[t][d] = static_cast<float>(kr[d]);
-                values[t][d] = static_cast<float>(vr[d]);
+                #pragma unroll
+                for (int j = 0; j < V; ++j) {
+                    keys[t][d + j] = kv_value<false>(kr, cache, pos, kvh, HD, d + j);
+                    values[t][d + j] = kv_value<true>(vr, cache, pos, kvh, HD, d + j);
+                }
             }
         }
         __syncthreads();
@@ -415,8 +418,8 @@ __device__ __forceinline__ void attention_stage_kv_row(half* dst, const uint8_t*
         attention_copy_16<HD == 256>(dst, reinterpret_cast<const half*>(plane) + row * HD + d, valid ? 16 : 0);
     } else if (!valid) {
         *reinterpret_cast<uint4*>(dst) = {};
-    } else if constexpr (sizeof(Cache) == 1) {
-        constexpr bool q4 = Value && std::is_same_v<Cache, uint8_t>;
+    } else if constexpr (kv_block_packed<Cache>) {
+        constexpr bool q4 = kv_q4_plane<Value, Cache>;
         const half scale = reinterpret_cast<const half*>(plane + elements / (q4 ? 2 : 1))[(row * HD + d) / 32];
         const auto scale2 = __halves2half2(scale, scale);
         uint2 packed;
@@ -436,7 +439,7 @@ __device__ __forceinline__ void attention_stage_kv_row(half* dst, const uint8_t*
         const auto* src = reinterpret_cast<const Cache*>(plane) + row * HD + d;
         #pragma unroll
         for (int i = 0; i < 8; i += 2)
-            reinterpret_cast<half2*>(dst)[i / 2] = __floats2half2_rn(src[i], src[i + 1]);
+            reinterpret_cast<half2*>(dst)[i / 2] = __floats2half2_rn(float(src[i]), float(src[i + 1]));
     }
 }
 
@@ -452,7 +455,7 @@ __device__ __forceinline__ void attention_stage_kv_tile(half* sk, CudaKvView cac
     #pragma unroll 1
     for (int r = threadIdx.x / Columns; r < K; r += RowsPerStep) {
         const int pos = base % kKvPageTokens + r;
-        const int row = sizeof(Cache) == 1 ? kv_packed_row(pos, head) : pos * heads + head;
+        const int row = kv_block_packed<Cache> ? kv_packed_row(pos, head) : pos * heads + head;
         const int offset = attention_offset<HD>(r, d);
         const bool valid = base + r >= first && base + r <= last;
         attention_stage_kv_row<HD, Cache, false>(sk + offset, keys, cache.elements, row, d, valid);
@@ -463,9 +466,10 @@ __device__ __forceinline__ void attention_stage_kv_tile(half* sk, CudaKvView cac
 
 template <typename Cache, int HD, int K, int Warps>
 struct AttentionPackedTile {
-    static constexpr int VWidth = std::is_same_v<Cache, uint8_t> ? HD / 2 : HD;
+    static constexpr int KWidth = kv_q4_plane<false, Cache> ? HD / 2 : HD;
+    static constexpr int VWidth = kv_q4_plane<true, Cache> ? HD / 2 : HD;
     static constexpr int ScaleWidth = HD / 16;
-    static constexpr int KeyBytes = K * (HD + ScaleWidth);
+    static constexpr int KeyBytes = K * (KWidth + ScaleWidth);
     static constexpr int Bytes = KeyBytes + K * (VWidth + ScaleWidth);
 
     template <int Width, bool Tail>
@@ -492,14 +496,14 @@ struct AttentionPackedTile {
         const auto* page = cache.pages[base / kKvPageTokens];
         const int row = kv_packed_row(base, head);
         if (base >= first && base + K - 1 <= last) {
-            copy_plane<HD, false>(dst, page, cache.elements, row, K);
+            copy_plane<KWidth, false>(dst, page, cache.elements, row, K);
             copy_plane<VWidth, false>(dst + KeyBytes, page + cache.plane_bytes, cache.elements, row, K);
         } else {
             const int count = last - base + 1;
             // Do not read a partially filled page on either edge of a sliding window.
             const int skip = max(0, first - base);
             if (!skip) {
-                copy_plane<HD, true>(dst, page, cache.elements, row, count);
+                copy_plane<KWidth, true>(dst, page, cache.elements, row, count);
                 copy_plane<VWidth, true>(dst + KeyBytes, page + cache.plane_bytes, cache.elements, row, count);
             } else {
                 auto edge = [&]<int Width>(uint8_t* to, const uint8_t* from) {
@@ -515,7 +519,7 @@ struct AttentionPackedTile {
                             :: "r"(addr), "l"(scales + at), "r"(r >= skip && r < count ? 8 : 0) : "memory");
                     }
                 };
-                edge.template operator()<HD>(dst, page);
+                edge.template operator()<KWidth>(dst, page);
                 edge.template operator()<VWidth>(dst + KeyBytes, page + cache.plane_bytes);
             }
         }
@@ -580,7 +584,7 @@ __device__ __forceinline__ unsigned attention_mask_pair(unsigned x, int col, int
 template <int HD, int Warps, typename Cache>
 struct OnlineAttentionTile {
     static constexpr bool HalfAsync = std::is_same_v<Cache, half> && HD != 512;
-    static constexpr bool PackedAsync = sizeof(Cache) == 1 && (HD == 128 || HD == 256);
+    static constexpr bool PackedAsync = kv_block_packed<Cache> && (HD == 128 || HD == 256);
     // Pair warps for wide heads. Both compute the same scores, but each keeps
     // only half of the FP32 output accumulators and shares the staged K/V.
     static constexpr int ValueSlices = HD == 512 ? 2 : 1;
@@ -890,7 +894,7 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
     const bool write_partials = num_splits > 1 || q8_out;
     const bool paged_f16 = kv_dtype == DType::F16 && cache.pages;
     const bool grouped_kernel = kv_dtype != DType::F32 && num_splits > 1 && group <= 8 &&
-        (head_dim == 64 || head_dim == 128 || head_dim == 256 || (paged_f16 && head_dim == 512));
+        (head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512);
     const int tile = paged_f16 && grouped_kernel ? (long_paged_f16 ? 32 : head_dim == 512 ? 8 : 16) : 1;
     int threads = std::min(1024, std::max(32, ((head_dim + 31) / 32) * 32));
     size_t smem_bytes = (32 + static_cast<size_t>(head_dim)) * sizeof(float);
@@ -919,16 +923,14 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
                                 return;
                             }
                         }
-                        if constexpr (HD != 512) {
-                            if (sliding_window > 0) {
-                                k_gqa_prefill_tiled<HD, Cache, true, Warps, false, true><<<grid, Warps * 32, 0, stream>>>(
-                                    q, 0, keys, values, partial_out, 1, num_q_heads, num_kv_heads,
-                                    kv_len_host, scale, kv_len_dev, num_splits, partial_ml, cache, sliding_window);
-                            } else {
-                                k_gqa_prefill_tiled<HD, Cache, true, Warps><<<grid, Warps * 32, 0, stream>>>(
-                                    q, 0, keys, values, partial_out, 1, num_q_heads, num_kv_heads,
-                                    kv_len_host, scale, kv_len_dev, num_splits, partial_ml, cache);
-                            }
+                        if (sliding_window > 0) {
+                            k_gqa_prefill_tiled<HD, Cache, true, Warps, false, true><<<grid, Warps * 32, 0, stream>>>(
+                                q, 0, keys, values, partial_out, 1, num_q_heads, num_kv_heads,
+                                kv_len_host, scale, kv_len_dev, num_splits, partial_ml, cache, sliding_window);
+                        } else {
+                            k_gqa_prefill_tiled<HD, Cache, true, Warps><<<grid, Warps * 32, 0, stream>>>(
+                                q, 0, keys, values, partial_out, 1, num_q_heads, num_kv_heads,
+                                kv_len_host, scale, kv_len_dev, num_splits, partial_ml, cache);
                         }
                     };
                     if (group <= 4) run.template operator()<4>();
@@ -937,7 +939,7 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
                 if (head_dim == 64) grouped.template operator()<64>();
                 else if (head_dim == 128) grouped.template operator()<128>();
                 else if (head_dim == 256) grouped.template operator()<256>();
-                else if constexpr (std::is_same_v<Cache, half>) grouped.template operator()<512>();
+                else grouped.template operator()<512>();
                 return;
             }
         }
@@ -949,6 +951,9 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
     if (kv_dtype == DType::K8V4) launch.template operator()<uint8_t>();
     else if (kv_dtype == DType::Q8_0) launch.template operator()<int8_t>();
     else if (kv_dtype == DType::F16) launch.template operator()<half>();
+    else if (kv_dtype == DType::K4V4) launch.template operator()<KvQ4>();
+    else if (kv_dtype == DType::BF16) launch.template operator()<__nv_bfloat16>();
+    else if (kv_dtype == DType::F8_E4M3) launch.template operator()<__nv_fp8_e4m3>();
     else launch.template operator()<float>();
     if (q8_out) {
         k_gqa_splitk_reduce<true><<<num_q_heads, threads, 0, stream>>>(
@@ -1027,6 +1032,9 @@ void gqa_prefill_causal_f32(
     if (kv_dtype == DType::K8V4) launch.template operator()<uint8_t>();
     else if (kv_dtype == DType::Q8_0) launch.template operator()<int8_t>();
     else if (kv_dtype == DType::F16) launch.template operator()<half>();
+    else if (kv_dtype == DType::K4V4) launch.template operator()<KvQ4>();
+    else if (kv_dtype == DType::BF16) launch.template operator()<__nv_bfloat16>();
+    else if (kv_dtype == DType::F8_E4M3) launch.template operator()<__nv_fp8_e4m3>();
     else launch.template operator()<float>();
 }
 
@@ -1081,16 +1089,15 @@ void gqa_prefill_online_f32(const float* q, int q_stride, CudaKvView cache, floa
         if (cache.dtype == DType::K8V4) launch.template operator()<HD, Warps, uint8_t>();
         else if (cache.dtype == DType::Q8_0) launch.template operator()<HD, Warps, int8_t>();
         else if (cache.dtype == DType::F16) launch.template operator()<HD, Warps, half>();
+        else if (cache.dtype == DType::K4V4) launch.template operator()<HD, Warps, KvQ4>();
+        else if (cache.dtype == DType::BF16) launch.template operator()<HD, Warps, __nv_bfloat16>();
+        else if (cache.dtype == DType::F8_E4M3) launch.template operator()<HD, Warps, __nv_fp8_e4m3>();
         else launch.template operator()<HD, Warps, float>();
     };
     if (head_dim == 64) dispatch.template operator()<64, 4>();
     else if (head_dim == 128) dispatch.template operator()<128, 4>();
     else if (head_dim == 256) dispatch.template operator()<256, 4>();
-    else if (head_dim == 512 && cache.dtype == DType::F16) launch.template operator()<512, 2, half>();
-    else if (head_dim == 512) {
-        gqa_prefill_causal_f32(q, nullptr, nullptr, out, rows, q_heads, kv_heads, head_dim, start_pos, 0,
-                               scale, stream, q_stride, cache.dtype, cache, sliding_window, true, nullptr);
-    }
+    else if (head_dim == 512) dispatch.template operator()<512, 2>();
 }
 
 }  // namespace fusionrt::cuda_ops

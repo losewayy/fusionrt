@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : require
 
@@ -34,35 +35,14 @@ shared float previous_weight;
 shared float mass;
 shared bool group_dot;
 
-uint cache_word(uint i, bool value) {
-    return value ? v_cache[i] : k_cache[i];
-}
-
-uint head_bytes(uint dim, int format) {
-    if (format == F32) return 4u * dim;
-    if (format == F16) return 2u * dim;
-    return (dim / 32u) * 34u;
-}
-
-float cache_element(uint base, uint d, bool value, int format) {
-    if (format == F32) return uintBitsToFloat(cache_word((base >> 2) + d, value));
-    if (format == F16) {
-        uint halfword = (base >> 1) + d;
-        return unpackHalf2x16(cache_word(halfword >> 1, value))[halfword & 1u];
-    }
-
-    uint block = base + (d / 32u) * 34u;
-    float scale = unpackHalf2x16(cache_word(block >> 2, value))[(block >> 1) & 1u];
-    uint b = block + 2u + d % 32u;
-    int quant = bitfieldExtract(int(cache_word(b >> 2, value)), int((b & 3u) * 8u), 8);
-    return float(quant) * scale;
-}
+#include "kv_cache.glsl"
 
 void attend(int qh, int lane, int format, int dot_lanes) {
     int kvh = qh / (pc.num_q_heads / pc.num_kv_heads);
-    uint bytes = head_bytes(uint(pc.head_dim), format);
-    uint kv_stride = uint(pc.num_kv_heads) * bytes;
-    uint kv_offset = uint(kvh) * bytes;
+    const int key_format = kv_format(format, false), value_format = kv_format(format, true);
+    const uint key_bytes = kv_head_bytes(uint(pc.head_dim), key_format);
+    const uint value_bytes = kv_head_bytes(uint(pc.head_dim), value_format);
+    const uint key_stride = uint(pc.num_kv_heads) * key_bytes, value_stride = uint(pc.num_kv_heads) * value_bytes;
     uint q_base = uint(qh) * uint(pc.head_dim);
     int length = pc.kv_len < 0 ? step.token_and_pos.y + 1 : pc.kv_len;
     int first = pc.window > 0 ? max(0, length - pc.window) : 0;
@@ -80,14 +60,15 @@ void attend(int qh, int lane, int format, int dot_lanes) {
     int tile_size = LANES / dot_lanes;
     for (int tile = first; tile < length; tile += tile_size) {
         int keys = min(tile_size, length - tile);
-        uint base = uint(tile) * kv_stride + kv_offset;
+        uint key_base = uint(tile) * key_stride + uint(kvh) * key_bytes;
+        uint value_base = uint(tile) * value_stride + uint(kvh) * value_bytes;
 
         // Score several keys in parallel, with adjacent lanes reading adjacent components.
         float score = 0.0;
         if (key_lane < keys) {
-            uint key = base + uint(key_lane) * kv_stride;
+            uint key = key_base + uint(key_lane) * key_stride;
             for (int d = dim_lane; d < pc.head_dim; d += dot_lanes) {
-                score += query[d] * cache_element(key, uint(d), false, format);
+                score += query[d] * kv_element(key, uint(d), false, key_format);
             }
         }
         partial[lane] = score;
@@ -117,7 +98,7 @@ void attend(int qh, int lane, int format, int dot_lanes) {
                 uint d = uint(lane + i * LANES);
                 float result = previous_weight * acc[i];
                 for (int k = 0; k < keys; ++k) {
-                    result += tile_weights[k] * cache_element(base + uint(k) * kv_stride, d, true, format);
+                    result += tile_weights[k] * kv_element(value_base + uint(k) * value_stride, d, true, value_format);
                 }
                 acc[i] = result;
             }
@@ -133,7 +114,8 @@ void attend(int qh, int lane, int format, int dot_lanes) {
 void attend_format(int qh, int lane, int dot_lanes) {
     if (pc.kv_dtype == F32) attend(qh, lane, F32, dot_lanes);
     else if (pc.kv_dtype == F16) attend(qh, lane, F16, dot_lanes);
-    else attend(qh, lane, Q8_0, dot_lanes);
+    else if (pc.kv_dtype == Q8_0) attend(qh, lane, Q8_0, dot_lanes);
+    else attend(qh, lane, pc.kv_dtype, dot_lanes);
 }
 
 void main() {

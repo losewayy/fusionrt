@@ -216,7 +216,8 @@ void test_cuda_session_slots() {
             throw std::runtime_error("Dense slot A decode after the fork must match cold logits exactly");
         }
     };
-    for (const auto dtype : {DType::Q8_0, DType::K8V4}) {
+    for (const auto dtype : {DType::F32, DType::F16, DType::BF16, DType::F8_E4M3,
+                             DType::Q8_0, DType::K8V4, DType::K4V4}) {
         ctx.set_kv_dtype(dtype);
         verify_dense_fork();
         ctx.weight_arena().reset(mark);
@@ -356,7 +357,8 @@ void test_tiered_cuda_kv() {
         ctx.weight_arena().reset(mark);
         return logits;
     };
-    for (const auto dtype : {DType::Q8_0, DType::K8V4}) {
+    for (const auto dtype : {DType::F32, DType::F16, DType::BF16, DType::F8_E4M3,
+                             DType::Q8_0, DType::K8V4, DType::K4V4}) {
         ctx.set_kv_dtype(dtype);
         const size_t page_bytes = cfg.num_layers * kv_row_nbytes(dtype, elements);
         const size_t vram_budget = 3 * page_bytes;

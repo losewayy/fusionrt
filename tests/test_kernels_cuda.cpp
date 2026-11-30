@@ -710,10 +710,9 @@ static void test_cuda_compressed_attention(CudaContext& ctx, DType dtype) {
             CudaKvPool pool;
             CudaKvPool::Table pages;
             pool.ensure(ctx, std::span(&cache, 1), pages, 0, seq);
-            const auto blocks = kKvPageTokens * ks / 32;
-            const auto value_block = dtype == DType::K8V4 ? sizeof(BlockQ4_0) : sizeof(BlockQ8_0);
-            if (cache.plane_bytes != blocks * sizeof(BlockQ8_0) ||
-                pool.bytes() != 2 * blocks * (sizeof(BlockQ8_0) + value_block))
+            const auto elements = kKvPageTokens * ks;
+            if (cache.plane_bytes != row_nbytes(kv_key_dtype(dtype), elements) ||
+                pool.bytes() != 2 * kv_row_nbytes(dtype, elements))
                 throw std::runtime_error("Compressed KV page byte budget");
 
             cuda_ops::batched_qk_norm_rope_kv_append_f32(q.ptr<float>(), k.ptr<float>(), v.ptr<float>(),
@@ -741,7 +740,7 @@ static void test_cuda_compressed_attention(CudaContext& ctx, DType dtype) {
                 const double cosine = dot / std::sqrt(aa * bb), rmse = std::sqrt(sse / count);
                 min_cosine = std::min(min_cosine, cosine);
                 max_rmse = std::max(max_rmse, rmse);
-                if (!(cosine > 0.995 && rmse < 0.03))
+                if (!(cosine > (dtype == DType::K4V4 ? 0.99 : 0.995) && rmse < 0.03))
                     throw std::runtime_error(std::string(dtype_name(dtype)) + " " + path + " hd=" + std::to_string(hd) +
                         " rows=" + std::to_string(rows) + " cosine=" + std::to_string(cosine) +
                         " RMSE=" + std::to_string(rmse));
@@ -757,18 +756,9 @@ static void test_cuda_compressed_attention(CudaContext& ctx, DType dtype) {
                                             hd, 0, scale, ctx.stream());
             const auto online = compare(causal, seq, "online prefill");
             // A single visible token returns the value of that head without mixing rows.
-            std::vector<float> first_value(ks);
-            if (dtype == DType::K8V4) {
-                std::vector<BlockQ4_0> blocks_v(ks / 32);
-                quantize_row_q4_0(hv.data<float>(), blocks_v.data(), ks);
-                dequantize_row_q4_0(blocks_v.data(), first_value.data(), ks);
-            } else {
-                std::vector<BlockQ8_0> blocks_v(ks / 32);
-                quantize_row_q8_0(hv.data<float>(), blocks_v.data(), ks);
-                dequantize_row_q8_0(blocks_v.data(), first_value.data(), ks);
-            }
+            const auto first_value = model_io::to_f32_host(model_io::quantize_host_matrix(hv, kv_value_dtype(dtype)));
             for (int h = 0; h < nkv; ++h) {
-                const auto* expected = first_value.data() + h * hd;
+                const auto* expected = first_value.data<float>() + h * hd;
                 const auto* actual = online.data<float>() + h * (nq / nkv) * hd;
                 expect_close({actual, actual + hd}, {expected, expected + hd}, 4e-4, 1e-3, "Compressed single-token value");
             }
@@ -784,6 +774,19 @@ static void test_cuda_compressed_attention(CudaContext& ctx, DType dtype) {
             cuda_ops::gqa_prefill_causal_f32(q.ptr<float>(), nullptr, nullptr, out.ptr<float>(), seq,
                 nq, nkv, hd, 0, seq, scale, ctx.stream(), qs, dtype, cache, 0, false);
             compare(bidirectional, seq, "bidirectional prefill");
+
+            HostTensor image({4, 2}, DType::I32);
+            for (int row = 0; row < 4; ++row) {
+                image.data<int32_t>()[2 * row] = start;
+                image.data<int32_t>()[2 * row + 1] = start + 4;
+            }
+            const auto bounds = ctx.upload(image, false);
+            cuda_ops::gqa_prefill_causal_f32(query, k.ptr(), v.ptr(), out.ptr<float>(), 4,
+                nq, nkv, hd, start, seq, scale, ctx.stream(), qs, DType::F32, {}, window, true, bounds.ptr<int>());
+            const auto image_ref = ctx.download(out);
+            cuda_ops::gqa_prefill_causal_f32(query, nullptr, nullptr, out.ptr<float>(), 4,
+                nq, nkv, hd, start, seq, scale, ctx.stream(), qs, dtype, cache, window, true, bounds.ptr<int>());
+            compare(image_ref, 4, "image mask with SWA");
 
             const auto verify = reference(start, 4, window, true);
             cuda_ops::batched_qk_norm_rope_kv_append_f32(query, nullptr, nullptr,
@@ -877,8 +880,8 @@ void test_cuda_sliding_window(CudaContext& ctx) {
         arena.reset(mark);
     }
     std::cout << "  [PASS] SWA window 32, 192 tokens, online/tiled prefill and Split-KV decode vs FP32\n";
-    test_cuda_compressed_attention(ctx, DType::K8V4);
-    test_cuda_compressed_attention(ctx, DType::Q8_0);
+    for (const auto dtype : {DType::Q8_0, DType::K8V4, DType::K4V4, DType::BF16, DType::F8_E4M3})
+        test_cuda_compressed_attention(ctx, dtype);
 }
 
 void test_cuda_gemma_epilogues(CudaContext& ctx) {

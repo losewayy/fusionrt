@@ -1029,7 +1029,8 @@ void codec_mmq_q8_1(const void* x, const void* w, DType dtype, float* y, int M, 
         case DType::Q4_1: return launch.template operator()<BlockQ4_1>();
         case DType::Q8_0: return launch.template operator()<BlockQ8_0>();
         default: return visit_weight_codec(dtype, [&]<class Codec> {
-            launch.template operator()<MmqCodecBlock<Codec>>();
+            if constexpr (!Codec::kFloatOnly) launch.template operator()<MmqCodecBlock<Codec>>();
+            else throw std::invalid_argument("FP8 weights do not use INT8 MMQ");
         });
     }
 }

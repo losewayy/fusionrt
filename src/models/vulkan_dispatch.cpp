@@ -346,7 +346,7 @@ void VulkanDispatch::append_dense(Batch& batch, const VulkanDenseWeights& layer,
     }
 
     const int flags = (cfg.qk_norm ? 1 : 0) | (cfg.rope_neox ? 2 : 0) | (shared_value ? 128 : 0);
-    const int kv_type = static_cast<int>(kv.key.dtype);
+    const int kv_type = static_cast<int>(kv.dtype);
     const bool replay_step = batch.decode_args.vk_buffer != 0;
     const int position = replay_step ? -1 : pos;
     if (layer.gemma4 || layer.rope_factors.vk_buffer) {

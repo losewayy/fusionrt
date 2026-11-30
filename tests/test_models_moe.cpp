@@ -723,7 +723,7 @@ static void test_wave_d_gqa_bias(CudaContext& ctx) {
         CudaIRWorkspace ws(ir);
         const CudaIRSegment segment{0, 1, ir.input_value, ir.output_value, &output};
 
-        for (const auto dtype : {DType::F32, DType::F16, DType::Q8_0, DType::K8V4}) {
+        for (const auto dtype : {DType::F32, DType::F16, DType::BF16, DType::F8_E4M3, DType::Q8_0, DType::K8V4, DType::K4V4}) {
             const auto cache_mark = arena.mark();
             std::vector<CudaKvView> eager{make_cuda_kv_view(arena, dtype, capacity, 1, hd)};
             std::vector<CudaKvView> captured{make_cuda_kv_view(arena, dtype, capacity, 1, hd)};
@@ -1156,7 +1156,8 @@ void test_phase2_loaders_prefill_and_vulkan_e2e(CudaContext& cuda_ctx) {
             std::ofstream ofs(cfg_p);
             ofs << "{\"model_type\":\"llama\",\"hidden_size\":64,\"num_hidden_layers\":1,"
                 << "\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":16,"
-                << "\"intermediate_size\":128,\"vocab_size\":64,\"tie_word_embeddings\":false}";
+                << "\"intermediate_size\":128,\"vocab_size\":64,\"tie_word_embeddings\":false,"
+                << "\"quantization_config\":{\"weight_block_size\":[32,64]}}";
         }
         std::vector<std::pair<std::string, HostTensor>> tensors;
         tensors.emplace_back("model.embed_tokens.weight", f16_mat(vocab, H));
@@ -1184,6 +1185,123 @@ void test_phase2_loaders_prefill_and_vulkan_e2e(CudaContext& cuda_ctx) {
         auto st_ids = m_st.generate_cuda(cuda_ctx, {1, 3, 7}, 3, true, false);
         if (st_ids.size() != 6) throw std::runtime_error("Safetensors generation length mismatch");
         std::cout << "  [PASS/CHECK] Full F16 Safetensors + config.json load & generation OK\n";
+
+        const std::string o_proj = "model.layers.0.self_attn.o_proj.weight";
+        const std::string gate = "model.layers.0.mlp.gate_proj.weight";
+        const std::string up = "model.layers.0.mlp.up_proj.weight";
+        auto reference = tensors;
+        std::vector<std::pair<std::string, HostTensor>> shard1, shard2;
+        const auto scalar = [](float value) {
+            auto t = make_ones_f32({1});
+            t.data<float>()[0] = value;
+            return t;
+        };
+        for (auto& [name, tensor] : reference) {
+            if (name == o_proj) {
+                HostTensor fp8({H, q_dim}, DType::F8_E5M2);
+                for (int i = 0; i < fp8.desc.numel(); ++i) fp8.storage[i] = (i % 11) + 0x20;
+                tensor = model_io::to_f32_host(fp8);
+                shard1.emplace_back(name, std::move(fp8));
+            } else if (name.ends_with(".down_proj.weight")) {
+                auto raw_fp8 = model_io::quantize_host_matrix(model_io::to_f32_host(tensor), DType::F8_E4M3);
+                HostTensor scales({H / 32, inter / 64}, DType::F32);
+                for (int i = 0; i < 4; ++i) scales.data<float>()[i] = 0.5f + i * 0.25f;
+                tensor = model_io::to_f32_host(raw_fp8);
+                for (int r = 0; r < H; ++r)
+                    for (int c = 0; c < inter; ++c)
+                        tensor.data<float>()[r * inter + c] *= scales.data<float>()[r / 32 * (inter / 64) + c / 64];
+                shard1.emplace_back(name, std::move(raw_fp8));
+                shard2.emplace_back(name + "_scale_inv", std::move(scales));
+            } else if (name == gate || name == up) {
+                HostTensor packed({inter, H / 2}, DType::U8), scales({inter, H / 16}, DType::F8_E4M3);
+                std::fill(scales.storage.begin(), scales.storage.end(), 0x20); // 1/8
+                const float global_scale = name == gate ? 0.75f : 0.625f;
+                tensor = model_io::make_zeros_f32({inter, H});
+                for (int64_t i = 0; i < packed.desc.numel(); ++i) {
+                    const int lo = i % 2 + 1, hi = i % 3 + 9;
+                    packed.storage[i] = static_cast<uint8_t>(lo | (hi << 4));
+                    constexpr float fp4[] = {0.f, 0.5f, 1.f, 1.5f};
+                    tensor.data<float>()[2 * i] = fp4[lo] * 0.125f * global_scale;
+                    tensor.data<float>()[2 * i + 1] = -fp4[hi - 8] * 0.125f * global_scale;
+                }
+                shard1.emplace_back(name == gate ? name : name + "_packed", std::move(packed));
+                shard2.emplace_back(name + "_scale", std::move(scales));
+                shard2.emplace_back(name + (name == gate ? "_scale_2" : "_global_scale"),
+                                    scalar(name == gate ? global_scale : 1.f / global_scale));
+            } else {
+                if (name == "model.embed_tokens.weight")
+                    tensor = model_io::quantize_host_matrix(model_io::to_f32_host(tensor), DType::BF16);
+                shard2.emplace_back(name, tensor);
+            }
+        }
+        constexpr const char* part1 = "model-00001-of-00002.safetensors";
+        constexpr const char* part2 = "model-00002-of-00002.safetensors";
+        const auto index = (tmp_dir / "model.safetensors.index.json").string();
+        if (!SafetensorsFile::write((tmp_dir / part1).string(), {}, shard1, &err) ||
+            !SafetensorsFile::write((tmp_dir / part2).string(), {}, shard2, &err) ||
+            !SafetensorsFile::write(st_p, {}, reference, &err)) throw std::runtime_error(err);
+        JsonObject weight_map;
+        for (const auto& [name, tensor] : shard1) weight_map[name] = part1;
+        for (const auto& [name, tensor] : shard2) weight_map[name] = part2;
+        const auto write_index = [&](const JsonObject& map) {
+            std::ofstream(index) << JsonValue(JsonObject{{"weight_map", map}}).dump();
+        };
+        auto wrong_map = weight_map;
+        wrong_map[o_proj] = part2;
+        write_index(wrong_map);
+        SafetensorsCheckpoint checkpoint;
+        if (checkpoint.load(index, &err)) throw std::runtime_error("Accepted tensor mapped to wrong shard");
+        write_index(weight_map);
+        model_io::LoadedModelRaw raw;
+        if (!model_io::parse_safetensors_model_raw(tmp_dir.string(), 128, raw, &err)) throw std::runtime_error(err);
+        if (raw.layers[0].o_proj.desc.dtype != DType::F8_E5M2 || raw.layers[0].gate_up.desc.dtype != DType::NVFP4_SCALED)
+            throw std::runtime_error("Sharded loader discarded FP8 or NVFP4 packed weights");
+
+        const auto ref_tensor = [&](const std::string& name) -> const HostTensor& {
+            return std::ranges::find_if(reference, [&](const auto& item) { return item.first == name; })->second;
+        };
+        const auto check_weights = [&](const HostTensor& packed, const HostTensor& expanded) {
+            const auto actual = model_io::to_f32_host(packed);
+            if (!std::ranges::equal(std::span(actual.data<float>(), actual.desc.numel()),
+                                    std::span(expanded.data<float>(), expanded.desc.numel())))
+                throw std::runtime_error("Safetensors codec or scale sidecar changed expanded weights");
+        };
+        check_weights(raw.layers[0].o_proj, ref_tensor(o_proj));
+        check_weights(raw.layers[0].gate_up, model_io::concat_rows_same_dtype({ref_tensor(gate), ref_tensor(up)}));
+        check_weights(raw.layers[0].down, ref_tensor("model.layers.0.mlp.down_proj.weight"));
+
+        const std::vector<int32_t> prompt{1, 3, 7, 5, 4};
+        std::vector<float> expected;
+        const auto check_logits = [&](const char* backend, const std::vector<float>& logits) {
+            const auto error = codec_rel_l2(logits, expected);
+            const auto top = [](const auto& row) { return std::max_element(row.begin(), row.end()) - row.begin(); };
+            // Packed and expanded projections can round activations differently in FP16 epilogues.
+            if (!(error < 5e-4) || top(logits) != top(expected))
+                throw std::runtime_error(std::string(backend) + " sharded Safetensors logits rel_l2=" + std::to_string(error));
+            std::cout << "  [PASS] " << backend << " sharded BF16/FP8/NVFP4 logits rel_l2=" << error << " top-1 match\n";
+        };
+        for (const bool packed : {false, true}) {
+            cuda_ctx.weight_arena().reset();
+            cuda_ctx.scratch_arena().reset();
+            FusionModel cuda_model(HybridModelConfig{});
+            if (!cuda_model.load_safetensors(cuda_ctx, packed ? tmp_dir.string() : st_p, &err, 128))
+                throw std::runtime_error(err);
+            const auto logits = cuda_model.forward_prefill_cuda(cuda_ctx, prompt, 0);
+            if (packed) {
+                check_logits("CUDA", logits);
+                if (cuda_model.generate_cuda(cuda_ctx, prompt, 2, true, false).size() != prompt.size() + 2)
+                    throw std::runtime_error("Sharded CUDA generation returned too few tokens");
+            } else expected = logits;
+        }
+        VkContext vk(0, 64, 64);
+        vk.set_kv_dtype(cuda_ctx.kv_dtype());
+        FusionModel vk_model(HybridModelConfig{});
+        if (!vk_model.load_safetensors_vulkan(vk, index, &err, 128)) throw std::runtime_error(err);
+        const auto logits = vk_model.forward_prefill_vulkan(vk, prompt, 0);
+        check_logits("Vulkan", logits);
+        if (vk_model.generate_vulkan(vk, prompt, 2).size() != prompt.size() + 2)
+            throw std::runtime_error("Sharded Vulkan generation returned too few tokens");
+        std::cout << "  [PASS] Sharded BF16/FP8/NVFP4 Safetensors matches expanded CUDA and Vulkan inference\n";
     }
 
     // 8c. Batched Prefill (M=5) vs Token-by-Token + Vulkan E2E parity across architectures

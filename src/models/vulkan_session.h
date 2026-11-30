@@ -10,6 +10,7 @@ class VulkanModelWeights;
 struct VulkanDenseKv {
     Tensor key, value, latent;
     bool owns = true;
+    DType dtype = DType::F32;
 };
 
 struct VulkanGdnState {

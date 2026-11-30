@@ -3,6 +3,8 @@
 #include "fusionrt/cuda_kernels.h"
 
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 #include <cmath>
 #include <type_traits>
@@ -51,13 +53,22 @@ __device__ __forceinline__ int kv_packed_row(int token, int head) {
     return head * kKvPageTokens + token % kKvPageTokens;
 }
 
+struct KvQ4 { uint8_t packed; };
+
+template<class T>
+inline constexpr bool kv_block_packed = std::is_same_v<std::remove_cv_t<T>, int8_t> ||
+    std::is_same_v<std::remove_cv_t<T>, uint8_t> || std::is_same_v<std::remove_cv_t<T>, KvQ4>;
+
+template<bool Value, class T>
+inline constexpr bool kv_q4_plane = std::is_same_v<std::remove_cv_t<T>, KvQ4> ||
+    (Value && std::is_same_v<std::remove_cv_t<T>, uint8_t>);
+
 template <bool Value, typename T>
 __device__ __forceinline__ T* kv_row(T* contiguous, CudaKvView cache, int token, int head, int heads, int dim) {
     if (!cache.pages) return contiguous + (static_cast<int64_t>(token) * heads + head) * dim;
     auto* page = cache.pages[token / kKvPageTokens];
-    if constexpr (sizeof(T) == 1) {
-        // uint8_t tags K8V4: K is signed bytes and V holds two nibbles per byte.
-        constexpr int packing = Value && std::is_same_v<std::remove_cv_t<T>, uint8_t> ? 2 : 1;
+    if constexpr (kv_block_packed<T>) {
+        constexpr int packing = kv_q4_plane<Value, T> ? 2 : 1;
         return reinterpret_cast<T*>(page + (Value ? cache.plane_bytes : 0)) +
                kv_packed_row(token, head) * (dim / packing);
     } else {
@@ -80,9 +91,11 @@ __device__ __forceinline__ int kv_q4_nibble(const uint8_t* row, int d) {
 template <bool Value, typename Cache>
 __device__ __forceinline__ float kv_value(const Cache* row, CudaKvView cache,
                                          int token, int head, int dim, int d) {
-    if constexpr (sizeof(Cache) == 1) {
-        constexpr bool q4 = Value && std::is_same_v<Cache, uint8_t>;
-        const int q = q4 ? kv_q4_nibble(reinterpret_cast<const uint8_t*>(row), d) : static_cast<int8_t>(row[d]);
+    if constexpr (kv_block_packed<Cache>) {
+        constexpr bool q4 = kv_q4_plane<Value, Cache>;
+        int q;
+        if constexpr (q4) q = kv_q4_nibble(reinterpret_cast<const uint8_t*>(row), d);
+        else q = static_cast<int8_t>(row[d]);
         return float(q) * __half2float(kv_scales<Value, q4>(cache, token, head, dim)[d / 32]);
     } else {
         return static_cast<float>(row[d]);

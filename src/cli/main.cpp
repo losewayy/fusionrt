@@ -40,10 +40,10 @@ namespace {
 void print_usage(std::string_view command = {}) {
     const auto show = [&](std::string_view name) { return command.empty() || command == name; };
     const auto sampling = "  [--temp N] [--top-k N] [--top-p N] [--min-p N] [--repeat-penalty N] [--seed N]\n";
-    const auto placement = "  CUDA: [--kv-dtype auto|f32|f16|q8_0|k8v4] [--profile FILE] [--threads N] [--cpu-affinity spread]\n"
+    const auto placement = "  CUDA: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE] [--threads N] [--cpu-affinity spread]\n"
                            "  CUDA: [--kv-vram-mb MiB] [--host-kv-mb MiB]\n"
                            "  [--moe-gpu-experts N] [--moe-route-profile FILE] [--moe-dynamic-cache]\n";
-    const auto vulkan = "  Vulkan: [--kv-dtype auto|f32|f16|q8_0] [--profile FILE]\n";
+    const auto vulkan = "  Vulkan: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE]\n";
     const auto elastic = "  [--elastic-vram|--no-elastic-vram] (enabled by default)\n";
     const auto speculative = "  [--spec-ngram K | --draft-model GGUF | --spec-mtp] [--draft-tokens N|auto] [--spec-p-min N]\n"
                              "  --draft-tokens auto (or 0) requires --spec-mtp.\n";
@@ -98,7 +98,8 @@ int cmd_info() {
                   << ", subgroup=" << d.subgroup_size
                   << ", shmem=" << d.shared_mem_bytes << " B"
                   << ", fp16=" << (d.has_fp16_int8 ? "yes" : "no")
-                  << ", coopmat=" << ((d.coop_mat.supported && d.coop_mat.fp16_in_fp32_acc) ? "16x16x16" : "no") << ")\n";
+                  << ", coopmat=" << ((d.coop_mat.supported && d.coop_mat.fp16_in_fp32_acc) ? "16x16x16" : "no")
+                  << ", coopmat_int8=" << (d.coop_mat.int8_in_int32_acc ? "16x16x32" : "no") << ")\n";
     }
 #else
     std::cout << "Vulkan Devices: disabled at build time\n";
@@ -124,7 +125,10 @@ std::optional<DType> parse_kv_type(const std::string& value) {
     if (value == "f32") return DType::F32;
     if (value == "q8_0") return DType::Q8_0;
     if (value == "k8v4") return DType::K8V4;
-    throw std::invalid_argument("Expected auto, f32, f16, q8_0 or k8v4 for --kv-dtype");
+    if (value == "k4v4") return DType::K4V4;
+    if (value == "bf16") return DType::BF16;
+    if (value == "fp8" || value == "f8_e4m3") return DType::F8_E4M3;
+    throw std::invalid_argument("Expected auto, f32, f16, bf16, fp8, q8_0, k8v4 or k4v4 for --kv-dtype");
 }
 
 struct SpeculativeArgs : cli::SpeculativeArgs {
@@ -664,9 +668,9 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             if (!header.load(path, &err, false)) throw std::runtime_error(err);
             for (const auto& t : header.tensors()) sizes.add(t.dtype, t.shape, t.nbytes);
         } else {
-            SafetensorsFile sf;
+            SafetensorsCheckpoint sf;
             if (!sf.load(path, &err)) throw std::runtime_error(err);
-            for (const auto& t : sf.tensors()) sizes.add(t.dtype, t.shape, t.end - t.begin);
+            for (const auto* t : sf.tensors()) sizes.add(t->dtype, t->shape, t->end - t->begin);
         }
         const auto& cfg = model.config();
         const auto mem = model.inspect_cuda(ctx);

@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 
 layout(local_size_x = 64) in;
 
@@ -93,6 +94,12 @@ void store_cache_word(uint word, uvec2 packed, uint mask) {
     }
 }
 
+float kv_source(uint i, bool value, uint v_base, float v_inv) {
+    return value ? qkv[v_base + i] * v_inv : head[i];
+}
+
+#include "../sequence/kv_append_extra.glsl"
+
 void main() {
     int h = int(gl_WorkGroupID.x);
     int m = int(gl_WorkGroupID.y);
@@ -158,6 +165,11 @@ void main() {
             k_cache[base + i] = floatBitsToUint(head[i]);
             v_cache[base + i] = floatBitsToUint(qkv[v_base + i]);
         }
+        return;
+    }
+
+    if (pc.kv_dtype != KV_F16 && pc.kv_dtype != Q8_0) {
+        kv_append_extra(entry, uint(pc.head_dim), v_base, 1.0);
         return;
     }
 

@@ -45,7 +45,10 @@
 
 ### 实验性 / 未完成边界（WIP）
 
-- **Vulkan 后端**：支持紧凑量化解码、CoopMat 预填、`F16`/`Q8_0` KV、分块 GDN、MoE、视觉编码与投机解码（`--backend vulkan`），并已将 GLSL 兜底解码统一为 `WeightSample` 整数合同。目前尚未接入 Vulkan INT8 协同矩阵预填路径，大模型的整体吞吐仍低于 CUDA。
+- **新增权重格式**：GGUF 的 `IQ1_S`、`IQ1_M`、`Q8_K`、`F8_E4M3` 和 `NVFP4` 接入共享权重解码。CUDA 使用通用 GEMV/MMQ 执行压缩的 LLM NVFP4 权重。
+- **Hugging Face 权重**：`--model` 可传 Safetensors 单文件、含 `config.json` 和 `tokenizer.json` 的目录，或目录内的 `model.safetensors.index.json`。已支持的模型架构可加载 FP16、BF16、FP8（E4M3/E5M2）和 ModelOpt 或 compressed-tensors 的 NVFP4 权重。附带非平凡缩放系数的 FP8 权重会在加载时展开。
+- **KV 缓存类型**：CUDA 和 Vulkan 的 GQA 除 `f32|f16|q8_0|k8v4` 外，也接受 `--kv-dtype bf16|fp8|k4v4`。`fp8` 使用 E4M3。分块量化类型要求头维能被 32 整除。主机内存换出和前缀槽仍需要 CUDA。
+- **Vulkan 后端**：支持协同矩阵预填、分块 GDN、MoE、视觉编码和投机解码（`--backend vulkan`）。Q8 权重的 INT8 协同矩阵预填要求设备支持有符号 INT8 的 16×16×32 形状，不支持时可走 FP16 或标量路径。
 - **Clover 块扩散**：CUDA `run --block-diffusion` 已实现 `Clover-35B-A3B-Preview` 原生低置信度块扩散解码（`BD-GDN` 预览与非终止块因果重放）。目前仅限 eager CUDA 纯文本命令行使用，尚未接入 `serve`、Vulkan 与 CUDA Graph。
 - **合成覆盖或部分支持**：DeepSeek MLA 吸收式注意力、以及 `Qwen3.5 MoE` / `Gemma 4 MoE` 加载器目前主要为合成测试覆盖；除 Gemma 4 外的其它多模态投影器尚缺真实权重完整验证。暂不支持原生 Qwen-VL 文本 M-RoPE 与 Qwen3-VL DeepStack。
 - **已知限制**：仅面向单卡环境，不支持多卡张量或流水线并行。模型加载会检查当前设备的可用显存与预留余量，超出容量时会拒绝加载。`MTP` 验证与 `PTQ1_0` 预填路径目前仍有优化空间。

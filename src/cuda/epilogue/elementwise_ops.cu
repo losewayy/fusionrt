@@ -381,9 +381,12 @@ __global__ void k_qk_norm_rope_kv_append(
         } else if constexpr (std::is_same_v<Cache, uint8_t>) {
             kv_quantize(h_buf[i], reinterpret_cast<int8_t*>(keys), kv_scales<false>(cache, pos, kh, head_dim), i);
             kv_quantize_q4(value, values, kv_scales<true, true>(cache, pos, kh, head_dim), i);
+        } else if constexpr (std::is_same_v<Cache, KvQ4>) {
+            kv_quantize_q4(h_buf[i], reinterpret_cast<uint8_t*>(keys), kv_scales<false, true>(cache, pos, kh, head_dim), i);
+            kv_quantize_q4(value, reinterpret_cast<uint8_t*>(values), kv_scales<true, true>(cache, pos, kh, head_dim), i);
         } else {
-            keys[i] = h_buf[i];
-            values[i] = value;
+            keys[i] = static_cast<Cache>(h_buf[i]);
+            values[i] = static_cast<Cache>(value);
         }
     }
 }
@@ -620,6 +623,9 @@ void launch_qk_norm_rope_kv_append(
     if (kv_dtype == DType::K8V4) launch.template operator()<uint8_t>();
     else if (kv_dtype == DType::Q8_0) launch.template operator()<int8_t>();
     else if (kv_dtype == DType::F16) launch.template operator()<half>();
+    else if (kv_dtype == DType::K4V4) launch.template operator()<KvQ4>();
+    else if (kv_dtype == DType::BF16) launch.template operator()<__nv_bfloat16>();
+    else if (kv_dtype == DType::F8_E4M3) launch.template operator()<__nv_fp8_e4m3>();
     else launch.template operator()<float>();
 }
 

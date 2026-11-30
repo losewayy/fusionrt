@@ -15,8 +15,11 @@ DType str_to_st_dtype(const std::string& s) {
     if (s == "F32") return DType::F32;
     if (s == "F16") return DType::F16;
     if (s == "BF16") return DType::BF16;
+    if (s == "F8_E4M3") return DType::F8_E4M3;
+    if (s == "F8_E5M2") return DType::F8_E5M2;
     if (s == "I32") return DType::I32;
     if (s == "U8") return DType::U8;
+    if (s == "I8") return DType::I8;
     throw std::runtime_error("Unsupported Safetensors dtype: " + s);
 }
 
@@ -25,8 +28,11 @@ std::string st_dtype_to_str(DType dt) {
         case DType::F32: return "F32";
         case DType::F16: return "F16";
         case DType::BF16: return "BF16";
+        case DType::F8_E4M3: return "F8_E4M3";
+        case DType::F8_E5M2: return "F8_E5M2";
         case DType::I32: return "I32";
         case DType::U8: return "U8";
+        case DType::I8: return "I8";
         default: throw std::runtime_error("Unsupported DType for Safetensors export");
     }
 }
@@ -88,8 +94,9 @@ bool SafetensorsFile::load(const std::string& path, std::string* err) {
             e.name = key;
             e.dtype = str_to_st_dtype(obj.at("dtype").as_string());
             const auto& dims = obj.at("shape").as_array();
-            if (dims.empty() || dims.size() > Tensor{}.shape.size())
+            if (dims.size() > Tensor{}.shape.size())
                 throw std::runtime_error("Invalid safetensors rank for " + key);
+            if (dims.empty()) e.shape.push_back(1); // Scalar sidecars use the runtime's one-element view.
             uint64_t elements = 1;
             bool empty = false;
             for (const auto& dim : dims) {
@@ -207,6 +214,73 @@ bool SafetensorsFile::write(const std::string& path,
         if (err) *err = e.what();
         return false;
     }
+}
+
+bool SafetensorsCheckpoint::load(const std::string& path, std::string* err) try {
+    SafetensorsCheckpoint checkpoint;
+    std::filesystem::path p(std::u8string(path.begin(), path.end()));
+    if (std::filesystem::is_directory(p)) {
+        const auto index = p / "model.safetensors.index.json";
+        p = std::filesystem::exists(index) ? index : p / "model.safetensors";
+    }
+    const auto utf8 = [](const std::filesystem::path& file) {
+        const auto s = file.u8string();
+        return std::string(s.begin(), s.end());
+    };
+    const auto load_shard = [&](const std::filesystem::path& file) {
+        auto& shard = checkpoint.shards_.emplace_back();
+        std::string error;
+        if (!shard.load(utf8(file), &error)) throw std::runtime_error(error);
+        return checkpoint.shards_.size() - 1;
+    };
+    if (p.extension() == ".json") {
+        std::ifstream in(p, std::ios::binary);
+        if (!in) throw std::runtime_error("Cannot open Safetensors checkpoint index");
+        const std::string contents((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const auto index = JsonValue::parse(contents);
+        const auto& weights = index.as_object().at("weight_map").as_object();
+        if (weights.empty()) throw std::runtime_error("Empty Safetensors weight_map");
+        std::map<std::string, size_t> files;
+        for (const auto& [name, value] : weights) {
+            if (!value.is_string()) throw std::runtime_error("Invalid Safetensors shard name");
+            const auto filename = value.as_string();
+            const std::filesystem::path shard(std::u8string(filename.begin(), filename.end()));
+            if (shard != shard.filename() || shard.extension() != ".safetensors" || filename.find(':') != std::string::npos ||
+                filename.find('\\') != std::string::npos)
+                throw std::runtime_error("Expected a Safetensors shard filename in the checkpoint directory");
+            if (!files.contains(filename)) files[filename] = load_shard(p.parent_path() / shard);
+            const auto at = files.at(filename);
+            if (!checkpoint.shards_[at].find_tensor(name))
+                throw std::runtime_error("Safetensors shard does not contain indexed tensor: " + name);
+            checkpoint.locations_.emplace(name, at);
+        }
+    } else {
+        load_shard(p);
+        for (const auto& tensor : checkpoint.shards_.front().tensors()) checkpoint.locations_.emplace(tensor.name, 0);
+    }
+    *this = std::move(checkpoint);
+    return true;
+} catch (const std::exception& e) {
+    if (err) *err = e.what();
+    return false;
+}
+
+std::vector<const SafetensorsEntry*> SafetensorsCheckpoint::tensors() const {
+    std::vector<const SafetensorsEntry*> result;
+    result.reserve(size());
+    for (const auto& [name, shard] : locations_) result.push_back(shards_[shard].find_tensor(name));
+    return result;
+}
+
+const SafetensorsEntry* SafetensorsCheckpoint::find_tensor(const std::string& name) const {
+    const auto it = locations_.find(name);
+    return it == locations_.end() ? nullptr : shards_[it->second].find_tensor(name);
+}
+
+HostTensor SafetensorsCheckpoint::read_tensor(const std::string& name) const {
+    const auto it = locations_.find(name);
+    if (it == locations_.end()) throw std::runtime_error("Safetensors tensor not found: " + name);
+    return shards_[it->second].read_tensor(name);
 }
 
 }  // namespace fusionrt

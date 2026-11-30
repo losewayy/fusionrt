@@ -141,6 +141,18 @@ void append_linear_dispatch(std::vector<VkBatchDispatch>& ops,
         const bool coop = ctx && ctx->supports_coopmat() && ctx->info().has_16bit_storage &&
                           ctx->subgroup_size() == 32 &&
                           M >= std::max(16, ctx->device_profile().mmq_crossover_m);
+        constexpr uint32_t int8_tile = 32;
+        // The INT8 path pays a scale epilogue each K32. It wins for a single token tile,
+        // while longer prompts benefit from the pipelined FP16 CoopMat path.
+        if (coop && m <= int8_tile && ctx->info().has_subgroup_arithmetic && ctx->info().coop_mat.int8_in_int32_acc &&
+            x.vk_offset % 16 == 0 && K % 32 == 0 &&
+            (w.dtype == DType::Q8_0 || w.dtype == DType::Q8_K)) {
+            ops.push_back({"matmul/gemm_coopmat_int8.spv", (n + int8_tile - 1) / int8_tile, 1, 1,
+                           {x, w, y}, store_push(push_storage, push), sizeof(push)});
+            ops.back().specialization = static_cast<uint32_t>(w.dtype);
+            ops.back().compute_class = "int8";
+            return;
+        }
         // Two token tiles share the same unpacked K-block weights. The wide
         // variant reserves 20 KiB of tiles plus the common 4 KiB codec grid.
         const bool wide = coop && m % 64 == 0 && ctx->info().shared_mem_bytes >= 24 * 1024 &&

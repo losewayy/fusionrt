@@ -671,7 +671,7 @@ static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int over
         const size_t pages = requested_kv_bytes ? requested_kv_bytes / page : 1 + (active_tokens - 1) / kKvPageTokens;
         return pages * page;
     };
-    if (kv_key_dtype(dtype) == DType::Q8_0 && !q8_compatible)
+    if (kv_is_block_quantized(dtype) && !q8_compatible)
         throw std::invalid_argument(std::string(dtype_name(dtype)) + " KV requires head dimensions divisible by 32");
     size_t kv_bytes = bytes_for(kv_page_bytes);
     session_bytes *= static_cast<size_t>(slots);

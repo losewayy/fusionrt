@@ -1,4 +1,5 @@
 #include "test_support.h"
+#include "extended_codec_fixture.h"
 #include "../src/models/cuda_dispatch.h"
 #include "fusionrt/repack.h"
 
@@ -26,6 +27,13 @@ constexpr CodecFixture codec_fixtures[] = {
     {DType::PQ2_0,  128,  34,   0, 0xab129627b52e2325ull},
     {DType::PTQ1_0, 128,  28,  26, 0x6b64a37572418325ull},
     {DType::IQ2_S,  256,  82,   0, 0x4ac955ba6cd5eb25ull},
+    {DType::IQ1_S, 256, 50, 0, 0xd5dc469b42bcc525ull},
+    {DType::IQ1_M, 256, 56, 0, 0x716e3775d1b07a5ull},
+    {DType::Q8_K, 256, 292, 0, 0xfeae4179561d16a5ull},
+    {DType::NVFP4, 64, 36, 0, 0xa1948f7340707325ull},
+    {DType::NVFP4_SCALED, 64, 40, 0, 0xf8acedd2fcbe7325ull},
+    {DType::F8_E4M3, 1, 1, 0, 0x1ffc6db36a2f6465ull},
+    {DType::F8_E5M2, 1, 1, 0, 0x743a6f0c34df6465ull},
 };
 
 HostTensor packed_fixture(const CodecFixture& f, const std::vector<int64_t>& shape, bool reference_bits = false) {
@@ -48,6 +56,7 @@ HostTensor packed_fixture(const CodecFixture& f, const std::vector<int64_t>& sha
         if (f.type == DType::MXFP4) b[0] = (reference_bits ? reference_exponents : op_exponents)[j % 4];
         else {
             const uint16_t h = (reference_bits ? reference_scales : op_scales)[j % 4];
+            if (set_extended_codec_scales(f.type, b, h, seed)) continue;
             b[f.scale_offset] = static_cast<uint8_t>(h);
             b[f.scale_offset + 1] = static_cast<uint8_t>(h >> 8);
         }
@@ -201,7 +210,7 @@ void test_universal_weight_codecs() {
         }
         if (hash != f.hash) throw std::runtime_error(std::string(dtype_name(f.type)) + " ggml reference fingerprint");
         visit_weight_codec(f.type, [&]<class Codec> {
-            for (int block = 0; block < 16; ++block) {
+            if constexpr (!Codec::kFloatOnly) for (int block = 0; block < 16; ++block) {
                 const auto* packed = bits.storage.data() + block * Codec::kBlockBytes;
                 for (int i = 0; i < Codec::kBlockSize; i += 4) {
                     const unsigned word = Codec::decode_word(packed, i / 4);
@@ -214,7 +223,8 @@ void test_universal_weight_codecs() {
                 }
             }
         });
-        weights.emplace_back(dtype_name(f.type), bits);
+        if (f.type != DType::F8_E5M2 && f.type != DType::NVFP4_SCALED)
+            weights.emplace_back(dtype_name(f.type), bits);
 
         const int H = f.elements * 2, I = f.elements;
         const auto gate = packed_fixture(f, {2, I, H}), up = packed_fixture(f, {2, I, H});
@@ -378,7 +388,7 @@ void test_cuda_weight_codecs(CudaContext& ctx) {
         arena.reset(mark);
     }
     ctx.set_mmq_crossover_m(crossover);
-    std::cout << "  [PASS] 13 packed CUDA codecs, 5 fallback formats max_rel_l2 GEMV=" << max_gemv
+    std::cout << "  [PASS] packed CUDA codecs max_rel_l2 GEMV=" << max_gemv
               << " tiled cuBLAS=" << max_gemm << " indexed/hybrid MoE=" << max_moe << '\n';
 }
 
@@ -473,6 +483,7 @@ void test_cuda_codec_int8(CudaContext& ctx) {
     ctx.set_mmq_crossover_m(16);
     double max_gemv = 0.0, max_mmq = 0.0, max_integer = 0.0;
     for (const auto& f : codec_fixtures) {
+        if (dtype_is_fp8(f.type)) continue;
         const bool has_gemv = has_weight_codec_int8(f.type);
         constexpr int N = 71, max_rows = 256;
         const int K = 3 * f.elements;
@@ -558,7 +569,8 @@ void test_cuda_codec_model(CudaContext& ctx) {
     } file;
     const std::vector<int32_t> ids{1, 9, 2};
     for (const auto& f : codec_fixtures) {
-        const int H = f.elements * 2;
+        if (f.type == DType::F8_E5M2 || f.type == DType::NVFP4_SCALED) continue;
+        const int H = std::max(64, f.elements * 2);
         constexpr int V = 37;
         const bool folded = f.type == DType::PTQ1_0;
         constexpr int block = 128;
@@ -615,7 +627,10 @@ void test_cuda_codec_model(CudaContext& ctx) {
             if (!GgufFile::write_v3(file.path, model_meta, weights, &error)) throw std::runtime_error(error);
             FusionModel model(HybridModelConfig{});
             if (!model.load_gguf(ctx, file.path, &error, 96)) throw std::runtime_error(error);
-            return model.forward_prefill_cuda(ctx, ids, 0);
+            const auto logits = model.forward_prefill_cuda(ctx, ids, 0);
+            if (model.generate_cuda(ctx, ids, 2, true, false).size() != ids.size() + 2)
+                throw std::runtime_error(std::string(dtype_name(f.type)) + " generation returned too few tokens");
+            return logits;
         }();
 
         for (auto& [name, weight] : weights) {
@@ -635,7 +650,7 @@ void test_cuda_codec_model(CudaContext& ctx) {
             throw std::runtime_error(std::string(dtype_name(f.type)) + " loaded CUDA model logits relative L2=" +
                                      std::to_string(codec_rel_l2(actual_logits, expected)));
     }
-    std::cout << "  [PASS] 13 loaded CUDA models, embeddings/LM head and Prism explicit rotation\n";
+    std::cout << "  [PASS] GGUF codec models, embeddings/LM head and Prism explicit rotation\n";
 }
 
 void test_cuda_hadamard(CudaContext& ctx) {
