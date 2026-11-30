@@ -162,6 +162,17 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
                          CudaLinearObservation* observed, bool allow_codebook_mmq = true) {
     auto& arena = ctx.scratch_arena();
     const auto mark = arena.mark();
+    if (use_fused && !verify && M == 1 && w.dtype == DType::PTQ1_0 && w.hadamard_block &&
+        ctx.info().sm_major >= 12 && K % 128 == 0) {
+        auto* packed = arena.alloc(cuda_ops::ptq_decode_activation_bytes(K));
+        cuda_ops::hadamard_pack_ptq_decode(x, norm, w.hadamard_signs, packed, K, w.hadamard_block, eps,
+                                           w.hadamard_head_dim, w.hadamard_key_heads, ctx.stream());
+        cuda_ops::ptq_gemv_soa(packed, w.ptr(), y, N, K, ctx.stream());
+        if (observed) observed->fused_rotation = true;
+        CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
+        arena.reset(mark);
+        return;
+    }
     if (use_fused && w.dtype == DType::PTQ1_0 && w.hadamard_block && M >= 2 && M <= 8) {
         constexpr auto layout = Q8Layout::TokenPlanar;
         const Q8ActivationSpec spec{layout, Q8ScaleEncoding::F16RoundedF32, Q8Rounding::NearestEven, 32};
@@ -187,9 +198,13 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
         w.hadamard_block >= 64 && w.hadamard_block <= 1024) {
         auto* packed = static_cast<cuda_ops::BlockQ8MmqD4*>(arena.alloc(
             static_cast<size_t>(M) * (K / 128) * sizeof(cuda_ops::BlockQ8MmqD4)));
+        const bool bulk_copy = ctx.info().sm_major >= 9 && M % 128 == 0;
         cuda_ops::hadamard_pack_mmq_q8(x, norm, w.hadamard_signs, packed, M, K, w.hadamard_block, eps,
-                                      w.hadamard_head_dim, w.hadamard_key_heads, ctx.stream());
-        cuda_ops::codec_mmq_q8_1(packed, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), ctx.cost_hardware(), Q8Layout::MmqD4);
+                                      w.hadamard_head_dim, w.hadamard_key_heads, ctx.stream(), bulk_copy);
+        if (bulk_copy)
+            cuda_ops::ptq_mmq_d4_k_major(packed, w.ptr(), y, M, N, K, ctx.stream(), ctx.cost_hardware(), &arena);
+        else
+            cuda_ops::codec_mmq_q8_1(packed, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), ctx.cost_hardware(), Q8Layout::MmqD4);
         CudaLinearObservation::record(observed, CudaLinearExecution::Int8Tensor);
         arena.reset(mark);
         return;

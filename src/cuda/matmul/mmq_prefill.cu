@@ -167,6 +167,8 @@ __device__ __forceinline__ int4 mma_s8_k16(unsigned a0, unsigned a1, unsigned b0
     return c;
 }
 
+#include "ptq_mmq.cuh"
+
 template <bool Gelu, bool Upper>
 __device__ __forceinline__ void store_mmq_gated_row(const float4 (&acc)[8], BlockQ8_1* out, int lane) {
     float2 values[4];
@@ -991,6 +993,32 @@ void mmq_gated_q8_1(const void* x_q8, const void* w, DType weight_dtype, void* o
         try_launch_gated_mmq<W, 32>(x, weights, out, M, inter_dim, K, geglu, stream);
     };
     visit_tuned_mmq(weight_dtype, launch);
+}
+
+void ptq_mmq_d4_k_major(const BlockQ8MmqD4* x, const void* w, float* y, int M, int N, int K,
+                        cudaStream_t stream, const CostHardware& hw, CudaArena* scratch) {
+    using Tile = PtqMmqTile<128, 64>;
+    constexpr int values = Tile::m * Tile::n;
+    if (M <= 0 || M % Tile::m || N <= 0 || K <= 0 || K % 128)
+        throw std::invalid_argument("Invalid K-major PTQ MMQ shape");
+    const auto grid = matrix_grid(M, N, Tile::m, Tile::n);
+    const int64_t tiles = int64_t{grid.x} * grid.y;
+    const auto* qw = static_cast<const Tile::Weight*>(w);
+    const int workers = hw.sm_count, stages = K / 128;
+    if (scratch && workers > 1 && tiles * stages >= workers &&
+        tiles < 0.9 * cost_detail::ceil_div(tiles, workers) * workers) {
+        const auto aligned = fusionrt::detail::checked_align_up(scratch->used(), size_t{256});
+        const auto bytes = static_cast<size_t>(workers) * values * sizeof(float);
+        if (aligned <= scratch->capacity() && bytes <= scratch->capacity() - aligned) {
+            auto rewind = scratch->scoped_rewind();
+            auto* partial = static_cast<float*>(scratch->alloc(bytes));
+            const MmqStreamKPlan plan{static_cast<int>(grid.x), static_cast<int>(grid.y), stages, workers};
+            k_mmq_stream_k<Tile><<<workers, Tile::threads, 0, stream>>>(x, qw, y, partial, M, N, K, plan);
+            k_mmq_stream_k_fixup<Tile><<<workers - 1, 256, 0, stream>>>(y, partial, M, N, plan);
+            return;
+        }
+    }
+    k_ptq_mmq<Tile><<<grid, Tile::threads, 0, stream>>>(x, qw, y, M, N, K);
 }
 
 void codec_mmq_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,

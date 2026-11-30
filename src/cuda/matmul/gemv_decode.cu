@@ -593,20 +593,23 @@ __global__ void k_gemv_batched_q8_1(const uint4* __restrict__ x, const W* __rest
     const int lane = threadIdx.x % 32;
     float acc[OutputRows][Rows] = {};
     for (int b = lane; b < groups; b += 32) {
+        decltype(load_dot_weight(*w, 0)) basis[OutputRows];
         #pragma unroll
         for (int r = 0; r < OutputRows; ++r) if (n + r < N) {
             const auto& weight = w[static_cast<int64_t>(n + r) * kblocks + b / groups_per_block];
-            const auto basis = load_dot_weight(weight, b % groups_per_block);
+            basis[r] = load_dot_weight(weight, b % groups_per_block);
+        }
+        #pragma unroll
+        for (int m = 0; m < Rows; ++m) if (m < M) {
+            const int i = 3 * (m * groups + b);
+            const uint4 lo = Cache ? cache[i] : __ldg(x + i);
+            const uint4 hi = Cache ? cache[i + 1] : __ldg(x + i + 1);
+            const uint4 v = Cache ? cache[i + 2] : __ldg(x + i + 2);
+            const float4 stats = make_float4(__uint_as_float(v.x), __uint_as_float(v.y),
+                                              __uint_as_float(v.z), __uint_as_float(v.w));
             #pragma unroll
-            for (int m = 0; m < Rows; ++m) if (m < M) {
-                const int i = 3 * (m * groups + b);
-                const uint4 lo = Cache ? cache[i] : __ldg(x + i);
-                const uint4 hi = Cache ? cache[i + 1] : __ldg(x + i + 1);
-                const uint4 v = Cache ? cache[i + 2] : __ldg(x + i + 2);
-                const float4 stats = make_float4(__uint_as_float(v.x), __uint_as_float(v.y),
-                                                  __uint_as_float(v.z), __uint_as_float(v.w));
-                acc[r][m] += dot_prepared<W>(basis, lo, hi, stats);
-            }
+            for (int r = 0; r < OutputRows; ++r) if (n + r < N)
+                acc[r][m] += dot_prepared<W>(basis[r], lo, hi, stats);
         }
     }
     #pragma unroll
@@ -813,7 +816,216 @@ void launch_repacked_k(const float* x, const void* w, float* y, int M, int N, in
     }
 }
 
+template<class Codec, int Rows, bool Aligned, bool Native = false>
+__global__ void k_codebook_gemv(const float* __restrict__ x, const uint8_t* __restrict__ w,
+                                float* __restrict__ y, int M, int N, int K) {
+    constexpr int warps = 4;
+    constexpr int groups = Codec::kBlockSize / 32;
+    const int col = blockIdx.x * warps + threadIdx.x / 32;
+    if (col >= N) return;
+    const int lane = threadIdx.x % 32, word = lane % 8;
+    const int blocks = K / Codec::kBlockSize;
+    const auto* row = w + int64_t{col} * blocks * Codec::kBlockBytes;
+    float acc[Rows]{};
+    // A lane unpacks a full four-byte codebook entry once for all activation rows.
+    for (int group = lane / 8; group < blocks * groups; group += 4) {
+        const auto* block = row + group / groups * Codec::kBlockBytes;
+        const int sub = group % groups;
+        unsigned q;
+        IntegerWeightGroup params;
+        if constexpr (Native) {
+            q = Codec::decode_word(block, sub * 8 + word);
+            params = Codec::group_params(block, sub * 32 + word * 4);
+        } else {
+            q = Codec::mmq_codebook_word(block, sub, word);
+            params = {Codec::codebook_scale(block, sub, Codec::kMmqScaleSize == 16 ? word / 4 : 0)};
+        }
+        const auto dequant = [&](unsigned packed) {
+            const int value = codec_detail::signed_byte(packed);
+            if constexpr (Native) return params.scale * value + params.offset;
+            else return params.scale * value;
+        };
+        const float a = dequant(q), b = dequant(q >> 8), c = dequant(q >> 16), d = dequant(q >> 24);
+        #pragma unroll
+        for (int i = 0; i < Rows; ++i) {
+            if (i >= M) break;
+            const auto v = load_f32x4<Aligned>(x + int64_t{i} * K + group * 32 + word * 4);
+            acc[i] = fmaf(a, v.x, acc[i]);
+            acc[i] = fmaf(b, v.y, acc[i]);
+            acc[i] = fmaf(c, v.z, acc[i]);
+            acc[i] = fmaf(d, v.w, acc[i]);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < Rows; ++i) {
+        if (i >= M) break;
+        const float sum = warp_reduce_sum(acc[i]);
+        if (lane == 0) y[int64_t{i} * N + col] = sum;
+    }
+}
+
+// PTQ bytes store five digits in base three. Multiplication advances the
+// remainder and places the next digit in the high byte of each 16-bit lane.
+struct PtqDigits {
+    unsigned lo, hi;
+
+    __device__ __forceinline__ unsigned next() {
+        const unsigned l = lo * 3, h = hi * 3;
+        lo = l & 0x00ff00ffu;
+        hi = h & 0x00ff00ffu;
+        return __byte_perm(l, h, 0x7531);
+    }
+};
+
+__device__ __forceinline__ PtqDigits ptq_digits(unsigned packed, unsigned factor = 1) {
+    return {__byte_perm(packed, 0, 0x4140) * factor & 0x00ff00ffu,
+            __byte_perm(packed, 0, 0x4342) * factor & 0x00ff00ffu};
+}
+
+__device__ __forceinline__ int dot_ptq_digits(unsigned w, int x, int acc) {
+    asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(acc) : "r"(w), "r"(x));
+    return acc;
+}
+
+template<int Warps, int Rows, bool Prepacked = false>
+__global__ void k_ptq_gemv_cached(const void* __restrict__ x, const uint8_t* __restrict__ w,
+                                  float* __restrict__ y, int N, int blocks) {
+    using Codec = WeightCodec<DType::PTQ1_0>;
+    extern __shared__ int q8[];
+    constexpr int record = 13;
+    if constexpr (!Prepacked) {
+        for (int i = threadIdx.x; i < blocks * 4 * record; i += blockDim.x) {
+            const auto& src = static_cast<const BlockQ8_1*>(x)[i / record];
+            const int j = i % record;
+            if (j < 8) q8[i] = src.qs[j];
+            else if (j < 12) {
+                const int word = j - 8;
+                // One correction per lane and K32, reused for every weight row.
+                q8[i] = -__dp4a(0x01010101, src.qs[word], __dp4a(0x01010101, src.qs[word + 4], 0));
+            } else q8[i] = __float_as_int(Codec::activation_scale(src.d));
+        }
+        __syncthreads();
+    }
+    const int lane = threadIdx.x % 32, word = lane % 4;
+    const int row = (blockIdx.x * Warps + threadIdx.x / 32) * Rows;
+    if (row >= N) return;
+    const int64_t row_bytes = int64_t{blocks} * Codec::kBlockBytes;
+    const auto* start = w + row * row_bytes;
+    float accum[Rows]{};
+    for (int k = lane / 4; k < blocks; k += 8) {
+        codec_detail::Ptq1WarpBlock packed[Rows];
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r)
+            packed[r] = Codec::load_int8_block(start + r * row_bytes + k * Codec::kBlockBytes, word);
+        float inner[Rows]{};
+        PtqDigits primary[Rows];
+        PtqDigits secondary[Rows];
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            primary[r] = ptq_digits(packed[r].primary);
+            secondary[r] = ptq_digits(packed[r].secondary, word < 2 ? 1 : 3);
+        }
+        #pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            int4 a;
+            if constexpr (Prepacked) {
+                a = __ldg(static_cast<const int4*>(x) + (k * 4 + sub) * 4 + word);
+            } else {
+                const auto* p = q8 + (k * 4 + sub) * record;
+                a = make_int4(p[word], p[word + 4], p[8 + word], p[12]);
+            }
+            const float scale = __int_as_float(a.w);
+            #pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                unsigned u, v;
+                if (sub < 2) {
+                    u = primary[r].next();
+                    v = primary[r].next();
+                } else if (sub == 2) {
+                    u = primary[r].next();
+                    v = secondary[r].next();
+                    secondary[r].next();
+                } else {
+                    u = secondary[r].next();
+                    if (word < 2) {
+                        secondary[r].next();
+                        v = secondary[r].next();
+                    } else {
+                        auto tail = ptq_digits(packed[r].tail, word == 2 ? 1 : 9);
+                        const unsigned first = tail.next(), second = tail.next();
+                        v = (first & 0xffffu) | (second << 16);
+                    }
+                }
+                const int dot = dot_ptq_digits(v, a.y, dot_ptq_digits(u, a.x, a.z));
+                inner[r] = fmaf(scale, dot, inner[r]);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) accum[r] = fmaf(packed[r].scale(), inner[r], accum[r]);
+    }
+    #pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        const float sum = warp_reduce_sum(accum[r]);
+        if (lane == 0) y[row + r] = sum;
+    }
+}
+
 }  // namespace
+
+template<class Codec, bool Native = false>
+void launch_packed_gemv_f32(const float* x, const void* w, float* y, int M, int N, int K, cudaStream_t stream) {
+    constexpr int warps = 4;
+    const int grid = 1 + (N - 1) / warps;
+    auto launch = [&]<int Rows> {
+        const auto* packed = static_cast<const uint8_t*>(w);
+        if (reinterpret_cast<uintptr_t>(x) % alignof(float4) == 0)
+            k_codebook_gemv<Codec, Rows, true, Native><<<grid, warps * 32, 0, stream>>>(x, packed, y, M, N, K);
+        else
+            k_codebook_gemv<Codec, Rows, false, Native><<<grid, warps * 32, 0, stream>>>(x, packed, y, M, N, K);
+    };
+    if (M == 1) launch.template operator()<1>();
+    else if (M == 2) launch.template operator()<2>();
+    else if (M <= 4) launch.template operator()<4>();
+    else launch.template operator()<8>();
+}
+
+bool try_codebook_gemv(const float* x, const uint8_t* w, DType type, float* y,
+                        int M, int N, int K, cudaStream_t stream) {
+    // Q3_K already unpacks one byte into several dot terms in the single-row path.
+    if (M > 8 || (M == 1 && type == DType::Q3_K)) return false;
+    return visit_weight_codec(type, [&]<class Codec> {
+        if constexpr (Codec::kHasInt8Sub32) return false;
+        else {
+            launch_packed_gemv_f32<Codec>(x, w, y, M, N, K, stream);
+            return true;
+        }
+    });
+}
+
+bool try_ptq_gemv_cached(const BlockQ8_1* x, const uint8_t* w, float* y, int N, int K, cudaStream_t stream) {
+    const int blocks = K / 128;
+    if (N < 1024 || blocks < 8 || blocks > 128) return false;
+    constexpr int warps = 8;
+    const int shared = blocks * 4 * 13 * sizeof(int);
+    if (N % 2 == 0)
+        k_ptq_gemv_cached<warps, 2><<<1 + (N - 1) / (2 * warps), warps * 32, shared, stream>>>(x, w, y, N, blocks);
+    else
+        k_ptq_gemv_cached<warps, 1><<<1 + (N - 1) / warps, warps * 32, shared, stream>>>(x, w, y, N, blocks);
+    return true;
+}
+
+void ptq_gemv_soa(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream) {
+    if (N <= 0 || K <= 0 || K % 128)
+        throw std::invalid_argument("Invalid PTQ GEMV shape");
+    constexpr int warps = 4;
+    const auto* weight = static_cast<const uint8_t*>(w);
+    if (N % 2 == 0)
+        k_ptq_gemv_cached<warps, 2, true><<<1 + (N - 1) / (2 * warps), warps * 32, 0, stream>>>(
+            x, weight, y, N, K / 128);
+    else
+        k_ptq_gemv_cached<warps, 1, true><<<1 + (N - 1) / warps, warps * 32, 0, stream>>>(
+            x, weight, y, N, K / 128);
+}
 
 void linear_f32(const float* x, const float* w, float* y,
                 int M, int N, int K, cudaStream_t stream) {
@@ -986,6 +1198,8 @@ void fused_gemv_q4_0(const float* x, const void* w_q4, float* y,
 }
 void fused_gemv_q4_1(const float* x, const void* w_q4_1, float* y,
                      int M, int N, int K, cudaStream_t stream) {
+    if (M >= 2 && M <= 8 && N > 0 && K > 0 && K % 32 == 0)
+        return launch_packed_gemv_f32<IntegerWeightBasis<DType::Q4_1>, true>(x, w_q4_1, y, M, N, K, stream);
     linear_decode<BlockQ4_1, false, 4>(x, nullptr, w_q4_1, y, M, N, K, 0.0f, stream);
 }
 void fused_gemv_q4_k(const float* x, const void* w_q4_k, float* y,
@@ -1040,6 +1254,8 @@ void linear_repacked_k_f32(const float* x, const void* w, DType dtype, float* y,
 
 void linear_q2_k_f32(const float* x, const void* w, float* y,
                      int M, int N, int K, cudaStream_t stream, bool allow_wmma) {
+    if (M > 0 && M <= 8 && N > 0 && K > 0 && K % 256 == 0)
+        return launch_packed_gemv_f32<IntegerWeightBasis<DType::Q2_K>, true>(x, w, y, M, N, K, stream);
     launch_repacked_k<10>(x, w, y, M, N, K, stream, allow_wmma);
 }
 

@@ -895,10 +895,14 @@ void moe_scatter_add(const float* projected, const int32_t* routes, const float*
     k_moe_batch_rows<true><<<blocks, 256, 0, stream>>>(projected, routes, weights, out, elements, width, top_k);
 }
 
+bool try_codebook_gemv(const float* x, const uint8_t* w, DType type, float* y,
+                        int M, int N, int K, cudaStream_t stream);
+
 void codec_gemv_f32(const float* x, const void* weight, DType dtype, float* out,
                      int rows, int out_cols, int in_cols, cudaStream_t stream) {
     if (rows <= 0 || out_cols <= 0) return;
     (void)row_nbytes(dtype, in_cols);
+    if (try_codebook_gemv(x, static_cast<const uint8_t*>(weight), dtype, out, rows, out_cols, in_cols, stream)) return;
     constexpr int warps = 4;
     const dim3 blocks((out_cols - 1) / warps + 1, std::min(rows, 65535));
     visit_weight_codec(dtype, [&]<class Codec>() {
@@ -917,6 +921,8 @@ void codec_dequant_tile_f16(const void* weight, DType dtype, uint16_t* out,
             static_cast<const uint8_t*>(weight), nullptr, out, rows, cols, first_row, 0, nullptr, 1.f / weight_scale);
     });
 }
+
+bool try_ptq_gemv_cached(const BlockQ8_1* x, const uint8_t* w, float* y, int N, int K, cudaStream_t stream);
 
 void codec_gemv_q8_1(const void* x, const void* weight, DType dtype, float* out,
                       int M, int N, int K, cudaStream_t stream, int* verification_scratch,
@@ -950,6 +956,7 @@ void codec_gemv_q8_1(const void* x, const void* weight, DType dtype, float* out,
                 return;
             }
             if constexpr (Codec::kHasWarpInt8Block) {
+                if (reuse_activation && M == 1 && try_ptq_gemv_cached(qx, w, out, N, K, stream)) return;
                 if (reuse_activation && M == 1 && N >= 4096 && N % 2 == 0) {
                     k_codec_gemv_q8_1<Codec, 2><<<(N / 2 + warps - 1) / warps, warps * 32, 0, stream>>>(qx, w, out, N, K);
                     return;

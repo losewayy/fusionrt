@@ -331,6 +331,17 @@ void test_cuda_weight_codecs(CudaContext& ctx) {
         };
         check(false);
         check(true);
+        if (!has_weight_codec_int8(f.type)) {
+            for (int rows : {1, 3, 8}) {
+                cuda_ops::codec_gemv_f32(dx.ptr<float>(), w.ptr(), f.type, out.ptr<float>(), rows, N, K, ctx.stream());
+                const auto actual = ctx.download(out);
+                std::vector<float> expected(rows * N);
+                for (int m = 0; m < rows; ++m) for (int n = 0; n < N; ++n)
+                    expected[m * N + n] = static_cast<float>(codec_reference_dot(
+                        fp.data<float>() + n * K, values.data() + m * K, K));
+                require_codec_close(f.type, "CUDA FP32 packed decode", {actual.data<float>(), expected.size()}, expected);
+            }
+        }
 
         HostTensor ids({3}, DType::I32);
         ids.data<int32_t>()[0] = N - 1;
@@ -464,9 +475,48 @@ static void test_wide_ptq_mmq(CudaContext& ctx) {
         throw std::runtime_error("Wide PTQ1_0 D4 MMQ must round like its AoS reference");
 }
 
+static void test_ptq_bulk_copy_mmq(CudaContext& ctx) {
+    if (ctx.info().sm_major < 9) return;
+    constexpr int M = 256, N = 193, K = 7 * 128;
+    const auto fixture = std::find_if(std::begin(codec_fixtures), std::end(codec_fixtures),
+                                      [](const auto& f) { return f.type == DType::PTQ1_0; });
+    auto& arena = ctx.scratch_arena();
+    const auto mark = arena.scoped_rewind();
+    const auto w = ctx.upload(packed_fixture(*fixture, {N, K}), false);
+    HostTensor host({M, K}, DType::F32);
+    const auto values = codec_input(M, K);
+    std::copy(values.begin(), values.end(), host.data<float>());
+    const auto x = ctx.upload(host, false);
+    auto* d4 = static_cast<cuda_ops::BlockQ8MmqD4*>(arena.alloc(M * (K / 128) * sizeof(cuda_ops::BlockQ8MmqD4)));
+    const auto ref = arena.alloc_tensor({M, N}, DType::F32);
+    const auto tiled = arena.alloc_tensor({M, N}, DType::F32);
+    const auto split = arena.alloc_tensor({M, N}, DType::F32);
+    const auto s = ctx.stream();
+    auto hw = ctx.cost_hardware();
+    // Eight output tiles with seven stages each; force split tiles spanning workers.
+    hw.sm_count = 12;
+    cuda_ops::hadamard_pack_mmq_q8(x.ptr<float>(), nullptr, nullptr, d4, M, K, 128, 0.f, 0, 0, s);
+    cuda_ops::codec_mmq_q8_1(d4, w.ptr(), DType::PTQ1_0, ref.ptr<float>(), M, N, K, s, hw, Q8Layout::MmqD4);
+    CudaGraphExec graph;
+    graph.capture(s, [&] {
+        cuda_ops::hadamard_pack_mmq_q8(x.ptr<float>(), nullptr, nullptr, d4, M, K, 128, 0.f, 0, 0, s, true);
+        cuda_ops::ptq_mmq_d4_k_major(d4, w.ptr(), tiled.ptr<float>(), M, N, K, s, hw, nullptr);
+        cuda_ops::ptq_mmq_d4_k_major(d4, w.ptr(), split.ptr<float>(), M, N, K, s, hw, &arena);
+    });
+    graph.launch(s);
+    const auto a = ctx.download(ref), b = ctx.download(tiled), c = ctx.download(split);
+    if (a.storage != b.storage) throw std::runtime_error("PTQ bulk copy changed tiled FP32 output");
+    for (int i = 0; i < M * N; ++i) {
+        const float expected = a.data<float>()[i], actual = c.data<float>()[i];
+        if (!(std::abs(actual - expected) <= 2e-5f * std::max(1.f, std::abs(expected))))
+            throw std::runtime_error("PTQ Stream-K changed output beyond FP32 accumulation tolerance");
+    }
+}
+
 void test_cuda_codec_int8(CudaContext& ctx) {
     test_legacy_k32_mmq(ctx);
     test_wide_ptq_mmq(ctx);
+    test_ptq_bulk_copy_mmq(ctx);
     auto& arena = ctx.scratch_arena();
     const auto mark = arena.mark();
     const int crossover = ctx.mmq_crossover_m();
@@ -670,6 +720,15 @@ void test_cuda_hadamard(CudaContext& ctx) {
             require_codec_close(DType::F32, "CUDA FWHT", actual, ref);
             max_error = std::max(max_error, codec_rel_l2(actual, ref));
         }
+        const auto q8 = arena.alloc_tensor({1, cols}, DType::Q8_1);
+        const auto q8_ref = arena.alloc_tensor({1, cols}, DType::Q8_1);
+        cuda_ops::fused_rmsnorm_hadamard_f32(dx.ptr<float>(), dw.ptr<float>(), ds.ptr<int8_t>(), y.ptr<float>(),
+                                             1, cols, block, 1e-5f, ctx.stream());
+        cuda_ops::quantize_x_q8_1(y.ptr<float>(), nullptr, nullptr, nullptr, q8_ref.ptr(), 1, cols, 0.f, ctx.stream());
+        cuda_ops::fused_rmsnorm_hadamard_q8_1(dx.ptr<float>(), dw.ptr<float>(), ds.ptr<int8_t>(), q8.ptr(),
+                                              1, cols, block, 1e-5f, ctx.stream());
+        if (ctx.download(q8).storage != ctx.download(q8_ref).storage)
+            throw std::runtime_error("Single-row RMSNorm and FWHT changed Q8_1 activation");
         const int head_dim = block / 4;
         constexpr int key_heads = 2, repeats = 4;
         auto grouped = input;
@@ -743,6 +802,18 @@ void test_cuda_hadamard(CudaContext& ctx) {
     }
     if (ctx.download(wide_actual).storage != ctx.download(wide_reference).storage)
         throw std::runtime_error("PTQ1_0 activation reuse changed FP32 output");
+    auto* soa = arena.alloc(cuda_ops::ptq_decode_activation_bytes(K));
+    for (const float* norm_w : {static_cast<const float*>(nullptr), static_cast<const float*>(norm.ptr<float>())}) {
+        if (norm_w)
+            cuda_ops::fused_rmsnorm_hadamard_q8_1(x.ptr<float>(), norm_w, sign.ptr<int8_t>(), q.ptr(),
+                                                  1, K, B, 1e-6f, ctx.stream());
+        cuda_ops::codec_gemv_q8_1(q.ptr(), w.ptr(), DType::PTQ1_0, wide_reference.ptr<float>(), 1, wide, K,
+                                  ctx.stream(), nullptr);
+        cuda_ops::hadamard_pack_ptq_decode(x.ptr<float>(), norm_w, sign.ptr<int8_t>(), soa, K, B, 1e-6f, 0, 0, ctx.stream());
+        cuda_ops::ptq_gemv_soa(soa, w.ptr(), wide_actual.ptr<float>(), wide, K, ctx.stream());
+        if (ctx.download(wide_actual).storage != ctx.download(wide_reference).storage)
+            throw std::runtime_error("PTQ1_0 exact-sum decode changed FP32 output");
+    }
     constexpr int prefill = 19;
     std::mt19937_64 rng(74);
     const auto prefill_input = ctx.upload(rand_f32({prefill, K}, rng), false);
