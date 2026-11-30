@@ -173,10 +173,9 @@ std::pair<VkDeviceSize, VkDeviceSize> vulkan_model_bytes(const VkContext& ctx, c
                 add(plane(m.value_dim, v));
                 state_tensor(static_cast<VkDeviceSize>(d.max_seq_len) * m.latent_width() * dtype_type_size(kv_type));
             } else if (l.kv_source_layer < 0) {
-                const auto plane = static_cast<VkDeviceSize>(d.max_seq_len) * d.num_key_value_heads *
-                    row_nbytes(kv_type, d.head_dim);
-                state_tensor(plane);
-                state_tensor(plane);
+                const auto rows = static_cast<VkDeviceSize>(d.max_seq_len) * d.num_key_value_heads;
+                state_tensor(rows * row_nbytes(kv_key_dtype(kv_type), d.head_dim));
+                state_tensor(rows * row_nbytes(kv_value_dtype(kv_type), d.head_dim));
             }
         } else if (l.kind == 1) {
             const auto& g = raw.cfg.gdn;
@@ -326,8 +325,8 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
         }
         if (d.head_dim < 1 || d.head_dim > 512)
             throw std::invalid_argument("Vulkan attention supports head dimensions from 1 to 512");
-        if (kv_type == DType::Q8_0 && d.head_dim % 32 != 0)
-            throw std::invalid_argument("Vulkan Q8_0 KV requires a head dimension divisible by 32");
+        if (kv_is_block_quantized(kv_type) && d.head_dim % 32 != 0)
+            throw std::invalid_argument("Block-quantized Vulkan KV requires a head dimension divisible by 32");
         can_fallback = true;
     }
     can_fallback = can_fallback && std::all_of(raw.layers.begin(), raw.layers.end(), [&](const auto& l) {

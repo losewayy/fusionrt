@@ -1,6 +1,7 @@
 #pragma once
 
 #include "test_support.h"
+#include "extended_codec_fixture.h"
 #include "../src/models/vulkan_executor.h"
 #include "../src/models/vulkan_session.h"
 #include "../src/models/vulkan_weights.h"
@@ -23,6 +24,7 @@ HostTensor native_weight_fixture(DType type, int rows, int width) {
     for (size_t offset = 0; offset < result.storage.size(); offset += bytes) {
         auto* block = result.storage.data() + offset;
         std::generate_n(block, bytes, [&] { return static_cast<uint8_t>(rng()); });
+        if (set_extended_codec_scales(type, block, fp32_to_fp16(0.0078125f), offset / bytes)) continue;
         const auto scale = [&](size_t index, float value) {
             const uint16_t bits = fp32_to_fp16(value);
             block[index] = static_cast<uint8_t>(bits);
@@ -136,7 +138,11 @@ void test_vk_native_matmul(VkContext& vk
                 const bool tensor = vk.info().has_tensor_matmul && detail::tensor_matmul_format(type);
                 const char* shader = vk.info().has_tensor_fp16_acc ? "matmul/gemm_tensor_quant_checked_fp16.spv"
                                                                  : "matmul/gemm_tensor_quant.spv";
-                check(&vk, tensor ? shader : "matmul/gemm_coopmat_quant.spv", 2e-3);
+                const bool int8 = !tensor && m <= 32 && vk.info().has_subgroup_arithmetic && vk.info().coop_mat.int8_in_int32_acc &&
+                    (type == DType::Q8_0 || type == DType::Q8_K);
+                check(&vk, tensor ? shader : int8 ? "matmul/gemm_coopmat_int8.spv" : "matmul/gemm_coopmat_quant.spv",
+                      int8 ? 9e-3 : 2e-3);
+                if (int8) std::cout << "  [PASS] Vulkan INT8 CoopMat prefill " << dtype_name(type) << " M=" << m << '\n';
             }
         }
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -198,20 +204,21 @@ void test_vk_attention_precision(VkContext& vk) {
     const auto prefill = arena.alloc_tensor({rows, q_width}, DType::F32);
     const auto decode = arena.alloc_tensor({1, q_width}, DType::F32);
     const auto mark = arena.mark();
-    for (const DType type : {DType::F32, DType::F16, DType::Q8_0}) {
-        const auto key = arena.alloc_tensor({length, nkv, hd}, type);
-        const auto value = arena.alloc_tensor({length, nkv, hd}, type);
+    for (const DType type : {DType::F32, DType::F16, DType::BF16, DType::F8_E4M3,
+                             DType::Q8_0, DType::K8V4, DType::K4V4}) {
+        const auto key = arena.alloc_tensor({length, nkv, hd}, kv_key_dtype(type));
+        const auto value = arena.alloc_tensor({length, nkv, hd}, kv_value_dtype(type));
         const int kv_type = static_cast<int>(type);
         const vk_ops::PushRopeKvBatch rope{length, nq, nkv, hd, 0, 0, kv_type, 0, 10000.f, 1e-6f};
         vk.dispatch_single({"sequence/rope_kv_append_batch.spv", nq + nkv, length, 1,
                             {input, norm, norm, q, key, value, norm, norm}, &rope, sizeof(rope)});
-        const auto key_ref = model_io::to_f32_host(model_io::quantize_host_matrix(keys, type));
-        const auto value_ref = model_io::to_f32_host(model_io::quantize_host_matrix(values, type));
+        const auto key_ref = model_io::to_f32_host(model_io::quantize_host_matrix(keys, key.dtype));
+        const auto value_ref = model_io::to_f32_host(model_io::quantize_host_matrix(values, value.dtype));
         for (const auto* cache : {&key, &value}) {
             const auto host = model_io::to_f32_host(vk.download(*cache));
             const auto& ref = cache == &key ? key_ref : value_ref;
             require_vk_close(type, "KV append", {host.data<float>(), length * kv_width},
-                             {ref.data<float>(), length * kv_width}, type == DType::Q8_0 ? 2e-3 : 1e-6);
+                             {ref.data<float>(), length * kv_width}, kv_is_block_quantized(type) ? 2e-3 : 1e-6);
         }
         for (const int window : {0, 11}) {
             const float scale = 1.f / std::sqrt(static_cast<float>(hd));
@@ -224,7 +231,7 @@ void test_vk_attention_precision(VkContext& vk) {
                                 {q.slice_dim0(length - 1, 1), key, value, decode, step}, &d, sizeof(d)});
             const auto expected = vk_attention_reference(qkv, key_ref, value_ref, nq, nkv, hd, start, rows, window);
             const auto p_actual = vk.download(prefill), d_actual = vk.download(decode);
-            const double tolerance = type == DType::Q8_0 ? 3e-3 : 2e-5;
+            const double tolerance = kv_is_block_quantized(type) ? 3e-3 : 2e-5;
             require_vk_close(type, "Vulkan FA prefill", {p_actual.data<float>(), expected.size()}, expected, tolerance);
             require_vk_close(type, "Vulkan FA decode", {d_actual.data<float>(), q_width},
                              std::span(expected).last(q_width), tolerance);
@@ -269,7 +276,7 @@ void test_vk_attention_precision(VkContext& vk) {
             arena.reset(initial);
         }
     }
-    std::cout << "  [PASS] Vulkan KV append and FA prefill/decode vs CPU for F32, F16 and Q8_0\n";
+    std::cout << "  [PASS] Vulkan KV append and FA prefill/decode vs CPU for all KV types\n";
 }
 
 void test_vk_dense_q4k_prefill(VkContext& vk) {

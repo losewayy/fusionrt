@@ -26,6 +26,7 @@ struct VkCoopMatConfig {
     uint32_t n = 0;
     uint32_t k = 0;
     bool fp16_in_fp32_acc = false;
+    bool int8_in_int32_acc = false;
     bool fp16_in_fp16_acc = false;
 };
 

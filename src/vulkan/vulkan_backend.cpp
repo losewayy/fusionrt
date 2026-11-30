@@ -197,6 +197,10 @@ VkDeviceInfo query_vk_device_info(VkInstance instance, VkPhysicalDevice phys, ui
             for (auto& c : cm_props) c.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
             fn(phys, &cm_count, cm_props.data());
             for (const auto& c : cm_props) {
+                if (c.MSize == 16 && c.NSize == 16 && c.KSize == 32 && c.scope == VK_SCOPE_SUBGROUP_KHR &&
+                    c.AType == VK_COMPONENT_TYPE_SINT8_KHR && c.BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                    c.CType == VK_COMPONENT_TYPE_SINT32_KHR && c.ResultType == VK_COMPONENT_TYPE_SINT32_KHR &&
+                    c.saturatingAccumulation == VK_FALSE) info.coop_mat.int8_in_int32_acc = true;
                 if (c.MSize == 16 && c.NSize == 16 && c.KSize == 16 &&
                     c.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
                     c.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
@@ -533,8 +537,8 @@ VkContext::VkContext(uint32_t device_index, size_t weight_arena_mb, size_t scrat
 }
 
 void VkContext::set_kv_dtype(std::optional<DType> dtype) {
-    if (dtype && *dtype != DType::F32 && *dtype != DType::F16 && *dtype != DType::Q8_0)
-        throw std::invalid_argument("Vulkan --kv-dtype accepts auto, f32, f16 or q8_0");
+    if (dtype && !is_kv_dtype(*dtype))
+        throw std::invalid_argument("Vulkan KV cache supports F32, F16, BF16, F8_E4M3, Q8_0, K8V4 and K4V4");
     kv_dtype_ = dtype;
 }
 
@@ -965,6 +969,7 @@ const VkPipelineEntry& VkContext::get_pipeline_with_specialization(const std::st
     if (it != pipelines_.end()) return it->second;
 
     const bool require_subgroup32 = shader_name == "gemm_coopmat.comp" ||
+        shader_name == "matmul/gemm_coopmat_int8.spv" ||
         shader_name == "matmul/pack_dot_activation.spv" || shader_name == "matmul/gemv_codec_dot.spv" ||
         shader_name == "matmul/gemv_codec_dot_ptq_planes.spv" || shader_name == "matmul/gemm_coopmat_quant_ptq_planes.spv" ||
         ((shader_name == "gemv_vec4.comp" || shader_name == "gemv_vec4_bf16.spv") && specialization.value_or(0) == 1) ||

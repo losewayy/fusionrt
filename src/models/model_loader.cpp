@@ -104,6 +104,10 @@ HostTensor quantize_host_matrix(const HostTensor& f32_ht, DType dt) {
         convert_f32_to_bf16(src, reinterpret_cast<uint16_t*>(out.storage.data()), f32_ht.desc.numel());
         return out;
     }
+    if (dt == DType::F8_E4M3) {
+        for (int64_t i = 0; i < f32_ht.desc.numel(); ++i) out.storage[i] = fp32_to_f8_e4m3(src[i]);
+        return out;
+    }
     if (dt == DType::Q8_0) {
         auto* dst = reinterpret_cast<BlockQ8_0*>(out.storage.data());
         int64_t nb = cols / 32;
@@ -343,6 +347,70 @@ constexpr GgufArchitecture supported_architectures[] = {
 
 }  // namespace
 
+namespace {
+
+float checkpoint_scale(const HostTensor& tensor) {
+    if (tensor.desc.numel() != 1 || (tensor.desc.dtype != DType::F32 && tensor.desc.dtype != DType::F16 &&
+        tensor.desc.dtype != DType::BF16))
+        throw std::runtime_error("Expected a floating-point scalar weight scale: " + tensor.desc.name);
+    const float scale = to_f32_host(tensor).data<float>()[0];
+    if (!std::isfinite(scale) || scale <= 0) throw std::runtime_error("Invalid weight scale: " + tensor.desc.name);
+    return scale;
+}
+
+HostTensor nvfp4_with_scale(HostTensor tensor, float scale) {
+    if (scale == 1.f) return tensor;
+    const auto& d = tensor.desc;
+    auto out = HostTensor::create(std::vector<int64_t>(d.shape.begin(), d.shape.begin() + d.ndim), DType::NVFP4_SCALED);
+    out.desc.name = d.name;
+    constexpr auto src = dtype_type_size(DType::NVFP4), dst = dtype_type_size(DType::NVFP4_SCALED);
+    for (size_t block = 0; block < tensor.bytes().size() / src; ++block) {
+        auto* bytes = out.storage.data() + block * dst;
+        std::memcpy(bytes, tensor.bytes().data() + block * src, src);
+        std::memcpy(bytes + src, &scale, sizeof(scale));
+    }
+    return out;
+}
+
+HostTensor pack_safetensors_nvfp4(const SafetensorsCheckpoint& checkpoint, const std::string& name,
+                                 const std::string& packed_name, int64_t rows, int64_t cols) {
+    const auto* packed = checkpoint.find_tensor(packed_name);
+    const auto* scales = checkpoint.find_tensor(name + "_scale");
+    if (!packed || (packed->dtype != DType::U8 && packed->dtype != DType::I8) || !scales ||
+        scales->dtype != DType::F8_E4M3 || cols <= 0 || cols % 64 ||
+        packed->shape != std::vector<int64_t>{rows, cols / 2} ||
+        scales->shape != std::vector<int64_t>{rows, cols / 16})
+        throw std::runtime_error("Invalid NVFP4 weight or E4M3 block scales: " + name);
+    float scale = 1.f;
+    if (checkpoint.find_tensor(name + "_scale_2")) {
+        scale = checkpoint_scale(checkpoint.read_tensor(name + "_scale_2"));
+    } else if (checkpoint.find_tensor(name + "_global_scale")) {
+        scale = 1.f / checkpoint_scale(checkpoint.read_tensor(name + "_global_scale"));
+        if (!std::isfinite(scale) || scale <= 0) throw std::runtime_error("Invalid NVFP4 global scale: " + name);
+    }
+    const auto values = checkpoint.read_tensor(packed_name);
+    const auto block_scales = checkpoint.read_tensor(name + "_scale");
+    auto out = HostTensor::create({rows, cols}, DType::NVFP4);
+    out.desc.name = name;
+    for (int64_t b = 0; b < out.desc.numel() / 64; ++b) {
+        auto* dst = out.storage.data() + b * 36;
+        for (int group = 0; group < 4; ++group) {
+            const auto d = block_scales.storage[b * 4 + group];
+            if (d >= 127) throw std::runtime_error("Invalid unsigned E4M3 block scale: " + name);
+            dst[group] = d;
+            const auto* src = values.storage.data() + b * 32 + group * 8;
+            for (int i = 0; i < 8; ++i) {
+                // ModelOpt pairs adjacent nibbles; GGUF pairs two eight-value halves.
+                const unsigned shift = 4 * (i % 2);
+                dst[4 + group * 8 + i] = ((src[i / 2] >> shift) & 15) | (((src[4 + i / 2] >> shift) & 15) << 4);
+            }
+        }
+    }
+    return nvfp4_with_scale(std::move(out), scale);
+}
+
+}  // namespace
+
 bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedModelRaw& out, std::string* err) try {
     GgufFile gf;
     if (!gf.load(path, err, false)) return false;
@@ -419,6 +487,17 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
     auto req = [&](const std::string& name) -> HostTensor {
         if (!gf.find_tensor(name)) throw std::runtime_error("GGUF missing required tensor: " + name);
         auto t = gf.view_tensor(name);
+        if ((t.desc.dtype == DType::NVFP4 || dtype_is_fp8(t.desc.dtype)) && t.desc.ndim <= 2 && name.ends_with(".weight")) {
+            const auto scale_name = name.substr(0, name.size() - 7) + ".scale";
+            if (gf.find_tensor(scale_name)) {
+                const float scale = checkpoint_scale(gf.view_tensor(scale_name));
+                if (t.desc.dtype == DType::NVFP4) t = nvfp4_with_scale(std::move(t), scale);
+                else if (scale != 1.f) {
+                    t = to_f32_host(t);
+                    for (int64_t i = 0; i < t.desc.numel(); ++i) t.data<float>()[i] *= scale;
+                }
+            }
+        }
         hadamard->attach(t, name);
         return t;
     };
@@ -1132,11 +1211,11 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
 }
 
 bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, LoadedModelRaw& out, std::string* err) try {
-    SafetensorsFile sf;
+    SafetensorsCheckpoint sf;
     if (!sf.load(path, err)) return false;
 
     std::filesystem::path p(std::u8string(path.begin(), path.end()));
-    std::filesystem::path cfg_path = p.parent_path() / "config.json";
+    const auto cfg_path = (std::filesystem::is_directory(p) ? p : p.parent_path()) / "config.json";
     if (!std::filesystem::exists(cfg_path)) {
         if (err) *err = "Safetensors directory missing required config.json next to " + path;
         return false;
@@ -1178,26 +1257,87 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     int hd = get_int("head_dim", (nq > 0) ? (H / nq) : 0);
     int inter = get_int("intermediate_size", 0);
     int vocab = get_int("vocab_size", 0);
-    if (H <= 0 || num_layers <= 0 || static_cast<size_t>(num_layers) > sf.tensors().size() ||
+    if (H <= 0 || num_layers <= 0 || static_cast<size_t>(num_layers) > sf.size() ||
         nq <= 0 || nkv <= 0 || nq % nkv != 0 || hd <= 0 || nq > INT_MAX / hd ||
         inter <= 0 || inter > INT_MAX / 2 || vocab <= 0) {
         if (err) *err = "config.json missing required model dimensions (hidden_size/num_hidden_layers/num_attention_heads/intermediate_size/vocab_size)";
         return false;
     }
 
+    const auto has_weight = [&](const std::string& name) {
+        return sf.find_tensor(name) || sf.find_tensor(name + "_packed");
+    };
+    const auto scaled_fp8 = [&](HostTensor weight, const std::string& name) {
+        const auto* entry = sf.find_tensor(name + "_scale_inv");
+        if (!entry) entry = sf.find_tensor(name + "_scale");
+        if (!entry) return weight;
+        const auto sidecar = sf.read_tensor(entry->name);
+        auto f32 = to_f32_host(weight);
+        if (sidecar.desc.numel() == 1) {
+            const float scale = checkpoint_scale(sidecar);
+            if (scale == 1.f) return weight;
+            for (int64_t i = 0; i < f32.desc.numel(); ++i) f32.data<float>()[i] *= scale;
+            return f32;
+        }
+        if (weight.desc.ndim != 2 ||
+            (sidecar.desc.dtype != DType::F32 && sidecar.desc.dtype != DType::BF16 && sidecar.desc.dtype != DType::F16))
+            throw std::runtime_error("Invalid FP8 scale tensor: " + entry->name);
+        const auto rows = weight.desc.shape[0], cols = weight.desc.shape[1];
+        int64_t row_block = 1, col_block = cols;
+        if (const auto q = cobj.find("quantization_config"); q != cobj.end() && q->second.is_object()) {
+            const auto& config = q->second.as_object();
+            if (const auto it = config.find("weight_block_size"); it != config.end()) {
+                const auto& block = it->second.as_array();
+                if (block.size() != 2 || !block[0].is_int() || !block[1].is_int() ||
+                    block[0].as_int() <= 0 || block[1].as_int() <= 0)
+                    throw std::runtime_error("Invalid FP8 weight_block_size");
+                row_block = block[0].as_int();
+                col_block = block[1].as_int();
+            }
+        }
+        const int64_t rs = 1 + (rows - 1) / row_block, cs = 1 + (cols - 1) / col_block;
+        if (entry->shape != std::vector<int64_t>{rs, cs} &&
+            !(cs == 1 && entry->shape == std::vector<int64_t>{rs}))
+            throw std::runtime_error("FP8 scale shape disagrees with weight_block_size: " + entry->name);
+        const auto scales = to_f32_host(sidecar);
+        for (int64_t i = 0; i < scales.desc.numel(); ++i) {
+            const float value = scales.data<float>()[i];
+            if (!std::isfinite(value) || value <= 0) throw std::runtime_error("Invalid FP8 weight scale: " + entry->name);
+        }
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t c = 0; c < cols; ++c)
+                f32.data<float>()[r * cols + c] *= scales.data<float>()[r / row_block * cs + c / col_block];
+        return f32;
+    };
     const auto req = [&](const std::string& name, std::initializer_list<int64_t> dimensions = {}) {
         const auto* entry = sf.find_tensor(name);
+        const auto* packed = entry ? entry : sf.find_tensor(name + "_packed");
+        if (packed && (packed->dtype == DType::U8 || packed->dtype == DType::I8)) {
+            if (dimensions.size() == 2)
+                return pack_safetensors_nvfp4(sf, name, packed->name, *dimensions.begin(), *(dimensions.begin() + 1));
+            if (dimensions.size() != 0 || packed->shape.size() != 2 || packed->shape[1] > INT64_MAX / 2)
+                throw std::runtime_error("NVFP4 requires a matrix: " + name);
+            return pack_safetensors_nvfp4(sf, name, packed->name, packed->shape[0], 2 * packed->shape[1]);
+        }
         if (!entry) throw std::runtime_error("Safetensors missing required tensor: " + name);
         if (dimensions.size() && !std::equal(dimensions.begin(), dimensions.end(),
                                             entry->shape.begin(), entry->shape.end()))
             throw std::runtime_error("Safetensors shape disagrees with config.json: " + name);
+        if (dtype_is_fp8(entry->dtype)) return scaled_fp8(sf.read_tensor(name), name);
         if (entry->dtype != DType::F32 && entry->dtype != DType::F16 && entry->dtype != DType::BF16)
             throw std::runtime_error("Unsupported Safetensors model weight dtype: " + name);
         return sf.read_tensor(name);
     };
+    // Mixed projections cannot share a packed matrix view.
+    const auto combine = [&](std::vector<HostTensor> tensors) {
+        if (std::any_of(tensors.begin(), tensors.end(), [&](const auto& tensor) {
+            return tensor.desc.dtype != tensors.front().desc.dtype;
+        })) for (auto& tensor : tensors) tensor = to_f32_host(tensor);
+        return concat_rows_same_dtype(tensors);
+    };
     out.tok_embeddings = req("model.embed_tokens.weight", {vocab, H});
     out.final_norm_w = to_f32_host(req("model.norm.weight", {H}));
-    if (sf.find_tensor("lm_head.weight")) {
+    if (has_weight("lm_head.weight")) {
         out.lm_head_w = req("lm_head.weight", {vocab, H});
     } else if (get_bool("tie_word_embeddings", true)) {
         out.lm_head_w = out.tok_embeddings;
@@ -1263,7 +1403,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             L.gdn_norm_w = to_f32_host(req(pfx + "linear_attn.norm.weight"));
             L.o_proj = req(pfx + "linear_attn.out_proj.weight");
             L.mlp_norm = to_f32_host(req(pfx + "post_attention_layernorm.weight"));
-            L.gate_up = concat_rows_same_dtype({req(pfx + "mlp.gate_proj.weight", {inter, H}), req(pfx + "mlp.up_proj.weight", {inter, H})});
+            L.gate_up = combine({req(pfx + "mlp.gate_proj.weight", {inter, H}), req(pfx + "mlp.up_proj.weight", {inter, H})});
             L.down = req(pfx + "mlp.down_proj.weight", {H, inter});
             validate_gdn_layer(L, get_int("linear_conv_kernel_dim", 4), out.cfg.gdn, pfx);
         } else if (sf.find_tensor(pfx + "mlp.gate.weight")) {
@@ -1273,13 +1413,14 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             const auto& router = *sf.find_tensor(pfx + "mlp.gate.weight");
             const auto experts = router.shape[0];
             if (experts <= 0 || experts > INT_MAX ||
-                experts > static_cast<int64_t>(sf.tensors().size()) / 3 ||
+                experts > static_cast<int64_t>(sf.size()) / 3 ||
                 (out.cfg.moe.num_experts && experts != out.cfg.moe.num_experts) ||
                 out.cfg.moe.top_k <= 0 || out.cfg.moe.top_k > experts)
                 throw std::runtime_error("Invalid Safetensors MoE router geometry: " + pfx);
             const int E = static_cast<int>(experts);
             L.router_w = to_f32_host(req(pfx + "mlp.gate.weight", {E, H}));
             const auto* first_gate = sf.find_tensor(pfx + "mlp.experts.0.gate_proj.weight");
+            if (!first_gate) first_gate = sf.find_tensor(pfx + "mlp.experts.0.gate_proj.weight_packed");
             if (!first_gate || first_gate->shape[0] <= 0 || first_gate->shape[0] > INT_MAX / 2)
                 throw std::runtime_error("Invalid Safetensors expert geometry: " + pfx);
             const int64_t inter_e = get_int("moe_intermediate_size", static_cast<int>(first_gate->shape[0]));
@@ -1304,7 +1445,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                     throw std::runtime_error("Invalid Safetensors shared expert geometry: " + pfx);
                 L.has_shared = true;
                 out.cfg.moe.has_shared_expert = true;
-                L.shared_gate_up = concat_rows_same_dtype({
+                L.shared_gate_up = combine({
                     req(pfx + "mlp.shared_expert.gate_proj.weight", {width, H}),
                     req(pfx + "mlp.shared_expert.up_proj.weight", {width, H})});
                 L.shared_down = req(pfx + "mlp.shared_expert.down_proj.weight", {H, width});
@@ -1318,6 +1459,11 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             L.q_proj = req(pfx + "self_attn.q_proj.weight", {nq * hd, H});
             L.k_proj = req(pfx + "self_attn.k_proj.weight", {nkv * hd, H});
             L.v_proj = req(pfx + "self_attn.v_proj.weight", {nkv * hd, H});
+            if (L.q_proj.desc.dtype != L.k_proj.desc.dtype || L.q_proj.desc.dtype != L.v_proj.desc.dtype) {
+                L.q_proj = to_f32_host(L.q_proj);
+                L.k_proj = to_f32_host(L.k_proj);
+                L.v_proj = to_f32_host(L.v_proj);
+            }
             const bool has_q_norm = sf.find_tensor(pfx + "self_attn.q_norm.weight") != nullptr;
             const bool has_k_norm = sf.find_tensor(pfx + "self_attn.k_norm.weight") != nullptr;
             if (has_q_norm != has_k_norm)
@@ -1329,7 +1475,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             }
             L.o_proj = req(pfx + "self_attn.o_proj.weight", {H, nq * hd});
             L.mlp_norm = to_f32_host(req(pfx + "post_attention_layernorm.weight", {H}));
-            L.gate_up = concat_rows_same_dtype({req(pfx + "mlp.gate_proj.weight", {inter, H}), req(pfx + "mlp.up_proj.weight", {inter, H})});
+            L.gate_up = combine({req(pfx + "mlp.gate_proj.weight", {inter, H}), req(pfx + "mlp.up_proj.weight", {inter, H})});
             L.down = req(pfx + "mlp.down_proj.weight", {H, inter});
         }
     }

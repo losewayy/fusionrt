@@ -1,5 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#extension GL_GOOGLE_include_directive : require
 
 #include "activation.glsl"
 
@@ -143,6 +144,12 @@ void store_cache_word(uint word, uvec2 packed, uint mask) {
     }
 }
 
+float kv_source(uint i, bool value, uint v_base, float v_inv) {
+    return value ? a[v_base + i] * v_inv : head[i];
+}
+
+#include "../sequence/kv_append_extra.glsl"
+
 void rotary_and_cache() {
     int h = int(gl_WorkGroupID.x);
     int m = int(gl_WorkGroupID.y);
@@ -210,6 +217,11 @@ void rotary_and_cache() {
             k_cache[entry * dim + i] = floatBitsToUint(head[i]);
             v_cache[entry * dim + i] = floatBitsToUint(a[v_base + i] * v_inv);
         }
+        return;
+    }
+
+    if (pc.kv_dtype != KV_F16 && pc.kv_dtype != Q8_0) {
+        kv_append_extra(entry, uint(pc.head_dim), v_base, v_inv);
         return;
     }
 

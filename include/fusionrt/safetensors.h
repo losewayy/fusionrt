@@ -38,4 +38,18 @@ private:
     std::map<std::string, size_t> tensor_index_;
 };
 
+// A Hugging Face checkpoint is either a single file or an indexed set of shards.
+class SafetensorsCheckpoint {
+public:
+    bool load(const std::string& path, std::string* err = nullptr);
+    const SafetensorsEntry* find_tensor(const std::string& name) const;
+    HostTensor read_tensor(const std::string& name) const;
+    size_t size() const { return locations_.size(); }
+    std::vector<const SafetensorsEntry*> tensors() const;
+
+private:
+    std::vector<SafetensorsFile> shards_;
+    std::map<std::string, size_t> locations_;
+};
+
 }  // namespace fusionrt

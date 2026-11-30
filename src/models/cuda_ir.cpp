@@ -559,8 +559,8 @@ void execute_ir_graph_cuda(
                                 record_splits(launch, false);
                                 ctx.scratch_arena().reset(mark);
                             }
-                        } else if (!image_bounds && (hd == 64 || hd == 128 || hd == 256 ||
-                                   (hd == 512 && state.dtype == DType::F16)) && start_pos + rows >= 512) {
+                        } else if (!image_bounds && (hd == 64 || hd == 128 || hd == 256 || hd == 512) &&
+                                   start_pos + rows >= 512) {
                             record_gqa("cuda_gqa_prefill_online", "fp16");
                             cuda_ops::gqa_prefill_online_f32(q_p, q_stride, state, attn_out.ptr<float>(),
                                 rows, nq, nkv, hd, start_pos, scale, ctx.stream(), L.sliding_window);

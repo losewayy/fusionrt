@@ -351,11 +351,15 @@ __global__ void k_codec_verify_q8_1(const int* __restrict__ x, const uint8_t* __
     }
 }
 
+template<class Codec>
+constexpr int codec_unpack_groups = 256 / std::min(32, Codec::kBlockSize);
+
 template<class Codec, bool Embedding>
 __global__ void k_codec_unpack(const uint8_t* w, const int32_t* ids,
                                void* out, int rows, int cols, int first, int vocab_size, int* invalid_token, float inverse_scale) {
-    constexpr int warps = 8;
-    const int block = blockIdx.x * warps + threadIdx.x / 32;
+    constexpr int lanes = 256 / codec_unpack_groups<Codec>;
+    const int lane = threadIdx.x % lanes;
+    const int block = blockIdx.x * codec_unpack_groups<Codec> + threadIdx.x / lanes;
     const int row_blocks = cols / Codec::kBlockSize;
     if (block >= row_blocks) return;
     for (int row = blockIdx.y; row < rows; row += gridDim.y) {
@@ -364,15 +368,15 @@ __global__ void k_codec_unpack(const uint8_t* w, const int32_t* ids,
         if constexpr (Embedding) {
             if (src_row < 0 || src_row >= vocab_size) {
                 if (invalid_token && block == 0 && threadIdx.x == 0) atomicExch(invalid_token, 1);
-                for (int i = threadIdx.x & 31; i < Codec::kBlockSize; i += 32)
+                for (int i = lane; i < Codec::kBlockSize; i += lanes)
                     static_cast<float*>(out)[pos + i] = 0.0f;
                 continue;
             }
         }
         const auto* b = w + (src_row * row_blocks + block) * Codec::kBlockBytes;
 #pragma unroll
-        for (int offset = 0; offset < Codec::kBlockSize; offset += 32) {
-            const int i = offset + (threadIdx.x & 31);
+        for (int offset = 0; offset < Codec::kBlockSize; offset += lanes) {
+            const int i = offset + lane;
             const float v = Codec::value(b, i);
             if constexpr (Embedding) static_cast<float*>(out)[pos + i] = v;
             else {
@@ -912,7 +916,8 @@ void codec_dequant_tile_f16(const void* weight, DType dtype, uint16_t* out,
     if (rows <= 0 || cols <= 0) return;
     (void)row_nbytes(dtype, cols);
     visit_weight_codec(dtype, [&]<class Codec>() {
-        const dim3 blocks((cols / Codec::kBlockSize + 7) / 8, std::min(rows, 65535));
+        constexpr int groups = codec_unpack_groups<Codec>;
+        const dim3 blocks((cols / Codec::kBlockSize + groups - 1) / groups, std::min(rows, 65535));
         k_codec_unpack<Codec, false><<<blocks, 256, 0, stream>>>(
             static_cast<const uint8_t*>(weight), nullptr, out, rows, cols, first_row, 0, nullptr, 1.f / weight_scale);
     });
@@ -982,7 +987,8 @@ void embed_lookup_f32(const void* emb_table, DType table_dtype,
     if (is_weight_codec_dtype(table_dtype)) {
         (void)row_nbytes(table_dtype, hidden);
         visit_weight_codec(table_dtype, [&]<class Codec>() {
-            const dim3 blocks((hidden / Codec::kBlockSize + 7) / 8, std::min(M, 65535));
+            constexpr int groups = codec_unpack_groups<Codec>;
+            const dim3 blocks((hidden / Codec::kBlockSize + groups - 1) / groups, std::min(M, 65535));
             k_codec_unpack<Codec, true><<<blocks, 256, 0, stream>>>(
                 static_cast<const uint8_t*>(emb_table), token_ids_dev, out, M, hidden, 0, vocab_size, invalid_token, 1.f);
         });

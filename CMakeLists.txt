@@ -224,16 +224,16 @@ if(FUSIONRT_ENABLE_VULKAN)
     file(READ "${WEIGHT_TYPES}" WEIGHT_TYPES_SOURCE)
     string(FIND "${WEIGHT_TYPES_SOURCE}" "#define FUSIONRT_GGML_FORMATS" GGML_FORMATS_START)
     string(SUBSTRING "${WEIGHT_TYPES_SOURCE}" 0 ${GGML_FORMATS_START} WEIGHT_TYPES_SOURCE)
-    string(REGEX MATCHALL "    X\\([A-Z0-9_]+, *[0-9]+, *[0-9]+, *[0-9]+\\)"
+    string(REGEX MATCHALL "    X\\([A-Z0-9_]+, *([0-9]+|none), *[0-9]+, *[0-9]+\\)"
         WEIGHT_CODEC_ROWS "${WEIGHT_TYPES_SOURCE}")
     set(CODEC_ENUM 17)
     set(CODEC_CONSTANTS "")
     set(CODEC_CASES "")
     foreach(ROW IN LISTS WEIGHT_CODEC_ROWS)
-        if(ROW MATCHES "^    X\\(([A-Z0-9_]+), *[0-9]+, *([0-9]+), *([0-9]+)\\)")
+        if(ROW MATCHES "^    X\\(([A-Z0-9_]+), *([0-9]+|none), *([0-9]+), *([0-9]+)\\)")
             set(NAME "${CMAKE_MATCH_1}")
-            set(ELEMENTS "${CMAKE_MATCH_2}")
-            set(BYTES "${CMAKE_MATCH_3}")
+            set(ELEMENTS "${CMAKE_MATCH_3}")
+            set(BYTES "${CMAKE_MATCH_4}")
             if(CODEC_ENUM EQUAL 30)
                 # K8V4 is a KV storage policy, not a weight format.
                 set(CODEC_ENUM 31)
@@ -247,6 +247,7 @@ if(FUSIONRT_ENABLE_VULKAN)
             math(EXPR CODEC_ENUM "${CODEC_ENUM} + 1")
         endif()
     endforeach()
+    string(APPEND CODEC_CONSTANTS "const int DTYPE_K8V4 = 30;\nconst int DTYPE_K4V4 = ${CODEC_ENUM};\n")
     file(CONFIGURE OUTPUT "${SHADER_INCLUDE_DIR}/weight_codec_formats.glsl" CONTENT
         "${CODEC_CONSTANTS}#define FUSIONRT_CODEC_LAYOUT_CASES ${CODEC_CASES}\n" @ONLY)
 

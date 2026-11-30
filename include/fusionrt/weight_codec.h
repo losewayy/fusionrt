@@ -26,22 +26,59 @@ FUSIONRT_CODEC_INLINE uint32_t le32(const uint8_t* p) {
     return le16(p) | (static_cast<uint32_t>(le16(p + 2)) << 16);
 }
 
-FUSIONRT_CODEC_INLINE float half(const uint8_t* p) {
+FUSIONRT_CODEC_INLINE float half_bits(uint16_t bits) {
 #ifdef __CUDACC__
-    return __half2float(__ushort_as_half(le16(p)));
+    return __half2float(__ushort_as_half(bits));
 #else
-    return fp16_to_fp32(le16(p));
+    return fp16_to_fp32(bits);
 #endif
 }
 
-FUSIONRT_CODEC_INLINE float e8m0_half(uint8_t exponent) {
-    const uint32_t bits = exponent < 2 ? 0x00200000u << exponent :
-        static_cast<uint32_t>(exponent - 1) << 23;
+FUSIONRT_CODEC_INLINE float half(const uint8_t* p) {
+    return half_bits(le16(p));
+}
+
+FUSIONRT_CODEC_INLINE float float_bits(uint32_t bits) {
 #ifdef __CUDACC__
     return __uint_as_float(bits);
 #else
     return std::bit_cast<float>(bits);
 #endif
+}
+
+template<DType Format>
+FUSIONRT_CODEC_INLINE float fp8_value(uint8_t encoded) {
+    static_assert(Format == DType::F8_E4M3 || Format == DType::F8_E5M2);
+    constexpr bool e4m3 = Format == DType::F8_E4M3;
+    constexpr unsigned mantissa_bits = e4m3 ? 3 : 2;
+    constexpr unsigned bias = e4m3 ? 7 : 15;
+    const unsigned magnitude = encoded & 127u, sign = (encoded & 128u) << 24;
+    const unsigned exp = magnitude >> mantissa_bits;
+    const unsigned mant = magnitude & ((1 << mantissa_bits) - 1);
+    if constexpr (e4m3) {
+        if (magnitude == 127u) return float_bits(sign | 0x7fc00000u);
+    } else {
+        if (exp == 31u) return float_bits(sign | (mant ? 0x7fc00000u : 0x7f800000u));
+    }
+    if (!exp) {
+        constexpr float unit = e4m3 ? (1.f / 512) : (1.f / 65536);
+        return sign ? -(mant * unit) : mant * unit;
+    }
+    return float_bits(sign | ((127u + exp - bias) << 23) | (mant << (23 - mantissa_bits)));
+}
+
+FUSIONRT_CODEC_INLINE float nvfp4_scale(uint8_t encoded) {
+    // The FP4 grid stores twice the E2M1 value, so halve the scale.
+    const unsigned u = encoded & 127u;
+    if (encoded == 127u) return 0.f; // Match ggml's unsigned scale decoder.
+    const unsigned exp = u >> 3, mant = u & 7;
+    return exp ? float_bits(((exp + 119) << 23) | (mant << 20)) : mant * (1.f / 1024);
+}
+
+FUSIONRT_CODEC_INLINE float e8m0_half(uint8_t exponent) {
+    const uint32_t bits = exponent < 2 ? 0x00200000u << exponent :
+        static_cast<uint32_t>(exponent - 1) << 23;
+    return float_bits(bits);
 }
 
 FUSIONRT_CODEC_INLINE int signed_byte(unsigned n) {
@@ -100,7 +137,7 @@ constexpr bool has_weight_codec_int8(DType format) {
     switch (format) {
         case DType::PTQ1_0: case DType::PQ2_0: case DType::Q2_0:
         case DType::TQ1_0: case DType::TQ2_0: case DType::IQ4_NL:
-        case DType::IQ4_XS: case DType::MXFP4: return true;
+        case DType::IQ4_XS: case DType::MXFP4: case DType::Q8_K: case DType::IQ1_S: return true;
         default: return false;
     }
 }
@@ -127,7 +164,36 @@ struct WeightCodec {
         const int offset = Format == DType::IQ4_XS ? 8 + word / 8 * 16 : Format == DType::MXFP4 ? 1 : 2;
         return (codec_detail::le32(b + offset + word % 4 * 4) >> (4 * (word / 4 % 2))) & 0x0f0f0f0fu;
     }
-    static constexpr int kMmqScaleSize = Format == DType::Q3_K || Format == DType::IQ2_XS || Format == DType::IQ2_S ? 16 : 32;
+    static constexpr bool kFloatOnly = dtype_is_fp8(Format);
+    static constexpr bool kNvfp4 = Format == DType::NVFP4 || Format == DType::NVFP4_SCALED;
+    static constexpr int kMmqScaleSize = Format == DType::Q3_K || Format == DType::IQ2_XS ||
+        Format == DType::IQ2_S || Format == DType::IQ1_M || kNvfp4 ? 16 : 32;
+
+    static FUSIONRT_CODEC_INLINE unsigned iq1_word(const uint8_t* b, int sub, int word) {
+        using namespace codec_detail;
+        const int group = sub * 4 + word / 2;
+        unsigned high, low;
+        int delta;
+        if constexpr (Format == DType::IQ1_S) {
+            const unsigned bits = le16(b + 34 + sub * 2);
+            high = (bits >> (3 * (word / 2))) & 7;
+            low = b[2 + group];
+            delta = bits & 0x8000 ? -1 : 1;
+        } else {
+            const unsigned bits = b[32 + group / 2] >> (4 * (group % 2));
+            high = bits & 7;
+            low = b[group];
+            delta = bits & 8 ? -1 : 1;
+        }
+        const unsigned index = low | (high << 8);
+        const unsigned packed = iq1_grid[index / 2] >> (16 * (index % 2) + 8 * (word % 2));
+        unsigned result = 0;
+        for (int j = 0; j < 4; ++j) {
+            const int q = static_cast<int>((packed >> (2 * j)) & 3) - 1;
+            result |= static_cast<unsigned>(static_cast<uint8_t>(8 * q + delta)) << (8 * j);
+        }
+        return result;
+    }
 
     static FUSIONRT_CODEC_INLINE float codebook_scale(const uint8_t* b, int sub, int half_index) {
         using namespace codec_detail;
@@ -137,6 +203,16 @@ struct WeightCodec {
             const int low = (b[96 + group % 8] >> (4 * (group / 8))) & 15;
             const int high = (b[104 + group % 4] >> (2 * (group / 4))) & 3;
             return half(b + 108) * ((low | (high << 4)) - 32);
+        } else if constexpr (Format == DType::IQ1_M) {
+            const auto* sc = b + 48;
+            const auto bits = static_cast<uint16_t>((le16(sc) >> 12) | ((le16(sc + 2) >> 8) & 0xf0) |
+                ((le16(sc + 4) >> 4) & 0xf00) | (le16(sc + 6) & 0xf000));
+            const unsigned local = le16(sc + (sub / 2) * 2) >> (6 * (sub % 2) + 3 * half_index);
+            return half_bits(bits) * (1 + 2 * (local & 7)) * 0.125f;
+        } else if constexpr (kNvfp4) {
+            const float d = nvfp4_scale(b[sub * 2 + half_index]);
+            if constexpr (Format == DType::NVFP4_SCALED) return d * float_bits(le32(b + 36));
+            else return d;
         } else if constexpr (Format == DType::IQ2_XS || Format == DType::IQ2_S) {
             constexpr int scales = Format == DType::IQ2_S ? 74 : 66;
             return half(b) * (0.5f + ((b[scales + sub] >> (4 * half_index)) & 15)) * 0.25f;
@@ -156,6 +232,17 @@ struct WeightCodec {
             const unsigned low = (le32(b + 32 + (sub / 4) * 32 + word * 4) >> (2 * (sub % 4))) & 0x03030303u;
             const unsigned high = (le32(b + word * 4) >> sub) & 0x01010101u;
             return (low + (high << 2) + 0x7c7c7c7cu) ^ 0x80808080u;
+        } else if constexpr (Format == DType::IQ1_M) {
+            return iq1_word(b, sub, word);
+        } else if constexpr (kNvfp4) {
+            const unsigned bytes = le32(b + 4 + sub * 16 + (word / 4) * 8 + (word % 2) * 4);
+            const unsigned shift = (word / 2 % 2) * 4;
+            unsigned result = 0;
+            for (int j = 0; j < 4; ++j) {
+                const auto q = kvalues_fp4[(bytes >> (8 * j + shift)) & 15];
+                result |= static_cast<unsigned>(static_cast<uint8_t>(q)) << (8 * j);
+            }
+            return result;
         } else {
             unsigned grid, signs;
             if constexpr (Format == DType::IQ2_XXS) {
@@ -195,7 +282,11 @@ struct WeightCodec {
         else if constexpr (Format == DType::TQ1_0) return {half(b + 52)};
         else if constexpr (Format == DType::TQ2_0) return {half(b + 64)};
         else if constexpr (Format == DType::MXFP4) return {e8m0_half(b[0])};
-        else if constexpr (Format == DType::IQ4_XS) {
+        else if constexpr (Format == DType::Q8_K) return {float_bits(le32(b))};
+        else if constexpr (Format == DType::IQ1_S) {
+            const unsigned scale = le16(b + 34 + (i / 32) * 2) >> 12;
+            return {half(b) * (1 + 2 * (scale & 7)) * 0.125f};
+        } else if constexpr (Format == DType::IQ4_XS) {
             const int group = i / 32;
             const int low = (b[4 + group / 2] >> (4 * (group % 2))) & 15;
             const int high = (le16(b + 2) >> (2 * group)) & 3;
@@ -208,6 +299,8 @@ struct WeightCodec {
         if constexpr (!kHasInt8Sub32) {
             const auto word = mmq_codebook_word(b, i / 32, i / 4 % 8);
             return signed_byte(word >> (8 * (i % 4)));
+        } else if constexpr (Format == DType::Q8_K || Format == DType::IQ1_S) {
+            return signed_byte(int8_word(b, i / 32, i / 4 % 8) >> (8 * (i % 4)));
         } else if constexpr (Format == DType::IQ4_NL) {
             return kvalues_iq4nl[nibble(b + 2, i)];
         } else if constexpr (Format == DType::IQ4_XS) {
@@ -236,7 +329,8 @@ struct WeightCodec {
     }
 
     static FUSIONRT_CODEC_INLINE float value(const uint8_t* b, int i) {
-        return group_params(b, i).scale * static_cast<float>(quant(b, i));
+        if constexpr (kFloatOnly) return codec_detail::fp8_value<Format>(*b);
+        else return group_params(b, i).scale * static_cast<float>(quant(b, i));
     }
 
 #ifdef __CUDACC__
@@ -282,6 +376,10 @@ struct WeightCodec {
         } else if constexpr (Format == DType::PQ2_0 || Format == DType::Q2_0) {
             const unsigned q = b[2 + sub * 8 + word];
             return signed_two_bit_word(q | (q << 6) | (q << 12) | (q << 18));
+        } else if constexpr (Format == DType::Q8_K) {
+            return le32(b + 4 + i);
+        } else if constexpr (Format == DType::IQ1_S) {
+            return iq1_word(b, sub, word);
         } else {
             const auto indices = nibble_word(b, sub * 8 + word);
             const auto* grid = nibble_grid();
@@ -298,7 +396,7 @@ struct WeightCodec {
     }
 
 #ifdef __CUDACC__
-    static constexpr int kWarpBlockLanes = Format == DType::PTQ1_0 ? 8 : 32;
+    static constexpr int kWarpBlockLanes = kFloatOnly ? 1 : Format == DType::PTQ1_0 ? 8 : 32;
 
     // Each lane unpacks the weights that share a packed byte or sub-block scale.
     // The caller reduces across the warp after accumulating the row's blocks.

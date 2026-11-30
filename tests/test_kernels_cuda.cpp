@@ -710,10 +710,9 @@ static void test_cuda_compressed_attention(CudaContext& ctx, DType dtype) {
             CudaKvPool pool;
             CudaKvPool::Table pages;
             pool.ensure(ctx, std::span(&cache, 1), pages, 0, seq);
-            const auto blocks = kKvPageTokens * ks / 32;
-            const auto value_block = dtype == DType::K8V4 ? sizeof(BlockQ4_0) : sizeof(BlockQ8_0);
-            if (cache.plane_bytes != blocks * sizeof(BlockQ8_0) ||
-                pool.bytes() != 2 * blocks * (sizeof(BlockQ8_0) + value_block))
+            const auto elements = kKvPageTokens * ks;
+            if (cache.plane_bytes != row_nbytes(kv_key_dtype(dtype), elements) ||
+                pool.bytes() != 2 * kv_row_nbytes(dtype, elements))
                 throw std::runtime_error("Compressed KV page byte budget");
 
             cuda_ops::batched_qk_norm_rope_kv_append_f32(q.ptr<float>(), k.ptr<float>(), v.ptr<float>(),
@@ -741,7 +740,7 @@ static void test_cuda_compressed_attention(CudaContext& ctx, DType dtype) {
                 const double cosine = dot / std::sqrt(aa * bb), rmse = std::sqrt(sse / count);
                 min_cosine = std::min(min_cosine, cosine);
                 max_rmse = std::max(max_rmse, rmse);
-                if (!(cosine > 0.995 && rmse < 0.03))
+                if (!(cosine > (dtype == DType::K4V4 ? 0.99 : 0.995) && rmse < 0.03))
                     throw std::runtime_error(std::string(dtype_name(dtype)) + " " + path + " hd=" + std::to_string(hd) +
                         " rows=" + std::to_string(rows) + " cosine=" + std::to_string(cosine) +
                         " RMSE=" + std::to_string(rmse));
@@ -757,18 +756,9 @@ static void test_cuda_compressed_attention(CudaContext& ctx, DType dtype) {
                                             hd, 0, scale, ctx.stream());
             const auto online = compare(causal, seq, "online prefill");
             // A single visible token returns the value of that head without mixing rows.
-            std::vector<float> first_value(ks);
-            if (dtype == DType::K8V4) {
-                std::vector<BlockQ4_0> blocks_v(ks / 32);
-                quantize_row_q4_0(hv.data<float>(), blocks_v.data(), ks);
-                dequantize_row_q4_0(blocks_v.data(), first_value.data(), ks);
-            } else {
-                std::vector<BlockQ8_0> blocks_v(ks / 32);
-                quantize_row_q8_0(hv.data<float>(), blocks_v.data(), ks);
-                dequantize_row_q8_0(blocks_v.data(), first_value.data(), ks);
-            }
+            const auto first_value = model_io::to_f32_host(model_io::quantize_host_matrix(hv, kv_value_dtype(dtype)));
             for (int h = 0; h < nkv; ++h) {
-                const auto* expected = first_value.data() + h * hd;
+                const auto* expected = first_value.data<float>() + h * hd;
                 const auto* actual = online.data<float>() + h * (nq / nkv) * hd;
                 expect_close({actual, actual + hd}, {expected, expected + hd}, 4e-4, 1e-3, "Compressed single-token value");
             }
@@ -784,6 +774,19 @@ static void test_cuda_compressed_attention(CudaContext& ctx, DType dtype) {
             cuda_ops::gqa_prefill_causal_f32(q.ptr<float>(), nullptr, nullptr, out.ptr<float>(), seq,
                 nq, nkv, hd, 0, seq, scale, ctx.stream(), qs, dtype, cache, 0, false);
             compare(bidirectional, seq, "bidirectional prefill");
+
+            HostTensor image({4, 2}, DType::I32);
+            for (int row = 0; row < 4; ++row) {
+                image.data<int32_t>()[2 * row] = start;
+                image.data<int32_t>()[2 * row + 1] = start + 4;
+            }
+            const auto bounds = ctx.upload(image, false);
+            cuda_ops::gqa_prefill_causal_f32(query, k.ptr(), v.ptr(), out.ptr<float>(), 4,
+                nq, nkv, hd, start, seq, scale, ctx.stream(), qs, DType::F32, {}, window, true, bounds.ptr<int>());
+            const auto image_ref = ctx.download(out);
+            cuda_ops::gqa_prefill_causal_f32(query, nullptr, nullptr, out.ptr<float>(), 4,
+                nq, nkv, hd, start, seq, scale, ctx.stream(), qs, dtype, cache, window, true, bounds.ptr<int>());
+            compare(image_ref, 4, "image mask with SWA");
 
             const auto verify = reference(start, 4, window, true);
             cuda_ops::batched_qk_norm_rope_kv_append_f32(query, nullptr, nullptr,
@@ -807,7 +810,133 @@ static void test_cuda_compressed_attention(CudaContext& ctx, DType dtype) {
     }
 }
 
+static void test_cuda_kv_cache_contents(CudaContext& ctx) {
+    constexpr int nq = 16, nkv = 8, hd = 128, seq = kKvPageTokens + 3, splits = 8;
+    constexpr int qs = nq * hd, ks = nkv * hd, page_elements = kKvPageTokens * ks;
+    std::mt19937_64 rng(903);
+    const auto q = rand_f32({seq, qs}, rng, 1.f);
+    const auto k = rand_f32({seq, ks}, rng, 1.f);
+    const auto v = rand_f32({seq, ks}, rng, 0.25f);
+    auto& arena = ctx.scratch_arena();
+    auto rewind = arena.scoped_rewind();
+    const auto norm = ctx.upload(make_ones_f32({hd}), false);
+    const auto dv = ctx.upload(v, false);
+    const auto partial = arena.alloc_tensor({nq, splits, hd}, DType::F32);
+    const auto stats = arena.alloc_tensor({nq, splits, 2}, DType::F32);
+    const auto out = arena.alloc_tensor({nq, hd}, DType::F32);
+    HostTensor rotated;
+    for (const auto dtype : {DType::F32, DType::F16, DType::BF16, DType::F8_E4M3,
+                             DType::Q8_0, DType::K8V4, DType::K4V4}) {
+        auto frame = arena.scoped_rewind();
+        const auto cache = make_cuda_kv_view(arena, dtype, seq, nkv, hd);
+        CudaKvPool pool;
+        CudaKvPool::Table table;
+        pool.ensure(ctx, std::span(&cache, 1), table, 0, seq);
+        const auto dq = ctx.upload(q, false), dk = ctx.upload(k, false);
+        cuda_ops::batched_qk_norm_rope_kv_append_f32(dq.ptr<float>(), dk.ptr<float>(), dv.ptr<float>(),
+            norm.ptr<float>(), norm.ptr<float>(), nullptr, nullptr, kKvPageTokens, nq, nkv, hd, hd, 0, seq,
+            1000000.f, 1e-6f, true, ctx.stream(), qs, ks, ks, nullptr, dtype, cache);
+        for (int pos = kKvPageTokens; pos < seq; ++pos) {
+            cuda_ops::fused_qk_norm_rope_kv_append_f32(dq.ptr<float>() + pos * qs, dk.ptr<float>() + pos * ks,
+                dv.ptr<float>() + pos * ks, norm.ptr<float>(), norm.ptr<float>(), nullptr, nullptr, nq, nkv, hd,
+                hd, nullptr, pos, seq, 1000000.f, 1e-6f, true, ctx.stream(), nullptr, dtype, cache);
+        }
+        if (dtype == DType::F32) rotated = ctx.download(dk);
+        auto expected_k = model_io::quantize_host_matrix(rotated, kv_key_dtype(dtype));
+        auto expected_v = model_io::quantize_host_matrix(v, kv_value_dtype(dtype));
+        size_t rounding_ties = 0;
+        std::array<uint8_t*, 2> pages{};
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(pages.data(), cache.pages, sizeof(pages), cudaMemcpyDeviceToHost, ctx.stream()));
+        FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        for (int page = 0; page < static_cast<int>(pages.size()); ++page) {
+            std::vector<uint8_t> bytes(cache.page_bytes());
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(bytes.data(), pages[page], bytes.size(), cudaMemcpyDeviceToHost, ctx.stream()));
+            FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            const auto check_plane = [&](HostTensor& expected, const HostTensor& input, size_t offset) {
+                const auto type = expected.desc.dtype;
+                const auto row_bytes = row_nbytes(type, hd);
+                for (int t = 0; t < std::min(kKvPageTokens, seq - page * kKvPageTokens); ++t) {
+                    for (int h = 0; h < nkv; ++h) {
+                        const int row = (page * kKvPageTokens + t) * nkv + h;
+                        auto* ref = expected.storage.data() + row * row_bytes;
+                        const auto* source = input.data<float>() + row * hd;
+                        const auto* plane = bytes.data() + offset;
+                        const auto require = [&](bool ok) {
+                            if (!ok) throw std::runtime_error(std::string(dtype_name(dtype)) + " stored KV differs from CPU encoding, row=" +
+                                std::to_string(row) + (offset ? " V" : " K"));
+                        };
+                        if (type == DType::Q8_0 || type == DType::Q4_0) {
+                            const size_t payload = type == DType::Q4_0 ? 16 : 32;
+                            const int group = (h * kKvPageTokens + t) * (hd / 32);
+                            const auto* scales = plane + (page_elements / 32) * payload;
+                            for (int b = 0; b < hd / 32; ++b) {
+                                auto* block = ref + b * (payload + 2);
+                                const auto* scale = scales + 2 * (group + b);
+                                const auto* packed = plane + payload * (group + b);
+                                const auto* x = source + 32 * b;
+                                const float peak = *std::max_element(x, x + 32, [](float a, float c) {
+                                    return std::abs(a) < std::abs(c);
+                                });
+                                const bool q4 = type == DType::Q4_0;
+                                const double ideal_scale = q4 ? peak / -8.0 : std::abs(peak) / 127.0;
+                                // Division vs reciprocal-multiply can straddle a rounding boundary.
+                                if (std::memcmp(scale, block, 2) != 0) {
+                                    uint16_t actual_bits, ref_bits;
+                                    std::memcpy(&actual_bits, scale, 2);
+                                    std::memcpy(&ref_bits, block, 2);
+                                    const auto ae = std::abs(fp16_to_fp32(actual_bits) - ideal_scale);
+                                    const auto ee = std::abs(fp16_to_fp32(ref_bits) - ideal_scale);
+                                    require(ae <= ee + std::abs(ideal_scale) * 2e-7);
+                                    ++rounding_ties;
+                                }
+                                if (std::memcmp(packed, block + 2, payload) != 0) {
+                                    const auto code = [&](const uint8_t* p, int i) -> int {
+                                        return q4 ? (p[i % 16] >> (4 * (i / 16)) & 15) - 8 : static_cast<int8_t>(p[i]);
+                                    };
+                                    for (int i = 0; i < 32; ++i) {
+                                        const auto actual = code(packed, i), ref_code = code(block + 2, i);
+                                        if (actual == ref_code) continue;
+                                        require(std::abs(actual - ref_code) == 1 && ideal_scale != 0 &&
+                                                std::abs(x[i] / ideal_scale - (actual + ref_code) * 0.5) <= 2e-5);
+                                        ++rounding_ties;
+                                    }
+                                }
+                                // Decode must agree when both sides consume the same rounded values.
+                                std::memcpy(block, scale, 2);
+                                std::memcpy(block + 2, packed, payload);
+                            }
+                        } else {
+                            require(std::memcmp(plane + (t * nkv + h) * row_bytes, ref, row_bytes) == 0);
+                        }
+                    }
+                }
+            };
+            check_plane(expected_k, rotated, 0);
+            check_plane(expected_v, v, cache.plane_bytes);
+        }
+        const auto key_f32 = ctx.upload(model_io::to_f32_host(expected_k), false);
+        const auto val_f32 = ctx.upload(model_io::to_f32_host(expected_v), false);
+        for (const int length : {46, kKvPageTokens + 1, seq}) {
+            const auto* query = dq.ptr<float>() + (length - 1) * qs;
+            const float scale = 1.f / std::sqrt(static_cast<float>(hd));
+            cuda_ops::gqa_splitk_decode_f32(query, key_f32.ptr(), val_f32.ptr(), out.ptr<float>(),
+                partial.ptr<float>(), stats.ptr<float>(), nq, nkv, hd, nullptr, length, seq, scale, splits,
+                ctx.stream(), true, DType::F32);
+            const auto expected = ctx.download(out);
+            cuda_ops::gqa_splitk_decode_f32(query, nullptr, nullptr, out.ptr<float>(),
+                partial.ptr<float>(), stats.ptr<float>(), nq, nkv, hd, nullptr, length, seq, scale, splits,
+                ctx.stream(), true, dtype, nullptr, nullptr, cache);
+            const auto actual = ctx.download(out);
+            require_codec_close(dtype, "KV decode against the same dequantized values",
+                {actual.data<float>(), qs}, {expected.data<float>(), qs});
+        }
+        std::cout << "  [PASS] GQA 16:8 HD128 " << dtype_name(dtype) << ": KV encoding and decode, rounding ties="
+                  << rounding_ties << '\n';
+    }
+}
+
 void test_cuda_sliding_window(CudaContext& ctx) {
+    test_cuda_kv_cache_contents(ctx);
     constexpr int seq = 192, window = 32, nq = 4, nkv = 2, splits = 8;
     std::mt19937_64 rng(343);
     auto& arena = ctx.scratch_arena();
@@ -877,8 +1006,8 @@ void test_cuda_sliding_window(CudaContext& ctx) {
         arena.reset(mark);
     }
     std::cout << "  [PASS] SWA window 32, 192 tokens, online/tiled prefill and Split-KV decode vs FP32\n";
-    test_cuda_compressed_attention(ctx, DType::K8V4);
-    test_cuda_compressed_attention(ctx, DType::Q8_0);
+    for (const auto dtype : {DType::Q8_0, DType::K8V4, DType::K4V4, DType::BF16, DType::F8_E4M3})
+        test_cuda_compressed_attention(ctx, dtype);
 }
 
 void test_cuda_gemma_epilogues(CudaContext& ctx) {

@@ -71,15 +71,15 @@ static CUcontext stream_context(cudaStream_t stream) {
 }
 
 void CudaContext::set_kv_dtype(std::optional<DType> dtype) {
-    if (dtype && dtype != DType::F16 && dtype != DType::F32 && kv_key_dtype(*dtype) != DType::Q8_0) {
-        throw std::invalid_argument("CUDA KV cache supports F16, F32, Q8_0 and K8V4");
+    if (dtype && !is_kv_dtype(*dtype)) {
+        throw std::invalid_argument("CUDA KV cache supports F32, F16, BF16, F8_E4M3, Q8_0, K8V4 and K4V4");
     }
     kv_request_ = dtype;
 }
 
 CudaKvView make_cuda_kv_view(CudaArena& arena, DType dtype, int max_tokens, int kv_heads, int head_dim,
                              bool latent) {
-    if (kv_key_dtype(dtype) == DType::Q8_0 && head_dim % 32 != 0) {
+    if (kv_is_block_quantized(dtype) && head_dim % 32 != 0) {
         throw std::invalid_argument(std::string(dtype_name(dtype)) + " KV requires a head dimension divisible by 32");
     }
     const int pages = 1 + (max_tokens - 1) / kKvPageTokens;
@@ -714,7 +714,22 @@ void CudaContext::upload_into(const HostTensor& ht, Tensor& dst) {
     }
     dst.codec_tile_scale = 1.f;
     const auto type = ht.desc.dtype;
-    if (is_weight_codec_dtype(type) && !has_weight_codec_int8(type)) {
+    if (type == DType::IQ1_M || type == DType::NVFP4_SCALED) {
+        visit_weight_codec(type, [&]<class Codec> {
+            if constexpr (!Codec::kFloatOnly) {
+                float bound = 0.f;
+                for (size_t block = 0; block < packed.size(); block += Codec::kBlockBytes) {
+                    for (int i = 0; i < Codec::kBlockSize; i += Codec::kMmqScaleSize) {
+                        const float d = std::abs(Codec::group_params(packed.data() + block, i).scale);
+                        bound = std::max(bound, d);
+                    }
+                }
+                // Keep wide-range weights representable in the temporary FP16 tile.
+                if (std::isfinite(bound) && bound > 65504.f / 16)
+                    dst.codec_tile_scale = std::exp2(std::ceil(std::log2(bound / (65504.f / 16))));
+            }
+        });
+    } else if (is_weight_codec_dtype(type) && !has_weight_codec_int8(type) && !dtype_is_fp8(type) && type != DType::NVFP4) {
         const size_t stride = dtype_type_size(type);
         const size_t scale_offset = type == DType::Q3_K ? 108 : 0;
         constexpr float coefficient_bound = 2048.f;

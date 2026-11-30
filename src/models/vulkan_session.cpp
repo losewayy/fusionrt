@@ -29,8 +29,8 @@ void VulkanSessionManager::allocate_dense(VkContext& ctx, const DenseGQAConfig& 
     }
     const std::vector<int64_t> shape{cfg.max_seq_len, cfg.num_key_value_heads, cfg.head_dim};
     auto& arena = ctx.weight_arena();
-    dense_kv_.push_back({arena.alloc_tensor(shape, dtype, "vk_kc"),
-                         arena.alloc_tensor(shape, dtype, "vk_vc")});
+    dense_kv_.push_back({arena.alloc_tensor(shape, kv_key_dtype(dtype), "vk_kc"),
+                         arena.alloc_tensor(shape, kv_value_dtype(dtype), "vk_vc"), {}, true, dtype});
 }
 
 void VulkanSessionManager::allocate_gdn(VkContext& ctx, const GatedDeltaNetConfig& cfg, int conv_dim) {
@@ -121,7 +121,7 @@ bool VulkanSessionManager::adjust_elasticity(VkContext& ctx, const VulkanModelWe
                                             bool fresh_prompt, bool full_reset) {
     if (!ctx.device_profile().elastic_vram) return false;
     const bool dynamic = weights.has_dynamic_expert_cache();
-    const auto dtype = dense_kv_.empty() ? DType::F32 : dense_kv_.front().key.dtype;
+    const auto dtype = dense_kv_.empty() ? DType::F32 : dense_kv_.front().dtype;
     const bool quantizable = fresh_prompt && initial_dtype_ == DType::F16 && !dense_kv_.empty() &&
         std::all_of(dense_kv_.begin(), dense_kv_.end(), [dtype](const auto& kv) {
             return kv.key.vk_buffer && kv.key.shape[2] % 32 == 0 && kv.key.dtype == dtype && kv.value.dtype == dtype;
@@ -138,7 +138,11 @@ bool VulkanSessionManager::adjust_elasticity(VkContext& ctx, const VulkanModelWe
     if (changed_kv) {
         // Keep the F16 reservation in the weight arena so recovery can restore the original views.
         auto views = dense_kv_;
-        for (auto& kv : views) kv.key.dtype = kv.value.dtype = next->kv_dtype;
+        for (auto& kv : views) {
+            kv.dtype = next->kv_dtype;
+            kv.key.dtype = kv_key_dtype(kv.dtype);
+            kv.value.dtype = kv_value_dtype(kv.dtype);
+        }
         reset_state(ctx, views);
         ctx.invalidate_replay();
         dense_kv_.swap(views);

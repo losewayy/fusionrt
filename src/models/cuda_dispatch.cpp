@@ -179,8 +179,9 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
     }
     const bool allow_prefill = use_fused && !verify;
     const bool codec_int8 = has_weight_codec_int8(w.dtype);
-    const bool mmq = (allow_codebook_mmq || codec_int8) && use_codec_mmq(ctx, M, allow_prefill);
-    const bool fused_rotation = (allow_codebook_mmq || codec_int8) &&
+    const bool can_mmq = !dtype_is_fp8(w.dtype) && (allow_codebook_mmq || codec_int8);
+    const bool mmq = can_mmq && use_codec_mmq(ctx, M, allow_prefill);
+    const bool fused_rotation = can_mmq &&
         use_hadamard_q8_1(ctx, w, M, use_fused, verify);
     if (observed) observed->fused_rotation = fused_rotation;
     if (mmq && fused_rotation && w.dtype == DType::PTQ1_0 && K % 128 == 0 &&
@@ -230,7 +231,7 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
             auto* scratch = bytes ? static_cast<int*>(arena.alloc(bytes)) : nullptr;
             CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
             cuda_ops::codec_gemv_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), scratch, quantize_rows,
-                                      use_fused && ctx.info().sm_major == 12);
+                                      use_fused);
         }
         arena.reset(mark);
         return;
@@ -470,7 +471,8 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     const bool tuned_experts = prefill_mmq(gpu_gate_up_w.dtype) && prefill_mmq(gpu_down_w.dtype) &&
         (!gpu_up_w.data || prefill_mmq(gpu_up_w.dtype));
     const auto supports_group = [](const Tensor& w) {
-        return !w.hadamard_block && (prefill_mmq(w.dtype) || is_weight_codec_dtype(w.dtype) || w.dtype == DType::Q2_K);
+        return !w.hadamard_block && !dtype_is_fp8(w.dtype) &&
+            (prefill_mmq(w.dtype) || is_weight_codec_dtype(w.dtype) || w.dtype == DType::Q2_K);
     };
     bool group_hot = allow_grouped && use_fused && M >= batch_min && base > 0 && topk_idx.numel() <= INT_MAX &&
         H % 256 == 0 && I % 256 == 0 && !gate_scale.data && !up_scale.data &&

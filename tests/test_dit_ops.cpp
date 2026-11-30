@@ -4,6 +4,7 @@
 
 #include "fusionrt/cuda_kernels.h"
 #include "fusionrt/weight_codec.h"
+#include "extended_codec_fixture.h"
 
 #include <algorithm>
 #include <array>
@@ -198,8 +199,10 @@ WeightFixture make_weight(DType dtype, int N, int K, bool reference = true) {
                 if (dtype == DType::MXFP4) block[0] = 122 + static_cast<uint8_t>(b % 4);
                 else {
                     const uint16_t scale = fp32_to_fp16((1.0f + static_cast<float>(b % 5)) / 512.0f);
-                    block[scale_offset] = static_cast<uint8_t>(scale);
-                    block[scale_offset + 1] = static_cast<uint8_t>(scale >> 8);
+                    if (!fusionrt::test::set_extended_codec_scales(dtype, block, scale, b)) {
+                        block[scale_offset] = static_cast<uint8_t>(scale);
+                        block[scale_offset + 1] = static_cast<uint8_t>(scale >> 8);
+                    }
                 }
                 Codec::dequant_block(block, result.reference.data() + b * Codec::kBlockSize);
             }

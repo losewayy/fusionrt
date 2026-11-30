@@ -242,6 +242,10 @@ void load_codec_grid(int dtype) {
         case DTYPE_IQ2_S:
             for (uint i = lane; i < iq2s_grid.length(); i += step) codec_grid[i] = iq2s_grid[i];
             break;
+        case DTYPE_IQ1_S:
+        case DTYPE_IQ1_M:
+            for (uint i = lane; i < iq1_grid.length(); i += step) codec_grid[i].x = iq1_grid[i];
+            break;
         case DTYPE_IQ3_XXS:
             for (uint i = lane; i < iq3xxs_grid.length(); i += step) codec_grid[i].x = iq3xxs_grid[i];
             break;
@@ -314,9 +318,50 @@ WeightSample weight_sample_iq2_s(uint b, uint i) {
     return WeightSample(codec_grid_byte(grid[i / 4u % 2u], i) * codec_sign(read_u8(b + 34u + sub), i % 8u), factor, 0.0);
 }
 
+WeightSample weight_sample_iq1(int dtype, uint b, uint i) {
+    const uint group = i / 8u;
+    uint index;
+    bool negative;
+    float scale;
+    if (dtype == DTYPE_IQ1_S) {
+        const uint high = read_u16(b + 34u + (i / 32u) * 2u);
+        index = read_u8(b + 2u + group) | (((high >> (3u * (group % 4u))) & 7u) << 8u);
+        negative = (high & 0x8000u) != 0u;
+        scale = codec_mul(read_f16(b), float(1u + 2u * ((high >> 12u) & 7u)) * 0.125);
+    } else {
+        const uint high = read_u8(b + 32u + group / 2u) >> (4u * (group % 2u));
+        index = read_u8(b + group) | ((high & 7u) << 8u);
+        negative = (high & 8u) != 0u;
+        const uint scales = b + 48u;
+        const uint fp16 = (read_u16(scales) >> 12u) | ((read_u16(scales + 2u) >> 8u) & 0xf0u) |
+            ((read_u16(scales + 4u) >> 4u) & 0xf00u) | (read_u16(scales + 6u) & 0xf000u);
+        const uint s = (read_u16(scales + 2u * (i / 64u)) >> (3u * (i / 16u % 4u))) & 7u;
+        scale = codec_mul(unpackHalf2x16(fp16).x, float(1u + 2u * s) * 0.125);
+    }
+    const uint word = codec_grid[index / 2u].x;
+    const int q = int(bitfieldExtract(word, int(16u * (index % 2u) + 2u * (i % 8u)), 2)) - 1;
+    return WeightSample(8 * q + (negative ? -1 : 1), scale, 0.0);
+}
+
+#include "float8.glsl"
+
 // Mirrors WeightCodec<Format>::value in fusionrt/weight_codec.h.
 WeightSample weight_sample_codec(int dtype, uint b, uint i) {
     switch (dtype) {
+        case DTYPE_IQ1_S:
+        case DTYPE_IQ1_M: return weight_sample_iq1(dtype, b, i);
+        case DTYPE_Q8_K: return WeightSample(read_i8(b + 4u + i), uintBitsToFloat(read_u32(b)), 0.0);
+        case DTYPE_NVFP4:
+        case DTYPE_NVFP4_SCALED: {
+            const uint sub = i / 16u;
+            const uint s = read_u8(b + sub);
+            const uint exp = (s >> 3u) & 15u, mant = s & 7u;
+            const float d = s == 127u ? 0.0 : exp == 0u ? float(mant) * (1.0 / 1024.0) :
+                uintBitsToFloat(((exp + 119u) << 23u) | (mant << 20u));
+            const uint byte = read_u8(b + 4u + sub * 8u + i % 8u);
+            return WeightSample(kvalues_fp4[(byte >> (4u * (i / 8u % 2u))) & 15u],
+                dtype == DTYPE_NVFP4_SCALED ? d * uintBitsToFloat(read_u32(b + 36u)) : d, 0.0);
+        }
         case DTYPE_Q3_K: {
             uint group = i / 16u;
             uint low = (read_u8(b + 96u + group % 8u) >> (4u * (group / 8u))) & 15u;
@@ -413,6 +458,7 @@ float dequantize_iq2_s(uint b, uint i) {
 }
 
 float dequantize_weight_codec(int dtype, uint b, uint i) {
+    if (dtype == DTYPE_F8_E4M3 || dtype == DTYPE_F8_E5M2) return fp8_value(read_u8(b), dtype == DTYPE_F8_E4M3);
     const WeightSample v = weight_sample_codec(dtype, b, i);
     if (dtype == DTYPE_MXFP4) return dequantize_mxfp4(v);
     return codec_mul(v.scale, float(v.q));
@@ -715,7 +761,7 @@ vec4 dequantize_codec_block(int dtype, uint b, uint lane) {
                         values[j] = codec_mul(scale, float(kvalues_iq4nl[read_nibble(b + 8u + group * 16u, i % 32u)]));
                         break;
                     }
-                    default: values[j] = 0.0; break;
+                    default: values[j] = dequantize_weight_codec(dtype, b, i); break;
                 }
             }
             break;

@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 
 layout(local_size_x = 64) in;
 
@@ -20,8 +21,6 @@ layout(push_constant) uniform Push {
     float scale;
 } pc;
 
-const int F32 = 0;
-const int F16 = 1;
 const int LANES = 64;
 const int MAX_HEAD_DIM = 512;
 const int VALUES_PER_LANE = MAX_HEAD_DIM / LANES;
@@ -32,29 +31,7 @@ shared vec4 tile_weights;
 shared float previous_weight;
 shared float mass;
 
-uint cache_word(uint i, bool value) {
-    return value ? v_cache[i] : k_cache[i];
-}
-
-uint head_bytes(uint dim) {
-    if (pc.kv_dtype == F32) return 4u * dim;
-    if (pc.kv_dtype == F16) return 2u * dim;
-    return (dim / 32u) * 34u;
-}
-
-float cache_element(uint base, uint d, bool value) {
-    if (pc.kv_dtype == F32) return uintBitsToFloat(cache_word((base >> 2) + d, value));
-    if (pc.kv_dtype == F16) {
-        uint halfword = (base >> 1) + d;
-        return unpackHalf2x16(cache_word(halfword >> 1, value))[halfword & 1u];
-    }
-
-    uint block = base + (d / 32u) * 34u;
-    float scale = unpackHalf2x16(cache_word(block >> 2, value))[(block >> 1) & 1u];
-    uint b = block + 2u + d % 32u;
-    int quant = bitfieldExtract(int(cache_word(b >> 2, value)), int((b & 3u) * 8u), 8);
-    return float(quant) * scale;
-}
+#include "kv_cache.glsl"
 
 void main() {
     int qh = int(gl_WorkGroupID.x);
@@ -63,9 +40,10 @@ void main() {
     if (m >= pc.M || qh >= pc.num_q_heads) return;
 
     int kvh = qh / (pc.num_q_heads / pc.num_kv_heads);
-    uint bytes = head_bytes(uint(pc.head_dim));
-    uint kv_stride = uint(pc.num_kv_heads) * bytes;
-    uint kv_offset = uint(kvh) * bytes;
+    const int key_format = kv_format(pc.kv_dtype, false), value_format = kv_format(pc.kv_dtype, true);
+    const uint key_bytes = kv_head_bytes(uint(pc.head_dim), key_format);
+    const uint value_bytes = kv_head_bytes(uint(pc.head_dim), value_format);
+    const uint key_stride = uint(pc.num_kv_heads) * key_bytes, value_stride = uint(pc.num_kv_heads) * value_bytes;
     uint q_base = (uint(m) * uint(pc.num_q_heads) + uint(qh)) * uint(pc.head_dim);
 
     int pos = pc.start_pos + m;
@@ -85,12 +63,13 @@ void main() {
     // Reduce a few scores together and keep the running output in registers.
     for (int tile = first; tile < last; tile += KEY_TILE) {
         int keys = min(KEY_TILE, last - tile);
-        uint base = uint(tile) * kv_stride + kv_offset;
+        uint key_base = uint(tile) * key_stride + uint(kvh) * key_bytes;
+        uint value_base = uint(tile) * value_stride + uint(kvh) * value_bytes;
         vec4 dots = vec4(0.0);
         for (int k = 0; k < keys; ++k) {
             for (int i = 0; i < count; ++i) {
                 uint d = uint(lane + i * LANES);
-                dots[k] += query[i] * cache_element(base + uint(k) * kv_stride, d, false);
+                dots[k] += query[i] * kv_element(key_base + uint(k) * key_stride, d, false, key_format);
             }
         }
         partial[lane] = dots;
@@ -119,7 +98,7 @@ void main() {
             uint d = uint(lane + i * LANES);
             float result = previous_weight * acc[i];
             for (int k = 0; k < keys; ++k) {
-                result += tile_weights[k] * cache_element(base + uint(k) * kv_stride, d, true);
+                result += tile_weights[k] * kv_element(value_base + uint(k) * value_stride, d, true, value_format);
             }
             acc[i] = result;
         }

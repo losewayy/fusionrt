@@ -1,0 +1,78 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 1) readonly buffer W { uint w[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform Push { int M, N, K, dtype; } pc;
+layout(constant_id = 0) const int FORMAT = 3;
+
+#define FUSIONRT_MAINLINE_ONLY
+#include "../epilogue/codec_common.glsl"
+
+const uint TILE = 32u, WORDS = 8u, HALF_TILE = 16u;
+shared i8vec4 activations[TILE * WORDS];
+shared i8vec4 weights[TILE * WORDS];
+shared float a_scales[TILE], w_scales[TILE];
+shared ivec4 products[TILE * WORDS];
+
+void main() {
+    const uint m0 = gl_WorkGroupID.y * TILE, n0 = gl_WorkGroupID.x * TILE;
+    const uint tid = gl_LocalInvocationIndex, lane = gl_SubgroupInvocationID;
+    const uvec2 block = weight_block_layout(FORMAT);
+    const uint row_bytes = uint(pc.K) / block.x * block.y;
+    vec4 acc[2] = vec4[2](vec4(0.0), vec4(0.0));
+
+    for (uint k = 0u; k < uint(pc.K); k += TILE) {
+        for (uint r = gl_SubgroupID; r < TILE; r += 4u) {
+            const vec4 a = m0 + r < uint(pc.M) && lane < WORDS ? x[((m0 + r) * uint(pc.K) + k) / 4u + lane] : vec4(0.0);
+            const vec4 mag = abs(a);
+            const float peak = subgroupMax(max(max(mag.x, mag.y), max(mag.z, mag.w)));
+            const float multiplier = peak > 0.0 ? 127.0 / peak : 0.0;
+            if (lane < WORDS) activations[r * WORDS + lane] = i8vec4(ivec4(clamp(roundEven(a * multiplier), -127.0, 127.0)));
+            if (lane == 0u) a_scales[r] = peak * (1.0 / 127.0);
+        }
+        for (uint i = tid; i < TILE * WORDS; i += 128u) {
+            const uint col = n0 + i / WORDS;
+            const uint at = col * row_bytes + (k / block.x) * block.y;
+            const bool q8_k = FORMAT == DTYPE_Q8_K;
+            uint q = 0u;
+            float d = 0.0;
+            if (col < uint(pc.N)) {
+                q = read_u32(at + (q8_k ? 4u + k % block.x : 2u) + (i % WORDS) * 4u);
+                d = q8_k ? uintBitsToFloat(read_u32(at)) : read_f16(at);
+            }
+            weights[i] = i8vec4(ivec4(q << 24u, q << 16u, q << 8u, q) >> 24);
+            if (i % WORDS == 0u) w_scales[i / WORDS] = d;
+        }
+        barrier();
+        const uint row = gl_SubgroupID / 2u * HALF_TILE, col = gl_SubgroupID % 2u * HALF_TILE;
+        coopmat<int8_t, gl_ScopeSubgroup, HALF_TILE, TILE, gl_MatrixUseA> a;
+        coopmat<int8_t, gl_ScopeSubgroup, TILE, HALF_TILE, gl_MatrixUseB> b;
+        coopMatLoad(a, activations, row * WORDS, WORDS, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b, weights, col * WORDS, WORDS, gl_CooperativeMatrixLayoutColumnMajor);
+        coopmat<int, gl_ScopeSubgroup, HALF_TILE, HALF_TILE, gl_MatrixUseAccumulator> d =
+            coopMatMulAdd(a, b, coopmat<int, gl_ScopeSubgroup, HALF_TILE, HALF_TILE, gl_MatrixUseAccumulator>(0));
+        coopMatStore(d, products, row * WORDS + col / 4u, WORDS, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        for (uint j = 0u; j < 2u; ++j) {
+            const uint i = tid + 128u * j, c = i % WORDS * 4u;
+            const vec4 scales = vec4(w_scales[c], w_scales[c+1u], w_scales[c+2u], w_scales[c+3u]);
+            acc[j] = fma(vec4(products[i]), a_scales[i / WORDS] * scales, acc[j]);
+        }
+        barrier();
+    }
+    for (uint j = 0u; j < 2u; ++j) {
+        const uint i = tid + 128u * j;
+        const uint row = m0 + i / WORDS, col = n0 + i % WORDS * 4u;
+        if (row >= uint(pc.M)) continue;
+        for (uint c = 0u; c < 4u && col + c < uint(pc.N); ++c)
+            y[row * uint(pc.N) + col + c] = acc[j][c];
+    }
+}

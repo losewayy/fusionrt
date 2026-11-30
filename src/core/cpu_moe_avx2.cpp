@@ -302,7 +302,9 @@ auto visit_slow_basis(DType dtype, Visitor visit) -> decltype(visit.template ope
     switch (dtype) {
         case DType::Q4_1: return visit.template operator()<DType::Q4_1>();
         case DType::Q5_K: return visit.template operator()<DType::Q5_K>();
-#define FUSIONRT_SLOW_BASIS(name, id, block, bytes) case DType::name: return visit.template operator()<DType::name>();
+#define FUSIONRT_SLOW_BASIS(name, id, block, bytes) case DType::name: \
+    if constexpr (!dtype_is_fp8(DType::name)) return visit.template operator()<DType::name>(); \
+    else return nullptr;
         FUSIONRT_WEIGHT_CODEC_FORMATS(FUSIONRT_SLOW_BASIS)
 #undef FUSIONRT_SLOW_BASIS
         default: return nullptr;
