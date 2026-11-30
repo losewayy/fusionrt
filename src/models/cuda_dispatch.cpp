@@ -646,8 +646,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             reinterpret_cast<uint8_t*>(cold_order + topk_idx.numel()), cold_stride, base, batch_min,
             x_norm.ptr<float>(), topk_w.ptr<float>(), moe_out.ptr<float>(), observed) : std::vector<int32_t>{};
         const auto* cpu_indices = remaining.empty() ? host_indices : remaining.data();
-        const auto cpu_mode = !ctx.cpu_moe_q8() ? CpuMoeMode::ParallelF32 :
-            packed_decode ? CpuMoeMode::ParallelQ8 : CpuMoeMode::Parallel;
+        const auto cpu_mode = ctx.cpu_moe_q8() ? CpuMoeMode::ParallelQ8 : CpuMoeMode::ParallelF32;
         const int cold = cpu_moe_accumulate_layer(&ctx.cpu_workers(), ctx.cpu_moe_workspace(), cpu_gate_up_w,
             cpu_up_w, cpu_down_w, cpu_indices, host_weights, gpu_E, mapping ? 0 : base, M, K, host_x, host_out,
             cpu_mode, geglu,

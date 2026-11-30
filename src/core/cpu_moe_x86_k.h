@@ -26,11 +26,28 @@ struct QuantGroup {
     }
 };
 
-inline QuantGroup group(const BlockQ4_K& w, int part) {
+struct Q4KScales {
+    uint32_t scale0, scale1, min0, min1;
+
+    explicit Q4KScales(const BlockQ4_K& w) {
+        const uint32_t s0 = codec_detail::le32(w.scales), s1 = codec_detail::le32(w.scales + 4);
+        const uint32_t s2 = codec_detail::le32(w.scales + 8);
+        constexpr uint32_t lo4 = 0x0f0f0f0f, hi2 = 0x30303030;
+        scale0 = s0 & 0x3f3f3f3f;
+        scale1 = (s2 & lo4) | ((s0 >> 2) & hi2);
+        min0 = s1 & 0x3f3f3f3f;
+        min1 = ((s2 >> 4) & lo4) | ((s1 >> 2) & hi2);
+    }
+
+    int scale(int part) const { return ((part < 4 ? scale0 : scale1) >> ((part % 4) * 8)) & 63; }
+    int min(int part) const { return ((part < 4 ? min0 : min1) >> ((part % 4) * 8)) & 63; }
+};
+
+inline QuantGroup group(const BlockQ4_K& w, int part, const Q4KScales& meta) {
     const auto packed = load_bytes(w.qs + part / 2 * 32);
     const auto q = _mm256_and_si256(part & 1 ? _mm256_srli_epi16(packed, 4) : packed, _mm256_set1_epi8(15));
-    const auto sm = unpack_k_scale_min(w.scales, part);
-    return {q, _mm256_set1_epi32(sm & 63), static_cast<int>(sm >> 8), static_cast<int>(sm >> 8)};
+    const auto bias = meta.min(part);
+    return {q, _mm256_set1_epi32(meta.scale(part)), bias, bias};
 }
 
 inline QuantGroup group(const BlockQ5_K& w, int part) {
@@ -62,6 +79,14 @@ inline QuantGroup group(const BlockQ6_K& w, int part) {
 }
 
 template<class Block>
+auto weight_groups(const Block& block) {
+    if constexpr (std::is_same_v<Block, BlockQ4_K>)
+        return [&block, meta = Q4KScales(block)](int part) { return group(block, part, meta); };
+    else
+        return [&block](int part) { return group(block, part); };
+}
+
+template<class Block>
 float finish(const Block& w, const CpuQ8K& x, int sum, int bias) {
     if constexpr (!std::is_same_v<Block, BlockQ6_K>)
         return x.scale * (fp16_to_fp32(w.d) * sum - fp16_to_fp32(w.dmin) * bias);
@@ -77,8 +102,9 @@ void dot_k_rows(const uint8_t* row, const CpuQ8K* const* inputs, int cols, float
         const auto& w = blocks[i];
         __m256i acc[M]{};
         int bias[M]{};
+        const auto groups = weight_groups(w);
         for (int part = 0; part < 8; ++part) {
-            const auto q = group(w, part);
+            const auto q = groups(part);
             for (int m = 0; m < M; ++m) {
                 const auto& x = inputs[m][i];
                 const auto a = load_bytes(x.values + part * 32);

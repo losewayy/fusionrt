@@ -326,7 +326,61 @@ void test_hadamard_cpu() {
 }
 
 #ifdef FUSIONRT_ENABLE_CUDA
+static void test_cuda_cold_codec_batch(CudaContext& ctx) {
+    constexpr int H = 64, I = 64, E = 2, rows = 5;
+    constexpr CodecFixture fixture{DType::IQ4_NL, 32, 18, 0, 0};
+    const auto scratch = ctx.scratch_arena().scoped_rewind();
+    CudaSparseMoELayer layer;
+    layer.cfg.hidden_size = H;
+    layer.cfg.intermediate_size = I;
+    layer.cfg.num_experts = layer.cfg.top_k = E;
+    layer.cfg.gpu_resident_experts = 0;
+    layer.cfg.has_shared_expert = false;
+    layer.norm_w = ctx.upload(model_io::make_ones_f32({H}), false);
+    layer.router_w = ctx.upload(model_io::make_zeros_f32({E, H}), false);
+    layer.cpu_gate_up_w = packed_fixture(fixture, {E, 2 * I, H});
+    layer.cpu_down_w = packed_fixture(fixture, {E, H, I});
+
+    const auto input = codec_input(rows, H);
+    auto src = HostTensor::create({rows, H}, DType::F32);
+    std::copy(input.begin(), input.end(), src.data<float>());
+    auto x = ctx.upload(src, false);
+    std::array<int32_t, rows * E> ids{};
+    std::array<float, rows * E> weights{};
+    weights.fill(0.5f);
+    auto normalized = input;
+    for (int m = 0; m < rows; ++m) {
+        ids[m * E + 1] = 1;
+        auto* row = normalized.data() + m * H;
+        const float squared = std::inner_product(row, row + H, row, 0.f);
+        const float scale = 1.f / std::sqrt(squared / H + layer.cfg.rms_norm_eps);
+        for (int h = 0; h < H; ++h) row[h] *= scale;
+    }
+    CpuMoeWorkspace ws;
+    for (const auto mode : {CpuMoeMode::ParallelQ8, CpuMoeMode::ParallelF32}) {
+        std::vector<float> out(input.size());
+        const int cold = cpu_moe_accumulate_layer(nullptr, ws, layer.cpu_gate_up_w, {}, layer.cpu_down_w,
+            ids.data(), weights.data(), 0, 0, rows, E, normalized.data(), out.data(), mode);
+        if (cold != rows * E) throw std::runtime_error("Invalid CUDA cold codec fixture");
+        const bool integer = mode == CpuMoeMode::ParallelQ8;
+        const bool previous = ctx.cpu_moe_q8();
+        ctx.set_cpu_moe_q8(integer);
+        auto y = x;
+        ctx.upload_into(src, y);
+        layer.forward_prefill_cuda(ctx, y, rows);
+        auto actual = ctx.download(y);
+        ctx.set_cpu_moe_q8(previous);
+        for (size_t i = 0; i < out.size(); ++i) actual.data<float>()[i] -= input[i];
+        const auto error = codec_rel_l2({actual.data<float>(), out.size()}, out);
+        if (!(error < 5e-4))
+            throw std::runtime_error(std::string("CUDA batched CPU experts (") + (integer ? "Q8" : "F32") +
+                " activation) relative L2=" + std::to_string(error));
+    }
+    std::cout << "  [PASS] CUDA cold codec batch, integer and explicit F32 activation paths\n";
+}
+
 void test_cuda_weight_codecs(CudaContext& ctx) {
+    test_cuda_cold_codec_batch(ctx);
     auto& arena = ctx.scratch_arena();
     const auto mark = arena.mark();
     const int crossover = ctx.mmq_crossover_m();

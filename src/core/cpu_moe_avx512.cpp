@@ -30,9 +30,10 @@ float dot_k_wide(const uint8_t* row, const CpuQ8K* input, int cols) {
         const auto& x = input[i];
         int bias = 0;
         auto acc = _mm512_setzero_si512();
+        const auto groups = weight_groups(w);
         for (int part = 0; part < 8; part += 2) {
-            const auto lo = group(w, part);
-            const auto hi = group(w, part + 1);
+            const auto lo = groups(part);
+            const auto hi = groups(part + 1);
             const auto a = _mm512_loadu_si512(x.values + part * 32);
             const auto dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), join(lo.values, hi.values), a);
             acc = _mm512_add_epi32(acc, _mm512_mullo_epi32(dot, join(lo.scales, hi.scales)));

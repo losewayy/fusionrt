@@ -161,16 +161,11 @@ float dot_q4_k_q8(const uint8_t* row, const CpuQ8K* input, int cols) {
     const auto* blocks = reinterpret_cast<const BlockQ4_K*>(row);
     const auto nibble = _mm256_set1_epi8(15);
     float result = 0;
-    constexpr uint32_t lo4 = 0x0f0f0f0f, hi2 = 0x30303030;
     for (int i = 0; i < cols / 256; ++i) {
         const auto& w = blocks[i];
         const auto& x = input[i];
-        // Extract all eight scale/min pairs before visiting the weight lanes.
-        const uint32_t s0 = codec_detail::le32(w.scales), s1 = codec_detail::le32(w.scales + 4);
-        const uint32_t s2 = codec_detail::le32(w.scales + 8);
-        const uint32_t scales0 = s0 & 0x3f3f3f3f, scales1 = (s2 & lo4) | ((s0 >> 2) & hi2);
-        const uint32_t min0 = s1 & 0x3f3f3f3f, min1 = ((s2 >> 4) & lo4) | ((s1 >> 2) & hi2);
-        const auto min8 = _mm_set_epi32(0, 0, static_cast<int32_t>(min1), static_cast<int32_t>(min0));
+        const cpu_moe_x86::Q4KScales meta(w);
+        const auto min8 = _mm_set_epi32(0, 0, static_cast<int32_t>(meta.min1), static_cast<int32_t>(meta.min0));
         const auto min16 = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(min8, min8));
         const auto bias = sum_i32(_mm256_madd_epi16(min16,
             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x.sums))));
@@ -181,8 +176,7 @@ float dot_q4_k_q8(const uint8_t* row, const CpuQ8K* input, int cols) {
                 constexpr int sub = 2 * Pair + J;
                 const auto q = _mm256_and_si256(J ? _mm256_srli_epi16(packed, 4) : packed, nibble);
                 const auto a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x.values + sub * 32));
-                const uint32_t scalars = sub < 4 ? scales0 : scales1;
-                const auto s = _mm256_set1_epi16(static_cast<int16_t>((scalars >> ((sub % 4) * 8)) & 0xff));
+                const auto s = _mm256_set1_epi16(static_cast<int16_t>(meta.scale(sub)));
                 sum = _mm256_add_epi32(sum, _mm256_madd_epi16(_mm256_maddubs_epi16(q, a), s));
             };
             half.template operator()<0>();
