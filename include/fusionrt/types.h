@@ -35,8 +35,8 @@ namespace fusionrt {
 
 // Safetensors and runtime only; GGML has not assigned an E5M2 type ID.
 #define FUSIONRT_EXTRA_WEIGHT_CODECS(X) \
-    X(F8_E5M2, none, 1,   1) \
-    X(NVFP4_SCALED, none, 64, 40)
+    X(F8_E5M2, -1, 1,   1) \
+    X(NVFP4_SCALED, -1, 64, 40)
 
 #define FUSIONRT_WEIGHT_CODEC_FORMATS(X) \
     FUSIONRT_INITIAL_WEIGHT_CODECS(X) \
