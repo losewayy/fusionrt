@@ -3,6 +3,7 @@
 namespace fusionrt::cuda_ops {
 namespace {
 
+// DP4A and PRMT are available on all of the backend's supported architectures.
 // Map four nibble indices through two register-resident eight-byte tables.
 template<DType Type>
 __device__ __forceinline__ unsigned packed_nibble_grid(unsigned q) {

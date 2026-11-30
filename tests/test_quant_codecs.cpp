@@ -616,6 +616,29 @@ void test_cuda_codec_int8(CudaContext& ctx) {
                   << " MMQ=" << format_mmq << '\n';
         arena.reset(mark);
     }
+    if (ctx.info().sm_major >= 8) {
+        constexpr int rows = 4, cols = 4097, width = 512;
+        std::mt19937_64 rng(89);
+        const auto input = ctx.upload(rand_f32({rows, width}, rng), false);
+        const auto q = arena.alloc_tensor({rows, width}, DType::Q8_1);
+        const auto ref = arena.alloc_tensor({rows, cols}, DType::F32);
+        const auto got = arena.alloc_tensor({rows, cols}, DType::F32);
+        cuda_ops::quantize_x_q8_1(input.ptr<float>(), nullptr, nullptr, nullptr, q.ptr(), rows, width, 0.f, ctx.stream());
+        for (auto type : {DType::IQ4_NL, DType::IQ4_XS, DType::MXFP4}) {
+            const auto f = std::find_if(std::begin(codec_fixtures), std::end(codec_fixtures),
+                                         [&](const auto& entry) { return entry.type == type; });
+            const auto w = ctx.upload(packed_fixture(*f, {cols, width}), false);
+            if (!cuda_ops::packed_gemv_q8_1(q.ptr(), w.ptr(), type, ref.ptr<float>(), rows, cols, width,
+                                             ctx.stream(), {4, 2}))
+                throw std::runtime_error("Packed nibble grid reference did not launch");
+            CudaLinearObservation decode;
+            dispatch_linear(ctx, input.ptr<float>(), w, got.ptr<float>(), rows, cols, width, true, false, &decode);
+            if (decode.execution != CudaLinearExecution::Dp4a || !decode.batched ||
+                ctx.download(ref).storage != ctx.download(got).storage)
+                throw std::runtime_error("Large nibble-grid projection did not select the paired decode path");
+        }
+        arena.reset(mark);
+    }
     ctx.set_mmq_crossover_m(crossover);
     std::cout << "  [PASS] 13 integer MMQ codecs, legacy INT8 GEMV rel_l2=" << max_gemv << " MMQ rel_l2=" << max_mmq
               << " exact Q8_1 reference rel_l2=" << max_integer << " and exact graph replay\n";
@@ -1266,7 +1289,7 @@ void test_cuda_q2_k(CudaContext& ctx) {
         require_codec_close(DType::Q2_K, "affine K16 packed GEMV versus Q8 reference",
                             {actual.data<float>(), count}, {reference.data(), count});
     }
-    if (ctx.info().sm_major == 12) {
+    if (ctx.info().sm_major >= 8) {
         constexpr int batch = 4, cols = 4097, k = 1024;
         const auto input = ctx.upload(rand_f32({batch, k}, rng), false);
         const auto weights = ctx.upload(model_io::quantize_host_matrix(rand_f32({cols, k}, rng), DType::Q2_K), false);

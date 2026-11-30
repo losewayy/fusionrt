@@ -696,7 +696,7 @@ void execute_ir_graph_cuda(
                 auto scratch_mark = arena.mark();
                 if (node.weight->dtype == DType::PTQ1_0) {
                     const auto& w = *node.weight;
-                    if (rows == 1 && use_fused && !verify && ctx.info().sm_major == 12 && w.hadamard_block == 1024) {
+                    if (rows == 1 && use_fused && !verify && ctx.info().sm_major >= 8 && w.hadamard_block == 1024) {
                         auto* packed = arena.alloc(cuda_ops::ptq_decode_activation_bytes(node.input_cols));
                         if (cuda_ops::try_gated_pack_ptq_decode(gate_up, w.hadamard_signs, packed, node.input_cols,
                                 w.hadamard_block, w.hadamard_head_dim, w.hadamard_key_heads, geglu, ctx.stream())) {

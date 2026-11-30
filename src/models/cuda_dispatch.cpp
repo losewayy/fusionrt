@@ -160,9 +160,16 @@ bool use_hadamard_q8_1(const CudaContext& ctx, const Tensor& w, int rows, bool u
 static bool try_packed_q8_1_linear(CudaContext& ctx, const float* x, const float* norm, const Tensor& w,
                                     float* y, int M, int N, int K, float eps, bool use_fused, bool verify,
                                     CudaLinearObservation* observed) {
-    if (!use_fused || verify || w.hadamard_block || M < 1 || M > 8 || ctx.info().sm_major != 12)
+    if (!use_fused || verify || w.hadamard_block || M < 1 || M > 8 || ctx.info().sm_major < 8)
         return false;
+    bool nibble_grid = false;
     switch (w.dtype) {
+        case DType::IQ4_NL:
+        case DType::IQ4_XS:
+        case DType::MXFP4:
+            if (M > 4) return false;
+            nibble_grid = true;
+            break;
         case DType::Q2_K:
         case DType::Q3_K:
         case DType::IQ2_S:
@@ -185,8 +192,9 @@ static bool try_packed_q8_1_linear(CudaContext& ctx, const float* x, const float
     const auto mark = arena.mark();
     auto* q8 = arena.alloc(static_cast<size_t>(M) * row_nbytes(DType::Q8_1, K));
     cuda_ops::quantize_x_q8_1(x, nullptr, norm, nullptr, q8, M, K, eps, ctx.stream());
-    const int output_rows = w.dtype == DType::Q4_1 || M >= 6 ? 2 : 1;
-    const bool launched = cuda_ops::packed_gemv_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), {8, output_rows});
+    const int output_rows = nibble_grid || w.dtype == DType::Q4_1 || M >= 6 ? 2 : 1;
+    const bool launched = cuda_ops::packed_gemv_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(),
+                                                       {nibble_grid ? 4 : 8, output_rows});
     if (launched) {
         CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
         if (observed) observed->batched = M > 1;
@@ -201,7 +209,7 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
     auto& arena = ctx.scratch_arena();
     const auto mark = arena.mark();
     if (use_fused && !verify && M == 1 && w.dtype == DType::PTQ1_0 && w.hadamard_block &&
-        ctx.info().sm_major >= 12 && K % 128 == 0) {
+        ctx.info().sm_major >= 8 && K % 128 == 0) {
         auto* packed = arena.alloc(cuda_ops::ptq_decode_activation_bytes(K));
         cuda_ops::hadamard_pack_ptq_decode(x, norm, w.hadamard_signs, packed, K, w.hadamard_block, eps,
                                            w.hadamard_head_dim, w.hadamard_key_heads, ctx.stream());
@@ -217,7 +225,7 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
         auto* packed = static_cast<int32_t*>(arena.alloc(cuda_ops::codec_verify_scratch_bytes(M, K)));
         cuda_ops::hadamard_pack_decode_q8(x, norm, w.hadamard_signs, packed, M, K, w.hadamard_block, eps,
                                          w.hadamard_head_dim, w.hadamard_key_heads, spec, ctx.stream());
-        if (ctx.info().sm_major == 12)
+        if (ctx.info().sm_major >= 8)
             cuda_ops::ptq_gemv_planar_q8(packed, w.ptr(), y, M, N, K, ctx.stream(), {M >= 5 ? 2 : 4, 2});
         else
             cuda_ops::ptq_gemv_packed_decode_q8(packed, w.ptr(), y, M, N, K, ctx.stream());
@@ -286,7 +294,7 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
             auto* scratch = bytes ? static_cast<int*>(arena.alloc(bytes)) : nullptr;
             CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
             cuda_ops::codec_gemv_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), scratch, quantize_rows,
-                                      use_fused && ctx.info().sm_major == 12);
+                                      use_fused && ctx.info().sm_major >= 8);
         }
         arena.reset(mark);
         return;
@@ -435,7 +443,7 @@ void dispatch_add_rmsnorm_linear(CudaContext& ctx, const float* a, const float* 
                                  const Tensor& norm_w, const Tensor& w,
                                  float* res_out, float* y, int M, int N, int K, float eps, bool use_fused, bool verify, CudaLinearObservation* observed) {
     if (use_fused && !verify && M == 1 && w.dtype == DType::PTQ1_0 &&
-        w.hadamard_block == 1024 && ctx.info().sm_major == 12) {
+        w.hadamard_block == 1024 && ctx.info().sm_major >= 8) {
         auto& arena = ctx.scratch_arena();
         const auto mark = arena.scoped_rewind();
         auto* packed = arena.alloc(cuda_ops::ptq_decode_activation_bytes(K));
