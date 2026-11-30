@@ -430,6 +430,12 @@ static void test_legacy_k32_mmq(CudaContext& ctx) {
             expected[m * N + n] = static_cast<float>(
                 codec_reference_dot(weights.data<float>() + n * K, rounded.data() + m * K, K));
         require_codec_close(dtype, "legacy K32 MMQ with K/M/N tails", {actual.data<float>(), M * N}, expected);
+        constexpr int batch = 7;
+        if (!cuda_ops::packed_gemv_q8_1(q.ptr(), w.ptr(), dtype, out.ptr<float>(), batch, N, K, ctx.stream(), {4, 2}))
+            throw std::runtime_error("Packed K32 GEMV rejected a complete Q8_1 input");
+        const auto gemv = ctx.download(out);
+        require_codec_close(dtype, "legacy K32 packed GEMV with an odd output width",
+                            {gemv.data<float>(), batch * N}, {expected.data(), batch * N});
     };
     check.template operator()<BlockQ4_0>(DType::Q4_0);
     check.template operator()<BlockQ4_1>(DType::Q4_1);
@@ -547,7 +553,8 @@ void test_cuda_codec_int8(CudaContext& ctx) {
         }
         double format_gemv = 0.0, format_mmq = 0.0;
         for (const int rows : {1, 2, 3, 4, 8, 16, 17, 37, 129, 256}) {
-            if (!has_gemv && rows != 1 && rows != 17 && rows != 37 && rows != 129) continue;
+            const bool check_packed = rows <= 8 && cuda_ops::supports_packed_gemv_q8_1(f.type);
+            if (!has_gemv && !check_packed && rows != 1 && rows != 17 && rows != 37 && rows != 129) continue;
             const auto saved = arena.mark();
             auto out = arena.alloc_tensor({rows, N}, DType::F32);
             auto linear = [&] {
@@ -586,6 +593,19 @@ void test_cuda_codec_int8(CudaContext& ctx) {
                                          std::to_string(error) + " at M=" + std::to_string(rows));
             require_codec_close(f.type, "INT8 vs dequantized Q8_1 reference", actual, int_ref);
             max_integer = std::max(max_integer, codec_rel_l2(actual, int_ref));
+            if (check_packed) {
+                auto run_packed = [&] {
+                    if (!cuda_ops::packed_gemv_q8_1(q.ptr(), w.ptr(), f.type, out.ptr<float>(), rows, N, K,
+                                                     ctx.stream(), {4, 2}))
+                        throw std::runtime_error("Packed codec GEMV rejected a complete Q8_1 input");
+                };
+                CudaGraphExec packed_graph;
+                packed_graph.capture(ctx.stream(), run_packed);
+                packed_graph.launch(ctx.stream());
+                const auto result = ctx.download(out);
+                require_codec_close(f.type, "DP4A packed decode vs dequantized Q8_1",
+                                    {result.data<float>(), count}, int_ref);
+            }
             auto& max_error = has_gemv && rows < 16 ? format_gemv : format_mmq;
             max_error = std::max(max_error, error);
             arena.reset(saved);
@@ -813,6 +833,29 @@ void test_cuda_hadamard(CudaContext& ctx) {
         cuda_ops::ptq_gemv_soa(soa, w.ptr(), wide_actual.ptr<float>(), wide, K, ctx.stream());
         if (ctx.download(wide_actual).storage != ctx.download(wide_reference).storage)
             throw std::runtime_error("PTQ1_0 exact-sum decode changed FP32 output");
+    }
+    {
+        const auto checkpoint = arena.mark();
+        constexpr int width = 3072, out_cols = 7;
+        std::mt19937_64 rng(77);
+        const auto input = ctx.upload(rand_f32({1, width}, rng), false);
+        const auto packed = ctx.upload(packed_fixture(*fixture, {out_cols, width}), false);
+        auto q8 = arena.alloc_tensor({1, width}, DType::Q8_1);
+        auto expected = arena.alloc_tensor({1, out_cols}, DType::F32);
+        auto actual = arena.alloc_tensor({1, out_cols}, DType::F32);
+        auto* grouped_soa = arena.alloc(cuda_ops::ptq_decode_activation_bytes(width));
+        for (int block : {128, 256, 512, 1024}) {
+            cuda_ops::blockwise_hadamard_q8_1(input.ptr<float>(), nullptr, q8.ptr(), 1, width, block,
+                                              ctx.stream(), false, 64, 3);
+            cuda_ops::codec_gemv_q8_1(q8.ptr(), packed.ptr(), DType::PTQ1_0, expected.ptr<float>(),
+                                      1, out_cols, width, ctx.stream(), nullptr);
+            cuda_ops::hadamard_pack_ptq_decode(input.ptr<float>(), nullptr, nullptr, grouped_soa, width, block,
+                                               0.f, 64, 3, ctx.stream());
+            cuda_ops::ptq_gemv_soa(grouped_soa, packed.ptr(), actual.ptr<float>(), out_cols, width, ctx.stream());
+            if (ctx.download(actual).storage != ctx.download(expected).storage)
+                throw std::runtime_error("Warp PTQ decode FWHT changed the grouped projection");
+        }
+        arena.reset(checkpoint);
     }
     constexpr int prefill = 19;
     std::mt19937_64 rng(74);
@@ -1157,6 +1200,35 @@ void test_cuda_q2_k(CudaContext& ctx) {
         reference[r * out + c] = static_cast<float>(value);
     }
     require_codec_close(DType::Q2_K, "affine K16 MMQ versus Q8 reference", {dots.data<float>(), reference.size()}, reference);
+    for (int m : {1, 2, 3, 4, 5, 6, 7, 8}) {
+        const size_t count = static_cast<size_t>(m) * out;
+        if (!cuda_ops::packed_gemv_q8_1(q.ptr(), dw.ptr(), DType::Q2_K, y.ptr<float>(), m, out, width,
+                                         ctx.stream(), {4, m % 2 ? 1 : 2}))
+            throw std::runtime_error("Packed Q2_K GEMV rejected a complete Q8_1 input");
+        const auto actual = ctx.download(y);
+        require_codec_close(DType::Q2_K, "affine K16 packed GEMV versus Q8 reference",
+                            {actual.data<float>(), count}, {reference.data(), count});
+    }
+    if (ctx.info().sm_major == 12) {
+        constexpr int batch = 4, cols = 4097, k = 1024;
+        const auto input = ctx.upload(rand_f32({batch, k}, rng), false);
+        const auto weights = ctx.upload(model_io::quantize_host_matrix(rand_f32({cols, k}, rng), DType::Q2_K), false);
+        const auto norm = ctx.upload(rand_f32({k}, rng), false);
+        auto a8 = arena.alloc_tensor({batch, k}, DType::Q8_1);
+        auto actual = arena.alloc_tensor({batch, cols}, DType::F32);
+        auto expected = arena.alloc_tensor({batch, cols}, DType::F32);
+        constexpr float eps = 1e-5f;
+        cuda_ops::quantize_x_q8_1(input.ptr<float>(), nullptr, norm.ptr<float>(), nullptr, a8.ptr(), batch, k, eps, ctx.stream());
+        if (!cuda_ops::packed_gemv_q8_1(a8.ptr(), weights.ptr(), DType::Q2_K, expected.ptr<float>(), batch, cols, k,
+                                         ctx.stream(), {8, 1}))
+            throw std::runtime_error("Packed Q2_K reference was not launched");
+        CudaLinearObservation decode;
+        dispatch_rmsnorm_linear(ctx, input.ptr<float>(), norm, weights, actual.ptr<float>(), batch, cols, k,
+                                eps, true, false, &decode);
+        if (decode.execution != CudaLinearExecution::Dp4a || !decode.batched ||
+            ctx.download(actual).storage != ctx.download(expected).storage)
+            throw std::runtime_error("Large Q2_K decode did not use the packed Q8_1 input with RMSNorm");
+    }
     auto ids = arena.alloc_tensor({1}, DType::I32);
     const int32_t id = 4;
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.ptr(), &id, sizeof(id), cudaMemcpyHostToDevice, ctx.stream()));

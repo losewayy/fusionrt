@@ -36,6 +36,8 @@ __device__ void store_ptq_decode_q8(float v, int4* out) {
     }
 }
 
+#include "../matmul/ptq_decode_fwht.cuh"
+
 template<bool Normalize, bool Quantize = false, Q8Layout Layout = Q8Layout::LegacyAoS>
 __global__ void k_hadamard(const float* x, const float* weight, const int8_t* signs,
                            void* out, int cols, int block, float eps, bool inverse,
@@ -256,8 +258,20 @@ void hadamard_pack_ptq_decode(const float* x, const float* norm, const int8_t* s
         k_hadamard<true, true, Q8Layout::WarpSoA><<<1, threads, 0, stream>>>(
             x, norm, signs, out, K, block, eps, false, head_dim, key_heads);
     } else {
-        k_hadamard<false, true, Q8Layout::WarpSoA><<<groups, threads, 0, stream>>>(
-            x, nullptr, signs, out, K, block, eps, false, head_dim, key_heads);
+        auto launch = [&]<int Block> {
+            k_ptq_decode_fwht<Block><<<groups, std::min(256, Block), 0, stream>>>(
+                x, signs, static_cast<int4*>(out), K, head_dim, key_heads);
+        };
+        switch (block) {
+            case 128: launch.template operator()<128>(); break;
+            case 256: launch.template operator()<256>(); break;
+            case 512: launch.template operator()<512>(); break;
+            case 1024: launch.template operator()<1024>(); break;
+            default:
+                k_hadamard<false, true, Q8Layout::WarpSoA><<<groups, threads, 0, stream>>>(
+                    x, nullptr, signs, out, K, block, eps, false, head_dim, key_heads);
+                break;
+        }
     }
 }
 

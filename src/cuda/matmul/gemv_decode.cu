@@ -1,4 +1,5 @@
 #include "weight_tiles.cuh"
+#include "packed_gemv.cuh"
 #include "../byte_interval.h"
 
 #include <algorithm>

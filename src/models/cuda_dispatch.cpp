@@ -157,6 +157,44 @@ bool use_hadamard_q8_1(const CudaContext& ctx, const Tensor& w, int rows, bool u
            (use_codec_mmq(ctx, rows, true) || (rows == 1 && has_weight_codec_int8(w.dtype)));
 }
 
+static bool try_packed_q8_1_linear(CudaContext& ctx, const float* x, const float* norm, const Tensor& w,
+                                    float* y, int M, int N, int K, float eps, bool use_fused, bool verify,
+                                    CudaLinearObservation* observed) {
+    if (!use_fused || verify || w.hadamard_block || M < 1 || M > 8 || ctx.info().sm_major != 12)
+        return false;
+    switch (w.dtype) {
+        case DType::Q2_K:
+        case DType::Q3_K:
+        case DType::IQ2_S:
+        case DType::Q4_1:
+            if (M == 1) return false;
+            break;
+        case DType::IQ3_S:
+            if (M < 3) return false;
+            break;
+        case DType::IQ2_XXS:
+        case DType::IQ2_XS:
+        case DType::IQ3_XXS:
+            break;
+        default: return false;
+    }
+    // The separate activation pack pays for itself on large cold projections.
+    if (K <= 0 || K % dtype_block_size(w.dtype) || N <= 0 ||
+        static_cast<size_t>(N) * row_nbytes(w.dtype, K) < (1u << 20)) return false;
+    auto& arena = ctx.scratch_arena();
+    const auto mark = arena.mark();
+    auto* q8 = arena.alloc(static_cast<size_t>(M) * row_nbytes(DType::Q8_1, K));
+    cuda_ops::quantize_x_q8_1(x, nullptr, norm, nullptr, q8, M, K, eps, ctx.stream());
+    const int output_rows = w.dtype == DType::Q4_1 || M >= 6 ? 2 : 1;
+    const bool launched = cuda_ops::packed_gemv_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), {8, output_rows});
+    if (launched) {
+        CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
+        if (observed) observed->batched = M > 1;
+    }
+    arena.reset(mark);
+    return launched;
+}
+
 static void codec_linear(CudaContext& ctx, const float* x, const float* norm, const Tensor& w,
                          float* y, int M, int N, int K, float eps, bool use_fused, bool verify,
                          CudaLinearObservation* observed, bool allow_codebook_mmq = true) {
@@ -285,6 +323,7 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
 
 void dispatch_linear(CudaContext& ctx, const float* x, const Tensor& w, float* y, int M, int N, int K,
                      bool use_fused, bool verify, CudaLinearObservation* observed) {
+    if (try_packed_q8_1_linear(ctx, x, nullptr, w, y, M, N, K, 0.0f, use_fused, verify, observed)) return;
     if (is_weight_codec_dtype(w.dtype) || (w.dtype == DType::Q2_K && use_codec_mmq(ctx, M, use_fused && !verify))) {
         codec_linear(ctx, x, nullptr, w, y, M, N, K, 0.0f, use_fused, verify, observed);
         return;
@@ -339,6 +378,7 @@ void dispatch_linear(CudaContext& ctx, const float* x, const Tensor& w, float* y
 
 void dispatch_rmsnorm_linear(CudaContext& ctx, const float* x, const Tensor& norm_w, const Tensor& w,
                              float* y, int M, int N, int K, float eps, bool use_fused, bool verify, CudaLinearObservation* observed) {
+    if (try_packed_q8_1_linear(ctx, x, norm_w.ptr<float>(), w, y, M, N, K, eps, use_fused, verify, observed)) return;
     if (is_weight_codec_dtype(w.dtype) || (w.dtype == DType::Q2_K && use_codec_mmq(ctx, M, use_fused && !verify))) {
         codec_linear(ctx, x, norm_w.ptr<float>(), w, y, M, N, K, eps, use_fused, verify, observed);
         return;

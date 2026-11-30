@@ -79,6 +79,12 @@ void gemv_q5_k_q8_1(const void* x_q8, const void* w_q5_k, float* y, int N, int K
 bool gemv_batched_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,
                        cudaStream_t stream, GemvGeometry geometry, bool cache_activations);
 
+// Small packed-weight projection with explicit Q8_1 activation precision.
+// Returns false for unsupported types or shapes, without writing the output.
+bool supports_packed_gemv_q8_1(DType dtype);
+bool packed_gemv_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,
+                      cudaStream_t stream, GemvGeometry geometry = {});
+
 bool project_q4_a_and_q8_a(const void* x, const void* q4, const void* q8, float* y4, float* y8,
                           int M, int N4, int N8, int K, cudaStream_t stream, GemvGeometry geometry);
 
