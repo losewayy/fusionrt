@@ -79,8 +79,9 @@ std::vector<float> codec_reference_moe(const HostTensor& gate, const HostTensor&
 }
 
 static void check_q8_basis_dot(DType dtype, const uint8_t* packed, const float* weights, int cols) {
-    const auto dot = cpu_moe_basis_q8_rows(dtype);
-    if (!dot) return;
+    const auto avx2 = cpu_moe_basis_q8_rows(dtype);
+    const auto vnni = cpu_moe_vnni_basis_q8_rows(dtype);
+    if (!avx2 && !vnni) return;
     constexpr int rows = 4;
     const auto fp = codec_input(rows, cols);
     std::vector<CpuQ8Small> q8(static_cast<size_t>(rows) * cols / 32);
@@ -90,18 +91,21 @@ static void check_q8_basis_dot(DType dtype, const uint8_t* packed, const float* 
         cpu_moe_quantize_q8_small(fp.data() + m * cols, row, cols);
         input[m] = row;
     }
-    float actual[rows];
-    dot(packed, input, cols, rows, actual);
-    for (int m = 0; m < rows; ++m) {
-        double expected = 0.0, magnitude = 0.0;
-        for (int k = 0; k < cols; ++k) {
-            const auto& a = input[m][k / 32];
-            const double term = static_cast<double>(weights[k]) * a.scale * a.values[k % 32];
-            expected += term;
-            magnitude += std::abs(term);
+    for (const auto dot : {avx2, vnni}) {
+        if (!dot) continue;
+        float actual[rows];
+        dot(packed, input, cols, rows, actual);
+        for (int m = 0; m < rows; ++m) {
+            double expected = 0.0, magnitude = 0.0;
+            for (int k = 0; k < cols; ++k) {
+                const auto& a = input[m][k / 32];
+                const double term = static_cast<double>(weights[k]) * a.scale * a.values[k % 32];
+                expected += term;
+                magnitude += std::abs(term);
+            }
+            if (!(std::abs(actual[m] - expected) <= 4e-6 * magnitude))
+                throw std::runtime_error(std::string(dtype_name(dtype)) + " CPU integer dot versus Q8 reference");
         }
-        if (!(std::abs(actual[m] - expected) <= 4e-6 * magnitude))
-            throw std::runtime_error(std::string(dtype_name(dtype)) + " CPU integer dot versus Q8 reference");
     }
 }
 
@@ -148,6 +152,19 @@ static void test_integer_basis() {
         if (codec_detail::ternary(static_cast<uint8_t>(b), t) != expected)
             throw std::runtime_error("Base-3 packed weight digit");
     }
+    // Cover every possible packed byte in the primary, secondary and tail regions.
+    constexpr int blocks = 256;
+    using Ptq = WeightCodec<DType::PTQ1_0>;
+    auto ternary = HostTensor::create({1, blocks * Ptq::kBlockSize}, DType::PTQ1_0);
+    for (int block = 0; block < blocks; ++block) {
+        auto* dst = ternary.storage.data() + block * Ptq::kBlockBytes;
+        for (int i = 0; i < 26; ++i) dst[i] = static_cast<uint8_t>(block + 193 * i);
+        dst[26] = 0;
+        dst[27] = 0x30;
+    }
+    const auto ternary_reference = model_io::to_f32_host(ternary);
+    check_q8_basis_dot(DType::PTQ1_0, ternary.storage.data(), ternary_reference.data<float>(), blocks * Ptq::kBlockSize);
+
     using Codec = WeightCodec<DType::IQ2_S>;
     uint64_t hash = 14695981039346656037ull;
     for (int block = 0; block < 32; ++block) {
@@ -228,6 +245,16 @@ void test_universal_weight_codecs() {
                                   input.data(), output.data(), CpuMoeMode::Parallel);
         require_codec_close(f.type, "CPU cold experts", output, expected);
         if (output != scalar) throw std::runtime_error(std::string(dtype_name(f.type)) + " CPU F32 basis changed reduction");
+        if (cpu_moe_basis_q8_dot(f.type)) {
+            std::vector<float> batch(output.size()), singles(output.size());
+            cpu_moe_accumulate_layer(nullptr, scratch, gate, up, down, ids, routes, 0, 0, rows, top_k,
+                                      input.data(), batch.data(), CpuMoeMode::ParallelQ8);
+            for (int row = 0; row < rows; ++row)
+                cpu_moe_accumulate_layer(nullptr, scratch, gate, up, down, ids + row * top_k, routes + row * top_k,
+                    0, 0, 1, top_k, input.data() + row * H, singles.data() + row * H, CpuMoeMode::ParallelQ8);
+            if (!(codec_rel_l2(batch, singles) < 1e-6 && codec_rel_l2(batch, output) < 0.06))
+                throw std::runtime_error(std::string(dtype_name(f.type)) + " CPU codec integer MoE parity");
+        }
 
         MoeLayerCost placement{2, 1, H, {gate.desc.nbytes() / 2, up.desc.nbytes() / 2, down.desc.nbytes() / 2}};
         const auto bytes = placement.gpu_bytes(1);
@@ -299,7 +326,61 @@ void test_hadamard_cpu() {
 }
 
 #ifdef FUSIONRT_ENABLE_CUDA
+static void test_cuda_cold_codec_batch(CudaContext& ctx) {
+    constexpr int H = 64, I = 64, E = 2, rows = 5;
+    constexpr CodecFixture fixture{DType::IQ4_NL, 32, 18, 0, 0};
+    const auto scratch = ctx.scratch_arena().scoped_rewind();
+    CudaSparseMoELayer layer;
+    layer.cfg.hidden_size = H;
+    layer.cfg.intermediate_size = I;
+    layer.cfg.num_experts = layer.cfg.top_k = E;
+    layer.cfg.gpu_resident_experts = 0;
+    layer.cfg.has_shared_expert = false;
+    layer.norm_w = ctx.upload(model_io::make_ones_f32({H}), false);
+    layer.router_w = ctx.upload(model_io::make_zeros_f32({E, H}), false);
+    layer.cpu_gate_up_w = packed_fixture(fixture, {E, 2 * I, H});
+    layer.cpu_down_w = packed_fixture(fixture, {E, H, I});
+
+    const auto input = codec_input(rows, H);
+    auto src = HostTensor::create({rows, H}, DType::F32);
+    std::copy(input.begin(), input.end(), src.data<float>());
+    auto x = ctx.upload(src, false);
+    std::array<int32_t, rows * E> ids{};
+    std::array<float, rows * E> weights{};
+    weights.fill(0.5f);
+    auto normalized = input;
+    for (int m = 0; m < rows; ++m) {
+        ids[m * E + 1] = 1;
+        auto* row = normalized.data() + m * H;
+        const float squared = std::inner_product(row, row + H, row, 0.f);
+        const float scale = 1.f / std::sqrt(squared / H + layer.cfg.rms_norm_eps);
+        for (int h = 0; h < H; ++h) row[h] *= scale;
+    }
+    CpuMoeWorkspace ws;
+    for (const auto mode : {CpuMoeMode::ParallelQ8, CpuMoeMode::ParallelF32}) {
+        std::vector<float> out(input.size());
+        const int cold = cpu_moe_accumulate_layer(nullptr, ws, layer.cpu_gate_up_w, {}, layer.cpu_down_w,
+            ids.data(), weights.data(), 0, 0, rows, E, normalized.data(), out.data(), mode);
+        if (cold != rows * E) throw std::runtime_error("Invalid CUDA cold codec fixture");
+        const bool integer = mode == CpuMoeMode::ParallelQ8;
+        const bool previous = ctx.cpu_moe_q8();
+        ctx.set_cpu_moe_q8(integer);
+        auto y = x;
+        ctx.upload_into(src, y);
+        layer.forward_prefill_cuda(ctx, y, rows);
+        auto actual = ctx.download(y);
+        ctx.set_cpu_moe_q8(previous);
+        for (size_t i = 0; i < out.size(); ++i) actual.data<float>()[i] -= input[i];
+        const auto error = codec_rel_l2({actual.data<float>(), out.size()}, out);
+        if (!(error < 5e-4))
+            throw std::runtime_error(std::string("CUDA batched CPU experts (") + (integer ? "Q8" : "F32") +
+                " activation) relative L2=" + std::to_string(error));
+    }
+    std::cout << "  [PASS] CUDA cold codec batch, integer and explicit F32 activation paths\n";
+}
+
 void test_cuda_weight_codecs(CudaContext& ctx) {
+    test_cuda_cold_codec_batch(ctx);
     auto& arena = ctx.scratch_arena();
     const auto mark = arena.mark();
     const int crossover = ctx.mmq_crossover_m();

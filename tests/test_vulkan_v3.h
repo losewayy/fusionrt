@@ -67,6 +67,71 @@ void test_vk_v3_tiered_moe(VkContext& vk) {
     vk.set_device_profile(profile);
 }
 
+void test_vk_v3_codec_moe_batch(VkContext& vk) {
+    constexpr int H = 64, I = 64, E = 2, V = 8, rows = 5;
+    constexpr auto type = DType::IQ4_NL;
+    std::mt19937_64 rng(91);
+    auto raw = v2_raw(H, V, 1, rng);
+    raw.cfg.arch = "moe";
+    raw.cfg.moe.hidden_size = H;
+    raw.cfg.moe.num_experts = raw.cfg.moe.top_k = E;
+    raw.cfg.moe.intermediate_size = I;
+    auto& layer = raw.layers.front();
+    layer.kind = 2;
+    layer.attn_norm = model_io::make_ones_f32({H});
+    layer.router_w = model_io::make_zeros_f32({E, H});
+    const auto weights = [&](int n, int k) {
+        auto w = HostTensor::create({E, n, k}, type);
+        // A zero hot expert isolates the cold expert while exercising the real resident-slot mapping.
+        constexpr auto stride = dtype_type_size(type);
+        for (size_t i = w.storage.size() / E; i < w.storage.size(); i += stride) {
+            const uint16_t d = fp32_to_fp16(.003f);
+            std::memcpy(w.storage.data() + i, &d, sizeof(d));
+            for (size_t j = sizeof(d); j < stride; ++j) w.storage[i + j] = static_cast<uint8_t>(rng());
+        }
+        return w;
+    };
+    layer.experts_gate_up = weights(2 * I, H);
+    layer.experts_down = weights(H, I);
+    VulkanSessionManager sessions;
+    VulkanModelWeights mixed(raw.cfg, 1);
+    mixed.upload(vk, raw, VulkanLoadHooks{}, DType::F32);
+    VulkanExecutor executor(mixed, sessions);
+    const auto& experts = mixed.moe_layers().front();
+    if (experts.cfg.gpu_resident_experts != 1 || experts.expert_to_slot[0] < 0 || experts.expert_to_slot[1] >= 0)
+        throw std::runtime_error("Vulkan codec fixture needs one hot and one cold expert");
+
+    const std::array<int32_t, rows> tokens{1, 3, 2, 6, 4};
+    std::array<float, rows * H> normalized{}, output{};
+    std::array<int32_t, rows> routes{};
+    std::array<float, rows> scores{};
+    routes.fill(1);
+    scores.fill(.5f);
+    for (int r = 0; r < rows; ++r) {
+        auto x = v2_row(raw.tok_embeddings, tokens[r]);
+        v2_norm(x, layer.attn_norm.data<float>(), raw.cfg.moe.rms_norm_eps);
+        std::copy(x.begin(), x.end(), normalized.data() + r * H);
+    }
+    CpuMoeWorkspace ws;
+    const int cold = cpu_moe_accumulate_layer(nullptr, ws, layer.experts_gate_up, {}, layer.experts_down,
+        routes.data(), scores.data(), 1, 0, rows, 1, normalized.data(), output.data(), CpuMoeMode::ParallelQ8);
+    if (cold != rows) throw std::runtime_error("Invalid Vulkan cold codec fixture");
+    std::vector<float> reference;
+    for (int r = 0; r < rows; ++r) {
+        auto x = v2_row(raw.tok_embeddings, tokens[r]);
+        for (int h = 0; h < H; ++h) x[h] += output[r * H + h];
+        v2_norm(x, raw.final_norm_w.data<float>(), raw.cfg.dense.rms_norm_eps);
+        const auto logits = v2_linear(x, raw.lm_head_w);
+        reference.insert(reference.end(), logits.begin(), logits.end());
+    }
+    const auto verified = executor.forward_verify_vulkan(vk, tokens, 0);
+    require_vk_close(type, "Vulkan batched verify with integer cold expert activations", verified, reference, 5e-5);
+    sessions.reset_kv_and_state_vulkan(vk);
+    const auto prefilled = executor.forward_batch_vulkan(vk, tokens, 0);
+    require_vk_close(type, "Vulkan prefill with integer cold expert activations", prefilled, std::span(reference).last(V), 5e-5);
+    std::cout << "  [PASS] Vulkan cold codec prefill and batched verify\n";
+}
+
 HybridModelConfig v3_config(bool hybrid) {
     HybridModelConfig cfg;
     cfg.arch = hybrid ? "hybrid" : "dense";
@@ -224,6 +289,7 @@ void test_vulkan_v3() {
         vk.weight_arena().reset(mark);
     };
     run(test_vk_v3_tiered_moe);
+    run(test_vk_v3_codec_moe_batch);
     run([](VkContext& ctx) { test_vk_v3_verify(ctx, false); });
     run([](VkContext& ctx) { test_vk_v3_verify(ctx, true); });
     run(test_vk_v3_wide_head);

@@ -382,6 +382,15 @@ HostTensor moe_test_weights(std::vector<int64_t> shape, DType dtype, std::mt1993
             for (auto& scale : block.scales) scale = static_cast<uint8_t>(rng());
             for (auto& q : block.qs) q = static_cast<uint8_t>(rng());
         }
+    } else if (dtype == DType::Q5_K) {
+        for (size_t i = 0; i < result.storage.size() / sizeof(BlockQ5_K); ++i) {
+            auto& block = result.data<BlockQ5_K>()[i];
+            block.d = fp32_to_fp16(0.00009f);
+            block.dmin = fp32_to_fp16(0.00135f);
+            for (auto& scale : block.scales) scale = static_cast<uint8_t>(rng());
+            for (auto& q : block.qs) q = static_cast<uint8_t>(rng());
+            for (auto& q : block.qh) q = static_cast<uint8_t>(rng());
+        }
     } else if (dtype == DType::Q6_K) {
         for (size_t i = 0; i < result.storage.size() / sizeof(BlockQ6_K); ++i) {
             auto& block = result.data<BlockQ6_K>()[i];
@@ -611,7 +620,7 @@ void test_cpu_moe_q8_dots() {
     cpu_moe_quantize_q8(input.data<float>(), q8.data(), cols);
     std::array<float, cols> quantized{};
     for (int i = 0; i < cols; ++i) quantized[i] = q8[i / 256].scale * q8[i / 256].values[i % 256];
-    for (const auto dtype : {DType::Q2_K, DType::Q4_K, DType::Q6_K}) {
+    for (const auto dtype : {DType::Q2_K, DType::Q4_K, DType::Q5_K, DType::Q6_K}) {
         const auto dot = cpu_moe_q8_dot(dtype);
         if (!dot) continue;
         const auto w = moe_test_weights({1, rows, cols}, dtype, rng);
@@ -641,6 +650,33 @@ void test_cpu_moe_q8_dots() {
     }
     std::array<CpuQ8Small, cols / 32> small;
     cpu_moe_quantize_q8_small(input.data<float>(), small.data(), cols);
+    for (int b = 0; b < cols / 32; ++b) {
+        const auto* src = input.data<float>() + b * 32;
+        float peak = 0.f;
+        for (int j = 0; j < 32; ++j) peak = std::max(peak, std::abs(src[j]));
+        const float inv = peak == 0.f ? 0.f : 127.f / peak;
+        int sum = 0;
+        for (int j = 0; j < 32; ++j) {
+            const auto reference = static_cast<int>(std::nearbyint(src[j] * inv));
+            if (small[b].values[j] != reference) throw std::runtime_error("Q8 small activation byte order or rounding");
+            sum += reference;
+        }
+        if (small[b].scale != peak / 127.f || small[b].sum != sum)
+            throw std::runtime_error("Q8 small activation scale or sum");
+    }
+    std::array<float, 32> nonfinite{};
+    nonfinite[2] = std::numeric_limits<float>::infinity();
+    nonfinite[5] = std::numeric_limits<float>::quiet_NaN();
+    nonfinite[13] = -std::numeric_limits<float>::infinity();
+    CpuQ8Small cleaned;
+    cpu_moe_quantize_q8_small(nonfinite.data(), &cleaned, static_cast<int>(nonfinite.size()));
+    if (cleaned.scale != 0.f || cleaned.sum != 0 || std::ranges::any_of(cleaned.values, [](int v) { return v != 0; }))
+        throw std::runtime_error("Q8 small activation must ignore non-finite values");
+    nonfinite[0] = std::numeric_limits<float>::min();
+    nonfinite[1] = -nonfinite[0];
+    cpu_moe_quantize_q8_small(nonfinite.data(), &cleaned, static_cast<int>(nonfinite.size()));
+    if (cleaned.values[0] != 127 || cleaned.values[1] != -127 || cleaned.sum != 0)
+        throw std::runtime_error("Q8 small activation reciprocal overflow");
     for (int i = 0; i < cols; ++i) quantized[i] = small[i / 32].scale * small[i / 32].values[i % 32];
     for (const auto dtype : {DType::Q4_0, DType::Q8_0}) {
         const auto dot = cpu_moe_vnni_small_dot(dtype);
@@ -670,17 +706,16 @@ void test_cpu_moe_multirow() {
     const auto x = rand_f32({rows, hidden}, rng);
     CpuWorkers pool(4);
     CpuMoeWorkspace scratch;
-    for (const auto dtype : {DType::Q2_K, DType::Q4_K, DType::Q6_K}) {
-        if (!cpu_moe_q8_rows(dtype)) continue;
+    for (const auto dtype : {DType::Q2_K, DType::Q4_K, DType::Q5_K, DType::Q6_K, DType::Q8_0}) {
         const auto gate = moe_test_weights({experts, 2 * inter, hidden}, dtype, rng);
         const auto down = moe_test_weights({experts, hidden, inter}, dtype, rng);
         std::vector<float> reference(rows * hidden), result(rows * hidden);
         for (int row = 0; row < rows; ++row)
             cpu_moe_accumulate_layer(&pool, scratch, gate, {}, down, ids.data() + row * top_k,
                 weights.data() + row * top_k, 0, 0, 1, top_k, x.data<float>() + row * hidden,
-                reference.data() + row * hidden);
+                reference.data() + row * hidden, CpuMoeMode::ParallelQ8);
         cpu_moe_accumulate_layer(&pool, scratch, gate, {}, down, ids.data(), weights.data(), 0, 0, rows,
-            top_k, x.data<float>(), result.data());
+            top_k, x.data<float>(), result.data(), CpuMoeMode::ParallelQ8);
         double error = 0.0, norm = 0.0;
         for (size_t i = 0; i < result.size(); ++i) {
             const double delta = result[i] - reference[i];

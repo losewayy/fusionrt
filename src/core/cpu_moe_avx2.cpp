@@ -1,5 +1,6 @@
 #include "cpu_moe.h"
 #include "fusionrt/weight_codec.h"
+#include <cmath>
 
 #ifdef __AVX2__
 #include "cpu_moe_x86_k.h"
@@ -104,19 +105,38 @@ float dot_q6_k(const uint8_t* row, const float* input, int cols) {
     return horizontal_sum(_mm256_add_ps(lo_sum, hi_sum));
 }
 
-float dot_q8_0(const uint8_t* row, const float* input, int cols) {
+template<int Rows>
+void dot_q8_0_rows(const uint8_t* row, const float* const* input, int cols, float* result) {
     const auto* blocks = reinterpret_cast<const BlockQ8_0*>(row);
-    __m256 sum = _mm256_setzero_ps();
+    __m256 sums[Rows]{};
     for (int i = 0; i < cols; i += 32) {
         const auto& block = blocks[i / 32];
         const auto scale = _mm256_set1_ps(fp16_to_fp32(block.d));
         for (int j = 0; j < 32; j += 8) {
             const auto bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(block.qs + j));
             const auto quant = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes));
-            sum = _mm256_fmadd_ps(_mm256_mul_ps(quant, scale), _mm256_loadu_ps(input + i + j), sum);
+            const auto values = _mm256_mul_ps(quant, scale);
+            for (int m = 0; m < Rows; ++m)
+                sums[m] = _mm256_fmadd_ps(values, _mm256_loadu_ps(input[m] + i + j), sums[m]);
         }
     }
-    return horizontal_sum(sum);
+    for (int m = 0; m < Rows; ++m) result[m] = horizontal_sum(sums[m]);
+}
+
+float dot_q8_0(const uint8_t* row, const float* input, int cols) {
+    float result;
+    dot_q8_0_rows<1>(row, &input, cols, &result);
+    return result;
+}
+
+void dot_q8_0_dispatch(const uint8_t* w, const float* const* x, int cols, int count, float* out) {
+    switch (count) {
+        case 1: return dot_q8_0_rows<1>(w, x, cols, out);
+        case 2: return dot_q8_0_rows<2>(w, x, cols, out);
+        case 3: return dot_q8_0_rows<3>(w, x, cols, out);
+        case 4: return dot_q8_0_rows<4>(w, x, cols, out);
+        default: throw std::invalid_argument("Invalid CPU expert microbatch");
+    }
 }
 
 int sum_i32(__m256i sum) {
@@ -131,28 +151,41 @@ float dot_q2_k_q8(const uint8_t* row, const CpuQ8K* input, int cols) {
     return value;
 }
 
+float dot_q5_k_q8(const uint8_t* row, const CpuQ8K* input, int cols) {
+    float value;
+    cpu_moe_x86::dot_k_rows<BlockQ5_K, false, 1>(row, &input, cols, &value);
+    return value;
+}
+
 float dot_q4_k_q8(const uint8_t* row, const CpuQ8K* input, int cols) {
     const auto* blocks = reinterpret_cast<const BlockQ4_K*>(row);
     const auto nibble = _mm256_set1_epi8(15);
-    const auto ones = _mm256_set1_epi16(1);
     float result = 0;
     for (int i = 0; i < cols / 256; ++i) {
         const auto& w = blocks[i];
         const auto& x = input[i];
+        const cpu_moe_x86::Q4KScales meta(w);
+        const auto min8 = _mm_set_epi32(0, 0, static_cast<int32_t>(meta.min1), static_cast<int32_t>(meta.min0));
+        const auto min16 = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(min8, min8));
+        const auto bias = sum_i32(_mm256_madd_epi16(min16,
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x.sums))));
         auto sum = _mm256_setzero_si256();
-        int bias = 0;
-        for (int pair = 0; pair < 4; ++pair) {
-            const auto packed = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w.qs + pair * 32));
-            for (int j = 0; j < 2; ++j) {
-                const int sub = 2 * pair + j;
-                const auto q = _mm256_and_si256(j == 0 ? packed : _mm256_srli_epi16(packed, 4), nibble);
+        auto pair = [&]<int Pair>() {
+            const auto packed = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w.qs + Pair * 32));
+            auto half = [&]<int J>() {
+                constexpr int sub = 2 * Pair + J;
+                const auto q = _mm256_and_si256(J ? _mm256_srli_epi16(packed, 4) : packed, nibble);
                 const auto a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x.values + sub * 32));
-                const unsigned sm = unpack_k_scale_min(w.scales, sub);
-                const auto dot = _mm256_madd_epi16(_mm256_maddubs_epi16(q, a), ones);
-                sum = _mm256_add_epi32(sum, _mm256_mullo_epi32(dot, _mm256_set1_epi32(sm & 63)));
-                bias += static_cast<int>(sm >> 8) * (x.sums[2 * sub] + x.sums[2 * sub + 1]);
-            }
-        }
+                const auto s = _mm256_set1_epi16(static_cast<int16_t>(meta.scale(sub)));
+                sum = _mm256_add_epi32(sum, _mm256_madd_epi16(_mm256_maddubs_epi16(q, a), s));
+            };
+            half.template operator()<0>();
+            half.template operator()<1>();
+        };
+        pair.template operator()<0>();
+        pair.template operator()<1>();
+        pair.template operator()<2>();
+        pair.template operator()<3>();
         result += x.scale * (fp16_to_fp32(w.d) * sum_i32(sum) - fp16_to_fp32(w.dmin) * bias);
     }
     return result;
@@ -264,42 +297,6 @@ void basis_f32_dispatch(const uint8_t* w, const float* const* x, int cols, int c
     }
 }
 
-template<DType Type>
-void basis_q8_rows(const uint8_t* weight, const CpuQ8Small* const* input, int cols, int count, float* result) {
-    using Basis = IntegerWeightBasis<Type>;
-    std::fill_n(result, count, 0.f);
-    const auto ones = _mm_set1_epi16(1);
-    for (int block = 0; block < cols; block += Basis::kBlockSize, weight += Basis::kBlockBytes) {
-        for (int first = 0; first < Basis::kBlockSize; first += Basis::kMmqScaleSize) {
-            const auto g = Basis::group_params(weight, first);
-            const auto w0 = _mm_unpacklo_epi64(basis_bytes<Basis>(weight, first / 4), basis_bytes<Basis>(weight, first / 4 + 2));
-            __m128i w1;
-            if constexpr (Basis::kMmqScaleSize == 32)
-                w1 = _mm_unpacklo_epi64(basis_bytes<Basis>(weight, first / 4 + 4), basis_bytes<Basis>(weight, first / 4 + 6));
-            const int at = block + first;
-            for (int row = 0; row < count; ++row) {
-                const auto& a = input[row][at / 32];
-                const auto dot16 = [&](const uint8_t* x, __m128i w) {
-                    const auto signed_x = _mm_sign_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x)), w);
-                    // Two products fit int16 when abs(x) <= 127, including a -128 weight.
-                    return _mm_madd_epi16(_mm_maddubs_epi16(_mm_abs_epi8(w), signed_x), ones);
-                };
-                const auto* q = reinterpret_cast<const uint8_t*>(a.values) + at % 32;
-                auto partial = dot16(q, w0);
-                if constexpr (Basis::kMmqScaleSize == 32) partial = _mm_add_epi32(partial, dot16(q + 16, w1));
-                partial = _mm_add_epi32(partial, _mm_srli_si128(partial, 8));
-                const int dot = _mm_cvtsi128_si32(_mm_add_epi32(partial, _mm_srli_si128(partial, 4)));
-                float scaled = g.scale * static_cast<float>(dot);
-                if constexpr (Basis::kAffine) {
-                    static_assert(Basis::kMmqScaleSize == 32);
-                    scaled += g.offset * static_cast<float>(a.sum);
-                }
-                result[row] += a.scale * scaled;
-            }
-        }
-    }
-}
-
 template<class Visitor>
 auto visit_slow_basis(DType dtype, Visitor visit) -> decltype(visit.template operator()<DType::Q4_1>()) {
     switch (dtype) {
@@ -333,7 +330,17 @@ CpuMoeDot cpu_moe_avx2_dot(DType dtype) {
 
 CpuMoeF32Rows cpu_moe_avx2_f32_rows(DType dtype) {
 #ifdef __AVX2__
+    if (dtype == DType::Q8_0) return dot_q8_0_dispatch;
     return visit_slow_basis(dtype, []<DType Type> { return basis_f32_dispatch<Type>; });
+#else
+    (void)dtype;
+    return nullptr;
+#endif
+}
+
+CpuMoeQ8SmallDot cpu_moe_avx2_basis_q8_dot(DType dtype) {
+#ifdef __AVX2__
+    return visit_slow_basis(dtype, []<DType Type> { return cpu_moe_x86::basis_q8_dot<Type, false>; });
 #else
     (void)dtype;
     return nullptr;
@@ -342,7 +349,8 @@ CpuMoeF32Rows cpu_moe_avx2_f32_rows(DType dtype) {
 
 CpuMoeQ8SmallRows cpu_moe_avx2_basis_q8_rows(DType dtype) {
 #ifdef __AVX2__
-    return visit_slow_basis(dtype, []<DType Type> { return basis_q8_rows<Type>; });
+    if (dtype == DType::Q8_0) return cpu_moe_x86::basis_q8_dispatch<DType::Q8_0, false>;
+    return visit_slow_basis(dtype, []<DType Type> { return cpu_moe_x86::basis_q8_dispatch<Type, false>; });
 #else
     (void)dtype;
     return nullptr;
@@ -353,6 +361,7 @@ CpuMoeQ8Dot cpu_moe_avx2_q8_dot(DType dtype) {
 #ifdef __AVX2__
     if (dtype == DType::Q2_K) return dot_q2_k_q8;
     if (dtype == DType::Q4_K) return dot_q4_k_q8;
+    if (dtype == DType::Q5_K) return dot_q5_k_q8;
     if (dtype == DType::Q6_K) return dot_q6_k_q8;
 #else
     (void)dtype;
@@ -364,6 +373,7 @@ CpuMoeQ8Rows cpu_moe_avx2_q8_rows(DType dtype) {
 #ifdef __AVX2__
     if (dtype == DType::Q2_K) return cpu_moe_x86::dot_k_dispatch<BlockQ2_K, false>;
     if (dtype == DType::Q4_K) return cpu_moe_x86::dot_k_dispatch<BlockQ4_K, false>;
+    if (dtype == DType::Q5_K) return cpu_moe_x86::dot_k_dispatch<BlockQ5_K, false>;
     if (dtype == DType::Q6_K) return cpu_moe_x86::dot_k_dispatch<BlockQ6_K, false>;
 #else
     (void)dtype;
@@ -403,6 +413,44 @@ void cpu_moe_avx2_quantize_q8(const float* input, CpuQ8K* output, int cols) {
             const auto sum = _mm_sad_epu8(_mm_xor_si128(packed, bias), _mm_setzero_si128());
             block.sums[sub] = static_cast<int16_t>(_mm_cvtsi128_si32(sum) + _mm_extract_epi16(sum, 4) - 16 * 128);
         }
+    }
+#else
+    (void)input; (void)output; (void)cols;
+#endif
+}
+
+void cpu_moe_avx2_quantize_q8_small(const float* input, CpuQ8Small* output, int cols) {
+#ifdef __AVX2__
+    const auto abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    const auto infinity = _mm256_castsi256_ps(_mm256_set1_epi32(0x7f800000));
+    const auto finite_load = [&](const float* p) {
+        const auto x = _mm256_loadu_ps(p);
+        return _mm256_and_ps(x, _mm256_cmp_ps(_mm256_and_ps(x, abs_mask), infinity, _CMP_LT_OQ));
+    };
+    for (int i = 0; i < cols; i += 32) {
+        auto& block = output[i / 32];
+        const auto a = finite_load(input + i), b = finite_load(input + i + 8);
+        const auto c = finite_load(input + i + 16), d = finite_load(input + i + 24);
+        const auto abs = [&](auto x) { return _mm256_and_ps(x, abs_mask); };
+        const auto maxima = _mm256_max_ps(_mm256_max_ps(abs(a), abs(b)), _mm256_max_ps(abs(c), abs(d)));
+        auto peak = _mm_max_ps(_mm256_castps256_ps128(maxima), _mm256_extractf128_ps(maxima, 1));
+        peak = _mm_max_ps(peak, _mm_movehl_ps(peak, peak));
+        peak = _mm_max_ss(peak, _mm_shuffle_ps(peak, peak, _MM_SHUFFLE(0, 0, 0, 1)));
+        const float max = _mm_cvtss_f32(peak);
+        const float inv = max > 0.f ? 127.0f / max : 0.f;
+        block.scale = max / 127.0f;
+        // A tiny finite peak can overflow its reciprocal even though x / peak is bounded.
+        const auto q = [&](auto x) {
+            const auto scaled = std::isfinite(inv) ? _mm256_mul_ps(x, _mm256_set1_ps(inv)) :
+                _mm256_mul_ps(_mm256_div_ps(x, _mm256_set1_ps(max)), _mm256_set1_ps(127.0f));
+            return _mm256_cvtps_epi32(scaled);
+        };
+        const auto packed = _mm256_packs_epi16(_mm256_packs_epi32(q(a), q(b)), _mm256_packs_epi32(q(c), q(d)));
+        const auto ordered = _mm256_permutevar8x32_epi32(packed, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+        const auto values = _mm256_max_epi8(ordered, _mm256_set1_epi8(-127));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(block.values), values);
+        const auto pair = _mm256_maddubs_epi16(_mm256_set1_epi8(1), values);
+        block.sum = static_cast<int16_t>(sum_i32(_mm256_madd_epi16(pair, _mm256_set1_epi16(1))));
     }
 #else
     (void)input; (void)output; (void)cols;
