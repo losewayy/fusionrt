@@ -364,10 +364,12 @@ void gqa_prefill_causal_f32(
     int q_row_stride = 0, DType kv_dtype = DType::F32, CudaKvView cache = {}, int sliding_window = 0,
     bool causal = true, const int* image_bounds = nullptr);
 
-// Online Tensor Core prefill with FP32 softmax and accumulation.
+// Online prefill with FP32 softmax and output accumulation.
+// Optional device-side image ranges are [start, end) in absolute KV positions, with -1 for text rows.
 void gqa_prefill_online_f32(const float* q, int q_stride, CudaKvView cache, float* out,
                             int rows, int q_heads, int kv_heads, int head_dim,
-                            int start_pos, float scale, cudaStream_t stream, int sliding_window = 0);
+                            int start_pos, float scale, cudaStream_t stream, int sliding_window = 0,
+                            const int* image_bounds = nullptr);
 
 // Sparse MoE helper kernels
 // The cache has one FP32 plane with rows [normalized latent, rotary key].

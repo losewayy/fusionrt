@@ -1,4 +1,5 @@
 #include "epilogue_common.cuh"
+#include "elementwise_ops.h"
 
 #include <algorithm>
 
@@ -68,10 +69,10 @@ __global__ void k_vision_standardize(float* x, const float* bias, const float* s
     if (i < count) x[i] = (x[i] - bias[i % cols]) * scale[i % cols];
 }
 
-template <bool Mix = false>
+template <bool Mix = false, bool AddResidual = false>
 __global__ void k_rmsnorm_f32(const float* __restrict__ x, const float* __restrict__ w,
                               float* __restrict__ y, int cols, float eps,
-                              float input_scale, float output_scale) {
+                              float input_scale, float output_scale, const float* residual = nullptr) {
     __shared__ float smem[32];
     int row = blockIdx.x;
     const float* xr = x + row * cols;
@@ -86,7 +87,10 @@ __global__ void k_rmsnorm_f32(const float* __restrict__ x, const float* __restri
     float inv_rms = rsqrtf(total_sq / static_cast<float>(cols) + eps);
     for (int c = threadIdx.x; c < cols; c += blockDim.x) {
         const float norm = xr[c] * inv_rms * w[c];
-        if constexpr (Mix) {
+        if constexpr (AddResidual) {
+            // Retain the separate FP32 rounding boundaries of norm, residual, and scale.
+            yr[c] = __fadd_rn(residual[row * cols + c], norm) * output_scale;
+        } else if constexpr (Mix) {
             // Match separate scale, add, and scale kernels at their FP32 rounding boundaries.
             yr[c] = __fadd_rn(yr[c] * input_scale, norm) * output_scale;
         } else {
@@ -462,6 +466,12 @@ void rmsnorm_f32(const float* x, const float* weight, float* y,
                  int rows, int cols, float eps, cudaStream_t stream) {
     int threads = std::min(1024, std::max(32, ((cols + 31) / 32) * 32));
     k_rmsnorm_f32<><<<rows, threads, 0, stream>>>(x, weight, y, cols, eps, 0.f, 0.f);
+}
+
+void rmsnorm_add_residual_f32(const float* x, const float* weight, const float* residual, float* out,
+                              int rows, int cols, float eps, float scale, cudaStream_t stream) {
+    const int threads = std::min(1024, std::max(32, ((cols + 31) / 32) * 32));
+    k_rmsnorm_f32<false, true><<<rows, threads, 0, stream>>>(x, weight, out, cols, eps, 0.f, scale, residual);
 }
 
 void rmsnorm_mix_f32(const float* x, const float* weight, float* inout, int rows, int cols,

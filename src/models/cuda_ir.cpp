@@ -1,5 +1,7 @@
 #include "cuda_ir.h"
+#include "../cuda/epilogue/elementwise_ops.h"
 #include "../cuda/sequence/block_diffusion.h"
+#include "../cuda/sequence/flash_attention.h"
 #include "cuda_trace.h"
 #include "cuda_profile.h"
 #include "../core/moe_route_trace.h"
@@ -199,6 +201,7 @@ void execute_ir_graph_cuda(
     }
     auto layer_reset_mark = ctx.scratch_arena().mark();
     int non_carry_busy_until = -1;
+    int prefused_add = -1;
 
     auto& bufs = ws.bufs;
     std::fill(bufs.begin(), bufs.end(), Tensor{});
@@ -248,7 +251,9 @@ void execute_ir_graph_cuda(
         };
 
         CudaNodeObservation* observed = nullptr;
-        if constexpr (Observe) observed = observer->begin(ni);
+        if constexpr (Observe) {
+            if (ni != prefused_add) observed = observer->begin(ni);
+        }
         auto* linear = observed ? &observed->linear : nullptr;
         auto run_gated_mmq = [&] {
             if (!use_fused || is_lm_head || rows <= 1 || rows < ctx.mmq_crossover_m()) return false;
@@ -291,6 +296,22 @@ void execute_ir_graph_cuda(
                 const float* b = add ? bufs[node.inputs[1]].ptr<float>() : nullptr;
                 float* res = add ? get_out_buf(node.residual_out, node.input_cols, rows).template ptr<float>() : nullptr;
                 const float* weight = node.norm_weight->ptr<float>();
+                if (!add && use_fused && !layer_trace && !is_lm_head &&
+                    !node.share_quantized_activation && node.out != g.nextn_hidden &&
+                    ni + 1 < num_nodes && last_use[node.out] == ni + 1) {
+                    const auto& next = g.nodes[ni + 1];
+                    if (next.alive && next.op == OpKind::ADD_RESIDUAL && next.inputs[1] == node.out &&
+                        next.inputs[0] != node.out && next.output_cols == node.input_cols) {
+                        const auto& residual = bufs[next.inputs[0]];
+                        if (residual.data && residual.dtype == DType::F32) {
+                            auto* out = get_out_buf(next.out, next.output_cols, rows).template ptr<float>();
+                            cuda_ops::rmsnorm_add_residual_f32(a, weight, residual.ptr<float>(), out,
+                                rows, next.output_cols, node.norm_eps, next.output_scale, ctx.stream());
+                            prefused_add = ni + 1;
+                            break;
+                        }
+                    }
+                }
                 if (node.share_quantized_activation && (rows == 1 || rows >= ctx.mmq_crossover_m())) {
                     bufs[node.out] = ctx.scratch_arena().alloc_tensor({rows, node.input_cols}, DType::Q8_1);
                     non_carry_busy_until = std::max(non_carry_busy_until, last_use[node.out]);
@@ -364,6 +385,7 @@ void execute_ir_graph_cuda(
                 break;
             }
             case OpKind::ADD_RESIDUAL: {
+                if (ni == prefused_add) break;
                 Tensor& out_t = get_out_buf(node.out, node.output_cols, rows);
                 const int count = rows * node.output_cols;
                 cuda_ops::add_residual_f32(bufs[node.inputs[0]].ptr<float>(), bufs[node.inputs[1]].ptr<float>(),
@@ -562,11 +584,31 @@ void execute_ir_graph_cuda(
                                 record_splits(launch, false);
                                 ctx.scratch_arena().reset(mark);
                             }
-                        } else if (!image_bounds && (hd == 64 || hd == 128 || hd == 256 || hd == 512) &&
-                                   start_pos + rows >= 512) {
-                            record_gqa("cuda_gqa_prefill_online", "fp16");
-                            cuda_ops::gqa_prefill_online_f32(q_p, q_stride, state, attn_out.ptr<float>(),
-                                rows, nq, nkv, hd, start_pos, scale, ctx.stream(), L.sliding_window);
+                        } else if ((hd == 64 || hd == 128 || hd == 256 || hd == 512) &&
+                                   (state.dtype == DType::F16 || state.dtype == DType::Q8_0 ||
+                                    state.dtype == DType::K8V4 || state.dtype == DType::K4V4 ||
+                                    state.dtype == DType::BF16 || state.dtype == DType::F8_E4M3 ||
+                                    (hd != 512 && !image_bounds && state.dtype == DType::F32 && start_pos + rows >= 512))) {
+                            const int splits = hd == 512 && state.dtype == DType::F16
+                                ? cuda_ops::try_gqa_prefill_hd512_f16_split(ctx, q_p, q_stride, state,
+                                    attn_out.ptr<float>(), rows, nq, nkv, start_pos, scale, L.sliding_window, image_bounds)
+                                : 0;
+                            if (splits > 0) {
+                                record_gqa("cuda_gqa_prefill_hd512_f16_split", "fp16");
+                                if (observed) {
+                                    observed->gqa.add_partials(rows * nq, hd, splits, splits);
+                                    observed->gqa.repeated_queries += int64_t{rows - 1} * (splits - 1);
+                                    observed->gqa.merge_splits += int64_t{rows - 1} * splits;
+                                }
+                            } else {
+                                if (cuda_ops::use_fp32_f16_prefill(state.dtype, start_pos, rows, image_bounds)) {
+                                    record_gqa(image_bounds ? "cuda_gqa_prefill_streamed_image_mask" : "cuda_gqa_prefill_streamed", "fp32");
+                                } else {
+                                    record_gqa(image_bounds ? "cuda_gqa_prefill_online_image_mask" : "cuda_gqa_prefill_online", "fp16");
+                                }
+                                cuda_ops::gqa_prefill_online_f32(q_p, q_stride, state, attn_out.ptr<float>(),
+                                    rows, nq, nkv, hd, start_pos, scale, ctx.stream(), L.sliding_window, image_bounds);
+                            }
                         } else {
                             record_gqa(image_bounds ? "cuda_gqa_prefill_image_mask" : "cuda_gqa_prefill_causal");
                             cuda_ops::gqa_prefill_causal_f32(q_p, nullptr, nullptr, attn_out.ptr<float>(),
@@ -760,7 +802,7 @@ void execute_ir_graph_cuda(
             cuda_ops::softcap_f32(logits_buf.ptr<float>(), rows * node.output_cols, g.final_logit_softcapping, ctx.stream());
         }
         if constexpr (Observe) {
-            observer->end(ni, node, bufs);
+            if (ni != prefused_add) observer->end(ni, node, bufs);
             if (layer_trace) {
                 int value = node.residual_out >= 0 ? node.residual_out : node.out;
                 const std::string& name = g.values[value].name;

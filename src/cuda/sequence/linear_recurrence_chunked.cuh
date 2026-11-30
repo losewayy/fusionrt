@@ -216,13 +216,6 @@ __device__ __forceinline__ GdnMmaB gdn_shared_b(const GdnBf16Matrix<R, C>& b, in
     return {gdn_ldmatrix2<Transpose>(&b.hi[r][pk]), gdn_ldmatrix2<Transpose>(&b.lo[r][pk])};
 }
 
-template <int DK>
-__device__ __forceinline__ GdnMmaA gdn_global_a(const uint2* q, int row, int k, int lane) {
-    const uint2* p = q + (row + lane / 4) * (DK / 2) + k / 2 + lane % 4;
-    const uint2 a = p[0], b = p[4 * DK], c = p[4], d = p[4 * DK + 4];
-    return {make_uint4(a.x, b.x, c.x, d.x), make_uint4(a.y, b.y, c.y, d.y)};
-}
-
 __device__ __forceinline__ uint2 gdn_coefficient_pair(unsigned a, unsigned b) {
     return make_uint2(__byte_perm(a, b, 0x5410), __byte_perm(a, b, 0x7632));
 }
@@ -371,7 +364,7 @@ void k_gdn_chunkwise_ssm(
         GdnBf16Matrix<C, C> matrix[2];
     };
     __shared__ Workspace scratch;
-    __shared__ GdnBf16Matrix<C, DK> keys;
+    __shared__ GdnBf16Matrix<C, DK> keys, queries_shared;
     __shared__ GdnBf16Matrix<C, V> rhs, delta, weighted;
     __shared__ float before[C], after[C];
 
@@ -413,7 +406,10 @@ void k_gdn_chunkwise_ssm(
             after[tid] = decay[C + tid];
         }
         for (int i = tid; i < C * (DK / 2); i += Threads) {
-            keys.store(i / (DK / 2), 2 * (i % (DK / 2)), k[i]);
+            const int r = i / (DK / 2), c = 2 * (i % (DK / 2));
+            keys.store(r, c, k[i]);
+            // Each projection warp reads the same Q tile for its own V columns.
+            if (has_state) queries_shared.store(r, c, q[i]);
         }
         if (has_state) {
             #pragma unroll
@@ -436,7 +432,7 @@ void k_gdn_chunkwise_ssm(
             return accum;
         };
         const float4 qstate = has_state && project_queries
-            ? project([&](int d) { return gdn_global_a<DK>(q, 0, d, lane); })
+            ? project([&](int d) { return gdn_shared_a(queries_shared, 0, d, lane); })
             : float4{};
         if (project_keys) {
             const float4 projection = has_state ? project([&](int d) { return gdn_shared_a(keys, 0, d, lane); }) : float4{};
