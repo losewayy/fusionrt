@@ -296,7 +296,7 @@ void execute_ir_graph_cuda(
                 const float* b = add ? bufs[node.inputs[1]].ptr<float>() : nullptr;
                 float* res = add ? get_out_buf(node.residual_out, node.input_cols, rows).template ptr<float>() : nullptr;
                 const float* weight = node.norm_weight->ptr<float>();
-                if (!add && use_fused && rows > 1 && !layer_trace && !is_lm_head &&
+                if (!add && use_fused && !layer_trace && !is_lm_head &&
                     !node.share_quantized_activation && node.out != g.nextn_hidden &&
                     ni + 1 < num_nodes && last_use[node.out] == ni + 1) {
                     const auto& next = g.nodes[ni + 1];
@@ -581,12 +581,12 @@ void execute_ir_graph_cuda(
                                 record_splits(launch, false);
                                 ctx.scratch_arena().reset(mark);
                             }
-                        } else if (!image_bounds && (hd == 64 || hd == 128 || hd == 256 ||
-                                   (hd == 512 && (state.dtype == DType::F16 || state.dtype == DType::Q8_0 ||
-                                                  state.dtype == DType::K8V4))) && start_pos + rows >= 512) {
-                            const int splits = hd == 512 && state.dtype == DType::F16 && L.sliding_window <= 0
+                        } else if ((hd == 64 || hd == 128 || hd == 256 || hd == 512) &&
+                                   (state.dtype == DType::F16 || state.dtype == DType::Q8_0 || state.dtype == DType::K8V4 ||
+                                    (hd != 512 && !image_bounds && state.dtype == DType::F32 && start_pos + rows >= 512))) {
+                            const int splits = hd == 512 && state.dtype == DType::F16
                                 ? cuda_ops::try_gqa_prefill_hd512_f16_split(ctx, q_p, q_stride, state,
-                                    attn_out.ptr<float>(), rows, nq, nkv, start_pos, scale)
+                                    attn_out.ptr<float>(), rows, nq, nkv, start_pos, scale, L.sliding_window, image_bounds)
                                 : 0;
                             if (splits > 0) {
                                 record_gqa("cuda_gqa_prefill_hd512_f16_split", "fp16");
@@ -596,9 +596,13 @@ void execute_ir_graph_cuda(
                                     observed->gqa.merge_splits += int64_t{rows - 1} * splits;
                                 }
                             } else {
-                                record_gqa("cuda_gqa_prefill_online", "fp16");
+                                if (cuda_ops::use_fp32_f16_prefill(state.dtype, start_pos, rows, image_bounds)) {
+                                    record_gqa(image_bounds ? "cuda_gqa_prefill_streamed_image_mask" : "cuda_gqa_prefill_streamed", "fp32");
+                                } else {
+                                    record_gqa(image_bounds ? "cuda_gqa_prefill_online_image_mask" : "cuda_gqa_prefill_online", "fp16");
+                                }
                                 cuda_ops::gqa_prefill_online_f32(q_p, q_stride, state, attn_out.ptr<float>(),
-                                    rows, nq, nkv, hd, start_pos, scale, ctx.stream(), L.sliding_window);
+                                    rows, nq, nkv, hd, start_pos, scale, ctx.stream(), L.sliding_window, image_bounds);
                             }
                         } else {
                             record_gqa(image_bounds ? "cuda_gqa_prefill_image_mask" : "cuda_gqa_prefill_causal");

@@ -264,7 +264,7 @@ __global__ void k_gqa_prefill_causal(
 }
 
 template <int HD, typename Cache, bool Decode = false, int Warps = 8, bool FirstPage = false,
-          bool Windowed = false, bool Causal = true, bool ImageMask = false>
+          bool Windowed = false, bool Causal = true, bool ImageMask = false, bool AsyncHalf = false>
 __global__ void k_gqa_prefill_tiled(
     const float* __restrict__ q, int q_stride,
     const Cache* __restrict__ k_cache, const Cache* __restrict__ v_cache,
@@ -280,6 +280,9 @@ __global__ void k_gqa_prefill_tiled(
     // Separate the four token rows' shared-memory banks.
     alignas(16) __shared__ float keys[BKV][HD + (Decode ? ScoreLanes : 0)];
     alignas(16) __shared__ float values[BKV][HD];
+    extern __shared__ __align__(16) half packed[];
+    constexpr int Plane = BKV * HD;
+    int stage = 0;
 
     int kvh = Decode ? blockIdx.x : blockIdx.y;
     int group = num_q_heads / num_kv_heads;
@@ -345,59 +348,93 @@ __global__ void k_gqa_prefill_tiled(
         }
     }
 
-    float max_score = -INFINITY, sum = 0.0f;
-    for (int base = tile_start; base < tile_end; base += BKV) {
-        constexpr int V = Mixed ? 8 :
-            (Decode || FirstPage || std::is_same_v<Cache, int8_t>) ? 16 / sizeof(Cache) : 1;
-        for (int i = threadIdx.x; i < BKV * HD / V; i += Warps * 32) {
-            const int t = (V * i) / HD, d = (V * i) % HD;
+    // Load packed half tiles ahead without rounding Q or changing the FP32 reduction.
+    auto load = [&](int bank, int base) {
+        auto* sk = packed + bank * 2 * Plane;
+        auto* sv = sk + Plane;
+        for (int i = threadIdx.x; i < BKV * (HD / 8); i += 32 * Warps) {
+            const int t = i / (HD / 8), d = i % (HD / 8) * 8;
             const int pos = min(base + t, tile_end - 1);
             const auto* kr = kv_row<false>(k_cache, cache, pos, kvh, num_kv_heads, HD);
             const auto* vr = kv_row<true>(v_cache, cache, pos, kvh, num_kv_heads, HD);
-            if constexpr (Mixed) {
-                const float dk = __half2float(kv_scales<false>(cache, pos, kvh, HD)[d / 32]);
-                const float dv = __half2float(kv_scales<true, true>(cache, pos, kvh, HD)[d / 32]);
-                if constexpr (Decode) {
-                    const auto packed = load_mixed_kv8(kr, vr, d);
-                    #pragma unroll
-                    for (int j = 0; j < V; ++j) {
-                        keys[t][d + j] = float(reinterpret_cast<const int8_t*>(&packed.keys)[j]) * dk;
-                        values[t][d + j] = float(int(reinterpret_cast<const uint8_t*>(&packed.values)[j]) - 8) * dv;
-                    }
-                } else {
-                    #pragma unroll
-                    for (int j = 0; j < V; ++j) {
-                        keys[t][d + j] = static_cast<int8_t>(kr[d + j]) * dk;
-                        values[t][d + j] = kv_q4_nibble(vr, d + j) * dv;
-                    }
-                }
-            } else if constexpr (std::is_same_v<Cache, int8_t>) {
-                const uint4 k = *reinterpret_cast<const uint4*>(kr + d);
-                const uint4 v = *reinterpret_cast<const uint4*>(vr + d);
-                const float dk = __half2float(kv_scales<false>(cache, pos, kvh, HD)[d / 32]);
-                const float dv = __half2float(kv_scales<true>(cache, pos, kvh, HD)[d / 32]);
-                #pragma unroll
-                for (int j = 0; j < V; ++j) {
-                    keys[t][d+j] = float(reinterpret_cast<const int8_t*>(&k)[j]) * dk;
-                    values[t][d+j] = float(reinterpret_cast<const int8_t*>(&v)[j]) * dv;
-                }
-            } else if constexpr ((Decode || FirstPage) && std::is_same_v<Cache, half>) {
-                const uint4 k = *reinterpret_cast<const uint4*>(kr + d);
-                const uint4 v = *reinterpret_cast<const uint4*>(vr + d);
-                #pragma unroll
-                for (int j = 0; j < V / 2; ++j) {
-                    reinterpret_cast<float2*>(keys[t] + d)[j] = __half22float2(reinterpret_cast<const half2*>(&k)[j]);
-                    reinterpret_cast<float2*>(values[t] + d)[j] = __half22float2(reinterpret_cast<const half2*>(&v)[j]);
-                }
-            } else if constexpr (FirstPage && std::is_same_v<Cache, float>) {
-                *reinterpret_cast<float4*>(keys[t] + d) = *reinterpret_cast<const float4*>(kr + d);
-                *reinterpret_cast<float4*>(values[t] + d) = *reinterpret_cast<const float4*>(vr + d);
-            } else {
-                keys[t][d] = static_cast<float>(kr[d]);
-                values[t][d] = static_cast<float>(vr[d]);
-            }
+            attention_copy_16(sk + t * HD + d, kr + d);
+            attention_copy_16(sv + t * HD + d, vr + d);
         }
-        __syncthreads();
+        attention_commit();
+    };
+    if constexpr (AsyncHalf) {
+        static_assert(!Decode && std::is_same_v<Cache, half>);
+        if (tile_start < tile_end) {
+            load(0, tile_start);
+            attention_wait();
+            __syncthreads();
+        }
+    }
+    float max_score = -INFINITY, sum = 0.0f;
+    for (int base = tile_start; base < tile_end; base += BKV) {
+        if constexpr (AsyncHalf) {
+            if (base + BKV < tile_end) load(stage ^ 1, base + BKV);
+        } else {
+            constexpr int V = Mixed ? 8 :
+                (Decode || FirstPage || std::is_same_v<Cache, int8_t>) ? 16 / sizeof(Cache) : 1;
+            for (int i = threadIdx.x; i < BKV * HD / V; i += Warps * 32) {
+                const int t = (V * i) / HD, d = (V * i) % HD;
+                const int pos = min(base + t, tile_end - 1);
+                const auto* kr = kv_row<false>(k_cache, cache, pos, kvh, num_kv_heads, HD);
+                const auto* vr = kv_row<true>(v_cache, cache, pos, kvh, num_kv_heads, HD);
+                if constexpr (Mixed) {
+                    const float dk = __half2float(kv_scales<false>(cache, pos, kvh, HD)[d / 32]);
+                    const float dv = __half2float(kv_scales<true, true>(cache, pos, kvh, HD)[d / 32]);
+                    if constexpr (Decode) {
+                        const auto packed = load_mixed_kv8(kr, vr, d);
+                        #pragma unroll
+                        for (int j = 0; j < V; ++j) {
+                            keys[t][d + j] = float(reinterpret_cast<const int8_t*>(&packed.keys)[j]) * dk;
+                            values[t][d + j] = float(int(reinterpret_cast<const uint8_t*>(&packed.values)[j]) - 8) * dv;
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int j = 0; j < V; ++j) {
+                            keys[t][d + j] = static_cast<int8_t>(kr[d + j]) * dk;
+                            values[t][d + j] = kv_q4_nibble(vr, d + j) * dv;
+                        }
+                    }
+                } else if constexpr (std::is_same_v<Cache, int8_t>) {
+                    const uint4 k = *reinterpret_cast<const uint4*>(kr + d);
+                    const uint4 v = *reinterpret_cast<const uint4*>(vr + d);
+                    const float dk = __half2float(kv_scales<false>(cache, pos, kvh, HD)[d / 32]);
+                    const float dv = __half2float(kv_scales<true>(cache, pos, kvh, HD)[d / 32]);
+                    #pragma unroll
+                    for (int j = 0; j < V; ++j) {
+                        keys[t][d+j] = float(reinterpret_cast<const int8_t*>(&k)[j]) * dk;
+                        values[t][d+j] = float(reinterpret_cast<const int8_t*>(&v)[j]) * dv;
+                    }
+                } else if constexpr ((Decode || FirstPage) && std::is_same_v<Cache, half>) {
+                    const uint4 k = *reinterpret_cast<const uint4*>(kr + d);
+                    const uint4 v = *reinterpret_cast<const uint4*>(vr + d);
+                    #pragma unroll
+                    for (int j = 0; j < V / 2; ++j) {
+                        reinterpret_cast<float2*>(keys[t] + d)[j] = __half22float2(reinterpret_cast<const half2*>(&k)[j]);
+                        reinterpret_cast<float2*>(values[t] + d)[j] = __half22float2(reinterpret_cast<const half2*>(&v)[j]);
+                    }
+                } else if constexpr (FirstPage && std::is_same_v<Cache, float>) {
+                    *reinterpret_cast<float4*>(keys[t] + d) = *reinterpret_cast<const float4*>(kr + d);
+                    *reinterpret_cast<float4*>(values[t] + d) = *reinterpret_cast<const float4*>(vr + d);
+                } else {
+                    keys[t][d] = static_cast<float>(kr[d]);
+                    values[t][d] = static_cast<float>(vr[d]);
+                }
+            }
+            __syncthreads();
+        }
+        auto key_at = [&](int t, int d) {
+            if constexpr (AsyncHalf) return __half2float(packed[stage * 2 * Plane + t * HD + d]);
+            else return keys[t][d];
+        };
+        auto value_at = [&](int t, int d) {
+            if constexpr (AsyncHalf) return __half2float(packed[(stage * 2 + 1) * Plane + t * HD + d]);
+            else return values[t][d];
+        };
         if (valid && base < kv_end && (!Windowed || base + BKV > first_key)) {
             float scores[BKV];
             float next_max = max_score;
@@ -410,7 +447,7 @@ __global__ void k_gqa_prefill_tiled(
                     #pragma unroll
                     for (int j = 0; j < TokensPerWarp; ++j) {
                         const int col = d * 32 + j * ScoreLanes + lane % ScoreLanes;
-                        parts[j] = fmaf(q_reg[d][j], keys[key_t][col], parts[j]);
+                        parts[j] = fmaf(q_reg[d][j], key_at(key_t, col), parts[j]);
                     }
                 }
                 float dot = parts[0];
@@ -436,8 +473,12 @@ __global__ void k_gqa_prefill_tiled(
                 float p = __expf(scores[t] - max_score);
                 sum += p;
                 #pragma unroll
-                for (int d = 0; d < DP; ++d) o_reg[d] = fmaf(p, values[t][d * 32 + lane], o_reg[d]);
+                for (int d = 0; d < DP; ++d) o_reg[d] = fmaf(p, value_at(t, d * 32 + lane), o_reg[d]);
             }
+        }
+        if constexpr (AsyncHalf) {
+            attention_wait();
+            stage ^= 1;
         }
         __syncthreads();
     }
@@ -720,12 +761,20 @@ struct OnlineAttentionTile {
         (Q * SharedQ + (HalfAsync ? 2 : 1) * Stage) * sizeof(half) + (PackedAsync ? 2 * Packed::Bytes : 0));
 };
 
+__device__ __forceinline__ int2 attention_image_range(const int* bounds, int row, int start, int window) {
+    const int last = start + row;
+    const int first = window > 0 ? max(0, last + 1 - window) : 0;
+    const int image_start = bounds[2 * row];
+    return image_start < 0 ? make_int2(first, last) : make_int2(min(first, image_start), bounds[2 * row + 1] - 1);
+}
+
 // Keep scores, softmax state and output fragments on chip; K and V are shared
 // by all query rows and heads in this KV group.
-template <int HD, int Warps, typename Cache, bool Windowed, bool Split = false>
+template <int HD, int Warps, typename Cache, bool Windowed, bool Split = false, bool ImageMask = false>
 __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride, CudaKvView cache, float* out,
                                                   int rows, int nq, int nkv, int start, float scale, half* sh,
-                                                  int sliding_window, float2* stats = nullptr) {
+                                                  int sliding_window, float2* stats = nullptr,
+                                                  const int* image_bounds = nullptr) {
     using Tile = OnlineAttentionTile<HD, Warps, Cache>;
     constexpr int Q = Tile::Q, K = Tile::K, SharedQ = Tile::SharedQ;
     constexpr int ValueFragments = HD / (8 * Tile::ValueSlices);
@@ -741,9 +790,31 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
     const int quad = lane / 4, col = 2 * (lane % 4);
     const int group = nq / nkv, head = blockIdx.x;
     // Start the longest causal blocks first so they do not form a tail.
-    const int q_tile = PairLoad && !Windowed ? gridDim.y - 1 - blockIdx.y : blockIdx.y;
+    const int q_tile = PairLoad && !Windowed && !ImageMask ? gridDim.y - 1 - blockIdx.y : blockIdx.y;
     const int qr = q_tile * Q;
     const int end = rows * group;
+    const int first = start + qr / group, last_query = start + min(qr + Q - 1, end - 1) / group;
+    int first_key = Windowed ? max(0, first + 1 - sliding_window) : 0;
+    int last = last_query;
+    if constexpr (ImageMask) {
+        // Image ranges can extend across several query tiles, so endpoints alone are not enough.
+        auto* range = reinterpret_cast<int2*>(sh);
+        if (tid < 32) {
+            int lo = INT_MAX, hi = -1;
+            for (int row = qr / group + lane; row <= last_query - start; row += 32) {
+                const auto b = attention_image_range(image_bounds, row, start, sliding_window);
+                lo = min(lo, b.x);
+                hi = max(hi, b.y);
+            }
+            lo = __reduce_min_sync(mask, lo);
+            hi = __reduce_max_sync(mask, hi);
+            if (lane == 0) *range = make_int2(lo, hi);
+        }
+        __syncthreads();
+        first_key = range->x;
+        last = range->y;
+        __syncthreads();
+    }
     for (int i = tid; i < Q * HD / 8; i += blockDim.x) {
         const int r = i / (HD / 8), d = (i % (HD / 8)) * 8;
         const int j = min(qr + r, end - 1);
@@ -766,8 +837,7 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
     }
     __syncthreads();
     const int j0 = qr + warp * 16 + quad, j1 = j0 + 8;
-    const int last0 = start + min(j0, end - 1) / group, last1 = start + min(j1, end - 1) / group;
-    const int first = start + qr / group, last = start + min(qr + Q - 1, end - 1) / group;
+    int last0 = start + min(j0, end - 1) / group, last1 = start + min(j1, end - 1) / group;
     const int arow = warp * 16 + lane % 16, acol = 8 * (lane / 16);
     uint4 query[SharedQ == HD ? 1 : (HD - SharedQ) / 16];
     if constexpr (SharedQ < HD) {
@@ -779,14 +849,23 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
     }
     float max0 = -INFINITY, max1 = -INFINITY, sum0 = 0.0f, sum1 = 0.0f;
     float4 acc[ValueFragments]{};
-    const int first0 = Windowed ? max(0, last0 + 1 - sliding_window) : 0;
-    const int first1 = Windowed ? max(0, last1 + 1 - sliding_window) : 0;
+    int first0 = Windowed ? max(0, last0 + 1 - sliding_window) : 0;
+    int first1 = Windowed ? max(0, last1 + 1 - sliding_window) : 0;
     const int warp_first = qr + warp * 16;
-    const int warp_last = start + min(warp_first + 15, end - 1) / group;
-    const int first_key = Windowed ? max(0, first + 1 - sliding_window) : 0;
-    const int warp_first_key = Windowed ? max(0, start + warp_first / group + 1 - sliding_window) : 0;
-    const int warp_interior_first = Windowed ? max(0, warp_last + 1 - sliding_window) : 0;
-    const int warp_interior_last = start + warp_first / group;
+    int warp_last = start + min(warp_first + 15, end - 1) / group;
+    int warp_first_key = Windowed ? max(0, start + warp_first / group + 1 - sliding_window) : 0;
+    int warp_interior_first = Windowed ? max(0, warp_last + 1 - sliding_window) : 0;
+    int warp_interior_last = start + warp_first / group;
+    if constexpr (ImageMask) {
+        const auto b0 = attention_image_range(image_bounds, min(j0, end - 1) / group, start, sliding_window);
+        const auto b1 = attention_image_range(image_bounds, min(j1, end - 1) / group, start, sliding_window);
+        first0 = b0.x; last0 = b0.y;
+        first1 = b1.x; last1 = b1.y;
+        warp_first_key = __reduce_min_sync(mask, min(first0, first1));
+        warp_last = __reduce_max_sync(mask, max(last0, last1));
+        warp_interior_first = __reduce_max_sync(mask, max(first0, first1));
+        warp_interior_last = __reduce_min_sync(mask, min(last0, last1));
+    }
     int start_tile = first_key / K * K;
     int through = last;
     if constexpr (Split) {
@@ -889,13 +968,13 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
                     const int pos = base + 8 * i + col;
                     auto& s = scores[i];
                     if constexpr (HalfQK) {
-                        s = {attention_mask_pair<Windowed>(s.x, pos, last0, first0),
-                             attention_mask_pair<Windowed>(s.y, pos, last1, first1)};
+                        s = {attention_mask_pair<Windowed || ImageMask>(s.x, pos, last0, first0),
+                             attention_mask_pair<Windowed || ImageMask>(s.y, pos, last1, first1)};
                     } else {
-                        if (pos > last0 || (Windowed && pos < first0)) s.x = -INFINITY;
-                        if (pos + 1 > last0 || (Windowed && pos + 1 < first0)) s.y = -INFINITY;
-                        if (pos > last1 || (Windowed && pos < first1)) s.z = -INFINITY;
-                        if (pos + 1 > last1 || (Windowed && pos + 1 < first1)) s.w = -INFINITY;
+                        if (pos > last0 || ((Windowed || ImageMask) && pos < first0)) s.x = -INFINITY;
+                        if (pos + 1 > last0 || ((Windowed || ImageMask) && pos + 1 < first0)) s.y = -INFINITY;
+                        if (pos > last1 || ((Windowed || ImageMask) && pos < first1)) s.z = -INFINITY;
+                        if (pos + 1 > last1 || ((Windowed || ImageMask) && pos + 1 < first1)) s.w = -INFINITY;
                     }
                 }
             }
@@ -1010,12 +1089,13 @@ __device__ __forceinline__ void gqa_prefill_online(const float* q, int q_stride,
     }
 }
 
-template <int HD, int Warps, typename Cache, bool Windowed>
+template <int HD, int Warps, typename Cache, bool Windowed, bool ImageMask = false>
 __global__ __launch_bounds__(32 * Warps)
 void k_gqa_prefill_online(const float* q, int q_stride, CudaKvView cache, float* out,
-                           int rows, int nq, int nkv, int start, float scale, int sliding_window) {
+                           int rows, int nq, int nkv, int start, float scale, int sliding_window, const int* image_bounds) {
     extern __shared__ __align__(16) half sh[];
-    gqa_prefill_online<HD, Warps, Cache, Windowed>(q, q_stride, cache, out, rows, nq, nkv, start, scale, sh, sliding_window);
+    gqa_prefill_online<HD, Warps, Cache, Windowed, false, ImageMask>(q, q_stride, cache, out,
+        rows, nq, nkv, start, scale, sh, sliding_window, nullptr, image_bounds);
 }
 
 constexpr int kWideF16Warps = 8;
@@ -1023,12 +1103,13 @@ constexpr int kWideF16Splits = 2;
 constexpr int kWideF16HeadDim = 512;
 using WideF16Tile = OnlineAttentionTile<kWideF16HeadDim, kWideF16Warps, half>;
 
+template <bool Windowed, bool ImageMask>
 __global__ __launch_bounds__(32 * kWideF16Warps)
 void k_gqa_prefill_hd512_f16_parts(const float* q, int q_stride, CudaKvView cache, float* partial, float2* stats,
-                                   int rows, int nq, int nkv, int start, float scale) {
+                                   int rows, int nq, int nkv, int start, float scale, int window, const int* image_bounds) {
     extern __shared__ __align__(16) half sh[];
-    gqa_prefill_online<kWideF16HeadDim, kWideF16Warps, half, false, true>(q, q_stride, cache, partial,
-        rows, nq, nkv, start, scale, sh, 0, stats);
+    gqa_prefill_online<kWideF16HeadDim, kWideF16Warps, half, Windowed, true, ImageMask>(q, q_stride, cache, partial,
+        rows, nq, nkv, start, scale, sh, window, stats, image_bounds);
 }
 
 __global__ void k_gqa_merge_wide_f16_prefill(const float* partial, const float2* stats, float* out, int row_count) {
@@ -1253,7 +1334,7 @@ void gqa_prefill_causal_f32(
 
 void gqa_prefill_online_f32(const float* q, int q_stride, CudaKvView cache, float* out,
                             int rows, int q_heads, int kv_heads, int head_dim, int start_pos,
-                            float scale, cudaStream_t stream, int sliding_window) {
+                            float scale, cudaStream_t stream, int sliding_window, const int* image_bounds) {
     if (rows == 0) return;
     if (head_dim != 64 && head_dim != 128 && head_dim != 256 && head_dim != 512)
         throw std::invalid_argument("Online GQA prefill requires head_dim 64, 128, 256, or 512");
@@ -1270,6 +1351,22 @@ void gqa_prefill_online_f32(const float* q, int q_stride, CudaKvView cache, floa
     if (reinterpret_cast<uintptr_t>(out) % alignof(float2) != 0)
         throw std::invalid_argument("Online GQA prefill requires an 8-byte-aligned output");
     auto launch = [&]<int HD, int Warps, typename Cache>() {
+        if constexpr (std::is_same_v<Cache, half>) {
+            if (use_fp32_f16_prefill(cache.dtype, start_pos, rows, image_bounds)) {
+                constexpr int staged = 4 * (HD == 512 ? 8 : 16) * HD * sizeof(half);
+                const auto grouped_rows = int64_t{rows} * (q_heads / kv_heads);
+                const dim3 grid(static_cast<unsigned>((grouped_rows + 7) / 8), kv_heads);
+                auto precise = [&]<bool Windowed, bool ImageMask = false>() {
+                    k_gqa_prefill_tiled<HD, half, false, 8, false, Windowed, true, ImageMask, true>
+                        <<<grid, 256, staged, stream>>>(q, q_stride, nullptr, nullptr, out, rows, q_heads, kv_heads,
+                            start_pos, scale, nullptr, 1, nullptr, cache, sliding_window, image_bounds);
+                };
+                if (image_bounds) precise.template operator()<true, true>();
+                else if (sliding_window > 0) precise.template operator()<true>();
+                else precise.template operator()<false>();
+                return;
+            }
+        }
         constexpr int Q = OnlineAttentionTile<HD, Warps, Cache>::Q;
         constexpr size_t bytes = OnlineAttentionTile<HD, Warps, Cache>::Bytes;
         const int64_t queries = int64_t{rows} * (q_heads / kv_heads);
@@ -1277,12 +1374,12 @@ void gqa_prefill_online_f32(const float* q, int q_stride, CudaKvView cache, floa
         if (tiles > 65535) throw std::invalid_argument("Online GQA prefill exceeds the CUDA grid Y limit");
         const dim3 grid(kv_heads, static_cast<unsigned>(tiles));
         const float scale2 = scale * 1.4426950408889634f;
-        auto run = [&]<bool Windowed>() {
-            if constexpr (HD == 256 && std::is_same_v<Cache, half>) {
+        auto run = [&]<bool Windowed, bool ImageMask = false>() {
+            if constexpr (HD == 256 && std::is_same_v<Cache, half> && !ImageMask) {
                 k_gqa_prefill_online_hd256<HD, Warps, Cache, Windowed><<<grid, 32 * Warps, bytes, stream>>>(
                     q, q_stride, cache, out, rows, q_heads, kv_heads, start_pos, scale2, sliding_window);
             } else {
-                constexpr auto kernel = k_gqa_prefill_online<HD, Warps, Cache, Windowed>;
+                constexpr auto kernel = k_gqa_prefill_online<HD, Warps, Cache, Windowed, ImageMask>;
                 if constexpr (bytes > 48 * 1024) {
                     static thread_local unsigned long long configured_context = 0;
                     const auto context = cuda_context_id();
@@ -1292,10 +1389,11 @@ void gqa_prefill_online_f32(const float* q, int q_stride, CudaKvView cache, floa
                     }
                 }
                 kernel<<<grid, 32 * Warps, bytes, stream>>>(
-                    q, q_stride, cache, out, rows, q_heads, kv_heads, start_pos, scale2, sliding_window);
+                    q, q_stride, cache, out, rows, q_heads, kv_heads, start_pos, scale2, sliding_window, image_bounds);
             }
         };
-        if (sliding_window > 0) run.template operator()<true>();
+        if (image_bounds) run.template operator()<false, true>();
+        else if (sliding_window > 0) run.template operator()<true>();
         else run.template operator()<false>();
     };
     auto dispatch = [&]<int HD, int Warps>() {
@@ -1312,27 +1410,29 @@ void gqa_prefill_online_f32(const float* q, int q_stride, CudaKvView cache, floa
         else if (cache.dtype == DType::Q8_0) launch.template operator()<512, 4, int8_t>();
         else if (cache.dtype == DType::K8V4) launch.template operator()<512, 4, uint8_t>();
         else gqa_prefill_causal_f32(q, nullptr, nullptr, out, rows, q_heads, kv_heads, head_dim, start_pos, 0,
-                                   scale, stream, q_stride, cache.dtype, cache, sliding_window, true, nullptr);
+                                   scale, stream, q_stride, cache.dtype, cache, sliding_window, true, image_bounds);
     }
 }
 
 int try_gqa_prefill_hd512_f16_split(CudaContext& ctx, const float* q, int q_stride, CudaKvView cache,
-                                   float* out, int rows, int nq, int nkv, int start, float scale) {
+                                   float* out, int rows, int nq, int nkv, int start, float scale,
+                                   int sliding_window, const int* image_bounds) {
     const auto& device = ctx.info();
     constexpr int HD = kWideF16HeadDim;
     const int64_t last = int64_t{start} + rows - 1;
     const int64_t q_rows = int64_t{rows} * nq;
-    if (device.sm_major != 12 || device.sm_minor != 0 ||
-        device.shared_mem_per_block_optin < static_cast<int>(WideF16Tile::Bytes) ||
-        rows <= 0 || start < rows || nq <= 0 || nkv <= 0 || nq % nkv || !q || !out ||
+    if (device.shared_mem_per_block_optin < static_cast<int>(WideF16Tile::Bytes) ||
+        rows <= 0 || start < 0 || nq <= 0 || nkv <= 0 || nq % nkv || !q || !out ||
         q_stride < int64_t{nq} * HD || q_rows > INT_MAX || reinterpret_cast<uintptr_t>(out) % alignof(float2) ||
         !cache.pages || cache.latent || cache.dtype != DType::F16 || cache.elements != int64_t{kKvPageTokens} * nkv * HD ||
         cache.plane_bytes != row_nbytes(DType::F16, cache.elements) || last >= INT_MAX - kKvPageTokens ||
         last / kKvPageTokens >= cache.max_pages)
         return 0;
     const int64_t tiles = (int64_t{rows} * (nq / nkv) + WideF16Tile::Q - 1) / WideF16Tile::Q;
-    // Give every SM a wide query tile before duplicating its Q reads for two KV ranges.
-    if (tiles > 65535 || tiles * nkv < device.multi_processor_count) return 0;
+    const int shortest = sliding_window > 0 ? std::min(start + 1, sliding_window) : start + 1;
+    // Amortize the merge over enough KV tiles and give every SM a wide query tile.
+    if (shortest < std::max(rows, 8 * WideF16Tile::K) || tiles > 65535 ||
+        tiles * nkv < device.multi_processor_count) return 0;
     auto& scratch = ctx.scratch_arena();
     constexpr size_t alignment_margin = 2 * 256;
     const size_t needed = static_cast<size_t>(q_rows) * kWideF16Splits * (HD + 2) * sizeof(float);
@@ -1341,16 +1441,23 @@ int try_gqa_prefill_hd512_f16_split(CudaContext& ctx, const float* q, int q_stri
     auto release = scratch.scoped_rewind();
     auto part = scratch.alloc_tensor({kWideF16Splits, rows, nq, HD}, DType::F32);
     auto stats = scratch.alloc_tensor({kWideF16Splits, rows, nq, 2}, DType::F32);
-    static thread_local unsigned long long configured = 0;
-    const auto context = cuda_context_id();
-    if (configured != context) {
-        FUSIONRT_CUDA_CHECK(cudaFuncSetAttribute(k_gqa_prefill_hd512_f16_parts,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(WideF16Tile::Bytes)));
-        configured = context;
-    }
     const dim3 grid(nkv, static_cast<unsigned>(tiles), kWideF16Splits);
-    k_gqa_prefill_hd512_f16_parts<<<grid, 32 * kWideF16Warps, WideF16Tile::Bytes, ctx.stream()>>>(q, q_stride,
-        cache, part.ptr<float>(), stats.ptr<float2>(), rows, nq, nkv, start, scale * 1.4426950408889634f);
+    auto run = [&]<bool Windowed, bool ImageMask = false>() {
+        constexpr auto kernel = k_gqa_prefill_hd512_f16_parts<Windowed, ImageMask>;
+        static thread_local unsigned long long configured = 0;
+        const auto context = cuda_context_id();
+        if (configured != context) {
+            FUSIONRT_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                static_cast<int>(WideF16Tile::Bytes)));
+            configured = context;
+        }
+        kernel<<<grid, 32 * kWideF16Warps, WideF16Tile::Bytes, ctx.stream()>>>(q, q_stride, cache,
+            part.ptr<float>(), stats.ptr<float2>(), rows, nq, nkv, start, scale * 1.4426950408889634f,
+            sliding_window, image_bounds);
+    };
+    if (image_bounds) run.template operator()<false, true>();
+    else if (sliding_window > 0) run.template operator()<true>();
+    else run.template operator()<false>();
     k_gqa_merge_wide_f16_prefill<<<static_cast<unsigned>(q_rows), 256, 0, ctx.stream()>>>(part.ptr<float>(),
         stats.ptr<float2>(), out, static_cast<int>(q_rows));
     return kWideF16Splits;

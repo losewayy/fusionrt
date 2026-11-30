@@ -1132,8 +1132,8 @@ void test_cuda_wave2_prefill(CudaContext& ctx) {
         const auto reference_out = arena.alloc_tensor({rows, nq * hd}, DType::F32);
         const auto online_out = arena.alloc_tensor({rows, nq * hd}, DType::F32);
         std::vector<double> f16;
-        for (auto dtype : {DType::F16, DType::F32, DType::Q8_0}) {
-            if (hd == 512 && dtype != DType::F16) continue;
+        for (auto dtype : {DType::F16, DType::F32, DType::Q8_0, DType::K8V4}) {
+            if (hd == 512 && dtype == DType::F32) continue;
             ctx.set_kv_dtype(dtype);
             const auto persistent_mark = ctx.weight_arena().mark();
             {
@@ -1149,17 +1149,20 @@ void test_cuda_wave2_prefill(CudaContext& ctx) {
                 };
                 append(0, prefix);
                 if (pool.pages() != 1) throw std::runtime_error("KV must allocate only the first page");
-                if (dtype == DType::F16) {
+                if (dtype != DType::F32) {
                     cuda_ops::gqa_prefill_causal_f32(q.ptr<float>(), nullptr, nullptr, reference_out.ptr<float>(),
                         rows, nq, nkv, hd, 0, total, scale, ctx.stream(), stride, dtype, cache);
                     cuda_ops::gqa_prefill_online_f32(q.ptr<float>(), stride, cache, online_out.ptr<float>(), rows,
                         nq, nkv, hd, 0, scale, ctx.stream());
                     const auto first_page = read(reference_out);
-                    expect_close(read(online_out), {first_page.begin(), first_page.end()}, 2e-4, 1e-3,
-                                 "Online attention against the short FP16 path");
+                    const auto online = read(online_out);
+                    if (dtype == DType::F16 && online != first_page)
+                        throw std::runtime_error("Streamed F16 prefill must preserve the FP32 reduction");
+                    expect_close(online, {first_page.begin(), first_page.end()}, 2e-4, 1e-3,
+                                 "Online attention on the first KV page");
                 }
                 append(prefix, rows);
-                const auto bytes = 4 * kKvPageTokens * nkv * hd * dtype_type_size(dtype) / dtype_block_size(dtype);
+                const auto bytes = 2 * kKvPageTokens * nkv * kv_row_nbytes(dtype, hd);
                 if (pool.pages() != 2 || pool.bytes() != bytes) throw std::runtime_error("KV page payload size mismatch");
                 const float* query = q.ptr<float>() + prefix * stride;
                 cuda_ops::gqa_prefill_causal_f32(query, nullptr, nullptr, reference_out.ptr<float>(), rows,
@@ -1170,25 +1173,38 @@ void test_cuda_wave2_prefill(CudaContext& ctx) {
                 const auto online = read(online_out);
                 const auto tolerance = hd == 512 ? 6e-4 : 2e-4;
                 expect_close(online, {reference.begin(), reference.end()}, tolerance, 1e-3, "Paged online attention");
-                if (hd == 512 && dtype == DType::F16) {
-                    constexpr int window = 37;
-                    cuda_ops::gqa_prefill_causal_f32(query, nullptr, nullptr, reference_out.ptr<float>(), rows,
-                        nq, nkv, hd, prefix, total, scale, ctx.stream(), stride, dtype, cache, window);
-                    cuda_ops::gqa_prefill_online_f32(query, stride, cache, online_out.ptr<float>(), rows,
-                        nq, nkv, hd, prefix, scale, ctx.stream(), window);
-                    const auto causal = read(reference_out);
-                    expect_close(read(online_out), {causal.begin(), causal.end()}, tolerance, 1e-3,
-                                 "HD512 online attention with Gemma scale and sliding window");
+                if (dtype != DType::F32) {
+                    constexpr int window = 7;
+                    auto range = HostTensor::create({rows, 2}, DType::I32);
+                    auto* spans = range.data<int32_t>();
+                    std::fill_n(spans, 2 * rows, -1);
+                    for (int r = 1; r < rows - 2; ++r) {
+                        spans[2 * r] = prefix + 1;
+                        spans[2 * r + 1] = total - 2;
+                    }
+                    const auto mask = ctx.upload(range, false);
+                    for (const int* bounds : {static_cast<const int*>(nullptr), mask.ptr<const int>()}) {
+                        cuda_ops::gqa_prefill_causal_f32(query, nullptr, nullptr, reference_out.ptr<float>(), rows,
+                            nq, nkv, hd, prefix, total, scale, ctx.stream(), stride, dtype, cache, window, true, bounds);
+                        cuda_ops::gqa_prefill_online_f32(query, stride, cache, online_out.ptr<float>(), rows,
+                            nq, nkv, hd, prefix, scale, ctx.stream(), window, bounds);
+                        const auto masked = read(reference_out);
+                        const auto result = read(online_out);
+                        if (dtype == DType::F16 && result != masked)
+                            throw std::runtime_error("Streamed F16 prefill must preserve the masked FP32 reduction");
+                        expect_close(result, {masked.begin(), masked.end()}, tolerance, 1e-3,
+                                     bounds ? "Online attention with image spans and sliding window" : "Online sliding window");
+                    }
                 }
-                if (dtype == DType::F16) f16.assign(reference.begin(), reference.end());
-                if (dtype == DType::Q8_0) expect_close(online, f16, 1.5e-3, 1e-2, "Q8 KV attention accuracy");
+                if (hd != 512 && dtype == DType::F16) f16.assign(reference.begin(), reference.end());
+                if (hd != 512 && dtype == DType::Q8_0) expect_close(online, f16, 1.5e-3, 1e-2, "Q8 KV attention accuracy");
             }
             ctx.weight_arena().reset(persistent_mark);
         }
         arena.reset(mark);
     }
     const auto& gpu = ctx.info();
-    if (gpu.sm_major == 12 && gpu.sm_minor == 0 && gpu.shared_mem_per_block_optin >= 96 * 1024) {
+    if (gpu.shared_mem_per_block_optin >= 96 * 1024) {
         constexpr int hd = 512, nq = 8, nkv = 2, stride = nq * hd + 64;
         const int rows = 16 * ((gpu.multi_processor_count + 1) / 2) + 1;
         const int prefix = rows + 17, total = prefix + rows;
@@ -1206,15 +1222,28 @@ void test_cuda_wave2_prefill(CudaContext& ctx) {
             nullptr, nullptr, nullptr, nullptr, total, nq, nkv, hd, 0, 0, total, 10000.0f, 1e-6f,
             true, ctx.stream(), stride, nkv * hd, nkv * hd, nullptr, cache.dtype, cache);
         const float* query = q.ptr<float>() + prefix * stride;
-        cuda_ops::gqa_prefill_online_f32(query, stride, cache, out.ptr<float>(), rows, nq, nkv, hd,
-            prefix, scale, ctx.stream());
-        const auto expected = read(out);
-        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(out.ptr(), 0, out.nbytes(), ctx.stream()));
-        const auto used = arena.used();
-        if (!cuda_ops::try_gqa_prefill_hd512_f16_split(ctx, query, stride, cache, out.ptr<float>(),
-            rows, nq, nkv, prefix, scale) || arena.used() != used)
-            throw std::runtime_error("HD512 split prefill did not launch or did not release its scratch");
-        expect_close(read(out), {expected.begin(), expected.end()}, 1e-4, 1e-3, "HD512 F16 split prefill");
+        auto range = HostTensor::create({rows, 2}, DType::I32);
+        auto* spans = range.data<int32_t>();
+        std::fill_n(spans, 2 * rows, -1);
+        for (int r = 1; r < rows - 1; ++r) {
+            spans[2 * r] = prefix + 1;
+            spans[2 * r + 1] = total - 1;
+        }
+        const auto mask = ctx.upload(range, false);
+        auto check_split = [&](int window, const int* bounds) {
+            cuda_ops::gqa_prefill_online_f32(query, stride, cache, out.ptr<float>(), rows, nq, nkv, hd,
+                prefix, scale, ctx.stream(), window, bounds);
+            const auto expected = read(out);
+            FUSIONRT_CUDA_CHECK(cudaMemsetAsync(out.ptr(), 0, out.nbytes(), ctx.stream()));
+            const auto used = arena.used();
+            if (!cuda_ops::try_gqa_prefill_hd512_f16_split(ctx, query, stride, cache, out.ptr<float>(),
+                rows, nq, nkv, prefix, scale, window, bounds) || arena.used() != used)
+                throw std::runtime_error("HD512 split prefill did not launch or did not release its scratch");
+            expect_close(read(out), {expected.begin(), expected.end()}, 1e-4, 1e-3, "HD512 F16 split prefill");
+        };
+        check_split(0, nullptr);
+        check_split(std::max(rows + 3, 128), nullptr);
+        check_split(std::max(rows + 3, 128), mask.ptr<int>());
         arena.reset(mark);
     }
     ctx.set_kv_dtype(old_kv_dtype);
