@@ -537,6 +537,12 @@ CpuMoeQ8SmallRows cpu_moe_basis_q8_rows(DType dtype) {
 static float finite_activation(float x) { return std::isfinite(x) ? x : 0.0f; }
 
 void cpu_moe_quantize_q8_small(const float* input, CpuQ8Small* output, int cols) {
+#ifdef FUSIONRT_CPU_MOE_AVX2
+    if (use_avx2()) {
+        cpu_moe_avx2_quantize_q8_small(input, output, cols);
+        return;
+    }
+#endif
     for (int i = 0; i < cols; i += 32) {
         auto& block = output[i / 32];
         float max = 0.0f;
@@ -545,7 +551,9 @@ void cpu_moe_quantize_q8_small(const float* input, CpuQ8Small* output, int cols)
         const float inv = max > 0.0f ? 127.0f / max : 0.0f;
         int sum = 0;
         for (int j = 0; j < 32; ++j) {
-            block.values[j] = static_cast<int8_t>(std::nearbyint(finite_activation(input[i + j]) * inv));
+            const float x = finite_activation(input[i + j]);
+            const float q = std::isfinite(inv) ? x * inv : (x / max) * 127.0f;
+            block.values[j] = static_cast<int8_t>(std::clamp(std::nearbyint(q), -127.0f, 127.0f));
             sum += block.values[j];
         }
         block.sum = static_cast<int16_t>(sum);

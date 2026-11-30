@@ -1,5 +1,6 @@
 #include "cpu_moe.h"
 #include "fusionrt/weight_codec.h"
+#include <cmath>
 
 #ifdef __AVX2__
 #include "cpu_moe_x86_k.h"
@@ -159,25 +160,38 @@ float dot_q5_k_q8(const uint8_t* row, const CpuQ8K* input, int cols) {
 float dot_q4_k_q8(const uint8_t* row, const CpuQ8K* input, int cols) {
     const auto* blocks = reinterpret_cast<const BlockQ4_K*>(row);
     const auto nibble = _mm256_set1_epi8(15);
-    const auto ones = _mm256_set1_epi16(1);
     float result = 0;
+    constexpr uint32_t lo4 = 0x0f0f0f0f, hi2 = 0x30303030;
     for (int i = 0; i < cols / 256; ++i) {
         const auto& w = blocks[i];
         const auto& x = input[i];
+        // Extract all eight scale/min pairs before visiting the weight lanes.
+        const uint32_t s0 = codec_detail::le32(w.scales), s1 = codec_detail::le32(w.scales + 4);
+        const uint32_t s2 = codec_detail::le32(w.scales + 8);
+        const uint32_t scales0 = s0 & 0x3f3f3f3f, scales1 = (s2 & lo4) | ((s0 >> 2) & hi2);
+        const uint32_t min0 = s1 & 0x3f3f3f3f, min1 = ((s2 >> 4) & lo4) | ((s1 >> 2) & hi2);
+        const auto min8 = _mm_set_epi32(0, 0, static_cast<int32_t>(min1), static_cast<int32_t>(min0));
+        const auto min16 = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(min8, min8));
+        const auto bias = sum_i32(_mm256_madd_epi16(min16,
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x.sums))));
         auto sum = _mm256_setzero_si256();
-        int bias = 0;
-        for (int pair = 0; pair < 4; ++pair) {
-            const auto packed = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w.qs + pair * 32));
-            for (int j = 0; j < 2; ++j) {
-                const int sub = 2 * pair + j;
-                const auto q = _mm256_and_si256(j == 0 ? packed : _mm256_srli_epi16(packed, 4), nibble);
+        auto pair = [&]<int Pair>() {
+            const auto packed = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w.qs + Pair * 32));
+            auto half = [&]<int J>() {
+                constexpr int sub = 2 * Pair + J;
+                const auto q = _mm256_and_si256(J ? _mm256_srli_epi16(packed, 4) : packed, nibble);
                 const auto a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x.values + sub * 32));
-                const unsigned sm = unpack_k_scale_min(w.scales, sub);
-                const auto dot = _mm256_madd_epi16(_mm256_maddubs_epi16(q, a), ones);
-                sum = _mm256_add_epi32(sum, _mm256_mullo_epi32(dot, _mm256_set1_epi32(sm & 63)));
-                bias += static_cast<int>(sm >> 8) * (x.sums[2 * sub] + x.sums[2 * sub + 1]);
-            }
-        }
+                const uint32_t scalars = sub < 4 ? scales0 : scales1;
+                const auto s = _mm256_set1_epi16(static_cast<int16_t>((scalars >> ((sub % 4) * 8)) & 0xff));
+                sum = _mm256_add_epi32(sum, _mm256_madd_epi16(_mm256_maddubs_epi16(q, a), s));
+            };
+            half.template operator()<0>();
+            half.template operator()<1>();
+        };
+        pair.template operator()<0>();
+        pair.template operator()<1>();
+        pair.template operator()<2>();
+        pair.template operator()<3>();
         result += x.scale * (fp16_to_fp32(w.d) * sum_i32(sum) - fp16_to_fp32(w.dmin) * bias);
     }
     return result;
@@ -405,6 +419,44 @@ void cpu_moe_avx2_quantize_q8(const float* input, CpuQ8K* output, int cols) {
             const auto sum = _mm_sad_epu8(_mm_xor_si128(packed, bias), _mm_setzero_si128());
             block.sums[sub] = static_cast<int16_t>(_mm_cvtsi128_si32(sum) + _mm_extract_epi16(sum, 4) - 16 * 128);
         }
+    }
+#else
+    (void)input; (void)output; (void)cols;
+#endif
+}
+
+void cpu_moe_avx2_quantize_q8_small(const float* input, CpuQ8Small* output, int cols) {
+#ifdef __AVX2__
+    const auto abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    const auto infinity = _mm256_castsi256_ps(_mm256_set1_epi32(0x7f800000));
+    const auto finite_load = [&](const float* p) {
+        const auto x = _mm256_loadu_ps(p);
+        return _mm256_and_ps(x, _mm256_cmp_ps(_mm256_and_ps(x, abs_mask), infinity, _CMP_LT_OQ));
+    };
+    for (int i = 0; i < cols; i += 32) {
+        auto& block = output[i / 32];
+        const auto a = finite_load(input + i), b = finite_load(input + i + 8);
+        const auto c = finite_load(input + i + 16), d = finite_load(input + i + 24);
+        const auto abs = [&](auto x) { return _mm256_and_ps(x, abs_mask); };
+        const auto maxima = _mm256_max_ps(_mm256_max_ps(abs(a), abs(b)), _mm256_max_ps(abs(c), abs(d)));
+        auto peak = _mm_max_ps(_mm256_castps256_ps128(maxima), _mm256_extractf128_ps(maxima, 1));
+        peak = _mm_max_ps(peak, _mm_movehl_ps(peak, peak));
+        peak = _mm_max_ss(peak, _mm_shuffle_ps(peak, peak, _MM_SHUFFLE(0, 0, 0, 1)));
+        const float max = _mm_cvtss_f32(peak);
+        const float inv = max > 0.f ? 127.0f / max : 0.f;
+        block.scale = max / 127.0f;
+        // A tiny finite peak can overflow its reciprocal even though x / peak is bounded.
+        const auto q = [&](auto x) {
+            const auto scaled = std::isfinite(inv) ? _mm256_mul_ps(x, _mm256_set1_ps(inv)) :
+                _mm256_mul_ps(_mm256_div_ps(x, _mm256_set1_ps(max)), _mm256_set1_ps(127.0f));
+            return _mm256_cvtps_epi32(scaled);
+        };
+        const auto packed = _mm256_packs_epi16(_mm256_packs_epi32(q(a), q(b)), _mm256_packs_epi32(q(c), q(d)));
+        const auto ordered = _mm256_permutevar8x32_epi32(packed, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+        const auto values = _mm256_max_epi8(ordered, _mm256_set1_epi8(-127));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(block.values), values);
+        const auto pair = _mm256_maddubs_epi16(_mm256_set1_epi8(1), values);
+        block.sum = static_cast<int16_t>(sum_i32(_mm256_madd_epi16(pair, _mm256_set1_epi16(1))));
     }
 #else
     (void)input; (void)output; (void)cols;

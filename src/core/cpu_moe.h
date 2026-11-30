@@ -91,6 +91,7 @@ CpuMoeQ8SmallRows cpu_moe_avx2_basis_q8_rows(DType dtype);
 CpuMoeQ8Dot cpu_moe_avx2_q8_dot(DType dtype);
 CpuMoeQ8Rows cpu_moe_avx2_q8_rows(DType dtype);
 void cpu_moe_avx2_quantize_q8(const float* input, CpuQ8K* output, int cols);
+void cpu_moe_avx2_quantize_q8_small(const float* input, CpuQ8Small* output, int cols);
 #endif
 #ifdef FUSIONRT_CPU_MOE_AVX512
 CpuMoeQ8Dot cpu_moe_avx512_q8_dot(DType dtype, bool wide);

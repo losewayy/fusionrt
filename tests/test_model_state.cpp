@@ -650,6 +650,33 @@ void test_cpu_moe_q8_dots() {
     }
     std::array<CpuQ8Small, cols / 32> small;
     cpu_moe_quantize_q8_small(input.data<float>(), small.data(), cols);
+    for (int b = 0; b < cols / 32; ++b) {
+        const auto* src = input.data<float>() + b * 32;
+        float peak = 0.f;
+        for (int j = 0; j < 32; ++j) peak = std::max(peak, std::abs(src[j]));
+        const float inv = peak == 0.f ? 0.f : 127.f / peak;
+        int sum = 0;
+        for (int j = 0; j < 32; ++j) {
+            const auto reference = static_cast<int>(std::nearbyint(src[j] * inv));
+            if (small[b].values[j] != reference) throw std::runtime_error("Q8 small activation byte order or rounding");
+            sum += reference;
+        }
+        if (small[b].scale != peak / 127.f || small[b].sum != sum)
+            throw std::runtime_error("Q8 small activation scale or sum");
+    }
+    std::array<float, 32> nonfinite{};
+    nonfinite[2] = std::numeric_limits<float>::infinity();
+    nonfinite[5] = std::numeric_limits<float>::quiet_NaN();
+    nonfinite[13] = -std::numeric_limits<float>::infinity();
+    CpuQ8Small cleaned;
+    cpu_moe_quantize_q8_small(nonfinite.data(), &cleaned, static_cast<int>(nonfinite.size()));
+    if (cleaned.scale != 0.f || cleaned.sum != 0 || std::ranges::any_of(cleaned.values, [](int v) { return v != 0; }))
+        throw std::runtime_error("Q8 small activation must ignore non-finite values");
+    nonfinite[0] = std::numeric_limits<float>::min();
+    nonfinite[1] = -nonfinite[0];
+    cpu_moe_quantize_q8_small(nonfinite.data(), &cleaned, static_cast<int>(nonfinite.size()));
+    if (cleaned.values[0] != 127 || cleaned.values[1] != -127 || cleaned.sum != 0)
+        throw std::runtime_error("Q8 small activation reciprocal overflow");
     for (int i = 0; i < cols; ++i) quantized[i] = small[i / 32].scale * small[i / 32].values[i % 32];
     for (const auto dtype : {DType::Q4_0, DType::Q8_0}) {
         const auto dot = cpu_moe_vnni_small_dot(dtype);
