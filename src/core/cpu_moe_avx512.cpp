@@ -72,6 +72,7 @@ float dot_small(const uint8_t* row, const CpuQ8Small* input, int cols) {
 CpuMoeQ8Dot cpu_moe_avx512_q8_dot(DType dtype, bool wide) {
     if (dtype == DType::Q2_K) return wide ? dot_k_wide<BlockQ2_K> : dot_k<BlockQ2_K>;
     if (dtype == DType::Q4_K) return wide ? dot_k_wide<BlockQ4_K> : dot_k<BlockQ4_K>;
+    if (dtype == DType::Q5_K) return wide ? dot_k_wide<BlockQ5_K> : dot_k<BlockQ5_K>;
     if (dtype == DType::Q6_K) return wide ? dot_k_wide<BlockQ6_K> : dot_k<BlockQ6_K>;
     return nullptr;
 }
@@ -79,6 +80,7 @@ CpuMoeQ8Dot cpu_moe_avx512_q8_dot(DType dtype, bool wide) {
 CpuMoeQ8Rows cpu_moe_avx512_q8_rows(DType dtype) {
     if (dtype == DType::Q2_K) return dot_k_dispatch<BlockQ2_K, true>;
     if (dtype == DType::Q4_K) return dot_k_dispatch<BlockQ4_K, true>;
+    if (dtype == DType::Q5_K) return dot_k_dispatch<BlockQ5_K, true>;
     if (dtype == DType::Q6_K) return dot_k_dispatch<BlockQ6_K, true>;
     return nullptr;
 }
@@ -86,7 +88,21 @@ CpuMoeQ8Rows cpu_moe_avx512_q8_rows(DType dtype) {
 CpuMoeQ8SmallDot cpu_moe_avx512_small_dot(DType dtype) {
     if (dtype == DType::Q4_0) return dot_small<BlockQ4_0>;
     if (dtype == DType::Q8_0) return dot_small<BlockQ8_0>;
-    return nullptr;
+    switch (dtype) {
+#define FUSIONRT_CPU_BASIS_DOT(name, id, block, bytes) case DType::name: return basis_q8_dot<DType::name, true>;
+        FUSIONRT_WEIGHT_CODEC_FORMATS(FUSIONRT_CPU_BASIS_DOT)
+#undef FUSIONRT_CPU_BASIS_DOT
+        default: return nullptr;
+    }
+}
+
+CpuMoeQ8SmallRows cpu_moe_avx512_basis_q8_rows(DType dtype) {
+    switch (dtype) {
+#define FUSIONRT_CPU_BASIS_ROWS(name, id, block, bytes) case DType::name: return basis_q8_dispatch<DType::name, true>;
+        FUSIONRT_WEIGHT_CODEC_FORMATS(FUSIONRT_CPU_BASIS_ROWS)
+#undef FUSIONRT_CPU_BASIS_ROWS
+        default: return nullptr;
+    }
 }
 
 }  // namespace fusionrt

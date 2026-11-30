@@ -104,19 +104,38 @@ float dot_q6_k(const uint8_t* row, const float* input, int cols) {
     return horizontal_sum(_mm256_add_ps(lo_sum, hi_sum));
 }
 
-float dot_q8_0(const uint8_t* row, const float* input, int cols) {
+template<int Rows>
+void dot_q8_0_rows(const uint8_t* row, const float* const* input, int cols, float* result) {
     const auto* blocks = reinterpret_cast<const BlockQ8_0*>(row);
-    __m256 sum = _mm256_setzero_ps();
+    __m256 sums[Rows]{};
     for (int i = 0; i < cols; i += 32) {
         const auto& block = blocks[i / 32];
         const auto scale = _mm256_set1_ps(fp16_to_fp32(block.d));
         for (int j = 0; j < 32; j += 8) {
             const auto bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(block.qs + j));
             const auto quant = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes));
-            sum = _mm256_fmadd_ps(_mm256_mul_ps(quant, scale), _mm256_loadu_ps(input + i + j), sum);
+            const auto values = _mm256_mul_ps(quant, scale);
+            for (int m = 0; m < Rows; ++m)
+                sums[m] = _mm256_fmadd_ps(values, _mm256_loadu_ps(input[m] + i + j), sums[m]);
         }
     }
-    return horizontal_sum(sum);
+    for (int m = 0; m < Rows; ++m) result[m] = horizontal_sum(sums[m]);
+}
+
+float dot_q8_0(const uint8_t* row, const float* input, int cols) {
+    float result;
+    dot_q8_0_rows<1>(row, &input, cols, &result);
+    return result;
+}
+
+void dot_q8_0_dispatch(const uint8_t* w, const float* const* x, int cols, int count, float* out) {
+    switch (count) {
+        case 1: return dot_q8_0_rows<1>(w, x, cols, out);
+        case 2: return dot_q8_0_rows<2>(w, x, cols, out);
+        case 3: return dot_q8_0_rows<3>(w, x, cols, out);
+        case 4: return dot_q8_0_rows<4>(w, x, cols, out);
+        default: throw std::invalid_argument("Invalid CPU expert microbatch");
+    }
 }
 
 int sum_i32(__m256i sum) {
@@ -128,6 +147,12 @@ int sum_i32(__m256i sum) {
 float dot_q2_k_q8(const uint8_t* row, const CpuQ8K* input, int cols) {
     float value;
     cpu_moe_x86::dot_k_rows<BlockQ2_K, false, 1>(row, &input, cols, &value);
+    return value;
+}
+
+float dot_q5_k_q8(const uint8_t* row, const CpuQ8K* input, int cols) {
+    float value;
+    cpu_moe_x86::dot_k_rows<BlockQ5_K, false, 1>(row, &input, cols, &value);
     return value;
 }
 
@@ -264,42 +289,6 @@ void basis_f32_dispatch(const uint8_t* w, const float* const* x, int cols, int c
     }
 }
 
-template<DType Type>
-void basis_q8_rows(const uint8_t* weight, const CpuQ8Small* const* input, int cols, int count, float* result) {
-    using Basis = IntegerWeightBasis<Type>;
-    std::fill_n(result, count, 0.f);
-    const auto ones = _mm_set1_epi16(1);
-    for (int block = 0; block < cols; block += Basis::kBlockSize, weight += Basis::kBlockBytes) {
-        for (int first = 0; first < Basis::kBlockSize; first += Basis::kMmqScaleSize) {
-            const auto g = Basis::group_params(weight, first);
-            const auto w0 = _mm_unpacklo_epi64(basis_bytes<Basis>(weight, first / 4), basis_bytes<Basis>(weight, first / 4 + 2));
-            __m128i w1;
-            if constexpr (Basis::kMmqScaleSize == 32)
-                w1 = _mm_unpacklo_epi64(basis_bytes<Basis>(weight, first / 4 + 4), basis_bytes<Basis>(weight, first / 4 + 6));
-            const int at = block + first;
-            for (int row = 0; row < count; ++row) {
-                const auto& a = input[row][at / 32];
-                const auto dot16 = [&](const uint8_t* x, __m128i w) {
-                    const auto signed_x = _mm_sign_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x)), w);
-                    // Two products fit int16 when abs(x) <= 127, including a -128 weight.
-                    return _mm_madd_epi16(_mm_maddubs_epi16(_mm_abs_epi8(w), signed_x), ones);
-                };
-                const auto* q = reinterpret_cast<const uint8_t*>(a.values) + at % 32;
-                auto partial = dot16(q, w0);
-                if constexpr (Basis::kMmqScaleSize == 32) partial = _mm_add_epi32(partial, dot16(q + 16, w1));
-                partial = _mm_add_epi32(partial, _mm_srli_si128(partial, 8));
-                const int dot = _mm_cvtsi128_si32(_mm_add_epi32(partial, _mm_srli_si128(partial, 4)));
-                float scaled = g.scale * static_cast<float>(dot);
-                if constexpr (Basis::kAffine) {
-                    static_assert(Basis::kMmqScaleSize == 32);
-                    scaled += g.offset * static_cast<float>(a.sum);
-                }
-                result[row] += a.scale * scaled;
-            }
-        }
-    }
-}
-
 template<class Visitor>
 auto visit_slow_basis(DType dtype, Visitor visit) -> decltype(visit.template operator()<DType::Q4_1>()) {
     switch (dtype) {
@@ -333,7 +322,17 @@ CpuMoeDot cpu_moe_avx2_dot(DType dtype) {
 
 CpuMoeF32Rows cpu_moe_avx2_f32_rows(DType dtype) {
 #ifdef __AVX2__
+    if (dtype == DType::Q8_0) return dot_q8_0_dispatch;
     return visit_slow_basis(dtype, []<DType Type> { return basis_f32_dispatch<Type>; });
+#else
+    (void)dtype;
+    return nullptr;
+#endif
+}
+
+CpuMoeQ8SmallDot cpu_moe_avx2_basis_q8_dot(DType dtype) {
+#ifdef __AVX2__
+    return visit_slow_basis(dtype, []<DType Type> { return cpu_moe_x86::basis_q8_dot<Type, false>; });
 #else
     (void)dtype;
     return nullptr;
@@ -342,7 +341,8 @@ CpuMoeF32Rows cpu_moe_avx2_f32_rows(DType dtype) {
 
 CpuMoeQ8SmallRows cpu_moe_avx2_basis_q8_rows(DType dtype) {
 #ifdef __AVX2__
-    return visit_slow_basis(dtype, []<DType Type> { return basis_q8_rows<Type>; });
+    if (dtype == DType::Q8_0) return cpu_moe_x86::basis_q8_dispatch<DType::Q8_0, false>;
+    return visit_slow_basis(dtype, []<DType Type> { return cpu_moe_x86::basis_q8_dispatch<Type, false>; });
 #else
     (void)dtype;
     return nullptr;
@@ -353,6 +353,7 @@ CpuMoeQ8Dot cpu_moe_avx2_q8_dot(DType dtype) {
 #ifdef __AVX2__
     if (dtype == DType::Q2_K) return dot_q2_k_q8;
     if (dtype == DType::Q4_K) return dot_q4_k_q8;
+    if (dtype == DType::Q5_K) return dot_q5_k_q8;
     if (dtype == DType::Q6_K) return dot_q6_k_q8;
 #else
     (void)dtype;
@@ -364,6 +365,7 @@ CpuMoeQ8Rows cpu_moe_avx2_q8_rows(DType dtype) {
 #ifdef __AVX2__
     if (dtype == DType::Q2_K) return cpu_moe_x86::dot_k_dispatch<BlockQ2_K, false>;
     if (dtype == DType::Q4_K) return cpu_moe_x86::dot_k_dispatch<BlockQ4_K, false>;
+    if (dtype == DType::Q5_K) return cpu_moe_x86::dot_k_dispatch<BlockQ5_K, false>;
     if (dtype == DType::Q6_K) return cpu_moe_x86::dot_k_dispatch<BlockQ6_K, false>;
 #else
     (void)dtype;
