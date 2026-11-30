@@ -580,7 +580,7 @@ __device__ __forceinline__ unsigned attention_mask_pair(unsigned x, int col, int
 template <int HD, int Warps, typename Cache>
 struct OnlineAttentionTile {
     static constexpr bool HalfAsync = std::is_same_v<Cache, half> && HD != 512;
-    static constexpr bool PackedAsync = sizeof(Cache) == 1 && (HD == 128 || HD == 256);
+    static constexpr bool PackedAsync = sizeof(Cache) == 1 && HD >= 128;
     // Pair warps for wide heads. Both compute the same scores, but each keeps
     // only half of the FP32 output accumulators and shares the staged K/V.
     static constexpr int ValueSlices = HD == 512 ? 2 : 1;
@@ -890,7 +890,7 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
     const bool write_partials = num_splits > 1 || q8_out;
     const bool paged_f16 = kv_dtype == DType::F16 && cache.pages;
     const bool grouped_kernel = kv_dtype != DType::F32 && num_splits > 1 && group <= 8 &&
-        (head_dim == 64 || head_dim == 128 || head_dim == 256 || (paged_f16 && head_dim == 512));
+        (head_dim == 64 || head_dim == 128 || head_dim == 256 || (cache.pages && head_dim == 512));
     const int tile = paged_f16 && grouped_kernel ? (long_paged_f16 ? 32 : head_dim == 512 ? 8 : 16) : 1;
     int threads = std::min(1024, std::max(32, ((head_dim + 31) / 32) * 32));
     size_t smem_bytes = (32 + static_cast<size_t>(head_dim)) * sizeof(float);
@@ -919,7 +919,7 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
                                 return;
                             }
                         }
-                        if constexpr (HD != 512) {
+                        if constexpr (HD != 512 || !std::is_same_v<Cache, half>) {
                             if (sliding_window > 0) {
                                 k_gqa_prefill_tiled<HD, Cache, true, Warps, false, true><<<grid, Warps * 32, 0, stream>>>(
                                     q, 0, keys, values, partial_out, 1, num_q_heads, num_kv_heads,
@@ -937,7 +937,7 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
                 if (head_dim == 64) grouped.template operator()<64>();
                 else if (head_dim == 128) grouped.template operator()<128>();
                 else if (head_dim == 256) grouped.template operator()<256>();
-                else if constexpr (std::is_same_v<Cache, half>) grouped.template operator()<512>();
+                else grouped.template operator()<512>();
                 return;
             }
         }
@@ -1086,10 +1086,12 @@ void gqa_prefill_online_f32(const float* q, int q_stride, CudaKvView cache, floa
     if (head_dim == 64) dispatch.template operator()<64, 4>();
     else if (head_dim == 128) dispatch.template operator()<128, 4>();
     else if (head_dim == 256) dispatch.template operator()<256, 4>();
-    else if (head_dim == 512 && cache.dtype == DType::F16) launch.template operator()<512, 2, half>();
     else if (head_dim == 512) {
-        gqa_prefill_causal_f32(q, nullptr, nullptr, out, rows, q_heads, kv_heads, head_dim, start_pos, 0,
-                               scale, stream, q_stride, cache.dtype, cache, sliding_window, true, nullptr);
+        if (cache.dtype == DType::F16) launch.template operator()<512, 2, half>();
+        else if (cache.dtype == DType::Q8_0) launch.template operator()<512, 4, int8_t>();
+        else if (cache.dtype == DType::K8V4) launch.template operator()<512, 4, uint8_t>();
+        else gqa_prefill_causal_f32(q, nullptr, nullptr, out, rows, q_heads, kv_heads, head_dim, start_pos, 0,
+                                   scale, stream, q_stride, cache.dtype, cache, sliding_window, true, nullptr);
     }
 }
 
