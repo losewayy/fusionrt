@@ -88,6 +88,12 @@ void gemv_q5_k_q8_1(const void* x_q8, const void* w_q5_k, float* y, int N, int K
 bool gemv_batched_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,
                        cudaStream_t stream, GemvGeometry geometry, bool cache_activations);
 
+// Small packed-weight projection with explicit Q8_1 activation precision.
+// Returns false for unsupported types or shapes, without writing the output.
+bool supports_packed_gemv_q8_1(DType dtype);
+bool packed_gemv_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,
+                      cudaStream_t stream, GemvGeometry geometry = {});
+
 bool project_q4_a_and_q8_a(const void* x, const void* q4, const void* q8, float* y4, float* y8,
                           int M, int N4, int N8, int K, cudaStream_t stream, GemvGeometry geometry);
 
@@ -168,13 +174,31 @@ void hadamard_pack_decode_q8(const float* x, const float* norm, const int8_t* si
                              const Q8ActivationSpec& spec, cudaStream_t stream);
 void ptq_gemv_packed_decode_q8(const int32_t* packed, const void* weights, float* out,
                               int M, int N, int K, cudaStream_t stream);
+void ptq_gemv_planar_q8(const int32_t* packed, const void* weights, float* out,
+                        int M, int N, int K, cudaStream_t stream, GemvGeometry geometry = {4, 2});
+// Four records per K32, each [low Q8 word, high Q8 word, negative integer sum, FP32 scale bits].
+constexpr size_t ptq_decode_activation_bytes(int K) {
+    return static_cast<size_t>(K / 32) * 4 * 4 * sizeof(int32_t);
+}
+void hadamard_pack_ptq_decode(const float* x, const float* norm, const int8_t* signs, void* out,
+                              int K, int block, float eps, int head_dim, int key_heads, cudaStream_t stream);
+bool try_gated_pack_ptq_decode(const float* gate_up, const int8_t* signs, void* out, int K, int block,
+                                int head_dim, int key_heads, bool gelu, cudaStream_t stream);
+bool try_add_rmsnorm_pack_ptq_decode(const float* a, const float* b, const float* norm, float* residual,
+                                     const int8_t* signs, void* out, int K, int block, float eps,
+                                     int head_dim, int key_heads, cudaStream_t stream);
+void ptq_gemv_soa(const void* x_q8, const void* w, float* y, int N, int K, cudaStream_t stream);
 struct alignas(16) BlockQ8MmqD4 {
     int32_t qs[4][8];
     float scales[4];
 };
 static_assert(sizeof(BlockQ8MmqD4) == 144);
+// K-major packs D4 records as [K / 128, M], instead of [M, K / 128].
 void hadamard_pack_mmq_q8(const float* x, const float* norm, const int8_t* signs, BlockQ8MmqD4* out,
-                          int rows, int cols, int block, float eps, int head_dim, int key_heads, cudaStream_t stream);
+                          int rows, int cols, int block, float eps, int head_dim, int key_heads,
+                          cudaStream_t stream, bool k_major = false);
+void ptq_mmq_d4_k_major(const BlockQ8MmqD4* x, const void* w, float* y, int M, int N, int K,
+                        cudaStream_t stream, const CostHardware& hw, CudaArena* scratch);
 bool mxfp4_native_enabled();
 bool mxfp4_native_supported();
 size_t mxfp4_native_weight_bytes(int N, int K);

@@ -15,9 +15,9 @@ struct MmqStreamKPlan {
     }
 };
 
-template<class Tile>
+template<class Tile, class Activation>
 __global__ __launch_bounds__(Tile::threads)
-void k_mmq_stream_k(const BlockQ8_1* x, const typename Tile::Weight* w, float* y, float* partial,
+void k_mmq_stream_k(const Activation* x, const typename Tile::Weight* w, float* y, float* partial,
                     int M, int N, int K, MmqStreamKPlan plan) {
     __shared__ typename Tile::Storage storage;
     const int worker = blockIdx.x;

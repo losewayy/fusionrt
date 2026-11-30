@@ -25,6 +25,19 @@ __device__ void store_decode_q8(float v, int32_t* dst, int row, int group, int p
     }
 }
 
+__device__ void store_ptq_decode_q8(float v, int4* out) {
+    const int lane = threadIdx.x % 32;
+    float scale;
+    const int lo = static_cast<int>(pack_q8_1_word(quantize_q8_1_lane(v, scale)));
+    const int hi = __shfl_xor_sync(0xffffffffu, lo, 16);
+    if (lane < 16 && lane % 4 == 0) {
+        const int bias = -__dp4a(0x01010101, lo, __dp4a(0x01010101, hi, 0));
+        out[lane / 4] = make_int4(lo, hi, bias, __float_as_int(__half2float(__float2half_rn(scale))));
+    }
+}
+
+#include "../matmul/ptq_decode_fwht.cuh"
+
 template<bool Normalize, bool Quantize = false, Q8Layout Layout = Q8Layout::LegacyAoS>
 __global__ void k_hadamard(const float* x, const float* weight, const int8_t* signs,
                            void* out, int cols, int block, float eps, bool inverse,
@@ -69,6 +82,8 @@ __global__ void k_hadamard(const float* x, const float* weight, const int8_t* si
                 // The generic standalone quantizer adds +0 before quantizing.
                 if constexpr (Layout == Q8Layout::LegacyAoS) {
                     store_q8_1(add_zero ? v + 0.0f : v, static_cast<BlockQ8_1*>(out) + index / 32);
+                } else if constexpr (Layout == Q8Layout::WarpSoA) {
+                    store_ptq_decode_q8(v, static_cast<int4*>(out) + index / 32 * 4);
                 } else {
                     store_decode_q8(add_zero ? v + 0.0f : v, static_cast<int32_t*>(out),
                                              row, (start + i) / 32, padded_rows, rows);
@@ -84,7 +99,7 @@ __global__ void k_hadamard(const float* x, const float* weight, const int8_t* si
 template <int Block, bool Normalize, Q8Layout Layout>
 __global__ void k_hadamard_warp_q8(const float* x, const float* weight, const int8_t* signs, void* out,
                                    int cols, int total_groups, float scale_arg, float eps, bool inverse,
-                                   int head_dim, int key_heads) {
+                                   int head_dim, int key_heads, int rows, bool k_major) {
     constexpr int values_per_lane = Block / 32;
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int groups = cols / Block;
@@ -136,11 +151,14 @@ __global__ void k_hadamard_warp_q8(const float* x, const float* weight, const in
             const float v = values[i] * scale * (signs && inverse ? signs[col] : 1);
             if constexpr (Layout == Q8Layout::MmqD4) {
                 const int64_t group = base + col / 32;
-                auto& dst = static_cast<BlockQ8MmqD4*>(out)[group / 4];
+                const int64_t record = k_major ? int64_t{col / 128} * rows + row : group / 4;
+                auto& dst = static_cast<BlockQ8MmqD4*>(out)[record];
                 float d;
                 const auto word = pack_q8_1_word(quantize_q8_1_lane(v + 0.f, d));
                 if (lane % 4 == 0) dst.qs[group % 4][lane / 4] = static_cast<int32_t>(word);
                 if (lane == 0) dst.scales[group % 4] = __half2float(__float2half_rn(d));
+            } else if constexpr (Layout == Q8Layout::WarpSoA) {
+                store_ptq_decode_q8(v, static_cast<int4*>(out) + (base + col / 32) * 4);
             } else store_q8_1(v + 0.f, static_cast<BlockQ8_1*>(out) + base + col / 32);
         }
     }
@@ -149,14 +167,16 @@ __global__ void k_hadamard_warp_q8(const float* x, const float* weight, const in
 template <bool Normalize, Q8Layout Layout = Q8Layout::LegacyAoS>
 bool launch_hadamard_warp_q8(const float* x, const float* weight, const int8_t* signs, void* out,
                              int rows, int cols, int block, int groups, float eps, bool inverse,
-                             int head_dim, int key_heads, cudaStream_t stream) {
-    if (rows < 16) return false;
+                             int head_dim, int key_heads, cudaStream_t stream, bool k_major = false) {
+    // For one normalized row, shared-memory butterflies would serialize all
+    // Hadamard groups in one CTA. Let the warps work independently instead.
+    if (rows < 16 && !(Normalize && rows == 1)) return false;
     auto launch = [&]<int Block>() {
         // Keep the RMS reduction order of the original kernel.
         constexpr int threads = Normalize ? std::min(256, Block / 2) : 128;
         const int grid = Normalize ? rows : 1 + (groups - 1) / (threads / 32);
         k_hadamard_warp_q8<Block, Normalize, Layout><<<grid, threads, 0, stream>>>(x, weight, signs,
-            out, cols, groups, static_cast<float>(block), eps, inverse, head_dim, key_heads);
+            out, cols, groups, static_cast<float>(block), eps, inverse, head_dim, key_heads, rows, k_major);
         return true;
     };
     switch (block) {
@@ -217,14 +237,70 @@ void fused_rmsnorm_hadamard_q8_1(const float* x, const float* weight, const int8
 }
 
 void hadamard_pack_mmq_q8(const float* x, const float* norm, const int8_t* signs, BlockQ8MmqD4* out,
-                          int rows, int cols, int block, float eps, int head_dim, int key_heads, cudaStream_t stream) {
+                          int rows, int cols, int block, float eps, int head_dim, int key_heads,
+                          cudaStream_t stream, bool k_major) {
     const int groups = hadamard_groups(rows, cols, block, false, false, head_dim, key_heads);
     if (cols % 128) throw std::invalid_argument("MMQ D4 row must be divisible by 128");
     const auto ok = norm ? launch_hadamard_warp_q8<true, Q8Layout::MmqD4>(x, norm, signs, out,
-        rows, cols, block, groups, eps, false, 0, 0, stream) :
+        rows, cols, block, groups, eps, false, 0, 0, stream, k_major) :
         launch_hadamard_warp_q8<false, Q8Layout::MmqD4>(x, nullptr, signs, out,
-        rows, cols, block, groups, 0.f, false, head_dim, key_heads, stream);
+        rows, cols, block, groups, 0.f, false, head_dim, key_heads, stream, k_major);
     if (!ok) throw std::invalid_argument("Unsupported MMQ D4 Hadamard shape");
+}
+
+void hadamard_pack_ptq_decode(const float* x, const float* norm, const int8_t* signs, void* out,
+                              int K, int block, float eps, int head_dim, int key_heads, cudaStream_t stream) {
+    const int groups = hadamard_groups(1, K, block, false, false, head_dim, key_heads);
+    const int threads = std::min(256, block / 2);
+    if (norm) {
+        if (launch_hadamard_warp_q8<true, Q8Layout::WarpSoA>(x, norm, signs, out,
+            1, K, block, groups, eps, false, head_dim, key_heads, stream)) return;
+        k_hadamard<true, true, Q8Layout::WarpSoA><<<1, threads, 0, stream>>>(
+            x, norm, signs, out, K, block, eps, false, head_dim, key_heads);
+    } else {
+        auto launch = [&]<int Block> {
+            k_ptq_decode_fwht<Block><<<groups, std::min(256, Block), 0, stream>>>(
+                x, signs, static_cast<int4*>(out), K, head_dim, key_heads);
+        };
+        switch (block) {
+            case 128: launch.template operator()<128>(); break;
+            case 256: launch.template operator()<256>(); break;
+            case 512: launch.template operator()<512>(); break;
+            case 1024: launch.template operator()<1024>(); break;
+            default:
+                k_hadamard<false, true, Q8Layout::WarpSoA><<<groups, threads, 0, stream>>>(
+                    x, nullptr, signs, out, K, block, eps, false, head_dim, key_heads);
+                break;
+        }
+    }
+}
+
+bool try_gated_pack_ptq_decode(const float* gate_up, const int8_t* signs, void* out, int K, int block,
+                                int head_dim, int key_heads, bool gelu, cudaStream_t stream) {
+    if (!gate_up || !out || block != 1024 || K < block || K % block) return false;
+    const int groups = hadamard_groups(1, K, block, false, false, head_dim, key_heads);
+    auto launch = [&]<bool Gelu> {
+        k_ptq_decode_fwht<1024, false, Gelu ? 1 : 0><<<groups, 256, 0, stream>>>(
+            gate_up, signs, static_cast<int4*>(out), K, head_dim, key_heads);
+    };
+    if (gelu) launch.template operator()<true>();
+    else launch.template operator()<false>();
+    return true;
+}
+
+bool try_add_rmsnorm_pack_ptq_decode(const float* a, const float* b, const float* norm, float* residual,
+                                     const int8_t* signs, void* out, int K, int block, float eps,
+                                     int head_dim, int key_heads, cudaStream_t stream) {
+    if (!a || !b || !norm || !out || block != 1024 || K < block || K % block) return false;
+    const auto overlaps = [&](const void* p) {
+        const auto x = reinterpret_cast<uintptr_t>(p), y = reinterpret_cast<uintptr_t>(residual);
+        return residual && (x > y ? x - y : y - x) < static_cast<size_t>(K) * sizeof(float);
+    };
+    if (overlaps(a) || overlaps(b) || overlaps(norm)) return false;
+    const int groups = hadamard_groups(1, K, block, false, false, head_dim, key_heads);
+    k_ptq_decode_fwht<1024, true><<<groups, 1024, 0, stream>>>(
+        a, signs, static_cast<int4*>(out), K, head_dim, key_heads, b, norm, residual, eps);
+    return true;
 }
 
 void hadamard_pack_decode_q8(const float* x, const float* norm, const int8_t* signs, int32_t* packed,

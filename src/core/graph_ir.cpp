@@ -42,6 +42,12 @@ bool linear_weight(const Tensor* w, int64_t rows, int cols) {
            w->is_contiguous() && w->nbytes() != 0;
 }
 
+bool gated_linear_weight(const Tensor* w) {
+    return w && (supports_q8_1_decode(w->dtype) ||
+                 (w->dtype == DType::PTQ1_0 && w->hadamard_block == 1024 &&
+                  w->ndim == 2 && w->shape[1] % w->hadamard_block == 0));
+}
+
 bool norm_weight(const Tensor* w, int cols) {
     return w && w->data && w->dtype == DType::F32 && w->numel() == cols &&
            w->is_contiguous() && w->nbytes() != 0;
@@ -157,7 +163,7 @@ void MiniGraph::validate() const {
             break;
         case OpKind::SWIGLU_Q8_LINEAR:
         case OpKind::GEGLU_Q8_LINEAR:
-            require(arity == 1 && width(0, 2LL * node.input_cols) && supports_q8_1_decode(node.weight->dtype));
+            require(arity == 1 && width(0, 2LL * node.input_cols) && gated_linear_weight(node.weight));
             break;
         case OpKind::GQA_ATTN_BLOCK:
         case OpKind::MLA_ATTN_BLOCK: {
@@ -385,8 +391,7 @@ void optimize_graph(MiniGraph& g) {
         const bool geglu = act.op == OpKind::GEGLU_INTERLEAVED;
         if (!act.alive || (act.op != OpKind::SWIGLU_INTERLEAVED && !geglu) || act.inputs.size() != 1 || uses[act.out] != 1 ||
             !lin.alive || lin.op != OpKind::LINEAR || lin.inputs.size() != 1 ||
-            lin.inputs[0] != act.out || lin.input_cols != act.output_cols || !lin.weight ||
-            !supports_q8_1_decode(lin.weight->dtype)) continue;
+            lin.inputs[0] != act.out || lin.input_cols != act.output_cols || !gated_linear_weight(lin.weight)) continue;
         lin.op = geglu ? OpKind::GEGLU_Q8_LINEAR : OpKind::SWIGLU_Q8_LINEAR;
         lin.inputs[0] = act.inputs[0];
         act.alive = false;
