@@ -340,7 +340,7 @@ struct GgufHadamard {
 };
 
 constexpr GgufArchitecture supported_architectures[] = {
-    {"llama", false}, {"qwen2", true}, {"qwen3", true}, {"qwen35", true, true}, {"qwen35moe", true, true},
+    {"llama", false}, {"qwen2", true}, {"qwen3", true}, {"qwen3vl", true}, {"qwen35", true, true}, {"qwen35moe", true, true},
     {"clover_moe", true, true}, {"qwen3moe", true}, {"deepseek2", false}, {"mistral", true}, {"phi3", true},
     {"gemma", true}, {"gemma4", true}, {"dense", true}, {"hybrid", true, true}, {"moe", true},
 };
@@ -426,6 +426,7 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
     const bool gemma4 = arch == "gemma4";
     const bool clover = arch == "clover_moe";
     const bool gated_shared_moe = arch == "qwen35moe" || clover;
+    const bool qwen_nextn = arch == "qwen35" || arch == "qwen35moe";
     const auto clover_decay = clover ? clover_decay_format(gf) : CloverDecay::log;
     const bool deepseek2 = arch == "deepseek2";
     const std::string prefix = arch + ".";
@@ -505,6 +506,11 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
     out.final_norm_w = to_f32_host(gf.view_tensor("output_norm.weight"));
     if (gf.find_tensor("output.weight")) out.lm_head_w = req("output.weight");
 
+    const auto mtp_layers = qwen_nextn ? get_arch_int("nextn_predict_layers", 0) : 0;
+    if (mtp_layers > 0 && gf.find_tensor("d2t") && !gf.find_tensor("blk.0.attn_norm.weight")) {
+        if (err) *err = "GGUF contains only a reduced-vocabulary NextN draft head; a standalone model requires the target trunk";
+        return false;
+    }
     int64_t emb_vocab = out.tok_embeddings.desc.shape[0];
     int64_t emb_hidden = out.tok_embeddings.desc.shape[1];
     const int num_layers = dimension("block_count", 0, 1,
@@ -565,7 +571,6 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
     }
 
     out.cfg.vocab_size = static_cast<int>(emb_vocab);
-    const auto mtp_layers = (arch == "qwen35" || arch == "qwen35moe") ? get_arch_int("nextn_predict_layers", 0) : 0;
     if (mtp_layers < 0 || mtp_layers > 1 || mtp_layers >= num_layers) {
         if (err) *err = "Qwen GGUF supports a single optional NextN block after the trunk";
         return false;
@@ -586,6 +591,17 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
     out.cfg.dense.partial_rotary_factor = partial_rot;
     out.cfg.dense.rope_neox = spec->rope_neox;
     out.cfg.dense.qk_norm = false;
+    if (arch == "qwen3vl" || arch == "qwen35" || arch == "qwen35moe") {
+        const auto sections = gf.get_int_array(prefix + "rope.dimension_sections");
+        if (!sections.empty() || arch == "qwen3vl") {
+            if (sections.size() != 4 || sections[3] != 0 ||
+                std::any_of(sections.begin(), sections.end(), [rot_dim](auto n) { return n < 0 || n > rot_dim / 2; }) ||
+                sections[0] + sections[1] + sections[2] != rot_dim / 2)
+                throw std::runtime_error("Invalid interleaved M-RoPE sections for " + arch);
+            std::copy_n(sections.begin(), 3, out.cfg.dense.mrope_sections.begin());
+        }
+    }
+    out.cfg.deepstack_layers = arch == "qwen3vl" ? dimension("n_deepstack_layers", 0, 0, out.cfg.num_layers - 1) : 0;
     out.cfg.dense.weight_dtype = out.lm_head_w.bytes().empty() ? out.tok_embeddings.desc.dtype : out.lm_head_w.desc.dtype;
 
     out.cfg.gdn.hidden_size = H;
@@ -1214,7 +1230,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     SafetensorsCheckpoint sf;
     if (!sf.load(path, err)) return false;
 
-    std::filesystem::path p(std::u8string(path.begin(), path.end()));
+    const std::filesystem::path p(std::u8string(path.begin(), path.end()));
     const auto cfg_path = (std::filesystem::is_directory(p) ? p : p.parent_path()) / "config.json";
     if (!std::filesystem::exists(cfg_path)) {
         if (err) *err = "Safetensors directory missing required config.json next to " + path;

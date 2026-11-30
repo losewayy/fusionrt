@@ -234,9 +234,14 @@ bool SafetensorsCheckpoint::load(const std::string& path, std::string* err) try 
         return checkpoint.shards_.size() - 1;
     };
     if (p.extension() == ".json") {
-        std::ifstream in(p, std::ios::binary);
-        if (!in) throw std::runtime_error("Cannot open Safetensors checkpoint index");
-        const std::string contents((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::ifstream in(p, std::ios::binary | std::ios::ate);
+        const auto size = in.tellg();
+        if (size <= 0 || size > 64 * 1024 * 1024)
+            throw std::runtime_error("Cannot open Safetensors checkpoint index or index is too large");
+        std::string contents(static_cast<size_t>(size), '\0');
+        in.seekg(0);
+        if (!in.read(contents.data(), static_cast<std::streamsize>(contents.size())))
+            throw std::runtime_error("Cannot read Safetensors checkpoint index");
         const auto index = JsonValue::parse(contents);
         const auto& weights = index.as_object().at("weight_map").as_object();
         if (weights.empty()) throw std::runtime_error("Empty Safetensors weight_map");
@@ -245,7 +250,8 @@ bool SafetensorsCheckpoint::load(const std::string& path, std::string* err) try 
             if (!value.is_string()) throw std::runtime_error("Invalid Safetensors shard name");
             const auto filename = value.as_string();
             const std::filesystem::path shard(std::u8string(filename.begin(), filename.end()));
-            if (shard != shard.filename() || shard.extension() != ".safetensors" || filename.find(':') != std::string::npos ||
+            if (shard.has_root_path() || shard.has_parent_path() || shard != shard.filename() ||
+                shard.extension() != ".safetensors" || filename.find(':') != std::string::npos ||
                 filename.find('\\') != std::string::npos)
                 throw std::runtime_error("Expected a Safetensors shard filename in the checkpoint directory");
             if (!files.contains(filename)) files[filename] = load_shard(p.parent_path() / shard);

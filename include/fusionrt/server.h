@@ -39,7 +39,7 @@ class VisionEncoder;
 void serve_http(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tokenizer,
                 const std::string& model_name, const std::string& host, int port, std::optional<bool> graph,
                 const VisionEncoder* vision = nullptr, std::span<const Image> preset_images = {},
-                ServeSpeculation speculation = {}, std::stop_token shutdown = {});
+                ServeSpeculation speculation = {}, std::stop_token shutdown = {}, bool block_diffusion = false);
 #endif
 
 #ifdef FUSIONRT_ENABLE_VULKAN

@@ -341,7 +341,7 @@ void optimize_graph(MiniGraph& g) {
     {
         for (size_t i = 0; i < g.nodes.size(); ++i) {
             IRNode& add = g.nodes[i];
-            if (!add.alive || add.op != OpKind::ADD_RESIDUAL || add.output_scale != 1.0f) continue;
+            if (!add.alive || add.op != OpKind::ADD_RESIDUAL || add.output_scale != 1.0f || add.deepstack_index >= 0) continue;
             int v_res = add.out;
             int first_use_idx = -1;
             for (size_t j = i + 1; j < g.nodes.size(); ++j) {

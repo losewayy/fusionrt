@@ -370,6 +370,56 @@ void test_tiered_cuda_kv() {
         std::cout << "  [PASS] Tiered " << dtype_name(dtype) << " KV: GPU " << vram_budget
                   << " B, pinned host " << 2 * page_bytes << " B (2 pages), reused 300 tokens, max_abs=0\n";
     }
+    for (const auto dtype : {DType::F32, DType::F16, DType::Q8_0, DType::K8V4}) {
+        auto scratch = ctx.scratch_arena().scoped_rewind();
+        const auto view = [&] { return make_cuda_kv_view(ctx.scratch_arena(), dtype, kKvPageTokens, 1, 32); };
+        const auto a_view = view(), b_view = view(), c_view = view();
+        CudaKvPool pool;
+        CudaKvPool::Table a_slot, b_slot, c_slot;
+        pool.set_kv_vram_budget_bytes(a_view.page_bytes());
+        pool.set_kv_host_budget_bytes(2 * a_view.page_bytes());
+        auto page = [](const CudaKvView& v) {
+            uint8_t* ptr = nullptr;
+            FUSIONRT_CUDA_CHECK(cudaMemcpy(&ptr, v.pages, sizeof(ptr), cudaMemcpyDeviceToHost));
+            return ptr;
+        };
+        auto byte = [&](const CudaKvView& v) {
+            uint8_t n = 0;
+            FUSIONRT_CUDA_CHECK(cudaMemcpy(&n, page(v), 1, cudaMemcpyDeviceToHost));
+            return n;
+        };
+        pool.ensure(ctx, std::span(&a_view, 1), a_slot, 0, kKvPageTokens);
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(page(a_view), 71, a_view.page_bytes(), ctx.stream()));
+        pool.fork(b_slot, a_slot, kKvPageTokens);
+        const std::array shared_owners{&a_slot, &b_slot};
+        pool.ensure(ctx, std::span(&c_view, 1), c_slot, 0, kKvPageTokens, shared_owners);
+        if (pool.host_pages() != 1 || pool.spilled_pages(a_slot, kKvPageTokens) != 1 ||
+            pool.spilled_pages(b_slot, kKvPageTokens) != 1)
+            throw std::runtime_error("A shared paused prefix must occupy only one pinned host page");
+        const std::array pause_c{&c_slot};
+        pool.ensure(ctx, std::span(&a_view, 1), a_slot, kKvPageTokens, kKvPageTokens, pause_c);
+        if (byte(a_view) != 71) throw std::runtime_error("Restoring a shared prefix changed KV data");
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(page(a_view), 99, a_view.page_bytes(), ctx.stream()));
+        const std::array pause_a{&a_slot};
+        pool.ensure(ctx, std::span(&b_view, 1), b_slot, kKvPageTokens, kKvPageTokens, pause_a);
+        if (byte(b_view) != 71 || pool.host_pages() != 2)
+            throw std::runtime_error("Full-tier exchange must not overwrite another slot's shared prefix");
+
+        pool.truncate(a_slot, 0);
+        pool.truncate(b_slot, 0);
+        pool.truncate(c_slot, 0);
+        pool.ensure(ctx, std::span(&a_view, 1), a_slot, 0, kKvPageTokens);
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(page(a_view), 37, a_view.page_bytes(), ctx.stream()));
+        pool.fork(b_slot, a_slot, kKvPageTokens / 2);
+        pool.ensure(ctx, std::span(&b_view, 1), b_slot, kKvPageTokens / 2, kKvPageTokens, pause_a);
+        if (byte(b_view) != 37 || pool.spilled_pages(a_slot, kKvPageTokens) != 1 || pool.pages() != 1)
+            throw std::runtime_error("A fork should preserve the paused parent even with no spare device page for COW");
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(page(b_view), 63, b_view.page_bytes(), ctx.stream()));
+        const std::array pause_b{&b_slot};
+        pool.ensure(ctx, std::span(&a_view, 1), a_slot, kKvPageTokens, kKvPageTokens, pause_b);
+        if (byte(a_view) != 37) throw std::runtime_error("Copy-on-write changed the parent's saved KV bytes");
+        std::cout << "  [PASS] " << dtype_name(dtype) << " KV shared-prefix spill and full-tier exchange\n";
+    }
 }
 
 HostTensor moe_test_weights(std::vector<int64_t> shape, DType dtype, std::mt19937_64& rng) {
@@ -980,7 +1030,7 @@ void test_chunked_prefill_and_k_quant_gdn() {
 
 void test_stage7c_mla() {
     constexpr int hidden = 32, vocab = 48, layers = 2, heads = 8;
-    constexpr int rank = 160, rope = 8, nope = 24, key = nope + rope, value = 24;
+    constexpr int rank = 152, rope = 8, nope = 24, key = nope + rope, value = 24;
     constexpr int experts = 4, top_k = 2, expert_width = 16, shared = 2;
     constexpr int query_rank = 24;
     constexpr float eps = 1e-6f, router_scale = 1.35f, yarn_log_mul = 0.07f;
@@ -1113,7 +1163,7 @@ void test_stage7c_mla() {
         FusionModel model(HybridModelConfig{});
         model.set_moe_gpu_experts(experts);
         if (!model.load_gguf(ctx, path, &error, 0, true)) throw std::runtime_error(error);
-        ctx.set_kv_dtype(DType::F16);
+        ctx.set_kv_dtype(DType::K8V4);
         bool incompatible = false;
         try {
             (void)model.load_gguf(ctx, path, &error, 0, true);
@@ -1220,7 +1270,7 @@ void test_stage7c_mla() {
                 for (int d = 0; d < hidden; ++d) h[t][d] += ff[d];
             }
         }
-        auto rel_l2 = [](const auto& actual, const auto& reference) {
+        auto rel_l2 = [](const auto& actual, const auto& reference, double tolerance = 1e-5) {
             double diff = 0, magnitude = 0;
             for (size_t i = 0; i < reference.size(); ++i) {
                 const double err = double(actual[i]) - reference[i];
@@ -1228,7 +1278,7 @@ void test_stage7c_mla() {
                 magnitude += double(reference[i]) * reference[i];
             }
             const double result = std::sqrt(diff / magnitude);
-            if (!(result < 1e-5)) throw std::runtime_error("DeepSeek MLA rel_l2=" + std::to_string(result));
+            if (!(result < tolerance)) throw std::runtime_error("DeepSeek MLA rel_l2=" + std::to_string(result));
             return result;
         };
         const auto reference = [&](size_t t) { return linear(weight("output.weight"), norm("output_norm.weight", h[t])); };
@@ -1272,6 +1322,24 @@ void test_stage7c_mla() {
                   << " latent_bytes=" << latent_bytes << " expanded_bytes=" << expanded_bytes
                   << " Graph/eager=16/16 slot_fork=" << rel_l2(reuse_b, fresh_b)
                   << " slot_resume=" << rel_l2(reuse_a, fresh_a) << "\n";
+        for (const auto dtype : {DType::F16, DType::Q8_0}) {
+            ctx.set_kv_dtype(dtype);
+            FusionModel compressed(HybridModelConfig{});
+            compressed.set_moe_gpu_experts(experts);
+            if (!compressed.load_gguf(ctx, path, &error, 0, true)) throw std::runtime_error(error);
+            const auto logits = compressed.forward_prefill_cuda(ctx, prompt, 0);
+            const auto error_l2 = rel_l2(logits, reference(h.size() - 1), dtype == DType::F16 ? 0.001 : 0.015);
+            const size_t bytes = layers * row_nbytes(dtype, kKvPageTokens * (rank + rope));
+            if (compressed.cuda_kv_dtype() != dtype || compressed.cuda_cache_memory().kv_bytes != bytes)
+                throw std::runtime_error("MLA compressed cache must allocate only one latent plane");
+            const auto eager_quant = compressed.generate_cuda(ctx, prefix, 16, true, false);
+            const auto graph_quant = compressed.generate_cuda(ctx, prefix, 16, true, true);
+            if (eager_quant != graph_quant || graph_quant.size() != prefix.size() + 16)
+                throw std::runtime_error("MLA compressed cache eager/graph mismatch across pages");
+            std::cout << "  [PASS] DeepSeek MLA " << dtype_name(dtype) << " relative logit error=" << error_l2
+                      << ", graph/eager=16/16 and latent_bytes=" << bytes << '\n';
+        }
+        ctx.set_kv_dtype(DType::F32);
 #endif
     }
 }

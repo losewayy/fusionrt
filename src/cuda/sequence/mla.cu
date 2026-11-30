@@ -5,15 +5,17 @@
 namespace fusionrt::cuda_ops {
 namespace {
 
-__device__ void rotate_pair(const float* x, float* y, int pair, int pos,
+template <typename T>
+__device__ void rotate_pair(const float* x, T* y, int pair, int pos,
                             const float* frequencies, float amplitude) {
     float s, c;
     sincosf(pos * frequencies[pair], &s, &c);
     const int i = 2 * pair;
-    y[i] = (x[i] * c - x[i + 1] * s) * amplitude;
-    y[i + 1] = (x[i] * s + x[i + 1] * c) * amplitude;
+    y[i] = static_cast<T>((x[i] * c - x[i + 1] * s) * amplitude);
+    y[i + 1] = static_cast<T>((x[i] * s + x[i + 1] * c) * amplitude);
 }
 
+template <typename Cache>
 __global__ void k_mla_append(const float* kv, const float* norm, const float* frequencies,
                              CudaKvView cache, int rank, int rope, int start, const int* pos_dev,
                              float eps, float amplitude) {
@@ -21,14 +23,27 @@ __global__ void k_mla_append(const float* kv, const float* norm, const float* fr
     const int pos = (pos_dev ? *pos_dev : start) + row;
     const int width = rank + rope;
     const float* src = kv + static_cast<size_t>(row) * width;
-    float* dst = kv_row<false>(static_cast<float*>(nullptr), cache, pos, 0, 1, width);
+    auto* dst = kv_row<false>(static_cast<Cache*>(nullptr), cache, pos, 0, 1, width);
     float sum = 0.0f;
     for (int i = threadIdx.x; i < rank; i += blockDim.x) sum += src[i] * src[i];
     __shared__ float reduction[32];
     const float rms = rsqrtf(block_reduce_sum(sum, reduction) / rank + eps);
-    for (int i = threadIdx.x; i < rank; i += blockDim.x) dst[i] = src[i] * rms * norm[i];
-    for (int i = threadIdx.x; i < rope / 2; i += blockDim.x)
-        rotate_pair(src + rank, dst + rank, i, pos, frequencies, amplitude);
+    auto transform = [&]<typename T>(T* output) {
+        for (int i = threadIdx.x; i < rank; i += blockDim.x)
+            output[i] = static_cast<T>(src[i] * rms * norm[i]);
+        for (int i = threadIdx.x; i < rope / 2; i += blockDim.x)
+            rotate_pair(src + rank, output + rank, i, pos, frequencies, amplitude);
+    };
+    if constexpr (std::is_same_v<Cache, int8_t>) {
+        extern __shared__ float latent[];
+        transform(latent);
+        __syncthreads();
+        auto* scales = kv_scales<false>(cache, pos, 0, width);
+        for (int i = threadIdx.x; i < width; i += blockDim.x)
+            kv_quantize(latent[i], dst, scales, i);
+    } else {
+        transform(dst);
+    }
 }
 
 // Each warp projects one output channel of its head. The Q projection also
@@ -59,6 +74,7 @@ __global__ void k_mla_project(const float* x, const Weight* weights, float* out,
     }
 }
 
+template <typename Cache>
 __global__ void k_mla_causal(const float* queries, float* out, CudaKvView cache,
                              int heads, int rank, int width, int start, const int* pos_dev, float scale,
                              int splits, float* partial_ml) {
@@ -77,9 +93,10 @@ __global__ void k_mla_causal(const float* queries, float* out, CudaKvView cache,
     const int first = static_cast<int>(static_cast<int64_t>(last + 1) * split / splits);
     const int end = static_cast<int>(static_cast<int64_t>(last + 1) * (split + 1) / splits);
     for (int token = first; token < end; ++token) {
-        const float* kv = kv_row<false>(static_cast<float*>(nullptr), cache, token, 0, 1, width);
+        const auto* kv = kv_row<false>(static_cast<Cache*>(nullptr), cache, token, 0, 1, width);
         float dot = 0.0f;
-        for (int i = threadIdx.x; i < width; i += blockDim.x) dot = fmaf(q[i], kv[i], dot);
+        for (int i = threadIdx.x; i < width; i += blockDim.x)
+            dot = fmaf(q[i], kv_value<false>(kv, cache, token, 0, width, i), dot);
         const float score = block_reduce_sum(dot, reduction) * scale;
         if (score == -INFINITY) {
             __syncthreads();
@@ -87,7 +104,8 @@ __global__ void k_mla_causal(const float* queries, float* out, CudaKvView cache,
         }
         const float peak = fmaxf(max_score, score);
         const float keep = expf(max_score - peak), add = expf(score - peak);
-        for (int i = threadIdx.x; i < rank; i += blockDim.x) acc[i] = fmaf(add, kv[i], keep * acc[i]);
+        for (int i = threadIdx.x; i < rank; i += blockDim.x)
+            acc[i] = fmaf(add, kv_value<false>(kv, cache, token, 0, width, i), keep * acc[i]);
         mass = keep * mass + add;
         max_score = peak;
         __syncthreads();
@@ -113,19 +131,27 @@ __device__ __forceinline__ float mla_warp_sum(float value) {
     return value;
 }
 
-template <int Tile>
+template <typename Cache, int Tile>
 __device__ __forceinline__ void stage_mla(float* dst, CudaKvView cache, int base, int end, int width) {
     static_assert(kKvPageTokens % Tile == 0);
-    const auto* page = reinterpret_cast<const float*>(cache.pages[base / kKvPageTokens]);
-    const auto* src = page + (base % kKvPageTokens) * width;
-    if (width % 4 == 0) {
-        for (int i = threadIdx.x * 4; i < Tile * width; i += 4 * blockDim.x) {
-            const int bytes = i < (end - base) * width ? 16 : 0;
-            attention_copy_16(dst + i, src + i, bytes);
+    const int valid = (end - base) * width;
+    if constexpr (std::is_same_v<Cache, float>) {
+        if (width % 4 == 0) {
+            const auto* src = kv_row<false>(static_cast<float*>(nullptr), cache, base, 0, 1, width);
+            for (int i = threadIdx.x * 4; i < Tile * width; i += 4 * blockDim.x)
+                attention_copy_16(dst + i, src + i, i < valid ? 16 : 0);
+            attention_commit();
+            return;
         }
-    } else {
-        for (int i = threadIdx.x; i < Tile * width; i += blockDim.x)
-            dst[i] = i < (end - base) * width ? src[i] : 0.0f;
+    }
+    for (int i = threadIdx.x; i < Tile * width; i += blockDim.x) {
+        float value = 0.0f;
+        if (i < valid) {
+            const int token = base + i / width;
+            const auto* src = kv_row<false>(static_cast<Cache*>(nullptr), cache, token, 0, 1, width);
+            value = kv_value<false>(src, cache, token, 0, width, i % width);
+        }
+        dst[i] = value;
     }
     attention_commit();
 }
@@ -135,7 +161,7 @@ inline constexpr int mla_tile = Chunks <= 8 ? 16 : Chunks <= 18 ? 8 : 4;
 
 // Each warp owns one head. All four heads consume the same FP32 latent tile
 // for both the absorbed QK dot products and the weighted latent output.
-template <int Chunks, int FixedRank = 0>
+template <typename Cache, int Chunks, int FixedRank = 0>
 __global__ __launch_bounds__(32 * MlaWarps)
 void k_mla_grouped(const float* queries, float* out, CudaKvView cache, int heads, int groups,
                     int rank, int width, int start, const int* pos_dev, float scale,
@@ -164,7 +190,7 @@ void k_mla_grouped(const float* queries, float* out, CudaKvView cache, int heads
         }
     }
     auto load = [&](int stage, int base) {
-        stage_mla<Tile>(tile + stage * Tile * width, cache, base, len, width);
+        stage_mla<Cache, Tile>(tile + stage * Tile * width, cache, base, len, width);
     };
     float peak = -INFINITY, mass = 0.0f;
     if (begin < end) {
@@ -260,8 +286,21 @@ void mla_attention_splitk_f32(const float* q, const float* kv, const float* kv_n
         throw std::invalid_argument("MLA split attention requires a positive split count and workspace for multiple splits");
     float* partial_ml = splits > 1 ? split_workspace : nullptr;
     float* partial_out = partial_ml ? partial_ml + 2 * static_cast<size_t>(blocks) * splits : latent_out;
-    k_mla_append<<<rows, threads, 0, stream>>>(kv, kv_norm, frequencies, cache, rank, rope,
-                                             start_pos, pos_dev, eps, rotary_amplitude);
+    const auto dispatch_cache = [&]<typename Fun>(Fun&& fn) {
+        switch (cache.dtype) {
+            case DType::F32: fn.template operator()<float>(); break;
+            case DType::F16: fn.template operator()<half>(); break;
+            case DType::Q8_0: fn.template operator()<int8_t>(); break;
+            default: throw std::invalid_argument("MLA latent KV supports F32, F16 and Q8_0");
+        }
+    };
+    if (cache.dtype == DType::Q8_0 && width % 32 != 0)
+        throw std::invalid_argument("Q8_0 MLA requires a latent width divisible by 32");
+    dispatch_cache([&]<typename Cache>() {
+        const size_t bytes = std::is_same_v<Cache, int8_t> ? width * sizeof(float) : 0;
+        k_mla_append<Cache><<<rows, threads, bytes, stream>>>(kv, kv_norm, frequencies, cache, rank, rope,
+                                                           start_pos, pos_dev, eps, rotary_amplitude);
+    });
     if (k_b.dtype == DType::F32) {
         k_mla_project<float, true><<<blocks, threads, 0, stream>>>(q, k_b.ptr<float>(), q_absorbed, frequencies,
             heads, nope, rank, rope, start_pos, pos_dev, rotary_amplitude);
@@ -269,24 +308,26 @@ void mla_attention_splitk_f32(const float* q, const float* kv, const float* kv_n
         k_mla_project<half, true><<<blocks, threads, 0, stream>>>(q, k_b.ptr<half>(), q_absorbed, frequencies,
             heads, nope, rank, rope, start_pos, pos_dev, rotary_amplitude);
     }
-    if (width <= 1024) {
-        const int groups = (heads + MlaWarps - 1) / MlaWarps;
-        const dim3 grid(rows * groups, splits);
-        auto launch = [&]<int Chunks, int FixedRank = 0>() {
-            const size_t bytes = 2 * mla_tile<Chunks> * width * sizeof(float);
-            k_mla_grouped<Chunks, FixedRank><<<grid, 32 * MlaWarps, bytes, stream>>>(
-                q_absorbed, partial_out, cache, heads, groups, rank, width, start_pos, pos_dev, scale, splits, partial_ml);
-        };
-        if (rank == 512 && width == 576) launch.template operator()<18, 512>();
-        else if (width <= 128) launch.template operator()<4>();
-        else if (width <= 256) launch.template operator()<8>();
-        else if (width <= 576) launch.template operator()<18>();
-        else launch.template operator()<32>();
-    } else {
-        const dim3 grid(blocks, splits);
-        k_mla_causal<<<grid, threads, (width + rank) * sizeof(float), stream>>>(
-            q_absorbed, partial_out, cache, heads, rank, width, start_pos, pos_dev, scale, splits, partial_ml);
-    }
+    dispatch_cache([&]<typename Cache>() {
+        if (width <= 1024) {
+            const int groups = (heads + MlaWarps - 1) / MlaWarps;
+            const dim3 grid(rows * groups, splits);
+            auto launch = [&]<int Chunks, int FixedRank = 0>() {
+                const size_t bytes = 2 * mla_tile<Chunks> * width * sizeof(float);
+                k_mla_grouped<Cache, Chunks, FixedRank><<<grid, 32 * MlaWarps, bytes, stream>>>(
+                    q_absorbed, partial_out, cache, heads, groups, rank, width, start_pos, pos_dev, scale, splits, partial_ml);
+            };
+            if (rank == 512 && width == 576) launch.template operator()<18, 512>();
+            else if (width <= 128) launch.template operator()<4>();
+            else if (width <= 256) launch.template operator()<8>();
+            else if (width <= 576) launch.template operator()<18>();
+            else launch.template operator()<32>();
+        } else {
+            const dim3 grid(blocks, splits);
+            k_mla_causal<Cache><<<grid, threads, (width + rank) * sizeof(float), stream>>>(
+                q_absorbed, partial_out, cache, heads, rank, width, start_pos, pos_dev, scale, splits, partial_ml);
+        }
+    });
     if (partial_ml) {
         const int reduce_threads = std::min(1024, ((rank + 31) / 32) * 32);
         k_mla_split_reduce<<<blocks, reduce_threads, 0, stream>>>(partial_out, partial_ml, latent_out, rank, splits);

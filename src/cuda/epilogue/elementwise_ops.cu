@@ -292,7 +292,8 @@ __global__ void k_qk_norm_rope_kv_append(
     Cache* __restrict__ v_cache,
     int num_q_heads, int num_kv_heads, int head_dim, int rot_dim,
     const int* __restrict__ pos_dev, int pos_host,
-    float theta, float eps, bool neox, int q_stride, int k_stride, int v_stride, CudaKvView cache)
+    float theta, float eps, bool neox, int q_stride, int k_stride, int v_stride, CudaKvView cache,
+    CudaMultimodalRope mrope)
 {
     extern __shared__ float smem[];
     float* red_buf = smem;      // [32]
@@ -332,7 +333,13 @@ __global__ void k_qk_norm_rope_kv_append(
     int half_rot = rot_dim >> 1;
     for (int i = tid; i < half_rot; i += blockDim.x) {
         float freq = powf(theta, -static_cast<float>(2 * i) / static_cast<float>(rot_dim));
-        float angle = static_cast<float>(pos) * freq;
+        int rope_pos = pos + mrope.offset;
+        if (mrope.positions) {
+            const int axis = i % 3;
+            const int limit = axis == 0 ? mrope.temporal_pairs : axis == 1 ? mrope.height_pairs : mrope.width_pairs;
+            rope_pos = mrope.positions[4 * m + (i / 3 < limit ? axis : 3)];
+        }
+        float angle = static_cast<float>(rope_pos) * freq;
         if (rotary_factors) angle /= rotary_factors[i];
         float cs = cosf(angle);
         float sn = sinf(angle);
@@ -603,7 +610,7 @@ void launch_qk_norm_rope_kv_append(
     void* k_cache, void* v_cache, int M, int num_q_heads, int num_kv_heads, int head_dim, int rot_dim,
     int start_pos, const int* start_dev, float theta, float eps, bool neox, cudaStream_t stream,
     int q_row_stride, int k_row_stride, int v_row_stride, const float* rotary_factors, DType kv_dtype,
-    CudaKvView cache, bool v_norm) {
+    CudaKvView cache, bool v_norm, CudaMultimodalRope mrope = {}) {
     const int threads = std::min(256, std::max(32, ((head_dim + 31) / 32) * 32));
     const size_t smem = (32 + static_cast<size_t>(head_dim)) * sizeof(float);
     const dim3 grid(num_q_heads + num_kv_heads, M);
@@ -615,7 +622,7 @@ void launch_qk_norm_rope_kv_append(
             k_qk_norm_rope_kv_append<Cache, ValueNorm, Bias><<<grid, threads, smem, stream>>>(
                 q, k, v, q_norm_w, k_norm_w, rotary_factors, q_bias, k_bias, v_bias, write_k,
                 static_cast<Cache*>(k_cache), static_cast<Cache*>(v_cache), num_q_heads, num_kv_heads, head_dim,
-                rot_dim, start_dev, start_pos, theta, eps, neox, qs, ks, vs, cache);
+                rot_dim, start_dev, start_pos, theta, eps, neox, qs, ks, vs, cache, mrope);
         };
         if (v_norm) run.template operator()<true>();
         else run.template operator()<false>();
@@ -651,11 +658,11 @@ void batched_qk_norm_rope_kv_append_f32(
     int M, int num_q_heads, int num_kv_heads, int head_dim, int rot_dim,
     int start_pos, int /*max_seq*/, float theta, float eps, bool neox, cudaStream_t stream,
     int q_row_stride, int k_row_stride, int v_row_stride, const float* rotary_factors, DType kv_dtype,
-    CudaKvView cache, bool v_norm, const int* start_dev)
+    CudaKvView cache, bool v_norm, const int* start_dev, CudaMultimodalRope mrope)
 {
     launch_qk_norm_rope_kv_append<false>(q, k, v, q_norm_w, k_norm_w, nullptr, nullptr, nullptr, true,
         k_cache, v_cache, M, num_q_heads, num_kv_heads, head_dim, rot_dim, start_pos, start_dev, theta, eps, neox,
-        stream, q_row_stride, k_row_stride, v_row_stride, rotary_factors, kv_dtype, cache, v_norm);
+        stream, q_row_stride, k_row_stride, v_row_stride, rotary_factors, kv_dtype, cache, v_norm, mrope);
 }
 
 void fused_bias_qk_norm_rope_kv_append_f32(
@@ -664,10 +671,10 @@ void fused_bias_qk_norm_rope_kv_append_f32(
     void* k_cache, void* v_cache, int M, int num_q_heads, int num_kv_heads, int head_dim, int rot_dim,
     int start_pos, const int* start_dev, float theta, float eps, bool neox, cudaStream_t stream,
     int q_row_stride, int k_row_stride, int v_row_stride, const float* rotary_factors, DType kv_dtype,
-    CudaKvView cache, bool v_norm) {
+    CudaKvView cache, bool v_norm, CudaMultimodalRope mrope) {
     launch_qk_norm_rope_kv_append<true>(q, k, v, q_norm_w, k_norm_w, q_bias, k_bias, v_bias, write_k,
         k_cache, v_cache, M, num_q_heads, num_kv_heads, head_dim, rot_dim, start_pos, start_dev, theta, eps, neox,
-        stream, q_row_stride, k_row_stride, v_row_stride, rotary_factors, kv_dtype, cache, v_norm);
+        stream, q_row_stride, k_row_stride, v_row_stride, rotary_factors, kv_dtype, cache, v_norm, mrope);
 }
 
 void split_q_gate_f32(const float* q_full, float* q_out, float* gate_out,

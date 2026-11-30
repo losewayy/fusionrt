@@ -152,9 +152,10 @@ static OpTiming operator_work(const IRNode& node, int rows, int pos, const CudaD
             const int64_t pairs = m * pos + m * (m + 1) / 2;
             const int64_t projections = rank * (d.head_dim - d.mla.rope_dims + d.mla.value_dim);
             work.flops += 2 * heads * (m * projections + pairs * (width + rank));
+            const auto latent_bytes = static_cast<int64_t>(row_nbytes(kv_dtype, width));
             work.bytes += m * (dense->mla_k_b.nbytes() + dense->mla_v_b.nbytes()) +
-                          f32 * (pairs * mla_head_groups(d) * width + m * (3 * width +
-                          heads * (d.head_dim + d.mla.value_dim + (1 + mla_splits) * width + 2 * rank)));
+                          latent_bytes * (pairs * mla_head_groups(d) + m) + f32 * m * (2 * width +
+                          heads * (d.head_dim + d.mla.value_dim + (1 + mla_splits) * width + 2 * rank));
             if (mla_splits > 1) {
                 work.bytes += 2 * cuda_ops::mla_attention_splitk_workspace_bytes(rows, static_cast<int>(heads),
                     static_cast<int>(rank), mla_splits);
@@ -346,6 +347,8 @@ void CudaTraceObserver::collect(int first, int end, int rows, int pos, int start
                 observation.gqa.count_mask(rows == 1 ? pos : start_pos, rows, dense->sliding_window,
                                            image_mask.empty() ? nullptr : image_mask.data());
                 kv_dtype = kv_states[dense->kv_source_layer >= 0 ? dense->kv_source_layer : node.layer_index].dtype;
+            } else if (node.op == OpKind::MLA_ATTN_BLOCK) {
+                kv_dtype = kv_states[node.layer_index].dtype;
             }
             const auto* moe = node.op == OpKind::MOE_FFN_BLOCK ? &moe_layers[node.layer_index] : nullptr;
             work = operator_work(node, node.output_logits && !all_logits ? 1 : rows, start_pos, dense,

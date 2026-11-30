@@ -75,6 +75,7 @@ struct Affine {
 struct VisionBlock {
     Affine attn_norm, qkv, q, k, v, o, q_norm, k_norm, attn_post;
     Affine ffn_norm, up, gate, down, ffn_post;
+    Affine deepstack_norm, deepstack_up, deepstack_down;
 };
 
 float lerp(float a, float b, float t) { return a + (b - a) * t; }
@@ -178,7 +179,7 @@ struct VisionEncoder::Weights {
     std::vector<VisionBlock> layers;
     std::array<float, 3> mean{}, stddev{1,1,1};
     float eps = 1e-6f, theta = 0;
-    int window = 0, window_pattern = 0;
+    int window = 0, window_pattern = 0, deepstack_layers = 0;
     int64_t min_pixels = 0, max_pixels = 0;
     bool qwen = false, gemma = false, gemma4 = false, rms = false, gelu = true, quick = false;
 };
@@ -236,7 +237,7 @@ VisionEncoder::VisionEncoder(CudaContext& ctx, const std::string& path, int text
     for (const auto& t : file.tensors()) {
         if ((!t.name.starts_with("v.") && !t.name.starts_with("mm.")) || t.name == "v.position_embd.weight") continue;
         if (t.name.starts_with("mm.a.")) continue;
-        if (t.name.find("deepstack") != std::string::npos)
+        if (t.name.starts_with("v.deepstack.") && g.projector != "qwen3vl_merger")
             throw std::invalid_argument("Unsupported mmproj extension tensor: " + t.name);
         const size_t n = t.shape.size() == 1 ? static_cast<size_t>(t.shape[0]) * sizeof(float) : t.nbytes;
         if (n > std::numeric_limits<size_t>::max() - bytes - 255) throw std::invalid_argument("Vision weights are too large");
@@ -326,6 +327,18 @@ VisionEncoder::VisionEncoder(CudaContext& ctx, const std::string& path, int text
         layer.gate = affine(b + "ffn_gate", I, H, false);
         layer.down = affine(b + "ffn_down", H, I);
         layer.ffn_post = affine(b + "ffn_post_norm", H, 0, false);
+        const std::string ds = "v.deepstack." + std::to_string(i) + ".";
+        if (file.find_tensor(ds + "fc1.weight") || file.find_tensor(ds + "fc2.weight") ||
+            file.find_tensor(ds + "norm.weight")) {
+            const int merged = H * g.spatial_merge * g.spatial_merge;
+            const auto* fc2 = file.find_tensor(ds + "fc2.weight");
+            if (!fc2 || fc2->shape.size() != 2 || fc2->shape[1] <= 0 || fc2->shape[1] > 32768)
+                throw std::invalid_argument("Invalid DeepStack projector: " + ds);
+            layer.deepstack_norm = affine(ds + "norm", merged, 0);
+            layer.deepstack_up = affine(ds + "fc1", fc2->shape[1], merged);
+            layer.deepstack_down = affine(ds + "fc2", text_hidden_size, fc2->shape[1]);
+            ++w.deepstack_layers;
+        }
         w.layers.push_back(std::move(layer));
     }
     if (w.gemma4) {
@@ -437,6 +450,26 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
             if (a.bias.data) cuda_ops::add_bias_f32(out.ptr<float>(), a.bias.ptr<float>(), n, d, d, ctx.stream());
         } else cuda_ops::layernorm_f32(in.ptr<float>(), a.weight.ptr<float>(), a.bias.data ? a.bias.ptr<float>() : nullptr,
                                        out.ptr<float>(), n, d, w.eps, ctx.stream());
+    };
+    VisionEmbedding output;
+    if (g.projector == "qwen3vl_merger") {
+        output.grid_width = gx / merge;
+        output.grid_height = gy / merge;
+    }
+    output.storage = std::make_unique<CudaArena>();
+    const auto feature_bytes = static_cast<size_t>(count) * g.output_size * sizeof(float);
+    output.storage->init(((feature_bytes + 255) & ~size_t{255}) * (1 + w.deepstack_layers));
+    output.rows = output.storage->alloc_tensor({count, g.output_size}, DType::F32);
+    auto project = [&](const Tensor& features, const Affine& up, const Affine& down, Tensor& target) {
+        if (!down.weight.data) {
+            linear(features, up, target, count);
+            return;
+        }
+        const int mid = static_cast<int>(up.weight.shape[0]);
+        auto projected = alloc(count, mid);
+        linear(features, up, projected, count);
+        cuda_ops::vision_activation_f32(projected.ptr<float>(), count * mid, true, false, ctx.stream());
+        linear(projected, down, target, count);
     };
     Tensor hidden = alloc(rows, H);
     {
@@ -578,6 +611,16 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
             if (l.ffn_post.weight.data) { norm(ffn_out, l.ffn_post, ffn_in, n, H); std::swap(ffn_in, ffn_out); }
             cuda_ops::add_residual_f32(ffn_out.ptr<float>(), h.ptr<float>(), h.ptr<float>(), n * H, ctx.stream());
         }
+        if (l.deepstack_norm.weight.data) {
+            auto merge_scratch = scratch.scoped_rewind();
+            const int width = H * merge * merge;
+            auto merged = alloc(count, width);
+            auto normalized = alloc(count, width);
+            cuda_ops::vision_merge_f32(hidden.ptr<float>(), merged.ptr<float>(), gy, gx, H, merge, false, ctx.stream());
+            norm(merged, l.deepstack_norm, normalized, count, width);
+            auto& feature = output.deepstack.emplace_back(output.storage->alloc_tensor({count, g.output_size}, DType::F32));
+            project(normalized, l.deepstack_up, l.deepstack_down, feature);
+        }
     }
     Tensor features = hidden.slice_dim0(cls, patches);
     if (w.post_norm.weight.data) { auto t = alloc(patches, H); norm(features, w.post_norm, t, patches, H); features = t; }
@@ -601,17 +644,7 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
         cuda_ops::rmsnorm_f32(features.ptr<float>(), w.soft_norm.ptr<float>(), t.ptr<float>(), count, H, w.eps, ctx.stream());
         features = t;
     }
-    VisionEmbedding output;
-    output.storage = std::make_unique<CudaArena>();
-    output.storage->init(static_cast<size_t>(count) * g.output_size * sizeof(float));
-    output.rows = output.storage->alloc_tensor({count, g.output_size}, DType::F32);
-    if (w.projector_down.weight.data) {
-        const int mid = static_cast<int>(w.projector.weight.shape[0]);
-        auto projected = alloc(count, mid);
-        linear(features, w.projector, projected, count);
-        cuda_ops::vision_activation_f32(projected.ptr<float>(), count * mid, true, false, ctx.stream());
-        linear(projected, w.projector_down, output.rows, count);
-    } else linear(features, w.projector, output.rows, count);
+    project(features, w.projector, w.projector_down, output.rows);
     ctx.synchronize();
     return output;
 }
@@ -653,11 +686,12 @@ VisionPrompt encode_vision_prompt(CudaContext& ctx, const VisionEncoder& encoder
         append(text.substr(consumed, place - consumed), i == 0);
         if (start >= 0) prompt.tokens.push_back(start);
         prompt.images.push_back(encoder.encode(ctx, *images[i], context - static_cast<int>(prompt.tokens.size()) - (end >= 0)));
-        const auto& rows = prompt.images.back().rows;
+        const auto& image = prompt.images.back();
         const auto& info = encoder.info();
         const bool bidirectional = gemma4_projector(info.projector) && info.output_size != 1536 && info.output_size != 2560;
-        prompt.inputs_embeds.push_back({static_cast<int>(prompt.tokens.size()), rows, bidirectional});
-        prompt.tokens.insert(prompt.tokens.end(), static_cast<size_t>(rows.shape[0]), pad);
+        prompt.inputs_embeds.push_back({static_cast<int>(prompt.tokens.size()), image.rows, bidirectional, {},
+                                       image.grid_width, image.grid_height, image.deepstack});
+        prompt.tokens.insert(prompt.tokens.end(), static_cast<size_t>(image.rows.shape[0]), pad);
         if (end >= 0) prompt.tokens.push_back(end);
         consumed = place + image_placeholder.size();
     }

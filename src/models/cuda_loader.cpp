@@ -627,10 +627,11 @@ static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int over
     const auto& d = raw.cfg.dense;
     const auto requested_dtype = ctx.requested_kv_dtype();
     const bool mla = d.mla.latent_rank > 0;
-    if (mla && requested_dtype && *requested_dtype != DType::F32)
-        throw std::invalid_argument("MLA requires F32 latent KV");
-    dtype = mla ? DType::F32 : ctx.kv_dtype();
-    bool q8_compatible = !mla;
+    if (mla && requested_dtype && *requested_dtype != DType::F32 && *requested_dtype != DType::F16 &&
+        *requested_dtype != DType::Q8_0)
+        throw std::invalid_argument("CUDA MLA latent KV supports F32, F16 and Q8_0");
+    dtype = mla ? requested_dtype.value_or(DType::F32) : ctx.kv_dtype();
+    bool q8_compatible = true;
     size_t kv_page_bytes = 0, q8_page_bytes = 0, session_bytes = 0;
     const auto align = [](size_t bytes) { return (bytes + 255) & ~size_t{255}; };
     const size_t max_pages = 1 + (d.max_seq_len - 1) / kKvPageTokens;
@@ -640,13 +641,14 @@ static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int over
         const auto& layer = raw.layers[i];
         if (layer.kind == 0 && layer.kv_source_layer < 0) {
             const int heads = layer.kv_heads > 0 ? layer.kv_heads : d.num_key_value_heads;
-            const int dim = layer.head_dim > 0 ? layer.head_dim : d.head_dim;
+            const int dim = mla ? d.mla.latent_width() : layer.head_dim > 0 ? layer.head_dim : d.head_dim;
             const auto elements = kKvPageTokens * static_cast<int64_t>(heads) * dim;
             q8_compatible &= dim % 32 == 0;
-            kv_page_bytes += mla ?
-                kKvPageTokens * static_cast<size_t>(d.mla.latent_width()) * sizeof(float) :
-                kv_row_nbytes(dtype, elements);
-            if (q8_compatible) q8_page_bytes += kv_row_nbytes(DType::Q8_0, elements);
+            if (kv_key_dtype(dtype) == DType::Q8_0 && dim % 32)
+                throw std::invalid_argument("Q8_0 KV requires an aligned head dimension or MLA latent width");
+            kv_page_bytes += mla ? row_nbytes(dtype, elements) : kv_row_nbytes(dtype, elements);
+            if (q8_compatible)
+                q8_page_bytes += mla ? row_nbytes(DType::Q8_0, elements) : kv_row_nbytes(DType::Q8_0, elements);
             session_bytes += align(max_pages * sizeof(uint8_t*));
         } else if (layer.kind == 1) {
             const auto& g = raw.cfg.gdn;

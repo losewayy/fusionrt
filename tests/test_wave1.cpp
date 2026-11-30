@@ -157,6 +157,22 @@ void test_wave1_inputs() {
         require(!tensors.load(tensor_file.path), "Malformed Safetensors header accepted");
     }
 
+    TestFile shard_a{"wave1-a.safetensors"}, shard_b{"wave1-b.safetensors"}, index{"wave1.safetensors.index.json"};
+    auto a = HostTensor::create({2}, DType::BF16), b = HostTensor::create({3}, DType::F16);
+    std::fill_n(a.data<uint16_t>(), 2, uint16_t{0x3f80});
+    std::fill_n(b.data<uint16_t>(), 3, uint16_t{0x4000});
+    require(SafetensorsFile::write(shard_a.path, {}, {{"a", a}}) &&
+            SafetensorsFile::write(shard_b.path, {}, {{"b", b}}), "Cannot create Safetensors shard fixtures");
+    std::ofstream(index.path) << R"({"weight_map":{"a":"wave1-a.safetensors","b":"wave1-b.safetensors"}})";
+    SafetensorsCheckpoint archive;
+    require(archive.load(index.path) && archive.tensors().size() == 2 &&
+            std::ranges::equal(archive.read_tensor("a").bytes(), a.bytes()) &&
+            std::ranges::equal(archive.read_tensor("b").bytes(), b.bytes()), "Safetensors index must locate tensor payloads across shards");
+    std::ofstream(index.path) << R"({"weight_map":{"a":"wave1-b.safetensors"}})";
+    require(!archive.load(index.path) && archive.find_tensor("b"), "Reject broken Safetensors indexes without losing the open archive");
+    std::ofstream(index.path) << R"({"weight_map":{"a":"../wave1-a.safetensors"}})";
+    require(!archive.load(index.path), "Safetensors shard names cannot escape the index directory");
+
     bool rejected = false;
     try {
         (void)agent::parse_generation(JsonObject{{"repeat_penalty", 0.99}}, "max_tokens");

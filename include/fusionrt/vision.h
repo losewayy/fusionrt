@@ -19,6 +19,8 @@ struct VisionInfo {
 struct VisionEmbedding {
     std::unique_ptr<CudaArena> storage;
     Tensor rows;
+    int grid_width = 0, grid_height = 0;
+    std::vector<Tensor> deepstack;
 };
 
 class VisionEncoder {

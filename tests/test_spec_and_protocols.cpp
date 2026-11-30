@@ -2,6 +2,7 @@
 #include "../src/core/spec_cost.h"
 #include "../src/core/ngram_draft.h"
 #include "../src/models/cuda_ir.h"
+#include "../src/models/multimodal_positions.h"
 #ifdef FUSIONRT_ENABLE_VULKAN
 #include "fusionrt/vulkan_dispatch.h"
 #endif
@@ -849,6 +850,39 @@ void test_stage7b_cuda_vision() {
             }
             compare(d_rope, ref, qwen ? "2D RoPE vision layout vs FP64" : "2D RoPE split spatial axes vs FP64");
         }
+    }
+    scratch.reset();
+    {
+        const std::array<InputEmbedding, 2> spans{{
+            {1, Tensor::from_shape({6, 8}, DType::F32, Backend::CPU), false, {}, 3, 2},
+            {8, Tensor::from_shape({4, 8}, DType::F32, Backend::CPU), false, {}, 2, 2}}};
+        const auto positions = image_rope_positions(0, 13, spans);
+        if (positions[0] != std::array<int32_t, 4>{0, 0, 0, 0} ||
+            positions[6] != std::array<int32_t, 4>{1, 2, 3, 0} ||
+            positions[7] != std::array<int32_t, 4>{4, 4, 4, 4} ||
+            positions[11] != std::array<int32_t, 4>{5, 6, 6, 0} ||
+            positions[12] != std::array<int32_t, 4>{7, 7, 7, 7} || image_rope_offset(spans) != -5)
+            throw std::runtime_error("M-RoPE must use separate positions and KV offsets for multiple images");
+
+        constexpr int dim = 8, rows = 2, first = 5;
+        HostTensor pos({rows, 4}, DType::I32);
+        std::copy_n(positions[first].data(), 4, pos.data<int32_t>());
+        std::copy_n(positions[first + 1].data(), 4, pos.data<int32_t>() + 4);
+        const auto device_pos = ctx.upload(pos, false);
+        const auto q = rand_f32({rows, dim}, rng);
+        auto rotated = ctx.upload(q, false);
+        cuda_ops::batched_qk_norm_rope_kv_append_f32(rotated.ptr<float>(), nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, rows, 1, 0, dim, dim, first, 13, 10000.f, 1e-6f, true, ctx.stream(),
+            0, 0, 0, nullptr, DType::F32, {}, false, nullptr, {device_pos.ptr<int32_t>(), 0, 3, 1, 0});
+        std::vector<double> expected(rows * dim);
+        const std::array axis{0, 1, 3, 0};
+        for (int r = 0; r < rows; ++r) for (int i = 0; i < dim / 2; ++i) {
+            const double angle = positions[first + r][axis[i]] / std::pow(10000.0, 2.0 * i / dim);
+            const int re = r * dim + i, im = re + dim / 2;
+            expected[re] = q.data<float>()[re] * std::cos(angle) - q.data<float>()[im] * std::sin(angle);
+            expected[im] = q.data<float>()[re] * std::sin(angle) + q.data<float>()[im] * std::cos(angle);
+        }
+        compare(rotated, expected, "Interleaved M-RoPE image positions vs FP64");
     }
     scratch.reset();
     constexpr int H = 64;

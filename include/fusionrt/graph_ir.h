@@ -95,6 +95,7 @@ struct IRNode {
     bool share_quantized_activation = false;
     bool output_logits = false;
     bool ple_projection = false;
+    int deepstack_index = -1;
     float output_scale = 1.0f;
 
     // Attention and recurrent nodes refer to session state by layer index.

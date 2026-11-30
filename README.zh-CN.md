@@ -39,7 +39,7 @@
 
 - **模型架构**：Dense GQA（Llama 3、Qwen2 / 2.5 / 3、SmolLM2）、Qwen3.5 GatedDeltaNet 混合架构、Gemma 4 E4B（`head_dim` 512/256、共享 KV、PLE 逐层嵌入），以及稀疏 MoE（已在 `Qwen3-30B-A3B` 真实权重上运行 GPU 热专家 + CPU 冷专家分层调度）。
 - **量化格式（21 种 GGUF 格式）**：保留 `Q4_0`、`Q8_0`、`Q2_K`、`Q4_K`、`Q5_K`、`Q6_K`（及 `Q4_1`）调优路径，并通过 `IntegerWeightBasis` / `WeightCodec` 覆盖 `Q3_K`、`IQ2_XXS`、`IQ2_XS`、`IQ2_S`、`IQ3_XXS`、`IQ3_S`、`IQ4_NL`、`IQ4_XS`、`MXFP4`、`TQ1_0`、`TQ2_0`、`Q2_0`、`PQ2_0` 与 `PTQ1_0`（14 个通用 codec 均带合成一致性回归）。支持 `PTQ1_0` / `Q2_K` / `IQ2_S` INT8 MMQ 预填、分块 FWHT 直接写入 D4 MMA 瓦片、CPU MoE 卸载路径的 AVX2 整数基权重跨行复用，以及 `fusionrt_ops` 内的 `sm_120f` 原生 `NVFP4` 转换。
-- **KV 缓存与调度**：按需增长的分页 `F16`、`Q8_0` 与 `K8V4`（`Q8_0` Key / `Q4_0` Value）KV 缓存、按 head 连续排布的压缩 KV 预填流水线、`--slots N` 写时复制前缀复用、有界 GDN 轮次检查点、锁页内存 KV 换出（`--kv-vram-mb`、`--host-kv-mb`）、CUDA Graph 解码捕获，以及由 `inferpeak` 档案驱动的硬件成本模型（`cost_model.h`）。
+- **KV 缓存与调度**：按需增长的分页 `F16`、`Q8_0` 与 `K8V4`（`Q8_0` Key / `Q4_0` Value）KV 缓存、按 head 连续排布的压缩 KV 预填流水线、`--slots N` 写时复制前缀复用、有界 GDN 轮次检查点、闲置槽位的锁页内存 KV 换出（`--kv-vram-mb`、`--host-kv-mb`），活跃请求的 KV 仍须放进显存、CUDA Graph 解码捕获，以及由 `inferpeak` 档案驱动的硬件成本模型（`cost_model.h`）。
 - **投机解码与协议层**：支持提示词前缀查表（`--spec-ngram`）、GGUF 草稿模型（`--draft-model`）以及原生 NextN MTP（`--spec-mtp`，支持 Graph 验证与 `--draft-tokens auto`）。内置本地 HTTP 服务，兼容 `/v1/completions`、OpenAI `/v1/chat/completions` 与 `/v1/responses`、Anthropic `/v1/messages`，支持 Qwen XML/JSON 工具调用语法、前缀命中统计与单根 JSON 文法约束。
 - **多模态输入（CUDA）**：支持通过 `--mmproj` 与 `--image` / base64 输入图像（仅限非交错 8-bit PNG、24/32-bit 未压缩 BMP、PPM、PGM），已在 Gemma 4 E4B（`gemma4v`）真实权重上验证。
 
@@ -48,9 +48,10 @@
 - **新增权重格式**：GGUF 的 `IQ1_S`、`IQ1_M`、`Q8_K`、`F8_E4M3` 和 `NVFP4` 接入共享权重解码。CUDA 使用通用 GEMV/MMQ 执行压缩的 LLM NVFP4 权重。
 - **Hugging Face 权重**：`--model` 可传 Safetensors 单文件、含 `config.json` 和 `tokenizer.json` 的目录，或目录内的 `model.safetensors.index.json`。已支持的模型架构可加载 FP16、BF16、FP8（E4M3/E5M2）和 ModelOpt 或 compressed-tensors 的 NVFP4 权重。附带非平凡缩放系数的 FP8 权重会在加载时展开。
 - **KV 缓存类型**：CUDA 和 Vulkan 的 GQA 除 `f32|f16|q8_0|k8v4` 外，也接受 `--kv-dtype bf16|fp8|k4v4`。`fp8` 使用 E4M3。分块量化类型要求头维能被 32 整除。主机内存换出和前缀槽仍需要 CUDA。
-- **Vulkan 后端**：支持协同矩阵预填、分块 GDN、MoE、视觉编码和投机解码（`--backend vulkan`）。Q8 权重的 INT8 协同矩阵预填要求设备支持有符号 INT8 的 16×16×32 形状，不支持时可走 FP16 或标量路径。
-- **Clover 块扩散**：CUDA `run --block-diffusion` 已实现 `Clover-35B-A3B-Preview` 原生低置信度块扩散解码（`BD-GDN` 预览与非终止块因果重放）。目前仅限 eager CUDA 纯文本命令行使用，尚未接入 `serve`、Vulkan 与 CUDA Graph。
-- **合成覆盖或部分支持**：DeepSeek MLA 吸收式注意力、以及 `Qwen3.5 MoE` / `Gemma 4 MoE` 加载器目前主要为合成测试覆盖；除 Gemma 4 外的其它多模态投影器尚缺真实权重完整验证。暂不支持原生 Qwen-VL 文本 M-RoPE 与 Qwen3-VL DeepStack。
+- **Vulkan 后端**：支持紧凑量化解码、协同矩阵预填、分块 GDN、MoE、视觉编码和投机解码（`--backend vulkan`），并已将 GLSL 兜底解码统一为 `WeightSample` 整数合同。Q8 权重的 INT8 协同矩阵预填要求设备支持有符号 INT8 的 16×16×32 形状，不支持时可走 FP16 或标量路径，大模型吞吐仍低于 CUDA。
+- **Clover 块扩散**：CUDA 支持 `run --block-diffusion` 和 `serve --block-diffusion`。`--graph` 捕获全 GPU 预览，或捕获首个冷专家之前的 GPU 前缀；完成的块仍使用因果重放。块扩散只接收新文本提示，不支持图像、投机解码或 JSON 语法约束。
+- **多模态与 MLA**：CUDA 上的 Qwen3-VL 和 Qwen3.5 可用匹配的视觉投影和交错 M-RoPE，Qwen3-VL 另外使用 DeepStack。DeepSeek MLA 缓存只存一份 latent KV，支持 F32、F16、Q8_0，Q8_0 要求 latent 宽度能被 32 整除。
+- **合成覆盖或部分支持**：DeepSeek MLA 吸收式注意力、以及 `Qwen3.5 MoE` / `Gemma 4 MoE` 加载器目前主要为合成测试覆盖。
 - **已知限制**：仅面向单卡环境，不支持多卡张量或流水线并行。模型加载会检查当前设备的可用显存与预留余量，超出容量时会拒绝加载。`MTP` 验证与 `PTQ1_0` 预填路径目前仍有优化空间。
 
 ## 模块结构
