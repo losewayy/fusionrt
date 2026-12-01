@@ -136,6 +136,9 @@ inline void validate_token_ids(std::span<const int32_t> ids, size_t start, int v
 
 enum class DraftFallback { none, context_limit, kv_capacity };
 
+// Existing small-M quantized decode kernels support up to eight rows.
+inline constexpr int kMaxFusedDecodeRows = 8;
+
 struct GenerationStats {
     int prompt_tokens = 0;
     int generated_tokens = 0;
@@ -162,6 +165,7 @@ struct GenerationStats {
     int diffusion_blocks = 0, diffusion_rounds = 0, diffusion_confident = 0, diffusion_fallbacks = 0;
     int diffusion_replay_rows = 0;
     double diffusion_preview_ms = 0.0, diffusion_sampling_ms = 0.0, diffusion_replay_ms = 0.0;
+    int fused_decode_steps = 0;
 };
 
 struct MoeTraceWork {

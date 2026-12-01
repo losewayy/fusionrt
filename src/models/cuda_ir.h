@@ -182,6 +182,17 @@ struct CudaIRVision {
     int chunk_begin = 0;
 };
 
+struct CudaIRDecodeLayer {
+    const cuda_ops::CudaPagedDecodeRow* rows;
+    int max_splits;
+};
+
+// Independent sequences, never successive positions of a verification/prefill span.
+struct CudaIRDecodeBatch {
+    std::span<const CudaIRDecodeLayer> layers;
+    int max_length;
+};
+
 template<bool Observe = false>
 void execute_ir_graph_cuda(
     const MiniGraph& g, CudaIRWorkspace& ws, CudaContext& ctx,
@@ -195,7 +206,7 @@ void execute_ir_graph_cuda(
     bool use_fused, OpTrace* op_trace = nullptr, CudaOpTimer* timer = nullptr,
     LayerTrace* layer_trace = nullptr, bool compute_logits = true, bool all_logits = false,
     const CudaIRSegment* segment = nullptr, float* nextn_out = nullptr, GdnReplay* replay = nullptr, const int* image_bounds = nullptr,
-    CudaIRVision vision = {});
+    CudaIRVision vision = {}, const CudaIRDecodeBatch* decode_batch = nullptr);
 
 }  // namespace fusionrt
 #endif

@@ -39,6 +39,23 @@ struct GenerationOptions {
     std::function<bool(int prompt_tokens, int cached_tokens)> on_prefill;  // Before output; false cancels.
 };
 
+// Cooperative inference: one prefill chunk or one decode step per call.
+// Waiting means no KV lease has been acquired yet.
+enum class GenerationProgress { more, waiting, done };
+// Opaque, non-owning ticket valid while the corresponding step is suspended.
+struct GenerationBatchItem { virtual ~GenerationBatchItem() = default; };
+
+struct GenerationStep {
+    explicit GenerationStep(std::function<GenerationProgress()> advance,
+                            std::function<GenerationBatchItem*()> ready = {})
+        : advance_(std::move(advance)), ready_(std::move(ready)) {}
+    GenerationProgress operator()() const { return advance_(); }
+    GenerationBatchItem* ready_batch_item() const { return ready_ ? ready_() : nullptr; }
+private:
+    std::function<GenerationProgress()> advance_;
+    std::function<GenerationBatchItem*()> ready_;
+};
+
 class FusionModel {
 public:
     explicit FusionModel(HybridModelConfig cfg);
@@ -76,6 +93,12 @@ public:
                                        int max_new_tokens, bool use_fused = true, bool use_graph = false,
                                        GenerationStats* stats = nullptr, bool keep_state = false, int start_pos = 0,
                                        int32_t stop_eos_id = -1, const GenerationOptions& options = {});
+    // For a single serving worker with exclusive ownership of this model/context.
+    // Prompt, stats and callback/embedding inputs must outlive the returned step.
+    GenerationStep serve_cuda_steps(CudaContext&, const std::vector<int32_t>& prompt, int max_new_tokens,
+                                    bool graph, GenerationStats& stats, GenerationOptions options);
+    bool can_serve_cuda_decode_batch() const;
+    void serve_cuda_decode_batch(CudaContext&, std::span<GenerationBatchItem* const>);
     std::vector<GenerationStats> bench_model_cuda(CudaContext& ctx, int pp, int tg, int reps, bool use_graph,
                                                   OpTrace* trace = nullptr, int decode_prefix = 0);
     void set_device_profile(CudaContext& ctx, const DeviceProfile& profile);

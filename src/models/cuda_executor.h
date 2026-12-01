@@ -47,7 +47,8 @@ public:
     size_t inspect_scratch(CudaContext&);
     int32_t download_argmax(CudaContext&);
     int32_t sample_gpu(CudaContext&);
-    int32_t sample_topk_gpu(CudaContext&, const SamplingParams&, std::mt19937_64&);
+    int32_t sample_topk_gpu(CudaContext&, const SamplingParams&, std::mt19937_64&, const Tensor* row = nullptr);
+    void enqueue_argmax(CudaContext&, const Tensor& row, Tensor& id);
     void set_token(CudaContext&, const int32_t*);
     int64_t token_history_capacity() const { return work_.token_ids.shape[0]; }
     void clear_invalid_token(CudaContext&);
@@ -63,6 +64,13 @@ public:
     Request<Decode> begin_decode(bool fused, OpTrace* trace = nullptr, bool allocate_timer = false, int rope_offset = 0);
     bool decode(CudaContext&, Decode&, int pos, bool graph, bool argmax, bool first_step = true,
                 const int32_t* token = nullptr, bool ensure = true);
+
+    struct DecodeBatchRow { size_t slot; int position; int32_t token; };
+    bool can_decode_batch() const;
+    // Returns rows of logits in caller-owned scratch. Synchronize the stream
+    // before invoking again or destroying the executor's host staging buffers.
+    Tensor decode_batch(CudaContext&, std::span<const DecodeBatchRow>);
+    void reset_decode_batch_workspace() { decode_batch_.reset(); }
 
     Request<Verify> begin_verify(CudaContext&, bool native_mtp, bool graph, int batch_limit);
     bool verify_cuda(CudaContext&, const std::vector<int32_t>&, int pos, bool fused,
@@ -103,6 +111,8 @@ private:
         int graph_rope_offset = 0;
     } work_;
     Tensor mtp_seed_;
+    struct DecodeBatchWorkspace;
+    std::shared_ptr<DecodeBatchWorkspace> decode_batch_;
     bool capture_mtp_hidden_ = false;
 };
 

@@ -1,11 +1,12 @@
 #include "http_transport.h"
-#include "fusionrt/server.h"
-#include "fusionrt/vision.h"
+#include "http_server.h"
+#include "inference_queue.h"
 #include "agent.h"
 #include "http_request.h"
 
 #include <algorithm>
 #include <csignal>
+#include <cstdlib>
 #include <ctime>
 #include <future>
 #include <iostream>
@@ -153,26 +154,6 @@ struct StopBuffer {
     }
 };
 
-struct ServePrompt {
-    std::vector<int32_t> tokens;
-    std::vector<InputEmbedding> inputs_embeds;
-#ifdef FUSIONRT_ENABLE_CUDA
-    std::vector<VisionEmbedding> cuda_images;
-#endif
-};
-
-struct ServeBackend {
-    const char* backend_name;
-    std::string device_name;
-    int max_context;
-    int diffusion_block = 0;
-    std::function<void(const std::vector<int32_t>&, int, GenerationStats&, const GenerationOptions&)> generate;
-    std::function<ServePrompt(std::string_view, std::span<const Image* const>, std::span<const size_t>, int)> encode_vision;
-    std::function<void(int)> validate_capacity;
-    std::function<void()> reset_state;
-    std::function<JsonObject()> health;
-};
-
 struct Completion {
     GenerationStats stats;
     int cached_tokens = 0;
@@ -231,15 +212,13 @@ JsonObject diagnostics(const Completion& result, const ServeSpeculation& specula
 }
 
 template<class Emit>
-Completion generate(const ServeBackend& backend, const BpeTokenizer& tokenizer,
-                    const std::vector<int32_t>& prompt, const agent::GenerationParams& params,
-                    int limit, Emit emit,
-                    const JsonConstraint* constraint, std::span<const InputEmbedding> embeds,
-                    const ServeSpeculation& speculation, const std::atomic_bool& cancelled,
-                    const std::function<bool(int, int)>& on_prefill = {}) {
+InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenizer,
+                       const std::vector<int32_t>& prompt, const agent::GenerationParams& params,
+                       int limit, Emit emit, const JsonConstraint* constraint, std::span<const InputEmbedding> embeds,
+                       const ServeSpeculation& speculation, const std::atomic_bool& cancelled, Completion& completion,
+                       std::function<bool(int, int)> on_prefill = {}) {
     StopBuffer stop{params.stops, {}, nullptr};
     Utf8StreamDecoder utf8;
-    Completion completion;
     bool connected = true;
     auto opts = speculation.for_inputs(embeds);
     opts.sampling = params.sampling;
@@ -259,13 +238,18 @@ Completion generate(const ServeBackend& backend, const BpeTokenizer& tokenizer,
         connected = emit(stop.push(utf8.push(tokenizer.decode_token(id))));
         return connected && !stop.matched && !cancelled.load(std::memory_order_relaxed);
     };
-    backend.generate(prompt, limit, completion.stats, opts);
+    if (backend.begin) {
+        auto step = backend.begin(prompt, limit, completion.stats, std::move(opts));
+        for (auto progress = step(); progress != GenerationProgress::done; progress = step())
+            co_yield InferenceYield{progress, backend.decode_round ? step.ready_batch_item() : nullptr};
+    } else backend.generate(prompt, limit, completion.stats, opts);
     const auto& stats = completion.stats;
     std::clog << "prompt_tokens=" << stats.prompt_tokens << " prefilled_tokens=" << stats.prefilled_tokens
               << " cached_tokens=" << completion.cached_tokens
               << " prefill_ms=" << stats.prefill_ms << " decode_ms=" << stats.decode_ms
               << " decode_tok/s=" << stats.decode_tok_per_s << " spec_proposed=" << stats.spec_proposed
               << " spec_accepted=" << stats.spec_accepted << " generated_tokens=" << stats.generated_tokens;
+    if (backend.slots > 1) std::clog << " fused_decode_steps=" << stats.fused_decode_steps;
     if (speculation.mtp && embeds.empty()) std::clog << " mtp_prefill_kv_rows=" << stats.mtp_prefill_kv_rows;
     if (speculation.draft && embeds.empty()) {
         std::clog << " draft_cached_tokens=" << stats.draft_cached_tokens
@@ -277,7 +261,7 @@ Completion generate(const ServeBackend& backend, const BpeTokenizer& tokenizer,
     std::clog << " cancelled=" << (stats.cancelled ? "true" : "false") << std::endl;
     if (!connected || stats.cancelled || cancelled.load(std::memory_order_relaxed)) {
         completion.finish = agent::Finish::cancelled;
-        return completion;
+        co_return;
     }
     if (!stop.matched && emit(stop.push(utf8.finish())) && !stop.matched) emit(stop.pending);
     if (stop.matched) {
@@ -285,10 +269,9 @@ Completion generate(const ServeBackend& backend, const BpeTokenizer& tokenizer,
         completion.stop_sequence = *stop.matched;
     }
     if (constraint) completion.finish = stats.json_complete ? agent::Finish::stop : agent::Finish::length;
-    return completion;
 }
 
-void complete(const Write& write, const ServeBackend& backend, const BpeTokenizer& tokenizer,
+InferenceTask complete(const Write& write, const ServeBackend& backend, const BpeTokenizer& tokenizer,
               const std::string& name, const std::vector<int32_t>& prompt, const agent::GenerationParams& params,
               int context, uint64_t request_id, std::span<const InputEmbedding> embeds,
               const ServeSpeculation& speculation, const std::atomic_bool& cancelled) {
@@ -301,7 +284,7 @@ void complete(const Write& write, const ServeBackend& backend, const BpeTokenize
     };
     auto event = [&](const JsonValue& v) { return send_event(write, "", v.dump(0)); };
     const int limit = validate_output_budget(backend, params, context, prompt.size());
-    if (params.stream && !start_stream(write)) return;
+    if (params.stream && !start_stream(write)) co_return;
     std::string result;
     bool connected = true;
     auto emit = [&](const std::string& text) {
@@ -312,15 +295,16 @@ void complete(const Write& write, const ServeBackend& backend, const BpeTokenize
     };
     Completion completion;
     try {
-        completion = generate(backend, tokenizer, prompt, params, limit, emit, nullptr, embeds, speculation, cancelled);
+        auto task = generate(backend, tokenizer, prompt, params, limit, emit, nullptr, embeds, speculation, cancelled, completion);
+        for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
     } catch (const std::exception& e) {
         if (!params.stream) throw;
         if (connected && event(JsonObject{{"error", JsonObject{{"message", e.what()}, {"type", "server_error"}}}})) {
             send_event(write, "", "[DONE]");
         }
-        return;
+        co_return;
     }
-    if (!connected || completion.finish == agent::Finish::cancelled) return;
+    if (!connected || completion.finish == agent::Finish::cancelled) co_return;
     const bool stopped = completion.finish == agent::Finish::stop || completion.finish == agent::Finish::stop_sequence;
     auto payload = response({{"finish_reason", stopped ? "stop" : "length"},
                              {"text", std::move(result)}});
@@ -335,7 +319,7 @@ void complete(const Write& write, const ServeBackend& backend, const BpeTokenize
     }
 }
 
-void complete_agent(const Write& write, const ServeBackend& backend, const BpeTokenizer& tokenizer,
+InferenceTask complete_agent(const Write& write, const ServeBackend& backend, const BpeTokenizer& tokenizer,
                     const std::string& name, agent::Protocol protocol, const agent::AgentRequest& request,
                     const agent::AgentPrompt& rendered, const std::vector<int32_t>& prompt,
                     int context, uint64_t request_id, const JsonConstraint* constraint,
@@ -347,27 +331,29 @@ void complete_agent(const Write& write, const ServeBackend& backend, const BpeTo
     const int limit = validate_output_budget(backend, request.generation, context, prompt.size());
     agent::EventSink event;
     if (request.generation.stream) {
-        if (!start_stream(write)) return;
+        if (!start_stream(write)) co_return;
         event = [&write](std::string_view type, std::string_view data) { return send_event(write, type, data); };
     }
     agent::AgentResponse response(protocol, id, name, created, request.stream_usage, std::move(event));
     if (protocol != agent::Protocol::messages) response.start(static_cast<int>(prompt.size()));
-    if (!response.connected()) return;
+    if (!response.connected()) co_return;
     agent::ToolParser parser(request, rendered, [&](std::string_view text) { response.text(text); },
                              [&](agent::ToolCall call) { response.call(std::move(call)); },
                              [&](std::string_view thought) { response.thought(thought); });
     try {
-        const auto completion = generate(backend, tokenizer, prompt, request.generation, limit,
+        Completion completion;
+        auto task = generate(backend, tokenizer, prompt, request.generation, limit,
             [&](const std::string& text) {
                 if (constraint) response.text(text);
                 else parser.push(text);
                 return response.connected();
-            }, constraint, embeds, speculation, cancelled, [&](int input_tokens, int cached_tokens) {
+            }, constraint, embeds, speculation, cancelled, completion, [&](int input_tokens, int cached_tokens) {
                 if (protocol == agent::Protocol::messages) response.start(input_tokens, cached_tokens);
                 else response.set_input_usage(input_tokens, cached_tokens);
                 return response.connected();
             });
-        if (!response.connected() || completion.finish == agent::Finish::cancelled) return;
+        for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
+        if (!response.connected() || completion.finish == agent::Finish::cancelled) co_return;
         parser.finish();
         if ((request.choice == agent::Choice::required || request.choice == agent::Choice::named) &&
             !response.result().has_calls() && completion.finish == agent::Finish::stop) {
@@ -409,13 +395,26 @@ SocketHandle listen_on(const std::string& host, int port) {
     throw std::runtime_error("Cannot listen on " + host + ":" + std::to_string(port));
 }
 
-void serve(const ServeBackend& backend, const HybridModelConfig& cfg, const BpeTokenizer& tokenizer,
-           const std::string& model_name, const std::string& host, int port,
-           std::span<const Image> preset_images, const ServeSpeculation& speculation, std::stop_token shutdown) {
+}  // namespace
+
+void http::serve_backend_http(const ServeBackend& backend, const HybridModelConfig& cfg, const BpeTokenizer& tokenizer,
+                              const std::string& model_name, const std::string& host, int port,
+                              std::span<const Image> preset_images, const ServeSpeculation& speculation,
+                              std::stop_token shutdown, const std::function<void(int)>& on_listen) {
     const bool vision = static_cast<bool>(backend.encode_vision);
+    if (backend.slots < 1 || (backend.slots > 1 && !backend.begin))
+        throw std::invalid_argument("Multiple inference slots require a resumable backend");
     if (!vision && !preset_images.empty()) throw std::invalid_argument("Preset images require --mmproj");
     [[maybe_unused]] SocketRuntime sockets;
     Socket listener(listen_on(host, port));
+    if (port == 0) {
+        sockaddr_storage addr{};
+        SocketLength len = sizeof(addr);
+        if (getsockname(listener.get(), reinterpret_cast<sockaddr*>(&addr), &len) != 0)
+            throw std::runtime_error("Cannot get the HTTP listener port");
+        port = ntohs(addr.ss_family == AF_INET6 ? reinterpret_cast<sockaddr_in6*>(&addr)->sin6_port
+                                               : reinterpret_cast<sockaddr_in*>(&addr)->sin_port);
+    }
     StopHandler stop_handler;
     uint64_t request_id = 0;
     std::map<JsonRoot, JsonConstraint> json_constraints;
@@ -429,13 +428,16 @@ void serve(const ServeBackend& backend, const HybridModelConfig& cfg, const BpeT
         health["block_diffusion"] = backend.diffusion_block != 0;
         health["speculative"] = speculation.enabled();
         health["speculative_mode"] = speculation.mode();
+        health["continuous_batching"] = backend.slots > 1;
+        health["scheduler_slots"] = backend.slots;
+        health["fused_decode_enabled"] = static_cast<bool>(backend.decode_round);
         std::lock_guard lock(health_mutex);
         snapshot = std::move(health);
     };
     refresh_health();
 
     auto post = [&](const Write& write, const Request& req, std::optional<agent::Protocol> protocol,
-                    const std::atomic_bool& cancelled) {
+                    const std::atomic_bool& cancelled) -> InferenceTask {
         const JsonValue parsed = [&] {
             try {
                 return JsonValue::parse(req.body);
@@ -459,8 +461,9 @@ void serve(const ServeBackend& backend, const HybridModelConfig& cfg, const BpeT
                 const auto root = *input.generation.json;
                 constraint = &json_constraints.try_emplace(root, tokenizer, cfg.vocab_size, root).first->second;
             }
-            complete_agent(write, backend, tokenizer, model_name, *protocol, input, rendered, prompt.tokens,
-                           context, id, constraint, prompt.inputs_embeds, speculation, cancelled);
+            auto task = complete_agent(write, backend, tokenizer, model_name, *protocol, input, rendered, prompt.tokens,
+                                       context, id, constraint, prompt.inputs_embeds, speculation, cancelled);
+            for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
         } else {
             const auto& text = agent::field(obj, "prompt");
             if (!text.is_string()) throw std::invalid_argument("prompt must be a string");
@@ -478,8 +481,22 @@ void serve(const ServeBackend& backend, const HybridModelConfig& cfg, const BpeT
                 }
                 prompt = backend.encode_vision(marked + text.as_string(), images, offsets, context);
             }
-            complete(write, backend, tokenizer, model_name, prompt.tokens, params, context,
-                     id, prompt.inputs_embeds, speculation, cancelled);
+            auto task = complete(write, backend, tokenizer, model_name, prompt.tokens, params, context,
+                                 id, prompt.inputs_embeds, speculation, cancelled);
+            for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
+        }
+    };
+    auto execute = [&](std::shared_ptr<ResponsePipe> pipe, Request req, std::optional<agent::Protocol> protocol) -> InferenceTask {
+        const Write enqueue = [&](std::string_view bytes) { return pipe->write(bytes); };
+        try {
+            auto task = post(enqueue, req, protocol, pipe->cancelled);
+            for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
+        } catch (const PromptContextError& e) {
+            error(enqueue, "400 Bad Request", e.what(), protocol, "context_length_exceeded");
+        } catch (const std::invalid_argument& e) {
+            error(enqueue, "400 Bad Request", e.what(), protocol);
+        } catch (const std::exception& e) {
+            error(enqueue, "500 Internal Server Error", e.what(), protocol);
         }
     };
     InferenceQueue queue;
@@ -493,7 +510,10 @@ void serve(const ServeBackend& backend, const HybridModelConfig& cfg, const BpeT
             ready.set_exception(std::current_exception());
             return;
         }
-        while (auto job = queue.take(stop)) job();
+        queue.run(stop, static_cast<size_t>(backend.slots), [&] {
+            try { refresh_health(); }
+            catch (const std::exception& e) { std::clog << "HTTP health refresh: " << e.what() << '\n'; }
+        }, backend.decode_round);
     });
     startup.get();
 
@@ -519,22 +539,7 @@ void serve(const ServeBackend& backend, const HybridModelConfig& cfg, const BpeT
                       {"id", model_name}, {"object", "model"}, {"created", int64_t{0}}, {"owned_by", "fusionrt"}}}}});
             } else if (req->method == "POST" && (protocol || req->path == "/v1/completions")) {
                 auto pipe = std::make_shared<ResponsePipe>();
-                const bool queued = queue.try_push([&, pipe, request = std::move(*req), protocol] {
-                    if (!pipe->cancelled.load(std::memory_order_relaxed)) {
-                        const Write enqueue = [&](std::string_view bytes) { return pipe->write(bytes); };
-                        try {
-                            post(enqueue, request, protocol, pipe->cancelled);
-                        } catch (const PromptContextError& e) {
-                            error(enqueue, "400 Bad Request", e.what(), protocol, "context_length_exceeded");
-                        } catch (const std::invalid_argument& e) {
-                            error(enqueue, "400 Bad Request", e.what(), protocol);
-                        } catch (const std::exception& e) {
-                            error(enqueue, "500 Internal Server Error", e.what(), protocol);
-                        }
-                        refresh_health();
-                    }
-                    pipe->finish();
-                });
+                const bool queued = queue.try_push({pipe, execute(pipe, std::move(*req), protocol)});
                 if (queued) pipe->flush(fd, stop);
                 else error(write, "503 Service Unavailable", "Inference queue is full", protocol);
             } else error(write, "404 Not Found", "Unknown route", protocol);
@@ -554,6 +559,7 @@ void serve(const ServeBackend& backend, const HybridModelConfig& cfg, const BpeT
     std::vector<Connection> connections;
     std::cout << "fusionrt listening on " << host << ':' << port << " max_seq=" << cfg.dense.max_seq_len
               << " backend=" << backend.backend_name << " kv_type=" << snapshot.at("kv_dtype").as_string() << '\n' << std::flush;
+    if (on_listen) on_listen(port);
     while (!StopHandler::stopping.load(std::memory_order_relaxed) && !shutdown.stop_requested()) {
         std::erase_if(connections, [](const auto& connection) { return connection.done->load(std::memory_order_acquire); });
         const int incoming = socket_ready(listener.get(), false, 100);
@@ -578,11 +584,9 @@ void serve(const ServeBackend& backend, const HybridModelConfig& cfg, const BpeT
         })});
     }
     for (auto& connection : connections) connection.io.request_stop();
-    connections.clear();
     worker.request_stop();
+    connections.clear();
 }
-
-}  // namespace
 
 #ifdef FUSIONRT_ENABLE_CUDA
 void serve_http(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tokenizer,
@@ -604,6 +608,19 @@ void serve_http(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tokeni
         model.generate_cuda(ctx, prompt, limit, true, graph.value_or(model.recommended_cuda_graph()),
                             &stats, false, 0, -1, options);
     };
+    // These paths currently own turn-wide scratch/trace state. Keep them on the existing exclusive path.
+    if (model.num_slots() > 1 && !block_diffusion && !speculation.enabled() && !ctx.moe_route_trace) {
+        backend.slots = model.num_slots();
+        backend.begin = [&](const auto& prompt, int limit, auto& stats, GenerationOptions options) {
+            options.warn_on_graph_fallback = graph.value_or(false);
+            return model.serve_cuda_steps(ctx, prompt, limit, graph.value_or(model.recommended_cuda_graph()),
+                                          stats, std::move(options));
+        };
+        const char* disable_fusion = std::getenv("FUSIONRT_DISABLE_FUSED_CB");
+        if ((!disable_fusion || std::string_view(disable_fusion) != "1") && model.can_serve_cuda_decode_batch()) {
+            backend.decode_round = [&](auto items) { model.serve_cuda_decode_batch(ctx, items); };
+        }
+    }
     if (vision) backend.encode_vision = [&](auto text, auto images, auto offsets, int context) {
         auto prompt = encode_vision_prompt(ctx, *vision, tokenizer, text, images, offsets, context);
         return ServePrompt{std::move(prompt.tokens), std::move(prompt.inputs_embeds), std::move(prompt.images)};
@@ -627,7 +644,7 @@ void serve_http(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tokeni
         health["borrowed_expert_slabs"] = slabs;
         return health;
     };
-    serve(backend, cfg, tokenizer, model_name, host, port, preset_images, speculation, shutdown);
+    http::serve_backend_http(backend, cfg, tokenizer, model_name, host, port, preset_images, speculation, shutdown);
 }
 #endif
 
@@ -658,7 +675,7 @@ void serve_http(VkContext& ctx, FusionModel& model, const BpeTokenizer& tokenize
         health["kv_dtype"] = health["kv_dtype_requested"] = ctx.kv_dtype() ? dtype_name(*ctx.kv_dtype()) : "auto";
         return health;
     };
-    serve(backend, cfg, tokenizer, model_name, host, port, preset_images, speculation, shutdown);
+    http::serve_backend_http(backend, cfg, tokenizer, model_name, host, port, preset_images, speculation, shutdown);
 }
 #endif
 

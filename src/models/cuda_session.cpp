@@ -56,6 +56,7 @@ void CudaSessionManager::set_kv_commitment_tokens(int tokens) {
 }
 
 void CudaSessionManager::set_num_slots(int n) {
+    if (num_leases_) throw std::logic_error("Cannot resize slots while serving requests");
     if (n < 1) throw std::invalid_argument("Expected --slots >= 1");
     const auto count = static_cast<size_t>(n);
     if (active_slot_ >= count) {
@@ -115,6 +116,7 @@ void CudaSessionManager::release_cuda_sessions() {
     expert_slab_bytes_ = 0;
     active_slot_ = 0;
     slot_clock_ = 0;
+    num_leases_ = leased_pages_ = 0;
     prefix_prefill_ms_per_token_ = 0;
 }
 
@@ -130,6 +132,61 @@ void CudaSessionManager::truncate(int tokens) {
     cuda_kv_pool_.truncate(slot.pages, tokens);
     slot.mtp_kv_valid_len = std::min(slot.mtp_kv_valid_len, tokens);
     std::erase_if(slot.checkpoints, [=](const auto& entry) { return entry.tokens > tokens; });
+}
+
+void CudaSessionManager::select_slot(size_t index) {
+    if (!cuda_slots_[index]) cuda_slots_[index] = make_cuda_session();
+    if (active_slot_ != index) {
+        invalidate_graph_();
+        active_slot_ = index;
+    }
+}
+
+std::optional<size_t> CudaSessionManager::try_lease(int tokens, std::span<const int32_t> reusable_prompt) {
+    const size_t pages = 1 + (tokens - 1) / kKvPageTokens;
+    const auto budget = cuda_kv_pool_.vram_budget_bytes();
+    const auto bytes = cuda_kv_page_bytes();
+    // Charge whole independent sequences, even if prefix pages happen to be shared.
+    // Host spill can store idle prefixes; an active attention page table needs device pages.
+    if (budget && bytes && pages + leased_pages_ > budget / bytes) return std::nullopt;
+    const auto end = cuda_slots_.size();
+    size_t target = end, append = end;
+    for (size_t i = 0; i < end; ++i) {
+        const auto& slot = cuda_slots_[i];
+        if (slot && slot->leased_pages) continue;
+        if (target == end || (cuda_slots_[target] && (!slot || slot->last_used < cuda_slots_[target]->last_used)))
+            target = i;
+        // Prefer in-place continuation on an idle slot; otherwise prepare_prefix
+        // can still fork the best partial prefix (including from a leased slot).
+        if (slot && slot->cached_fused && !slot->cached_tokens.empty() &&
+            slot->cached_tokens.size() <= reusable_prompt.size() &&
+            std::equal(slot->cached_tokens.begin(), slot->cached_tokens.end(), reusable_prompt.begin()) &&
+            (append == end || std::pair(slot->cached_tokens.size(), slot->last_used) >
+                              std::pair(cuda_slots_[append]->cached_tokens.size(), cuda_slots_[append]->last_used)))
+            append = i;
+    }
+    if (append != end) target = append;
+    if (target == end) return std::nullopt;
+    select_slot(target);
+    auto& slot = active();
+    slot.leased_pages = pages;
+    slot.last_used = ++slot_clock_;
+    leased_pages_ += pages;
+    ++num_leases_;
+    return target;
+}
+
+void CudaSessionManager::release_lease(size_t index, bool keep_prefix) {
+    auto& slot = *cuda_slots_[index];
+    leased_pages_ -= std::exchange(slot.leased_pages, 0);
+    --num_leases_;
+    slot.last_used = ++slot_clock_;
+    if (!keep_prefix) {
+        cuda_kv_pool_.truncate(slot.pages, 0);
+        slot.cached_tokens.clear();
+        slot.checkpoints.clear();
+        slot.mtp_kv_valid_len = 0;
+    }
 }
 
 void CudaSessionManager::zero_cuda_gdn(CudaContext& ctx) {
@@ -197,7 +254,7 @@ void CudaSessionManager::promote_cuda_expert_slabs(CudaContext& ctx, int budgete
         cuda_kv_pool_.release_unused_tail();
     }
     const auto per_page = cuda_kv_page_bytes();
-    const auto pages = 1 + (budgeted_tokens - 1) / kKvPageTokens;
+    const auto pages = std::max(leased_pages_, static_cast<size_t>(1 + (budgeted_tokens - 1) / kKvPageTokens));
     const auto required = std::max(cuda_kv_pool_.reserved_bytes(), per_page * pages);
     const auto commitment = cuda_kv_pool_.vram_budget_bytes();
     if (required >= commitment || expert_slab_bytes_ >= commitment - required) return;
@@ -293,7 +350,8 @@ void CudaSessionManager::ensure_cuda_kv(CudaContext& ctx, int first_write, int t
     auto& slot = active();
     std::function<void(size_t, bool)> reclaim;
     if (expert_slab_bytes_) reclaim = [&](size_t target, bool failed) { reclaim_cuda_expert_slabs(ctx, target, failed, moe_layers); };
-    if (cuda_slots_.size() == 1 || (!may_evict_paused_cuda_slots_ && cuda_kv_pool_.host_budget_bytes() == 0)) {
+    const bool evict_idle = may_evict_paused_cuda_slots_ || num_leases_ != 0;
+    if (cuda_slots_.size() == 1 || (!evict_idle && cuda_kv_pool_.host_budget_bytes() == 0)) {
         cuda_kv_pool_.ensure(ctx, slot.kv, slot.pages, first_write, tokens, {}, reclaim);
         return;
     }
@@ -307,7 +365,7 @@ void CudaSessionManager::ensure_cuda_kv(CudaContext& ctx, int first_write, int t
     }
     std::vector<CudaSession*> paused;
     for (const auto& candidate : cuda_slots_) {
-        if (candidate && candidate.get() != &slot) paused.push_back(candidate.get());
+        if (candidate && candidate.get() != &slot && !candidate->leased_pages) paused.push_back(candidate.get());
     }
     std::sort(paused.begin(), paused.end(), [](const CudaSession* a, const CudaSession* b) {
         return a->last_used < b->last_used;
@@ -322,7 +380,7 @@ void CudaSessionManager::ensure_cuda_kv(CudaContext& ctx, int first_write, int t
                                                   std::span<CudaKvPool::Table*>{}, reclaim);
             break;
         } catch (const KvVramExhausted&) {
-            if (!may_evict_paused_cuda_slots_ || evicted >= paused.size()) throw;
+            if (!evict_idle || evicted >= paused.size()) throw;
             auto& victim = *paused[evicted];
             cuda_kv_pool_.truncate(victim.pages, 0);
             victim.cached_tokens.clear();
@@ -408,7 +466,7 @@ void CudaSessionManager::observe_prefix_prefill(int tokens, double ms) {
 
 CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     const std::vector<int32_t>& prompt, bool use_fused, PrefixOutput output, const Tensor& logits,
-    const Tensor* mtp_hidden) {
+    const Tensor* mtp_hidden, bool fixed_destination) {
     const bool state_only = output == PrefixOutput::state_only;
     const bool allow_cached_logits = output == PrefixOutput::cached_logits;
     const int length = static_cast<int>(prompt.size());
@@ -427,7 +485,9 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
         if (!slot || slot->cached_fused != use_fused || slot->cached_tokens.empty()) continue;
         const int common = static_cast<int>(std::mismatch(prompt.begin(), prompt.end(), slot->cached_tokens.begin(),
                                                           slot->cached_tokens.end()).first - prompt.begin());
-        const bool append = common == static_cast<int>(slot->cached_tokens.size());
+        // Live recurrent state is only usable when staying on the same slot.
+        const bool append = common == static_cast<int>(slot->cached_tokens.size()) &&
+                            (!fixed_destination || i == active_slot_);
         Match candidate{i, common, 0, append, slot->last_used, {}};
         if (mtp_hidden) {
             const int valid = std::min(common, slot->mtp_kv_valid_len);
@@ -479,8 +539,8 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
         }
     }
 
-    size_t target = best.index;
-    if (!best.append && cuda_slots_.size() > 1) {
+    size_t target = fixed_destination ? active_slot_ : best.index;
+    if (!fixed_destination && !best.append && cuda_slots_.size() > 1) {
         size_t oldest = cuda_slots_.size();
         for (size_t i = 0; i < cuda_slots_.size(); ++i) {
             if (best.prefix > 0 && i == best.index) continue;
@@ -493,11 +553,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
         }
         target = oldest;
     }
-    if (!cuda_slots_[target]) cuda_slots_[target] = make_cuda_session();
-    if (active_slot_ != target) {
-        invalidate_graph_();
-        active_slot_ = target;
-    }
+    select_slot(target);
     auto& slot = active();
     slot.cached_tokens.clear();
     slot.last_used = ++slot_clock_;

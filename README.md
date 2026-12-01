@@ -111,6 +111,8 @@ cmake --build build -j
 ./build/fusionrt run --model /path/to/clover.gguf --block-diffusion --chatml --prompt "What is photosynthesis?" --steps 64
 ```
 
+CUDA `serve --slots N` (`N > 1`) interleaves prefill chunks and autoregressive decode steps across live requests. When 2–8 compatible text sequences are ready, dense or MoE GQA models fuse their decode forward while keeping independent KV pages, positions and sampling/stop state. Other rows (including image turns, GDN and MLA) keep the scalar interleaved path. `--slots 1`, speculation, block diffusion and MoE route tracing retain the existing exclusive path. Use explicit `max_tokens` / `max_completion_tokens` to leave KV budget for other requests. `/health` reports `continuous_batching`, `scheduler_slots` and `fused_decode_enabled`; completed requests log `fused_decode_steps`. Set `FUSIONRT_DISABLE_FUSED_CB=1` to keep interleaved scheduling but disable fused decode.
+
 For stripped Clover GGUFs without embedded preview weights, keep `bd_gdn_conv_right_weight.safetensors` and `bd_gdn_softmax_scalars.safetensors` alongside the model file.
 
 ## License

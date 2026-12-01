@@ -196,32 +196,4 @@ private:
     bool done_ = false;
 };
 
-class InferenceQueue {
-public:
-    using Job = std::function<void()>;
-
-    bool try_push(Job job) {
-        std::lock_guard lock(mutex_);
-        constexpr size_t max_pending = 8;
-        if (jobs_.size() >= max_pending) return false;
-        jobs_.push_back(std::move(job));
-        ready_.notify_one();
-        return true;
-    }
-
-    Job take(std::stop_token stop) {
-        std::unique_lock lock(mutex_);
-        ready_.wait(lock, stop, [&] { return !jobs_.empty(); });
-        if (stop.stop_requested()) return {};
-        auto job = std::move(jobs_.front());
-        jobs_.pop_front();
-        return job;
-    }
-
-private:
-    std::mutex mutex_;
-    std::condition_variable_any ready_;
-    std::deque<Job> jobs_;
-};
-
 }  // namespace fusionrt::http

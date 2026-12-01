@@ -30,11 +30,11 @@ __device__ __forceinline__ void stage_decode_f16(half2* keys, half2* values, Cud
     attention_commit();
 }
 
-template <int HD, int Warps, int Tile = (HD == 512 ? 8 : 16)>
+template <int HD, int Warps, bool Batched, int Tile = (HD == 512 ? 8 : 16)>
 __global__ __launch_bounds__(Warps * 32)
 void k_gqa_decode_paged_f16(const float* q, float* partial_out, float* partial_ml,
                             int nq, int nkv, const int* kv_len_dev, int kv_len_host, float scale,
-                            int splits, CudaKvView cache, int sliding_window) {
+                            int splits, CudaKvView cache, int sliding_window, CudaPagedDecodeBatch batch) {
     constexpr unsigned mask = 0xffffffffu;
     constexpr int VStride = HD / 2;
     constexpr bool PackedKeys = HD >= 256 || Tile == 32;
@@ -44,10 +44,19 @@ void k_gqa_decode_paged_f16(const float* q, float* partial_out, float* partial_m
     alignas(16) __shared__ half2 smem[2][KeyElements + Tile * VStride];
     const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
     const int head = blockIdx.x, split = blockIdx.y, group = nq / nkv;
-    const int kv_len = kv_len_dev ? *kv_len_dev : kv_len_host;
+    int split_count = splits;
+    int kv_len;
+    if constexpr (Batched) {
+        const auto row = batch.rows[blockIdx.z];
+        if (split >= row.splits) return;
+        split_count = row.splits;
+        kv_len = row.length;
+        cache.pages = row.pages;
+        q += static_cast<int64_t>(blockIdx.z) * batch.q_stride;
+    } else kv_len = kv_len_dev ? *kv_len_dev : kv_len_host;
     const int first = sliding_window > 0 ? max(0, kv_len - sliding_window) : 0;
-    const int begin = attention_split_tile<Tile>(first, kv_len, split, splits);
-    const int end = attention_split_tile<Tile>(first, kv_len, split + 1, splits);
+    const int begin = attention_split_tile<Tile>(first, kv_len, split, split_count);
+    const int end = attention_split_tile<Tile>(first, kv_len, split + 1, split_count);
     const bool active = warp < group;
     const int qh = head * group + warp;
     float2 query[HD / 16];
@@ -126,7 +135,7 @@ void k_gqa_decode_paged_f16(const float* q, float* partial_out, float* partial_m
         }
     }
     if (active) {
-        const int64_t row = static_cast<int64_t>(qh) * splits + split;
+        const int64_t row = (static_cast<int64_t>(Batched ? blockIdx.z : 0) * nq + qh) * splits + split;
         if (lane == 0) {
             partial_ml[2 * row] = peak;
             partial_ml[2 * row + 1] = mass;

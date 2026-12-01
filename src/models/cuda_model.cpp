@@ -152,6 +152,7 @@ const MiniGraph& FusionModel::raw_ir_graph() const { return weights_->raw_ir(); 
 const MiniGraph& FusionModel::fused_ir_graph() const { return weights_->fused_ir(); }
 void FusionModel::rebuild_cuda_ir() {
     const std::lock_guard lock(cuda_mutex_);
+    executor_->reset_decode_batch_workspace();
     weights_->rebuild_ir();
 }
 int FusionModel::prefill_batch_limit(CudaContext& ctx, bool verify) const {

@@ -747,6 +747,7 @@ void CudaExecutor::ensure_kv(CudaContext& ctx, int first_write, int tokens) {
 }
 
 void CudaExecutor::allocate_workspace(CudaArena& arena, int H, int vocab, int context) {
+    reset_decode_batch_workspace();
     work_.hidden = arena.alloc_tensor({H}, DType::F32, "hidden_buf");
     work_.logits = arena.alloc_tensor({vocab}, DType::F32, "logits_buf");
     work_.token_ids = arena.alloc_tensor({1 + static_cast<int64_t>(context)}, DType::I32, "tok_id_dev");
@@ -791,6 +792,85 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
         r.trace, r.timer.get(), r.rope_offset);
 }
 
+struct CudaExecutor::DecodeBatchWorkspace {
+    explicit DecodeBatchWorkspace(const MiniGraph& graph) : ir(graph) {}
+    CudaIRWorkspace ir;
+    std::array<int32_t, kMaxFusedDecodeRows> tokens;
+    std::vector<cuda_ops::CudaPagedDecodeRow> bindings;
+    std::vector<CudaIRDecodeLayer> layers;
+};
+
+bool CudaExecutor::can_decode_batch() const {
+    const auto& dense = weights_.dense_layers();
+    return !dense.empty() && weights_.gdn_layers().empty() && !capture_mtp_hidden_ &&
+        !weights_.ir(true).block_preview && std::none_of(dense.begin(), dense.end(), [](const auto& layer) {
+            return layer.cfg.mla.latent_rank > 0;
+        });
+}
+
+Tensor CudaExecutor::decode_batch(CudaContext& ctx, std::span<const DecodeBatchRow> input) {
+    const int rows = static_cast<int>(input.size());
+    if (input.size() < 2 || input.size() > kMaxFusedDecodeRows || !can_decode_batch() || ctx.moe_route_trace)
+        throw std::invalid_argument("Unsupported independent CUDA decode batch");
+    const auto& cfg = weights_.config();
+    int max_length = 0;
+    for (int m = 0; m < rows; ++m) {
+        const auto& row = input[m];
+        if (!sessions_.is_leased(row.slot) || row.position < 0 || row.position >= cfg.dense.max_seq_len ||
+            row.token < 0 || row.token >= cfg.vocab_size ||
+            std::any_of(input.begin(), input.begin() + m, [&](const auto& earlier) { return earlier.slot == row.slot; }))
+            throw std::invalid_argument("Invalid slot, position or token in CUDA decode batch");
+        max_length = std::max(max_length, row.position + 1);
+    }
+
+    const auto& graph = weights_.ir(true);
+    if (!decode_batch_) decode_batch_ = std::make_shared<DecodeBatchWorkspace>(graph);
+    auto& batch = *decode_batch_;
+    const auto& dense = weights_.dense_layers();
+    batch.bindings.resize(dense.size() * rows);
+    batch.layers.assign(dense.size(), {});
+
+    auto logits = cuda_scratch(ctx, {rows, cfg.vocab_size});
+    auto rewind = ctx.scratch_arena().scoped_rewind();
+    auto ids = cuda_scratch(ctx, {rows}, DType::I32);
+    auto hidden = cuda_scratch(ctx, {rows, cfg.dense.hidden_size});
+    const size_t binding_bytes = batch.bindings.size() * sizeof(cuda_ops::CudaPagedDecodeRow);
+    auto* device_bindings = static_cast<cuda_ops::CudaPagedDecodeRow*>(ctx.scratch_arena().alloc(binding_bytes));
+
+    const std::vector<CudaKvView>* geometry = nullptr;
+    for (int m = 0; m < rows; ++m) {
+        const auto& row = input[m];
+        sessions_.select_slot(row.slot);
+        ensure_kv(ctx, row.position, row.position + 1); // Publish/CoW the destination before appending.
+        const auto& kv = sessions_.kv();
+        if (!geometry) geometry = &kv;
+        batch.tokens[m] = row.token;
+        for (size_t l = 0; l < dense.size(); ++l) {
+            const auto& layer = dense[l];
+            const auto& c = layer.cfg;
+            const auto& cache = kv[layer.kv_source_layer < 0 ? l : static_cast<size_t>(layer.kv_source_layer)];
+            const int split_heads = graph.decode_split_kv_heads ? graph.decode_split_kv_heads : c.num_key_value_heads;
+            const int capacity = select_decode_splits(ctx.cost_hardware(), row.position + 1, split_heads, kMaxDecodeSplits);
+            const int splits = cuda_ops::gqa_paged_decode_row_splits(c.num_attention_heads, c.num_key_value_heads,
+                c.head_dim, row.position + 1, capacity, cache, layer.sliding_window);
+            batch.bindings[l * rows + m] = {cache.pages, row.position, row.position + 1, splits};
+            batch.layers[l].rows = device_bindings + l * rows;
+            batch.layers[l].max_splits = std::max(batch.layers[l].max_splits, splits);
+        }
+    }
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.ptr(), batch.tokens.data(), rows * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, ctx.stream()));
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(device_bindings, batch.bindings.data(), binding_bytes,
+                                       cudaMemcpyHostToDevice, ctx.stream()));
+    embed_tokens(ctx, weights_.embeddings(), ids, hidden, rows, cfg.dense.hidden_size, cfg.embed_scale);
+    const CudaIRDecodeBatch independent{batch.layers, max_length};
+    execute_ir_graph_cuda(graph, batch.ir, ctx, hidden, ids, logits, rows, max_length - 1, 0, nullptr, nullptr,
+        dense, weights_.gdn_layers(), *geometry, sessions_.gdn(), weights_.moe_layers(), true, nullptr, nullptr,
+        nullptr, true, true, nullptr, nullptr, nullptr, nullptr, {}, &independent);
+    FUSIONRT_CUDA_CHECK(cudaPeekAtLastError());
+    return logits;
+}
+
 void CudaExecutor::set_token(CudaContext& ctx, const int32_t* token) {
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(work_.token_ids.ptr(), token, sizeof(int32_t),
                                        cudaMemcpyHostToDevice, ctx.stream()));
@@ -828,15 +908,20 @@ int32_t CudaExecutor::sample_gpu(CudaContext& ctx) {
     return download_argmax(ctx);
 }
 
-int32_t CudaExecutor::sample_topk_gpu(CudaContext& ctx, const SamplingParams& params, std::mt19937_64& rng) {
+void CudaExecutor::enqueue_argmax(CudaContext& ctx, const Tensor& row, Tensor& id) {
+    decode_argmax(ctx, row, id, weights_.config().vocab_size);
+}
+
+int32_t CudaExecutor::sample_topk_gpu(CudaContext& ctx, const SamplingParams& params, std::mt19937_64& rng,
+                                    const Tensor* row) {
     const int vocab_size = weights_.config().vocab_size;
     const int k = std::min(vocab_size, params.top_k);
     auto& arena = ctx.scratch_arena();
-    const auto mark = arena.mark();
+    auto rewind = arena.scoped_rewind();
     auto* out_values = static_cast<float*>(arena.alloc(static_cast<size_t>(k) * sizeof(float)));
     auto* out_indices = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(k) * sizeof(int32_t)));
     void* scratch = vocab_size > 4096 ? arena.alloc(cuda_ops::kTopKScratchBytes) : nullptr;
-    cuda_ops::topk_f32(work_.logits.ptr<float>(), vocab_size, k, out_values, out_indices, ctx.stream(), scratch);
+    cuda_ops::topk_f32((row ? *row : work_.logits).ptr<float>(), vocab_size, k, out_values, out_indices, ctx.stream(), scratch);
     std::array<float, cuda_ops::kTopKMax> scores{};
     std::array<int32_t, cuda_ops::kTopKMax> ids{};
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(scores.data(), out_values, static_cast<size_t>(k) * sizeof(float),
@@ -844,7 +929,6 @@ int32_t CudaExecutor::sample_topk_gpu(CudaContext& ctx, const SamplingParams& pa
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.data(), out_indices, static_cast<size_t>(k) * sizeof(int32_t),
                                        cudaMemcpyDeviceToHost, ctx.stream()));
     ctx.synchronize();
-    arena.reset(mark);
     return Sampler::sample_topk({scores.data(), static_cast<size_t>(k)}, {ids.data(), static_cast<size_t>(k)},
                                 params, rng);
 }

@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -79,6 +80,10 @@ public:
 
 private:
     std::vector<Layer> layers_;
+};
+
+struct CudaArenaExhausted : std::runtime_error {
+    using std::runtime_error::runtime_error;
 };
 
 // Bump-pointer GPU arena with 256-byte alignment and save/restore scratch watermark.

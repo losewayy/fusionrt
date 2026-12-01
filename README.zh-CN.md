@@ -109,6 +109,8 @@ cmake --build build -j
 ./build/fusionrt run --model /path/to/clover.gguf --block-diffusion --chatml --prompt "What is photosynthesis?" --steps 64
 ```
 
+CUDA `serve --slots N`（`N > 1`）会交错推进活跃请求的预填块和自回归解码步。对 dense 或 MoE GQA 模型，2–8 条文本请求就绪时融合执行解码前向，各自保留独立的 KV 页表、位置、采样和停止状态。图像请求、GDN、MLA 等不适合融合的行仍按请求交错推进；`--slots 1`、投机解码、块扩散和 MoE 路由跟踪沿用原有独占路径。可显式设置 `max_tokens` / `max_completion_tokens`，为其他请求留出 KV 预算。`/health` 返回 `continuous_batching`、`scheduler_slots` 和 `fused_decode_enabled`；请求完成日志记录 `fused_decode_steps`。设置 `FUSIONRT_DISABLE_FUSED_CB=1` 可关闭融合前向而保留连续调度。
+
 对于未内嵌预览张量的裁减版 Clover GGUF，请将官方配套的 `bd_gdn_conv_right_weight.safetensors` 和 `bd_gdn_softmax_scalars.safetensors` 放在同级目录下。
 
 ## License

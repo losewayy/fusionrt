@@ -504,7 +504,7 @@ void* CudaArena::alloc(size_t bytes, size_t alignment) {
         std::ostringstream oss;
         oss << "CudaArena OOM: requested " << bytes << " bytes at offset " << aligned
             << " exceeds capacity " << capacity_;
-        throw std::runtime_error(oss.str());
+        throw CudaArenaExhausted(oss.str());
     }
     void* ptr = base_ ? static_cast<uint8_t*>(base_) + aligned : nullptr;
     offset_ = aligned + bytes;

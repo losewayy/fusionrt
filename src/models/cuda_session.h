@@ -49,6 +49,14 @@ public:
     void truncate(int tokens);
     int mtp_kv_valid_len() const { return active().mtp_kv_valid_len; }
     void set_mtp_kv_valid_len(int tokens) { active().mtp_kv_valid_len = tokens; }
+    // A leased slot cannot be a prefix destination or a spill/eviction victim for another request.
+    std::optional<size_t> try_lease(int tokens, std::span<const int32_t> reusable_prompt);
+    void select_slot(size_t index);
+    void release_lease(size_t index, bool keep_prefix);
+    size_t num_leases() const { return num_leases_; }
+    bool is_leased(size_t index) const {
+        return index < cuda_slots_.size() && cuda_slots_[index] && cuda_slots_[index]->leased_pages;
+    }
     void zero_cuda_gdn(CudaContext&);
     void reset_kv_and_state(CudaContext&);
     void adjust_elasticity(CudaContext&);
@@ -62,7 +70,8 @@ public:
     struct Prefix { int length; bool checkpoint_pages; };
     enum class PrefixOutput { cached_logits, recompute_logits, state_only };
     Prefix prepare_prefix(CudaContext&, const std::vector<int32_t>&, bool fused,
-                          PrefixOutput, const Tensor& logits = {}, const Tensor* mtp_hidden = nullptr);
+                          PrefixOutput, const Tensor& logits = {}, const Tensor* mtp_hidden = nullptr,
+                          bool fixed_destination = false);
 
 private:
     friend struct CudaReviewTestAccess;
@@ -90,6 +99,7 @@ private:
         int mtp_kv_valid_len = 0;
         bool cached_fused = true;
         uint64_t last_used = 0;
+        size_t leased_pages = 0;  // Nonzero even on architectures without paged KV.
     };
     CudaSession& active() { require_loaded(); return *cuda_slots_[active_slot_]; }
     const CudaSession& active() const { require_loaded(); return *cuda_slots_[active_slot_]; }
@@ -103,6 +113,7 @@ private:
     RuntimeElasticityController elasticity_;
     size_t active_slot_ = 0;
     uint64_t slot_clock_ = 0;
+    size_t num_leases_ = 0, leased_pages_ = 0;
     double prefix_prefill_ms_per_token_ = 0;
     size_t requested_kv_budget_ = 0;
     int kv_commitment_tokens_ = 0;

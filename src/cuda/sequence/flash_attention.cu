@@ -23,7 +23,7 @@ bool gqa_long_paged_f16(int group, int head_dim, int visible, int max_splits, DT
            visible >= 4096 && max_splits > 1;
 }
 
-template <typename Cache>
+template <typename Cache, bool Batched>
 __global__ void k_gqa_splitk_part1(
     const float* __restrict__ q,
     const Cache* __restrict__ k_cache,
@@ -32,7 +32,7 @@ __global__ void k_gqa_splitk_part1(
     float* __restrict__ partial_ml,
     int num_q_heads, int num_kv_heads, int head_dim,
     const int* __restrict__ kv_len_dev, int kv_len_host,
-    float scale, int num_splits, CudaKvView cache, int sliding_window)
+    float scale, int num_splits, CudaKvView cache, int sliding_window, CudaPagedDecodeBatch batch)
 {
     extern __shared__ float smem[];
     float* red_buf = smem;       // [32]
@@ -41,8 +41,18 @@ __global__ void k_gqa_splitk_part1(
     int qh = blockIdx.x;
     int split_id = blockIdx.y;
     int tid = threadIdx.x;
-    int kv_len = kv_len_dev ? *kv_len_dev : kv_len_host;
+    int split_count = num_splits;
+    int kv_len;
+    if constexpr (Batched) {
+        const auto row = batch.rows[blockIdx.z];
+        if (split_id >= row.splits) return;
+        split_count = row.splits;
+        kv_len = row.length;
+        cache.pages = row.pages;
+        q += static_cast<int64_t>(blockIdx.z) * batch.q_stride;
+    } else kv_len = kv_len_dev ? *kv_len_dev : kv_len_host;
     if (qh >= num_q_heads) return;
+    const int64_t row = static_cast<int64_t>(Batched ? blockIdx.z : 0) * num_q_heads + qh;
 
     int group_size = num_q_heads / num_kv_heads;
     int kvh = qh / group_size;
@@ -54,8 +64,8 @@ __global__ void k_gqa_splitk_part1(
 
     const int first_key = sliding_window > 0 ? max(0, kv_len - sliding_window) : 0;
     const int visible = kv_len - first_key;
-    const int t_start = first_key + static_cast<int>(static_cast<int64_t>(visible) * split_id / num_splits);
-    const int t_end = first_key + static_cast<int>(static_cast<int64_t>(visible) * (split_id + 1) / num_splits);
+    const int t_start = first_key + static_cast<int>(static_cast<int64_t>(visible) * split_id / split_count);
+    const int t_end = first_key + static_cast<int>(static_cast<int64_t>(visible) * (split_id + 1) / split_count);
 
     float m_i = -1e30f;
     float l_i = 0.0f;
@@ -83,21 +93,21 @@ __global__ void k_gqa_splitk_part1(
     }
 
     if (tid == 0) {
-        int64_t ml_off = (static_cast<int64_t>(qh) * num_splits + split_id) * 2;
+        int64_t ml_off = (row * num_splits + split_id) * 2;
         partial_ml[ml_off + 0] = m_i;
         partial_ml[ml_off + 1] = l_i;
     }
     if (tid < head_dim) {
-        int64_t o_off = (static_cast<int64_t>(qh) * num_splits + split_id) * head_dim + tid;
+        int64_t o_off = (row * num_splits + split_id) * head_dim + tid;
         partial_out[o_off] = o_j;
     }
 }
 
-template <int HD, int Heads, int Stripes = 4>
+template <int HD, int Heads, int Stripes, bool Batched>
 __global__ __launch_bounds__(Heads * HD / Stripes, 2)
 void k_gqa_decode_ordered_k8(const float* q, float* partial_out, float* partial_ml,
                             int nq, int nkv, const int* kv_len_dev, int kv_len_host, float scale,
-                            int splits, CudaKvView cache, int sliding_window) {
+                            int splits, CudaKvView cache, int sliding_window, CudaPagedDecodeBatch batch) {
     constexpr int Threads = Heads * HD / Stripes, HeadThreads = HD / Stripes, HeadWarps = HeadThreads / 32;
     constexpr int Tile = 8;
     static_assert(HeadThreads % 32 == 0 && (HD == 128 || HD == 256 || HD == 512));
@@ -110,6 +120,16 @@ void k_gqa_decode_ordered_k8(const float* q, float* partial_out, float* partial_
     const int slot = tid / HeadThreads, local_head = (blockIdx.x % blocks_per_group) * Heads + slot;
     const bool active = local_head < group;
     const int qh = h * group + local_head;
+    int split_count = splits;
+    int len;
+    if constexpr (Batched) {
+        const auto row = batch.rows[blockIdx.z];
+        if (split >= row.splits) return;
+        split_count = row.splits;
+        len = row.length;
+        cache.pages = row.pages;
+        q += static_cast<int64_t>(blockIdx.z) * batch.q_stride;
+    } else len = kv_len_dev ? *kv_len_dev : kv_len_host;
     constexpr int StripeGroups = HD / 128;
     float query[StripeGroups][4], output[Stripes]{};
     if (active) {
@@ -119,11 +139,10 @@ void k_gqa_decode_ordered_k8(const float* q, float* partial_out, float* partial_
             #pragma unroll
             for (int j = 0; j < 4; ++j) query[g][j] = qr[128 * g + 8 * j] * scale;
     }
-    const int len = kv_len_dev ? *kv_len_dev : kv_len_host;
     const int first = sliding_window > 0 ? max(0, len - sliding_window) : 0;
     const int visible = len - first;
-    const int begin = first + static_cast<int>(static_cast<int64_t>(visible) * split / splits);
-    const int end = first + static_cast<int>(static_cast<int64_t>(visible) * (split + 1) / splits);
+    const int begin = first + static_cast<int>(static_cast<int64_t>(visible) * split / split_count);
+    const int end = first + static_cast<int>(static_cast<int64_t>(visible) * (split + 1) / split_count);
     float peak = -1e30f, mass = 0.0f;
     for (int base = begin; base < end; base += Tile) {
         const int count = min(Tile, end - base);
@@ -188,7 +207,7 @@ void k_gqa_decode_ordered_k8(const float* q, float* partial_out, float* partial_
         __syncthreads();
     }
     if (active) {
-        const int64_t row = static_cast<int64_t>(qh) * splits + split;
+        const int64_t row = (static_cast<int64_t>(Batched ? blockIdx.z : 0) * nq + qh) * splits + split;
         if (local == 0) {
             partial_ml[2 * row] = peak;
             partial_ml[2 * row + 1] = mass;
@@ -199,22 +218,24 @@ void k_gqa_decode_ordered_k8(const float* q, float* partial_out, float* partial_
     }
 }
 
-template <bool Quantized>
+template <bool Quantized, bool Batched = false>
 __global__ void k_gqa_splitk_reduce(
     const float* __restrict__ partial_out,
     const float* __restrict__ partial_ml,
     float* __restrict__ out,
     BlockQ8_1* __restrict__ q8_out, const float* __restrict__ gate,
-    int num_q_heads, int head_dim, int num_splits)
+    int num_q_heads, int head_dim, int num_splits, CudaPagedDecodeBatch batch = {})
 {
     const int qh = blockIdx.x, j = threadIdx.x;
     if (qh >= num_q_heads) return;
 
-    const int64_t row = static_cast<int64_t>(qh) * num_splits;
+    const int64_t head = static_cast<int64_t>(Batched ? blockIdx.y : 0) * num_q_heads + qh;
+    const int64_t row = head * num_splits;
+    const int split_count = Batched ? batch.rows[blockIdx.y].splits : num_splits;
     float value = attention_merge_splits(partial_out + row * head_dim,
-        partial_ml + 2 * row, j, head_dim, num_splits);
+        partial_ml + 2 * row, j, head_dim, split_count);
     if (j >= head_dim) return;
-    const int col = qh * head_dim + j;
+    const int64_t col = head * head_dim + j;
     if constexpr (Quantized) {
         if (gate) value *= 1.0f / (1.0f + expf(-gate[col]));
         store_q8_1(value, q8_out + col / 32);
@@ -283,14 +304,15 @@ __global__ void k_gqa_prefill_causal(
 }
 
 template <int HD, typename Cache, bool Decode = false, int Warps = 8, bool FirstPage = false,
-          bool Windowed = false, bool Causal = true, bool ImageMask = false, bool AsyncHalf = false>
+          bool Windowed = false, bool Causal = true, bool ImageMask = false, bool AsyncHalf = false,
+          bool Batched = false>
 __global__ void k_gqa_prefill_tiled(
     const float* __restrict__ q, int q_stride,
     const Cache* __restrict__ k_cache, const Cache* __restrict__ v_cache,
     float* __restrict__ out, int M, int num_q_heads, int num_kv_heads,
     int start_pos, float scale, const int* kv_len_dev = nullptr, int splits = 1,
     float* partial_ml = nullptr, CudaKvView cache = {}, int sliding_window = 0,
-    const int* image_bounds = nullptr)
+    const int* image_bounds = nullptr, CudaPagedDecodeBatch batch = {})
 {
     constexpr bool Mixed = std::is_same_v<Cache, uint8_t>;
     constexpr int BKV = HD == 512 || std::is_same_v<Cache, float> ? 8 : 16, DP = HD / 32;
@@ -310,7 +332,18 @@ __global__ void k_gqa_prefill_tiled(
     int m = Decode ? 0 : query / group;
     int qh = kvh * group + query % group;
     int lane = threadIdx.x & 31;
-    const int kv_len = Decode ? (kv_len_dev ? *kv_len_dev : start_pos) : 0;
+    int kv_len = 0;
+    int split_count = splits;
+    if constexpr (Decode) {
+        if constexpr (Batched) {
+            const auto row = batch.rows[blockIdx.z];
+            if (blockIdx.y >= static_cast<unsigned>(row.splits)) return;
+            split_count = row.splits;
+            kv_len = row.length;
+            cache.pages = row.pages;
+            q += static_cast<int64_t>(blockIdx.z) * batch.q_stride;
+        } else kv_len = kv_len_dev ? *kv_len_dev : start_pos;
+    }
     if constexpr (!kv_block_packed<Cache> && (FirstPage || Decode)) {
         if (FirstPage || (cache.pages && kv_len <= kKvPageTokens)) {
             const auto* page = cache.pages[0];
@@ -319,15 +352,15 @@ __global__ void k_gqa_prefill_tiled(
             cache.pages = nullptr;
         }
     }
-    int tile_start = Decode ? (kv_len * blockIdx.y) / splits : 0;
-    int kv_end = Decode ? (kv_len * (blockIdx.y + 1)) / splits : start_pos + (Causal ? m + 1 : M);
+    int tile_start = Decode ? (kv_len * blockIdx.y) / split_count : 0;
+    int kv_end = Decode ? (kv_len * (blockIdx.y + 1)) / split_count : start_pos + (Causal ? m + 1 : M);
     int first_key = 0;
     if constexpr (Windowed) {
         if constexpr (Decode) {
             first_key = max(0, kv_len - sliding_window);
             const int visible = kv_len - first_key;
-            tile_start = first_key + (visible * blockIdx.y) / splits;
-            kv_end = first_key + (visible * (blockIdx.y + 1)) / splits;
+            tile_start = first_key + (visible * blockIdx.y) / split_count;
+            kv_end = first_key + (visible * (blockIdx.y + 1)) / split_count;
         } else {
             first_key = max(0, kv_end - sliding_window);
             tile_start = max(0, start_pos + first / group + 1 - sliding_window) / BKV * BKV;
@@ -356,7 +389,7 @@ __global__ void k_gqa_prefill_tiled(
         tile_start = lo / BKV * BKV;
     }
     const bool valid = Decode ? query < group : m < M;
-    const float* qr = q + static_cast<int64_t>(min(m, M - 1)) * q_stride + qh * HD;
+    const float* qr = q + static_cast<int64_t>(min(m, M - 1)) * q_stride + (Batched && !valid ? 0 : qh) * HD;
 
     float q_reg[DP][TokensPerWarp], o_reg[DP] = {};
     #pragma unroll
@@ -504,7 +537,7 @@ __global__ void k_gqa_prefill_tiled(
         __syncthreads();
     }
     if (valid) {
-        const int64_t row = Decode ? static_cast<int64_t>(qh) * splits + blockIdx.y
+        const int64_t row = Decode ? (static_cast<int64_t>(Batched ? blockIdx.z : 0) * num_q_heads + qh) * splits + blockIdx.y
                                    : static_cast<int64_t>(m) * num_q_heads + qh;
         float* dst = out + row * HD;
         float inv = Decode ? 1.0f : 1.0f / sum;
@@ -1186,74 +1219,86 @@ static int gqa_effective_decode_splits(int q_heads, int kv_heads, int head_dim, 
     return max_splits;
 }
 
+int gqa_paged_decode_row_splits(int q_heads, int kv_heads, int head_dim, int length,
+                               int split_capacity, CudaKvView cache, int sliding_window) {
+    return gqa_effective_decode_splits(q_heads, kv_heads, head_dim, length, split_capacity,
+                                      true, false, false, cache.dtype, cache, sliding_window);
+}
+
 GqaDecodeLaunch gqa_splitk_decode_f32(
     const float* q, const void* k_cache, const void* v_cache,
     float* out, float* partial_out, float* partial_ml,
     int num_q_heads, int num_kv_heads, int head_dim,
     const int* kv_len_dev, int kv_len_host, int /*max_seq*/,
     float scale, int max_splits, cudaStream_t stream, bool fixed_splits, DType kv_dtype,
-    BlockQ8_1* q8_out, const float* gate, CudaKvView cache, int sliding_window)
+    BlockQ8_1* q8_out, const float* gate, CudaKvView cache, int sliding_window, CudaPagedDecodeBatch batch)
 {
+    if (batch.rows && (batch.count < 2 || batch.q_stride < int64_t{num_q_heads} * head_dim || !cache.pages ||
+        cache.latent || kv_len_dev || (!q8_out && !out) || !partial_out || !partial_ml || max_splits < 1))
+        throw std::invalid_argument("Invalid batched paged GQA decode binding");
     const int group = num_q_heads / num_kv_heads;
     const int visible = sliding_window > 0 ? std::min(kv_len_host, sliding_window) : kv_len_host;
     const bool long_paged_f16 = gqa_long_paged_f16(group, head_dim, visible, max_splits, kv_dtype, cache);
-    const int num_splits = gqa_effective_decode_splits(num_q_heads, num_kv_heads, head_dim, kv_len_host,
-        max_splits, fixed_splits, kv_len_dev != nullptr, q8_out != nullptr, kv_dtype, cache, sliding_window);
-    const bool write_partials = num_splits > 1 || q8_out;
+    const int num_splits = batch.rows ? max_splits : gqa_effective_decode_splits(num_q_heads, num_kv_heads,
+        head_dim, kv_len_host, max_splits, fixed_splits, kv_len_dev != nullptr, q8_out != nullptr, kv_dtype,
+        cache, sliding_window);
+    if (!batch.rows) batch.count = 1;
+    const bool write_partials = num_splits > 1 || q8_out || batch.rows;
     const bool paged_f16 = kv_dtype == DType::F16 && cache.pages;
     const bool grouped_wide = head_dim == 512 && cache.pages &&
         (paged_f16 || kv_dtype == DType::Q8_0 || kv_dtype == DType::K4V4 ||
          kv_dtype == DType::BF16 || kv_dtype == DType::F8_E4M3);
     const bool grouped_kernel = kv_dtype != DType::F32 && num_splits > 1 && group <= 8 &&
         (head_dim == 64 || head_dim == 128 || head_dim == 256 || grouped_wide);
-    const bool ordered_k8 = kv_dtype == DType::K8V4 && cache.pages && head_dim == 512 && write_partials && group > 1;
+    const bool ordered_k8 = kv_dtype == DType::K8V4 && cache.pages && head_dim == 512 &&
+        (num_splits > 1 || q8_out) && group > 1;
     const int tile = paged_f16 && grouped_kernel ? (long_paged_f16 ? 32 : head_dim == 512 ? 8 : 16) : 1;
     int threads = std::min(1024, std::max(32, ((head_dim + 31) / 32) * 32));
     size_t smem_bytes = (32 + static_cast<size_t>(head_dim)) * sizeof(float);
 
-    auto launch = [&]<typename Cache>() {
+    auto launch = [&]<bool Batched, typename Cache>() {
         const auto* keys = static_cast<const Cache*>(k_cache);
         const auto* values = static_cast<const Cache*>(v_cache);
         if constexpr (std::is_same_v<Cache, uint8_t>) {
             if (ordered_k8) {
                 constexpr int HD = 512, Heads = 4, Stripes = 4;
-                const dim3 grid(num_kv_heads * ((group + Heads - 1) / Heads), num_splits);
-                k_gqa_decode_ordered_k8<HD, Heads, Stripes><<<grid, Heads * HD / Stripes, 0, stream>>>(
+                const dim3 grid(num_kv_heads * ((group + Heads - 1) / Heads), num_splits, batch.count);
+                k_gqa_decode_ordered_k8<HD, Heads, Stripes, Batched><<<grid, Heads * HD / Stripes, 0, stream>>>(
                     q, partial_out, partial_ml, num_q_heads, num_kv_heads, kv_len_dev, kv_len_host,
-                    scale, num_splits, cache, sliding_window);
+                    scale, num_splits, cache, sliding_window, batch);
                 return;
             }
         }
         if constexpr (!std::is_same_v<Cache, float>) {
             if (grouped_kernel) {
-                const dim3 grid(num_kv_heads, num_splits);
+                const dim3 grid(num_kv_heads, num_splits, batch.count);
                 auto grouped = [&]<int HD>() {
                     auto run = [&]<int Warps>() {
                         if constexpr (std::is_same_v<Cache, half>) {
                             if (paged_f16) {
                                 if constexpr (HD == 128 && Warps == 4) {
                                     if (long_paged_f16) {
-                                        k_gqa_decode_paged_f16<HD, Warps, 32><<<grid, Warps * 32, 0, stream>>>(
+                                        k_gqa_decode_paged_f16<HD, Warps, Batched, 32><<<grid, Warps * 32, 0, stream>>>(
                                             q, partial_out, partial_ml, num_q_heads, num_kv_heads,
-                                            kv_len_dev, kv_len_host, scale, num_splits, cache, sliding_window);
+                                            kv_len_dev, kv_len_host, scale, num_splits, cache, sliding_window, batch);
                                         return;
                                     }
                                 }
-                                k_gqa_decode_paged_f16<HD, Warps><<<grid, Warps * 32, 0, stream>>>(
+                                k_gqa_decode_paged_f16<HD, Warps, Batched><<<grid, Warps * 32, 0, stream>>>(
                                     q, partial_out, partial_ml, num_q_heads, num_kv_heads,
-                                    kv_len_dev, kv_len_host, scale, num_splits, cache, sliding_window);
+                                    kv_len_dev, kv_len_host, scale, num_splits, cache, sliding_window, batch);
                                 return;
                             }
                         }
                         if constexpr (HD != 512 || !std::is_same_v<Cache, half>) {
                             if (sliding_window > 0) {
-                                k_gqa_prefill_tiled<HD, Cache, true, Warps, false, true><<<grid, Warps * 32, 0, stream>>>(
+                                k_gqa_prefill_tiled<HD, Cache, true, Warps, false, true, true, false, false, Batched><<<grid, Warps * 32, 0, stream>>>(
                                     q, 0, keys, values, partial_out, 1, num_q_heads, num_kv_heads,
-                                    kv_len_host, scale, kv_len_dev, num_splits, partial_ml, cache, sliding_window);
+                                    kv_len_host, scale, kv_len_dev, num_splits, partial_ml, cache, sliding_window, nullptr, batch);
                             } else {
-                                k_gqa_prefill_tiled<HD, Cache, true, Warps><<<grid, Warps * 32, 0, stream>>>(
+                                k_gqa_prefill_tiled<HD, Cache, true, Warps, false, false, true, false, false, Batched><<<grid, Warps * 32, 0, stream>>>(
                                     q, 0, keys, values, partial_out, 1, num_q_heads, num_kv_heads,
-                                    kv_len_host, scale, kv_len_dev, num_splits, partial_ml, cache);
+                                    kv_len_host, scale, kv_len_dev, num_splits, partial_ml, cache, 0, nullptr, batch);
                             }
                         }
                     };
@@ -1267,19 +1312,33 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
                 return;
             }
         }
-        const dim3 grid(num_q_heads, num_splits);
-        k_gqa_splitk_part1<<<grid, threads, smem_bytes, stream>>>(
+        const dim3 grid(num_q_heads, num_splits, batch.count);
+        k_gqa_splitk_part1<Cache, Batched><<<grid, threads, smem_bytes, stream>>>(
             q, keys, values, write_partials ? partial_out : out, write_partials ? partial_ml : nullptr,
-            num_q_heads, num_kv_heads, head_dim, kv_len_dev, kv_len_host, scale, num_splits, cache, sliding_window);
+            num_q_heads, num_kv_heads, head_dim, kv_len_dev, kv_len_host, scale, num_splits, cache, sliding_window, batch);
     };
-    if (kv_dtype == DType::K8V4) launch.template operator()<uint8_t>();
-    else if (kv_dtype == DType::Q8_0) launch.template operator()<int8_t>();
-    else if (kv_dtype == DType::F16) launch.template operator()<half>();
-    else if (kv_dtype == DType::K4V4) launch.template operator()<KvQ4>();
-    else if (kv_dtype == DType::BF16) launch.template operator()<__nv_bfloat16>();
-    else if (kv_dtype == DType::F8_E4M3) launch.template operator()<__nv_fp8_e4m3>();
-    else launch.template operator()<float>();
-    if (q8_out) {
+    auto dispatch = [&]<bool Batched>() {
+        if (kv_dtype == DType::K8V4) launch.template operator()<Batched, uint8_t>();
+        else if (kv_dtype == DType::Q8_0) launch.template operator()<Batched, int8_t>();
+        else if (kv_dtype == DType::F16) launch.template operator()<Batched, half>();
+        else if (kv_dtype == DType::K4V4) launch.template operator()<Batched, KvQ4>();
+        else if (kv_dtype == DType::BF16) launch.template operator()<Batched, __nv_bfloat16>();
+        else if (kv_dtype == DType::F8_E4M3) launch.template operator()<Batched, __nv_fp8_e4m3>();
+        else launch.template operator()<Batched, float>();
+    };
+    if (batch.rows) dispatch.template operator()<true>();
+    else dispatch.template operator()<false>();
+    if (batch.rows) {
+        const dim3 grid(num_q_heads, batch.count);
+        if (q8_out) {
+            // Quantize and (optionally) gate each row in the same merge as scalar decode.
+            k_gqa_splitk_reduce<true, true><<<grid, threads, 0, stream>>>(
+                partial_out, partial_ml, nullptr, q8_out, gate, num_q_heads, head_dim, num_splits, batch);
+        } else {
+            k_gqa_splitk_reduce<false, true><<<grid, threads, 0, stream>>>(
+                partial_out, partial_ml, out, nullptr, nullptr, num_q_heads, head_dim, num_splits, batch);
+        }
+    } else if (q8_out) {
         k_gqa_splitk_reduce<true><<<num_q_heads, threads, 0, stream>>>(
             partial_out, partial_ml, nullptr, q8_out, gate, num_q_heads, head_dim, num_splits);
     } else if (num_splits > 1) {

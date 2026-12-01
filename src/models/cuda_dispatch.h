@@ -28,11 +28,14 @@ using DecodeGemv = decltype(&cuda_ops::gemv_q4_a_q8_1);
 using PrefillMmq = decltype(&cuda_ops::mmq_q4_a_q8_1);
 DecodeGemv decode_gemv(DType dtype);
 PrefillMmq prefill_mmq(DType dtype);
+void dispatch_q8_1_decode_rows(CudaContext&, const void* q8, const Tensor& weight, float* out,
+                                int rows, int cols, int width, CudaLinearObservation* = nullptr);
 bool use_codec_mmq(const CudaContext& ctx, int rows, bool allow_prefill);
 bool use_batched_q8_1(const CudaContext& ctx, const Tensor& w, int rows, int cols, bool use_fused, bool verify);
 bool use_hadamard_q8_1(const CudaContext& ctx, const Tensor& w, int rows, bool use_fused, bool verify);
 void dispatch_linear(CudaContext& ctx, const float* x, const Tensor& w, float* y, int M, int N, int K,
-                     bool use_fused, bool verify = false, CudaLinearObservation* observed = nullptr);
+                     bool use_fused, bool verify = false, CudaLinearObservation* observed = nullptr,
+                     bool independent_decode = false);
 struct Bf16PairGate {
     const float* input = nullptr;
     int stride = 0;
@@ -41,10 +44,13 @@ struct Bf16PairGate {
 bool try_dense_ple_prefill(CudaContext& ctx, const float* x, const Tensor& w, float* y, int M, int N, int K,
                            CudaLinearObservation* observed = nullptr, Bf16PairGate gate = {});
 void dispatch_rmsnorm_linear(CudaContext& ctx, const float* x, const Tensor& norm_w, const Tensor& w,
-                             float* y, int M, int N, int K, float eps, bool use_fused, bool verify = false, CudaLinearObservation* observed = nullptr);
+                             float* y, int M, int N, int K, float eps, bool use_fused, bool verify = false,
+                             CudaLinearObservation* observed = nullptr, bool independent_decode = false);
 void dispatch_add_rmsnorm_linear(CudaContext& ctx, const float* a, const float* b,
                                  const Tensor& norm_w, const Tensor& w,
-                                 float* res_out, float* y, int M, int N, int K, float eps, bool use_fused, bool verify = false, CudaLinearObservation* observed = nullptr);
+                                 float* res_out, float* y, int M, int N, int K, float eps, bool use_fused,
+                                 bool verify = false, CudaLinearObservation* observed = nullptr,
+                                 bool independent_decode = false);
 
 inline Tensor cuda_scratch(CudaContext& ctx, std::initializer_list<int64_t> shape, DType dtype = DType::F32) {
     Tensor t = Tensor::make_contiguous(shape, dtype, Backend::CUDA);

@@ -1,6 +1,7 @@
 #include "cuda_ir.h"
 #include "cuda_profile.h"
 #include "cuda_moe_prefill.h"
+#include "../cuda/epilogue/elementwise_ops.h"
 #include "../cuda/sequence/block_diffusion.h"
 #include "../core/cpu_moe.h"
 #include "../core/moe_residency.h"
@@ -48,6 +49,44 @@ PrefillMmq prefill_mmq(DType dtype) {
 #undef FUSIONRT_MMQ_FN
         default: return nullptr;
     }
+}
+
+void dispatch_q8_1_decode_rows(CudaContext& ctx, const void* q8, const Tensor& w, float* y,
+                                int M, int N, int K, CudaLinearObservation* observed) {
+    const auto gemv = decode_gemv(w.dtype);
+    if (!gemv) throw std::invalid_argument("Weight does not support Q8_1 decode");
+    const auto geometry = ctx.preferred_gemv_geometry();
+    bool batched = false;
+    if (M > 1) {
+        if (w.dtype == DType::Q5_KA) {
+            cuda_ops::gemv_batched_q5_ka_q8_1(q8, w.ptr(), y, M, N, K, ctx.stream(), geometry);
+            batched = true;
+        } else if (!(w.dtype == DType::Q6_K && N >= 100000 && K >= 4096)) {
+            // Large Q6_K heads can use a different scalar streaming reduction.
+            batched = cuda_ops::gemv_batched_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(),
+                                                  {geometry.warps, 1}, false);
+        }
+    }
+    if (!batched) {
+        const auto stride = row_nbytes(DType::Q8_1, K);
+        for (int row = 0; row < M; ++row)
+            gemv(static_cast<const uint8_t*>(q8) + row * stride, w.ptr(), y + static_cast<size_t>(row) * N,
+                 N, K, ctx.stream(), geometry);
+    }
+    if (observed && batched) observed->batched = true;
+    CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
+}
+
+static bool try_independent_q8_1(CudaContext& ctx, const float* x, const float* res, const float* norm,
+                                  float* res_out, const Tensor& w, float* y, int M, int N, int K,
+                                  float eps, CudaLinearObservation* observed) {
+    if (w.hadamard_block || !decode_gemv(w.dtype)) return false;
+    auto& arena = ctx.scratch_arena();
+    auto rewind = arena.scoped_rewind();
+    auto* q8 = arena.alloc(static_cast<size_t>(M) * row_nbytes(DType::Q8_1, K));
+    cuda_ops::quantize_decode_rows_q8_1(x, res, norm, res_out, q8, M, K, eps, ctx.stream());
+    dispatch_q8_1_decode_rows(ctx, q8, w, y, M, N, K, observed);
+    return true;
 }
 
 bool use_batched_q8_1(const CudaContext& ctx, const Tensor& w, int rows, int cols, bool use_fused, bool verify) {
@@ -372,7 +411,14 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
 }
 
 void dispatch_linear(CudaContext& ctx, const float* x, const Tensor& w, float* y, int M, int N, int K,
-                     bool use_fused, bool verify, CudaLinearObservation* observed) {
+                     bool use_fused, bool verify, CudaLinearObservation* observed, bool independent_decode) {
+    if (independent_decode) {
+        if (try_independent_q8_1(ctx, x, nullptr, nullptr, nullptr, w, y, M, N, K, 0.0f, observed)) return;
+        for (int row = 0; row < M; ++row)
+            dispatch_linear(ctx, x + static_cast<size_t>(row) * K, w, y + static_cast<size_t>(row) * N,
+                            1, N, K, use_fused, verify, observed);
+        return;
+    }
     if (try_packed_q8_1_linear(ctx, x, nullptr, w, y, M, N, K, 0.0f, use_fused, verify, observed)) return;
     if (is_weight_codec_dtype(w.dtype) || (w.dtype == DType::Q2_K && use_codec_mmq(ctx, M, use_fused && !verify))) {
         codec_linear(ctx, x, nullptr, w, y, M, N, K, 0.0f, use_fused, verify, observed);
@@ -430,7 +476,15 @@ void dispatch_linear(CudaContext& ctx, const float* x, const Tensor& w, float* y
 }
 
 void dispatch_rmsnorm_linear(CudaContext& ctx, const float* x, const Tensor& norm_w, const Tensor& w,
-                             float* y, int M, int N, int K, float eps, bool use_fused, bool verify, CudaLinearObservation* observed) {
+                             float* y, int M, int N, int K, float eps, bool use_fused, bool verify,
+                             CudaLinearObservation* observed, bool independent_decode) {
+    if (independent_decode) {
+        if (try_independent_q8_1(ctx, x, nullptr, norm_w.ptr<float>(), nullptr, w, y, M, N, K, eps, observed)) return;
+        for (int row = 0; row < M; ++row)
+            dispatch_rmsnorm_linear(ctx, x + static_cast<size_t>(row) * K, norm_w, w,
+                                    y + static_cast<size_t>(row) * N, 1, N, K, eps, use_fused, verify, observed);
+        return;
+    }
     if (try_packed_q8_1_linear(ctx, x, norm_w.ptr<float>(), w, y, M, N, K, eps, use_fused, verify, observed)) return;
     if (is_weight_codec_dtype(w.dtype) || (w.dtype == DType::Q2_K && use_codec_mmq(ctx, M, use_fused && !verify))) {
         codec_linear(ctx, x, norm_w.ptr<float>(), w, y, M, N, K, eps, use_fused, verify, observed);
@@ -483,7 +537,17 @@ void dispatch_rmsnorm_linear(CudaContext& ctx, const float* x, const Tensor& nor
 
 void dispatch_add_rmsnorm_linear(CudaContext& ctx, const float* a, const float* b,
                                  const Tensor& norm_w, const Tensor& w,
-                                 float* res_out, float* y, int M, int N, int K, float eps, bool use_fused, bool verify, CudaLinearObservation* observed) {
+                                 float* res_out, float* y, int M, int N, int K, float eps, bool use_fused,
+                                 bool verify, CudaLinearObservation* observed, bool independent_decode) {
+    if (independent_decode) {
+        if (try_independent_q8_1(ctx, a, b, norm_w.ptr<float>(), res_out, w, y, M, N, K, eps, observed)) return;
+        for (int row = 0; row < M; ++row) {
+            const auto offset = static_cast<size_t>(row) * K;
+            dispatch_add_rmsnorm_linear(ctx, a + offset, b + offset, norm_w, w, res_out ? res_out + offset : nullptr,
+                y + static_cast<size_t>(row) * N, 1, N, K, eps, use_fused, verify, observed);
+        }
+        return;
+    }
     if (use_fused && !verify && M == 1 && w.dtype == DType::PTQ1_0 &&
         w.hadamard_block == 1024 && ctx.info().sm_major >= 8) {
         auto& arena = ctx.scratch_arena();

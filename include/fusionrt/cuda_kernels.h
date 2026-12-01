@@ -323,7 +323,23 @@ struct CudaMultimodalRope {
     int temporal_pairs = 0, height_pairs = 0, width_pairs = 0;
 };
 
-// Batched Q/K Norm + RoPE + KV Cache Append for M > 1 prompt prefill
+// A layer's device-side binding for one independent decode row. Only the
+// page-table pointer varies; page layout and dtype are shared across the batch.
+struct CudaPagedDecodeRow {
+    uint8_t** pages;
+    int position;
+    int length;  // Includes the token being appended.
+    int splits;  // Effective Split-K count for this row.
+};
+
+struct CudaPagedDecodeBatch {
+    const CudaPagedDecodeRow* rows = nullptr;  // Device pointer, in activation row order.
+    int count = 1;
+    int q_stride = 0;
+};
+
+// Batched Q/K Norm + RoPE + KV Cache Append. Without decode_rows, M rows are
+// consecutive prompt positions in one sequence, as in the prefill path.
 void batched_qk_norm_rope_kv_append_f32(
     float* q,                // [M, num_q_heads, head_dim]
     float* k,                // [M, num_kv_heads, head_dim]
@@ -336,7 +352,7 @@ void batched_qk_norm_rope_kv_append_f32(
     int start_pos, int max_seq, float theta, float eps, bool neox, cudaStream_t stream,
     int q_row_stride = 0, int k_row_stride = 0, int v_row_stride = 0,
     const float* rotary_factors = nullptr, DType kv_dtype = DType::F32, CudaKvView cache = {}, bool v_norm = false,
-    const int* start_dev = nullptr, CudaMultimodalRope mrope = {});
+    const int* start_dev = nullptr, CudaMultimodalRope mrope = {}, const CudaPagedDecodeRow* decode_rows = nullptr);
 
 void fused_bias_qk_norm_rope_kv_append_f32(
     float* q, float* k, const float* v, const float* q_norm_w, const float* k_norm_w,
@@ -344,7 +360,7 @@ void fused_bias_qk_norm_rope_kv_append_f32(
     void* k_cache, void* v_cache, int M, int num_q_heads, int num_kv_heads, int head_dim, int rot_dim,
     int start_pos, const int* start_dev, float theta, float eps, bool neox, cudaStream_t stream,
     int q_row_stride, int k_row_stride, int v_row_stride, const float* rotary_factors, DType kv_dtype,
-    CudaKvView cache, bool v_norm, CudaMultimodalRope mrope = {});
+    CudaKvView cache, bool v_norm, CudaMultimodalRope mrope = {}, const CudaPagedDecodeRow* decode_rows = nullptr);
 
 // Fusion 4: Fused W4/Q8 Dequantize-GEMV/GEMM (supports arbitrary M >= 1)
 void fused_gemv_q8_0(const float* x, const void* w_q8, float* y,
@@ -387,6 +403,9 @@ void cublas_linear_f16_f32(cublasHandle_t handle, const uint16_t* x_f16, const u
 
 // GQA Flash / Split-K Decode.
 // A Q8_1 output uses at least two splits and a head_dim divisible by 32.
+// With batch.rows, output is [B, q_heads, head_dim] FP32, with a single
+// shared page layout. Scratch is [B, q_heads, max_splits, head_dim or 2].
+// kv_len_host is max(length); kv_len_dev, q8_out and gate must be null.
 struct GqaDecodeLaunch {
     int splits, populated_splits, keys_per_tile;
     bool grouped;
@@ -403,7 +422,12 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
     const int* kv_len_dev, int kv_len_host, int max_seq,
     float scale, int max_splits, cudaStream_t stream, bool fixed_splits = false,
     DType kv_dtype = DType::F32, BlockQ8_1* q8_out = nullptr, const float* gate = nullptr, CudaKvView cache = {},
-    int sliding_window = 0);
+    int sliding_window = 0, CudaPagedDecodeBatch batch = {});
+
+// Batch launch uses max(length) and max(effective splits) for its grid. Each
+// row uses its own split count and length to bound reads and reduce partials.
+int gqa_paged_decode_row_splits(int q_heads, int kv_heads, int head_dim, int length,
+                               int split_capacity, CudaKvView cache, int sliding_window);
 
 // Batched Causal GQA Prefill Attention (M queries at start_pos .. start_pos + M - 1)
 void gqa_prefill_causal_f32(

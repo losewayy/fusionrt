@@ -792,11 +792,11 @@ void gemma_ple_gate_q8_1(const float* gate, const float* inputs, void* out,
         k_ple_gate_q8_1<false><<<grid, threads, 0, stream>>>(gate, inputs, static_cast<BlockQ8_1*>(out), width, input_stride);
 }
 
-void quantize_x_q8_1(const float* x, const float* res_b, const float* norm_w, float* res_out,
-                     void* q8_out, int M, int K, float eps, cudaStream_t stream) {
+static void quantize_x_q8_1_impl(const float* x, const float* res_b, const float* norm_w, float* res_out,
+                                 void* q8_out, int M, int K, float eps, cudaStream_t stream, bool decode_rows) {
     auto* out = static_cast<BlockQ8_1*>(q8_out);
     if (M <= 0) return;
-    if (norm_w && (M < 4 || K % 32 != 0)) {
+    if (norm_w && (decode_rows || M < 4 || K % 32 != 0)) {
         const int threads = std::min(1024, std::max(32, K));
         for (int first = 0; first < M;) {
             const int rows = std::min(65535, M - first);
@@ -814,7 +814,7 @@ void quantize_x_q8_1(const float* x, const float* res_b, const float* norm_w, fl
         if (!norm_w) {
             const int threads = M == 1 ? 32 : 128;
             const int tiles = (K - 1) / (4 * threads) + 1;
-            const bool add_zero = res_out || M != 1 || K < 1024;
+            const bool add_zero = res_out || (!decode_rows && M != 1) || K < 1024;
             for (int first = 0; first < M;) {
                 const int rows = std::min(65535, M - first);
                 const auto offset = static_cast<int64_t>(first) * K;
@@ -855,6 +855,16 @@ void quantize_x_q8_1(const float* x, const float* res_b, const float* norm_w, fl
     };
     if ((alignment & 15) == 0) dispatch.template operator()<true>();
     else dispatch.template operator()<false>();
+}
+
+void quantize_x_q8_1(const float* x, const float* res, const float* norm, float* res_out,
+                     void* q8_out, int M, int K, float eps, cudaStream_t stream) {
+    quantize_x_q8_1_impl(x, res, norm, res_out, q8_out, M, K, eps, stream, false);
+}
+
+void quantize_decode_rows_q8_1(const float* x, const float* res, const float* norm, float* res_out,
+                                void* q8_out, int M, int K, float eps, cudaStream_t stream) {
+    quantize_x_q8_1_impl(x, res, norm, res_out, q8_out, M, K, eps, stream, true);
 }
 
 void swiglu_interleaved_q8_1(const float* gate_up, void* q8_out, int M, int inter_dim, cudaStream_t stream) {

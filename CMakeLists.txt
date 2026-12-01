@@ -176,6 +176,7 @@ set(FUSIONRT_SOURCES
     src/server/agent_template.cpp
     src/server/agent_response.cpp
     src/server/http_request.cpp
+    src/server/http_server.cpp
     src/core/sampler.cpp
     src/core/model_trace.cpp
     src/core/graph_ir.cpp
@@ -202,6 +203,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/models/cuda_trace.cpp
         src/models/cuda_executor.cpp
         src/models/cuda_generate.cpp
+        src/models/cuda_serve.cpp
         src/models/cuda_block_diffusion.cpp
     )
 endif()
@@ -437,10 +439,6 @@ if(FUSIONRT_ENABLE_VULKAN)
     )
 endif()
 
-if(FUSIONRT_ENABLE_CUDA OR FUSIONRT_ENABLE_VULKAN)
-    list(APPEND FUSIONRT_SOURCES src/server/http_server.cpp)
-endif()
-
 add_library(fusionrt_core STATIC ${FUSIONRT_SOURCES})
 target_link_libraries(fusionrt_core PUBLIC fusionrt_ops)
 
@@ -452,7 +450,7 @@ if(FUSIONRT_ENABLE_CUDA AND WIN32)
     target_link_libraries(fusionrt_core PRIVATE dxgi)
 endif()
 
-if(WIN32 AND (FUSIONRT_ENABLE_CUDA OR FUSIONRT_ENABLE_VULKAN))
+if(WIN32)
     target_link_libraries(fusionrt_core PRIVATE ws2_32)
 endif()
 
@@ -488,6 +486,21 @@ if(FUSIONRT_BUILD_TESTS)
     add_executable(fusionrt_fit_tests tests/test_fit_offload.cpp)
     target_include_directories(fusionrt_fit_tests PRIVATE include)
     add_test(NAME fusionrt_fit_cpu COMMAND fusionrt_fit_tests)
+
+    add_executable(fusionrt_serve_tests tests/test_serve_cb.cpp)
+    target_include_directories(fusionrt_serve_tests PRIVATE src/server)
+    target_link_libraries(fusionrt_serve_tests PRIVATE fusionrt_core)
+    add_test(NAME fusionrt_serve_cpu COMMAND fusionrt_serve_tests)
+    set_tests_properties(fusionrt_serve_cpu PROPERTIES LABELS cpu TIMEOUT 35)
+
+    if(FUSIONRT_ENABLE_CUDA)
+        add_executable(fusionrt_fused_decode_tests tests/test_fused_decode_cuda.cpp)
+        target_include_directories(fusionrt_fused_decode_tests PRIVATE src/models)
+        target_link_libraries(fusionrt_fused_decode_tests PRIVATE fusionrt_core)
+        add_test(NAME fusionrt_cuda_fused_decode COMMAND fusionrt_fused_decode_tests)
+        set_tests_properties(fusionrt_cuda_fused_decode PROPERTIES LABELS gpu TIMEOUT 180)
+    endif()
+
     add_executable(fusionrt_tests
         tests/test_main.cpp
         tests/test_quant_codecs.cpp
