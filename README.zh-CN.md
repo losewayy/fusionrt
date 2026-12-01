@@ -23,6 +23,10 @@
 
 ## 实测对比
 
+![fusionrt Decode 吞吐对比](docs/benchmarks_decode.svg)
+
+![fusionrt Prefill 与 GPU Top-K 采样对比](docs/benchmarks_prefill_kv.svg)
+
 测试环境：单卡 RTX 5070 Ti Laptop GPU（`sm_120`，12 GB 显存，CUDA 13.4，Windows WDDM），统一使用 `F16` KV、`ubatch=512` 并开启 CUDA Graph（空载均值）。`Qwen3-0.6B` 与 `Qwen3.5-2B` 为 `main`（`0c12d21`）`pp2048 / tg64` 3 次均值，`Gemma 4 E4B/E2B` 与 `Bonsai 27B` 为整合版 `0c12d21` `pp2048 / tg128` 5 次均值，`Qwen3-30B-A3B`（17.3 GiB MoE 超出显存）为 `pp512 / tg64` 5 次均值（对照组 `llama-bench` 用 `-fitt 1024 -fitc 2048` 测 `pp2048 / tg64`，`fusionrt` 使用 `inferpeak` 设备档案自动放置）。`Bonsai PTQ1_0` 对照带三元核分支的 `PrismML llama.cpp`（`43f31f4`），其余模型对照标准 `llama.cpp`（`7874988b4`）。
 
 | 模型与测项 | 对照版本 | 对照成绩（tok/s） | `fusionrt`（tok/s） | 差异（prefill / decode） |
@@ -34,7 +38,19 @@
 | `Qwen3-30B-A3B`（`Q4_K_M`，MoE 卸载，`pp512 / tg64`） | `llama.cpp` `7874988b4`（`pp2048`） | 647.07 / 32.03 | 184.91 / 41.67 | 口径不同 / +30.1% decode |
 | `Ternary-Bonsai-2.5-27B`（`PTQ1_0`，`pp2048 / tg128`） | `PrismML llama.cpp` `43f31f4`（`tg64`） | 1215.66 / 62.25 | 1429.27 / 70.52 | +17.6% / +13.3% |
 
-同一整合版本（`0c12d21`）补充实测：`Bonsai 27B` 开启 `--spec-mtp --draft-tokens 3`（64 token 流式）从 `78.06` 提到 `89.00 tok/s`（接受率 `54.2%`，64/64 逐 token 一致）；`Gemma 4 E4B` 随机采样（`--temp 0.7 --top-k 40`）通过设备端 `topk_f32` 从 `82.97` 提到 `98.78 tok/s`（`+19.1%`，128/128 一致）；`Qwen3-30B-A3B` 在 `Q8_0` 和 `K8V4` KV 下 decode 均值分别为 `41.65` 和 `41.77 tok/s`。
+### 扩展模型、量化变体、多模态与多后端实测（`0c12d21`）
+
+| 模型 / 变体 | 模式 / 后端 / KV | 实测吞吐与一致性 |
+| :--- | :--- | :--- |
+| `Qwen3VL-4B-Instruct`（`Q4_K_M`） | CUDA `F16` KV（`pp512 / tg64`）、`--mmproj-F16 --chatml` | 均值 `7306.25 / 194.06 tok/s`（与 `llama.cpp` 贪心 64/64 一致），看图问答 `537.07 / 138.31 tok/s` |
+| `Qwen3.5-2B`（`Q6_K`、`UD-Q4_K_XL`、`mmproj-F32`） | CUDA `F16` KV（`pp512 / tg64`）与图文问答 | `Q6_K`：`13956.94 / 289.60`，`UD-Q4_K_XL`：`16295.57 / 327.01 tok/s`，`--mmproj`：`286.67 / 188.84 tok/s` |
+| `Qwen3-0.6B`（`Q4_K_M`，全 CUDA KV） | CUDA `pp512 / tg64` 5 次均值与 `temp=0.7` GPU Top-K | `F16` `42662 / 768.9`、`K8V4` `42205 / 754.9`、`Q8_0` `41819 / 749.8`、`BF16` `40027 / 739.3`、`FP8` `40406 / 736.6`、`K4V4` `42052 / 730.4`；GPU Top-K `261.93` 对 `238.69 tok/s`（`+9.7%`，128/128） |
+| `Qwen3-0.6B`（`Q4_K_M`，Vulkan 后端） | Vulkan `pp512 / tg64`（`F16`）与 `pp128 / tg32`（`Q8_0`/`BF16`/`K8V4`） | `F16`：`22468.67 / 494.70 tok/s`，`Q8_0`：`531.49`、`BF16`：`438.31`、`K8V4`：`420.11 tok/s` |
+| `Gemma 4 E4B`（`Q4_K_M`，多模态与 Top-K） | CUDA `--mmproj-F16` 与随机采样 `temp=0.7 --top-k 40` | 看图问答 `292.40 / 61.61 tok/s`；GPU Top-K `98.78` 对 CPU 回传 `82.97 tok/s`（`+19.1%`，128/128 一致） |
+| `Ternary-Bonsai-2.5-27B`（`MTP-3` 与多模态） | `--spec-mtp --draft-tokens 3`（64 tok）与 `--mmproj-Q8_0 --chatml` | MTP-3 `89.00` 对 AR `78.06 tok/s`（`+14.0%`，接受率 `54.2%`，64/64 一致）；图文 `392.69 / 63.08 tok/s` |
+| `Qwen3-30B-A3B`（`Q4_K_M`，压缩 KV） | CUDA `pp512 / tg64` 5 次均值 | `Q8_0` KV `185.36 / 41.65 tok/s`（中位 `41.82`），`K8V4` KV `188.71 / 41.77 tok/s` |
+| `Clover-35B-A3B-Preview`（`IQ3_S`） | CUDA `--chatml --kv-dtype f16`（16 步冷专家 + 前缀图） | prefill `11.61` / decode `15.42 tok/s`（原版 8.8 tok/s）；`--block-diffusion` CUDA 与 HTTP 已验证 |
+| `Qwen3.8-27B-CRACK-IQ2_M` | WSL2（`q8_0` KV，128 ctx / `31.8K`）与 Windows 12 GB WDDM | WSL2 `5.15 tok/s`（`31.8K` 前缀 `7.74 tok/s`）；Windows 预算 9.77 GiB 小于所需 10.17 GiB 明确拒载（待 `--fit`） |
 
 ## 支持范围与当前状态
 

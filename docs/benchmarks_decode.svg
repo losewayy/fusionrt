@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="672" viewBox="0 0 840 672" role="img" aria-label="fusionrt Decode Throughput vs Baselines (0c12d21)">
+<defs>
+  <style>
+    .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+  </style>
+</defs>
+<rect x="0.5" y="0.5" width="839" height="671" rx="12" fill="#0d1117" stroke="#30363d"/>
+<text x="24" y="30" class="font" font-size="16" font-weight="700" fill="#f0f6fc">fusionrt Decode Throughput vs Baselines (0c12d21)</text>
+<text x="24" y="50" class="font" font-size="12" fill="#8b949e">RTX 5070 Ti Laptop (sm_120, 12 GB, WDDM) | F16 KV, CUDA Graph | Each row scaled to row max</text>
+<rect x="550" y="19" width="12" height="8" rx="3" fill="#22d3ee"/>
+<text x="567" y="27" class="font" font-size="11.5" font-weight="600" fill="#e6edf3">fusionrt</text>
+<rect x="675" y="19" width="12" height="8" rx="3" fill="#64748b"/>
+<text x="692" y="27" class="font" font-size="11.5" fill="#8b949e">Baseline</text>
+<rect x="24" y="68" width="792" height="64" rx="8" fill="#161b22" stroke="#262c36"/>
+<text x="38" y="93" class="font" font-size="13" font-weight="600" fill="#f0f6fc">Qwen3-0.6B (Q4_K_M)</text>
+<text x="38" y="112" class="font" font-size="11" fill="#8b949e">tg64 mean vs llama.cpp 7874988b4</text>
+<rect x="322" y="83" width="286" height="10" rx="4" fill="#21262d"/>
+<rect x="322" y="83" width="286.0" height="10" rx="4" fill="#22d3ee"/>
+<text x="622" y="92" class="mono" font-size="11.5" font-weight="700" fill="#f0f6fc">642.45 tok/s</text>
+<rect x="322" y="104" width="286" height="10" rx="4" fill="#21262d"/>
+<rect x="322" y="104" width="221.2" height="10" rx="4" fill="#64748b"/>
+<text x="622" y="113" class="mono" font-size="11.5" fill="#8b949e">496.89 tok/s</text>
+<rect x="722" y="87" width="80" height="26" rx="6" fill="rgba(16,185,129,0.14)" stroke="#10b981" stroke-width="1"/>
+<text x="762.0" y="104" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#34d399">+29.3%</text>
+<rect x="24" y="142" width="792" height="64" rx="8" fill="#161b22" stroke="#262c36"/>
+<text x="38" y="167" class="font" font-size="13" font-weight="600" fill="#f0f6fc">Qwen3.5-2B (Q4_K_M, GDN)</text>
+<text x="38" y="186" class="font" font-size="11" fill="#8b949e">tg64 mean vs llama.cpp 7874988b4</text>
+<rect x="322" y="157" width="286" height="10" rx="4" fill="#21262d"/>
+<rect x="322" y="157" width="286.0" height="10" rx="4" fill="#22d3ee"/>
+<text x="622" y="166" class="mono" font-size="11.5" font-weight="700" fill="#f0f6fc">299.46 tok/s</text>
+<rect x="322" y="178" width="286" height="10" rx="4" fill="#21262d"/>
+<rect x="322" y="178" width="221.5" height="10" rx="4" fill="#64748b"/>
+<text x="622" y="187" class="mono" font-size="11.5" fill="#8b949e">231.91 tok/s</text>
+<rect x="722" y="161" width="80" height="26" rx="6" fill="rgba(16,185,129,0.14)" stroke="#10b981" stroke-width="1"/>
+<text x="762.0" y="178" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#34d399">+29.1%</text>
+<rect x="24" y="216" width="792" height="64" rx="8" fill="#161b22" stroke="#262c36"/>
+<text x="38" y="241" class="font" font-size="13" font-weight="600" fill="#f0f6fc">Gemma 4 E2B (Q4_K_M)</text>
+<text x="38" y="260" class="font" font-size="11" fill="#8b949e">tg128 mean vs llama.cpp tg64</text>
+<rect x="322" y="231" width="286" height="10" rx="4" fill="#21262d"/>
+<rect x="322" y="231" width="286.0" height="10" rx="4" fill="#22d3ee"/>
+<text x="622" y="240" class="mono" font-size="11.5" font-weight="700" fill="#f0f6fc">262.10 tok/s</text>
+<rect x="322" y="252" width="286" height="10" rx="4" fill="#21262d"/>
+<rect x="322" y="252" width="211.9" height="10" rx="4" fill="#64748b"/>
+<text x="622" y="261" class="mono" font-size="11.5" fill="#8b949e">194.21 tok/s</text>
+<rect x="722" y="235" width="80" height="26" rx="6" fill="rgba(16,185,129,0.14)" stroke="#10b981" stroke-width="1"/>
+<text x="762.0" y="252" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#34d399">+35.0%</text>
+<rect x="24" y="290" width="792" height="64" rx="8" fill="#161b22" stroke="#262c36"/>
+<text x="38" y="315" class="font" font-size="13" font-weight="600" fill="#f0f6fc">Gemma 4 E4B (Q4_K_M)</text>
+<text x="38" y="334" class="font" font-size="11" fill="#8b949e">tg128 mean vs llama.cpp tg64</text>
+<rect x="322" y="305" width="286" height="10" rx="4" fill="#21262d"/>
+<rect x="322" y="305" width="286.0" height="10" rx="4" fill="#22d3ee"/>
+<text x="622" y="314" class="mono" font-size="11.5" font-weight="700" fill="#f0f6fc">157.89 tok/s</text>
+<rect x="322" y="326" width="286" height="10" rx="4" fill="#21262d"/>
+<rect x="322" y="326" width="192.8" height="10" rx="4" fill="#64748b"/>
+<text x="622" y="335" class="mono" font-size="11.5" fill="#8b949e">106.46 tok/s</text>
+<rect x="722" y="309" width="80" height="26" rx="6" fill="rgba(16,185,129,0.14)" stroke="#10b981" stroke-width="1"/>
+<text x="762.0" y="326" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#34d399">+48.3%</text>
+<rect x="24" y="364" width="792" height="64" rx="8" fill="#161b22" stroke="#262c36"/>
+<text x="38" y="389" class="font" font-size="13" font-weight="600" fill="#f0f6fc">Bonsai 27B AR (PTQ1_0)</text>
+<text x="38" y="408" class="font" font-size="11" fill="#8b949e">tg128 mean vs PrismML 43f31f4 tg64</text>
+<rect x="322" y="379" width="286" height="10" rx="4" fill="#21262d"/>
+<rect x="322" y="379" width="286.0" height="10" rx="4" fill="#22d3ee"/>
+<text x="622" y="388" class="mono" font-size="11.5" font-weight="700" fill="#f0f6fc">70.52 tok/s</text>
+<rect x="322" y="400" width="286" height="10" rx="4" fill="#21262d"/>
+<rect x="322" y="400" width="252.5" height="10" rx="4" fill="#64748b"/>
+<text x="622" y="409" class="mono" font-size="11.5" fill="#8b949e">62.25 tok/s</text>
+<rect x="722" y="383" width="80" height="26" rx="6" fill="rgba(16,185,129,0.14)" stroke="#10b981" stroke-width="1"/>
+<text x="762.0" y="400" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#34d399">+13.3%</text>
+<rect x="24" y="438" width="792" height="64" rx="8" fill="#161b22" stroke="#262c36"/>
+<text x="38" y="463" class="font" font-size="13" font-weight="600" fill="#f0f6fc">Bonsai 27B +MTP-3 (64 tok)</text>
+<text x="38" y="482" class="font" font-size="11" fill="#8b949e">Same-build MTP vs AR stream (64/64 exact)</text>
+<rect x="322" y="453" width="286" height="10" rx="4" fill="#21262d"/>
+<rect x="322" y="453" width="286.0" height="10" rx="4" fill="#22d3ee"/>
+<text x="622" y="462" class="mono" font-size="11.5" font-weight="700" fill="#f0f6fc">89.00 tok/s</text>
+<rect x="322" y="474" width="286" height="10" rx="4" fill="#21262d"/>
+<rect x="322" y="474" width="250.8" height="10" rx="4" fill="#64748b"/>
+<text x="622" y="483" class="mono" font-size="11.5" fill="#8b949e">78.06 tok/s</text>
+<rect x="722" y="457" width="80" height="26" rx="6" fill="rgba(16,185,129,0.14)" stroke="#10b981" stroke-width="1"/>
+<text x="762.0" y="474" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#34d399">+14.0%</text>
+<rect x="24" y="512" width="792" height="64" rx="8" fill="#161b22" stroke="#262c36"/>
+<text x="38" y="537" class="font" font-size="13" font-weight="600" fill="#f0f6fc">Qwen3-30B-A3B (MoE offload)</text>
+<text x="38" y="556" class="font" font-size="11" fill="#8b949e">tg64 mean vs llama-bench -fitt 1024</text>
+<rect x="322" y="527" width="286" height="10" rx="4" fill="#21262d"/>
+<rect x="322" y="527" width="286.0" height="10" rx="4" fill="#22d3ee"/>
+<text x="622" y="536" class="mono" font-size="11.5" font-weight="700" fill="#f0f6fc">41.67 tok/s</text>
+<rect x="322" y="548" width="286" height="10" rx="4" fill="#21262d"/>
+<rect x="322" y="548" width="219.8" height="10" rx="4" fill="#64748b"/>
+<text x="622" y="557" class="mono" font-size="11.5" fill="#8b949e">32.03 tok/s</text>
+<rect x="722" y="531" width="80" height="26" rx="6" fill="rgba(16,185,129,0.14)" stroke="#10b981" stroke-width="1"/>
+<text x="762.0" y="548" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#34d399">+30.1%</text>
+<rect x="24" y="586" width="792" height="64" rx="8" fill="#161b22" stroke="#262c36"/>
+<text x="38" y="611" class="font" font-size="13" font-weight="600" fill="#f0f6fc">Clover-35B-A3B (--chatml)</text>
+<text x="38" y="630" class="font" font-size="11" fill="#8b949e">16-step IQ3_S decode vs initial baseline</text>
+<rect x="322" y="601" width="286" height="10" rx="4" fill="#21262d"/>
+<rect x="322" y="601" width="286.0" height="10" rx="4" fill="#22d3ee"/>
+<text x="622" y="610" class="mono" font-size="11.5" font-weight="700" fill="#f0f6fc">15.42 tok/s</text>
+<rect x="322" y="622" width="286" height="10" rx="4" fill="#21262d"/>
+<rect x="322" y="622" width="163.2" height="10" rx="4" fill="#64748b"/>
+<text x="622" y="631" class="mono" font-size="11.5" fill="#8b949e">8.80 tok/s</text>
+<rect x="722" y="605" width="80" height="26" rx="6" fill="rgba(16,185,129,0.14)" stroke="#10b981" stroke-width="1"/>
+<text x="762.0" y="622" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#34d399">+75.2%</text>
+</svg>

@@ -23,6 +23,10 @@ Scoped to single-GPU consumer hardware, `fusionrt` structures a few core layers 
 
 ## Benchmarks
 
+![fusionrt Decode Throughput](docs/benchmarks_decode.svg)
+
+![fusionrt Prefill and Sampling Throughput](docs/benchmarks_prefill_kv.svg)
+
 Measured on a single RTX 5070 Ti Laptop GPU (`sm_120`, 12 GB VRAM, CUDA 13.4, Windows WDDM) using `F16` KV cache, `ubatch=512`, CUDA Graph enabled, and idle-GPU multi-run means. `Qwen3-0.6B` and `Qwen3.5-2B` use `pp2048 / tg64` (3-run means on `main` `0c12d21`); `Gemma 4 E4B/E2B` and `Ternary-Bonsai-2.5-27B` use `pp2048 / tg128` (5-run means on the integrated `0c12d21` codebase); `Qwen3-30B-A3B` (`17.3 GiB` MoE exceeding VRAM) uses `pp512 / tg64` (5-run means, with `llama-bench` using `-fitt 1024 -fitc 2048` at `pp2048 / tg64` while `fusionrt` places experts via `inferpeak` calibration). `Ternary-Bonsai-2.5-27B` is compared against `PrismML llama.cpp` (`43f31f4`); the remaining models are compared against upstream `llama.cpp` (`7874988b4`).
 
 | Model | Baseline | Baseline (tok/s) | `fusionrt` (tok/s) | Delta (prefill / decode) |
@@ -34,7 +38,19 @@ Measured on a single RTX 5070 Ti Laptop GPU (`sm_120`, 12 GB VRAM, CUDA 13.4, Wi
 | `Qwen3-30B-A3B` (`Q4_K_M`, MoE offload, `pp512 / tg64`) | `llama.cpp` `7874988b4` (`pp2048`) | 647.07 / 32.03 | 184.91 / 41.67 | mixed `pp` / +30.1% decode |
 | `Ternary-Bonsai-2.5-27B` (`PTQ1_0`, `pp2048 / tg128`) | `PrismML llama.cpp` `43f31f4` (`tg64`) | 1215.66 / 62.25 | 1429.27 / 70.52 | +17.6% / +13.3% |
 
-Additional measured points on the same integrated `0c12d21` build: `Bonsai 27B` with `--spec-mtp --draft-tokens 3` (64-token stream) speeds up from `78.06` to `89.00 tok/s` (`54.2%` acceptance, `64/64` token parity); `Gemma 4 E4B` stochastic decoding (`--temp 0.7 --top-k 40`) improves from `82.97` to `98.78 tok/s` (`+19.1%`, `128/128` token parity) via device-side `topk_f32`; `Qwen3-30B-A3B` reaches `41.65` (`Q8_0` KV) and `41.77 tok/s` (`K8V4` KV) decode means.
+### Extended models, quantization variants, multimodal, and backends (`0c12d21`)
+
+| Model / Variant | Mode / Backend / KV | Measured Throughput / Parity |
+| :--- | :--- | :--- |
+| `Qwen3VL-4B-Instruct` (`Q4_K_M`) | CUDA `F16` KV (`pp512 / tg64`), `--mmproj-F16 --chatml` | `7306.25 / 194.06 tok/s` mean (`64/64` greedy match vs `llama.cpp`), vision Q&A `537.07 / 138.31 tok/s` |
+| `Qwen3.5-2B` (`Q6_K`, `UD-Q4_K_XL`, `mmproj-F32`) | CUDA `F16` KV (`pp512 / tg64`) & image Q&A | `Q6_K`: `13956.94 / 289.60`, `UD-Q4_K_XL`: `16295.57 / 327.01 tok/s`, `--mmproj`: `286.67 / 188.84 tok/s` |
+| `Qwen3-0.6B` (`Q4_K_M`, all CUDA KV dtypes) | CUDA `pp512 / tg64` 5-run mean & `temp=0.7` GPU Top-K | `F16` `42662 / 768.9`, `K8V4` `42205 / 754.9`, `Q8_0` `41819 / 749.8`, `BF16` `40027 / 739.3`, `FP8` `40406 / 736.6`, `K4V4` `42052 / 730.4`; GPU Top-K `261.93` vs `238.69 tok/s` (`+9.7%`, `128/128`) |
+| `Qwen3-0.6B` (`Q4_K_M`, Vulkan backend) | Vulkan `pp512 / tg64` (`F16`) & `pp128 / tg32` (`Q8_0`/`BF16`/`K8V4`) | `F16`: `22468.67 / 494.70 tok/s`, `Q8_0`: `531.49`, `BF16`: `438.31`, `K8V4`: `420.11 tok/s` |
+| `Gemma 4 E4B` (`Q4_K_M`, Vision & Top-K) | CUDA `--mmproj-F16` & stochastic `temp=0.7 --top-k 40` | Vision Q&A `292.40 / 61.61 tok/s`; GPU Top-K `98.78` vs CPU `82.97 tok/s` (`+19.1%`, `128/128` exact) |
+| `Ternary-Bonsai-2.5-27B` (`MTP-3` & Vision) | `--spec-mtp --draft-tokens 3` (64 tok) & `--mmproj-Q8_0 --chatml` | MTP-3 `89.00` vs AR `78.06 tok/s` (`+14.0%`, `54.2%` accept, `64/64` exact); vision `392.69 / 63.08 tok/s` |
+| `Qwen3-30B-A3B` (`Q4_K_M`, compressed KV) | CUDA `pp512 / tg64` 5-run mean | `Q8_0` KV `185.36 / 41.65 tok/s` (`median 41.82`), `K8V4` KV `188.71 / 41.77 tok/s` |
+| `Clover-35B-A3B-Preview` (`IQ3_S`) | CUDA `--chatml --kv-dtype f16` (16-step cold-expert + prefix graph) | `11.61` prefill / `15.42 tok/s` decode (vs `8.8 tok/s` initial baseline); `--block-diffusion` validated |
+| `Qwen3.8-27B-CRACK-IQ2_M` | WSL2 (`q8_0` KV, 128 ctx / `31.8K`) vs Windows 12 GB WDDM | WSL2 `5.15 tok/s` (`31.8K` `7.74 tok/s`); Windows cleanly rejects (`9.77 GiB` budget < `10.17 GiB`) pending `--fit` |
 
 ## Scope and current state
 
