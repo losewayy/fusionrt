@@ -99,7 +99,7 @@ void test_vk_native_matmul(VkContext& vk
 #undef VULKAN_CODEC_TEST_FORMAT
     };
     constexpr int max_rows = 64, n = 37;
-    const bool coop = vk.supports_coopmat() && vk.subgroup_size() == 32;
+    const bool coop = vk.supports_coopmat() && vk.info().has_16bit_storage;
     auto& arena = vk.scratch_arena();
     for (const DType type : types) {
         const auto mark = arena.mark();
@@ -132,17 +132,24 @@ void test_vk_native_matmul(VkContext& vk
                                  std::span(reference).first(length), tolerance);
             };
             check(nullptr, m > 8 ? "matmul/gemm_quant_prefill.spv" : nullptr, 2e-5);
-            if (m == 1 && vk.info().can_require_subgroup32)
+            const char* packed = type == DType::BF16 ? "gemv_vec4_bf16.spv" :
+                type == DType::F8_E4M3 ? "gemv_vec4_fp8_e4m3.spv" :
+                type == DType::F8_E5M2 ? "gemv_vec4_fp8_e5m2.spv" : nullptr;
+            if (m <= 8 && packed && vk.info().has_subgroup_arithmetic && vk.subgroup_size() >= 16)
+                check(&vk, packed, 2e-5);
+            else if (m == 1 && vk.info().can_require_subgroup32)
                 check(&vk, nullptr, 2e-5);
-            if (m >= 16 && coop) {
+            const bool int8 = vk.supports_int8_coopmat() && m <= 32 && vk.info().has_subgroup_arithmetic &&
+                (type == DType::Q8_0 || type == DType::Q8_K);
+            if (m >= 16 && (coop || int8)) {
                 const bool tensor = vk.info().has_tensor_matmul && detail::tensor_matmul_format(type);
                 const char* shader = vk.info().has_tensor_fp16_acc ? "matmul/gemm_tensor_quant_checked_fp16.spv"
                                                                  : "matmul/gemm_tensor_quant.spv";
-                const bool int8 = !tensor && m <= 32 && vk.info().has_subgroup_arithmetic && vk.info().coop_mat.int8_in_int32_acc &&
-                    (type == DType::Q8_0 || type == DType::Q8_K);
-                check(&vk, tensor ? shader : int8 ? "matmul/gemm_coopmat_int8.spv" : "matmul/gemm_coopmat_quant.spv",
-                      int8 ? 9e-3 : 2e-3);
-                if (int8) std::cout << "  [PASS] Vulkan INT8 CoopMat prefill " << dtype_name(type) << " M=" << m << '\n';
+                const char* bf16 = type == DType::BF16 && vk.info().has_bf16_tensor_matmul && k % 32 == 0 ?
+                    "matmul/gemm_tensor_quant_bf16.spv" : nullptr;
+                check(&vk, bf16 ? bf16 : tensor ? shader : int8 ? "matmul/gemm_coopmat_int8.spv" : "matmul/gemm_coopmat_quant.spv",
+                      int8 && !tensor ? 9e-3 : 2e-3);
+                if (int8 && !tensor) std::cout << "  [PASS] Vulkan INT8 CoopMat prefill " << dtype_name(type) << " M=" << m << '\n';
             }
         }
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -235,6 +242,24 @@ void test_vk_attention_precision(VkContext& vk) {
             require_vk_close(type, "Vulkan FA prefill", {p_actual.data<float>(), expected.size()}, expected, tolerance);
             require_vk_close(type, "Vulkan FA decode", {d_actual.data<float>(), q_width},
                              std::span(expected).last(q_width), tolerance);
+            if (vk.info().can_require_subgroup32 && vk.info().has_subgroup_arithmetic &&
+                (type == DType::BF16 || type == DType::F8_E4M3)) {
+                VkBatchDispatch packed{"sequence/flash_attention_decode_packed.spv", nq, 1, 1,
+                    {q.slice_dim0(length - 1, 1), key, value, decode, step}, &d, sizeof(d)};
+                packed.specialization = type == DType::F8_E4M3 ? 1u : 0u;
+                vk.dispatch_single(packed);
+                const auto result = vk.download(decode);
+                require_vk_close(type, "Vulkan packed decode", {result.data<float>(), q_width},
+                                 std::span(expected).last(q_width), tolerance);
+            }
+            if (type == DType::F16 && vk.supports_coopmat() && vk.info().has_16bit_storage) {
+                VkBatchDispatch khr{"sequence/flash_attention_prefill_khr.spv", nq, (rows + 15) / 16, 1,
+                    {q.slice_dim0(start, rows), key, value, prefill}, &p, sizeof(p)};
+                khr.specialization = hd;
+                vk.dispatch_single(khr);
+                const auto result = vk.download(prefill);
+                require_vk_close(type, "Vulkan KHR attention", {result.data<float>(), expected.size()}, expected, 1e-3);
+            }
         }
         arena.reset(mark);
     }

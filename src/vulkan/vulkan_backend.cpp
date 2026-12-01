@@ -179,14 +179,31 @@ VkDeviceInfo query_vk_device_info(VkInstance instance, VkPhysicalDevice phys, ui
         }
     }
 
-    info.has_fp16_int8 = has_device_ext(phys, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
-    info.has_16bit_storage = has_device_ext(phys, VK_KHR_16BIT_STORAGE_EXTENSION_NAME);
-    info.has_8bit_storage = has_device_ext(phys, VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
-    info.has_coop_matrix = has_device_ext(phys, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    VkPhysicalDevice16BitStorageFeatures storage16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+    VkPhysicalDeviceVulkan12Features core12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &storage16};
+    VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &core12};
+    vkGetPhysicalDeviceFeatures2(phys, &features);
+    info.has_shader_float16 = core12.shaderFloat16;
+    info.has_shader_int8 = core12.shaderInt8;
+    info.has_fp16_int8 = info.has_shader_float16 && info.has_shader_int8;
+    info.has_16bit_storage = storage16.storageBuffer16BitAccess;
+    info.has_8bit_storage = core12.storageBuffer8BitAccess;
+    const auto coopmat_disabled = std::getenv("FUSIONRT_VK_DISABLE_COOPMAT");
+    info.has_coop_matrix = !(coopmat_disabled && std::string_view(coopmat_disabled) == "1") &&
+        has_device_ext(phys, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
 
     // This Radeon 610M driver advertises CoopMat but crashes during pipeline creation.
     const bool broken_coop = driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY && p.deviceID == 0x164e;
     if (broken_coop) info.has_coop_matrix = false;
+    if (info.has_coop_matrix) {
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+        VkPhysicalDeviceCooperativeMatrixPropertiesKHR properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR};
+        VkPhysicalDeviceFeatures2 query_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &cm_features};
+        VkPhysicalDeviceProperties2 query_properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &properties};
+        vkGetPhysicalDeviceFeatures2(phys, &query_features);
+        vkGetPhysicalDeviceProperties2(phys, &query_properties);
+        info.has_coop_matrix = cm_features.cooperativeMatrix && core12.vulkanMemoryModel && (properties.cooperativeMatrixSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT);
+    }
     if (info.has_coop_matrix) {
         auto fn = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
             vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
@@ -225,7 +242,9 @@ VkDeviceInfo query_vk_device_info(VkInstance instance, VkPhysicalDevice phys, ui
 #else
     const bool has_bfloat16_extension = false;
 #endif
-    info.has_tensor_matmul = info.coop_mat.supported && info.can_require_subgroup32 &&
+    const auto nv_coopmat_disabled = std::getenv("FUSIONRT_VK_DISABLE_NV_COOPMAT");
+    info.has_tensor_matmul = !(nv_coopmat_disabled && std::string_view(nv_coopmat_disabled) == "1") &&
+        info.coop_mat.supported && info.can_require_subgroup32 &&
         info.has_fp16_int8 && info.has_16bit_storage && info.has_8bit_storage &&
         has_device_ext(phys, VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME) &&
         has_device_ext(phys, VK_NV_COOPERATIVE_MATRIX_DECODE_VECTOR_EXTENSION_NAME) &&
@@ -390,9 +409,6 @@ void VkContext::create_instance_and_device(uint32_t device_index) {
     qci.pQueuePriorities = &prio;
 
     std::vector<const char*> exts;
-    if (info_.has_fp16_int8) exts.push_back(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
-    if (info_.has_16bit_storage) exts.push_back(VK_KHR_16BIT_STORAGE_EXTENSION_NAME);
-    if (info_.has_8bit_storage) exts.push_back(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
     if (info_.has_coop_matrix) exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
 
     VkPhysicalDeviceVulkan13Features feat13{};
@@ -413,12 +429,15 @@ void VkContext::create_instance_and_device(uint32_t device_index) {
     VkPhysicalDeviceVulkan12Features feat12{};
     feat12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     feat12.pNext = &feat13;
-    feat12.shaderFloat16 = info_.has_fp16_int8 ? VK_TRUE : VK_FALSE;
-    feat12.shaderInt8 = info_.has_fp16_int8 ? VK_TRUE : VK_FALSE;
+    VkPhysicalDeviceVulkan12Features available12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceFeatures2 query12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &available12};
+    vkGetPhysicalDeviceFeatures2(phys_, &query12);
+    feat12.shaderFloat16 = info_.has_shader_float16;
+    feat12.shaderInt8 = info_.has_shader_int8;
     feat12.storageBuffer8BitAccess = info_.has_8bit_storage ? VK_TRUE : VK_FALSE;
-    feat12.uniformAndStorageBuffer8BitAccess = info_.has_8bit_storage ? VK_TRUE : VK_FALSE;
-    feat12.vulkanMemoryModel = VK_TRUE;
-    feat12.vulkanMemoryModelDeviceScope = VK_TRUE;
+    feat12.uniformAndStorageBuffer8BitAccess = available12.uniformAndStorageBuffer8BitAccess;
+    feat12.vulkanMemoryModel = available12.vulkanMemoryModel;
+    feat12.vulkanMemoryModelDeviceScope = available12.vulkanMemoryModelDeviceScope;
 
     VkPhysicalDevice16BitStorageFeatures feat16{};
     feat16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
@@ -971,8 +990,8 @@ const VkPipelineEntry& VkContext::get_pipeline_with_specialization(const std::st
     const bool require_subgroup32 = shader_name == "gemm_coopmat.comp" ||
         shader_name == "matmul/gemm_coopmat_int8.spv" ||
         shader_name == "matmul/pack_dot_activation.spv" || shader_name == "matmul/gemv_codec_dot.spv" ||
-        shader_name == "matmul/gemv_codec_dot_ptq_planes.spv" || shader_name == "matmul/gemm_coopmat_quant_ptq_planes.spv" ||
-        ((shader_name == "gemv_vec4.comp" || shader_name == "gemv_vec4_bf16.spv") && specialization.value_or(0) == 1) ||
+        shader_name == "matmul/gemv_codec_dot_ptq_planes.spv" || shader_name.starts_with("matmul/gemm_coopmat_quant") ||
+        (shader_name.starts_with("gemv_vec4") && specialization.value_or(0) == 1) ||
         ((shader_name == "matmul/gemv_quant_k.spv" || shader_name == "matmul/gemv_quant_k_storage16.spv") &&
          (specialization.value_or(0) & detail::gemv_subgroup_flag) != 0) ||
         shader_name.starts_with("matmul/gemv_kblock") ||
@@ -981,8 +1000,10 @@ const VkPipelineEntry& VkContext::get_pipeline_with_specialization(const std::st
         shader_name.starts_with("matmul/gemm_tensor_quant") ||
         shader_name.starts_with("matmul/gemm_tensor_panel") ||
         shader_name == "sequence/gdn_chunk_bf16.spv" || shader_name == "sequence/gdn_normalize.spv" ||
-        shader_name == "sequence/flash_attention_prefill_tensor.spv" ||
-        std::filesystem::path(shader_name).filename() == "flash_attention_prefill_f16.spv";
+        shader_name.starts_with("sequence/flash_attention_prefill_tensor") ||
+        shader_name.starts_with("sequence/flash_attention_prefill_khr") ||
+        shader_name.starts_with("sequence/flash_attention_prefill_f16") ||
+        shader_name.starts_with("sequence/flash_attention_decode_packed");
     if (require_subgroup32 && !info_.can_require_subgroup32)
         throw std::runtime_error("Vulkan shader requires subgroup size 32: " + shader_name);
     VkPipelineEntry entry;

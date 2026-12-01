@@ -95,6 +95,8 @@ public:
 #endif
 
 #ifdef FUSIONRT_ENABLE_VULKAN
+    // Configure paged prefix slots before loading the Vulkan model.
+    void set_num_slots(VkContext&, int count);
     void set_moe_gpu_experts(VkContext&, int count);
     void enable_native_mtp(VkContext&, bool enabled);
     bool has_native_mtp(const VkContext&) const;
@@ -133,6 +135,7 @@ private:
 #ifdef FUSIONRT_ENABLE_VULKAN
     std::shared_ptr<VulkanModelRuntime> vulkan_;
     int vulkan_gpu_experts_ = -1;
+    int vulkan_slots_ = 0;
     bool vulkan_load_mtp_ = false;
 #endif
 };

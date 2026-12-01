@@ -1,5 +1,10 @@
 #version 450
-#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+
+#ifdef FP8_WEIGHTS
+#include "epilogue/float8.glsl"
+#endif
 
 // Vectorized vec4 subgroup-reduced GEMV/GEMM for M=1..8
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -7,6 +12,8 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(std430, binding = 0) readonly buffer XBuf { vec4 x[]; };
 #ifdef BF16_WEIGHTS
 layout(std430, binding = 1) readonly buffer WBuf { uvec2 packed_weights[]; };
+#elif defined(FP8_WEIGHTS)
+layout(std430, binding = 1) readonly buffer WBuf { uint packed_weights[]; };
 #else
 layout(std430, binding = 1) readonly buffer WBuf { vec4 w[]; };
 #endif
@@ -26,6 +33,10 @@ vec4 load_weight(uint index) {
     uvec2 packed = packed_weights[index];
     return uintBitsToFloat(uvec4(packed.x << 16u, packed.x & 0xffff0000u,
                                  packed.y << 16u, packed.y & 0xffff0000u));
+#elif defined(FP8_E4M3_WEIGHTS)
+    return fp8_unpack4(packed_weights[index], true);
+#elif defined(FP8_E5M2_WEIGHTS)
+    return fp8_unpack4(packed_weights[index], false);
 #else
     return w[index];
 #endif

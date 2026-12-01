@@ -12,6 +12,8 @@ struct VulkanLoadHooks {
     std::function<void(const DenseGQAConfig&, DType)> allocate_dense;
     std::function<void(const GatedDeltaNetConfig&, int)> allocate_gdn;
     std::function<void(int)> share_dense;
+    int slots = 0;
+    std::function<void(int, const Tensor&)> allocate_page_table;
 };
 
 struct VulkanDenseWeights {

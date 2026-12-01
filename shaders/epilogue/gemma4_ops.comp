@@ -148,6 +148,8 @@ float kv_source(uint i, bool value, uint v_base, float v_inv) {
     return value ? a[v_base + i] * v_inv : head[i];
 }
 
+#define KV_PAGE_BINDING 8
+#include "../sequence/kv_page.glsl"
 #include "../sequence/kv_append_extra.glsl"
 
 void rotary_and_cache() {
@@ -211,7 +213,7 @@ void rotary_and_cache() {
         v_inv = inversesqrt(sum_group(v_sq) / float(pc.head_dim) + pc.eps);
     }
 
-    uint entry = uint(pos) * uint(pc.num_kv_heads) + uint(h - pc.num_q_heads);
+    uint entry = kv_physical_token(uint(pos)) * uint(pc.num_kv_heads) + uint(h - pc.num_q_heads);
     if (pc.kv_dtype == 0) {
         for (int i = lane; i < pc.head_dim; i += 64) {
             k_cache[entry * dim + i] = floatBitsToUint(head[i]);

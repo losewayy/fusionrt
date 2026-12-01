@@ -634,13 +634,14 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
 #else
             const int vk_dev = vk_device.value_or(0);
             if (vk_dev < 0) throw std::invalid_argument("Expected --vk-device >= 0");
-            if (placement.cuda_only || slots != 1 || !route_trace_path.empty())
-                throw std::invalid_argument("KV budgets, CPU thread settings, multiple slots and MoE route tracing require CUDA");
+            if (placement.cuda_only || !route_trace_path.empty())
+                throw std::invalid_argument("KV budgets, CPU thread settings and MoE route tracing require CUDA");
             if (graph.value_or(false)) std::clog << "--graph requested, using eager decoding on Vulkan\n";
             VkContext ctx(static_cast<uint32_t>(vk_dev), 0, 0);
             ctx.set_kv_dtype(kv_dtype);
             ctx.set_device_profile(load_cli_profile(profile, elastic_vram, ctx.device_identity()));
             FusionModel model(placement.configure());
+            model.set_num_slots(ctx, slots);
             model.set_moe_gpu_experts(ctx, placement.experts);
             model.enable_native_mtp(ctx, speculative.mtp);
             BpeTokenizer tokenizer;

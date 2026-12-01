@@ -26,9 +26,25 @@ public:
     VulkanSessionManager() = default;
     VulkanSessionManager(const VulkanSessionManager&) = delete;
     VulkanSessionManager& operator=(const VulkanSessionManager&) = delete;
+    static constexpr int page_tokens = 128;
+    static int64_t storage_tokens(int logical, int slots) {
+        return slots ? (int64_t{logical} + page_tokens - 1) / page_tokens * page_tokens : logical;
+    }
+    void configure_slots(int count);
+    void allocate_page_table(VkContext&, int context, const Tensor& extra_cache);
+    int begin_slot(VkContext&, std::span<const int32_t> prompt, bool reuse);
+    void save_slot(VkContext&, std::span<const int32_t> tokens);
+    void checkpoint_slot(VkContext&, int tokens);
+    void discard_slot_tokens();
+    void prepare_pages(VkContext&, int first, int end);
+    const Tensor& page_table() const { return page_table_; }
+    std::vector<VkBufferCopy> page_regions(int first, int rows, VkDeviceSize stride, bool into_pages) const;
+    uint32_t page_refcount(uint32_t physical) const { return refs_.at(physical); }
+
     void allocate_dense(VkContext&, const DenseGQAConfig&, DType dtype = DType::F32, int source = -1);
     void allocate_gdn(VkContext&, const GatedDeltaNetConfig&, int conv_dim);
     void reset_kv_and_state_vulkan(VkContext&);
+    void reset_gdn_from(VkContext&, size_t first) const;
     void start_turn(VkContext&, const VulkanModelWeights&, bool fresh_prompt, bool full_reset);
     void snapshot_gdn_state(VkContext&, size_t first, size_t end) const;
     void restore_gdn_state(VkContext&, size_t first, size_t end) const;
@@ -45,6 +61,23 @@ private:
     void reset_state(VkContext&, std::span<const VulkanDenseKv>) const;
     RuntimeElasticityController::Memory memory_headroom(VkContext&);
     void copy_gdn_state(VkContext&, size_t first, size_t end, bool restore) const;
+    struct Slot {
+        std::vector<int32_t> tokens;
+        std::vector<uint32_t> pages;
+        std::vector<VulkanGdnCheckpoint> gdn, prefix_gdn;
+        int prefix_tokens = 0;
+        uint64_t recently_used = 0;
+    };
+    void trim_slot(Slot&, size_t pages);
+    void clear_pages();
+    void copy_page(VkContext&, uint32_t from, uint32_t to) const;
+    void copy_slot_gdn(VkContext&, std::span<const VulkanGdnCheckpoint>, bool restore) const;
+    std::vector<Slot> slots_;
+    std::vector<uint32_t> refs_, free_pages_;
+    Tensor page_table_, extra_cache_;
+    size_t active_ = 0;
+    uint64_t access_clock_ = 0;
+    bool table_dirty_ = true;
     std::vector<VulkanDenseKv> dense_kv_;
     std::vector<VulkanGdnState> gdn_states_;
     RuntimeElasticityController elasticity_;

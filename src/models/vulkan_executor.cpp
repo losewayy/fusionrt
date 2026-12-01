@@ -40,7 +40,7 @@ void execute_batch(VkContext& ctx, VulkanDispatch::Batch& batch) {
         if (kind.starts_with("flash_attention_prefill")) {
             std::memcpy(&attention, d.push_data, sizeof(attention));
             name += "_hd" + std::to_string(attention.head_dim) + "_m" + std::to_string(attention.M);
-        } else if (kind == "flash_attention_decode") {
+        } else if (kind.starts_with("flash_attention_decode")) {
             vk_ops::PushFaDecode shape{};
             std::memcpy(&shape, d.push_data, sizeof(shape));
             attention = {1, shape.num_q_heads, shape.num_kv_heads, shape.head_dim, shape.kv_len - 1,
@@ -287,6 +287,7 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
         throw std::invalid_argument("Vulkan greedy output must hold one token per logit row");
     const bool decode = rows == 1 && mode == ForwardMode::Trunk && compute_logits && embeds.empty() && !ctx.op_trace();
     const bool greedy = !greedy_ids.empty();
+    sessions_.prepare_pages(ctx, start_pos, start_pos + rows);
     if (decode && greedy == decode_replay_is_greedy_ && decode_replay_.available()) {
         if (greedy) {
             if (ctx.replay_readback(decode_replay_, tokens.front(), start_pos, std::as_writable_bytes(greedy_ids)))
@@ -310,6 +311,7 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
 
     VulkanDispatch::Batch batch{ctx};
     batch.dummy = weights_.dummy();
+    batch.page_table = sessions_.page_table();
     batch.hadamard_signs = &weights_.hadamard_signs();
     batch.ptq_planes = &weights_.ptq_planes();
     if (weights_.hadamard_width()) batch.rotated = scratch(weights_.hadamard_width());
@@ -342,7 +344,7 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
         VulkanDispatch::MtpScratch input{scratch(hidden), scratch(hidden), scratch(2 * hidden)};
         if (!start_pos) ctx.zero_buffers(std::span{&input.seed, 1});
         VulkanDispatch::append_mtp_input(batch, nextn, input, embedded, hidden_a, rows, hidden,
-                                         start_pos, chained, cfg.dense.rms_norm_eps);
+                                         start_pos, chained, cfg.dense.rms_norm_eps, sessions_);
         arena.reset(embedding_mark);
     } else if (cfg.embed_scale != 1.0f) {
         VulkanDispatch::append_scale_add(batch, hidden_a, {}, hidden_a, rows, hidden, cfg.embed_scale, 0.f);
@@ -603,10 +605,11 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
         VulkanDispatch::append_norm(batch, *current, norm, *next, rows, hidden, cfg.dense.rms_norm_eps);
         if (batch.decode_args.vk_buffer) {
             VulkanDispatch::append_store_token_row(batch, *next, nextn.trunk_hidden, hidden);
+        } else if (mtp) {
+            VulkanDispatch::append_copy(batch, *next, nextn.draft_hidden, {{0, 0, next->nbytes()}});
         } else {
-            const auto offset = mtp ? 0 : static_cast<VkDeviceSize>(start_pos) * hidden * sizeof(float);
-            VulkanDispatch::append_copy(batch, *next, mtp ? nextn.draft_hidden : nextn.trunk_hidden,
-                                        {{0, offset, next->nbytes()}});
+            VulkanDispatch::append_copy(batch, *next, nextn.trunk_hidden,
+                sessions_.page_regions(start_pos, rows, static_cast<VkDeviceSize>(hidden) * sizeof(float), true));
         }
     }
     Tensor logits;
@@ -662,7 +665,7 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
 
 std::vector<float> VulkanExecutor::prefill_vulkan(VkContext& ctx, std::span<const int32_t> tokens, int start_pos,
                                                  const GenerationOptions& options, int& prefilled, bool compute_logits,
-                                                 std::span<int32_t> greedy_id) {
+                                                 std::span<int32_t> greedy_id, int checkpoint_at) {
     const auto& cfg = weights_.config();
     const int hidden = static_cast<int>(weights_.embeddings().shape[1]);
     const auto cancel = [&] { return options.cancel && options.cancel->load(std::memory_order_relaxed); };
@@ -695,6 +698,7 @@ std::vector<float> VulkanExecutor::prefill_vulkan(VkContext& ctx, std::span<cons
             throw std::invalid_argument("Vulkan bidirectional span exceeds the available prefill batch");
 
     std::vector<float> logits;
+    if (checkpoint_at > 0 && checkpoint_at == start_pos) sessions_.checkpoint_slot(ctx, checkpoint_at);
     while (prefilled < static_cast<int>(tokens.size()) && !cancel()) {
         int rows = std::min(capacity, static_cast<int>(tokens.size()) - prefilled);
         for (const auto& span : options.inputs_embeds) {
@@ -702,11 +706,15 @@ std::vector<float> VulkanExecutor::prefill_vulkan(VkContext& ctx, std::span<cons
             const int end = span.start + static_cast<int>(span.host_rows.desc.shape[0]);
             if (end > prefilled + rows && span.start != prefilled) rows = span.start - prefilled;
         }
+        const int to_checkpoint = checkpoint_at - start_pos - prefilled;
+        if (to_checkpoint > 0) rows = std::min(rows, to_checkpoint);
         const bool predict = compute_logits && prefilled + rows == tokens.size();
         logits = forward_impl(ctx, tokens.subspan(prefilled, rows), start_pos + prefilled, predict,
                               options.inputs_embeds, prefilled, ForwardMode::Trunk,
                               predict ? greedy_id : std::span<int32_t>{});
         prefilled += rows;
+        if (checkpoint_at > 0 && start_pos + prefilled == checkpoint_at)
+            sessions_.checkpoint_slot(ctx, checkpoint_at);
     }
     return logits;
 }
@@ -767,10 +775,19 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     std::mt19937_64 rng(options.sampling.seed);
     const auto cancel = [&] { return options.cancel && options.cancel->load(std::memory_order_relaxed); };
     const int draft_context = draft ? draft->weights_.config().dense.max_seq_len : 0;
-    if (!cancel()) {
-        sessions_.start_turn(ctx, weights_, start_pos == 0, !keep_state);
-        if (speculative && draft && prompt_len < draft_context)
+    const bool reuse = !keep_state && options.reuse_prefix && options.inputs_embeds.empty();
+    const bool started = !cancel();
+    int cached = 0;
+    if (started) {
+        if (keep_state) sessions_.discard_slot_tokens();
+        else cached = sessions_.begin_slot(ctx, tokens, reuse);
+        sessions_.start_turn(ctx, weights_, start_pos == 0 && !cached, !keep_state && !cached);
+        // NextN catch-up restarts at token zero even when the trunk resumes.
+        if (cached && native_mtp) sessions_.reset_gdn_from(ctx, trunk_gdn_count());
+        if (speculative && draft && prompt_len < draft_context) {
+            draft->sessions_.begin_slot(*draft_ctx, tokens, false);
             draft->sessions_.start_turn(*draft_ctx, draft->weights_, true, true);
+        }
     }
 
     using Clock = std::chrono::steady_clock;
@@ -778,15 +795,21 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     int prefilled = 0;
     int32_t selected_id = -1;
     const auto greedy_id = greedy ? std::span(&selected_id, 1) : std::span<int32_t>{};
-    auto logits = prefill_vulkan(ctx, tokens, start_pos, options, prefilled, max_new_tokens > 0, greedy_id);
+    int checkpoint_at = 0;
+    if (reuse && sessions_.page_table().vk_buffer && sessions_.gdn_count() && prompt_len > 1) {
+        const int boundary = (prompt_len - 1) / VulkanSessionManager::page_tokens * VulkanSessionManager::page_tokens;
+        checkpoint_at = std::max(cached, boundary ? boundary : prompt_len - 1);
+    }
+    auto logits = prefill_vulkan(ctx, std::span(tokens).subspan(cached), start_pos + cached,
+                                 options, prefilled, max_new_tokens > 0, greedy_id, checkpoint_at);
     const auto tp1 = Clock::now();
     const double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
-    int pos = start_pos + prompt_len;
+    int pos = start_pos + cached + prefilled;
     int gen_count = 0;
     int decode_steps = 0;
-    bool cancelled = prefilled < prompt_len || cancel();
-    if (!cancelled && options.on_prefill) cancelled = !options.on_prefill(prompt_len, 0);
+    bool cancelled = cached + prefilled < prompt_len || cancel();
+    if (!cancelled && options.on_prefill) cancelled = !options.on_prefill(prompt_len, cached);
     const auto td0 = Clock::now();
     const auto remaining = [&] { return max_new_tokens - gen_count; };
     const auto emit = [&](int32_t id) {
@@ -985,6 +1008,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     }
     if (keep_state && gen_count && pos < start_pos + static_cast<int>(tokens.size())) decode(tokens.back(), false);
     cancelled = cancelled || cancel();
+    if (started && reuse && !cancelled) sessions_.save_slot(ctx, std::span(tokens).first(pos));
     const auto td1 = Clock::now();
     const double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
 

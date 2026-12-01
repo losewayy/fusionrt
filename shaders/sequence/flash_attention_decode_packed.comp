@@ -1,0 +1,88 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const bool FP8 = false;
+layout(std430, binding = 0) readonly buffer Q { vec4 q4[]; };
+layout(std430, binding = 0) readonly buffer Q2 { vec2 q2[]; };
+layout(std430, binding = 1) readonly buffer K { uint k_cache[]; };
+layout(std430, binding = 2) readonly buffer V { uint v_cache[]; };
+layout(std430, binding = 3) writeonly buffer O { vec4 o4[]; };
+layout(std430, binding = 3) writeonly buffer O2 { vec2 o2[]; };
+layout(std430, binding = 4) readonly buffer DecodeArgs { ivec2 token_and_pos; } step;
+#define KV_PAGE_BINDING 5
+#include "kv_page.glsl"
+#include "../epilogue/float8.glsl"
+
+layout(push_constant) uniform Push {
+    int num_q_heads, num_kv_heads, head_dim, kv_len, kv_dtype, window;
+    float scale;
+} pc;
+
+vec4 unpack_word(uint word) {
+    if (FP8) return fp8_unpack4(word, true);
+    return vec4(uintBitsToFloat(uvec2(word << 16u, word & 0xffff0000u)), 0.0, 0.0);
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, qh = gl_WorkGroupID.x;
+    const uint kvh = qh / uint(pc.num_q_heads / pc.num_kv_heads);
+    const uint groups = uint(pc.head_dim) / (FP8 ? 4u : 2u);
+    const uint stride = groups * uint(pc.num_kv_heads);
+    const uint length = uint(pc.kv_len < 0 ? step.token_and_pos.y + 1 : pc.kv_len);
+    const uint first = pc.window > 0 ? length - min(length, uint(pc.window)) : 0u;
+    const uint values = FP8 ? 4u : 8u;
+    vec4 query[values], acc[values];
+    [[unroll]] for (uint i = 0u; i < values; ++i) {
+        uint d = lane + 32u * i;
+        query[i] = vec4(0.0);
+        if (d < groups) {
+            uint index = qh * groups + d;
+            query[i] = (FP8 ? q4[index] : vec4(q2[index], 0.0, 0.0)) * pc.scale;
+        }
+        acc[i] = vec4(0.0);
+    }
+    float peak = uintBitsToFloat(0xff800000u), mass = 0.0;
+    for (uint t = first; t < length; t += 4u) {
+        const uint keys = min(4u, length - t);
+        uvec4 base = uvec4(0u);
+        [[unroll]] for (uint k = 0u; k < 4u; ++k)
+            if (k < keys) base[k] = kvh * groups + kv_physical_token(t + k) * stride;
+        vec4 dot_qk = vec4(0.0);
+        [[unroll]] for (uint i = 0u; i < values; ++i) {
+            uint d = lane + 32u * i;
+            if (d < groups) {
+                [[unroll]] for (uint k = 0u; k < 4u; ++k)
+                    if (k < keys) dot_qk[k] += dot(query[i], unpack_word(k_cache[base[k] + d]));
+            }
+        }
+        vec4 scores = subgroupAdd(dot_qk);
+        for (uint k = keys; k < 4u; ++k) scores[k] = uintBitsToFloat(0xff800000u);
+        const float next = max(peak, max(max(scores.x, scores.y), max(scores.z, scores.w)));
+        const float retain = mass > 0.0 ? exp(peak - next) : 0.0;
+        const vec4 weights = exp(scores - next);
+        mass = retain * mass + dot(weights, vec4(1.0));
+        peak = next;
+        [[unroll]] for (uint i = 0u; i < values; ++i) {
+            uint d = lane + 32u * i;
+            if (d < groups) {
+                vec4 result = retain * acc[i];
+                [[unroll]] for (uint k = 0u; k < 4u; ++k)
+                    if (k < keys) result += weights[k] * unpack_word(v_cache[base[k] + d]);
+                acc[i] = result;
+            }
+        }
+    }
+    const float inv = mass > 0.0 ? 1.0 / mass : 0.0;
+    [[unroll]] for (uint i = 0u; i < values; ++i) {
+        uint d = lane + 32u * i;
+        if (d < groups) {
+            uint index = qh * groups + d;
+            if (FP8) o4[index] = inv * acc[i];
+            else o2[index] = inv * acc[i].xy;
+        }
+    }
+}

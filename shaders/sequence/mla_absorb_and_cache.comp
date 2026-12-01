@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 
 // Set 0, std430. 0:primary and 1:positional, float RW; 2:kv_latent_cache uint RW;
 // 3:o_latent float[M,num_q_heads,kv_lora_rank]; 4:rope_factors float[qk_rope_head_dim/2];
@@ -46,6 +47,9 @@ float sum_group(float value) {
     return result;
 }
 
+#define KV_PAGE_BINDING 6
+#include "kv_page.glsl"
+
 uint pack_half_rte(float value) {
     uint bits = floatBitsToUint(value);
     uint magnitude = bits & 0x7fffffffu;
@@ -79,7 +83,7 @@ void append_cache() {
     if (row >= pc.M) return;
     uint lane = gl_LocalInvocationIndex;
     uint width = uint(pc.kv_lora_rank + pc.qk_rope_head_dim);
-    uint begin = uint(pc.start_pos + row) * width;
+    uint begin = kv_physical_token(uint(pc.start_pos + row)) * width;
     uint end = begin + width;
     float inv = 1.0;
     if ((pc.flags & 8) != 0) {
@@ -134,7 +138,7 @@ void attention() {
     float mass = 0.0;
 
     for (int token = first; token <= last; ++token) {
-        uint base = uint(token) * uint(width);
+        uint base = kv_physical_token(uint(token)) * uint(width);
         float dot_qk = 0.0;
         for (int i = lane; i < width; i += 64)
             dot_qk = fma(source_value(q_row, i), cache_value(base + uint(i)), dot_qk);

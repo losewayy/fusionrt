@@ -1,4 +1,7 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#define KV_PAGE_BINDING 3
+#include "../sequence/kv_page.glsl"
 
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer Input { uint x[]; };
@@ -8,5 +11,5 @@ layout(push_constant) uniform Shape { uint width; } pc;
 
 void main() {
     uint col = gl_GlobalInvocationID.x;
-    if (col < pc.width) state[uint(step.token_and_pos.y) * pc.width + col] = x[col];
+    if (col < pc.width) state[kv_physical_token(uint(step.token_and_pos.y)) * pc.width + col] = x[col];
 }

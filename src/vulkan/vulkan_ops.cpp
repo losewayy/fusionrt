@@ -52,15 +52,18 @@ void append_linear_dispatch(std::vector<VkBatchDispatch>& ops,
     const uint32_t max_groups_x = ctx ? ctx->info().max_compute_groups_x : 65535;
     const auto n = static_cast<uint32_t>(N);
     const auto m = static_cast<uint32_t>(M);
-    const bool dense_bf16 = M == 1 && w.dtype == DType::BF16 && K % 4 == 0 && n <= max_groups_x &&
-                            ctx && ctx->info().has_subgroup_arithmetic && ctx->subgroup_size() >= 16;
-    if ((M <= 8 && w.dtype == DType::F32) || dense_bf16) {
-        const bool vec4 = M == 1 && K % 4 == 0;
-        const bool subgroup_rows = vec4 && K <= 512 && ctx && ctx->subgroup_size() == 32 && ctx->info().can_require_subgroup32 &&
+    const bool packed = w.dtype == DType::BF16 || w.dtype == DType::F8_E4M3 || w.dtype == DType::F8_E5M2;
+    const bool vector_device = ctx && ctx->info().has_subgroup_arithmetic && ctx->subgroup_size() >= 16;
+    const bool packed_vec4 = packed && M <= 8 && K % 4 == 0 && n <= max_groups_x && vector_device;
+    if ((M <= 8 && w.dtype == DType::F32) || packed_vec4) {
+        const bool vec4 = packed_vec4 || (M == 1 && K % 4 == 0 && n <= max_groups_x && vector_device);
+        const bool subgroup_rows = M == 1 && vec4 && K <= 512 && ctx && ctx->subgroup_size() == 32 && ctx->info().can_require_subgroup32 &&
                                    ctx->info().has_subgroup_arithmetic;
         const PushGemm push{M, N, K};
         const auto groups = subgroup_rows ? (n + 3) / 4 : vec4 ? n : (n + 15) / 16;
-        const char* shader = dense_bf16 ? "gemv_vec4_bf16.spv" : vec4 ? "gemv_vec4.comp" : "gemm_tiled.comp";
+        const char* shader = packed_vec4 ? (w.dtype == DType::BF16 ? "gemv_vec4_bf16.spv" :
+            w.dtype == DType::F8_E4M3 ? "gemv_vec4_fp8_e4m3.spv" : "gemv_vec4_fp8_e5m2.spv") :
+            vec4 ? "gemv_vec4.comp" : "gemm_tiled.comp";
         ops.push_back({shader, groups, 1, 1,
                        {x, w, y}, store_push(push_storage, push), sizeof(push)});
         if (subgroup_rows) ops.back().specialization = 1;
@@ -139,12 +142,12 @@ void append_linear_dispatch(std::vector<VkBatchDispatch>& ops,
             return;
         }
         const bool coop = ctx && ctx->supports_coopmat() && ctx->info().has_16bit_storage &&
-                          ctx->subgroup_size() == 32 &&
                           M >= std::max(16, ctx->device_profile().mmq_crossover_m);
         constexpr uint32_t int8_tile = 32;
         // The INT8 path pays a scale epilogue each K32. It wins for a single token tile,
         // while longer prompts benefit from the pipelined FP16 CoopMat path.
-        if (coop && m <= int8_tile && ctx->info().has_subgroup_arithmetic && ctx->info().coop_mat.int8_in_int32_acc &&
+        if (ctx && ctx->supports_int8_coopmat() && m <= int8_tile &&
+            M >= std::max(16, ctx->device_profile().mmq_crossover_m) && ctx->info().has_subgroup_arithmetic &&
             x.vk_offset % 16 == 0 && K % 32 == 0 &&
             (w.dtype == DType::Q8_0 || w.dtype == DType::Q8_K)) {
             ops.push_back({"matmul/gemm_coopmat_int8.spv", (n + int8_tile - 1) / int8_tile, 1, 1,

@@ -13,12 +13,15 @@ struct VulkanV2Model {
     VulkanModelWeights weights;
     VulkanExecutor executor;
 
-    VulkanV2Model(VkContext& vk, const model_io::LoadedModelRaw& raw, DType kv = DType::F32)
+    VulkanV2Model(VkContext& vk, const model_io::LoadedModelRaw& raw, DType kv = DType::F32, int slots = 0)
         : weights(raw.cfg), executor(weights, sessions) {
+        sessions.configure_slots(slots);
         weights.upload(vk, raw, {
             [&](const DenseGQAConfig& d, DType type) { sessions.allocate_dense(vk, d, type); },
             [&](const GatedDeltaNetConfig& g, int conv) { sessions.allocate_gdn(vk, g, conv); },
-            [&](int source) { sessions.allocate_dense(vk, {}, DType::F32, source); }
+            [&](int source) { sessions.allocate_dense(vk, {}, DType::F32, source); },
+            slots,
+            [&](int seq, const Tensor& extra) { sessions.allocate_page_table(vk, seq, extra); }
         }, kv);
         sessions.reset_kv_and_state_vulkan(vk);
     }
@@ -348,7 +351,7 @@ void test_vk_v2_gemma(VkContext& vk) {
             l.expert_up_scale = rand({3});
         }
     }
-    VulkanV2Model model(vk, raw);
+    VulkanV2Model model(vk, raw, DType::F32, 2);
     if (model.sessions.dense(0).key.vk_offset != model.sessions.dense(2).key.vk_offset)
         throw std::runtime_error("Gemma shared KV allocated a second key cache");
 
@@ -533,9 +536,11 @@ void test_vk_v2_mla(VkContext& vk, bool split) {
     l.experts_gate_up = model_io::quantize_host_matrix(rand({E, 2 * I, H}), DType::Q8_0);
     l.experts_down = model_io::quantize_host_matrix(rand({E, H, I}), DType::Q8_0);
 
-    VulkanV2Model model(vk, raw);
+    const int slots = split ? 2 : 0;
+    VulkanV2Model model(vk, raw, DType::F32, slots);
     const auto& cache = model.sessions.dense(0);
-    if (cache.key.vk_buffer || cache.value.vk_buffer || cache.latent.nbytes() != d.max_seq_len * (rank + rope) * sizeof(float))
+    const auto storage = VulkanSessionManager::storage_tokens(d.max_seq_len, slots);
+    if (cache.key.vk_buffer || cache.value.vk_buffer || cache.latent.nbytes() != storage * (rank + rope) * sizeof(float))
         throw std::runtime_error("MLA must retain a single compressed cache");
 
     const std::array<int32_t, 4> tokens{1, 3, 4, 12};

@@ -12,6 +12,7 @@ struct VulkanGdnWeights;
 struct VulkanGdnState;
 struct VulkanGdnCheckpoint;
 struct VulkanMtpWeights;
+class VulkanSessionManager;
 
 struct VulkanDispatch {
     struct Batch {
@@ -22,6 +23,7 @@ struct VulkanDispatch {
         const std::unordered_map<uint64_t, Tensor>* hadamard_signs = nullptr;
         const std::unordered_map<uint64_t, Tensor>* ptq_planes = nullptr;
         Tensor prefill_input{};
+        Tensor page_table{};
     };
 
     struct DenseScratch {
@@ -54,7 +56,7 @@ struct VulkanDispatch {
     static void append_linear(Batch&, const Tensor& input, const Tensor& weights,
                               Tensor& output, int rows, int width, int extent);
     static void append_mtp_input(Batch&, const VulkanMtpWeights&, MtpScratch&, const Tensor& embedding,
-                                 Tensor& output, int rows, int hidden, int pos, bool chained, float eps);
+                                 Tensor& output, int rows, int hidden, int pos, bool chained, float eps, const VulkanSessionManager&);
     static void append_norm(Batch&, const Tensor& input, const Tensor& weight, const Tensor& output,
                             int rows, int width, float eps);
     static void append_gemma_norm(Batch&, const Tensor& input, const Tensor& weight, const Tensor& output,

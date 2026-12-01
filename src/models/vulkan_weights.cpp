@@ -1,4 +1,5 @@
 #include "vulkan_weights.h"
+#include "vulkan_session.h"
 #include "vulkan_spec_moe.h"
 #include "fusionrt/vulkan_kernels.h"
 
@@ -86,7 +87,7 @@ DType mla_matrix_dtype(const HostTensor& source) {
 }
 
 std::pair<VkDeviceSize, VkDeviceSize> vulkan_model_bytes(const VkContext& ctx, const LoadedModelRaw& raw,
-                                                       DType kv_type, std::span<const int> resident, bool repack_ptq) {
+                                                       DType kv_type, std::span<const int> resident, bool repack_ptq, int slots) {
     const auto align = ctx.info().min_storage_offset_align;
     VkDeviceSize bytes = 0, state = 0;
     auto add = [&](VkDeviceSize n) {
@@ -105,6 +106,8 @@ std::pair<VkDeviceSize, VkDeviceSize> vulkan_model_bytes(const VkContext& ctx, c
         state += bytes - before;
     };
 
+    const auto cache_tokens = [slots](int logical) { return VulkanSessionManager::storage_tokens(logical, slots); };
+    if (slots) state_tensor(cache_tokens(raw.cfg.dense.max_seq_len) / VulkanSessionManager::page_tokens * sizeof(uint32_t));
     add(16);
     matrix(raw.tok_embeddings);
     matrix(raw.lm_head_w);
@@ -118,7 +121,7 @@ std::pair<VkDeviceSize, VkDeviceSize> vulkan_model_bytes(const VkContext& ctx, c
         matrix(raw.mtp_embedding);
         matrix(raw.mtp_head);
         for (const auto* t : {&raw.mtp_enorm, &raw.mtp_hnorm, &raw.mtp_head_norm}) f32(*t);
-        state_tensor(static_cast<VkDeviceSize>(raw.cfg.dense.max_seq_len) * raw.cfg.dense.hidden_size * sizeof(float));
+        state_tensor(static_cast<VkDeviceSize>(cache_tokens(raw.cfg.dense.max_seq_len)) * raw.cfg.dense.hidden_size * sizeof(float));
         state_tensor(static_cast<VkDeviceSize>(raw.cfg.dense.hidden_size) * sizeof(float));
     }
     for (size_t i = 0; i < raw.layers.size(); ++i) {
@@ -171,9 +174,9 @@ std::pair<VkDeviceSize, VkDeviceSize> vulkan_model_bytes(const VkContext& ctx, c
                 };
                 add(plane(d.head_dim - m.rope_dims, k));
                 add(plane(m.value_dim, v));
-                state_tensor(static_cast<VkDeviceSize>(d.max_seq_len) * m.latent_width() * dtype_type_size(kv_type));
+                state_tensor(static_cast<VkDeviceSize>(cache_tokens(d.max_seq_len)) * m.latent_width() * dtype_type_size(kv_type));
             } else if (l.kv_source_layer < 0) {
-                const auto rows = static_cast<VkDeviceSize>(d.max_seq_len) * d.num_key_value_heads;
+                const auto rows = static_cast<VkDeviceSize>(cache_tokens(d.max_seq_len)) * d.num_key_value_heads;
                 state_tensor(rows * row_nbytes(kv_key_dtype(kv_type), d.head_dim));
                 state_tensor(rows * row_nbytes(kv_value_dtype(kv_type), d.head_dim));
             }
@@ -181,7 +184,7 @@ std::pair<VkDeviceSize, VkDeviceSize> vulkan_model_bytes(const VkContext& ctx, c
             const auto& g = raw.cfg.gdn;
             for (const auto* t : {&l.qkv_proj, &l.z_proj, &l.a_proj, &l.b_proj}) matrix(*t, true);
             for (const auto* t : {&l.conv_w, &l.conv_bias, &l.A_log, &l.dt_bias, &l.gdn_norm_w}) f32(*t);
-            for (int copy = 0; copy < 2; ++copy) {
+            for (int copy = 0; copy < 2 + 2 * slots; ++copy) {
                 state_tensor(static_cast<VkDeviceSize>(l.conv_w.desc.shape[0]) * std::max(1, g.conv_kernel_size - 1) * sizeof(float));
                 state_tensor(static_cast<VkDeviceSize>(g.num_v_heads) * g.head_k_dim * g.head_v_dim * sizeof(float));
             }
@@ -346,7 +349,7 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
     bool repack_ptq = !has_experts && ctx.supports_packed_dot() && ctx.info().has_tensor_matmul;
     const auto reserve = [&](DType type, bool use_planes) {
         std::fill(resident.begin(), resident.end(), 0);
-        const auto [fixed, state] = vulkan_model_bytes(ctx, raw, type, resident, use_planes);
+        const auto [fixed, state] = vulkan_model_bytes(ctx, raw, type, resident, use_planes, hooks.slots);
         const auto available = vulkan_detail::model_budget(ctx);
         size_t budget = available - std::min(available, fixed + state);
         for (;;) {
@@ -356,7 +359,7 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
             } else {
                 for (size_t i = 0; i < costs.size(); ++i) resident[i] = std::min(costs[i].experts, gpu_experts_);
             }
-            const auto [weights, context] = vulkan_model_bytes(ctx, raw, type, resident, use_planes);
+            const auto [weights, context] = vulkan_model_bytes(ctx, raw, type, resident, use_planes, hooks.slots);
             try {
                 ctx.reserve_model_memory(weights, context);
                 return;
@@ -455,7 +458,7 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
         mtp_.projection_scale = raw.mtp_projection_scale;
         mtp_.head_scale = raw.mtp_head_scale;
         mtp_.trunk_hidden = ctx.weight_arena().alloc_tensor(
-            {cfg.dense.max_seq_len, cfg.dense.hidden_size}, DType::F32, "vk_mtp_trunk_hidden");
+            {VulkanSessionManager::storage_tokens(cfg.dense.max_seq_len, hooks.slots), cfg.dense.hidden_size}, DType::F32, "vk_mtp_trunk_hidden");
         mtp_.draft_hidden = ctx.weight_arena().alloc_tensor({1, cfg.dense.hidden_size}, DType::F32, "vk_mtp_draft_hidden");
     }
     const auto rope_factors = upload_f32(raw.rope_factors);
@@ -603,6 +606,7 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
         }
         layer_kinds_.push_back(lr.kind);
     }
+    if (hooks.allocate_page_table) hooks.allocate_page_table(cfg.dense.max_seq_len, mtp_.trunk_hidden);
     ctx.synchronize();
     cfg_ = cfg;
     cfg_.gpu_experts = resident;

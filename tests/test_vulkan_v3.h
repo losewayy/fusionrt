@@ -186,6 +186,7 @@ void test_vk_v3_wide_head(VkContext& vk) {
 void test_vk_v3_speculation(VkContext& vk) {
     auto cfg = v3_config(true);
     FusionModel target(cfg), draft(cfg);
+    target.set_num_slots(vk, 2);
     target.enable_native_mtp(vk, true);
     target.init_synthetic_vulkan(vk, 812);
     draft.init_synthetic_vulkan(vk, 521);

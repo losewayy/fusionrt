@@ -35,6 +35,8 @@ shared float previous_weight;
 shared float mass;
 shared bool group_dot;
 
+#define KV_PAGE_BINDING 5
+#include "kv_page.glsl"
 #include "kv_cache.glsl"
 
 void attend(int qh, int lane, int format, int dot_lanes) {
@@ -60,13 +62,13 @@ void attend(int qh, int lane, int format, int dot_lanes) {
     int tile_size = LANES / dot_lanes;
     for (int tile = first; tile < length; tile += tile_size) {
         int keys = min(tile_size, length - tile);
-        uint key_base = uint(tile) * key_stride + uint(kvh) * key_bytes;
-        uint value_base = uint(tile) * value_stride + uint(kvh) * value_bytes;
+        uint key_base = uint(kvh) * key_bytes;
+        uint value_base = uint(kvh) * value_bytes;
 
         // Score several keys in parallel, with adjacent lanes reading adjacent components.
         float score = 0.0;
         if (key_lane < keys) {
-            uint key = key_base + uint(key_lane) * key_stride;
+            uint key = key_base + kv_physical_token(uint(tile + key_lane)) * key_stride;
             for (int d = dim_lane; d < pc.head_dim; d += dot_lanes) {
                 score += query[d] * kv_element(key, uint(d), false, key_format);
             }
@@ -98,7 +100,7 @@ void attend(int qh, int lane, int format, int dot_lanes) {
                 uint d = uint(lane + i * LANES);
                 float result = previous_weight * acc[i];
                 for (int k = 0; k < keys; ++k) {
-                    result += tile_weights[k] * kv_element(value_base + uint(k) * value_stride, d, true, value_format);
+                    result += tile_weights[k] * kv_element(value_base + kv_physical_token(uint(tile + k)) * value_stride, d, true, value_format);
                 }
                 acc[i] = result;
             }
@@ -115,6 +117,8 @@ void attend_format(int qh, int lane, int dot_lanes) {
     if (pc.kv_dtype == F32) attend(qh, lane, F32, dot_lanes);
     else if (pc.kv_dtype == F16) attend(qh, lane, F16, dot_lanes);
     else if (pc.kv_dtype == Q8_0) attend(qh, lane, Q8_0, dot_lanes);
+    else if (pc.kv_dtype == KV_BF16) attend(qh, lane, KV_BF16, dot_lanes);
+    else if (pc.kv_dtype == DTYPE_F8_E4M3) attend(qh, lane, DTYPE_F8_E4M3, dot_lanes);
     else attend(qh, lane, pc.kv_dtype, dot_lanes);
 }
 

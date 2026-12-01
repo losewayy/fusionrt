@@ -8,23 +8,34 @@
 namespace fusionrt {
 
 struct VulkanModelRuntime {
-    VulkanModelRuntime(VkContext& ctx, const HybridModelConfig& config, int gpu_experts, bool mtp)
-        : context(ctx), weights(config, gpu_experts, mtp), executor(weights, sessions) {}
+    VulkanModelRuntime(VkContext& ctx, const HybridModelConfig& config, int gpu_experts, bool mtp, int slots)
+        : context(ctx), slot_count(slots), weights(config, gpu_experts, mtp), executor(weights, sessions) {
+        sessions.configure_slots(slots);
+    }
 
     VulkanLoadHooks load_hooks(VkContext& ctx) {
         return {
             [&](const DenseGQAConfig& cfg, DType kv_type) { sessions.allocate_dense(ctx, cfg, kv_type); },
             [&](const GatedDeltaNetConfig& cfg, int conv_dim) { sessions.allocate_gdn(ctx, cfg, conv_dim); },
-            [&](int source) { sessions.allocate_dense(ctx, {}, DType::F32, source); }
+            [&](int source) { sessions.allocate_dense(ctx, {}, DType::F32, source); },
+            slot_count,
+            [&](int seq, const Tensor& extra) { sessions.allocate_page_table(ctx, seq, extra); }
         };
     }
 
     VkContext& context;
+    int slot_count;
     GenerationOptions speculation;
     VulkanModelWeights weights;
     VulkanSessionManager sessions;
     VulkanExecutor executor;
 };
+
+void FusionModel::set_num_slots(VkContext&, int count) {
+    if (count < 1) throw std::invalid_argument("Expected --slots >= 1");
+    if (vulkan_) throw std::logic_error("Configure Vulkan slots before loading the model");
+    vulkan_slots_ = count;
+}
 
 void FusionModel::set_moe_gpu_experts(VkContext&, int count) {
     if (count < -1) throw std::invalid_argument("Expected --moe-gpu-experts >= -1");
@@ -49,14 +60,14 @@ void FusionModel::set_vulkan_speculation(int ngram, FusionModel* draft, int dept
 }
 
 void FusionModel::init_synthetic_vulkan(VkContext& ctx, uint64_t seed) {
-    auto runtime = std::make_shared<VulkanModelRuntime>(ctx, cfg_, vulkan_gpu_experts_, vulkan_load_mtp_);
+    auto runtime = std::make_shared<VulkanModelRuntime>(ctx, cfg_, vulkan_gpu_experts_, vulkan_load_mtp_, vulkan_slots_);
     runtime->weights.init_synthetic_vulkan(ctx, seed, runtime->load_hooks(ctx));
     cfg_ = runtime->weights.config();
     vulkan_ = std::move(runtime);
 }
 
 bool FusionModel::load_gguf_vulkan(VkContext& ctx, const std::string& path, std::string* err, int max_seq_override) {
-    auto runtime = std::make_shared<VulkanModelRuntime>(ctx, cfg_, vulkan_gpu_experts_, vulkan_load_mtp_);
+    auto runtime = std::make_shared<VulkanModelRuntime>(ctx, cfg_, vulkan_gpu_experts_, vulkan_load_mtp_, vulkan_slots_);
     if (!runtime->weights.load_gguf_vulkan(ctx, path, err, max_seq_override, runtime->load_hooks(ctx))) return false;
     cfg_ = runtime->weights.config();
     vulkan_ = std::move(runtime);
@@ -64,7 +75,7 @@ bool FusionModel::load_gguf_vulkan(VkContext& ctx, const std::string& path, std:
 }
 
 bool FusionModel::load_safetensors_vulkan(VkContext& ctx, const std::string& path, std::string* err, int max_seq_override) {
-    auto runtime = std::make_shared<VulkanModelRuntime>(ctx, cfg_, vulkan_gpu_experts_, vulkan_load_mtp_);
+    auto runtime = std::make_shared<VulkanModelRuntime>(ctx, cfg_, vulkan_gpu_experts_, vulkan_load_mtp_, vulkan_slots_);
     if (!runtime->weights.load_safetensors_vulkan(ctx, path, err, max_seq_override, runtime->load_hooks(ctx))) return false;
     cfg_ = runtime->weights.config();
     vulkan_ = std::move(runtime);
@@ -80,18 +91,21 @@ void FusionModel::reset_kv_and_state_vulkan(VkContext& ctx) {
 std::vector<float> FusionModel::forward_token_vulkan(VkContext& ctx, int32_t token_id, int pos) {
     if (!vulkan_) throw std::logic_error("Vulkan model is not loaded");
     if (&vulkan_->context != &ctx) throw std::invalid_argument("Vulkan model was loaded on a different context");
+    vulkan_->sessions.discard_slot_tokens();
     return vulkan_->executor.forward_token_vulkan(ctx, token_id, pos);
 }
 
 std::vector<float> FusionModel::forward_prefill_vulkan(VkContext& ctx, std::span<const int32_t> tokens, int start_pos) {
     if (!vulkan_) throw std::logic_error("Vulkan model is not loaded");
     if (&vulkan_->context != &ctx) throw std::invalid_argument("Vulkan model was loaded on a different context");
+    vulkan_->sessions.discard_slot_tokens();
     return vulkan_->executor.forward_prefill_vulkan(ctx, tokens, start_pos);
 }
 
 std::vector<float> FusionModel::forward_verify_vulkan(VkContext& ctx, std::span<const int32_t> tokens, int pos) {
     if (!vulkan_) throw std::logic_error("Vulkan model is not loaded");
     if (&vulkan_->context != &ctx) throw std::invalid_argument("Vulkan model was loaded on a different context");
+    vulkan_->sessions.discard_slot_tokens();
     return vulkan_->executor.forward_verify_vulkan(ctx, tokens, pos);
 }
 

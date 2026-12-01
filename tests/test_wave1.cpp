@@ -3,7 +3,7 @@
 #include "../src/models/cuda_dispatch.h"
 #endif
 #ifdef FUSIONRT_ENABLE_VULKAN
-#include "test_vulkan_v3.h"
+#include "test_vulkan_p04.h"
 #include "test_vulkan_v3_replay.h"
 #include "test_vulkan_perf_c.h"
 #endif
@@ -206,6 +206,7 @@ void test_wave1_inputs() {
     test_vulkan_v2();
     test_vulkan_v3();
     test_vulkan_v3_replay();
+    test_vulkan_p04();
     test_vulkan_perf_c();
 #ifndef FUSIONRT_ENABLE_CUDA
     test_vulkan_v1();

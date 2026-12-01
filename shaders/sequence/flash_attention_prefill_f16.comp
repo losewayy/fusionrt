@@ -1,6 +1,9 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#define KV_PAGE_BINDING 4
+#include "kv_page.glsl"
 
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint HEAD_DIM = 512u;
@@ -50,11 +53,12 @@ void main() {
     float mass = 0.0;
     for (uint tile = first; tile < last; tile += KEY_TILE) {
         uint keys = min(KEY_TILE, last - tile);
-        uint base = kv_base + tile * stride;
+        uvec4 base;
+        for (uint k = 0u; k < keys; ++k) base[k] = kv_base + kv_physical_token(tile + k) * stride;
         vec4 dots = vec4(0.0);
         for (uint k = 0u; k < keys; ++k)
             for (uint i = 0u; i < VALUES; ++i)
-                dots[k] += dot(query[i], unpackHalf2x16(k_cache[base + k * stride + i * LANES]));
+                dots[k] += dot(query[i], unpackHalf2x16(k_cache[base[k] + i * LANES]));
         vec4 scores = subgroupAdd(dots);
         float next_max = max_score;
         for (uint k = 0u; k < keys; ++k) next_max = max(next_max, scores[k]);
@@ -67,7 +71,7 @@ void main() {
         for (uint i = 0u; i < VALUES; ++i) {
             vec2 result = previous * accum[i];
             for (uint k = 0u; k < keys; ++k)
-                result += weight[k] * unpackHalf2x16(v_cache[base + k * stride + i * LANES]);
+                result += weight[k] * unpackHalf2x16(v_cache[base[k] + i * LANES]);
             accum[i] = result;
         }
     }

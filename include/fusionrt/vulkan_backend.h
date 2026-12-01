@@ -47,6 +47,7 @@ struct VkDeviceInfo {
     uint32_t max_compute_groups_x = 65535;
     float timestamp_period_ns = 1.0f;
     bool has_fp16_int8 = false;
+    bool has_shader_float16 = false, has_shader_int8 = false;
     bool has_16bit_storage = false;
     bool has_8bit_storage = false;
     bool has_coop_matrix = false;
@@ -142,7 +143,8 @@ public:
     std::optional<std::pair<VkDeviceSize, VkDeviceSize>> weight_heap_budget() const;
     VkQueue queue() const { return queue_; }
 
-    bool supports_coopmat() const { return info_.coop_mat.supported && info_.has_fp16_int8 && info_.can_require_subgroup32; }
+    bool supports_coopmat() const { return info_.coop_mat.supported && info_.has_shader_float16 && info_.can_require_subgroup32; }
+    bool supports_int8_coopmat() const { return info_.coop_mat.int8_in_int32_acc && info_.has_shader_int8 && info_.can_require_subgroup32; }
     bool supports_int_dot() const { return int_dot_; }
     bool supports_packed_dot() const {
         return int_dot_ && info_.has_packed_dot && info_.can_require_subgroup32 && info_.has_subgroup_arithmetic;
@@ -169,6 +171,7 @@ public:
 
     Tensor upload(const HostTensor& ht, bool persistent = true);
     HostTensor download(const Tensor& t);
+    void write_buffer(const Tensor& target, std::span<const std::byte> bytes);
     Tensor update_decode_args(int32_t token, int32_t position);
     // Clear nonempty, 4-byte-aligned tensor ranges in a single synchronous submission.
     void zero_buffers(std::span<const Tensor> tensors);

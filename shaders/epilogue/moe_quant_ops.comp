@@ -188,6 +188,22 @@ float packed_dot(int dtype, uint offset, int row, int cols, int x_base, bool dow
     uvec2 block = weight_block_layout(dtype);
     uint start = offset + uint(row) * stride;
     float sum = 0.0;
+    if (cols % 4 == 0 && (dtype == DTYPE_BF16 || dtype == DTYPE_F8_E4M3 || dtype == DTYPE_F8_E5M2)) {
+        for (uint k = gl_LocalInvocationIndex * 4u; k < uint(cols); k += 256u) {
+            vec4 weight;
+            if (dtype == DTYPE_BF16) {
+                uint a = read_u32(start + k * 2u), b = read_u32(start + k * 2u + 4u);
+                weight = uintBitsToFloat(uvec4(a << 16u, a & 0xffff0000u, b << 16u, b & 0xffff0000u));
+            } else {
+                weight = fp8_unpack4(read_u32(start + k), dtype == DTYPE_F8_E4M3);
+            }
+            uint i = uint(x_base) + k;
+            vec4 activation = down ? vec4(intermediate[i], intermediate[i + 1u], intermediate[i + 2u], intermediate[i + 3u]) :
+                vec4(x[i], x[i + 1u], x[i + 2u], x[i + 3u]);
+            sum += dot(activation, weight);
+        }
+        return reduce_float(sum, false);
+    }
     for (uint k = gl_LocalInvocationIndex; stride != 0u && k < uint(cols); k += 64u) {
         float value = down ? intermediate[x_base + k] : x[x_base + k];
         sum = fma(value, dequantize_weight(dtype, start, k, block), sum);

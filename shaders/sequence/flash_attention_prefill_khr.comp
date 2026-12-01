@@ -1,0 +1,138 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint HEAD_DIM = 128u;
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer K { float16_t keys[]; };
+layout(std430, binding = 2) readonly buffer V { float16_t values[]; };
+layout(std430, binding = 3) writeonly buffer O { float output_values[]; };
+#define KV_PAGE_BINDING 4
+#include "kv_page.glsl"
+
+layout(push_constant) uniform Push {
+    int M, num_q_heads, num_kv_heads, head_dim, start_pos, kv_len, kv_dtype, window, causal;
+    float scale;
+} pc;
+
+const uint T = 16u;
+const uint CHUNKS = HEAD_DIM / T;
+#define ROW gl_CooperativeMatrixLayoutRowMajor
+#define COL gl_CooperativeMatrixLayoutColumnMajor
+#define A coopmat<float16_t, gl_ScopeSubgroup, T, T, gl_MatrixUseA>
+#define B coopmat<float16_t, gl_ScopeSubgroup, T, T, gl_MatrixUseB>
+#define C coopmat<float, gl_ScopeSubgroup, T, T, gl_MatrixUseAccumulator>
+
+shared float16_t query_tile[T * HEAD_DIM];
+shared float16_t operand[T * T];
+shared float16_t weights[T * T];
+shared float scores[T * T];
+shared float retain[T], mass[T];
+
+void main() {
+    uint lane = gl_LocalInvocationIndex, qh = gl_WorkGroupID.x;
+    uint row0 = gl_WorkGroupID.y * T;
+    uint kvh = qh / uint(pc.num_q_heads / pc.num_kv_heads);
+    uint q_stride = uint(pc.num_q_heads) * HEAD_DIM;
+    uint kv_stride = uint(pc.num_kv_heads) * HEAD_DIM;
+    int pos = pc.start_pos + int(row0);
+    uint rows = min(T, uint(pc.M) - row0);
+    uint first = uint(pc.window > 0 ? max(0, pos + 1 - pc.window) : 0);
+    uint end = uint(pc.causal != 0 ? min(pc.kv_len, pos + int(rows)) : pc.kv_len);
+
+    for (uint i = lane; i < T * HEAD_DIM; i += 32u) {
+        uint r = i / HEAD_DIM, d = i % HEAD_DIM;
+        query_tile[i] = r < rows ? float16_t(q[(row0 + r) * q_stride + qh * HEAD_DIM + d]) : float16_t(0);
+    }
+    if (lane < T) mass[lane] = 0.0;
+    barrier();
+    float peak = -3.402823466e38;
+    C output_matrix[CHUNKS];
+    for (uint h = 0u; h < CHUNKS; ++h) output_matrix[h] = C(0.0);
+
+    for (uint base = first / T * T; base < end; base += T) {
+        const uint n = min(T, end - base);
+        const uint physical = kv_physical_token(base);
+        const uint kv_offset = physical * kv_stride + kvh * HEAD_DIM;
+        C score = C(0.0);
+        for (uint h = 0u; h < CHUNKS; ++h) {
+            A a;
+            B b;
+            coopMatLoad(a, query_tile, h * T, HEAD_DIM, ROW);
+            if (n == T) {
+                coopMatLoad(b, keys, kv_offset + h * T, kv_stride, COL);
+            } else {
+                for (uint i = lane; i < T * T; i += 32u)
+                    operand[i] = i / T < n ? keys[kv_offset + i / T * kv_stride + h * T + i % T] : float16_t(0);
+                barrier();
+                coopMatLoad(b, operand, 0u, T, COL);
+                barrier();
+            }
+            score = coopMatMulAdd(a, b, score);
+        }
+        coopMatStore(score, scores, 0u, T, ROW);
+        barrier();
+        if (lane < T) {
+            int qpos = pos + int(lane);
+            float next = peak;
+            for (uint i = 0u; i < T; ++i) {
+                int kpos = int(base + i);
+                bool visible = lane < rows && i < n && (pc.causal == 0 || kpos <= qpos) &&
+                               (pc.window <= 0 || kpos > qpos - pc.window);
+                float s = visible ? scores[lane * T + i] * pc.scale : -3.402823466e38;
+                scores[lane * T + i] = s;
+                next = max(next, s);
+            }
+            retain[lane] = exp(peak - next);
+            float sum = retain[lane] * mass[lane];
+            peak = next;
+            for (uint i = 0u; i < T; ++i) {
+                float s = scores[lane * T + i];
+                float p = s == -3.402823466e38 ? 0.0 : exp(s - peak);
+                weights[lane * T + i] = float16_t(p);
+                sum += p;
+            }
+            mass[lane] = sum;
+        }
+        barrier();
+        A p;
+        coopMatLoad(p, weights, 0u, T, ROW);
+        for (uint h = 0u; h < CHUNKS; ++h) {
+            // KHR matrices don't expose element/row coordinates. Stage only
+            // the 16x16 accumulator being rescaled for online softmax.
+            coopMatStore(output_matrix[h], scores, 0u, T, ROW);
+            barrier();
+            for (uint i = lane; i < T * T; i += 32u) scores[i] *= retain[i / T];
+            barrier();
+            C so_far;
+            coopMatLoad(so_far, scores, 0u, T, ROW);
+            barrier();
+            B v;
+            if (n == T) {
+                coopMatLoad(v, values, kv_offset + h * T, kv_stride, ROW);
+            } else {
+                for (uint i = lane; i < T * T; i += 32u)
+                    operand[i] = i / T < n ? values[kv_offset + i / T * kv_stride + h * T + i % T] : float16_t(0);
+                barrier();
+                coopMatLoad(v, operand, 0u, T, ROW);
+                barrier();
+            }
+            output_matrix[h] = coopMatMulAdd(p, v, so_far);
+        }
+        barrier();
+    }
+    for (uint h = 0u; h < CHUNKS; ++h) {
+        coopMatStore(output_matrix[h], scores, 0u, T, ROW);
+        barrier();
+        for (uint i = lane; i < T * T; i += 32u) {
+            uint r = i / T;
+            if (r < rows) output_values[(row0 + r) * q_stride + qh * HEAD_DIM + h * T + i % T] =
+                mass[r] > 0.0 ? scores[i] / mass[r] : 0.0;
+        }
+        barrier();
+    }
+}

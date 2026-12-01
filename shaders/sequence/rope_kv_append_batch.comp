@@ -98,6 +98,8 @@ float kv_source(uint i, bool value, uint v_base, float v_inv) {
     return value ? qkv[v_base + i] * v_inv : head[i];
 }
 
+#define KV_PAGE_BINDING 8
+#include "kv_page.glsl"
 #include "../sequence/kv_append_extra.glsl"
 
 void main() {
@@ -158,7 +160,7 @@ void main() {
         return;
     }
 
-    uint entry = uint(pos) * uint(pc.num_kv_heads) + uint(h - pc.num_q_heads);
+    uint entry = kv_physical_token(uint(pos)) * uint(pc.num_kv_heads) + uint(h - pc.num_q_heads);
     if (pc.kv_dtype == F32) {
         uint base = entry * uint(pc.head_dim);
         for (int i = lane; i < pc.head_dim; i += LANES) {

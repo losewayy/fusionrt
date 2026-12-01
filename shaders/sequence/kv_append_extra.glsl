@@ -63,6 +63,14 @@ void kv_append_extra(uint entry, uint dim, uint src, float v_inv) {
     for (uint plane = 0u; plane < 2u; ++plane) {
         const bool value = plane != 0u;
         const int format = kv_format(pc.kv_dtype, value);
+        if (format == KV_BF16 && dim % 2u == 0u) {
+            for (uint d = 2u * lane; d < dim; d += 2u * gl_WorkGroupSize.x) {
+                uint low = kv_bf16(kv_source(d, value, src, v_inv));
+                uint high = kv_bf16(kv_source(d + 1u, value, src, v_inv));
+                kv_store_word((entry * dim + d) / 2u, low | (high << 16u), 0xffffffffu, value);
+            }
+            continue;
+        }
         const bool quant = format == KV_Q4 || format == KV_Q8;
         if (quant) {
             if (lane < dim / 32u) {

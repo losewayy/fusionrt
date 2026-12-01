@@ -58,7 +58,9 @@ void load_inputs(uint slot, uint m_base, uint n_base, uint k_base, int dtype, ui
         uint k = k_base + (i % K_STRIDE) * VECTOR;
         vec4 b = vec4(0.0);
         if (n < uint(pc.N) && k < uint(pc.K) && stride != 0u) {
-            if (has_kblock_vec4(dtype)) {
+            if ((dtype == DTYPE_F8_E4M3 || dtype == DTYPE_F8_E5M2) && k + 3u < uint(pc.K)) {
+                b = fp8_unpack4(read_u32(n * stride + k), dtype == DTYPE_F8_E4M3);
+            } else if (has_kblock_vec4(dtype)) {
                 b = dequantize_kblock_vec4(dtype, n * stride + k / block.x * block.y, k % block.x);
             } else {
                 b.xy = dequantize_weight_pair(dtype, n * stride, k, uint(pc.K), block);

@@ -31,6 +31,8 @@ shared vec4 tile_weights;
 shared float previous_weight;
 shared float mass;
 
+#define KV_PAGE_BINDING 4
+#include "kv_page.glsl"
 #include "kv_cache.glsl"
 
 void main() {
@@ -63,13 +65,13 @@ void main() {
     // Reduce a few scores together and keep the running output in registers.
     for (int tile = first; tile < last; tile += KEY_TILE) {
         int keys = min(KEY_TILE, last - tile);
-        uint key_base = uint(tile) * key_stride + uint(kvh) * key_bytes;
-        uint value_base = uint(tile) * value_stride + uint(kvh) * value_bytes;
+        uint key_base = uint(kvh) * key_bytes;
+        uint value_base = uint(kvh) * value_bytes;
         vec4 dots = vec4(0.0);
         for (int k = 0; k < keys; ++k) {
             for (int i = 0; i < count; ++i) {
                 uint d = uint(lane + i * LANES);
-                dots[k] += query[i] * kv_element(key_base + uint(k) * key_stride, d, false, key_format);
+                dots[k] += query[i] * kv_element(key_base + kv_physical_token(uint(tile + k)) * key_stride, d, false, key_format);
             }
         }
         partial[lane] = dots;
@@ -98,7 +100,7 @@ void main() {
             uint d = uint(lane + i * LANES);
             float result = previous_weight * acc[i];
             for (int k = 0; k < keys; ++k) {
-                result += tile_weights[k] * kv_element(value_base + uint(k) * value_stride, d, true, value_format);
+                result += tile_weights[k] * kv_element(value_base + kv_physical_token(uint(tile + k)) * value_stride, d, true, value_format);
             }
             acc[i] = result;
         }

@@ -69,6 +69,21 @@ Tensor VkContext::upload(const HostTensor& ht, bool persistent) {
     return dst;
 }
 
+void VkContext::write_buffer(const Tensor& target, std::span<const std::byte> bytes) {
+    if (bytes.empty() || bytes.size() > target.contiguous_bytes() || bytes.size() > staging_arena_.capacity() ||
+        (bytes.size() | target.vk_offset) % 4 || !target.vk_buffer)
+        throw std::invalid_argument("Invalid Vulkan buffer update");
+    if (target.vk_buffer == reinterpret_cast<uint64_t>(weight_arena_.buffer()) && weight_arena_.mapped()) {
+        // Execution is synchronous, with host writes visible on the next queue submission.
+        std::memcpy(static_cast<std::byte*>(weight_arena_.mapped()) + target.vk_offset, bytes.data(), bytes.size());
+        return;
+    }
+    staging_arena_.reset();
+    const auto offset = staging_arena_.alloc(bytes.size());
+    std::memcpy(static_cast<std::byte*>(staging_arena_.mapped()) + offset, bytes.data(), bytes.size());
+    copy_buffer(staging_arena_.buffer(), offset, reinterpret_cast<VkBuffer>(target.vk_buffer), target.vk_offset, bytes.size());
+}
+
 HostTensor VkContext::download(const Tensor& t) {
     const auto nbytes = t.contiguous_bytes();
     if (t.backend != Backend::Vulkan || (nbytes && !t.vk_buffer) ||

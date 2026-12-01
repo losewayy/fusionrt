@@ -1,9 +1,12 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_NV_cooperative_matrix2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
+#define KV_PAGE_BINDING 4
+#include "kv_page.glsl"
 
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint HEAD_DIM = 256u;
@@ -72,9 +75,19 @@ void main() {
     SCORES row_mass = SCORES(0.0);
 
     for (uint base = first / KEYS * KEYS; base < end; base += KEYS) {
+        uint physical = kv_physical_token(base);
+#ifdef FUSIONRT_PAGED_KV
+        // Bind a tile-local layout so physical pages beyond the logical length remain accessible.
+        cache_layout = setTensorLayoutDimensionNV(cache_layout, min(KEYS, uint(pc.kv_len) - base), HEAD_DIM);
+        cache_layout = setTensorLayoutStrideNV(cache_layout, uint(pc.num_kv_heads) * HEAD_DIM, 1);
+        uint cache_offset = kv_offset + physical * uint(pc.num_kv_heads) * HEAD_DIM;
+        physical = 0u;
+#else
+        uint cache_offset = kv_offset;
+#endif
         coopmat<float16_t, gl_ScopeWorkgroup, HEAD_DIM, KEYS, gl_MatrixUseB> key_tile;
-        coopMatLoadTensorNV(key_tile, keys, kv_offset,
-                            sliceTensorLayoutNV(cache_layout, base, KEYS, 0, HEAD_DIM), transpose_view);
+        coopMatLoadTensorNV(key_tile, keys, cache_offset,
+                            sliceTensorLayoutNV(cache_layout, physical, KEYS, 0, HEAD_DIM), transpose_view);
         SCORES score = coopMatMulAdd(query_f16, key_tile, SCORES(0.0));
         coopMatPerElementNV(score, score, keep_score, m, base);
 
@@ -92,8 +105,8 @@ void main() {
         coopmat<float16_t, gl_ScopeWorkgroup, ROWS, KEYS, gl_MatrixUseA> weights_f16 =
             coopmat<float16_t, gl_ScopeWorkgroup, ROWS, KEYS, gl_MatrixUseA>(weights);
         coopmat<float16_t, gl_ScopeWorkgroup, KEYS, HEAD_DIM, gl_MatrixUseB> value_tile;
-        coopMatLoadTensorNV(value_tile, values, kv_offset,
-                            sliceTensorLayoutNV(cache_layout, base, KEYS, 0, HEAD_DIM));
+        coopMatLoadTensorNV(value_tile, values, cache_offset,
+                            sliceTensorLayoutNV(cache_layout, physical, KEYS, 0, HEAD_DIM));
         result = coopMatMulAdd(weights_f16, value_tile, result * output_scale);
     }
 

@@ -23,6 +23,14 @@ void append(VulkanDispatch::Batch& batch, const char* shader, uint32_t groups,
         if (!tensor.vk_buffer) tensor = batch.dummy;
 }
 
+template <typename Push>
+void append_kv(VulkanDispatch::Batch& batch, const char* shader, const char* paged, uint32_t groups,
+               std::initializer_list<Tensor> buffers, const Push& push, uint32_t rows = 1) {
+    const bool use_pages = batch.page_table.vk_buffer != 0;
+    append(batch, use_pages ? paged : shader, groups, buffers, push, rows);
+    if (use_pages) batch.ops.back().buffers.push_back(batch.page_table);
+}
+
 uint32_t element_groups(int elements) {
     return static_cast<uint32_t>((elements + 255) / 256);
 }
@@ -195,7 +203,8 @@ void VulkanDispatch::append_copy(Batch& batch, const Tensor& source, const Tenso
 }
 
 void VulkanDispatch::append_store_token_row(Batch& batch, const Tensor& source, const Tensor& target, int width) {
-    append(batch, "epilogue/store_token_row.spv", element_groups(width), {source, batch.decode_args, target}, width);
+    append_kv(batch, "epilogue/store_token_row.spv", "epilogue/store_token_row_paged.spv", element_groups(width),
+              {source, batch.decode_args, target}, width);
     batch.ops.back().compute_class = "bandwidth";
 }
 
@@ -261,7 +270,7 @@ void VulkanDispatch::append_linear(Batch& batch, const Tensor& input, const Tens
 
 void VulkanDispatch::append_mtp_input(Batch& batch, const VulkanMtpWeights& weights, MtpScratch& scratch,
                                      const Tensor& embedding, Tensor& output, int rows, int hidden,
-                                     int pos, bool chained, float eps) {
+                                     int pos, bool chained, float eps, const VulkanSessionManager& sessions) {
     const auto stride = static_cast<VkDeviceSize>(hidden) * sizeof(float);
     const auto pack = [&](const Tensor& source, int column) {
         if (rows == 1) append_copy(batch, source, scratch.concat, {{0, column ? stride : 0, stride}});
@@ -272,8 +281,13 @@ void VulkanDispatch::append_mtp_input(Batch& batch, const VulkanMtpWeights& weig
     const int first = pos == 0 ? 1 : 0;
     if (first < rows) {
         const auto& source = chained ? weights.draft_hidden : weights.trunk_hidden;
-        const auto offset = chained ? 0 : static_cast<VkDeviceSize>(std::max(0, pos - 1)) * stride;
-        append_copy(batch, source, scratch.seed, {{offset, first * stride, (rows - first) * stride}});
+        if (chained) {
+            append_copy(batch, source, scratch.seed, {{0, first * stride, (rows - first) * stride}});
+        } else {
+            auto regions = sessions.page_regions(std::max(0, pos - 1), rows - first, stride, false);
+            for (auto& region : regions) region.dstOffset += first * stride;
+            append_copy(batch, source, scratch.seed, std::move(regions));
+        }
         append_norm(batch, scratch.seed, weights.hidden_norm, scratch.normalized, rows, hidden, eps);
         pack(scratch.normalized, hidden);
     } else {
@@ -353,12 +367,12 @@ void VulkanDispatch::append_dense(Batch& batch, const VulkanDenseWeights& layer,
         const vk_ops::PushGemma push{4, rows, 0, nq, append_heads, hd, rot_dim, position, kv_type,
             flags | (layer.rope_factors.vk_buffer ? 4 : 0) | (layer.gemma4 ? 16 : 0),
             cfg.rope_theta, cfg.rms_norm_eps};
-        append(batch, "epilogue/gemma4_ops.spv", nq + append_heads,
+        append_kv(batch, "epilogue/gemma4_ops.spv", "epilogue/gemma4_ops_paged.spv", nq + append_heads,
                {scratch.qkv, layer.q_norm_w, layer.k_norm_w, scratch.query, kv.key, kv.value, layer.rope_factors,
                 batch.decode_args},
                push, rows);
     } else {
-        append(batch, "sequence/rope_kv_append_batch.spv", nq + nkv,
+        append_kv(batch, "sequence/rope_kv_append_batch.spv", "sequence/rope_kv_append_batch_paged.spv", nq + nkv,
                {scratch.qkv, layer.q_norm_w, layer.k_norm_w, scratch.query, kv.key, kv.value, {}, batch.decode_args},
                vk_ops::PushRopeKvBatch{rows, nq, nkv, hd, rot_dim, position, kv_type, flags, cfg.rope_theta, cfg.rms_norm_eps}, rows);
     }
@@ -366,6 +380,9 @@ void VulkanDispatch::append_dense(Batch& batch, const VulkanDenseWeights& layer,
     const float scale = layer.gemma4 ? 1.0f : 1.0f / std::sqrt(static_cast<float>(hd));
     const int window = layer.sliding_window;
     if (rows == 1 || verify) {
+        const bool fp8 = kv.dtype == DType::F8_E4M3;
+        const bool packed = (fp8 ? hd % 4 == 0 : kv.dtype == DType::BF16 && hd % 2 == 0) &&
+            batch.ctx.info().can_require_subgroup32 && batch.ctx.info().has_subgroup_arithmetic;
         // Use decode's reduction for each verification row, while batching projections and KV writes.
         for (int row = 0; row < rows; ++row) {
             auto query = scratch.query.slice_dim0(row, 1);
@@ -378,8 +395,11 @@ void VulkanDispatch::append_dense(Batch& batch, const VulkanDenseWeights& layer,
                 result = scratch.image_attention;
                 append_copy(batch, scratch.query, query, {{offset, 0, bytes}});
             }
-            append(batch, "sequence/flash_attention_decode.spv", nq, {query, kv.key, kv.value, result, batch.decode_args},
-                   vk_ops::PushFaDecode{nq, nkv, hd, replay_step ? -1 : pos + row + 1, kv_type, window, scale});
+            append_kv(batch, packed ? "sequence/flash_attention_decode_packed.spv" : "sequence/flash_attention_decode.spv",
+                      packed ? "sequence/flash_attention_decode_packed_paged.spv" : "sequence/flash_attention_decode_paged.spv",
+                      nq, {query, kv.key, kv.value, result, batch.decode_args},
+                      vk_ops::PushFaDecode{nq, nkv, hd, replay_step ? -1 : pos + row + 1, kv_type, window, scale});
+            if (packed) batch.ops.back().specialization = fp8 ? 1u : 0u;
             batch.ops.back().compute_class = "fp32";
             if (!aligned) append_copy(batch, result, scratch.attention, {{0, offset, bytes}});
         }
@@ -396,19 +416,26 @@ void VulkanDispatch::append_dense(Batch& batch, const VulkanDenseWeights& layer,
                 result = scratch.image_attention.slice_dim0(0, end - begin);
                 append_copy(batch, scratch.query, query, {{offset, 0, bytes}});
             }
-            const bool fast_f16 = kv.key.dtype == DType::F16 && (hd == 256 || hd == 512) &&
+            const bool fast_f16 = kv.key.dtype == DType::F16 && hd % 64 == 0 &&
                 batch.ctx.info().can_require_subgroup32 && batch.ctx.info().has_subgroup_arithmetic;
             const bool tensor = kv.key.dtype == DType::F16 && batch.ctx.info().has_tensor_matmul &&
                 hd % 32 == 0 && end - begin >= 32;
+            // The portable KHR path holds one 16-row output tile in subgroup
+            // registers. Retain the bandwidth-tiled kernels for wider heads.
+            const bool khr = kv.key.dtype == DType::F16 && batch.ctx.supports_coopmat() &&
+                batch.ctx.info().has_16bit_storage && hd % 16 == 0 && hd <= 192 && end - begin >= 16;
             const char* shader = tensor ? "sequence/flash_attention_prefill_tensor.spv" :
+                khr ? "sequence/flash_attention_prefill_khr.spv" :
                 fast_f16 ? "sequence/flash_attention_prefill_f16.spv" : "sequence/flash_attention_prefill.spv";
-            const int tile = tensor ? 32 : fast_f16 ? 4 : 1;
-            append(batch, shader,
-                   nq, {query, kv.key, kv.value, result},
-                   vk_ops::PushFaPrefill{end - begin, nq, nkv, hd, pos + begin, kv_len, kv_type, swin, causal, scale},
-                   (end - begin + tile - 1) / tile);
-            batch.ops.back().compute_class = tensor ? "fp16" : "fp32";
-            if (tensor || fast_f16) batch.ops.back().specialization = hd;
+            const char* paged = tensor ? "sequence/flash_attention_prefill_tensor_paged.spv" :
+                khr ? "sequence/flash_attention_prefill_khr_paged.spv" :
+                fast_f16 ? "sequence/flash_attention_prefill_f16_paged.spv" : "sequence/flash_attention_prefill_paged.spv";
+            const int tile = tensor ? 32 : khr ? 16 : fast_f16 ? 4 : 1;
+            append_kv(batch, shader, paged, nq, {query, kv.key, kv.value, result},
+                      vk_ops::PushFaPrefill{end - begin, nq, nkv, hd, pos + begin, kv_len, kv_type, swin, causal, scale},
+                      (end - begin + tile - 1) / tile);
+            batch.ops.back().compute_class = tensor || khr ? "fp16" : "fp32";
+            if (tensor || khr || fast_f16) batch.ops.back().specialization = hd;
             if (!aligned) append_copy(batch, result, scratch.attention, {{0, offset, bytes}});
         };
         int begin = 0;
@@ -472,12 +499,12 @@ void VulkanDispatch::append_mla(Batch& batch, const VulkanDenseWeights& layer, c
     append_pack_rows(batch, s.head_input, s.kv, rows, rope, rank + rope, rank);
     push.mode = 0;
     push.flags = 1 | 8;
-    append(batch, "sequence/mla_absorb_and_cache.spv", rows,
-           {s.kv, {}, kv.latent, {}, {}, layer.mla_kv_a_norm}, push);
+    append_kv(batch, "sequence/mla_absorb_and_cache.spv", "sequence/mla_absorb_and_cache_paged.spv", rows,
+              {s.kv, {}, kv.latent, {}, {}, layer.mla_kv_a_norm}, push);
     push.mode = 1;
     push.flags = 0;
-    append(batch, "sequence/mla_absorb_and_cache.spv", heads,
-           {s.q_absorbed, s.q_pe, kv.latent, s.latent, {}, {}}, push, rows);
+    append_kv(batch, "sequence/mla_absorb_and_cache.spv", "sequence/mla_absorb_and_cache_paged.spv", heads,
+              {s.q_absorbed, s.q_pe, kv.latent, s.latent, {}, {}}, push, rows);
     for (int head = 0; head < heads; ++head) {
         append_columns(batch, s.latent, s.head_input, rows, rank, heads * rank, rank, head * rank, 0);
         append_linear(batch, s.head_input, layer.mla_v_b[head], s.head_output, rows, dv, rank);
