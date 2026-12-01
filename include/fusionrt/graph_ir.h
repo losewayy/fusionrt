@@ -102,6 +102,9 @@ struct IRNode {
     int deepstack_index = -1;
     float output_scale = 1.0f;
 
+    // Nonnegative only for CUDA layers whose immutable weights share a transfer window.
+    int weight_stage = -1;
+
     // Attention and recurrent nodes refer to session state by layer index.
     int layer_index = -1;
     AttentionParams attention{};

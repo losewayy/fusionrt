@@ -274,7 +274,8 @@ void optimize_graph(MiniGraph& g) {
         auto& first = g.nodes[i];
         if (!first.alive || !first.packed_weight) continue;
         size_t end = i + 1;
-        while (end < g.nodes.size() && g.nodes[end].packed_weight == first.packed_weight &&
+        while (end < g.nodes.size() && g.nodes[end].weight_stage == first.weight_stage &&
+               g.nodes[end].packed_weight == first.packed_weight &&
                g.nodes[end].inputs == first.inputs) ++end;
         if (end == i + 1) continue;
 
@@ -325,7 +326,7 @@ void optimize_graph(MiniGraph& g) {
             for (size_t j = i + 1; j < g.nodes.size(); ++j) {
                 IRNode& lin = g.nodes[j];
                 if (!lin.alive || lin.op != OpKind::LINEAR) continue;
-                if (lin.inputs.size() == 1 && lin.inputs[0] == norm_out) {
+                if (lin.weight_stage == norm.weight_stage && lin.inputs.size() == 1 && lin.inputs[0] == norm_out) {
                     lin.op = OpKind::FUSED_RMSNORM_LINEAR;
                     lin.inputs[0] = norm.inputs[0];
                     lin.norm_weight = norm.norm_weight;
@@ -406,7 +407,7 @@ void optimize_graph(MiniGraph& g) {
         auto& a = g.nodes[i - 1];
         auto& b = g.nodes[i];
         if (!a.alive || !b.alive || a.op != OpKind::LINEAR || b.op != OpKind::LINEAR ||
-            a.inputs != b.inputs || !quantized[a.inputs[0]] ||
+            a.weight_stage != b.weight_stage || a.inputs != b.inputs || !quantized[a.inputs[0]] ||
             a.weight->dtype != DType::Q4_A || b.weight->dtype != DType::Q8_A ||
             a.output_cols < 4096 || b.output_cols > 64) continue;
         a.op = OpKind::SHARED_Q8_PROJECTIONS;

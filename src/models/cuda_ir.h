@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cuda_dispatch.h"
+#include "cuda_weights.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include <cmath>
@@ -36,6 +37,7 @@ int mla_attention_splits(const CostHardware& hw, const DenseGQAConfig& cfg, int 
 
 struct CudaIRWorkspace {
     const MiniGraph* plan_graph;
+    const CudaModelWeights* weights;
     struct SplitProof { int cut, boundary; bool valid; };
     std::optional<SplitProof> split;
 
@@ -47,8 +49,8 @@ struct CudaIRWorkspace {
     std::vector<int> last_use;
     std::vector<Tensor> bufs;
 
-    explicit CudaIRWorkspace(const MiniGraph& graph)
-        : plan_graph(&graph), last_use(graph.values.size(), -1), bufs(graph.values.size()) {
+    explicit CudaIRWorkspace(const MiniGraph& graph, const CudaModelWeights* model = nullptr)
+        : plan_graph(&graph), weights(model), last_use(graph.values.size(), -1), bufs(graph.values.size()) {
         graph.validate();
         int num_nodes = static_cast<int>(graph.nodes.size());
         for (int i = 0; i < num_nodes; ++i) {
@@ -150,10 +152,12 @@ struct GdnReplay {
         ctx.scratch_arena().reset(mark);
     }
 
-    void restore(CudaContext& ctx, const std::vector<CudaGatedDeltaNetLayer>& layers,
+    void restore(CudaContext& ctx, const CudaModelWeights& weights,
                  const std::vector<CudaGdnState>& states, int rows, bool use_fused) const {
         const auto mark = ctx.scratch_arena().mark();
+        const auto& layers = weights.gdn_layers();
         for (size_t i = 0; i < layers.size(); ++i) {
+            weights.stage_recurrent_layer(ctx, i);
             const auto& layer = layers[i];
             const auto& c = layer.cfg;
             const int v_dim = c.num_v_heads * c.head_v_dim;

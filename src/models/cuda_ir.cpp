@@ -211,9 +211,15 @@ void execute_ir_graph_cuda(
     bufs[segment ? segment->input_value : g.input_value] =
         Tensor::make_contiguous({M, H}, DType::F32, Backend::CUDA, x_input.ptr());
     auto& pa = prof_acc();
+    int staged_layer = -1;
     for (int ni = first_node; ni < num_nodes; ++ni) {
         const IRNode& node = g.nodes[ni];
         if (!node.alive) continue;
+        if (node.weight_stage >= 0 && node.weight_stage != staged_layer) {
+            if (!ws.weights) throw std::logic_error("Missing CUDA model for weight streaming");
+            ws.weights->stage_layer(ctx, node.weight_stage);
+            staged_layer = node.weight_stage;
+        }
         if (ni > non_carry_busy_until) {
             ctx.scratch_arena().reset(layer_reset_mark);
             non_carry_busy_until = -1;

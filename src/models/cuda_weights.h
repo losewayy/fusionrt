@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fusionrt/model_types.h"
+#include "fit_offload.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace fusionrt {
@@ -31,12 +32,16 @@ public:
     bool load_safetensors(CudaContext&, const std::string&, std::string*, int, CudaLoadSettings,
                           const CudaLoadHooks&);
     void set_moe_gpu_experts(int count);
+    void enable_auto_fit(bool enabled) { auto_fit_ = enabled; }
+    bool streams_weights() const { return stage_.capacity() != 0; }
+    void stage_layer(CudaContext&, int layer) const;
+    void stage_recurrent_layer(CudaContext&, size_t gdn_index) const;
     void set_device_profile(CudaContext&, const DeviceProfile&);
     void rebuild_ir();
     void inspect_cuda(CudaContext&, ModelMemory&) const;
     void enable_native_mtp(bool enabled) { load_mtp_ = enabled; }
     bool has_native_mtp() const { return mtp_.projection.data != nullptr; }
-    bool recommended_cuda_graph() const { return recommend_cuda_graph_; }
+    bool recommended_cuda_graph() const { return recommend_cuda_graph_ && !streams_weights(); }
     const HybridModelConfig& config() const { return cfg_; }
     const Tensor& embeddings() const { return tok_embeddings_; }
     const auto& dense_layers() const { return dense_layers_; }
@@ -60,7 +65,10 @@ public:
 
 private:
     HybridModelConfig& cfg_;
-    CudaArena gguf_weights_;
+    CudaArena gguf_weights_, stage_;
+    std::vector<std::vector<uint8_t>> host_layers_;
+    std::vector<int> gdn_stages_;
+    void reset_weight_staging(const fit_offload::Plan&, size_t trunk_layers);
     Tensor tok_embeddings_, final_norm_w_, lm_head_w_;
     GemmaLayerInputWeights<Tensor> gemma_inputs_;
     std::vector<int> layer_kinds_;
@@ -74,6 +82,7 @@ private:
     std::shared_ptr<int> weight_arena_owner_ = std::make_shared<int>(0);
     int moe_gpu_experts_override_ = -1;
     bool load_mtp_ = false;
+    bool auto_fit_ = false;
     bool recommend_cuda_graph_ = false;
 };
 

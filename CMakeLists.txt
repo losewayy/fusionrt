@@ -484,6 +484,10 @@ endif()
 
 if(FUSIONRT_BUILD_TESTS)
     enable_testing()
+    # Standalone planner tests never link a backend or initialize a device.
+    add_executable(fusionrt_fit_tests tests/test_fit_offload.cpp)
+    target_include_directories(fusionrt_fit_tests PRIVATE include)
+    add_test(NAME fusionrt_fit_cpu COMMAND fusionrt_fit_tests)
     add_executable(fusionrt_tests
         tests/test_main.cpp
         tests/test_quant_codecs.cpp

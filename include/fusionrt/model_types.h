@@ -217,6 +217,8 @@ struct ModelMemory {
     size_t ssm_bytes = 0;
     size_t persistent_bytes = 0;
     std::map<DType, size_t> weight_bytes;
+    size_t host_weight_bytes = 0;
+    size_t weight_stream_window_bytes = 0;
 };
 
 #ifdef FUSIONRT_ENABLE_CUDA

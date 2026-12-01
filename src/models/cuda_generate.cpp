@@ -161,7 +161,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         options.sampling.top_k <= cuda_ops::kTopKMax;
     if (use_graph) {
         const char* fallback = nullptr;
-        if (options.op_trace) fallback = "operation tracing is enabled";
+        if (weights_->streams_weights()) fallback = "--fit streams layer weights";
+        else if (options.op_trace) fallback = "operation tracing is enabled";
         else if (route_trace) fallback = "MoE route tracing is enabled";
         else if (json) fallback = "JSON grammar is enabled";
         else if (stochastic && !native_mtp) fallback = "temperature is greater than zero";

@@ -50,7 +50,7 @@ Measured on a single RTX 5070 Ti Laptop GPU (`sm_120`, 12 GB VRAM, CUDA 13.4, Wi
 | `Ternary-Bonsai-2.5-27B` (`MTP-3` & Vision) | `--spec-mtp --draft-tokens 3` (64 tok) & `--mmproj-Q8_0 --chatml` | MTP-3 `89.00` vs AR `78.06 tok/s` (`+14.0%`, `54.2%` accept, `64/64` exact); vision `392.69 / 63.08 tok/s` |
 | `Qwen3-30B-A3B` (`Q4_K_M`, compressed KV) | CUDA `pp512 / tg64` 5-run mean | `Q8_0` KV `185.36 / 41.65 tok/s` (`median 41.82`), `K8V4` KV `188.71 / 41.77 tok/s` |
 | `Clover-35B-A3B-Preview` (`IQ3_S`) | CUDA `--chatml --kv-dtype f16` (16-step cold-expert + prefix graph) | `11.61` prefill / `15.42 tok/s` decode (vs `8.8 tok/s` initial baseline); `--block-diffusion` validated |
-| `Qwen3.8-27B-CRACK-IQ2_M` | WSL2 (`q8_0` KV, 128 ctx / `31.8K`) vs Windows 12 GB WDDM | WSL2 `5.15 tok/s` (`31.8K` `7.74 tok/s`); Windows cleanly rejects (`9.77 GiB` budget < `10.17 GiB`) pending `--fit` |
+| `Qwen3.8-27B-CRACK-IQ2_M` | WSL2 (`q8_0` KV, 128 ctx / `31.8K`) vs Windows 12 GB WDDM | WSL2 `5.15 tok/s` (`31.8K` `7.74 tok/s`); Legacy Windows all-resident load rejects (effective budget ≈9.10 GiB); `--fit` has not yet been validated on these weights |
 
 ## Scope and current state
 
@@ -66,6 +66,7 @@ Measured on a single RTX 5070 Ti Laptop GPU (`sm_120`, 12 GB VRAM, CUDA 13.4, Wi
 
 - **Additional weight formats**: GGUF `IQ1_S`, `IQ1_M`, `Q8_K`, `F8_E4M3`, and `NVFP4` use the shared weight codecs. CUDA runs packed LLM NVFP4 through the portable GEMV/MMQ paths.
 - **Hugging Face checkpoints**: Pass a Safetensors file, a directory with `config.json` and `tokenizer.json`, or its `model.safetensors.index.json` to `--model`. Supported model architectures can use FP16, BF16, FP8 (E4M3/E5M2) and ModelOpt or compressed-tensors NVFP4 weights. FP8 weights with nontrivial scale sidecars are expanded on load.
+- **CUDA weight streaming (`--fit`)**: Budget the selected KV dtype and context, then keep as many trunk layers resident as possible. If all layers do not fit, host RAM backs the remaining weights and one reusable CUDA buffer streams them into the usual GPU kernels. Active KV stays on-device; `--host-kv-mb` still applies only to paused slots. Streaming disables CUDA Graph and adds PCIe traffic; without `--fit` the existing load checks are unchanged.
 - **KV cache types**: CUDA and Vulkan GQA accept `--kv-dtype bf16|fp8|k4v4` in addition to `f32|f16|q8_0|k8v4`. `fp8` uses E4M3. The block formats require a head dimension divisible by 32. Host spill and prefix slots still require CUDA.
 - **Vulkan backend**: Supports quantized decode, cooperative-matrix prefill, GDN, MoE, vision encoding, and speculative decoding (`--backend vulkan`), with a shared GLSL `WeightSample` fallback. INT8 cooperative-matrix prefill for Q8 weights requires a supported 16×16×32 signed INT8 device shape; the FP16 and scalar paths remain available. End-to-end throughput still trails CUDA on large models.
 - **Clover block diffusion**: Use `run --block-diffusion` or `serve --block-diffusion` with the CUDA Clover preview model. `--graph` captures the device-resident preview or its GPU prefix before cold experts; completed blocks still use causal replay. Block diffusion accepts fresh text prompts without image input, speculative decoding, or JSON grammar.
@@ -105,6 +106,7 @@ cmake --build build -j
 
 ```bash
 ./build/fusionrt inspect --model /path/to/model.gguf
+./build/fusionrt run --model /path/to/model.gguf --fit --kv-dtype k8v4 --max-seq 32768 --prompt "Hello" --steps 64
 ./build/fusionrt serve --model /path/to/model.gguf --kv-dtype q8_0 --slots 2 --max-seq 32768
 ./build/fusionrt run --model /path/to/clover.gguf --block-diffusion --chatml --prompt "What is photosynthesis?" --steps 64
 ```

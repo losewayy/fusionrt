@@ -118,6 +118,10 @@ void FusionModel::set_moe_gpu_experts(int count) {
     const std::lock_guard lock(cuda_mutex_);
     weights_->set_moe_gpu_experts(count);
 }
+void FusionModel::enable_auto_fit(bool enabled) {
+    const std::lock_guard lock(cuda_mutex_);
+    weights_->enable_auto_fit(enabled);
+}
 void FusionModel::reset_kv_and_state(CudaContext& ctx) {
     const std::lock_guard lock(cuda_mutex_);
     const auto runtime = ctx.lock_runtime();

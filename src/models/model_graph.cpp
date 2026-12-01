@@ -248,10 +248,14 @@ void CudaModelWeights::rebuild_ir() {
         for (int i = 0; i < cfg_.num_layers; ++i) {
             const auto index = static_cast<int>(layer_indices_[i]);
             const std::string prefix = "L" + std::to_string(i) + "_";
+            const size_t first_node = plan.nodes.size();
             if (layer_kinds_[i] == 0) hidden = append_dense(plan, hidden, index, dense_layers_[index], prefix);
             else if (layer_kinds_[i] == 1) hidden = append_recurrent(plan, hidden, index, gdn_layers_[index], prefix, preview);
             else hidden = append_moe(plan, hidden, index, prefix);
             if (i < cfg_.deepstack_layers) plan.nodes.back().deepstack_index = i;
+            if (streams_weights() && !host_layers_[i].empty()) {
+                for (size_t n = first_node; n < plan.nodes.size(); ++n) plan.nodes[n].weight_stage = i;
+            }
         }
         const int normalized = norm(plan, hidden, final_norm_w_, plan.hidden_size, cfg_.dense.rms_norm_eps,
                                     "final_norm", "fnorm");

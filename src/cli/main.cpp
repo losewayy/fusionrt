@@ -41,7 +41,7 @@ void print_usage(std::string_view command = {}) {
     const auto show = [&](std::string_view name) { return command.empty() || command == name; };
     const auto sampling = "  [--temp N] [--top-k N] [--top-p N] [--min-p N] [--repeat-penalty N] [--seed N]\n";
     const auto placement = "  CUDA: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE] [--threads N] [--cpu-affinity spread]\n"
-                           "  CUDA: [--kv-vram-mb MiB] [--host-kv-mb MiB]\n"
+                           "  CUDA: [--fit] [--kv-vram-mb MiB] [--host-kv-mb MiB]\n"
                            "  [--moe-gpu-experts N] [--moe-route-profile FILE] [--moe-dynamic-cache]\n";
     const auto vulkan = "  Vulkan: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE]\n";
     const auto elastic = "  [--elastic-vram|--no-elastic-vram] (enabled by default)\n";
@@ -161,9 +161,11 @@ struct CudaPlacementOptions {
     size_t vram = 0, host = 0;
     int experts = -1, threads = 0;
     bool specified = false, cuda_only = false, spread_affinity = false, dynamic_cache = false;
+    bool fit = false;
     std::string route_profile;
 
     bool parse_flag(std::string_view option) {
+        if (option == "--fit") return specified = cuda_only = fit = true;
         if (option != "--moe-dynamic-cache") return false;
         return specified = dynamic_cache = true;
     }
@@ -214,6 +216,7 @@ struct CudaPlacementOptions {
         model.set_kv_vram_budget_bytes(vram);
         model.set_kv_host_budget_bytes(host);
         model.set_moe_gpu_experts(experts);
+        model.enable_auto_fit(fit);
     }
 #endif
 };
@@ -623,6 +626,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         return 0;
     }
     if (cmd == "serve") {
+        if (placement.fit && backend != "cuda") throw std::invalid_argument("--fit requires CUDA");
         if (backend != "cuda" && backend != "vulkan") throw std::invalid_argument("Unknown --backend: " + backend);
         if (vk_device && backend != "vulkan") throw std::invalid_argument("--vk-device requires the Vulkan backend");
         if (block_diffusion && (backend != "cuda" || !is_gguf(path) || !mmproj.empty() ||
@@ -692,6 +696,8 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             std::cout << "  device_weights " << dtype_name(dtype) << " bytes=" << bytes << '\n';
         }
         std::cout << "device_weight_bytes=" << device_weight_bytes << '\n';
+        if (placement.fit) std::cout << "host_weight_bytes=" << mem.host_weight_bytes
+                                     << " weight_stream_window_bytes=" << mem.weight_stream_window_bytes << '\n';
         std::cout << model.fused_ir_graph().summary()
                   << "\nstatic_scratch_peak_bytes=" << mem.static_scratch_bytes
                   << " kv_cache_dtype=" << dtype_name(model.cuda_kv_dtype()) << " kv_cache_bytes=" << mem.kv_bytes
@@ -836,6 +842,7 @@ int cmd_bench_model(int argc, char** argv) {
         throw std::invalid_argument("--decode-prefix requires a positive generation count and a valid context length");
     }
     speculative.validate(true);
+    if (placement.fit && backend != "cuda") throw std::invalid_argument("--fit requires CUDA");
     if (speculative.enabled() && (backend != "vulkan" || tg == 0 || !profile_ops.empty()))
         throw std::invalid_argument("Speculative benchmark requires Vulkan generation without operation profiling");
     const int prefix_len = speculative.enabled() ? std::max(1, decode_prefix) : decode_prefix;
@@ -984,6 +991,8 @@ int cmd_run(int argc, char** argv) {
     }
     const int steps = steps_option.value_or(model_path.empty() ? 16 : 512);
     sampling.validate();
+    if (placement.fit && (backend_s != "cuda" || model_path.empty()))
+        throw std::invalid_argument("--fit requires a CUDA model file (--model)");
     if (placement.cuda_only && backend_s != "cuda") throw std::invalid_argument("KV budgets and CPU thread settings require CUDA");
     if (steps < 0 || max_seq <= 0) throw std::invalid_argument("Invalid --steps or --max-seq");
     if (slots < 1 || warmup < 0) throw std::invalid_argument("Expected --slots >= 1 and --warmup >= 0");

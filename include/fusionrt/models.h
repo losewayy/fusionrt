@@ -56,6 +56,7 @@ public:
     void validate_cuda_kv_capacity(int tokens) const;
     void set_kv_host_budget_bytes(size_t bytes);
     void set_moe_gpu_experts(int count);
+    void enable_auto_fit(bool enabled);
     void init_synthetic(CudaContext& ctx, uint64_t seed = 42);
     bool load_gguf(CudaContext& ctx, const std::string& path, std::string* err = nullptr,
                    int max_seq_override = 0, bool own_weights = false);

@@ -318,8 +318,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     Tensor hidden = cuda_scratch(ctx, {capacity, H});
     const auto nextn_rows = capture_mtp_hidden_ ? cuda_scratch(ctx, {capacity + 1, H}) : Tensor{};
     const auto& ir = use_fused ? weights_.fused_ir() : weights_.raw_ir();
-    CudaIRWorkspace ws(ir);
-    const auto prefix = replay && replay->enabled && inputs_embeds.empty()
+    CudaIRWorkspace ws(ir, &weights_);
+    const auto prefix = replay && replay->enabled && inputs_embeds.empty() && !weights_.streams_weights()
         ? moe_graph_prefix(ir, weights_.moe_layers(), &ws) : std::nullopt;
     if (replay) replay->replayed = false;
     if (prefix) {
@@ -465,7 +465,7 @@ bool CudaExecutor::preview_block(CudaContext& ctx, std::span<const int32_t> toke
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.ptr(), tokens.data(), ids.nbytes(), cudaMemcpyHostToDevice, ctx.stream()));
     const auto& ir = weights_.preview_ir(fused);
     const auto& moe = weights_.moe_layers();
-    CudaIRWorkspace ws(ir);
+    CudaIRWorkspace ws(ir, &weights_);
     const auto run = [&](const CudaIRSegment* segment, bool compute_logits) {
         if (!segment || segment->first == 0)
             embed_tokens(ctx, weights_.embeddings(), ids, hidden, rows, width, cfg.embed_scale);
@@ -474,7 +474,7 @@ bool CudaExecutor::preview_block(CudaContext& ctx, std::span<const int32_t> toke
             fused, nullptr, nullptr, nullptr, compute_logits, true, segment);
     };
     bool replayed = false;
-    if (graph && !prof_acc().enabled) {
+    if (graph && !weights_.streams_weights() && !prof_acc().enabled) {
         const bool full = all_experts_resident(moe);
         const auto split = full ? std::nullopt : moe_graph_prefix(ir, moe, &ws);
         if (full || split) {
@@ -643,7 +643,7 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.ptr(), input.data(), rows * sizeof(int32_t),
                                         cudaMemcpyHostToDevice, ctx.stream()));
     const auto& ir = use_fused ? weights_.fused_ir() : weights_.raw_ir();
-    CudaIRWorkspace ws(ir);
+    CudaIRWorkspace ws(ir, &weights_);
     // Keep the target's Q8 activation path, even for short verification batches.
     struct RestoreCrossover {
         CudaContext& ctx;
@@ -715,14 +715,16 @@ CudaExecutor::Request<CudaExecutor::Verify> CudaExecutor::begin_verify(
 
 bool CudaExecutor::restore_verified_recurrence(CudaContext& ctx, const Verify& verify, int rows, bool use_fused) {
     if (!verify.replay) return false;
-    verify.replay->restore(ctx, weights_.gdn_layers(), sessions_.gdn(), rows, use_fused);
+    verify.replay->restore(ctx, weights_, sessions_.gdn(), rows, use_fused);
     return true;
 }
 
-bool CudaExecutor::can_use_cuda_graph() const { return all_experts_resident(weights_.moe_layers()); }
+bool CudaExecutor::can_use_cuda_graph() const {
+    return !weights_.streams_weights() && all_experts_resident(weights_.moe_layers());
+}
 
 bool CudaExecutor::has_graph_prefix(bool fused) const {
-    return moe_graph_prefix(weights_.ir(fused), weights_.moe_layers()).has_value();
+    return !weights_.streams_weights() && moe_graph_prefix(weights_.ir(fused), weights_.moe_layers()).has_value();
 }
 
 void CudaExecutor::ensure_kv(CudaContext& ctx, int first_write, int tokens) {
@@ -745,12 +747,13 @@ struct CudaExecutor::Decode {
     OpTrace* trace;
     bool fused;
     int rope_offset;
-    Decode(const MiniGraph& graph, OpTrace* t, bool f, int offset) : ir(graph), ws(graph), trace(t), fused(f), rope_offset(offset) {}
+    Decode(const MiniGraph& graph, const CudaModelWeights& weights, OpTrace* t, bool f, int offset)
+        : ir(graph), ws(graph, &weights), trace(t), fused(f), rope_offset(offset) {}
 };
 
 CudaExecutor::Request<CudaExecutor::Decode> CudaExecutor::begin_decode(bool fused, OpTrace* trace, bool allocate_timer,
                                                                        int rope_offset) {
-    Request<Decode> request(new Decode(weights_.ir(fused), trace, fused, rope_offset), [](Decode* p) { delete p; });
+    Request<Decode> request(new Decode(weights_.ir(fused), weights_, trace, fused, rope_offset), [](Decode* p) { delete p; });
     if (trace && allocate_timer) request->timer = std::make_unique<CudaOpTimer>(request->ir.nodes.size());
     return request;
 }
@@ -769,7 +772,8 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
         work_.hidden, work_.logits, work_.token_ids, work_.position, work_.kv_length, work_.invalid_token.ptr<int>(),
         weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(), weights_.moe_layers(),
         work_.decode_graph, work_.graph_captured, work_.graph_fused, work_.graph_has_argmax,
-        work_.graph_split_bucket, pos, r.fused, graph, argmax, first_step, r.trace, r.timer.get(), r.rope_offset);
+        work_.graph_split_bucket, pos, r.fused, graph && !weights_.streams_weights(), argmax, first_step,
+        r.trace, r.timer.get(), r.rope_offset);
 }
 
 void CudaExecutor::set_token(CudaContext& ctx, const int32_t* token) {
@@ -1013,13 +1017,13 @@ struct CudaExecutor::Bench {
     cudaStream_t stream;
     int decode_bucket = -1;
     bool prefix_captured = false;
-    Bench(const MiniGraph& ir, cudaStream_t s) : ws(ir), stream(s) {}
+    Bench(const MiniGraph& ir, const CudaModelWeights& weights, cudaStream_t s) : ws(ir, &weights), stream(s) {}
     ~Bench() { (void)cudaStreamSynchronize(stream); }
 };
 
 CudaExecutor::Request<CudaExecutor::Bench> CudaExecutor::begin_bench(CudaContext& ctx, int pp) {
     apply_device_tuning(ctx);
-    Request<Bench> bench(new Bench(weights_.fused_ir(), ctx.stream()), [](Bench* p) { delete p; });
+    Request<Bench> bench(new Bench(weights_.fused_ir(), weights_, ctx.stream()), [](Bench* p) { delete p; });
     void* host_ptr = nullptr;
     bench->logits_bytes = work_.logits.nbytes();
     FUSIONRT_CUDA_CHECK(cudaMallocHost(&host_ptr, bench->logits_bytes + sizeof(int32_t) * std::max(pp, 3)));
