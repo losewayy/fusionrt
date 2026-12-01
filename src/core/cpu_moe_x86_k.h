@@ -142,21 +142,11 @@ IqGrid8 iq_grid8(const uint8_t* w, int part, int slot) {
     } else if constexpr (Type == DType::IQ2_XS) {
         const unsigned packed = le16(w + 2 + part * 8 + slot * 2);
         return {iq2xs_grid[packed & 511], ksigns_iq2xs[packed >> 9]};
-    } else if constexpr (Type == DType::IQ2_S) {
+    } else {
+        static_assert(Type == DType::IQ2_S);
         const int i = part * 4 + slot;
         const unsigned index = w[2 + i] | (((w[66 + part] >> (2 * slot)) & 3) << 8);
         return {iq2s_grid[index], w[34 + i]};
-    } else if constexpr (Type == DType::IQ3_XXS) {
-        const auto* codes = w + 2 + part * 8 + slot * 2;
-        const auto grid = iq3xxs_grid[codes[0]] | (uint64_t{iq3xxs_grid[codes[1]]} << 32);
-        return {grid, ksigns_iq2xs[(le32(w + 66 + part * 4) >> (7 * slot)) & 127]};
-    } else {
-        static_assert(Type == DType::IQ3_S);
-        const auto* codes = w + 2 + part * 8 + slot * 2;
-        const unsigned high = w[66 + part] >> (2 * slot);
-        const auto grid = iq3s_grid[codes[0] | ((high & 1) << 8)] |
-            (uint64_t{iq3s_grid[codes[1] | ((high & 2) << 7)]} << 32);
-        return {grid, w[74 + part * 4 + slot]};
     }
 }
 
@@ -165,6 +155,12 @@ inline __m256i iq_sign_mask(unsigned signs) {
     const auto bits = _mm256_set1_epi64x(static_cast<int64_t>(0x8040201008040201ULL));
     const auto expanded = _mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int32_t>(signs)), sources);
     return _mm256_cmpeq_epi8(_mm256_and_si256(expanded, bits), bits);
+}
+
+inline uint32_t iq3xxs_signs(uint32_t aux) {
+    const auto* table = codec_detail::ksigns_iq2xs;
+    return table[aux & 127] | (uint32_t{table[(aux >> 7) & 127]} << 8) |
+        (uint32_t{table[(aux >> 14) & 127]} << 16) | (uint32_t{table[(aux >> 21) & 127]} << 24);
 }
 
 template<DType Type>
@@ -280,47 +276,169 @@ void ptq_q8_rows(const uint8_t* w, const CpuQ8Small* const* input, int cols, flo
     for (int row = 0; row < Rows; ++row) result[row] = accum[row];
 }
 
-template<DType Type, bool Vnni, int Rows>
-void low_bit_q8_rows(const uint8_t* w, const CpuQ8Small* const* inputs, int cols, float* result) {
+// The three-bit kernels work on four 32-element groups at a time. Two
+// horizontal-add stages transpose the partial sums into group lanes, rather
+// than serializing one scalar integer reduction and FP addition per group.
+inline __m256i reduce_four_groups(__m256i a, __m256i b, __m256i c, __m256i d) {
+    return _mm256_hadd_epi32(_mm256_hadd_epi32(a, b), _mm256_hadd_epi32(c, d));
+}
+
+inline __m128 sum_group_halves(__m256i sums) {
+    return _mm_cvtepi32_ps(_mm_add_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1)));
+}
+
+inline __m128 activation_scales(const CpuQ8Small* x) {
+    return _mm_setr_ps(x[0].scale, x[1].scale, x[2].scale, x[3].scale);
+}
+
+template<DType Type>
+__m128i three_bit_scales(const uint8_t* w) {
+    if constexpr (Type == DType::Q3_K) {
+        const auto lo = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(w + 96));
+        const auto nibble = _mm_set1_epi8(15);
+        const auto low = _mm_and_si128(_mm_unpacklo_epi64(lo, _mm_srli_epi16(lo, 4)), nibble);
+        const auto hi = _mm_cvtsi32_si128(static_cast<int32_t>(codec_detail::le32(w + 104)));
+        const auto high = _mm_unpacklo_epi32(_mm_unpacklo_epi32(_mm_slli_epi32(hi, 4), hi),
+            _mm_unpacklo_epi32(_mm_slli_epi32(hi, 2), _mm_srli_epi32(hi, 2)));
+        // Each lane contains one scale; the high two bits are stored in planes of 4 scales.
+        return _mm_sub_epi8(_mm_or_si128(low, _mm_and_si128(high, _mm_set1_epi8(48))), _mm_set1_epi8(32));
+    } else if constexpr (Type == DType::IQ3_S) {
+        const auto p = _mm_cvtsi32_si128(static_cast<int32_t>(codec_detail::le32(w + 106)));
+        const auto v = _mm_and_si128(_mm_unpacklo_epi8(p, _mm_srli_epi16(p, 4)), _mm_set1_epi8(15));
+        return _mm_or_si128(_mm_add_epi8(v, v), _mm_set1_epi8(1));
+    } else {
+        const auto aux = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 66));
+        const auto hi = _mm256_srli_epi32(aux, 28);
+        const auto v = _mm_packus_epi16(_mm_packus_epi32(_mm256_castsi256_si128(hi),
+            _mm256_extracti128_si256(hi, 1)), _mm_setzero_si128());
+        return _mm_or_si128(_mm_add_epi8(v, v), _mm_set1_epi8(1));
+    }
+}
+
+template<DType Type, int First>
+auto three_bit_scale4(__m128i bytes, float d) {
+    if constexpr (Type == DType::Q3_K) {
+        const auto order = _mm_setr_epi8(First*2, First*2+2, First*2+4, First*2+6,
+            First*2+1, First*2+3, First*2+5, First*2+7, 0, 0, 0, 0, 0, 0, 0, 0);
+        return _mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(bytes, order))));
+    } else {
+        return _mm_mul_ps(_mm_set1_ps(d), _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_srli_si128(bytes, First))));
+    }
+}
+
+inline __m128 sum_four_lanes(__m128 value) {
+    const auto pair = _mm_add_ps(value, _mm_movehl_ps(value, value));
+    return _mm_add_ss(pair, _mm_shuffle_ps(pair, pair, _MM_SHUFFLE(1, 1, 1, 1)));
+}
+
+inline float reduce_three_bit(__m256 value) {
+    return _mm_cvtss_f32(sum_four_lanes(_mm_add_ps(_mm256_castps256_ps128(value), _mm256_extractf128_ps(value, 1))));
+}
+
+template<bool Vnni>
+__m256i dot_three_bit(__m256i u, __m256i s) {
+    // Magnitudes and activation codes guarantee that the adjacent products
+    // sum into int16 without saturation on the AVX2 path.
+    if constexpr (Vnni) return _mm256_dpbusd_epi32(_mm256_setzero_si256(), u, s);
+    else return _mm256_madd_epi16(_mm256_maddubs_epi16(u, s), _mm256_set1_epi16(1));
+}
+
+template<DType Type, bool Vnni>
+struct ThreeBitDecode256 {
+    template<int First>
+    static auto load(const uint8_t* w) {
+        if constexpr (Type == DType::Q3_K) {
+            const auto low = load_bytes(w + 32 + 8 * First);
+            const auto high = load_bytes(w);
+            const auto q = [&]<int G> {
+                const auto u = _mm256_and_si256(_mm256_srli_epi16(low, 2 * G), _mm256_set1_epi8(3));
+                const auto bit = _mm256_and_si256(_mm256_srli_epi16(high, First + G), _mm256_set1_epi8(1));
+                return _mm256_sub_epi8(u, _mm256_andnot_si256(_mm256_slli_epi16(bit, 2), _mm256_set1_epi8(4)));
+            };
+            return std::array{q.template operator()<0>(), q.template operator()<1>(),
+                q.template operator()<2>(), q.template operator()<3>()};
+        } else {
+            const auto group = [&]<int G> {
+                const auto codes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(w + 2 + G * 8));
+                auto indices = _mm256_cvtepu8_epi32(codes);
+                __m256i magnitudes;
+                uint32_t signs;
+                if constexpr (Type == DType::IQ3_S) {
+                    const unsigned bits = w[66 + G];
+                    const auto bits8 = _mm256_sllv_epi32(_mm256_set1_epi32(bits), _mm256_setr_epi32(8,7,6,5,4,3,2,1));
+                    indices = _mm256_or_si256(indices, _mm256_and_si256(bits8, _mm256_set1_epi32(256)));
+                    magnitudes = _mm256_i32gather_epi32(reinterpret_cast<const int*>(codec_detail::iq3s_grid), indices, 4);
+                    signs = codec_detail::le32(w + 74 + G * 4);
+                } else {
+                    signs = iq3xxs_signs(codec_detail::le32(w + 66 + G * 4));
+                    magnitudes = _mm256_i32gather_epi32(reinterpret_cast<const int*>(codec_detail::iq3xxs_grid), indices, 4);
+                }
+                return std::pair{magnitudes, iq_sign_mask(signs)};
+            };
+            return std::array{group.template operator()<First>(), group.template operator()<First+1>(),
+                group.template operator()<First+2>(), group.template operator()<First+3>()};
+        }
+    }
+
+    template<class Groups>
+    static __m256i dot4(const Groups& w, const CpuQ8Small* x) {
+        const auto dot = [&](int g) {
+            const auto a = load_bytes(x[g].values);
+            if constexpr (Type == DType::Q3_K) return dot_three_bit<Vnni>(_mm256_abs_epi8(a), _mm256_sign_epi8(w[g], a));
+            else return dot_three_bit<Vnni>(w[g].first, _mm256_sub_epi8(_mm256_xor_si256(a, w[g].second), w[g].second));
+        };
+        return reduce_four_groups(dot(0), dot(1), dot(2), dot(3));
+    }
+};
+
+template<DType Type, class Decode, int Rows>
+void three_bit_q8_rows(const uint8_t* w, const CpuQ8Small* const* input, int cols, float* result) {
     using Basis = IntegerWeightBasis<Type>;
     constexpr bool q3k = Type == DType::Q3_K;
+    __m256 accum[Rows]{};
+    for (int block = 0; block < cols / 256; ++block, w += Basis::kBlockBytes) {
+        // IQ3_XXS's scales are (2*s+1)/4, and binary16 times the small
+        // integer scales is exactly representable in FP32 in all three formats.
+        const float d = codec_detail::half(w + (q3k ? 108 : 0)) * (Type == DType::IQ3_XXS ? 0.25f : 1.f);
+        const auto scales = three_bit_scales<Type>(w);
+        const auto group4 = [&]<int First> {
+            const auto weights = Decode::template load<First>(w);
+            const auto sw = three_bit_scale4<Type, First>(scales, d);
+            for (int r = 0; r < Rows; ++r) {
+                const auto* x = input[r] + 8 * block + First;
+                const auto ax = activation_scales(x);
+                const auto sums = Decode::dot4(weights, x);
+                if constexpr (q3k) {
+                    const auto sx = _mm256_insertf128_ps(_mm256_castps128_ps256(ax), ax, 1);
+                    accum[r] = _mm256_add_ps(accum[r], _mm256_mul_ps(_mm256_mul_ps(sw, sx), _mm256_cvtepi32_ps(sums)));
+                } else {
+                    const auto part = _mm_mul_ps(_mm_mul_ps(sw, ax), sum_group_halves(sums));
+                    if constexpr (First == 0) accum[r] = _mm256_insertf128_ps(accum[r], _mm_add_ps(_mm256_castps256_ps128(accum[r]), part), 0);
+                    else accum[r] = _mm256_insertf128_ps(accum[r], _mm_add_ps(_mm256_extractf128_ps(accum[r], 1), part), 1);
+                }
+            }
+        };
+        group4.template operator()<0>();
+        group4.template operator()<4>();
+    }
+    for (int r = 0; r < Rows; ++r) result[r] = reduce_three_bit(accum[r]);
+}
+
+template<DType Type, bool Vnni, int Rows>
+void iq2_q8_rows(const uint8_t* w, const CpuQ8Small* const* inputs, int cols, float* result) {
+    using Basis = IntegerWeightBasis<Type>;
     constexpr bool split = Basis::kMmqScaleSize == 16;
     float accum[Rows]{};
     for (int block = 0; block < cols / Basis::kBlockSize; ++block, w += Basis::kBlockBytes) {
-        const float d = codec_detail::half(w + (q3k ? 108 : 0));
+        const float d = codec_detail::half(w);
         for (int g = 0; g < Basis::kBlockSize / 32; ++g) {
-            __m256i values, signs;
-            if constexpr (q3k) {
-                const auto low = _mm256_srl_epi16(load_bytes(w + 32 + 32 * (g / 4)), _mm_cvtsi32_si128(2 * (g % 4)));
-                const auto high = _mm256_srl_epi16(load_bytes(w), _mm_cvtsi32_si128(g));
-                const auto codes = _mm256_or_si256(_mm256_and_si256(low, _mm256_set1_epi8(3)),
-                    _mm256_slli_epi16(_mm256_and_si256(high, _mm256_set1_epi8(1)), 2));
-                const auto sign_lut = _mm256_set1_epi64x(0x01010101ffffffffLL);
-                signs = _mm256_shuffle_epi8(sign_lut, codes);
-                const auto abs_lut = _mm256_set1_epi64x(0x0302010001020304LL);
-                values = _mm256_shuffle_epi8(abs_lut, codes);
-                // The same negate-mask operation is used for IQ and K-quants below.
-                signs = _mm256_cmpgt_epi8(_mm256_setzero_si256(), signs);
-            } else {
-                const auto decoded = iq_group<Type>(w, g);
-                values = decoded.first;
-                signs = decoded.second;
-            }
+            const auto [values, signs] = iq_group<Type>(w, g);
             const auto scale = [&]([[maybe_unused]] int half) {
-                if constexpr (q3k) {
-                    const int i = 2 * g + half;
-                    const int lo = (w[96 + i % 8] >> (4 * (i / 8))) & 15;
-                    const int hi = (w[104 + i % 4] >> (2 * (i / 4))) & 3;
-                    return d * ((lo | (hi << 4)) - 32);
-                } else if constexpr (Type == DType::IQ2_XS || Type == DType::IQ2_S) {
+                if constexpr (Type == DType::IQ2_XXS) {
+                    return d * (0.5f + (w[9 + g * 8] >> 4)) * 0.25f;
+                } else {
                     constexpr int offset = Type == DType::IQ2_S ? 74 : 66;
                     return d * (0.5f + ((w[offset + g] >> (4 * half)) & 15)) * 0.25f;
-                } else if constexpr (Type == DType::IQ3_S) {
-                    return d * (1 + 2 * ((w[106 + g / 2] >> (4 * (g % 2))) & 15));
-                } else {
-                    constexpr bool iq2 = Type == DType::IQ2_XXS;
-                    const auto aux = iq2 ? w[9 + g * 8] : w[69 + g * 4];
-                    return d * (0.5f + (aux >> 4)) * (iq2 ? 0.25f : 0.5f);
                 }
             };
             const float lo = scale(0), hi = split ? scale(1) : 0.f;
@@ -346,9 +464,10 @@ template<DType Type, bool Vnni, int Rows>
 void basis_q8_rows(const uint8_t* w, const CpuQ8Small* const* input, int cols, float* result) {
     if constexpr (Type == DType::PTQ1_0) {
         ptq_q8_rows<Vnni, Rows>(w, input, cols, result);
-    } else if constexpr (Type == DType::Q3_K || Type == DType::IQ2_XXS || Type == DType::IQ2_XS ||
-                         Type == DType::IQ2_S || Type == DType::IQ3_XXS || Type == DType::IQ3_S) {
-        low_bit_q8_rows<Type, Vnni, Rows>(w, input, cols, result);
+    } else if constexpr (Type == DType::Q3_K || Type == DType::IQ3_XXS || Type == DType::IQ3_S) {
+        three_bit_q8_rows<Type, ThreeBitDecode256<Type, Vnni>, Rows>(w, input, cols, result);
+    } else if constexpr (Type == DType::IQ2_XXS || Type == DType::IQ2_XS || Type == DType::IQ2_S) {
+        iq2_q8_rows<Type, Vnni, Rows>(w, input, cols, result);
     } else {
         using Basis = IntegerWeightBasis<Type>;
         static_assert(Basis::kMmqScaleSize == 32 || (Basis::kMmqScaleSize == 16 && !Basis::kAffine));

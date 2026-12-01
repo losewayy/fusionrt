@@ -107,21 +107,29 @@ static void check_q8_basis_dot(DType dtype, const uint8_t* packed, const float* 
         cpu_moe_quantize_q8_small(fp.data() + m * cols, row, cols);
         input[m] = row;
     }
+    double expected[rows]{}, magnitude[rows]{};
+    for (int m = 0; m < rows; ++m) {
+        for (int k = 0; k < cols; ++k) {
+            const auto& a = input[m][k / 32];
+            const double term = static_cast<double>(weights[k]) * a.scale * a.values[k % 32];
+            expected[m] += term;
+            magnitude[m] += std::abs(term);
+        }
+    }
+    const auto check = [&](float actual, int m) {
+        if (!(std::abs(actual - expected[m]) <= 4e-6 * magnitude[m]))
+            throw std::runtime_error(std::string(dtype_name(dtype)) + " CPU integer dot versus Q8 reference");
+    };
     for (const auto dot : {avx2, vnni}) {
         if (!dot) continue;
-        float actual[rows];
-        dot(packed, input, cols, rows, actual);
-        for (int m = 0; m < rows; ++m) {
-            double expected = 0.0, magnitude = 0.0;
-            for (int k = 0; k < cols; ++k) {
-                const auto& a = input[m][k / 32];
-                const double term = static_cast<double>(weights[k]) * a.scale * a.values[k % 32];
-                expected += term;
-                magnitude += std::abs(term);
-            }
-            if (!(std::abs(actual[m] - expected) <= 4e-6 * magnitude))
-                throw std::runtime_error(std::string(dtype_name(dtype)) + " CPU integer dot versus Q8 reference");
+        for (int count = 1; count <= rows; ++count) {
+            float actual[rows];
+            dot(packed, input, cols, count, actual);
+            for (int m = 0; m < count; ++m) check(actual[m], m);
         }
+    }
+    if (const auto dot = cpu_moe_basis_q8_dot(dtype)) {
+        for (int m = 0; m < rows; ++m) check(dot(packed, input[m], cols), m);
     }
 }
 

@@ -93,14 +93,18 @@ target_link_libraries(fusionrt_ops PRIVATE Threads::Threads)
 
 if((MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64") OR
    (NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$"))
-    target_sources(fusionrt_ops PRIVATE src/core/cpu_moe_avx2.cpp src/core/cpu_moe_avx512.cpp)
+    target_sources(fusionrt_ops PRIVATE src/core/cpu_moe_avx2.cpp src/core/cpu_moe_avx512.cpp
+        src/core/cpu_moe_avx512_vbmi.cpp)
     set_source_files_properties(src/core/cpu_moe.cpp PROPERTIES COMPILE_DEFINITIONS "FUSIONRT_CPU_MOE_AVX2;FUSIONRT_CPU_MOE_AVX512")
     if(MSVC)
         set_source_files_properties(src/core/cpu_moe_avx2.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
         set_source_files_properties(src/core/cpu_moe_avx512.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX512)
+        set_source_files_properties(src/core/cpu_moe_avx512_vbmi.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX512)
     else()
         set_source_files_properties(src/core/cpu_moe_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
         set_source_files_properties(src/core/cpu_moe_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni")
+        set_source_files_properties(src/core/cpu_moe_avx512_vbmi.cpp PROPERTIES COMPILE_OPTIONS
+            "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vbmi")
     endif()
 endif()
 

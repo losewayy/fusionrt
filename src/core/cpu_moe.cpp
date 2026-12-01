@@ -303,6 +303,20 @@ bool use_avx512_vnni() {
     static const bool supported = has_avx512_vnni();
     return supported;
 }
+
+bool use_avx512_vbmi() {
+    static const bool supported = [] {
+        if (!use_avx512_vnni()) return false;
+#if defined(_MSC_VER)
+        int regs[4];
+        __cpuidex(regs, 7, 0);
+        return (regs[2] & (1 << 1)) != 0;
+#else
+        return __builtin_cpu_supports("avx512vbmi") != 0;
+#endif
+    }();
+    return supported;
+}
 #endif
 
 template<class Codec>
@@ -501,6 +515,9 @@ CpuMoeQ8Dot cpu_moe_vnni_dot(DType dtype, bool wide) {
 
 CpuMoeQ8SmallDot cpu_moe_vnni_small_dot(DType dtype) {
 #ifdef FUSIONRT_CPU_MOE_AVX512
+    if (use_avx512_vbmi()) {
+        if (const auto dot = cpu_moe_vbmi_small_dot(dtype)) return dot;
+    }
     if (use_avx512_vnni()) return cpu_moe_avx512_small_dot(dtype);
 #else
     (void)dtype;
@@ -518,6 +535,9 @@ CpuMoeQ8SmallDot cpu_moe_basis_q8_dot(DType dtype) {
 
 CpuMoeQ8SmallRows cpu_moe_vnni_basis_q8_rows(DType dtype) {
 #ifdef FUSIONRT_CPU_MOE_AVX512
+    if (use_avx512_vbmi()) {
+        if (const auto rows = cpu_moe_vbmi_basis_q8_rows(dtype)) return rows;
+    }
     if (use_avx512_vnni()) return cpu_moe_avx512_basis_q8_rows(dtype);
 #else
     (void)dtype;

@@ -98,6 +98,8 @@ CpuMoeQ8Dot cpu_moe_avx512_q8_dot(DType dtype, bool wide);
 CpuMoeQ8Rows cpu_moe_avx512_q8_rows(DType dtype);
 CpuMoeQ8SmallDot cpu_moe_avx512_small_dot(DType dtype);
 CpuMoeQ8SmallRows cpu_moe_avx512_basis_q8_rows(DType dtype);
+CpuMoeQ8SmallDot cpu_moe_vbmi_small_dot(DType dtype);
+CpuMoeQ8SmallRows cpu_moe_vbmi_basis_q8_rows(DType dtype);
 #endif
 
 }  // namespace fusionrt
