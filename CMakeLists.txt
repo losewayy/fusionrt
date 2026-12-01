@@ -101,10 +101,14 @@ if((MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64") OR
         set_source_files_properties(src/core/cpu_moe_avx512.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX512)
         set_source_files_properties(src/core/cpu_moe_avx512_vbmi.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX512)
     else()
-        set_source_files_properties(src/core/cpu_moe_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
-        set_source_files_properties(src/core/cpu_moe_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni")
+        # Preserve the same FP rounding after the integer dots in each SIMD
+        # path. GCC can otherwise contract different multiply/add pairs when
+        # the 256-bit and 512-bit loops have different layouts.
+        set_source_files_properties(src/core/cpu_moe_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-ffp-contract=off")
+        set_source_files_properties(src/core/cpu_moe_avx512.cpp PROPERTIES COMPILE_OPTIONS
+            "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-ffp-contract=off")
         set_source_files_properties(src/core/cpu_moe_avx512_vbmi.cpp PROPERTIES COMPILE_OPTIONS
-            "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vbmi")
+            "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vbmi;-ffp-contract=off")
     endif()
 endif()
 
