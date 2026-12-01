@@ -50,7 +50,7 @@
 | `Ternary-Bonsai-2.5-27B`（`MTP-3` 与多模态） | `--spec-mtp --draft-tokens 3`（64 tok）与 `--mmproj-Q8_0 --chatml` | MTP-3 `89.00` 对 AR `78.06 tok/s`（`+14.0%`，接受率 `54.2%`，64/64 一致）；图文 `392.69 / 63.08 tok/s` |
 | `Qwen3-30B-A3B`（`Q4_K_M`，压缩 KV） | CUDA `pp512 / tg64` 5 次均值 | `Q8_0` KV `185.36 / 41.65 tok/s`（中位 `41.82`），`K8V4` KV `188.71 / 41.77 tok/s` |
 | `Clover-35B-A3B-Preview`（`IQ3_S`） | CUDA `--chatml --kv-dtype f16`（16 步冷专家 + 前缀图） | prefill `11.61` / decode `15.42 tok/s`（原版 8.8 tok/s）；`--block-diffusion` CUDA 与 HTTP 已验证 |
-| `Qwen3.8-27B-CRACK-IQ2_M` | WSL2（`q8_0` KV，128 ctx / `31.8K`）与 Windows 12 GB WDDM | WSL2 `5.15 tok/s`（`31.8K` 前缀 `7.74 tok/s`）；Windows 预算 9.77 GiB 小于所需 10.17 GiB 明确拒载（待 `--fit`） |
+| `Qwen3.8-27B-CRACK-IQ2_M` | WSL2（`q8_0` KV，128 ctx / `31.8K`）与 Windows 12 GB WDDM | WSL2 `5.15 tok/s`（`31.8K` 前缀 `7.74 tok/s`）；Windows 预算 9.77 GiB 小于所需 10.17 GiB 时全驻留加载会拒载；CUDA `--fit` 可改用主干分层卸载 |
 
 ## 支持范围与当前状态
 
@@ -68,6 +68,8 @@
 - **Hugging Face 权重**：`--model` 可传 Safetensors 单文件、含 `config.json` 和 `tokenizer.json` 的目录，或目录内的 `model.safetensors.index.json`。已支持的模型架构可加载 FP16、BF16、FP8（E4M3/E5M2）和 ModelOpt 或 compressed-tensors 的 NVFP4 权重。附带非平凡缩放系数的 FP8 权重会在加载时展开。
 - **KV 缓存类型**：CUDA 和 Vulkan 的 GQA 除 `f32|f16|q8_0|k8v4` 外，也接受 `--kv-dtype bf16|fp8|k4v4`。`fp8` 使用 E4M3。分块量化类型要求头维能被 32 整除。主机内存换出和前缀槽仍需要 CUDA。
 - **Vulkan 后端**：支持紧凑量化解码、协同矩阵预填、分块 GDN、MoE、视觉编码和投机解码（`--backend vulkan`），并已将 GLSL 兜底解码统一为 `WeightSample` 整数合同。Q8 权重的 INT8 协同矩阵预填要求设备支持有符号 INT8 的 16×16×32 形状，不支持时可走 FP16 或标量路径，大模型吞吐仍低于 CUDA。
+- **CUDA 预填行裁剪**：默认 `FUSIONRT_PREFILL_ROW_PRUNE=last`，经依赖验证的只读共享 KV 尾部只计算最后一行。`skip` 只跳过不需要输出的块，`off` 关闭裁剪。`last` 改变算子形状，末行 logits 可能不同，但不省略 KV 写入，也不关闭解码 Graph。
+- **CUDA 分层卸载（`--fit`）**：预留 KV 后尽量让主干层常驻 GPU，其余层由主机内存供给并顺序上传。实际分层时关闭 CUDA Graph；活跃 KV 仍留在设备上。
 - **Clover 块扩散**：CUDA 支持 `run --block-diffusion` 和 `serve --block-diffusion`。`--graph` 捕获全 GPU 预览，或捕获首个冷专家之前的 GPU 前缀；完成的块仍使用因果重放。块扩散只接收新文本提示，不支持图像、投机解码或 JSON 语法约束。
 - **多模态与 MLA**：CUDA 上的 Qwen3-VL 和 Qwen3.5 可用匹配的视觉投影和交错 M-RoPE，Qwen3-VL 另外使用 DeepStack。DeepSeek MLA 缓存只存一份 latent KV，支持 F32、F16、Q8_0，Q8_0 要求 latent 宽度能被 32 整除。
 - **合成覆盖或部分支持**：DeepSeek MLA 吸收式注意力、以及 `Qwen3.5 MoE` / `Gemma 4 MoE` 加载器目前主要为合成测试覆盖。

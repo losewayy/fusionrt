@@ -793,7 +793,7 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
 }
 
 struct CudaExecutor::DecodeBatchWorkspace {
-    explicit DecodeBatchWorkspace(const MiniGraph& graph) : ir(graph) {}
+    DecodeBatchWorkspace(const MiniGraph& graph, const CudaModelWeights& weights) : ir(graph, &weights) {}
     CudaIRWorkspace ir;
     std::array<int32_t, kMaxFusedDecodeRows> tokens;
     std::vector<cuda_ops::CudaPagedDecodeRow> bindings;
@@ -824,7 +824,7 @@ Tensor CudaExecutor::decode_batch(CudaContext& ctx, std::span<const DecodeBatchR
     }
 
     const auto& graph = weights_.ir(true);
-    if (!decode_batch_) decode_batch_ = std::make_shared<DecodeBatchWorkspace>(graph);
+    if (!decode_batch_) decode_batch_ = std::make_shared<DecodeBatchWorkspace>(graph, weights_);
     auto& batch = *decode_batch_;
     const auto& dense = weights_.dense_layers();
     batch.bindings.resize(dense.size() * rows);
