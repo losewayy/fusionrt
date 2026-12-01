@@ -324,7 +324,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     if (allow_row_prune && compute_logits && !capture_mtp_hidden_ && !weights_.has_native_mtp() &&
         !layer_trace && !op_trace && !ctx.moe_route_trace && !prof_acc().enabled && !replay && inputs_embeds.empty()) {
         const auto* setting = std::getenv("FUSIONRT_PREFILL_ROW_PRUNE");
-        const std::string_view mode = setting ? setting : "";
+        const std::string_view mode = setting ? setting : "last";
         if (mode == "skip" || mode == "last") {
             cudaStreamCaptureStatus status;
             FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &status));
