@@ -1097,7 +1097,7 @@ bool mxfp4_native_supported() {
 
 size_t mxfp4_native_weight_bytes(int N, int K) {
 #ifdef FUSIONRT_MXFP4_SM120
-    if (N > 0 && K > 0 && K % 64 == 0) return mxfp4_sm120::panel_bytes(N, K);
+    if (N > 0 && K > 0 && K % 32 == 0) return mxfp4_sm120::panel_bytes(N, K);
 #endif
     (void)N; (void)K;
     return 0;
@@ -1119,7 +1119,7 @@ void pack_mxfp4_native_weights(const void* w, void* packed, int N, int K, cudaSt
 bool try_mxfp4_native_q8_1(const void* x, const void* w, float* y, int M, int N, int K,
                           CudaArena& scratch, cudaStream_t stream, const void* prepacked) {
 #ifdef FUSIONRT_MXFP4_SM120
-    if (M < 16 || N <= 0 || K <= 0 || K % 64 || !x || (!w && !prepacked) || !y ||
+    if (M <= 0 || N <= 0 || K <= 0 || K % 32 || !x || (!w && !prepacked) || !y ||
         reinterpret_cast<uintptr_t>(x) % alignof(BlockQ8_1) || reinterpret_cast<uintptr_t>(y) % alignof(float) ||
         reinterpret_cast<uintptr_t>(prepacked) % 16 || (M - 1) / 64 >= 65535 || !mxfp4_native_supported())
         return false;

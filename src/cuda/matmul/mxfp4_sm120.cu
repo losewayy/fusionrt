@@ -1,5 +1,6 @@
 #include "fusionrt/cuda_kernels.h"
 #include "fusionrt/weight_codec.h"
+#include "mxfp4_scale.h"
 
 #include <cuda_fp4.h>
 
@@ -10,6 +11,9 @@ namespace {
 
 constexpr int BK = 2, WN = 4;
 constexpr int words_per_pair = 8;
+constexpr unsigned unit_exponent = 127;
+
+int panel_groups(int K) { return (K - 1) / 64 + 1; }
 
 struct Fp4Panels {
     unsigned* words;
@@ -21,15 +25,7 @@ __device__ uint32_t pack_q8_fp4(const BlockQ8_1& x, uint32_t* out) {
     int maxq = 0;
 #pragma unroll
     for (int j = 0; j < 32; ++j) maxq = max(maxq, abs(static_cast<int>(qs[j])));
-    const float amax = maxq * fabsf(x.d);
-    int e = 127;
-    float mul = 0.f;
-    if (amax > 0.f && isfinite(amax)) {
-        e = max(1, static_cast<int>(__float_as_uint(amax) >> 23) - 2);
-        const float scale = __uint_as_float(static_cast<unsigned>(e) << 23);
-        if (amax > 6.f * scale) ++e;
-        mul = ldexpf(x.d, 127 - e);
-    }
+    const auto [e, mul] = activation_scale(x.d, maxq);
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
         uint32_t word = 0;
@@ -41,7 +37,7 @@ __device__ uint32_t pack_q8_fp4(const BlockQ8_1& x, uint32_t* out) {
         }
         out[w] = word;
     }
-    return static_cast<uint32_t>(e);
+    return e;
 }
 
 __device__ unsigned compact_nibbles(unsigned word) {
@@ -61,21 +57,34 @@ __device__ unsigned pack_fp4_weight(const uint8_t* src, uint32_t* dst) {
     return src[0];
 }
 
-__global__ void k_pack(const BlockQ8_1* x, const uint8_t* w, Fp4Panels a, Fp4Panels b, size_t na, size_t nb) {
+template<bool HasKTail>
+__global__ void k_pack(const BlockQ8_1* x, const uint8_t* w, Fp4Panels a, Fp4Panels b,
+                       size_t na, size_t nb, int groups) {
     const size_t start = blockIdx.x * blockDim.x + threadIdx.x;
     const size_t stride = gridDim.x * blockDim.x;
     for (size_t index = start; index < na + nb; index += stride) {
-        if (index < na) {
-            auto* dst = a.words + index * words_per_pair;
-            const unsigned lo = pack_q8_fp4(x[2 * index], dst);
-            const unsigned hi = pack_q8_fp4(x[2 * index + 1], dst + 4);
-            a.scales[index] = lo | (hi << 8);
-        } else {
-            const size_t i = index - na;
-            auto* dst = b.words + i * words_per_pair;
-            const auto* src = w + i * 34;
-            b.scales[i] = pack_fp4_weight(src, dst) | (pack_fp4_weight(src + 17, dst + 4) << 8);
+        const bool activation = index < na;
+        const size_t pair = activation ? index : index - na;
+        size_t block = 2 * pair;
+        bool has_high = true;
+        if constexpr (HasKTail) {
+            // Source rows have one fewer K32 block than the pair-padded rows.
+            const size_t row = pair / groups;
+            block -= row;
+            has_high = pair - row * groups != groups - 1;
         }
+        const auto panel = activation ? a : b;
+        auto* dst = panel.words + pair * words_per_pair;
+        const auto* src = activation ? nullptr : w + block * 17;
+        const unsigned lo = activation ? pack_q8_fp4(x[block], dst) : pack_fp4_weight(src, dst);
+        unsigned hi = unit_exponent;
+        if (has_high) {
+            hi = activation ? pack_q8_fp4(x[block + 1], dst + 4) : pack_fp4_weight(src + 17, dst + 4);
+        } else {
+#pragma unroll
+            for (int i = 4; i < 8; ++i) dst[i] = 0;
+        }
+        panel.scales[pair] = lo | (hi << 8);
     }
 }
 
@@ -133,7 +142,7 @@ __device__ void stage(Fp4Tile<BM>& a, Fp4Tile<BN>& b, Fp4Panels x, Fp4Panels w,
         auto* scale = is_x ? a.scale[part] + r : b.scale[part] + r;
         // Zero data with a finite exponent keeps padding out of the dot product.
         if (valid) copy_async<4>(scale, source.scales + block, 4);
-        else *scale = 0x7f7f;
+        else *scale = unit_exponent | (unit_exponent << 8);
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
@@ -201,7 +210,7 @@ __global__ __maxnreg__(128) void k_mxfp4(Fp4Panels x, Fp4Panels w, float* y, int
 }  // namespace
 
 size_t panel_bytes(int rows, int K) {
-    const auto bytes = static_cast<size_t>(rows) * (K / 64) * (words_per_pair + 1) * sizeof(unsigned);
+    const auto bytes = static_cast<size_t>(rows) * panel_groups(K) * (words_per_pair + 1) * sizeof(unsigned);
     return (bytes + 15) & ~size_t{15};
 }
 
@@ -214,19 +223,28 @@ static unsigned pack_grid(size_t count) {
     return static_cast<unsigned>(std::min((count - 1) / 128 + 1, size_t{65535}));
 }
 
+static void pack(const BlockQ8_1* x, const void* w, Fp4Panels a, Fp4Panels b,
+                 size_t na, size_t nb, int K, cudaStream_t stream) {
+    const auto* bytes = static_cast<const uint8_t*>(w);
+    const auto grid = pack_grid(na + nb);
+    if (K % 64)
+        k_pack<true><<<grid, 128, 0, stream>>>(x, bytes, a, b, na, nb, panel_groups(K));
+    else
+        k_pack<false><<<grid, 128, 0, stream>>>(x, bytes, a, b, na, nb, panel_groups(K));
+}
+
 void pack_weights(const void* w, void* packed, int N, int K, cudaStream_t stream) {
-    const size_t nb = static_cast<size_t>(N) * (K / 64);
-    k_pack<<<pack_grid(nb), 128, 0, stream>>>(nullptr, static_cast<const uint8_t*>(w), {}, panels(packed, nb), 0, nb);
+    const size_t nb = static_cast<size_t>(N) * panel_groups(K);
+    pack(nullptr, w, {}, panels(packed, nb), 0, nb, K, stream);
 }
 
 void launch(const BlockQ8_1* x, const void* w, const void* prepacked, float* y, int M, int N, int K,
             void* scratch, cudaStream_t stream) {
-    const int groups = K / 64;
+    const int groups = panel_groups(K);
     const size_t na = static_cast<size_t>(M) * groups, nb = static_cast<size_t>(N) * groups;
-    const size_t work = prepacked ? 0 : nb;
     auto* packed = prepacked ? const_cast<void*>(prepacked) : static_cast<uint8_t*>(scratch) + panel_bytes(M, K);
     const auto a = panels(scratch, na), b = panels(packed, nb);
-    k_pack<<<pack_grid(na + work), 128, 0, stream>>>(x, static_cast<const uint8_t*>(w), a, b, na, work);
+    pack(x, w, a, b, na, prepacked ? 0 : nb, K, stream);
     if (M >= 128 && N >= 128)
         k_mxfp4<128, 128, 4, 256><<<dim3((N - 1) / 128 + 1, (M - 1) / 128 + 1), 256, 0, stream>>>(
             a, b, y, M, N, groups);

@@ -1,6 +1,7 @@
 #include "test_support.h"
 #include "extended_codec_fixture.h"
 #include "../src/models/cuda_dispatch.h"
+#include "../src/cuda/matmul/mxfp4_scale.h"
 #include "fusionrt/repack.h"
 
 namespace fusionrt::test {
@@ -216,7 +217,42 @@ static void test_integer_basis() {
     if (hash != 0x67be787fc95b6325ull) throw std::runtime_error("IQ2_S exhaustive GGML fingerprint");
 }
 
+// Independent double-precision oracle: search the actual finite UE8M0 grid.
+static unsigned reference_mxfp4_exponent(double amax) {
+    if (amax == 0.0) return 127;
+    int lo = 0, hi = 254;
+    while (lo < hi) {
+        const int mid = (lo + hi) / 2;
+        if (amax <= std::ldexp(6.0, mid - 127)) hi = mid;
+        else lo = mid + 1;
+    }
+    return static_cast<unsigned>(lo);
+}
+
+static void test_mxfp4_activation_scale() {
+    using cuda_ops::mxfp4_sm120::activation_scale;
+    for (uint32_t e = 0; e < 255; ++e) {
+        for (uint32_t bits : {1u, 0x1abcdeu, 0x2aaaabu, 0x3fffffu, 0x400000u, 0x400001u, 0x7fffffu}) {
+            for (uint32_t sign : {0u, 0x80000000u}) {
+                const float d = std::bit_cast<float>(sign | (e << 23) | bits);
+                for (int q = 0; q <= 128; ++q) {
+                    const auto expected = reference_mxfp4_exponent(q * std::abs(static_cast<double>(d)));
+                    const auto got = activation_scale(d, q);
+                    if (got.exponent != expected || got.multiplier != (q ? std::ldexp(d, 127 - int(expected)) : 0.f))
+                        throw std::runtime_error("MXFP4 activation scale disagrees with the finite UE8M0 grid");
+                }
+            }
+        }
+    }
+    for (float d : {0.f, -0.f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+        const auto [e, multiplier] = activation_scale(d, 127);
+        if (e != 127 || multiplier != 0.f) throw std::runtime_error("MXFP4 zero/nonfinite source encoding changed");
+    }
+    std::cout << "  [PASS] MXFP4 finite UE8M0 activation-scale grid and FP32 overflow\n";
+}
+
 void test_universal_weight_codecs() {
+    test_mxfp4_activation_scale();
     test_integer_basis();
     struct FixtureFile {
         const char* path = "test-weight-codecs.gguf";
@@ -587,8 +623,7 @@ static void test_wide_ptq_mmq(CudaContext& ctx) {
         throw std::runtime_error("Wide PTQ1_0 D4 MMQ must round like its AoS reference");
 }
 
-static void test_native_mxfp4(CudaContext& ctx, int M, int N) {
-    constexpr int K = 192;
+static void test_native_mxfp4(CudaContext& ctx, int M, int N, int K) {
     auto& arena = ctx.scratch_arena();
     auto rewind = arena.scoped_rewind();
     const auto fixture = std::find_if(std::begin(codec_fixtures), std::end(codec_fixtures),
@@ -611,7 +646,8 @@ static void test_native_mxfp4(CudaContext& ctx, int M, int N) {
     const auto x = ctx.upload(input, false), ref = ctx.upload(reference, false);
     auto actual = arena.alloc_tensor({M, N}, DType::F32);
     auto expected = arena.alloc_tensor({M, N}, DType::F32);
-    if (!cuda_ops::try_mxfp4_native_q8_1(x.ptr(), w.ptr(), actual.ptr<float>(), M, N, K, arena, ctx.stream())) return;
+    if (!cuda_ops::try_mxfp4_native_q8_1(x.ptr(), w.ptr(), actual.ptr<float>(), M, N, K, arena, ctx.stream()))
+        throw std::runtime_error("Native MXFP4 rejected a supported tile");
     cuda_ops::codec_mmq_q8_1(ref.ptr(), w.ptr(), DType::MXFP4, expected.ptr<float>(), M, N, K, ctx.stream());
     const auto a = ctx.download(actual), e = ctx.download(expected);
     const size_t count = static_cast<size_t>(M) * N;
@@ -622,7 +658,70 @@ static void test_native_mxfp4(CudaContext& ctx, int M, int N) {
     if (!cuda_ops::try_mxfp4_native_q8_1(x.ptr(), nullptr, actual.ptr<float>(), M, N, K,
                                          arena, ctx.stream(), packed) || ctx.download(actual).storage != a.storage)
         throw std::runtime_error("Prepacked MXFP4 changes the native projection output");
-    std::cout << "  [PASS] native sm_120f MXFP4 MMA vs rounded activation reference\n";
+}
+
+static double mxfp4_round_reference(double x) {
+    constexpr double grid[] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+    int i = 0;
+    for (; i < 7; ++i) {
+        const double midpoint = (grid[i] + grid[i + 1]) * 0.5;
+        if (std::abs(x) < midpoint || (std::abs(x) == midpoint && i % 2 == 0)) break;
+    }
+    return std::copysign(grid[i], x);
+}
+
+static void test_native_mxfp4_extreme(CudaContext& ctx) {
+    constexpr int M = 19, N = 11, K = 224, blocks = K / 32;
+    HostTensor input({M, K}, DType::Q8_1), weight({N, K}, DType::MXFP4);
+    const float d[] = {0x1p-130f, 0x1p126f, std::numeric_limits<float>::max(), -0x1p125f, 0.f};
+    // For the bottom exponent use a large weight scale so the mathematical
+    // result is normal FP32; for overflowing activation maxima do the reverse.
+    constexpr uint8_t ew[] = {252, 1, 1, 2, 127};
+    for (int n = 0; n < N; ++n) for (int b = 0; b < blocks; ++b) {
+        auto* dst = weight.storage.data() + (n * blocks + b) * 17;
+        dst[0] = ew[b % 5];
+        for (int j = 0; j < 16; ++j) {
+            // First isolate each K32 result so a lost tiny block cannot hide
+            // in the sum. The remaining output columns exercise accumulation.
+            if (n < blocks && n != b) dst[1 + j] = 0;
+            else dst[1 + j] = static_cast<uint8_t>(((j + n + b) % 3) | (((j + 2*n + b) % 3 + 8) << 4));
+        }
+    }
+    std::vector<float> expected(M * N);
+    for (int m = 0; m < M; ++m) for (int b = 0; b < blocks; ++b) {
+        const int kind = b % 5;
+        auto& x = input.data<BlockQ8_1>()[m * blocks + b];
+        x.d = d[kind];
+        int maxq = 0;
+        auto* qs = reinterpret_cast<int8_t*>(x.qs);
+        for (int j = 0; j < 32; ++j) {
+            const int q = ((j + m + 5*b) % 9 - 4) * (kind == 2 ? 31 : 1);
+            qs[j] = static_cast<int8_t>(q);
+            maxq = std::max(maxq, std::abs(q));
+        }
+        const int e = static_cast<int>(reference_mxfp4_exponent(maxq * std::abs(double(x.d))));
+        for (int n = 0; n < N; ++n) {
+            const auto* w = weight.storage.data() + (n * blocks + b) * 17;
+            constexpr int twice_e2m1[] = {0, 1, 2, 3, 4, 6, 8, 12};
+            double dot = 0;
+            for (int j = 0; j < 32; ++j) {
+                const auto qx = mxfp4_round_reference(std::ldexp(double(qs[j]) * x.d, 127 - e));
+                const int code = (w[1 + j%16] >> (4*(j/16))) & 15;
+                dot += qx * twice_e2m1[code & 7] * (code & 8 ? -0.5 : 0.5);
+            }
+            expected[m * N + n] += static_cast<float>(std::ldexp(dot, e + int(w[0]) - 254));
+        }
+    }
+    const auto x = ctx.upload(input, false), w = ctx.upload(weight, false);
+    auto& arena = ctx.scratch_arena();
+    auto rewind = arena.scoped_rewind();
+    const auto y = arena.alloc_tensor({M, N}, DType::F32);
+    if (!cuda_ops::try_mxfp4_native_q8_1(x.ptr(), w.ptr(), y.ptr<float>(), M, N, K, arena, ctx.stream()))
+        throw std::runtime_error("Native MXFP4 rejected the extreme-range regression fixture");
+    const auto actual = ctx.download(y);
+    require_codec_close(DType::MXFP4, "native FP4 MMA vs exact dyadic extreme-range reference",
+                        {actual.data<float>(), expected.size()}, expected);
+    std::cout << "  [PASS] native sm_120f MXFP4 extreme scales, saturation and unpaired K32 tail\n";
 }
 
 static void test_wide_codec_mmq(CudaContext& ctx) {
@@ -693,8 +792,17 @@ void test_cuda_codec_int8(CudaContext& ctx) {
     test_legacy_k32_mmq(ctx);
     test_wide_ptq_mmq(ctx);
     test_wide_codec_mmq(ctx);
-    test_native_mxfp4(ctx, 67, 73);
-    test_native_mxfp4(ctx, 129, 131);
+    if (cuda_ops::mxfp4_native_supported()) {
+        for (int M = 1; M <= 17; ++M) {
+            test_native_mxfp4(ctx, M, 9, 32);
+            test_native_mxfp4(ctx, M, 17, 96);
+        }
+        test_native_mxfp4(ctx, 67, 73, 192);
+        test_native_mxfp4(ctx, 129, 131, 192);
+        test_native_mxfp4(ctx, 129, 131, 224);
+        std::cout << "  [PASS] native sm_120f MXFP4 MMA vs rounded activation reference\n";
+        test_native_mxfp4_extreme(ctx);
+    }
     test_ptq_bulk_copy_mmq(ctx);
     auto& arena = ctx.scratch_arena();
     const auto mark = arena.mark();
