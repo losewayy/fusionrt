@@ -548,6 +548,8 @@ void test_gdn_loader_shapes() {
 }
 
 #ifdef FUSIONRT_ENABLE_CUDA
+#include "test_cuda_prefill_rows.inc"
+
 void test_cuda_gemma4_gguf() {
     constexpr int layers = 4, hidden = 64, vocab = 64, nq = 4, window = 32, seq = 136, ple = 64;
     constexpr float cap = 0.5f;
@@ -682,6 +684,7 @@ void test_cuda_gemma4_gguf() {
     if (eager != graph || graph.size() != seq + 16) {
         throw std::runtime_error("Gemma 4 CUDA Graph/eager tokens differ");
     }
+    test_cuda_prefill_rows(model, ctx, prompt);
     std::cout << "  [PASS] Gemma 4 four-layer GGUF, prefill rel_l2=" << rel_l2
               << ", Graph/eager 16/16 tokens, shared KV bytes=" << expected_kv_bytes << "\n";
 }

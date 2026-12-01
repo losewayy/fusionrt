@@ -39,10 +39,11 @@ public:
     void execute_prefill_chunks(CudaContext&, const int32_t*, int count, int start_pos, bool fused,
                                 LayerTrace*, OpTrace*, bool compute_logits = true, bool checkpoint_pages = false,
                                 std::span<const InputEmbedding> = {}, const std::atomic_bool* cancel = nullptr,
-                                PrefillReplay* = nullptr);
+                                PrefillReplay* = nullptr, bool allow_row_prune = false);
     std::vector<float> prefill_cuda_impl(CudaContext&, const int32_t*, int count, int start_pos, bool fused,
                                        LayerTrace* = nullptr, OpTrace* = nullptr, bool checkpoint_pages = false,
-                                       std::span<const InputEmbedding> = {}, const std::atomic_bool* cancel = nullptr);
+                                       std::span<const InputEmbedding> = {}, const std::atomic_bool* cancel = nullptr,
+                                       bool allow_row_prune = true);
     size_t inspect_scratch(CudaContext&);
     int32_t download_argmax(CudaContext&);
     int32_t sample_gpu(CudaContext&);

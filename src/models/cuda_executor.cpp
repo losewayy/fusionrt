@@ -10,8 +10,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <iostream>
 #include <numeric>
+#include <string_view>
 
 namespace fusionrt {
 namespace {
@@ -284,7 +286,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                                          int start_pos, bool use_fused, LayerTrace* layer_trace,
                                          OpTrace* op_trace, bool compute_logits, bool save_prefix_checkpoints,
                                          std::span<const InputEmbedding> inputs_embeds,
-                                         const std::atomic_bool* cancel, PrefillReplay* replay) {
+                                         const std::atomic_bool* cancel, PrefillReplay* replay, bool allow_row_prune) {
     const auto device = ctx.activate();
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
     apply_device_tuning(ctx);
@@ -319,6 +321,19 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     const auto nextn_rows = capture_mtp_hidden_ ? cuda_scratch(ctx, {capacity + 1, H}) : Tensor{};
     const auto& ir = use_fused ? weights_.fused_ir() : weights_.raw_ir();
     CudaIRWorkspace ws(ir, &weights_);
+    if (allow_row_prune && compute_logits && !capture_mtp_hidden_ && !weights_.has_native_mtp() &&
+        !layer_trace && !op_trace && !ctx.moe_route_trace && !prof_acc().enabled && !replay && inputs_embeds.empty()) {
+        const auto* setting = std::getenv("FUSIONRT_PREFILL_ROW_PRUNE");
+        const std::string_view mode = setting ? setting : "";
+        if (mode == "skip" || mode == "last") {
+            cudaStreamCaptureStatus status;
+            FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &status));
+            if (status == cudaStreamCaptureStatusNone) {
+                ws.prefill_tail = plan_cuda_prefill_tail(ir, weights_.dense_layers());
+                ws.compact_prefill_last = mode == "last";
+            }
+        }
+    }
     const auto prefix = replay && replay->enabled && inputs_embeds.empty() && !weights_.streams_weights()
         ? moe_graph_prefix(ir, weights_.moe_layers(), &ws) : std::nullopt;
     if (replay) replay->replayed = false;
@@ -514,10 +529,10 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
                                                  int start_pos, bool use_fused, LayerTrace* layer_trace,
                                                  OpTrace* op_trace, bool save_prefix_checkpoints,
                                                  std::span<const InputEmbedding> inputs_embeds,
-                                                 const std::atomic_bool* cancel) {
+                                                 const std::atomic_bool* cancel, bool allow_row_prune) {
     validate_token_ids({token_ids, static_cast<size_t>(count)}, start_pos, weights_.config().vocab_size);
     execute_prefill_chunks(ctx, token_ids, count, start_pos, use_fused, layer_trace, op_trace, true,
-                           save_prefix_checkpoints, inputs_embeds, cancel);
+                           save_prefix_checkpoints, inputs_embeds, cancel, nullptr, allow_row_prune);
     HostTensor logits = ctx.download(work_.logits);
     return {logits.data<float>(), logits.data<float>() + weights_.config().vocab_size};
 }
@@ -850,9 +865,9 @@ size_t CudaExecutor::inspect_scratch(CudaContext& ctx) {
     const std::vector<int32_t> tokens(rows, 0);
     const auto prior_used = arena.used();
     arena.track_peak(true);
-    (void)probe.prefill_cuda_impl(ctx, tokens.data(), rows, 0, true);
+    (void)probe.prefill_cuda_impl(ctx, tokens.data(), rows, 0, true, nullptr, nullptr, false, {}, nullptr, false);
     probe_session.reset_kv_and_state(ctx);
-    (void)probe.prefill_cuda_impl(ctx, tokens.data(), 1, 0, true);
+    (void)probe.prefill_cuda_impl(ctx, tokens.data(), 1, 0, true, nullptr, nullptr, false, {}, nullptr, false);
     decode_argmax(ctx, probe.work_.logits, probe.work_.token_ids, weights_.config().vocab_size);
     ctx.synchronize();
     return arena.peak() - prior_used;
@@ -1039,7 +1054,7 @@ void CudaExecutor::prepare_bench_decode(CudaContext& ctx, Bench& b) { b.args = c
 bool CudaExecutor::bench_prefill(CudaContext& ctx, Bench& b, int pp, bool replay_prefix) {
     const auto device = ctx.activate();
     execute_prefill_chunks(ctx, b.host_args, pp, 0, true, nullptr, nullptr, true, false, {}, nullptr,
-                         replay_prefix ? &b.prefill_replay : nullptr);
+                         replay_prefix ? &b.prefill_replay : nullptr, true);
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(b.host_logits.get(), work_.logits.ptr(), b.logits_bytes,
                                        cudaMemcpyDeviceToHost, ctx.stream()));
     return replay_prefix && b.prefill_replay.replayed;

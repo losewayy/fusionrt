@@ -151,7 +151,11 @@ void execute_ir_graph_cuda(
     auto restore = scratch.scoped_rewind();
     int H = g.hidden_size;
     const int first_node = segment ? segment->first : 0;
-    const int num_nodes = segment ? segment->end : static_cast<int>(g.nodes.size());
+    const auto* tail = !Observe && !segment && !all_logits && !nextn_out && !replay && !pos_dev && !kv_len_dev &&
+        !image_bounds && !vision.positions && !vision.rope_offset && vision.spans.empty() && ws.prefill_tail
+        ? &*ws.prefill_tail : nullptr;
+    const int num_nodes = segment ? segment->end
+        : (tail && !compute_logits ? tail->first_node : static_cast<int>(g.nodes.size()));
     const auto& last_use = ws.last_use;
 
     size_t boundary_bytes = 0;
@@ -212,7 +216,31 @@ void execute_ir_graph_cuda(
         Tensor::make_contiguous({M, H}, DType::F32, Backend::CUDA, x_input.ptr());
     auto& pa = prof_acc();
     int staged_layer = -1;
+    bool compacted = false;
     for (int ni = first_node; ni < num_nodes; ++ni) {
+        if (tail && ws.compact_prefill_last && M > 1 && ni == tail->first_node) {
+            const auto& input = bufs[tail->hidden];
+            if (input.data && input.dtype == DType::F32 && input.is_contiguous() &&
+                input.ndim == 2 && input.shape[0] == M && input.shape[1] == H) {
+                const int row = M - 1;
+                const auto hidden = carry_bufs[0].slice_dim0(0, 1);
+                // The only live activation is the residual; even if it owns
+                // slot 0, the source row and destination row are disjoint.
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(hidden.ptr(), input.slice_dim0(row, 1).ptr(),
+                    hidden.nbytes(), cudaMemcpyDeviceToDevice, ctx.stream()));
+                scratch.reset(layer_reset_mark);
+                carry_busy_until.fill(-1);
+                carry_busy_until[0] = last_use[tail->hidden];
+                non_carry_busy_until = -1;
+                std::fill(bufs.begin(), bufs.end(), Tensor{});
+                bufs[tail->hidden] = hidden;
+                if (ple.data) ple = ple.slice_dim0(row, 1);
+                pos_host += row;
+                start_pos += row;
+                M = 1;
+                compacted = true;
+            }
+        }
         const IRNode& node = g.nodes[ni];
         if (!node.alive) continue;
         if (node.weight_stage >= 0 && node.weight_stage != staged_layer) {
@@ -242,7 +270,7 @@ void execute_ir_graph_cuda(
                 for (int s = 0; s < kPrefillCarrySlots; ++s) {
                     if (carry_busy_until[s] < ni) {
                         carry_busy_until[s] = std::max(ni, last_use[vid]);
-                        bufs[vid] = carry_bufs[s];
+                        bufs[vid] = compacted ? carry_bufs[s].slice_dim0(0, 1) : carry_bufs[s];
                         return bufs[vid];
                     }
                 }
@@ -526,7 +554,8 @@ void execute_ir_graph_cuda(
                         q_stride = q_dim;
                     }
                     const auto* next = ni + 1 < num_nodes ? &g.nodes[ni + 1] : nullptr;
-                    const bool quantize_output = !g.block_preview && use_fused && rows == 1 && hd % 32 == 0 && hd <= 256 &&
+                    const bool quantize_output = !compacted && !g.block_preview && use_fused &&
+                        rows == 1 && hd % 32 == 0 && hd <= 256 &&
                         next && next->alive && next->op == OpKind::LINEAR && next->inputs[0] == node.out &&
                         last_use[node.out] == ni + 1 && decode_gemv(next->weight->dtype);
                     if (quantize_output) {
@@ -574,7 +603,7 @@ void execute_ir_graph_cuda(
                         cuda_ops::gqa_prefill_causal_f32(q_p, nullptr, nullptr, attn_out.ptr<float>(),
                             rows, nq, nkv, hd, start_pos, cfg.max_context, scale, ctx.stream(),
                             q_stride, state.dtype, state, 0, false);
-                    } else if (rows == 1) {
+                    } else if (rows == 1 && !compacted) {
                         record_gqa(quantize_output ? "cuda_gqa_decode_q8_1" : "cuda_gqa_decode");
                         const int split_heads = g.decode_split_kv_heads ? g.decode_split_kv_heads : nkv;
                         const int splits = select_decode_splits(ctx.cost_hardware(), pos_host + 1, split_heads, kMaxDecodeSplits);

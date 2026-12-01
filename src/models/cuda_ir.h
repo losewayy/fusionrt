@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cuda_dispatch.h"
+#include "cuda_prefill_rows.h"
 #include "cuda_weights.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -40,6 +41,8 @@ struct CudaIRWorkspace {
     const CudaModelWeights* weights;
     struct SplitProof { int cut, boundary; bool valid; };
     std::optional<SplitProof> split;
+    std::optional<CudaPrefillTail> prefill_tail;
+    bool compact_prefill_last = false;
 
     bool can_split(int cut, int boundary) {
         if (!split || split->cut != cut || split->boundary != boundary)
