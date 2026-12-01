@@ -18,17 +18,6 @@ __device__ __forceinline__ float2 scalar_softmax_update(float score, bool first,
     return {keep, weight};
 }
 
-struct MixedKv8 {
-    uint2 keys, values;
-};
-
-__device__ __forceinline__ MixedKv8 load_mixed_kv8(const uint8_t* k, const uint8_t* v, int d) {
-    const auto keys = __ldg(reinterpret_cast<const uint2*>(k + d));
-    const auto bytes = __ldg(reinterpret_cast<const uint2*>(v + d / 32 * 16 + d % 16));
-    const int shift = (d & 16) / 4;
-    return {keys, {(bytes.x >> shift) & 0x0f0f0f0fu, (bytes.y >> shift) & 0x0f0f0f0fu}};
-}
-
 bool gqa_long_paged_f16(int group, int head_dim, int visible, int max_splits, DType dtype, CudaKvView cache) {
     return dtype == DType::F16 && cache.pages && head_dim == 128 && group == 4 &&
            visible >= 4096 && max_splits > 1;
@@ -111,18 +100,24 @@ void k_gqa_decode_ordered_k8(const float* q, float* partial_out, float* partial_
                             int splits, CudaKvView cache, int sliding_window) {
     constexpr int Threads = Heads * HD / Stripes, HeadThreads = HD / Stripes, HeadWarps = HeadThreads / 32;
     constexpr int Tile = 8;
-    static_assert(HeadThreads % 32 == 0 && HD % 32 == 0 && HD <= 1024);
-    __shared__ float keys[Tile][HD], values[Tile][HD], dot[Heads][HD / 32];
+    static_assert(HeadThreads % 32 == 0 && (HD == 128 || HD == 256 || HD == 512));
+    alignas(16) __shared__ float keys[Tile][HD], values[Tile][HD];
+    __shared__ float scores[Heads][Tile];
+    __shared__ float2 weights[Heads][Tile];
     const int group = nq / nkv, blocks_per_group = (group + Heads - 1) / Heads;
     const int h = blockIdx.x / blocks_per_group, split = blockIdx.y;
     const int tid = threadIdx.x, local = tid % HeadThreads, lane = local % 32, warp = local / 32;
     const int slot = tid / HeadThreads, local_head = (blockIdx.x % blocks_per_group) * Heads + slot;
     const bool active = local_head < group;
     const int qh = h * group + local_head;
-    float query[Stripes], output[Stripes]{};
-    #pragma unroll
-    for (int d = 0; d < Stripes; ++d) {
-        query[d] = active ? q[static_cast<int64_t>(qh) * HD + local + d * HeadThreads] * scale : 0.0f;
+    constexpr int StripeGroups = HD / 128;
+    float query[StripeGroups][4], output[Stripes]{};
+    if (active) {
+        const auto* qr = q + static_cast<int64_t>(qh) * HD + 32 * (lane / 8) + lane % 8;
+        #pragma unroll
+        for (int g = 0; g < StripeGroups; ++g)
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) query[g][j] = qr[128 * g + 8 * j] * scale;
     }
     const int len = kv_len_dev ? *kv_len_dev : kv_len_host;
     const int first = sliding_window > 0 ? max(0, len - sliding_window) : 0;
@@ -132,41 +127,65 @@ void k_gqa_decode_ordered_k8(const float* q, float* partial_out, float* partial_
     float peak = -1e30f, mass = 0.0f;
     for (int base = begin; base < end; base += Tile) {
         const int count = min(Tile, end - base);
-        for (int i = tid; i < count * HD / 8; i += Threads) {
-            const int r = i / (HD / 8), d = 8 * (i % (HD / 8));
-            const int pos = base + r;
-            const auto* kr = kv_row<false, const uint8_t>(nullptr, cache, pos, h, nkv, HD);
-            const auto* vr = kv_row<true, const uint8_t>(nullptr, cache, pos, h, nkv, HD);
-            const float dk = __half2float(kv_scales<false>(cache, pos, h, HD)[d / 32]);
-            const float dv = __half2float(kv_scales<true, true>(cache, pos, h, HD)[d / 32]);
-            const auto packed = load_mixed_kv8(kr, vr, d);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                keys[r][d + j] = float(reinterpret_cast<const int8_t*>(&packed.keys)[j]) * dk;
-                values[r][d + j] = float(int(reinterpret_cast<const uint8_t*>(&packed.values)[j]) - 8) * dv;
+        stage_decode_k8v4<HD, Tile, Threads, true>(keys, values, cache, base, count, h);
+        __syncthreads();
+        if (active) {
+            for (int r = warp; r < count; r += HeadWarps) {
+                // One warp owns a score. Within each 32-channel stripe,
+                // the old shuffle steps 16 and 8 are now local adds.
+                float parts[StripeGroups];
+                #pragma unroll
+                for (int g = 0; g < StripeGroups; ++g) {
+                    const auto* kr = keys[r] + 128 * g + lane;
+                    const float even = __fmul_rn(query[g][0], kr[0]) + __fmul_rn(query[g][2], kr[64]);
+                    const float odd = __fmul_rn(query[g][1], kr[32]) + __fmul_rn(query[g][3], kr[96]);
+                    float p = even + odd;
+                    #pragma unroll
+                    for (int step = 4; step > 0; step >>= 1) p += __shfl_down_sync(0xffffffffu, p, step, 8);
+                    parts[g] = p;
+                }
+                float total = 0.0f;
+                if constexpr (StripeGroups == 4) total = (parts[0] + parts[2]) + (parts[1] + parts[3]);
+                else if constexpr (StripeGroups == 2) total = parts[0] + parts[1];
+                else total = parts[0];
+                total += __shfl_down_sync(0xffffffffu, total, 16);
+                total += __shfl_down_sync(0xffffffffu, total, 8);
+                if (lane == 0) scores[slot][r] = total;
             }
         }
         __syncthreads();
-        for (int r = 0; r < count; ++r) {
-            // Preserve each 32-channel stripe and the original cross-stripe tree.
+        if (active && warp == 0) {
+            constexpr unsigned mask = 0xffffffffu;
+            const float score = lane < count ? scores[slot][lane] : -INFINITY;
+            float next = fmaxf(peak, score);
+            // Compute the running max for all eight positions in parallel.
+            // Keep the original sequential mass and PV updates below.
             #pragma unroll
-            for (int d = 0; d < Stripes; ++d) {
-                const float p = warp_reduce_sum(query[d] * keys[r][local + d * HeadThreads]);
-                if (lane == 0) dot[slot][warp + d * HeadWarps] = p;
+            for (int step = 1; step < Tile; step *= 2) {
+                const float earlier = __shfl_up_sync(mask, next, step);
+                if (lane >= step) next = fmaxf(next, earlier);
             }
-            __syncthreads();
-            if (warp == 0) {
-                const float total = warp_reduce_sum(lane < HD / 32 ? dot[slot][lane] : 0.0f);
-                if (lane == 0) dot[slot][0] = total;
+            const float prev = __shfl_up_sync(mask, next, 1);
+            const float keep = base == begin && lane == 0 ? 0.0f : expf((lane == 0 ? peak : prev) - next);
+            const float weight = expf(score - next);
+            if (lane < count) weights[slot][lane] = {keep, weight};
+            peak = __shfl_sync(mask, next, count - 1);
+            for (int r = 0; r < count; ++r) {
+                const float k = __shfl_sync(mask, keep, r);
+                const float w = __shfl_sync(mask, weight, r);
+                mass = mass * k + w;
             }
-            __syncthreads();
-            const float2 update = scalar_softmax_update(dot[slot][0], base == begin && r == 0, peak, mass);
-            #pragma unroll
-            for (int d = 0; d < Stripes; ++d) {
-                output[d] = output[d] * update.x + update.y * values[r][local + d * HeadThreads];
-            }
-            __syncthreads();
         }
+        __syncthreads();
+        if (active) {
+            for (int r = 0; r < count; ++r) {
+                const auto update = weights[slot][r];
+                #pragma unroll
+                for (int d = 0; d < Stripes; ++d)
+                    output[d] = output[d] * update.x + update.y * values[r][local + d * HeadThreads];
+            }
+        }
+        __syncthreads();
     }
     if (active) {
         const int64_t row = static_cast<int64_t>(qh) * splits + split;
@@ -374,6 +393,10 @@ __global__ void k_gqa_prefill_tiled(
     for (int base = tile_start; base < tile_end; base += BKV) {
         if constexpr (AsyncHalf) {
             if (base + BKV < tile_end) load(stage ^ 1, base + BKV);
+        } else if constexpr (Decode && Mixed) {
+            const int count = min(BKV, tile_end - base);
+            stage_decode_k8v4<HD, BKV, Warps * 32>(keys, values, cache, base, count, kvh);
+            __syncthreads();
         } else {
             constexpr int V = Mixed || std::is_same_v<Cache, KvQ4> ? 8 :
                 (Decode || FirstPage || std::is_same_v<Cache, int8_t>) ? 16 / sizeof(Cache) : 1;
@@ -385,19 +408,10 @@ __global__ void k_gqa_prefill_tiled(
                 if constexpr (Mixed) {
                     const float dk = __half2float(kv_scales<false>(cache, pos, kvh, HD)[d / 32]);
                     const float dv = __half2float(kv_scales<true, true>(cache, pos, kvh, HD)[d / 32]);
-                    if constexpr (Decode) {
-                        const auto packed = load_mixed_kv8(kr, vr, d);
-                        #pragma unroll
-                        for (int j = 0; j < V; ++j) {
-                            keys[t][d + j] = float(reinterpret_cast<const int8_t*>(&packed.keys)[j]) * dk;
-                            values[t][d + j] = float(int(reinterpret_cast<const uint8_t*>(&packed.values)[j]) - 8) * dv;
-                        }
-                    } else {
-                        #pragma unroll
-                        for (int j = 0; j < V; ++j) {
-                            keys[t][d + j] = static_cast<int8_t>(kr[d + j]) * dk;
-                            values[t][d + j] = kv_q4_nibble(vr, d + j) * dv;
-                        }
+                    #pragma unroll
+                    for (int j = 0; j < V; ++j) {
+                        keys[t][d + j] = static_cast<int8_t>(kr[d + j]) * dk;
+                        values[t][d + j] = kv_q4_nibble(vr, d + j) * dv;
                     }
                 } else if constexpr (std::is_same_v<Cache, int8_t>) {
                     const uint4 k = *reinterpret_cast<const uint4*>(kr + d);

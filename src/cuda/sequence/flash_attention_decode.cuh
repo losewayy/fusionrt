@@ -140,5 +140,44 @@ void k_gqa_decode_paged_f16(const float* q, float* partial_out, float* partial_m
     }
 }
 
+// Packed planes are head-major. Use aligned vector loads within each
+// quantization block; split the vectors for small mixed tiles to keep more
+// loader lanes busy.
+template <int HD, int Tile, int Threads, bool OrderedKeys = false>
+__device__ __forceinline__ void stage_decode_k8v4(float (*keys)[HD + (OrderedKeys ? 0 : 8)], float (*values)[HD],
+                                                 CudaKvView cache, int base, int count, int head) {
+    static_assert(HD % 32 == 0);
+    constexpr int Vec = !OrderedKeys && Tile * HD <= Threads * 16 ? 8 : 16;
+    using Load = std::conditional_t<Vec == 8, uint2, uint4>;
+    for (int i = threadIdx.x; i < Tile * HD / Vec; i += Threads) {
+        const int r = i / (HD / Vec), d = (i % (HD / Vec)) * Vec;
+        const int pos = base + min(r, count - 1);
+        const int row = kv_packed_row(pos, head);
+        const auto* page = cache.pages[pos / kKvPageTokens];
+        const auto* v = page + cache.plane_bytes;
+        const int block = row * (HD / 32) + d / 32;
+        const float dk = __half2float(reinterpret_cast<const half*>(page + cache.elements)[block]);
+        const float dv = __half2float(reinterpret_cast<const half*>(v + cache.elements / 2)[block]);
+        const Load kbytes = *reinterpret_cast<const Load*>(page + row * HD + d);
+        const int v_offset = row * (HD / 2) + d / 32 * 16 + d % 16;
+        const Load vbytes = *reinterpret_cast<const Load*>(v + v_offset);
+        const int shift = (d & 16) / 4;
+        const auto* k = reinterpret_cast<const int8_t*>(&kbytes);
+        const auto* b = reinterpret_cast<const uint8_t*>(&vbytes);
+        #pragma unroll
+        for (int j = 0; j < Vec; j += 4) {
+            const int col = d + j;
+            // Transpose four neighboring 32-channel stripes into groups
+            // of eight consecutive lanes, one bank per lane on the QK read.
+            const int kc = OrderedKeys ? col / 128 * 128 + col % 32 / 8 * 32 + col % 128 / 32 * 8 + col % 8 : col;
+            const auto decode_v = [&](int x) { return float(((b[x] >> shift) & 15) - 8) * dv; };
+            *reinterpret_cast<float4*>(keys[r] + kc) =
+                {k[j] * dk, k[j + 1] * dk, k[j + 2] * dk, k[j + 3] * dk};
+            *reinterpret_cast<float4*>(values[r] + col) =
+                {decode_v(j), decode_v(j + 1), decode_v(j + 2), decode_v(j + 3)};
+        }
+    }
+}
+
 }  // namespace
 }  // namespace fusionrt::cuda_ops

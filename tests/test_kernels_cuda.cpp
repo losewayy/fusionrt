@@ -1352,6 +1352,36 @@ void test_cuda_wave2_prefill(CudaContext& ctx) {
                                      bounds ? "Online attention with image spans and sliding window" : "Online sliding window");
                     }
                 }
+                if (dtype == DType::Q8_0 || dtype == DType::K8V4) {
+                    constexpr int window = 37, max_splits = 64;
+                    const auto* last_q = query + (rows - 1) * stride;
+                    cuda_ops::gqa_prefill_causal_f32(last_q, nullptr, nullptr, reference_out.ptr<float>(), 1,
+                        nq, nkv, hd, total - 1, total, scale, ctx.stream(), stride, dtype, cache, window);
+                    const auto decode_ref = read(reference_out);
+                    auto length = HostTensor::create({1}, DType::I32);
+                    length.data<int>()[0] = total;
+                    const auto dev_length = ctx.upload(length, false);
+                    const auto partial = arena.alloc_tensor({nq, max_splits, hd}, DType::F32);
+                    const auto ml = arena.alloc_tensor({nq, max_splits, 2}, DType::F32);
+                    const auto decoded = arena.alloc_tensor({nq, hd}, DType::F32);
+                    const auto packed = arena.alloc_tensor({1, nq * hd}, DType::Q8_1);
+                    const auto packed_ref = arena.alloc_tensor({1, nq * hd}, DType::Q8_1);
+                    for (int splits : {1, 4, max_splits}) {
+                        cuda_ops::gqa_splitk_decode_f32(last_q, nullptr, nullptr, decoded.ptr<float>(),
+                            partial.ptr<float>(), ml.ptr<float>(), nq, nkv, hd, dev_length.ptr<int>(), total,
+                            total, scale, splits, ctx.stream(), true, dtype, nullptr, nullptr, cache, window);
+                        expect_close(read(decoded), {decode_ref.begin(), decode_ref.begin() + nq * hd}, 1e-5, 1e-5,
+                            "Compressed paged decode across a page with sliding window and splits=" + std::to_string(splits));
+                        if (splits != max_splits) continue;
+                        cuda_ops::quantize_x_q8_1(decoded.ptr<float>(), nullptr, nullptr, nullptr, packed_ref.ptr(),
+                            1, nq * hd, 0, ctx.stream());
+                        cuda_ops::gqa_splitk_decode_f32(last_q, nullptr, nullptr, nullptr,
+                            partial.ptr<float>(), ml.ptr<float>(), nq, nkv, hd, dev_length.ptr<int>(), total,
+                            total, scale, splits, ctx.stream(), true, dtype, packed.ptr<BlockQ8_1>(), nullptr, cache, window);
+                        if (ctx.download(packed_ref).storage != ctx.download(packed).storage)
+                            throw std::runtime_error("Compressed split-KV decode must preserve the packed output");
+                    }
+                }
                 if (hd != 512 && dtype == DType::F16) f16.assign(reference.begin(), reference.end());
                 if (hd != 512 && dtype == DType::Q8_0) expect_close(online, f16, 1.5e-3, 1e-2, "Q8 KV attention accuracy");
             }
