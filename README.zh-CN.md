@@ -23,15 +23,18 @@
 
 ## 实测对比
 
-测试环境：单卡 RTX 5070 Ti Laptop GPU（`sm_120`，12 GB 显存，CUDA 13.4，Windows WDDM）；统一使用 `F16` KV、`ubatch=512`，取 3 次均值，开启 CUDA Graph。MoE 模型超出单卡显存，对照组 `llama-bench` 使用 `-fitt 1024 -fitc 2048` 自动分配，`fusionrt` 使用 `inferpeak` 设备档案自动放置；`Bonsai PTQ1_0` 对照的是带三元核分支的 `PrismML llama.cpp`（`43f31f4`），其余模型对照标准 `llama.cpp`（`7874988b4`）。
+测试环境：单卡 RTX 5070 Ti Laptop GPU（`sm_120`，12 GB 显存，CUDA 13.4，Windows WDDM），统一使用 `F16` KV、`ubatch=512` 并开启 CUDA Graph（空载均值）。`Qwen3-0.6B` 与 `Qwen3.5-2B` 为 `main`（`0c12d21`）`pp2048 / tg64` 3 次均值，`Gemma 4 E4B/E2B` 与 `Bonsai 27B` 为整合版 `0c12d21` `pp2048 / tg128` 5 次均值，`Qwen3-30B-A3B`（17.3 GiB MoE 超出显存）为 `pp512 / tg64` 5 次均值（对照组 `llama-bench` 用 `-fitt 1024 -fitc 2048` 测 `pp2048 / tg64`，`fusionrt` 使用 `inferpeak` 设备档案自动放置）。`Bonsai PTQ1_0` 对照带三元核分支的 `PrismML llama.cpp`（`43f31f4`），其余模型对照标准 `llama.cpp`（`7874988b4`）。
 
-| 模型与格式 | 对照版本 | 对照 `pp2048` / `tg64`（tok/s） | `fusionrt` `pp2048` / `tg64`（tok/s） | 差异（prefill / decode） |
+| 模型与测项 | 对照版本 | 对照成绩（tok/s） | `fusionrt`（tok/s） | 差异（prefill / decode） |
 | :--- | :--- | ---: | ---: | :--- |
-| `Qwen3-0.6B`（`Q4_K_M`） | `llama.cpp` `7874988b4` | 20273.42 / 496.89 | 29131.61 / 604.13 | +43.7% / +21.6% |
-| `Qwen3.5-2B`（`Q4_K_M`，GDN） | `llama.cpp` `7874988b4` | 10818.51 / 231.91 | 12568.55 / 276.08 | +16.2% / +19.0% |
-| `Gemma 4 E4B`（`Q4_K_M`） | `llama.cpp` `7874988b4` | 8054.11 / 106.46 | 4805.82 / 117.33 | -40.3% / +10.2% |
-| `Qwen3-30B-A3B`（`Q4_K_M`，MoE 卸载） | `llama.cpp` `7874988b4` | 647.07 / 32.03 | 827.28 / 27.14 | +27.9% / -15.3% |
-| `Ternary-Bonsai-2.5-27B`（`PTQ1_0`） | `PrismML llama.cpp` `43f31f4` | 1215.66 / 62.25 | 998.74 / 50.86 | -17.8% / -18.3% |
+| `Qwen3-0.6B`（`Q4_K_M`，`pp2048 / tg64`） | `llama.cpp` `7874988b4` | 20273.42 / 496.89 | 31516.54 / 642.45 | +55.5% / +29.3% |
+| `Qwen3.5-2B`（`Q4_K_M`，GDN，`pp2048 / tg64`） | `llama.cpp` `7874988b4` | 10818.51 / 231.91 | 13939.52 / 299.46 | +28.8% / +29.1% |
+| `Gemma 4 E4B`（`Q4_K_M`，`pp2048 / tg128`） | `llama.cpp` `7874988b4`（`tg64`） | 8054.11 / 106.46 | 5989.54 / 157.89 | -25.6% / +48.3% |
+| `Gemma 4 E2B`（`Q4_K_M`，`pp2048 / tg128`） | `llama.cpp` `7874988b4`（`tg64`） | 18882.58 / 194.21 | 10398.66 / 262.10 | -44.9% / +34.9% |
+| `Qwen3-30B-A3B`（`Q4_K_M`，MoE 卸载，`pp512 / tg64`） | `llama.cpp` `7874988b4`（`pp2048`） | 647.07 / 32.03 | 184.91 / 41.67 | 口径不同 / +30.1% decode |
+| `Ternary-Bonsai-2.5-27B`（`PTQ1_0`，`pp2048 / tg128`） | `PrismML llama.cpp` `43f31f4`（`tg64`） | 1215.66 / 62.25 | 1429.27 / 70.52 | +17.6% / +13.3% |
+
+同一整合版本（`0c12d21`）补充实测：`Bonsai 27B` 开启 `--spec-mtp --draft-tokens 3`（64 token 流式）从 `78.06` 提到 `89.00 tok/s`（接受率 `54.2%`，64/64 逐 token 一致）；`Gemma 4 E4B` 随机采样（`--temp 0.7 --top-k 40`）通过设备端 `topk_f32` 从 `82.97` 提到 `98.78 tok/s`（`+19.1%`，128/128 一致）；`Qwen3-30B-A3B` 在 `Q8_0` 和 `K8V4` KV 下 decode 均值分别为 `41.65` 和 `41.77 tok/s`。
 
 ## 支持范围与当前状态
 

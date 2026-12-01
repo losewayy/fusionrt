@@ -23,15 +23,18 @@ Scoped to single-GPU consumer hardware, `fusionrt` structures a few core layers 
 
 ## Benchmarks
 
-Measured on a single RTX 5070 Ti Laptop GPU (`sm_120`, 12 GB VRAM, CUDA 13.4, Windows WDDM) using `F16` KV cache, `ubatch=512`, CUDA Graph enabled, and 3-run means. For the 17.3 GiB MoE model that exceeds VRAM, `llama-bench` uses `-fitt 1024 -fitc 2048` while `fusionrt` places experts via `inferpeak` calibration. `Ternary-Bonsai-2.5-27B` is compared against `PrismML llama.cpp` (`43f31f4`); the remaining models are compared against upstream `llama.cpp` (`7874988b4`).
+Measured on a single RTX 5070 Ti Laptop GPU (`sm_120`, 12 GB VRAM, CUDA 13.4, Windows WDDM) using `F16` KV cache, `ubatch=512`, CUDA Graph enabled, and idle-GPU multi-run means. `Qwen3-0.6B` and `Qwen3.5-2B` use `pp2048 / tg64` (3-run means on `main` `0c12d21`); `Gemma 4 E4B/E2B` and `Ternary-Bonsai-2.5-27B` use `pp2048 / tg128` (5-run means on the integrated `0c12d21` codebase); `Qwen3-30B-A3B` (`17.3 GiB` MoE exceeding VRAM) uses `pp512 / tg64` (5-run means, with `llama-bench` using `-fitt 1024 -fitc 2048` at `pp2048 / tg64` while `fusionrt` places experts via `inferpeak` calibration). `Ternary-Bonsai-2.5-27B` is compared against `PrismML llama.cpp` (`43f31f4`); the remaining models are compared against upstream `llama.cpp` (`7874988b4`).
 
-| Model | Baseline | Baseline `pp2048` / `tg64` (tok/s) | `fusionrt` `pp2048` / `tg64` (tok/s) | Delta (prefill / decode) |
+| Model | Baseline | Baseline (tok/s) | `fusionrt` (tok/s) | Delta (prefill / decode) |
 | :--- | :--- | ---: | ---: | :--- |
-| `Qwen3-0.6B` (`Q4_K_M`) | `llama.cpp` `7874988b4` | 20273.42 / 496.89 | 29131.61 / 604.13 | +43.7% / +21.6% |
-| `Qwen3.5-2B` (`Q4_K_M`, GDN) | `llama.cpp` `7874988b4` | 10818.51 / 231.91 | 12568.55 / 276.08 | +16.2% / +19.0% |
-| `Gemma 4 E4B` (`Q4_K_M`) | `llama.cpp` `7874988b4` | 8054.11 / 106.46 | 4805.82 / 117.33 | -40.3% / +10.2% |
-| `Qwen3-30B-A3B` (`Q4_K_M`, MoE offload) | `llama.cpp` `7874988b4` | 647.07 / 32.03 | 827.28 / 27.14 | +27.9% / -15.3% |
-| `Ternary-Bonsai-2.5-27B` (`PTQ1_0`) | `PrismML llama.cpp` `43f31f4` | 1215.66 / 62.25 | 998.74 / 50.86 | -17.8% / -18.3% |
+| `Qwen3-0.6B` (`Q4_K_M`, `pp2048 / tg64`) | `llama.cpp` `7874988b4` | 20273.42 / 496.89 | 31516.54 / 642.45 | +55.5% / +29.3% |
+| `Qwen3.5-2B` (`Q4_K_M`, GDN, `pp2048 / tg64`) | `llama.cpp` `7874988b4` | 10818.51 / 231.91 | 13939.52 / 299.46 | +28.8% / +29.1% |
+| `Gemma 4 E4B` (`Q4_K_M`, `pp2048 / tg128`) | `llama.cpp` `7874988b4` (`tg64`) | 8054.11 / 106.46 | 5989.54 / 157.89 | -25.6% / +48.3% |
+| `Gemma 4 E2B` (`Q4_K_M`, `pp2048 / tg128`) | `llama.cpp` `7874988b4` (`tg64`) | 18882.58 / 194.21 | 10398.66 / 262.10 | -44.9% / +34.9% |
+| `Qwen3-30B-A3B` (`Q4_K_M`, MoE offload, `pp512 / tg64`) | `llama.cpp` `7874988b4` (`pp2048`) | 647.07 / 32.03 | 184.91 / 41.67 | mixed `pp` / +30.1% decode |
+| `Ternary-Bonsai-2.5-27B` (`PTQ1_0`, `pp2048 / tg128`) | `PrismML llama.cpp` `43f31f4` (`tg64`) | 1215.66 / 62.25 | 1429.27 / 70.52 | +17.6% / +13.3% |
+
+Additional measured points on the same integrated `0c12d21` build: `Bonsai 27B` with `--spec-mtp --draft-tokens 3` (64-token stream) speeds up from `78.06` to `89.00 tok/s` (`54.2%` acceptance, `64/64` token parity); `Gemma 4 E4B` stochastic decoding (`--temp 0.7 --top-k 40`) improves from `82.97` to `98.78 tok/s` (`+19.1%`, `128/128` token parity) via device-side `topk_f32`; `Qwen3-30B-A3B` reaches `41.65` (`Q8_0` KV) and `41.77 tok/s` (`K8V4` KV) decode means.
 
 ## Scope and current state
 
