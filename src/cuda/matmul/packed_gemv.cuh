@@ -1,6 +1,6 @@
 #pragma once
 
-#include "iq_weight_pair.cuh"
+#include "iq_decode_gemv.cuh"
 
 namespace fusionrt::cuda_ops {
 namespace {
@@ -135,6 +135,15 @@ template<DType Type>
 void launch_packed_gemv(const BlockQ8_1* x, const uint8_t* w, float* y, int M, int N, int K,
             cudaStream_t stream, GemvGeometry geometry) {
     const int warps = geometry.warps == 8 ? 8 : 4;
+    if constexpr (iq_basis::supported<Type>) {
+        // A single-token warp streams one weight row; output pairing is
+        // reserved for the generic path that shares weights across tokens.
+        if (M == 1 && reinterpret_cast<uintptr_t>(w) % 2 == 0) {
+            k_iq_stream_gemv<Type><<<1 + (N - 1) / warps, warps * 32, 0, stream>>>(
+                x, w, y, N, K / WeightCodec<Type>::kBlockSize);
+            return;
+        }
+    }
     auto batch = [&]<int Batch> {
         auto run = [&]<int Outputs>() {
             const int blocks = 1 + (N - 1) / (Outputs * warps);

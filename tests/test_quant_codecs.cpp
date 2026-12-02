@@ -951,10 +951,18 @@ void test_cuda_codec_int8(CudaContext& ctx) {
                 const auto result = ctx.download(out);
                 require_codec_close(f.type, "DP4A packed decode vs dequantized Q8_1",
                                     {result.data<float>(), count}, int_ref);
-                if (unaligned && rows == 8) {
+                if (unaligned && (rows == 1 || rows == 8)) {
                     if (!cuda_ops::packed_gemv_q8_1(q.ptr(), unaligned, f.type, out.ptr<float>(), rows, N, K,
-                                                     ctx.stream(), {4, 2}) || ctx.download(out).storage != result.storage)
-                        throw std::runtime_error("Unaligned IQ GEMV changed output");
+                                                     ctx.stream(), {4, 2}))
+                        throw std::runtime_error("Unaligned IQ GEMV did not launch");
+                    const auto fallback = ctx.download(out);
+                    // The streaming single-row path reduces integer K16/K32
+                    // dots first, so it need not round like the byte fallback.
+                    if (rows == 1)
+                        require_codec_close(f.type, "Unaligned IQ GEMV vs Q8_1 reference",
+                                            {fallback.data<float>(), count}, int_ref);
+                    else if (fallback.storage != result.storage)
+                        throw std::runtime_error("Unaligned batched IQ GEMV changed output");
                 }
             }
             if (unaligned && rows == 37) {
