@@ -3,11 +3,10 @@
 #include "cuda_dispatch.h"
 #include "cuda_moe_plan.h"
 #include "cuda_tile_copy.h"
-#include "cold_expert_cost.h"
+#include "fusionrt/cost_model.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
-#include "../cuda/cuda_moe_host_staging.h"
-#include <optional>
+#include <cstring>
 
 namespace fusionrt {
 
@@ -75,15 +74,13 @@ inline std::vector<int32_t> stream_expert_groups(CudaContext& ctx, const CudaSpa
     std::array<const HostTensor*, 3> host{&layer.cpu_gate_up_w, &layer.cpu_up_w, &layer.cpu_down_w};
     std::array<Tensor, 3> gpu{};
     std::array<size_t, 3> weight_offsets{};
-    std::array<ColdExpertWeight, 3> cost_weights{};
     size_t offset = 0;
     for (size_t i = 0; i < host.size(); ++i) {
         const auto& desc = host[i]->desc;
         if (!desc.ndim) continue;
         gpu[i] = Tensor::make_contiguous({desc.shape[1], desc.shape[2]}, desc.dtype, Backend::CUDA);
         weight_offsets[i] = offset;
-        cost_weights[i] = {desc.dtype, gpu[i].nbytes()};
-        offset += detail::checked_align_up(cost_weights[i].packed_bytes, size_t{256});
+        offset += detail::checked_align_up(gpu[i].nbytes(), size_t{256});
     }
     const auto is_cold = [&](int expert) {
         return expert >= host_first && expert - host_first < host_count && expert < experts &&
@@ -92,22 +89,17 @@ inline std::vector<int32_t> stream_expert_groups(CudaContext& ctx, const CudaSpa
     std::vector<int> offsets(experts + 1);
     for (int expert : ids) if (is_cold(expert)) ++offsets[expert + 1];
     const auto& hw = ctx.cost_hardware();
-    std::vector<int> selected;
-    selected.reserve(experts);
     int largest = 0;
     for (int expert = 0; expert < experts; ++expert) {
         const int count = offsets[expert + 1];
         // CPU GEMV groups up to four input rows per weight fetch.
         const int cpu_passes = static_cast<int>(cost_detail::ceil_div(count, 4));
         const bool stream = count >= minimum_rows &&
-            select_cold_expert_path(hw, weight_stride, cpu_passes, cost_weights) == ColdExpertPath::PcieStream;
+            select_cold_expert_path(hw, weight_stride, cpu_passes) == ColdExpertPath::PcieStream;
         offsets[expert + 1] = offsets[expert] + (stream ? count : 0);
-        if (stream) {
-            selected.push_back(expert);
-            largest = std::max(largest, count);
-        }
+        largest = std::max(largest, stream ? count : 0);
     }
-    if (selected.empty()) return {};
+    if (largest == 0) return {};
 
     auto& arena = ctx.scratch_arena();
     auto rewind = arena.scoped_rewind();
@@ -133,7 +125,7 @@ inline std::vector<int32_t> stream_expert_groups(CudaContext& ctx, const CudaSpa
     const auto single_end = cursor;
     if (!fits(prefill_bytes)) return {};
     cursor = single_end;
-    const bool double_buffered = selected.size() > 1 && fits(weight_stride) && fits(prefill_bytes);
+    const bool double_buffered = fits(weight_stride) && fits(prefill_bytes);
     for (auto& w : work) w.data = arena.alloc(w.nbytes());
     auto second = gpu;
     auto* weight_base = static_cast<uint8_t*>(arena.alloc(weight_stride * (double_buffered ? 2 : 1)));
@@ -156,52 +148,35 @@ inline std::vector<int32_t> stream_expert_groups(CudaContext& ctx, const CudaSpa
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(routes.ptr(), staging, routes.nbytes(), cudaMemcpyHostToDevice, stream));
     if (trace) trace->pcie_h2d_bytes += routes.nbytes();
     CudaTileCopy copy;
-    std::optional<CudaMoeHostStaging> staging_pass;
-    const auto source = [&](size_t i, int expert) {
-        return host[i]->bytes().data() + static_cast<size_t>(expert - host_first) * cost_weights[i].packed_bytes;
-    };
-    const auto stage = [&](size_t group) {
-        const int slot = static_cast<int>(group % 2);
-        auto* pinned = host_weights + slot * weight_stride;
-        std::array<CudaMoeHostStaging::Range, 3> ranges{};
-        for (size_t i = 0; i < host.size(); ++i)
-            if (const auto bytes = cost_weights[i].packed_bytes)
-                ranges[i] = {source(i, selected[group]), pinned + weight_offsets[i], bytes};
-        staging_pass->submit(ranges, group >= 2 ? copy.source_ready(slot) : nullptr);
-    };
-    if (double_buffered) {
-        copy.start(stream);
-        staging_pass.emplace(ctx.driver_context());
-        stage(0);
-    }
-    for (size_t group = 0; group < selected.size(); ++group) {
-        const int expert = selected[group];
+    if (double_buffered) copy.start(stream);
+    int slot = 0;
+    for (int expert = 0; expert < experts; ++expert) {
         const int rows = offsets[expert + 1] - offsets[expert];
-        const int slot = double_buffered ? static_cast<int>(group % 2) : 0;
-        const auto& staged = slot == 0 ? gpu : second;
-        if (double_buffered) {
-            // The worker waited for the prior DMA from this pinned slot.
-            // The copy stream separately waits for users of the device slot.
-            staging_pass->wait();
-            const auto copy_stream = copy.acquire(slot, stream, false);
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(weight_base + slot * weight_stride, host_weights + slot * weight_stride,
-                weight_stride, cudaMemcpyHostToDevice, copy_stream));
-            copy.submitted(slot);
-            // Pack the next expert while this DMA and MMQ are in flight.
-            if (group + 1 < selected.size()) stage(group + 1);
-            copy.wait_for_weights(slot, stream);
-        } else {
-            for (size_t i = 0; i < host.size(); ++i)
-                if (const auto bytes = cost_weights[i].packed_bytes)
-                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(staged[i].ptr(), source(i, expert), bytes, cudaMemcpyHostToDevice, stream));
+        if (rows == 0) continue;
+        auto& staged = slot == 0 ? gpu : second;
+        // acquire() protects pinned source reuse from the earlier DMA, and
+        // orders reuse of the device slot after all three projections.
+        const auto copy_stream = copy.acquire(slot, stream);
+        auto* pinned = host_weights + slot * weight_stride;
+        for (size_t i = 0; i < host.size(); ++i) {
+            auto& w = staged[i];
+            if (!w.ndim) continue;
+            const auto* src = host[i]->bytes().data() + static_cast<size_t>(expert - host_first) * w.nbytes();
+            if (double_buffered) std::memcpy(pinned + weight_offsets[i], src, w.nbytes());
+            else FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(w.ptr(), src, w.nbytes(), cudaMemcpyHostToDevice, copy_stream));
         }
+        if (double_buffered)
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(weight_base + slot * weight_stride, pinned,
+                weight_stride, cudaMemcpyHostToDevice, copy_stream));
+        copy.submitted(slot);
+        copy.wait_for_weights(slot, stream);
         project_moe_group(ctx, staged[0], staged[1], staged[2], x, routes.ptr<int32_t>() + offsets[expert], weights,
             output, rows, hidden, inter, top_k, layer.geglu, gathered.ptr<float>(), gate_up.ptr<float>(),
             activated.ptr<float>(), projected.ptr<float>());
         copy.release(slot, stream);
+        if (double_buffered) slot ^= 1;
         if (trace) {
-            trace->pcie_h2d_bytes += double_buffered ? weight_stride :
-                cost_weights[0].packed_bytes + cost_weights[1].packed_bytes + cost_weights[2].packed_bytes;
+            trace->pcie_h2d_bytes += weight_stride;
             trace->gpu_bytes += weight_stride + int64_t{rows} *
                 ((7LL * hidden + 4LL * inter) * sizeof(float) + sizeof(int32_t) +
                  2 * (row_nbytes(DType::Q8_1, hidden) + row_nbytes(DType::Q8_1, inter)));
