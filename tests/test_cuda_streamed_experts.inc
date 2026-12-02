@@ -1,4 +1,4 @@
-static void test_cuda_streamed_codec_experts(CudaContext& ctx) {
+void test_cuda_streamed_codec_experts(CudaContext& ctx) {
     struct Restore {
         CudaContext& ctx;
         DeviceProfile profile;
@@ -71,12 +71,19 @@ static void test_cuda_streamed_codec_experts(CudaContext& ctx) {
                 layer.cpu_gate_up_w = gate;
                 layer.cpu_up_w = up;
             } else {
-                layer.cpu_gate_up_w = HostTensor({E, 2 * I, H}, dtype);
-                const size_t rb = row_nbytes(dtype, H);
-                for (int i = 0; i < E * I; ++i) {
-                    std::memcpy(layer.cpu_gate_up_w.storage.data() + (2 * i) * rb, gate.bytes().data() + i * rb, rb);
-                    std::memcpy(layer.cpu_gate_up_w.storage.data() + (2 * i + 1) * rb, up.bytes().data() + i * rb, rb);
+                // Match the loader: concatenate the complete gate and up matrices
+                // within each expert, rather than alternating their output rows.
+                std::vector<HostTensor> parts;
+                parts.reserve(2 * E);
+                for (int e = 0; e < E; ++e) {
+                    for (const auto* weight : {&gate, &up}) {
+                        auto part = weight->slice_dim0(e, 1);
+                        part.desc = part.desc.view({I, H});
+                        parts.push_back(std::move(part));
+                    }
                 }
+                layer.cpu_gate_up_w = model_io::concat_rows_same_dtype(parts);
+                layer.cpu_gate_up_w.desc = layer.cpu_gate_up_w.desc.view({E, 2 * I, H});
             }
             const auto stride = streamed_expert_stride(layer, ctx, rows, minimum);
             const auto aligned = [&](const HostTensor& w) {
@@ -114,7 +121,7 @@ static void test_cuda_streamed_codec_experts(CudaContext& ctx) {
             const double error = codec_rel_l2({actual.data<float>(), cold.size()}, reference);
             // Both the input and the post-SwiGLU activation are quantized to Q8_1.
             if (!(error < 0.025)) throw std::runtime_error(std::string(dtype_name(dtype)) +
-                " streamed expert relative L2 vs FP32: " + std::to_string(error));
+                (split ? " split" : " fused") + " streamed expert relative L2 vs FP32: " + std::to_string(error));
         }
     }
     std::cout << "  [PASS] Streamed WeightCodec expert groups (split and fused), CPU crossover and parity\n";
