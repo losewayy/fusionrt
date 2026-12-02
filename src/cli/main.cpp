@@ -943,7 +943,8 @@ int cmd_bench_model(int argc, char** argv) {
                 return layer.cfg.gpu_resident_experts < layer.cfg.num_experts;
             });
             std::clog << "--graph requested, benchmark used eager because "
-                      << (cold ? "some MoE experts are CPU-resident" : "CUDA Graph capture failed") << '\n';
+                      << (samples.front().prefill_rows_pruned ? "prefill row pruning was active" :
+                          cold ? "some MoE experts are CPU-resident" : "CUDA Graph capture failed") << '\n';
         }
         ubatch = std::min(pp, model.prefill_batch_limit(ctx));
 #else
@@ -989,6 +990,7 @@ int cmd_bench_model(int argc, char** argv) {
     std::cout << "model=" << model_filename(path)
               << " backend=" << backend << " graph=" << (graph_used ? "true" : "false") << " reps=" << reps
               << " ubatch=" << ubatch << " load_ms=" << load_ms
+              << " row_prune=" << (samples.front().prefill_rows_pruned ? "true" : "false")
               << '\n' << std::fixed << std::setprecision(2);
     report("pp", pp, &GenerationStats::prefill_tok_per_s);
     report("tg", tg, &GenerationStats::decode_tok_per_s);

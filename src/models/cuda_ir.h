@@ -43,6 +43,7 @@ struct CudaIRWorkspace {
     std::optional<SplitProof> split;
     std::optional<CudaPrefillTail> prefill_tail;
     bool compact_prefill_last = false;
+    bool prefill_rows_pruned = false;
 
     bool can_split(int cut, int boundary) {
         if (!split || split->cut != cut || split->boundary != boundary)

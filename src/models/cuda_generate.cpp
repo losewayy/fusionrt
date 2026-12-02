@@ -671,23 +671,30 @@ std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int
     };
     sessions_->reset_kv_and_state(ctx);
 
+    bool prefill_graph = false;
     if (pp > 0) {
         executor_->ensure_kv(ctx, 0, pp);
         std::copy(prompt.begin(), prompt.end(), host_args);
-        capture(pp, true);
+        const bool prefer_eager = (use_graph || graph_prefix) && executor_->bench_prefill_prefers_eager(ctx, pp);
+        if (!prefer_eager) {
+            capture(pp, true);
+            prefill_graph = use_graph;
+        }
         for (int rep = -1; rep < reps; ++rep) {
             sessions_->zero_cuda_gdn(ctx);
             ctx.synchronize();
             auto start = Clock::now();
-            if (use_graph) executor_->launch_bench(ctx, *bench);
+            bool rows_pruned = false;
+            if (prefill_graph) executor_->launch_bench(ctx, *bench);
             else {
-                const bool replayed = executor_->bench_prefill(ctx, *bench, pp, graph_prefix);
+                const bool replayed = executor_->bench_prefill(ctx, *bench, pp, graph_prefix && !prefer_eager, &rows_pruned);
                 if (rep >= 0) prefix_replayed |= replayed;
             }
             ctx.synchronize();
             if (rep >= 0) {
                 auto& s = results[rep];
                 s.prompt_tokens = pp;
+                s.prefill_rows_pruned = rows_pruned;
                 s.prefill_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
                 s.prefill_tok_per_s = 1000.0 * pp / s.prefill_ms;
             }
@@ -755,7 +762,7 @@ std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int
             (void)executor_->prefill_cuda_impl(ctx, prompt.data(), pp, 0, true, nullptr, trace);
         }
     }
-    for (auto& result : results) result.used_cuda_graph = use_graph || prefix_replayed;
+    for (auto& result : results) result.used_cuda_graph = prefill_graph || (tg > 0 && use_graph) || prefix_replayed;
     return results;
 }
 

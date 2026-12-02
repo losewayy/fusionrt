@@ -51,6 +51,15 @@ PrefillMmq prefill_mmq(DType dtype) {
     }
 }
 
+static bool supports_codec_mmq_prefill(DType dtype) {
+    // Q2_K uses the same MMQ kernel with a native IntegerWeightBasis.
+    return dtype == DType::Q2_K || (is_weight_codec_dtype(dtype) && !dtype_is_fp8(dtype));
+}
+
+bool supports_cuda_mmq_prefill(DType dtype) {
+    return prefill_mmq(dtype) || supports_codec_mmq_prefill(dtype);
+}
+
 void dispatch_q8_1_decode_rows(CudaContext& ctx, const void* q8, const Tensor& w, float* y,
                                 int M, int N, int K, CudaLinearObservation* observed) {
     const auto gemv = decode_gemv(w.dtype);
@@ -220,8 +229,12 @@ bool try_dense_ple_prefill(CudaContext& ctx, const float* x, const Tensor& w, fl
     return true;
 }
 
+int cuda_mmq_prefill_min_rows(const CudaContext& ctx) {
+    return std::max(16, ctx.mmq_crossover_m());
+}
+
 bool use_codec_mmq(const CudaContext& ctx, int rows, bool allow_prefill) {
-    return allow_prefill && rows >= std::max(16, ctx.mmq_crossover_m());
+    return allow_prefill && rows >= cuda_mmq_prefill_min_rows(ctx);
 }
 
 bool use_hadamard_q8_1(const CudaContext& ctx, const Tensor& w, int rows, bool use_fused, bool verify) {
@@ -311,7 +324,7 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
     }
     const bool allow_prefill = use_fused && !verify;
     const bool codec_int8 = has_weight_codec_int8(w.dtype);
-    const bool can_mmq = !dtype_is_fp8(w.dtype) && (allow_codebook_mmq || codec_int8);
+    const bool can_mmq = supports_codec_mmq_prefill(w.dtype) && (allow_codebook_mmq || codec_int8);
     const bool mmq = can_mmq && use_codec_mmq(ctx, M, allow_prefill);
     const bool fused_rotation = can_mmq &&
         use_hadamard_q8_1(ctx, w, M, use_fused, verify);
@@ -651,12 +664,11 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     int32_t* host_indices = nullptr;
     int32_t* cold_order = nullptr;
     Tensor moe_out = cuda_scratch(ctx, {M, H});
-    const int batch_min = std::max(16, ctx.mmq_crossover_m());
+    const int batch_min = cuda_mmq_prefill_min_rows(ctx);
     const bool tuned_experts = prefill_mmq(gpu_gate_up_w.dtype) && prefill_mmq(gpu_down_w.dtype) &&
         (!gpu_up_w.data || prefill_mmq(gpu_up_w.dtype));
     const auto supports_group = [](const Tensor& w) {
-        return !w.hadamard_block && !dtype_is_fp8(w.dtype) &&
-            (prefill_mmq(w.dtype) || is_weight_codec_dtype(w.dtype) || w.dtype == DType::Q2_K);
+        return !w.hadamard_block && supports_cuda_mmq_prefill(w.dtype);
     };
     bool group_hot = allow_grouped && use_fused && M >= batch_min && base > 0 && topk_idx.numel() <= INT_MAX &&
         H % 256 == 0 && I % 256 == 0 && !gate_scale.data && !up_scale.data &&

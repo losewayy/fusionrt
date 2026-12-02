@@ -1,6 +1,6 @@
 #include "test_support.h"
 #include "extended_codec_fixture.h"
-#include "../src/models/cuda_dispatch.h"
+#include "../src/models/cuda_moe_prefill.h"
 #include "../src/cuda/matmul/mxfp4_scale.h"
 #include "fusionrt/repack.h"
 
@@ -440,8 +440,11 @@ static void test_cuda_cold_codec_batch(CudaContext& ctx) {
     std::cout << "  [PASS] CUDA cold codec batch, integer and explicit F32 activation paths\n";
 }
 
+#include "test_cuda_streamed_experts.inc"
+
 void test_cuda_weight_codecs(CudaContext& ctx) {
     test_cuda_cold_codec_batch(ctx);
+    test_cuda_streamed_codec_experts(ctx);
     auto& arena = ctx.scratch_arena();
     const auto mark = arena.mark();
     const int crossover = ctx.mmq_crossover_m();
