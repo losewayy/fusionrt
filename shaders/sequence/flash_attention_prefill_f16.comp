@@ -2,14 +2,15 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-#define KV_PAGE_BINDING 4
-#include "kv_page.glsl"
 
 layout(local_size_x = 128) in;
-layout(constant_id = 0) const uint HEAD_DIM = 512u;
+#define PREFILL_HEAD_DIM 512u
+#include "kv_prefill_tile.glsl"
 layout(std430, binding = 0) readonly buffer Q { vec2 q[]; };
+#ifndef FUSIONRT_DECODE_KV_TILE
 layout(std430, binding = 1) readonly buffer KCache { uint k_cache[]; };
 layout(std430, binding = 2) readonly buffer VCache { uint v_cache[]; };
+#endif
 layout(std430, binding = 3) writeonly buffer O { vec2 o[]; };
 
 layout(push_constant) uniform Push {
@@ -38,8 +39,13 @@ void main() {
     uint kvh = qh / uint(pc.num_q_heads / pc.num_kv_heads);
     uint lane = gl_SubgroupInvocationID;
     uint q_base = (row * uint(pc.num_q_heads) + qh) * PAIRS + lane;
+#ifdef FUSIONRT_DECODE_KV_TILE
+    const int key_format = kv_format(KV_TILE_POLICY, false), value_format = kv_format(KV_TILE_POLICY, true);
+    const uint key_bytes = kv_head_bytes(HEAD_DIM, key_format), value_bytes = kv_head_bytes(HEAD_DIM, value_format);
+#else
     uint stride = uint(pc.num_kv_heads) * PAIRS;
     uint kv_base = kvh * PAIRS + lane;
+#endif
     uint pos = uint(pc.start_pos) + row;
     uint first = pc.window > 0 ? pos + 1u - min(uint(pc.window), pos + 1u) : 0u;
     uint last = pc.causal != 0 ? min(uint(pc.kv_len), pos + 1u) : uint(pc.kv_len);
@@ -53,12 +59,27 @@ void main() {
     float mass = 0.0;
     for (uint tile = first; tile < last; tile += KEY_TILE) {
         uint keys = min(KEY_TILE, last - tile);
+#ifdef FUSIONRT_DECODE_KV_TILE
+        // Each subgroup owns a different query row/window. Keep operands in
+        // lane registers instead of adding shared copies and synchronization.
+        uvec4 key_base, value_base;
+        for (uint k = 0u; k < keys; ++k) {
+            uint entry = kv_tile_entry(tile + k, kvh, uint(pc.num_kv_heads));
+            key_base[k] = entry * key_bytes;
+            value_base[k] = entry * value_bytes;
+        }
+#else
         uvec4 base;
         for (uint k = 0u; k < keys; ++k) base[k] = kv_base + kv_physical_token(tile + k) * stride;
+#endif
         vec4 dots = vec4(0.0);
         for (uint k = 0u; k < keys; ++k)
             for (uint i = 0u; i < VALUES; ++i)
+#ifdef FUSIONRT_DECODE_KV_TILE
+                dots[k] += dot(query[i], kv_tile_pair(key_base[k], 2u * (lane + i * LANES), false, key_format));
+#else
                 dots[k] += dot(query[i], unpackHalf2x16(k_cache[base[k] + i * LANES]));
+#endif
         vec4 scores = subgroupAdd(dots);
         float next_max = max_score;
         for (uint k = 0u; k < keys; ++k) next_max = max(next_max, scores[k]);
@@ -71,7 +92,11 @@ void main() {
         for (uint i = 0u; i < VALUES; ++i) {
             vec2 result = previous * accum[i];
             for (uint k = 0u; k < keys; ++k)
+#ifdef FUSIONRT_DECODE_KV_TILE
+                result += weight[k] * kv_tile_pair(value_base[k], 2u * (lane + i * LANES), true, value_format);
+#else
                 result += weight[k] * unpackHalf2x16(v_cache[base[k] + i * LANES]);
+#endif
             accum[i] = result;
         }
     }

@@ -61,6 +61,8 @@ Qwen3.6 的 `llama-bench` 对照为 **1015.23 / 52.40 tok/s**，分别对应 pp3
 
 ### Vulkan KV 缓存
 
+在硬件和头维满足条件时，Vulkan 分块预填支持全部七种 KV 格式，适用于连续和分页缓存。下表是在非 F16 缓存启用分块预填之前测得的基线。
+
 Qwen3-0.6B Q4_K_M，pp512 / tg64，ubatch 512，三次均值：
 
 | KV | 预填 tok/s | 解码 tok/s |

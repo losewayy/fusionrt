@@ -21,6 +21,17 @@ struct PushFaPrefill {
     int M, num_q_heads, num_kv_heads, head_dim, start_pos, kv_len, kv_dtype, window, causal;
     float scale;
 };
+// ID 0 is the head dimension in native F16 kernels. The decoded variants
+// use its high bits for the KV policy, keeping one specialization/cache key.
+inline constexpr uint32_t fa_prefill_specialization(uint32_t head_dim, DType type) {
+    return head_dim | (type == DType::F16 ? 0u : static_cast<uint32_t>(type) << 16u);
+}
+
+inline constexpr bool fa_prefill_tensor_fits_shared(const VkDeviceInfo& info, uint32_t head_dim, DType type) {
+    return type == DType::F16 ||
+        32u * head_dim * sizeof(uint16_t) + info.tensor_reserved_shared_bytes <= info.shared_mem_bytes;
+}
+
 struct PushFaDecode {
     int num_q_heads, num_kv_heads, head_dim, kv_len, kv_dtype, window;
     float scale;

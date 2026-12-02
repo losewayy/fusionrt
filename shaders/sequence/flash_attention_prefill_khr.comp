@@ -6,20 +6,22 @@
 #extension GL_EXT_shader_16bit_storage : require
 
 layout(local_size_x = 32) in;
-layout(constant_id = 0) const uint HEAD_DIM = 128u;
+#define PREFILL_HEAD_DIM 128u
+#define PREFILL_KV_TILE_ROWS 16u
+#include "kv_prefill_tile.glsl"
 layout(std430, binding = 0) readonly buffer Q { float q[]; };
+#ifndef FUSIONRT_DECODE_KV_TILE
 layout(std430, binding = 1) readonly buffer K { float16_t keys[]; };
 layout(std430, binding = 2) readonly buffer V { float16_t values[]; };
+#endif
 layout(std430, binding = 3) writeonly buffer O { float output_values[]; };
-#define KV_PAGE_BINDING 4
-#include "kv_page.glsl"
 
 layout(push_constant) uniform Push {
     int M, num_q_heads, num_kv_heads, head_dim, start_pos, kv_len, kv_dtype, window, causal;
     float scale;
 } pc;
 
-const uint T = 16u;
+const uint T = PREFILL_KV_TILE_ROWS;
 const uint CHUNKS = HEAD_DIM / T;
 #define ROW gl_CooperativeMatrixLayoutRowMajor
 #define COL gl_CooperativeMatrixLayoutColumnMajor
@@ -28,7 +30,9 @@ const uint CHUNKS = HEAD_DIM / T;
 #define C coopmat<float, gl_ScopeSubgroup, T, T, gl_MatrixUseAccumulator>
 
 shared float16_t query_tile[T * HEAD_DIM];
+#ifndef FUSIONRT_DECODE_KV_TILE
 shared float16_t operand[T * T];
+#endif
 shared float16_t weights[T * T];
 shared float scores[T * T];
 shared float retain[T], mass[T];
@@ -38,7 +42,9 @@ void main() {
     uint row0 = gl_WorkGroupID.y * T;
     uint kvh = qh / uint(pc.num_q_heads / pc.num_kv_heads);
     uint q_stride = uint(pc.num_q_heads) * HEAD_DIM;
+#ifndef FUSIONRT_DECODE_KV_TILE
     uint kv_stride = uint(pc.num_kv_heads) * HEAD_DIM;
+#endif
     int pos = pc.start_pos + int(row0);
     uint rows = min(T, uint(pc.M) - row0);
     uint first = uint(pc.window > 0 ? max(0, pos + 1 - pc.window) : 0);
@@ -56,13 +62,22 @@ void main() {
 
     for (uint base = first / T * T; base < end; base += T) {
         const uint n = min(T, end - base);
+#ifdef FUSIONRT_DECODE_KV_TILE
+        const uint heads = uint(pc.num_kv_heads);
+        const uint entry = kv_tile_entry(base, kvh, heads);
+        kv_stage_tile(entry, heads, n, false);
+#else
         const uint physical = kv_physical_token(base);
         const uint kv_offset = physical * kv_stride + kvh * HEAD_DIM;
+#endif
         C score = C(0.0);
         for (uint h = 0u; h < CHUNKS; ++h) {
             A a;
             B b;
             coopMatLoad(a, query_tile, h * T, HEAD_DIM, ROW);
+#ifdef FUSIONRT_DECODE_KV_TILE
+            coopMatLoad(b, kv_operand, h * T, HEAD_DIM, COL);
+#else
             if (n == T) {
                 coopMatLoad(b, keys, kv_offset + h * T, kv_stride, COL);
             } else {
@@ -72,6 +87,7 @@ void main() {
                 coopMatLoad(b, operand, 0u, T, COL);
                 barrier();
             }
+#endif
             score = coopMatMulAdd(a, b, score);
         }
         coopMatStore(score, scores, 0u, T, ROW);
@@ -101,6 +117,9 @@ void main() {
         barrier();
         A p;
         coopMatLoad(p, weights, 0u, T, ROW);
+#ifdef FUSIONRT_DECODE_KV_TILE
+        kv_stage_tile(entry, heads, n, true);
+#endif
         for (uint h = 0u; h < CHUNKS; ++h) {
             // KHR matrices don't expose element/row coordinates. Stage only
             // the 16x16 accumulator being rescaled for online softmax.
@@ -112,6 +131,9 @@ void main() {
             coopMatLoad(so_far, scores, 0u, T, ROW);
             barrier();
             B v;
+#ifdef FUSIONRT_DECODE_KV_TILE
+            coopMatLoad(v, kv_operand, h * T, HEAD_DIM, ROW);
+#else
             if (n == T) {
                 coopMatLoad(v, values, kv_offset + h * T, kv_stride, ROW);
             } else {
@@ -121,6 +143,7 @@ void main() {
                 coopMatLoad(v, operand, 0u, T, ROW);
                 barrier();
             }
+#endif
             output_matrix[h] = coopMatMulAdd(p, v, so_far);
         }
         barrier();

@@ -252,13 +252,17 @@ void test_vk_attention_precision(VkContext& vk) {
                 require_vk_close(type, "Vulkan packed decode", {result.data<float>(), q_width},
                                  std::span(expected).last(q_width), tolerance);
             }
-            if (type == DType::F16 && vk.supports_coopmat() && vk.info().has_16bit_storage) {
-                VkBatchDispatch khr{"sequence/flash_attention_prefill_khr.spv", nq, (rows + 15) / 16, 1,
+            if (vk.supports_coopmat() && vk.info().has_16bit_storage) {
+                // Three quantized blocks per head exercise halfword-aligned head starts.
+                const char* kernel = type == DType::F16 ? "sequence/flash_attention_prefill_khr.spv" :
+                    "sequence/flash_attention_prefill_khr_decoded.spv";
+                VkBatchDispatch khr{kernel, nq, (rows + 15) / 16, 1,
                     {q.slice_dim0(start, rows), key, value, prefill}, &p, sizeof(p)};
-                khr.specialization = hd;
+                khr.specialization = vk_ops::fa_prefill_specialization(hd, type);
                 vk.dispatch_single(khr);
                 const auto result = vk.download(prefill);
-                require_vk_close(type, "Vulkan KHR attention", {result.data<float>(), expected.size()}, expected, 1e-3);
+                require_vk_close(type, kernel, {result.data<float>(), expected.size()},
+                                 {p_actual.data<float>(), expected.size()}, 1e-3);
             }
         }
         arena.reset(mark);
