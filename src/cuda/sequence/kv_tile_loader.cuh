@@ -1,0 +1,244 @@
+#pragma once
+
+#include "attention_common.cuh"
+
+namespace fusionrt::cuda_ops {
+namespace {
+
+struct KvTileSource {
+    CudaKvView cache;
+    const void* keys = nullptr;
+    const void* values = nullptr;
+    int64_t contiguous_elements = 0; // Per plane, including unused capacity, excluding scales.
+};
+
+__device__ __forceinline__ uint4 load_kv16(const uint8_t* p) {
+    uint4 v;
+    asm("ld.global.v4.b32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
+struct KvHalfPairs { half2 lo, hi; };
+
+template <bool Q4>
+__device__ __forceinline__ KvHalfPairs kv_half_pairs(unsigned bytes, half2 scale) {
+    if constexpr (!Q4) bytes ^= 0x80808080u;
+    // 1024 has unit spacing in FP16. Use the mantissa to unpack four integers.
+    const unsigned lo = __byte_perm(bytes, 0x64646464u, 0x5150);
+    const unsigned hi = __byte_perm(bytes, 0x64646464u, 0x5352);
+    const auto bias = __float2half2_rn(Q4 ? 1032.f : 1152.f);
+    return {__hmul2(__hsub2(reinterpret_cast<const half2&>(lo), bias), scale),
+            __hmul2(__hsub2(reinterpret_cast<const half2&>(hi), bias), scale)};
+}
+
+// The consumer supplies the shared layout and chooses FP16 MMA fragments or
+// native/exact decode values. Tiles start on a Rows boundary (and never span
+// two pages); invalid rows are zero-filled without reading their payload.
+template <int HD, typename Cache, int Rows, int Threads>
+struct KvTileLoader {
+    static_assert(kKvPageTokens % Rows == 0 && HD % 32 == 0);
+    static constexpr bool Quantized = kv_block_packed<Cache>;
+    static constexpr int Groups = HD / 32;
+
+    KvTileSource source;
+    int base, first, end, head, heads;
+
+    __device__ __forceinline__ const uint8_t* page() const {
+        return source.cache.pages ? source.cache.pages[base / kKvPageTokens] : nullptr;
+    }
+
+    __device__ __forceinline__ int64_t first_row() const {
+        if (source.cache.pages) {
+            if constexpr (Quantized) return kv_packed_row(base, head);
+            return (base % kKvPageTokens) * heads + head;
+        }
+        return int64_t{base} * heads + head;
+    }
+
+    __device__ __forceinline__ int row_step() const { return Quantized && source.cache.pages ? 1 : heads; }
+    __device__ __forceinline__ int64_t elements() const {
+        return source.cache.pages ? source.cache.elements : source.contiguous_elements;
+    }
+
+    template <bool Value>
+    __device__ __forceinline__ const uint8_t* plane(const uint8_t* selected_page) const {
+        return source.cache.pages ? selected_page + (Value ? source.cache.plane_bytes : 0)
+            : static_cast<const uint8_t*>(Value ? source.values : source.keys);
+    }
+
+    template <class Out>
+    static constexpr bool Async = std::is_same_v<Out, Cache> && sizeof(Cache) == 2;
+
+    // One lane per quant block. Q4 reads both nibbles from the *same* 128-bit
+    // payload; Q8 uses two adjacent 128-bit loads. Each block reads one scale.
+    template <bool Q4, bool Residual, bool FromShared, class Out, class Address>
+    __device__ static __forceinline__ void quant_block(const uint8_t* src, int64_t count,
+        int64_t block, int r, int d, bool valid, Address addr) {
+        uint4 lo{}, hi{};
+        half scale = __float2half_rn(0.f);
+        if (valid) {
+            const auto load = [](const uint8_t* p) {
+                if constexpr (FromShared) return *reinterpret_cast<const uint4*>(p);
+                else return load_kv16(p);
+            };
+            lo = load(src + block * (Q4 ? 16 : 32));
+            if constexpr (!Q4) hi = load(src + block * 32 + 16);
+            scale = reinterpret_cast<const half*>(src + count / (Q4 ? 2 : 1))[block];
+        }
+        const auto scale2 = __halves2half2(scale, scale);
+        auto unpack_four = [&](unsigned bits) {
+            if constexpr (std::is_same_v<Out, float>) {
+                const float s = __half2float(scale);
+                auto get = [&](int shift) {
+                    if constexpr (Q4) return float(int((bits >> shift) & 15) - 8) * s;
+                    else return float(static_cast<int32_t>(bits << (24 - shift)) >> 24) * s;
+                };
+                return float4{get(0), get(8), get(16), get(24)};
+            } else {
+                static_assert(std::is_same_v<Out, half>);
+                auto v = kv_half_pairs<Q4>(bits, scale2);
+                if constexpr (Residual) {
+                    const auto q = kv_half_pairs<Q4>(bits, __float2half2_rn(1.f));
+                    auto diff = [&](half2 units, half2 rounded) {
+                        const auto f = __half22float2(units), h = __half22float2(rounded);
+                        const float s = __half2float(scale);
+                        return __floats2half2_rn(__fmul_rn(f.x, s) - h.x, __fmul_rn(f.y, s) - h.y);
+                    };
+                    v = {diff(q.lo, v.lo), diff(q.hi, v.hi)};
+                }
+                return uint2{reinterpret_cast<const unsigned&>(v.lo), reinterpret_cast<const unsigned&>(v.hi)};
+            }
+        };
+        auto unpack_eight = [&](unsigned x, unsigned y, int offset) {
+            const auto a = unpack_four(x), b = unpack_four(y);
+            if constexpr (std::is_same_v<Out, float>) {
+                *reinterpret_cast<float4*>(addr(r, d + offset)) = a;
+                *reinterpret_cast<float4*>(addr(r, d + offset + 4)) = b;
+            } else {
+                *reinterpret_cast<uint4*>(addr(r, d + offset)) = {a.x, a.y, b.x, b.y};
+            }
+        };
+        if constexpr (Q4) {
+            constexpr unsigned nibble = 0x0f0f0f0fu;
+            unpack_eight(lo.x & nibble, lo.y & nibble, 0);
+            unpack_eight(lo.z & nibble, lo.w & nibble, 8);
+            unpack_eight((lo.x >> 4) & nibble, (lo.y >> 4) & nibble, 16);
+            unpack_eight((lo.z >> 4) & nibble, (lo.w >> 4) & nibble, 24);
+        } else {
+            unpack_eight(lo.x, lo.y, 0);
+            unpack_eight(lo.z, lo.w, 8);
+            unpack_eight(hi.x, hi.y, 16);
+            unpack_eight(hi.z, hi.w, 24);
+        }
+    }
+
+    template <bool Value, class Out, bool Residual = false, bool FromShared = false, class Address>
+    __device__ __forceinline__ void stage_plane(const uint8_t* selected_page, Address addr) const {
+        const auto* src = plane<Value>(selected_page);
+        const int64_t row = first_row();
+        const int stride = row_step();
+        if constexpr (Quantized) {
+            for (int i = threadIdx.x; i < Rows * Groups; i += Threads) {
+                const int r = i / Groups, g = i % Groups;
+                quant_block<kv_q4_plane<Value, Cache>, Residual, FromShared, Out>(src, elements(), (row + r * stride) * Groups + g,
+                    r, g * 32, base + r >= first && base + r < end, addr);
+            }
+        } else {
+            constexpr int Vec = 16 / sizeof(Cache), Cols = HD / Vec;
+            for (int i = threadIdx.x; i < Rows * Cols; i += Threads) {
+                const int r = i / Cols, d = (i % Cols) * Vec;
+                const bool valid = base + r >= first && base + r < end;
+                const auto* in = src + ((row + r * stride) * HD + d) * sizeof(Cache);
+                if constexpr (Async<Out>) {
+                    attention_copy_16(addr(r, d), in, valid ? 16 : 0);
+                } else {
+                    const auto vec = valid ? load_kv16(in) : uint4{};
+                    const auto* x = reinterpret_cast<const Cache*>(&vec);
+                    #pragma unroll
+                    for (int j = 0; j < Vec; j += 2) {
+                        if constexpr (std::is_same_v<Cache, __nv_fp8_e4m3> && std::is_same_v<Out, half>) {
+                            const auto bits = reinterpret_cast<const uint16_t*>(&vec)[j / 2];
+                            *reinterpret_cast<half2*>(addr(r, d + j)) = __nv_cvt_fp8x2_to_halfraw2(bits, __NV_E4M3);
+                        } else {
+                            const float a = static_cast<float>(x[j]), b = static_cast<float>(x[j + 1]);
+                            if constexpr (std::is_same_v<Out, float>)
+                                *reinterpret_cast<float2*>(addr(r, d + j)) = {a, b};
+                            else
+                                *reinterpret_cast<half2*>(addr(r, d + j)) = __floats2half2_rn(a, b);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    template <class Out, bool FromShared = false, class KeyAddress, class ValueAddress>
+    __device__ __forceinline__ void stage(KeyAddress k, ValueAddress v) const {
+        const auto* p = page();
+        stage_plane<false, Out, false, FromShared>(p, k);
+        stage_plane<true, Out, false, FromShared>(p, v);
+        if constexpr (Async<Out>) attention_commit();
+    }
+};
+
+// Optional compressed producer: overlap a narrow tile's global read with
+// the previous tile's math, then unpack through the same block decoder.
+template <int HD, typename Cache, int Rows, int Threads>
+struct KvPackedStage {
+    using Loader = KvTileLoader<HD, Cache, Rows, Threads>;
+    static constexpr int KWidth = kv_q4_plane<false, Cache> ? HD / 2 : HD;
+    static constexpr int VWidth = kv_q4_plane<true, Cache> ? HD / 2 : HD;
+    static constexpr int ScaleWidth = HD / 16;
+    static constexpr int KeyBytes = Rows * (KWidth + ScaleWidth);
+    static constexpr int Bytes = KeyBytes + Rows * (VWidth + ScaleWidth);
+
+    template <int Width>
+    __device__ static void copy_plane(uint8_t* dst, const uint8_t* src, const Loader& in) {
+        static_assert(ScaleWidth == 8 || ScaleWidth == 16);
+        const int64_t row = in.first_row();
+        const auto* scales = src + in.elements() / (HD / Width) + row * ScaleWidth;
+        src += row * Width;
+        auto* out_scales = dst + Rows * Width;
+        if (in.source.cache.pages && in.base >= in.first && in.base + Rows <= in.end) {
+            // Packed pages have consecutive rows for this KV head.
+            for (int i = threadIdx.x; i < Rows * Width / 16; i += Threads)
+                attention_copy_16(dst + i * 16, src + i * 16);
+            for (int i = threadIdx.x; i < Rows * ScaleWidth / 16; i += Threads)
+                attention_copy_16(out_scales + i * 16, scales + i * 16);
+        } else {
+            const int step = in.row_step();
+            for (int i = threadIdx.x; i < Rows * Width / 16; i += Threads) {
+                const int r = i / (Width / 16), d = i % (Width / 16) * 16;
+                const int size = in.base + r >= in.first && in.base + r < in.end ? 16 : 0;
+                attention_copy_16(dst + r * Width + d, src + r * step * Width + d, size);
+            }
+            for (int r = threadIdx.x; r < Rows; r += Threads) {
+                const int size = in.base + r >= in.first && in.base + r < in.end ? ScaleWidth : 0;
+                const auto* scale = scales + r * step * ScaleWidth;
+                auto* out = out_scales + r * ScaleWidth;
+                if constexpr (ScaleWidth == 16) attention_copy_16(out, scale, size);
+                else {
+                    const auto addr = static_cast<unsigned>(__cvta_generic_to_shared(out));
+                    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;"
+                        :: "r"(addr), "l"(scale), "r"(size) : "memory");
+                }
+            }
+        }
+    }
+
+    __device__ static void copy(uint8_t* dst, const Loader& in) {
+        const auto* page = in.page();
+        copy_plane<KWidth>(dst, in.template plane<false>(page), in);
+        copy_plane<VWidth>(dst + KeyBytes, in.template plane<true>(page), in);
+        attention_commit();
+    }
+
+    template <class KeyAddress, class ValueAddress>
+    __device__ static void unpack(const uint8_t* src, KeyAddress k, ValueAddress v) {
+        Loader{{{}, src, src + KeyBytes, Rows * HD}, 0, 0, Rows, 0, 1}.template stage<half, true>(k, v);
+    }
+};
+
+}  // namespace
+}  // namespace fusionrt::cuda_ops

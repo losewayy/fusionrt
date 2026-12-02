@@ -2,6 +2,7 @@
 #include "multimodal_positions.h"
 #include "cuda_ir.h"
 #include "cuda_profile.h"
+#include "../cuda/sequence/flash_attention.h"
 #include "../core/moe_residency.h"
 #include "../core/moe_route_trace.h"
 #include "fusionrt/sampler.h"
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdlib>
 #include <iostream>
 #include <numeric>
@@ -29,10 +31,13 @@ constexpr int kPrefillCarrySlots = 8;
 int decode_split_bucket(const CudaContext& ctx, const DenseGQAConfig& cfg, int rows, int visible, bool use_fused) {
     if (cfg.mla.latent_rank > 0)
         return use_fused ? mla_attention_splits(ctx.cost_hardware(), cfg, rows, visible) : 1;
-    const int capacity = select_decode_splits(ctx.cost_hardware(), visible, cfg.num_key_value_heads, kMaxDecodeSplits);
-    // Preserve the scratch layout in the graph key and recapture at the
-    // T32 launch boundary. Layer-local KV dtype and window are capture invariant.
-    return capacity - 1 + (visible >= 4096 ? kMaxDecodeSplits : 0);
+    // Different layers can have different launch shapes. Key by the common
+    // context bucket, not one representative layer's capacity, and keep the
+    // long paged F16 T32 boundary separate. Layer shapes/windows are invariant.
+    const int length_bucket = ctx.cost_hardware().sm_count > 0
+        ? static_cast<int>(std::bit_width(decode_split_context_bucket(visible))) - 1
+        : select_decode_splits({}, visible, 1, kMaxDecodeSplits) - 1;
+    return length_bucket + (visible >= kDecodeSplitBucketTokens ? kMaxDecodeSplits : 0);
 }
 
 }  // namespace
@@ -890,10 +895,12 @@ Tensor CudaExecutor::decode_batch(CudaContext& ctx, std::span<const DecodeBatchR
             const auto& layer = dense[l];
             const auto& c = layer.cfg;
             const auto& cache = kv[layer.kv_source_layer < 0 ? l : static_cast<size_t>(layer.kv_source_layer)];
-            const int split_heads = graph.decode_split_kv_heads ? graph.decode_split_kv_heads : c.num_key_value_heads;
-            const int capacity = select_decode_splits(ctx.cost_hardware(), row.position + 1, split_heads, kMaxDecodeSplits);
+            const int length = row.position + 1;
+            const int visible = layer.sliding_window > 0 ? std::min(length, layer.sliding_window) : length;
+            const int capacity = cuda_ops::gqa_decode_split_capacity(ctx.cost_hardware(), visible,
+                c.num_attention_heads, c.num_key_value_heads, c.head_dim, cache.dtype, kMaxDecodeSplits);
             const int splits = cuda_ops::gqa_paged_decode_row_splits(c.num_attention_heads, c.num_key_value_heads,
-                c.head_dim, row.position + 1, capacity, cache, layer.sliding_window);
+                c.head_dim, length, capacity, cache, layer.sliding_window);
             batch.bindings[l * rows + m] = {cache.pages, row.position, row.position + 1, splits};
             batch.layers[l].rows = device_bindings + l * rows;
             batch.layers[l].max_splits = std::max(batch.layers[l].max_splits, splits);
