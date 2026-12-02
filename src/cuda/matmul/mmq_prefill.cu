@@ -1355,6 +1355,41 @@ void mmq_tuned_q8_1(const void* x, const void* w, DType dtype, float* y, int M, 
     }
 }
 
+std::vector<std::pair<unsigned, int>> mmq_calibration_candidates(DType type, int m) {
+    std::vector<std::pair<unsigned, int>> result;
+    if (m <= 0) throw std::invalid_argument("MMQ calibration requires positive M");
+    visit_tuned_mmq(type, [&]<class W> {
+        const auto& active = *mmq_residency<W>().active_ctas;
+        constexpr bool wide = TunedMmqFormat<W>::wide_menu || std::is_same_v<W, BlockQ4_A>;
+        for (unsigned id = 0; id < mmq_candidates<W>.size(); ++id) {
+            const auto& tile = cost_detail::mmq_tiles[id];
+            if (active[id] > 0 && cost_detail::mmq_tile_supports_rows(tile, m, wide)) {
+                result.emplace_back(id, mmq_candidates<W>[id].shared);
+            }
+        }
+    });
+    return result;
+}
+
+void launch_mmq_calibration_candidate(DType type, unsigned id, const void* x_q8, const void* w, float* y,
+                                      int m, int n, int k, cudaStream_t stream) {
+    const auto alignment = cost_detail::mmq_weight_alignment(type);
+    if (!alignment || m <= 0 || n <= 0 || k <= 0 || k % 256 != 0 || !x_q8 || !w || !y ||
+        reinterpret_cast<uintptr_t>(x_q8) % alignof(BlockQ8_1) ||
+        reinterpret_cast<uintptr_t>(w) % alignment || reinterpret_cast<uintptr_t>(y) % alignof(float)) {
+        throw std::invalid_argument("Invalid MMQ calibration buffers, dtype or shape");
+    }
+    visit_tuned_mmq(type, [&]<class W> {
+        const auto& candidates = mmq_candidates<W>;
+        const auto& active = *mmq_residency<W>().active_ctas;
+        constexpr bool wide = TunedMmqFormat<W>::wide_menu || std::is_same_v<W, BlockQ4_A>;
+        if (id >= candidates.size() || active[id] == 0 ||
+            !cost_detail::mmq_tile_supports_rows(cost_detail::mmq_tiles[id], m, wide))
+            throw std::invalid_argument("MMQ calibration candidate is unavailable on this device");
+        candidates[id].launch(static_cast<const BlockQ8_1*>(x_q8), static_cast<const W*>(w), y, m, n, k, stream);
+    });
+}
+
 void dequantize_to_f16(const void* w, DType dt, uint16_t* out_f16, int N, int K, cudaStream_t stream) {
     half* out = reinterpret_cast<half*>(out_f16);
     if (dt == DType::Q8_A) {

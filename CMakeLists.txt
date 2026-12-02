@@ -235,6 +235,7 @@ set(FUSIONRT_SOURCES
     src/models/cuda_model.cpp
     src/models/vulkan_model.cpp
     src/bench/bench_runner.cpp
+    src/bench/mmq_calibration.cpp
 )
 
 if(FUSIONRT_ENABLE_CUDA)

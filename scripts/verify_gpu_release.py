@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -10,6 +11,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+from uuid import UUID
 
 import torch
 
@@ -34,6 +36,22 @@ def compiler_build(src, build, arch, *flags):
         f"-DCMAKE_CUDA_ARCHITECTURES={arch}-real", *flags)
     run("cmake", "--build", build)
     run("ctest", "--test-dir", build, "--output-on-failure", "--no-tests=error")
+
+
+def cuda_uuid(value):
+    if isinstance(value, str):
+        try:
+            return UUID(value.lower().removeprefix("gpu-")).hex
+        except ValueError:
+            return None
+    return None
+
+
+def profile_number_matches(applied, expected):
+    # Older engines wrote rounded numbers with nine significant digits.
+    return (type(applied) in (float, int) and type(expected) in (float, int)
+            and math.isfinite(applied) and math.isfinite(expected)
+            and math.isclose(applied, expected, rel_tol=5e-9))
 
 
 def check_engine(engine, baseline, model, profile, report_dir):
@@ -68,10 +86,14 @@ def check_engine(engine, baseline, model, profile, report_dir):
     result = json.loads(trace.read_text(encoding="utf-8"))
     applied = result.get("applied_device_profile", {})
     expected = json.loads(profile.read_text(encoding="utf-8-sig"))
-    uuid = expected.get("device_uuid")
+    uuid = cuda_uuid(expected.get("device_uuid"))
+    measurements = expected.get("mmq_measurements", [])
     if (applied.get("loaded_from_file") is not True or applied.get("backend") != "cuda" or not uuid
-            or uuid != applied.get("device_uuid") or uuid != result.get("device_uuid")
-            or any(applied.get(key) != expected[key] for key in ("generated_at", "measured_hbm_bw_gbps", "pcie_h2d_gbps")
+            or uuid != cuda_uuid(applied.get("device_uuid")) or uuid != cuda_uuid(result.get("device_uuid"))
+            or (measurements and applied.get("mmq_measurement_count") != len(measurements))
+            or (expected.get("generated_at") is not None and applied.get("generated_at") != expected["generated_at"])
+            or any(not profile_number_matches(applied.get(key), expected[key])
+                   for key in ("measured_hbm_bw_gbps", "pcie_h2d_gbps")
                    if expected.get(key) is not None)):
         raise RuntimeError("The timed engine did not confirm the requested device profile")
 
@@ -133,11 +155,14 @@ def main():
     run(*cli, "attention", "--device", "cuda:0", "--library", build / shim_name,
         "--seq-len", "73", "--kv-len", "513", "--layout", "blhd", "--batch", "2",
         "--out", out / "attention-cross.json", cwd=kernprobe, env=env)
-    run(sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_dit.py", "-k", "test_fusionrt_native_scopes",
-        cwd=inferpeak, env={**env, "INFERPEAK_TEST_FUSIONRT_BRIDGE": "1"})
+    run(sys.executable, "-m", "unittest", "test_dit.CudaTests.test_fusionrt_native_scopes",
+        cwd=inferpeak / "tests", env={**env, "INFERPEAK_TEST_FUSIONRT_BRIDGE": "1",
+                                      "PYTHONPATH": os.pathsep.join((str(inferpeak), env["PYTHONPATH"]))})
     profile = out / "device_profile.json"
+    mmq = out / "mmq.json"
+    run(build / ("fusionrt" + exe_suffix), "bench", "--suite", "mmq", "--output", mmq)
     run(out / "inferpeak" / ("inferpeak" + exe_suffix), "--backend", "cuda", "--device", "0",
-        "--calibrate", "--export-profile", profile, "--json", out / "inferpeak.json")
+        "--calibrate", "--mmq-measurements", mmq, "--export-profile", profile, "--json", out / "inferpeak.json")
     run(sys.executable, "-m", "kernprobe", "validate", out / "inferpeak.json", cwd=kernprobe, env=env)
     check_engine(build / ("fusionrt" + exe_suffix), baseline, model, profile, out)
     if qwen:

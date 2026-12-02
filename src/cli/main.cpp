@@ -70,7 +70,7 @@ void print_usage(std::string_view command = {}) {
     if (show("bench-model")) std::cout << "fusionrt bench-model --model PATH [--pp N] [--tg N] [--decode-prefix N]\n"
         << "  [--backend cuda|vulkan] [--vk-device N] [--ubatch N] [--reps N] [--graph|--no-graph] [--profile-ops FILE]\n"
         << placement << vulkan << "  Vulkan benchmark speculation:\n" << speculative;
-    if (show("bench")) std::cout << "fusionrt bench [--suite all|fusions|blocks|vulkan] [--output FILE] [--vk-device N]\n";
+    if (show("bench")) std::cout << "fusionrt bench [--suite all|fusions|blocks|vulkan|mmq] [--output FILE] [--vk-device N]\n";
     if (command == "info") std::cout << "fusionrt info\n";
 }
 

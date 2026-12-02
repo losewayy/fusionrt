@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fusionrt/device_profile.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "fusionrt/cuda_backend.h"
 #endif
@@ -61,8 +62,10 @@ struct BenchmarkEntry {
     std::string name;
     std::string backend;  // cuda, vulkan, cpu
     int device_index = 0;
+    std::string device_uuid;
     std::string dtype = "fp32";
     std::vector<int64_t> shape;
+    std::optional<MmqMeasurement> mmq_calibration;
     TimingStats timing;
     bool has_numerical_audit = false;
     NumericalAudit audit;
@@ -91,7 +94,12 @@ struct AbTimingResult {
     TimingStats b_stats;
 };
 
+inline constexpr int kMmqCalibrationWarmupIters = 2;
+inline constexpr int kMmqCalibrationMeasuredIters = 11;
+
 #ifdef FUSIONRT_ENABLE_CUDA
+std::vector<BenchmarkEntry> measure_mmq_calibration(CudaContext& ctx);
+
 AbTimingResult measure_cuda_ab_interleaved(
     CudaContext& ctx,
     const std::function<void(cudaStream_t)>& fn_a,

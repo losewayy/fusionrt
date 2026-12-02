@@ -1,4 +1,5 @@
 #include "fusionrt/bench.h"
+#include "fusionrt/cost_model.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "fusionrt/cuda_backend.h"
 #include "fusionrt/cuda_kernels.h"
@@ -62,12 +63,15 @@ struct NvmlSample {
     double power_w = 0.0;
 };
 
-NvmlSample read_nvml(int dev_idx) {
+NvmlSample read_nvml(int dev_idx, const std::string& cuda_uuid) {
     NvmlSample s;
 #ifdef FUSIONRT_HAS_NVML
     if (nvmlInit_v2() == NVML_SUCCESS) {
         nvmlDevice_t dev{};
-        if (nvmlDeviceGetHandleByIndex_v2(static_cast<unsigned int>(dev_idx), &dev) == NVML_SUCCESS) {
+        const auto status = cuda_uuid.empty()
+            ? nvmlDeviceGetHandleByIndex_v2(static_cast<unsigned int>(dev_idx), &dev)
+            : nvmlDeviceGetHandleByUUID(("GPU-" + cuda_uuid).c_str(), &dev);
+        if (status == NVML_SUCCESS) {
             unsigned int sm_c = 0, mem_c = 0, temp = 0, pwr = 0;
             if (nvmlDeviceGetClockInfo(dev, NVML_CLOCK_SM, &sm_c) == NVML_SUCCESS) s.sm_clock_mhz = sm_c;
             if (nvmlDeviceGetClockInfo(dev, NVML_CLOCK_MEM, &mem_c) == NVML_SUCCESS) s.mem_clock_mhz = mem_c;
@@ -87,6 +91,7 @@ NvmlSample read_nvml(int dev_idx) {
     }
 #else
     (void)dev_idx;
+    (void)cuda_uuid;
 #endif
     return s;
 }
@@ -141,10 +146,18 @@ JsonValue entry_to_json(const BenchmarkEntry& e, const NvmlSample& nv) {
     obj["name"] = JsonValue(e.name);
     obj["backend"] = JsonValue(e.backend);
     obj["device_index"] = JsonValue(e.device_index);
+    if (!e.device_uuid.empty()) obj["device_uuid"] = JsonValue(e.device_uuid);
     obj["dtype"] = JsonValue(e.dtype);
-    JsonArray sh;
-    for (int64_t d : e.shape) sh.emplace_back(d);
-    obj["shape"] = JsonValue(std::move(sh));
+    if (e.mmq_calibration) {
+        const auto& sample = *e.mmq_calibration;
+        obj["shape"] = JsonObject{{"M", sample.m}, {"N", sample.n}, {"K", sample.k},
+                                  {"candidate_id", static_cast<int64_t>(sample.candidate_id)},
+                                  {"shared_bytes", sample.shared_bytes}, {"l2_resident", sample.l2_resident ? 1 : 0}};
+    } else {
+        JsonArray sh;
+        for (int64_t d : e.shape) sh.emplace_back(d);
+        obj["shape"] = JsonValue(std::move(sh));
+    }
     obj["timing"] = timing_to_json(e.timing, nv);
 
     if (e.has_numerical_audit) {
@@ -177,6 +190,12 @@ JsonValue entry_to_json(const BenchmarkEntry& e, const NvmlSample& nv) {
     if (e.decode_tok_per_s > 0.0) metrics["decode_tok_per_s"] = JsonValue(e.decode_tok_per_s);
     if (e.speedup_vs_baseline > 0.0) metrics["speedup_vs_baseline"] = JsonValue(e.speedup_vs_baseline);
     if (!e.baseline_id.empty()) metrics["baseline_id"] = JsonValue(e.baseline_id);
+    if (e.mmq_calibration) {
+        const auto candidate = e.mmq_calibration->candidate_id;
+        metrics["compute_path"] = "mma.sync.int8";
+        metrics["implementation"] = std::string(kMmqCalibrationImplementation);
+        metrics["stable_candidate_id"] = std::string(cost_detail::mmq_tiles[candidate].id);
+    }
     obj["metrics"] = JsonValue(std::move(metrics));
 
     obj["status"] = JsonValue(e.status);
@@ -347,7 +366,7 @@ int run_benchmark_suite(const std::string& suite, const std::string& output_json
     };
     bool supported = false;
 #ifdef FUSIONRT_ENABLE_CUDA
-    supported = suite == "all" || suite == "fusions" || suite == "blocks";
+    supported = suite == "all" || suite == "fusions" || suite == "blocks" || suite == "mmq";
 #endif
 #ifdef FUSIONRT_ENABLE_VULKAN
     supported = supported || suite == "all" || suite == "vulkan";
@@ -375,14 +394,17 @@ int run_benchmark_suite(const std::string& suite, const std::string& output_json
     return 1;
 #else
     size_t l2_bytes = 32ULL * 1024ULL * 1024ULL;
+    const bool mmq_suite = suite == "mmq";
+    std::string cuda_uuid;
 #ifdef FUSIONRT_ENABLE_CUDA
     std::unique_ptr<CudaContext> cuda;
     if (suite != "vulkan") {
-        cuda = std::make_unique<CudaContext>(0, 512, 256);
+        cuda = std::make_unique<CudaContext>(0, mmq_suite ? 32 : 512, mmq_suite ? 32 : 256);
         l2_bytes = cuda->info().l2_cache_bytes;
+        cuda_uuid = cuda->info().device_uuid;
     }
 #endif
-    NvmlSample nv_start = read_nvml(0);
+    NvmlSample nv_start = read_nvml(0, cuda_uuid);
     std::vector<BenchmarkEntry> entries;
     std::mt19937_64 rng(2026);
 
@@ -396,6 +418,8 @@ int run_benchmark_suite(const std::string& suite, const std::string& output_json
     auto run_all = (suite == "all");
 
 #ifdef FUSIONRT_ENABLE_CUDA
+
+    if (mmq_suite) entries = measure_mmq_calibration(*cuda);
 
     // -------------------------------------------------------------------------
     // 1. CUDA Fusions Suite
@@ -954,7 +978,7 @@ int run_benchmark_suite(const std::string& suite, const std::string& output_json
     }
 #endif  // FUSIONRT_ENABLE_VULKAN
 
-    NvmlSample nv_end = read_nvml(0);
+    NvmlSample nv_end = read_nvml(0, cuda_uuid);
 
     // Build canonical bench_report.v1.json
     JsonObject root;
@@ -988,6 +1012,7 @@ int run_benchmark_suite(const std::string& suite, const std::string& output_json
         d["index"] = JsonValue(cd.device_id);
         d["name"] = JsonValue(cd.name);
         d["backend"] = JsonValue("cuda");
+        if (!cd.device_uuid.empty()) d["device_uuid"] = JsonValue(cd.device_uuid);
         d["vendor"] = JsonValue("NVIDIA");
         d["driver_version"] = JsonValue(cd.driver_version);
         d["compute_capability"] = JsonValue(std::to_string(cd.sm_major) + "." + std::to_string(cd.sm_minor));
@@ -1029,18 +1054,21 @@ int run_benchmark_suite(const std::string& suite, const std::string& output_json
     root["hardware"] = JsonValue(std::move(hw));
 
     JsonObject l2f;
-    l2f["enabled"] = JsonValue(true);
-    l2f["buffer_bytes"] = JsonValue(static_cast<int64_t>(std::max<size_t>(l2_bytes * 2, 64ULL * 1024ULL * 1024ULL)));
+    const bool flush_l2 = !mmq_suite || (!entries.empty() && !entries.front().mmq_calibration->l2_resident);
+    l2f["enabled"] = JsonValue(flush_l2);
+    l2f["buffer_bytes"] = JsonValue(flush_l2
+        ? static_cast<int64_t>(std::max<size_t>(l2_bytes * 2, 64ULL * 1024ULL * 1024ULL)) : 0);
     l2f["device_l2_bytes"] = JsonValue(static_cast<int64_t>(l2_bytes));
     JsonObject iab;
-    iab["enabled"] = JsonValue(true);
-    iab["pattern"] = JsonValue("ABAB");
-    iab["warmup_iters"] = JsonValue(5);
-    iab["measured_iters"] = JsonValue(30);
+    iab["enabled"] = JsonValue(!mmq_suite);
+    if (!mmq_suite) iab["pattern"] = JsonValue("ABBA");
+    iab["warmup_iters"] = JsonValue(mmq_suite ? kMmqCalibrationWarmupIters : 5);
+    iab["measured_iters"] = JsonValue(mmq_suite ? kMmqCalibrationMeasuredIters : 30);
     JsonObject meth;
     meth["l2_flush"] = JsonValue(std::move(l2f));
     meth["interleaved_ab"] = JsonValue(std::move(iab));
-    meth["timer_backend"] = JsonValue("hybrid");
+    meth["timer_backend"] = JsonValue(mmq_suite ? "cuda_event" : "hybrid");
+    if (mmq_suite) meth["candidate_order"] = JsonValue("rotated_round_robin");
     root["methodology"] = JsonValue(std::move(meth));
 
     JsonArray b_arr;

@@ -4,6 +4,8 @@
 #include "fusionrt/quant_basis.h"
 #include "fusionrt/tensor.h"
 
+#include <utility>
+
 namespace fusionrt::cuda_ops {
 
 void layernorm_f32(const float* x, const float* weight, const float* bias, float* out,
@@ -119,6 +121,9 @@ void mmq_q5_k_q8_1(const void* x_q8, const void* w, float* y, int M, int N, int 
                      const CostHardware& hw = {});
 void mmq_tuned_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,
                     cudaStream_t stream, const CostHardware& hw, CudaArena* scratch);
+std::vector<std::pair<unsigned, int>> mmq_calibration_candidates(DType type, int m);
+void launch_mmq_calibration_candidate(DType type, unsigned id, const void* x_q8, const void* w, float* y,
+                                      int m, int n, int k, cudaStream_t stream);
 // The first inter_dim weight rows are gate and the next inter_dim are up.
 void mmq_gated_q8_1(const void* x_q8, const void* w, DType weight_dtype, void* out_q8,
                      int M, int inter_dim, int K, bool geglu, cudaStream_t stream);

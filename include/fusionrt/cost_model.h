@@ -468,6 +468,10 @@ inline std::optional<unsigned> mmq_candidate_id(std::string_view stable_id) {
     return std::nullopt;
 }
 
+inline constexpr bool mmq_tile_supports_rows(const MmqTile& tile, int m, bool wide) {
+    return (wide || (tile.m != 128 && tile.n != 128)) && (tile.stages == 2 || m >= 256);
+}
+
 struct MmqResidency {
     int registers_per_sm = 0;
     int warps_per_sm = 0;
@@ -558,9 +562,8 @@ inline MmqTileConfig select_mmq_tile(const CostHardware& hw, int M, int N, int K
     const unsigned count = residency ? std::size(mmq_tiles) : legacy_count;
     const auto viable = [&](unsigned i, int shared) {
         const auto& tile = mmq_tiles[i];
-        return (compiled_tiles & (1u << i)) && ((tile.m != 128 && tile.n != 128) || supports_128_tile) &&
-               shared > 0 && shared <= hw.shared_bytes_per_block &&
-               (tile.stages == 2 || M >= 256);
+        return (compiled_tiles & (1u << i)) && mmq_tile_supports_rows(tile, M, supports_128_tile) &&
+               shared > 0 && shared <= hw.shared_bytes_per_block;
     };
     const auto shared_for = [&](unsigned i) {
         const auto& tile = mmq_tiles[i];
