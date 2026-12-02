@@ -865,7 +865,6 @@ __global__ void k_codebook_gemv(const float* __restrict__ x, const uint8_t* __re
     }
 }
 
-#include "ptq_decode_digits.cuh"
 #include "ptq_decode_batched.cuh"
 
 template<int Warps, int Rows, bool Prepacked = false>

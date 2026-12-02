@@ -2,6 +2,8 @@
 
 #include "../cuda_common.cuh"
 #include "fusionrt/weight_codec.h"
+#include "iq_weight_pair.cuh"
+#include "ptq_decode_digits.cuh"
 
 #include <cuda_bf16.h>
 
@@ -449,6 +451,10 @@ template <class W, bool Gated = false, bool ExpandQ4 = false>
 struct WeightTileCodec {
     static_assert(!ExpandQ4 || (std::is_same_v<W, BlockQ4_KA> && !Gated));
     static constexpr bool universal = requires { typename W::Codec; };
+    static constexpr DType iq_format = [] {
+        if constexpr (universal) return iq_basis::format_of<typename W::Codec>;
+        return DType::F32;
+    }();
     static constexpr bool folded_q3 = [] {
         if constexpr (universal) return std::is_same_v<typename W::Codec, WeightCodec<DType::Q3_K>>;
         return false;
@@ -742,41 +748,36 @@ __device__ __forceinline__ void load_subbyte_k_tile(const W* w,
     }
 }
 
-template <class Codec>
-__device__ __forceinline__ uint2 iq_signed_pair(const uint8_t* b, int sub, int pair) {
-    using namespace codec_detail;
-    uint64_t grid;
-    unsigned signs;
-    if constexpr (std::is_same_v<Codec, WeightCodec<DType::IQ2_XXS>>) {
-        const auto* group = b + 2 + sub * 8;
-        grid = iq2xxs_grid[group[pair]];
-        signs = ksigns_iq2xs[(le32(group + 4) >> (7 * pair)) & 127];
-    } else if constexpr (std::is_same_v<Codec, WeightCodec<DType::IQ2_XS>>) {
-        const unsigned packed = le16(b + 2 + sub * 8 + pair * 2);
-        grid = iq2xs_grid[packed & 511u];
-        signs = ksigns_iq2xs[packed >> 9];
-    } else if constexpr (std::is_same_v<Codec, WeightCodec<DType::IQ2_S>>) {
-        const int i = 4 * sub + pair;
-        grid = iq2s_grid[b[2 + i] | (((b[66 + sub] >> (2 * pair)) & 3) << 8)];
-        signs = b[34 + i];
-    } else if constexpr (std::is_same_v<Codec, WeightCodec<DType::IQ3_XXS>>) {
-        const auto* ids = b + 2 + sub * 8 + pair * 2;
-        grid = iq3xxs_grid[ids[0]] | (static_cast<uint64_t>(iq3xxs_grid[ids[1]]) << 32);
-        signs = ksigns_iq2xs[(le32(b + 66 + sub * 4) >> (7 * pair)) & 127];
-    } else {
-        static_assert(std::is_same_v<Codec, WeightCodec<DType::IQ3_S>>);
-        const auto* ids = b + 2 + sub * 8 + pair * 2;
-        const unsigned hi = b[66 + sub] >> (2 * pair);
-        grid = iq3s_grid[ids[0] | ((hi & 1u) << 8)] |
-               (static_cast<uint64_t>(iq3s_grid[ids[1] | ((hi & 2u) << 7)]) << 32);
-        signs = b[74 + sub * 4 + pair];
+template <DType Type, class W, int BN, int BK, int Threads>
+__device__ __forceinline__ void load_iq_codec_tile(const W* w, typename WeightTileCodec<W>::template Tile<BN, BK>& ws,
+                                                  int n0, int N, int K, int kb) {
+    using Codec = typename W::Codec;
+    constexpr int subs = Codec::kBlockSize / 32;
+    static_assert(subs % BK == 0 && Codec::kBlockBytes % 2 == 0 && Threads % 32 == 0);
+    const bool even = reinterpret_cast<uintptr_t>(w) % 2 == 0;
+    const int pair = threadIdx.x % 4;
+    const int row = threadIdx.x / 4;
+    // Each 128-byte store wavefront covers four even or four odd rows.
+    // Both 16-byte segments of those rows hit distinct bank groups.
+    const int first = (row & ~7) + 2 * (row % 4) + (row / 4) % 2;
+    for (int n = first; n < BN; n += Threads / 4) {
+        const auto* src = w[int64_t{n0 + min(n, N - 1 - n0)} * (K / Codec::kBlockSize) + kb / subs].packed;
+        const float d = pair == 0 ? codec_detail::half_bits(iq_basis::load_u16<0>(src, even)) : 0.0f;
+        #pragma unroll
+        for (int slot = 0; slot < BK; ++slot) {
+            const int sub = kb % subs + slot;
+            const unsigned aux = iq_basis::load_aux<Type, 0>(src, sub, even);
+            *reinterpret_cast<uint2*>(ws.segment(n, slot * 2 + pair / 2) + (pair % 2) * 2) =
+                iq_basis::decode_pair<Type, 0>(src, sub, pair, even, aux);
+            if (pair == 0) {
+                const unsigned bits = iq_basis::has_aux<Type> ? aux >> 28 : iq_basis::scale_bits<Type>(src, sub);
+                const float lo = iq_basis::scale<Type>(d, bits);
+                if constexpr (Codec::kMmqScaleSize == 16)
+                    ws.set_scale(slot, n, lo, iq_basis::scale<Type>(d, bits >> 4));
+                else ws.set_scale(slot, n, lo);
+            }
+        }
     }
-    auto apply_signs = [](unsigned word, unsigned bits) {
-        const unsigned ones = (bits | (bits << 7) | (bits << 14) | (bits << 21)) & 0x01010101u;
-        return (word ^ (ones * 255)) + ones;
-    };
-    return make_uint2(apply_signs(static_cast<unsigned>(grid), signs & 15),
-                      apply_signs(static_cast<unsigned>(grid >> 32), signs >> 4));
 }
 
 __device__ __forceinline__ unsigned iq4_lookup_word(unsigned indices) {
@@ -795,11 +796,8 @@ __device__ __forceinline__ void load_codec_tile(const W* w, typename WeightTileC
                                                int n0, int N, int K, int kb) {
     using Codec = typename W::Codec;
     constexpr int subs = Codec::kBlockSize / 32;
-    constexpr bool iq_pair = std::is_same_v<Codec, WeightCodec<DType::IQ2_XXS>> ||
-                             std::is_same_v<Codec, WeightCodec<DType::IQ2_XS>> || std::is_same_v<Codec, WeightCodec<DType::IQ2_S>> ||
-                             std::is_same_v<Codec, WeightCodec<DType::IQ3_XXS>> || std::is_same_v<Codec, WeightCodec<DType::IQ3_S>>;
     constexpr bool iq4 = std::is_same_v<Codec, WeightCodec<DType::IQ4_NL>> || std::is_same_v<Codec, WeightCodec<DType::IQ4_XS>>;
-    constexpr int lanes = Codec::kHasWarpInt8Block || iq_pair ? 4 : 8;
+    constexpr int lanes = Codec::kHasWarpInt8Block ? 4 : 8;
     const int word = threadIdx.x % lanes;
     const int last = K / 32 - 1;
     for (int n = threadIdx.x / lanes; n < BN; n += Threads / lanes) {
@@ -807,22 +805,18 @@ __device__ __forceinline__ void load_codec_tile(const W* w, typename WeightTileC
         if constexpr (Codec::kHasWarpInt8Block && BK == subs) {
             const auto packed = Codec::load_int8_block(row[kb / subs].packed, word);
             const float scale = packed.scale();
-            #pragma unroll
-            for (int slot = 0; slot < BK; ++slot) {
-                ws.segment(n, slot * 2)[word] = packed.word(slot, word);
-                ws.segment(n, slot * 2 + 1)[word] = packed.word(slot, word + 4);
-                if (word == 0) ws.set_scale(slot, n, scale);
-            }
+            stage_ptq_int8_block(packed, word, [&]<int Slot>(int2 q) {
+                ws.segment(n, Slot * 2)[word] = q.x;
+                ws.segment(n, Slot * 2 + 1)[word] = q.y;
+                if (word == 0) ws.set_scale(Slot, n, scale);
+            });
         } else {
             #pragma unroll
             for (int slot = 0; slot < BK; ++slot) {
                 const int sub = subs < BK ? min(kb + slot, last) : kb + slot;
                 const auto* src = row[sub / subs].packed;
                 const int part = sub % subs;
-                if constexpr (iq_pair) {
-                    *reinterpret_cast<uint2*>(ws.segment(n, slot * 2 + word / 2) + (word % 2) * 2) =
-                        iq_signed_pair<Codec>(src, part, word);
-                } else if constexpr (iq4) {
+                if constexpr (iq4) {
                     ws.segment(n, slot * 2 + word / 4)[word % 4] = iq4_lookup_word(Codec::nibble_word(src, part * 8 + word));
                 } else {
                     ws.segment(n, slot * 2 + word / 4)[word % 4] = Codec::decode_word(src, part * 8 + word);
@@ -914,6 +908,8 @@ __device__ __forceinline__ void load_mmq_tile(
         if constexpr (BK == 4 && (std::is_same_v<typename W::Codec, IntegerWeightBasis<DType::Q2_K>> ||
                                   std::is_same_v<typename W::Codec, WeightCodec<DType::Q3_K>>)) {
             load_subbyte_k_tile<W, BN, Threads>(w, ws, n0, N, K, kb);
+        } else if constexpr (iq_basis::supported<Codec::iq_format>) {
+            load_iq_codec_tile<Codec::iq_format, W, BN, BK, Threads>(w, ws, n0, N, K, kb);
         } else {
             load_codec_tile<W, BN, BK, Threads>(w, ws, n0, N, K, kb);
         }

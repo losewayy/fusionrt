@@ -633,12 +633,30 @@ bool try_launch_gated_mmq(const BlockQ8_1* x, const W* w, BlockQ8_1* out, int M,
     return true;
 }
 
-template <typename W, int BM, int BN, int WN, int WM = BM / 16, int Stages = 2>
+template <typename W, int BM, int BN, int WN, int WM = BM / 16, int Stages = 2, bool CheckResidency = false>
 bool launch_codec_mmq_tile(const BlockQ8_1* x, const W* w, float* y, int M, int N, int K, cudaStream_t stream) {
     constexpr int bytes = sizeof(MmqBuffers<W, BM, BN, 4, Stages>);
     constexpr int dynamic = bytes > 48 * 1024 ? bytes : 0;
     constexpr int threads = (BM / (WM * 16)) * (BN / (WN * 8)) * 32;
     constexpr auto kernel = mmq_kernel<W, BM, BN, WN, 4, WM, Stages>();
+    if constexpr (CheckResidency) {
+        static_assert(dynamic == 0);
+        static thread_local unsigned long long checked_context = 0;
+        static thread_local bool resident = false;
+        const auto context = cuda_context_id();
+        if (checked_context != context) {
+            cudaFuncAttributes attr{};
+            FUSIONRT_CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel));
+            int device = 0, max_regs = 0, blocks = 0;
+            FUSIONRT_CUDA_CHECK(cudaGetDevice(&device));
+            FUSIONRT_CUDA_CHECK(cudaDeviceGetAttribute(&max_regs, cudaDevAttrMaxRegistersPerBlock, device));
+            if (threads <= attr.maxThreadsPerBlock && attr.numRegs <= max_regs / threads)
+                FUSIONRT_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, threads, 0));
+            resident = blocks > 0;
+            checked_context = context;
+        }
+        if (!resident) return false;
+    }
     if (!mmq_shared_available<bytes>([&](int size) {
         return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, size);
     })) return false;
@@ -1184,9 +1202,16 @@ void codec_mmq_q8_1(const void* x, const void* w, DType dtype, float* y, int M, 
             // Wide tiles amortize codec expansion across more queries. Single
             // buffering keeps the extra columns within the shared-memory budget.
             if (M >= 512 && N >= 4096) {
+                constexpr DType iq = WeightTileCodec<W>::iq_format;
                 if constexpr (WeightTileCodec<W>::folded_q3) {
                     if (launch_codec_mmq_tile<W, 64, 128, 4, 2, 1>(qx, qw, y, M, N, K, stream)) return;
                 } else {
+                    if constexpr (iq == DType::IQ2_XS || iq == DType::IQ2_S || iq == DType::IQ3_S) {
+                        // Stage 128 weight rows in one pass with 16 warps. Some
+                        // architectures compile this tile with too many registers
+                        // for 512 threads; keep the smaller CTA as the fallback.
+                        if (launch_codec_mmq_tile<W, 128, 128, 2, 4, 1, true>(qx, qw, y, M, N, K, stream)) return;
+                    }
                     if (launch_codec_mmq_tile<W, 128, 128, 4, 4, 1>(qx, qw, y, M, N, K, stream)) return;
                 }
             }

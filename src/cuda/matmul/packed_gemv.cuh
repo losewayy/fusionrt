@@ -1,5 +1,7 @@
 #pragma once
 
+#include "iq_weight_pair.cuh"
+
 namespace fusionrt::cuda_ops {
 namespace {
 
@@ -36,45 +38,27 @@ __device__ unsigned packed_gemv_word(const uint8_t* w, int group, int word) {
     }
 }
 
-__device__ __forceinline__ unsigned apply_codebook_signs(unsigned grid, unsigned signs) {
-    signs &= 15;
-    const unsigned ones = (signs | (signs << 7) | (signs << 14) | (signs << 21)) & 0x01010101u;
-    return (grid ^ (ones * 255u)) + ones;
-}
-
 struct PackedGemvBasis {
     int2 q;
     IntegerWeightGroup p;
 };
 
-template<DType Type>
+template<DType Type, int Alignment>
 __device__ __forceinline__ PackedGemvBasis packed_gemv_basis(const uint8_t* src, int sub, int word) {
-    using namespace codec_detail;
     using Basis = IntegerWeightBasis<Type>;
     unsigned lo, hi;
     IntegerWeightGroup p;
-    if constexpr (Type == DType::IQ2_XXS || Type == DType::IQ3_XXS) {
-        constexpr bool iq2 = Type == DType::IQ2_XXS;
-        const auto* sign_ptr = iq2 ? src + 6 + sub * 8 : src + 66 + sub * 4;
-        const auto read = [](const uint8_t* b) {
-            return (reinterpret_cast<uintptr_t>(b) & 1) == 0 ? __ldg(reinterpret_cast<const uint16_t*>(b)) : le16(b);
-        };
-        const unsigned aux = read(sign_ptr) | (unsigned{read(sign_ptr + 2)} << 16);
-        const unsigned seven = (aux >> (7 * (word / 2))) & 127u;
-        const unsigned signs = seven | ((__popc(seven) & 1u) << 7);
-        if constexpr (iq2) {
-            const auto grid = iq2xxs_grid[src[2 + sub * 8 + word / 2]];
-            lo = static_cast<unsigned>(grid);
-            hi = static_cast<unsigned>(grid >> 32);
-        } else {
-            const unsigned idx = read(src + 2 + sub * 8 + word);
-            lo = iq3xxs_grid[idx & 255u];
-            hi = iq3xxs_grid[idx >> 8];
-        }
-        lo = apply_codebook_signs(lo, signs);
-        hi = apply_codebook_signs(hi, signs >> 4);
-        const float d = __half2float(__ushort_as_half(read(src)));
-        p = {d * (0.5f + (aux >> 28)) * (iq2 ? 0.25f : 0.5f)};
+    if constexpr (iq_basis::supported<Type>) {
+        const unsigned aux = iq_basis::load_aux<Type, Alignment>(src, sub, false);
+        const auto q = iq_basis::decode_pair<Type, Alignment>(src, sub, word / 2, false, aux);
+        lo = q.x;
+        hi = q.y;
+        const float d = codec_detail::half_bits(iq_basis::load_u16<Alignment>(src, false));
+        unsigned bits;
+        if constexpr (iq_basis::has_aux<Type>) bits = aux >> 28;
+        else bits = iq_basis::scale_bits<Type>(src, sub);
+        if constexpr (Basis::kMmqScaleSize == 16) bits >>= 4 * (word / 4);
+        p = {iq_basis::scale<Type>(d, bits)};
     } else {
         lo = packed_gemv_word<Type>(src, sub, word);
         hi = packed_gemv_word<Type>(src, sub, word + 1);
@@ -85,7 +69,7 @@ __device__ __forceinline__ PackedGemvBasis packed_gemv_basis(const uint8_t* src,
 
 // A lane owns eight weights within one scale group. Apply the scale once
 // after both DP4A terms, and keep those weights live across activation rows.
-template<DType Type, int Batch, int Outputs>
+template<DType Type, int Batch, int Outputs, int Alignment>
 __global__ void k_packed_gemv_q8_1(const BlockQ8_1* __restrict__ x, const uint8_t* __restrict__ weight,
                                  float* __restrict__ y, int M, int N, int K) {
     using Basis = IntegerWeightBasis<Type>;
@@ -105,7 +89,7 @@ __global__ void k_packed_gemv_q8_1(const BlockQ8_1* __restrict__ x, const uint8_
         #pragma unroll
         for (int r = 0; r < Outputs; ++r) {
             if (n + r >= N) continue;
-            weights[r] = packed_gemv_basis<Type>(block + r * stride, sub, word);
+            weights[r] = packed_gemv_basis<Type, Alignment>(block + r * stride, sub, word);
         }
         #pragma unroll
         for (int m = 0; m < Batch; ++m) {
@@ -152,10 +136,19 @@ void launch_packed_gemv(const BlockQ8_1* x, const uint8_t* w, float* y, int M, i
             cudaStream_t stream, GemvGeometry geometry) {
     const int warps = geometry.warps == 8 ? 8 : 4;
     auto batch = [&]<int Batch> {
-        if (geometry.rows_per_warp == 2)
-            k_packed_gemv_q8_1<Type, Batch, 2><<<1 + (N - 1) / (2 * warps), warps * 32, 0, stream>>>(x, w, y, M, N, K);
-        else
-            k_packed_gemv_q8_1<Type, Batch, 1><<<1 + (N - 1) / warps, warps * 32, 0, stream>>>(x, w, y, M, N, K);
+        auto run = [&]<int Outputs>() {
+            const int blocks = 1 + (N - 1) / (Outputs * warps);
+            if constexpr (iq_basis::supported<Type>) {
+                static_assert(IntegerWeightBasis<Type>::kBlockBytes % 2 == 0);
+                if (reinterpret_cast<uintptr_t>(w) % 2 == 0) {
+                    k_packed_gemv_q8_1<Type, Batch, Outputs, 2><<<blocks, warps * 32, 0, stream>>>(x, w, y, M, N, K);
+                    return;
+                }
+            }
+            k_packed_gemv_q8_1<Type, Batch, Outputs, 1><<<blocks, warps * 32, 0, stream>>>(x, w, y, M, N, K);
+        };
+        if (geometry.rows_per_warp == 2) run.template operator()<2>();
+        else run.template operator()<1>();
     };
     if (M == 1) batch.template operator()<1>();
     else if (M == 2) batch.template operator()<2>();

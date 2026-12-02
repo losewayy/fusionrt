@@ -730,7 +730,8 @@ static void test_native_mxfp4_extreme(CudaContext& ctx) {
 static void test_wide_codec_mmq(CudaContext& ctx) {
     constexpr int M = 512, N = 4097, reference_rows = 65;
     for (const auto& f : codec_fixtures) {
-        if (f.type != DType::IQ4_NL && f.type != DType::Q3_K && f.type != DType::IQ2_S) continue;
+        if (f.type != DType::IQ4_NL && f.type != DType::Q3_K &&
+            f.type != DType::IQ2_XS && f.type != DType::IQ2_S && f.type != DType::IQ3_S) continue;
         auto& arena = ctx.scratch_arena();
         auto rewind = arena.scoped_rewind();
         const int K = 3 * f.elements;
@@ -743,7 +744,11 @@ static void test_wide_codec_mmq(CudaContext& ctx) {
         auto wide = arena.alloc_tensor({M, N}, DType::F32);
         auto narrow = arena.alloc_tensor({reference_rows, N}, DType::F32);
         cuda_ops::quantize_x_q8_1(x.ptr<float>(), nullptr, nullptr, nullptr, q.ptr(), M, K, 0, ctx.stream());
-        cuda_ops::codec_mmq_q8_1(q.ptr(), w.ptr(), f.type, wide.ptr<float>(), M, N, K, ctx.stream(), ctx.cost_hardware());
+        CudaGraphExec graph;
+        graph.capture(ctx.stream(), [&] {
+            cuda_ops::codec_mmq_q8_1(q.ptr(), w.ptr(), f.type, wide.ptr<float>(), M, N, K, ctx.stream(), ctx.cost_hardware());
+        });
+        graph.launch(ctx.stream());
         cuda_ops::codec_mmq_q8_1(q.ptr(), w.ptr(), f.type, narrow.ptr<float>(), reference_rows, N, K,
                                 ctx.stream(), ctx.cost_hardware());
         const auto actual = ctx.download(wide), expected = ctx.download(narrow);
@@ -791,7 +796,56 @@ static void test_ptq_bulk_copy_mmq(CudaContext& ctx) {
     }
 }
 
+static void test_iq_decode_dispatch(CudaContext& ctx) {
+    constexpr int N = 4097, K = 1024;
+    constexpr float eps = 1e-5f;
+    auto& arena = ctx.scratch_arena();
+    auto rewind = arena.scoped_rewind();
+    std::mt19937_64 rng(91);
+    const auto a = ctx.upload(rand_f32({1, K}, rng), false);
+    const auto b = ctx.upload(rand_f32({1, K}, rng), false);
+    const auto norm = ctx.upload(rand_f32({K}, rng), false);
+    const auto q8 = arena.alloc_tensor({1, K}, DType::Q8_1);
+    const auto reference = arena.alloc_tensor({1, N}, DType::F32);
+    const auto actual = arena.alloc_tensor({1, N}, DType::F32);
+    const auto sum = arena.alloc_tensor({1, K}, DType::F32);
+    const auto sum_ref = arena.alloc_tensor({1, K}, DType::F32);
+    for (const auto& f : codec_fixtures) {
+        if (f.type != DType::IQ2_S && f.type != DType::IQ3_S) continue;
+        const auto w = ctx.upload(packed_fixture(f, {N, K}), false);
+        for (int mode = 0; mode < 3; ++mode) {
+            cuda_ops::quantize_x_q8_1(a.ptr<float>(), mode == 2 ? b.ptr<float>() : nullptr,
+                mode ? norm.ptr<float>() : nullptr, mode == 2 ? sum_ref.ptr<float>() : nullptr,
+                q8.ptr(), 1, K, eps, ctx.stream());
+            if (!cuda_ops::packed_gemv_q8_1(q8.ptr(), w.ptr(), f.type, reference.ptr<float>(), 1, N, K,
+                                           ctx.stream(), {8, 1}))
+                throw std::runtime_error("IQ decode reference did not launch");
+            CudaLinearObservation observed;
+            auto run = [&] {
+                if (mode == 0) dispatch_linear(ctx, a.ptr<float>(), w, actual.ptr<float>(), 1, N, K, true, false, &observed);
+                else if (mode == 1) dispatch_rmsnorm_linear(ctx, a.ptr<float>(), norm, w, actual.ptr<float>(),
+                                                           1, N, K, eps, true, false, &observed);
+                else dispatch_add_rmsnorm_linear(ctx, a.ptr<float>(), b.ptr<float>(), norm, w, sum.ptr<float>(),
+                                                 actual.ptr<float>(), 1, N, K, eps, true, false, &observed);
+            };
+            CudaGraphExec graph;
+            graph.capture(ctx.stream(), run);
+            graph.launch(ctx.stream());
+            if (observed.execution != CudaLinearExecution::Dp4a || observed.batched ||
+                ctx.download(actual).storage != ctx.download(reference).storage ||
+                (mode == 2 && ctx.download(sum).storage != ctx.download(sum_ref).storage))
+                throw std::runtime_error(std::string(dtype_name(f.type)) + " single-token Q8_1 dispatch mismatch");
+        }
+        CudaLinearObservation verify;
+        dispatch_linear(ctx, a.ptr<float>(), w, actual.ptr<float>(), 1, N, K, true, true, &verify);
+        if (verify.execution != CudaLinearExecution::Fp32Simt)
+            throw std::runtime_error("IQ verification must retain FP32 activations");
+    }
+    std::cout << "  [PASS] IQ2_S/IQ3_S single-token Q8_1 dispatch (plain, normalized and residual)\n";
+}
+
 void test_cuda_codec_int8(CudaContext& ctx) {
+    test_iq_decode_dispatch(ctx);
     test_legacy_k32_mmq(ctx);
     test_wide_ptq_mmq(ctx);
     test_wide_codec_mmq(ctx);
@@ -835,6 +889,13 @@ void test_cuda_codec_int8(CudaContext& ctx) {
             const auto& b = qblocks[i / 32];
             const float d = f.type == DType::PTQ1_0 ? fp16_to_fp32(fp32_to_fp16(b.d)) : b.d;
             rounded[i] = d * reinterpret_cast<const int8_t*>(b.qs)[i % 32];
+        }
+        uint8_t* unaligned = nullptr;
+        if (f.type == DType::IQ2_XXS || f.type == DType::IQ2_XS || f.type == DType::IQ2_S ||
+            f.type == DType::IQ3_XXS || f.type == DType::IQ3_S) {
+            unaligned = static_cast<uint8_t*>(arena.alloc(src.storage.size() + 1)) + 1;
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(unaligned, w.ptr(), src.storage.size(),
+                                               cudaMemcpyDeviceToDevice, ctx.stream()));
         }
         double format_gemv = 0.0, format_mmq = 0.0;
         for (const int rows : {1, 2, 3, 4, 8, 16, 17, 37, 129, 256}) {
@@ -890,6 +951,16 @@ void test_cuda_codec_int8(CudaContext& ctx) {
                 const auto result = ctx.download(out);
                 require_codec_close(f.type, "DP4A packed decode vs dequantized Q8_1",
                                     {result.data<float>(), count}, int_ref);
+                if (unaligned && rows == 8) {
+                    if (!cuda_ops::packed_gemv_q8_1(q.ptr(), unaligned, f.type, out.ptr<float>(), rows, N, K,
+                                                     ctx.stream(), {4, 2}) || ctx.download(out).storage != result.storage)
+                        throw std::runtime_error("Unaligned IQ GEMV changed output");
+                }
+            }
+            if (unaligned && rows == 37) {
+                cuda_ops::codec_mmq_q8_1(q.ptr(), unaligned, f.type, out.ptr<float>(), rows, N, K, ctx.stream());
+                if (ctx.download(out).storage != eager.storage)
+                    throw std::runtime_error("Unaligned IQ MMQ changed output");
             }
             auto& max_error = has_gemv && rows < 16 ? format_gemv : format_mmq;
             max_error = std::max(max_error, error);
