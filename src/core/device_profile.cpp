@@ -13,7 +13,9 @@
 namespace fusionrt {
 
 static std::string cuda_uuid_key(std::string_view uuid) {
-    if (uuid.starts_with("GPU-") || uuid.starts_with("gpu-")) uuid.remove_prefix(4);
+    if (uuid.size() >= 4 && (uuid[0] == 'G' || uuid[0] == 'g') &&
+        (uuid[1] == 'P' || uuid[1] == 'p') && (uuid[2] == 'U' || uuid[2] == 'u') && uuid[3] == '-')
+        uuid.remove_prefix(4);
     std::string key;
     for (unsigned char c : uuid) {
         if (c == '-') continue;

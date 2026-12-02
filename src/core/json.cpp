@@ -1,4 +1,5 @@
 #include "fusionrt/json.h"
+#include <charconv>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -220,8 +221,9 @@ void dump_impl(std::ostringstream& os, const JsonValue& v, int indent, int depth
         double d = std::get<double>(v.val);
         if (!std::isfinite(d)) { os << "null"; return; }
         char buf[64];
-        std::snprintf(buf, sizeof(buf), "%.9g", d);
-        os << buf;
+        const auto result = std::to_chars(buf, buf + sizeof(buf), d);
+        if (result.ec != std::errc{}) throw std::runtime_error("Unable to encode JSON number");
+        os.write(buf, result.ptr - buf);
         return;
     }
     if (v.is_string()) { escape_json_str(os, v.as_string()); return; }

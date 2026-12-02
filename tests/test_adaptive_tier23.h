@@ -9,6 +9,9 @@ inline void test_adaptive_tier23() {
     const auto check = [](bool ok, const char* message) {
         if (!ok) throw std::runtime_error(message);
     };
+    const double measured_hbm = 628.313089204254;
+    check(JsonValue::parse(JsonValue(measured_hbm).dump()).as_double() == measured_hbm,
+          "JSON must preserve the measured bandwidth at full precision");
     struct Fixture {
         std::string path = "adaptive-device_profile.v1.json";
         ~Fixture() {
