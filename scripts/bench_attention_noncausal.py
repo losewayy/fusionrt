@@ -2,7 +2,7 @@
 """Benchmark fusionrt_ops against PyTorch's default CUDA SDPA on identical Q/K/V.
 
 Build with -DFUSIONRT_BUILD_ATTENTION_BENCH=ON and pass the resulting shared library.
-Timings include INT8 Q/K quantization, but not allocation of caller-owned buffers.
+Timings include input quantization, excluding allocation of caller-owned buffers.
 """
 
 import argparse
@@ -27,7 +27,7 @@ class Descriptor(C.Structure):
                     ("scale", C.c_float), *((name, Strides) for name in ("q", "k", "v", "out"))]
 
 
-def load_shim(path):
+def load_shim(path, fp8_pv=False):
     dll_dirs = []
     if os.name == "nt" and (cuda_path := os.environ.get("CUDA_PATH")):
         for name in ("bin/x64", "bin"):
@@ -39,10 +39,20 @@ def load_shim(path):
     finally:
         for directory in dll_dirs:
             directory.close()
-    lib.bench_workspace.argtypes = (C.POINTER(Descriptor), C.POINTER(C.c_size_t))
-    lib.bench_workspace.restype = C.c_int
-    lib.bench_attention.argtypes = (C.POINTER(Descriptor), *([C.c_void_p] * 5), C.c_size_t, C.c_void_p)
-    lib.bench_attention.restype = C.c_int
+    for version in ("", "_v2") if fp8_pv else ("",):
+        workspace = getattr(lib, f"bench_workspace{version}")
+        enqueue = getattr(lib, f"bench_attention{version}")
+        workspace.argtypes = (C.POINTER(Descriptor), C.POINTER(C.c_size_t))
+        workspace.restype = C.c_int
+        enqueue.argtypes = (C.POINTER(Descriptor), *([C.c_void_p] * 5), C.c_size_t, C.c_void_p)
+        enqueue.restype = C.c_int
+    if fp8_pv:
+        caps = C.c_uint32()
+        lib.bench_attention_capabilities_v2.argtypes = (C.c_int, C.POINTER(C.c_uint32))
+        lib.bench_attention_capabilities_v2.restype = C.c_int
+        require_success(lib.bench_attention_capabilities_v2(torch.cuda.current_device(), C.byref(caps)))
+        if not caps.value & (1 << 2):
+            raise RuntimeError("INT8 Q/K + FP8 P/V is unavailable on this build and device")
     return lib
 
 
@@ -57,13 +67,15 @@ def fusionrt(lib, q, k, v, scale, mode):
     desc = Descriptor(b, h, l, k.size(2), d, int(q.dtype == torch.bfloat16), mode, scale,
                       *(Strides(*t.stride()[:3]) for t in (q, k, v, out)))
     size = C.c_size_t()
-    require_success(lib.bench_workspace(C.byref(desc), C.byref(size)))
+    workspace_query, enqueue = ((lib.bench_workspace_v2, lib.bench_attention_v2) if mode == 2
+                                else (lib.bench_workspace, lib.bench_attention))
+    require_success(workspace_query(C.byref(desc), C.byref(size)))
     workspace = torch.empty(size.value, dtype=torch.uint8, device=q.device) if size.value else None
     args = (C.byref(desc), q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(),
             workspace.data_ptr() if workspace is not None else None, size.value)
 
     def run():
-        require_success(lib.bench_attention(*args, torch.cuda.current_stream().cuda_stream))
+        require_success(enqueue(*args, torch.cuda.current_stream().cuda_stream))
         return out, workspace
 
     return run
@@ -87,7 +99,7 @@ def errors_against_fp32(q, k, v, scale, outputs):
             for err2, ref2, got2, dot, max_abs in stats.tolist()]
 
 
-def benchmark_case(lib, h, l, d, dtype, warmup, samples, accuracy, layout):
+def benchmark_case(lib, h, l, d, dtype, warmup, samples, accuracy, layout, fp8_pv=False):
     rng = torch.Generator(device="cuda").manual_seed(817)
     shape = (1, l, h, d) if layout == "blhd" else (1, h, l, d)
     q, k, v = (torch.randn(shape, device="cuda", dtype=dtype, generator=rng) for _ in range(3))
@@ -101,6 +113,8 @@ def benchmark_case(lib, h, l, d, dtype, warmup, samples, accuracy, layout):
         "FusionRT native": fusionrt(lib, q, k, v, scale, 0),
         "FusionRT INT8 Q/K": fusionrt(lib, q, k, v, scale, 1),
     }
+    if fp8_pv:
+        methods["FusionRT INT8 Q/K + FP8 P/V"] = fusionrt(lib, q, k, v, scale, 2)
     times = {name: ([], []) for name in methods}
     last = {}
     for _ in range(warmup):
@@ -139,15 +153,16 @@ def main():
     parser.add_argument("--samples", type=int, default=9)
     parser.add_argument("--layout", choices=("bhld", "blhd"), default="blhd")
     parser.add_argument("--skip-fp32", action="store_true", help="time kernels only (for tuning)")
+    parser.add_argument("--fp8-pv", action="store_true", help="include experimental INT8 Q/K + FP8 P/V")
     args = parser.parse_args()
     if args.warmup < 0 or args.samples <= 0:
         parser.error("require warmup >= 0 and samples > 0")
     torch.backends.cuda.matmul.fp32_precision = "ieee"
     print(f"PyTorch {torch.__version__} / CUDA {torch.version.cuda} / {torch.cuda.get_device_name()} "
           f"{torch.cuda.get_device_capability()}; {args.warmup} warmups, {args.samples} timed samples", flush=True)
-    lib = load_shim(args.shim)
+    lib = load_shim(args.shim, args.fp8_pv)
     for case in ((56, 22000, 128, torch.bfloat16), (32, 8000, 64, torch.float16)):
-        benchmark_case(lib, *case, args.warmup, args.samples, not args.skip_fp32, args.layout)
+        benchmark_case(lib, *case, args.warmup, args.samples, not args.skip_fp32, args.layout, args.fp8_pv)
 
 
 if __name__ == "__main__":

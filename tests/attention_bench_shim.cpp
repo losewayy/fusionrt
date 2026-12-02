@@ -33,3 +33,24 @@ int bench_attention_v1(const fusionrt_ops_attention_desc_v1* desc, const void* q
                        const void* v, void* out, void* workspace, size_t bytes, void* stream) {
     return bench_attention(desc, q, k, v, out, workspace, bytes, stream);
 }
+
+extern "C" FUSIONRT_BENCH_EXPORT
+size_t bench_attention_layout_v2(uint32_t* entries, size_t capacity) {
+    return fusionrt_ops_attention_layout_v2(entries, capacity);
+}
+
+extern "C" FUSIONRT_BENCH_EXPORT
+int bench_attention_capabilities_v2(int device, uint32_t* capabilities) {
+    return fusionrt_ops_attention_capabilities_v2(device, capabilities);
+}
+
+extern "C" FUSIONRT_BENCH_EXPORT
+int bench_workspace_v2(const fusionrt_ops_attention_desc_v1* desc, size_t* bytes) {
+    return fusionrt_ops_attention_workspace_bytes_v2(desc, bytes);
+}
+
+extern "C" FUSIONRT_BENCH_EXPORT
+int bench_attention_v2(const fusionrt_ops_attention_desc_v1* desc, const void* q, const void* k,
+                       const void* v, void* out, void* workspace, size_t bytes, void* stream) {
+    return fusionrt_ops_attention_noncausal_v2(desc, q, k, v, out, workspace, bytes, stream);
+}

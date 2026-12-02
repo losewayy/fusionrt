@@ -13,6 +13,14 @@ Foreign-function bindings can call `fusionrt_ops_attention_layout_v1` to check d
 
 The native kernel uses `mma.sync` for QK and PV, FP32 accumulators and online softmax, and two `cp.async`-buffered shared-memory K/V stages. It never allocates an `Lq × Lkv` score tensor. The opt-in INT8 mode quantizes Q and K symmetrically per row and dequantizes their INT32 dot products before softmax. V, the probability fragments used by PV, and the final output stay in the original 16-bit format. Neither mode promises bitwise equality to an FP32 softmax or to another reduction order.
 
+## Experimental INT8 QK + FP8 PV
+
+`fusionrt_ops_attention_*_v2` reuses the v1 descriptor and adds `FUSIONRT_OPS_ATTENTION_INT8_QK_FP8_PV`. Query the v2 capability bit and size scratch with the v2 workspace query before enqueueing. The v1 entry points retain their original modes and capability bits. The v2 layout probe appends the new enum and bit to the v1 entries. CUDA 12.8 or later and an SM 120 image are required for this mode.
+
+Q/K retain the v1 rowwise INT8 scheme. V is reduced to a per-head scale and packed as transposed E4M3, and the unnormalized softmax weights in each tile are multiplied by 448 before E4M3 rounding. The online softmax maximum and mass, the PV accumulator and the final unscale use FP32. Keep Q/K/V finite when evaluating this approximation. Head-wide outliers can make much smaller V elements round to zero, and small relative probability weights may also round to zero. Use independent synthetic and workflow-level quality checks before changing a default.
+
+The additional scratch is `B*H*(D*round_up(Lkv, 32) + 4)` bytes after 16-byte alignment of the INT8 Q/K workspace. That adds about 150.5 MiB on the 22K case and 15.6 MiB on the 8K case below. Packing and the V reduction run on the caller's stream and are included in `--fp8-pv` timings.
+
 ## Reproduce the measurements
 
 From a VS 2026 x64 Build Tools prompt (MSVC 19.51, CUDA 13.4, Ninja):
@@ -43,3 +51,14 @@ Windows WDDM, CUDA Toolkit 13.4.59, driver 621.24. PyTorch `2.11.0+cu130` from t
 A separate timing-only check (two warmups, five samples) preserved the same backend ordering on both shapes. Use native as the default for matching unmasked attention on this setup. INT8 Q/K was the fastest mode in both measured workloads and exceeded 0.995 cosine; offer it as an explicit opt-in after checking model quality and available scratch (310.18 MiB and 33.20 MiB for the two shapes). The capability bits must not be used as a speed heuristic for other shapes or GPUs.
 
 The CUDA + Vulkan build passed all 102 CTest cases across the initial run and a retry of the CUDA Graph suite after WDDM headroom recovered. Compute Sanitizer reported zero memcheck errors and zero racecheck hazards for the attention test.
+
+### INT8 QK + FP8 PV experiment on the same GPU
+
+With `--fp8-pv --warmup 2 --samples 5` on the same GPU and a single build for both paths:
+
+| Synthetic shape | INT8 QK CUDA ms | INT8 QK + FP8 PV CUDA ms | Speedup | FP8 PV rel L2 | FP8 PV cosine |
+|---|---:|---:|---:|---:|---:|
+| (1,56,22000,128) BF16 | 213.322 | 166.979 | 1.28× | 0.03822 | 0.999269 |
+| (1,32,8000,64) FP16 | 9.281 | 8.553 | 1.09× | 0.03759 | 0.999293 |
+
+This result measures Attention only. The FP8 PV path stays opt-in pending video quality, end-to-end speed and memory headroom checks.

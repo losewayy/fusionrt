@@ -168,6 +168,12 @@ if(FUSIONRT_ENABLE_CUDA)
     if(nvfp4_architectures STREQUAL "native")
         set(nvfp4_architectures ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
     endif()
+    if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND
+       CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8" AND
+       nvfp4_architectures MATCHES "(^|;)(120([af])?(-real|-virtual)?|all(-major)?)(;|$)")
+        set_property(SOURCE src/cuda/sequence/attention_noncausal.cu APPEND PROPERTY
+            COMPILE_DEFINITIONS FUSIONRT_ATTENTION_FP8_PV)
+    endif()
     if(FUSIONRT_HAS_NVFP4 AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND
        CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.9" AND
        nvfp4_architectures MATCHES "(^|;)(120[af]?(-real)?|all(-major)?)(;|$)")

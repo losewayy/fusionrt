@@ -27,30 +27,60 @@ bool valid_strides(fusionrt_ops_attention_strides_v1 s, uint32_t b, uint32_t h,
     return true;
 }
 
-int validate(const fusionrt_ops_attention_desc_v1* d, AttentionWorkspace& layout, size_t& bytes) {
+int validate(const fusionrt_ops_attention_desc_v1* d, AttentionWorkspace& layout, size_t& bytes, bool v2 = false) {
     if (!d || !d->batch || !d->heads || !d->query_len || !d->kv_len ||
         !std::isfinite(d->scale) || d->scale < 0.0f) return FUSIONRT_OPS_INVALID_ARGUMENT;
+    const bool fp8_pv = v2 && d->precision == FUSIONRT_OPS_ATTENTION_INT8_QK_FP8_PV;
     if ((d->head_dim != 64 && d->head_dim != 128) ||
         (d->dtype != FUSIONRT_OPS_F16 && d->dtype != FUSIONRT_OPS_BF16) ||
-        (d->precision != FUSIONRT_OPS_ATTENTION_NATIVE && d->precision != FUSIONRT_OPS_ATTENTION_INT8_QK))
+        (d->precision != FUSIONRT_OPS_ATTENTION_NATIVE && d->precision != FUSIONRT_OPS_ATTENTION_INT8_QK && !fp8_pv))
         return FUSIONRT_OPS_UNSUPPORTED;
     const uint32_t b = d->batch, h = d->heads, m = d->query_len, n = d->kv_len, dim = d->head_dim;
     if (!valid_strides(d->q, b, h, m, dim) || !valid_strides(d->k, b, h, n, dim) ||
         !valid_strides(d->v, b, h, n, dim) || !valid_strides(d->out, b, h, m, dim, true))
         return FUSIONRT_OPS_INVALID_ARGUMENT;
     bytes = 0;
-    if (d->precision == FUSIONRT_OPS_ATTENTION_INT8_QK) {
+    if (d->precision != FUSIONRT_OPS_ATTENTION_NATIVE) {
         const uint64_t bh = uint64_t{b} * h, rows_per_head = uint64_t{m} + n;
-        if (bh > static_cast<uint64_t>(std::numeric_limits<ptrdiff_t>::max()) / (dim + sizeof(float)) / rows_per_head)
+        constexpr auto limit = static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max());
+        if (bh > limit / (dim + sizeof(float)) / rows_per_head)
             return FUSIONRT_OPS_INVALID_ARGUMENT;
         layout = {bh * m, bh * rows_per_head, static_cast<size_t>(bh * rows_per_head * dim)};
         bytes = layout.scale_offset + static_cast<size_t>(layout.total_rows) * sizeof(float);
+        if (fp8_pv) {
+            layout.value_stride = (uint64_t{n} + 31u) & ~uint64_t{31};
+            if (bytes > limit - 15) return FUSIONRT_OPS_INVALID_ARGUMENT;
+            layout.value_offset = (bytes + 15) & ~size_t{15};
+            if (bh > (limit - layout.value_offset) / layout.value_stride / dim)
+                return FUSIONRT_OPS_INVALID_ARGUMENT;
+            layout.value_scale_offset = layout.value_offset + static_cast<size_t>(bh * layout.value_stride * dim);
+            if (bh > (limit - layout.value_scale_offset) / sizeof(float))
+                return FUSIONRT_OPS_INVALID_ARGUMENT;
+            bytes = layout.value_scale_offset + static_cast<size_t>(bh) * sizeof(float);
+        }
     }
     return FUSIONRT_OPS_OK;
 }
 
 bool aligned(const void* ptr) {
     return ptr && reinterpret_cast<uintptr_t>(ptr) % 16 == 0;
+}
+
+int enqueue(const fusionrt_ops_attention_desc_v1* desc, const void* q, const void* k, const void* v, void* out,
+            void* workspace, size_t workspace_bytes, void* stream, bool v2) {
+    AttentionWorkspace layout{};
+    size_t need = 0;
+    const int status = validate(desc, layout, need, v2);
+    if (status != FUSIONRT_OPS_OK) return status;
+    if (!aligned(q) || !aligned(k) || !aligned(v) || !aligned(out) || out == q || out == k || out == v ||
+        (need && (workspace_bytes < need || !aligned(workspace) || workspace == out ||
+                  workspace == q || workspace == k || workspace == v))) return FUSIONRT_OPS_INVALID_ARGUMENT;
+#ifdef FUSIONRT_ENABLE_CUDA
+    return fusionrt::cuda_ops::noncausal_attention(*desc, q, k, v, out, workspace, layout, stream);
+#else
+    (void)stream;
+    return FUSIONRT_OPS_UNSUPPORTED;
+#endif
 }
 
 }  // namespace
@@ -70,6 +100,16 @@ size_t fusionrt_ops_attention_layout_v1(uint32_t* entries, size_t capacity) {
     constexpr size_t count = sizeof(layout) / sizeof(layout[0]);
     if (entries && capacity >= count) std::copy_n(layout, count, entries);
     return count;
+}
+
+size_t fusionrt_ops_attention_layout_v2(uint32_t* entries, size_t capacity) {
+    const size_t base = fusionrt_ops_attention_layout_v1(nullptr, 0);
+    if (entries && capacity >= base + 2) {
+        fusionrt_ops_attention_layout_v1(entries, base);
+        entries[base] = FUSIONRT_OPS_ATTENTION_INT8_QK_FP8_PV;
+        entries[base + 1] = FUSIONRT_OPS_ATTENTION_CAP_INT8_QK_FP8_PV;
+    }
+    return base + 2;
 }
 
 int fusionrt_ops_attention_capabilities_v1(int device, uint32_t* capabilities) {
@@ -92,17 +132,27 @@ int fusionrt_ops_attention_workspace_bytes_v1(const fusionrt_ops_attention_desc_
 int fusionrt_ops_attention_noncausal_v1(const fusionrt_ops_attention_desc_v1* desc,
                                       const void* q, const void* k, const void* v, void* out,
                                       void* workspace, size_t workspace_bytes, void* stream) {
-    AttentionWorkspace layout{};
-    size_t need = 0;
-    const int status = validate(desc, layout, need);
-    if (status != FUSIONRT_OPS_OK) return status;
-    if (!aligned(q) || !aligned(k) || !aligned(v) || !aligned(out) || out == q || out == k || out == v ||
-        (need && (workspace_bytes < need || !aligned(workspace) || workspace == out ||
-                  workspace == q || workspace == k || workspace == v))) return FUSIONRT_OPS_INVALID_ARGUMENT;
+    return enqueue(desc, q, k, v, out, workspace, workspace_bytes, stream, false);
+}
+
+int fusionrt_ops_attention_capabilities_v2(int device, uint32_t* capabilities) {
+    const auto status = fusionrt_ops_attention_capabilities_v1(device, capabilities);
 #ifdef FUSIONRT_ENABLE_CUDA
-    return fusionrt::cuda_ops::noncausal_attention(*desc, q, k, v, out, workspace, layout, stream);
-#else
-    (void)stream;
-    return FUSIONRT_OPS_UNSUPPORTED;
+    if (status == FUSIONRT_OPS_OK && *capabilities)
+        return fusionrt::cuda_ops::noncausal_attention_fp8_pv_capabilities(device, capabilities);
 #endif
+    return status;
+}
+
+int fusionrt_ops_attention_workspace_bytes_v2(const fusionrt_ops_attention_desc_v1* desc, size_t* bytes) {
+    if (!bytes) return FUSIONRT_OPS_INVALID_ARGUMENT;
+    *bytes = 0;
+    AttentionWorkspace layout{};
+    return validate(desc, layout, *bytes, true);
+}
+
+int fusionrt_ops_attention_noncausal_v2(const fusionrt_ops_attention_desc_v1* desc,
+                                      const void* q, const void* k, const void* v, void* out,
+                                      void* workspace, size_t workspace_bytes, void* stream) {
+    return enqueue(desc, q, k, v, out, workspace, workspace_bytes, stream, true);
 }

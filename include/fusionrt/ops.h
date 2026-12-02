@@ -69,6 +69,19 @@ int fusionrt_ops_attention_noncausal_v1(const fusionrt_ops_attention_desc_v1* de
                                       const void* q, const void* k, const void* v, void* out,
                                       void* workspace, size_t workspace_bytes, void* stream);
 
+/* The v2 entry points reuse the v1 descriptor and layout probe. Only v2
+ * accepts INT8_QK_FP8_PV: Q/K use rowwise INT8 and PV uses E4M3 with FP32
+ * accumulation. The external dtype, stream and buffer contracts are unchanged. */
+#define FUSIONRT_OPS_ATTENTION_INT8_QK_FP8_PV 2u
+#define FUSIONRT_OPS_ATTENTION_CAP_INT8_QK_FP8_PV (1u << FUSIONRT_OPS_ATTENTION_INT8_QK_FP8_PV)
+size_t fusionrt_ops_attention_layout_v2(uint32_t* entries, size_t capacity);
+
+int fusionrt_ops_attention_capabilities_v2(int device, uint32_t* capabilities);
+int fusionrt_ops_attention_workspace_bytes_v2(const fusionrt_ops_attention_desc_v1* desc, size_t* bytes);
+int fusionrt_ops_attention_noncausal_v2(const fusionrt_ops_attention_desc_v1* desc,
+                                      const void* q, const void* k, const void* v, void* out,
+                                      void* workspace, size_t workspace_bytes, void* stream);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif
