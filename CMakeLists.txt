@@ -5,6 +5,29 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
 endif()
 project(fusionrt VERSION 0.2.0 LANGUAGES CXX)
 
+if(MSVC AND CMAKE_GENERATOR MATCHES "^Ninja" AND CMAKE_CL_SHOWINCLUDES_PREFIX MATCHES "[^ -~]")
+    # Ninja matches the compiler's raw output. CMake's detected prefix can
+    # be corrupted when MSVC writes UTF-8 under a non-UTF-8 Windows code page.
+    set(_fusionrt_msvc_probe_dir "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles")
+    file(WRITE "${_fusionrt_msvc_probe_dir}/fusionrt_msvc_deps_probe.h" "")
+    file(WRITE "${_fusionrt_msvc_probe_dir}/fusionrt_msvc_deps_probe.cpp"
+        "#include \"fusionrt_msvc_deps_probe.h\"\n")
+    execute_process(
+        COMMAND "${CMAKE_CXX_COMPILER}" /nologo /showIncludes /Zs fusionrt_msvc_deps_probe.cpp
+        WORKING_DIRECTORY "${_fusionrt_msvc_probe_dir}"
+        ENCODING NONE
+        RESULT_VARIABLE _fusionrt_msvc_probe_status
+        OUTPUT_VARIABLE _fusionrt_msvc_probe_output
+        ERROR_QUIET)
+    if(_fusionrt_msvc_probe_status EQUAL 0)
+        string(REGEX MATCH "(^|[\r\n])([^\r\n]+:[ \t]+)[^\r\n]*fusionrt_msvc_deps_probe[.]h([\r\n]|$)"
+            _fusionrt_msvc_probe_match "${_fusionrt_msvc_probe_output}")
+        if(_fusionrt_msvc_probe_match)
+            set(CMAKE_CL_SHOWINCLUDES_PREFIX "${CMAKE_MATCH_2}")
+        endif()
+    endif()
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
