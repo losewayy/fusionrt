@@ -100,6 +100,19 @@ static void test_cuda_prefill_rows(FusionModel& model, CudaContext& ctx, const s
             throw std::runtime_error("Row-pruned prefill changed KV continuation, greedy generation or fallback");
     }
     model.set_num_slots(1);
+    const auto bench = [&](const char* mode, int rows, bool expected_pruning) {
+        if (set_mode(setting, mode) != 0) throw std::runtime_error("Could not set benchmark row-prune mode");
+        const auto result = model.bench_model_cuda(ctx, rows, 0, 1, true).front();
+        if (result.prompt_tokens != rows || result.prefill_tok_per_s <= 0 ||
+            result.prefill_rows_pruned != expected_pruning || (expected_pruning && result.used_cuda_graph))
+            throw std::runtime_error("Benchmark prefill did not follow production row-prune eligibility");
+    };
+    bench("off", 16, false);
+    bench("skip", 8, false);
+    bench("skip", 16, true);
+    bench("last", 8, true);
+    bench(nullptr, 16, true);
+    bench(nullptr, 1, false);
     model.reset_kv_and_state(ctx);
     std::cout << "  [PASS] Preflighted shared KV tail, CoW continuation, and untouched image/single-token paths\n";
 }

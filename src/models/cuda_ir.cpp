@@ -163,6 +163,7 @@ void execute_ir_graph_cuda(
         ? &*ws.prefill_tail : nullptr;
     const int num_nodes = segment ? segment->end
         : (tail && !compute_logits ? tail->first_node : static_cast<int>(g.nodes.size()));
+    ws.prefill_rows_pruned |= tail && !compute_logits;
     const auto& last_use = ws.last_use;
 
     size_t boundary_bytes = 0;
@@ -246,6 +247,7 @@ void execute_ir_graph_cuda(
                 start_pos += row;
                 M = 1;
                 compacted = true;
+                ws.prefill_rows_pruned = true;
             }
         }
         const IRNode& node = g.nodes[ni];

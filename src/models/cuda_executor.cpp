@@ -282,12 +282,33 @@ struct CudaExecutor::PrefillReplay {
     bool replayed = false;
 };
 
+namespace {
+
+struct PrefillRowPrune {
+    std::optional<CudaPrefillTail> tail;
+    bool compact_last = false;
+};
+
+PrefillRowPrune prefill_row_prune(CudaContext& ctx, const CudaModelWeights& weights,
+                                 const MiniGraph& ir, bool capture_mtp_hidden) {
+    if (capture_mtp_hidden || weights.has_native_mtp() || ctx.moe_route_trace || prof_acc().enabled) return {};
+    const auto* setting = std::getenv("FUSIONRT_PREFILL_ROW_PRUNE");
+    const std::string_view mode = setting ? setting : "last";
+    if (mode != "skip" && mode != "last") return {};
+    cudaStreamCaptureStatus status;
+    FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &status));
+    if (status != cudaStreamCaptureStatusNone) return {};
+    return {plan_cuda_prefill_tail(ir, weights.dense_layers()), mode == "last"};
+}
+
+}  // namespace
+
 void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token_ids, int count,
                                          int start_pos, bool use_fused, LayerTrace* layer_trace,
                                          OpTrace* op_trace, bool compute_logits, bool save_prefix_checkpoints,
                                          std::span<const InputEmbedding> inputs_embeds,
                                          const std::atomic_bool* cancel, PrefillReplay* replay, bool allow_row_prune,
-                                         int prefix_anchor_tokens) {
+                                         int prefix_anchor_tokens, bool* rows_pruned) {
     const auto device = ctx.activate();
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
     apply_device_tuning(ctx);
@@ -322,18 +343,10 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     const auto nextn_rows = capture_mtp_hidden_ ? cuda_scratch(ctx, {capacity + 1, H}) : Tensor{};
     const auto& ir = use_fused ? weights_.fused_ir() : weights_.raw_ir();
     CudaIRWorkspace ws(ir, &weights_);
-    if (allow_row_prune && compute_logits && !capture_mtp_hidden_ && !weights_.has_native_mtp() &&
-        !layer_trace && !op_trace && !ctx.moe_route_trace && !prof_acc().enabled && !replay && inputs_embeds.empty()) {
-        const auto* setting = std::getenv("FUSIONRT_PREFILL_ROW_PRUNE");
-        const std::string_view mode = setting ? setting : "last";
-        if (mode == "skip" || mode == "last") {
-            cudaStreamCaptureStatus status;
-            FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &status));
-            if (status == cudaStreamCaptureStatusNone) {
-                ws.prefill_tail = plan_cuda_prefill_tail(ir, weights_.dense_layers());
-                ws.compact_prefill_last = mode == "last";
-            }
-        }
+    if (allow_row_prune && compute_logits && !layer_trace && !op_trace && !replay && inputs_embeds.empty()) {
+        const auto prune = prefill_row_prune(ctx, weights_, ir, capture_mtp_hidden_);
+        ws.prefill_tail = prune.tail;
+        ws.compact_prefill_last = prune.compact_last;
     }
     const auto prefix = replay && replay->enabled && inputs_embeds.empty() && !weights_.streams_weights()
         ? moe_graph_prefix(ir, weights_.moe_layers(), &ws) : std::nullopt;
@@ -477,6 +490,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                       << "ms lm=" << pa.lm_ms << "ms\n";
         }
     }
+    if (rows_pruned) *rows_pruned = ws.prefill_rows_pruned;
 }
 
 bool CudaExecutor::preview_block(CudaContext& ctx, std::span<const int32_t> tokens, int prefix,
@@ -1159,10 +1173,18 @@ int32_t* CudaExecutor::bench_args(Bench& b) { return b.host_args; }
 
 void CudaExecutor::prepare_bench_decode(CudaContext& ctx, Bench& b) { b.args = cuda_scratch(ctx, {3}, DType::I32); }
 
-bool CudaExecutor::bench_prefill(CudaContext& ctx, Bench& b, int pp, bool replay_prefix) {
+bool CudaExecutor::bench_prefill_prefers_eager(CudaContext& ctx, int pp) const {
+    // Production uses the eager IR prefill. Prefer it over capture or prefix replay
+    // when either skipping a non-final chunk or compacting a single chunk saves work.
+    if (pp <= 1) return false;
+    const auto prune = prefill_row_prune(ctx, weights_, weights_.fused_ir(), capture_mtp_hidden_);
+    return prune.tail && (prune.compact_last || pp > prefill_batch_limit(ctx));
+}
+
+bool CudaExecutor::bench_prefill(CudaContext& ctx, Bench& b, int pp, bool replay_prefix, bool* rows_pruned) {
     const auto device = ctx.activate();
     execute_prefill_chunks(ctx, b.host_args, pp, 0, true, nullptr, nullptr, true, false, {}, nullptr,
-                         replay_prefix ? &b.prefill_replay : nullptr, true);
+                         replay_prefix ? &b.prefill_replay : nullptr, true, 0, rows_pruned);
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(b.host_logits.get(), work_.logits.ptr(), b.logits_bytes,
                                        cudaMemcpyDeviceToHost, ctx.stream()));
     return replay_prefix && b.prefill_replay.replayed;

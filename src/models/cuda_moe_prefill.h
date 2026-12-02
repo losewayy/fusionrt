@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cuda_dispatch.h"
 #include "cuda_moe_plan.h"
 #include "fusionrt/cost_model.h"
 
@@ -75,21 +76,33 @@ inline void project_moe_group(CudaContext& ctx, const Tensor& gate, const Tensor
 
 inline size_t streamed_expert_stride(const CudaSparseMoELayer& layer, const CudaContext& ctx,
                                      int rows, int minimum_rows) {
-    const auto ready = [](const HostTensor& weight) {
-        return weight.desc.ndim == 3 && weight.desc.shape[0] > 0 && prefill_mmq(weight.desc.dtype);
-    };
     const auto& hw = ctx.cost_hardware();
-    if (!(rows >= minimum_rows && layer.cfg.gpu_resident_experts < layer.cfg.num_experts &&
-           ctx.cpu_moe_q8() && hw.pcie_h2d_gbps > 0 && hw.cpu_q4_gemv_gbps > 0 &&
-           layer.cfg.hidden_size % 256 == 0 && layer.cfg.intermediate_size % 256 == 0 &&
-           !layer.gate_scale.data && !layer.up_scale.data && ready(layer.cpu_gate_up_w) &&
-           ready(layer.cpu_down_w) && (!layer.cpu_up_w.desc.ndim || ready(layer.cpu_up_w)))) return 0;
-    size_t bytes = 0;
-    for (const auto* w : {&layer.cpu_gate_up_w, &layer.cpu_up_w, &layer.cpu_down_w}) {
-        if (!w->desc.ndim) continue;
-        bytes += detail::checked_align_up(w->desc.nbytes() / w->desc.shape[0], size_t{256});
-    }
-    return bytes;
+    if (rows < minimum_rows || layer.cfg.gpu_resident_experts >= layer.cfg.num_experts ||
+        !ctx.cpu_moe_q8() || hw.pcie_h2d_gbps <= 0 || hw.cpu_q4_gemv_gbps <= 0 || hw.hbm_bw_gbps <= 0 ||
+        layer.gate_scale.data || layer.up_scale.data ||
+        !layer.cpu_gate_scale.bytes().empty() || !layer.cpu_up_scale.bytes().empty()) return 0;
+
+    const int64_t hidden = layer.cfg.hidden_size, inter = layer.cfg.intermediate_size;
+    const int64_t borrowed = layer.borrowed_gate_up_w.data ? layer.borrowed_gate_up_w.shape[0] : 0;
+    const int64_t host_count = layer.expert_to_slot.empty()
+        ? int64_t{layer.cfg.num_experts} - layer.cfg.gpu_resident_experts + borrowed : layer.cfg.num_experts;
+    const auto expert_bytes = [&](const HostTensor& weight, int64_t out, int64_t in) -> size_t {
+        const auto& d = weight.desc;
+        // MMQ reads whole codec and activation blocks. Output tiles may have tails.
+        if (d.ndim != 3 || d.shape[0] != host_count || d.shape[1] != out || d.shape[2] != in ||
+            host_count <= 0 || out <= 0 || out > INT_MAX || in <= 0 ||
+            !supports_cuda_mmq_prefill(d.dtype) ||
+            in % dtype_block_size(d.dtype) || in % dtype_block_size(DType::Q8_1) ||
+            d.hadamard_block || weight.hadamard_signs || d.byte_offset || !d.is_contiguous() ||
+            d.nbytes() > weight.bytes().size()) return 0;
+        return detail::checked_align_up(d.nbytes() / host_count, size_t{256});
+    };
+
+    const bool split = layer.cpu_up_w.desc.ndim != 0;
+    const auto gate = expert_bytes(layer.cpu_gate_up_w, split ? inter : 2 * inter, hidden);
+    const auto up = split ? expert_bytes(layer.cpu_up_w, inter, hidden) : 0;
+    const auto down = expert_bytes(layer.cpu_down_w, hidden, inter);
+    return gate && down && (!split || up) ? gate + up + down : 0;
 }
 
 inline std::vector<int32_t> stream_expert_groups(CudaContext& ctx, const CudaSparseMoELayer& layer,
@@ -150,6 +163,8 @@ inline std::vector<int32_t> stream_expert_groups(CudaContext& ctx, const CudaSpa
     for (const auto& w : work) if (!fits(w.nbytes())) return {};
     if (!fits(weight_stride)) return {};
     const auto prefill_bytes = largest * row_nbytes(DType::Q8_1, std::max(hidden, inter));
+    // Each projection rewinds its Q8_1 scratch before the next projection.
+    // Codec tile scales and native panels are not needed by the packed MMQ path.
     const auto single_end = cursor;
     if (!fits(prefill_bytes)) return {};
     cursor = single_end;
@@ -182,6 +197,8 @@ inline std::vector<int32_t> stream_expert_groups(CudaContext& ctx, const CudaSpa
         const int rows = offsets[expert + 1] - offsets[expert];
         if (rows == 0) continue;
         auto& staged = slot == 0 ? gpu : second;
+        // acquire() protects pinned source reuse from the earlier DMA, and
+        // orders reuse of the device slot after all three projections.
         const auto copy_stream = copy.acquire(slot, stream);
         auto* pinned = host_weights + slot * weight_stride;
         for (size_t i = 0; i < host.size(); ++i) {

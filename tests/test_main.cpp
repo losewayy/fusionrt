@@ -2,6 +2,7 @@
 
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 
 #ifdef FUSIONRT_ENABLE_CUDA
 void run_dit_ops_tests();
@@ -11,9 +12,21 @@ void run_nvfp4_ops_tests();
 using namespace fusionrt;
 using namespace fusionrt::test;
 
-int main() {
+int main(int argc, char** argv) {
     std::cout << std::unitbuf;
     try {
+        if (argc > 1) {
+#ifdef FUSIONRT_ENABLE_CUDA
+            if (argc == 2 && std::string_view(argv[1]) == "--cuda-streamed-codec-experts") {
+                CudaContext cuda_ctx(0, 256, 512);
+                test_cuda_streamed_codec_experts(cuda_ctx);
+                return 0;
+            }
+#else
+            (void)argv;
+#endif
+            throw std::invalid_argument("Unknown test option");
+        }
         test_quant_and_io();
         test_wave1_inputs();
         test_gdn_loader_shapes();

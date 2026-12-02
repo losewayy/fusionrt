@@ -166,6 +166,7 @@ struct GenerationStats {
     int diffusion_replay_rows = 0;
     double diffusion_preview_ms = 0.0, diffusion_sampling_ms = 0.0, diffusion_replay_ms = 0.0;
     int fused_decode_steps = 0;
+    bool prefill_rows_pruned = false;
 };
 
 struct MoeTraceWork {

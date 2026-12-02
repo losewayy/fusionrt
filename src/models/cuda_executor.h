@@ -41,7 +41,7 @@ public:
                                 LayerTrace*, OpTrace*, bool compute_logits = true, bool checkpoint_pages = false,
                                 std::span<const InputEmbedding> = {}, const std::atomic_bool* cancel = nullptr,
                                 PrefillReplay* = nullptr, bool allow_row_prune = false,
-                                int prefix_anchor_tokens = 0);
+                                int prefix_anchor_tokens = 0, bool* rows_pruned = nullptr);
     std::vector<float> prefill_cuda_impl(CudaContext&, const int32_t*, int count, int start_pos, bool fused,
                                        LayerTrace* = nullptr, OpTrace* = nullptr, bool checkpoint_pages = false,
                                        std::span<const InputEmbedding> = {}, const std::atomic_bool* cancel = nullptr,
@@ -88,7 +88,8 @@ public:
     Request<Bench> begin_bench(CudaContext&, int pp);
     int32_t* bench_args(Bench&);
     void prepare_bench_decode(CudaContext&, Bench&);
-    bool bench_prefill(CudaContext&, Bench&, int pp, bool replay_prefix = false);
+    bool bench_prefill_prefers_eager(CudaContext&, int pp) const;
+    bool bench_prefill(CudaContext&, Bench&, int pp, bool replay_prefix = false, bool* rows_pruned = nullptr);
     void bench_decode(CudaContext&, Bench&, int pos, bool graph);
     bool bench_decode_prefix(CudaContext&, Bench&, int pos);
     bool bench_decode_needs_capture(CudaContext&, const Bench&, int pos) const;

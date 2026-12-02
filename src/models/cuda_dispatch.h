@@ -28,6 +28,8 @@ using DecodeGemv = decltype(&cuda_ops::gemv_q4_a_q8_1);
 using PrefillMmq = decltype(&cuda_ops::mmq_q4_a_q8_1);
 DecodeGemv decode_gemv(DType dtype);
 PrefillMmq prefill_mmq(DType dtype);
+bool supports_cuda_mmq_prefill(DType dtype);
+int cuda_mmq_prefill_min_rows(const CudaContext& ctx);
 void dispatch_q8_1_decode_rows(CudaContext&, const void* q8, const Tensor& weight, float* out,
                                 int rows, int cols, int width, CudaLinearObservation* = nullptr);
 bool use_codec_mmq(const CudaContext& ctx, int rows, bool allow_prefill);
