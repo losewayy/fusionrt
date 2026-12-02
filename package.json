@@ -1,0 +1,37 @@
+{
+  "name": "fusionrt-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "bundle": "npm run build && node scripts/bundle.mjs",
+    "preview": "vite preview",
+    "check": "svelte-check --tsconfig ./tsconfig.json"
+  },
+  "dependencies": {
+    "@fontsource-variable/bricolage-grotesque": "^5",
+    "@lucide/svelte": "^1.86.0",
+    "dompurify": "^3.5.1",
+    "marked": "^18.4.0",
+    "svelte": "^5"
+  },
+  "devDependencies": {
+    "@internationalized/date": "^3.12.4",
+    "@shadcn-svelte/primitives": "^0.0.1",
+    "@sveltejs/vite-plugin-svelte": "^6",
+    "@tailwindcss/vite": "^4",
+    "@tsconfig/svelte": "^5",
+    "@types/node": "^24",
+    "bits-ui": "^2.22.0",
+    "clsx": "^2.1.1",
+    "svelte-check": "^4",
+    "tailwind-merge": "^3.7.3",
+    "tailwind-variants": "^3.3.1",
+    "tailwindcss": "^4",
+    "tw-animate-css": "^1.4.0",
+    "typescript": "~5.9.3",
+    "vite": "^7"
+  }
+}
