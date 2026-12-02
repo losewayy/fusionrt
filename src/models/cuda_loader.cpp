@@ -752,7 +752,10 @@ static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int over
     const auto headroom = memory.headroom(reclaim_bytes);
     const auto static_reserve = memory.static_reserve(ctx.device_profile().elastic_vram);
     const auto effective = std::min(headroom - std::min(headroom, static_reserve), profile_limit);
-    const auto runtime_reserve = fit_offload::add(fit_offload::kRuntimeHeadroom, recurrent_bytes);
+    // The streaming planner reserves runtime growth in addition to the fixed
+    // allocations. Ordinary placement must honor its existing profile cap
+    // without subtracting fit-only headroom a second time.
+    const auto runtime_reserve = fit ? fit_offload::add(fit_offload::kRuntimeHeadroom, recurrent_bytes) : 0;
     const auto available = effective - std::min(effective, runtime_reserve);
     const auto log_memory = [&] {
         std::clog << " cuda_free_bytes=" << memory.free << " cuda_total_bytes=" << memory.total;
