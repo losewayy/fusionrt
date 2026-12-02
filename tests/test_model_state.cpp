@@ -1,6 +1,7 @@
 #include "test_support.h"
 #include "../src/models/cuda_executor.h"
 #include "../src/models/cuda_graph_prefix.h"
+#include "../src/models/cuda_memory_budget.h"
 #include "../src/models/cuda_session.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -20,6 +21,27 @@ uint64_t CudaReviewTestAccess::residency(FusionModel& model) { return model.sess
 #endif
 
 namespace fusionrt::test {
+
+#ifdef FUSIONRT_ENABLE_CUDA
+namespace {
+
+double fixture_profile_limit(CudaContext& ctx, size_t planned_bytes, size_t reclaimable = 0) {
+    ctx.synchronize();
+    const auto memory = sample_cuda_memory(ctx, true);
+    const size_t resident = memory.wddm ? memory.wddm->usage : memory.total - memory.free;
+    const size_t retained = std::max(ctx.scratch_arena().capacity(), resident - std::min(resident, reclaimable));
+    return (retained + planned_bytes) / (1024.0 * 1024.0);
+}
+
+// These fixtures use an auto-sized context arena and reload the same model.
+double reload_profile_limit(CudaContext& ctx, FusionModel& model, size_t planned_bytes) {
+    model.set_device_profile(ctx, {});
+    return fixture_profile_limit(ctx, planned_bytes,
+                                 ctx.weight_arena().capacity() + model.cuda_private_allocation_bytes());
+}
+
+}  // namespace
+#endif
 
 void test_wave3() {
     std::cout << "Testing sampling, UTF-8, device profile, GGUF biases and prefix reuse...\n";
@@ -235,7 +257,8 @@ void test_wave3() {
         for (bool single : {false, true}) {
             CudaContext fit_ctx(0, 3, 64);  // Fixed resident arena, independent of actual device size.
             auto fit_profile = profile;
-            if (single) fit_profile.vram_total_mb = 194;  // 64 MiB scratch + 128 MiB reserve + 2 MiB headroom.
+            if (single)
+                fit_profile.vram_total_mb = fixture_profile_limit(fit_ctx, fit_offload::kRuntimeHeadroom + 2 * 1024 * 1024);
             FusionModel streamed(HybridModelConfig{});
             streamed.set_device_profile(fit_ctx, fit_profile);
             streamed.enable_auto_fit(true);
@@ -1092,7 +1115,6 @@ HostTensor moe_test_weights(std::vector<int64_t> shape, DType dtype, std::mt1993
 
 void test_cuda_native_quantized_moe() {
     constexpr int H = 256, I = 256, E = 8, resident = 3, V = 64;
-    constexpr double mib = 1024.0 * 1024.0;
     struct Fixture {
         std::filesystem::path path = "test-u4-moe.gguf";
         ~Fixture() { std::error_code ec; std::filesystem::remove(path, ec); }
@@ -1188,8 +1210,8 @@ void test_cuda_native_quantized_moe() {
         const auto hybrid = logits();
         DeviceProfile profile;
         const size_t kv_bytes = 2 * kKvPageTokens * 64 * sizeof(float);
-        profile.vram_total_mb = (ctx.scratch_arena().capacity() + kv_bytes + 256 + full_arena -
-                                 (E - resident) * (gate_bytes + up_bytes + down_bytes)) / mib;
+        profile.vram_total_mb = reload_profile_limit(ctx, model, kv_bytes + 256 + full_arena -
+                                                     (E - resident) * (gate_bytes + up_bytes + down_bytes));
         profile.cpu_q4_gemv_gbps = 51.38;
         profile.pcie_h2d_gbps = 14.24;
         model.set_device_profile(ctx, profile);
@@ -1224,8 +1246,8 @@ void test_cuda_native_quantized_moe() {
             constexpr int context = 4096, base = E - 2;
             model.set_device_profile(ctx, {});
             load(E, E, context);
-            profile.vram_total_mb = (ctx.scratch_arena().capacity() + ctx.weight_arena().capacity() + 256 +
-                (context / kKvPageTokens) * kv_bytes - (E - base) * (gate_bytes + down_bytes)) / mib;
+            profile.vram_total_mb = reload_profile_limit(ctx, model, ctx.weight_arena().capacity() + 256 +
+                (context / kKvPageTokens) * kv_bytes - (E - base) * (gate_bytes + down_bytes));
             model.set_device_profile(ctx, profile);
             load(-1, base, context);
             const auto before_promotion = CudaReviewTestAccess::residency(model);
@@ -1323,8 +1345,8 @@ void test_cpu_moe_q8_dots() {
         std::cout << "  [PASS] " << kernel << ' ' << dtype_name(dtype) << " x Q8_K scalar rel_l2=" << rel
                   << " F32_activation_rel_l2=" << quant_rel << '\n';
     }
-    std::array<CpuQ8Small, cols / 32> small;
-    cpu_moe_quantize_q8_small(input.data<float>(), small.data(), cols);
+    std::array<CpuQ8Small, cols / 32> q8_small;
+    cpu_moe_quantize_q8_small(input.data<float>(), q8_small.data(), cols);
     for (int b = 0; b < cols / 32; ++b) {
         const auto* src = input.data<float>() + b * 32;
         float peak = 0.f;
@@ -1333,10 +1355,10 @@ void test_cpu_moe_q8_dots() {
         int sum = 0;
         for (int j = 0; j < 32; ++j) {
             const auto reference = static_cast<int>(std::nearbyint(src[j] * inv));
-            if (small[b].values[j] != reference) throw std::runtime_error("Q8 small activation byte order or rounding");
+            if (q8_small[b].values[j] != reference) throw std::runtime_error("Q8 small activation byte order or rounding");
             sum += reference;
         }
-        if (small[b].scale != peak / 127.f || small[b].sum != sum)
+        if (q8_small[b].scale != peak / 127.f || q8_small[b].sum != sum)
             throw std::runtime_error("Q8 small activation scale or sum");
     }
     std::array<float, 32> nonfinite{};
@@ -1352,7 +1374,7 @@ void test_cpu_moe_q8_dots() {
     cpu_moe_quantize_q8_small(nonfinite.data(), &cleaned, static_cast<int>(nonfinite.size()));
     if (cleaned.values[0] != 127 || cleaned.values[1] != -127 || cleaned.sum != 0)
         throw std::runtime_error("Q8 small activation reciprocal overflow");
-    for (int i = 0; i < cols; ++i) quantized[i] = small[i / 32].scale * small[i / 32].values[i % 32];
+    for (int i = 0; i < cols; ++i) quantized[i] = q8_small[i / 32].scale * q8_small[i / 32].values[i % 32];
     for (const auto dtype : {DType::Q4_0, DType::Q8_0}) {
         const auto dot = cpu_moe_vnni_small_dot(dtype);
         if (!dot) continue;
@@ -1362,7 +1384,7 @@ void test_cpu_moe_q8_dots() {
         double squared_error = 0.0, squared_reference = 0.0;
         for (int row = 0; row < rows; ++row) {
             const double expected = std::inner_product(quantized.begin(), quantized.end(), values.data<float>() + row * cols, 0.0);
-            const double actual = dot(weights.bytes().data() + row * stride, small.data(), cols);
+            const double actual = dot(weights.bytes().data() + row * stride, q8_small.data(), cols);
             squared_error += (actual - expected) * (actual - expected);
             squared_reference += expected * expected;
         }
@@ -1478,8 +1500,11 @@ void test_dense_auto_kv_fallback() {
     model.set_num_slots(1);
     const size_t q8 = 2 * row_nbytes(DType::Q8_0, context * (H / 2));
     DeviceProfile profile;
-    profile.vram_total_mb = (ctx.weight_arena().capacity() + ctx.scratch_arena().capacity() + 256 + q8) / 1048576.0;
-    model.set_device_profile(ctx, profile);
+    const auto apply_tight_profile = [&] {
+        profile.vram_total_mb = reload_profile_limit(ctx, model, ctx.weight_arena().capacity() + 256 + q8);
+        model.set_device_profile(ctx, profile);
+    };
+    apply_tight_profile();
     if (!model.load_gguf(ctx, fixture.path.string(), &error, context) ||
         model.cuda_kv_dtype() != DType::Q8_0 || model.cuda_max_active_tokens() != context)
         throw std::runtime_error("Dense auto KV must use Q8_0 under a profile between the F16 and Q8_0 footprints");
@@ -1488,6 +1513,7 @@ void test_dense_auto_kv_fallback() {
     const size_t mixed = kv_row_nbytes(DType::K8V4, context * (H / 2));
     ctx.set_kv_dtype(DType::K8V4);
     model.set_kv_vram_budget_bytes(mixed);
+    apply_tight_profile();
     if (!model.load_gguf(ctx, fixture.path.string(), &error, context) ||
         model.cuda_kv_dtype() != DType::K8V4 || model.cuda_max_active_tokens() != context)
         throw std::runtime_error("Explicit K8V4 KV must fit two pages within its byte budget: " + error);
