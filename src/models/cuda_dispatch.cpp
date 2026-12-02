@@ -244,7 +244,8 @@ bool use_hadamard_q8_1(const CudaContext& ctx, const Tensor& w, int rows, bool u
 
 static bool try_packed_q8_1_linear(CudaContext& ctx, const float* x, const float* norm, const Tensor& w,
                                     float* y, int M, int N, int K, float eps, bool use_fused, bool verify,
-                                    CudaLinearObservation* observed) {
+                                    CudaLinearObservation* observed, const float* residual = nullptr,
+                                    float* residual_out = nullptr) {
     if (!use_fused || verify || w.hadamard_block || M < 1 || M > 8 || ctx.info().sm_major < 8)
         return false;
     bool nibble_grid = false;
@@ -257,16 +258,16 @@ static bool try_packed_q8_1_linear(CudaContext& ctx, const float* x, const float
             break;
         case DType::Q2_K:
         case DType::Q3_K:
-        case DType::IQ2_S:
         case DType::Q4_1:
             if (M == 1) return false;
             break;
-        case DType::IQ3_S:
-            if (M < 3) return false;
-            break;
+        // IQ2_M is a GGUF quantization preset, not a tensor dtype. Its IQ2_S
+        // and IQ3_S tensors use the same packed path as the other IQ grids.
         case DType::IQ2_XXS:
         case DType::IQ2_XS:
+        case DType::IQ2_S:
         case DType::IQ3_XXS:
+        case DType::IQ3_S:
             break;
         default: return false;
     }
@@ -276,7 +277,7 @@ static bool try_packed_q8_1_linear(CudaContext& ctx, const float* x, const float
     auto& arena = ctx.scratch_arena();
     const auto mark = arena.mark();
     auto* q8 = arena.alloc(static_cast<size_t>(M) * row_nbytes(DType::Q8_1, K));
-    cuda_ops::quantize_x_q8_1(x, nullptr, norm, nullptr, q8, M, K, eps, ctx.stream());
+    cuda_ops::quantize_x_q8_1(x, residual, norm, residual_out, q8, M, K, eps, ctx.stream());
     const int output_rows = nibble_grid || w.dtype == DType::Q4_1 || M >= 6 ? 2 : 1;
     const bool launched = cuda_ops::packed_gemv_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(),
                                                        {nibble_grid ? 4 : 8, output_rows});
@@ -574,7 +575,8 @@ void dispatch_add_rmsnorm_linear(CudaContext& ctx, const float* a, const float* 
             return;
         }
     }
-    if (try_q8_1_linear(ctx, a, b, norm_w.ptr<float>(), res_out, w, y, M, N, K, eps, use_fused, verify, observed)) return;
+    if (try_q8_1_linear(ctx, a, b, norm_w.ptr<float>(), res_out, w, y, M, N, K, eps, use_fused, verify, observed) ||
+        try_packed_q8_1_linear(ctx, a, norm_w.ptr<float>(), w, y, M, N, K, eps, use_fused, verify, observed, b, res_out)) return;
     Tensor x_norm = cuda_scratch(ctx, {M, K});
     cuda_ops::add_rmsnorm_f32(a, b, norm_w.ptr<float>(), res_out, x_norm.ptr<float>(), M, K, eps, ctx.stream());
     dispatch_linear(ctx, x_norm.ptr<float>(), w, y, M, N, K, use_fused, verify, observed);

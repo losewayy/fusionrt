@@ -525,6 +525,9 @@ if(FUSIONRT_BUILD_TESTS)
     set_tests_properties(fusionrt_moe_cpu PROPERTIES LABELS cpu)
 
     if(FUSIONRT_ENABLE_CUDA)
+        add_executable(fusionrt_bench_cuda_iq EXCLUDE_FROM_ALL tests/bench_cuda_iq.cpp)
+        target_link_libraries(fusionrt_bench_cuda_iq PRIVATE fusionrt_ops)
+
         add_executable(fusionrt_fused_decode_tests tests/test_fused_decode_cuda.cpp)
         target_include_directories(fusionrt_fused_decode_tests PRIVATE src/models)
         target_link_libraries(fusionrt_fused_decode_tests PRIVATE fusionrt_core)

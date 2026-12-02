@@ -82,11 +82,10 @@ struct PtqMmqTile {
             const bool next = kb + 1 < last;
             if (next) copy(buf, x + int64_t{kb + 1} * M, 1 - stage);
             if (word == 0) buf.scale[weight_row] = packed.scale();
-            #pragma unroll
-            for (int sub = 0; sub < 4; ++sub) {
-                buf.weights.segment(weight_row, 2 * sub)[word] = packed.word(sub, word);
-                buf.weights.segment(weight_row, 2 * sub + 1)[word] = packed.word(sub, word + 4);
-            }
+            stage_ptq_int8_block(packed, word, [&]<int Sub>(int2 q) {
+                buf.weights.segment(weight_row, 2 * Sub)[word] = q.x;
+                buf.weights.segment(weight_row, 2 * Sub + 1)[word] = q.y;
+            });
             // The compressed next block needs only three registers per lane.
             if (next) packed = Codec::load_int8_block(weight[kb + 1].packed, word);
             __syncthreads();
