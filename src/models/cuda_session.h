@@ -18,6 +18,9 @@ public:
     int num_slots() const { return static_cast<int>(cuda_slots_.size()); }
     void enable_secondary_cache_slot(bool enabled) { secondary_cache_slot_enabled_ = enabled; }
     CudaLoadSettings load_settings() const;
+    void require_no_leases() const {
+        if (num_leases_) throw std::logic_error("Cannot replace a CUDA model with active requests");
+    }
     void configure_placement(DType, CudaPlacementCommitment);
     void start_sessions(DType, size_t slab_count);
     void release_cuda_sessions();
@@ -67,6 +70,7 @@ public:
                                      int first_write = 0, int end = 0) const;
     void ensure_cuda_kv(CudaContext&, int first_write, int tokens, std::span<CudaSparseMoELayer>);
     void validate_cuda_kv_capacity(int tokens) const;
+    size_t generation_reserve_bytes() const;
     void promote_cuda_expert_slabs(CudaContext&, int budgeted_tokens, std::span<CudaSparseMoELayer>);
     void save_cuda_checkpoint(CudaContext&, int tokens, const Tensor* logits, const Tensor& mtp_hidden = {},
                               bool pinned = false);

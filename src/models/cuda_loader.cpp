@@ -680,7 +680,8 @@ static size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardwa
 static CudaPlacementCommitment place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int override_count,
                                  size_t requested_kv_bytes, int active_tokens, int slots,
                                  DType& dtype, bool owns_arena, size_t reclaim_bytes, MoePlacement& choice,
-                                 size_t attached_device_bytes, bool* pack_native, fit_offload::Plan* fit,
+                                 size_t attached_device_bytes, size_t attached_resident_device_bytes,
+                                 bool* pack_native, fit_offload::Plan* fit,
                                  std::span<size_t> trunk_bytes) {
     const auto& d = raw.cfg.dense;
     const auto requested_dtype = ctx.requested_kv_dtype();
@@ -753,8 +754,9 @@ static CudaPlacementCommitment place_cuda_experts(CudaContext& ctx, LoadedModelR
     // Scratch is already charged by both live samples. Only adjust it in a
     // separate, lower profile cap (which is a total, not a free-byte sample).
     const bool profile_capped = profile_bytes && profile_bytes < memory.total;
+    const size_t profile_used = fit_offload::add(scratch, attached_resident_device_bytes);
     const size_t profile_limit = profile_capped
-        ? profile_bytes - std::min(profile_bytes, scratch) : memory.total;
+        ? profile_bytes - std::min(profile_bytes, profile_used) : memory.total;
     const auto headroom = memory.headroom(reclaim_bytes);
     auto static_reserve = memory.static_reserve(ctx.device_profile().elastic_vram);
     const auto model_budget_after_attachments = [&](size_t bytes) {
@@ -776,6 +778,7 @@ static CudaPlacementCommitment place_cuda_experts(CudaContext& ctx, LoadedModelR
         std::clog << " wddm_residency_reserve_bytes=" << static_reserve
                   << " reclaimable_bytes=" << reclaim_bytes << " allocated_scratch_bytes=" << scratch
                   << " attached_device_bytes=" << attached_device_bytes
+                  << " attached_resident_device_bytes=" << attached_resident_device_bytes
                   << " profile_limit_bytes=" << profile_limit << " effective_budget_bytes=" << effective
                   << " runtime_reserve_bytes=" << runtime_reserve << " usable_bytes=" << available;
     };
@@ -1018,7 +1021,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     const auto budget = place_cuda_experts(ctx, raw, moe_gpu_experts_override_, settings.requested_kv_bytes,
         settings.commitment_tokens, settings.slots, kv_dtype, resize,
         settings.releasable_session_bytes + stage_.capacity() + (resize ? weights.capacity() : 0), placement,
-        settings.attached_device_bytes, &pack_native, plan, trunk_bytes);
+        settings.attached_device_bytes, settings.attached_resident_device_bytes, &pack_native, plan, trunk_bytes);
     const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, pack_native, plan) : 0;
     ctx.synchronize();
     hooks.release_sessions();
@@ -1087,7 +1090,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     const auto budget = place_cuda_experts(ctx, raw, moe_gpu_experts_override_, settings.requested_kv_bytes,
         settings.commitment_tokens, settings.slots, kv_dtype, resize,
         settings.releasable_session_bytes + stage_.capacity() + (resize ? weights.capacity() : 0), placement,
-        settings.attached_device_bytes, nullptr, plan, trunk_bytes);
+        settings.attached_device_bytes, settings.attached_resident_device_bytes, nullptr, plan, trunk_bytes);
     const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, false, plan) : 0;
     ctx.synchronize();
     hooks.release_sessions();

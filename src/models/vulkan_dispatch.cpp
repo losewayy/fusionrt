@@ -305,7 +305,7 @@ void VulkanDispatch::append_dense(Batch& batch, const VulkanDenseWeights& layer,
     const auto& cfg = layer.cfg;
     const int nq = cfg.num_attention_heads, nkv = cfg.num_key_value_heads, hd = cfg.head_dim;
     const int q_dim = nq * hd, kv_dim = nkv * hd, qkv_dim = q_dim + 2 * kv_dim;
-    const int rot_dim = std::clamp(static_cast<int>(hd * cfg.partial_rotary_factor) & ~1, 0, hd & ~1);
+    const int rot_dim = cfg.rotary_dims();
     const bool separate_qkv = !layer.qkv_proj_fused.vk_buffer;
     const int append_heads = layer.kv_source >= 0 ? 0 : nkv;
     const bool shared_value = separate_qkv && append_heads && !layer.v_proj.vk_buffer;

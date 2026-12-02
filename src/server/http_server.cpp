@@ -644,7 +644,8 @@ void serve_http(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tokeni
         }
     }
     if (vision) backend.encode_vision = [&](auto text, auto images, auto offsets, int context) {
-        auto prompt = encode_vision_prompt(ctx, *vision, tokenizer, text, images, offsets, context);
+        auto prompt = encode_vision_prompt(ctx, *vision, tokenizer, text, images, offsets, context,
+                                           model.cuda_generation_reserve_bytes());
         return ServePrompt{std::move(prompt.tokens), std::move(prompt.inputs_embeds), std::move(prompt.images)};
     };
     backend.validate_capacity = [&](int tokens) { model.validate_cuda_kv_capacity(tokens); };

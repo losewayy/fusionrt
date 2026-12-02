@@ -50,6 +50,7 @@ static CudaLoadHooks load_hooks(CudaSessionManager& sessions, CudaExecutor& exec
 
 void FusionModel::init_synthetic(CudaContext& ctx, uint64_t seed) {
     const std::lock_guard lock(cuda_mutex_);
+    sessions_->require_no_leases();
     if (cuda_context_id_) require_cuda_context(ctx);
     const auto runtime = ctx.lock_runtime();
     const auto device = ctx.activate();
@@ -57,8 +58,9 @@ void FusionModel::init_synthetic(CudaContext& ctx, uint64_t seed) {
 }
 
 bool FusionModel::load_gguf(CudaContext& ctx, const std::string& path, std::string* err, int context, bool own_weights,
-                           size_t attached_device_bytes) {
+                           size_t attached_device_bytes, size_t attached_resident_device_bytes) {
     const std::lock_guard lock(cuda_mutex_);
+    sessions_->require_no_leases();
     const auto runtime = ctx.lock_runtime();
     if (cuda_context_id_ && cuda_context_id_ != ctx.instance_id()) {
         if (err) *err = "CUDA model belongs to a different context";
@@ -67,13 +69,15 @@ bool FusionModel::load_gguf(CudaContext& ctx, const std::string& path, std::stri
     const auto device = ctx.activate();
     auto settings = sessions_->load_settings();
     settings.attached_device_bytes = attached_device_bytes;
+    settings.attached_resident_device_bytes = attached_resident_device_bytes;
     return weights_->load_gguf(ctx, path, err, context, own_weights, settings,
                                load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
 }
 
 bool FusionModel::load_safetensors(CudaContext& ctx, const std::string& path, std::string* err, int context,
-                                  size_t attached_device_bytes) {
+                                  size_t attached_device_bytes, size_t attached_resident_device_bytes) {
     const std::lock_guard lock(cuda_mutex_);
+    sessions_->require_no_leases();
     const auto runtime = ctx.lock_runtime();
     if (cuda_context_id_ && cuda_context_id_ != ctx.instance_id()) {
         if (err) *err = "CUDA model belongs to a different context";
@@ -82,6 +86,7 @@ bool FusionModel::load_safetensors(CudaContext& ctx, const std::string& path, st
     const auto device = ctx.activate();
     auto settings = sessions_->load_settings();
     settings.attached_device_bytes = attached_device_bytes;
+    settings.attached_resident_device_bytes = attached_resident_device_bytes;
     return weights_->load_safetensors(ctx, path, err, context, settings,
                                       load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
 }
@@ -170,6 +175,18 @@ int FusionModel::prefill_batch_limit(CudaContext& ctx, bool verify) const {
     const auto runtime = ctx.lock_runtime();
     require_cuda_context(ctx);
     return executor_->prefill_batch_limit(ctx, verify);
+}
+
+size_t FusionModel::cuda_generation_reserve_bytes() const {
+    const std::lock_guard lock(cuda_mutex_);
+    sessions_->require_loaded();
+    return sessions_->generation_reserve_bytes();
+}
+
+size_t FusionModel::cuda_private_allocation_bytes() const {
+    const std::lock_guard lock(cuda_mutex_);
+    sessions_->require_loaded();
+    return weights_->private_allocation_bytes() + sessions_->load_settings().releasable_session_bytes;
 }
 
 void FusionModel::set_device_profile(CudaContext& ctx, const DeviceProfile& profile) {

@@ -26,9 +26,11 @@ struct VisionEmbedding {
 class VisionEncoder {
 public:
     static size_t planned_weight_bytes(const std::string& path);
-    VisionEncoder(CudaContext& ctx, const std::string& path, int text_hidden_size);
+    VisionEncoder(CudaContext& ctx, const std::string& path, int text_hidden_size,
+                  size_t planned_device_bytes = 0, size_t generation_reserve_bytes = 0);
     ~VisionEncoder();
-    VisionEmbedding encode(CudaContext& ctx, const Image& image, int max_tokens) const;
+    VisionEmbedding encode(CudaContext& ctx, const Image& image, int max_tokens,
+                           size_t generation_reserve_bytes = 0) const;
     const VisionInfo& info() const;
 
 private:
@@ -43,10 +45,11 @@ struct VisionPrompt {
 };
 
 VisionPrompt encode_vision_prompt(CudaContext& ctx, const VisionEncoder& encoder, const BpeTokenizer& tokenizer,
-                                   std::string_view text, std::span<const Image* const> images, int context);
+                                   std::string_view text, std::span<const Image* const> images, int context,
+                                   size_t generation_reserve_bytes = 0);
 VisionPrompt encode_vision_prompt(CudaContext& ctx, const VisionEncoder& encoder, const BpeTokenizer& tokenizer,
                                    std::string_view text, std::span<const Image* const> images,
-                                   std::span<const size_t> offsets, int context);
+                                   std::span<const size_t> offsets, int context, size_t generation_reserve_bytes = 0);
 #endif
 
 #ifdef FUSIONRT_ENABLE_VULKAN

@@ -1,5 +1,6 @@
 #include "fusionrt/gguf.h"
 #include "fusionrt/arena_mark.h"
+#include "mapped_file.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -8,57 +9,10 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
 
 namespace fusionrt {
 
 namespace {
-
-std::shared_ptr<const uint8_t> map_file(const std::filesystem::path& path, size_t& size) {
-#ifdef _WIN32
-    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
-                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot open GGUF file");
-    LARGE_INTEGER length{};
-    HANDLE mapping = nullptr;
-    if (GetFileSizeEx(file, &length) && length.QuadPart > 0 &&
-        static_cast<uint64_t>(length.QuadPart) <= std::numeric_limits<size_t>::max()) {
-        mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    }
-    CloseHandle(file);
-    if (!mapping) throw std::runtime_error("Cannot create GGUF file mapping");
-    const auto* data = static_cast<const uint8_t*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
-    CloseHandle(mapping);
-    if (!data) throw std::runtime_error("Cannot map GGUF file");
-    size = static_cast<size_t>(length.QuadPart);
-    return {data, [](const uint8_t* ptr) { UnmapViewOfFile(ptr); }};
-#else
-    const int file = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (file < 0) throw std::runtime_error("Cannot open GGUF file");
-    struct stat statbuf{};
-    void* data = MAP_FAILED;
-    if (fstat(file, &statbuf) == 0 && statbuf.st_size > 0 &&
-        static_cast<uint64_t>(statbuf.st_size) <= std::numeric_limits<size_t>::max()) {
-        data = mmap(nullptr, static_cast<size_t>(statbuf.st_size), PROT_READ, MAP_PRIVATE, file, 0);
-    }
-    close(file);
-    if (data == MAP_FAILED) throw std::runtime_error("Cannot map GGUF file");
-    size = static_cast<size_t>(statbuf.st_size);
-    return {static_cast<const uint8_t*>(data), [size](const uint8_t* ptr) {
-        munmap(const_cast<uint8_t*>(ptr), size);
-    }};
-#endif
-}
 
 class GgufReader {
 public:
@@ -281,7 +235,7 @@ void write_gguf_val(std::ofstream& ofs, const GgufMetaValue& mv) {
 bool GgufFile::load(const std::string& path, std::string* err, bool read_tokenizer) {
     *this = GgufFile{};
     try {
-        auto mapping = map_file(std::filesystem::path(std::u8string(path.begin(), path.end())), file_bytes_);
+        auto mapping = io_detail::map_readonly_file(std::filesystem::path(std::u8string(path.begin(), path.end())), file_bytes_);
         GgufReader ifs({mapping.get(), file_bytes_});
         if (std::memcmp(ifs.take(4).data(), "GGUF", 4) != 0) throw std::runtime_error("Invalid GGUF magic");
         version_ = read_le<uint32_t>(ifs);

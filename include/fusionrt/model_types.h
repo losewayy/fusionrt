@@ -10,6 +10,7 @@
 #include "fusionrt/vulkan_backend.h"
 #endif
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -48,6 +49,17 @@ struct DenseGQAConfig {
     std::array<int, 3> mrope_sections{}; // Interleaved temporal, height and width frequency pairs.
     MlaConfig mla;
     DType weight_dtype = DType::F32;     // F32, F16, BF16, Q8_0, or Q4_0
+
+    int rotary_dims() const {
+        if (head_dim <= 0 || !std::isfinite(partial_rotary_factor) || partial_rotary_factor < 0.0f ||
+            partial_rotary_factor > 1.0f || !std::isfinite(rope_theta) || rope_theta <= 0.0f)
+            throw std::invalid_argument("Invalid attention RoPE geometry");
+        const float width = head_dim * partial_rotary_factor;
+        const int dims = (width >= static_cast<double>(head_dim) ? head_dim : static_cast<int>(width)) & ~1;
+        if (!dims && partial_rotary_factor != 0.0f)
+            throw std::invalid_argument("Attention RoPE requires at least one pair when enabled");
+        return dims;
+    }
 };
 
 struct GatedDeltaNetConfig {

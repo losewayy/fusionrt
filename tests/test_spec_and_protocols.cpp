@@ -1339,6 +1339,13 @@ void test_stage7b_cuda_vision() {
         throw std::runtime_error("mmproj geometry roundtrip");
     const auto red = decode_image_base64("UDYKMSAxCjI1NQr/AAA=");
     const auto green = decode_image_base64("UDYKMSAxCjI1NQoA/wA=");
+    bool rejected_image = false;
+    try {
+        (void)vision.encode(ctx, red, 64, ctx.info().total_vram_bytes);
+    } catch (const std::runtime_error& e) {
+        rejected_image = std::string_view(e.what()).find("live budget") != std::string_view::npos;
+    }
+    if (!rejected_image) throw std::runtime_error("Vision embedding admission must protect reserved generation memory");
     const Image* images[] = {&red};
     BpeTokenizer tokenizer;
     tokenizer.init_byte_fallback();

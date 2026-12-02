@@ -381,15 +381,25 @@ std::unique_ptr<FusionModel> load_draft_model(CudaContext& ctx, const BpeTokeniz
     return draft;
 }
 
-void load_cuda_model(CudaContext& ctx, FusionModel& model, const std::string& path, int max_seq,
-                     const ProfileSelection& profile, bool elastic_vram, std::optional<bool> graph,
-                     size_t attached_device_bytes = 0) {
+void configure_cuda_model_profile(CudaContext& ctx, FusionModel& model, const ProfileSelection& profile,
+                                  bool elastic_vram, std::optional<bool> graph) {
     auto device_profile = profile.load(elastic_vram, ctx.device_identity());
     if (graph) device_profile.recommend_cuda_graph = *graph;
     model.set_device_profile(ctx, device_profile);
+}
+
+void load_cuda_model(CudaContext& ctx, FusionModel& model, const std::string& path, int max_seq,
+                     size_t attached_device_bytes = 0, const FusionModel* draft = nullptr) {
+    // The live headroom sample already includes the draft's allocations.
+    const auto draft_reserve = draft ? draft->cuda_generation_reserve_bytes() : 0;
+    if (draft_reserve > std::numeric_limits<size_t>::max() - attached_device_bytes)
+        throw std::overflow_error("CUDA attachment budget overflow");
+    attached_device_bytes += draft_reserve;
+    const auto attached_resident_device_bytes = draft ? draft->cuda_private_allocation_bytes() : 0;
     std::string err;
-    bool ok = is_gguf(path) ? model.load_gguf(ctx, path, &err, max_seq, false, attached_device_bytes)
-                           : model.load_safetensors(ctx, path, &err, max_seq, attached_device_bytes);
+    const bool ok = is_gguf(path)
+        ? model.load_gguf(ctx, path, &err, max_seq, false, attached_device_bytes, attached_resident_device_bytes)
+        : model.load_safetensors(ctx, path, &err, max_seq, attached_device_bytes, attached_resident_device_bytes);
     if (!ok) throw std::runtime_error("Error loading model: " + err);
 }
 
@@ -760,8 +770,12 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     }
     serve_placement.apply(ctx, model);
     model.enable_native_mtp(speculative.mtp);
+    configure_cuda_model_profile(ctx, model, profile, elastic_vram, graph);
+    BpeTokenizer tokenizer;
+    if (cmd != "inspect") load_tokenizer(tokenizer, path);
+    auto draft = load_draft_model(ctx, tokenizer, speculative, max_seq);
     const size_t mmproj_bytes = mmproj.empty() ? 0 : VisionEncoder::planned_weight_bytes(mmproj);
-    load_cuda_model(ctx, model, path, max_seq, profile, elastic_vram, graph, mmproj_bytes);
+    load_cuda_model(ctx, model, path, max_seq, mmproj_bytes, draft.get());
     if (cmd == "inspect") {
         WeightSummary sizes;
         std::string err;
@@ -802,12 +816,11 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
                   << mem.persistent_bytes + mem.kv_reserved_bytes + mem.static_scratch_bytes + mmproj_bytes << '\n';
         return 0;
     }
-    BpeTokenizer tokenizer;
-    load_tokenizer(tokenizer, path);
     if (cmd == "chat") return interactive_chat(ctx, model, tokenizer, system, sampling, steps, true, graph, true);
     std::unique_ptr<VisionEncoder> vision;
-    if (!mmproj.empty()) vision = std::make_unique<VisionEncoder>(ctx, mmproj, model.config().dense.hidden_size);
-    auto draft = load_draft_model(ctx, tokenizer, speculative, max_seq);
+    if (!mmproj.empty())
+        vision = std::make_unique<VisionEncoder>(ctx, mmproj, model.config().dense.hidden_size, mmproj_bytes,
+            model.cuda_generation_reserve_bytes() + (draft ? draft->cuda_generation_reserve_bytes() : 0));
     const auto preset_images = load_images(image_paths);
     std::unique_ptr<MoeRouteTrace> route_trace;
     if (!route_trace_path.empty()) route_trace = std::make_unique<MoeRouteTrace>(route_trace_path);
@@ -957,7 +970,8 @@ int cmd_bench_model(int argc, char** argv) {
         placement.apply(ctx, model);
         ctx.set_prefill_batch(ubatch);
         const auto load_start = std::chrono::steady_clock::now();
-        load_cuda_model(ctx, model, path, max_seq, profile, true, graph_option);
+        configure_cuda_model_profile(ctx, model, profile, true, graph_option);
+        load_cuda_model(ctx, model, path, max_seq);
         load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_start).count();
         samples = model.bench_model_cuda(ctx, pp, tg, reps, graph_option.value_or(model.recommended_cuda_graph()),
                                          op_trace, decode_prefix);
@@ -1166,6 +1180,8 @@ int cmd_run(int argc, char** argv) {
         model.set_num_slots(slots);
         ctx.set_kv_dtype(kv_dtype);
         std::vector<int32_t> text_ids;
+        std::unique_ptr<FusionModel> draft;
+        size_t mmproj_bytes = 0;
         if (!model_path.empty()) {
             load_tokenizer(tok, model_path);
             if (image_paths.empty() && !chat_mode) {
@@ -1175,15 +1191,18 @@ int cmd_run(int argc, char** argv) {
                 model.set_kv_commitment_tokens(static_cast<int>(std::min(requested, static_cast<size_t>(max_seq))));
             }
             model.enable_native_mtp(speculative.mtp);
-            const size_t mmproj_bytes = mmproj.empty() ? 0 : VisionEncoder::planned_weight_bytes(mmproj);
-            load_cuda_model(ctx, model, model_path, max_seq, profile, elastic_vram, graph_option, mmproj_bytes);
+            configure_cuda_model_profile(ctx, model, profile, elastic_vram, graph_option);
+            draft = load_draft_model(ctx, tok, speculative, max_seq);
+            mmproj_bytes = mmproj.empty() ? 0 : VisionEncoder::planned_weight_bytes(mmproj);
+            load_cuda_model(ctx, model, model_path, max_seq, mmproj_bytes, draft.get());
         } else {
             model.init_synthetic(ctx, 42);
             model.set_device_profile(ctx, profile.load(elastic_vram, ctx.device_identity()));
         }
         std::unique_ptr<VisionEncoder> vision;
-        if (!mmproj.empty()) vision = std::make_unique<VisionEncoder>(ctx, mmproj, model.config().dense.hidden_size);
-        auto draft = load_draft_model(ctx, tok, speculative, max_seq);
+        if (!mmproj.empty())
+            vision = std::make_unique<VisionEncoder>(ctx, mmproj, model.config().dense.hidden_size, mmproj_bytes,
+                model.cuda_generation_reserve_bytes() + (draft ? draft->cuda_generation_reserve_bytes() : 0));
         const bool use_graph = graph_option.value_or(model.recommended_cuda_graph());
         const bool stop_on_eos = !model_path.empty() && !ignore_eos;
         const double load_ms = std::chrono::duration<double, std::milli>(
@@ -1201,7 +1220,7 @@ int cmd_run(int argc, char** argv) {
             const auto image_start = std::chrono::steady_clock::now();
             const auto images = load_images(image_paths);
             prepared = encode_vision_prompt(ctx, *vision, tok, final_prompt, image_refs(images),
-                                            model.config().dense.max_seq_len);
+                                            model.config().dense.max_seq_len, model.cuda_generation_reserve_bytes());
             vision_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - image_start).count();
         }
         auto& prompt_ids = prepared.tokens;

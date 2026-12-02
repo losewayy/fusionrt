@@ -665,7 +665,8 @@ void test_safetensors_moe_attention() {
         Fixture() { std::filesystem::create_directory(dir); }
         ~Fixture() {
             std::error_code ec;
-            for (const char* file : {"model.safetensors", "no-attention-output.safetensors", "config.json"})
+            for (const char* file : {"model.safetensors", "no-attention-output.safetensors",
+                                     "packed-experts.safetensors", "config.json"})
                 std::filesystem::remove(dir / file, ec);
             std::filesystem::remove(dir, ec);
         }
@@ -700,7 +701,8 @@ void test_safetensors_moe_attention() {
     for (int i = 0; i < experts; ++i) {
         const auto pfx = layer + "mlp.experts." + std::to_string(i) + ".";
         for (const char* name : {"gate_proj.weight", "up_proj.weight", "down_proj.weight"})
-            weights.emplace_back(pfx + name, rand_f32({H, H}, rng, 0.1f));
+            weights.emplace_back(pfx + name,
+                model_io::quantize_host_matrix(rand_f32({H, H}, rng, 0.1f), DType::BF16));
     }
     std::string error;
     auto write = [&](const std::string& file) {
@@ -722,11 +724,42 @@ void test_safetensors_moe_attention() {
         raw.layers.front().o_proj.bytes().empty() || !raw.cfg.moe.norm_topk_prob ||
         !raw.lm_head_w.bytes().empty())
         throw std::runtime_error("Safetensors MoE must retain self-attention and the routed FFN in one layer");
+    const auto& separate = raw.layers.front();
+    if (separate.experts_gate_up.desc.dtype != DType::BF16 || separate.experts_down.desc.dtype != DType::BF16 ||
+        !separate.q_proj.storage.empty())
+        throw std::runtime_error("Safetensors must preserve expert dtypes and view aligned weights");
+    {
+        auto packed_weights = weights;
+        std::erase_if(packed_weights, [&](const auto& entry) { return entry.first.starts_with(layer + "mlp.experts."); });
+        packed_weights.emplace_back(layer + "mlp.experts.gate_up_proj", separate.experts_gate_up);
+        packed_weights.emplace_back(layer + "mlp.experts.down_proj", separate.experts_down);
+        const auto packed_path = (fixture.dir / "packed-experts.safetensors").string();
+        if (!SafetensorsFile::write(packed_path, {}, packed_weights, &error)) throw std::runtime_error(error);
+        model_io::LoadedModelRaw packed;
+        if (!model_io::parse_safetensors_model_raw(packed_path, 32, packed, &error)) throw std::runtime_error(error);
+        const auto& fused = packed.layers.front();
+        if (!fused.experts_gate_up.storage.empty() || !fused.experts_down.storage.empty() ||
+            fused.experts_gate_up.desc.dtype != DType::BF16 || fused.experts_down.desc.dtype != DType::BF16 ||
+            !std::ranges::equal(fused.experts_gate_up.bytes(), separate.experts_gate_up.bytes()) ||
+            !std::ranges::equal(fused.experts_down.bytes(), separate.experts_down.bytes()))
+            throw std::runtime_error("Packed Safetensors should view the same typed expert bytes without repacking");
+    }
 
     write_config("unknown_moe");
     expect_reject("Unsupported Safetensors MoE model_type");
     write_config("qwen3_moe", R"(,"sliding_window":16)");
     expect_reject("sliding-window attention");
+    write_config("qwen3_moe", R"(,"partial_rotary_factor":2)");
+    expect_reject("Invalid attention RoPE geometry");
+    write_config("qwen3_moe", R"(,"partial_rotary_factor":0.01)");
+    expect_reject("requires at least one pair");
+    write_config("qwen3_moe", R"(,"rope_parameters":{"rope_type":"default","rope_theta":12345,"partial_rotary_factor":0})");
+    {
+        model_io::LoadedModelRaw no_rope;
+        if (!model_io::parse_safetensors_model_raw(path, 32, no_rope, &error) ||
+            no_rope.cfg.dense.rotary_dims() != 0 || no_rope.cfg.dense.rope_theta != 12345.0f)
+            throw std::runtime_error("A zero rotary factor must disable RoPE");
+    }
     write_config("qwen3_moe");
 #if defined(FUSIONRT_ENABLE_CUDA) || defined(FUSIONRT_ENABLE_VULKAN)
     weights.back().second = HostTensor({H, H}, DType::F32);
@@ -758,6 +791,21 @@ void test_safetensors_moe_attention() {
             }
             if (!charged) throw std::runtime_error("CUDA load must charge attached device bytes");
         }
+        {
+            const auto original_profile = ctx.device_profile();
+            auto capped_profile = original_profile;
+            capped_profile.vram_total_mb /= 2;
+            FusionModel model(HybridModelConfig{});
+            model.set_device_profile(ctx, capped_profile);
+            bool charged = false;
+            try {
+                (void)model.load_safetensors(ctx, path, &error, 32, 0, ctx.info().total_vram_bytes);
+            } catch (const std::runtime_error& e) {
+                charged = std::string_view(e.what()).find("bytes") != std::string_view::npos;
+            }
+            if (!charged) throw std::runtime_error("CUDA profile limit must charge resident attachments");
+            ctx.set_device_profile(original_profile);
+        }
         auto run = [&](const std::string& file) {
             FusionModel model(HybridModelConfig{});
             model.set_moe_gpu_experts(experts);
@@ -765,6 +813,24 @@ void test_safetensors_moe_attention() {
             return model.forward_prefill_cuda(ctx, prompt, 0);
         };
         check(run(path), run(zero_path));
+        FusionModel leased(HybridModelConfig{});
+        if (!leased.load_safetensors(ctx, path, &error, 32)) throw std::runtime_error(error);
+        GenerationStats stats;
+        auto turn = leased.serve_cuda_steps(ctx, prompt, 8, false, stats, {});
+        if (turn() != GenerationProgress::more)
+            throw std::runtime_error("Expected a suspended CUDA request holding a lease");
+        const auto expect_active_lease_rejection = [](const auto& load) {
+            try { load(); } catch (const std::logic_error& e) {
+                if (std::string_view(e.what()).find("active requests") != std::string_view::npos) return;
+                throw;
+            }
+            throw std::runtime_error("CUDA model replacement must reject active requests");
+        };
+        expect_active_lease_rejection([&] { leased.init_synthetic(ctx); });
+        expect_active_lease_rejection([&] { (void)leased.load_gguf(ctx, path); });
+        expect_active_lease_rejection([&] { (void)leased.load_safetensors(ctx, path); });
+        while (turn() == GenerationProgress::more) {}
+        if (stats.generated_tokens != 8) throw std::runtime_error("Rejected model replacement must leave the turn intact");
     }
 #endif
 #ifdef FUSIONRT_ENABLE_VULKAN

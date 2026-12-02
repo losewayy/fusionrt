@@ -143,7 +143,7 @@ int append_dense(MiniGraph& graph, int input, int index, const CudaDenseGQALayer
     node.output_cols = output_cols;
     node.layer_index = index;
     node.attention = {cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
-                      std::max(2, static_cast<int>(cfg.head_dim * cfg.partial_rotary_factor) & ~1),
+                      cfg.rotary_dims(),
                       cfg.max_seq_len, cfg.rope_theta, cfg.gated_q_attn, cfg.rope_neox,
                       layer.q_norm_w.data ? &layer.q_norm_w : nullptr,
                       layer.k_norm_w.data ? &layer.k_norm_w : nullptr,

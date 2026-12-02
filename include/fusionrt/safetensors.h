@@ -24,6 +24,7 @@ public:
     const std::vector<SafetensorsEntry>& tensors() const { return tensors_; }
     const SafetensorsEntry* find_tensor(const std::string& name) const;
     HostTensor read_tensor(const std::string& name) const;
+    HostTensor view_tensor(const std::string& name) const;
 
     static bool write(const std::string& path,
                       const std::map<std::string, std::string>& meta,
@@ -31,7 +32,7 @@ public:
                       std::string* err = nullptr);
 
 private:
-    std::string path_;
+    std::shared_ptr<const uint8_t> mapping_;
     uint64_t data_offset_ = 0;
     std::map<std::string, std::string> metadata_;
     std::vector<SafetensorsEntry> tensors_;
@@ -44,6 +45,7 @@ public:
     bool load(const std::string& path, std::string* err = nullptr);
     const SafetensorsEntry* find_tensor(const std::string& name) const;
     HostTensor read_tensor(const std::string& name) const;
+    HostTensor view_tensor(const std::string& name) const;
     size_t size() const { return locations_.size(); }
     std::vector<const SafetensorsEntry*> tensors() const;
 

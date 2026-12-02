@@ -383,22 +383,24 @@ HostTensor pack_safetensors_nvfp4(const SafetensorsCheckpoint& checkpoint, const
         throw std::runtime_error("Invalid NVFP4 weight or E4M3 block scales: " + name);
     float scale = 1.f;
     if (checkpoint.find_tensor(name + "_scale_2")) {
-        scale = checkpoint_scale(checkpoint.read_tensor(name + "_scale_2"));
+        scale = checkpoint_scale(checkpoint.view_tensor(name + "_scale_2"));
     } else if (checkpoint.find_tensor(name + "_global_scale")) {
-        scale = 1.f / checkpoint_scale(checkpoint.read_tensor(name + "_global_scale"));
+        scale = 1.f / checkpoint_scale(checkpoint.view_tensor(name + "_global_scale"));
         if (!std::isfinite(scale) || scale <= 0) throw std::runtime_error("Invalid NVFP4 global scale: " + name);
     }
-    const auto values = checkpoint.read_tensor(packed_name);
-    const auto block_scales = checkpoint.read_tensor(name + "_scale");
+    const auto values = checkpoint.view_tensor(packed_name);
+    const auto block_scales = checkpoint.view_tensor(name + "_scale");
+    const auto value_bytes = values.bytes();
+    const auto scale_bytes = block_scales.bytes();
     auto out = HostTensor::create({rows, cols}, DType::NVFP4);
     out.desc.name = name;
     for (int64_t b = 0; b < out.desc.numel() / 64; ++b) {
         auto* dst = out.storage.data() + b * 36;
         for (int group = 0; group < 4; ++group) {
-            const auto d = block_scales.storage[b * 4 + group];
+            const auto d = scale_bytes[b * 4 + group];
             if (d >= 127) throw std::runtime_error("Invalid unsigned E4M3 block scale: " + name);
             dst[group] = d;
-            const auto* src = values.storage.data() + b * 32 + group * 8;
+            const auto* src = value_bytes.data() + b * 32 + group * 8;
             for (int i = 0; i < 8; ++i) {
                 // ModelOpt pairs adjacent nibbles; GGUF pairs two eight-value halves.
                 const unsigned shift = 4 * (i % 2);
@@ -1270,6 +1272,20 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         throw std::runtime_error("Safetensors requires SiLU FFN activation");
     if (const auto it = cobj.find("rope_scaling"); it != cobj.end() && !it->second.is_null())
         throw std::runtime_error("Safetensors does not support RoPE scaling");
+    const JsonObject* rope_parameters = &cobj;
+    if (const auto it = cobj.find("rope_parameters"); it != cobj.end() && !it->second.is_null()) {
+        if (!it->second.is_object()) throw std::runtime_error("Invalid Safetensors rope_parameters");
+        rope_parameters = &it->second.as_object();
+        const auto type = rope_parameters->find("rope_type");
+        if (type == rope_parameters->end() || type->second.as_string() != "default")
+            throw std::runtime_error("Safetensors does not support non-default rope_parameters");
+    }
+    const auto rope_number = [&](const char* key, float fallback) {
+        const auto it = rope_parameters->find(key);
+        if (it == rope_parameters->end()) return fallback;
+        if (!it->second.is_number()) throw std::runtime_error(std::string("Invalid Safetensors ") + key);
+        return static_cast<float>(it->second.as_double());
+    };
     if (const auto it = cobj.find("sliding_window"); it != cobj.end() && !it->second.is_null() &&
         (!cobj.contains("use_sliding_window") || get_bool("use_sliding_window", true)) &&
         (!it->second.is_int() || it->second.as_int() != 0))
@@ -1295,7 +1311,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         const auto* entry = sf.find_tensor(name + "_scale_inv");
         if (!entry) entry = sf.find_tensor(name + "_scale");
         if (!entry) return weight;
-        const auto sidecar = sf.read_tensor(entry->name);
+        const auto sidecar = sf.view_tensor(entry->name);
         if (sidecar.desc.numel() == 1) {
             const float scale = checkpoint_scale(sidecar);
             if (scale == 1.f) return weight;
@@ -1348,10 +1364,10 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         if (dimensions.size() && !std::equal(dimensions.begin(), dimensions.end(),
                                             entry->shape.begin(), entry->shape.end()))
             throw std::runtime_error("Safetensors shape disagrees with config.json: " + name);
-        if (dtype_is_fp8(entry->dtype)) return scaled_fp8(sf.read_tensor(name), name);
+        if (dtype_is_fp8(entry->dtype)) return scaled_fp8(sf.view_tensor(name), name);
         if (entry->dtype != DType::F32 && entry->dtype != DType::F16 && entry->dtype != DType::BF16)
             throw std::runtime_error("Unsupported Safetensors model weight dtype: " + name);
-        return sf.read_tensor(name);
+        return sf.view_tensor(name);
     };
     // Mixed projections cannot share a packed matrix view.
     const auto combine = [&](std::vector<HostTensor> tensors) {
@@ -1383,8 +1399,9 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     out.cfg.dense.intermediate_size = inter;
     out.cfg.dense.max_seq_len = ctx_len;
     out.cfg.dense.rms_norm_eps = get_flt("rms_norm_eps", 1e-6f);
-    out.cfg.dense.rope_theta = get_flt("rope_theta", 10000.0f);
-    out.cfg.dense.partial_rotary_factor = get_flt("partial_rotary_factor", 1.0f);
+    out.cfg.dense.rope_theta = rope_number("rope_theta", get_flt("rope_theta", 10000.0f));
+    out.cfg.dense.partial_rotary_factor = rope_number("partial_rotary_factor", get_flt("partial_rotary_factor", 1.0f));
+    (void)out.cfg.dense.rotary_dims();
     out.cfg.dense.rope_neox = (model_type != "llama_interleaved");
     out.cfg.dense.qk_norm = false;
     out.cfg.dense.weight_dtype = out.lm_head_w.bytes().empty() ? out.tok_embeddings.desc.dtype : out.lm_head_w.desc.dtype;
@@ -1431,7 +1448,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             L.b_proj = req(pfx + "linear_attn.in_proj_b.weight");
             L.conv_w = to_f32_host(req(pfx + "linear_attn.conv1d.weight"));
             L.conv_bias = sf.find_tensor(pfx + "linear_attn.conv1d.bias")
-                ? to_f32_host(sf.read_tensor(pfx + "linear_attn.conv1d.bias"))
+                ? to_f32_host(sf.view_tensor(pfx + "linear_attn.conv1d.bias"))
                 : make_zeros_f32({L.conv_w.desc.shape[0]});
             L.A_log = to_f32_host(req(pfx + "linear_attn.A_log"));
             L.dt_bias = to_f32_host(req(pfx + "linear_attn.dt_bias"));
@@ -1470,31 +1487,69 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             saw_moe = true;
             const auto experts = router->shape[0];
             if (experts <= 0 || experts > INT_MAX ||
-                experts > static_cast<int64_t>(sf.size()) / 3 ||
                 (out.cfg.moe.num_experts && experts != out.cfg.moe.num_experts) ||
                 out.cfg.moe.top_k <= 0 || out.cfg.moe.top_k > experts)
                 throw std::runtime_error("Invalid Safetensors MoE router geometry: " + pfx);
             const int E = static_cast<int>(experts);
             L.router_w = to_f32_host(req(pfx + "mlp.gate.weight", {E, H}));
-            const auto* first_gate = sf.find_tensor(pfx + "mlp.experts.0.gate_proj.weight");
-            if (!first_gate) first_gate = sf.find_tensor(pfx + "mlp.experts.0.gate_proj.weight_packed");
-            if (!first_gate || first_gate->shape[0] <= 0 || first_gate->shape[0] > INT_MAX / 2)
+            const auto packed_gate_name = pfx + "mlp.experts.gate_up_proj";
+            const auto packed_down_name = pfx + "mlp.experts.down_proj";
+            const auto* packed_gate = sf.find_tensor(packed_gate_name);
+            const bool packed_down = sf.find_tensor(packed_down_name) != nullptr;
+            if ((packed_gate != nullptr) != packed_down)
+                throw std::runtime_error("Incomplete packed Safetensors expert weights: " + pfx);
+            if (!packed_gate && experts > static_cast<int64_t>(sf.size()) / 3)
+                throw std::runtime_error("Incomplete Safetensors expert weights: " + pfx);
+            int64_t inferred_width = 0;
+            if (packed_gate) {
+                if (packed_gate->shape.size() == 3 && packed_gate->shape[1] % 2 == 0)
+                    inferred_width = packed_gate->shape[1] / 2;
+            } else {
+                const auto first_gate_name = pfx + "mlp.experts.0.gate_proj.weight";
+                const auto* first_gate = sf.find_tensor(first_gate_name);
+                if (!first_gate) first_gate = sf.find_tensor(first_gate_name + "_packed");
+                if (first_gate) inferred_width = first_gate->shape[0];
+            }
+            if (inferred_width <= 0 || inferred_width > INT_MAX / 2)
                 throw std::runtime_error("Invalid Safetensors expert geometry: " + pfx);
-            const int64_t inter_e = get_int("moe_intermediate_size", static_cast<int>(first_gate->shape[0]));
+            const int64_t inter_e = get_int("moe_intermediate_size", static_cast<int>(inferred_width));
+            if (inter_e <= 0 || inter_e != inferred_width || inter_e > INT_MAX / out.cfg.moe.top_k)
+                throw std::runtime_error("Invalid Safetensors expert intermediate size: " + pfx);
             out.cfg.moe.num_experts = E;
             out.cfg.moe.gpu_resident_experts = E;
-            std::vector<HostTensor> gu_list, dn_list;
-            for (int e = 0; e < E; ++e) {
-                std::string ep = pfx + "mlp.experts." + std::to_string(e) + ".";
-                gu_list.push_back(to_f32_host(req(ep + "gate_proj.weight", {inter_e, H})));
-                gu_list.push_back(to_f32_host(req(ep + "up_proj.weight", {inter_e, H})));
-                dn_list.push_back(to_f32_host(req(ep + "down_proj.weight", {H, inter_e})));
-            }
             out.cfg.moe.intermediate_size = static_cast<int>(inter_e);
-            L.experts_gate_up = concat_rows_same_dtype(gu_list);
-            L.experts_gate_up.desc = Tensor::from_shape({E, 2 * inter_e, H}, DType::F32, Backend::CPU);
-            L.experts_down = concat_rows_same_dtype(dn_list);
-            L.experts_down.desc = Tensor::from_shape({E, H, inter_e}, DType::F32, Backend::CPU);
+            if (packed_gate) {
+                L.experts_gate_up = req(packed_gate_name, {E, 2 * inter_e, H});
+                L.experts_down = req(packed_down_name, {E, H, inter_e});
+            } else {
+                std::vector<HostTensor> gates, ups, downs;
+                for (int e = 0; e < E; ++e) {
+                    const auto ep = pfx + "mlp.experts." + std::to_string(e) + ".";
+                    gates.push_back(req(ep + "gate_proj.weight", {inter_e, H}));
+                    ups.push_back(req(ep + "up_proj.weight", {inter_e, H}));
+                    downs.push_back(req(ep + "down_proj.weight", {H, inter_e}));
+                }
+                const auto expert_tensor = [&](std::vector<HostTensor> weights, int64_t rows, int64_t cols) {
+                    auto result = combine(std::move(weights));
+                    result.desc = Tensor::from_shape({E, rows, cols}, result.desc.dtype, Backend::CPU);
+                    return result;
+                };
+                const auto gate_dtype = gates.front().desc.dtype;
+                const auto same_dtype = [gate_dtype](const HostTensor& weight) { return weight.desc.dtype == gate_dtype; };
+                if (std::ranges::all_of(gates, same_dtype) && std::ranges::all_of(ups, same_dtype)) {
+                    std::vector<HostTensor> interleaved;
+                    interleaved.reserve(static_cast<size_t>(E) * 2);
+                    for (int e = 0; e < E; ++e) {
+                        interleaved.push_back(std::move(gates[e]));
+                        interleaved.push_back(std::move(ups[e]));
+                    }
+                    L.experts_gate_up = expert_tensor(std::move(interleaved), 2 * inter_e, H);
+                } else {
+                    L.experts_gate_up = expert_tensor(std::move(gates), inter_e, H);
+                    L.experts_up = expert_tensor(std::move(ups), inter_e, H);
+                }
+                L.experts_down = expert_tensor(std::move(downs), H, inter_e);
+            }
             const auto shared_gate_key = pfx + "mlp.shared_expert.gate_proj.weight";
             const auto* shared_gate = sf.find_tensor(shared_gate_key);
             if (!shared_gate) shared_gate = sf.find_tensor(shared_gate_key + "_packed");

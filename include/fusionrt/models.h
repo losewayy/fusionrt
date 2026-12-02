@@ -76,14 +76,18 @@ public:
     void enable_native_mtp(bool enabled);
     bool has_native_mtp() const;
     void validate_cuda_kv_capacity(int tokens) const;
+    size_t cuda_generation_reserve_bytes() const;
+    size_t cuda_private_allocation_bytes() const;
     void set_kv_host_budget_bytes(size_t bytes);
     void set_moe_gpu_experts(int count);
     void enable_auto_fit(bool enabled);
     void init_synthetic(CudaContext& ctx, uint64_t seed = 42);
     bool load_gguf(CudaContext& ctx, const std::string& path, std::string* err = nullptr,
-                   int max_seq_override = 0, bool own_weights = false, size_t attached_device_bytes = 0);
+                   int max_seq_override = 0, bool own_weights = false, size_t attached_device_bytes = 0,
+                   size_t attached_resident_device_bytes = 0);
     bool load_safetensors(CudaContext& ctx, const std::string& path, std::string* err = nullptr,
-                          int max_seq_override = 0, size_t attached_device_bytes = 0);
+                          int max_seq_override = 0, size_t attached_device_bytes = 0,
+                          size_t attached_resident_device_bytes = 0);
 
     void reset_kv_and_state(CudaContext& ctx);
     std::vector<float> forward_token_cuda(CudaContext& ctx, int32_t token_id, int pos,

@@ -1,5 +1,6 @@
 #include "fusionrt/safetensors.h"
 #include "fusionrt/json.h"
+#include "mapped_file.h"
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -42,32 +43,26 @@ std::string st_dtype_to_str(DType dt) {
 bool SafetensorsFile::load(const std::string& path, std::string* err) {
     try {
         SafetensorsFile loaded;
-        loaded.path_ = path;
-
-        std::ifstream ifs(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
-        if (!ifs) {
-            if (err) *err = "Cannot open safetensors file: " + path;
-            return false;
-        }
+        size_t file_size = 0;
+        loaded.mapping_ = io_detail::map_readonly_file(
+            std::filesystem::path(std::u8string(path.begin(), path.end())), file_size);
         uint64_t hdr_len = 0;
-        if (!ifs.read(reinterpret_cast<char*>(&hdr_len), 8)) {
+        if (file_size < sizeof(hdr_len)) {
             if (err) *err = "Failed reading safetensors header length";
             return false;
         }
+        std::memcpy(&hdr_len, loaded.mapping_.get(), sizeof(hdr_len));
         if (hdr_len == 0 || hdr_len > 64ULL * 1024ULL * 1024ULL) {
             if (err) *err = "Invalid safetensors header length";
             return false;
         }
-        std::string hdr_str(static_cast<size_t>(hdr_len), '\0');
-        if (!ifs.read(hdr_str.data(), static_cast<std::streamsize>(hdr_len))) {
+        if (hdr_len > file_size - sizeof(hdr_len)) {
             if (err) *err = "Failed reading safetensors JSON header";
             return false;
         }
-        loaded.data_offset_ = 8 + hdr_len;
-        ifs.seekg(0, std::ios::end);
-        const auto file_size = ifs.tellg();
-        if (file_size < 0 || static_cast<uint64_t>(file_size) < loaded.data_offset_)
-            throw std::runtime_error("Invalid safetensors file size");
+        const std::string hdr_str(reinterpret_cast<const char*>(loaded.mapping_.get()) + sizeof(hdr_len),
+                                  static_cast<size_t>(hdr_len));
+        loaded.data_offset_ = sizeof(hdr_len) + hdr_len;
         const uint64_t payload_size = static_cast<uint64_t>(file_size) - loaded.data_offset_;
         const auto integer = [](const JsonValue& val) {
             if (!val.is_int() || val.as_int() < 0)
@@ -149,21 +144,21 @@ const SafetensorsEntry* SafetensorsFile::find_tensor(const std::string& name) co
 }
 
 HostTensor SafetensorsFile::read_tensor(const std::string& name) const {
+    auto tensor = view_tensor(name);
+    (void)tensor.data<uint8_t>();
+    return tensor;
+}
+
+HostTensor SafetensorsFile::view_tensor(const std::string& name) const {
     const SafetensorsEntry* e = find_tensor(name);
     if (!e) throw std::runtime_error("Safetensors tensor not found: " + name);
-    HostTensor ht = HostTensor::create(e->shape, e->dtype);
-    ht.desc.name = name;
-    uint64_t len = e->end - e->begin;
-    if (len != ht.storage.size()) {
-        throw std::runtime_error("Safetensors byte range mismatch for " + name);
-    }
-    std::ifstream ifs(std::filesystem::path(std::u8string(path_.begin(), path_.end())), std::ios::binary);
-    if (!ifs) throw std::runtime_error("Cannot reopen safetensors: " + path_);
-    ifs.seekg(static_cast<std::streamoff>(data_offset_ + e->begin), std::ios::beg);
-    if (len > 0 && !ifs.read(reinterpret_cast<char*>(ht.storage.data()), static_cast<std::streamsize>(len))) {
-        throw std::runtime_error("Failed reading safetensors tensor bytes: " + name);
-    }
-    return ht;
+    auto desc = Tensor::from_shape(e->shape, e->dtype, Backend::CPU);
+    desc.name = name;
+    const auto* data = mapping_.get() + data_offset_ + e->begin;
+    auto tensor = HostTensor::mapped(std::move(desc), {mapping_, data}, static_cast<size_t>(e->end - e->begin));
+    // Files may pack byte-sized tensors before wider scalars without padding.
+    if (reinterpret_cast<uintptr_t>(data) % dtype_type_size(e->dtype)) (void)tensor.data<uint8_t>();
+    return tensor;
 }
 
 bool SafetensorsFile::write(const std::string& path,
@@ -184,7 +179,7 @@ bool SafetensorsFile::write(const std::string& path,
             JsonArray sh;
             for (int d = 0; d < ht.desc.ndim; ++d) sh.emplace_back(ht.desc.shape[d]);
             tobj["shape"] = JsonValue(std::move(sh));
-            uint64_t sz = ht.storage.size();
+            const uint64_t sz = ht.payload().size();
             JsonArray offs;
             offs.emplace_back(static_cast<int64_t>(offset));
             offs.emplace_back(static_cast<int64_t>(offset + sz));
@@ -204,9 +199,9 @@ bool SafetensorsFile::write(const std::string& path,
         ofs.write(reinterpret_cast<const char*>(&hdr_len), 8);
         ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
         for (const auto& [name, ht] : tensors) {
-            if (!ht.storage.empty()) {
-                ofs.write(reinterpret_cast<const char*>(ht.storage.data()),
-                          static_cast<std::streamsize>(ht.storage.size()));
+            const auto bytes = ht.payload();
+            if (!bytes.empty()) {
+                ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
             }
         }
         return true;
@@ -287,6 +282,12 @@ HostTensor SafetensorsCheckpoint::read_tensor(const std::string& name) const {
     const auto it = locations_.find(name);
     if (it == locations_.end()) throw std::runtime_error("Safetensors tensor not found: " + name);
     return shards_[it->second].read_tensor(name);
+}
+
+HostTensor SafetensorsCheckpoint::view_tensor(const std::string& name) const {
+    const auto it = locations_.find(name);
+    if (it == locations_.end()) throw std::runtime_error("Safetensors tensor not found: " + name);
+    return shards_[it->second].view_tensor(name);
 }
 
 }  // namespace fusionrt

@@ -29,12 +29,16 @@ size_t CudaSessionManager::pending_kv_commitment_bytes() const {
     return budget - std::min(budget, cuda_kv_pool_.reserved_bytes() + expert_slab_bytes_);
 }
 
+size_t CudaSessionManager::generation_reserve_bytes() const {
+    return fit_offload::add(graph_reserve_bytes_, pending_kv_commitment_bytes());
+}
+
 size_t CudaSessionManager::compute_vram_reserve(size_t static_reserve) const {
     // Optional device snapshots and secondary slots must not spend the same
     // graph bytes that placement left available for capture (or recapture).
     const size_t base_reserve = fit_offload::add(
         fit_offload::add(static_reserve, fit_offload::kRuntimeHeadroom),
-        fit_offload::add(graph_reserve_bytes_, pending_kv_commitment_bytes()));
+        generation_reserve_bytes());
     return checkpoint_vram_reserve_override_ > std::numeric_limits<size_t>::max() - base_reserve
         ? std::numeric_limits<size_t>::max() : base_reserve + checkpoint_vram_reserve_override_;
 }

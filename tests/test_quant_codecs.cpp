@@ -1619,6 +1619,7 @@ void test_quant_and_io() {
     HostTensor sf_w = sf.read_tensor("test.weight");
     expect_close(std::vector<float>(sf_w.data<float>(), sf_w.data<float>() + 512), ref, 1e-6, 1e-6, "Safetensors roundtrip");
     gf = {};
+    sf = {};
     std::filesystem::remove(gguf_path);
     std::filesystem::remove(st_path);
 }

@@ -197,6 +197,28 @@ size_t mmproj_arena_bytes(const GgufFile& file, const VisionInfo& g) {
     return bytes;
 }
 
+void require_vision_memory(CudaContext& ctx, size_t bytes, size_t generation_reserve_bytes,
+                           const char* allocation, bool planned_weights = false) {
+    const auto memory = sample_cuda_memory(ctx, true);
+    const size_t headroom = memory.headroom();
+    const size_t margin = memory.static_reserve(ctx.device_profile().elastic_vram);
+    const double profiled_bytes = ctx.device_profile().vram_total_mb * 1024.0 * 1024.0;
+    const bool profile_capped = profiled_bytes > 0 && profiled_bytes < static_cast<double>(memory.total);
+    size_t available = planned_weights && memory.nvml_free && !profile_capped
+        ? memory.tight_eager_headroom()
+        : headroom - std::min(headroom, margin);
+    if (profile_capped) {
+        const auto limit = static_cast<size_t>(profiled_bytes);
+        const auto used = memory.wddm ? memory.wddm->usage : memory.total - std::min(memory.total, memory.free);
+        available = std::min(available, limit - std::min(limit, used));
+    }
+    const size_t usable = available - std::min(available, generation_reserve_bytes);
+    if (bytes > usable)
+        throw std::runtime_error(std::string(allocation) + " needs " + std::to_string(bytes) +
+                                 " device bytes, but the live budget after reserving generation memory is " +
+                                 std::to_string(usable));
+}
+
 }  // namespace
 
 struct VisionEncoder::Weights {
@@ -218,7 +240,8 @@ size_t VisionEncoder::planned_weight_bytes(const std::string& path) {
     return mmproj_arena_bytes(file, VisionInfo::from_gguf(file));
 }
 
-VisionEncoder::VisionEncoder(CudaContext& ctx, const std::string& path, int text_hidden_size)
+VisionEncoder::VisionEncoder(CudaContext& ctx, const std::string& path, int text_hidden_size,
+                             size_t planned_device_bytes, size_t generation_reserve_bytes)
     : weights_(std::make_unique<Weights>()) {
     const auto device = ctx.activate();
     const auto file = load_mmproj_header(path);
@@ -264,13 +287,9 @@ VisionEncoder::VisionEncoder(CudaContext& ctx, const std::string& path, int text
         throw std::invalid_argument("Invalid vision image standard deviation");
 
     const size_t bytes = mmproj_arena_bytes(file, g);
-    const auto memory = sample_cuda_memory(ctx, true);
-    const size_t headroom = memory.headroom();
-    const size_t margin = memory.static_reserve(ctx.device_profile().elastic_vram);
-    const size_t available = memory.nvml_free ? memory.tight_eager_headroom() : headroom - std::min(headroom, margin);
-    if (bytes > available)
-        throw std::runtime_error("mmproj needs " + std::to_string(bytes) +
-                                 " device bytes, but the live budget is " + std::to_string(available));
+    if (planned_device_bytes && planned_device_bytes != bytes)
+        throw std::runtime_error("mmproj device size changed after placement planning");
+    require_vision_memory(ctx, bytes, generation_reserve_bytes, "mmproj", planned_device_bytes != 0);
     w.arena.init(bytes);
     auto load = [&](const std::string& name, int64_t rows, int64_t cols, bool required) {
         if (!file.find_tensor(name)) {
@@ -409,7 +428,9 @@ VisionEncoder::VisionEncoder(CudaContext& ctx, const std::string& path, int text
 VisionEncoder::~VisionEncoder() = default;
 const VisionInfo& VisionEncoder::info() const { return weights_->info; }
 
-VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int max_tokens) const {
+VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int max_tokens,
+                                      size_t generation_reserve_bytes) const {
+    const auto runtime = ctx.lock_runtime();
     const auto device = ctx.activate();
     const auto& w = *weights_;
     const auto& g = w.info;
@@ -485,8 +506,16 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
         output.grid_height = gy / merge;
     }
     output.storage = std::make_unique<CudaArena>();
-    const auto feature_bytes = static_cast<size_t>(count) * g.output_size * sizeof(float);
-    output.storage->init(((feature_bytes + 255) & ~size_t{255}) * (1 + w.deepstack_layers));
+    const size_t row_bytes = static_cast<size_t>(g.output_size) * sizeof(float);
+    if (static_cast<size_t>(count) > std::numeric_limits<size_t>::max() / row_bytes)
+        throw std::overflow_error("Image embedding size overflow");
+    const auto feature_bytes = detail::checked_align_up(static_cast<size_t>(count) * row_bytes, size_t{256});
+    const auto outputs = size_t{1} + static_cast<size_t>(w.deepstack_layers);
+    if (feature_bytes > std::numeric_limits<size_t>::max() / outputs)
+        throw std::overflow_error("DeepStack embedding size overflow");
+    const auto output_bytes = feature_bytes * outputs;
+    require_vision_memory(ctx, output_bytes, generation_reserve_bytes, "Image embeddings");
+    output.storage->init(output_bytes);
     output.rows = output.storage->alloc_tensor({count, g.output_size}, DType::F32);
     auto project = [&](const Tensor& features, const Affine& up, const Affine& down, Tensor& target) {
         if (!down.weight.data) {
@@ -678,18 +707,19 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
 }
 
 VisionPrompt encode_vision_prompt(CudaContext& ctx, const VisionEncoder& encoder, const BpeTokenizer& tokenizer,
-                                   std::string_view text, std::span<const Image* const> images, int context) {
+                                   std::string_view text, std::span<const Image* const> images, int context,
+                                   size_t generation_reserve_bytes) {
     std::vector<size_t> offsets;
     for (size_t pos = text.find(image_placeholder); pos != text.npos;
          pos = text.find(image_placeholder, pos + image_placeholder.size())) {
         offsets.push_back(pos);
     }
-    return encode_vision_prompt(ctx, encoder, tokenizer, text, images, offsets, context);
+    return encode_vision_prompt(ctx, encoder, tokenizer, text, images, offsets, context, generation_reserve_bytes);
 }
 
 VisionPrompt encode_vision_prompt(CudaContext& ctx, const VisionEncoder& encoder, const BpeTokenizer& tokenizer,
                                    std::string_view text, std::span<const Image* const> images,
-                                   std::span<const size_t> offsets, int context) {
+                                   std::span<const size_t> offsets, int context, size_t generation_reserve_bytes) {
     if (offsets.size() != images.size()) throw std::invalid_argument("Image placeholder count does not match images");
     VisionPrompt prompt;
     const bool qwen = qwen_projector(encoder.info().projector);
@@ -713,7 +743,8 @@ VisionPrompt encode_vision_prompt(CudaContext& ctx, const VisionEncoder& encoder
             throw std::invalid_argument("Invalid image placeholder position");
         append(text.substr(consumed, place - consumed), i == 0);
         if (start >= 0) prompt.tokens.push_back(start);
-        prompt.images.push_back(encoder.encode(ctx, *images[i], context - static_cast<int>(prompt.tokens.size()) - (end >= 0)));
+        const int image_context = context - static_cast<int>(prompt.tokens.size()) - (end >= 0);
+        prompt.images.push_back(encoder.encode(ctx, *images[i], image_context, generation_reserve_bytes));
         const auto& image = prompt.images.back();
         const auto& info = encoder.info();
         const bool bidirectional = gemma4_projector(info.projector) && info.output_size != 1536 && info.output_size != 2560;

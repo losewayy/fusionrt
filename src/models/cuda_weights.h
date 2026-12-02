@@ -12,7 +12,8 @@ struct CudaLoadSettings {
     size_t releasable_session_bytes;
     int commitment_tokens;
     int slots;
-    size_t attached_device_bytes = 0;
+    size_t attached_device_bytes = 0;           // Pending allocations beyond this model.
+    size_t attached_resident_device_bytes = 0;  // Count only against a separate profile cap.
 };
 
 struct CudaPlacementCommitment {
@@ -40,6 +41,7 @@ public:
     void set_moe_gpu_experts(int count);
     void enable_auto_fit(bool enabled) { auto_fit_ = enabled; }
     bool streams_weights() const { return stage_.capacity() != 0; }
+    size_t private_allocation_bytes() const { return gguf_weights_.capacity() + stage_.capacity(); }
     const CudaWeightStaging& weight_staging() const { return stage_; }
     int recurrent_weight_stage(size_t index) const { return streams_weights() ? gdn_stages_.at(index) : -1; }
     void set_device_profile(CudaContext&, const DeviceProfile&);

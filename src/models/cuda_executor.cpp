@@ -1105,7 +1105,7 @@ void CudaExecutor::append_mtp_kv_rows(CudaContext& ctx, const Tensor& ids, const
                           rows, H, cfg.rms_norm_eps, stream);
     dispatch_linear(ctx, normalized.ptr<float>(), layer.k_proj, key.ptr<float>(), rows, K, H, fused);
     if (value.data) dispatch_linear(ctx, normalized.ptr<float>(), layer.v_proj, value.ptr<float>(), rows, K, H, fused);
-    const int rotary = std::max(2, static_cast<int>(cfg.head_dim * cfg.partial_rotary_factor) & ~1);
+    const int rotary = cfg.rotary_dims();
     // A verified row needs only K and V. The discarded query, attention and FFN never affect them.
     cuda_ops::fused_bias_qk_norm_rope_kv_append_f32(nullptr, key.ptr<float>(), value.ptr<float>(),
         nullptr, layer.k_norm_w.ptr<float>(), nullptr, layer.k_bias.ptr<float>(), layer.v_bias.ptr<float>(),
