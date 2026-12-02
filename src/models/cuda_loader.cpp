@@ -748,21 +748,23 @@ static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int over
         ctx.device_profile().vram_total_mb * 1024.0 * 1024.0));
     // Scratch is already charged by both live samples. Only adjust it in a
     // separate, lower profile cap (which is a total, not a free-byte sample).
-    const size_t profile_limit = profile_bytes && profile_bytes < memory.total
+    const bool profile_capped = profile_bytes && profile_bytes < memory.total;
+    const size_t profile_limit = profile_capped
         ? profile_bytes - std::min(profile_bytes, scratch) : memory.total;
     const auto headroom = memory.headroom(reclaim_bytes);
-    const auto static_reserve = memory.static_reserve(ctx.device_profile().elastic_vram);
-    const auto effective = std::min(headroom - std::min(headroom, static_reserve), profile_limit);
-    // The streaming planner reserves runtime growth in addition to the fixed
-    // allocations. Ordinary placement must honor its existing profile cap
-    // without subtracting fit-only headroom a second time.
-    const auto runtime_reserve = fit ? fit_offload::add(fit_offload::kRuntimeHeadroom, recurrent_bytes) : 0;
-    const auto available = effective - std::min(effective, runtime_reserve);
+    auto static_reserve = memory.static_reserve(ctx.device_profile().elastic_vram);
+    auto effective = std::min(headroom - std::min(headroom, static_reserve), profile_limit);
+    // Runtime growth is already covered by the local cushion with live NVML,
+    // but keep charging it within an independent, explicitly lower profile cap.
+    const auto growth = memory.nvml_free && !profile_capped ? 0 : fit_offload::kRuntimeHeadroom;
+    auto runtime_reserve = fit ? fit_offload::add(growth, recurrent_bytes) : 0;
+    auto available = effective - std::min(effective, runtime_reserve);
     const auto log_memory = [&] {
         std::clog << " cuda_free_bytes=" << memory.free << " cuda_total_bytes=" << memory.total;
         if (memory.wddm)
             std::clog << " wddm_budget_bytes=" << memory.wddm->budget
                       << " wddm_current_usage_bytes=" << memory.wddm->usage;
+        if (memory.nvml_free) std::clog << " nvml_free_bytes=" << *memory.nvml_free;
         std::clog << " wddm_residency_reserve_bytes=" << static_reserve
                   << " reclaimable_bytes=" << reclaim_bytes << " allocated_scratch_bytes=" << scratch
                   << " profile_limit_bytes=" << profile_limit << " effective_budget_bytes=" << effective
@@ -809,7 +811,35 @@ static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int over
                 select_q8();
             }
         }
+        bool tight_eager = false;
+        if (!expert_layers && !profile_capped && fit->resident_layers < trunk_bytes.size()) {
+            const size_t tight_available = std::min(memory.tight_eager_headroom(reclaim_bytes), profile_limit);
+            if (tight_available > available) {
+                auto eager_budget = budget;
+                eager_budget.device_bytes = tight_available;
+                eager_budget.kv_bytes = kv_bytes;
+                // The capture guard still requires the normal local margin plus
+                // Graph headroom; optional checkpoints can be kept on the host.
+                const auto full = [&](const fit_offload::Plan& p) {
+                    return p.fits && p.resident_layers == trunk_bytes.size();
+                };
+                auto eager = fit_offload::plan(eager_budget, trunk_bytes, copy_engines > 0);
+                if (!full(eager) && !requested_dtype && q8_compatible && q8_bytes && q8_bytes < kv_bytes) {
+                    eager_budget.kv_bytes = q8_bytes;
+                    eager = fit_offload::plan(eager_budget, trunk_bytes, copy_engines > 0);
+                    if (full(eager)) select_q8();
+                }
+                if (full(eager)) {
+                    *fit = eager;
+                    tight_eager = true;
+                    available = effective = tight_available;
+                    static_reserve = fit_offload::kRuntimeHeadroom;
+                    runtime_reserve = 0;
+                }
+            }
+        }
         std::clog << "Fit budget";
+        if (tight_eager) std::clog << " tight_eager_residency=true";
         log_memory();
         std::clog << '\n';
         if (!fit->fits) {
@@ -830,6 +860,12 @@ static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int over
     double dispatch_us = 0;
     const auto heat = load_moe_heat(costs, raw.cfg.moe);
     const bool balanced = raw.cfg.moe.dynamic_cache && raw.cfg.moe.route_profile.empty();
+    // Graphs are optional: never trade mandatory trunk/KV residency for them.
+    // Only greedily placed experts (and optional native panels) use the reduced budget.
+    const size_t requested_graph_reserve = expert_layers && override_count < 0 &&
+        ctx.device_profile().recommend_cuda_graph ? memory.graph_reserve() : 0;
+    const size_t graph_reserve = fits(fit_offload::add(kv_bytes, requested_graph_reserve)) ? requested_graph_reserve : 0;
+    const size_t expert_available = available - graph_reserve;
     if (expert_layers && override_count < 0) {
         auto& pool = ctx.cpu_workers();
         auto empty = [](int64_t, int64_t) {};
@@ -840,8 +876,8 @@ static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int over
         dispatch_us = 2.0 * std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / trials;
         if (owns_arena && (!fit || !fit->window_bytes) && !requested_dtype && dtype == DType::F16 &&
             q8_compatible && q8_bytes && kv_bytes &&
-            overhead <= available) {
-            auto moe_fit = select_moe_kv_precision(costs, available - overhead, arena_limit,
+            overhead <= expert_available) {
+            auto moe_fit = select_moe_kv_precision(costs, expert_available - overhead, arena_limit,
                 kv_bytes, q8_bytes, ctx.cost_hardware(), dispatch_us, heat, balanced);
             if (moe_fit.dtype == DType::Q8_0) select_q8();
             choice = std::move(moe_fit.experts);
@@ -871,7 +907,7 @@ static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int over
         consider_native_panels(available - mandatory);
         return kv_bytes;
     }
-    const size_t expert_budget = owns_arena ? available - mandatory : arena_limit;
+    const size_t expert_budget = owns_arena ? expert_available - mandatory : arena_limit;
     if (override_count < 0) {
         if (choice.gpu_experts.empty())
             choice = select_moe_placement(costs, expert_budget, ctx.cost_hardware(), dispatch_us, heat, balanced);
@@ -902,7 +938,7 @@ static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int over
     raw.cfg.moe.gpu_resident_experts = *std::max_element(raw.cfg.gpu_experts.begin(), raw.cfg.gpu_experts.end());
     std::clog << "MoE VRAM snapshot";
     log_memory();
-    std::clog << " shared_bytes=" << fixed
+    std::clog << " shared_bytes=" << fixed << " graph_reserve_bytes=" << graph_reserve
               << " expert_budget_bytes=" << expert_budget << " expert_gpu_bytes=" << expert_gpu
               << " expert_cpu_bytes=" << expert_cpu << " margin_bytes=" << expert_budget - expert_gpu << '\n';
     constexpr const char* names[] = {"uniform", "prefix", "prefix_boundary", "route_heat"};

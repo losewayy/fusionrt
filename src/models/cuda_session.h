@@ -62,6 +62,7 @@ public:
     void zero_cuda_gdn(CudaContext&);
     void reset_kv_and_state(CudaContext&);
     void adjust_elasticity(CudaContext&);
+    void require_cuda_graph_headroom(CudaContext&, CudaGraphExec& replacing) const;
     void ensure_cuda_kv(CudaContext&, int first_write, int tokens, std::span<CudaSparseMoELayer>);
     void validate_cuda_kv_capacity(int tokens) const;
     void promote_cuda_expert_slabs(CudaContext&, int budgeted_tokens, std::span<CudaSparseMoELayer>);
@@ -81,6 +82,7 @@ private:
     friend struct CudaReviewTestAccess;
     const CudaModelWeights& weights_;
     std::function<void()> invalidate_graph_;
+    size_t pending_kv_bytes() const;
     struct GdnSnapshot {
         std::unique_ptr<uint8_t, decltype(&cudaFree)> data{nullptr, cudaFree};
         std::unique_ptr<uint8_t, decltype(&cudaFreeHost)> pinned_host{nullptr, cudaFreeHost};

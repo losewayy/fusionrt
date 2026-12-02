@@ -356,8 +356,10 @@ std::unique_ptr<FusionModel> load_draft_model(CudaContext& ctx, const BpeTokeniz
 }
 
 void load_cuda_model(CudaContext& ctx, FusionModel& model, const std::string& path, int max_seq,
-                     const std::string& profile, bool elastic_vram = true) {
-    model.set_device_profile(ctx, load_cli_profile(profile, elastic_vram, ctx.device_identity()));
+                     const std::string& profile, bool elastic_vram, std::optional<bool> graph) {
+    auto device_profile = load_cli_profile(profile, elastic_vram, ctx.device_identity());
+    if (graph) device_profile.recommend_cuda_graph = *graph;
+    model.set_device_profile(ctx, device_profile);
     std::string err;
     bool ok = is_gguf(path) ? model.load_gguf(ctx, path, &err, max_seq)
                            : model.load_safetensors(ctx, path, &err, max_seq);
@@ -734,7 +736,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     }
     serve_placement.apply(ctx, model);
     model.enable_native_mtp(speculative.mtp);
-    load_cuda_model(ctx, model, path, max_seq, profile, elastic_vram);
+    load_cuda_model(ctx, model, path, max_seq, profile, elastic_vram, graph);
     if (cmd == "inspect") {
         WeightSummary sizes;
         std::string err;
@@ -932,7 +934,7 @@ int cmd_bench_model(int argc, char** argv) {
         placement.apply(ctx, model);
         ctx.set_prefill_batch(ubatch);
         const auto load_start = std::chrono::steady_clock::now();
-        load_cuda_model(ctx, model, path, max_seq, profile);
+        load_cuda_model(ctx, model, path, max_seq, profile, true, graph_option);
         load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_start).count();
         samples = model.bench_model_cuda(ctx, pp, tg, reps, graph_option.value_or(model.recommended_cuda_graph()),
                                          op_trace, decode_prefix);
@@ -944,7 +946,8 @@ int cmd_bench_model(int argc, char** argv) {
             });
             std::clog << "--graph requested, benchmark used eager because "
                       << (samples.front().prefill_rows_pruned ? "prefill row pruning was active" :
-                          cold ? "some MoE experts are CPU-resident" : "CUDA Graph capture failed") << '\n';
+                          cold ? "the MoE placement or CUDA Graph capture did not permit replay" :
+                                 "CUDA Graph capture was unavailable") << '\n';
         }
         ubatch = std::min(pp, model.prefill_batch_limit(ctx));
 #else
@@ -1149,7 +1152,7 @@ int cmd_run(int argc, char** argv) {
                 model.set_kv_commitment_tokens(static_cast<int>(std::min(requested, static_cast<size_t>(max_seq))));
             }
             model.enable_native_mtp(speculative.mtp);
-            load_cuda_model(ctx, model, model_path, max_seq, profile, elastic_vram);
+            load_cuda_model(ctx, model, model_path, max_seq, profile, elastic_vram, graph_option);
         } else {
             model.init_synthetic(ctx, 42);
             model.set_device_profile(ctx, load_cli_profile(profile, elastic_vram, ctx.device_identity()));

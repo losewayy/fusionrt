@@ -73,6 +73,43 @@ void live_residency_headroom() {
     const fusionrt::CudaMemoryBudget native{cuda_free, 12 * GiB, std::nullopt, false};
     require(native.static_reserve(true) == 0 && native.headroom() == cuda_free,
             "Non-WDDM devices use physical CUDA headroom");
+
+    auto physical = measured;
+    physical.nvml_free = 10 * GiB;
+    require(physical.headroom() == 10 * GiB && physical.headroom(256 * MiB) == 10 * GiB + 256 * MiB,
+            "Honor the physical free limit and credit reclaimed resident memory just once");
+    require(physical.headroom(GiB) == 10 * GiB + wddm.usage,
+            "Do not credit physical reclaim beyond the measured process usage");
+    require(physical.static_reserve(true) == 256 * MiB && physical.static_reserve(false) == 256 * MiB,
+            "System-wide NVML accounting only needs a local residency cushion");
+    physical.nvml_free = 12 * GiB;
+    require(physical.headroom() == cuda_free, "NVML must not override a tighter CUDA limit");
+    physical.free = 12 * GiB;
+    require(physical.headroom() == wddm.budget - wddm.usage, "Honor a tighter per-process DXGI limit");
+    physical.nvml_free = 0;
+    require(physical.headroom() == 0, "Zero physical free is not an unavailable sample");
+
+    constexpr size_t pending_kv = 100 * MiB;
+    physical.nvml_free = physical.static_reserve(true) + physical.graph_reserve() + pending_kv;
+    require(physical.has_graph_headroom(true, pending_kv), "Allow capture at the exact reserve boundary");
+    --*physical.nvml_free;
+    require(!physical.has_graph_headroom(true, pending_kv) && physical.has_graph_headroom(true, pending_kv - 1),
+            "Count committed KV growth before allowing capture");
+    require(!tiny.has_graph_headroom(true) && native.has_graph_headroom(true),
+            "WDDM fallback still guards capture; native CUDA is unaffected");
+
+    physical.nvml_free = 640 * MiB;
+    constexpr std::array<size_t, 3> layers{150 * MiB, 180 * MiB, 120 * MiB};
+    Budget dense{physical.headroom() - physical.static_reserve(true), unlimited, 32 * MiB, 28 * MiB, 2 * MiB, true};
+    require(plan(dense, layers).resident_layers < layers.size(), "The usual cushion would force streaming");
+    dense.device_bytes = physical.tight_eager_headroom();
+    const auto eager = plan(dense, layers);
+    require(eager.fits && eager.resident_layers == layers.size() && eager.device_bytes == dense.device_bytes,
+            "Keep the entire trunk resident when it fits with the tight eager runtime margin");
+    physical.nvml_free = *physical.nvml_free - eager.device_bytes;
+    require(!physical.has_graph_headroom(true), "The tight eager fit must not permit capture");
+    require(no_dxgi.tight_eager_headroom() == 0 && measured.tight_eager_headroom() == 0,
+            "Do not relax placement without a system-wide physical sample");
 }
 
 void mixed_27b_like_window() {

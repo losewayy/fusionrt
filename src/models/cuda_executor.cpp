@@ -90,6 +90,7 @@ static bool run_forward_token_step_cuda(
     const std::vector<CudaGatedDeltaNetLayer>& gdn_layers,
     const std::vector<CudaKvView>& kv_states, const std::vector<CudaGdnState>& gdn_states,
     const std::vector<CudaSparseMoELayer>& moe_layers,
+    const CudaSessionManager& sessions, bool& capture_failed,
     CudaGraphExec& decode_graph, bool& graph_captured, bool& graph_fused_flag, bool& graph_has_argmax,
     int& graph_split_bucket, int& graph_prefix_cut,
     int pos, bool use_fused, bool use_graph, bool with_argmax, bool first_step = true,
@@ -117,16 +118,20 @@ static bool run_forward_token_step_cuda(
 
     const auto capture = [&](const auto& body) {
         try {
+            sessions.require_cuda_graph_headroom(ctx, decode_graph);
             decode_graph.capture(ctx.stream(), body);
             return true;
         } catch (const std::runtime_error& error) {
+            decode_graph.reset();
             graph_captured = false;
+            capture_failed = true;
             std::clog << "CUDA Graph capture failed, using eager: " << error.what() << '\n';
             run_body(false);
             return false;
         }
     };
 
+    use_graph &= !capture_failed;
     if (use_graph && !(ws.weights && ws.weights->streams_weights()) && all_experts_resident(moe_layers)) {
         // The generation graph advances both counters after it writes the next token.
         if (first_step || !with_argmax || !graph_captured || graph_prefix_cut != 0) {
@@ -432,6 +437,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                     if (!exec) {
                         auto captured = std::make_unique<CudaGraphExec>();
                         const CudaIRSegment segment{0, cut, ir.input_value, boundary, &hidden, true};
+                        sessions_.require_cuda_graph_headroom(ctx, *captured);
                         prepare_cuda_ir_capture(ir, ctx, rows, use_fused, false);
                         captured->capture(ctx.stream(), [&] {
                             execute_ir_graph_cuda(ir, ws, ctx, hidden, ids, work_.logits, rows, position, position,
@@ -511,6 +517,7 @@ bool CudaExecutor::preview_block(CudaContext& ctx, std::span<const int32_t> toke
         if (full || split) {
             try {
                 if (!graph->valid()) {
+                    sessions_.require_cuda_graph_headroom(ctx, *graph);
                     prepare_cuda_ir_capture(ir, ctx, rows, fused, true);
                     graph->capture(ctx.stream(), [&] {
                         if (split) {
@@ -722,7 +729,10 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
         }
         used_graph = launch_cuda_spec_graph(ctx.stream(), capture->graphs[rows], {bucket, use_fused},
             sessions_.expert_residency_generation(), can_use_cuda_graph(), body,
-            [&] { prepare_cuda_ir_capture(ir, ctx, rows, use_fused, true); });
+            [&] {
+                sessions_.require_cuda_graph_headroom(ctx, capture->graphs[rows].graph);
+                prepare_cuda_ir_capture(ir, ctx, rows, use_fused, true);
+            });
     }
     if (!used_graph) {
         arena.reset(body_mark);
@@ -793,6 +803,7 @@ struct CudaExecutor::Decode {
     OpTrace* trace;
     bool fused;
     int rope_offset;
+    bool capture_failed = false;
     Decode(const MiniGraph& graph, const CudaModelWeights& weights, OpTrace* t, bool f, int offset)
         : ir(graph), ws(graph, &weights), trace(t), fused(f), rope_offset(offset) {}
 };
@@ -817,7 +828,7 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
     return run_forward_token_step_cuda(ctx, weights_.config(), weights_.embeddings(), r.ir, r.ws,
         work_.hidden, work_.logits, work_.token_ids, work_.position, work_.kv_length, work_.invalid_token.ptr<int>(),
         weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(), weights_.moe_layers(),
-        work_.decode_graph, work_.graph_captured, work_.graph_fused, work_.graph_has_argmax,
+        sessions_, r.capture_failed, work_.decode_graph, work_.graph_captured, work_.graph_fused, work_.graph_has_argmax,
         work_.graph_split_bucket, work_.graph_prefix_cut, pos, r.fused, graph, argmax, first_step,
         r.trace, r.timer.get(), r.rope_offset);
 }
@@ -1113,7 +1124,8 @@ bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int
     const auto bucket = static_cast<uint64_t>(
         decode_split_bucket(ctx, weights_.dense_layers().back().cfg, 1, position + 1, use_fused));
     const bool captured = verify.enabled && launch_cuda_spec_graph(ctx.stream(), draft.graph, {bucket, use_fused},
-        sessions_.expert_residency_generation(), can_use_cuda_graph(), body);
+        sessions_.expert_residency_generation(), can_use_cuda_graph(), body,
+        [&] { sessions_.require_cuda_graph_headroom(ctx, draft.graph.graph); });
     if (!captured) {
         spec_arena.reset(mark);
         body();
@@ -1147,6 +1159,7 @@ struct CudaExecutor::Bench {
     int decode_bucket = -1;
     int prefix_cut = 0;
     bool prefix_captured = false;
+    bool prefix_capture_failed = false;
     Bench(const MiniGraph& ir, const CudaModelWeights& weights, cudaStream_t s) : ws(ir, &weights), stream(s) {}
     ~Bench() { (void)cudaStreamSynchronize(stream); }
 };
@@ -1204,7 +1217,8 @@ bool CudaExecutor::bench_decode_prefix(CudaContext& ctx, Bench& b, int pos) {
     const bool replayed = run_forward_token_step_cuda(ctx, weights_.config(), weights_.embeddings(),
         weights_.fused_ir(), b.ws, work_.hidden, work_.logits, work_.token_ids, work_.position,
         work_.kv_length, nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(),
-        weights_.moe_layers(), b.graph, b.prefix_captured, fused, has_argmax, b.decode_bucket, b.prefix_cut,
+        weights_.moe_layers(), sessions_, b.prefix_capture_failed,
+        b.graph, b.prefix_captured, fused, has_argmax, b.decode_bucket, b.prefix_cut,
         pos, true, true, false);
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(b.host_logits.get(), work_.logits.ptr(), b.logits_bytes,
                                        cudaMemcpyDeviceToHost, ctx.stream()));
@@ -1217,6 +1231,7 @@ bool CudaExecutor::bench_decode_needs_capture(CudaContext& ctx, const Bench& b, 
 
 void CudaExecutor::capture_bench(CudaContext& ctx, Bench& b, int size_or_pos, bool prefill) {
     if (prof_acc().enabled) throw std::runtime_error("FUSIONRT_PROFILE uses event timing outside CUDA Graph capture");
+    sessions_.require_cuda_graph_headroom(ctx, b.graph);
     if (prefill) prepare_cuda_ir_capture(weights_.fused_ir(), ctx, size_or_pos, true, false);
     b.graph.capture(ctx.stream(), [&] {
         if (prefill) bench_prefill(ctx, b, size_or_pos);

@@ -24,11 +24,14 @@ void CudaSessionManager::clear_archived_slot() {
     archived_slot_.reset();
 }
 
-size_t CudaSessionManager::compute_vram_reserve(size_t static_reserve) const {
+size_t CudaSessionManager::pending_kv_bytes() const {
     const auto budget = cuda_kv_pool_.vram_budget_bytes();
-    const auto committed_growth = budget - std::min(budget, cuda_kv_pool_.reserved_bytes() + expert_slab_bytes_);
+    return budget - std::min(budget, cuda_kv_pool_.reserved_bytes() + expert_slab_bytes_);
+}
+
+size_t CudaSessionManager::compute_vram_reserve(size_t static_reserve) const {
     const size_t base_reserve = fit_offload::add(fit_offload::add(static_reserve, fit_offload::kRuntimeHeadroom),
-                                                committed_growth);
+                                                pending_kv_bytes());
     return checkpoint_vram_reserve_override_ > std::numeric_limits<size_t>::max() - base_reserve
         ? std::numeric_limits<size_t>::max() : base_reserve + checkpoint_vram_reserve_override_;
 }
@@ -268,6 +271,28 @@ void CudaSessionManager::reset_kv_and_state(CudaContext& ctx) {
     truncate(0);
     zero_cuda_gdn(ctx);
     ctx.synchronize();
+}
+
+void CudaSessionManager::require_cuda_graph_headroom(CudaContext& ctx, CudaGraphExec& replacing) const {
+#ifdef _WIN32
+    // A replacement need not coexist with the old executable. Check only on
+    // capture/recapture, not on the per-token replay path.
+    auto memory = sample_cuda_memory(ctx);
+    if (memory.uses_wddm) {
+        if (replacing.valid()) {
+            replacing.reset();
+            memory = sample_cuda_memory(ctx);
+        }
+        const auto pending_kv = pending_kv_bytes();
+        if (!memory.has_graph_headroom(ctx.device_profile().elastic_vram, pending_kv)) {
+            throw std::runtime_error("insufficient WDDM headroom for CUDA Graph (free=" +
+                std::to_string(memory.headroom()) + " bytes, pending KV=" + std::to_string(pending_kv) + " bytes)");
+        }
+    }
+#else
+    (void)ctx;
+    (void)replacing;
+#endif
 }
 
 void CudaSessionManager::adjust_elasticity(CudaContext& ctx) {

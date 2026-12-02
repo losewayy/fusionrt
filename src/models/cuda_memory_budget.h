@@ -7,8 +7,10 @@
 #include "fusionrt/cuda_backend.h"
 #ifdef _WIN32
 #include <bit>
+#include <cstdio>
 #include <cstring>
 #include <dxgi1_4.h>
+#include <nvml.h>
 #endif
 #endif
 
@@ -18,35 +20,114 @@ struct CudaMemoryBudget {
     size_t free = 0, total = 0;
     std::optional<fit_offload::WddmMemory> wddm;
     bool uses_wddm = false;
+    std::optional<size_t> nvml_free = std::nullopt;
 
     size_t headroom(size_t reclaimable = 0) const {
-        return fit_offload::residency_headroom(free, wddm, reclaimable);
+        const auto process_headroom = fit_offload::residency_headroom(free, wddm, reclaimable);
+        if (!nvml_free) return process_headroom;
+        // Do not assume that all releasable allocations are locally resident.
+        const auto resident = wddm ? std::min(wddm->usage, total - std::min(total, *nvml_free)) : 0;
+        return std::min(process_headroom, fit_offload::add(*nvml_free, std::min(reclaimable, resident)));
+    }
+
+    // A dense model can forgo a graph and optional device checkpoints to keep
+    // its trunk resident. Never relax the margin without live physical accounting.
+    size_t tight_eager_headroom(size_t reclaimable = 0) const {
+        if (!nvml_free) return 0;
+        const auto bytes = headroom(reclaimable);
+        return bytes - std::min(bytes, fit_offload::kRuntimeHeadroom);
+    }
+
+    size_t graph_reserve() const { return uses_wddm ? 256 * 1024 * 1024 : 0; }
+
+    bool has_graph_headroom(bool elastic, size_t pending_kv = 0) const {
+        if (!uses_wddm) return true;
+        const auto reserve = static_reserve(elastic) + graph_reserve();
+        const auto free_bytes = headroom();
+        return free_bytes >= reserve && pending_kv <= free_bytes - reserve;
     }
 
     size_t budget() const { return wddm ? std::min(wddm->budget, total) : total; }
 
     size_t static_reserve(bool elastic) const {
         if (!uses_wddm) return 0;
+        constexpr size_t mib = 1024 * 1024;
+        // NVML already deducts all desktop clients. Only reserve local growth.
+        if (nvml_free) return std::min(budget(), 256 * mib);
         if (!wddm || !elastic) return wddm_residency_reserve(budget());
         // DXGI reports a live process budget, not guaranteed local residency.
         // Leave room for driver allocations and budget changes during inference.
-        constexpr size_t mib = 1024 * 1024;
         return std::min(budget(), std::clamp(budget() / 16, 512 * mib, 1024 * mib));
     }
 };
 
+#if defined(FUSIONRT_ENABLE_CUDA) && defined(_WIN32)
+namespace detail {
+
+// Keep NVML optional, and resolve only the driver DLL installed in System32.
+// The CUDA Toolkit header supplies the ABI types; no NVML import library is used.
+class NvmlMemoryQuery {
+    HMODULE module_ = LoadLibraryExA("nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    decltype(&nvmlShutdown) shutdown_ = nullptr;
+    decltype(&nvmlDeviceGetHandleByPciBusId_v2) device_by_pci_ = nullptr;
+    decltype(&nvmlDeviceGetMemoryInfo) memory_info_ = nullptr;
+
+    template<class Fn> Fn resolve(const char* name) const {
+        return reinterpret_cast<Fn>(GetProcAddress(module_, name));
+    }
+
+public:
+    NvmlMemoryQuery() {
+        if (!module_) return;
+        const auto init = resolve<decltype(&nvmlInit_v2)>("nvmlInit_v2");
+        const auto shutdown = resolve<decltype(shutdown_)>("nvmlShutdown");
+        const auto by_pci = resolve<decltype(device_by_pci_)>("nvmlDeviceGetHandleByPciBusId_v2");
+        const auto memory = resolve<decltype(memory_info_)>("nvmlDeviceGetMemoryInfo");
+        if (!init || !shutdown || !by_pci || !memory || init() != NVML_SUCCESS) return;
+        shutdown_ = shutdown;
+        device_by_pci_ = by_pci;
+        memory_info_ = memory;
+    }
+    NvmlMemoryQuery(const NvmlMemoryQuery&) = delete;
+    NvmlMemoryQuery& operator=(const NvmlMemoryQuery&) = delete;
+    ~NvmlMemoryQuery() {
+        if (shutdown_) shutdown_();
+        if (module_) FreeLibrary(module_);
+    }
+
+    std::optional<size_t> free_bytes(const cudaDeviceProp& props) const {
+        if (!memory_info_) return std::nullopt;
+        char pci[] = "00000000:00:00.0";
+        std::snprintf(pci, sizeof(pci), "%08x:%02x:%02x.0", static_cast<unsigned>(props.pciDomainID),
+                      static_cast<unsigned>(props.pciBusID), static_cast<unsigned>(props.pciDeviceID));
+        nvmlDevice_t device{};
+        nvmlMemory_t memory{};
+        if (device_by_pci_(pci, &device) != NVML_SUCCESS || memory_info_(device, &memory) != NVML_SUCCESS ||
+            !memory.total || memory.free > memory.total) return std::nullopt;
+        return static_cast<size_t>(memory.free);
+    }
+};
+
+}  // namespace detail
+#endif
+
 #ifdef FUSIONRT_ENABLE_CUDA
 inline CudaMemoryBudget sample_cuda_memory(const CudaContext& ctx, bool required = false) {
     CudaMemoryBudget sample;
+#ifdef _WIN32
+    sample.uses_wddm = true;  // Be conservative if the driver sample fails.
+#endif
     const auto status = cudaMemGetInfo(&sample.free, &sample.total);
     if (required) FUSIONRT_CUDA_CHECK(status);
-    if (status != cudaSuccess) return {};
+    if (status != cudaSuccess) return sample;
 #ifdef _WIN32
-    sample.uses_wddm = true;
     cudaDeviceProp props{};
     if (cudaGetDeviceProperties(&props, ctx.info().device_id) != cudaSuccess) return sample;
     sample.uses_wddm = !props.tccDriver;
-    if (!sample.uses_wddm || !props.luidDeviceNodeMask) return sample;
+    if (!sample.uses_wddm) return sample;
+    static const detail::NvmlMemoryQuery nvml;
+    sample.nvml_free = nvml.free_bytes(props);
+    if (!props.luidDeviceNodeMask) return sample;
     LUID luid{};
     static_assert(sizeof(luid) == sizeof(props.luid));
     std::memcpy(&luid, props.luid, sizeof(luid));
