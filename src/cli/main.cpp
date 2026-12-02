@@ -65,7 +65,7 @@ void print_usage(std::string_view command = {}) {
         << "  [--backend cuda|vulkan] [--vk-device N] [--mmproj GGUF|--no-mmproj] [--image PATH]...\n"
         << "  CUDA: [--graph|--no-graph] [--block-diffusion] [--trace-moe-routes FILE]\n"
         << placement << vulkan << elastic << speculative;
-    if (show("inspect")) std::cout << "fusionrt inspect --model PATH [--max-seq N] [--device-memory]\n"
+    if (show("inspect")) std::cout << "fusionrt inspect --model PATH [--max-seq N] [--device-memory [--mmproj GGUF|--no-mmproj]]\n"
         << "  CUDA placement flags require --device-memory.\n" << placement;
     if (show("bench-model")) std::cout << "fusionrt bench-model --model PATH [--pp N] [--tg N] [--decode-prefix N]\n"
         << "  [--backend cuda|vulkan] [--vk-device N] [--ubatch N] [--reps N] [--graph|--no-graph] [--profile-ops FILE]\n"
@@ -112,13 +112,39 @@ std::filesystem::path utf8_path(const std::string& path) {
     return std::filesystem::path(std::u8string(path.begin(), path.end()));
 }
 
-#if defined(FUSIONRT_ENABLE_CUDA) || defined(FUSIONRT_ENABLE_VULKAN)
-DeviceProfile load_cli_profile(const std::string& path, bool elastic_vram, const DeviceIdentity& device) {
-    auto profile = DeviceProfile::load(path, device);
-    profile.elastic_vram = elastic_vram;
-    return profile;
-}
-#endif
+struct ProfileSelection {
+    std::string path;
+    bool disabled = false;
+    bool automatic = false;
+
+    void discover(const char* argv0) {
+        if (!path.empty() && disabled)
+            throw std::invalid_argument("--profile and --no-profile cannot be combined");
+        if (disabled || !path.empty()) return;
+        automatic = true;
+        if (const char* env = std::getenv("FUSIONRT_DEVICE_PROFILE"); env && *env) path = env;
+        else path = cli::discover_default_profile(argv0);
+    }
+
+    DeviceProfile load(bool elastic_vram, const DeviceIdentity& device) const {
+        DeviceProfile profile;
+        if (!path.empty()) {
+            try {
+                profile = DeviceProfile::load(path, device);
+                if (!profile.device.matches(device))
+                    throw std::runtime_error("device profile does not match the selected device: " + path);
+                if (automatic)
+                    std::clog << "auto-config: using --profile " << path << " (pass --no-profile to disable)\n";
+            } catch (const std::exception& error) {
+                if (!automatic) throw;
+                std::clog << "auto-config: ignoring device profile: " << error.what() << '\n';
+                profile = {};
+            }
+        }
+        profile.elastic_vram = elastic_vram;
+        return profile;
+    }
+};
 
 std::optional<DType> parse_kv_type(const std::string& value) {
     if (value == "auto") return std::nullopt;
@@ -356,13 +382,14 @@ std::unique_ptr<FusionModel> load_draft_model(CudaContext& ctx, const BpeTokeniz
 }
 
 void load_cuda_model(CudaContext& ctx, FusionModel& model, const std::string& path, int max_seq,
-                     const std::string& profile, bool elastic_vram, std::optional<bool> graph) {
-    auto device_profile = load_cli_profile(profile, elastic_vram, ctx.device_identity());
+                     const ProfileSelection& profile, bool elastic_vram, std::optional<bool> graph,
+                     size_t attached_device_bytes = 0) {
+    auto device_profile = profile.load(elastic_vram, ctx.device_identity());
     if (graph) device_profile.recommend_cuda_graph = *graph;
     model.set_device_profile(ctx, device_profile);
     std::string err;
-    bool ok = is_gguf(path) ? model.load_gguf(ctx, path, &err, max_seq)
-                           : model.load_safetensors(ctx, path, &err, max_seq);
+    bool ok = is_gguf(path) ? model.load_gguf(ctx, path, &err, max_seq, false, attached_device_bytes)
+                           : model.load_safetensors(ctx, path, &err, max_seq, attached_device_bytes);
     if (!ok) throw std::runtime_error("Error loading model: " + err);
 }
 
@@ -463,7 +490,8 @@ VulkanDraft load_vulkan_draft(VkContext& ctx, const BpeTokenizer& target, const 
 #endif
 
 int cmd_daily(const std::string& cmd, int argc, char** argv) {
-    std::string path, system, profile, host = "127.0.0.1";
+    std::string path, system, host = "127.0.0.1";
+    ProfileSelection profile;
 #if defined(FUSIONRT_ENABLE_VULKAN) && !defined(FUSIONRT_ENABLE_CUDA)
     std::string backend = "vulkan";
 #else
@@ -475,7 +503,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     std::optional<int> vk_device;
     std::optional<bool> graph;
     bool inspect_device = false, kv_dtype_specified = false, block_diffusion = false;
-    bool no_profile = false, no_mmproj = false;
+    bool no_mmproj = false;
     [[maybe_unused]] bool elastic_vram = true;
     SamplingParams sampling;
     sampling.temperature = 0.7f;
@@ -488,10 +516,10 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         const std::string arg = argv[i];
         if (placement.parse_flag(arg)) continue;
         if (arg == "--no-profile") {
-            no_profile = true;
+            profile.disabled = true;
             continue;
         }
-        if (cmd == "serve" && arg == "--no-mmproj") {
+        if ((cmd == "serve" || cmd == "inspect") && arg == "--no-mmproj") {
             no_mmproj = true;
             continue;
         }
@@ -532,13 +560,13 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             kv_dtype = parse_kv_type(value);
             kv_dtype_specified = true;
         }
-        else if (arg == "--profile") profile = value;
+        else if (arg == "--profile") profile.path = value;
         else if (placement.parse(arg, value)) continue;
         else if (cmd == "serve" && arg == "--backend") backend = value;
         else if (cmd == "serve" && arg == "--vk-device") vk_device = parse_integer(arg, value);
         else if (cmd == "serve" && arg == "--host") host = value;
         else if (cmd == "serve" && arg == "--port") port = parse_integer(arg, value);
-        else if (cmd == "serve" && arg == "--mmproj") mmproj = value;
+        else if ((cmd == "serve" || cmd == "inspect") && arg == "--mmproj") mmproj = value;
         else if (cmd == "serve" && arg == "--trace-moe-routes") route_trace_path = value;
         else if (cmd == "serve" && arg == "--image") image_paths.push_back(value);
         else if (cmd == "serve" && speculative.parse(arg, value)) continue;
@@ -555,8 +583,10 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     if (path.empty() || max_seq <= 0 || steps <= 0 || port < 1 || port > 65535) {
         throw std::invalid_argument("Expected --model and positive context, generation length and port");
     }
-    if (cmd == "inspect" && !inspect_device && (kv_dtype_specified || !profile.empty() || placement.specified))
+    if (cmd == "inspect" && !inspect_device && (kv_dtype_specified || !profile.path.empty() || placement.specified ||
+                                                !mmproj.empty() || no_mmproj))
         throw std::invalid_argument("inspect device options require --device-memory");
+    if (!mmproj.empty() && no_mmproj) throw std::invalid_argument("--mmproj and --no-mmproj cannot be combined");
     sampling.validate();
     speculative.validate(!path.empty());
     if (!image_paths.empty() && mmproj.empty()) throw std::invalid_argument("--image requires --mmproj");
@@ -670,11 +700,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         if (block_diffusion && (backend != "cuda" || !is_gguf(path) || !mmproj.empty() ||
                                 speculative.enabled() || !route_trace_path.empty()))
             throw std::invalid_argument("Block diffusion serves Clover preview GGUF on CUDA without images, speculation or tracing");
-        if (!no_profile && profile.empty()) {
-            profile = cli::discover_default_profile(argc > 0 ? argv[0] : nullptr);
-            if (!profile.empty())
-                std::clog << "auto-config: using --profile " << profile << " (pass --no-profile to disable)\n";
-        }
+        profile.discover(argv[0]);
         if (mmproj.empty() && !no_mmproj && !block_diffusion) {
             mmproj = cli::discover_auto_mmproj(path);
             if (!mmproj.empty())
@@ -697,7 +723,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             if (graph.value_or(false)) std::clog << "--graph requested, using eager decoding on Vulkan\n";
             VkContext ctx(static_cast<uint32_t>(vk_dev), 0, 0);
             ctx.set_kv_dtype(kv_dtype);
-            ctx.set_device_profile(load_cli_profile(profile, elastic_vram, ctx.device_identity()));
+            ctx.set_device_profile(profile.load(elastic_vram, ctx.device_identity()));
             FusionModel model(placement.configure());
             model.set_num_slots(ctx, slots);
             model.set_moe_gpu_experts(ctx, placement.experts);
@@ -720,11 +746,9 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     std::cerr << "CUDA backend was not enabled in this build.\n";
     return 1;
 #else
-    if (cmd != "serve" && !no_profile && profile.empty() && (cmd != "inspect" || inspect_device)) {
-        profile = cli::discover_default_profile(argc > 0 ? argv[0] : nullptr);
-        if (!profile.empty())
-            std::clog << "auto-config: using --profile " << profile << " (pass --no-profile to disable)\n";
-    }
+    if (cmd != "serve" && (cmd != "inspect" || inspect_device)) profile.discover(argv[0]);
+    if (cmd == "inspect" && inspect_device && mmproj.empty() && !no_mmproj)
+        mmproj = cli::discover_auto_mmproj(path);
     CudaContext ctx(0, 0, 256);
     ctx.set_kv_dtype(kv_dtype);
     FusionModel model(placement.configure());
@@ -736,7 +760,8 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     }
     serve_placement.apply(ctx, model);
     model.enable_native_mtp(speculative.mtp);
-    load_cuda_model(ctx, model, path, max_seq, profile, elastic_vram, graph);
+    const size_t mmproj_bytes = mmproj.empty() ? 0 : VisionEncoder::planned_weight_bytes(mmproj);
+    load_cuda_model(ctx, model, path, max_seq, profile, elastic_vram, graph, mmproj_bytes);
     if (cmd == "inspect") {
         WeightSummary sizes;
         std::string err;
@@ -772,7 +797,9 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
                   << " weight_arena_reserved_bytes=" << ctx.weight_arena().capacity()
                   << " ssm_cache_bytes=" << mem.ssm_bytes
                   << " persistent_bytes=" << mem.persistent_bytes
-                  << " total_vram_estimate_bytes=" << mem.persistent_bytes + mem.kv_reserved_bytes + mem.static_scratch_bytes << '\n';
+                  << " mmproj_weight_bytes=" << mmproj_bytes
+                  << " total_vram_estimate_bytes="
+                  << mem.persistent_bytes + mem.kv_reserved_bytes + mem.static_scratch_bytes + mmproj_bytes << '\n';
         return 0;
     }
     BpeTokenizer tokenizer;
@@ -871,8 +898,8 @@ int cmd_bench_model(int argc, char** argv) {
     int pp = 128, tg = 64, reps = 5, decode_prefix = 0, ubatch = 512;
     std::optional<DType> kv_dtype;
     std::optional<bool> graph_option;
-    std::string profile, profile_ops;
-    bool no_profile = false;
+    std::string profile_ops;
+    ProfileSelection profile;
     CudaPlacementOptions placement;
     SpeculativeArgs speculative;
     auto parse_int = [](std::string_view option, std::string_view arg) {
@@ -883,9 +910,9 @@ int cmd_bench_model(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (placement.parse_flag(a)) continue;
-        if (a == "--no-profile") no_profile = true;
+        if (a == "--no-profile") profile.disabled = true;
         else if (a == "--graph" || a == "--no-graph") graph_option = a == "--graph";
-        else if (a == "--profile" && i + 1 < argc) profile = argv[++i];
+        else if (a == "--profile" && i + 1 < argc) profile.path = argv[++i];
         else if (a == "--profile-ops" && i + 1 < argc) profile_ops = argv[++i];
         else if ((a == "--kv-type" || a == "--kv-dtype") && i + 1 < argc) kv_dtype = parse_kv_type(argv[++i]);
         else if (a == "--backend" && i + 1 < argc) backend = argv[++i];
@@ -914,11 +941,7 @@ int cmd_bench_model(int argc, char** argv) {
     if (placement.fit_explicit && backend != "cuda") throw std::invalid_argument("--fit requires CUDA");
     if (speculative.enabled() && (backend != "vulkan" || tg == 0 || !profile_ops.empty()))
         throw std::invalid_argument("Speculative benchmark requires Vulkan generation without operation profiling");
-    if (!no_profile && profile.empty()) {
-        profile = cli::discover_default_profile(argc > 0 ? argv[0] : nullptr);
-        if (!profile.empty())
-            std::clog << "auto-config: using --profile " << profile << " (pass --no-profile to disable)\n";
-    }
+    profile.discover(argv[0]);
     const int prefix_len = speculative.enabled() ? std::max(1, decode_prefix) : decode_prefix;
     [[maybe_unused]] const auto max_seq = benchmark_context(pp, prefix_len, tg);
     std::vector<GenerationStats> samples;
@@ -950,6 +973,7 @@ int cmd_bench_model(int argc, char** argv) {
                                  "CUDA Graph capture was unavailable") << '\n';
         }
         ubatch = std::min(pp, model.prefill_batch_limit(ctx));
+        if (op_trace) trace.write(profile_ops, model_filename(path), &ctx.device_profile());
 #else
         throw std::runtime_error("CUDA backend was not enabled in this build");
 #endif
@@ -959,7 +983,7 @@ int cmd_bench_model(int argc, char** argv) {
         VkContext ctx(static_cast<uint32_t>(vk_dev), 0, 0);
         ctx.set_kv_dtype(kv_dtype);
         ctx.set_prefill_batch(ubatch);
-        ctx.set_device_profile(DeviceProfile::load(profile, ctx.device_identity()));
+        ctx.set_device_profile(profile.load(true, ctx.device_identity()));
         FusionModel model(placement.configure());
         model.set_moe_gpu_experts(ctx, placement.experts);
         model.enable_native_mtp(ctx, speculative.mtp);
@@ -974,13 +998,13 @@ int cmd_bench_model(int argc, char** argv) {
             std::clog << "--graph requested, using eager decoding because the backend is Vulkan\n";
         samples = bench_model_vulkan(ctx, model, pp, tg, reps, prefix_len, op_trace, speculative.enabled());
         ubatch = ctx.prefill_batch();
+        if (op_trace) trace.write(profile_ops, model_filename(path), &ctx.device_profile());
 #else
         throw std::runtime_error("Vulkan backend was not enabled in this build");
 #endif
     } else {
         throw std::invalid_argument("Unknown backend: " + backend);
     }
-    if (op_trace) trace.write(profile_ops, model_filename(path));
     auto report = [&](const char* name, int tokens, double GenerationStats::* rate) {
         if (tokens == 0) return;
         std::vector<double> speeds;
@@ -1020,19 +1044,20 @@ int cmd_run(int argc, char** argv) {
     std::optional<DType> kv_dtype;
     CudaPlacementOptions placement;
     SamplingParams sampling;
-    std::string profile, profile_ops, layer_trace, route_trace_path;
+    std::string profile_ops, layer_trace, route_trace_path;
+    ProfileSelection profile;
     bool stream = false, json_grammar = false, trace_moe = false, cpu_moe_f32 = false;
     bool use_fused = true;
     bool chat_mode = false;
     bool ignore_eos = false;
     bool use_chatml = false, block_diffusion = false;
-    bool no_profile = false, no_mmproj = false;
+    bool no_mmproj = false;
     [[maybe_unused]] bool elastic_vram = true;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (placement.parse_flag(a)) continue;
-        if (a == "--no-profile") no_profile = true;
+        if (a == "--no-profile") profile.disabled = true;
         else if (a == "--no-mmproj") no_mmproj = true;
         else if (a == "--arch" && i + 1 < argc) arch = argv[++i];
         else if (a == "--dtype" && i + 1 < argc) dtype_s = argv[++i];
@@ -1058,7 +1083,7 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--graph" || a == "--no-graph") graph_option = a == "--graph";
         else if (a == "--elastic-vram" || a == "--no-elastic-vram") elastic_vram = a == "--elastic-vram";
         else if (a == "--stream") stream = true;
-        else if (a == "--profile" && i + 1 < argc) profile = argv[++i];
+        else if (a == "--profile" && i + 1 < argc) profile.path = argv[++i];
         else if (a == "--profile-ops" && i + 1 < argc) profile_ops = argv[++i];
         else if (a == "--trace-layers" && i + 1 < argc) layer_trace = argv[++i];
         else if (a == "--unfused" || a == "--no-fuse") use_fused = false;
@@ -1080,11 +1105,7 @@ int cmd_run(int argc, char** argv) {
     if (slots < 1 || warmup < 0) throw std::invalid_argument("Expected --slots >= 1 and --warmup >= 0");
     if ((slots != 1 || warmup || trace_moe || !route_trace_path.empty() || cpu_moe_f32) && (backend_s != "cuda" || chat_mode))
         throw std::invalid_argument("--slots, --warmup, --trace-moe and --cpu-moe-f32 require non-interactive CUDA run");
-    if (!no_profile && profile.empty() && !model_path.empty()) {
-        profile = cli::discover_default_profile(argc > 0 ? argv[0] : nullptr);
-        if (!profile.empty())
-            std::clog << "auto-config: using --profile " << profile << " (pass --no-profile to disable)\n";
-    }
+    if (!model_path.empty()) profile.discover(argv[0]);
     if (!image_paths.empty() && mmproj.empty() && !no_mmproj && !chat_mode && !block_diffusion) {
         mmproj = cli::discover_auto_mmproj(model_path);
         if (!mmproj.empty())
@@ -1102,6 +1123,7 @@ int cmd_run(int argc, char** argv) {
                             json_grammar || !mmproj.empty() || !profile_ops.empty() || !layer_trace.empty() ||
                             !route_trace_path.empty() || trace_moe))
         throw std::invalid_argument("--block-diffusion requires a non-interactive CUDA text model without speculation or tracing");
+    if (!mmproj.empty() && no_mmproj) throw std::invalid_argument("--mmproj and --no-mmproj cannot be combined");
     if (!image_paths.empty() && mmproj.empty()) throw std::invalid_argument("--image requires --mmproj");
     if (!mmproj.empty() && chat_mode)
         throw std::invalid_argument("--mmproj requires non-interactive run");
@@ -1153,10 +1175,11 @@ int cmd_run(int argc, char** argv) {
                 model.set_kv_commitment_tokens(static_cast<int>(std::min(requested, static_cast<size_t>(max_seq))));
             }
             model.enable_native_mtp(speculative.mtp);
-            load_cuda_model(ctx, model, model_path, max_seq, profile, elastic_vram, graph_option);
+            const size_t mmproj_bytes = mmproj.empty() ? 0 : VisionEncoder::planned_weight_bytes(mmproj);
+            load_cuda_model(ctx, model, model_path, max_seq, profile, elastic_vram, graph_option, mmproj_bytes);
         } else {
             model.init_synthetic(ctx, 42);
-            model.set_device_profile(ctx, load_cli_profile(profile, elastic_vram, ctx.device_identity()));
+            model.set_device_profile(ctx, profile.load(elastic_vram, ctx.device_identity()));
         }
         std::unique_ptr<VisionEncoder> vision;
         if (!mmproj.empty()) vision = std::make_unique<VisionEncoder>(ctx, mmproj, model.config().dense.hidden_size);
@@ -1237,7 +1260,7 @@ int cmd_run(int argc, char** argv) {
         ctx.moe_timing = nullptr;
         if (stream) std::cerr << utf8.finish() << '\n';
         const auto name = model_filename(model_path);
-        if (options.op_trace) op_trace.write(profile_ops, name);
+        if (options.op_trace) op_trace.write(profile_ops, name, &ctx.device_profile());
         if (options.layer_trace) trace.write(layer_trace, name);
         const auto& ir_st = (use_fused ? model.fused_ir_graph() : model.raw_ir_graph()).stats;
         const bool eos = st.generated_tokens > 0 && (stop_on_eos || constraint) && tok.is_end_of_generation(out_ids.back());
@@ -1323,7 +1346,7 @@ int cmd_run(int argc, char** argv) {
         if (vk_dev < 0) throw std::invalid_argument("Expected --vk-device >= 0");
         VkContext ctx(static_cast<uint32_t>(vk_dev), 0, 0);
         ctx.set_kv_dtype(kv_dtype);
-        ctx.set_device_profile(load_cli_profile(profile, elastic_vram, ctx.device_identity()));
+        ctx.set_device_profile(profile.load(elastic_vram, ctx.device_identity()));
         model.set_moe_gpu_experts(ctx, placement.experts);
         model.enable_native_mtp(ctx, speculative.mtp);
         if (!model_path.empty()) load_tokenizer(tok, model_path);

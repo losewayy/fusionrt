@@ -12,14 +12,14 @@ FusionRT 会按硬件与权重自动把能开的最优能力全部打开，只�
 
 | 自动启用的能力 | 默认行为 | 如何手动关闭 / 覆盖 |
 |---|---|---|
-| **硬件画像（`--profile`）** | 按顺序自动读取 `FUSIONRT_DEVICE_PROFILE`、`./device_profile.json`、`<可执行文件目录>/device_profile.json`、`~/.fusionrt/device_profile.json` | `--profile FILE` 指定文件，或 `--no-profile` 禁用自动发现 |
+| **硬件画像（`--profile`）** | 依次检查 `FUSIONRT_DEVICE_PROFILE`、`./device_profile.json`、`<可执行文件目录>/device_profile.json`、`~/.fusionrt/device_profile.json`。CUDA 以 UUID 匹配，自动发现的画像不匹配时记录原因 | `--profile FILE` 指定文件，不匹配时退出。`--no-profile` 禁用环境变量和自动发现 |
 | **CUDA Graph** | 跟随硬件画像推荐；`--fit` 分层时可回放符合条件的 GPU 常驻前缀，Vulkan 不支持 | `--graph` / `--no-graph` |
 | **弹性显存（`--elastic-vram`）** | 默认开启，空闲显存自动借给热专家，KV 增长时自动归还 | `--no-elastic-vram` |
 | **KV Cache 精度（`--kv-dtype`）** | 默认 `auto`，**加载模型时一次性定死**，整个运行期绝不中途切换或清空前缀缓存 | `--kv-dtype f16\|bf16\|fp8\|q8_0\|k8v4\|k4v4\|f32` |
 | **超显存自动分层（`--fit`）** | 默认开启（仅 CUDA）；显存装得下时零开销且保持 CUDA Graph，装不下时自动把溢出层流式卸载到内存 | `--no-fit`（超显存时直接拒载） |
 | **混合 MoE 物理核亲和性** | 默认 `auto`（存在 CPU 冷专家时自动分散绑到物理核，避免超线程争抢；全 GPU 模型不启动 CPU 线程池） | `--cpu-affinity none` 或 `--threads N` |
 | **原生 MTP 投机解码** | 检测到 GGUF 内嵌原生 MTP / NextN 权重，且未开启互斥模式（`--slots > 1` / `--block-diffusion` / `--image` / 路由跟踪）时，自动启用 `--spec-mtp --draft-tokens auto` | `--no-spec-mtp` 关闭，或 `--draft-tokens N` 固定深度 |
-| **多模态视觉投影（`--mmproj`）** | `serve` 模式（非块扩散）及 `run --image` 模式下，自动扫描模型同目录下的 `mmproj*.gguf`（优先 `F16 > BF16 > Q8_0 > F32`）并挂载 | `--mmproj FILE` 指定文件，或 `--no-mmproj` 禁用 |
+| **多模态视觉投影（`--mmproj`）** | `serve`（非块扩散）、`run --image` 和 `inspect --device-memory` 扫描同目录的 `mmproj*.gguf`，按模型身份和输出宽度匹配。CUDA 将投影权重计入显存预算 | `--mmproj FILE` 指定文件，或 `--no-mmproj` 禁用 |
 | **IR 融合与共享 KV 尾部裁剪** | 默认全部开启（`row-prune=last`） | `--unfused` / `FUSIONRT_PREFILL_ROW_PRUNE=off` |
 
 每次自动启用硬件画像、伴生 `mmproj` 或原生 MTP 时，启动日志都会打印一行 `auto-config:` 提示，透明可查。

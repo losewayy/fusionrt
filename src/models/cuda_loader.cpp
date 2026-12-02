@@ -73,10 +73,12 @@ Tensor upload_cuda_weight(CudaContext& ctx, CudaArena& arena, const HostTensor& 
     dst.hadamard_key_heads = src.desc.hadamard_key_heads;
     if (src.hadamard_signs) {
         const auto& signs = *src.hadamard_signs;
-        auto* device = static_cast<int8_t*>(arena.alloc(signs.size()));
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(device, signs.data(), signs.size(),
-                                            cudaMemcpyHostToDevice, ctx.stream()));
-        dst.hadamard_signs = device;
+        auto device = arena.alloc_tensor({static_cast<int64_t>(signs.size())}, DType::I8);
+        const auto desc = Tensor::from_shape({static_cast<int64_t>(signs.size())}, DType::I8, Backend::CPU);
+        const auto bytes = std::shared_ptr<const uint8_t>(src.hadamard_signs,
+                                                        reinterpret_cast<const uint8_t*>(signs.data()));
+        ctx.upload_into(HostTensor::mapped(desc, bytes, signs.size()), device);
+        dst.hadamard_signs = device.ptr<int8_t>();
     }
     return dst;
 }
@@ -400,7 +402,8 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                                      std::vector<CudaGatedDeltaNetLayer>& gdn_layers,
                                      std::vector<CudaSparseMoELayer>& moe_layers,
                                      const std::vector<std::vector<int32_t>>& ranked_experts, bool pack_native,
-                                     CudaWeightStaging& stage, std::vector<int>& gdn_stages) {
+                                     CudaWeightStaging& stage, std::span<const size_t> trunk_bytes,
+                                     std::vector<int>& gdn_stages) {
     cfg_out = raw.cfg;
     const Tensor rope_factors = raw.rope_factors.bytes().empty() ? Tensor{} :
         upload_cuda_weight(ctx, resident_arena, raw.rope_factors);
@@ -463,7 +466,10 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         auto& lr = raw.layers[i];
         const bool streamed = stage.streams_layer(i);
         auto& arena = streamed ? stage.arena(i) : resident_arena;
-        if (streamed) arena.reset();
+        if (streamed) {
+            if (pack_native) throw std::logic_error("GPU-packed FP4 panels require resident weights");
+            stage.begin_load_layer(ctx, i, trunk_bytes[i]);
+        }
         auto matrix = [&](const HostTensor& src) { return upload_cuda_matrix(ctx, arena, src, false, pack_native); };
         layer_kinds.push_back(lr.kind);
         if (lr.kind == 0) {
@@ -581,13 +587,10 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         } else {
             layer_indices.push_back(upload_moe(lr, arena));
         }
-        if (streamed) {
-            // Snapshot the existing uploader's final layout once: repacks, codec metadata,
-            // projection aliases and device-side auxiliary data keep their normal semantics.
-            stage.save_layer(ctx, i);
-        }
+        // Bind device addresses once and populate their identical host layout
+        // directly. Only execution copies the completed image into the window.
+        if (streamed) stage.end_load_layer(ctx, i);
     }
-    ctx.synchronize();
     return true;
 }
 
@@ -677,7 +680,8 @@ static size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardwa
 static CudaPlacementCommitment place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int override_count,
                                  size_t requested_kv_bytes, int active_tokens, int slots,
                                  DType& dtype, bool owns_arena, size_t reclaim_bytes, MoePlacement& choice,
-                                 bool* pack_native = nullptr, fit_offload::Plan* fit = nullptr) {
+                                 size_t attached_device_bytes, bool* pack_native, fit_offload::Plan* fit,
+                                 std::span<size_t> trunk_bytes) {
     const auto& d = raw.cfg.dense;
     const auto requested_dtype = ctx.requested_kv_dtype();
     const bool mla = d.mla.latent_rank > 0;
@@ -753,7 +757,11 @@ static CudaPlacementCommitment place_cuda_experts(CudaContext& ctx, LoadedModelR
         ? profile_bytes - std::min(profile_bytes, scratch) : memory.total;
     const auto headroom = memory.headroom(reclaim_bytes);
     auto static_reserve = memory.static_reserve(ctx.device_profile().elastic_vram);
-    auto effective = std::min(headroom - std::min(headroom, static_reserve), profile_limit);
+    const auto model_budget_after_attachments = [&](size_t bytes) {
+        const auto available = std::min(bytes, profile_limit);
+        return available - std::min(available, attached_device_bytes);
+    };
+    auto effective = model_budget_after_attachments(headroom - std::min(headroom, static_reserve));
     // Runtime growth is already covered by the local cushion with live NVML,
     // but keep charging it within an independent, explicitly lower profile cap.
     const auto growth = memory.nvml_free && !profile_capped ? 0 : fit_offload::kRuntimeHeadroom;
@@ -767,12 +775,12 @@ static CudaPlacementCommitment place_cuda_experts(CudaContext& ctx, LoadedModelR
         if (memory.nvml_free) std::clog << " nvml_free_bytes=" << *memory.nvml_free;
         std::clog << " wddm_residency_reserve_bytes=" << static_reserve
                   << " reclaimable_bytes=" << reclaim_bytes << " allocated_scratch_bytes=" << scratch
+                  << " attached_device_bytes=" << attached_device_bytes
                   << " profile_limit_bytes=" << profile_limit << " effective_budget_bytes=" << effective
                   << " runtime_reserve_bytes=" << runtime_reserve << " usable_bytes=" << available;
     };
     const auto arena_remaining = owns_arena ? std::numeric_limits<size_t>::max() :
         ctx.weight_arena().capacity() - ctx.weight_arena().used();
-    std::vector<size_t> trunk_bytes(fit ? raw.cfg.num_layers : 0);
     const size_t all_fixed = cuda_model_arena_bytes(raw, ctx.cost_hardware(), {}, false, nullptr, trunk_bytes);
     size_t fixed = all_fixed;
     if (!fit && fixed > arena_remaining) throw std::runtime_error("CUDA weight arena cannot fit mandatory model weights");
@@ -813,7 +821,7 @@ static CudaPlacementCommitment place_cuda_experts(CudaContext& ctx, LoadedModelR
         }
         bool tight_eager = false;
         if (!expert_layers && !profile_capped && fit->resident_layers < trunk_bytes.size()) {
-            const size_t tight_available = std::min(memory.tight_eager_headroom(reclaim_bytes), profile_limit);
+            const size_t tight_available = model_budget_after_attachments(memory.tight_eager_headroom(reclaim_bytes));
             if (tight_available > available) {
                 auto eager_budget = budget;
                 eager_budget.device_bytes = tight_available;
@@ -1006,9 +1014,11 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     bool pack_native = false;
     fit_offload::Plan fit;
     auto* plan = auto_fit_ ? &fit : nullptr;
+    std::vector<size_t> trunk_bytes(plan ? raw.cfg.num_layers : 0);
     const auto budget = place_cuda_experts(ctx, raw, moe_gpu_experts_override_, settings.requested_kv_bytes,
         settings.commitment_tokens, settings.slots, kv_dtype, resize,
-        settings.releasable_session_bytes + stage_.capacity() + (resize ? weights.capacity() : 0), placement, &pack_native, plan);
+        settings.releasable_session_bytes + stage_.capacity() + (resize ? weights.capacity() : 0), placement,
+        settings.attached_device_bytes, &pack_native, plan, trunk_bytes);
     const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, pack_native, plan) : 0;
     ctx.synchronize();
     hooks.release_sessions();
@@ -1027,10 +1037,11 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     }
     stage_.init(ctx, fit, raw.cfg.num_layers);
     if (stage_.capacity()) std::clog << "Fit streaming async_h2d=" << stage_.overlaps() << '\n';
+    CudaContext::WeightUploadBatch uploads(ctx);
     if (!upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     hooks,
                                     layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
-                                    placement.ranked_experts, pack_native, stage_, gdn_stages_)) {
+                                    placement.ranked_experts, pack_native, stage_, trunk_bytes, gdn_stages_)) {
         return false;
     }
     if (load_mtp_) {
@@ -1045,8 +1056,8 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
         mtp_.head_norm = raw.mtp_head_norm.bytes().empty() ?
             final_norm_w_ : upload_cuda_weight(ctx, weights, raw.mtp_head_norm);
         hooks.allocate_mtp_seed(weights, cfg_.dense.hidden_size);
-        ctx.synchronize();
     }
+    uploads.finish();
     rebuild_ir();
     const bool borrow = resize && moe_gpu_experts_override_ < 0 && budget.kv_bytes && !mapped_moe_slots(cfg_.moe);
     hooks.start_sessions(kv_dtype, borrow ? moe_layers_.size() : 0);
@@ -1072,9 +1083,11 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     MoePlacement placement;
     fit_offload::Plan fit;
     auto* plan = auto_fit_ ? &fit : nullptr;
+    std::vector<size_t> trunk_bytes(plan ? raw.cfg.num_layers : 0);
     const auto budget = place_cuda_experts(ctx, raw, moe_gpu_experts_override_, settings.requested_kv_bytes,
         settings.commitment_tokens, settings.slots, kv_dtype, resize,
-        settings.releasable_session_bytes + stage_.capacity() + (resize ? weights.capacity() : 0), placement, nullptr, plan);
+        settings.releasable_session_bytes + stage_.capacity() + (resize ? weights.capacity() : 0), placement,
+        settings.attached_device_bytes, nullptr, plan, trunk_bytes);
     const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, false, plan) : 0;
     ctx.synchronize();
     hooks.release_sessions();
@@ -1093,12 +1106,14 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     }
     stage_.init(ctx, fit, raw.cfg.num_layers);
     if (stage_.capacity()) std::clog << "Fit streaming async_h2d=" << stage_.overlaps() << '\n';
+    CudaContext::WeightUploadBatch uploads(ctx);
     if (!upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     hooks,
                                     layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
-                                    placement.ranked_experts, false, stage_, gdn_stages_)) {
+                                    placement.ranked_experts, false, stage_, trunk_bytes, gdn_stages_)) {
         return false;
     }
+    uploads.finish();
     rebuild_ir();
     const bool borrow = resize && moe_gpu_experts_override_ < 0 && budget.kv_bytes && !mapped_moe_slots(cfg_.moe);
     hooks.start_sessions(kv_dtype, borrow ? moe_layers_.size() : 0);

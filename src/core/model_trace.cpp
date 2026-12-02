@@ -71,7 +71,7 @@ void OpTrace::add(OpTiming work) {
     }
 }
 
-void OpTrace::write(const std::string& path, const std::string& model) const {
+void OpTrace::write(const std::string& path, const std::string& model, const DeviceProfile* profile) const {
     JsonArray rows;
     double total_ms = 0.0;
     for (const auto& op : ops) {
@@ -106,6 +106,18 @@ void OpTrace::write(const std::string& path, const std::string& model) const {
         document.emplace("backend", backend_name(*device.backend));
         document.emplace("device_index", device.index);
         document.emplace("device_uuid", device.uuid);
+    }
+    if (profile) {
+        JsonObject applied{{"loaded_from_file", profile->loaded_from_file}, {"calibrated", profile->calibrated},
+                           {"recommend_cuda_graph", profile->recommend_cuda_graph},
+                           {"measured_hbm_bw_gbps", profile->measured_hbm_bw_gbps},
+                           {"pcie_h2d_gbps", profile->pcie_h2d_gbps},
+                           {"mmq_measurement_count", static_cast<int64_t>(profile->mmq_measurements.size())}};
+        if (!profile->generated_at.empty()) applied.emplace("generated_at", profile->generated_at);
+        if (profile->device.backend) applied.emplace("backend", backend_name(*profile->device.backend));
+        if (profile->device.index >= 0) applied.emplace("device_index", profile->device.index);
+        if (!profile->device.uuid.empty()) applied.emplace("device_uuid", profile->device.uuid);
+        document.emplace("applied_device_profile", std::move(applied));
     }
     write_trace(path, document);
 }

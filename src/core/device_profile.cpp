@@ -12,8 +12,20 @@
 
 namespace fusionrt {
 
+static std::string cuda_uuid_key(std::string_view uuid) {
+    if (uuid.starts_with("GPU-") || uuid.starts_with("gpu-")) uuid.remove_prefix(4);
+    std::string key;
+    for (unsigned char c : uuid) {
+        if (c == '-') continue;
+        key += static_cast<char>(c >= 'A' && c <= 'F' ? c + ('a' - 'A') : c);
+    }
+    return key;
+}
+
 bool DeviceIdentity::matches(const DeviceIdentity& actual) const {
     if (backend && backend != actual.backend) return false;
+    if (actual.backend == Backend::CUDA && !uuid.empty())
+        return !actual.uuid.empty() && cuda_uuid_key(uuid) == cuda_uuid_key(actual.uuid);
     if (index >= 0 && index != actual.index) return false;
     return uuid.empty() || std::ranges::equal(uuid, actual.uuid, [](unsigned char a, unsigned char b) {
         const auto lower = [](unsigned char c) { return c >= 'A' && c <= 'F' ? c + ('a' - 'A') : c; };
@@ -68,6 +80,9 @@ DeviceProfile DeviceProfile::load(std::string path, DeviceIdentity device) {
     const auto root = JsonValue::parse(text.str());
     if (!root.is_object()) throw std::runtime_error("Expected a device_profile.v1 object");
     const auto& fields = root.as_object();
+    out.loaded_from_file = true;
+    if (const auto date = fields.find("generated_at"); date != fields.end() && date->second.is_string())
+        out.generated_at = date->second.as_string();
     if (const auto it = fields.find("roofline_by_device"); it != fields.end()) {
         if (!it->second.is_array()) throw std::runtime_error("Expected per-device roofline measurements");
         const JsonObject* selected = nullptr;

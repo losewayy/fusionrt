@@ -25,6 +25,7 @@ struct VisionEmbedding {
 
 class VisionEncoder {
 public:
+    static size_t planned_weight_bytes(const std::string& path);
     VisionEncoder(CudaContext& ctx, const std::string& path, int text_hidden_size);
     ~VisionEncoder();
     VisionEmbedding encode(CudaContext& ctx, const Image& image, int max_tokens) const;

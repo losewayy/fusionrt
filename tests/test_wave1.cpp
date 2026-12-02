@@ -9,6 +9,7 @@
 #endif
 #include "test_support.h"
 #include "test_adaptive_tier23.h"
+#include "../src/cli/auto_defaults.h"
 #include <future>
 #include <tuple>
 
@@ -23,6 +24,49 @@ struct TestFile {
     std::string path;
     ~TestFile() { std::filesystem::remove(path); }
 };
+
+void test_auto_mmproj_identity() {
+    const auto dir = std::filesystem::path("test-auto-mmproj-identity");
+    std::filesystem::create_directory(dir);
+    struct Files {
+        std::vector<std::string> paths;
+        std::filesystem::path directory;
+        ~Files() {
+            std::error_code ec;
+            for (const auto& path : paths) std::filesystem::remove(path, ec);
+            std::filesystem::remove(directory, ec);
+        }
+    } files{{}, dir};
+    using Metadata = std::map<std::string, GgufMetaValue>;
+    using Weights = std::vector<std::pair<std::string, HostTensor>>;
+    auto write = [&](const char* name, const Metadata& metadata, const Weights& weights) {
+        const auto path = (dir / name).string();
+        files.paths.push_back(path);
+        std::string error;
+        if (!GgufFile::write_v3(path, metadata, weights, &error)) throw std::runtime_error(error);
+        return path;
+    };
+    const auto model = write("model.gguf", {
+        {"general.architecture", std::string("qwen35")}, {"general.name", std::string("Test Model A")},
+        {"qwen35.embedding_length", uint32_t{64}}},
+        {{"token_embd.weight", HostTensor({2, 64}, DType::F32)}});
+    auto projector = [&](const char* filename, std::string name, int width) {
+        return write(filename, {{"general.architecture", std::string("clip")}, {"general.name", std::move(name)},
+            {"clip.projector_type", std::string("qwen3vl_merger")}, {"clip.vision.patch_size", uint32_t{2}}},
+            {{"v.patch_embd.weight", HostTensor({32, 12}, DType::F32)},
+             {"mm.0.weight", HostTensor({width, 32}, DType::F32)}});
+    };
+    projector("mmproj-F16.gguf", "Test Model B", 64);
+    projector("mmproj-BF16.gguf", "Test Model A", 32);
+    const auto expected = projector("mmproj-F32.gguf", "Test Model A", 64);
+    require(cli::discover_auto_mmproj(model) == expected, "mmproj selection must match model identity and output width");
+#ifdef FUSIONRT_ENABLE_CUDA
+    require(VisionEncoder::planned_weight_bytes(expected) == 256 + (32 * 12 + 64 * 32) * sizeof(float),
+            "mmproj placement must charge the vision arena allocation");
+#endif
+    projector("mmproj-copy-F32.gguf", "Test Model A", 64);
+    require(cli::discover_auto_mmproj(model).empty(), "Ambiguous mmproj selection requires an explicit path");
+}
 
 #ifdef FUSIONRT_ENABLE_VULKAN
 void test_vulkan_dense_kv_reset() {
@@ -82,6 +126,7 @@ void test_vulkan_dense_kv_reset() {
 }  // namespace
 
 void test_wave1_inputs() {
+    test_auto_mmproj_identity();
     const CostHardware hw{.sm_count = 46, .hbm_bw_gbps = 600, .int8_tc_tflops = 30,
                           .l2_bytes = 32 * 1024 * 1024};
     cost_detail::MmqResidency residency{65536, 48, 16, 1024};

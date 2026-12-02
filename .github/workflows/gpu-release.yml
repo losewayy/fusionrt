@@ -1,0 +1,81 @@
+name: GPU release gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      comfy_ref:
+        description: ComfyUI-FusionRT revision
+        default: main
+        required: true
+      inferpeak_ref:
+        description: inferpeak revision
+        default: main
+        required: true
+      kernprobe_ref:
+        description: kernprobe revision
+        default: main
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  gpu:
+    name: ${{ matrix.mode }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: wddm
+            runner: fusionrt-wddm-sm120
+          - mode: portable
+            runner: fusionrt-linux-sm80-sm89
+    runs-on: [self-hosted, '${{ matrix.runner }}']
+    timeout-minutes: 90
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: fusionrt
+      - uses: actions/checkout@v4
+        with:
+          repository: losewayy/ComfyUI-FusionRT
+          ref: ${{ inputs.comfy_ref }}
+          path: ComfyUI-FusionRT
+      - uses: actions/checkout@v4
+        with:
+          repository: losewayy/inferpeak
+          ref: ${{ inputs.inferpeak_ref }}
+          path: inferpeak
+      - uses: actions/checkout@v4
+        with:
+          repository: losewayy/kernprobe
+          ref: ${{ inputs.kernprobe_ref }}
+          path: kernprobe
+      - name: Build and run on Windows WDDM
+        if: matrix.mode == 'wddm'
+        shell: pwsh
+        env:
+          VSLANG: '1033'
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          python fusionrt/scripts/verify_gpu_release.py --mode wddm
+      - name: Build and run on Linux Ampere or Ada
+        if: matrix.mode == 'portable'
+        shell: bash
+        run: python fusionrt/scripts/verify_gpu_release.py --mode portable
+      - name: Publish validation reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-release-${{ matrix.mode }}
+          path: |
+            fusionrt/build/gpu-release/${{ matrix.mode }}/*.json
+            fusionrt/build/gpu-release/${{ matrix.mode }}/*.log
+            fusionrt/build/gpu-release/${{ matrix.mode }}/qwen/timings.json
+            fusionrt/build/gpu-release/${{ matrix.mode }}/qwen-dynamic/timings.json

@@ -23,6 +23,7 @@ namespace {
 
 constexpr int kReduceBlocks = 512;
 constexpr int kOutputTileRows = 1024;
+constexpr int kPackedActivationTileRows = 4096;
 constexpr size_t kWorkspaceAlignment = 256;
 constexpr size_t kLtWorkspaceBytes = 16 * 1024 * 1024;
 
@@ -140,14 +141,17 @@ struct Scalars {
     float beta;
 };
 
-__device__ void write_scale(float amax, float weight_scale, Scalars* out) {
-    const float scale = amax / (kE2M1Max * kE4M3Max);
+template<DType Type>
+__device__ void write_scale(float amax, float weight_scale, Scalars* out, bool round_scale) {
+    float scale = amax / (kE2M1Max * kE4M3Max);
+    if (round_scale) scale = to_float<Type>(from_float<Type>(scale));
     const float global = scale > 0.0f ? scale : 1.0f;
     *out = {global, global * weight_scale, 0.0f};
 }
 
 template<DType Type>
-__global__ void reduce_amax(const Element<Type>* x, size_t count, float* partial, float weight_scale, Scalars* out) {
+__global__ void reduce_amax(const Element<Type>* x, size_t count, float* partial, float weight_scale, Scalars* out,
+                            bool round_scale) {
     const size_t stride = gridDim.x * blockDim.x;
     float amax = 0.0f;
     for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count / 4; i += stride) {
@@ -158,16 +162,17 @@ __global__ void reduce_amax(const Element<Type>* x, size_t count, float* partial
     }
     amax = block_max(amax);
     if (threadIdx.x == 0) {
-        if (gridDim.x == 1) write_scale(amax, weight_scale, out);
+        if (gridDim.x == 1) write_scale<Type>(amax, weight_scale, out, round_scale);
         else partial[blockIdx.x] = amax;
     }
 }
 
-__global__ void finish_amax(const float* partial, unsigned count, float weight_scale, Scalars* out) {
+template<DType Type>
+__global__ void finish_amax(const float* partial, unsigned count, float weight_scale, Scalars* out, bool round_scale) {
     float amax = 0.0f;
     for (unsigned i = threadIdx.x; i < count; i += blockDim.x) amax = fmaxf(amax, partial[i]);
     amax = block_max(amax);
-    if (threadIdx.x == 0) write_scale(amax, weight_scale, out);
+    if (threadIdx.x == 0) write_scale<Type>(amax, weight_scale, out, round_scale);
 }
 
 // Each chunk contains one complete block of 16 FP4 weights.
@@ -204,7 +209,7 @@ __global__ void store_output(const float* src, const void* bias, DType bias_dtyp
 struct Workspace {
     size_t bytes = 0;
     size_t qx, x_scales, padded_w, partial, scalars, output, lt;
-    int padded_n = 0, padded_k = 0;
+    int padded_n = 0, padded_k = 0, tile_rows = 0;
 
     size_t reserve(size_t size) {
         constexpr size_t max = std::numeric_limits<size_t>::max();
@@ -216,11 +221,16 @@ struct Workspace {
     }
 };
 
-Workspace workspace_layout(int m, int n, int k) {
+bool needs_output_staging(int n, DType dtype, bool bias) {
+    return n % 8 != 0 || (bias && dtype != DType::F32);
+}
+
+Workspace workspace_layout(int m, int n, int k, bool stage) {
     if (m < 0 || n < 0 || k < 0 || (m && n && k == 0))
         throw std::invalid_argument("Invalid NVFP4 linear dimensions");
     if (!m || !n) return {};
-    const auto x_layout = scale_layout(m, k);
+    const int tile_rows = std::min(m, stage ? kOutputTileRows : kPackedActivationTileRows);
+    const auto x_layout = scale_layout(tile_rows, k);
     const size_t padded_n = round_up(n, 8);
     const size_t padded_k = round_up(k, 32);
     if (std::max(padded_n, padded_k) > std::numeric_limits<int>::max())
@@ -229,12 +239,13 @@ Workspace workspace_layout(int m, int n, int k) {
     Workspace ws{};
     ws.padded_n = static_cast<int>(padded_n);
     ws.padded_k = static_cast<int>(padded_k);
-    ws.qx = ws.reserve(m * padded_k / 2);
+    ws.tile_rows = tile_rows;
+    ws.qx = ws.reserve(tile_rows * padded_k / 2);
     ws.x_scales = ws.reserve(x_layout.bytes());
     ws.padded_w = ws.reserve(padded_n != n || padded_k != k ? padded_n * padded_k / 2 : 0);
     ws.partial = ws.reserve(kReduceBlocks * sizeof(float));
     ws.scalars = ws.reserve(sizeof(Scalars));
-    ws.output = ws.reserve(std::min(m, kOutputTileRows) * padded_n * sizeof(float));
+    ws.output = ws.reserve(stage ? tile_rows * padded_n * sizeof(float) : 0);
     ws.lt = ws.reserve(kLtWorkspaceBytes);
     return ws;
 }
@@ -380,7 +391,11 @@ void nvfp4_dequantize_2d(const uint8_t* qdata, const uint8_t* block_scales_swizz
 }
 
 size_t nvfp4_linear_workspace_bytes(int M, int N, int K) {
-    return workspace_layout(M, N, K).bytes;
+    return std::max(workspace_layout(M, N, K, true).bytes, workspace_layout(M, N, K, false).bytes);
+}
+
+size_t nvfp4_linear_workspace_bytes(int M, int N, int K, DType y_dtype, bool has_bias) {
+    return workspace_layout(M, N, K, needs_output_staging(N, y_dtype, has_bias)).bytes;
 }
 
 void nvfp4_linear(const void* x, DType x_dtype, const uint8_t* w_qdata,
@@ -388,7 +403,17 @@ void nvfp4_linear(const void* x, DType x_dtype, const uint8_t* w_qdata,
                   const void* bias, DType bias_dtype, void* y, DType y_dtype,
                   int M, int N, int K, void* workspace, size_t workspace_bytes,
                   cudaStream_t stream) {
-    const auto ws = workspace_layout(M, N, K);
+    nvfp4_linear(x, x_dtype, w_qdata, w_scales_swizzled, w_global_scale, x_global_scale, bias, bias_dtype,
+                  y, y_dtype, M, N, K, workspace, workspace_bytes, stream, Nvfp4ScaleRounding::FullPrecision);
+}
+
+void nvfp4_linear(const void* x, DType x_dtype, const uint8_t* w_qdata,
+                  const uint8_t* w_scales_swizzled, float w_global_scale, float x_global_scale,
+                  const void* bias, DType bias_dtype, void* y, DType y_dtype,
+                  int M, int N, int K, void* workspace, size_t workspace_bytes,
+                  cudaStream_t stream, Nvfp4ScaleRounding rounding) {
+    const bool stage = needs_output_staging(N, y_dtype, bias != nullptr) || !aligned(y, 16);
+    const auto ws = workspace_layout(M, N, K, stage);
     if (!ws.bytes) return;
     if (x_dtype != DType::F16 && x_dtype != DType::BF16)
         throw std::invalid_argument("NVFP4 linear requires F16 or BF16 input");
@@ -416,23 +441,20 @@ void nvfp4_linear(const void* x, DType x_dtype, const uint8_t* w_qdata,
         auto* partial = reinterpret_cast<float*>(buf + ws.partial);
         const size_t count = static_cast<size_t>(M) * K;
         const unsigned blocks = launch_blocks(count / 4, kThreads, kReduceBlocks);
+        const bool round_scale = rounding == Nvfp4ScaleRounding::InputDType;
         visit_float_dtype(x_dtype, [&]<DType Type> {
             reduce_amax<Type><<<blocks, kThreads, 0, stream>>>(
-                static_cast<const Element<Type>*>(x), count, partial, w_global_scale, scalars);
+                static_cast<const Element<Type>*>(x), count, partial, w_global_scale, scalars, round_scale);
+            check_cuda(cudaGetLastError(), "NVFP4 amax reduction launch");
+            if (blocks > 1) {
+                finish_amax<Type><<<1, kThreads, 0, stream>>>(partial, blocks, w_global_scale, scalars, round_scale);
+                check_cuda(cudaGetLastError(), "NVFP4 amax finalize launch");
+            }
         });
-        check_cuda(cudaGetLastError(), "NVFP4 amax reduction launch");
-        if (blocks > 1) {
-            finish_amax<<<1, kThreads, 0, stream>>>(partial, blocks, w_global_scale, scalars);
-            check_cuda(cudaGetLastError(), "NVFP4 amax finalize launch");
-        }
     }
 
     auto* qx = buf + ws.qx;
     auto* x_scales = buf + ws.x_scales;
-    const auto x_layout = scale_layout(M, K);
-    launch_quantize(x, x_dtype, x_global_scale, scalars ? &scalars->global_scale : nullptr,
-                    qx, x_scales, M, K, ws.padded_k / 2, x_layout, device, stream);
-
     if (ws.padded_n != N || ws.padded_k != K) {
         const int padded_blocks = ws.padded_k / kScaleBlock;
         const unsigned blocks = launch_blocks(static_cast<size_t>(ws.padded_n) * padded_blocks, kThreads);
@@ -444,17 +466,19 @@ void nvfp4_linear(const void* x, DType x_dtype, const uint8_t* w_qdata,
     }
 
     const bool f32_output = y_dtype == DType::F32;
-    const bool stage = N != ws.padded_n || !aligned(y, 16) || (bias && !f32_output);
     const auto type = stage || f32_output ? CUDA_R_32F : (y_dtype == DType::F16 ? CUDA_R_16F : CUDA_R_16BF);
-    // Slice only at complete scale tiles so each GEMM sees a valid swizzled scale base.
-    static_assert(kOutputTileRows % kTileRows == 0);
+    const auto input_bytes = float_bytes(x_dtype);
     for (size_t row = 0; row < static_cast<size_t>(M);) {
         const int remaining = M - static_cast<int>(row);
-        const int rows = stage ? std::min(remaining, kOutputTileRows) : remaining;
+        const int rows = std::min(remaining, ws.tile_rows);
+        const auto* input = static_cast<const uint8_t*>(x) + row * K * input_bytes;
+        const auto x_layout = scale_layout(rows, K);
+        launch_quantize(input, x_dtype, x_global_scale, scalars ? &scalars->global_scale : nullptr,
+                        qx, x_scales, rows, K, ws.padded_k / 2, x_layout, device, stream);
         void* out = static_cast<uint8_t*>(y) + row * N * output_bytes;
         void* dst = stage ? buf + ws.output : out;
-        fp4_matmul(handle->handle, w_qdata, w_scales_swizzled, qx + row * (ws.padded_k / 2),
-                   x_scales + row * x_layout.padded_cols, scalars, w_global_scale * x_global_scale,
+        fp4_matmul(handle->handle, w_qdata, w_scales_swizzled, qx,
+                   x_scales, scalars, w_global_scale * x_global_scale,
                    dst, type, rows, ws.padded_n, ws.padded_k, buf + ws.lt, stream);
         if (stage || bias) {
             const size_t count = static_cast<size_t>(rows) * N;
@@ -499,9 +523,15 @@ void nvfp4_dequantize_2d(const uint8_t*, const uint8_t*, float, void*, DType, in
 }
 
 size_t nvfp4_linear_workspace_bytes(int, int, int) { nvfp4_unavailable(); }
+size_t nvfp4_linear_workspace_bytes(int, int, int, DType, bool) { nvfp4_unavailable(); }
 
 void nvfp4_linear(const void*, DType, const uint8_t*, const uint8_t*, float, float, const void*, DType,
                   void*, DType, int, int, int, void*, size_t, cudaStream_t) {
+    nvfp4_unavailable();
+}
+
+void nvfp4_linear(const void*, DType, const uint8_t*, const uint8_t*, float, float, const void*, DType,
+                  void*, DType, int, int, int, void*, size_t, cudaStream_t, Nvfp4ScaleRounding) {
     nvfp4_unavailable();
 }
 

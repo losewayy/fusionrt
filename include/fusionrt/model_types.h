@@ -198,7 +198,7 @@ struct OpTrace {
     double traced_wall_ms = 0.0; // Wall time of the profiled pass, not the speed run.
     void bind_device(DeviceIdentity identity);
     void add(OpTiming work);
-    void write(const std::string& path, const std::string& model) const;
+    void write(const std::string& path, const std::string& model, const DeviceProfile* profile = nullptr) const;
 };
 
 struct LayerTrace {

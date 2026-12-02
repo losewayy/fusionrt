@@ -9,6 +9,13 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+if(DEFINED FUSIONRT_GLIBCXX_USE_CXX11_ABI)
+    if(NOT FUSIONRT_GLIBCXX_USE_CXX11_ABI MATCHES "^[01]$")
+        message(FATAL_ERROR "FUSIONRT_GLIBCXX_USE_CXX11_ABI must be 0 or 1")
+    endif()
+    add_compile_definitions(_GLIBCXX_USE_CXX11_ABI=${FUSIONRT_GLIBCXX_USE_CXX11_ABI})
+endif()
+
 option(FUSIONRT_BUILD_TESTS "Build C++ test suite" ON)
 option(FUSIONRT_BUILD_CLI "Build command-line executable" ON)
 option(FUSIONRT_BUILD_OPS_ONLY "Build only the standalone operator library" OFF)

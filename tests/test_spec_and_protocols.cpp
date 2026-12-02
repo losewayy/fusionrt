@@ -59,6 +59,11 @@ void test_device_profile_and_cost_model() {
     auto check = [](bool ok, const char* label) {
         if (!ok) throw std::runtime_error(std::string("Device cost model: ") + label);
     };
+    const DeviceIdentity cuda{Backend::CUDA, 0, "01234567-89ab-cdef-0123-456789abcdef"};
+    const DeviceIdentity reordered{Backend::CUDA, 4, "GPU-0123456789ABCDEF0123456789ABCDEF"};
+    const DeviceIdentity legacy_device{Backend::CUDA, 4, {}};
+    check(reordered.matches(cuda) && cuda.matches(reordered) && !legacy_device.matches(cuda),
+          "CUDA UUID survives ordinal remapping, legacy identity still requires its ordinal");
     struct Fixture {
         std::filesystem::path path = "test-device-cost-profile.json";
         ~Fixture() {

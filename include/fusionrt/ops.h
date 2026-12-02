@@ -42,6 +42,11 @@ typedef struct fusionrt_ops_attention_desc_v1 {
     fusionrt_ops_attention_strides_v1 q, k, v, out;
 } fusionrt_ops_attention_desc_v1;
 
+/* Returns the number of ABI layout entries. Writes them only when capacity is
+ * sufficient: sizes of desc/strides/size_t, descriptor fields' byte offsets,
+ * stride fields' byte offsets, dtype/precision values, then status codes. */
+size_t fusionrt_ops_attention_layout_v1(uint32_t* entries, size_t capacity);
+
 /* Pass a CUDA device ordinal (or -1 for the current device). A CPU-only build
  * or pre-sm_80 device returns OK with zero capabilities. The CUDA build must
  * also contain an image compatible with the target device. */

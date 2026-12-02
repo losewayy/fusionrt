@@ -49,13 +49,20 @@ public:
         return false;
     }
 
-    void save_layer(CudaContext& ctx, size_t layer) {
-        auto& arena = this->arena(layer);
+    void begin_load_layer(CudaContext& ctx, size_t layer, size_t planned_bytes) {
+        auto& slot = arena(layer);
+        slot.reset();
         auto& host = host_.at(layer);
-        host.resize(arena.used());
-        if (!host.empty()) FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(host.data(), arena.base(), host.size(),
-                                                              cudaMemcpyDeviceToHost, ctx.stream()));
-        ctx.synchronize();
+        host.resize(planned_bytes);
+        ctx.weight_upload_batch_->set_layer_mirror(&slot, host);
+    }
+
+    void end_load_layer(CudaContext& ctx, size_t layer) {
+        ctx.weight_upload_batch_->set_layer_mirror(nullptr);
+        auto& image = host_.at(layer);
+        const auto used = arena(layer).used();
+        if (used > image.size()) throw std::logic_error("Streamed CUDA layer exceeds its planned host layout");
+        image.resize(used);
     }
 
     // One enqueue pass on the model's compute stream. A prefetched slot is

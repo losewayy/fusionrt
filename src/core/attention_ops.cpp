@@ -55,6 +55,23 @@ bool aligned(const void* ptr) {
 
 }  // namespace
 
+size_t fusionrt_ops_attention_layout_v1(uint32_t* entries, size_t capacity) {
+    using Desc = fusionrt_ops_attention_desc_v1;
+    using Strides = fusionrt_ops_attention_strides_v1;
+    constexpr uint32_t layout[] = {
+        sizeof(Desc), sizeof(Strides), sizeof(size_t),
+        offsetof(Desc, batch), offsetof(Desc, heads), offsetof(Desc, query_len), offsetof(Desc, kv_len),
+        offsetof(Desc, head_dim), offsetof(Desc, dtype), offsetof(Desc, precision), offsetof(Desc, scale),
+        offsetof(Desc, q), offsetof(Desc, k), offsetof(Desc, v), offsetof(Desc, out),
+        offsetof(Strides, batch), offsetof(Strides, head), offsetof(Strides, row),
+        FUSIONRT_OPS_F16, FUSIONRT_OPS_BF16, FUSIONRT_OPS_ATTENTION_NATIVE, FUSIONRT_OPS_ATTENTION_INT8_QK,
+        FUSIONRT_OPS_OK, FUSIONRT_OPS_INVALID_ARGUMENT, FUSIONRT_OPS_UNSUPPORTED, FUSIONRT_OPS_CUDA_ERROR,
+    };
+    constexpr size_t count = sizeof(layout) / sizeof(layout[0]);
+    if (entries && capacity >= count) std::copy_n(layout, count, entries);
+    return count;
+}
+
 int fusionrt_ops_attention_capabilities_v1(int device, uint32_t* capabilities) {
     if (device < -1 || !capabilities) return FUSIONRT_OPS_INVALID_ARGUMENT;
     *capabilities = 0;

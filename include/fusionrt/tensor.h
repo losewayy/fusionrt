@@ -272,6 +272,7 @@ void quantize_row_q2_k(const float* src, BlockQ2_K* dst, int64_t cols);
 void dequantize_row_q2_k(const BlockQ2_K* src, float* dst, int64_t cols);
 void dequantize_row_q4_k(const BlockQ4_K* src, float* dst, int64_t cols);
 void dequantize_row_q5_k(const BlockQ5_K* src, float* dst, int64_t cols);
+void dequantize_row_q5_ka(const BlockQ5_KA* src, float* dst, int64_t cols);
 void dequantize_row_q6_k(const BlockQ6_K* src, float* dst, int64_t cols);
 void repack_q4_k_to_q4_ka(const BlockQ4_K* src, BlockQ4_KA* dst, int64_t cols);
 void repack_q6_k_to_q6_a(const BlockQ6_K* src, BlockQ6_A* dst, int64_t cols);

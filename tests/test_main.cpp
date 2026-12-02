@@ -38,6 +38,7 @@ int main(int argc, char** argv) {
         test_quant_and_io();
         test_wave1_inputs();
         test_gdn_loader_shapes();
+        test_safetensors_moe_attention();
         test_block_diffusion_cpu();
         test_frontier_gguf();
         test_q2_k_format();

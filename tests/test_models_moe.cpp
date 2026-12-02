@@ -658,6 +658,130 @@ void test_gdn_loader_shapes() {
     std::cout << "  [PASS] GGUF and Safetensors GDN tensor shapes, including convolution bias\n";
 }
 
+void test_safetensors_moe_attention() {
+    constexpr int H = 64, heads = 2, hd = H / heads, vocab = 32, experts = 2;
+    struct Fixture {
+        std::filesystem::path dir = "test-safetensors-moe-attention";
+        Fixture() { std::filesystem::create_directory(dir); }
+        ~Fixture() {
+            std::error_code ec;
+            for (const char* file : {"model.safetensors", "no-attention-output.safetensors", "config.json"})
+                std::filesystem::remove(dir / file, ec);
+            std::filesystem::remove(dir, ec);
+        }
+    } fixture;
+    const auto path = (fixture.dir / "model.safetensors").string();
+    const auto zero_path = (fixture.dir / "no-attention-output.safetensors").string();
+    auto write_config = [&](std::string_view model_type, std::string_view extra = {}) {
+        std::ofstream config(fixture.dir / "config.json");
+        config << R"({"model_type":")" << model_type
+               << R"(","hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":64,)"
+                  R"("vocab_size":32,"num_experts":2,"num_experts_per_tok":1,"norm_topk_prob":true)"
+               << extra << '}';
+    };
+    write_config("qwen3_moe");
+    std::mt19937_64 rng(1049);
+    using Weights = std::vector<std::pair<std::string, HostTensor>>;
+    const std::string layer = "model.layers.0.";
+    const std::string output = layer + "self_attn.o_proj.weight";
+    Weights weights{
+        {"model.embed_tokens.weight", rand_f32({vocab, H}, rng, 0.2f)},
+        {"model.norm.weight", make_ones_f32({H})},
+        {layer + "input_layernorm.weight", make_ones_f32({H})},
+        {layer + "post_attention_layernorm.weight", make_ones_f32({H})},
+        {layer + "self_attn.q_proj.weight", rand_f32({H, H}, rng, 0.1f)},
+        {layer + "self_attn.k_proj.weight", rand_f32({H, H}, rng, 0.1f)},
+        {layer + "self_attn.v_proj.weight", rand_f32({H, H}, rng, 0.1f)},
+        {layer + "self_attn.q_proj.bias", rand_f32({H}, rng, 0.03f)},
+        {layer + "self_attn.q_norm.weight", make_ones_f32({hd})},
+        {layer + "self_attn.k_norm.weight", make_ones_f32({hd})},
+        {layer + "mlp.gate.weight", rand_f32({experts, H}, rng, 0.1f)},
+    };
+    for (int i = 0; i < experts; ++i) {
+        const auto pfx = layer + "mlp.experts." + std::to_string(i) + ".";
+        for (const char* name : {"gate_proj.weight", "up_proj.weight", "down_proj.weight"})
+            weights.emplace_back(pfx + name, rand_f32({H, H}, rng, 0.1f));
+    }
+    std::string error;
+    auto write = [&](const std::string& file) {
+        if (!SafetensorsFile::write(file, {}, weights, &error)) throw std::runtime_error(error);
+    };
+    auto expect_reject = [&](std::string_view reason) {
+        model_io::LoadedModelRaw raw;
+        if (model_io::parse_safetensors_model_raw(path, 32, raw, &error) || error.find(reason) == error.npos)
+            throw std::runtime_error("Safetensors MoE accepted an unsupported layout: " + error);
+    };
+    write(path);
+    expect_reject("self_attn.o_proj.weight");
+    weights.emplace_back(output, rand_f32({H, H}, rng, 0.2f));
+    write(path);
+    model_io::LoadedModelRaw raw;
+    if (!model_io::parse_safetensors_model_raw(path, 32, raw, &error)) throw std::runtime_error(error);
+    if (raw.layers.size() != 1 || raw.layers.front().kind != 0 || raw.layers.front().q_bias.bytes().empty() ||
+        raw.layers.front().q_norm.bytes().empty() || raw.layers.front().router_w.bytes().empty() ||
+        raw.layers.front().o_proj.bytes().empty() || !raw.cfg.moe.norm_topk_prob ||
+        !raw.lm_head_w.bytes().empty())
+        throw std::runtime_error("Safetensors MoE must retain self-attention and the routed FFN in one layer");
+
+    write_config("unknown_moe");
+    expect_reject("Unsupported Safetensors MoE model_type");
+    write_config("qwen3_moe", R"(,"sliding_window":16)");
+    expect_reject("sliding-window attention");
+    write_config("qwen3_moe");
+#if defined(FUSIONRT_ENABLE_CUDA) || defined(FUSIONRT_ENABLE_VULKAN)
+    weights.back().second = HostTensor({H, H}, DType::F32);
+    write(zero_path);
+    const std::vector<int32_t> prompt{1, 2, 3};
+    auto check = [](const std::vector<float>& baseline, const std::vector<float>& zeroed) {
+        if (baseline.size() != vocab || zeroed.size() != vocab)
+            throw std::runtime_error("Safetensors MoE logits shape");
+        double difference = 0;
+        for (size_t i = 0; i < baseline.size(); ++i) {
+            if (!std::isfinite(baseline[i]) || !std::isfinite(zeroed[i]))
+                throw std::runtime_error("Safetensors MoE produced non-finite logits");
+            difference += std::abs(baseline[i] - zeroed[i]);
+        }
+        if (difference < 1e-3) throw std::runtime_error("Safetensors MoE execution dropped the attention output");
+    };
+#endif
+#ifdef FUSIONRT_ENABLE_CUDA
+    {
+        CudaContext ctx(0, 0, 32);
+        for (bool fit : {false, true}) {
+            FusionModel model(HybridModelConfig{});
+            model.enable_auto_fit(fit);
+            bool charged = false;
+            try {
+                (void)model.load_safetensors(ctx, path, &error, 32, ctx.info().total_vram_bytes);
+            } catch (const std::runtime_error& e) {
+                charged = std::string_view(e.what()).find("bytes") != std::string_view::npos;
+            }
+            if (!charged) throw std::runtime_error("CUDA load must charge attached device bytes");
+        }
+        auto run = [&](const std::string& file) {
+            FusionModel model(HybridModelConfig{});
+            model.set_moe_gpu_experts(experts);
+            if (!model.load_safetensors(ctx, file, &error, 32)) throw std::runtime_error(error);
+            return model.forward_prefill_cuda(ctx, prompt, 0);
+        };
+        check(run(path), run(zero_path));
+    }
+#endif
+#ifdef FUSIONRT_ENABLE_VULKAN
+    {
+        VkContext ctx(0, 16, 32);
+        auto run = [&](const std::string& file) {
+            FusionModel model(HybridModelConfig{});
+            model.set_moe_gpu_experts(ctx, experts);
+            if (!model.load_safetensors_vulkan(ctx, file, &error, 32)) throw std::runtime_error(error);
+            return model.forward_prefill_vulkan(ctx, prompt, 0);
+        };
+        check(run(path), run(zero_path));
+    }
+#endif
+    std::cout << "  [PASS] Safetensors MoE retains self-attention and rejects unsupported layouts\n";
+}
+
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "test_cuda_prefill_rows.inc"
 

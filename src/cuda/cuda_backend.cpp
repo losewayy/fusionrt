@@ -789,7 +789,78 @@ Tensor CudaContext::upload(const HostTensor& ht, bool persistent) {
     return dst;
 }
 
+CudaContext::WeightUploadBatch::WeightUploadBatch(CudaContext& ctx) : ctx_(ctx) {
+    if (ctx_.weight_upload_batch_) throw std::logic_error("CUDA weight upload batch is already active");
+    void* memory = nullptr;
+    const auto allocated = cudaMallocHost(&memory, slab_bytes_ * ready_.size());
+    if (allocated == cudaErrorMemoryAllocation || allocated == cudaErrorNotSupported) {
+        (void)cudaGetLastError();
+        ctx_.weight_upload_batch_ = this;
+        return;
+    }
+    FUSIONRT_CUDA_CHECK(allocated);
+    staging_.reset(static_cast<uint8_t*>(memory));
+    for (auto& event : ready_) {
+        cudaEvent_t handle = nullptr;
+        FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&handle, cudaEventDisableTiming));
+        event.reset(handle);
+    }
+    ctx_.weight_upload_batch_ = this;
+}
+
+CudaContext::WeightUploadBatch::~WeightUploadBatch() {
+    if (!finished_) (void)cudaStreamSynchronize(ctx_.stream());
+    if (ctx_.weight_upload_batch_ == this) ctx_.weight_upload_batch_ = nullptr;
+}
+
+void CudaContext::WeightUploadBatch::enqueue(void* dst, std::span<const uint8_t> bytes) {
+    if (bytes.empty()) return;
+    if (mirrored_arena_) {
+        const auto offset = reinterpret_cast<uintptr_t>(dst) - reinterpret_cast<uintptr_t>(mirrored_arena_->base());
+        if (offset < mirrored_arena_->capacity()) {
+            if (offset > mirror_.size() || bytes.size() > mirror_.size() - offset)
+                throw std::logic_error("Streamed CUDA weight exceeds its planned host layout");
+            std::memcpy(mirror_.data() + offset, bytes.data(), bytes.size());
+            return;
+        }
+    }
+    if (!staging_) {
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, bytes.data(), bytes.size(), cudaMemcpyHostToDevice, ctx_.stream()));
+        ctx_.synchronize();
+        return;
+    }
+
+    auto* output = static_cast<uint8_t*>(dst);
+    while (!bytes.empty()) {
+        if (used_ == slab_bytes_) {
+            FUSIONRT_CUDA_CHECK(cudaEventRecord(ready_[slot_].get(), ctx_.stream()));
+            slot_ = (slot_ + 1) % ready_.size();
+            FUSIONRT_CUDA_CHECK(cudaEventSynchronize(ready_[slot_].get()));
+            used_ = 0;
+        }
+        const size_t chunk = std::min(bytes.size(), slab_bytes_ - used_);
+        auto* pinned = staging_.get() + slot_ * slab_bytes_ + used_;
+        std::memcpy(pinned, bytes.data(), chunk);
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(output, pinned, chunk, cudaMemcpyHostToDevice, ctx_.stream()));
+        used_ += chunk;
+        output += chunk;
+        bytes = bytes.subspan(chunk);
+    }
+}
+
+void CudaContext::WeightUploadBatch::set_layer_mirror(const CudaArena* arena, std::span<uint8_t> bytes) {
+    mirrored_arena_ = arena;
+    mirror_ = bytes;
+}
+
+void CudaContext::WeightUploadBatch::finish() {
+    ctx_.synchronize();
+    finished_ = true;
+    if (ctx_.weight_upload_batch_ == this) ctx_.weight_upload_batch_ = nullptr;
+}
+
 void CudaContext::upload_into(const HostTensor& ht, Tensor& dst) {
+    const auto runtime = lock_runtime();
     const auto device = activate();
     const auto packed = ht.payload();
     if (dst.backend != Backend::CUDA || dst.dtype != ht.desc.dtype ||
@@ -826,7 +897,9 @@ void CudaContext::upload_into(const HostTensor& ht, Tensor& dst) {
             }
         }
     }
-    if (!packed.empty()) {
+    if (weight_upload_batch_) {
+        weight_upload_batch_->enqueue(dst.ptr(), packed);
+    } else if (!packed.empty()) {
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst.ptr(), packed.data(), packed.size(),
                                             cudaMemcpyHostToDevice, stream()));
         FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream()));

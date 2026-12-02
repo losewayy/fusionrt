@@ -201,6 +201,26 @@ void dequantize_row_q6_k(const BlockQ6_K* src, float* dst, int64_t cols) {
     }
 }
 
+void dequantize_row_q5_ka(const BlockQ5_KA* src, float* dst, int64_t cols) {
+    for (int64_t b = 0; b < cols / 256; ++b) {
+        const auto& block = src[b];
+        const float d = fp16_to_fp32(block.d);
+        const float dmin = fp16_to_fp32(block.dmin);
+        for (int group = 0; group < 8; ++group) {
+            const unsigned factors = unpack_repacked_k_scales(block.scales, group);
+            const float scale = d * static_cast<float>(factors & 63u);
+            const float minimum = dmin * static_cast<float>(factors >> 6);
+            for (int half = 0; half < 2; ++half) {
+                for (int lane = 0; lane < 16; ++lane) {
+                    const unsigned low = (block.ql[group][lane] >> (4 * half)) & 15u;
+                    const unsigned high = (block.qh[group / 4][lane] >> (group % 4 + 4 * half)) & 1u;
+                    *dst++ = scale * static_cast<float>(low | (high << 4)) - minimum;
+                }
+            }
+        }
+    }
+}
+
 void dequantize_row_q5_k(const BlockQ5_K* src, float* dst, int64_t cols) {
     const int64_t nb = cols / 256;
     auto get_scale_min = [](int j, const uint8_t* q, uint8_t& d_out, uint8_t& m_out) {

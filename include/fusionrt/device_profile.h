@@ -63,6 +63,8 @@ struct DeviceProfile {
     int preferred_vk_gemv_rows = 0;
     bool vk_supports_int_dot = false;
     bool calibrated = false;
+    bool loaded_from_file = false;
+    std::string generated_at;
     DeviceIdentity device{};
     std::vector<MmqMeasurement> mmq_measurements{};
 

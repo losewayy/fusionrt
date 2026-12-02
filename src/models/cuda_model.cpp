@@ -56,7 +56,8 @@ void FusionModel::init_synthetic(CudaContext& ctx, uint64_t seed) {
     weights_->init_synthetic(ctx, seed, load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
 }
 
-bool FusionModel::load_gguf(CudaContext& ctx, const std::string& path, std::string* err, int context, bool own_weights) {
+bool FusionModel::load_gguf(CudaContext& ctx, const std::string& path, std::string* err, int context, bool own_weights,
+                           size_t attached_device_bytes) {
     const std::lock_guard lock(cuda_mutex_);
     const auto runtime = ctx.lock_runtime();
     if (cuda_context_id_ && cuda_context_id_ != ctx.instance_id()) {
@@ -64,11 +65,14 @@ bool FusionModel::load_gguf(CudaContext& ctx, const std::string& path, std::stri
         return false;
     }
     const auto device = ctx.activate();
-    return weights_->load_gguf(ctx, path, err, context, own_weights, sessions_->load_settings(),
+    auto settings = sessions_->load_settings();
+    settings.attached_device_bytes = attached_device_bytes;
+    return weights_->load_gguf(ctx, path, err, context, own_weights, settings,
                                load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
 }
 
-bool FusionModel::load_safetensors(CudaContext& ctx, const std::string& path, std::string* err, int context) {
+bool FusionModel::load_safetensors(CudaContext& ctx, const std::string& path, std::string* err, int context,
+                                  size_t attached_device_bytes) {
     const std::lock_guard lock(cuda_mutex_);
     const auto runtime = ctx.lock_runtime();
     if (cuda_context_id_ && cuda_context_id_ != ctx.instance_id()) {
@@ -76,7 +80,9 @@ bool FusionModel::load_safetensors(CudaContext& ctx, const std::string& path, st
         return false;
     }
     const auto device = ctx.activate();
-    return weights_->load_safetensors(ctx, path, err, context, sessions_->load_settings(),
+    auto settings = sessions_->load_settings();
+    settings.attached_device_bytes = attached_device_bytes;
+    return weights_->load_safetensors(ctx, path, err, context, settings,
                                       load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
 }
 

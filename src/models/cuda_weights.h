@@ -12,6 +12,7 @@ struct CudaLoadSettings {
     size_t releasable_session_bytes;
     int commitment_tokens;
     int slots;
+    size_t attached_device_bytes = 0;
 };
 
 struct CudaPlacementCommitment {

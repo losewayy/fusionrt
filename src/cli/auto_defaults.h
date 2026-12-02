@@ -1,11 +1,13 @@
 #pragma once
 
 #include "fusionrt/gguf.h"
+#include "fusionrt/vision.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
+#include <iostream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -78,23 +80,42 @@ inline int mmproj_precision_rank(std::string_view lower_name) {
     return 4;
 }
 
-// Discover a companion mmproj GGUF in the same directory as the target model.
+inline std::string normalized_model_name(std::string_view name) {
+    std::string normalized;
+    bool delimiter = false;
+    for (const unsigned char ch : name) {
+        if (std::isalnum(ch)) {
+            if (delimiter && !normalized.empty()) normalized.push_back('-');
+            normalized.push_back(static_cast<char>(std::tolower(ch)));
+            delimiter = false;
+        } else {
+            delimiter = true;
+        }
+    }
+    return normalized;
+}
+
+// Auto-attachment needs a matching identity and output width. Directory position
+// and precision only break ties between projectors for that model.
 inline std::string discover_auto_mmproj(const std::string& model_path) {
     if (model_path.empty()) return {};
     const auto model_fs = utf8_fs_path(model_path);
     if (model_fs.extension() != ".gguf") return {};
-    const auto dir = model_fs.parent_path();
+    const auto dir = model_fs.has_parent_path() ? model_fs.parent_path() : std::filesystem::path(".");
     std::error_code ec;
-    if (dir.empty() || !std::filesystem::is_directory(dir, ec) || ec) return {};
+    if (!std::filesystem::is_directory(dir, ec) || ec) return {};
 
     struct Candidate {
         int rank;
-        std::string name_lower;
         std::string utf8_path;
     };
     std::vector<Candidate> found;
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-        if (ec) break;
+    bool read_model = false;
+    int64_t model_width = 0;
+    std::string model_name, source_repo;
+    for (auto it = std::filesystem::directory_iterator(dir, ec);
+         !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+        const auto& entry = *it;
         if (!entry.is_regular_file(ec) || ec) {
             ec.clear();
             continue;
@@ -103,19 +124,51 @@ inline std::string discover_auto_mmproj(const std::string& model_path) {
         if (to_lower_ascii(fs_path_to_utf8(p.extension())) != ".gguf") continue;
         const auto fname_lower = to_lower_ascii(fs_path_to_utf8(p.filename()));
         if (fname_lower.find("mmproj") == std::string::npos) continue;
+        if (!read_model) {
+            GgufFile model;
+            if (!model.load(model_path, nullptr, false)) return {};
+            const auto arch = model.get_string("general.architecture");
+            model_width = model.get_int(arch + ".embedding_length");
+            model_name = normalized_model_name(model.get_string("general.name"));
+            source_repo = to_lower_ascii(model.get_string("general.base_model.0.repo_url"));
+            if (model_width <= 0 || (model_name.empty() && source_repo.empty())) return {};
+            read_model = true;
+        }
         const auto full_utf8 = fs_path_to_utf8(p);
         GgufFile header;
-        std::string err;
-        if (!header.load(full_utf8, &err, false)) continue;
+        if (!header.load(full_utf8, nullptr, false)) continue;
         if (!header.find_tensor("v.patch_embd.weight")) continue;
-        found.push_back({mmproj_precision_rank(fname_lower), fname_lower, full_utf8});
+        const auto candidate_name = normalized_model_name(header.get_string("general.name"));
+        const auto candidate_repo = to_lower_ascii(header.get_string("general.base_model.0.repo_url"));
+        if (!source_repo.empty() && !candidate_repo.empty() && source_repo != candidate_repo) continue;
+        const auto stem = normalized_model_name(fs_path_to_utf8(p.stem()));
+        const auto named_suffix = model_name + "-mmproj";
+        const auto named_prefix = "mmproj-" + model_name;
+        const auto matches_stem = [&](std::string_view name) {
+            if (stem == name) return true;
+            if (!stem.starts_with(std::string(name) + "-")) return false;
+            const auto suffix = std::string_view(stem).substr(name.size() + 1);
+            return suffix == "f16" || suffix == "bf16" || suffix == "q8-0" || suffix == "f32";
+        };
+        const bool named = !model_name.empty() &&
+            (candidate_name == model_name || matches_stem(named_suffix) || matches_stem(named_prefix));
+        if (!named && (source_repo.empty() || candidate_repo != source_repo)) continue;
+        try {
+            if (VisionInfo::from_gguf(header).output_size != model_width) continue;
+        } catch (const std::invalid_argument&) {
+            continue;
+        }
+        found.push_back({mmproj_precision_rank(fname_lower), full_utf8});
     }
     if (found.empty()) return {};
-    std::sort(found.begin(), found.end(), [](const Candidate& a, const Candidate& b) {
-        if (a.rank != b.rank) return a.rank < b.rank;
-        return a.name_lower < b.name_lower;
+    const auto best = std::min_element(found.begin(), found.end(), [](const Candidate& a, const Candidate& b) {
+        return a.rank < b.rank;
     });
-    return found.front().utf8_path;
+    if (std::count_if(found.begin(), found.end(), [&](const Candidate& c) { return c.rank == best->rank; }) > 1) {
+        std::clog << "auto-config: several matching mmproj files have the same precision; use --mmproj to select one\n";
+        return {};
+    }
+    return best->utf8_path;
 }
 
 }  // namespace fusionrt::cli

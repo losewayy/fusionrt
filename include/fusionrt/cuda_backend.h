@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include <cublas_v2.h>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -213,6 +214,30 @@ public:
     static std::vector<CudaDeviceInfo> enumerate_devices();
 
 private:
+    class WeightUploadBatch {
+    public:
+        explicit WeightUploadBatch(CudaContext& ctx);
+        ~WeightUploadBatch();
+        WeightUploadBatch(const WeightUploadBatch&) = delete;
+        WeightUploadBatch& operator=(const WeightUploadBatch&) = delete;
+
+        void set_layer_mirror(const CudaArena* arena, std::span<uint8_t> bytes = {});
+        void enqueue(void* dst, std::span<const uint8_t> bytes);
+        void finish();
+
+    private:
+        static constexpr size_t slab_bytes_ = 8 * 1024 * 1024;
+        CudaContext& ctx_;
+        std::unique_ptr<uint8_t, decltype(&cudaFreeHost)> staging_{nullptr, cudaFreeHost};
+        std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, decltype(&cudaEventDestroy)>, 2> ready_{
+            {{nullptr, cudaEventDestroy}, {nullptr, cudaEventDestroy}}};
+        size_t slot_ = 0;
+        size_t used_ = 0;
+        const CudaArena* mirrored_arena_ = nullptr;
+        std::span<uint8_t> mirror_;
+        bool finished_ = false;
+    };
+
     void release_device_resources() noexcept;
     CUcontext context_ = nullptr;
     uint64_t instance_id_ = 0;
@@ -223,6 +248,8 @@ private:
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, decltype(&cudaStreamDestroy)> stream_{nullptr, cudaStreamDestroy};
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, decltype(&cublasDestroy)> cublas_{nullptr, cublasDestroy};
     friend class CudaModelWeights;
+    friend class CudaWeightStaging;
+    WeightUploadBatch* weight_upload_batch_ = nullptr;
     std::weak_ptr<int> weight_arena_owner_;
     std::optional<size_t> owned_weight_end_;
     CudaArena weight_arena_;

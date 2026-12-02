@@ -8,6 +8,7 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "cuda_dispatch.h"
+#include "cuda_memory_budget.h"
 #include "model_loader.h"
 #include "fusionrt/cuda_kernels.h"
 #endif
@@ -168,6 +169,34 @@ void copy_rows(CudaContext& ctx, float* dst, const float* src, size_t size) {
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, src, size * sizeof(float), cudaMemcpyDeviceToDevice, ctx.stream()));
 }
 
+GgufFile load_mmproj_header(const std::string& path) {
+    GgufFile file;
+    std::string error;
+    if (!file.load(path, &error, false)) throw std::invalid_argument("Cannot load mmproj: " + error);
+    return file;
+}
+
+size_t mmproj_arena_bytes(const GgufFile& file, const VisionInfo& g) {
+    const bool gemma4 = gemma4_projector(g.projector);
+    if (!qwen_projector(g.projector) && !gemma4 && g.projector != "gemma" && g.projector != "gemma3" &&
+        g.projector != "mlp" && g.projector != "clip")
+        throw std::invalid_argument("Unsupported mmproj projector: " + g.projector);
+
+    const int hd = g.hidden_size / g.heads;
+    size_t bytes = 256 + (gemma4 ? detail::checked_align_up(static_cast<size_t>(hd) * sizeof(float), size_t{256}) : 0);
+    for (const auto& t : file.tensors()) {
+        if ((!t.name.starts_with("v.") && !t.name.starts_with("mm.")) || t.name == "v.position_embd.weight") continue;
+        if (t.name.starts_with("mm.a.")) continue;
+        if (t.name.starts_with("v.deepstack.") && g.projector != "qwen3vl_merger")
+            throw std::invalid_argument("Unsupported mmproj extension tensor: " + t.name);
+        if (t.shape.size() == 1 && static_cast<uint64_t>(t.shape[0]) > std::numeric_limits<size_t>::max() / sizeof(float))
+            throw std::invalid_argument("Vision weights are too large");
+        const size_t n = t.shape.size() == 1 ? static_cast<size_t>(t.shape[0]) * sizeof(float) : t.nbytes;
+        bytes = fit_offload::add(bytes, detail::checked_align_up(n, size_t{256}));
+    }
+    return bytes;
+}
+
 }  // namespace
 
 struct VisionEncoder::Weights {
@@ -184,12 +213,15 @@ struct VisionEncoder::Weights {
     bool qwen = false, gemma = false, gemma4 = false, rms = false, gelu = true, quick = false;
 };
 
+size_t VisionEncoder::planned_weight_bytes(const std::string& path) {
+    const auto file = load_mmproj_header(path);
+    return mmproj_arena_bytes(file, VisionInfo::from_gguf(file));
+}
+
 VisionEncoder::VisionEncoder(CudaContext& ctx, const std::string& path, int text_hidden_size)
     : weights_(std::make_unique<Weights>()) {
     const auto device = ctx.activate();
-    GgufFile file;
-    std::string error;
-    if (!file.load(path, &error, false)) throw std::invalid_argument("Cannot load mmproj: " + error);
+    const auto file = load_mmproj_header(path);
     auto& w = *weights_;
     w.info = VisionInfo::from_gguf(file);
     const auto& g = w.info;
@@ -206,8 +238,6 @@ VisionEncoder::VisionEncoder(CudaContext& ctx, const std::string& path, int text
     w.gemma4 = gemma4_projector(g.projector);
     w.gemma = w.gemma4 || g.projector == "gemma" || g.projector == "gemma3";
     const bool qwen25 = g.projector.starts_with("qwen25") || g.projector.starts_with("qwen2.5");
-    if (!w.qwen && !w.gemma && g.projector != "mlp" && g.projector != "clip")
-        throw std::invalid_argument("Unsupported mmproj projector: " + g.projector);
     if (text_hidden_size != g.output_size) throw std::invalid_argument("mmproj output width does not match the text model");
     const int H = g.hidden_size, hd = H / g.heads, P = g.patch_size;
     w.eps = static_cast<float>(file.get_float("clip.vision.attention.layer_norm_epsilon", 1e-6));
@@ -233,16 +263,14 @@ VisionEncoder::VisionEncoder(CudaContext& ctx, const std::string& path, int text
     if (std::any_of(w.stddev.begin(), w.stddev.end(), [](float x) { return !(x > 0); }))
         throw std::invalid_argument("Invalid vision image standard deviation");
 
-    size_t bytes = 256 + (w.gemma4 ? (static_cast<size_t>(hd) * sizeof(float) + 255) & ~size_t{255} : 0);
-    for (const auto& t : file.tensors()) {
-        if ((!t.name.starts_with("v.") && !t.name.starts_with("mm.")) || t.name == "v.position_embd.weight") continue;
-        if (t.name.starts_with("mm.a.")) continue;
-        if (t.name.starts_with("v.deepstack.") && g.projector != "qwen3vl_merger")
-            throw std::invalid_argument("Unsupported mmproj extension tensor: " + t.name);
-        const size_t n = t.shape.size() == 1 ? static_cast<size_t>(t.shape[0]) * sizeof(float) : t.nbytes;
-        if (n > std::numeric_limits<size_t>::max() - bytes - 255) throw std::invalid_argument("Vision weights are too large");
-        bytes += (n + 255) & ~size_t{255};
-    }
+    const size_t bytes = mmproj_arena_bytes(file, g);
+    const auto memory = sample_cuda_memory(ctx, true);
+    const size_t headroom = memory.headroom();
+    const size_t margin = memory.static_reserve(ctx.device_profile().elastic_vram);
+    const size_t available = memory.nvml_free ? memory.tight_eager_headroom() : headroom - std::min(headroom, margin);
+    if (bytes > available)
+        throw std::runtime_error("mmproj needs " + std::to_string(bytes) +
+                                 " device bytes, but the live budget is " + std::to_string(available));
     w.arena.init(bytes);
     auto load = [&](const std::string& name, int64_t rows, int64_t cols, bool required) {
         if (!file.find_tensor(name)) {

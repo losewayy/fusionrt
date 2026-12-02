@@ -36,6 +36,10 @@ void nvfp4_dequantize_2d(const uint8_t* qdata, const uint8_t* block_scales_swizz
 
 // Includes packed activations, cuBLASLt scratch and up to one FP32 output tile.
 size_t nvfp4_linear_workspace_bytes(int M, int N, int K);
+// Exact allocation when y is 16-byte aligned.
+size_t nvfp4_linear_workspace_bytes(int M, int N, int K, DType y_dtype, bool has_bias);
+
+enum class Nvfp4ScaleRounding { FullPrecision, InputDType };
 
 // Computes y[M, N] = x[M, K] * transpose(w[N, K]) + bias[N].
 // x is F16 or BF16. Bias (optional) and y support F32, F16 and BF16.
@@ -51,5 +55,12 @@ void nvfp4_linear(const void* x, DType x_dtype, const uint8_t* w_qdata,
                   const void* bias, DType bias_dtype, void* y, DType y_dtype,
                   int M, int N, int K, void* workspace, size_t workspace_bytes,
                   cudaStream_t stream);
+
+// InputDType rounds the dynamic scale to x_dtype before quantization.
+void nvfp4_linear(const void* x, DType x_dtype, const uint8_t* w_qdata,
+                  const uint8_t* w_scales_swizzled, float w_global_scale, float x_global_scale,
+                  const void* bias, DType bias_dtype, void* y, DType y_dtype,
+                  int M, int N, int K, void* workspace, size_t workspace_bytes,
+                  cudaStream_t stream, Nvfp4ScaleRounding rounding);
 
 }  // namespace fusionrt::cuda_ops

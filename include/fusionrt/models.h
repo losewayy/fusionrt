@@ -81,8 +81,9 @@ public:
     void enable_auto_fit(bool enabled);
     void init_synthetic(CudaContext& ctx, uint64_t seed = 42);
     bool load_gguf(CudaContext& ctx, const std::string& path, std::string* err = nullptr,
-                   int max_seq_override = 0, bool own_weights = false);
-    bool load_safetensors(CudaContext& ctx, const std::string& path, std::string* err = nullptr, int max_seq_override = 0);
+                   int max_seq_override = 0, bool own_weights = false, size_t attached_device_bytes = 0);
+    bool load_safetensors(CudaContext& ctx, const std::string& path, std::string* err = nullptr,
+                          int max_seq_override = 0, size_t attached_device_bytes = 0);
 
     void reset_kv_and_state(CudaContext& ctx);
     std::vector<float> forward_token_cuda(CudaContext& ctx, int32_t token_id, int pos,

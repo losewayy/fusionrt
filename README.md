@@ -170,6 +170,12 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFUSIONRT_ENABLE_CUDA=ON -DFUSIO
 cmake --build build -j
 ```
 
+### GPU release gate
+
+The [GPU release workflow](.github/workflows/gpu-release.yml) validates sibling revisions on Windows WDDM `sm_120` and Linux `sm_80` or `sm_89`. It builds the native extension, checks packed linear and rectangular strided attention with kernprobe, exports an inferpeak profile, and compares real-model decode against a baseline. The Windows job also runs a real Qwen-Image ComfyUI workflow.
+
+Run `python scripts/verify_gpu_release.py --mode wddm` from a Visual Studio x64 developer shell, or use `--mode portable` on Linux. Use the ComfyUI host Python and place the three companion checkouts beside `fusionrt`. Set `COMFYUI_DIR`, `COMFYUI_RELEASE_REF`, `FUSIONRT_BASELINE_BIN`, and `FUSIONRT_RELEASE_LLM` to the host checkout, pinned host commit, reference executable, and test GGUF. On Windows set `FUSIONRT_RELEASE_QWEN_GGUF`, `FUSIONRT_RELEASE_QWEN_TEXT_ENCODER`, and `FUSIONRT_RELEASE_QWEN_VAE` to the Qwen-Image-2.1 assets and install the ComfyUI-GGUF pack in the host.
+
 ## Usage examples
 
 ```bash

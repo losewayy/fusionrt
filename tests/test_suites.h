@@ -11,6 +11,7 @@ void test_wave1_http(CudaContext&);
 
 void test_quant_and_io();
 void test_gdn_loader_shapes();
+void test_safetensors_moe_attention();
 void test_block_diffusion_cpu();
 #ifdef FUSIONRT_ENABLE_CUDA
 void test_block_diffusion_cuda(CudaContext& ctx);
