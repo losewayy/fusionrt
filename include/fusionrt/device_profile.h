@@ -34,7 +34,7 @@ struct MmqMeasurement {
 
 struct DeviceProfile {
     int mmq_crossover_m = 4;
-    bool recommend_cuda_graph = false;
+    bool recommend_cuda_graph = true;
     uint64_t empirical_l2_bytes = 0;
     int preferred_gemv_warps = 0;
     int preferred_gemv_rows_per_warp = 0;

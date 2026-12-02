@@ -2,10 +2,12 @@
 #include "http_server.h"
 
 #include <array>
+#include <filesystem>
 #include <future>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <random>
 #include <thread>
 
@@ -318,6 +320,178 @@ void test_legacy() {
     check(read(a).find("\"text\":\"ok\"") != std::string::npos, "Single-slot legacy backend regressed");
     fixture.finish(1);
 }
+
+void test_thinking_and_prefix_anchor() {
+    std::vector<std::string> vocab{"<pad>", "<bos>", "<|im_end|>", "<|im_start|>", "<think>", "</think>"};
+    for (int b = 33; b <= 126; ++b) vocab.emplace_back(1, static_cast<char>(b));
+    vocab.push_back("\xC4\xA0");
+    vocab.push_back("\xC4\x8A");
+    vocab.push_back("\xC4\x8A\xC4\x8A");
+    const std::string tmpl = "{{ '<|im_start|><|im_end|>' }}{% if enable_thinking is true %}{{- '<think>\\n' }}{% endif %}";
+    const std::map<std::string, GgufMetaValue> meta{
+        {"general.architecture", std::string("qwen35")},
+        {"tokenizer.ggml.model", std::string("gpt2")},
+        {"tokenizer.ggml.pre", std::string("qwen35")},
+        {"tokenizer.ggml.tokens", vocab},
+        {"tokenizer.ggml.bos_token_id", uint32_t{1}},
+        {"tokenizer.ggml.eos_token_id", uint32_t{2}},
+        {"tokenizer.chat_template", tmpl}
+    };
+    struct GgufFixture {
+        std::string path = "test-serve-cb-qwen35.gguf";
+        ~GgufFixture() { std::error_code ec; std::filesystem::remove(path, ec); }
+    } gguf_fixture;
+    std::string err;
+    GgufFile gguf;
+    BpeTokenizer qwen_tok;
+    check(GgufFile::write_v3(gguf_fixture.path, meta, {}, &err) &&
+          gguf.load(gguf_fixture.path, &err) && qwen_tok.load_from_gguf(gguf), "Thinking serve tokenizer fixture failed");
+    const int32_t close_id = qwen_tok.token_id("</think>");
+    check(close_id >= 0, "Missing </think> token ID");
+
+    HybridModelConfig cfg;
+    cfg.dense.max_seq_len = 512;
+    cfg.vocab_size = qwen_tok.vocab_size();
+    std::vector<GenerationOptions> captured;
+    std::mutex mu;
+    ServeBackend backend{};
+    backend.backend_name = "mock";
+    backend.max_context = cfg.dense.max_seq_len;
+    backend.slots = 1;
+    backend.health = [] { return JsonObject{{"kv_dtype", "mock"}}; };
+    backend.generate = [&](const std::vector<int32_t>& prompt, int limit, GenerationStats& stats, const GenerationOptions& opts) {
+        {
+            const std::lock_guard lock(mu);
+            captured.push_back(opts);
+        }
+        stats.prompt_tokens = static_cast<int>(prompt.size());
+        check(opts.on_prefill(stats.prompt_tokens, std::min(12, stats.prompt_tokens)), "on_prefill failed");
+        const auto think_tokens = qwen_tok.encode("step1step2", false);
+        const auto answer_tokens = qwen_tok.encode("final", false);
+        int em = 0;
+        auto emit_seq = [&](const std::vector<int32_t>& ids) {
+            for (int32_t id : ids) {
+                if (em >= limit) return;
+                ++em;
+                ++stats.generated_tokens;
+                if (!opts.on_token(id)) return;
+            }
+        };
+        if (opts.open_thought && opts.thinking_budget > 0) {
+            emit_seq(think_tokens);
+            emit_seq({opts.think_close_id});
+        }
+        emit_seq(answer_tokens);
+        ++stats.generated_tokens;
+        (void)opts.on_token(qwen_tok.eos_id());
+    };
+    const int expected_think_tokens = static_cast<int>(qwen_tok.encode("step1step2", false).size());
+
+    std::promise<int> listening;
+    std::promise<void> exit_outcome;
+    auto ready = listening.get_future();
+    auto outcome = exit_outcome.get_future();
+    std::jthread server([&](std::stop_token stop) {
+        try {
+            serve_backend_http(backend, cfg, qwen_tok, "mock", "127.0.0.1", 0, {}, {}, stop,
+                               [&](int port) { listening.set_value(port); });
+            exit_outcome.set_value();
+        } catch (...) { exit_outcome.set_exception(std::current_exception()); }
+    });
+    check(ready.wait_for(3s) == std::future_status::ready, "Thinking mock server did not start");
+    const int port = ready.get();
+
+    auto post = [&](std::string_view route, const std::string& body) {
+        Socket client(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(static_cast<unsigned short>(port));
+        check(connect(client.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "Connect failed");
+        check(set_nonblocking(client.get()), "Nonblocking failed");
+        auto req = "POST " + std::string(route) + " HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\n\r\n" + body;
+        check(send_all(client.get(), req, Clock::now() + 2s, {}), "Send failed");
+        return read(client);
+    };
+
+    const auto chat_off = post(chat_route, R"({"messages":[{"role":"system","content":"Sys"},{"role":"user","content":"Q"}],"reasoning_effort":"none","max_tokens":32})");
+    const auto chat_min = post(chat_route, R"({"messages":[{"role":"system","content":"Sys"},{"role":"user","content":"Q"}],"reasoning_effort":"minimal","max_tokens":32})");
+    const auto chat_min_sse = post(chat_route, R"({"messages":[{"role":"system","content":"Sys"},{"role":"user","content":"Q"}],"reasoning_effort":"minimal","max_tokens":32,"stream":true,"stream_options":{"include_usage":true}})");
+    const auto resp_low = post("/v1/responses", R"({"instructions":"Sys","input":"Q","reasoning":{"effort":"low"},"max_output_tokens":32})");
+    const auto resp_low_sse = post("/v1/responses", R"({"instructions":"Sys","input":"Q","reasoning":{"effort":"low"},"max_output_tokens":32,"stream":true})");
+    const auto msg_budget = post("/v1/messages", R"({"system":"Sys","messages":[{"role":"user","content":"Q"}],"thinking":{"type":"enabled","budget_tokens":333},"max_tokens":32})");
+
+    server.request_stop();
+    server.join();
+    outcome.get();
+
+    check(captured.size() == 6, "Expected 6 HTTP requests");
+    check(!captured[0].open_thought && captured[0].thinking_budget == 0 && captured[0].prefix_anchor_tokens > 0 &&
+          captured[0].think_close_id == close_id, "Chat reasoning_effort=none options mismatch");
+    check(captured[1].open_thought && captured[1].thinking_budget == 256 && captured[1].prefix_anchor_tokens == captured[0].prefix_anchor_tokens,
+          "Chat reasoning_effort=minimal options mismatch");
+    check(captured[3].open_thought && captured[3].thinking_budget == 1024 && captured[3].prefix_anchor_tokens == captured[0].prefix_anchor_tokens,
+          "Responses reasoning.effort=low options mismatch");
+    check(captured[5].open_thought && captured[5].thinking_budget == 333 && captured[5].prefix_anchor_tokens == captured[0].prefix_anchor_tokens,
+          "Messages thinking budget options mismatch");
+
+    auto parse_http_json = [&](const std::string& raw) {
+        check(raw.starts_with("HTTP/1.1 200"), "Expected HTTP 200: " + raw);
+        return JsonValue::parse(raw.substr(raw.find("\r\n\r\n") + 4)).as_object();
+    };
+    const auto off_body = parse_http_json(chat_off);
+    const auto& off_msg = off_body.at("choices").as_array()[0].as_object().at("message").as_object();
+    const auto& off_usage = off_body.at("usage").as_object();
+    check(!off_msg.contains("reasoning_content") && off_msg.at("content").as_string() == "final" &&
+          off_usage.at("prompt_tokens_details").as_object().at("cached_tokens").as_int() == 12 &&
+          off_usage.at("completion_tokens_details").as_object().at("reasoning_tokens").as_int() == 0,
+          "Chat reasoning_effort=none must leave reasoning_content empty, report cached_tokens=12 and reasoning_tokens=0");
+
+    const auto min_body = parse_http_json(chat_min);
+    const auto& min_choice = min_body.at("choices").as_array()[0].as_object();
+    const auto& min_msg = min_choice.at("message").as_object();
+    const auto& min_usage = min_body.at("usage").as_object();
+    check(min_choice.at("finish_reason").as_string() == "stop" &&
+          min_msg.at("reasoning_content").as_string() == "step1step2" &&
+          min_msg.at("content").as_string() == "final" &&
+          min_usage.at("prompt_tokens_details").as_object().at("cached_tokens").as_int() == 12 &&
+          min_usage.at("completion_tokens_details").as_object().at("reasoning_tokens").as_int() == expected_think_tokens,
+          "Chat thinking budget must close reasoning_content and report real cached_tokens + reasoning_tokens");
+
+    // Verify Chat SSE final usage frame contains real cached_tokens and reasoning_tokens.
+    std::vector<JsonObject> chat_sse_frames;
+    for (size_t pos = chat_min_sse.find("data: "); pos != std::string::npos; pos = chat_min_sse.find("data: ", pos + 6)) {
+        const auto end = chat_min_sse.find('\n', pos);
+        const auto payload = chat_min_sse.substr(pos + 6, end == std::string::npos ? std::string::npos : end - pos - 6);
+        if (payload == "[DONE]" || payload == "[DONE]\r") break;
+        chat_sse_frames.push_back(JsonValue::parse(payload).as_object());
+    }
+    check(!chat_sse_frames.empty() && chat_sse_frames.back().contains("usage") &&
+          !chat_sse_frames.back().at("usage").is_null(), "Expected terminal Chat SSE usage chunk");
+    const auto& sse_chat_usage = chat_sse_frames.back().at("usage").as_object();
+    check(sse_chat_usage.at("prompt_tokens_details").as_object().at("cached_tokens").as_int() == 12 &&
+          sse_chat_usage.at("completion_tokens_details").as_object().at("reasoning_tokens").as_int() == expected_think_tokens,
+          "Chat SSE terminal usage must report real cached_tokens and reasoning_tokens");
+
+    const auto resp_obj = parse_http_json(resp_low);
+    const auto& resp_usage = resp_obj.at("usage").as_object();
+    check(resp_obj.at("status").as_string() == "completed" &&
+          resp_usage.at("input_tokens_details").as_object().at("cached_tokens").as_int() == 12 &&
+          resp_usage.at("output_tokens_details").as_object().at("reasoning_tokens").as_int() == expected_think_tokens,
+          "Responses HTTP usage must report cached_tokens and real reasoning_tokens");
+    check(resp_low_sse.find("response.completed") != std::string::npos &&
+          resp_low_sse.find("\"reasoning_tokens\":" + std::to_string(expected_think_tokens)) != std::string::npos &&
+          resp_low_sse.find("\"cached_tokens\":12") != std::string::npos,
+          "Responses SSE terminal usage must report cached_tokens and real reasoning_tokens");
+
+    const auto msg_obj = parse_http_json(msg_budget);
+    const auto& msg_usage = msg_obj.at("usage").as_object();
+    check(msg_obj.at("stop_reason").as_string() == "end_turn" &&
+          msg_usage.at("cache_read_input_tokens").as_int() == 12 &&
+          msg_usage.at("input_tokens").as_int() > 0,
+          "Messages HTTP usage must report cache_read_input_tokens");
+}
 } // namespace
 
 int main() {
@@ -328,6 +502,7 @@ int main() {
         test_capacity_wait();
         test_fused_row_cap();
         test_legacy();
+        test_thinking_and_prefix_anchor();
         std::cout << "[PASS] CPU HTTP continuous batching: fused row routing, fallback, SSE, disconnect, capacity, grammar/stop, legacy\n";
         return 0;
     } catch (const std::exception& e) {

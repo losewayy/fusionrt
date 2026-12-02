@@ -165,7 +165,9 @@ DeviceProfile DeviceProfile::load(std::string path, DeviceIdentity device) {
     out.pcie_h2d_gbps = measurement("pcie_h2d_gbps");
     out.pcie_d2h_gbps = measurement("pcie_d2h_gbps");
     out.pcie_latency_us = measurement("pcie_latency_us");
-    out.recommend_cuda_graph = boolean("recommend_cuda_graph");
+    const bool has_graph_measurement = out.launch_floor_us > 0.0 || out.graph_replay_us > 0.0;
+    const bool json_recommends_graph = boolean("recommend_cuda_graph");
+    out.recommend_cuda_graph = has_graph_measurement ? json_recommends_graph : true;
     out.preferred_mmq_tile_m = static_cast<int>(integer("preferred_mmq_tile_m", 0, 0, INT_MAX));
     out.preferred_mmq_tile_n = static_cast<int>(integer("preferred_mmq_tile_n", 0, 0, INT_MAX));
     out.preferred_vk_gemv_rows = static_cast<int>(integer("preferred_vk_gemv_rows", 0, 0, INT_MAX));

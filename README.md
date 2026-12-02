@@ -6,11 +6,13 @@ English | [简体中文](README.zh-CN.md)
 
 This is a personal research project focused on quantized single-GPU kernels, paged KV caching, and hardware-guided heterogeneous execution, primarily tested on an RTX 5070 Ti Laptop GPU (`sm_120`). It is under active development and not intended as a drop-in production replacement.
 
+The CLI automatically selects available hardware profiles, companion vision projectors, CUDA Graphs, native MTP and CUDA `--fit` placement when applicable. See the [CLI guide](docs/CLI_GUIDE.md) for defaults and overrides. CUDA also supports fused continuous batching for compatible requests; the server provides prefix caching, reasoning replay, thinking budgets and a compaction fallback. Vulkan includes cooperative-matrix prefill and seven KV formats. Availability and incompatibilities depend on backend and model; see the guide for details.
+
 ## Related projects (all WIP)
 
-- [inferpeak](https://github.com/losewayy/inferpeak): Hardware memory-bandwidth, cache, and compute profiler emitting `device_profile.json`.
-- [kernprobe](https://github.com/losewayy/kernprobe): Differential token/logits testing and operator roofline inspection.
-- [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT): ComfyUI extension wrapping `fusionrt_ops` for quantized DiT linear layers and `NVFP4`.
+- inferpeak: Hardware memory-bandwidth, cache, and compute profiler emitting `device_profile.json`.
+- kernprobe: Differential token/logits testing and operator roofline inspection.
+- ComfyUI-FusionRT: ComfyUI extension wrapping `fusionrt_ops` for quantized DiT linear layers and `NVFP4`.
 - `fusionrt-ui` (`fusionrt-web`): Local static web frontend talking directly to `fusionrt serve`.
 
 ## Architecture and implementation
@@ -23,34 +25,88 @@ Scoped to single-GPU consumer hardware, `fusionrt` structures a few core layers 
 
 ## Benchmarks
 
-![fusionrt Decode Throughput](docs/benchmarks_decode.svg)
+![Single-stream decode throughput](docs/benchmarks_decode.svg)
 
-![fusionrt Prefill and Sampling Throughput](docs/benchmarks_prefill_kv.svg)
+![Vulkan KV throughput](docs/benchmarks_prefill_kv.svg)
 
-Measured on a single RTX 5070 Ti Laptop GPU (`sm_120`, 12 GB VRAM, CUDA 13.4, Windows WDDM) using `F16` KV cache, `ubatch=512`, CUDA Graph enabled, and idle-GPU multi-run means. `Qwen3-0.6B` and `Qwen3.5-2B` use `pp2048 / tg64` (3-run means on `main` `0c12d21`); `Gemma 4 E4B/E2B` and `Ternary-Bonsai-2.5-27B` use `pp2048 / tg128` (5-run means on the integrated `0c12d21` codebase); `Qwen3-30B-A3B` (`17.3 GiB` MoE exceeding VRAM) uses `pp512 / tg64` (5-run means, with `llama-bench` using `-fitt 1024 -fitc 2048` at `pp2048 / tg64` while `fusionrt` places experts via `inferpeak` calibration). `Ternary-Bonsai-2.5-27B` is compared against `PrismML llama.cpp` (`43f31f4`); the remaining models are compared against upstream `llama.cpp` (`7874988b4`).
+Measured on 2026-12-02 on Windows WDDM with an RTX 5070 Ti Laptop GPU (12 GB). Each test uses a single inference process. Unless stated otherwise, figures are means of three repetitions, in tokens/s, with F16 KV and ubatch 512. The `bench-model` prefill is a CUDA Graph microbenchmark; it does not activate the default Gemma shared-KV tail row pruning during graph capture. It is not the same measurement as end-to-end `run` prefill. Baselines use `llama-bench` build `7874988b4`, except Bonsai, which uses PrismML `43f31f4`. Both sides use the same prompt and generation lengths, KV types, ubatch and repetition count. CRACK uses automatic layer placement in both engines; their placement and memory budgets differ.
 
-| Model | Baseline | Baseline (tok/s) | `fusionrt` (tok/s) | Delta (prefill / decode) |
-| :--- | :--- | ---: | ---: | :--- |
-| `Qwen3-0.6B` (`Q4_K_M`, `pp2048 / tg64`) | `llama.cpp` `7874988b4` | 20273.42 / 496.89 | 31516.54 / 642.45 | +55.5% / +29.3% |
-| `Qwen3.5-2B` (`Q4_K_M`, GDN, `pp2048 / tg64`) | `llama.cpp` `7874988b4` | 10818.51 / 231.91 | 13939.52 / 299.46 | +28.8% / +29.1% |
-| `Gemma 4 E4B` (`Q4_K_M`, `pp2048 / tg128`) | `llama.cpp` `7874988b4` (`tg64`) | 8054.11 / 106.46 | 5989.54 / 157.89 | -25.6% / +48.3% |
-| `Gemma 4 E2B` (`Q4_K_M`, `pp2048 / tg128`) | `llama.cpp` `7874988b4` (`tg64`) | 18882.58 / 194.21 | 10398.66 / 262.10 | -44.9% / +34.9% |
-| `Qwen3-30B-A3B` (`Q4_K_M`, MoE offload, `pp512 / tg64`) | `llama.cpp` `7874988b4` (`pp2048`) | 647.07 / 32.03 | 184.91 / 41.67 | mixed `pp` / +30.1% decode |
-| `Ternary-Bonsai-2.5-27B` (`PTQ1_0`, `pp2048 / tg128`) | `PrismML llama.cpp` `43f31f4` (`tg64`) | 1215.66 / 62.25 | 1429.27 / 70.52 | +17.6% / +13.3% |
+### Single-stream model throughput
 
-### Extended models, quantization variants, multimodal, and backends (`0c12d21`)
+| Model / quantization | Prompt / generation | llama.cpp prefill / decode | fusionrt prefill / decode |
+| :--- | ---: | ---: | ---: |
+| Gemma 4 E2B Q4_K_M | 2048 / 128 | 22156.48 / 218.17 | 9662.64 / 215.28 |
+| Gemma 4 E4B Q4_K_M | 2048 / 128 | 9454.31 / 123.43 | 5503.79 / 133.87 |
+| Qwen3-0.6B Q4_K_M | 512 / 64 | 27513.50 / 570.39 | 38827.37 / 691.78 |
+| Qwen3-0.6B Q6_K | 512 / 64 | 24647.26 / 491.50 | 31471.84 / 587.46 |
+| Qwen3.5-2B UD-Q4_K_XL | 512 / 64 | 14542.87 / 271.15 | 14474.70 / 300.86 |
+| Qwen3.5-2B Q6_K | 512 / 64 | 12646.81 / 247.37 | 13476.35 / 260.33 |
+| Qwen3VL-4B Q4_K_M | 512 / 64 | 6627.89 / 154.18 | 6601.54 / 168.87 |
+| Ternary-Bonsai PTQ1_0 | 2048 / 128 | 1387.86 / 71.50 | 1290.98 / 70.04 |
+| Qwen3.8-27B CRACK IQ2_M | 512 / 64 | 970.33 / 36.26 | 641.16 / 8.57 |
 
-| Model / Variant | Mode / Backend / KV | Measured Throughput / Parity |
-| :--- | :--- | :--- |
-| `Qwen3VL-4B-Instruct` (`Q4_K_M`) | CUDA `F16` KV (`pp512 / tg64`), `--mmproj-F16 --chatml` | `7306.25 / 194.06 tok/s` mean (`64/64` greedy match vs `llama.cpp`), vision Q&A `537.07 / 138.31 tok/s` |
-| `Qwen3.5-2B` (`Q6_K`, `UD-Q4_K_XL`, `mmproj-F32`) | CUDA `F16` KV (`pp512 / tg64`) & image Q&A | `Q6_K`: `13956.94 / 289.60`, `UD-Q4_K_XL`: `16295.57 / 327.01 tok/s`, `--mmproj`: `286.67 / 188.84 tok/s` |
-| `Qwen3-0.6B` (`Q4_K_M`, all CUDA KV dtypes) | CUDA `pp512 / tg64` 5-run mean & `temp=0.7` GPU Top-K | `F16` `42662 / 768.9`, `K8V4` `42205 / 754.9`, `Q8_0` `41819 / 749.8`, `BF16` `40027 / 739.3`, `FP8` `40406 / 736.6`, `K4V4` `42052 / 730.4`; GPU Top-K `261.93` vs `238.69 tok/s` (`+9.7%`, `128/128`) |
-| `Qwen3-0.6B` (`Q4_K_M`, Vulkan backend) | Vulkan `pp512 / tg64` (`F16`) & `pp128 / tg32` (`Q8_0`/`BF16`/`K8V4`) | `F16`: `22468.67 / 494.70 tok/s`, `Q8_0`: `531.49`, `BF16`: `438.31`, `K8V4`: `420.11 tok/s` |
-| `Gemma 4 E4B` (`Q4_K_M`, Vision & Top-K) | CUDA `--mmproj-F16` & stochastic `temp=0.7 --top-k 40` | Vision Q&A `292.40 / 61.61 tok/s`; GPU Top-K `98.78` vs CPU `82.97 tok/s` (`+19.1%`, `128/128` exact) |
-| `Ternary-Bonsai-2.5-27B` (`MTP-3` & Vision) | `--spec-mtp --draft-tokens 3` (64 tok) & `--mmproj-Q8_0 --chatml` | MTP-3 `89.00` vs AR `78.06 tok/s` (`+14.0%`, `54.2%` accept, `64/64` exact); vision `392.69 / 63.08 tok/s` |
-| `Qwen3-30B-A3B` (`Q4_K_M`, compressed KV) | CUDA `pp512 / tg64` 5-run mean | `Q8_0` KV `185.36 / 41.65 tok/s` (`median 41.82`), `K8V4` KV `188.71 / 41.77 tok/s` |
-| `Clover-35B-A3B-Preview` (`IQ3_S`) | CUDA `--chatml --kv-dtype f16` (16-step cold-expert + prefix graph) | `11.61` prefill / `15.42 tok/s` decode (vs `8.8 tok/s` initial baseline); `--block-diffusion` validated |
-| `Qwen3.8-27B-CRACK-IQ2_M` | WSL2 (`q8_0` KV, 128 ctx / `31.8K`) vs Windows 12 GB WDDM | WSL2 `5.15 tok/s` (`31.8K` `7.74 tok/s`); Legacy Windows all-resident load rejects (effective budget ≈9.10 GiB); CUDA `--fit` can stream trunk layers instead of requiring full residency |
+In a separate real `run` with a 2048-token repeated-word prompt and 16 generated tokens, Gemma E2B default `row-prune=last` measured 6906.24 tok/s versus 5145.08 tok/s with pruning `off` (three independently loaded processes, cold prefill). These are end-to-end prefill measurements and are not the microbenchmark values above.
+
+Native MTP and AR were measured with the same short prompt and 128 generated tokens, three independent runs: Bonsai AR / MTP **73.96 / 75.66 tok/s**, CRACK AR / MTP **8.24 / 9.14 tok/s**. The first AR and MTP output token sequences matched for both models. CRACK streamed 7 layers in the AR run and 10 with MTP. Clover (`IQ3_S/IQ3_XXS`) AR / block diffusion measured **16.24 / 5.86 tok/s**, one run each with 64 generated tokens; its experts are split across CPU and GPU, so bandwidth and placement affect both modes.
+
+The following are `bench-model` K8V4 long-context results. Decode uses a 31,800-token prefix. Qwen3.6 uses mixed CPU/GPU expert placement.
+
+| Model | pp31800 | tg128 after 31800 |
+| :--- | ---: | ---: |
+| Gemma 4 E2B | 3912.1 | 131.31 |
+| Ternary-Bonsai | 1107.98 | 50.86 |
+| Qwen3.6-35B-A3B | 133.6 | 39.27 |
+
+For Qwen3.6, `llama-bench` measured **1015.23 / 52.40 tok/s** for pp31800 / tg128 with a 31800-token prefix, Q8_0 keys, Q4_0 values, ubatch 512 and three repetitions. Its automatic placement differs from FusionRT's CPU/GPU expert split.
+
+### Vulkan KV cache
+
+Qwen3-0.6B Q4_K_M, pp512 / tg64, ubatch 512, three-run means:
+
+| KV | Prefill tok/s | Decode tok/s |
+| :--- | ---: | ---: |
+| F32 | 4347.47 | 458.63 |
+| F16 | 17748.16 | 447.70 |
+| BF16 | 3649.08 | 419.55 |
+| FP8 | 3544.25 | 386.34 |
+| Q8_0 | 3163.94 | 419.12 |
+| K8V4 | 3163.52 | 414.89 |
+| K4V4 | 3056.82 | 421.26 |
+
+In a separate pp512 F16 KV run, the default cooperative-matrix policy measured 20339.54 tok/s prefill; disabling both cooperative-matrix paths measured 2688.88 tok/s. These are separate runs from the KV table.
+
+### Image question answering
+
+One run per model used the same 128×128 color gradient and question, with the matching vision projector and a 64-token output limit. Prefill and decode are tokens/s; vision encoding time is not included in prefill. Each model described colors consistent with the image.
+
+| Model | Prompt tokens | Image tokens | Prefill | Decode |
+| :--- | ---: | ---: | ---: | ---: |
+| Gemma 4 E4B | 99 | 81 | 543.45 | 79.46 |
+| Qwen3.5-2B UD-Q4_K_XL | 33 | 16 | 312.2 | 263.57 |
+| Qwen3.5-2B Q6_K | 33 | 16 | 445.01 | 243.5 |
+| Qwen3VL-4B | 33 | 16 | 449.66 | 163.24 |
+| Ternary-Bonsai | 33 | 16 | 198.51 | 68.53 |
+
+Bonsai described the colors in its reasoning but did not reach a final answer within 64 generated tokens. Qwen3.6 also identified the colors in its reasoning, but did not produce a final answer within 512 generated tokens. Neither is counted as a completed answer.
+
+### HTTP continuous batching
+
+Pending measurement in an environment that permits loopback connections. HTTP aggregate throughput is separate from single-stream throughput above.
+
+| Scenario | Aggregate throughput | Greedy mismatches |
+| :--- | ---: | ---: |
+| Four-slot fused / one-slot serial | Pending | Pending |
+
+### Agent prefix reuse
+
+Multi-turn reasoning replay, compaction, cancellation/retry and background-request cache measurements are pending. Their cached-token rates and prefill times are separate from the throughput measurements above.
+
+| Scenario | Cached tokens | Prefill time |
+| :--- | ---: | ---: |
+| Multi-turn reasoning replay | Pending | Pending |
+| Compaction | Pending | Pending |
+| Cancellation and retry | Pending | Pending |
+| Background request followed by main conversation | Pending | Pending |
 
 ## Scope and current state
 
@@ -68,7 +124,7 @@ Measured on a single RTX 5070 Ti Laptop GPU (`sm_120`, 12 GB VRAM, CUDA 13.4, Wi
 - **Hugging Face checkpoints**: Pass a Safetensors file, a directory with `config.json` and `tokenizer.json`, or its `model.safetensors.index.json` to `--model`. Supported model architectures can use FP16, BF16, FP8 (E4M3/E5M2) and ModelOpt or compressed-tensors NVFP4 weights. FP8 weights with nontrivial scale sidecars are expanded on load.
 - **CUDA prefill row pruning**: The default `FUSIONRT_PREFILL_ROW_PRUNE=last` evaluates only the last row of a proven read-only shared-KV tail. Set `skip` to omit unused chunks without compacting the final chunk, or `off` to disable it. `last` can change last-row logits through different kernel shapes; it does not drop KV writes or disable decode Graphs.
 - **CUDA weight streaming (`--fit`)**: Budget the selected KV dtype and context, then keep as many trunk layers resident as possible. If all layers do not fit, host RAM backs the remaining weights and one reusable CUDA buffer streams them into the usual GPU kernels. Active KV stays on-device; `--host-kv-mb` still applies only to paused slots. Streaming disables CUDA Graph and adds PCIe traffic; without `--fit` the existing load checks are unchanged.
-- **KV cache types**: CUDA and Vulkan GQA accept `--kv-dtype bf16|fp8|k4v4` in addition to `f32|f16|q8_0|k8v4`. `fp8` uses E4M3. The block formats require a head dimension divisible by 32. Host spill and prefix slots still require CUDA.
+- **KV cache types**: CUDA and Vulkan GQA accept `--kv-dtype bf16|fp8|k4v4` in addition to `f32|f16|q8_0|k8v4`. `fp8` uses E4M3. The block formats require a head dimension divisible by 32. Host KV spill requires CUDA; Vulkan supports copy-on-write prefix slots.
 - **Vulkan backend**: Supports quantized decode, cooperative-matrix prefill, GDN, MoE, vision encoding, and speculative decoding (`--backend vulkan`), with a shared GLSL `WeightSample` fallback. INT8 cooperative-matrix prefill for Q8 weights requires a supported 16×16×32 signed INT8 device shape; the FP16 and scalar paths remain available. End-to-end throughput still trails CUDA on large models.
 - **Clover block diffusion**: Use `run --block-diffusion` or `serve --block-diffusion` with the CUDA Clover preview model. `--graph` captures the device-resident preview or its GPU prefix before cold experts; completed blocks still use causal replay. Block diffusion accepts fresh text prompts without image input, speculative decoding, or JSON grammar.
 - **Multimodal & MLA**: CUDA supports Qwen3-VL and Qwen3.5 image prompts with matching Qwen vision projectors, interleaved M-RoPE, and Qwen3-VL DeepStack. CUDA DeepSeek MLA stores a single latent KV plane in F32, F16, or Q8_0 (Q8_0 requires a latent width divisible by 32).

@@ -51,6 +51,7 @@ JsonObject messages_block(const OutputBlock& block, bool done) {
 JsonObject chat_usage(const AgentResult& result) {
     return {{"prompt_tokens", result.input_tokens}, {"completion_tokens", result.output_tokens},
             {"prompt_tokens_details", JsonObject{{"cached_tokens", result.cached_input_tokens}}},
+            {"completion_tokens_details", JsonObject{{"reasoning_tokens", result.reasoning_tokens}}},
             {"total_tokens", result.input_tokens + result.output_tokens}};
 }
 
@@ -116,7 +117,8 @@ JsonObject AgentResponse::responses_body(const char* status) const {
     if (std::string_view(status) != "in_progress") {
         body["usage"] = JsonObject{{"input_tokens", result_.input_tokens},
             {"input_tokens_details", JsonObject{{"cached_tokens", result_.cached_input_tokens}}},
-            {"output_tokens", result_.output_tokens}, {"output_tokens_details", JsonObject{{"reasoning_tokens", 0}}},
+            {"output_tokens", result_.output_tokens},
+            {"output_tokens_details", JsonObject{{"reasoning_tokens", result_.reasoning_tokens}}},
             {"total_tokens", result_.input_tokens + result_.output_tokens}};
         if (std::string_view(status) == "incomplete") {
             body["incomplete_details"] = JsonObject{{"reason", result_.finish == Finish::cancelled ? "cancelled" : "max_output_tokens"}};
@@ -250,11 +252,13 @@ void AgentResponse::call(ToolCall call) {
     }
 }
 
-void AgentResponse::finish(Finish reason, int output_tokens, std::string stop_sequence, JsonObject diagnostics) {
+void AgentResponse::finish(Finish reason, int output_tokens, std::string stop_sequence, JsonObject diagnostics,
+                           int reasoning_tokens) {
     result_.finish = reason;
     result_.stop_sequence = std::move(stop_sequence);
     diagnostics_ = std::move(diagnostics);
     result_.output_tokens = output_tokens;
+    result_.reasoning_tokens = std::clamp(reasoning_tokens, 0, std::max(0, output_tokens));
     close_block();
     if (!event_) return;
     if (protocol_ == Protocol::chat) {

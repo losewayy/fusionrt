@@ -286,7 +286,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                                          int start_pos, bool use_fused, LayerTrace* layer_trace,
                                          OpTrace* op_trace, bool compute_logits, bool save_prefix_checkpoints,
                                          std::span<const InputEmbedding> inputs_embeds,
-                                         const std::atomic_bool* cancel, PrefillReplay* replay, bool allow_row_prune) {
+                                         const std::atomic_bool* cancel, PrefillReplay* replay, bool allow_row_prune,
+                                         int prefix_anchor_tokens) {
     const auto device = ctx.activate();
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
     apply_device_tuning(ctx);
@@ -351,13 +352,22 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     auto& pa = prof_acc();
 
     const int end = start_pos + count;
-    // Keep the nearest page boundaries and space the earlier ones further apart.
+    // Keep the nearest page boundaries and space the earlier ones further apart, plus any pinned prefix anchor.
     constexpr std::array page_offsets{15, 7, 3, 1, 0};
     size_t next_checkpoint = 0;
     const auto checkpoint_after = [&](int position) {
         while (save_prefix_checkpoints && next_checkpoint < page_offsets.size()) {
-            const int boundary = ((end - 1) / kKvPageTokens - page_offsets[next_checkpoint++]) * kKvPageTokens;
-            if (boundary > position) return boundary;
+            const int boundary = ((end - 1) / kKvPageTokens - page_offsets[next_checkpoint]) * kKvPageTokens;
+            if (boundary <= position) {
+                ++next_checkpoint;
+                continue;
+            }
+            if (prefix_anchor_tokens > position && prefix_anchor_tokens < boundary) return prefix_anchor_tokens;
+            ++next_checkpoint;
+            return boundary;
+        }
+        if (save_prefix_checkpoints && prefix_anchor_tokens > position && prefix_anchor_tokens < end) {
+            return prefix_anchor_tokens;
         }
         return end;
     };
@@ -457,7 +467,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         }
         begin += rows;
         if (position + rows == checkpoint && checkpoint < end) {
-            save_prefix_checkpoint(ctx, checkpoint, nullptr);
+            save_prefix_checkpoint(ctx, checkpoint, nullptr, checkpoint == prefix_anchor_tokens);
             checkpoint = checkpoint_after(checkpoint);
         }
         if (pa.enabled) {
@@ -529,36 +539,46 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
                                                  int start_pos, bool use_fused, LayerTrace* layer_trace,
                                                  OpTrace* op_trace, bool save_prefix_checkpoints,
                                                  std::span<const InputEmbedding> inputs_embeds,
-                                                 const std::atomic_bool* cancel, bool allow_row_prune) {
+                                                 const std::atomic_bool* cancel, bool allow_row_prune,
+                                                 int prefix_anchor_tokens) {
     validate_token_ids({token_ids, static_cast<size_t>(count)}, start_pos, weights_.config().vocab_size);
     execute_prefill_chunks(ctx, token_ids, count, start_pos, use_fused, layer_trace, op_trace, true,
-                           save_prefix_checkpoints, inputs_embeds, cancel, nullptr, allow_row_prune);
+                           save_prefix_checkpoints, inputs_embeds, cancel, nullptr, allow_row_prune,
+                           prefix_anchor_tokens);
     HostTensor logits = ctx.download(work_.logits);
     return {logits.data<float>(), logits.data<float>() + weights_.config().vocab_size};
 }
 
-void CudaExecutor::save_prefix_checkpoint(CudaContext& ctx, int tokens, const Tensor* logits) {
+void CudaExecutor::save_prefix_checkpoint(CudaContext& ctx, int tokens, const Tensor* logits, bool pinned) {
     const auto hidden = capture_mtp_hidden_ ? mtp_seed_ : Tensor{};
-    sessions_.save_cuda_checkpoint(ctx, tokens, logits, hidden);
+    sessions_.save_cuda_checkpoint(ctx, tokens, logits, hidden, pinned);
 }
 
 std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vector<int32_t>& prompt,
                                                bool fused, int* prefilled_tokens, LayerTrace* trace,
-                                               OpTrace* op_trace, const std::atomic_bool* cancel) {
+                                               OpTrace* op_trace, const std::atomic_bool* cancel,
+                                               int prefix_anchor_tokens) {
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
     const int length = static_cast<int>(prompt.size());
+    int safe_prefix = 0;
     try {
         using Output = CudaSessionManager::PrefixOutput;
         auto [prefix, checkpoint_pages] = sessions_.prepare_prefix(ctx, prompt, fused,
             trace || op_trace ? Output::recompute_logits : Output::cached_logits,
             work_.logits, capture_mtp_hidden_ ? &mtp_seed_ : nullptr);
+        safe_prefix = prefix;
         if (prefix > 0 && capture_mtp_hidden_) {
             try {
                 ensure_kv(ctx, prefix, length);
             } catch (const KvVramExhausted&) {
                 sessions_.reset_kv_and_state(ctx);
                 prefix = 0;
+                safe_prefix = 0;
             }
+        }
+        if (checkpoint_pages && prefix_anchor_tokens > 0 && prefix_anchor_tokens < length &&
+            prefix == prefix_anchor_tokens && !sessions_.pin_checkpoint(prefix_anchor_tokens)) {
+            save_prefix_checkpoint(ctx, prefix_anchor_tokens, nullptr, true);
         }
         std::vector<float> logits;
         if (prefix == length) {
@@ -569,7 +589,7 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
             const bool measure_prefill = capture_mtp_hidden_ && prefix == 0;
             const auto start = measure_prefill ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             logits = prefill_cuda_impl(ctx, prompt.data() + prefix, length - prefix, prefix, fused,
-                                       trace, op_trace, checkpoint_pages, {}, cancel);
+                                       trace, op_trace, checkpoint_pages, {}, cancel, true, prefix_anchor_tokens);
             if (measure_prefill) sessions_.observe_prefix_prefill(length, std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - start).count());
             save_prefix_checkpoint(ctx, length, &work_.logits);
@@ -577,6 +597,10 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
         sessions_.retain_tokens(prompt, fused);
         if (prefilled_tokens) *prefilled_tokens = length - prefix;
         return logits;
+    } catch (const CudaPrefillCancelled&) {
+        const int rollback_limit = sessions_.gdn().empty() ? safe_prefix : length;
+        sessions_.rollback_to_prefix(ctx, prompt, rollback_limit, fused);
+        throw;
     } catch (...) {
         sessions_.clear_cuda_history();
         throw;

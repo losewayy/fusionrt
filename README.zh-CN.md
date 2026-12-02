@@ -6,11 +6,13 @@
 
 这是一个聚焦单卡显存量化核函数、分页 KV 缓存与硬件成本模型调度的个人研究项目，主要在 RTX 5070 Ti Laptop（`sm_120`）上测试验证。目前仍在持续开发中，不作为开箱即用的生产替代方案。
 
+CLI 会在适用时自动选择硬件画像、配套视觉投影、CUDA Graph、原生 MTP 和 CUDA `--fit` 分层，默认值与覆盖方式见 [参数与自动调度说明书](docs/CLI_GUIDE.md)。CUDA 对兼容请求支持融合连续合批，服务端提供前缀缓存、思维链回传、思考预算和压缩保底。Vulkan 支持协作矩阵预填及七种 KV 格式，具体可用范围和互斥条件见说明书。
+
 ## 关联项目（均处于 WIP 开发阶段）
 
-- [inferpeak](https://github.com/losewayy/inferpeak)：硬件显存带宽、缓存层级与计算吞吐测试工具，导出 `device_profile.json`。
-- [kernprobe](https://github.com/losewayy/kernprobe)：差分数值校验、跨引擎对拍与算子 Roofline 分析工具。
-- [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT)：基于 `fusionrt_ops` 算子库的 ComfyUI 低比特量化与 `NVFP4` DiT 扩展节点。
+- inferpeak：硬件显存带宽、缓存层级与计算吞吐测试工具，导出 `device_profile.json`。
+- kernprobe：差分数值校验、跨引擎对拍与算子 Roofline 分析工具。
+- ComfyUI-FusionRT：基于 `fusionrt_ops` 算子库的 ComfyUI 低比特量化与 `NVFP4` DiT 扩展节点。
 - `fusionrt-ui`（`fusionrt-web`）：直接请求 `fusionrt serve` 的纯静态本地 Web 对话前端。
 
 ## 架构与实现
@@ -23,34 +25,88 @@
 
 ## 实测对比
 
-![fusionrt Decode 吞吐对比](docs/benchmarks_decode.svg)
+![单路解码吞吐](docs/benchmarks_decode.svg)
 
-![fusionrt Prefill 与 GPU Top-K 采样对比](docs/benchmarks_prefill_kv.svg)
+![Vulkan KV 吞吐](docs/benchmarks_prefill_kv.svg)
 
-测试环境：单卡 RTX 5070 Ti Laptop GPU（`sm_120`，12 GB 显存，CUDA 13.4，Windows WDDM），统一使用 `F16` KV、`ubatch=512` 并开启 CUDA Graph（空载均值）。`Qwen3-0.6B` 与 `Qwen3.5-2B` 为 `main`（`0c12d21`）`pp2048 / tg64` 3 次均值，`Gemma 4 E4B/E2B` 与 `Bonsai 27B` 为整合版 `0c12d21` `pp2048 / tg128` 5 次均值，`Qwen3-30B-A3B`（17.3 GiB MoE 超出显存）为 `pp512 / tg64` 5 次均值（对照组 `llama-bench` 用 `-fitt 1024 -fitc 2048` 测 `pp2048 / tg64`，`fusionrt` 使用 `inferpeak` 设备档案自动放置）。`Bonsai PTQ1_0` 对照带三元核分支的 `PrismML llama.cpp`（`43f31f4`），其余模型对照标准 `llama.cpp`（`7874988b4`）。
+2026-12-02 在 Windows WDDM、RTX 5070 Ti Laptop GPU（12 GB）上实测，每次只运行一个推理进程。除非另有说明，数字为三次均值，单位为 token/s，使用 F16 KV、ubatch 512。`bench-model` 的预填是 CUDA Graph 微基准，图捕获期间不会触发 Gemma 默认的共享 KV 尾部行裁剪，不能当成真实 `run` 的预填速度。基线使用 `llama-bench` `7874988b4`，Bonsai 使用 PrismML `43f31f4`，两边的提示词和生成长度、KV 类型、ubatch、重复次数一致。CRACK 两边均自动分层，但分层与显存预算不同。
 
-| 模型与测项 | 对照版本 | 对照成绩（tok/s） | `fusionrt`（tok/s） | 差异（prefill / decode） |
-| :--- | :--- | ---: | ---: | :--- |
-| `Qwen3-0.6B`（`Q4_K_M`，`pp2048 / tg64`） | `llama.cpp` `7874988b4` | 20273.42 / 496.89 | 31516.54 / 642.45 | +55.5% / +29.3% |
-| `Qwen3.5-2B`（`Q4_K_M`，GDN，`pp2048 / tg64`） | `llama.cpp` `7874988b4` | 10818.51 / 231.91 | 13939.52 / 299.46 | +28.8% / +29.1% |
-| `Gemma 4 E4B`（`Q4_K_M`，`pp2048 / tg128`） | `llama.cpp` `7874988b4`（`tg64`） | 8054.11 / 106.46 | 5989.54 / 157.89 | -25.6% / +48.3% |
-| `Gemma 4 E2B`（`Q4_K_M`，`pp2048 / tg128`） | `llama.cpp` `7874988b4`（`tg64`） | 18882.58 / 194.21 | 10398.66 / 262.10 | -44.9% / +34.9% |
-| `Qwen3-30B-A3B`（`Q4_K_M`，MoE 卸载，`pp512 / tg64`） | `llama.cpp` `7874988b4`（`pp2048`） | 647.07 / 32.03 | 184.91 / 41.67 | 口径不同 / +30.1% decode |
-| `Ternary-Bonsai-2.5-27B`（`PTQ1_0`，`pp2048 / tg128`） | `PrismML llama.cpp` `43f31f4`（`tg64`） | 1215.66 / 62.25 | 1429.27 / 70.52 | +17.6% / +13.3% |
+### 整模单路吞吐
 
-### 扩展模型、量化变体、多模态与多后端实测（`0c12d21`）
+| 模型 / 量化 | 提示词 / 生成 | llama.cpp 预填 / 解码 | fusionrt 预填 / 解码 |
+| :--- | ---: | ---: | ---: |
+| Gemma 4 E2B Q4_K_M | 2048 / 128 | 22156.48 / 218.17 | 9662.64 / 215.28 |
+| Gemma 4 E4B Q4_K_M | 2048 / 128 | 9454.31 / 123.43 | 5503.79 / 133.87 |
+| Qwen3-0.6B Q4_K_M | 512 / 64 | 27513.50 / 570.39 | 38827.37 / 691.78 |
+| Qwen3-0.6B Q6_K | 512 / 64 | 24647.26 / 491.50 | 31471.84 / 587.46 |
+| Qwen3.5-2B UD-Q4_K_XL | 512 / 64 | 14542.87 / 271.15 | 14474.70 / 300.86 |
+| Qwen3.5-2B Q6_K | 512 / 64 | 12646.81 / 247.37 | 13476.35 / 260.33 |
+| Qwen3VL-4B Q4_K_M | 512 / 64 | 6627.89 / 154.18 | 6601.54 / 168.87 |
+| Ternary-Bonsai PTQ1_0 | 2048 / 128 | 1387.86 / 71.50 | 1290.98 / 70.04 |
+| Qwen3.8-27B CRACK IQ2_M | 512 / 64 | 970.33 / 36.26 | 641.16 / 8.57 |
 
-| 模型 / 变体 | 模式 / 后端 / KV | 实测吞吐与一致性 |
-| :--- | :--- | :--- |
-| `Qwen3VL-4B-Instruct`（`Q4_K_M`） | CUDA `F16` KV（`pp512 / tg64`）、`--mmproj-F16 --chatml` | 均值 `7306.25 / 194.06 tok/s`（与 `llama.cpp` 贪心 64/64 一致），看图问答 `537.07 / 138.31 tok/s` |
-| `Qwen3.5-2B`（`Q6_K`、`UD-Q4_K_XL`、`mmproj-F32`） | CUDA `F16` KV（`pp512 / tg64`）与图文问答 | `Q6_K`：`13956.94 / 289.60`，`UD-Q4_K_XL`：`16295.57 / 327.01 tok/s`，`--mmproj`：`286.67 / 188.84 tok/s` |
-| `Qwen3-0.6B`（`Q4_K_M`，全 CUDA KV） | CUDA `pp512 / tg64` 5 次均值与 `temp=0.7` GPU Top-K | `F16` `42662 / 768.9`、`K8V4` `42205 / 754.9`、`Q8_0` `41819 / 749.8`、`BF16` `40027 / 739.3`、`FP8` `40406 / 736.6`、`K4V4` `42052 / 730.4`；GPU Top-K `261.93` 对 `238.69 tok/s`（`+9.7%`，128/128） |
-| `Qwen3-0.6B`（`Q4_K_M`，Vulkan 后端） | Vulkan `pp512 / tg64`（`F16`）与 `pp128 / tg32`（`Q8_0`/`BF16`/`K8V4`） | `F16`：`22468.67 / 494.70 tok/s`，`Q8_0`：`531.49`、`BF16`：`438.31`、`K8V4`：`420.11 tok/s` |
-| `Gemma 4 E4B`（`Q4_K_M`，多模态与 Top-K） | CUDA `--mmproj-F16` 与随机采样 `temp=0.7 --top-k 40` | 看图问答 `292.40 / 61.61 tok/s`；GPU Top-K `98.78` 对 CPU 回传 `82.97 tok/s`（`+19.1%`，128/128 一致） |
-| `Ternary-Bonsai-2.5-27B`（`MTP-3` 与多模态） | `--spec-mtp --draft-tokens 3`（64 tok）与 `--mmproj-Q8_0 --chatml` | MTP-3 `89.00` 对 AR `78.06 tok/s`（`+14.0%`，接受率 `54.2%`，64/64 一致）；图文 `392.69 / 63.08 tok/s` |
-| `Qwen3-30B-A3B`（`Q4_K_M`，压缩 KV） | CUDA `pp512 / tg64` 5 次均值 | `Q8_0` KV `185.36 / 41.65 tok/s`（中位 `41.82`），`K8V4` KV `188.71 / 41.77 tok/s` |
-| `Clover-35B-A3B-Preview`（`IQ3_S`） | CUDA `--chatml --kv-dtype f16`（16 步冷专家 + 前缀图） | prefill `11.61` / decode `15.42 tok/s`（原版 8.8 tok/s）；`--block-diffusion` CUDA 与 HTTP 已验证 |
-| `Qwen3.8-27B-CRACK-IQ2_M` | WSL2（`q8_0` KV，128 ctx / `31.8K`）与 Windows 12 GB WDDM | WSL2 `5.15 tok/s`（`31.8K` 前缀 `7.74 tok/s`）；Windows 预算 9.77 GiB 小于所需 10.17 GiB 时全驻留加载会拒载；CUDA `--fit` 可改用主干分层卸载 |
+另用真实 `run` 测试 Gemma E2B：2048 token 重复词提示词、生成 16 token，默认 `row-prune=last` 的预填均值为 6906.24 tok/s，关闭裁剪为 5145.08 tok/s。每次独立加载进程，包含冷启动预填开销，与上表微基准不是同一口径。
+
+原生 MTP 与 AR 使用相同短提示词、生成 128 token，各独立运行三次：Bonsai AR / MTP 为 **73.96 / 75.66 tok/s**，CRACK 为 **8.24 / 9.14 tok/s**。两模型第一轮 AR 与 MTP 输出 token 序列一致。CRACK 的 AR 流式加载 7 层，MTP 流式加载 10 层。Clover（`IQ3_S/IQ3_XXS`）AR / 块扩散分别为 **16.24 / 5.86 tok/s**，各测一次、生成 64 token；专家分布在 CPU 和 GPU，带宽及驻留分布会影响两种模式。
+
+下表是 `bench-model` 的 K8V4 长上下文结果，解码使用 31800 token 前缀。Qwen3.6 的专家混合驻留于 CPU 和 GPU。
+
+| 模型 | pp31800 | 31800 前缀后 tg128 |
+| :--- | ---: | ---: |
+| Gemma 4 E2B | 3912.1 | 131.31 |
+| Ternary-Bonsai | 1107.98 | 50.86 |
+| Qwen3.6-35B-A3B | 133.6 | 39.27 |
+
+Qwen3.6 的 `llama-bench` 对照为 **1015.23 / 52.40 tok/s**，分别对应 pp31800 和 31800 token 前缀后的 tg128，使用 Q8_0 Key、Q4_0 Value、ubatch 512、重复三次。其自动分层与 FusionRT 的 CPU/GPU 专家分布不同。
+
+### Vulkan KV 缓存
+
+Qwen3-0.6B Q4_K_M，pp512 / tg64，ubatch 512，三次均值：
+
+| KV | 预填 tok/s | 解码 tok/s |
+| :--- | ---: | ---: |
+| F32 | 4347.47 | 458.63 |
+| F16 | 17748.16 | 447.70 |
+| BF16 | 3649.08 | 419.55 |
+| FP8 | 3544.25 | 386.34 |
+| Q8_0 | 3163.94 | 419.12 |
+| K8V4 | 3163.52 | 414.89 |
+| K4V4 | 3056.82 | 421.26 |
+
+另一次 F16 KV、pp512 对照中，默认协作矩阵策略的预填为 20339.54 tok/s，关闭两种协作矩阵路径后为 2688.88 tok/s。这组与上面的 KV 表是独立测试。
+
+### 看图问答
+
+每个模型用相同的 128×128 彩色渐变图和问题，各测一次，加载对应视觉投影，输出上限 64 token。预填和解码单位是 token/s，预填不包含视觉编码耗时。表中模型对颜色的描述与图片一致。
+
+| 模型 | 提示词 token | 图像 token | 预填 | 解码 |
+| :--- | ---: | ---: | ---: | ---: |
+| Gemma 4 E4B | 99 | 81 | 543.45 | 79.46 |
+| Qwen3.5-2B UD-Q4_K_XL | 33 | 16 | 312.2 | 263.57 |
+| Qwen3.5-2B Q6_K | 33 | 16 | 445.01 | 243.5 |
+| Qwen3VL-4B | 33 | 16 | 449.66 | 163.24 |
+| Ternary-Bonsai | 33 | 16 | 198.51 | 68.53 |
+
+Bonsai 在思考内容中描述了颜色，但生成 64 token 后还未给出最终回答。Qwen3.6 也在思考内容中识别出颜色，但生成 512 token 后仍未给出最终回答，两者都不算完整回答。
+
+### HTTP 连续合批
+
+待在允许本机回环连接的环境中实测。HTTP 多请求总吞吐与上面的单路吞吐分开统计。
+
+| 场景 | 总吞吐 | 贪心输出不一致数 |
+| :--- | ---: | ---: |
+| 四槽融合 / 单槽串行 | 待测 | 待测 |
+
+### Agent 前缀复用
+
+多轮思维链回传、压缩、取消后重试及后台请求的缓存测试尚待完成。缓存命中和预填耗时与上面的吞吐分开统计。
+
+| 场景 | 缓存 token 数 | 预填耗时 |
+| :--- | ---: | ---: |
+| 多轮思维链回传 | 待测 | 待测 |
+| 压缩 | 待测 | 待测 |
+| 取消后重试 | 待测 | 待测 |
+| 后台请求后恢复主对话 | 待测 | 待测 |
 
 ## 支持范围与当前状态
 
@@ -66,7 +122,7 @@
 
 - **新增权重格式**：GGUF 的 `IQ1_S`、`IQ1_M`、`Q8_K`、`F8_E4M3` 和 `NVFP4` 接入共享权重解码。CUDA 使用通用 GEMV/MMQ 执行压缩的 LLM NVFP4 权重。
 - **Hugging Face 权重**：`--model` 可传 Safetensors 单文件、含 `config.json` 和 `tokenizer.json` 的目录，或目录内的 `model.safetensors.index.json`。已支持的模型架构可加载 FP16、BF16、FP8（E4M3/E5M2）和 ModelOpt 或 compressed-tensors 的 NVFP4 权重。附带非平凡缩放系数的 FP8 权重会在加载时展开。
-- **KV 缓存类型**：CUDA 和 Vulkan 的 GQA 除 `f32|f16|q8_0|k8v4` 外，也接受 `--kv-dtype bf16|fp8|k4v4`。`fp8` 使用 E4M3。分块量化类型要求头维能被 32 整除。主机内存换出和前缀槽仍需要 CUDA。
+- **KV 缓存类型**：CUDA 和 Vulkan 的 GQA 除 `f32|f16|q8_0|k8v4` 外，也接受 `--kv-dtype bf16|fp8|k4v4`。`fp8` 使用 E4M3。分块量化类型要求头维能被 32 整除。主机内存换出需要 CUDA，Vulkan 支持写时复制前缀槽。
 - **Vulkan 后端**：支持紧凑量化解码、协同矩阵预填、分块 GDN、MoE、视觉编码和投机解码（`--backend vulkan`），并已将 GLSL 兜底解码统一为 `WeightSample` 整数合同。Q8 权重的 INT8 协同矩阵预填要求设备支持有符号 INT8 的 16×16×32 形状，不支持时可走 FP16 或标量路径，大模型吞吐仍低于 CUDA。
 - **CUDA 预填行裁剪**：默认 `FUSIONRT_PREFILL_ROW_PRUNE=last`，经依赖验证的只读共享 KV 尾部只计算最后一行。`skip` 只跳过不需要输出的块，`off` 关闭裁剪。`last` 改变算子形状，末行 logits 可能不同，但不省略 KV 写入，也不关闭解码 Graph。
 - **CUDA 分层卸载（`--fit`）**：预留 KV 后尽量让主干层常驻 GPU，其余层由主机内存供给并顺序上传。实际分层时关闭 CUDA Graph；活跃 KV 仍留在设备上。
@@ -104,6 +160,8 @@ cmake --build build -j
 ```
 
 ## 使用示例
+
+完整的参数默认值、开箱即用自动调度规则与覆盖开关见 [参数与自动调度说明书](docs/CLI_GUIDE.md)。
 
 ```bash
 ./build/fusionrt inspect --model /path/to/model.gguf

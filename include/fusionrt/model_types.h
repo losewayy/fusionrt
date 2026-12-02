@@ -219,6 +219,7 @@ struct ModelMemory {
     size_t host_kv_bytes = 0;
     int host_kv_pages = 0;
     size_t ssm_bytes = 0;
+    size_t host_ssm_bytes = 0;
     size_t persistent_bytes = 0;
     std::map<DType, size_t> weight_bytes;
     size_t host_weight_bytes = 0;

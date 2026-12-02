@@ -170,6 +170,13 @@ void test_agent_protocols() {
     check(chat.choice == Choice::named && chat.tool_name == "calc" && chat.stream_usage &&
           chat.messages[0].role == Role::system && std::get<ToolResult>(chat.messages.back().content[0]).name == "calc",
           "Chat maps developer, named choice and tool result");
+    const auto chat_replayed = parse(R"({
+        "messages":[{"role":"system","content":"Be concise"},
+            {"role":"user","content":"Calculate"},
+            {"role":"assistant","reasoning_content":"hidden thought","content":"Checking",
+             "tool_calls":[{"type":"function","id":"a","function":{"name":"calc","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"a","content":"391"}]
+    })", Protocol::chat);
     const auto responses = parse(R"({"instructions":"Be concise","max_output_tokens":64,"input":[
         {"role":"user","content":[{"type":"input_text","text":"Calculate"}]},
         {"type":"reasoning","id":"rs_b","summary":[],"content":[{"type":"reasoning_text","text":"hidden thought"}]},
@@ -187,13 +194,15 @@ void test_agent_protocols() {
     check(std::get<ToolResult>(anthropic.messages.back().content[0]).is_error, "Messages preserves tool failure");
     BpeTokenizer tokenizer;
     tokenizer.init_byte_fallback();
-    for (const auto* request : {&responses, &anthropic}) {
+    for (const auto* request : {&chat_replayed, &responses, &anthropic}) {
         const auto rendered = render_prompt(*request, tokenizer);
-        check(request->messages.size() == 4 && request->messages[2].content.size() == 2 &&
-              std::holds_alternative<ToolCall>(request->messages[2].content[1]) &&
-              rendered.text.find("Checking") != std::string::npos && rendered.text.find("<tool_call>") != std::string::npos &&
-              rendered.text.find("<tool_response>") != std::string::npos && rendered.text.find("hidden thought") == std::string::npos,
-              "Echoed reasoning keeps assistant text, tools and tool results");
+        check(request->messages.size() == 4 && request->messages[2].content.size() == 3 &&
+              std::get<Thought>(request->messages[2].content[0]).text == "hidden thought" &&
+              std::get<std::string>(request->messages[2].content[1]) == "Checking" &&
+              std::holds_alternative<ToolCall>(request->messages[2].content[2]) &&
+              rendered.text.find("<think>\nhidden thought\n</think>\nChecking\n<tool_call>") != std::string::npos &&
+              rendered.text.find("<tool_response>") != std::string::npos,
+              "Echoed reasoning replays thought before assistant text, tools and tool results");
     }
     bool rejected = false;
     try {
@@ -474,6 +483,397 @@ void test_agent_reasoning() {
             }
         }
     }
+    struct TokenizerFixture {
+        std::string path = "test-agent-reasoning-qwen35.gguf";
+        ~TokenizerFixture() { std::error_code ec; std::filesystem::remove(path, ec); }
+    } tok_fixture;
+    std::vector<std::string> vocab{"<pad>", "<bos>", "<|im_end|>", "<|im_start|>", "<think>", "</think>"};
+    for (int b = 33; b <= 126; ++b) vocab.emplace_back(1, static_cast<char>(b));
+    vocab.push_back("\xC4\xA0");
+    vocab.push_back("\xC4\x8A");
+    vocab.push_back("\xC4\x8A\xC4\x8A");
+    for (const char* tmpl : {
+        "{{ '<|im_start|><|im_end|>' }}{% if enable_thinking is true %}{{- '<think>\\n' }}{% endif %}",
+        "{{ '<|im_start|><|im_end|>' }}{% if enable_thinking is false %}{{- '<think>\\n\\n</think>\\n\\n' }}{% else %}{{- '<think>\\n' }}{% endif %}"
+    }) {
+        const std::map<std::string, GgufMetaValue> meta{
+            {"general.architecture", std::string("qwen35")},
+            {"tokenizer.ggml.model", std::string("gpt2")},
+            {"tokenizer.ggml.pre", std::string("qwen35")},
+            {"tokenizer.ggml.tokens", vocab},
+            {"tokenizer.ggml.bos_token_id", uint32_t{1}},
+            {"tokenizer.ggml.eos_token_id", uint32_t{2}},
+            {"tokenizer.chat_template", std::string(tmpl)}
+        };
+        std::string err;
+        GgufFile gguf;
+        BpeTokenizer qwen_tok;
+        if (!GgufFile::write_v3(tok_fixture.path, meta, {}, &err) ||
+            !gguf.load(tok_fixture.path, &err) || !qwen_tok.load_from_gguf(gguf))
+            throw std::runtime_error("Qwen3.5 reasoning replay tokenizer fixture failed: " + err);
+        const auto turn1_req = parse_request(JsonValue::parse(
+            R"({"messages":[{"role":"user","content":"2+2?"}]})").as_object(), Protocol::chat);
+        const auto turn1_prompt = render_prompt(turn1_req, qwen_tok);
+        check(turn1_prompt.open_thought && turn1_prompt.text.ends_with("<|im_start|>assistant\n<think>\n"),
+              "Qwen3.5/Qwen3.6 templates open <think>\\n on generation");
+        const std::string generated_raw = "Let me add.\n</think>\n\n4";
+        const auto turn1_tokens = qwen_tok.encode(turn1_prompt.text + generated_raw, false);
+
+        for (const auto protocol : {Protocol::chat, Protocol::responses, Protocol::messages}) {
+            AgentResponse resp(protocol, "r1", "model", 0, false);
+            resp.start(static_cast<int>(turn1_tokens.size()));
+            ToolParser parser(turn1_req, turn1_prompt,
+                [&](std::string_view t) { resp.text(t); },
+                [&](ToolCall c) { resp.call(std::move(c)); },
+                [&](std::string_view t) { resp.thought(t); });
+            parser.push(generated_raw);
+            parser.finish();
+            resp.finish(Finish::stop, 8);
+            const auto body = resp.body().as_object();
+
+            JsonObject turn2_obj;
+            if (protocol == Protocol::chat) {
+                const auto& msg = body.at("choices").as_array()[0].as_object().at("message").as_object();
+                turn2_obj = JsonObject{{"messages", JsonArray{
+                    JsonObject{{"role", "user"}, {"content", "2+2?"}},
+                    msg,
+                    JsonObject{{"role", "user"}, {"content", "+3?"}}
+                }}};
+            } else if (protocol == Protocol::responses) {
+                JsonArray input{JsonObject{{"role", "user"}, {"content", "2+2?"}}};
+                for (const auto& item : body.at("output").as_array()) input.push_back(item);
+                input.push_back(JsonObject{{"role", "user"}, {"content", "+3?"}});
+                turn2_obj = JsonObject{{"input", std::move(input)}};
+            } else {
+                turn2_obj = JsonObject{{"messages", JsonArray{
+                    JsonObject{{"role", "user"}, {"content", "2+2?"}},
+                    JsonObject{{"role", "assistant"}, {"content", body.at("content")}},
+                    JsonObject{{"role", "user"}, {"content", "+3?"}}
+                }}};
+            }
+            const auto turn2_req = parse_request(turn2_obj, protocol);
+            const auto turn2_prompt = render_prompt(turn2_req, qwen_tok);
+            const auto turn2_tokens = qwen_tok.encode(turn2_prompt.text, false);
+            check(turn2_tokens.size() > turn1_tokens.size() &&
+                  std::equal(turn1_tokens.begin(), turn1_tokens.end(), turn2_tokens.begin()),
+                  "Turn 2 replayed prompt must match Turn 1 token sequence prefix identically");
+        }
+    }
+
+    // Protocol parsing for thinking toggle & budget across all 3 protocols.
+    {
+        auto parse = [](const char* json, Protocol protocol) {
+            return parse_request(JsonValue::parse(json).as_object(), protocol);
+        };
+        auto check_mode = [&](const char* json, Protocol protocol, ThinkingMode mode, int budget, const char* label) {
+            const auto req = parse(json, protocol);
+            if (req.generation.thinking_mode != mode || req.generation.thinking_budget != budget) {
+                throw std::runtime_error(std::string("Thinking parsing mismatch: ") + label);
+            }
+        };
+        auto check_rejected = [&](const char* json, Protocol protocol, const char* label) {
+            bool bad = false;
+            try { (void)parse(json, protocol); }
+            catch (const std::invalid_argument&) { bad = true; }
+            if (!bad) throw std::runtime_error(std::string("Expected invalid_argument: ") + label);
+        };
+
+        const char* chat_base = R"("messages":[{"role":"user","content":"hi"}])";
+        auto chat_json = [&](const std::string& extra) {
+            return std::string("{") + chat_base + (extra.empty() ? "" : "," + extra) + "}";
+        };
+        check_mode(chat_json("").c_str(), Protocol::chat, ThinkingMode::auto_default, 0, "chat default");
+        check_mode(chat_json(R"("reasoning_effort":null,"thinking_budget":null,"enable_thinking":null,"chat_template_kwargs":null,"reasoning":null)").c_str(),
+                   Protocol::chat, ThinkingMode::auto_default, 0, "chat null fields ignored");
+        check_mode(chat_json(R"("reasoning_effort":"none")").c_str(), Protocol::chat, ThinkingMode::disabled, 0, "chat effort none");
+        check_mode(chat_json(R"("reasoning_effort":"off")").c_str(), Protocol::chat, ThinkingMode::disabled, 0, "chat effort off");
+        check_mode(chat_json(R"("reasoning_effort":"minimal")").c_str(), Protocol::chat, ThinkingMode::enabled, 256, "chat effort minimal");
+        check_mode(chat_json(R"("reasoning_effort":"low")").c_str(), Protocol::chat, ThinkingMode::enabled, 1024, "chat effort low");
+        check_mode(chat_json(R"("reasoning_effort":"medium")").c_str(), Protocol::chat, ThinkingMode::enabled, 4096, "chat effort medium");
+        check_mode(chat_json(R"("reasoning_effort":"high")").c_str(), Protocol::chat, ThinkingMode::enabled, 12288, "chat effort high");
+        check_mode(chat_json(R"("reasoning_effort":"xhigh")").c_str(), Protocol::chat, ThinkingMode::enabled, 0, "chat effort xhigh");
+        check_mode(chat_json(R"("reasoning_effort":"max")").c_str(), Protocol::chat, ThinkingMode::enabled, 0, "chat effort max");
+        check_mode(chat_json(R"("enable_thinking":false)").c_str(), Protocol::chat, ThinkingMode::disabled, 0, "chat enable_thinking false");
+        check_mode(chat_json(R"("enable_thinking":true)").c_str(), Protocol::chat, ThinkingMode::enabled, 0, "chat enable_thinking true");
+        check_mode(chat_json(R"("chat_template_kwargs":{"enable_thinking":false})").c_str(), Protocol::chat, ThinkingMode::disabled, 0, "chat kwargs false");
+        check_mode(chat_json(R"("chat_template_kwargs":{"enable_thinking":true})").c_str(), Protocol::chat, ThinkingMode::enabled, 0, "chat kwargs true");
+        check_mode(chat_json(R"("reasoning":{"effort":"low"})").c_str(), Protocol::chat, ThinkingMode::enabled, 1024, "chat reasoning.effort low");
+        check_mode(chat_json(R"("reasoning":{"enabled":false})").c_str(), Protocol::chat, ThinkingMode::disabled, 0, "chat reasoning.enabled false");
+        check_mode(chat_json(R"("reasoning":{"effort":"high","enabled":false})").c_str(), Protocol::chat, ThinkingMode::disabled, 0, "chat reasoning disable overrides effort");
+        check_mode(chat_json(R"("thinking_budget":512)").c_str(), Protocol::chat, ThinkingMode::enabled, 512, "chat thinking_budget");
+        check_mode(chat_json(R"("thinking_token_budget":768)").c_str(), Protocol::chat, ThinkingMode::enabled, 768, "chat thinking_token_budget");
+        check_mode(chat_json(R"("thinking_budget_tokens":1536)").c_str(), Protocol::chat, ThinkingMode::enabled, 1536, "chat thinking_budget_tokens");
+        check_mode(chat_json(R"("thinking_budget":0)").c_str(), Protocol::chat, ThinkingMode::disabled, 0, "chat thinking_budget 0");
+        check_mode(chat_json(R"("enable_thinking":true,"thinking_budget":640)").c_str(), Protocol::chat, ThinkingMode::enabled, 640, "chat enable_thinking + budget");
+        check_mode(chat_json(R"("reasoning_effort":"low","thinking_budget":2048)").c_str(), Protocol::chat, ThinkingMode::enabled, 2048, "chat explicit budget overrides effort");
+        check_rejected(chat_json(R"("reasoning_effort":"bogus")").c_str(), Protocol::chat, "chat invalid reasoning_effort");
+        check_rejected(chat_json(R"("thinking_budget":-1)").c_str(), Protocol::chat, "chat negative budget");
+
+        check_mode(R"({"input":"hi","reasoning":{"effort":"medium","summary":"auto"}})",
+                   Protocol::responses, ThinkingMode::enabled, 4096, "responses reasoning effort medium");
+        check_mode(R"({"input":"hi","reasoning":{"effort":"none"}})",
+                   Protocol::responses, ThinkingMode::disabled, 0, "responses reasoning effort none");
+        check_mode(R"({"input":"hi","reasoning":{"budget_tokens":900}})",
+                   Protocol::responses, ThinkingMode::enabled, 900, "responses reasoning budget_tokens");
+        check_mode(R"({"input":"hi","reasoning":{"effort":"high","budget_tokens":320}})",
+                   Protocol::responses, ThinkingMode::enabled, 320, "responses reasoning budget overrides effort");
+        check_mode(R"({"input":"hi","reasoning":{"budget_tokens":0}})",
+                   Protocol::responses, ThinkingMode::disabled, 0, "responses reasoning budget 0");
+        check_rejected(R"({"input":"hi","reasoning":"low"})", Protocol::responses, "responses non-object reasoning");
+
+        check_mode(R"({"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"disabled"}})",
+                   Protocol::messages, ThinkingMode::disabled, 0, "messages disabled");
+        check_mode(R"({"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled"}})",
+                   Protocol::messages, ThinkingMode::enabled, 0, "messages enabled unlimited");
+        check_mode(R"({"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":1800}})",
+                   Protocol::messages, ThinkingMode::enabled, 1800, "messages enabled budget");
+        check_mode(R"({"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"adaptive"}})",
+                   Protocol::messages, ThinkingMode::enabled, 0, "messages adaptive");
+        check_mode(R"({"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"adaptive","budget_tokens":2400}})",
+                   Protocol::messages, ThinkingMode::enabled, 2400, "messages adaptive budget");
+        check_rejected(R"({"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"invalid"}})",
+                       Protocol::messages, "messages invalid thinking type");
+
+        // Disabled thinking closes Qwen3.5/Bonsai <think>\n cleanly and leaves non-thinking templates untouched.
+        const std::map<std::string, GgufMetaValue> qwen_meta{
+            {"general.architecture", std::string("qwen35")},
+            {"tokenizer.ggml.model", std::string("gpt2")},
+            {"tokenizer.ggml.pre", std::string("qwen35")},
+            {"tokenizer.ggml.tokens", vocab},
+            {"tokenizer.ggml.bos_token_id", uint32_t{1}},
+            {"tokenizer.ggml.eos_token_id", uint32_t{2}},
+            {"tokenizer.chat_template", std::string("{{ '<|im_start|><|im_end|>' }}{% if enable_thinking is true %}{{- '<think>\\n' }}{% endif %}")}
+        };
+        const std::map<std::string, GgufMetaValue> plain_chatml_meta{
+            {"general.architecture", std::string("qwen2")},
+            {"tokenizer.ggml.model", std::string("gpt2")},
+            {"tokenizer.ggml.pre", std::string("qwen2")},
+            {"tokenizer.ggml.tokens", vocab},
+            {"tokenizer.ggml.bos_token_id", uint32_t{1}},
+            {"tokenizer.ggml.eos_token_id", uint32_t{2}},
+            {"tokenizer.chat_template", std::string("{{ '<|im_start|><|im_end|>' }}")}
+        };
+        std::string err;
+        BpeTokenizer qwen_tok, plain_tok;
+        {
+            GgufFile gguf_q;
+            if (!GgufFile::write_v3(tok_fixture.path, qwen_meta, {}, &err) ||
+                !gguf_q.load(tok_fixture.path, &err) || !qwen_tok.load_from_gguf(gguf_q))
+                throw std::runtime_error("Qwen3.5 thinking disable fixture failed: " + err);
+        }
+        {
+            GgufFile gguf_p;
+            if (!GgufFile::write_v3(tok_fixture.path, plain_chatml_meta, {}, &err) ||
+                !gguf_p.load(tok_fixture.path, &err) || !plain_tok.load_from_gguf(gguf_p))
+                throw std::runtime_error("Plain ChatML fixture failed: " + err);
+        }
+
+        const auto disabled_req = parse(
+            R"({"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"2+2?"}],
+                "tools":[{"type":"function","function":{"name":"calc","parameters":{"type":"object"}}}],
+                "reasoning_effort":"none"})",
+            Protocol::chat);
+        const auto qwen_disabled = render_prompt(disabled_req, qwen_tok);
+        check(!qwen_disabled.open_thought && qwen_disabled.text.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n"),
+              "Disabled thinking must close <think>\\n with \\n</think>\\n");
+        AgentResponse disabled_resp(Protocol::chat, "d1", "model", 0, false);
+        disabled_resp.start(10);
+        ToolParser disabled_parser(disabled_req, qwen_disabled,
+            [&](std::string_view t) { disabled_resp.text(t); },
+            [&](ToolCall c) { disabled_resp.call(std::move(c)); },
+            [&](std::string_view t) { disabled_resp.thought(t); });
+        disabled_parser.push("4");
+        disabled_parser.finish();
+        disabled_resp.finish(Finish::stop, 1);
+        const auto dbody = disabled_resp.body().as_object();
+        const auto& dmsg = dbody.at("choices").as_array()[0].as_object().at("message").as_object();
+        check(!dmsg.contains("reasoning_content") && dmsg.at("content").as_string() == "4",
+              "Disabled thinking puts direct answer in content with empty reasoning_content");
+
+        const auto plain_default = render_prompt(parse(
+            R"({"messages":[{"role":"user","content":"2+2?"}]})", Protocol::chat), plain_tok);
+        const auto plain_disabled = render_prompt(disabled_req, plain_tok);
+        check(!plain_disabled.open_thought && plain_disabled.text.find("</think>") == std::string::npos &&
+              plain_default.text.ends_with("<|im_start|>assistant\n"),
+              "Non-thinking templates must remain untouched when thinking is disabled");
+
+        // system_prefix_chars aligns cleanly across Turn 1 and simulated /compact Turn 2.
+        const auto compact_t1_req = parse(R"({
+            "messages":[{"role":"system","content":"System instructions."},
+                        {"role":"user","content":"Turn 1"},
+                        {"role":"assistant","content":"Reply 1"},
+                        {"role":"user","content":"Turn 2"}],
+            "tools":[{"type":"function","function":{"name":"calc","parameters":{"type":"object"}}}]
+        })", Protocol::chat);
+        const auto compact_t2_req = parse(R"({
+            "messages":[{"role":"system","content":"System instructions."},
+                        {"role":"user","content":"Summary of turns.\nNew query"}],
+            "tools":[{"type":"function","function":{"name":"calc","parameters":{"type":"object"}}}]
+        })", Protocol::chat);
+        const auto t1_prompt = render_prompt(compact_t1_req, qwen_tok);
+        const auto t2_prompt = render_prompt(compact_t2_req, qwen_tok);
+        check(t1_prompt.system_prefix_chars > 0 &&
+              t1_prompt.system_prefix_chars == t2_prompt.system_prefix_chars &&
+              t1_prompt.text.substr(0, t1_prompt.system_prefix_chars) ==
+                  t2_prompt.text.substr(0, t2_prompt.system_prefix_chars) &&
+              t1_prompt.text.substr(t1_prompt.system_prefix_chars).starts_with("<|im_start|>user\n"),
+              "system_prefix_chars must anchor right after system+tools block before user turn");
+        const auto t1_prefix_ids = qwen_tok.encode(t1_prompt.text.substr(0, t1_prompt.system_prefix_chars));
+        const auto t1_all_ids = qwen_tok.encode(t1_prompt.text);
+        const auto t2_all_ids = qwen_tok.encode(t2_prompt.text);
+        check(!t1_prefix_ids.empty() && t1_prefix_ids.size() < t1_all_ids.size() &&
+              t1_prefix_ids.size() < t2_all_ids.size() &&
+              std::equal(t1_prefix_ids.begin(), t1_prefix_ids.end(), t1_all_ids.begin()) &&
+              std::equal(t1_prefix_ids.begin(), t1_prefix_ids.end(), t2_all_ids.begin()),
+              "Tokenized system+tools prefix must match identically across /compact");
+
+        const auto no_sys = render_prompt(parse(R"({"messages":[{"role":"user","content":"hi"}]})", Protocol::chat),
+                                          qwen_tok);
+        check(no_sys.system_prefix_chars == 0, "Requests without system/tools must have system_prefix_chars == 0");
+    }
+    // Check fallback aliases (chat `reasoning`, responses `summary_text`), tool-only with null content, and no double-wrapping.
+    for (const auto& [protocol, json] : std::vector<std::pair<Protocol, std::string>>{
+        {Protocol::chat, R"({"messages":[{"role":"user","content":"q"},{"role":"assistant","reasoning":"r1","content":null,"tool_calls":[{"type":"function","id":"1","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"1","content":"ok"}]})"},
+        {Protocol::responses, R"({"input":[{"role":"user","content":"q"},{"type":"reasoning","summary":[{"type":"summary_text","text":"r1"}]},{"type":"function_call","call_id":"1","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"1","output":"ok"}]})"},
+        {Protocol::chat, R"({"messages":[{"role":"user","content":"q"},{"role":"assistant","reasoning_content":"r1","content":"<think>\nr1\n</think>\n\nok"}]})"},
+        {Protocol::messages, R"({"messages":[{"role":"user","content":"q"},{"role":"assistant","content":[{"type":"thinking","thinking":"<think>\nr1\n</think>"},{"type":"text","text":"\n\nok"}]}]})"}
+    }) {
+        const auto req = parse_request(JsonValue::parse(json).as_object(), protocol);
+        BpeTokenizer bt;
+        bt.init_byte_fallback();
+        const auto rendered = render_prompt(req, bt);
+        const size_t first_open = rendered.text.find("<think>");
+        const size_t second_open = first_open == std::string::npos ? std::string::npos : rendered.text.find("<think>", first_open + 7);
+        check(first_open != std::string::npos && second_open == std::string::npos,
+              "Replay must emit exactly one <think>...</think> block without double-wrapping");
+    }
+
+    // Parallel tool calls, tool_choice modes across all 3 protocols, and minor malformed JSON recovery.
+    {
+        for (const auto protocol : {Protocol::chat, Protocol::responses, Protocol::messages}) {
+            const char* req_json =
+                protocol == Protocol::chat ? R"({
+                    "messages":[{"role":"user","content":"Read both"}],
+                    "tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}},
+                             {"type":"function","function":{"name":"list_dir","parameters":{"type":"object"}}}],
+                    "tool_choice":"auto",
+                    "stream_options":{"include_usage":true}
+                })" :
+                protocol == Protocol::responses ? R"({
+                    "input":"Read both",
+                    "tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}},
+                             {"type":"function","name":"list_dir","parameters":{"type":"object"}}],
+                    "tool_choice":"required"
+                })" : R"({
+                    "messages":[{"role":"user","content":"Read both"}],
+                    "tools":[{"name":"read_file","input_schema":{"type":"object"}},
+                             {"name":"list_dir","input_schema":{"type":"object"}}],
+                    "tool_choice":{"type":"any"}
+                })";
+            const auto req = parse_request(JsonValue::parse(req_json).as_object(), protocol);
+            check(req.choice == (protocol == Protocol::chat ? Choice::automatic : Choice::required),
+                  "tool_choice auto/required/any must map cleanly across protocols");
+            std::vector<std::string> frames;
+            AgentResponse resp(protocol, "parallel", "model", 0, true, [&](std::string_view, std::string_view data) {
+                frames.emplace_back(data);
+                return true;
+            });
+            resp.start(20, 15);
+            if (protocol != Protocol::messages) resp.set_input_usage(20, 15);
+            AgentPrompt prompt;
+            ToolParser parser(req, prompt, [&](std::string_view t) { resp.text(t); },
+                              [&](ToolCall c) { resp.call(std::move(c)); },
+                              [&](std::string_view t) { resp.thought(t); });
+            const std::string multi =
+                "<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.cpp\",\"tags\":[1,2,],}}\n</tool_call>\n"
+                "<tool_call>\n{\"name\":\"list_dir\",\"arguments\":{\"note\":\"line1\nline2,\n}\",}}\n</tool_call>";
+            for (const char c : multi) parser.push(std::string_view(&c, 1));
+            parser.finish();
+            resp.finish(Finish::stop, 12, {}, {}, 4);
+            const auto& out = resp.result().output;
+            int call_count = 0;
+            for (const auto& b : out) call_count += std::holds_alternative<ToolCall>(b);
+            check(call_count == 2 && !parser.truncated_call(), "Parallel tool calls with trailing commas & unescaped newlines must both parse");
+            const auto body = resp.body().as_object();
+            if (protocol == Protocol::chat) {
+                const auto& ch = body.at("choices").as_array()[0].as_object();
+                const auto& tcs = ch.at("message").as_object().at("tool_calls").as_array();
+                const auto& u = body.at("usage").as_object();
+                check(ch.at("finish_reason").as_string() == "tool_calls" && tcs.size() == 2 &&
+                      tcs[0].as_object().at("function").as_object().at("name").as_string() == "read_file" &&
+                      tcs[1].as_object().at("function").as_object().at("name").as_string() == "list_dir" &&
+                      u.at("completion_tokens_details").as_object().at("reasoning_tokens").as_int() == 4,
+                      "Chat parallel tool_calls and reasoning_tokens usage");
+                std::vector<int64_t> streamed_indices;
+                for (const auto& f : frames) {
+                    if (f == "[DONE]") continue;
+                    const auto fo = JsonValue::parse(f).as_object();
+                    if (!fo.at("choices").as_array().empty()) {
+                        const auto& d = fo.at("choices").as_array()[0].as_object().at("delta").as_object();
+                        if (d.contains("tool_calls")) {
+                            streamed_indices.push_back(d.at("tool_calls").as_array()[0].as_object().at("index").as_int());
+                        }
+                    }
+                }
+                check(streamed_indices == std::vector<int64_t>{0, 1}, "Chat SSE parallel tool_calls indices 0, 1");
+            } else if (protocol == Protocol::responses) {
+                const auto& u = body.at("usage").as_object();
+                check(body.at("status").as_string() == "completed" &&
+                      u.at("output_tokens_details").as_object().at("reasoning_tokens").as_int() == 4,
+                      "Responses parallel calls completed with real reasoning_tokens");
+                int fc_done = 0;
+                for (const auto& f : frames) {
+                    const auto fo = JsonValue::parse(f).as_object();
+                    if (fo.at("type").as_string() == "response.function_call_arguments.done") ++fc_done;
+                }
+                check(fc_done == 2, "Responses SSE parallel function_call_arguments.done events");
+            } else {
+                const auto& content = body.at("content").as_array();
+                int tool_uses = 0;
+                for (const auto& it : content) tool_uses += it.as_object().at("type").as_string() == "tool_use";
+                check(tool_uses == 2 && body.at("stop_reason").as_string() == "tool_use",
+                      "Messages parallel tool_use blocks and stop_reason");
+                int tu_starts = 0;
+                for (const auto& f : frames) {
+                    const auto fo = JsonValue::parse(f).as_object();
+                    if (fo.at("type").as_string() == "content_block_start" &&
+                        fo.at("content_block").as_object().at("type").as_string() == "tool_use") ++tu_starts;
+                }
+                check(tu_starts == 2, "Messages SSE parallel tool_use starts");
+            }
+        }
+
+        // tool_choice == none ignores <tool_call> tags cleanly without buffering or truncation.
+        const auto none_req = parse_request(JsonValue::parse(R"({
+            "messages":[{"role":"user","content":"explain"}],
+            "tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}],
+            "tool_choice":"none"
+        })").as_object(), Protocol::chat);
+        check(none_req.choice == Choice::none, "tool_choice none parsed");
+        std::string plain_none;
+        int none_calls = 0;
+        ToolParser none_parser(none_req, {}, [&](std::string_view t) { plain_none += t; },
+                               [&](ToolCall) { ++none_calls; });
+        none_parser.push("<tool_call>{\"name\":\"read_file\"}");
+        check(none_parser.truncated_call() == false && none_calls == 0 && plain_none.starts_with("<tool_call>"),
+              "tool_choice=none must stream <tool_call> literally without holding or truncating");
+        none_parser.finish();
+        check(!none_parser.truncated_call() && none_calls == 0, "tool_choice=none finish clean");
+
+        // Strict broken JSON inside <tool_call> fails cleanly as raw text (not a crash).
+        const auto auto_req = parse_request(JsonValue::parse(R"({
+            "messages":[{"role":"user","content":"call"}],
+            "tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}]
+        })").as_object(), Protocol::chat);
+        std::string broken_text;
+        int broken_calls = 0;
+        ToolParser broken_parser(auto_req, {}, [&](std::string_view t) { broken_text += t; },
+                                 [&](ToolCall) { ++broken_calls; });
+        broken_parser.push("<tool_call>{\"name\":\"read_file\",\"arguments\":{unquoted}}</tool_call>");
+        broken_parser.finish();
+        check(broken_calls == 0 && !broken_parser.truncated_call() && broken_text.find("unquoted") != std::string::npos,
+              "Irrecoverable malformed JSON inside closed <tool_call> must emit raw text cleanly");
+    }
     std::cout << "[agent] Thinking tags, reasoning streaming and non-streaming for all three protocols passed\n";
 }
 
@@ -683,6 +1083,20 @@ void test_vulkan_continued_turn() {
         expect_close(got, expected_ref, 1e-5, 1e-5, "Vulkan continued-turn logits");
     }
     std::cout << "  [PASS] Vulkan continued-turn logits after EOS and max steps\n";
+    {
+        const auto baseline = fresh.generate_vulkan(vk, prompt, 8);
+        int32_t forced_id = 0;
+        while (forced_id == baseline[prompt.size() + 3] || forced_id == baseline[prompt.size() + 2]) ++forced_id;
+        GenerationOptions budget_opts;
+        budget_opts.open_thought = true;
+        budget_opts.thinking_budget = 3;
+        budget_opts.think_close_id = forced_id;
+        const auto bounded = fresh.generate_vulkan(vk, prompt, 8, nullptr, false, 0, -1, budget_opts);
+        if (bounded.size() != prompt.size() + 8 || bounded[prompt.size() + 3] != forced_id) {
+            throw std::runtime_error("Vulkan thinking budget did not force </think> and continue generation");
+        }
+        std::cout << "  [PASS] Vulkan thinking budget enforcement\n";
+    }
     VkPhysicalDeviceMemoryProperties heaps{};
     heaps.memoryHeapCount = heaps.memoryTypeCount = 2;
     heaps.memoryTypes[1].heapIndex = 1;

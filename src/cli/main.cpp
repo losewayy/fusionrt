@@ -7,6 +7,7 @@
 #include "fusionrt/tokenizer.h"
 #include "fusionrt/vision.h"
 #include "cli_args.h"
+#include "auto_defaults.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "fusionrt/cuda_backend.h"
 #include "../core/moe_route_trace.h"
@@ -40,13 +41,13 @@ namespace {
 void print_usage(std::string_view command = {}) {
     const auto show = [&](std::string_view name) { return command.empty() || command == name; };
     const auto sampling = "  [--temp N] [--top-k N] [--top-p N] [--min-p N] [--repeat-penalty N] [--seed N]\n";
-    const auto placement = "  CUDA: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE] [--threads N] [--cpu-affinity spread]\n"
-                           "  CUDA: [--fit] [--kv-vram-mb MiB] [--host-kv-mb MiB]\n"
+    const auto placement = "  CUDA: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE|--no-profile] [--threads N] [--cpu-affinity auto|spread|none]\n"
+                           "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB]\n"
                            "  [--moe-gpu-experts N] [--moe-route-profile FILE] [--moe-dynamic-cache]\n";
-    const auto vulkan = "  Vulkan: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE]\n";
+    const auto vulkan = "  Vulkan: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE|--no-profile]\n";
     const auto elastic = "  [--elastic-vram|--no-elastic-vram] (enabled by default)\n";
-    const auto speculative = "  [--spec-ngram K | --draft-model GGUF | --spec-mtp] [--draft-tokens N|auto] [--spec-p-min N]\n"
-                             "  --draft-tokens auto (or 0) requires --spec-mtp.\n";
+    const auto speculative = "  [--spec-ngram K | --no-spec-ngram | --draft-model GGUF | --spec-mtp | --no-spec-mtp] [--draft-tokens N|auto] [--spec-p-min N]\n"
+                             "  Native MTP, auto --fit, CUDA Graph, physical-core affinity and companion --mmproj are auto-enabled when applicable.\n";
     if (command.empty()) std::cout << "fusionrt " << FUSIONRT_VERSION
         << "\nUsage: fusionrt <info|run|chat|serve|inspect|bench-model|bench> [options]\n"
         << "Use fusionrt <command> --help for details. generate is an alias for run.\n";
@@ -54,14 +55,14 @@ void print_usage(std::string_view command = {}) {
         << "  [--backend cuda|vulkan] [--vk-device N] [--prompt TEXT] [--steps N] [--max-seq N] [--chat]\n"
         << "  [--stream] [--ignore-eos] [--chatml] [--graph|--no-graph] [--unfused]\n"
         << "  [--block-diffusion] (Clover preview weights, CUDA)\n"
-        << "  [--json|--json-grammar] [--mmproj GGUF] [--image PATH]...\n"
+        << "  [--json|--json-grammar] [--mmproj GGUF|--no-mmproj] [--image PATH]...\n"
         << "  CUDA: [--slots N] [--warmup N]\n"
         << "  CUDA: [--profile-ops FILE] [--trace-layers FILE] [--trace-moe] [--trace-moe-routes FILE] [--cpu-moe-f32]\n"
         << sampling << placement << vulkan << elastic << speculative << "  --steps defaults to 512 for real models and 16 for synthetic models.\n";
     if (show("chat")) std::cout << "fusionrt chat --model PATH [--system TEXT] [--max-tokens N] [--max-seq N] [--graph|--no-graph]\n"
         << sampling << placement;
     if (show("serve")) std::cout << "fusionrt serve --model PATH [--host HOST] [--port N] [--max-seq N] [--slots N]\n"
-        << "  [--backend cuda|vulkan] [--vk-device N] [--mmproj GGUF] [--image PATH]...\n"
+        << "  [--backend cuda|vulkan] [--vk-device N] [--mmproj GGUF|--no-mmproj] [--image PATH]...\n"
         << "  CUDA: [--graph|--no-graph] [--block-diffusion] [--trace-moe-routes FILE]\n"
         << placement << vulkan << elastic << speculative;
     if (show("inspect")) std::cout << "fusionrt inspect --model PATH [--max-seq N] [--device-memory]\n"
@@ -132,6 +133,9 @@ std::optional<DType> parse_kv_type(const std::string& value) {
 }
 
 struct SpeculativeArgs : cli::SpeculativeArgs {
+    bool no_mtp = false;
+    bool no_ngram = false;
+
     bool parse(std::string_view option, std::string_view value) {
         return cli::SpeculativeArgs::parse(option, option == "--draft-tokens" && value == "auto" ? "0" : value);
     }
@@ -145,6 +149,8 @@ struct SpeculativeArgs : cli::SpeculativeArgs {
 #endif
 
     void validate(bool has_target) const {
+        if (mtp && no_mtp) throw std::invalid_argument("Cannot combine --spec-mtp and --no-spec-mtp");
+        if (ngram > 0 && no_ngram) throw std::invalid_argument("Cannot combine --spec-ngram and --no-spec-ngram");
         if (!auto_draft_tokens()) {
             cli::SpeculativeArgs::validate(has_target);
             return;
@@ -160,12 +166,20 @@ struct CudaPlacementOptions {
     static constexpr size_t mib = 1024 * 1024;
     size_t vram = 0, host = 0;
     int experts = -1, threads = 0;
-    bool specified = false, cuda_only = false, spread_affinity = false, dynamic_cache = false;
-    bool fit = false;
+    bool specified = false, cuda_only = false, spread_affinity = true, dynamic_cache = false;
+    bool fit = true, fit_explicit = false, host_explicit = false;
     std::string route_profile;
 
     bool parse_flag(std::string_view option) {
-        if (option == "--fit") return specified = cuda_only = fit = true;
+        if (option == "--fit") {
+            fit = fit_explicit = specified = cuda_only = true;
+            return true;
+        }
+        if (option == "--no-fit") {
+            fit = false;
+            fit_explicit = specified = cuda_only = true;
+            return true;
+        }
         if (option != "--moe-dynamic-cache") return false;
         return specified = dynamic_cache = true;
     }
@@ -184,8 +198,9 @@ struct CudaPlacementOptions {
             return true;
         }
         if (option == "--cpu-affinity") {
-            if (value != "spread" && value != "none") throw std::invalid_argument("Expected spread or none for --cpu-affinity");
-            spread_affinity = value == "spread";
+            if (value != "auto" && value != "spread" && value != "none")
+                throw std::invalid_argument("Expected auto, spread or none for --cpu-affinity");
+            spread_affinity = value != "none";
             specified = cuda_only = true;
             return true;
         }
@@ -203,7 +218,11 @@ struct CudaPlacementOptions {
         } else {
             const size_t mb = parse_integer<size_t>(option, value);
             if (mb > std::numeric_limits<size_t>::max() / mib) throw std::invalid_argument("KV budget is too large");
-            (option == "--kv-vram-mb" ? vram : host) = mb * mib;
+            if (option == "--kv-vram-mb") vram = mb * mib;
+            else {
+                host = mb * mib;
+                host_explicit = true;
+            }
             cuda_only = true;
         }
         specified = true;
@@ -454,6 +473,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     std::optional<int> vk_device;
     std::optional<bool> graph;
     bool inspect_device = false, kv_dtype_specified = false, block_diffusion = false;
+    bool no_profile = false, no_mmproj = false;
     [[maybe_unused]] bool elastic_vram = true;
     SamplingParams sampling;
     sampling.temperature = 0.7f;
@@ -465,6 +485,14 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (placement.parse_flag(arg)) continue;
+        if (arg == "--no-profile") {
+            no_profile = true;
+            continue;
+        }
+        if (cmd == "serve" && arg == "--no-mmproj") {
+            no_mmproj = true;
+            continue;
+        }
         if (cmd == "serve" && (arg == "--elastic-vram" || arg == "--no-elastic-vram")) {
             elastic_vram = arg == "--elastic-vram";
             continue;
@@ -480,6 +508,14 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         }
         if (cmd == "serve" && arg == "--spec-mtp") {
             speculative.mtp = true;
+            continue;
+        }
+        if (cmd == "serve" && arg == "--no-spec-mtp") {
+            speculative.no_mtp = true;
+            continue;
+        }
+        if (cmd == "serve" && arg == "--no-spec-ngram") {
+            speculative.no_ngram = true;
             continue;
         }
         if (cmd == "inspect" && arg == "--device-memory") {
@@ -626,12 +662,28 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         return 0;
     }
     if (cmd == "serve") {
-        if (placement.fit && backend != "cuda") throw std::invalid_argument("--fit requires CUDA");
+        if (placement.fit_explicit && backend != "cuda") throw std::invalid_argument("--fit requires CUDA");
         if (backend != "cuda" && backend != "vulkan") throw std::invalid_argument("Unknown --backend: " + backend);
         if (vk_device && backend != "vulkan") throw std::invalid_argument("--vk-device requires the Vulkan backend");
         if (block_diffusion && (backend != "cuda" || !is_gguf(path) || !mmproj.empty() ||
                                 speculative.enabled() || !route_trace_path.empty()))
             throw std::invalid_argument("Block diffusion serves Clover preview GGUF on CUDA without images, speculation or tracing");
+        if (!no_profile && profile.empty()) {
+            profile = cli::discover_default_profile(argc > 0 ? argv[0] : nullptr);
+            if (!profile.empty())
+                std::clog << "auto-config: using --profile " << profile << " (pass --no-profile to disable)\n";
+        }
+        if (mmproj.empty() && !no_mmproj && !block_diffusion) {
+            mmproj = cli::discover_auto_mmproj(path);
+            if (!mmproj.empty())
+                std::clog << "auto-config: attached --mmproj " << model_filename(mmproj) << " (pass --no-mmproj to disable)\n";
+        }
+        if (!speculative.enabled() && !speculative.no_mtp && !block_diffusion && slots == 1 && route_trace_path.empty() &&
+            cli::gguf_has_native_mtp(path)) {
+            speculative.mtp = true;
+            speculative.draft_tokens = 0;
+            std::clog << "auto-config: enabled --spec-mtp --draft-tokens auto (native MTP detected; pass --no-spec-mtp to disable)\n";
+        }
         if (backend == "vulkan") {
 #ifndef FUSIONRT_ENABLE_VULKAN
             throw std::invalid_argument("Vulkan backend was not enabled in this build");
@@ -666,11 +718,21 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     std::cerr << "CUDA backend was not enabled in this build.\n";
     return 1;
 #else
+    if (cmd != "serve" && !no_profile && profile.empty() && (cmd != "inspect" || inspect_device)) {
+        profile = cli::discover_default_profile(argc > 0 ? argv[0] : nullptr);
+        if (!profile.empty())
+            std::clog << "auto-config: using --profile " << profile << " (pass --no-profile to disable)\n";
+    }
     CudaContext ctx(0, 0, 256);
     ctx.set_kv_dtype(kv_dtype);
     FusionModel model(placement.configure());
     model.set_num_slots(slots);
-    placement.apply(ctx, model);
+    auto serve_placement = placement;
+    if (cmd == "serve" && !serve_placement.host_explicit) {
+        // Lazily allow paused prefix KV spillover to Host RAM instead of evicting main conversations.
+        serve_placement.host = size_t{2} << 30;
+    }
+    serve_placement.apply(ctx, model);
     model.enable_native_mtp(speculative.mtp);
     load_cuda_model(ctx, model, path, max_seq, profile, elastic_vram);
     if (cmd == "inspect") {
@@ -696,8 +758,9 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             std::cout << "  device_weights " << dtype_name(dtype) << " bytes=" << bytes << '\n';
         }
         std::cout << "device_weight_bytes=" << device_weight_bytes << '\n';
-        if (placement.fit) std::cout << "host_weight_bytes=" << mem.host_weight_bytes
-                                     << " weight_stream_window_bytes=" << mem.weight_stream_window_bytes << '\n';
+        if (placement.fit_explicit || mem.host_weight_bytes > 0)
+            std::cout << "host_weight_bytes=" << mem.host_weight_bytes
+                      << " weight_stream_window_bytes=" << mem.weight_stream_window_bytes << '\n';
         std::cout << model.fused_ir_graph().summary()
                   << "\nstatic_scratch_peak_bytes=" << mem.static_scratch_bytes
                   << " kv_cache_dtype=" << dtype_name(model.cuda_kv_dtype()) << " kv_cache_bytes=" << mem.kv_bytes
@@ -807,6 +870,7 @@ int cmd_bench_model(int argc, char** argv) {
     std::optional<DType> kv_dtype;
     std::optional<bool> graph_option;
     std::string profile, profile_ops;
+    bool no_profile = false;
     CudaPlacementOptions placement;
     SpeculativeArgs speculative;
     auto parse_int = [](std::string_view option, std::string_view arg) {
@@ -817,7 +881,8 @@ int cmd_bench_model(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (placement.parse_flag(a)) continue;
-        if (a == "--graph" || a == "--no-graph") graph_option = a == "--graph";
+        if (a == "--no-profile") no_profile = true;
+        else if (a == "--graph" || a == "--no-graph") graph_option = a == "--graph";
         else if (a == "--profile" && i + 1 < argc) profile = argv[++i];
         else if (a == "--profile-ops" && i + 1 < argc) profile_ops = argv[++i];
         else if ((a == "--kv-type" || a == "--kv-dtype") && i + 1 < argc) kv_dtype = parse_kv_type(argv[++i]);
@@ -830,6 +895,8 @@ int cmd_bench_model(int argc, char** argv) {
         else if (a == "--decode-prefix" && i + 1 < argc) decode_prefix = parse_int(a, argv[++i]);
         else if (a == "--reps" && i + 1 < argc) reps = parse_int(a, argv[++i]);
         else if (a == "--spec-mtp") speculative.mtp = true;
+        else if (a == "--no-spec-mtp") speculative.no_mtp = true;
+        else if (a == "--no-spec-ngram") speculative.no_ngram = true;
         else if (i + 1 < argc && speculative.parse(a, argv[i + 1])) ++i;
         else if (i + 1 < argc && placement.parse(a, argv[i + 1])) ++i;
         else throw std::invalid_argument("Unknown or incomplete bench-model option: " + a);
@@ -842,9 +909,14 @@ int cmd_bench_model(int argc, char** argv) {
         throw std::invalid_argument("--decode-prefix requires a positive generation count and a valid context length");
     }
     speculative.validate(true);
-    if (placement.fit && backend != "cuda") throw std::invalid_argument("--fit requires CUDA");
+    if (placement.fit_explicit && backend != "cuda") throw std::invalid_argument("--fit requires CUDA");
     if (speculative.enabled() && (backend != "vulkan" || tg == 0 || !profile_ops.empty()))
         throw std::invalid_argument("Speculative benchmark requires Vulkan generation without operation profiling");
+    if (!no_profile && profile.empty()) {
+        profile = cli::discover_default_profile(argc > 0 ? argv[0] : nullptr);
+        if (!profile.empty())
+            std::clog << "auto-config: using --profile " << profile << " (pass --no-profile to disable)\n";
+    }
     const int prefix_len = speculative.enabled() ? std::max(1, decode_prefix) : decode_prefix;
     [[maybe_unused]] const auto max_seq = benchmark_context(pp, prefix_len, tg);
     std::vector<GenerationStats> samples;
@@ -949,18 +1021,23 @@ int cmd_run(int argc, char** argv) {
     bool chat_mode = false;
     bool ignore_eos = false;
     bool use_chatml = false, block_diffusion = false;
+    bool no_profile = false, no_mmproj = false;
     [[maybe_unused]] bool elastic_vram = true;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (placement.parse_flag(a)) continue;
-        if (a == "--arch" && i + 1 < argc) arch = argv[++i];
+        if (a == "--no-profile") no_profile = true;
+        else if (a == "--no-mmproj") no_mmproj = true;
+        else if (a == "--arch" && i + 1 < argc) arch = argv[++i];
         else if (a == "--dtype" && i + 1 < argc) dtype_s = argv[++i];
         else if (a == "--backend" && i + 1 < argc) backend_s = argv[++i];
         else if (a == "--vk-device" && i + 1 < argc) vk_dev = parse_integer(a, argv[++i]);
         else if (a == "--model" && i + 1 < argc) model_path = argv[++i];
         else if (a == "--json" || a == "--json-grammar") json_grammar = true;
         else if (a == "--spec-mtp") speculative.mtp = true;
+        else if (a == "--no-spec-mtp") speculative.no_mtp = true;
+        else if (a == "--no-spec-ngram") speculative.no_ngram = true;
         else if (i + 1 < argc && speculative.parse(a, argv[i + 1])) ++i;
         else if (a == "--mmproj" && i + 1 < argc) mmproj = argv[++i];
         else if (a == "--image" && i + 1 < argc) image_paths.push_back(argv[++i]);
@@ -991,13 +1068,29 @@ int cmd_run(int argc, char** argv) {
     }
     const int steps = steps_option.value_or(model_path.empty() ? 16 : 512);
     sampling.validate();
-    if (placement.fit && (backend_s != "cuda" || model_path.empty()))
+    if (placement.fit_explicit && (backend_s != "cuda" || model_path.empty()))
         throw std::invalid_argument("--fit requires a CUDA model file (--model)");
     if (placement.cuda_only && backend_s != "cuda") throw std::invalid_argument("KV budgets and CPU thread settings require CUDA");
     if (steps < 0 || max_seq <= 0) throw std::invalid_argument("Invalid --steps or --max-seq");
     if (slots < 1 || warmup < 0) throw std::invalid_argument("Expected --slots >= 1 and --warmup >= 0");
     if ((slots != 1 || warmup || trace_moe || !route_trace_path.empty() || cpu_moe_f32) && (backend_s != "cuda" || chat_mode))
         throw std::invalid_argument("--slots, --warmup, --trace-moe and --cpu-moe-f32 require non-interactive CUDA run");
+    if (!no_profile && profile.empty() && !model_path.empty()) {
+        profile = cli::discover_default_profile(argc > 0 ? argv[0] : nullptr);
+        if (!profile.empty())
+            std::clog << "auto-config: using --profile " << profile << " (pass --no-profile to disable)\n";
+    }
+    if (!image_paths.empty() && mmproj.empty() && !no_mmproj && !chat_mode && !block_diffusion) {
+        mmproj = cli::discover_auto_mmproj(model_path);
+        if (!mmproj.empty())
+            std::clog << "auto-config: attached --mmproj " << model_filename(mmproj) << " (pass --no-mmproj to disable)\n";
+    }
+    if (!model_path.empty() && !speculative.enabled() && !speculative.no_mtp && !block_diffusion && !chat_mode &&
+        !trace_moe && route_trace_path.empty() && image_paths.empty() && cli::gguf_has_native_mtp(model_path)) {
+        speculative.mtp = true;
+        speculative.draft_tokens = 0;
+        std::clog << "auto-config: enabled --spec-mtp --draft-tokens auto (native MTP detected; pass --no-spec-mtp to disable)\n";
+    }
     if (trace_moe && speculative.enabled()) throw std::invalid_argument("--trace-moe requires standard decoding");
     if (block_diffusion && (backend_s != "cuda" || model_path.empty() || chat_mode || speculative.enabled() ||
                             json_grammar || !mmproj.empty() || !profile_ops.empty() || !layer_trace.empty() ||

@@ -37,6 +37,10 @@ struct GenerationOptions {
     bool block_diffusion = false;
     bool auto_draft_tokens = false;  // Native MTP calibrates up to draft_tokens. Zero uses the full supported range.
     std::function<bool(int prompt_tokens, int cached_tokens)> on_prefill;  // Before output; false cancels.
+    int thinking_budget = 0;         // >0 forces think_close_id after this many initial thinking tokens.
+    int32_t think_close_id = -1;     // Token ID for </think>.
+    bool open_thought = false;       // Prompt already ended inside an open <think> block.
+    int prefix_anchor_tokens = 0;    // Pin a GDN checkpoint at this token offset if >0.
 };
 
 // Cooperative inference: one prefill chunk or one decode step per call.
@@ -66,6 +70,7 @@ public:
     ~FusionModel();
     void set_num_slots(int n);
     int num_slots() const;
+    void enable_secondary_cache_slot(bool enabled);
     void set_kv_vram_budget_bytes(size_t bytes);
     void set_kv_commitment_tokens(int tokens);
     void enable_native_mtp(bool enabled);
@@ -88,7 +93,8 @@ public:
     std::vector<float> prefill_cached_cuda(CudaContext& ctx, const std::vector<int32_t>& prompt_ids,
                                           bool use_fused = true, int* prefilled_tokens = nullptr,
                                           LayerTrace* trace = nullptr, OpTrace* op_trace = nullptr,
-                                          const std::atomic_bool* cancel = nullptr);
+                                          const std::atomic_bool* cancel = nullptr,
+                                          int prefix_anchor_tokens = 0);
     std::vector<int32_t> generate_cuda(CudaContext& ctx, const std::vector<int32_t>& prompt_ids,
                                        int max_new_tokens, bool use_fused = true, bool use_graph = false,
                                        GenerationStats* stats = nullptr, bool keep_state = false, int start_pos = 0,

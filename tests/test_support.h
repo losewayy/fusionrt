@@ -50,6 +50,9 @@ struct CudaReviewTestAccess {
     static auto& instantiate(CudaGraphExec& graph) { return graph.instantiate_; }
     static cudaGraph_t captured(const CudaGraphExec& graph) { return graph.graph_; }
     static decltype(CudaKvPool::allocate_)& allocator(FusionModel& model);
+    using CheckpointAllocator = cudaError_t (*)(void**, size_t);
+    static CheckpointAllocator& checkpoint_allocator(FusionModel& model);
+    static size_t& checkpoint_reserve_override(FusionModel& model);
     static CudaGraphExec& graph(FusionModel& model);
     static uint64_t residency(FusionModel& model);
 };

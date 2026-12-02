@@ -137,10 +137,46 @@ JsonObject arguments(const JsonObject& obj) {
     }
 }
 
+void append_thought(Message& msg, std::string text) {
+    if (text.empty()) return;
+    if (!msg.content.empty() && std::holds_alternative<Thought>(msg.content.back())) {
+        std::get<Thought>(msg.content.back()).text += text;
+    } else {
+        msg.content.emplace_back(Thought{std::move(text)});
+    }
+}
+
+std::string reasoning_text(const JsonObject& item) {
+    auto extract = [](const JsonValue& parts, const char* label) {
+        if (parts.is_null()) return std::string{};
+        if (parts.is_string()) return parts.as_string();
+        std::string out;
+        for (const auto& entry : array(parts, label)) {
+            const auto& block = object(entry, "reasoning block");
+            const auto type = identifier(block, "type");
+            if (type != "reasoning_text" && type != "summary_text" && type != "text" &&
+                type != "input_text" && type != "output_text") {
+                throw std::invalid_argument("Unsupported reasoning content block: " + type);
+            }
+            out += string(field(block, "text"), "text");
+        }
+        return out;
+    };
+    std::string out = extract(field(item, "content"), "content");
+    if (out.empty()) out = extract(field(item, "summary"), "summary");
+    if (out.empty()) out = optional_string(item, "text");
+    return out;
+}
+
 void chat_messages(AgentRequest& req, const JsonValue& input, ImageBudget& budget) {
     for (const auto& item : array(input, "messages")) {
         const auto& o = object(item, "message");
         Message msg{role(identifier(o, "role")), {}};
+        if (msg.role == Role::assistant) {
+            auto thought = optional_string(o, "reasoning_content");
+            if (thought.empty()) thought = optional_string(o, "reasoning");
+            append_thought(msg, std::move(thought));
+        }
         const auto& content = field(o, "content");
         if (msg.role == Role::tool) {
             msg.content.emplace_back(ToolResult{identifier(o, "tool_call_id"), optional_string(o, "name"),
@@ -167,25 +203,44 @@ void responses_input(AgentRequest& req, const JsonValue& input, ImageBudget& bud
         req.messages.push_back({Role::user, {input.as_string()}});
         return;
     }
+    bool pending_assistant_reasoning = false;
     for (const auto& item : array(input, "input")) {
         const auto& o = object(item, "input item");
         const auto type = optional_string(o, "type");
-        if (type == "reasoning") continue;  // Replay the adjacent assistant text and tools.
+        if (type == "reasoning") {
+            auto thought = reasoning_text(o);
+            if (!thought.empty()) {
+                if (!pending_assistant_reasoning || req.messages.empty() || req.messages.back().role != Role::assistant) {
+                    req.messages.push_back({Role::assistant, {}});
+                }
+                append_thought(req.messages.back(), std::move(thought));
+                pending_assistant_reasoning = true;
+            }
+            continue;
+        }
         if (type.empty() || type == "message") {
             auto r = role(identifier(o, "role"));
             if (r == Role::tool) throw std::invalid_argument("Use function_call_output for tool results");
-            Message msg{r, {}};
-            openai_content(msg, field(o, "content"), Protocol::responses, budget);
-            req.messages.push_back(std::move(msg));
+            if (r == Role::assistant && pending_assistant_reasoning &&
+                !req.messages.empty() && req.messages.back().role == Role::assistant) {
+                openai_content(req.messages.back(), field(o, "content"), Protocol::responses, budget);
+            } else {
+                Message msg{r, {}};
+                openai_content(msg, field(o, "content"), Protocol::responses, budget);
+                req.messages.push_back(std::move(msg));
+            }
+            pending_assistant_reasoning = false;
         } else if (type == "function_call") {
             ToolCall call{identifier(o, "call_id"), identifier(o, "name"), arguments(o)};
             if (req.messages.empty() || req.messages.back().role != Role::assistant) {
                 req.messages.push_back({Role::assistant, {}});
             }
             req.messages.back().content.emplace_back(std::move(call));
+            pending_assistant_reasoning = false;
         } else if (type == "function_call_output") {
             req.messages.push_back({Role::tool, {ToolResult{identifier(o, "call_id"), {},
                                                            text_content(field(o, "output"))}}});
+            pending_assistant_reasoning = false;
         } else {
             throw std::invalid_argument("Unsupported Responses input item: " + type);
         }
@@ -206,7 +261,10 @@ void anthropic_messages(AgentRequest& req, const JsonValue& input, ImageBudget& 
             for (const auto& entry : array(content, "content")) {
                 const auto& b = object(entry, "content block");
                 const auto type = identifier(b, "type");
-                if (type == "thinking" && msg.role == Role::assistant) continue;
+                if (type == "thinking" && msg.role == Role::assistant) {
+                    append_thought(msg, string(field(b, "thinking"), "thinking"));
+                    continue;
+                }
                 if (type == "text") {
                     msg.content.emplace_back(string(field(b, "text"), "text"));
                 } else if (type == "image") {
@@ -273,6 +331,103 @@ void parse_tools(AgentRequest& req, const JsonObject& obj, Protocol protocol) {
     if (req.choice == Choice::named && std::none_of(req.tools.begin(), req.tools.end(), [&](const ToolDef& t) {
         return t.name == req.tool_name;
     })) throw std::invalid_argument("tool_choice names an unknown tool");
+}
+
+void apply_reasoning_effort(std::string_view effort, GenerationParams& params) {
+    if (effort == "none" || effort == "off") {
+        params.thinking_mode = ThinkingMode::disabled;
+        params.thinking_budget = 0;
+    } else if (effort == "minimal") {
+        params.thinking_mode = ThinkingMode::enabled;
+        params.thinking_budget = 256;
+    } else if (effort == "low") {
+        params.thinking_mode = ThinkingMode::enabled;
+        params.thinking_budget = 1024;
+    } else if (effort == "medium") {
+        params.thinking_mode = ThinkingMode::enabled;
+        params.thinking_budget = 4096;
+    } else if (effort == "high") {
+        params.thinking_mode = ThinkingMode::enabled;
+        params.thinking_budget = 12288;
+    } else if (effort == "xhigh" || effort == "max") {
+        params.thinking_mode = ThinkingMode::enabled;
+        params.thinking_budget = 0;
+    } else {
+        throw std::invalid_argument("Unsupported reasoning effort: " + std::string(effort));
+    }
+}
+
+void apply_thinking_budget(int budget, GenerationParams& params) {
+    if (budget == 0) {
+        params.thinking_mode = ThinkingMode::disabled;
+        params.thinking_budget = 0;
+    } else {
+        params.thinking_mode = ThinkingMode::enabled;
+        params.thinking_budget = budget;
+    }
+}
+
+void apply_thinking_toggle(bool enable, GenerationParams& params) {
+    if (enable) {
+        params.thinking_mode = ThinkingMode::enabled;
+    } else {
+        params.thinking_mode = ThinkingMode::disabled;
+        params.thinking_budget = 0;
+    }
+}
+
+void parse_reasoning_object(const JsonObject& reasoning, GenerationParams& params) {
+    const auto& effort = field(reasoning, "effort");
+    if (!effort.is_null()) apply_reasoning_effort(string(effort, "effort"), params);
+    const auto& budget = field(reasoning, "budget_tokens");
+    if (!budget.is_null()) {
+        apply_thinking_budget(static_cast<int>(integer(reasoning, "budget_tokens", 0, std::numeric_limits<int>::max())),
+                              params);
+    }
+    const auto& enabled = field(reasoning, "enabled");
+    if (!enabled.is_null()) apply_thinking_toggle(boolean(reasoning, "enabled"), params);
+}
+
+void parse_thinking_controls(const JsonObject& obj, Protocol protocol, GenerationParams& params) {
+    if (protocol == Protocol::chat) {
+        const auto& effort = field(obj, "reasoning_effort");
+        if (!effort.is_null()) apply_reasoning_effort(string(effort, "reasoning_effort"), params);
+        const auto& reasoning = field(obj, "reasoning");
+        if (!reasoning.is_null()) parse_reasoning_object(object(reasoning, "reasoning"), params);
+        for (const char* key : {"thinking_budget", "thinking_token_budget", "thinking_budget_tokens"}) {
+            const auto& v = field(obj, key);
+            if (!v.is_null()) {
+                apply_thinking_budget(static_cast<int>(integer(obj, key, 0, std::numeric_limits<int>::max())), params);
+            }
+        }
+        const auto& kwargs = field(obj, "chat_template_kwargs");
+        if (!kwargs.is_null()) {
+            const auto& kw = object(kwargs, "chat_template_kwargs");
+            if (!field(kw, "enable_thinking").is_null()) apply_thinking_toggle(boolean(kw, "enable_thinking"), params);
+        }
+        if (!field(obj, "enable_thinking").is_null()) apply_thinking_toggle(boolean(obj, "enable_thinking"), params);
+    } else if (protocol == Protocol::responses) {
+        const auto& reasoning = field(obj, "reasoning");
+        if (!reasoning.is_null()) parse_reasoning_object(object(reasoning, "reasoning"), params);
+    } else {
+        const auto& thinking = field(obj, "thinking");
+        if (!thinking.is_null()) {
+            const auto& t = object(thinking, "thinking");
+            const auto type = identifier(t, "type");
+            if (type == "disabled") {
+                params.thinking_mode = ThinkingMode::disabled;
+                params.thinking_budget = 0;
+            } else if (type == "enabled" || type == "adaptive") {
+                params.thinking_mode = ThinkingMode::enabled;
+                if (!field(t, "budget_tokens").is_null()) {
+                    params.thinking_budget =
+                        static_cast<int>(integer(t, "budget_tokens", 0, std::numeric_limits<int>::max()));
+                }
+            } else {
+                throw std::invalid_argument("Unsupported thinking type: " + type);
+            }
+        }
+    }
 }
 
 void match_results(AgentRequest& req) {
@@ -353,6 +508,7 @@ AgentRequest parse_request(const JsonObject& obj, Protocol protocol, bool allow_
     const char* limit = protocol == Protocol::responses ? "max_output_tokens" : "max_tokens";
     if (protocol == Protocol::chat && !field(obj, "max_completion_tokens").is_null()) limit = "max_completion_tokens";
     req.generation = parse_generation(obj, limit);
+    parse_thinking_controls(obj, protocol, req.generation);
     if (!field(obj, "model").is_null()) (void)identifier(obj, "model");
     if (protocol == Protocol::responses) {
         if (!field(obj, "previous_response_id").is_null()) {

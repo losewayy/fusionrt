@@ -442,6 +442,28 @@ void CudaKvPool::truncate(Table& table, int tokens) {
     table.published_ = std::min(table.published_, kept);
 }
 
+bool CudaKvPool::spill_table_to_host(CudaContext& ctx, Table& table) {
+    if (table.pages_.empty()) return true;
+    if (page_bytes_ == 0) return false;
+    std::vector<SpillPage> victims;
+    victims.reserve(table.pages_.size());
+    for (int p = 0; p < static_cast<int>(table.pages_.size()); ++p) {
+        const int id = table.pages_[p];
+        if (id < 0) continue;
+        if (physical_[id].refs != 1) return false;
+        victims.push_back({id, {{&table, p}}});
+    }
+    if (victims.empty()) return true;
+    const size_t host_free = host_budget_bytes_ > host_bytes() ? (host_budget_bytes_ - host_bytes()) / page_bytes_ : 0;
+    if (victims.size() > host_free) return false;
+    try {
+        spill_pages_to_host(ctx, victims);
+        return true;
+    } catch (const KvVramExhausted&) {
+        return false;
+    }
+}
+
 void CudaKvPool::release_unused_tail() {
     const auto prior = physical_.size();
     while (!slabs_.empty()) {

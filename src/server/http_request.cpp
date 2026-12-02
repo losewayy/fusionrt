@@ -70,7 +70,8 @@ JsonObject health_body(const std::string& model, const HybridModelConfig& cfg, i
             {"kv_reserved_bytes", static_cast<int64_t>(cache.kv_reserved_bytes)},
             {"host_kv_bytes", static_cast<int64_t>(cache.host_kv_bytes)},
             {"host_kv_pages", cache.host_kv_pages},
-            {"ssm_bytes", static_cast<int64_t>(cache.ssm_bytes)}};
+            {"ssm_bytes", static_cast<int64_t>(cache.ssm_bytes)},
+            {"host_ssm_bytes", static_cast<int64_t>(cache.host_ssm_bytes)}};
 }
 
 std::vector<int32_t> encode_prompt(const BpeTokenizer& tokenizer, const std::string& text, int context) {

@@ -270,6 +270,18 @@ public:
         Table() = default;
         Table(const Table&) = delete;
         Table& operator=(const Table&) = delete;
+        Table(Table&& other) noexcept
+            : pages_(std::move(other.pages_)),
+              published_(std::exchange(other.published_, 0)),
+              spilled_(std::exchange(other.spilled_, 0)) {}
+        Table& operator=(Table&& other) noexcept {
+            if (this != &other) {
+                pages_ = std::move(other.pages_);
+                published_ = std::exchange(other.published_, 0);
+                spilled_ = std::exchange(other.spilled_, 0);
+            }
+            return *this;
+        }
 
     private:
         friend class CudaKvPool;
@@ -283,6 +295,7 @@ public:
     void release_unused_tail();
     void fork(Table& dst, const Table& src, int tokens);
     void truncate(Table& table, int tokens);
+    bool spill_table_to_host(CudaContext& ctx, Table& table);
     void release();
     void set_kv_vram_budget_bytes(size_t bytes);
     void set_kv_host_budget_bytes(size_t bytes);

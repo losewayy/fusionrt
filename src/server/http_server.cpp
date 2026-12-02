@@ -157,6 +157,7 @@ struct StopBuffer {
 struct Completion {
     GenerationStats stats;
     int cached_tokens = 0;
+    int reasoning_tokens = 0;
     agent::Finish finish = agent::Finish::length;
     std::string stop_sequence;
 };
@@ -216,7 +217,9 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
                        const std::vector<int32_t>& prompt, const agent::GenerationParams& params,
                        int limit, Emit emit, const JsonConstraint* constraint, std::span<const InputEmbedding> embeds,
                        const ServeSpeculation& speculation, const std::atomic_bool& cancelled, Completion& completion,
-                       std::function<bool(int, int)> on_prefill = {}) {
+                       std::function<bool(int, int)> on_prefill = {},
+                       int prefix_anchor_tokens = 0, bool open_thought = false, int32_t think_close_id = -1,
+                       std::function<bool()> in_thought = {}) {
     StopBuffer stop{params.stops, {}, nullptr};
     Utf8StreamDecoder utf8;
     bool connected = true;
@@ -225,6 +228,10 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
     opts.reuse_prefix = true;
     opts.json_constraint = constraint;
     opts.cancel = &cancelled;
+    opts.thinking_budget = params.thinking_budget;
+    opts.think_close_id = think_close_id;
+    opts.open_thought = open_thought;
+    opts.prefix_anchor_tokens = prefix_anchor_tokens;
     opts.on_prefill = [&](int input_tokens, int cached_tokens) {
         completion.cached_tokens = cached_tokens;
         connected = !on_prefill || on_prefill(input_tokens, cached_tokens);
@@ -235,7 +242,11 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
             completion.finish = agent::Finish::stop;
             return false;
         }
+        const bool was_thought = in_thought && in_thought();
         connected = emit(stop.push(utf8.push(tokenizer.decode_token(id))));
+        if (was_thought && in_thought && in_thought()) {
+            ++completion.reasoning_tokens;
+        }
         return connected && !stop.matched && !cancelled.load(std::memory_order_relaxed);
     };
     if (backend.begin) {
@@ -322,7 +333,7 @@ InferenceTask complete(const Write& write, const ServeBackend& backend, const Bp
 InferenceTask complete_agent(const Write& write, const ServeBackend& backend, const BpeTokenizer& tokenizer,
                     const std::string& name, agent::Protocol protocol, const agent::AgentRequest& request,
                     const agent::AgentPrompt& rendered, const std::vector<int32_t>& prompt,
-                    int context, uint64_t request_id, const JsonConstraint* constraint,
+                    int system_prefix_tokens, int context, uint64_t request_id, const JsonConstraint* constraint,
                     std::span<const InputEmbedding> embeds, const ServeSpeculation& speculation, const std::atomic_bool& cancelled) {
     const int64_t created = std::time(nullptr);
     const char* prefix = protocol == agent::Protocol::chat ? "chatcmpl-" :
@@ -351,7 +362,8 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
                 if (protocol == agent::Protocol::messages) response.start(input_tokens, cached_tokens);
                 else response.set_input_usage(input_tokens, cached_tokens);
                 return response.connected();
-            });
+            }, system_prefix_tokens, rendered.open_thought, tokenizer.token_id("</think>"),
+            [&] { return !constraint && parser.in_thought(); });
         for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
         if (!response.connected() || completion.finish == agent::Finish::cancelled) co_return;
         parser.finish();
@@ -362,7 +374,7 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
         const auto reason = completion.finish == agent::Finish::length && parser.truncated_call()
             ? agent::Finish::truncated_tool_call : completion.finish;
         response.finish(reason, completion.stats.generated_tokens, completion.stop_sequence,
-                        diagnostics(completion, speculation, !embeds.empty()));
+                        diagnostics(completion, speculation, !embeds.empty()), completion.reasoning_tokens);
         if (!request.generation.stream) reply(write, "200 OK", response.body());
     } catch (const std::exception& e) {
         if (!request.generation.stream) throw;
@@ -455,6 +467,15 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             ServePrompt prompt;
             if (rendered.images.empty()) prompt.tokens = http::encode_prompt(tokenizer, rendered.text, context);
             else prompt = backend.encode_vision(rendered.text, rendered.images, rendered.image_offsets, context);
+            int system_prefix_tokens = 0;
+            if (rendered.system_prefix_chars > 0 && rendered.system_prefix_chars <= rendered.text.size() &&
+                rendered.images.empty()) {
+                const auto prefix_ids = tokenizer.encode(rendered.text.substr(0, rendered.system_prefix_chars));
+                if (!prefix_ids.empty() && prefix_ids.size() < prompt.tokens.size() &&
+                    std::equal(prefix_ids.begin(), prefix_ids.end(), prompt.tokens.begin())) {
+                    system_prefix_tokens = static_cast<int>(prefix_ids.size());
+                }
+            }
             const JsonConstraint* constraint = nullptr;
             if (input.generation.json) {
                 if (backend.diffusion_block) throw std::invalid_argument("JSON grammar is unavailable with block diffusion");
@@ -462,7 +483,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                 constraint = &json_constraints.try_emplace(root, tokenizer, cfg.vocab_size, root).first->second;
             }
             auto task = complete_agent(write, backend, tokenizer, model_name, *protocol, input, rendered, prompt.tokens,
-                                       context, id, constraint, prompt.inputs_embeds, speculation, cancelled);
+                                       system_prefix_tokens, context, id, constraint, prompt.inputs_embeds, speculation, cancelled);
             for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
         } else {
             const auto& text = agent::field(obj, "prompt");
@@ -596,6 +617,7 @@ void serve_http(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tokeni
     const auto& cfg = model.config();
     if (block_diffusion && (!cfg.block_diffusion.block_size || vision || speculation.enabled()))
         throw std::invalid_argument("Block diffusion serving requires Clover preview weights without images or speculation");
+    if (!block_diffusion && model.num_slots() == 1) model.enable_secondary_cache_slot(true);
     ServeBackend backend{};
     backend.backend_name = "cuda";
     backend.device_name = ctx.info().name;

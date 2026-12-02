@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdio>
 #include <stdexcept>
 
 namespace fusionrt::agent {
@@ -56,11 +57,61 @@ std::string xml_value(std::string_view value) {
     return result;
 }
 
+std::string repair_tool_json(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size() + 8);
+    bool in_string = false, escape = false;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const char c = raw[i];
+        if (in_string) {
+            if (escape) {
+                out.push_back(c);
+                escape = false;
+            } else if (c == '\\') {
+                out.push_back(c);
+                escape = true;
+            } else if (c == '"') {
+                out.push_back(c);
+                in_string = false;
+            } else if (c == '\n') {
+                out += "\\n";
+            } else if (c == '\r') {
+                out += "\\r";
+            } else if (c == '\t') {
+                out += "\\t";
+            } else if (static_cast<unsigned char>(c) < 0x20) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
+                out += buf;
+            } else {
+                out.push_back(c);
+            }
+            continue;
+        }
+        if (c == '"') {
+            out.push_back(c);
+            in_string = true;
+            continue;
+        }
+        if (c == ',') {
+            size_t j = i + 1;
+            while (j < raw.size() && whitespace.find(raw[j]) != whitespace.npos) ++j;
+            if (j < raw.size() && (raw[j] == '}' || raw[j] == ']')) continue;
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
 std::optional<JsonValue> parse_json(std::string_view raw) {
-    try { return JsonValue::parse(std::string(raw)); }
-    catch (const std::runtime_error&) { return {}; }
-    catch (const std::invalid_argument&) { return {}; }
-    catch (const std::out_of_range&) { return {}; }
+    auto try_parse = [](const std::string& text) -> std::optional<JsonValue> {
+        try { return JsonValue::parse(text); }
+        catch (const std::runtime_error&) { return {}; }
+        catch (const std::invalid_argument&) { return {}; }
+        catch (const std::out_of_range&) { return {}; }
+    };
+    if (auto strict = try_parse(std::string(raw))) return strict;
+    return try_parse(repair_tool_json(raw));
 }
 
 std::optional<JsonValue> coerce(std::string raw, const JsonValue& schema) {
@@ -88,6 +139,23 @@ std::optional<JsonValue> coerce(std::string raw, const JsonValue& schema) {
 
 void skip_space(std::string_view& raw) {
     raw.remove_prefix(std::min(raw.size(), raw.find_first_not_of(whitespace)));
+}
+
+bool has_inline_think(const Message& msg) {
+    std::string combined;
+    for (const auto& block : msg.content) {
+        if (const auto* text = std::get_if<std::string>(&block)) combined += *text;
+    }
+    std::string_view sv(combined);
+    skip_space(sv);
+    return sv.starts_with(think_open) && sv.find(think_close, think_open.size()) != sv.npos;
+}
+
+bool is_wrapped_think(std::string_view text) {
+    skip_space(text);
+    while (!text.empty() && whitespace.find(text.back()) != whitespace.npos) text.remove_suffix(1);
+    return text.starts_with(think_open) && text.ends_with(think_close) &&
+           text.find(think_close, think_open.size()) == text.size() - think_close.size();
 }
 
 std::optional<std::string_view> read_tag(std::string_view& raw, std::string_view opener) {
@@ -207,14 +275,42 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
             pending = false;
             last_was_result = false;
         };
-        for (const auto& block : msg.content) {
-            if (const auto* t = std::get_if<std::string>(&block)) {
+        const bool skip_thought = msg.role == Role::assistant && has_inline_think(msg);
+        for (size_t i = 0; i < msg.content.size(); ++i) {
+            const auto& block = msg.content[i];
+            if (const auto* thought = std::get_if<Thought>(&block)) {
+                std::string combined_thought = thought->text;
+                while (i + 1 < msg.content.size() && std::holds_alternative<Thought>(msg.content[i + 1])) {
+                    combined_thought += std::get<Thought>(msg.content[++i]).text;
+                }
+                if (skip_thought || combined_thought.empty()) continue;
+                bool next_starts_with_newline = false;
+                for (size_t j = i + 1; j < msg.content.size(); ++j) {
+                    if (const auto* next_text = std::get_if<std::string>(&msg.content[j])) {
+                        if (next_text->empty()) continue;
+                        next_starts_with_newline = next_text->front() == '\n' || next_text->front() == '\r';
+                        break;
+                    }
+                    break;
+                }
+                if (is_wrapped_think(combined_thought)) {
+                    content += combined_thought;
+                } else {
+                    content += think_open;
+                    if (!combined_thought.starts_with('\n') && !combined_thought.starts_with("\r\n")) content += '\n';
+                    content += combined_thought;
+                    if (!combined_thought.ends_with('\n')) content += '\n';
+                    content += think_close;
+                }
+                if (!next_starts_with_newline) content += '\n';
+                pending = true;
+            } else if (const auto* t = std::get_if<std::string>(&block)) {
                 content += *t;
                 pending = true;
             } else if (const auto* image = std::get_if<Image>(&block)) {
                 add_image(*image);
             } else if (const auto* call = std::get_if<ToolCall>(&block)) {
-                if (!content.empty()) content += '\n';
+                if (!content.empty() && content.back() != '\n') content += '\n';
                 content += dump_call(*call, prompt.tool_syntax);
                 pending = true;
             } else if (const auto* result = std::get_if<ToolResult>(&block)) {
@@ -267,7 +363,24 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
             for (auto& offset : prompt.image_offsets) if (offset >= date) offset += environment.size();
         }
     }
+    if (has_system && !messages.front().content.empty()) {
+        std::string sys_prefix = tokenizer.format_chat_messages({messages.front()}, false);
+        if (llama_tools_in_user && !instructions.empty()) {
+            const auto date = sys_prefix.find("Cutting Knowledge Date: December 2023");
+            if (date != std::string::npos) sys_prefix.insert(date, "Environment: ipython\n");
+        }
+        if (!sys_prefix.empty() && prompt.text.starts_with(sys_prefix)) {
+            prompt.system_prefix_chars = sys_prefix.size();
+        } else if (format == ChatFormat::turn) {
+            const std::string tag = "<start_of_turn>user\n" + messages.front().content + "\n\n";
+            if (prompt.text.starts_with(tag)) prompt.system_prefix_chars = tag.size();
+        }
+    }
     prompt.open_thought = prompt.text.ends_with("<think>\n");
+    if (prompt.open_thought && req.generation.thinking_mode == ThinkingMode::disabled) {
+        prompt.text += "\n</think>\n";
+        prompt.open_thought = false;
+    }
     if (prompt.open_thought && req.generation.json) {
         prompt.text += "\n</think>\n\n";
         prompt.open_thought = false;
@@ -487,12 +600,12 @@ void ToolParser::drain(bool final) {
             return;
         }
         emit_text(view.substr(0, offset));
-        if (marker == tool_open || marker == python_tag) {
+        if ((marker == tool_open || marker == python_tag) && request_.choice != Choice::none && !request_.tools.empty()) {
             consume(offset);
             mode_ = marker == tool_open ? Mode::tagged : Mode::json;
             scanned_ = payload_start_ = marker.size();
         } else {
-            if (marker == tool_close) emit_text(marker);
+            if (marker == tool_close || marker == tool_open || marker == python_tag) emit_text(marker);
             consume(offset + marker.size());
             if (marker == think_open) mode_ = Mode::thought;
         }

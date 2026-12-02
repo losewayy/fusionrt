@@ -90,6 +90,10 @@ int FusionModel::num_slots() const {
     const std::lock_guard lock(cuda_mutex_);
     return sessions_->num_slots();
 }
+void FusionModel::enable_secondary_cache_slot(bool enabled) {
+    const std::lock_guard lock(cuda_mutex_);
+    sessions_->enable_secondary_cache_slot(enabled);
+}
 void FusionModel::set_kv_vram_budget_bytes(size_t bytes) {
     const std::lock_guard lock(cuda_mutex_);
     sessions_->set_kv_vram_budget_bytes(bytes);

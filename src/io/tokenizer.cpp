@@ -663,7 +663,10 @@ std::string BpeTokenizer::format_chat_messages(const std::vector<ChatMessage>& m
         }
         if (add_generation_prompt) {
             out += "<|im_start|>assistant\n";
-            if (pretokenizer_ == "qwen35" && chat_template_.find("enable_thinking is true") != std::string::npos) {
+            if (pretokenizer_ == "qwen35" &&
+                (chat_template_.find("enable_thinking is true") != std::string::npos ||
+                 chat_template_.find("'<think>\\n'") != std::string::npos ||
+                 chat_template_.find("\"<think>\\n\"") != std::string::npos)) {
                 out += "<think>\n";
             }
         }

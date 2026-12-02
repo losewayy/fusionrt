@@ -21,7 +21,9 @@ struct ServeTurn : GenerationBatchItem {
     ServeTurn(FusionModel& owner_, const std::vector<int32_t>& prompt, int limit, bool graph_,
               GenerationStats& stats_, GenerationOptions opts)
         : owner(owner_), tokens(prompt), max_new_tokens(limit), graph(graph_), stats(stats_), options(std::move(opts)),
-          rng(options.sampling.seed), grammar(options.json_constraint ? options.json_constraint->initial_state() : JsonGrammarState{}) {}
+          rng(options.sampling.seed), grammar(options.json_constraint ? options.json_constraint->initial_state() : JsonGrammarState{}),
+          in_thought(!options.json_constraint && options.open_thought && options.thinking_budget > 0 &&
+                     options.think_close_id >= 0) {}
 
     FusionModel& owner;
     std::vector<int32_t> tokens;
@@ -37,8 +39,14 @@ struct ServeTurn : GenerationBatchItem {
     bool prefilling = true;
     bool done = false;
     bool allow_fusion = true;
+    bool in_thought = false;
+    int thinking_tokens = 0;
     std::optional<int32_t> fused_token;
     std::exception_ptr fused_error;
+
+    bool should_force_think_close() const {
+        return in_thought && thinking_tokens >= options.thinking_budget;
+    }
 
     bool cancelled() const { return options.cancel && options.cancel->load(std::memory_order_relaxed); }
     bool reuse() const { return options.reuse_prefix && options.inputs_embeds.empty(); }
@@ -72,11 +80,12 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
     max_new_tokens = std::min(max_new_tokens, cfg_.dense.max_seq_len - static_cast<int>(prompt.size()));
     if (options.json_constraint && (options.json_constraint->vocab_size() != static_cast<size_t>(cfg_.vocab_size) || !max_new_tokens))
         throw std::invalid_argument("JSON generation needs a matching vocabulary and room for output tokens");
+    if (options.think_close_id >= 0) validate_token_id(options.think_close_id, 0, cfg_.vocab_size);
     validate_token_ids(prompt, 0, cfg_.vocab_size);
     validate_cuda_kv_capacity(static_cast<int>(prompt.size()) + max_new_tokens);
     stats = {};
     stats.prompt_tokens = static_cast<int>(prompt.size());
-    // Destroying a suspended turn (error, shutdown or disconnect) also releases its KV lease.
+    // Destroying a suspended turn (error, shutdown or disconnect) rolls back reusable prefix and releases its KV lease.
     auto state = std::shared_ptr<ServeTurn>(new ServeTurn(*this, prompt, max_new_tokens, graph, stats, std::move(options)),
         [this, &ctx](ServeTurn* turn) {
             if (turn->slot) {
@@ -84,7 +93,18 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
                 const auto runtime = ctx.lock_runtime();
                 const CudaDeviceGuard device(ctx.driver_context(), std::nothrow);
                 (void)cudaStreamSynchronize(ctx.stream());
-                sessions_->release_lease(*turn->slot, false);
+                bool keep = false;
+                if (turn->reuse()) {
+                    const int limit = turn->prefilling ? turn->pos : turn->stats.prompt_tokens;
+                    if (limit > 0) {
+                        try {
+                            keep = sessions_->rollback_to_prefix(ctx, std::span(turn->tokens).first(limit), limit, true);
+                        } catch (...) {
+                            keep = false;
+                        }
+                    }
+                }
+                sessions_->release_lease(*turn->slot, keep);
             }
             delete turn;
         });
@@ -107,12 +127,17 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
             stats.decode_tok_per_s = stats.decode_ms > 0 && stats.generated_tokens > 1
                 ? 1000.0 * (stats.generated_tokens - 1) / stats.decode_ms : 0;
             if (turn.slot) {
-                const bool keep = !cancelled && turn.reuse();
+                bool keep = !cancelled && turn.reuse();
                 if (keep && turn.pos > stats.prompt_tokens) {
                     // Fused rows have no recurrent/NextN checkpoint. The scalar
                     // workspace logits may belong to an unrelated request.
                     if (!fused_step) executor_->save_prefix_checkpoint(ctx, turn.pos, &executor_->logits());
                     sessions_->retain_tokens(std::span(turn.tokens).first(turn.pos), true);
+                } else if (cancelled && turn.reuse()) {
+                    const int limit = turn.prefilling ? turn.pos : stats.prompt_tokens;
+                    if (limit > 0) {
+                        keep = sessions_->rollback_to_prefix(ctx, std::span(turn.tokens).first(limit), limit, true);
+                    }
                 }
                 ctx.synchronize();
                 sessions_->release_lease(*turn.slot, keep);
@@ -129,6 +154,10 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
             if (turn.cancelled()) return finish(true);
             turn.tokens.push_back(token);
             ++stats.generated_tokens;
+            if (turn.in_thought) {
+                if (token == opts.think_close_id) turn.in_thought = false;
+                else ++turn.thinking_tokens;
+            }
             if (json && !json->accept(turn.grammar, token))
                 throw std::logic_error("Sampled a token outside the JSON grammar");
             if ((opts.on_token && !opts.on_token(token)) || stats.generated_tokens == turn.max_new_tokens ||
@@ -147,6 +176,11 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
             if (turn.reuse()) {
                 turn.pos = sessions_->prepare_prefix(ctx, turn.tokens, true, CudaSessionManager::PrefixOutput::cached_logits,
                                                     executor_->logits(), nullptr, true).length;
+                if (!sessions_->gdn().empty() && opts.prefix_anchor_tokens > 0 &&
+                    opts.prefix_anchor_tokens < stats.prompt_tokens &&
+                    turn.pos == opts.prefix_anchor_tokens && !sessions_->pin_checkpoint(opts.prefix_anchor_tokens)) {
+                    executor_->save_prefix_checkpoint(ctx, turn.pos, nullptr, true);
+                }
             } else sessions_->reset_kv_and_state(ctx);
             stats.prefilled_tokens = stats.prompt_tokens - turn.pos;
             if (turn.graph && (json || opts.sampling.temperature > 0.f || opts.sampling.repeat_penalty != 1.f ||
@@ -164,12 +198,17 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
                     executor_->ensure_kv(ctx, turn.pos, turn.pos);
                 } else {
                     // Preserve image span/bidirectional prefill semantics. Text prefill yields after one engine chunk.
-                    const int rows = opts.inputs_embeds.empty() ? std::min(left, executor_->prefill_batch_limit(ctx)) : left;
+                    int rows = opts.inputs_embeds.empty() ? std::min(left, executor_->prefill_batch_limit(ctx)) : left;
+                    const bool has_anchor = opts.inputs_embeds.empty() && turn.reuse() && !sessions_->gdn().empty() &&
+                        opts.prefix_anchor_tokens > turn.pos && opts.prefix_anchor_tokens < stats.prompt_tokens;
+                    if (has_anchor) rows = std::min(rows, opts.prefix_anchor_tokens - turn.pos);
                     executor_->execute_prefill_chunks(ctx, turn.tokens.data() + turn.pos, rows, turn.pos, true,
                         nullptr, nullptr, rows == left, turn.reuse() && !sessions_->gdn().empty(), opts.inputs_embeds, opts.cancel);
                     turn.pos += rows;
                     if (turn.reuse()) {
-                        executor_->save_prefix_checkpoint(ctx, turn.pos, rows == left ? &executor_->logits() : nullptr);
+                        const bool at_anchor = !sessions_->gdn().empty() && opts.prefix_anchor_tokens > 0 &&
+                            opts.prefix_anchor_tokens < stats.prompt_tokens && turn.pos == opts.prefix_anchor_tokens;
+                        executor_->save_prefix_checkpoint(ctx, turn.pos, rows == left ? &executor_->logits() : nullptr, at_anchor);
                         sessions_->retain_tokens(std::span(turn.tokens).first(turn.pos), true);
                     }
                     if (rows < left) {
@@ -213,7 +252,8 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
         stats.used_cuda_graph = executor_->decode(ctx, *turn.decode, turn.pos, turn.graph && sessions_->num_leases() == 1,
                                                   greedy, true, &turn.tokens.back()) || stats.used_cuda_graph;
         ++turn.pos;
-        const auto next = greedy ? executor_->download_argmax(ctx) : turn.gpu_topk()
+        const auto next = turn.should_force_think_close() ? opts.think_close_id
+            : greedy ? executor_->download_argmax(ctx) : turn.gpu_topk()
             ? executor_->sample_topk_gpu(ctx, opts.sampling, turn.rng) : [&] {
                 auto row = ctx.download(executor_->logits());
                 return turn.sample_cpu(row.data<float>(), cfg_.vocab_size);
@@ -286,7 +326,9 @@ void FusionModel::serve_cuda_decode_batch(CudaContext& ctx, std::span<Generation
             const auto sample = Clock::now();
             try {
                 const auto row = logits.slice_dim0(i, 1);
-                const auto token = turn.greedy() ? greedy_ids[next++] : turn.gpu_topk()
+                const int32_t greedy_tok = turn.greedy() ? greedy_ids[next++] : -1;
+                const auto token = turn.should_force_think_close() ? turn.options.think_close_id
+                    : turn.greedy() ? greedy_tok : turn.gpu_topk()
                     ? executor_->sample_topk_gpu(ctx, turn.options.sampling, turn.rng, &row) : [&] {
                         auto host = ctx.download(row);
                         return turn.sample_cpu(host.data<float>(), cfg_.vocab_size);

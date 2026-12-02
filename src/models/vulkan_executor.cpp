@@ -771,6 +771,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     if (json && json->vocab_size() != static_cast<size_t>(cfg.vocab_size))
         throw std::invalid_argument("JSON grammar vocabulary does not match Vulkan model");
     if (json && max_new_tokens == 0) throw std::invalid_argument("JSON generation needs room for output tokens");
+    if (options.think_close_id >= 0) validate_token_id(options.think_close_id, 0, cfg.vocab_size);
     auto grammar = json ? json->initial_state() : JsonGrammarState{};
     std::mt19937_64 rng(options.sampling.seed);
     const auto cancel = [&] { return options.cancel && options.cancel->load(std::memory_order_relaxed); };
@@ -808,6 +809,11 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     int pos = start_pos + cached + prefilled;
     int gen_count = 0;
     int decode_steps = 0;
+    bool in_thought = !json && options.open_thought && options.thinking_budget > 0 && options.think_close_id >= 0;
+    int thinking_tokens = 0;
+    const auto should_force_think_close = [&] {
+        return in_thought && thinking_tokens >= options.thinking_budget;
+    };
     bool cancelled = cached + prefilled < prompt_len || cancel();
     if (!cancelled && options.on_prefill) cancelled = !options.on_prefill(prompt_len, cached);
     const auto td0 = Clock::now();
@@ -818,6 +824,10 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         if (json && !json->accept(grammar, id)) throw std::logic_error("Sampled a token outside the JSON grammar");
         tokens.push_back(id);
         ++gen_count;
+        if (in_thought) {
+            if (id == options.think_close_id) in_thought = false;
+            else ++thinking_tokens;
+        }
         const bool eos = id == stop_eos_id;
         const bool callback_stop = !eos && options.on_token && !options.on_token(id);
         cancelled = cancel();
@@ -858,11 +868,17 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     };
     while (running && !cancel()) {
         if (!speculative) {
-            running = emit(decode(tokens.back()));
+            if (should_force_think_close()) {
+                decode(tokens.back(), false);
+                running = emit(options.think_close_id);
+            } else {
+                running = emit(decode(tokens.back()));
+            }
             continue;
         }
         const int start = pos;
         int limit = std::min(remaining() - 1, batch_limit - 1);
+        if (in_thought) limit = std::min(limit, std::max(0, options.thinking_budget - thinking_tokens - 1));
         if (auto_depth) limit = controller.choose_depth(limit, std::max(0, start - mtp_pos));
         std::vector<int32_t> input{tokens.back()};
         std::vector<Sampler::Distribution> draft_probs;
@@ -943,6 +959,11 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         const int proposed = static_cast<int>(input.size()) - 1;
         const auto begin = Clock::now();
         if (!proposed) {
+            if (should_force_think_close()) {
+                decode(input.front(), false);
+                running = emit(options.think_close_id);
+                continue;
+            }
             const auto next = decode(input.front());
             if (auto_depth) controller.observe_verify(1, elapsed_ms(begin));
             running = emit(next);
@@ -968,7 +989,8 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
             const auto proposal = bonus ? -1 : input[i + 1];
             const Sampler::Distribution point_mass{{1.0, proposal}};
             const auto* q = !bonus && stochastic ? (draft ? &draft_probs[i] : &point_mass) : nullptr;
-            const auto id = greedy ? selectable_id(verified_ids[i]) :
+            const auto id = (bonus && should_force_think_close()) ? options.think_close_id :
+                greedy ? selectable_id(verified_ids[i]) :
                 choose(std::span(logits).subspan(static_cast<size_t>(i) * cfg.vocab_size, cfg.vocab_size), q, proposal);
             const bool accepted = !bonus && id == proposal;
             const auto before = gen_count;

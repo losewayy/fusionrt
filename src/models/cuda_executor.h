@@ -27,9 +27,10 @@ public:
     const Tensor& logits() const { return work_.logits; }
     void set_mtp_hidden_capture(bool capture) { capture_mtp_hidden_ = capture; }
     std::vector<float> prefill_cached(CudaContext&, const std::vector<int32_t>&, bool fused, int* prefilled_tokens,
-                                      LayerTrace*, OpTrace*, const std::atomic_bool* cancel);
+                                      LayerTrace*, OpTrace*, const std::atomic_bool* cancel,
+                                      int prefix_anchor_tokens = 0);
     int prefill_draft_cached(CudaContext&, const std::vector<int32_t>&, bool fused, const std::atomic_bool* cancel);
-    void save_prefix_checkpoint(CudaContext&, int tokens, const Tensor* logits);
+    void save_prefix_checkpoint(CudaContext&, int tokens, const Tensor* logits, bool pinned = false);
     int prefill_batch_limit(CudaContext&, bool verify = false) const;
     void validate_input_embeddings(std::span<const InputEmbedding>, size_t tokens) const;
     void ensure_kv(CudaContext&, int first_write, int tokens);
@@ -39,11 +40,12 @@ public:
     void execute_prefill_chunks(CudaContext&, const int32_t*, int count, int start_pos, bool fused,
                                 LayerTrace*, OpTrace*, bool compute_logits = true, bool checkpoint_pages = false,
                                 std::span<const InputEmbedding> = {}, const std::atomic_bool* cancel = nullptr,
-                                PrefillReplay* = nullptr, bool allow_row_prune = false);
+                                PrefillReplay* = nullptr, bool allow_row_prune = false,
+                                int prefix_anchor_tokens = 0);
     std::vector<float> prefill_cuda_impl(CudaContext&, const int32_t*, int count, int start_pos, bool fused,
                                        LayerTrace* = nullptr, OpTrace* = nullptr, bool checkpoint_pages = false,
                                        std::span<const InputEmbedding> = {}, const std::atomic_bool* cancel = nullptr,
-                                       bool allow_row_prune = true);
+                                       bool allow_row_prune = true, int prefix_anchor_tokens = 0);
     size_t inspect_scratch(CudaContext&);
     int32_t download_argmax(CudaContext&);
     int32_t sample_gpu(CudaContext&);

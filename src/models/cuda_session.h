@@ -14,6 +14,7 @@ public:
         : weights_(weights), invalidate_graph_(std::move(invalidate_graph)) {}
     void set_num_slots(int n);
     int num_slots() const { return static_cast<int>(cuda_slots_.size()); }
+    void enable_secondary_cache_slot(bool enabled) { secondary_cache_slot_enabled_ = enabled; }
     CudaLoadSettings load_settings() const;
     void configure_placement(DType, size_t);
     void start_sessions(DType, size_t slab_count);
@@ -41,6 +42,7 @@ public:
     void upload_recurrent(CudaContext&, const HostRecurrentState&);
     void clear_cuda_history();
     void clear_histories();
+    bool rollback_to_prefix(CudaContext&, std::span<const int32_t> tokens, int limit, bool fused);
     void forget_tokens() { active().cached_tokens.clear(); }
     void retain_tokens(std::span<const int32_t> tokens, bool fused) {
         active().cached_tokens.assign(tokens.begin(), tokens.end());
@@ -63,7 +65,9 @@ public:
     void ensure_cuda_kv(CudaContext&, int first_write, int tokens, std::span<CudaSparseMoELayer>);
     void validate_cuda_kv_capacity(int tokens) const;
     void promote_cuda_expert_slabs(CudaContext&, int budgeted_tokens, std::span<CudaSparseMoELayer>);
-    void save_cuda_checkpoint(CudaContext&, int tokens, const Tensor* logits, const Tensor& mtp_hidden = {});
+    void save_cuda_checkpoint(CudaContext&, int tokens, const Tensor* logits, const Tensor& mtp_hidden = {},
+                              bool pinned = false);
+    bool pin_checkpoint(int tokens);
     void observe_prefix_prefill(int tokens, double ms);
     ModelMemory cache_memory() const;
     int cuda_max_active_tokens() const;
@@ -79,12 +83,20 @@ private:
     std::function<void()> invalidate_graph_;
     struct GdnSnapshot {
         std::unique_ptr<uint8_t, decltype(&cudaFree)> data{nullptr, cudaFree};
+        std::unique_ptr<uint8_t, decltype(&cudaFreeHost)> pinned_host{nullptr, cudaFreeHost};
+        std::vector<uint8_t> pageable_host;
+        size_t ssm_bytes = 0;
         size_t logits_bytes = 0;
         size_t mtp_hidden_bytes = 0;
+
+        bool on_host() const { return !data && (pinned_host != nullptr || !pageable_host.empty()); }
+        const uint8_t* host_ptr() const { return pinned_host ? pinned_host.get() : pageable_host.data(); }
+        size_t total_bytes() const { return ssm_bytes + logits_bytes + mtp_hidden_bytes; }
     };
     struct GdnCheckpoint {
         int tokens;
         std::shared_ptr<const GdnSnapshot> snapshot;
+        bool pinned = false;
     };
     struct CudaSession {
         CudaArena storage;
@@ -101,14 +113,29 @@ private:
         uint64_t last_used = 0;
         size_t leased_pages = 0;  // Nonzero even on architectures without paged KV.
     };
+    struct ArchivedSlot {
+        CudaKvPool::Table pages;
+        std::vector<GdnCheckpoint> checkpoints;
+        std::vector<int32_t> cached_tokens;
+        int mtp_kv_valid_len = 0;
+        bool cached_fused = true;
+        uint64_t last_used = 0;
+    };
+    static constexpr size_t kProtectedPrefixTokens = 1024;
     CudaSession& active() { require_loaded(); return *cuda_slots_[active_slot_]; }
     const CudaSession& active() const { require_loaded(); return *cuda_slots_[active_slot_]; }
     std::unique_ptr<CudaSession> make_cuda_session() const;
+    size_t session_storage_bytes() const;
     size_t cuda_kv_page_bytes() const;
+    size_t compute_vram_reserve(size_t memory_budget) const;
+    void clear_archived_slot();
+    bool has_reusable_checkpoint(const CudaSession& s, bool has_mtp) const;
+    bool archive_slot(CudaContext& ctx, CudaSession& s, bool has_mtp);
     void reclaim_cuda_expert_slabs(CudaContext&, size_t, bool, std::span<CudaSparseMoELayer>);
 
     CudaKvPool cuda_kv_pool_;
     std::vector<std::unique_ptr<CudaSession>> cuda_slots_{1};
+    std::optional<ArchivedSlot> archived_slot_;
     DType cuda_kv_dtype_ = DType::F32;
     RuntimeElasticityController elasticity_;
     size_t active_slot_ = 0;
@@ -118,10 +145,15 @@ private:
     size_t requested_kv_budget_ = 0;
     int kv_commitment_tokens_ = 0;
     bool may_evict_paused_cuda_slots_ = false;
+    bool secondary_cache_slot_enabled_ = false;
     struct ExpertSlab {
         std::unique_ptr<uint8_t, decltype(&cudaFree)> storage{nullptr, cudaFree};
         size_t bytes = 0;
     };
+    cudaError_t (*allocate_checkpoint_)(void**, size_t) = [](void** data, size_t bytes) {
+        return cudaMalloc(data, bytes);
+    };
+    size_t checkpoint_vram_reserve_override_ = 0;
     std::vector<ExpertSlab> expert_slabs_;
     size_t expert_slab_bytes_ = 0;
     uint64_t expert_residency_gen_ = 0;

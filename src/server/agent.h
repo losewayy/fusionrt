@@ -35,7 +35,11 @@ struct ToolResult {
     std::vector<Attachment> images{};
 };
 
-using Block = std::variant<std::string, ToolCall, ToolResult, Image>;
+struct Thought {
+    std::string text;
+};
+
+using Block = std::variant<std::string, ToolCall, ToolResult, Image, Thought>;
 
 struct Message {
     Role role;
@@ -43,6 +47,7 @@ struct Message {
 };
 
 enum class Choice { automatic, none, required, named };
+enum class ThinkingMode { auto_default, disabled, enabled };
 
 struct GenerationParams {
     int max_tokens = std::numeric_limits<int>::max();
@@ -50,6 +55,8 @@ struct GenerationParams {
     std::vector<std::string> stops;
     bool stream = false;
     std::optional<JsonRoot> json;
+    ThinkingMode thinking_mode = ThinkingMode::auto_default;
+    int thinking_budget = 0;  // 0 = unlimited when thinking is enabled/auto
 };
 
 struct AgentRequest {
@@ -67,6 +74,7 @@ struct AgentPrompt {
     std::string text;
     std::string call_prefix;
     bool open_thought = false;
+    size_t system_prefix_chars = 0;
     ToolSyntax tool_syntax = ToolSyntax::tagged_json;
     std::vector<const Image*> images;
     std::vector<size_t> image_offsets;
@@ -88,6 +96,7 @@ public:
     void push(std::string_view chunk);
     void finish();
     bool truncated_call() const { return truncated_call_; }
+    bool in_thought() const { return mode_ == Mode::thought; }
 
 private:
     enum class Mode { text, thought, tagged, json };
@@ -113,15 +122,11 @@ private:
 
 enum class Finish { stop, length, truncated_tool_call, stop_sequence, cancelled };
 
-struct Thought {
-    std::string text;
-};
-
 using OutputBlock = std::variant<std::string, ToolCall, Thought>;
 
 struct AgentResult {
     std::vector<OutputBlock> output;
-    int input_tokens = 0, cached_input_tokens = 0, output_tokens = 0;
+    int input_tokens = 0, cached_input_tokens = 0, output_tokens = 0, reasoning_tokens = 0;
     Finish finish = Finish::stop;
     std::string stop_sequence;
 
@@ -140,7 +145,7 @@ public:
     void thought(std::string_view text);
     void call(ToolCall call);
     void finish(Finish reason, int output_tokens, std::string stop_sequence = {},
-                JsonObject diagnostics = {});
+                JsonObject diagnostics = {}, int reasoning_tokens = 0);
     void error(std::string_view message);
     JsonValue body() const;
     bool connected() const { return connected_; }

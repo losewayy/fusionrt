@@ -1,0 +1,104 @@
+# FusionRT 参数与自动调度说明书
+
+## 一、开箱即用原则（零参数默认最优）
+
+日常启动只需要传 `--model`：
+
+```bash
+fusionrt serve --model /path/to/model.gguf
+```
+
+FusionRT 会按硬件与权重自动把能开的最优能力全部打开，只在你主动传入覆盖开关（如 `--no-*` 或显式参数）时才按手动配置运行：
+
+| 自动启用的能力 | 默认行为 | 如何手动关闭 / 覆盖 |
+|---|---|---|
+| **硬件画像（`--profile`）** | 按顺序自动读取 `FUSIONRT_DEVICE_PROFILE`、`./device_profile.json`、`<可执行文件目录>/device_profile.json`、`~/.fusionrt/device_profile.json` | `--profile FILE` 指定文件，或 `--no-profile` 禁用自动发现 |
+| **CUDA Graph** | 默认开启（跟随硬件画像推荐；开启 `--fit` 流式分层或使用 Vulkan 时自动停用） | `--graph` / `--no-graph` |
+| **弹性显存（`--elastic-vram`）** | 默认开启，空闲显存自动借给热专家，KV 增长时自动归还 | `--no-elastic-vram` |
+| **KV Cache 精度（`--kv-dtype`）** | 默认 `auto`，**加载模型时一次性定死**，整个运行期绝不中途切换或清空前缀缓存 | `--kv-dtype f16\|bf16\|fp8\|q8_0\|k8v4\|k4v4\|f32` |
+| **超显存自动分层（`--fit`）** | 默认开启（仅 CUDA）；显存装得下时零开销且保持 CUDA Graph，装不下时自动把溢出层流式卸载到内存 | `--no-fit`（超显存时直接拒载） |
+| **混合 MoE 物理核亲和性** | 默认 `auto`（存在 CPU 冷专家时自动分散绑到物理核，避免超线程争抢；全 GPU 模型不启动 CPU 线程池） | `--cpu-affinity none` 或 `--threads N` |
+| **原生 MTP 投机解码** | 检测到 GGUF 内嵌原生 MTP / NextN 权重，且未开启互斥模式（`--slots > 1` / `--block-diffusion` / `--image` / 路由跟踪）时，自动启用 `--spec-mtp --draft-tokens auto` | `--no-spec-mtp` 关闭，或 `--draft-tokens N` 固定深度 |
+| **多模态视觉投影（`--mmproj`）** | `serve` 模式（非块扩散）及 `run --image` 模式下，自动扫描模型同目录下的 `mmproj*.gguf`（优先 `F16 > BF16 > Q8_0 > F32`）并挂载 | `--mmproj FILE` 指定文件，或 `--no-mmproj` 禁用 |
+| **IR 融合与共享 KV 尾部裁剪** | 默认全部开启（`row-prune=last`） | `--unfused` / `FUSIONRT_PREFILL_ROW_PRUNE=off` |
+
+每次自动启用硬件画像、伴生 `mmproj` 或原生 MTP 时，启动日志都会打印一行 `auto-config:` 提示，透明可查。
+
+---
+
+## 二、全参数速查表
+
+### 1. 基础与服务入口
+
+| 参数 | 默认值 | 作用说明 | 边界与注意 |
+|---|---|---|---|
+| `--model PATH` | 必填 | 主模型路径（`.gguf` 或 Safetensors 目录） | — |
+| `--backend cuda\|vulkan` | `cuda`（编译了 CUDA 时） | 选择计算后端 | Vulkan 不支持 `--fit`、`--cpu-affinity`、`--threads`、KV 字节预算和 `--block-diffusion` |
+| `--vk-device N` | `0` | 选择 Vulkan 设备编号 | 仅 `--backend vulkan` |
+| `--host` / `--port` | `127.0.0.1` / `8080` | `serve` 监听地址与端口 | — |
+| `--max-seq N` | `4096` | 单条上下文最大长度上限 | 决定 KV 规划上限；跑 32K 长上下文时按需调大并搭配压缩 KV |
+| `--slots N` | `1` | 并发槽位数 | `N > 1` 时：CUDA 开启连续合批与多请求融合解码；Vulkan 开启多缓存槽 CoW/LRU。开启多槽时不会自动启用单槽 `--spec-mtp` |
+
+### 2. 硬件画像、显存与 KV 调度
+
+| 参数 | 默认值 | 作用说明 | 边界与注意 |
+|---|---|---|---|
+| `--profile FILE` / `--no-profile` | 自动发现 | 加载 `inferpeak` 导出的硬件画像（GPU/CPU/PCIe 实测带宽与 Graph 推荐） | 强烈建议运行一次 `inferpeak` 并将结果放到 `~/.fusionrt/device_profile.json` |
+| `--graph` / `--no-graph` | 自动开启 | 强制开启或关闭 CUDA Graph | 流式 `--fit` 生效或 Vulkan 下不使用 Graph |
+| `--elastic-vram` / `--no-elastic-vram` | 开启 | 弹性显存 Slab 借用与回收 | 日常无需关闭 |
+| `--kv-dtype` | `auto` | KV Cache 格式：`auto`、`f32`、`f16`、`bf16`、`fp8`、`q8_0`、`k8v4`、`k4v4` | 加载时一次性定死，运行期不切换；长上下文推荐启动时显式指定 `q8_0` 或 `k8v4` |
+| `--fit` / `--no-fit` | 开启（CUDA） | 稠密大模型超显存时自动分层流式卸载 | 显存足够时零开销；实际发生分层后自动退出 CUDA Graph |
+| `--kv-vram-mb` / `--host-kv-mb` | `0`（自动） | 手动限制显存 KV 预算 / 主机分页 KV 预算（MiB） | 仅 CUDA，进阶调优用 |
+
+### 3. MoE 混合推理调度
+
+| 参数 | 默认值 | 作用说明 | 边界与注意 |
+|---|---|---|---|
+| `--threads N` | `0`（自动物理核数） | CPU 冷专家计算线程数 | 仅 CUDA 混合 MoE |
+| `--cpu-affinity auto\|spread\|none` | `auto`（物理核分散） | 控制 CPU 线程是否分散绑定到物理核 | `auto` 与 `spread` 等价，日常保持默认即可 |
+| `--moe-gpu-experts N` | `-1`（自动规划） | 手动指定每层驻留 GPU 的热专家数量 | 日常交给规划器即可 |
+| `--moe-dynamic-cache` | 关闭 | 运行期按热度动态把冷专家换入 GPU | 未配 `--moe-route-profile` 时会改为各层均衡分配而非前缀全 GPU，按实测决定是否开启 |
+| `--moe-route-profile FILE` | 空 | 加载离线采集的路由热度表优化专家排布 | 配合 `--trace-moe-routes` 生成 |
+| `--trace-moe-routes FILE` | 空 | 导出运行期 MoE 路由轨迹 | 仅离线采样用，开启会关闭连续合批 |
+
+### 4. 多模态、投机解码与块扩散
+
+| 参数 | 默认值 | 作用说明 | 边界与注意 |
+|---|---|---|---|
+| `--mmproj GGUF` / `--no-mmproj` | 自动发现（`serve` 与 `run --image`） | 挂载视觉投影权重 | 与 `--block-diffusion` 互斥 |
+| `--image PATH` | 空 | 传入图片路径（可重复） | 支持非交错 8-bit PNG、24/32-bit 未压缩 BMP、PPM、PGM |
+| `--spec-mtp` / `--no-spec-mtp` | 检测到原生 MTP 时自动开启 | 启用原生 MTP / NextN 投机解码 | 与 `--spec-ngram`、`--draft-model`、`--block-diffusion` 互斥；`serve` 下开启会退出 `--slots > 1` 连续合批 |
+| `--draft-tokens N\|auto` | 自动启用 MTP 时为 `auto`；手动默认 `4` | 投机草稿长度，`auto`（或 `0`）为动态深度 | `auto` 仅支持 `--spec-mtp` |
+| `--spec-p-min F` | `0.1` | MTP 草稿概率截断阈值（0–1） | 仅配合 `--spec-mtp` |
+| `--draft-model GGUF` / `--spec-ngram K` | 关闭 | 外挂小模型草稿投机 / N-gram 投机 | 适用于无原生 MTP 的模型，三类投机互斥 |
+| `--block-diffusion` | 关闭 | 启用 Clover 预览版 GGUF 块扩散解码 | 仅 CUDA + Clover；与 `--mmproj`、投机解码、路由跟踪、连续合批全互斥 |
+
+### 5. 采样与纯调试开关
+
+- **采样参数**：`--temp`、`--top-k`、`--top-p`、`--min-p`、`--repeat-penalty`、`--seed`、`--json`（JSON 语法约束）。
+- **调试与基准**：`--unfused`（关 IR 融合）、`--cpu-moe-f32`（关 CPU MoE Q8 激活）、`--profile-ops FILE`、`--trace-layers FILE`、`--trace-moe`、`--warmup N`。
+- **环境变量**：
+  - `FUSIONRT_DEVICE_PROFILE`：全局硬件画像路径。
+  - `FUSIONRT_PREFILL_ROW_PRUNE=off|skip|last`：共享 KV 尾部裁剪策略（默认 `last`）。
+  - `FUSIONRT_DISABLE_FUSED_CB=1`：关闭多请求融合解码但保留连续调度。
+
+---
+
+## 三、常用场景示例
+
+```bash
+# 1. 日常最省心启动（自动发现画像、伴生 mmproj、原生 MTP、超显存自动分层、物理核亲和性）
+fusionrt serve --model /path/to/model.gguf
+
+# 2. 跑 32K 长上下文（启动时定死压缩 KV，不中途切换）
+fusionrt serve --model /path/to/model.gguf --max-seq 32768 --kv-dtype k8v4
+
+# 3. 多请求高吞吐并发服务（启用 4 槽连续合批 + 融合解码）
+fusionrt serve --model /path/to/model.gguf --slots 4
+
+# 4. 进阶用户手动关闭某项自动策略（例如纯 AR 对照、或纯文本不挂视觉）
+fusionrt serve --model /path/to/model.gguf --no-spec-mtp --no-mmproj
+
+# 5. 启动前毫秒级预检模型结构与显存分层规划
+fusionrt inspect --model /path/to/model.gguf --device-memory
+```

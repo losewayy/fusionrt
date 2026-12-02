@@ -436,6 +436,43 @@ void test_cuda_frontier(CudaContext& ctx) {
     model.reset_kv_and_state(ctx);
     if (run(long_prompt) != branched)
         throw std::runtime_error("NextN restored page must preserve cold greedy IDs");
+
+    // Host-spilled GDN + native MTP multi-turn continuation and prompt-boundary fork under tight VRAM.
+    model.reset_kv_and_state(ctx);
+    CudaReviewTestAccess::checkpoint_reserve_override(model) = std::numeric_limits<size_t>::max() / 2;
+    const auto turn1 = run(long_prompt);
+    if (model.cuda_cache_memory().host_ssm_bytes == 0) {
+        throw std::runtime_error("Native MTP + GDN must spill checkpoints to Host RAM when VRAM is tight");
+    }
+    auto turn2 = turn1;
+    turn2.pop_back();
+    turn2.insert(turn2.end(), {3, 4, 5, 6});
+    const auto turn2_actual = run(turn2);
+    if (stats.prefilled_tokens != 4 || stats.mtp_prefill_kv_rows != 4) {
+        throw std::runtime_error("Native MTP Turn 2 continuation must hit host-spilled end-of-turn checkpoint");
+    }
+    auto diverge_after_prompt = long_prompt;
+    diverge_after_prompt.insert(diverge_after_prompt.end(), {5, 6});
+    const auto after_prompt_actual = run(diverge_after_prompt);
+    if (stats.prefilled_tokens != 2 || stats.mtp_prefill_kv_rows != 2) {
+        throw std::runtime_error("Native MTP fork after prompt must hit host-spilled end-of-prefill checkpoint");
+    }
+    auto diverge_page = long_prompt;
+    diverge_page.back() = 4;
+    const auto diverged_actual = run(diverge_page);
+    if (stats.prefilled_tokens != 21 || stats.mtp_prefill_kv_rows != 21) {
+        throw std::runtime_error("Native MTP divergence must hit host-spilled page checkpoint");
+    }
+    CudaReviewTestAccess::checkpoint_reserve_override(model) = 0;
+    model.reset_kv_and_state(ctx);
+    const auto cold_turn2 = run(turn2);
+    model.reset_kv_and_state(ctx);
+    const auto cold_after_prompt = run(diverge_after_prompt);
+    model.reset_kv_and_state(ctx);
+    const auto cold_diverged = run(diverge_page);
+    if (cold_turn2 != turn2_actual || cold_after_prompt != after_prompt_actual || cold_diverged != diverged_actual) {
+        throw std::runtime_error("Host-spilled GDN + native MTP prefix reuse must preserve cold greedy IDs");
+    }
     std::cout << "  [PASS] Native MTP prefix reuse through a COW fork, slot switching and target-only turns\n";
 }
 #endif
