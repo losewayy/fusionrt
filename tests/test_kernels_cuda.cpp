@@ -171,7 +171,8 @@ void test_cuda_step1_fast_paths(CudaContext& ctx) {
     // Cover both short prefill fallbacks and the chunked path under racecheck.
     for (const auto& [M, nk, nv, dk, dv] : {std::array{2, 4, 4, 128, 128},
                                             std::array{2, 4, 16, 128, 80},
-                                            std::array{17, 1, 3, 64, 80}}) {
+                                            std::array{17, 1, 3, 64, 80},
+                                            std::array{257, 1, 4, 128, 64}}) {
         int conv_dim = 2 * nk * dk + nv * dv;
         int v_dim = nv * dv;
         HostTensor hqkv = rand_f32({M, conv_dim}, rng, 0.25f);
@@ -241,15 +242,23 @@ void test_cuda_step1_fast_paths(CudaContext& ctx) {
             return lhs.storage.size() == rhs.storage.size() &&
                    std::memcmp(lhs.storage.data(), rhs.storage.data(), lhs.storage.size()) == 0;
         };
-        const auto prefill = [&](const Tensor& projection, int stride, int rows) {
+        const auto prefill = [&](const Tensor& projection, int stride, int rows, int sm_count = 0) {
             FUSIONRT_CUDA_CHECK(cudaMemsetAsync(d_cs2.ptr(), 0, d_cs2.nbytes(), ctx.stream()));
             FUSIONRT_CUDA_CHECK(cudaMemsetAsync(d_ss2.ptr(), 0, d_ss2.nbytes(), ctx.stream()));
-            cuda_ops::fused_gated_deltanet_prefill_f32(
+            return cuda_ops::fused_gated_deltanet_prefill_f32(
                 projection.ptr<float>(), stride, d_z.ptr<float>(), v_dim, d_a.ptr<float>(), nv, d_b.ptr<float>(), nv,
                 d_cw.ptr<float>(), d_cb.ptr<float>(), d_al.ptr<float>(), d_dt.ptr<float>(), d_nwg.ptr<float>(),
                 d_cs2.ptr<float>(), d_ss2.ptr<float>(), out_pf.ptr<float>(), rows, nk, nv, dk, dv, 1e-6f, qs,
-                ctx.stream(), gdn_ws.ptr<float>(), gdn_ws.numel());
+                ctx.stream(), gdn_ws.ptr<float>(), gdn_ws.numel(), false, 4, sm_count);
         };
+        if (M == 257) {
+            const auto expected_ssm = ctx.download(d_ss2);
+            // Eight wide CTAs on six SMs leave a two-CTA tail. Half-sized
+            // tiles reduce padded work without changing the recurrence.
+            if (prefill(d_qkv, conv_dim, M, 6) != 16 ||
+                !bit_equal(h2, ctx.download(out_pf)) || !bit_equal(expected_ssm, ctx.download(d_ss2)))
+                throw std::runtime_error("Compact GDN tail tile must match the wide tile bit-for-bit");
+        }
         for (int rows : {15, 16, 17}) {
             prefill(d_qkv, conv_dim, rows);
             const auto expected = ctx.download(out_pf.slice_dim0(0, rows));
@@ -936,8 +945,47 @@ static void test_cuda_kv_cache_contents(CudaContext& ctx) {
     }
 }
 
+static void test_cuda_wide_q8_decode(CudaContext& ctx) {
+    constexpr int nq = 2, nkv = 1, splits = 13;
+    constexpr int window = 32 * kKvPageTokens + 3, seq = window + 10;
+    std::mt19937_64 rng(249);
+    auto& arena = ctx.scratch_arena();
+    for (const int hd : {256, 512}) {
+        auto frame = arena.scoped_rewind();
+        const auto cache = make_cuda_kv_view(arena, DType::Q8_0, seq, nkv, hd);
+        CudaKvPool pool;
+        CudaKvPool::Table pages;
+        pool.ensure(ctx, std::span(&cache, 1), pages, 0, seq);
+        const auto q = ctx.upload(rand_f32({seq, nq * hd}, rng, 1.f), false);
+        const auto k = ctx.upload(rand_f32({seq, hd}, rng, 1.f), false);
+        const auto v = ctx.upload(rand_f32({seq, hd}, rng, 0.25f), false);
+        cuda_ops::batched_qk_norm_rope_kv_append_f32(q.ptr<float>(), k.ptr<float>(), v.ptr<float>(),
+            nullptr, nullptr, nullptr, nullptr, seq, nq, nkv, hd, 0, 0, seq, 10000.f, 1e-6f, true,
+            ctx.stream(), nq * hd, hd, hd, nullptr, DType::Q8_0, cache);
+        const auto len = arena.alloc_tensor({1}, DType::I32);
+        const int length = seq;
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(len.ptr(), &length, sizeof(length), cudaMemcpyHostToDevice, ctx.stream()));
+        const auto partial = arena.alloc_tensor({nq, splits, hd}, DType::F32);
+        const auto stats = arena.alloc_tensor({nq, splits, 2}, DType::F32);
+        const auto out = arena.alloc_tensor({nq, hd}, DType::F32);
+        auto decode = [&](int dispatch_length) {
+            const auto* query = q.ptr<float>() + static_cast<int64_t>(seq - 1) * nq * hd;
+            cuda_ops::gqa_splitk_decode_f32(query, nullptr, nullptr, out.ptr<float>(), partial.ptr<float>(),
+                stats.ptr<float>(), nq, nkv, hd, len.ptr<int>(), dispatch_length, seq, 1.f / std::sqrt(float(hd)),
+                splits, ctx.stream(), true, DType::Q8_0, nullptr, nullptr, cache, window);
+            return ctx.download(out);
+        };
+        // Graph-style device length gives both kernels identical split ranges,
+        // including a non-page-aligned window and short split tails.
+        const auto original = decode(kKvPageTokens);
+        const auto wide = decode(seq);
+        if (wide.storage != original.storage) throw std::runtime_error("Wide Q8 KV staging changed split decode output");
+    }
+}
+
 void test_cuda_sliding_window(CudaContext& ctx) {
     test_cuda_kv_cache_contents(ctx);
+    test_cuda_wide_q8_decode(ctx);
     constexpr int seq = 192, window = 32, nq = 4, nkv = 2, splits = 8;
     std::mt19937_64 rng(343);
     auto& arena = ctx.scratch_arena();

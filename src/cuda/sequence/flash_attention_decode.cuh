@@ -149,9 +149,82 @@ void k_gqa_decode_paged_f16(const float* q, float* partial_out, float* partial_m
     }
 }
 
-// Packed planes are head-major. Use aligned vector loads within each
-// quantization block; split the vectors for small mixed tiles to keep more
-// loader lanes busy.
+__device__ __forceinline__ uint4 load_kv16(const uint8_t* p) {
+    uint4 v;
+    asm("ld.global.v4.b32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
+struct alignas(32) KvBytes32 { uint4 lo, hi; };
+
+__device__ __forceinline__ KvBytes32 load_kv32(const uint8_t* p) {
+#if __CUDACC_VER_MAJOR__ >= 13 && __CUDA_ARCH__ >= 1000
+    // Explicit vector loads: NVCC can scalarize a struct load followed by
+    // byte extraction even when its pointer type guarantees alignment.
+    struct alignas(32) Wide { unsigned long long a, b, c, d; } v;
+    asm("ld.global.v4.b64 {%0, %1, %2, %3}, [%4];"
+        : "=l"(v.a), "=l"(v.b), "=l"(v.c), "=l"(v.d) : "l"(p));
+    return {{unsigned(v.a), unsigned(v.a >> 32), unsigned(v.b), unsigned(v.b >> 32)},
+            {unsigned(v.c), unsigned(v.c >> 32), unsigned(v.d), unsigned(v.d >> 32)}};
+#else
+    return {load_kv16(p), load_kv16(p + 16)};
+#endif
+}
+
+// Decode an entire 32-channel quant block per lane on wide paged tiles.
+// K8/V4 reads each packed V payload once, and both formats load each scale
+// once for both halves. Keep the same FP32 staging layout and operation order.
+template <int HD, int Tile, int Threads, bool Mixed, bool OrderedKeys = false>
+__device__ __forceinline__ void stage_decode_packed_wide(float (*keys)[HD + (OrderedKeys ? 0 : 8)],
+                                                        float (*values)[HD], CudaKvView cache,
+                                                        int base, int count, int head) {
+    static_assert(HD == 256 || HD == 512);
+    constexpr int VBytes = Mixed ? 16 : 32;
+    constexpr int Groups = HD / 32;
+    static_assert(sizeof(KvBytes32) == 32);
+    const int page_id = base / kKvPageTokens;
+    const bool one_page = base % kKvPageTokens + count <= kKvPageTokens;
+    const auto* first_page = cache.pages[page_id];
+    for (int i = threadIdx.x; i < Tile * Groups; i += Threads) {
+        const int r = i / Groups, g = i % Groups;
+        if constexpr (OrderedKeys) {
+            // Ordered score/PV never reads padding rows at the split tail.
+            if (r >= count) continue;
+        }
+        const int pos = base + min(r, count - 1);
+        const int block = kv_packed_row(pos, head) * Groups + g;
+        const auto* page = one_page ? first_page : cache.pages[pos / kKvPageTokens];
+        const auto* v = page + cache.plane_bytes;
+        const auto kbytes = load_kv32(page + block * 32);
+        const auto vbytes = [&] {
+            if constexpr (Mixed) return load_kv16(v + block * VBytes);
+            else return load_kv32(v + block * VBytes);
+        }();
+        const float dk = __half2float(reinterpret_cast<const half*>(page + cache.elements)[block]);
+        const float dv = __half2float(reinterpret_cast<const half*>(v + cache.elements / (Mixed ? 2 : 1))[block]);
+        const auto* k = reinterpret_cast<const int8_t*>(&kbytes);
+        const auto decode_v = [&](int x) {
+            if constexpr (Mixed) {
+                const auto* b = reinterpret_cast<const uint8_t*>(&vbytes);
+                return float(((b[x % 16] >> (x / 16 * 4)) & 15) - 8) * dv;
+            } else {
+                return float(reinterpret_cast<const int8_t*>(&vbytes)[x]) * dv;
+            }
+        };
+        #pragma unroll
+        for (int j = 0; j < 32; j += 4) {
+            const int col = g * 32 + j;
+            const int kc = OrderedKeys ? (g / 4) * 128 + (j / 8) * 32 + (g % 4) * 8 + j % 8 : col;
+            *reinterpret_cast<float4*>(keys[r] + kc) =
+                {k[j] * dk, k[j + 1] * dk, k[j + 2] * dk, k[j + 3] * dk};
+            *reinterpret_cast<float4*>(values[r] + col) =
+                {decode_v(j), decode_v(j + 1), decode_v(j + 2), decode_v(j + 3)};
+        }
+    }
+}
+
+// Narrow tiles divide the quant block across lanes to keep more of the CTA busy.
 template <int HD, int Tile, int Threads, bool OrderedKeys = false>
 __device__ __forceinline__ void stage_decode_k8v4(float (*keys)[HD + (OrderedKeys ? 0 : 8)], float (*values)[HD],
                                                  CudaKvView cache, int base, int count, int head) {

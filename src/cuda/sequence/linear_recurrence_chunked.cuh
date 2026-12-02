@@ -343,19 +343,19 @@ __global__ void k_gdn_chunk_coefficients(
     }
 }
 
-template <int DK, int V>
+template <int DK, int V, int Threads = kGdnStateThreads>
 __global__
 #if __CUDACC_VER_MAJOR__ >= 13 && __CUDA_ARCH__ == 1200
 __maxnreg__(DK == 128 && V == 32 ? 96 : 80)
 #else
-__launch_bounds__(kGdnStateThreads, 2)
+__launch_bounds__(Threads, 2)
 #endif
 void k_gdn_chunkwise_ssm(
     const uint2* __restrict__ qk, float* __restrict__ values_and_output,
     const unsigned* __restrict__ coefficients, float* __restrict__ ssm_state,
     int M, int packed_rows, int nk, int nv, int dv, bool tiled_value_heads)
 {
-    constexpr int C = kGdnChunk, Threads = kGdnStateThreads, ValueWarps = V / 8;
+    constexpr int C = kGdnChunk, ValueWarps = V / 8;
     constexpr int StateRows = Threads / 32 / ValueWarps * 16;
     static_assert(C == 16 && DK % StateRows == 0 && 2 * ValueWarps <= Threads / 32);
     // The state operands are dead before the triangular matrices are staged.

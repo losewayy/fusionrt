@@ -1,4 +1,4 @@
-#include "cpu_moe_x86_k.h"
+#include "cpu_moe_x86_repack.h"
 
 namespace fusionrt {
 namespace {
@@ -108,4 +108,72 @@ CpuMoeQ8SmallRows cpu_moe_avx512_basis_q8_rows(DType dtype) {
     }
 }
 
+namespace cpu_moe_repack {
+namespace {
+
+__m512i pair_codes(const uint8_t* w) {
+    const auto p = _mm512_broadcast_i64x4(load_codes(w));
+    return _mm512_and_si512(_mm512_mask_srli_epi16(p, 0xffff0000u, p, 4), _mm512_set1_epi8(15));
+}
+
+template<DType Type>
+struct RepackedDecode512 {
+    template<int First>
+    static auto load(const uint8_t* w) {
+        const auto table = _mm512_broadcast_i32x4(_mm_loadu_si128(
+            reinterpret_cast<const __m128i*>(nibble_grid<Type>())));
+        return std::array{_mm512_shuffle_epi8(table, pair_codes(w + First * 16)),
+                          _mm512_shuffle_epi8(table, pair_codes(w + (First + 2) * 16))};
+    }
+
+    static __m256i dot4(const std::array<__m512i, 2>& w, const CpuQ8Small* x) {
+        const auto dot = [&](int i) {
+            const auto a = join(load_bytes(x[2 * i].values), load_bytes(x[2 * i + 1].values));
+            const auto signed_a = _mm512_mask_sub_epi8(a, _mm512_movepi8_mask(w[i]), _mm512_setzero_si512(), a);
+            return _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_abs_epi8(w[i]), signed_a);
+        };
+        const auto lo = dot(0), hi = dot(1);
+        return reduce_four_groups(_mm512_castsi512_si256(lo), _mm512_extracti64x4_epi64(lo, 1),
+                                  _mm512_castsi512_si256(hi), _mm512_extracti64x4_epi64(hi, 1));
+    }
+};
+
+#if defined(_MSC_VER)
+#pragma float_control(precise, on, push)
+#pragma fp_contract(off)
+#endif
+float repacked_q4_vnni_dot(const uint8_t* w, const CpuQ8K* x, int cols) {
+    const auto* meta = w + cols / 2;
+    float result = 0.f;
+    for (int b = 0; b < cols / 256; ++b, w += kCodes, meta += metadata_bytes(DType::Q4_K), ++x) {
+        auto sum = _mm512_setzero_si512();
+        for (int g = 0; g < 8; g += 2) {
+            const auto a = _mm512_loadu_si512(x->values + g * 32);
+            const auto q = _mm512_dpbusd_epi32(_mm512_setzero_si512(), pair_codes(w + g * 16), a);
+            const auto scales = join(_mm256_set1_epi32(meta[4 + g]), _mm256_set1_epi32(meta[5 + g]));
+            sum = _mm512_add_epi32(sum, _mm512_mullo_epi32(q, scales));
+        }
+        result += q4_finish(meta, *x, sum_wide(sum));
+    }
+    return result;
+}
+#if defined(_MSC_VER)
+#pragma float_control(pop)
+#endif
+}  // namespace
+
+CpuMoeQ8SmallDot vnni_small_dot(DType type) {
+    switch (type) {
+        case DType::IQ3_XXS: return repacked_three_bit_dot<DType::IQ3_XXS, RepackedDecode512<DType::IQ3_XXS>>;
+        case DType::IQ3_S: return repacked_three_bit_dot<DType::IQ3_S, RepackedDecode512<DType::IQ3_S>>;
+        case DType::Q3_K: return repacked_three_bit_dot<DType::Q3_K, RepackedDecode512<DType::Q3_K>>;
+        case DType::IQ4_XS: return repacked_iq4_dot<true>;
+        default: return nullptr;
+    }
+}
+
+CpuMoeQ8Dot vnni_q8_dot(DType type) {
+    return type == DType::Q4_K ? repacked_q4_vnni_dot : nullptr;
+}
+}  // namespace cpu_moe_repack
 }  // namespace fusionrt

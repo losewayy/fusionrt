@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cpu_moe.h"
+#include "cpu_moe_repack.h"
 #include "fusionrt/weight_codec.h"
 #include <array>
 #include <immintrin.h>
@@ -391,16 +391,24 @@ struct ThreeBitDecode256 {
     }
 };
 
-template<DType Type, class Decode, int Rows>
+template<DType Type, class Decode, int Rows, bool Repacked = false>
 void three_bit_q8_rows(const uint8_t* w, const CpuQ8Small* const* input, int cols, float* result) {
     using Basis = IntegerWeightBasis<Type>;
     constexpr bool q3k = Type == DType::Q3_K;
     __m256 accum[Rows]{};
-    for (int block = 0; block < cols / 256; ++block, w += Basis::kBlockBytes) {
+    constexpr int block_bytes = Repacked ? cpu_moe_repack::kCodes : Basis::kBlockBytes;
+    const auto* meta = Repacked ? w + cols / 2 : nullptr;
+    for (int block = 0; block < cols / 256; ++block, w += block_bytes) {
         // IQ3_XXS's scales are (2*s+1)/4, and binary16 times the small
         // integer scales is exactly representable in FP32 in all three formats.
-        const float d = codec_detail::half(w + (q3k ? 108 : 0)) * (Type == DType::IQ3_XXS ? 0.25f : 1.f);
-        const auto scales = three_bit_scales<Type>(w);
+        const auto* scale_base = Repacked ? meta : w + (q3k ? 108 : 0);
+        const float d = codec_detail::half(scale_base) * (Type == DType::IQ3_XXS ? 0.25f : 1.f);
+        const auto scales = [&] {
+            if constexpr (!Repacked) return three_bit_scales<Type>(w);
+            else if constexpr (q3k) return _mm_loadu_si128(reinterpret_cast<const __m128i*>(meta + 2));
+            else return _mm_loadl_epi64(reinterpret_cast<const __m128i*>(meta + 2));
+        }();
+        if constexpr (Repacked) meta += cpu_moe_repack::metadata_bytes(Type);
         const auto group4 = [&]<int First> {
             const auto weights = Decode::template load<First>(w);
             const auto sw = three_bit_scale4<Type, First>(scales, d);
