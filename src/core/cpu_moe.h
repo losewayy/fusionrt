@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fusionrt/tensor.h"
+#include <cstddef>
 #include <memory>
 #include <span>
 
@@ -47,8 +48,14 @@ struct CpuMoeWorkspace {
         const uint8_t* up;
         const uint8_t* down;
     };
+    // Written through atomic_ref only while the worker job is published.
+    struct alignas(64) DecodeJobState {
+        int pending, ready, down_cursor;
+        std::byte padding[64 - 3 * sizeof(int)]{};
+    };
     std::vector<Job> jobs;
-    std::vector<int> offsets, grouped, tiles;
+    std::vector<DecodeJobState> decode_jobs;
+    std::vector<int> offsets, grouped, tiles, expert_offsets;
     std::vector<float> activation, down_dots;
     std::vector<CpuQ8K> input_q8, activation_q8;
     std::vector<CpuQ8Small> input_q8_small, activation_q8_small;
@@ -56,13 +63,19 @@ struct CpuMoeWorkspace {
 
 struct CpuMoePreparedWeights;
 
+struct CpuMoeTraffic {
+    int64_t weight_bytes = 0; // Logical weight scans, not cache misses.
+    int tile_count = 0;
+};
+
 // Routes are token-major and ordered by the router within each token.
 int cpu_moe_accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const HostTensor& gate, const HostTensor& up, const HostTensor& down,
     const int32_t* indices, const float* weights, int first_cold, int host_first, int rows, int top_k,
     const float* input, float* output, CpuMoeMode mode = CpuMoeMode::Parallel,
     bool geglu = false, const float* gate_scale = nullptr, const float* up_scale = nullptr,
-    const int32_t* expert_to_slot = nullptr, const CpuMoePreparedWeights* prepared = nullptr);
+    const int32_t* expert_to_slot = nullptr, const CpuMoePreparedWeights* prepared = nullptr,
+    CpuMoeTraffic* traffic = nullptr);
 
 // The gate tensor also holds up when the separate up tensor is empty.
 void cpu_moe_accumulate(const HostTensor& gate, const HostTensor& up, const HostTensor& down,

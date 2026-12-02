@@ -616,17 +616,27 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     auto* timing = ctx.moe_timing && moe_index >= 0 ? &ctx.moe_timing->layer(moe_index) : nullptr;
     const bool cold_experts = gpu_E < E;
     const bool packed_decode = cold_experts && M == 1 && MoeDecodeScope::active_for(&ctx);
-    const bool cold_only_decode = packed_decode && gpu_E == 0 && !cfg.has_shared_expert;
+    const bool has_gpu_output = gpu_E > 0 || cfg.has_shared_expert;
+    bool admit = dynamic_cache && packed_decode && base > 0;
+    if (admit) {
+        cudaStreamCaptureStatus capture;
+        FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+        admit = capture == cudaStreamCaptureStatusNone;
+    }
+    const auto weight_bytes = admit ? (gpu_gate_up_w.nbytes() + (gpu_up_w.data ? gpu_up_w.nbytes() : 0) +
+                                        gpu_down_w.nbytes()) / base : 0;
+    uint8_t* admission_staging = nullptr;
     Tensor x_norm, topk_idx, topk_w;
-    if (packed_decode) {
-        // Write the router outputs next to the normalized input so decode needs only one D2H copy.
-        const auto packet = cuda_scratch(ctx, {H + 2LL * K});
-        x_norm = Tensor::make_contiguous({1, H}, DType::F32, Backend::CUDA);
-        topk_w = Tensor::make_contiguous({1, K}, DType::F32, Backend::CUDA);
-        topk_idx = Tensor::make_contiguous({1, K}, DType::I32, Backend::CUDA);
+    if (cold_experts) {
+        // Keep normalized activations and router outputs in one DMA packet
+        // for both prefill and decode. No host packing or extra CUDA copy.
+        const auto packet = cuda_scratch(ctx, {int64_t{M} * (H + 2LL * K)});
+        x_norm = Tensor::make_contiguous({M, H}, DType::F32, Backend::CUDA);
+        topk_w = Tensor::make_contiguous({M, K}, DType::F32, Backend::CUDA);
+        topk_idx = Tensor::make_contiguous({M, K}, DType::I32, Backend::CUDA);
         x_norm.data = packet.data;
-        topk_w.data = packet.ptr<float>() + H;
-        topk_idx.data = packet.ptr<float>() + H + K;
+        topk_w.data = packet.ptr<float>() + x_norm.numel();
+        topk_idx.data = topk_w.ptr<float>() + topk_w.numel();
     } else {
         x_norm = cuda_scratch(ctx, {M, H});
     }
@@ -639,7 +649,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     }
     Tensor logits = cuda_scratch(ctx, {M, E});
     cuda_ops::linear_f32(router_input.ptr<float>(), router_w.ptr<float>(), logits.ptr<float>(), M, E, H, stream);
-    if (!packed_decode) {
+    if (!cold_experts) {
         topk_idx = cuda_scratch(ctx, {M, K}, DType::I32);
         topk_w = cuda_scratch(ctx, {M, K});
     }
@@ -665,54 +675,42 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     int32_t* cold_order = nullptr;
     Tensor moe_out = cuda_scratch(ctx, {M, H});
     const int batch_min = cuda_mmq_prefill_min_rows(ctx);
-    const bool tuned_experts = prefill_mmq(gpu_gate_up_w.dtype) && prefill_mmq(gpu_down_w.dtype) &&
-        (!gpu_up_w.data || prefill_mmq(gpu_up_w.dtype));
     const auto supports_group = [](const Tensor& w) {
         return !w.hadamard_block && supports_cuda_mmq_prefill(w.dtype);
     };
-    bool group_hot = allow_grouped && use_fused && M >= batch_min && base > 0 && topk_idx.numel() <= INT_MAX &&
-        H % 256 == 0 && I % 256 == 0 && !gate_scale.data && !up_scale.data &&
-        supports_group(gpu_gate_up_w) && supports_group(gpu_down_w) && (!gpu_up_w.data || supports_group(gpu_up_w));
-    bool grouped_device = false;
-    if (group_hot) {
+    const bool group_hot = allow_grouped && use_fused && M >= batch_min &&
+        H % 32 == 0 && I % 32 == 0 && !gate_scale.data && !up_scale.data;
+    bool allow_device_grouping = group_hot;
+    if (group_hot && !device_routing) {
         cudaStreamCaptureStatus capture;
         FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
-        if (tuned_experts && device_routing && capture != cudaStreamCaptureStatusNone && base == E && E <= 65535) {
-            grouped_device = cuda_ops::moe_grouped_mmq_f32(x_norm.ptr<float>(), topk_idx.ptr<int32_t>(),
-                topk_w.ptr<float>(), d_expert_to_slot.ptr<int32_t>(), gpu_gate_up_w, gpu_up_w, gpu_down_w,
-                moe_out.ptr<float>(), M, H, I, K, E, geglu, arena, stream);
-        }
-        group_hot = capture == cudaStreamCaptureStatusNone;
+        allow_device_grouping = capture == cudaStreamCaptureStatusNone;
     }
+    bool grouped_base = false, grouped_borrowed = false;
     const size_t cold_stride = allow_grouped && use_fused ? streamed_expert_stride(*this, ctx, M, batch_min) : 0;
+    const int cold_cap = streamed_expert_capacity(*this, cold_stride);
+    const auto cold_staging_bytes = cold_cap ? detail::checked_align_up(static_cast<size_t>(E) * sizeof(int32_t), size_t{256}) +
+        cold_cap * cold_stride : 0;
     const bool observe_mapped_routes = observed && borrowed > 0;
-    if (packed_decode) {
-        const size_t input_bytes = x_norm.nbytes() + topk_w.nbytes() + topk_idx.nbytes();
-        host_x = ctx.moe_transfer_buffer(input_bytes + x_norm.nbytes());
-        host_weights = host_x + H;
-        host_indices = reinterpret_cast<int32_t*>(host_weights + K);
-        host_out = reinterpret_cast<float*>(host_indices + K);
+    if (cold_experts) {
+        const auto input_bytes = x_norm.nbytes() + topk_w.nbytes() + topk_idx.nbytes();
+        const auto packet_bytes = input_bytes + x_norm.nbytes();
+        host_x = ctx.moe_transfer_buffer(packet_bytes + cold_staging_bytes +
+            (admit ? weight_bytes + d_expert_to_slot.nbytes() : 0));
+        host_weights = host_x + x_norm.numel();
+        host_indices = reinterpret_cast<int32_t*>(host_weights + topk_w.numel());
+        host_out = reinterpret_cast<float*>(host_indices + topk_idx.numel());
+        auto* staging = reinterpret_cast<uint8_t*>(host_x) + packet_bytes;
+        if (cold_cap) cold_order = reinterpret_cast<int32_t*>(staging);
+        if (admit) admission_staging = staging + cold_staging_bytes;
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(host_x, x_norm.ptr(), input_bytes, cudaMemcpyDeviceToHost, stream));
         FUSIONRT_CUDA_CHECK(cudaEventRecord(ctx.moe_input_ready(), stream));
         if (observed) observed->pcie_d2h_bytes = input_bytes;
-    } else if (cold_experts || group_hot || observe_mapped_routes) {
-        const size_t cold_bytes = cold_experts ? 2 * x_norm.nbytes() + topk_w.nbytes() : 0;
-        const int route_buffers = 1 + (group_hot ? 2 : 0);
-        auto* transfer = ctx.moe_transfer_buffer(cold_bytes +
-            (route_buffers + (cold_stride != 0)) * topk_idx.nbytes() + 2 * cold_stride);
-        if (cold_experts) {
-            host_x = transfer;
-            host_out = host_x + static_cast<size_t>(M) * H;
-            host_weights = host_out + static_cast<size_t>(M) * H;
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(host_x, x_norm.ptr(), x_norm.nbytes(), cudaMemcpyDeviceToHost, stream));
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(host_weights, topk_w.ptr(), topk_w.nbytes(), cudaMemcpyDeviceToHost, stream));
-        }
-        host_indices = reinterpret_cast<int32_t*>(reinterpret_cast<std::byte*>(transfer) + cold_bytes);
-        if (cold_stride) cold_order = host_indices + route_buffers * topk_idx.numel();
+    } else if (observe_mapped_routes) {
+        host_indices = reinterpret_cast<int32_t*>(ctx.moe_transfer_buffer(topk_idx.nbytes()));
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(host_indices, topk_idx.ptr(), topk_idx.nbytes(), cudaMemcpyDeviceToHost, stream));
         FUSIONRT_CUDA_CHECK(cudaEventRecord(ctx.moe_input_ready(), stream));
-        if (observed) observed->pcie_d2h_bytes = topk_idx.nbytes() +
-            (cold_experts ? x_norm.nbytes() + topk_w.nbytes() : 0);
+        observed->pcie_d2h_bytes = topk_idx.nbytes();
     } else if (route_pos >= 0) {
         auto* trace = ctx.moe_route_trace;
         auto* ids = trace->staging(static_cast<size_t>(M) * K);
@@ -722,12 +720,11 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     }
 
     using Clock = std::chrono::steady_clock;
-    double grouping_wait_ms = 0.0;
-    if (!grouped_device && gpu_E > 0) {
-        Tensor scratch_inter = cuda_scratch(ctx, {K, I});
+    if (gpu_E > 0) {
         auto run_hot = [&](const Tensor& gate, const Tensor& up, const Tensor& down, Tensor& out,
                            int first, int count, const int32_t* indices) {
             auto batch_scratch = arena.scoped_rewind();
+            Tensor scratch_inter = cuda_scratch(ctx, {K, I});
             const auto row_bytes = scratch_inter.nbytes();
             const auto start = detail::checked_align_up(arena.used(), size_t{256});
             const size_t fit = start <= arena.capacity() ? (arena.capacity() - start) / row_bytes : 0;
@@ -744,64 +741,42 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                     std::min(batch, M - row));
             }
         };
-        auto try_grouped = [&] {
-            const auto wait_start = Clock::now();
-            FUSIONRT_CUDA_CHECK(cudaEventSynchronize(ctx.moe_input_ready()));
-            grouping_wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - wait_start).count();
-            if (!cold_experts && route_pos >= 0) ctx.moe_route_trace->record(model_layer_index, route_pos, M, K, host_indices);
-            const int routes = static_cast<int>(topk_idx.numel());
-            auto* ordered_routes = host_indices + routes;
-            auto* small_routes = ordered_routes + routes;
-            const auto plan = GroupedMoePlan::build({host_indices, static_cast<size_t>(routes)}, M, K, E, base,
-                expert_to_slot, batch_min, H, I, arena, ordered_routes, small_routes);
-            if (!plan) return false;
-            auto grouped_scratch = arena.scoped_rewind();
-            auto workspace = plan->workspace(routes, H, I);
-            for (size_t i = 0; i + 1 < workspace.size(); ++i)
-                workspace[i].data = arena.alloc(workspace[i].nbytes());
-            auto& [reordered, remaining, input, gate_up, activated, projected, mmq_scratch] = workspace;
-            const auto& offsets = plan->offsets;
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(reordered.ptr(), ordered_routes,
-                static_cast<size_t>(offsets.back()) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-            if (plan->has_small_routes) {
-                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(remaining.ptr(), small_routes, remaining.nbytes(), cudaMemcpyHostToDevice, stream));
-                if (observed) observed->pcie_h2d_bytes += remaining.nbytes();
-                run_hot(gpu_gate_up_w, gpu_up_w, gpu_down_w, moe_out, 0, base, remaining.ptr<int32_t>());
-            } else {
-                FUSIONRT_CUDA_CHECK(cudaMemsetAsync(moe_out.ptr(), 0, moe_out.nbytes(), stream));
+        const auto run_grouped = [&](const Tensor& gate, const Tensor& up, const Tensor& down, Tensor& out, int first) {
+            if (!allow_device_grouping || !supports_group(gate) || !supports_group(down) ||
+                (up.data && !supports_group(up))) return false;
+            int batch = M;
+            const auto launch = [&](int begin, int count) {
+                const auto row = static_cast<size_t>(begin);
+                return cuda_ops::moe_grouped_mmq_f32(x_norm.ptr<float>() + row * H, topk_idx.ptr<int32_t>() + row * K,
+                    topk_w.ptr<float>() + row * K, d_expert_to_slot.ptr<int32_t>(), gate, up, down,
+                    out.ptr<float>() + row * H, count, H, I, K, E, geglu, arena, stream, first);
+            };
+            // Bound route scratch by the available arena rather than falling back to
+            // batch GEMV for the whole prompt when one large allocation does not fit.
+            while (!launch(0, batch)) {
+                batch /= 2;
+                if (batch < batch_min) return false;
             }
-            if (observed) {
-                observed->grouped_routes = offsets.back();
-                observed->pcie_h2d_bytes += int64_t{offsets.back()} * sizeof(int32_t);
-                observed->gpu_bytes += moe_out.nbytes();
-            }
-            for (int slot = 0; slot < base; ++slot) {
-                const int rows = offsets[slot + 1] - offsets[slot];
-                if (!rows) continue;
-                const auto* route = reordered.ptr<int32_t>() + offsets[slot];
-                if (observed) {
-                    const auto weight_bytes = (gpu_gate_up_w.nbytes() + gpu_up_w.nbytes() + gpu_down_w.nbytes()) / base;
-                    observed->gpu_bytes += weight_bytes + int64_t{rows} *
-                        ((7LL * H + 4LL * I) * sizeof(float) + 3 * sizeof(int32_t) +
-                         2 * (row_nbytes(DType::Q8_1, H) + row_nbytes(DType::Q8_1, I)));
-                }
-                const Tensor up = gpu_up_w.data ? gpu_up_w.slice_dim0(slot, 1) : Tensor{};
-                project_moe_group(ctx, gpu_gate_up_w.slice_dim0(slot, 1), up, gpu_down_w.slice_dim0(slot, 1),
-                    x_norm.ptr<float>(), route, topk_w.ptr<float>(), moe_out.ptr<float>(), rows, H, I, K, geglu,
-                    input.ptr<float>(), gate_up.ptr<float>(), activated.ptr<float>(), projected.ptr<float>());
-            }
+            for (int begin = batch; begin < M; begin += batch)
+                if (!launch(begin, std::min(batch, M - begin)))
+                    throw std::logic_error("Grouped MoE tail exceeds its batch scratch");
             return true;
         };
-        if (base && (!group_hot || !try_grouped()))
-            run_hot(gpu_gate_up_w, gpu_up_w, gpu_down_w, moe_out, 0, base, topk_idx.ptr<int32_t>());
+        if (base) {
+            grouped_base = run_grouped(gpu_gate_up_w, gpu_up_w, gpu_down_w, moe_out, 0);
+            if (!grouped_base)
+                run_hot(gpu_gate_up_w, gpu_up_w, gpu_down_w, moe_out, 0, base, topk_idx.ptr<int32_t>());
+        }
         if (borrowed) {
             const auto mark = arena.mark();
             Tensor tail = base ? cuda_scratch(ctx, {M, H}) : moe_out;
-            run_hot(borrowed_gate_up_w, borrowed_up_w, borrowed_down_w, tail, base, borrowed, topk_idx.ptr<int32_t>());
+            grouped_borrowed = run_grouped(borrowed_gate_up_w, borrowed_up_w, borrowed_down_w, tail, base);
+            if (!grouped_borrowed)
+                run_hot(borrowed_gate_up_w, borrowed_up_w, borrowed_down_w, tail, base, borrowed, topk_idx.ptr<int32_t>());
             if (base) cuda_ops::add_residual_f32(moe_out.ptr<float>(), tail.ptr<float>(), moe_out.ptr<float>(), M * H, stream);
             arena.reset(mark);
         }
-    } else if (!grouped_device && !cold_only_decode) {
+    } else if (cold_order && !cfg.has_shared_expert) {
         FUSIONRT_CUDA_CHECK(cudaMemsetAsync(moe_out.ptr(), 0, moe_out.nbytes(), stream));
     }
 
@@ -811,73 +786,74 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         dispatch_linear(ctx, x_norm.ptr<float>(), shared_gate_up_w, sh_gu.ptr<float>(), M, 2 * width, H, use_fused);
         Tensor sh_act = cuda_scratch(ctx, {M, width});
         cuda_ops::swiglu_interleaved_f32(sh_gu.ptr<float>(), sh_act.ptr<float>(), M, width, stream);
-        Tensor sh_down = cuda_scratch(ctx, {M, H});
+        Tensor sh_down = gpu_E ? cuda_scratch(ctx, {M, H}) : moe_out;
         dispatch_linear(ctx, sh_act.ptr<float>(), shared_down_w, sh_down.ptr<float>(), M, H, width, use_fused);
         if (shared_gate_w.data) {
             Tensor shared_logits = cuda_scratch(ctx, {M});
             cuda_ops::linear_f32(x_norm.ptr<float>(), shared_gate_w.ptr<float>(), shared_logits.ptr<float>(), M, 1, H, stream);
             cuda_ops::apply_row_sigmoid_gate_f32(sh_down.ptr<float>(), shared_logits.ptr<float>(), M, H, stream);
         }
-        cuda_ops::add_residual_f32(moe_out.ptr<float>(), sh_down.ptr<float>(), moe_out.ptr<float>(), M * H, stream);
+        if (gpu_E)
+            cuda_ops::add_residual_f32(moe_out.ptr<float>(), sh_down.ptr<float>(), moe_out.ptr<float>(), M * H, stream);
     }
 
-    bool admit = dynamic_cache && packed_decode && base > 0;
-    if (admit) {
-        cudaStreamCaptureStatus capture;
-        FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
-        admit = capture == cudaStreamCaptureStatusNone;
-    }
     const auto* mapping = expert_to_slot.empty() ? nullptr : expert_to_slot.data();
-    const auto weight_bytes = admit ? (gpu_gate_up_w.nbytes() + (gpu_up_w.data ? gpu_up_w.nbytes() : 0) +
-                                        gpu_down_w.nbytes()) / base : 0;
     int cold_cpu_routes = 0;
+    CpuMoeTraffic cpu_work;
+    Tensor cold_out;
     if (host_x) {
         if (timing) ctx.moe_timing->begin_gap(*timing, stream);
-        const auto wait_start = timing ? Clock::now() : Clock::time_point{};
+        const bool measure = timing || observed;
+        const auto wait_start = measure ? Clock::now() : Clock::time_point{};
         // The event covers only the inputs. Hot and shared experts can run while the CPU works.
-        if (!group_hot) FUSIONRT_CUDA_CHECK(cudaEventSynchronize(ctx.moe_input_ready()));
+        FUSIONRT_CUDA_CHECK(cudaEventSynchronize(ctx.moe_input_ready()));
+        const auto stage_start = measure ? Clock::now() : Clock::time_point{};
         if (route_pos >= 0) ctx.moe_route_trace->record(model_layer_index, route_pos, M, K, host_indices);
         const bool calibrate = admit && ctx.cost_hardware().cpu_q4_gemv_gbps <= 0.0 && measured_cpu_gbps <= 0.0;
-        const auto compute_start = timing || calibrate ? Clock::now() : Clock::time_point{};
         const auto remaining = cold_order ? stream_expert_groups(ctx, *this,
-            {host_indices, static_cast<size_t>(M) * K}, cold_order,
-            reinterpret_cast<uint8_t*>(cold_order + topk_idx.numel()), cold_stride, base, batch_min,
-            x_norm.ptr<float>(), topk_w.ptr<float>(), moe_out.ptr<float>(), observed) : std::vector<int32_t>{};
+            {host_indices, static_cast<size_t>(M) * K}, cold_order, cold_stride, cold_cap, base, batch_min,
+            x_norm.ptr<float>(), topk_idx.ptr<int32_t>(), topk_w.ptr<float>(), moe_out.ptr<float>(), observed)
+            : std::vector<int32_t>{};
+        const auto compute_start = measure || calibrate ? Clock::now() : Clock::time_point{};
         const auto* cpu_indices = remaining.empty() ? host_indices : remaining.data();
         const auto cpu_mode = ctx.cpu_moe_q8() ? CpuMoeMode::ParallelQ8 : CpuMoeMode::ParallelF32;
         const int cold = cpu_moe_accumulate_layer(&ctx.cpu_workers(), ctx.cpu_moe_workspace(), cpu_gate_up_w,
             cpu_up_w, cpu_down_w, cpu_indices, host_weights, gpu_E, mapping ? 0 : base, M, K, host_x, host_out,
             cpu_mode, geglu,
             cpu_gate_scale.bytes().empty() ? nullptr : cpu_gate_scale.data<float>(),
-            cpu_up_scale.bytes().empty() ? nullptr : cpu_up_scale.data<float>(), mapping, cpu_prepared_w.get());
+            cpu_up_scale.bytes().empty() ? nullptr : cpu_up_scale.data<float>(), mapping, cpu_prepared_w.get(),
+            observed ? &cpu_work : nullptr);
         cold_cpu_routes = cold;
+        const auto compute_end = measure || calibrate ? Clock::now() : Clock::time_point{};
         if (calibrate && cold > 0) {
-            const double elapsed_ns = std::chrono::duration<double, std::nano>(Clock::now() - compute_start).count();
+            const double elapsed_ns = std::chrono::duration<double, std::nano>(compute_end - compute_start).count();
             if (elapsed_ns > 0.0) measured_cpu_gbps = cold * weight_bytes / elapsed_ns;
         }
         if (timing) {
             ctx.moe_timing->end_gap(*timing, stream);
             timing->hot += M * K - cold;
             timing->cold += cold;
-            timing->input_wait_ms += grouping_wait_ms + std::chrono::duration<double, std::milli>(compute_start - wait_start).count();
-            timing->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - compute_start).count();
+            timing->input_wait_ms += std::chrono::duration<double, std::milli>(stage_start - wait_start).count();
+            timing->cpu_ms += std::chrono::duration<double, std::milli>(compute_end - compute_start).count();
         }
+        if (observed) {
+            observed->input_wait_ms += std::chrono::duration<double, std::milli>(stage_start - wait_start).count();
+            observed->staging_ms += std::chrono::duration<double, std::milli>(compute_start - stage_start).count();
+            observed->cpu_compute_ms += std::chrono::duration<double, std::milli>(compute_end - compute_start).count();
+        }
+        const bool have_gpu = has_gpu_output || !remaining.empty();
         if (cold > 0) {
-            Tensor cold_out = cold_only_decode ? moe_out : cuda_scratch(ctx, {M, H});
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(cold_out.ptr(), host_out, cold_out.nbytes(), cudaMemcpyHostToDevice, stream));
-            if (observed) observed->pcie_h2d_bytes += cold_out.nbytes();
-            if (!cold_only_decode) {
-                if (observed) observed->gpu_bytes += 3 * cold_out.nbytes();
-                cuda_ops::add_residual_f32(moe_out.ptr<float>(), cold_out.ptr<float>(), moe_out.ptr<float>(), M * H, stream);
-            }
-        } else if (cold_only_decode) {
+            auto result = have_gpu ? cuda_scratch(ctx, {M, H}) : moe_out;
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(result.ptr(), host_out, result.nbytes(), cudaMemcpyHostToDevice, stream));
+            if (observed) observed->pcie_h2d_bytes += result.nbytes();
+            if (have_gpu) cold_out = result;
+        } else if (!have_gpu && !cold_order) {
             FUSIONRT_CUDA_CHECK(cudaMemsetAsync(moe_out.ptr(), 0, moe_out.nbytes(), stream));
         }
     } else if (timing) timing->hot += M * K;
     if (observed) {
-        if (grouped_device) observed->grouped_routes = int64_t{M} * K;
         if (host_indices) {
-            if (!cold_experts && !group_hot) FUSIONRT_CUDA_CHECK(cudaEventSynchronize(ctx.moe_input_ready()));
+            if (!cold_experts) FUSIONRT_CUDA_CHECK(cudaEventSynchronize(ctx.moe_input_ready()));
             for (int i = 0; i < M * K; ++i) {
                 const int slot = resident_expert_slot(host_indices[i], E, expert_to_slot);
                 if (slot < 0 || slot >= gpu_E) ++observed->cold_routes;
@@ -890,29 +866,43 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         const auto per_expert = [](const Tensor& gate, const Tensor& up, const Tensor& down, int64_t count) -> int64_t {
             return count ? (gate.nbytes() + up.nbytes() + down.nbytes()) / count : 0;
         };
-        const auto indexed = observed->hot_routes - observed->grouped_routes + observed->borrowed_routes;
-        observed->gpu_bytes += (observed->hot_routes - observed->grouped_routes) *
-                per_expert(gpu_gate_up_w, gpu_up_w, gpu_down_w, base) +
-            observed->borrowed_routes * per_expert(borrowed_gate_up_w, borrowed_up_w, borrowed_down_w, borrowed) +
-            indexed * (H + 2LL * I) * sizeof(float);
+        const auto account_hot = [&](const Tensor& gate, const Tensor& up, const Tensor& down,
+                                     int slots, int64_t routes, bool grouped) {
+            if (grouped) {
+                observed->grouped_routes += routes;
+                observed->gpu_bytes += std::min<int64_t>(slots, routes) * per_expert(gate, up, down, slots) +
+                    routes * ((7LL * H + 4LL * I) * sizeof(float) + sizeof(int32_t) +
+                        2 * (row_nbytes(DType::Q8_1, H) + row_nbytes(DType::Q8_1, I)));
+            } else {
+                observed->gpu_bytes += routes * (per_expert(gate, up, down, slots) + (H + 2LL * I) * sizeof(float));
+            }
+        };
+        account_hot(gpu_gate_up_w, gpu_up_w, gpu_down_w, base, observed->hot_routes, grouped_base);
+        account_hot(borrowed_gate_up_w, borrowed_up_w, borrowed_down_w, borrowed, observed->borrowed_routes, grouped_borrowed);
         observed->gpu_bytes += norm_w.nbytes() + router_w.nbytes() + 4 * x_norm.nbytes() +
             2 * logits.nbytes() + topk_idx.nbytes() + topk_w.nbytes();
         if (borrowed && base) observed->gpu_bytes += 3 * moe_out.nbytes();
-        if (cpu_down_w.desc.ndim) {
-            const auto per_cold = per_expert(cpu_gate_up_w.desc, cpu_up_w.desc, cpu_down_w.desc, cpu_down_w.desc.shape[0]);
-            observed->cpu_bytes = cold_cpu_routes * (per_cold + (H + 2LL * I) * sizeof(float)) +
-                (cold_cpu_routes ? moe_out.nbytes() : 0);
-        }
+        observed->cpu_routes = cold_cpu_routes;
+        observed->cpu_tiles = cpu_work.tile_count;
+        observed->cpu_weight_bytes = cpu_work.weight_bytes;
+        observed->cpu_bytes = cpu_work.weight_bytes + cold_cpu_routes * (H + 2LL * I) * sizeof(float) +
+            (cold_cpu_routes ? moe_out.nbytes() : 0);
         if (cfg.has_shared_expert) observed->gpu_bytes += shared_gate_up_w.nbytes() + shared_down_w.nbytes() +
             4 * moe_out.nbytes() + 6LL * M * cfg.shared_intermediate_size * sizeof(float);
     }
-    if (router_scale.data)
+    if (cold_out.data) {
+        cuda_ops::moe_merge_residual_f32(moe_out.ptr<float>(), cold_out.ptr<float>(), x_in_out.ptr<float>(),
+                                         M * H, !router_scale.data, stream);
+        if (observed) observed->gpu_bytes += cold_out.nbytes();
+    } else if (router_scale.data) {
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(x_in_out.ptr(), moe_out.ptr(), moe_out.nbytes(),
                                             cudaMemcpyDeviceToDevice, stream));
-    else
+    } else {
         cuda_ops::add_residual_f32(x_in_out.ptr<float>(), moe_out.ptr<float>(), x_in_out.ptr<float>(), M * H, stream);
+    }
 
     if (admit) {
+        const auto admission_start = observed ? Clock::now() : Clock::time_point{};
         auto hw = ctx.cost_hardware();
         if (hw.pcie_h2d_gbps <= 0.0) hw.pcie_h2d_gbps = measured_h2d_gbps;
         if (hw.cpu_q4_gemv_gbps <= 0.0) hw.cpu_q4_gemv_gbps = measured_cpu_gbps;
@@ -923,8 +913,10 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                 if (!dest.data) return;
                 const auto bytes = source.bytes();
                 const size_t unit = bytes.size() / E;
+                std::memcpy(admission_staging, bytes.data() + unit * move->expert, unit);
                 FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dest.ptr<uint8_t>() + unit * move->slot,
-                    bytes.data() + unit * move->expert, unit, cudaMemcpyHostToDevice, stream));
+                    admission_staging, unit, cudaMemcpyHostToDevice, stream));
+                admission_staging += unit;
             };
             // The current token's hot kernels precede the overwrite on this same stream.
             upload(cpu_gate_up_w, gpu_gate_up_w);
@@ -932,9 +924,12 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             upload(cpu_down_w, gpu_down_w);
             if (observed) observed->pcie_h2d_bytes += weight_bytes + d_expert_to_slot.nbytes();
             dynamic_cache->commit(*move, expert_to_slot, weight_bytes);
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_expert_to_slot.ptr(), expert_to_slot.data(),
+            std::memcpy(admission_staging, expert_to_slot.data(), d_expert_to_slot.nbytes());
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_expert_to_slot.ptr(), admission_staging,
                 d_expert_to_slot.nbytes(), cudaMemcpyHostToDevice, stream));
         }
+        if (observed)
+            observed->admission_ms += std::chrono::duration<double, std::milli>(Clock::now() - admission_start).count();
     }
 }
 

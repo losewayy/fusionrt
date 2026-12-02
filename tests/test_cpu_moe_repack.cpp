@@ -249,6 +249,39 @@ void test_layer(CpuWorkers& workers, std::mt19937& rng, bool fused, bool mapped_
         }
     }
 }
+void test_decode_pipeline(std::mt19937& rng) {
+    constexpr int hidden = 768, inter = 256, experts = 8, top_k = 8;
+    CpuWorkers workers(12);
+    const auto gate = fixture({experts, 2 * inter, hidden}, DType::IQ3_XXS, rng);
+    const auto down = fixture({experts, hidden, inter}, DType::Q4_K, rng);
+    const CpuMoePreparedWeights prepared{cpu_moe_prepare_weight(workers, gate), {},
+                                        cpu_moe_prepare_weight(workers, down)};
+    std::array<int32_t, top_k> ids{};
+    std::array<float, top_k> weights{};
+    std::vector<float> input(hidden), serial(hidden), parallel(hidden);
+    fill_activations(input, rng);
+    CpuMoeWorkspace scratch;
+    for (int routes : {1, 2, 5, 8, 0, 1}) {
+        for (int k = 0; k < top_k; ++k) {
+            ids[k] = k < routes ? (k + 3) % experts : -1;
+            weights[k] = (k + 1) / 64.f;
+        }
+        const auto run = [&](CpuWorkers* pool, float* y, CpuMoeTraffic* traffic) {
+            return cpu_moe_accumulate_layer(pool, scratch, gate, {}, down, ids.data(), weights.data(), 0,
+                0, 1, top_k, input.data(), y, CpuMoeMode::ParallelQ8, false, nullptr, nullptr,
+                nullptr, &prepared, traffic);
+        };
+        CpuMoeTraffic traffic;
+        require(run(nullptr, serial.data(), nullptr) == routes, "incorrect serial decode route count");
+        require(run(&workers, parallel.data(), &traffic) == routes, "incorrect pipelined decode route count");
+        const auto gate_stride = prepared.gate.data ? prepared.gate.stride : row_nbytes(gate.desc.dtype, hidden);
+        const auto down_stride = prepared.down.data ? prepared.down.stride : row_nbytes(down.desc.dtype, inter);
+        require(traffic.tile_count == routes && traffic.weight_bytes ==
+            int64_t{routes} * static_cast<int64_t>(2 * inter * gate_stride + hidden * down_stride), "incorrect decode weight scans");
+        if (routes) for (int c = 0; c < hidden; ++c) equal(parallel[c], serial[c]);
+    }
+}
+
 void test_crossover() {
     CpuMoeRepackedMatrix plane;
     plane.prefill_ns = {6., 8., 11., 13.};
@@ -332,6 +365,7 @@ int main(int argc, char** argv) {
             test_gemm(workers, rng, type);
         }
         test_crossover();
+        test_decode_pipeline(rng);
         test_layer(workers, rng, true, false);
         test_layer(workers, rng, false, true);
         std::cout << "CPU repack parity: AVX2=" << (cpu_moe_repacked_q8_dot(DType::Q4_K, CpuMoeRepackIsa::Avx2) != nullptr)

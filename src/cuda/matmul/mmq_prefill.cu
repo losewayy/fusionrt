@@ -529,21 +529,20 @@ __global__ __maxnreg__(128) void k_mmq_q8_1_wide(const BlockQ8_1* x, const W* w,
 
 template<class W>
 __global__ __launch_bounds__(128)
-void k_mmq_expert_tiles(const BlockQ8_1* x, const W* w, float* y, const int* counts, const int32_t* order,
-                        int M, int N, int K, int input_divisor, int output_stride) {
-    constexpr int BM = 32, BN = 64, WN = 2, BK = 4, WM = 2;
+void k_mmq_expert_tiles(const BlockQ8_1* x, const W* w, float* y, const MoeExpertTile* tiles,
+                        const int* tile_count, const int32_t* order, int N, int K,
+                        int input_divisor, int output_stride, int columns) {
+    constexpr int BM = kMoeTileRows, BN = 64, WN = 2, BK = 4, WM = 1;
     using Storage = MmqBuffers<W, BM, BN, BK>;
     static_assert(sizeof(Storage) <= 48 * 1024);
-    const int expert = blockIdx.y, count = min(M, counts[expert]);
-    const int n0 = blockIdx.x * BN;
-    const auto* mapped_rows = order + static_cast<int64_t>(expert) * M;
-    const auto* weight = w + static_cast<int64_t>(expert) * N * (K / WeightTileCodec<W>::block_size);
+    const int task = blockIdx.x / columns;
+    if (task >= *tile_count) return;
+    const auto tile = tiles[task];
+    const int n0 = (blockIdx.x % columns) * BN;
+    const auto* weight = w + static_cast<int64_t>(tile.slot) * N * (K / WeightTileCodec<W>::block_size);
     __shared__ Storage storage;
-    for (int m0 = 0; m0 < count; m0 += BM) {
-        mmq_q8_1_tile<W, BM, BN, WN, BK, WM>(x, weight, y, count, N, K, m0, n0, storage,
-            false, nullptr, 0, 0, mapped_rows, input_divisor, output_stride);
-        if (m0 + BM < count) __syncthreads();
-    }
+    mmq_q8_1_tile<W, BM, BN, WN, BK, WM>(x, weight, y, tile.count, N, K, 0, n0, storage,
+        false, nullptr, 0, 0, order + tile.first, input_divisor, output_stride);
 }
 
 template <typename W, int BM, int BN, int WN, int BK, int WM, int Stages, bool ExpandQ4 = false>
@@ -954,17 +953,25 @@ __global__ void k_q5_ka_gemv(const void* x, const BlockQ5_KA* w, float* y, int N
 
 }  // namespace
 
-void launch_mmq_expert_tiles(const BlockQ8_1* x, const Tensor& w, float* y, const int* counts,
-                            const int32_t* order, int M, int divisor, int stride, cudaStream_t stream) {
+void launch_mmq_expert_tiles(const BlockQ8_1* x, const Tensor& w, float* y, const MoeExpertTile* tiles,
+                            const int* tile_count, int capacity, const int32_t* order,
+                            int divisor, int stride, cudaStream_t stream) {
     const int n = static_cast<int>(w.shape[1]), k = static_cast<int>(w.shape[2]);
-    const dim3 grid((n - 1) / 64 + 1, static_cast<unsigned>(w.shape[0]));
+    const int columns = (n - 1) / 64 + 1;
+    const auto launch = [&]<class W> {
+        k_mmq_expert_tiles<W><<<capacity * columns, 128, 0, stream>>>(
+            x, w.ptr<W>(), y, tiles, tile_count, order, n, k, divisor, stride, columns);
+    };
     switch (w.dtype) {
 #define FUSIONRT_MMQ_EXPERT(type, block, stem, alignment, wide) \
-        case DType::type: return k_mmq_expert_tiles<block><<<grid, 128, 0, stream>>>( \
-            x, w.ptr<block>(), y, counts, order, M, n, k, divisor, stride);
+        case DType::type: return launch.template operator()<block>();
         FUSIONRT_TUNED_MMQ_FORMATS(FUSIONRT_MMQ_EXPERT)
 #undef FUSIONRT_MMQ_EXPERT
-        default: throw std::invalid_argument("Unsupported indexed expert MMQ dtype");
+        case DType::Q2_K: return launch.template operator()<MmqCodecBlock<IntegerWeightBasis<DType::Q2_K>>>();
+        default: return visit_weight_codec(w.dtype, [&]<class Codec> {
+            if constexpr (!Codec::kFloatOnly) launch.template operator()<MmqCodecBlock<Codec>>();
+            else throw std::invalid_argument("Unsupported indexed expert MMQ dtype");
+        });
     }
 }
 

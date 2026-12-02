@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <barrier>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -13,7 +12,6 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
-#include <numeric>
 #include <set>
 #include <mutex>
 #include <thread>
@@ -655,7 +653,8 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const HostTensor& gate, const HostTensor& up, const HostTensor& down,
     const int32_t* indices, const float* weights, int first_cold, int host_first, int rows, int top_k,
     const float* input, float* output, CpuMoeMode mode, bool geglu, const float* gate_scale,
-    const float* up_scale, const int32_t* expert_to_slot, const CpuMoePreparedWeights* prepared) {
+    const float* up_scale, const int32_t* expert_to_slot, const CpuMoePreparedWeights* prepared,
+    CpuMoeTraffic* traffic) {
     auto activate = [&](float g, float u, [[maybe_unused]] int route) {
         if constexpr (ExpertOps) {
             const int expert = indices[route];
@@ -706,15 +705,23 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     }
     const int cold = static_cast<int>(jobs.size());
     scratch.offsets[rows] = cold;
+    if (traffic) *traffic = {};
     if (cold == 0) return 0;
 
     if (rows > 1) {
         auto& grouped = scratch.grouped;
+        auto& offsets = scratch.expert_offsets;
         grouped.resize(cold);
-        std::iota(grouped.begin(), grouped.end(), 0);
-        std::sort(grouped.begin(), grouped.end(), [&](int a, int b) {
-            return indices[jobs[a].row] < indices[jobs[b].row];
-        });
+        offsets.assign(static_cast<size_t>(down.desc.shape[0]), 0);
+        const auto expert = [&](const auto& job) { return indices[job.row] - host_first; };
+        for (const auto& job : jobs) ++offsets[expert(job)];
+        int begin = 0;
+        for (auto& count : offsets) {
+            const int next = begin + count;
+            count = begin;
+            begin = next;
+        }
+        for (int j = 0; j < cold; ++j) grouped[offsets[expert(jobs[j])]++] = j;
     }
     auto& act = scratch.activation;
     act.reserve(static_cast<size_t>(rows) * top_k * inter);
@@ -797,6 +804,14 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
             while (++i < limit && indices[jobs[scratch.grouped[i]].row] == expert) {}
         }
         tiles.push_back(cold);
+    }
+    if (traffic) {
+        const auto tiles = (batched_gate || batched_down) ? scratch.tiles.size() - 1 : static_cast<size_t>(cold);
+        const auto passes = [&](bool tiled) { return static_cast<int64_t>(tiled ? tiles : cold); };
+        traffic->tile_count = static_cast<int>(tiles);
+        traffic->weight_bytes = passes(gate_rows_q8 || gate_rows_small || gate_codec) * inter * gate_stride +
+            passes(up_rows_q8 || up_rows_small || up_codec) * inter * up_stride +
+            passes(batched_down) * hidden * down_stride;
     }
     auto gate_up_tile = [&](int64_t begin, int64_t end) {
         for (auto idx = begin; idx < end;) {
@@ -904,50 +919,56 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     auto quantize_down = [&]() noexcept { quantize_down_rows(0, cold); };
     const auto gate_units = static_cast<int64_t>(cold) * inter;
     if (rows == 1 && workers && workers->count() > 1) {
-        const auto lanes = workers->count();
-        constexpr int64_t tile = 64;
-        const int64_t gate_tiles = (gate_units + tile - 1) / tile;
-        if (gate_tiles >= 2LL * lanes && hidden / tile >= lanes) {
-            alignas(64) std::atomic<int64_t> gate_cursor{0};
-            alignas(64) std::atomic<int64_t> down_cursor{0};
-            alignas(64) std::atomic<int64_t> pending{gate_tiles};
-            alignas(64) std::atomic<bool> gate_ready{false};
-            workers->run(lanes, [&](int64_t, int64_t) {
-                for (auto begin = gate_cursor.fetch_add(tile, std::memory_order_relaxed); begin < gate_units;
-                     begin = gate_cursor.fetch_add(tile, std::memory_order_relaxed)) {
-                    gate_up(begin, std::min(begin + tile, gate_units));
-                    // A worker that has not started cannot hold a fixed share of either projection.
-                    if (pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                        quantize_down();
-                        gate_ready.store(true, std::memory_order_release);
-                        gate_ready.notify_all();
+        // One pool wakeup. Each expert becomes available to the down pass as
+        // soon as its own gate/up (and activation quantization) is complete.
+        constexpr int gate_grain = 64;
+        const int down_grain = std::clamp(hidden / workers->count() / 128 * 64, 64, 256);
+        const int gate_tiles = (inter - 1) / gate_grain + 1;
+        const auto tasks = static_cast<int64_t>(cold) * gate_tiles;
+        auto& state = scratch.decode_jobs;
+        state.resize(cold);
+        for (auto& job : state) job = {gate_tiles, 0, 0};
+        auto& dots = scratch.down_dots;
+        dots.resize(static_cast<size_t>(cold) * hidden);
+        std::atomic<int64_t> gate_cursor{0};
+        workers->run(workers->count(), [&](int64_t, int64_t) {
+            for (auto task = gate_cursor.fetch_add(1, std::memory_order_relaxed); task < tasks;
+                 task = gate_cursor.fetch_add(1, std::memory_order_relaxed)) {
+                const auto job = task / gate_tiles;
+                const auto first = task % gate_tiles * gate_grain;
+                gate_up(job * inter + first, job * inter + std::min<int64_t>(first + gate_grain, inter));
+                if (std::atomic_ref(state[job].pending).fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    quantize_down_rows(job, job + 1);
+                    std::atomic_ref ready(state[job].ready);
+                    ready.store(1, std::memory_order_release);
+                    ready.notify_all();
+                }
+            }
+            for (int j = 0; j < cold; ++j) {
+                std::atomic_ref ready(state[j].ready);
+                ready.wait(0, std::memory_order_acquire);
+                std::atomic_ref cursor(state[j].down_cursor);
+                auto project = [&](auto dot, const auto* x) {
+                    auto* dst = dots.data() + static_cast<size_t>(j) * hidden;
+                    while (cursor.load(std::memory_order_relaxed) < hidden) {
+                        const auto begin = cursor.fetch_add(down_grain, std::memory_order_relaxed);
+                        const auto end = std::min<int64_t>(int64_t{begin} + down_grain, hidden);
+                        if (begin >= end) break;
+                        auto* w = jobs[j].down + begin * down_stride;
+                        for (auto row = begin; row < end; ++row, w += down_stride) dst[row] = dot(w, x, inter);
                     }
-                }
-#ifdef FUSIONRT_CPU_MOE_AVX2
-                // Gate is usually only a tile or an activation quantization
-                // away from finishing. Avoid parking in that short window.
-                for (int spin = 0; spin < 128 && !gate_ready.load(std::memory_order_acquire); ++spin) {
-#ifdef _MSC_VER
-                    _mm_pause();
-#else
-                    __builtin_ia32_pause();
-#endif
-                }
-#endif
-                gate_ready.wait(false, std::memory_order_acquire);
-                for (auto begin = down_cursor.fetch_add(tile, std::memory_order_relaxed); begin < hidden;
-                     begin = down_cursor.fetch_add(tile, std::memory_order_relaxed))
-                    down_decode(begin, std::min(begin + tile, static_cast<int64_t>(hidden)));
-            });
-            return cold;
-        }
-        // The last gate worker quantizes the activation and releases the down pass without a second dispatch.
-        std::barrier gate_ready(lanes, quantize_down);
-        workers->run(lanes, [&](int64_t begin, int64_t end) {
-            gate_up(begin * gate_units / lanes, end * gate_units / lanes);
-            gate_ready.arrive_and_wait();
-            down_decode(begin * hidden / lanes, end * hidden / lanes);
+                };
+                if (down_q8) project(down_q8, scratch.activation_q8.data() + static_cast<size_t>(j) * inter_blocks);
+                else if (down_small) project(down_small, scratch.activation_q8_small.data() + static_cast<size_t>(j) * inter_small_blocks);
+                else project(down_dot, act.data() + static_cast<size_t>(j) * inter);
+            }
         });
+        std::fill_n(output, hidden, 0.f);
+        for (int j = 0; j < cold; ++j) {
+            const auto* x = dots.data() + static_cast<size_t>(j) * hidden;
+            const float weight = weights[jobs[j].row];
+            for (int row = 0; row < hidden; ++row) output[row] += weight * x[row];
+        }
         return cold;
     }
     const int64_t down_rows = static_cast<int64_t>(rows) * hidden;
@@ -1025,13 +1046,13 @@ int cpu_moe_accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const HostTensor& gate, const HostTensor& up, const HostTensor& down,
     const int32_t* indices, const float* weights, int first_cold, int host_first, int rows, int top_k,
     const float* input, float* output, CpuMoeMode mode, bool geglu, const float* gate_scale, const float* up_scale,
-    const int32_t* expert_to_slot, const CpuMoePreparedWeights* prepared) {
+    const int32_t* expert_to_slot, const CpuMoePreparedWeights* prepared, CpuMoeTraffic* traffic) {
     auto run = [&]<bool MappedSlots>() {
         if (geglu || gate_scale || up_scale)
             return accumulate_layer<true, MappedSlots>(workers, scratch, gate, up, down, indices, weights, first_cold,
-                host_first, rows, top_k, input, output, mode, geglu, gate_scale, up_scale, expert_to_slot, prepared);
+                host_first, rows, top_k, input, output, mode, geglu, gate_scale, up_scale, expert_to_slot, prepared, traffic);
         return accumulate_layer<false, MappedSlots>(workers, scratch, gate, up, down, indices, weights, first_cold,
-            host_first, rows, top_k, input, output, mode, false, nullptr, nullptr, expert_to_slot, prepared);
+            host_first, rows, top_k, input, output, mode, false, nullptr, nullptr, expert_to_slot, prepared, traffic);
     };
     return expert_to_slot ? run.template operator()<true>() : run.template operator()<false>();
 }

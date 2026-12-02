@@ -123,6 +123,11 @@ void test_device_profile_and_cost_model() {
     hw.pcie_h2d_gbps = 64;
     check(select_cold_expert_path(hw, 8 * 1024 * 1024) == ColdExpertPath::PcieStream &&
           select_cold_expert_path(hw, 4096) == ColdExpertPath::CpuInPlace, "Fast PCIe and transfer startup cost");
+    hw.cpu_q4_gemv_gbps = 20;
+    hw.int8_tc_tflops = 10;
+    const auto staged = cold_expert_staging_ns(hw, 1 << 20, 10e9);
+    check(staged > hw.pcie_latency_us * 1000 + ((1 << 20) / hw.pcie_h2d_gbps) + 1e6,
+          "Cold staging must charge host packing and GPU projection in addition to PCIe");
 
     const auto resident = prefix_copy_ms(1 << 20, 1, 592, 4);
     const auto spilled = resident + prefix_copy_ms(1 << 20, 1, 14, 12);

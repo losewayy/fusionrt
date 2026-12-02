@@ -484,6 +484,40 @@ __global__ void k_moe_indexed_down_combine(
     if (lane == 0) out[wid] = total;
 }
 
+// Decode has only one row of work. Use four warps per output channel so
+// resident routes do not serialize all their codec decoding in one warp.
+template<bool CodecWeights, bool MappedSlots>
+__global__ void k_moe_decode_down_parallel(const float* scratch_inter, const int* ids,
+    const void* down_w, DType down_type, const float* weights, float* out, int hidden, int inter,
+    int top_k, int resident, int first, const int32_t* map) {
+    constexpr int routes_per_channel = 4, channels = 2, max_k = 32;
+    __shared__ float dots[channels][max_k];
+    __shared__ int slots[max_k];
+    if (threadIdx.x < top_k) {
+        const int id = ids[threadIdx.x];
+        slots[threadIdx.x] = id < 0 ? -1 : (MappedSlots ? map[id] : id) - first;
+    }
+    __syncthreads();
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int c = warp / routes_per_channel, column = blockIdx.x * channels + c;
+    if (column < hidden) {
+        for (int route = warp % routes_per_channel; route < top_k; route += routes_per_channel) {
+            const int slot = slots[route];
+            if (slot < 0 || slot >= resident) continue;
+            const auto value = moe_warp_dot<CodecWeights>(scratch_inter + route * inter, down_w, down_type,
+                                                          slot * hidden + column, inter);
+            if (lane == 0) dots[c][route] = value;
+        }
+    }
+    __syncthreads();
+    if (warp % routes_per_channel == 0 && lane == 0 && column < hidden) {
+        float sum = 0.f;
+        for (int route = 0; route < top_k; ++route)
+            if (slots[route] >= 0 && slots[route] < resident) sum = fmaf(dots[c][route], weights[route], sum);
+        out[column] = sum;
+    }
+}
+
 template<bool Scatter>
 __global__ void k_moe_batch_rows(const float* x, const int32_t* routes, const float* weights, float* y,
                                  int64_t elements, int width, int top_k) {
@@ -912,9 +946,15 @@ void moe_indexed_swiglu_gemv(
         }
         const dim3 down_blocks((hidden + WARPS - 1) / WARPS, rows);
         auto down = [&]<bool CodecWeights>() {
-            k_moe_indexed_down_combine<CodecWeights, MappedSlots><<<down_blocks, WARPS * 32, 0, stream>>>(
-                scratch_inter, topk_idx, down_w, down_type, topk_weight, out, hidden, inter, top_k, resident,
-                first_expert, expert_to_slot);
+            if (rows == 1 && top_k >= 4 && top_k <= 32 && resident > 1) {
+                k_moe_decode_down_parallel<CodecWeights, MappedSlots><<<(hidden + 1) / 2, 256, 0, stream>>>(
+                    scratch_inter, topk_idx, down_w, down_type, topk_weight, out, hidden, inter, top_k, resident,
+                    first_expert, expert_to_slot);
+            } else {
+                k_moe_indexed_down_combine<CodecWeights, MappedSlots><<<down_blocks, WARPS * 32, 0, stream>>>(
+                    scratch_inter, topk_idx, down_w, down_type, topk_weight, out, hidden, inter, top_k, resident,
+                    first_expert, expert_to_slot);
+            }
         };
         if (is_weight_codec_dtype(down_type)) down.template operator()<true>();
         else down.template operator()<false>();
@@ -928,6 +968,19 @@ void moe_gather_rows(const float* x, const int32_t* routes, float* gathered,
     const int64_t elements = static_cast<int64_t>(rows) * width;
     const auto blocks = static_cast<int>(std::min<int64_t>((elements + 255) / 256, 65535));
     k_moe_batch_rows<false><<<blocks, 256, 0, stream>>>(x, routes, nullptr, gathered, elements, width, top_k);
+}
+
+__global__ void k_moe_merge_residual(const float* gpu, const float* cpu, float* residual, int n, bool add) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float projected = gpu[i] + cpu[i];
+        residual[i] = add ? residual[i] + projected : projected;
+    }
+}
+
+void moe_merge_residual_f32(const float* gpu, const float* cpu, float* residual, int n,
+                            bool add_residual, cudaStream_t stream) {
+    k_moe_merge_residual<<<(n + 255) / 256, 256, 0, stream>>>(gpu, cpu, residual, n, add_residual);
 }
 
 void moe_scatter_add(const float* projected, const int32_t* routes, const float* weights, float* out,

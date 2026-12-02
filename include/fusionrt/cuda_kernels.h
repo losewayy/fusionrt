@@ -478,11 +478,15 @@ void moe_indexed_swiglu_gemv(
     int rows = 1);
 void moe_gather_rows(const float* x, const int32_t* routes, float* gathered,
                      int rows, int width, int top_k, cudaStream_t stream);
+void moe_merge_residual_f32(const float* gpu, const float* cpu, float* residual, int n,
+                            bool add_residual, cudaStream_t stream);
 void moe_scatter_add(const float* projected, const int32_t* routes, const float* weights, float* out,
                      int rows, int width, int top_k, cudaStream_t stream);
+bool moe_grouped_mmq_fits(const CudaArena& arena, int rows, int hidden, int inter, int top_k, int slots);
 bool moe_grouped_mmq_f32(const float* x, const int32_t* ids, const float* route_weights,
                           const int32_t* expert_to_slot, const Tensor& gate, const Tensor& up,
                           const Tensor& down, float* output, int rows, int hidden, int inter,
-                          int top_k, int experts, bool geglu, CudaArena& arena, cudaStream_t stream);
+                          int top_k, int experts, bool geglu, CudaArena& arena, cudaStream_t stream,
+                          int first_slot = 0);
 
 }  // namespace fusionrt::cuda_ops

@@ -34,6 +34,14 @@ void MoeTraceWork::add(const MoeTraceWork& other) {
     cpu_bytes = add_counter(cpu_bytes, other.cpu_bytes);
     pcie_d2h_bytes = add_counter(pcie_d2h_bytes, other.pcie_d2h_bytes);
     pcie_h2d_bytes = add_counter(pcie_h2d_bytes, other.pcie_h2d_bytes);
+    streamed_routes = add_counter(streamed_routes, other.streamed_routes);
+    cpu_routes = add_counter(cpu_routes, other.cpu_routes);
+    cpu_tiles = add_counter(cpu_tiles, other.cpu_tiles);
+    cpu_weight_bytes = add_counter(cpu_weight_bytes, other.cpu_weight_bytes);
+    input_wait_ms += other.input_wait_ms;
+    staging_ms += other.staging_ms;
+    cpu_compute_ms += other.cpu_compute_ms;
+    admission_ms += other.admission_ms;
 }
 
 void OpTrace::bind_device(DeviceIdentity identity) {
@@ -78,9 +86,13 @@ void OpTrace::write(const std::string& path, const std::string& model) const {
         if (op.moe) {
             const auto& m = *op.moe;
             row.emplace("routes", JsonObject{{"hot", m.hot_routes}, {"borrowed", m.borrowed_routes},
-                                             {"cold", m.cold_routes}, {"grouped", m.grouped_routes}});
+                                             {"cold", m.cold_routes}, {"grouped", m.grouped_routes},
+                                             {"streamed", m.streamed_routes}, {"cpu", m.cpu_routes}, {"cpu_tiles", m.cpu_tiles}});
             row.emplace("traffic_bytes", JsonObject{{"gpu", m.gpu_bytes}, {"cpu", m.cpu_bytes},
+                                                     {"cpu_weight_scans", m.cpu_weight_bytes},
                                                      {"pcie_d2h", m.pcie_d2h_bytes}, {"pcie_h2d", m.pcie_h2d_bytes}});
+            row.emplace("moe_host_ms", JsonObject{{"input_wait", m.input_wait_ms}, {"staging", m.staging_ms},
+                                                 {"cpu_compute", m.cpu_compute_ms}, {"admission", m.admission_ms}});
         }
         rows.emplace_back(std::move(row));
     }
@@ -89,6 +101,7 @@ void OpTrace::write(const std::string& path, const std::string& model) const {
     JsonObject document{{"model", model}, {"mode", mode}, {"total_ms", total_ms}, {"ops", std::move(rows)},
                         {"timing_kind", "sum_of_operator_events"}, {"traffic_kind", "logical_estimate"}};
     if (device_batch_ms > 0) document.emplace("device_batch_ms", device_batch_ms);
+    if (traced_wall_ms > 0) document.emplace("traced_wall_ms", traced_wall_ms);
     if (device.backend) {
         document.emplace("backend", backend_name(*device.backend));
         document.emplace("device_index", device.index);

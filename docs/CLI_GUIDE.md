@@ -77,6 +77,8 @@ FusionRT 会按硬件与权重自动把能开的最优能力全部打开，只�
 
 - **采样参数**：`--temp`、`--top-k`、`--top-p`、`--min-p`、`--repeat-penalty`、`--seed`、`--json`（JSON 语法约束）。
 - **调试与基准**：`--unfused`（关 IR 融合）、`--cpu-moe-f32`（关 CPU MoE Q8 激活）、`--profile-ops FILE`、`--trace-layers FILE`、`--trace-moe`、`--warmup N`。
+  - CUDA benchmark 的 `traced_wall_ms` 是额外采样轮次的墙钟时间（包含采集开销），不要用吞吐测试的墙钟时间减去 trace 的 `total_ms` 来反推 CPU 时间。CUDA event 的区间也可能包含 GPU 等待主机提交的空档。
+  - MoE 的 `moe_host_ms` 分开记录输入等待、冷权重打包和提交、CPU 投影、动态缓存换入。它们可能与 GPU 工作重叠，不应和 event 时间直接相加。`cpu_weight_scans` 按实际布局和 tile 次数估算权重扫描字节，不是 DDR 硬件计数；`routes.cold` 包含 `routes.cpu` 和 `routes.streamed`。
 - **环境变量**：
   - `FUSIONRT_DEVICE_PROFILE`：全局硬件画像路径。
   - `FUSIONRT_PREFILL_ROW_PRUNE=off|skip|last`：共享 KV 尾部裁剪策略（默认 `last`）。

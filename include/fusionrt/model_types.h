@@ -172,6 +172,8 @@ struct GenerationStats {
 struct MoeTraceWork {
     int64_t hot_routes = 0, borrowed_routes = 0, cold_routes = 0, grouped_routes = 0;
     int64_t gpu_bytes = 0, cpu_bytes = 0, pcie_d2h_bytes = 0, pcie_h2d_bytes = 0;
+    int64_t streamed_routes = 0, cpu_routes = 0, cpu_tiles = 0, cpu_weight_bytes = 0;
+    double input_wait_ms = 0., staging_ms = 0., cpu_compute_ms = 0., admission_ms = 0.;
     void add(const MoeTraceWork& other);
 };
 
@@ -193,6 +195,7 @@ struct OpTrace {
     std::vector<OpTiming> ops;
     DeviceIdentity device{};
     double device_batch_ms = 0.0;
+    double traced_wall_ms = 0.0; // Wall time of the profiled pass, not the speed run.
     void bind_device(DeviceIdentity identity);
     void add(OpTiming work);
     void write(const std::string& path, const std::string& model) const;

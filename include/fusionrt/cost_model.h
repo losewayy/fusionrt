@@ -757,6 +757,17 @@ inline int select_decode_splits(const CostHardware& hw, int kv_len, int blocks_p
 
 enum class ColdExpertPath { CpuInPlace, PcieStream };
 
+// Pinned batching still reads and writes the weights on the host and runs
+// the projected rows on GPU. Unknown bandwidth/compute costs keep work on CPU.
+inline double cold_expert_staging_ns(const CostHardware& hw, size_t expert_bytes, double gpu_flops) {
+    if (hw.pcie_h2d_gbps <= 0 || hw.hbm_bw_gbps <= 0 || hw.int8_tc_tflops <= 0)
+        return std::numeric_limits<double>::infinity();
+    const auto host_bw = hw.cpu_q4_gemv_gbps > 0 ? hw.cpu_q4_gemv_gbps : hw.pcie_h2d_gbps;
+    const auto bytes = static_cast<double>(expert_bytes);
+    return hw.pcie_latency_us * 1000 + 2 * bytes / host_bw + bytes / hw.pcie_h2d_gbps +
+           bytes / hw.hbm_bw_gbps + gpu_flops / (1000 * hw.int8_tc_tflops);
+}
+
 inline ColdExpertPath select_cold_expert_path_by_time(const CostHardware& hw, size_t expert_bytes, double cpu_ns) {
     if (!expert_bytes || !(cpu_ns > 0) || hw.pcie_h2d_gbps <= 0 || hw.hbm_bw_gbps <= 0)
         return ColdExpertPath::CpuInPlace;

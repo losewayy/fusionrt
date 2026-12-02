@@ -754,11 +754,18 @@ std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int
             executor_->ensure_kv(ctx, 0, decode_prefix + tg);
             if (!prefix.empty()) executor_->execute_prefill_chunks(ctx, prefix.data(), decode_prefix, 0, true, nullptr, nullptr, false);
             auto trace_request = executor_->begin_decode(true, trace, true);
+            ctx.synchronize();
+            const auto start = Clock::now();
             for (int pos = 0; pos < tg; ++pos)
                 executor_->decode(ctx, *trace_request, decode_prefix + pos, false, false, true, &steps[pos], false);
+            ctx.synchronize();
+            trace->traced_wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         } else {
             trace->mode = "prefill";
+            ctx.synchronize();
+            const auto start = Clock::now();
             (void)executor_->prefill_cuda_impl(ctx, prompt.data(), pp, 0, true, nullptr, trace);
+            trace->traced_wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         }
     }
     for (auto& result : results) result.used_cuda_graph = prefill_graph || (tg > 0 && use_graph) || prefix_replayed;

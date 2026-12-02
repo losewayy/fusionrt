@@ -1,4 +1,3 @@
-#include "../src/models/cuda_moe_plan.h"
 #include "test_support.h"
 #include "test_moe_residency.h"
 #include "../src/models/cuda_ir.h"
@@ -834,24 +833,6 @@ void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
         const auto wm = ctx.weight_arena().mark();
         const int crossover = ctx.mmq_crossover_m();
         ctx.set_mmq_crossover_m(16);
-        {
-            constexpr int routes = 33, experts_with_cold = 4;
-            std::array<int32_t, routes> ids{}, order{}, remaining{};
-            std::fill_n(ids.begin(), 16, 2);
-            std::fill_n(ids.begin() + 16, 15, 3);
-            ids[31] = 1;  // Borrowed slot.
-            ids[32] = 0;  // Cold expert.
-            const std::array<int32_t, 4> slots{3, 2, 0, 1};
-            const auto plan = GroupedMoePlan::build(ids, routes, 1, experts_with_cold, 2, slots, 16,
-                width, width, ctx.scratch_arena(), order.data(), remaining.data());
-            if (!plan || plan->offsets != std::vector<int>{0, 16, 16} || !plan->has_small_routes ||
-                remaining[15] != -1 || remaining[16] != 3 || remaining[31] != 1 || remaining[32] != 0)
-                throw std::runtime_error("Grouped MoE threshold or mapped resident plan is incorrect");
-            const CudaArena empty;
-            if (GroupedMoePlan::build(ids, routes, 1, experts_with_cold, 2, slots, 16,
-                    width, width, empty, order.data(), remaining.data()))
-                throw std::runtime_error("Grouped MoE plan must fall back when scratch does not fit");
-        }
         std::mt19937_64 rng(591);
         auto make_weight = [&](int width_out) {
             HostTensor weight({experts, width_out, width}, DType::Q4_K);
@@ -885,10 +866,9 @@ void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
         layer.forward_prefill_cuda(ctx, indexed, rows, false);
         MoeTraceWork observation;
         layer.forward_prefill_cuda(ctx, grouped, rows, true, -1, -1, true, &observation);
-        if (observation.hot_routes != rows * layer.cfg.top_k || observation.grouped_routes == 0 ||
-            observation.grouped_routes == observation.hot_routes || !observation.pcie_d2h_bytes ||
-            !observation.pcie_h2d_bytes || observation.cpu_bytes != 0)
-            throw std::runtime_error("Grouped MoE trace must distinguish grouped and indexed routes and staging");
+        if (observation.hot_routes != rows * layer.cfg.top_k || observation.grouped_routes != observation.hot_routes ||
+            observation.pcie_d2h_bytes || observation.pcie_h2d_bytes || observation.cpu_bytes != 0)
+            throw std::runtime_error("Eager resident MoE must group every route without host staging");
         const auto expected = ctx.download(indexed);
         const auto actual = ctx.download(grouped);
         expect_close({actual.data<float>(), actual.data<float>() + rows * width},
@@ -923,6 +903,57 @@ void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
             expect_close({replayed.data<float>(), replayed.data<float>() + rows * width},
                          {expected.data<float>(), expected.data<float>() + rows * width}, 1e-3, 2e-2,
                          "Device grouped MoE graph and indexed GEMV");
+        }
+        {
+            CudaSparseMoELayer mixed = layer;
+            mixed.cfg.gpu_resident_experts = 2;
+            mixed.gpu_gate_up_w = layer.gpu_gate_up_w.slice_dim0(0, 2);
+            mixed.gpu_down_w = layer.gpu_down_w.slice_dim0(0, 2);
+            mixed.cpu_gate_up_w = ctx.download(layer.gpu_gate_up_w.slice_dim0(2, 1));
+            mixed.cpu_down_w = ctx.download(layer.gpu_down_w.slice_dim0(2, 1));
+            auto out = ctx.upload(input, false);
+            MoeTraceWork mixed_work;
+            mixed.forward_prefill_cuda(ctx, out, rows, true, -1, -1, true, &mixed_work);
+            if (!mixed_work.cpu_routes || mixed_work.grouped_routes != mixed_work.hot_routes ||
+                mixed_work.hot_routes + mixed_work.cpu_routes != rows * mixed.cfg.top_k ||
+                mixed_work.cpu_weight_bytes == 0)
+                throw std::runtime_error("Grouped hot routes and CPU cold routes were not partitioned");
+            const auto y = ctx.download(out);
+            expect_close({y.data<float>(), y.data<float>() + rows * width},
+                         {expected.data<float>(), expected.data<float>() + rows * width}, 1e-3, 2e-2,
+                         "Mixed grouped GPU and CPU expert parity");
+        }
+        {
+            // Rows=2 uses the reference serial route reduction; M=1 may
+            // parallelize the same hot routes even when another route is cold.
+            constexpr int top_k = 4;
+            auto x = ctx.upload(input.slice_dim0(0, 2), false);
+            HostTensor ids({2, top_k}, DType::I32);
+            HostTensor weights({2, top_k}, DType::F32);
+            HostTensor map({top_k}, DType::I32);
+            const int32_t routes[] = {2, 3, 1, 0};
+            const int32_t slots[] = {2, 0, -1, 1};
+            std::copy_n(slots, top_k, map.data<int32_t>());
+            for (int i = 0; i < 2 * top_k; ++i) {
+                ids.data<int32_t>()[i] = routes[i % top_k];
+                weights.data<float>()[i] = (i + 1) / 32.f;
+            }
+            auto di = ctx.upload(ids, false), dw = ctx.upload(weights, false), dm = ctx.upload(map, false);
+            auto scratch = cuda_scratch(ctx, {2, top_k, width});
+            auto y = cuda_scratch(ctx, {2, width});
+            auto z = cuda_scratch(ctx, {1, width});
+            const auto project = [&](int m, Tensor& out) {
+                cuda_ops::moe_indexed_swiglu_gemv(x.ptr<float>(), di.ptr<int32_t>(), layer.gpu_gate_up_w.ptr(),
+                    DType::Q4_K, nullptr, DType::F32, layer.gpu_down_w.ptr(), DType::Q4_K, dw.ptr<float>(),
+                    out.ptr<float>(), scratch.ptr<float>(), width, width, top_k, experts, ctx.stream(), 0, false,
+                    nullptr, nullptr, dm.ptr<int32_t>(), m);
+            };
+            project(2, y);
+            project(1, z);
+            const auto serial = ctx.download(y), parallel = ctx.download(z);
+            expect_close({parallel.data<float>(), parallel.data<float>() + width},
+                         {serial.data<float>(), serial.data<float>() + width}, 2e-6, 2e-6,
+                         "Parallel resident decode routes with remap and cold miss");
         }
         ctx.set_mmq_crossover_m(crossover);
         ctx.scratch_arena().reset(sm);

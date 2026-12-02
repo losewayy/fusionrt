@@ -11,7 +11,8 @@ void test_cuda_streamed_codec_experts(CudaContext& ctx) {
     auto profile = restore.profile;
     profile.mmq_crossover_m = 16;
     profile.measured_hbm_bw_gbps = 256;
-    profile.cpu_q4_gemv_gbps = profile.pcie_h2d_gbps = 16;
+    profile.cpu_q4_gemv_gbps = 8;
+    profile.pcie_h2d_gbps = 32;
     profile.pcie_latency_us = 0.1;
     ctx.set_device_profile(profile);
     ctx.set_cpu_moe_q8(true);
@@ -64,7 +65,9 @@ void test_cuda_streamed_codec_experts(CudaContext& ctx) {
         ids.back() = 3;  // Below the per-expert MMQ threshold.
         const auto reference = codec_reference_moe(gate, up, layer.cpu_down_w, input, ids,
             {weights.data<float>(), ids.size()}, rows, top_k);
-        const auto dx = ctx.upload(x, false), dw = ctx.upload(weights, false);
+        HostTensor indices({rows, top_k}, DType::I32);
+        std::copy(ids.begin(), ids.end(), indices.data<int32_t>());
+        const auto dx = ctx.upload(x, false), dw = ctx.upload(weights, false), di = ctx.upload(indices, false);
         const auto out = cuda_scratch(ctx, {rows, H});
         for (bool split : {false, true}) {
             if (split) {
@@ -92,12 +95,13 @@ void test_cuda_streamed_codec_experts(CudaContext& ctx) {
             if (stride != aligned(layer.cpu_gate_up_w) + aligned(layer.cpu_up_w) + aligned(layer.cpu_down_w) ||
                 !stride || streamed_expert_stride(layer, ctx, 1, minimum) != 0)
                 throw std::runtime_error(std::string(dtype_name(dtype)) + " invalid streamed expert stride");
-            auto* staging = reinterpret_cast<int32_t*>(ctx.moe_transfer_buffer(sizeof(ids) + 2 * stride));
-            auto* host_weights = reinterpret_cast<uint8_t*>(staging + ids.size());
+            const int capacity = streamed_expert_capacity(layer, stride);
+            const auto map_bytes = detail::checked_align_up(E * sizeof(int32_t), size_t{256});
+            auto* staging = reinterpret_cast<int32_t*>(ctx.moe_transfer_buffer(map_bytes + capacity * stride));
             FUSIONRT_CUDA_CHECK(cudaMemsetAsync(out.ptr(), 0, out.nbytes(), ctx.stream()));
             const auto stream_groups = [&](MoeTraceWork* trace) {
-                return stream_expert_groups(ctx, layer, ids, staging, host_weights, stride, 0, minimum,
-                    dx.ptr<float>(), dw.ptr<float>(), out.ptr<float>(), trace);
+                return stream_expert_groups(ctx, layer, ids, staging, stride, capacity, 0, minimum,
+                    dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(), out.ptr<float>(), trace);
             };
             auto slow_pcie = profile;
             slow_pcie.pcie_h2d_gbps = 0.1;
@@ -106,10 +110,15 @@ void test_cuda_streamed_codec_experts(CudaContext& ctx) {
             ctx.set_device_profile(profile);
             MoeTraceWork trace;
             const auto remaining = stream_groups(&trace);
-            // Three streamed experts exercise both slots and reuse the first slot.
+            // The staged map leaves the small route on CPU. All three experts
+            // share one transfer, with each projection packed contiguously.
+            const auto staged = [&](const HostTensor& w) {
+                return detail::checked_align_up(3 * w.bytes().size() / E, size_t{256});
+            };
+            const auto transferred = map_bytes + staged(layer.cpu_gate_up_w) + staged(layer.cpu_up_w) + staged(layer.cpu_down_w);
             if (remaining.size() != ids.size() || remaining.back() != ids.back() ||
                 !std::all_of(remaining.begin(), remaining.end() - 1, [](int32_t id) { return id == -1; }) ||
-                trace.pcie_h2d_bytes != static_cast<int64_t>(3 * stride + (ids.size() - 1) * sizeof(int32_t)))
+                trace.pcie_h2d_bytes != static_cast<int64_t>(transferred) || trace.streamed_routes != rows * top_k - 1)
                 throw std::runtime_error(std::string(dtype_name(dtype)) + " expert groups did not stream");
             CpuMoeWorkspace workspace;
             std::vector<float> cold(input.size());
