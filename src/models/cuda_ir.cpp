@@ -609,8 +609,9 @@ void execute_ir_graph_cuda(
                             q_stride, state.dtype, state, 0, false);
                     } else if (rows == 1 && !compacted) {
                         record_gqa(quantize_output ? "cuda_gqa_decode_q8_1" : "cuda_gqa_decode");
-                        const int split_heads = g.decode_split_kv_heads ? g.decode_split_kv_heads : nkv;
-                        const int splits = select_decode_splits(ctx.cost_hardware(), pos_host + 1, split_heads, kMaxDecodeSplits);
+                        const int visible = L.sliding_window > 0 ? std::min(pos_host + 1, L.sliding_window) : pos_host + 1;
+                        const int splits = cuda_ops::gqa_decode_split_capacity(ctx.cost_hardware(), visible,
+                            nq, nkv, hd, state.dtype, kMaxDecodeSplits);
                         Tensor part_out = cuda_scratch(ctx, {nq, splits, hd});
                         Tensor part_ml = cuda_scratch(ctx, {nq, splits, 2});
                         // Use the same reduction order for eager and captured decode.
@@ -625,11 +626,12 @@ void execute_ir_graph_cuda(
                         if (pos_dev) {
                             record_gqa("cuda_gqa_verify_decode");
                             // Verification uses the decode reduction for every row, with weights already projected in batch.
-                            const int split_heads = g.decode_split_kv_heads ? g.decode_split_kv_heads : nkv;
                             const auto mark = ctx.scratch_arena().mark();
                             for (int i = 0; i < rows; ++i) {
-                                const int splits = select_decode_splits(ctx.cost_hardware(), start_pos + i + 1,
-                                                                         split_heads, kMaxDecodeSplits);
+                                const int length = start_pos + i + 1;
+                                const int visible = L.sliding_window > 0 ? std::min(length, L.sliding_window) : length;
+                                const int splits = cuda_ops::gqa_decode_split_capacity(ctx.cost_hardware(), visible,
+                                    nq, nkv, hd, state.dtype, kMaxDecodeSplits);
                                 auto part_out = cuda_scratch(ctx, {nq, splits, hd});
                                 auto part_ml = cuda_scratch(ctx, {nq, splits, 2});
                                 const auto launch = cuda_ops::gqa_splitk_decode_f32(q_p + static_cast<size_t>(i) * q_stride,

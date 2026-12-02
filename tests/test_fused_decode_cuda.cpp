@@ -1,8 +1,10 @@
 #include "fusionrt/models.h"
 #include "fusionrt/cuda_kernels.h"
 #include "cuda_executor.h"
+#include "../src/cuda/sequence/flash_attention.h"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -93,6 +95,158 @@ void test_paged_attention(CudaContext& ctx, DType dtype, int hd, int window) {
         const auto diff = a.data<float>()[j] - e.data<float>()[j];
         require(std::abs(diff) < 5e-5f, "Independent paged attention mismatch: " + std::string(dtype_name(dtype)) +
             " hd=" + std::to_string(hd) + " window=" + std::to_string(window) + " row=" + std::to_string(j / qs));
+    }
+}
+
+// Build planes independently of the CUDA writer. Compare attention with a
+// double-precision reference on their decoded values, not on pre-quantization inputs.
+void test_attention_tile_parity(CudaContext& ctx, DType dtype, int hd, int nq) {
+    constexpr int nkv = 2, start = 2 * kKvPageTokens - 5, rows = 26, len = start + rows;
+    constexpr int capacity = len + 13, split_capacity = 32;
+    const int stride = nq * hd + 7;
+    const float scale = 1.f / std::sqrt(static_cast<float>(hd));
+    auto& arena = ctx.scratch_arena();
+    auto rewind = arena.scoped_rewind();
+    auto cache = make_cuda_kv_view(arena, dtype, capacity, nkv, hd);
+    CudaKvPool pool;
+    CudaKvPool::Table table;
+    pool.ensure(ctx, std::span(&cache, 1), table, 0, len);
+    std::vector<uint8_t*> page_ptrs((len + kKvPageTokens - 1) / kKvPageTokens);
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(page_ptrs.data(), cache.pages, page_ptrs.size() * sizeof(uint8_t*),
+                                       cudaMemcpyDeviceToHost, ctx.stream()));
+    ctx.synchronize();
+
+    std::array<Tensor, 2> planes;
+    std::array<std::vector<float>, 2> decoded;
+    for (int p = 0; p < 2; ++p) {
+        const auto dt = p == 0 ? kv_key_dtype(dtype) : kv_value_dtype(dtype);
+        const bool quantized = dt == DType::Q8_0 || dt == DType::Q4_0;
+        const int payload = dt == DType::Q4_0 ? hd / 2 : dt == DType::F16 || dt == DType::BF16 ? 2 * hd : hd;
+        const int scale_bytes = quantized ? hd / 16 : 0;
+        const size_t plane_bytes = row_nbytes(dt, capacity * nkv * hd);
+        HostTensor host({static_cast<int>(plane_bytes)}, DType::U8);
+        auto* data = host.data<uint8_t>();
+        decoded[p].resize(len * nkv * hd);
+        for (int r = 0; r < len * nkv; ++r) {
+            auto* row = data + r * payload;
+            auto* scales = data + capacity * nkv * payload + r * scale_bytes;
+            for (int d = 0; d < hd; ++d) {
+                const unsigned z = static_cast<unsigned>(r * hd + d + p * 35023) * 2654435761u;
+                float f;
+                if (quantized) {
+                    const auto half_scale = fp32_to_fp16((1 + (5 * r + 3 * (d / 32)) % 11) *
+                                                        (dt == DType::Q4_0 ? .0107f : .0013f));
+                    if (d % 32 == 0) std::memcpy(scales + 2 * (d / 32), &half_scale, 2);
+                    if (dt == DType::Q4_0) {
+                        const int q = (z >> 22) & 15;
+                        auto& dest = row[d / 32 * 16 + d % 16];
+                        if (d & 16) dest |= static_cast<uint8_t>(q << 4);
+                        else dest = static_cast<uint8_t>(q);
+                        f = (q - 8) * fp16_to_fp32(half_scale);
+                    } else {
+                        const int q = static_cast<int>(z >> 24) - 128;
+                        row[d] = static_cast<uint8_t>(q);
+                        f = q * fp16_to_fp32(half_scale);
+                    }
+                } else if (dt == DType::F8_E4M3) {
+                    const int sign = z & 128, exp = 2 + (z >> 9) % 6, mant = (z >> 17) & 7;
+                    row[d] = static_cast<uint8_t>(sign | (exp << 3) | mant);
+                    f = std::ldexp((1.f + mant / 8.f) * (sign ? -1.f : 1.f), exp - 7);
+                } else {
+                    const float input = std::sin((z >> 16) * .017f) * .83f;
+                    const uint16_t bits = dt == DType::F16 ? fp32_to_fp16(input)
+                        : static_cast<uint16_t>(std::bit_cast<uint32_t>(input) >> 16);
+                    std::memcpy(row + 2 * d, &bits, 2);
+                    f = dt == DType::F16 ? fp16_to_fp32(bits) : bf16_to_fp32(bits);
+                }
+                decoded[p][r * hd + d] = f;
+            }
+        }
+        planes[p] = ctx.upload(host, false);
+        const int page_rows = kKvPageTokens * nkv;
+        for (int page_id = 0; page_id < static_cast<int>(page_ptrs.size()); ++page_id) {
+            std::vector<uint8_t> page(page_rows * (payload + scale_bytes));
+            const int first = page_id * kKvPageTokens;
+            for (int t = 0; t < std::min(len - first, kKvPageTokens); ++t) {
+                for (int h = 0; h < nkv; ++h) {
+                    const int src = (first + t) * nkv + h;
+                    const int dst = quantized ? h * kKvPageTokens + t : t * nkv + h;
+                    std::memcpy(page.data() + dst * payload, data + src * payload, payload);
+                    if (quantized)
+                        std::memcpy(page.data() + page_rows * payload + dst * scale_bytes,
+                                    data + capacity * nkv * payload + src * scale_bytes, scale_bytes);
+                }
+            }
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(page_ptrs[page_id] + (p ? cache.plane_bytes : 0),
+                page.data(), page.size(), cudaMemcpyHostToDevice, ctx.stream()));
+            ctx.synchronize();
+        }
+    }
+
+    const auto host_q = input(rows, stride, 51);
+    const auto q = ctx.upload(host_q, false);
+    auto out = arena.alloc_tensor({rows, nq, hd}, DType::F32);
+    auto part = arena.alloc_tensor({nq, split_capacity, hd}, DType::F32);
+    auto stats = arena.alloc_tensor({nq, split_capacity, 2}, DType::F32);
+    constexpr int query_row = rows - 7, live = start + query_row + 1;
+    HostTensor host_len({1}, DType::I32);
+    host_len.data<int>()[0] = live;
+    const auto dev_len = ctx.upload(host_len, false);
+    auto check = [&](const HostTensor& actual, int n, int begin, int window, bool causal, float atol,
+                     const std::string& path) {
+        std::vector<double> sum(hd);
+        std::vector<double> logits(len);
+        for (int m = 0; m < n; ++m) for (int h = 0; h < nq; ++h) {
+            const int kh = h / (nq / nkv), end = causal ? start + begin + m + 1 : len;
+            const int first = window ? std::max(0, end - window) : 0;
+            const auto* qr = host_q.data<float>() + (begin + m) * stride + h * hd;
+            double peak = -INFINITY, mass = 0.0;
+            for (int t = first; t < end; ++t) {
+                const auto* kr = decoded[0].data() + (t * nkv + kh) * hd;
+                double dot = 0.0;
+                for (int d = 0; d < hd; ++d) dot += double(qr[d]) * kr[d];
+                logits[t] = dot * scale;
+                peak = std::max(peak, logits[t]);
+            }
+            std::fill(sum.begin(), sum.end(), 0.0);
+            for (int t = first; t < end; ++t) {
+                const auto* vr = decoded[1].data() + (t * nkv + kh) * hd;
+                const double weight = std::exp(logits[t] - peak);
+                mass += weight;
+                for (int d = 0; d < hd; ++d) sum[d] += weight * vr[d];
+            }
+            const auto* r = actual.data<float>() + (m * nq + h) * hd;
+            for (int d = 0; d < hd; ++d) {
+                const auto expected = sum[d] / mass;
+                if (!(std::abs(r[d] - expected) <= atol + std::abs(expected) * 0.001))
+                    throw std::runtime_error(path + " " + dtype_name(dtype) + " HD" + std::to_string(hd) +
+                       " row=" + std::to_string(m) + " head=" + std::to_string(h) +
+                       " channel=" + std::to_string(d) + " got=" + std::to_string(r[d]) +
+                       " expected=" + std::to_string(expected));
+            }
+        }
+    };
+    for (bool paged : {false, true}) {
+        const CudaKvView view = paged ? cache : CudaKvView{.dtype = dtype};
+        const auto* k = paged ? nullptr : planes[0].ptr();
+        const auto* v = paged ? nullptr : planes[1].ptr();
+        const std::string layout = paged ? "paged" : "contiguous";
+        for (int mode : {0, 1, 2}) {
+            const int window = mode == 1 ? 37 : 0;
+            const bool causal = mode != 2;
+            gqa_prefill_online_f32(q.ptr<float>(), stride, view, out.ptr<float>(), rows, nq, nkv, hd,
+                start, scale, ctx.stream(), window, nullptr, k, v, capacity, causal);
+            check(ctx.download(out), rows, 0, window, causal, 2e-4f, layout + " prefill");
+        }
+        for (int window : {0, 37}) for (int splits : {1, split_capacity}) {
+            const auto launch = gqa_splitk_decode_f32(q.ptr<float>() + query_row * stride, k, v, out.ptr<float>(),
+                splits > 1 ? part.ptr<float>() : nullptr, splits > 1 ? stats.ptr<float>() : nullptr,
+                nq, nkv, hd, dev_len.ptr<int>(), len, capacity, scale, splits, ctx.stream(), true,
+                dtype, nullptr, nullptr, view, window);
+            require(launch.grouped && launch.splits == splits && launch.keys_per_tile > 1,
+                layout + " did not launch the tiled decode path");
+            check(ctx.download(out), 1, query_row, window, true, 2e-6f, layout + " decode");
+        }
     }
 }
 
@@ -191,10 +345,21 @@ int main() {
     try {
         CudaContext ctx(0, 64, 128);
         const auto device = ctx.activate();
+        // One wide KV head and eight query heads launch two four-warp CTAs
+        // per split, not a single register-limited eight-warp CTA.
+        constexpr int sms = 46, cap = 128;
+        const int wide_splits = gqa_decode_split_capacity(CostHardware{.sm_count = sms}, 31800,
+            8, 1, 512, DType::K8V4, cap);
+        require(2 * wide_splits >= 3 * sms && wide_splits <= cap, "Wide decode split planning underfills the GPU");
+        test_attention_tile_parity(ctx, DType::K8V4, 512, 16);
         for (auto dtype : {DType::F16, DType::Q8_0, DType::K8V4, DType::BF16, DType::F8_E4M3, DType::K4V4, DType::F32}) {
             for (int hd : {64, 128, 256, 512}) {
                 test_paged_attention(ctx, dtype, hd, 0);
                 test_paged_attention(ctx, dtype, hd, 97);
+                if (dtype != DType::F32) {
+                    test_attention_tile_parity(ctx, dtype, hd, 6);
+                    if (hd == 512) test_attention_tile_parity(ctx, dtype, hd, 4);
+                }
             }
         }
         test_executor(ctx, DType::F32, 2);
@@ -202,7 +367,7 @@ int main() {
         for (int width = 2; width <= 8; ++width) test_executor(ctx, DType::Q4_A, width);
         test_executor(ctx, DType::Q8_A, 4);
         std::cout << "[PASS] Fused CUDA decode: scalar-identical logits and live F16 KV (M=2..8); "
-                     "paged append/CoW and attention across seven KV types\n";
+                     "paged append/CoW; prefill and Split-K parity across six KV codecs and both layouts\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "[FAIL] " << e.what() << '\n';

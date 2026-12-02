@@ -237,7 +237,6 @@ void CudaModelWeights::rebuild_ir() {
     MiniGraph graph;
     graph.hidden_size = static_cast<int>(lm_head_w_.shape[1]);
     graph.final_logit_softcapping = cfg_.final_logit_softcapping;
-    if (cfg_.model_architecture == "gemma4") graph.decode_split_kv_heads = cfg_.dense.num_key_value_heads;
     if (gemma_inputs_.token_embeddings.data) {
         graph.gemma_inputs = {&gemma_inputs_.token_embeddings, &gemma_inputs_.projection, &gemma_inputs_.norm};
         graph.gemma_input_eps = cfg_.dense.rms_norm_eps;

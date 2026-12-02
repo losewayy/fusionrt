@@ -1861,7 +1861,8 @@ static void test_gqa_dispatch_trace(CudaContext& ctx) {
 
     OpTrace decode_trace;
     run(1, start + rows, start + rows, &decode_trace);
-    const int splits = select_decode_splits(ctx.cost_hardware(), start + rows + 1, nkv, kMaxDecodeSplits);
+    const int splits = cuda_ops::gqa_decode_split_capacity(ctx.cost_hardware(), window, nq, nkv, hd,
+                                                           DType::F32, kMaxDecodeSplits);
     const int64_t partial = splits > 1 ? nq * splits * (hd + 2) * sizeof(float) : 0;
     const int64_t decode_base = 2 * (q_dim + hd) * sizeof(float);
     const int64_t merge = splits > 1 ? nq * (2 * splits + hd * std::min(window, splits)) * sizeof(float) : 0;

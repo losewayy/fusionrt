@@ -710,6 +710,12 @@ inline bool should_repack_q6_a(const CostHardware& hw, int64_t N, int64_t K, boo
     return prefill_savings > decode_tax;
 }
 
+inline constexpr int kDecodeSplitBucketTokens = 4096;
+
+inline unsigned decode_split_context_bucket(int length) {
+    return std::bit_ceil(static_cast<unsigned>(1 + (std::max(length, 1) - 1) / kDecodeSplitBucketTokens));
+}
+
 inline int select_decode_splits(const CostHardware& hw, int kv_len, int blocks_per_split, int max_splits,
                                 bool long_paged_f16 = false) {
     using cost_detail::ceil_div;
@@ -723,9 +729,8 @@ inline int select_decode_splits(const CostHardware& hw, int kv_len, int blocks_p
     // Bucket the context so decode graphs can reuse the same reduction size.
     // Each target split processes several 32-token attention tiles.
     constexpr int split_tokens = 2 * page_tokens;
-    constexpr int bucket_tokens = 16 * split_tokens;
-    const int64_t window = bucket_tokens * static_cast<int64_t>(
-        std::bit_ceil(static_cast<unsigned>(ceil_div(kv_len, bucket_tokens))));
+    constexpr int bucket_tokens = kDecodeSplitBucketTokens;
+    const int64_t window = bucket_tokens * static_cast<int64_t>(decode_split_context_bucket(kv_len));
     // Short reductions have little KV traffic per CTA and pay for every
     // partial in the merge. Longer contexts benefit from more resident work.
     const int64_t ctas_per_sm = std::min<int64_t>(4, 1 + window / bucket_tokens);

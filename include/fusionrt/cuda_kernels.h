@@ -402,7 +402,10 @@ void cublas_linear_f16_f32(cublasHandle_t handle, const uint16_t* x_f16, const u
                            float* y, int M, int N, int K, int output_stride = 0, float alpha = 1.f);
 
 // GQA Flash / Split-K Decode.
-// A Q8_1 output uses at least two splits and a head_dim divisible by 32.
+// A Q8_1 output requires split scratch (even for one split) and head_dim divisible by 32.
+// Contiguous planes are token-major [max_seq, kv_heads, head_dim]. For Q8_0,
+// K8V4 and K4V4, each plane has its packed payload first and then one FP16
+// scale per 32 channels in the same row order (offset uses max_seq, not live length).
 // With batch.rows, output is [B, q_heads, head_dim] FP32, with a single
 // shared page layout. Scratch is [B, q_heads, max_splits, head_dim or 2].
 // kv_len_host is max(length); kv_len_dev, q8_out and gate must be null.
@@ -442,10 +445,12 @@ void gqa_prefill_causal_f32(
 
 // Online prefill with FP32 softmax and output accumulation.
 // Optional device-side image ranges are [start, end) in absolute KV positions, with -1 for text rows.
+// Without cache.pages, k_cache/v_cache use the contiguous plane layout above; cache.dtype is still required.
 void gqa_prefill_online_f32(const float* q, int q_stride, CudaKvView cache, float* out,
                             int rows, int q_heads, int kv_heads, int head_dim,
                             int start_pos, float scale, cudaStream_t stream, int sliding_window = 0,
-                            const int* image_bounds = nullptr);
+                            const int* image_bounds = nullptr, const void* k_cache = nullptr,
+                            const void* v_cache = nullptr, int max_seq = 0, bool causal = true);
 
 // Sparse MoE helper kernels
 // The cache has one FP32 plane with rows [normalized latent, rotary key].
