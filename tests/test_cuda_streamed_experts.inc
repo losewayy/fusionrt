@@ -16,7 +16,8 @@ void test_cuda_streamed_codec_experts(CudaContext& ctx) {
     ctx.set_device_profile(profile);
     ctx.set_cpu_moe_q8(true);
     const int minimum = cuda_mmq_prefill_min_rows(ctx);
-    constexpr int E = 4, rows = 33, top_k = 2;
+    constexpr int E = 6, rows = 55, top_k = 2;
+    constexpr int streamed = E - 1;
 
     for (const auto& f : codec_fixtures) {
         if (supports_cuda_mmq_prefill(f.type) != !dtype_is_fp8(f.type))
@@ -39,7 +40,7 @@ void test_cuda_streamed_codec_experts(CudaContext& ctx) {
             for (int e = 0; e < E; ++e) {
                 auto* first = w.storage.data() + e * out * rb;
                 // Distinct experts make stale copies or slot reuse visible.
-                std::rotate(first, first + (2 * e + salt) * rb, first + out * rb);
+                std::rotate(first, first + ((2 * e + salt) % out) * rb, first + out * rb);
             }
             return w;
         };
@@ -56,12 +57,12 @@ void test_cuda_streamed_codec_experts(CudaContext& ctx) {
         std::copy(input.begin(), input.end(), x.data<float>());
         std::array<int32_t, rows * top_k> ids;
         for (int r = 0; r < rows; ++r) {
-            ids[2 * r] = r % 3;
-            ids[2 * r + 1] = (r + 1) % 3;
+            ids[2 * r] = r % streamed;
+            ids[2 * r + 1] = (r + 1) % streamed;
             weights.data<float>()[2 * r] = 0.75f;
             weights.data<float>()[2 * r + 1] = 0.25f;
         }
-        ids.back() = 3;  // Below the per-expert MMQ threshold.
+        ids.back() = streamed;  // Below the per-expert MMQ threshold.
         const auto reference = codec_reference_moe(gate, up, layer.cpu_down_w, input, ids,
             {weights.data<float>(), ids.size()}, rows, top_k);
         const auto dx = ctx.upload(x, false), dw = ctx.upload(weights, false);
@@ -106,10 +107,10 @@ void test_cuda_streamed_codec_experts(CudaContext& ctx) {
             ctx.set_device_profile(profile);
             MoeTraceWork trace;
             const auto remaining = stream_groups(&trace);
-            // Three streamed experts exercise both slots and reuse the first slot.
+            // Five streamed experts reuse both slots and drain an odd tail.
             if (remaining.size() != ids.size() || remaining.back() != ids.back() ||
                 !std::all_of(remaining.begin(), remaining.end() - 1, [](int32_t id) { return id == -1; }) ||
-                trace.pcie_h2d_bytes != static_cast<int64_t>(3 * stride + (ids.size() - 1) * sizeof(int32_t)))
+                trace.pcie_h2d_bytes != static_cast<int64_t>(streamed * stride + (ids.size() - 1) * sizeof(int32_t)))
                 throw std::runtime_error(std::string(dtype_name(dtype)) + " expert groups did not stream");
             CpuMoeWorkspace workspace;
             std::vector<float> cold(input.size());

@@ -37,6 +37,8 @@ public:
         return stream_;
     }
 
+    cudaEvent_t source_ready(int slot) const { return ready_[slot]; }
+
     void submitted(int slot) const {
         if (stream_) FUSIONRT_CUDA_CHECK(cudaEventRecord(ready_[slot], stream_));
     }

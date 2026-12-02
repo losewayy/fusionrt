@@ -1,6 +1,7 @@
 #include "test_support.h"
 #include "../src/core/spec_cost.h"
 #include "../src/core/ngram_draft.h"
+#include "../src/models/cold_expert_cost.h"
 #include "../src/models/cuda_ir.h"
 #include "../src/models/multimodal_positions.h"
 #ifdef FUSIONRT_ENABLE_VULKAN
@@ -119,6 +120,15 @@ void test_device_profile_and_cost_model() {
           select_decode_splits(hw, 8192, 8, 8) == 8, "Decode split buckets and cap");
     check(select_cold_expert_path(hw, 8 * 1024 * 1024) == ColdExpertPath::CpuInPlace,
           "5070 Ti cold expert");
+    constexpr size_t mib = 1024 * 1024;
+    const ColdExpertWeight q4[]{{DType::Q4_K, 8 * mib}};
+    const ColdExpertWeight iq3[]{{DType::IQ3_XXS, 4 * mib}, {DType::IQ3_S, 4 * mib}};
+    const ColdExpertWeight mixed[]{{DType::Q4_K, 4 * mib}, {DType::IQ3_S, 4 * mib}};
+    check(select_cold_expert_path(hw, 8 * mib, 3, q4) == ColdExpertPath::CpuInPlace &&
+          select_cold_expert_path(hw, 8 * mib, 3, mixed) == ColdExpertPath::PcieStream &&
+          select_cold_expert_path(hw, 8 * mib, 2, mixed) == ColdExpertPath::CpuInPlace &&
+          select_cold_expert_path(hw, 8 * mib, 2, iq3) == ColdExpertPath::PcieStream,
+          "Cold expert crossover uses the packed-byte cost of each projection");
     hw.cpu_q4_gemv_gbps = 10;
     hw.pcie_h2d_gbps = 64;
     check(select_cold_expert_path(hw, 8 * 1024 * 1024) == ColdExpertPath::PcieStream &&
