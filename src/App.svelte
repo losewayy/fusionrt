@@ -18,7 +18,7 @@
   import { copy, type Locale } from './i18n'
   import { conversationTitle, loadHistory, newConversation, saveHistory, type Conversation, type Message, type Picture } from './history'
   import { preparePicture, streamReply, verifyToolCall } from './chat'
-  import { errorText, formatCommand, launcher, liveHealth, sameConfig, sizeLabel, type Library, type LaunchConfig, type Runtime } from './runtime'
+  import { errorText, formatCommand, launcher, liveHealth, sameConfig, sizeLabel, type Library, type LaunchConfig, type Model, type Runtime } from './runtime'
 
   type Theme = 'system' | 'light' | 'dark'
   type PathKind = 'directory' | 'model' | 'profile'
@@ -148,7 +148,10 @@
 
   function applyLibrary(next: Library) {
     library = next
-    if (!current.modelId && next.models.length) current.modelId = next.models[0].id
+    if (!current.messages.length && !next.models.some((model) => model.id === current.modelId)) {
+      const smallest = next.models.reduce<Model | undefined>((best, model) => !best || model.size < best.size ? model : best, undefined)
+      current.modelId = smallest?.id ?? ''
+    }
     resetConfig()
   }
 

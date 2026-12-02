@@ -156,6 +156,15 @@ func describeModel(path string) (Model, error) {
 		strings.Contains(strings.ToLower(info.Name()), "mmproj") {
 		return Model{}, errors.New("select a GGUF or Safetensors weight file")
 	}
+	if format == ".safetensors" {
+		// fusionrt serve requires these files beside the checkpoint or its index.
+		for _, sidecar := range []string{"config.json", "tokenizer.json"} {
+			companion, err := os.Stat(filepath.Join(filepath.Dir(path), sidecar))
+			if err != nil || !companion.Mode().IsRegular() {
+				return Model{}, errors.New("Safetensors chat models require " + sidecar + " next to the weights")
+			}
+		}
+	}
 	idPath := path
 	if runtime.GOOS == "windows" {
 		idPath = strings.ToLower(idPath)
