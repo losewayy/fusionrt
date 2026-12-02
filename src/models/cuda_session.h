@@ -127,7 +127,7 @@ private:
     std::unique_ptr<CudaSession> make_cuda_session() const;
     size_t session_storage_bytes() const;
     size_t cuda_kv_page_bytes() const;
-    size_t compute_vram_reserve(size_t memory_budget) const;
+    size_t compute_vram_reserve(size_t static_reserve) const;
     void clear_archived_slot();
     bool has_reusable_checkpoint(const CudaSession& s, bool has_mtp) const;
     bool archive_slot(CudaContext& ctx, CudaSession& s, bool has_mtp);

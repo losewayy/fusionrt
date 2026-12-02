@@ -253,7 +253,7 @@ void CudaModelWeights::rebuild_ir() {
             else if (layer_kinds_[i] == 1) hidden = append_recurrent(plan, hidden, index, gdn_layers_[index], prefix, preview);
             else hidden = append_moe(plan, hidden, index, prefix);
             if (i < cfg_.deepstack_layers) plan.nodes.back().deepstack_index = i;
-            if (streams_weights() && !host_layers_[i].empty()) {
+            if (stage_.has_layer(i)) {
                 for (size_t n = first_node; n < plan.nodes.size(); ++n) plan.nodes[n].weight_stage = i;
             }
         }

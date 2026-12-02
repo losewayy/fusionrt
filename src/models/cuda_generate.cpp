@@ -180,16 +180,15 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         options.sampling.top_k <= cuda_ops::kTopKMax;
     if (use_graph) {
         const char* fallback = nullptr;
-        if (weights_->streams_weights()) fallback = "--fit streams layer weights";
-        else if (options.op_trace) fallback = "operation tracing is enabled";
+        if (options.op_trace) fallback = "operation tracing is enabled";
         else if (route_trace) fallback = "MoE route tracing is enabled";
         else if (json) fallback = "JSON grammar is enabled";
         else if (stochastic && !native_mtp) fallback = "temperature is greater than zero";
         else if (options.sampling.repeat_penalty != 1.0f && !native_mtp) fallback = "repeat_penalty is not 1";
         else if (!executor_->can_use_cuda_graph() &&
-                 (!options.warn_on_graph_fallback ||
+                 ((!weights_->streams_weights() && !options.warn_on_graph_fallback) ||
                   !executor_->has_graph_prefix(use_fused)))
-            fallback = "no eligible MoE GPU prefix";
+            fallback = "no eligible resident GPU prefix";
         if (fallback && options.warn_on_graph_fallback)
             std::clog << "--graph requested, using eager decoding because " << fallback << '\n';
         use_graph = fallback == nullptr;

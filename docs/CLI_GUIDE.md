@@ -13,7 +13,7 @@ FusionRT 会按硬件与权重自动把能开的最优能力全部打开，只�
 | 自动启用的能力 | 默认行为 | 如何手动关闭 / 覆盖 |
 |---|---|---|
 | **硬件画像（`--profile`）** | 按顺序自动读取 `FUSIONRT_DEVICE_PROFILE`、`./device_profile.json`、`<可执行文件目录>/device_profile.json`、`~/.fusionrt/device_profile.json` | `--profile FILE` 指定文件，或 `--no-profile` 禁用自动发现 |
-| **CUDA Graph** | 默认开启（跟随硬件画像推荐；开启 `--fit` 流式分层或使用 Vulkan 时自动停用） | `--graph` / `--no-graph` |
+| **CUDA Graph** | 跟随硬件画像推荐；`--fit` 分层时可回放符合条件的 GPU 常驻前缀，Vulkan 不支持 | `--graph` / `--no-graph` |
 | **弹性显存（`--elastic-vram`）** | 默认开启，空闲显存自动借给热专家，KV 增长时自动归还 | `--no-elastic-vram` |
 | **KV Cache 精度（`--kv-dtype`）** | 默认 `auto`，**加载模型时一次性定死**，整个运行期绝不中途切换或清空前缀缓存 | `--kv-dtype f16\|bf16\|fp8\|q8_0\|k8v4\|k4v4\|f32` |
 | **超显存自动分层（`--fit`）** | 默认开启（仅 CUDA）；显存装得下时零开销且保持 CUDA Graph，装不下时自动把溢出层流式卸载到内存 | `--no-fit`（超显存时直接拒载） |
@@ -44,10 +44,10 @@ FusionRT 会按硬件与权重自动把能开的最优能力全部打开，只�
 | 参数 | 默认值 | 作用说明 | 边界与注意 |
 |---|---|---|---|
 | `--profile FILE` / `--no-profile` | 自动发现 | 加载 `inferpeak` 导出的硬件画像（GPU/CPU/PCIe 实测带宽与 Graph 推荐） | 强烈建议运行一次 `inferpeak` 并将结果放到 `~/.fusionrt/device_profile.json` |
-| `--graph` / `--no-graph` | 自动开启 | 强制开启或关闭 CUDA Graph | 流式 `--fit` 生效或 Vulkan 下不使用 Graph |
-| `--elastic-vram` / `--no-elastic-vram` | 开启 | 弹性显存 Slab 借用与回收 | 日常无需关闭 |
+| `--graph` / `--no-graph` | 自动开启 | 强制开启或关闭 CUDA Graph | 流式 `--fit` 只回放符合条件的常驻前缀，Vulkan 不支持 |
+| `--elastic-vram` / `--no-elastic-vram` | 开启 | WDDM 下使用实时 DXGI/CUDA 余量规划；支持弹性显存 Slab 借用与回收 | 关闭时保留保守的 WDDM 预留 |
 | `--kv-dtype` | `auto` | KV Cache 格式：`auto`、`f32`、`f16`、`bf16`、`fp8`、`q8_0`、`k8v4`、`k4v4` | 加载时一次性定死，运行期不切换；长上下文推荐启动时显式指定 `q8_0` 或 `k8v4` |
-| `--fit` / `--no-fit` | 开启（CUDA） | 稠密大模型超显存时自动分层流式卸载 | 显存足够时零开销；实际发生分层后自动退出 CUDA Graph |
+| `--fit` / `--no-fit` | 开启（CUDA） | 稠密大模型超显存时自动分层流式卸载 | 显存足够时不流式上传；分层时预算允许则采用双缓冲异步预取，否则使用单缓冲 |
 | `--kv-vram-mb` / `--host-kv-mb` | `0`（自动） | 手动限制显存 KV 预算 / 主机分页 KV 预算（MiB） | 仅 CUDA，进阶调优用 |
 
 ### 3. MoE 混合推理调度

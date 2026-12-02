@@ -1,5 +1,4 @@
-#include "../src/models/fit_offload.h"
-#include "fusionrt/cost_model.h"
+#include "../src/models/cuda_memory_budget.h"
 
 #include <array>
 #include <iostream>
@@ -25,11 +24,19 @@ void fully_resident_and_boundaries() {
             p.device_bytes == 200, "Exact budget should keep every layer on the GPU");
     --b.device_bytes;
     p = plan(b, layers);
-    require(p.fits && p.resident_layers == 2 && p.window_bytes == 50 && p.device_bytes == 180,
-            "Streaming only one layer cannot save space; charge its full window");
+    require(p.fits && p.resident_layers == 1 && p.slots == std::array<size_t, 2>{50, 20} && p.device_bytes == 160,
+            "Pipeline must budget the largest payload in each alternating slot");
+    const auto ordered = plan(b, layers, false);
+    require(ordered.resident_layers == 2 && ordered.slots == std::array<size_t, 2>{50, 0} &&
+            ordered.device_bytes == 180, "A device without overlap gets one window and the largest feasible prefix");
+    for (size_t i = p.resident_layers; i < layers.size(); ++i)
+        require(layers[i] <= p.slots[slot_for(i, p.resident_layers, true)], "Layer must fit its assigned slot");
+    require(slot_for(1, 1, true) == 0 && slot_for(2, 1, true) == 1 && slot_for(3, 1, true) == 0 &&
+            slot_for(2, 1, false) == 0, "Alternate slots relative to the resident prefix, not the model layer number");
     b.device_bytes = 110;
     p = plan(b, layers);
-    require(p.fits && p.resident_layers == 0 && p.window_bytes == 50 && p.minimum_device_bytes == 110,
+    require(p.fits && p.resident_layers == 0 && p.slots == std::array<size_t, 2>{50, 0} &&
+            p.window_bytes == 50 && p.minimum_device_bytes == 110,
             "Zero resident trunk layers still require one reusable window");
     --b.device_bytes;
     p = plan(b, layers);
@@ -40,34 +47,65 @@ void fully_resident_and_boundaries() {
             "Low-VRAM error should report both byte counts and remediation");
 }
 
+void live_residency_headroom() {
+    constexpr auto GiB = size_t{1} << 30;
+    constexpr WddmMemory wddm{12 * GiB, 768 * MiB};
+    constexpr auto cuda_free = 11 * GiB;
+    require(residency_headroom(cuda_free, wddm, 0) == cuda_free,
+            "Honor CUDA free when it is below DXGI headroom");
+    require(residency_headroom(12 * GiB, wddm, 0) == 12 * GiB - 768 * MiB,
+            "Honor DXGI process headroom without withholding another fraction of total VRAM");
+    require(residency_headroom(12 * GiB, {WddmMemory{12 * GiB, 13 * GiB}}, GiB / 2) == 0,
+            "Reclaim first reduces existing over-budget usage");
+    require(residency_headroom(cuda_free, wddm, 256 * MiB) == cuda_free + 256 * MiB,
+            "Reclaimable allocations must be credited exactly once per measurement");
+    const fusionrt::CudaMemoryBudget measured{cuda_free, 12 * GiB, wddm, true};
+    require(measured.static_reserve(true) == 0 && measured.static_reserve(false) == 12 * GiB / 8,
+            "Only measured, elastic WDDM removes the static reserve");
+    const fusionrt::CudaMemoryBudget no_dxgi{cuda_free, 12 * GiB, std::nullopt, true};
+    require(no_dxgi.headroom() == cuda_free && no_dxgi.static_reserve(true) == 12 * GiB / 8,
+            "WDDM must remain conservative when DXGI is unavailable");
+    const fusionrt::CudaMemoryBudget native{cuda_free, 12 * GiB, std::nullopt, false};
+    require(native.static_reserve(true) == 0 && native.headroom() == cuda_free,
+            "Non-WDDM devices use physical CUDA headroom");
+}
+
 void mixed_27b_like_window() {
     // Synthetic 64-layer hybrid layout with a measured WDDM-like effective budget.
     // The per-layer costs are deliberately heterogeneous, not copied from a model.
     std::array<size_t, 64> layers{};
     for (size_t i = 0; i < layers.size(); ++i) layers[i] = (126 + (i % 4 == 3 ? 22 : 0) + i % 3) * MiB;
     const auto total = std::accumulate(layers.begin(), layers.end(), size_t{0});
-    constexpr size_t effective_wddm = 9'773'776'896ULL;
-    require(fusionrt::wddm_model_available(12 * (1ULL << 30), 1'500'512'256, 0) == effective_wddm,
-            "WDDM headroom must use effective bytes, not advertised VRAM");
     constexpr size_t ssm = 130 * MiB;
-    Budget b{effective_wddm - kRuntimeHeadroom - ssm, unlimited, 10'171'149'824ULL - total - ssm, ssm,
+    const auto reserve = kRuntimeHeadroom + ssm;
+    const auto healthy = residency_headroom(11'650'000'000ULL, {WddmMemory{12'200'000'000ULL, 530 * MiB}}, 0);
+    Budget b{healthy - reserve, unlimited, 10'171'149'824ULL - total - ssm, ssm,
              kv_commitment(16 * kv_page_bytes(DType::K8V4, 128, 4, 256, false), 0, 250), true};
+    require(plan(b, layers).resident_layers == layers.size(),
+            "Do not stream when weights, committed KV and runtime growth fit measured headroom");
+    b.device_bytes = residency_headroom(11'650'000'000ULL, {WddmMemory{12'200'000'000ULL, 1040 * MiB}}, 0) - reserve;
     const auto p = plan(b, layers);
-    require(p.fits && p.resident_layers > 0 && p.resident_layers < layers.size(), "27B-like model needs a mixed plan");
-    require(p.window_bytes == *std::max_element(layers.begin() + p.resident_layers, layers.end()),
-            "Window must be sized to the biggest streamed layer");
-    require(p.device_bytes == p.resident_weights + p.window_bytes + b.session_bytes + b.kv_bytes &&
-            p.device_bytes <= b.device_bytes, "Mixed plan must charge state and the full active KV commitment");
-    auto candidate = layers.begin() + p.resident_layers;
-    const auto next_window = candidate + 1 == layers.end() ? 0 : *std::max_element(candidate + 1, layers.end());
-    require(p.device_bytes - p.window_bytes + *candidate + next_window > b.device_bytes,
-            "Plan must select the largest feasible resident prefix");
+    require(p.fits && p.resident_layers > 0 && p.resident_layers < layers.size() && p.slots[1],
+            "A shrinking DXGI budget must produce a mixed plan");
+    std::array<size_t, 2> slots{};
+    for (size_t i = p.resident_layers; i < layers.size(); ++i) {
+        auto& slot = slots[slot_for(i, p.resident_layers, true)];
+        slot = std::max(slot, layers[i]);
+    }
+    require(p.slots == slots && p.device_bytes == p.resident_weights + p.window_bytes + b.session_bytes + b.kv_bytes &&
+            p.device_bytes <= b.device_bytes, "Mixed plan must charge both windows and the full state commitment");
+    require(plan(b, layers, false).resident_layers >= p.resident_layers,
+            "Overlapping transfers may require trading a layer of residency for staging space");
     b.kv_bytes = kv_commitment(16 * kv_page_bytes(DType::F16, 128, 4, 256, false), 0, 250);
     require(plan(b, layers).resident_layers < p.resident_layers, "Larger KV should leave space for fewer resident layers");
     b.kv_bytes = kv_commitment(17 * kv_page_bytes(DType::Q8_0, 128, 4, 256, false), 0, 1);
-    b.shared_weights += 430 * MiB; // hypothetical pinned NextN block and head
+    const auto before_mtp = plan(b, layers);
+    require(before_mtp.resident_layers == layers.size(), "Short active KV should leave room for the full trunk");
+    b.shared_weights += b.device_bytes - before_mtp.device_bytes + 1;  // Pinned NextN block and head.
     const auto mtp = plan(b, layers);
-    require(mtp.fits && mtp.window_bytes > 0, "Integrated NextN is charged outside the streamed trunk");
+    require(mtp.fits && mtp.window_bytes > 0 && mtp.resident_weights == b.shared_weights +
+            std::accumulate(layers.begin(), layers.begin() + mtp.resident_layers, size_t{0}),
+            "Integrated NextN is charged outside the streamed trunk");
 }
 
 void kv_types_and_rounding() {
@@ -105,10 +143,11 @@ void preallocated_arena() {
 int main() {
     try {
         fully_resident_and_boundaries();
+        live_residency_headroom();
         mixed_27b_like_window();
         kv_types_and_rounding();
         preallocated_arena();
-        std::cout << "Fit planner: 4 CPU test groups passed\n";
+        std::cout << "Fit planner: 5 CPU test groups passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Fit planner test failed: " << e.what() << '\n';

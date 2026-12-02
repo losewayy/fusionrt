@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cuda_dispatch.h"
+#include "cuda_graph_prefix.h"
 #include "cuda_prefill_rows.h"
 #include "cuda_weights.h"
 
@@ -31,7 +32,6 @@ struct CudaSpecGraphEntry {
 bool launch_cuda_spec_graph(cudaStream_t stream, CudaSpecGraphEntry& entry, CudaSpecGraphKey key,
                             uint64_t residency_generation, bool eligible, const std::function<void()>& body,
                             const std::function<void()>& prepare = {});
-bool cuda_ir_can_split(const MiniGraph& graph, int cut, int boundary);
 void prepare_cuda_ir_capture(const MiniGraph& graph, CudaContext& ctx, int rows, bool use_fused, bool verify);
 
 int mla_attention_splits(const CostHardware& hw, const DenseGQAConfig& cfg, int rows, int visible);
@@ -159,8 +159,9 @@ struct GdnReplay {
                  const std::vector<CudaGdnState>& states, int rows, bool use_fused) const {
         const auto mark = ctx.scratch_arena().mark();
         const auto& layers = weights.gdn_layers();
+        CudaWeightStaging::Pass staging(&weights.weight_staging(), ctx.stream());
         for (size_t i = 0; i < layers.size(); ++i) {
-            weights.stage_recurrent_layer(ctx, i);
+            staging.enter(weights.recurrent_weight_stage(i));
             const auto& layer = layers[i];
             const auto& c = layer.cfg;
             const int v_dim = c.num_v_heads * c.head_v_dim;
@@ -172,6 +173,7 @@ struct GdnReplay {
                   {stride, stride, stride, stride}, out.ptr<float>(), rows, c.rms_norm_eps, use_fused);
             ctx.scratch_arena().reset(mark);
         }
+        staging.finish();
     }
 };
 

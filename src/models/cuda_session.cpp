@@ -1,4 +1,5 @@
 #include "cuda_session.h"
+#include "cuda_memory_budget.h"
 #include "cuda_weights.h"
 #include "../core/moe_residency.h"
 #include "../core/spec_cost.h"
@@ -9,46 +10,8 @@
 #include <tuple>
 #include <unordered_set>
 #include <utility>
-#ifdef _WIN32
-#include <dxgi1_4.h>
-#include <cstring>
-#endif
 
 namespace fusionrt {
-
-namespace {
-
-RuntimeElasticityController::Memory cuda_memory_headroom(const CudaContext& ctx) {
-    RuntimeElasticityController::Memory memory;
-    if (cudaMemGetInfo(&memory.free, &memory.budget) != cudaSuccess) return {};
-#ifdef _WIN32
-    cudaDeviceProp properties{};
-    if (cudaGetDeviceProperties(&properties, ctx.info().device_id) != cudaSuccess || !properties.luidDeviceNodeMask)
-        return memory;
-    LUID luid{};
-    static_assert(sizeof(luid) == sizeof(properties.luid));
-    std::memcpy(&luid, properties.luid, sizeof(luid));
-    IDXGIFactory4* factory = nullptr;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return memory;
-    IDXGIAdapter3* adapter = nullptr;
-    const auto found = factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter));
-    factory->Release();
-    if (FAILED(found)) return memory;
-    DXGI_QUERY_VIDEO_MEMORY_INFO budget{};
-    const auto queried = adapter->QueryVideoMemoryInfo(std::countr_zero(properties.luidDeviceNodeMask),
-        DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &budget);
-    adapter->Release();
-    if (SUCCEEDED(queried) && budget.Budget) {
-        memory.free = std::min(memory.free, static_cast<size_t>(budget.Budget - std::min(budget.Budget, budget.CurrentUsage)));
-        memory.budget = std::min(memory.budget, static_cast<size_t>(budget.Budget));
-    }
-#else
-    (void)ctx;
-#endif
-    return memory;
-}
-
-}  // namespace
 
 void CudaSessionManager::set_kv_commitment_tokens(int tokens) {
     if (tokens < 0) throw std::invalid_argument("KV commitment must be nonnegative");
@@ -61,10 +24,11 @@ void CudaSessionManager::clear_archived_slot() {
     archived_slot_.reset();
 }
 
-size_t CudaSessionManager::compute_vram_reserve(size_t memory_budget) const {
+size_t CudaSessionManager::compute_vram_reserve(size_t static_reserve) const {
     const auto budget = cuda_kv_pool_.vram_budget_bytes();
     const auto committed_growth = budget - std::min(budget, cuda_kv_pool_.reserved_bytes() + expert_slab_bytes_);
-    const size_t base_reserve = wddm_residency_reserve(memory_budget) + committed_growth;
+    const size_t base_reserve = fit_offload::add(fit_offload::add(static_reserve, fit_offload::kRuntimeHeadroom),
+                                                committed_growth);
     return checkpoint_vram_reserve_override_ > std::numeric_limits<size_t>::max() - base_reserve
         ? std::numeric_limits<size_t>::max() : base_reserve + checkpoint_vram_reserve_override_;
 }
@@ -312,7 +276,8 @@ void CudaSessionManager::adjust_elasticity(CudaContext& ctx) {
     if (std::none_of(moe.begin(), moe.end(), [](const auto& layer) { return layer.dynamic_cache != nullptr; })) return;
     const auto now = RuntimeElasticityController::Clock::now();
     if (!elasticity_.begin_sample(now)) return;
-    const auto memory = cuda_memory_headroom(ctx);
+    const auto sample = sample_cuda_memory(ctx);
+    const RuntimeElasticityController::Memory memory{sample.headroom(), sample.budget()};
     // KV representation belongs to model placement, not runtime pressure policy.
     const auto next = elasticity_.evaluate(memory, now, cuda_kv_dtype_, cuda_kv_dtype_,
                                            false, false, true, false, false);
@@ -558,10 +523,11 @@ void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, cons
     snapshot->logits_bytes = logits_bytes;
     snapshot->mtp_hidden_bytes = mtp_hidden_bytes;
 
-    const auto memory = cuda_memory_headroom(ctx);
-    const size_t reserve = compute_vram_reserve(memory.budget);
+    const auto memory = sample_cuda_memory(ctx);
+    const size_t reserve = compute_vram_reserve(memory.static_reserve(ctx.device_profile().elastic_vram));
+    const size_t free = memory.headroom();
     uint8_t* device_dst = nullptr;
-    if (memory.free >= reserve && snapshot_bytes <= memory.free - reserve) {
+    if (free >= reserve && snapshot_bytes <= free - reserve) {
         const auto allocated = allocate_checkpoint_(reinterpret_cast<void**>(&device_dst), snapshot_bytes);
         if (allocated == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();
@@ -802,18 +768,18 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     if (!fixed_destination && !best.append && !best.from_archive && cuda_slots_.size() == 1 &&
         secondary_cache_slot_enabled_ && cuda_slots_[0] &&
         cuda_slots_[0]->cached_tokens.size() >= kProtectedPrefixTokens) {
-        const auto memory = cuda_memory_headroom(ctx);
+        const auto memory = sample_cuda_memory(ctx);
+        const size_t free = memory.headroom();
         const auto budget = cuda_kv_pool_.vram_budget_bytes();
         const auto slot_page_bytes = cuda_kv_page_bytes();
         const size_t session_bytes = session_storage_bytes();
-        const size_t reserve = compute_vram_reserve(memory.budget);
+        const size_t reserve = compute_vram_reserve(memory.static_reserve(ctx.device_profile().elastic_vram));
         const size_t req_pages = length > 0 ? 1 + static_cast<size_t>(length - 1) / kKvPageTokens : 0;
         const size_t kv_margin = budget == 0 ? slot_page_bytes * req_pages : 0;
         const bool kv_fits = !budget || !slot_page_bytes || cuda_kv_pool_.host_budget_bytes() > 0 ||
             static_cast<size_t>(cuda_kv_pool_.pages()) + req_pages <= budget / slot_page_bytes;
-        const bool headroom_fits = memory.free >= reserve &&
-            memory.free - reserve >= kv_margin &&
-            session_bytes <= memory.free - reserve - kv_margin;
+        const bool headroom_fits = free >= reserve && free - reserve >= kv_margin &&
+            session_bytes <= free - reserve - kv_margin;
         if (kv_fits && headroom_fits) {
             try {
                 cuda_slots_.push_back(make_cuda_session());
