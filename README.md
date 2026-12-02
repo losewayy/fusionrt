@@ -25,59 +25,87 @@ Scoped to single-GPU consumer hardware, `fusionrt` structures a few core layers 
 
 ## Benchmarks
 
-![Single-stream decode throughput](docs/benchmarks_decode.svg)
+![CUDA decode throughput](docs/benchmarks_decode.svg)
 
-![Vulkan KV throughput](docs/benchmarks_prefill_kv.svg)
+![CUDA and Vulkan prefill throughput](docs/benchmarks_prefill_kv.svg)
 
-Measured on 2026-12-02 on Windows WDDM with an RTX 5070 Ti Laptop GPU (12 GB). Each test uses a single inference process. Unless stated otherwise, figures are means of three repetitions, in tokens/s, with F16 KV and ubatch 512. These historical `bench-model` prefill numbers were collected with CUDA Graph capture, which did not apply shared-KV tail row pruning. They are not end-to-end `run` measurements. Baselines use `llama-bench` build `7874988b4`, except Bonsai, which uses PrismML `43f31f4`. Both sides use the same prompt and generation lengths, KV types, ubatch and repetition count. CRACK uses automatic layer placement in both engines; their placement and memory budgets differ.
+Measured on 2026-12-02 on Windows WDDM with an RTX 5070 Ti Laptop GPU (12 GB), one GPU process at a time. FusionRT is `91e51d1`; the reference is the official llama.cpp CUDA 13.5 release `b12921` (`08dc1cea9`), except Bonsai, which uses PrismML `43f31f4`. Unless noted, throughput is the mean of three repetitions in tokens/s, ubatch 512. These are `bench-model` / `llama-bench` measurements, not end-to-end `run` throughput.
 
-### Single-stream model throughput
+### Single-stream CUDA, F16 KV
 
-| Model / quantization | Prompt / generation | llama.cpp prefill / decode | fusionrt prefill / decode |
+| Model / quantization | Prompt / generation | Reference prefill / decode | FusionRT prefill / decode |
 | :--- | ---: | ---: | ---: |
-| Gemma 4 E2B Q4_K_M | 2048 / 128 | 22156.48 / 218.17 | 9662.64 / 215.28 |
-| Gemma 4 E4B Q4_K_M | 2048 / 128 | 9454.31 / 123.43 | 5503.79 / 133.87 |
-| Qwen3-0.6B Q4_K_M | 512 / 64 | 27513.50 / 570.39 | 38827.37 / 691.78 |
-| Qwen3-0.6B Q6_K | 512 / 64 | 24647.26 / 491.50 | 31471.84 / 587.46 |
-| Qwen3.5-2B UD-Q4_K_XL | 512 / 64 | 14542.87 / 271.15 | 14474.70 / 300.86 |
-| Qwen3.5-2B Q6_K | 512 / 64 | 12646.81 / 247.37 | 13476.35 / 260.33 |
-| Qwen3VL-4B Q4_K_M | 512 / 64 | 6627.89 / 154.18 | 6601.54 / 168.87 |
-| Ternary-Bonsai PTQ1_0 | 2048 / 128 | 1387.86 / 71.50 | 1290.98 / 70.04 |
-| Qwen3.8-27B CRACK IQ2_M | 512 / 64 | 970.33 / 36.26 | 641.16 / 8.57 |
+| Gemma 4 E2B Q4_K_M | 2048 / 128 | 25004.79 / 222.07 | 26389.79 / 243.16 |
+| Gemma 4 E4B Q4_K_M | 2048 / 128 | 10056.86 / 122.18 | 9189.67 / 145.10 |
+| Qwen3-0.6B Q4_K_M | 512 / 64 | 30547.59 / 573.04 | 40873.92 / 705.68 |
+| Qwen3-0.6B Q6_K | 512 / 64 | 29027.18 / 517.06 | 31952.26 / 602.41 |
+| Qwen3.5-2B UD-Q4_K_XL | 512 / 64 | 14725.18 / 273.50 | 15042.32 / 298.43 |
+| Qwen3.5-2B Q6_K | 512 / 64 | 12864.12 / 242.32 | 12990.90 / 261.49 |
+| Qwen3VL-4B Q4_K_M | 512 / 64 | 7480.83 / 152.17 | 6606.24 / 180.46 |
+| Ternary-Bonsai PTQ1_0 | 2048 / 128 | 1285.34 / 66.88 | 1332.71 / 68.69 |
+| Qwen3.8-27B CRACK IQ2_M | 512 / 64 | 936.91 / 34.98 | 666.09 / 32.36 |
+
+FusionRT reported `row_prune=true` on both Gemma runs; the default policy uses eager prefill when it can prune the shared-KV tail.
+
+CRACK uses default placement and graph policy on both engines. FusionRT kept 64/64 repeating layers resident, streamed 0 and reported `graph=false`. In a matching verbose run, llama.cpp reported 66/66 layers offloaded (its counter includes non-trunk layers). A separate CUDA trace confirmed graph launches.
+
+### Long-context CUDA, K8V4
+
+One repetition per test. Prefill processes 31,800 tokens from an empty cache; decode generates 128 tokens after a separate 31,800-token prefix. The references use `q8_0` keys, `q4_0` values and Flash Attention (`-fa on`). Placement is automatic; Qwen3.6 splits work across CPU and GPU.
+
+| Model | Reference pp31800 / tg128 | FusionRT pp31800 / tg128 |
+| :--- | ---: | ---: |
+| Gemma 4 E2B Q4_K_M | 15190.52 / 148.80 | 10096.87 / 130.97 |
+| Ternary-Bonsai PTQ1_0 | 1000.06 / 33.09 | 1116.77 / 45.52 |
+| Qwen3.6-35B-A3B UD-Q3_K_XL | 924.19 / 44.42 | 613.99 / 27.80 |
+
+Both references stored quantized KV. In runs where the prebuilt Flash Attention vector kernel lacked the `q8_0`/`q4_0` pair, it converted K and V to F16 for attention. For Qwen3.6, llama.cpp used `-fitt 1024 -fitc 31928`: its default all-GPU placement allocated a model buffer larger than physical VRAM, so that run was stopped before timing.
+
+### Vulkan KV cache
+
+FusionRT `91e51d1`, NVIDIA Vulkan adapter, Qwen3-0.6B Q4_K_M, pp512 / tg64. Vulkan tiled prefill supports all seven formats on compatible hardware and head dimensions.
+
+| KV | Prefill tok/s | Decode tok/s |
+| :--- | ---: | ---: |
+| F32 | 20175.95 | 494.08 |
+| F16 | 20187.78 | 468.81 |
+| BF16 | 19315.65 | 452.58 |
+| FP8 | 17562.51 | 413.38 |
+| Q8_0 | 17384.11 | 483.16 |
+| K8V4 | 17070.55 | 465.95 |
+| K4V4 | 17325.86 | 479.71 |
+
+### HTTP continuous batching
+
+FusionRT `91e51d1`, Qwen3-0.6B Q4_K_M, F16 KV. Each trial submits four concurrent greedy requests with a 256-token output limit. Throughput is the median aggregate completion rate across three trials; mismatches compare replies against the one-slot arm.
+
+| Scenario | Aggregate completion tok/s | Greedy mismatches |
+| :--- | ---: | ---: |
+| Four slots, fused | 784.60 | 0/12 |
+| Four slots, interleaved | 220.21 | 0/12 |
+| One slot, serial | 729.92 | — |
+
+### Agent prefix reuse
+
+FusionRT `91e51d1`, Ternary-Bonsai PTQ1_0, K8V4, native MTP, one slot. The client replays reasoning and replaces older conversation turns with a summary in the compaction case. Prefill timings come from the server log, not request wall time.
+
+| Scenario | Cached / prompt tokens | Prefill (ms) |
+| :--- | ---: | ---: |
+| Cold first turn | 0 / 3786 | 3324.13 |
+| Multi-turn reasoning replay | 3881 / 3903 | 73.39 |
+| Client-side conversation compaction | 3762 / 3788 | 78.95 |
+| Retry after streaming cancellation | 3786 / 3786 | 0.47 |
+| Resume after a background request | 3762 / 3812 | 89.82 |
+
+### Earlier end-to-end measurements
+
+The following `run` and vision checks were documented in `dc1028a` and were not rerun on `91e51d1`.
 
 In a separate real `run` with a 2048-token repeated-word prompt and 16 generated tokens, Gemma E2B default `row-prune=last` measured 6906.24 tok/s versus 5145.08 tok/s with pruning `off` (three independently loaded processes, cold prefill). These are end-to-end prefill measurements and are not the microbenchmark values above.
 
 Native MTP and AR were measured with the same short prompt and 128 generated tokens, three independent runs: Bonsai AR / MTP **73.96 / 75.66 tok/s**, CRACK AR / MTP **8.24 / 9.14 tok/s**. The first AR and MTP output token sequences matched for both models. CRACK streamed 7 layers in the AR run and 10 with MTP. Clover (`IQ3_S/IQ3_XXS`) AR / block diffusion measured **16.24 / 5.86 tok/s**, one run each with 64 generated tokens; its experts are split across CPU and GPU, so bandwidth and placement affect both modes.
 
-The following are `bench-model` K8V4 long-context results. Decode uses a 31,800-token prefix. Qwen3.6 uses mixed CPU/GPU expert placement.
-
-| Model | pp31800 | tg128 after 31800 |
-| :--- | ---: | ---: |
-| Gemma 4 E2B | 3912.1 | 131.31 |
-| Ternary-Bonsai | 1107.98 | 50.86 |
-| Qwen3.6-35B-A3B | 133.6 | 39.27 |
-
-For Qwen3.6, `llama-bench` measured **1015.23 / 52.40 tok/s** for pp31800 / tg128 with a 31800-token prefix, Q8_0 keys, Q4_0 values, ubatch 512 and three repetitions. Its automatic placement differs from FusionRT's CPU/GPU expert split.
-
-### Vulkan KV cache
-
-Vulkan tiled prefill supports all seven KV formats on compatible hardware and head dimensions, for both contiguous and paged caches. The measurements below predate tiled prefill for non-F16 caches.
-
-Qwen3-0.6B Q4_K_M, pp512 / tg64, ubatch 512, three-run means:
-
-| KV | Prefill tok/s | Decode tok/s |
-| :--- | ---: | ---: |
-| F32 | 4347.47 | 458.63 |
-| F16 | 17748.16 | 447.70 |
-| BF16 | 3649.08 | 419.55 |
-| FP8 | 3544.25 | 386.34 |
-| Q8_0 | 3163.94 | 419.12 |
-| K8V4 | 3163.52 | 414.89 |
-| K4V4 | 3056.82 | 421.26 |
-
-In a separate pp512 F16 KV run, the default cooperative-matrix policy measured 20339.54 tok/s prefill; disabling both cooperative-matrix paths measured 2688.88 tok/s. These are separate runs from the KV table.
-
-### Image question answering
+#### Image question answering
 
 One run per model used the same 128×128 color gradient and question, with the matching vision projector and a 64-token output limit. Prefill and decode are tokens/s; vision encoding time is not included in prefill. Each model described colors consistent with the image.
 
@@ -90,25 +118,6 @@ One run per model used the same 128×128 color gradient and question, with the m
 | Ternary-Bonsai | 33 | 16 | 198.51 | 68.53 |
 
 Bonsai described the colors in its reasoning but did not reach a final answer within 64 generated tokens. Qwen3.6 also identified the colors in its reasoning, but did not produce a final answer within 512 generated tokens. Neither is counted as a completed answer.
-
-### HTTP continuous batching
-
-Pending measurement in an environment that permits loopback connections. HTTP aggregate throughput is separate from single-stream throughput above.
-
-| Scenario | Aggregate throughput | Greedy mismatches |
-| :--- | ---: | ---: |
-| Four-slot fused / one-slot serial | Pending | Pending |
-
-### Agent prefix reuse
-
-Multi-turn reasoning replay, compaction, cancellation/retry and background-request cache measurements are pending. Their cached-token rates and prefill times are separate from the throughput measurements above.
-
-| Scenario | Cached tokens | Prefill time |
-| :--- | ---: | ---: |
-| Multi-turn reasoning replay | Pending | Pending |
-| Compaction | Pending | Pending |
-| Cancellation and retry | Pending | Pending |
-| Background request followed by main conversation | Pending | Pending |
 
 ## Scope and current state
 

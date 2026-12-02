@@ -1,41 +1,113 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="616" viewBox="0 0 1000 616">
-<rect width="1000" height="616" fill="#101827" rx="16"/>
-<text x="28" y="42" fill="#f8fafc" font-family="Arial,sans-serif" font-size="25" font-weight="700">Single-stream CUDA decode</text>
-<text x="28" y="70" fill="#aab9cb" font-family="Arial,sans-serif" font-size="15">bench-model mean, F16 KV, tok/s</text>
-<text x="28" y="118" fill="#e2e8f0" font-family="Arial,sans-serif" font-size="15">Gemma 4 E2B Q4_K_M</text>
-<rect x="350" y="104" width="470" height="19" rx="5" fill="#243249"/>
-<rect x="350" y="104" width="144.55" height="19" rx="5" fill="#38bdf8"/>
-<text x="840" y="119" fill="#f8fafc" font-family="Arial,sans-serif" font-size="16">215.28</text>
-<text x="28" y="172" fill="#e2e8f0" font-family="Arial,sans-serif" font-size="15">Gemma 4 E4B Q4_K_M</text>
-<rect x="350" y="158" width="470" height="19" rx="5" fill="#243249"/>
-<rect x="350" y="158" width="89.88" height="19" rx="5" fill="#38bdf8"/>
-<text x="840" y="173" fill="#f8fafc" font-family="Arial,sans-serif" font-size="16">133.87</text>
-<text x="28" y="226" fill="#e2e8f0" font-family="Arial,sans-serif" font-size="15">Qwen3-0.6B Q4_K_M</text>
-<rect x="350" y="212" width="470" height="19" rx="5" fill="#243249"/>
-<rect x="350" y="212" width="464.48" height="19" rx="5" fill="#38bdf8"/>
-<text x="840" y="227" fill="#f8fafc" font-family="Arial,sans-serif" font-size="16">691.78</text>
-<text x="28" y="280" fill="#e2e8f0" font-family="Arial,sans-serif" font-size="15">Qwen3-0.6B Q6_K</text>
-<rect x="350" y="266" width="470" height="19" rx="5" fill="#243249"/>
-<rect x="350" y="266" width="394.44" height="19" rx="5" fill="#38bdf8"/>
-<text x="840" y="281" fill="#f8fafc" font-family="Arial,sans-serif" font-size="16">587.46</text>
-<text x="28" y="334" fill="#e2e8f0" font-family="Arial,sans-serif" font-size="15">Qwen3.5-2B UD-Q4_K_XL</text>
-<rect x="350" y="320" width="470" height="19" rx="5" fill="#243249"/>
-<rect x="350" y="320" width="202.01" height="19" rx="5" fill="#38bdf8"/>
-<text x="840" y="335" fill="#f8fafc" font-family="Arial,sans-serif" font-size="16">300.86</text>
-<text x="28" y="388" fill="#e2e8f0" font-family="Arial,sans-serif" font-size="15">Qwen3.5-2B Q6_K</text>
-<rect x="350" y="374" width="470" height="19" rx="5" fill="#243249"/>
-<rect x="350" y="374" width="174.79" height="19" rx="5" fill="#38bdf8"/>
-<text x="840" y="389" fill="#f8fafc" font-family="Arial,sans-serif" font-size="16">260.33</text>
-<text x="28" y="442" fill="#e2e8f0" font-family="Arial,sans-serif" font-size="15">Qwen3VL-4B Q4_K_M</text>
-<rect x="350" y="428" width="470" height="19" rx="5" fill="#243249"/>
-<rect x="350" y="428" width="113.38" height="19" rx="5" fill="#38bdf8"/>
-<text x="840" y="443" fill="#f8fafc" font-family="Arial,sans-serif" font-size="16">168.87</text>
-<text x="28" y="496" fill="#e2e8f0" font-family="Arial,sans-serif" font-size="15">Ternary-Bonsai PTQ1_0</text>
-<rect x="350" y="482" width="470" height="19" rx="5" fill="#243249"/>
-<rect x="350" y="482" width="47.03" height="19" rx="5" fill="#38bdf8"/>
-<text x="840" y="497" fill="#f8fafc" font-family="Arial,sans-serif" font-size="16">70.04</text>
-<text x="28" y="550" fill="#e2e8f0" font-family="Arial,sans-serif" font-size="15">Qwen3.8-27B CRACK IQ2_M</text>
-<rect x="350" y="536" width="470" height="19" rx="5" fill="#243249"/>
-<rect x="350" y="536" width="5.75" height="19" rx="5" fill="#38bdf8"/>
-<text x="840" y="551" fill="#f8fafc" font-family="Arial,sans-serif" font-size="16">8.57</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="886" viewBox="0 0 1000 886" role="img" aria-labelledby="title desc">
+<title id="title">CUDA decode throughput</title>
+<desc id="desc">FusionRT and reference throughput on an RTX 5070 Ti Laptop GPU. Each panel uses its own scale in tokens per second.</desc>
+<rect width="1000" height="886" rx="16" fill="#101827"/>
+<g fill="#f6f9fc" font-family="Segoe UI,Arial,sans-serif">
+<text x="28" y="39" font-size="26" font-weight="700">CUDA decode throughput</text>
+<text x="28" y="65" font-size="15" fill="#b2c1d4">RTX 5070 Ti Laptop GPU · Windows WDDM · ubatch 512 · tok/s</text>
+<rect x="28" y="84" width="15" height="10" rx="2" fill="#61cffa"/>
+<text x="52" y="94" font-size="14">FusionRT 91e51d1</text>
+<rect x="215" y="84" width="15" height="10" rx="2" fill="#f4bd76"/>
+<text x="239" y="94" font-size="14">llama.cpp b12921 (08dc1cea9) / Bonsai: PrismML 43f31f4</text>
+<rect x="28" y="120" width="944" height="1" rx="0" fill="#2a3a51"/>
+<text x="28" y="149" font-size="18" font-weight="650">Single-stream CUDA, F16 KV</text>
+<text x="970" y="149" font-size="14" fill="#b2c1d4" text-anchor="end">mean of 3</text>
+<text x="28" y="185" font-size="15">Gemma 4 E2B Q4_K_M</text>
+<text x="28" y="203" font-size="12" fill="#b2c1d4">pp2048 / tg128</text>
+<rect x="326" y="172" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="172" width="179.18" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="182" font-size="15" fill="#61cffa" text-anchor="end">243.16</text>
+<rect x="326" y="191" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="191" width="163.64" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="201" font-size="15" fill="#f4bd76" text-anchor="end">222.07</text>
+<text x="28" y="237" font-size="15">Gemma 4 E4B Q4_K_M</text>
+<text x="28" y="255" font-size="12" fill="#b2c1d4">pp2048 / tg128</text>
+<rect x="326" y="224" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="224" width="106.92" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="234" font-size="15" fill="#61cffa" text-anchor="end">145.10</text>
+<rect x="326" y="243" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="243" width="90.04" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="253" font-size="15" fill="#f4bd76" text-anchor="end">122.18</text>
+<text x="28" y="289" font-size="15">Qwen3-0.6B Q4_K_M</text>
+<text x="28" y="307" font-size="12" fill="#b2c1d4">pp512 / tg64</text>
+<rect x="326" y="276" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="276" width="520.00" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="286" font-size="15" fill="#61cffa" text-anchor="end">705.68</text>
+<rect x="326" y="295" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="295" width="422.26" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="305" font-size="15" fill="#f4bd76" text-anchor="end">573.04</text>
+<text x="28" y="341" font-size="15">Qwen3-0.6B Q6_K</text>
+<text x="28" y="359" font-size="12" fill="#b2c1d4">pp512 / tg64</text>
+<rect x="326" y="328" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="328" width="443.90" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="338" font-size="15" fill="#61cffa" text-anchor="end">602.41</text>
+<rect x="326" y="347" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="347" width="381.01" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="357" font-size="15" fill="#f4bd76" text-anchor="end">517.06</text>
+<text x="28" y="393" font-size="15">Qwen3.5-2B UD-Q4_K_XL</text>
+<text x="28" y="411" font-size="12" fill="#b2c1d4">pp512 / tg64</text>
+<rect x="326" y="380" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="380" width="219.91" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="390" font-size="15" fill="#61cffa" text-anchor="end">298.43</text>
+<rect x="326" y="399" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="399" width="201.54" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="409" font-size="15" fill="#f4bd76" text-anchor="end">273.50</text>
+<text x="28" y="445" font-size="15">Qwen3.5-2B Q6_K</text>
+<text x="28" y="463" font-size="12" fill="#b2c1d4">pp512 / tg64</text>
+<rect x="326" y="432" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="432" width="192.69" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="442" font-size="15" fill="#61cffa" text-anchor="end">261.49</text>
+<rect x="326" y="451" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="451" width="178.56" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="461" font-size="15" fill="#f4bd76" text-anchor="end">242.32</text>
+<text x="28" y="497" font-size="15">Qwen3VL-4B Q4_K_M</text>
+<text x="28" y="515" font-size="12" fill="#b2c1d4">pp512 / tg64</text>
+<rect x="326" y="484" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="484" width="132.98" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="494" font-size="15" fill="#61cffa" text-anchor="end">180.46</text>
+<rect x="326" y="503" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="503" width="112.13" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="513" font-size="15" fill="#f4bd76" text-anchor="end">152.17</text>
+<text x="28" y="549" font-size="15">Ternary-Bonsai PTQ1_0</text>
+<text x="28" y="567" font-size="12" fill="#b2c1d4">pp2048 / tg128</text>
+<rect x="326" y="536" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="536" width="50.62" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="546" font-size="15" fill="#61cffa" text-anchor="end">68.69</text>
+<rect x="326" y="555" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="555" width="49.29" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="565" font-size="15" fill="#f4bd76" text-anchor="end">66.88</text>
+<text x="28" y="601" font-size="15">Qwen3.8-27B CRACK IQ2_M</text>
+<text x="28" y="619" font-size="12" fill="#b2c1d4">pp512 / tg64</text>
+<rect x="326" y="588" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="588" width="23.85" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="598" font-size="15" fill="#61cffa" text-anchor="end">32.36</text>
+<rect x="326" y="607" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="607" width="25.77" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="617" font-size="15" fill="#f4bd76" text-anchor="end">34.98</text>
+<rect x="28" y="645" width="944" height="1" rx="0" fill="#2a3a51"/>
+<text x="28" y="674" font-size="18" font-weight="650">CUDA with K8V4, decode after a 31,800-token prefix</text>
+<text x="970" y="674" font-size="14" fill="#b2c1d4" text-anchor="end">1 rep</text>
+<text x="28" y="710" font-size="15">Gemma 4 E2B Q4_K_M</text>
+<rect x="326" y="697" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="697" width="457.68" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="707" font-size="15" fill="#61cffa" text-anchor="end">130.97</text>
+<rect x="326" y="716" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="716" width="520.00" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="726" font-size="15" fill="#f4bd76" text-anchor="end">148.80</text>
+<text x="28" y="762" font-size="15">Ternary-Bonsai PTQ1_0</text>
+<rect x="326" y="749" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="749" width="159.07" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="759" font-size="15" fill="#61cffa" text-anchor="end">45.52</text>
+<rect x="326" y="768" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="768" width="115.63" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="778" font-size="15" fill="#f4bd76" text-anchor="end">33.09</text>
+<text x="28" y="814" font-size="15">Qwen3.6-35B-A3B UD-Q3_K_XL</text>
+<rect x="326" y="801" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="801" width="97.15" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="811" font-size="15" fill="#61cffa" text-anchor="end">27.80</text>
+<rect x="326" y="820" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="820" width="155.24" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="830" font-size="15" fill="#f4bd76" text-anchor="end">44.42</text>
+<text x="28" y="868" font-size="12" fill="#b2c1d4">Each section has its own scale. Exact throughput is shown at right.</text>
+</g>
 </svg>

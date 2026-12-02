@@ -1,33 +1,144 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="508" viewBox="0 0 1000 508">
-<rect width="1000" height="508" fill="#101827" rx="16"/>
-<text x="28" y="42" fill="#f8fafc" font-family="Arial,sans-serif" font-size="25" font-weight="700">Vulkan KV prefill</text>
-<text x="28" y="70" fill="#aab9cb" font-family="Arial,sans-serif" font-size="15">Qwen3-0.6B Q4_K_M, pp512, mean tok/s</text>
-<text x="28" y="118" fill="#e2e8f0" font-family="Arial,sans-serif" font-size="15">F32</text>
-<rect x="350" y="104" width="470" height="19" rx="5" fill="#243249"/>
-<rect x="350" y="104" width="113.52" height="19" rx="5" fill="#38bdf8"/>
-<text x="840" y="119" fill="#f8fafc" font-family="Arial,sans-serif" font-size="16">4347.47</text>
-<text x="28" y="172" fill="#e2e8f0" font-family="Arial,sans-serif" font-size="15">F16</text>
-<rect x="350" y="158" width="470" height="19" rx="5" fill="#243249"/>
-<rect x="350" y="158" width="463.42" height="19" rx="5" fill="#38bdf8"/>
-<text x="840" y="173" fill="#f8fafc" font-family="Arial,sans-serif" font-size="16">17748.16</text>
-<text x="28" y="226" fill="#e2e8f0" font-family="Arial,sans-serif" font-size="15">BF16</text>
-<rect x="350" y="212" width="470" height="19" rx="5" fill="#243249"/>
-<rect x="350" y="212" width="95.28" height="19" rx="5" fill="#38bdf8"/>
-<text x="840" y="227" fill="#f8fafc" font-family="Arial,sans-serif" font-size="16">3649.08</text>
-<text x="28" y="280" fill="#e2e8f0" font-family="Arial,sans-serif" font-size="15">FP8</text>
-<rect x="350" y="266" width="470" height="19" rx="5" fill="#243249"/>
-<rect x="350" y="266" width="92.54" height="19" rx="5" fill="#38bdf8"/>
-<text x="840" y="281" fill="#f8fafc" font-family="Arial,sans-serif" font-size="16">3544.25</text>
-<text x="28" y="334" fill="#e2e8f0" font-family="Arial,sans-serif" font-size="15">Q8_0</text>
-<rect x="350" y="320" width="470" height="19" rx="5" fill="#243249"/>
-<rect x="350" y="320" width="82.61" height="19" rx="5" fill="#38bdf8"/>
-<text x="840" y="335" fill="#f8fafc" font-family="Arial,sans-serif" font-size="16">3163.94</text>
-<text x="28" y="388" fill="#e2e8f0" font-family="Arial,sans-serif" font-size="15">K8V4</text>
-<rect x="350" y="374" width="470" height="19" rx="5" fill="#243249"/>
-<rect x="350" y="374" width="82.6" height="19" rx="5" fill="#38bdf8"/>
-<text x="840" y="389" fill="#f8fafc" font-family="Arial,sans-serif" font-size="16">3163.52</text>
-<text x="28" y="442" fill="#e2e8f0" font-family="Arial,sans-serif" font-size="15">K4V4</text>
-<rect x="350" y="428" width="470" height="19" rx="5" fill="#243249"/>
-<rect x="350" y="428" width="79.82" height="19" rx="5" fill="#38bdf8"/>
-<text x="840" y="443" fill="#f8fafc" font-family="Arial,sans-serif" font-size="16">3056.82</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1237" viewBox="0 0 1000 1237" role="img" aria-labelledby="title desc">
+<title id="title">Prefill throughput</title>
+<desc id="desc">FusionRT and reference throughput on an RTX 5070 Ti Laptop GPU. Each panel uses its own scale in tokens per second.</desc>
+<rect width="1000" height="1237" rx="16" fill="#101827"/>
+<g fill="#f6f9fc" font-family="Segoe UI,Arial,sans-serif">
+<text x="28" y="39" font-size="26" font-weight="700">Prefill throughput</text>
+<text x="28" y="65" font-size="15" fill="#b2c1d4">RTX 5070 Ti Laptop GPU · Windows WDDM · ubatch 512 · tok/s</text>
+<rect x="28" y="84" width="15" height="10" rx="2" fill="#61cffa"/>
+<text x="52" y="94" font-size="14">FusionRT 91e51d1</text>
+<rect x="215" y="84" width="15" height="10" rx="2" fill="#f4bd76"/>
+<text x="239" y="94" font-size="14">llama.cpp b12921 (08dc1cea9) / Bonsai: PrismML 43f31f4</text>
+<rect x="28" y="120" width="944" height="1" rx="0" fill="#2a3a51"/>
+<text x="28" y="149" font-size="18" font-weight="650">Single-stream CUDA, F16 KV</text>
+<text x="970" y="149" font-size="14" fill="#b2c1d4" text-anchor="end">mean of 3</text>
+<text x="28" y="185" font-size="15">Gemma 4 E2B Q4_K_M</text>
+<text x="28" y="203" font-size="12" fill="#b2c1d4">pp2048 / tg128</text>
+<rect x="326" y="172" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="172" width="335.73" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="182" font-size="15" fill="#61cffa" text-anchor="end">26389.79</text>
+<rect x="326" y="191" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="191" width="318.11" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="201" font-size="15" fill="#f4bd76" text-anchor="end">25004.79</text>
+<text x="28" y="237" font-size="15">Gemma 4 E4B Q4_K_M</text>
+<text x="28" y="255" font-size="12" fill="#b2c1d4">pp2048 / tg128</text>
+<rect x="326" y="224" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="224" width="116.91" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="234" font-size="15" fill="#61cffa" text-anchor="end">9189.67</text>
+<rect x="326" y="243" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="243" width="127.94" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="253" font-size="15" fill="#f4bd76" text-anchor="end">10056.86</text>
+<text x="28" y="289" font-size="15">Qwen3-0.6B Q4_K_M</text>
+<text x="28" y="307" font-size="12" fill="#b2c1d4">pp512 / tg64</text>
+<rect x="326" y="276" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="276" width="520.00" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="286" font-size="15" fill="#61cffa" text-anchor="end">40873.92</text>
+<rect x="326" y="295" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="295" width="388.63" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="305" font-size="15" fill="#f4bd76" text-anchor="end">30547.59</text>
+<text x="28" y="341" font-size="15">Qwen3-0.6B Q6_K</text>
+<text x="28" y="359" font-size="12" fill="#b2c1d4">pp512 / tg64</text>
+<rect x="326" y="328" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="328" width="406.50" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="338" font-size="15" fill="#61cffa" text-anchor="end">31952.26</text>
+<rect x="326" y="347" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="347" width="369.29" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="357" font-size="15" fill="#f4bd76" text-anchor="end">29027.18</text>
+<text x="28" y="393" font-size="15">Qwen3.5-2B UD-Q4_K_XL</text>
+<text x="28" y="411" font-size="12" fill="#b2c1d4">pp512 / tg64</text>
+<rect x="326" y="380" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="380" width="191.37" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="390" font-size="15" fill="#61cffa" text-anchor="end">15042.32</text>
+<rect x="326" y="399" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="399" width="187.33" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="409" font-size="15" fill="#f4bd76" text-anchor="end">14725.18</text>
+<text x="28" y="445" font-size="15">Qwen3.5-2B Q6_K</text>
+<text x="28" y="463" font-size="12" fill="#b2c1d4">pp512 / tg64</text>
+<rect x="326" y="432" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="432" width="165.27" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="442" font-size="15" fill="#61cffa" text-anchor="end">12990.90</text>
+<rect x="326" y="451" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="451" width="163.66" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="461" font-size="15" fill="#f4bd76" text-anchor="end">12864.12</text>
+<text x="28" y="497" font-size="15">Qwen3VL-4B Q4_K_M</text>
+<text x="28" y="515" font-size="12" fill="#b2c1d4">pp512 / tg64</text>
+<rect x="326" y="484" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="484" width="84.04" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="494" font-size="15" fill="#61cffa" text-anchor="end">6606.24</text>
+<rect x="326" y="503" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="503" width="95.17" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="513" font-size="15" fill="#f4bd76" text-anchor="end">7480.83</text>
+<text x="28" y="549" font-size="15">Ternary-Bonsai PTQ1_0</text>
+<text x="28" y="567" font-size="12" fill="#b2c1d4">pp2048 / tg128</text>
+<rect x="326" y="536" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="536" width="16.95" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="546" font-size="15" fill="#61cffa" text-anchor="end">1332.71</text>
+<rect x="326" y="555" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="555" width="16.35" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="565" font-size="15" fill="#f4bd76" text-anchor="end">1285.34</text>
+<text x="28" y="601" font-size="15">Qwen3.8-27B CRACK IQ2_M</text>
+<text x="28" y="619" font-size="12" fill="#b2c1d4">pp512 / tg64</text>
+<rect x="326" y="588" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="588" width="8.47" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="598" font-size="15" fill="#61cffa" text-anchor="end">666.09</text>
+<rect x="326" y="607" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="607" width="11.92" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="617" font-size="15" fill="#f4bd76" text-anchor="end">936.91</text>
+<rect x="28" y="645" width="944" height="1" rx="0" fill="#2a3a51"/>
+<text x="28" y="674" font-size="18" font-weight="650">CUDA with K8V4, 31,800-token prefill</text>
+<text x="970" y="674" font-size="14" fill="#b2c1d4" text-anchor="end">1 rep</text>
+<text x="28" y="710" font-size="15">Gemma 4 E2B Q4_K_M</text>
+<rect x="326" y="697" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="697" width="345.63" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="707" font-size="15" fill="#61cffa" text-anchor="end">10096.87</text>
+<rect x="326" y="716" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="716" width="520.00" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="726" font-size="15" fill="#f4bd76" text-anchor="end">15190.52</text>
+<text x="28" y="762" font-size="15">Ternary-Bonsai PTQ1_0</text>
+<rect x="326" y="749" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="749" width="38.23" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="759" font-size="15" fill="#61cffa" text-anchor="end">1116.77</text>
+<rect x="326" y="768" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="768" width="34.23" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="778" font-size="15" fill="#f4bd76" text-anchor="end">1000.06</text>
+<text x="28" y="814" font-size="15">Qwen3.6-35B-A3B UD-Q3_K_XL</text>
+<rect x="326" y="801" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="801" width="21.02" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="811" font-size="15" fill="#61cffa" text-anchor="end">613.99</text>
+<rect x="326" y="820" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="820" width="31.64" height="9" rx="3" fill="#f4bd76"/>
+<text x="970" y="830" font-size="15" fill="#f4bd76" text-anchor="end">924.19</text>
+<rect x="28" y="858" width="944" height="1" rx="0" fill="#2a3a51"/>
+<text x="28" y="887" font-size="18" font-weight="650">Vulkan prefill, Qwen3-0.6B Q4_K_M, pp512</text>
+<text x="970" y="887" font-size="14" fill="#b2c1d4" text-anchor="end">mean of 3</text>
+<text x="28" y="923" font-size="15">F32</text>
+<rect x="326" y="910" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="910" width="519.70" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="920" font-size="15" fill="#61cffa" text-anchor="end">20175.95</text>
+<text x="28" y="965" font-size="15">F16</text>
+<rect x="326" y="952" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="952" width="520.00" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="962" font-size="15" fill="#61cffa" text-anchor="end">20187.78</text>
+<text x="28" y="1007" font-size="15">BF16</text>
+<rect x="326" y="994" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="994" width="497.54" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="1004" font-size="15" fill="#61cffa" text-anchor="end">19315.65</text>
+<text x="28" y="1049" font-size="15">FP8</text>
+<rect x="326" y="1036" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="1036" width="452.38" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="1046" font-size="15" fill="#61cffa" text-anchor="end">17562.51</text>
+<text x="28" y="1091" font-size="15">Q8_0</text>
+<rect x="326" y="1078" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="1078" width="447.78" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="1088" font-size="15" fill="#61cffa" text-anchor="end">17384.11</text>
+<text x="28" y="1133" font-size="15">K8V4</text>
+<rect x="326" y="1120" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="1120" width="439.71" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="1130" font-size="15" fill="#61cffa" text-anchor="end">17070.55</text>
+<text x="28" y="1175" font-size="15">K4V4</text>
+<rect x="326" y="1162" width="520" height="9" rx="3" fill="#26364e"/>
+<rect x="326" y="1162" width="446.28" height="9" rx="3" fill="#61cffa"/>
+<text x="970" y="1172" font-size="15" fill="#61cffa" text-anchor="end">17325.86</text>
+<text x="28" y="1219" font-size="12" fill="#b2c1d4">Each section has its own scale. Exact throughput is shown at right.</text>
+</g>
 </svg>
