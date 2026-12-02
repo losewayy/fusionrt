@@ -112,26 +112,25 @@ __global__ void dequantize(const uint8_t* qdata, const uint8_t* scales, float gl
     }
 }
 
-__device__ float warp_max(float amax) {
+__device__ unsigned warp_max(unsigned amax) {
 #if __CUDA_ARCH__ >= 800
-    // All inputs are finite and nonnegative, so their bit patterns have the same order.
-    return __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(amax)));
+    return __reduce_max_sync(0xffffffffu, amax);
 #else
 #pragma unroll
     for (int delta = 16; delta > 0; delta /= 2)
-        amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, delta));
+        amax = max(amax, __shfl_down_sync(0xffffffffu, amax, delta));
     return amax;
 #endif
 }
 
-__device__ float block_max(float amax) {
-    __shared__ float warps[kThreads / 32];
+__device__ unsigned block_max(unsigned amax) {
+    __shared__ unsigned warps[kThreads / 32];
     const int lane = threadIdx.x % 32;
     const int warp = threadIdx.x / 32;
     amax = warp_max(amax);
     if (lane == 0) warps[warp] = amax;
     __syncthreads();
-    if (warp == 0) amax = warp_max(lane < kThreads / 32 ? warps[lane] : 0.0f);
+    if (warp == 0) amax = warp_max(lane < kThreads / 32 ? warps[lane] : 0u);
     return amax;
 }
 
@@ -145,34 +144,35 @@ template<DType Type>
 __device__ void write_scale(float amax, float weight_scale, Scalars* out, bool round_scale) {
     float scale = amax / (kE2M1Max * kE4M3Max);
     if (round_scale) scale = to_float<Type>(from_float<Type>(scale));
-    const float global = scale > 0.0f ? scale : 1.0f;
+    const float global = scale == 0.0f ? 1.0f : scale;
     *out = {global, global * weight_scale, 0.0f};
 }
 
 template<DType Type>
-__global__ void reduce_amax(const Element<Type>* x, size_t count, float* partial, float weight_scale, Scalars* out,
+__global__ void reduce_amax(const Element<Type>* x, size_t count, unsigned* partial, float weight_scale, Scalars* out,
                             bool round_scale) {
     const size_t stride = gridDim.x * blockDim.x;
-    float amax = 0.0f;
+    unsigned amax = 0;
     for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count / 4; i += stride) {
         float v[4];
         load_four<Type>(x + i * 4, v);
 #pragma unroll
-        for (int j = 0; j < 4; ++j) amax = fmaxf(amax, fabsf(finite_or_zero(v[j])));
+        // Positive IEEE encodings are ordered by magnitude, with all NaNs above infinity.
+        for (int j = 0; j < 4; ++j) amax = max(amax, __float_as_uint(v[j]) & 0x7fffffffu);
     }
     amax = block_max(amax);
     if (threadIdx.x == 0) {
-        if (gridDim.x == 1) write_scale<Type>(amax, weight_scale, out, round_scale);
+        if (gridDim.x == 1) write_scale<Type>(__uint_as_float(amax), weight_scale, out, round_scale);
         else partial[blockIdx.x] = amax;
     }
 }
 
 template<DType Type>
-__global__ void finish_amax(const float* partial, unsigned count, float weight_scale, Scalars* out, bool round_scale) {
-    float amax = 0.0f;
-    for (unsigned i = threadIdx.x; i < count; i += blockDim.x) amax = fmaxf(amax, partial[i]);
+__global__ void finish_amax(const unsigned* partial, unsigned count, float weight_scale, Scalars* out, bool round_scale) {
+    unsigned amax = 0;
+    for (unsigned i = threadIdx.x; i < count; i += blockDim.x) amax = max(amax, partial[i]);
     amax = block_max(amax);
-    if (threadIdx.x == 0) write_scale<Type>(amax, weight_scale, out, round_scale);
+    if (threadIdx.x == 0) write_scale<Type>(__uint_as_float(amax), weight_scale, out, round_scale);
 }
 
 // Each chunk contains one complete block of 16 FP4 weights.
@@ -243,7 +243,7 @@ Workspace workspace_layout(int m, int n, int k, bool stage) {
     ws.qx = ws.reserve(tile_rows * padded_k / 2);
     ws.x_scales = ws.reserve(x_layout.bytes());
     ws.padded_w = ws.reserve(padded_n != n || padded_k != k ? padded_n * padded_k / 2 : 0);
-    ws.partial = ws.reserve(kReduceBlocks * sizeof(float));
+    ws.partial = ws.reserve(kReduceBlocks * sizeof(unsigned));
     ws.scalars = ws.reserve(sizeof(Scalars));
     ws.output = ws.reserve(stage ? tile_rows * padded_n * sizeof(float) : 0);
     ws.lt = ws.reserve(kLtWorkspaceBytes);
@@ -438,7 +438,7 @@ void nvfp4_linear(const void* x, DType x_dtype, const uint8_t* w_qdata,
     Scalars* scalars = nullptr;
     if (x_global_scale <= 0.0f) {
         scalars = reinterpret_cast<Scalars*>(buf + ws.scalars);
-        auto* partial = reinterpret_cast<float*>(buf + ws.partial);
+        auto* partial = reinterpret_cast<unsigned*>(buf + ws.partial);
         const size_t count = static_cast<size_t>(M) * K;
         const unsigned blocks = launch_blocks(count / 4, kThreads, kReduceBlocks);
         const bool round_scale = rounding == Nvfp4ScaleRounding::InputDType;

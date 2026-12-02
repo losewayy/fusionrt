@@ -135,25 +135,34 @@ __global__ void quantize(const Element<Type>* x, float global_scale, const float
         if (block < num_blocks) {
             float values[4];
             load_four<Type>(x + row * cols + block * kScaleBlock + lane * 4, values);
-            float amax = 0.0f;
+            if (isinf(tensor_scale)) {
+                // With an infinite global scale, Kitchen saturates Inf/Inf to +6.
+                // Finite elements divided by Inf contribute zero to the dot product.
+                bool has_inf = false;
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                values[j] = finite_or_zero(values[j]);
-                amax = fmaxf(amax, fabsf(values[j]));
-            }
-            amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1, kQuantLanes));
-            amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 2, kQuantLanes));
-            scale = __nv_fp8_e4m3(fminf((amax / kE2M1Max) / tensor_scale, kE4M3Max)).__x;
-            const float total_scale = decode_scale(scale) * tensor_scale;
-            if (total_scale > 0.0f) {
-#pragma unroll
-                for (int j = 0; j < 4; ++j) values[j] /= total_scale;
-                qdata[packed_offset] = pack_pair(values[0], values[1]);
-                qdata[packed_offset + 1] = pack_pair(values[2], values[3]);
+                for (int j = 0; j < 4; ++j) {
+                    const bool inf = isinf(values[j]);
+                    has_inf |= inf;
+                    values[j] = inf ? kE2M1Max : 0.0f;
+                }
+                if (__any_sync(mask, has_inf)) scale = __nv_fp8_e4m3(kE4M3Max).__x;
             } else {
-                qdata[packed_offset] = 0;
-                qdata[packed_offset + 1] = 0;
+                float amax = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    values[j] = finite_or_zero(values[j]);
+                    amax = fmaxf(amax, fabsf(values[j]));
+                }
+                amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1, kQuantLanes));
+                amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 2, kQuantLanes));
+                scale = __nv_fp8_e4m3(fminf((amax / kE2M1Max) / tensor_scale, kE4M3Max)).__x;
+                const float total_scale = decode_scale(scale) * tensor_scale;
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    values[j] = total_scale > 0.0f ? values[j] / total_scale : 0.0f;
             }
+            qdata[packed_offset] = pack_pair(values[0], values[1]);
+            qdata[packed_offset + 1] = pack_pair(values[2], values[3]);
         } else {
             qdata[packed_offset] = 0;
             qdata[packed_offset + 1] = 0;
