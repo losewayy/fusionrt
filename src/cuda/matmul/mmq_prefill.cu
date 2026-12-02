@@ -527,6 +527,19 @@ __global__ __maxnreg__(128) void k_mmq_q8_1_wide(const BlockQ8_1* x, const W* w,
     mmq_q8_1_block<W, BM, BN, WN, BK, WM, Stages, ExpandQ4>(x, w, y, M, N, K);
 }
 
+// Hopper's compiler needs an explicit block size to schedule this split-scale
+// tile without spilling at the same 128-register limit.
+template <typename W>
+__global__
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+__launch_bounds__(512)
+#else
+__maxnreg__(128)
+#endif
+void k_mmq_q8_1_iq2_s_reuse(const BlockQ8_1* x, const W* w, float* y, int M, int N, int K) {
+    mmq_q8_1_block<W, 256, 128, 2, 4, 8, 1>(x, w, y, M, N, K);
+}
+
 template<class W>
 __global__ __launch_bounds__(128)
 void k_mmq_expert_tiles(const BlockQ8_1* x, const W* w, float* y, const MoeExpertTile* tiles,
@@ -547,9 +560,12 @@ void k_mmq_expert_tiles(const BlockQ8_1* x, const W* w, float* y, const MoeExper
 
 template <typename W, int BM, int BN, int WN, int BK, int WM, int Stages, bool ExpandQ4 = false>
 constexpr auto mmq_kernel() {
-    // The 256-thread wide tile can fit two CTAs within the register budget.
-    // Q6 keeps its natural register allocation to avoid spills.
-    if constexpr (ExpandQ4 || (Stages == 1 && WM == 8 && !WeightTileCodec<W>::compact_q6))
+    // Cap the 256-thread wide tile for dual residency, or the 16-warp
+    // reuse tile for launchability. Q6 retains its natural allocation.
+    if constexpr (BM == 256 && BN == 128 && WN == 2 && BK == 4 && WM == 8 && Stages == 1 &&
+                  WeightTileCodec<W>::iq_format == DType::IQ2_S)
+        return k_mmq_q8_1_iq2_s_reuse<W>;
+    else if constexpr (ExpandQ4 || (Stages == 1 && WM == 8 && !WeightTileCodec<W>::compact_q6))
         return k_mmq_q8_1_wide<W, BM, BN, WN, BK, WM, Stages, ExpandQ4>;
     else
         return k_mmq_q8_1<W, BM, BN, WN, BK, WM, Stages, ExpandQ4>;
@@ -638,8 +654,10 @@ bool launch_codec_mmq_tile(const BlockQ8_1* x, const W* w, float* y, int M, int 
     constexpr int dynamic = bytes > 48 * 1024 ? bytes : 0;
     constexpr int threads = (BM / (WM * 16)) * (BN / (WN * 8)) * 32;
     constexpr auto kernel = mmq_kernel<W, BM, BN, WN, 4, WM, Stages>();
+    if (!mmq_shared_available<bytes>([&](int size) {
+        return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, size);
+    })) return false;
     if constexpr (CheckResidency) {
-        static_assert(dynamic == 0);
         static thread_local unsigned long long checked_context = 0;
         static thread_local bool resident = false;
         const auto context = cuda_context_id();
@@ -650,17 +668,24 @@ bool launch_codec_mmq_tile(const BlockQ8_1* x, const W* w, float* y, int M, int 
             FUSIONRT_CUDA_CHECK(cudaGetDevice(&device));
             FUSIONRT_CUDA_CHECK(cudaDeviceGetAttribute(&max_regs, cudaDevAttrMaxRegistersPerBlock, device));
             if (threads <= attr.maxThreadsPerBlock && attr.numRegs <= max_regs / threads)
-                FUSIONRT_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, threads, 0));
+                FUSIONRT_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, threads, dynamic));
             resident = blocks > 0;
             checked_context = context;
         }
         if (!resident) return false;
     }
-    if (!mmq_shared_available<bytes>([&](int size) {
-        return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, size);
-    })) return false;
     kernel<<<matrix_grid(M, N, BM, BN), threads, dynamic, stream>>>(x, w, y, M, N, K);
     return true;
+}
+
+template<int BM, int BN>
+bool use_mmq_prefill_reuse(int M, int N, const CostHardware& hw) {
+    if (M < 512 || N < 4096) return false;
+    // Don't widen when it adds a padded 128-row half-tile or underfills the GPU.
+    if constexpr (BM == 256) {
+        if (M % BM != 0 && M % BM <= BM / 2) return false;
+    }
+    return cost_detail::ceil_div(M, BM) * cost_detail::ceil_div(N, BN) >= hw.sm_count;
 }
 
 template <class W> struct TunedMmqFormat;
@@ -797,6 +822,18 @@ void launch_mmq(const void* x, const void* w, float* y, int M, int N, int K, cud
     }
     auto* qx = static_cast<const BlockQ8_1*>(x);
     auto* qw = static_cast<const W*>(w);
+    if constexpr (std::is_same_v<W, BlockQ4_K> || std::is_same_v<W, BlockQ6_K>) {
+        if (hw.mmq_measurements.empty()) {
+            if constexpr (std::is_same_v<W, BlockQ4_K>) {
+                // The compact nibbles and 36 KiB tile leave room for two CTAs.
+                if (use_mmq_prefill_reuse<128, 128>(M, N, hw) &&
+                    launch_codec_mmq_tile<W, 128, 128, 4, 4, 1, true>(qx, qw, y, M, N, K, stream)) return;
+            } else {
+                if (use_mmq_prefill_reuse<256, 96>(M, N, hw) &&
+                    launch_codec_mmq_tile<W, 256, 96, 2, 8, 1, true>(qx, qw, y, M, N, K, stream)) return;
+            }
+        }
+    }
     constexpr auto& candidates = mmq_candidates<W>;
     constexpr auto menu = [] {
         struct Menu {
@@ -1210,6 +1247,14 @@ void codec_mmq_q8_1(const void* x, const void* w, DType dtype, float* y, int M, 
             // buffering keeps the extra columns within the shared-memory budget.
             if (M >= 512 && N >= 4096) {
                 constexpr DType iq = WeightTileCodec<W>::iq_format;
+                if constexpr (iq_basis::supported<iq>) {
+                    if (use_mmq_prefill_reuse<256, 128>(M, N, hw)) {
+                        // IQ2_XS's split-scale decode needs more live registers.
+                        // Narrow the warp's N span without shrinking the CTA tile.
+                        constexpr int wn = iq == DType::IQ2_XS ? 1 : 2;
+                        if (launch_codec_mmq_tile<W, 256, 128, wn, 16 / wn, 1, true>(qx, qw, y, M, N, K, stream)) return;
+                    }
+                }
                 if constexpr (WeightTileCodec<W>::folded_q3) {
                     if (launch_codec_mmq_tile<W, 64, 128, 4, 2, 1>(qx, qw, y, M, N, K, stream)) return;
                 } else {

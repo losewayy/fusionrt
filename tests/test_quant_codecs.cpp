@@ -728,14 +728,23 @@ static void test_native_mxfp4_extreme(CudaContext& ctx) {
 }
 
 static void test_wide_codec_mmq(CudaContext& ctx) {
-    constexpr int M = 512, N = 4097, reference_rows = 65;
-    for (const auto& f : codec_fixtures) {
-        if (f.type != DType::IQ4_NL && f.type != DType::Q3_K &&
-            f.type != DType::IQ2_XS && f.type != DType::IQ2_S && f.type != DType::IQ3_S) continue;
+    constexpr int M = 641, N = 4097, reference_rows = 65;
+    constexpr int first_reference_row = M - reference_rows;
+    const auto check = [&](const CodecFixture& f) {
         auto& arena = ctx.scratch_arena();
         auto rewind = arena.scoped_rewind();
         const int K = 3 * f.elements;
-        const auto w = ctx.upload(packed_fixture(f, {N, K}), false);
+        auto weights = packed_fixture(f, {N, K});
+        if (f.type == DType::Q4_K) {
+            for (int i = 0; i < N * (K / 256); ++i) weights.data<BlockQ4_K>()[i].dmin = 0x1400;
+        }
+        const auto w = ctx.upload(weights, false);
+        const void* packed = w.ptr();
+        if (f.type == DType::IQ2_XS) {
+            auto* odd = static_cast<uint8_t*>(arena.alloc(weights.storage.size() + 1)) + 1;
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(odd, w.ptr(), weights.storage.size(), cudaMemcpyDeviceToDevice, ctx.stream()));
+            packed = odd;
+        }
         HostTensor input({M, K}, DType::F32);
         const auto values = codec_input(M, K);
         std::copy(values.begin(), values.end(), input.data<float>());
@@ -744,18 +753,28 @@ static void test_wide_codec_mmq(CudaContext& ctx) {
         auto wide = arena.alloc_tensor({M, N}, DType::F32);
         auto narrow = arena.alloc_tensor({reference_rows, N}, DType::F32);
         cuda_ops::quantize_x_q8_1(x.ptr<float>(), nullptr, nullptr, nullptr, q.ptr(), M, K, 0, ctx.stream());
+        const auto launch = [&](const void* in, float* out, int rows) {
+            const auto& hw = ctx.cost_hardware();
+            if (f.type == DType::Q4_K || f.type == DType::Q6_K)
+                cuda_ops::mmq_tuned_q8_1(in, packed, f.type, out, rows, N, K, ctx.stream(), hw, nullptr);
+            else cuda_ops::codec_mmq_q8_1(in, packed, f.type, out, rows, N, K, ctx.stream(), hw);
+        };
         CudaGraphExec graph;
-        graph.capture(ctx.stream(), [&] {
-            cuda_ops::codec_mmq_q8_1(q.ptr(), w.ptr(), f.type, wide.ptr<float>(), M, N, K, ctx.stream(), ctx.cost_hardware());
-        });
+        graph.capture(ctx.stream(), [&] { launch(q.ptr(), wide.ptr<float>(), M); });
         graph.launch(ctx.stream());
-        cuda_ops::codec_mmq_q8_1(q.ptr(), w.ptr(), f.type, narrow.ptr<float>(), reference_rows, N, K,
-                                ctx.stream(), ctx.cost_hardware());
+        launch(q.ptr<BlockQ8_1>() + first_reference_row * (K / 32), narrow.ptr<float>(), reference_rows);
         const auto actual = ctx.download(wide), expected = ctx.download(narrow);
         constexpr size_t count = reference_rows * N;
         require_codec_close(f.type, "wide MMQ vs narrow MMQ with tail tile",
-                            {actual.data<float>(), count}, {expected.data<float>(), count});
+                            {actual.data<float>() + first_reference_row * N, count}, {expected.data<float>(), count});
+    };
+    for (const auto& f : codec_fixtures) {
+        if (f.type == DType::IQ4_NL || f.type == DType::Q3_K || f.type == DType::IQ2_XXS ||
+            f.type == DType::IQ2_XS || f.type == DType::IQ2_S || f.type == DType::IQ3_XXS || f.type == DType::IQ3_S)
+            check(f);
     }
+    check({DType::Q4_K, 256, sizeof(BlockQ4_K), offsetof(BlockQ4_K, d), 0});
+    check({DType::Q6_K, 256, sizeof(BlockQ6_K), offsetof(BlockQ6_K, d), 0});
 }
 
 static void test_ptq_bulk_copy_mmq(CudaContext& ctx) {
