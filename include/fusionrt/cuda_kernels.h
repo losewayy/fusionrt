@@ -293,7 +293,7 @@ int fused_gated_deltanet_prefill_f32(
     float* out,
     int M, int num_k_heads, int num_v_heads, int dk, int dv,
     float eps, float q_scale, cudaStream_t stream, float* scratch = nullptr, size_t scratch_floats = 0,
-    bool tiled_value_heads = false, int conv_kernel = 4);
+    bool tiled_value_heads = false, int conv_kernel = 4, int sm_count = 0);
 
 void unfused_gated_deltanet_step_f32(
     const float* qkv_proj, const float* z, const float* a, const float* b,

@@ -146,7 +146,7 @@ void k_gqa_decode_ordered_k8(const float* q, float* partial_out, float* partial_
     float peak = -1e30f, mass = 0.0f;
     for (int base = begin; base < end; base += Tile) {
         const int count = min(Tile, end - base);
-        stage_decode_k8v4<HD, Tile, Threads, true>(keys, values, cache, base, count, h);
+        stage_decode_packed_wide<HD, Tile, Threads, true, true>(keys, values, cache, base, count, h);
         __syncthreads();
         if (active) {
             for (int r = warp; r < count; r += HeadWarps) {
@@ -305,7 +305,7 @@ __global__ void k_gqa_prefill_causal(
 
 template <int HD, typename Cache, bool Decode = false, int Warps = 8, bool FirstPage = false,
           bool Windowed = false, bool Causal = true, bool ImageMask = false, bool AsyncHalf = false,
-          bool Batched = false>
+          bool Batched = false, bool WideQ8Decode = false>
 __global__ void k_gqa_prefill_tiled(
     const float* __restrict__ q, int q_stride,
     const Cache* __restrict__ k_cache, const Cache* __restrict__ v_cache,
@@ -426,9 +426,12 @@ __global__ void k_gqa_prefill_tiled(
     for (int base = tile_start; base < tile_end; base += BKV) {
         if constexpr (AsyncHalf) {
             if (base + BKV < tile_end) load(stage ^ 1, base + BKV);
-        } else if constexpr (Decode && Mixed) {
+        } else if constexpr (WideQ8Decode || (Decode && Mixed)) {
             const int count = min(BKV, tile_end - base);
-            stage_decode_k8v4<HD, BKV, Warps * 32>(keys, values, cache, base, count, kvh);
+            if constexpr (HD >= 256)
+                stage_decode_packed_wide<HD, BKV, Warps * 32, Mixed>(keys, values, cache, base, count, kvh);
+            else
+                stage_decode_k8v4<HD, BKV, Warps * 32>(keys, values, cache, base, count, kvh);
             __syncthreads();
         } else {
             constexpr int V = Mixed || std::is_same_v<Cache, KvQ4> ? 8 :
@@ -1252,6 +1255,7 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
         (head_dim == 64 || head_dim == 128 || head_dim == 256 || grouped_wide);
     const bool ordered_k8 = kv_dtype == DType::K8V4 && cache.pages && head_dim == 512 &&
         (num_splits > 1 || q8_out) && group > 1;
+    const bool wide_q8 = kv_dtype == DType::Q8_0 && cache.pages && head_dim >= 256 && visible >= 32 * kKvPageTokens;
     const int tile = paged_f16 && grouped_kernel ? (long_paged_f16 ? 32 : head_dim == 512 ? 8 : 16) : 1;
     int threads = std::min(1024, std::max(32, ((head_dim + 31) / 32) * 32));
     size_t smem_bytes = (32 + static_cast<size_t>(head_dim)) * sizeof(float);
@@ -1261,11 +1265,15 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
         const auto* values = static_cast<const Cache*>(v_cache);
         if constexpr (std::is_same_v<Cache, uint8_t>) {
             if (ordered_k8) {
-                constexpr int HD = 512, Heads = 4, Stripes = 4;
-                const dim3 grid(num_kv_heads * ((group + Heads - 1) / Heads), num_splits, batch.count);
-                k_gqa_decode_ordered_k8<HD, Heads, Stripes, Batched><<<grid, Heads * HD / Stripes, 0, stream>>>(
-                    q, partial_out, partial_ml, num_q_heads, num_kv_heads, kv_len_dev, kv_len_host,
-                    scale, num_splits, cache, sliding_window, batch);
+                auto run = [&]<int Heads>() {
+                    constexpr int HD = 512, Stripes = 4;
+                    const dim3 grid(num_kv_heads * ((group + Heads - 1) / Heads), num_splits, batch.count);
+                    k_gqa_decode_ordered_k8<HD, Heads, Stripes, Batched><<<grid, Heads * HD / Stripes, 0, stream>>>(
+                        q, partial_out, partial_ml, num_q_heads, num_kv_heads, kv_len_dev, kv_len_host,
+                        scale, num_splits, cache, sliding_window, batch);
+                };
+                if (group == 2) run.template operator()<2>();
+                else run.template operator()<4>();
                 return;
             }
         }
@@ -1291,15 +1299,20 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
                             }
                         }
                         if constexpr (HD != 512 || !std::is_same_v<Cache, half>) {
-                            if (sliding_window > 0) {
-                                k_gqa_prefill_tiled<HD, Cache, true, Warps, false, true, true, false, false, Batched><<<grid, Warps * 32, 0, stream>>>(
+                            auto tiled = [&]<bool Windowed, bool WideQ8 = false>() {
+                                k_gqa_prefill_tiled<HD, Cache, true, Warps, false, Windowed, true, false, false,
+                                                    Batched, WideQ8><<<grid, Warps * 32, 0, stream>>>(
                                     q, 0, keys, values, partial_out, 1, num_q_heads, num_kv_heads,
                                     kv_len_host, scale, kv_len_dev, num_splits, partial_ml, cache, sliding_window, nullptr, batch);
-                            } else {
-                                k_gqa_prefill_tiled<HD, Cache, true, Warps, false, false, true, false, false, Batched><<<grid, Warps * 32, 0, stream>>>(
-                                    q, 0, keys, values, partial_out, 1, num_q_heads, num_kv_heads,
-                                    kv_len_host, scale, kv_len_dev, num_splits, partial_ml, cache, 0, nullptr, batch);
+                            };
+                            if constexpr (std::is_same_v<Cache, int8_t> && HD >= 256) {
+                                if (wide_q8) {
+                                    if (sliding_window > 0) return tiled.template operator()<true, true>();
+                                    return tiled.template operator()<false, true>();
+                                }
                             }
+                            if (sliding_window > 0) tiled.template operator()<true>();
+                            else tiled.template operator()<false>();
                         }
                     };
                     if (group <= 4) run.template operator()<4>();

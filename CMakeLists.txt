@@ -82,6 +82,7 @@ add_library(fusionrt_ops STATIC
     src/core/tensor.cpp
     src/core/repack.cpp
     src/core/cpu_moe.cpp
+    src/core/cpu_moe_repack.cpp
     src/core/json.cpp
     src/core/device_profile.cpp
 )
@@ -517,6 +518,11 @@ if(FUSIONRT_BUILD_TESTS)
     target_link_libraries(fusionrt_serve_tests PRIVATE fusionrt_core)
     add_test(NAME fusionrt_serve_cpu COMMAND fusionrt_serve_tests)
     set_tests_properties(fusionrt_serve_cpu PROPERTIES LABELS cpu TIMEOUT 35)
+
+    add_executable(fusionrt_cpu_moe_tests tests/test_cpu_moe_repack.cpp)
+    target_link_libraries(fusionrt_cpu_moe_tests PRIVATE fusionrt_ops)
+    add_test(NAME fusionrt_moe_cpu COMMAND fusionrt_cpu_moe_tests)
+    set_tests_properties(fusionrt_moe_cpu PROPERTIES LABELS cpu)
 
     if(FUSIONRT_ENABLE_CUDA)
         add_executable(fusionrt_fused_decode_tests tests/test_fused_decode_cuda.cpp)

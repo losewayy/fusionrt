@@ -737,7 +737,7 @@ int fused_gated_deltanet_prefill_f32(
     const float* conv_w, const float* conv_bias, const float* A_log, const float* dt_bias,
     const float* norm_w, float* conv_state, float* ssm_state, float* out,
     int M, int num_k_heads, int num_v_heads, int dk, int dv,
-    float eps, float q_scale, cudaStream_t stream, float* scratch, size_t scratch_floats, bool tiled_value_heads, int conv_kernel)
+    float eps, float q_scale, cudaStream_t stream, float* scratch, size_t scratch_floats, bool tiled_value_heads, int conv_kernel, int sm_count)
 {
     validate_gdn_shape(conv_kernel, dk, dv, num_k_heads, num_v_heads);
     if (M <= 0) return 0;
@@ -761,17 +761,26 @@ int fused_gated_deltanet_prefill_f32(
         const dim3 preprocessing(static_cast<unsigned>(2LL * nk + v_tiles), static_cast<unsigned>(preprocessing_rows));
         const dim3 chunks(nv, static_cast<unsigned>(chunk_count));
         const bool wide = dv % kGdnWideStateTile == 0;
+        // Value tiles are independent, but recurrence chunks are not. Split
+        // each wide CTA into two half-sized CTAs only when this cuts critical
+        // tail-wave work. Halving both the width and warps preserves StateRows
+        // and all per-column MMA accumulation order.
+        const int64_t wide_ctas = static_cast<int64_t>(nv) * (dv / kGdnWideStateTile);
+        const auto waves = [sm_count](int64_t ctas) { return (ctas + sm_count - 1) / sm_count; };
+        const bool compact = wide && chunk_count >= kGdnChunk && sm_count > 1 &&
+            waves(2 * wide_ctas) < 2 * waves(wide_ctas);
         auto launch_chunks = [&]<int DK>() {
             k_gdn_prefill_prepare<DK><<<preprocessing, 128, 0, stream>>>(
                 qkv_proj, qkv_stride, conv_w, conv_bias, conv_state, packed, values, M, packed_rows, nk, v_dim, q_scale);
             k_gdn_chunk_coefficients<DK><<<chunks, 128, 0, stream>>>(
                 packed, a, a_stride, b, b_stride, A_log, dt_bias, coefficients, M, packed_rows, nk, nv, tiled_value_heads);
-            auto launch_state = [&]<int V>() {
-                k_gdn_chunkwise_ssm<DK, V><<<dim3(nv, dv / V), kGdnStateThreads, 0, stream>>>(
+            auto launch_state = [&]<int V, int Threads>() {
+                k_gdn_chunkwise_ssm<DK, V, Threads><<<dim3(nv, dv / V), Threads, 0, stream>>>(
                     packed, values, coefficients, ssm_state, M, packed_rows, nk, nv, dv, tiled_value_heads);
             };
-            if (wide) launch_state.template operator()<kGdnWideStateTile>();
-            else launch_state.template operator()<kGdnStateTile>();
+            if (compact) launch_state.template operator()<kGdnStateTile, kGdnStateThreads / 2>();
+            else if (wide) launch_state.template operator()<kGdnWideStateTile, kGdnStateThreads>();
+            else launch_state.template operator()<kGdnStateTile, kGdnStateThreads>();
         };
         if (dk == 64) launch_chunks.operator()<64>();
         else launch_chunks.operator()<128>();
@@ -784,7 +793,7 @@ int fused_gated_deltanet_prefill_f32(
         };
         if (aligned) launch_gate.operator()<true>();
         else launch_gate.operator()<false>();
-        return wide ? kGdnWideStateTile : kGdnStateTile;
+        return wide && !compact ? kGdnWideStateTile : kGdnStateTile;
     }
     if (num_k_heads == num_v_heads && dk == dv && dk <= 128) {
         int threads = std::min(256, std::max(32, ((dk + 31) / 32) * 32));

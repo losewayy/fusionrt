@@ -285,6 +285,7 @@ struct CudaGdnState {
 };
 
 class MoeDynamicCache;
+struct CpuMoeDecodeWeights;
 
 struct CudaSparseMoELayer {
     MoEConfig cfg;
@@ -307,6 +308,7 @@ struct CudaSparseMoELayer {
     HostTensor cpu_gate_up_w;     // [offloaded, (2*)inter, hidden]
     HostTensor cpu_up_w;
     HostTensor cpu_down_w;        // [offloaded, hidden, inter]
+    std::shared_ptr<const CpuMoeDecodeWeights> cpu_decode_w;
     Tensor shared_gate_up_w;      // [2*shared_inter, hidden]
     Tensor shared_down_w;         // [hidden, shared_inter]
 

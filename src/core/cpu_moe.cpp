@@ -1,4 +1,4 @@
-#include "cpu_moe.h"
+#include "cpu_moe_repack.h"
 #include "fusionrt/weight_codec.h"
 
 #include <algorithm>
@@ -554,6 +554,26 @@ CpuMoeQ8SmallRows cpu_moe_basis_q8_rows(DType dtype) {
     return nullptr;
 }
 
+CpuMoeQ8SmallDot cpu_moe_repacked_small_dot(DType type, [[maybe_unused]] CpuMoeRepackIsa isa) {
+#ifdef FUSIONRT_CPU_MOE_AVX512
+    if (isa != CpuMoeRepackIsa::Avx2 && use_avx512_vnni()) return cpu_moe_repack::vnni_small_dot(type);
+#endif
+#ifdef FUSIONRT_CPU_MOE_AVX2
+    if (isa != CpuMoeRepackIsa::Vnni && use_avx2()) return cpu_moe_repack::avx2_small_dot(type);
+#endif
+    return nullptr;
+}
+
+CpuMoeQ8Dot cpu_moe_repacked_q8_dot(DType type, [[maybe_unused]] CpuMoeRepackIsa isa) {
+#ifdef FUSIONRT_CPU_MOE_AVX512
+    if (isa != CpuMoeRepackIsa::Avx2 && use_avx512_vnni()) return cpu_moe_repack::vnni_q8_dot(type);
+#endif
+#ifdef FUSIONRT_CPU_MOE_AVX2
+    if (isa != CpuMoeRepackIsa::Vnni && use_avx2()) return cpu_moe_repack::avx2_q8_dot(type);
+#endif
+    return nullptr;
+}
+
 static float finite_activation(float x) { return std::isfinite(x) ? x : 0.0f; }
 
 void cpu_moe_quantize_q8_small(const float* input, CpuQ8Small* output, int cols) {
@@ -609,7 +629,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const HostTensor& gate, const HostTensor& up, const HostTensor& down,
     const int32_t* indices, const float* weights, int first_cold, int host_first, int rows, int top_k,
     const float* input, float* output, CpuMoeMode mode, bool geglu, const float* gate_scale,
-    const float* up_scale, const int32_t* expert_to_slot) {
+    const float* up_scale, const int32_t* expert_to_slot, const CpuMoeDecodeWeights* decode) {
     auto activate = [&](float g, float u, [[maybe_unused]] int route) {
         if constexpr (ExpertOps) {
             const int expert = indices[route];
@@ -626,9 +646,16 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const int hidden = static_cast<int>(down.desc.shape[1]);
     const int inter = static_cast<int>(down.desc.shape[2]);
     const bool packed = up.bytes().empty();
-    const size_t gate_stride = row_nbytes(gate.desc.dtype, hidden);
-    const size_t up_stride = packed ? gate_stride : row_nbytes(up.desc.dtype, hidden);
-    const size_t down_stride = row_nbytes(down.desc.dtype, inter);
+    if (rows != 1 || mode != CpuMoeMode::ParallelQ8) decode = nullptr;
+    const auto layout = [decode](const HostTensor& tensor, int cols,
+                                const CpuMoeDecodeMatrix CpuMoeDecodeWeights::* member) -> std::pair<const uint8_t*, size_t> {
+        const auto* plane = decode ? &(decode->*member) : nullptr;
+        if (plane && plane->data) return {plane->data.get(), plane->stride};
+        return {tensor.bytes().data(), row_nbytes(tensor.desc.dtype, cols)};
+    };
+    const auto [gate_data, gate_stride] = layout(gate, hidden, &CpuMoeDecodeWeights::gate);
+    const auto [up_data, up_stride] = packed ? std::pair{gate_data, gate_stride} : layout(up, hidden, &CpuMoeDecodeWeights::up);
+    const auto [down_data, down_stride] = layout(down, inter, &CpuMoeDecodeWeights::down);
     for (int row = 0; row < rows; ++row) {
         scratch.offsets[row] = static_cast<int>(jobs.size());
         for (int k = 0; k < top_k; ++k) {
@@ -640,9 +667,9 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
             } else if (id < first_cold) continue;
             const size_t expert = static_cast<size_t>(id - host_first);
             const size_t first = expert * inter;
-            const auto* g = gate.bytes().data() + first * (packed ? 2 : 1) * gate_stride;
-            const auto* u = packed ? g + inter * gate_stride : up.bytes().data() + first * up_stride;
-            const auto* d = down.bytes().data() + expert * hidden * down_stride;
+            const auto* g = gate_data + first * (packed ? 2 : 1) * gate_stride;
+            const auto* u = packed ? g + inter * gate_stride : up_data + first * up_stride;
+            const auto* d = down_data + expert * hidden * down_stride;
             jobs.push_back({route, g, u, d});
         }
     }
@@ -674,12 +701,17 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
         if (is_weight_codec_dtype(type)) return quantize_codecs ? cpu_moe_basis_q8_dot(type) : nullptr;
         return cpu_moe_vnni_small_dot(type);
     };
-    const auto gate_q8 = dot_k(gate.desc.dtype);
-    const auto up_q8 = packed ? gate_q8 : dot_k(up.desc.dtype);
-    const auto down_q8 = dot_k(down.desc.dtype);
-    const auto gate_small = dot_small(gate.desc.dtype);
-    const auto up_small = packed ? gate_small : dot_small(up.desc.dtype);
-    const auto down_small = dot_small(down.desc.dtype);
+    const bool repacked_gate = decode && decode->gate.data;
+    const bool repacked_up = decode && decode->up.data;
+    const bool repacked_down = decode && decode->down.data;
+    const auto gate_q8 = repacked_gate ? cpu_moe_repacked_q8_dot(gate.desc.dtype, decode->gate.isa) : dot_k(gate.desc.dtype);
+    const auto up_q8 = packed ? gate_q8 :
+        repacked_up ? cpu_moe_repacked_q8_dot(up.desc.dtype, decode->up.isa) : dot_k(up.desc.dtype);
+    const auto down_q8 = repacked_down ? cpu_moe_repacked_q8_dot(down.desc.dtype, decode->down.isa) : dot_k(down.desc.dtype);
+    const auto gate_small = repacked_gate ? cpu_moe_repacked_small_dot(gate.desc.dtype, decode->gate.isa) : dot_small(gate.desc.dtype);
+    const auto up_small = packed ? gate_small :
+        repacked_up ? cpu_moe_repacked_small_dot(up.desc.dtype, decode->up.isa) : dot_small(up.desc.dtype);
+    const auto down_small = repacked_down ? cpu_moe_repacked_small_dot(down.desc.dtype, decode->down.isa) : dot_small(down.desc.dtype);
     const int hidden_blocks = hidden / 256, inter_blocks = inter / 256;
     const int hidden_small_blocks = hidden / 32, inter_small_blocks = inter / 32;
     const auto gate_rows_q8 = rows > 1 && gate_q8 ? cpu_moe_q8_rows(gate.desc.dtype) : nullptr;
@@ -846,6 +878,17 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                         gate_ready.notify_all();
                     }
                 }
+#ifdef FUSIONRT_CPU_MOE_AVX2
+                // Gate is usually only a tile or an activation quantization
+                // away from finishing. Avoid parking in that short window.
+                for (int spin = 0; spin < 128 && !gate_ready.load(std::memory_order_acquire); ++spin) {
+#ifdef _MSC_VER
+                    _mm_pause();
+#else
+                    __builtin_ia32_pause();
+#endif
+                }
+#endif
                 gate_ready.wait(false, std::memory_order_acquire);
                 for (auto begin = down_cursor.fetch_add(tile, std::memory_order_relaxed); begin < hidden;
                      begin = down_cursor.fetch_add(tile, std::memory_order_relaxed))
@@ -929,13 +972,13 @@ int cpu_moe_accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const HostTensor& gate, const HostTensor& up, const HostTensor& down,
     const int32_t* indices, const float* weights, int first_cold, int host_first, int rows, int top_k,
     const float* input, float* output, CpuMoeMode mode, bool geglu, const float* gate_scale, const float* up_scale,
-    const int32_t* expert_to_slot) {
+    const int32_t* expert_to_slot, const CpuMoeDecodeWeights* decode) {
     auto run = [&]<bool MappedSlots>() {
         if (geglu || gate_scale || up_scale)
             return accumulate_layer<true, MappedSlots>(workers, scratch, gate, up, down, indices, weights, first_cold,
-                host_first, rows, top_k, input, output, mode, geglu, gate_scale, up_scale, expert_to_slot);
+                host_first, rows, top_k, input, output, mode, geglu, gate_scale, up_scale, expert_to_slot, decode);
         return accumulate_layer<false, MappedSlots>(workers, scratch, gate, up, down, indices, weights, first_cold,
-            host_first, rows, top_k, input, output, mode, false, nullptr, nullptr, expert_to_slot);
+            host_first, rows, top_k, input, output, mode, false, nullptr, nullptr, expert_to_slot, decode);
     };
     return expert_to_slot ? run.template operator()<true>() : run.template operator()<false>();
 }

@@ -1,7 +1,7 @@
 #include "cuda_weights.h"
 #include "cuda_memory_budget.h"
 #include "model_loader.h"
-#include "../core/cpu_moe.h"
+#include "../core/cpu_moe_repack.h"
 #include "../core/moe_residency.h"
 #include "fusionrt/repack.h"
 #include "fusionrt/cuda_kernels.h"
@@ -239,6 +239,15 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
     if (calibrate) {
         const double elapsed_ns = std::chrono::duration<double, std::nano>(Clock::now() - start).count();
         if (elapsed_ns > 0.0) layer.measured_h2d_gbps = uploaded / elapsed_ns;
+    }
+    if (ctx.cpu_moe_q8() && resident < experts) {
+        auto& workers = ctx.cpu_workers();
+        constexpr auto policy = CpuMoeRepackPolicy::IfFaster;
+        CpuMoeDecodeWeights decode{cpu_moe_repack_decode(workers, layer.cpu_gate_up_w, policy),
+                                   cpu_moe_repack_decode(workers, layer.cpu_up_w, policy),
+                                   cpu_moe_repack_decode(workers, layer.cpu_down_w, policy)};
+        if (decode.gate.data || decode.up.data || decode.down.data)
+            layer.cpu_decode_w = std::make_shared<CpuMoeDecodeWeights>(std::move(decode));
     }
 }
 
@@ -1080,6 +1089,10 @@ void CudaModelWeights::inspect_cuda(CudaContext& ctx, ModelMemory& result) const
                &l.gate_proj, &l.up_proj, &l.down_proj});
     }
     for (const auto& l : moe_layers_) {
+        if (l.cpu_decode_w) {
+            const auto& w = *l.cpu_decode_w;
+            result.host_weight_bytes += w.gate.bytes + w.up.bytes + w.down.bytes;
+        }
         count({&l.norm_w, &l.router_w, &l.router_bias, &l.gpu_gate_up_w, &l.gpu_up_w, &l.gpu_down_w,
                &l.d_expert_to_slot, &l.shared_gate_up_w, &l.shared_down_w});
     }
