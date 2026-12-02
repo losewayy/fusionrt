@@ -1,0 +1,91 @@
+#include "fusionrt/ops.h"
+#include "../cuda/sequence/attention_noncausal.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace {
+
+using fusionrt::cuda_ops::AttentionWorkspace;
+
+bool valid_strides(fusionrt_ops_attention_strides_v1 s, uint32_t b, uint32_t h,
+                   uint32_t l, uint32_t d, bool output = false) {
+    // Bound all device address calculations, including the last row's D elements.
+    constexpr auto limit = static_cast<uint64_t>(std::numeric_limits<ptrdiff_t>::max()) / 2;
+    struct Axis { int64_t stride; uint32_t extent; };
+    Axis axes[] = {{s.batch, b}, {s.head, h}, {s.row, l}};
+    if (output) std::sort(axes, axes + 3, [](Axis a, Axis b) { return a.stride < b.stride; });
+    uint64_t span = d;
+    for (const auto [stride, extent] : axes) {
+        if (stride < 0) return false;
+        if (extent == 1) continue;
+        const auto step = static_cast<uint64_t>(stride);
+        if (step % 8 || (output && step < span) || step > (limit - span) / (extent - 1)) return false;
+        span += step * (extent - 1);
+    }
+    return true;
+}
+
+int validate(const fusionrt_ops_attention_desc_v1* d, AttentionWorkspace& layout, size_t& bytes) {
+    if (!d || !d->batch || !d->heads || !d->query_len || !d->kv_len ||
+        !std::isfinite(d->scale) || d->scale < 0.0f) return FUSIONRT_OPS_INVALID_ARGUMENT;
+    if ((d->head_dim != 64 && d->head_dim != 128) ||
+        (d->dtype != FUSIONRT_OPS_F16 && d->dtype != FUSIONRT_OPS_BF16) ||
+        (d->precision != FUSIONRT_OPS_ATTENTION_NATIVE && d->precision != FUSIONRT_OPS_ATTENTION_INT8_QK))
+        return FUSIONRT_OPS_UNSUPPORTED;
+    const uint32_t b = d->batch, h = d->heads, m = d->query_len, n = d->kv_len, dim = d->head_dim;
+    if (!valid_strides(d->q, b, h, m, dim) || !valid_strides(d->k, b, h, n, dim) ||
+        !valid_strides(d->v, b, h, n, dim) || !valid_strides(d->out, b, h, m, dim, true))
+        return FUSIONRT_OPS_INVALID_ARGUMENT;
+    bytes = 0;
+    if (d->precision == FUSIONRT_OPS_ATTENTION_INT8_QK) {
+        const uint64_t bh = uint64_t{b} * h, rows_per_head = uint64_t{m} + n;
+        if (bh > static_cast<uint64_t>(std::numeric_limits<ptrdiff_t>::max()) / (dim + sizeof(float)) / rows_per_head)
+            return FUSIONRT_OPS_INVALID_ARGUMENT;
+        layout = {bh * m, bh * rows_per_head, static_cast<size_t>(bh * rows_per_head * dim)};
+        bytes = layout.scale_offset + static_cast<size_t>(layout.total_rows) * sizeof(float);
+    }
+    return FUSIONRT_OPS_OK;
+}
+
+bool aligned(const void* ptr) {
+    return ptr && reinterpret_cast<uintptr_t>(ptr) % 16 == 0;
+}
+
+}  // namespace
+
+int fusionrt_ops_attention_capabilities_v1(int device, uint32_t* capabilities) {
+    if (device < -1 || !capabilities) return FUSIONRT_OPS_INVALID_ARGUMENT;
+    *capabilities = 0;
+#ifdef FUSIONRT_ENABLE_CUDA
+    return fusionrt::cuda_ops::noncausal_attention_capabilities(device, capabilities);
+#else
+    return FUSIONRT_OPS_OK;
+#endif
+}
+
+int fusionrt_ops_attention_workspace_bytes_v1(const fusionrt_ops_attention_desc_v1* desc, size_t* bytes) {
+    if (!bytes) return FUSIONRT_OPS_INVALID_ARGUMENT;
+    *bytes = 0;
+    AttentionWorkspace layout{};
+    return validate(desc, layout, *bytes);
+}
+
+int fusionrt_ops_attention_noncausal_v1(const fusionrt_ops_attention_desc_v1* desc,
+                                      const void* q, const void* k, const void* v, void* out,
+                                      void* workspace, size_t workspace_bytes, void* stream) {
+    AttentionWorkspace layout{};
+    size_t need = 0;
+    const int status = validate(desc, layout, need);
+    if (status != FUSIONRT_OPS_OK) return status;
+    if (!aligned(q) || !aligned(k) || !aligned(v) || !aligned(out) || out == q || out == k || out == v ||
+        (need && (workspace_bytes < need || !aligned(workspace) || workspace == out ||
+                  workspace == q || workspace == k || workspace == v))) return FUSIONRT_OPS_INVALID_ARGUMENT;
+#ifdef FUSIONRT_ENABLE_CUDA
+    return fusionrt::cuda_ops::noncausal_attention(*desc, q, k, v, out, workspace, layout, stream);
+#else
+    (void)stream;
+    return FUSIONRT_OPS_UNSUPPORTED;
+#endif
+}

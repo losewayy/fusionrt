@@ -14,6 +14,7 @@ option(FUSIONRT_BUILD_CLI "Build command-line executable" ON)
 option(FUSIONRT_BUILD_OPS_ONLY "Build only the standalone operator library" OFF)
 option(FUSIONRT_ENABLE_CUDA "Enable CUDA backend" ON)
 option(FUSIONRT_ENABLE_VULKAN "Enable Vulkan backend" ON)
+option(FUSIONRT_BUILD_ATTENTION_BENCH "Build the ctypes shim for the PyTorch attention benchmark" OFF)
 
 if(FUSIONRT_ENABLE_CUDA)
     foreach(arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
@@ -79,6 +80,7 @@ else()
 endif()
 
 add_library(fusionrt_ops STATIC
+    src/core/attention_ops.cpp
     src/core/tensor.cpp
     src/core/repack.cpp
     src/core/cpu_moe.cpp
@@ -124,6 +126,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/cuda/matmul/dit_linear_ops.cu
         src/cuda/matmul/nvfp4_gemm.cu
         src/cuda/sequence/flash_attention.cu
+        src/cuda/sequence/attention_noncausal.cu
         src/cuda/sequence/mla.cu
         src/cuda/sequence/linear_recurrence.cu
         src/cuda/sequence/block_diffusion.cu
@@ -170,6 +173,11 @@ if(FUSIONRT_ENABLE_CUDA)
         target_link_libraries(fusionrt_ops PUBLIC CUDA::nvml)
         target_compile_definitions(fusionrt_ops PUBLIC FUSIONRT_HAS_NVML=1)
     endif()
+endif()
+
+if(FUSIONRT_ENABLE_CUDA AND FUSIONRT_BUILD_ATTENTION_BENCH)
+    add_library(fusionrt_attention_bench SHARED tests/attention_bench_shim.cpp)
+    target_link_libraries(fusionrt_attention_bench PRIVATE fusionrt_ops)
 endif()
 
 if(FUSIONRT_BUILD_OPS_ONLY)
@@ -533,6 +541,11 @@ if(FUSIONRT_BUILD_TESTS)
         target_link_libraries(fusionrt_fused_decode_tests PRIVATE fusionrt_core)
         add_test(NAME fusionrt_cuda_fused_decode COMMAND fusionrt_fused_decode_tests)
         set_tests_properties(fusionrt_cuda_fused_decode PROPERTIES LABELS gpu TIMEOUT 180)
+
+        add_executable(fusionrt_attention_tests tests/test_attention_noncausal.cpp)
+        target_link_libraries(fusionrt_attention_tests PRIVATE fusionrt_ops)
+        add_test(NAME fusionrt_cuda_attention_noncausal COMMAND fusionrt_attention_tests)
+        set_tests_properties(fusionrt_cuda_attention_noncausal PROPERTIES LABELS gpu TIMEOUT 180 SKIP_RETURN_CODE 77)
     endif()
 
     add_executable(fusionrt_tests
