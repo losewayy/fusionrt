@@ -202,16 +202,11 @@ void require_vision_memory(CudaContext& ctx, size_t bytes, size_t generation_res
     const auto memory = sample_cuda_memory(ctx, true);
     const size_t headroom = memory.headroom();
     const size_t margin = memory.static_reserve(ctx.device_profile().elastic_vram);
-    const double profiled_bytes = ctx.device_profile().vram_total_mb * 1024.0 * 1024.0;
-    const bool profile_capped = profiled_bytes > 0 && profiled_bytes < static_cast<double>(memory.total);
-    size_t available = planned_weights && memory.nvml_free && !profile_capped
+    const auto profile_headroom = memory.profile_headroom(ctx.device_profile().vram_total_mb);
+    size_t available = planned_weights && memory.nvml_free && !profile_headroom
         ? memory.tight_eager_headroom()
         : headroom - std::min(headroom, margin);
-    if (profile_capped) {
-        const auto limit = static_cast<size_t>(profiled_bytes);
-        const auto used = memory.wddm ? memory.wddm->usage : memory.total - std::min(memory.total, memory.free);
-        available = std::min(available, limit - std::min(limit, used));
-    }
+    if (profile_headroom) available = std::min(available, *profile_headroom);
     const size_t usable = available - std::min(available, generation_reserve_bytes);
     if (bytes > usable)
         throw std::runtime_error(std::string(allocation) + " needs " + std::to_string(bytes) +

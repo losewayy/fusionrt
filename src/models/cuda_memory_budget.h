@@ -73,6 +73,17 @@ struct CudaMemoryBudget {
 
     size_t budget() const { return wddm ? std::min(wddm->budget, total) : total; }
 
+    std::optional<size_t> profile_headroom(double vram_total_mb, size_t reclaimable = 0,
+                                           size_t known_resident = 0) const {
+        const double bytes = vram_total_mb * 1024.0 * 1024.0;
+        if (!(bytes > 0 && bytes < static_cast<double>(total))) return std::nullopt;
+        const auto limit = static_cast<size_t>(bytes);
+        const auto measured = wddm ? wddm->usage : total - std::min(total, free);
+        const auto used = std::max(known_resident, measured - std::min(measured, reclaimable));
+        return limit - std::min(limit, used);
+    }
+
+
     size_t static_reserve(bool elastic) const {
         if (!uses_wddm) return 0;
         constexpr size_t mib = 1024 * 1024;

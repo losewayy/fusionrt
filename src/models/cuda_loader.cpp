@@ -749,14 +749,12 @@ static CudaPlacementCommitment place_cuda_experts(CudaContext& ctx, LoadedModelR
     raw.cfg.gpu_experts.assign(raw.layers.size(), 0);
     const auto memory = sample_cuda_memory(ctx, true);
     const size_t scratch = ctx.scratch_arena().capacity();
-    const size_t profile_bytes = static_cast<size_t>(std::min(static_cast<double>(memory.total),
-        ctx.device_profile().vram_total_mb * 1024.0 * 1024.0));
-    // Scratch is already charged by both live samples. Only adjust it in a
-    // separate, lower profile cap (which is a total, not a free-byte sample).
-    const bool profile_capped = profile_bytes && profile_bytes < memory.total;
-    const size_t profile_used = fit_offload::add(scratch, attached_resident_device_bytes);
-    const size_t profile_limit = profile_capped
-        ? profile_bytes - std::min(profile_bytes, profile_used) : memory.total;
+    // Live measurements include scratch and resident attachments; use known
+    // allocations as a lower bound if residency reporting lags.
+    const auto profile_headroom = memory.profile_headroom(ctx.device_profile().vram_total_mb, reclaim_bytes,
+        fit_offload::add(scratch, attached_resident_device_bytes));
+    const bool profile_capped = profile_headroom.has_value();
+    const size_t profile_limit = profile_headroom.value_or(memory.total);
     const auto headroom = memory.headroom(reclaim_bytes);
     auto static_reserve = memory.static_reserve(ctx.device_profile().elastic_vram);
     const auto model_budget_after_attachments = [&](size_t bytes) {

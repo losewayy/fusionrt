@@ -60,6 +60,10 @@ void live_residency_headroom() {
     require(residency_headroom(cuda_free, wddm, 256 * MiB) == cuda_free + 256 * MiB,
             "Reclaimable allocations must be credited exactly once per measurement");
     const fusionrt::CudaMemoryBudget measured{cuda_free, 12 * GiB, wddm, true};
+    require(measured.profile_headroom(3100, 128 * MiB, 256 * MiB) == 2460 * MiB,
+            "A low profile cap must include WDDM process usage net of releasable allocations");
+    require(measured.profile_headroom(3100, 640 * MiB, 512 * MiB) == 2588 * MiB,
+            "Known resident allocations set a floor when WDDM residency lags");
     require(measured.static_reserve(true) == 768 * MiB && measured.static_reserve(false) == 12 * GiB / 8,
             "Measured elastic WDDM keeps a smaller residency cushion than the static policy");
     const fusionrt::CudaMemoryBudget small{4 * GiB, 4 * GiB, WddmMemory{4 * GiB, 0}, true};
