@@ -47,7 +47,7 @@ void measure(cudaStream_t stream, int matrices, int replays, double bytes, const
     std::printf("  %-18s %8.3f us  %7.1f GB/s\n", label, ms * 1e3, bytes / (ms * 1e6));
 }
 
-void bench(DType type, bool only_prefill, bool only_single) {
+void bench(DType type, bool only_prefill, bool only_single, const CostHardware& hw) {
     constexpr int K = 5120, M = 512;
     const bool head = type == DType::Q6_K;
     const int N = head ? 131072 : 17408;
@@ -67,6 +67,10 @@ void bench(DType type, bool only_prefill, bool only_single) {
         const size_t off = i + (head ? 208 : 0);
         data[off] = 0;
         data[off + 1] = 0x20;
+        if (type == DType::Q4_K) { // Finite affine minimum scale, too.
+            data[off + 2] = 0;
+            data[off + 3] = 0x20;
+        }
     }
     std::vector<float> vals(rows * K);
     for (size_t i = 0; i < vals.size(); ++i) vals[i] = (static_cast<int>(i * 19 % 31) - 15) * 0.0625f;
@@ -100,7 +104,8 @@ void bench(DType type, bool only_prefill, bool only_single) {
         }
         if (!only_single)
             measure(stream, matrices, 4, double(bytes), "MMQ M=512", [&](int i) {
-                cuda_ops::codec_mmq_q8_1(q.ptr, weight(i), type, out, M, N, K, stream);
+                if (type == DType::Q4_K) cuda_ops::mmq_q4_k_q8_1(q.ptr, weight(i), out, M, N, K, stream, hw);
+                else cuda_ops::codec_mmq_q8_1(q.ptr, weight(i), type, out, M, N, K, stream, hw);
             });
     }
     FUSIONRT_CUDA_CHECK(cudaStreamDestroy(stream));
@@ -114,8 +119,13 @@ int main(int argc, char** argv) {
         FUSIONRT_CUDA_CHECK(cudaGetDeviceProperties(&device, 0));
         std::printf("%s, L2 %d KiB; CUDA event median of three batches; GB/s is weight bytes / elapsed time\n",
                 device.name, device.l2CacheSize >> 10);
-        if (mode == "q6") bench(DType::Q6_K, false, false);
-        else for (auto type : {DType::IQ2_S, DType::IQ3_S}) bench(type, mode == "prefill", mode == "decode");
+        CudaContext ctx(0, 0, 0);
+        const auto& hw = ctx.cost_hardware();
+        if (mode == "q6") bench(DType::Q6_K, false, false, hw);
+        else {
+            for (auto type : {DType::IQ2_S, DType::IQ3_S}) bench(type, mode == "prefill", mode == "decode", hw);
+            if (mode == "prefill") bench(DType::Q4_K, true, false, hw);
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;
