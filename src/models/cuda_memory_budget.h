@@ -26,9 +26,12 @@ struct CudaMemoryBudget {
     size_t budget() const { return wddm ? std::min(wddm->budget, total) : total; }
 
     size_t static_reserve(bool elastic) const {
-        // A live process-local DXGI limit already accounts for residency pressure.
-        // Retain the conservative policy when it cannot be observed or is opted out.
-        return uses_wddm && (!wddm || !elastic) ? wddm_residency_reserve(budget()) : 0;
+        if (!uses_wddm) return 0;
+        if (!wddm || !elastic) return wddm_residency_reserve(budget());
+        // DXGI reports a live process budget, not guaranteed local residency.
+        // Leave room for driver allocations and budget changes during inference.
+        constexpr size_t mib = 1024 * 1024;
+        return std::min(budget(), std::clamp(budget() / 16, 512 * mib, 1024 * mib));
     }
 };
 

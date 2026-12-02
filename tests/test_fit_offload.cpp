@@ -54,14 +54,19 @@ void live_residency_headroom() {
     require(residency_headroom(cuda_free, wddm, 0) == cuda_free,
             "Honor CUDA free when it is below DXGI headroom");
     require(residency_headroom(12 * GiB, wddm, 0) == 12 * GiB - 768 * MiB,
-            "Honor DXGI process headroom without withholding another fraction of total VRAM");
+            "Raw DXGI headroom excludes usage but does not include the residency cushion");
     require(residency_headroom(12 * GiB, {WddmMemory{12 * GiB, 13 * GiB}}, GiB / 2) == 0,
             "Reclaim first reduces existing over-budget usage");
     require(residency_headroom(cuda_free, wddm, 256 * MiB) == cuda_free + 256 * MiB,
             "Reclaimable allocations must be credited exactly once per measurement");
     const fusionrt::CudaMemoryBudget measured{cuda_free, 12 * GiB, wddm, true};
-    require(measured.static_reserve(true) == 0 && measured.static_reserve(false) == 12 * GiB / 8,
-            "Only measured, elastic WDDM removes the static reserve");
+    require(measured.static_reserve(true) == 768 * MiB && measured.static_reserve(false) == 12 * GiB / 8,
+            "Measured elastic WDDM keeps a smaller residency cushion than the static policy");
+    const fusionrt::CudaMemoryBudget small{4 * GiB, 4 * GiB, WddmMemory{4 * GiB, 0}, true};
+    const fusionrt::CudaMemoryBudget large{32 * GiB, 32 * GiB, WddmMemory{30 * GiB, 0}, true};
+    const fusionrt::CudaMemoryBudget tiny{64 * MiB, 64 * MiB, WddmMemory{GiB, 0}, true};
+    require(small.static_reserve(true) == 512 * MiB && large.static_reserve(true) == GiB &&
+            tiny.static_reserve(true) == 64 * MiB, "Elastic cushion has a floor, a ceiling, and a physical cap");
     const fusionrt::CudaMemoryBudget no_dxgi{cuda_free, 12 * GiB, std::nullopt, true};
     require(no_dxgi.headroom() == cuda_free && no_dxgi.static_reserve(true) == 12 * GiB / 8,
             "WDDM must remain conservative when DXGI is unavailable");
@@ -78,12 +83,16 @@ void mixed_27b_like_window() {
     const auto total = std::accumulate(layers.begin(), layers.end(), size_t{0});
     constexpr size_t ssm = 130 * MiB;
     const auto reserve = kRuntimeHeadroom + ssm;
-    const auto healthy = residency_headroom(11'650'000'000ULL, {WddmMemory{12'200'000'000ULL, 530 * MiB}}, 0);
-    Budget b{healthy - reserve, unlimited, 10'171'149'824ULL - total - ssm, ssm,
+    const auto available = [&](size_t usage) {
+        const fusionrt::CudaMemoryBudget memory{11'650'000'000ULL, 12'800'000'000ULL,
+            WddmMemory{12'200'000'000ULL, usage}, true};
+        return memory.headroom() - memory.static_reserve(true) - reserve;
+    };
+    Budget b{available(530 * MiB), unlimited, 9'671'149'824ULL - total - ssm, ssm,
              kv_commitment(16 * kv_page_bytes(DType::K8V4, 128, 4, 256, false), 0, 250), true};
     require(plan(b, layers).resident_layers == layers.size(),
-            "Do not stream when weights, committed KV and runtime growth fit measured headroom");
-    b.device_bytes = residency_headroom(11'650'000'000ULL, {WddmMemory{12'200'000'000ULL, 1040 * MiB}}, 0) - reserve;
+            "Keep all layers resident when weights, KV, and both reserves fit");
+    b.device_bytes = available(1040 * MiB);
     const auto p = plan(b, layers);
     require(p.fits && p.resident_layers > 0 && p.resident_layers < layers.size() && p.slots[1],
             "A shrinking DXGI budget must produce a mixed plan");
