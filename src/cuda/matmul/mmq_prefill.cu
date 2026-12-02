@@ -1084,9 +1084,12 @@ void launch_mmq_q4_a_and_q8_a(const BlockQ8_1* x, const BlockQ4_A* w4, const Blo
 }  // namespace matmul
 
 // Prepare exactly the kernels the model's prefill/verification graph can use.
-void prepare_mmq_capture(DType dtype, bool gated) {
+void prepare_mmq_capture(DType dtype, bool gated, bool wide_gated) {
     auto prepare = [&]<typename W> {
         mmq_residency<W>();
+        if constexpr (WeightTileCodec<W>::q5_ka) {
+            if (wide_gated) configure_gated_mmq<W, 64, 128, 2, 1>();
+        }
         if constexpr (WeightTileCodec<W>::segments == 1 || std::is_same_v<W, BlockQ8_A>) {
             if (gated) configure_gated_mmq<W, 64>();
         }

@@ -10,6 +10,7 @@
 #ifdef FUSIONRT_ENABLE_CUDA
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace fusionrt {
 
@@ -30,6 +31,11 @@ int mla_attention_splits(const CostHardware& hw, const DenseGQAConfig& cfg, int 
 }
 
 namespace {
+
+bool wide_gated_mmq_enabled() {
+    const char* setting = std::getenv("FUSIONRT_WIDE_GATED_MMQ");
+    return setting && setting[0] == '1' && setting[1] == '\0';
+}
 
 bool fuse_gqa_projection_bias(const IRNode& node, const CudaDenseGQALayer& layer,
                               const std::vector<int>& last_use, int ni, bool use_fused) {
@@ -73,7 +79,7 @@ const IRNode* gated_mmq_consumer(const MiniGraph& g, const std::vector<int>& las
         down.secondary_weight || down.output_scale != 1.0f) return nullptr;
 
     const int inter = down.input_cols, k = node.input_cols;
-    // The gated kernel and prefill_mmq support the same seven weight formats.
+    // The gated kernel and prefill_mmq use the same weight formats.
     if (inter <= 0 || inter % 32 != 0 || node.output_cols != 2LL * inter || k <= 0 || k % 256 != 0 ||
         !mmq_weight_ready(node.weight, node.output_cols, k) ||
         !mmq_weight_ready(down.weight, down.output_cols, inter)) return nullptr;
@@ -83,12 +89,13 @@ const IRNode* gated_mmq_consumer(const MiniGraph& g, const std::vector<int>& las
 }  // namespace
 void prepare_cuda_ir_capture(const MiniGraph& graph, CudaContext& ctx, int rows, bool use_fused, bool verify) {
     if (rows <= 1 || rows < ctx.mmq_crossover_m()) return;
+    const bool wide_gated = use_fused && !verify && !graph.block_preview && rows >= 256 && wide_gated_mmq_enabled();
     for (const auto& node : graph.nodes) {
         if (!node.alive || (node.output_logits && !verify)) continue;
         if (node.weight && prefill_mmq(node.weight->dtype))
-            cuda_ops::prepare_mmq_capture(node.weight->dtype, use_fused && rows >= 64);
+            cuda_ops::prepare_mmq_capture(node.weight->dtype, use_fused && rows >= 64, wide_gated);
         if (node.secondary_weight && prefill_mmq(node.secondary_weight->dtype))
-            cuda_ops::prepare_mmq_capture(node.secondary_weight->dtype, false);
+            cuda_ops::prepare_mmq_capture(node.secondary_weight->dtype, false, false);
     }
 }
 
@@ -113,6 +120,7 @@ void execute_ir_graph_cuda(
     // Keep the decode packing and reduction order regardless of M/crossover.
     const bool independent_decode = decode_batch != nullptr;
     const bool verify = all_logits && !g.block_preview && !independent_decode;
+    const bool wide_gated = use_fused && !all_logits && !g.block_preview && M > 1 && wide_gated_mmq_enabled();
     const auto valid_id = [&](int id) { return id >= 0 && static_cast<size_t>(id) < g.values.size(); };
     if (M <= 0 || !x_input.data || x_input.backend != Backend::CUDA ||
         x_input.dtype != DType::F32 || !x_input.is_contiguous() ||
@@ -284,7 +292,7 @@ void execute_ir_graph_cuda(
         auto run_gated_mmq = [&] {
             if (!use_fused || independent_decode || is_lm_head || rows <= 1 || rows < ctx.mmq_crossover_m()) return false;
             const auto* down = gated_mmq_consumer(g, last_use, ni, num_nodes, segment);
-            if (!down || down->input_cols > 512) return false;
+            if (!down || (down->input_cols > 512 && !wide_gated)) return false;
             const auto& input = bufs[node.inputs[0]];
             const bool packed = node.op == OpKind::LINEAR && input.dtype == DType::Q8_1;
             if (!input.data || (packed ? reinterpret_cast<uintptr_t>(input.ptr()) % alignof(BlockQ8_1) != 0

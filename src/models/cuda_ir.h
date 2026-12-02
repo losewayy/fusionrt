@@ -13,7 +13,7 @@ namespace fusionrt {
 inline constexpr int kMaxDecodeSplits = 128;
 
 namespace cuda_ops {
-void prepare_mmq_capture(DType dtype, bool gated);
+void prepare_mmq_capture(DType dtype, bool gated, bool wide_gated);
 }  // namespace cuda_ops
 
 struct CudaSpecGraphKey {
