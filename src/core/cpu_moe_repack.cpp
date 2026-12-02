@@ -7,7 +7,6 @@
 #include <map>
 #include <mutex>
 #include <new>
-#include <optional>
 #include <tuple>
 
 namespace fusionrt {
@@ -92,7 +91,7 @@ void repack_block(const uint8_t* src, uint8_t* codes, uint8_t* meta) {
     }
 }
 
-CpuMoeDecodeMatrix pack_rows(CpuWorkers& workers, const uint8_t* input, DType type, size_t blocks,
+CpuMoeRepackedMatrix pack_rows(CpuWorkers& workers, const uint8_t* input, DType type, size_t blocks,
                              size_t rows, size_t stride) {
     if (!rows || rows > std::numeric_limits<size_t>::max() / stride) return {};
     const auto src_block = dtype_type_size(type);
@@ -103,7 +102,7 @@ CpuMoeDecodeMatrix pack_rows(CpuWorkers& workers, const uint8_t* input, DType ty
     constexpr auto alignment = std::align_val_t{kAlignment};
     auto* data = static_cast<uint8_t*>(::operator new(rows * stride, alignment, std::nothrow));
     if (!data) return {};
-    CpuMoeDecodeMatrix result{{data, [](uint8_t* p) { ::operator delete(p, alignment); }}, stride, rows * stride};
+    CpuMoeRepackedMatrix result{{data, [](uint8_t* p) { ::operator delete(p, alignment); }}, stride, rows * stride};
     using Pack = void (*)(const uint8_t*, uint8_t*, uint8_t*);
     Pack pack;
     switch (type) {
@@ -125,73 +124,103 @@ CpuMoeDecodeMatrix pack_rows(CpuWorkers& workers, const uint8_t* input, DType ty
     return result;
 }
 
-template<class Activation, class Dot>
-std::optional<CpuMoeRepackIsa> benchmark_layouts(CpuWorkers& workers, const uint8_t* raw, size_t raw_stride,
-    const CpuMoeDecodeMatrix& packed, size_t rows, int cols, const Activation* x, const std::array<Dot, 3>& dots) {
+struct LayoutChoice {
+    int decode = 0, prefill = 0; // raw, repacked AVX2, repacked VNNI
+    std::array<double, kTileRows> prefill_ns{};
+};
+constexpr std::array layout_isas{CpuMoeRepackIsa::Auto, CpuMoeRepackIsa::Avx2, CpuMoeRepackIsa::Vnni};
+
+template<class Activation, class Dot, class Rows, class Quantize>
+LayoutChoice benchmark_layouts(CpuWorkers& workers, const uint8_t* raw, size_t raw_stride,
+    const CpuMoeRepackedMatrix& packed, size_t channels, int cols, int blocks, Quantize quantize,
+    const std::array<Dot, 3>& dots, const std::array<Rows, 3>& tiles) {
     using Clock = std::chrono::steady_clock;
-    constexpr std::array choices{CpuMoeRepackIsa::Auto, CpuMoeRepackIsa::Avx2, CpuMoeRepackIsa::Vnni};
-    std::array best{Clock::duration::max(), Clock::duration::max(), Clock::duration::max()};
-    if (!dots[0]) return std::nullopt;
-    std::vector<float> out(rows);
-    auto time = [&](int i) {
+    if (!dots[0] || !tiles[0]) return {};
+    std::vector<float> out(channels * kTileRows), x(cols);
+    std::vector<Activation> q(static_cast<size_t>(blocks) * kTileRows);
+    std::array<const Activation*, kTileRows> inputs{};
+    for (int r = 0; r < kTileRows; ++r) {
+        for (int j = 0; j < cols; ++j) x[j] = static_cast<float>((j + 11 * r) % 127 - 63) * 0.03125f;
+        auto* row = q.data() + r * blocks;
+        quantize(x.data(), row, cols);
+        inputs[r] = row;
+    }
+    auto measure = [&](int i, int batch) {
         const auto* data = i ? packed.data.get() : raw;
         const auto stride = i ? packed.stride : raw_stride;
         const auto start = Clock::now();
-        workers.run(static_cast<int64_t>(rows), [&](int64_t begin, int64_t end) {
-            const auto dot = dots[i];
-            for (auto row = begin; row < end; ++row) out[row] = dot(data + row * stride, x, cols);
+        workers.run(static_cast<int64_t>(channels), [&](int64_t begin, int64_t end) {
+            for (auto row = begin; row < end; ++row) {
+                auto* dst = out.data() + row * kTileRows;
+                if (batch == 1) dst[0] = dots[i](data + row * stride, inputs[0], cols);
+                else tiles[i](data + row * stride, inputs.data(), cols, batch, dst);
+            }
         });
-        best[i] = std::min(best[i], Clock::now() - start);
+        return std::chrono::duration<double, std::nano>(Clock::now() - start).count() / channels;
     };
-    // Alternate order to let each layout run both before and after the others.
-    for (int pass = 0; pass < 4; ++pass)
-        for (int j = 0; j < 3; ++j) {
-            const int i = pass % 2 == 0 ? j : 2 - j;
-            if (dots[i]) time(i);
+    auto choose = [&](int batch) {
+        constexpr auto inf = std::numeric_limits<double>::infinity();
+        std::array best{inf, inf, inf};
+        // Rotate order to reduce cache/clock bias; ignore transient worker wakeup stalls.
+        for (int pass = 0; pass < 3; ++pass)
+            for (int j = 0; j < 3; ++j) {
+                const int i = (pass + j) % 3;
+                if (dots[i] && tiles[i]) best[i] = std::min(best[i], measure(i, batch));
+            }
+        const int winner = best[1] < best[2] ? 1 : 2;
+        // Do not allocate a companion plane for a gain within timing noise.
+        const int selected = best[winner] < best[0] * 0.95 ? winner : 0;
+        return std::pair{selected, best[selected]};
+    };
+    const auto [decode, single_ns] = choose(1);
+    const auto [prefill, full_ns] = choose(kTileRows);
+    LayoutChoice result{decode, prefill};
+    result.prefill_ns.back() = full_ns;
+    for (int m = 1; m < kTileRows; ++m) {
+        if (m == 1 && decode == prefill) result.prefill_ns[0] = single_ns;
+        else {
+            // A larger tile should not be priced below a smaller one just due to noise.
+            const auto ns = std::min({measure(prefill, m), measure(prefill, m), measure(prefill, m)});
+            result.prefill_ns[m - 1] = std::min(full_ns, ns);
         }
-    const int faster = best[1] < best[2] ? 1 : 2;
-    // Retain the smaller GGUF layout when the gain is within timing noise.
-    if (!dots[faster] || best[faster] >= best[0] - best[0] / 20) return std::nullopt;
-    return choices[faster];
+        if (m > 1) result.prefill_ns[m - 1] = std::max(result.prefill_ns[m - 2], result.prefill_ns[m - 1]);
+    }
+    return result;
 }
 
-std::optional<CpuMoeRepackIsa> choose_layout(CpuWorkers& workers, DType type, const uint8_t* raw,
-    size_t rows, int cols, size_t stride) {
-    static std::mutex mutex;
-    static std::map<std::tuple<DType, int, int>, std::optional<CpuMoeRepackIsa>> cache;
-    std::lock_guard lock(mutex);
-    const auto key = std::tuple{type, cols, workers.count()};
-    if (const auto it = cache.find(key); it != cache.end()) return it->second;
-    // Bounded sample of the actual matrix, large enough to expose cache and
-    // bandwidth costs rather than only a single hot dot. Never copy it to GPU.
+LayoutChoice choose_layout(CpuWorkers& workers, DType type, const uint8_t* raw, size_t rows, int cols, size_t stride) {
+    // Bounded sample of real weights, not a single hot dot. Cache by shape and worker count.
     constexpr size_t sample_budget = 32 * size_t{1024} * 1024;
-    const auto count = std::min(rows, sample_budget / stride);
-    const auto raw_stride = row_nbytes(type, cols);
-    if (count < static_cast<size_t>(workers.count()) * 32) return std::nullopt;
+    const auto count = std::min({rows, sample_budget / stride, static_cast<size_t>(workers.count()) * 256});
+    if (count < static_cast<size_t>(workers.count()) * 32) return {};
+    static std::mutex mutex;
+    static std::map<std::tuple<DType, int, int, size_t>, LayoutChoice> cache;
+    std::lock_guard lock(mutex);
+    const auto key = std::tuple{type, cols, workers.count(), count};
+    if (const auto it = cache.find(key); it != cache.end()) return it->second;
     const auto packed = pack_rows(workers, raw, type, cols / 256, count, stride);
-    if (!packed.data) return std::nullopt;
-    std::vector<float> x(cols);
-    for (int i = 0; i < cols; ++i) x[i] = static_cast<float>(i % 127 - 63) * 0.03125f;
-    std::optional<CpuMoeRepackIsa> winner;
+    if (!packed.data) return {};
+    const auto raw_stride = row_nbytes(type, cols);
+    constexpr auto avx2 = CpuMoeRepackIsa::Avx2, vnni = CpuMoeRepackIsa::Vnni;
+    LayoutChoice choice;
     if (type == DType::Q4_K) {
-        std::vector<CpuQ8K> q(cols / 256);
-        cpu_moe_quantize_q8(x.data(), q.data(), cols);
-        winner = benchmark_layouts(workers, raw, raw_stride, packed, count, cols, q.data(),
-            std::array{cpu_moe_q8_dot(type), cpu_moe_repacked_q8_dot(type, CpuMoeRepackIsa::Avx2),
-                       cpu_moe_repacked_q8_dot(type, CpuMoeRepackIsa::Vnni)});
+        choice = benchmark_layouts<CpuQ8K>(workers, raw, raw_stride, packed, count, cols, cols / 256, cpu_moe_quantize_q8,
+            std::array{cpu_moe_q8_dot(type), cpu_moe_repacked_q8_dot(type, avx2), cpu_moe_repacked_q8_dot(type, vnni)},
+            std::array{cpu_moe_q8_rows(type), cpu_moe_repacked_q8_rows(type, avx2), cpu_moe_repacked_q8_rows(type, vnni)});
     } else {
-        std::vector<CpuQ8Small> q(cols / 32);
-        cpu_moe_quantize_q8_small(x.data(), q.data(), cols);
-        winner = benchmark_layouts(workers, raw, raw_stride, packed, count, cols, q.data(),
-            std::array{cpu_moe_basis_q8_dot(type), cpu_moe_repacked_small_dot(type, CpuMoeRepackIsa::Avx2),
-                       cpu_moe_repacked_small_dot(type, CpuMoeRepackIsa::Vnni)});
+        auto raw_rows = cpu_moe_vnni_basis_q8_rows(type);
+        if (!raw_rows) raw_rows = cpu_moe_basis_q8_rows(type);
+        choice = benchmark_layouts<CpuQ8Small>(workers, raw, raw_stride, packed, count, cols, cols / 32,
+            cpu_moe_quantize_q8_small,
+            std::array{cpu_moe_basis_q8_dot(type), cpu_moe_repacked_small_dot(type, avx2), cpu_moe_repacked_small_dot(type, vnni)},
+            std::array{raw_rows, cpu_moe_repacked_small_rows(type, avx2), cpu_moe_repacked_small_rows(type, vnni)});
     }
-    cache.emplace(key, winner);
-    return winner;
+    cache.emplace(key, choice);
+    return choice;
 }
 }  // namespace
 
-CpuMoeDecodeMatrix cpu_moe_repack_decode(CpuWorkers& workers, const HostTensor& weights, CpuMoeRepackPolicy policy) {
+CpuMoeRepackedMatrix cpu_moe_prepare_weight(CpuWorkers& workers, const HostTensor& weights, CpuMoeRepackPolicy policy) {
     const auto type = weights.desc.dtype;
     const auto meta_bytes = metadata_bytes(type);
     if (weights.desc.ndim == 0 || weights.bytes().empty() || !meta_bytes ||
@@ -202,14 +231,15 @@ CpuMoeDecodeMatrix cpu_moe_repack_decode(CpuWorkers& workers, const HostTensor& 
     const auto input = weights.payload();
     const auto rows = input.size() / row_nbytes(type, cols);
     const auto stride = detail::checked_align_up(blocks * (kCodes + meta_bytes), kAlignment);
-    auto isa = CpuMoeRepackIsa::Auto;
-    if (policy == CpuMoeRepackPolicy::IfFaster) {
-        const auto select = choose_layout(workers, type, input.data(), rows, static_cast<int>(cols), stride);
-        if (!select) return {};
-        isa = *select;
-    }
-    auto result = pack_rows(workers, input.data(), type, blocks, rows, stride);
-    result.isa = isa;
+    if (policy == CpuMoeRepackPolicy::Always) return pack_rows(workers, input.data(), type, blocks, rows, stride);
+    const auto choice = choose_layout(workers, type, input.data(), rows, static_cast<int>(cols), stride);
+    auto result = choice.decode || choice.prefill ? pack_rows(workers, input.data(), type, blocks, rows, stride)
+                                                 : CpuMoeRepackedMatrix{};
+    result.pack_decode = choice.decode != 0;
+    result.pack_prefill = choice.prefill != 0;
+    result.decode_isa = layout_isas[choice.decode];
+    result.prefill_isa = layout_isas[choice.prefill];
+    if (!result.pack_prefill || result.data) result.prefill_ns = choice.prefill_ns;
     return result;
 }
 }  // namespace fusionrt

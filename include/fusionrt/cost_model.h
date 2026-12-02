@@ -757,15 +757,17 @@ inline int select_decode_splits(const CostHardware& hw, int kv_len, int blocks_p
 
 enum class ColdExpertPath { CpuInPlace, PcieStream };
 
-inline ColdExpertPath select_cold_expert_path(const CostHardware& hw, size_t expert_bytes, int cpu_passes = 1) {
-    if (expert_bytes == 0 || cpu_passes <= 0 || hw.cpu_q4_gemv_gbps <= 0 || hw.pcie_h2d_gbps <= 0 || hw.hbm_bw_gbps <= 0) {
+inline ColdExpertPath select_cold_expert_path_by_time(const CostHardware& hw, size_t expert_bytes, double cpu_ns) {
+    if (!expert_bytes || !(cpu_ns > 0) || hw.pcie_h2d_gbps <= 0 || hw.hbm_bw_gbps <= 0)
         return ColdExpertPath::CpuInPlace;
-    }
     const double bytes = static_cast<double>(expert_bytes);
-    const double cpu_s = cpu_passes * bytes / (hw.cpu_q4_gemv_gbps * 1e9);
-    const double pcie_s = hw.pcie_latency_us * 1e-6 + bytes / (hw.pcie_h2d_gbps * 1e9) +
-                          bytes / (hw.hbm_bw_gbps * 1e9);
-    return pcie_s < cpu_s ? ColdExpertPath::PcieStream : ColdExpertPath::CpuInPlace;
+    const double pcie_ns = hw.pcie_latency_us * 1000 + bytes / hw.pcie_h2d_gbps + bytes / hw.hbm_bw_gbps;
+    return pcie_ns < cpu_ns ? ColdExpertPath::PcieStream : ColdExpertPath::CpuInPlace;
+}
+
+inline ColdExpertPath select_cold_expert_path(const CostHardware& hw, size_t expert_bytes, int cpu_passes = 1) {
+    const double cpu_ns = hw.cpu_q4_gemv_gbps > 0 ? cpu_passes * double(expert_bytes) / hw.cpu_q4_gemv_gbps : 0.;
+    return select_cold_expert_path_by_time(hw, expert_bytes, cpu_ns);
 }
 
 }  // namespace fusionrt

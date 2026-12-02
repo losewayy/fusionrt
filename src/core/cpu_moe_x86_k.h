@@ -3,6 +3,7 @@
 #include "cpu_moe_repack.h"
 #include "fusionrt/weight_codec.h"
 #include <array>
+#include <bit>
 #include <immintrin.h>
 #include <utility>
 
@@ -391,6 +392,43 @@ struct ThreeBitDecode256 {
     }
 };
 
+// MSVC may outline the group body when it is a capturing lambda. Keep the
+// weight vectors and the four independent accumulators in the block loop.
+#if defined(_MSC_VER)
+#define FUSIONRT_MOE_INLINE __forceinline
+#else
+#define FUSIONRT_MOE_INLINE inline __attribute__((always_inline))
+#endif
+
+FUSIONRT_MOE_INLINE float repacked_half(const uint8_t* p) {
+    const uint32_t h = codec_detail::le16(p);
+    const uint32_t value = h & 0x7fffu;
+    // Convert half subnormals exactly; preserve signed zero and NaN payloads.
+    const uint32_t mag = value < 0x400u ? std::bit_cast<uint32_t>(static_cast<float>(value) * 0x1p-24f)
+        : (value << 13) + (value < 0x7c00u ? 0x38000000u : 0x70000000u);
+    return std::bit_cast<float>(mag | ((h & 0x8000u) << 16));
+}
+
+template<DType Type, class Decode, int Rows, int First>
+FUSIONRT_MOE_INLINE void three_bit_q8_four(const uint8_t* w, const CpuQ8Small* const* input,
+                                          int block, __m128i scales, float d, __m256 (&accum)[Rows]) {
+    const auto weights = Decode::template load<First>(w);
+    const auto sw = three_bit_scale4<Type, First>(scales, d);
+    for (int r = 0; r < Rows; ++r) {
+        const auto* x = input[r] + 8 * block + First;
+        const auto ax = activation_scales(x);
+        const auto sums = Decode::dot4(weights, x);
+        if constexpr (Type == DType::Q3_K) {
+            const auto sx = _mm256_insertf128_ps(_mm256_castps128_ps256(ax), ax, 1);
+            accum[r] = _mm256_add_ps(accum[r], _mm256_mul_ps(_mm256_mul_ps(sw, sx), _mm256_cvtepi32_ps(sums)));
+        } else {
+            const auto part = _mm_mul_ps(_mm_mul_ps(sw, ax), sum_group_halves(sums));
+            if constexpr (First == 0) accum[r] = _mm256_insertf128_ps(accum[r], _mm_add_ps(_mm256_castps256_ps128(accum[r]), part), 0);
+            else accum[r] = _mm256_insertf128_ps(accum[r], _mm_add_ps(_mm256_extractf128_ps(accum[r], 1), part), 1);
+        }
+    }
+}
+
 template<DType Type, class Decode, int Rows, bool Repacked = false>
 void three_bit_q8_rows(const uint8_t* w, const CpuQ8Small* const* input, int cols, float* result) {
     using Basis = IntegerWeightBasis<Type>;
@@ -402,32 +440,16 @@ void three_bit_q8_rows(const uint8_t* w, const CpuQ8Small* const* input, int col
         // IQ3_XXS's scales are (2*s+1)/4, and binary16 times the small
         // integer scales is exactly representable in FP32 in all three formats.
         const auto* scale_base = Repacked ? meta : w + (q3k ? 108 : 0);
-        const float d = codec_detail::half(scale_base) * (Type == DType::IQ3_XXS ? 0.25f : 1.f);
+        const float d = (Repacked ? repacked_half(scale_base) : codec_detail::half(scale_base)) *
+            (Type == DType::IQ3_XXS ? 0.25f : 1.f);
         const auto scales = [&] {
             if constexpr (!Repacked) return three_bit_scales<Type>(w);
             else if constexpr (q3k) return _mm_loadu_si128(reinterpret_cast<const __m128i*>(meta + 2));
             else return _mm_loadl_epi64(reinterpret_cast<const __m128i*>(meta + 2));
         }();
         if constexpr (Repacked) meta += cpu_moe_repack::metadata_bytes(Type);
-        const auto group4 = [&]<int First> {
-            const auto weights = Decode::template load<First>(w);
-            const auto sw = three_bit_scale4<Type, First>(scales, d);
-            for (int r = 0; r < Rows; ++r) {
-                const auto* x = input[r] + 8 * block + First;
-                const auto ax = activation_scales(x);
-                const auto sums = Decode::dot4(weights, x);
-                if constexpr (q3k) {
-                    const auto sx = _mm256_insertf128_ps(_mm256_castps128_ps256(ax), ax, 1);
-                    accum[r] = _mm256_add_ps(accum[r], _mm256_mul_ps(_mm256_mul_ps(sw, sx), _mm256_cvtepi32_ps(sums)));
-                } else {
-                    const auto part = _mm_mul_ps(_mm_mul_ps(sw, ax), sum_group_halves(sums));
-                    if constexpr (First == 0) accum[r] = _mm256_insertf128_ps(accum[r], _mm_add_ps(_mm256_castps256_ps128(accum[r]), part), 0);
-                    else accum[r] = _mm256_insertf128_ps(accum[r], _mm_add_ps(_mm256_extractf128_ps(accum[r], 1), part), 1);
-                }
-            }
-        };
-        group4.template operator()<0>();
-        group4.template operator()<4>();
+        three_bit_q8_four<Type, Decode, Rows, 0>(w, input, block, scales, d, accum);
+        three_bit_q8_four<Type, Decode, Rows, 4>(w, input, block, scales, d, accum);
     }
     for (int r = 0; r < Rows; ++r) result[r] = reduce_three_bit(accum[r]);
 }

@@ -849,7 +849,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             cpu_up_w, cpu_down_w, cpu_indices, host_weights, gpu_E, mapping ? 0 : base, M, K, host_x, host_out,
             cpu_mode, geglu,
             cpu_gate_scale.bytes().empty() ? nullptr : cpu_gate_scale.data<float>(),
-            cpu_up_scale.bytes().empty() ? nullptr : cpu_up_scale.data<float>(), mapping, cpu_decode_w.get());
+            cpu_up_scale.bytes().empty() ? nullptr : cpu_up_scale.data<float>(), mapping, cpu_prepared_w.get());
         cold_cpu_routes = cold;
         if (calibrate && cold > 0) {
             const double elapsed_ns = std::chrono::duration<double, std::nano>(Clock::now() - compute_start).count();

@@ -243,11 +243,12 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
     if (ctx.cpu_moe_q8() && resident < experts) {
         auto& workers = ctx.cpu_workers();
         constexpr auto policy = CpuMoeRepackPolicy::IfFaster;
-        CpuMoeDecodeWeights decode{cpu_moe_repack_decode(workers, layer.cpu_gate_up_w, policy),
-                                   cpu_moe_repack_decode(workers, layer.cpu_up_w, policy),
-                                   cpu_moe_repack_decode(workers, layer.cpu_down_w, policy)};
-        if (decode.gate.data || decode.up.data || decode.down.data)
-            layer.cpu_decode_w = std::make_shared<CpuMoeDecodeWeights>(std::move(decode));
+        CpuMoePreparedWeights weights{cpu_moe_prepare_weight(workers, layer.cpu_gate_up_w, policy),
+                                      cpu_moe_prepare_weight(workers, layer.cpu_up_w, policy),
+                                      cpu_moe_prepare_weight(workers, layer.cpu_down_w, policy)};
+        const auto prepared = [](const CpuMoeRepackedMatrix& p) { return p.data || p.has_prefill_cost(); };
+        if (prepared(weights.gate) || prepared(weights.up) || prepared(weights.down))
+            layer.cpu_prepared_w = std::make_shared<CpuMoePreparedWeights>(std::move(weights));
     }
 }
 
@@ -1092,8 +1093,8 @@ void CudaModelWeights::inspect_cuda(CudaContext& ctx, ModelMemory& result) const
                &l.gate_proj, &l.up_proj, &l.down_proj});
     }
     for (const auto& l : moe_layers_) {
-        if (l.cpu_decode_w) {
-            const auto& w = *l.cpu_decode_w;
+        if (l.cpu_prepared_w) {
+            const auto& w = *l.cpu_prepared_w;
             result.host_weight_bytes += w.gate.bytes + w.up.bytes + w.down.bytes;
         }
         count({&l.norm_w, &l.router_w, &l.router_bias, &l.gpu_gate_up_w, &l.gpu_up_w, &l.gpu_down_w,

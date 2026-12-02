@@ -1,32 +1,53 @@
 #pragma once
 
 #include "cpu_moe.h"
+#include <array>
 
 namespace fusionrt {
 
 enum class CpuMoeRepackIsa { Auto, Avx2, Vnni };
 enum class CpuMoeRepackPolicy { Always, IfFaster };
 
+namespace cpu_moe_repack {
+// The outer GEMM iterates over any number of these tiles (including tails).
+inline constexpr int kTileRows = 4;
+}
+
 // CPU-only companion to the GGUF tensor. Each row starts on a cache line and
 // contains a contiguous nibble plane followed by compact integer/FP16 metadata.
 // The original tensor remains valid for GPU uploads, paging and FP32 fallback.
-struct CpuMoeDecodeMatrix {
+struct CpuMoeRepackedMatrix {
     std::shared_ptr<const uint8_t> data;
     size_t stride = 0, bytes = 0;
-    CpuMoeRepackIsa isa = CpuMoeRepackIsa::Auto;
+    CpuMoeRepackIsa decode_isa = CpuMoeRepackIsa::Auto;
+    CpuMoeRepackIsa prefill_isa = CpuMoeRepackIsa::Auto;
+    bool pack_decode = true, pack_prefill = true;
+    // All-worker elapsed nanoseconds per weight row, indexed by activation tile size - 1.
+    // Also retained when raw GGUF wins and the packed allocation is discarded.
+    std::array<double, cpu_moe_repack::kTileRows> prefill_ns{};
 
+    bool use_packed(bool decode) const { return data && (decode ? pack_decode : pack_prefill); }
+    CpuMoeRepackIsa isa(bool decode) const { return decode ? decode_isa : prefill_isa; }
+    bool has_prefill_cost() const { return prefill_ns.back() > 0.; }
+    double prefill_time_ns(int batch, int channels) const {
+        constexpr int tile = cpu_moe_repack::kTileRows;
+        const int tail = batch % tile;
+        return channels * ((batch / tile) * prefill_ns.back() + (tail ? prefill_ns[tail - 1] : 0.0));
+    }
     const uint8_t* row(size_t i) const { return data.get() + i * stride; }
 };
 
-struct CpuMoeDecodeWeights {
-    CpuMoeDecodeMatrix gate, up, down;
+struct CpuMoePreparedWeights {
+    CpuMoeRepackedMatrix gate, up, down;
 };
 
-CpuMoeDecodeMatrix cpu_moe_repack_decode(CpuWorkers& workers, const HostTensor& weights,
-                                        CpuMoeRepackPolicy policy = CpuMoeRepackPolicy::Always);
+CpuMoeRepackedMatrix cpu_moe_prepare_weight(CpuWorkers& workers, const HostTensor& weights,
+                                           CpuMoeRepackPolicy policy = CpuMoeRepackPolicy::Always);
 
 CpuMoeQ8SmallDot cpu_moe_repacked_small_dot(DType type, CpuMoeRepackIsa isa = CpuMoeRepackIsa::Auto);
 CpuMoeQ8Dot cpu_moe_repacked_q8_dot(DType type, CpuMoeRepackIsa isa = CpuMoeRepackIsa::Auto);
+CpuMoeQ8SmallRows cpu_moe_repacked_small_rows(DType type, CpuMoeRepackIsa isa = CpuMoeRepackIsa::Auto);
+CpuMoeQ8Rows cpu_moe_repacked_q8_rows(DType type, CpuMoeRepackIsa isa = CpuMoeRepackIsa::Auto);
 
 namespace cpu_moe_repack {
 inline constexpr int kCodes = 128;
@@ -63,5 +84,9 @@ CpuMoeQ8SmallDot avx2_small_dot(DType type);
 CpuMoeQ8SmallDot vnni_small_dot(DType type);
 CpuMoeQ8Dot avx2_q8_dot(DType type);
 CpuMoeQ8Dot vnni_q8_dot(DType type);
+CpuMoeQ8SmallRows avx2_small_rows(DType type);
+CpuMoeQ8SmallRows vnni_small_rows(DType type);
+CpuMoeQ8Rows avx2_q8_rows(DType type);
+CpuMoeQ8Rows vnni_q8_rows(DType type);
 }  // namespace cpu_moe_repack
 }  // namespace fusionrt

@@ -1,10 +1,15 @@
 #include "../src/core/cpu_moe_repack.h"
+#include "fusionrt/cost_model.h"
 #include "fusionrt/weight_codec.h"
 
 #include <array>
 #include <bit>
+#include <chrono>
+#include <cmath>
+#include <iomanip>
 #include <iostream>
 #include <random>
+#include <string_view>
 
 using namespace fusionrt;
 
@@ -44,7 +49,7 @@ void test_dots(CpuWorkers& workers, std::mt19937& rng, DType type, int cols) {
     constexpr int count = 19;
     auto weights = fixture({count, cols}, type, rng);
     const auto raw_stride = row_nbytes(type, cols);
-    const auto packed = cpu_moe_repack_decode(workers, weights);
+    const auto packed = cpu_moe_prepare_weight(workers, weights);
     const auto k = cpu_moe_repacked_q8_dot(type);
     const auto small = cpu_moe_repacked_small_dot(type);
     if (!k && !small) {
@@ -88,47 +93,245 @@ void test_dots(CpuWorkers& workers, std::mt19937& rng, DType type, int cols) {
     }
 }
 
+constexpr int tile_rows = cpu_moe_repack::kTileRows;
+constexpr std::array isas{CpuMoeRepackIsa::Avx2, CpuMoeRepackIsa::Vnni};
+
+template<class Q>
+struct Projection {
+    using Dot = float (*)(const uint8_t*, const Q*, int);
+    using Rows = void (*)(const uint8_t*, const Q* const*, int, int, float*);
+    Dot raw_dot;
+    Rows raw_rows;
+    Dot (*dot)(DType, CpuMoeRepackIsa);
+    Rows (*rows)(DType, CpuMoeRepackIsa);
+    void (*quantize)(const float*, Q*, int);
+    int blocks;
+};
+
+template<class Run>
+void with_projection(DType type, int cols, Run run) {
+    if (type == DType::Q4_K) {
+        run(Projection<CpuQ8K>{cpu_moe_q8_dot(type), cpu_moe_q8_rows(type), cpu_moe_repacked_q8_dot,
+            cpu_moe_repacked_q8_rows, cpu_moe_quantize_q8, cols / 256});
+    } else {
+        auto raw = cpu_moe_vnni_basis_q8_rows(type);
+        if (!raw) raw = cpu_moe_basis_q8_rows(type);
+        run(Projection<CpuQ8Small>{cpu_moe_basis_q8_dot(type), raw, cpu_moe_repacked_small_dot,
+            cpu_moe_repacked_small_rows, cpu_moe_quantize_q8_small, cols / 32});
+    }
+}
+
+template<class Q>
+void project(CpuWorkers& workers, const uint8_t* w, size_t stride, const std::vector<const Q*>& x,
+             int m, int n, int k, typename Projection<Q>::Dot dot, typename Projection<Q>::Rows tile, float* y) {
+    workers.run(n, [&](int64_t begin, int64_t end) {
+        const int step = tile ? tile_rows : 1;
+        for (int r = 0; r < m; r += step) {
+            const int count = std::min(step, m - r);
+            for (auto c = begin; c < end; ++c) {
+                const auto* codes = w + c * stride;
+                if (count == 1) y[static_cast<size_t>(r) * n + c] = dot(codes, x[r], k);
+                else {
+                    float out[tile_rows];
+                    tile(codes, x.data() + r, k, count, out);
+                    for (int i = 0; i < count; ++i) y[static_cast<size_t>(r + i) * n + c] = out[i];
+                }
+            }
+        }
+    });
+}
+
+void fill_activations(std::vector<float>& x, std::mt19937& rng) {
+    for (auto& a : x) a = static_cast<float>(static_cast<int>(rng() % 2049) - 1024) / 937.f;
+}
+
+template<DType Type>
+void dequantize(const HostTensor& raw, float* out, int n, int k) {
+    const auto* p = raw.bytes().data();
+    for (int i = 0; i < n * k; i += 256, p += dtype_type_size(Type)) {
+        for (int j = 0; j < 256; ++j) out[i + j] = IntegerWeightBasis<Type>::value(p, j);
+    }
+}
+
+void test_gemm(CpuWorkers& workers, std::mt19937& rng, DType type) {
+    constexpr int n = 37, k = 768, max_m = 64;
+    const auto raw = fixture({n, k}, type, rng);
+    const auto stride = row_nbytes(type, k);
+    const auto packed = cpu_moe_prepare_weight(workers, raw);
+    if (!packed.data) return;
+    std::vector<float> x(max_m * k), w(n * k), y(max_m * n), exact(max_m * n);
+    fill_activations(x, rng);
+    std::fill_n(x.data(), k, 0.f);
+    std::fill_n(x.data() + 2 * k + 32, 256, 0.f);
+    switch (type) {
+        case DType::IQ3_XXS: dequantize<DType::IQ3_XXS>(raw, w.data(), n, k); break;
+        case DType::IQ3_S: dequantize<DType::IQ3_S>(raw, w.data(), n, k); break;
+        case DType::IQ4_XS: dequantize<DType::IQ4_XS>(raw, w.data(), n, k); break;
+        case DType::Q3_K: dequantize<DType::Q3_K>(raw, w.data(), n, k); break;
+        case DType::Q4_K: dequantize<DType::Q4_K>(raw, w.data(), n, k); break;
+        default: throw std::logic_error("Unexpected GEMM test codec");
+    }
+    with_projection(type, k, [&]<class Q>(Projection<Q> p) {
+        std::vector<Q> q(max_m * p.blocks);
+        std::vector<const Q*> inputs(max_m);
+        for (int r = 0; r < max_m; ++r) {
+            auto* dst = q.data() + r * p.blocks;
+            p.quantize(x.data() + r * k, dst, k);
+            inputs[r] = dst;
+        }
+        project(workers, raw.bytes().data(), stride, inputs, max_m, n, k, p.raw_dot, nullptr, exact.data());
+        for (auto isa : isas) {
+            const auto dot = p.dot(type, isa);
+            if (!dot) continue;
+            const auto rows = p.rows(type, isa);
+            require(rows != nullptr, "missing repacked tile kernel");
+            project(workers, packed.data.get(), packed.stride, inputs, max_m, n, k, dot, nullptr, y.data());
+            for (int i = 0; i < max_m * n; ++i) equal(y[i], exact[i]);
+            for (int m : {1, 2, 3, 4, 5, 7, 16, 32, 64}) {
+                project(workers, packed.data.get(), packed.stride, inputs, m, n, k, dot, rows, y.data());
+                for (int i = 0; i < m * n; ++i) equal(y[i], exact[i]);
+            }
+        }
+        double squared_error = 0., squared_ref = 0.;
+        for (int r = 0; r < max_m; ++r) for (int c = 0; c < n; ++c) {
+            double ref = 0.;
+            for (int j = 0; j < k; ++j) ref += double(w[c * k + j]) * x[r * k + j];
+            const double err = y[r * n + c] - ref;
+            squared_error += err * err;
+            squared_ref += ref * ref;
+        }
+        // A raw GGUF/FP32 dot uses unquantized activations; Q8 rounding is lossy.
+        require(std::sqrt(squared_error / squared_ref) < 0.012, "repacked GEMM exceeds FP32 error budget");
+    });
+}
+
 void test_layer(CpuWorkers& workers, std::mt19937& rng, bool fused, bool mapped_slots) {
     constexpr int hidden = 512, inter = 256, experts = 4, top_k = 3;
     const int host_first = mapped_slots ? 0 : 1;
     auto gate = fixture({experts - host_first, fused ? 2 * inter : inter, hidden}, DType::IQ3_XXS, rng);
     auto up = fused ? HostTensor{} : fixture({experts - host_first, inter, hidden}, DType::Q4_K, rng);
     auto down = fixture({experts - host_first, hidden, inter}, DType::IQ4_XS, rng);
-    CpuMoeDecodeWeights decode{cpu_moe_repack_decode(workers, gate), cpu_moe_repack_decode(workers, up),
-                               cpu_moe_repack_decode(workers, down)};
+    CpuMoePreparedWeights decode{cpu_moe_prepare_weight(workers, gate), cpu_moe_prepare_weight(workers, up),
+                               cpu_moe_prepare_weight(workers, down)};
     constexpr auto policy = CpuMoeRepackPolicy::IfFaster;
-    CpuMoeDecodeWeights tuned{cpu_moe_repack_decode(workers, gate, policy), cpu_moe_repack_decode(workers, up, policy),
-                              cpu_moe_repack_decode(workers, down, policy)};
-    int32_t ids[] = {2, 0, 3, 1, 2, 3};
-    int32_t mapping[] = {-1, -1, 0, -1};
-    float routes[] = {0.25f, 0.5f, 0.25f, 0.35f, 0.25f, 0.4f};
-    std::array<float, 2 * hidden> x, out, reference;
-    for (auto& a : x) a = static_cast<float>(static_cast<int>(rng() % 1000) - 500) / 777.f;
+    CpuMoePreparedWeights tuned{cpu_moe_prepare_weight(workers, gate, policy), cpu_moe_prepare_weight(workers, up, policy),
+                              cpu_moe_prepare_weight(workers, down, policy)};
+    CpuMoePreparedWeights mixed = decode;
+    mixed.gate.pack_prefill = false;
+    mixed.down.pack_decode = false;
+    constexpr int max_m = 64;
+    constexpr int32_t mapping[] = {-1, -1, 0, -1};
+    std::array<int32_t, max_m * top_k> ids{};
+    std::array<float, max_m * top_k> routes{};
+    for (int r = 0; r < max_m; ++r) {
+        ids[r * top_k] = r % 2 == 0 ? 2 : 1;
+        ids[r * top_k + 1] = 0;
+        ids[r * top_k + 2] = 3;
+        for (int j = 0; j < top_k; ++j) routes[r * top_k + j] = (3 + (r + j) % 11) / 32.f;
+        // Some tokens have no cold entries after staging/remapping.
+        if (r % 7 == 6) std::fill_n(ids.data() + r * top_k, top_k, -1);
+    }
+    std::vector<float> x(max_m * hidden), out(x.size()), reference(x.size());
+    fill_activations(x, rng);
     CpuMoeWorkspace work;
-    for (int rows : {1, 2}) {
+    for (int rows : {1, 2, 4, 16, 64}) {
         for (auto mode : {CpuMoeMode::ParallelQ8, CpuMoeMode::ParallelF32}) {
-            const auto run = [&](const CpuMoeDecodeWeights* repacked, float* y) {
-                return cpu_moe_accumulate_layer(&workers, work, gate, up, down, ids, routes, 1, host_first,
+            const auto run = [&](const CpuMoePreparedWeights* repacked, float* y) {
+                return cpu_moe_accumulate_layer(&workers, work, gate, up, down, ids.data(), routes.data(), 1, host_first,
                     rows, top_k, x.data(), y, mode, false, nullptr, nullptr, mapped_slots ? mapping : nullptr, repacked);
             };
             const int expected_count = run(nullptr, reference.data());
             require(expected_count >= 2, "missing cold routes in fixture");
-            for (const auto* prepared : {&decode, &tuned}) {
+            for (const auto* prepared : {&decode, &mixed, &tuned}) {
                 require(run(prepared, out.data()) == expected_count, "repacked routing differs");
                 for (int i = 0; i < rows * hidden; ++i) equal(out[i], reference[i]);
             }
         }
     }
 }
+void test_crossover() {
+    CpuMoeRepackedMatrix plane;
+    plane.prefill_ns = {6., 8., 11., 13.};
+    require(plane.prefill_time_ns(7, 1024) == 24 * 1024., "wrong CPU full/tail cost");
+    CostHardware hw;
+    hw.pcie_h2d_gbps = 16.;
+    hw.hbm_bw_gbps = 512.;
+    hw.pcie_latency_us = 5.;
+    constexpr size_t bytes = 512 * 1024;
+    require(select_cold_expert_path_by_time(hw, bytes, plane.prefill_time_ns(4, 1024)) == ColdExpertPath::CpuInPlace,
+            "fast packed tile should stay on CPU");
+    require(select_cold_expert_path_by_time(hw, bytes, plane.prefill_time_ns(16, 1024)) == ColdExpertPath::PcieStream,
+            "larger group should cross over with sufficient PCIe bandwidth");
+}
+
+void benchmark(int threads) {
+    CpuWorkers workers(threads, true);
+    constexpr int n = 8192, k = 4096, max_m = 32;
+    std::mt19937 rng(4217);
+    std::vector<float> x(max_m * k), output(max_m * n);
+    fill_activations(x, rng);
+    std::cout << "CPU projection benchmark: workers=" << workers.count() << " N=" << n << " K=" << k
+              << " (median of 7, activation quantization excluded)\n"
+              << "dtype M path ms weight-GB/s GFLOP/s vs-repacked-GEMV\n";
+    for (auto type : {DType::IQ3_XXS, DType::Q3_K, DType::Q4_K}) {
+        const auto raw = fixture({n, k}, type, rng);
+        const auto packed = cpu_moe_prepare_weight(workers, raw);
+        require(packed.data != nullptr, "No SIMD repack support on benchmark host");
+        with_projection(type, k, [&]<class Q>(Projection<Q> p) {
+            const auto packed_dot = p.dot(type, CpuMoeRepackIsa::Auto);
+            const auto packed_rows = p.rows(type, CpuMoeRepackIsa::Auto);
+            std::vector<Q> q(max_m * p.blocks);
+            std::vector<const Q*> inputs(max_m);
+            for (int r = 0; r < max_m; ++r) {
+                auto* dst = q.data() + r * p.blocks;
+                p.quantize(x.data() + r * k, dst, k);
+                inputs[r] = dst;
+            }
+            for (int m : {16, 32}) {
+                using Clock = std::chrono::steady_clock;
+                const auto raw_stride = row_nbytes(type, k);
+                const auto run = [&](int path) {
+                    if (path == 0) project(workers, packed.data.get(), packed.stride, inputs, m, n, k, packed_dot, nullptr, output.data());
+                    else if (path == 1) project(workers, packed.data.get(), packed.stride, inputs, m, n, k, packed_dot, packed_rows, output.data());
+                    else project(workers, raw.bytes().data(), raw_stride, inputs, m, n, k, p.raw_dot, p.raw_rows, output.data());
+                };
+                constexpr std::array paths{"repacked-GEMV", "repacked-GEMM", "raw-GEMM"};
+                std::array<std::array<double, 7>, paths.size()> times{};
+                for (int path = 0; path < 3; ++path) run(path);
+                for (int pass = 0; pass < 7; ++pass) for (int j = 0; j < 3; ++j) {
+                    const int path = (pass + j) % 3;
+                    const auto start = Clock::now();
+                    run(path);
+                    times[path][pass] = std::chrono::duration<double>(Clock::now() - start).count();
+                }
+                for (auto& samples : times) std::sort(samples.begin(), samples.end());
+                for (int path = 0; path < 3; ++path) {
+                    const double seconds = times[path][3];
+                    // Logical bytes of weights scanned per tile, not DDR bus traffic.
+                    const auto bytes = n * (path == 2 ? raw_stride : packed.stride) * (path == 0 ? m : m / tile_rows);
+                    std::cout << dtype_name(type) << ' ' << m << ' ' << paths[path] << ' '
+                              << std::fixed << std::setprecision(2) << seconds * 1000 << ' ' << bytes / seconds / 1e9 << ' '
+                              << 2.0 * m * n * k / seconds / 1e9 << ' ' << times[0][3] / seconds << "x\n";
+                }
+            }
+        });
+    }
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc > 1 && std::string_view(argv[1]) == "--bench") {
+            benchmark(argc > 2 ? std::stoi(argv[2]) : 0);
+            return 0;
+        }
         CpuWorkers workers(3);
         std::mt19937 rng(601);
         for (auto type : formats) {
             for (int cols : {256, 768, 2048}) test_dots(workers, rng, type, cols);
+            test_gemm(workers, rng, type);
         }
+        test_crossover();
         test_layer(workers, rng, true, false);
         test_layer(workers, rng, false, true);
         std::cout << "CPU repack parity: AVX2=" << (cpu_moe_repacked_q8_dot(DType::Q4_K, CpuMoeRepackIsa::Avx2) != nullptr)

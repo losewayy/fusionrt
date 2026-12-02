@@ -3,6 +3,7 @@
 #include "cuda_dispatch.h"
 #include "cuda_moe_plan.h"
 #include "cuda_tile_copy.h"
+#include "../core/cpu_moe_repack.h"
 #include "fusionrt/cost_model.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -35,7 +36,7 @@ inline size_t streamed_expert_stride(const CudaSparseMoELayer& layer, const Cuda
                                      int rows, int minimum_rows) {
     const auto& hw = ctx.cost_hardware();
     if (rows < minimum_rows || layer.cfg.gpu_resident_experts >= layer.cfg.num_experts ||
-        !ctx.cpu_moe_q8() || hw.pcie_h2d_gbps <= 0 || hw.cpu_q4_gemv_gbps <= 0 || hw.hbm_bw_gbps <= 0 ||
+        !ctx.cpu_moe_q8() || hw.pcie_h2d_gbps <= 0 || hw.hbm_bw_gbps <= 0 ||
         layer.gate_scale.data || layer.up_scale.data ||
         !layer.cpu_gate_scale.bytes().empty() || !layer.cpu_up_scale.bytes().empty()) return 0;
 
@@ -89,13 +90,31 @@ inline std::vector<int32_t> stream_expert_groups(CudaContext& ctx, const CudaSpa
     std::vector<int> offsets(experts + 1);
     for (int expert : ids) if (is_cold(expert)) ++offsets[expert + 1];
     const auto& hw = ctx.cost_hardware();
+    const auto* prepared = layer.cpu_prepared_w.get();
+    const std::array<const CpuMoeRepackedMatrix*, 3> planes{
+        prepared ? &prepared->gate : nullptr, prepared ? &prepared->up : nullptr,
+        prepared ? &prepared->down : nullptr};
+    const auto cpu_time = [&](int count) {
+        const auto passes = cost_detail::ceil_div(count, cpu_moe_repack::kTileRows);
+        double ns = 0;
+        for (size_t i = 0; i < host.size(); ++i) {
+            if (!gpu[i].ndim) continue;
+            if (planes[i] && planes[i]->has_prefill_cost()) {
+                ns += planes[i]->prefill_time_ns(count, static_cast<int>(gpu[i].shape[0]));
+            } else if (hw.cpu_q4_gemv_gbps > 0.0) {
+                // Preserve the bandwidth estimate for formats without CPU tile measurements.
+                ns += passes * double(gpu[i].nbytes()) / hw.cpu_q4_gemv_gbps;
+            } else {
+                return 0.0; // Incomplete calibration: keep the expert on CPU.
+            }
+        }
+        return ns;
+    };
     int largest = 0;
     for (int expert = 0; expert < experts; ++expert) {
         const int count = offsets[expert + 1];
-        // CPU GEMV groups up to four input rows per weight fetch.
-        const int cpu_passes = static_cast<int>(cost_detail::ceil_div(count, 4));
         const bool stream = count >= minimum_rows &&
-            select_cold_expert_path(hw, weight_stride, cpu_passes) == ColdExpertPath::PcieStream;
+            select_cold_expert_path_by_time(hw, weight_stride, cpu_time(count)) == ColdExpertPath::PcieStream;
         offsets[expert + 1] = offsets[expert] + (stream ? count : 0);
         largest = std::max(largest, stream ? count : 0);
     }

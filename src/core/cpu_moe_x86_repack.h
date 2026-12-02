@@ -21,100 +21,139 @@ inline __m256i load_codes(const uint8_t* w) {
     return _mm256_load_si256(reinterpret_cast<const __m256i*>(w));
 }
 
-template<DType Type, bool Vnni>
-struct RepackedDecode256 {
-    template<int First>
-    static auto load(const uint8_t* w) {
-        const auto table = _mm256_broadcastsi128_si256(_mm_loadu_si128(
-            reinterpret_cast<const __m128i*>(nibble_grid<Type>())));
-        const auto lo = load_codes(w + First * 16), hi = load_codes(w + (First + 2) * 16);
-        return std::array{_mm256_shuffle_epi8(table, nibbles<false>(lo)), _mm256_shuffle_epi8(table, nibbles<true>(lo)),
-            _mm256_shuffle_epi8(table, nibbles<false>(hi)), _mm256_shuffle_epi8(table, nibbles<true>(hi))};
-    }
-
-    template<class Groups>
-    static __m256i dot4(const Groups& w, const CpuQ8Small* x) {
-        const auto dot = [&](int g) {
-            return dot_three_bit<Vnni>(_mm256_abs_epi8(w[g]), _mm256_sign_epi8(load_bytes(x[g].values), w[g]));
-        };
-        return reduce_four_groups(dot(0), dot(1), dot(2), dot(3));
-    }
-};
-
 #if defined(_MSC_VER)
 #pragma float_control(precise, on, push)
 #pragma fp_contract(off)
 #endif
 
+template<DType Type>
+struct RepackedDecode256 {
+    static FUSIONRT_MOE_INLINE auto pair(const uint8_t* w) {
+        const auto table = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+            reinterpret_cast<const __m128i*>(nibble_grid<Type>())));
+        const auto p = load_codes(w);
+        return std::array{_mm256_shuffle_epi8(table, nibbles<false>(p)),
+                          _mm256_shuffle_epi8(table, nibbles<true>(p))};
+    }
+
+    template<int First>
+    static FUSIONRT_MOE_INLINE auto load(const uint8_t* w) {
+        const auto lo = pair(w + First * 16), hi = pair(w + (First + 2) * 16);
+        return std::array{lo[0], lo[1], hi[0], hi[1]};
+    }
+
+    static __m256i dot(__m256i w, const CpuQ8Small& x) {
+        // Even IQ4_XS's largest magnitude is 127: two products fit in int16.
+        return dot_three_bit<false>(_mm256_abs_epi8(w), _mm256_sign_epi8(load_bytes(x.values), w));
+    }
+
+    static FUSIONRT_MOE_INLINE __m256i dot4(const std::array<__m256i, 4>& w, const CpuQ8Small* x) {
+        return reduce_four_groups(dot(w[0], x[0]), dot(w[1], x[1]), dot(w[2], x[2]), dot(w[3], x[3]));
+    }
+
+    static std::array<int, 2> dot_pair(const std::array<__m256i, 2>& w, const CpuQ8Small* x) {
+        return {horizontal_sum(dot(w[0], x[0])), horizontal_sum(dot(w[1], x[1]))};
+    }
+};
+
 template<DType Type, class Decode>
-float repacked_three_bit_dot(const uint8_t* w, const CpuQ8Small* x, int cols) {
-    float result;
-    three_bit_q8_rows<Type, Decode, 1, true>(w, &x, cols, &result);
-    return result;
-}
-
-template<bool Vnni>
-float repacked_iq4_dot(const uint8_t* w, const CpuQ8Small* x, int cols) {
-    const auto table = _mm256_broadcastsi128_si256(_mm_loadu_si128(
-        reinterpret_cast<const __m128i*>(nibble_grid<DType::IQ4_XS>())));
-    const auto* meta = w + cols / 2;
-    float result = 0.f;
-    for (int b = 0; b < cols / 256; ++b, w += kCodes, meta += metadata_bytes(DType::IQ4_XS), x += 8) {
-        const float d = codec_detail::half(meta);
-        auto pair = [&]<int G>() {
-            const auto packed = load_codes(w + G * 16);
-            auto group = [&]<int Half>() {
-                const auto q = _mm256_shuffle_epi8(table, nibbles<Half != 0>(packed));
-                const int dot = dot_signed_bytes<Vnni>(q, _mm256_abs_epi8(q), x[G + Half].values);
-                const float scale = d * codec_detail::signed_byte(meta[2 + G + Half]);
-                result += (scale * x[G + Half].scale) * static_cast<float>(dot);
-            };
-            group.template operator()<0>();
-            group.template operator()<1>();
-        };
-        pair.template operator()<0>();
-        pair.template operator()<2>();
-        pair.template operator()<4>();
-        pair.template operator()<6>();
+struct RepackedSmall {
+    using Activation = CpuQ8Small;
+    template<int Rows>
+    static void run(const uint8_t* w, const CpuQ8Small* const* x, int cols, float* out) {
+        if constexpr (Type == DType::IQ4_XS) {
+            const auto* meta = w + cols / 2;
+            float accum[Rows]{};
+            for (int b = 0; b < cols / 256; ++b, w += kCodes, meta += metadata_bytes(Type)) {
+                const float d = repacked_half(meta);
+                for (int g = 0; g < 8; g += 2) {
+                    const auto pair = Decode::pair(w + g * 16);
+                    const float lo = d * codec_detail::signed_byte(meta[2 + g]);
+                    const float hi = d * codec_detail::signed_byte(meta[3 + g]);
+                    for (int r = 0; r < Rows; ++r) {
+                        const auto* a = x[r] + 8 * b + g;
+                        const auto sums = Decode::dot_pair(pair, a);
+                        accum[r] += (lo * a[0].scale) * static_cast<float>(sums[0]);
+                        accum[r] += (hi * a[1].scale) * static_cast<float>(sums[1]);
+                    }
+                }
+            }
+            std::copy_n(accum, Rows, out);
+        } else {
+            three_bit_q8_rows<Type, Decode, Rows, true>(w, x, cols, out);
+        }
     }
-    return result;
-}
+};
 
-inline int q4_bias(const uint8_t* min, const CpuQ8K& x) {
-    const auto bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(min));
-    const auto mins = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(bytes, bytes));
-    return horizontal_sum(_mm256_madd_epi16(mins, load_bytes(x.sums)));
-}
-
-// Same affine finish as the GGUF Q4_K fast paths. No FMA contraction between
-// the min subtraction and the dot, or across blocks.
-inline float q4_finish(const uint8_t* meta, const CpuQ8K& x, int sum) {
-    return x.scale * (codec_detail::half(meta) * sum - codec_detail::half(meta + 2) * q4_bias(meta + 12, x));
-}
-
-inline float repacked_q4_avx2_dot(const uint8_t* w, const CpuQ8K* x, int cols) {
-    const auto* meta = w + cols / 2;
-    float result = 0.f;
-    for (int b = 0; b < cols / 256; ++b, w += kCodes, meta += metadata_bytes(DType::Q4_K), ++x) {
-        auto sum = _mm256_setzero_si256();
-        auto pair = [&]<int G>() {
-            const auto packed = load_codes(w + G * 16);
-            auto group = [&]<int Half>() {
-                const auto q = nibbles<Half != 0>(packed);
-                const auto a = load_bytes(x->values + (G + Half) * 32);
-                const auto s = _mm256_set1_epi16(meta[4 + G + Half]);
-                sum = _mm256_add_epi32(sum, _mm256_madd_epi16(_mm256_maddubs_epi16(q, a), s));
-            };
-            group.template operator()<0>();
-            group.template operator()<1>();
-        };
-        pair.template operator()<0>();
-        pair.template operator()<2>();
-        pair.template operator()<4>();
-        pair.template operator()<6>();
-        result += q4_finish(meta, *x, horizontal_sum(sum));
+struct RepackedQ4Avx2 {
+    using Vec = __m256i;
+    struct Pair { Vec lo, hi, scale_lo, scale_hi; };
+    static int sum(Vec v) { return horizontal_sum(v); }
+    static FUSIONRT_MOE_INLINE Pair pair(const uint8_t* w, const uint8_t* scales) {
+        const auto p = load_codes(w);
+        return {nibbles<false>(p), nibbles<true>(p), _mm256_set1_epi16(scales[0]), _mm256_set1_epi16(scales[1])};
     }
-    return result;
+    static FUSIONRT_MOE_INLINE Vec accumulate(Vec sum, const Pair& p, const int8_t* x) {
+        const auto lo = _mm256_madd_epi16(_mm256_maddubs_epi16(p.lo, load_bytes(x)), p.scale_lo);
+        const auto hi = _mm256_madd_epi16(_mm256_maddubs_epi16(p.hi, load_bytes(x + 32)), p.scale_hi);
+        return _mm256_add_epi32(sum, _mm256_add_epi32(lo, hi));
+    }
+};
+
+template<class Backend>
+struct RepackedQ4 {
+    using Activation = CpuQ8K;
+    template<int Rows>
+    static void run(const uint8_t* w, const CpuQ8K* const* x, int cols, float* out) {
+        const auto* meta = w + cols / 2;
+        float accum[Rows]{};
+        for (int b = 0; b < cols / 256; ++b, w += kCodes, meta += metadata_bytes(DType::Q4_K)) {
+            typename Backend::Vec sums[Rows]{};
+            for (int g = 0; g < 8; g += 2) {
+                const auto pair = Backend::pair(w + g * 16, meta + 4 + g);
+                for (int r = 0; r < Rows; ++r)
+                    sums[r] = Backend::accumulate(sums[r], pair, x[r][b].values + 32 * g);
+            }
+            const auto bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(meta + 12));
+            const auto mins = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(bytes, bytes));
+            const float d = repacked_half(meta), dmin = repacked_half(meta + 2);
+            for (int r = 0; r < Rows; ++r) {
+                const auto& a = x[r][b];
+                const int bias = horizontal_sum(_mm256_madd_epi16(mins, load_bytes(a.sums)));
+                accum[r] += a.scale * (d * Backend::sum(sums[r]) - dmin * bias);
+            }
+        }
+        std::copy_n(accum, Rows, out);
+    }
+};
+
+template<class Kernel>
+float repacked_dot(const uint8_t* w, const typename Kernel::Activation* x, int cols) {
+    float out;
+    Kernel::template run<1>(w, &x, cols, &out);
+    return out;
+}
+
+template<class Kernel>
+void repacked_rows(const uint8_t* w, const typename Kernel::Activation* const* x, int cols, int rows, float* out) {
+    switch (rows) {
+        case 1: return Kernel::template run<1>(w, x, cols, out);
+        case 2: return Kernel::template run<2>(w, x, cols, out);
+        case 3: return Kernel::template run<3>(w, x, cols, out);
+        case kTileRows: return Kernel::template run<kTileRows>(w, x, cols, out);
+        default: throw std::invalid_argument("Invalid repacked CPU expert microbatch");
+    }
+}
+
+template<template<DType> class Decode, class Visit>
+auto visit_small_repacked(DType type, Visit visit) {
+    switch (type) {
+        case DType::IQ3_XXS: return visit.template operator()<RepackedSmall<DType::IQ3_XXS, Decode<DType::IQ3_XXS>>>();
+        case DType::IQ3_S: return visit.template operator()<RepackedSmall<DType::IQ3_S, Decode<DType::IQ3_S>>>();
+        case DType::Q3_K: return visit.template operator()<RepackedSmall<DType::Q3_K, Decode<DType::Q3_K>>>();
+        case DType::IQ4_XS: return visit.template operator()<RepackedSmall<DType::IQ4_XS, Decode<DType::IQ4_XS>>>();
+        default: return decltype(visit.template operator()<RepackedSmall<DType::Q3_K, Decode<DType::Q3_K>>>()){};
+    }
 }
 
 #if defined(_MSC_VER)

@@ -11,17 +11,19 @@ namespace fusionrt {
 #ifdef __AVX2__
 namespace cpu_moe_repack {
 CpuMoeQ8SmallDot avx2_small_dot(DType type) {
-    switch (type) {
-        case DType::IQ3_XXS: return repacked_three_bit_dot<DType::IQ3_XXS, RepackedDecode256<DType::IQ3_XXS, false>>;
-        case DType::IQ3_S: return repacked_three_bit_dot<DType::IQ3_S, RepackedDecode256<DType::IQ3_S, false>>;
-        case DType::Q3_K: return repacked_three_bit_dot<DType::Q3_K, RepackedDecode256<DType::Q3_K, false>>;
-        case DType::IQ4_XS: return repacked_iq4_dot<false>;
-        default: return nullptr;
-    }
+    return visit_small_repacked<RepackedDecode256>(type, []<class Kernel> { return repacked_dot<Kernel>; });
+}
+
+CpuMoeQ8SmallRows avx2_small_rows(DType type) {
+    return visit_small_repacked<RepackedDecode256>(type, []<class Kernel> { return repacked_rows<Kernel>; });
 }
 
 CpuMoeQ8Dot avx2_q8_dot(DType type) {
-    return type == DType::Q4_K ? repacked_q4_avx2_dot : nullptr;
+    return type == DType::Q4_K ? repacked_dot<RepackedQ4<RepackedQ4Avx2>> : nullptr;
+}
+
+CpuMoeQ8Rows avx2_q8_rows(DType type) {
+    return type == DType::Q4_K ? repacked_rows<RepackedQ4<RepackedQ4Avx2>> : nullptr;
 }
 }  // namespace cpu_moe_repack
 
