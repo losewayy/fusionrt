@@ -78,6 +78,8 @@ inline bool supports_tensor_matmul(VkInstance instance, VkPhysicalDevice device,
     if (matrix_props.cooperativeMatrixFlexibleDimensionsMaxDimension < 512 ||
         matrix_props.cooperativeMatrixWorkgroupScopeMaxWorkgroupSize < 128) return false;
 
+    info.tensor_reserved_shared_bytes = matrix_props.cooperativeMatrixWorkgroupScopeReservedSharedMemory;
+
     auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV>(
         vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV"));
     uint32_t count = 0;

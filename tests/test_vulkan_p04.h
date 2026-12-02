@@ -92,7 +92,7 @@ void test_vk_slot_model(VkContext& vk, DType type, bool hybrid) {
     vk.set_kv_dtype(std::nullopt);
 }
 
-void test_vk_paged_f16_attention(VkContext& vk) {
+void test_vk_tiled_attention(VkContext& vk) {
     constexpr int page = VulkanSessionManager::page_tokens;
     constexpr int nq = 4, nk = 2, hd = 128, begin = page - 5, rows = 35, length = begin + rows;
     std::mt19937_64 rng(85);
@@ -103,39 +103,49 @@ void test_vk_paged_f16_attention(VkContext& vk) {
     mapping.data<int32_t>()[0] = 2;
     mapping.data<int32_t>()[1] = 0;
     const auto map = vk.upload(mapping, false);
-    const auto cache = [&] {
-        const auto original = model_io::quantize_host_matrix(rand_f32({length, nk, hd}, rng, .3f), DType::F16);
-        HostTensor shuffled({page * 3, nk, hd}, DType::F16);
-        constexpr size_t row_bytes = nk * hd * sizeof(uint16_t);
+    const auto cache = [&](DType format) {
+        const auto original = model_io::quantize_host_matrix(rand_f32({length, nk, hd}, rng, .3f), format);
+        HostTensor shuffled({page * 3, nk, hd}, format);
+        const auto row_bytes = nk * row_nbytes(format, hd);
         for (int i = 0; i < length; ++i) {
             int target = mapping.data<int32_t>()[i / page] * page + i % page;
             std::memcpy(shuffled.storage.data() + target * row_bytes, original.bytes().data() + i * row_bytes, row_bytes);
         }
         return std::pair{vk.upload(original, false), vk.upload(shuffled, false)};
     };
-    const auto [linear_k, paged_k] = cache();
-    const auto [linear_v, paged_v] = cache();
     const auto out = arena.alloc_tensor({rows, nq, hd}, DType::F32);
     const auto size = static_cast<size_t>(out.numel());
-    for (int window : {0, 13}) {
-        for (int causal : {0, 1}) {
-            const vk_ops::PushFaPrefill push{rows, nq, nk, hd, begin, length, static_cast<int>(DType::F16), window, causal, .12f};
-            vk.dispatch_single({"sequence/flash_attention_prefill.spv", nq, rows, 1, {q, linear_k, linear_v, out}, &push, sizeof(push)});
-            const auto reference = vk.download(out);
-            const auto check = [&](const char* kernel, int tile, double tol) {
-                VkBatchDispatch dispatch{kernel, nq, (rows + tile - 1u) / tile, 1, {q, paged_k, paged_v, out, map}, &push, sizeof(push)};
-                if (tile > 1) dispatch.specialization = hd;
-                vk.dispatch_single(dispatch);
-                const auto actual = vk.download(out);
-                require_vk_close(DType::F16, kernel, {actual.data<float>(), size}, {reference.data<float>(), size}, tol);
-            };
-            check("sequence/flash_attention_prefill_paged.spv", 1, 2e-5);
-            if (vk.info().can_require_subgroup32 && vk.info().has_subgroup_arithmetic)
-                check("sequence/flash_attention_prefill_f16_paged.spv", 4, 2e-5);
-            if (vk.supports_coopmat() && vk.info().has_16bit_storage)
-                check("sequence/flash_attention_prefill_khr_paged.spv", 16, 1e-3);
-            if (vk.info().has_tensor_matmul)
-                check("sequence/flash_attention_prefill_tensor_paged.spv", 32, 1e-3);
+    for (DType type : {DType::F16, DType::BF16, DType::F8_E4M3, DType::Q8_0, DType::K8V4, DType::K4V4, DType::F32}) {
+        const auto rewind = arena.scoped_rewind();
+        const auto [linear_k, paged_k] = cache(kv_key_dtype(type));
+        const auto [linear_v, paged_v] = cache(kv_value_dtype(type));
+        for (int window : {0, 13}) {
+            for (int causal : {0, 1}) {
+                const vk_ops::PushFaPrefill push{rows, nq, nk, hd, begin, length, static_cast<int>(type), window, causal, .12f};
+                vk.dispatch_single({"sequence/flash_attention_prefill.spv", nq, rows, 1, {q, linear_k, linear_v, out}, &push, sizeof(push)});
+                const auto reference = vk.download(out);
+                const auto check = [&](std::string kernel, uint32_t tile, bool paged, double tol) {
+                    if (tile > 1 && type != DType::F16) kernel += "_decoded";
+                    if (paged) kernel += "_paged";
+                    kernel += ".spv";
+                    VkBatchDispatch dispatch{kernel, nq, (rows + tile - 1) / tile, 1,
+                        {q, paged ? paged_k : linear_k, paged ? paged_v : linear_v, out}, &push, sizeof(push)};
+                    if (paged) dispatch.buffers.push_back(map);
+                    if (tile > 1) dispatch.specialization = vk_ops::fa_prefill_specialization(hd, type);
+                    vk.dispatch_single(dispatch);
+                    const auto actual = vk.download(out);
+                    require_vk_close(type, kernel.c_str(), {actual.data<float>(), size}, {reference.data<float>(), size}, tol);
+                };
+                check("sequence/flash_attention_prefill", 1, true, 2e-5);
+                for (bool paged : {false, true}) {
+                    if (vk.info().can_require_subgroup32 && vk.info().has_subgroup_arithmetic)
+                        check("sequence/flash_attention_prefill_f16", 4, paged, 2e-5);
+                    if (vk.supports_coopmat() && vk.info().has_16bit_storage)
+                        check("sequence/flash_attention_prefill_khr", 16, paged, 1e-3);
+                    if (vk.info().has_tensor_matmul && vk_ops::fa_prefill_tensor_fits_shared(vk.info(), hd, type))
+                        check("sequence/flash_attention_prefill_tensor", 32, paged, 1e-3);
+                }
+            }
         }
     }
 }
@@ -149,8 +159,8 @@ void test_vulkan_p04() {
     for (DType type : {DType::F32, DType::F16, DType::Q8_0, DType::K8V4, DType::BF16, DType::K4V4, DType::F8_E4M3})
         test_vk_slot_model(vk, type, false);
     test_vk_slot_model(vk, DType::BF16, true);
-    test_vk_paged_f16_attention(vk);
-    std::cout << "  [PASS] Vulkan paged KV COW/LRU, branch/resume for all KV types and recurrent prefix restore\n";
+    test_vk_tiled_attention(vk);
+    std::cout << "  [PASS] Vulkan paged KV COW/LRU, branch/resume, and tiled prefill parity for all KV types\n";
 }
 
 }  // namespace

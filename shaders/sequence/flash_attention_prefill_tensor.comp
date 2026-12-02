@@ -5,14 +5,15 @@
 #extension GL_NV_cooperative_matrix2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
-#define KV_PAGE_BINDING 4
-#include "kv_page.glsl"
-
 layout(local_size_x = 128) in;
-layout(constant_id = 0) const uint HEAD_DIM = 256u;
+#define PREFILL_HEAD_DIM 256u
+#define PREFILL_KV_TILE_ROWS 32u
+#include "kv_prefill_tile.glsl"
 layout(std430, binding = 0) readonly buffer Q { float q[]; };
+#ifndef FUSIONRT_DECODE_KV_TILE
 layout(std430, binding = 1) readonly buffer K { float16_t keys[]; };
 layout(std430, binding = 2) readonly buffer V { float16_t values[]; };
+#endif
 layout(std430, binding = 3) writeonly buffer O { float output_values[]; };
 
 layout(push_constant) uniform Push {
@@ -21,7 +22,7 @@ layout(push_constant) uniform Push {
 } pc;
 
 const uint ROWS = 32u;
-const uint KEYS = 32u;
+const uint KEYS = PREFILL_KV_TILE_ROWS;
 const float MASKED = -3.402823466e38;
 
 #define SCORES coopmat<float, gl_ScopeWorkgroup, ROWS, KEYS, gl_MatrixUseAccumulator>
@@ -61,10 +62,12 @@ void main() {
     tensorLayoutNV<2, clamp> query_layout = createTensorLayoutNV(2, clamp);
     query_layout = setTensorLayoutDimensionNV(query_layout, pc.M, HEAD_DIM);
     query_layout = setTensorLayoutStrideNV(query_layout, uint(pc.num_q_heads) * HEAD_DIM, 1);
+#ifndef FUSIONRT_DECODE_KV_TILE
     tensorLayoutNV<2, clamp> cache_layout = createTensorLayoutNV(2, clamp);
     cache_layout = setTensorLayoutDimensionNV(cache_layout, pc.kv_len, HEAD_DIM);
     cache_layout = setTensorLayoutStrideNV(cache_layout, uint(pc.num_kv_heads) * HEAD_DIM, 1);
     tensorViewNV<2, false, 1, 0> transpose_view = createTensorViewNV(2, false, 1, 0);
+#endif
 
     OUTPUT query;
     coopMatLoadTensorNV(query, q, q_offset, sliceTensorLayoutNV(query_layout, m, ROWS, 0, HEAD_DIM));
@@ -75,6 +78,14 @@ void main() {
     SCORES row_mass = SCORES(0.0);
 
     for (uint base = first / KEYS * KEYS; base < end; base += KEYS) {
+#ifdef FUSIONRT_DECODE_KV_TILE
+        const uint heads = uint(pc.num_kv_heads);
+        const uint entry = kv_tile_entry(base, kvh, heads);
+        const uint valid = min(KEYS, end - base);
+        kv_stage_tile(entry, heads, valid, false);
+        coopmat<float16_t, gl_ScopeWorkgroup, HEAD_DIM, KEYS, gl_MatrixUseB> key_tile;
+        coopMatLoad(key_tile, kv_operand, 0u, HEAD_DIM, gl_CooperativeMatrixLayoutColumnMajor);
+#else
         uint physical = kv_physical_token(base);
 #ifdef FUSIONRT_PAGED_KV
         // Bind a tile-local layout so physical pages beyond the logical length remain accessible.
@@ -88,6 +99,7 @@ void main() {
         coopmat<float16_t, gl_ScopeWorkgroup, HEAD_DIM, KEYS, gl_MatrixUseB> key_tile;
         coopMatLoadTensorNV(key_tile, keys, cache_offset,
                             sliceTensorLayoutNV(cache_layout, physical, KEYS, 0, HEAD_DIM), transpose_view);
+#endif
         SCORES score = coopMatMulAdd(query_f16, key_tile, SCORES(0.0));
         coopMatPerElementNV(score, score, keep_score, m, base);
 
@@ -105,9 +117,18 @@ void main() {
         coopmat<float16_t, gl_ScopeWorkgroup, ROWS, KEYS, gl_MatrixUseA> weights_f16 =
             coopmat<float16_t, gl_ScopeWorkgroup, ROWS, KEYS, gl_MatrixUseA>(weights);
         coopmat<float16_t, gl_ScopeWorkgroup, KEYS, HEAD_DIM, gl_MatrixUseB> value_tile;
+#ifdef FUSIONRT_DECODE_KV_TILE
+        barrier(); // Finish reading K before overwriting the shared operand.
+        kv_stage_tile(entry, heads, valid, true);
+        coopMatLoad(value_tile, kv_operand, 0u, HEAD_DIM, gl_CooperativeMatrixLayoutRowMajor);
+#else
         coopMatLoadTensorNV(value_tile, values, cache_offset,
                             sliceTensorLayoutNV(cache_layout, physical, KEYS, 0, HEAD_DIM));
+#endif
         result = coopMatMulAdd(weights_f16, value_tile, result * output_scale);
+#ifdef FUSIONRT_DECODE_KV_TILE
+        barrier(); // Finish reading V before the next tile.
+#endif
     }
 
     OUTPUT mass;

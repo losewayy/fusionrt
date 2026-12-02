@@ -416,26 +416,41 @@ void VulkanDispatch::append_dense(Batch& batch, const VulkanDenseWeights& layer,
                 result = scratch.image_attention.slice_dim0(0, end - begin);
                 append_copy(batch, scratch.query, query, {{offset, 0, bytes}});
             }
-            const bool fast_f16 = kv.key.dtype == DType::F16 && hd % 64 == 0 &&
-                batch.ctx.info().can_require_subgroup32 && batch.ctx.info().has_subgroup_arithmetic;
-            const bool tensor = kv.key.dtype == DType::F16 && batch.ctx.info().has_tensor_matmul &&
-                hd % 32 == 0 && end - begin >= 32;
+            const auto& info = batch.ctx.info();
+            const bool tiled_kv = is_kv_dtype(kv.dtype) && (!kv_is_block_quantized(kv.dtype) || hd % 32 == 0);
+            const bool tensor = tiled_kv && info.has_tensor_matmul && hd % 32 == 0 && end - begin >= 32 &&
+                vk_ops::fa_prefill_tensor_fits_shared(info, hd, kv.dtype);
             // The portable KHR path holds one 16-row output tile in subgroup
-            // registers. Retain the bandwidth-tiled kernels for wider heads.
-            const bool khr = kv.key.dtype == DType::F16 && batch.ctx.supports_coopmat() &&
-                batch.ctx.info().has_16bit_storage && hd % 16 == 0 && hd <= 192 && end - begin >= 16;
-            const char* shader = tensor ? "sequence/flash_attention_prefill_tensor.spv" :
-                khr ? "sequence/flash_attention_prefill_khr.spv" :
-                fast_f16 ? "sequence/flash_attention_prefill_f16.spv" : "sequence/flash_attention_prefill.spv";
-            const char* paged = tensor ? "sequence/flash_attention_prefill_tensor_paged.spv" :
-                khr ? "sequence/flash_attention_prefill_khr_paged.spv" :
-                fast_f16 ? "sequence/flash_attention_prefill_f16_paged.spv" : "sequence/flash_attention_prefill_paged.spv";
-            const int tile = tensor ? 32 : khr ? 16 : fast_f16 ? 4 : 1;
+            // registers. Retain the bandwidth-tiled kernel for wider heads.
+            const bool khr = !tensor && tiled_kv && batch.ctx.supports_coopmat() &&
+                info.has_16bit_storage && hd % 16 == 0 && hd <= 192 && end - begin >= 16;
+            const bool subgroup = tiled_kv && hd % 64 == 0 &&
+                info.can_require_subgroup32 && info.has_subgroup_arithmetic;
+            struct Tiling {
+                const char* native;
+                const char* native_paged;
+                const char* decoded;
+                const char* decoded_paged;
+                int rows;
+            };
+            static constexpr Tiling tiled[] = {
+                {"sequence/flash_attention_prefill_tensor.spv", "sequence/flash_attention_prefill_tensor_paged.spv",
+                 "sequence/flash_attention_prefill_tensor_decoded.spv", "sequence/flash_attention_prefill_tensor_decoded_paged.spv", 32},
+                {"sequence/flash_attention_prefill_khr.spv", "sequence/flash_attention_prefill_khr_paged.spv",
+                 "sequence/flash_attention_prefill_khr_decoded.spv", "sequence/flash_attention_prefill_khr_decoded_paged.spv", 16},
+                {"sequence/flash_attention_prefill_f16.spv", "sequence/flash_attention_prefill_f16_paged.spv",
+                 "sequence/flash_attention_prefill_f16_decoded.spv", "sequence/flash_attention_prefill_f16_decoded_paged.spv", 4},
+            };
+            const auto* tiling = tensor ? &tiled[0] : khr ? &tiled[1] : subgroup ? &tiled[2] : nullptr;
+            const bool native = kv.dtype == DType::F16;
+            const char* shader = !tiling ? "sequence/flash_attention_prefill.spv" : native ? tiling->native : tiling->decoded;
+            const char* paged = !tiling ? "sequence/flash_attention_prefill_paged.spv" : native ? tiling->native_paged : tiling->decoded_paged;
+            const int tile = tiling ? tiling->rows : 1;
             append_kv(batch, shader, paged, nq, {query, kv.key, kv.value, result},
                       vk_ops::PushFaPrefill{end - begin, nq, nkv, hd, pos + begin, kv_len, kv_type, swin, causal, scale},
                       (end - begin + tile - 1) / tile);
             batch.ops.back().compute_class = tensor || khr ? "fp16" : "fp32";
-            if (tensor || khr || fast_f16) batch.ops.back().specialization = hd;
+            if (tiling) batch.ops.back().specialization = vk_ops::fa_prefill_specialization(hd, kv.dtype);
             if (!aligned) append_copy(batch, result, scratch.attention, {{0, offset, bytes}});
         };
         int begin = 0;

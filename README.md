@@ -61,6 +61,8 @@ For Qwen3.6, `llama-bench` measured **1015.23 / 52.40 tok/s** for pp31800 / tg12
 
 ### Vulkan KV cache
 
+Vulkan tiled prefill supports all seven KV formats on compatible hardware and head dimensions, for both contiguous and paged caches. The measurements below predate tiled prefill for non-F16 caches.
+
 Qwen3-0.6B Q4_K_M, pp512 / tg64, ubatch 512, three-run means:
 
 | KV | Prefill tok/s | Decode tok/s |

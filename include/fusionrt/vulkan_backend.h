@@ -58,6 +58,7 @@ struct VkDeviceInfo {
     bool has_tensor_fp16_acc = false;
     bool has_wide_tensor_fp16_acc = false;
     uint32_t tensor_matmul_sms = 0;
+    uint32_t tensor_reserved_shared_bytes = 0;
     VkCoopMatConfig coop_mat;
     bool has_subgroup_arithmetic = false;
     bool has_packed_dot = false;
