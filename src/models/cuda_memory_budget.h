@@ -16,6 +16,26 @@
 
 namespace fusionrt {
 
+struct CudaMoeDeviceBudget {
+    bool fits = false;
+    size_t expert_bytes = 0;
+    size_t graph_bytes = 0;
+    size_t graph_growth_bytes = 0;
+};
+
+// Available bytes are net of the static reserve and any already-budgeted
+// growth. Mandatory weights, state and active KV must fit even in eager mode.
+inline CudaMoeDeviceBudget cuda_moe_device_budget(size_t available, size_t fixed, size_t kv,
+                                               size_t graph, size_t unbudgeted_growth) {
+    if (fixed > available || kv > available - fixed) return {};
+    const auto spare = available - fixed - kv;
+    if (graph && graph <= spare) {
+        const auto growth = std::min(unbudgeted_growth, spare - graph);
+        return {true, spare - graph - growth, graph, growth};
+    }
+    return {true, spare, 0, 0};
+}
+
 struct CudaMemoryBudget {
     size_t free = 0, total = 0;
     std::optional<fit_offload::WddmMemory> wddm;
@@ -42,7 +62,7 @@ struct CudaMemoryBudget {
 
     bool has_graph_headroom(bool elastic, size_t pending_kv = 0) const {
         if (!uses_wddm) return true;
-        const auto reserve = static_reserve(elastic) + graph_reserve();
+        const auto reserve = fit_offload::add(static_reserve(elastic), graph_reserve());
         const auto free_bytes = headroom();
         return free_bytes >= reserve && pending_kv <= free_bytes - reserve;
     }

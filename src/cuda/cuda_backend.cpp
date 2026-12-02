@@ -605,6 +605,9 @@ std::vector<CudaDeviceInfo> CudaContext::enumerate_devices() {
         info.device_id = i;
         info.name = prop.name;
         info.device_uuid = format_device_uuid(prop.uuid.bytes);
+#ifdef _WIN32
+        info.wddm = !prop.tccDriver;
+#endif
         info.sm_major = prop.major;
         info.sm_minor = prop.minor;
         info.total_vram_bytes = prop.totalGlobalMem;
@@ -744,6 +747,16 @@ float* CudaContext::moe_transfer_buffer(size_t bytes) {
         moe_transfer_bytes_ = bytes;
     }
     return moe_transfer_.get();
+}
+
+void CudaContext::submit_moe_gpu_work() {
+    if (!info_.wddm) return;
+    // WDDM batches commands. Query a marker after the GPU branch to prompt
+    // submission before the host enters CPU GEMM, without waiting for completion.
+    // Reuse the input event: its D2H recording has already been synchronized.
+    FUSIONRT_CUDA_CHECK(cudaEventRecord(moe_input_ready_, stream()));
+    const auto status = cudaEventQuery(moe_input_ready_);
+    if (status != cudaErrorNotReady) FUSIONRT_CUDA_CHECK(status);
 }
 
 Tensor CudaContext::upload(const HostTensor& ht, bool persistent) {

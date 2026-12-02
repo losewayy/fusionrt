@@ -674,7 +674,7 @@ static size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardwa
     return bytes;
 }
 
-static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int override_count,
+static CudaPlacementCommitment place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int override_count,
                                  size_t requested_kv_bytes, int active_tokens, int slots,
                                  DType& dtype, bool owns_arena, size_t reclaim_bytes, MoePlacement& choice,
                                  bool* pack_native = nullptr, fit_offload::Plan* fit = nullptr) {
@@ -848,9 +848,10 @@ static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int over
         }
         fixed = fit->resident_weights - explicit_expert_bytes;
     }
-    const size_t overhead = (owns_arena ? fixed : 0) + session_bytes + (fit ? fit->window_bytes : 0);
+    const size_t overhead = fit_offload::add(owns_arena ? fixed : 0,
+        fit_offload::add(session_bytes, fit ? fit->window_bytes : 0));
     const auto arena_limit = owns_arena ? arena_remaining : arena_remaining - fixed;
-    const size_t fixed_budget = overhead + (owns_arena ? explicit_expert_bytes : 0);
+    const size_t fixed_budget = fit_offload::add(overhead, owns_arena ? explicit_expert_bytes : 0);
     auto fits = [&](size_t bytes) { return fixed_budget <= available && bytes <= available - fixed_budget; };
     if (!fit && !requested_dtype && q8_compatible && q8_bytes && fits(q8_bytes) &&
         (!fits(kv_bytes) || !kv_bytes ||
@@ -860,12 +861,13 @@ static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int over
     double dispatch_us = 0;
     const auto heat = load_moe_heat(costs, raw.cfg.moe);
     const bool balanced = raw.cfg.moe.dynamic_cache && raw.cfg.moe.route_profile.empty();
-    // Graphs are optional: never trade mandatory trunk/KV residency for them.
-    // Only greedily placed experts (and optional native panels) use the reduced budget.
-    const size_t requested_graph_reserve = expert_layers && override_count < 0 &&
-        ctx.device_profile().recommend_cuda_graph ? memory.graph_reserve() : 0;
-    const size_t graph_reserve = fits(fit_offload::add(kv_bytes, requested_graph_reserve)) ? requested_graph_reserve : 0;
-    const size_t expert_available = available - graph_reserve;
+    // Reserve capture separately from the WDDM cushion: the live guard needs
+    // that cushion to remain even after lazy runtime allocations and KV growth.
+    const size_t graph_target = expert_layers && ctx.device_profile().recommend_cuda_graph ? memory.graph_reserve() : 0;
+    const size_t graph_growth = fit_offload::kRuntimeHeadroom - (fit ? growth : 0);
+    const auto budget_for = [&](size_t kv) {
+        return cuda_moe_device_budget(available, fixed_budget, kv, graph_target, graph_growth);
+    };
     if (expert_layers && override_count < 0) {
         auto& pool = ctx.cpu_workers();
         auto empty = [](int64_t, int64_t) {};
@@ -875,12 +877,15 @@ static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int over
         for (int i = 0; i < trials; ++i) pool.run(pool.count(), empty);
         dispatch_us = 2.0 * std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / trials;
         if (owns_arena && (!fit || !fit->window_bytes) && !requested_dtype && dtype == DType::F16 &&
-            q8_compatible && q8_bytes && kv_bytes &&
-            overhead <= expert_available) {
-            auto moe_fit = select_moe_kv_precision(costs, expert_available - overhead, arena_limit,
-                kv_bytes, q8_bytes, ctx.cost_hardware(), dispatch_us, heat, balanced);
-            if (moe_fit.dtype == DType::Q8_0) select_q8();
-            choice = std::move(moe_fit.experts);
+            q8_compatible && q8_bytes && kv_bytes) {
+            const auto min_kv = std::min(kv_bytes, q8_bytes);
+            const auto budget = budget_for(min_kv);
+            if (budget.fits) {
+                auto moe_fit = select_moe_kv_precision(costs, budget.expert_bytes + min_kv, arena_limit,
+                    kv_bytes, q8_bytes, ctx.cost_hardware(), dispatch_us, heat, balanced);
+                if (moe_fit.dtype == DType::Q8_0) select_q8();
+                choice = std::move(moe_fit.experts);
+            }
         }
     }
     log_kv();
@@ -894,9 +899,10 @@ static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int over
         std::clog << " staging_slots=" << (fit->slots[0] != 0) + (fit->slots[1] != 0);
         std::clog << '\n';
     }
-    const size_t mandatory = overhead + kv_bytes;
-    if (mandatory > available) throw std::runtime_error("Model shared weights, KV commitment, and session state need " +
-        std::to_string(mandatory) + " VRAM bytes, but the current budget is " + std::to_string(available));
+    const auto budget = budget_for(kv_bytes);
+    if (!budget.fits) throw std::runtime_error("Model mandatory weights, KV commitment, and session state need " +
+        std::to_string(fit_offload::add(fixed_budget, kv_bytes)) + " VRAM bytes, but the current budget is " +
+        std::to_string(available));
     auto consider_native_panels = [&](size_t margin) {
         if (!pack_native || !owns_arena || (fit && fit->window_bytes) ||
             !cuda_ops::mxfp4_native_enabled() || !cuda_ops::mxfp4_native_supported()) return;
@@ -904,10 +910,12 @@ static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int over
         *pack_native = additional > 0 && additional <= margin;
     };
     if (!expert_layers) {
-        consider_native_panels(available - mandatory);
-        return kv_bytes;
+        consider_native_panels(budget.expert_bytes);
+        return {kv_bytes, 0};
     }
-    const size_t expert_budget = owns_arena ? expert_available - mandatory : arena_limit;
+    // Explicit GPU slots were already charged in fixed_budget. Suballocating
+    // an already resident arena uses its own limit, not additional device bytes.
+    const size_t expert_budget = owns_arena ? budget.expert_bytes + explicit_expert_bytes : arena_limit;
     if (override_count < 0) {
         if (choice.gpu_experts.empty())
             choice = select_moe_placement(costs, expert_budget, ctx.cost_hardware(), dispatch_us, heat, balanced);
@@ -938,7 +946,9 @@ static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int over
     raw.cfg.moe.gpu_resident_experts = *std::max_element(raw.cfg.gpu_experts.begin(), raw.cfg.gpu_experts.end());
     std::clog << "MoE VRAM snapshot";
     log_memory();
-    std::clog << " shared_bytes=" << fixed << " graph_reserve_bytes=" << graph_reserve
+    std::clog << " shared_bytes=" << fixed << " active_kv_bytes=" << kv_bytes
+              << " graph_reserve_bytes=" << budget.graph_bytes
+              << " graph_runtime_growth_bytes=" << budget.graph_growth_bytes
               << " expert_budget_bytes=" << expert_budget << " expert_gpu_bytes=" << expert_gpu
               << " expert_cpu_bytes=" << expert_cpu << " margin_bytes=" << expert_budget - expert_gpu << '\n';
     constexpr const char* names[] = {"uniform", "prefix", "prefix_boundary", "route_heat"};
@@ -955,7 +965,7 @@ static size_t place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int over
     std::clog << " gpu_experts=";
     for (size_t i = 0; i < raw.cfg.gpu_experts.size(); ++i) std::clog << (i ? "," : "") << raw.cfg.gpu_experts[i];
     std::clog << '\n';
-    return kv_bytes;
+    return {kv_bytes, budget.graph_bytes};
 }
 
 void CudaModelWeights::set_moe_gpu_experts(int count) {
@@ -996,7 +1006,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     bool pack_native = false;
     fit_offload::Plan fit;
     auto* plan = auto_fit_ ? &fit : nullptr;
-    const auto kv_budget = place_cuda_experts(ctx, raw, moe_gpu_experts_override_, settings.requested_kv_bytes,
+    const auto budget = place_cuda_experts(ctx, raw, moe_gpu_experts_override_, settings.requested_kv_bytes,
         settings.commitment_tokens, settings.slots, kv_dtype, resize,
         settings.releasable_session_bytes + stage_.capacity() + (resize ? weights.capacity() : 0), placement, &pack_native, plan);
     const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, pack_native, plan) : 0;
@@ -1006,7 +1016,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     gdn_stages_.clear();
     mtp_ = {};
     if (!private_weights) gguf_weights_.release();
-    hooks.set_placement(kv_dtype, kv_budget);
+    hooks.set_placement(kv_dtype, budget);
     if (resize) {
         if (weights.capacity() != bytes) weights.init(bytes);
         else weights.reset();
@@ -1038,7 +1048,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
         ctx.synchronize();
     }
     rebuild_ir();
-    const bool borrow = resize && moe_gpu_experts_override_ < 0 && kv_budget && !mapped_moe_slots(cfg_.moe);
+    const bool borrow = resize && moe_gpu_experts_override_ < 0 && budget.kv_bytes && !mapped_moe_slots(cfg_.moe);
     hooks.start_sessions(kv_dtype, borrow ? moe_layers_.size() : 0);
     if (!private_weights && resize) ctx.owned_weight_end_ = weights.used();
     return true;
@@ -1062,7 +1072,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     MoePlacement placement;
     fit_offload::Plan fit;
     auto* plan = auto_fit_ ? &fit : nullptr;
-    const auto kv_budget = place_cuda_experts(ctx, raw, moe_gpu_experts_override_, settings.requested_kv_bytes,
+    const auto budget = place_cuda_experts(ctx, raw, moe_gpu_experts_override_, settings.requested_kv_bytes,
         settings.commitment_tokens, settings.slots, kv_dtype, resize,
         settings.releasable_session_bytes + stage_.capacity() + (resize ? weights.capacity() : 0), placement, nullptr, plan);
     const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, false, plan) : 0;
@@ -1072,7 +1082,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     gdn_stages_.clear();
     mtp_ = {};
     if (!private_weights) gguf_weights_.release();
-    hooks.set_placement(kv_dtype, kv_budget);
+    hooks.set_placement(kv_dtype, budget);
     if (resize) {
         if (weights.capacity() != bytes) weights.init(bytes);
         else weights.reset();
@@ -1090,7 +1100,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
         return false;
     }
     rebuild_ir();
-    const bool borrow = resize && moe_gpu_experts_override_ < 0 && kv_budget && !mapped_moe_slots(cfg_.moe);
+    const bool borrow = resize && moe_gpu_experts_override_ < 0 && budget.kv_bytes && !mapped_moe_slots(cfg_.moe);
     hooks.start_sessions(kv_dtype, borrow ? moe_layers_.size() : 0);
     if (!private_weights && resize) ctx.owned_weight_end_ = weights.used();
     return true;
