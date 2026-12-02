@@ -29,9 +29,15 @@ struct CudaSpecGraphEntry {
     std::optional<CudaSpecGraphKey> failed_key{};
 };
 
+// Shared by the draft graph and all verify widths for one turn.
+struct CudaSpecGraphFallback {
+    bool warned = false;
+    bool headroom_denied = false;
+};
+
 bool launch_cuda_spec_graph(cudaStream_t stream, CudaSpecGraphEntry& entry, CudaSpecGraphKey key,
                             uint64_t residency_generation, bool eligible, const std::function<void()>& body,
-                            const std::function<void()>& prepare = {});
+                            const std::function<void()>& prepare = {}, CudaSpecGraphFallback* fallback = nullptr);
 void prepare_cuda_ir_capture(const MiniGraph& graph, CudaContext& ctx, int rows, bool use_fused, bool verify);
 
 int mla_attention_splits(const CostHardware& hw, const DenseGQAConfig& cfg, int rows, int visible);

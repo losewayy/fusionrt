@@ -233,6 +233,78 @@ void test_frontier_gguf() {
 }
 
 #ifdef FUSIONRT_ENABLE_CUDA
+void test_cuda_multimodal_mtp(CudaContext& ctx) {
+    FrontierFixture f(false, true);
+    f.meta[f.arch + ".rope.dimension_count"] = uint32_t{32};
+    f.meta[f.arch + ".rope.dimension_sections"] = std::vector<int32_t>{6, 5, 5, 0};
+    std::mt19937_64 rng(195);
+    for (auto& [name, t] : f.tensors) {
+        // Exercise real recurrent and M-RoPE attention dependencies in this fixture.
+        if (name == "blk.0.ssm_out.weight") t = model_io::make_rand_f32({f.hidden, 32}, rng, 0.05f);
+        if (name == "blk.1.attn_output.weight") t = model_io::make_rand_f32({f.hidden, f.hidden}, rng, 0.05f);
+        if (name == "blk.2.nextn.eh_proj.weight") t.data<float>()[0] = 0.2f;
+    }
+    std::string error;
+    if (!GgufFile::write_v3(f.path, f.meta, f.tensors, &error)) throw std::runtime_error(error);
+    FusionModel warm(HybridModelConfig{}), cold(HybridModelConfig{});
+    for (auto* model : {&warm, &cold}) {
+        model->enable_native_mtp(true);
+        if (!model->load_gguf(ctx, f.path, &error, 64, true)) throw std::runtime_error(error);
+    }
+    const auto pixels = model_io::make_rand_f32({4, f.hidden}, rng, 0.16f);
+    const InputEmbedding a{2, ctx.upload(pixels, false), false, {}, 2, 2};
+    const InputEmbedding a_again{2, ctx.upload(pixels, false), false, {}, 2, 2};
+    const InputEmbedding b{2, ctx.upload(model_io::make_rand_f32({4, f.hidden}, rng, 0.16f), false), false, {}, 2, 2};
+    const std::vector<int32_t> first{1, 3, 2, 2, 2, 2, 4, 5};
+    const std::vector<int32_t> followup{1, 3, 2, 2, 2, 2, 4, 5, 8, 9, 10};
+    ServeSpeculation spec;
+    spec.mtp = true;
+    spec.draft_tokens = 3;
+    spec.p_min = 0.f;
+    auto turn = [&](const std::vector<int32_t>& input, std::span<const InputEmbedding> embeds, int expected_cached) {
+        GenerationOptions eager;
+        eager.inputs_embeds = embeds;
+        const auto reference = cold.generate_cuda(ctx, input, 12, true, false, nullptr, false, 0, -1, eager);
+        auto opts = spec.for_inputs(embeds);
+        GenerationStats cold_stats;
+        if (cold.generate_cuda(ctx, input, 12, true, true, &cold_stats, false, 0, -1, opts) != reference ||
+            !cold_stats.speculative_active || !cold_stats.spec_proposed)
+            throw std::runtime_error("Cold multimodal native MTP failed to match eager generation");
+        opts.reuse_prefix = true;
+        opts.prefix_anchor_tokens = 2;
+        int cached = -1;
+        opts.on_prefill = [&](int, int prefix) { cached = prefix; return true; };
+        GenerationStats stats;
+        if (warm.generate_cuda(ctx, input, 12, true, true, &stats, false, 0, -1, opts) != reference ||
+            !stats.speculative_active || stats.spec_proposed != cold_stats.spec_proposed ||
+            stats.spec_accepted != cold_stats.spec_accepted || cached != expected_cached ||
+            stats.mtp_prefill_kv_rows != static_cast<int>(input.size()) - expected_cached)
+            throw std::runtime_error("Cached multimodal MTP must match cold output, proposals and prefix state");
+    };
+    turn(first, {&a, 1}, 0);
+    turn(first, {&a_again, 1}, static_cast<int>(first.size()));  // Restore both cached logits and the NextN seed.
+    turn(followup, {&a_again, 1}, static_cast<int>(first.size()));
+    auto changed_tail = followup;
+    changed_tail[6] = 7;
+    turn(changed_tail, {&a_again, 1}, 6);  // The chat template changed after the image, inside the last page.
+    turn(followup, {&b, 1}, b.start);
+
+    // A later image must be rebased relative to the cached prefix while its M-RoPE
+    // positions still include the earlier image's offset.
+    auto two = followup;
+    two.insert(two.end(), {2, 2, 2, 2, 6});
+    auto later = a;
+    later.start = static_cast<int>(followup.size());
+    const std::array spans{b, later};
+    cold.reset_kv_and_state(ctx);
+    const auto reference = cold.forward_prefill_cuda(ctx, two, 0, true, spans);
+    int prefilled = 0;
+    const auto actual = warm.prefill_cached_cuda(ctx, two, true, &prefilled, nullptr, nullptr, nullptr, 0, spans);
+    require_codec_close(DType::F32, "M-RoPE logits after cached and new image spans", actual, reference);
+    if (prefilled != 5) throw std::runtime_error("Earlier M-RoPE image did not survive the new image suffix");
+    std::cout << "  [PASS] GDN and native NextN across cold, exact and extended M-RoPE prefixes\n";
+}
+
 void test_cuda_frontier(CudaContext& ctx) {
     {
         auto& arena = ctx.scratch_arena();
@@ -341,9 +413,12 @@ void test_cuda_frontier(CudaContext& ctx) {
     const auto image = ctx.upload(make_ones_f32({1, f.hidden}), false);
     const InputEmbedding span{0, image};
     const auto image_opts = serve.for_inputs(std::span(&span, 1));
-    (void)model.generate_cuda(ctx, prompt, 16, true, true, &stats, false, 0, -1, image_opts);
-    if (stats.speculative_active || stats.spec_proposed)
-        throw std::runtime_error("Vision generation must bypass native MTP");
+    GenerationOptions image_eager;
+    image_eager.inputs_embeds = image_opts.inputs_embeds;
+    const auto image_reference = model.generate_cuda(ctx, prompt, 16, true, false, nullptr, false, 0, -1, image_eager);
+    if (model.generate_cuda(ctx, prompt, 16, true, true, &stats, false, 0, -1, image_opts) != image_reference ||
+        !stats.speculative_active || !stats.spec_proposed)
+        throw std::runtime_error("Native MTP must preserve the image-conditioned target output");
     auto text_opts = serve.for_inputs({});
     if (model.generate_cuda(ctx, prompt, 16, true, true, &stats, false, 0, -1, text_opts) != normal ||
         !stats.speculative_active || stats.spec_accepted == 0)
@@ -355,7 +430,7 @@ void test_cuda_frontier(CudaContext& ctx) {
     if (!stats.speculative_active || sampled.size() != prompt.size() + 16 ||
         model.generate_cuda(ctx, prompt, 16, true, true, nullptr, false, 0, -1, text_opts) != sampled)
         throw std::runtime_error("Seeded stochastic native MTP must reproduce its own output");
-    std::cout << "  [PASS] Native MTP resumes after vision and seeded sampling is reproducible\n";
+    std::cout << "  [PASS] Native MTP works with images and text, and seeded sampling is reproducible\n";
 
     auto conflicting_head = model_io::make_zeros_f32({f.vocab, f.hidden});
     // Rows 1 and 2 have opposite logits. The trunk's greedy choice is 0.

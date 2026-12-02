@@ -2,6 +2,8 @@
 #include "../src/core/spec_cost.h"
 #include "../src/core/ngram_draft.h"
 #include "../src/models/cuda_ir.h"
+#include "../src/models/cuda_memory_budget.h"
+#include <sstream>
 #include "../src/models/multimodal_positions.h"
 #ifdef FUSIONRT_ENABLE_VULKAN
 #include "fusionrt/vulkan_dispatch.h"
@@ -1367,24 +1369,56 @@ void test_stage7b_cuda_vision() {
     const auto logits_a = model.forward_prefill_cuda(ctx, a.tokens, 0, true, a.inputs_embeds);
     const auto logits_b = model.forward_prefill_cuda(ctx, b.tokens, 0, true, b.inputs_embeds);
     if (logits_a == logits_b) throw std::runtime_error("Different images produced identical logits");
-    GenerationStats stats;
-    auto generate = [&](const VisionPrompt& p) {
-        auto op = ServeSpeculation{4}.for_inputs(p.inputs_embeds);
-        op.reuse_prefix = true;
-        auto ids = model.generate_cuda(ctx, p.tokens, 6, true, true, &stats, false, 0, -1, op);
-        if (stats.prefilled_tokens != static_cast<int>(p.tokens.size())) throw std::runtime_error("Vision prefix reused text KV");
-        return ids;
+    images[0] = &red;
+    const auto followup = encode_vision_prompt(ctx, vision, tokenizer, "A<image>ZY!", images, 64);
+    if (!std::equal(a.tokens.begin(), a.tokens.end(), followup.tokens.begin()))
+        throw std::runtime_error("Vision fixture prompts do not share the expected prefix");
+    const auto reference = model.forward_prefill_cuda(ctx, followup.tokens, 0, true, followup.inputs_embeds);
+    int prefilled = 0;
+    auto cached = [&](const VisionPrompt& p) {
+        return model.prefill_cached_cuda(ctx, p.tokens, true, &prefilled, nullptr, nullptr, nullptr, 0, p.inputs_embeds);
     };
     model.prefill_cached_cuda(ctx, a.tokens);
-    auto text_alternative = a.tokens;
-    text_alternative[0] = 35;
-    model.prefill_cached_cuda(ctx, text_alternative);
-    const auto out_a = generate(a), out_b = generate(b);
-    if (out_a != generate(a) || out_a == out_b) throw std::runtime_error("Image generation or slot isolation");
-    int prefilled = 0;
-    model.prefill_cached_cuda(ctx, a.tokens, true, &prefilled);
-    if (prefilled != 1) throw std::runtime_error("Vision request invalidated unrelated text slot");
-    std::cout << "  [PASS] mmproj vision encode and chunked CUDA splice, distinct image tokens, isolated prefix slots\n";
+    require_codec_close(DType::F32, "image must not use text placeholder KV", cached(a), logits_a);
+    const int image_start = a.inputs_embeds[0].start;
+    if (static_cast<int>(a.tokens.size()) - prefilled != image_start)
+        throw std::runtime_error("Image prefix must stop before cached text padding");
+    require_codec_close(DType::F32, "multimodal cached suffix logits", cached(followup), reference);
+    if (followup.tokens.size() - prefilled != a.tokens.size())
+        throw std::runtime_error("Same image at a new device address must reuse all of turn one");
+    require_codec_close(DType::F32, "changed image logits", cached(b), logits_b);
+    if (static_cast<int>(b.tokens.size()) - prefilled != image_start)
+        throw std::runtime_error("Changed image must invalidate the whole image span");
+
+    FusionModel serving(cfg);
+    serving.set_num_slots(2);
+    serving.init_synthetic(ctx, 71);
+    auto run = [&](const VisionPrompt& p, size_t expected_cached) {
+        int seen_cached = -1;
+        std::vector<int32_t> ids;
+        GenerationOptions opts;
+        opts.inputs_embeds = p.inputs_embeds;
+        opts.reuse_prefix = true;
+        opts.on_prefill = [&](int, int n) { seen_cached = n; return true; };
+        opts.on_token = [&](int32_t id) { ids.push_back(id); return true; };
+        GenerationStats stats;
+        auto step = serving.serve_cuda_steps(ctx, p.tokens, 6, false, stats, opts);
+        for (auto progress = step(); progress != GenerationProgress::done; progress = step()) {
+            if (progress == GenerationProgress::waiting) throw std::runtime_error("Vision serve turn failed to lease");
+        }
+        if (seen_cached != static_cast<int>(expected_cached) || ids.size() != 6)
+            throw std::runtime_error("Vision serve turn cached an unexpected prefix");
+        return ids;
+    };
+    run(a, 0);
+    GenerationOptions cold_opts;
+    cold_opts.inputs_embeds = followup.inputs_embeds;
+    const auto cold = model.generate_cuda(ctx, followup.tokens, 6, true, false, nullptr, false, 0, -1, cold_opts);
+    const auto warm = run(followup, a.tokens.size());
+    if (!std::equal(warm.begin(), warm.end(), cold.begin() + followup.tokens.size()))
+        throw std::runtime_error("Vision serve suffix changed generated tokens");
+    run(b, image_start);
+    std::cout << "  [PASS] mmproj prefill and leased CUDA generation: image cache parity and invalidation\n";
 }
 
 void test_gemma4v_vision() {
@@ -1672,6 +1706,61 @@ void test_review_input_validation() {
 }
 
 #ifdef FUSIONRT_ENABLE_CUDA
+void test_cuda_graph_kv_headroom(CudaContext& ctx) {
+    auto rewind = ctx.scratch_arena().scoped_rewind();
+    const std::array layers{make_cuda_kv_view(ctx.scratch_arena(), DType::K8V4, 8 * kKvPageTokens, 1, 32)};
+    CudaKvPool pool;
+    CudaKvPool::Table table;
+    const auto page = layers.front().page_bytes();
+    pool.set_kv_vram_budget_bytes(8 * page);
+    pool.ensure(ctx, layers, table, 0, kKvPageTokens + 1);
+    const auto future = [&] { return pool.pending_growth_bytes(table, kKvPageTokens + 1, 3 * kKvPageTokens); };
+    if (pool.reserved_bytes() != 2 * page || future() != page ||
+        pool.pending_growth_bytes(table, 0, kKvPageTokens + 1) != 0)
+        throw std::runtime_error("Graph admission must charge unallocated pages for this turn only");
+    pool.ensure(ctx, layers, table, kKvPageTokens + 1, 3 * kKvPageTokens);
+    pool.truncate(table, kKvPageTokens + 1);
+    if (pool.reserved_bytes() != 3 * page || future() != 0)
+        throw std::runtime_error("A rewound KV page stays physically allocated and can be reused without growth");
+    ctx.synchronize();
+    pool.release_unused_tail();
+    if (future() != page) throw std::runtime_error("Released pages must count as future allocations again");
+    ctx.synchronize();
+
+    constexpr size_t MiB = 1024 * 1024;
+    CudaMemoryBudget memory{1024 * MiB, 4096 * MiB, std::nullopt, true, 512 * MiB + page};
+    if (!memory.has_graph_headroom(true, future()))
+        throw std::runtime_error("Already-resident pages must not be charged against NVML free memory twice");
+    --*memory.nvml_free;
+    if (memory.has_graph_headroom(true, future()) || !memory.has_graph_headroom(true, 0))
+        throw std::runtime_error("WDDM must reserve the one page this turn still needs");
+
+    std::ostringstream logs;
+    struct CaptureLog {
+        std::streambuf* previous;
+        ~CaptureLog() { std::clog.rdbuf(previous); }
+    } capture_log{std::clog.rdbuf(logs.rdbuf())};
+    CudaSpecGraphEntry draft, verify;
+    int attempts = 0;
+    const auto prepare = [&] {
+        ++attempts;
+        if (!memory.has_graph_headroom(true, future())) throw CudaGraphHeadroomError("intentional WDDM limit");
+    };
+    const auto body = [] { throw std::runtime_error("must not capture after the headroom guard fails"); };
+    for (int turn = 0; turn < 2; ++turn) {
+        CudaSpecGraphFallback fallback;
+        for (uint64_t i = 0; i < 8; ++i) {
+            for (auto* graph : {&draft, &verify})
+                if (launch_cuda_spec_graph(ctx.stream(), *graph, {8 * turn + i, true}, i, true, body, prepare, &fallback))
+                    throw std::runtime_error("Low WDDM headroom must use eager speculation");
+        }
+    }
+    const auto warnings = logs.str();
+    if (attempts != 2 || std::count(warnings.begin(), warnings.end(), '\n') != 2 ||
+        warnings.find("intentional WDDM limit") == std::string::npos)
+        throw std::runtime_error("WDDM capture denial must warn and retry at most once per turn");
+}
+
 void test_cuda_failed_graph_recapture(CudaContext& ctx) {
     auto& arena = ctx.scratch_arena();
     const auto mark = arena.mark();

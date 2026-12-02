@@ -19,7 +19,7 @@ namespace fusionrt {
 std::vector<float> FusionModel::prefill_cached_cuda(CudaContext& ctx, const std::vector<int32_t>& prompt,
                                                     bool use_fused, int* prefilled_tokens, LayerTrace* trace,
                                                     OpTrace* op_trace, const std::atomic_bool* cancel,
-                                                    int prefix_anchor_tokens) {
+                                                    int prefix_anchor_tokens, std::span<const InputEmbedding> embeds) {
     const std::lock_guard lock(cuda_mutex_);
     require_cuda_context(ctx);
     const auto runtime = ctx.lock_runtime();
@@ -31,8 +31,10 @@ std::vector<float> FusionModel::prefill_cached_cuda(CudaContext& ctx, const std:
         throw prompt_context_error(prompt.size(), cfg_.dense.max_seq_len);
     validate_token_ids(prompt, 0, cfg_.vocab_size);
     sessions_->adjust_elasticity(ctx);
+    executor_->validate_input_embeddings(embeds, prompt.size());
+    const auto images = executor_->prefix_images(ctx, embeds);
     return executor_->prefill_cached(ctx, prompt, use_fused, prefilled_tokens, trace, op_trace, cancel,
-                                     prefix_anchor_tokens);
+                                     prefix_anchor_tokens, embeds, images);
 }
 
 static int32_t verify_sample(const Sampler::Distribution& target, const Sampler::Distribution& draft,
@@ -107,8 +109,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     validate_token_ids(tokens, start_pos, cfg_.vocab_size);
     const auto embeds = options.inputs_embeds;
     executor_->validate_input_embeddings(embeds, prompt_ids.size());
-    if (!embeds.empty() && (keep_state || modes > 0))
-        throw std::invalid_argument("Image input requires a fresh prompt and standard decoding");
+    if (!embeds.empty() && (keep_state || draft || options.spec_ngram))
+        throw std::invalid_argument("Image input requires a fresh prompt and standard or native MTP decoding");
     const auto total_tokens = static_cast<size_t>(start_pos) + tokens.size();
     if (total_tokens > static_cast<size_t>(cfg_.dense.max_seq_len)) {
         throw prompt_context_error(total_tokens, cfg_.dense.max_seq_len);
@@ -127,12 +129,15 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     if (speculative && options.op_trace) {
         throw std::invalid_argument("Operation profiling is unavailable during speculative decoding");
     }
-    const bool reuse = options.reuse_prefix && !keep_state && embeds.empty();
+    const bool reuse = options.reuse_prefix && !keep_state;
+    const int rope_offset = image_rope_offset(embeds);
     const int requested_tokens = start_pos + prompt_len + max_new_tokens;
+    const int kv_end = start_pos + prompt_len + std::max(0, max_new_tokens - 1);
     validate_cuda_kv_capacity(requested_tokens);
     if (!cancelled()) sessions_->adjust_elasticity(ctx);
     if (!cancelled() && speculative && draft)
         draft->sessions_->adjust_elasticity(ctx);
+    const auto images = reuse && !cancelled() ? executor_->prefix_images(ctx, embeds) : std::vector<CudaPrefixImage>{};
     struct RestoreHiddenCapture {
         CudaExecutor& executor;
         ~RestoreHiddenCapture() { executor.set_mtp_hidden_capture(false); }
@@ -143,6 +148,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         CudaSessionManager& target;
         CudaSessionManager* draft = nullptr;
         const std::vector<int32_t>& prompt;
+        std::span<const CudaPrefixImage> images;
         bool fused = true;
         bool reuse = false;
         bool prefill_done = false;
@@ -154,7 +160,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             (void)cudaStreamSynchronize(ctx.stream());
             if (reuse && preserve_on_cancel) {
                 if (prefill_done) {
-                    target.rollback_to_prefix(ctx, prompt, static_cast<int>(prompt.size()), fused);
+                    target.rollback_to_prefix(ctx, prompt, static_cast<int>(prompt.size()), fused, images);
                 }
                 if (draft) {
                     if (draft_prefill_done) draft->rollback_to_prefix(ctx, prompt, static_cast<int>(prompt.size()), fused);
@@ -165,7 +171,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             target.clear_cuda_history();
             if (draft) draft->clear_cuda_history();
         }
-    } history{ctx, *sessions_, nullptr, prompt_ids, use_fused, reuse};
+    } history{ctx, *sessions_, nullptr, prompt_ids, images, use_fused, reuse};
     if (keep_state) sessions_->clear_cuda_history();
     else if (!reuse) sessions_->reset_kv_and_state(ctx);
     sessions_->promote_cuda_expert_slabs(ctx, requested_tokens, weights_->borrowable_experts());
@@ -213,7 +219,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     double draft_prefill_ms = 0.0;
     try {
         logits = reuse ? executor_->prefill_cached(ctx, tokens, use_fused, &prefilled, options.layer_trace, prefill_trace,
-                                                   options.cancel, options.prefix_anchor_tokens)
+                                                   options.cancel, options.prefix_anchor_tokens, embeds, images)
                        : executor_->prefill_cuda_impl(ctx, tokens.data(), prompt_len, start_pos, use_fused,
                                              options.layer_trace, prefill_trace, false, embeds, options.cancel);
         // A failing callback or CUDA operation must not leave a reusable recurrent state.
@@ -272,7 +278,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     const auto should_force_think_close = [&] {
         return in_thought && thinking_tokens >= options.thinking_budget;
     };
-    auto request = executor_->begin_decode(use_fused, options.op_trace, max_new_tokens > 1, image_rope_offset(embeds));
+    auto request = executor_->begin_decode(use_fused, options.op_trace, max_new_tokens > 1, rope_offset, kv_end);
     if (options.op_trace && max_new_tokens > 1) options.op_trace->mode = "decode";
     bool used_cuda_graph = false;
     auto decode = [&](bool first_step) {
@@ -335,7 +341,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     } else {
         auto& spec_arena = ctx.scratch_arena();
         auto restore = spec_arena.scoped_rewind();
-        auto verify = executor_->begin_verify(ctx, native_mtp, use_graph, batch_limit);
+        auto verify = executor_->begin_verify(ctx, native_mtp, use_graph, batch_limit, rope_offset, kv_end);
         const bool profile_verify = native_mtp && std::getenv("FUSIONRT_MTP_PROFILE");
         const bool time_verify = profile_verify || auto_mtp_depth;
         MtpDepthController depth_controller;
@@ -352,7 +358,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             if (target_ssm) target_snapshot = snapshots.alloc(target_ssm);
             if (draft_ssm) draft_snapshot = snapshots.alloc(draft_ssm);
         }
-        auto draft_request = (draft ? draft->executor_ : executor_)->begin_decode(use_fused);
+        auto draft_request = (draft ? draft->executor_ : executor_)->begin_decode(use_fused, nullptr, false, 0,
+                                                                                  std::min(kv_end, draft_end));
         const bool draft_greedy = options.sampling.greedy();
         const bool draft_graph = use_graph && draft && draft->executor_->can_use_cuda_graph();
         auto draft_step = [&](const int32_t* token, bool need_argmax, bool first_step = true) {
@@ -549,7 +556,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     sessions_->restore_recurrent(ctx, target_snapshot);
                     if (!executor_->restore_verified_recurrence(ctx, *verify, kept - start, use_fused)) {
                         executor_->execute_prefill_chunks(ctx, input.data(), kept - start, start,
-                                                          use_fused, nullptr, nullptr, reuse);
+                            use_fused, nullptr, nullptr, reuse, false, {}, nullptr, nullptr, false, 0, nullptr, rope_offset);
                     }
                 }
                 if (auto_mtp_depth) {
@@ -585,7 +592,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 // After speculative rollback, the last verify logit can belong to a discarded row.
                 executor_->save_prefix_checkpoint(ctx, pos, native_mtp && speculative ? nullptr : &executor_->logits());
             }
-            sessions_->retain_tokens({tokens.data(), static_cast<size_t>(pos)}, use_fused);
+            sessions_->retain_tokens({tokens.data(), static_cast<size_t>(pos)}, use_fused, images);
             if (history.draft) {
                 const int kept = std::min(draft_pos, pos);
                 if (kept > prompt_len) draft->executor_->save_prefix_checkpoint(ctx, kept, nullptr);

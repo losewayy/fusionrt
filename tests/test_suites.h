@@ -108,6 +108,8 @@ void test_review_speculation();
 #endif
 #ifdef FUSIONRT_ENABLE_CUDA
 void test_stage7b_cuda_vision();
+void test_cuda_multimodal_mtp(CudaContext&);
+void test_cuda_graph_kv_headroom(CudaContext&);
 #endif
 #ifdef FUSIONRT_ENABLE_CUDA
 void test_gemma4v_vision();

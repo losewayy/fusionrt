@@ -195,7 +195,7 @@ JsonObject diagnostics(const Completion& result, const ServeSpeculation& specula
     JsonObject data{{"speculative_mode", speculation.mode()}, {"speculative_active", active},
                     {"spec_proposed", stats.spec_proposed}, {"spec_accepted", stats.spec_accepted},
                     {"speculative_disabled_reason", active ? "" : *reason ? reason :
-                        image && speculation.enabled() ? "vision" : "disabled"}};
+                        image && speculation.enabled() && !speculation.mtp ? "vision" : "disabled"}};
     if (stats.diffusion_blocks > 0) {
         data["diffusion_rounds"] = stats.diffusion_rounds;
         data["cuda_graph"] = stats.used_cuda_graph;
@@ -261,7 +261,7 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
               << " decode_tok/s=" << stats.decode_tok_per_s << " spec_proposed=" << stats.spec_proposed
               << " spec_accepted=" << stats.spec_accepted << " generated_tokens=" << stats.generated_tokens;
     if (backend.slots > 1) std::clog << " fused_decode_steps=" << stats.fused_decode_steps;
-    if (speculation.mtp && embeds.empty()) std::clog << " mtp_prefill_kv_rows=" << stats.mtp_prefill_kv_rows;
+    if (speculation.mtp) std::clog << " mtp_prefill_kv_rows=" << stats.mtp_prefill_kv_rows;
     if (speculation.draft && embeds.empty()) {
         std::clog << " draft_cached_tokens=" << stats.draft_cached_tokens
                   << " draft_prefilled_tokens=" << stats.draft_prefilled_tokens << " draft_prefill_ms=" << stats.draft_prefill_ms;

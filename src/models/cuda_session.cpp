@@ -24,7 +24,7 @@ void CudaSessionManager::clear_archived_slot() {
     archived_slot_.reset();
 }
 
-size_t CudaSessionManager::pending_kv_bytes() const {
+size_t CudaSessionManager::pending_kv_commitment_bytes() const {
     const auto budget = cuda_kv_pool_.vram_budget_bytes();
     return budget - std::min(budget, cuda_kv_pool_.reserved_bytes() + expert_slab_bytes_);
 }
@@ -34,7 +34,7 @@ size_t CudaSessionManager::compute_vram_reserve(size_t static_reserve) const {
     // graph bytes that placement left available for capture (or recapture).
     const size_t base_reserve = fit_offload::add(
         fit_offload::add(static_reserve, fit_offload::kRuntimeHeadroom),
-        fit_offload::add(graph_reserve_bytes_, pending_kv_bytes()));
+        fit_offload::add(graph_reserve_bytes_, pending_kv_commitment_bytes()));
     return checkpoint_vram_reserve_override_ > std::numeric_limits<size_t>::max() - base_reserve
         ? std::numeric_limits<size_t>::max() : base_reserve + checkpoint_vram_reserve_override_;
 }
@@ -62,12 +62,14 @@ bool CudaSessionManager::archive_slot(CudaContext& ctx, CudaSession& s, bool has
     archived.pages = std::move(s.pages);
     archived.checkpoints = std::move(s.checkpoints);
     archived.cached_tokens = std::move(s.cached_tokens);
+    archived.cached_images = std::move(s.cached_images);
     archived.mtp_kv_valid_len = s.mtp_kv_valid_len;
     archived.cached_fused = s.cached_fused;
     archived.last_used = s.last_used;
     archived_slot_ = std::move(archived);
     s.checkpoints.clear();
     s.cached_tokens.clear();
+    s.cached_images.clear();
     s.mtp_kv_valid_len = 0;
     return true;
 }
@@ -158,14 +160,25 @@ void CudaSessionManager::release_cuda_sessions() {
 
 void CudaSessionManager::clear_cuda_history() {
     auto& slot = active();
-    slot.cached_tokens.clear();
+    forget_tokens();
     slot.checkpoints.clear();
     slot.mtp_kv_valid_len = 0;
 }
 
-bool CudaSessionManager::rollback_to_prefix(CudaContext& ctx, std::span<const int32_t> tokens, int limit, bool fused) {
+void CudaSessionManager::retain_tokens(std::span<const int32_t> tokens, bool fused,
+                                       std::span<const CudaPrefixImage> images) {
+    auto& slot = active();
+    slot.cached_tokens.assign(tokens.begin(), tokens.end());
+    const auto end = std::upper_bound(images.begin(), images.end(), static_cast<int>(tokens.size()),
+        [](int n, const auto& image) { return n < image.end; });
+    slot.cached_images.assign(images.begin(), end);
+    slot.cached_fused = fused;
+}
+
+bool CudaSessionManager::rollback_to_prefix(CudaContext& ctx, std::span<const int32_t> tokens, int limit, bool fused,
+                                            std::span<const CudaPrefixImage> images) {
     (void)cudaStreamSynchronize(ctx.stream());
-    const int target = std::min(limit, static_cast<int>(tokens.size()));
+    const int target = image_prefix_boundary(images, std::min(limit, static_cast<int>(tokens.size())));
     if (target <= 0) {
         clear_cuda_history();
         return false;
@@ -190,11 +203,11 @@ bool CudaSessionManager::rollback_to_prefix(CudaContext& ctx, std::span<const in
             ctx.synchronize();
         }
         truncate(keep_tokens);
-        retain_tokens(tokens.first(keep_tokens), fused);
+        retain_tokens(tokens.first(keep_tokens), fused, images);
         return true;
     }
     truncate(target);
-    retain_tokens(tokens.first(target), fused);
+    retain_tokens(tokens.first(target), fused, images);
     return true;
 }
 
@@ -213,7 +226,8 @@ void CudaSessionManager::select_slot(size_t index) {
     }
 }
 
-std::optional<size_t> CudaSessionManager::try_lease(int tokens, std::span<const int32_t> reusable_prompt) {
+std::optional<size_t> CudaSessionManager::try_lease(int tokens, std::span<const int32_t> reusable_prompt,
+                                                     std::span<const CudaPrefixImage> images) {
     const size_t pages = 1 + (tokens - 1) / kKvPageTokens;
     const auto budget = cuda_kv_pool_.vram_budget_bytes();
     const auto bytes = cuda_kv_page_bytes();
@@ -233,8 +247,8 @@ std::optional<size_t> CudaSessionManager::try_lease(int tokens, std::span<const 
         // Prefer in-place continuation on an idle slot; otherwise prepare_prefix
         // can still fork the best partial prefix (including from a leased slot).
         if (slot && slot->cached_fused && !slot->cached_tokens.empty() &&
-            slot->cached_tokens.size() <= reusable_prompt.size() &&
-            std::equal(slot->cached_tokens.begin(), slot->cached_tokens.end(), reusable_prompt.begin()) &&
+            matching_cuda_prefix(reusable_prompt, images, slot->cached_tokens, slot->cached_images) ==
+                static_cast<int>(slot->cached_tokens.size()) &&
             (append == end || std::pair(slot->cached_tokens.size(), slot->last_used) >
                               std::pair(cuda_slots_[append]->cached_tokens.size(), cuda_slots_[append]->last_used)))
             append = i;
@@ -258,6 +272,7 @@ void CudaSessionManager::release_lease(size_t index, bool keep_prefix) {
     if (!keep_prefix) {
         cuda_kv_pool_.truncate(slot.pages, 0);
         slot.cached_tokens.clear();
+        slot.cached_images.clear();
         slot.checkpoints.clear();
         slot.mtp_kv_valid_len = 0;
     }
@@ -277,7 +292,8 @@ void CudaSessionManager::reset_kv_and_state(CudaContext& ctx) {
     ctx.synchronize();
 }
 
-void CudaSessionManager::require_cuda_graph_headroom(CudaContext& ctx, CudaGraphExec& replacing) const {
+void CudaSessionManager::require_cuda_graph_headroom(CudaContext& ctx, CudaGraphExec& replacing,
+                                                     int first_write, int end) const {
 #ifdef _WIN32
     // A replacement need not coexist with the old executable. Check only on
     // capture/recapture, not on the per-token replay path.
@@ -287,15 +303,20 @@ void CudaSessionManager::require_cuda_graph_headroom(CudaContext& ctx, CudaGraph
             replacing.reset();
             memory = sample_cuda_memory(ctx);
         }
-        const auto pending_kv = pending_kv_bytes();
+        // Use the turn's remaining allocations, not the model's context budget.
+        // The live sample already accounts for resident slabs; free pages in the
+        // pool can be used without a new allocation.
+        const auto pending_kv = cuda_kv_pool_.pending_growth_bytes(active().pages, first_write, end);
         if (!memory.has_graph_headroom(ctx.device_profile().elastic_vram, pending_kv)) {
-            throw std::runtime_error("insufficient WDDM headroom for CUDA Graph (free=" +
+            throw CudaGraphHeadroomError("insufficient WDDM headroom for CUDA Graph (free=" +
                 std::to_string(memory.headroom()) + " bytes, pending KV=" + std::to_string(pending_kv) + " bytes)");
         }
     }
 #else
     (void)ctx;
     (void)replacing;
+    (void)first_write;
+    (void)end;
 #endif
 }
 
@@ -482,6 +503,7 @@ void CudaSessionManager::ensure_cuda_kv(CudaContext& ctx, int first_write, int t
             auto& victim = *paused[evicted];
             cuda_kv_pool_.truncate(victim.pages, 0);
             victim.cached_tokens.clear();
+            victim.cached_images.clear();
             victim.checkpoints.clear();
             victim.mtp_kv_valid_len = 0;
         }
@@ -692,7 +714,7 @@ void CudaSessionManager::observe_prefix_prefill(int tokens, double ms) {
 
 CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     const std::vector<int32_t>& prompt, bool use_fused, PrefixOutput output, const Tensor& logits,
-    const Tensor* mtp_hidden, bool fixed_destination) {
+    const Tensor* mtp_hidden, bool fixed_destination, std::span<const CudaPrefixImage> images) {
     const bool state_only = output == PrefixOutput::state_only;
     const bool allow_cached_logits = output == PrefixOutput::cached_logits;
     const int length = static_cast<int>(prompt.size());
@@ -709,12 +731,12 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     } best;
     int max_common = 0;
     auto evaluate_candidate = [&](size_t index, bool from_archive, const std::vector<int32_t>& cached_tokens,
-                                  bool cached_fused, uint64_t last_used, const CudaKvPool::Table& pages,
+                                  std::span<const CudaPrefixImage> cached_images, bool cached_fused,
+                                  uint64_t last_used, const CudaKvPool::Table& pages,
                                   const std::vector<GdnCheckpoint>& checkpoints, int mtp_kv_valid_len,
                                   size_t ssm_bytes, bool gdn_empty) {
         if (cached_fused != use_fused || cached_tokens.empty()) return;
-        const int common = static_cast<int>(std::mismatch(prompt.begin(), prompt.end(), cached_tokens.begin(),
-                                                          cached_tokens.end()).first - prompt.begin());
+        const int common = matching_cuda_prefix(prompt, images, cached_tokens, cached_images);
         max_common = std::max(max_common, common);
         // Live recurrent state is only usable when staying in place on the same live slot.
         const bool append = !from_archive && common == static_cast<int>(cached_tokens.size()) &&
@@ -758,7 +780,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
                 candidate.snapshot.reset();
             }
         } else if (gdn_empty) {
-            candidate.prefix = std::min(common, length - !state_only);
+            candidate.prefix = image_prefix_boundary(images, std::min(common, length - !state_only));
         } else if (append && (common < length || state_only)) {
             candidate.prefix = common;
         } else {
@@ -783,13 +805,13 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     for (size_t i = 0; i < cuda_slots_.size(); ++i) {
         const auto& slot = cuda_slots_[i];
         if (!slot) continue;
-        evaluate_candidate(i, false, slot->cached_tokens, slot->cached_fused, slot->last_used,
+        evaluate_candidate(i, false, slot->cached_tokens, slot->cached_images, slot->cached_fused, slot->last_used,
                            slot->pages, slot->checkpoints, slot->mtp_kv_valid_len, slot->ssm_bytes,
                            slot->gdn.empty());
     }
     if (archived_slot_) {
         const auto& base = *cuda_slots_[0];
-        evaluate_candidate(0, true, archived_slot_->cached_tokens, archived_slot_->cached_fused,
+        evaluate_candidate(0, true, archived_slot_->cached_tokens, archived_slot_->cached_images, archived_slot_->cached_fused,
                            archived_slot_->last_used, archived_slot_->pages, archived_slot_->checkpoints,
                            archived_slot_->mtp_kv_valid_len, base.ssm_bytes, base.gdn.empty());
     }
@@ -850,14 +872,14 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
             slot.cached_tokens.size() >= kProtectedPrefixTokens &&
             archive_slot(ctx, slot, mtp_hidden != nullptr);
         if (!keep_active) cuda_kv_pool_.truncate(slot.pages, 0);
-        slot.cached_tokens.clear();
+        forget_tokens();
         slot.last_used = ++slot_clock_;
         slot.checkpoints = std::move(incoming.checkpoints);
         slot.pages = std::move(incoming.pages);
         slot.mtp_kv_valid_len = incoming.mtp_kv_valid_len;
         truncate(prefix);
     } else {
-        slot.cached_tokens.clear();
+        forget_tokens();
         slot.last_used = ++slot_clock_;
         if (target != best.index && prefix > 0) {
             const auto& source = *cuda_slots_[best.index];
@@ -922,6 +944,7 @@ void CudaSessionManager::clear_histories() {
     for (const auto& slot : cuda_slots_) {
         if (!slot) continue;
         slot->cached_tokens.clear();
+        slot->cached_images.clear();
         slot->checkpoints.clear();
         slot->mtp_kv_valid_len = 0;
     }

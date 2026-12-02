@@ -22,6 +22,14 @@ int main(int argc, char** argv) {
                 test_cuda_streamed_codec_experts(cuda_ctx);
                 return 0;
             }
+            if (argc == 2 && std::string_view(argv[1]) == "--cuda-multimodal-cache") {
+                CudaContext cuda_ctx(0, 256, 512);
+                test_cuda_multimodal_mtp(cuda_ctx);
+                test_cuda_graph_kv_headroom(cuda_ctx);
+                test_stage7b_cuda_vision();
+                std::cout << "\nCUDA MULTIMODAL CACHE TESTS PASSED!\n";
+                return 0;
+            }
 #else
             (void)argv;
 #endif

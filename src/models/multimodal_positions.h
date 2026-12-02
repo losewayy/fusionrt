@@ -17,10 +17,10 @@ inline int image_rope_offset(std::span<const InputEmbedding> spans) {
 
 // Each image consumes its longest grid axis in RoPE, but still occupies one KV row per patch group.
 inline std::vector<std::array<int32_t, 4>> image_rope_positions(
-    int start, int count, std::span<const InputEmbedding> spans) {
+    int start, int count, std::span<const InputEmbedding> spans, int offset = 0) {
     if (std::none_of(spans.begin(), spans.end(), [](const auto& span) { return span.grid_width > 0; })) return {};
     std::vector<std::array<int32_t, 4>> positions(count);
-    int i = 0, offset = 0;
+    int i = 0;
     auto text_until = [&](int end) {
         for (; i < end; ++i) positions[i].fill(start + i + offset);
     };
@@ -35,5 +35,23 @@ inline std::vector<std::array<int32_t, 4>> image_rope_positions(
     text_until(count);
     return positions;
 }
+
+struct ImagePrefillSuffix {
+    std::vector<InputEmbedding> spans;
+    int rope_offset = 0;
+
+    ImagePrefillSuffix(std::span<const InputEmbedding> images, int prefix) {
+        for (const auto& image : images) {
+            if (image.start < prefix) {
+                if (image.start + image.rows.shape[0] > prefix)
+                    throw std::logic_error("Prefill prefix cuts through an image");
+                rope_offset += image_rope_delta(image);
+            } else {
+                spans.push_back({image.start - prefix, image.rows, image.bidirectional, {},
+                                 image.grid_width, image.grid_height, image.deepstack});
+            }
+        }
+    }
+};
 
 }  // namespace fusionrt

@@ -22,13 +22,15 @@ struct ServeSpeculation {
     GenerationOptions for_inputs(std::span<const InputEmbedding> embeds) const {
         GenerationOptions options;
         options.inputs_embeds = embeds;
-        if (embeds.empty()) {
-            options.spec_ngram = ngram;
-            options.spec_mtp = mtp;
-            options.draft_model = draft;
+        options.spec_mtp = mtp;
+        if (embeds.empty() || mtp) {
             options.draft_tokens = draft_tokens;
             options.auto_draft_tokens = auto_draft_tokens;
             options.spec_p_min = p_min;
+        }
+        if (embeds.empty()) {
+            options.spec_ngram = ngram;
+            options.draft_model = draft;
         }
         return options;
     }

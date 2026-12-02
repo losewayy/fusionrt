@@ -36,6 +36,10 @@ inline CudaMoeDeviceBudget cuda_moe_device_budget(size_t available, size_t fixed
     return {true, spare, 0, 0};
 }
 
+struct CudaGraphHeadroomError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct CudaMemoryBudget {
     size_t free = 0, total = 0;
     std::optional<fit_offload::WddmMemory> wddm;

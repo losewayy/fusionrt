@@ -2,6 +2,7 @@
 #include "multimodal_positions.h"
 #include "cuda_ir.h"
 #include "cuda_profile.h"
+#include "cuda_memory_budget.h"
 #include "../cuda/sequence/flash_attention.h"
 #include "../core/moe_residency.h"
 #include "../core/moe_route_trace.h"
@@ -99,7 +100,7 @@ static bool run_forward_token_step_cuda(
     CudaGraphExec& decode_graph, bool& graph_captured, bool& graph_fused_flag, bool& graph_has_argmax,
     int& graph_split_bucket, int& graph_prefix_cut,
     int pos, bool use_fused, bool use_graph, bool with_argmax, bool first_step = true,
-    OpTrace* trace = nullptr, CudaOpTimer* timer = nullptr, int rope_offset = 0) {
+    OpTrace* trace = nullptr, CudaOpTimer* timer = nullptr, int rope_offset = 0, int kv_end = 0) {
     const CudaIRVision vision{nullptr, rope_offset, {}, 0};
     int H = static_cast<int>(hidden_buf.shape[0]);
 
@@ -123,7 +124,7 @@ static bool run_forward_token_step_cuda(
 
     const auto capture = [&](const auto& body) {
         try {
-            sessions.require_cuda_graph_headroom(ctx, decode_graph);
+            sessions.require_cuda_graph_headroom(ctx, decode_graph, pos, kv_end);
             decode_graph.capture(ctx.stream(), body);
             return true;
         } catch (const std::runtime_error& error) {
@@ -276,6 +277,26 @@ void CudaExecutor::validate_input_embeddings(std::span<const InputEmbedding> spa
     }
 }
 
+std::vector<CudaPrefixImage> CudaExecutor::prefix_images(CudaContext& ctx,
+                                                       std::span<const InputEmbedding> spans) const {
+    std::vector<CudaPrefixImage> keys;
+    keys.reserve(spans.size());
+    for (const auto& span : spans) {
+        // Hash projected content, not placeholder IDs or CUDA addresses. DeepStack
+        // inputs affect the trunk independently of the initial image rows.
+        uint64_t hash = UINT64_C(14695981039346656037);
+        const auto mix = [&](const Tensor& t) {
+            const auto host = ctx.download(t);
+            for (const auto byte : host.bytes()) hash = (hash ^ byte) * UINT64_C(1099511628211);
+        };
+        mix(span.rows);
+        for (const auto& t : span.deepstack) mix(t);
+        keys.push_back({span.start, span.start + static_cast<int>(span.rows.shape[0]),
+                        span.grid_width, span.grid_height, span.bidirectional, hash});
+    }
+    return keys;
+}
+
 struct CudaExecutor::PrefillReplay {
     std::vector<std::unique_ptr<CudaGraphExec>> chunks;
     uint64_t residency = 0;
@@ -303,6 +324,19 @@ PrefillRowPrune prefill_row_prune(CudaContext& ctx, const CudaModelWeights& weig
     return {plan_cuda_prefill_tail(ir, weights.dense_layers()), mode == "last"};
 }
 
+void replace_image_embeddings(CudaContext& ctx, const Tensor& dest, int begin, int rows, int width,
+                              std::span<const InputEmbedding> spans) {
+    for (const auto& span : spans) {
+        const int first = std::max(span.start, begin);
+        const int end = std::min(span.start + static_cast<int>(span.rows.shape[0]), begin + rows);
+        if (end <= first) continue;
+        const auto* src = span.rows.ptr<float>() + static_cast<size_t>(first - span.start) * width;
+        auto* dst = dest.ptr<float>() + static_cast<size_t>(first - begin) * width;
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, src, static_cast<size_t>(end - first) * width * sizeof(float),
+                                            cudaMemcpyDeviceToDevice, ctx.stream()));
+    }
+}
+
 }  // namespace
 
 void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token_ids, int count,
@@ -310,7 +344,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                                          OpTrace* op_trace, bool compute_logits, bool save_prefix_checkpoints,
                                          std::span<const InputEmbedding> inputs_embeds,
                                          const std::atomic_bool* cancel, PrefillReplay* replay, bool allow_row_prune,
-                                         int prefix_anchor_tokens, bool* rows_pruned) {
+                                         int prefix_anchor_tokens, bool* rows_pruned, int rope_offset) {
     const auto device = ctx.activate();
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
     apply_device_tuning(ctx);
@@ -333,7 +367,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         bounds = cuda_scratch(ctx, {capacity, 2}, DType::I32);
         image_bounds.resize(static_cast<size_t>(capacity) * 2);
     }
-    const auto positions = image_rope_positions(start_pos, count, inputs_embeds);
+    const auto positions = image_rope_positions(start_pos, count, inputs_embeds, rope_offset);
     Tensor rope_positions;
     if (!positions.empty()) {
         rope_positions = cuda_scratch(ctx, {count, 4}, DType::I32);
@@ -345,12 +379,12 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     const auto nextn_rows = capture_mtp_hidden_ ? cuda_scratch(ctx, {capacity + 1, H}) : Tensor{};
     const auto& ir = use_fused ? weights_.fused_ir() : weights_.raw_ir();
     CudaIRWorkspace ws(ir, &weights_);
-    if (allow_row_prune && compute_logits && !layer_trace && !op_trace && !replay && inputs_embeds.empty()) {
+    if (allow_row_prune && compute_logits && !layer_trace && !op_trace && !replay && inputs_embeds.empty() && !rope_offset) {
         const auto prune = prefill_row_prune(ctx, weights_, ir, capture_mtp_hidden_);
         ws.prefill_tail = prune.tail;
         ws.compact_prefill_last = prune.compact_last;
     }
-    const auto prefix = replay && replay->enabled && inputs_embeds.empty()
+    const auto prefix = replay && replay->enabled && inputs_embeds.empty() && !rope_offset
         ? resident_graph_prefix(ir, weights_.moe_layers(), &ws) : std::nullopt;
     if (replay) replay->replayed = false;
     if (prefix) {
@@ -370,21 +404,36 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     // Keep the nearest page boundaries and space the earlier ones further apart, plus any pinned prefix anchor.
     constexpr std::array page_offsets{15, 7, 3, 1, 0};
     size_t next_checkpoint = 0;
+    const auto safe_boundary = [&](int pos) {
+        for (const auto& span : inputs_embeds) {
+            const int first = start_pos + span.start;
+            if (pos <= first) break;
+            if (pos < first + span.rows.shape[0]) return first;
+        }
+        return pos;
+    };
+    if (safe_boundary(prefix_anchor_tokens) != prefix_anchor_tokens) prefix_anchor_tokens = 0;
+    const int last_page_boundary = ((end - 1) / kKvPageTokens) * kKvPageTokens;
+    // If the last image ends in the final page, keep one checkpoint that still
+    // covers it when chat replay changes the prompt's trailing text/template.
+    const int image_end = inputs_embeds.empty() ? 0 :
+        start_pos + inputs_embeds.back().start + static_cast<int>(inputs_embeds.back().rows.shape[0]);
     const auto checkpoint_after = [&](int position) {
-        while (save_prefix_checkpoints && next_checkpoint < page_offsets.size()) {
-            const int boundary = ((end - 1) / kKvPageTokens - page_offsets[next_checkpoint]) * kKvPageTokens;
+        if (!save_prefix_checkpoints) return end;
+        int extra = end;
+        if (prefix_anchor_tokens > position) extra = std::min(extra, prefix_anchor_tokens);
+        if (image_end > position && image_end > last_page_boundary) extra = std::min(extra, image_end);
+        while (next_checkpoint < page_offsets.size()) {
+            const int boundary = safe_boundary(last_page_boundary - page_offsets[next_checkpoint] * kKvPageTokens);
             if (boundary <= position) {
                 ++next_checkpoint;
                 continue;
             }
-            if (prefix_anchor_tokens > position && prefix_anchor_tokens < boundary) return prefix_anchor_tokens;
+            if (extra < boundary) return extra;
             ++next_checkpoint;
             return boundary;
         }
-        if (save_prefix_checkpoints && prefix_anchor_tokens > position && prefix_anchor_tokens < end) {
-            return prefix_anchor_tokens;
-        }
-        return end;
+        return extra;
     };
     int checkpoint = checkpoint_after(start_pos);
     for (int begin = 0; begin < count;) {
@@ -415,17 +464,9 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.ptr(), token_ids + begin, rows * sizeof(int32_t),
                                             cudaMemcpyHostToDevice, ctx.stream()));
         embed_tokens(ctx, weights_.embeddings(), ids, hidden, rows, H, weights_.config().embed_scale);
-        for (const auto& span : inputs_embeds) {
-            const int first = std::max(span.start, begin);
-            const int span_end = std::min(span.start + static_cast<int>(span.rows.shape[0]), begin + rows);
-            if (span_end <= first) continue;
-            const auto src = span.rows.ptr<float>() + static_cast<size_t>(first - span.start) * H;
-            const auto dst = hidden.ptr<float>() + static_cast<size_t>(first - begin) * H;
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, src, static_cast<size_t>(span_end - first) * H * sizeof(float),
-                                                cudaMemcpyDeviceToDevice, ctx.stream()));
-        }
+        replace_image_embeddings(ctx, hidden, begin, rows, H, inputs_embeds);
         const CudaIRVision vision{rope_positions.data ? rope_positions.ptr<int32_t>() + 4 * begin : nullptr,
-                                 0, inputs_embeds, begin};
+                                 rope_offset, inputs_embeds, begin};
         if (pa.enabled) pa.reset();
         auto* nextn = nextn_rows.data ? nextn_rows.ptr<float>() + H : nullptr;
         if (layer_trace || op_trace) {
@@ -472,7 +513,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             auto* seeds = nextn_rows.ptr<float>();
             if (position > 0) FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(seeds, mtp_seed_.ptr(), mtp_seed_.nbytes(),
                                                                cudaMemcpyDeviceToDevice, ctx.stream()));
-            append_mtp_kv_rows(ctx, ids, position == 0 ? nextn : seeds, position, rows, use_fused);
+            append_mtp_kv_rows(ctx, ids, position == 0 ? nextn : seeds, position, rows, use_fused, vision);
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(mtp_seed_.ptr(), seeds + static_cast<size_t>(rows) * H, mtp_seed_.nbytes(),
                                                 cudaMemcpyDeviceToDevice, ctx.stream()));
             sessions_.set_mtp_kv_valid_len(position + rows);
@@ -558,11 +599,11 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
                                                  OpTrace* op_trace, bool save_prefix_checkpoints,
                                                  std::span<const InputEmbedding> inputs_embeds,
                                                  const std::atomic_bool* cancel, bool allow_row_prune,
-                                                 int prefix_anchor_tokens) {
+                                                 int prefix_anchor_tokens, int rope_offset) {
     validate_token_ids({token_ids, static_cast<size_t>(count)}, start_pos, weights_.config().vocab_size);
     execute_prefill_chunks(ctx, token_ids, count, start_pos, use_fused, layer_trace, op_trace, true,
                            save_prefix_checkpoints, inputs_embeds, cancel, nullptr, allow_row_prune,
-                           prefix_anchor_tokens);
+                           prefix_anchor_tokens, nullptr, rope_offset);
     HostTensor logits = ctx.download(work_.logits);
     return {logits.data<float>(), logits.data<float>() + weights_.config().vocab_size};
 }
@@ -575,7 +616,8 @@ void CudaExecutor::save_prefix_checkpoint(CudaContext& ctx, int tokens, const Te
 std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vector<int32_t>& prompt,
                                                bool fused, int* prefilled_tokens, LayerTrace* trace,
                                                OpTrace* op_trace, const std::atomic_bool* cancel,
-                                               int prefix_anchor_tokens) {
+                                               int prefix_anchor_tokens, std::span<const InputEmbedding> embeds,
+                                               std::span<const CudaPrefixImage> images) {
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
     const int length = static_cast<int>(prompt.size());
     int safe_prefix = 0;
@@ -583,7 +625,7 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
         using Output = CudaSessionManager::PrefixOutput;
         auto [prefix, checkpoint_pages] = sessions_.prepare_prefix(ctx, prompt, fused,
             trace || op_trace ? Output::recompute_logits : Output::cached_logits,
-            work_.logits, capture_mtp_hidden_ ? &mtp_seed_ : nullptr);
+            work_.logits, capture_mtp_hidden_ ? &mtp_seed_ : nullptr, false, images);
         safe_prefix = prefix;
         if (prefix > 0 && capture_mtp_hidden_) {
             try {
@@ -606,18 +648,20 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
         } else {
             const bool measure_prefill = capture_mtp_hidden_ && prefix == 0;
             const auto start = measure_prefill ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const ImagePrefillSuffix suffix(embeds, prefix);
             logits = prefill_cuda_impl(ctx, prompt.data() + prefix, length - prefix, prefix, fused,
-                                       trace, op_trace, checkpoint_pages, {}, cancel, true, prefix_anchor_tokens);
+                                       trace, op_trace, checkpoint_pages, suffix.spans, cancel, true,
+                                       prefix_anchor_tokens, suffix.rope_offset);
             if (measure_prefill) sessions_.observe_prefix_prefill(length, std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - start).count());
             save_prefix_checkpoint(ctx, length, &work_.logits);
         }
-        sessions_.retain_tokens(prompt, fused);
+        sessions_.retain_tokens(prompt, fused, images);
         if (prefilled_tokens) *prefilled_tokens = length - prefix;
         return logits;
     } catch (const CudaPrefillCancelled&) {
         const int rollback_limit = sessions_.gdn().empty() ? safe_prefix : length;
-        sessions_.rollback_to_prefix(ctx, prompt, rollback_limit, fused);
+        sessions_.rollback_to_prefix(ctx, prompt, rollback_limit, fused, images);
         throw;
     } catch (...) {
         sessions_.clear_cuda_history();
@@ -647,11 +691,14 @@ struct CudaExecutor::Verify {
     std::optional<GdnReplay> replay;
     Tensor mtp_rows;
     bool enabled = false;
+    int rope_offset = 0;
+    int kv_end = 0;
+    CudaSpecGraphFallback fallback;
 };
 
 bool launch_cuda_spec_graph(cudaStream_t stream, CudaSpecGraphEntry& entry, CudaSpecGraphKey key,
                             uint64_t residency_generation, bool eligible, const std::function<void()>& body,
-                            const std::function<void()>& prepare) {
+                            const std::function<void()>& prepare, CudaSpecGraphFallback* fallback) {
     if (entry.residency_generation != residency_generation) {
         entry.graph.reset();
         entry.residency_generation = residency_generation;
@@ -659,14 +706,16 @@ bool launch_cuda_spec_graph(cudaStream_t stream, CudaSpecGraphEntry& entry, Cuda
     }
     if (!eligible) return false;
     if (!entry.graph.valid() || entry.key != key) {
-        if (entry.failed_key == key) return false;
+        if ((fallback && fallback->headroom_denied) || entry.failed_key == key) return false;
         try {
             if (prepare) prepare();
             entry.graph.capture(stream, body);
             entry.key = key;
         } catch (const std::exception& e) {
             entry.failed_key = key;
-            std::clog << "Speculative CUDA Graph capture failed, using eager: " << e.what() << '\n';
+            if (fallback && dynamic_cast<const CudaGraphHeadroomError*>(&e)) fallback->headroom_denied = true;
+            if (!fallback || !std::exchange(fallback->warned, true))
+                std::clog << "Speculative CUDA Graph capture failed, using eager: " << e.what() << '\n';
             return false;
         }
     }
@@ -712,10 +761,11 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
     const auto body = [&] {
         embed_tokens(ctx, weights_.embeddings(), ids, hidden, rows, H, weights_.config().embed_scale);
         auto* position = positions.ptr<int>();
+        const CudaIRVision vision{nullptr, capture ? capture->rope_offset : 0, {}, 0};
         execute_ir_graph_cuda(ir, ws, ctx, hidden, ids, batch_logits, rows, pos, pos,
             position, position ? position + 1 : nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(),
             sessions_.gdn(), weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, true, true, nullptr,
-            nextn.ptr<float>(), capture && capture->replay ? &*capture->replay : nullptr);
+            nextn.ptr<float>(), capture && capture->replay ? &*capture->replay : nullptr, nullptr, vision);
         if (greedy) for (int row = 0; row < rows; ++row) {
             Tensor row_logits = batch_logits.slice_dim0(row, 1);
             Tensor row_id = ids.slice_dim0(row, 1);
@@ -735,9 +785,9 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
         used_graph = launch_cuda_spec_graph(ctx.stream(), capture->graphs[rows], {bucket, use_fused},
             sessions_.expert_residency_generation(), can_use_cuda_graph(), body,
             [&] {
-                sessions_.require_cuda_graph_headroom(ctx, capture->graphs[rows].graph);
+                sessions_.require_cuda_graph_headroom(ctx, capture->graphs[rows].graph, pos, capture->kv_end);
                 prepare_cuda_ir_capture(ir, ctx, rows, use_fused, true);
-            });
+            }, &capture->fallback);
     }
     if (!used_graph) {
         arena.reset(body_mark);
@@ -763,8 +813,10 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
 }
 
 CudaExecutor::Request<CudaExecutor::Verify> CudaExecutor::begin_verify(
-    CudaContext& ctx, bool native_mtp, bool use_graph, int batch_limit) {
+    CudaContext& ctx, bool native_mtp, bool use_graph, int batch_limit, int rope_offset, int kv_end) {
     Request<Verify> verify(new Verify, [](Verify* p) { delete p; });
+    verify->rope_offset = rope_offset;
+    verify->kv_end = kv_end;
     verify->enabled = native_mtp && use_graph && can_use_cuda_graph() && !prof_acc().enabled;
     if (native_mtp) {
         verify->mtp_rows = cuda_scratch(ctx, {batch_limit + 1, weights_.config().dense.hidden_size});
@@ -808,14 +860,15 @@ struct CudaExecutor::Decode {
     OpTrace* trace;
     bool fused;
     int rope_offset;
+    int kv_end;
     bool capture_failed = false;
-    Decode(const MiniGraph& graph, const CudaModelWeights& weights, OpTrace* t, bool f, int offset)
-        : ir(graph), ws(graph, &weights), trace(t), fused(f), rope_offset(offset) {}
+    Decode(const MiniGraph& graph, const CudaModelWeights& weights, OpTrace* t, bool f, int offset, int end)
+        : ir(graph), ws(graph, &weights), trace(t), fused(f), rope_offset(offset), kv_end(end) {}
 };
 
 CudaExecutor::Request<CudaExecutor::Decode> CudaExecutor::begin_decode(bool fused, OpTrace* trace, bool allocate_timer,
-                                                                       int rope_offset) {
-    Request<Decode> request(new Decode(weights_.ir(fused), weights_, trace, fused, rope_offset), [](Decode* p) { delete p; });
+                                                                       int rope_offset, int kv_end) {
+    Request<Decode> request(new Decode(weights_.ir(fused), weights_, trace, fused, rope_offset, kv_end), [](Decode* p) { delete p; });
     if (trace && allocate_timer) request->timer = std::make_unique<CudaOpTimer>(request->ir.nodes.size());
     return request;
 }
@@ -835,7 +888,7 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
         weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(), weights_.moe_layers(),
         sessions_, r.capture_failed, work_.decode_graph, work_.graph_captured, work_.graph_fused, work_.graph_has_argmax,
         work_.graph_split_bucket, work_.graph_prefix_cut, pos, r.fused, graph, argmax, first_step,
-        r.trace, r.timer.get(), r.rope_offset);
+        r.trace, r.timer.get(), r.rope_offset, r.kv_end);
 }
 
 struct CudaExecutor::DecodeBatchWorkspace {
@@ -1006,7 +1059,7 @@ size_t CudaExecutor::inspect_scratch(CudaContext& ctx) {
 }
 
 void CudaExecutor::project_mtp_input(CudaContext& ctx, const Tensor& ids, const float* seed, float* projected,
-                                     int rows, bool zero_first, bool fused) {
+                                     int rows, bool zero_first, bool fused, const CudaIRVision& vision) {
     const auto& mtp = weights_.mtp();
     const auto& cfg = weights_.config().dense;
     const int H = cfg.hidden_size;
@@ -1025,6 +1078,7 @@ void CudaExecutor::project_mtp_input(CudaContext& ctx, const Tensor& ids, const 
         }
     };
     embed_tokens(ctx, mtp.embedding, ids, emb, rows, H, 1.f);
+    replace_image_embeddings(ctx, emb, vision.chunk_begin, rows, H, vision.spans);
     emit_normalized(emb.ptr<float>(), mtp.enorm, concat.ptr<float>(), rows);
     auto* seed_dest = concat.ptr<float>() + H;
     const int zero_rows = zero_first ? 1 : 0;
@@ -1035,14 +1089,14 @@ void CudaExecutor::project_mtp_input(CudaContext& ctx, const Tensor& ids, const 
 }
 
 void CudaExecutor::append_mtp_kv_rows(CudaContext& ctx, const Tensor& ids, const float* seed,
-                                      int position, int rows, bool fused) {
+                                      int position, int rows, bool fused, const CudaIRVision& vision) {
     auto restore = ctx.scratch_arena().scoped_rewind();
     const auto& layer = weights_.dense_layers().back();
     const auto& cache = sessions_.kv().back();
     const auto& cfg = layer.cfg;
     const int H = cfg.hidden_size, K = cfg.num_key_value_heads * cfg.head_dim;
     auto projected = cuda_scratch(ctx, {rows, H});
-    project_mtp_input(ctx, ids, seed, projected.ptr<float>(), rows, position == 0, fused);
+    project_mtp_input(ctx, ids, seed, projected.ptr<float>(), rows, position == 0, fused, vision);
     auto normalized = cuda_scratch(ctx, {rows, H});
     auto key = cuda_scratch(ctx, {rows, K});
     const auto value = layer.v_proj.data ? cuda_scratch(ctx, {rows, K}) : Tensor{};
@@ -1057,7 +1111,8 @@ void CudaExecutor::append_mtp_kv_rows(CudaContext& ctx, const Tensor& ids, const
         nullptr, layer.k_norm_w.ptr<float>(), nullptr, layer.k_bias.ptr<float>(), layer.v_bias.ptr<float>(),
         false, nullptr, nullptr, rows, 0, cfg.num_key_value_heads, cfg.head_dim, rotary, position, nullptr,
         cfg.rope_theta, cfg.rms_norm_eps, cfg.rope_neox, stream, 0, K, K, layer.rope_factors.ptr<float>(), cache.dtype,
-        cache, layer.v_norm);
+        cache, layer.v_norm, {vision.positions, vision.rope_offset, cfg.mrope_sections[0],
+                             cfg.mrope_sections[1], cfg.mrope_sections[2]});
 }
 
 void CudaExecutor::commit_mtp_rows(CudaContext& ctx, const Verify& verify, std::span<const int32_t> tokens,
@@ -1074,7 +1129,8 @@ void CudaExecutor::commit_mtp_rows(CudaContext& ctx, const Verify& verify, std::
                                                            cudaMemcpyDeviceToDevice, ctx.stream()));
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.ptr(), tokens.data() + first, (rows - first) * sizeof(int32_t),
                                             cudaMemcpyHostToDevice, ctx.stream()));
-        append_mtp_kv_rows(ctx, ids, seeds + first * H, position + first, rows - first, fused);
+        append_mtp_kv_rows(ctx, ids, seeds + first * H, position + first, rows - first, fused,
+                           {nullptr, verify.rope_offset, {}, 0});
     }
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(mtp_seed_.ptr(), seeds + static_cast<size_t>(rows) * H, mtp_seed_.nbytes(),
                                         cudaMemcpyDeviceToDevice, ctx.stream()));
@@ -1102,7 +1158,7 @@ CudaExecutor::Request<CudaExecutor::MtpDraft> CudaExecutor::begin_mtp(CudaContex
 }
 
 bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int32_t token,
-    bool use_draft_hidden, bool use_fused, const Verify& verify) {
+    bool use_draft_hidden, bool use_fused, Verify& verify) {
     const auto device = ctx.activate();
     const int H = weights_.config().dense.hidden_size;
     const auto* seed = use_draft_hidden ? draft.hidden.ptr<float>() : mtp_seed_.ptr<float>();
@@ -1116,11 +1172,12 @@ bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int
     auto ids = draft.args.slice_dim0(0, 1);
     auto body = [&] {
         auto projected = cuda_scratch(ctx, {1, H});
-        project_mtp_input(ctx, ids, draft.seed.ptr<float>(), projected.ptr<float>(), 1, false, use_fused);
+        const CudaIRVision vision{nullptr, verify.rope_offset, {}, 0};
+        project_mtp_input(ctx, ids, draft.seed.ptr<float>(), projected.ptr<float>(), 1, false, use_fused, vision);
         execute_ir_graph_cuda(weights_.mtp().graph, draft.ws, ctx, projected, ids, work_.logits,
             1, position, position, dev + 1, dev + 2, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(),
             sessions_.gdn(), weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, true, false,
-            nullptr, draft.hidden.ptr<float>());
+            nullptr, draft.hidden.ptr<float>(), nullptr, nullptr, vision);
         if (weights_.mtp().head_scale != 1.f)
             cuda_ops::scale_f32(work_.logits.ptr<float>(), weights_.config().vocab_size, weights_.mtp().head_scale, ctx.stream());
         decode_argmax(ctx, work_.logits, ids, weights_.config().vocab_size);
@@ -1132,7 +1189,8 @@ bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int
         decode_split_bucket(ctx, weights_.dense_layers().back().cfg, 1, position + 1, use_fused));
     const bool captured = verify.enabled && launch_cuda_spec_graph(ctx.stream(), draft.graph, {bucket, use_fused},
         sessions_.expert_residency_generation(), can_use_cuda_graph(), body,
-        [&] { sessions_.require_cuda_graph_headroom(ctx, draft.graph.graph); });
+        [&] { sessions_.require_cuda_graph_headroom(ctx, draft.graph.graph, position, verify.kv_end); },
+        &verify.fallback);
     if (!captured) {
         spec_arena.reset(mark);
         body();

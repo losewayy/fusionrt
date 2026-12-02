@@ -94,7 +94,8 @@ public:
                                           bool use_fused = true, int* prefilled_tokens = nullptr,
                                           LayerTrace* trace = nullptr, OpTrace* op_trace = nullptr,
                                           const std::atomic_bool* cancel = nullptr,
-                                          int prefix_anchor_tokens = 0);
+                                          int prefix_anchor_tokens = 0,
+                                          std::span<const InputEmbedding> inputs_embeds = {});
     std::vector<int32_t> generate_cuda(CudaContext& ctx, const std::vector<int32_t>& prompt_ids,
                                        int max_new_tokens, bool use_fused = true, bool use_graph = false,
                                        GenerationStats* stats = nullptr, bool keep_state = false, int start_pos = 0,

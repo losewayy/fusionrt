@@ -10,6 +10,7 @@
 namespace fusionrt {
 
 struct CudaPrefillCancelled {};
+struct CudaIRVision;
 
 class CudaExecutor {
 public:
@@ -28,11 +29,13 @@ public:
     void set_mtp_hidden_capture(bool capture) { capture_mtp_hidden_ = capture; }
     std::vector<float> prefill_cached(CudaContext&, const std::vector<int32_t>&, bool fused, int* prefilled_tokens,
                                       LayerTrace*, OpTrace*, const std::atomic_bool* cancel,
-                                      int prefix_anchor_tokens = 0);
+                                      int prefix_anchor_tokens = 0, std::span<const InputEmbedding> = {},
+                                      std::span<const CudaPrefixImage> = {});
     int prefill_draft_cached(CudaContext&, const std::vector<int32_t>&, bool fused, const std::atomic_bool* cancel);
     void save_prefix_checkpoint(CudaContext&, int tokens, const Tensor* logits, bool pinned = false);
     int prefill_batch_limit(CudaContext&, bool verify = false) const;
     void validate_input_embeddings(std::span<const InputEmbedding>, size_t tokens) const;
+    std::vector<CudaPrefixImage> prefix_images(CudaContext&, std::span<const InputEmbedding>) const;
     void ensure_kv(CudaContext&, int first_write, int tokens);
     bool preview_block(CudaContext&, std::span<const int32_t>, int prefix, bool fused, std::span<float> logits,
                        CudaGraphExec* graph);
@@ -41,11 +44,11 @@ public:
                                 LayerTrace*, OpTrace*, bool compute_logits = true, bool checkpoint_pages = false,
                                 std::span<const InputEmbedding> = {}, const std::atomic_bool* cancel = nullptr,
                                 PrefillReplay* = nullptr, bool allow_row_prune = false,
-                                int prefix_anchor_tokens = 0, bool* rows_pruned = nullptr);
+                                int prefix_anchor_tokens = 0, bool* rows_pruned = nullptr, int rope_offset = 0);
     std::vector<float> prefill_cuda_impl(CudaContext&, const int32_t*, int count, int start_pos, bool fused,
                                        LayerTrace* = nullptr, OpTrace* = nullptr, bool checkpoint_pages = false,
                                        std::span<const InputEmbedding> = {}, const std::atomic_bool* cancel = nullptr,
-                                       bool allow_row_prune = true, int prefix_anchor_tokens = 0);
+                                       bool allow_row_prune = true, int prefix_anchor_tokens = 0, int rope_offset = 0);
     size_t inspect_scratch(CudaContext&);
     int32_t download_argmax(CudaContext&);
     int32_t sample_gpu(CudaContext&);
@@ -63,7 +66,8 @@ public:
     struct MtpDraft;
     struct Bench;
     template<class T> using Request = std::unique_ptr<T, void(*)(T*)>;
-    Request<Decode> begin_decode(bool fused, OpTrace* trace = nullptr, bool allocate_timer = false, int rope_offset = 0);
+    Request<Decode> begin_decode(bool fused, OpTrace* trace = nullptr, bool allocate_timer = false,
+                                 int rope_offset = 0, int kv_end = 0);
     bool decode(CudaContext&, Decode&, int pos, bool graph, bool argmax, bool first_step = true,
                 const int32_t* token = nullptr, bool ensure = true);
 
@@ -74,7 +78,8 @@ public:
     Tensor decode_batch(CudaContext&, std::span<const DecodeBatchRow>);
     void reset_decode_batch_workspace() { decode_batch_.reset(); }
 
-    Request<Verify> begin_verify(CudaContext&, bool native_mtp, bool graph, int batch_limit);
+    Request<Verify> begin_verify(CudaContext&, bool native_mtp, bool graph, int batch_limit,
+                                 int rope_offset = 0, int kv_end = 0);
     bool verify_cuda(CudaContext&, const std::vector<int32_t>&, int pos, bool fused,
                      std::vector<float>&, std::vector<int32_t>&, bool greedy, bool retain_last_logits,
                      Verify* = nullptr);
@@ -82,7 +87,7 @@ public:
     void commit_mtp_rows(CudaContext&, const Verify&, std::span<const int32_t>, int position,
                          bool pending_kv_written, bool fused);
     Request<MtpDraft> begin_mtp(CudaContext&, bool cutoff);
-    bool mtp_step(CudaContext&, MtpDraft&, int position, int32_t token, bool use_draft_hidden, bool fused, const Verify&);
+    bool mtp_step(CudaContext&, MtpDraft&, int position, int32_t token, bool use_draft_hidden, bool fused, Verify&);
     std::pair<int32_t, float> read_mtp(CudaContext&, const MtpDraft&);
 
     Request<Bench> begin_bench(CudaContext&, int pp);
@@ -99,8 +104,9 @@ public:
 
 private:
     void project_mtp_input(CudaContext&, const Tensor& ids, const float* seed, float* projected,
-                           int rows, bool zero_first, bool fused);
-    void append_mtp_kv_rows(CudaContext&, const Tensor& ids, const float* seed, int position, int rows, bool fused);
+                           int rows, bool zero_first, bool fused, const CudaIRVision&);
+    void append_mtp_kv_rows(CudaContext&, const Tensor& ids, const float* seed, int position, int rows, bool fused,
+                            const CudaIRVision&);
     friend struct CudaReviewTestAccess;
     CudaModelWeights& weights_;
     CudaSessionManager& sessions_;

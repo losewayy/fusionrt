@@ -1091,7 +1091,8 @@ int cmd_run(int argc, char** argv) {
             std::clog << "auto-config: attached --mmproj " << model_filename(mmproj) << " (pass --no-mmproj to disable)\n";
     }
     if (!model_path.empty() && !speculative.enabled() && !speculative.no_mtp && !block_diffusion && !chat_mode &&
-        !trace_moe && route_trace_path.empty() && image_paths.empty() && cli::gguf_has_native_mtp(model_path)) {
+        !trace_moe && route_trace_path.empty() && (image_paths.empty() || backend_s == "cuda") &&
+        cli::gguf_has_native_mtp(model_path)) {
         speculative.mtp = true;
         speculative.draft_tokens = 0;
         std::clog << "auto-config: enabled --spec-mtp --draft-tokens auto (native MTP detected; pass --no-spec-mtp to disable)\n";
@@ -1104,8 +1105,8 @@ int cmd_run(int argc, char** argv) {
     if (!image_paths.empty() && mmproj.empty()) throw std::invalid_argument("--image requires --mmproj");
     if (!mmproj.empty() && chat_mode)
         throw std::invalid_argument("--mmproj requires non-interactive run");
-    if (!image_paths.empty() && speculative.enabled())
-        throw std::invalid_argument("Image input requires standard decoding");
+    if (!image_paths.empty() && speculative.enabled() && !(backend_s == "cuda" && speculative.mtp))
+        throw std::invalid_argument("Image input requires standard decoding or CUDA native MTP");
     speculative.validate(!model_path.empty());
     if (json_grammar && chat_mode) throw std::invalid_argument("JSON grammar requires non-interactive run");
     if (speculative.enabled() && chat_mode)

@@ -309,6 +309,7 @@ public:
     size_t host_bytes() const { return host_pages_ * page_bytes_; }
     int host_pages() const { return host_pages_; }
     int spilled_pages(const Table&, int tokens) const;
+    size_t pending_growth_bytes(const Table&, int first_write, int tokens) const;
 
 private:
     friend struct CudaReviewTestAccess;
@@ -324,6 +325,8 @@ private:
         size_t refs = 0;
         int next_free = -1;
     };
+    int missing_pages(const Table&, int first_page, int requested) const;
+    int growable_pages(int missing) const;
     bool grow(int count);
     int acquire();
     void drop(int id);

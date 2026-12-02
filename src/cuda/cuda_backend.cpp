@@ -328,6 +328,28 @@ void CudaKvPool::restore_pages_from_host(CudaContext& ctx, Table& table, int req
     table.published_ = std::min(table.published_, batch.front().first);
 }
 
+int CudaKvPool::missing_pages(const Table& table, int first, int requested) const {
+    const int existing = static_cast<int>(table.pages_.size());
+    int needed = std::max(0, requested - existing);
+    for (int p = table.spilled_ > 0 ? 0 : first; p < std::min(requested, existing); ++p) {
+        const int id = table.pages_[p];
+        needed += id < 0 || (p >= first && physical_[id].refs > 1);
+    }
+    return std::max(0, needed - (static_cast<int>(physical_.size()) - pages_));
+}
+
+int CudaKvPool::growable_pages(int missing) const {
+    return vram_budget_bytes_ == 0 ? missing : static_cast<int>(
+        std::min(static_cast<size_t>(missing), (vram_budget_bytes_ - reserved_bytes()) / page_bytes_));
+}
+
+size_t CudaKvPool::pending_growth_bytes(const Table& table, int first_write, int tokens) const {
+    if (!page_bytes_ || tokens <= 0) return 0;
+    const int requested = kv_pages_for(tokens);
+    const int first = first_write < tokens ? first_write / kKvPageTokens : requested;
+    return static_cast<size_t>(growable_pages(missing_pages(table, first, requested))) * page_bytes_;
+}
+
 void CudaKvPool::ensure(CudaContext& ctx, std::span<const CudaKvView> layers, Table& table,
                         int first_write, int tokens, std::span<Table* const> paused,
                         const std::function<void(size_t, bool)>& reclaim) {
@@ -335,11 +357,6 @@ void CudaKvPool::ensure(CudaContext& ctx, std::span<const CudaKvView> layers, Ta
     const int requested = kv_pages_for(tokens);
     const int existing = static_cast<int>(table.pages_.size());
     const int first = first_write < tokens ? first_write / kKvPageTokens : requested;
-    int needed = std::max(0, requested - existing);
-    for (int p = table.spilled_ > 0 ? 0 : first; p < std::min(requested, existing); ++p) {
-        const int id = table.pages_[p];
-        needed += id < 0 || (p >= first && physical_[id].refs > 1);
-    }
     if (requested > layers.front().max_pages) throw std::invalid_argument("KV position exceeds context");
     if (page_bytes_ == 0) {
         for (const auto& layer : layers) page_bytes_ += layer.page_bytes();
@@ -347,10 +364,9 @@ void CudaKvPool::ensure(CudaContext& ctx, std::span<const CudaKvView> layers, Ta
     if (vram_budget_bytes_ && static_cast<size_t>(requested) > vram_budget_bytes_ / page_bytes_)
         throw std::invalid_argument("Active KV needs " + std::to_string(requested * page_bytes_) +
             " bytes, exceeding the " + std::to_string(vram_budget_bytes_) + "-byte KV budget");
-    const int missing = needed - (static_cast<int>(physical_.size()) - pages_);
+    const int missing = missing_pages(table, first, requested);
     if (missing > 0) {
-        const int growth = vram_budget_bytes_ == 0 ? missing : static_cast<int>(
-            std::min(static_cast<size_t>(missing), (vram_budget_bytes_ - reserved_bytes()) / page_bytes_));
+        const int growth = growable_pages(missing);
         int to_spill = missing - growth;
         const auto target = reserved_bytes() + growth * page_bytes_;
         if (growth > 0 && reclaim) reclaim(target, false);

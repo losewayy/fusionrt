@@ -73,6 +73,8 @@ FusionRT 会按硬件与权重自动把能开的最优能力全部打开，只�
 | `--draft-model GGUF` / `--spec-ngram K` | 关闭 | 外挂小模型草稿投机 / N-gram 投机 | 适用于无原生 MTP 的模型，三类投机互斥 |
 | `--block-diffusion` | 关闭 | 启用 Clover 预览版 GGUF 块扩散解码 | 仅 CUDA + Clover；与 `--mmproj`、投机解码、路由跟踪、连续合批全互斥 |
 
+CUDA 服务可复用包含相同图片的提示前缀；更换图片后，不会复用该图片及其后续 token 的缓存。原生 MTP 可在图片预填充后继续投机解码；带图片的请求仍不启用外挂草稿模型或 N-gram 投机。
+
 ### 5. 采样与纯调试开关
 
 - **采样参数**：`--temp`、`--top-k`、`--top-p`、`--min-p`、`--repeat-penalty`、`--seed`、`--json`（JSON 语法约束）。

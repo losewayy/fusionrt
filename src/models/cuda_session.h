@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fusionrt/model_types.h"
+#include "cuda_prefix.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace fusionrt {
@@ -43,17 +44,16 @@ public:
     void upload_recurrent(CudaContext&, const HostRecurrentState&);
     void clear_cuda_history();
     void clear_histories();
-    bool rollback_to_prefix(CudaContext&, std::span<const int32_t> tokens, int limit, bool fused);
-    void forget_tokens() { active().cached_tokens.clear(); }
-    void retain_tokens(std::span<const int32_t> tokens, bool fused) {
-        active().cached_tokens.assign(tokens.begin(), tokens.end());
-        active().cached_fused = fused;
-    }
+    bool rollback_to_prefix(CudaContext&, std::span<const int32_t> tokens, int limit, bool fused,
+                            std::span<const CudaPrefixImage> images = {});
+    void forget_tokens() { active().cached_tokens.clear(); active().cached_images.clear(); }
+    void retain_tokens(std::span<const int32_t> tokens, bool fused, std::span<const CudaPrefixImage> images = {});
     void truncate(int tokens);
     int mtp_kv_valid_len() const { return active().mtp_kv_valid_len; }
     void set_mtp_kv_valid_len(int tokens) { active().mtp_kv_valid_len = tokens; }
     // A leased slot cannot be a prefix destination or a spill/eviction victim for another request.
-    std::optional<size_t> try_lease(int tokens, std::span<const int32_t> reusable_prompt);
+    std::optional<size_t> try_lease(int tokens, std::span<const int32_t> reusable_prompt,
+                                    std::span<const CudaPrefixImage> images = {});
     void select_slot(size_t index);
     void release_lease(size_t index, bool keep_prefix);
     size_t num_leases() const { return num_leases_; }
@@ -63,7 +63,8 @@ public:
     void zero_cuda_gdn(CudaContext&);
     void reset_kv_and_state(CudaContext&);
     void adjust_elasticity(CudaContext&);
-    void require_cuda_graph_headroom(CudaContext&, CudaGraphExec& replacing) const;
+    void require_cuda_graph_headroom(CudaContext&, CudaGraphExec& replacing,
+                                     int first_write = 0, int end = 0) const;
     void ensure_cuda_kv(CudaContext&, int first_write, int tokens, std::span<CudaSparseMoELayer>);
     void validate_cuda_kv_capacity(int tokens) const;
     void promote_cuda_expert_slabs(CudaContext&, int budgeted_tokens, std::span<CudaSparseMoELayer>);
@@ -77,13 +78,13 @@ public:
     enum class PrefixOutput { cached_logits, recompute_logits, state_only };
     Prefix prepare_prefix(CudaContext&, const std::vector<int32_t>&, bool fused,
                           PrefixOutput, const Tensor& logits = {}, const Tensor* mtp_hidden = nullptr,
-                          bool fixed_destination = false);
+                          bool fixed_destination = false, std::span<const CudaPrefixImage> images = {});
 
 private:
     friend struct CudaReviewTestAccess;
     const CudaModelWeights& weights_;
     std::function<void()> invalidate_graph_;
-    size_t pending_kv_bytes() const;
+    size_t pending_kv_commitment_bytes() const;
     struct GdnSnapshot {
         std::unique_ptr<uint8_t, decltype(&cudaFree)> data{nullptr, cudaFree};
         std::unique_ptr<uint8_t, decltype(&cudaFreeHost)> pinned_host{nullptr, cudaFreeHost};
@@ -109,8 +110,9 @@ private:
         void* gdn_data = nullptr;
         size_t ssm_bytes = 0;
         std::vector<GdnCheckpoint> checkpoints;
-        // Checkpoints belong to exact prefixes of this token history.
+        // Checkpoints belong to exact prefixes of these tokens and images.
         std::vector<int32_t> cached_tokens;
+        std::vector<CudaPrefixImage> cached_images;
         int mtp_kv_valid_len = 0;
         bool cached_fused = true;
         uint64_t last_used = 0;
@@ -120,6 +122,7 @@ private:
         CudaKvPool::Table pages;
         std::vector<GdnCheckpoint> checkpoints;
         std::vector<int32_t> cached_tokens;
+        std::vector<CudaPrefixImage> cached_images;
         int mtp_kv_valid_len = 0;
         bool cached_fused = true;
         uint64_t last_used = 0;
