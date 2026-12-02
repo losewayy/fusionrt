@@ -1,5 +1,6 @@
 #include "test_support.h"
 #include "../src/models/cuda_executor.h"
+#include "../src/models/cuda_graph_prefix.h"
 #include "../src/models/cuda_session.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -25,6 +26,37 @@ void test_wave3() {
     auto check = [](bool passed, const char* error) {
         if (!passed) throw std::runtime_error(error);
     };
+    {
+        // Exercise the production boundary proof with no CUDA device, including
+        // the fused residual pattern that used to move across the placement cut.
+        MiniGraph ir;
+        ir.hidden_size = 32;
+        ir.input_value = ir.new_value(32);
+        const int boundary = ir.new_value(32);
+        const int normalized = ir.new_value(32);
+        ir.output_value = ir.new_value(32);
+        std::array<float, 32 * 32> storage{};
+        auto norm = Tensor::make_contiguous({32}, DType::F32, Backend::CPU, storage.data());
+        auto matrix = Tensor::make_contiguous({32, 32}, DType::F32, Backend::CPU, storage.data());
+        ir.add_node({.op = OpKind::ADD_RESIDUAL, .inputs = {ir.input_value, ir.input_value},
+                     .out = boundary, .output_cols = 32});
+        ir.add_node({.op = OpKind::RMSNORM, .inputs = {boundary}, .out = normalized, .output_cols = 32,
+                     .input_cols = 32, .norm_weight = &norm, .weight_stage = 1});
+        ir.add_node({.op = OpKind::LINEAR, .inputs = {normalized}, .out = ir.output_value, .output_cols = 32,
+                     .input_cols = 32, .weight = &matrix, .weight_stage = 1});
+        const auto prefix = [&] {
+            return find_cuda_graph_prefix(ir, [](const IRNode&) { return true; },
+                [&](int cut, int value) { return cuda_ir_can_split(ir, cut, value); });
+        };
+        check(prefix() == std::pair{1, boundary}, "Raw streamed CUDA IR should have a resident graph prefix");
+        optimize_graph(ir);
+        check(ir.nodes.size() == 2 && prefix() == std::pair{1, boundary}, "Fusion must preserve the resident graph cut");
+        ir.nodes.back().inputs.push_back(ir.input_value);
+        check(!prefix(), "Reject a suffix that needs a second prefix activation");
+        ir.nodes.back().inputs.pop_back();
+        ir.nodes.front().weight_stage = 0;
+        check(!prefix(), "Do not capture a prefix when the first layer streams");
+    }
     const float logits[] = {3.0f, 2.0f, -4.0f};
     std::mt19937_64 rng(42);
     SamplingParams params;
@@ -180,8 +212,48 @@ void test_wave3() {
     const auto& layer = tied.dense_layers().front();
     check(layer.q_bias.data && layer.k_bias.data && layer.v_bias.data && layer.cfg.rope_neox &&
           layer.cfg.partial_rotary_factor == 0.5f && layer.cfg.rope_theta == 12345.0f, "Qwen2 metadata and QKV biases");
-    weights.emplace_back("output.weight", q_emb);
     gguf = {};
+    {
+        auto fit_metadata = metadata;
+        auto fit_weights = weights;
+        fit_metadata["qwen2.block_count"] = uint32_t{5};
+        for (int block = 1; block < 5; ++block) {
+            for (const auto& [name, tensor] : weights) {
+                if (!name.starts_with("blk.0.")) continue;
+                // Distinct weights detect stale copies and reuse of a live slot.
+                const auto copy = name.ends_with("attn_q.weight") || name.ends_with("ffn_gate.weight")
+                    ? rand_f32({256, 256}, rng, 0.03f) : tensor;
+                fit_weights.emplace_back("blk." + std::to_string(block) + "." + name.substr(6), copy);
+            }
+        }
+        check(GgufFile::write_v3(model_path, fit_metadata, fit_weights, &error), "Write streamed graph fixture");
+        const std::vector<int32_t> prompt{1, 2, 3, 5};
+        CudaContext resident_ctx(0, 0, 64);
+        FusionModel resident(HybridModelConfig{});
+        check(resident.load_gguf(resident_ctx, model_path, &error, 32), "Load resident reference");
+        const auto expected = resident.generate_cuda(resident_ctx, prompt, 8, true, false);
+        for (bool single : {false, true}) {
+            CudaContext fit_ctx(0, 3, 64);  // Fixed resident arena, independent of actual device size.
+            auto fit_profile = profile;
+            if (single) fit_profile.vram_total_mb = 194;  // 64 MiB scratch + 128 MiB reserve + 2 MiB headroom.
+            FusionModel streamed(HybridModelConfig{});
+            streamed.set_device_profile(fit_ctx, fit_profile);
+            streamed.enable_auto_fit(true);
+            check(streamed.load_gguf(fit_ctx, model_path, &error, 32), "Load streamed graph fixture");
+            const auto& layers = streamed.dense_layers();
+            check(layers[2].q_proj.data == layers[4].q_proj.data, "The tail must reuse its first transfer slot");
+            int copy_engines = 0;
+            FUSIONRT_CUDA_CHECK(cudaDeviceGetAttribute(&copy_engines, cudaDevAttrAsyncEngineCount, fit_ctx.info().device_id));
+            check((layers[2].q_proj.data == layers[3].q_proj.data) == (single || !copy_engines),
+                  "Tight budget must use one slot; feasible overlap must bind alternating device addresses");
+            check(streamed.recommended_cuda_graph(), "Recommended graph should allow a streamed tail");
+            check(streamed.generate_cuda(fit_ctx, prompt, 8, true, false) == expected, "Streamed eager token parity");
+            streamed.reset_kv_and_state(fit_ctx);
+            check(streamed.generate_cuda(fit_ctx, prompt, 8, true, true) == expected &&
+                  CudaReviewTestAccess::graph(streamed).valid(), "Resident prefix graph must replay with streamed token parity");
+        }
+    }
+    weights.emplace_back("output.weight", q_emb);
     load(untied);
     const std::vector<int32_t> prefix{1, 2, 3}, branched{1, 2, 5, 6};
     untied.reset_kv_and_state(ctx);

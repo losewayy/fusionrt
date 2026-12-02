@@ -370,7 +370,8 @@ void optimize_graph(MiniGraph& g) {
             }
             if (first_use_idx < 0) continue;
             IRNode& fus = g.nodes[static_cast<size_t>(first_use_idx)];
-            if ((fus.op != OpKind::FUSED_RMSNORM_LINEAR && !fus.share_quantized_activation) ||
+            if (add.weight_stage != fus.weight_stage ||
+                (fus.op != OpKind::FUSED_RMSNORM_LINEAR && !fus.share_quantized_activation) ||
                 fus.inputs.size() != 1 || fus.inputs[0] != v_res) {
                 continue;
             }
@@ -391,7 +392,7 @@ void optimize_graph(MiniGraph& g) {
         IRNode& lin = g.nodes[i];
         const bool geglu = act.op == OpKind::GEGLU_INTERLEAVED;
         if (!act.alive || (act.op != OpKind::SWIGLU_INTERLEAVED && !geglu) || act.inputs.size() != 1 || uses[act.out] != 1 ||
-            !lin.alive || lin.op != OpKind::LINEAR || lin.inputs.size() != 1 ||
+            !lin.alive || lin.weight_stage != act.weight_stage || lin.op != OpKind::LINEAR || lin.inputs.size() != 1 ||
             lin.inputs[0] != act.out || lin.input_cols != act.output_cols || !gated_linear_weight(lin.weight)) continue;
         lin.op = geglu ? OpKind::GEGLU_Q8_LINEAR : OpKind::SWIGLU_Q8_LINEAR;
         lin.inputs[0] = act.inputs[0];

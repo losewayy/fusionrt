@@ -29,36 +29,6 @@ int mla_attention_splits(const CostHardware& hw, const DenseGQAConfig& cfg, int 
     return select_decode_splits(hw, visible, blocks, limit);
 }
 
-bool cuda_ir_can_split(const MiniGraph& graph, int cut, int boundary) {
-    const auto valid_value = [&](int id) { return id >= 0 && static_cast<size_t>(id) < graph.values.size(); };
-    if (cut <= 0 || static_cast<size_t>(cut) >= graph.nodes.size() || !valid_value(boundary) ||
-        boundary == graph.input_value || !valid_value(graph.input_value) ||
-        graph.values[boundary].cols != graph.hidden_size)
-        return false;
-
-    // The suffix starts with just the copied activation. Every other input
-    // must be produced by an earlier live suffix node.
-    std::vector<bool> available(graph.values.size());
-    const auto& producer = graph.nodes[cut - 1];
-    if (!producer.alive || producer.out != boundary || producer.output_cols != graph.hidden_size ||
-        (producer.op != OpKind::MOE_FFN_BLOCK && !(graph.block_preview && producer.op == OpKind::ADD_RESIDUAL)))
-        return false;
-    available[boundary] = true;
-    for (size_t i = cut; i < graph.nodes.size(); ++i) {
-        const auto& node = graph.nodes[i];
-        if (!node.alive) continue;
-        for (const int id : node.inputs) {
-            if (!valid_value(id) || !available[id]) return false;
-        }
-        for (const int id : {node.out, node.residual_out, node.secondary_out}) {
-            if (id == -1) continue;
-            if (!valid_value(id)) return false;
-            available[id] = true;
-        }
-    }
-    return valid_value(graph.output_value) && available[graph.output_value];
-}
-
 namespace {
 
 bool fuse_gqa_projection_bias(const IRNode& node, const CudaDenseGQALayer& layer,
@@ -97,7 +67,8 @@ const IRNode* gated_mmq_consumer(const MiniGraph& g, const std::vector<int>& las
     // must be its only reader when it also owns the last use.
     if (next == end || last_use[node.out] != next) return nullptr;
     const auto& down = g.nodes[next];
-    if ((down.op != OpKind::SWIGLU_Q8_LINEAR && down.op != OpKind::GEGLU_Q8_LINEAR) ||
+    if (down.weight_stage != node.weight_stage ||
+        (down.op != OpKind::SWIGLU_Q8_LINEAR && down.op != OpKind::GEGLU_Q8_LINEAR) ||
         down.inputs.size() != 1 || down.inputs[0] != node.out || down.output_logits ||
         down.secondary_weight || down.output_scale != 1.0f) return nullptr;
 
@@ -223,6 +194,15 @@ void execute_ir_graph_cuda(
     bufs[segment ? segment->input_value : g.input_value] =
         Tensor::make_contiguous({M, H}, DType::F32, Backend::CUDA, x_input.ptr());
     auto& pa = prof_acc();
+    CudaWeightStaging::Pass staging(ws.weights ? &ws.weights->weight_staging() : nullptr, ctx.stream());
+    const auto next_stage = [&](int from, int current) {
+        for (int i = from; i < num_nodes; ++i) {
+            const auto& next = g.nodes[i];
+            if (next.alive && next.weight_stage >= 0 && next.weight_stage != current) return next.weight_stage;
+        }
+        return -1;
+    };
+    if (staging.overlaps()) staging.prefetch(next_stage(first_node, -1));
     int staged_layer = -1;
     bool compacted = false;
     for (int ni = first_node; ni < num_nodes; ++ni) {
@@ -252,9 +232,9 @@ void execute_ir_graph_cuda(
         }
         const IRNode& node = g.nodes[ni];
         if (!node.alive) continue;
-        if (node.weight_stage >= 0 && node.weight_stage != staged_layer) {
-            if (!ws.weights) throw std::logic_error("Missing CUDA model for weight streaming");
-            ws.weights->stage_layer(ctx, node.weight_stage);
+        const bool stage_changed = node.weight_stage != staged_layer;
+        if (stage_changed) {
+            staging.enter(node.weight_stage);
             staged_layer = node.weight_stage;
         }
         if (ni > non_carry_busy_until) {
@@ -346,7 +326,8 @@ void execute_ir_graph_cuda(
                     !node.share_quantized_activation && node.out != g.nextn_hidden &&
                     ni + 1 < num_nodes && last_use[node.out] == ni + 1) {
                     const auto& next = g.nodes[ni + 1];
-                    if (next.alive && next.op == OpKind::ADD_RESIDUAL && next.inputs[1] == node.out &&
+                    if (next.alive && next.weight_stage == node.weight_stage &&
+                        next.op == OpKind::ADD_RESIDUAL && next.inputs[1] == node.out &&
                         next.inputs[0] != node.out && next.output_cols == node.input_cols) {
                         const auto& residual = bufs[next.inputs[0]];
                         if (residual.data && residual.dtype == DType::F32) {
@@ -919,6 +900,9 @@ void execute_ir_graph_cuda(
                 break;
             }
         }
+        // Start the next copy after queuing this layer's first consumer.
+        if (stage_changed && staged_layer >= 0 && staging.overlaps())
+            staging.prefetch(next_stage(ni + 1, staged_layer));
         if (node.deepstack_index >= 0) {
             for (const auto& span : vision.spans) {
                 if (static_cast<size_t>(node.deepstack_index) >= span.deepstack.size()) continue;
@@ -969,6 +953,7 @@ void execute_ir_graph_cuda(
             }
         }
     }
+    staging.finish();
     if constexpr (Observe) {
         observer->collect(first_node, num_nodes, M, pos_host, start_pos, compute_logits, all_logits,
                           pos_dev ? nullptr : image_bounds, dense_layers, kv_states, moe_layers);

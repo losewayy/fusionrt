@@ -3,7 +3,9 @@
 #include "fusionrt/types.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -35,7 +37,8 @@ struct Plan {
     bool fits = false;
     size_t resident_layers = 0;
     size_t resident_weights = 0;
-    size_t window_bytes = 0;
+    std::array<size_t, 2> slots{};
+    size_t window_bytes = 0;  // Total device bytes across both slots.
     size_t device_bytes = 0;
     size_t minimum_device_bytes = 0;
 };
@@ -45,31 +48,50 @@ inline size_t add(size_t a, size_t b) {
     return a + b;
 }
 
-// Evaluate every resident prefix, using just one transfer window for its suffix.
-// This maximizes the number of resident layers in the contiguous placement policy.
+struct WddmMemory { size_t budget, usage; };
+
+inline size_t residency_headroom(size_t cuda_free, std::optional<WddmMemory> wddm, size_t reclaimable) {
+    size_t free = add(cuda_free, reclaimable);
+    if (wddm) {
+        const auto usage = wddm->usage - std::min(wddm->usage, reclaimable);
+        free = std::min(free, wddm->budget - std::min(wddm->budget, usage));
+    }
+    return free;
+}
+
+inline size_t slot_for(size_t layer, size_t resident_prefix, bool double_buffered) {
+    return double_buffered ? (layer - resident_prefix) % 2 : 0;
+}
+
+// Prefer full residency. Otherwise reserve at most two precisely-sized transfer
+// windows; if even the smallest double-buffered placement won't fit, use one.
 // KV and recurrent state stay on-device even for layers with streamed weights.
-inline Plan plan(const Budget& budget, std::span<const size_t> layers) {
-    std::vector<size_t> window(layers.size() + 1);
-    for (size_t i = layers.size(); i > 0; --i) window[i - 1] = std::max(window[i], layers[i - 1]);
+inline Plan plan(const Budget& budget, std::span<const size_t> layers, bool overlap = true) {
+    std::vector<std::array<size_t, 2>> windows(layers.size() + 1);
+    for (size_t i = layers.size(); i > 0; --i)
+        windows[i - 1] = {std::max(windows[i][1], layers[i - 1]), windows[i][0]};
     const auto state = add(budget.session_bytes, budget.kv_bytes);
     size_t resident = budget.shared_weights;
     const auto base = add(state, budget.charge_resident_weights ? resident : 0);
-    Plan best;
-    // With an external arena, more resident weights can reduce the device charge.
-    best.minimum_device_bytes = std::numeric_limits<size_t>::max();
+    Plan single, pipelined;
+    size_t minimum = add(base, std::max(windows.front()[0], windows.front()[1]));
+    if (budget.shared_weights <= budget.arena_bytes) minimum = std::numeric_limits<size_t>::max();
     for (size_t n = 0; n <= layers.size() && resident <= budget.arena_bytes; ++n) {
-        const auto device = add(add(state, budget.charge_resident_weights ? resident : 0), window[n]);
-        best.minimum_device_bytes = std::min(best.minimum_device_bytes, device);
-        if (device <= budget.device_bytes) {
-            best.fits = true;
-            best.resident_layers = n;
-            best.resident_weights = resident;
-            best.window_bytes = window[n];
-            best.device_bytes = device;
+        const auto fixed = add(state, budget.charge_resident_weights ? resident : 0);
+        const auto slots = windows[n];
+        const auto window = std::max(slots[0], slots[1]);
+        const auto device = add(fixed, window);
+        minimum = std::min(minimum, device);
+        if (device <= budget.device_bytes) single = {true, n, resident, {window, 0}, window, device};
+        if (overlap && slots[0] && slots[1] && slots[0] <= budget.device_bytes &&
+            slots[1] <= budget.device_bytes - slots[0]) {
+            const auto both = slots[0] + slots[1];
+            if (fixed <= budget.device_bytes - both) pipelined = {true, n, resident, slots, both, fixed + both};
         }
         if (n < layers.size()) resident = add(resident, layers[n]);
     }
-    if (budget.shared_weights > budget.arena_bytes) best.minimum_device_bytes = add(base, window.front());
+    auto best = single.fits && (layers.size() - single.resident_layers <= 1 || !pipelined.fits) ? single : pipelined;
+    best.minimum_device_bytes = minimum;
     return best;
 }
 

@@ -2,56 +2,13 @@
 
 #include "cuda_dispatch.h"
 #include "cuda_moe_plan.h"
+#include "cuda_tile_copy.h"
 #include "fusionrt/cost_model.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include <cstring>
 
 namespace fusionrt {
-
-class MoeExpertCopy {
-public:
-    ~MoeExpertCopy() {
-        if (stream_ && !submitted_) (void)cudaStreamSynchronize(stream_);
-        for (auto event : available_) if (event) (void)cudaEventDestroy(event);
-        for (auto event : ready_) if (event) (void)cudaEventDestroy(event);
-        if (stream_) (void)cudaStreamDestroy(stream_);
-    }
-
-    void start(cudaStream_t compute) {
-        FUSIONRT_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
-        for (size_t i = 0; i < available_.size(); ++i) {
-            FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&available_[i], cudaEventDisableTiming));
-            FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&ready_[i], cudaEventDisableTiming));
-            // The arena slots may still be in use by earlier work.
-            FUSIONRT_CUDA_CHECK(cudaEventRecord(available_[i], compute));
-        }
-    }
-
-    cudaStream_t acquire(int slot, cudaStream_t compute) const {
-        if (!stream_) return compute;
-        FUSIONRT_CUDA_CHECK(cudaEventSynchronize(ready_[slot]));
-        FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(stream_, available_[slot], 0));
-        return stream_;
-    }
-
-    void wait_for_weights(int slot, cudaStream_t compute) const {
-        if (!stream_) return;
-        FUSIONRT_CUDA_CHECK(cudaEventRecord(ready_[slot], stream_));
-        FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(compute, ready_[slot], 0));
-    }
-
-    void release(int slot, cudaStream_t compute) const {
-        if (stream_) FUSIONRT_CUDA_CHECK(cudaEventRecord(available_[slot], compute));
-    }
-
-    void finish() { submitted_ = true; }
-
-private:
-    cudaStream_t stream_ = nullptr;
-    std::array<cudaEvent_t, 2> available_{}, ready_{};
-    bool submitted_ = false;
-};
 
 inline void project_moe_group(CudaContext& ctx, const Tensor& gate, const Tensor& up, const Tensor& down,
                               const float* x, const int32_t* routes, const float* weights, float* output,
@@ -190,7 +147,7 @@ inline std::vector<int32_t> stream_expert_groups(CudaContext& ctx, const CudaSpa
     auto& [routes, gathered, gate_up, activated, projected] = work;
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(routes.ptr(), staging, routes.nbytes(), cudaMemcpyHostToDevice, stream));
     if (trace) trace->pcie_h2d_bytes += routes.nbytes();
-    MoeExpertCopy copy;
+    CudaTileCopy copy;
     if (double_buffered) copy.start(stream);
     int slot = 0;
     for (int expert = 0; expert < experts; ++expert) {
@@ -211,6 +168,7 @@ inline std::vector<int32_t> stream_expert_groups(CudaContext& ctx, const CudaSpa
         if (double_buffered)
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(weight_base + slot * weight_stride, pinned,
                 weight_stride, cudaMemcpyHostToDevice, copy_stream));
+        copy.submitted(slot);
         copy.wait_for_weights(slot, stream);
         project_moe_group(ctx, staged[0], staged[1], staged[2], x, routes.ptr<int32_t>() + offsets[expert], weights,
             output, rows, hidden, inter, top_k, layer.geglu, gathered.ptr<float>(), gate_up.ptr<float>(),

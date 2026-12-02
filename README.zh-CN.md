@@ -125,7 +125,7 @@ Bonsai 在思考内容中描述了颜色，但生成 64 token 后还未给出最
 - **KV 缓存类型**：CUDA 和 Vulkan 的 GQA 除 `f32|f16|q8_0|k8v4` 外，也接受 `--kv-dtype bf16|fp8|k4v4`。`fp8` 使用 E4M3。分块量化类型要求头维能被 32 整除。主机内存换出需要 CUDA，Vulkan 支持写时复制前缀槽。
 - **Vulkan 后端**：支持紧凑量化解码、协同矩阵预填、分块 GDN、MoE、视觉编码和投机解码（`--backend vulkan`），并已将 GLSL 兜底解码统一为 `WeightSample` 整数合同。Q8 权重的 INT8 协同矩阵预填要求设备支持有符号 INT8 的 16×16×32 形状，不支持时可走 FP16 或标量路径，大模型吞吐仍低于 CUDA。
 - **CUDA 预填行裁剪**：默认 `FUSIONRT_PREFILL_ROW_PRUNE=last`，经依赖验证的只读共享 KV 尾部只计算最后一行。`skip` 只跳过不需要输出的块，`off` 关闭裁剪。`last` 改变算子形状，末行 logits 可能不同，但不省略 KV 写入，也不关闭解码 Graph。`bench-model` 在相同 IR 计划可裁剪时使用 eager 预填，实际裁剪后会报告 `row_prune=true`。
-- **CUDA 分层卸载（`--fit`）**：预留 KV 后尽量让主干层常驻 GPU，其余层由主机内存供给并顺序上传。实际分层时关闭 CUDA Graph；活跃 KV 仍留在设备上。
+- **CUDA 分层卸载（`--fit`）**：根据实际显存余量预留活跃 KV 和运行开销；WDDM 下取 CUDA 空闲显存和 DXGI 进程可用额度的较小值。权重放不下时保留连续的 GPU 前缀，尾层从主机内存上传。硬件和预算允许时使用双缓冲，让上传与计算重叠，否则使用单缓冲。符合条件的常驻前缀可用 CUDA Graph 回放，尾层仍即时执行；活跃 KV 留在设备上。
 - **Clover 块扩散**：CUDA 支持 `run --block-diffusion` 和 `serve --block-diffusion`。`--graph` 捕获全 GPU 预览，或捕获首个冷专家之前的 GPU 前缀；完成的块仍使用因果重放。块扩散只接收新文本提示，不支持图像、投机解码或 JSON 语法约束。
 - **多模态与 MLA**：CUDA 上的 Qwen3-VL 和 Qwen3.5 可用匹配的视觉投影和交错 M-RoPE，Qwen3-VL 另外使用 DeepStack。DeepSeek MLA 缓存只存一份 latent KV，支持 F32、F16、Q8_0，Q8_0 要求 latent 宽度能被 32 整除。
 - **合成覆盖或部分支持**：DeepSeek MLA 吸收式注意力、以及 `Qwen3.5 MoE` / `Gemma 4 MoE` 加载器目前主要为合成测试覆盖。

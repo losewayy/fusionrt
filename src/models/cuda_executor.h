@@ -111,6 +111,7 @@ private:
         bool graph_fused = true;
         bool graph_has_argmax = false;
         int graph_split_bucket = 0;
+        int graph_prefix_cut = 0;
         int graph_rope_offset = 0;
     } work_;
     Tensor mtp_seed_;

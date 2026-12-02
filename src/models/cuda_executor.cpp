@@ -53,32 +53,22 @@ static bool all_experts_resident(const std::vector<CudaSparseMoELayer>& layers) 
     });
 }
 
-static std::optional<std::pair<int, int>> moe_graph_prefix(const MiniGraph& graph,
-                                                          const std::vector<CudaSparseMoELayer>& layers,
-                                                          CudaIRWorkspace* ws = nullptr) {
-    if (graph.gemma_inputs.token_embeddings) return std::nullopt;
-    std::optional<std::pair<int, int>> prefix;
-    for (int i = 0; i < static_cast<int>(graph.nodes.size()); ++i) {
-        const auto& node = graph.nodes[i];
-        if (!node.alive || node.op != OpKind::MOE_FFN_BLOCK) continue;
+static auto resident_graph_prefix(const MiniGraph& graph, const std::vector<CudaSparseMoELayer>& layers,
+                                  CudaIRWorkspace* ws = nullptr) {
+    return find_cuda_graph_prefix(graph, [&](const IRNode& node) {
         if (static_cast<size_t>(node.layer_index) >= layers.size() ||
             layers[node.layer_index].cfg.hidden_size != node.output_cols)
             throw std::invalid_argument("Invalid CUDA MoE graph layer");
         const auto& cfg = layers[node.layer_index].cfg;
-        if (cfg.gpu_resident_experts != cfg.num_experts) {
-            if (prefix) {
-                const auto [cut, boundary] = *prefix;
-                if (ws ? ws->can_split(cut, boundary) : cuda_ir_can_split(graph, cut, boundary)) return prefix;
-            }
-            if (graph.block_preview && node.inputs.size() == 1) {
-                const int boundary = node.inputs.front();
-                if (ws ? ws->can_split(i, boundary) : cuda_ir_can_split(graph, i, boundary)) return {{i, boundary}};
-            }
-            return std::nullopt;
-        }
-        prefix = {i + 1, node.out};
-    }
-    return std::nullopt;
+        return cfg.gpu_resident_experts == cfg.num_experts;
+    }, [&](int cut, int boundary) {
+        return ws ? ws->can_split(cut, boundary) : cuda_ir_can_split(graph, cut, boundary);
+    });
+}
+
+bool CudaModelWeights::recommended_cuda_graph() const {
+    return recommend_cuda_graph_ &&
+        (!streams_weights() || resident_graph_prefix(fused_ir(), moe_layers()).has_value());
 }
 
 static void embed_tokens(CudaContext& ctx, const Tensor& table, const Tensor& ids, Tensor& hidden,
@@ -101,7 +91,7 @@ static bool run_forward_token_step_cuda(
     const std::vector<CudaKvView>& kv_states, const std::vector<CudaGdnState>& gdn_states,
     const std::vector<CudaSparseMoELayer>& moe_layers,
     CudaGraphExec& decode_graph, bool& graph_captured, bool& graph_fused_flag, bool& graph_has_argmax,
-    int& graph_split_bucket,
+    int& graph_split_bucket, int& graph_prefix_cut,
     int pos, bool use_fused, bool use_graph, bool with_argmax, bool first_step = true,
     OpTrace* trace = nullptr, CudaOpTimer* timer = nullptr, int rope_offset = 0) {
     const CudaIRVision vision{nullptr, rope_offset, {}, 0};
@@ -137,34 +127,35 @@ static bool run_forward_token_step_cuda(
         }
     };
 
-    if (use_graph && all_experts_resident(moe_layers)) {
+    if (use_graph && !(ws.weights && ws.weights->streams_weights()) && all_experts_resident(moe_layers)) {
         // The generation graph advances both counters after it writes the next token.
-        if (first_step || !with_argmax || !graph_captured) {
+        if (first_step || !with_argmax || !graph_captured || graph_prefix_cut != 0) {
             int kv_len = pos + 1;
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(pos_dev.ptr(), &pos, sizeof(int), cudaMemcpyHostToDevice, ctx.stream()));
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(kv_len_dev.ptr(), &kv_len, sizeof(int), cudaMemcpyHostToDevice, ctx.stream()));
         }
         const int bucket = decode_split_bucket(ctx, cfg.dense, 1, pos + 1, use_fused);
         if (!graph_captured || graph_fused_flag != use_fused || graph_has_argmax != with_argmax ||
-            graph_split_bucket != bucket) {
+            graph_split_bucket != bucket || graph_prefix_cut != 0) {
             if (!capture([&] { run_body(true); })) return false;
             graph_captured = true;
             graph_fused_flag = use_fused;
             graph_has_argmax = with_argmax;
             graph_split_bucket = bucket;
+            graph_prefix_cut = 0;
         }
         decode_graph.launch(ctx.stream());
         return true;
     }
     if (use_graph && !timer) {
-        if (const auto prefix = moe_graph_prefix(ir, moe_layers, &ws)) {
+        if (const auto prefix = resident_graph_prefix(ir, moe_layers, &ws)) {
             const auto [cut, boundary] = *prefix;
             const int kv_len = pos + 1;
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(pos_dev.ptr(), &pos, sizeof(pos), cudaMemcpyHostToDevice, ctx.stream()));
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(kv_len_dev.ptr(), &kv_len, sizeof(kv_len), cudaMemcpyHostToDevice, ctx.stream()));
             const int bucket = decode_split_bucket(ctx, cfg.dense, 1, kv_len, use_fused);
             if (!graph_captured || graph_fused_flag != use_fused || graph_has_argmax != with_argmax ||
-                graph_split_bucket != bucket) {
+                graph_split_bucket != bucket || graph_prefix_cut != cut) {
                 const CudaIRSegment captured{0, cut, ir.input_value, boundary, &hidden_buf};
                 if (!capture([&] {
                     embed_tokens(ctx, tok_embeddings, tok_id_dev, hidden_buf, 1, H, cfg.embed_scale, invalid_token);
@@ -176,6 +167,7 @@ static bool run_forward_token_step_cuda(
                 graph_fused_flag = use_fused;
                 graph_has_argmax = with_argmax;
                 graph_split_bucket = bucket;
+                graph_prefix_cut = cut;
             }
             if (ctx.moe_timing) {
                 for (int i = 0; i < cut; ++i) {
@@ -348,8 +340,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         ws.prefill_tail = prune.tail;
         ws.compact_prefill_last = prune.compact_last;
     }
-    const auto prefix = replay && replay->enabled && inputs_embeds.empty() && !weights_.streams_weights()
-        ? moe_graph_prefix(ir, weights_.moe_layers(), &ws) : std::nullopt;
+    const auto prefix = replay && replay->enabled && inputs_embeds.empty()
+        ? resident_graph_prefix(ir, weights_.moe_layers(), &ws) : std::nullopt;
     if (replay) replay->replayed = false;
     if (prefix) {
         const auto residency = sessions_.expert_residency_generation();
@@ -513,9 +505,9 @@ bool CudaExecutor::preview_block(CudaContext& ctx, std::span<const int32_t> toke
             fused, nullptr, nullptr, nullptr, compute_logits, true, segment);
     };
     bool replayed = false;
-    if (graph && !weights_.streams_weights() && !prof_acc().enabled) {
-        const bool full = all_experts_resident(moe);
-        const auto split = full ? std::nullopt : moe_graph_prefix(ir, moe, &ws);
+    if (graph && !prof_acc().enabled) {
+        const bool full = !weights_.streams_weights() && all_experts_resident(moe);
+        const auto split = full ? std::nullopt : resident_graph_prefix(ir, moe, &ws);
         if (full || split) {
             try {
                 if (!graph->valid()) {
@@ -777,7 +769,7 @@ bool CudaExecutor::can_use_cuda_graph() const {
 }
 
 bool CudaExecutor::has_graph_prefix(bool fused) const {
-    return !weights_.streams_weights() && moe_graph_prefix(weights_.ir(fused), weights_.moe_layers()).has_value();
+    return resident_graph_prefix(weights_.ir(fused), weights_.moe_layers()).has_value();
 }
 
 void CudaExecutor::ensure_kv(CudaContext& ctx, int first_write, int tokens) {
@@ -826,7 +818,7 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
         work_.hidden, work_.logits, work_.token_ids, work_.position, work_.kv_length, work_.invalid_token.ptr<int>(),
         weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(), weights_.moe_layers(),
         work_.decode_graph, work_.graph_captured, work_.graph_fused, work_.graph_has_argmax,
-        work_.graph_split_bucket, pos, r.fused, graph && !weights_.streams_weights(), argmax, first_step,
+        work_.graph_split_bucket, work_.graph_prefix_cut, pos, r.fused, graph, argmax, first_step,
         r.trace, r.timer.get(), r.rope_offset);
 }
 
@@ -1153,6 +1145,7 @@ struct CudaExecutor::Bench {
     PrefillReplay prefill_replay;
     cudaStream_t stream;
     int decode_bucket = -1;
+    int prefix_cut = 0;
     bool prefix_captured = false;
     Bench(const MiniGraph& ir, const CudaModelWeights& weights, cudaStream_t s) : ws(ir, &weights), stream(s) {}
     ~Bench() { (void)cudaStreamSynchronize(stream); }
@@ -1211,7 +1204,7 @@ bool CudaExecutor::bench_decode_prefix(CudaContext& ctx, Bench& b, int pos) {
     const bool replayed = run_forward_token_step_cuda(ctx, weights_.config(), weights_.embeddings(),
         weights_.fused_ir(), b.ws, work_.hidden, work_.logits, work_.token_ids, work_.position,
         work_.kv_length, nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(),
-        weights_.moe_layers(), b.graph, b.prefix_captured, fused, has_argmax, b.decode_bucket,
+        weights_.moe_layers(), b.graph, b.prefix_captured, fused, has_argmax, b.decode_bucket, b.prefix_cut,
         pos, true, true, false);
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(b.host_logits.get(), work_.logits.ptr(), b.logits_bytes,
                                        cudaMemcpyDeviceToHost, ctx.stream()));
