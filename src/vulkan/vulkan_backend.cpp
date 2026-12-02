@@ -515,6 +515,11 @@ VkContext::VkContext(uint32_t device_index, size_t weight_arena_mb, size_t scrat
         throw std::invalid_argument("Vulkan arena size overflows");
     try {
         create_instance_and_device(device_index);
+        if (const auto* force = std::getenv("FUSIONRT_VK_FORCE_Q4_K_INT8_PREFILL")) {
+            force_q4k_int8_prefill_ = std::strcmp(force, "1") == 0;
+            if (force_q4k_int8_prefill_ && (!supports_int8_coopmat() || !info_.has_subgroup_arithmetic))
+                throw std::runtime_error("Q4_K INT8 Vulkan prefill requires KHR 16x16x32 INT8/INT32 cooperative matrix and subgroup-32 arithmetic");
+        }
 
         const VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
                                            VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue_family_};
@@ -989,6 +994,7 @@ const VkPipelineEntry& VkContext::get_pipeline_with_specialization(const std::st
 
     const bool require_subgroup32 = shader_name == "gemm_coopmat.comp" ||
         shader_name == "matmul/gemm_coopmat_int8.spv" ||
+        shader_name == "matmul/pack_q4k_int8_activation.spv" || shader_name == "matmul/gemm_q4k_int8_prefill.spv" ||
         shader_name == "matmul/pack_dot_activation.spv" || shader_name == "matmul/gemv_codec_dot.spv" ||
         shader_name == "matmul/gemv_codec_dot_ptq_planes.spv" || shader_name.starts_with("matmul/gemm_coopmat_quant") ||
         (shader_name.starts_with("gemv_vec4") && specialization.value_or(0) == 1) ||

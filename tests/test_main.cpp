@@ -16,7 +16,18 @@ int main(int argc, char** argv) {
     std::cout << std::unitbuf;
     try {
         if (argc > 1) {
+#ifdef FUSIONRT_ENABLE_VULKAN
+            if (argc == 2 && std::string_view(argv[1]) == "--vulkan-q4k-int8") {
+                test_vulkan_q4k_int8();
+                return 0;
+            }
+#endif
 #ifdef FUSIONRT_ENABLE_CUDA
+            if (argc == 2 && std::string_view(argv[1]) == "--cuda-gated-mmq") {
+                CudaContext cuda_ctx(0, 256, 512);
+                test_wave_d_gated_mmq(cuda_ctx);
+                return 0;
+            }
             if (argc == 2 && std::string_view(argv[1]) == "--cuda-streamed-codec-experts") {
                 CudaContext cuda_ctx(0, 256, 512);
                 test_cuda_streamed_codec_experts(cuda_ctx);
@@ -30,7 +41,7 @@ int main(int argc, char** argv) {
                 std::cout << "\nCUDA MULTIMODAL CACHE TESTS PASSED!\n";
                 return 0;
             }
-#else
+#elif !defined(FUSIONRT_ENABLE_VULKAN)
             (void)argv;
 #endif
             throw std::invalid_argument("Unknown test option");

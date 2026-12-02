@@ -108,3 +108,36 @@ fusionrt serve --model /path/to/model.gguf --no-spec-mtp --no-mmproj
 # 5. 启动前毫秒级预检模型结构与显存分层规划
 fusionrt inspect --model /path/to/model.gguf --device-memory
 ```
+
+### Vulkan Q4_K INT8 预填充对照
+
+`FUSIONRT_VK_FORCE_Q4_K_INT8_PREFILL=1` 为符合条件的 Vulkan 文本模型 Q4_K 线性层启用 KHR INT8 候选。设备需支持 16×16×32 的 INT8×INT8→INT32 合作矩阵和 subgroup32 算术。候选覆盖每批 16–512 行、输出宽度至少 32、K 为 256 的倍数的连续矩阵。激活工作区上限为 32 MiB，每个 K32 激活块打包一次，供全部输出 tile 复用。其他形状沿用原有调度。
+
+在同一设备上固定模型、KV 类型和硬件画像，按 ABBA 顺序测量吞吐。另采集 trace 核实候选实际运行。
+
+```powershell
+$q4Bench = @('bench-model', '--backend', 'vulkan', '--vk-device', '0',
+             '--model', 'model-Q4_K.gguf', '--no-profile', '--kv-dtype', 'f16',
+             '--pp', '512', '--tg', '0', '--ubatch', '512')
+foreach ($route in @('0', '1', '1', '0')) {
+    $env:FUSIONRT_VK_FORCE_Q4_K_INT8_PREFILL = $route
+    fusionrt @q4Bench --reps 5
+}
+foreach ($route in @('0', '1')) {
+    $env:FUSIONRT_VK_FORCE_Q4_K_INT8_PREFILL = $route
+    fusionrt @q4Bench --reps 1 --profile-ops "q4k-vulkan-$route.json"
+}
+Remove-Item Env:FUSIONRT_VK_FORCE_Q4_K_INT8_PREFILL
+```
+
+核对两份 trace 的 `device_uuid`。候选 trace 应同时含有 `execution` 为 `pack_q4k_int8_activation`、`gemm_q4k_int8_prefill` 的记录，且两者调用次数一致。比较时计入打包耗时，并以无 trace 的预填充吞吐判断收益。
+
+运行 `fusionrt_tests --vulkan-q4k-int8` 单独验证 INT8 候选的精度和尾部 tile。
+
+RTX 5070 Ti Laptop 上用 Qwen3.5-2B Q4_K_M、`pp512 / ubatch512` 做 ABBA 对照。默认路径两轮分别为 9887 和 8758 tok/s，候选为 3292 和 3307 tok/s，约为默认的 35%。按调用记录核实了激活打包和 INT8 GEMM 均实际执行。候选仅通过显式开关启用。
+
+### CUDA 宽 FFN gated MMQ 对照
+
+`FUSIONRT_WIDE_GATED_MMQ=1` 为符合条件的宽 FFN Prefill 启用现有 MiniGraph 融合规则，直接生成 down projection 使用的 Q8_1 激活。默认路径保留原有的 512 列阈值。用 `fusionrt_tests --cuda-gated-mmq` 验证 CUDA Graph 捕获及重放，以及每批省去的 `16 × M × I` 逻辑字节，`I` 为 FFN 中间宽度。
+
+真模对照固定 `--profile`、`--kv-dtype f16 --pp 2048 --tg 0 --ubatch 512 --graph`，交错设置开关为 `0/1/1/0`。可用 `--profile-ops` 另采一轮确认 `cuda_gated_mmq` 命中。RTX 5070 Ti Laptop 上用 Qwen3-VL-4B Q4_K_M 对照，关闭约 6098 tok/s，开启约 5546 tok/s，下降 9.0%。两路单个长提示词的 16 个贪心输出 token ID 一致。当前保留默认关闭。

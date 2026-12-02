@@ -139,17 +139,21 @@ bool weight_has_offset(int dtype) {
            dtype == DTYPE_Q5_K || dtype == DTYPE_Q4_KA;
 }
 
+vec2 weight_k45_affine(uint b, uint group) {
+    uvec2 scale_min = unpack_k_scale_min(b + 4u, group);
+    return vec2(codec_mul(read_f16(b), float(scale_min.x)), codec_mul(read_f16(b + 2u), -float(scale_min.y)));
+}
+
 WeightSample weight_sample_k45(uint b, uint i, bool has_high_bits) {
     uint group = i / 32u;
-    uvec2 scale_min = unpack_k_scale_min(b + 4u, group);
     uint low_offset = has_high_bits ? 48u : 16u;
     uint low = read_u8(b + low_offset + (i / 64u) * 32u + i % 32u);
     int quant = int(bitfieldExtract(low, int(group & 1u) * 4, 4));
     if (has_high_bits) {
         quant |= int(bitfieldExtract(read_u8(b + 16u + i % 32u), int(group), 1)) << 4;
     }
-    return WeightSample(quant,
-                                codec_mul(read_f16(b), float(scale_min.x)), codec_mul(read_f16(b + 2u), -float(scale_min.y)));
+    vec2 affine = weight_k45_affine(b, group);
+    return WeightSample(quant, affine.x, affine.y);
 }
 
 WeightSample weight_sample_mainline(int dtype, uint b, uint i) {
@@ -538,12 +542,17 @@ vec4 q6_k_codes4(uint low, uint high, uint group) {
 }
 
 // The affine block's row and the four-lane column are word aligned.
+uint weight_k45_shifted_lows4(int dtype, uint b, uint i) {
+    const uint group = i / 32u;
+    const uint low_offset = dtype == DTYPE_Q5_K ? 48u : 16u;
+    const uint bits = w[(b + low_offset + group / 2u * 32u + i % 32u) / 4u];
+    return bits >> (group % 2u * 4u);
+}
+
 vec4 dequantize_k45_vec4(int dtype, uint b, uint i, vec2 scale_min) {
     const uvec4 shifts = uvec4(0u, 8u, 16u, 24u);
     const uint group = i / 32u;
-    const uint low_offset = dtype == DTYPE_Q5_K ? 48u : 16u;
-    const uint bits = w[(b + low_offset + group / 2u * 32u + i % 32u) / 4u] >> (group % 2u * 4u);
-    uvec4 q = (uvec4(bits) >> shifts) & 15u;
+    uvec4 q = (uvec4(weight_k45_shifted_lows4(dtype, b, i)) >> shifts) & 15u;
     if (dtype == DTYPE_Q5_K) {
         const uint high = w[(b + 16u + i % 32u) / 4u] >> group;
         q |= ((uvec4(high) >> shifts) & 1u) << 4u;

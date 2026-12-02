@@ -29,7 +29,70 @@ bool wide_q4(const VkContext& ctx, uint32_t blocks, uint32_t groups) {
     return blocks >= 128u / 4u && groups <= info.max_compute_groups_x && groups <= info.tensor_matmul_sms * 128u;
 }
 
+constexpr int q4k_int8_tile = 32;
+constexpr int q4k_int8_block_words = 10; // Eight INT8x4 words, INT32 sum, FP32 scale.
+constexpr uint64_t q4k_int8_max_workspace = 32u << 20;
+
 }  // namespace
+
+bool can_use_q4k_int8_prefill(const VkContext& ctx, const Tensor& w, int rows, int width, int extent) {
+    if (w.dtype != DType::Q4_K || !w.vk_buffer || w.ndim != 2 || w.shape[0] != width || w.shape[1] != extent ||
+        width < q4k_int8_tile || extent <= 0 || extent % dtype_block_size(DType::Q4_K) ||
+        q4k_int8_input_width(ctx, extent, rows) != extent) return false;
+    const auto& info = ctx.info();
+    const auto range = info.max_storage_buffer_range;
+    return (uint64_t{static_cast<unsigned>(width)} + q4k_int8_tile - 1) / q4k_int8_tile <= info.max_compute_groups_x &&
+           static_cast<uint64_t>(rows) * width <= range / sizeof(float) &&
+           w.is_contiguous() && w.nbytes() <= range && w.vk_offset % info.min_storage_offset_align == 0;
+}
+
+int q4k_int8_input_width(const VkContext& ctx, int loaded_width, int rows) {
+    if (loaded_width <= 0 || rows < 16 || rows > 512 || !ctx.supports_int8_coopmat() ||
+        !ctx.info().has_subgroup_arithmetic) return 0;
+    const auto range = ctx.info().max_storage_buffer_range;
+    const auto bytes = std::min<uint64_t>(range, q4k_int8_max_workspace);
+    const auto max_width = std::min(bytes / (sizeof(uint32_t) * q4k_int8_block_words) * q4k_int8_tile,
+                                    uint64_t{range} / sizeof(float)) / rows;
+    const auto block = dtype_block_size(DType::Q4_K);
+    return static_cast<int>(std::min<uint64_t>(loaded_width, max_width) / block * block);
+}
+
+int64_t q4k_int8_input_words(int rows, int extent) {
+    return int64_t{rows} * (extent / q4k_int8_tile) * q4k_int8_block_words;
+}
+
+void append_q4k_int8_prefill(std::vector<VkBatchDispatch>& ops, const VkContext& ctx, const Tensor& x,
+                            const Tensor& weight, const Tensor& y, const Tensor& workspace,
+                            int rows, int width, int extent, std::vector<std::vector<uint8_t>>& push_storage) {
+    const auto words = q4k_int8_input_words(rows, extent);
+    const auto& info = ctx.info();
+    const auto valid = [&info](const Tensor& tensor, DType dtype, int64_t elements) {
+        return tensor.vk_buffer && tensor.dtype == dtype && tensor.is_contiguous() && tensor.numel() >= elements &&
+               tensor.nbytes() <= info.max_storage_buffer_range &&
+               tensor.vk_offset % info.min_storage_offset_align == 0;
+    };
+    if (!can_use_q4k_int8_prefill(ctx, weight, rows, width, extent) ||
+        !valid(x, DType::F32, int64_t{rows} * extent) || !valid(y, DType::F32, int64_t{rows} * width) ||
+        workspace.ndim != 1 || !valid(workspace, DType::I32, words))
+        throw std::invalid_argument("Invalid Q4_K INT8 Vulkan prefill shape or workspace");
+
+    const auto blocks = static_cast<uint32_t>(words / q4k_int8_block_words);
+    const auto groups = (blocks + 1u) / 2u;
+    const auto gx = std::min(groups, info.max_compute_groups_x);
+    const auto packed = workspace.slice_dim0(0, words);
+    const auto view = [rows](const Tensor& tensor, int cols) {
+        return tensor.view({tensor.numel()}).slice_dim0(0, int64_t{rows} * cols).view({rows, cols});
+    };
+    ops.push_back({"matmul/pack_q4k_int8_activation.spv", gx, (groups + gx - 1u) / gx, 1,
+                   {view(x, extent), packed}, store_push(push_storage, blocks), sizeof(blocks)});
+    ops.back().compute_class = "fp32";
+
+    const PushQuantMatmul push{rows, width, extent, static_cast<int>(weight.dtype)};
+    ops.push_back({"matmul/gemm_q4k_int8_prefill.spv", static_cast<uint32_t>((int64_t{width} + q4k_int8_tile - 1) / q4k_int8_tile),
+                   static_cast<uint32_t>((rows + q4k_int8_tile - 1) / q4k_int8_tile), 1,
+                   {packed, weight, view(y, width)}, store_push(push_storage, push), sizeof(push)});
+    ops.back().compute_class = "int8";
+}
 
 double gemv_vec4(VkContext& ctx, const Tensor& x, const Tensor& w, Tensor& y, int M, int N, int K) {
     PushGemm pc{M, N, K};
@@ -185,7 +248,7 @@ int tensor_panel_input_width(const VkContext& ctx, int loaded_width, int rows) {
 
 bool can_use_tensor_panel(const VkContext& ctx, const Tensor& weight, int rows, int width, int extent) {
     const auto& info = ctx.info();
-    if (!tensor_panel_format(weight.dtype) ||
+    if (prefer_q4k_int8_prefill(ctx, weight, rows, width, extent) || !tensor_panel_format(weight.dtype) ||
         !weight.vk_buffer || weight.vk_offset % 16 != 0 || width <= 0 || extent <= 0 ||
         extent % 256 != 0 || tensor_panel_input_width(ctx, extent, rows) < extent ||
         rows % tensor_panel_rows(weight.dtype) != 0 ||
@@ -265,6 +328,7 @@ bool can_fuse_tensor_glu(const VkContext& ctx, const Tensor& weight, int rows, i
         weight.ndim != 2 || weight.shape[0] != int64_t{2} * width || weight.shape[1] != extent ||
         rows % detail::tensor_glu_m != 0 || width % detail::tensor_glu_n != 0 ||
         extent % 64 != 0 || extent % dtype_block_size(weight.dtype) != 0) return false;
+    if (width <= INT32_MAX / 2 && prefer_q4k_int8_prefill(ctx, weight, rows, 2 * width, extent)) return false;
     if (prefill_input_width >= extent && width <= INT32_MAX / 2 &&
         can_use_tensor_panel(ctx, weight, rows, 2 * width, extent)) return false;
     const auto gx = static_cast<uint32_t>(width) / detail::tensor_glu_n;

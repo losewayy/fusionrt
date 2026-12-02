@@ -1,0 +1,36 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "q4k_int8_layout.glsl"
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, binding = 1) writeonly buffer Output { uint packed[]; };
+layout(push_constant) uniform Shape { uint blocks; } pc;
+
+shared uint bytes[64];
+
+void main() {
+    const uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint block = group * gl_NumSubgroups + gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint index = gl_SubgroupID * Q4K_INT8_BLOCK + lane;
+    const float value = block < pc.blocks ? x[block * Q4K_INT8_BLOCK + lane] : 0.0;
+    const float peak = subgroupMax(isnan(value) ? uintBitsToFloat(0x7f800000u) : abs(value));
+    const float scale = peak / 127.0;
+    const int q = peak > 0.0 && !isinf(peak)
+        ? int(clamp(roundEven((value / peak) * 127.0), -127.0, 127.0)) : 0;
+    const int sum = subgroupAdd(q);
+    bytes[index] = uint(q) & 255u;
+    barrier();
+
+    if (block >= pc.blocks || lane % 4u != 0u) return;
+    const uint base = block * Q4K_INT8_RECORD_WORDS;
+    packed[base + lane / 4u] = bytes[index] | (bytes[index + 1u] << 8u) |
+                              (bytes[index + 2u] << 16u) | (bytes[index + 3u] << 24u);
+    if (lane == 0u) {
+        packed[base + Q4K_INT8_SUM_WORD] = uint(sum);
+        packed[base + Q4K_INT8_SCALE_WORD] = floatBitsToUint(scale);
+    }
+}

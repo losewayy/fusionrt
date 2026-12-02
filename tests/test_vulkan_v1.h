@@ -2,6 +2,7 @@
 
 #include "test_support.h"
 #include "extended_codec_fixture.h"
+#include "fusionrt/vulkan_dispatch.h"
 #include "../src/models/vulkan_executor.h"
 #include "../src/models/vulkan_session.h"
 #include "../src/models/vulkan_weights.h"
@@ -308,6 +309,72 @@ void test_vk_attention_precision(VkContext& vk) {
     std::cout << "  [PASS] Vulkan KV append and FA prefill/decode vs CPU for all KV types\n";
 }
 
+bool test_vk_q4k_int8_prefill(VkContext& vk) {
+    if (!vk.supports_int8_coopmat() || !vk.info().has_subgroup_arithmetic) {
+        std::cout << "  [SKIP] Vulkan Q4_K INT8 prefill requires the KHR 16x16x32 INT8/INT32 tuple\n";
+        return false;
+    }
+    constexpr int m = 33, n = 65, k = 512;
+    auto& arena = vk.scratch_arena();
+    const auto mark = arena.mark();
+    const auto src = native_weight_fixture(DType::Q4_K, n, k);
+    const auto decoded = model_io::to_f32_host(src);
+    HostTensor x({m, k}, DType::F32);
+    std::vector<float> quantized(m * k);
+    for (int i = 0; i < m * k; i += 32) {
+        float peak = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            // Exercise zero blocks and nonzero positive/negative sums at varying scales.
+            const float value = i == 0 ? 0.f : ((i / 32) % 2 ? -1.f : 1.f) *
+                (0.25f + 0.14f * ((i + 13 * j) % 19)) * (1.f + (i / 32) % 7);
+            x.data<float>()[i + j] = value;
+            peak = std::max(peak, std::abs(value));
+        }
+        for (int j = 0; j < 32; ++j)
+            quantized[i + j] = peak == 0.f ? 0.f :
+                std::nearbyint((x.data<float>()[i + j] / peak) * 127.f) * (peak / 127.f);
+    }
+    std::vector<float> reference(m * n), full_precision(m * n);
+    for (int r = 0; r < m; ++r) {
+        for (int c = 0; c < n; ++c) {
+            const auto* w = decoded.data<float>() + c * k;
+            reference[r * n + c] = static_cast<float>(codec_reference_dot(w, quantized.data() + r * k, k));
+            full_precision[r * n + c] = static_cast<float>(codec_reference_dot(w, x.data<float>() + r * k, k));
+        }
+    }
+    const auto words = vk_ops::q4k_int8_input_words(m, k);
+    const auto input = vk.upload(x, false), weight = vk.upload(src, false);
+    auto output = arena.alloc_tensor({m, n}, DType::F32);
+    const auto packed = arena.alloc_tensor({words}, DType::I32);
+    VulkanDispatch::Batch batch{vk};
+    batch.q4k_int8_input = packed;
+    try {
+        vk_ops::append_q4k_int8_prefill(batch.ops, vk, input, weight, output, packed.slice_dim0(0, words - 1),
+                                      m, n, k, batch.push);
+        throw std::runtime_error("Vulkan Q4_K INT8 accepted undersized workspace");
+    } catch (const std::invalid_argument&) {}
+    VulkanDispatch::append_linear(batch, input, weight, output, m, n, k);
+    auto& ops = batch.ops;
+    if (!vk.force_q4k_int8_prefill()) {
+        if (ops.size() != 1 || ops.front().shader_name == "matmul/gemm_q4k_int8_prefill.spv")
+            throw std::runtime_error("Vulkan Q4_K INT8 must be opt-in");
+        ops.clear();
+        batch.push.clear();
+        vk_ops::append_q4k_int8_prefill(ops, vk, input, weight, output, packed, m, n, k, batch.push);
+    }
+    if (ops.size() != 2 || ops[0].shader_name != "matmul/pack_q4k_int8_activation.spv" ||
+        ops[1].shader_name != "matmul/gemm_q4k_int8_prefill.spv" || ops[1].gx != 3 || ops[1].gy != 2)
+        throw std::runtime_error("Vulkan Q4_K INT8 must pack once for all output tiles");
+    vk.dispatch_batched(ops, false);
+    const auto actual = vk.download(output);
+    const std::span values{actual.data<float>(), static_cast<size_t>(m * n)};
+    require_vk_close(DType::Q4_K, "Vulkan INT8 affine K32", values, reference, 2e-5);
+    require_vk_close(DType::Q4_K, "Vulkan INT8 activation error", values, full_precision, 1e-2);
+    arena.reset(mark);
+    std::cout << "  [PASS] Vulkan Q4_K INT8 affine K32, zero blocks, and M/N tails\n";
+    return true;
+}
+
 void test_vk_dense_q4k_prefill(VkContext& vk) {
     HybridModelConfig cfg;
     cfg.vocab_size = 59;
@@ -370,6 +437,7 @@ void test_vulkan_v1(
 #endif
     );
     test_vk_attention_precision(vk);
+    test_vk_q4k_int8_prefill(vk);
     test_vk_dense_q4k_prefill(vk);
 }
 

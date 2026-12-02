@@ -20,6 +20,7 @@ struct VulkanDispatch {
         std::vector<VkBatchDispatch> ops{};
         std::vector<std::vector<uint8_t>> push{};
         Tensor dummy{}, rotated{}, decode_args{}, dot_input{};
+        Tensor q4k_int8_input{};
         const std::unordered_map<uint64_t, Tensor>* hadamard_signs = nullptr;
         const std::unordered_map<uint64_t, Tensor>* ptq_planes = nullptr;
         Tensor prefill_input{};

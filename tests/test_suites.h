@@ -4,6 +4,9 @@
 
 namespace fusionrt::test {
 void test_wave1_inputs();
+#ifdef FUSIONRT_ENABLE_VULKAN
+void test_vulkan_q4k_int8();
+#endif
 #ifdef FUSIONRT_ENABLE_CUDA
 void test_wave1_cuda(CudaContext&);
 void test_wave1_http(CudaContext&);
@@ -70,6 +73,7 @@ void test_repacked_quants(CudaContext& ctx);
 #endif
 #ifdef FUSIONRT_ENABLE_CUDA
 void test_cuda_wave2_prefill(CudaContext& ctx);
+void test_wave_d_gated_mmq(CudaContext& ctx);
 #endif
 #ifdef FUSIONRT_ENABLE_CUDA
 void test_cuda_sliding_window(CudaContext& ctx);

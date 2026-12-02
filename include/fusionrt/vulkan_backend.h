@@ -146,6 +146,7 @@ public:
 
     bool supports_coopmat() const { return info_.coop_mat.supported && info_.has_shader_float16 && info_.can_require_subgroup32; }
     bool supports_int8_coopmat() const { return info_.coop_mat.int8_in_int32_acc && info_.has_shader_int8 && info_.can_require_subgroup32; }
+    bool force_q4k_int8_prefill() const { return force_q4k_int8_prefill_; }
     bool supports_int_dot() const { return int_dot_; }
     bool supports_packed_dot() const {
         return int_dot_ && info_.has_packed_dot && info_.can_require_subgroup32 && info_.has_subgroup_arithmetic;
@@ -259,6 +260,7 @@ private:
 
     VkDeviceInfo info_;
     bool int_dot_ = false;
+    bool force_q4k_int8_prefill_ = false;
     DeviceProfile profile_;
     std::optional<DType> kv_dtype_;
     int prefill_batch_ = 512;

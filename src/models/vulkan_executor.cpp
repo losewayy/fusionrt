@@ -137,6 +137,11 @@ int64_t VulkanExecutor::dot_input_words(const VkContext& ctx, int rows) const {
         ? int64_t{rows} * (weights_.dot_input_width() / vk_ops::dot_activation_block) * vk_ops::dot_activation_words : 0;
 }
 
+int64_t VulkanExecutor::q4k_int8_input_words(const VkContext& ctx, int rows) const {
+    if (!ctx.force_q4k_int8_prefill()) return 0;
+    return vk_ops::q4k_int8_input_words(rows, vk_ops::q4k_int8_input_width(ctx, weights_.q4k_int8_input_width(), rows));
+}
+
 VkDeviceSize VulkanExecutor::scratch_bytes(const VkContext& ctx, int rows, bool embeds, bool verify, bool mtp) const {
     const auto& cfg = weights_.config();
     const auto h = weights_.embeddings().shape[1];
@@ -221,7 +226,7 @@ VkDeviceSize VulkanExecutor::scratch_bytes(const VkContext& ctx, int rows, bool 
     const auto& ple = weights_.gemma_inputs().token_embeddings;
     const auto ple_cols = ple.vk_buffer ? ple.shape[1] : 0;
     const auto persistent = (embeds ? 3 : 2) * tile(h) + padded(rows) + tile(ple_cols) + tile(weights_.hadamard_width()) +
-                            padded(dot_input_words(ctx, rows));
+                            padded(dot_input_words(ctx, rows)) + padded(q4k_int8_input_words(ctx, rows));
     const auto panel = padded(static_cast<VkDeviceSize>(rows) * static_cast<uint64_t>(panel_width) / 2);
     return persistent + panel + std::max({head, layer_scratch, tile(ple_cols), mtp ? 6 * tile(h) : VkDeviceSize{0}});
 }
@@ -316,6 +321,7 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
     batch.ptq_planes = &weights_.ptq_planes();
     if (weights_.hadamard_width()) batch.rotated = scratch(weights_.hadamard_width());
     if (const auto words = dot_input_words(ctx, rows)) batch.dot_input = arena.alloc_tensor({words}, DType::I32);
+    if (const auto words = q4k_int8_input_words(ctx, rows)) batch.q4k_int8_input = arena.alloc_tensor({words}, DType::I32);
     const auto panel_width = vk_ops::tensor_panel_input_width(ctx, weights_.prefill_input_width(), rows);
     if (panel_width) batch.prefill_input = arena.alloc_tensor({int64_t{rows} * panel_width}, DType::F16);
 

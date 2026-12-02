@@ -95,6 +95,18 @@ void append_linear_dispatch(std::vector<VkBatchDispatch>& ops,
                             std::vector<std::vector<uint8_t>>& push_storage,
                             const VkContext* ctx = nullptr);
 
+// Scratch is shared by every N tile. A zero width/count denotes an ineligible shape.
+int q4k_int8_input_width(const VkContext& ctx, int loaded_width, int rows);
+int64_t q4k_int8_input_words(int rows, int extent);
+bool can_use_q4k_int8_prefill(const VkContext& ctx, const Tensor& weight, int rows, int width, int extent);
+inline bool prefer_q4k_int8_prefill(const VkContext& ctx, const Tensor& weight, int rows, int width, int extent) {
+    return ctx.force_q4k_int8_prefill() && can_use_q4k_int8_prefill(ctx, weight, rows, width, extent);
+}
+void append_q4k_int8_prefill(std::vector<VkBatchDispatch>& ops, const VkContext& ctx, const Tensor& x,
+                            const Tensor& weight, const Tensor& y, const Tensor& workspace,
+                            int rows, int width, int extent,
+                            std::vector<std::vector<uint8_t>>& push_storage);
+
 constexpr bool tensor_panel_format(DType type) {
     return type == DType::Q4_0 || type == DType::Q4_K || type == DType::Q5_K || type == DType::Q6_K;
 }

@@ -396,6 +396,7 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
     ptq_planes_.clear();
     hadamard_width_ = 0;
     dot_input_width_ = 0;
+    q4k_int8_input_width_ = 0;
     prefill_input_width_ = 0;
     const auto upload_vk_weight = [&](const HostTensor& ht, bool linear = false) {
         if (ht.bytes().empty()) return Tensor{};
@@ -415,6 +416,8 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
         if (t.hadamard_block) hadamard_width_ = std::max(hadamard_width_, static_cast<int>(t.shape[t.ndim - 1]));
         if (t.dtype == DType::PTQ1_0 && t.ndim == 2)
             dot_input_width_ = std::max(dot_input_width_, static_cast<int>(t.shape[1]));
+        if (t.dtype == DType::Q4_K && t.ndim == 2)
+            q4k_int8_input_width_ = std::max(q4k_int8_input_width_, static_cast<int>(t.shape[1]));
         if (t.ndim == 2 && vk_ops::tensor_panel_format(t.dtype))
             prefill_input_width_ = std::max(prefill_input_width_, static_cast<int>(t.shape[1]));
         if (ht.hadamard_signs) {

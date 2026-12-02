@@ -125,6 +125,14 @@ void test_vulkan_dense_kv_reset() {
 
 }  // namespace
 
+#ifdef FUSIONRT_ENABLE_VULKAN
+void test_vulkan_q4k_int8() {
+    VkContext vk(0, 0, 4);
+    if (!test_vk_q4k_int8_prefill(vk))
+        throw std::runtime_error("Selected Vulkan device cannot run the Q4_K INT8 fixture");
+}
+#endif
+
 void test_wave1_inputs() {
     test_auto_mmproj_identity();
     const CostHardware hw{.sm_count = 46, .hbm_bw_gbps = 600, .int8_tc_tflops = 30,

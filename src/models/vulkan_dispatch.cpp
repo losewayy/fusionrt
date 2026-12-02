@@ -84,6 +84,12 @@ void append_prepared_panel(VulkanDispatch::Batch& batch, const Tensor& input, co
 void append_matrix(VulkanDispatch::Batch& batch, const Tensor& input, const Tensor& weight, Tensor& output,
                    int rows, int width, int extent, bool reuse_packed = false, const Tensor& partial = {}) {
     if (rows == 0 || width == 0) return;
+    if (input.dtype == DType::F32 && output.dtype == DType::F32 &&
+        vk_ops::prefer_q4k_int8_prefill(batch.ctx, weight, rows, width, extent)) {
+        vk_ops::append_q4k_int8_prefill(batch.ops, batch.ctx, input, weight, output, batch.q4k_int8_input,
+                                      rows, width, extent, batch.push);
+        return;
+    }
     if (input.dtype == DType::F32 && tensor_panel_candidate(batch, weight, rows, width, extent)) {
         const auto elements = int64_t{rows} * extent;
         const auto prepared = batch.prefill_input.slice_dim0(0, elements);
@@ -151,7 +157,8 @@ void append_norm_linear(VulkanDispatch::Batch& batch, const Tensor& input, const
         append(batch, "rmsnorm_fp16.spv", rows, {input, norm, prepared}, vk_ops::PushRmsNorm{rows, extent, eps});
         batch.ops.back().compute_class = "fp32";
         vk_ops::append_tensor_panel(batch.ops, prepared, weight, output, rows, width, extent, batch.push);
-    } else if (packed_dot_candidate(batch, weight, rows, extent) || find_ptq_planes(batch, weight)) {
+    } else if (vk_ops::prefer_q4k_int8_prefill(batch.ctx, weight, rows, width, extent) ||
+               packed_dot_candidate(batch, weight, rows, extent) || find_ptq_planes(batch, weight)) {
         VulkanDispatch::append_norm(batch, input, norm, normalized, rows, extent, eps);
         append_matrix(batch, normalized, weight, output, rows, width, extent);
     } else {
