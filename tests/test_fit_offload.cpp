@@ -112,6 +112,58 @@ void live_residency_headroom() {
             "Do not relax placement without a system-wide physical sample");
 }
 
+void moe_long_kv_and_graph_budget() {
+    using namespace fusionrt;
+    constexpr size_t GiB = 1024 * MiB;
+    constexpr size_t fixed = 2 * GiB;
+    const auto page = 12 * kv_page_bytes(DType::K8V4, 128, 4, 256, false);
+    const auto kv = kv_commitment(page, 0, 1 + (31800 - 1) / 128);
+    const auto short_kv = kv_commitment(page, 0, 1);
+    std::array<MoeLayerCost, 4> layers;
+    for (auto& layer : layers) {
+        layer.experts = 16;
+        layer.hidden = 2048;
+        layer.top_k = 4;
+        layer.expert_tensor_bytes = {8 * MiB, 8 * MiB, 8 * MiB};
+    }
+    const auto expected = 2 * layers[0].gpu_bytes(16) + layers[0].gpu_bytes(8);
+    CudaMemoryBudget memory{12 * GiB, 12 * GiB, WddmMemory{12 * GiB, 0}, true};
+    const auto graph = memory.graph_reserve();
+    const auto capacity = fixed + kv + expected + graph + kRuntimeHeadroom;
+    memory.nvml_free = capacity + 256 * MiB;
+    const auto available = memory.headroom() - memory.static_reserve(true);
+    const CostHardware hw{.hbm_bw_gbps = 1000., .cpu_q4_gemv_gbps = 20., .pcie_h2d_gbps = 32.,
+                          .pcie_latency_us = 2.};
+    const auto placed = [&](size_t active_kv, size_t capture) {
+        const auto budget = cuda_moe_device_budget(available, fixed, active_kv, capture, kRuntimeHeadroom);
+        require(budget.fits && budget.graph_bytes == capture, "Mandatory placement and requested graph reserve fit");
+        return select_moe_placement(layers, budget.expert_bytes, hw, 200.);
+    };
+    const auto long_context = placed(kv, graph);
+    require(long_context.choice == 2 && long_context.gpu_experts == std::vector<int>({16, 16, 8, 0}),
+            "Long KV and capture headroom must constrain greedy prefix-boundary placement");
+    const auto count = [](const MoePlacement& plan) {
+        return std::accumulate(plan.gpu_experts.begin(), plan.gpu_experts.end(), 0);
+    };
+    require(count(placed(short_kv, graph)) > count(long_context) && count(placed(kv, 0)) > count(long_context),
+            "Removing either reservation must allow more experts");
+
+    // An in-flight graph can be recaptured both before and after the committed
+    // KV pages become resident, even after spending the runtime growth margin.
+    *memory.nvml_free -= fixed + expected + kRuntimeHeadroom;
+    require(memory.has_graph_headroom(true, kv), "Capture guard must agree with placement before KV growth");
+    *memory.nvml_free -= kv;
+    require(memory.has_graph_headroom(true), "Capture guard must agree with placement at full active KV");
+    const auto tight = cuda_moe_device_budget(fixed + kv + graph - 1, fixed, kv, graph, kRuntimeHeadroom);
+    require(tight.fits && !tight.graph_bytes && tight.expert_bytes == graph - 1,
+            "Only the optional graph can be dropped when mandatory placement still fits");
+    const auto no_experts = cuda_moe_device_budget(fixed + kv + graph + 1, fixed, kv, graph, kRuntimeHeadroom);
+    require(no_experts.fits && no_experts.graph_bytes == graph && no_experts.graph_growth_bytes == 1 &&
+            !no_experts.expert_bytes, "Prioritize capture over optional experts when the growth cushion is small");
+    require(!cuda_moe_device_budget(fixed + kv - 1, fixed, kv, graph, kRuntimeHeadroom).fits,
+            "Do not size experts if mandatory long KV cannot fit");
+}
+
 void mixed_27b_like_window() {
     // Synthetic 64-layer hybrid layout with a measured WDDM-like effective budget.
     // The per-layer costs are deliberately heterogeneous, not copied from a model.
@@ -190,10 +242,11 @@ int main() {
     try {
         fully_resident_and_boundaries();
         live_residency_headroom();
+        moe_long_kv_and_graph_budget();
         mixed_27b_like_window();
         kv_types_and_rounding();
         preallocated_arena();
-        std::cout << "Fit planner: 5 CPU test groups passed\n";
+        std::cout << "Fit planner: 6 CPU test groups passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Fit planner test failed: " << e.what() << '\n';

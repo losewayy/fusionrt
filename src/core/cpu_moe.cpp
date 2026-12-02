@@ -654,7 +654,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const int32_t* indices, const float* weights, int first_cold, int host_first, int rows, int top_k,
     const float* input, float* output, CpuMoeMode mode, bool geglu, const float* gate_scale,
     const float* up_scale, const int32_t* expert_to_slot, const CpuMoePreparedWeights* prepared,
-    CpuMoeTraffic* traffic) {
+    CpuMoeTraffic* traffic, std::span<const int32_t> offloaded_slots) {
     auto activate = [&](float g, float u, [[maybe_unused]] int route) {
         if constexpr (ExpertOps) {
             const int expert = indices[route];
@@ -692,6 +692,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
             const int route = row * top_k + k;
             const int id = indices[route];
             if (id < host_first || static_cast<int64_t>(id) - host_first >= down.desc.shape[0]) continue;
+            if (static_cast<size_t>(id) < offloaded_slots.size() && offloaded_slots[id] >= 0) continue;
             if constexpr (MappedSlots) {
                 if (expert_to_slot[id] >= 0) continue;
             } else if (id < first_cold) continue;
@@ -1046,13 +1047,16 @@ int cpu_moe_accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const HostTensor& gate, const HostTensor& up, const HostTensor& down,
     const int32_t* indices, const float* weights, int first_cold, int host_first, int rows, int top_k,
     const float* input, float* output, CpuMoeMode mode, bool geglu, const float* gate_scale, const float* up_scale,
-    const int32_t* expert_to_slot, const CpuMoePreparedWeights* prepared, CpuMoeTraffic* traffic) {
+    const int32_t* expert_to_slot, const CpuMoePreparedWeights* prepared, CpuMoeTraffic* traffic,
+    std::span<const int32_t> offloaded_slots) {
     auto run = [&]<bool MappedSlots>() {
         if (geglu || gate_scale || up_scale)
             return accumulate_layer<true, MappedSlots>(workers, scratch, gate, up, down, indices, weights, first_cold,
-                host_first, rows, top_k, input, output, mode, geglu, gate_scale, up_scale, expert_to_slot, prepared, traffic);
+                host_first, rows, top_k, input, output, mode, geglu, gate_scale, up_scale, expert_to_slot, prepared,
+                traffic, offloaded_slots);
         return accumulate_layer<false, MappedSlots>(workers, scratch, gate, up, down, indices, weights, first_cold,
-            host_first, rows, top_k, input, output, mode, false, nullptr, nullptr, expert_to_slot, prepared, traffic);
+            host_first, rows, top_k, input, output, mode, false, nullptr, nullptr, expert_to_slot, prepared,
+            traffic, offloaded_slots);
     };
     return expert_to_slot ? run.template operator()<true>() : run.template operator()<false>();
 }

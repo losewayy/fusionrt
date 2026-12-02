@@ -44,6 +44,7 @@ struct CudaDeviceInfo {
     double peak_bandwidth_gbps = 0.0;
     std::string driver_version;
     std::string device_uuid{};
+    bool wddm = false;
 };
 
 class CudaDeviceGuard {
@@ -196,6 +197,7 @@ public:
     void synchronize();
     float* moe_transfer_buffer(size_t bytes);
     cudaEvent_t moe_input_ready() const { return moe_input_ready_; }
+    void submit_moe_gpu_work();
     CudaMoeTiming* moe_timing = nullptr;
     MoeRouteTrace* moe_route_trace = nullptr;
     void set_cpu_threads(int threads, bool spread_affinity = false);

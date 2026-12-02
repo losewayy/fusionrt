@@ -55,11 +55,13 @@ inline int streamed_expert_capacity(const CudaSparseMoELayer& layer, size_t stri
                                                        static_cast<int>(budget / stride)) : 0;
 }
 
-inline std::vector<int32_t> stream_expert_groups(CudaContext& ctx, const CudaSparseMoELayer& layer,
+// On success, staging[expert] is the slot map for both GPU dispatch and CPU
+// exclusion. Its host copy stays read-only until the next layer's input event.
+inline bool stream_expert_groups(CudaContext& ctx, const CudaSparseMoELayer& layer,
     std::span<const int32_t> ids, int32_t* staging, size_t weight_stride, int capacity, int base_resident,
     int minimum_rows, const float* x, const int32_t* device_ids, const float* weights, float* output,
-    MoeTraceWork* trace) {
-    if (!capacity) return {};
+    bool add_to_output, MoeTraceWork* trace) {
+    if (!capacity) return false;
     const int hidden = layer.cfg.hidden_size, inter = layer.cfg.intermediate_size;
     const int experts = layer.cfg.num_experts, top_k = layer.cfg.top_k;
     const int rows = static_cast<int>(ids.size() / top_k);
@@ -100,7 +102,7 @@ inline std::vector<int32_t> stream_expert_groups(CudaContext& ctx, const CudaSpa
         const auto savings = cpu_ns(counts[e]) - cold_expert_staging_ns(hw, weight_stride, flops);
         if (savings > 0.0) candidates.emplace_back(savings, e);
     }
-    if (candidates.empty()) return {};
+    if (candidates.empty()) return false;
     if (candidates.size() > static_cast<size_t>(capacity)) {
         std::partial_sort(candidates.begin(), candidates.begin() + capacity, candidates.end(), std::greater{});
         candidates.resize(capacity);
@@ -128,17 +130,19 @@ inline std::vector<int32_t> stream_expert_groups(CudaContext& ctx, const CudaSpa
     auto cursor = arena.used();
     const auto map_bytes = detail::checked_align_up(static_cast<size_t>(experts) * sizeof(int32_t), size_t{256});
     const auto output_bytes = static_cast<size_t>(rows) * hidden * sizeof(float);
-    if (!fits(cursor, map_bytes + bytes) || !fits(cursor, output_bytes)) return {};
+    if (!fits(cursor, map_bytes + bytes) || (add_to_output && !fits(cursor, output_bytes))) return false;
     auto* device = static_cast<uint8_t*>(arena.alloc(map_bytes + bytes));
-    auto* scratch_out = static_cast<float*>(arena.alloc(output_bytes));
-    if (!cuda_ops::moe_grouped_mmq_fits(arena, rows, hidden, inter, top_k, slots)) return {};
+    auto* scratch_out = add_to_output ? static_cast<float*>(arena.alloc(output_bytes)) : output;
+    if (!cuda_ops::moe_grouped_mmq_fits(arena, rows, hidden, inter, top_k, slots)) return false;
     for (size_t i = 0; i < gpu.size(); ++i)
         if (gpu[i].ndim) gpu[i].data = device + map_bytes + offsets[i];
     auto* pinned = reinterpret_cast<uint8_t*>(staging);
     std::fill_n(staging, map_bytes / sizeof(int32_t), -1);
+    int64_t routes = 0;
     for (int slot = 0; slot < slots; ++slot) {
         const int expert = candidates[slot].second;
         staging[expert] = slot;
+        routes += counts[expert];
         for (size_t i = 0; i < gpu.size(); ++i) {
             if (!gpu[i].ndim) continue;
             const auto unit = gpu[i].nbytes() / slots;
@@ -152,20 +156,14 @@ inline std::vector<int32_t> stream_expert_groups(CudaContext& ctx, const CudaSpa
     if (!cuda_ops::moe_grouped_mmq_f32(x, device_ids, weights, reinterpret_cast<int32_t*>(device),
             gpu[0], gpu[1], gpu[2], scratch_out, rows, hidden, inter, top_k, experts, layer.geglu, arena, stream))
         throw std::logic_error("Preflighted streamed MoE workspace no longer fits");
-    cuda_ops::add_residual_f32(output, scratch_out, output, rows * hidden, stream);
-    std::vector<int32_t> remaining(ids.begin(), ids.end());
-    int64_t routes = 0;
-    for (auto& expert : remaining) if (is_cold(expert) && staging[expert] >= 0) {
-        expert = -1;
-        ++routes;
-    }
+    if (add_to_output) cuda_ops::add_residual_f32(output, scratch_out, output, rows * hidden, stream);
     if (trace) {
         trace->streamed_routes += routes;
-        trace->gpu_bytes += bytes + 3 * output_bytes + routes *
+        trace->gpu_bytes += bytes + (add_to_output ? 3 * output_bytes : 0) + routes *
             ((7LL * hidden + 4LL * inter) * sizeof(float) +
              2 * (row_nbytes(DType::Q8_1, hidden) + row_nbytes(DType::Q8_1, inter)));
     }
-    return remaining;
+    return true;
 }
 
 }  // namespace fusionrt

@@ -30,8 +30,11 @@ size_t CudaSessionManager::pending_kv_bytes() const {
 }
 
 size_t CudaSessionManager::compute_vram_reserve(size_t static_reserve) const {
-    const size_t base_reserve = fit_offload::add(fit_offload::add(static_reserve, fit_offload::kRuntimeHeadroom),
-                                                pending_kv_bytes());
+    // Optional device snapshots and secondary slots must not spend the same
+    // graph bytes that placement left available for capture (or recapture).
+    const size_t base_reserve = fit_offload::add(
+        fit_offload::add(static_reserve, fit_offload::kRuntimeHeadroom),
+        fit_offload::add(graph_reserve_bytes_, pending_kv_bytes()));
     return checkpoint_vram_reserve_override_ > std::numeric_limits<size_t>::max() - base_reserve
         ? std::numeric_limits<size_t>::max() : base_reserve + checkpoint_vram_reserve_override_;
 }
@@ -146,6 +149,7 @@ void CudaSessionManager::release_cuda_sessions() {
     if (expert_slab_bytes_) ++expert_residency_gen_;
     expert_slabs_.clear();
     expert_slab_bytes_ = 0;
+    graph_reserve_bytes_ = 0;
     active_slot_ = 0;
     slot_clock_ = 0;
     num_leases_ = leased_pages_ = 0;
@@ -899,9 +903,10 @@ CudaLoadSettings CudaSessionManager::load_settings() const {
     return {requested_kv_budget_, releasable, kv_commitment_tokens_, num_slots()};
 }
 
-void CudaSessionManager::configure_placement(DType dtype, size_t kv_budget) {
+void CudaSessionManager::configure_placement(DType dtype, CudaPlacementCommitment budget) {
     cuda_kv_dtype_ = dtype;
-    cuda_kv_pool_.set_kv_vram_budget_bytes(kv_budget);
+    cuda_kv_pool_.set_kv_vram_budget_bytes(budget.kv_bytes);
+    graph_reserve_bytes_ = budget.graph_bytes;
     may_evict_paused_cuda_slots_ = true;
 }
 

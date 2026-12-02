@@ -7,6 +7,7 @@ namespace fusionrt {
 
 class CudaModelWeights;
 struct CudaLoadSettings;
+struct CudaPlacementCommitment;
 
 class CudaSessionManager {
 public:
@@ -16,7 +17,7 @@ public:
     int num_slots() const { return static_cast<int>(cuda_slots_.size()); }
     void enable_secondary_cache_slot(bool enabled) { secondary_cache_slot_enabled_ = enabled; }
     CudaLoadSettings load_settings() const;
-    void configure_placement(DType, size_t);
+    void configure_placement(DType, CudaPlacementCommitment);
     void start_sessions(DType, size_t slab_count);
     void release_cuda_sessions();
     void set_kv_vram_budget_bytes(size_t bytes) {
@@ -145,6 +146,7 @@ private:
     size_t num_leases_ = 0, leased_pages_ = 0;
     double prefix_prefill_ms_per_token_ = 0;
     size_t requested_kv_budget_ = 0;
+    size_t graph_reserve_bytes_ = 0;
     int kv_commitment_tokens_ = 0;
     bool may_evict_paused_cuda_slots_ = false;
     bool secondary_cache_slot_enabled_ = false;

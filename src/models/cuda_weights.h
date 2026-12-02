@@ -14,9 +14,14 @@ struct CudaLoadSettings {
     int slots;
 };
 
+struct CudaPlacementCommitment {
+    size_t kv_bytes;
+    size_t graph_bytes;
+};
+
 struct CudaLoadHooks {
     std::function<void()> release_sessions;
-    std::function<void(DType, size_t)> set_placement;
+    std::function<void(DType, CudaPlacementCommitment)> set_placement;
     std::function<void(CudaArena&, int, int, int)> allocate_workspace;
     std::function<void(DType, size_t)> start_sessions;
     std::function<void(CudaArena&, int)> allocate_mtp_seed;

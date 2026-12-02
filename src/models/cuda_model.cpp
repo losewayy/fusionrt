@@ -39,7 +39,7 @@ static CudaLoadHooks load_hooks(CudaSessionManager& sessions, CudaExecutor& exec
                                 const std::function<void()>& bind) {
     return {
         [bind, &sessions] { bind(); sessions.release_cuda_sessions(); },
-        [&](DType dtype, size_t budget) { sessions.configure_placement(dtype, budget); },
+        [&](DType dtype, CudaPlacementCommitment budget) { sessions.configure_placement(dtype, budget); },
         [&](CudaArena& arena, int hidden, int vocab, int context) {
             executor.allocate_workspace(arena, hidden, vocab, context);
         },
