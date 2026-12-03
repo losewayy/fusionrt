@@ -45,6 +45,7 @@ option(FUSIONRT_BUILD_OPS_ONLY "Build only the standalone operator library" OFF)
 option(FUSIONRT_ENABLE_CUDA "Enable CUDA backend" ON)
 option(FUSIONRT_ENABLE_VULKAN "Enable Vulkan backend" ON)
 option(FUSIONRT_BUILD_ATTENTION_BENCH "Build the ctypes shim for the PyTorch attention benchmark" OFF)
+option(FUSIONRT_PORTABLE_WINDOWS "Remove local source paths from Windows release binaries" OFF)
 
 if(FUSIONRT_ENABLE_CUDA)
     foreach(arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
@@ -96,7 +97,6 @@ if(MSVC)
         $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
         $<$<COMPILE_LANGUAGE:CXX>:/O2>
         $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/W3,/EHsc,/utf-8>
-        $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
     )
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
 else()
@@ -105,8 +105,16 @@ else()
         $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
         $<$<COMPILE_LANGUAGE:CXX>:-O3>
         $<$<COMPILE_LANGUAGE:CUDA>:-O3>
-        $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
     )
+endif()
+
+if(MSVC AND FUSIONRT_PORTABLE_WINDOWS)
+    add_compile_options(
+        "$<$<COMPILE_LANGUAGE:CXX>:/d1trimfile:${CMAKE_CURRENT_SOURCE_DIR}/>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/d1trimfile:${CMAKE_CURRENT_SOURCE_DIR}/>"
+    )
+else()
+    add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
 endif()
 
 add_library(fusionrt_ops STATIC
