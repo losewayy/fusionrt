@@ -23,11 +23,27 @@ export function setReasoning(sampling: Sampling, value: string) {
   if (choice) sampling.reasoning = choice === 'auto' ? undefined : choice
 }
 
+export type Placement = {
+  schema: 'fusionrt.placement.v1'
+  device_budget_bytes: number
+  required_device_bytes: number
+  attached_device_bytes: number
+  total_layers: number
+  gpu_resident_layers: number
+  host_streamed_weight_bytes: number
+  total_experts: number
+  gpu_resident_experts: number
+  kv_dtype: string
+  max_seq: number
+  max_active_tokens: number
+}
+
 export type Health = {
   model: string
   backend: string
   arch?: string
   device?: string
+  engine_version?: string
   max_seq?: number
   max_active_tokens?: number
   kv_dtype?: string
@@ -38,6 +54,7 @@ export type Health = {
   scheduler_slots?: number
   speculative_mode?: string
   vision?: boolean
+  placement?: Placement
 }
 
 export type Runtime = {
@@ -98,6 +115,7 @@ export const launcher = {
   scan: () => control<Library>('scan', {}),
   path: (kind: 'directory' | 'profile' | 'model', path: string, remove = false) => control<Library>('library', { kind, path, remove }),
   pick: (kind: 'directory' | 'profile' | 'model') => control<{ path: string }>('pick', { kind }),
+  preflight: (modelId: string, config: LaunchConfig, signal: AbortSignal) => control<Placement>('preflight', { modelId, config }, signal),
   load: (modelId: string, config: LaunchConfig) => control<Runtime>('load', { modelId, config }),
   restore: () => control<Runtime>('restore', {}),
   unload: () => control<Runtime>('unload', {}),

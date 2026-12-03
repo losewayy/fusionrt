@@ -18,6 +18,7 @@
   import { copy, reasoningLabel, type Locale } from './i18n'
   import { conversationTitle, loadHistory, newConversation, saveHistory, type Conversation, type Message, type Picture } from './history'
   import { preparePicture, streamReply, verifyToolCall } from './chat'
+  import { diagnosticText } from './diagnostics'
   import { effectiveContext, summarizeTurns } from './metrics'
   import { errorText, formatCommand, launcher, liveHealth, reasoningModes, sameConfig, setReasoning, sizeLabel, type Library, type LaunchConfig, type Model, type Runtime } from './runtime'
 
@@ -513,7 +514,14 @@
               {#if loaded}<span class="model-status live"><span></span>{t.running}</span>{/if}
             </div>
             {#if health && loaded}
-              <p class="model-config">{health.backend.toUpperCase()} · {health.max_seq?.toLocaleString(locale) ?? '—'} tokens{health.kv_dtype && health.kv_dtype !== 'auto' ? ' · KV ' + health.kv_dtype.toUpperCase() : ''}</p>
+              <p class="model-config">
+                {health.backend.toUpperCase()} · {health.max_seq?.toLocaleString(locale) ?? '—'} tokens{health.kv_dtype && health.kv_dtype !== 'auto' ? ' · KV ' + health.kv_dtype.toUpperCase() : ''}
+                {#if health.placement && (health.placement.host_streamed_weight_bytes > 0 || health.placement.gpu_resident_experts < health.placement.total_experts)}
+                  <button type="button" class="placement-link" onclick={() => { rightOpen = true; inspectorTab = 'status' }}>
+                    {health.placement.host_streamed_weight_bytes > 0 ? t.streamingWeights : t.cpuExperts}
+                  </button>
+                {/if}
+              </p>
             {:else if selected && config}
               <p class="model-config">{config.backend.toUpperCase()} · {config.context?.toLocaleString(locale) ?? '—'} tokens · KV {config.kv === 'auto' ? t.auto : config.kv.toUpperCase()}</p>
             {/if}
@@ -638,6 +646,7 @@
       <Inspector {t} model={selected} bind:config bind:sampling={current.sampling} bind:tab={inspectorTab} {runtime} {health} usage={latestUsage ?? current.usage}
         busy={busy || !connected} active={loaded} pending={pendingConfig} action={loadLabel}
         start={() => startModel()} command={copyCommand} restore={() => startModel(true)}
+        profile={library?.profile ?? ''} diagnostics={() => toClipboard(diagnosticText(runtime))}
         {logs} {refreshLogs} {toolResult} {toolBusy} {runTool} />
     {:else}
       <aside class="inspector" id="inspector-sidebar"><p class="side-empty">{t.noModels}</p></aside>

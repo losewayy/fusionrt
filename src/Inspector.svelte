@@ -5,15 +5,17 @@
   import { reasoningLabel, type Copy } from './i18n'
   import type { TurnUsage } from './history'
   import { formatTime, streamRate } from './metrics'
+  import PlacementCheck from './PlacementCheck.svelte'
+  import PlacementSummary from './PlacementSummary.svelte'
   import { forBackend, kvTypes, reasoningModes, setReasoning, sizeLabel, type Health, type LaunchConfig, type Model, type Runtime, type Sampling } from './runtime'
 
   let {
-    t, model, config = $bindable(), sampling = $bindable(), tab = $bindable(), runtime, health, usage,
-    busy, active, pending, action, start, command, restore, logs, refreshLogs, toolResult, toolBusy, runTool,
+    t, model, config = $bindable(), sampling = $bindable(), tab = $bindable(), runtime, health, usage, profile,
+    busy, active, pending, action, start, command, restore, diagnostics, logs, refreshLogs, toolResult, toolBusy, runTool,
   }: {
     t: Copy; model?: Model; config: LaunchConfig; sampling: Sampling; tab: string; runtime: Runtime; health?: Health
-    usage?: TurnUsage; busy: boolean; active: boolean; pending: boolean; action: string
-    start: () => void; command: () => void; restore: () => void
+    usage?: TurnUsage; profile: string; busy: boolean; active: boolean; pending: boolean; action: string
+    start: () => void; command: () => void; restore: () => void; diagnostics: () => void
     logs: string[]; refreshLogs: () => void; toolResult: string; toolBusy: boolean; runTool: () => void
   } = $props()
 
@@ -59,6 +61,9 @@
             </label>
             {#if active}<p class="field-note">{t.actualKv} · {displayKV(health?.kv_dtype)}</p>{/if}
           </div>
+          {#if model.format === 'gguf' && config.backend === 'cuda'}
+            <PlacementCheck {t} modelId={model.id} {config} {profile} {runtime} disabled={busy} />
+          {/if}
           <details class="fold">
             <summary>{t.advanced}</summary>
             <div class="form-stack">
@@ -101,12 +106,16 @@
       </Tabs.Content>
       <Tabs.Content value="status" class="side-content">
         <div class="side-title"><h2>{phase}</h2>{#if runtime.model}<p title={runtime.model.name}>{runtime.model.name}</p>{/if}</div>
+        {#if runtime.config}
+          <Button variant="outline" size="sm" onclick={diagnostics}><CopyIcon size={14} />{t.copyDiagnostics}</Button>
+        {/if}
         {#if runtime.error || runtime.warning}<p class="pending-note">{runtime.error || runtime.warning}</p>{/if}
         {#if runtime.phase === 'error' && runtime.canRestore}
           <Button variant="outline" size="sm" class="restore-button" onclick={restore} disabled={busy}><RotateCcw size={14} />{t.restore}</Button>
         {/if}
         {#if health && runtime.phase === 'ready'}
           <dl class="metric-list">
+            {#if health.engine_version}<div><dt>{t.engineVersion}</dt><dd>{health.engine_version}</dd></div>{/if}
             <div><dt>{t.device}</dt><dd>{health.device ?? '—'}</dd></div>
             <div><dt>{t.architecture}</dt><dd>{health.arch ?? '—'}</dd></div>
             <div><dt>{t.contextActual}</dt><dd>{health.max_seq?.toLocaleString() ?? '—'}</dd></div>
@@ -120,6 +129,7 @@
             <div><dt>{t.vision}</dt><dd>{health.vision ? t.yes : t.no}</dd></div>
             <div><dt>{t.speculative}</dt><dd>{health.speculative_mode && health.speculative_mode !== 'none' ? health.speculative_mode.toUpperCase() : t.off}</dd></div>
           </dl>
+          {#if health.placement}<PlacementSummary {t} placement={health.placement} />{/if}
         {/if}
         {#if usage}
           <h3>{t.lastTurn}</h3>

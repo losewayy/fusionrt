@@ -169,6 +169,8 @@ button:not(:disabled), summary, select { cursor: pointer; }
 .model-option .menu-live { color: var(--live); white-space: nowrap; }
 .model-status { display: inline-flex; align-items: center; gap: 5px; flex: none; color: var(--live); font-size: 11px; }
 .model-config { margin-top: 2px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.placement-link { margin-inline-start: 5px; padding-inline: 3px; color: var(--muted); text-decoration: underline; text-underline-offset: 2px; }
+.placement-link:hover { color: var(--ink); }
 .chat-actions { display: flex; align-items: center; gap: 3px; flex: none; }
 .conversation-note { padding: 8px 15px; color: var(--muted); background: var(--status-surface); border-bottom: 1px solid var(--line); font-size: 12px; }
 .notice, .chat-notice {
@@ -300,6 +302,9 @@ button:not(:disabled), summary, select { cursor: pointer; }
 .side-actions, .settings-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 13px; }
 .side-actions button { justify-content: start; }
 .side-actions button:nth-child(2) { color: var(--muted); }
+.placement-check { margin-top: 10px; }
+.placement-preview { margin-top: 8px; padding: 0 9px; border: 1px solid var(--line); border-radius: 6px; }
+.placement-preview > .field-note { margin: 0 0 8px; }
 .fold { margin-top: 15px; border-top: 1px solid var(--line); padding-top: 10px; }
 .fold summary { font-size: 13px; font-weight: 580; margin-bottom: 7px; }
 .fold p { margin-bottom: 6px; }

@@ -323,6 +323,18 @@ func routes(r *Runner, assets fs.FS, host, origin string, quit func()) http.Hand
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"path": path})
 	})
+	mux.HandleFunc("POST /api/launcher/preflight", func(w http.ResponseWriter, req *http.Request) {
+		var input launchRecord
+		if !decode(w, req, &input) {
+			return
+		}
+		report, err := r.preflight(req.Context(), input)
+		if err != nil {
+			fail(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, report)
+	})
 	mux.HandleFunc("POST /api/launcher/load", func(w http.ResponseWriter, req *http.Request) {
 		var input launchRecord
 		if !decode(w, req, &input) {

@@ -42,15 +42,16 @@ type launchRecord struct {
 }
 
 type Runner struct {
-	mu        sync.Mutex
-	engine    string
-	prefsPath string
-	prefs     Preferences
-	models    []Model
-	state     RunnerState
-	worker    *child
-	lastGood  *launchRecord
-	log       logBuffer
+	mu          sync.Mutex
+	preflightMu sync.Mutex
+	engine      string
+	prefsPath   string
+	prefs       Preferences
+	models      []Model
+	state       RunnerState
+	worker      *child
+	lastGood    *launchRecord
+	log         logBuffer
 }
 
 func (r *Runner) status() RunnerState {
