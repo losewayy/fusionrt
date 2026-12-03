@@ -282,7 +282,8 @@ void CudaModelWeights::rebuild_ir() {
         const int next = append_dense(draft, draft.input_value, layer, dense_layers_[layer], "nextn_");
         draft.nextn_hidden = norm(draft, next, mtp_.head_norm, draft.hidden_size,
                                   cfg_.dense.rms_norm_eps, "nextn_hidden", "nextn_norm");
-        draft.output_value = linear(draft, draft.nextn_hidden, mtp_.head, "nextn_head", nullptr, true);
+        draft.output_value = linear(draft, draft.nextn_hidden,
+            mtp_.draft_head_q4.data ? mtp_.draft_head_q4 : mtp_.head, "nextn_head", nullptr, true);
         optimize_graph(draft);
         mtp_.graph = std::move(draft);
     }
