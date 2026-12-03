@@ -1,6 +1,9 @@
 #pragma once
 
 #include "test_support.h"
+#ifdef FUSIONRT_ENABLE_CUDA
+#include "../src/models/cuda_placement.h"
+#endif
 
 #include <cstring>
 
@@ -60,6 +63,20 @@ void test_host_cache_budget() {
     b = select_host_cache_budget(64 * gib, 200 * gib, 8 * gib);
     check(b.kv_bytes + b.checkpoint_bytes == 12 * gib, "Cache cap after weight subtraction");
 
+#ifdef FUSIONRT_ENABLE_CUDA
+    // The placement JSON (serve --preflight and /health placement) must carry
+    // both host budgets verbatim.
+    {
+        CudaPlacementReport report;
+        report.host_kv_budget_bytes = 3 * gib / 2;
+        report.host_checkpoint_budget_bytes = gib / 2;
+        const auto json = cuda_placement_json(report);
+        check(json.at("host_kv_budget_bytes").as_int() == static_cast<int64_t>(3 * gib / 2),
+              "Placement JSON host KV budget");
+        check(json.at("host_checkpoint_budget_bytes").as_int() == static_cast<int64_t>(gib / 2),
+              "Placement JSON host checkpoint budget");
+    }
+#endif
     std::cout << "  [PASS] adaptive host budget boundaries\n";
 }
 
@@ -100,11 +117,13 @@ void test_gdn_bf16_state_cuda(CudaContext& ctx) {
     Tensor d_scratch = arena.alloc_tensor({conv_dim + v_dim + 2 * nv}, DType::F32);
     check(d_ss_b.nbytes() * 2 == d_ss_f.nbytes(), "BF16 state halves storage bytes");
 
+    // Memsets must run on the context stream: it is non-blocking, so default
+    // stream memsets would race with the kernels launched below.
     const auto zero_states = [&] {
-        FUSIONRT_CUDA_CHECK(cudaMemset(d_cs_f.ptr(), 0, d_cs_f.nbytes()));
-        FUSIONRT_CUDA_CHECK(cudaMemset(d_ss_f.ptr(), 0, d_ss_f.nbytes()));
-        FUSIONRT_CUDA_CHECK(cudaMemset(d_cs_b.ptr(), 0, d_cs_b.nbytes()));
-        FUSIONRT_CUDA_CHECK(cudaMemset(d_ss_b.ptr(), 0, d_ss_b.nbytes()));
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(d_cs_f.ptr(), 0, d_cs_f.nbytes(), ctx.stream()));
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(d_ss_f.ptr(), 0, d_ss_f.nbytes(), ctx.stream()));
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(d_cs_b.ptr(), 0, d_cs_b.nbytes(), ctx.stream()));
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(d_ss_b.ptr(), 0, d_ss_b.nbytes(), ctx.stream()));
     };
 
     // One decode step through a chosen path; bf16 selects the BF16 state kernels.
@@ -296,8 +315,8 @@ void test_gdn_bf16_state_cuda(CudaContext& ctx) {
         // Supplying chunked scratch must not change the BF16 result or tile choice.
         const size_t scratch_floats = cuda_ops::gated_deltanet_prefill_scratch_floats(M, nk, nv, dk, dv);
         Tensor d_pf_scratch = arena.alloc_tensor({static_cast<int64_t>(scratch_floats)}, DType::F32);
-        FUSIONRT_CUDA_CHECK(cudaMemset(d_cs_b.ptr(), 0, d_cs_b.nbytes()));
-        FUSIONRT_CUDA_CHECK(cudaMemset(d_ss_b.ptr(), 0, d_ss_b.nbytes()));
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(d_cs_b.ptr(), 0, d_cs_b.nbytes(), ctx.stream()));
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(d_ss_b.ptr(), 0, d_ss_b.nbytes(), ctx.stream()));
         check(prefill(true, d_pf_scratch.ptr<float>(), scratch_floats) == 0,
               "BF16 prefill must skip the chunked path even with scratch");
         HostTensor out_scratch = ctx.download(d_pf_out);
