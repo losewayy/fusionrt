@@ -13,6 +13,7 @@
 #include "../core/moe_route_trace.h"
 #include "../core/moe_residency.h"
 #include "../models/cuda_placement.h"
+#include "../models/cuda_moe_window.h"
 #endif
 #ifdef FUSIONRT_ENABLE_VULKAN
 #include "fusionrt/vulkan_backend.h"
@@ -437,6 +438,30 @@ void load_cuda_model(CudaContext& ctx, FusionModel& model, const std::string& pa
     if (!ok) throw std::runtime_error("Error loading model: " + err);
 }
 
+bool cuda_moe_has_cold(const FusionModel& model) {
+    for (const auto& layer : model.moe_layers())
+        if (layer.cfg.gpu_resident_experts < layer.cfg.num_experts) return true;
+    return false;
+}
+
+// Large-T prefill ubatch that the cold-expert window can stream, or 0 when the
+// model has no cold experts / no elastic window.
+int cuda_moe_auto_ubatch(CudaContext& ctx, const FusionModel& model, int max_seq) {
+    if (!cuda_moe_has_cold(model)) return 0;
+    auto* window = ctx.moe_window();
+    if (!window || !window->enabled()) return 0;
+    size_t max_missing = 0;
+    for (const auto& layer : model.moe_layers()) {
+        const int cold = layer.cfg.num_experts - layer.cfg.gpu_resident_experts;
+        if (cold <= 0) continue;
+        size_t unit = 0;
+        for (const auto* ht : {&layer.cpu_gate_up_w, &layer.cpu_up_w, &layer.cpu_down_w})
+            if (ht->desc.ndim && ht->desc.shape[0]) unit += ht->desc.nbytes() / static_cast<size_t>(ht->desc.shape[0]);
+        max_missing = std::max(max_missing, unit * static_cast<size_t>(cold));
+    }
+    return select_moe_prefill_ubatch(ctx.cost_hardware(), max_missing, ctx.scratch_arena().capacity(), max_seq);
+}
+
 int interactive_chat(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tok,
                      const std::string& system, const SamplingParams& sampling,
                      int steps, bool use_fused, std::optional<bool> graph, bool stop_on_eos) {
@@ -827,6 +852,10 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     auto draft = load_draft_model(ctx, tokenizer, speculative, max_seq);
     const size_t mmproj_bytes = mmproj.empty() ? 0 : VisionEncoder::planned_weight_bytes(mmproj);
     load_cuda_model(ctx, model, path, max_seq, mmproj_bytes, draft.get());
+    // Serve/chat benefit from the same cold-MoE large-T ubatch as bench/run.
+    if (cmd != "inspect")
+        if (const int auto_ubatch = cuda_moe_auto_ubatch(ctx, model, max_seq); auto_ubatch > 0)
+            ctx.set_prefill_batch(auto_ubatch);
     if (cmd == "inspect") {
         WeightSummary sizes;
         std::string err;
@@ -963,7 +992,7 @@ int cmd_bench_model(int argc, char** argv) {
     std::string path, backend = "cuda";
     int vk_dev = 0;
     int pp = 128, tg = 64, reps = 5, decode_prefix = 0, ubatch = 512;
-    bool ubatch_auto = false;
+    bool ubatch_auto = false, ubatch_explicit = false;
     std::optional<DType> kv_dtype;
     std::optional<bool> graph_option;
     std::string profile_ops;
@@ -989,6 +1018,7 @@ int cmd_bench_model(int argc, char** argv) {
         else if (a == "--pp" && i + 1 < argc) pp = parse_int(a, argv[++i]);
         else if (a == "--tg" && i + 1 < argc) tg = parse_int(a, argv[++i]);
         else if (a == "--ubatch" && i + 1 < argc) {
+            ubatch_explicit = true;
             const std::string_view val = argv[++i];
             if (val == "auto") ubatch_auto = true;
             else ubatch = parse_int(a, val);
@@ -1037,17 +1067,11 @@ int cmd_bench_model(int argc, char** argv) {
         configure_cuda_model_profile(ctx, model, profile, true, graph_option);
         load_cuda_model(ctx, model, path, max_seq);
         load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_start).count();
+        // Cold-expert MoE with an elastic window streams far better at large-T;
+        // engage auto ubatch by default unless the user pinned --ubatch.
+        if (!ubatch_explicit && cuda_moe_auto_ubatch(ctx, model, max_seq) > 0) ubatch_auto = true;
         if (ubatch_auto) {
-            size_t max_missing = 0;
-            for (const auto& layer : model.moe_layers()) {
-                const int cold = layer.cfg.num_experts - layer.cfg.gpu_resident_experts;
-                if (cold <= 0) continue;
-                size_t unit = 0;
-                for (const auto* ht : {&layer.cpu_gate_up_w, &layer.cpu_up_w, &layer.cpu_down_w})
-                    if (ht->desc.ndim && ht->desc.shape[0]) unit += ht->desc.nbytes() / static_cast<size_t>(ht->desc.shape[0]);
-                max_missing = std::max(max_missing, unit * static_cast<size_t>(cold));
-            }
-            ubatch = select_moe_prefill_ubatch(ctx.cost_hardware(), max_missing, ctx.scratch_arena().capacity(), max_seq);
+            ubatch = cuda_moe_auto_ubatch(ctx, model, max_seq);
             ctx.set_prefill_batch(ubatch);
         }
         samples = model.bench_model_cuda(ctx, pp, tg, reps, graph_option.value_or(model.recommended_cuda_graph()),
@@ -1275,6 +1299,8 @@ int cmd_run(int argc, char** argv) {
             draft = load_draft_model(ctx, tok, speculative, max_seq);
             mmproj_bytes = mmproj.empty() ? 0 : VisionEncoder::planned_weight_bytes(mmproj);
             load_cuda_model(ctx, model, model_path, max_seq, mmproj_bytes, draft.get());
+            if (const int auto_ubatch = cuda_moe_auto_ubatch(ctx, model, max_seq); auto_ubatch > 0)
+                ctx.set_prefill_batch(auto_ubatch);
         } else {
             model.init_synthetic(ctx, 42);
             model.set_device_profile(ctx, profile.load(elastic_vram, ctx.device_identity()));

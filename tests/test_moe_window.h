@@ -262,9 +262,9 @@ void test_cuda_moe_window(CudaContext& ctx) {
                     host_map.data(), pdx.ptr<float>(), pdi.ptr<int32_t>(), pdw.ptr<float>(), out.ptr<float>(),
                     false, nullptr))
                 throw std::runtime_error("Decode->prefill mode switch declined");
-            // Large-T back to small-T on the same pool: residency is invalidated,
-            // so the first decode stays on the CPU complement until admission
-            // lazily rebuilds the slice. Neither step may block or double-count.
+            // Large-T back to small-T on the same pool: entering Resident now
+            // bulk-populates each slice with the deterministic cold selection, so
+            // the first decode already hits full hot residency (no CPU fallback).
             auto* switched = ctx.moe_window();
             const auto lazy_decode = [&](double frac, bool expect_gpu) {
                 ctx.set_moe_pcie_frac(frac);
@@ -275,7 +275,7 @@ void test_cuda_moe_window(CudaContext& ctx) {
                 const bool gpu = switched->decode_layer(ctx, layer, {idx.data<int32_t>(), DK},
                     {w.data<float>(), DK}, lazy_map.data(), dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(),
                     lazy_out.ptr<float>(), true, nullptr);
-                if (gpu != expect_gpu) throw std::runtime_error("Lazy rebuild GPU participation mismatch");
+                if (gpu != expect_gpu) throw std::runtime_error("Resident rebuild GPU participation mismatch");
                 CpuMoeWorkspace workspace;
                 std::vector<float> cold(H);
                 cpu_moe_accumulate_layer(nullptr, workspace, layer.cpu_gate_up_w, layer.cpu_up_w, layer.cpu_down_w,
@@ -285,13 +285,79 @@ void test_cuda_moe_window(CudaContext& ctx) {
                 auto actual = ctx.download(lazy_out);
                 for (int i = 0; i < H; ++i) actual.data<float>()[i] += cold[i];
                 if (!(codec_rel_l2({actual.data<float>(), actual.data<float>() + H}, reference) < 0.025))
-                    throw std::runtime_error("Lazy rebuild decode rel-L2");
+                    throw std::runtime_error("Resident rebuild decode rel-L2");
             };
-            lazy_decode(0.0, false);  // window contents invalidated: pure CPU, no stall
-            lazy_decode(0.5, true);   // admission rebuilds residency, split resumes
+            lazy_decode(0.0, true);   // pre-populated slice: pure GPU, frac 0 still hits
+            lazy_decode(0.5, true);   // already fully resident: nothing to admit
         }
     }
     std::cout << "  [PASS] MoE decode PCIe split (off/explicit/auto), hit residency and mode switching\n";
+
+    // --- Zero-copy registered DMA with up-front layer registration ---
+    {
+        constexpr int M = 64;
+        std::array<CudaSparseMoELayer, 2> layers{make_layer(0, 0), make_layer(1, 0)};
+        auto [x, w, idx, input] = upload_routes(M, K, 4);
+        const auto dx = ctx.upload(x, false), dw = ctx.upload(w, false), di = ctx.upload(idx, false);
+        const auto reference = codec_reference_moe(gate, up, down, input,
+            {idx.data<int32_t>(), M * K}, {w.data<float>(), M * K}, M, K);
+        const size_t window_bytes = map_bytes + E * stride;
+        ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{2 * window_bytes, 2, 2}));
+        auto* window = ctx.moe_window();
+        if (window->windows() != 2) throw std::runtime_error("Zero-copy window not planned");
+        // Register all cold layers before the first stream so Layer 1 is prefetched
+        // while Layer 0 runs and the DMA reads the pinned host tensors directly.
+        window->register_layers(ctx, std::span<const CudaSparseMoELayer>(layers));
+        auto rewind = ctx.scratch_arena().scoped_rewind();
+        const auto out0 = cuda_scratch(ctx, {M, H});
+        std::vector<int32_t> host_map(E, -2);
+        if (!window->stream_layer(ctx, layers[0], M, minimum, {idx.data<int32_t>(), M * K}, host_map.data(),
+                dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(), out0.ptr<float>(), false, nullptr))
+            throw std::runtime_error("Zero-copy layer 0 declined");
+        const auto out1 = cuda_scratch(ctx, {M, H});
+        if (!window->stream_layer(ctx, layers[1], M, minimum, {idx.data<int32_t>(), M * K}, host_map.data(),
+                dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(), out1.ptr<float>(), false, nullptr))
+            throw std::runtime_error("Pre-registered layer 1 declined");
+        ctx.synchronize();
+        const auto r0 = ctx.download(out0), r1 = ctx.download(out1);
+        if (!(codec_rel_l2({r0.data<float>(), r0.data<float>() + M * H}, reference) < 0.025))
+            throw std::runtime_error("Zero-copy prefill rel-L2");
+        if (!std::ranges::equal(r0.bytes(), r1.bytes()))
+            throw std::runtime_error("Pre-registered prefetch differs from direct upload");
+    }
+    std::cout << "  [PASS] MoE zero-copy registered DMA with pre-registered prefetch\n";
+
+    // --- Resident pre-population parity: Decode hits the cached cold set at token 0 ---
+    {
+        constexpr int DK = 4;
+        auto layer = make_layer(0, 0);
+        layer.cfg.top_k = DK;
+        HostTensor x({1, H}, DType::F32), w({1, DK}, DType::F32), idx({1, DK}, DType::I32);
+        const auto input = codec_input(1, H);
+        std::copy(input.begin(), input.end(), x.data<float>());
+        for (int k = 0; k < DK; ++k) { idx.data<int32_t>()[k] = k; w.data<float>()[k] = 1.0f / DK; }
+        const auto dx = ctx.upload(x, false), dw = ctx.upload(w, false), di = ctx.upload(idx, false);
+        const auto reference = codec_reference_moe(gate, up, down, input,
+            {idx.data<int32_t>(), DK}, {w.data<float>(), DK}, 1, DK);
+        std::array<CudaSparseMoELayer, 1> layers{std::move(layer)};
+        ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{map_bytes + E * stride, 1, 1}));
+        auto* window = ctx.moe_window();
+        window->register_layers(ctx, std::span<const CudaSparseMoELayer>(layers));  // bulk populates every slot
+        ctx.set_moe_pcie_frac(0.0);
+        auto rewind = ctx.scratch_arena().scoped_rewind();
+        const auto out = cuda_scratch(ctx, {1, H});
+        cudaMemsetAsync(out.ptr(), 0, out.nbytes(), ctx.stream());
+        std::vector<int32_t> host_map(E, -2);
+        const bool gpu = window->decode_layer(ctx, layers[0], {idx.data<int32_t>(), DK}, {w.data<float>(), DK},
+            host_map.data(), dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(), out.ptr<float>(), true, nullptr);
+        if (!gpu) throw std::runtime_error("Resident pre-population did not run on GPU");
+        if (std::any_of(host_map.begin(), host_map.end(), [](int32_t s) { return s < 0; }))
+            throw std::runtime_error("Resident pre-population left slots unmapped");
+        auto actual = ctx.download(out);
+        if (!(codec_rel_l2({actual.data<float>(), actual.data<float>() + H}, reference) < 0.025))
+            throw std::runtime_error("Resident pre-population parity");
+    }
+    std::cout << "  [PASS] MoE resident pre-population parity\n";
 
     // --- End-to-end dispatch wiring: the window covers every cold expert ---
     {

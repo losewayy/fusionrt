@@ -62,6 +62,10 @@ public:
     // also run by the destructor so mid-pipeline cancellation stays safe.
     void retire();
 
+    // Pre-register the model's cold MoE layers so prefetch_next() can overlap
+    // Layer 0 of Ubatch 0 and Decode starts with the resident cache populated.
+    void register_layers(CudaContext& ctx, std::span<const CudaSparseMoELayer> layers);
+
 private:
     struct LayerState {
         const CudaSparseMoELayer* layer = nullptr;
@@ -72,20 +76,43 @@ private:
         Tensor map;                    // persistent device expert->slot map
         std::vector<int32_t> slot_to_expert, expert_to_slot;
         std::vector<uint64_t> last_use;
+        // Zero-copy DMA: the contiguous host expert tensors stay pinned read-only
+        // so the copy stream can pull them straight into the window without a
+        // per-token std::memcpy packet. pinned_map mirrors the device map image.
+        std::array<const void*, 3> registered_ptrs_{};
+        bool host_registered = false;
+        int32_t* pinned_map = nullptr;
+        int pinned_map_slots = -1;
     };
 
     bool ensure_allocated(CudaContext& ctx);
+    // Lazy pinned staging ring: only allocated when the non-registered fallback
+    // actually streams, so the zero-copy path never reserves a second 851 MiB.
+    bool ensure_ring(CudaContext& ctx);
     void enter_stream(CudaContext& ctx);
     void enter_resident(CudaContext& ctx);
     void reset_pipeline();
     LayerState& register_layer(CudaContext& ctx, const CudaSparseMoELayer& layer);
+    // Pin the contiguous cold expert tensors read-only for direct DMA. Best
+    // effort: on any failure the partial registration is rolled back and the
+    // layer keeps using the memcpy-staged ring path.
+    bool register_host(LayerState& state, const CudaSparseMoELayer& layer);
+    void release_registered(LayerState& state);
     // Deterministic cold-expert selection shared by the actual upload and the
     // cross-layer prefetch (ascending expert id within the cold set).
     std::vector<int> cold_selection(const CudaSparseMoELayer& layer, int slots) const;
     void fill_stream_packet(CudaContext& ctx, const CudaSparseMoELayer& layer,
                             std::span<const int> experts, uint8_t* ring, int32_t* host_map);
+    // Rewrite the layer's pinned map image (used as the tiny map DMA source).
+    void fill_pinned_map(LayerState& state, std::span<const int> selected);
+    // Direct registered host -> device DMA of the whole window (map + 3 planes).
+    void enqueue_zero_copy_upload(CudaContext& ctx, LayerState& state, const CudaSparseMoELayer& layer,
+                                  int slots, int window);
     void enqueue_stream_upload(CudaContext& ctx, int window, size_t bytes);
     bool prefetch_next(CudaContext& ctx, int moe_index);
+    // Fill each layer's resident slice with the deterministic cold selection and
+    // publish its map once (async H2D), so Decode keeps full hot residency.
+    void populate_resident(CudaContext& ctx);
     int admit_experts(CudaContext& ctx, LayerState& state, const CudaSparseMoELayer& layer,
                       std::span<const int32_t> ids, std::span<const float> route_weights,
                       MoeTraceWork* trace);
@@ -103,6 +130,9 @@ private:
     std::array<cudaEvent_t, 2> upload_done_{}, compute_done_{};
     int next_window_ = 0, pending_layer_ = -1;
     bool events_recorded_ = false;
+    // Set after populate_resident() enqueues the async cache fill; the first
+    // decode step waits once on decode_upload_done_ before reading the slices.
+    bool resident_prepopulated_ = false;
 
     // Decode admission bounce ring and its cross-stream contracts.
     uint8_t* bounce_ = nullptr;

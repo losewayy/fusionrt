@@ -1,5 +1,6 @@
 #include "cuda_weights.h"
 #include "cuda_placement.h"
+#include "cuda_moe_window.h"
 #include "model_loader.h"
 #include "../core/cpu_moe_repack.h"
 #include "../core/moe_residency.h"
@@ -228,6 +229,10 @@ void CudaModelWeights::init_synthetic(CudaContext& ctx, uint64_t seed, const Cud
     mtp_ = {};
     gemma_inputs_ = {};
     hooks.release_sessions();
+    // Synthetic models have no planned window; detach any window left over from
+    // a previous model on a shared context so its dangling layers can never be
+    // streamed or re-populated for these transient synthetic tensors.
+    ctx.attach_moe_window(make_cuda_moe_window(ctx, {}));
     if (streams_weights()) ctx.synchronize();
     stage_.init(ctx, {}, 0);
     gdn_stages_.clear();
@@ -358,6 +363,9 @@ void CudaModelWeights::init_synthetic(CudaContext& ctx, uint64_t seed, const Cud
     ctx.synchronize();
     rebuild_ir();
     hooks.start_sessions(ctx.kv_dtype(), 0);
+    // Synthetic models never carry a placement-planned window (the CLI leaves it
+    // null); skip registration so a stale window owned by another model on a
+    // shared context is never re-pointed at these transient host tensors.
     placement_.reset();
 }
 
@@ -690,6 +698,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     hooks.start_sessions(kv_dtype, borrow ? moe_layers_.size() : 0);
     if (!private_weights && resize) ctx.owned_weight_end_ = weights.used();
     placement_ = weight_placement.report;
+    if (auto* w = ctx.moe_window(); w && w->enabled()) w->register_layers(ctx, moe_layers_);
     return true;
 }
 
@@ -747,6 +756,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     hooks.start_sessions(kv_dtype, borrow ? moe_layers_.size() : 0);
     if (!private_weights && resize) ctx.owned_weight_end_ = weights.used();
     placement_ = weight_placement.report;
+    if (auto* w = ctx.moe_window(); w && w->enabled()) w->register_layers(ctx, moe_layers_);
     return true;
 }
 
