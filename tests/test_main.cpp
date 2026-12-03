@@ -49,8 +49,6 @@ int main(int argc, char** argv) {
                 test_gdn_bf16_state_cuda(cuda_ctx);
                 return 0;
             }
-                return 0;
-            }
             if (argc == 2 && std::string_view(argv[1]) == "--cuda-multimodal-cache") {
                 CudaContext cuda_ctx(0, 256, 512);
                 test_cuda_multimodal_mtp(cuda_ctx);
