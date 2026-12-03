@@ -248,6 +248,7 @@ if(FUSIONRT_ENABLE_CUDA)
     list(APPEND FUSIONRT_SOURCES
         src/models/cuda_dispatch.cpp
         src/models/cuda_loader.cpp
+        src/models/cuda_placement.cpp
         src/models/cuda_session.cpp
         src/models/cuda_ir.cpp
         src/models/cuda_trace.cpp
