@@ -1,0 +1,449 @@
+#pragma once
+
+#include "test_support.h"
+#include "../src/cuda/epilogue/gated_residual.h"
+#include "../src/cuda/sequence/qsa_attention.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <span>
+#include <utility>
+#include <vector>
+
+#ifdef FUSIONRT_ENABLE_CUDA
+namespace fusionrt::test {
+
+// Differential coverage for the Qwen4Exp primitives:
+//   1. Gated Residual 4-stream hyper-connections (expand / pre-mix / combine / final-mix).
+//   2. QSA micro-block pooling, shared indexer Top-K and sparse GQA over contiguous and
+//      paged KV caches. Attention never folds indexer scores into the logits.
+inline void test_qwen4exp_ops() {
+    CudaContext ctx(0, 16, 96);
+    [[maybe_unused]] const auto context_guard = ctx.activate();
+    std::cout << "Testing Qwen4Exp gated residual HC and QSA sparse attention...\n";
+
+    const auto check = [](bool ok, const std::string& message) {
+        if (!ok) throw std::runtime_error(message);
+    };
+    using cuda_ops::kQsaBlockTokens;
+
+    // ---------------------------------------------------------------------
+    // Deliverable 1: gated residual 4-stream hyper-connections
+    // ---------------------------------------------------------------------
+    {
+        std::mt19937_64 rng(20261204);
+        const int S = 4;
+        struct GRCfg { int M, H; bool offset, null_norm, null_final; };
+        const GRCfg cfgs[] = {
+            {1, 128, true, false, false}, {1, 256, false, false, false},
+            {7, 128, true, false, false}, {7, 256, false, false, false},
+            {32, 128, false, false, false}, {32, 256, true, false, true},
+            {7, 128, true, true, true},
+        };
+        const double eps = 1e-6;
+        for (const auto& c : cfgs) {
+            auto rewind = ctx.scratch_arena().scoped_rewind();
+            auto& arena = ctx.scratch_arena();
+            const int M = c.M, H = c.H;
+            const std::string tag = "gated M=" + std::to_string(M) + " H=" + std::to_string(H) +
+                (c.offset ? " offset" : " plain") + (c.null_norm ? " no-norm" : "") +
+                (c.null_final ? " no-final" : "");
+
+            HostTensor h_xin = rand_f32({M, H}, rng, 0.5f);
+            HostTensor h_scale = rand_f32({S}, rng, 0.3f);
+            HostTensor h_alpha = rand_f32({M, S}, rng, 0.5f);
+            HostTensor h_normw = rand_f32({H}, rng, 0.5f);
+            HostTensor h_sub = rand_f32({M, H}, rng, 0.5f);
+            HostTensor h_hres = rand_f32({M, S, S}, rng, 0.4f);
+            HostTensor h_beta = rand_f32({M, S}, rng, 0.5f);
+            HostTensor h_finalw = rand_f32({S}, rng, 0.5f);
+
+            Tensor d_xin = ctx.upload(h_xin, false);
+            Tensor d_scale = ctx.upload(h_scale, false);
+            Tensor d_alpha = ctx.upload(h_alpha, false);
+            Tensor d_normw = ctx.upload(h_normw, false);
+            Tensor d_sub = ctx.upload(h_sub, false);
+            Tensor d_hres = ctx.upload(h_hres, false);
+            Tensor d_beta = ctx.upload(h_beta, false);
+            Tensor d_finalw = ctx.upload(h_finalw, false);
+
+            Tensor d_xs = arena.alloc_tensor({M, S, H}, DType::F32);
+            Tensor d_pre = arena.alloc_tensor({M, H}, DType::F32);
+            Tensor d_comb = arena.alloc_tensor({M, S, H}, DType::F32);
+            Tensor d_comb_ip = arena.alloc_tensor({M, S, H}, DType::F32);
+            Tensor d_final = arena.alloc_tensor({M, H}, DType::F32);
+
+            cuda_ops::gated_residual_expand_f32(d_xin.ptr<float>(), d_xs.ptr<float>(), d_scale.ptr<float>(),
+                                                M, S, H, ctx.stream());
+            HostTensor h_xs = ctx.download(d_xs);
+            const float* xs = h_xs.data<float>();
+
+            const auto xf = [&](int m, int s, int h) -> double {
+                return static_cast<double>(xs[(static_cast<size_t>(m) * S + s) * H + h]);
+            };
+
+            // expand reference
+            std::vector<double> ref_xs(static_cast<size_t>(M) * S * H);
+            for (int m = 0; m < M; ++m)
+                for (int s = 0; s < S; ++s)
+                    for (int h = 0; h < H; ++h)
+                        ref_xs[(static_cast<size_t>(m) * S + s) * H + h] =
+                            static_cast<double>(h_xin.data<float>()[m * H + h]) *
+                            static_cast<double>(h_scale.data<float>()[s]);
+            {
+                std::vector<float> got(xs, xs + static_cast<size_t>(M) * S * H);
+                expect_close(got, ref_xs, 0.0, 1e-6, tag + " expand");
+            }
+
+            const float* nw = c.null_norm ? nullptr : d_normw.ptr<float>();
+            cuda_ops::gated_residual_pre_mix_f32(d_xs.ptr<float>(), nw, d_alpha.ptr<float>(), d_pre.ptr<float>(),
+                                                M, S, H, static_cast<float>(eps), c.offset, ctx.stream());
+            {
+                std::vector<double> inv(static_cast<size_t>(M) * S);
+                for (int m = 0; m < M; ++m)
+                    for (int s = 0; s < S; ++s) {
+                        double ms = 0.0;
+                        for (int h = 0; h < H; ++h) {
+                            const double v = xf(m, s, h);
+                            ms += v * v;
+                        }
+                        inv[static_cast<size_t>(m) * S + s] = 1.0 / std::sqrt(ms / H + eps);
+                    }
+                std::vector<double> ref_pre(static_cast<size_t>(M) * H);
+                for (int m = 0; m < M; ++m)
+                    for (int h = 0; h < H; ++h) {
+                        double acc = 0.0;
+                        for (int s = 0; s < S; ++s) {
+                            double nx = xf(m, s, h);
+                            if (!c.null_norm) {
+                                const double w = c.offset
+                                    ? 1.0 + static_cast<double>(h_normw.data<float>()[h])
+                                    : static_cast<double>(h_normw.data<float>()[h]);
+                                nx *= inv[static_cast<size_t>(m) * S + s] * w;
+                            }
+                            acc += static_cast<double>(h_alpha.data<float>()[m * S + s]) * nx;
+                        }
+                        ref_pre[static_cast<size_t>(m) * H + h] = acc;
+                    }
+                HostTensor h_pre = ctx.download(d_pre);
+                std::vector<float> got(h_pre.data<float>(), h_pre.data<float>() + static_cast<size_t>(M) * H);
+                expect_close(got, ref_pre, 0.0, 1e-5, tag + " pre-mix");
+            }
+
+            cuda_ops::gated_residual_combine_f32(d_xs.ptr<float>(), d_sub.ptr<float>(), d_hres.ptr<float>(),
+                                                 d_beta.ptr<float>(), d_comb.ptr<float>(), M, S, H, ctx.stream());
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_comb_ip.ptr<float>(), d_xs.ptr<float>(), d_xs.nbytes(),
+                                                cudaMemcpyDeviceToDevice, ctx.stream()));
+            cuda_ops::gated_residual_combine_f32(d_comb_ip.ptr<float>(), d_sub.ptr<float>(), d_hres.ptr<float>(),
+                                                 d_beta.ptr<float>(), d_comb_ip.ptr<float>(), M, S, H, ctx.stream());
+            {
+                std::vector<double> ref_comb(static_cast<size_t>(M) * S * H);
+                for (int m = 0; m < M; ++m)
+                    for (int s = 0; s < S; ++s)
+                        for (int h = 0; h < H; ++h) {
+                            double acc = 0.0;
+                            for (int j = 0; j < S; ++j)
+                                acc += static_cast<double>(h_hres.data<float>()[(m * S + s) * S + j]) * xf(m, j, h);
+                            acc += static_cast<double>(h_beta.data<float>()[m * S + s]) *
+                                   static_cast<double>(h_sub.data<float>()[m * H + h]);
+                            ref_comb[(static_cast<size_t>(m) * S + s) * H + h] = acc;
+                        }
+                HostTensor h_comb = ctx.download(d_comb);
+                HostTensor h_comb_ip = ctx.download(d_comb_ip);
+                const size_t n = static_cast<size_t>(M) * S * H;
+                std::vector<float> got(h_comb.data<float>(), h_comb.data<float>() + n);
+                std::vector<float> got_ip(h_comb_ip.data<float>(), h_comb_ip.data<float>() + n);
+                expect_close(got, ref_comb, 0.0, 1e-5, tag + " combine");
+                expect_close(got_ip, ref_comb, 0.0, 1e-5, tag + " combine in-place");
+            }
+
+            const float* fw = c.null_final ? nullptr : d_finalw.ptr<float>();
+            cuda_ops::gated_residual_final_mix_f32(d_xs.ptr<float>(), fw, d_final.ptr<float>(), M, S, H, ctx.stream());
+            HostTensor h_xs_after = ctx.download(d_xs);
+            check(std::memcmp(xs, h_xs_after.data<float>(), static_cast<size_t>(M) * S * H * sizeof(float)) == 0,
+                  tag + ": final_mix (or peers) mutated x_streams");
+            {
+                const double uni = 1.0 / S;
+                std::vector<double> ref_fin(static_cast<size_t>(M) * H);
+                for (int m = 0; m < M; ++m)
+                    for (int h = 0; h < H; ++h) {
+                        double acc = 0.0;
+                        for (int s = 0; s < S; ++s) {
+                            const double w = c.null_final ? uni : static_cast<double>(h_finalw.data<float>()[s]);
+                            acc += w * xf(m, s, h);
+                        }
+                        ref_fin[static_cast<size_t>(m) * H + h] = acc;
+                    }
+                HostTensor h_fin = ctx.download(d_final);
+                std::vector<float> got(h_fin.data<float>(), h_fin.data<float>() + static_cast<size_t>(M) * H);
+                expect_close(got, ref_fin, 0.0, 1e-6, tag + " final-mix");
+            }
+        }
+    }
+    std::cout << "  [PASS] gated residual 4-stream hyper-connections (expand/pre/combine in-place/final)\n";
+
+    // ---------------------------------------------------------------------
+    // Deliverable 2: QSA pooling + shared indexer Top-K + sparse GQA
+    // ---------------------------------------------------------------------
+    {
+        const int index_heads = 2, index_dim = 32, rope_dim = 16;
+        const int q_heads = 4, kv_heads = 2, head_dim = 64;
+        const double eps = 1e-6;
+        const float theta = 10000.0f;
+        const bool offset_norm = true;
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+        struct QsaCfg { int M, start_pos, top_k; };
+        const QsaCfg cfgs[] = {
+            {17, 0, 2}, {1, 65, 4}, {1, 67, 4}, {4, 62, 4},
+        };
+
+        // FP64 pooling reference: mean -> RMSNorm(offset) -> NeoX RoPE at (block_offset + b*4).
+        const auto pool_ref = [](const float* raw, const float* nw, int blocks, int id, int rd,
+                                 double re, bool offset, double rope_theta) {
+            std::vector<double> out(static_cast<size_t>(blocks) * id, 0.0);
+            for (int b = 0; b < blocks; ++b) {
+                std::vector<double> v(static_cast<size_t>(id), 0.0);
+                for (int i = 0; i < id; ++i) {
+                    double s = 0.0;
+                    for (int t = 0; t < kQsaBlockTokens; ++t)
+                        s += static_cast<double>(raw[(static_cast<size_t>(b) * kQsaBlockTokens + t) * id + i]);
+                    v[i] = s / kQsaBlockTokens;
+                }
+                double ms = 0.0;
+                for (int i = 0; i < id; ++i) ms += v[i] * v[i];
+                ms /= id;
+                const double inv = 1.0 / std::sqrt(ms + re);
+                for (int i = 0; i < id; ++i) {
+                    const double w = offset ? 1.0 + static_cast<double>(nw[i]) : static_cast<double>(nw[i]);
+                    v[i] = v[i] * inv * w;
+                }
+                const int half = rd >> 1;
+                const int pos = b * kQsaBlockTokens;
+                for (int p = 0; p < half; ++p) {
+                    const double freq = std::pow(rope_theta, -2.0 * p / rd);
+                    const double ang = static_cast<double>(pos) * freq;
+                    const double c = std::cos(ang), s = std::sin(ang);
+                    const double x0 = v[p], x1 = v[p + half];
+                    v[p] = x0 * c - x1 * s;
+                    v[p + half] = x0 * s + x1 * c;
+                }
+                for (int i = 0; i < id; ++i) out[static_cast<size_t>(b) * id + i] = v[i];
+            }
+            return out;
+        };
+
+        // FP32 (fmaf) top-K reference: replicates the device dot bit-for-bit so block IDs match exactly.
+        const auto topk_ref = [](const float* idxq, const float* pooled, int M, int ih, int id, int blocks,
+                                 int start_pos, int top_k, float scale) {
+            std::vector<int32_t> out(static_cast<size_t>(M) * top_k, -1);
+            for (int m = 0; m < M; ++m) {
+                const int q_pos = start_pos + m;
+                int eligible = q_pos / kQsaBlockTokens;
+                if (eligible > blocks) eligible = blocks;
+                std::vector<std::pair<float, int>> sc;
+                sc.reserve(static_cast<size_t>(eligible));
+                for (int b = 0; b < eligible; ++b) {
+                    float acc = 0.0f;
+                    for (int h = 0; h < ih; ++h) {
+                        const float* qh = idxq + (static_cast<size_t>(m) * ih + h) * id;
+                        const float* kr = pooled + static_cast<size_t>(b) * id;
+                        for (int d = 0; d < id; ++d) acc = std::fmaf(qh[d], kr[d], acc);
+                    }
+                    sc.emplace_back(acc * scale, b);
+                }
+                std::sort(sc.begin(), sc.end(), [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+                    if (a.first != b.first) return a.first > b.first;
+                    return a.second < b.second;
+                });
+                std::vector<int32_t> sel;
+                const int cnt = std::min(top_k, static_cast<int>(sc.size()));
+                for (int i = 0; i < cnt; ++i) sel.push_back(sc[static_cast<size_t>(i)].second);
+                std::sort(sel.begin(), sel.end());
+                for (int i = 0; i < top_k; ++i)
+                    out[static_cast<size_t>(m) * top_k + i] = i < static_cast<int>(sel.size()) ? sel[i] : -1;
+            }
+            return out;
+        };
+
+        // FP64 GQA reference over the visible token set (selected complete blocks + query tail).
+        const auto gqa_ref = [](const float* q, const std::vector<double>& K, const std::vector<double>& V,
+                                const int32_t* topk, int M, int nq, int nkv, int hd, int top_k,
+                                int start_pos, double scale) {
+            std::vector<double> out(static_cast<size_t>(M) * nq * hd, 0.0);
+            const int group = nq / nkv;
+            for (int m = 0; m < M; ++m) {
+                const int q_pos = start_pos + m;
+                const int cur = q_pos / kQsaBlockTokens;
+                for (int h = 0; h < nq; ++h) {
+                    const int kvh = h / group;
+                    std::vector<int> toks;
+                    for (int i = 0; i < top_k; ++i) {
+                        const int b = topk[static_cast<size_t>(m) * top_k + i];
+                        if (b < 0) continue;
+                        for (int j = 0; j < kQsaBlockTokens; ++j) {
+                            const int t = b * kQsaBlockTokens + j;
+                            if (t <= q_pos) toks.push_back(t);
+                        }
+                    }
+                    for (int t = cur * kQsaBlockTokens; t <= q_pos; ++t) toks.push_back(t);
+                    std::sort(toks.begin(), toks.end());
+                    const float* qr = q + (static_cast<size_t>(m) * nq + h) * hd;
+                    double mx = -1e300;
+                    for (int t : toks) {
+                        double dot = 0.0;
+                        const double* kr = K.data() + (static_cast<size_t>(t) * nkv + kvh) * hd;
+                        for (int d = 0; d < hd; ++d) dot += static_cast<double>(qr[d]) * kr[d];
+                        mx = std::max(mx, dot * scale);
+                    }
+                    double sum = 0.0;
+                    std::vector<double> acc(static_cast<size_t>(hd), 0.0);
+                    for (int t : toks) {
+                        double dot = 0.0;
+                        const double* kr = K.data() + (static_cast<size_t>(t) * nkv + kvh) * hd;
+                        for (int d = 0; d < hd; ++d) dot += static_cast<double>(qr[d]) * kr[d];
+                        const double p = std::exp(dot * scale - mx);
+                        sum += p;
+                        const double* vr = V.data() + (static_cast<size_t>(t) * nkv + kvh) * hd;
+                        for (int d = 0; d < hd; ++d) acc[d] += p * vr[d];
+                    }
+                    const double inv = sum > 0.0 ? 1.0 / sum : 0.0;
+                    for (int d = 0; d < hd; ++d)
+                        out[(static_cast<size_t>(m) * nq + h) * hd + d] = acc[d] * inv;
+                }
+            }
+            return out;
+        };
+
+        std::mt19937_64 rng(20261205);
+        for (const auto& cfg : cfgs) {
+            const int M = cfg.M, start_pos = cfg.start_pos, top_k = cfg.top_k;
+            const int kv_len = start_pos + M;
+            const int blocks = kv_len / kQsaBlockTokens;
+            const std::string tag = "qsa M=" + std::to_string(M) + " s=" + std::to_string(start_pos) +
+                " k=" + std::to_string(top_k);
+
+            HostTensor h_raw = rand_f32({kv_len, index_dim}, rng, 0.5f);
+            HostTensor h_normidx = rand_f32({index_dim}, rng, 0.5f);
+            HostTensor h_idxq = rand_f32({M, index_heads, index_dim}, rng, 0.5f);
+            HostTensor h_q = rand_f32({M, q_heads, head_dim}, rng, 0.5f);
+            HostTensor h_K = rand_f32({kv_len, kv_heads, head_dim}, rng, 0.5f);
+            HostTensor h_V = rand_f32({kv_len, kv_heads, head_dim}, rng, 0.5f);
+
+            for (const bool paged : {false, true}) {
+                auto rewind = ctx.scratch_arena().scoped_rewind();
+                auto& arena = ctx.scratch_arena();
+                const std::string ptag = tag + (paged ? " paged-F16" : " contig-F32");
+
+                Tensor d_raw = ctx.upload(h_raw, false);
+                Tensor d_normidx = ctx.upload(h_normidx, false);
+                Tensor d_idxq = ctx.upload(h_idxq, false);
+                Tensor d_q = ctx.upload(h_q, false);
+                Tensor d_pooled = arena.alloc_tensor({blocks, index_dim}, DType::F32);
+                Tensor d_topk = arena.alloc_tensor({M, top_k}, DType::I32);
+                Tensor d_out = arena.alloc_tensor({M, q_heads, head_dim}, DType::F32);
+
+                // Pooling
+                cuda_ops::qsa_pool_index_keys_f32(d_raw.ptr<float>(), d_pooled.ptr<float>(), d_normidx.ptr<float>(),
+                                                  blocks, index_dim, rope_dim, static_cast<float>(eps), offset_norm,
+                                                  theta, 0, ctx.stream());
+                {
+                    std::vector<double> ref = pool_ref(h_raw.data<float>(), h_normidx.data<float>(), blocks,
+                                                       index_dim, rope_dim, eps, offset_norm, theta);
+                    HostTensor h_pooled = ctx.download(d_pooled);
+                    std::vector<float> got(h_pooled.data<float>(),
+                                           h_pooled.data<float>() + static_cast<size_t>(blocks) * index_dim);
+                    expect_close(got, ref, 0.0, 1e-5, ptag + " pool");
+                }
+
+                // Indexer Top-K (exact block-ID match against the fmaf-replicating reference).
+                cuda_ops::qsa_indexer_topk_f32(d_idxq.ptr<float>(), d_pooled.ptr<float>(), d_topk.ptr<int32_t>(),
+                                               M, index_heads, index_dim, blocks, start_pos, top_k, 1.0f, ctx.stream());
+                HostTensor h_pooled = ctx.download(d_pooled);
+                HostTensor h_topk = ctx.download(d_topk);
+                {
+                    std::vector<int32_t> ref = topk_ref(h_idxq.data<float>(), h_pooled.data<float>(), M,
+                                                        index_heads, index_dim, blocks, start_pos, top_k, 1.0f);
+                    for (int i = 0; i < M * top_k; ++i)
+                        check(h_topk.data<int32_t>()[i] == ref[static_cast<size_t>(i)],
+                              ptag + " topk mismatch at " + std::to_string(i));
+                }
+
+                // GQA + reference over the matching stored KV representation.
+                std::vector<double> Kd(static_cast<size_t>(kv_len) * kv_heads * head_dim);
+                std::vector<double> Vd(static_cast<size_t>(kv_len) * kv_heads * head_dim);
+                for (size_t i = 0; i < Kd.size(); ++i) {
+                    float k = h_K.data<float>()[i];
+                    float v = h_V.data<float>()[i];
+                    if (paged) {
+                        k = fp16_to_fp32(fp32_to_fp16(k));
+                        v = fp16_to_fp32(fp32_to_fp16(v));
+                    }
+                    Kd[i] = static_cast<double>(k);
+                    Vd[i] = static_cast<double>(v);
+                }
+
+                if (!paged) {
+                    Tensor d_K = ctx.upload(h_K, false);
+                    Tensor d_V = ctx.upload(h_V, false);
+                    CudaKvView view{};
+                    cuda_ops::qsa_sparse_gqa_f32(d_q.ptr<float>(), d_K.ptr<float>(), d_V.ptr<float>(), view,
+                                                 d_topk.ptr<int32_t>(), d_out.ptr<float>(), M, q_heads, kv_heads,
+                                                 head_dim, top_k, start_pos, attn_scale, ctx.stream());
+                } else {
+                    auto cache = make_cuda_kv_view(arena, DType::F16, kv_len, kv_heads, head_dim);
+                    CudaKvPool pool;
+                    CudaKvPool::Table table;
+                    pool.ensure(ctx, std::span(&cache, 1), table, 0, kv_len);
+                    Tensor d_K = ctx.upload(h_K, false);
+                    Tensor d_V = ctx.upload(h_V, false);
+                    cuda_ops::batched_qk_norm_rope_kv_append_f32(
+                        nullptr, d_K.ptr<float>(), d_V.ptr<float>(), nullptr, nullptr, nullptr, nullptr,
+                        kv_len, 0, kv_heads, head_dim, 0, 0, kv_len, theta, static_cast<float>(eps), true,
+                        ctx.stream(), 0, kv_heads * head_dim, kv_heads * head_dim, nullptr, DType::F16, cache, false);
+                    cuda_ops::qsa_sparse_gqa_f32(d_q.ptr<float>(), nullptr, nullptr, cache, d_topk.ptr<int32_t>(),
+                                                 d_out.ptr<float>(), M, q_heads, kv_heads, head_dim, top_k,
+                                                 start_pos, attn_scale, ctx.stream());
+                    // The pool frees its cudaMalloc pages on scope exit; drain the async GQA first.
+                    ctx.synchronize();
+                }
+
+                std::vector<double> ref = gqa_ref(h_q.data<float>(), Kd, Vd, h_topk.data<int32_t>(), M, q_heads,
+                                                  kv_heads, head_dim, top_k, start_pos, attn_scale);
+                HostTensor h_out = ctx.download(d_out);
+                std::vector<float> got(h_out.data<float>(),
+                                       h_out.data<float>() + static_cast<size_t>(M) * q_heads * head_dim);
+                expect_close(got, ref, 0.0, paged ? 2e-3 : 1e-5, ptag + " gqa");
+
+                // Indexer scores must never enter attention logits: rescaling them (same Top-K set)
+                // leaves the sparse GQA output byte-for-byte identical.
+                if (!paged && start_pos == 0 && M == 17) {
+                    Tensor d_topk2 = arena.alloc_tensor({M, top_k}, DType::I32);
+                    Tensor d_out2 = arena.alloc_tensor({M, q_heads, head_dim}, DType::F32);
+                    cuda_ops::qsa_indexer_topk_f32(d_idxq.ptr<float>(), d_pooled.ptr<float>(), d_topk2.ptr<int32_t>(),
+                                                   M, index_heads, index_dim, blocks, start_pos, top_k, 2.5f, ctx.stream());
+                    HostTensor h_topk2 = ctx.download(d_topk2);
+                    for (int i = 0; i < M * top_k; ++i)
+                        check(h_topk2.data<int32_t>()[i] == h_topk.data<int32_t>()[i],
+                              ptag + " scaled score changed the Top-K set");
+                    Tensor d_K = ctx.upload(h_K, false);
+                    Tensor d_V = ctx.upload(h_V, false);
+                    CudaKvView view{};
+                    cuda_ops::qsa_sparse_gqa_f32(d_q.ptr<float>(), d_K.ptr<float>(), d_V.ptr<float>(), view,
+                                                 d_topk2.ptr<int32_t>(), d_out2.ptr<float>(), M, q_heads, kv_heads,
+                                                 head_dim, top_k, start_pos, attn_scale, ctx.stream());
+                    HostTensor h_out2 = ctx.download(d_out2);
+                    check(std::memcmp(h_out.data<float>(), h_out2.data<float>(),
+                                      static_cast<size_t>(M) * q_heads * head_dim * sizeof(float)) == 0,
+                          ptag + " GQA output depends on indexer scores (logit leak)");
+                }
+            }
+        }
+    }
+    std::cout << "  [PASS] QSA pooling + shared indexer Top-K + sparse GQA (contiguous F32 and paged F16)\n";
+    std::cout << "Qwen4Exp ops differential tests passed.\n";
+}
+
+}  // namespace fusionrt::test
+#endif
