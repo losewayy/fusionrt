@@ -10,6 +10,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <fstream>
 #include <iterator>
 #include <limits>
 #include <numeric>
@@ -17,7 +19,18 @@
 #include <queue>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace fusionrt {
 
@@ -30,6 +43,61 @@ constexpr size_t wddm_model_available(size_t budget, size_t usage, size_t reclai
     const auto resident_limit = budget - wddm_residency_reserve(budget);
     usage -= std::min(usage, reclaimable);
     return resident_limit - std::min(resident_limit, usage);
+}
+
+// --- Adaptive host KV / checkpoint cache budget ---
+
+namespace cost_detail {
+
+inline size_t host_memory_bytes(bool available) {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status)) return 0;
+    return available ? static_cast<size_t>(status.ullAvailPhys) : static_cast<size_t>(status.ullTotalPhys);
+#elif defined(__linux__)
+    std::ifstream meminfo("/proc/meminfo");
+    const std::string key = available ? "MemAvailable:" : "MemTotal:";
+    std::string line;
+    while (std::getline(meminfo, line)) {
+        if (line.compare(0, key.size(), key) != 0) continue;
+        return static_cast<size_t>(std::strtoull(line.c_str() + key.size(), nullptr, 10)) * 1024;
+    }
+    return 0;
+#else
+    (void)available;
+    return 0;
+#endif
+}
+
+}  // namespace cost_detail
+
+inline size_t query_host_available_memory_bytes() { return cost_detail::host_memory_bytes(true); }
+inline size_t query_host_total_memory_bytes() { return cost_detail::host_memory_bytes(false); }
+
+struct HostCacheBudget {
+    size_t kv_bytes = 0;
+    size_t checkpoint_bytes = 0;
+    size_t pinned_bytes = 0;  // Pinned ceiling; the remainder falls back to pageable memory.
+};
+
+// Reserve CPU-resident weights plus a system safety cushion of max(4 GiB, 15%
+// total RAM), then spend half of the remainder (capped at 12 GiB) on host cache,
+// split 75/25 between spilled KV and recurrent-state checkpoints. Pinned
+// allocations never exceed 25% of available memory. An explicit --host-kv-mb
+// bypasses this selection entirely. Unknown platforms report zero and disable
+// the adaptive cache.
+inline HostCacheBudget select_host_cache_budget(size_t host_avail, size_t host_total, size_t cpu_weight_bytes) {
+    constexpr size_t gib = size_t{1} << 30;
+    const size_t cushion = std::max(4 * gib, host_total / 100 * 15);
+    const size_t after_weights = host_avail - std::min(host_avail, cpu_weight_bytes);
+    const size_t spare = after_weights - std::min(after_weights, cushion);
+    const size_t cache = std::min(spare / 2, 12 * gib);
+    HostCacheBudget budget;
+    budget.kv_bytes = cache / 4 * 3;
+    budget.checkpoint_bytes = cache - budget.kv_bytes;
+    budget.pinned_bytes = std::min(cache, host_avail / 4);
+    return budget;
 }
 
 struct CostHardware {

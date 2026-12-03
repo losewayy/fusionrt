@@ -255,6 +255,8 @@ struct CudaPlacementReport {
     DType kv_dtype = DType::F16;
     int max_seq = 0;
     int max_active_tokens = 0;
+    size_t host_kv_budget_bytes = 0;
+    size_t host_checkpoint_budget_bytes = 0;
 };
 
 struct CudaDenseGQALayer {

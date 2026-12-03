@@ -80,6 +80,8 @@ public:
     size_t cuda_generation_reserve_bytes() const;
     size_t cuda_private_allocation_bytes() const;
     void set_kv_host_budget_bytes(size_t bytes);
+    void enable_adaptive_host_cache(bool enabled);
+    void set_gdn_state_dtype(DType dtype);
     void set_moe_gpu_experts(int count);
     void enable_auto_fit(bool enabled);
     void init_synthetic(CudaContext& ctx, uint64_t seed = 42);

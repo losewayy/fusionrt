@@ -722,6 +722,7 @@ void execute_ir_graph_cuda(
                     const int conv_dim = 2 * nk * dk + nv * dv;
                     const int v_dim = nv * dv;
                     const float q_scale = 1.0f / std::sqrt(static_cast<float>(dk));
+                    const bool bf16_state = state.recurrence.dtype == DType::BF16;
                     const float* qkv_p = bufs[node.inputs[0]].ptr<float>() + node.input_offsets[0];
                     const float* z_p = bufs[node.inputs[1]].ptr<float>() + node.input_offsets[1];
                     const float* a_p = bufs[node.inputs[2]].ptr<float>() + node.input_offsets[2];
@@ -744,7 +745,7 @@ void execute_ir_graph_cuda(
                                 L.conv_w.ptr<float>(), L.conv_bias.ptr<float>(), L.A_log.ptr<float>(), L.dt_bias.ptr<float>(),
                                 L.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
                                 gdn_out.ptr<float>(), nk, nv, dk, dv, node.norm_eps, q_scale, ctx.stream(), scratch,
-                                cfg.tiled_value_heads, L.cfg.conv_kernel_size);
+                                cfg.tiled_value_heads, L.cfg.conv_kernel_size, bf16_state);
                         } else {
                             Tensor sqkv = cuda_scratch(ctx, {conv_dim});
                             Tensor sy = cuda_scratch(ctx, {v_dim});
@@ -753,7 +754,8 @@ void execute_ir_graph_cuda(
                                 L.conv_w.ptr<float>(), L.conv_bias.ptr<float>(), L.A_log.ptr<float>(), L.dt_bias.ptr<float>(),
                                 L.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
                                 gdn_out.ptr<float>(), sqkv.ptr<float>(), sy.ptr<float>(),
-                                nk, nv, dk, dv, node.norm_eps, q_scale, ctx.stream(), cfg.tiled_value_heads, L.cfg.conv_kernel_size);
+                                nk, nv, dk, dv, node.norm_eps, q_scale, ctx.stream(), cfg.tiled_value_heads, L.cfg.conv_kernel_size,
+                                bf16_state);
                         }
                     } else {
                         int s_qkv = g.values[node.inputs[0]].cols;
@@ -768,7 +770,7 @@ void execute_ir_graph_cuda(
                             L.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
                             gdn_out.ptr<float>(), rows, nk, nv, dk, dv, node.norm_eps, q_scale, ctx.stream(),
                             gdn_ws.ptr<float>(), gdn_ws.numel(), cfg.tiled_value_heads, L.cfg.conv_kernel_size,
-                            ctx.cost_hardware().sm_count);
+                            ctx.cost_hardware().sm_count, bf16_state);
                         if (observed) observed->gdn_state_tile = tile;
                     }
                 };

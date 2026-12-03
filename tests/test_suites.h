@@ -28,6 +28,8 @@ void test_sampling_and_benchmark_gates();
 void test_agent_protocols();
 void test_agent_reasoning();
 void test_device_profile_and_cost_model();
+void test_host_cache_budget();
+void test_moe_route_heat();
 #ifdef FUSIONRT_ENABLE_CUDA
 void test_cuda_fused_rmsnorm_linear(CudaContext& ctx);
 #endif
@@ -60,6 +62,7 @@ void test_cuda_step1_fast_paths(CudaContext& ctx);
 #ifdef FUSIONRT_ENABLE_CUDA
 void test_cuda_gated_deltanet_fused_vs_unfused_and_fp64(CudaContext& ctx);
 void test_gdn_replay(CudaContext& ctx);
+void test_gdn_bf16_state_cuda(CudaContext& ctx);
 #endif
 #ifdef FUSIONRT_ENABLE_CUDA
 void test_cuda_qk_rope_and_gqa_64k(CudaContext& ctx);

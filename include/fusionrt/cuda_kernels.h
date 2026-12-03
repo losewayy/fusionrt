@@ -263,6 +263,9 @@ void fused_rmsnorm_linear_q8_a(const float* x, const float* norm_w, const void* 
                                float* y, int M, int N, int K, float eps, cudaStream_t stream);
 
 // GatedDeltaNet decode scratch (when supplied): 2*nk*dk + 2*nv*(dv+1) floats.
+// bf16_state stores ssm_state as BF16 elements (half the bytes); the recurrence
+// still accumulates in FP32 and only the writeback rounds once (RNE).
+#define FUSIONRT_GDN_BF16_STATE 1
 void fused_gated_deltanet_step_f32(
     const float* qkv_proj,
     const float* z,
@@ -278,7 +281,7 @@ void fused_gated_deltanet_step_f32(
     float* out,
     int num_k_heads, int num_v_heads, int dk, int dv,
     float eps, float q_scale, cudaStream_t stream, float* scratch = nullptr, bool tiled_value_heads = false,
-    int conv_kernel = 4);
+    int conv_kernel = 4, bool bf16_state = false);
 
 // Allocate this many floats to enable chunkwise prefill.
 size_t gated_deltanet_prefill_scratch_floats(int M, int nk, int nv, int dk, int dv);
@@ -298,7 +301,7 @@ int fused_gated_deltanet_prefill_f32(
     float* out,
     int M, int num_k_heads, int num_v_heads, int dk, int dv,
     float eps, float q_scale, cudaStream_t stream, float* scratch = nullptr, size_t scratch_floats = 0,
-    bool tiled_value_heads = false, int conv_kernel = 4, int sm_count = 0);
+    bool tiled_value_heads = false, int conv_kernel = 4, int sm_count = 0, bool bf16_state = false);
 
 void unfused_gated_deltanet_step_f32(
     const float* qkv_proj, const float* z, const float* a, const float* b,
@@ -306,7 +309,8 @@ void unfused_gated_deltanet_step_f32(
     const float* norm_w, float* conv_state, float* ssm_state, float* out,
     float* scratch_qkv, float* scratch_y,
     int num_k_heads, int num_v_heads, int dk, int dv,
-    float eps, float q_scale, cudaStream_t stream, bool tiled_value_heads = false, int conv_kernel = 4);
+    float eps, float q_scale, cudaStream_t stream, bool tiled_value_heads = false, int conv_kernel = 4,
+    bool bf16_state = false);
 
 // ReplaySSM: compact per-column transition records for one GDN layer. The verify
 // forward runs from a read-only S0 and writes these instead of mutating state; the

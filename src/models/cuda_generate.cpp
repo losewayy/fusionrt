@@ -176,7 +176,11 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     else if (!reuse) sessions_->reset_kv_and_state(ctx);
     sessions_->promote_cuda_expert_slabs(ctx, requested_tokens, weights_->borrowable_experts());
     auto* route_trace = ctx.moe_route_trace;
-    if (route_trace) route_trace->begin(&weights_->moe_layers());
+    if (route_trace) {
+        route_trace->begin(&weights_->moe_layers());
+        for (const auto& layer : weights_->moe_layers())
+            route_trace->set_expert_count(layer.model_layer_index, layer.cfg.num_experts);
+    }
     const bool greedy = options.sampling.greedy() && !json;
     const bool stochastic = options.sampling.temperature > 0;
     const bool gpu_topk = !greedy && !json &&

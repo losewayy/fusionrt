@@ -44,6 +44,13 @@ int main(int argc, char** argv) {
                 test_cuda_moe_window(cuda_ctx);
                 return 0;
             }
+            if (argc == 2 && std::string_view(argv[1]) == "--gdn-state-bf16") {
+                CudaContext cuda_ctx(0, 256, 512);
+                test_gdn_bf16_state_cuda(cuda_ctx);
+                return 0;
+            }
+                return 0;
+            }
             if (argc == 2 && std::string_view(argv[1]) == "--cuda-multimodal-cache") {
                 CudaContext cuda_ctx(0, 256, 512);
                 test_cuda_multimodal_mtp(cuda_ctx);
@@ -71,6 +78,8 @@ int main(int argc, char** argv) {
         test_agent_protocols();
         test_agent_reasoning();
         test_device_profile_and_cost_model();
+        test_host_cache_budget();
+        test_moe_route_heat();
 #ifdef FUSIONRT_ENABLE_CUDA
         CudaContext cuda_ctx(0, 256, 512);
         if (cuda_ctx.device_profile().sm_count != cuda_ctx.info().multi_processor_count ||
@@ -90,6 +99,7 @@ int main(int argc, char** argv) {
         test_cuda_step1_fast_paths(cuda_ctx);
         test_cuda_gated_deltanet_fused_vs_unfused_and_fp64(cuda_ctx);
         test_gdn_replay(cuda_ctx);
+        test_gdn_bf16_state_cuda(cuda_ctx);
         test_block_diffusion_cuda(cuda_ctx);
         test_cuda_qk_rope_and_gqa_64k(cuda_ctx);
         test_cuda_graph_and_moe_offload(cuda_ctx);

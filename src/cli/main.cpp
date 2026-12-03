@@ -43,7 +43,7 @@ void print_usage(std::string_view command = {}) {
     const auto show = [&](std::string_view name) { return command.empty() || command == name; };
     const auto sampling = "  [--temp N] [--top-k N] [--top-p N] [--min-p N] [--repeat-penalty N] [--seed N]\n";
     const auto placement = "  CUDA: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE|--no-profile] [--threads N] [--cpu-affinity auto|spread|none]\n"
-                           "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB]\n"
+                           "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB] [--gdn-state-dtype fp32|bf16]\n"
                            "  [--moe-gpu-experts N] [--moe-route-profile FILE] [--moe-dynamic-cache]\n";
     const auto vulkan = "  Vulkan: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE|--no-profile]\n";
     const auto elastic = "  [--elastic-vram|--no-elastic-vram] (enabled by default)\n";
@@ -203,7 +203,8 @@ struct CudaPlacementOptions {
     size_t vram = 0, host = 0;
     int experts = -1, threads = 0;
     bool specified = false, cuda_only = false, spread_affinity = true, dynamic_cache = false;
-    bool fit = true, fit_explicit = false, host_explicit = false;
+    bool fit = true, fit_explicit = false, host_explicit = false, host_adaptive = false;
+    DType gdn_state = DType::F32;
     std::string route_profile;
     double moe_pcie_frac = -1.0;
 
@@ -253,6 +254,13 @@ struct CudaPlacementOptions {
             specified = cuda_only = true;
             return true;
         }
+        if (option == "--gdn-state-dtype") {
+            if (value != "fp32" && value != "bf16")
+                throw std::invalid_argument("Expected fp32 or bf16 for --gdn-state-dtype");
+            gdn_state = value == "bf16" ? DType::BF16 : DType::F32;
+            specified = cuda_only = true;
+            return true;
+        }
         if (option != "--kv-vram-mb" && option != "--host-kv-mb" && option != "--moe-gpu-experts" && option != "--threads")
             return false;
         if (option == "--threads") {
@@ -284,6 +292,8 @@ struct CudaPlacementOptions {
         ctx.set_moe_pcie_frac(moe_pcie_frac);
         model.set_kv_vram_budget_bytes(vram);
         model.set_kv_host_budget_bytes(host);
+        model.enable_adaptive_host_cache(host_adaptive);
+        model.set_gdn_state_dtype(gdn_state);
         model.set_moe_gpu_experts(experts);
         model.enable_auto_fit(fit);
     }
@@ -740,6 +750,8 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         if (block_diffusion && (backend != "cuda" || !is_gguf(path) || !mmproj.empty() ||
                                 speculative.enabled() || !route_trace_path.empty()))
             throw std::invalid_argument("Block diffusion serves Clover preview GGUF on CUDA without images, speculation or tracing");
+        if (block_diffusion && placement.gdn_state != DType::F32)
+            throw std::invalid_argument("--gdn-state-dtype bf16 is not supported with --block-diffusion");
         profile.discover(argv[0]);
         if (mmproj.empty() && !no_mmproj && !block_diffusion) {
             mmproj = cli::discover_auto_mmproj(path);
@@ -796,8 +808,9 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     model.set_num_slots(slots);
     auto serve_placement = placement;
     if (cmd == "serve" && !serve_placement.host_explicit) {
-        // Lazily allow paused prefix KV spillover to Host RAM instead of evicting main conversations.
-        serve_placement.host = size_t{2} << 30;
+        // Derive host KV spill and checkpoint budgets from free RAM once the
+        // CPU-resident weight volume is known, instead of a fixed 2 GiB cap.
+        serve_placement.host_adaptive = true;
     }
     serve_placement.apply(ctx, model);
     model.enable_native_mtp(speculative.mtp);
@@ -862,6 +875,9 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     const auto preset_images = load_images(image_paths);
     std::unique_ptr<MoeRouteTrace> route_trace;
     if (!route_trace_path.empty()) route_trace = std::make_unique<MoeRouteTrace>(route_trace_path);
+    if (route_trace)
+        std::clog << "MoE route trace: collect offline heat with sampled decoding (request temp 1.0); "
+                     "greedy temp 0 loops fake high repeat-hit rates\n";
     ctx.moe_route_trace = route_trace.get();
     serve_http(ctx, model, tokenizer, model_filename(path), host, port, graph, vision.get(), preset_images,
                {speculative.ngram, draft.get(), speculative.draft_tokens, speculative.mtp, speculative.p_min,
@@ -1198,6 +1214,8 @@ int cmd_run(int argc, char** argv) {
                             json_grammar || !mmproj.empty() || !profile_ops.empty() || !layer_trace.empty() ||
                             !route_trace_path.empty() || trace_moe))
         throw std::invalid_argument("--block-diffusion requires a non-interactive CUDA text model without speculation or tracing");
+    if (block_diffusion && placement.gdn_state != DType::F32)
+        throw std::invalid_argument("--gdn-state-dtype bf16 is not supported with --block-diffusion");
     if (!mmproj.empty() && no_mmproj) throw std::invalid_argument("--mmproj and --no-mmproj cannot be combined");
     if (!image_paths.empty() && mmproj.empty()) throw std::invalid_argument("--image requires --mmproj");
     if (!mmproj.empty() && chat_mode)
@@ -1315,6 +1333,9 @@ int cmd_run(int argc, char** argv) {
         CudaMoeTiming moe_timing(trace_moe ? model.config().num_layers : 0);
         std::unique_ptr<MoeRouteTrace> route_trace;
         if (!route_trace_path.empty()) route_trace = std::make_unique<MoeRouteTrace>(route_trace_path);
+        if (route_trace && sampling.temperature == 0.0f)
+            std::clog << "MoE route trace: greedy decoding (temp 0) inflates repeat-hit rates; "
+                         "re-collect offline heat with --temp 1.0\n";
         ctx.moe_route_trace = route_trace.get();
         using Clock = std::chrono::steady_clock;
         Clock::time_point prev_token;

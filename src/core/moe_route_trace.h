@@ -11,6 +11,29 @@ namespace fusionrt {
 
 class MoeRouteTrace {
 public:
+    struct RouteHeat {
+        double entropy = 0.0;
+        int unique_experts = 0;
+        double expert_coverage = 0.0;  // Zero when the expert count is unknown.
+    };
+
+    // Shannon entropy over decode route picks plus unique-expert coverage.
+    // Greedy (temp 0) decoding loops collapse both metrics and fake high
+    // repeat-hit rates; collect offline heat with --temp 1.0 sampling.
+    static RouteHeat route_heat(const std::map<int, int64_t>& counts, int64_t total_routes, int expert_count) {
+        RouteHeat heat;
+        heat.unique_experts = static_cast<int>(counts.size());
+        if (total_routes > 0) {
+            for (const auto& entry : counts) {
+                const double p = static_cast<double>(entry.second) / static_cast<double>(total_routes);
+                heat.entropy -= p * std::log2(p);
+            }
+        }
+        if (expert_count > 0)
+            heat.expert_coverage = static_cast<double>(heat.unique_experts) / expert_count;
+        return heat;
+    }
+
     explicit MoeRouteTrace(const std::string& path) : out_(path, std::ios::binary) {
         if (!out_) throw std::runtime_error("Cannot open MoE route trace: " + path);
     }
@@ -20,6 +43,8 @@ public:
         ++request_;
         layers_.clear();
     }
+
+    void set_expert_count(int layer, int count) { expert_counts_[layer] = count; }
 
     bool enabled_for(const void* owner) const { return owner_ == owner; }
     int32_t* staging(size_t n) { staging_.resize(n); return staging_.data(); }
@@ -71,13 +96,12 @@ public:
                 }
             }
             if (!tokens) continue;
-            double entropy = 0.0;
-            for (const auto& entry : counts) {
-                const double p = static_cast<double>(entry.second) / (tokens * width);
-                entropy -= p * std::log2(p);
-            }
+            const auto known = expert_counts_.find(layer);
+            const auto heat = route_heat(counts, tokens * width, known != expert_counts_.end() ? known->second : 0);
             write({{"type", "summary"}, {"request", request_}, {"layer", layer}, {"decode_rows", tokens},
-                   {"H", entropy}, {"effective_experts", std::exp2(entropy)},
+                   {"H", heat.entropy}, {"effective_experts", std::exp2(heat.entropy)},
+                   {"unique_experts", heat.unique_experts},
+                   {"expert_coverage", known != expert_counts_.end() ? JsonValue(heat.expert_coverage) : JsonValue()},
                    {"adjacent_overlap", pairs ? JsonValue(static_cast<double>(shared) / (pairs * width)) : JsonValue()},
                    {"U_5", windows ? JsonValue(static_cast<double>(union_total) / windows) : JsonValue()}});
         }
@@ -92,6 +116,7 @@ private:
     const void* owner_ = nullptr;
     int64_t request_ = 0;
     std::map<int, Layer> layers_;
+    std::map<int, int> expert_counts_;
     std::vector<int32_t> staging_;
 };
 
