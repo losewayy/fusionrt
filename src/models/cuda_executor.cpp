@@ -691,6 +691,7 @@ struct CudaExecutor::Verify {
     std::optional<GdnReplay> replay;
     Tensor mtp_rows;
     bool enabled = false;
+    bool draft_graph_enabled = false;
     int rope_offset = 0;
     int kv_end = 0;
     CudaSpecGraphFallback fallback;
@@ -782,12 +783,42 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
             for (int i = 0; i < rows; ++i)
                 bucket = bucket * (2 * kMaxDecodeSplits) + decode_split_bucket(ctx, cfg, 1, pos + i + 1, use_fused);
         }
-        used_graph = launch_cuda_spec_graph(ctx.stream(), capture->graphs[rows], {bucket, use_fused},
-            sessions_.expert_residency_generation(), can_use_cuda_graph(), body,
+        const bool full = can_use_cuda_graph();
+        const auto split = full ? std::nullopt : resident_graph_prefix(ir, weights_.moe_layers(), &ws);
+        const auto graph_body = [&] {
+            if (!split) { body(); return; }
+            const auto [cut, boundary] = *split;
+            embed_tokens(ctx, weights_.embeddings(), ids, hidden, rows, H, weights_.config().embed_scale);
+            auto* position = positions.ptr<int>();
+            const CudaIRSegment prefix{0, cut, ir.input_value, boundary, &hidden};
+            const CudaIRVision vision{nullptr, capture->rope_offset, {}, 0};
+            execute_ir_graph_cuda(ir, ws, ctx, hidden, ids, batch_logits, rows, pos, pos,
+                position, position + 1, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(),
+                sessions_.gdn(), weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, false, true, &prefix,
+                nullptr, capture->replay ? &*capture->replay : nullptr, nullptr, vision);
+        };
+        used_graph = launch_cuda_spec_graph(ctx.stream(), capture->graphs[rows],
+            {bucket, use_fused, split ? split->first : 0},
+            sessions_.expert_residency_generation(), full || split.has_value(), graph_body,
             [&] {
                 sessions_.require_cuda_graph_headroom(ctx, capture->graphs[rows].graph, pos, capture->kv_end);
                 prepare_cuda_ir_capture(ir, ctx, rows, use_fused, true);
             }, &capture->fallback);
+        if (used_graph && split) {
+            // The streamed tail runs eagerly with all W rows per layer upload.
+            const auto [cut, boundary] = *split;
+            const CudaIRSegment suffix{cut, static_cast<int>(ir.nodes.size()), boundary};
+            const CudaIRVision vision{nullptr, capture->rope_offset, {}, 0};
+            execute_ir_graph_cuda(ir, ws, ctx, hidden, ids, batch_logits, rows, pos, pos,
+                nullptr, nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(),
+                sessions_.gdn(), weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, true, true, &suffix,
+                nextn.ptr<float>(), capture->replay ? &*capture->replay : nullptr, nullptr, vision);
+            if (greedy) for (int row = 0; row < rows; ++row) {
+                Tensor row_logits = batch_logits.slice_dim0(row, 1);
+                Tensor row_id = ids.slice_dim0(row, 1);
+                decode_argmax(ctx, row_logits, row_id, vocab);
+            }
+        }
     }
     if (!used_graph) {
         arena.reset(body_mark);
@@ -817,7 +848,10 @@ CudaExecutor::Request<CudaExecutor::Verify> CudaExecutor::begin_verify(
     Request<Verify> verify(new Verify, [](Verify* p) { delete p; });
     verify->rope_offset = rope_offset;
     verify->kv_end = kv_end;
-    verify->enabled = native_mtp && use_graph && can_use_cuda_graph() && !prof_acc().enabled;
+    verify->enabled = native_mtp && use_graph && !prof_acc().enabled &&
+        (can_use_cuda_graph() || has_graph_prefix(true) || has_graph_prefix(false));
+    // The MTP draft layer is never weight-staged, so its graph is independent of trunk streaming.
+    verify->draft_graph_enabled = native_mtp && use_graph && !prof_acc().enabled;
     if (native_mtp) {
         verify->mtp_rows = cuda_scratch(ctx, {batch_limit + 1, weights_.config().dense.hidden_size});
         if (sessions_.recurrent_bytes()) verify->replay.emplace(ctx, weights_.gdn_layers(), batch_limit);
@@ -825,10 +859,12 @@ CudaExecutor::Request<CudaExecutor::Verify> CudaExecutor::begin_verify(
     return verify;
 }
 
-bool CudaExecutor::restore_verified_recurrence(CudaContext& ctx, const Verify& verify, int rows, bool use_fused) {
-    if (!verify.replay) return false;
-    verify.replay->restore(ctx, weights_, sessions_.gdn(), rows, use_fused);
-    return true;
+bool CudaExecutor::replay_records_active(const Verify& verify) const {
+    return verify.replay.has_value();
+}
+
+void CudaExecutor::fold_verified_recurrence(CudaContext& ctx, const Verify& verify, int columns) {
+    if (verify.replay) verify.replay->fold(ctx, weights_.gdn_layers(), sessions_.gdn(), columns);
 }
 
 bool CudaExecutor::can_use_cuda_graph() const {
@@ -1187,8 +1223,8 @@ bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int
     };
     const auto bucket = static_cast<uint64_t>(
         decode_split_bucket(ctx, weights_.dense_layers().back().cfg, 1, position + 1, use_fused));
-    const bool captured = verify.enabled && launch_cuda_spec_graph(ctx.stream(), draft.graph, {bucket, use_fused},
-        sessions_.expert_residency_generation(), can_use_cuda_graph(), body,
+    const bool captured = verify.draft_graph_enabled && launch_cuda_spec_graph(ctx.stream(), draft.graph, {bucket, use_fused},
+        sessions_.expert_residency_generation(), true, body,
         [&] { sessions_.require_cuda_graph_headroom(ctx, draft.graph.graph, position, verify.kv_end); },
         &verify.fallback);
     if (!captured) {

@@ -308,6 +308,37 @@ void unfused_gated_deltanet_step_f32(
     int num_k_heads, int num_v_heads, int dk, int dv,
     float eps, float q_scale, cudaStream_t stream, bool tiled_value_heads = false, int conv_kernel = 4);
 
+// ReplaySSM: compact per-column transition records for one GDN layer. The verify
+// forward runs from a read-only S0 and writes these instead of mutating state; the
+// fold then collapses the accepted prefix in closed form. Each buffer holds W rows.
+struct GdnReplayLayerView {
+    float* khat;         // [W, nk*dk] normalized keys
+    float* delta;        // [W, nv*dv] FP32 correction vectors
+    float* alpha;        // [W, nv]    scalar decays
+    float* conv_record;  // [W, conv_dim] raw causal-conv inputs
+};
+
+// Width-W (W<=8) verification forward from read-only conv_state/ssm_state. Writes the
+// gated readout to out [W, nv*dv] and the transition records; never overwrites S0.
+void gdn_verify_record_f32(
+    const float* qkv_proj, int qkv_stride, const float* z, int z_stride,
+    const float* a, int a_stride, const float* b, int b_stride,
+    const float* conv_w, const float* conv_bias, const float* A_log, const float* dt_bias,
+    const float* norm_w, const float* conv_state, const float* ssm_state,
+    float* out, GdnReplayLayerView records,
+    int W, int num_k_heads, int num_v_heads, int dk, int dv,
+    float eps, float q_scale, bool tiled_value_heads, int conv_kernel, cudaStream_t stream);
+
+// Closed-form fold of the accepted prefix m=*commit_columns (m=0 is a strict no-op).
+// FP32 accumulation throughout; state write-back uses a single RNE round to StateT
+// (FP32 today; Track 3 plugs in BF16 storage through the same template). Convolution
+// history becomes tail_{K-1}(source.conv || conv_record[0:m]). Graph-friendly: m is a
+// device scalar, so this launches inside a captured commit graph without host blocking.
+void gdn_replay_fold_f32(
+    float* conv_state, float* ssm_state, const GdnReplayLayerView& records,
+    const int* commit_columns, int num_k_heads, int num_v_heads, int dk, int dv,
+    bool tiled_value_heads, int conv_kernel, cudaStream_t stream);
+
 // Fusion 3: Fused Q/K RMSNorm (optional) + RoPE (full or partial) + KV Cache Append
 void fused_qk_norm_rope_kv_append_f32(
     float* q,

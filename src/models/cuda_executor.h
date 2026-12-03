@@ -83,7 +83,9 @@ public:
     bool verify_cuda(CudaContext&, const std::vector<int32_t>&, int pos, bool fused,
                      std::vector<float>&, std::vector<int32_t>&, bool greedy, bool retain_last_logits,
                      Verify* = nullptr);
-    bool restore_verified_recurrence(CudaContext&, const Verify&, int rows, bool fused);
+    // ReplaySSM: verify left the recurrent state untouched; fold the accepted prefix.
+    bool replay_records_active(const Verify&) const;
+    void fold_verified_recurrence(CudaContext&, const Verify&, int columns);
     void commit_mtp_rows(CudaContext&, const Verify&, std::span<const int32_t>, int position,
                          bool pending_kv_written, bool fused);
     Request<MtpDraft> begin_mtp(CudaContext&, bool cutoff);

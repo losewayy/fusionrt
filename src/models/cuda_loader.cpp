@@ -647,6 +647,42 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
         mtp_.head_norm = raw.mtp_head_norm.bytes().empty() ?
             final_norm_w_ : upload_cuda_weight(ctx, weights, raw.mtp_head_norm);
         hooks.allocate_mtp_seed(weights, cfg_.dense.hidden_size);
+        if (mtp_draft_head_mode_ > 0) {
+            const auto& head_raw = !raw.mtp_head.bytes().empty() ? raw.mtp_head :
+                                   !raw.lm_head_w.bytes().empty() ? raw.lm_head_w : raw.tok_embeddings;
+            const auto head_dtype = head_raw.desc.dtype;
+            const double bpw = 8.0 * dtype_type_size(head_dtype) / dtype_block_size(head_dtype);
+            const bool eligible = bpw > 4.5 &&
+                (mtp_draft_head_mode_ == 2 || !streams_weights());
+            if (eligible) {
+                const int64_t rows = head_raw.desc.shape[0], cols = head_raw.desc.shape[1];
+                auto q4 = HostTensor::create({rows, cols}, DType::Q4_0);
+                auto f32 = HostTensor::create({1, cols}, DType::F32);
+                const size_t src_row_bytes = row_nbytes(head_dtype, cols);
+                auto& workers = ctx.cpu_workers();
+                workers.run(rows, [&](int64_t first, int64_t last) {
+                    std::vector<float> buf(cols);
+                    for (int64_t r = first; r < last; ++r) {
+                        const auto* src = head_raw.bytes().data() + r * src_row_bytes;
+                        switch (head_dtype) {
+                            case DType::F32: std::memcpy(buf.data(), src, cols * sizeof(float)); break;
+                            case DType::F16: convert_f16_to_f32(reinterpret_cast<const uint16_t*>(src), buf.data(), cols); break;
+                            case DType::BF16: convert_bf16_to_f32(reinterpret_cast<const uint16_t*>(src), buf.data(), cols); break;
+                            case DType::Q8_0: dequantize_row_q8_0(reinterpret_cast<const BlockQ8_0*>(src), buf.data(), cols); break;
+                            case DType::Q6_K: dequantize_row_q6_k(reinterpret_cast<const BlockQ6_K*>(src), buf.data(), cols); break;
+                            case DType::Q5_K: dequantize_row_q5_k(reinterpret_cast<const BlockQ5_K*>(src), buf.data(), cols); break;
+                            case DType::Q4_K: dequantize_row_q4_k(reinterpret_cast<const BlockQ4_K*>(src), buf.data(), cols); break;
+                            default: return;
+                        }
+                        quantize_row_q4_0(buf.data(), reinterpret_cast<BlockQ4_0*>(
+                            q4.storage.data() + r * dtype_type_size(DType::Q4_0) * (cols / 32)), cols);
+                    }
+                });
+                mtp_.draft_head_q4 = upload_cuda_weight(ctx, weights, q4);
+                std::clog << "MTP draft head Q4_0 quantized (" << rows << "x" << cols
+                          << ", " << bpw << " -> 4.5 bpw)\n";
+            }
+        }
     }
     uploads.finish();
     rebuild_ir();

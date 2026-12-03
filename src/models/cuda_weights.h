@@ -50,6 +50,7 @@ public:
     void inspect_cuda(CudaContext&, ModelMemory&) const;
     const auto& placement() const { return placement_; }
     void enable_native_mtp(bool enabled) { load_mtp_ = enabled; }
+    void set_mtp_draft_head(int mode) { mtp_draft_head_mode_ = mode; }
     bool has_native_mtp() const { return mtp_.projection.data != nullptr; }
     bool recommended_cuda_graph() const;
     const HybridModelConfig& config() const { return cfg_; }
@@ -68,6 +69,7 @@ public:
 
     struct NativeMtp {
         Tensor projection, embedding, enorm, hnorm, head_norm, head;
+        Tensor draft_head_q4;
         float projection_scale = 1.f, head_scale = 1.f;
         MiniGraph graph;
     };
@@ -93,6 +95,7 @@ private:
     int moe_gpu_experts_override_ = -1;
     bool load_mtp_ = false;
     bool auto_fit_ = false;
+    int mtp_draft_head_mode_ = 0;  // 0=native, 1=auto, 2=q4
     bool recommend_cuda_graph_ = false;
 };
 

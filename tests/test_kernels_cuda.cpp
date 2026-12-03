@@ -1,4 +1,5 @@
 #include "test_support.h"
+#include "test_gdn_replay.h"
 #include "../src/cuda/sequence/flash_attention.h"
 #include "../src/models/cuda_ir.h"
 

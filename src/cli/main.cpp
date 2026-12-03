@@ -163,8 +163,16 @@ std::optional<DType> parse_kv_type(const std::string& value) {
 struct SpeculativeArgs : cli::SpeculativeArgs {
     bool no_mtp = false;
     bool no_ngram = false;
+    int mtp_draft_head = 1;  // 0=native, 1=auto, 2=q4
 
     bool parse(std::string_view option, std::string_view value) {
+        if (option == "--mtp-draft-head") {
+            if (value == "native") mtp_draft_head = 0;
+            else if (value == "auto") mtp_draft_head = 1;
+            else if (value == "q4") mtp_draft_head = 2;
+            else throw std::invalid_argument("--mtp-draft-head must be auto|native|q4");
+            return true;
+        }
         return cli::SpeculativeArgs::parse(option, option == "--draft-tokens" && value == "auto" ? "0" : value);
     }
 
@@ -793,6 +801,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     }
     serve_placement.apply(ctx, model);
     model.enable_native_mtp(speculative.mtp);
+    model.set_mtp_draft_head(speculative.mtp_draft_head);
     configure_cuda_model_profile(ctx, model, profile, elastic_vram, graph);
     if (preflight) {
         const size_t attached_bytes = mmproj.empty() ? 0 : VisionEncoder::planned_weight_bytes(mmproj);
@@ -1243,6 +1252,7 @@ int cmd_run(int argc, char** argv) {
                 model.set_kv_commitment_tokens(static_cast<int>(std::min(requested, static_cast<size_t>(max_seq))));
             }
             model.enable_native_mtp(speculative.mtp);
+            model.set_mtp_draft_head(speculative.mtp_draft_head);
             configure_cuda_model_profile(ctx, model, profile, elastic_vram, graph_option);
             draft = load_draft_model(ctx, tok, speculative, max_seq);
             mmproj_bytes = mmproj.empty() ? 0 : VisionEncoder::planned_weight_bytes(mmproj);
