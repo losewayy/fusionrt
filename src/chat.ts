@@ -15,7 +15,7 @@ function wireMessage(message: Message) {
 }
 
 type ReplyEvent = {
-  choices?: { delta?: { content?: string; reasoning_content?: string } }[]
+  choices?: { delta?: { content?: string; reasoning_content?: string }; finish_reason?: string | null }[]
   error?: { message?: string } | string
   usage?: {
     prompt_tokens?: number
@@ -23,6 +23,8 @@ type ReplyEvent = {
     prompt_tokens_details?: { cached_tokens?: number }
   }
 }
+
+type StreamResult = TurnUsage & { finishReason?: string }
 
 async function completion(body: object, signal: AbortSignal) {
   const response = await fetch('/v1/chat/completions', {
@@ -38,18 +40,18 @@ async function completion(body: object, signal: AbortSignal) {
 }
 
 export async function streamReply(model: Health['model'], messages: Message[], sampling: Sampling,
-  signal: AbortSignal, delta: (content: string, reasoning: string) => void): Promise<TurnUsage> {
+  signal: AbortSignal, delta: (content: string, reasoning: string) => void): Promise<StreamResult> {
   const start = performance.now()
   const response = await completion({
     model, messages: messages.map(wireMessage), stream: true, stream_options: { include_usage: true },
-    temperature: sampling.temperature, top_p: sampling.topP, max_tokens: sampling.maxTokens,
+    temperature: sampling.temperature, top_p: sampling.topP,
     ...(sampling.reasoning && sampling.reasoning !== 'auto' ? { reasoning_effort: sampling.reasoning } : {}),
   }, signal)
   if (!response.body) throw new Error('Empty inference stream')
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
   let buffer = ''
   let done = false
-  const stats: TurnUsage = { elapsedMs: 0 }
+  const stats: StreamResult = { elapsedMs: 0 }
   let pendingText = ''
   let pendingReasoning = ''
   let flushTimer: ReturnType<typeof setTimeout> | undefined
@@ -60,16 +62,20 @@ export async function streamReply(model: Health['model'], messages: Message[], s
     pendingText = ''
     pendingReasoning = ''
   }
-  function event(frame: string) {
+  function event(frame: string, receivedMs: number) {
     const payload = frame.split(/\r?\n/).filter((line) => line.startsWith('data:'))
       .map((line) => line.slice(5).trimStart()).join('\n')
     if (!payload) return
     if (payload === '[DONE]') { done = true; return }
     const packet = JSON.parse(payload) as ReplyEvent
     if (packet.error) throw new Error(typeof packet.error === 'string' ? packet.error : packet.error.message)
-    const text = packet.choices?.[0]?.delta
+    const choice = packet.choices?.[0]
+    if (choice?.finish_reason) stats.finishReason = choice.finish_reason
+    const text = choice?.delta
     if (text?.content || text?.reasoning_content) {
-      stats.firstTokenMs ??= performance.now() - start
+      stats.firstTokenMs ??= receivedMs
+      stats.lastTokenMs = receivedMs
+      if (text.content?.trim()) stats.firstAnswerMs ??= receivedMs
       pendingText += text.content ?? ''
       pendingReasoning += text.reasoning_content ?? ''
       flushTimer ??= setTimeout(flush, 24)
@@ -83,22 +89,23 @@ export async function streamReply(model: Health['model'], messages: Message[], s
   try {
     while (!done) {
       const part = await reader.read()
+      const receivedMs = performance.now() - start
       if (part.done) {
-        if (buffer.trim()) event(buffer)
+        if (buffer.trim()) event(buffer, receivedMs)
         break
       }
       buffer += part.value
       const frames = buffer.split(/\r?\n\r?\n/)
       buffer = frames.pop() ?? ''
-      for (const frame of frames) event(frame)
+      for (const frame of frames) event(frame, receivedMs)
     }
     if (!done) throw new Error('The inference stream ended before completion')
+    stats.elapsedMs = performance.now() - start
   } finally {
     flush()
     await reader.cancel().catch(() => undefined)
     reader.releaseLock()
   }
-  stats.elapsedMs = performance.now() - start
   return stats
 }
 
@@ -132,7 +139,6 @@ export async function verifyToolCall(model: string, signal: AbortSignal): Promis
   const prompt = { role: 'user', content: 'Call the add tool with a=12 and b=30, then report its result.' }
   const first = await completion({
     model, messages: [prompt], tools, tool_choice: { type: 'function', function: { name: 'add' } },
-    temperature: 0, max_tokens: 768,
   }, signal)
   const { choices } = await first.json()
   const message = choices?.[0]?.message
@@ -143,7 +149,7 @@ export async function verifyToolCall(model: string, signal: AbortSignal): Promis
   const result = a + b
   const second = await completion({
     model, messages: [prompt, message, { role: 'tool', tool_call_id: call.id, content: JSON.stringify({ result }) }],
-    tools, tool_choice: 'none', temperature: 0, max_tokens: 768,
+    tools, tool_choice: 'none',
   }, signal)
   const reply = (await second.json()).choices?.[0]?.message?.content
   if (typeof reply !== 'string' || !reply.includes(String(result))) throw new Error('The model did not report the tool result')

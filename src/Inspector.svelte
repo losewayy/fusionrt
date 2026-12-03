@@ -4,27 +4,27 @@
   import { Button } from '$lib/components/ui/button/index.js'
   import type { Copy } from './i18n'
   import type { TurnUsage } from './history'
+  import { formatTime, streamRate } from './metrics'
   import { forBackend, kvTypes, sizeLabel, type Health, type LaunchConfig, type Model, type Reasoning, type Runtime, type Sampling } from './runtime'
 
   let {
-    t, model, config = $bindable(), sampling = $bindable(), runtime, health, usage,
+    t, model, config = $bindable(), sampling = $bindable(), tab = $bindable(), runtime, health, usage,
     busy, active, pending, action, start, command, restore, logs, refreshLogs, toolResult, toolBusy, runTool,
   }: {
-    t: Copy; model?: Model; config: LaunchConfig; sampling: Sampling; runtime: Runtime; health?: Health
+    t: Copy; model?: Model; config: LaunchConfig; sampling: Sampling; tab: string; runtime: Runtime; health?: Health
     usage?: TurnUsage; busy: boolean; active: boolean; pending: boolean; action: string
     start: () => void; command: () => void; restore: () => void
     logs: string[]; refreshLogs: () => void; toolResult: string; toolBusy: boolean; runTool: () => void
   } = $props()
 
-  let tab = $state('model')
   const tabs = ['model', 'sampling', 'status']
   const modes = ['auto', 'on', 'off'] as const
   const reasoningModes: Reasoning[] = ['auto', 'none', 'minimal', 'low', 'medium', 'high']
   const phase = $derived(runtime.phase === 'ready' ? t.ready : runtime.phase === 'loading' ? t.loading : runtime.phase === 'error' ? t.failed : t.idle)
-  const formatTime = (ms?: number) => ms === undefined ? '—' : ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(2) + ' s'
   const displayKV = (value?: string) => value && value !== 'auto' ? value.toUpperCase() : '—'
-  const rate = $derived(usage && usage.firstTokenMs !== undefined && usage.elapsedMs > usage.firstTokenMs &&
-    (usage.completionTokens ?? 0) > 1 ? ((usage.completionTokens! - 1) * 1000 / (usage.elapsedMs - usage.firstTokenMs)).toFixed(1) + ' tok/s' : '—')
+  const rate = $derived(usage ? streamRate(usage) : undefined)
+  const overridden = $derived(sampling.temperature !== undefined || sampling.topP !== undefined ||
+    (sampling.reasoning !== undefined && sampling.reasoning !== 'auto'))
 </script>
 
 <aside class="inspector" id="inspector-sidebar" aria-label={t.modelSettings + ' / ' + t.status}>
@@ -77,18 +77,20 @@
       <Tabs.Content value="sampling" class="side-content">
         <div class="side-title"><h2>{t.sampling}</h2><p>{t.nextMessage}</p></div>
         <div class="form-stack">
-          <label>{t.temperature}<input type="number" min="0" max="2" step="0.05" bind:value={sampling.temperature} /></label>
-          <label>{t.topP}<input type="number" min="0" max="1" step="0.05" bind:value={sampling.topP} /></label>
-          <label>{t.maxTokens}<input type="number" min="1" max="1048576" step="1" bind:value={sampling.maxTokens} /></label>
+          <label>{t.temperature}<input type="number" min="0" max="2" step="0.05" placeholder={t.engineDefault} bind:value={sampling.temperature} /></label>
+          <label>{t.topP}<input type="number" min="0" max="1" step="0.05" placeholder={t.engineDefault} bind:value={sampling.topP} /></label>
           <label>{t.reasoningEffort}
-            <select aria-label={t.reasoningEffort} value={sampling.reasoning ?? 'auto'} onchange={(event) => {
+            <select id="sampling-reasoning" aria-label={t.reasoningEffort} value={sampling.reasoning ?? 'auto'} onchange={(event) => {
               const choice = reasoningModes.find((mode) => mode === event.currentTarget.value)
               if (choice) sampling.reasoning = choice
             }}>
-              {#each reasoningModes as mode}<option value={mode}>{mode === 'none' ? t.off : t[mode]}</option>{/each}
+              {#each reasoningModes as mode}<option value={mode}>{mode === 'auto' ? t.engineDefault : mode === 'none' ? t.off : t[mode]}</option>{/each}
             </select>
           </label>
         </div>
+        {#if overridden}
+          <div class="side-actions"><Button variant="ghost" size="sm" onclick={() => (sampling = {})}><RotateCcw size={14} />{t.resetSampling}</Button></div>
+        {/if}
       </Tabs.Content>
       <Tabs.Content value="status" class="side-content">
         <div class="side-title"><h2>{phase}</h2>{#if runtime.model}<p title={runtime.model.name}>{runtime.model.name}</p>{/if}</div>
@@ -119,7 +121,7 @@
             <div><dt>{t.inputTokens}</dt><dd>{usage.inputTokens ?? '—'}</dd></div>
             <div><dt>{t.cached}</dt><dd>{usage.cachedTokens ?? '—'}</dd></div>
             <div><dt>{t.completion}</dt><dd>{usage.completionTokens ?? '—'}</dd></div>
-            <div><dt>{t.rate}</dt><dd>{rate}</dd></div>
+            <div title={t.rateHint}><dt>{t.rate}</dt><dd>{rate === undefined ? '—' : rate.toFixed(1) + ' tok/s'}</dd></div>
             <div><dt>{t.elapsed}</dt><dd>{formatTime(usage.elapsedMs)}</dd></div>
           </dl>
         {/if}

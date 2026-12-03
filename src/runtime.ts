@@ -15,7 +15,7 @@ export type LaunchConfig = {
 }
 
 export type Reasoning = 'auto' | 'none' | 'minimal' | 'low' | 'medium' | 'high'
-export type Sampling = { temperature: number; topP: number; maxTokens: number; reasoning?: Reasoning }
+export type Sampling = { temperature?: number; topP?: number; reasoning?: Reasoning }
 
 export type Health = {
   model: string
@@ -55,7 +55,6 @@ export type Library = {
   defaults: LaunchConfig
 }
 
-export const defaultSampling: Sampling = { temperature: 0.7, topP: 0.9, maxTokens: 2048 }
 export const kvTypes = ['auto', 'f32', 'f16', 'bf16', 'fp8', 'q8_0', 'k8v4', 'k4v4']
 
 export function sizeLabel(size: number | undefined) {

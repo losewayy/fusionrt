@@ -12,12 +12,13 @@
   import * as Input from '$lib/components/ui/input-group/index.js'
   import { Spinner } from '$lib/components/ui/spinner/index.js'
   import Inspector from './Inspector.svelte'
-  import AssistantText from './AssistantText.svelte'
+  import AssistantReply from './AssistantReply.svelte'
   import ResizeHandle from './ResizeHandle.svelte'
   import Settings from './Settings.svelte'
   import { copy, type Locale } from './i18n'
   import { conversationTitle, loadHistory, newConversation, saveHistory, type Conversation, type Message, type Picture } from './history'
   import { preparePicture, streamReply, verifyToolCall } from './chat'
+  import { effectiveContext, summarizeTurns } from './metrics'
   import { errorText, formatCommand, launcher, liveHealth, sameConfig, sizeLabel, type Library, type LaunchConfig, type Model, type Runtime } from './runtime'
 
   type Theme = 'system' | 'light' | 'dark'
@@ -42,6 +43,7 @@
   let rightWidth = $state(clampSize(prefs.rightWidth, 304, minRight, 450))
   let leftOpen = $state(prefs.leftOpen !== false)
   let rightOpen = $state(prefs.rightOpen !== false)
+  let inspectorTab = $state('model')
   let workspaceWidth = $state(1200)
   let page = $state<'chat' | 'settings'>('chat')
   let history = $state(saved.conversations)
@@ -73,6 +75,15 @@
   const selected = $derived(library?.models.find((model) => model.id === current.modelId))
   const loaded = $derived(runtime.phase === 'ready' && runtime.model?.id === selected?.id && !!selected)
   const health = $derived(runtime.phase === 'ready' ? runtime.health : undefined)
+  const summary = $derived(summarizeTurns(current.messages))
+  const latestUsage = $derived(summary.latest?.usage)
+  const modelUsage = $derived(summary.latest?.modelId === selected?.id ? latestUsage : undefined)
+  const liveContext = $derived(loaded && health ? effectiveContext(health) : undefined)
+  const contextLimit = $derived(liveContext ?? modelUsage?.contextLimit ?? (selected ? config?.context : undefined))
+  const contextUsed = $derived(modelUsage?.inputTokens !== undefined && modelUsage?.completionTokens !== undefined &&
+    (liveContext === undefined || liveContext === modelUsage.contextLimit) ? modelUsage.inputTokens + modelUsage.completionTokens : undefined)
+  const cacheRate = $derived(summary.input > 0
+    ? (summary.cached / summary.input).toLocaleString(locale, { style: 'percent', maximumFractionDigits: 1 }) : '—')
   const busy = $derived(changing || runtime.phase === 'loading' || !!pendingReply || toolBusy)
   const generatingHere = $derived(pendingReply?.conversationId === current.id && pendingReply.streaming)
   const pendingConfig = $derived(!!(loaded && config && runtime.config && !sameConfig(config, runtime.config)))
@@ -190,6 +201,12 @@
   function openSettings() {
     newMessageIds = []
     page = 'settings'
+  }
+
+  function openSampling() {
+    rightOpen = true
+    inspectorTab = 'sampling'
+    void tick().then(() => document.getElementById('sampling-reasoning')?.focus({ preventScroll: true }))
   }
 
   function createConversation() {
@@ -339,9 +356,8 @@
     const sampling = { ...target.sampling }
     const controller = new AbortController()
     const { signal } = controller
-    if (!Number.isFinite(sampling.temperature) || sampling.temperature < 0 || sampling.temperature > 2 ||
-        !Number.isFinite(sampling.topP) || sampling.topP < 0 || sampling.topP > 1 ||
-        !Number.isInteger(sampling.maxTokens) || sampling.maxTokens < 1) {
+    if ((sampling.temperature !== undefined && (!Number.isFinite(sampling.temperature) || sampling.temperature < 0 || sampling.temperature > 2)) ||
+        (sampling.topP !== undefined && (!Number.isFinite(sampling.topP) || sampling.topP < 0 || sampling.topP > 1))) {
       notify(t.failedToSend, t.sampling)
       return
     }
@@ -356,7 +372,7 @@
       const promptMessage: Message = { id: crypto.randomUUID(), role: 'user', text: prompt, pictures: attached.length ? attached : undefined }
       const context = [...target.messages.filter((message) => message.role === 'user' || message.text || message.reasoning), promptMessage]
       const replyId = crypto.randomUUID()
-      target.messages.push(promptMessage, { id: replyId, role: 'assistant', text: '', modelName: model.name })
+      target.messages.push(promptMessage, { id: replyId, role: 'assistant', text: '', modelName: model.name, modelId: model.id })
       if (page === 'chat' && target.id === currentId) newMessageIds = [promptMessage.id, replyId]
       reply = target.messages[target.messages.length - 1]
       target.draft = ''
@@ -364,11 +380,13 @@
       pictures[target.id] = []
       history = [target, ...history.filter((item) => item.id !== target.id)]
       save()
-      target.usage = await streamReply(live.model, context, sampling, signal, (content, reasoning) => {
+      const { finishReason, ...usage } = await streamReply(live.model, context, sampling, signal, (content, reasoning) => {
         if (!reply) return
         reply.text += content
         if (reasoning) reply.reasoning = (reply.reasoning ?? '') + reasoning
       })
+      reply.finishReason = finishReason
+      reply.usage = { ...usage, contextLimit: effectiveContext(live) }
     } catch (error) {
       if (reply) reply.unfinished = true
       if (!signal.aborted) notify(t.failedToSend, error)
@@ -529,22 +547,13 @@
                     {#each current.messages as message (message.id)}
                       {@const streaming = generatingHere && message.id === current.messages[current.messages.length - 1]?.id}
                       <Scroller.Item id={message.id} class="message-row" data-role={message.role} data-enter={newMessageIds.includes(message.id) ? message.role : undefined}>
-                        {#if message.modelName}<small class="message-model">{message.modelName}</small>{/if}
-                        {#if message.reasoning}
-                          <details class="reasoning"><summary>{t.reasoning}</summary><p>{message.reasoning}</p></details>
-                        {/if}
                         {#if message.pictures?.length}
                           <div class="message-pictures">{#each message.pictures as picture}<img src={picture.uri} alt={picture.name} loading="lazy" />{/each}</div>
                         {/if}
-                        {#if message.role === 'assistant' && message.text}
-                          <AssistantText text={message.text} live={streaming} />
-                        {:else if streaming}
-                          <div class="message-wait" role="status">
-                            <span class="sr-only">{t.generating}</span>
-                            <span class="waiting-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-                          </div>
+                        {#if message.role === 'assistant'}
+                          <AssistantReply {message} {streaming} {t} {locale} {openSampling} />
                         {:else if message.text || !message.pictures?.length}
-                          <p class="message-text"><span class="sr-only">{message.role === 'user' ? t.roleUser : t.roleModel} </span>{message.text || (message.unfinished ? t.stopped : t.noAnswer)}</p>
+                          <p class="message-text"><span class="sr-only">{t.roleUser} </span>{message.text}</p>
                         {/if}
                       </Scroller.Item>
                     {/each}
@@ -592,6 +601,15 @@
               {/if}
             </Input.Addon>
           </Input.Root>
+          <dl class="composer-metrics">
+            <div title={t.contextUsageHint}>
+              <dt>{t.contextUsage}</dt>
+              <dd>{contextUsed?.toLocaleString(locale) ?? '—'} / {contextLimit?.toLocaleString(locale) ?? '—'} tokens</dd>
+            </div>
+            <div title={t.cacheRateHint}>
+              <dt>{t.cacheRate}</dt><dd>{cacheRate}</dd>
+            </div>
+          </dl>
         </form>
       </section>
     {/if}
@@ -600,7 +618,7 @@
   <div class="workspace-rail inspector-rail" inert={!showRight}>
     <ResizeHandle label={t.resizeInspector} controls="inspector-sidebar" value={shownRight} min={minRight} max={maxRight} direction={-1} change={(width) => (rightWidth = width)} />
     {#if config}
-      <Inspector {t} model={selected} bind:config bind:sampling={current.sampling} {runtime} {health} usage={current.usage}
+      <Inspector {t} model={selected} bind:config bind:sampling={current.sampling} bind:tab={inspectorTab} {runtime} {health} usage={latestUsage ?? current.usage}
         busy={busy || !connected} active={loaded} pending={pendingConfig} action={loadLabel}
         start={() => startModel()} command={copyCommand} restore={() => startModel(true)}
         {logs} {refreshLogs} {toolResult} {toolBusy} {runTool} />
