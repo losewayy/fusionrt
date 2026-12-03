@@ -2,7 +2,8 @@ import type { Message, TurnUsage } from './history'
 import type { Health } from './runtime'
 
 export function formatTime(ms?: number) {
-  return ms === undefined ? '—' : ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(2) + ' s'
+  if (ms === undefined) return '—'
+  return (ms / 1000).toFixed(ms < 1000 ? 3 : 2) + ' s'
 }
 
 export function streamRate(usage: TurnUsage) {
