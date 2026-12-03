@@ -5,6 +5,7 @@
 #include <unordered_set>
 #include <optional>
 #include "../core/gdn_shape.h"
+#include "../core/ngram_table.h"
 #include "fusionrt/gguf.h"
 #include "fusionrt/json.h"
 #include "fusionrt/safetensors.h"
@@ -341,7 +342,7 @@ struct GgufHadamard {
 
 constexpr GgufArchitecture supported_architectures[] = {
     {"llama", false}, {"qwen2", true}, {"qwen3", true}, {"qwen3vl", true}, {"qwen35", true, true}, {"qwen35moe", true, true},
-    {"clover_moe", true, true}, {"qwen3moe", true}, {"deepseek2", false}, {"mistral", true}, {"phi3", true},
+    {"qwen4exp", true, true}, {"clover_moe", true, true}, {"qwen3moe", true}, {"deepseek2", false}, {"mistral", true}, {"phi3", true},
     {"gemma", true}, {"gemma4", true}, {"dense", true}, {"hybrid", true, true}, {"moe", true},
 };
 
@@ -427,8 +428,9 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
     out.cfg.model_architecture = arch;
     const bool gemma4 = arch == "gemma4";
     const bool clover = arch == "clover_moe";
-    const bool gated_shared_moe = arch == "qwen35moe" || clover;
-    const bool qwen_nextn = arch == "qwen35" || arch == "qwen35moe";
+    const bool qwen4exp = arch == "qwen4exp";
+    const bool gated_shared_moe = arch == "qwen35moe" || clover || qwen4exp;
+    const bool qwen_nextn = arch == "qwen35" || arch == "qwen35moe" || qwen4exp;
     const auto clover_decay = clover ? clover_decay_format(gf) : CloverDecay::log;
     const bool deepseek2 = arch == "deepseek2";
     const std::string prefix = arch + ".";
@@ -593,7 +595,7 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
     out.cfg.dense.partial_rotary_factor = partial_rot;
     out.cfg.dense.rope_neox = spec->rope_neox;
     out.cfg.dense.qk_norm = false;
-    if (arch == "qwen3vl" || arch == "qwen35" || arch == "qwen35moe") {
+    if (arch == "qwen3vl" || arch == "qwen35" || arch == "qwen35moe" || qwen4exp) {
         const auto sections = gf.get_int_array(prefix + "rope.dimension_sections");
         if (!sections.empty() || arch == "qwen3vl") {
             if (sections.size() != 4 || sections[3] != 0 ||
@@ -602,6 +604,14 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                 throw std::runtime_error("Invalid interleaved M-RoPE sections for " + arch);
             std::copy_n(sections.begin(), 3, out.cfg.dense.mrope_sections.begin());
         }
+    }
+    if (qwen4exp) {
+        out.cfg.qwen4exp.residual_streams = dimension("residual_streams", 4, 1, 8);
+        out.cfg.qwen4exp.qsa_block_tokens = dimension("qsa.block_tokens", 4, 1, 32);
+        out.cfg.qwen4exp.qsa_top_k = dimension("qsa.top_k", 16, 0, 64);
+    }
+    if (qwen4exp || !out.cfg.qwen4exp.ngram_table_path.empty()) {
+        out.cfg.qwen4exp.ngram_table_path = discover_ngram_sidecar(path, out.cfg.qwen4exp.ngram_table_path);
     }
     out.cfg.deepstack_layers = arch == "qwen3vl" ? dimension("n_deepstack_layers", 0, 0, out.cfg.num_layers - 1) : 0;
     out.cfg.dense.weight_dtype = out.lm_head_w.bytes().empty() ? out.tok_embeddings.desc.dtype : out.lm_head_w.desc.dtype;

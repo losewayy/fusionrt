@@ -660,7 +660,16 @@ void serve_http(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tokeni
                                         model.cuda_cache_memory());
         health["kv_dtype_requested"] = ctx.requested_kv_dtype() ? dtype_name(*ctx.requested_kv_dtype()) : "auto";
         health["kv_dtype"] = dtype_name(model.cuda_kv_dtype());
-        if (placement) health["placement"] = cuda_placement_json(*placement);
+        if (placement) {
+            health["placement"] = cuda_placement_json(*placement);
+            health["host_kv_budget_bytes"] = static_cast<int64_t>(placement->host_kv_budget_bytes);
+            health["host_checkpoint_budget_bytes"] = static_cast<int64_t>(placement->host_checkpoint_budget_bytes);
+            if (placement->moe_window_bytes > 0) {
+                health["moe_window_bytes"] = static_cast<int64_t>(placement->moe_window_bytes);
+                health["moe_windows"] = placement->moe_windows;
+            }
+            if (placement->moe_pcie_frac >= 0.0) health["moe_pcie_frac"] = placement->moe_pcie_frac;
+        }
         health["borrowed_expert_bytes"] = static_cast<int64_t>(model.cuda_borrowed_expert_bytes());
         int full_gpu = 0, resident = 0, slabs = 0;
         for (const auto& layer : model.moe_layers()) {

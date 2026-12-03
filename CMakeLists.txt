@@ -125,6 +125,8 @@ add_library(fusionrt_ops STATIC
     src/core/cpu_moe_repack.cpp
     src/core/json.cpp
     src/core/device_profile.cpp
+    src/core/ngram_table.cpp
+    src/io/ssd_pager.cpp
 )
 set_target_properties(fusionrt_ops PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(fusionrt_ops PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -168,9 +170,11 @@ if(FUSIONRT_ENABLE_CUDA)
         src/cuda/sequence/mla.cu
         src/cuda/sequence/linear_recurrence.cu
         src/cuda/sequence/block_diffusion.cu
+        src/cuda/sequence/qsa_attention.cu
         src/cuda/epilogue/elementwise_ops.cu
         src/cuda/epilogue/hadamard_ops.cu
         src/cuda/epilogue/codec_moe_ops.cu
+        src/cuda/epilogue/gated_residual.cu
     )
     set(nvfp4_architectures ${CMAKE_CUDA_ARCHITECTURES})
     if(nvfp4_architectures STREQUAL "native")
@@ -616,6 +620,8 @@ if(FUSIONRT_BUILD_TESTS)
         )
     endif()
     add_test(NAME fusionrt_cpp_suite COMMAND fusionrt_tests)
+    add_test(NAME fusionrt_tier3_ngram COMMAND fusionrt_tests --tier3-ngram)
+    set_tests_properties(fusionrt_tier3_ngram PROPERTIES LABELS cpu TIMEOUT 60)
     if(FUSIONRT_ENABLE_CUDA)
         add_test(NAME fusionrt_cuda_multimodal_cache COMMAND fusionrt_tests --cuda-multimodal-cache)
         set_tests_properties(fusionrt_cuda_multimodal_cache PROPERTIES LABELS gpu RUN_SERIAL TRUE TIMEOUT 180)
@@ -623,5 +629,7 @@ if(FUSIONRT_BUILD_TESTS)
         set_tests_properties(fusionrt_cuda_moe_window PROPERTIES LABELS gpu RUN_SERIAL TRUE TIMEOUT 180)
         add_test(NAME fusionrt_gdn_bf16_state COMMAND fusionrt_tests --gdn-state-bf16)
         set_tests_properties(fusionrt_gdn_bf16_state PROPERTIES LABELS gpu RUN_SERIAL TRUE TIMEOUT 180)
+        add_test(NAME fusionrt_qwen4exp_ops COMMAND fusionrt_tests --qwen4exp-ops)
+        set_tests_properties(fusionrt_qwen4exp_ops PROPERTIES LABELS gpu RUN_SERIAL TRUE TIMEOUT 180)
     endif()
 endif()

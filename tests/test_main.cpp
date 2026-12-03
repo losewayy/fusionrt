@@ -1,4 +1,8 @@
 #include "test_suites.h"
+#include "test_tier3_ngram.h"
+#ifdef FUSIONRT_ENABLE_CUDA
+#include "test_qwen4exp_ops.h"
+#endif
 
 #include <iostream>
 #include <stdexcept>
@@ -16,6 +20,11 @@ int main(int argc, char** argv) {
     std::cout << std::unitbuf;
     try {
         if (argc > 1) {
+            if (argc == 2 && std::string_view(argv[1]) == "--tier3-ngram") {
+                test_tier3_ngram();
+                std::cout << "\nTIER 3 N-GRAM TESTS PASSED!\n";
+                return 0;
+            }
 #ifdef FUSIONRT_ENABLE_VULKAN
             if (argc == 2 && std::string_view(argv[1]) == "--vulkan-q4k-int8") {
                 test_vulkan_q4k_int8();
@@ -49,6 +58,11 @@ int main(int argc, char** argv) {
                 test_gdn_bf16_state_cuda(cuda_ctx);
                 return 0;
             }
+            if (argc == 2 && std::string_view(argv[1]) == "--qwen4exp-ops") {
+                test_qwen4exp_ops();
+                std::cout << "\nQWEN4EXP OPS TESTS PASSED!\n";
+                return 0;
+            }
             if (argc == 2 && std::string_view(argv[1]) == "--cuda-multimodal-cache") {
                 CudaContext cuda_ctx(0, 256, 512);
                 test_cuda_multimodal_mtp(cuda_ctx);
@@ -78,6 +92,7 @@ int main(int argc, char** argv) {
         test_device_profile_and_cost_model();
         test_host_cache_budget();
         test_moe_route_heat();
+        test_tier3_ngram();
 #ifdef FUSIONRT_ENABLE_CUDA
         CudaContext cuda_ctx(0, 256, 512);
         if (cuda_ctx.device_profile().sm_count != cuda_ctx.info().multi_processor_count ||

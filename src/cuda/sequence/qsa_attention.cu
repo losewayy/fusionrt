@@ -200,26 +200,33 @@ __global__ void k_qsa_sparse_gqa(const float* __restrict__ q, const Cache* __res
     const int kvh = qh / group;
     const int64_t row_base = (static_cast<int64_t>(m) * q_heads + qh) * head_dim;
 
-    if (tid < head_dim) q_sh[tid] = q[row_base + tid];
+    for (int d = tid; d < head_dim; d += blockDim.x) q_sh[d] = q[row_base + d];
     __syncthreads();
 
     const int q_pos = start_pos + m;
     const int cur_block = q_pos / kQsaBlockTokens;
 
+    constexpr int kQsaMaxElemsPerThread = 4;  // Supports head_dim up to 4 * 256 = 1024.
     float m_i = -1e30f;
     float l_i = 0.0f;
-    float o_j = 0.0f;
+    float o_j[kQsaMaxElemsPerThread] = {};
     bool first = true;
 
     auto process = [&](int t) {
         const auto* keys = kv_row<false>(k_src, cache, t, kvh, kv_heads, head_dim);
         const auto* values = kv_row<true>(v_src, cache, t, kvh, kv_heads, head_dim);
-        const float qk_part = tid < head_dim
-            ? q_sh[tid] * kv_value<false>(keys, cache, t, kvh, head_dim, tid) : 0.0f;
+        float qk_part = 0.0f;
+        for (int d = tid; d < head_dim; d += blockDim.x) {
+            qk_part += q_sh[d] * kv_value<false>(keys, cache, t, kvh, head_dim, d);
+        }
         const float score = block_reduce_sum(qk_part, red) * attn_scale;
         const float2 upd = qsa_softmax_update(score, first, m_i, l_i);
-        if (tid < head_dim) {
-            o_j = o_j * upd.x + upd.y * kv_value<true>(values, cache, t, kvh, head_dim, tid);
+        #pragma unroll
+        for (int elem = 0; elem < kQsaMaxElemsPerThread; ++elem) {
+            const int d = tid + elem * blockDim.x;
+            if (d < head_dim) {
+                o_j[elem] = o_j[elem] * upd.x + upd.y * kv_value<true>(values, cache, t, kvh, head_dim, d);
+            }
         }
         first = false;
         __syncthreads();
@@ -239,7 +246,11 @@ __global__ void k_qsa_sparse_gqa(const float* __restrict__ q, const Cache* __res
     const int tail_start = cur_block * kQsaBlockTokens;
     for (int t = tail_start; t <= q_pos; ++t) process(t);
 
-    if (tid < head_dim) out[row_base + tid] = l_i > 0.0f ? o_j / l_i : 0.0f;
+    #pragma unroll
+    for (int elem = 0; elem < kQsaMaxElemsPerThread; ++elem) {
+        const int d = tid + elem * blockDim.x;
+        if (d < head_dim) out[row_base + d] = l_i > 0.0f ? o_j[elem] / l_i : 0.0f;
+    }
 }
 
 }  // namespace

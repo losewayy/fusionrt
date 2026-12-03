@@ -112,6 +112,14 @@ struct GdnPreviewWeights {
     T right_conv, logit_scale, history_bias, history_length;
 };
 
+struct Qwen4ExpConfig {
+    int residual_streams = 1;       // 4 for qwen4exp HC streams
+    int qsa_block_tokens = 4;       // 4-token micro-block index pooling
+    int qsa_top_k = 0;              // shared Top-K complete micro-blocks
+    std::string ngram_table_path{}; // optional sidecar file for 51B n-gram PLE table
+    size_t ngram_ram_budget_bytes = 256ull * 1024 * 1024;
+};
+
 struct HybridModelConfig {
     std::string arch = "dense";  // "dense", "hybrid", "moe"
     int vocab_size = 512;
@@ -119,6 +127,7 @@ struct HybridModelConfig {
     DenseGQAConfig dense;
     GatedDeltaNetConfig gdn;
     MoEConfig moe;
+    Qwen4ExpConfig qwen4exp;
     std::vector<int> gpu_experts;  // Per transformer layer, zero where there are no routed experts.
     std::string model_architecture;
     int deepstack_layers = 0;
@@ -257,6 +266,13 @@ struct CudaPlacementReport {
     int max_active_tokens = 0;
     size_t host_kv_budget_bytes = 0;
     size_t host_checkpoint_budget_bytes = 0;
+    size_t moe_window_bytes = 0;
+    int moe_windows = 0;
+    double moe_pcie_frac = -1.0;
+    size_t tier3_ssd_bytes = 0;
+    size_t tier3_ram_lru_bytes = 0;
+    double storage_read_256k_gbps = 0.0;
+    double storage_rand4k_read_us = 0.0;
 };
 
 struct CudaDenseGQALayer {

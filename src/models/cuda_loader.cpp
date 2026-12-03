@@ -592,6 +592,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
                             int max_seq_override, bool own_weights, CudaLoadSettings settings,
                             const CudaLoadHooks& hooks, CudaPlacementReport* preflight) {
     LoadedModelRaw raw;
+    raw.cfg.qwen4exp.ngram_table_path = cfg_.qwen4exp.ngram_table_path;
     if (!parse_gguf_model_raw(path, max_seq_override, raw, err)) return false;
     if (load_mtp_ && raw.mtp_projection.bytes().empty()) {
         if (err) *err = "--spec-mtp requires a Qwen GGUF with an integrated NextN block";
@@ -604,6 +605,8 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     if (!private_weights) settings.releasable_session_bytes += gguf_weights_.capacity();
     raw.cfg.moe.route_profile = cfg_.moe.route_profile;
     raw.cfg.moe.dynamic_cache = cfg_.moe.dynamic_cache;
+    if (raw.cfg.qwen4exp.ngram_table_path.empty())
+        raw.cfg.qwen4exp.ngram_table_path = cfg_.qwen4exp.ngram_table_path;
     DType kv_dtype;
     MoePlacement placement;
     bool pack_native = false;
@@ -716,6 +719,8 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     if (!private_weights) settings.releasable_session_bytes += gguf_weights_.capacity();
     raw.cfg.moe.route_profile = cfg_.moe.route_profile;
     raw.cfg.moe.dynamic_cache = cfg_.moe.dynamic_cache;
+    if (raw.cfg.qwen4exp.ngram_table_path.empty())
+        raw.cfg.qwen4exp.ngram_table_path = cfg_.qwen4exp.ngram_table_path;
     DType kv_dtype;
     MoePlacement placement;
     fit_offload::Plan fit;

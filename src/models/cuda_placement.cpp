@@ -9,6 +9,7 @@
 #ifdef FUSIONRT_ENABLE_CUDA
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -387,6 +388,21 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     // once the CPU-resident weight volume (streamed layers + cold experts) is known.
     size_t host_kv_budget = settings.host_kv_budget_bytes;
     size_t host_checkpoint_budget = settings.host_checkpoint_budget_bytes;
+    size_t reported_window_bytes = 0;
+    int reported_windows = 0;
+    size_t tier3_ssd_bytes = 0;
+    size_t tier3_ram_lru_bytes = 0;
+    if (!raw.cfg.qwen4exp.ngram_table_path.empty()) {
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(
+            std::filesystem::path(std::u8string(raw.cfg.qwen4exp.ngram_table_path.begin(),
+                                                raw.cfg.qwen4exp.ngram_table_path.end())), ec);
+        if (!ec && sz > 0) {
+            tier3_ssd_bytes = static_cast<size_t>(sz);
+            tier3_ram_lru_bytes = std::min<size_t>(raw.cfg.qwen4exp.ngram_ram_budget_bytes, size_t{512} << 20);
+        }
+    }
+    const auto& dev_profile = ctx.device_profile();
     CudaPlacementCommitment host_commit{};
     const auto make_report = [&](size_t expert_bytes, int expert_count, int resident_experts) {
         const auto state_bytes = fit_offload::add(kv_bytes, fit_offload::add(budget.graph_bytes, budget.graph_growth_bytes));
@@ -406,6 +422,13 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             .max_active_tokens = active_capacity(),
             .host_kv_budget_bytes = host_kv_budget,
             .host_checkpoint_budget_bytes = host_checkpoint_budget,
+            .moe_window_bytes = reported_window_bytes,
+            .moe_windows = reported_window_bytes ? reported_windows : 0,
+            .moe_pcie_frac = ctx.moe_pcie_frac(),
+            .tier3_ssd_bytes = tier3_ssd_bytes,
+            .tier3_ram_lru_bytes = tier3_ram_lru_bytes,
+            .storage_read_256k_gbps = dev_profile.storage_read_256k_gbps,
+            .storage_rand4k_read_us = dev_profile.storage_rand4k_read_us,
         };
     };
     const auto apply_host_budget = [&](size_t cpu_weight_bytes) {
@@ -568,13 +591,15 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     std::clog << " gpu_experts=";
     for (size_t i = 0; i < raw.cfg.gpu_experts.size(); ++i) std::clog << (i ? "," : "") << raw.cfg.gpu_experts[i];
     std::clog << '\n';
+    reported_window_bytes = window_pool;
+    reported_windows = window_pool ? window_count : 0;
     ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{window_pool, window_count, window_layers}));
     return {{kv_bytes, budget.graph_bytes, host_commit.host_kv_bytes, host_commit.host_checkpoint_bytes,
              host_commit.host_pinned_bytes}, make_report(expert_gpu + window_pool, experts_total, experts_gpu)};
 }
 
 JsonObject cuda_placement_json(const CudaPlacementReport& report) {
-    return {
+    JsonObject out{
         {"schema", "fusionrt.placement.v1"},
         {"device_budget_bytes", static_cast<int64_t>(report.device_budget_bytes)},
         {"required_device_bytes", static_cast<int64_t>(report.required_device_bytes)},
@@ -590,6 +615,18 @@ JsonObject cuda_placement_json(const CudaPlacementReport& report) {
         {"host_kv_budget_bytes", static_cast<int64_t>(report.host_kv_budget_bytes)},
         {"host_checkpoint_budget_bytes", static_cast<int64_t>(report.host_checkpoint_budget_bytes)},
     };
+    if (report.moe_window_bytes > 0) {
+        out["moe_window_bytes"] = static_cast<int64_t>(report.moe_window_bytes);
+        out["moe_windows"] = report.moe_windows;
+    }
+    if (report.moe_pcie_frac >= 0.0) out["moe_pcie_frac"] = report.moe_pcie_frac;
+    if (report.tier3_ssd_bytes > 0) {
+        out["tier3_ssd_bytes"] = static_cast<int64_t>(report.tier3_ssd_bytes);
+        out["tier3_ram_lru_bytes"] = static_cast<int64_t>(report.tier3_ram_lru_bytes);
+    }
+    if (report.storage_read_256k_gbps > 0.0) out["storage_read_256k_gbps"] = report.storage_read_256k_gbps;
+    if (report.storage_rand4k_read_us > 0.0) out["storage_rand4k_read_us"] = report.storage_rand4k_read_us;
+    return out;
 }
 
 }  // namespace fusionrt

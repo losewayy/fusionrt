@@ -207,6 +207,7 @@ struct CudaPlacementOptions {
     bool fit = true, fit_explicit = false, host_explicit = false, host_adaptive = false;
     DType gdn_state = DType::F32;
     std::string route_profile;
+    std::string ngram_table;
     double moe_pcie_frac = -1.0;
 
     bool parse_flag(std::string_view option) {
@@ -226,10 +227,17 @@ struct CudaPlacementOptions {
     HybridModelConfig configure(HybridModelConfig config = {}) const {
         config.moe.route_profile = route_profile;
         config.moe.dynamic_cache = dynamic_cache;
+        config.qwen4exp.ngram_table_path = ngram_table;
         return config;
     }
 
     bool parse(std::string_view option, std::string_view value) {
+        if (option == "--ngram-table") {
+            if (value.empty() || value.starts_with("--")) throw std::invalid_argument("Expected a file for --ngram-table");
+            ngram_table = value;
+            specified = true;
+            return true;
+        }
         if (option == "--moe-route-profile") {
             if (value.empty() || value.starts_with("--")) throw std::invalid_argument("Expected a file for --moe-route-profile");
             route_profile = value;
