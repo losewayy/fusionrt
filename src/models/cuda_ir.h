@@ -20,6 +20,7 @@ void prepare_mmq_capture(DType dtype, bool gated, bool wide_gated);
 struct CudaSpecGraphKey {
     uint64_t bucket = 0;
     bool fused = false;
+    int prefix_cut = 0;
     bool operator==(const CudaSpecGraphKey&) const = default;
 };
 
