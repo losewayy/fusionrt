@@ -33,27 +33,27 @@
 :root {
   font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
   color-scheme: light;
-  --base: #f1f2ec;
-  --surface: #fafbf7;
-  --rail: #f3f4ee;
-  --ink: #202a25;
-  --muted: #5a675f;
-  --line: #dce1d8;
-  --hover: #e9ede4;
-  --selected: #e3eadf;
-  --action: #28523f;
-  --action-ink: #fbfff9;
-  --focus: #57836a;
-  --live: #4a815e;
-  --bubble: #e5eee3;
-  --reasoning-surface: #edf2ed;
-  --reasoning-edge: #c9d9ce;
+  --base: #eeedeb;
+  --surface: #faf9f7;
+  --rail: #f1f0ed;
+  --ink: #28292d;
+  --muted: #5e6068;
+  --line: #d9d8d4;
+  --hover: #e9e8e5;
+  --selected: #e1e3e8;
+  --action: #45536d;
+  --action-ink: #fcfcfe;
+  --focus: #556987;
+  --live: #3e744e;
+  --bubble: #e8e9ed;
+  --reasoning-surface: #f0efed;
+  --reasoning-edge: #cdd1da;
   --reply-warning: #7d4d2b;
   --reply-warning-surface: #f6eee2;
-  --scroll-thumb: #85948a;
+  --scroll-thumb: #858994;
   --danger: #9b4437;
   --error-surface: #f5eae4;
-  --status-surface: #eff2ea;
+  --status-surface: #eeedeb;
   --motion-fast: 120ms;
   --motion-reveal: 170ms;
   --motion-panel: 230ms;
@@ -67,27 +67,27 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --base: #151a17;
-  --surface: #1c221e;
-  --rail: #191f1b;
-  --ink: #e6eee7;
-  --muted: #a4b3a8;
-  --line: #343f37;
-  --hover: #2a352d;
-  --selected: #2c3d32;
-  --action: #a6cfac;
-  --action-ink: #16281d;
-  --focus: #83b08d;
+  --base: #151619;
+  --surface: #1c1d20;
+  --rail: #191a1d;
+  --ink: #edeef1;
+  --muted: #a8aab1;
+  --line: #36383e;
+  --hover: #27292e;
+  --selected: #2d3037;
+  --action: #c3cde0;
+  --action-ink: #1c2433;
+  --focus: #91a1bd;
   --live: #86bc92;
-  --bubble: #2d4138;
-  --reasoning-surface: #252f29;
-  --reasoning-edge: #465c50;
+  --bubble: #32353d;
+  --reasoning-surface: #25262b;
+  --reasoning-edge: #484b55;
   --reply-warning: #e4b58a;
   --reply-warning-surface: #302a23;
-  --scroll-thumb: #64786d;
+  --scroll-thumb: #686d77;
   --danger: #f29b88;
   --error-surface: #372823;
-  --status-surface: #242d26;
+  --status-surface: #27292e;
 }
 
 body { margin: 0; min-width: 880px; }
@@ -191,7 +191,7 @@ button:not(:disabled), summary, select { cursor: pointer; }
 .markdown :where(ul, ol) { padding-left: 1.6em; }
 .markdown ul { list-style-type: disc; }
 .markdown ol { list-style-type: decimal; }
-.markdown a { color: var(--live); text-decoration: underline; }
+.markdown a { color: var(--focus); text-decoration: underline; }
 .markdown pre, .markdown blockquote { padding: 9px 10px; border-radius: 6px; background: var(--rail); overflow: auto; }
 .markdown code { font-size: .9em; white-space: pre-wrap; }
 .markdown :where(h1,h2,h3) { font-size: 1.13em; line-height: 1.42; font-weight: 700; }
@@ -216,7 +216,7 @@ button:not(:disabled), summary, select { cursor: pointer; }
   background: var(--reasoning-surface); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.7;
 }
 .reasoning-copy:focus-visible { outline: 1px solid var(--focus); outline-offset: -2px; }
-.thinking-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--live); animation: wait-dot 1.15s ease-in-out infinite; }
+.thinking-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--focus); animation: wait-dot 1.15s ease-in-out infinite; }
 .reply-status {
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-height: 28px; max-width: 100%;
   color: var(--muted); font-size: 12px; line-height: 1.4;
@@ -235,7 +235,7 @@ button:not(:disabled), summary, select { cursor: pointer; }
 .message-pictures { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }
 .message-pictures img { max-width: 220px; max-height: 210px; object-fit: contain; border-radius: 8px; }
 .chat-empty { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 8px; padding: 16px; text-align: center; pointer-events: none; }
-.chat-empty-icon { width: 43px; height: 43px; display: grid; place-items: center; border-radius: 12px; color: var(--live); background: var(--hover); margin-bottom: 4px; }
+.chat-empty-icon { width: 43px; height: 43px; display: grid; place-items: center; border-radius: 12px; color: var(--action); background: var(--hover); margin-bottom: 4px; }
 .chat-empty h2 { font-size: 20px; font-weight: 640; line-height: 1.35; letter-spacing: -.035em; }
 .chat-empty p { color: var(--muted); font-size: 13px; }
 .chat-empty button { pointer-events: auto; margin-top: 4px; }
