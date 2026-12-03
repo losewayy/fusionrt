@@ -23,17 +23,23 @@
   type Theme = 'system' | 'light' | 'dark'
   type PathKind = 'directory' | 'model' | 'profile'
   const prefsKey = 'fusionrt-appearance-v1'
+  const splitterWidth = 7
+  const chatReserve = 340
+  const minLeft = 158
+  const minRight = 245
   function loadAppearance() {
     try { return JSON.parse(localStorage.getItem(prefsKey) || '{}') } catch { return {} }
   }
   const prefs = loadAppearance()
   const saved = loadHistory()
   const themeQuery = matchMedia('(prefers-color-scheme: dark)')
+  const motionQuery = matchMedia('(prefers-reduced-motion: reduce)')
   let locale = $state<Locale>(prefs.locale === 'en' ? 'en' : prefs.locale === 'zh-CN' || navigator.language.startsWith('zh') ? 'zh-CN' : 'en')
   let theme = $state<Theme>(prefs.theme === 'dark' || prefs.theme === 'light' ? prefs.theme : 'system')
   let systemDark = $state(themeQuery.matches)
-  let leftWidth = $state(clampSize(prefs.leftWidth, 232, 158, 400))
-  let rightWidth = $state(clampSize(prefs.rightWidth, 304, 245, 450))
+  let reduceMotion = $state(motionQuery.matches)
+  let leftWidth = $state(clampSize(prefs.leftWidth, 232, minLeft, 400))
+  let rightWidth = $state(clampSize(prefs.rightWidth, 304, minRight, 450))
   let leftOpen = $state(prefs.leftOpen !== false)
   let rightOpen = $state(prefs.rightOpen !== false)
   let workspaceWidth = $state(1200)
@@ -48,6 +54,7 @@
   let changing = $state(false)
   let pickerBusy = $state(false)
   let pendingReply = $state<{ conversationId: string; controller: AbortController; streaming: boolean } | null>(null)
+  let newMessageIds = $state<string[]>([])
   let pictures = $state<Record<string, Picture[]>>({})
   let deleteId = $state<string | null>(null)
   let deleteOpen = $state(false)
@@ -74,8 +81,11 @@
   const activePictures = $derived(pictures[current.id] ?? [])
   const canSend = $derived(connected && !!selected && !busy && !!(current.draft.trim() || activePictures.length))
   const showRight = $derived(page === 'chat' && rightOpen)
-  const shownLeft = $derived(leftOpen ? Math.min(leftWidth, Math.max(158, workspaceWidth - (showRight ? 253 : 0) - 340)) : 0)
-  const shownRight = $derived(showRight ? Math.min(rightWidth, Math.max(245, workspaceWidth - shownLeft - 340)) : 0)
+  const sideSpace = $derived(workspaceWidth - chatReserve)
+  const shownLeft = $derived(Math.min(leftWidth, Math.max(minLeft, sideSpace - (showRight ? minRight + splitterWidth : 0))))
+  const maxRight = $derived(Math.min(450, Math.max(minRight, sideSpace - (leftOpen ? shownLeft + splitterWidth : 0))))
+  const shownRight = $derived(Math.min(rightWidth, maxRight))
+  const maxLeft = $derived(Math.min(400, Math.max(minLeft, sideSpace - (showRight ? shownRight + splitterWidth : 0))))
   const statusLabel = $derived(!connected ? t.disconnected : runtime.phase === 'loading' ? t.loading : runtime.phase === 'ready' ? t.ready : runtime.phase === 'error' ? t.failed : t.idle)
   const api = location.origin + '/v1'
 
@@ -92,7 +102,9 @@
 
   onMount(() => {
     const updateTheme = () => { systemDark = themeQuery.matches }
+    const updateMotion = () => { reduceMotion = motionQuery.matches }
     themeQuery.addEventListener('change', updateTheme)
+    motionQuery.addEventListener('change', updateMotion)
     void launcher.library().then(applyLibrary).catch((error) => notify(t.disconnected, error))
     void poll()
     const timer = setInterval(() => { if (!document.hidden) void poll() }, 1400)
@@ -102,6 +114,7 @@
     return () => {
       clearInterval(timer)
       themeQuery.removeEventListener('change', updateTheme)
+      motionQuery.removeEventListener('change', updateMotion)
       document.removeEventListener('visibilitychange', visible)
       window.removeEventListener('pagehide', save)
       pendingReply?.controller.abort()
@@ -167,10 +180,16 @@
     page = 'chat'
     if (currentId !== item.id) {
       currentId = item.id
+      newMessageIds = []
       resetConfig()
       notice = null
       save()
     }
+  }
+
+  function openSettings() {
+    newMessageIds = []
+    page = 'settings'
   }
 
   function createConversation() {
@@ -336,7 +355,9 @@
       if (!live.vision && (attached.length || target.messages.some((message) => message.pictures?.length))) throw new Error(t.imagesUnsupported)
       const promptMessage: Message = { id: crypto.randomUUID(), role: 'user', text: prompt, pictures: attached.length ? attached : undefined }
       const context = [...target.messages.filter((message) => message.role === 'user' || message.text || message.reasoning), promptMessage]
-      target.messages.push(promptMessage, { id: crypto.randomUUID(), role: 'assistant', text: '', modelName: model.name })
+      const replyId = crypto.randomUUID()
+      target.messages.push(promptMessage, { id: replyId, role: 'assistant', text: '', modelName: model.name })
+      if (page === 'chat' && target.id === currentId) newMessageIds = [promptMessage.id, replyId]
       reply = target.messages[target.messages.length - 1]
       target.draft = ''
       pendingReply.streaming = true
@@ -387,21 +408,23 @@
 
 <header class="topbar">
   <div class="top-left">
-    <Button variant="ghost" size="icon-sm" aria-label={leftOpen ? t.hideHistory : t.showHistory} title={leftOpen ? t.hideHistory : t.showHistory} aria-pressed={leftOpen} onclick={() => (leftOpen = !leftOpen)}><PanelLeft size={17} /></Button>
+    <Button variant="ghost" size="icon-sm" aria-label={leftOpen ? t.hideHistory : t.showHistory} title={leftOpen ? t.hideHistory : t.showHistory} aria-controls="history-sidebar" aria-pressed={leftOpen} onclick={() => (leftOpen = !leftOpen)}><PanelLeft size={17} /></Button>
     <span class="wordmark">FusionRT</span>
   </div>
   <div class="top-actions">
     <span class="app-status" data-phase={connected ? runtime.phase : 'disconnected'} aria-live="polite"><span></span>{statusLabel}</span>
-    <Button variant="ghost" size="icon-sm" aria-label={isDark ? t.light : t.dark} title={isDark ? t.light : t.dark} onclick={() => (theme = isDark ? 'light' : 'dark')}>{#if isDark}<Sun size={17} />{:else}<Moon size={17} />{/if}</Button>
-    <Button variant="ghost" size="icon-sm" aria-label={showRight ? t.hideInspector : t.showInspector} title={showRight ? t.hideInspector : t.showInspector}
+    <Button variant="ghost" size="icon-sm" class="theme-toggle" aria-label={isDark ? t.light : t.dark} title={isDark ? t.light : t.dark} onclick={() => (theme = isDark ? 'light' : 'dark')}>{#if isDark}<Sun size={17} />{:else}<Moon size={17} />{/if}</Button>
+    <Button variant="ghost" size="icon-sm" aria-label={showRight ? t.hideInspector : t.showInspector} title={showRight ? t.hideInspector : t.showInspector} aria-controls="inspector-sidebar"
       aria-pressed={showRight} onclick={() => { if (page === 'settings') { page = 'chat'; rightOpen = true } else rightOpen = !rightOpen }}><PanelRight size={17} /></Button>
   </div>
 </header>
 
 <main class="workspace" bind:clientWidth={workspaceWidth}
-  style:--left={shownLeft + 'px'} style:--right={shownRight + 'px'}
+  style:--workspace-width={workspaceWidth + 'px'} style:--chat-reserve={chatReserve + 'px'} style:--splitter-width={splitterWidth + 'px'}
+  style:--left-preferred={leftWidth + 'px'} style:--right-preferred={rightWidth + 'px'}
+  style:--left-min={minLeft + 'px'} style:--right-min={minRight + 'px'}
   class:left-open={leftOpen} class:right-open={showRight}>
-  {#if leftOpen}
+  <div class="workspace-rail history-rail" inert={!leftOpen}>
     <aside class="library" id="history-sidebar" aria-label={t.conversations}>
       <div class="library-title"><h2>{t.conversations}</h2></div>
       <Button size="sm" variant="outline" class="new-conversation" onclick={createConversation}><Plus size={15} />{t.newChat}</Button>
@@ -423,11 +446,11 @@
         {/each}
       </div>
       <div class="library-footer">
-        <Button variant="ghost" class="settings-button" aria-current={page === 'settings' ? 'page' : undefined} onclick={() => (page = 'settings')}><Gear size={17} />{t.settings}</Button>
+        <Button variant="ghost" class="settings-button" aria-current={page === 'settings' ? 'page' : undefined} onclick={openSettings}><Gear size={17} />{t.settings}</Button>
       </div>
     </aside>
-    <ResizeHandle label={t.resizeHistory} controls="history-sidebar" value={shownLeft} min={158} max={Math.min(400, Math.max(158, workspaceWidth - shownRight - 340))} direction={1} change={(width) => (leftWidth = width)} />
-  {/if}
+    <ResizeHandle label={t.resizeHistory} controls="history-sidebar" value={shownLeft} min={minLeft} max={maxLeft} direction={1} change={(width) => (leftWidth = width)} />
+  </div>
 
   <div class="content">
     {#if notice || storageUnavailable}
@@ -462,7 +485,7 @@
                     </Dropdown.RadioGroup>
                     <Dropdown.Separator />
                     <Dropdown.Item onSelect={() => browse('model')} disabled={pickerBusy || !connected}><Plus size={16} />{t.fromDisk}</Dropdown.Item>
-                    <Dropdown.Item onSelect={() => (page = 'settings')}><Gear size={16} />{t.modelLibrary}</Dropdown.Item>
+                    <Dropdown.Item onSelect={openSettings}><Gear size={16} />{t.modelLibrary}</Dropdown.Item>
                   </Dropdown.Content>
                 </Dropdown.Root>
               </h1>
@@ -504,7 +527,8 @@
                 <Scroller.Viewport aria-label={t.historyLabel}>
                   <Scroller.Content class="message-list" aria-label={t.messages}>
                     {#each current.messages as message (message.id)}
-                      <Scroller.Item id={message.id} class="message-row" data-role={message.role}>
+                      {@const streaming = generatingHere && message.id === current.messages[current.messages.length - 1]?.id}
+                      <Scroller.Item id={message.id} class="message-row" data-role={message.role} data-enter={newMessageIds.includes(message.id) ? message.role : undefined}>
                         {#if message.modelName}<small class="message-model">{message.modelName}</small>{/if}
                         {#if message.reasoning}
                           <details class="reasoning"><summary>{t.reasoning}</summary><p>{message.reasoning}</p></details>
@@ -513,15 +537,20 @@
                           <div class="message-pictures">{#each message.pictures as picture}<img src={picture.uri} alt={picture.name} loading="lazy" />{/each}</div>
                         {/if}
                         {#if message.role === 'assistant' && message.text}
-                          <AssistantText text={message.text} live={generatingHere && message.id === current.messages[current.messages.length - 1]?.id} />
+                          <AssistantText text={message.text} live={streaming} />
+                        {:else if streaming}
+                          <div class="message-wait" role="status">
+                            <span class="sr-only">{t.generating}</span>
+                            <span class="waiting-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                          </div>
                         {:else if message.text || !message.pictures?.length}
-                          <p class="message-text"><span class="sr-only">{message.role === 'user' ? t.roleUser : t.roleModel} </span>{message.text || (message.unfinished ? t.stopped : generatingHere ? '…' : t.noAnswer)}</p>
+                          <p class="message-text"><span class="sr-only">{message.role === 'user' ? t.roleUser : t.roleModel} </span>{message.text || (message.unfinished ? t.stopped : t.noAnswer)}</p>
                         {/if}
                       </Scroller.Item>
                     {/each}
                   </Scroller.Content>
                 </Scroller.Viewport>
-                {#if current.messages.length}<Scroller.Button aria-label={t.latest} />{/if}
+                {#if current.messages.length}<Scroller.Button aria-label={t.latest} behavior={reduceMotion ? 'instant' : 'smooth'} />{/if}
               </Scroller.Root>
             </Scroller.Provider>
           {/key}
@@ -531,7 +560,7 @@
               <h2>{t.emptyTitle}</h2>
               <p>{runtime.phase === 'loading' ? t.loading : loaded ? t.emptyReady : selected ? t.emptyModel : t.emptyLibrary}</p>
               {#if !selected && runtime.phase !== 'loading'}
-                <Button variant="outline" size="sm" onclick={() => (page = 'settings')}>{t.modelLibrary}<ArrowRight size={15} /></Button>
+                <Button variant="outline" size="sm" onclick={openSettings}>{t.modelLibrary}<ArrowRight size={15} /></Button>
               {/if}
             </div>
           {/if}
@@ -568,8 +597,8 @@
     {/if}
   </div>
 
-  {#if showRight}
-    <ResizeHandle label={t.resizeInspector} controls="inspector-sidebar" value={shownRight} min={245} max={Math.min(450, Math.max(245, workspaceWidth - shownLeft - 340))} direction={-1} change={(width) => (rightWidth = width)} />
+  <div class="workspace-rail inspector-rail" inert={!showRight}>
+    <ResizeHandle label={t.resizeInspector} controls="inspector-sidebar" value={shownRight} min={minRight} max={maxRight} direction={-1} change={(width) => (rightWidth = width)} />
     {#if config}
       <Inspector {t} model={selected} bind:config bind:sampling={current.sampling} {runtime} {health} usage={current.usage}
         busy={busy || !connected} active={loaded} pending={pendingConfig} action={loadLabel}
@@ -578,7 +607,7 @@
     {:else}
       <aside class="inspector" id="inspector-sidebar"><p class="side-empty">{t.noModels}</p></aside>
     {/if}
-  {/if}
+  </div>
 </main>
 
 <Dialog.Root bind:open={deleteOpen}>

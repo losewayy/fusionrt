@@ -17,6 +17,7 @@
   } = $props()
 
   let tab = $state('model')
+  const tabs = ['model', 'sampling', 'status']
   const modes = ['auto', 'on', 'off'] as const
   const reasoningModes: Reasoning[] = ['auto', 'none', 'minimal', 'low', 'medium', 'high']
   const phase = $derived(runtime.phase === 'ready' ? t.ready : runtime.phase === 'loading' ? t.loading : runtime.phase === 'error' ? t.failed : t.idle)
@@ -28,7 +29,7 @@
 
 <aside class="inspector" id="inspector-sidebar" aria-label={t.modelSettings + ' / ' + t.status}>
   <Tabs.Root bind:value={tab}>
-    <Tabs.List class="inspector-tabs" aria-label={t.settings}>
+    <Tabs.List class="inspector-tabs" aria-label={t.settings} style={'--active-tab: ' + tabs.indexOf(tab)}>
       <Tabs.Trigger value="model">{t.modelSettings}</Tabs.Trigger>
       <Tabs.Trigger value="sampling">{t.sampling}</Tabs.Trigger>
       <Tabs.Trigger value="status" onclick={refreshLogs}>{t.status}</Tabs.Trigger>
