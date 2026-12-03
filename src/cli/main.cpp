@@ -197,6 +197,7 @@ struct CudaPlacementOptions {
     bool specified = false, cuda_only = false, spread_affinity = true, dynamic_cache = false;
     bool fit = true, fit_explicit = false, host_explicit = false;
     std::string route_profile;
+    double moe_pcie_frac = -1.0;
 
     bool parse_flag(std::string_view option) {
         if (option == "--fit") {
@@ -232,6 +233,18 @@ struct CudaPlacementOptions {
             specified = cuda_only = true;
             return true;
         }
+        if (option == "--moe-pcie-frac") {
+            if (value == "auto") moe_pcie_frac = -1.0;
+            else {
+                size_t end = 0;
+                const double frac = std::stod(std::string(value), &end);
+                if (end != value.size() || !(frac >= 0.0 && frac <= 0.5))
+                    throw std::invalid_argument("Expected auto or 0..0.5 for --moe-pcie-frac");
+                moe_pcie_frac = frac;
+            }
+            specified = cuda_only = true;
+            return true;
+        }
         if (option != "--kv-vram-mb" && option != "--host-kv-mb" && option != "--moe-gpu-experts" && option != "--threads")
             return false;
         if (option == "--threads") {
@@ -260,6 +273,7 @@ struct CudaPlacementOptions {
 #ifdef FUSIONRT_ENABLE_CUDA
     void apply(CudaContext& ctx, FusionModel& model) const {
         ctx.set_cpu_threads(threads, spread_affinity);
+        ctx.set_moe_pcie_frac(moe_pcie_frac);
         model.set_kv_vram_budget_bytes(vram);
         model.set_kv_host_budget_bytes(host);
         model.set_moe_gpu_experts(experts);
@@ -924,6 +938,7 @@ int cmd_bench_model(int argc, char** argv) {
     std::string path, backend = "cuda";
     int vk_dev = 0;
     int pp = 128, tg = 64, reps = 5, decode_prefix = 0, ubatch = 512;
+    bool ubatch_auto = false;
     std::optional<DType> kv_dtype;
     std::optional<bool> graph_option;
     std::string profile_ops;
@@ -948,7 +963,11 @@ int cmd_bench_model(int argc, char** argv) {
         else if (a == "--model" && i + 1 < argc) path = argv[++i];
         else if (a == "--pp" && i + 1 < argc) pp = parse_int(a, argv[++i]);
         else if (a == "--tg" && i + 1 < argc) tg = parse_int(a, argv[++i]);
-        else if (a == "--ubatch" && i + 1 < argc) ubatch = parse_int(a, argv[++i]);
+        else if (a == "--ubatch" && i + 1 < argc) {
+            const std::string_view val = argv[++i];
+            if (val == "auto") ubatch_auto = true;
+            else ubatch = parse_int(a, val);
+        }
         else if (a == "--decode-prefix" && i + 1 < argc) decode_prefix = parse_int(a, argv[++i]);
         else if (a == "--reps" && i + 1 < argc) reps = parse_int(a, argv[++i]);
         else if (a == "--spec-mtp") speculative.mtp = true;
@@ -961,7 +980,12 @@ int cmd_bench_model(int argc, char** argv) {
     if (path.empty() || reps == 0 || (pp == 0 && tg == 0)) {
         throw std::invalid_argument("bench-model requires --model, positive --reps and at least one nonzero token count");
     }
-    if (ubatch <= 0 || ubatch > 512) throw std::invalid_argument("--ubatch must be between 1 and 512");
+    if (ubatch_auto) {
+        if (backend != "cuda") throw std::invalid_argument("--ubatch auto requires the CUDA backend");
+    } else if (ubatch <= 0 || ubatch > (backend == "cuda" ? 4096 : 512)) {
+        throw std::invalid_argument(backend == "cuda" ? "--ubatch must be between 1 and 4096"
+                                                      : "--ubatch must be between 1 and 512");
+    }
     if (decode_prefix != 0 && tg == 0) {
         throw std::invalid_argument("--decode-prefix requires a positive generation count and a valid context length");
     }
@@ -988,6 +1012,19 @@ int cmd_bench_model(int argc, char** argv) {
         configure_cuda_model_profile(ctx, model, profile, true, graph_option);
         load_cuda_model(ctx, model, path, max_seq);
         load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_start).count();
+        if (ubatch_auto) {
+            size_t max_missing = 0;
+            for (const auto& layer : model.moe_layers()) {
+                const int cold = layer.cfg.num_experts - layer.cfg.gpu_resident_experts;
+                if (cold <= 0) continue;
+                size_t unit = 0;
+                for (const auto* ht : {&layer.cpu_gate_up_w, &layer.cpu_up_w, &layer.cpu_down_w})
+                    if (ht->desc.ndim && ht->desc.shape[0]) unit += ht->desc.nbytes() / static_cast<size_t>(ht->desc.shape[0]);
+                max_missing = std::max(max_missing, unit * static_cast<size_t>(cold));
+            }
+            ubatch = select_moe_prefill_ubatch(ctx.cost_hardware(), max_missing, ctx.scratch_arena().capacity(), max_seq);
+            ctx.set_prefill_batch(ubatch);
+        }
         samples = model.bench_model_cuda(ctx, pp, tg, reps, graph_option.value_or(model.recommended_cuda_graph()),
                                          op_trace, decode_prefix);
         graph_used = samples.front().used_cuda_graph;
