@@ -15,11 +15,11 @@
   import AssistantReply from './AssistantReply.svelte'
   import ResizeHandle from './ResizeHandle.svelte'
   import Settings from './Settings.svelte'
-  import { copy, type Locale } from './i18n'
+  import { copy, reasoningLabel, type Locale } from './i18n'
   import { conversationTitle, loadHistory, newConversation, saveHistory, type Conversation, type Message, type Picture } from './history'
   import { preparePicture, streamReply, verifyToolCall } from './chat'
   import { effectiveContext, summarizeTurns } from './metrics'
-  import { errorText, formatCommand, launcher, liveHealth, sameConfig, sizeLabel, type Library, type LaunchConfig, type Model, type Runtime } from './runtime'
+  import { errorText, formatCommand, launcher, liveHealth, reasoningModes, sameConfig, setReasoning, sizeLabel, type Library, type LaunchConfig, type Model, type Runtime } from './runtime'
 
   type Theme = 'system' | 'light' | 'dark'
   type PathKind = 'directory' | 'model' | 'profile'
@@ -68,11 +68,13 @@
   let toolResult = $state('')
   let imageInput = $state<HTMLInputElement>()
   let composer = $state<HTMLTextAreaElement | null>(null)
+  let transcript = $state<ReturnType<typeof Scroller.Viewport>>()
 
   const t = $derived(copy[locale])
   const isDark = $derived(theme === 'dark' || (theme === 'system' && systemDark))
   const current = $derived(history.find((item) => item.id === currentId) ?? history[0])
   const selected = $derived(library?.models.find((model) => model.id === current.modelId))
+  const reasoning = $derived(current.sampling.reasoning ?? 'auto')
   const loaded = $derived(runtime.phase === 'ready' && runtime.model?.id === selected?.id && !!selected)
   const health = $derived(runtime.phase === 'ready' ? runtime.health : undefined)
   const summary = $derived(summarizeTurns(current.messages))
@@ -371,8 +373,10 @@
       const promptMessage: Message = { id: crypto.randomUUID(), role: 'user', text: prompt, pictures: attached.length ? attached : undefined }
       const context = [...target.messages.filter((message) => message.role === 'user' || message.text || message.reasoning), promptMessage]
       const replyId = crypto.randomUUID()
+      const visibleTurn = page === 'chat' && target.id === currentId
+      if (visibleTurn) transcript?.followIfAtBottom()
       target.messages.push(promptMessage, { id: replyId, role: 'assistant', text: '', modelName: model.name, modelId: model.id })
-      if (page === 'chat' && target.id === currentId) newMessageIds = [promptMessage.id, replyId]
+      if (visibleTurn) newMessageIds = [promptMessage.id, replyId]
       reply = target.messages[target.messages.length - 1]
       target.draft = ''
       pendingReply.streaming = true
@@ -541,7 +545,7 @@
           {#key current.id}
             <Scroller.Provider autoScroll={true}>
               <Scroller.Root class="message-scroller">
-                <Scroller.Viewport aria-label={t.historyLabel}>
+                <Scroller.Viewport bind:this={transcript} aria-label={t.historyLabel}>
                   <Scroller.Content class="message-list" aria-label={t.messages}>
                     {#each current.messages as message (message.id)}
                       {@const streaming = generatingHere && message.id === current.messages[current.messages.length - 1]?.id}
@@ -587,6 +591,20 @@
             <Input.Textarea bind:ref={composer} bind:value={current.draft} class="composer-input" rows={1} placeholder={t.composer} aria-label={t.composer}
               readonly={pendingReply?.conversationId === current.id && !generatingHere} onkeydown={composerKey} />
             <Input.Addon align="inline-end" class="composer-actions">
+              {#if selected}
+                <Dropdown.Root>
+                  <Dropdown.Trigger type="button" class="reasoning-picker" aria-label={t.reasoningEffort + ' · ' + reasoningLabel(t, reasoning)}>
+                    <span>{t.thinkingControl}</span><strong>{reasoning === 'auto' ? t.thinkingDefault : reasoningLabel(t, reasoning)}</strong><ChevronDown size={12} aria-hidden="true" />
+                  </Dropdown.Trigger>
+                  <Dropdown.Content align="end" side="top" sideOffset={7}>
+                    <Dropdown.RadioGroup value={reasoning} onValueChange={(value) => { setReasoning(current.sampling, value); save() }}>
+                      {#each reasoningModes as mode (mode)}
+                        <Dropdown.RadioItem value={mode} closeOnSelect>{reasoningLabel(t, mode)}</Dropdown.RadioItem>
+                      {/each}
+                    </Dropdown.RadioGroup>
+                  </Dropdown.Content>
+                </Dropdown.Root>
+              {/if}
               {#if loaded && health?.vision}
                 <Input.Button type="button" size="icon-sm" title={t.attachment} aria-label={t.attachment} disabled={busy} onclick={() => imageInput?.click()}><Paperclip size={16} /></Input.Button>
                 <input class="sr-only" tabindex="-1" type="file" accept="image/jpeg,image/png,image/webp" multiple aria-label={t.attachment} bind:this={imageInput} onchange={attachImages} />

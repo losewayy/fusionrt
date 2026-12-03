@@ -14,8 +14,14 @@ export type LaunchConfig = {
   vulkanDevice: number
 }
 
-export type Reasoning = 'auto' | 'none' | 'minimal' | 'low' | 'medium' | 'high'
+export const reasoningModes = ['auto', 'none', 'minimal', 'low', 'medium', 'high'] as const
+export type Reasoning = (typeof reasoningModes)[number]
 export type Sampling = { temperature?: number; topP?: number; reasoning?: Reasoning }
+
+export function setReasoning(sampling: Sampling, value: string) {
+  const choice = reasoningModes.find((mode) => mode === value)
+  if (choice) sampling.reasoning = choice === 'auto' ? undefined : choice
+}
 
 export type Health = {
   model: string

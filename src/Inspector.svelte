@@ -2,10 +2,10 @@
   import { Copy as CopyIcon, RotateCcw, Terminal, Wrench } from '@lucide/svelte'
   import { Tabs } from 'bits-ui'
   import { Button } from '$lib/components/ui/button/index.js'
-  import type { Copy } from './i18n'
+  import { reasoningLabel, type Copy } from './i18n'
   import type { TurnUsage } from './history'
   import { formatTime, streamRate } from './metrics'
-  import { forBackend, kvTypes, sizeLabel, type Health, type LaunchConfig, type Model, type Reasoning, type Runtime, type Sampling } from './runtime'
+  import { forBackend, kvTypes, reasoningModes, setReasoning, sizeLabel, type Health, type LaunchConfig, type Model, type Runtime, type Sampling } from './runtime'
 
   let {
     t, model, config = $bindable(), sampling = $bindable(), tab = $bindable(), runtime, health, usage,
@@ -19,7 +19,7 @@
 
   const tabs = ['model', 'sampling', 'status']
   const modes = ['auto', 'on', 'off'] as const
-  const reasoningModes: Reasoning[] = ['auto', 'none', 'minimal', 'low', 'medium', 'high']
+  const contextPresets = [8, 32, 64, 128, 256]
   const phase = $derived(runtime.phase === 'ready' ? t.ready : runtime.phase === 'loading' ? t.loading : runtime.phase === 'error' ? t.failed : t.idle)
   const displayKV = (value?: string) => value && value !== 'auto' ? value.toUpperCase() : '—'
   const rate = $derived(usage ? streamRate(usage) : undefined)
@@ -44,7 +44,16 @@
                 <option value="cuda">CUDA</option><option value="vulkan">Vulkan</option>
               </select>
             </label>
-            <label>{t.context}<input type="number" min="128" max="1048576" step="1" bind:value={config.context} /></label>
+            <div class="context-field">
+              <label>{t.context}<input type="number" min="128" max="1048576" step="1" bind:value={config.context} /></label>
+              <div class="context-presets" role="group" aria-label={t.contextPresets}>
+                {#each contextPresets as size (size)}
+                  {@const tokens = size * 1024}
+                  <Button type="button" variant="outline" size="xs" aria-pressed={config.context === tokens}
+                    title={tokens.toLocaleString() + ' tokens'} onclick={() => (config.context = tokens)}>{size}K</Button>
+                {/each}
+              </div>
+            </div>
             <label>{t.kv}
               <select aria-label={t.kv} bind:value={config.kv}>{#each kvTypes as kv}<option value={kv}>{kv === 'auto' ? t.auto : kv.toUpperCase()}</option>{/each}</select>
             </label>
@@ -80,11 +89,9 @@
           <label>{t.temperature}<input type="number" min="0" max="2" step="0.05" placeholder={t.engineDefault} bind:value={sampling.temperature} /></label>
           <label>{t.topP}<input type="number" min="0" max="1" step="0.05" placeholder={t.engineDefault} bind:value={sampling.topP} /></label>
           <label>{t.reasoningEffort}
-            <select id="sampling-reasoning" aria-label={t.reasoningEffort} value={sampling.reasoning ?? 'auto'} onchange={(event) => {
-              const choice = reasoningModes.find((mode) => mode === event.currentTarget.value)
-              if (choice) sampling.reasoning = choice
-            }}>
-              {#each reasoningModes as mode}<option value={mode}>{mode === 'auto' ? t.engineDefault : mode === 'none' ? t.off : t[mode]}</option>{/each}
+            <select id="sampling-reasoning" aria-label={t.reasoningEffort} value={sampling.reasoning ?? 'auto'}
+              onchange={(event) => setReasoning(sampling, event.currentTarget.value)}>
+              {#each reasoningModes as mode}<option value={mode}>{reasoningLabel(t, mode)}</option>{/each}
             </select>
           </label>
         </div>

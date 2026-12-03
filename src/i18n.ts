@@ -1,3 +1,5 @@
+import type { Reasoning } from './runtime'
+
 export type Locale = 'zh-CN' | 'en'
 
 const en = {
@@ -25,6 +27,7 @@ const en = {
   noAnswerAtLimit: 'The engine reached its generation limit before the answer.', outputLimit: 'The engine reached its generation limit.',
   adjustSampling: 'Adjust sampling',
   reasoningEffort: 'Reasoning effort', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High',
+  thinkingControl: 'Thinking', thinkingDefault: 'Default', contextPresets: 'Context presets',
   historyError: 'Browser storage is full or unavailable. Recent changes are only in this tab.',
   theme: 'Theme', light: 'Light', dark: 'Dark', system: 'Use system theme', language: 'Language',
   appearance: 'Appearance and language', directories: 'Model directories', addDirectory: 'Add directory',
@@ -85,6 +88,7 @@ const zh: Copy = {
   noAnswerAtLimit: '引擎达到生成上限，未返回正文。', outputLimit: '引擎达到生成上限。',
   adjustSampling: '调整采样',
   reasoningEffort: '思考强度', minimal: '极低', low: '低', medium: '中', high: '高',
+  thinkingControl: '思考', thinkingDefault: '默认', contextPresets: '上下文快捷选项',
   historyError: '浏览器存储已满或不可用，最近的改动仅保留在当前页面。',
   theme: '主题', light: '浅色', dark: '深色', system: '跟随系统', language: '语言',
   appearance: '外观与语言', directories: '模型目录', addDirectory: '添加目录',
@@ -119,3 +123,7 @@ const zh: Copy = {
 }
 
 export const copy: Record<Locale, Copy> = { 'zh-CN': zh, en }
+
+export function reasoningLabel(t: Copy, mode: Reasoning) {
+  return mode === 'auto' ? t.engineDefault : mode === 'none' ? t.off : t[mode]
+}
