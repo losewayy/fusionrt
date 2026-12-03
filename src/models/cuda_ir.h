@@ -131,6 +131,7 @@ struct GdnReplay {
         const int nk = c.num_k_heads, nv = c.num_v_heads, dk = c.head_k_dim, dv = c.head_v_dim;
         const int v_dim = nv * dv, qkv = 2 * nk * dk + v_dim;
         const float scale = 1.f / std::sqrt(static_cast<float>(dk));
+        const bool bf16_state = state.recurrence.dtype == DType::BF16;
         const auto mark = ctx.scratch_arena().mark();
         Tensor scratch, scratch_out;
         if (use_fused && dv >= 64 && (dk == 64 || dk == 128))
@@ -150,13 +151,13 @@ struct GdnReplay {
                     layer.conv_bias.ptr<float>(), layer.A_log.ptr<float>(), layer.dt_bias.ptr<float>(),
                     layer.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
                     y, nk, nv, dk, dv, eps, scale, ctx.stream(), scratch.ptr<float>(),
-                    c.tiled_value_heads, c.conv_kernel_size);
+                    c.tiled_value_heads, c.conv_kernel_size, bf16_state);
             } else {
                 cuda_ops::unfused_gated_deltanet_step_f32(q, z, a, b, layer.conv_w.ptr<float>(),
                     layer.conv_bias.ptr<float>(), layer.A_log.ptr<float>(), layer.dt_bias.ptr<float>(),
                     layer.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
                     y, scratch.ptr<float>(), scratch_out.ptr<float>(), nk, nv, dk, dv, eps, scale, ctx.stream(),
-                    c.tiled_value_heads, c.conv_kernel_size);
+                    c.tiled_value_heads, c.conv_kernel_size, bf16_state);
             }
         }
         ctx.scratch_arena().reset(mark);

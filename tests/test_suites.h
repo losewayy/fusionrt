@@ -59,6 +59,7 @@ void test_cuda_step1_fast_paths(CudaContext& ctx);
 #endif
 #ifdef FUSIONRT_ENABLE_CUDA
 void test_cuda_gated_deltanet_fused_vs_unfused_and_fp64(CudaContext& ctx);
+void test_gdn_bf16_state_cuda(CudaContext& ctx);
 #endif
 #ifdef FUSIONRT_ENABLE_CUDA
 void test_cuda_qk_rope_and_gqa_64k(CudaContext& ctx);

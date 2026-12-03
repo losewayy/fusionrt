@@ -117,6 +117,10 @@ void FusionModel::enable_adaptive_host_cache(bool enabled) {
     const std::lock_guard lock(cuda_mutex_);
     sessions_->enable_adaptive_host_budget(enabled);
 }
+void FusionModel::set_gdn_state_dtype(DType dtype) {
+    const std::lock_guard lock(cuda_mutex_);
+    sessions_->set_gdn_state_dtype(dtype);
+}
 void FusionModel::set_kv_commitment_tokens(int tokens) {
     const std::lock_guard lock(cuda_mutex_);
     sessions_->set_kv_commitment_tokens(tokens);

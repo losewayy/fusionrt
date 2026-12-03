@@ -43,7 +43,7 @@ void print_usage(std::string_view command = {}) {
     const auto show = [&](std::string_view name) { return command.empty() || command == name; };
     const auto sampling = "  [--temp N] [--top-k N] [--top-p N] [--min-p N] [--repeat-penalty N] [--seed N]\n";
     const auto placement = "  CUDA: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE|--no-profile] [--threads N] [--cpu-affinity auto|spread|none]\n"
-                           "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB]\n"
+                           "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB] [--gdn-state-dtype fp32|bf16]\n"
                            "  [--moe-gpu-experts N] [--moe-route-profile FILE] [--moe-dynamic-cache]\n";
     const auto vulkan = "  Vulkan: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE|--no-profile]\n";
     const auto elastic = "  [--elastic-vram|--no-elastic-vram] (enabled by default)\n";
@@ -196,6 +196,7 @@ struct CudaPlacementOptions {
     int experts = -1, threads = 0;
     bool specified = false, cuda_only = false, spread_affinity = true, dynamic_cache = false;
     bool fit = true, fit_explicit = false, host_explicit = false, host_adaptive = false;
+    DType gdn_state = DType::F32;
     std::string route_profile;
 
     bool parse_flag(std::string_view option) {
@@ -232,6 +233,13 @@ struct CudaPlacementOptions {
             specified = cuda_only = true;
             return true;
         }
+        if (option == "--gdn-state-dtype") {
+            if (value != "fp32" && value != "bf16")
+                throw std::invalid_argument("Expected fp32 or bf16 for --gdn-state-dtype");
+            gdn_state = value == "bf16" ? DType::BF16 : DType::F32;
+            specified = cuda_only = true;
+            return true;
+        }
         if (option != "--kv-vram-mb" && option != "--host-kv-mb" && option != "--moe-gpu-experts" && option != "--threads")
             return false;
         if (option == "--threads") {
@@ -263,6 +271,7 @@ struct CudaPlacementOptions {
         model.set_kv_vram_budget_bytes(vram);
         model.set_kv_host_budget_bytes(host);
         model.enable_adaptive_host_cache(host_adaptive);
+        model.set_gdn_state_dtype(gdn_state);
         model.set_moe_gpu_experts(experts);
         model.enable_auto_fit(fit);
     }
@@ -719,6 +728,8 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         if (block_diffusion && (backend != "cuda" || !is_gguf(path) || !mmproj.empty() ||
                                 speculative.enabled() || !route_trace_path.empty()))
             throw std::invalid_argument("Block diffusion serves Clover preview GGUF on CUDA without images, speculation or tracing");
+        if (block_diffusion && placement.gdn_state != DType::F32)
+            throw std::invalid_argument("--gdn-state-dtype bf16 is not supported with --block-diffusion");
         profile.discover(argv[0]);
         if (mmproj.empty() && !no_mmproj && !block_diffusion) {
             mmproj = cli::discover_auto_mmproj(path);
@@ -1154,6 +1165,8 @@ int cmd_run(int argc, char** argv) {
                             json_grammar || !mmproj.empty() || !profile_ops.empty() || !layer_trace.empty() ||
                             !route_trace_path.empty() || trace_moe))
         throw std::invalid_argument("--block-diffusion requires a non-interactive CUDA text model without speculation or tracing");
+    if (block_diffusion && placement.gdn_state != DType::F32)
+        throw std::invalid_argument("--gdn-state-dtype bf16 is not supported with --block-diffusion");
     if (!mmproj.empty() && no_mmproj) throw std::invalid_argument("--mmproj and --no-mmproj cannot be combined");
     if (!image_paths.empty() && mmproj.empty()) throw std::invalid_argument("--image requires --mmproj");
     if (!mmproj.empty() && chat_mode)

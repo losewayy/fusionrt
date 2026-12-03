@@ -33,6 +33,11 @@ int main(int argc, char** argv) {
                 test_cuda_streamed_codec_experts(cuda_ctx);
                 return 0;
             }
+            if (argc == 2 && std::string_view(argv[1]) == "--gdn-state-bf16") {
+                CudaContext cuda_ctx(0, 256, 512);
+                test_gdn_bf16_state_cuda(cuda_ctx);
+                return 0;
+            }
             if (argc == 2 && std::string_view(argv[1]) == "--cuda-multimodal-cache") {
                 CudaContext cuda_ctx(0, 256, 512);
                 test_cuda_multimodal_mtp(cuda_ctx);
@@ -79,6 +84,7 @@ int main(int argc, char** argv) {
         test_cuda_codec_model(cuda_ctx);
         test_cuda_step1_fast_paths(cuda_ctx);
         test_cuda_gated_deltanet_fused_vs_unfused_and_fp64(cuda_ctx);
+        test_gdn_bf16_state_cuda(cuda_ctx);
         test_block_diffusion_cuda(cuda_ctx);
         test_cuda_qk_rope_and_gqa_64k(cuda_ctx);
         test_cuda_graph_and_moe_offload(cuda_ctx);

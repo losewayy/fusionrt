@@ -167,7 +167,8 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         } else if (layer.kind == 1) {
             const auto& g = raw.cfg.gdn;
             const auto bytes = align(layer.conv_w.desc.shape[0] * 3 * sizeof(float)) +
-                align(static_cast<size_t>(g.num_v_heads) * g.head_k_dim * g.head_v_dim * sizeof(float));
+                align(static_cast<size_t>(g.num_v_heads) * g.head_k_dim * g.head_v_dim *
+                      dtype_type_size(settings.gdn_state_dtype));
             session_bytes += bytes;
             recurrent_bytes += bytes;
         }

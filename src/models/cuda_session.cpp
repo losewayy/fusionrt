@@ -104,7 +104,8 @@ size_t CudaSessionManager::session_storage_bytes() const {
     for (const auto& layer : weights_.gdn_layers()) {
         const auto& g = layer.cfg;
         state_bytes += aligned(static_cast<size_t>(layer.conv_w.shape[0]) * 3 * sizeof(float)) +
-                       aligned(static_cast<size_t>(g.num_v_heads) * g.head_k_dim * g.head_v_dim * sizeof(float));
+                       aligned(static_cast<size_t>(g.num_v_heads) * g.head_k_dim * g.head_v_dim *
+                               dtype_type_size(gdn_state_dtype_));
     }
     return table_bytes + state_bytes;
 }
@@ -122,7 +123,7 @@ std::unique_ptr<CudaSessionManager::CudaSession> CudaSessionManager::make_cuda_s
         const auto& g = layer.cfg;
         slot->gdn.push_back({
             Tensor::from_shape({layer.conv_w.shape[0], 3}, DType::F32, Backend::CUDA),
-            Tensor::from_shape({g.num_v_heads, g.head_k_dim, g.head_v_dim}, DType::F32, Backend::CUDA)});
+            Tensor::from_shape({g.num_v_heads, g.head_k_dim, g.head_v_dim}, gdn_state_dtype_, Backend::CUDA)});
         state_bytes += aligned(slot->gdn.back().convolution.nbytes()) + aligned(slot->gdn.back().recurrence.nbytes());
     }
     slot->storage.init(table_bytes + state_bytes);
@@ -934,7 +935,8 @@ CudaLoadSettings CudaSessionManager::load_settings() const {
             .commitment_tokens = kv_commitment_tokens_, .slots = num_slots(),
             .host_kv_budget_bytes = cuda_kv_pool_.host_budget_bytes(),
             .host_checkpoint_budget_bytes = host_checkpoint_budget_bytes_,
-            .adaptive_host_budget = adaptive_host_budget_};
+            .adaptive_host_budget = adaptive_host_budget_,
+            .gdn_state_dtype = gdn_state_dtype_};
 }
 
 void CudaSessionManager::configure_placement(DType dtype, CudaPlacementCommitment budget) {

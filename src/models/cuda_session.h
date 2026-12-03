@@ -30,6 +30,11 @@ public:
     }
     void set_kv_host_budget_bytes(size_t bytes) { cuda_kv_pool_.set_kv_host_budget_bytes(bytes); }
     void enable_adaptive_host_budget(bool enabled) { adaptive_host_budget_ = enabled; }
+    void set_gdn_state_dtype(DType dtype) {
+        if (dtype != DType::F32 && dtype != DType::BF16)
+            throw std::invalid_argument("GDN recurrent state supports fp32 or bf16");
+        gdn_state_dtype_ = dtype;
+    }
     void set_kv_commitment_tokens(int tokens);
     DType dtype() const { return cuda_kv_dtype_; }
     size_t borrowed_bytes() const { return expert_slab_bytes_; }
@@ -157,6 +162,7 @@ private:
     size_t host_checkpoint_budget_bytes_ = size_t{2} << 30;
     size_t host_pinned_budget_bytes_ = std::numeric_limits<size_t>::max();
     bool adaptive_host_budget_ = false;
+    DType gdn_state_dtype_ = DType::F32;
     size_t graph_reserve_bytes_ = 0;
     int kv_commitment_tokens_ = 0;
     bool may_evict_paused_cuda_slots_ = false;

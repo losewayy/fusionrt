@@ -20,6 +20,7 @@ struct CudaLoadSettings {
     size_t host_kv_budget_bytes = 0;            // Explicit or current host KV spill budget.
     size_t host_checkpoint_budget_bytes = 0;    // Current host recurrent-checkpoint budget.
     bool adaptive_host_budget = false;          // Re-derive host budgets from free RAM after planning.
+    DType gdn_state_dtype = DType::F32;         // Recurrent state storage precision (fp32 or bf16).
 };
 
 struct CudaPlacementCommitment {
