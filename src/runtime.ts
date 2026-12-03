@@ -36,6 +36,15 @@ export type Placement = {
   kv_dtype: string
   max_seq: number
   max_active_tokens: number
+  host_kv_budget_bytes?: number
+  host_checkpoint_budget_bytes?: number
+  moe_window_bytes?: number
+  moe_windows?: number
+  moe_pcie_frac?: number
+  tier3_ssd_bytes?: number
+  tier3_ram_lru_bytes?: number
+  storage_read_256k_gbps?: number
+  storage_rand4k_read_us?: number
 }
 
 export type Health = {
@@ -55,6 +64,36 @@ export type Health = {
   speculative_mode?: string
   vision?: boolean
   placement?: Placement
+  host_kv_budget_bytes?: number
+  host_checkpoint_budget_bytes?: number
+  gdn_state_dtype?: string
+  moe_window_bytes?: number
+  moe_windows?: number
+  moe_pcie_frac?: number
+  mtp_graph_draft?: number
+  mtp_graph_verify?: number
+  spec_accept_rate?: number
+  spec_mean_accepted?: number
+}
+
+export type DiagnoseFinding = {
+  id: string
+  severity: 'critical' | 'warning' | 'info'
+  title: string
+  evidence: string
+  recommendation: string
+  impact_ms?: number
+  impact_share?: number
+}
+
+export type DiagnoseReport = {
+  schema_version: 'kernprobe.diagnose.v1'
+  model?: string
+  backend?: string
+  mode?: string
+  primary_bottleneck: string
+  traced_wall_ms?: number
+  findings: DiagnoseFinding[]
 }
 
 export type Runtime = {
@@ -84,6 +123,16 @@ export function sizeLabel(size: number | undefined) {
   if (size == null || size < 0) return '—'
   const unit = size >= 2 ** 30 ? 'GiB' : 'MiB'
   return (size / (unit === 'GiB' ? 2 ** 30 : 2 ** 20)).toFixed(size ? 1 : 0) + ' ' + unit
+}
+
+export function percentLabel(ratio: number | undefined) {
+  if (ratio == null || !Number.isFinite(ratio)) return '—'
+  return (ratio * 100).toFixed(1) + '%'
+}
+
+export function bandwidthLabel(gbps: number | undefined) {
+  if (gbps == null || !Number.isFinite(gbps)) return '—'
+  return gbps.toFixed(2) + ' GB/s'
 }
 
 export function sameConfig(a: LaunchConfig, b: LaunchConfig) {

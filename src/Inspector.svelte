@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Copy as CopyIcon, RotateCcw, Terminal, Wrench } from '@lucide/svelte'
+  import { Copy as CopyIcon, FolderOpen, RotateCcw, Terminal, Wrench } from '@lucide/svelte'
   import { Tabs } from 'bits-ui'
   import { Button } from '$lib/components/ui/button/index.js'
   import { reasoningLabel, type Copy } from './i18n'
@@ -7,7 +7,7 @@
   import { formatTime, streamRate } from './metrics'
   import PlacementCheck from './PlacementCheck.svelte'
   import PlacementSummary from './PlacementSummary.svelte'
-  import { forBackend, kvTypes, reasoningModes, setReasoning, sizeLabel, type Health, type LaunchConfig, type Model, type Runtime, type Sampling } from './runtime'
+  import { forBackend, kvTypes, percentLabel, reasoningModes, setReasoning, sizeLabel, type DiagnoseFinding, type DiagnoseReport, type Health, type LaunchConfig, type Model, type Runtime, type Sampling } from './runtime'
 
   let {
     t, model, config = $bindable(), sampling = $bindable(), tab = $bindable(), runtime, health, usage, profile,
@@ -27,6 +27,43 @@
   const rate = $derived(usage ? streamRate(usage) : undefined)
   const overridden = $derived(sampling.temperature !== undefined || sampling.topP !== undefined ||
     (sampling.reasoning !== undefined && sampling.reasoning !== 'auto'))
+
+  let diagnoseReport = $state<DiagnoseReport>()
+  let diagnoseError = $state('')
+  let diagnoseText = $state('')
+  let diagnoseFile = $state<HTMLInputElement>()
+
+  const severityLabel = (severity: DiagnoseFinding['severity']) =>
+    severity === 'critical' ? t.severityCritical : severity === 'warning' ? t.severityWarning : t.severityInfo
+
+  function readDiagnose(text: string) {
+    try {
+      const data = JSON.parse(text) as Partial<DiagnoseReport>
+      if (data.schema_version !== 'kernprobe.diagnose.v1' || !Array.isArray(data.findings)) {
+        diagnoseReport = undefined
+        diagnoseError = t.diagnoseInvalid
+        return
+      }
+      diagnoseReport = data as DiagnoseReport
+      diagnoseError = ''
+    } catch {
+      diagnoseReport = undefined
+      diagnoseError = t.diagnoseInvalidJson
+    }
+  }
+
+  async function loadDiagnose(event: Event) {
+    const input = event.currentTarget as HTMLInputElement
+    const file = input.files?.[0]
+    input.value = ''
+    if (!file) return
+    try {
+      readDiagnose(await file.text())
+    } catch {
+      diagnoseReport = undefined
+      diagnoseError = t.diagnoseInvalidJson
+    }
+  }
 </script>
 
 <aside class="inspector" id="inspector-sidebar" aria-label={t.modelSettings + ' / ' + t.status}>
@@ -126,8 +163,25 @@
               <div><dt>{t.reservedKV}</dt><dd>{sizeLabel(health.kv_reserved_bytes)}</dd></div>
               <div><dt>{t.hostMemory}</dt><dd>{sizeLabel(health.host_kv_bytes)}</dd></div>
             {/if}
+            {#if health.host_kv_budget_bytes !== undefined && health.placement?.host_kv_budget_bytes === undefined}
+              <div><dt>{t.hostKvBudget}</dt><dd>{sizeLabel(health.host_kv_budget_bytes)}</dd></div>
+            {/if}
+            {#if health.host_checkpoint_budget_bytes !== undefined && health.placement?.host_checkpoint_budget_bytes === undefined}
+              <div><dt>{t.hostCheckpointBudget}</dt><dd>{sizeLabel(health.host_checkpoint_budget_bytes)}</dd></div>
+            {/if}
+            {#if health.gdn_state_dtype}
+              <div><dt>{t.gdnStateDtype}</dt><dd>{health.gdn_state_dtype.toUpperCase()}</dd></div>
+            {/if}
             <div><dt>{t.vision}</dt><dd>{health.vision ? t.yes : t.no}</dd></div>
             <div><dt>{t.speculative}</dt><dd>{health.speculative_mode && health.speculative_mode !== 'none' ? health.speculative_mode.toUpperCase() : t.off}</dd></div>
+            {#if health.speculative_mode && health.speculative_mode !== 'none'}
+              {#if health.spec_accept_rate !== undefined}
+                <div><dt>{t.specAcceptRate}</dt><dd>{percentLabel(health.spec_accept_rate)}</dd></div>
+              {/if}
+              {#if health.mtp_graph_draft !== undefined || health.mtp_graph_verify !== undefined}
+                <div><dt>{t.mtpGraphHits}</dt><dd>draft {health.mtp_graph_draft ?? 0} · verify {health.mtp_graph_verify ?? 0}</dd></div>
+              {/if}
+            {/if}
           </dl>
           {#if health.placement}<PlacementSummary {t} placement={health.placement} />{/if}
         {/if}
@@ -154,6 +208,43 @@
             <Wrench size={14} />{toolBusy ? t.toolRunning : t.toolTest}
           </Button>
           {#if toolResult}<p class="pending-note" role="status">{toolResult}</p>{/if}
+        </details>
+        <details class="fold">
+          <summary>{t.bottleneckDiagnosis}</summary>
+          <p class="field-note">{t.diagnoseHelp}</p>
+          <div class="diagnose-actions">
+            <input type="file" accept=".json,application/json" hidden bind:this={diagnoseFile} onchange={loadDiagnose} />
+            <Button variant="outline" size="sm" onclick={() => diagnoseFile?.click()}><FolderOpen size={14} />{t.loadDiagnoseFile}</Button>
+          </div>
+          <label class="diagnose-paste">{t.pasteDiagnose}
+            <textarea rows="3" bind:value={diagnoseText} placeholder={'{\n  "schema_version": "kernprobe.diagnose.v1",\n  "findings": []\n}'}></textarea>
+          </label>
+          <Button variant="ghost" size="sm" onclick={() => readDiagnose(diagnoseText)} disabled={!diagnoseText.trim()}>{t.inspectDiagnose}</Button>
+          {#if diagnoseError}<p class="pending-note" role="alert">{diagnoseError}</p>{/if}
+          {#if diagnoseReport}
+            <dl class="metric-list">
+              <div><dt>{t.diagnoseBottleneck}</dt><dd>{diagnoseReport.primary_bottleneck}</dd></div>
+              {#if diagnoseReport.traced_wall_ms !== undefined}
+                <div><dt>{t.diagnoseTracedWall}</dt><dd>{diagnoseReport.traced_wall_ms.toFixed(1)} ms</dd></div>
+              {/if}
+            </dl>
+            {#if diagnoseReport.findings.length}
+              <ul class="diagnose-findings">
+                {#each diagnoseReport.findings as finding, index (index)}
+                  <li class="diagnose-finding">
+                    <div class="diagnose-head">
+                      <span class="severity-badge" data-severity={finding.severity}>{severityLabel(finding.severity)}</span>
+                      <span class="diagnose-title">{finding.title}</span>
+                    </div>
+                    <p class="diagnose-evidence">{finding.evidence}</p>
+                    <p class="diagnose-recommendation"><strong>{t.diagnoseRecommendation}</strong> {finding.recommendation}</p>
+                  </li>
+                {/each}
+              </ul>
+            {:else}
+              <p class="field-note">{t.diagnoseEmpty}</p>
+            {/if}
+          {/if}
         </details>
       </Tabs.Content>
     </div>

@@ -316,6 +316,27 @@ button:not(:disabled), summary, select { cursor: pointer; }
 .metric-list dd { text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .side-content h3 { margin: 15px 0 5px; font-weight: 650; font-size: 13px; }
 .runtime-log { max-height: 220px; overflow: auto; padding: 7px; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.6 Consolas, monospace; }
+.diagnose-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.diagnose-paste { display: grid; gap: 5px; margin: 9px 0; color: var(--muted); font-size: 12px; }
+.diagnose-paste textarea {
+  width: 100%; min-height: 68px; padding: 6px 7px; resize: vertical;
+  background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 6px;
+  font: 11px/1.6 Consolas, monospace;
+}
+.diagnose-findings { display: grid; gap: 7px; margin-top: 8px; padding: 0; list-style: none; }
+.diagnose-finding { padding: 7px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); font-size: 12px; }
+.diagnose-head { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+.diagnose-title { font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.severity-badge {
+  flex: none; padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 650;
+  letter-spacing: .02em; text-transform: uppercase; background: var(--status-surface); color: var(--muted);
+}
+.severity-badge[data-severity="critical"] { background: var(--error-surface); color: var(--danger); }
+.severity-badge[data-severity="warning"] { background: var(--reply-warning-surface); color: var(--reply-warning); }
+.severity-badge[data-severity="info"] { background: var(--status-surface); color: var(--muted); }
+.diagnose-evidence, .diagnose-recommendation { color: var(--muted); line-height: 1.5; overflow-wrap: anywhere; }
+.diagnose-recommendation { margin-top: 3px; color: var(--ink); }
+.diagnose-recommendation strong { color: var(--muted); font-weight: 600; }
 
 .settings-page { flex: 1; min-height: 0; overflow-y: auto; }
 .settings-surface { width: min(100%, 790px); margin-inline: auto; padding: 22px 30px 36px; }
