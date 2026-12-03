@@ -694,12 +694,17 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     const int cold_cap = streamed_expert_capacity(*this, cold_stride);
     auto* moe_window = ctx.moe_window();
     const bool window_pool = cold_experts && moe_window && moe_window->enabled();
+    const bool full_window_stream = window_pool && cold_stride && M >= batch_min && !admit && route_pos < 0 &&
+        moe_window->can_stream_full_layer(ctx, *this, M, batch_min, has_gpu_output);
+    const bool full_window_decode = !full_window_stream && window_pool && packed_decode && !admit && route_pos < 0 &&
+        moe_window->can_decode_full_layer(ctx, *this);
+    const bool full_window = full_window_stream || full_window_decode;
     const auto cold_map_bytes = (cold_stride || window_pool) ?
         detail::checked_align_up(static_cast<size_t>(E) * sizeof(int32_t), size_t{256}) : 0;
     const auto cold_staging_bytes = cold_cap ? cold_map_bytes + cold_cap * cold_stride :
         (window_pool ? cold_map_bytes : 0);
     const bool observe_mapped_routes = observed && borrowed > 0;
-    if (cold_experts) {
+    if (cold_experts && !full_window) {
         const auto input_bytes = x_norm.nbytes() + topk_w.nbytes() + topk_idx.nbytes();
         const auto packet_bytes = input_bytes + x_norm.nbytes();
         host_x = ctx.moe_transfer_buffer(packet_bytes + cold_staging_bytes +
@@ -713,6 +718,11 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(host_x, x_norm.ptr(), input_bytes, cudaMemcpyDeviceToHost, stream));
         FUSIONRT_CUDA_CHECK(cudaEventRecord(ctx.moe_input_ready(), stream));
         if (observed) observed->pcie_d2h_bytes = input_bytes;
+    } else if (full_window && observed) {
+        host_indices = reinterpret_cast<int32_t*>(ctx.moe_transfer_buffer(topk_idx.nbytes()));
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(host_indices, topk_idx.ptr(), topk_idx.nbytes(), cudaMemcpyDeviceToHost, stream));
+        FUSIONRT_CUDA_CHECK(cudaEventRecord(ctx.moe_input_ready(), stream));
+        observed->pcie_d2h_bytes = topk_idx.nbytes();
     } else if (observe_mapped_routes) {
         host_indices = reinterpret_cast<int32_t*>(ctx.moe_transfer_buffer(topk_idx.nbytes()));
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(host_indices, topk_idx.ptr(), topk_idx.nbytes(), cudaMemcpyDeviceToHost, stream));
@@ -807,7 +817,26 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     int cold_cpu_routes = 0;
     CpuMoeTraffic cpu_work;
     Tensor cold_out;
-    if (host_x) {
+    if (full_window_stream) {
+        const auto stage_start = observed ? Clock::now() : Clock::time_point{};
+        const bool ok = moe_window->stream_layer(ctx, *this, M, batch_min, {}, nullptr,
+            x_norm.ptr<float>(), topk_idx.ptr<int32_t>(), topk_w.ptr<float>(),
+            moe_out.ptr<float>(), has_gpu_output, observed);
+        if (!ok) throw std::logic_error("Preflighted full MoE window stream declined");
+        if (!observed) ctx.submit_moe_gpu_work();
+        if (observed)
+            observed->staging_ms += std::chrono::duration<double, std::milli>(Clock::now() - stage_start).count();
+        if (timing) timing->hot += M * K;
+    } else if (full_window_decode) {
+        const auto stage_start = observed ? Clock::now() : Clock::time_point{};
+        const bool ok = moe_window->decode_full_layer(ctx, *this,
+            x_norm.ptr<float>(), topk_idx.ptr<int32_t>(), topk_w.ptr<float>(),
+            moe_out.ptr<float>(), has_gpu_output, observed);
+        if (!ok) throw std::logic_error("Preflighted full MoE window decode declined");
+        if (observed)
+            observed->staging_ms += std::chrono::duration<double, std::milli>(Clock::now() - stage_start).count();
+        if (timing) timing->hot += M * K;
+    } else if (host_x) {
         const bool measure = timing || observed;
         const auto wait_start = measure ? Clock::now() : Clock::time_point{};
         // The event covers only the inputs. Hot and shared experts can run while the CPU works.
@@ -874,12 +903,20 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     } else if (timing) timing->hot += M * K;
     if (observed) {
         if (host_indices) {
-            if (!cold_experts) FUSIONRT_CUDA_CHECK(cudaEventSynchronize(ctx.moe_input_ready()));
+            if (!cold_experts || full_window) FUSIONRT_CUDA_CHECK(cudaEventSynchronize(ctx.moe_input_ready()));
             for (int i = 0; i < M * K; ++i) {
                 const int slot = resident_expert_slot(host_indices[i], E, expert_to_slot);
                 if (slot < 0 || slot >= gpu_E) ++observed->cold_routes;
                 else if (slot < base) ++observed->hot_routes;
                 else ++observed->borrowed_routes;
+            }
+            if (full_window_stream) {
+                observed->streamed_routes += observed->cold_routes;
+                observed->gpu_bytes += observed->cold_routes *
+                    ((7LL * H + 4LL * I) * sizeof(float) +
+                     2 * (row_nbytes(DType::Q8_1, H) + row_nbytes(DType::Q8_1, I)));
+            } else if (full_window_decode) {
+                observed->streamed_routes += observed->cold_routes;
             }
         } else {
             observed->hot_routes = int64_t{M} * K;

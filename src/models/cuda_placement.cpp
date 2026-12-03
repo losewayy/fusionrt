@@ -431,7 +431,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     }
     // Explicit GPU slots were already charged in fixed_budget. Suballocating
     // an already resident arena uses its own limit, not additional device bytes.
-    const size_t expert_budget = owns_arena ? budget.expert_bytes + explicit_expert_bytes : arena_limit;
+    size_t expert_budget = owns_arena ? budget.expert_bytes + explicit_expert_bytes : arena_limit;
     if (override_count < 0) {
         if (choice.gpu_experts.empty())
             choice = select_moe_placement(costs, expert_budget, ctx.cost_hardware(), dispatch_us, heat, balanced);
@@ -456,8 +456,9 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             const int n = raw.cfg.gpu_experts[i];
             if (n >= c.experts) continue;
             ++layers;
-            size_t missing = 0;
-            for (const auto unit : c.expert_tensor_bytes) missing += unit * static_cast<size_t>(c.experts - n);
+            size_t missing = align(static_cast<size_t>(c.experts) * sizeof(int32_t));
+            for (const auto unit : c.expert_tensor_bytes)
+                missing += align(unit) * static_cast<size_t>(c.experts - n);
             max_missing = std::max(max_missing, missing);
         }
     };
@@ -470,8 +471,50 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     if (owns_arena && override_count < 0 && window_streamable) {
         size_t max_missing = 0;
         missing_bytes(max_missing, window_layers);
-        const size_t elastic = std::min(2 * max_missing, expert_budget * 2 / 5);
+        size_t elastic = std::min(2 * max_missing, expert_budget * 2 / 5);
         if (window_layers && max_missing && elastic >= max_missing && elastic < expert_budget) {
+            // Large-T cold-MoE prefill scans host experts once per ubatch.
+            // Growing the scratch arena to fit ubatch=4096 (or 2048) cuts PCIe
+            // sweeps 2-4x while keeping >=75% of the remaining expert budget.
+            const auto prefill_scratch_bytes = [&](int rows) -> size_t {
+                const auto& g = raw.cfg.gdn;
+                const int q = d.num_attention_heads * d.head_dim;
+                const int kv = d.num_key_value_heads * d.head_dim;
+                const int64_t dense_extra = std::max<int64_t>(3LL * d.intermediate_size, 4LL * q + 2LL * kv);
+                const size_t layer_rows = static_cast<size_t>(rows);
+                const size_t dense = static_cast<size_t>(dense_extra) * layer_rows;
+                size_t recurrent = 0;
+                if (recurrent_bytes > 0) {
+                    const int recurrent_cols = 2 * g.num_k_heads * g.head_k_dim + 3 * g.num_v_heads * g.head_v_dim +
+                                               2 * g.num_v_heads;
+                    recurrent = std::max(static_cast<size_t>(3) * g.intermediate_size * layer_rows,
+                        static_cast<size_t>(recurrent_cols) * layer_rows +
+                        cuda_ops::gated_deltanet_prefill_scratch_floats(rows, g.num_k_heads, g.num_v_heads,
+                                                                       g.head_k_dim, g.head_v_dim));
+                }
+                const size_t moe = (4 * static_cast<size_t>(d.hidden_size) + raw.cfg.moe.num_experts +
+                    2 * raw.cfg.moe.top_k + 3 * raw.cfg.moe.shared_intermediate_size) * layer_rows +
+                    static_cast<size_t>(raw.cfg.moe.top_k) * raw.cfg.moe.intermediate_size;
+                const size_t layer = std::max({dense, recurrent, moe});
+                const size_t live = (size_t{10} * d.hidden_size * layer_rows + layer) * sizeof(float);
+                constexpr size_t kStep = 16 * 1024 * 1024;
+                return (live + 32 * 1024 * 1024 + kStep - 1) / kStep * kStep;
+            };
+            const size_t current_scratch = ctx.scratch_arena().capacity();
+            if (current_scratch > 0 && ctx.scratch_arena().used() == 0 && d.max_seq_len >= 2048) {
+                const size_t max_extra = (expert_budget - elastic) / 4;
+                for (const int target_rows : {4096, 2048}) {
+                    if (target_rows > d.max_seq_len) continue;
+                    const size_t need = prefill_scratch_bytes(target_rows);
+                    if (need <= current_scratch) break;
+                    const size_t extra = need - current_scratch;
+                    if (extra <= max_extra && ctx.grow_scratch_arena(need)) {
+                        expert_budget -= extra;
+                        elastic = std::min(2 * max_missing, expert_budget * 2 / 5);
+                        break;
+                    }
+                }
+            }
             choice = select_moe_placement(costs, expert_budget - elastic, ctx.cost_hardware(), dispatch_us, heat, balanced);
             raw.cfg.gpu_experts = choice.gpu_experts;
             missing_bytes(max_missing, window_layers);

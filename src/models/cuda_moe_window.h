@@ -39,15 +39,31 @@ public:
     size_t pool_bytes() const { return plan_.pool_bytes; }
     int windows() const { return plan_.windows; }
 
+    // Returns true when stream_layer() is guaranteed to cover 100% of this
+    // layer's cold experts on GPU with zero CPU complement, allowing the caller
+    // to skip the per-layer D2H input packet and host synchronization.
+    bool can_stream_full_layer(CudaContext& ctx, const CudaSparseMoELayer& layer,
+                               int M, int minimum_rows, bool add_to_output);
+
     // Large-T prefill: upload the layer's deterministic cold-expert prefix into
     // Window[parity], run the grouped MMQ on the compute stream and prefetch the
-    // next registered layer into the other window. host_map receives the window
-    // slot per expert (-1 = CPU complement). Returns false when ineligible; the
-    // caller then keeps the legacy scratch-arena path.
+    // next registered layer into the other window. host_map (optional) receives
+    // the window slot per expert (-1 = CPU complement). Returns false when
+    // ineligible; the caller then keeps the legacy scratch-arena path.
     bool stream_layer(CudaContext& ctx, const CudaSparseMoELayer& layer, int M, int minimum_rows,
                       std::span<const int32_t> ids, int32_t* host_map, const float* x,
                       const int32_t* device_ids, const float* weights, float* output,
                       bool add_to_output, MoeTraceWork* trace);
+
+    // Returns true when decode_full_layer() covers 100% of this layer's cold
+    // experts in the resident prefix pool (zero CPU complement, zero D2H sync).
+    bool can_decode_full_layer(CudaContext& ctx, const CudaSparseMoELayer& layer);
+
+    // Zero-D2H small-T decode fast path for prefix-filled full-resident layers.
+    bool decode_full_layer(CudaContext& ctx, const CudaSparseMoELayer& layer,
+                           const float* x, const int32_t* device_ids,
+                           const float* weights, float* output,
+                           bool add_to_output, MoeTraceWork* trace);
 
     // Small-T decode: compute routes that hit the resident cache on the GPU and
     // admit a bandwidth-priced fraction of the missing experts over the copy
@@ -72,6 +88,7 @@ private:
         int ordinal = -1;              // resident slice index
         size_t stride = 0;             // per-expert device bytes (3 projections)
         int capacity = 0;              // resident cache slots
+        bool fully_resident = false;   // capacity covers 100% of this layer's cold experts
         Tensor gate, up, down;         // views into the resident slice
         Tensor map;                    // persistent device expert->slot map
         std::vector<int32_t> slot_to_expert, expert_to_slot;
@@ -80,6 +97,7 @@ private:
         // so the copy stream can pull them straight into the window without a
         // per-token std::memcpy packet. pinned_map mirrors the device map image.
         std::array<const void*, 3> registered_ptrs_{};
+        size_t registered_bytes = 0;
         bool host_registered = false;
         int32_t* pinned_map = nullptr;
         int pinned_map_slots = -1;
@@ -133,6 +151,8 @@ private:
     // Set after populate_resident() enqueues the async cache fill; the first
     // decode step waits once on decode_upload_done_ before reading the slices.
     bool resident_prepopulated_ = false;
+    bool wait_resident_upload_ = false;
+    size_t resident_cursor_ = 0;
 
     // Decode admission bounce ring and its cross-stream contracts.
     uint8_t* bounce_ = nullptr;
@@ -145,6 +165,8 @@ private:
 
     std::map<int, LayerState> layers_;
     uint64_t clock_ = 0;
+    size_t registered_bytes_ = 0;
+    size_t max_register_bytes_ = 0;
 };
 
 using CudaMoeWindowPtr = std::unique_ptr<CudaMoeWindow, void (*)(CudaMoeWindow*)>;

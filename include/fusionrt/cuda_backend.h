@@ -192,6 +192,7 @@ public:
 
     CudaArena& weight_arena() { return weight_arena_; }
     CudaArena& scratch_arena() { return scratch_arena_; }
+    bool grow_scratch_arena(size_t bytes);
 
     Tensor upload(const HostTensor& ht, bool persistent = true);
     void upload_into(const HostTensor& ht, Tensor& dst);

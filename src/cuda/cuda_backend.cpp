@@ -766,11 +766,29 @@ float* CudaContext::moe_transfer_buffer(size_t bytes) {
     return moe_transfer_.get();
 }
 
+bool CudaContext::grow_scratch_arena(size_t bytes) {
+    if (bytes <= scratch_arena_.capacity()) return true;
+    if (scratch_arena_.used() != 0) return false;
+    const auto device = activate();
+    const size_t previous = scratch_arena_.capacity();
+    scratch_arena_.release();
+    try {
+        scratch_arena_.init(bytes);
+        return true;
+    } catch (const std::exception&) {
+        if (previous) scratch_arena_.init(previous);
+        return false;
+    }
+}
+
 void CudaContext::submit_moe_gpu_work() {
     if (!info_.wddm) return;
     // WDDM batches commands. Query a marker after the GPU branch to prompt
     // submission before the host enters CPU GEMM, without waiting for completion.
     // Reuse the input event: its D2H recording has already been synchronized.
+    if (!moe_input_ready_) {
+        FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&moe_input_ready_, cudaEventDisableTiming));
+    }
     FUSIONRT_CUDA_CHECK(cudaEventRecord(moe_input_ready_, stream()));
     const auto status = cudaEventQuery(moe_input_ready_);
     if (status != cudaErrorNotReady) FUSIONRT_CUDA_CHECK(status);
