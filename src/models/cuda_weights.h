@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include "fusionrt/model_types.h"
 #include "cuda_weight_staging.h"
 
@@ -15,11 +17,19 @@ struct CudaLoadSettings {
     size_t attached_device_bytes = 0;           // Pending allocations beyond this model.
     size_t attached_resident_device_bytes = 0;  // Count only against a separate profile cap.
     size_t pending_scratch_bytes = 0;           // Startup scratch withheld during preflight.
+    size_t host_kv_budget_bytes = 0;            // Explicit or current host KV spill budget.
+    size_t host_checkpoint_budget_bytes = 0;    // Current host recurrent-checkpoint budget.
+    bool adaptive_host_budget = false;          // Re-derive host budgets from free RAM after planning.
 };
 
 struct CudaPlacementCommitment {
     size_t kv_bytes;
     size_t graph_bytes;
+    // Set only when the planner re-derived adaptive host budgets; unset keeps
+    // the budgets already applied through the session setters.
+    std::optional<size_t> host_kv_bytes;
+    std::optional<size_t> host_checkpoint_bytes;
+    std::optional<size_t> host_pinned_bytes;
 };
 
 struct CudaLoadHooks {

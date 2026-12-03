@@ -544,7 +544,6 @@ void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, cons
     const size_t snapshot_bytes = slot.ssm_bytes + logits_bytes + mtp_hidden_bytes;
     constexpr size_t max_checkpoints = 12;
     constexpr size_t max_pinned_checkpoints = 2;
-    constexpr size_t max_host_checkpoint_bytes = size_t{2} << 30;
     auto& checkpoints = slot.checkpoints;
     bool keep_pinned = pinned;
     for (const auto& entry : checkpoints) {
@@ -611,12 +610,13 @@ void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, cons
         copy_snapshot(device_dst, cudaMemcpyDeviceToDevice);
     } else {
         auto host_bytes_used = [&] {
-            size_t total = 0;
+            size_t total = 0, pinned = 0;
             std::unordered_set<const GdnSnapshot*> seen;
             auto add_checkpoints = [&](const std::vector<GdnCheckpoint>& list) {
                 for (const auto& entry : list) {
                     if (entry.snapshot->on_host() && seen.insert(entry.snapshot.get()).second) {
                         total += entry.snapshot->total_bytes();
+                        if (entry.snapshot->pinned_host) pinned += entry.snapshot->total_bytes();
                     }
                 }
             };
@@ -624,7 +624,7 @@ void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, cons
                 if (s) add_checkpoints(s->checkpoints);
             }
             if (archived_slot_) add_checkpoints(archived_slot_->checkpoints);
-            return total;
+            return std::pair{total, pinned};
         };
         auto evict_one_host = [&] {
             auto find_idle_host = [&](bool allow_pinned) {
@@ -663,10 +663,14 @@ void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, cons
             checkpoints.erase(it);
             return true;
         };
-        while (host_bytes_used() + snapshot_bytes > max_host_checkpoint_bytes && evict_one_host()) {}
+        while (host_bytes_used().first + snapshot_bytes > host_checkpoint_budget_bytes_ && evict_one_host()) {}
 
         uint8_t* host_dst = nullptr;
-        const auto host_alloc = cudaMallocHost(reinterpret_cast<void**>(&host_dst), snapshot_bytes);
+        // Pinned checkpoints stay within the pinned ceiling; the overflow uses
+        // pageable memory instead of silently dropping the snapshot.
+        const bool pin_allowed = host_bytes_used().second + snapshot_bytes <= host_pinned_budget_bytes_;
+        const auto host_alloc = pin_allowed ? cudaMallocHost(reinterpret_cast<void**>(&host_dst), snapshot_bytes)
+                                            : cudaErrorMemoryAllocation;
         if (host_alloc == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();
             snapshot->pageable_host.resize(snapshot_bytes);
@@ -926,12 +930,19 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
 CudaLoadSettings CudaSessionManager::load_settings() const {
     size_t releasable = cuda_kv_pool_.reserved_bytes() + expert_slab_bytes_;
     for (const auto& slot : cuda_slots_) if (slot) releasable += slot->storage.capacity();
-    return {requested_kv_budget_, releasable, kv_commitment_tokens_, num_slots()};
+    return {.requested_kv_bytes = requested_kv_budget_, .releasable_session_bytes = releasable,
+            .commitment_tokens = kv_commitment_tokens_, .slots = num_slots(),
+            .host_kv_budget_bytes = cuda_kv_pool_.host_budget_bytes(),
+            .host_checkpoint_budget_bytes = host_checkpoint_budget_bytes_,
+            .adaptive_host_budget = adaptive_host_budget_};
 }
 
 void CudaSessionManager::configure_placement(DType dtype, CudaPlacementCommitment budget) {
     cuda_kv_dtype_ = dtype;
     cuda_kv_pool_.set_kv_vram_budget_bytes(budget.kv_bytes);
+    if (budget.host_kv_bytes) cuda_kv_pool_.set_kv_host_budget_bytes(*budget.host_kv_bytes);
+    if (budget.host_checkpoint_bytes) host_checkpoint_budget_bytes_ = *budget.host_checkpoint_bytes;
+    if (budget.host_pinned_bytes) host_pinned_budget_bytes_ = *budget.host_pinned_bytes;
     graph_reserve_bytes_ = budget.graph_bytes;
     may_evict_paused_cuda_slots_ = true;
 }

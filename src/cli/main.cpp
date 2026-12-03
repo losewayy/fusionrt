@@ -195,7 +195,7 @@ struct CudaPlacementOptions {
     size_t vram = 0, host = 0;
     int experts = -1, threads = 0;
     bool specified = false, cuda_only = false, spread_affinity = true, dynamic_cache = false;
-    bool fit = true, fit_explicit = false, host_explicit = false;
+    bool fit = true, fit_explicit = false, host_explicit = false, host_adaptive = false;
     std::string route_profile;
 
     bool parse_flag(std::string_view option) {
@@ -262,6 +262,7 @@ struct CudaPlacementOptions {
         ctx.set_cpu_threads(threads, spread_affinity);
         model.set_kv_vram_budget_bytes(vram);
         model.set_kv_host_budget_bytes(host);
+        model.enable_adaptive_host_cache(host_adaptive);
         model.set_moe_gpu_experts(experts);
         model.enable_auto_fit(fit);
     }
@@ -774,8 +775,9 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     model.set_num_slots(slots);
     auto serve_placement = placement;
     if (cmd == "serve" && !serve_placement.host_explicit) {
-        // Lazily allow paused prefix KV spillover to Host RAM instead of evicting main conversations.
-        serve_placement.host = size_t{2} << 30;
+        // Derive host KV spill and checkpoint budgets from free RAM once the
+        // CPU-resident weight volume is known, instead of a fixed 2 GiB cap.
+        serve_placement.host_adaptive = true;
     }
     serve_placement.apply(ctx, model);
     model.enable_native_mtp(speculative.mtp);

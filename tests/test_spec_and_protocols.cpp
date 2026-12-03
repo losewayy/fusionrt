@@ -1,4 +1,5 @@
 #include "test_support.h"
+#include "test_host_budget_and_gdn_bf16.h"
 #include "../src/core/spec_cost.h"
 #include "../src/core/ngram_draft.h"
 #include "../src/models/cuda_ir.h"

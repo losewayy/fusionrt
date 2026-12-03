@@ -381,6 +381,11 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         *pack_native = additional > 0 && additional <= margin;
         if (*pack_native) native_panel_bytes = additional;
     };
+    // Adaptive host cache: re-derive the spill/checkpoint budgets from free RAM
+    // once the CPU-resident weight volume (streamed layers + cold experts) is known.
+    size_t host_kv_budget = settings.host_kv_budget_bytes;
+    size_t host_checkpoint_budget = settings.host_checkpoint_budget_bytes;
+    CudaPlacementCommitment host_commit{};
     const auto make_report = [&](size_t expert_bytes, int expert_count, int resident_experts) {
         const auto state_bytes = fit_offload::add(kv_bytes, fit_offload::add(budget.graph_bytes, budget.graph_growth_bytes));
         const auto weight_bytes = fit_offload::add(owns_arena ? expert_bytes : 0, native_panel_bytes);
@@ -397,11 +402,29 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             .kv_dtype = dtype,
             .max_seq = d.max_seq_len,
             .max_active_tokens = active_capacity(),
+            .host_kv_budget_bytes = host_kv_budget,
+            .host_checkpoint_budget_bytes = host_checkpoint_budget,
         };
+    };
+    const auto apply_host_budget = [&](size_t cpu_weight_bytes) {
+        if (!settings.adaptive_host_budget) return;
+        const auto host = select_host_cache_budget(query_host_available_memory_bytes(),
+            query_host_total_memory_bytes(), cpu_weight_bytes);
+        host_kv_budget = host.kv_bytes;
+        host_checkpoint_budget = host.checkpoint_bytes;
+        host_commit.host_kv_bytes = host.kv_bytes;
+        host_commit.host_checkpoint_bytes = host.checkpoint_bytes;
+        host_commit.host_pinned_bytes = host.pinned_bytes;
+        std::clog << "Host cache budget host_kv_bytes=" << host.kv_bytes
+                  << " host_checkpoint_bytes=" << host.checkpoint_bytes
+                  << " pinned_limit_bytes=" << host.pinned_bytes
+                  << " cpu_weight_bytes=" << cpu_weight_bytes << '\n';
     };
     if (!expert_layers) {
         consider_native_panels(budget.expert_bytes);
-        return {{kv_bytes, 0}, make_report(0, 0, 0)};
+        apply_host_budget(all_fixed - fixed);
+        return {{kv_bytes, 0, host_commit.host_kv_bytes, host_commit.host_checkpoint_bytes,
+                 host_commit.host_pinned_bytes}, make_report(0, 0, 0)};
     }
     // Explicit GPU slots were already charged in fixed_budget. Suballocating
     // an already resident arena uses its own limit, not additional device bytes.
@@ -433,6 +456,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     if (expert_gpu > expert_budget) throw std::invalid_argument("Requested GPU expert placement needs " +
         std::to_string(expert_gpu) + " bytes, but the expert budget is " + std::to_string(expert_budget));
     consider_native_panels(expert_budget - expert_gpu);
+    apply_host_budget(all_fixed - fixed + expert_cpu);
     raw.cfg.moe.gpu_resident_experts = *std::max_element(raw.cfg.gpu_experts.begin(), raw.cfg.gpu_experts.end());
     std::clog << "MoE VRAM snapshot";
     log_memory();
@@ -455,7 +479,8 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     std::clog << " gpu_experts=";
     for (size_t i = 0; i < raw.cfg.gpu_experts.size(); ++i) std::clog << (i ? "," : "") << raw.cfg.gpu_experts[i];
     std::clog << '\n';
-    return {{kv_bytes, budget.graph_bytes}, make_report(expert_gpu, experts_total, experts_gpu)};
+    return {{kv_bytes, budget.graph_bytes, host_commit.host_kv_bytes, host_commit.host_checkpoint_bytes,
+             host_commit.host_pinned_bytes}, make_report(expert_gpu, experts_total, experts_gpu)};
 }
 
 JsonObject cuda_placement_json(const CudaPlacementReport& report) {
@@ -472,6 +497,8 @@ JsonObject cuda_placement_json(const CudaPlacementReport& report) {
         {"kv_dtype", dtype_name(report.kv_dtype)},
         {"max_seq", report.max_seq},
         {"max_active_tokens", report.max_active_tokens},
+        {"host_kv_budget_bytes", static_cast<int64_t>(report.host_kv_budget_bytes)},
+        {"host_checkpoint_budget_bytes", static_cast<int64_t>(report.host_checkpoint_budget_bytes)},
     };
 }
 

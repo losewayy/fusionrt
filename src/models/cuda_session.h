@@ -29,6 +29,7 @@ public:
         requested_kv_budget_ = bytes;
     }
     void set_kv_host_budget_bytes(size_t bytes) { cuda_kv_pool_.set_kv_host_budget_bytes(bytes); }
+    void enable_adaptive_host_budget(bool enabled) { adaptive_host_budget_ = enabled; }
     void set_kv_commitment_tokens(int tokens);
     DType dtype() const { return cuda_kv_dtype_; }
     size_t borrowed_bytes() const { return expert_slab_bytes_; }
@@ -153,6 +154,9 @@ private:
     size_t num_leases_ = 0, leased_pages_ = 0;
     double prefix_prefill_ms_per_token_ = 0;
     size_t requested_kv_budget_ = 0;
+    size_t host_checkpoint_budget_bytes_ = size_t{2} << 30;
+    size_t host_pinned_budget_bytes_ = std::numeric_limits<size_t>::max();
+    bool adaptive_host_budget_ = false;
     size_t graph_reserve_bytes_ = 0;
     int kv_commitment_tokens_ = 0;
     bool may_evict_paused_cuda_slots_ = false;
