@@ -58,6 +58,15 @@ struct DeviceProfile {
     double pcie_d2h_gbps = 0;
     double pcie_latency_us = 0;
 
+    // Optional inferpeak "storage" probe (absent on profiles without an SSD
+    // measurement); has_storage_profile is set when any metric is measured.
+    double storage_rand4k_read_us = 0;
+    double storage_read_64k_gbps = 0;
+    double storage_read_256k_gbps = 0;
+    uint64_t storage_probe_bytes = 0;
+    bool storage_direct_io = false;
+    bool has_storage_profile = false;
+
     int preferred_mmq_tile_m = 0;
     int preferred_mmq_tile_n = 0;
     int preferred_vk_gemv_rows = 0;

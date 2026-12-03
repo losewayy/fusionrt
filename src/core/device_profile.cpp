@@ -69,6 +69,44 @@ static DeviceIdentity read_identity(const JsonObject& fields, const char* uuid_k
     return result;
 }
 
+static void read_storage_profile(const JsonValue& value, DeviceProfile& out) {
+    if (value.is_null()) return;
+    if (!value.is_object()) throw std::runtime_error("Invalid device profile field: storage");
+    const auto& fields = value.as_object();
+    const auto measurement = [&](const char* key, double& target) {
+        const auto it = fields.find(key);
+        if (it == fields.end() || it->second.is_null()) return;
+        if (!it->second.is_number()) throw std::runtime_error(std::string("Invalid storage profile field: ") + key);
+        const double number = it->second.as_double();
+        if (!std::isfinite(number) || number < 0)
+            throw std::runtime_error(std::string("Invalid storage profile field: ") + key);
+        target = number;
+    };
+    measurement("rand4k_read_us", out.storage_rand4k_read_us);
+    measurement("concurrent_read_64k_gbps", out.storage_read_64k_gbps);
+    measurement("concurrent_read_256k_gbps", out.storage_read_256k_gbps);
+    if (const auto it = fields.find("probe_bytes"); it != fields.end() && !it->second.is_null()) {
+        if (it->second.is_int()) {
+            if (it->second.as_int() < 0) throw std::runtime_error("Invalid storage profile field: probe_bytes");
+            out.storage_probe_bytes = static_cast<uint64_t>(it->second.as_int());
+        } else if (it->second.is_double()) {
+            constexpr double kMaxExactDouble = 9007199254740992.0;
+            const double number = it->second.as_double();
+            if (!std::isfinite(number) || number < 0.0 || number > kMaxExactDouble)
+                throw std::runtime_error("Invalid storage profile field: probe_bytes");
+            out.storage_probe_bytes = static_cast<uint64_t>(number);
+        } else {
+            throw std::runtime_error("Invalid storage profile field: probe_bytes");
+        }
+    }
+    if (const auto it = fields.find("direct_io"); it != fields.end() && !it->second.is_null()) {
+        if (!it->second.is_bool()) throw std::runtime_error("Invalid storage profile field: direct_io");
+        out.storage_direct_io = std::get<bool>(it->second.val);
+    }
+    out.has_storage_profile = out.storage_rand4k_read_us > 0.0 || out.storage_read_64k_gbps > 0.0 ||
+                              out.storage_read_256k_gbps > 0.0;
+}
+
 DeviceProfile DeviceProfile::load(std::string path, DeviceIdentity device) {
     if (path.empty()) {
         if (const char* env = std::getenv("FUSIONRT_DEVICE_PROFILE")) path = env;
@@ -125,6 +163,10 @@ DeviceProfile DeviceProfile::load(std::string path, DeviceIdentity device) {
             if (heuristic == selected->end() || !(heuristic->second.is_bool() && std::get<bool>(heuristic->second.val)))
                 out.reported_l2_bytes = capacity("l2_size_bytes");
         }
+        if (const auto storage = selected->find("storage"); storage != selected->end())
+            read_storage_profile(storage->second, out);
+        else if (const auto root_storage = fields.find("storage"); root_storage != fields.end())
+            read_storage_profile(root_storage->second, out);
         return out;
     }
     auto schema = fields.find("schema_version");
@@ -242,6 +284,8 @@ DeviceProfile DeviceProfile::load(std::string path, DeviceIdentity device) {
             }
         }
     }
+    if (const auto storage = fields.find("storage"); storage != fields.end())
+        read_storage_profile(storage->second, out);
     return out;
 }
 
