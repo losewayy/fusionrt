@@ -1,6 +1,7 @@
 #include "cuda_ir.h"
 #include "cuda_profile.h"
 #include "cuda_moe_prefill.h"
+#include "cuda_moe_window.h"
 #include "../cuda/epilogue/elementwise_ops.h"
 #include "../cuda/sequence/block_diffusion.h"
 #include "../core/cpu_moe.h"
@@ -691,8 +692,12 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     bool grouped_base = false, grouped_borrowed = false;
     const size_t cold_stride = allow_grouped && use_fused ? streamed_expert_stride(*this, ctx, M, batch_min) : 0;
     const int cold_cap = streamed_expert_capacity(*this, cold_stride);
-    const auto cold_staging_bytes = cold_cap ? detail::checked_align_up(static_cast<size_t>(E) * sizeof(int32_t), size_t{256}) +
-        cold_cap * cold_stride : 0;
+    auto* moe_window = ctx.moe_window();
+    const bool window_pool = cold_experts && moe_window && moe_window->enabled();
+    const auto cold_map_bytes = (cold_stride || window_pool) ?
+        detail::checked_align_up(static_cast<size_t>(E) * sizeof(int32_t), size_t{256}) : 0;
+    const auto cold_staging_bytes = cold_cap ? cold_map_bytes + cold_cap * cold_stride :
+        (window_pool ? cold_map_bytes : 0);
     const bool observe_mapped_routes = observed && borrowed > 0;
     if (cold_experts) {
         const auto input_bytes = x_norm.nbytes() + topk_w.nbytes() + topk_idx.nbytes();
@@ -703,7 +708,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         host_indices = reinterpret_cast<int32_t*>(host_weights + topk_w.numel());
         host_out = reinterpret_cast<float*>(host_indices + topk_idx.numel());
         auto* staging = reinterpret_cast<uint8_t*>(host_x) + packet_bytes;
-        if (cold_cap) streamed_slots = reinterpret_cast<int32_t*>(staging);
+        if (cold_staging_bytes) streamed_slots = reinterpret_cast<int32_t*>(staging);
         if (admit) admission_staging = staging + cold_staging_bytes;
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(host_x, x_norm.ptr(), input_bytes, cudaMemcpyDeviceToHost, stream));
         FUSIONRT_CUDA_CHECK(cudaEventRecord(ctx.moe_input_ready(), stream));
@@ -810,10 +815,23 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         const auto stage_start = measure ? Clock::now() : Clock::time_point{};
         if (route_pos >= 0) ctx.moe_route_trace->record(model_layer_index, route_pos, M, K, host_indices);
         const bool calibrate = admit && ctx.cost_hardware().cpu_q4_gemv_gbps <= 0.0 && measured_cpu_gbps <= 0.0;
-        const bool streamed = streamed_slots && stream_expert_groups(ctx, *this,
+        bool window_handled = false;
+        if (window_pool && streamed_slots) {
+            if (cold_stride && M >= batch_min)
+                window_handled = moe_window->stream_layer(ctx, *this, M, batch_min,
+                    {host_indices, static_cast<size_t>(M) * K}, streamed_slots,
+                    x_norm.ptr<float>(), topk_idx.ptr<int32_t>(), topk_w.ptr<float>(),
+                    moe_out.ptr<float>(), has_gpu_output, observed);
+            else if (packed_decode)
+                window_handled = moe_window->decode_layer(ctx, *this,
+                    {host_indices, static_cast<size_t>(K)}, {host_weights, static_cast<size_t>(K)}, streamed_slots,
+                    x_norm.ptr<float>(), topk_idx.ptr<int32_t>(), topk_w.ptr<float>(),
+                    moe_out.ptr<float>(), has_gpu_output, observed);
+        }
+        const bool streamed = !window_handled && streamed_slots && cold_cap && stream_expert_groups(ctx, *this,
             {host_indices, static_cast<size_t>(M) * K}, streamed_slots, cold_stride, cold_cap, base, batch_min,
             x_norm.ptr<float>(), topk_idx.ptr<int32_t>(), topk_w.ptr<float>(), moe_out.ptr<float>(), has_gpu_output, observed);
-        const bool have_gpu = has_gpu_output || streamed;
+        const bool have_gpu = has_gpu_output || streamed || window_handled;
         if (timing) ctx.moe_timing->begin_gap(*timing, stream);
         if (have_gpu) ctx.submit_moe_gpu_work();
         // The GPU owns moe_out; the CPU owns host_out. Join by queuing the CPU
@@ -826,7 +844,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             cpu_gate_scale.bytes().empty() ? nullptr : cpu_gate_scale.data<float>(),
             cpu_up_scale.bytes().empty() ? nullptr : cpu_up_scale.data<float>(), mapping, cpu_prepared_w.get(),
             observed ? &cpu_work : nullptr,
-            streamed ? std::span<const int32_t>(streamed_slots, E) : std::span<const int32_t>{});
+            (streamed || window_handled) ? std::span<const int32_t>(streamed_slots, E) : std::span<const int32_t>{});
         cold_cpu_routes = cold;
         const auto compute_end = measure || calibrate ? Clock::now() : Clock::time_point{};
         if (calibrate && cold > 0) {

@@ -1,0 +1,326 @@
+// Included inside namespace fusionrt::test from test_quant_codecs.cpp, after the
+// codec fixtures. Exercises the elastic MoE window: dual-stream prefill parity,
+// single-window degradation, partial coverage with CPU complement, large/small-T
+// switching with lazy rebuild, cancel/retire safety and the decode PCIe split.
+void test_cuda_moe_window(CudaContext& ctx) {
+    struct Restore {
+        CudaContext& ctx;
+        DeviceProfile profile;
+        bool q8;
+        double frac;
+        ~Restore() {
+            ctx.set_device_profile(profile);
+            ctx.set_cpu_moe_q8(q8);
+            ctx.set_moe_pcie_frac(frac);
+            ctx.attach_moe_window(make_cuda_moe_window(ctx, {}));
+        }
+    } restore{ctx, ctx.device_profile(), ctx.cpu_moe_q8(), ctx.moe_pcie_frac()};
+    auto profile = restore.profile;
+    profile.mmq_crossover_m = 16;
+    profile.measured_hbm_bw_gbps = 256;
+    profile.cpu_q4_gemv_gbps = 8;
+    profile.pcie_h2d_gbps = 32;
+    profile.pcie_latency_us = 0.1;
+    ctx.set_device_profile(profile);
+    ctx.set_cpu_moe_q8(true);
+    const int minimum = cuda_mmq_prefill_min_rows(ctx);
+    const auto& hw = ctx.cost_hardware();
+
+    // --- Cost-model segments (pure, also exercised by the CPU-only suite) ---
+    if (select_moe_prefill_ubatch(hw, 0, 512 << 20, 4096) != 512 ||
+        select_moe_prefill_ubatch(hw, 64 << 20, 512 << 20, 4096) < 2048 ||
+        select_moe_prefill_ubatch(hw, 64 << 20, 8 << 20, 4096) != 512 ||
+        select_moe_prefill_ubatch(hw, 64 << 20, 512 << 20, 300) != 300)
+        throw std::runtime_error("select_moe_prefill_ubatch scratch/ceiling gating");
+    if (select_moe_pcie_frac(hw, 8, 1 << 20, 0.0) != 0.0 ||
+        select_moe_pcie_frac(hw, 2, 1 << 20, -1.0) != 0.0 ||
+        select_moe_pcie_frac(hw, 8, 1 << 20, 0.9) != 0.5 ||
+        !(select_moe_pcie_frac(hw, 8, 1 << 20, -1.0) > 0.0))
+        throw std::runtime_error("select_moe_pcie_frac gating");
+
+    const auto& f = *std::ranges::find(codec_fixtures, DType::Q3_K, &CodecFixture::type);
+    constexpr int H = 256, I = 256, E = 8, K = 2;
+    const auto gate = packed_fixture(f, {E, I, H});
+    const auto up = packed_fixture(f, {E, I, H});
+    const auto down = packed_fixture(f, {E, H, I});
+    const auto aligned_unit = [](const HostTensor& w) {
+        return detail::checked_align_up(w.bytes().size() / E, size_t{256});
+    };
+    const size_t stride = aligned_unit(gate) + aligned_unit(up) + aligned_unit(down);
+    const size_t map_bytes = detail::checked_align_up(E * sizeof(int32_t), size_t{256});
+    if (!stride) throw std::runtime_error("MoE window fixture stride");
+
+    const auto make_layer = [&](int index, int resident) {
+        CudaSparseMoELayer layer;
+        layer.cfg.hidden_size = H;
+        layer.cfg.intermediate_size = I;
+        layer.cfg.num_experts = E;
+        layer.cfg.top_k = K;
+        layer.cfg.gpu_resident_experts = resident;
+        layer.cfg.has_shared_expert = false;
+        layer.model_layer_index = index;
+        layer.cpu_gate_up_w = gate.slice_dim0(resident, E - resident);
+        layer.cpu_up_w = up.slice_dim0(resident, E - resident);
+        layer.cpu_down_w = down.slice_dim0(resident, E - resident);
+        return layer;
+    };
+    const auto upload_routes = [&](int M, int top_k, int salt) {
+        HostTensor x({M, H}, DType::F32), w({M, top_k}, DType::F32), idx({M, top_k}, DType::I32);
+        const auto input = codec_input(M, H);
+        std::copy(input.begin(), input.end(), x.data<float>());
+        for (int r = 0; r < M; ++r) {
+            for (int k = 0; k < top_k; ++k) {
+                idx.data<int32_t>()[r * top_k + k] = (r + salt + k * 3) % E;
+                w.data<float>()[r * top_k + k] = k == 0 ? 0.75f : 0.25f;
+            }
+        }
+        return std::make_tuple(x, w, idx, input);
+    };
+
+    // --- Dual-window full-coverage prefill: rel-L2 vs FP32 and bitwise vs legacy ---
+    {
+        constexpr int M = 64;
+        auto layer = make_layer(0, 0);
+        auto [x, w, idx, input] = upload_routes(M, K, 0);
+        const auto dx = ctx.upload(x, false), dw = ctx.upload(w, false), di = ctx.upload(idx, false);
+        const auto reference = codec_reference_moe(gate, up, down, input,
+            {idx.data<int32_t>(), M * K}, {w.data<float>(), M * K}, M, K);
+        const size_t window_bytes = map_bytes + E * stride;
+        ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{2 * window_bytes, 2, 1}));
+        auto* window = ctx.moe_window();
+        if (!window || window->windows() != 2) throw std::runtime_error("Dual window not planned");
+        auto rewind = ctx.scratch_arena().scoped_rewind();
+        const auto out = cuda_scratch(ctx, {M, H});
+        std::vector<int32_t> host_map(E, -2);
+        MoeTraceWork trace;
+        if (!window->stream_layer(ctx, layer, M, minimum, {idx.data<int32_t>(), M * K}, host_map.data(),
+                dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(), out.ptr<float>(), false, &trace))
+            throw std::runtime_error("Dual-window stream declined");
+        if (std::any_of(host_map.begin(), host_map.end(), [](int32_t s) { return s < 0; }) ||
+            trace.streamed_routes != M * K)
+            throw std::runtime_error("Dual window did not cover every cold expert");
+        auto actual = ctx.download(out);
+        if (!(codec_rel_l2({actual.data<float>(), actual.data<float>() + M * H}, reference) < 0.025))
+            throw std::runtime_error("Dual-window prefill rel-L2 vs FP32");
+        // The legacy scratch path selects the same experts; route-k summation is
+        // slot-order independent, so the two GPU paths must agree bitwise.
+        const auto legacy = cuda_scratch(ctx, {M, H});
+        auto* staging = reinterpret_cast<int32_t*>(ctx.moe_transfer_buffer(map_bytes + E * stride));
+        if (!stream_expert_groups(ctx, layer, {idx.data<int32_t>(), M * K}, staging, stride, E, 0, minimum,
+                dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(), legacy.ptr<float>(), false, nullptr))
+            throw std::runtime_error("Legacy stream declined");
+        ctx.synchronize();
+        const auto expected = ctx.download(legacy);
+        if (!std::ranges::equal(expected.bytes(), actual.bytes()))
+            throw std::runtime_error("Dual-window vs legacy prefill not bitwise");
+    }
+    std::cout << "  [PASS] MoE dual-window prefill parity (FP32 rel-L2 and bitwise vs legacy)\n";
+
+    // --- Single-window degradation and partial coverage with CPU complement ---
+    for (const int slots : {E, 3}) {
+        constexpr int M = 48;
+        auto layer = make_layer(0, 0);
+        auto [x, w, idx, input] = upload_routes(M, K, 1);
+        const auto dx = ctx.upload(x, false), dw = ctx.upload(w, false), di = ctx.upload(idx, false);
+        const auto reference = codec_reference_moe(gate, up, down, input,
+            {idx.data<int32_t>(), M * K}, {w.data<float>(), M * K}, M, K);
+        const size_t window_bytes = map_bytes + static_cast<size_t>(slots) * stride;
+        ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{window_bytes, 1, 1}));
+        auto* window = ctx.moe_window();
+        if (window->windows() != 1) throw std::runtime_error("Single window not planned");
+        auto rewind = ctx.scratch_arena().scoped_rewind();
+        const auto out = cuda_scratch(ctx, {M, H});
+        cudaMemsetAsync(out.ptr(), 0, out.nbytes(), ctx.stream());
+        std::vector<int32_t> host_map(E, -2);
+        MoeTraceWork trace;
+        if (!window->stream_layer(ctx, layer, M, minimum, {idx.data<int32_t>(), M * K}, host_map.data(),
+                dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(), out.ptr<float>(), true, &trace))
+            throw std::runtime_error("Single-window stream declined");
+        const int covered = static_cast<int>(std::count_if(host_map.begin(), host_map.end(),
+            [](int32_t s) { return s >= 0; }));
+        if (covered != slots) throw std::runtime_error("Window coverage != planned slots");
+        CpuMoeWorkspace workspace;
+        std::vector<float> cold(M * H);
+        const int cpu_routes = cpu_moe_accumulate_layer(nullptr, workspace, layer.cpu_gate_up_w, layer.cpu_up_w,
+            layer.cpu_down_w, idx.data<int32_t>(), w.data<float>(), 0, 0, M, K, input.data(), cold.data(),
+            CpuMoeMode::ParallelF32, false, nullptr, nullptr, nullptr, nullptr, nullptr, {host_map.data(), E});
+        auto actual = ctx.download(out);
+        for (int i = 0; i < M * H; ++i) actual.data<float>()[i] += cold[i];
+        if (!(codec_rel_l2({actual.data<float>(), actual.data<float>() + M * H}, reference) < 0.025))
+            throw std::runtime_error("Partial-window + CPU complement rel-L2");
+        if (slots == E && cpu_routes != 0) throw std::runtime_error("Full window left CPU routes");
+        if (slots == 3 && cpu_routes == 0) throw std::runtime_error("Partial window skipped CPU complement");
+    }
+    std::cout << "  [PASS] MoE single-window degradation and partial coverage CPU complement\n";
+
+    // --- Multi-layer prefetch, then mid-pipeline retire and clean re-use ---
+    {
+        constexpr int M = 40;
+        auto layer0 = make_layer(0, 0), layer1 = make_layer(1, 0);
+        auto [x, w, idx, input] = upload_routes(M, K, 2);
+        const auto dx = ctx.upload(x, false), dw = ctx.upload(w, false), di = ctx.upload(idx, false);
+        const auto reference = codec_reference_moe(gate, up, down, input,
+            {idx.data<int32_t>(), M * K}, {w.data<float>(), M * K}, M, K);
+        const size_t window_bytes = map_bytes + E * stride;
+        for (const int pass : {0, 1}) {
+            ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{2 * window_bytes, 2, 2}));
+            auto* window = ctx.moe_window();
+            auto rewind = ctx.scratch_arena().scoped_rewind();
+            const auto out = cuda_scratch(ctx, {M, H});
+            std::vector<int32_t> host_map(E, -2);
+            if (!window->stream_layer(ctx, layer0, M, minimum, {idx.data<int32_t>(), M * K}, host_map.data(),
+                    dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(), out.ptr<float>(), false, nullptr))
+                throw std::runtime_error("Prefetch pass declined");
+            // Layer 1 was prefetched into the other window; retiring now must drain
+            // that in-flight copy without leaking events, streams or pinned memory.
+            if (pass == 0) {
+                window->retire();
+                continue;
+            }
+            const auto out1 = cuda_scratch(ctx, {M, H});
+            if (!window->stream_layer(ctx, layer1, M, minimum, {idx.data<int32_t>(), M * K}, host_map.data(),
+                    dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(), out1.ptr<float>(), false, nullptr))
+                throw std::runtime_error("Consumed prefetch declined");
+            ctx.synchronize();
+            const auto a = ctx.download(out), b = ctx.download(out1);
+            if (!std::ranges::equal(a.bytes(), b.bytes()))
+                throw std::runtime_error("Prefetched layer differs from direct upload");
+            if (!(codec_rel_l2({b.data<float>(), b.data<float>() + M * H}, reference) < 0.025))
+                throw std::runtime_error("Prefetched layer rel-L2");
+        }
+    }
+    std::cout << "  [PASS] MoE cross-layer prefetch, cancel retire and re-use\n";
+
+    // --- Decode PCIe split: off / explicit / auto, hit residency, mode switch ---
+    {
+        constexpr int DK = 4;
+        auto layer = make_layer(0, 0);
+        layer.cfg.top_k = DK;
+        HostTensor x({1, H}, DType::F32), w({1, DK}, DType::F32), idx({1, DK}, DType::I32);
+        const auto input = codec_input(1, H);
+        std::copy(input.begin(), input.end(), x.data<float>());
+        for (int k = 0; k < DK; ++k) {
+            idx.data<int32_t>()[k] = k;
+            w.data<float>()[k] = 1.0f / DK;
+        }
+        const auto dx = ctx.upload(x, false), dw = ctx.upload(w, false), di = ctx.upload(idx, false);
+        const auto reference = codec_reference_moe(gate, up, down, input,
+            {idx.data<int32_t>(), DK}, {w.data<float>(), DK}, 1, DK);
+        const size_t slice = map_bytes + 4 * stride;
+        const auto run_decode = [&](double frac, bool expect_gpu, int token) {
+            ctx.set_moe_pcie_frac(frac);
+            ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{slice, 1, 1}));
+            auto* window = ctx.moe_window();
+            auto rewind = ctx.scratch_arena().scoped_rewind();
+            const auto out = cuda_scratch(ctx, {1, H});
+            cudaMemsetAsync(out.ptr(), 0, out.nbytes(), ctx.stream());
+            std::vector<int32_t> host_map(E, -2);
+            MoeTraceWork trace;
+            // Reuse the same window across tokens to exercise lazy hit residency.
+            const bool gpu = window->decode_layer(ctx, layer, {idx.data<int32_t>(), DK},
+                {w.data<float>(), DK}, host_map.data(), dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(),
+                out.ptr<float>(), true, &trace);
+            if (gpu != expect_gpu) throw std::runtime_error("Decode GPU participation mismatch");
+            CpuMoeWorkspace workspace;
+            std::vector<float> cold(H);
+            cpu_moe_accumulate_layer(nullptr, workspace, layer.cpu_gate_up_w, layer.cpu_up_w, layer.cpu_down_w,
+                idx.data<int32_t>(), w.data<float>(), 0, 0, 1, DK, input.data(), cold.data(),
+                CpuMoeMode::ParallelF32, false, nullptr, nullptr, nullptr, nullptr, nullptr,
+                gpu ? std::span<const int32_t>(host_map.data(), E) : std::span<const int32_t>{});
+            auto actual = ctx.download(out);
+            for (int i = 0; i < H; ++i) actual.data<float>()[i] += cold[i];
+            if (!(codec_rel_l2({actual.data<float>(), actual.data<float>() + H}, reference) < 0.025))
+                throw std::runtime_error("Decode split rel-L2 (token " + std::to_string(token) + ")");
+            return window;
+        };
+        run_decode(0.0, false, 0);     // split disabled: pure CPU complement
+        run_decode(0.5, true, 1);      // explicit fraction admits cold experts
+        auto* window = run_decode(-1.0, true, 2);  // auto: >=4 misses, net-positive
+        // Second token on the same window hits the resident cache even with frac 0.
+        ctx.set_moe_pcie_frac(0.0);
+        {
+            auto rewind = ctx.scratch_arena().scoped_rewind();
+            const auto out = cuda_scratch(ctx, {1, H});
+            cudaMemsetAsync(out.ptr(), 0, out.nbytes(), ctx.stream());
+            std::vector<int32_t> host_map(E, -2);
+            if (!window->decode_layer(ctx, layer, {idx.data<int32_t>(), DK}, {w.data<float>(), DK},
+                    host_map.data(), dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(), out.ptr<float>(),
+                    true, nullptr))
+                throw std::runtime_error("Resident decode hit did not run on GPU");
+        }
+        // Switch back to large-T prefill on the same pool, then to decode again.
+        {
+            constexpr int M = 32;
+            auto prefill = make_layer(0, 0);
+            auto [px, pw, pidx, pinput] = upload_routes(M, K, 3);
+            const auto pdx = ctx.upload(px, false), pdw = ctx.upload(pw, false), pdi = ctx.upload(pidx, false);
+            auto rewind = ctx.scratch_arena().scoped_rewind();
+            const auto out = cuda_scratch(ctx, {M, H});
+            std::vector<int32_t> host_map(E, -2);
+            ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{2 * (map_bytes + E * stride), 2, 1}));
+            if (!ctx.moe_window()->stream_layer(ctx, prefill, M, minimum, {pidx.data<int32_t>(), M * K},
+                    host_map.data(), pdx.ptr<float>(), pdi.ptr<int32_t>(), pdw.ptr<float>(), out.ptr<float>(),
+                    false, nullptr))
+                throw std::runtime_error("Decode->prefill mode switch declined");
+            // Large-T back to small-T on the same pool: residency is invalidated,
+            // so the first decode stays on the CPU complement until admission
+            // lazily rebuilds the slice. Neither step may block or double-count.
+            auto* switched = ctx.moe_window();
+            const auto lazy_decode = [&](double frac, bool expect_gpu) {
+                ctx.set_moe_pcie_frac(frac);
+                auto lazy_rewind = ctx.scratch_arena().scoped_rewind();
+                const auto lazy_out = cuda_scratch(ctx, {1, H});
+                cudaMemsetAsync(lazy_out.ptr(), 0, lazy_out.nbytes(), ctx.stream());
+                std::vector<int32_t> lazy_map(E, -2);
+                const bool gpu = switched->decode_layer(ctx, layer, {idx.data<int32_t>(), DK},
+                    {w.data<float>(), DK}, lazy_map.data(), dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(),
+                    lazy_out.ptr<float>(), true, nullptr);
+                if (gpu != expect_gpu) throw std::runtime_error("Lazy rebuild GPU participation mismatch");
+                CpuMoeWorkspace workspace;
+                std::vector<float> cold(H);
+                cpu_moe_accumulate_layer(nullptr, workspace, layer.cpu_gate_up_w, layer.cpu_up_w, layer.cpu_down_w,
+                    idx.data<int32_t>(), w.data<float>(), 0, 0, 1, DK, input.data(), cold.data(),
+                    CpuMoeMode::ParallelF32, false, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    gpu ? std::span<const int32_t>(lazy_map.data(), E) : std::span<const int32_t>{});
+                auto actual = ctx.download(lazy_out);
+                for (int i = 0; i < H; ++i) actual.data<float>()[i] += cold[i];
+                if (!(codec_rel_l2({actual.data<float>(), actual.data<float>() + H}, reference) < 0.025))
+                    throw std::runtime_error("Lazy rebuild decode rel-L2");
+            };
+            lazy_decode(0.0, false);  // window contents invalidated: pure CPU, no stall
+            lazy_decode(0.5, true);   // admission rebuilds residency, split resumes
+        }
+    }
+    std::cout << "  [PASS] MoE decode PCIe split (off/explicit/auto), hit residency and mode switching\n";
+
+    // --- End-to-end dispatch wiring: the window covers every cold expert ---
+    {
+        constexpr int M = 128;
+        auto layer = make_layer(0, 0);
+        layer.cfg.norm_topk_prob = true;
+        layer.norm_w = ctx.upload(model_io::make_ones_f32({H}), false);
+        HostTensor router({E, H}, DType::F32);
+        for (int e = 0; e < E; ++e) router.data<float>()[e * H + e] = 1.f;
+        layer.router_w = ctx.upload(router, false);
+        HostTensor input({M, H}, DType::F32);
+        const auto values = codec_input(M, H);
+        std::copy(values.begin(), values.end(), input.data<float>());
+        const size_t window_bytes = map_bytes + E * stride;
+        ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{2 * window_bytes, 2, 1}));
+        auto x = ctx.upload(input, false);
+        MoeTraceWork obs;
+        layer.forward_prefill_cuda(ctx, x, M, true, -1, -1, true, &obs);
+        ctx.synchronize();
+        if (obs.streamed_routes != M * K || obs.cpu_routes != 0)
+            throw std::runtime_error("Dispatch did not stream the full cold set through the window");
+        const auto result = ctx.download(x);
+        double norm = 0;
+        for (int i = 0; i < M * H; ++i) {
+            const float v = result.data<float>()[i];
+            if (!std::isfinite(v)) throw std::runtime_error("Non-finite window dispatch output");
+            norm += double(v) * v;
+        }
+        if (!(norm > 0)) throw std::runtime_error("Window dispatch produced a zero output");
+    }
+    std::cout << "  [PASS] MoE window end-to-end dispatch full coverage\n";
+}

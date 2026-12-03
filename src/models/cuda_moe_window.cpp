@@ -1,0 +1,575 @@
+#include "cuda_moe_window.h"
+
+#ifdef FUSIONRT_ENABLE_CUDA
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+
+namespace fusionrt {
+
+namespace {
+
+constexpr size_t kAlign = 256;
+
+size_t align_up(size_t bytes) { return detail::checked_align_up(bytes, kAlign); }
+
+// Per-expert plane units and the aligned offsets of a `slots`-wide image. The
+// layout matches the grouped-MMQ tensor views {slots, out, in} per projection.
+size_t plane_layout(const CudaSparseMoELayer& layer, int slots,
+                    std::array<size_t, 3>& offsets, std::array<size_t, 3>& units) {
+    const std::array<const HostTensor*, 3> host{&layer.cpu_gate_up_w, &layer.cpu_up_w, &layer.cpu_down_w};
+    size_t bytes = 0;
+    for (size_t i = 0; i < host.size(); ++i) {
+        const auto& d = host[i]->desc;
+        if (!d.ndim || !d.shape[0]) { offsets[i] = 0; units[i] = 0; continue; }
+        units[i] = d.nbytes() / static_cast<size_t>(d.shape[0]);
+        offsets[i] = bytes;
+        bytes += align_up(static_cast<size_t>(slots) * units[i]);
+    }
+    return bytes;
+}
+
+int host_first_expert(const CudaSparseMoELayer& layer) {
+    const int borrowed = layer.borrowed_gate_up_w.data ? static_cast<int>(layer.borrowed_gate_up_w.shape[0]) : 0;
+    return layer.expert_to_slot.empty() ? layer.cfg.gpu_resident_experts - borrowed : 0;
+}
+
+bool is_cold_expert(const CudaSparseMoELayer& layer, int expert, int host_first, int host_count) {
+    const int experts = layer.cfg.num_experts;
+    if (expert < host_first || expert - host_first >= host_count || expert >= experts) return false;
+    return layer.expert_to_slot.empty() ? expert >= layer.cfg.gpu_resident_experts
+                                        : layer.expert_to_slot[expert] < 0;
+}
+
+}  // namespace
+
+int moe_stream_min_rows(const CostHardware& hw, size_t upload_bytes, size_t expert_stride,
+                        int top_k, int minimum_rows) {
+    const int floor = std::max(1, minimum_rows);
+    if (expert_stride && top_k > 0 && hw.pcie_h2d_gbps > 0 && hw.cpu_q4_gemv_gbps > 0) {
+        const double upload_ns = static_cast<double>(upload_bytes) / hw.pcie_h2d_gbps;
+        const double per_row_cpu_ns = static_cast<double>(top_k) * expert_stride / hw.cpu_q4_gemv_gbps;
+        // Require a 25% margin over the crossover so streaming strictly wins.
+        const double rows = upload_ns * 1.25 / per_row_cpu_ns;
+        if (rows < 65535.0) return std::max(floor, static_cast<int>(std::ceil(rows)));
+    }
+    return std::max(floor, 256);
+}
+
+CudaMoeWindow::CudaMoeWindow(CudaContext& ctx, const MoeWindowPlan& plan) : ctx_(ctx), plan_(plan) {}
+
+CudaMoeWindow::~CudaMoeWindow() { retire(); }
+
+bool CudaMoeWindow::ensure_allocated(CudaContext& ctx) {
+    if (disabled_) return false;
+    if (allocated_) return true;
+    driver_ = ctx.driver_context();
+    const CudaDeviceGuard guard(driver_, std::nothrow);
+
+    size_t pool_bytes = align_up(plan_.pool_bytes);
+    int windows = std::max(1, plan_.windows);
+    try {
+        pool_.init(pool_bytes);
+    } catch (const std::exception&) {
+        // VRAM tighter than planned: fall back to a single half-size window.
+        windows = 1;
+        pool_bytes = align_up(pool_bytes / 2);
+        try {
+            pool_.init(pool_bytes);
+        } catch (const std::exception&) {
+            disabled_ = true;
+            return false;
+        }
+    }
+    pool_bytes = pool_.capacity();
+    ring_half_ = pool_bytes / static_cast<size_t>(windows);
+    ring_half_ -= ring_half_ % kAlign;
+    if (cudaMallocHost(reinterpret_cast<void**>(&ring_), ring_half_ * windows) != cudaSuccess) {
+        ring_ = nullptr;
+        if (windows == 2 && cudaMallocHost(reinterpret_cast<void**>(&ring_), ring_half_) == cudaSuccess) {
+            windows = 1;
+        } else {
+            pool_.release();
+            disabled_ = true;
+            return false;
+        }
+    }
+    plan_.pool_bytes = pool_bytes;
+    plan_.windows = windows;
+
+    if (cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+        copy_stream_ = nullptr;
+        cudaFreeHost(ring_);
+        ring_ = nullptr;
+        pool_.release();
+        disabled_ = true;
+        return false;
+    }
+    const auto stream = ctx.stream();
+    for (int w = 0; w < windows; ++w) {
+        FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&upload_done_[w], cudaEventDisableTiming));
+        FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&compute_done_[w], cudaEventDisableTiming));
+        FUSIONRT_CUDA_CHECK(cudaEventRecord(upload_done_[w], stream));
+        FUSIONRT_CUDA_CHECK(cudaEventRecord(compute_done_[w], stream));
+    }
+    FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&decode_upload_done_, cudaEventDisableTiming));
+    FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&decode_done_, cudaEventDisableTiming));
+    FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&map_ready_, cudaEventDisableTiming));
+    FUSIONRT_CUDA_CHECK(cudaEventRecord(decode_upload_done_, stream));
+    FUSIONRT_CUDA_CHECK(cudaEventRecord(decode_done_, stream));
+    FUSIONRT_CUDA_CHECK(cudaEventRecord(map_ready_, stream));
+    events_recorded_ = true;
+    allocated_ = true;
+    return true;
+}
+
+void CudaMoeWindow::reset_pipeline() {
+    if (copy_stream_) cudaStreamSynchronize(copy_stream_);
+    pending_layer_ = -1;
+    next_window_ = 0;
+}
+
+void CudaMoeWindow::enter_stream(CudaContext& ctx) {
+    if (mode_ == Mode::Stream) return;
+    const CudaDeviceGuard guard(driver_, std::nothrow);
+    cudaStreamSynchronize(ctx.stream());
+    reset_pipeline();
+    mode_ = Mode::Stream;
+}
+
+void CudaMoeWindow::enter_resident(CudaContext& ctx) {
+    if (mode_ == Mode::Resident) return;
+    const CudaDeviceGuard guard(driver_, std::nothrow);
+    const auto stream = ctx.stream();
+    cudaStreamSynchronize(stream);
+    reset_pipeline();
+    // Invalidate every resident map so the previous prefill window contents are
+    // never read as cached experts. Rebuild is route-driven (lazy) from here.
+    for (auto& [index, state] : layers_) {
+        if (state.capacity <= 0 || !state.map.data) continue;
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(state.map.data, 0xFF,
+            static_cast<size_t>(state.layer->cfg.num_experts) * sizeof(int32_t), stream));
+        std::fill(state.slot_to_expert.begin(), state.slot_to_expert.end(), -1);
+        std::fill(state.expert_to_slot.begin(), state.expert_to_slot.end(), -1);
+        std::fill(state.last_use.begin(), state.last_use.end(), 0);
+    }
+    // The map memsets run on the compute stream; re-record decode_done_ so the
+    // copy stream's first admission waits for them before touching any slice.
+    FUSIONRT_CUDA_CHECK(cudaEventRecord(decode_done_, stream));
+    mode_ = Mode::Resident;
+}
+
+CudaMoeWindow::LayerState& CudaMoeWindow::register_layer(CudaContext& ctx, const CudaSparseMoELayer& layer) {
+    const int key = layer.model_layer_index;
+    auto it = layers_.find(key);
+    if (it != layers_.end()) return it->second;
+    LayerState state;
+    state.layer = &layer;
+    state.ordinal = static_cast<int>(layers_.size());
+    const int minimum = cuda_mmq_prefill_min_rows(ctx);
+    state.stride = streamed_expert_stride(layer, ctx, minimum, minimum);
+    const int experts = layer.cfg.num_experts;
+    state.expert_to_slot.assign(experts, -1);
+    if (state.stride && plan_.layer_count > 0 && state.ordinal < plan_.layer_count) {
+        const size_t begin = align_up(plan_.pool_bytes * state.ordinal / plan_.layer_count);
+        const size_t end = align_up(plan_.pool_bytes * (state.ordinal + 1) / plan_.layer_count);
+        const size_t map_bytes = align_up(static_cast<size_t>(experts) * sizeof(int32_t));
+        const size_t slice = end > begin + map_bytes ? end - begin - map_bytes : 0;
+        state.capacity = static_cast<int>(std::min<size_t>(slice / state.stride, INT_MAX));
+        if (state.capacity > 0) {
+            auto* base = static_cast<uint8_t*>(pool_.base()) + begin;
+            state.map = Tensor::make_contiguous({experts}, DType::I32, Backend::CUDA);
+            state.map.data = base;
+            std::array<size_t, 3> offsets{}, units{};
+            plane_layout(layer, state.capacity, offsets, units);
+            const std::array<const HostTensor*, 3> host{&layer.cpu_gate_up_w, &layer.cpu_up_w, &layer.cpu_down_w};
+            std::array<Tensor*, 3> views{&state.gate, &state.up, &state.down};
+            for (size_t i = 0; i < host.size(); ++i) {
+                const auto& d = host[i]->desc;
+                if (!d.ndim) continue;
+                *views[i] = Tensor::make_contiguous({state.capacity, d.shape[1], d.shape[2]}, d.dtype, Backend::CUDA);
+                views[i]->data = base + map_bytes + offsets[i];
+            }
+            state.slot_to_expert.assign(state.capacity, -1);
+            state.last_use.assign(state.capacity, 0);
+        }
+    }
+    return layers_.emplace(key, std::move(state)).first->second;
+}
+
+std::vector<int> CudaMoeWindow::cold_selection(const CudaSparseMoELayer& layer, int slots) const {
+    std::vector<int> selected;
+    if (slots <= 0) return selected;
+    const int host_first = host_first_expert(layer);
+    const int host_count = static_cast<int>(layer.cpu_down_w.desc.shape[0]);
+    for (int e = 0; e < layer.cfg.num_experts && static_cast<int>(selected.size()) < slots; ++e)
+        if (is_cold_expert(layer, e, host_first, host_count)) selected.push_back(e);
+    return selected;
+}
+
+void CudaMoeWindow::fill_stream_packet(CudaContext& ctx, const CudaSparseMoELayer& layer,
+                                       std::span<const int> experts, uint8_t* ring, int32_t* host_map) {
+    const int e_count = layer.cfg.num_experts;
+    const size_t map_bytes = align_up(static_cast<size_t>(e_count) * sizeof(int32_t));
+    const int slots = static_cast<int>(experts.size());
+    std::array<size_t, 3> offsets{}, units{};
+    plane_layout(layer, slots, offsets, units);
+    auto* ring_map = reinterpret_cast<int32_t*>(ring);
+    std::fill_n(ring_map, map_bytes / sizeof(int32_t), -1);
+    if (host_map) std::fill_n(host_map, e_count, -1);
+    const int host_first = host_first_expert(layer);
+    const std::array<const HostTensor*, 3> host{&layer.cpu_gate_up_w, &layer.cpu_up_w, &layer.cpu_down_w};
+    for (int slot = 0; slot < slots; ++slot) {
+        const int expert = experts[slot];
+        ring_map[expert] = slot;
+        if (host_map) host_map[expert] = slot;
+        for (size_t i = 0; i < host.size(); ++i) {
+            if (!units[i]) continue;
+            std::memcpy(ring + map_bytes + offsets[i] + static_cast<size_t>(slot) * units[i],
+                host[i]->bytes().data() + static_cast<size_t>(expert - host_first) * units[i], units[i]);
+        }
+    }
+}
+
+void CudaMoeWindow::enqueue_stream_upload(CudaContext& ctx, int window, size_t bytes) {
+    auto* device = static_cast<uint8_t*>(pool_.base()) + static_cast<size_t>(window) * ring_half_;
+    // The window's previous compute must finish before the copy stream overwrites it.
+    FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, compute_done_[window], 0));
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(device, ring_ + static_cast<size_t>(window) * ring_half_,
+                                        bytes, cudaMemcpyHostToDevice, copy_stream_));
+    FUSIONRT_CUDA_CHECK(cudaEventRecord(upload_done_[window], copy_stream_));
+}
+
+bool CudaMoeWindow::prefetch_next(CudaContext& ctx, int moe_index) {
+    if (plan_.windows < 2 || !allocated_) return false;
+    auto it = layers_.upper_bound(moe_index);
+    if (it == layers_.end()) it = layers_.begin();
+    if (it == layers_.end() || it->first == moe_index || !it->second.stride) return false;
+    const auto& next = it->second;
+    const size_t map_bytes = align_up(static_cast<size_t>(next.layer->cfg.num_experts) * sizeof(int32_t));
+    const int max_slots = static_cast<int>((ring_half_ - map_bytes) / next.stride);
+    auto selected = cold_selection(*next.layer, max_slots);
+    if (selected.empty()) return false;
+    std::array<size_t, 3> offsets{}, units{};
+    const size_t bytes = map_bytes + plane_layout(*next.layer, static_cast<int>(selected.size()), offsets, units);
+    const int window = next_window_;
+    // Ring half reuse: wait for the previous upload out of this half to drain.
+    FUSIONRT_CUDA_CHECK(cudaEventSynchronize(upload_done_[window]));
+    fill_stream_packet(ctx, *next.layer, selected, ring_ + static_cast<size_t>(window) * ring_half_, nullptr);
+    enqueue_stream_upload(ctx, window, bytes);
+    pending_layer_ = it->first;
+    return true;
+}
+
+bool CudaMoeWindow::stream_layer(CudaContext& ctx, const CudaSparseMoELayer& layer, int M, int minimum_rows,
+                                 std::span<const int32_t> ids, int32_t* host_map, const float* x,
+                                 const int32_t* device_ids, const float* weights, float* output,
+                                 bool add_to_output, MoeTraceWork* trace) {
+    if (!enabled() || ctx.moe_route_trace) return false;
+    cudaStreamCaptureStatus capture;
+    FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
+    if (capture != cudaStreamCaptureStatusNone) return false;
+    if (!ensure_allocated(ctx)) return false;
+    auto& state = register_layer(ctx, layer);
+    const int H = layer.cfg.hidden_size, I = layer.cfg.intermediate_size;
+    const int E = layer.cfg.num_experts, K = layer.cfg.top_k;
+    const size_t map_bytes = align_up(static_cast<size_t>(E) * sizeof(int32_t));
+    const auto decline = [&]() {
+        if (pending_layer_ == layer.model_layer_index) reset_pipeline();
+        return false;
+    };
+    if (!state.stride || ring_half_ <= map_bytes) return decline();
+    const int max_slots = static_cast<int>((ring_half_ - map_bytes) / state.stride);
+    auto selected = cold_selection(layer, max_slots);
+    const int min_rows = moe_stream_min_rows(ctx.cost_hardware(), ring_half_, state.stride, K, minimum_rows);
+    if (selected.empty() || M < min_rows) return decline();
+    const int slots = static_cast<int>(selected.size());
+
+    auto& arena = ctx.scratch_arena();
+    auto rewind = arena.scoped_rewind();
+    float* acc = nullptr;
+    if (add_to_output) {
+        const size_t out_bytes = static_cast<size_t>(M) * H * sizeof(float);
+        const size_t start = align_up(arena.used());
+        if (start > arena.capacity() || out_bytes > arena.capacity() - start) return decline();
+        acc = static_cast<float*>(arena.alloc(out_bytes));
+    }
+    int batch = M;
+    while (batch >= minimum_rows && !cuda_ops::moe_grouped_mmq_fits(arena, batch, H, I, K, slots)) batch /= 2;
+    if (batch < minimum_rows) return decline();
+
+    if (mode_ != Mode::Stream) enter_stream(ctx);
+    const int window = next_window_;
+    std::array<size_t, 3> offsets{}, units{};
+    const size_t bytes = map_bytes + plane_layout(layer, slots, offsets, units);
+    // host_map always reflects this call's deterministic selection.
+    std::fill_n(host_map, E, -1);
+    for (int slot = 0; slot < slots; ++slot) host_map[selected[slot]] = slot;
+    if (pending_layer_ == layer.model_layer_index) {
+        pending_layer_ = -1;  // upload already enqueued by the previous prefetch
+    } else {
+        if (pending_layer_ >= 0) reset_pipeline();
+        FUSIONRT_CUDA_CHECK(cudaEventSynchronize(upload_done_[window]));
+        fill_stream_packet(ctx, layer, selected, ring_ + static_cast<size_t>(window) * ring_half_, host_map);
+        enqueue_stream_upload(ctx, window, bytes);
+    }
+    const auto stream = ctx.stream();
+    FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(stream, upload_done_[window], 0));
+    auto* device = static_cast<uint8_t*>(pool_.base()) + static_cast<size_t>(window) * ring_half_;
+    const std::array<const HostTensor*, 3> host{&layer.cpu_gate_up_w, &layer.cpu_up_w, &layer.cpu_down_w};
+    std::array<Tensor, 3> gpu{};
+    for (size_t i = 0; i < host.size(); ++i) {
+        const auto& d = host[i]->desc;
+        if (!d.ndim) continue;
+        gpu[i] = Tensor::make_contiguous({slots, d.shape[1], d.shape[2]}, d.dtype, Backend::CUDA);
+        gpu[i].data = device + map_bytes + offsets[i];
+    }
+    float* dst = add_to_output ? acc : output;
+    const auto launch = [&](int begin, int count) {
+        const auto row = static_cast<size_t>(begin);
+        return cuda_ops::moe_grouped_mmq_f32(x + row * H, device_ids + row * K, weights + row * K,
+            reinterpret_cast<int32_t*>(device), gpu[0], gpu[1], gpu[2], dst + row * H,
+            count, H, I, K, E, layer.geglu, arena, stream, 0);
+    };
+    if (!launch(0, batch)) throw std::logic_error("Preflighted MoE window workspace no longer fits");
+    for (int begin = batch; begin < M; begin += batch)
+        if (!launch(begin, std::min(batch, M - begin)))
+            throw std::logic_error("Grouped MoE window tail exceeds its batch scratch");
+    if (add_to_output) cuda_ops::add_residual_f32(output, acc, output, M * H, stream);
+    FUSIONRT_CUDA_CHECK(cudaEventRecord(compute_done_[window], stream));
+    next_window_ = (window + 1) % plan_.windows;
+    prefetch_next(ctx, layer.model_layer_index);
+
+    if (trace) {
+        int64_t routes = 0;
+        std::vector<int> counts(E, 0);
+        for (int expert : ids) if (expert >= 0 && expert < E) ++counts[expert];
+        for (int expert : selected) routes += counts[expert];
+        trace->streamed_routes += routes;
+        trace->pcie_h2d_bytes += bytes;
+        trace->gpu_bytes += bytes - map_bytes + (add_to_output ? 3LL * M * H * sizeof(float) : 0) +
+            routes * ((7LL * H + 4LL * I) * sizeof(float) +
+                      2 * (row_nbytes(DType::Q8_1, H) + row_nbytes(DType::Q8_1, I)));
+    }
+    return true;
+}
+
+int CudaMoeWindow::admit_experts(CudaContext& ctx, LayerState& state, const CudaSparseMoELayer& layer,
+                                 std::span<const int32_t> ids, std::span<const float> route_weights,
+                                 MoeTraceWork* trace) {
+    const int E = layer.cfg.num_experts, K = layer.cfg.top_k;
+    const int host_first = host_first_expert(layer);
+    const int host_count = static_cast<int>(layer.cpu_down_w.desc.shape[0]);
+    const size_t stride = state.stride;
+    // Distinct routed cold experts that are not cached, with their route weight sum.
+    std::vector<std::pair<double, int>> misses;
+    for (int k = 0; k < K; ++k) {
+        const int e = ids[k];
+        if (e < 0 || e >= E || !is_cold_expert(layer, e, host_first, host_count)) continue;
+        if (state.expert_to_slot[e] >= 0) continue;
+        const double w = route_weights[k];
+        auto found = std::find_if(misses.begin(), misses.end(), [&](const auto& m) { return m.second == e; });
+        if (found != misses.end()) found->first += w;
+        else misses.emplace_back(w, e);
+    }
+    if (misses.empty()) return 0;
+    const double frac = select_moe_pcie_frac(ctx.cost_hardware(), static_cast<int>(misses.size()),
+                                             misses.size() * stride, ctx.moe_pcie_frac());
+    int admit = static_cast<int>(std::llround(frac * static_cast<double>(misses.size())));
+    admit = std::min(admit, static_cast<int>(misses.size()));
+    if (admit <= 0) return 0;
+    std::partial_sort(misses.begin(), misses.begin() + admit, misses.end(), std::greater{});
+    misses.resize(admit);
+
+    // Grow the pinned bounce ring to this layer's stride. Each bounce slot holds
+    // one expert's three projections packed at per-expert aligned offsets.
+    const CudaDeviceGuard guard(driver_, std::nothrow);
+    if (stride > bounce_stride_) {
+        if (copy_stream_) cudaStreamSynchronize(copy_stream_);
+        if (bounce_) { cudaFreeHost(bounce_); bounce_ = nullptr; }
+        for (auto& ev : bounce_ready_) if (ev) { cudaEventDestroy(ev); ev = nullptr; }
+        if (cudaMallocHost(reinterpret_cast<void**>(&bounce_), stride * bounce_ready_.size()) != cudaSuccess) {
+            bounce_ = nullptr;
+            bounce_stride_ = 0;
+            return 0;
+        }
+        bounce_stride_ = stride;
+        for (auto& ev : bounce_ready_) {
+            FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+            FUSIONRT_CUDA_CHECK(cudaEventRecord(ev, ctx.stream()));
+        }
+        bounce_cursor_ = 0;
+    }
+    // Current routes must not be evicted out from under this token's compute.
+    std::vector<int> routed(ids.begin(), ids.end());
+    const auto in_routes = [&](int e) { return std::find(routed.begin(), routed.end(), e) != routed.end(); };
+    const std::array<const HostTensor*, 3> host{&layer.cpu_gate_up_w, &layer.cpu_up_w, &layer.cpu_down_w};
+    std::array<size_t, 3> offsets{}, units{}, boff{};
+    plane_layout(layer, state.capacity, offsets, units);
+    size_t bcur = 0;
+    for (size_t i = 0; i < units.size(); ++i) { boff[i] = bcur; bcur += align_up(units[i]); }
+    auto* slice = static_cast<uint8_t*>(state.map.data);
+    const size_t slice_map_bytes = align_up(static_cast<size_t>(E) * sizeof(int32_t));
+    int admitted = 0;
+    // The previous token's gemv must finish reading the slices before overwrite.
+    FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, decode_done_, 0));
+    for (const auto& [weight, expert] : misses) {
+        int slot = -1;
+        for (int s = 0; s < state.capacity; ++s)
+            if (state.slot_to_expert[s] < 0) { slot = s; break; }
+        if (slot < 0) {
+            uint64_t oldest = UINT64_MAX;
+            for (int s = 0; s < state.capacity; ++s) {
+                const int e = state.slot_to_expert[s];
+                if (e >= 0 && !in_routes(e) && state.last_use[s] < oldest) { oldest = state.last_use[s]; slot = s; }
+            }
+        }
+        if (slot < 0) break;
+        const int bounce = bounce_cursor_++ % static_cast<int>(bounce_ready_.size());
+        FUSIONRT_CUDA_CHECK(cudaEventSynchronize(bounce_ready_[bounce]));
+        auto* staging = bounce_ + static_cast<size_t>(bounce) * stride;
+        for (size_t i = 0; i < host.size(); ++i) {
+            if (!units[i]) continue;
+            std::memcpy(staging + boff[i],
+                host[i]->bytes().data() + static_cast<size_t>(expert - host_first) * units[i], units[i]);
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(slice + slice_map_bytes + offsets[i] + static_cast<size_t>(slot) * units[i],
+                staging + boff[i], units[i], cudaMemcpyHostToDevice, copy_stream_));
+        }
+        FUSIONRT_CUDA_CHECK(cudaEventRecord(bounce_ready_[bounce], copy_stream_));
+        if (state.slot_to_expert[slot] >= 0) state.expert_to_slot[state.slot_to_expert[slot]] = -1;
+        state.slot_to_expert[slot] = expert;
+        state.expert_to_slot[expert] = slot;
+        state.last_use[slot] = ++clock_;
+        ++admitted;
+        if (trace) trace->pcie_h2d_bytes += stride;
+    }
+    return admitted;
+}
+
+bool CudaMoeWindow::decode_layer(CudaContext& ctx, const CudaSparseMoELayer& layer,
+                                 std::span<const int32_t> ids, std::span<const float> route_weights,
+                                 int32_t* host_map, const float* x, const int32_t* device_ids,
+                                 const float* weights, float* output, bool add_to_output, MoeTraceWork* trace) {
+    if (!enabled() || ctx.moe_route_trace) return false;
+    cudaStreamCaptureStatus capture;
+    FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
+    if (capture != cudaStreamCaptureStatusNone) return false;
+    if (!ensure_allocated(ctx)) return false;
+    auto& state = register_layer(ctx, layer);
+    const int H = layer.cfg.hidden_size, I = layer.cfg.intermediate_size;
+    const int E = layer.cfg.num_experts, K = layer.cfg.top_k;
+    if (!state.stride || state.capacity <= 0 || !state.map.data) return false;
+    if (mode_ != Mode::Resident) enter_resident(ctx);
+    const int host_first = host_first_expert(layer);
+    const int host_count = static_cast<int>(layer.cpu_down_w.desc.shape[0]);
+    // Evict experts promoted into the fixed pool so they are never double-counted.
+    bool map_changed = false;
+    for (int s = 0; s < state.capacity; ++s) {
+        const int e = state.slot_to_expert[s];
+        if (e >= 0 && !is_cold_expert(layer, e, host_first, host_count)) {
+            state.slot_to_expert[s] = -1;
+            state.expert_to_slot[e] = -1;
+            state.last_use[s] = 0;
+            map_changed = true;
+        }
+    }
+    // Ensure the pinned map bounce before any residency change so an admission
+    // is never left unpublished (which would strand routes on neither bus).
+    const size_t map_bytes = static_cast<size_t>(E) * sizeof(int32_t);
+    if (align_up(map_bytes) > map_bounce_bytes_) {
+        if (copy_stream_) cudaStreamSynchronize(copy_stream_);
+        if (map_bounce_) cudaFreeHost(map_bounce_);
+        map_bounce_ = nullptr;
+        map_bounce_bytes_ = 0;
+        if (cudaMallocHost(reinterpret_cast<void**>(&map_bounce_), align_up(map_bytes)) != cudaSuccess)
+            return false;
+        map_bounce_bytes_ = align_up(map_bytes);
+    }
+    const int admitted = admit_experts(ctx, state, layer, ids, route_weights, trace);
+    int gpu_routes = 0;
+    for (int k = 0; k < K; ++k) {
+        const int e = ids[k];
+        if (e >= 0 && e < E && state.expert_to_slot[e] >= 0) {
+            ++gpu_routes;
+            state.last_use[state.expert_to_slot[e]] = ++clock_;
+        }
+    }
+    std::copy_n(state.expert_to_slot.begin(), E, host_map);
+    // Publish the device map whenever residency changed (admission or eviction of
+    // a promoted expert), so the gemv and the fixed pool never double-count.
+    const bool publish = map_changed || admitted > 0;
+    if (publish) {
+        // The previous gemv reads the device map; drain it before the rewrite.
+        FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, decode_done_, 0));
+        FUSIONRT_CUDA_CHECK(cudaEventSynchronize(map_ready_));
+        std::memcpy(map_bounce_, state.expert_to_slot.data(), map_bytes);
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(state.map.data, map_bounce_, map_bytes,
+                                            cudaMemcpyHostToDevice, copy_stream_));
+        FUSIONRT_CUDA_CHECK(cudaEventRecord(map_ready_, copy_stream_));
+        FUSIONRT_CUDA_CHECK(cudaEventRecord(decode_upload_done_, copy_stream_));
+        if (trace) trace->pcie_h2d_bytes += static_cast<int64_t>(map_bytes);
+    }
+    if (gpu_routes == 0) return false;
+    const auto stream = ctx.stream();
+    if (publish) FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(stream, decode_upload_done_, 0));
+    auto& arena = ctx.scratch_arena();
+    auto rewind = arena.scoped_rewind();
+    Tensor scratch_inter = cuda_scratch(ctx, {K, I});
+    float* dst = output;
+    Tensor tail;
+    if (add_to_output) {
+        tail = cuda_scratch(ctx, {1, H});
+        dst = tail.ptr<float>();
+    }
+    cuda_ops::moe_indexed_swiglu_gemv(x, device_ids, state.gate.ptr(), state.gate.dtype,
+        state.up.data ? state.up.ptr() : nullptr, state.up.dtype, state.down.ptr(), state.down.dtype,
+        weights, dst, scratch_inter.ptr<float>(), H, I, K, state.capacity, stream, 0, layer.geglu,
+        nullptr, nullptr, state.map.ptr<int32_t>(), 1);
+    if (add_to_output) cuda_ops::add_residual_f32(output, dst, output, H, stream);
+    FUSIONRT_CUDA_CHECK(cudaEventRecord(decode_done_, stream));
+    if (trace) {
+        trace->streamed_routes += gpu_routes;
+        const int64_t per_expert = (state.gate.nbytes() + state.up.nbytes() + state.down.nbytes()) /
+            std::max(1, state.capacity);
+        trace->gpu_bytes += gpu_routes * (per_expert + (H + 2LL * I) * sizeof(float));
+    }
+    return true;
+}
+
+void CudaMoeWindow::retire() {
+    if (driver_) {
+        const CudaDeviceGuard guard(driver_, std::nothrow);
+        if (copy_stream_) cudaStreamSynchronize(copy_stream_);
+        cudaStreamSynchronize(ctx_.stream());
+        for (int w = 0; w < 2; ++w) {
+            if (upload_done_[w]) { cudaEventDestroy(upload_done_[w]); upload_done_[w] = nullptr; }
+            if (compute_done_[w]) { cudaEventDestroy(compute_done_[w]); compute_done_[w] = nullptr; }
+        }
+        for (auto& ev : bounce_ready_) if (ev) { cudaEventDestroy(ev); ev = nullptr; }
+        if (map_ready_) { cudaEventDestroy(map_ready_); map_ready_ = nullptr; }
+        if (decode_upload_done_) { cudaEventDestroy(decode_upload_done_); decode_upload_done_ = nullptr; }
+        if (decode_done_) { cudaEventDestroy(decode_done_); decode_done_ = nullptr; }
+        if (copy_stream_) { cudaStreamDestroy(copy_stream_); copy_stream_ = nullptr; }
+    }
+    if (ring_) { cudaFreeHost(ring_); ring_ = nullptr; }
+    if (bounce_) { cudaFreeHost(bounce_); bounce_ = nullptr; }
+    if (map_bounce_) { cudaFreeHost(map_bounce_); map_bounce_ = nullptr; }
+    map_bounce_bytes_ = 0;
+    bounce_stride_ = 0;
+    pool_.release();
+    layers_.clear();
+    allocated_ = false;
+    events_recorded_ = false;
+    pending_layer_ = -1;
+    next_window_ = 0;
+    driver_ = nullptr;
+}
+
+CudaMoeWindowPtr make_cuda_moe_window(CudaContext& ctx, const MoeWindowPlan& plan) {
+    if (!plan.pool_bytes || plan.layer_count <= 0) return {nullptr, +[](CudaMoeWindow*) {}};
+    return {new CudaMoeWindow(ctx, plan), +[](CudaMoeWindow* p) { delete p; }};
+}
+
+}  // namespace fusionrt
+#endif

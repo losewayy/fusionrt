@@ -1,5 +1,6 @@
 #include "cuda_placement.h"
 #include "cuda_memory_budget.h"
+#include "cuda_moe_window.h"
 #include "../core/cpu_moe.h"
 #include "../core/moe_residency.h"
 #include "fusionrt/cuda_kernels.h"
@@ -401,6 +402,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     };
     if (!expert_layers) {
         consider_native_panels(budget.expert_bytes);
+        ctx.attach_moe_window(make_cuda_moe_window(ctx, {}));
         return {{kv_bytes, 0}, make_report(0, 0, 0)};
     }
     // Explicit GPU slots were already charged in fixed_budget. Suballocating
@@ -412,6 +414,47 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         raw.cfg.gpu_experts = std::move(choice.gpu_experts);
     } else {
         for (const auto& layer : heat) choice.ranked_experts.push_back(layer.ranked_experts);
+    }
+
+    // Elastic MoE window: carve a dual-streaming pool out of the expert budget
+    // and re-plan the fixed resident prefix against the remainder. The same pool
+    // serves decode residency, so no VRAM sits idle between phases. Only the
+    // auto-owned arena placement reserves it; preflight/explicit overrides keep
+    // their requested bytes.
+    size_t window_pool = 0;
+    int window_count = 1, window_layers = 0;
+    const auto missing_bytes = [&](size_t& max_missing, int& layers) {
+        max_missing = 0;
+        layers = 0;
+        for (size_t i = 0; i < costs.size(); ++i) {
+            const auto& c = costs[i];
+            if (!c.experts) continue;
+            const int n = raw.cfg.gpu_experts[i];
+            if (n >= c.experts) continue;
+            ++layers;
+            size_t missing = 0;
+            for (const auto unit : c.expert_tensor_bytes) missing += unit * static_cast<size_t>(c.experts - n);
+            max_missing = std::max(max_missing, missing);
+        }
+    };
+    // The window only pays off when whole-layer MMQ streaming is viable: Q8
+    // activations plus measured PCIe/HBM bandwidths (the same preconditions
+    // streamed_expert_stride checks). Without them the pool could never stream,
+    // so reserving it would idle VRAM and displace fixed residents for nothing.
+    const auto& window_hw = ctx.cost_hardware();
+    const bool window_streamable = ctx.cpu_moe_q8() && window_hw.pcie_h2d_gbps > 0 && window_hw.hbm_bw_gbps > 0;
+    if (owns_arena && override_count < 0 && window_streamable) {
+        size_t max_missing = 0;
+        missing_bytes(max_missing, window_layers);
+        const size_t elastic = std::min(2 * max_missing, expert_budget * 2 / 5);
+        if (window_layers && max_missing && elastic >= max_missing && elastic < expert_budget) {
+            choice = select_moe_placement(costs, expert_budget - elastic, ctx.cost_hardware(), dispatch_us, heat, balanced);
+            raw.cfg.gpu_experts = choice.gpu_experts;
+            missing_bytes(max_missing, window_layers);
+            window_pool = std::min(2 * max_missing, elastic);
+            window_pool -= window_pool % 256;
+            window_count = window_pool >= 2 * max_missing ? 2 : 1;
+        }
     }
 
     size_t expert_gpu = 0, expert_cpu = 0;
@@ -430,9 +473,9 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             if (boundary < 0) ++full_prefix;
         } else if (boundary < 0) boundary = static_cast<int>(i);
     }
-    if (expert_gpu > expert_budget) throw std::invalid_argument("Requested GPU expert placement needs " +
-        std::to_string(expert_gpu) + " bytes, but the expert budget is " + std::to_string(expert_budget));
-    consider_native_panels(expert_budget - expert_gpu);
+    if (expert_gpu + window_pool > expert_budget) throw std::invalid_argument("Requested GPU expert placement needs " +
+        std::to_string(expert_gpu + window_pool) + " bytes, but the expert budget is " + std::to_string(expert_budget));
+    consider_native_panels(expert_budget - expert_gpu - window_pool);
     raw.cfg.moe.gpu_resident_experts = *std::max_element(raw.cfg.gpu_experts.begin(), raw.cfg.gpu_experts.end());
     std::clog << "MoE VRAM snapshot";
     log_memory();
@@ -440,7 +483,9 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
               << " graph_reserve_bytes=" << budget.graph_bytes
               << " graph_runtime_growth_bytes=" << budget.graph_growth_bytes
               << " expert_budget_bytes=" << expert_budget << " expert_gpu_bytes=" << expert_gpu
-              << " expert_cpu_bytes=" << expert_cpu << " margin_bytes=" << expert_budget - expert_gpu << '\n';
+              << " expert_cpu_bytes=" << expert_cpu << " margin_bytes=" << expert_budget - expert_gpu
+              << " window_pool_bytes=" << window_pool << " windows=" << (window_pool ? window_count : 0)
+              << " window_layers=" << window_layers << '\n';
     constexpr const char* names[] = {"uniform", "prefix", "prefix_boundary", "route_heat"};
     std::clog << "MoE placement gpu_resident_total=" << experts_gpu << " cpu_cold_total=" << experts_total - experts_gpu
               << " full_gpu_layers=" << full_layers << " full_gpu_prefix=" << full_prefix << " boundary_layer=" << boundary
@@ -455,7 +500,8 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     std::clog << " gpu_experts=";
     for (size_t i = 0; i < raw.cfg.gpu_experts.size(); ++i) std::clog << (i ? "," : "") << raw.cfg.gpu_experts[i];
     std::clog << '\n';
-    return {{kv_bytes, budget.graph_bytes}, make_report(expert_gpu, experts_total, experts_gpu)};
+    ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{window_pool, window_count, window_layers}));
+    return {{kv_bytes, budget.graph_bytes}, make_report(expert_gpu + window_pool, experts_total, experts_gpu)};
 }
 
 JsonObject cuda_placement_json(const CudaPlacementReport& report) {

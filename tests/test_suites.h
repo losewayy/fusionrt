@@ -40,6 +40,7 @@ void test_cuda_q2_k(CudaContext& ctx);
 #ifdef FUSIONRT_ENABLE_CUDA
 void test_cuda_weight_codecs(CudaContext& ctx);
 void test_cuda_streamed_codec_experts(CudaContext& ctx);
+void test_cuda_moe_window(CudaContext& ctx);
 #endif
 #ifdef FUSIONRT_ENABLE_CUDA
 void test_cuda_codec_int8(CudaContext& ctx);

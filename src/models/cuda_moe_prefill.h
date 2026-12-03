@@ -48,9 +48,14 @@ inline size_t streamed_expert_stride(const CudaSparseMoELayer& layer, const Cuda
     return gate && down && (!split || up) ? gate + up + down : 0;
 }
 
-// Bound both pinned memory and the temporary device weight window.
-inline int streamed_expert_capacity(const CudaSparseMoELayer& layer, size_t stride) {
-    constexpr size_t budget = 16 * 1024 * 1024;
+// Legacy scratch-arena staging cap, used when no elastic window is attached.
+inline constexpr size_t kStreamedExpertLegacyBudget = 16 * 1024 * 1024;
+
+// Bound both pinned memory and the temporary device weight window. The elastic
+// MoE window (cuda_moe_window.h) lifts this cap for large-T prefill; callers
+// without a window keep the conservative legacy budget.
+inline int streamed_expert_capacity(const CudaSparseMoELayer& layer, size_t stride,
+                                    size_t budget = kStreamedExpertLegacyBudget) {
     return stride && stride <= budget ? std::min<int>(static_cast<int>(layer.cpu_down_w.desc.shape[0]),
                                                        static_cast<int>(budget / stride)) : 0;
 }

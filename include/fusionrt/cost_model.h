@@ -789,4 +789,44 @@ inline ColdExpertPath select_cold_expert_path(const CostHardware& hw, size_t exp
     return select_cold_expert_path_by_time(hw, expert_bytes, cpu_ns);
 }
 
+// --- MoE large-T prefill batching and small-T dual-bus split ---
+
+inline constexpr int kMoePrefillUbatchMax = 4096;
+// Non-tileable per-token scratch (normalized input packet, router outputs and
+// the MoE output tile) at hidden sizes up to 4096. The grouped route workspace
+// and attention/GDN tiles shrink themselves to the remaining arena.
+inline constexpr size_t kMoePrefillResidentScratchPerToken = 32 * 1024;
+
+// Cold-expert MoE prefill rescans the whole host expert set once per ubatch.
+// Grow the block while the resident scratch stays safe; 4096 additionally
+// needs a roomy arena and a measured PCIe link so streaming stays the bound.
+inline int select_moe_prefill_ubatch(const CostHardware& hw, size_t layer_missing_bytes,
+                                     size_t scratch_budget, int max_seq) {
+    const int ceiling = std::min(max_seq, kMoePrefillUbatchMax);
+    if (!layer_missing_bytes || ceiling <= 512) return std::max(1, std::min(512, ceiling));
+    const bool roomy = scratch_budget >= size_t{512} * 1024 * 1024 && hw.pcie_h2d_gbps > 0;
+    for (const int candidate : {4096, 2048, 1024, 512}) {
+        if (candidate > ceiling || (candidate == 4096 && !roomy)) continue;
+        if (static_cast<size_t>(candidate) * kMoePrefillResidentScratchPerToken <= scratch_budget)
+            return candidate;
+    }
+    return std::max(1, std::min(512, ceiling));
+}
+
+// Fraction of a decode layer's cold-expert bytes moved over PCIe while the CPU
+// thread pool computes the rest. requested < 0 selects the conservative auto
+// policy; 0 disables the split; positive values are explicit ABBA overrides.
+inline double select_moe_pcie_frac(const CostHardware& hw, int cold_experts, size_t cold_bytes, double requested) {
+    if (requested == 0.0 || !cold_bytes || cold_experts <= 0) return 0.0;
+    if (requested > 0.0) return std::min(requested, 0.5);
+    if (cold_experts < 4 || !(hw.pcie_h2d_gbps > 0) || !(hw.cpu_q4_gemv_gbps > 0)) return 0.0;
+    const double bytes = static_cast<double>(cold_bytes);
+    const double frac = std::min(0.15, hw.pcie_h2d_gbps / (hw.pcie_h2d_gbps + hw.cpu_q4_gemv_gbps));
+    const double cpu_ns = bytes / hw.cpu_q4_gemv_gbps;
+    const double gpu_ns = frac * bytes / hw.pcie_h2d_gbps +
+        (frac * bytes) / std::max(1.0, hw.hbm_bw_gbps) + 2 * hw.pcie_latency_us * 1000;
+    const double split_ns = std::max(gpu_ns, (1.0 - frac) * cpu_ns);
+    return split_ns < cpu_ns ? frac : 0.0;
+}
+
 }  // namespace fusionrt

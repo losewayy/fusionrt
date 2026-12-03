@@ -739,6 +739,7 @@ CudaContext::~CudaContext() {
 
 void CudaContext::release_device_resources() noexcept {
     const CudaDeviceGuard device(context_, std::nothrow);
+    moe_window_.reset();  // drains its copy stream while the compute stream is alive
     if (stream_) (void)cudaStreamSynchronize(stream());
     if (moe_input_ready_) cudaEventDestroy(moe_input_ready_);
     if (l2_flush_buf_) cudaFree(l2_flush_buf_);

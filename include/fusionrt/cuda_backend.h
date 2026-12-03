@@ -24,6 +24,7 @@ namespace fusionrt {
 
 class CpuWorkers;
 class MoeRouteTrace;
+class CudaMoeWindow;
 struct CpuMoeWorkspace;
 
 struct CudaDeviceInfo {
@@ -204,6 +205,15 @@ public:
     void set_cpu_threads(int threads, bool spread_affinity = false);
     void set_cpu_moe_q8(bool enabled) { cpu_moe_q8_ = enabled; }
     bool cpu_moe_q8() const { return cpu_moe_q8_; }
+    // Elastic MoE window owned by the placement plan; type-erased deleter keeps
+    // the public header free of the src/models implementation.
+    CudaMoeWindow* moe_window() const { return moe_window_.get(); }
+    void attach_moe_window(std::unique_ptr<CudaMoeWindow, void (*)(CudaMoeWindow*)> window) {
+        moe_window_ = std::move(window);
+    }
+    // Decode dual-bus split: -1 = auto (cost-model gated), 0 = off, else 0..0.5.
+    double moe_pcie_frac() const { return moe_pcie_frac_; }
+    void set_moe_pcie_frac(double frac) { moe_pcie_frac_ = frac; }
     CpuWorkers& cpu_workers();
     CpuMoeWorkspace& cpu_moe_workspace();
 
@@ -261,6 +271,8 @@ private:
     std::unique_ptr<float, decltype(&cudaFreeHost)> moe_transfer_{nullptr, cudaFreeHost};
     size_t moe_transfer_bytes_ = 0;
     cudaEvent_t moe_input_ready_ = nullptr;
+    std::unique_ptr<CudaMoeWindow, void (*)(CudaMoeWindow*)> moe_window_{nullptr, +[](CudaMoeWindow*) {}};
+    double moe_pcie_frac_ = -1.0;
     int cpu_threads_ = 0;
     bool cpu_spread_affinity_ = false;
     bool cpu_moe_q8_ = true;

@@ -255,6 +255,7 @@ set(FUSIONRT_SOURCES
 if(FUSIONRT_ENABLE_CUDA)
     list(APPEND FUSIONRT_SOURCES
         src/models/cuda_dispatch.cpp
+        src/models/cuda_moe_window.cpp
         src/models/cuda_loader.cpp
         src/models/cuda_placement.cpp
         src/models/cuda_session.cpp
@@ -618,5 +619,7 @@ if(FUSIONRT_BUILD_TESTS)
     if(FUSIONRT_ENABLE_CUDA)
         add_test(NAME fusionrt_cuda_multimodal_cache COMMAND fusionrt_tests --cuda-multimodal-cache)
         set_tests_properties(fusionrt_cuda_multimodal_cache PROPERTIES LABELS gpu RUN_SERIAL TRUE TIMEOUT 180)
+        add_test(NAME fusionrt_cuda_moe_window COMMAND fusionrt_tests --cuda-moe-window)
+        set_tests_properties(fusionrt_cuda_moe_window PROPERTIES LABELS gpu RUN_SERIAL TRUE TIMEOUT 180)
     endif()
 endif()
