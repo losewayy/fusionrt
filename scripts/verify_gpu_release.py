@@ -101,6 +101,7 @@ def check_engine(engine, baseline, model, profile, report_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", required=True, choices=("wddm", "portable"))
+    parser.add_argument("--engine-build-dir", type=Path, help="Reconfigure, rebuild and test the engine in this directory")
     args = parser.parse_args()
     windows = args.mode == "wddm"
     if windows != (os.name == "nt") or not torch.cuda.is_available():
@@ -136,7 +137,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     exe_suffix = ".exe" if windows else ""
     shim_name = "fusionrt_attention_bench.dll" if windows else "libfusionrt_attention_bench.so"
-    build = out / "fusionrt"
+    build = args.engine_build_dir.resolve() if args.engine_build_dir else out / "fusionrt"
     compiler_build(root, build, arch, "-DFUSIONRT_ENABLE_CUDA=ON", "-DFUSIONRT_BUILD_ATTENTION_BENCH=ON",
                    f"-DFUSIONRT_ENABLE_VULKAN={'ON' if windows else 'OFF'}")
     compiler_build(inferpeak, out / "inferpeak", arch, "-DINFERPEAK_ENABLE_CUDA=ON", "-DINFERPEAK_ENABLE_VULKAN=OFF",
