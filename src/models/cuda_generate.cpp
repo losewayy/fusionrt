@@ -349,7 +349,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         std::array<double, 9> verify_ms{};
         auto* draft_sessions = history.draft;
         const size_t draft_ssm = draft_sessions ? draft_sessions->recurrent_bytes() : 0;
-        const size_t target_ssm = sessions_->recurrent_bytes();
+        // ReplaySSM verify never mutates the target state, so no snapshot is needed.
+        const bool replay_records = native_mtp && executor_->replay_records_active(*verify);
+        const size_t target_ssm = replay_records ? 0 : sessions_->recurrent_bytes();
         CudaArena snapshots;
         void* target_snapshot = nullptr;
         void* draft_snapshot = nullptr;
@@ -485,7 +487,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             }
 
             spec_proposed += proposed;
-            if (proposed > 0) sessions_->save_recurrent(ctx, target_snapshot);
+            if (proposed > 0 && target_snapshot) sessions_->save_recurrent(ctx, target_snapshot);
             const auto verify_start = time_verify ? std::chrono::steady_clock::now() :
                                                    std::chrono::steady_clock::time_point{};
             if (executor_->verify_cuda(ctx, input, start, use_fused, rows, row_ids, greedy,
@@ -544,9 +546,11 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     ngram_misses = 0;
                 }
             }
-            if (cancelled()) break;
             // The last emitted token is pending. Only earlier tokens belong to the live KV/SSM prefix.
             const int kept = start_pos + static_cast<int>(tokens.size()) - 1;
+            if (replay_records && proposed > 0)
+                executor_->fold_verified_recurrence(ctx, *verify, kept - start);
+            if (cancelled()) break;
             pos = start + proposed + 1;
             if (kept < pos) {
                 const auto rewind_start = auto_mtp_depth ? std::chrono::steady_clock::now() :
@@ -554,10 +558,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 sessions_->truncate(kept);
                 if (target_snapshot) {
                     sessions_->restore_recurrent(ctx, target_snapshot);
-                    if (!executor_->restore_verified_recurrence(ctx, *verify, kept - start, use_fused)) {
-                        executor_->execute_prefill_chunks(ctx, input.data(), kept - start, start,
-                            use_fused, nullptr, nullptr, reuse, false, {}, nullptr, nullptr, false, 0, nullptr, rope_offset);
-                    }
+                    executor_->execute_prefill_chunks(ctx, input.data(), kept - start, start,
+                        use_fused, nullptr, nullptr, reuse, false, {}, nullptr, nullptr, false, 0, nullptr, rope_offset);
                 }
                 if (auto_mtp_depth) {
                     if (target_snapshot) ctx.synchronize();

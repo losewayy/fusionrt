@@ -825,10 +825,12 @@ CudaExecutor::Request<CudaExecutor::Verify> CudaExecutor::begin_verify(
     return verify;
 }
 
-bool CudaExecutor::restore_verified_recurrence(CudaContext& ctx, const Verify& verify, int rows, bool use_fused) {
-    if (!verify.replay) return false;
-    verify.replay->restore(ctx, weights_, sessions_.gdn(), rows, use_fused);
-    return true;
+bool CudaExecutor::replay_records_active(const Verify& verify) const {
+    return verify.replay.has_value();
+}
+
+void CudaExecutor::fold_verified_recurrence(CudaContext& ctx, const Verify& verify, int columns) {
+    if (verify.replay) verify.replay->fold(ctx, weights_.gdn_layers(), sessions_.gdn(), columns);
 }
 
 bool CudaExecutor::can_use_cuda_graph() const {

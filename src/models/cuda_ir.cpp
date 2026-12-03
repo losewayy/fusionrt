@@ -713,7 +713,7 @@ void execute_ir_graph_cuda(
                 auto run_gdn = [&]() {
                     const auto index = static_cast<size_t>(node.layer_index);
                     if (index >= gdn_layers.size() || index >= gdn_states.size() ||
-                        (replay && index >= replay->projections.size()))
+                        (replay && index >= replay->layer_count()))
                         throw std::invalid_argument("Invalid CUDA recurrent layer index");
                     const auto& L = gdn_layers[index];
                     const auto& cfg = node.recurrent;
@@ -730,10 +730,9 @@ void execute_ir_graph_cuda(
                     if (replay && rows > 1) {
                         const std::array<int, 4> strides{g.values[node.inputs[0]].cols, g.values[node.inputs[1]].cols,
                             g.values[node.inputs[2]].cols, g.values[node.inputs[3]].cols};
-                        const std::array<const float*, 4> projections{qkv_p, z_p, a_p, b_p};
-                        replay->save(ctx, node.layer_index, rows, projections, {conv_dim, v_dim, nv, nv}, strides);
-                        GdnReplay::steps(ctx, L, state, projections, strides, gdn_out.ptr<float>(),
-                                         rows, node.norm_eps, use_fused);
+                        // Read-only verify: S0 stays intact; the accepted prefix is folded later.
+                        replay->record(ctx, index, L, state, rows, {qkv_p, z_p, a_p, b_p}, strides,
+                                       gdn_out.ptr<float>(), node.norm_eps);
                     } else if (rows == 1) {
                         if (use_fused) {
                             float* scratch = nullptr;
