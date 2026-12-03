@@ -658,7 +658,7 @@ __global__ void k_fused_gated_deltanet_step_tile(
 // ReplaySSM verify forward: one CTA per k-head group, read-only S0. Phase A stages the
 // W normalized q/k, convolved v and per-head decay/rate; phase B keeps each value column
 // in registers across the W columns and emits the gated readout plus compact records.
-template <int MAX_DK>
+template <int MAX_DK, bool BF16 = false>
 __global__ void k_gdn_verify_record(
     const float* __restrict__ qkv_proj, int qkv_stride,
     const float* __restrict__ z, int z_stride,
@@ -741,8 +741,8 @@ __global__ void k_gdn_verify_record(
         const int vh = tiled_value_heads ? r * nk + kh : kh * ratio + r;
         float s_reg[MAX_DK];
         if (tid < dv) {
-            const float* S0 = ssm_state + static_cast<int64_t>(vh) * dk * dv;
-            for (int i = 0; i < dk; ++i) s_reg[i] = S0[i * dv + tid];
+            const int64_t s_base = static_cast<int64_t>(vh) * dk * dv;
+            for (int i = 0; i < dk; ++i) s_reg[i] = gdn_state_load(ssm_state, s_base + i * dv + tid, BF16);
         }
         for (int t = 0; t < W; ++t) {
             const float g = g_sh[t * ratio + r], beta = beta_sh[t * ratio + r];
@@ -926,7 +926,7 @@ void gdn_verify_record_f32(
     const float* norm_w, const float* conv_state, const float* ssm_state,
     float* out, GdnReplayLayerView records,
     int W, int num_k_heads, int num_v_heads, int dk, int dv,
-    float eps, float q_scale, bool tiled_value_heads, int conv_kernel, cudaStream_t stream)
+    float eps, float q_scale, bool tiled_value_heads, int conv_kernel, cudaStream_t stream, bool bf16)
 {
     validate_gdn_shape(conv_kernel, dk, dv, num_k_heads, num_v_heads);
     if (W < 1 || W > 8) throw std::invalid_argument("GDN verify record width must be in [1, 8]");
@@ -935,28 +935,44 @@ void gdn_verify_record_f32(
     const size_t smem = (32 + 2 * static_cast<size_t>(W) * dk + static_cast<size_t>(W) * ratio * dv +
                          2 * static_cast<size_t>(W) * ratio) * sizeof(float);
     if (dk <= 64) {
-        k_gdn_verify_record<64><<<num_k_heads, threads, smem, stream>>>(
-            qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
-            A_log, dt_bias, norm_w, conv_state, ssm_state, out, records,
-            W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads);
+        if (bf16)
+            k_gdn_verify_record<64, true><<<num_k_heads, threads, smem, stream>>>(
+                qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
+                A_log, dt_bias, norm_w, conv_state, ssm_state, out, records,
+                W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads);
+        else
+            k_gdn_verify_record<64><<<num_k_heads, threads, smem, stream>>>(
+                qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
+                A_log, dt_bias, norm_w, conv_state, ssm_state, out, records,
+                W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads);
     } else {
-        k_gdn_verify_record<128><<<num_k_heads, threads, smem, stream>>>(
-            qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
-            A_log, dt_bias, norm_w, conv_state, ssm_state, out, records,
-            W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads);
+        if (bf16)
+            k_gdn_verify_record<128, true><<<num_k_heads, threads, smem, stream>>>(
+                qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
+                A_log, dt_bias, norm_w, conv_state, ssm_state, out, records,
+                W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads);
+        else
+            k_gdn_verify_record<128><<<num_k_heads, threads, smem, stream>>>(
+                qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
+                A_log, dt_bias, norm_w, conv_state, ssm_state, out, records,
+                W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads);
     }
 }
 
 void gdn_replay_fold_f32(
     float* conv_state, float* ssm_state, const GdnReplayLayerView& records,
     const int* commit_columns, int num_k_heads, int num_v_heads, int dk, int dv,
-    bool tiled_value_heads, int conv_kernel, cudaStream_t stream)
+    bool tiled_value_heads, int conv_kernel, cudaStream_t stream, bool bf16)
 {
     validate_gdn_shape(conv_kernel, dk, dv, num_k_heads, num_v_heads);
-    // FP32 state write-back today; Track 3 instantiates k_gdn_replay_fold<__nv_bfloat16>.
-    k_gdn_replay_fold<float><<<num_v_heads, dv, 0, stream>>>(
-        ssm_state, records.khat, records.delta, records.alpha, commit_columns,
-        num_k_heads, num_v_heads, dk, dv, tiled_value_heads);
+    if (bf16)
+        k_gdn_replay_fold<__nv_bfloat16><<<num_v_heads, dv, 0, stream>>>(
+            reinterpret_cast<__nv_bfloat16*>(ssm_state), records.khat, records.delta, records.alpha,
+            commit_columns, num_k_heads, num_v_heads, dk, dv, tiled_value_heads);
+    else
+        k_gdn_replay_fold<float><<<num_v_heads, dv, 0, stream>>>(
+            ssm_state, records.khat, records.delta, records.alpha, commit_columns,
+            num_k_heads, num_v_heads, dk, dv, tiled_value_heads);
     const int conv_dim = 2 * num_k_heads * dk + num_v_heads * dv;
     k_gdn_replay_conv_tail<<<(conv_dim + 255) / 256, 256, 0, stream>>>(
         conv_state, records.conv_record, commit_columns, conv_dim);

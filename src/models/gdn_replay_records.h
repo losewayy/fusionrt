@@ -56,7 +56,8 @@ struct GdnReplay {
             layer.dt_bias.ptr<float>(), layer.norm_w.ptr<float>(),
             state.convolution.ptr<float>(), state.recurrence.ptr<float>(), out, view(index),
             rows, c.num_k_heads, c.num_v_heads, c.head_k_dim, c.head_v_dim, eps, q_scale,
-            c.tiled_value_heads, c.conv_kernel_size, ctx.stream());
+            c.tiled_value_heads, c.conv_kernel_size, ctx.stream(),
+            state.recurrence.dtype == DType::BF16);
     }
 
     // Fold the first `columns` recorded columns into the live state. columns == 0 is a
@@ -70,10 +71,11 @@ struct GdnReplay {
                                             cudaMemcpyHostToDevice, ctx.stream()));
         for (size_t i = 0; i < layers.size(); ++i) {
             const auto& c = gdn_layers[i].cfg;
+            const bool bf16 = states[i].recurrence.dtype == DType::BF16;
             cuda_ops::gdn_replay_fold_f32(states[i].convolution.ptr<float>(),
                 states[i].recurrence.ptr<float>(), view(i), commit.ptr<int>(),
                 c.num_k_heads, c.num_v_heads, c.head_k_dim, c.head_v_dim,
-                c.tiled_value_heads, c.conv_kernel_size, ctx.stream());
+                c.tiled_value_heads, c.conv_kernel_size, ctx.stream(), bf16);
         }
     }
 };

@@ -331,9 +331,7 @@ void gdn_verify_record_f32(
     const float* norm_w, const float* conv_state, const float* ssm_state,
     float* out, GdnReplayLayerView records,
     int W, int num_k_heads, int num_v_heads, int dk, int dv,
-    float eps, float q_scale, bool tiled_value_heads, int conv_kernel, cudaStream_t stream);
-
-// Closed-form fold of the accepted prefix m=*commit_columns (m=0 is a strict no-op).
+    float eps, float q_scale, bool tiled_value_heads, int conv_kernel, cudaStream_t stream, bool bf16 = false);
 // FP32 accumulation throughout; state write-back uses a single RNE round to StateT
 // (FP32 today; Track 3 plugs in BF16 storage through the same template). Convolution
 // history becomes tail_{K-1}(source.conv || conv_record[0:m]). Graph-friendly: m is a
@@ -341,7 +339,7 @@ void gdn_verify_record_f32(
 void gdn_replay_fold_f32(
     float* conv_state, float* ssm_state, const GdnReplayLayerView& records,
     const int* commit_columns, int num_k_heads, int num_v_heads, int dk, int dv,
-    bool tiled_value_heads, int conv_kernel, cudaStream_t stream);
+    bool tiled_value_heads, int conv_kernel, cudaStream_t stream, bool bf16 = false);
 
 // Fusion 3: Fused Q/K RMSNorm (optional) + RoPE (full or partial) + KV Cache Append
 void fused_qk_norm_rope_kv_append_f32(
