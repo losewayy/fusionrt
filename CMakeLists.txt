@@ -134,9 +134,9 @@ if((MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64") OR
         set_source_files_properties(src/core/cpu_moe_avx512.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX512)
         set_source_files_properties(src/core/cpu_moe_avx512_vbmi.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX512)
     else()
-        # Preserve the same FP rounding after the integer dots in each SIMD
-        # path. GCC can otherwise contract different multiply/add pairs when
-        # the 256-bit and 512-bit loops have different layouts.
+        # Match the scalar and SIMD reductions even when the compiler's target
+        # enables FMA by default. Integer dot epilogues need the same rounding.
+        set_source_files_properties(src/core/cpu_moe.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
         set_source_files_properties(src/core/cpu_moe_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-ffp-contract=off")
         set_source_files_properties(src/core/cpu_moe_avx512.cpp PROPERTIES COMPILE_OPTIONS
             "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-ffp-contract=off")
