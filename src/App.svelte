@@ -98,7 +98,6 @@
   const shownRight = $derived(Math.min(rightWidth, maxRight))
   const maxLeft = $derived(Math.min(400, Math.max(minLeft, sideSpace - (showRight ? shownRight + splitterWidth : 0))))
   const statusLabel = $derived(!connected ? t.disconnected : runtime.phase === 'loading' ? t.loading : runtime.phase === 'ready' ? t.ready : runtime.phase === 'error' ? t.failed : t.idle)
-  const api = location.origin + '/v1'
 
   function clampSize(value: unknown, fallback: number, min: number, max: number) {
     return typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback
@@ -478,7 +477,7 @@
       </Alert.Root>
     {/if}
     {#if page === 'settings'}
-      <Settings {t} bind:locale bind:theme {library} {api} busy={pickerBusy || busy}
+      <Settings {t} bind:locale bind:theme {library} busy={pickerBusy || busy}
         back={() => (page = 'chat')} {browse} path={changePath} {scan} copy={toClipboard} quit={() => (quitOpen = true)} />
     {:else}
       <section class="conversation" aria-labelledby="model-heading">

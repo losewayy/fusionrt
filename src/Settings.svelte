@@ -7,9 +7,9 @@
   type PathKind = 'model' | 'directory' | 'profile'
   type Theme = 'system' | 'light' | 'dark'
   let {
-    t, locale = $bindable(), theme = $bindable(), library, api, busy, back, browse, path, scan, copy, quit,
+    t, locale = $bindable(), theme = $bindable(), library, busy, back, browse, path, scan, copy, quit,
   }: {
-    t: Copy; locale: Locale; theme: Theme; library?: Library; api: string; busy: boolean
+    t: Copy; locale: Locale; theme: Theme; library?: Library; busy: boolean
     back: () => void; browse: (kind: PathKind) => void
     path: (kind: PathKind, value: string, remove?: boolean) => Promise<boolean>
     scan: () => void; copy: (value: string) => void
@@ -17,6 +17,10 @@
   } = $props()
   let entry = $state('')
   let kind = $state<PathKind>('directory')
+  const apiAddresses = [
+    { label: 'openAIAddress', url: location.origin + '/v1' },
+    { label: 'anthropicAddress', url: location.origin },
+  ] as const
 
   async function add(event: SubmitEvent) {
     event.preventDefault()
@@ -78,7 +82,12 @@
     <section class="settings-section">
       <h2>{t.service}</h2>
       <dl class="service-settings">
-        <div><dt>{t.apiAddress}</dt><dd><code>{api}</code><Button variant="ghost" size="sm" onclick={() => copy(api)}><CopyIcon size={15} />{t.copy}</Button></dd></div>
+        {#each apiAddresses as { label, url } (label)}
+          <div>
+            <dt>{t[label]}</dt>
+            <dd><code>{url}</code><Button variant="ghost" size="sm" aria-label={t.copy + ' ' + t[label]} onclick={() => copy(url)}><CopyIcon size={15} />{t.copy}</Button></dd>
+          </div>
+        {/each}
         <div><dt>{t.enginePath}</dt><dd><code>{library?.engine || '—'}</code></dd></div>
       </dl>
       <Button size="sm" variant="outline" onclick={quit}>{t.quit}</Button>
