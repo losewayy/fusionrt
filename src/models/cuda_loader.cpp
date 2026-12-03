@@ -358,6 +358,7 @@ void CudaModelWeights::init_synthetic(CudaContext& ctx, uint64_t seed, const Cud
     ctx.synchronize();
     rebuild_ir();
     hooks.start_sessions(ctx.kv_dtype(), 0);
+    placement_.reset();
 }
 
 static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena, LoadedModelRaw& raw,
@@ -581,7 +582,7 @@ CudaArena& CudaModelWeights::select_load_arena(CudaContext& ctx, bool private_we
 
 bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std::string* err,
                             int max_seq_override, bool own_weights, CudaLoadSettings settings,
-                            const CudaLoadHooks& hooks) {
+                            const CudaLoadHooks& hooks, CudaPlacementReport* preflight) {
     LoadedModelRaw raw;
     if (!parse_gguf_model_raw(path, max_seq_override, raw, err)) return false;
     if (load_mtp_ && raw.mtp_projection.bytes().empty()) {
@@ -601,10 +602,14 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     fit_offload::Plan fit;
     auto* plan = auto_fit_ ? &fit : nullptr;
     std::vector<size_t> trunk_bytes(plan ? raw.cfg.num_layers : 0);
-    const auto budget = place_cuda_experts(ctx, raw, moe_gpu_experts_override_, settings.requested_kv_bytes,
-        settings.commitment_tokens, settings.slots, kv_dtype, resize,
+    const auto weight_placement = plan_cuda_placement(ctx, raw, moe_gpu_experts_override_, settings, kv_dtype, resize,
         settings.releasable_session_bytes + stage_.capacity() + (resize ? weights.capacity() : 0), placement,
-        settings.attached_device_bytes, settings.attached_resident_device_bytes, &pack_native, plan, trunk_bytes);
+        &pack_native, plan, trunk_bytes);
+    if (preflight) {
+        *preflight = weight_placement.report;
+        return true;
+    }
+    const auto budget = weight_placement.commitment;
     const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, pack_native, plan) : 0;
     ctx.synchronize();
     hooks.release_sessions();
@@ -648,6 +653,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     const bool borrow = resize && moe_gpu_experts_override_ < 0 && budget.kv_bytes && !mapped_moe_slots(cfg_.moe);
     hooks.start_sessions(kv_dtype, borrow ? moe_layers_.size() : 0);
     if (!private_weights && resize) ctx.owned_weight_end_ = weights.used();
+    placement_ = weight_placement.report;
     return true;
 }
 
@@ -670,10 +676,10 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     fit_offload::Plan fit;
     auto* plan = auto_fit_ ? &fit : nullptr;
     std::vector<size_t> trunk_bytes(plan ? raw.cfg.num_layers : 0);
-    const auto budget = place_cuda_experts(ctx, raw, moe_gpu_experts_override_, settings.requested_kv_bytes,
-        settings.commitment_tokens, settings.slots, kv_dtype, resize,
+    const auto weight_placement = plan_cuda_placement(ctx, raw, moe_gpu_experts_override_, settings, kv_dtype, resize,
         settings.releasable_session_bytes + stage_.capacity() + (resize ? weights.capacity() : 0), placement,
-        settings.attached_device_bytes, settings.attached_resident_device_bytes, nullptr, plan, trunk_bytes);
+        nullptr, plan, trunk_bytes);
+    const auto budget = weight_placement.commitment;
     const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, false, plan) : 0;
     ctx.synchronize();
     hooks.release_sessions();
@@ -704,6 +710,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     const bool borrow = resize && moe_gpu_experts_override_ < 0 && budget.kv_bytes && !mapped_moe_slots(cfg_.moe);
     hooks.start_sessions(kv_dtype, borrow ? moe_layers_.size() : 0);
     if (!private_weights && resize) ctx.owned_weight_end_ = weights.used();
+    placement_ = weight_placement.report;
     return true;
 }
 

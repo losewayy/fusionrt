@@ -2,6 +2,7 @@
 
 #include "cuda_weights.h"
 #include "model_loader.h"
+#include "fusionrt/json.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace fusionrt {
@@ -12,13 +13,19 @@ DType mla_weight_dtype(DType);
 bool mapped_moe_slots(const MoEConfig&);
 std::vector<MoeLayerHeat> load_moe_heat(std::span<const MoeLayerCost>, const MoEConfig&);
 
+struct CudaWeightPlacement {
+    CudaPlacementCommitment commitment;
+    CudaPlacementReport report;
+};
+
 size_t cuda_model_arena_bytes(const model_io::LoadedModelRaw&, const CostHardware&,
                              std::span<const int> placements = {}, bool pack_native = false,
                              const fit_offload::Plan* fit = nullptr, std::span<size_t> trunk_bytes = {});
-CudaPlacementCommitment place_cuda_experts(CudaContext&, model_io::LoadedModelRaw&, int override_count,
-    size_t requested_kv_bytes, int active_tokens, int slots, DType&, bool owns_arena, size_t reclaim_bytes,
-    MoePlacement&, size_t attached_device_bytes, size_t attached_resident_device_bytes,
-    bool* pack_native, fit_offload::Plan*, std::span<size_t> trunk_bytes);
+CudaWeightPlacement plan_cuda_placement(CudaContext&, model_io::LoadedModelRaw&, int override_count,
+    const CudaLoadSettings&, DType&, bool owns_arena, size_t reclaim_bytes,
+    MoePlacement&, bool* pack_native, fit_offload::Plan*, std::span<size_t> trunk_bytes);
+
+JsonObject cuda_placement_json(const CudaPlacementReport&);
 
 }  // namespace fusionrt
 #endif

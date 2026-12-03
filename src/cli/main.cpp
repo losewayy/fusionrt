@@ -12,6 +12,7 @@
 #include "fusionrt/cuda_backend.h"
 #include "../core/moe_route_trace.h"
 #include "../core/moe_residency.h"
+#include "../models/cuda_placement.h"
 #endif
 #ifdef FUSIONRT_ENABLE_VULKAN
 #include "fusionrt/vulkan_backend.h"
@@ -64,6 +65,7 @@ void print_usage(std::string_view command = {}) {
     if (show("serve")) std::cout << "fusionrt serve --model PATH [--host HOST] [--port N] [--max-seq N] [--slots N]\n"
         << "  [--backend cuda|vulkan] [--vk-device N] [--mmproj GGUF|--no-mmproj] [--image PATH]...\n"
         << "  CUDA: [--graph|--no-graph] [--block-diffusion] [--trace-moe-routes FILE]\n"
+        << "  CUDA GGUF: [--preflight] (report planned placement as JSON)\n"
         << placement << vulkan << elastic << speculative;
     if (show("inspect")) std::cout << "fusionrt inspect --model PATH [--max-seq N] [--device-memory [--mmproj GGUF|--no-mmproj]]\n"
         << "  CUDA placement flags require --device-memory.\n" << placement;
@@ -513,7 +515,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     std::optional<int> vk_device;
     std::optional<bool> graph;
     bool inspect_device = false, kv_dtype_specified = false, block_diffusion = false;
-    bool no_mmproj = false;
+    bool no_mmproj = false, preflight = false;
     [[maybe_unused]] bool elastic_vram = true;
     SamplingParams sampling;
     sampling.temperature = 0.7f;
@@ -544,6 +546,10 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         }
         if (cmd == "serve" && arg == "--block-diffusion") {
             block_diffusion = true;
+            continue;
+        }
+        if (cmd == "serve" && arg == "--preflight") {
+            preflight = true;
             continue;
         }
         if (cmd == "serve" && arg == "--spec-mtp") {
@@ -704,6 +710,8 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         return 0;
     }
     if (cmd == "serve") {
+        if (preflight && (backend != "cuda" || !is_gguf(path) || !speculative.draft_path.empty() || block_diffusion))
+            throw std::invalid_argument("--preflight requires CUDA GGUF without an external draft model or block diffusion");
         if (placement.fit_explicit && backend != "cuda") throw std::invalid_argument("--fit requires CUDA");
         if (backend != "cuda" && backend != "vulkan") throw std::invalid_argument("Unknown --backend: " + backend);
         if (vk_device && backend != "vulkan") throw std::invalid_argument("--vk-device requires the Vulkan backend");
@@ -759,7 +767,8 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     if (cmd != "serve" && (cmd != "inspect" || inspect_device)) profile.discover(argv[0]);
     if (cmd == "inspect" && inspect_device && mmproj.empty() && !no_mmproj)
         mmproj = cli::discover_auto_mmproj(path);
-    CudaContext ctx(0, 0, 256);
+    constexpr size_t scratch_mib = 256;
+    CudaContext ctx(0, 0, preflight ? 0 : scratch_mib);
     ctx.set_kv_dtype(kv_dtype);
     FusionModel model(placement.configure());
     model.set_num_slots(slots);
@@ -771,6 +780,12 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     serve_placement.apply(ctx, model);
     model.enable_native_mtp(speculative.mtp);
     configure_cuda_model_profile(ctx, model, profile, elastic_vram, graph);
+    if (preflight) {
+        const size_t attached_bytes = mmproj.empty() ? 0 : VisionEncoder::planned_weight_bytes(mmproj);
+        const auto report = model.preflight_cuda_gguf(ctx, path, max_seq, attached_bytes, scratch_mib << 20);
+        std::cout << JsonValue(cuda_placement_json(report)).dump(0) << '\n';
+        return 0;
+    }
     BpeTokenizer tokenizer;
     if (cmd != "inspect") load_tokenizer(tokenizer, path);
     auto draft = load_draft_model(ctx, tokenizer, speculative, max_seq);

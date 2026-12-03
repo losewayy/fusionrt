@@ -119,6 +119,9 @@ public:
     int cuda_max_active_tokens() const;
     DType cuda_kv_dtype() const;
     ModelMemory inspect_cuda(CudaContext& ctx);
+    CudaPlacementReport preflight_cuda_gguf(CudaContext& ctx, const std::string& path, int context,
+                                           size_t attached_device_bytes, size_t pending_scratch_bytes);
+    std::optional<CudaPlacementReport> cuda_placement() const;
     int prefill_batch_limit(CudaContext& ctx, bool verify = false) const;
 
     const std::vector<CudaDenseGQALayer>& dense_layers() const;

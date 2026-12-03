@@ -243,6 +243,20 @@ struct ModelMemory {
 };
 
 #ifdef FUSIONRT_ENABLE_CUDA
+struct CudaPlacementReport {
+    size_t device_budget_bytes = 0;
+    size_t required_device_bytes = 0;
+    size_t attached_device_bytes = 0;
+    int total_layers = 0;
+    int gpu_resident_layers = 0;
+    size_t host_streamed_weight_bytes = 0;
+    int total_experts = 0;
+    int gpu_resident_experts = 0;
+    DType kv_dtype = DType::F16;
+    int max_seq = 0;
+    int max_active_tokens = 0;
+};
+
 struct CudaDenseGQALayer {
     DenseGQAConfig cfg;
     int moe_index = -1;

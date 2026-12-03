@@ -105,9 +105,11 @@ fusionrt serve --model /path/to/model.gguf --slots 4
 # 4. 进阶用户手动关闭某项自动策略（例如纯 AR 对照、或纯文本不挂视觉）
 fusionrt serve --model /path/to/model.gguf --no-spec-mtp --no-mmproj
 
-# 5. 启动前毫秒级预检模型结构与显存分层规划
-fusionrt inspect --model /path/to/model.gguf --device-memory
+# 5. 启动前估算 CUDA GGUF 的显存与权重分层
+fusionrt serve --model /path/to/model.gguf --max-seq 32768 --kv-dtype k8v4 --preflight
 ```
+
+`serve --preflight` 用同一套加载配置和 CUDA 放置规划。命令读取模型结构、测量设备显存预算，输出 `fusionrt.placement.v1` JSON 后退出。结果反映预检当时的可用显存。加载成功后，`/health` 的 `placement` 字段提供实际采用的初始放置方案。
 
 ### Vulkan Q4_K INT8 预填充对照
 

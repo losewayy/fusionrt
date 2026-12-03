@@ -205,6 +205,27 @@ ModelMemory FusionModel::cuda_cache_memory() const {
     return sessions_->cache_memory();
 }
 
+CudaPlacementReport FusionModel::preflight_cuda_gguf(CudaContext& ctx, const std::string& path, int context,
+    size_t attached_device_bytes, size_t pending_scratch_bytes) {
+    const std::lock_guard lock(cuda_mutex_);
+    const auto runtime = ctx.lock_runtime();
+    if (cuda_context_id_) require_cuda_context(ctx);
+    const auto device = ctx.activate();
+    auto settings = sessions_->load_settings();
+    settings.attached_device_bytes = attached_device_bytes;
+    settings.pending_scratch_bytes = pending_scratch_bytes;
+    CudaPlacementReport report;
+    std::string error;
+    if (!weights_->load_gguf(ctx, path, &error, context, false, settings, {}, &report))
+        throw std::runtime_error("Error reading model for CUDA preflight: " + error);
+    return report;
+}
+
+std::optional<CudaPlacementReport> FusionModel::cuda_placement() const {
+    const std::lock_guard lock(cuda_mutex_);
+    return weights_->placement();
+}
+
 ModelMemory FusionModel::inspect_cuda(CudaContext& ctx) {
     const std::lock_guard lock(cuda_mutex_);
     const auto runtime = ctx.lock_runtime();

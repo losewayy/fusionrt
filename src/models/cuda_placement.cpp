@@ -132,13 +132,14 @@ size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
     return bytes;
 }
 
-CudaPlacementCommitment place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw, int override_count,
-                                 size_t requested_kv_bytes, int active_tokens, int slots,
-                                 DType& dtype, bool owns_arena, size_t reclaim_bytes, MoePlacement& choice,
-                                 size_t attached_device_bytes, size_t attached_resident_device_bytes,
-                                 bool* pack_native, fit_offload::Plan* fit,
-                                 std::span<size_t> trunk_bytes) {
+CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, int override_count,
+    const CudaLoadSettings& settings, DType& dtype, bool owns_arena, size_t reclaim_bytes,
+    MoePlacement& choice, bool* pack_native, fit_offload::Plan* fit, std::span<size_t> trunk_bytes) {
     const auto& d = raw.cfg.dense;
+    const auto requested_kv_bytes = settings.requested_kv_bytes;
+    const auto attached_device_bytes = settings.attached_device_bytes;
+    int active_tokens = settings.commitment_tokens;
+    const int slots = settings.slots;
     const auto requested_dtype = ctx.requested_kv_dtype();
     const bool mla = d.mla.latent_rank > 0;
     if (mla && requested_dtype && *requested_dtype != DType::F32 && *requested_dtype != DType::F16 &&
@@ -189,6 +190,10 @@ CudaPlacementCommitment place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw
         throw std::invalid_argument(std::string(dtype_name(dtype)) + " KV requires head dimensions divisible by 32");
     size_t kv_bytes = bytes_for(kv_page_bytes);
     session_bytes *= static_cast<size_t>(slots);
+    const auto active_capacity = [&]() {
+        return kv_page_bytes == 0 ? d.max_seq_len : static_cast<int>(std::min(
+            static_cast<size_t>(d.max_seq_len), kv_bytes / kv_page_bytes * kKvPageTokens));
+    };
     auto log_kv = [&] {
         if (kv_page_bytes && !kv_bytes)
             throw std::invalid_argument("KV budget requires one page of " + std::to_string(kv_page_bytes) +
@@ -197,8 +202,7 @@ CudaPlacementCommitment place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw
               << " kv_dtype=" << dtype_name(dtype)
               << " committed_bytes=" << kv_bytes
               << " page_table_and_state_bytes=" << session_bytes << " slots=" << slots
-              << " active_token_capacity=" << (kv_page_bytes == 0 ? static_cast<size_t>(d.max_seq_len) :
-                  std::min(static_cast<size_t>(d.max_seq_len), kv_bytes / kv_page_bytes * kKvPageTokens)) << '\n';
+                  << " active_token_capacity=" << active_capacity() << '\n';
     };
 
     raw.cfg.gpu_experts.assign(raw.layers.size(), 0);
@@ -207,14 +211,15 @@ CudaPlacementCommitment place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw
     // Live measurements include scratch and resident attachments; use known
     // allocations as a lower bound if residency reporting lags.
     const auto profile_headroom = memory.profile_headroom(ctx.device_profile().vram_total_mb, reclaim_bytes,
-        fit_offload::add(scratch, attached_resident_device_bytes));
+        fit_offload::add(scratch, settings.attached_resident_device_bytes));
     const bool profile_capped = profile_headroom.has_value();
     const size_t profile_limit = profile_headroom.value_or(memory.total);
     const auto headroom = memory.headroom(reclaim_bytes);
     auto static_reserve = memory.static_reserve(ctx.device_profile().elastic_vram);
+    const auto pending_device_bytes = fit_offload::add(attached_device_bytes, settings.pending_scratch_bytes);
     const auto model_budget_after_attachments = [&](size_t bytes) {
         const auto available = std::min(bytes, profile_limit);
-        return available - std::min(available, attached_device_bytes);
+        return available - std::min(available, pending_device_bytes);
     };
     auto effective = model_budget_after_attachments(headroom - std::min(headroom, static_reserve));
     // Runtime growth is already covered by the local cushion with live NVML,
@@ -231,7 +236,8 @@ CudaPlacementCommitment place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw
         std::clog << " wddm_residency_reserve_bytes=" << static_reserve
                   << " reclaimable_bytes=" << reclaim_bytes << " allocated_scratch_bytes=" << scratch
                   << " attached_device_bytes=" << attached_device_bytes
-                  << " attached_resident_device_bytes=" << attached_resident_device_bytes
+                  << " pending_scratch_bytes=" << settings.pending_scratch_bytes
+                  << " attached_resident_device_bytes=" << settings.attached_resident_device_bytes
                   << " profile_limit_bytes=" << profile_limit << " effective_budget_bytes=" << effective
                   << " runtime_reserve_bytes=" << runtime_reserve << " usable_bytes=" << available;
     };
@@ -367,15 +373,35 @@ CudaPlacementCommitment place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw
     if (!budget.fits) throw std::runtime_error("Model mandatory weights, KV commitment, and session state need " +
         std::to_string(fit_offload::add(fixed_budget, kv_bytes)) + " VRAM bytes, but the current budget is " +
         std::to_string(available));
+    size_t native_panel_bytes = 0;
     auto consider_native_panels = [&](size_t margin) {
         if (!pack_native || !owns_arena || (fit && fit->window_bytes) ||
             !cuda_ops::mxfp4_native_enabled() || !cuda_ops::mxfp4_native_supported()) return;
         const auto additional = cuda_model_arena_bytes(raw, ctx.cost_hardware(), {}, true, fit) - fixed;
         *pack_native = additional > 0 && additional <= margin;
+        if (*pack_native) native_panel_bytes = additional;
+    };
+    const auto make_report = [&](size_t expert_bytes, int expert_count, int resident_experts) {
+        const auto state_bytes = fit_offload::add(kv_bytes, fit_offload::add(budget.graph_bytes, budget.graph_growth_bytes));
+        const auto weight_bytes = fit_offload::add(owns_arena ? expert_bytes : 0, native_panel_bytes);
+        const auto required_bytes = fit_offload::add(overhead, fit_offload::add(state_bytes, weight_bytes));
+        return CudaPlacementReport{
+            .device_budget_bytes = fit_offload::add(available, attached_device_bytes),
+            .required_device_bytes = fit_offload::add(required_bytes, attached_device_bytes),
+            .attached_device_bytes = attached_device_bytes,
+            .total_layers = raw.cfg.num_layers,
+            .gpu_resident_layers = fit ? static_cast<int>(fit->resident_layers) : raw.cfg.num_layers,
+            .host_streamed_weight_bytes = all_fixed - fixed,
+            .total_experts = expert_count,
+            .gpu_resident_experts = resident_experts,
+            .kv_dtype = dtype,
+            .max_seq = d.max_seq_len,
+            .max_active_tokens = active_capacity(),
+        };
     };
     if (!expert_layers) {
         consider_native_panels(budget.expert_bytes);
-        return {kv_bytes, 0};
+        return {{kv_bytes, 0}, make_report(0, 0, 0)};
     }
     // Explicit GPU slots were already charged in fixed_budget. Suballocating
     // an already resident arena uses its own limit, not additional device bytes.
@@ -429,7 +455,24 @@ CudaPlacementCommitment place_cuda_experts(CudaContext& ctx, LoadedModelRaw& raw
     std::clog << " gpu_experts=";
     for (size_t i = 0; i < raw.cfg.gpu_experts.size(); ++i) std::clog << (i ? "," : "") << raw.cfg.gpu_experts[i];
     std::clog << '\n';
-    return {kv_bytes, budget.graph_bytes};
+    return {{kv_bytes, budget.graph_bytes}, make_report(expert_gpu, experts_total, experts_gpu)};
+}
+
+JsonObject cuda_placement_json(const CudaPlacementReport& report) {
+    return {
+        {"schema", "fusionrt.placement.v1"},
+        {"device_budget_bytes", static_cast<int64_t>(report.device_budget_bytes)},
+        {"required_device_bytes", static_cast<int64_t>(report.required_device_bytes)},
+        {"attached_device_bytes", static_cast<int64_t>(report.attached_device_bytes)},
+        {"total_layers", report.total_layers},
+        {"gpu_resident_layers", report.gpu_resident_layers},
+        {"host_streamed_weight_bytes", static_cast<int64_t>(report.host_streamed_weight_bytes)},
+        {"total_experts", report.total_experts},
+        {"gpu_resident_experts", report.gpu_resident_experts},
+        {"kv_dtype", dtype_name(report.kv_dtype)},
+        {"max_seq", report.max_seq},
+        {"max_active_tokens", report.max_active_tokens},
+    };
 }
 
 }  // namespace fusionrt

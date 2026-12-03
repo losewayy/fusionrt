@@ -14,6 +14,7 @@ struct CudaLoadSettings {
     int slots;
     size_t attached_device_bytes = 0;           // Pending allocations beyond this model.
     size_t attached_resident_device_bytes = 0;  // Count only against a separate profile cap.
+    size_t pending_scratch_bytes = 0;           // Startup scratch withheld during preflight.
 };
 
 struct CudaPlacementCommitment {
@@ -35,7 +36,7 @@ public:
 
     void init_synthetic(CudaContext&, uint64_t seed, const CudaLoadHooks&);
     bool load_gguf(CudaContext&, const std::string&, std::string*, int, bool,
-                   CudaLoadSettings, const CudaLoadHooks&);
+                   CudaLoadSettings, const CudaLoadHooks&, CudaPlacementReport* preflight = nullptr);
     bool load_safetensors(CudaContext&, const std::string&, std::string*, int, CudaLoadSettings,
                           const CudaLoadHooks&);
     void set_moe_gpu_experts(int count);
@@ -47,6 +48,7 @@ public:
     void set_device_profile(CudaContext&, const DeviceProfile&);
     void rebuild_ir();
     void inspect_cuda(CudaContext&, ModelMemory&) const;
+    const auto& placement() const { return placement_; }
     void enable_native_mtp(bool enabled) { load_mtp_ = enabled; }
     bool has_native_mtp() const { return mtp_.projection.data != nullptr; }
     bool recommended_cuda_graph() const;
@@ -87,6 +89,7 @@ private:
     MiniGraph raw_ir_graph_, fused_ir_graph_, preview_ir_graph_, preview_fused_ir_graph_;
     CudaArena& select_load_arena(CudaContext& ctx, bool private_weights, bool& resize);
     std::shared_ptr<int> weight_arena_owner_ = std::make_shared<int>(0);
+    std::optional<CudaPlacementReport> placement_;
     int moe_gpu_experts_override_ = -1;
     bool load_mtp_ = false;
     bool auto_fit_ = false;

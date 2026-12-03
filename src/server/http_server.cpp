@@ -3,6 +3,9 @@
 #include "inference_queue.h"
 #include "agent.h"
 #include "http_request.h"
+#ifdef FUSIONRT_ENABLE_CUDA
+#include "../models/cuda_placement.h"
+#endif
 
 #include <algorithm>
 #include <csignal>
@@ -435,6 +438,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
     auto refresh_health = [&] {
         auto health = backend.health();
         health["backend"] = backend.backend_name;
+        health["engine_version"] = FUSIONRT_VERSION;
         health["device"] = backend.device_name;
         health["vision"] = vision;
         health["block_diffusion"] = backend.diffusion_block != 0;
@@ -650,11 +654,13 @@ void serve_http(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tokeni
     };
     backend.validate_capacity = [&](int tokens) { model.validate_cuda_kv_capacity(tokens); };
     backend.reset_state = [&] { FUSIONRT_CUDA_CHECK(cudaSetDevice(ctx.info().device_id)); };
+    const auto placement = model.cuda_placement();
     backend.health = [&] {
         auto health = http::health_body(model_name, cfg, model.num_slots(), model.cuda_max_active_tokens(),
                                         model.cuda_cache_memory());
         health["kv_dtype_requested"] = ctx.requested_kv_dtype() ? dtype_name(*ctx.requested_kv_dtype()) : "auto";
         health["kv_dtype"] = dtype_name(model.cuda_kv_dtype());
+        if (placement) health["placement"] = cuda_placement_json(*placement);
         health["borrowed_expert_bytes"] = static_cast<int64_t>(model.cuda_borrowed_expert_bytes());
         int full_gpu = 0, resident = 0, slabs = 0;
         for (const auto& layer : model.moe_layers()) {
