@@ -852,6 +852,9 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     const auto preset_images = load_images(image_paths);
     std::unique_ptr<MoeRouteTrace> route_trace;
     if (!route_trace_path.empty()) route_trace = std::make_unique<MoeRouteTrace>(route_trace_path);
+    if (route_trace)
+        std::clog << "MoE route trace: collect offline heat with sampled decoding (request temp 1.0); "
+                     "greedy temp 0 loops fake high repeat-hit rates\n";
     ctx.moe_route_trace = route_trace.get();
     serve_http(ctx, model, tokenizer, model_filename(path), host, port, graph, vision.get(), preset_images,
                {speculative.ngram, draft.get(), speculative.draft_tokens, speculative.mtp, speculative.p_min,
@@ -1283,6 +1286,9 @@ int cmd_run(int argc, char** argv) {
         CudaMoeTiming moe_timing(trace_moe ? model.config().num_layers : 0);
         std::unique_ptr<MoeRouteTrace> route_trace;
         if (!route_trace_path.empty()) route_trace = std::make_unique<MoeRouteTrace>(route_trace_path);
+        if (route_trace && sampling.temperature == 0.0f)
+            std::clog << "MoE route trace: greedy decoding (temp 0) inflates repeat-hit rates; "
+                         "re-collect offline heat with --temp 1.0\n";
         ctx.moe_route_trace = route_trace.get();
         using Clock = std::chrono::steady_clock;
         Clock::time_point prev_token;

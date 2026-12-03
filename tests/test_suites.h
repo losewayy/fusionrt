@@ -29,6 +29,7 @@ void test_agent_protocols();
 void test_agent_reasoning();
 void test_device_profile_and_cost_model();
 void test_host_cache_budget();
+void test_moe_route_heat();
 #ifdef FUSIONRT_ENABLE_CUDA
 void test_cuda_fused_rmsnorm_linear(CudaContext& ctx);
 #endif

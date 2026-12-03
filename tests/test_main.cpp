@@ -66,6 +66,7 @@ int main(int argc, char** argv) {
         test_agent_reasoning();
         test_device_profile_and_cost_model();
         test_host_cache_budget();
+        test_moe_route_heat();
 #ifdef FUSIONRT_ENABLE_CUDA
         CudaContext cuda_ctx(0, 256, 512);
         if (cuda_ctx.device_profile().sm_count != cuda_ctx.info().multi_processor_count ||
