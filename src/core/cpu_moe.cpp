@@ -17,7 +17,7 @@
 #include <thread>
 #include <type_traits>
 
-#if defined(FUSIONRT_CPU_MOE_AVX2) && defined(_MSC_VER)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <intrin.h>
 #endif
 
@@ -141,10 +141,33 @@ void pin_worker(PhysicalCore core) {
 #endif
 }
 
+inline void cpu_pause() noexcept {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    __asm__ __volatile__("yield");
+#else
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+}
+
 }  // namespace
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 struct CpuWorkers::State {
 public:
+    // ~10 ms spin window on modern x86_64 (~65 cycles per PAUSE) bridges the
+    // GPU-resident layer prefix between tokens so the first cold MoE layer does
+    // not pay OS WaitOnAddress / CPU C-state wakeup latency, while still parking
+    // to 0% idle CPU within ~10 ms after generation finishes.
+    static constexpr int kWorkerSpinIters = 786432;
+    static constexpr int kMainSpinIters = 65536;
+
     State(int count, std::span<const PhysicalCore> cores) {
         workers_.reserve(count - 1);
         try {
@@ -154,13 +177,36 @@ public:
                     if (pin) pin_worker(core);
                     unsigned seen = 0;
                     for (;;) {
-                        generation_.wait(seen, std::memory_order_acquire);
-                        seen = generation_.load(std::memory_order_acquire);
+                        unsigned cur = generation_.load(std::memory_order_acquire);
+                        if (cur == seen) {
+                            for (int spin = 0; spin < kWorkerSpinIters; ++spin) {
+                                cpu_pause();
+                                cur = generation_.load(std::memory_order_acquire);
+                                if (cur != seen) break;
+                            }
+                        }
+                        while (cur == seen) {
+                            sleeping_workers_.fetch_add(1, std::memory_order_acq_rel);
+                            std::atomic_thread_fence(std::memory_order_seq_cst);
+                            cur = generation_.load(std::memory_order_acquire);
+                            if (cur != seen) {
+                                sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
+                                break;
+                            }
+                            generation_.wait(seen, std::memory_order_acquire);
+                            sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
+                            cur = generation_.load(std::memory_order_acquire);
+                        }
+                        seen = cur;
                         if (stopping_) return;
                         const auto rows = rows_;
                         const auto begin = i * rows / count, end = (i + 1) * rows / count;
                         if (begin < end) work_(job_, begin, end);
-                        if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) remaining_.notify_one();
+                        if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                            std::atomic_thread_fence(std::memory_order_seq_cst);
+                            if (main_sleeping_.load(std::memory_order_acquire))
+                                remaining_.notify_one();
+                        }
                     }
                 });
             }
@@ -193,16 +239,35 @@ public:
     int count() const { return static_cast<int>(workers_.size()) + 1; }
 
 private:
-    // Publish one job to all workers without serializing their wakeup on a mutex.
+    // Publish one job to all workers without serializing their wakeup on a mutex,
+    // and skip kernel WakeByAddressAll when workers are hot-spinning between layers.
     void publish() {
-        generation_.fetch_add(1, std::memory_order_release);
-        generation_.notify_all();
+        generation_.fetch_add(1, std::memory_order_acq_rel);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (sleeping_workers_.load(std::memory_order_acquire) > 0)
+            generation_.notify_all();
     }
 
     void wait() {
-        for (auto remaining = remaining_.load(std::memory_order_acquire); remaining != 0;
-             remaining = remaining_.load(std::memory_order_acquire))
+        int remaining = remaining_.load(std::memory_order_acquire);
+        if (remaining == 0) return;
+        for (int spin = 0; spin < kMainSpinIters; ++spin) {
+            cpu_pause();
+            remaining = remaining_.load(std::memory_order_acquire);
+            if (remaining == 0) return;
+        }
+        while (remaining != 0) {
+            main_sleeping_.store(true, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            remaining = remaining_.load(std::memory_order_acquire);
+            if (remaining == 0) {
+                main_sleeping_.store(false, std::memory_order_relaxed);
+                return;
+            }
             remaining_.wait(remaining, std::memory_order_acquire);
+            main_sleeping_.store(false, std::memory_order_relaxed);
+            remaining = remaining_.load(std::memory_order_acquire);
+        }
     }
 
     void stop() {
@@ -216,12 +281,15 @@ private:
     Work work_ = nullptr;
     int64_t rows_ = 0;
     bool stopping_ = false;
-    std::atomic<unsigned> generation_{0};
-    // Isolate the completion counter from the generation observed by parked workers.
-    [[maybe_unused]] std::byte generation_padding_[64 - sizeof(generation_)];
-    std::atomic<int> remaining_{0};
+    alignas(64) std::atomic<unsigned> generation_{0};
+    alignas(64) std::atomic<int> sleeping_workers_{0};
+    alignas(64) std::atomic<int> remaining_{0};
+    alignas(64) std::atomic<bool> main_sleeping_{false};
     std::vector<std::thread> workers_;
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 CpuWorkers::CpuWorkers(int threads, bool spread_affinity) {
     if (threads < 0) throw std::invalid_argument("Expected --threads >= 0");
@@ -940,14 +1008,15 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                 gate_up(job * inter + first, job * inter + std::min<int64_t>(first + gate_grain, inter));
                 if (std::atomic_ref(state[job].pending).fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     quantize_down_rows(job, job + 1);
-                    std::atomic_ref ready(state[job].ready);
-                    ready.store(1, std::memory_order_release);
-                    ready.notify_all();
+                    std::atomic_ref(state[job].ready).store(1, std::memory_order_release);
                 }
             }
             for (int j = 0; j < cold; ++j) {
                 std::atomic_ref ready(state[j].ready);
-                ready.wait(0, std::memory_order_acquire);
+                for (int spin = 0; ready.load(std::memory_order_acquire) == 0; ++spin) {
+                    if (spin < 4096) cpu_pause();
+                    else std::this_thread::yield();
+                }
                 std::atomic_ref cursor(state[j].down_cursor);
                 auto project = [&](auto dot, const auto* x) {
                     auto* dst = dots.data() + static_cast<size_t>(j) * hidden;

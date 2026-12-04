@@ -733,12 +733,6 @@ bool CudaMoeWindow::decode_layer(CudaContext& ctx, const CudaSparseMoELayer& lay
     const int E = layer.cfg.num_experts, K = layer.cfg.top_k;
     if (!state.stride || state.capacity <= 0 || !state.map.data) return false;
     if (mode_ != Mode::Resident) enter_resident(ctx);
-    if (resident_prepopulated_) {
-        // The async cache fill is ordered on the copy stream; make the compute
-        // stream wait once before the first gemv reads the freshly copied slices.
-        FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), decode_upload_done_, 0));
-        resident_prepopulated_ = false;
-    }
     const int host_first = host_first_expert(layer);
     const int host_count = static_cast<int>(layer.cpu_down_w.desc.shape[0]);
     // Evict experts promoted into the fixed pool so they are never double-counted.

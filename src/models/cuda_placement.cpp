@@ -525,7 +525,10 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             };
             const size_t current_scratch = ctx.scratch_arena().capacity();
             if (current_scratch > 0 && ctx.scratch_arena().used() == 0 && d.max_seq_len >= 2048) {
-                const size_t max_extra = (expert_budget - elastic) / 4;
+                // Keep decode-resident experts protected: cap extra prefill scratch
+                // at 1/16 of remaining expert budget (at most 256 MiB) so long-context
+                // ubatch growth does not evict whole GPU expert layers from decode.
+                const size_t max_extra = std::min((expert_budget - elastic) / 16, size_t{256} << 20);
                 for (const int target_rows : {4096, 2048}) {
                     if (target_rows > d.max_seq_len) continue;
                     const size_t need = prefill_scratch_bytes(target_rows);
