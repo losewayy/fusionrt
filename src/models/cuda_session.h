@@ -10,6 +10,17 @@ class CudaModelWeights;
 struct CudaLoadSettings;
 struct CudaPlacementCommitment;
 
+struct CudaQsaIndexerState {
+    Tensor pooled_k;    // [max_pools, idx_dim] F32
+    Tensor raw_tail_k;  // [block_tokens, idx_dim] F32
+};
+
+struct CudaQwen4ExpState {
+    Tensor ple_conv_state;               // [(K-1)*D, hc*H] F32 (aliased inside gdn_data)
+    std::vector<int32_t> ple_prev_tokens; // trailing (ngram_size - 1) tokens in oldest-first order
+    std::vector<CudaQsaIndexerState> qsa;
+};
+
 class CudaSessionManager {
 public:
     CudaSessionManager(const CudaModelWeights& weights, std::function<void()> invalidate_graph)
@@ -45,6 +56,8 @@ public:
     bool initialized() const { return cuda_slots_[0] != nullptr; }
     const std::vector<CudaKvView>& kv() const { return active().kv; }
     const std::vector<CudaGdnState>& gdn() const { return active().gdn; }
+    CudaQwen4ExpState& qwen4exp_state() { return active().qwen4exp; }
+    const CudaQwen4ExpState& qwen4exp_state() const { return active().qwen4exp; }
     size_t recurrent_bytes() const { return active().ssm_bytes; }
     void save_recurrent(CudaContext&, void* dst) const;
     void restore_recurrent(CudaContext&, const void* src);
@@ -117,6 +130,7 @@ private:
         std::vector<CudaKvView> kv;
         CudaKvPool::Table pages;
         std::vector<CudaGdnState> gdn;
+        CudaQwen4ExpState qwen4exp;
         void* gdn_data = nullptr;
         size_t ssm_bytes = 0;
         std::vector<GdnCheckpoint> checkpoints;

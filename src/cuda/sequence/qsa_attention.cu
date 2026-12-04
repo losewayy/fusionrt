@@ -10,6 +10,7 @@ namespace fusionrt::cuda_ops {
 namespace {
 
 constexpr int kQsaTopKMax = 64;
+constexpr int kQsaLargeTopKMax = 512;
 constexpr int kQsaIndexerThreads = 256;
 
 int qsa_round_threads(int dim) {
@@ -83,9 +84,121 @@ __device__ __forceinline__ bool qsa_better(float av, int ab, float bv, int bb) {
     return av > bv || (av == bv && ab < bb);
 }
 
+__global__ void k_qsa_indexer_topk_large(const float* __restrict__ index_q, const float* __restrict__ pooled_k,
+                                         float* __restrict__ score_scratch, int32_t* __restrict__ topk_blocks,
+                                         int index_heads, int index_dim, int total_blocks,
+                                         int start_pos, int top_k, float score_scale, bool relu_scores) {
+    const int m = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int nwarps = blockDim.x >> 5;
+
+    __shared__ float redv[32];
+    __shared__ int redb[32];
+    __shared__ int resb;
+    __shared__ int sel[kQsaLargeTopKMax];
+
+    const int q_pos = start_pos + m;
+    int eligible = q_pos / kQsaBlockTokens;
+    if (eligible > total_blocks) eligible = total_blocks;
+    int32_t* dst = topk_blocks + static_cast<int64_t>(m) * top_k;
+
+    if (eligible <= top_k) {
+        for (int i = tid; i < top_k; i += blockDim.x) dst[i] = i < eligible ? i : -1;
+        return;
+    }
+
+    const float* qrow = index_q + static_cast<int64_t>(m) * index_heads * index_dim;
+    float* scores = score_scratch + static_cast<int64_t>(m) * total_blocks;
+    for (int b = tid; b < eligible; b += blockDim.x) {
+        const float* krow = pooled_k + static_cast<int64_t>(b) * index_dim;
+        float acc = 0.0f;
+        for (int h = 0; h < index_heads; ++h) {
+            const float* qh = qrow + static_cast<int64_t>(h) * index_dim;
+            float dot = 0.0f;
+            for (int d = 0; d < index_dim; ++d) dot = fmaf(qh[d], krow[d], dot);
+            acc += relu_scores ? fmaxf(0.0f, dot) : dot;
+        }
+        scores[b] = acc * score_scale;
+    }
+    __syncthreads();
+
+    for (int r = 0; r < top_k; ++r) {
+        float best_v = -INFINITY;
+        int best_b = -1;
+        for (int b = tid; b < eligible; b += blockDim.x) {
+            const float s = scores[b];
+            if (qsa_better(s, b, best_v, best_b)) { best_v = s; best_b = b; }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+            const int ob = __shfl_down_sync(0xFFFFFFFFu, best_b, off);
+            if (qsa_better(ov, ob, best_v, best_b)) { best_v = ov; best_b = ob; }
+        }
+        if (lane == 0) { redv[wid] = best_v; redb[wid] = best_b; }
+        __syncthreads();
+        if (wid == 0) {
+            float v = lane < nwarps ? redv[lane] : -INFINITY;
+            int b = lane < nwarps ? redb[lane] : -1;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_down_sync(0xFFFFFFFFu, v, off);
+                const int ob = __shfl_down_sync(0xFFFFFFFFu, b, off);
+                if (qsa_better(ov, ob, v, b)) { v = ov; b = ob; }
+            }
+            if (lane == 0) resb = b;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            sel[r] = resb;
+            if (resb >= 0) scores[resb] = -INFINITY;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        for (int i = 1; i < top_k; ++i) {
+            const int key = sel[i];
+            int j = i - 1;
+            while (j >= 0 && sel[j] > key) { sel[j + 1] = sel[j]; --j; }
+            sel[j + 1] = key;
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < top_k; i += blockDim.x) dst[i] = sel[i];
+}
+
+__global__ void k_qsa_norm_rope_q(float* __restrict__ index_q, const float* __restrict__ norm_w,
+                                  int index_heads, int index_dim, int rope_dim, float eps,
+                                  float rope_theta, int start_pos) {
+    __shared__ float red[32];
+    const int row = blockIdx.x;  // m * index_heads + h
+    const int m = row / index_heads;
+    const int tid = threadIdx.x;
+    float* q = index_q + static_cast<int64_t>(row) * index_dim;
+    float sq = 0.0f;
+    for (int d = tid; d < index_dim; d += blockDim.x) sq += q[d] * q[d];
+    const float inv = rsqrtf(block_reduce_sum(sq, red) / static_cast<float>(index_dim) + eps);
+    for (int d = tid; d < index_dim; d += blockDim.x) q[d] = q[d] * inv * norm_w[d];
+    __syncthreads();
+    const int half = rope_dim >> 1;
+    const int pos = start_pos + m;
+    for (int p = tid; p < half; p += blockDim.x) {
+        const float freq = powf(rope_theta, -static_cast<float>(2 * p) / static_cast<float>(rope_dim));
+        float sn = 0.0f, cs = 0.0f;
+        sincosf(static_cast<float>(pos) * freq, &sn, &cs);
+        const float x0 = q[p], x1 = q[p + half];
+        q[p] = x0 * cs - x1 * sn;
+        q[p + half] = x0 * sn + x1 * cs;
+    }
+}
+
 __global__ void k_qsa_indexer_topk(const float* __restrict__ index_q, const float* __restrict__ pooled_k,
                                    int32_t* __restrict__ topk_blocks, int index_heads, int index_dim,
-                                   int total_blocks, int start_pos, int top_k, float score_scale) {
+                                   int total_blocks, int start_pos, int top_k, float score_scale,
+                                   bool relu_scores) {
     const int m = blockIdx.x;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -119,7 +232,9 @@ __global__ void k_qsa_indexer_topk(const float* __restrict__ index_q, const floa
             float acc = 0.0f;
             for (int h = 0; h < index_heads; ++h) {
                 const float* qh = qrow + static_cast<int64_t>(h) * index_dim;
-                for (int d = 0; d < index_dim; ++d) acc = fmaf(qh[d], krow[d], acc);
+                float dot = 0.0f;
+                for (int d = 0; d < index_dim; ++d) dot = fmaf(qh[d], krow[d], dot);
+                acc += relu_scores ? fmaxf(0.0f, dot) : dot;
             }
             const float score = acc * score_scale;
             if (qsa_better(score, b, best_v, best_b)) { best_v = score; best_b = b; }
@@ -281,16 +396,33 @@ void qsa_pool_index_keys_f32(const float* raw_index_k, float* pooled_k,
 void qsa_indexer_topk_f32(const float* index_q, const float* pooled_k,
                           int32_t* topk_blocks, int M, int index_heads, int index_dim,
                           int total_blocks, int start_pos, int top_k, float score_scale,
-                          cudaStream_t stream) {
+                          cudaStream_t stream, bool relu_scores, float* score_scratch) {
     if (M == 0) return;
     if (M < 0 || start_pos < 0) throw std::invalid_argument("QSA indexer requires M >= 0 and start_pos >= 0");
     if (index_heads <= 0 || index_dim <= 0) throw std::invalid_argument("QSA indexer requires positive head/dim");
     if (total_blocks < 0) throw std::invalid_argument("QSA indexer requires total_blocks >= 0");
-    if (top_k < 1 || top_k > kQsaTopKMax) throw std::invalid_argument("QSA indexer requires 1 <= top_k <= 64");
+    if (top_k < 1 || top_k > kQsaLargeTopKMax) throw std::invalid_argument("QSA indexer requires 1 <= top_k <= 512");
     if (!index_q || !pooled_k || !topk_blocks) throw std::invalid_argument("QSA indexer requires all buffers");
 
-    k_qsa_indexer_topk<<<M, kQsaIndexerThreads, 0, stream>>>(
-        index_q, pooled_k, topk_blocks, index_heads, index_dim, total_blocks, start_pos, top_k, score_scale);
+    if (top_k > kQsaTopKMax || score_scratch != nullptr) {
+        if (!score_scratch) throw std::invalid_argument("QSA indexer with top_k > 64 requires score_scratch");
+        k_qsa_indexer_topk_large<<<M, kQsaIndexerThreads, 0, stream>>>(
+            index_q, pooled_k, score_scratch, topk_blocks, index_heads, index_dim, total_blocks,
+            start_pos, top_k, score_scale, relu_scores);
+    } else {
+        k_qsa_indexer_topk<<<M, kQsaIndexerThreads, 0, stream>>>(
+            index_q, pooled_k, topk_blocks, index_heads, index_dim, total_blocks, start_pos,
+            top_k, score_scale, relu_scores);
+    }
+}
+
+void qsa_norm_rope_q_f32(float* index_q, const float* norm_w, int M, int index_heads,
+                         int index_dim, int rope_dim, float eps, float rope_theta,
+                         int start_pos, cudaStream_t stream) {
+    if (M <= 0) return;
+    const int threads = qsa_round_threads(index_dim);
+    k_qsa_norm_rope_q<<<M * index_heads, threads, 0, stream>>>(
+        index_q, norm_w, index_heads, index_dim, rope_dim, eps, rope_theta, start_pos);
 }
 
 void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_contig,
@@ -302,7 +434,7 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
     if (q_heads <= 0 || kv_heads <= 0 || q_heads % kv_heads != 0)
         throw std::invalid_argument("QSA GQA requires positive q_heads divisible by kv_heads");
     if (head_dim <= 0 || head_dim > 1024) throw std::invalid_argument("QSA GQA requires 1 <= head_dim <= 1024");
-    if (top_k < 1 || top_k > kQsaTopKMax) throw std::invalid_argument("QSA GQA requires 1 <= top_k <= 64");
+    if (top_k < 1 || top_k > kQsaLargeTopKMax) throw std::invalid_argument("QSA GQA requires 1 <= top_k <= 512");
     if (!q || !out || !topk_blocks) throw std::invalid_argument("QSA GQA requires q, out and topk_blocks");
     if (!kv_view.pages && (!k_contig || !v_contig))
         throw std::invalid_argument("QSA GQA requires contiguous K/V without a paged cache");
@@ -319,8 +451,12 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
     };
     if (!kv_view.pages) launch.template operator()<float>();
     else if (kv_view.dtype == DType::F16) launch.template operator()<half>();
+    else if (kv_view.dtype == DType::BF16) launch.template operator()<__nv_bfloat16>();
     else if (kv_view.dtype == DType::F32) launch.template operator()<float>();
-    else throw std::invalid_argument("QSA paged GQA supports only F32 or F16 KV caches");
+    else if (kv_view.dtype == DType::Q8_0) launch.template operator()<int8_t>();
+    else if (kv_view.dtype == DType::K8V4) launch.template operator()<uint8_t>();
+    else if (kv_view.dtype == DType::K4V4) launch.template operator()<KvQ4>();
+    else throw std::invalid_argument("QSA paged GQA unsupported KV dtype");
 }
 
 }  // namespace fusionrt::cuda_ops

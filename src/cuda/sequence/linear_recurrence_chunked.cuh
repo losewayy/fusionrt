@@ -533,7 +533,7 @@ template <bool Aligned>
 __global__ void k_gdn_prefill_gated_rmsnorm(
     const float* __restrict__ y_raw, const float* __restrict__ z, int z_stride,
     const float* __restrict__ norm_w, float* __restrict__ out,
-    int M, int nv, int dv, float eps)
+    int M, int nv, int dv, float eps, bool sigmoid_gate)
 {
     constexpr int ElementsPerWarp = 128;
     const int64_t row = static_cast<int64_t>(blockIdx.x) * kGdnGateWarps + threadIdx.x / 32;
@@ -561,8 +561,9 @@ __global__ void k_gdn_prefill_gated_rmsnorm(
         const int j = col + tile * ElementsPerWarp;
         if (j < dv) {
             const float4 y = values[tile], w = gdn_load4<Aligned>(norm_w + j), g = gdn_load4<Aligned>(gate + j);
-            const float4 x = make_float4((y.x * inv * w.x) * silu_f(g.x), (y.y * inv * w.y) * silu_f(g.y),
-                                         (y.z * inv * w.z) * silu_f(g.z), (y.w * inv * w.w) * silu_f(g.w));
+            auto act = [sigmoid_gate](float v) { return sigmoid_gate ? (1.0f / (1.0f + expf(-v))) : silu_f(v); };
+            const float4 x = make_float4((y.x * inv * w.x) * act(g.x), (y.y * inv * w.y) * act(g.y),
+                                         (y.z * inv * w.z) * act(g.z), (y.w * inv * w.w) * act(g.w));
             float* dst = out + offset + j;
             if constexpr (Aligned) {
                 *reinterpret_cast<float4*>(dst) = x;

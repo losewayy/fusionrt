@@ -4,6 +4,7 @@
 #include "model_loader.h"
 #include "../core/cpu_moe_repack.h"
 #include "../core/moe_residency.h"
+#include "../core/ngram_table.h"
 #include "fusionrt/repack.h"
 #include "fusionrt/cuda_kernels.h"
 
@@ -228,6 +229,7 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
 void CudaModelWeights::init_synthetic(CudaContext& ctx, uint64_t seed, const CudaLoadHooks& hooks) {
     mtp_ = {};
     gemma_inputs_ = {};
+    qwen4exp_ = {};
     hooks.release_sessions();
     // Synthetic models have no planned window; detach any window left over from
     // a previous model on a shared context so its dangling layers can never be
@@ -373,6 +375,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                                      HybridModelConfig& cfg_out,
                                      Tensor& tok_emb, Tensor& final_norm, Tensor& lm_head,
                                      GemmaLayerInputWeights<Tensor>& gemma_inputs,
+                                     CudaQwen4ExpWeights& qwen4exp,
                                      const CudaLoadHooks& hooks,
                                      std::vector<int>& layer_kinds, std::vector<size_t>& layer_indices,
                                      std::vector<CudaDenseGQALayer>& dense_layers,
@@ -388,9 +391,16 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
     const bool tied = raw.lm_head_w.bytes().empty();
     tok_emb = tied ? upload_cuda_matrix(ctx, resident_arena, raw.tok_embeddings, true) :
                     upload_cuda_weight(ctx, resident_arena, raw.tok_embeddings);
-    final_norm = upload_cuda_weight(ctx, resident_arena, raw.final_norm_w);
+    final_norm = raw.final_norm_w.bytes().empty() ? Tensor{} : upload_cuda_weight(ctx, resident_arena, raw.final_norm_w);
     lm_head = tied ? tok_emb : upload_cuda_matrix(ctx, resident_arena, raw.lm_head_w, true);
     gemma_inputs = {};
+    qwen4exp = {};
+    if (cfg_out.qwen4exp.enabled()) {
+        qwen4exp.output_hc_norm = upload_cuda_weight(ctx, resident_arena, raw.output_hc_norm);
+        qwen4exp.output_hc_down = upload_cuda_matrix(ctx, resident_arena, raw.output_hc_down, false, pack_native);
+        qwen4exp.output_hc_up = upload_cuda_matrix(ctx, resident_arena, raw.output_hc_up, false, pack_native);
+        qwen4exp.layers.resize(raw.layers.size());
+    }
     if (!raw.gemma_inputs.token_embeddings.bytes().empty()) {
         gemma_inputs.token_embeddings = upload_cuda_weight(ctx, resident_arena, raw.gemma_inputs.token_embeddings);
         gemma_inputs.projection = upload_cuda_matrix(ctx, resident_arena, raw.gemma_inputs.projection, false, pack_native);
@@ -416,8 +426,9 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         L.cfg.gpu_resident_experts = resident;
         L.cfg.intermediate_size = static_cast<int>(lr.experts_down.desc.shape[2]);
         L.geglu = !lr.router_scale.bytes().empty();
-        L.norm_w = upload_cuda_weight(ctx, arena, L.geglu ? lr.routed_norm :
-                                      lr.mlp_norm.bytes().empty() ? lr.attn_norm : lr.mlp_norm);
+        const auto& moe_norm_src = L.geglu ? lr.routed_norm :
+            lr.mlp_norm.bytes().empty() ? lr.attn_norm : lr.mlp_norm;
+        if (!moe_norm_src.bytes().empty()) L.norm_w = upload_cuda_weight(ctx, arena, moe_norm_src);
         L.router_w = upload_cuda_weight(ctx, arena, lr.router_w);
         if (L.geglu) L.router_scale = upload_cuda_weight(ctx, arena, lr.router_scale);
         if (!lr.shared_gate.bytes().empty()) L.shared_gate_w = upload_cuda_weight(ctx, arena, lr.shared_gate);
@@ -468,7 +479,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                 L.cfg.intermediate_size = static_cast<int>(lr.down.desc.shape[1]);
             }
             if (L.sliding_window == 0) L.rope_factors = rope_factors;
-            L.attn_norm_w = upload_cuda_weight(ctx, arena, lr.attn_norm);
+            if (!lr.attn_norm.bytes().empty()) L.attn_norm_w = upload_cuda_weight(ctx, arena, lr.attn_norm);
             if (!lr.attn_post_norm.bytes().empty()) L.attn_post_norm_w = upload_cuda_weight(ctx, arena, lr.attn_post_norm);
             if (!lr.ffn_post_norm.bytes().empty()) L.ffn_post_norm_w = upload_cuda_weight(ctx, arena, lr.ffn_post_norm);
             if (!lr.ple_gate.bytes().empty()) {
@@ -525,7 +536,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         } else if (lr.kind == 1) {
             CudaGatedDeltaNetLayer L;
             L.cfg = cfg_out.gdn;
-            L.attn_norm_w = upload_cuda_weight(ctx, arena, lr.attn_norm);
+            if (!lr.attn_norm.bytes().empty()) L.attn_norm_w = upload_cuda_weight(ctx, arena, lr.attn_norm);
             if (cfg_out.block_diffusion.block_size) {
                 // Preview needs QKV and Z without materializing the causal decay projections.
                 std::array<Tensor, 2> qkv_z, ab;
@@ -564,9 +575,73 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         } else {
             layer_indices.push_back(upload_moe(lr, arena));
         }
+        if (cfg_out.qwen4exp.enabled()) {
+            auto& q4l = qwen4exp.layers[i];
+            q4l.kind = lr.kind;
+            q4l.sub_index = layer_indices.back();
+            q4l.moe_index = lr.kind == 0 ? dense_layers[q4l.sub_index].moe_index
+                          : lr.kind == 1 ? gdn_layers[q4l.sub_index].moe_index
+                          : static_cast<int>(q4l.sub_index);
+            q4l.qsa_compress_ratio = lr.qsa_compress_ratio;
+            q4l.has_ple = lr.has_qwen4_ple;
+            q4l.hc_attn_norm = upload_cuda_weight(ctx, arena, lr.hc_attn_norm);
+            if (!lr.hc_attn_down_inject.bytes().empty()) q4l.hc_attn_down_inject = matrix(lr.hc_attn_down_inject);
+            if (!lr.hc_attn_down.bytes().empty()) q4l.hc_attn_down = matrix(lr.hc_attn_down);
+            q4l.hc_attn_up = matrix(lr.hc_attn_up);
+            if (!lr.hc_attn_inject.bytes().empty()) q4l.hc_attn_inject = matrix(lr.hc_attn_inject);
+            q4l.hc_ffn_norm = upload_cuda_weight(ctx, arena, lr.hc_ffn_norm);
+            if (!lr.hc_ffn_down_inject.bytes().empty()) q4l.hc_ffn_down_inject = matrix(lr.hc_ffn_down_inject);
+            if (!lr.hc_ffn_down.bytes().empty()) q4l.hc_ffn_down = matrix(lr.hc_ffn_down);
+            q4l.hc_ffn_up = matrix(lr.hc_ffn_up);
+            if (!lr.hc_ffn_inject.bytes().empty()) q4l.hc_ffn_inject = matrix(lr.hc_ffn_inject);
+            if (!lr.indexer_q_proj.bytes().empty()) {
+                q4l.qsa_index = qwen4exp.qsa_layer_count++;
+                q4l.indexer_q_proj = matrix(lr.indexer_q_proj);
+                q4l.indexer_q_norm = upload_cuda_weight(ctx, arena, lr.indexer_q_norm);
+                q4l.indexer_k_proj = matrix(lr.indexer_k_proj);
+                q4l.indexer_k_norm = upload_cuda_weight(ctx, arena, lr.indexer_k_norm);
+            }
+            if (lr.has_qwen4_ple) {
+                q4l.ple_key = matrix(lr.qwen4_ple_key);
+                q4l.ple_value = matrix(lr.qwen4_ple_value);
+                q4l.ple_norm_key = upload_cuda_weight(ctx, arena, lr.qwen4_ple_norm_key);
+                q4l.ple_norm_query = upload_cuda_weight(ctx, arena, lr.qwen4_ple_norm_query);
+                q4l.ple_norm_conv = upload_cuda_weight(ctx, arena, lr.qwen4_ple_norm_conv);
+                q4l.ple_conv1d = upload_cuda_weight(ctx, arena, lr.qwen4_ple_conv1d);
+            }
+        }
         // Bind device addresses once and populate their identical host layout
         // directly. Only execution copies the completed image into the window.
         if (streamed) stage.end_load_layer(ctx, i);
+    }
+    if (cfg_out.qwen4exp.enabled() && cfg_out.qwen4exp.has_ple()) {
+        const auto& q4 = cfg_out.qwen4exp;
+        Qwen4PleConfig pcfg;
+        pcfg.path = q4.ngram_table_path;
+        pcfg.data_offset = q4.ple_table_offset;
+        pcfg.row_count = q4.ple_table_rows;
+        pcfg.head_dim = q4.ple_head_dim;
+        pcfg.ngram_size = q4.ple_ngram_size;
+        pcfg.heads_per_ngram = q4.ple_heads_per_ngram;
+        pcfg.eos_token_id = q4.ple_eos_token_id;
+        pcfg.image_token_id = q4.ple_image_token_id;
+        pcfg.scale = q4.ple_scale;
+        pcfg.layer_multipliers = q4.ple_layer_multipliers;
+        pcfg.head_offsets = q4.ple_head_offsets;
+        pcfg.head_vocab_sizes = q4.ple_head_vocab_sizes;
+        pcfg.ram_budget_bytes = q4.ngram_ram_budget_bytes;
+        switch (q4.ple_table_dtype) {
+            case DType::IQ4_NL: pcfg.format = NgramRowFormat::IQ4_NL; break;
+            case DType::Q4_0: pcfg.format = NgramRowFormat::Q4_0; break;
+            case DType::F16: pcfg.format = NgramRowFormat::F16; break;
+            case DType::BF16: pcfg.format = NgramRowFormat::BF16; break;
+            case DType::F32: pcfg.format = NgramRowFormat::F32; break;
+            default: throw std::runtime_error("Unsupported qwen4exp PLE table dtype");
+        }
+        qwen4exp.ple_table = std::make_shared<Qwen4PleTable>(pcfg);
+        std::clog << "Qwen4Exp PLE table attached (rows=" << pcfg.row_count
+                  << ", head_dim=" << pcfg.head_dim << ", format=" << ngram_row_format_name(pcfg.format)
+                  << ", ram_lru_mib=" << (pcfg.ram_budget_bytes >> 20) << ")\n";
     }
     return true;
 }
@@ -641,7 +716,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     if (stage_.capacity()) std::clog << "Fit streaming async_h2d=" << stage_.overlaps() << '\n';
     CudaContext::WeightUploadBatch uploads(ctx);
     if (!upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
-                                    hooks,
+                                    qwen4exp_, hooks,
                                     layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
                                     placement.ranked_experts, pack_native, stage_, trunk_bytes, gdn_stages_)) {
         return false;
@@ -657,16 +732,26 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
         mtp_.head = raw.mtp_head.bytes().empty() ? lm_head_w_ : upload_cuda_matrix(ctx, weights, raw.mtp_head, true);
         mtp_.head_norm = raw.mtp_head_norm.bytes().empty() ?
             final_norm_w_ : upload_cuda_weight(ctx, weights, raw.mtp_head_norm);
-        hooks.allocate_mtp_seed(weights, cfg_.dense.hidden_size);
+        if (cfg_.qwen4exp.enabled()) {
+            qwen4exp_.mtp_hc_head_norm = upload_cuda_weight(ctx, weights, raw.mtp_hc_head_norm);
+            qwen4exp_.mtp_hc_head_down = upload_cuda_matrix(ctx, weights, raw.mtp_hc_head_down, false, pack_native);
+            qwen4exp_.mtp_hc_head_up = upload_cuda_matrix(ctx, weights, raw.mtp_hc_head_up, false, pack_native);
+        }
+        hooks.allocate_mtp_seed(weights, cfg_.qwen4exp.enabled()
+            ? cfg_.qwen4exp.residual_streams * cfg_.dense.hidden_size
+            : cfg_.dense.hidden_size);
         if (mtp_draft_head_mode_ > 0) {
             const auto& head_raw = !raw.mtp_head.bytes().empty() ? raw.mtp_head :
                                    !raw.lm_head_w.bytes().empty() ? raw.lm_head_w : raw.tok_embeddings;
             const auto head_dtype = head_raw.desc.dtype;
             const double bpw = 8.0 * dtype_type_size(head_dtype) / dtype_block_size(head_dtype);
+            const int64_t rows = head_raw.desc.shape[0], cols = head_raw.desc.shape[1];
+            const size_t q4_bytes = static_cast<size_t>(rows) * (static_cast<size_t>(cols) / 32) * dtype_type_size(DType::Q4_0);
+            const size_t aligned_used = detail::checked_align_up(weights.used(), size_t{256});
             const bool eligible = bpw > 4.5 &&
-                (mtp_draft_head_mode_ == 2 || !streams_weights());
+                (mtp_draft_head_mode_ == 2 || !streams_weights()) &&
+                aligned_used <= weights.capacity() && q4_bytes <= weights.capacity() - aligned_used;
             if (eligible) {
-                const int64_t rows = head_raw.desc.shape[0], cols = head_raw.desc.shape[1];
                 auto q4 = HostTensor::create({rows, cols}, DType::Q4_0);
                 auto f32 = HostTensor::create({1, cols}, DType::F32);
                 const size_t src_row_bytes = row_nbytes(head_dtype, cols);
@@ -750,7 +835,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     if (stage_.capacity()) std::clog << "Fit streaming async_h2d=" << stage_.overlaps() << '\n';
     CudaContext::WeightUploadBatch uploads(ctx);
     if (!upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
-                                    hooks,
+                                    qwen4exp_, hooks,
                                     layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
                                     placement.ranked_experts, false, stage_, trunk_bytes, gdn_stages_)) {
         return false;

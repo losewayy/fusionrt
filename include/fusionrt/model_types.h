@@ -73,6 +73,7 @@ struct GatedDeltaNetConfig {
     float rms_norm_eps = 1e-6f;
     DType weight_dtype = DType::F32;
     bool tiled_value_heads = false;
+    bool sigmoid_output_gate = false;
 };
 
 struct MoEConfig {
@@ -114,10 +115,31 @@ struct GdnPreviewWeights {
 
 struct Qwen4ExpConfig {
     int residual_streams = 1;       // 4 for qwen4exp HC streams
+    int hc_low_rank = 0;            // 256 for qwen4exp HC low-rank bottleneck
     int qsa_block_tokens = 4;       // 4-token micro-block index pooling
     int qsa_top_k = 0;              // shared Top-K complete micro-blocks
-    std::string ngram_table_path{}; // optional sidecar file for 51B n-gram PLE table
+    int indexer_head_count = 0;     // QSA indexer query heads
+    int indexer_key_length = 0;     // QSA indexer key/query head dim
+    int indexer_top_k = 0;          // QSA token budget (qsa_top_k * qsa_block_tokens)
+    std::vector<int> ple_layers{};  // Layers applying Qwen4Exp n-gram PLE
+    int ple_head_dim = 0;           // 128
+    int ple_ngram_size = 0;         // 3
+    int ple_heads_per_ngram = 0;    // 8
+    int ple_conv_kernel = 0;        // 4
+    int32_t ple_eos_token_id = 0;
+    int32_t ple_image_token_id = 0;
+    float ple_scale = 1.0f;
+    std::vector<uint64_t> ple_layer_multipliers{};
+    std::vector<uint64_t> ple_head_offsets{};
+    std::vector<uint64_t> ple_head_vocab_sizes{};
+    uint64_t ple_table_offset = 0;
+    uint64_t ple_table_rows = 0;
+    DType ple_table_dtype = DType::IQ4_NL;
+    std::string ngram_table_path{}; // split shard or sidecar file for n-gram PLE table
     size_t ngram_ram_budget_bytes = 256ull * 1024 * 1024;
+
+    bool enabled() const { return residual_streams > 1 && hc_low_rank > 0; }
+    bool has_ple() const { return !ple_layers.empty() && ple_head_dim > 0 && !ngram_table_path.empty(); }
 };
 
 struct HybridModelConfig {

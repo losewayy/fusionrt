@@ -629,6 +629,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     const auto weight_bytes = admit ? (gpu_gate_up_w.nbytes() + (gpu_up_w.data ? gpu_up_w.nbytes() : 0) +
                                         gpu_down_w.nbytes()) / base : 0;
     uint8_t* admission_staging = nullptr;
+    const bool prenormalized = norm_w.data == nullptr;
     Tensor x_norm, topk_idx, topk_w;
     if (cold_experts) {
         // Keep normalized activations and router outputs in one DMA packet
@@ -640,10 +641,18 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         x_norm.data = packet.data;
         topk_w.data = packet.ptr<float>() + x_norm.numel();
         topk_idx.data = topk_w.ptr<float>() + topk_w.numel();
+        if (prenormalized) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(x_norm.ptr(), x_in_out.ptr(), x_norm.nbytes(),
+                                                cudaMemcpyDeviceToDevice, stream));
+        } else {
+            cuda_ops::rmsnorm_f32(x_in_out.ptr<float>(), norm_w.ptr<float>(), x_norm.ptr<float>(), M, H, cfg.rms_norm_eps, stream);
+        }
+    } else if (prenormalized) {
+        x_norm = x_in_out;
     } else {
         x_norm = cuda_scratch(ctx, {M, H});
+        cuda_ops::rmsnorm_f32(x_in_out.ptr<float>(), norm_w.ptr<float>(), x_norm.ptr<float>(), M, H, cfg.rms_norm_eps, stream);
     }
-    cuda_ops::rmsnorm_f32(x_in_out.ptr<float>(), norm_w.ptr<float>(), x_norm.ptr<float>(), M, H, cfg.rms_norm_eps, stream);
     Tensor router_input = x_norm;
     if (router_scale.data) {
         router_input = cuda_scratch(ctx, {M, H});
@@ -948,11 +957,12 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         if (cfg.has_shared_expert) observed->gpu_bytes += shared_gate_up_w.nbytes() + shared_down_w.nbytes() +
             4 * moe_out.nbytes() + 6LL * M * cfg.shared_intermediate_size * sizeof(float);
     }
+    const bool add_residual = !router_scale.data && !prenormalized;
     if (cold_out.data) {
         cuda_ops::moe_merge_residual_f32(moe_out.ptr<float>(), cold_out.ptr<float>(), x_in_out.ptr<float>(),
-                                         M * H, !router_scale.data, stream);
+                                         M * H, add_residual, stream);
         if (observed) observed->gpu_bytes += cold_out.nbytes();
-    } else if (router_scale.data) {
+    } else if (!add_residual) {
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(x_in_out.ptr(), moe_out.ptr(), moe_out.nbytes(),
                                             cudaMemcpyDeviceToDevice, stream));
     } else {

@@ -25,6 +25,10 @@ __device__ __forceinline__ void gdn_state_store(float* state, int64_t idx, float
     else state[idx] = value;
 }
 
+__device__ __forceinline__ float gdn_out_gate_f(float z, bool sigmoid_gate) {
+    return sigmoid_gate ? (1.0f / (1.0f + expf(-z))) : silu_f(z);
+}
+
 // 1 CTA per k-head group (so conv_state for shared q/k channels is updated ONCE).
 // blockDim.x = dv (must be <= 256, multiple of 32 or >= dv).
 template <int MAX_DK, bool BF16 = false>
@@ -42,7 +46,7 @@ __global__ void k_fused_gated_deltanet_step(
     float* __restrict__ ssm_state,
     float* __restrict__ out,
     int num_k_heads, int num_v_heads, int dk, int dv,
-    float eps, float q_scale, bool tiled_value_heads)
+    float eps, float q_scale, bool tiled_value_heads, bool sigmoid_gate)
 {
     extern __shared__ float smem[];
     float* red_buf = smem;               // [32]
@@ -126,7 +130,7 @@ __global__ void k_fused_gated_deltanet_step(
         float y_inv = rsqrtf(block_reduce_sum(y_sq, red_buf) / static_cast<float>(dv) + eps);
         if (tid < dv) {
             float z_val = z[vh * dv + tid];
-            out[vh * dv + tid] = (y_j * y_inv * norm_w[tid]) * silu_f(z_val);
+            out[vh * dv + tid] = (y_j * y_inv * norm_w[tid]) * gdn_out_gate_f(z_val, sigmoid_gate);
         }
         __syncthreads();
     }
@@ -299,7 +303,7 @@ __global__ void k_gdn_decode_gated_norm(const float* __restrict__ y,
                                             const float* __restrict__ z,
                                             const float* __restrict__ norm_w,
                                             float* __restrict__ out,
-                                            int num_v_heads, int dv, float eps) {
+                                            int num_v_heads, int dv, float eps, bool sigmoid_gate) {
     __shared__ float smem[32];
     int vh = blockIdx.x;
     if (vh >= num_v_heads) return;
@@ -310,7 +314,7 @@ __global__ void k_gdn_decode_gated_norm(const float* __restrict__ y,
     for (int j = threadIdx.x; j < dv; j += blockDim.x) ss += yh[j] * yh[j];
     float inv = rsqrtf(block_reduce_sum(ss, smem) / static_cast<float>(dv) + eps);
     for (int j = threadIdx.x; j < dv; j += blockDim.x) {
-        oh[j] = (yh[j] * inv * norm_w[j]) * silu_f(zh[j]);
+        oh[j] = (yh[j] * inv * norm_w[j]) * gdn_out_gate_f(zh[j], sigmoid_gate);
     }
 }
 
@@ -328,7 +332,7 @@ __global__ void k_fused_gated_deltanet_prefill_r1(
     float* __restrict__ conv_state,
     float* __restrict__ ssm_state,
     float* __restrict__ out,
-    int M, int num_k_heads, int dk, float eps, float q_scale)
+    int M, int num_k_heads, int dk, float eps, float q_scale, bool sigmoid_gate)
 {
     extern __shared__ float smem[];
     float* red_buf = smem;       // [32]
@@ -419,7 +423,7 @@ __global__ void k_fused_gated_deltanet_prefill_r1(
         float y_inv = rsqrtf(block_reduce_sum(y_sq, red_buf) / static_cast<float>(dv) + eps);
         if (tid < dk) {
             float z_val = z[static_cast<int64_t>(m) * z_stride + q_ch];
-            out[static_cast<int64_t>(m) * q_dim + q_ch] = (y_j * y_inv * nw) * silu_f(z_val);
+            out[static_cast<int64_t>(m) * q_dim + q_ch] = (y_j * y_inv * nw) * gdn_out_gate_f(z_val, sigmoid_gate);
         }
         __syncthreads();
     }
@@ -449,7 +453,7 @@ __global__ void k_fused_gated_deltanet_prefill_generic(
     float* __restrict__ ssm_state,
     float* __restrict__ out,
     int M, int num_k_heads, int num_v_heads, int dk, int dv,
-    float eps, float q_scale, bool tiled_value_heads)
+    float eps, float q_scale, bool tiled_value_heads, bool sigmoid_gate)
 {
     extern __shared__ float smem[];
     float* red_buf = smem;
@@ -530,7 +534,7 @@ __global__ void k_fused_gated_deltanet_prefill_generic(
             float y_sq = (tid < dv) ? (y_j * y_j) : 0.0f;
             float y_inv = rsqrtf(block_reduce_sum(y_sq, red_buf) / static_cast<float>(dv) + eps);
             if (tid < dv) {
-                out_m[vh * dv + tid] = (y_j * y_inv * norm_w[tid]) * silu_f(zp_m[vh * dv + tid]);
+                out_m[vh * dv + tid] = (y_j * y_inv * norm_w[tid]) * gdn_out_gate_f(zp_m[vh * dv + tid], sigmoid_gate);
             }
             __syncthreads();
         }
@@ -552,7 +556,7 @@ __global__ void k_fused_gated_deltanet_step_tile(
     float* __restrict__ ssm_state,
     float* __restrict__ out,
     int num_k_heads, int num_v_heads, int dv,
-    float eps, float q_scale, bool tiled_value_heads)
+    float eps, float q_scale, bool tiled_value_heads, bool sigmoid_gate)
 {
     extern __shared__ float smem[];
     float* red_buf = smem;               // [32]
@@ -649,7 +653,7 @@ __global__ void k_fused_gated_deltanet_step_tile(
         for (int j = tid; j < dv; j += 128) y_sq += y_sh[j] * y_sh[j];
         float y_inv = rsqrtf(block_reduce_sum(y_sq, red_buf) / static_cast<float>(dv) + eps);
         for (int j = tid; j < dv; j += 128) {
-            out[vh * dv + j] = (y_sh[j] * y_inv * norm_w[j]) * silu_f(z[vh * dv + j]);
+            out[vh * dv + j] = (y_sh[j] * y_inv * norm_w[j]) * gdn_out_gate_f(z[vh * dv + j], sigmoid_gate);
         }
         __syncthreads();
     }
@@ -669,7 +673,7 @@ __global__ void k_gdn_verify_record(
     const float* __restrict__ norm_w,
     const float* __restrict__ conv_state, const float* __restrict__ ssm_state,
     float* __restrict__ out, GdnReplayLayerView rec,
-    int W, int nk, int nv, int dk, int dv, float eps, float q_scale, bool tiled_value_heads)
+    int W, int nk, int nv, int dk, int dv, float eps, float q_scale, bool tiled_value_heads, bool sigmoid_gate)
 {
     extern __shared__ float smem[];
     float* red = smem;
@@ -766,7 +770,7 @@ __global__ void k_gdn_verify_record(
             const float y_inv = rsqrtf(block_reduce_sum(y_sq, red) / static_cast<float>(dv) + eps);
             if (tid < dv) {
                 const float zv = z[static_cast<int64_t>(t) * z_stride + vh * dv + tid];
-                out[t * v_dim + vh * dv + tid] = (y * y_inv * norm_w[tid]) * silu_f(zv);
+                out[t * v_dim + vh * dv + tid] = (y * y_inv * norm_w[tid]) * gdn_out_gate_f(zv, sigmoid_gate);
             }
             __syncthreads();
         }
@@ -834,7 +838,7 @@ void fused_gated_deltanet_step_f32(
     const float* norm_w, float* conv_state, float* ssm_state, float* out,
     int num_k_heads, int num_v_heads, int dk, int dv,
     float eps, float q_scale, cudaStream_t stream, float* scratch, bool tiled_value_heads, int conv_kernel,
-    bool bf16_state)
+    bool bf16_state, bool sigmoid_output_gate)
 {
     validate_gdn_shape(conv_kernel, dk, dv, num_k_heads, num_v_heads);
     auto launch = [&]<bool BF16>() {
@@ -852,7 +856,7 @@ void fused_gated_deltanet_step_f32(
             k_gdn_decode_ssm<64, BF16><<<num_v_heads * kGdnDvSplits, 32 * kGdnDkWarps, 0, stream>>>(
                 scratch, alpha, beta, ssm_state, y, num_k_heads, num_v_heads, dv, tiled_value_heads);
         }
-        k_gdn_decode_gated_norm<<<num_v_heads, 128, 0, stream>>>(y, z, norm_w, out, num_v_heads, dv, eps);
+        k_gdn_decode_gated_norm<<<num_v_heads, 128, 0, stream>>>(y, z, norm_w, out, num_v_heads, dv, eps, sigmoid_output_gate);
         return;
     }
     if ((dk == 64 || dk == 128) && (dv % 32 == 0)) {
@@ -860,11 +864,11 @@ void fused_gated_deltanet_step_f32(
         if (dk == 64) {
             k_fused_gated_deltanet_step_tile<64, BF16><<<num_k_heads, 128, smem_bytes, stream>>>(
                 qkv_proj, z, a, b, conv_w, conv_bias, A_log, dt_bias, norm_w,
-                conv_state, ssm_state, out, num_k_heads, num_v_heads, dv, eps, q_scale, tiled_value_heads);
+                conv_state, ssm_state, out, num_k_heads, num_v_heads, dv, eps, q_scale, tiled_value_heads, sigmoid_output_gate);
         } else {
             k_fused_gated_deltanet_step_tile<128, BF16><<<num_k_heads, 128, smem_bytes, stream>>>(
                 qkv_proj, z, a, b, conv_w, conv_bias, A_log, dt_bias, norm_w,
-                conv_state, ssm_state, out, num_k_heads, num_v_heads, dv, eps, q_scale, tiled_value_heads);
+                conv_state, ssm_state, out, num_k_heads, num_v_heads, dv, eps, q_scale, tiled_value_heads, sigmoid_output_gate);
         }
         return;
     }
@@ -873,11 +877,11 @@ void fused_gated_deltanet_step_f32(
     if (dk <= 64) {
         k_fused_gated_deltanet_step<64, BF16><<<num_k_heads, threads, smem_bytes, stream>>>(
             qkv_proj, z, a, b, conv_w, conv_bias, A_log, dt_bias, norm_w,
-            conv_state, ssm_state, out, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads);
+            conv_state, ssm_state, out, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads, sigmoid_output_gate);
     } else {
         k_fused_gated_deltanet_step<128, BF16><<<num_k_heads, threads, smem_bytes, stream>>>(
             qkv_proj, z, a, b, conv_w, conv_bias, A_log, dt_bias, norm_w,
-            conv_state, ssm_state, out, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads);
+            conv_state, ssm_state, out, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads, sigmoid_output_gate);
     }
     };
     if (bf16_state) launch.template operator()<true>();
@@ -890,7 +894,8 @@ void unfused_gated_deltanet_step_f32(
     const float* norm_w, float* conv_state, float* ssm_state, float* out,
     float* scratch_qkv, float* scratch_y,
     int num_k_heads, int num_v_heads, int dk, int dv,
-    float eps, float q_scale, cudaStream_t stream, bool tiled_value_heads, int conv_kernel, bool bf16_state)
+    float eps, float q_scale, cudaStream_t stream, bool tiled_value_heads, int conv_kernel, bool bf16_state,
+    bool sigmoid_output_gate)
 {
     validate_gdn_shape(conv_kernel, dk, dv, num_k_heads, num_v_heads);
     int q_dim = num_k_heads * dk;
@@ -916,7 +921,7 @@ void unfused_gated_deltanet_step_f32(
 
     int out_threads = std::min(256, std::max(32, ((dv + 31) / 32) * 32));
     k_gdn_decode_gated_norm<<<num_v_heads, out_threads, 0, stream>>>(
-        scratch_y, z, norm_w, out, num_v_heads, dv, eps);
+        scratch_y, z, norm_w, out, num_v_heads, dv, eps, sigmoid_output_gate);
 }
 
 void gdn_verify_record_f32(
@@ -926,7 +931,8 @@ void gdn_verify_record_f32(
     const float* norm_w, const float* conv_state, const float* ssm_state,
     float* out, GdnReplayLayerView records,
     int W, int num_k_heads, int num_v_heads, int dk, int dv,
-    float eps, float q_scale, bool tiled_value_heads, int conv_kernel, cudaStream_t stream, bool bf16)
+    float eps, float q_scale, bool tiled_value_heads, int conv_kernel, cudaStream_t stream, bool bf16,
+    bool sigmoid_output_gate)
 {
     validate_gdn_shape(conv_kernel, dk, dv, num_k_heads, num_v_heads);
     if (W < 1 || W > 8) throw std::invalid_argument("GDN verify record width must be in [1, 8]");
@@ -939,23 +945,23 @@ void gdn_verify_record_f32(
             k_gdn_verify_record<64, true><<<num_k_heads, threads, smem, stream>>>(
                 qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
                 A_log, dt_bias, norm_w, conv_state, ssm_state, out, records,
-                W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads);
+                W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads, sigmoid_output_gate);
         else
             k_gdn_verify_record<64><<<num_k_heads, threads, smem, stream>>>(
                 qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
                 A_log, dt_bias, norm_w, conv_state, ssm_state, out, records,
-                W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads);
+                W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads, sigmoid_output_gate);
     } else {
         if (bf16)
             k_gdn_verify_record<128, true><<<num_k_heads, threads, smem, stream>>>(
                 qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
                 A_log, dt_bias, norm_w, conv_state, ssm_state, out, records,
-                W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads);
+                W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads, sigmoid_output_gate);
         else
             k_gdn_verify_record<128><<<num_k_heads, threads, smem, stream>>>(
                 qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
                 A_log, dt_bias, norm_w, conv_state, ssm_state, out, records,
-                W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads);
+                W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads, sigmoid_output_gate);
     }
 }
 
@@ -995,7 +1001,7 @@ int fused_gated_deltanet_prefill_f32(
     const float* norm_w, float* conv_state, float* ssm_state, float* out,
     int M, int num_k_heads, int num_v_heads, int dk, int dv,
     float eps, float q_scale, cudaStream_t stream, float* scratch, size_t scratch_floats, bool tiled_value_heads, int conv_kernel, int sm_count,
-    bool bf16_state)
+    bool bf16_state, bool sigmoid_output_gate)
 {
     validate_gdn_shape(conv_kernel, dk, dv, num_k_heads, num_v_heads);
     if (M <= 0) return 0;
@@ -1049,7 +1055,7 @@ int fused_gated_deltanet_prefill_f32(
         const bool aligned = addresses % alignof(float4) == 0 && z_stride % 4 == 0;
         auto launch_gate = [&]<bool Aligned>() {
             k_gdn_prefill_gated_rmsnorm<Aligned><<<static_cast<unsigned>(gate_blocks), kGdnGateWarps * 32, 0, stream>>>(
-                values, z, z_stride, norm_w, out, M, nv, dv, eps);
+                values, z, z_stride, norm_w, out, M, nv, dv, eps, sigmoid_output_gate);
         };
         if (aligned) launch_gate.operator()<true>();
         else launch_gate.operator()<false>();
@@ -1062,12 +1068,12 @@ int fused_gated_deltanet_prefill_f32(
             k_fused_gated_deltanet_prefill_r1<64><<<num_k_heads, threads, smem_bytes, stream>>>(
                 qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride,
                 conv_w, conv_bias, A_log, dt_bias, norm_w, conv_state, ssm_state, out,
-                M, num_k_heads, dk, eps, q_scale);
+                M, num_k_heads, dk, eps, q_scale, sigmoid_output_gate);
         } else {
             k_fused_gated_deltanet_prefill_r1<128><<<num_k_heads, threads, smem_bytes, stream>>>(
                 qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride,
                 conv_w, conv_bias, A_log, dt_bias, norm_w, conv_state, ssm_state, out,
-                M, num_k_heads, dk, eps, q_scale);
+                M, num_k_heads, dk, eps, q_scale, sigmoid_output_gate);
         }
         return 0;
     }
@@ -1078,12 +1084,12 @@ int fused_gated_deltanet_prefill_f32(
             k_fused_gated_deltanet_prefill_generic<64, BF16><<<num_k_heads, threads, smem_bytes, stream>>>(
                 qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride,
                 conv_w, conv_bias, A_log, dt_bias, norm_w, conv_state, ssm_state, out,
-                M, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads);
+                M, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads, sigmoid_output_gate);
         } else {
             k_fused_gated_deltanet_prefill_generic<128, BF16><<<num_k_heads, threads, smem_bytes, stream>>>(
                 qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride,
                 conv_w, conv_bias, A_log, dt_bias, norm_w, conv_state, ssm_state, out,
-                M, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads);
+                M, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads, sigmoid_output_gate);
         }
     };
     if (bf16_state) launch_generic.template operator()<true>();

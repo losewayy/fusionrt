@@ -69,7 +69,8 @@ size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
         if (raw.tok_embeddings.hadamard_signs) reserve(raw.tok_embeddings.hadamard_signs->size());
     }
     reserve(raw.gemma_inputs.token_embeddings.bytes().size());
-    for (const auto* t : {&raw.final_norm_w, &raw.rope_factors, &raw.gemma_inputs.projection, &raw.gemma_inputs.norm}) weight(*t);
+    for (const auto* t : {&raw.final_norm_w, &raw.rope_factors, &raw.gemma_inputs.projection, &raw.gemma_inputs.norm,
+                          &raw.output_hc_norm, &raw.output_hc_down, &raw.output_hc_up}) weight(*t);
     weight(raw.lm_head_w, true);
     const auto& d = raw.cfg.dense;
     reserve(sizeof(float) * static_cast<size_t>(d.hidden_size));
@@ -80,9 +81,13 @@ size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
     reserve(sizeof(int32_t));
     if (raw.layers.size() > static_cast<size_t>(raw.cfg.num_layers)) {
         for (const auto* tensor : {&raw.mtp_projection, &raw.mtp_embedding, &raw.mtp_enorm, &raw.mtp_hnorm,
-                                   &raw.mtp_head_norm}) weight(*tensor);
+                                   &raw.mtp_head_norm, &raw.mtp_hc_head_norm, &raw.mtp_hc_head_down,
+                                   &raw.mtp_hc_head_up}) weight(*tensor);
         weight(raw.mtp_head, true);
-        reserve(static_cast<size_t>(d.hidden_size) * sizeof(float));
+        const size_t seed_cols = raw.cfg.qwen4exp.enabled()
+            ? static_cast<size_t>(raw.cfg.qwen4exp.residual_streams) * d.hidden_size
+            : static_cast<size_t>(d.hidden_size);
+        reserve(seed_cols * sizeof(float));
     }
     for (size_t i = 0; i < raw.layers.size(); ++i) {
         const auto& l = raw.layers[i];
@@ -97,7 +102,12 @@ size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
                              &l.preview.right_conv, &l.preview.logit_scale, &l.preview.history_bias, &l.preview.history_length,
                              &l.router_w, &l.router_bias, &l.shared_gate_up, &l.shared_down, &l.shared_gate,
                              &l.router_scale, &l.routed_norm, &l.dense_post_norm, &l.routed_post_norm,
-                             &l.expert_gate_scale, &l.expert_up_scale, &l.expert_down_scale}) {
+                             &l.expert_gate_scale, &l.expert_up_scale, &l.expert_down_scale,
+                             &l.hc_attn_norm, &l.hc_attn_down_inject, &l.hc_attn_down, &l.hc_attn_up, &l.hc_attn_inject,
+                             &l.hc_ffn_norm, &l.hc_ffn_down_inject, &l.hc_ffn_down, &l.hc_ffn_up, &l.hc_ffn_inject,
+                             &l.indexer_q_proj, &l.indexer_q_norm, &l.indexer_k_proj, &l.indexer_k_norm,
+                             &l.qwen4_ple_key, &l.qwen4_ple_value, &l.qwen4_ple_norm_key, &l.qwen4_ple_norm_query,
+                             &l.qwen4_ple_norm_conv, &l.qwen4_ple_conv1d}) {
             weight(*t);
         }
         if (d.mla.latent_rank > 0) {
@@ -173,6 +183,21 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
                       dtype_type_size(settings.gdn_state_dtype));
             session_bytes += bytes;
             recurrent_bytes += bytes;
+        }
+        if (raw.cfg.qwen4exp.enabled()) {
+            const auto& q4 = raw.cfg.qwen4exp;
+            if (layer.has_qwen4_ple && q4.ple_conv_kernel > 1) {
+                const size_t hist = static_cast<size_t>(q4.ple_conv_kernel - 1) * std::max(1, q4.ple_ngram_size);
+                const size_t ple_bytes = align(hist * static_cast<size_t>(q4.residual_streams) * d.hidden_size * sizeof(float));
+                session_bytes += ple_bytes;
+                recurrent_bytes += ple_bytes;
+            }
+            if (layer.kind == 0 && !layer.indexer_k_proj.bytes().empty() && q4.qsa_block_tokens > 0) {
+                const size_t max_pools = static_cast<size_t>((d.max_seq_len + q4.qsa_block_tokens - 1) / q4.qsa_block_tokens);
+                const size_t idx_dim = static_cast<size_t>(q4.indexer_key_length);
+                session_bytes += align(max_pools * idx_dim * sizeof(float)) +
+                                 align(static_cast<size_t>(q4.qsa_block_tokens) * idx_dim * sizeof(float));
+            }
         }
         if (layer.router_w.bytes().empty()) continue;
         auto& c = costs[i];
@@ -336,8 +361,9 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     const bool balanced = raw.cfg.moe.dynamic_cache && raw.cfg.moe.route_profile.empty();
     // Reserve capture separately from the WDDM cushion: the live guard needs
     // that cushion to remain even after lazy runtime allocations and KV growth.
-    const size_t graph_target = expert_layers && ctx.device_profile().recommend_cuda_graph ? memory.graph_reserve() : 0;
-    const size_t graph_growth = fit_offload::kRuntimeHeadroom - (fit ? growth : 0);
+    const size_t graph_target = !raw.cfg.qwen4exp.enabled() && expert_layers && ctx.device_profile().recommend_cuda_graph
+        ? memory.graph_reserve() : 0;
+    const size_t graph_growth = graph_target ? (fit_offload::kRuntimeHeadroom - (fit ? growth : 0)) : 0;
     const auto budget_for = [&](size_t kv) {
         return cuda_moe_device_budget(available, fixed_budget, kv, graph_target, graph_growth);
     };
@@ -455,9 +481,29 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     // Explicit GPU slots were already charged in fixed_budget. Suballocating
     // an already resident arena uses its own limit, not additional device bytes.
     size_t expert_budget = owns_arena ? budget.expert_bytes + explicit_expert_bytes : arena_limit;
+    const bool pin_mtp_moe = override_count < 0 &&
+        costs.size() > static_cast<size_t>(raw.cfg.num_layers) &&
+        costs.back().experts > 0 &&
+        costs.back().gpu_bytes(costs.back().experts) <= expert_budget / 2;
+    const size_t mtp_pin_bytes = pin_mtp_moe ? costs.back().gpu_bytes(costs.back().experts) : 0;
+    auto plan_experts = [&](size_t avail_budget) {
+        if (!pin_mtp_moe) {
+            return select_moe_placement(costs, avail_budget, ctx.cost_hardware(), dispatch_us, heat, balanced);
+        }
+        const size_t trunk_n = costs.size() - 1;
+        auto res = select_moe_placement(
+            std::span<const MoeLayerCost>(costs.data(), trunk_n),
+            avail_budget - mtp_pin_bytes, ctx.cost_hardware(), dispatch_us,
+            std::span<const MoeLayerHeat>(heat.data(), std::min(heat.size(), trunk_n)), balanced);
+        res.gpu_experts.push_back(costs.back().experts);
+        if (!res.ranked_experts.empty()) {
+            res.ranked_experts.push_back(heat.size() == costs.size() ? heat.back().ranked_experts : std::vector<int32_t>{});
+        }
+        return res;
+    };
     if (override_count < 0) {
-        if (choice.gpu_experts.empty())
-            choice = select_moe_placement(costs, expert_budget, ctx.cost_hardware(), dispatch_us, heat, balanced);
+        if (choice.gpu_experts.empty() || pin_mtp_moe)
+            choice = plan_experts(expert_budget);
         raw.cfg.gpu_experts = std::move(choice.gpu_experts);
     } else {
         for (const auto& layer : heat) choice.ranked_experts.push_back(layer.ranked_experts);
@@ -541,7 +587,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
                     }
                 }
             }
-            choice = select_moe_placement(costs, expert_budget - elastic, ctx.cost_hardware(), dispatch_us, heat, balanced);
+            choice = plan_experts(expert_budget - elastic);
             raw.cfg.gpu_experts = choice.gpu_experts;
             missing_bytes(max_missing, window_layers);
             window_pool = std::min(2 * max_missing, elastic);

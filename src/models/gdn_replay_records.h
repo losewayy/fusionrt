@@ -57,7 +57,7 @@ struct GdnReplay {
             state.convolution.ptr<float>(), state.recurrence.ptr<float>(), out, view(index),
             rows, c.num_k_heads, c.num_v_heads, c.head_k_dim, c.head_v_dim, eps, q_scale,
             c.tiled_value_heads, c.conv_kernel_size, ctx.stream(),
-            state.recurrence.dtype == DType::BF16);
+            state.recurrence.dtype == DType::BF16, c.sigmoid_output_gate);
     }
 
     // Fold the first `columns` recorded columns into the live state. columns == 0 is a

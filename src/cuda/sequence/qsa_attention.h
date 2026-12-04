@@ -19,15 +19,16 @@ void qsa_pool_index_keys_f32(const float* raw_index_k, float* pooled_k,
 //    index_q: [M, index_heads, index_dim] (already normed/RoPE'd)
 //    pooled_k: [total_blocks, index_dim]
 //    For query m at q_pos = start_pos + m, considers all complete blocks b in [0, q_pos / 4),
-//    computes shared score(m, b) = sum_{h} dot(index_q[m, h], pooled_k[b]) * score_scale,
+//    computes shared score(m, b) = sum_{h} (relu ? max(0, dot) : dot)(index_q[m, h], pooled_k[b]) * score_scale,
 //    writes top-K block indices (sorted ascending by block id; -1 padded if < top_k eligible)
 //    into topk_blocks[M, top_k]. Deterministic tie-break: smaller block index wins.
+//    When top_k > 64 (up to 512, e.g. Qwen4 2048 tokens), pass score_scratch[M, total_blocks].
 void qsa_indexer_topk_f32(const float* index_q, const float* pooled_k,
                           int32_t* topk_blocks, int M, int index_heads, int index_dim,
                           int total_blocks, int start_pos, int top_k, float score_scale,
-                          cudaStream_t stream);
+                          cudaStream_t stream, bool relu_scores = false, float* score_scratch = nullptr);
 
-// 3. Sparse GQA Attention over contiguous F32 K/V or paged CudaKvView (F32 / F16):
+// 3. Sparse GQA Attention over contiguous F32 K/V or paged CudaKvView (F32 / F16 / BF16 / Q8_0 / K8V4 / K4V4):
 //    q: [M, q_heads, head_dim]
 //    topk_blocks: [M, top_k] (complete blocks < q_pos / 4, -1 padded)
 //    out: [M, q_heads, head_dim]
@@ -37,6 +38,11 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
                         CudaKvView kv_view, const int32_t* topk_blocks, float* out,
                         int M, int q_heads, int kv_heads, int head_dim,
                         int top_k, int start_pos, float attn_scale, cudaStream_t stream);
+
+// 4. QSA Indexer Q norm + partial NeoX RoPE in-place on index_q[M, index_heads, index_dim].
+void qsa_norm_rope_q_f32(float* index_q, const float* norm_w, int M, int index_heads,
+                         int index_dim, int rope_dim, float eps, float rope_theta,
+                         int start_pos, cudaStream_t stream);
 
 }  // namespace fusionrt::cuda_ops
 #endif

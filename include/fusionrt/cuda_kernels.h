@@ -281,7 +281,7 @@ void fused_gated_deltanet_step_f32(
     float* out,
     int num_k_heads, int num_v_heads, int dk, int dv,
     float eps, float q_scale, cudaStream_t stream, float* scratch = nullptr, bool tiled_value_heads = false,
-    int conv_kernel = 4, bool bf16_state = false);
+    int conv_kernel = 4, bool bf16_state = false, bool sigmoid_output_gate = false);
 
 // Allocate this many floats to enable chunkwise prefill.
 size_t gated_deltanet_prefill_scratch_floats(int M, int nk, int nv, int dk, int dv);
@@ -301,7 +301,8 @@ int fused_gated_deltanet_prefill_f32(
     float* out,
     int M, int num_k_heads, int num_v_heads, int dk, int dv,
     float eps, float q_scale, cudaStream_t stream, float* scratch = nullptr, size_t scratch_floats = 0,
-    bool tiled_value_heads = false, int conv_kernel = 4, int sm_count = 0, bool bf16_state = false);
+    bool tiled_value_heads = false, int conv_kernel = 4, int sm_count = 0, bool bf16_state = false,
+    bool sigmoid_output_gate = false);
 
 void unfused_gated_deltanet_step_f32(
     const float* qkv_proj, const float* z, const float* a, const float* b,
@@ -310,7 +311,7 @@ void unfused_gated_deltanet_step_f32(
     float* scratch_qkv, float* scratch_y,
     int num_k_heads, int num_v_heads, int dk, int dv,
     float eps, float q_scale, cudaStream_t stream, bool tiled_value_heads = false, int conv_kernel = 4,
-    bool bf16_state = false);
+    bool bf16_state = false, bool sigmoid_output_gate = false);
 
 // ReplaySSM: compact per-column transition records for one GDN layer. The verify
 // forward runs from a read-only S0 and writes these instead of mutating state; the
@@ -331,7 +332,8 @@ void gdn_verify_record_f32(
     const float* norm_w, const float* conv_state, const float* ssm_state,
     float* out, GdnReplayLayerView records,
     int W, int num_k_heads, int num_v_heads, int dk, int dv,
-    float eps, float q_scale, bool tiled_value_heads, int conv_kernel, cudaStream_t stream, bool bf16 = false);
+    float eps, float q_scale, bool tiled_value_heads, int conv_kernel, cudaStream_t stream, bool bf16 = false,
+    bool sigmoid_output_gate = false);
 // FP32 accumulation throughout; state write-back uses a single RNE round to StateT
 // (FP32 today; Track 3 plugs in BF16 storage through the same template). Convolution
 // history becomes tail_{K-1}(source.conv || conv_record[0:m]). Graph-friendly: m is a

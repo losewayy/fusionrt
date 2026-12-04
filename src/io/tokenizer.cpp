@@ -471,7 +471,7 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool add_bos)
         if (gpt2_byte_bpe_) {
             const auto& b2u = gpt2_maps().b2u;
             const auto pattern = pretokenizer_ == "llama-bpe" ? BpePattern::llama :
-                                 pretokenizer_ == "qwen35" ? BpePattern::qwen_with_marks :
+                                 (pretokenizer_ == "qwen35" || pretokenizer_ == "qwen4") ? BpePattern::qwen_with_marks :
                                  pretokenizer_ == "smollm" ? BpePattern::smollm : BpePattern::qwen;
             const auto chunks = pattern != BpePattern::qwen || pretokenizer_ == "qwen2"
                 ? pretokenize_bpe(seg, pattern) : pretokenize_gpt2(seg);
@@ -481,7 +481,7 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool add_bos)
                 for (unsigned char c : chunk) {
                     syms.push_back(b2u[c]);
                 }
-                if (pattern == BpePattern::llama) {
+                if (pattern == BpePattern::llama || pretokenizer_ == "qwen4") {
                     std::string whole;
                     for (const auto& symbol : syms) whole += symbol;
                     if (auto it = token_to_id_.find(whole); it != token_to_id_.end()) {

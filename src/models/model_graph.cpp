@@ -234,6 +234,18 @@ int append_recurrent(MiniGraph& graph, int input, int index, const CudaGatedDelt
 }  // namespace
 
 void CudaModelWeights::rebuild_ir() {
+    if (cfg_.qwen4exp.enabled()) {
+        MiniGraph stub;
+        stub.hidden_size = cfg_.dense.hidden_size;
+        stub.input_value = stub.new_value(stub.hidden_size, "qwen4exp_in");
+        stub.output_value = stub.input_value;
+        raw_ir_graph_ = stub;
+        fused_ir_graph_ = stub;
+        preview_ir_graph_ = {};
+        preview_fused_ir_graph_ = {};
+        if (has_native_mtp()) mtp_.graph = stub;
+        return;
+    }
     MiniGraph graph;
     graph.hidden_size = static_cast<int>(lm_head_w_.shape[1]);
     graph.final_logit_softcapping = cfg_.final_logit_softcapping;

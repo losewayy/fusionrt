@@ -1,6 +1,7 @@
 #include "cuda_executor.h"
 #include "multimodal_positions.h"
 #include "cuda_ir.h"
+#include "cuda_qwen4exp.h"
 #include "cuda_profile.h"
 #include "cuda_memory_budget.h"
 #include "../cuda/sequence/flash_attention.h"
@@ -239,10 +240,15 @@ int CudaExecutor::prefill_batch_limit(CudaContext& ctx, bool verify) const {
         const auto layer = std::max({dense, recurrent, moe});
         const size_t ple = weights_.has_per_layer_embeddings() ?
             static_cast<size_t>(weights_.per_layer_embedding_width()) * layer_rows : 0;
-        const size_t live = std::max((kPrefillCarrySlots + 2) * d.hidden_size * layer_rows + layer + ple,
+        const size_t q4_extra = weights_.config().qwen4exp.enabled()
+            ? static_cast<size_t>(weights_.config().qwen4exp.residual_streams) * 6 * d.hidden_size * layer_rows : 0;
+        const size_t live = std::max((kPrefillCarrySlots + 2) * d.hidden_size * layer_rows + layer + ple + q4_extra,
                                     d.hidden_size * layer_rows + 3 * ple) * sizeof(float);
         const size_t verify_logits = verify ? layer_rows * weights_.config().vocab_size * sizeof(float) : 0;
-        const size_t nextn = capture_mtp_hidden_ ? (layer_rows + 1) * d.hidden_size * sizeof(float) : 0;
+        const size_t nextn_cols = weights_.config().qwen4exp.enabled()
+            ? static_cast<size_t>(weights_.config().qwen4exp.residual_streams) * d.hidden_size
+            : static_cast<size_t>(d.hidden_size);
+        const size_t nextn = capture_mtp_hidden_ ? (layer_rows + 1) * nextn_cols * sizeof(float) : 0;
         if (live + verify_logits + nextn + 64 * 1024 <= available) break;
     }
     return rows;
@@ -376,15 +382,17 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     }
     Tensor ids = cuda_scratch(ctx, {capacity}, DType::I32);
     Tensor hidden = cuda_scratch(ctx, {capacity, H});
-    const auto nextn_rows = capture_mtp_hidden_ ? cuda_scratch(ctx, {capacity + 1, H}) : Tensor{};
+    const bool q4_enabled = weights_.config().qwen4exp.enabled();
+    const int nextn_cols = q4_enabled ? weights_.config().qwen4exp.residual_streams * H : H;
+    const auto nextn_rows = capture_mtp_hidden_ ? cuda_scratch(ctx, {capacity + 1, nextn_cols}) : Tensor{};
     const auto& ir = use_fused ? weights_.fused_ir() : weights_.raw_ir();
     CudaIRWorkspace ws(ir, &weights_);
-    if (allow_row_prune && compute_logits && !layer_trace && !op_trace && !replay && inputs_embeds.empty() && !rope_offset) {
+    if (!q4_enabled && allow_row_prune && compute_logits && !layer_trace && !op_trace && !replay && inputs_embeds.empty() && !rope_offset) {
         const auto prune = prefill_row_prune(ctx, weights_, ir, capture_mtp_hidden_);
         ws.prefill_tail = prune.tail;
         ws.compact_prefill_last = prune.compact_last;
     }
-    const auto prefix = replay && replay->enabled && inputs_embeds.empty() && !rope_offset
+    const auto prefix = !q4_enabled && replay && replay->enabled && inputs_embeds.empty() && !rope_offset
         ? resident_graph_prefix(ir, weights_.moe_layers(), &ws) : std::nullopt;
     if (replay) replay->replayed = false;
     if (prefix) {
@@ -468,8 +476,12 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         const CudaIRVision vision{rope_positions.data ? rope_positions.ptr<int32_t>() + 4 * begin : nullptr,
                                  rope_offset, inputs_embeds, begin};
         if (pa.enabled) pa.reset();
-        auto* nextn = nextn_rows.data ? nextn_rows.ptr<float>() + H : nullptr;
-        if (layer_trace || op_trace) {
+        auto* nextn = nextn_rows.data ? nextn_rows.ptr<float>() + nextn_cols : nullptr;
+        if (q4_enabled) {
+            execute_qwen4exp_trunk_cuda(ctx, weights_, sessions_.qwen4exp_state(), sessions_.kv(), sessions_.gdn(),
+                hidden, {token_ids + begin, static_cast<size_t>(rows)}, work_.logits, rows, position, use_fused,
+                last && compute_logits, false, false, nextn, nullptr, nullptr, last ? layer_trace : nullptr);
+        } else if (layer_trace || op_trace) {
             execute_ir_graph_cuda<true>(ir, ws, ctx, hidden, ids, work_.logits, rows, position, position,
                 nullptr, nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(),
                 weights_.moe_layers(), use_fused, op_trace, timer.get(), last ? layer_trace : nullptr,
@@ -513,8 +525,13 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             auto* seeds = nextn_rows.ptr<float>();
             if (position > 0) FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(seeds, mtp_seed_.ptr(), mtp_seed_.nbytes(),
                                                                cudaMemcpyDeviceToDevice, ctx.stream()));
-            append_mtp_kv_rows(ctx, ids, position == 0 ? nextn : seeds, position, rows, use_fused, vision);
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(mtp_seed_.ptr(), seeds + static_cast<size_t>(rows) * H, mtp_seed_.nbytes(),
+            if (q4_enabled) {
+                append_qwen4exp_mtp_kv_rows_cuda(ctx, weights_, sessions_.qwen4exp_state(), sessions_.kv(),
+                    ids, position == 0 ? nextn : seeds, position, rows, position == 0, use_fused);
+            } else {
+                append_mtp_kv_rows(ctx, ids, position == 0 ? nextn : seeds, position, rows, use_fused, vision);
+            }
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(mtp_seed_.ptr(), seeds + static_cast<size_t>(rows) * nextn_cols, mtp_seed_.nbytes(),
                                                 cudaMemcpyDeviceToDevice, ctx.stream()));
             sessions_.set_mtp_kv_valid_len(position + rows);
         }
@@ -689,6 +706,7 @@ int CudaExecutor::prefill_draft_cached(CudaContext& ctx, const std::vector<int32
 struct CudaExecutor::Verify {
     std::array<CudaSpecGraphEntry, 9> graphs;
     std::optional<GdnReplay> replay;
+    std::optional<Qwen4ExpReplay> q4_replay;
     Tensor mtp_rows;
     bool enabled = false;
     bool draft_graph_enabled = false;
@@ -763,10 +781,17 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
         embed_tokens(ctx, weights_.embeddings(), ids, hidden, rows, H, weights_.config().embed_scale);
         auto* position = positions.ptr<int>();
         const CudaIRVision vision{nullptr, capture ? capture->rope_offset : 0, {}, 0};
-        execute_ir_graph_cuda(ir, ws, ctx, hidden, ids, batch_logits, rows, pos, pos,
-            position, position ? position + 1 : nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(),
-            sessions_.gdn(), weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, true, true, nullptr,
-            nextn.ptr<float>(), capture && capture->replay ? &*capture->replay : nullptr, nullptr, vision);
+        if (weights_.config().qwen4exp.enabled()) {
+            execute_qwen4exp_trunk_cuda(ctx, weights_, sessions_.qwen4exp_state(), sessions_.kv(), sessions_.gdn(),
+                hidden, input, batch_logits, rows, pos, use_fused, true, true, true,
+                nextn.ptr<float>(), capture && capture->replay ? &*capture->replay : nullptr,
+                capture && capture->q4_replay ? &*capture->q4_replay : nullptr);
+        } else {
+            execute_ir_graph_cuda(ir, ws, ctx, hidden, ids, batch_logits, rows, pos, pos,
+                position, position ? position + 1 : nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(),
+                sessions_.gdn(), weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, true, true, nullptr,
+                nextn.ptr<float>(), capture && capture->replay ? &*capture->replay : nullptr, nullptr, vision);
+        }
         if (greedy) for (int row = 0; row < rows; ++row) {
             Tensor row_logits = batch_logits.slice_dim0(row, 1);
             Tensor row_id = ids.slice_dim0(row, 1);
@@ -846,15 +871,20 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
 CudaExecutor::Request<CudaExecutor::Verify> CudaExecutor::begin_verify(
     CudaContext& ctx, bool native_mtp, bool use_graph, int batch_limit, int rope_offset, int kv_end) {
     Request<Verify> verify(new Verify, [](Verify* p) { delete p; });
+    const bool q4_enabled = weights_.config().qwen4exp.enabled();
     verify->rope_offset = rope_offset;
     verify->kv_end = kv_end;
-    verify->enabled = native_mtp && use_graph && !prof_acc().enabled &&
+    verify->enabled = !q4_enabled && native_mtp && use_graph && !prof_acc().enabled &&
         (can_use_cuda_graph() || has_graph_prefix(true) || has_graph_prefix(false));
     // The MTP draft layer is never weight-staged, so its graph is independent of trunk streaming.
-    verify->draft_graph_enabled = native_mtp && use_graph && !prof_acc().enabled;
+    verify->draft_graph_enabled = !q4_enabled && native_mtp && use_graph && !prof_acc().enabled;
     if (native_mtp) {
-        verify->mtp_rows = cuda_scratch(ctx, {batch_limit + 1, weights_.config().dense.hidden_size});
+        const int seed_cols = q4_enabled
+            ? weights_.config().qwen4exp.residual_streams * weights_.config().dense.hidden_size
+            : weights_.config().dense.hidden_size;
+        verify->mtp_rows = cuda_scratch(ctx, {batch_limit + 1, seed_cols});
         if (sessions_.recurrent_bytes()) verify->replay.emplace(ctx, weights_.gdn_layers(), batch_limit);
+        if (q4_enabled) verify->q4_replay.emplace(ctx, weights_, batch_limit);
     }
     return verify;
 }
@@ -865,14 +895,16 @@ bool CudaExecutor::replay_records_active(const Verify& verify) const {
 
 void CudaExecutor::fold_verified_recurrence(CudaContext& ctx, const Verify& verify, int columns) {
     if (verify.replay) verify.replay->fold(ctx, weights_.gdn_layers(), sessions_.gdn(), columns);
+    if (verify.q4_replay) verify.q4_replay->fold(ctx, weights_, sessions_.qwen4exp_state(), columns);
 }
 
 bool CudaExecutor::can_use_cuda_graph() const {
-    return !weights_.streams_weights() && all_experts_resident(weights_.moe_layers());
+    return !weights_.config().qwen4exp.enabled() && !weights_.streams_weights() && all_experts_resident(weights_.moe_layers());
 }
 
 bool CudaExecutor::has_graph_prefix(bool fused) const {
-    return resident_graph_prefix(weights_.ir(fused), weights_.moe_layers()).has_value();
+    return !weights_.config().qwen4exp.enabled() &&
+        resident_graph_prefix(weights_.ir(fused), weights_.moe_layers()).has_value();
 }
 
 void CudaExecutor::ensure_kv(CudaContext& ctx, int first_write, int tokens) {
@@ -919,6 +951,21 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
         work_.graph_rope_offset = r.rope_offset;
     }
     const MoeDecodeScope moe_decode(&ctx);
+    if (weights_.config().qwen4exp.enabled()) {
+        int32_t host_tok = token ? *token : last_host_token_;
+        if (host_tok < 0) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(&host_tok, work_.token_ids.ptr(), sizeof(int32_t),
+                                                cudaMemcpyDeviceToHost, ctx.stream()));
+            ctx.synchronize();
+        }
+        const int H = static_cast<int>(work_.hidden.shape[0]);
+        embed_tokens(ctx, weights_.embeddings(), work_.token_ids, work_.hidden, 1, H,
+                     weights_.config().embed_scale, work_.invalid_token.ptr<int>());
+        execute_qwen4exp_trunk_cuda(ctx, weights_, sessions_.qwen4exp_state(), sessions_.kv(), sessions_.gdn(),
+            work_.hidden, {&host_tok, 1}, work_.logits, 1, pos, r.fused, true, false);
+        if (argmax) decode_argmax(ctx, work_.logits, work_.token_ids, weights_.config().vocab_size);
+        return false;
+    }
     return run_forward_token_step_cuda(ctx, weights_.config(), weights_.embeddings(), r.ir, r.ws,
         work_.hidden, work_.logits, work_.token_ids, work_.position, work_.kv_length, work_.invalid_token.ptr<int>(),
         weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(), weights_.moe_layers(),
@@ -1009,6 +1056,7 @@ Tensor CudaExecutor::decode_batch(CudaContext& ctx, std::span<const DecodeBatchR
 }
 
 void CudaExecutor::set_token(CudaContext& ctx, const int32_t* token) {
+    last_host_token_ = *token;
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(work_.token_ids.ptr(), token, sizeof(int32_t),
                                        cudaMemcpyHostToDevice, ctx.stream()));
 }
@@ -1037,6 +1085,7 @@ int32_t CudaExecutor::download_argmax(CudaContext& ctx) {
     int32_t tok = 0;
     download_token_history(ctx, 0, {&tok, 1});
     if (tok < 0) throw std::runtime_error("Sampling found no selectable logits");
+    last_host_token_ = tok;
     return tok;
 }
 
@@ -1156,7 +1205,9 @@ void CudaExecutor::commit_mtp_rows(CudaContext& ctx, const Verify& verify, std::
     if (tokens.empty()) return;
     auto restore = ctx.scratch_arena().scoped_rewind();
     auto* seeds = verify.mtp_rows.ptr<float>();
+    const bool q4_enabled = weights_.config().qwen4exp.enabled();
     const int H = weights_.config().dense.hidden_size;
+    const int seed_cols = q4_enabled ? weights_.config().qwen4exp.residual_streams * H : H;
     const int rows = static_cast<int>(tokens.size());
     const int first = pending_kv_written ? 1 : 0;
     if (rows > first) {
@@ -1165,10 +1216,15 @@ void CudaExecutor::commit_mtp_rows(CudaContext& ctx, const Verify& verify, std::
                                                            cudaMemcpyDeviceToDevice, ctx.stream()));
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.ptr(), tokens.data() + first, (rows - first) * sizeof(int32_t),
                                             cudaMemcpyHostToDevice, ctx.stream()));
-        append_mtp_kv_rows(ctx, ids, seeds + first * H, position + first, rows - first, fused,
-                           {nullptr, verify.rope_offset, {}, 0});
+        if (q4_enabled) {
+            append_qwen4exp_mtp_kv_rows_cuda(ctx, weights_, sessions_.qwen4exp_state(), sessions_.kv(),
+                ids, seeds + static_cast<size_t>(first) * seed_cols, position + first, rows - first, false, fused);
+        } else {
+            append_mtp_kv_rows(ctx, ids, seeds + first * H, position + first, rows - first, fused,
+                               {nullptr, verify.rope_offset, {}, 0});
+        }
     }
-    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(mtp_seed_.ptr(), seeds + static_cast<size_t>(rows) * H, mtp_seed_.nbytes(),
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(mtp_seed_.ptr(), seeds + static_cast<size_t>(rows) * seed_cols, mtp_seed_.nbytes(),
                                         cudaMemcpyDeviceToDevice, ctx.stream()));
     sessions_.set_mtp_kv_valid_len(position + rows);
 }
@@ -1183,9 +1239,11 @@ struct CudaExecutor::MtpDraft {
 CudaExecutor::Request<CudaExecutor::MtpDraft> CudaExecutor::begin_mtp(CudaContext& ctx, bool cutoff) {
     Request<MtpDraft> draft(new MtpDraft(weights_.mtp().graph), [](MtpDraft* p) { delete p; });
     const int H = weights_.config().dense.hidden_size;
+    const int seed_cols = weights_.config().qwen4exp.enabled()
+        ? weights_.config().qwen4exp.residual_streams * H : H;
     draft->args = cuda_scratch(ctx, {3}, DType::I32);
-    draft->seed = cuda_scratch(ctx, {1, H});
-    draft->hidden = cuda_scratch(ctx, {1, H});
+    draft->seed = cuda_scratch(ctx, {1, seed_cols});
+    draft->hidden = cuda_scratch(ctx, {1, seed_cols});
     if (cutoff) {
         draft->probability = cuda_scratch(ctx, {1});
         draft->mass = cuda_scratch(ctx, {cuda_ops::kArgmaxParts});
@@ -1196,24 +1254,32 @@ CudaExecutor::Request<CudaExecutor::MtpDraft> CudaExecutor::begin_mtp(CudaContex
 bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int32_t token,
     bool use_draft_hidden, bool use_fused, Verify& verify) {
     const auto device = ctx.activate();
+    const bool q4_enabled = weights_.config().qwen4exp.enabled();
     const int H = weights_.config().dense.hidden_size;
+    const int seed_cols = q4_enabled ? weights_.config().qwen4exp.residual_streams * H : H;
     const auto* seed = use_draft_hidden ? draft.hidden.ptr<float>() : mtp_seed_.ptr<float>();
     auto& spec_arena = ctx.scratch_arena();
     const auto mark = spec_arena.mark();
     const int32_t args[] = {token, position, position + 1};
     auto* dev = draft.args.ptr<int32_t>();
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev, args, sizeof(args), cudaMemcpyHostToDevice, ctx.stream()));
-    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft.seed.ptr(), seed, H * sizeof(float),
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft.seed.ptr(), seed, static_cast<size_t>(seed_cols) * sizeof(float),
                                         cudaMemcpyDeviceToDevice, ctx.stream()));
     auto ids = draft.args.slice_dim0(0, 1);
     auto body = [&] {
-        auto projected = cuda_scratch(ctx, {1, H});
-        const CudaIRVision vision{nullptr, verify.rope_offset, {}, 0};
-        project_mtp_input(ctx, ids, draft.seed.ptr<float>(), projected.ptr<float>(), 1, false, use_fused, vision);
-        execute_ir_graph_cuda(weights_.mtp().graph, draft.ws, ctx, projected, ids, work_.logits,
-            1, position, position, dev + 1, dev + 2, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(),
-            sessions_.gdn(), weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, true, false,
-            nullptr, draft.hidden.ptr<float>(), nullptr, nullptr, vision);
+        if (q4_enabled) {
+            execute_qwen4exp_mtp_step_cuda(ctx, weights_, sessions_.qwen4exp_state(), sessions_.kv(),
+                ids, draft.seed.ptr<float>(), draft.hidden.ptr<float>(), work_.logits,
+                position, use_draft_hidden, use_fused);
+        } else {
+            auto projected = cuda_scratch(ctx, {1, H});
+            const CudaIRVision vision{nullptr, verify.rope_offset, {}, 0};
+            project_mtp_input(ctx, ids, draft.seed.ptr<float>(), projected.ptr<float>(), 1, false, use_fused, vision);
+            execute_ir_graph_cuda(weights_.mtp().graph, draft.ws, ctx, projected, ids, work_.logits,
+                1, position, position, dev + 1, dev + 2, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(),
+                sessions_.gdn(), weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, true, false,
+                nullptr, draft.hidden.ptr<float>(), nullptr, nullptr, vision);
+        }
         if (weights_.mtp().head_scale != 1.f)
             cuda_ops::scale_f32(work_.logits.ptr<float>(), weights_.config().vocab_size, weights_.mtp().head_scale, ctx.stream());
         decode_argmax(ctx, work_.logits, ids, weights_.config().vocab_size);
@@ -1303,9 +1369,14 @@ void CudaExecutor::bench_decode(CudaContext& ctx, Bench& b, int pos, bool graph)
     const int H = static_cast<int>(weights_.embeddings().shape[1]);
     embed_tokens(ctx, weights_.embeddings(), b.args, work_.hidden, 1, H, weights_.config().embed_scale);
     const MoeDecodeScope moe_decode(&ctx);
-    execute_ir_graph_cuda(weights_.fused_ir(), b.ws, ctx, work_.hidden, b.args, work_.logits, 1, pos, pos,
-        graph ? b.args.ptr<int32_t>() + 1 : nullptr, graph ? b.args.ptr<int32_t>() + 2 : nullptr,
-        weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(), weights_.moe_layers(), true);
+    if (weights_.config().qwen4exp.enabled()) {
+        execute_qwen4exp_trunk_cuda(ctx, weights_, sessions_.qwen4exp_state(), sessions_.kv(), sessions_.gdn(),
+            work_.hidden, {b.host_args, 1}, work_.logits, 1, pos, true, true, false);
+    } else {
+        execute_ir_graph_cuda(weights_.fused_ir(), b.ws, ctx, work_.hidden, b.args, work_.logits, 1, pos, pos,
+            graph ? b.args.ptr<int32_t>() + 1 : nullptr, graph ? b.args.ptr<int32_t>() + 2 : nullptr,
+            weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(), weights_.moe_layers(), true);
+    }
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(b.host_logits.get(), work_.logits.ptr(), b.logits_bytes,
                                        cudaMemcpyDeviceToHost, ctx.stream()));
 }

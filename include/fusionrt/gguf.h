@@ -16,6 +16,8 @@ using GgufMetaValue = std::variant<
     std::vector<std::string>,
     std::vector<int32_t>,
     std::vector<uint32_t>,
+    std::vector<int64_t>,
+    std::vector<uint64_t>,
     std::vector<float>,
     std::vector<bool>
 >;
@@ -41,6 +43,7 @@ public:
     HostTensor read_tensor(const std::string& name) const;
     HostTensor view_tensor(const std::string& name) const;
     size_t file_bytes() const { return file_bytes_; }
+    uint64_t data_offset() const { return data_offset_; }
 
     std::string get_string(const std::string& key, const std::string& def = "") const;
     int64_t get_int(const std::string& key, int64_t def = 0) const;
@@ -49,6 +52,8 @@ public:
     std::vector<std::string> get_string_array(const std::string& key) const;
     std::vector<float> get_float_array(const std::string& key) const;
     std::vector<int32_t> get_int_array(const std::string& key) const;
+    std::vector<uint64_t> get_uint64_array(const std::string& key) const;
+    std::vector<bool> get_bool_array(const std::string& key) const;
 
     // Minimal GGUF v3 writer for creating synthetic/test weight files
     static bool write_v3(const std::string& path,

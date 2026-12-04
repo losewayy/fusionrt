@@ -37,5 +37,45 @@ void gated_residual_combine_f32(const float* x_in, const float* sublayer_out,
 void gated_residual_final_mix_f32(const float* x_streams, const float* final_w,
                                   float* sample_hidden, int M, int S, int H, cudaStream_t stream);
 
+// Qwen4Exp HyperConnection + PLE + MTP-HC primitives (exact upstream qwen4exp.cpp math):
+// 1. Grouped RMSNorm across hc streams: x[M, hc, H], w[hc, H] (pre-folded 1+gamma) -> out[M, hc*H]
+void hc_grouped_rmsnorm_f32(const float* x, const float* w, float* out,
+                            int M, int hc, int H, float eps, cudaStream_t stream);
+
+// 2. Scale combined [lo(n_lo), inject(hc)] by 1/hc, apply SiLU to lo -> lo_silu[M, n_lo] & inject_out[M, hc]
+//    If inject_out == nullptr, treats input as [M, n_lo] only (output_hc_down path).
+void hc_scale_silu_split_f32(const float* lo_inject, float* lo_silu, float* inject_out,
+                             int M, int n_lo, int hc, float scale, cudaStream_t stream);
+
+// 3. Pre-sublayer gated mean: out[m, h] = (1/hc) * sum_c xn[m, c, h] * sigmoid(gate[m, c, h])
+void hc_pre_gated_mean_f32(const float* xn, const float* gate, float* out,
+                           int M, int hc, int H, cudaStream_t stream);
+
+// 4. Post-sublayer residual inject (in-place on res_hc):
+//    res_hc[m, c, h] += block_out[m, h] * (2.0f * sigmoid(inject[m, c]))
+void hc_post_inject_f32(float* res_hc, const float* block_out, const float* inject,
+                        int M, int hc, int H, cudaStream_t stream);
+
+// 5. PLE per-stream signed-sqrt-sigmoid gate applied to broadcast value:
+//    s[m, c] = dot(key[m, c], query[m, c]) / sqrt(H)
+//    g[m, c] = sigmoid(sgn(s) * sqrt(max(|s|, 1e-6)))
+//    gated[m, c, h] = value[m, h] * g[m, c]
+void ple_gate_value_f32(const float* key, const float* query, const float* value, float* gated,
+                        int M, int hc, int H, cudaStream_t stream);
+
+// 6. PLE causal dilated depthwise conv1d + SiLU + residual add on res_hc[M, C]:
+//    conv_w layout is [C, K] (GGUF [K, C] reversed to row-major).
+//    conv_state holds trailing (K - 1) * dil rows of C floats and is updated in place.
+//    If update_state == false, conv_state is read-only (for speculative verify).
+void ple_dilated_conv1d_silu_add_f32(const float* x_norm, const float* conv_w, float* conv_state,
+                                     const float* gated, float* res_hc,
+                                     int M, int C, int K, int dil, bool update_state,
+                                     cudaStream_t stream);
+
+// 7. MTP HC concat: broadcast e_norm[M, H] across hc streams and concat with h_norm[M, hc, H]
+//    -> out[M * hc, 2 * H] where row (m*hc + c) is [e_norm[m, 0..H-1], h_norm[m, c, 0..H-1]].
+void mtp_hc_concat_f32(const float* e_norm, const float* h_norm, float* out,
+                       int M, int hc, int H, cudaStream_t stream);
+
 }  // namespace fusionrt::cuda_ops
 #endif

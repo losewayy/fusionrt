@@ -1,6 +1,7 @@
 #include "ngram_table.h"
 
 #include "fusionrt/types.h"
+#include "fusionrt/weight_codec.h"
 
 #include <algorithm>
 #include <cmath>
@@ -99,7 +100,8 @@ size_t ngram_row_bytes(NgramRowFormat format, int embed_dim) {
         case NgramRowFormat::F16:
         case NgramRowFormat::BF16: return cols * sizeof(uint16_t);
         case NgramRowFormat::Q4_0:
-        case NgramRowFormat::NF4: return ((cols + kQuantBlockElems - 1) / kQuantBlockElems) * kQuantBlockBytes;
+        case NgramRowFormat::NF4:
+        case NgramRowFormat::IQ4_NL: return ((cols + kQuantBlockElems - 1) / kQuantBlockElems) * kQuantBlockBytes;
         default: throw std::invalid_argument("ngram_row_bytes: unknown row format");
     }
 }
@@ -111,6 +113,7 @@ const char* ngram_row_format_name(NgramRowFormat format) {
         case NgramRowFormat::BF16: return "BF16";
         case NgramRowFormat::Q4_0: return "Q4_0";
         case NgramRowFormat::NF4: return "NF4";
+        case NgramRowFormat::IQ4_NL: return "IQ4_NL";
         default: return "UNKNOWN";
     }
 }
@@ -187,6 +190,22 @@ void decode_ngram_row(NgramRowFormat format, const uint8_t* src, float* dst, int
         case NgramRowFormat::NF4:
             decode_nf4_row(src, dst, cols);
             return;
+        case NgramRowFormat::IQ4_NL: {
+            const int blocks = (cols + kQuantBlockElems - 1) / kQuantBlockElems;
+            for (int block = 0; block < blocks; ++block) {
+                const int base = block * kQuantBlockElems;
+                const uint8_t* const in = src + static_cast<size_t>(block) * kQuantBlockBytes;
+                const float scale = fp16_to_fp32(read_u16_le(in));
+                for (int i = 0; i < 16; ++i) {
+                    const int low = base + i;
+                    const int high = low + 16;
+                    const uint8_t packed = in[2 + i];
+                    if (low < cols) dst[low] = scale * static_cast<float>(codec_detail::kvalues_iq4nl[packed & 0x0F]);
+                    if (high < cols) dst[high] = scale * static_cast<float>(codec_detail::kvalues_iq4nl[packed >> 4]);
+                }
+            }
+            return;
+        }
         default: throw std::invalid_argument("decode_ngram_row: unknown row format");
     }
 }
@@ -300,6 +319,90 @@ void ple_dilated_depthwise_conv1d_f32(const float* input, const float* weight, c
 
     std::copy(extended.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(M) * cols), extended.end(),
               state.history.begin());
+}
+
+Qwen4PleTable::Qwen4PleTable(const Qwen4PleConfig& config) : config_(config) {
+    if (config_.path.empty()) throw std::invalid_argument("Qwen4PleTable: path is empty");
+    if (config_.head_dim <= 0 || config_.ngram_size < 2 || config_.heads_per_ngram <= 0 || config_.row_count == 0)
+        throw std::invalid_argument("Qwen4PleTable: invalid geometry");
+    const size_t n_heads = static_cast<size_t>(config_.total_heads());
+    if (config_.layer_multipliers.size() < static_cast<size_t>(config_.ngram_size) ||
+        config_.head_offsets.size() < n_heads || config_.head_vocab_sizes.size() < n_heads)
+        throw std::invalid_argument("Qwen4PleTable: incomplete hash metadata");
+    io::SsdPagerConfig pager_config;
+    pager_config.path = config_.path;
+    pager_config.data_offset = config_.data_offset;
+    pager_config.row_count = config_.row_count;
+    pager_config.row_bytes = ngram_row_bytes(config_.format, config_.head_dim);
+    pager_config.ram_budget_bytes = std::min(config_.ram_budget_bytes, size_t{512} << 20);
+    pager_config.io_threads = config_.io_threads;
+    pager_.open(pager_config);
+}
+
+Qwen4PleTable::~Qwen4PleTable() = default;
+
+void Qwen4PleTable::compute_row_ids(std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens,
+                                    std::vector<uint64_t>& out_rows) const {
+    const int n_gram = config_.ngram_size;
+    const int per_gram = config_.heads_per_ngram;
+    const int n_heads = config_.total_heads();
+    const int64_t eos = config_.eos_token_id;
+    const size_t n_prev = prev_tokens.size();
+    out_rows.resize(tokens.size() * static_cast<size_t>(n_heads));
+
+    std::vector<int64_t> ctx(static_cast<size_t>(n_gram));
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        ctx[0] = tokens[i];
+        bool cut = false;
+        for (int s = 1; s < n_gram; ++s) {
+            int32_t t = -1;
+            if (!cut) {
+                if (static_cast<size_t>(s) <= i) {
+                    t = tokens[i - static_cast<size_t>(s)];
+                } else {
+                    const size_t back = static_cast<size_t>(s) - i;  // 1 => most recent in prev_tokens
+                    if (back <= n_prev) t = prev_tokens[n_prev - back];
+                }
+            }
+            cut = cut || t < 0 || t == eos;
+            ctx[static_cast<size_t>(s)] = cut ? eos : t;
+        }
+        for (int n = 2; n <= n_gram; ++n) {
+            uint64_t mixed = static_cast<uint64_t>(ctx[0]) * config_.layer_multipliers[0];
+            for (int j = 1; j < n; ++j)
+                mixed ^= static_cast<uint64_t>(ctx[static_cast<size_t>(j)]) * config_.layer_multipliers[static_cast<size_t>(j)];
+            const int base = (n - 2) * per_gram;
+            for (int g = 0; g < per_gram; ++g) {
+                const size_t h_i = static_cast<size_t>(base + g);
+                const uint64_t row = mixed % config_.head_vocab_sizes[h_i] + config_.head_offsets[h_i];
+                out_rows[i * static_cast<size_t>(n_heads) + h_i] = row;
+            }
+        }
+    }
+}
+
+void Qwen4PleTable::prefetch_tokens(std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens) {
+    if (tokens.empty()) return;
+    compute_row_ids(tokens, prev_tokens, row_ids_);
+    pager_.prefetch_rows(row_ids_);
+}
+
+void Qwen4PleTable::lookup_tokens(std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens, float* out_f32) {
+    if (tokens.empty()) return;
+    if (out_f32 == nullptr) throw std::invalid_argument("Qwen4PleTable::lookup_tokens: output is null");
+    compute_row_ids(tokens, prev_tokens, row_ids_);
+    const size_t stride = pager_.row_bytes();
+    row_scratch_.resize(row_ids_.size() * stride);
+    pager_.fetch_rows(row_ids_, row_scratch_.data());
+    const int head_dim = config_.head_dim;
+    const float scale = config_.scale;
+    for (size_t r = 0; r < row_ids_.size(); ++r) {
+        float* const dst = out_f32 + r * static_cast<size_t>(head_dim);
+        decode_ngram_row(config_.format, row_scratch_.data() + r * stride, dst, head_dim);
+        if (scale != 1.0f) {
+            for (int d = 0; d < head_dim; ++d) dst[d] *= scale;
+        }
+    }
 }
 
 std::string discover_ngram_sidecar(const std::string& model_path, const std::string& explicit_path) {

@@ -8,6 +8,29 @@
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace fusionrt {
 
+class Qwen4PleTable;
+
+struct CudaQwen4ExpLayer {
+    int kind = 0;         // 0=QSA, 1=GDN
+    size_t sub_index = 0; // index into dense_layers_ or gdn_layers_
+    int moe_index = -1;
+    int qsa_compress_ratio = 0;
+    int qsa_index = -1;   // index into per-session QSA indexer cache
+    bool has_ple = false;
+    Tensor hc_attn_norm, hc_attn_down_inject, hc_attn_down, hc_attn_up, hc_attn_inject;
+    Tensor hc_ffn_norm, hc_ffn_down_inject, hc_ffn_down, hc_ffn_up, hc_ffn_inject;
+    Tensor indexer_q_proj, indexer_q_norm, indexer_k_proj, indexer_k_norm;
+    Tensor ple_key, ple_value, ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv1d;
+};
+
+struct CudaQwen4ExpWeights {
+    Tensor output_hc_norm, output_hc_down, output_hc_up;
+    Tensor mtp_hc_head_norm, mtp_hc_head_down, mtp_hc_head_up;
+    std::vector<CudaQwen4ExpLayer> layers;
+    int qsa_layer_count = 0;
+    std::shared_ptr<Qwen4PleTable> ple_table;
+};
+
 // The facade wires runtime resources into the loader without making the loader depend on them.
 struct CudaLoadSettings {
     size_t requested_kv_bytes;
@@ -66,9 +89,11 @@ public:
     bool recommended_cuda_graph() const;
     const HybridModelConfig& config() const { return cfg_; }
     const Tensor& embeddings() const { return tok_embeddings_; }
+    const Tensor& lm_head() const { return lm_head_w_; }
     const auto& dense_layers() const { return dense_layers_; }
     const auto& gdn_layers() const { return gdn_layers_; }
     const auto& moe_layers() const { return moe_layers_; }
+    const CudaQwen4ExpWeights& qwen4exp() const { return qwen4exp_; }
     std::span<CudaSparseMoELayer> borrowable_experts() { return moe_layers_; }
     const auto& raw_ir() const { return raw_ir_graph_; }
     const auto& fused_ir() const { return fused_ir_graph_; }
@@ -98,6 +123,7 @@ private:
     std::vector<CudaDenseGQALayer> dense_layers_;
     std::vector<CudaGatedDeltaNetLayer> gdn_layers_;
     std::vector<CudaSparseMoELayer> moe_layers_;
+    CudaQwen4ExpWeights qwen4exp_;
     NativeMtp mtp_;
     MiniGraph raw_ir_graph_, fused_ir_graph_, preview_ir_graph_, preview_fused_ir_graph_;
     CudaArena& select_load_arena(CudaContext& ctx, bool private_weights, bool& resize);

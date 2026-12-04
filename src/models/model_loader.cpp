@@ -25,7 +25,7 @@
 namespace fusionrt::model_io {
 
 static void validate_gdn_layer(const LoadedLayerRaw& layer, int64_t taps, const GatedDeltaNetConfig& cfg,
-                               const std::string& prefix) {
+                               const std::string& prefix, bool allow_missing_norms = false) {
     validate_gdn_shape(taps, cfg.head_k_dim, cfg.head_v_dim, cfg.num_k_heads, cfg.num_v_heads);
     const int64_t hidden = cfg.hidden_size, heads = cfg.num_v_heads;
     const int64_t value_width = heads * cfg.head_v_dim;
@@ -59,8 +59,10 @@ static void validate_gdn_layer(const LoadedLayerRaw& layer, int64_t taps, const 
     check("a_proj", layer.a_proj, {heads, hidden});
     check("b_proj", layer.b_proj, {heads, hidden});
     check("o_proj", layer.o_proj, {hidden, value_width});
-    check("attn_norm", layer.attn_norm, {hidden});
-    check("mlp_norm", layer.mlp_norm, {hidden});
+    if (!allow_missing_norms) {
+        check("attn_norm", layer.attn_norm, {hidden});
+        check("mlp_norm", layer.mlp_norm, {hidden});
+    }
     if (!layer.router_w.bytes().empty()) return;
     if (layer.gate_up.bytes().empty()) {
         check("gate", layer.gate, {cfg.intermediate_size, hidden});
@@ -474,8 +476,13 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
         if (err) *err = "GGUF missing required tensor: token_embd.weight";
         return false;
     }
-    if (!gf.find_tensor("output_norm.weight")) {
+    if (!qwen4exp && !gf.find_tensor("output_norm.weight")) {
         if (err) *err = "GGUF missing required tensor: output_norm.weight";
+        return false;
+    }
+    if (qwen4exp && (!gf.find_tensor("output_hc_norm.weight") || !gf.find_tensor("output_hc_down.weight") ||
+                     !gf.find_tensor("output_hc_up.weight"))) {
+        if (err) *err = "GGUF missing required qwen4exp output_hc_{norm,down,up}.weight tensors";
         return false;
     }
 
@@ -507,11 +514,18 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
         return t;
     };
     out.tok_embeddings = req("token_embd.weight");
-    out.final_norm_w = to_f32_host(gf.view_tensor("output_norm.weight"));
+    if (qwen4exp) {
+        out.output_hc_norm = to_f32_host(req("output_hc_norm.weight"));
+        out.output_hc_down = req("output_hc_down.weight");
+        out.output_hc_up = req("output_hc_up.weight");
+    } else {
+        out.final_norm_w = to_f32_host(gf.view_tensor("output_norm.weight"));
+    }
     if (gf.find_tensor("output.weight")) out.lm_head_w = req("output.weight");
 
     const auto mtp_layers = qwen_nextn ? get_arch_int("nextn_predict_layers", 0) : 0;
-    if (mtp_layers > 0 && gf.find_tensor("d2t") && !gf.find_tensor("blk.0.attn_norm.weight")) {
+    if (mtp_layers > 0 && gf.find_tensor("d2t") &&
+        !gf.find_tensor("blk.0.attn_norm.weight") && !gf.find_tensor("blk.0.hc_attn_norm.weight")) {
         if (err) *err = "GGUF contains only a reduced-vocabulary NextN draft head; a standalone model requires the target trunk";
         return false;
     }
@@ -606,11 +620,81 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
         }
     }
     if (qwen4exp) {
-        out.cfg.qwen4exp.residual_streams = dimension("residual_streams", 4, 1, 8);
-        out.cfg.qwen4exp.qsa_block_tokens = dimension("qsa.block_tokens", 4, 1, 32);
-        out.cfg.qwen4exp.qsa_top_k = dimension("qsa.top_k", 16, 0, 64);
-    }
-    if (qwen4exp || !out.cfg.qwen4exp.ngram_table_path.empty()) {
+        auto& q4 = out.cfg.qwen4exp;
+        q4.residual_streams = dimension("hyper_connection.count",
+            get_arch_int("residual_streams", 4), 2, 8);
+        q4.hc_low_rank = dimension("hyper_connection.low_rank", 256, 1, 4096);
+        q4.indexer_head_count = dimension("attention.indexer.head_count", 4, 1, 64);
+        q4.indexer_key_length = dimension("attention.indexer.key_length", 128, 1, 512);
+        q4.indexer_top_k = dimension("attention.indexer.top_k", 2048, 0, 65536);
+        q4.qsa_block_tokens = dimension("qsa.block_tokens", 4, 1, 32);
+        const auto compress_ratios = gf.get_int_array(prefix + "attention.compress_ratios");
+        for (int64_t r : compress_ratios) {
+            if (r > 0) {
+                q4.qsa_block_tokens = static_cast<int>(r);
+                break;
+            }
+        }
+        q4.qsa_top_k = q4.qsa_block_tokens > 0 ? (q4.indexer_top_k / q4.qsa_block_tokens) : 0;
+        const auto ple_layers = gf.get_int_array(prefix + "ple.layers");
+        if (!ple_layers.empty()) {
+            q4.ple_layers.assign(ple_layers.begin(), ple_layers.end());
+            q4.ple_head_dim = dimension("embedding_length_per_layer_input", 128, 1, 4096);
+            q4.ple_ngram_size = dimension("ple.ngram_size", 3, 2, 8);
+            q4.ple_heads_per_ngram = dimension("ple.heads_per_ngram", 8, 1, 64);
+            q4.ple_conv_kernel = dimension("ple.conv_kernel", 4, 1, 16);
+            q4.ple_eos_token_id = dimension("ple.eos_token_id", 248044, 0, INT_MAX);
+            q4.ple_image_token_id = dimension("ple.image_token_id", q4.ple_eos_token_id, 0, INT_MAX);
+            q4.ple_layer_multipliers = gf.get_uint64_array(prefix + "ple.layer_multipliers");
+            q4.ple_head_offsets = gf.get_uint64_array(prefix + "ple.head_offsets");
+            q4.ple_head_vocab_sizes = gf.get_uint64_array(prefix + "ple.head_vocab_sizes");
+            const auto attach_ple_table = [&](const GgufFile& src_gf, const std::string& src_path) -> bool {
+                const auto* t = src_gf.find_tensor("per_layer_token_embd.weight");
+                if (!t || t->shape.size() != 2 || t->shape[1] != q4.ple_head_dim) return false;
+                q4.ngram_table_path = src_path;
+                q4.ple_table_offset = src_gf.data_offset() + t->offset;
+                q4.ple_table_rows = static_cast<uint64_t>(t->shape[0]);
+                q4.ple_table_dtype = t->dtype;
+                if (src_gf.find_tensor("per_layer_token_embd.scale")) {
+                    q4.ple_scale = checkpoint_scale(src_gf.view_tensor("per_layer_token_embd.scale"));
+                }
+                return true;
+            };
+            bool found_ple = attach_ple_table(gf, path);
+            if (!found_ple && !q4.ngram_table_path.empty()) {
+                GgufFile shard;
+                if (shard.load(q4.ngram_table_path, nullptr, false))
+                    found_ple = attach_ple_table(shard, q4.ngram_table_path);
+            }
+            if (!found_ple) {
+                const int64_t split_count = gf.get_int("split.count", 1);
+                if (split_count > 1) {
+                    const auto pos_tag = path.rfind("-00001-of-");
+                    if (pos_tag != std::string::npos) {
+                        for (int64_t s = 2; s <= split_count && !found_ple; ++s) {
+                            char buf[16];
+                            std::snprintf(buf, sizeof(buf), "-%05lld-of-", static_cast<long long>(s));
+                            std::string shard_path = path.substr(0, pos_tag) + buf + path.substr(pos_tag + 10);
+                            GgufFile shard;
+                            if (shard.load(shard_path, nullptr, false))
+                                found_ple = attach_ple_table(shard, shard_path);
+                        }
+                    }
+                }
+            }
+            if (!found_ple) {
+                const auto sidecar = discover_ngram_sidecar(path, q4.ngram_table_path);
+                if (!sidecar.empty()) {
+                    GgufFile shard;
+                    if (shard.load(sidecar, nullptr, false)) found_ple = attach_ple_table(shard, sidecar);
+                }
+            }
+            if (!found_ple) {
+                if (err) *err = "Qwen4Exp PLE enabled in metadata, but per_layer_token_embd.weight was not found in model or split shards";
+                return false;
+            }
+        }
+    } else if (!out.cfg.qwen4exp.ngram_table_path.empty()) {
         out.cfg.qwen4exp.ngram_table_path = discover_ngram_sidecar(path, out.cfg.qwen4exp.ngram_table_path);
     }
     out.cfg.deepstack_layers = arch == "qwen3vl" ? dimension("n_deepstack_layers", 0, 0, out.cfg.num_layers - 1) : 0;
@@ -620,6 +704,7 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
     out.cfg.gdn.intermediate_size = inter;
     out.cfg.gdn.rms_norm_eps = eps;
     out.cfg.gdn.tiled_value_heads = arch == "qwen35" || gated_shared_moe;
+    out.cfg.gdn.sigmoid_output_gate = qwen4exp;
     out.cfg.gdn.num_k_heads = dimension("ssm.group_count", nkv);
     out.cfg.gdn.num_v_heads = dimension("ssm.time_step_rank", nq);
     out.cfg.gdn.head_k_dim = dimension("ssm.state_size", hd);
@@ -674,9 +759,18 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
         return tensor.desc.ndim == 2 && tensor.desc.shape[0] == rows && tensor.desc.shape[1] == cols;
     };
     if ((!out.lm_head_w.bytes().empty() && !matrix(out.lm_head_w, emb_vocab, H)) ||
-        out.final_norm_w.desc.ndim != 1 || out.final_norm_w.desc.shape[0] != H) {
+        (!qwen4exp && (out.final_norm_w.desc.ndim != 1 || out.final_norm_w.desc.shape[0] != H))) {
         if (err) *err = "Invalid GGUF output weight or norm shape";
         return false;
+    }
+    if (qwen4exp) {
+        const int64_t hc_dim = static_cast<int64_t>(out.cfg.qwen4exp.residual_streams) * H;
+        const int64_t hc_lr = out.cfg.qwen4exp.hc_low_rank;
+        if (out.output_hc_norm.desc.ndim != 1 || out.output_hc_norm.desc.shape[0] != hc_dim ||
+            !matrix(out.output_hc_down, hc_lr, hc_dim) || !matrix(out.output_hc_up, hc_dim, hc_lr)) {
+            if (err) *err = "Invalid GGUF qwen4exp output_hc tensor shapes";
+            return false;
+        }
     }
 
     bool saw_gdn = false, saw_moe = false;
@@ -822,6 +916,49 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                 if (i == 0) out.cfg.dense.num_key_value_heads = layer_nkv;
             }
 
+            if (qwen4exp) {
+                const int hc = out.cfg.qwen4exp.residual_streams;
+                const int hc_dim = hc * H;
+                const int hc_lr = out.cfg.qwen4exp.hc_low_rank;
+                auto load_hc = [&](const std::string& tag, HostTensor& norm, HostTensor& down_inject,
+                                   HostTensor& down, HostTensor& up, HostTensor& inject) {
+                    norm = to_f32_host(req(p + tag + "_norm.weight"));
+                    up = req(p + tag + "_up.weight");
+                    if (norm.desc.ndim != 1 || norm.desc.shape[0] != hc_dim || !matrix(up, hc_dim, hc_lr))
+                        throw std::runtime_error("Invalid qwen4exp HC norm/up shape: " + p + tag);
+                    if (gf.find_tensor(p + tag + "_down_inject.weight")) {
+                        down_inject = req(p + tag + "_down_inject.weight");
+                        if (!matrix(down_inject, hc_lr + hc, hc_dim))
+                            throw std::runtime_error("Invalid qwen4exp HC down_inject shape: " + p + tag);
+                    } else {
+                        down = req(p + tag + "_down.weight");
+                        inject = req(p + tag + "_inject.weight");
+                        if (!matrix(down, hc_lr, hc_dim) || !matrix(inject, hc, hc_dim))
+                            throw std::runtime_error("Invalid qwen4exp HC down/inject shape: " + p + tag);
+                    }
+                };
+                load_hc("hc_attn", L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject);
+                load_hc("hc_ffn", L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject);
+                const auto& ple_layers = out.cfg.qwen4exp.ple_layers;
+                if (std::find(ple_layers.begin(), ple_layers.end(), i) != ple_layers.end()) {
+                    L.has_qwen4_ple = true;
+                    L.qwen4_ple_key = req(p + "ple_key.weight");
+                    L.qwen4_ple_value = req(p + "ple_value.weight");
+                    L.qwen4_ple_norm_key = to_f32_host(req(p + "ple_norm_key.weight"));
+                    L.qwen4_ple_norm_query = to_f32_host(req(p + "ple_norm_query.weight"));
+                    L.qwen4_ple_norm_conv = to_f32_host(req(p + "ple_norm_conv.weight"));
+                    L.qwen4_ple_conv1d = to_f32_host(req(p + "ple_conv1d.weight"));
+                    const int ple_in_dim = (out.cfg.qwen4exp.ple_ngram_size - 1) * out.cfg.qwen4exp.ple_heads_per_ngram *
+                                           out.cfg.qwen4exp.ple_head_dim;
+                    if (!matrix(L.qwen4_ple_key, hc_dim, ple_in_dim) || !matrix(L.qwen4_ple_value, H, ple_in_dim) ||
+                        L.qwen4_ple_norm_key.desc.numel() != hc_dim || L.qwen4_ple_norm_query.desc.numel() != hc_dim ||
+                        L.qwen4_ple_norm_conv.desc.numel() != hc_dim ||
+                        L.qwen4_ple_conv1d.desc.numel() != int64_t{hc_dim} * out.cfg.qwen4exp.ple_conv_kernel) {
+                        throw std::runtime_error("Invalid qwen4exp PLE tensor shapes: " + p);
+                    }
+                }
+            }
+
             const bool has_attn = deepseek2 || gf.find_tensor(p + "attn_q.weight") || gf.find_tensor(p + "attn_qkv.weight");
             const bool has_gdn = gf.find_tensor(p + "ssm_conv1d.weight") || gf.find_tensor(p + "gdn_conv.weight");
             if (!deepseek2 && gf.find_tensor(p + "attn_kv_a_mqa.weight")) {
@@ -850,7 +987,9 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                     return t;
                 };
                 const auto ff_norm = p + "post_attention_norm.weight";
-                L.mlp_norm = f32_vector(gated_shared_moe && gf.find_tensor(ff_norm) ? "post_attention_norm.weight" : "ffn_norm.weight", H);
+                if (!qwen4exp) {
+                    L.mlp_norm = f32_vector(gated_shared_moe && gf.find_tensor(ff_norm) ? "post_attention_norm.weight" : "ffn_norm.weight", H);
+                }
                 if (gemma4) {
                     L.routed_norm = f32_vector("pre_ffw_norm_2.weight", H);
                     L.dense_post_norm = f32_vector("post_ffw_norm_1.weight", H);
@@ -862,7 +1001,7 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                 if (L.router_w.desc.shape[0] > std::numeric_limits<int>::max())
                     throw std::runtime_error("GGUF expert count exceeds supported indexing: " + p);
                 const int E = static_cast<int>(L.router_w.desc.shape[0]);
-                if (L.mlp_norm.desc.ndim != 1 || L.mlp_norm.desc.shape[0] != H ||
+                if ((!qwen4exp && (L.mlp_norm.desc.ndim != 1 || L.mlp_norm.desc.shape[0] != H)) ||
                     L.router_w.desc.ndim != 2 || L.router_w.desc.shape[1] != H || E < out.cfg.moe.top_k ||
                     out.cfg.moe.top_k <= 0 || ((gemma4 || gated_shared_moe) && E != mla_experts)) {
                     throw std::runtime_error("Unsupported GGUF expert router shape: " + p);
@@ -987,12 +1126,31 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
             if (has_gdn) {
                 L.kind = 1;
                 saw_gdn = true;
-                L.attn_norm = to_f32_host(req(p + "attn_norm.weight"));
-                L.qkv_proj = gf.find_tensor(p + "attn_qkv.weight") ? req(p + "attn_qkv.weight") : req(p + "gdn_qkv.weight");
-                L.z_proj = gf.find_tensor(p + "attn_gate.weight") ? req(p + "attn_gate.weight") :
-                    (gf.find_tensor(p + "ssm_z.weight") ? req(p + "ssm_z.weight") : req(p + "gdn_z.weight"));
-                L.a_proj = gf.find_tensor(p + "ssm_alpha.weight") ? req(p + "ssm_alpha.weight") : req(p + "gdn_a.weight");
-                L.b_proj = gf.find_tensor(p + "ssm_beta.weight") ? req(p + "ssm_beta.weight") : req(p + "gdn_b.weight");
+                if (!qwen4exp) L.attn_norm = to_f32_host(req(p + "attn_norm.weight"));
+                if (gf.find_tensor(p + "attn_qkv_gate.weight")) {
+                    auto qkvz = req(p + "attn_qkv_gate.weight");
+                    const int64_t v_dim = int64_t{out.cfg.gdn.num_v_heads} * out.cfg.gdn.head_v_dim;
+                    const int64_t conv_dim = 2LL * out.cfg.gdn.num_k_heads * out.cfg.gdn.head_k_dim + v_dim;
+                    if (!matrix(qkvz, conv_dim + v_dim, H))
+                        throw std::runtime_error("Invalid GGUF attn_qkv_gate shape: " + p);
+                    L.qkv_proj = qkvz.slice_dim0(0, conv_dim);
+                    L.z_proj = qkvz.slice_dim0(conv_dim, v_dim);
+                } else {
+                    L.qkv_proj = gf.find_tensor(p + "attn_qkv.weight") ? req(p + "attn_qkv.weight") : req(p + "gdn_qkv.weight");
+                    L.z_proj = gf.find_tensor(p + "attn_gate.weight") ? req(p + "attn_gate.weight") :
+                        (gf.find_tensor(p + "ssm_z.weight") ? req(p + "ssm_z.weight") : req(p + "gdn_z.weight"));
+                }
+                if (gf.find_tensor(p + "ssm_beta_alpha.weight")) {
+                    auto ba = req(p + "ssm_beta_alpha.weight");
+                    const int64_t nv = out.cfg.gdn.num_v_heads;
+                    if (!matrix(ba, 2LL * nv, H))
+                        throw std::runtime_error("Invalid GGUF ssm_beta_alpha shape: " + p);
+                    L.b_proj = ba.slice_dim0(0, nv);
+                    L.a_proj = ba.slice_dim0(nv, nv);
+                } else {
+                    L.a_proj = gf.find_tensor(p + "ssm_alpha.weight") ? req(p + "ssm_alpha.weight") : req(p + "gdn_a.weight");
+                    L.b_proj = gf.find_tensor(p + "ssm_beta.weight") ? req(p + "ssm_beta.weight") : req(p + "gdn_b.weight");
+                }
                 L.conv_w = to_f32_host(gf.find_tensor(p + "ssm_conv1d.weight") ? gf.view_tensor(p + "ssm_conv1d.weight") :
                     req(p + "gdn_conv.weight"));
                 if (gf.find_tensor(p + "ssm_conv1d.bias")) {
@@ -1060,7 +1218,7 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                 }
             } else {
                 L.kind = 0;
-                L.attn_norm = to_f32_host(req(p + "attn_norm.weight"));
+                if (!qwen4exp) L.attn_norm = to_f32_host(req(p + "attn_norm.weight"));
                 auto norm = [&](const std::string& name, int width) {
                     auto t = to_f32_host(req(p + name));
                     if (t.desc.ndim != 1 || t.desc.shape[0] != width) {
@@ -1068,7 +1226,7 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                     }
                     return t;
                 };
-                if (L.attn_norm.desc.ndim != 1 || L.attn_norm.desc.shape[0] != H) {
+                if (!qwen4exp && (L.attn_norm.desc.ndim != 1 || L.attn_norm.desc.shape[0] != H)) {
                     throw std::runtime_error("Invalid GGUF attention norm shape: " + p);
                 }
                 if (gemma4) {
@@ -1147,9 +1305,26 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                 }
                 L.o_proj = req(p + "attn_output.weight");
                 if (!matrix(L.o_proj, H, q_dim)) throw std::runtime_error("Invalid GGUF attention output shape: " + p);
+                if (qwen4exp) {
+                    L.qsa_compress_ratio = layer_int("attention.compress_ratios", i, out.cfg.qwen4exp.qsa_block_tokens);
+                    if (gf.find_tensor(p + "indexer.q_proj.weight")) {
+                        const int idx_h = out.cfg.qwen4exp.indexer_head_count;
+                        const int idx_d = out.cfg.qwen4exp.indexer_key_length;
+                        L.indexer_q_proj = req(p + "indexer.q_proj.weight");
+                        L.indexer_k_proj = req(p + "indexer.k_proj.weight");
+                        L.indexer_q_norm = to_f32_host(req(p + "indexer.q_norm.weight"));
+                        L.indexer_k_norm = to_f32_host(req(p + "indexer.k_norm.weight"));
+                        if (!matrix(L.indexer_q_proj, int64_t{idx_h} * idx_d, H) ||
+                            !matrix(L.indexer_k_proj, idx_d, H) ||
+                            L.indexer_q_norm.desc.numel() != idx_d ||
+                            L.indexer_k_norm.desc.numel() != idx_d) {
+                            throw std::runtime_error("Invalid qwen4exp indexer tensor shapes: " + p);
+                        }
+                    }
+                }
             }
             if (has_moe && !gemma4) {
-                if (L.kind == 1) validate_gdn_layer(L, get_arch_int("ssm.conv_kernel", 4), out.cfg.gdn, p);
+                if (L.kind == 1) validate_gdn_layer(L, get_arch_int("ssm.conv_kernel", 4), out.cfg.gdn, p, qwen4exp);
                 continue;
             }
             L.mlp_norm = to_f32_host(!gemma4 && gf.find_tensor(p + "post_attention_norm.weight") ? gf.view_tensor(p + "post_attention_norm.weight") : req(p + "ffn_norm.weight"));
@@ -1196,20 +1371,28 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                 if (!matrix(t, rows, cols)) throw std::runtime_error("Invalid Qwen NextN matrix: " + key);
                 return t;
             };
-            auto norm = [&](const std::string& name, bool optional) {
+            auto norm = [&](const std::string& name, bool optional, int64_t expected_width = -1) {
                 const auto key = nextn + name + ".weight";
                 if (optional && !gf.find_tensor(key)) return HostTensor{};
                 auto t = to_f32_host(req(key));
-                if (t.desc.ndim != 1 || t.desc.shape[0] != H)
+                const int64_t width = expected_width > 0 ? expected_width : H;
+                if (t.desc.ndim != 1 || t.desc.shape[0] != width)
                     throw std::runtime_error("Invalid Qwen NextN norm: " + key);
                 return t;
             };
+            const int64_t hc_dim = qwen4exp ? static_cast<int64_t>(out.cfg.qwen4exp.residual_streams) * H : H;
             out.mtp_projection = weights("eh_proj", H, 2LL * H, false);
             out.mtp_embedding = weights("embed_tokens", emb_vocab, H, true);
             out.mtp_head = weights("shared_head_head", emb_vocab, H, true);
-            out.mtp_enorm = norm("enorm", false);
-            out.mtp_hnorm = norm("hnorm", false);
-            out.mtp_head_norm = norm("shared_head_norm", true);
+            out.mtp_enorm = norm("enorm", false, H);
+            out.mtp_hnorm = norm("hnorm", false, hc_dim);
+            out.mtp_head_norm = norm("shared_head_norm", true, H);
+            if (qwen4exp) {
+                const int64_t hc_lr = out.cfg.qwen4exp.hc_low_rank;
+                out.mtp_hc_head_norm = norm("hc_head_norm", false, hc_dim);
+                out.mtp_hc_head_down = weights("hc_head_down", hc_lr, hc_dim, false);
+                out.mtp_hc_head_up = weights("hc_head_up", hc_dim, hc_lr, false);
+            }
             const auto scale = [&](std::string_view name) {
                 const auto key = nextn + std::string(name) + ".scale";
                 if (!gf.find_tensor(key)) return 1.f;

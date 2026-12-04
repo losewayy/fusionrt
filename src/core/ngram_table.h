@@ -19,7 +19,7 @@ inline constexpr uint64_t kNgramSeed3 = 0x13198A2E03707344ull;
 uint64_t ngram_hash_2(int32_t t_prev, int32_t t_curr, uint64_t num_buckets);
 uint64_t ngram_hash_3(int32_t t_prev2, int32_t t_prev1, int32_t t_curr, uint64_t num_buckets);
 
-enum class NgramRowFormat { F32, F16, BF16, Q4_0, NF4 };
+enum class NgramRowFormat { F32, F16, BF16, Q4_0, NF4, IQ4_NL };
 
 // Bytes per stored row. Quantized formats pack blocks of 32 elements (18 bytes
 // for Q4_0/NF4), padding the final partial block.
@@ -107,6 +107,59 @@ struct PleConvState {
 void ple_dilated_depthwise_conv1d_f32(const float* input, const float* weight, const float* bias,
                                       const float* gate, float* output, PleConvState& state, int M,
                                       int channels, int kernel_size, int dilation);
+
+// Qwen4Exp multi-head n-gram PLE table backed by Tier 3 SsdPager (zero full-table RAM copy).
+// Exact upstream hash: mixed_n = (ctx[0]*m[0]) ^ ... ^ (ctx[n-1]*m[n-1]);
+// row[h_i] = mixed_n % head_vocab_sizes[h_i] + head_offsets[h_i].
+// An EOS token in the predecessor window cuts everything at or before it to EOS.
+struct Qwen4PleConfig {
+    std::string path;
+    uint64_t data_offset = 0;
+    uint64_t row_count = 0;
+    int head_dim = 128;
+    int ngram_size = 3;
+    int heads_per_ngram = 8;
+    int32_t eos_token_id = 248044;
+    int32_t image_token_id = 248056;
+    float scale = 1.0f;
+    NgramRowFormat format = NgramRowFormat::IQ4_NL;
+    std::vector<uint64_t> layer_multipliers;
+    std::vector<uint64_t> head_offsets;
+    std::vector<uint64_t> head_vocab_sizes;
+    size_t ram_budget_bytes = 256ull * 1024 * 1024;
+    int io_threads = 4;
+
+    int total_heads() const { return (ngram_size - 1) * heads_per_ngram; }
+    int output_dim() const { return total_heads() * head_dim; }
+};
+
+class Qwen4PleTable {
+public:
+    explicit Qwen4PleTable(const Qwen4PleConfig& config);
+    ~Qwen4PleTable();
+
+    Qwen4PleTable(const Qwen4PleTable&) = delete;
+    Qwen4PleTable& operator=(const Qwen4PleTable&) = delete;
+
+    // Look up [tokens.size(), total_heads * head_dim] FP32 embeddings.
+    // prev_tokens holds up to (ngram_size - 1) preceding tokens in oldest-first order
+    // (negative values or missing entries are treated as EOS).
+    void lookup_tokens(std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens, float* out_f32);
+    void prefetch_tokens(std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens);
+
+    const Qwen4PleConfig& config() const { return config_; }
+    io::SsdPagerStats stats() const { return pager_.stats(); }
+    void close() { pager_.close(); }
+
+private:
+    void compute_row_ids(std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens,
+                         std::vector<uint64_t>& out_rows) const;
+
+    Qwen4PleConfig config_;
+    io::SsdPager pager_;
+    std::vector<uint64_t> row_ids_;
+    std::vector<uint8_t> row_scratch_;
+};
 
 // Returns explicit_path if given (throwing if missing), else the first existing
 // sibling of model_path among <stem>.ngram.gguf, <stem>-ngram.gguf,

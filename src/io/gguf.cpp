@@ -149,6 +149,10 @@ GgufMetaValue read_gguf_val(GgufReader& ifs, uint32_t vtype) {
                 return read_array<int32_t>(ifs, n);
             } else if (elem_type == static_cast<uint32_t>(GgufValType::UINT32)) {
                 return read_array<uint32_t>(ifs, n);
+            } else if (elem_type == static_cast<uint32_t>(GgufValType::INT64)) {
+                return read_array<int64_t>(ifs, n);
+            } else if (elem_type == static_cast<uint32_t>(GgufValType::UINT64)) {
+                return read_array<uint64_t>(ifs, n);
             } else if (elem_type == static_cast<uint32_t>(GgufValType::FLOAT32)) {
                 return read_array<float>(ifs, n);
             } else {
@@ -221,6 +225,18 @@ void write_gguf_val(std::ofstream& ofs, const GgufMetaValue& mv) {
         const auto& arr = std::get<std::vector<uint32_t>>(mv);
         write_le<uint64_t>(ofs, arr.size());
         if (!arr.empty()) ofs.write(reinterpret_cast<const char*>(arr.data()), static_cast<std::streamsize>(arr.size() * 4));
+    } else if (std::holds_alternative<std::vector<int64_t>>(mv)) {
+        write_le(ofs, static_cast<uint32_t>(GgufValType::ARRAY));
+        write_le(ofs, static_cast<uint32_t>(GgufValType::INT64));
+        const auto& arr = std::get<std::vector<int64_t>>(mv);
+        write_le<uint64_t>(ofs, arr.size());
+        if (!arr.empty()) ofs.write(reinterpret_cast<const char*>(arr.data()), static_cast<std::streamsize>(arr.size() * 8));
+    } else if (std::holds_alternative<std::vector<uint64_t>>(mv)) {
+        write_le(ofs, static_cast<uint32_t>(GgufValType::ARRAY));
+        write_le(ofs, static_cast<uint32_t>(GgufValType::UINT64));
+        const auto& arr = std::get<std::vector<uint64_t>>(mv);
+        write_le<uint64_t>(ofs, arr.size());
+        if (!arr.empty()) ofs.write(reinterpret_cast<const char*>(arr.data()), static_cast<std::streamsize>(arr.size() * 8));
     } else if (std::holds_alternative<std::vector<float>>(mv)) {
         write_le(ofs, static_cast<uint32_t>(GgufValType::ARRAY));
         write_le(ofs, static_cast<uint32_t>(GgufValType::FLOAT32));
@@ -407,8 +423,50 @@ std::vector<float> GgufFile::get_float_array(const std::string& key) const {
 
 std::vector<int32_t> GgufFile::get_int_array(const std::string& key) const {
     auto it = metadata_.find(key);
-    if (it != metadata_.end() && std::holds_alternative<std::vector<int32_t>>(it->second)) {
+    if (it == metadata_.end()) return {};
+    if (std::holds_alternative<std::vector<int32_t>>(it->second)) {
         return std::get<std::vector<int32_t>>(it->second);
+    }
+    if (std::holds_alternative<std::vector<uint32_t>>(it->second)) {
+        const auto& src = std::get<std::vector<uint32_t>>(it->second);
+        std::vector<int32_t> out(src.size());
+        for (size_t i = 0; i < src.size(); ++i) out[i] = static_cast<int32_t>(src[i]);
+        return out;
+    }
+    return {};
+}
+
+std::vector<uint64_t> GgufFile::get_uint64_array(const std::string& key) const {
+    auto it = metadata_.find(key);
+    if (it == metadata_.end()) return {};
+    if (std::holds_alternative<std::vector<uint64_t>>(it->second)) {
+        return std::get<std::vector<uint64_t>>(it->second);
+    }
+    if (std::holds_alternative<std::vector<int64_t>>(it->second)) {
+        const auto& src = std::get<std::vector<int64_t>>(it->second);
+        std::vector<uint64_t> out(src.size());
+        for (size_t i = 0; i < src.size(); ++i) out[i] = static_cast<uint64_t>(src[i]);
+        return out;
+    }
+    if (std::holds_alternative<std::vector<uint32_t>>(it->second)) {
+        const auto& src = std::get<std::vector<uint32_t>>(it->second);
+        std::vector<uint64_t> out(src.size());
+        for (size_t i = 0; i < src.size(); ++i) out[i] = static_cast<uint64_t>(src[i]);
+        return out;
+    }
+    if (std::holds_alternative<std::vector<int32_t>>(it->second)) {
+        const auto& src = std::get<std::vector<int32_t>>(it->second);
+        std::vector<uint64_t> out(src.size());
+        for (size_t i = 0; i < src.size(); ++i) out[i] = static_cast<uint64_t>(src[i]);
+        return out;
+    }
+    return {};
+}
+
+std::vector<bool> GgufFile::get_bool_array(const std::string& key) const {
+    auto it = metadata_.find(key);
+    if (it != metadata_.end() && std::holds_alternative<std::vector<bool>>(it->second)) {
+        return std::get<std::vector<bool>>(it->second);
     }
     return {};
 }

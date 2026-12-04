@@ -125,6 +125,7 @@ private:
     Tensor mtp_seed_;
     struct DecodeBatchWorkspace;
     std::shared_ptr<DecodeBatchWorkspace> decode_batch_;
+    int32_t last_host_token_ = -1;
     bool capture_mtp_hidden_ = false;
 };
 

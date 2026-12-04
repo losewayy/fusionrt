@@ -107,7 +107,23 @@ size_t CudaSessionManager::session_storage_bytes() const {
                        aligned(static_cast<size_t>(g.num_v_heads) * g.head_k_dim * g.head_v_dim *
                                dtype_type_size(gdn_state_dtype_));
     }
-    return table_bytes + state_bytes;
+    const auto& q4 = weights_.config().qwen4exp;
+    size_t qsa_bytes = 0;
+    if (q4.enabled()) {
+        if (q4.has_ple() && q4.ple_conv_kernel > 1) {
+            const size_t hist = static_cast<size_t>(q4.ple_conv_kernel - 1) * std::max(1, q4.ple_ngram_size);
+            state_bytes += aligned(hist * static_cast<size_t>(q4.residual_streams) * weights_.config().dense.hidden_size * sizeof(float));
+        }
+        const int qsa_n = weights_.qwen4exp().qsa_layer_count;
+        if (qsa_n > 0 && q4.qsa_block_tokens > 0) {
+            const size_t max_pools = static_cast<size_t>((weights_.config().dense.max_seq_len + q4.qsa_block_tokens - 1) / q4.qsa_block_tokens);
+            const size_t idx_dim = static_cast<size_t>(q4.indexer_key_length);
+            qsa_bytes = static_cast<size_t>(qsa_n) * (
+                aligned(max_pools * idx_dim * sizeof(float)) +
+                aligned(static_cast<size_t>(q4.qsa_block_tokens) * idx_dim * sizeof(float)));
+        }
+    }
+    return table_bytes + state_bytes + qsa_bytes;
 }
 
 std::unique_ptr<CudaSessionManager::CudaSession> CudaSessionManager::make_cuda_session() const {
@@ -126,7 +142,30 @@ std::unique_ptr<CudaSessionManager::CudaSession> CudaSessionManager::make_cuda_s
             Tensor::from_shape({g.num_v_heads, g.head_k_dim, g.head_v_dim}, gdn_state_dtype_, Backend::CUDA)});
         state_bytes += aligned(slot->gdn.back().convolution.nbytes()) + aligned(slot->gdn.back().recurrence.nbytes());
     }
-    slot->storage.init(table_bytes + state_bytes);
+    const auto& q4 = weights_.config().qwen4exp;
+    size_t qsa_bytes = 0;
+    int64_t ple_hist = 0, ple_hc_dim = 0;
+    if (q4.enabled()) {
+        if (q4.has_ple() && q4.ple_conv_kernel > 1) {
+            ple_hist = static_cast<int64_t>(q4.ple_conv_kernel - 1) * std::max(1, q4.ple_ngram_size);
+            ple_hc_dim = static_cast<int64_t>(q4.residual_streams) * weights_.config().dense.hidden_size;
+            slot->qwen4exp.ple_conv_state = Tensor::from_shape({ple_hist, ple_hc_dim}, DType::F32, Backend::CUDA);
+            state_bytes += aligned(slot->qwen4exp.ple_conv_state.nbytes());
+        }
+        const int qsa_n = weights_.qwen4exp().qsa_layer_count;
+        if (qsa_n > 0 && q4.qsa_block_tokens > 0) {
+            const int64_t max_pools = (weights_.config().dense.max_seq_len + q4.qsa_block_tokens - 1) / q4.qsa_block_tokens;
+            const int64_t idx_dim = q4.indexer_key_length;
+            slot->qwen4exp.qsa.resize(static_cast<size_t>(qsa_n));
+            for (int q = 0; q < qsa_n; ++q) {
+                slot->qwen4exp.qsa[q].pooled_k = Tensor::from_shape({max_pools, idx_dim}, DType::F32, Backend::CUDA);
+                slot->qwen4exp.qsa[q].raw_tail_k = Tensor::from_shape({q4.qsa_block_tokens, idx_dim}, DType::F32, Backend::CUDA);
+                qsa_bytes += aligned(slot->qwen4exp.qsa[q].pooled_k.nbytes()) +
+                             aligned(slot->qwen4exp.qsa[q].raw_tail_k.nbytes());
+            }
+        }
+    }
+    slot->storage.init(table_bytes + state_bytes + qsa_bytes);
     for (const auto& layer : weights_.dense_layers()) {
         const auto& d = layer.cfg;
         const bool mla = d.mla.latent_rank > 0;
@@ -144,6 +183,14 @@ std::unique_ptr<CudaSessionManager::CudaSession> CudaSessionManager::make_cuda_s
             state.recurrence.data = data;
             data += aligned(state.recurrence.nbytes());
         }
+        if (ple_hist > 0) {
+            slot->qwen4exp.ple_conv_state.data = data;
+            data += aligned(slot->qwen4exp.ple_conv_state.nbytes());
+        }
+    }
+    for (auto& qs : slot->qwen4exp.qsa) {
+        qs.pooled_k.data = slot->storage.alloc(qs.pooled_k.nbytes());
+        qs.raw_tail_k.data = slot->storage.alloc(qs.raw_tail_k.nbytes());
     }
     return slot;
 }
@@ -287,6 +334,12 @@ void CudaSessionManager::zero_cuda_gdn(CudaContext& ctx) {
     auto& slot = active();
     if (slot.ssm_bytes != 0) {
         FUSIONRT_CUDA_CHECK(cudaMemsetAsync(slot.gdn_data, 0, slot.ssm_bytes, ctx.stream()));
+    }
+    slot.qwen4exp.ple_prev_tokens.clear();
+    for (auto& qs : slot.qwen4exp.qsa) {
+        if (qs.raw_tail_k.data) {
+            FUSIONRT_CUDA_CHECK(cudaMemsetAsync(qs.raw_tail_k.ptr(), 0, qs.raw_tail_k.nbytes(), ctx.stream()));
+        }
     }
 }
 
@@ -972,12 +1025,29 @@ void CudaSessionManager::download_recurrent(CudaContext& ctx, HostRecurrentState
     for (const auto& state : active().gdn) {
         snapshot.emplace_back(ctx.download(state.convolution), ctx.download(state.recurrence));
     }
+    if (active().qwen4exp.ple_conv_state.data) {
+        HostTensor prev_ht;
+        if (!active().qwen4exp.ple_prev_tokens.empty()) {
+            prev_ht = HostTensor::create({static_cast<int64_t>(active().qwen4exp.ple_prev_tokens.size())}, DType::I32);
+            std::memcpy(prev_ht.data<int32_t>(), active().qwen4exp.ple_prev_tokens.data(), prev_ht.bytes().size());
+        }
+        snapshot.emplace_back(ctx.download(active().qwen4exp.ple_conv_state), std::move(prev_ht));
+    }
 }
 
 void CudaSessionManager::upload_recurrent(CudaContext& ctx, const HostRecurrentState& snapshot) {
-    for (size_t i = 0; i < snapshot.size(); ++i) {
+    const size_t n_gdn = active().gdn.size();
+    for (size_t i = 0; i < std::min(snapshot.size(), n_gdn); ++i) {
         ctx.upload_into(snapshot[i].first, active().gdn[i].convolution);
         ctx.upload_into(snapshot[i].second, active().gdn[i].recurrence);
+    }
+    if (snapshot.size() > n_gdn && active().qwen4exp.ple_conv_state.data) {
+        ctx.upload_into(snapshot[n_gdn].first, active().qwen4exp.ple_conv_state);
+        active().qwen4exp.ple_prev_tokens.clear();
+        if (!snapshot[n_gdn].second.bytes().empty()) {
+            const auto* p = snapshot[n_gdn].second.data<int32_t>();
+            active().qwen4exp.ple_prev_tokens.assign(p, p + snapshot[n_gdn].second.desc.numel());
+        }
     }
 }
 

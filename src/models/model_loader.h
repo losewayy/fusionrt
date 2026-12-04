@@ -27,6 +27,13 @@ struct LoadedLayerRaw {
     HostTensor router_bias, shared_gate, router_scale, expert_gate_scale, expert_up_scale, expert_down_scale;
     HostTensor routed_norm, dense_post_norm, routed_post_norm;
     bool has_shared = false;
+    // Qwen4Exp HyperConnection, QSA indexer, and PLE
+    int qsa_compress_ratio = 0;
+    bool has_qwen4_ple = false;
+    HostTensor hc_attn_norm, hc_attn_down_inject, hc_attn_down, hc_attn_up, hc_attn_inject;
+    HostTensor hc_ffn_norm, hc_ffn_down_inject, hc_ffn_down, hc_ffn_up, hc_ffn_inject;
+    HostTensor indexer_q_proj, indexer_q_norm, indexer_k_proj, indexer_k_norm;
+    HostTensor qwen4_ple_key, qwen4_ple_value, qwen4_ple_norm_key, qwen4_ple_norm_query, qwen4_ple_norm_conv, qwen4_ple_conv1d;
 };
 
 struct LoadedModelRaw {
@@ -36,6 +43,8 @@ struct LoadedModelRaw {
     HostTensor lm_head_w;
     HostTensor rope_factors;
     HostTensor mtp_projection, mtp_embedding, mtp_enorm, mtp_hnorm, mtp_head_norm, mtp_head;
+    HostTensor output_hc_norm, output_hc_down, output_hc_up;
+    HostTensor mtp_hc_head_norm, mtp_hc_head_down, mtp_hc_head_up;
     float mtp_projection_scale = 1.f, mtp_head_scale = 1.f;
     GemmaLayerInputWeights<HostTensor> gemma_inputs;
     bool hadamard_folded = false;

@@ -174,4 +174,202 @@ void gated_residual_final_mix_f32(const float* x_streams, const float* final_w,
     k_gr_final_mix<<<blocks, kGRThreads, 0, stream>>>(x_streams, final_w, sample_hidden, M, S, H);
 }
 
+namespace {
+
+__global__ void k_hc_grouped_rmsnorm(const float* __restrict__ x, const float* __restrict__ w,
+                                     float* __restrict__ out, int hc, int H, float eps) {
+    __shared__ float red[32];
+    const int row = blockIdx.x;  // m * hc + c
+    const int c = row % hc;
+    const int tid = threadIdx.x;
+    const float* src = x + static_cast<int64_t>(row) * H;
+    const float* wc = w + static_cast<int64_t>(c) * H;
+    float* dst = out + static_cast<int64_t>(row) * H;
+    float sq = 0.0f;
+    for (int h = tid; h < H; h += blockDim.x) {
+        const float v = src[h];
+        sq += v * v;
+    }
+    const float inv = rsqrtf(block_reduce_sum(sq, red) / static_cast<float>(H) + eps);
+    for (int h = tid; h < H; h += blockDim.x) dst[h] = src[h] * inv * wc[h];
+}
+
+__global__ void k_hc_scale_silu_split(const float* __restrict__ src, float* __restrict__ lo_silu,
+                                      float* __restrict__ inject_out, int M, int n_lo, int hc, float scale) {
+    const int stride_in = inject_out ? (n_lo + hc) : n_lo;
+    const int64_t total = static_cast<int64_t>(M) * stride_in;
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += step) {
+        const int64_t m = idx / stride_in;
+        const int col = static_cast<int>(idx - m * stride_in);
+        const float v = src[idx] * scale;
+        if (col < n_lo) {
+            lo_silu[m * n_lo + col] = silu_f(v);
+        } else if (inject_out) {
+            inject_out[m * hc + (col - n_lo)] = v;
+        }
+    }
+}
+
+__global__ void k_hc_pre_gated_mean(const float* __restrict__ xn, const float* __restrict__ gate,
+                                    float* __restrict__ out, int M, int hc, int H) {
+    const int64_t total = static_cast<int64_t>(M) * H;
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += step) {
+        const int64_t m = idx / H;
+        const int64_t h = idx - m * H;
+        const int64_t base = m * hc * H + h;
+        float acc = 0.0f;
+        for (int c = 0; c < hc; ++c) {
+            const int64_t off = base + static_cast<int64_t>(c) * H;
+            const float g = 1.0f / (1.0f + expf(-gate[off]));
+            acc += xn[off] * g;
+        }
+        out[idx] = acc * inv_hc;
+    }
+}
+
+__global__ void k_hc_post_inject(float* __restrict__ res_hc, const float* __restrict__ block_out,
+                                 const float* __restrict__ inject, int M, int hc, int H) {
+    const int64_t total = static_cast<int64_t>(M) * hc * H;
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += step) {
+        const int64_t row = idx / H;
+        const int64_t h = idx - row * H;
+        const int64_t m = row / hc;
+        const float w = 2.0f / (1.0f + expf(-inject[row]));
+        res_hc[idx] += block_out[m * H + h] * w;
+    }
+}
+
+__global__ void k_ple_gate_value(const float* __restrict__ key, const float* __restrict__ query,
+                                 const float* __restrict__ value, float* __restrict__ gated,
+                                 int hc, int H) {
+    __shared__ float red[32];
+    const int row = blockIdx.x;  // m * hc + c
+    const int m = row / hc;
+    const int tid = threadIdx.x;
+    const float* kp = key + static_cast<int64_t>(row) * H;
+    const float* qp = query + static_cast<int64_t>(row) * H;
+    const float* vp = value + static_cast<int64_t>(m) * H;
+    float* gp = gated + static_cast<int64_t>(row) * H;
+    float dot = 0.0f;
+    for (int h = tid; h < H; h += blockDim.x) dot += kp[h] * qp[h];
+    const float s = block_reduce_sum(dot, red) * rsqrtf(static_cast<float>(H));
+    const float sgn = s > 0.0f ? 1.0f : (s < 0.0f ? -1.0f : 0.0f);
+    const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
+    const float g = 1.0f / (1.0f + expf(-(sgn * mag)));
+    for (int h = tid; h < H; h += blockDim.x) gp[h] = vp[h] * g;
+}
+
+__global__ void k_ple_dilated_conv1d_silu_add(const float* __restrict__ x_norm, const float* __restrict__ conv_w,
+                                              float* __restrict__ conv_state, const float* __restrict__ gated,
+                                              float* __restrict__ res_hc, int M, int C, int K, int dil,
+                                              bool update_state) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int hist = (K - 1) * dil;
+    const float* wc = conv_w + static_cast<int64_t>(c) * K;
+    auto read_ext = [&](int pos) -> float {
+        if (pos < hist) return conv_state[static_cast<int64_t>(pos) * C + c];
+        return x_norm[static_cast<int64_t>(pos - hist) * C + c];
+    };
+    for (int t = 0; t < M; ++t) {
+        float acc = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            const int ext_pos = t + hist - (K - 1 - k) * dil;
+            acc += wc[k] * read_ext(ext_pos);
+        }
+        const int64_t off = static_cast<int64_t>(t) * C + c;
+        res_hc[off] += gated[off] + silu_f(acc);
+    }
+    if (update_state) {
+        // Save trailing `hist` rows of [conv_state(hist), x_norm(M)] into conv_state.
+        if (M >= hist) {
+            for (int r = 0; r < hist; ++r) {
+                conv_state[static_cast<int64_t>(r) * C + c] =
+                    x_norm[static_cast<int64_t>(M - hist + r) * C + c];
+            }
+        } else {
+            const int keep = hist - M;
+            for (int r = 0; r < keep; ++r) {
+                conv_state[static_cast<int64_t>(r) * C + c] =
+                    conv_state[static_cast<int64_t>(r + M) * C + c];
+            }
+            for (int r = 0; r < M; ++r) {
+                conv_state[static_cast<int64_t>(keep + r) * C + c] =
+                    x_norm[static_cast<int64_t>(r) * C + c];
+            }
+        }
+    }
+}
+
+__global__ void k_mtp_hc_concat(const float* __restrict__ e_norm, const float* __restrict__ h_norm,
+                                float* __restrict__ out, int M, int hc, int H) {
+    const int64_t total = static_cast<int64_t>(M) * hc * H;
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += step) {
+        const int64_t row = idx / H;
+        const int64_t h = idx - row * H;
+        const int64_t m = row / hc;
+        float* dst = out + row * (2 * H);
+        dst[h] = e_norm[m * H + h];
+        dst[H + h] = h_norm[idx];
+    }
+}
+
+}  // namespace
+
+void hc_grouped_rmsnorm_f32(const float* x, const float* w, float* out,
+                            int M, int hc, int H, float eps, cudaStream_t stream) {
+    if (M <= 0) return;
+    k_hc_grouped_rmsnorm<<<M * hc, kGRThreads, 0, stream>>>(x, w, out, hc, H, eps);
+}
+
+void hc_scale_silu_split_f32(const float* lo_inject, float* lo_silu, float* inject_out,
+                             int M, int n_lo, int hc, float scale, cudaStream_t stream) {
+    if (M <= 0) return;
+    const int64_t total = static_cast<int64_t>(M) * (inject_out ? (n_lo + hc) : n_lo);
+    k_hc_scale_silu_split<<<gr_grid_blocks(total), kGRThreads, 0, stream>>>(
+        lo_inject, lo_silu, inject_out, M, n_lo, hc, scale);
+}
+
+void hc_pre_gated_mean_f32(const float* xn, const float* gate, float* out,
+                           int M, int hc, int H, cudaStream_t stream) {
+    if (M <= 0) return;
+    const int64_t total = static_cast<int64_t>(M) * H;
+    k_hc_pre_gated_mean<<<gr_grid_blocks(total), kGRThreads, 0, stream>>>(xn, gate, out, M, hc, H);
+}
+
+void hc_post_inject_f32(float* res_hc, const float* block_out, const float* inject,
+                        int M, int hc, int H, cudaStream_t stream) {
+    if (M <= 0) return;
+    const int64_t total = static_cast<int64_t>(M) * hc * H;
+    k_hc_post_inject<<<gr_grid_blocks(total), kGRThreads, 0, stream>>>(res_hc, block_out, inject, M, hc, H);
+}
+
+void ple_gate_value_f32(const float* key, const float* query, const float* value, float* gated,
+                        int M, int hc, int H, cudaStream_t stream) {
+    if (M <= 0) return;
+    k_ple_gate_value<<<M * hc, kGRThreads, 0, stream>>>(key, query, value, gated, hc, H);
+}
+
+void ple_dilated_conv1d_silu_add_f32(const float* x_norm, const float* conv_w, float* conv_state,
+                                     const float* gated, float* res_hc,
+                                     int M, int C, int K, int dil, bool update_state,
+                                     cudaStream_t stream) {
+    if (M <= 0) return;
+    const int blocks = (C + kGRThreads - 1) / kGRThreads;
+    k_ple_dilated_conv1d_silu_add<<<blocks, kGRThreads, 0, stream>>>(
+        x_norm, conv_w, conv_state, gated, res_hc, M, C, K, dil, update_state);
+}
+
+void mtp_hc_concat_f32(const float* e_norm, const float* h_norm, float* out,
+                       int M, int hc, int H, cudaStream_t stream) {
+    if (M <= 0) return;
+    const int64_t total = static_cast<int64_t>(M) * hc * H;
+    k_mtp_hc_concat<<<gr_grid_blocks(total), kGRThreads, 0, stream>>>(e_norm, h_norm, out, M, hc, H);
+}
+
 }  // namespace fusionrt::cuda_ops
