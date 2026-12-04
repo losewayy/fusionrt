@@ -336,6 +336,7 @@ void CudaSessionManager::zero_cuda_gdn(CudaContext& ctx) {
         FUSIONRT_CUDA_CHECK(cudaMemsetAsync(slot.gdn_data, 0, slot.ssm_bytes, ctx.stream()));
     }
     slot.qwen4exp.ple_prev_tokens.clear();
+    slot.qwen4exp.graph_cache.reset();
     for (auto& qs : slot.qwen4exp.qsa) {
         if (qs.raw_tail_k.data) {
             FUSIONRT_CUDA_CHECK(cudaMemsetAsync(qs.raw_tail_k.ptr(), 0, qs.raw_tail_k.nbytes(), ctx.stream()));
@@ -343,10 +344,17 @@ void CudaSessionManager::zero_cuda_gdn(CudaContext& ctx) {
     }
 }
 
+void CudaSessionManager::invalidate_qwen4exp_graphs() {
+    for (auto& slot : cuda_slots_) {
+        if (slot) slot->qwen4exp.graph_cache.reset();
+    }
+}
+
 void CudaSessionManager::reset_kv_and_state(CudaContext& ctx) {
     clear_cuda_history();
     truncate(0);
     zero_cuda_gdn(ctx);
+    invalidate_qwen4exp_graphs();
     ctx.synchronize();
 }
 

@@ -490,7 +490,7 @@ void execute_qwen4exp_trunk_cuda(
     int M, int start_pos, bool use_fused, bool compute_logits, bool all_logits,
     bool verify, float* nextn_out,
     GdnReplay* gdn_replay, Qwen4ExpReplay* q4_replay,
-    LayerTrace* layer_trace) {
+    LayerTrace* layer_trace, bool use_graph) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const auto& cfg = weights.config();
@@ -530,8 +530,6 @@ void execute_qwen4exp_trunk_cuda(
 
     // 2. Expand input embeddings [M, H] -> res_hc [M, hc, H]
     auto res_hc = cuda_scratch(ctx, {M, hc_dim});
-    cuda_ops::gated_residual_expand_f32(tok_embd_in.ptr<float>(), res_hc.ptr<float>(), nullptr, M, hc, H, stream);
-
     auto mixed = cuda_scratch(ctx, {M, H});
     auto block_out = cuda_scratch(ctx, {M, H});
     auto inject = cuda_scratch(ctx, {M, hc});
@@ -540,8 +538,125 @@ void execute_qwen4exp_trunk_cuda(
     const auto& gdn_layers = weights.gdn_layers();
     const auto& moe_layers = weights.moe_layers();
 
+    const bool can_graph = use_graph && M == 1 && !verify && !q4_replay && !gdn_replay &&
+                           !layer_trace && !ctx.moe_route_trace;
+    Qwen4ExpGraphCache* gc = nullptr;
+    if (can_graph) {
+        if (!q4_state.graph_cache) {
+            q4_state.graph_cache = std::make_shared<Qwen4ExpGraphCache>();
+        }
+        gc = q4_state.graph_cache.get();
+        if (!gc->capture_failed) {
+            Qwen4ExpGraphCache::Key key;
+            key.tok_embd = tok_embd_in.ptr();
+            key.ple_emb = ple_emb.data ? ple_emb.ptr() : nullptr;
+            key.res_hc = res_hc.ptr();
+            key.mixed = mixed.ptr();
+            key.block_out = block_out.ptr();
+            key.inject = inject.ptr();
+            key.logits = compute_logits ? logits_buf.ptr() : nullptr;
+            key.nextn_out = nextn_out;
+            key.ple_conv = q4_state.ple_conv_state.data ? q4_state.ple_conv_state.ptr() : nullptr;
+            key.gdn_first = gdn_states.empty() ? nullptr : gdn_states[0].recurrence.ptr();
+            key.scratch_offset = ctx.scratch_arena().used();
+            key.use_fused = use_fused;
+            key.compute_logits = compute_logits;
+            key.num_layers = cfg.num_layers;
+            if (!gc->initialized || !(gc->key == key)) {
+                gc->reset();
+                gc->key = key;
+                gc->pre_attn.resize(static_cast<size_t>(cfg.num_layers));
+                gc->qsa_post_attn.resize(static_cast<size_t>(cfg.num_layers));
+                gc->initialized = true;
+            }
+        }
+    }
+
+    const bool defer_post_moe = (gc != nullptr && !gc->capture_failed && cfg.num_layers > 0);
+    auto run_segment = [&](std::unique_ptr<CudaGraphExec>& slot, auto&& fn) {
+        if (!gc || gc->capture_failed) {
+            fn();
+            return;
+        }
+        if (!slot) slot = std::make_unique<CudaGraphExec>();
+        if (!slot->valid()) {
+            try {
+                slot->capture(stream, fn);
+            } catch (...) {
+                gc->capture_failed = true;
+                gc->reset();
+                fn();
+                return;
+            }
+        }
+        slot->launch(stream);
+    };
+
+    if (!defer_post_moe) {
+        cuda_ops::gated_residual_expand_f32(tok_embd_in.ptr<float>(), res_hc.ptr<float>(), nullptr, M, hc, H, stream);
+    }
+
     for (int il = 0; il < cfg.num_layers; ++il) {
         const auto& q4l = q4w.layers[static_cast<size_t>(il)];
+
+        if (defer_post_moe) {
+            if (q4l.kind == 1) {
+                // GDN layer (30 of 40): fold previous post-MoE inject + PLE + HC attn + GDN + post-attn inject + HC ffn
+                // into a single zero-pos-dependence CUDA Graph.
+                run_segment(gc->pre_attn[static_cast<size_t>(il)], [&]() {
+                    if (il == 0) {
+                        cuda_ops::gated_residual_expand_f32(tok_embd_in.ptr<float>(), res_hc.ptr<float>(), nullptr, M, hc, H, stream);
+                    } else {
+                        cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
+                    }
+                    if (q4l.has_ple && ple_emb.data) {
+                        run_qwen4_ple(ctx, q4l, q4, q4_state, ple_emb, res_hc.ptr<float>(),
+                                      M, hc, H, eps, use_fused, verify, nullptr);
+                    }
+                    run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
+                               q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
+                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
+                    run_qwen4_gdn(ctx, gdn_layers[q4l.sub_index], gdn_states[q4l.sub_index], q4l.sub_index,
+                                  mixed.ptr<float>(), block_out.ptr<float>(), M, use_fused, verify, nullptr);
+                    cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), block_out.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
+                    run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
+                               q4l.hc_ffn_down, q4l.hc_ffn_up, q4l.hc_ffn_inject,
+                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
+                });
+            } else {
+                // QSA layer (10 of 40): graph-capture pre-attention (prev post-MoE + PLE + HC attn) and
+                // post-attention (post-attn inject + HC ffn), keeping pos-dependent QSA attention eager.
+                run_segment(gc->pre_attn[static_cast<size_t>(il)], [&]() {
+                    if (il == 0) {
+                        cuda_ops::gated_residual_expand_f32(tok_embd_in.ptr<float>(), res_hc.ptr<float>(), nullptr, M, hc, H, stream);
+                    } else {
+                        cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
+                    }
+                    if (q4l.has_ple && ple_emb.data) {
+                        run_qwen4_ple(ctx, q4l, q4, q4_state, ple_emb, res_hc.ptr<float>(),
+                                      M, hc, H, eps, use_fused, verify, nullptr);
+                    }
+                    run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
+                               q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
+                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
+                });
+                run_qwen4_qsa(ctx, dense_layers[q4l.sub_index], q4l, q4, kv_states[q4l.sub_index], q4_state,
+                              mixed.ptr<float>(), block_out.ptr<float>(), M, start_pos, use_fused, verify, nullptr);
+                run_segment(gc->qsa_post_attn[static_cast<size_t>(il)], [&]() {
+                    cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), block_out.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
+                    run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
+                               q4l.hc_ffn_down, q4l.hc_ffn_up, q4l.hc_ffn_inject,
+                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
+                });
+            }
+            {
+                auto moe_rewind = ctx.scratch_arena().scoped_rewind();
+                Tensor moe_io = mixed.view({H});
+                moe_layers[static_cast<size_t>(q4l.moe_index)].forward_prefill_cuda(
+                    ctx, moe_io, 1, use_fused, q4l.moe_index, -1, true);
+            }
+            continue;
+        }
 
         if (q4l.has_ple && ple_emb.data) {
             run_qwen4_ple(ctx, q4l, q4, q4_state, ple_emb, res_hc.ptr<float>(),
@@ -580,23 +695,33 @@ void execute_qwen4exp_trunk_cuda(
         }
     }
 
-    if (nextn_out) {
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
-            nextn_out, res_hc.ptr(), static_cast<size_t>(M) * hc_dim * sizeof(float),
-            cudaMemcpyDeviceToDevice, stream));
-    }
-
-    if (compute_logits) {
-        const bool tail_only = !all_logits && M > 1;
-        const int logit_rows = tail_only ? 1 : M;
-        const float* hc_src = tail_only ? (res_hc.ptr<float>() + static_cast<size_t>(M - 1) * hc_dim)
-                                        : res_hc.ptr<float>();
-        auto final_h = cuda_scratch(ctx, {logit_rows, H});
-        const Tensor empty;
-        run_hc_mix(ctx, hc_src, q4w.output_hc_norm, empty, q4w.output_hc_down, q4w.output_hc_up, empty,
-                   final_h.ptr<float>(), nullptr, logit_rows, hc, H, hc_lr, eps, use_fused, verify);
-        dispatch_linear(ctx, final_h.ptr<float>(), weights.lm_head(), logits_buf.ptr<float>(),
-                        logit_rows, cfg.vocab_size, H, use_fused, verify);
+    auto run_tail = [&]() {
+        if (defer_post_moe) {
+            cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
+        }
+        if (nextn_out) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                nextn_out, res_hc.ptr(), static_cast<size_t>(M) * hc_dim * sizeof(float),
+                cudaMemcpyDeviceToDevice, stream));
+        }
+        if (compute_logits) {
+            auto tail_rewind = ctx.scratch_arena().scoped_rewind();
+            const bool tail_only = !all_logits && M > 1;
+            const int logit_rows = tail_only ? 1 : M;
+            const float* hc_src = tail_only ? (res_hc.ptr<float>() + static_cast<size_t>(M - 1) * hc_dim)
+                                            : res_hc.ptr<float>();
+            auto final_h = cuda_scratch(ctx, {logit_rows, H});
+            const Tensor empty;
+            run_hc_mix(ctx, hc_src, q4w.output_hc_norm, empty, q4w.output_hc_down, q4w.output_hc_up, empty,
+                       final_h.ptr<float>(), nullptr, logit_rows, hc, H, hc_lr, eps, use_fused, verify);
+            dispatch_linear(ctx, final_h.ptr<float>(), weights.lm_head(), logits_buf.ptr<float>(),
+                            logit_rows, cfg.vocab_size, H, use_fused, verify);
+        }
+    };
+    if (defer_post_moe) {
+        run_segment(gc->tail, run_tail);
+    } else {
+        run_tail();
     }
 }
 

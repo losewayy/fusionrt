@@ -25,6 +25,46 @@ struct Qwen4ExpReplay {
     void fold(CudaContext& ctx, const CudaModelWeights& weights, CudaQwen4ExpState& state, int columns) const;
 };
 
+// Per-layer split CUDA Graph cache for M=1 qwen4exp decode (pre-MoE per layer,
+// QSA post-attention/pre-MoE, and final HC + LM head tail).
+struct Qwen4ExpGraphCache {
+    struct Key {
+        const void* tok_embd = nullptr;
+        const void* ple_emb = nullptr;
+        const void* res_hc = nullptr;
+        const void* mixed = nullptr;
+        const void* block_out = nullptr;
+        const void* inject = nullptr;
+        const void* logits = nullptr;
+        const void* nextn_out = nullptr;
+        const void* ple_conv = nullptr;
+        const void* gdn_first = nullptr;
+        size_t scratch_offset = 0;
+        bool use_fused = true;
+        bool compute_logits = true;
+        int num_layers = 0;
+
+        bool operator==(const Key& o) const = default;
+    };
+
+    Key key{};
+    bool initialized = false;
+    bool capture_failed = false;
+    std::vector<std::unique_ptr<CudaGraphExec>> pre_attn;
+    std::vector<std::unique_ptr<CudaGraphExec>> qsa_post_attn;
+    std::unique_ptr<CudaGraphExec> tail;
+
+    void reset() {
+        for (auto& g : pre_attn) if (g) g->reset();
+        for (auto& g : qsa_post_attn) if (g) g->reset();
+        if (tail) tail->reset();
+        pre_attn.clear();
+        qsa_post_attn.clear();
+        tail.reset();
+        initialized = false;
+    }
+};
+
 // Executes the full Qwen4Exp trunk (layers 0 .. num_layers - 1) and optionally
 // computes final logits via output_hc_{norm,down,up} + lm_head.
 // When nextn_out != nullptr, writes pre-mixer res_hc [M, hc * H] into nextn_out.
@@ -35,7 +75,7 @@ void execute_qwen4exp_trunk_cuda(
     int M, int start_pos, bool use_fused, bool compute_logits, bool all_logits,
     bool verify = false, float* nextn_out = nullptr,
     GdnReplay* gdn_replay = nullptr, Qwen4ExpReplay* q4_replay = nullptr,
-    LayerTrace* layer_trace = nullptr);
+    LayerTrace* layer_trace = nullptr, bool use_graph = false);
 
 // Populates KV cache and QSA indexer K cache for verified Qwen4Exp MTP rows (blk.num_layers).
 // `seed` has shape [rows, hc * H] (or [rows - 1, hc * H] when zero_first is true).

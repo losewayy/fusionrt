@@ -982,10 +982,13 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
         const int H = static_cast<int>(work_.hidden.shape[0]);
         embed_tokens(ctx, weights_.embeddings(), work_.token_ids, work_.hidden, 1, H,
                      weights_.config().embed_scale, work_.invalid_token.ptr<int>());
+        const bool use_q4_graph = graph && r.trace == nullptr;
         execute_qwen4exp_trunk_cuda(ctx, weights_, sessions_.qwen4exp_state(), sessions_.kv(), sessions_.gdn(),
-            work_.hidden, {&host_tok, 1}, work_.logits, 1, pos, r.fused, true, false);
+            work_.hidden, {&host_tok, 1}, work_.logits, 1, pos, r.fused, true, false,
+            false, nullptr, nullptr, nullptr, nullptr, use_q4_graph);
         if (argmax) decode_argmax(ctx, work_.logits, work_.token_ids, weights_.config().vocab_size);
-        return false;
+        const auto& gc = sessions_.qwen4exp_state().graph_cache;
+        return use_q4_graph && gc && gc->initialized && !gc->capture_failed;
     }
     return run_forward_token_step_cuda(ctx, weights_.config(), weights_.embeddings(), r.ir, r.ws,
         work_.hidden, work_.logits, work_.token_ids, work_.position, work_.kv_length, work_.invalid_token.ptr<int>(),
@@ -1392,7 +1395,8 @@ void CudaExecutor::bench_decode(CudaContext& ctx, Bench& b, int pos, bool graph)
     const MoeDecodeScope moe_decode(&ctx);
     if (weights_.config().qwen4exp.enabled()) {
         execute_qwen4exp_trunk_cuda(ctx, weights_, sessions_.qwen4exp_state(), sessions_.kv(), sessions_.gdn(),
-            work_.hidden, {b.host_args, 1}, work_.logits, 1, pos, true, true, false);
+            work_.hidden, {b.host_args, 1}, work_.logits, 1, pos, true, true, false,
+            false, nullptr, nullptr, nullptr, nullptr, graph);
     } else {
         execute_ir_graph_cuda(weights_.fused_ir(), b.ws, ctx, work_.hidden, b.args, work_.logits, 1, pos, pos,
             graph ? b.args.ptr<int32_t>() + 1 : nullptr, graph ? b.args.ptr<int32_t>() + 2 : nullptr,

@@ -513,10 +513,17 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
     lm_head = tied ? tok_emb : upload_cuda_matrix(ctx, resident_arena, raw.lm_head_w, true);
     gemma_inputs = {};
     qwen4exp = {};
+    auto upload_hc_matrix = [&](CudaArena& target_arena, const HostTensor& src) {
+        if (cfg_out.qwen4exp.hc8 && src.desc.ndim == 2 && (src.desc.shape[1] % 32 == 0) &&
+            (src.desc.dtype == DType::F32 || src.desc.dtype == DType::F16 || src.desc.dtype == DType::BF16)) {
+            return upload_cuda_weight(ctx, target_arena, quantize_host_matrix(to_f32_host(src), DType::Q8_A));
+        }
+        return upload_cuda_matrix(ctx, target_arena, src, false, pack_native);
+    };
     if (cfg_out.qwen4exp.enabled()) {
         qwen4exp.output_hc_norm = upload_cuda_weight(ctx, resident_arena, raw.output_hc_norm);
-        qwen4exp.output_hc_down = upload_cuda_matrix(ctx, resident_arena, raw.output_hc_down, false, pack_native);
-        qwen4exp.output_hc_up = upload_cuda_matrix(ctx, resident_arena, raw.output_hc_up, false, pack_native);
+        qwen4exp.output_hc_down = upload_hc_matrix(resident_arena, raw.output_hc_down);
+        qwen4exp.output_hc_up = upload_hc_matrix(resident_arena, raw.output_hc_up);
         qwen4exp.layers.resize(raw.layers.size());
     }
     if (!raw.gemma_inputs.token_embeddings.bytes().empty()) {
@@ -706,15 +713,15 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             q4l.qsa_compress_ratio = lr.qsa_compress_ratio;
             q4l.has_ple = lr.has_qwen4_ple;
             q4l.hc_attn_norm = upload_cuda_weight(ctx, arena, lr.hc_attn_norm);
-            if (!lr.hc_attn_down_inject.bytes().empty()) q4l.hc_attn_down_inject = matrix(lr.hc_attn_down_inject);
-            if (!lr.hc_attn_down.bytes().empty()) q4l.hc_attn_down = matrix(lr.hc_attn_down);
-            q4l.hc_attn_up = matrix(lr.hc_attn_up);
-            if (!lr.hc_attn_inject.bytes().empty()) q4l.hc_attn_inject = matrix(lr.hc_attn_inject);
+            if (!lr.hc_attn_down_inject.bytes().empty()) q4l.hc_attn_down_inject = upload_hc_matrix(arena, lr.hc_attn_down_inject);
+            if (!lr.hc_attn_down.bytes().empty()) q4l.hc_attn_down = upload_hc_matrix(arena, lr.hc_attn_down);
+            q4l.hc_attn_up = upload_hc_matrix(arena, lr.hc_attn_up);
+            if (!lr.hc_attn_inject.bytes().empty()) q4l.hc_attn_inject = upload_hc_matrix(arena, lr.hc_attn_inject);
             q4l.hc_ffn_norm = upload_cuda_weight(ctx, arena, lr.hc_ffn_norm);
-            if (!lr.hc_ffn_down_inject.bytes().empty()) q4l.hc_ffn_down_inject = matrix(lr.hc_ffn_down_inject);
-            if (!lr.hc_ffn_down.bytes().empty()) q4l.hc_ffn_down = matrix(lr.hc_ffn_down);
-            q4l.hc_ffn_up = matrix(lr.hc_ffn_up);
-            if (!lr.hc_ffn_inject.bytes().empty()) q4l.hc_ffn_inject = matrix(lr.hc_ffn_inject);
+            if (!lr.hc_ffn_down_inject.bytes().empty()) q4l.hc_ffn_down_inject = upload_hc_matrix(arena, lr.hc_ffn_down_inject);
+            if (!lr.hc_ffn_down.bytes().empty()) q4l.hc_ffn_down = upload_hc_matrix(arena, lr.hc_ffn_down);
+            q4l.hc_ffn_up = upload_hc_matrix(arena, lr.hc_ffn_up);
+            if (!lr.hc_ffn_inject.bytes().empty()) q4l.hc_ffn_inject = upload_hc_matrix(arena, lr.hc_ffn_inject);
             if (!lr.indexer_q_proj.bytes().empty()) {
                 q4l.qsa_index = qwen4exp.qsa_layer_count++;
                 q4l.indexer_q_proj = matrix(lr.indexer_q_proj);

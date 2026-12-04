@@ -21,8 +21,8 @@ public:
     void allocate_mtp_seed(CudaArena& arena, int hidden) {
         mtp_seed_ = arena.alloc_tensor({1, hidden}, DType::F32);
     }
-    void invalidate_graph() { work_.decode_graph.reset(); work_.graph_captured = false; }
-    void invalidate_capture() { work_.graph_captured = false; }
+    void invalidate_graph() { work_.decode_graph.reset(); work_.graph_captured = false; sessions_.invalidate_qwen4exp_graphs(); }
+    void invalidate_capture() { work_.graph_captured = false; sessions_.invalidate_qwen4exp_graphs(); }
     bool can_use_cuda_graph() const;
     bool has_graph_prefix(bool fused) const;
     const Tensor& logits() const { return work_.logits; }

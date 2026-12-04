@@ -15,10 +15,13 @@ struct CudaQsaIndexerState {
     Tensor raw_tail_k;  // [block_tokens, idx_dim] F32
 };
 
+struct Qwen4ExpGraphCache;
+
 struct CudaQwen4ExpState {
     Tensor ple_conv_state;               // [(K-1)*D, hc*H] F32 (aliased inside gdn_data)
     std::vector<int32_t> ple_prev_tokens; // trailing (ngram_size - 1) tokens in oldest-first order
     std::vector<CudaQsaIndexerState> qsa;
+    std::shared_ptr<Qwen4ExpGraphCache> graph_cache;
 };
 
 class CudaSessionManager {
@@ -84,6 +87,7 @@ public:
     }
     void zero_cuda_gdn(CudaContext&);
     void reset_kv_and_state(CudaContext&);
+    void invalidate_qwen4exp_graphs();
     void adjust_elasticity(CudaContext&);
     void require_cuda_graph_headroom(CudaContext&, CudaGraphExec& replacing,
                                      int first_write = 0, int end = 0) const;
