@@ -380,6 +380,9 @@ void CudaSessionManager::require_cuda_graph_headroom(CudaContext& ctx, CudaGraph
 
 void CudaSessionManager::adjust_elasticity(CudaContext& ctx) {
     if (!ctx.device_profile().elastic_vram) return;
+    // In-place L1 slot swaps in the pre-allocated global expert arena consume 0 new VRAM;
+    // pausing admission under normal WDDM free-memory headroom freezes VRAM hit rate at ~27%.
+    if (weights_.global_expert_arena() != nullptr) return;
     const auto& moe = weights_.moe_layers();
     if (std::none_of(moe.begin(), moe.end(), [](const auto& layer) { return layer.dynamic_cache != nullptr; })) return;
     const auto now = RuntimeElasticityController::Clock::now();

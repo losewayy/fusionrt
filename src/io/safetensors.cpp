@@ -284,8 +284,7 @@ bool SafetensorsFile::load(const std::string& path, std::string* err) {
             e.name = key;
             e.dtype = info.dtype;
             const auto& dims = obj.at("shape").as_array();
-            if (dims.size() > Tensor{}.shape.size())
-                throw std::runtime_error("Invalid safetensors rank for " + key);
+            const bool high_rank_sidecar = dims.size() > Tensor{}.shape.size();
             if (dims.empty()) e.shape.push_back(1); // Scalar sidecars use the runtime's one-element view.
             uint64_t elements = 1;
             bool empty = false;
@@ -295,7 +294,7 @@ bool SafetensorsFile::load(const std::string& path, std::string* err) {
                     throw std::runtime_error("Safetensors element count overflow for " + key);
                 elements *= std::max<uint64_t>(1, d);
                 empty |= d == 0;
-                e.shape.push_back(static_cast<int64_t>(d));
+                if (!high_rank_sidecar) e.shape.push_back(static_cast<int64_t>(d));
             }
             const auto& offs = obj.at("data_offsets").as_array();
             if (offs.size() != 2) throw std::runtime_error("Invalid safetensors offsets for " + key);
@@ -306,9 +305,9 @@ bool SafetensorsFile::load(const std::string& path, std::string* err) {
                 elements > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) / type_bytes ||
                 (empty ? 0 : elements * type_bytes) != e.end - e.begin)
                 throw std::runtime_error("Invalid safetensors byte range for " + key);
-            if (!info.exposed) {
+            if (!info.exposed || high_rank_sidecar) {
                 loaded.skipped_.insert(key);
-                continue;  // Bookkeeping sidecars stay out of the tensor map.
+                continue;  // Bookkeeping and >4D vision sidecars stay out of the text tensor map.
             }
             loaded.tensors_.push_back(std::move(e));
         }
