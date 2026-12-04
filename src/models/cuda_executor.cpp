@@ -147,8 +147,9 @@ static bool run_forward_token_step_cuda(
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(kv_len_dev.ptr(), &kv_len, sizeof(int), cudaMemcpyHostToDevice, ctx.stream()));
         }
         const int bucket = decode_split_bucket(ctx, cfg.dense, 1, pos + 1, use_fused);
-        if (!graph_captured || graph_fused_flag != use_fused || graph_has_argmax != with_argmax ||
-            graph_split_bucket != bucket || graph_prefix_cut != 0) {
+        const bool recapture = !graph_captured || graph_fused_flag != use_fused || graph_has_argmax != with_argmax ||
+            graph_split_bucket != bucket || graph_prefix_cut != 0;
+        if (recapture) {
             if (!capture([&] { run_body(true); })) return false;
             graph_captured = true;
             graph_fused_flag = use_fused;
@@ -157,6 +158,16 @@ static bool run_forward_token_step_cuda(
             graph_prefix_cut = 0;
         }
         decode_graph.launch(ctx.stream());
+        // Replays skip the host MoE dispatch, so account their fully resident
+        // routes here (the capture body already counted the first step).
+        if (!recapture && ctx.moe_route_counters) {
+            for (const auto& node : ir.nodes) {
+                if (!node.alive || node.op != OpKind::MOE_FFN_BLOCK) continue;
+                const int k = moe_layers[node.layer_index].cfg.top_k;
+                ctx.moe_route_counters->total += k;
+                ctx.moe_route_counters->vram += k;
+            }
+        }
         return true;
     }
     if (use_graph && !timer) {
@@ -166,8 +177,9 @@ static bool run_forward_token_step_cuda(
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(pos_dev.ptr(), &pos, sizeof(pos), cudaMemcpyHostToDevice, ctx.stream()));
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(kv_len_dev.ptr(), &kv_len, sizeof(kv_len), cudaMemcpyHostToDevice, ctx.stream()));
             const int bucket = decode_split_bucket(ctx, cfg.dense, 1, kv_len, use_fused);
-            if (!graph_captured || graph_fused_flag != use_fused || graph_has_argmax != with_argmax ||
-                graph_split_bucket != bucket || graph_prefix_cut != cut) {
+            const bool recapture = !graph_captured || graph_fused_flag != use_fused || graph_has_argmax != with_argmax ||
+                graph_split_bucket != bucket || graph_prefix_cut != cut;
+            if (recapture) {
                 const CudaIRSegment captured{0, cut, ir.input_value, boundary, &hidden_buf};
                 if (!capture([&] {
                     embed_tokens(ctx, tok_embeddings, tok_id_dev, hidden_buf, 1, H, cfg.embed_scale, invalid_token);
@@ -180,6 +192,15 @@ static bool run_forward_token_step_cuda(
                 graph_has_argmax = with_argmax;
                 graph_split_bucket = bucket;
                 graph_prefix_cut = cut;
+            }
+            if (!recapture && ctx.moe_route_counters) {
+                for (int i = 0; i < cut; ++i) {
+                    const auto& node = ir.nodes[i];
+                    if (!node.alive || node.op != OpKind::MOE_FFN_BLOCK) continue;
+                    const int k = moe_layers[node.layer_index].cfg.top_k;
+                    ctx.moe_route_counters->total += k;
+                    ctx.moe_route_counters->vram += k;
+                }
             }
             if (ctx.moe_timing) {
                 for (int i = 0; i < cut; ++i) {

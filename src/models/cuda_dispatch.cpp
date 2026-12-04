@@ -622,6 +622,9 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                                              bool device_routing, float coreset_top_p) const {
     auto& arena = ctx.scratch_arena();
     auto reset = arena.scoped_rewind();
+    // Cold-route disposition, needed for the per-request telemetry below.
+    bool window_handled = false;
+    bool streamed = false;
     const int H = cfg.hidden_size, I = cfg.intermediate_size, E = cfg.num_experts, K = cfg.top_k;
     const int gpu_E = cfg.gpu_resident_experts;
     const int borrowed = borrowed_gate_up_w.data ? static_cast<int>(borrowed_gate_up_w.shape[0]) : 0;
@@ -868,7 +871,6 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         const auto stage_start = measure ? Clock::now() : Clock::time_point{};
         if (route_pos >= 0) ctx.moe_route_trace->record(model_layer_index, route_pos, M, K, host_indices);
         const bool calibrate = admit && ctx.cost_hardware().cpu_q4_gemv_gbps <= 0.0 && measured_cpu_gbps <= 0.0;
-        bool window_handled = false;
         if (window_pool && streamed_slots) {
             if (cold_stride && M >= batch_min)
                 window_handled = moe_window->stream_layer(ctx, *this, M, batch_min,
@@ -881,7 +883,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                     x_norm.ptr<float>(), topk_idx.ptr<int32_t>(), topk_w.ptr<float>(),
                     moe_out.ptr<float>(), has_gpu_output, observed);
         }
-        const bool streamed = !window_handled && streamed_slots && cold_cap && stream_expert_groups(ctx, *this,
+        streamed = !window_handled && streamed_slots && cold_cap && stream_expert_groups(ctx, *this,
             {host_indices, static_cast<size_t>(M) * K}, streamed_slots, cold_stride, cold_cap, base, batch_min,
             x_norm.ptr<float>(), topk_idx.ptr<int32_t>(), topk_w.ptr<float>(), moe_out.ptr<float>(), has_gpu_output, observed);
         const bool have_gpu = has_gpu_output || streamed || window_handled;
@@ -971,6 +973,38 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             (cold_cpu_routes ? moe_out.nbytes() : 0);
         if (cfg.has_shared_expert) observed->gpu_bytes += shared_gate_up_w.nbytes() + shared_down_w.nbytes() +
             4 * moe_out.nbytes() + 6LL * M * cfg.shared_intermediate_size * sizeof(float);
+    }
+    // Real per-request routing outcomes for serving/bench telemetry. This only
+    // walks the already-uploaded top-k ids and is skipped without a sink.
+    if (auto* counters = ctx.moe_route_counters) {
+        int64_t vram = 0, pcie = 0, cpu = 0;
+        if (!host_indices) {
+            // No route packet: either every route is GPU-resident, or a zero-D2H
+            // window streamed the layer's whole cold set. Credit the window to
+            // PCIe; the arena path always keeps an exact host packet.
+            if (full_window_stream || full_window_decode) pcie = int64_t{M} * K;
+            else vram = int64_t{M} * K;
+        } else {
+            for (int i = 0; i < M * K; ++i) {
+                const int expert = host_indices[i];
+                const int slot = resident_expert_slot(expert, E, expert_to_slot);
+                if (slot >= 0 && slot < gpu_E) {
+                    ++vram;
+                } else if (full_window_stream || full_window_decode) {
+                    ++pcie;
+                } else if ((window_handled || streamed) && streamed_slots && expert >= 0 && expert < E &&
+                           streamed_slots[expert] >= 0) {
+                    ++pcie;
+                } else {
+                    ++cpu;
+                }
+            }
+        }
+        counters->total += int64_t{M} * K;
+        counters->vram += vram;
+        counters->pcie += pcie;
+        counters->cpu += cpu;
+        if (M == 1 && (pcie + cpu) > 0) ++counters->decode_windows;
     }
     const bool add_residual = !router_scale.data && !prenormalized;
     if (cold_out.data) {

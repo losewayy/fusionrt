@@ -184,8 +184,56 @@ void upload_projections(CudaContext& ctx, CudaArena& arena, const std::array<con
     }
 }
 
+// Budget for materializing the L2 cold-expert complement out of the weight
+// file mapping. Page-locked memory is preferred while `pinned_remaining`
+// lasts; the rest still becomes owned pageable RAM so decode never faults on
+// file-backed pages.
+struct L2HostBudget {
+    bool enabled = false;
+    size_t pinned_remaining = 0;
+    size_t owned_remaining = 0;
+    size_t pinned_bytes = 0;
+    size_t owned_bytes = 0;
+};
+
+std::shared_ptr<uint8_t> alloc_pinned_host(size_t bytes) {
+    void* ptr = nullptr;
+    if (cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return {};
+    }
+    return std::shared_ptr<uint8_t>(static_cast<uint8_t*>(ptr),
+        [](uint8_t* p) { (void)cudaFreeHost(p); });
+}
+
+void materialize_cold_expert(HostTensor& tensor, L2HostBudget& budget) {
+    if (!budget.enabled || !tensor.is_file_backed() || tensor.bytes().empty()) return;
+    const auto source = tensor.bytes();
+    // Leave tensors that no longer fit the host complement in the mapping.
+    if (source.size() > budget.owned_remaining) return;
+    const std::vector<int64_t> dims(tensor.desc.shape.begin(), tensor.desc.shape.begin() + tensor.desc.ndim);
+    std::shared_ptr<uint8_t> pinned;
+    if (source.size() <= budget.pinned_remaining) pinned = alloc_pinned_host(source.size());
+    HostTensor owned;
+    if (pinned) {
+        std::memcpy(pinned.get(), source.data(), source.size());
+        budget.pinned_remaining -= source.size();
+        budget.pinned_bytes += source.size();
+        owned = HostTensor::owned(dims, tensor.desc.dtype, std::move(pinned), source.size());
+    } else {
+        owned = HostTensor::create(dims, tensor.desc.dtype);
+        std::memcpy(owned.storage.data(), source.data(), owned.storage.size());
+    }
+    budget.owned_remaining -= source.size();
+    budget.owned_bytes += source.size();
+    owned.desc.name = tensor.desc.name;
+    owned.hadamard_signs = std::move(tensor.hadamard_signs);
+    tensor = std::move(owned);
+}
+
 void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELayer& layer,
-    HostTensor& gate, HostTensor& up, HostTensor& down, std::span<const int32_t> ranking) {
+    HostTensor& gate, HostTensor& up, HostTensor& down, std::span<const int32_t> ranking,
+    L2HostBudget* l2 = nullptr) {
     const int resident = layer.cfg.gpu_resident_experts, experts = layer.cfg.num_experts;
     const auto slots = ranking.empty() ? ranking : ranking.first(resident);
     if (!slots.empty()) {
@@ -233,6 +281,13 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
     if (calibrate) {
         const double elapsed_ns = std::chrono::duration<double, std::nano>(Clock::now() - start).count();
         if (elapsed_ns > 0.0) layer.measured_h2d_gbps = uploaded / elapsed_ns;
+    }
+    // Materialize after the H2D calibration so the eager host copy is not
+    // mistaken for PCIe upload bandwidth.
+    if (l2 && l2->enabled && resident < experts) {
+        materialize_cold_expert(layer.cpu_gate_up_w, *l2);
+        materialize_cold_expert(layer.cpu_up_w, *l2);
+        materialize_cold_expert(layer.cpu_down_w, *l2);
     }
     if (ctx.cpu_moe_q8() && resident < experts) {
         auto& workers = ctx.cpu_workers();
@@ -405,7 +460,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                                      std::vector<CudaSparseMoELayer>& moe_layers,
                                      const std::vector<std::vector<int32_t>>& ranked_experts, bool pack_native,
                                      CudaWeightStaging& stage, std::span<const size_t> trunk_bytes,
-                                     std::vector<int>& gdn_stages) {
+                                     std::vector<int>& gdn_stages, L2HostBudget* l2 = nullptr) {
     cfg_out = raw.cfg;
     const Tensor rope_factors = raw.rope_factors.bytes().empty() ? Tensor{} :
         upload_cuda_weight(ctx, resident_arena, raw.rope_factors);
@@ -462,7 +517,8 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         if (!lr.router_bias.bytes().empty()) L.router_bias = upload_cuda_weight(ctx, arena, lr.router_bias);
         // Expert slots are independently managed by the session, including while other layers run.
         upload_expert_weights(ctx, resident_arena, L, lr.experts_gate_up, lr.experts_up, lr.experts_down,
-            ranked_experts.empty() ? std::span<const int32_t>{} : std::span<const int32_t>(ranked_experts[layer_index]));
+            ranked_experts.empty() ? std::span<const int32_t>{} : std::span<const int32_t>(ranked_experts[layer_index]),
+            l2);
         if (lr.has_shared) {
             L.cfg.shared_intermediate_size = static_cast<int>(lr.shared_down.desc.shape[1]);
             L.shared_gate_up_w = upload_cuda_weight(ctx, arena, lr.shared_gate_up);
@@ -737,6 +793,23 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     }
     global_expert_arena_ = weight_placement.global_arena;
     const auto budget = weight_placement.commitment;
+    // Eagerly materialize the L2 cold-expert complement into owned host RAM so
+    // decode reads resident pages instead of faulting the weight file mapping.
+    L2HostBudget l2_host;
+    {
+        const auto& report = weight_placement.report;
+        const size_t host_available = query_host_available_memory_bytes();
+        // Explicit per-layer overrides keep their lazy mapped complement, so the
+        // eager resident copy is limited to the automatic arena placement.
+        if (cfg_.moe.global_arena && moe_gpu_experts_override_ < 0 && report.moe_global_arena &&
+            host_available >= (size_t{4} << 30) && report.l2_pinned_bytes > 0) {
+            l2_host.enabled = true;
+            l2_host.pinned_remaining = report.l2_pinned_bytes;
+            l2_host.owned_remaining = report.l2_pinned_bytes + report.l2_pageable_bytes;
+            std::clog << "MoE L2 host complement resident_bytes=" << l2_host.owned_remaining
+                      << " pinned_bytes=" << l2_host.pinned_remaining << '\n';
+        }
+    }
     const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, pack_native, plan) : 0;
     ctx.synchronize();
     hooks.release_sessions();
@@ -759,7 +832,8 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     if (!upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     qwen4exp_, hooks,
                                     layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
-                                    placement.ranked_experts, pack_native, stage_, trunk_bytes, gdn_stages_)) {
+                                    placement.ranked_experts, pack_native, stage_, trunk_bytes, gdn_stages_,
+                                    &l2_host)) {
         return false;
     }
     if (load_mtp_) {
@@ -833,6 +907,9 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     }
     uploads.finish();
     rebuild_ir();
+    if (l2_host.enabled)
+        std::clog << "MoE L2 host complement copied_bytes=" << l2_host.owned_bytes
+                  << " pinned_bytes=" << l2_host.pinned_bytes << '\n';
     const bool borrow = resize && moe_gpu_experts_override_ < 0 && budget.kv_bytes && !mapped_moe_slots(cfg_.moe);
     hooks.start_sessions(kv_dtype, borrow ? moe_layers_.size() : 0);
     if (!private_weights && resize) ctx.owned_weight_end_ = weights.used();
@@ -874,6 +951,21 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
         nullptr, plan, trunk_bytes, true);
     global_expert_arena_ = weight_placement.global_arena;
     const auto budget = weight_placement.commitment;
+    L2HostBudget l2_host;
+    {
+        const auto& report = weight_placement.report;
+        const size_t host_available = query_host_available_memory_bytes();
+        // Explicit per-layer overrides keep their lazy mapped complement, so the
+        // eager resident copy is limited to the automatic arena placement.
+        if (cfg_.moe.global_arena && moe_gpu_experts_override_ < 0 && report.moe_global_arena &&
+            host_available >= (size_t{4} << 30) && report.l2_pinned_bytes > 0) {
+            l2_host.enabled = true;
+            l2_host.pinned_remaining = report.l2_pinned_bytes;
+            l2_host.owned_remaining = report.l2_pinned_bytes + report.l2_pageable_bytes;
+            std::clog << "MoE L2 host complement resident_bytes=" << l2_host.owned_remaining
+                      << " pinned_bytes=" << l2_host.pinned_remaining << '\n';
+        }
+    }
     const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, false, plan) : 0;
     ctx.synchronize();
     hooks.release_sessions();
@@ -896,11 +988,14 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     if (!upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     qwen4exp_, hooks,
                                     layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
-                                    placement.ranked_experts, false, stage_, trunk_bytes, gdn_stages_)) {
+                                    placement.ranked_experts, false, stage_, trunk_bytes, gdn_stages_, &l2_host)) {
         return false;
     }
     uploads.finish();
     rebuild_ir();
+    if (l2_host.enabled)
+        std::clog << "MoE L2 host complement copied_bytes=" << l2_host.owned_bytes
+                  << " pinned_bytes=" << l2_host.pinned_bytes << '\n';
     const bool borrow = resize && moe_gpu_experts_override_ < 0 && budget.kv_bytes && !mapped_moe_slots(cfg_.moe);
     hooks.start_sessions(kv_dtype, borrow ? moe_layers_.size() : 0);
     if (!private_weights && resize) ctx.owned_weight_end_ = weights.used();

@@ -137,12 +137,56 @@ inline void test_nvfp4_safetensors_loader() {
     global_scale.data<float>()[0] = global;
 
     std::string error;
-    if (!SafetensorsFile::write((dir_path / shard_name).string(), {},
-                                {{prefix + ".weight", packed},
-                                 {prefix + ".weight_scale", block_scales},
-                                 {prefix + ".weight_scale_2", global_scale}},
-                                &error))
-        throw std::runtime_error("Cannot write NVFP4 shard fixture: " + error);
+    // Build the shard by hand so it can also carry I64/U32/F64 bookkeeping
+    // tensors, which real RadixArk checkpoints embed next to the weights.
+    struct RawTensor {
+        std::string name, dtype, shape;
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<RawTensor> raw;
+    const auto add_raw = [&](std::string name, std::string dtype, std::string shape,
+                             const uint8_t* data, size_t size) {
+        raw.push_back({std::move(name), std::move(dtype), std::move(shape),
+                       std::vector<uint8_t>(data, data + size)});
+    };
+    add_raw(prefix + ".weight", "U8",
+            "[" + std::to_string(rows) + "," + std::to_string(cols / 2) + "]",
+            packed.bytes().data(), packed.bytes().size());
+    add_raw(prefix + ".weight_scale", "F8_E4M3",
+            "[" + std::to_string(rows) + "," + std::to_string(cols / 16) + "]",
+            block_scales.bytes().data(), block_scales.bytes().size());
+    add_raw(prefix + ".weight_scale_2", "F32", "[1]",
+            global_scale.bytes().data(), global_scale.bytes().size());
+    const uint8_t i64_meta[16] = {};
+    const uint8_t u32_meta[12] = {};
+    const uint8_t f64_meta[8] = {};
+    add_raw("meta.i64", "I64", "[2]", i64_meta, sizeof(i64_meta));
+    add_raw("meta.u32", "U32", "[3]", u32_meta, sizeof(u32_meta));
+    add_raw("meta.f64", "F64", "[1]", f64_meta, sizeof(f64_meta));
+
+    std::string header = "{";
+    std::vector<uint8_t> payload;
+    uint64_t offset = 0;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const auto& t = raw[i];
+        if (i) header += ',';
+        header += "\"" + t.name + "\":{\"dtype\":\"" + t.dtype + "\",\"shape\":" + t.shape +
+                  ",\"data_offsets\":[" + std::to_string(offset) + "," +
+                  std::to_string(offset + t.bytes.size()) + "]}";
+        payload.insert(payload.end(), t.bytes.begin(), t.bytes.end());
+        offset += t.bytes.size();
+    }
+    header += "}";
+    while (header.size() % 8) header += ' ';
+    {
+        std::ofstream shard((dir_path / shard_name), std::ios::binary);
+        const uint64_t header_size = header.size();
+        shard.write(reinterpret_cast<const char*>(&header_size), sizeof(header_size));
+        shard.write(header.data(), static_cast<std::streamsize>(header.size()));
+        if (!payload.empty())
+            shard.write(reinterpret_cast<const char*>(payload.data()),
+                        static_cast<std::streamsize>(payload.size()));
+    }
     {
         std::ofstream config(dir_path / "config.json");
         config << R"({"model_type":"qwen4_moe","architectures":["Qwen4MoeForConditionalGeneration"],)"
@@ -154,7 +198,8 @@ inline void test_nvfp4_safetensors_loader() {
     }
     {
         std::ofstream index(dir_path / "model.safetensors.index.json");
-        index << R"({"weight_map":{")" << prefix << R"(.weight":")" << shard_name << R"("}})";
+        index << R"({"weight_map":{")" << prefix << R"(.weight":")" << shard_name
+              << R"(","meta.i64":")" << shard_name << R"("}})";
     }
 
     SafetensorsCheckpoint checkpoint;
@@ -164,6 +209,9 @@ inline void test_nvfp4_safetensors_loader() {
           "index.json must resolve sibling scale tensors stored only in the shard");
     check(checkpoint.find_tensor(prefix + ".weight_scale_2") != nullptr,
           "index.json must resolve sibling global scales stored only in the shard");
+    check(checkpoint.find_tensor("meta.i64") == nullptr && checkpoint.find_tensor("meta.u32") == nullptr &&
+              checkpoint.find_tensor("meta.f64") == nullptr,
+          "I64/U32/F64 bookkeeping tensors must parse without crashing and stay out of the weight map");
 
     const auto triplets = find_nvfp4_triplets(checkpoint);
     check(triplets.size() == 1, "expected exactly one NVFP4 triplet");

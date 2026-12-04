@@ -86,9 +86,9 @@ struct RealBenchMeasureOptions {
     FusionModel* draft_model = nullptr;
 };
 
-// Runs cold, warm and (when the model has routed experts) traced passes for one
-// fixture prompt. `base` carries the fixture/prompt labels, the function only
-// fills in measurements.
+// Runs cold and warm passes for one fixture prompt. `base` carries the
+// fixture/prompt labels; the function fills in measurements. Expert hit rates
+// come from GenerationStats' real routing counters, not a traced replay.
 RealBenchStats measure_real_fixture(CudaContext& ctx, FusionModel& model, const std::vector<int32_t>& prompt,
                                     RealBenchStats base, const RealBenchMeasureOptions& options);
 #endif

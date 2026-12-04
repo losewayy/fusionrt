@@ -213,9 +213,25 @@ struct HostTensor {
         ht.mapped_size_ = size;
         return ht;
     }
+    // Own an externally allocated buffer (e.g. CUDA page-locked host memory).
+    // The shared_ptr carries the deleter, so the tensor frees the buffer when
+    // the last owner goes away; `size` bounds the addressable region.
+    static HostTensor owned(std::vector<int64_t> dims, DType dt, std::shared_ptr<uint8_t> backing, size_t size) {
+        HostTensor ht;
+        ht.desc = Tensor::from_shape(dims, dt, Backend::CPU);
+        if (!backing || ht.desc.nbytes() > size)
+            throw std::invalid_argument("Host tensor backing buffer is too small");
+        ht.pinned_ = std::move(backing);
+        ht.pinned_size_ = size;
+        ht.desc.data = ht.pinned_.get();
+        return ht;
+    }
+    bool is_pinned() const { return static_cast<bool>(pinned_); }
+    bool is_file_backed() const { return static_cast<bool>(mapped_); }
     std::span<const uint8_t> bytes() const {
-        return mapped_ ? std::span<const uint8_t>(mapped_.get(), mapped_size_) :
-                         std::span<const uint8_t>(storage);
+        if (mapped_) return {mapped_.get(), mapped_size_};
+        if (pinned_) return {pinned_.get(), pinned_size_};
+        return std::span<const uint8_t>(storage);
     }
     // Host backing spans begin at the tensor data. Slices rebase their own spans.
     std::span<const uint8_t> payload() const {
@@ -236,6 +252,12 @@ struct HostTensor {
         HostTensor out;
         if (mapped_) {
             out = mapped(std::move(slice), {mapped_, part.data()}, part.size());
+        } else if (pinned_) {
+            out.desc = std::move(slice);
+            out.desc.byte_offset = 0;
+            out.desc.data = const_cast<uint8_t*>(part.data());
+            out.pinned_ = std::shared_ptr<uint8_t>(pinned_, const_cast<uint8_t*>(part.data()));
+            out.pinned_size_ = part.size();
         } else {
             out.desc = std::move(slice);
             out.storage.assign(part.begin(), part.end());
@@ -252,6 +274,7 @@ struct HostTensor {
             mapped_.reset();
             desc.data = storage.data();
         }
+        if (pinned_) return reinterpret_cast<T*>(pinned_.get());
         return reinterpret_cast<T*>(storage.data());
     }
     template <typename T>
@@ -260,6 +283,8 @@ struct HostTensor {
 private:
     std::shared_ptr<const uint8_t> mapped_;
     size_t mapped_size_ = 0;
+    std::shared_ptr<uint8_t> pinned_;
+    size_t pinned_size_ = 0;
 };
 
 // Host quantization / conversion utilities for tests & weight loading

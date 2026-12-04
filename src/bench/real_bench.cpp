@@ -332,40 +332,23 @@ RealBenchStats measure_real_fixture(CudaContext& ctx, FusionModel& model, const 
     stats.generated_tokens = cold_stats.generated_tokens;
     stats.cached_tokens = std::max(0, stats.prompt_tokens - warm_stats.prefilled_tokens);
     stats.graph = cold_stats.used_cuda_graph;
-    if (cold_stats.spec_proposed > 0)
+    if (cold_stats.mtp_drafted > 0)
+        stats.mtp_accept_pct = 100.0 * cold_stats.mtp_accepted / cold_stats.mtp_drafted;
+    else if (cold_stats.spec_proposed > 0)
         stats.mtp_accept_pct = 100.0 * cold_stats.spec_accepted / cold_stats.spec_proposed;
 
-    if (!model.moe_layers().empty()) {
-        OpTrace trace;
-        GenerationStats traced;
-        gen.reuse_prefix = false;
-        gen.op_trace = &trace;
-        model.reset_kv_and_state(ctx);
-        (void)model.generate_cuda(ctx, prompt, decode_tokens, options.use_fused, options.graph, &traced, false, 0,
-                                  -1, gen);
-        gen.op_trace = nullptr;
-        int64_t hot = 0, borrowed = 0, cold_routes = 0, streamed = 0, cpu = 0;
-        for (const auto& op : trace.ops) {
-            if (!op.moe) continue;
-            hot += op.moe->hot_routes;
-            borrowed += op.moe->borrowed_routes;
-            cold_routes += op.moe->cold_routes;
-            streamed += op.moe->streamed_routes;
-            cpu += op.moe->cpu_routes;
-        }
-        const int64_t total = hot + borrowed + cold_routes;
-        if (total > 0) {
-            const auto pct = [](int64_t part, int64_t whole) {
-                return std::clamp(100.0 * static_cast<double>(part) / static_cast<double>(whole), 0.0, 100.0);
-            };
-            stats.vram_hit_pct = pct(hot + borrowed, total);
-            stats.pcie_hit_pct = pct(streamed, total);
-            stats.cpu_fallback_pct = pct(cpu, total);
-        }
-        const int top_k = std::max(1, model.config().moe.top_k);
-        const double tokens_with_cold = static_cast<double>(cold_routes) / top_k;
-        if (tokens_with_cold > 0.0 && traced.generated_tokens > 0)
-            stats.tokens_per_window = static_cast<double>(traced.generated_tokens) / tokens_with_cold;
+    // Routing percentages come from the per-request counters the MoE dispatch
+    // updates, so no extra traced pass (and no extra generation) is needed.
+    const auto& routing = warm_stats.total_expert_routes > 0 ? warm_stats : cold_stats;
+    if (routing.total_expert_routes > 0) {
+        const auto pct = [](int64_t part, int64_t whole) {
+            return std::clamp(100.0 * static_cast<double>(part) / static_cast<double>(whole), 0.0, 100.0);
+        };
+        stats.vram_hit_pct = pct(routing.vram_hit_routes, routing.total_expert_routes);
+        stats.pcie_hit_pct = pct(routing.pcie_hit_routes, routing.total_expert_routes);
+        stats.cpu_fallback_pct = pct(routing.cpu_fallback_routes, routing.total_expert_routes);
+        if (routing.decode_windows > 0)
+            stats.tokens_per_window = static_cast<double>(routing.generated_tokens) / routing.decode_windows;
     }
     return stats;
 }

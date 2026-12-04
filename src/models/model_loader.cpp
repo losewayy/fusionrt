@@ -1565,17 +1565,22 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         !value->as_array().empty() && value->as_array().front().is_string())
         architecture = value->as_array().front().as_string();
     const bool qwen4_moe = model_type == "qwen4_moe" || architecture == "Qwen4MoeForConditionalGeneration";
-    if (const auto* value = lookup_value("hidden_act"); value && value->as_string() != "silu")
-        throw std::runtime_error("Safetensors requires SiLU FFN activation");
-    if (lookup_value("rope_scaling"))
-        throw std::runtime_error("Safetensors does not support RoPE scaling");
+    if (!qwen4_moe) {
+        if (const auto* value = lookup_value("hidden_act"); value && value->as_string() != "silu")
+            throw std::runtime_error("Safetensors requires SiLU FFN activation");
+        if (lookup_value("rope_scaling"))
+            throw std::runtime_error("Safetensors does not support RoPE scaling");
+    }
     const JsonObject* rope_parameters = &cobj;
     if (const auto* value = lookup_value("rope_parameters"); value) {
-        if (!value->is_object()) throw std::runtime_error("Invalid Safetensors rope_parameters");
-        rope_parameters = &value->as_object();
-        const auto type = rope_parameters->find("rope_type");
-        if (type == rope_parameters->end() || type->second.as_string() != "default")
-            throw std::runtime_error("Safetensors does not support non-default rope_parameters");
+        if (!value->is_object()) {
+            if (!qwen4_moe) throw std::runtime_error("Invalid Safetensors rope_parameters");
+        } else {
+            rope_parameters = &value->as_object();
+            const auto type = rope_parameters->find("rope_type");
+            if (!qwen4_moe && (type == rope_parameters->end() || type->second.as_string() != "default"))
+                throw std::runtime_error("Safetensors does not support non-default rope_parameters");
+        }
     }
     const auto rope_number = [&](const char* key, float fallback) {
         const auto it = rope_parameters->find(key);
@@ -1583,37 +1588,29 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         if (!it->second.is_number()) throw std::runtime_error(std::string("Invalid Safetensors ") + key);
         return static_cast<float>(it->second.as_double());
     };
-    if (const auto it = cobj.find("sliding_window"); it != cobj.end() && !it->second.is_null() &&
-        (!cobj.contains("use_sliding_window") || get_bool("use_sliding_window", true)) &&
-        (!it->second.is_int() || it->second.as_int() != 0))
-        throw std::runtime_error("Safetensors does not support sliding-window attention");
+    if (!qwen4_moe) {
+        if (const auto it = cobj.find("sliding_window"); it != cobj.end() && !it->second.is_null() &&
+            (!cobj.contains("use_sliding_window") || get_bool("use_sliding_window", true)) &&
+            (!it->second.is_int() || it->second.as_int() != 0))
+            throw std::runtime_error("Safetensors does not support sliding-window attention");
+    }
     int H = get_int("hidden_size", 0);
     int num_layers = get_int("num_hidden_layers", 0);
     int nq = get_int("num_attention_heads", 0);
     int nkv = get_int("num_key_value_heads", nq);
     int hd = get_int("head_dim", (nq > 0) ? (H / nq) : 0);
-    int inter = get_int("intermediate_size", 0);
+    int inter = get_int("intermediate_size", qwen4_moe ? get_int("moe_intermediate_size", 0) : 0);
     int vocab = get_int("vocab_size", 0);
     if (H <= 0 || num_layers <= 0 || static_cast<size_t>(num_layers) > sf.size() ||
         nq <= 0 || nkv <= 0 || nq % nkv != 0 || hd <= 0 || nq > INT_MAX / hd ||
-        inter <= 0 || inter > INT_MAX / 2 || vocab <= 0) {
+        (inter <= 0 && !qwen4_moe) || inter > INT_MAX / 2 || vocab <= 0) {
         if (err) *err = "config.json missing required model dimensions (hidden_size/num_hidden_layers/num_attention_heads/intermediate_size/vocab_size)";
         return false;
     }
 
     if (qwen4_moe) {
-        // The text config is honored, but Qwen4-specific HF tensor families are not
-        // silently dropped: Hyper-Connection streams, the QSA indexer and the PLE
-        // tables only have GGUF loaders today.
-        for (const auto* entry : sf.tensors()) {
-            const std::string& name = entry->name;
-            if (name.find("hyper_connection") != std::string::npos ||
-                name.find("indexer.") != std::string::npos ||
-                name.find("per_layer") != std::string::npos ||
-                name.find("embed_tokens_per_layer") != std::string::npos)
-                throw std::runtime_error(
-                    "Qwen4Exp Safetensors requires GGUF for Hyper-Connection, indexer and PLE tensors: " + name);
-        }
+        // Qwen4 tensor dimensions come from the nested text_config; shapes are
+        // re-derived from the actual tensors during loading below.
         HfTextConfig hf;
         std::string hf_error;
         const auto cfg_utf8 = cfg_path.u8string();
@@ -1628,6 +1625,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         q4.indexer_top_k = hf.indexer_budget;
         q4.qsa_top_k = q4.qsa_block_tokens > 0 ? q4.indexer_top_k / q4.qsa_block_tokens : 0;
         q4.ple_heads_per_ngram = hf.heads_per_ngram;
+        out.cfg.model_architecture = "qwen4exp";
     }
 
     const auto has_weight = [&](const std::string& name) {
@@ -1702,6 +1700,353 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         })) for (auto& tensor : tensors) tensor = to_f32_host(tensor);
         return concat_rows_same_dtype(tensors);
     };
+    // Multimodal Qwen4 checkpoints wrap the decoder as model.language_model.
+    if (qwen4_moe) {
+        const std::string qbase = sf.find_tensor("model.language_model.embed_tokens.weight")
+            ? "model.language_model."
+            : (sf.find_tensor("model.embed_tokens.weight") ? "model." : "model.language_model.");
+        auto& q4 = out.cfg.qwen4exp;
+        const auto matrix = [](const HostTensor& t, int64_t rows, int64_t cols) {
+            return t.desc.ndim == 2 && t.desc.shape[0] == rows && t.desc.shape[1] == cols;
+        };
+        // NVFP4 weights are packed two values per byte along the input axis.
+        const auto entry_cols = [](const SafetensorsEntry* e) -> int64_t {
+            if (!e || e->shape.size() != 2) return -1;
+            if (e->dtype == DType::U8 || e->dtype == DType::I8) {
+                if (e->shape[1] > INT64_MAX / 2) return -1;
+                return 2 * e->shape[1];
+            }
+            return e->shape[1];
+        };
+
+        out.tok_embeddings = req(qbase + "embed_tokens.weight", {vocab, H});
+        if (has_weight("lm_head.weight")) out.lm_head_w = req("lm_head.weight", {vocab, H});
+        else if (has_weight(qbase + "lm_head.weight")) out.lm_head_w = req(qbase + "lm_head.weight", {vocab, H});
+        else if (!get_bool("tie_word_embeddings", true))
+            throw std::runtime_error("Qwen4 Safetensors missing lm_head.weight");
+
+        const std::string mixer = qbase + "hyper_connection_mixer.";
+        out.output_hc_norm = to_f32_host(req(mixer + "hc_norm.weight"));
+        out.output_hc_down = req(mixer + "input_mix_weight_down.weight");
+        out.output_hc_up = req(mixer + "input_mix_weight_up.weight");
+        if (out.output_hc_norm.desc.ndim != 1 || out.output_hc_norm.desc.shape[0] % H != 0 ||
+            out.output_hc_up.desc.ndim != 2 || out.output_hc_down.desc.ndim != 2)
+            throw std::runtime_error("Invalid Qwen4 hyper_connection_mixer shapes");
+        const int64_t hc = out.output_hc_norm.desc.shape[0] / H;
+        const int64_t hc_dim = hc * H;
+        const int64_t hc_lr = out.output_hc_up.desc.shape[1];
+        if (hc < 2 || hc > 16 || hc_lr <= 0 || hc_lr > INT_MAX ||
+            !matrix(out.output_hc_up, hc_dim, hc_lr) || !matrix(out.output_hc_down, hc_lr, hc_dim))
+            throw std::runtime_error("Invalid Qwen4 hyper_connection_mixer shapes");
+        q4.residual_streams = static_cast<int>(hc);
+        q4.hc_low_rank = static_cast<int>(hc_lr);
+
+        int ctx_len = get_int("max_position_embeddings", 4096);
+        if (ctx_len <= 0) throw std::runtime_error("Invalid config.json context length");
+        if (max_seq_override > 0) ctx_len = max_seq_override;
+        else ctx_len = std::min(ctx_len, 4096);
+
+        out.cfg.vocab_size = vocab;
+        out.cfg.num_layers = num_layers;
+        out.cfg.dense.hidden_size = H;
+        out.cfg.dense.num_attention_heads = nq;
+        out.cfg.dense.num_key_value_heads = nkv;
+        out.cfg.dense.head_dim = hd;
+        out.cfg.dense.intermediate_size = inter;
+        out.cfg.dense.max_seq_len = ctx_len;
+        out.cfg.dense.rms_norm_eps = get_flt("rms_norm_eps", 1e-6f);
+        out.cfg.dense.rope_theta = rope_number("rope_theta", get_flt("rope_theta", 1000000.0f));
+        out.cfg.dense.partial_rotary_factor = rope_number("partial_rotary_factor", 1.0f);
+        (void)out.cfg.dense.rotary_dims();
+        out.cfg.dense.rope_neox = true;
+        out.cfg.dense.qk_norm = true;
+        out.cfg.dense.weight_dtype = out.lm_head_w.bytes().empty() ? out.tok_embeddings.desc.dtype
+                                                                  : out.lm_head_w.desc.dtype;
+
+        auto& g = out.cfg.gdn;
+        g.hidden_size = H;
+        g.intermediate_size = inter;
+        g.rms_norm_eps = out.cfg.dense.rms_norm_eps;
+        g.tiled_value_heads = true;
+        g.sigmoid_output_gate = true;
+        g.num_k_heads = get_int("linear_num_key_heads", get_int("num_k_heads", nkv));
+        g.num_v_heads = get_int("linear_num_value_heads", get_int("num_v_heads", nq));
+        g.head_k_dim = get_int("linear_key_head_dim", get_int("head_k_dim", hd));
+        g.head_v_dim = get_int("linear_value_head_dim", get_int("head_v_dim", hd));
+        g.conv_kernel_size = get_int("linear_conv_kernel_dim", 4);
+
+        auto& m = out.cfg.moe;
+        m.hidden_size = H;
+        m.intermediate_size = get_int("moe_intermediate_size", 0);
+        m.num_experts = get_int("num_experts", get_int("num_local_experts", 0));
+        m.top_k = get_int("num_experts_per_tok", 2);
+        m.norm_topk_prob = true;
+        const float ews = get_flt("expert_weights_scale", 1.0f);
+        m.expert_weights_scale = (std::isfinite(ews) && ews > 0) ? ews : 1.0f;
+        m.gpu_resident_experts = m.num_experts;
+        m.rms_norm_eps = out.cfg.dense.rms_norm_eps;
+        m.shared_intermediate_size = 0;
+        out.cfg.moe.has_shared_expert = false;
+
+        // Stack per-expert matrices without expanding FP4 to FP32. Mixed unit /
+        // non-unit global scales promote to NVFP4_SCALED so the CUDA decoder
+        // applies each expert's own scalar.
+        auto stack_experts = [&](int64_t experts, int64_t rows, int64_t cols, auto&& load) {
+            std::vector<HostTensor> mats;
+            mats.reserve(static_cast<size_t>(experts));
+            for (int64_t e = 0; e < experts; ++e) {
+                mats.push_back(load(e));
+                if (mats.back().desc.numel() != rows * cols)
+                    throw std::runtime_error("Qwen4 expert geometry mismatch");
+            }
+            bool quantized = true, scaled = false;
+            for (const auto& t : mats) {
+                quantized &= t.desc.dtype == DType::NVFP4 || t.desc.dtype == DType::NVFP4_SCALED;
+                scaled |= t.desc.dtype == DType::NVFP4_SCALED;
+            }
+            if (quantized) {
+                const auto target = scaled ? DType::NVFP4_SCALED : DType::NVFP4;
+                HostTensor stacked = HostTensor::create({experts, rows, cols}, target);
+                const size_t blocks = static_cast<size_t>(rows * cols / 64);
+                const size_t dst_block = dtype_type_size(target);
+                for (int64_t e = 0; e < experts; ++e) {
+                    const auto& src = mats[static_cast<size_t>(e)];
+                    const auto* bytes = src.bytes().data();
+                    const bool src_scaled = src.desc.dtype == DType::NVFP4_SCALED;
+                    for (size_t b = 0; b < blocks; ++b) {
+                        auto* dst = stacked.storage.data() + (static_cast<size_t>(e) * blocks + b) * dst_block;
+                        std::memcpy(dst, bytes + b * 36, 36);
+                        if (target == DType::NVFP4_SCALED) {
+                            const float one = 1.0f;
+                            std::memcpy(dst + 36, src_scaled ? bytes + b * 40 + 36
+                                                            : reinterpret_cast<const uint8_t*>(&one), sizeof(float));
+                        }
+                    }
+                }
+                return stacked;
+            }
+            DType dt = mats.front().desc.dtype;
+            for (const auto& t : mats) if (t.desc.dtype != dt) { dt = DType::F32; break; }
+            if (dt == DType::F32) for (auto& t : mats) t = to_f32_host(t);
+            HostTensor stacked = HostTensor::create({experts, rows, cols}, dt);
+            const size_t per = static_cast<size_t>(rows * cols) * dtype_type_size(dt) / dtype_block_size(dt);
+            for (int64_t e = 0; e < experts; ++e) {
+                const auto bytes = mats[static_cast<size_t>(e)].bytes();
+                if (bytes.size() != per) throw std::runtime_error("Qwen4 expert byte size mismatch");
+                std::memcpy(stacked.storage.data() + static_cast<size_t>(e) * per, bytes.data(), per);
+            }
+            return stacked;
+        };
+
+        bool saw_gdn = false, saw_moe = false, gdn_dims_set = false, expert_width_set = false;
+        bool dense_heads_set = false, indexer_dims_set = false;
+        out.layers.resize(static_cast<size_t>(num_layers));
+        for (int i = 0; i < num_layers; ++i) {
+            const std::string p = qbase + "layers." + std::to_string(i) + ".";
+            LoadedLayerRaw& L = out.layers[static_cast<size_t>(i)];
+            const bool gdn_layer = sf.find_tensor(p + "linear_attn.in_proj_qkv.weight") != nullptr;
+            const bool qsa_layer = sf.find_tensor(p + "self_attn.q_proj.weight") != nullptr;
+            if (gdn_layer == qsa_layer)
+                throw std::runtime_error("Qwen4 layer must have exactly one attention family: " + p);
+
+            const auto load_hc = [&](const std::string& tag, HostTensor& norm, HostTensor& down,
+                                     HostTensor& up, HostTensor& inject) {
+                const auto hp = p + tag + ".";
+                norm = to_f32_host(req(hp + "hc_norm.weight"));
+                up = req(hp + "input_mix_weight_up.weight");
+                down = req(hp + "input_mix_weight_down.weight");
+                inject = req(hp + "block_inject_weight.weight");
+                if (norm.desc.ndim != 1 || norm.desc.shape[0] != hc_dim || !matrix(up, hc_dim, hc_lr) ||
+                    !matrix(down, hc_lr, hc_dim) || !matrix(inject, hc, hc_dim))
+                    throw std::runtime_error("Invalid Qwen4 Hyper-Connection shapes: " + p + tag);
+            };
+            load_hc("attn_hyper_connection", L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject);
+            load_hc("mlp_hyper_connection", L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject);
+
+            if (gdn_layer) {
+                L.kind = 1;
+                saw_gdn = true;
+                L.qkv_proj = req(p + "linear_attn.in_proj_qkv.weight");
+                L.z_proj = req(p + "linear_attn.in_proj_z.weight");
+                L.a_proj = req(p + "linear_attn.in_proj_a.weight");
+                L.b_proj = req(p + "linear_attn.in_proj_b.weight");
+                L.o_proj = req(p + "linear_attn.out_proj.weight");
+                L.conv_w = to_f32_host(req(p + "linear_attn.conv1d.weight"));
+                L.conv_bias = sf.find_tensor(p + "linear_attn.conv1d.bias")
+                    ? to_f32_host(req(p + "linear_attn.conv1d.bias"))
+                    : make_zeros_f32({L.conv_w.desc.shape[0]});
+                L.A_log = to_f32_host(req(p + "linear_attn.A_log"));
+                L.dt_bias = to_f32_host(req(p + "linear_attn.dt_bias"));
+                L.gdn_norm_w = to_f32_host(req(p + "linear_attn.norm.weight"));
+
+                if (L.qkv_proj.desc.ndim != 2 || L.z_proj.desc.ndim != 2 || L.a_proj.desc.ndim != 2 ||
+                    L.o_proj.desc.ndim != 2 || (L.conv_w.desc.ndim != 2 && L.conv_w.desc.ndim != 3))
+                    throw std::runtime_error("Invalid Qwen4 GDN tensor rank: " + p);
+                const int64_t value_width = L.z_proj.desc.shape[0];
+                const int64_t v_heads = L.a_proj.desc.shape[0];
+                const int64_t channels = L.conv_w.desc.shape[0];
+                if (v_heads <= 0 || value_width % v_heads != 0 || channels <= value_width)
+                    throw std::runtime_error("Invalid Qwen4 GDN geometry: " + p);
+                const int64_t v_dim = value_width / v_heads;
+                const int64_t k_part = channels - value_width;
+                int64_t k_heads = g.num_k_heads;
+                if (k_heads <= 0 || k_part % (2 * k_heads) != 0) {
+                    k_heads = 0;
+                    if (g.head_k_dim > 0 && k_part % (2 * g.head_k_dim) == 0) k_heads = k_part / (2 * g.head_k_dim);
+                }
+                if (k_heads <= 0) throw std::runtime_error("Cannot derive Qwen4 GDN key heads: " + p);
+                const int64_t k_dim = k_part / (2 * k_heads);
+                if (!gdn_dims_set) {
+                    g.num_v_heads = static_cast<int>(v_heads);
+                    g.head_v_dim = static_cast<int>(v_dim);
+                    g.num_k_heads = static_cast<int>(k_heads);
+                    g.head_k_dim = static_cast<int>(k_dim);
+                    g.conv_kernel_size = static_cast<int>(L.conv_w.desc.shape[L.conv_w.desc.ndim - 1]);
+                    gdn_dims_set = true;
+                } else if (g.num_v_heads != v_heads || g.head_v_dim != v_dim ||
+                           g.num_k_heads != k_heads || g.head_k_dim != k_dim) {
+                    throw std::runtime_error("Inconsistent Qwen4 GDN dimensions: " + p);
+                }
+            } else {
+                L.kind = 0;
+                const auto* q_entry = sf.find_tensor(p + "self_attn.q_proj.weight");
+                const auto* k_entry = sf.find_tensor(p + "self_attn.k_proj.weight");
+                if (!q_entry || q_entry->shape.size() != 2 || entry_cols(q_entry) != H ||
+                    !k_entry || k_entry->shape.size() != 2 || entry_cols(k_entry) != H || k_entry->shape[0] <= 0)
+                    throw std::runtime_error("Invalid Qwen4 QSA projections: " + p);
+                const int64_t q_rows = q_entry->shape[0];
+                const int64_t config_q_dim = static_cast<int64_t>(nq) * hd;
+                int64_t layer_hd = hd, q_dim = q_rows;
+                bool gated = false;
+                if (q_rows == 2 * config_q_dim) {
+                    q_dim = config_q_dim;
+                    gated = true;
+                } else if (q_rows != config_q_dim) {
+                    if (q_rows % nq != 0)
+                        throw std::runtime_error("Invalid Qwen4 QSA head geometry: " + p);
+                    layer_hd = q_rows / nq;
+                    q_dim = q_rows;
+                }
+                if (layer_hd <= 0 || k_entry->shape[0] % layer_hd != 0)
+                    throw std::runtime_error("Invalid Qwen4 QSA head geometry: " + p);
+                const int64_t layer_nkv = k_entry->shape[0] / layer_hd;
+                if (!dense_heads_set) {
+                    out.cfg.dense.head_dim = static_cast<int>(layer_hd);
+                    out.cfg.dense.num_key_value_heads = static_cast<int>(layer_nkv);
+                    dense_heads_set = true;
+                } else if (out.cfg.dense.head_dim != layer_hd ||
+                           out.cfg.dense.num_key_value_heads != layer_nkv) {
+                    throw std::runtime_error("Inconsistent Qwen4 QSA head dimensions: " + p);
+                }
+                L.v_proj = req(p + "self_attn.v_proj.weight", {layer_nkv * layer_hd, H});
+                L.q_proj = req(p + "self_attn.q_proj.weight", {q_rows, H});
+                L.k_proj = req(p + "self_attn.k_proj.weight", {k_entry->shape[0], H});
+                L.o_proj = req(p + "self_attn.o_proj.weight", {H, q_dim});
+                L.gated_q_attn = gated;
+                out.cfg.dense.gated_q_attn = out.cfg.dense.gated_q_attn || gated;
+                if (L.q_proj.desc.dtype != L.k_proj.desc.dtype || L.q_proj.desc.dtype != L.v_proj.desc.dtype) {
+                    L.q_proj = to_f32_host(L.q_proj);
+                    L.k_proj = to_f32_host(L.k_proj);
+                    L.v_proj = to_f32_host(L.v_proj);
+                }
+                L.q_norm = to_f32_host(req(p + "self_attn.q_norm.weight"));
+                L.k_norm = to_f32_host(req(p + "self_attn.k_norm.weight"));
+                if (L.q_norm.desc.numel() != layer_hd || L.k_norm.desc.numel() != layer_hd)
+                    throw std::runtime_error("Invalid Qwen4 QSA Q/K norm width: " + p);
+                L.qsa_compress_ratio = q4.qsa_block_tokens;
+                if (const auto* qk = sf.find_tensor(p + "self_attn.indexer.index_qk_proj.weight"); qk) {
+                    const bool qk_packed = qk->dtype == DType::U8 || qk->dtype == DType::I8;
+                    if (qk->shape.size() != 2 || (qk_packed ? 2 * qk->shape[1] : qk->shape[1]) != H)
+                        throw std::runtime_error("Invalid Qwen4 QSA indexer projection: " + p);
+                    L.indexer_q_norm = to_f32_host(req(p + "self_attn.indexer.q_layernorm.weight"));
+                    L.indexer_k_norm = to_f32_host(req(p + "self_attn.indexer.k_layernorm.weight"));
+                    const int64_t idx_d = L.indexer_q_norm.desc.numel();
+                    if (idx_d <= 0 || L.indexer_k_norm.desc.numel() != idx_d ||
+                        qk->shape[0] <= idx_d || (qk->shape[0] - idx_d) % idx_d != 0)
+                        throw std::runtime_error("Invalid Qwen4 QSA indexer geometry: " + p);
+                    const int64_t idx_h = (qk->shape[0] - idx_d) / idx_d;
+                    if (!indexer_dims_set) {
+                        q4.indexer_key_length = static_cast<int>(idx_d);
+                        q4.indexer_head_count = static_cast<int>(idx_h);
+                        indexer_dims_set = true;
+                    } else if (q4.indexer_key_length != idx_d || q4.indexer_head_count != idx_h) {
+                        throw std::runtime_error("Inconsistent Qwen4 QSA indexer geometry: " + p);
+                    }
+                    auto qk_weight = req(p + "self_attn.indexer.index_qk_proj.weight", {qk->shape[0], H});
+                    L.indexer_q_proj = qk_weight.slice_dim0(0, idx_h * idx_d);
+                    L.indexer_k_proj = qk_weight.slice_dim0(idx_h * idx_d, idx_d);
+                }
+            }
+
+            const auto* router = sf.find_tensor(p + "mlp.gate.weight");
+            if (!router || router->shape.size() != 2 || entry_cols(router) != H || router->shape[0] <= 0)
+                throw std::runtime_error("Missing Qwen4 MoE router: " + p);
+            const int64_t experts = router->shape[0];
+            if (experts > INT_MAX || (m.num_experts > 0 && m.num_experts != experts) ||
+                m.top_k <= 0 || m.top_k > experts)
+                throw std::runtime_error("Invalid Qwen4 MoE router geometry: " + p);
+            L.router_w = to_f32_host(req(p + "mlp.gate.weight", {experts, H}));
+            saw_moe = true;
+            m.num_experts = static_cast<int>(experts);
+            m.gpu_resident_experts = static_cast<int>(experts);
+
+            const std::string ep = p + "mlp.experts.";
+            const auto* first_gate = sf.find_tensor(ep + "0.gate_proj.weight");
+            if (!first_gate || first_gate->shape.size() != 2 || first_gate->shape[1] > INT64_MAX / 2)
+                throw std::runtime_error("Missing Qwen4 routed experts: " + p);
+            const bool packed_gate = first_gate->dtype == DType::U8 || first_gate->dtype == DType::I8;
+            int64_t expert_width = first_gate->shape[0];
+            if ((packed_gate ? 2 * first_gate->shape[1] : first_gate->shape[1]) != H)
+                throw std::runtime_error("Invalid Qwen4 expert input width: " + p);
+            if (expert_width <= 0 || expert_width > INT_MAX / 2)
+                throw std::runtime_error("Invalid Qwen4 expert width: " + p);
+            if (!expert_width_set) {
+                m.intermediate_size = static_cast<int>(expert_width);
+                expert_width_set = true;
+            } else if (m.intermediate_size != expert_width) {
+                throw std::runtime_error("Inconsistent Qwen4 expert intermediate size: " + p);
+            }
+
+            L.experts_gate_up = stack_experts(experts, expert_width, H, [&](int64_t e) {
+                return req(ep + std::to_string(e) + ".gate_proj.weight", {expert_width, H});
+            });
+            L.experts_up = stack_experts(experts, expert_width, H, [&](int64_t e) {
+                return req(ep + std::to_string(e) + ".up_proj.weight", {expert_width, H});
+            });
+            L.experts_down = stack_experts(experts, H, expert_width, [&](int64_t e) {
+                return req(ep + std::to_string(e) + ".down_proj.weight", {H, expert_width});
+            });
+
+            const std::string shared = p + "mlp.shared_expert.";
+            auto shared_gate = req(shared + "gate_proj.weight");
+            if (shared_gate.desc.ndim != 2 || shared_gate.desc.shape[1] != H)
+                throw std::runtime_error("Invalid Qwen4 shared expert shapes: " + p);
+            const int64_t shared_width = shared_gate.desc.shape[0];
+            if (shared_width <= 0 || (out.cfg.moe.shared_intermediate_size > 0 &&
+                                      out.cfg.moe.shared_intermediate_size != shared_width))
+                throw std::runtime_error("Inconsistent Qwen4 shared expert width: " + p);
+            L.has_shared = true;
+            out.cfg.moe.has_shared_expert = true;
+            out.cfg.moe.shared_intermediate_size = static_cast<int>(shared_width);
+            L.shared_gate_up = combine({std::move(shared_gate),
+                                        req(shared + "up_proj.weight", {shared_width, H})});
+            L.shared_down = req(shared + "down_proj.weight", {H, shared_width});
+            L.shared_gate = to_f32_host(req(p + "mlp.shared_expert_gate.weight"));
+            if (L.shared_gate.desc.numel() != H)
+                throw std::runtime_error("Invalid Qwen4 shared expert gate: " + p);
+            L.shared_gate.desc = L.shared_gate.desc.view({1, H});
+
+            if (L.kind == 1) validate_gdn_layer(L, g.conv_kernel_size, g, p, true);
+        }
+        if (!saw_moe) throw std::runtime_error("Qwen4 Safetensors checkpoint has no routed experts");
+        if (out.cfg.dense.intermediate_size <= 0) {
+            out.cfg.dense.intermediate_size = m.intermediate_size > 0 ? m.intermediate_size
+                                                                      : out.cfg.moe.shared_intermediate_size;
+        }
+        out.cfg.gdn.intermediate_size = out.cfg.dense.intermediate_size;
+        out.cfg.arch = saw_gdn ? "hybrid" : "moe";
+        return true;
+    }
     // Multimodal Qwen4 checkpoints wrap the decoder as model.language_model.
     const std::string base = (sf.find_tensor("model.layers.0.input_layernorm.weight") ||
                               sf.find_tensor("model.layers.0.linear_attn.conv1d.weight") ||

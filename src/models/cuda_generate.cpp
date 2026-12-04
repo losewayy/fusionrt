@@ -143,6 +143,19 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         ~RestoreHiddenCapture() { executor.set_mtp_hidden_capture(false); }
     } restore_capture{*executor_};
     executor_->set_mtp_hidden_capture(native_mtp && speculative);
+    // Accumulate real MoE routing outcomes for this request. A separate dense
+    // draft model never routes experts, so sharing the sink is safe.
+    struct RouteCounterScope {
+        CudaContext& ctx;
+        CudaMoeRouteCounters* previous;
+        CudaMoeRouteCounters counters;
+        RouteCounterScope(CudaContext& context, bool enable) : ctx(context), previous(context.moe_route_counters) {
+            if (!enable) return;
+            counters.reset();
+            ctx.moe_route_counters = &counters;
+        }
+        ~RouteCounterScope() { ctx.moe_route_counters = previous; }
+    } route_counters{ctx, stats != nullptr};
     struct TurnHistory {
         CudaContext& ctx;
         CudaSessionManager& target;
@@ -642,6 +655,13 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         stats->decode_ms = decode_ms;
         stats->prefill_tok_per_s = (prefill_ms > 0.0) ? (static_cast<double>(prefilled) * 1000.0 / prefill_ms) : 0.0;
         stats->decode_tok_per_s = (decode_ms > 0.0 && gen_count > 1) ? (static_cast<double>(gen_count - 1) * 1000.0 / decode_ms) : 0.0;
+        stats->total_expert_routes = route_counters.counters.total;
+        stats->vram_hit_routes = route_counters.counters.vram;
+        stats->pcie_hit_routes = route_counters.counters.pcie;
+        stats->cpu_fallback_routes = route_counters.counters.cpu;
+        stats->decode_windows = static_cast<int>(route_counters.counters.decode_windows);
+        stats->mtp_drafted = spec_proposed;
+        stats->mtp_accepted = spec_accepted;
     }
     return tokens;
 }

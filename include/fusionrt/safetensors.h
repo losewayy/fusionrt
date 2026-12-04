@@ -3,6 +3,7 @@
 #include "fusionrt/tensor.h"
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,10 @@ public:
     const std::map<std::string, std::string>& metadata() const { return metadata_; }
     const std::vector<SafetensorsEntry>& tensors() const { return tensors_; }
     const SafetensorsEntry* find_tensor(const std::string& name) const;
+    // True for header entries parsed but not exposed as tensors (I64/U32/F64
+    // bookkeeping sidecars), so an index weight_map entry for them still
+    // validates against the shard.
+    bool has_entry(const std::string& name) const;
     HostTensor read_tensor(const std::string& name) const;
     HostTensor view_tensor(const std::string& name) const;
 
@@ -37,6 +42,7 @@ private:
     std::map<std::string, std::string> metadata_;
     std::vector<SafetensorsEntry> tensors_;
     std::map<std::string, size_t> tensor_index_;
+    std::set<std::string> skipped_;
 };
 
 // A Hugging Face checkpoint is either a single file or an indexed set of shards.

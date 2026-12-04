@@ -222,6 +222,15 @@ struct GenerationStats {
     double diffusion_preview_ms = 0.0, diffusion_sampling_ms = 0.0, diffusion_replay_ms = 0.0;
     int fused_decode_steps = 0;
     bool prefill_rows_pruned = false;
+    // Real per-request MoE routing outcomes (no profiling required).
+    int64_t total_expert_routes = 0;
+    int64_t vram_hit_routes = 0;
+    int64_t pcie_hit_routes = 0;
+    int64_t cpu_fallback_routes = 0;
+    int mtp_drafted = 0;
+    int mtp_accepted = 0;
+    // Decode tokens that needed a host-tier MoE expert (arena/window spill).
+    int decode_windows = 0;
 };
 
 struct MoeTraceWork {

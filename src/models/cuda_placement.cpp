@@ -430,6 +430,21 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         select_q8();
     }
     double dispatch_us = 0;
+    // Cross-layer L1 placement. For a uniform, partially offloaded model backed
+    // by the unified arena, the VRAM expert slots must be spread over every MoE
+    // layer and hot experts must migrate per layer through the dynamic cache.
+    // Prefix/prefix_boundary layouts (all residents in the first layers, zero
+    // elsewhere) only suit explicitly overridden, fully resident or tiny-budget
+    // test configurations, which are all excluded here.
+    const bool arena_cross_layer = raw.cfg.moe.global_arena && uniform_moe && expert_layers > 0 &&
+        override_count < 0 && available >= (size_t{256} << 20) && all_expert_bytes > available / 2;
+    if (arena_cross_layer && !raw.cfg.moe.dynamic_cache) {
+        raw.cfg.moe.dynamic_cache = true;
+        std::clog << "MoE cross-layer arena: enabling per-layer dynamic expert cache\n";
+    }
+    if (arena_cross_layer)
+        for (auto& cost : costs)
+            if (cost.experts) cost.mapped_slots = true;
     std::vector<MoeLayerHeat> heat;
     bool heat_from_fprof = false;
     if (raw.cfg.moe.route_profile.empty() && raw.cfg.moe.global_arena && uniform_moe) {
@@ -441,7 +456,8 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
                       << " (falling back to the route prior)\n";
     }
     if (heat.empty()) heat = load_moe_heat(costs, raw.cfg.moe);
-    const bool balanced = raw.cfg.moe.dynamic_cache && raw.cfg.moe.route_profile.empty() && !heat_from_fprof;
+    const bool balanced = arena_cross_layer ||
+        (raw.cfg.moe.dynamic_cache && raw.cfg.moe.route_profile.empty() && !heat_from_fprof);
     // Reserve capture separately from the WDDM cushion: the live guard needs
     // that cushion to remain even after lazy runtime allocations and KV growth.
     const size_t graph_target = !raw.cfg.qwen4exp.enabled() && expert_layers && ctx.device_profile().recommend_cuda_graph
@@ -620,7 +636,9 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     // so reserving it would idle VRAM and displace fixed residents for nothing.
     const auto& window_hw = ctx.cost_hardware();
     const bool window_streamable = ctx.cpu_moe_q8() && window_hw.pcie_h2d_gbps > 0 && window_hw.hbm_bw_gbps > 0;
-    if (owns_arena && override_count < 0 && window_streamable) {
+    // The arena's per-layer dynamic cache owns admission/swapping in cross-layer
+    // mode, so the static streaming window is not carved out of the expert pool.
+    if (owns_arena && override_count < 0 && window_streamable && !arena_cross_layer) {
         size_t max_missing = 0;
         missing_bytes(max_missing, window_layers);
         size_t elastic = std::min(2 * max_missing, expert_budget * 2 / 5);

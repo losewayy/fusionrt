@@ -14,15 +14,31 @@ namespace fusionrt {
 
 namespace {
 
-DType str_to_st_dtype(const std::string& s) {
-    if (s == "F32") return DType::F32;
-    if (s == "F16") return DType::F16;
-    if (s == "BF16") return DType::BF16;
-    if (s == "F8_E4M3") return DType::F8_E4M3;
-    if (s == "F8_E5M2") return DType::F8_E5M2;
-    if (s == "I32") return DType::I32;
-    if (s == "U8") return DType::U8;
-    if (s == "I8") return DType::I8;
+// Every Safetensors dtype needs a byte width so offsets can be validated.
+// Integer / double metadata sidecars that the runtime never reads are parsed
+// but not exposed as tensors; silently dropping them keeps inspect/load working
+// on RadixArk checkpoints that embed I64/U32/F64 bookkeeping tensors.
+struct StDtypeInfo {
+    DType dtype;
+    size_t bytes;
+    bool exposed;
+};
+
+StDtypeInfo str_to_st_dtype(const std::string& s) {
+    if (s == "F32") return {DType::F32, 4, true};
+    if (s == "F16") return {DType::F16, 2, true};
+    if (s == "BF16") return {DType::BF16, 2, true};
+    if (s == "F8_E4M3") return {DType::F8_E4M3, 1, true};
+    if (s == "F8_E5M2") return {DType::F8_E5M2, 1, true};
+    if (s == "I32") return {DType::I32, 4, true};
+    if (s == "U8") return {DType::U8, 1, true};
+    if (s == "I8") return {DType::I8, 1, true};
+    if (s == "I64") return {DType::I32, 8, false};
+    if (s == "U64") return {DType::I32, 8, false};
+    if (s == "U32") return {DType::I32, 4, false};
+    if (s == "U16") return {DType::U8, 2, false};
+    if (s == "F64") return {DType::F32, 8, false};
+    if (s == "BOOL") return {DType::U8, 1, false};
     throw std::runtime_error("Unsupported Safetensors dtype: " + s);
 }
 
@@ -263,9 +279,10 @@ bool SafetensorsFile::load(const std::string& path, std::string* err) {
                 continue;
             }
             const auto& obj = val.as_object();
+            const auto info = str_to_st_dtype(obj.at("dtype").as_string());
             SafetensorsEntry e;
             e.name = key;
-            e.dtype = str_to_st_dtype(obj.at("dtype").as_string());
+            e.dtype = info.dtype;
             const auto& dims = obj.at("shape").as_array();
             if (dims.size() > Tensor{}.shape.size())
                 throw std::runtime_error("Invalid safetensors rank for " + key);
@@ -284,11 +301,15 @@ bool SafetensorsFile::load(const std::string& path, std::string* err) {
             if (offs.size() != 2) throw std::runtime_error("Invalid safetensors offsets for " + key);
             e.begin = integer(offs[0]);
             e.end = integer(offs[1]);
-            const auto type_bytes = dtype_type_size(e.dtype);
+            const auto type_bytes = info.bytes;
             if (e.begin > e.end || e.end > payload_size ||
                 elements > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) / type_bytes ||
                 (empty ? 0 : elements * type_bytes) != e.end - e.begin)
                 throw std::runtime_error("Invalid safetensors byte range for " + key);
+            if (!info.exposed) {
+                loaded.skipped_.insert(key);
+                continue;  // Bookkeeping sidecars stay out of the tensor map.
+            }
             loaded.tensors_.push_back(std::move(e));
         }
         std::vector<const SafetensorsEntry*> ranges;
@@ -319,6 +340,10 @@ const SafetensorsEntry* SafetensorsFile::find_tensor(const std::string& name) co
     auto it = tensor_index_.find(name);
     if (it == tensor_index_.end()) return nullptr;
     return &tensors_[it->second];
+}
+
+bool SafetensorsFile::has_entry(const std::string& name) const {
+    return tensor_index_.contains(name) || skipped_.contains(name);
 }
 
 HostTensor SafetensorsFile::read_tensor(const std::string& name) const {
@@ -429,9 +454,10 @@ bool SafetensorsCheckpoint::load(const std::string& path, std::string* err) try 
                 throw std::runtime_error("Expected a Safetensors shard filename in the checkpoint directory");
             if (!files.contains(filename)) files[filename] = load_shard(p.parent_path() / shard);
             const auto at = files.at(filename);
-            if (!checkpoint.shards_[at].find_tensor(name))
+            if (!checkpoint.shards_[at].find_tensor(name) && !checkpoint.shards_[at].has_entry(name))
                 throw std::runtime_error("Safetensors shard does not contain indexed tensor: " + name);
-            checkpoint.locations_.emplace(name, at);
+            if (checkpoint.shards_[at].find_tensor(name))
+                checkpoint.locations_.emplace(name, at);
         }
         // Quantized checkpoints keep sibling scale tensors in the shard but do not
         // always list them in weight_map; expose every tensor of the loaded shards.
@@ -452,7 +478,9 @@ bool SafetensorsCheckpoint::load(const std::string& path, std::string* err) try 
 std::vector<const SafetensorsEntry*> SafetensorsCheckpoint::tensors() const {
     std::vector<const SafetensorsEntry*> result;
     result.reserve(size());
-    for (const auto& [name, shard] : locations_) result.push_back(shards_[shard].find_tensor(name));
+    for (const auto& [name, shard] : locations_) {
+        if (const auto* entry = shards_[shard].find_tensor(name)) result.push_back(entry);
+    }
     return result;
 }
 

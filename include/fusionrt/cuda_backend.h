@@ -85,6 +85,14 @@ private:
     std::vector<Layer> layers_;
 };
 
+// Per-request MoE routing outcomes, accumulated without extra GPU syncs so the
+// serving layer and bench can report real VRAM/PCIe/CPU expert hit rates.
+struct CudaMoeRouteCounters {
+    int64_t total = 0, vram = 0, pcie = 0, cpu = 0;
+    int64_t decode_windows = 0;  // decode tokens that spilled to the host tier
+    void reset() { total = vram = pcie = cpu = decode_windows = 0; }
+};
+
 struct CudaArenaExhausted : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
@@ -203,6 +211,7 @@ public:
     void submit_moe_gpu_work();
     CudaMoeTiming* moe_timing = nullptr;
     MoeRouteTrace* moe_route_trace = nullptr;
+    CudaMoeRouteCounters* moe_route_counters = nullptr;
     void set_cpu_threads(int threads, bool spread_affinity = false);
     void set_cpu_moe_q8(bool enabled) { cpu_moe_q8_ = enabled; }
     bool cpu_moe_q8() const { return cpu_moe_q8_; }
