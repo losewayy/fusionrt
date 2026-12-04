@@ -61,6 +61,59 @@ CudaMoeWindow::CudaMoeWindow(CudaContext& ctx, const MoeWindowPlan& plan) : ctx_
 
 CudaMoeWindow::~CudaMoeWindow() { retire(); }
 
+void CudaMoeWindow::attach_slot_borrower(ElasticSlotBorrower* borrower, uint8_t* l1_slot_base,
+                                         size_t l1_slot_bytes) {
+    borrower_ = borrower;
+    l1_slot_base_ = borrower ? l1_slot_base : nullptr;
+    l1_slot_bytes_ = borrower ? l1_slot_bytes : 0;
+}
+
+bool CudaMoeWindow::borrowed_prefill_active() const {
+    return borrower_ && borrower_->active() && l1_slot_base_ && l1_slot_bytes_;
+}
+
+void* CudaMoeWindow::borrowed_ring_base(int ring) const {
+    if (!borrowed_prefill_active() || ring < 0 || ring >= ElasticSlotPlan::kRingCount) return nullptr;
+    const auto& range = borrower_->plan().rings[ring];
+    if (range.empty()) return nullptr;
+    return l1_slot_base_ + static_cast<size_t>(range.begin) * l1_slot_bytes_;
+}
+
+size_t CudaMoeWindow::borrowed_ring_bytes(int ring) const {
+    if (!borrowed_prefill_active() || ring < 0 || ring >= ElasticSlotPlan::kRingCount) return 0;
+    return static_cast<size_t>(borrower_->plan().rings[ring].slots()) * l1_slot_bytes_;
+}
+
+CudaMoeWindow::PrefillWindows CudaMoeWindow::prefill_windows(bool allow_borrow) const {
+    PrefillWindows windows;
+    windows.count = std::max(1, plan_.windows);
+    windows.bytes = ring_half_;
+    // The double-buffered events only exist for a pool planned with two windows.
+    const bool use_borrow = allow_borrow && plan_.windows >= 2;
+    const size_t ring0 = use_borrow ? borrowed_ring_bytes(0) : 0;
+    const size_t ring1 = use_borrow ? borrowed_ring_bytes(1) : 0;
+    if (ring0 && ring1) {
+        windows.count = ElasticSlotPlan::kRingCount;
+        windows.bytes = std::min(ring0, ring1);
+        windows.borrowed = true;
+    }
+    return windows;
+}
+
+uint8_t* CudaMoeWindow::prefill_window_base(int window, bool borrowed) const {
+    if (borrowed) return static_cast<uint8_t*>(borrowed_ring_base(window));
+    return static_cast<uint8_t*>(pool_.base()) + static_cast<size_t>(window) * ring_half_;
+}
+
+bool CudaMoeWindow::begin_prefill_borrow(int token_count, double borrow_fraction) {
+    return borrower_ && borrower_->enter_prefill(token_count, borrow_fraction);
+}
+
+ElasticSlotBorrower::LeaveResult CudaMoeWindow::end_prefill_borrow() {
+    if (!borrower_) return {};
+    return borrower_->leave_prefill();
+}
+
 bool CudaMoeWindow::ensure_allocated(CudaContext& ctx) {
     if (disabled_) return false;
     if (allocated_) return true;
@@ -228,14 +281,15 @@ void CudaMoeWindow::fill_pinned_map(LayerState& state, std::span<const int> sele
 }
 
 void CudaMoeWindow::enqueue_zero_copy_upload(CudaContext& ctx, LayerState& state,
-                                             const CudaSparseMoELayer& layer, int slots, int window) {
+                                             const CudaSparseMoELayer& layer, int slots, int window,
+                                             bool borrowed) {
     const CudaDeviceGuard guard(driver_, std::nothrow);
     const int E = layer.cfg.num_experts;
     const size_t map_bytes = align_up(static_cast<size_t>(E) * sizeof(int32_t));
     const std::array<const HostTensor*, 3> host{&layer.cpu_gate_up_w, &layer.cpu_up_w, &layer.cpu_down_w};
     std::array<size_t, 3> offsets{}, units{};
     plane_layout(layer, slots, offsets, units);
-    auto* device = static_cast<uint8_t*>(pool_.base()) + static_cast<size_t>(window) * ring_half_;
+    auto* device = prefill_window_base(window, borrowed);
     // Wait for the window's previous compute, then DMA the map and three planes
     // straight from the read-only pinned host tensors.
     FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, compute_done_[window], 0));
@@ -436,8 +490,8 @@ void CudaMoeWindow::fill_stream_packet(CudaContext& ctx, const CudaSparseMoELaye
     });
 }
 
-void CudaMoeWindow::enqueue_stream_upload(CudaContext& ctx, int window, size_t bytes) {
-    auto* device = static_cast<uint8_t*>(pool_.base()) + static_cast<size_t>(window) * ring_half_;
+void CudaMoeWindow::enqueue_stream_upload(CudaContext& ctx, int window, size_t bytes, bool borrowed) {
+    auto* device = prefill_window_base(window, borrowed);
     // The window's previous compute must finish before the copy stream overwrites it.
     FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, compute_done_[window], 0));
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(device, ring_ + static_cast<size_t>(window) * ring_half_,
@@ -452,26 +506,41 @@ bool CudaMoeWindow::prefetch_next(CudaContext& ctx, int moe_index) {
     if (it == layers_.end() || it->first == moe_index || !it->second.stride) return false;
     auto& next = it->second;
     const size_t map_bytes = align_up(static_cast<size_t>(next.layer->cfg.num_experts) * sizeof(int32_t));
-    const int max_slots = static_cast<int>((ring_half_ - map_bytes) / next.stride);
-    auto selected = cold_selection(*next.layer, max_slots);
-    if (selected.empty()) return false;
     const int host_first = host_first_expert(*next.layer);
-    bool contiguous = true;
-    for (int s = 0; s < static_cast<int>(selected.size()) && contiguous; ++s)
-        if (selected[s] != host_first + s) contiguous = false;
-    const int window = next_window_;
-    if (next.host_registered && next.pinned_map && contiguous) {
+    const auto contiguous = [&](std::span<const int> picked) {
+        for (int s = 0; s < static_cast<int>(picked.size()); ++s)
+            if (picked[s] != host_first + s) return false;
+        return true;
+    };
+    const bool zero_copy_host = next.host_registered && next.pinned_map;
+    auto windows = prefill_windows(zero_copy_host);
+    if (windows.bytes <= map_bytes) return false;
+    auto selected = cold_selection(*next.layer, static_cast<int>((windows.bytes - map_bytes) / next.stride));
+    if (selected.empty()) return false;
+    bool zero_copy = zero_copy_host && contiguous(selected);
+    if (zero_copy_host && !zero_copy) {
+        // Borrowed rings serve zero-copy DMA only; fall back to the pool halves.
+        windows = prefill_windows(false);
+        if (windows.bytes <= map_bytes) return false;
+        selected = cold_selection(*next.layer, static_cast<int>((windows.bytes - map_bytes) / next.stride));
+        if (selected.empty()) return false;
+        zero_copy = contiguous(selected);
+    }
+    if (windows.count < 2) return false;
+    if (!zero_copy && !ensure_ring(ctx)) return false;
+    if (!windows.borrowed) windows.count = std::min(windows.count, std::max(1, plan_.windows));
+    const int window = next_window_ % std::max(1, windows.count);
+    if (zero_copy) {
         // Zero-copy DMA needs no CPU-side buffer, so never block on upload_done_.
         fill_pinned_map(next, selected);
-        enqueue_zero_copy_upload(ctx, next, *next.layer, static_cast<int>(selected.size()), window);
+        enqueue_zero_copy_upload(ctx, next, *next.layer, static_cast<int>(selected.size()), window, windows.borrowed);
     } else {
-        if (!ensure_ring(ctx)) return false;
         std::array<size_t, 3> offsets{}, units{};
         const size_t bytes = map_bytes + plane_layout(*next.layer, static_cast<int>(selected.size()), offsets, units);
         // Ring half reuse: wait for the previous upload out of this half to drain.
         FUSIONRT_CUDA_CHECK(cudaEventSynchronize(upload_done_[window]));
         fill_stream_packet(ctx, *next.layer, selected, ring_ + static_cast<size_t>(window) * ring_half_, nullptr);
-        enqueue_stream_upload(ctx, window, bytes);
+        enqueue_stream_upload(ctx, window, bytes, windows.borrowed);
     }
     pending_layer_ = it->first;
     return true;
@@ -488,8 +557,7 @@ bool CudaMoeWindow::can_stream_full_layer(CudaContext& ctx, const CudaSparseMoEL
     const int H = layer.cfg.hidden_size, I = layer.cfg.intermediate_size;
     const int E = layer.cfg.num_experts, K = layer.cfg.top_k;
     const size_t map_bytes = align_up(static_cast<size_t>(E) * sizeof(int32_t));
-    if (!state.stride || ring_half_ <= map_bytes) return false;
-    const int max_slots = static_cast<int>((ring_half_ - map_bytes) / state.stride);
+    if (!state.stride) return false;
     const int host_first = host_first_expert(layer);
     const int host_count = static_cast<int>(layer.cpu_down_w.desc.shape[0]);
     int total_cold = 0;
@@ -499,8 +567,13 @@ bool CudaMoeWindow::can_stream_full_layer(CudaContext& ctx, const CudaSparseMoEL
         if (e != host_first + total_cold) contiguous = false;
         ++total_cold;
     }
-    if (total_cold <= 0 || max_slots < total_cold) return false;
-    const int min_rows = moe_stream_min_rows(ctx.cost_hardware(), ring_half_, state.stride, K, minimum_rows);
+    if (total_cold <= 0) return false;
+    const bool zero_copy = state.host_registered && state.pinned_map && contiguous;
+    const auto windows = prefill_windows(zero_copy);
+    if (windows.bytes <= map_bytes) return false;
+    const int max_slots = static_cast<int>((windows.bytes - map_bytes) / state.stride);
+    if (max_slots < total_cold) return false;
+    const int min_rows = moe_stream_min_rows(ctx.cost_hardware(), windows.bytes, state.stride, K, minimum_rows);
     if (M < min_rows) return false;
 
     auto& arena = ctx.scratch_arena();
@@ -514,8 +587,6 @@ bool CudaMoeWindow::can_stream_full_layer(CudaContext& ctx, const CudaSparseMoEL
     int batch = M;
     while (batch >= minimum_rows && !cuda_ops::moe_grouped_mmq_fits(arena, batch, H, I, K, total_cold)) batch /= 2;
     if (batch < minimum_rows) return false;
-
-    const bool zero_copy = state.host_registered && state.pinned_map && contiguous;
     if (!zero_copy && !ensure_ring(ctx)) return false;
     return true;
 }
@@ -537,11 +608,30 @@ bool CudaMoeWindow::stream_layer(CudaContext& ctx, const CudaSparseMoELayer& lay
         if (pending_layer_ == layer.model_layer_index) reset_pipeline();
         return false;
     };
-    if (!state.stride || ring_half_ <= map_bytes) return decline();
-    const int max_slots = static_cast<int>((ring_half_ - map_bytes) / state.stride);
-    auto selected = cold_selection(layer, max_slots);
-    const int min_rows = moe_stream_min_rows(ctx.cost_hardware(), ring_half_, state.stride, K, minimum_rows);
-    if (selected.empty() || M < min_rows) return decline();
+    if (!state.stride) return decline();
+    const int host_first = host_first_expert(layer);
+    const bool zero_copy_host = state.host_registered && state.pinned_map;
+    const auto contiguous = [&](std::span<const int> picked) {
+        for (int s = 0; s < static_cast<int>(picked.size()); ++s)
+            if (picked[s] != host_first + s) return false;
+        return true;
+    };
+    // Borrowed L1 rings serve zero-copy DMA only; if the host tensor layout is
+    // strided, retry with the private pool halves used by the memcpy staging.
+    auto windows = prefill_windows(zero_copy_host);
+    if (windows.bytes <= map_bytes) return decline();
+    auto selected = cold_selection(layer, static_cast<int>((windows.bytes - map_bytes) / state.stride));
+    if (selected.empty()) return decline();
+    bool zero_copy = zero_copy_host && contiguous(selected);
+    if (zero_copy_host && !zero_copy) {
+        windows = prefill_windows(false);
+        if (windows.bytes <= map_bytes) return decline();
+        selected = cold_selection(layer, static_cast<int>((windows.bytes - map_bytes) / state.stride));
+        if (selected.empty()) return decline();
+        zero_copy = contiguous(selected);
+    }
+    const int min_rows = moe_stream_min_rows(ctx.cost_hardware(), windows.bytes, state.stride, K, minimum_rows);
+    if (M < min_rows) return decline();
     const int slots = static_cast<int>(selected.size());
 
     auto& arena = ctx.scratch_arena();
@@ -558,14 +648,12 @@ bool CudaMoeWindow::stream_layer(CudaContext& ctx, const CudaSparseMoELayer& lay
     if (batch < minimum_rows) return decline();
 
     if (mode_ != Mode::Stream) enter_stream(ctx);
-    const int window = next_window_;
+    if (!zero_copy && !ensure_ring(ctx)) return decline();
+    // A failed double-half pinned allocation collapses the pool to one window.
+    if (!windows.borrowed) windows.count = std::min(windows.count, std::max(1, plan_.windows));
+    const int window = next_window_ % std::max(1, windows.count);
     std::array<size_t, 3> offsets{}, units{};
     const size_t bytes = map_bytes + plane_layout(layer, slots, offsets, units);
-    const int host_first = host_first_expert(layer);
-    bool contiguous = true;
-    for (int s = 0; s < slots && contiguous; ++s)
-        if (selected[s] != host_first + s) contiguous = false;
-    const bool zero_copy = state.host_registered && state.pinned_map && contiguous;
     // host_map always reflects this call's deterministic selection when provided.
     if (host_map) {
         std::fill_n(host_map, E, -1);
@@ -576,17 +664,16 @@ bool CudaMoeWindow::stream_layer(CudaContext& ctx, const CudaSparseMoELayer& lay
     } else if (zero_copy) {
         if (pending_layer_ >= 0) reset_pipeline();
         fill_pinned_map(state, selected);
-        enqueue_zero_copy_upload(ctx, state, layer, slots, window);
+        enqueue_zero_copy_upload(ctx, state, layer, slots, window, windows.borrowed);
     } else {
         if (pending_layer_ >= 0) reset_pipeline();
-        if (!ensure_ring(ctx)) return decline();
         FUSIONRT_CUDA_CHECK(cudaEventSynchronize(upload_done_[window]));
         fill_stream_packet(ctx, layer, selected, ring_ + static_cast<size_t>(window) * ring_half_, host_map);
-        enqueue_stream_upload(ctx, window, bytes);
+        enqueue_stream_upload(ctx, window, bytes, windows.borrowed);
     }
     const auto stream = ctx.stream();
     FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(stream, upload_done_[window], 0));
-    auto* device = static_cast<uint8_t*>(pool_.base()) + static_cast<size_t>(window) * ring_half_;
+    auto* device = prefill_window_base(window, windows.borrowed);
     const std::array<const HostTensor*, 3> host{&layer.cpu_gate_up_w, &layer.cpu_up_w, &layer.cpu_down_w};
     std::array<Tensor, 3> gpu{};
     for (size_t i = 0; i < host.size(); ++i) {
@@ -608,7 +695,7 @@ bool CudaMoeWindow::stream_layer(CudaContext& ctx, const CudaSparseMoELayer& lay
             throw std::logic_error("Grouped MoE window tail exceeds its batch scratch");
     if (add_to_output) cuda_ops::add_residual_f32(output, acc, output, M * H, stream);
     FUSIONRT_CUDA_CHECK(cudaEventRecord(compute_done_[window], stream));
-    next_window_ = (window + 1) % plan_.windows;
+    next_window_ = (window + 1) % std::max(1, windows.count);
     prefetch_next(ctx, layer.model_layer_index);
 
     if (trace) {
@@ -892,6 +979,9 @@ void CudaMoeWindow::retire() {
     pending_layer_ = -1;
     next_window_ = 0;
     driver_ = nullptr;
+    borrower_ = nullptr;
+    l1_slot_base_ = nullptr;
+    l1_slot_bytes_ = 0;
 }
 
 CudaMoeWindowPtr make_cuda_moe_window(CudaContext& ctx, const MoeWindowPlan& plan) {

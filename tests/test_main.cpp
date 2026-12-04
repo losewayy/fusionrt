@@ -1,6 +1,7 @@
 #include "test_suites.h"
 #include "test_tier3_ngram.h"
 #include "test_global_expert_arena.h"
+#include "test_elastic_vmm_and_borrower.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "test_qwen4exp_ops.h"
 #include "test_moe_device_dispatch.h"
@@ -96,6 +97,8 @@ int main(int argc, char** argv) {
         test_moe_route_heat();
         test_real_bench_fixtures();
         test_global_expert_arena();
+        test_elastic_slot_borrower();
+        test_moe_prefill_cpu_share();
         test_tier3_ngram();
 #ifdef FUSIONRT_ENABLE_CUDA
         CudaContext cuda_ctx(0, 256, 512);
@@ -125,6 +128,7 @@ int main(int argc, char** argv) {
         run_dit_ops_tests();
         run_nvfp4_ops_tests();
         test_moe_device_dispatch(cuda_ctx);
+        test_vmm_elastic_kv(cuda_ctx);
         test_hc8_gated_residual(cuda_ctx);
         test_cuda_wave2_prefill(cuda_ctx);
         test_cuda_sliding_window(cuda_ctx);

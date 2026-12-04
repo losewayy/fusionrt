@@ -897,4 +897,25 @@ inline double select_moe_pcie_frac(const CostHardware& hw, int cold_experts, siz
     return split_ns < cpu_ns ? frac : 0.0;
 }
 
+// Fraction of large-T cold-expert prefill handed to the CPU so the GPU tensor
+// cores stay fed by the elastic streaming ring. The GPU path sustains roughly
+// `bytes_per_tflop` GB/s of quantized weights per measured TFLOP/s plus the
+// measured PCIe H2D feed; the CPU path sustains cpu_q4_gemv_gbps. Balancing the
+// two pipelines and clamping keeps the GPU in the dominant role. Unknown
+// measurements return 0 (no basis to offload, keep prefill on the GPU).
+inline double select_moe_prefill_cpu_share(const CostHardware& hw, bool nvfp4_native) {
+    const double cpu_gbps = hw.cpu_q4_gemv_gbps;
+    const double pcie_gbps = hw.pcie_h2d_gbps;
+    const double tflops = hw.int8_tc_tflops > 0 ? hw.int8_tc_tflops
+                                               : (hw.fp16_tc_tflops > 0 ? hw.fp16_tc_tflops : 0.0);
+    if (!(cpu_gbps > 0.0) || !(pcie_gbps > 0.0) || !(tflops > 0.0)) return 0.0;
+    // NVFP4 packs two weights per byte, so the same tensor-core throughput
+    // moves fewer weight bytes over the link; Q4/Q8 codecs move one byte per
+    // weight. Treating TFLOP/s as a byte-rate equivalent keeps GPU, PCIe and
+    // CPU terms in the same units the planner already uses.
+    const double bytes_per_tflop = nvfp4_native ? 1.5 : 1.0;
+    const double gpu_gbps = tflops * bytes_per_tflop + pcie_gbps;
+    return std::clamp(cpu_gbps / (cpu_gbps + gpu_gbps), 0.0, 0.5);
+}
+
 }  // namespace fusionrt

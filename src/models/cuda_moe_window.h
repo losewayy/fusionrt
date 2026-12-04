@@ -2,6 +2,135 @@
 
 #include "cuda_dispatch.h"
 #include "cuda_moe_prefill.h"
+#include "../core/global_expert_arena.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+namespace fusionrt {
+
+// Phase-shared elastic slot borrowing for large-T prefill. During a long
+// prefill the coldest tail of the L1 resident range is repurposed in place (no
+// cudaMalloc/cudaFree) as a double-buffered streaming ring for whole-layer
+// grouped MMQ / FP4 windows; the hot prefix keeps its slots. Leaving prefill
+// restores the borrowed range and reports the exact displaced gids (hottest
+// first) so the owner can background-refill them from L2 pinned RAM.
+struct ElasticSlotPlan {
+    static constexpr int kRingCount = 2;
+
+    struct Range {
+        int begin = 0;  // first borrowed L1 slot
+        int end = 0;    // one past the last borrowed L1 slot
+
+        constexpr int slots() const { return end - begin; }
+        constexpr bool empty() const { return end <= begin; }
+        constexpr bool contains(int slot) const { return slot >= begin && slot < end; }
+        constexpr bool overlaps(const Range& other) const { return begin < other.end && other.begin < end; }
+    };
+
+    bool active = false;
+    int l1_slots = 0;
+    int borrow_begin = 0;  // the hot prefix is [0, borrow_begin)
+    std::array<Range, kRingCount> rings{};
+
+    Range borrowed() const { return {borrow_begin, active ? l1_slots : borrow_begin}; }
+    int borrowed_slots() const { return active ? l1_slots - borrow_begin : 0; }
+};
+
+// Backend-agnostic state machine. The arena's slot table stays authoritative;
+// only the physical VRAM behind the borrowed slots is repurposed. The caller
+// must suspend arena swap planning while a borrow is active so the slot table
+// snapshot taken on enter stays exact.
+class ElasticSlotBorrower {
+public:
+    struct Config {
+        int min_prefill_tokens = 256;  // short prompts never borrow
+        double min_fraction = 0.5;     // coldest tail clamp (spec: 50%-70%)
+        double max_fraction = 0.7;
+    };
+
+    struct LeaveResult {
+        bool released = false;
+        ElasticSlotPlan::Range restored{};
+        std::vector<int32_t> refill_list;  // displaced gids, hottest first
+    };
+
+    ElasticSlotBorrower() = default;
+    explicit ElasticSlotBorrower(GlobalExpertArena& arena, Config config = {})
+        : arena_(&arena), config_(config) {}
+
+    void bind(GlobalExpertArena& arena) { arena_ = &arena; }
+    const Config& config() const { return config_; }
+    bool active() const { return plan_.active; }
+    const ElasticSlotPlan& plan() const { return plan_; }
+
+    // Borrows the coldest tail of the L1 range for a double-buffered streaming
+    // ring. Returns false (leaving state untouched) for short prompts, missing
+    // arenas or a second enter while already active.
+    bool enter_prefill(int token_count, double borrow_fraction = 0.6) {
+        if (plan_.active || !arena_ || !arena_->initialized()) return false;
+        if (token_count < config_.min_prefill_tokens || !std::isfinite(borrow_fraction)) return false;
+        const int l1 = arena_->l1_slots();
+        if (l1 < 4) return false;
+        const double fraction = std::clamp(borrow_fraction, config_.min_fraction, config_.max_fraction);
+        // The hot prefix always keeps at least one slot.
+        int borrow = static_cast<int>(std::lround(fraction * static_cast<double>(l1)));
+        borrow = std::clamp(borrow, 0, l1 - 1);
+        if (borrow < ElasticSlotPlan::kRingCount) return false;
+        const int begin = l1 - borrow;
+
+        std::vector<std::pair<double, int32_t>> displaced;
+        displaced.reserve(static_cast<size_t>(borrow));
+        for (int slot = begin; slot < l1; ++slot) {
+            const int32_t gid = arena_->slot_expert(slot);
+            if (gid < 0) return false;  // stale table: refuse rather than guess
+            displaced.emplace_back(arena_->placement_heat(gid), gid);
+        }
+        std::sort(displaced.begin(), displaced.end(), [](const auto& lhs, const auto& rhs) {
+            if (lhs.first != rhs.first) return lhs.first > rhs.first;
+            return lhs.second < rhs.second;
+        });
+
+        ElasticSlotPlan next;
+        next.active = true;
+        next.l1_slots = l1;
+        next.borrow_begin = begin;
+        const int half = borrow / 2;
+        next.rings[0] = {begin, begin + half};
+        next.rings[1] = {begin + half, l1};
+
+        refill_gids_.clear();
+        refill_gids_.reserve(displaced.size());
+        for (const auto& entry : displaced) refill_gids_.push_back(entry.second);
+        plan_ = next;
+        return true;
+    }
+
+    // Restores the borrowed range and returns the displaced gids for background
+    // refill. A second leave while inactive is rejected cleanly.
+    LeaveResult leave_prefill() {
+        LeaveResult result;
+        if (!plan_.active) return result;
+        result.released = true;
+        result.restored = plan_.borrowed();
+        result.refill_list = std::move(refill_gids_);
+        refill_gids_.clear();
+        plan_ = ElasticSlotPlan{};
+        return result;
+    }
+
+private:
+    GlobalExpertArena* arena_ = nullptr;
+    Config config_{};
+    ElasticSlotPlan plan_{};
+    std::vector<int32_t> refill_gids_;  // already ordered hottest-first
+};
+
+}  // namespace fusionrt
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include <map>
@@ -74,6 +203,23 @@ public:
                       int32_t* host_map, const float* x, const int32_t* device_ids,
                       const float* weights, float* output, bool add_to_output, MoeTraceWork* trace);
 
+    // Phase 3 hooks: when a borrow is active (and the pool was planned with two
+    // windows) prefill windows are taken from the borrowed L1 slot range instead
+    // of this window's private pool. `l1_slot_base` is the device base of the
+    // arena's L1 slab and `l1_slot_bytes` the per-slot stride. Pass nullptr to
+    // detach. The caller must route experts displaced from the borrowed range
+    // through the streaming window while the borrow is active: their L1 bytes
+    // are overwritten by the ring contents.
+    void attach_slot_borrower(ElasticSlotBorrower* borrower, uint8_t* l1_slot_base, size_t l1_slot_bytes);
+    ElasticSlotBorrower* slot_borrower() const { return borrower_; }
+    bool borrowed_prefill_active() const;
+    // Device pointer / capacity of borrowed ring `ring`, or nullptr / 0.
+    void* borrowed_ring_base(int ring) const;
+    size_t borrowed_ring_bytes(int ring) const;
+    // Convenience forwarders onto the attached borrower.
+    bool begin_prefill_borrow(int token_count, double borrow_fraction = 0.6);
+    ElasticSlotBorrower::LeaveResult end_prefill_borrow();
+
     // Drain in-flight copies and release device/pinned resources. Idempotent;
     // also run by the destructor so mid-pipeline cancellation stays safe.
     void retire();
@@ -107,6 +253,16 @@ private:
     // Lazy pinned staging ring: only allocated when the non-registered fallback
     // actually streams, so the zero-copy path never reserves a second 851 MiB.
     bool ensure_ring(CudaContext& ctx);
+    // Streaming window geometry: borrowed L1 rings when a borrow is active and
+    // the caller can DMA zero-copy, else the private pool halves (the memcpy
+    // staging fallback is sized for those halves).
+    struct PrefillWindows {
+        int count = 1;
+        size_t bytes = 0;
+        bool borrowed = false;
+    };
+    PrefillWindows prefill_windows(bool allow_borrow) const;
+    uint8_t* prefill_window_base(int window, bool borrowed) const;
     void enter_stream(CudaContext& ctx);
     void enter_resident(CudaContext& ctx);
     void reset_pipeline();
@@ -125,8 +281,8 @@ private:
     void fill_pinned_map(LayerState& state, std::span<const int> selected);
     // Direct registered host -> device DMA of the whole window (map + 3 planes).
     void enqueue_zero_copy_upload(CudaContext& ctx, LayerState& state, const CudaSparseMoELayer& layer,
-                                  int slots, int window);
-    void enqueue_stream_upload(CudaContext& ctx, int window, size_t bytes);
+                                  int slots, int window, bool borrowed);
+    void enqueue_stream_upload(CudaContext& ctx, int window, size_t bytes, bool borrowed);
     bool prefetch_next(CudaContext& ctx, int moe_index);
     // Fill each layer's resident slice with the deterministic cold selection and
     // publish its map once (async H2D), so Decode keeps full hot residency.
@@ -167,6 +323,10 @@ private:
     uint64_t clock_ = 0;
     size_t registered_bytes_ = 0;
     size_t max_register_bytes_ = 0;
+
+    ElasticSlotBorrower* borrower_ = nullptr;
+    uint8_t* l1_slot_base_ = nullptr;
+    size_t l1_slot_bytes_ = 0;
 };
 
 using CudaMoeWindowPtr = std::unique_ptr<CudaMoeWindow, void (*)(CudaMoeWindow*)>;

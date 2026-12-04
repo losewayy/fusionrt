@@ -159,6 +159,7 @@ endif()
 if(FUSIONRT_ENABLE_CUDA)
     target_sources(fusionrt_ops PRIVATE
         src/cuda/cuda_backend.cpp
+        src/cuda/vmm_elastic_kv.cpp
         src/cuda/cuda_common.cuh
         src/cuda/matmul/weight_tiles.cuh
         src/cuda/matmul/gemv_decode.cu
