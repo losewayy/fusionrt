@@ -680,6 +680,10 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     if (!private_weights) settings.releasable_session_bytes += gguf_weights_.capacity();
     raw.cfg.moe.route_profile = cfg_.moe.route_profile;
     raw.cfg.moe.dynamic_cache = cfg_.moe.dynamic_cache;
+    raw.cfg.moe.global_arena = cfg_.moe.global_arena;
+    raw.cfg.moe.heat_profile = cfg_.moe.heat_profile;
+    raw.cfg.moe.vram_reserve_mib = cfg_.moe.vram_reserve_mib;
+    raw.cfg.moe.ram_reserve_mib = cfg_.moe.ram_reserve_mib;
     if (raw.cfg.qwen4exp.ngram_table_path.empty())
         raw.cfg.qwen4exp.ngram_table_path = cfg_.qwen4exp.ngram_table_path;
     DType kv_dtype;
@@ -690,11 +694,12 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     std::vector<size_t> trunk_bytes(plan ? raw.cfg.num_layers : 0);
     const auto weight_placement = plan_cuda_placement(ctx, raw, moe_gpu_experts_override_, settings, kv_dtype, resize,
         settings.releasable_session_bytes + stage_.capacity() + (resize ? weights.capacity() : 0), placement,
-        &pack_native, plan, trunk_bytes);
+        &pack_native, plan, trunk_bytes, preflight == nullptr);
     if (preflight) {
         *preflight = weight_placement.report;
         return true;
     }
+    global_expert_arena_ = weight_placement.global_arena;
     const auto budget = weight_placement.commitment;
     const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, pack_native, plan) : 0;
     ctx.synchronize();
@@ -804,6 +809,10 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     if (!private_weights) settings.releasable_session_bytes += gguf_weights_.capacity();
     raw.cfg.moe.route_profile = cfg_.moe.route_profile;
     raw.cfg.moe.dynamic_cache = cfg_.moe.dynamic_cache;
+    raw.cfg.moe.global_arena = cfg_.moe.global_arena;
+    raw.cfg.moe.heat_profile = cfg_.moe.heat_profile;
+    raw.cfg.moe.vram_reserve_mib = cfg_.moe.vram_reserve_mib;
+    raw.cfg.moe.ram_reserve_mib = cfg_.moe.ram_reserve_mib;
     if (raw.cfg.qwen4exp.ngram_table_path.empty())
         raw.cfg.qwen4exp.ngram_table_path = cfg_.qwen4exp.ngram_table_path;
     DType kv_dtype;
@@ -813,7 +822,8 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     std::vector<size_t> trunk_bytes(plan ? raw.cfg.num_layers : 0);
     const auto weight_placement = plan_cuda_placement(ctx, raw, moe_gpu_experts_override_, settings, kv_dtype, resize,
         settings.releasable_session_bytes + stage_.capacity() + (resize ? weights.capacity() : 0), placement,
-        nullptr, plan, trunk_bytes);
+        nullptr, plan, trunk_bytes, true);
+    global_expert_arena_ = weight_placement.global_arena;
     const auto budget = weight_placement.commitment;
     const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, false, plan) : 0;
     ctx.synchronize();

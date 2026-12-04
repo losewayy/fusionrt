@@ -2,6 +2,7 @@
 #include "cuda_memory_budget.h"
 #include "cuda_moe_window.h"
 #include "../core/cpu_moe.h"
+#include "../core/global_expert_arena.h"
 #include "../core/moe_residency.h"
 #include "fusionrt/cuda_kernels.h"
 #include "fusionrt/repack.h"
@@ -50,6 +51,57 @@ std::vector<MoeLayerHeat> load_moe_heat(std::span<const MoeLayerCost> costs, con
     const auto& path = config.route_profile;
     return moe_layer_heat(costs, std::filesystem::path(std::u8string(path.begin(), path.end())), config.dynamic_cache);
 }
+
+namespace {
+
+// MoE layers must share one expert count for the unified global id space.
+std::vector<int> uniform_moe_layers(std::span<const MoeLayerCost> costs, int* experts_per_layer) {
+    std::vector<int> layers;
+    int experts = 0;
+    for (size_t i = 0; i < costs.size(); ++i) {
+        if (!costs[i].experts) continue;
+        if (!experts) experts = costs[i].experts;
+        else if (costs[i].experts != experts) return {};
+        layers.push_back(static_cast<int>(i));
+    }
+    if (experts_per_layer) *experts_per_layer = experts;
+    return layers;
+}
+
+std::filesystem::path utf8_fs_path(const std::string& path) {
+    return std::filesystem::path(std::u8string(path.begin(), path.end()));
+}
+
+// Rebuilds per-layer MoeLayerHeat from a saved .fprof profile. Returns an empty
+// vector when the profile is absent, unreadable or sized for another model.
+std::vector<MoeLayerHeat> fprof_layer_heat(const std::vector<MoeLayerCost>& costs,
+                                           const std::vector<int>& moe_layers, int experts_per_layer,
+                                           const std::string& path) {
+    if (path.empty() || experts_per_layer <= 0 || moe_layers.empty()) return {};
+    GlobalExpertArena::Config arena_config{};
+    arena_config.num_layers = static_cast<int>(moe_layers.size());
+    arena_config.experts_per_layer = experts_per_layer;
+    arena_config.l1_slots = experts_per_layer;
+    GlobalExpertArena arena(arena_config);
+    if (!arena.load_fprof(utf8_fs_path(path))) return {};
+    std::vector<MoeLayerHeat> result;
+    result.reserve(costs.size());
+    std::vector<double> heat(static_cast<size_t>(experts_per_layer));
+    for (size_t i = 0; i < costs.size(); ++i) {
+        const auto it = std::find(moe_layers.begin(), moe_layers.end(), static_cast<int>(i));
+        if (it == moe_layers.end()) {
+            result.emplace_back(std::span<const double>{});
+            continue;
+        }
+        const int layer = static_cast<int>(it - moe_layers.begin());
+        for (int expert = 0; expert < experts_per_layer; ++expert)
+            heat[static_cast<size_t>(expert)] = arena.heat(GlobalExpertArena::global_id(layer, expert, experts_per_layer));
+        result.emplace_back(heat);
+    }
+    return result;
+}
+
+}  // namespace
 
 size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
                                      std::span<const int> placements, bool pack_native,
@@ -146,7 +198,8 @@ size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
 
 CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, int override_count,
     const CudaLoadSettings& settings, DType& dtype, bool owns_arena, size_t reclaim_bytes,
-    MoePlacement& choice, bool* pack_native, fit_offload::Plan* fit, std::span<size_t> trunk_bytes) {
+    MoePlacement& choice, bool* pack_native, fit_offload::Plan* fit, std::span<size_t> trunk_bytes,
+    bool persist_heat_profile) {
     const auto& d = raw.cfg.dense;
     const auto requested_kv_bytes = settings.requested_kv_bytes;
     const auto attached_device_bytes = settings.attached_device_bytes;
@@ -209,6 +262,11 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
                                  layer.experts_down.bytes().size() / c.experts};
         ++expert_layers;
     }
+    int experts_per_layer = 0;
+    const auto moe_layer_ids = uniform_moe_layers(costs, &experts_per_layer);
+    const bool uniform_moe = !moe_layer_ids.empty() &&
+        static_cast<int>(moe_layer_ids.size()) == std::count_if(
+            costs.begin(), costs.end(), [](const MoeLayerCost& cost) { return cost.experts > 0; });
 
     if (active_tokens <= 0) active_tokens = d.max_seq_len;
     active_tokens = std::min(active_tokens, d.max_seq_len);
@@ -255,6 +313,21 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     const auto growth = memory.nvml_free && !profile_capped ? 0 : fit_offload::kRuntimeHeadroom;
     auto runtime_reserve = fit ? fit_offload::add(growth, recurrent_bytes) : 0;
     auto available = effective - std::min(effective, runtime_reserve);
+    // 4-class budget split: the global expert arena keeps an explicit VRAM
+    // reserve outside the expert pool so swap staging and graph growth never
+    // fight resident experts. Only partial offload pays it, and the reserve is
+    // capped at 5% of the budget so a tiny device cannot be starved by the
+    // default 400 MiB.
+    size_t all_expert_bytes = 0;
+    for (const auto& cost : costs)
+        if (cost.experts) all_expert_bytes += cost.gpu_bytes(cost.experts);
+    if (raw.cfg.moe.global_arena && expert_layers > 0 && all_expert_bytes > available / 2 &&
+        available >= (size_t{256} << 20) && raw.cfg.moe.vram_reserve_mib > 0) {
+        const size_t reserve = std::min(static_cast<size_t>(raw.cfg.moe.vram_reserve_mib) << 20, available / 8);
+        effective -= reserve;
+        available -= reserve;
+        std::clog << "MoE global arena vram_reserve_bytes=" << reserve << '\n';
+    }
     const auto log_memory = [&] {
         std::clog << " cuda_free_bytes=" << memory.free << " cuda_total_bytes=" << memory.total;
         if (memory.wddm)
@@ -357,8 +430,18 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         select_q8();
     }
     double dispatch_us = 0;
-    const auto heat = load_moe_heat(costs, raw.cfg.moe);
-    const bool balanced = raw.cfg.moe.dynamic_cache && raw.cfg.moe.route_profile.empty();
+    std::vector<MoeLayerHeat> heat;
+    bool heat_from_fprof = false;
+    if (raw.cfg.moe.route_profile.empty() && raw.cfg.moe.global_arena && uniform_moe) {
+        heat = fprof_layer_heat(costs, moe_layer_ids, experts_per_layer, raw.cfg.moe.heat_profile);
+        heat_from_fprof = !heat.empty();
+        if (heat_from_fprof) std::clog << "MoE global arena loaded fprof heat " << raw.cfg.moe.heat_profile << '\n';
+        else if (!raw.cfg.moe.heat_profile.empty())
+            std::clog << "MoE global arena ignoring unusable fprof " << raw.cfg.moe.heat_profile
+                      << " (falling back to the route prior)\n";
+    }
+    if (heat.empty()) heat = load_moe_heat(costs, raw.cfg.moe);
+    const bool balanced = raw.cfg.moe.dynamic_cache && raw.cfg.moe.route_profile.empty() && !heat_from_fprof;
     // Reserve capture separately from the WDDM cushion: the live guard needs
     // that cushion to remain even after lazy runtime allocations and KV growth.
     const size_t graph_target = !raw.cfg.qwen4exp.enabled() && expert_layers && ctx.device_profile().recommend_cuda_graph
@@ -643,8 +726,89 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     reported_window_bytes = window_pool;
     reported_windows = window_pool ? window_count : 0;
     ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{window_pool, window_count, window_layers}));
+    CudaPlacementReport report = make_report(expert_gpu + window_pool, experts_total, experts_gpu);
+    std::shared_ptr<GlobalExpertArena> built_arena;
+    if (raw.cfg.moe.global_arena && expert_layers > 0 && !uniform_moe)
+        std::clog << "MoE global arena skipped: layers do not share one expert count\n";
+    // Unified global expert arena for partial-offload MoE. It mirrors the
+    // planner's chosen residents into one uniform id space, records the exact
+    // L2 host complement and derives the 4-class VRAM/RAM/SSD budget split.
+    // Non-uniform or fully resident models keep the per-layer path untouched.
+    if (raw.cfg.moe.global_arena && uniform_moe && experts_per_layer > 0 && experts_gpu > 0 &&
+        experts_gpu < experts_total) {
+        GlobalExpertArena::Config arena_config{};
+        arena_config.num_layers = static_cast<int>(moe_layer_ids.size());
+        arena_config.experts_per_layer = experts_per_layer;
+        arena_config.l1_slots = experts_gpu;
+        GlobalExpertArena arena(arena_config);
+        std::vector<int32_t> resident;
+        resident.reserve(static_cast<size_t>(experts_gpu));
+        for (size_t a = 0; a < moe_layer_ids.size(); ++a) {
+            const int count = std::min(raw.cfg.gpu_experts[moe_layer_ids[a]], experts_per_layer);
+            const auto& layer_heat = heat.size() == costs.size() ? &heat[moe_layer_ids[a]] : nullptr;
+            const bool ranked = layer_heat &&
+                layer_heat->ranked_experts.size() == static_cast<size_t>(experts_per_layer);
+            for (int r = 0; r < count; ++r) {
+                const int expert = ranked ? layer_heat->ranked_experts[r] : r;
+                resident.push_back(GlobalExpertArena::global_id(static_cast<int>(a), expert, experts_per_layer));
+            }
+        }
+        if (resident.size() == static_cast<size_t>(experts_gpu) && arena.set_resident(resident) &&
+            arena.check_invariants(nullptr)) {
+            if (heat.size() == costs.size()) {
+                std::vector<double> frequencies(static_cast<size_t>(experts_per_layer));
+                for (size_t a = 0; a < moe_layer_ids.size(); ++a) {
+                    const auto& layer_heat = heat[moe_layer_ids[a]];
+                    if (layer_heat.ranked_experts.size() != static_cast<size_t>(experts_per_layer)) continue;
+                    for (int r = 0; r < experts_per_layer; ++r)
+                        frequencies[layer_heat.ranked_experts[r]] =
+                            layer_heat.cumulative_hits[r + 1] - layer_heat.cumulative_hits[r];
+                    arena.set_heat(static_cast<int>(a), frequencies);
+                }
+            }
+            size_t l2_bytes = 0;
+            for (size_t a = 0; a < moe_layer_ids.size(); ++a) {
+                const auto& cost = costs[moe_layer_ids[a]];
+                const int cold = experts_per_layer - std::min(raw.cfg.gpu_experts[moe_layer_ids[a]], experts_per_layer);
+                size_t unit = 0;
+                for (const auto bytes : cost.expert_tensor_bytes) unit += (bytes + 255) & ~size_t{255};
+                l2_bytes += unit * static_cast<size_t>(std::max(0, cold));
+            }
+            const size_t host_avail = query_host_available_memory_bytes();
+            if (host_avail > 0) {
+                const size_t ram_reserve = static_cast<size_t>(std::max(0, raw.cfg.moe.ram_reserve_mib)) << 20;
+                const size_t usable = host_avail - std::min(host_avail, ram_reserve);
+                // Allow page-locking up to 75% of usable host RAM for the L2 expert complement
+                // (avoiding artificial 3 GiB caps so 36+ GB hosts keep 10-16 GiB pinned).
+                const size_t pinned_cap = (usable * 3) / 4;
+                report.l2_pinned_bytes = std::min(l2_bytes, pinned_cap);
+                report.l2_pageable_bytes = std::min(l2_bytes, usable) - report.l2_pinned_bytes;
+                report.expert_ssd_spill_bytes = l2_bytes - std::min(l2_bytes, usable);
+            } else {
+                report.l2_pageable_bytes = l2_bytes;
+            }
+            report.moe_global_arena = true;
+            report.l1_expert_slots = arena.l1_slots();
+            report.l2_expert_slots = arena.l2_slots();
+            if (persist_heat_profile && !raw.cfg.moe.heat_profile.empty() &&
+                !raw.cfg.moe.route_profile.empty()) {
+                if (arena.save_fprof(utf8_fs_path(raw.cfg.moe.heat_profile)))
+                    std::clog << "MoE global arena saved fprof " << raw.cfg.moe.heat_profile << '\n';
+                else
+                    std::clog << "MoE global arena could not write fprof " << raw.cfg.moe.heat_profile << '\n';
+            }
+            std::clog << "MoE global arena l1_slots=" << report.l1_expert_slots
+                      << " l2_slots=" << report.l2_expert_slots << " l2_bytes=" << l2_bytes
+                      << " l2_pinned_bytes=" << report.l2_pinned_bytes
+                      << " l2_pageable_bytes=" << report.l2_pageable_bytes
+                      << " expert_ssd_spill_bytes=" << report.expert_ssd_spill_bytes << '\n';
+            built_arena = std::make_shared<GlobalExpertArena>(std::move(arena));
+        } else {
+            std::clog << "MoE global arena fallback: slot table failed validation, keeping per-layer placement\n";
+        }
+    }
     return {{kv_bytes, budget.graph_bytes, host_commit.host_kv_bytes, host_commit.host_checkpoint_bytes,
-             host_commit.host_pinned_bytes}, make_report(expert_gpu + window_pool, experts_total, experts_gpu)};
+             host_commit.host_pinned_bytes}, std::move(report), std::move(built_arena)};
 }
 
 JsonObject cuda_placement_json(const CudaPlacementReport& report) {
@@ -675,6 +839,14 @@ JsonObject cuda_placement_json(const CudaPlacementReport& report) {
     }
     if (report.storage_read_256k_gbps > 0.0) out["storage_read_256k_gbps"] = report.storage_read_256k_gbps;
     if (report.storage_rand4k_read_us > 0.0) out["storage_rand4k_read_us"] = report.storage_rand4k_read_us;
+    if (report.moe_global_arena) {
+        out["moe_global_arena"] = true;
+        out["l1_expert_slots"] = report.l1_expert_slots;
+        out["l2_expert_slots"] = report.l2_expert_slots;
+        out["l2_pinned_bytes"] = static_cast<int64_t>(report.l2_pinned_bytes);
+        out["l2_pageable_bytes"] = static_cast<int64_t>(report.l2_pageable_bytes);
+        out["expert_ssd_spill_bytes"] = static_cast<int64_t>(report.expert_ssd_spill_bytes);
+    }
     return out;
 }
 

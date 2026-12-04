@@ -8,6 +8,7 @@
 #include "fusionrt/vision.h"
 #include "cli_args.h"
 #include "auto_defaults.h"
+#include "../bench/real_bench.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "fusionrt/cuda_backend.h"
 #include "../core/moe_route_trace.h"
@@ -22,6 +23,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -45,13 +47,14 @@ void print_usage(std::string_view command = {}) {
     const auto sampling = "  [--temp N] [--top-k N] [--top-p N] [--min-p N] [--repeat-penalty N] [--seed N]\n";
     const auto placement = "  CUDA: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE|--no-profile] [--threads N] [--cpu-affinity auto|spread|none]\n"
                            "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB] [--gdn-state-dtype fp32|bf16]\n"
-                           "  [--moe-gpu-experts N] [--moe-route-profile FILE] [--moe-dynamic-cache]\n";
+                           "  [--moe-gpu-experts N] [--moe-route-profile FILE] [--moe-dynamic-cache]\n"
+                           "  [--moe-global-arena|--no-moe-global-arena] [--moe-fprof FILE] [--vram-reserve-mib N] [--ram-reserve-mib N]\n";
     const auto vulkan = "  Vulkan: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE|--no-profile]\n";
     const auto elastic = "  [--elastic-vram|--no-elastic-vram] (enabled by default)\n";
     const auto speculative = "  [--spec-ngram K | --no-spec-ngram | --draft-model GGUF | --spec-mtp | --no-spec-mtp] [--draft-tokens N|auto] [--spec-p-min N]\n"
                              "  Native MTP, auto --fit, CUDA Graph, physical-core affinity and companion --mmproj are auto-enabled when applicable.\n";
     if (command.empty()) std::cout << "fusionrt " << FUSIONRT_VERSION
-        << "\nUsage: fusionrt <info|run|chat|serve|inspect|bench-model|bench> [options]\n"
+        << "\nUsage: fusionrt <info|run|chat|serve|inspect|bench-model|bench|bench-real> [options]\n"
         << "Use fusionrt <command> --help for details. generate is an alias for run.\n";
     if (show("run")) std::cout << "fusionrt run [--model PATH] [--arch dense|hybrid|moe] [--dtype f32|f16|bf16|q4|q8]\n"
         << "  [--backend cuda|vulkan] [--vk-device N] [--prompt TEXT] [--steps N] [--max-seq N] [--chat]\n"
@@ -74,6 +77,9 @@ void print_usage(std::string_view command = {}) {
         << "  [--backend cuda|vulkan] [--vk-device N] [--ubatch N] [--reps N] [--graph|--no-graph] [--profile-ops FILE]\n"
         << placement << vulkan << "  Vulkan benchmark speculation:\n" << speculative;
     if (show("bench")) std::cout << "fusionrt bench [--suite all|fusions|blocks|vulkan|mmq] [--output FILE] [--vk-device N]\n";
+    if (show("bench-real")) std::cout << "fusionrt bench-real --model PATH [-t conv,struct,prose|all] [-p 0,4096,16384] [-r N]\n"
+        << "  [--decode-tokens N] [--output FILE] [--json] [--graph|--no-graph] [--max-seq N]\n"
+        << placement << "  Real-prompt cold/warm decode, prefill, expert hit and MTP acceptance report (CUDA).\n";
     if (command == "info") std::cout << "fusionrt info\n";
 }
 
@@ -209,6 +215,9 @@ struct CudaPlacementOptions {
     std::string route_profile;
     std::string ngram_table;
     double moe_pcie_frac = -1.0;
+    bool global_arena = true;
+    std::string heat_profile;
+    int vram_reserve_mib = 400, ram_reserve_mib = 2048;
 
     bool parse_flag(std::string_view option) {
         if (option == "--fit") {
@@ -220,18 +229,41 @@ struct CudaPlacementOptions {
             fit_explicit = specified = cuda_only = true;
             return true;
         }
-        if (option != "--moe-dynamic-cache") return false;
-        return specified = dynamic_cache = true;
+        if (option == "--moe-dynamic-cache") return specified = dynamic_cache = true;
+        if (option == "--moe-global-arena") return specified = global_arena = true;
+        if (option == "--no-moe-global-arena") {
+            global_arena = false;
+            return specified = true;
+        }
+        return false;
     }
 
     HybridModelConfig configure(HybridModelConfig config = {}) const {
         config.moe.route_profile = route_profile;
         config.moe.dynamic_cache = dynamic_cache;
+        config.moe.global_arena = global_arena;
+        config.moe.heat_profile = heat_profile;
+        config.moe.vram_reserve_mib = vram_reserve_mib;
+        config.moe.ram_reserve_mib = ram_reserve_mib;
         config.qwen4exp.ngram_table_path = ngram_table;
         return config;
     }
 
     bool parse(std::string_view option, std::string_view value) {
+        if (option == "--moe-fprof") {
+            if (value.empty() || value.starts_with("--")) throw std::invalid_argument("Expected a file for --moe-fprof");
+            heat_profile = value;
+            specified = cuda_only = true;
+            return true;
+        }
+        if (option == "--vram-reserve-mib" || option == "--ram-reserve-mib") {
+            const int mb = parse_integer(option, value);
+            if (mb < 0 || mb > (1 << 20)) throw std::invalid_argument("Expected 0..1048576 MiB for " + std::string(option));
+            if (option == "--vram-reserve-mib") vram_reserve_mib = mb;
+            else ram_reserve_mib = mb;
+            specified = cuda_only = true;
+            return true;
+        }
         if (option == "--ngram-table") {
             if (value.empty() || value.starts_with("--")) throw std::invalid_argument("Expected a file for --ngram-table");
             ngram_table = value;
@@ -1147,6 +1179,152 @@ int cmd_bench_model(int argc, char** argv) {
     return 0;
 }
 
+int cmd_bench_real(int argc, char** argv) {
+    std::string path, backend = "cuda", output;
+    std::vector<std::string> fixture_args, prefill_args;
+    int reps = 1, decode_tokens = 128, max_seq = 0, ubatch = 512;
+    bool ubatch_explicit = false, json_stdout = false;
+    std::optional<DType> kv_dtype;
+    std::optional<bool> graph_option;
+    ProfileSelection profile;
+    CudaPlacementOptions placement;
+    SpeculativeArgs speculative;
+    auto parse_int = [](std::string_view option, std::string_view arg) {
+        const int value = parse_integer(option, arg);
+        if (value < 0) throw std::invalid_argument("Expected a nonnegative integer for " + std::string(option));
+        return value;
+    };
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (placement.parse_flag(a)) continue;
+        if (a == "--no-profile") profile.disabled = true;
+        else if (a == "--json") json_stdout = true;
+        else if (a == "--graph" || a == "--no-graph") graph_option = a == "--graph";
+        else if (a == "--model" && i + 1 < argc) path = argv[++i];
+        else if (a == "--backend" && i + 1 < argc) backend = argv[++i];
+        else if ((a == "-t" || a == "--fixtures" || a == "--tasks") && i + 1 < argc) fixture_args.push_back(argv[++i]);
+        else if ((a == "-p" || a == "--prefill") && i + 1 < argc) prefill_args.push_back(argv[++i]);
+        else if ((a == "-r" || a == "--reps") && i + 1 < argc) reps = parse_int(a, argv[++i]);
+        else if ((a == "--decode-tokens" || a == "--tg") && i + 1 < argc) decode_tokens = parse_int(a, argv[++i]);
+        else if (a == "--max-seq" && i + 1 < argc) max_seq = parse_int(a, argv[++i]);
+        else if (a == "--ubatch" && i + 1 < argc) {
+            ubatch = parse_int(a, argv[++i]);
+            ubatch_explicit = true;
+        }
+        else if (a == "--output" && i + 1 < argc) output = argv[++i];
+        else if (a == "--profile" && i + 1 < argc) profile.path = argv[++i];
+        else if ((a == "--kv-type" || a == "--kv-dtype") && i + 1 < argc) kv_dtype = parse_kv_type(argv[++i]);
+        else if (a == "--spec-mtp") speculative.mtp = true;
+        else if (a == "--no-spec-mtp") speculative.no_mtp = true;
+        else if (a == "--no-spec-ngram") speculative.no_ngram = true;
+        else if (i + 1 < argc && speculative.parse(a, argv[i + 1])) ++i;
+        else if (i + 1 < argc && placement.parse(a, argv[i + 1])) ++i;
+        else throw std::invalid_argument("Unknown or incomplete bench-real option: " + a);
+    }
+    if (path.empty()) throw std::invalid_argument("bench-real requires --model");
+    if (reps <= 0 || decode_tokens <= 0) throw std::invalid_argument("bench-real requires positive --reps and --decode-tokens");
+    if (backend != "cuda") throw std::invalid_argument("bench-real requires the CUDA backend");
+    if (placement.fit_explicit && backend != "cuda") throw std::invalid_argument("--fit requires CUDA");
+    if (!speculative.enabled() && !speculative.no_mtp && cli::gguf_has_native_mtp(path)) {
+        speculative.mtp = true;
+        speculative.draft_tokens = 0;
+        std::clog << "auto-config: enabled --spec-mtp --draft-tokens auto (native MTP detected; pass --no-spec-mtp to disable)\n";
+    }
+    speculative.validate(true);
+
+    std::string fixture_list;
+    for (const auto& name : fixture_args) fixture_list += (fixture_list.empty() ? "" : ",") + name;
+    std::string prefill_list;
+    for (const auto& value : prefill_args) prefill_list += (prefill_list.empty() ? "" : ",") + value;
+    const auto fixtures = bench::parse_real_fixtures(fixture_list.empty() ? "all" : fixture_list);
+    const auto lengths = bench::parse_prefill_lengths(prefill_list.empty() ? "0" : prefill_list);
+    if (*std::max_element(lengths.begin(), lengths.end()) > (1 << 20))
+        throw std::invalid_argument("--prefill lengths above 1048576 tokens are not supported");
+
+#ifndef FUSIONRT_ENABLE_CUDA
+    (void)fixtures;
+    (void)lengths;
+    throw std::runtime_error("bench-real requires a CUDA build");
+#else
+    profile.discover(argv[0]);
+    CudaContext ctx(0, 0, 256);
+    ctx.set_kv_dtype(kv_dtype);
+    FusionModel model(placement.configure());
+    placement.apply(ctx, model);
+    model.enable_native_mtp(speculative.mtp);
+    model.set_mtp_draft_head(speculative.mtp_draft_head);
+    if (ubatch_explicit) {
+        if (ubatch <= 0 || ubatch > 4096) throw std::invalid_argument("--ubatch must be between 1 and 4096");
+        ctx.set_prefill_batch(ubatch);
+    }
+    BpeTokenizer tokenizer;
+    load_tokenizer(tokenizer, path);
+    const int longest = *std::max_element(lengths.begin(), lengths.end());
+    const int context = max_seq > 0 ? max_seq : std::max(4096, longest + decode_tokens + 16);
+    configure_cuda_model_profile(ctx, model, profile, true, graph_option);
+    const auto load_start = std::chrono::steady_clock::now();
+    auto draft = load_draft_model(ctx, tokenizer, speculative, context);
+    load_cuda_model(ctx, model, path, context, 0, draft.get());
+    const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_start).count();
+    if (!ubatch_explicit) {
+        const int auto_ubatch = cuda_moe_auto_ubatch(ctx, model, context);
+        if (auto_ubatch > 0) ctx.set_prefill_batch(auto_ubatch);
+    }
+    const bool graph = graph_option.value_or(model.recommended_cuda_graph());
+    const int capacity = model.config().dense.max_seq_len;
+
+    bench::RealBenchReport report;
+    report.model = model_filename(path);
+    report.backend = backend;
+    report.kv_dtype = dtype_name(model.cuda_kv_dtype());
+    report.graph = graph ? "true" : "false";
+    report.load_ms = load_ms;
+
+    bench::RealBenchMeasureOptions measure;
+    measure.decode_tokens = decode_tokens;
+    measure.reps = reps;
+    measure.graph = graph;
+    measure.spec_mtp = speculative.mtp;
+    measure.spec_ngram = speculative.ngram;
+    measure.draft_model = draft.get();
+    measure.draft_tokens = speculative.draft_tokens;
+    measure.spec_p_min = speculative.p_min;
+    measure.auto_draft_tokens = speculative.auto_draft_tokens();
+
+    for (const auto fixture : fixtures) {
+        for (const int length : lengths) {
+            int target = length;
+            const int limit = std::max(1, capacity - decode_tokens - 1);
+            if (target > limit) {
+                std::clog << "bench-real: clamping " << bench::real_fixture_name(fixture) << " prompt from " << target
+                          << " to " << limit << " tokens (context limit)\n";
+                target = limit;
+            }
+            auto prompt = bench::build_real_prompt(fixture, target, tokenizer);
+            if (static_cast<int>(prompt.size()) > limit) prompt.resize(static_cast<size_t>(limit));
+            bench::RealBenchStats base;
+            base.fixture = std::string(bench::real_fixture_name(fixture));
+            base.prompt_kind = target > 0 ? "ctx" + std::to_string(target) : "natural";
+            auto stats = bench::measure_real_fixture(ctx, model, prompt, std::move(base), measure);
+            std::clog << "bench-real: " << stats.fixture << " " << stats.prompt_kind
+                      << " prompt_tokens=" << stats.prompt_tokens << " cold=" << stats.cold_tok_s
+                      << " tok/s warm=" << stats.warm_tok_s << " tok/s\n";
+            report.runs.push_back(std::move(stats));
+        }
+    }
+
+    const auto json = JsonValue(report.json()).dump(2);
+    if (!output.empty()) {
+        std::ofstream out(utf8_path(output), std::ios::binary);
+        if (!out) throw std::runtime_error("Cannot write " + output);
+        out << json << '\n';
+    }
+    if (json_stdout) std::cout << json << '\n';
+    else std::cout << report.markdown();
+    return 0;
+#endif
+}
+
 int cmd_run(int argc, char** argv) {
     std::string arch = "hybrid";
     std::string dtype_s = "f32";
@@ -1634,6 +1812,7 @@ int main(int argc, char** argv) {
         if (cmd == "run" || cmd == "generate") return cmd_run(argc, argv);
         if (cmd == "inspect" || cmd == "chat" || cmd == "serve") return cmd_daily(cmd, argc, argv);
         if (cmd == "bench-model") return cmd_bench_model(argc, argv);
+        if (cmd == "bench-real") return cmd_bench_real(argc, argv);
         if (cmd == "bench") {
             std::string suite = "all";
             std::string output = "bench_report.v1.json";

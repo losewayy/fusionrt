@@ -2,7 +2,9 @@
 
 #include "cuda_weights.h"
 #include "model_loader.h"
+#include "../core/global_expert_arena.h"
 #include "fusionrt/json.h"
+#include <memory>
 
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace fusionrt {
@@ -16,6 +18,7 @@ std::vector<MoeLayerHeat> load_moe_heat(std::span<const MoeLayerCost>, const MoE
 struct CudaWeightPlacement {
     CudaPlacementCommitment commitment;
     CudaPlacementReport report;
+    std::shared_ptr<GlobalExpertArena> global_arena;
 };
 
 size_t cuda_model_arena_bytes(const model_io::LoadedModelRaw&, const CostHardware&,
@@ -23,7 +26,8 @@ size_t cuda_model_arena_bytes(const model_io::LoadedModelRaw&, const CostHardwar
                              const fit_offload::Plan* fit = nullptr, std::span<size_t> trunk_bytes = {});
 CudaWeightPlacement plan_cuda_placement(CudaContext&, model_io::LoadedModelRaw&, int override_count,
     const CudaLoadSettings&, DType&, bool owns_arena, size_t reclaim_bytes,
-    MoePlacement&, bool* pack_native, fit_offload::Plan*, std::span<size_t> trunk_bytes);
+    MoePlacement&, bool* pack_native, fit_offload::Plan*, std::span<size_t> trunk_bytes,
+    bool persist_heat_profile = false);
 
 JsonObject cuda_placement_json(const CudaPlacementReport&);
 

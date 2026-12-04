@@ -126,6 +126,7 @@ add_library(fusionrt_ops STATIC
     src/core/json.cpp
     src/core/device_profile.cpp
     src/core/ngram_table.cpp
+    src/core/global_expert_arena.cpp
     src/io/ssd_pager.cpp
 )
 set_target_properties(fusionrt_ops PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -254,6 +255,7 @@ set(FUSIONRT_SOURCES
     src/models/vulkan_model.cpp
     src/bench/bench_runner.cpp
     src/bench/mmq_calibration.cpp
+    src/bench/real_bench.cpp
 )
 
 if(FUSIONRT_ENABLE_CUDA)

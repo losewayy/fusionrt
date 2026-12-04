@@ -1,5 +1,6 @@
 #include "test_suites.h"
 #include "test_tier3_ngram.h"
+#include "test_global_expert_arena.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "test_qwen4exp_ops.h"
 #endif
@@ -92,6 +93,8 @@ int main(int argc, char** argv) {
         test_device_profile_and_cost_model();
         test_host_cache_budget();
         test_moe_route_heat();
+        test_real_bench_fixtures();
+        test_global_expert_arena();
         test_tier3_ngram();
 #ifdef FUSIONRT_ENABLE_CUDA
         CudaContext cuda_ctx(0, 256, 512);

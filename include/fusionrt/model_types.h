@@ -93,6 +93,13 @@ struct MoEConfig {
     DType weight_dtype = DType::F32;
     std::string route_profile;
     bool dynamic_cache = false;
+    // Unified global expert arena (partial-offload CUDA MoE). Per-layer
+    // placement stays available through --no-moe-global-arena and 100%-resident
+    // models never use the arena path.
+    bool global_arena = true;
+    std::string heat_profile;      // .fprof heat profile loaded/saved by placement
+    int vram_reserve_mib = 400;    // explicit VRAM reserve kept outside the expert pool
+    int ram_reserve_mib = 2048;    // host RAM reserve kept outside the L2 complement
 };
 
 // Same-position preview followed by causal replay for each completed block.
@@ -295,6 +302,13 @@ struct CudaPlacementReport {
     size_t tier3_ram_lru_bytes = 0;
     double storage_read_256k_gbps = 0.0;
     double storage_rand4k_read_us = 0.0;
+    // Unified global expert arena (4-class VRAM/RAM budget split).
+    bool moe_global_arena = false;
+    int l1_expert_slots = 0;
+    int l2_expert_slots = 0;
+    size_t l2_pinned_bytes = 0;
+    size_t l2_pageable_bytes = 0;
+    size_t expert_ssd_spill_bytes = 0;
 };
 
 struct CudaDenseGQALayer {

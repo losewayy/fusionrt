@@ -4,6 +4,7 @@
 
 #include "fusionrt/model_types.h"
 #include "cuda_weight_staging.h"
+#include "../core/global_expert_arena.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace fusionrt {
@@ -93,6 +94,7 @@ public:
     const auto& dense_layers() const { return dense_layers_; }
     const auto& gdn_layers() const { return gdn_layers_; }
     const auto& moe_layers() const { return moe_layers_; }
+    const std::shared_ptr<GlobalExpertArena>& global_expert_arena() const { return global_expert_arena_; }
     const CudaQwen4ExpWeights& qwen4exp() const { return qwen4exp_; }
     std::span<CudaSparseMoELayer> borrowable_experts() { return moe_layers_; }
     const auto& raw_ir() const { return raw_ir_graph_; }
@@ -123,6 +125,7 @@ private:
     std::vector<CudaDenseGQALayer> dense_layers_;
     std::vector<CudaGatedDeltaNetLayer> gdn_layers_;
     std::vector<CudaSparseMoELayer> moe_layers_;
+    std::shared_ptr<GlobalExpertArena> global_expert_arena_;
     CudaQwen4ExpWeights qwen4exp_;
     NativeMtp mtp_;
     MiniGraph raw_ir_graph_, fused_ir_graph_, preview_ir_graph_, preview_fused_ir_graph_;
