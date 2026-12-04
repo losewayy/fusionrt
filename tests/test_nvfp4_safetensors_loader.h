@@ -1,0 +1,253 @@
+#pragma once
+
+#include "../src/models/model_loader.h"
+#include "fusionrt/safetensors.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace fusionrt::test {
+
+namespace nvfp4_loader_detail {
+
+inline void check(bool ok, const std::string& message) {
+    if (!ok) throw std::runtime_error("NVFP4 Safetensors loader test: " + message);
+}
+
+inline std::filesystem::path unique_temp_dir() {
+    static std::mt19937_64 rng(std::random_device{}());
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const auto path = std::filesystem::temp_directory_path() /
+                          ("fusionrt_nvfp4_loader_" + std::to_string(rng()));
+        std::error_code error;
+        if (!std::filesystem::exists(path, error) && std::filesystem::create_directory(path, error))
+            return path;
+    }
+    throw std::runtime_error("Could not create a temporary directory");
+}
+
+struct TempDir {
+    std::filesystem::path path = unique_temp_dir();
+    bool active = true;
+    TempDir() = default;
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+    ~TempDir() { cleanup(); }
+    void cleanup() {
+        if (!active) return;
+        std::error_code error;
+        std::filesystem::remove_all(path, error);
+        active = false;
+    }
+};
+
+// Positive E2M1 magnitudes for nibble values 0..7; bit 3 is the sign.
+inline float e2m1(unsigned nibble) {
+    constexpr float magnitudes[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const float magnitude = magnitudes[nibble & 7u];
+    return (nibble & 8u) ? -magnitude : magnitude;
+}
+
+// Unsigned E4M3 used by NVFP4 block scales.
+inline float e4m3(uint8_t encoded) {
+    const unsigned u = encoded & 0x7fu;
+    if (u == 0x7fu) return 0.0f;
+    const unsigned exponent = u >> 3, mantissa = u & 7u;
+    return exponent ? std::ldexp(1.0f + static_cast<float>(mantissa) / 8.0f, static_cast<int>(exponent) - 7)
+                    : std::ldexp(static_cast<float>(mantissa), -9);
+}
+
+}  // namespace nvfp4_loader_detail
+
+inline void test_nvfp4_safetensors_loader() {
+    using namespace nvfp4_loader_detail;
+    using model_io::TensorAccessClass;
+
+    // 1. A single classifier covers GGUF and Hugging Face tensor naming.
+    check(model_io::classify_tensor_access("blk.2.attn_q.weight") == TensorAccessClass::AlwaysHotDense, "GGUF attention");
+    check(model_io::classify_tensor_access("blk.2.attn_norm.weight") == TensorAccessClass::AlwaysHotDense, "GGUF norm");
+    check(model_io::classify_tensor_access("blk.2.ffn_gate_inp.weight") == TensorAccessClass::AlwaysHotDense, "GGUF router");
+    check(model_io::classify_tensor_access("blk.2.ssm_alpha.weight") == TensorAccessClass::AlwaysHotDense, "GGUF GDN");
+    check(model_io::classify_tensor_access("token_embd.weight") == TensorAccessClass::AlwaysHotDense, "GGUF embedding");
+    check(model_io::classify_tensor_access("output.weight") == TensorAccessClass::AlwaysHotDense, "GGUF output");
+    check(model_io::classify_tensor_access("blk.2.ffn_gate_exps.weight") == TensorAccessClass::SparseZipfExpert,
+          "GGUF routed gate");
+    check(model_io::classify_tensor_access("blk.2.ffn_up_exps.weight") == TensorAccessClass::SparseZipfExpert,
+          "GGUF routed up");
+    check(model_io::classify_tensor_access("blk.2.ffn_down_exps.weight") == TensorAccessClass::SparseZipfExpert,
+          "GGUF routed down");
+    check(model_io::classify_tensor_access("blk.2.ffn_gate_shexp.weight") == TensorAccessClass::AlwaysHotDense,
+          "GGUF shared expert");
+    check(model_io::classify_tensor_access("per_layer_token_embd.weight") == TensorAccessClass::ColdTable,
+          "GGUF PLE table");
+    check(model_io::classify_tensor_access("blk.3.ple_key.weight") == TensorAccessClass::ColdTable, "GGUF PLE key");
+    check(model_io::classify_tensor_access("ngram_embedding.weight") == TensorAccessClass::ColdTable, "GGUF n-gram");
+    check(model_io::classify_tensor_access("blk.0.linear_attn.recurrent_state") == TensorAccessClass::ElasticState,
+          "GGUF recurrent state");
+
+    check(model_io::classify_tensor_access("model.embed_tokens.weight") == TensorAccessClass::AlwaysHotDense,
+          "HF embedding");
+    check(model_io::classify_tensor_access("model.layers.0.self_attn.q_proj.weight") ==
+              TensorAccessClass::AlwaysHotDense, "HF attention");
+    check(model_io::classify_tensor_access("model.layers.0.linear_attn.in_proj_qkv.weight") ==
+              TensorAccessClass::AlwaysHotDense, "HF GDN");
+    check(model_io::classify_tensor_access("model.layers.0.hyper_connection.attn_up.weight") ==
+              TensorAccessClass::AlwaysHotDense, "HF Hyper-Connection");
+    check(model_io::classify_tensor_access("model.layers.0.mlp.gate.weight") == TensorAccessClass::AlwaysHotDense,
+          "HF router");
+    check(model_io::classify_tensor_access("model.language_model.layers.0.mlp.experts.0.gate_proj.weight") ==
+              TensorAccessClass::SparseZipfExpert, "HF expert gate");
+    check(model_io::classify_tensor_access("model.language_model.layers.0.mlp.experts.13.down_proj.weight") ==
+              TensorAccessClass::SparseZipfExpert, "HF expert down");
+    check(model_io::classify_tensor_access("model.language_model.layers.0.ple_key.weight") ==
+              TensorAccessClass::ColdTable, "HF PLE key");
+    check(model_io::classify_tensor_access("model.embed_tokens_per_layer.weight") == TensorAccessClass::ColdTable,
+          "HF per-layer embedding");
+
+    // 2. A tiny sharded RadixArk / ModelOpt NVFP4 checkpoint with the block scales
+    //    present in the shard but omitted from model.safetensors.index.json.
+    TempDir dir;
+    const auto dir_path = dir.path;
+    constexpr int64_t rows = 3, cols = 128;
+    const std::string prefix = "model.language_model.layers.0.mlp.experts.0.gate_proj";
+    const std::string shard_name = "model-00001-of-00001.safetensors";
+    constexpr float global = 0.75f;
+
+    HostTensor packed = HostTensor::create({rows, cols / 2}, DType::U8);
+    HostTensor block_scales = HostTensor::create({rows, cols / 16}, DType::F8_E4M3);
+    HostTensor global_scale = HostTensor::create({1}, DType::F32);
+    auto* nibbles = packed.data<uint8_t>();
+    for (int64_t i = 0; i < packed.desc.numel(); ++i) {
+        // Exercise both nibble positions, including the negative half of E2M1.
+        const auto low = static_cast<unsigned>((i * 7 + 1) & 15);
+        const auto high = static_cast<unsigned>((i * 11 + 3) & 15);
+        nibbles[i] = static_cast<uint8_t>(low | (high << 4));
+    }
+    auto* scale_bytes = block_scales.data<uint8_t>();
+    for (int64_t i = 0; i < block_scales.desc.numel(); ++i)
+        scale_bytes[i] = static_cast<uint8_t>(0x28 + (i * 7) % 0x30);  // positive UE4M3 values
+    global_scale.data<float>()[0] = global;
+
+    std::string error;
+    if (!SafetensorsFile::write((dir_path / shard_name).string(), {},
+                                {{prefix + ".weight", packed},
+                                 {prefix + ".weight_scale", block_scales},
+                                 {prefix + ".weight_scale_2", global_scale}},
+                                &error))
+        throw std::runtime_error("Cannot write NVFP4 shard fixture: " + error);
+    {
+        std::ofstream config(dir_path / "config.json");
+        config << R"({"model_type":"qwen4_moe","architectures":["Qwen4MoeForConditionalGeneration"],)"
+                  R"("text_config":{"hidden_size":64,"num_hidden_layers":2,"num_attention_heads":4,)"
+                  R"("num_key_value_heads":1,"head_dim":16,"intermediate_size":64,"vocab_size":32,)"
+                  R"("hc_count":4,"hc_lowrank":16,"indexer_budget":2048,"indexer_compress_ratio":4,)"
+                  R"("indexer_head_dim":32,"indexer_kv_heads":1,"indexer_n_heads":4,"heads_per_ngram":8,)"
+                  R"("full_attention_interval":4,"layer_types":["linear_attention","full_attention"]}})";
+    }
+    {
+        std::ofstream index(dir_path / "model.safetensors.index.json");
+        index << R"({"weight_map":{")" << prefix << R"(.weight":")" << shard_name << R"("}})";
+    }
+
+    SafetensorsCheckpoint checkpoint;
+    if (!checkpoint.load(dir_path.string(), &error))
+        throw std::runtime_error("Cannot load NVFP4 checkpoint fixture: " + error);
+    check(checkpoint.find_tensor(prefix + ".weight_scale") != nullptr,
+          "index.json must resolve sibling scale tensors stored only in the shard");
+    check(checkpoint.find_tensor(prefix + ".weight_scale_2") != nullptr,
+          "index.json must resolve sibling global scales stored only in the shard");
+
+    const auto triplets = find_nvfp4_triplets(checkpoint);
+    check(triplets.size() == 1, "expected exactly one NVFP4 triplet");
+    const auto& triplet = triplets.front();
+    check(triplet.prefix == prefix, "triplet prefix");
+    check(triplet.weight == prefix + ".weight", "triplet weight name");
+    check(triplet.scale == prefix + ".weight_scale", "triplet block scale name");
+    check(triplet.global_scale == prefix + ".weight_scale_2", "triplet global scale name");
+    check(!triplet.global_is_inverse, "weight_scale_2 is a direct multiplier");
+    check(triplet.input_scale.empty(), "no activation scale was stored");
+    check(triplet.rows == rows && triplet.cols == cols, "triplet geometry");
+
+    // Reference dequantization must match E2M1 * E4M3 block scale * F32 global scale.
+    const auto decoded = decode_nvfp4_triplet_to_f32(checkpoint, triplet);
+    check(decoded.desc.dtype == DType::F32 && decoded.desc.ndim == 2 &&
+              decoded.desc.shape[0] == rows && decoded.desc.shape[1] == cols, "decoded tensor geometry");
+    const int64_t blocks = cols / 16;
+    double max_abs = 0.0;
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t b = 0; b < blocks; ++b) {
+            const float scale = e4m3(scale_bytes[r * blocks + b]) * global;
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t byte = nibbles[r * (cols / 2) + b * 8 + j / 2];
+                const float expected = e2m1((byte >> (4 * (j % 2))) & 15u) * scale;
+                const float actual = decoded.data<float>()[r * cols + b * 16 + j];
+                max_abs = std::max(max_abs, std::fabs(static_cast<double>(actual) - expected));
+            }
+        }
+    }
+    check(max_abs < 1e-6, "reference dequantization mismatch (max_abs=" + std::to_string(max_abs) + ")");
+
+    // The runtime adoption keeps packed U8 nibbles, E4M3 block scales and the F32
+    // global scale instead of expanding the expert to FP32.
+    const auto runtime = pack_nvfp4_triplet_host(checkpoint, triplet);
+    check(runtime.desc.dtype == DType::NVFP4_SCALED, "a non-unit global scale selects NVFP4_SCALED");
+    check(runtime.desc.numel() == rows * cols, "runtime tensor keeps every weight");
+    check(runtime.storage.size() == static_cast<size_t>(rows * cols / 64) * 40, "runtime block size");
+    const uint8_t* out = runtime.storage.data();
+    for (int group = 0; group < 4; ++group) check(out[group] == scale_bytes[group], "runtime block scale bytes");
+    for (int group = 0; group < 4; ++group) {
+        for (int i = 0; i < 8; ++i) {
+            const unsigned shift = 4 * (i % 2);
+            const uint8_t low = (nibbles[group * 8 + i / 2] >> shift) & 15u;
+            const uint8_t high = (nibbles[group * 8 + 4 + i / 2] >> shift) & 15u;
+            check(out[4 + group * 8 + i] == static_cast<uint8_t>(low | (high << 4)), "runtime nibble order");
+        }
+    }
+    float stored_global = 0.0f;
+    std::memcpy(&stored_global, out + 36, sizeof(stored_global));
+    check(stored_global == global, "runtime global scale");
+    auto plain = triplet;
+    plain.global_scale.clear();
+    check(pack_nvfp4_triplet_host(checkpoint, plain).desc.dtype == DType::NVFP4,
+          "a unit global scale keeps the bare NVFP4 layout");
+
+    // 3. Qwen4 MoE config reading follows the nested text_config.
+    model_io::HfTextConfig hf;
+    if (!model_io::read_hf_text_config((dir_path / "config.json").string(), hf, &error))
+        throw std::runtime_error("Cannot read qwen4_moe config: " + error);
+    check(hf.qwen4_moe, "qwen4_moe detection");
+    check(hf.model_type == "qwen4_moe", "model_type");
+    check(hf.architecture == "Qwen4MoeForConditionalGeneration", "architecture");
+    check(hf.hidden_size == 64 && hf.num_hidden_layers == 2 && hf.num_attention_heads == 4 &&
+              hf.num_key_value_heads == 1 && hf.head_dim == 16, "text_config attention dims");
+    check(hf.hc_count == 4 && hf.hc_lowrank == 16, "text_config Hyper-Connection dims");
+    check(hf.indexer_budget == 2048 && hf.indexer_compress_ratio == 4 && hf.indexer_head_dim == 32 &&
+              hf.indexer_kv_heads == 1 && hf.indexer_n_heads == 4, "text_config indexer dims");
+    check(hf.heads_per_ngram == 8 && hf.full_attention_interval == 4, "text_config hybrid PLE dims");
+    check(hf.layer_types == std::vector<std::string>{"linear_attention", "full_attention"}, "layer_types");
+    {
+        std::ofstream plain_config(dir_path / "plain-config.json");
+        plain_config << R"({"model_type":"qwen3_moe","hidden_size":32,"num_hidden_layers":1,)"
+                        R"("num_attention_heads":2,"intermediate_size":32,"vocab_size":8})";
+    }
+    model_io::HfTextConfig plain_hf;
+    if (!model_io::read_hf_text_config((dir_path / "plain-config.json").string(), plain_hf, &error))
+        throw std::runtime_error("Cannot read plain config: " + error);
+    check(!plain_hf.qwen4_moe && plain_hf.hidden_size == 32 && plain_hf.head_dim == 16 &&
+              plain_hf.num_key_value_heads == 2, "existing Safetensors configs keep their defaults");
+
+    dir.cleanup();
+    std::error_code cleanup_error;
+    check(!std::filesystem::exists(dir_path, cleanup_error), "temporary fixture directory must be removed");
+    std::cout << "  [PASS] NVFP4 triplet discovery, reference dequantization, config and classify contracts\n";
+}
+
+}  // namespace fusionrt::test

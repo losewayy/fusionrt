@@ -244,6 +244,103 @@ HostTensor to_f32_host(const HostTensor& ht) {
     return out;
 }
 
+TensorAccessClass classify_tensor_access(std::string_view name) {
+    const auto has = [&](std::string_view needle) { return name.find(needle) != std::string_view::npos; };
+    // PLE / n-gram retrieval tables are never streamed through a hot matmul path.
+    if (has("per_layer") || has("ple_key") || has("ple_value") || has("ple_norm") || has("ple_conv") ||
+        has(".ple.") || has("ngram") || has("n_gram"))
+        return TensorAccessClass::ColdTable;
+    // Shared experts are always activated; only routed experts skew by token.
+    if (has("shexp") || has("shared_expert") || has("shared_experts"))
+        return TensorAccessClass::AlwaysHotDense;
+    if (has("_exps") || has("experts") || has(".expert.")) return TensorAccessClass::SparseZipfExpert;
+    if (has("state") || has("_cache") || has(".cache") || has("cache_")) return TensorAccessClass::ElasticState;
+    return TensorAccessClass::AlwaysHotDense;
+}
+
+const char* tensor_access_class_name(TensorAccessClass access_class) {
+    switch (access_class) {
+        case TensorAccessClass::AlwaysHotDense: return "always_hot_dense";
+        case TensorAccessClass::SparseZipfExpert: return "sparse_zipf_expert";
+        case TensorAccessClass::ElasticState: return "elastic_state";
+        case TensorAccessClass::ColdTable: return "cold_table";
+    }
+    return "unknown";
+}
+
+bool read_hf_text_config(const std::string& config_path, HfTextConfig& out, std::string* err) try {
+    std::ifstream in(std::filesystem::path(std::u8string(config_path.begin(), config_path.end())),
+                     std::ios::binary | std::ios::ate);
+    const auto size = in.tellg();
+    if (size <= 0 || size > 64 * 1024 * 1024)
+        throw std::runtime_error("Cannot open config.json or it is too large");
+    std::string contents(static_cast<size_t>(size), '\0');
+    in.seekg(0);
+    if (!in.read(contents.data(), static_cast<std::streamsize>(contents.size())))
+        throw std::runtime_error("Cannot read config.json");
+    JsonValue root = JsonValue::parse(contents);
+    if (!root.is_object()) throw std::runtime_error("config.json must be a JSON object");
+    const auto& top = root.as_object();
+    const JsonObject* text = nullptr;
+    if (const auto it = top.find("text_config"); it != top.end() && it->second.is_object())
+        text = &it->second.as_object();
+    const auto lookup = [&](std::string_view key) -> const JsonValue* {
+        if (const auto it = top.find(std::string(key)); it != top.end() && !it->second.is_null()) return &it->second;
+        if (text) {
+            if (const auto it = text->find(std::string(key)); it != text->end() && !it->second.is_null())
+                return &it->second;
+        }
+        return nullptr;
+    };
+    const auto int_value = [&](std::string_view key) {
+        const auto* value = lookup(key);
+        if (!value) return 0;
+        if (!value->is_number()) throw std::runtime_error("Invalid config.json integer: " + std::string(key));
+        const auto number = value->as_int();
+        if (number < 0 || number > INT_MAX) throw std::runtime_error("Invalid config.json integer: " + std::string(key));
+        return static_cast<int>(number);
+    };
+    const auto string_value = [&](std::string_view key) {
+        const auto* value = lookup(key);
+        return value && value->is_string() ? value->as_string() : std::string{};
+    };
+    out = HfTextConfig{};
+    out.model_type = string_value("model_type");
+    if (const auto* architectures = lookup("architectures");
+        architectures && architectures->is_array() && !architectures->as_array().empty() &&
+        architectures->as_array().front().is_string())
+        out.architecture = architectures->as_array().front().as_string();
+    out.hidden_size = int_value("hidden_size");
+    out.num_hidden_layers = int_value("num_hidden_layers");
+    out.num_attention_heads = int_value("num_attention_heads");
+    out.num_key_value_heads = lookup("num_key_value_heads") ? int_value("num_key_value_heads") : out.num_attention_heads;
+    out.head_dim = int_value("head_dim");
+    if (!lookup("head_dim") && out.num_attention_heads > 0) out.head_dim = out.hidden_size / out.num_attention_heads;
+    out.intermediate_size = int_value("intermediate_size");
+    out.vocab_size = int_value("vocab_size");
+    out.moe_intermediate_size = int_value("moe_intermediate_size");
+    out.num_experts = int_value("num_experts");
+    if (out.num_experts == 0) out.num_experts = int_value("num_local_experts");
+    out.num_experts_per_tok = int_value("num_experts_per_tok");
+    out.hc_count = std::max(1, int_value("hc_count"));
+    out.hc_lowrank = int_value("hc_lowrank");
+    out.indexer_budget = int_value("indexer_budget");
+    out.indexer_compress_ratio = int_value("indexer_compress_ratio");
+    out.indexer_head_dim = int_value("indexer_head_dim");
+    out.indexer_kv_heads = int_value("indexer_kv_heads");
+    out.indexer_n_heads = int_value("indexer_n_heads");
+    out.heads_per_ngram = int_value("heads_per_ngram");
+    out.full_attention_interval = int_value("full_attention_interval");
+    if (const auto* types = lookup("layer_types"); types && types->is_array())
+        for (const auto& type : types->as_array())
+            if (type.is_string()) out.layer_types.push_back(type.as_string());
+    out.qwen4_moe = out.model_type == "qwen4_moe" ||
+        out.architecture == "Qwen4MoeForConditionalGeneration";
+    return true;
+} catch (const std::exception& e) {
+    if (err) *err = e.what();
+    return false;
+}
 
 namespace {
 
@@ -377,41 +474,28 @@ HostTensor nvfp4_with_scale(HostTensor tensor, float scale) {
 
 HostTensor pack_safetensors_nvfp4(const SafetensorsCheckpoint& checkpoint, const std::string& name,
                                  const std::string& packed_name, int64_t rows, int64_t cols) {
+    Nvfp4Triplet triplet;
+    triplet.prefix = name;
+    triplet.weight = packed_name;
+    triplet.scale = name + "_scale";
+    triplet.rows = rows;
+    triplet.cols = cols;
     const auto* packed = checkpoint.find_tensor(packed_name);
-    const auto* scales = checkpoint.find_tensor(name + "_scale");
-    if (!packed || (packed->dtype != DType::U8 && packed->dtype != DType::I8) || !scales ||
-        scales->dtype != DType::F8_E4M3 || cols <= 0 || cols % 64 ||
-        packed->shape != std::vector<int64_t>{rows, cols / 2} ||
-        scales->shape != std::vector<int64_t>{rows, cols / 16})
+    if (packed && packed->shape.size() == 2 && cols <= 0) {
+        cols = 2 * packed->shape[1];
+        triplet.cols = cols;
+    }
+    if (!packed || cols <= 0 || cols % 64 || packed->shape != std::vector<int64_t>{rows, cols / 2})
         throw std::runtime_error("Invalid NVFP4 weight or E4M3 block scales: " + name);
-    float scale = 1.f;
     if (checkpoint.find_tensor(name + "_scale_2")) {
-        scale = checkpoint_scale(checkpoint.view_tensor(name + "_scale_2"));
+        triplet.global_scale = name + "_scale_2";
     } else if (checkpoint.find_tensor(name + "_global_scale")) {
-        scale = 1.f / checkpoint_scale(checkpoint.view_tensor(name + "_global_scale"));
-        if (!std::isfinite(scale) || scale <= 0) throw std::runtime_error("Invalid NVFP4 global scale: " + name);
+        triplet.global_scale = name + "_global_scale";
+        triplet.global_is_inverse = true;
     }
-    const auto values = checkpoint.view_tensor(packed_name);
-    const auto block_scales = checkpoint.view_tensor(name + "_scale");
-    const auto value_bytes = values.bytes();
-    const auto scale_bytes = block_scales.bytes();
-    auto out = HostTensor::create({rows, cols}, DType::NVFP4);
-    out.desc.name = name;
-    for (int64_t b = 0; b < out.desc.numel() / 64; ++b) {
-        auto* dst = out.storage.data() + b * 36;
-        for (int group = 0; group < 4; ++group) {
-            const auto d = scale_bytes[b * 4 + group];
-            if (d >= 127) throw std::runtime_error("Invalid unsigned E4M3 block scale: " + name);
-            dst[group] = d;
-            const auto* src = value_bytes.data() + b * 32 + group * 8;
-            for (int i = 0; i < 8; ++i) {
-                // ModelOpt pairs adjacent nibbles; GGUF pairs two eight-value halves.
-                const unsigned shift = 4 * (i % 2);
-                dst[4 + group * 8 + i] = ((src[i / 2] >> shift) & 15) | (((src[4 + i / 2] >> shift) & 15) << 4);
-            }
-        }
-    }
-    return nvfp4_with_scale(std::move(out), scale);
+    auto packed_tensor = pack_nvfp4_triplet_host(checkpoint, triplet);
+    packed_tensor.desc.name = name;
+    return packed_tensor;
 }
 
 }  // namespace
@@ -1445,30 +1529,50 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         return false;
     }
 
+    // Multimodal checkpoints nest the text dimensions under text_config.
+    const JsonObject* text_config = nullptr;
+    if (const auto it = cobj.find("text_config"); it != cobj.end() && it->second.is_object())
+        text_config = &it->second.as_object();
+    const auto lookup_value = [&](const std::string& k) -> const JsonValue* {
+        if (const auto it = cobj.find(k); it != cobj.end() && !it->second.is_null()) return &it->second;
+        if (text_config) {
+            if (const auto it = text_config->find(k); it != text_config->end() && !it->second.is_null())
+                return &it->second;
+        }
+        return nullptr;
+    };
     auto get_int = [&](const std::string& k, int def) {
-        const auto it = cobj.find(k);
-        if (it == cobj.end()) return def;
-        if (!it->second.is_int() || it->second.as_int() < 0 || it->second.as_int() > INT_MAX)
+        const auto* value = lookup_value(k);
+        if (!value) return def;
+        if (!value->is_int() || value->as_int() < 0 || value->as_int() > INT_MAX)
             throw std::runtime_error("Invalid config.json dimension: " + k);
-        return static_cast<int>(it->second.as_int());
+        return static_cast<int>(value->as_int());
     };
     auto get_flt = [&](const std::string& k, float def) {
-        return cobj.count(k) ? static_cast<float>(cobj.at(k).as_double(def)) : def;
+        const auto* value = lookup_value(k);
+        return value ? static_cast<float>(value->as_double(def)) : def;
     };
     auto get_bool = [&](const std::string& k, bool def) {
-        if (cobj.count(k) && cobj.at(k).is_bool()) return std::get<bool>(cobj.at(k).val);
-        return def;
+        const auto* value = lookup_value(k);
+        return value && value->is_bool() ? std::get<bool>(value->val) : def;
     };
 
-    const std::string model_type = cobj.count("model_type") ? cobj.at("model_type").as_string() : "llama";
-    if (const auto it = cobj.find("hidden_act"); it != cobj.end() && it->second.as_string() != "silu")
+    std::string model_type = "llama";
+    if (const auto* value = lookup_value("model_type"); value && value->is_string())
+        model_type = value->as_string();
+    std::string architecture;
+    if (const auto* value = lookup_value("architectures"); value && value->is_array() &&
+        !value->as_array().empty() && value->as_array().front().is_string())
+        architecture = value->as_array().front().as_string();
+    const bool qwen4_moe = model_type == "qwen4_moe" || architecture == "Qwen4MoeForConditionalGeneration";
+    if (const auto* value = lookup_value("hidden_act"); value && value->as_string() != "silu")
         throw std::runtime_error("Safetensors requires SiLU FFN activation");
-    if (const auto it = cobj.find("rope_scaling"); it != cobj.end() && !it->second.is_null())
+    if (lookup_value("rope_scaling"))
         throw std::runtime_error("Safetensors does not support RoPE scaling");
     const JsonObject* rope_parameters = &cobj;
-    if (const auto it = cobj.find("rope_parameters"); it != cobj.end() && !it->second.is_null()) {
-        if (!it->second.is_object()) throw std::runtime_error("Invalid Safetensors rope_parameters");
-        rope_parameters = &it->second.as_object();
+    if (const auto* value = lookup_value("rope_parameters"); value) {
+        if (!value->is_object()) throw std::runtime_error("Invalid Safetensors rope_parameters");
+        rope_parameters = &value->as_object();
         const auto type = rope_parameters->find("rope_type");
         if (type == rope_parameters->end() || type->second.as_string() != "default")
             throw std::runtime_error("Safetensors does not support non-default rope_parameters");
@@ -1495,6 +1599,35 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         inter <= 0 || inter > INT_MAX / 2 || vocab <= 0) {
         if (err) *err = "config.json missing required model dimensions (hidden_size/num_hidden_layers/num_attention_heads/intermediate_size/vocab_size)";
         return false;
+    }
+
+    if (qwen4_moe) {
+        // The text config is honored, but Qwen4-specific HF tensor families are not
+        // silently dropped: Hyper-Connection streams, the QSA indexer and the PLE
+        // tables only have GGUF loaders today.
+        for (const auto* entry : sf.tensors()) {
+            const std::string& name = entry->name;
+            if (name.find("hyper_connection") != std::string::npos ||
+                name.find("indexer.") != std::string::npos ||
+                name.find("per_layer") != std::string::npos ||
+                name.find("embed_tokens_per_layer") != std::string::npos)
+                throw std::runtime_error(
+                    "Qwen4Exp Safetensors requires GGUF for Hyper-Connection, indexer and PLE tensors: " + name);
+        }
+        HfTextConfig hf;
+        std::string hf_error;
+        const auto cfg_utf8 = cfg_path.u8string();
+        if (!read_hf_text_config(std::string(cfg_utf8.begin(), cfg_utf8.end()), hf, &hf_error))
+            throw std::runtime_error("Failed parsing Qwen4 text_config: " + hf_error);
+        auto& q4 = out.cfg.qwen4exp;
+        q4.residual_streams = std::max(1, hf.hc_count);
+        q4.hc_low_rank = hf.hc_lowrank;
+        q4.qsa_block_tokens = hf.indexer_compress_ratio > 0 ? hf.indexer_compress_ratio : 4;
+        q4.indexer_head_count = hf.indexer_n_heads;
+        q4.indexer_key_length = hf.indexer_head_dim;
+        q4.indexer_top_k = hf.indexer_budget;
+        q4.qsa_top_k = q4.qsa_block_tokens > 0 ? q4.indexer_top_k / q4.qsa_block_tokens : 0;
+        q4.ple_heads_per_ngram = hf.heads_per_ngram;
     }
 
     const auto has_weight = [&](const std::string& name) {
@@ -1569,8 +1702,18 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         })) for (auto& tensor : tensors) tensor = to_f32_host(tensor);
         return concat_rows_same_dtype(tensors);
     };
-    out.tok_embeddings = req("model.embed_tokens.weight", {vocab, H});
-    out.final_norm_w = to_f32_host(req("model.norm.weight", {H}));
+    // Multimodal Qwen4 checkpoints wrap the decoder as model.language_model.
+    const std::string base = (sf.find_tensor("model.layers.0.input_layernorm.weight") ||
+                              sf.find_tensor("model.layers.0.linear_attn.conv1d.weight") ||
+                              sf.find_tensor("model.layers.0.self_attn.q_proj.weight"))
+        ? "model."
+        : (sf.find_tensor("model.language_model.layers.0.input_layernorm.weight") ||
+           sf.find_tensor("model.language_model.layers.0.linear_attn.conv1d.weight") ||
+           sf.find_tensor("model.language_model.layers.0.self_attn.q_proj.weight"))
+            ? "model.language_model."
+            : "model.";
+    out.tok_embeddings = req(base + "embed_tokens.weight", {vocab, H});
+    out.final_norm_w = to_f32_host(req(base + "norm.weight", {H}));
     if (has_weight("lm_head.weight")) {
         out.lm_head_w = req("lm_head.weight", {vocab, H});
     } else if (!get_bool("tie_word_embeddings", true)) {
@@ -1621,7 +1764,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     out.cfg.moe.has_shared_expert = false;
     out.layers.resize(static_cast<size_t>(num_layers));
     for (int i = 0; i < num_layers; ++i) {
-        std::string pfx = "model.layers." + std::to_string(i) + ".";
+        std::string pfx = base + "layers." + std::to_string(i) + ".";
         LoadedLayerRaw& L = out.layers[static_cast<size_t>(i)];
         const bool recurrent = sf.find_tensor(pfx + "linear_attn.conv1d.weight") != nullptr;
         const auto load_norm = [&](const std::string& name) {
@@ -1673,7 +1816,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         }
 
         if (router) {
-            if (model_type != "qwen2_moe" && model_type != "qwen3_moe")
+            if (model_type != "qwen2_moe" && model_type != "qwen3_moe" && model_type != "qwen4_moe")
                 throw std::runtime_error("Unsupported Safetensors MoE model_type: " + model_type);
             if (has_weight(pfx + "mlp.gate.bias"))
                 throw std::runtime_error("Unsupported Safetensors expert router bias: " + pfx);

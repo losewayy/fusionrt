@@ -2,11 +2,13 @@
 #include "fusionrt/json.h"
 #include "mapped_file.h"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#include <string_view>
 
 namespace fusionrt {
 
@@ -38,7 +40,183 @@ std::string st_dtype_to_str(DType dt) {
     }
 }
 
+bool scalar_entry(const SafetensorsEntry* entry) {
+    if (!entry) return false;
+    if (entry->dtype != DType::F32 && entry->dtype != DType::F16 && entry->dtype != DType::BF16) return false;
+    int64_t count = 1;
+    for (const auto dim : entry->shape) count *= dim;
+    return count == 1;
+}
+
+float scalar_value(const HostTensor& tensor) {
+    const auto bytes = tensor.payload();
+    switch (tensor.desc.dtype) {
+        case DType::F32: {
+            float value = 0.0f;
+            std::memcpy(&value, bytes.data(), sizeof(value));
+            return value;
+        }
+        case DType::F16: {
+            uint16_t value = 0;
+            std::memcpy(&value, bytes.data(), sizeof(value));
+            return fp16_to_fp32(value);
+        }
+        case DType::BF16: {
+            uint16_t value = 0;
+            std::memcpy(&value, bytes.data(), sizeof(value));
+            return bf16_to_fp32(value);
+        }
+        default: throw std::runtime_error("Expected a floating-point NVFP4 scalar: " + tensor.desc.name);
+    }
+}
+
+// Unsigned E4M3, matching the runtime decoders that ignore bit 7.
+float ue4m3_value(uint8_t encoded) {
+    const unsigned u = encoded & 0x7fu;
+    if (u == 0x7fu) return 0.0f;
+    const unsigned exponent = u >> 3, mantissa = u & 7u;
+    return exponent ? std::ldexp(1.0f + static_cast<float>(mantissa) / 8.0f, static_cast<int>(exponent) - 7)
+                    : std::ldexp(static_cast<float>(mantissa), -9);
+}
+
+float e2m1_value(unsigned nibble) {
+    constexpr float magnitudes[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const float magnitude = magnitudes[nibble & 7u];
+    return (nibble & 8u) ? -magnitude : magnitude;
+}
+
+float triplet_global_scale(const SafetensorsCheckpoint& checkpoint, const Nvfp4Triplet& triplet) {
+    if (triplet.global_scale.empty()) return 1.0f;
+    const auto tensor = checkpoint.view_tensor(triplet.global_scale);
+    if (tensor.desc.numel() != 1) throw std::runtime_error("Invalid NVFP4 global scale: " + triplet.global_scale);
+    const float value = scalar_value(tensor);
+    if (!std::isfinite(value) || value <= 0.0f) throw std::runtime_error("Invalid NVFP4 global scale: " + triplet.global_scale);
+    return triplet.global_is_inverse ? 1.0f / value : value;
+}
+
+struct Nvfp4Geometry {
+    const SafetensorsEntry* weight = nullptr;
+    const SafetensorsEntry* scale = nullptr;
+    int64_t rows = 0;
+    int64_t cols = 0;
+};
+
+Nvfp4Geometry nvfp4_geometry(const SafetensorsCheckpoint& checkpoint, const Nvfp4Triplet& triplet) {
+    Nvfp4Geometry geometry;
+    geometry.weight = checkpoint.find_tensor(triplet.weight);
+    geometry.scale = checkpoint.find_tensor(triplet.scale);
+    if (!geometry.weight || !geometry.scale ||
+        (geometry.weight->dtype != DType::U8 && geometry.weight->dtype != DType::I8) ||
+        geometry.scale->dtype != DType::F8_E4M3 || geometry.weight->shape.size() != 2 ||
+        geometry.weight->shape[0] <= 0 || geometry.weight->shape[1] <= 0 ||
+        geometry.weight->shape[1] > std::numeric_limits<int64_t>::max() / 2)
+        throw std::runtime_error("Invalid NVFP4 weight or E4M3 block scales: " + triplet.prefix);
+    geometry.rows = geometry.weight->shape[0];
+    geometry.cols = 2 * geometry.weight->shape[1];
+    if (geometry.cols % 16 != 0 ||
+        geometry.scale->shape != std::vector<int64_t>{geometry.rows, geometry.cols / 16})
+        throw std::runtime_error("Invalid NVFP4 weight or E4M3 block scales: " + triplet.prefix);
+    return geometry;
+}
+
 }  // namespace
+
+std::vector<Nvfp4Triplet> find_nvfp4_triplets(const SafetensorsCheckpoint& checkpoint) {
+    std::vector<Nvfp4Triplet> triplets;
+    constexpr std::string_view suffix = ".weight";
+    for (const auto* entry : checkpoint.tensors()) {
+        if (!entry || (entry->dtype != DType::U8 && entry->dtype != DType::I8) ||
+            entry->shape.size() != 2 || entry->shape[0] <= 0 || entry->shape[1] <= 0 ||
+            entry->shape[1] > std::numeric_limits<int64_t>::max() / 2 ||
+            !std::string_view(entry->name).ends_with(suffix))
+            continue;
+        Nvfp4Triplet triplet;
+        triplet.prefix = entry->name.substr(0, entry->name.size() - suffix.size());
+        triplet.weight = entry->name;
+        triplet.scale = triplet.prefix + ".weight_scale";
+        const auto* scale = checkpoint.find_tensor(triplet.scale);
+        if (!scale || scale->dtype != DType::F8_E4M3) continue;
+        triplet.rows = entry->shape[0];
+        triplet.cols = 2 * entry->shape[1];
+        if (triplet.cols % 16 != 0 ||
+            scale->shape != std::vector<int64_t>{triplet.rows, triplet.cols / 16})
+            continue;
+        if (const auto* global = checkpoint.find_tensor(triplet.prefix + ".weight_scale_2");
+            global && scalar_entry(global)) {
+            triplet.global_scale = global->name;
+        } else if (const auto* global_inv = checkpoint.find_tensor(triplet.prefix + ".weight_global_scale");
+                   global_inv && scalar_entry(global_inv)) {
+            triplet.global_scale = global_inv->name;
+            triplet.global_is_inverse = true;
+        }
+        if (const auto* input = checkpoint.find_tensor(triplet.prefix + ".input_scale");
+            input && scalar_entry(input))
+            triplet.input_scale = input->name;
+        triplets.push_back(std::move(triplet));
+    }
+    return triplets;
+}
+
+HostTensor decode_nvfp4_triplet_to_f32(const SafetensorsCheckpoint& checkpoint,
+                                       const Nvfp4Triplet& triplet) {
+    const auto geometry = nvfp4_geometry(checkpoint, triplet);
+    const auto values = checkpoint.view_tensor(triplet.weight);
+    const auto scales = checkpoint.view_tensor(triplet.scale);
+    const float global = triplet_global_scale(checkpoint, triplet);
+    const uint8_t* packed = values.bytes().data();
+    const uint8_t* block_scales = scales.bytes().data();
+    const int64_t blocks = geometry.cols / 16;
+    HostTensor out = HostTensor::create({geometry.rows, geometry.cols}, DType::F32);
+    out.desc.name = triplet.prefix + ".weight";
+    for (int64_t r = 0; r < geometry.rows; ++r) {
+        for (int64_t b = 0; b < blocks; ++b) {
+            const float block_scale = ue4m3_value(block_scales[r * blocks + b]) * global;
+            const uint8_t* src = packed + r * (geometry.cols / 2) + b * 8;
+            float* dst = out.data<float>() + r * geometry.cols + b * 16;
+            for (int j = 0; j < 16; ++j)
+                dst[j] = e2m1_value((src[j / 2] >> (4 * (j % 2))) & 15u) * block_scale;
+        }
+    }
+    return out;
+}
+
+HostTensor pack_nvfp4_triplet_host(const SafetensorsCheckpoint& checkpoint,
+                                   const Nvfp4Triplet& triplet) {
+    const auto geometry = nvfp4_geometry(checkpoint, triplet);
+    if (geometry.cols % 64 != 0)
+        throw std::runtime_error("NVFP4 weights require 64-element column blocks: " + triplet.prefix);
+    const auto values = checkpoint.view_tensor(triplet.weight);
+    const auto scales = checkpoint.view_tensor(triplet.scale);
+    const float global = triplet_global_scale(checkpoint, triplet);
+    const uint8_t* packed = values.bytes().data();
+    const uint8_t* block_scales = scales.bytes().data();
+    auto out = HostTensor::create({geometry.rows, geometry.cols}, DType::NVFP4);
+    out.desc.name = triplet.weight;
+    for (int64_t b = 0; b < out.desc.numel() / 64; ++b) {
+        auto* dst = out.storage.data() + b * 36;
+        for (int group = 0; group < 4; ++group) {
+            const uint8_t scale = block_scales[b * 4 + group];
+            if (scale >= 127) throw std::runtime_error("Invalid unsigned E4M3 block scale: " + triplet.prefix);
+            dst[group] = scale;
+            const uint8_t* src = packed + b * 32 + group * 8;
+            for (int i = 0; i < 8; ++i) {
+                // ModelOpt pairs adjacent nibbles; GGUF pairs two eight-value halves.
+                const unsigned shift = 4 * (i % 2);
+                dst[4 + group * 8 + i] =
+                    ((src[i / 2] >> shift) & 15u) | (((src[4 + i / 2] >> shift) & 15u) << 4);
+            }
+        }
+    }
+    if (global == 1.0f) return out;
+    auto scaled = HostTensor::create({geometry.rows, geometry.cols}, DType::NVFP4_SCALED);
+    scaled.desc.name = out.desc.name;
+    for (size_t block = 0; block < out.storage.size() / 36; ++block) {
+        auto* bytes = scaled.storage.data() + block * 40;
+        std::memcpy(bytes, out.storage.data() + block * 36, 36);
+        std::memcpy(bytes + 36, &global, sizeof(global));
+    }
+    return scaled;
+}
 
 bool SafetensorsFile::load(const std::string& path, std::string* err) {
     try {
@@ -255,6 +433,11 @@ bool SafetensorsCheckpoint::load(const std::string& path, std::string* err) try 
                 throw std::runtime_error("Safetensors shard does not contain indexed tensor: " + name);
             checkpoint.locations_.emplace(name, at);
         }
+        // Quantized checkpoints keep sibling scale tensors in the shard but do not
+        // always list them in weight_map; expose every tensor of the loaded shards.
+        for (size_t shard = 0; shard < checkpoint.shards_.size(); ++shard)
+            for (const auto& tensor : checkpoint.shards_[shard].tensors())
+                checkpoint.locations_.emplace(tensor.name, shard);
     } else {
         load_shard(p);
         for (const auto& tensor : checkpoint.shards_.front().tensors()) checkpoint.locations_.emplace(tensor.name, 0);

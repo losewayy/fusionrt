@@ -54,4 +54,32 @@ private:
     std::map<std::string, size_t> locations_;
 };
 
+// A ModelOpt / RadixArk NVFP4 linear stored as sibling tensors:
+//   <prefix>.weight          packed U8/I8, two E2M1 values per byte, [out, in/2]
+//   <prefix>.weight_scale    per-16-element E4M3 block scale, [out, in/16]
+//   <prefix>.weight_scale_2  F32 global scalar, or <prefix>.weight_global_scale
+//   <prefix>.input_scale     optional F32 activation scalar
+struct Nvfp4Triplet {
+    std::string prefix;        // Name without the trailing ".weight".
+    std::string weight;        // Packed E2M1 bytes.
+    std::string scale;         // E4M3 per-16-element block scales.
+    std::string global_scale;  // Empty when the triplet has no tensor-wide scale.
+    std::string input_scale;   // Empty when no activation scale is stored.
+    int64_t rows = 0;          // out_features
+    int64_t cols = 0;          // in_features (unpacked)
+    bool global_is_inverse = false;  // weight_global_scale stores 1 / multiplier
+};
+
+// Discovers every complete NVFP4 triplet in a checkpoint, in tensor-name order.
+std::vector<Nvfp4Triplet> find_nvfp4_triplets(const SafetensorsCheckpoint& checkpoint);
+
+// CPU reference dequantization: E2M1 * E4M3 block scale * F32 global scale.
+HostTensor decode_nvfp4_triplet_to_f32(const SafetensorsCheckpoint& checkpoint,
+                                       const Nvfp4Triplet& triplet);
+
+// Adopts a triplet into the packed runtime layout (DType::NVFP4, or
+// DType::NVFP4_SCALED when the global scale is not one) without expanding to F32.
+HostTensor pack_nvfp4_triplet_host(const SafetensorsCheckpoint& checkpoint,
+                                   const Nvfp4Triplet& triplet);
+
 }  // namespace fusionrt

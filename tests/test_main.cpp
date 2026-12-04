@@ -2,6 +2,7 @@
 #include "test_tier3_ngram.h"
 #include "test_global_expert_arena.h"
 #include "test_elastic_vmm_and_borrower.h"
+#include "test_nvfp4_safetensors_loader.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "test_qwen4exp_ops.h"
 #include "test_moe_device_dispatch.h"
@@ -83,6 +84,7 @@ int main(int argc, char** argv) {
         test_wave1_inputs();
         test_gdn_loader_shapes();
         test_safetensors_moe_attention();
+        test_nvfp4_safetensors_loader();
         test_block_diffusion_cpu();
         test_frontier_gguf();
         test_q2_k_format();
