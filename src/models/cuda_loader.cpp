@@ -29,6 +29,33 @@ using namespace model_io;
 
 namespace {
 
+// Large Safetensors MoE model (e.g. NVFP4 experts) whose dense / HC / head
+// weights are BF16: compress eligible dense 2D matrices to Q8_0 on load so the
+// freed VRAM becomes extra L1 expert slots. Requires an untied lm_head so the
+// token-embedding lookup table is never quantized.
+bool dense_q8_eligible(const LoadedModelRaw& raw) {
+    if (raw.lm_head_w.bytes().empty()) return false;  // tied embeddings: skip
+    int moe_layers = 0, experts = 0;
+    for (const auto& layer : raw.layers) {
+        if (layer.router_w.bytes().empty() || layer.router_w.desc.ndim < 1) continue;
+        ++moe_layers;
+        experts = std::max(experts, static_cast<int>(layer.router_w.desc.shape[0]));
+    }
+    return moe_layers >= 16 && experts >= 32;
+}
+
+// Sets the thread-local dense-compression policy for the duration of a load and
+// restores it on every exit path.
+struct DenseQ8Guard {
+    explicit DenseQ8Guard(const LoadedModelRaw& raw) : prev_(cuda_dense_q8_compression()) {
+        set_cuda_dense_q8_compression(prev_ || dense_q8_eligible(raw));
+    }
+    ~DenseQ8Guard() { set_cuda_dense_q8_compression(prev_); }
+    DenseQ8Guard(const DenseQ8Guard&) = delete;
+    DenseQ8Guard& operator=(const DenseQ8Guard&) = delete;
+    bool prev_;
+};
+
 // Q2_0 block layout: fp16 scale followed by 16 bytes of 2-bit ternary quants
 // (GGML ID 42, group 64). The codec reads (q + 1) & 3, so encode in that space.
 void quantize_row_q2_0_host(const float* src, uint8_t* dst, int64_t cols) {
@@ -98,8 +125,18 @@ Tensor upload_cuda_weight(CudaContext& ctx, CudaArena& arena, const HostTensor& 
 Tensor upload_cuda_matrix(CudaContext& ctx, CudaArena& arena, const HostTensor& src,
                           bool is_vocab_head = false, bool pack_native = false) {
     const auto dtype = cuda_matrix_dtype(ctx.cost_hardware(), src, is_vocab_head);
-    auto dst = dtype == src.desc.dtype ? upload_cuda_weight(ctx, arena, src) :
-                                       upload_cuda_weight(ctx, arena, repack_matrix_for_cuda(ctx.cpu_workers(), src, dtype));
+    Tensor dst;
+    if (dtype == src.desc.dtype) {
+        dst = upload_cuda_weight(ctx, arena, src);
+    } else if ((src.desc.dtype == DType::BF16 || src.desc.dtype == DType::F16 || src.desc.dtype == DType::F32) &&
+               (dtype == DType::Q8_A || dtype == DType::Q8_0 || dtype == DType::Q4_A ||
+                dtype == DType::Q4_0 || dtype == DType::Q2_K)) {
+        // Dense-compression path: quantize from the dequantized host copy rather
+        // than the block repack, which only understands already-quantized input.
+        dst = upload_cuda_weight(ctx, arena, quantize_host_matrix(to_f32_host(src), dtype));
+    } else {
+        dst = upload_cuda_weight(ctx, arena, repack_matrix_for_cuda(ctx.cpu_workers(), src, dtype));
+    }
     const auto panel_bytes = pack_native && !is_vocab_head ? cuda_mxfp4_panel_bytes(src) : 0;
     const auto aligned = detail::checked_align_up(arena.used(), size_t{256});
     if (panel_bytes && aligned <= arena.capacity() && panel_bytes <= arena.capacity() - aligned) {
@@ -241,8 +278,12 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
         layer.d_expert_to_slot = arena.alloc_tensor({experts}, DType::I32);
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(layer.d_expert_to_slot.ptr(), layer.expert_to_slot.data(),
             layer.d_expert_to_slot.nbytes(), cudaMemcpyHostToDevice, ctx.stream()));
-        if (layer.cfg.dynamic_cache && resident < experts)
+        if (layer.cfg.dynamic_cache && resident < experts) {
             layer.dynamic_cache = std::make_shared<MoeDynamicCache>(experts, slots);
+            // Batch admission swaps once every 4 decode steps instead of issuing a
+            // weight H2D on every layer of every single token (Fix 2B).
+            layer.dynamic_cache->set_adapt_interval(4);
+        }
     }
     const bool calibrate = layer.dynamic_cache && ctx.cost_hardware().pcie_h2d_gbps <= 0.0;
     using Clock = std::chrono::steady_clock;
@@ -521,8 +562,10 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             l2);
         if (lr.has_shared) {
             L.cfg.shared_intermediate_size = static_cast<int>(lr.shared_down.desc.shape[1]);
-            L.shared_gate_up_w = upload_cuda_weight(ctx, arena, lr.shared_gate_up);
-            L.shared_down_w = upload_cuda_weight(ctx, arena, lr.shared_down);
+            // Route the shared expert through upload_cuda_matrix so dense
+            // compression (Fix 4) prices and uploads it consistently.
+            L.shared_gate_up_w = upload_cuda_matrix(ctx, arena, lr.shared_gate_up, false, pack_native);
+            L.shared_down_w = upload_cuda_matrix(ctx, arena, lr.shared_down, false, pack_native);
         }
         moe_layers.push_back(std::move(L));
         return static_cast<int>(moe_layers.size() - 1);
@@ -927,6 +970,9 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
         return false;
     }
     if (!parse_safetensors_model_raw(path, max_seq_override, raw, err)) return false;
+    // Compress eligible BF16 dense/HC/head weights to Q8_0 for the whole load so
+    // placement budgeting and uploads agree and the freed VRAM becomes L1 slots.
+    const DenseQ8Guard dense_guard(raw);
     bool resize = false;
     auto& weights = select_load_arena(ctx, false, resize);
     const bool private_weights = &weights == &gguf_weights_;

@@ -1,5 +1,6 @@
 #include "epilogue_common.cuh"
 #include "elementwise_ops.h"
+#include "fusionrt/cuda_kernels.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -7,6 +8,16 @@
 namespace fusionrt::cuda_ops {
 
 namespace {
+
+// Publishes a monotonically increasing sequence value to host-mapped memory.
+// The system-scope fence makes the store visible to the spinning host thread.
+__global__ void k_moe_doorbell(unsigned int* word, unsigned int seq) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        __threadfence_system();
+        *reinterpret_cast<volatile unsigned int*>(word) = seq;
+        __threadfence_system();
+    }
+}
 
 __global__ void k_layernorm(const float* x, const float* weight, const float* bias, float* out,
                             int cols, float eps) {
@@ -573,6 +584,10 @@ void add_bias_f32(float* out, const float* bias, int rows, int cols, int stride,
 
 void add_residual_f32(const float* a, const float* b, float* out, int n, cudaStream_t stream) {
     k_add_residual_f32<<<(n + 255) / 256, 256, 0, stream>>>(a, b, out, n);
+}
+
+void moe_doorbell_signal(unsigned int* device_word, unsigned int seq, cudaStream_t stream) {
+    k_moe_doorbell<<<1, 1, 0, stream>>>(device_word, seq);
 }
 
 void argmax_f32(const float* x, int n, int32_t* out_idx, cudaStream_t stream,

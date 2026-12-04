@@ -20,6 +20,13 @@
 namespace fusionrt {
 using model_io::LoadedModelRaw;
 
+namespace {
+thread_local bool g_cuda_dense_q8 = false;
+}  // namespace
+
+void set_cuda_dense_q8_compression(bool enabled) { g_cuda_dense_q8 = enabled; }
+bool cuda_dense_q8_compression() { return g_cuda_dense_q8; }
+
 DType cuda_matrix_dtype(const CostHardware& hw, const HostTensor& t, bool is_vocab_head) {
     const auto& desc = t.desc;
     if (desc.ndim != 2 || !std::in_range<int>(desc.shape[0]) || !std::in_range<int>(desc.shape[1])) {
@@ -28,6 +35,15 @@ DType cuda_matrix_dtype(const CostHardware& hw, const HostTensor& t, bool is_voc
     const int rows = static_cast<int>(desc.shape[0]), cols = static_cast<int>(desc.shape[1]);
     // Q5 token lookups still consume the original GGUF layout.
     if (is_vocab_head && desc.dtype == DType::Q5_K) return desc.dtype;
+    // Compress large BF16 dense linears to 8-bit to free VRAM for L1 experts.
+    // Target Q8_A (the block-repacked Q8_0 the tuned decode/prefill kernels
+    // consume); the 256-column guard keeps small conv/kernel tensors (GDN conv,
+    // etc.) in their original layout, and only matrices that route through
+    // upload_cuda_matrix() reach here, so budget and upload stay in sync.
+    if (g_cuda_dense_q8 && desc.dtype == DType::BF16 && cols >= 256 && cols % 256 == 0 &&
+        !desc.hadamard_block && !t.hadamard_signs) {
+        return DType::Q8_A;
+    }
     const bool allow_q6_a = desc.dtype == DType::Q6_K && should_repack_q6_a(hw, rows, cols, is_vocab_head);
     return repack::repacked_dtype_for(desc.dtype, rows, cols, allow_q6_a);
 }

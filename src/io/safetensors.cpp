@@ -284,7 +284,11 @@ bool SafetensorsFile::load(const std::string& path, std::string* err) {
             e.name = key;
             e.dtype = info.dtype;
             const auto& dims = obj.at("shape").as_array();
-            const bool high_rank_sidecar = dims.size() > Tensor{}.shape.size();
+            const bool is_vision_sidecar =
+                key.starts_with("model.visual.") || key.starts_with("visual.") || key.starts_with("vision_tower.");
+            const bool high_rank_sidecar = dims.size() > Tensor{}.shape.size() && is_vision_sidecar;
+            if (dims.size() > Tensor{}.shape.size() && !high_rank_sidecar)
+                throw std::runtime_error("Invalid safetensors rank for " + key);
             if (dims.empty()) e.shape.push_back(1); // Scalar sidecars use the runtime's one-element view.
             uint64_t elements = 1;
             bool empty = false;

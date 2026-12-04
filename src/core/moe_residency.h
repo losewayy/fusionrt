@@ -69,7 +69,7 @@ public:
         : slot_to_expert_(slots.begin(), slots.end()), heat_(experts), decay_(std::exp2(-1.0 / half_life)) {}
 
     std::optional<Admission> observe(std::span<const int32_t> routes, std::span<const int32_t> expert_to_slot,
-        const CostHardware& hw, size_t expert_bytes, int weight_copies) {
+        const CostHardware& hw, size_t expert_bytes, int weight_copies, bool force = false) {
         if (admission_paused_) return {};
         for (auto& value : heat_) value *= decay_;
         int32_t candidate = -1;
@@ -79,7 +79,11 @@ public:
             if (expert_to_slot[expert] < 0 && (candidate < 0 || heat_[expert] > heat_[candidate]))
                 candidate = expert;
         }
-        if (candidate < 0) return {};
+        ++steps_;
+        // Amortize admission H2D across `adapt_every_` decode steps so a weight
+        // swap is not issued on every layer of every single token. `force` bypasses
+        // the gate for the one-shot post-prefill promotion burst.
+        if (candidate < 0 || (!force && adapt_every_ > 1 && steps_ % adapt_every_ != 0)) return {};
 
         int32_t victim = -1;
         for (const auto expert : slot_to_expert_) {
@@ -94,6 +98,24 @@ public:
             return {};
         return Admission{candidate, expert_to_slot[victim]};
     }
+
+    // Prefill-as-profiler: fold a prompt's routed expert ids into the heat map
+    // without scheduling a swap, then flag a one-shot promotion burst so the
+    // first decode tokens can pull the hottest prompt experts into L1 VRAM.
+    void warm(std::span<const int32_t> routes) {
+        for (auto& value : heat_) value *= decay_;
+        for (const auto expert : routes)
+            if (expert >= 0 && static_cast<size_t>(expert) < heat_.size()) ++heat_[expert];
+        pending_burst_ = true;
+    }
+
+    bool consume_prefill_burst() {
+        const bool burst = pending_burst_;
+        pending_burst_ = false;
+        return burst;
+    }
+
+    void set_adapt_interval(int tokens) { adapt_every_ = tokens > 0 ? tokens : 1; }
 
     void commit(Admission move, std::span<int32_t> expert_to_slot, size_t weight_bytes) {
         auto& expert = slot_to_expert_[move.slot];
@@ -113,6 +135,9 @@ private:
     std::vector<double> heat_;
     double decay_;
     bool admission_paused_ = false;
+    int adapt_every_ = 1;      // decode steps between physical weight swaps
+    uint64_t steps_ = 0;       // observe() ticks since construction
+    bool pending_burst_ = false;  // prefill warmed heat, promote on first decode
     uint64_t moves_ = 0, moved_bytes_ = 0;
 };
 

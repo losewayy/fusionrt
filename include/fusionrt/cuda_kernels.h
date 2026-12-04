@@ -128,6 +128,10 @@ void launch_mmq_calibration_candidate(DType type, unsigned id, const void* x_q8,
 void mmq_gated_q8_1(const void* x_q8, const void* w, DType weight_dtype, void* out_q8,
                      int M, int inter_dim, int K, bool geglu, cudaStream_t stream);
 void add_residual_f32(const float* a, const float* b, float* out, int n, cudaStream_t stream);
+// WDDM input handoff: a single thread publishes a monotonic sequence into
+// host-mapped pinned memory with a system-scope fence, so the host can spin on
+// the word instead of paying a kernel-mode cudaEventSynchronize per MoE layer.
+void moe_doorbell_signal(unsigned int* device_word, unsigned int seq, cudaStream_t stream);
 void add_bias_f32(float* out, const float* bias, int rows, int cols, int stride, cudaStream_t stream);
 void add_rmsnorm_f32(const float* a, const float* b, const float* norm_w,
                      float* res_out, float* norm_out, int rows, int cols, float eps, cudaStream_t stream);

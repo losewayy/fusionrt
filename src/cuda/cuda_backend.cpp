@@ -1,4 +1,5 @@
 #include "fusionrt/cuda_backend.h"
+#include "fusionrt/cuda_kernels.h"
 #include "fusionrt/nvfp4_ops.h"
 #include "fusionrt/weight_codec.h"
 #include "../core/cpu_moe.h"
@@ -6,10 +7,24 @@
 #include <atomic>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#define FUSIONRT_X86_PAUSE 1
+#endif
+
 namespace fusionrt {
+
+static inline void cpu_relax_pause() {
+#ifdef FUSIONRT_X86_PAUSE
+    _mm_pause();
+#else
+    std::this_thread::yield();
+#endif
+}
 
 static void check_cublas(cublasStatus_t status, const char* expr, const char* file, int line) {
     if (status != CUBLAS_STATUS_SUCCESS) {
@@ -742,6 +757,9 @@ void CudaContext::release_device_resources() noexcept {
     moe_window_.reset();  // drains its copy stream while the compute stream is alive
     if (stream_) (void)cudaStreamSynchronize(stream());
     if (moe_input_ready_) cudaEventDestroy(moe_input_ready_);
+    if (moe_doorbell_host_) { (void)cudaFreeHost(moe_doorbell_host_); moe_doorbell_host_ = nullptr; }
+    moe_doorbell_dev_ = nullptr;
+    moe_doorbell_seq_ = 0;
     if (l2_flush_buf_) cudaFree(l2_flush_buf_);
     scratch_arena_.release();
     weight_arena_.release();
@@ -778,6 +796,66 @@ bool CudaContext::grow_scratch_arena(size_t bytes) {
     } catch (const std::exception&) {
         if (previous) scratch_arena_.init(previous);
         return false;
+    }
+}
+
+bool CudaContext::ensure_moe_doorbell() {
+    if (moe_doorbell_host_) return true;
+    const auto device = activate();
+    (void)device;
+    void* host = nullptr;
+    if (cudaHostAlloc(&host, 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    void* dev = nullptr;
+    if (cudaHostGetDevicePointer(&dev, host, 0) != cudaSuccess || !dev) {
+        (void)cudaGetLastError();
+        (void)cudaFreeHost(host);
+        return false;
+    }
+    *static_cast<volatile unsigned int*>(host) = 0;
+    moe_doorbell_host_ = static_cast<unsigned int*>(host);
+    moe_doorbell_dev_ = static_cast<unsigned int*>(dev);
+    return true;
+}
+
+uint32_t CudaContext::publish_moe_input_ready(cudaStream_t stream) {
+    if (!moe_input_ready_)
+        FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&moe_input_ready_, cudaEventDisableTiming));
+    FUSIONRT_CUDA_CHECK(cudaEventRecord(moe_input_ready_, stream));
+    if (!ensure_moe_doorbell()) return 0;  // 0 => caller falls back to the event
+    const uint32_t seq = ++moe_doorbell_seq_;
+    cuda_ops::moe_doorbell_signal(moe_doorbell_dev_, seq, stream);
+    // Prompt WDDM submission so the doorbell kernel actually starts running.
+    (void)cudaStreamQuery(stream);
+    return seq;
+}
+
+void CudaContext::await_moe_input_ready(uint32_t seq) {
+    if (!moe_doorbell_host_ || seq == 0) {
+        FUSIONRT_CUDA_CHECK(cudaEventSynchronize(moe_input_ready_));
+        return;
+    }
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream(), &capture) != cudaSuccess ||
+        capture != cudaStreamCaptureStatusNone) {
+        // Never spin while capturing: the recorded event is the safe fallback.
+        (void)cudaGetLastError();
+        FUSIONRT_CUDA_CHECK(cudaEventSynchronize(moe_input_ready_));
+        return;
+    }
+    volatile unsigned int* word = moe_doorbell_host_;
+    uint64_t spins = 0;
+    while (*word < seq) {
+        cpu_relax_pause();
+        if ((++spins & 0x3FFu) == 0) {
+            (void)cudaStreamQuery(stream());
+            if (spins > (uint64_t{1} << 22)) {  // safety timeout ~ a few ms
+                FUSIONRT_CUDA_CHECK(cudaEventSynchronize(moe_input_ready_));
+                return;
+            }
+        }
     }
 }
 

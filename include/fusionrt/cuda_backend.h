@@ -208,6 +208,15 @@ public:
     void synchronize();
     float* moe_transfer_buffer(size_t bytes);
     cudaEvent_t moe_input_ready() const { return moe_input_ready_; }
+    // WDDM-fast MoE input handoff. publish_moe_input_ready() records the legacy
+    // event and, when a host-mapped doorbell is available, launches a 1-thread
+    // kernel that publishes a fresh sequence after the stream's D2H copy. The
+    // returned sequence is passed to await_moe_input_ready(), which spins on the
+    // mapped host word with a CPU pause (falling back to the event after a
+    // safety timeout or during graph capture) instead of a kernel-mode event
+    // wait on all ~40 layers of every decode token.
+    uint32_t publish_moe_input_ready(cudaStream_t stream);
+    void await_moe_input_ready(uint32_t seq);
     void submit_moe_gpu_work();
     CudaMoeTiming* moe_timing = nullptr;
     MoeRouteTrace* moe_route_trace = nullptr;
@@ -259,6 +268,7 @@ private:
     };
 
     void release_device_resources() noexcept;
+    bool ensure_moe_doorbell();
     CUcontext context_ = nullptr;
     uint64_t instance_id_ = 0;
     mutable std::recursive_mutex runtime_mutex_;
@@ -281,6 +291,9 @@ private:
     std::unique_ptr<float, decltype(&cudaFreeHost)> moe_transfer_{nullptr, cudaFreeHost};
     size_t moe_transfer_bytes_ = 0;
     cudaEvent_t moe_input_ready_ = nullptr;
+    unsigned int* moe_doorbell_host_ = nullptr;  // host-visible mapped word
+    unsigned int* moe_doorbell_dev_ = nullptr;   // device alias of the same word
+    uint32_t moe_doorbell_seq_ = 0;              // last issued sequence
     std::unique_ptr<CudaMoeWindow, void (*)(CudaMoeWindow*)> moe_window_{nullptr, +[](CudaMoeWindow*) {}};
     double moe_pcie_frac_ = -1.0;
     int cpu_threads_ = 0;

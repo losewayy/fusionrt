@@ -703,6 +703,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     float* host_weights = nullptr;
     int32_t* host_indices = nullptr;
     int32_t* streamed_slots = nullptr;
+    uint32_t input_doorbell_seq = 0;
     Tensor moe_out = cuda_scratch(ctx, {M, H});
     const int batch_min = cuda_mmq_prefill_min_rows(ctx);
     const auto supports_group = [](const Tensor& w) {
@@ -717,10 +718,26 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         allow_device_grouping = capture == cudaStreamCaptureStatusNone;
     }
     bool grouped_base = false, grouped_borrowed = false;
-    const size_t cold_stride = allow_grouped && use_fused ? streamed_expert_stride(*this, ctx, M, batch_min) : 0;
-    const int cold_cap = streamed_expert_capacity(*this, cold_stride);
     auto* moe_window = ctx.moe_window();
     const bool window_pool = cold_experts && moe_window && moe_window->enabled();
+    const size_t cold_stride = allow_grouped && use_fused ? streamed_expert_stride(*this, ctx, M, batch_min) : 0;
+    // Cross-layer prefill has no elastic window pool (window_pool_bytes == 0), so
+    // the legacy 16 MiB scratch cap streams only a couple of cold experts per
+    // layer and the rest fall back to CPU. When a long prompt has scratch
+    // headroom, raise the streaming budget so cold experts batch onto GPU MMQ in
+    // one sweep. stream_expert_groups() re-checks that the enlarged window still
+    // fits and cleanly declines, so this can never over-commit the arena.
+    size_t stream_budget = kStreamedExpertLegacyBudget;
+    if (cold_stride && !window_pool && M >= 64) {
+        const size_t used = arena.used();
+        const size_t capacity = arena.capacity();
+        const size_t output = static_cast<size_t>(M) * H * sizeof(float);
+        const size_t reserve = output + static_cast<size_t>(E) * sizeof(int32_t) + (size_t{32} << 20);
+        const size_t avail = capacity > used ? capacity - used : 0;
+        if (avail > reserve)
+            stream_budget = std::min((avail - reserve) / 2, size_t{256} << 20);
+    }
+    const int cold_cap = streamed_expert_capacity(*this, cold_stride, stream_budget);
     const bool full_window_stream = window_pool && cold_stride && M >= batch_min && !admit && route_pos < 0 &&
         moe_window->can_stream_full_layer(ctx, *this, M, batch_min, has_gpu_output);
     const bool full_window_decode = !full_window_stream && window_pool && packed_decode && !admit && route_pos < 0 &&
@@ -743,17 +760,17 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         if (cold_staging_bytes) streamed_slots = reinterpret_cast<int32_t*>(staging);
         if (admit) admission_staging = staging + cold_staging_bytes;
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(host_x, x_norm.ptr(), input_bytes, cudaMemcpyDeviceToHost, stream));
-        FUSIONRT_CUDA_CHECK(cudaEventRecord(ctx.moe_input_ready(), stream));
+        input_doorbell_seq = ctx.publish_moe_input_ready(stream);
         if (observed) observed->pcie_d2h_bytes = input_bytes;
     } else if (full_window && observed) {
         host_indices = reinterpret_cast<int32_t*>(ctx.moe_transfer_buffer(topk_idx.nbytes()));
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(host_indices, topk_idx.ptr(), topk_idx.nbytes(), cudaMemcpyDeviceToHost, stream));
-        FUSIONRT_CUDA_CHECK(cudaEventRecord(ctx.moe_input_ready(), stream));
+        input_doorbell_seq = ctx.publish_moe_input_ready(stream);
         observed->pcie_d2h_bytes = topk_idx.nbytes();
     } else if (observe_mapped_routes) {
         host_indices = reinterpret_cast<int32_t*>(ctx.moe_transfer_buffer(topk_idx.nbytes()));
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(host_indices, topk_idx.ptr(), topk_idx.nbytes(), cudaMemcpyDeviceToHost, stream));
-        FUSIONRT_CUDA_CHECK(cudaEventRecord(ctx.moe_input_ready(), stream));
+        input_doorbell_seq = ctx.publish_moe_input_ready(stream);
         observed->pcie_d2h_bytes = topk_idx.nbytes();
     } else if (route_pos >= 0) {
         auto* trace = ctx.moe_route_trace;
@@ -866,9 +883,14 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     } else if (host_x) {
         const bool measure = timing || observed;
         const auto wait_start = measure ? Clock::now() : Clock::time_point{};
-        // The event covers only the inputs. Hot and shared experts can run while the CPU works.
-        FUSIONRT_CUDA_CHECK(cudaEventSynchronize(ctx.moe_input_ready()));
+        // The doorbell covers only the inputs. Hot and shared experts can run while the CPU works.
+        ctx.await_moe_input_ready(input_doorbell_seq);
         const auto stage_start = measure ? Clock::now() : Clock::time_point{};
+        // Prefill-as-profiler: fold this prompt chunk's routed experts into the
+        // resident cache's heat so the first decode tokens can promote the
+        // hottest prompt experts into L1 VRAM before token #1.
+        if (dynamic_cache && M >= 32)
+            dynamic_cache->warm({host_indices, static_cast<size_t>(M) * static_cast<size_t>(K)});
         if (route_pos >= 0) ctx.moe_route_trace->record(model_layer_index, route_pos, M, K, host_indices);
         const bool calibrate = admit && ctx.cost_hardware().cpu_q4_gemv_gbps <= 0.0 && measured_cpu_gbps <= 0.0;
         if (window_pool && streamed_slots) {
@@ -929,7 +951,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     } else if (timing) timing->hot += M * K;
     if (observed) {
         if (host_indices) {
-            if (!cold_experts || full_window) FUSIONRT_CUDA_CHECK(cudaEventSynchronize(ctx.moe_input_ready()));
+            if (!cold_experts || full_window) ctx.await_moe_input_ready(input_doorbell_seq);
             for (int i = 0; i < M * K; ++i) {
                 const int slot = resident_expert_slot(host_indices[i], E, expert_to_slot);
                 if (slot < 0 || slot >= gpu_E) ++observed->cold_routes;
@@ -1023,24 +1045,49 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         auto hw = ctx.cost_hardware();
         if (hw.pcie_h2d_gbps <= 0.0) hw.pcie_h2d_gbps = measured_h2d_gbps;
         if (hw.cpu_q4_gemv_gbps <= 0.0) hw.cpu_q4_gemv_gbps = measured_cpu_gbps;
-        const auto move = dynamic_cache->observe({host_indices, static_cast<size_t>(K)}, expert_to_slot,
-                                                  hw, weight_bytes, gpu_up_w.data ? 3 : 2);
-        if (move) {
-            auto upload = [&](const HostTensor& source, const Tensor& dest) {
-                if (!dest.data) return;
-                const auto bytes = source.bytes();
-                const size_t unit = bytes.size() / E;
-                std::memcpy(admission_staging, bytes.data() + unit * move->expert, unit);
-                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dest.ptr<uint8_t>() + unit * move->slot,
+        // Zero-copy only when every source plane is already pinned (our L2 pinned
+        // RAM complement is): then the copy stream pulls the expert straight from
+        // host memory with no synchronous std::memcpy bounce on the CPU.
+        const bool zero_copy_host = cpu_gate_up_w.is_pinned() &&
+            (cpu_up_w.bytes().empty() || cpu_up_w.is_pinned()) && cpu_down_w.is_pinned();
+        // After prefill the heat map is warmed with the prompt's routing; burst
+        // the top hot experts into L1 on the first decode tokens (Fix 2C).
+        int budget_moves = 1;
+        bool force = false;
+        if (zero_copy_host && dynamic_cache->consume_prefill_burst()) {
+            budget_moves = 8;
+            force = true;
+        }
+        auto upload = [&](const HostTensor& source, const Tensor& dest, const MoeDynamicCache::Admission& move) {
+            if (!dest.data) return;
+            const auto bytes = source.bytes();
+            const size_t unit = bytes.size() / E;
+            const void* src = bytes.data() + unit * move.expert;
+            if (source.is_pinned()) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dest.ptr<uint8_t>() + unit * move.slot,
+                    src, unit, cudaMemcpyHostToDevice, stream));
+            } else {
+                std::memcpy(admission_staging, src, unit);
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dest.ptr<uint8_t>() + unit * move.slot,
                     admission_staging, unit, cudaMemcpyHostToDevice, stream));
                 admission_staging += unit;
-            };
+            }
+        };
+        int promoted = 0;
+        for (int i = 0; i < budget_moves; ++i) {
+            const auto move = dynamic_cache->observe({host_indices, static_cast<size_t>(K)}, expert_to_slot,
+                                                      hw, weight_bytes, gpu_up_w.data ? 3 : 2, force);
+            if (!move) break;
             // The current token's hot kernels precede the overwrite on this same stream.
-            upload(cpu_gate_up_w, gpu_gate_up_w);
-            upload(cpu_up_w, gpu_up_w);
-            upload(cpu_down_w, gpu_down_w);
-            if (observed) observed->pcie_h2d_bytes += weight_bytes + d_expert_to_slot.nbytes();
+            upload(cpu_gate_up_w, gpu_gate_up_w, *move);
+            upload(cpu_up_w, gpu_up_w, *move);
+            upload(cpu_down_w, gpu_down_w, *move);
             dynamic_cache->commit(*move, expert_to_slot, weight_bytes);
+            ++promoted;
+        }
+        if (promoted) {
+            if (observed) observed->pcie_h2d_bytes +=
+                static_cast<int64_t>(promoted) * weight_bytes + d_expert_to_slot.nbytes();
             std::memcpy(admission_staging, expert_to_slot.data(), d_expert_to_slot.nbytes());
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_expert_to_slot.ptr(), admission_staging,
                 d_expert_to_slot.nbytes(), cudaMemcpyHostToDevice, stream));
