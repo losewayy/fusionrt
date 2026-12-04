@@ -5,11 +5,13 @@
 #include "../cuda/epilogue/elementwise_ops.h"
 #include "../cuda/sequence/block_diffusion.h"
 #include "../core/cpu_moe.h"
+#include "cuda_weights.h"
 #include "../core/moe_residency.h"
 #include "../core/moe_route_trace.h"
 #include "fusionrt/weight_codec.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
+#include "../cuda/matmul/moe_device_dispatch.cuh"
 
 #include <chrono>
 #include <cstdlib>
@@ -59,6 +61,19 @@ static bool supports_codec_mmq_prefill(DType dtype) {
 
 bool supports_cuda_mmq_prefill(DType dtype) {
     return prefill_mmq(dtype) || supports_codec_mmq_prefill(dtype);
+}
+
+bool cuda_moe_device_codec_eligible(DType dtype) {
+    return cuda_ops::moe_device_planned_eligible(dtype);
+}
+
+void cuda_moe_device_sync_slots(CudaContext& ctx, CudaModelWeights& weights) {
+    weights.sync_moe_device_dispatch(ctx);
+}
+
+bool cuda_moe_device_plan(CudaContext& ctx, CudaModelWeights& weights, int layer,
+                          const int32_t* d_routed_ids, const float* d_routed_weights, int T, int K) {
+    return weights.moe_device_dispatch().launch(layer, d_routed_ids, d_routed_weights, T, K, ctx.stream());
 }
 
 void dispatch_q8_1_decode_rows(CudaContext& ctx, const void* q8, const Tensor& w, float* y,

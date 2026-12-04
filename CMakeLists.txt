@@ -164,6 +164,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/cuda/matmul/gemv_decode.cu
         src/cuda/matmul/mmq_prefill.cu
         src/cuda/matmul/moe_grouped_mmq.cu
+        src/cuda/matmul/moe_device_dispatch.cu
         src/cuda/matmul/dit_linear_ops.cu
         src/cuda/matmul/nvfp4_gemm.cu
         src/cuda/sequence/flash_attention.cu

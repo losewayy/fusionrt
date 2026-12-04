@@ -3,6 +3,7 @@
 #include "test_global_expert_arena.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "test_qwen4exp_ops.h"
+#include "test_moe_device_dispatch.h"
 #endif
 
 #include <iostream>
@@ -123,6 +124,8 @@ int main(int argc, char** argv) {
         test_repacked_quants(cuda_ctx);
         run_dit_ops_tests();
         run_nvfp4_ops_tests();
+        test_moe_device_dispatch(cuda_ctx);
+        test_hc8_gated_residual(cuda_ctx);
         test_cuda_wave2_prefill(cuda_ctx);
         test_cuda_sliding_window(cuda_ctx);
         test_cuda_gemma_epilogues(cuda_ctx);

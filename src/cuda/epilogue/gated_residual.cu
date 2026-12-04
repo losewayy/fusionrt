@@ -2,6 +2,7 @@
 #include "../cuda_common.cuh"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 
@@ -102,6 +103,35 @@ __global__ void k_gr_combine(const float* __restrict__ x_in, const float* __rest
     }
 }
 
+// One thread per (m, h): loads all S streams before writing, matching k_gr_combine
+// except that H_res is int8 with one fp16 scale per row.
+__global__ void k_gr_combine_hc8_elems(const float* __restrict__ x_in, const float* __restrict__ sublayer_out,
+                                       const int8_t* __restrict__ H_res_q, const uint16_t* __restrict__ H_res_scale,
+                                       const float* __restrict__ beta_post, float* __restrict__ x_out,
+                                       int M, int S, int H) {
+    const int64_t total = static_cast<int64_t>(M) * H;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        const int64_t m = idx / H;
+        const int64_t h = idx - m * H;
+        const float* xin = x_in + (m * S) * H + h;
+
+        float vals[kGRMaxStreams];
+        for (int s = 0; s < S; ++s) vals[s] = xin[static_cast<int64_t>(s) * H];
+
+        const float so = sublayer_out[m * H + h];
+        for (int s = 0; s < S; ++s) {
+            const int64_t row = m * S + s;
+            const float scale = half_bits_to_f32(H_res_scale[row]);
+            const int8_t* qrow = H_res_q + row * S;
+            float acc = 0.0f;
+            for (int j = 0; j < S; ++j) acc += (static_cast<float>(qrow[j]) * scale) * vals[j];
+            acc += beta_post[row] * so;
+            x_out[(m * S + s) * H + h] = acc;
+        }
+    }
+}
+
 // One thread per (m, h): reads only; never writes x_streams.
 __global__ void k_gr_final_mix(const float* __restrict__ x_streams, const float* __restrict__ final_w,
                                float* __restrict__ sample_hidden, int M, int S, int H) {
@@ -162,6 +192,54 @@ void gated_residual_combine_f32(const float* x_in, const float* sublayer_out,
     const int64_t count = static_cast<int64_t>(M) * H;
     const int blocks = gr_grid_blocks(count);
     k_gr_combine<<<blocks, kGRThreads, 0, stream>>>(x_in, sublayer_out, H_res, beta_post, x_out, M, S, H);
+}
+
+Hc8Rows hc8_quantize_rows(const float* values, int rows, int cols) {
+    if (rows < 0 || cols < 0) throw std::invalid_argument("hc8 quantization requires non-negative geometry");
+    if (rows > 0 && cols > 0 && !values) throw std::invalid_argument("hc8 quantization requires input");
+    Hc8Rows out;
+    out.rows = rows;
+    out.cols = cols;
+    out.q.assign(static_cast<size_t>(rows) * cols, 0);
+    out.scale.assign(static_cast<size_t>(rows), 0);
+    for (int r = 0; r < rows; ++r) {
+        const float* row = values + static_cast<size_t>(r) * cols;
+        float max_abs = 0.0f;
+        for (int c = 0; c < cols; ++c) max_abs = std::max(max_abs, std::fabs(row[c]));
+        const uint16_t scale_bits = fp32_to_fp16(max_abs / 127.0f);
+        out.scale[r] = scale_bits;
+        const float scale = fp16_to_fp32(scale_bits);
+        if (scale <= 0.0f) continue;
+        int8_t* qrow = out.q.data() + static_cast<size_t>(r) * cols;
+        for (int c = 0; c < cols; ++c) {
+            const float scaled = row[c] / scale;
+            const int quant = std::clamp(static_cast<int>(std::lround(scaled)), -127, 127);
+            qrow[c] = static_cast<int8_t>(quant);
+        }
+    }
+    return out;
+}
+
+void hc8_dequantize_row(const Hc8Rows& weights, int row, float* out) {
+    if (row < 0 || row >= weights.rows || !out)
+        throw std::invalid_argument("hc8 read requires a valid row and output");
+    const float scale = fp16_to_fp32(weights.scale[row]);
+    const int8_t* qrow = weights.q.data() + static_cast<size_t>(row) * weights.cols;
+    for (int c = 0; c < weights.cols; ++c) out[c] = static_cast<float>(qrow[c]) * scale;
+}
+
+void gated_residual_combine_hc8_f32(const float* x_in, const float* sublayer_out,
+                                    const int8_t* H_res_q, const uint16_t* H_res_scale,
+                                    const float* beta_post, float* x_out,
+                                    int M, int S, int H, cudaStream_t stream) {
+    if (M == 0) return;
+    check_streams_geometry(M, S, H);
+    if (!x_in || !sublayer_out || !H_res_q || !H_res_scale || !beta_post || !x_out)
+        throw std::invalid_argument("hc8 gated residual combine requires all buffers");
+    const int64_t count = static_cast<int64_t>(M) * H;
+    const int blocks = gr_grid_blocks(count);
+    k_gr_combine_hc8_elems<<<blocks, kGRThreads, 0, stream>>>(x_in, sublayer_out, H_res_q, H_res_scale,
+                                                              beta_post, x_out, M, S, H);
 }
 
 void gated_residual_final_mix_f32(const float* x_streams, const float* final_w,

@@ -100,6 +100,8 @@ struct MoEConfig {
     std::string heat_profile;      // .fprof heat profile loaded/saved by placement
     int vram_reserve_mib = 400;    // explicit VRAM reserve kept outside the expert pool
     int ram_reserve_mib = 2048;    // host RAM reserve kept outside the L2 complement
+    // Compact Q2_0 MTP draft head instead of the default Q4_0 retarget.
+    bool mtp_draft_q2 = false;
 };
 
 // Same-position preview followed by causal replay for each completed block.
@@ -144,6 +146,9 @@ struct Qwen4ExpConfig {
     DType ple_table_dtype = DType::IQ4_NL;
     std::string ngram_table_path{}; // split shard or sidecar file for n-gram PLE table
     size_t ngram_ram_budget_bytes = 256ull * 1024 * 1024;
+    // Optional int8 Hyper-Connection residual weights (int8_t + per-row fp16 scale).
+    // Off by default so exact FP32 HC parity tests keep their reference path.
+    bool hc8 = false;
 
     bool enabled() const { return residual_streams > 1 && hc_low_rank > 0; }
     bool has_ple() const { return !ple_layers.empty() && ple_head_dim > 0 && !ngram_table_path.empty(); }

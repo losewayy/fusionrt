@@ -29,6 +29,28 @@ using namespace model_io;
 
 namespace {
 
+// Q2_0 block layout: fp16 scale followed by 16 bytes of 2-bit ternary quants
+// (GGML ID 42, group 64). The codec reads (q + 1) & 3, so encode in that space.
+void quantize_row_q2_0_host(const float* src, uint8_t* dst, int64_t cols) {
+    constexpr int64_t block = 64;
+    for (int64_t base = 0; base < cols; base += block) {
+        float max_abs = 0.0f;
+        for (int64_t i = 0; i < block; ++i) max_abs = std::max(max_abs, std::fabs(src[base + i]));
+        const uint16_t scale_bits = fp32_to_fp16(max_abs);
+        std::memcpy(dst, &scale_bits, sizeof(scale_bits));
+        std::memset(dst + 2, 0, 16);
+        const float scale = fp16_to_fp32(scale_bits);
+        if (scale > 0.0f) {
+            for (int64_t i = 0; i < block; ++i) {
+                const long quant = std::lround(src[base + i] / scale);
+                const uint8_t packed = static_cast<uint8_t>(std::clamp<long>(quant, -1, 1) + 1);
+                dst[2 + i / 4] |= static_cast<uint8_t>(packed << (2 * (i % 4)));
+            }
+        }
+        dst += 18;
+    }
+}
+
 HostTensor repack_matrix_for_cuda(CpuWorkers& workers, const HostTensor& src, DType dtype) {
     auto dst = HostTensor::create({src.desc.shape[0], src.desc.shape[1]}, dtype);
     dst.desc.name = src.desc.name;
@@ -651,6 +673,18 @@ void CudaModelWeights::set_moe_gpu_experts(int count) {
     moe_gpu_experts_override_ = count;
 }
 
+void CudaModelWeights::sync_moe_device_dispatch(CudaContext& ctx) {
+    if (!global_expert_arena_ || !global_expert_arena_->initialized()) {
+        moe_dispatch_.release();
+        return;
+    }
+    const auto& arena = *global_expert_arena_;
+    if (!moe_dispatch_.init(arena.total_experts(), arena.experts_per_layer(), cuda_ops::kMoeMaxTopK,
+                            ctx.stream()))
+        return;
+    moe_dispatch_.sync_slot_map(arena.slot_map().data(), ctx.stream());
+}
+
 CudaArena& CudaModelWeights::select_load_arena(CudaContext& ctx, bool private_weights, bool& resize) {
     auto& arena = ctx.weight_arena();
     const auto owner = ctx.weight_arena_owner_.lock();
@@ -684,6 +718,8 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     raw.cfg.moe.heat_profile = cfg_.moe.heat_profile;
     raw.cfg.moe.vram_reserve_mib = cfg_.moe.vram_reserve_mib;
     raw.cfg.moe.ram_reserve_mib = cfg_.moe.ram_reserve_mib;
+    raw.cfg.moe.mtp_draft_q2 = cfg_.moe.mtp_draft_q2;
+    raw.cfg.qwen4exp.hc8 = cfg_.qwen4exp.hc8;
     if (raw.cfg.qwen4exp.ngram_table_path.empty())
         raw.cfg.qwen4exp.ngram_table_path = cfg_.qwen4exp.ngram_table_path;
     DType kv_dtype;
@@ -751,15 +787,22 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
             const auto head_dtype = head_raw.desc.dtype;
             const double bpw = 8.0 * dtype_type_size(head_dtype) / dtype_block_size(head_dtype);
             const int64_t rows = head_raw.desc.shape[0], cols = head_raw.desc.shape[1];
-            const size_t q4_bytes = static_cast<size_t>(rows) * (static_cast<size_t>(cols) / 32) * dtype_type_size(DType::Q4_0);
+            const DType draft_dtype = cfg_.moe.mtp_draft_q2 ? DType::Q2_0 : DType::Q4_0;
+            const int64_t draft_block = static_cast<int64_t>(dtype_block_size(draft_dtype));
+            const double draft_bpw = 8.0 * dtype_type_size(draft_dtype) / draft_block;
+            const size_t draft_bytes = static_cast<size_t>(rows) *
+                (static_cast<size_t>(cols) / static_cast<size_t>(draft_block)) * dtype_type_size(draft_dtype);
             const size_t aligned_used = detail::checked_align_up(weights.used(), size_t{256});
-            const bool eligible = bpw > 4.5 &&
+            // Keep the historical Q4_0 gate bit-for-bit; the Q2_0 option admits
+            // heavier heads because the compact target is genuinely smaller.
+            const double min_bpw = cfg_.moe.mtp_draft_q2 ? draft_bpw + 0.25 : 4.5;
+            const bool eligible = cols > 0 && cols % draft_block == 0 && bpw > min_bpw &&
                 (mtp_draft_head_mode_ == 2 || !streams_weights()) &&
-                aligned_used <= weights.capacity() && q4_bytes <= weights.capacity() - aligned_used;
+                aligned_used <= weights.capacity() && draft_bytes <= weights.capacity() - aligned_used;
             if (eligible) {
-                auto q4 = HostTensor::create({rows, cols}, DType::Q4_0);
-                auto f32 = HostTensor::create({1, cols}, DType::F32);
+                auto draft = HostTensor::create({rows, cols}, draft_dtype);
                 const size_t src_row_bytes = row_nbytes(head_dtype, cols);
+                const size_t dst_row_bytes = row_nbytes(draft_dtype, cols);
                 auto& workers = ctx.cpu_workers();
                 workers.run(rows, [&](int64_t first, int64_t last) {
                     std::vector<float> buf(cols);
@@ -775,13 +818,16 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
                             case DType::Q4_K: dequantize_row_q4_k(reinterpret_cast<const BlockQ4_K*>(src), buf.data(), cols); break;
                             default: return;
                         }
-                        quantize_row_q4_0(buf.data(), reinterpret_cast<BlockQ4_0*>(
-                            q4.storage.data() + r * dtype_type_size(DType::Q4_0) * (cols / 32)), cols);
+                        auto* dst = draft.storage.data() + r * dst_row_bytes;
+                        if (draft_dtype == DType::Q2_0)
+                            quantize_row_q2_0_host(buf.data(), dst, cols);
+                        else
+                            quantize_row_q4_0(buf.data(), reinterpret_cast<BlockQ4_0*>(dst), cols);
                     }
                 });
-                mtp_.draft_head_q4 = upload_cuda_weight(ctx, weights, q4);
-                std::clog << "MTP draft head Q4_0 quantized (" << rows << "x" << cols
-                          << ", " << bpw << " -> 4.5 bpw)\n";
+                mtp_.draft_head_q4 = upload_cuda_weight(ctx, weights, draft);
+                std::clog << "MTP draft head " << dtype_name(draft_dtype) << " quantized ("
+                          << rows << "x" << cols << ", " << bpw << " -> " << draft_bpw << " bpw)\n";
             }
         }
     }
@@ -792,6 +838,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     if (!private_weights && resize) ctx.owned_weight_end_ = weights.used();
     placement_ = weight_placement.report;
     if (auto* w = ctx.moe_window(); w && w->enabled()) w->register_layers(ctx, moe_layers_);
+    sync_moe_device_dispatch(ctx);
     return true;
 }
 
@@ -813,6 +860,8 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     raw.cfg.moe.heat_profile = cfg_.moe.heat_profile;
     raw.cfg.moe.vram_reserve_mib = cfg_.moe.vram_reserve_mib;
     raw.cfg.moe.ram_reserve_mib = cfg_.moe.ram_reserve_mib;
+    raw.cfg.moe.mtp_draft_q2 = cfg_.moe.mtp_draft_q2;
+    raw.cfg.qwen4exp.hc8 = cfg_.qwen4exp.hc8;
     if (raw.cfg.qwen4exp.ngram_table_path.empty())
         raw.cfg.qwen4exp.ngram_table_path = cfg_.qwen4exp.ngram_table_path;
     DType kv_dtype;
@@ -857,6 +906,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     if (!private_weights && resize) ctx.owned_weight_end_ = weights.used();
     placement_ = weight_placement.report;
     if (auto* w = ctx.moe_window(); w && w->enabled()) w->register_layers(ctx, moe_layers_);
+    sync_moe_device_dispatch(ctx);
     return true;
 }
 

@@ -7,6 +7,8 @@
 #include "../core/global_expert_arena.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
+#include "../cuda/matmul/moe_device_dispatch.cuh"
+
 namespace fusionrt {
 
 class Qwen4PleTable;
@@ -96,6 +98,10 @@ public:
     const auto& moe_layers() const { return moe_layers_; }
     const std::shared_ptr<GlobalExpertArena>& global_expert_arena() const { return global_expert_arena_; }
     const CudaQwen4ExpWeights& qwen4exp() const { return qwen4exp_; }
+    // Device-planned zero-doorbell MoE state, mirrored from the global arena.
+    cuda_ops::MoeDeviceDispatchState& moe_device_dispatch() { return moe_dispatch_; }
+    const cuda_ops::MoeDeviceDispatchState& moe_device_dispatch() const { return moe_dispatch_; }
+    void sync_moe_device_dispatch(CudaContext&);
     std::span<CudaSparseMoELayer> borrowable_experts() { return moe_layers_; }
     const auto& raw_ir() const { return raw_ir_graph_; }
     const auto& fused_ir() const { return fused_ir_graph_; }
@@ -126,6 +132,7 @@ private:
     std::vector<CudaGatedDeltaNetLayer> gdn_layers_;
     std::vector<CudaSparseMoELayer> moe_layers_;
     std::shared_ptr<GlobalExpertArena> global_expert_arena_;
+    cuda_ops::MoeDeviceDispatchState moe_dispatch_;
     CudaQwen4ExpWeights qwen4exp_;
     NativeMtp mtp_;
     MiniGraph raw_ir_graph_, fused_ir_graph_, preview_ir_graph_, preview_fused_ir_graph_;

@@ -2,6 +2,11 @@
 #ifdef FUSIONRT_ENABLE_CUDA
 #include <cuda_runtime_api.h>
 
+#include <cstdint>
+#include <vector>
+
+#include "fusionrt/types.h"
+
 namespace fusionrt::cuda_ops {
 
 // 1. Expand single embedding stream x_in[M, H] -> S-stream residual x_streams[M, S, H]
@@ -76,6 +81,32 @@ void ple_dilated_conv1d_silu_add_f32(const float* x_norm, const float* conv_w, f
 //    -> out[M * hc, 2 * H] where row (m*hc + c) is [e_norm[m, 0..H-1], h_norm[m, c, 0..H-1]].
 void mtp_hc_concat_f32(const float* e_norm, const float* h_norm, float* out,
                        int M, int hc, int H, cudaStream_t stream);
+
+// hc8: symmetric int8 Hyper-Connection weights with one fp16 scale per row.
+// The layout is interchangeable with the FP32 gated-residual inputs, so the
+// compact path never changes the surrounding residual-stream math.
+struct Hc8Rows {
+    std::vector<int8_t> q;        // rows * cols, row-major
+    std::vector<uint16_t> scale;  // rows fp16 scales
+    int rows = 0;
+    int cols = 0;
+};
+
+inline float hc8_value(int8_t quant, uint16_t scale_bits) {
+    return static_cast<float>(quant) * fp16_to_fp32(scale_bits);
+}
+
+// Host-side quantize/read primitives (used by the loader and differential tests).
+Hc8Rows hc8_quantize_rows(const float* values, int rows, int cols);
+void hc8_dequantize_row(const Hc8Rows& weights, int row, float* out);
+
+// Fused hc8 gated-residual combine, numerically matching gated_residual_combine_f32:
+//   x_out[m, s, h] = sum_j hc8(H_res[m, s, j]) * x_in[m, j, h] + beta_post[m, s] * sublayer_out[m, h]
+// Requires S <= 8; x_out may alias x_in (all S source streams load first).
+void gated_residual_combine_hc8_f32(const float* x_in, const float* sublayer_out,
+                                    const int8_t* H_res_q, const uint16_t* H_res_scale,
+                                    const float* beta_post, float* x_out,
+                                    int M, int S, int H, cudaStream_t stream);
 
 }  // namespace fusionrt::cuda_ops
 #endif

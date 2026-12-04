@@ -35,6 +35,16 @@ void dispatch_q8_1_decode_rows(CudaContext&, const void* q8, const Tensor& weigh
 bool use_codec_mmq(const CudaContext& ctx, int rows, bool allow_prefill);
 bool use_batched_q8_1(const CudaContext& ctx, const Tensor& w, int rows, int cols, bool use_fused, bool verify);
 bool use_hadamard_q8_1(const CudaContext& ctx, const Tensor& w, int rows, bool use_fused, bool verify);
+
+class CudaModelWeights;
+// Device-planned zero-doorbell MoE hooks. `moe_device_codec_eligible` is the
+// format-polymorphic gate (Q4_K/Q4_0/IQ4_XS/MXFP4/NVFP4) shared by every
+// model family; the other two mirror the arena slot map and launch a plan.
+bool cuda_moe_device_codec_eligible(DType dtype);
+void cuda_moe_device_sync_slots(CudaContext& ctx, CudaModelWeights& weights);
+bool cuda_moe_device_plan(CudaContext& ctx, CudaModelWeights& weights, int layer,
+                          const int32_t* d_routed_ids, const float* d_routed_weights,
+                          int T, int K);
 void dispatch_linear(CudaContext& ctx, const float* x, const Tensor& w, float* y, int M, int N, int K,
                      bool use_fused, bool verify = false, CudaLinearObservation* observed = nullptr,
                      bool independent_decode = false);
