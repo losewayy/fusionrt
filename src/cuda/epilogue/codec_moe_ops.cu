@@ -630,13 +630,16 @@ __global__ void k_embed_lookup_repacked_f32(const Block* __restrict__ table,
     out[index] = val;
 }
 
+template<bool ExactReciprocal = false>
 __device__ __forceinline__ void store_q8_1x4(float4 v, BlockQ8_1* out) {
     const int lane = threadIdx.x & 31;
     const unsigned group = 0xffu << (lane & ~7);
     const int local = max(max(__float_as_int(fabsf(v.x)), __float_as_int(fabsf(v.y))),
                           max(__float_as_int(fabsf(v.z)), __float_as_int(fabsf(v.w))));
     const float amax = __int_as_float(__reduce_max_sync(group, local));
-    const float mul = amax > 0.0f ? __fdividef(127.0f, amax) : 0.0f;
+    const float mul = amax > 0.0f
+        ? (ExactReciprocal ? __fdiv_rn(127.0f, amax) : __fdividef(127.0f, amax))
+        : 0.0f;
     const int x = __float2int_rn(v.x * mul), y = __float2int_rn(v.y * mul);
     const int z = __float2int_rn(v.z * mul), w = __float2int_rn(v.w * mul);
     out->qs[lane & 7] = (x & 255u) | ((y & 255u) << 8) | ((z & 255u) << 16) | ((w & 255u) << 24);
@@ -667,7 +670,7 @@ __device__ __forceinline__ float4 quant_residual(const float* x, const float* re
     return v;
 }
 
-template<bool Aligned, bool Normalize>
+template<bool Aligned, bool Normalize, bool ExactReciprocal = false>
 __device__ __forceinline__ void emit_quant_x(float4 v, const float* norm, float* res_out,
                                              BlockQ8_1* out, int i, float inv) {
     if (res_out) {
@@ -683,7 +686,7 @@ __device__ __forceinline__ void emit_quant_x(float4 v, const float* norm, float*
         const float4 w = load_quant_input<Aligned>(norm, i);
         v = make_float4(v.x * inv * w.x, v.y * inv * w.y, v.z * inv * w.z, v.w * inv * w.w);
     }
-    store_q8_1x4(v, out + i / 8);
+    store_q8_1x4<ExactReciprocal>(v, out + i / 8);
 }
 
 // Keep the 256-thread RMS reduction and the order within each float4.
@@ -759,14 +762,15 @@ __global__ void k_quantize_x_q8_1_decode_norm(const float* x, const float* res_b
     }
 }
 
-template<bool Aligned>
+template<bool Aligned, bool ExactReciprocal>
 __global__ void k_quantize_x_q8_1_pointwise(const float* x, const float* res, float* res_out,
                                             BlockQ8_1* out, int K, bool add_zero) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= K / 4) return;
     const auto row = static_cast<int64_t>(blockIdx.y) * K;
     const float4 v = quant_residual<Aligned>(x + row, res ? res + row : nullptr, i, add_zero);
-    emit_quant_x<Aligned, false>(v, nullptr, res_out ? res_out + row : nullptr, out + row / 32, i, 1.f);
+    emit_quant_x<Aligned, false, ExactReciprocal>(
+        v, nullptr, res_out ? res_out + row : nullptr, out + row / 32, i, 1.f);
 }
 
 template<bool Aligned>
@@ -827,6 +831,7 @@ void gemma_ple_gate_q8_1(const float* gate, const float* inputs, void* out,
         k_ple_gate_q8_1<false><<<grid, threads, 0, stream>>>(gate, inputs, static_cast<BlockQ8_1*>(out), width, input_stride);
 }
 
+template<bool ExactReciprocal = false>
 static void quantize_x_q8_1_impl(const float* x, const float* res_b, const float* norm_w, float* res_out,
                                  void* q8_out, int M, int K, float eps, cudaStream_t stream, bool decode_rows) {
     auto* out = static_cast<BlockQ8_1*>(q8_out);
@@ -853,7 +858,7 @@ static void quantize_x_q8_1_impl(const float* x, const float* res_b, const float
             for (int first = 0; first < M;) {
                 const int rows = std::min(65535, M - first);
                 const auto offset = static_cast<int64_t>(first) * K;
-                k_quantize_x_q8_1_pointwise<Aligned><<<dim3(tiles, rows), threads, 0, stream>>>(
+                k_quantize_x_q8_1_pointwise<Aligned, ExactReciprocal><<<dim3(tiles, rows), threads, 0, stream>>>(
                     x + offset, res_b ? res_b + offset : nullptr, res_out ? res_out + offset : nullptr,
                     out + offset / 32, K, add_zero);
                 first += rows;
@@ -1238,12 +1243,14 @@ void moe_indexed_swiglu_gemv(
             auto rewind = arena->scoped_rewind();
             void* x_q8 = arena->alloc(x_q8_bytes);
             void* inter_q8 = arena->alloc(inter_q8_bytes);
-            quantize_x_q8_1(x, nullptr, nullptr, nullptr, x_q8, rows, hidden, 0.0f, stream);
+            // Mixed execution must round the reciprocal the same way as the CPU expert.
+            quantize_x_q8_1_impl<true>(x, nullptr, nullptr, nullptr, x_q8, rows, hidden, 0.0f, stream, false);
             dispatch_moe_gate_up_q8_1(gate_type, static_cast<const BlockQ8_1*>(x_q8), topk_idx,
                 static_cast<const uint8_t*>(gate_w), static_cast<const uint8_t*>(up_w), scratch_inter,
                 hidden, inter, top_k, resident, first_expert, geglu, gate_scale, up_scale,
                 expert_to_slot, rows, stream);
-            quantize_x_q8_1(scratch_inter, nullptr, nullptr, nullptr, inter_q8, rows * top_k, inter, 0.0f, stream);
+            quantize_x_q8_1_impl<true>(
+                scratch_inter, nullptr, nullptr, nullptr, inter_q8, rows * top_k, inter, 0.0f, stream, false);
             dispatch_moe_down_q8_1(down_type, static_cast<const BlockQ8_1*>(inter_q8), topk_idx,
                 static_cast<const uint8_t*>(down_w), topk_weight, out,
                 hidden, inter, top_k, resident, first_expert, expert_to_slot, rows, stream);

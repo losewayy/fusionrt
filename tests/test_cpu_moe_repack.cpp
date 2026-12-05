@@ -6,6 +6,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <random>
@@ -282,6 +283,43 @@ void test_decode_pipeline(std::mt19937& rng) {
     }
 }
 
+void test_native_q8_1_moe(CpuWorkers& workers) {
+    constexpr int width = 256;
+    HostTensor gate({1, width, width}, DType::Q4_K);
+    HostTensor down({1, width, width}, DType::Q4_K);
+    auto select_group = [](HostTensor& plane, int row, bool second_group) {
+        BlockQ4_K block{};
+        block.d = fp32_to_fp16(1.f);
+        block.scales[second_group ? 1 : 0] = 1;
+        block.qs[0] = second_group ? 16 : 1;
+        std::memcpy(plane.storage.data() + row * sizeof(block), &block, sizeof(block));
+    };
+    select_group(gate, 0, false);
+    select_group(gate, 32, true);
+    select_group(down, 0, true);
+
+    std::array<float, 2 * width> input{}, output{};
+    std::array<int32_t, 2> ids{};
+    std::array<float, 2> route_weights{1.f, 1.f};
+    for (int r = 0; r < 2; ++r) {
+        // The outlier is in another group, for both the input and the SwiGLU output.
+        input[r * width] = 128.f;
+        input[r * width + 32] = (r + 1) * 0.125f;
+    }
+    CpuMoeWorkspace scratch;
+    for (int rows : {1, 2}) {
+        const int count = cpu_moe_accumulate_layer(&workers, scratch, gate, gate, down, ids.data(),
+            route_weights.data(), 0, 0, rows, 1, input.data(), output.data(), CpuMoeMode::ParallelQ8_1);
+        require(count == rows, "missing native K cold expert");
+        for (int r = 0; r < rows; ++r) {
+            const float x = input[r * width + 32];
+            const float ref = x * x / (1.f + std::exp(-x));
+            require(std::abs(output[r * width] - ref) < 1e-6f,
+                    "native K mixed MoE must quantize each 32-value input and SwiGLU group independently");
+        }
+    }
+}
+
 void test_crossover() {
     CpuMoeRepackedMatrix plane;
     plane.prefill_ns = {6., 8., 11., 13.};
@@ -364,6 +402,7 @@ int main(int argc, char** argv) {
             for (int cols : {256, 768, 2048}) test_dots(workers, rng, type, cols);
             test_gemm(workers, rng, type);
         }
+        test_native_q8_1_moe(workers);
         test_crossover();
         test_decode_pipeline(rng);
         test_layer(workers, rng, true, false);

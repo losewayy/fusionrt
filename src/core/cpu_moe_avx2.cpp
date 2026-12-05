@@ -360,7 +360,9 @@ CpuMoeF32Rows cpu_moe_avx2_f32_rows(DType dtype) {
 
 CpuMoeQ8SmallDot cpu_moe_avx2_basis_q8_dot(DType dtype) {
 #ifdef __AVX2__
-    return visit_slow_basis(dtype, []<DType Type> { return cpu_moe_x86::basis_q8_dot<Type, false>; });
+    const auto visit = []<DType Type> { return cpu_moe_x86::basis_q8_dot<Type, false>; };
+    if (const auto dot = visit_native_moe_q8_1(dtype, visit)) return dot;
+    return visit_slow_basis(dtype, visit);
 #else
     (void)dtype;
     return nullptr;
@@ -370,7 +372,9 @@ CpuMoeQ8SmallDot cpu_moe_avx2_basis_q8_dot(DType dtype) {
 CpuMoeQ8SmallRows cpu_moe_avx2_basis_q8_rows(DType dtype) {
 #ifdef __AVX2__
     if (dtype == DType::Q8_0) return cpu_moe_x86::basis_q8_dispatch<DType::Q8_0, false>;
-    return visit_slow_basis(dtype, []<DType Type> { return cpu_moe_x86::basis_q8_dispatch<Type, false>; });
+    const auto visit = []<DType Type> { return cpu_moe_x86::basis_q8_dispatch<Type, false>; };
+    if (const auto rows = visit_native_moe_q8_1(dtype, visit)) return rows;
+    return visit_slow_basis(dtype, visit);
 #else
     (void)dtype;
     return nullptr;
@@ -439,7 +443,7 @@ void cpu_moe_avx2_quantize_q8(const float* input, CpuQ8K* output, int cols) {
 #endif
 }
 
-void cpu_moe_avx2_quantize_q8_small(const float* input, CpuQ8Small* output, int cols) {
+void cpu_moe_avx2_quantize_q8_small(const float* input, CpuQ8Small* output, int cols, bool match_q8_1) {
 #ifdef __AVX2__
     const auto abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
     const auto infinity = _mm256_castsi256_ps(_mm256_set1_epi32(0x7f800000));
@@ -458,7 +462,7 @@ void cpu_moe_avx2_quantize_q8_small(const float* input, CpuQ8Small* output, int 
         peak = _mm_max_ss(peak, _mm_shuffle_ps(peak, peak, _MM_SHUFFLE(0, 0, 0, 1)));
         const float max = _mm_cvtss_f32(peak);
         const float inv = max > 0.f ? 127.0f / max : 0.f;
-        block.scale = max / 127.0f;
+        block.scale = match_q8_1 ? max * (1.0f / 127.0f) : max / 127.0f;
         // A tiny finite peak can overflow its reciprocal even though x / peak is bounded.
         const auto q = [&](auto x) {
             const auto scaled = std::isfinite(inv) ? _mm256_mul_ps(x, _mm256_set1_ps(inv)) :
@@ -473,7 +477,7 @@ void cpu_moe_avx2_quantize_q8_small(const float* input, CpuQ8Small* output, int 
         block.sum = static_cast<int16_t>(sum_i32(_mm256_madd_epi16(pair, _mm256_set1_epi16(1))));
     }
 #else
-    (void)input; (void)output; (void)cols;
+    (void)input; (void)output; (void)cols; (void)match_q8_1;
 #endif
 }
 

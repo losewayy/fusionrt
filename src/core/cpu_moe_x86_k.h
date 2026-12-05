@@ -44,11 +44,14 @@ struct Q4KScales {
     int min(int part) const { return ((part < 4 ? min0 : min1) >> ((part % 4) * 8)) & 63; }
 };
 
-inline QuantGroup group(const BlockQ4_K& w, int part, const Q4KScales& meta) {
+inline __m256i q4_k_codes(const BlockQ4_K& w, int part) {
     const auto packed = load_bytes(w.qs + part / 2 * 32);
-    const auto q = _mm256_and_si256(part & 1 ? _mm256_srli_epi16(packed, 4) : packed, _mm256_set1_epi8(15));
+    return _mm256_and_si256(part & 1 ? _mm256_srli_epi16(packed, 4) : packed, _mm256_set1_epi8(15));
+}
+
+inline QuantGroup group(const BlockQ4_K& w, int part, const Q4KScales& meta) {
     const auto bias = meta.min(part);
-    return {q, _mm256_set1_epi32(meta.scale(part)), bias, bias};
+    return {q4_k_codes(w, part), _mm256_set1_epi32(meta.scale(part)), bias, bias};
 }
 
 inline QuantGroup group(const BlockQ5_K& w, int part) {
@@ -232,6 +235,19 @@ __m128i basis16(const uint8_t* w, int first) {
                             static_cast<int32_t>(Basis::decode_word(w, word + 2)),
                             static_cast<int32_t>(Basis::decode_word(w, word + 3)));
     }
+}
+
+template<DType Type>
+__m256i basis32(const uint8_t* w, int first) {
+    if constexpr (Type == DType::Q4_K)
+        return q4_k_codes(*reinterpret_cast<const BlockQ4_K*>(w), first / 32);
+    else if constexpr (Type == DType::Q5_K)
+        return group(*reinterpret_cast<const BlockQ5_K*>(w), first / 32).values;
+    else if constexpr (Type == DType::Q6_K)
+        return _mm256_sub_epi8(group(*reinterpret_cast<const BlockQ6_K*>(w), first / 32).values,
+                              _mm256_set1_epi8(32));
+    else
+        return _mm256_set_m128i(basis16<Type>(w, first + 16), basis16<Type>(w, first));
 }
 
 template<bool Vnni>
@@ -510,7 +526,7 @@ void basis_q8_rows(const uint8_t* w, const CpuQ8Small* const* input, int cols, f
             for (int first = 0; first < Basis::kBlockSize; first += 32) {
                 const auto lo = Basis::group_params(w, first);
                 const float hi_scale = Basis::kMmqScaleSize == 16 ? Basis::group_params(w, first + 16).scale : 0.f;
-                const auto bytes = _mm256_set_m128i(basis16<Type>(w, first + 16), basis16<Type>(w, first));
+                const auto bytes = basis32<Type>(w, first);
                 const auto magnitude = _mm256_abs_epi8(bytes);
                 for (int row = 0; row < Rows; ++row) {
                     const auto& x = input[row][(block + first) / 32];
@@ -520,7 +536,9 @@ void basis_q8_rows(const uint8_t* w, const CpuQ8Small* const* input, int cols, f
                         accum[row] += (lo.scale * x.scale) * static_cast<float>(dot[0]) +
                                       (hi_scale * x.scale) * static_cast<float>(dot[1]);
                     } else {
-                        const int dot = dot_signed_bytes<Vnni>(bytes, magnitude, x.values);
+                        const int dot = Basis::kAffine
+                            ? dot_unsigned_bytes<Vnni>(bytes, load_bytes(x.values))
+                            : dot_signed_bytes<Vnni>(bytes, magnitude, x.values);
                         if constexpr (Basis::kAffine)
                             accum[row] += x.scale * (lo.scale * dot + lo.offset * x.sum);
                         else accum[row] += (lo.scale * x.scale) * static_cast<float>(dot);

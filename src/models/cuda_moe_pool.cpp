@@ -1444,7 +1444,7 @@ void CudaMoePool::async_worker_loop() {
                     const int base = gpu_E - borrowed;
                     const auto* mapping = layer->expert_to_slot.empty() ? nullptr : layer->expert_to_slot.data();
                     const auto cpu_mode = async_cpu_q8_.load(std::memory_order_acquire)
-                        ? CpuMoeMode::ParallelQ8 : CpuMoeMode::ParallelF32;
+                        ? CpuMoeMode::ParallelQ8_1 : CpuMoeMode::ParallelF32;
                     CpuMoeL2Slabs l2s{};
                     const CpuMoeL2Slabs* l2_ptr = nullptr;
                     if (disjoint_l2) {

@@ -89,6 +89,8 @@ CpuMoeQ8Rows cpu_moe_avx512_q8_rows(DType dtype) {
 CpuMoeQ8SmallDot cpu_moe_avx512_small_dot(DType dtype) {
     if (dtype == DType::Q4_0) return dot_small<BlockQ4_0>;
     if (dtype == DType::Q8_0) return dot_small<BlockQ8_0>;
+    if (const auto dot = visit_native_moe_q8_1(dtype, []<DType Type> { return basis_q8_dot<Type, true>; }))
+        return dot;
     switch (dtype) {
 #define FUSIONRT_CPU_BASIS_DOT(name, id, block, bytes) case DType::name: \
     if constexpr (!dtype_is_fp8(DType::name)) return basis_q8_dot<DType::name, true>; else return nullptr;
@@ -99,6 +101,8 @@ CpuMoeQ8SmallDot cpu_moe_avx512_small_dot(DType dtype) {
 }
 
 CpuMoeQ8SmallRows cpu_moe_avx512_basis_q8_rows(DType dtype) {
+    if (const auto rows = visit_native_moe_q8_1(dtype, []<DType Type> { return basis_q8_dispatch<Type, true>; }))
+        return rows;
     switch (dtype) {
 #define FUSIONRT_CPU_BASIS_ROWS(name, id, block, bytes) case DType::name: \
     if constexpr (!dtype_is_fp8(DType::name)) return basis_q8_dispatch<DType::name, true>; else return nullptr;

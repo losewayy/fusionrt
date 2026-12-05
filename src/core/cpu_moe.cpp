@@ -668,10 +668,10 @@ CpuMoeQ8Rows cpu_moe_repacked_q8_rows(DType type, [[maybe_unused]] CpuMoeRepackI
     return nullptr;
 }
 
-void cpu_moe_quantize_q8_small(const float* input, CpuQ8Small* output, int cols) {
+static void quantize_q8_small(const float* input, CpuQ8Small* output, int cols, bool match_q8_1) {
 #ifdef FUSIONRT_CPU_MOE_AVX2
     if (use_avx2()) {
-        cpu_moe_avx2_quantize_q8_small(input, output, cols);
+        cpu_moe_avx2_quantize_q8_small(input, output, cols, match_q8_1);
         return;
     }
 #endif
@@ -679,7 +679,7 @@ void cpu_moe_quantize_q8_small(const float* input, CpuQ8Small* output, int cols)
         auto& block = output[i / 32];
         float max = 0.0f;
         for (int j = 0; j < 32; ++j) max = std::max(max, std::abs(finite_activation(input[i + j])));
-        block.scale = max / 127.0f;
+        block.scale = match_q8_1 ? max * (1.0f / 127.0f) : max / 127.0f;
         const float inv = max > 0.0f ? 127.0f / max : 0.0f;
         int sum = 0;
         for (int j = 0; j < 32; ++j) {
@@ -690,6 +690,10 @@ void cpu_moe_quantize_q8_small(const float* input, CpuQ8Small* output, int cols)
         }
         block.sum = static_cast<int16_t>(sum);
     }
+}
+
+void cpu_moe_quantize_q8_small(const float* input, CpuQ8Small* output, int cols) {
+    quantize_q8_small(input, output, cols, false);
 }
 
 void cpu_moe_quantize_q8(const float* input, CpuQ8K* output, int cols) {
@@ -714,6 +718,26 @@ void cpu_moe_quantize_q8(const float* input, CpuQ8K* output, int cols) {
             block.sums[sub] = static_cast<int16_t>(sum);
         }
     }
+}
+
+template<DType Type>
+static float native_q8_1_dot(const uint8_t* weight, const CpuQ8Small* input, int cols) {
+    using Basis = IntegerWeightBasis<Type>;
+    float result = 0.0f;
+    for (int block = 0; block < cols; block += Basis::kBlockSize, weight += Basis::kBlockBytes) {
+        for (int i = 0; i < Basis::kBlockSize; i += Basis::kMmqScaleSize) {
+            const auto& x = input[(block + i) / 32];
+            int sum = 0;
+            for (int j = 0; j < Basis::kMmqScaleSize; ++j)
+                sum += Basis::quant(weight, i + j) * x.values[(i + j) % 32];
+            const auto p = Basis::group_params(weight, i);
+            if constexpr (Basis::kAffine)
+                result += x.scale * (p.scale * sum + p.offset * x.sum);
+            else
+                result += (p.scale * x.scale) * sum;
+        }
+    }
+    return result;
 }
 
 template<bool ExpertOps, bool MappedSlots>
@@ -741,14 +765,20 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const int inter = static_cast<int>(down.desc.shape[2]);
     const bool use_l2 = l2_slabs && l2_slabs->slab_slots > 0 && l2_slabs->expert_to_l2_slot != nullptr;
     const bool packed = use_l2 ? l2_slabs->up_slabs.empty() : up.bytes().empty();
-    if (mode != CpuMoeMode::ParallelQ8 || use_l2) prepared = nullptr;
-    const auto plane = [prepared, rows](const CpuMoeRepackedMatrix CpuMoePreparedWeights::* member) {
-        const auto* p = prepared ? &(prepared->*member) : nullptr;
+    const bool match_q8_1 = mode == CpuMoeMode::ParallelQ8_1;
+    const bool quantize_codecs = mode == CpuMoeMode::ParallelQ8 || match_q8_1;
+    const auto native_small = [](DType type) {
+        return visit_native_moe_q8_1(type, []<DType Type> { return native_q8_1_dot<Type>; });
+    };
+    if (!quantize_codecs || use_l2) prepared = nullptr;
+    const auto plane = [&](DType type, const CpuMoeRepackedMatrix CpuMoePreparedWeights::* member) {
+        // Native K repacks are laid out for the legacy Q8K dot.
+        const auto* p = prepared && !(match_q8_1 && native_small(type)) ? &(prepared->*member) : nullptr;
         return p && p->use_packed(rows == 1) ? p : nullptr;
     };
-    const auto* repacked_gate = plane(&CpuMoePreparedWeights::gate);
-    const auto* repacked_up = packed ? repacked_gate : plane(&CpuMoePreparedWeights::up);
-    const auto* repacked_down = plane(&CpuMoePreparedWeights::down);
+    const auto* repacked_gate = plane(gate.desc.dtype, &CpuMoePreparedWeights::gate);
+    const auto* repacked_up = packed ? repacked_gate : plane(up.desc.dtype, &CpuMoePreparedWeights::up);
+    const auto* repacked_down = plane(down.desc.dtype, &CpuMoePreparedWeights::down);
     const auto layout = [](const HostTensor& tensor, int cols, const CpuMoeRepackedMatrix* p) {
         return p ? std::pair{p->data.get(), p->stride}
                  : std::pair{tensor.bytes().data(), row_nbytes(tensor.desc.dtype, cols)};
@@ -813,13 +843,18 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const auto gate_dot = repacked_gate ? nullptr : row_dot(gate.desc.dtype, mode);
     const auto up_dot = packed ? gate_dot : repacked_up ? nullptr : row_dot(up.desc.dtype, mode);
     const auto down_dot = repacked_down ? nullptr : row_dot(down.desc.dtype, mode);
-    const bool quantize_codecs = mode == CpuMoeMode::ParallelQ8;
     const bool integer = quantize_codecs || mode == CpuMoeMode::Parallel;
-    const auto dot_k = [&](DType type) {
+    const auto dot_k = [&](DType type) -> CpuMoeQ8Dot {
+        if (match_q8_1 && native_small(type)) return nullptr;
         return integer && (quantize_codecs || type != DType::Q5_K) ? cpu_moe_q8_dot(type) : nullptr;
     };
     const auto dot_small = [&](DType type) -> CpuMoeQ8SmallDot {
         if (!integer) return nullptr;
+        if (const auto scalar = native_small(type)) {
+            if (!match_q8_1) return nullptr;
+            if (const auto simd = cpu_moe_basis_q8_dot(type)) return simd;
+            return scalar;
+        }
         if (is_weight_codec_dtype(type)) return quantize_codecs ? cpu_moe_basis_q8_dot(type) : nullptr;
         return cpu_moe_vnni_small_dot(type);
     };
@@ -854,7 +889,8 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                 const auto* x = input + static_cast<size_t>(row) * hidden;
                 if (quantize_input_q8) cpu_moe_quantize_q8(x, scratch.input_q8.data() + row * hidden_blocks, hidden);
                 if (quantize_input_small)
-                    cpu_moe_quantize_q8_small(x, scratch.input_q8_small.data() + row * hidden_small_blocks, hidden);
+                    quantize_q8_small(x, scratch.input_q8_small.data() + row * hidden_small_blocks,
+                                      hidden, match_q8_1);
             }
         };
         if (workers && rows >= 2LL * workers->count() && int64_t{rows} * hidden >= 2048LL * workers->count())
@@ -996,8 +1032,8 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
         }
         if (down_small) {
             for (auto job = begin; job < end; ++job)
-                cpu_moe_quantize_q8_small(act.data() + job * inter,
-                    scratch.activation_q8_small.data() + job * inter_small_blocks, inter);
+                quantize_q8_small(act.data() + job * inter,
+                    scratch.activation_q8_small.data() + job * inter_small_blocks, inter, match_q8_1);
         }
     };
     auto quantize_down = [&]() noexcept { quantize_down_rows(0, cold); };

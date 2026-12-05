@@ -1238,7 +1238,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         // The GPU owns moe_out; the CPU owns host_out. Join by queuing the CPU
         // upload and merge on the same stream, not by waiting for the GPU here.
         const auto compute_start = measure || calibrate ? Clock::now() : Clock::time_point{};
-        const auto cpu_mode = ctx.cpu_moe_q8() ? CpuMoeMode::ParallelQ8 : CpuMoeMode::ParallelF32;
+        const auto cpu_mode = ctx.cpu_moe_q8() ? CpuMoeMode::ParallelQ8_1 : CpuMoeMode::ParallelF32;
         CpuMoeL2Slabs l2s{};
         const CpuMoeL2Slabs* l2_ptr = nullptr;
         if (pool && pool->disjoint_l2 && pool_layer_index >= 0) {

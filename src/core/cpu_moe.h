@@ -7,7 +7,19 @@
 
 namespace fusionrt {
 
-enum class CpuMoeMode { Parallel, Scalar, ParallelF32, ParallelQ8 };
+enum class CpuMoeMode { Parallel, Scalar, ParallelF32, ParallelQ8, ParallelQ8_1 };
+
+// CUDA's indexed integer MoE uses one activation scale per 32 values even
+// when these native weight formats store their codes in 256-value blocks.
+template<class Visitor>
+auto visit_native_moe_q8_1(DType type, Visitor visit) -> decltype(visit.template operator()<DType::Q4_K>()) {
+    switch (type) {
+        case DType::Q4_K: return visit.template operator()<DType::Q4_K>();
+        case DType::Q5_K: return visit.template operator()<DType::Q5_K>();
+        case DType::Q6_K: return visit.template operator()<DType::Q6_K>();
+        default: return {};
+    }
+}
 
 struct CpuQ8K {
     float scale;
@@ -121,7 +133,7 @@ CpuMoeQ8SmallRows cpu_moe_avx2_basis_q8_rows(DType dtype);
 CpuMoeQ8Dot cpu_moe_avx2_q8_dot(DType dtype);
 CpuMoeQ8Rows cpu_moe_avx2_q8_rows(DType dtype);
 void cpu_moe_avx2_quantize_q8(const float* input, CpuQ8K* output, int cols);
-void cpu_moe_avx2_quantize_q8_small(const float* input, CpuQ8Small* output, int cols);
+void cpu_moe_avx2_quantize_q8_small(const float* input, CpuQ8Small* output, int cols, bool match_q8_1);
 #endif
 #ifdef FUSIONRT_CPU_MOE_AVX512
 CpuMoeQ8Dot cpu_moe_avx512_q8_dot(DType dtype, bool wide);

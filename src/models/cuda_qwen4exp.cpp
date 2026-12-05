@@ -526,9 +526,10 @@ void project_qwen4_mtp_hc(CudaContext& ctx, const CudaModelWeights& weights,
         FUSIONRT_CUDA_CHECK(cudaMemsetAsync(h_norm.ptr(), 0, static_cast<size_t>(hc_dim) * sizeof(float), stream));
     }
     if (rows > zero_rows) {
-        cuda_ops::hc_grouped_rmsnorm_f32(seed_hc, mtp.hnorm.ptr<float>(),
-                                         h_norm.ptr<float>() + static_cast<size_t>(zero_rows) * hc_dim,
-                                         rows - zero_rows, hc, H, eps, stream);
+        // The draft stem shares one RMS across all residual streams, unlike the trunk HC mixer.
+        cuda_ops::rmsnorm_f32(seed_hc, mtp.hnorm.ptr<float>(),
+                              h_norm.ptr<float>() + static_cast<size_t>(zero_rows) * hc_dim,
+                              rows - zero_rows, hc_dim, eps, stream);
     }
 
     auto concat = cuda_scratch(ctx, {rows * hc, 2 * H});
