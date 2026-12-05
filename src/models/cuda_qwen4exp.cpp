@@ -7,6 +7,7 @@
 #include "../core/ngram_table.h"
 #include "../cuda/epilogue/gated_residual.h"
 #include "../cuda/sequence/flash_attention.h"
+#include "../cuda/sequence/gdn_output.h"
 #include "../cuda/sequence/qsa_attention.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -323,22 +324,37 @@ void run_qwen4_gdn(CudaContext& ctx, const CudaGatedDeltaNetLayer& L, const Cuda
         }
     });
 
-    auto gdn_y = cuda_scratch(ctx, {M, v_dim});
+    const auto& output_weight = L.o_proj;
+    const auto dtype = output_weight.dtype;
+    // Only fuse into the same native Q8_1 consumer dispatch_linear would use.
+    // Replay and verify keep materializing the existing FP32 tensor.
+    const bool can_pack = use_fused && !verify && !replay && ctx.info().sm_major >= 8 &&
+        cuda_ops::gdn_can_pack_output(M, dk, dv, bf16_state) && !output_weight.hadamard_block &&
+        !is_weight_codec_dtype(dtype) && v_dim % dtype_block_size(dtype) == 0;
+    const auto gemv = can_pack && M == 1 ? decode_gemv(dtype) : nullptr;
+    const bool mmq = can_pack && M > 1 && M >= ctx.mmq_crossover_m() && prefill_mmq(dtype);
+    cuda_ops::GdnOutput gdn_y;
+    if (gemv || mmq) {
+        gdn_y.q8_1 = static_cast<BlockQ8_1*>(ctx.scratch_arena().alloc(
+            static_cast<size_t>(M) * row_nbytes(DType::Q8_1, v_dim)));
+    } else {
+        gdn_y.f32 = cuda_scratch(ctx, {M, v_dim}).ptr<float>();
+    }
     pp_inner_time(g_pp_inner.gdn_rec, stream, [&]() {
         if (replay && M > 1) {
             replay->record(ctx, gdn_index, L, state, M, {qkv_p, z_p, a_p, b_p},
-                           {s_qkv, s_z, s_a, s_b}, gdn_y.ptr<float>(), c.rms_norm_eps);
+                           {s_qkv, s_z, s_a, s_b}, gdn_y.f32, c.rms_norm_eps);
         } else if (M == 1) {
             if (use_fused) {
                 float* scratch = nullptr;
                 if (dv >= 64 && (dk == 64 || dk == 128)) {
                     scratch = cuda_scratch(ctx, {conv_dim + v_dim + 2 * nv}).ptr<float>();
                 }
-                cuda_ops::fused_gated_deltanet_step_f32(
+                cuda_ops::fused_gated_deltanet_step(
                     qkv_p, z_p, a_p, b_p,
                     L.conv_w.ptr<float>(), L.conv_bias.ptr<float>(), L.A_log.ptr<float>(), L.dt_bias.ptr<float>(),
                     L.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
-                    gdn_y.ptr<float>(), nk, nv, dk, dv, c.rms_norm_eps, q_scale, stream, scratch,
+                    gdn_y, nk, nv, dk, dv, c.rms_norm_eps, q_scale, stream, scratch,
                     c.tiled_value_heads, c.conv_kernel_size, bf16_state, c.sigmoid_output_gate);
             } else {
                 auto sqkv = cuda_scratch(ctx, {conv_dim});
@@ -347,24 +363,31 @@ void run_qwen4_gdn(CudaContext& ctx, const CudaGatedDeltaNetLayer& L, const Cuda
                     qkv_p, z_p, a_p, b_p,
                     L.conv_w.ptr<float>(), L.conv_bias.ptr<float>(), L.A_log.ptr<float>(), L.dt_bias.ptr<float>(),
                     L.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
-                    gdn_y.ptr<float>(), sqkv.ptr<float>(), sy.ptr<float>(),
+                    gdn_y.f32, sqkv.ptr<float>(), sy.ptr<float>(),
                     nk, nv, dk, dv, c.rms_norm_eps, q_scale, stream, c.tiled_value_heads, c.conv_kernel_size,
                     bf16_state, c.sigmoid_output_gate);
             }
         } else {
             auto gdn_ws = cuda_scratch(ctx, {static_cast<int64_t>(
                 cuda_ops::gated_deltanet_prefill_scratch_floats(M, nk, nv, dk, dv))});
-            cuda_ops::fused_gated_deltanet_prefill_f32(
+            cuda_ops::fused_gated_deltanet_prefill(
                 qkv_p, s_qkv, z_p, s_z, a_p, s_a, b_p, s_b,
                 L.conv_w.ptr<float>(), L.conv_bias.ptr<float>(), L.A_log.ptr<float>(), L.dt_bias.ptr<float>(),
                 L.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
-                gdn_y.ptr<float>(), M, nk, nv, dk, dv, c.rms_norm_eps, q_scale, stream,
+                gdn_y, M, nk, nv, dk, dv, c.rms_norm_eps, q_scale, stream,
                 gdn_ws.ptr<float>(), gdn_ws.numel(), c.tiled_value_heads, c.conv_kernel_size,
                 ctx.cost_hardware().sm_count, bf16_state, c.sigmoid_output_gate);
         }
     });
     pp_inner_time(g_pp_inner.gdn_out, stream, [&]() {
-        dispatch_linear(ctx, gdn_y.ptr<float>(), L.o_proj, attn_out, M, H, v_dim, use_fused, verify);
+        if (gemv) {
+            gemv(gdn_y.q8_1, output_weight.ptr(), attn_out, H, v_dim, stream, ctx.preferred_gemv_geometry());
+        } else if (mmq) {
+            cuda_ops::mmq_tuned_q8_1(gdn_y.q8_1, output_weight.ptr(), dtype, attn_out, M, H, v_dim,
+                                   stream, ctx.cost_hardware(), &ctx.scratch_arena());
+        } else {
+            dispatch_linear(ctx, gdn_y.f32, output_weight, attn_out, M, H, v_dim, use_fused, verify);
+        }
     });
 }
 

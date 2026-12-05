@@ -529,10 +529,10 @@ __device__ __forceinline__ float4 gdn_load4(const float* p) {
     return make_float4(p[0], p[1], p[2], p[3]);
 }
 
-template <bool Aligned>
+template <bool Aligned, typename Out>
 __global__ void k_gdn_prefill_gated_rmsnorm(
     const float* __restrict__ y_raw, const float* __restrict__ z, int z_stride,
-    const float* __restrict__ norm_w, float* __restrict__ out,
+    const float* __restrict__ norm_w, Out* __restrict__ out,
     int M, int nv, int dv, float eps, bool sigmoid_gate)
 {
     constexpr int ElementsPerWarp = 128;
@@ -561,17 +561,21 @@ __global__ void k_gdn_prefill_gated_rmsnorm(
         const int j = col + tile * ElementsPerWarp;
         if (j < dv) {
             const float4 y = values[tile], w = gdn_load4<Aligned>(norm_w + j), g = gdn_load4<Aligned>(gate + j);
-            auto act = [sigmoid_gate](float v) { return sigmoid_gate ? (1.0f / (1.0f + expf(-v))) : silu_f(v); };
+            auto act = [sigmoid_gate](float v) { return gdn_out_gate_f(v, sigmoid_gate); };
             const float4 x = make_float4((y.x * inv * w.x) * act(g.x), (y.y * inv * w.y) * act(g.y),
                                          (y.z * inv * w.z) * act(g.z), (y.w * inv * w.w) * act(g.w));
-            float* dst = out + offset + j;
-            if constexpr (Aligned) {
-                *reinterpret_cast<float4*>(dst) = x;
+            if constexpr (std::is_same_v<Out, BlockQ8_1>) {
+                store_q8_1x4(x, out + (offset + j) / 32);
             } else {
-                dst[0] = x.x;
-                dst[1] = x.y;
-                dst[2] = x.z;
-                dst[3] = x.w;
+                float* dst = out + offset + j;
+                if constexpr (Aligned) {
+                    *reinterpret_cast<float4*>(dst) = x;
+                } else {
+                    dst[0] = x.x;
+                    dst[1] = x.y;
+                    dst[2] = x.z;
+                    dst[3] = x.w;
+                }
             }
         }
     }

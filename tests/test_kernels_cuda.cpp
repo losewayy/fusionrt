@@ -1,6 +1,7 @@
 #include "test_support.h"
 #include "test_gdn_replay.h"
 #include "../src/cuda/sequence/flash_attention.h"
+#include "../src/cuda/sequence/gdn_output.h"
 #include "../src/models/cuda_ir.h"
 
 #include <cstring>
@@ -259,6 +260,45 @@ void test_cuda_step1_fast_paths(CudaContext& ctx) {
             if (prefill(d_qkv, conv_dim, M, 6) != 16 ||
                 !bit_equal(h2, ctx.download(out_pf)) || !bit_equal(expected_ssm, ctx.download(d_ss2)))
                 throw std::runtime_error("Compact GDN tail tile must match the wide tile bit-for-bit");
+
+            // Check the exact bytes consumed by GEMV/MMQ, not only the dequantized values.
+            for (int rows : {1, 17}) {
+                auto& arena = ctx.scratch_arena();
+                auto rewind = arena.scoped_rewind();
+                auto packed = arena.alloc_tensor({rows, v_dim}, DType::Q8_1);
+                auto split = arena.alloc_tensor({rows, v_dim}, DType::Q8_1);
+                for (bool sigmoid : {false, true}) {
+                    const auto run = [&](cuda_ops::GdnOutput output) {
+                        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(d_cs2.ptr(), 0, d_cs2.nbytes(), ctx.stream()));
+                        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(d_ss2.ptr(), 0, d_ss2.nbytes(), ctx.stream()));
+                        if (rows == 1) {
+                            cuda_ops::fused_gated_deltanet_step(
+                                d_qkv.ptr<float>(), d_z.ptr<float>(), d_a.ptr<float>(), d_b.ptr<float>(),
+                                d_cw.ptr<float>(), d_cb.ptr<float>(), d_al.ptr<float>(), d_dt.ptr<float>(),
+                                d_nwg.ptr<float>(), d_cs2.ptr<float>(), d_ss2.ptr<float>(), output,
+                                nk, nv, dk, dv, 1e-6f, qs, ctx.stream(), gdn_ws.ptr<float>(), false, 4, false, sigmoid);
+                        } else {
+                            cuda_ops::fused_gated_deltanet_prefill(
+                                d_qkv.ptr<float>(), conv_dim, d_z.ptr<float>(), v_dim, d_a.ptr<float>(), nv,
+                                d_b.ptr<float>(), nv, d_cw.ptr<float>(), d_cb.ptr<float>(), d_al.ptr<float>(),
+                                d_dt.ptr<float>(), d_nwg.ptr<float>(), d_cs2.ptr<float>(), d_ss2.ptr<float>(),
+                                output, rows, nk, nv, dk, dv, 1e-6f, qs, ctx.stream(), gdn_ws.ptr<float>(),
+                                gdn_ws.numel(), false, 4, 0, false, sigmoid);
+                        }
+                    };
+                    run({out_pf.ptr<float>()});
+                    cuda_ops::quantize_x_q8_1(out_pf.ptr<float>(), nullptr, nullptr, nullptr, split.ptr(),
+                                              rows, v_dim, 0.f, ctx.stream());
+                    const auto conv = ctx.download(d_cs2);
+                    const auto ssm = ctx.download(d_ss2);
+                    run({.q8_1 = packed.ptr<BlockQ8_1>()});
+                    if (!bit_equal(ctx.download(split), ctx.download(packed)) ||
+                        !bit_equal(conv, ctx.download(d_cs2)) || !bit_equal(ssm, ctx.download(d_ss2))) {
+                        throw std::runtime_error("GDN packed output or state differs: rows=" + std::to_string(rows) +
+                                                 " sigmoid=" + std::to_string(sigmoid));
+                    }
+                }
+            }
         }
         for (int rows : {15, 16, 17}) {
             prefill(d_qkv, conv_dim, rows);
