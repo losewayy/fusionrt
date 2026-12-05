@@ -2,6 +2,7 @@
 #include "weight_tiles.cuh"
 #include "mmq_stream_k.cuh"
 #include "moe_grouped_mmq.cuh"
+#include "nvfp4_sm120.cuh"
 #include "../epilogue/epilogue_common.cuh"
 
 #include <mma.h>
@@ -1197,6 +1198,41 @@ bool try_mxfp4_native_q8_1(const void* x, const void* w, float* y, int M, int N,
     return true;
 #else
     (void)x; (void)w; (void)prepacked; (void)y; (void)M; (void)N; (void)K; (void)scratch; (void)stream;
+    return false;
+#endif
+}
+
+bool nvfp4_native_supported() {
+#ifdef FUSIONRT_NVFP4_SM120
+    return mxfp4_native_supported();
+#else
+    return false;
+#endif
+}
+
+bool try_nvfp4_native_f32(const float* x, const float* norm_w, const void* w, DType w_dtype, float* y,
+                          int M, int N, int K, float eps, CudaArena& scratch, cudaStream_t stream) {
+#ifdef FUSIONRT_NVFP4_SM120
+    if ((w_dtype != DType::NVFP4 && w_dtype != DType::NVFP4_SCALED) ||
+        M < 16 || N <= 0 || K <= 0 || K % 64 != 0 ||
+        !x || !w || !y || reinterpret_cast<uintptr_t>(w) % 4 != 0 ||
+        reinterpret_cast<uintptr_t>(x) % 16 != 0 || reinterpret_cast<uintptr_t>(y) % alignof(float) != 0 ||
+        (norm_w && reinterpret_cast<uintptr_t>(norm_w) % 16 != 0) ||
+        (M - 1) / 64 >= 65535 || !nvfp4_native_supported()) {
+        return false;
+    }
+    const size_t bytes = nvfp4_sm120::act_bytes(M, K);
+    const size_t aligned = fusionrt::detail::checked_align_up(scratch.used(), size_t{256});
+    if (bytes == 0 || aligned > scratch.capacity() || bytes > scratch.capacity() - aligned) return false;
+    auto rewind = scratch.scoped_rewind();
+    void* act_buf = scratch.alloc(bytes);
+    nvfp4_sm120::quantize_f32(x, norm_w, eps, act_buf, M, K, stream);
+    nvfp4_sm120::gemm_dense(act_buf, w, w_dtype, y, M, N, K, stream);
+    FUSIONRT_CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    (void)x; (void)norm_w; (void)w; (void)w_dtype; (void)y;
+    (void)M; (void)N; (void)K; (void)eps; (void)scratch; (void)stream;
     return false;
 #endif
 }

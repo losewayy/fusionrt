@@ -19,12 +19,20 @@ namespace fusionrt::io {
 // cache and an asynchronous prefetch pool. Read paths never share a file
 // pointer, so worker threads are independent.
 struct SsdPagerConfig {
+    struct FileSegment {
+        std::string path;
+        uint64_t data_offset = 0;
+        uint64_t row_start = 0;
+        uint64_t row_count = 0;
+    };
+
     std::string path;
     uint64_t data_offset = 0;                        // byte offset of row 0 in file
     uint64_t row_count = 0;
     size_t row_bytes = 0;                            // bytes per row
     size_t ram_budget_bytes = 256ull * 1024 * 1024;  // default 256 MiB
     int io_threads = 4;                              // clamped to [1, 16]
+    std::vector<FileSegment> segments;               // optional multi-file row segments
 };
 
 struct SsdPagerStats {
@@ -103,9 +111,12 @@ private:
 
 #ifdef _WIN32
     void* file_ = nullptr;  // HANDLE
+    std::vector<void*> segment_files_;
 #else
     int fd_ = -1;
+    std::vector<int> segment_fds_;
 #endif
+    std::vector<size_t> segment_file_idx_;
 
     mutable std::mutex cache_mutex_;
     std::list<uint64_t> lru_;  // front = most recently used

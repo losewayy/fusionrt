@@ -292,6 +292,51 @@ inline void test_nvfp4_safetensors_loader() {
     check(!plain_hf.qwen4_moe && plain_hf.hidden_size == 32 && plain_hf.head_dim == 16 &&
               plain_hf.num_key_value_heads == 2, "existing Safetensors configs keep their defaults");
 
+    // 4. Multi-block expert stacking preserves 40-byte NVFP4_SCALED strides for
+    //    homogeneous and mixed NVFP4 / NVFP4_SCALED inputs.
+    {
+        constexpr int64_t e_rows = 2, e_cols = 128;
+        constexpr size_t e_blocks = static_cast<size_t>((e_rows * e_cols) / 64);
+        auto make_expert_matrix = [&](DType dt, uint8_t seed, float gscale) {
+            HostTensor t = HostTensor::create({e_rows, e_cols}, dt);
+            const size_t blk_bytes = dtype_type_size(dt);
+            for (size_t b = 0; b < e_blocks; ++b) {
+                auto* dst = t.storage.data() + b * blk_bytes;
+                for (size_t j = 0; j < 4; ++j) dst[j] = static_cast<uint8_t>(0x24 + ((seed + b * 5 + j * 3) & 0x2f));
+                for (size_t j = 4; j < 36; ++j) dst[j] = static_cast<uint8_t>((seed * 17 + b * 29 + j) & 0xff);
+                if (dt == DType::NVFP4_SCALED) {
+                    const float bs = gscale + static_cast<float>(b) * 0.125f;
+                    std::memcpy(dst + 36, &bs, sizeof(float));
+                }
+            }
+            return t;
+        };
+
+        HostTensor e0_scaled = make_expert_matrix(DType::NVFP4_SCALED, 1, 0.25f);
+        HostTensor e1_scaled = make_expert_matrix(DType::NVFP4_SCALED, 2, 1.50f);
+        HostTensor homo = model_io::stack_expert_matrices({e0_scaled, e1_scaled}, e_rows, e_cols);
+        check(homo.desc.dtype == DType::NVFP4_SCALED, "homogeneous NVFP4_SCALED stack dtype");
+        check(homo.bytes().size() == 2 * e_blocks * 40, "homogeneous NVFP4_SCALED byte size");
+        check(std::memcmp(homo.bytes().data(), e0_scaled.bytes().data(), e_blocks * 40) == 0,
+              "homogeneous NVFP4_SCALED expert 0 multi-block parity");
+        check(std::memcmp(homo.bytes().data() + e_blocks * 40, e1_scaled.bytes().data(), e_blocks * 40) == 0,
+              "homogeneous NVFP4_SCALED expert 1 multi-block parity");
+
+        HostTensor e0_plain = make_expert_matrix(DType::NVFP4, 3, 1.0f);
+        HostTensor mixed = model_io::stack_expert_matrices({e0_plain, e1_scaled}, e_rows, e_cols);
+        check(mixed.desc.dtype == DType::NVFP4_SCALED, "mixed stack promotes to NVFP4_SCALED");
+        for (size_t b = 0; b < e_blocks; ++b) {
+            const auto* dst = mixed.bytes().data() + b * 40;
+            check(std::memcmp(dst, e0_plain.bytes().data() + b * 36, 36) == 0,
+                  "mixed stack expert 0 multi-block payload");
+            float s = 0.0f;
+            std::memcpy(&s, dst + 36, sizeof(float));
+            check(s == 1.0f, "mixed stack promotes bare NVFP4 global scale to 1.0");
+        }
+        check(std::memcmp(mixed.bytes().data() + e_blocks * 40, e1_scaled.bytes().data(), e_blocks * 40) == 0,
+              "mixed stack expert 1 NVFP4_SCALED multi-block parity");
+    }
+
     dir.cleanup();
     std::error_code cleanup_error;
     check(!std::filesystem::exists(dir_path, cleanup_error), "temporary fixture directory must be removed");

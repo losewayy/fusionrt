@@ -25,6 +25,7 @@ public:
     void invalidate_capture() { work_.graph_captured = false; sessions_.invalidate_qwen4exp_graphs(); }
     bool can_use_cuda_graph() const;
     bool has_graph_prefix(bool fused) const;
+    bool supports_split_cuda_graph() const;
     const Tensor& logits() const { return work_.logits; }
     void set_mtp_hidden_capture(bool capture) { capture_mtp_hidden_ = capture; }
     std::vector<float> prefill_cached(CudaContext&, const std::vector<int32_t>&, bool fused, int* prefilled_tokens,

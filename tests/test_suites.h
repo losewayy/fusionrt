@@ -132,6 +132,7 @@ void test_cuda_session_slots();
 #endif
 #ifdef FUSIONRT_ENABLE_CUDA
 void test_tiered_cuda_kv();
+void test_cuda_sleep_and_unload();
 #endif
 #ifdef FUSIONRT_ENABLE_CUDA
 void test_cuda_native_quantized_moe();

@@ -134,6 +134,11 @@ public:
     const MiniGraph& raw_ir_graph() const;
     const MiniGraph& fused_ir_graph() const;
     void rebuild_cuda_ir();
+    bool cuda_is_loaded() const;
+    bool cuda_is_sleeping() const;
+    void sleep_cuda(CudaContext& ctx);
+    bool wake_cuda(CudaContext& ctx);
+    void unload_cuda(CudaContext& ctx);
 #endif
 
 #ifdef FUSIONRT_ENABLE_VULKAN
@@ -168,6 +173,8 @@ private:
     mutable std::recursive_mutex cuda_mutex_;
     uint64_t cuda_context_id_ = 0;
     CUcontext cuda_driver_context_ = nullptr;
+    bool cuda_sleeping_ = false;
+    size_t sleep_scratch_bytes_ = 0;
     std::unique_ptr<CudaModelWeights> weights_;
     std::unique_ptr<CudaSessionManager> sessions_;
     std::unique_ptr<CudaExecutor> executor_;

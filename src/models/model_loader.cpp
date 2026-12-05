@@ -318,6 +318,7 @@ bool read_hf_text_config(const std::string& config_path, HfTextConfig& out, std:
     if (!lookup("head_dim") && out.num_attention_heads > 0) out.head_dim = out.hidden_size / out.num_attention_heads;
     out.intermediate_size = int_value("intermediate_size");
     out.vocab_size = int_value("vocab_size");
+    out.max_position_embeddings = int_value("max_position_embeddings");
     out.moe_intermediate_size = int_value("moe_intermediate_size");
     out.num_experts = int_value("num_experts");
     if (out.num_experts == 0) out.num_experts = int_value("num_local_experts");
@@ -1726,7 +1727,13 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             throw std::runtime_error("Qwen4 Safetensors missing lm_head.weight");
 
         const std::string mixer = qbase + "hyper_connection_mixer.";
-        out.output_hc_norm = to_f32_host(req(mixer + "hc_norm.weight"));
+        auto unit_offset_norm = [&](HostTensor t) {
+            t = to_f32_host(std::move(t));
+            float* ptr = t.data<float>();
+            for (int64_t k = 0; k < t.desc.numel(); ++k) ptr[k] += 1.0f;
+            return t;
+        };
+        out.output_hc_norm = unit_offset_norm(req(mixer + "hc_norm.weight"));
         out.output_hc_down = req(mixer + "input_mix_weight_down.weight");
         out.output_hc_up = req(mixer + "input_mix_weight_up.weight");
         if (out.output_hc_norm.desc.ndim != 1 || out.output_hc_norm.desc.shape[0] % H != 0 ||
@@ -1767,7 +1774,9 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         g.hidden_size = H;
         g.intermediate_size = inter;
         g.rms_norm_eps = out.cfg.dense.rms_norm_eps;
-        g.tiled_value_heads = true;
+        // HuggingFace Qwen4 Safetensors stores grouped value heads [kh * ratio + r],
+        // whereas GGUF reorders them to tiled [r * nk + kh].
+        g.tiled_value_heads = false;
         g.sigmoid_output_gate = true;
         g.num_k_heads = get_int("linear_num_key_heads", get_int("num_k_heads", nkv));
         g.num_v_heads = get_int("linear_num_value_heads", get_int("num_v_heads", nq));
@@ -1799,51 +1808,12 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                 if (mats.back().desc.numel() != rows * cols)
                     throw std::runtime_error("Qwen4 expert geometry mismatch");
             }
-            bool quantized = true, scaled = false;
-            for (const auto& t : mats) {
-                quantized &= t.desc.dtype == DType::NVFP4 || t.desc.dtype == DType::NVFP4_SCALED;
-                scaled |= t.desc.dtype == DType::NVFP4_SCALED;
-            }
-            if (quantized) {
-                const auto target = scaled ? DType::NVFP4_SCALED : DType::NVFP4;
-                HostTensor stacked = HostTensor::create({experts, rows, cols}, target);
-                const size_t blocks = static_cast<size_t>(rows * cols / 64);
-                const size_t dst_block = dtype_type_size(target);
-                for (int64_t e = 0; e < experts; ++e) {
-                    const auto& src = mats[static_cast<size_t>(e)];
-                    const auto* bytes = src.bytes().data();
-                    const bool src_scaled = src.desc.dtype == DType::NVFP4_SCALED;
-                    for (size_t b = 0; b < blocks; ++b) {
-                        auto* dst = stacked.storage.data() + (static_cast<size_t>(e) * blocks + b) * dst_block;
-                        std::memcpy(dst, bytes + b * 36, 36);
-                        if (target == DType::NVFP4_SCALED) {
-                            const float one = 1.0f;
-                            std::memcpy(dst + 36, src_scaled ? bytes + b * 40 + 36
-                                                            : reinterpret_cast<const uint8_t*>(&one), sizeof(float));
-                        }
-                    }
-                }
-                return stacked;
-            }
-            DType dt = mats.front().desc.dtype;
-            for (const auto& t : mats) if (t.desc.dtype != dt) { dt = DType::F32; break; }
-            if (dt == DType::F32) for (auto& t : mats) t = to_f32_host(t);
-            HostTensor stacked = HostTensor::create({experts, rows, cols}, dt);
-            const size_t per = static_cast<size_t>(rows * cols) * dtype_type_size(dt) / dtype_block_size(dt);
-            for (int64_t e = 0; e < experts; ++e) {
-                const auto bytes = mats[static_cast<size_t>(e)].bytes();
-                if (bytes.size() != per) throw std::runtime_error("Qwen4 expert byte size mismatch");
-                std::memcpy(stacked.storage.data() + static_cast<size_t>(e) * per, bytes.data(), per);
-            }
-            return stacked;
+            return stack_expert_matrices(std::move(mats), rows, cols);
         };
 
         bool saw_gdn = false, saw_moe = false, gdn_dims_set = false, expert_width_set = false;
         bool dense_heads_set = false, indexer_dims_set = false;
-        out.layers.resize(static_cast<size_t>(num_layers));
-        for (int i = 0; i < num_layers; ++i) {
-            const std::string p = qbase + "layers." + std::to_string(i) + ".";
-            LoadedLayerRaw& L = out.layers[static_cast<size_t>(i)];
+        auto parse_qwen4_layer = [&](const std::string& p, LoadedLayerRaw& L, int layer_idx) {
             const bool gdn_layer = sf.find_tensor(p + "linear_attn.in_proj_qkv.weight") != nullptr;
             const bool qsa_layer = sf.find_tensor(p + "self_attn.q_proj.weight") != nullptr;
             if (gdn_layer == qsa_layer)
@@ -1852,7 +1822,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             const auto load_hc = [&](const std::string& tag, HostTensor& norm, HostTensor& down,
                                      HostTensor& up, HostTensor& inject) {
                 const auto hp = p + tag + ".";
-                norm = to_f32_host(req(hp + "hc_norm.weight"));
+                norm = unit_offset_norm(req(hp + "hc_norm.weight"));
                 up = req(hp + "input_mix_weight_up.weight");
                 down = req(hp + "input_mix_weight_down.weight");
                 inject = req(hp + "block_inject_weight.weight");
@@ -1949,8 +1919,8 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                     L.k_proj = to_f32_host(L.k_proj);
                     L.v_proj = to_f32_host(L.v_proj);
                 }
-                L.q_norm = to_f32_host(req(p + "self_attn.q_norm.weight"));
-                L.k_norm = to_f32_host(req(p + "self_attn.k_norm.weight"));
+                L.q_norm = unit_offset_norm(req(p + "self_attn.q_norm.weight"));
+                L.k_norm = unit_offset_norm(req(p + "self_attn.k_norm.weight"));
                 if (L.q_norm.desc.numel() != layer_hd || L.k_norm.desc.numel() != layer_hd)
                     throw std::runtime_error("Invalid Qwen4 QSA Q/K norm width: " + p);
                 L.qsa_compress_ratio = q4.qsa_block_tokens;
@@ -1958,8 +1928,8 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                     const bool qk_packed = qk->dtype == DType::U8 || qk->dtype == DType::I8;
                     if (qk->shape.size() != 2 || (qk_packed ? 2 * qk->shape[1] : qk->shape[1]) != H)
                         throw std::runtime_error("Invalid Qwen4 QSA indexer projection: " + p);
-                    L.indexer_q_norm = to_f32_host(req(p + "self_attn.indexer.q_layernorm.weight"));
-                    L.indexer_k_norm = to_f32_host(req(p + "self_attn.indexer.k_layernorm.weight"));
+                    L.indexer_q_norm = unit_offset_norm(req(p + "self_attn.indexer.q_layernorm.weight"));
+                    L.indexer_k_norm = unit_offset_norm(req(p + "self_attn.indexer.k_layernorm.weight"));
                     const int64_t idx_d = L.indexer_q_norm.desc.numel();
                     if (idx_d <= 0 || L.indexer_k_norm.desc.numel() != idx_d ||
                         qk->shape[0] <= idx_d || (qk->shape[0] - idx_d) % idx_d != 0)
@@ -1991,31 +1961,47 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             m.gpu_resident_experts = static_cast<int>(experts);
 
             const std::string ep = p + "mlp.experts.";
-            const auto* first_gate = sf.find_tensor(ep + "0.gate_proj.weight");
-            if (!first_gate || first_gate->shape.size() != 2 || first_gate->shape[1] > INT64_MAX / 2)
-                throw std::runtime_error("Missing Qwen4 routed experts: " + p);
-            const bool packed_gate = first_gate->dtype == DType::U8 || first_gate->dtype == DType::I8;
-            int64_t expert_width = first_gate->shape[0];
-            if ((packed_gate ? 2 * first_gate->shape[1] : first_gate->shape[1]) != H)
-                throw std::runtime_error("Invalid Qwen4 expert input width: " + p);
-            if (expert_width <= 0 || expert_width > INT_MAX / 2)
-                throw std::runtime_error("Invalid Qwen4 expert width: " + p);
-            if (!expert_width_set) {
-                m.intermediate_size = static_cast<int>(expert_width);
-                expert_width_set = true;
-            } else if (m.intermediate_size != expert_width) {
-                throw std::runtime_error("Inconsistent Qwen4 expert intermediate size: " + p);
-            }
+            if (const auto* stacked_gu = sf.find_tensor(ep + "gate_up_proj"); stacked_gu) {
+                if (stacked_gu->shape.size() != 3 || stacked_gu->shape[0] != experts ||
+                    stacked_gu->shape[1] <= 0 || (stacked_gu->shape[1] & 1) != 0 ||
+                    stacked_gu->shape[2] != H)
+                    throw std::runtime_error("Invalid stacked Qwen4 experts: " + p);
+                const int64_t expert_width = stacked_gu->shape[1] / 2;
+                if (!expert_width_set) {
+                    m.intermediate_size = static_cast<int>(expert_width);
+                    expert_width_set = true;
+                } else if (m.intermediate_size != expert_width) {
+                    throw std::runtime_error("Inconsistent Qwen4 expert intermediate size: " + p);
+                }
+                L.experts_gate_up = req(ep + "gate_up_proj", {experts, 2 * expert_width, H});
+                L.experts_down = req(ep + "down_proj", {experts, H, expert_width});
+            } else {
+                const auto* first_gate = sf.find_tensor(ep + "0.gate_proj.weight");
+                if (!first_gate || first_gate->shape.size() != 2 || first_gate->shape[1] > INT64_MAX / 2)
+                    throw std::runtime_error("Missing Qwen4 routed experts: " + p);
+                const bool packed_gate = first_gate->dtype == DType::U8 || first_gate->dtype == DType::I8;
+                int64_t expert_width = first_gate->shape[0];
+                if ((packed_gate ? 2 * first_gate->shape[1] : first_gate->shape[1]) != H)
+                    throw std::runtime_error("Invalid Qwen4 expert input width: " + p);
+                if (expert_width <= 0 || expert_width > INT_MAX / 2)
+                    throw std::runtime_error("Invalid Qwen4 expert width: " + p);
+                if (!expert_width_set) {
+                    m.intermediate_size = static_cast<int>(expert_width);
+                    expert_width_set = true;
+                } else if (m.intermediate_size != expert_width) {
+                    throw std::runtime_error("Inconsistent Qwen4 expert intermediate size: " + p);
+                }
 
-            L.experts_gate_up = stack_experts(experts, expert_width, H, [&](int64_t e) {
-                return req(ep + std::to_string(e) + ".gate_proj.weight", {expert_width, H});
-            });
-            L.experts_up = stack_experts(experts, expert_width, H, [&](int64_t e) {
-                return req(ep + std::to_string(e) + ".up_proj.weight", {expert_width, H});
-            });
-            L.experts_down = stack_experts(experts, H, expert_width, [&](int64_t e) {
-                return req(ep + std::to_string(e) + ".down_proj.weight", {H, expert_width});
-            });
+                L.experts_gate_up = stack_experts(experts, expert_width, H, [&](int64_t e) {
+                    return req(ep + std::to_string(e) + ".gate_proj.weight", {expert_width, H});
+                });
+                L.experts_up = stack_experts(experts, expert_width, H, [&](int64_t e) {
+                    return req(ep + std::to_string(e) + ".up_proj.weight", {expert_width, H});
+                });
+                L.experts_down = stack_experts(experts, H, expert_width, [&](int64_t e) {
+                    return req(ep + std::to_string(e) + ".down_proj.weight", {H, expert_width});
+                });
+            }
 
             const std::string shared = p + "mlp.shared_expert.";
             auto shared_gate = req(shared + "gate_proj.weight");
@@ -2037,6 +2023,85 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             L.shared_gate.desc = L.shared_gate.desc.view({1, H});
 
             if (L.kind == 1) validate_gdn_layer(L, g.conv_kernel_size, g, p, true);
+            if (sf.find_tensor(p + "ple.key_proj.weight")) {
+                L.has_qwen4_ple = true;
+                L.qwen4_ple_key = req(p + "ple.key_proj.weight");
+                L.qwen4_ple_value = req(p + "ple.value_proj.weight");
+                L.qwen4_ple_norm_key = unit_offset_norm(req(p + "ple.norm_key.weight"));
+                L.qwen4_ple_norm_query = unit_offset_norm(req(p + "ple.norm_query.weight"));
+                L.qwen4_ple_norm_conv = unit_offset_norm(req(p + "ple.norm_conv.weight"));
+                L.qwen4_ple_conv1d = to_f32_host(req(p + "ple.conv1d.weight"));
+                if (layer_idx >= 0) q4.ple_layers.push_back(layer_idx);
+                const std::string ple_prefix = p + "ple.ple_embedding.";
+                if (q4.ple_table_shards.empty() && sf.find_location(ple_prefix + "ngram_embedding.shard_0.weight")) {
+                    q4.ple_ngram_size = get_int("ngram_size", 3);
+                    q4.ple_conv_kernel = get_int("ple_conv_kernel_size", 4);
+                    q4.ple_eos_token_id = get_int("eos_token_id", 248044);
+                    q4.ple_image_token_id = get_int("image_token_id", 248056);
+                    const auto to_u64_vec = [](const std::vector<int64_t>& v) {
+                        std::vector<uint64_t> out_v;
+                        out_v.reserve(v.size());
+                        for (int64_t x : v) out_v.push_back(static_cast<uint64_t>(x));
+                        return out_v;
+                    };
+                    q4.ple_layer_multipliers = to_u64_vec(sf.read_i64_array(ple_prefix + "layer_multipliers"));
+                    q4.ple_head_offsets = to_u64_vec(sf.read_i64_array(ple_prefix + "ngram_heads_offsets"));
+                    q4.ple_head_vocab_sizes = to_u64_vec(sf.read_i64_array(ple_prefix + "ngram_heads_vocab_sizes"));
+                    if (sf.find_tensor(ple_prefix + "ngram_embedding.weight_scale")) {
+                        const auto s = to_f32_host(req(ple_prefix + "ngram_embedding.weight_scale"));
+                        if (s.desc.numel() == 1) q4.ple_scale = s.data<float>()[0];
+                    }
+                    uint64_t row_cursor = 0;
+                    for (int sh = 0;; ++sh) {
+                        const auto loc = sf.find_location(
+                            ple_prefix + "ngram_embedding.shard_" + std::to_string(sh) + ".weight");
+                        if (!loc) break;
+                        if (sh == 0) {
+                            q4.ple_head_dim = static_cast<int>(
+                                loc->entry->shape.size() >= 2 ? loc->entry->shape[1] : 128);
+                            q4.ple_table_dtype = loc->entry->dtype;
+                            if (q4.ple_heads_per_ngram <= 0 && !q4.ple_head_offsets.empty() && q4.ple_ngram_size > 1) {
+                                q4.ple_heads_per_ngram = static_cast<int>(q4.ple_head_offsets.size()) /
+                                                         (q4.ple_ngram_size - 1);
+                            }
+                        }
+                        const uint64_t shard_rows = static_cast<uint64_t>(loc->entry->shape[0]);
+                        q4.ple_table_shards.push_back({loc->path, loc->file_offset, row_cursor, shard_rows});
+                        row_cursor += shard_rows;
+                    }
+                    q4.ple_table_rows = row_cursor;
+                }
+            }
+        };
+
+        out.layers.resize(static_cast<size_t>(num_layers));
+        for (int i = 0; i < num_layers; ++i) {
+            parse_qwen4_layer(qbase + "layers." + std::to_string(i) + ".", out.layers[static_cast<size_t>(i)], i);
+        }
+        if (sf.find_tensor("mtp.layers.0.mlp.gate.weight") &&
+            sf.find_tensor("mtp.fc_embedding.weight") && sf.find_tensor("mtp.fc_hidden.weight")) {
+            out.mtp_enorm = unit_offset_norm(req("mtp.pre_fc_norm_embedding.weight", {H}));
+            out.mtp_hnorm = unit_offset_norm(req("mtp.pre_fc_norm_hidden.weight", {hc_dim}));
+            HostTensor fc_emb = req("mtp.fc_embedding.weight", {H, H});
+            HostTensor fc_hid = req("mtp.fc_hidden.weight", {H, H});
+            if (fc_emb.desc.dtype != fc_hid.desc.dtype) {
+                fc_emb = to_f32_host(fc_emb);
+                fc_hid = to_f32_host(fc_hid);
+            }
+            const DType proj_dt = fc_emb.desc.dtype;
+            const size_t half_row = row_nbytes(proj_dt, H);
+            out.mtp_projection = HostTensor::create({H, 2 * H}, proj_dt);
+            for (int64_t r = 0; r < H; ++r) {
+                auto* dst = out.mtp_projection.storage.data() + static_cast<size_t>(r) * (2 * half_row);
+                std::memcpy(dst, fc_emb.bytes().data() + static_cast<size_t>(r) * half_row, half_row);
+                std::memcpy(dst + half_row, fc_hid.bytes().data() + static_cast<size_t>(r) * half_row, half_row);
+            }
+            const std::string mtp_mixer = "mtp.hyper_connection_mixer.";
+            out.mtp_hc_head_norm = unit_offset_norm(req(mtp_mixer + "hc_norm.weight", {hc_dim}));
+            out.mtp_hc_head_down = req(mtp_mixer + "input_mix_weight_down.weight", {hc_lr, hc_dim});
+            out.mtp_hc_head_up = req(mtp_mixer + "input_mix_weight_up.weight", {hc_dim, hc_lr});
+            out.layers.emplace_back();
+            parse_qwen4_layer("mtp.layers.0.", out.layers.back(), -1);
         }
         if (!saw_moe) throw std::runtime_error("Qwen4 Safetensors checkpoint has no routed experts");
         if (out.cfg.dense.intermediate_size <= 0) {
@@ -2259,6 +2324,121 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     if (saw_gdn) out.cfg.arch = "hybrid";
     else if (saw_moe) out.cfg.arch = "moe";
     else out.cfg.arch = "dense";
+    return true;
+} catch (const std::exception& e) {
+    if (err) *err = e.what();
+    return false;
+}
+
+HostTensor stack_expert_matrices(std::vector<HostTensor> mats, int64_t rows, int64_t cols) {
+    if (mats.empty()) throw std::runtime_error("Cannot stack empty expert matrix list");
+    const int64_t experts = static_cast<int64_t>(mats.size());
+    for (const auto& t : mats) {
+        if (t.desc.numel() != rows * cols)
+            throw std::runtime_error("Qwen4 expert geometry mismatch");
+    }
+    bool quantized = true, scaled = false;
+    for (const auto& t : mats) {
+        quantized &= t.desc.dtype == DType::NVFP4 || t.desc.dtype == DType::NVFP4_SCALED;
+        scaled |= t.desc.dtype == DType::NVFP4_SCALED;
+    }
+    if (quantized) {
+        const auto target = scaled ? DType::NVFP4_SCALED : DType::NVFP4;
+        HostTensor stacked = HostTensor::create({experts, rows, cols}, target);
+        const size_t blocks = static_cast<size_t>(rows * cols / 64);
+        const size_t dst_block = dtype_type_size(target);
+        for (int64_t e = 0; e < experts; ++e) {
+            const auto& src = mats[static_cast<size_t>(e)];
+            const auto* bytes = src.bytes().data();
+            auto* expert_dst = stacked.storage.data() + static_cast<size_t>(e) * blocks * dst_block;
+            if (src.desc.dtype == target) {
+                std::memcpy(expert_dst, bytes, blocks * dst_block);
+                continue;
+            }
+            const bool src_scaled = src.desc.dtype == DType::NVFP4_SCALED;
+            const size_t src_block = src_scaled ? 40 : 36;
+            for (size_t b = 0; b < blocks; ++b) {
+                auto* dst = expert_dst + b * dst_block;
+                std::memcpy(dst, bytes + b * src_block, 36);
+                if (target == DType::NVFP4_SCALED) {
+                    const float one = 1.0f;
+                    std::memcpy(dst + 36, src_scaled ? bytes + b * src_block + 36
+                                                     : reinterpret_cast<const uint8_t*>(&one), sizeof(float));
+                }
+            }
+        }
+        return stacked;
+    }
+    DType dt = mats.front().desc.dtype;
+    for (const auto& t : mats) if (t.desc.dtype != dt) { dt = DType::F32; break; }
+    if (dt == DType::F32) for (auto& t : mats) t = to_f32_host(t);
+    HostTensor stacked = HostTensor::create({experts, rows, cols}, dt);
+    const size_t per = static_cast<size_t>(rows * cols) * dtype_type_size(dt) / dtype_block_size(dt);
+    for (int64_t e = 0; e < experts; ++e) {
+        const auto bytes = mats[static_cast<size_t>(e)].bytes();
+        if (bytes.size() != per) throw std::runtime_error("Qwen4 expert byte size mismatch");
+        std::memcpy(stacked.storage.data() + static_cast<size_t>(e) * per, bytes.data(), per);
+    }
+    return stacked;
+}
+
+bool inspect_model_config(const std::string& path, int max_seq_override, HybridModelConfig& out, std::string* err) try {
+    const std::filesystem::path p(std::u8string(path.begin(), path.end()));
+    auto ext = p.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (ext == ".gguf") {
+        GgufFile gf;
+        if (!gf.load(path, err, false)) return false;
+        const std::string arch = gf.get_string("general.architecture", "llama");
+        const std::string prefix = arch + ".";
+        const bool qwen_nextn = arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4exp";
+        const int64_t raw_layers = gf.get_int(prefix + "block_count", 0);
+        const int64_t mtp_layers = qwen_nextn ? gf.get_int(prefix + "nextn_predict_layers", 0) : 0;
+        const auto* emb = gf.find_tensor("token_embd.weight");
+        const int vocab = emb && emb->shape.size() == 2 ? static_cast<int>(emb->shape[0]) : 0;
+        if (raw_layers <= 0 || vocab <= 0) {
+            if (err) *err = "GGUF metadata missing layer count or token_embd.weight";
+            return false;
+        }
+        int ctx_len = static_cast<int>(gf.get_int(prefix + "context_length", 4096));
+        if (ctx_len <= 0) ctx_len = 4096;
+        ctx_len = max_seq_override > 0 ? max_seq_override : std::min(ctx_len, 4096);
+        const int experts = static_cast<int>(gf.get_int(prefix + "expert_count", 0));
+        const bool has_ssm = gf.get_int(prefix + "ssm.inner_size", 0) > 0;
+        out.model_architecture = arch;
+        out.num_layers = static_cast<int>(raw_layers - mtp_layers);
+        out.vocab_size = vocab;
+        out.arch = experts > 0 ? "moe" : has_ssm ? "hybrid" : "dense";
+        out.dense.max_seq_len = ctx_len;
+        out.dense.hidden_size = static_cast<int>(gf.get_int(prefix + "embedding_length", out.dense.hidden_size));
+        out.moe.num_experts = experts;
+        if (const int64_t b = gf.get_int(prefix + "diffusion.block_size", 0); b > 0)
+            out.block_diffusion.block_size = static_cast<int>(b);
+        return true;
+    }
+
+    const auto cfg_path = (std::filesystem::is_directory(p) ? p : p.parent_path()) / "config.json";
+    if (!std::filesystem::exists(cfg_path)) {
+        if (err) *err = "Safetensors directory missing required config.json next to " + path;
+        return false;
+    }
+    const auto cfg_utf8 = cfg_path.u8string();
+    HfTextConfig hf;
+    if (!read_hf_text_config(std::string(cfg_utf8.begin(), cfg_utf8.end()), hf, err)) return false;
+    if (hf.num_hidden_layers <= 0 || hf.vocab_size <= 0 || hf.hidden_size <= 0) {
+        if (err) *err = "config.json missing required model dimensions";
+        return false;
+    }
+    int ctx_len = hf.max_position_embeddings > 0 ? hf.max_position_embeddings : 4096;
+    ctx_len = max_seq_override > 0 ? max_seq_override : std::min(ctx_len, 4096);
+    out.model_architecture = hf.qwen4_moe ? "qwen4exp" : (!hf.model_type.empty() ? hf.model_type : "llama");
+    out.num_layers = hf.num_hidden_layers;
+    out.vocab_size = hf.vocab_size;
+    const bool has_gdn = std::find(hf.layer_types.begin(), hf.layer_types.end(), "linear_attention") != hf.layer_types.end();
+    out.arch = hf.num_experts > 0 ? "moe" : has_gdn ? "hybrid" : "dense";
+    out.dense.max_seq_len = ctx_len;
+    out.dense.hidden_size = hf.hidden_size;
+    out.moe.num_experts = hf.num_experts;
     return true;
 } catch (const std::exception& e) {
     if (err) *err = e.what();

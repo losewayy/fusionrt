@@ -63,6 +63,7 @@ public:
     static int split_id(int32_t gid, int experts_per_layer, int* layer, int* expert);
 
     bool initialized() const { return initialized_; }
+    const Config& config() const { return config_; }
     int num_layers() const { return config_.num_layers; }
     int experts_per_layer() const { return config_.experts_per_layer; }
     int total_experts() const { return total_; }
@@ -81,6 +82,21 @@ public:
         if (count <= 0 || experts == nullptr) return observe_routing(layer, std::span<const int32_t>{});
         observe_routing(layer, std::span<const int32_t>(experts, static_cast<size_t>(count)));
     }
+
+    // Step-synchronous cross-layer runtime helpers: decay once per token step so all
+    // layers keep uniform EMA weighting, and plan swaps from a single layer's routes.
+    void observe_step_decay();
+    void observe_layer_routes(int layer, std::span<const int32_t> experts);
+    void warm_prefill_layer(int layer, std::span<const int32_t> experts);
+    void normalize_prefill_heat(double max_heat = 4.0);
+    std::vector<SwapOp> plan_layer_swaps(int layer, int max_swaps, std::span<const int32_t> recent_experts,
+                                         bool force = false, int active_l1_limit = -1);
+    std::vector<SwapOp> plan_batch_swaps(
+        std::span<const std::pair<int, std::span<const int32_t>>> layer_routes,
+        int total_budget, int per_layer_cap, size_t& round_robin_cursor,
+        bool force = false, int active_l1_limit = -1);
+    bool release_slot_for_swap(int32_t slot, int32_t expected_expert);
+    bool complete_swap(int32_t slot, int32_t promote_expert);
 
     // Candidates need recent_min sightings within the recent ring and strictly
     // more heat than their victim. The current observation batch is never evicted.

@@ -1,0 +1,1488 @@
+#include "cuda_moe_pool.h"
+#include "cuda_profile.h"
+#include "../core/cpu_moe.h"
+
+#ifdef FUSIONRT_ENABLE_CUDA
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <stdexcept>
+
+namespace fusionrt {
+
+namespace {
+
+std::shared_ptr<uint8_t> alloc_pinned_bytes(size_t bytes) {
+    if (!bytes) return {};
+    void* ptr = nullptr;
+    if (cudaHostAlloc(&ptr, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return {};
+        }
+    }
+    return std::shared_ptr<uint8_t>(static_cast<uint8_t*>(ptr),
+                                    [](uint8_t* p) { (void)cudaFreeHost(p); });
+}
+
+const uint8_t* resolve_dev_ptr(const std::shared_ptr<uint8_t>& host) {
+    if (!host) return nullptr;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    void* alias = nullptr;
+    if (cudaHostGetDevicePointer(&alias, host.get(), 0) == cudaSuccess) {
+        return static_cast<const uint8_t*>(alias);
+    }
+    (void)cudaGetLastError();
+#endif
+    return nullptr;
+}
+
+std::shared_ptr<int32_t> alloc_pinned_ints(size_t count) {
+    if (!count) return {};
+    void* ptr = nullptr;
+    if (cudaHostAlloc(&ptr, count * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return {};
+    }
+    return std::shared_ptr<int32_t>(static_cast<int32_t*>(ptr),
+                                    [](int32_t* p) { (void)cudaFreeHost(p); });
+}
+
+void copy_experts_to_pool_slots(const CudaSparseMoELayer& layer, int pool_layer, const CudaMoePool& pool,
+                                std::span<const int32_t> expert_ids, int dst_slot_start,
+                                cudaStream_t stream) {
+    const int n = static_cast<int>(expert_ids.size());
+    if (n <= 0) return;
+
+    struct CopyOp {
+        void* dst;
+        const void* src_host;
+        const void* src_dev;
+        size_t bytes;
+    };
+    thread_local std::vector<CopyOp> ops;
+    ops.clear();
+
+    auto append_coalesced = [&](void* dst, const void* src_host, const void* src_dev, size_t bytes) {
+        if (!bytes || !dst || !src_host) return;
+        if (!ops.empty()) {
+            auto& prev = ops.back();
+            const uint8_t* prev_dst_end = static_cast<const uint8_t*>(prev.dst) + prev.bytes;
+            const uint8_t* prev_host_end = static_cast<const uint8_t*>(prev.src_host) + prev.bytes;
+            const uint8_t* prev_dev_end = prev.src_dev ? (static_cast<const uint8_t*>(prev.src_dev) + prev.bytes) : nullptr;
+            if (prev_dst_end == static_cast<const uint8_t*>(dst) &&
+                prev_host_end == static_cast<const uint8_t*>(src_host) &&
+                ((!prev_dev_end && !src_dev) || (prev_dev_end && prev_dev_end == static_cast<const uint8_t*>(src_dev)))) {
+                prev.bytes += bytes;
+                return;
+            }
+        }
+        ops.push_back({dst, src_host, src_dev, bytes});
+    };
+
+    if (pool.disjoint_l2 && pool_layer >= 0 && static_cast<size_t>(pool_layer) < pool.layers.size()) {
+        const auto& e2l2 = pool.layers[static_cast<size_t>(pool_layer)].expert_to_l2_slot;
+        auto emit_plane = [&](const Tensor& dst_t, size_t unit, int plane_idx) {
+            if (!unit || !dst_t.data) return;
+            uint8_t* dbase = dst_t.ptr<uint8_t>();
+            for (int k = 0; k < n; ++k) {
+                const int eid = expert_ids[static_cast<size_t>(k)];
+                const int cur_s = layer.expert_to_slot[static_cast<size_t>(eid)];
+                const uint8_t* src_h = nullptr;
+                const uint8_t* src_d = nullptr;
+                if (cur_s >= pool.borrow_backup_begin) {
+                    const size_t boff = static_cast<size_t>(cur_s - pool.borrow_backup_begin) * unit;
+                    if (plane_idx == 0) {
+                        src_h = pool.borrow_backup_gate.get() + boff;
+                        src_d = pool.borrow_backup_gate_dev ? pool.borrow_backup_gate_dev + boff : nullptr;
+                    } else if (plane_idx == 1) {
+                        src_h = pool.borrow_backup_up.get() + boff;
+                        src_d = pool.borrow_backup_up_dev ? pool.borrow_backup_up_dev + boff : nullptr;
+                    } else {
+                        src_h = pool.borrow_backup_down.get() + boff;
+                        src_d = pool.borrow_backup_down_dev ? pool.borrow_backup_down_dev + boff : nullptr;
+                    }
+                } else {
+                    const int32_t l2s = e2l2[static_cast<size_t>(eid)];
+                    if (l2s < 0) continue;
+                    const size_t slab = static_cast<size_t>(l2s / pool.l2_slab_slots);
+                    const size_t off = static_cast<size_t>(l2s % pool.l2_slab_slots) * unit;
+                    const auto& sl = pool.l2_slabs[slab];
+                    if (plane_idx == 0) {
+                        src_h = sl.gate_host.get() + off;
+                        src_d = sl.gate_dev ? sl.gate_dev + off : nullptr;
+                    } else if (plane_idx == 1) {
+                        src_h = sl.up_host.get() + off;
+                        src_d = sl.up_dev ? sl.up_dev + off : nullptr;
+                    } else {
+                        src_h = sl.down_host.get() + off;
+                        src_d = sl.down_dev ? sl.down_dev + off : nullptr;
+                    }
+                }
+                append_coalesced(dbase + static_cast<size_t>(dst_slot_start + k) * unit, src_h, src_d, unit);
+            }
+        };
+        emit_plane(pool.gpu_gate_up_w, pool.unit_gate, 0);
+        emit_plane(pool.gpu_up_w, pool.unit_up, 1);
+        emit_plane(pool.gpu_down_w, pool.unit_down, 2);
+    } else {
+        auto collect_plane = [&](const HostTensor& src, const Tensor& dst, size_t unit) {
+            if (!unit || !dst.data || src.bytes().empty()) return;
+            const uint8_t* sbase = src.bytes().data();
+            const uint8_t* sbase_dev = nullptr;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+            if (src.is_pinned()) {
+                void* alias = nullptr;
+                if (cudaHostGetDevicePointer(&alias, const_cast<uint8_t*>(sbase), 0) == cudaSuccess) {
+                    sbase_dev = static_cast<const uint8_t*>(alias);
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+#endif
+            uint8_t* dbase = dst.ptr<uint8_t>();
+            int run_begin = 0;
+            while (run_begin < n) {
+                int run_end = run_begin + 1;
+                while (run_end < n && expert_ids[run_end] == expert_ids[run_end - 1] + 1) ++run_end;
+                const size_t run_count = static_cast<size_t>(run_end - run_begin);
+                const size_t src_off = static_cast<size_t>(expert_ids[run_begin]) * unit;
+                append_coalesced(
+                    dbase + static_cast<size_t>(dst_slot_start + run_begin) * unit,
+                    sbase + src_off,
+                    sbase_dev ? (sbase_dev + src_off) : nullptr,
+                    run_count * unit);
+                run_begin = run_end;
+            }
+        };
+        collect_plane(layer.cpu_gate_up_w, pool.gpu_gate_up_w, pool.unit_gate);
+        collect_plane(layer.cpu_up_w, pool.gpu_up_w, pool.unit_up);
+        collect_plane(layer.cpu_down_w, pool.gpu_down_w, pool.unit_down);
+    }
+
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    constexpr size_t kBatchCap = 128;
+    std::array<void*, kBatchCap> b_dst{};
+    std::array<const void*, kBatchCap> b_src{};
+    std::array<size_t, kBatchCap> b_sz{};
+    cudaMemcpyAttributes attr{};
+    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+#if CUDART_VERSION >= 13040
+    attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+#endif
+    size_t i = 0;
+    while (i < ops.size()) {
+        if (!ops[i].src_dev) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ops[i].dst, ops[i].src_host, ops[i].bytes,
+                                                cudaMemcpyHostToDevice, stream));
+            ++i;
+            continue;
+        }
+        size_t cnt = 0;
+        while (i + cnt < ops.size() && cnt < kBatchCap && ops[i + cnt].src_dev != nullptr) {
+            b_dst[cnt] = ops[i + cnt].dst;
+            b_src[cnt] = ops[i + cnt].src_dev;
+            b_sz[cnt] = ops[i + cnt].bytes;
+            ++cnt;
+        }
+        bool batched_ok = false;
+        if (cnt > 1) {
+            size_t attr_idx = 0;
+            if (cudaMemcpyBatchAsync(b_dst.data(), b_src.data(), b_sz.data(), cnt,
+                                     &attr, &attr_idx, 1, stream) == cudaSuccess) {
+                batched_ok = true;
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+        if (!batched_ok) {
+            for (size_t k = 0; k < cnt; ++k) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ops[i + k].dst, ops[i + k].src_host, ops[i + k].bytes,
+                                                    cudaMemcpyHostToDevice, stream));
+            }
+        }
+        i += cnt;
+    }
+#else
+    for (const auto& op : ops) {
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(op.dst, op.src_host, op.bytes, cudaMemcpyHostToDevice, stream));
+    }
+#endif
+}
+
+void copy_single_expert_to_slot(const CudaSparseMoELayer& layer, CudaMoePool& pool,
+                                int expert, int slot, uint8_t*& staging_cursor, cudaStream_t stream) {
+    auto copy_one = [&](const HostTensor& src, const Tensor& dst, size_t unit) {
+        if (!unit || !dst.data || src.bytes().empty()) return;
+        const uint8_t* sptr = src.bytes().data() + static_cast<size_t>(expert) * unit;
+        uint8_t* dptr = dst.ptr<uint8_t>() + static_cast<size_t>(slot) * unit;
+        if (src.is_pinned()) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dptr, sptr, unit, cudaMemcpyHostToDevice, stream));
+        } else if (staging_cursor) {
+            std::memcpy(staging_cursor, sptr, unit);
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dptr, staging_cursor, unit, cudaMemcpyHostToDevice, stream));
+            staging_cursor += unit;
+        } else {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dptr, sptr, unit, cudaMemcpyHostToDevice, stream));
+        }
+    };
+    copy_one(layer.cpu_gate_up_w, pool.gpu_gate_up_w, pool.unit_gate);
+    copy_one(layer.cpu_up_w, pool.gpu_up_w, pool.unit_up);
+    copy_one(layer.cpu_down_w, pool.gpu_down_w, pool.unit_down);
+}
+
+}  // namespace
+
+CudaMoePool::~CudaMoePool() {
+    release_cuda_resources();
+}
+
+bool CudaMoePool::init_disjoint_l2(int cold_slots, int spare_slots) {
+    if (cold_slots <= 0 || slot_weight_bytes() == 0) return false;
+    l2_slabs.clear();
+    l2_gate_host_ptrs.clear();
+    l2_up_host_ptrs.clear();
+    l2_down_host_ptrs.clear();
+    l2_to_expert.clear();
+    l2_free_slots.clear();
+
+    l2_slab_slots = 256;
+    l2_total_slots = cold_slots + std::max(0, spare_slots);
+    l2_init_cursor = 0;
+    const int num_slabs = (l2_total_slots + l2_slab_slots - 1) / l2_slab_slots;
+    l2_slabs.reserve(static_cast<size_t>(num_slabs));
+    for (int s = 0; s < num_slabs; ++s) {
+        const int cap = std::min(l2_slab_slots, l2_total_slots - s * l2_slab_slots);
+        L2Slab sl;
+        sl.cap_slots = cap;
+        sl.gate_host = alloc_pinned_bytes(static_cast<size_t>(cap) * unit_gate);
+        if (!sl.gate_host) { l2_slabs.clear(); return false; }
+        sl.gate_dev = resolve_dev_ptr(sl.gate_host);
+        if (unit_up > 0) {
+            sl.up_host = alloc_pinned_bytes(static_cast<size_t>(cap) * unit_up);
+            if (!sl.up_host) { l2_slabs.clear(); return false; }
+            sl.up_dev = resolve_dev_ptr(sl.up_host);
+        }
+        sl.down_host = alloc_pinned_bytes(static_cast<size_t>(cap) * unit_down);
+        if (!sl.down_host) { l2_slabs.clear(); return false; }
+        sl.down_dev = resolve_dev_ptr(sl.down_host);
+
+        l2_gate_host_ptrs.push_back(sl.gate_host.get());
+        if (unit_up > 0) l2_up_host_ptrs.push_back(sl.up_host.get());
+        l2_down_host_ptrs.push_back(sl.down_host.get());
+        l2_slabs.push_back(std::move(sl));
+    }
+    l2_to_expert.assign(static_cast<size_t>(l2_total_slots), -1);
+    l2_free_slots.reserve(static_cast<size_t>(std::max(0, spare_slots)));
+    for (int k = l2_total_slots - 1; k >= cold_slots; --k) l2_free_slots.push_back(k);
+    for (auto& lr : layers) lr.expert_to_l2_slot.assign(static_cast<size_t>(E), -1);
+    disjoint_l2 = true;
+    return true;
+}
+
+void CudaMoePool::assign_initial_l2(int pool_layer, int expert, const void* gate_src, const void* up_src, const void* down_src) {
+    if (!disjoint_l2 || pool_layer < 0 || static_cast<size_t>(pool_layer) >= layers.size()) return;
+    if (l2_init_cursor >= l2_total_slots) throw std::runtime_error("Disjoint L2 slab capacity exceeded");
+    const int k = l2_init_cursor++;
+    const size_t slab = static_cast<size_t>(k / l2_slab_slots);
+    const size_t off = static_cast<size_t>(k % l2_slab_slots);
+    auto& sl = l2_slabs[slab];
+    if (gate_src && unit_gate > 0) std::memcpy(sl.gate_host.get() + off * unit_gate, gate_src, unit_gate);
+    if (up_src && unit_up > 0) std::memcpy(sl.up_host.get() + off * unit_up, up_src, unit_up);
+    if (down_src && unit_down > 0) std::memcpy(sl.down_host.get() + off * unit_down, down_src, unit_down);
+    auto& lr = layers[static_cast<size_t>(pool_layer)];
+    if (lr.expert_to_l2_slot.size() != static_cast<size_t>(E)) lr.expert_to_l2_slot.assign(static_cast<size_t>(E), -1);
+    lr.expert_to_l2_slot[static_cast<size_t>(expert)] = k;
+    l2_to_expert[static_cast<size_t>(k)] = GlobalExpertArena::global_id(pool_layer, expert, E);
+}
+
+bool CudaMoePool::fill_cpu_l2_slabs(int pool_layer, CpuMoeL2Slabs& out) const {
+    if (!disjoint_l2 || pool_layer < 0 || static_cast<size_t>(pool_layer) >= layers.size()) return false;
+    out.slab_slots = l2_slab_slots;
+    out.unit_gate = unit_gate;
+    out.unit_up = unit_up;
+    out.unit_down = unit_down;
+    out.gate_slabs = l2_gate_host_ptrs;
+    out.up_slabs = l2_up_host_ptrs;
+    out.down_slabs = l2_down_host_ptrs;
+    out.expert_to_l2_slot = layers[static_cast<size_t>(pool_layer)].expert_to_l2_slot.data();
+    out.num_experts = E;
+    return true;
+}
+
+void CudaMoePool::await_inflight_evict_if_needed(int pool_layer, std::span<const int32_t> routed_ids) {
+    if (!swap_d2h_inflight_.load(std::memory_order_acquire) || swap_inflight_evicts_.empty()) return;
+    bool hit = false;
+    for (const int32_t exp : routed_ids) {
+        for (const int32_t ev_gid : swap_inflight_evicts_) {
+            int el = -1, ee = -1;
+            GlobalExpertArena::split_id(ev_gid, E, &el, &ee);
+            if (el == pool_layer && ee == exp) { hit = true; break; }
+        }
+        if (hit) break;
+    }
+    if (!hit) return;
+    while (swap_done_ev && cudaEventQuery(swap_done_ev) == cudaErrorNotReady) {
+        (void)cudaGetLastError();
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+        _mm_pause();
+#endif
+    }
+    (void)cudaGetLastError();
+    swap_d2h_inflight_.store(false, std::memory_order_release);
+}
+
+void CudaMoePool::init_cuda_resources(CudaContext& ctx) {
+    release_cuda_resources();
+    device_id = ctx.info().device_id;
+    const auto guard = ctx.activate();
+    FUSIONRT_CUDA_CHECK(cudaStreamCreateWithFlags(&swap_stream, cudaStreamNonBlocking));
+    FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&swap_ready_ev, cudaEventDisableTiming));
+    FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&swap_done_ev, cudaEventDisableTiming));
+    for (int i = 0; i < 2; ++i) {
+        FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&ring_upload_done[i], cudaEventDisableTiming));
+        FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&ring_compute_done[i], cudaEventDisableTiming));
+    }
+    const size_t total_slots_map = layers.size() * static_cast<size_t>(E);
+    pinned_slot_maps = alloc_pinned_ints(total_slots_map);
+    if (pinned_slot_maps) {
+        for (size_t i = 0; i < layers.size(); ++i) {
+            std::memcpy(pinned_slot_maps.get() + i * static_cast<size_t>(E),
+                        layers[i].layer->expert_to_slot.data(), static_cast<size_t>(E) * sizeof(int32_t));
+        }
+    }
+    for (int p = 0; p < 2; ++p) prefill_pinned_maps[p] = alloc_pinned_ints(total_slots_map);
+    const size_t batch_staging = slot_weight_bytes() * 4;
+    pinned_swap_staging = alloc_pinned_bytes(batch_staging);
+    pinned_swap_capacity = pinned_swap_staging ? batch_staging : 0;
+    if (disjoint_l2 && l1_slots >= 4 && !layers.empty()) {
+        const double ideal_frac = (layers.size() >= 3 && l1_slots > 2 * E + 32)
+            ? std::clamp(static_cast<double>(2 * E + 16) / static_cast<double>(l1_slots), 0.15, 0.85)
+            : 0.60;
+        const int pre_cap = std::max(1, static_cast<int>(std::ceil(static_cast<double>(l1_slots) * ideal_frac)) + 8);
+        auto alloc_backup = [&](size_t bytes) -> std::shared_ptr<uint8_t> {
+            if (bytes == 0) return {};
+            if (auto p = alloc_pinned_bytes(bytes)) return p;
+            return std::shared_ptr<uint8_t>(new uint8_t[bytes], std::default_delete<uint8_t[]>());
+        };
+        borrow_backup_gate = alloc_backup(static_cast<size_t>(pre_cap) * unit_gate);
+        borrow_backup_gate_dev = resolve_dev_ptr(borrow_backup_gate);
+        if (unit_up > 0) {
+            borrow_backup_up = alloc_backup(static_cast<size_t>(pre_cap) * unit_up);
+            borrow_backup_up_dev = resolve_dev_ptr(borrow_backup_up);
+        }
+        borrow_backup_down = alloc_backup(static_cast<size_t>(pre_cap) * unit_down);
+        borrow_backup_down_dev = resolve_dev_ptr(borrow_backup_down);
+        if (borrow_backup_gate && (unit_up == 0 || borrow_backup_up) && borrow_backup_down) {
+            borrow_backup_cap = pre_cap;
+        } else {
+            borrow_backup_gate.reset();
+            borrow_backup_up.reset();
+            borrow_backup_down.reset();
+            borrow_backup_gate_dev = borrow_backup_up_dev = borrow_backup_down_dev = nullptr;
+        }
+    }
+}
+
+void CudaMoePool::release_cuda_resources() {
+    stop_prefill_issuer();
+    stop_async_worker();
+    async_ring.reset();
+    if (device_id < 0) return;
+    int prev = -1;
+    (void)cudaGetDevice(&prev);
+    (void)cudaSetDevice(device_id);
+    if (swap_stream) {
+        (void)cudaStreamSynchronize(swap_stream);
+        (void)cudaStreamDestroy(swap_stream);
+        swap_stream = nullptr;
+    }
+    auto drop_ev = [](cudaEvent_t& ev) {
+        if (ev) {
+            (void)cudaEventDestroy(ev);
+            ev = nullptr;
+        }
+    };
+    drop_ev(swap_ready_ev);
+    drop_ev(swap_done_ev);
+    for (int i = 0; i < 2; ++i) {
+        drop_ev(ring_upload_done[i]);
+        drop_ev(ring_compute_done[i]);
+    }
+    if (prev >= 0 && prev != device_id) (void)cudaSetDevice(prev);
+    pinned_slot_maps.reset();
+    pinned_swap_staging.reset();
+    pinned_swap_capacity = 0;
+    for (int p = 0; p < 2; ++p) prefill_pinned_maps[p].reset();
+    prefill_pinned_idx.reset();
+    borrow_backup_gate.reset();
+    borrow_backup_up.reset();
+    borrow_backup_down.reset();
+    borrow_backup_gate_dev = borrow_backup_up_dev = borrow_backup_down_dev = nullptr;
+    borrow_backup_cap = 0;
+    device_id = -1;
+}
+
+void CudaMoePool::on_layer_step_begin(int pool_layer, cudaStream_t stream) {
+    if (prefill_active) return;
+    if (pool_layer == 0) {
+        arena.observe_step_decay();
+        ++decode_ticks;
+        has_decoded_ = true;
+    }
+    if (!swap_in_flight) return;
+    const cudaError_t q = cudaEventQuery(swap_done_ev);
+    if (q == cudaErrorNotReady) {
+        (void)cudaGetLastError();
+        return;
+    }
+    if (q != cudaSuccess) FUSIONRT_CUDA_CHECK(q);
+
+    swap_d2h_inflight_.store(false, std::memory_order_release);
+    swap_inflight_evicts_.clear();
+
+    std::vector<bool> dirty(layers.size(), false);
+    for (const auto& c : pending_commits) {
+        const int32_t gid = GlobalExpertArena::global_id(c.pool_layer, c.expert, E);
+        arena.complete_swap(c.slot, gid);
+        layers[static_cast<size_t>(c.pool_layer)].layer->expert_to_slot[c.expert] = c.slot;
+        if (disjoint_l2 && c.src_l2_slot >= 0) {
+            layers[static_cast<size_t>(c.pool_layer)].expert_to_l2_slot[c.expert] = -1;
+            l2_to_expert[static_cast<size_t>(c.src_l2_slot)] = -1;
+            l2_free_slots.push_back(c.src_l2_slot);
+        }
+        dirty[static_cast<size_t>(c.pool_layer)] = true;
+    }
+    for (size_t i = 0; i < layers.size(); ++i) {
+        if (!dirty[i]) continue;
+        auto* layer = layers[i].layer;
+        if (pinned_slot_maps) {
+            int32_t* dst_h = pinned_slot_maps.get() + i * static_cast<size_t>(E);
+            std::memcpy(dst_h, layer->expert_to_slot.data(), static_cast<size_t>(E) * sizeof(int32_t));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(layer->d_expert_to_slot.ptr(), dst_h,
+                                                static_cast<size_t>(E) * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, stream));
+        } else {
+            FUSIONRT_CUDA_CHECK(cudaMemcpy(layer->d_expert_to_slot.ptr(), layer->expert_to_slot.data(),
+                                           static_cast<size_t>(E) * sizeof(int32_t), cudaMemcpyHostToDevice));
+        }
+    }
+    pending_commits.clear();
+    swap_in_flight = false;
+}
+
+void CudaMoePool::drain_swaps(cudaStream_t stream) {
+    if (!swap_in_flight) return;
+    if (swap_stream) FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(swap_stream));
+    on_layer_step_begin(-1, stream);
+}
+
+void CudaMoePool::schedule_async_swaps(int pool_layer, std::span<const int32_t> recent_experts,
+                                       cudaStream_t stream, bool force, int max_moves,
+                                       double* out_host_ms, size_t* out_bytes, int* out_moves) {
+    if (prefill_active || pool_layer < 0 || static_cast<size_t>(pool_layer) >= layers.size()) return;
+    arena.observe_layer_routes(pool_layer, recent_experts);
+    launch_swaps_for_layer(pool_layer, recent_experts, stream, force, max_moves, out_host_ms, out_bytes, out_moves);
+}
+
+void CudaMoePool::launch_swaps_for_layer(int pool_layer, std::span<const int32_t> recent_experts,
+                                         cudaStream_t stream, bool force, int max_moves,
+                                         double* out_host_ms, size_t* out_bytes, int* out_moves) {
+    if (pool_layer < 0 || static_cast<size_t>(pool_layer) >= layers.size()) return;
+    const std::array<std::pair<int, std::span<const int32_t>>, 1> single{{{pool_layer, recent_experts}}};
+    launch_swaps_batch(single, stream, force, max_moves, max_moves, out_host_ms, out_bytes, out_moves);
+}
+
+void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<const int32_t>>> layer_routes,
+                                     cudaStream_t stream, bool force, int total_budget, int per_layer_cap,
+                                     double* out_host_ms, size_t* out_bytes, int* out_moves) {
+    if (prefill_active || layer_routes.empty() || total_budget <= 0 || per_layer_cap <= 0) return;
+    if (swap_in_flight) return;
+    if (!force && (decode_ticks % arena.config().adapt_every != 0)) return;
+
+    const auto t0 = out_host_ms ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const size_t per_slot = slot_weight_bytes();
+    int unpinned_slots_left = (per_slot > 0 && pinned_swap_capacity > 0)
+        ? static_cast<int>(pinned_swap_capacity / per_slot) : 0;
+    const auto layer_all_pinned = [&](int pl) {
+        if (disjoint_l2) return true;
+        const auto* l = layers[static_cast<size_t>(pl)].layer;
+        return l->cpu_gate_up_w.is_pinned() &&
+               (l->cpu_up_w.bytes().empty() || l->cpu_up_w.is_pinned()) &&
+               l->cpu_down_w.is_pinned();
+    };
+
+    std::vector<bool> dirty(layers.size(), false);
+    pending_commits.clear();
+    swap_inflight_evicts_.clear();
+    const auto ops = arena.plan_batch_swaps(layer_routes, total_budget, per_layer_cap, async_swap_cursor, force);
+    for (const auto& op : ops) {
+        if (disjoint_l2 && l2_free_slots.empty()) break;
+        int n_layer = -1, n_exp = -1;
+        GlobalExpertArena::split_id(op.promote_expert, E, &n_layer, &n_exp);
+        if (n_layer < 0 || static_cast<size_t>(n_layer) >= layers.size()) continue;
+        const bool pinned_ok = layer_all_pinned(n_layer);
+        if (!pinned_ok && unpinned_slots_left <= 0) continue;
+        int v_layer = -1, v_exp = -1;
+        GlobalExpertArena::split_id(op.evict_expert, E, &v_layer, &v_exp);
+        if (v_layer < 0 || v_exp < 0) continue;
+        int src_l2 = -1, dst_l2 = -1;
+        if (disjoint_l2) {
+            src_l2 = layers[static_cast<size_t>(n_layer)].expert_to_l2_slot[static_cast<size_t>(n_exp)];
+            if (src_l2 < 0) continue;
+        }
+        if (!arena.release_slot_for_swap(op.evict_slot, op.evict_expert)) continue;
+        layers[static_cast<size_t>(v_layer)].layer->expert_to_slot[v_exp] = -1;
+        if (disjoint_l2) {
+            dst_l2 = l2_free_slots.back();
+            l2_free_slots.pop_back();
+            layers[static_cast<size_t>(v_layer)].expert_to_l2_slot[static_cast<size_t>(v_exp)] = dst_l2;
+            l2_to_expert[static_cast<size_t>(dst_l2)] = op.evict_expert;
+            swap_inflight_evicts_.push_back(op.evict_expert);
+        }
+        dirty[static_cast<size_t>(v_layer)] = true;
+        pending_commits.push_back({n_layer, n_exp, op.evict_slot, v_layer, v_exp, src_l2, dst_l2});
+        if (!pinned_ok) --unpinned_slots_left;
+    }
+    if (pending_commits.empty()) return;
+
+    // Phase 1: push victim invalidations (-1) onto compute stream BEFORE recording swap_ready_ev.
+    // This ensures no subsequent layer in the same or next step reads a slot while DMA overwrites it.
+    for (size_t i = 0; i < layers.size(); ++i) {
+        if (!dirty[i]) continue;
+        auto* layer = layers[i].layer;
+        if (pinned_slot_maps) {
+            int32_t* dst_h = pinned_slot_maps.get() + i * static_cast<size_t>(E);
+            std::memcpy(dst_h, layer->expert_to_slot.data(), static_cast<size_t>(E) * sizeof(int32_t));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(layer->d_expert_to_slot.ptr(), dst_h,
+                                                static_cast<size_t>(E) * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, stream));
+        } else {
+            FUSIONRT_CUDA_CHECK(cudaMemcpy(layer->d_expert_to_slot.ptr(), layer->expert_to_slot.data(),
+                                           static_cast<size_t>(E) * sizeof(int32_t), cudaMemcpyHostToDevice));
+        }
+    }
+    FUSIONRT_CUDA_CHECK(cudaEventRecord(swap_ready_ev, stream));
+    FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(swap_stream, swap_ready_ev, 0));
+
+    if (disjoint_l2) {
+        auto copy_l1_to_l2 = [&](int l1_s, int l2_k) {
+            const auto& sl = l2_slabs[static_cast<size_t>(l2_k / l2_slab_slots)];
+            const size_t loff = static_cast<size_t>(l2_k % l2_slab_slots);
+            if (unit_gate > 0) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(sl.gate_host.get() + loff * unit_gate,
+                                                    gpu_gate_up_w.ptr<uint8_t>() + static_cast<size_t>(l1_s) * unit_gate,
+                                                    unit_gate, cudaMemcpyDeviceToHost, swap_stream));
+            }
+            if (unit_up > 0) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(sl.up_host.get() + loff * unit_up,
+                                                    gpu_up_w.ptr<uint8_t>() + static_cast<size_t>(l1_s) * unit_up,
+                                                    unit_up, cudaMemcpyDeviceToHost, swap_stream));
+            }
+            if (unit_down > 0) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(sl.down_host.get() + loff * unit_down,
+                                                    gpu_down_w.ptr<uint8_t>() + static_cast<size_t>(l1_s) * unit_down,
+                                                    unit_down, cudaMemcpyDeviceToHost, swap_stream));
+            }
+        };
+        auto copy_l2_to_l1 = [&](int l2_k, int l1_s) {
+            const auto& sl = l2_slabs[static_cast<size_t>(l2_k / l2_slab_slots)];
+            const size_t loff = static_cast<size_t>(l2_k % l2_slab_slots);
+            if (unit_gate > 0) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(gpu_gate_up_w.ptr<uint8_t>() + static_cast<size_t>(l1_s) * unit_gate,
+                                                    sl.gate_host.get() + loff * unit_gate,
+                                                    unit_gate, cudaMemcpyHostToDevice, swap_stream));
+            }
+            if (unit_up > 0) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(gpu_up_w.ptr<uint8_t>() + static_cast<size_t>(l1_s) * unit_up,
+                                                    sl.up_host.get() + loff * unit_up,
+                                                    unit_up, cudaMemcpyHostToDevice, swap_stream));
+            }
+            if (unit_down > 0) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(gpu_down_w.ptr<uint8_t>() + static_cast<size_t>(l1_s) * unit_down,
+                                                    sl.down_host.get() + loff * unit_down,
+                                                    unit_down, cudaMemcpyHostToDevice, swap_stream));
+            }
+        };
+        for (const auto& c : pending_commits) copy_l1_to_l2(c.slot, c.dst_l2_slot);
+        for (const auto& c : pending_commits) copy_l2_to_l1(c.src_l2_slot, c.slot);
+        swap_d2h_inflight_.store(true, std::memory_order_release);
+    } else {
+        uint8_t* staging_cursor = pinned_swap_staging.get();
+        for (const auto& c : pending_commits) {
+            copy_single_expert_to_slot(*layers[static_cast<size_t>(c.pool_layer)].layer, *this,
+                                       c.expert, c.slot, staging_cursor, swap_stream);
+        }
+    }
+    FUSIONRT_CUDA_CHECK(cudaEventRecord(swap_done_ev, swap_stream));
+    swap_in_flight = true;
+
+    if (out_host_ms)
+        *out_host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (out_bytes) *out_bytes += pending_commits.size() * (per_slot + static_cast<size_t>(E) * sizeof(int32_t));
+    if (out_moves) *out_moves += static_cast<int>(pending_commits.size());
+}
+
+void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens) {
+    if (prefill_active || l1_slots < 4 || layers.empty()) return;
+    finish_async_step(ctx, ctx.stream(), true);
+    async_active_.store(false, std::memory_order_release);
+    drain_swaps(ctx.stream());
+    // Target ~2 full layers + 16 slots so both double-buffered rings hold 100% of any
+    // layer's missing experts. Small buckets (e.g. 8 layers in mixed-quant GGUFs)
+    // need up to ~80% of their slots to fit 2 * E cleanly without falling back to CPU.
+    const double ideal_frac = (layers.size() >= 3 && l1_slots > 2 * E + 32)
+        ? std::clamp(static_cast<double>(2 * E + 16) / static_cast<double>(l1_slots), 0.15, 0.85)
+        : 0.60;
+    borrower = ElasticSlotBorrower(arena, ElasticSlotBorrower::Config{
+        .min_prefill_tokens = 256,
+        .min_fraction = std::min(0.5, ideal_frac),
+        .max_fraction = ideal_frac,
+    });
+    if (!borrower.enter_prefill(total_tokens, ideal_frac)) return;
+
+    const auto& plan = borrower.plan();
+    ring_slots = std::min(plan.rings[0].slots(), plan.rings[1].slots());
+    prefill_active = true;
+    prefill_warmed = false;
+    ring_cursor = 0;
+    ring_queued_layer = -1;
+    ring_queued_parity = -1;
+    ring_compute_recorded = {false, false};
+    prefill_recorded_batches.clear();
+
+    if (disjoint_l2) {
+        const int borrow_count = l1_slots - plan.borrow_begin;
+        borrow_backup_begin = plan.borrow_begin;
+        if (borrow_count > borrow_backup_cap) {
+            borrow_backup_gate.reset();
+            borrow_backup_up.reset();
+            borrow_backup_down.reset();
+            borrow_backup_gate_dev = borrow_backup_up_dev = borrow_backup_down_dev = nullptr;
+            borrow_backup_cap = 0;
+            auto alloc_backup = [&](size_t bytes) -> std::shared_ptr<uint8_t> {
+                if (bytes == 0) return {};
+                if (auto p = alloc_pinned_bytes(bytes)) return p;
+                return std::shared_ptr<uint8_t>(new uint8_t[bytes], std::default_delete<uint8_t[]>());
+            };
+            borrow_backup_gate = alloc_backup(static_cast<size_t>(borrow_count) * unit_gate);
+            borrow_backup_gate_dev = resolve_dev_ptr(borrow_backup_gate);
+            if (unit_up > 0) {
+                borrow_backup_up = alloc_backup(static_cast<size_t>(borrow_count) * unit_up);
+                borrow_backup_up_dev = resolve_dev_ptr(borrow_backup_up);
+            }
+            borrow_backup_down = alloc_backup(static_cast<size_t>(borrow_count) * unit_down);
+            borrow_backup_down_dev = resolve_dev_ptr(borrow_backup_down);
+            if (!borrow_backup_gate || (unit_up > 0 && !borrow_backup_up) || !borrow_backup_down) {
+                throw std::runtime_error("Disjoint L2 failed to allocate borrow_backup");
+            }
+            borrow_backup_cap = borrow_count;
+        }
+        borrow_saved_gids.resize(static_cast<size_t>(borrow_count));
+        for (int b = 0; b < borrow_count; ++b) {
+            borrow_saved_gids[static_cast<size_t>(b)] = arena.slot_expert(plan.borrow_begin + b);
+        }
+        // D2H back up the borrowed L1 tail into pinned host backup before ring DMAs overwrite it.
+        const size_t cnt = static_cast<size_t>(borrow_count);
+        if (unit_gate > 0) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                borrow_backup_gate.get(),
+                gpu_gate_up_w.ptr<uint8_t>() + static_cast<size_t>(plan.borrow_begin) * unit_gate,
+                cnt * unit_gate, cudaMemcpyDeviceToHost, swap_stream));
+        }
+        if (unit_up > 0) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                borrow_backup_up.get(),
+                gpu_up_w.ptr<uint8_t>() + static_cast<size_t>(plan.borrow_begin) * unit_up,
+                cnt * unit_up, cudaMemcpyDeviceToHost, swap_stream));
+        }
+        if (unit_down > 0) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                borrow_backup_down.get(),
+                gpu_down_w.ptr<uint8_t>() + static_cast<size_t>(plan.borrow_begin) * unit_down,
+                cnt * unit_down, cudaMemcpyDeviceToHost, swap_stream));
+        }
+    }
+
+    const size_t n = layers.size();
+    int max_k = 1;
+    for (const auto& lr : layers) {
+        if (lr.layer) max_k = std::max(max_k, lr.layer->cfg.top_k);
+    }
+    const size_t need_idx_cap = static_cast<size_t>(std::max(1, total_tokens)) * n * static_cast<size_t>(max_k);
+    if (prefill_pinned_idx_cap < need_idx_cap) {
+        auto buf = alloc_pinned_ints(need_idx_cap);
+        if (buf) {
+            prefill_pinned_idx = std::move(buf);
+            prefill_pinned_idx_cap = need_idx_cap;
+        }
+    }
+    prefill_missing_experts.assign(n, {});
+    prefill_layer_ok.assign(n, 0);
+
+    prefill_covered_layers_.clear();
+    for (size_t i = 0; i < n; ++i) {
+        const auto& e2s = layers[i].layer->expert_to_slot;
+        auto& missing = prefill_missing_experts[i];
+        missing.reserve(static_cast<size_t>(E));
+        for (int e = 0; e < E; ++e) {
+            if (e2s[static_cast<size_t>(e)] < 0 || e2s[static_cast<size_t>(e)] >= plan.borrow_begin) {
+                missing.push_back(e);
+            }
+        }
+        if (static_cast<int>(missing.size()) <= ring_slots) {
+            prefill_layer_ok[i] = 1;
+            prefill_covered_layers_.push_back(static_cast<int>(i));
+            for (int p = 0; p < 2; ++p) {
+                if (!prefill_pinned_maps[p]) continue;
+                int32_t* map = prefill_pinned_maps[p].get() + i * static_cast<size_t>(E);
+                const int ring_begin = plan.rings[p].begin;
+                for (int e = 0; e < E; ++e) {
+                    const int cur = e2s[static_cast<size_t>(e)];
+                    map[e] = (cur >= 0 && cur < plan.borrow_begin) ? cur : -1;
+                }
+                for (size_t k = 0; k < missing.size(); ++k) {
+                    map[missing[k]] = ring_begin + static_cast<int>(k);
+                }
+            }
+        }
+    }
+    if (!prefill_covered_layers_.empty()) {
+        ensure_prefill_issuer();
+        const int cov_n = static_cast<int>(prefill_covered_layers_.size());
+        {
+            std::lock_guard<std::mutex> lk(prefill_mu_);
+            prefill_jobs_.clear();
+            prefill_job_head_ = 0;
+            prefill_step_cursor_ = 0;
+            prefill_step_submitted_ = -1;
+            prefill_chunk_end_step_ = cov_n;
+            prefill_issuer_err_.clear();
+            prefill_jobs_.push_back({0, prefill_covered_layers_[0], 0});
+            prefill_step_enqueued_ = 1;
+            if (cov_n >= 2) {
+                prefill_jobs_.push_back({1, prefill_covered_layers_[1], 1});
+                prefill_step_enqueued_ = 2;
+            }
+        }
+        prefill_cv_.notify_all();
+    }
+}
+
+void CudaMoePool::ensure_prefill_issuer() {
+    if (prefill_issuer_.joinable()) return;
+    prefill_issuer_stop_ = false;
+    prefill_issuer_ = std::thread([this]() { prefill_issuer_loop(); });
+}
+
+void CudaMoePool::stop_prefill_issuer() {
+    {
+        std::lock_guard<std::mutex> lk(prefill_mu_);
+        prefill_issuer_stop_ = true;
+    }
+    prefill_cv_.notify_all();
+    if (prefill_issuer_.joinable()) prefill_issuer_.join();
+}
+
+void CudaMoePool::prefill_issuer_loop() {
+    if (device_id >= 0) (void)cudaSetDevice(device_id);
+    while (true) {
+        std::array<int, 3> job{};
+        {
+            std::unique_lock<std::mutex> lk(prefill_mu_);
+            prefill_cv_.wait(lk, [&]() {
+                return prefill_issuer_stop_ || prefill_job_head_ < prefill_jobs_.size();
+            });
+            if (prefill_issuer_stop_ && prefill_job_head_ >= prefill_jobs_.size()) return;
+            job = prefill_jobs_[prefill_job_head_++];
+            if (prefill_job_head_ >= prefill_jobs_.size()) {
+                prefill_jobs_.clear();
+                prefill_job_head_ = 0;
+            }
+            prefill_issuer_busy_ = true;
+        }
+        std::string err;
+        try {
+            enqueue_prefill_ring(job[1], job[2]);
+        } catch (const std::exception& ex) {
+            err = ex.what();
+        }
+        {
+            std::lock_guard<std::mutex> lk(prefill_mu_);
+            if (!err.empty() && prefill_issuer_err_.empty()) prefill_issuer_err_ = std::move(err);
+            prefill_step_submitted_ = std::max(prefill_step_submitted_, job[0]);
+            prefill_issuer_busy_ = false;
+        }
+        prefill_cv_.notify_all();
+    }
+}
+
+void CudaMoePool::enqueue_prefill_ring(int pool_layer, int parity) {
+    if (!prefill_covers_layer(pool_layer)) return;
+    static const bool pprof = []() {
+        const char* e = std::getenv("FUSIONRT_PREFILL_PROFILE");
+        return e && e[0] == '1';
+    }();
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = pprof ? Clock::now() : Clock::time_point{};
+    const int ring_begin = borrower.plan().rings[parity].begin;
+    if (ring_compute_recorded[parity]) {
+        FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(swap_stream, ring_compute_done[parity], 0));
+    }
+    const auto t1 = pprof ? Clock::now() : Clock::time_point{};
+    copy_experts_to_pool_slots(*layers[static_cast<size_t>(pool_layer)].layer, pool_layer, *this,
+                               prefill_missing_experts[static_cast<size_t>(pool_layer)],
+                               ring_begin, swap_stream);
+    const auto t2 = pprof ? Clock::now() : Clock::time_point{};
+    FUSIONRT_CUDA_CHECK(cudaEventRecord(ring_upload_done[parity], swap_stream));
+    // Flush WDDM user-mode DMA queue so H2D overlaps immediately with compute stream.
+    (void)cudaEventQuery(ring_upload_done[parity]);
+    (void)cudaGetLastError();
+    const auto t3 = pprof ? Clock::now() : Clock::time_point{};
+    if (pprof) {
+        const double total_ms = std::chrono::duration<double, std::milli>(t3 - t0).count();
+        if (total_ms > 5.0 || pool_layer == 0 || pool_layer == 25 || pool_layer == 39) {
+            std::fprintf(stderr, "[ENQ_RING L%d p=%d] total=%.2fms wait_ev=%.2f copy=%.2f rec_q=%.2f\n",
+                         pool_layer, parity, total_ms,
+                         std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                         std::chrono::duration<double, std::milli>(t2 - t1).count(),
+                         std::chrono::duration<double, std::milli>(t3 - t2).count());
+        }
+    }
+    ring_queued_layer = pool_layer;
+    ring_queued_parity = parity;
+}
+
+bool CudaMoePool::prepare_prefill_layer(int pool_layer, cudaStream_t stream, int& out_parity,
+                                        bool /*prefetch_next*/, bool has_more_chunks) {
+    if (!prefill_covers_layer(pool_layer)) return false;
+    static const bool pprof = []() {
+        const char* e = std::getenv("FUSIONRT_PREFILL_PROFILE");
+        return e && e[0] == '1';
+    }();
+    static double acc_enq_cpu = 0;
+    if (pprof && pool_layer == 0) acc_enq_cpu = 0;
+    const auto te0 = pprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+    const int cov_n = static_cast<int>(prefill_covered_layers_.size());
+    int my_step = 0;
+    int parity = 0;
+    {
+        std::unique_lock<std::mutex> lk(prefill_mu_);
+        my_step = prefill_step_cursor_++;
+        parity = my_step & 1;
+        const int chunk_idx = cov_n > 0 ? (my_step / cov_n) : 0;
+        const int target_end = (chunk_idx + (has_more_chunks ? 2 : 1)) * cov_n;
+        prefill_chunk_end_step_ = std::max(prefill_chunk_end_step_, target_end);
+        if (my_step >= prefill_step_enqueued_) {
+            prefill_jobs_.push_back({my_step, pool_layer, parity});
+            prefill_step_enqueued_ = my_step + 1;
+            prefill_cv_.notify_one();
+        }
+        prefill_cv_.wait(lk, [&]() {
+            return prefill_step_submitted_ >= my_step || !prefill_issuer_err_.empty();
+        });
+        if (!prefill_issuer_err_.empty()) {
+            throw std::runtime_error(prefill_issuer_err_);
+        }
+    }
+    ++ring_cursor;
+    out_parity = parity;
+
+    // Wait on swap_stream finishing this ring's upload on GPU.
+    FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(stream, ring_upload_done[parity], 0));
+    if (prefill_pinned_maps[parity]) {
+        const int32_t* src_map = prefill_pinned_maps[parity].get() + static_cast<size_t>(pool_layer) * E;
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(layers[static_cast<size_t>(pool_layer)].layer->d_expert_to_slot.ptr(),
+                                            src_map, static_cast<size_t>(E) * sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, stream));
+    }
+    if (pprof) {
+        acc_enq_cpu += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - te0).count();
+        if (pool_layer == prefill_covered_layers_.back()) {
+            std::fprintf(stderr, "[POOL_PREP] wait_issuer=%.2fms pinned_idx_cap=%zu\n",
+                         acc_enq_cpu, prefill_pinned_idx_cap);
+        }
+    }
+    return true;
+}
+
+void CudaMoePool::record_prefill_layer_done(int parity, cudaStream_t stream) {
+    FUSIONRT_CUDA_CHECK(cudaEventRecord(ring_compute_done[parity], stream));
+    ring_compute_recorded[parity] = true;
+    const int cov_n = static_cast<int>(prefill_covered_layers_.size());
+    if (cov_n <= 0) return;
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lk(prefill_mu_);
+        if (prefill_step_enqueued_ < prefill_chunk_end_step_) {
+            const int next_s = prefill_step_enqueued_++;
+            const int next_layer = prefill_covered_layers_[static_cast<size_t>(next_s % cov_n)];
+            prefill_jobs_.push_back({next_s, next_layer, parity});
+            notify = true;
+        }
+    }
+    if (notify) prefill_cv_.notify_one();
+}
+
+void CudaMoePool::record_prefill_routes_async(int pool_layer, const int32_t* d_topk_idx, int count_ints,
+                                              cudaStream_t stream) {
+    if (!prefill_active || count_ints <= 0 || !d_topk_idx) return;
+    size_t used_ints = 0;
+    for (const auto& b : prefill_recorded_batches) used_ints += static_cast<size_t>(b.second);
+    if (used_ints + static_cast<size_t>(count_ints) > prefill_pinned_idx_cap) {
+        const size_t new_cap = std::max<size_t>(used_ints + static_cast<size_t>(count_ints),
+                                                std::max<size_t>(1 << 18, prefill_pinned_idx_cap * 2));
+        auto next_buf = alloc_pinned_ints(new_cap);
+        if (!next_buf) return;
+        if (prefill_pinned_idx && used_ints > 0) {
+            FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::memcpy(next_buf.get(), prefill_pinned_idx.get(), used_ints * sizeof(int32_t));
+        }
+        prefill_pinned_idx = std::move(next_buf);
+        prefill_pinned_idx_cap = new_cap;
+    }
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(prefill_pinned_idx.get() + used_ints, d_topk_idx,
+                                        static_cast<size_t>(count_ints) * sizeof(int32_t),
+                                        cudaMemcpyDeviceToHost, stream));
+    prefill_recorded_batches.emplace_back(pool_layer, count_ints);
+    prefill_warmed = true;
+}
+
+void CudaMoePool::end_prefill(CudaContext& ctx) {
+    if (!prefill_active) return;
+    {
+        std::unique_lock<std::mutex> lk(prefill_mu_);
+        prefill_cv_.wait(lk, [&]() {
+            return prefill_job_head_ >= prefill_jobs_.size() && !prefill_issuer_busy_;
+        });
+    }
+    const auto stream = ctx.stream();
+    FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (swap_stream) FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(swap_stream));
+
+    if (prefill_warmed && !has_decoded_ && prefill_pinned_idx) {
+        size_t offset = 0;
+        for (const auto& [pl, cnt] : prefill_recorded_batches) {
+            arena.warm_prefill_layer(pl, std::span<const int32_t>(prefill_pinned_idx.get() + offset,
+                                                                  static_cast<size_t>(cnt)));
+            offset += static_cast<size_t>(cnt);
+        }
+    }
+    prefill_recorded_batches.clear();
+
+    const auto leave = borrower.leave_prefill();
+    const int borrow_begin = leave.restored.begin;
+    const size_t n = layers.size();
+
+    // Seed L1 with prompt top-K only before first decode; after decode has warmed
+    // L1, preserve the entire L1 working set cleanly across subsequent prefills.
+    std::vector<int32_t> target_resident(static_cast<size_t>(l1_slots), -1);
+    std::vector<uint8_t> keep_slot(static_cast<size_t>(l1_slots), 0);
+    if (prefill_warmed && !has_decoded_) {
+        for (int s = 0; s < borrow_begin; ++s) {
+            target_resident[static_cast<size_t>(s)] = arena.slot_expert(s);
+            keep_slot[static_cast<size_t>(s)] = 1;
+        }
+        const auto ranked = arena.ranked_heat();
+        int dst_s = borrow_begin;
+        for (size_t i = 0; i < ranked.size() && dst_s < l1_slots; ++i) {
+            const int32_t gid = ranked[i];
+            const int32_t cur_slot = arena.l1_slot(gid);
+            if (cur_slot >= 0 && cur_slot < borrow_begin) continue;
+            target_resident[static_cast<size_t>(dst_s++)] = gid;
+        }
+    } else {
+        for (int s = 0; s < l1_slots; ++s) {
+            target_resident[static_cast<size_t>(s)] = arena.slot_expert(s);
+            if (s < borrow_begin) keep_slot[static_cast<size_t>(s)] = 1;
+        }
+    }
+
+    // Upload only slots that changed or were overwritten by the prefill rings, batched over swap_stream.
+    if (disjoint_l2) {
+        const size_t total_gids = n * static_cast<size_t>(E);
+        const int borrow_count = static_cast<int>(borrow_saved_gids.size());
+        std::vector<int32_t> gid_backup_idx(total_gids, -1);
+        for (int b = 0; b < borrow_count; ++b) {
+            const int32_t bg = borrow_saved_gids[static_cast<size_t>(b)];
+            if (bg >= 0 && static_cast<size_t>(bg) < total_gids) gid_backup_idx[static_cast<size_t>(bg)] = b;
+        }
+        std::vector<uint8_t> in_target(total_gids, 0);
+        for (int s = 0; s < l1_slots; ++s) {
+            const int32_t tg = target_resident[static_cast<size_t>(s)];
+            if (tg >= 0 && static_cast<size_t>(tg) < total_gids) in_target[static_cast<size_t>(tg)] = 1;
+        }
+        auto h2d_to_l1 = [&](const void* g_src, const void* u_src, const void* d_src, int dst_slot) {
+            if (unit_gate > 0 && g_src) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                    gpu_gate_up_w.ptr<uint8_t>() + static_cast<size_t>(dst_slot) * unit_gate,
+                    g_src, unit_gate, cudaMemcpyHostToDevice, swap_stream));
+            }
+            if (unit_up > 0 && u_src) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                    gpu_up_w.ptr<uint8_t>() + static_cast<size_t>(dst_slot) * unit_up,
+                    u_src, unit_up, cudaMemcpyHostToDevice, swap_stream));
+            }
+            if (unit_down > 0 && d_src) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                    gpu_down_w.ptr<uint8_t>() + static_cast<size_t>(dst_slot) * unit_down,
+                    d_src, unit_down, cudaMemcpyHostToDevice, swap_stream));
+            }
+        };
+        auto d2h_l1_to_l2 = [&](int src_slot, int dst_l2) {
+            const auto& sl = l2_slabs[static_cast<size_t>(dst_l2 / l2_slab_slots)];
+            const size_t loff = static_cast<size_t>(dst_l2 % l2_slab_slots);
+            if (unit_gate > 0) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                    sl.gate_host.get() + loff * unit_gate,
+                    gpu_gate_up_w.ptr<uint8_t>() + static_cast<size_t>(src_slot) * unit_gate,
+                    unit_gate, cudaMemcpyDeviceToHost, swap_stream));
+            }
+            if (unit_up > 0) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                    sl.up_host.get() + loff * unit_up,
+                    gpu_up_w.ptr<uint8_t>() + static_cast<size_t>(src_slot) * unit_up,
+                    unit_up, cudaMemcpyDeviceToHost, swap_stream));
+            }
+            if (unit_down > 0) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                    sl.down_host.get() + loff * unit_down,
+                    gpu_down_w.ptr<uint8_t>() + static_cast<size_t>(src_slot) * unit_down,
+                    unit_down, cudaMemcpyDeviceToHost, swap_stream));
+            }
+        };
+        // Phase 1: Fill [borrow_begin .. l1_slots) first so promoted L2 slots become free.
+        std::vector<int32_t> freed_l2;
+        for (int s = borrow_begin; s < l1_slots; ++s) {
+            const int32_t gid = target_resident[static_cast<size_t>(s)];
+            if (gid < 0) continue;
+            const int32_t b_idx = gid_backup_idx[static_cast<size_t>(gid)];
+            if (b_idx >= 0) {
+                const size_t bo = static_cast<size_t>(b_idx);
+                h2d_to_l1(borrow_backup_gate.get() + bo * unit_gate,
+                          unit_up > 0 ? borrow_backup_up.get() + bo * unit_up : nullptr,
+                          borrow_backup_down.get() + bo * unit_down, s);
+            } else {
+                int nl = -1, ne = -1;
+                GlobalExpertArena::split_id(gid, E, &nl, &ne);
+                const int32_t l2s = layers[static_cast<size_t>(nl)].expert_to_l2_slot[static_cast<size_t>(ne)];
+                if (l2s >= 0) {
+                    const auto& sl = l2_slabs[static_cast<size_t>(l2s / l2_slab_slots)];
+                    const size_t lo = static_cast<size_t>(l2s % l2_slab_slots);
+                    h2d_to_l1(sl.gate_host.get() + lo * unit_gate,
+                              unit_up > 0 ? sl.up_host.get() + lo * unit_up : nullptr,
+                              sl.down_host.get() + lo * unit_down, s);
+                    freed_l2.push_back(l2s);
+                    layers[static_cast<size_t>(nl)].expert_to_l2_slot[static_cast<size_t>(ne)] = -1;
+                    l2_to_expert[static_cast<size_t>(l2s)] = -1;
+                }
+            }
+        }
+        FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(swap_stream));
+        // Evicted backup entries memcpy directly into freed_l2 slots (host->host, 0 GPU traffic).
+        for (int b = 0; b < borrow_count; ++b) {
+            const int32_t bg = borrow_saved_gids[static_cast<size_t>(b)];
+            if (bg < 0 || in_target[static_cast<size_t>(bg)]) continue;
+            int32_t dst_k = -1;
+            bool from_pool_free = false;
+            if (!freed_l2.empty()) {
+                dst_k = freed_l2.back();
+                freed_l2.pop_back();
+            } else if (!l2_free_slots.empty()) {
+                dst_k = l2_free_slots.back();
+                l2_free_slots.pop_back();
+                from_pool_free = true;
+            }
+            if (dst_k >= 0) {
+                const auto& sl = l2_slabs[static_cast<size_t>(dst_k / l2_slab_slots)];
+                const size_t lo = static_cast<size_t>(dst_k % l2_slab_slots);
+                const size_t bo = static_cast<size_t>(b);
+                if (unit_gate > 0) std::memcpy(sl.gate_host.get() + lo * unit_gate, borrow_backup_gate.get() + bo * unit_gate, unit_gate);
+                if (unit_up > 0) std::memcpy(sl.up_host.get() + lo * unit_up, borrow_backup_up.get() + bo * unit_up, unit_up);
+                if (unit_down > 0) std::memcpy(sl.down_host.get() + lo * unit_down, borrow_backup_down.get() + bo * unit_down, unit_down);
+                int bl = -1, be = -1;
+                GlobalExpertArena::split_id(bg, E, &bl, &be);
+                layers[static_cast<size_t>(bl)].expert_to_l2_slot[static_cast<size_t>(be)] = dst_k;
+                l2_to_expert[static_cast<size_t>(dst_k)] = bg;
+                (void)from_pool_free;
+            }
+        }
+        // Phase 2: Update any modified slots inside [0 .. borrow_begin).
+        auto scratch_mark = ctx.scratch_arena().scoped_rewind();
+        uint8_t* bounce_g = unit_gate > 0 ? static_cast<uint8_t*>(ctx.scratch_arena().alloc(unit_gate, 256)) : nullptr;
+        uint8_t* bounce_u = unit_up > 0 ? static_cast<uint8_t*>(ctx.scratch_arena().alloc(unit_up, 256)) : nullptr;
+        uint8_t* bounce_d = unit_down > 0 ? static_cast<uint8_t*>(ctx.scratch_arena().alloc(unit_down, 256)) : nullptr;
+        for (int s = 0; s < borrow_begin; ++s) {
+            if (keep_slot[static_cast<size_t>(s)]) continue;
+            const int32_t old_gid = arena.slot_expert(s);
+            const int32_t new_gid = target_resident[static_cast<size_t>(s)];
+            if (new_gid < 0) continue;
+            const int32_t b_idx = gid_backup_idx[static_cast<size_t>(new_gid)];
+            int ol = -1, oe = -1;
+            if (old_gid >= 0) GlobalExpertArena::split_id(old_gid, E, &ol, &oe);
+            if (b_idx >= 0) {
+                if (ol >= 0) {
+                    int32_t dst_k = -1;
+                    if (!freed_l2.empty()) {
+                        dst_k = freed_l2.back();
+                        freed_l2.pop_back();
+                    } else if (!l2_free_slots.empty()) {
+                        dst_k = l2_free_slots.back();
+                        l2_free_slots.pop_back();
+                    }
+                    if (dst_k >= 0) {
+                        d2h_l1_to_l2(s, dst_k);
+                        layers[static_cast<size_t>(ol)].expert_to_l2_slot[static_cast<size_t>(oe)] = dst_k;
+                        l2_to_expert[static_cast<size_t>(dst_k)] = old_gid;
+                    }
+                }
+                const size_t bo = static_cast<size_t>(b_idx);
+                h2d_to_l1(borrow_backup_gate.get() + bo * unit_gate,
+                          unit_up > 0 ? borrow_backup_up.get() + bo * unit_up : nullptr,
+                          borrow_backup_down.get() + bo * unit_down, s);
+            } else {
+                int nl = -1, ne = -1;
+                GlobalExpertArena::split_id(new_gid, E, &nl, &ne);
+                const int32_t l2s = layers[static_cast<size_t>(nl)].expert_to_l2_slot[static_cast<size_t>(ne)];
+                if (l2s >= 0) {
+                    const auto& sl = l2_slabs[static_cast<size_t>(l2s / l2_slab_slots)];
+                    const size_t lo = static_cast<size_t>(l2s % l2_slab_slots);
+                    if (ol >= 0 && bounce_g && bounce_d) {
+                        if (unit_gate > 0) {
+                            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                                bounce_g, gpu_gate_up_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_gate,
+                                unit_gate, cudaMemcpyDeviceToDevice, swap_stream));
+                        }
+                        if (unit_up > 0 && bounce_u) {
+                            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                                bounce_u, gpu_up_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_up,
+                                unit_up, cudaMemcpyDeviceToDevice, swap_stream));
+                        }
+                        if (unit_down > 0) {
+                            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                                bounce_d, gpu_down_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_down,
+                                unit_down, cudaMemcpyDeviceToDevice, swap_stream));
+                        }
+                    }
+                    h2d_to_l1(sl.gate_host.get() + lo * unit_gate,
+                              unit_up > 0 ? sl.up_host.get() + lo * unit_up : nullptr,
+                              sl.down_host.get() + lo * unit_down, s);
+                    layers[static_cast<size_t>(nl)].expert_to_l2_slot[static_cast<size_t>(ne)] = -1;
+                    if (ol >= 0 && bounce_g && bounce_d) {
+                        if (unit_gate > 0) {
+                            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                                sl.gate_host.get() + lo * unit_gate, bounce_g,
+                                unit_gate, cudaMemcpyDeviceToHost, swap_stream));
+                        }
+                        if (unit_up > 0 && bounce_u) {
+                            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                                sl.up_host.get() + lo * unit_up, bounce_u,
+                                unit_up, cudaMemcpyDeviceToHost, swap_stream));
+                        }
+                        if (unit_down > 0) {
+                            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                                sl.down_host.get() + lo * unit_down, bounce_d,
+                                unit_down, cudaMemcpyDeviceToHost, swap_stream));
+                        }
+                        layers[static_cast<size_t>(ol)].expert_to_l2_slot[static_cast<size_t>(oe)] = l2s;
+                        l2_to_expert[static_cast<size_t>(l2s)] = old_gid;
+                    } else {
+                        l2_to_expert[static_cast<size_t>(l2s)] = -1;
+                        l2_free_slots.push_back(l2s);
+                    }
+                }
+            }
+        }
+        borrow_backup_begin = l1_slots;
+    } else {
+        uint8_t* staging_cursor = nullptr;
+        for (int s = 0; s < l1_slots; ++s) {
+            if (keep_slot[static_cast<size_t>(s)]) continue;
+            const int32_t gid = target_resident[static_cast<size_t>(s)];
+            if (gid < 0) continue;
+            int l = -1, e = -1;
+            GlobalExpertArena::split_id(gid, E, &l, &e);
+            if (l >= 0 && e >= 0) {
+                copy_single_expert_to_slot(*layers[static_cast<size_t>(l)].layer, *this, e, s, staging_cursor, swap_stream);
+            }
+        }
+    }
+    arena.set_resident(target_resident);
+    if (prefill_warmed && !has_decoded_) arena.normalize_prefill_heat(0.5);
+    for (size_t i = 0; i < n; ++i) {
+        auto* layer = layers[i].layer;
+        for (int e = 0; e < E; ++e) {
+            layer->expert_to_slot[static_cast<size_t>(e)] =
+                arena.l1_slot(GlobalExpertArena::global_id(static_cast<int>(i), e, E));
+        }
+        if (pinned_slot_maps) {
+            int32_t* dst_h = pinned_slot_maps.get() + i * static_cast<size_t>(E);
+            std::memcpy(dst_h, layer->expert_to_slot.data(), static_cast<size_t>(E) * sizeof(int32_t));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(layer->d_expert_to_slot.ptr(), dst_h,
+                                                static_cast<size_t>(E) * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, swap_stream));
+        } else {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(layer->d_expert_to_slot.ptr(), layer->expert_to_slot.data(),
+                                                static_cast<size_t>(E) * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, swap_stream));
+        }
+    }
+    FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(swap_stream));
+    prefill_active = false;
+    prefill_warmed = false;
+    decode_ticks = 0;
+    ring_queued_layer = -1;
+    ring_queued_parity = -1;
+}
+
+bool CudaMoePool::ensure_async_ring(CudaContext& ctx) {
+    if (async_ring && async_ring->ready()) {
+        async_cpu_workers_ = &ctx.cpu_workers();
+        async_cpu_ws_ = &ctx.cpu_moe_workspace();
+        async_cpu_q8_.store(ctx.cpu_moe_q8(), std::memory_order_release);
+        return true;
+    }
+    if (layers.empty() || l1_slots <= 0 || !d_slot_map.data) return false;
+    const int H = layers[0].layer->cfg.hidden_size;
+    int max_k = layers[0].layer->cfg.top_k;
+    for (const auto& lr : layers) {
+        if (!lr.layer || lr.layer->cfg.hidden_size != H || lr.layer->cfg.top_k > cuda_ops::kMoeAsyncMaxK)
+            return false;
+        max_k = std::max(max_k, lr.layer->cfg.top_k);
+    }
+    auto ring = std::make_unique<cuda_ops::MoeAsyncRingState>();
+    if (!ring->init(static_cast<int>(layers.size()), H, max_k, ctx.stream())) return false;
+    async_ring = std::move(ring);
+    async_worker_seq.assign(layers.size(), 0u);
+    async_consumed_seq.assign(layers.size(), 0u);
+    async_cpu_workers_ = &ctx.cpu_workers();
+    async_cpu_ws_ = &ctx.cpu_moe_workspace();
+    async_cpu_q8_.store(ctx.cpu_moe_q8(), std::memory_order_release);
+    async_stop_.store(false, std::memory_order_release);
+    async_active_.store(false, std::memory_order_release);
+    if (!async_worker_.joinable()) {
+        async_worker_ = std::thread([this]() { async_worker_loop(); });
+    }
+    return true;
+}
+
+void CudaMoePool::stop_async_worker() {
+    if (async_ring) async_ring->set_abort();
+    {
+        std::lock_guard<std::mutex> lk(async_mu_);
+        async_stop_.store(true, std::memory_order_release);
+        async_active_.store(false, std::memory_order_release);
+    }
+    async_cv_.notify_all();
+    if (async_worker_.joinable()) async_worker_.join();
+}
+
+void CudaMoePool::begin_async_step(CudaContext& ctx, cudaStream_t stream) {
+    if (prefill_active || !async_ring || !async_ring->ready()) return;
+    if (async_step_in_flight) finish_async_step(ctx, stream, true);
+    async_cpu_workers_ = &ctx.cpu_workers();
+    async_cpu_ws_ = &ctx.cpu_moe_workspace();
+    async_cpu_q8_.store(ctx.cpu_moe_q8(), std::memory_order_release);
+    if (!async_active_.load(std::memory_order_acquire)) {
+        async_active_.store(true, std::memory_order_release);
+        if (async_sleeping_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(async_mu_);
+            async_cv_.notify_one();
+        }
+    }
+    async_step_in_flight = true;
+}
+
+void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool sync_stream) {
+    if (!async_ring || !async_ring->ready()) {
+        on_layer_step_begin(-1, stream);
+        return;
+    }
+    if (!async_step_in_flight) {
+        on_layer_step_begin(-1, stream);
+        return;
+    }
+    if (sync_stream) FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
+    async_step_in_flight = false;
+
+    bool any_fired = false;
+    const size_t L = layers.size();
+    for (size_t l = 0; l < L; ++l) {
+        const auto* m = async_ring->host_meta(static_cast<int>(l));
+        if (m && m->seq > async_consumed_seq[l]) {
+            any_fired = true;
+            break;
+        }
+    }
+    if (!any_fired) {
+        on_layer_step_begin(-1, stream);
+        async_active_.store(false, std::memory_order_release);
+        return;
+    }
+
+    arena.observe_step_decay();
+    ++decode_ticks;
+    has_decoded_ = true;
+    on_layer_step_begin(-1, stream);
+
+    auto& dp = decode_step_prof();
+    auto* counters = ctx.moe_route_counters;
+    const int telemetry_slots = prefill_active ? borrower.plan().borrow_begin : l1_slots;
+    std::vector<std::pair<int, std::span<const int32_t>>> missed_layers;
+
+    for (size_t l = 0; l < L; ++l) {
+        const auto* m = async_ring->host_meta(static_cast<int>(l));
+        if (!m || m->seq <= async_consumed_seq[l]) continue;
+        async_consumed_seq[l] = m->seq;
+        const int M = m->M, K = m->K;
+        const int routes = M * K;
+        if (routes <= 0 || routes > cuda_ops::kMoeAsyncMaxM * cuda_ops::kMoeAsyncMaxK) continue;
+
+        const auto* layer = layers[l].layer;
+        int64_t vram = 0, cpu = 0;
+        for (int i = 0; i < routes; ++i) {
+            const int32_t exp = m->routed_ids[i];
+            const int32_t slot = (exp >= 0 && exp < E) ? layer->expert_to_slot[static_cast<size_t>(exp)] : -1;
+            if (slot >= 0 && slot < telemetry_slots) ++vram;
+            else ++cpu;
+        }
+        if (counters) {
+            counters->total += routes;
+            counters->vram += vram;
+            counters->cpu += cpu;
+            if (M == 1 && cpu > 0) ++counters->decode_windows;
+        }
+        if (dp.active && M == 1) {
+            dp.moe_vram_hits += static_cast<int>(vram);
+            dp.moe_cpu_misses += static_cast<int>(cpu);
+        }
+        const std::span<const int32_t> ids(m->routed_ids, static_cast<size_t>(routes));
+        arena.observe_layer_routes(static_cast<int>(l), ids);
+        if (m->miss_count > 0) missed_layers.emplace_back(static_cast<int>(l), ids);
+    }
+
+    if (swap_in_flight && missed_layers.empty() == false) {
+        static const bool pprof = []() {
+            const char* e = std::getenv("FUSIONRT_PREFILL_PROFILE");
+            return e && e[0] == '1';
+        }();
+        if (pprof && decode_ticks <= 8) {
+            std::fprintf(stderr, "[SWAP_SKIP tick=%lld] swap_in_flight still busy!\n", static_cast<long long>(decode_ticks));
+        }
+    }
+    if (!swap_in_flight && !missed_layers.empty()) {
+        const bool burst = decode_ticks <= 32;
+        const int total_budget = burst ? 48 : 16;
+        const int per_layer = burst ? 6 : 2;
+        int dbg_moves = 0;
+        // Enforce swap_margin + recent_min even during ticks 1..24 so 1-hit cold misses
+        // never thrash warm L1 residents (Basalt/Strata heat-gated hysteresis).
+        launch_swaps_batch(missed_layers, stream, false, total_budget, per_layer,
+                           dp.active ? &dp.moe_admit_host_ms : nullptr,
+                           dp.active ? &dp.moe_admit_bytes : nullptr,
+                           &dbg_moves);
+        if (dp.active) dp.moe_admit_moves += dbg_moves;
+        static const bool pprof = []() {
+            const char* e = std::getenv("FUSIONRT_PREFILL_PROFILE");
+            return e && e[0] == '1';
+        }();
+        if (pprof && (decode_ticks == 1 || decode_ticks == 16 || decode_ticks == 32 || decode_ticks == 63)) {
+            std::fprintf(stderr, "[SWAP_STAT tick=%lld] missed_layers=%zu moves=%d hit=%lld/%lld\n",
+                         static_cast<long long>(decode_ticks), missed_layers.size(), dbg_moves,
+                         counters ? static_cast<long long>(counters->vram) : -1LL,
+                         counters ? static_cast<long long>(counters->total) : -1LL);
+        }
+    }
+    async_active_.store(false, std::memory_order_release);
+}
+
+void CudaMoePool::async_worker_loop() {
+    if (device_id >= 0) (void)cudaSetDevice(device_id);
+    const int L = static_cast<int>(layers.size());
+    if (L <= 0) return;
+    int cursor = 0;
+    auto last_work = std::chrono::steady_clock::now();
+    while (!async_stop_.load(std::memory_order_acquire)) {
+        if (!async_active_.load(std::memory_order_acquire)) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_work > std::chrono::milliseconds(2)) {
+                std::unique_lock<std::mutex> lk(async_mu_);
+                async_sleeping_.store(true, std::memory_order_release);
+                async_cv_.wait(lk, [&]() {
+                    return async_stop_.load(std::memory_order_acquire) ||
+                           async_active_.load(std::memory_order_acquire);
+                });
+                async_sleeping_.store(false, std::memory_order_release);
+                if (async_stop_.load(std::memory_order_acquire)) break;
+                last_work = std::chrono::steady_clock::now();
+            }
+        }
+        bool did_work = false;
+        for (int off = 0; off < L; ++off) {
+            const int l = (cursor + off) % L;
+            auto* m = async_ring->host_meta(l);
+            const uint32_t w = *reinterpret_cast<const volatile uint32_t*>(&m->doorbell);
+            const uint32_t next_seq = async_worker_seq[static_cast<size_t>(l)] + 1u;
+            if ((w >> 1) >= next_seq) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const uint32_t seq = (w >> 1);
+                const bool has_miss = (w & 1u) != 0u;
+                if (has_miss) {
+                    const auto* layer = layers[static_cast<size_t>(l)].layer;
+                    const int gpu_E = layer->cfg.gpu_resident_experts;
+                    const int borrowed = layer->borrowed_gate_up_w.data
+                        ? static_cast<int>(layer->borrowed_gate_up_w.shape[0]) : 0;
+                    const int base = gpu_E - borrowed;
+                    const auto* mapping = layer->expert_to_slot.empty() ? nullptr : layer->expert_to_slot.data();
+                    const auto cpu_mode = async_cpu_q8_.load(std::memory_order_acquire)
+                        ? CpuMoeMode::ParallelQ8 : CpuMoeMode::ParallelF32;
+                    CpuMoeL2Slabs l2s{};
+                    const CpuMoeL2Slabs* l2_ptr = nullptr;
+                    if (disjoint_l2) {
+                        await_inflight_evict_if_needed(l, {m->routed_ids, static_cast<size_t>(m->M) * m->K});
+                        if (fill_cpu_l2_slabs(l, l2s)) l2_ptr = &l2s;
+                    }
+                    (void)cpu_moe_accumulate_layer(
+                        async_cpu_workers_, *async_cpu_ws_,
+                        layer->cpu_gate_up_w, layer->cpu_up_w, layer->cpu_down_w,
+                        m->routed_ids, m->routed_weights, gpu_E, mapping ? 0 : base,
+                        m->M, m->K, async_ring->host_x_in(l), async_ring->host_cpu_out(l),
+                        cpu_mode, layer->geglu,
+                        layer->cpu_gate_scale.bytes().empty() ? nullptr : layer->cpu_gate_scale.data<float>(),
+                        layer->cpu_up_scale.bytes().empty() ? nullptr : layer->cpu_up_scale.data<float>(),
+                        mapping, layer->cpu_prepared_w.get(), nullptr, {}, l2_ptr);
+                    std::atomic_thread_fence(std::memory_order_release);
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+                    _mm_sfence();
+#endif
+                    *reinterpret_cast<volatile uint32_t*>(&m->done_seq) = seq;
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+                    _mm_sfence();
+#endif
+                }
+                async_worker_seq[static_cast<size_t>(l)] = seq;
+                cursor = (l + 1) % L;
+                did_work = true;
+                last_work = std::chrono::steady_clock::now();
+                break;
+            }
+        }
+        if (!did_work) {
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+            _mm_pause();
+#endif
+        }
+    }
+}
+
+}  // namespace fusionrt
+#endif

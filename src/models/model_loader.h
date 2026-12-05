@@ -31,6 +31,7 @@ struct HfTextConfig {
     int head_dim = 0;
     int intermediate_size = 0;
     int vocab_size = 0;
+    int max_position_embeddings = 0;
     int moe_intermediate_size = 0;
     int num_experts = 0;
     int num_experts_per_tok = 0;
@@ -104,8 +105,10 @@ inline bool same_weight_basis(const HostTensor& a, const HostTensor& b) {
     return a.desc.hadamard_block == b.desc.hadamard_block && a.hadamard_signs == b.hadamard_signs;
 }
 HostTensor concat_rows_same_dtype(const std::vector<HostTensor>& parts);
+HostTensor stack_expert_matrices(std::vector<HostTensor> mats, int64_t rows, int64_t cols);
 HostTensor to_f32_host(const HostTensor&);
 bool parse_gguf_model_raw(const std::string&, int max_seq_override, LoadedModelRaw&, std::string* err);
 bool parse_safetensors_model_raw(const std::string&, int max_seq_override, LoadedModelRaw&, std::string* err);
+bool inspect_model_config(const std::string& path, int max_seq_override, HybridModelConfig& out, std::string* err = nullptr);
 
 }  // namespace fusionrt::model_io

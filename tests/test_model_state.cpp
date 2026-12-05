@@ -1993,4 +1993,71 @@ void test_stage7c_mla() {
     }
 }
 
+void test_cuda_sleep_and_unload() {
+#ifdef FUSIONRT_ENABLE_CUDA
+    std::cout << "[Test] CUDA idle sleep KV offload and unload/reload...\n";
+    CudaContext ctx(0, 32, 32);
+    ctx.set_kv_dtype(DType::F16);
+    HybridModelConfig cfg;
+    cfg.num_layers = 2;
+    cfg.vocab_size = 64;
+    cfg.dense.hidden_size = cfg.dense.intermediate_size = 128;
+    cfg.dense.num_attention_heads = cfg.dense.num_key_value_heads = 2;
+    cfg.dense.head_dim = 64;
+    cfg.dense.max_seq_len = 256;
+    const size_t elements = kKvPageTokens * cfg.dense.num_key_value_heads * cfg.dense.head_dim;
+    const size_t page_bytes = cfg.num_layers * kv_row_nbytes(DType::F16, elements);
+
+    FusionModel model(cfg);
+    model.set_num_slots(2);
+    model.set_kv_vram_budget_bytes(8 * page_bytes);
+    model.set_kv_host_budget_bytes(8 * page_bytes);
+    model.init_synthetic(ctx, 97);
+    if (!model.cuda_is_loaded() || model.cuda_is_sleeping())
+        throw std::runtime_error("Model must be loaded and awake after init_synthetic");
+
+    const std::vector<int32_t> prompt_a(100, 3);
+    auto prompt_b = prompt_a;
+    prompt_b.push_back(5);
+    model.prefill_cached_cuda(ctx, prompt_a);
+    const auto active_before = model.cuda_cache_memory();
+    if (active_before.kv_bytes == 0 || active_before.kv_reserved_bytes == 0)
+        throw std::runtime_error("Expected resident KV cache bytes before sleep");
+
+    model.sleep_cuda(ctx);
+    if (!model.cuda_is_loaded() || !model.cuda_is_sleeping())
+        throw std::runtime_error("Model must report sleeping after sleep_cuda");
+    const auto sleeping_mem = model.cuda_cache_memory();
+    if (sleeping_mem.kv_bytes != 0 || sleeping_mem.kv_reserved_bytes != 0 ||
+        sleeping_mem.host_kv_bytes != active_before.kv_bytes || ctx.scratch_arena().capacity() != 0) {
+        throw std::runtime_error("sleep_cuda must offload KV to host, drop KV VRAM slabs, and release scratch");
+    }
+
+    if (!model.wake_cuda(ctx) || model.cuda_is_sleeping() || ctx.scratch_arena().capacity() == 0)
+        throw std::runtime_error("wake_cuda must restore ready state and scratch arena");
+
+    int prefilled = 0;
+    model.prefill_cached_cuda(ctx, prompt_b, true, &prefilled);
+    if (prefilled != 1 || model.cuda_cache_memory().kv_bytes == 0)
+        throw std::runtime_error("Prefix KV offloaded on sleep must restore cleanly on wake");
+    (void)model.forward_token_cuda(ctx, 7, static_cast<int>(prompt_b.size()), true, true);
+
+    model.unload_cuda(ctx);
+    if (model.cuda_is_loaded() || model.cuda_is_sleeping())
+        throw std::runtime_error("unload_cuda must clear loaded state");
+    const auto unloaded_mem = model.cuda_cache_memory();
+    if (unloaded_mem.kv_bytes != 0 || unloaded_mem.kv_reserved_bytes != 0 ||
+        unloaded_mem.ssm_bytes != 0 || ctx.scratch_arena().capacity() != 0) {
+        throw std::runtime_error("unload_cuda must release all session caches and device arenas");
+    }
+
+    // Transparent reload into the same FusionModel instance.
+    ctx.scratch_arena().init(32ull << 20);
+    model.init_synthetic(ctx, 97);
+    if (!model.cuda_is_loaded() || model.cuda_is_sleeping())
+        throw std::runtime_error("Reload after unload must return to loaded awake state");
+    std::cout << "  [PASS] CUDA sleep offloaded " << active_before.kv_bytes << " B KV -> 0 B VRAM, woke & unloaded cleanly\n";
+#endif
+}
+
 }  // namespace fusionrt::test

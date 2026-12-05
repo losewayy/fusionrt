@@ -85,6 +85,8 @@ public:
     void set_device_profile(CudaContext&, const DeviceProfile&);
     void rebuild_ir();
     void inspect_cuda(CudaContext&, ModelMemory&) const;
+    void release(CudaContext&);
+    int qwen4_ple_width() const;
     const auto& placement() const { return placement_; }
     void enable_native_mtp(bool enabled) { load_mtp_ = enabled; }
     void set_mtp_draft_head(int mode) { mtp_draft_head_mode_ = mode; }
@@ -103,6 +105,9 @@ public:
     const cuda_ops::MoeDeviceDispatchState& moe_device_dispatch() const { return moe_dispatch_; }
     void sync_moe_device_dispatch(CudaContext&);
     std::span<CudaSparseMoELayer> borrowable_experts() { return moe_layers_; }
+    const std::vector<std::shared_ptr<CudaMoePool>>& moe_pools() const { return moe_pools_; }
+    std::vector<std::shared_ptr<CudaMoePool>>& moe_pools() { return moe_pools_; }
+    void finish_moe_async_step(CudaContext& ctx, bool sync_stream = true) const;
     const auto& raw_ir() const { return raw_ir_graph_; }
     const auto& fused_ir() const { return fused_ir_graph_; }
     const auto& ir(bool fused) const { return fused ? fused_ir_graph_ : raw_ir_graph_; }
@@ -132,12 +137,14 @@ private:
     std::vector<CudaGatedDeltaNetLayer> gdn_layers_;
     std::vector<CudaSparseMoELayer> moe_layers_;
     std::shared_ptr<GlobalExpertArena> global_expert_arena_;
+    std::vector<std::shared_ptr<CudaMoePool>> moe_pools_;
     cuda_ops::MoeDeviceDispatchState moe_dispatch_;
     CudaQwen4ExpWeights qwen4exp_;
     NativeMtp mtp_;
     MiniGraph raw_ir_graph_, fused_ir_graph_, preview_ir_graph_, preview_fused_ir_graph_;
     CudaArena& select_load_arena(CudaContext& ctx, bool private_weights, bool& resize);
     std::shared_ptr<int> weight_arena_owner_ = std::make_shared<int>(0);
+    std::shared_ptr<void> mapped_tok_embeddings_;
     std::optional<CudaPlacementReport> placement_;
     int moe_gpu_experts_override_ = -1;
     bool load_mtp_ = false;

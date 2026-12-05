@@ -3,10 +3,27 @@
 #include "fusionrt/models.h"
 #include "fusionrt/tokenizer.h"
 #include "fusionrt/image.h"
+#include <functional>
 #include <optional>
 #include <stop_token>
 
 namespace fusionrt {
+
+enum class ServeLifecycleState { Ready, Sleeping, Unloaded };
+
+inline const char* lifecycle_state_name(ServeLifecycleState state) {
+    switch (state) {
+        case ServeLifecycleState::Ready: return "ready";
+        case ServeLifecycleState::Sleeping: return "sleeping";
+        case ServeLifecycleState::Unloaded: return "unloaded";
+    }
+    return "unknown";
+}
+
+struct ServeIdlePolicy {
+    double sleep_seconds = 0.0;
+    double unload_seconds = 0.0;
+};
 
 struct ServeSpeculation {
     int ngram = 0;
@@ -38,10 +55,19 @@ struct ServeSpeculation {
 
 #ifdef FUSIONRT_ENABLE_CUDA
 class VisionEncoder;
+struct CudaServeLifecycle {
+    ServeIdlePolicy idle;
+    std::function<void()> on_load;
+    std::function<void()> on_unload;
+    std::function<const VisionEncoder*()> vision;
+    std::function<FusionModel*()> draft;
+    std::function<bool()> has_vision;
+};
 void serve_http(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tokenizer,
                 const std::string& model_name, const std::string& host, int port, std::optional<bool> graph,
                 const VisionEncoder* vision = nullptr, std::span<const Image> preset_images = {},
-                ServeSpeculation speculation = {}, std::stop_token shutdown = {}, bool block_diffusion = false);
+                ServeSpeculation speculation = {}, std::stop_token shutdown = {}, bool block_diffusion = false,
+                CudaServeLifecycle lifecycle = {});
 #endif
 
 #ifdef FUSIONRT_ENABLE_VULKAN

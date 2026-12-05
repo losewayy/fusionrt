@@ -190,7 +190,8 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
             } else sessions_->reset_kv_and_state(ctx);
             stats.prefilled_tokens = stats.prompt_tokens - turn.pos;
             if (turn.graph && (json || opts.sampling.temperature > 0.f || opts.sampling.repeat_penalty != 1.f ||
-                               (!executor_->can_use_cuda_graph() && !executor_->has_graph_prefix(true)))) {
+                               (!executor_->can_use_cuda_graph() && !executor_->supports_split_cuda_graph() &&
+                                !executor_->has_graph_prefix(true)))) {
                 if (opts.warn_on_graph_fallback) std::clog << "--graph requested, using eager decoding for this request\n";
                 turn.graph = false;
             }

@@ -1,0 +1,211 @@
+#pragma once
+
+#include "cuda_moe_window.h"
+#include "../core/global_expert_arena.h"
+#include "../cuda/matmul/moe_device_dispatch.cuh"
+
+#ifdef FUSIONRT_ENABLE_CUDA
+#include <cuda_runtime.h>
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <thread>
+#include <vector>
+
+namespace fusionrt {
+
+struct CpuMoeL2Slabs;
+
+// Shared cross-layer L1 GPU pool for a compatibility equivalence class of MoE
+// layers (identical expert tensor geometry and quant codecs). Layers in the pool
+// alias a single contiguous [l1_slots, ...] GPU slab via their per-layer
+// d_expert_to_slot indirection maps, enabling:
+//   1. True cross-layer uneven L1 residency (hot/flat layers borrow slots from cool ones)
+//   2. Non-blocking async L2->L1 swaps on a private copy stream with 2-phase slot commits
+//   3. Zero-malloc double-buffered ElasticSlotBorrower streaming during large-T prefill
+//   4. End-of-prefill Bayes-optimal global top-K L1 warmup seeding before token #1
+struct CudaMoePool {
+    struct LayerRef {
+        CudaSparseMoELayer* layer = nullptr;
+        int model_moe_index = -1;
+        int E = 0;
+        std::vector<int32_t> expert_to_l2_slot;  // -1 if resident in L1, else L2 slab slot
+    };
+
+    struct PendingCommit {
+        int pool_layer = -1;
+        int expert = -1;
+        int slot = -1;
+        int evict_layer = -1;
+        int evict_expert = -1;
+        int src_l2_slot = -1;
+        int dst_l2_slot = -1;
+    };
+
+    struct L2Slab {
+        int cap_slots = 0;
+        std::shared_ptr<uint8_t> gate_host;
+        std::shared_ptr<uint8_t> up_host;
+        std::shared_ptr<uint8_t> down_host;
+        const uint8_t* gate_dev = nullptr;
+        const uint8_t* up_dev = nullptr;
+        const uint8_t* down_dev = nullptr;
+    };
+
+    Tensor gpu_gate_up_w;   // [l1_slots, ...]
+    Tensor gpu_up_w;        // optional [l1_slots, ...]
+    Tensor gpu_down_w;      // [l1_slots, ...]
+    Tensor d_slot_map;      // [layers.size() * E] I32 on device
+    DType dtype_gate = DType::F32;
+    DType dtype_up = DType::F32;
+    DType dtype_down = DType::F32;
+    size_t unit_gate = 0;
+    size_t unit_up = 0;
+    size_t unit_down = 0;
+    int l1_slots = 0;
+    int E = 0;
+    int device_id = -1;
+    std::vector<LayerRef> layers;
+    GlobalExpertArena arena;
+    ElasticSlotBorrower borrower;
+
+    // Non-blocking async decode/verify swap stream & pinned staging
+    cudaStream_t swap_stream = nullptr;
+    cudaEvent_t swap_ready_ev = nullptr;
+    cudaEvent_t swap_done_ev = nullptr;
+    std::shared_ptr<int32_t> pinned_slot_maps;   // [layers.size() * E] pinned host shadow
+    std::shared_ptr<uint8_t> pinned_swap_staging;
+    size_t pinned_swap_capacity = 0;
+    bool swap_in_flight = false;
+    bool has_decoded_ = false;
+    std::vector<PendingCommit> pending_commits;
+    int64_t decode_ticks = 0;
+
+    // Elastic prefill double-buffered streaming state over borrowed L1 tail
+    bool prefill_active = false;
+    bool prefill_warmed = false;
+    int ring_slots = 0;
+    int ring_cursor = 0;
+    int ring_queued_layer = -1;
+    int ring_queued_parity = -1;
+    std::array<cudaEvent_t, 2> ring_upload_done{};
+    std::array<cudaEvent_t, 2> ring_compute_done{};
+    std::array<bool, 2> ring_compute_recorded{false, false};
+    std::vector<std::vector<int32_t>> prefill_missing_experts;  // sorted expert ids per pool_layer
+    std::vector<uint8_t> prefill_layer_ok;
+    std::array<std::shared_ptr<int32_t>, 2> prefill_pinned_maps;  // [2][layers * E] pinned
+    std::shared_ptr<int32_t> prefill_pinned_idx;
+    size_t prefill_pinned_idx_cap = 0;
+    std::vector<std::pair<int, int>> prefill_recorded_batches;  // (pool_layer, count_ints)
+
+    ~CudaMoePool();
+    CudaMoePool(const CudaMoePool&) = delete;
+    CudaMoePool& operator=(const CudaMoePool&) = delete;
+    CudaMoePool() = default;
+
+    void init_cuda_resources(CudaContext& ctx);
+    void release_cuda_resources();
+    size_t slot_weight_bytes() const { return unit_gate + unit_up + unit_down; }
+
+    void on_layer_step_begin(int pool_layer, cudaStream_t stream);
+    void drain_swaps(cudaStream_t stream);
+    void schedule_async_swaps(int pool_layer, std::span<const int32_t> recent_experts,
+                              cudaStream_t stream, bool force, int max_moves,
+                              double* out_host_ms = nullptr, size_t* out_bytes = nullptr, int* out_moves = nullptr);
+
+    // Zero-doorbell graph-safe async MoE ring (decode / verify M=1..9)
+    std::unique_ptr<cuda_ops::MoeAsyncRingState> async_ring;
+    std::vector<uint32_t> async_worker_seq;
+    std::vector<uint32_t> async_consumed_seq;
+    std::thread async_worker_;
+    std::mutex async_mu_;
+    std::condition_variable async_cv_;
+    std::atomic<bool> async_stop_{false};
+    std::atomic<bool> async_active_{false};
+    std::atomic<bool> async_sleeping_{true};
+    CpuWorkers* async_cpu_workers_ = nullptr;
+    CpuMoeWorkspace* async_cpu_ws_ = nullptr;
+    std::atomic<bool> async_cpu_q8_{true};
+    bool async_step_in_flight = false;
+    size_t async_swap_cursor = 0;
+
+    // Disjoint pinned L2 host tier (L1 U L2 bijection across all pool layers)
+    bool disjoint_l2 = false;
+    int l2_slab_slots = 256;
+    int l2_total_slots = 0;
+    int l2_init_cursor = 0;
+    std::vector<L2Slab> l2_slabs;
+    std::vector<const uint8_t*> l2_gate_host_ptrs;
+    std::vector<const uint8_t*> l2_up_host_ptrs;
+    std::vector<const uint8_t*> l2_down_host_ptrs;
+    std::vector<int32_t> l2_to_expert;
+    std::vector<int32_t> l2_free_slots;
+    std::atomic<bool> swap_d2h_inflight_{false};
+    std::vector<int32_t> swap_inflight_evicts_;
+
+    // Pinned host backup for borrowed prefill tail slots (d_bounce uses ctx.scratch_arena() during end_prefill)
+    std::shared_ptr<uint8_t> borrow_backup_gate, borrow_backup_up, borrow_backup_down;
+    const uint8_t* borrow_backup_gate_dev = nullptr;
+    const uint8_t* borrow_backup_up_dev = nullptr;
+    const uint8_t* borrow_backup_down_dev = nullptr;
+    int borrow_backup_cap = 0;
+    int borrow_backup_begin = 0;
+    std::vector<int32_t> borrow_saved_gids;
+
+    bool init_disjoint_l2(int cold_slots, int spare_slots = 32);
+    void assign_initial_l2(int pool_layer, int expert, const void* gate_src, const void* up_src, const void* down_src);
+    bool fill_cpu_l2_slabs(int pool_layer, CpuMoeL2Slabs& out) const;
+    void await_inflight_evict_if_needed(int pool_layer, std::span<const int32_t> routed_ids);
+
+    bool ensure_async_ring(CudaContext& ctx);
+    void begin_async_step(CudaContext& ctx, cudaStream_t stream);
+    void finish_async_step(CudaContext& ctx, cudaStream_t stream, bool sync_stream = true);
+    void stop_async_worker();
+    void async_worker_loop();
+    void launch_swaps_for_layer(int pool_layer, std::span<const int32_t> recent_experts,
+                                cudaStream_t stream, bool force, int max_moves,
+                                double* out_host_ms = nullptr, size_t* out_bytes = nullptr, int* out_moves = nullptr);
+    void launch_swaps_batch(std::span<const std::pair<int, std::span<const int32_t>>> layer_routes,
+                            cudaStream_t stream, bool force, int total_budget, int per_layer_cap,
+                            double* out_host_ms = nullptr, size_t* out_bytes = nullptr, int* out_moves = nullptr);
+
+    // Elastic prefill lifecycle
+    bool prefill_has_more_chunks = true;
+    std::thread prefill_issuer_;
+    std::mutex prefill_mu_;
+    std::condition_variable prefill_cv_;
+    std::vector<int> prefill_covered_layers_;
+    std::vector<std::array<int, 3>> prefill_jobs_;
+    size_t prefill_job_head_ = 0;
+    int prefill_step_cursor_ = 0;
+    int prefill_step_enqueued_ = 0;
+    int prefill_step_submitted_ = -1;
+    int prefill_chunk_end_step_ = 0;
+    bool prefill_issuer_stop_ = false;
+    bool prefill_issuer_busy_ = false;
+    std::string prefill_issuer_err_;
+
+    void ensure_prefill_issuer();
+    void stop_prefill_issuer();
+    void prefill_issuer_loop();
+    void set_prefill_has_more_chunks(bool more) { prefill_has_more_chunks = more; }
+    void begin_prefill(CudaContext& ctx, int total_tokens);
+    bool prefill_covers_layer(int pool_layer) const {
+        return prefill_active && pool_layer >= 0 &&
+               static_cast<size_t>(pool_layer) < prefill_layer_ok.size() &&
+               prefill_layer_ok[static_cast<size_t>(pool_layer)] != 0;
+    }
+    void enqueue_prefill_ring(int pool_layer, int parity);
+    bool prepare_prefill_layer(int pool_layer, cudaStream_t stream, int& out_parity, bool prefetch_next, bool has_more_chunks);
+    void record_prefill_layer_done(int parity, cudaStream_t stream);
+    void record_prefill_routes_async(int pool_layer, const int32_t* d_topk_idx, int count_ints, cudaStream_t stream);
+    void end_prefill(CudaContext& ctx);
+};
+
+}  // namespace fusionrt
+#endif

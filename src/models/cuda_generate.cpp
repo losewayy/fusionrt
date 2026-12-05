@@ -1,5 +1,6 @@
 #include "fusionrt/models.h"
 #include "cuda_executor.h"
+#include "cuda_moe_pool.h"
 #include "multimodal_positions.h"
 #include "cuda_profile.h"
 #include "fusionrt/cuda_kernels.h"
@@ -186,7 +187,12 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         }
     } history{ctx, *sessions_, nullptr, prompt_ids, images, use_fused, reuse};
     if (keep_state) sessions_->clear_cuda_history();
-    else if (!reuse) sessions_->reset_kv_and_state(ctx);
+    else if (!reuse) {
+        sessions_->reset_kv_and_state(ctx);
+        for (const auto& p : weights_->moe_pools()) {
+            if (p) p->has_decoded_ = false;
+        }
+    }
     sessions_->promote_cuda_expert_slabs(ctx, requested_tokens, weights_->borrowable_experts());
     auto* route_trace = ctx.moe_route_trace;
     if (route_trace) {
@@ -208,7 +214,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         else if (json) fallback = "JSON grammar is enabled";
         else if (stochastic && !native_mtp) fallback = "temperature is greater than zero";
         else if (options.sampling.repeat_penalty != 1.0f && !native_mtp) fallback = "repeat_penalty is not 1";
-        else if (!executor_->can_use_cuda_graph() &&
+        else if (!executor_->can_use_cuda_graph() && !executor_->supports_split_cuda_graph() &&
                  ((!weights_->streams_weights() && !options.warn_on_graph_fallback) ||
                   !executor_->has_graph_prefix(use_fused)))
             fallback = "no eligible resident GPU prefix";
@@ -282,6 +288,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     }
     auto tp1 = std::chrono::high_resolution_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+    // Measure VRAM/PCIe/CPU routing hit rates over decode/verify only.
+    if (stats) route_counters.counters.reset();
 
     int pos = start_pos + prompt_len;
     if (native_mtp && speculative && sessions_->mtp_kv_valid_len() != pos)
@@ -321,9 +329,20 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         // Graph replay feeds the next greedy step and records IDs on the device.
         executor_->clear_invalid_token(ctx);
         int first_pos = pos;
+        const bool dprof = []() {
+            const char* e = std::getenv("FUSIONRT_DECODE_PROFILE");
+            return e && e[0] == '1';
+        }();
         for (int step = 1; step < max_new_tokens; ++step) {
+            const auto ts0 = dprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             decode(step == 1);
             if (!used_cuda_graph) executor_->store_token_history(ctx, pos);
+            if (dprof) {
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                if (ms > 40.0 || step <= 3) {
+                    std::cerr << "[DEC_STEP step=" << step << " pos=" << pos << " reuse=" << (reuse ? 1 : 0) << "] " << ms << "ms\n";
+                }
+            }
         }
         tokens.push_back(next_tok);
         tokens.resize(static_cast<size_t>(prompt_len) + max_new_tokens);
@@ -351,6 +370,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     next_tok = executor_->sample_topk_gpu(ctx, options.sampling, rng);
                 } else {
                     HostTensor host_logits = ctx.download(executor_->logits());
+                    weights_->finish_moe_async_step(ctx, false);
                     next_tok = sample_cpu(host_logits.data<float>(), max_new_tokens - gen_count);
                 }
             }
@@ -362,8 +382,12 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         const bool profile_verify = native_mtp && std::getenv("FUSIONRT_MTP_PROFILE");
         const bool time_verify = profile_verify || auto_mtp_depth;
         MtpDepthController depth_controller;
+        bool draft_graph_warm = false;
+        std::array<bool, 9> verify_graph_warm{};
         std::array<int, 9> verify_calls{};
         std::array<double, 9> verify_ms{};
+        int draft_calls = 0;
+        double draft_total_ms = 0.0;
         auto* draft_sessions = history.draft;
         const size_t draft_ssm = draft_sessions ? draft_sessions->recurrent_bytes() : 0;
         // ReplaySSM verify never mutates the target state, so no snapshot is needed.
@@ -389,7 +413,10 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         std::vector<Sampler::Distribution> draft_probs;
         auto mtp = native_mtp ? executor_->begin_mtp(ctx, options.spec_p_min > 0.f) :
             CudaExecutor::Request<CudaExecutor::MtpDraft>{nullptr, nullptr};
-        const int draft_cap = options.draft_tokens > 0 ? options.draft_tokens : MtpDepthController::max_depth;
+        const bool partial_offload = std::any_of(weights_->moe_layers().begin(), weights_->moe_layers().end(),
+            [](const auto& ml) { return ml.cfg.gpu_resident_experts < ml.cfg.num_experts; });
+        const int auto_cap = (native_mtp && partial_offload) ? 3 : MtpDepthController::max_depth;
+        const int draft_cap = options.draft_tokens > 0 ? options.draft_tokens : auto_cap;
         int ngram_depth = 1, ngram_misses = 0, ngram_pause = 0;
         bool pending_on_device = greedy, reset_decode_position = true;
         bool running = max_new_tokens > 0 && emit(next_tok);
@@ -451,10 +478,10 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             } else if (native_mtp && limit > 0) {
                 executor_->ensure_kv(ctx, start, start + limit);
                 for (int i = 0; i < limit && !cancelled(); ++i) {
-                    const auto draft_start = auto_mtp_depth ? std::chrono::steady_clock::now() :
+                    const auto draft_start = (auto_mtp_depth || profile_verify) ? std::chrono::steady_clock::now() :
                                                              std::chrono::steady_clock::time_point{};
-                    if (executor_->mtp_step(ctx, *mtp, start + i, input.back(), i != 0, use_fused, *verify))
-                        ++mtp_stats.mtp_draft_graph_steps;
+                    const bool draft_used_graph = executor_->mtp_step(ctx, *mtp, start + i, input.back(), i != 0, use_fused, *verify);
+                    if (draft_used_graph) ++mtp_stats.mtp_draft_graph_steps;
                     if (i == 0) {
                         // The pending token was seeded with the verified trunk row.
                         pending_mtp_kv_written = true;
@@ -464,8 +491,18 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                         ++mtp_stats.mtp_rewound_kv_rows;
                     }
                     const auto [proposal, confidence] = executor_->read_mtp(ctx, *mtp);
-                    if (auto_mtp_depth) depth_controller.observe_draft(std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - draft_start).count());
+                    if (auto_mtp_depth || profile_verify) {
+                        const double draft_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - draft_start).count();
+                        if (auto_mtp_depth) {
+                            if (!draft_used_graph || draft_graph_warm) depth_controller.observe_draft(draft_ms);
+                            else draft_graph_warm = true;
+                        }
+                        if (profile_verify) {
+                            ++draft_calls;
+                            draft_total_ms += draft_ms;
+                        }
+                    }
                     if (confidence < options.spec_p_min) {
                         ++mtp_stats.mtp_cutoffs;
                         break;
@@ -507,16 +544,23 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             if (proposed > 0 && target_snapshot) sessions_->save_recurrent(ctx, target_snapshot);
             const auto verify_start = time_verify ? std::chrono::steady_clock::now() :
                                                    std::chrono::steady_clock::time_point{};
-            if (executor_->verify_cuda(ctx, input, start, use_fused, rows, row_ids, greedy,
+            const bool verify_used_graph = executor_->verify_cuda(ctx, input, start, use_fused, rows, row_ids, greedy,
                             reuse && !native_mtp && target_snapshot,
-                            native_mtp ? verify.get() : nullptr)) {
+                            native_mtp ? verify.get() : nullptr);
+            if (verify_used_graph) {
                 used_cuda_graph = true;
                 ++mtp_stats.mtp_verify_graph_steps;
             }
             if (time_verify) {
                 const double ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - verify_start).count();
-                if (auto_mtp_depth) depth_controller.observe_verify(proposed + 1, ms);
+                if (auto_mtp_depth) {
+                    if (!verify_used_graph || verify_graph_warm[proposed + 1]) {
+                        depth_controller.observe_verify(proposed + 1, ms);
+                    } else {
+                        verify_graph_warm[proposed + 1] = true;
+                    }
+                }
                 if (profile_verify) {
                     ++verify_calls[proposed + 1];
                     verify_ms[proposed + 1] += ms;
@@ -599,9 +643,13 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             }
         }
         ctx.synchronize();
-        if (profile_verify) for (size_t m = 1; m < verify_calls.size(); ++m) {
-            if (verify_calls[m]) std::clog << "MTP verify M=" << m << " calls=" << verify_calls[m]
-                << " mean_ms=" << verify_ms[m] / verify_calls[m] << '\n';
+        if (profile_verify) {
+            if (draft_calls) std::clog << "MTP draft calls=" << draft_calls
+                << " mean_ms=" << draft_total_ms / draft_calls << '\n';
+            for (size_t m = 1; m < verify_calls.size(); ++m) {
+                if (verify_calls[m]) std::clog << "MTP verify M=" << m << " calls=" << verify_calls[m]
+                    << " mean_ms=" << verify_ms[m] / verify_calls[m] << '\n';
+            }
         }
     }
     if (!cancelled()) {
@@ -655,6 +703,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         stats->decode_ms = decode_ms;
         stats->prefill_tok_per_s = (prefill_ms > 0.0) ? (static_cast<double>(prefilled) * 1000.0 / prefill_ms) : 0.0;
         stats->decode_tok_per_s = (decode_ms > 0.0 && gen_count > 1) ? (static_cast<double>(gen_count - 1) * 1000.0 / decode_ms) : 0.0;
+        weights_->finish_moe_async_step(ctx, true);
         stats->total_expert_routes = route_counters.counters.total;
         stats->vram_hit_routes = route_counters.counters.vram;
         stats->pcie_hit_routes = route_counters.counters.pcie;
@@ -687,6 +736,7 @@ std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int
 
     auto bench = executor_->begin_bench(ctx, pp);
     auto* host_args = executor_->bench_args(*bench);
+    const bool split_graph = use_graph && executor_->supports_split_cuda_graph();
     const bool graph_prefix = use_graph && !executor_->can_use_cuda_graph() &&
         executor_->has_graph_prefix(true) && !prof_acc().enabled && !ctx.moe_route_trace;
     use_graph = use_graph && executor_->can_use_cuda_graph();
@@ -766,7 +816,7 @@ std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int
                 else if (graph_prefix) {
                     const bool replayed = executor_->bench_decode_prefix(ctx, *bench, decode_prefix + pos);
                     if (rep >= 0) prefix_replayed |= replayed;
-                } else executor_->bench_decode(ctx, *bench, decode_prefix + pos, false);
+                } else executor_->bench_decode(ctx, *bench, decode_prefix + pos, split_graph);
                 ctx.synchronize();
             }
             if (rep >= 0) {

@@ -97,6 +97,7 @@ size_t ngram_row_bytes(NgramRowFormat format, int embed_dim) {
     const size_t cols = static_cast<size_t>(embed_dim);
     switch (format) {
         case NgramRowFormat::F32: return cols * sizeof(float);
+        case NgramRowFormat::FP8_E4M3: return cols;
         case NgramRowFormat::F16:
         case NgramRowFormat::BF16: return cols * sizeof(uint16_t);
         case NgramRowFormat::Q4_0:
@@ -114,6 +115,7 @@ const char* ngram_row_format_name(NgramRowFormat format) {
         case NgramRowFormat::Q4_0: return "Q4_0";
         case NgramRowFormat::NF4: return "NF4";
         case NgramRowFormat::IQ4_NL: return "IQ4_NL";
+        case NgramRowFormat::FP8_E4M3: return "FP8_E4M3";
         default: return "UNKNOWN";
     }
 }
@@ -164,6 +166,9 @@ void decode_ngram_row(NgramRowFormat format, const uint8_t* src, float* dst, int
     switch (format) {
         case NgramRowFormat::F32:
             std::memcpy(dst, src, static_cast<size_t>(cols) * sizeof(float));
+            return;
+        case NgramRowFormat::FP8_E4M3:
+            for (int i = 0; i < cols; ++i) dst[i] = codec_detail::fp8_value<DType::F8_E4M3>(src[i]);
             return;
         case NgramRowFormat::F16:
             for (int i = 0; i < cols; ++i) dst[i] = fp16_to_fp32(read_u16_le(src + 2 * i));
@@ -322,7 +327,7 @@ void ple_dilated_depthwise_conv1d_f32(const float* input, const float* weight, c
 }
 
 Qwen4PleTable::Qwen4PleTable(const Qwen4PleConfig& config) : config_(config) {
-    if (config_.path.empty()) throw std::invalid_argument("Qwen4PleTable: path is empty");
+    if (config_.path.empty() && config_.segments.empty()) throw std::invalid_argument("Qwen4PleTable: path is empty");
     if (config_.head_dim <= 0 || config_.ngram_size < 2 || config_.heads_per_ngram <= 0 || config_.row_count == 0)
         throw std::invalid_argument("Qwen4PleTable: invalid geometry");
     const size_t n_heads = static_cast<size_t>(config_.total_heads());
@@ -336,6 +341,7 @@ Qwen4PleTable::Qwen4PleTable(const Qwen4PleConfig& config) : config_(config) {
     pager_config.row_bytes = ngram_row_bytes(config_.format, config_.head_dim);
     pager_config.ram_budget_bytes = std::min(config_.ram_budget_bytes, size_t{512} << 20);
     pager_config.io_threads = config_.io_threads;
+    pager_config.segments = config_.segments;
     pager_.open(pager_config);
 }
 

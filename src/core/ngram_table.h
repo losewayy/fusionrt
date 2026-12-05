@@ -19,7 +19,7 @@ inline constexpr uint64_t kNgramSeed3 = 0x13198A2E03707344ull;
 uint64_t ngram_hash_2(int32_t t_prev, int32_t t_curr, uint64_t num_buckets);
 uint64_t ngram_hash_3(int32_t t_prev2, int32_t t_prev1, int32_t t_curr, uint64_t num_buckets);
 
-enum class NgramRowFormat { F32, F16, BF16, Q4_0, NF4, IQ4_NL };
+enum class NgramRowFormat { F32, F16, BF16, Q4_0, NF4, IQ4_NL, FP8_E4M3 };
 
 // Bytes per stored row. Quantized formats pack blocks of 32 elements (18 bytes
 // for Q4_0/NF4), padding the final partial block.
@@ -43,7 +43,7 @@ struct NgramPleConfig {
     NgramRowFormat format = NgramRowFormat::NF4;
     size_t ram_budget_bytes = 256ull * 1024 * 1024;  // LRU ceiling, clamped below
     size_t max_ram_budget_bytes = 512ull * 1024 * 1024;
-    int io_threads = 4;
+    int io_threads = 12;
     float combine_scale = 0.5f;
 };
 
@@ -126,8 +126,9 @@ struct Qwen4PleConfig {
     std::vector<uint64_t> layer_multipliers;
     std::vector<uint64_t> head_offsets;
     std::vector<uint64_t> head_vocab_sizes;
+    std::vector<io::SsdPagerConfig::FileSegment> segments;
     size_t ram_budget_bytes = 256ull * 1024 * 1024;
-    int io_threads = 4;
+    int io_threads = 12;
 
     int total_heads() const { return (ngram_size - 1) * heads_per_ngram; }
     int output_dim() const { return total_heads() * head_dim; }

@@ -872,7 +872,7 @@ inline int select_moe_prefill_ubatch(const CostHardware& hw, size_t layer_missin
                                      size_t scratch_budget, int max_seq) {
     const int ceiling = std::min(max_seq, kMoePrefillUbatchMax);
     if (!layer_missing_bytes || ceiling <= 512) return std::max(1, std::min(512, ceiling));
-    const bool roomy = scratch_budget >= size_t{512} * 1024 * 1024 && hw.pcie_h2d_gbps > 0;
+    const bool roomy = scratch_budget >= size_t{384} * 1024 * 1024 && hw.pcie_h2d_gbps > 0;
     for (const int candidate : {4096, 2048, 1024, 512}) {
         if (candidate > ceiling || (candidate == 4096 && !roomy)) continue;
         if (static_cast<size_t>(candidate) * kMoePrefillResidentScratchPerToken <= scratch_budget)

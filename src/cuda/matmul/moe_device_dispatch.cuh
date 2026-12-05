@@ -134,4 +134,74 @@ private:
     bool counts_fetched_[kMoeVerifyWindows]{};
 };
 
+inline constexpr int kMoeAsyncMaxM = 9;
+inline constexpr int kMoeAsyncMaxK = 16;
+
+// Coherent mapped host slot metadata per MoE layer for zero-doorbell graph-safe dispatch.
+struct alignas(64) MoeAsyncSlotMeta {
+    volatile uint32_t doorbell;   // (seq << 1) | (miss_count > 0 ? 1u : 0u)
+    volatile uint32_t done_seq;   // set to seq by CPU worker after miss outputs are written
+    uint32_t seq;
+    int32_t M;
+    int32_t K;
+    int32_t miss_count;
+    int32_t routed_ids[kMoeAsyncMaxM * kMoeAsyncMaxK];
+    float routed_weights[kMoeAsyncMaxM * kMoeAsyncMaxK];
+};
+
+// Graph-capturable GPU->CPU mapped ring for all MoE layers in a pool.
+class MoeAsyncRingState {
+public:
+    MoeAsyncRingState() = default;
+    ~MoeAsyncRingState();
+    MoeAsyncRingState(const MoeAsyncRingState&) = delete;
+    MoeAsyncRingState& operator=(const MoeAsyncRingState&) = delete;
+
+    bool init(int num_layers, int hidden, int max_k, cudaStream_t stream);
+    void release();
+    bool ready() const { return ready_; }
+    int num_layers() const { return num_layers_; }
+    int hidden() const { return hidden_; }
+    int max_k() const { return max_k_; }
+    void set_abort();
+
+    void launch_dispatch(int layer, int experts, const int32_t* d_slot_map,
+                         const int32_t* topk_ids, const float* topk_w, const float* x_norm,
+                         int M, int K, cudaStream_t stream);
+    void launch_wait_done(int layer, cudaStream_t stream);
+    void launch_merge_out(int layer, const float* moe_out, float* x_in_out,
+                          int total_elems, bool has_gpu_out, bool add_residual, cudaStream_t stream);
+
+    MoeAsyncSlotMeta* host_meta(int layer) const {
+        return (ready_ && layer >= 0 && layer < num_layers_) ? host_meta_ + layer : nullptr;
+    }
+    const float* host_x_in(int layer) const {
+        return (ready_ && layer >= 0 && layer < num_layers_)
+            ? host_x_in_ + static_cast<size_t>(layer) * kMoeAsyncMaxM * hidden_
+            : nullptr;
+    }
+    float* host_cpu_out(int layer) const {
+        return (ready_ && layer >= 0 && layer < num_layers_)
+            ? host_cpu_out_ + static_cast<size_t>(layer) * kMoeAsyncMaxM * hidden_
+            : nullptr;
+    }
+
+private:
+    bool ready_ = false;
+    int num_layers_ = 0;
+    int hidden_ = 0;
+    int max_k_ = 0;
+
+    MoeAsyncSlotMeta* host_meta_ = nullptr;
+    MoeAsyncSlotMeta* dev_meta_ = nullptr;
+    float* host_x_in_ = nullptr;
+    float* dev_x_in_ = nullptr;
+    float* host_cpu_out_ = nullptr;
+    float* dev_cpu_out_ = nullptr;
+    uint32_t* host_abort_ = nullptr;
+    uint32_t* dev_abort_ = nullptr;
+    uint32_t* d_layer_seq_ = nullptr;
+    int32_t* d_layer_miss_ = nullptr;
+};
+
 }  // namespace fusionrt::cuda_ops

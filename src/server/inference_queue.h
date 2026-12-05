@@ -3,6 +3,7 @@
 #include "http_transport.h"
 #include "fusionrt/models.h"
 #include <array>
+#include <chrono>
 #include <coroutine>
 #include <exception>
 #include <memory>
@@ -74,20 +75,34 @@ public:
         return true;
     }
 
+    struct IdleHooks {
+        double sleep_seconds = 0.0;
+        double unload_seconds = 0.0;
+        std::function<bool()> sleep_idle;
+        std::function<bool()> unload_idle;
+        std::function<void()> on_state_change;
+        std::function<bool()> is_sleeping;
+        std::function<bool()> is_unloaded;
+    };
+
     void run(std::stop_token stop, size_t slots, const std::function<void()>& on_retire,
-             const DecodeRound& decode_round = {}) {
+             const DecodeRound& decode_round = {}, const IdleHooks& idle = {}) {
+        using Clock = std::chrono::steady_clock;
         using Progress = GenerationProgress;
         std::vector<Job> active;
+        Clock::time_point idle_since = Clock::now();
         const auto retire = [&](Job& job) {
             job.task = {}; // GPU lease and response state are released before reusing this slot.
             on_retire();
             job.pipe->finish();
+            if (active.empty()) idle_since = Clock::now();
         };
         const auto advance = [](Job& job) {
             const auto next = job.task.advance();
             job.batch_item = next.progress == Progress::more ? next.batch_item : nullptr;
             return next.progress;
         };
+        enum class IdleAction { none, sleep, unload };
         while (!stop.stop_requested()) {
             if (decode_round) {
                 std::array<GenerationBatchItem*, kMaxFusedDecodeRows> items{};
@@ -103,8 +118,9 @@ public:
             for (auto it = active.begin(); it != active.end() && !stop.stop_requested();) {
                 const auto result = cancelled(*it) ? Progress::done : advance(*it);
                 if (result == Progress::done || cancelled(*it)) {
-                    retire(*it);
+                    auto done = std::move(*it);
                     it = active.erase(it);
+                    retire(done);
                 } else {
                     waiting |= result == Progress::waiting;
                     ++it;
@@ -113,21 +129,55 @@ public:
             // If the head needs more KV than is currently available, don't let later
             // requests take capacity ahead of it. The other leases still make progress.
             if (!waiting && active.size() < slots) {
-                if (auto job = take(stop, active.empty())) {
+                std::optional<Clock::time_point> deadline;
+                IdleAction action = IdleAction::none;
+                if (active.empty()) {
+                    const bool unloaded = idle.is_unloaded && idle.is_unloaded();
+                    const bool sleeping = !unloaded && idle.is_sleeping && idle.is_sleeping();
+                    if (!unloaded) {
+                        auto to_dur = [](double sec) {
+                            return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(sec));
+                        };
+                        if (idle.unload_seconds > 0 && idle.unload_idle) {
+                            deadline = idle_since + to_dur(idle.unload_seconds);
+                            action = IdleAction::unload;
+                        }
+                        if (!sleeping && idle.sleep_seconds > 0 && idle.sleep_idle) {
+                            const auto sleep_at = idle_since + to_dur(idle.sleep_seconds);
+                            if (!deadline || sleep_at < *deadline) {
+                                deadline = sleep_at;
+                                action = IdleAction::sleep;
+                            }
+                        }
+                    }
+                }
+                if (auto job = take(stop, active.empty(), deadline)) {
                     if (advance(*job) == Progress::done || cancelled(*job)) retire(*job);
                     else active.push_back(std::move(*job));
+                } else if (!stop.stop_requested() && active.empty() && action != IdleAction::none &&
+                           deadline && Clock::now() >= *deadline) {
+                    const bool changed = action == IdleAction::sleep ? idle.sleep_idle() : idle.unload_idle();
+                    if (changed && idle.on_state_change) idle.on_state_change();
                 }
             }
         }
-        for (auto& job : active) retire(job);
+        for (size_t i = 0; i < active.size(); ++i) {
+            active[i].task = {};
+            on_retire();
+            active[i].pipe->finish();
+        }
     }
 
 private:
     static bool cancelled(const Job& job) { return job.pipe->cancelled.load(std::memory_order_relaxed); }
-    std::optional<Job> take(std::stop_token stop, bool wait) {
+    std::optional<Job> take(std::stop_token stop, bool wait,
+                            std::optional<std::chrono::steady_clock::time_point> deadline = {}) {
         std::unique_lock lock(mutex_);
         for (;;) {
-            if (wait) ready_.wait(lock, stop, [&] { return !pending_.empty(); });
+            if (wait) {
+                if (deadline) ready_.wait_until(lock, stop, *deadline, [&] { return !pending_.empty(); });
+                else ready_.wait(lock, stop, [&] { return !pending_.empty(); });
+            }
             if (stop.stop_requested() || pending_.empty()) return std::nullopt;
             auto job = std::move(pending_.front());
             pending_.pop_front();

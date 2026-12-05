@@ -533,6 +533,26 @@ void test_cuda_weight_codecs(CudaContext& ctx) {
             }
             require_codec_close(f.type, "CUDA indexed or hybrid MoE", mixed, ref);
             max_moe = std::max(max_moe, codec_rel_l2(mixed, ref));
+
+            if (K % 32 == 0 && I % 32 == 0 &&
+                (cuda_ops::supports_packed_gemv_q8_1(f.type) || f.type == DType::Q4_K || f.type == DType::Q6_K)) {
+                cuda_ops::moe_indexed_swiglu_gemv(dx.ptr<float>(), rid.ptr<int32_t>(), dg.ptr(), f.type,
+                    du.ptr(), f.type, dd.ptr(), f.type, rw.ptr<float>(), moe_out.ptr<float>(),
+                    act.ptr<float>(), K, I, 2, resident, ctx.stream(), 0, false, nullptr, nullptr, nullptr, 1,
+                    &arena);
+                const auto q8_host = ctx.download(moe_out);
+                std::vector<float> q8_mixed(q8_host.data<float>(), q8_host.data<float>() + K);
+                if (resident < 2) {
+                    std::vector<float> cold(K);
+                    CpuMoeWorkspace workspace;
+                    cpu_moe_accumulate_layer(nullptr, workspace, gate, up, down, route_ids.data<int32_t>(),
+                        route_weights.data<float>(), resident, 0, 1, 2, values.data(), cold.data(), CpuMoeMode::Parallel);
+                    for (int i = 0; i < K; ++i) q8_mixed[i] += cold[i];
+                }
+                const double rel = codec_rel_l2(q8_mixed, ref);
+                if (!(rel < 0.025))
+                    throw std::runtime_error(std::string(dtype_name(f.type)) + " Q8_1 MoE rel_l2=" + std::to_string(rel));
+            }
         }
         arena.reset(mark);
     }

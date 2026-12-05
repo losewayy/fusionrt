@@ -32,6 +32,13 @@ bool supports_cuda_mmq_prefill(DType dtype);
 int cuda_mmq_prefill_min_rows(const CudaContext& ctx);
 void dispatch_q8_1_decode_rows(CudaContext&, const void* q8, const Tensor& weight, float* out,
                                 int rows, int cols, int width, CudaLinearObservation* = nullptr);
+struct SharedLinearTarget {
+    const Tensor* w = nullptr;
+    float* y = nullptr;
+};
+bool dispatch_shared_q8_1_linears(CudaContext& ctx, const float* x, int M, int K,
+                                  std::span<const SharedLinearTarget> targets,
+                                  bool use_fused, bool verify = false);
 bool use_codec_mmq(const CudaContext& ctx, int rows, bool allow_prefill);
 bool use_batched_q8_1(const CudaContext& ctx, const Tensor& w, int rows, int cols, bool use_fused, bool verify);
 bool use_hadamard_q8_1(const CudaContext& ctx, const Tensor& w, int rows, bool use_fused, bool verify);

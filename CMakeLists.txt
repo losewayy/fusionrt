@@ -197,8 +197,10 @@ if(FUSIONRT_ENABLE_CUDA)
         add_library(fusionrt_nvfp4_sm120 OBJECT src/cuda/matmul/nvfp4_sm120.cu)
         set_target_properties(fusionrt_nvfp4_sm120 PROPERTIES CUDA_ARCHITECTURES OFF POSITION_INDEPENDENT_CODE ON)
         target_include_directories(fusionrt_nvfp4_sm120 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        target_compile_definitions(fusionrt_nvfp4_sm120 PRIVATE FUSIONRT_ENABLE_CUDA=1)
         target_compile_options(fusionrt_nvfp4_sm120 PRIVATE --generate-code=arch=compute_120f,code=sm_120f)
         target_sources(fusionrt_ops PRIVATE $<TARGET_OBJECTS:fusionrt_nvfp4_sm120>)
+        target_compile_definitions(fusionrt_ops PRIVATE FUSIONRT_NVFP4_SM120=1)
         set_property(SOURCE src/cuda/matmul/nvfp4_gemm.cu APPEND PROPERTY
             COMPILE_DEFINITIONS FUSIONRT_NVFP4_SM120_QUANT)
     endif()
@@ -263,6 +265,7 @@ set(FUSIONRT_SOURCES
 if(FUSIONRT_ENABLE_CUDA)
     list(APPEND FUSIONRT_SOURCES
         src/models/cuda_dispatch.cpp
+        src/models/cuda_moe_pool.cpp
         src/models/cuda_moe_window.cpp
         src/models/cuda_loader.cpp
         src/models/cuda_placement.cpp

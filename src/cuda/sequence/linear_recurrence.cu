@@ -662,7 +662,7 @@ __global__ void k_fused_gated_deltanet_step_tile(
 // ReplaySSM verify forward: one CTA per k-head group, read-only S0. Phase A stages the
 // W normalized q/k, convolved v and per-head decay/rate; phase B keeps each value column
 // in registers across the W columns and emits the gated readout plus compact records.
-template <int MAX_DK, bool BF16 = false>
+template <int MAX_DK, int K_TILES, bool BF16 = false>
 __global__ void k_gdn_verify_record(
     const float* __restrict__ qkv_proj, int qkv_stride,
     const float* __restrict__ z, int z_stride,
@@ -677,15 +677,18 @@ __global__ void k_gdn_verify_record(
 {
     extern __shared__ float smem[];
     float* red = smem;
-    const int ratio = nv / nk;
-    float* q_sh = red + 32;                 // [W*dk]
-    float* k_sh = q_sh + W * dk;            // [W*dk]
-    float* v_sh = k_sh + W * dk;            // [W*ratio*dv]
-    float* g_sh = v_sh + W * ratio * dv;    // [W*ratio]
-    float* beta_sh = g_sh + W * ratio;      // [W*ratio]
+    float* q_sh = red + 32;                 // [W * dk]
+    float* k_sh = q_sh + W * dk;            // [W * dk]
+    float* v_sh = k_sh + W * dk;            // [W * dv]
+    float* g_sh = v_sh + W * dv;            // [W]
+    float* beta_sh = g_sh + W;              // [W]
+    float* part_sh = beta_sh + W;           // [K_TILES > 1 ? K_TILES * dv : 0]
 
-    const int kh = blockIdx.x;
-    if (kh >= nk) return;
+    const int vh = blockIdx.x;
+    if (vh >= nv) return;
+    const int ratio = nv / nk;
+    const int kh = tiled_value_heads ? (vh % nk) : (vh / ratio);
+    const bool write_qk = tiled_value_heads ? (vh < nk) : (vh % ratio == 0);
     const int tid = threadIdx.x;
     const int q_dim = nk * dk;
     const int conv_dim = 2 * q_dim + nv * dv;
@@ -710,8 +713,10 @@ __global__ void k_gdn_verify_record(
             const float qv = conv_silu(q_ch, t), kv = conv_silu(k_ch, t);
             q_sh[t * dk + i] = qv;
             k_sh[t * dk + i] = kv;
-            rec.conv_record[t * conv_dim + q_ch] = raw(q_ch, t);
-            rec.conv_record[t * conv_dim + k_ch] = raw(k_ch, t);
+            if (write_qk) {
+                rec.conv_record[t * conv_dim + q_ch] = raw(q_ch, t);
+                rec.conv_record[t * conv_dim + k_ch] = raw(k_ch, t);
+            }
             q_sq += qv * qv;
             k_sq += kv * kv;
         }
@@ -721,59 +726,87 @@ __global__ void k_gdn_verify_record(
         for (int i = tid; i < dk; i += blockDim.x) {
             q_sh[t * dk + i] *= q_inv * q_scale;
             k_sh[t * dk + i] *= k_inv;
-            rec.khat[t * nk * dk + kh * dk + i] = k_sh[t * dk + i];
+            if (write_qk) rec.khat[t * nk * dk + kh * dk + i] = k_sh[t * dk + i];
+        }
+        for (int j = tid; j < dv; j += blockDim.x) {
+            const int ch = 2 * q_dim + vh * dv + j;
+            v_sh[t * dv + j] = conv_silu(ch, t);
+            rec.conv_record[t * conv_dim + ch] = raw(ch, t);
+        }
+        if (tid == 0) {
+            const float g = expf(-expf(A_log[vh]) * softplus_f(a[static_cast<int64_t>(t) * a_stride + vh] + dt_bias[vh]));
+            g_sh[t] = g;
+            beta_sh[t] = 1.0f / (1.0f + expf(-b[static_cast<int64_t>(t) * b_stride + vh]));
+            rec.alpha[t * nv + vh] = g;
         }
         __syncthreads();
-        for (int r = 0; r < ratio; ++r) {
-            const int vh = tiled_value_heads ? r * nk + kh : kh * ratio + r;
-            for (int j = tid; j < dv; j += blockDim.x) {
-                const int ch = 2 * q_dim + vh * dv + j;
-                v_sh[(t * ratio + r) * dv + j] = conv_silu(ch, t);
-                rec.conv_record[t * conv_dim + ch] = raw(ch, t);
-            }
-            if (tid == 0) {
-                const float g = expf(-expf(A_log[vh]) * softplus_f(a[static_cast<int64_t>(t) * a_stride + vh] + dt_bias[vh]));
-                g_sh[t * ratio + r] = g;
-                beta_sh[t * ratio + r] = 1.0f / (1.0f + expf(-b[static_cast<int64_t>(t) * b_stride + vh]));
-                rec.alpha[t * nv + vh] = g;
-            }
-            __syncthreads();
-        }
     }
 
-    for (int r = 0; r < ratio; ++r) {
-        const int vh = tiled_value_heads ? r * nk + kh : kh * ratio + r;
-        float s_reg[MAX_DK];
-        if (tid < dv) {
-            const int64_t s_base = static_cast<int64_t>(vh) * dk * dv;
-            for (int i = 0; i < dk; ++i) s_reg[i] = gdn_state_load(ssm_state, s_base + i * dv + tid, BF16);
+    constexpr int REG_CAP = (MAX_DK + K_TILES - 1) / K_TILES;
+    const int kt = (K_TILES == 1) ? 0 : (tid / dv);
+    const int d = (K_TILES == 1) ? tid : (tid - kt * dv);
+    const int k_stride_t = (dk + K_TILES - 1) / K_TILES;
+    const int k0 = kt * k_stride_t;
+    const int k1 = min(dk, k0 + k_stride_t);
+    const int k_len = max(0, k1 - k0);
+    const bool active = (kt < K_TILES) && (d < dv);
+
+    float s_reg[REG_CAP];
+    if (active) {
+        const int64_t s_base = static_cast<int64_t>(vh) * dk * dv;
+        for (int i = 0; i < k_len; ++i) s_reg[i] = gdn_state_load(ssm_state, s_base + (k0 + i) * dv + d, BF16);
+    }
+    for (int t = 0; t < W; ++t) {
+        const float g = g_sh[t], beta = beta_sh[t];
+        const float* kk = k_sh + t * dk + k0;
+        const float* qq = q_sh + t * dk + k0;
+        float kv_mem = 0.0f;
+        if (active) {
+            for (int i = 0; i < k_len; ++i) {
+                s_reg[i] *= g;
+                kv_mem += s_reg[i] * kk[i];
+            }
         }
-        for (int t = 0; t < W; ++t) {
-            const float g = g_sh[t * ratio + r], beta = beta_sh[t * ratio + r];
-            float y = 0.0f;
-            if (tid < dv) {
-                const float* kk = k_sh + t * dk;
-                float kv_mem = 0.0f;
-                for (int i = 0; i < dk; ++i) {
-                    s_reg[i] *= g;
-                    kv_mem += s_reg[i] * kk[i];
-                }
-                const float delta = (v_sh[(t * ratio + r) * dv + tid] - kv_mem) * beta;
-                rec.delta[t * v_dim + vh * dv + tid] = delta;
-                const float* qq = q_sh + t * dk;
-                for (int i = 0; i < dk; ++i) {
-                    s_reg[i] += kk[i] * delta;
-                    y += s_reg[i] * qq[i];
-                }
-            }
-            const float y_sq = (tid < dv) ? y * y : 0.0f;
-            const float y_inv = rsqrtf(block_reduce_sum(y_sq, red) / static_cast<float>(dv) + eps);
-            if (tid < dv) {
-                const float zv = z[static_cast<int64_t>(t) * z_stride + vh * dv + tid];
-                out[t * v_dim + vh * dv + tid] = (y * y_inv * norm_w[tid]) * gdn_out_gate_f(zv, sigmoid_gate);
-            }
+        if constexpr (K_TILES > 1) {
+            if (active) part_sh[kt * dv + d] = kv_mem;
             __syncthreads();
+            if (active) {
+                float s = 0.0f;
+#pragma unroll
+                for (int p = 0; p < K_TILES; ++p) s += part_sh[p * dv + d];
+                kv_mem = s;
+            }
         }
+        float delta = 0.0f;
+        if (active) {
+            delta = (v_sh[t * dv + d] - kv_mem) * beta;
+            if (kt == 0) rec.delta[t * v_dim + vh * dv + d] = delta;
+        }
+        float y = 0.0f;
+        if (active) {
+            for (int i = 0; i < k_len; ++i) {
+                s_reg[i] += kk[i] * delta;
+                y += s_reg[i] * qq[i];
+            }
+        }
+        if constexpr (K_TILES > 1) {
+            __syncthreads();
+            if (active) part_sh[kt * dv + d] = y;
+            __syncthreads();
+            if (kt == 0 && d < dv) {
+                float s = 0.0f;
+#pragma unroll
+                for (int p = 0; p < K_TILES; ++p) s += part_sh[p * dv + d];
+                y = s;
+            }
+        }
+        const float y_sq = (kt == 0 && d < dv) ? y * y : 0.0f;
+        const float y_inv = rsqrtf(block_reduce_sum(y_sq, red) / static_cast<float>(dv) + eps);
+        if (kt == 0 && d < dv) {
+            const float zv = z[static_cast<int64_t>(t) * z_stride + vh * dv + d];
+            out[t * v_dim + vh * dv + d] = (y * y_inv * norm_w[d]) * gdn_out_gate_f(zv, sigmoid_gate);
+        }
+        __syncthreads();
     }
 }
 
@@ -936,29 +969,42 @@ void gdn_verify_record_f32(
 {
     validate_gdn_shape(conv_kernel, dk, dv, num_k_heads, num_v_heads);
     if (W < 1 || W > 8) throw std::invalid_argument("GDN verify record width must be in [1, 8]");
-    const int ratio = num_v_heads / num_k_heads;
-    const int threads = std::min(256, std::max(32, ((std::max(dk, dv) + 31) / 32) * 32));
-    const size_t smem = (32 + 2 * static_cast<size_t>(W) * dk + static_cast<size_t>(W) * ratio * dv +
-                         2 * static_cast<size_t>(W) * ratio) * sizeof(float);
+    const bool split_k4 = dk > 64 && (dv % 32 == 0) && dv <= 128;
+    const int threads = split_k4
+        ? (4 * dv)
+        : std::min(256, std::max(32, ((std::max(dk, dv) + 31) / 32) * 32));
+    const size_t smem = (32 + 2 * static_cast<size_t>(W) * dk + static_cast<size_t>(W) * dv +
+                         2 * static_cast<size_t>(W) + (split_k4 ? 4 * static_cast<size_t>(dv) : 0)) * sizeof(float);
     if (dk <= 64) {
         if (bf16)
-            k_gdn_verify_record<64, true><<<num_k_heads, threads, smem, stream>>>(
+            k_gdn_verify_record<64, 1, true><<<num_v_heads, threads, smem, stream>>>(
                 qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
                 A_log, dt_bias, norm_w, conv_state, ssm_state, out, records,
                 W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads, sigmoid_output_gate);
         else
-            k_gdn_verify_record<64><<<num_k_heads, threads, smem, stream>>>(
+            k_gdn_verify_record<64, 1><<<num_v_heads, threads, smem, stream>>>(
+                qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
+                A_log, dt_bias, norm_w, conv_state, ssm_state, out, records,
+                W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads, sigmoid_output_gate);
+    } else if (split_k4) {
+        if (bf16)
+            k_gdn_verify_record<128, 4, true><<<num_v_heads, threads, smem, stream>>>(
+                qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
+                A_log, dt_bias, norm_w, conv_state, ssm_state, out, records,
+                W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads, sigmoid_output_gate);
+        else
+            k_gdn_verify_record<128, 4><<<num_v_heads, threads, smem, stream>>>(
                 qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
                 A_log, dt_bias, norm_w, conv_state, ssm_state, out, records,
                 W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads, sigmoid_output_gate);
     } else {
         if (bf16)
-            k_gdn_verify_record<128, true><<<num_k_heads, threads, smem, stream>>>(
+            k_gdn_verify_record<128, 1, true><<<num_v_heads, threads, smem, stream>>>(
                 qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
                 A_log, dt_bias, norm_w, conv_state, ssm_state, out, records,
                 W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads, sigmoid_output_gate);
         else
-            k_gdn_verify_record<128><<<num_k_heads, threads, smem, stream>>>(
+            k_gdn_verify_record<128, 1><<<num_v_heads, threads, smem, stream>>>(
                 qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
                 A_log, dt_bias, norm_w, conv_state, ssm_state, out, records,
                 W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads, sigmoid_output_gate);

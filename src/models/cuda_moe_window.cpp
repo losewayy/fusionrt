@@ -887,7 +887,7 @@ bool CudaMoeWindow::decode_layer(CudaContext& ctx, const CudaSparseMoELayer& lay
     cuda_ops::moe_indexed_swiglu_gemv(x, device_ids, state.gate.ptr(), state.gate.dtype,
         state.up.data ? state.up.ptr() : nullptr, state.up.dtype, state.down.ptr(), state.down.dtype,
         weights, dst, scratch_inter.ptr<float>(), H, I, K, state.capacity, stream, 0, layer.geglu,
-        nullptr, nullptr, state.map.ptr<int32_t>(), 1);
+        nullptr, nullptr, state.map.ptr<int32_t>(), 1, &arena);
     if (add_to_output) cuda_ops::add_residual_f32(output, dst, output, H, stream);
     FUSIONRT_CUDA_CHECK(cudaEventRecord(decode_done_, stream));
     if (trace) {
@@ -938,7 +938,7 @@ bool CudaMoeWindow::decode_full_layer(CudaContext& ctx, const CudaSparseMoELayer
     cuda_ops::moe_indexed_swiglu_gemv(x, device_ids, state.gate.ptr(), state.gate.dtype,
         state.up.data ? state.up.ptr() : nullptr, state.up.dtype, state.down.ptr(), state.down.dtype,
         weights, dst, scratch_inter.ptr<float>(), H, I, K, state.capacity, stream, 0, layer.geglu,
-        nullptr, nullptr, state.map.ptr<int32_t>(), 1);
+        nullptr, nullptr, state.map.ptr<int32_t>(), 1, &arena);
     if (add_to_output) cuda_ops::add_residual_f32(output, dst, output, H, stream);
     FUSIONRT_CUDA_CHECK(cudaEventRecord(decode_done_, stream));
     (void)trace;

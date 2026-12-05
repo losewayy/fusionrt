@@ -23,6 +23,15 @@ FUSIONRT_CODEC_INLINE uint16_t le16(const uint8_t* p) {
 }
 
 FUSIONRT_CODEC_INLINE uint32_t le32(const uint8_t* p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+#ifdef __CUDA_ARCH__
+        return __ldg(reinterpret_cast<const uint32_t*>(p));
+#else
+        uint32_t v = 0;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+#endif
+    }
     return le16(p) | (static_cast<uint32_t>(le16(p + 2)) << 16);
 }
 
@@ -237,12 +246,22 @@ struct WeightCodec {
         } else if constexpr (kNvfp4) {
             const unsigned bytes = le32(b + 4 + sub * 16 + (word / 4) * 8 + (word % 2) * 4);
             const unsigned shift = (word / 2 % 2) * 4;
+#ifdef __CUDA_ARCH__
+            const unsigned nibs = (bytes >> shift) & 0x0f0f0f0fu;
+            const unsigned sel = (nibs & 0x07u) | ((nibs >> 4) & 0x0070u) |
+                                 ((nibs >> 8) & 0x0700u) | ((nibs >> 12) & 0x7000u);
+            const unsigned pos = __byte_perm(0x03020100u, 0x0c080604u, sel);
+            const unsigned neg = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, sel);
+            const unsigned mask = ((nibs >> 3) & 0x01010101u) * 255u;
+            return (pos & ~mask) | (neg & mask);
+#else
             unsigned result = 0;
             for (int j = 0; j < 4; ++j) {
                 const auto q = kvalues_fp4[(bytes >> (8 * j + shift)) & 15];
                 result |= static_cast<unsigned>(static_cast<uint8_t>(q)) << (8 * j);
             }
             return result;
+#endif
         } else {
             unsigned grid, signs;
             if constexpr (Format == DType::IQ2_XXS) {
@@ -480,6 +499,15 @@ struct WeightCodec {
                 sum += x[group * 32 + lane] * (((low | (high << 4)) - 32) * quant);
             }
             return half(b + 108) * sum;
+        } else if constexpr (kNvfp4) {
+            const int g = lane >> 3;
+            const int l = lane & 7;
+            const uint8_t packed = b[4 + g * 8 + l];
+            const float scale = nvfp4_scale(b[g]);
+            float partial = scale * (x[g * 16 + l] * kvalues_fp4[packed & 15] +
+                                     x[g * 16 + 8 + l] * kvalues_fp4[packed >> 4]);
+            if constexpr (Format == DType::NVFP4_SCALED) partial *= float_bits(le32(b + 36));
+            return partial;
         } else {
 #pragma unroll
             for (int i = 0; i < kBlockSize; i += 32) sum += x[i + lane] * value(b, i + lane);
@@ -567,19 +595,46 @@ struct IntegerWeightBasis<Format, false> {
 
     static FUSIONRT_CODEC_INLINE unsigned decode_word(const uint8_t* b, int word) {
         using namespace codec_detail;
+        auto subtract_32 = [](unsigned v) -> unsigned {
+            const unsigned s = v & 0x20202020u;
+            return (v & 0x1f1f1f1fu) | (((s ^ 0x20202020u) >> 5) * 0xe0u);
+        };
         if constexpr (Format == DType::Q2_K) {
             return (le32(b + 16 + word / 32 * 32 + word % 8 * 4) >> (2 * (word / 8 % 4))) & 0x03030303u;
         } else if constexpr (Format == DType::Q4_1) {
             return (le32(b + 4 + word % 4 * 4) >> (4 * (word / 4))) & 0x0f0f0f0fu;
+        } else if constexpr (Format == DType::Q4_0) {
+            const unsigned q = (le32(b + 2 + 4 * (word % 4)) >> (4 * (word / 4))) & 0x0f0f0f0fu;
+            return (q + 0x78787878u) ^ 0x80808080u;
+        } else if constexpr (Format == DType::Q8_0) {
+            return le32(b + 2 + 4 * word);
+        } else if constexpr (Format == DType::Q4_A) {
+            const int sub = word / 8, w = word % 8;
+            const unsigned q = (le32(b + 16 + sub * 16 + (w % 4) * 4) >> (4 * (w / 4))) & 0x0f0f0f0fu;
+            return (q + 0x78787878u) ^ 0x80808080u;
+        } else if constexpr (Format == DType::Q8_A) {
+            return le32(b + 16 + word * 4);
+        } else if constexpr (Format == DType::Q4_K) {
+            const int sub = word / 8, w = word % 8;
+            return (le32(b + 16 + (sub / 2) * 32 + w * 4) >> (4 * (sub % 2))) & 0x0f0f0f0fu;
+        } else if constexpr (Format == DType::Q4_KA) {
+            const int sub = word / 8, w = word % 8;
+            return (le32(b + sub * 16 + (w % 4) * 4) >> (4 * (w / 4))) & 0x0f0f0f0fu;
         } else if constexpr (Format == DType::Q5_K) {
             const unsigned lo = (le32(b + 48 + word / 16 * 32 + word % 8 * 4) >> (4 * (word / 8 % 2))) & 0x0f0f0f0fu;
             const unsigned hi = (le32(b + 16 + word % 8 * 4) >> (word / 8)) & 0x01010101u;
-            return lo | hi << 4;
+            return lo | (hi << 4);
+        } else if constexpr (Format == DType::Q6_K) {
+            const int sub = word / 8, w = word % 8;
+            const unsigned lo = (le32(b + (sub / 4) * 64 + (sub % 2) * 32 + w * 4) >> (4 * ((sub / 2) % 2))) & 0x0f0f0f0fu;
+            const unsigned hi = (le32(b + 128 + (sub / 4) * 32 + w * 4) >> (2 * (sub % 4))) & 0x03030303u;
+            return subtract_32(lo | (hi << 4));
         } else {
-            unsigned packed = 0;
-            for (int lane = 0; lane < 4; ++lane)
-                packed |= static_cast<unsigned>(static_cast<uint8_t>(quant(b, 4 * word + lane))) << (8 * lane);
-            return packed;
+            static_assert(Format == DType::Q6_A);
+            const int sub = word / 8, w = word % 8;
+            const unsigned lo = (le32(b + sub * 16 + (w % 4) * 4) >> (4 * (w / 4))) & 0x0f0f0f0fu;
+            const unsigned hi = (le32(b + 128 + (sub / 2) * 16 + (w % 4) * 4) >> (2 * ((sub % 2) * 2 + w / 4))) & 0x03030303u;
+            return subtract_32(lo | (hi << 4));
         }
     }
 

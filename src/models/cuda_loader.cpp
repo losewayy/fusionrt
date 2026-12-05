@@ -1,5 +1,7 @@
 #include "cuda_weights.h"
+#include "cuda_ir.h"
 #include "cuda_placement.h"
+#include "cuda_moe_pool.h"
 #include "cuda_moe_window.h"
 #include "model_loader.h"
 #include "../core/cpu_moe_repack.h"
@@ -235,19 +237,26 @@ struct L2HostBudget {
 
 std::shared_ptr<uint8_t> alloc_pinned_host(size_t bytes) {
     void* ptr = nullptr;
-    if (cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc(&ptr, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         (void)cudaGetLastError();
-        return {};
+        if (cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return {};
+        }
     }
     return std::shared_ptr<uint8_t>(static_cast<uint8_t*>(ptr),
         [](uint8_t* p) { (void)cudaFreeHost(p); });
 }
 
 void materialize_cold_expert(HostTensor& tensor, L2HostBudget& budget) {
-    if (!budget.enabled || !tensor.is_file_backed() || tensor.bytes().empty()) return;
+    if (!budget.enabled || tensor.bytes().empty()) return;
     const auto source = tensor.bytes();
-    // Leave tensors that no longer fit the host complement in the mapping.
-    if (source.size() > budget.owned_remaining) return;
+    const bool file_backed = tensor.is_file_backed();
+    // Heap-backed Safetensors tensors already occupy owned host RAM; only allocate
+    // from owned_remaining when promoting out of a file mapping, and only copy
+    // heap-backed tensors when promoting them into pinned host buffers.
+    if (file_backed && source.size() > budget.owned_remaining) return;
+    if (!file_backed && source.size() > budget.pinned_remaining) return;
     const std::vector<int64_t> dims(tensor.desc.shape.begin(), tensor.desc.shape.begin() + tensor.desc.ndim);
     std::shared_ptr<uint8_t> pinned;
     if (source.size() <= budget.pinned_remaining) pinned = alloc_pinned_host(source.size());
@@ -258,10 +267,11 @@ void materialize_cold_expert(HostTensor& tensor, L2HostBudget& budget) {
         budget.pinned_bytes += source.size();
         owned = HostTensor::owned(dims, tensor.desc.dtype, std::move(pinned), source.size());
     } else {
+        if (!file_backed) return;
         owned = HostTensor::create(dims, tensor.desc.dtype);
         std::memcpy(owned.storage.data(), source.data(), owned.storage.size());
     }
-    budget.owned_remaining -= source.size();
+    if (file_backed) budget.owned_remaining -= source.size();
     budget.owned_bytes += source.size();
     owned.desc.name = tensor.desc.name;
     owned.hadamard_signs = std::move(tensor.hadamard_signs);
@@ -270,27 +280,39 @@ void materialize_cold_expert(HostTensor& tensor, L2HostBudget& budget) {
 
 void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELayer& layer,
     HostTensor& gate, HostTensor& up, HostTensor& down, std::span<const int32_t> ranking,
-    L2HostBudget* l2 = nullptr) {
+    L2HostBudget* l2 = nullptr, CudaMoePool* pool = nullptr, int pool_layer = -1, int pool_slot_offset = 0,
+    std::span<const int32_t> slot_assignment = {}) {
     const int resident = layer.cfg.gpu_resident_experts, experts = layer.cfg.num_experts;
     const auto slots = ranking.empty() ? ranking : ranking.first(resident);
-    if (!slots.empty()) {
+    const bool pooled = pool && pool_layer >= 0;
+    const bool disjoint = pooled && pool->disjoint_l2;
+    if (pooled) {
+        layer.expert_to_slot.assign(experts, -1);
+        for (int s = 0; s < resident; ++s) {
+            const int eid = slots.empty() ? s : slots[s];
+            const int dst_s = slot_assignment.empty() ? (pool_slot_offset + s) : slot_assignment[static_cast<size_t>(s)];
+            layer.expert_to_slot[eid] = dst_s;
+        }
+        layer.d_expert_to_slot = pool->d_slot_map.slice_dim0(static_cast<int64_t>(pool_layer) * experts, experts);
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(layer.d_expert_to_slot.ptr(), layer.expert_to_slot.data(),
+            layer.d_expert_to_slot.nbytes(), cudaMemcpyHostToDevice, ctx.stream()));
+        layer.pool_layer_index = pool_layer;
+    } else if (!slots.empty()) {
         layer.expert_to_slot = moe_expert_to_slot(experts, slots);
         layer.d_expert_to_slot = arena.alloc_tensor({experts}, DType::I32);
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(layer.d_expert_to_slot.ptr(), layer.expert_to_slot.data(),
             layer.d_expert_to_slot.nbytes(), cudaMemcpyHostToDevice, ctx.stream()));
         if (layer.cfg.dynamic_cache && resident < experts) {
             layer.dynamic_cache = std::make_shared<MoeDynamicCache>(experts, slots);
-            // Batch admission swaps once every 4 decode steps instead of issuing a
-            // weight H2D on every layer of every single token (Fix 2B).
-            layer.dynamic_cache->set_adapt_interval(4);
+            layer.dynamic_cache->set_adapt_interval(2);
         }
     }
-    const bool calibrate = layer.dynamic_cache && ctx.cost_hardware().pcie_h2d_gbps <= 0.0;
+    const bool calibrate = (pooled || layer.dynamic_cache) && ctx.cost_hardware().pcie_h2d_gbps <= 0.0;
     using Clock = std::chrono::steady_clock;
     if (calibrate) ctx.synchronize();
     const auto start = calibrate ? Clock::now() : Clock::time_point{};
     size_t uploaded = 0;
-    auto split = [&](HostTensor& weights, Tensor& gpu, HostTensor& cpu) {
+    auto split = [&](HostTensor& weights, Tensor& gpu, const Tensor& pool_gpu, HostTensor& cpu) {
         const auto bytes = weights.bytes();
         if (bytes.empty()) return;
         if (!resident) {
@@ -298,30 +320,76 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
             return;
         }
         const auto& shape = weights.desc.shape;
-        gpu = arena.alloc_tensor({resident, shape[1], shape[2]}, weights.desc.dtype);
-        if (slots.empty()) {
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(gpu.ptr(), bytes.data(), gpu.nbytes(),
-                                                cudaMemcpyHostToDevice, ctx.stream()));
+        const size_t unit = bytes.size() / experts;
+        if (pooled) {
+            gpu = pool_gpu;
+            for (int slot = 0; slot < resident; ++slot) {
+                const int eid = slots.empty() ? slot : slots[slot];
+                const int dst_s = slot_assignment.empty() ? (pool_slot_offset + slot)
+                                                          : slot_assignment[static_cast<size_t>(slot)];
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(gpu.ptr<uint8_t>() + unit * dst_s,
+                                                    bytes.data() + unit * eid, unit, cudaMemcpyHostToDevice, ctx.stream()));
+            }
+            uploaded += unit * static_cast<size_t>(resident);
         } else {
-            const size_t unit = bytes.size() / experts;
-            for (int slot = 0; slot < resident; ++slot)
-                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(gpu.ptr<uint8_t>() + unit * slot, bytes.data() + unit * slots[slot],
-                                                    unit, cudaMemcpyHostToDevice, ctx.stream()));
+            gpu = arena.alloc_tensor({resident, shape[1], shape[2]}, weights.desc.dtype);
+            if (slots.empty()) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(gpu.ptr(), bytes.data(), gpu.nbytes(),
+                                                    cudaMemcpyHostToDevice, ctx.stream()));
+            } else {
+                for (int slot = 0; slot < resident; ++slot)
+                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(gpu.ptr<uint8_t>() + unit * slot, bytes.data() + unit * slots[slot],
+                                                        unit, cudaMemcpyHostToDevice, ctx.stream()));
+            }
+            uploaded += gpu.nbytes();
         }
         ctx.synchronize();
-        uploaded += gpu.nbytes();
-        if (resident < experts) {
-            if (slots.empty()) cpu = weights.slice_dim0(resident, experts - resident);
-            else cpu = std::move(weights);
+        if (!disjoint) {
+            if (resident < experts) {
+                if (slots.empty() && !pooled) cpu = weights.slice_dim0(resident, experts - resident);
+                else cpu = std::move(weights);
+            }
+            weights = {};
         }
-        weights = {};
     };
-    split(gate, layer.gpu_gate_up_w, layer.cpu_gate_up_w);
-    split(up, layer.gpu_up_w, layer.cpu_up_w);
-    split(down, layer.gpu_down_w, layer.cpu_down_w);
+    split(gate, layer.gpu_gate_up_w, pooled ? pool->gpu_gate_up_w : Tensor{}, layer.cpu_gate_up_w);
+    split(up, layer.gpu_up_w, pooled ? pool->gpu_up_w : Tensor{}, layer.cpu_up_w);
+    split(down, layer.gpu_down_w, pooled ? pool->gpu_down_w : Tensor{}, layer.cpu_down_w);
     if (calibrate) {
         const double elapsed_ns = std::chrono::duration<double, std::nano>(Clock::now() - start).count();
         if (elapsed_ns > 0.0) layer.measured_h2d_gbps = uploaded / elapsed_ns;
+    }
+    if (disjoint && resident < experts) {
+        const auto g_b = gate.bytes(), u_b = up.bytes(), d_b = down.bytes();
+        const size_t ug = g_b.empty() ? 0 : g_b.size() / experts;
+        const size_t uu = u_b.empty() ? 0 : u_b.size() / experts;
+        const size_t ud = d_b.empty() ? 0 : d_b.size() / experts;
+        for (int eid = 0; eid < experts; ++eid) {
+            if (layer.expert_to_slot[static_cast<size_t>(eid)] >= 0) continue;
+            pool->assign_initial_l2(
+                pool_layer, eid,
+                ug ? g_b.data() + static_cast<size_t>(eid) * ug : nullptr,
+                uu ? u_b.data() + static_cast<size_t>(eid) * uu : nullptr,
+                ud ? d_b.data() + static_cast<size_t>(eid) * ud : nullptr);
+        }
+        auto keep_meta = [](HostTensor& src, HostTensor& dst) {
+            dst = HostTensor{};
+            dst.desc = src.desc;
+            dst.desc.data = nullptr;
+            dst.hadamard_signs = std::move(src.hadamard_signs);
+            src = {};
+        };
+        keep_meta(gate, layer.cpu_gate_up_w);
+        keep_meta(up, layer.cpu_up_w);
+        keep_meta(down, layer.cpu_down_w);
+        if (l2 && l2->enabled) {
+            const size_t cold_bytes = static_cast<size_t>(experts - resident) * (ug + uu + ud);
+            l2->owned_bytes += cold_bytes;
+            l2->pinned_bytes += cold_bytes;
+            l2->pinned_remaining -= std::min(l2->pinned_remaining, cold_bytes);
+            l2->owned_remaining -= std::min(l2->owned_remaining, cold_bytes);
+        }
+        return;
     }
     // Materialize after the H2D calibration so the eager host copy is not
     // mistaken for PCIe upload bandwidth.
@@ -501,14 +569,39 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                                      std::vector<CudaSparseMoELayer>& moe_layers,
                                      const std::vector<std::vector<int32_t>>& ranked_experts, bool pack_native,
                                      CudaWeightStaging& stage, std::span<const size_t> trunk_bytes,
-                                     std::vector<int>& gdn_stages, L2HostBudget* l2 = nullptr) {
+                                     std::vector<int>& gdn_stages, L2HostBudget* l2 = nullptr,
+                                     std::vector<std::shared_ptr<CudaMoePool>>* out_pools = nullptr,
+                                     const GlobalExpertArena* heat_prior = nullptr,
+                                     bool offload_tok_embeddings = false,
+                                     std::shared_ptr<void>* out_mapped_tok_emb = nullptr) {
     cfg_out = raw.cfg;
     const Tensor rope_factors = raw.rope_factors.bytes().empty() ? Tensor{} :
         upload_cuda_weight(ctx, resident_arena, raw.rope_factors);
     int H = cfg_out.dense.hidden_size;
     const bool tied = raw.lm_head_w.bytes().empty();
-    tok_emb = tied ? upload_cuda_matrix(ctx, resident_arena, raw.tok_embeddings, true) :
-                    upload_cuda_weight(ctx, resident_arena, raw.tok_embeddings);
+    if (!tied && offload_tok_embeddings && out_mapped_tok_emb) {
+        const auto bytes = raw.tok_embeddings.bytes().size();
+        void* host_ptr = nullptr;
+        void* dev_ptr = nullptr;
+        if (cudaHostAlloc(&host_ptr, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+            cudaHostGetDevicePointer(&dev_ptr, host_ptr, 0) == cudaSuccess && dev_ptr) {
+            std::memcpy(host_ptr, raw.tok_embeddings.bytes().data(), bytes);
+            *out_mapped_tok_emb = std::shared_ptr<void>(host_ptr, [](void* p) {
+                if (p) (void)cudaFreeHost(p);
+            });
+            tok_emb = raw.tok_embeddings.desc;
+            tok_emb.backend = Backend::CUDA;
+            tok_emb.data = dev_ptr;
+            tok_emb.byte_offset = 0;
+        } else {
+            if (host_ptr) (void)cudaFreeHost(host_ptr);
+            (void)cudaGetLastError();
+            throw std::runtime_error("Failed to pin mapped host tok_embeddings");
+        }
+    } else {
+        tok_emb = tied ? upload_cuda_matrix(ctx, resident_arena, raw.tok_embeddings, true) :
+                        upload_cuda_weight(ctx, resident_arena, raw.tok_embeddings);
+    }
     final_norm = raw.final_norm_w.bytes().empty() ? Tensor{} : upload_cuda_weight(ctx, resident_arena, raw.final_norm_w);
     lm_head = tied ? tok_emb : upload_cuda_matrix(ctx, resident_arena, raw.lm_head_w, true);
     gemma_inputs = {};
@@ -540,6 +633,133 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
     gdn_layers.clear();
     moe_layers.clear();
 
+    // Build shared cross-layer L1 GPU pools partitioned by expert codec+geometry
+    // equivalence class (one pool on homogeneous NVFP4; one per quant class on UD-Q4_K_M).
+    struct PoolAssign {
+        std::shared_ptr<CudaMoePool> pool;
+        int pool_layer = -1;
+        int slot_offset = 0;
+        int moe_index = -1;
+        std::vector<int32_t> slot_assignment;
+    };
+    std::vector<PoolAssign> pool_assign(raw.layers.size());
+    std::vector<std::shared_ptr<CudaMoePool>> built_pools;
+    if (out_pools && cfg_out.moe.global_arena && mapped_moe_slots(cfg_out.moe) &&
+        cfg_out.gpu_experts.size() >= static_cast<size_t>(cfg_out.num_layers) && !stage.capacity()) {
+        struct PoolKey {
+            DType gu_dt, up_dt, d_dt;
+            int64_t gu1, gu2, up1, up2, d1, d2;
+            int E;
+            bool geglu;
+            bool operator==(const PoolKey&) const = default;
+        };
+        struct PoolBuild {
+            PoolKey key;
+            std::shared_ptr<CudaMoePool> pool;
+            std::vector<size_t> raw_layers;
+            int total_slots = 0;
+        };
+        std::vector<PoolBuild> buckets;
+        for (int i = 0; i < cfg_out.num_layers; ++i) {
+            const auto& lr = raw.layers[static_cast<size_t>(i)];
+            if (lr.router_w.bytes().empty()) continue;
+            const int E = static_cast<int>(lr.router_w.desc.shape[0]);
+            const int res = cfg_out.gpu_experts[static_cast<size_t>(i)];
+            if (res <= 0 || res >= E) continue;
+            const bool has_up = !lr.experts_up.bytes().empty();
+            const PoolKey k{
+                lr.experts_gate_up.desc.dtype,
+                has_up ? lr.experts_up.desc.dtype : DType::F32,
+                lr.experts_down.desc.dtype,
+                lr.experts_gate_up.desc.shape[1], lr.experts_gate_up.desc.shape[2],
+                has_up ? lr.experts_up.desc.shape[1] : 0, has_up ? lr.experts_up.desc.shape[2] : 0,
+                lr.experts_down.desc.shape[1], lr.experts_down.desc.shape[2],
+                E, !lr.router_scale.bytes().empty()
+            };
+            PoolBuild* found = nullptr;
+            for (auto& b : buckets) {
+                if (b.key == k) { found = &b; break; }
+            }
+            if (!found) {
+                buckets.push_back({k, std::make_shared<CudaMoePool>(), {}, 0});
+                found = &buckets.back();
+            }
+            const int pl = static_cast<int>(found->raw_layers.size());
+            pool_assign[static_cast<size_t>(i)] = {found->pool, pl, found->total_slots, -1};
+            found->raw_layers.push_back(static_cast<size_t>(i));
+            found->total_slots += res;
+        }
+        size_t reserved_l2 = 0;
+        for (auto& b : buckets) {
+            auto& p = *b.pool;
+            p.E = b.key.E;
+            p.l1_slots = b.total_slots;
+            p.dtype_gate = b.key.gu_dt;
+            p.dtype_up = b.key.up_dt;
+            p.dtype_down = b.key.d_dt;
+            p.gpu_gate_up_w = resident_arena.alloc_tensor({p.l1_slots, b.key.gu1, b.key.gu2}, b.key.gu_dt);
+            p.unit_gate = p.gpu_gate_up_w.nbytes() / static_cast<size_t>(p.l1_slots);
+            if (b.key.up1 > 0) {
+                p.gpu_up_w = resident_arena.alloc_tensor({p.l1_slots, b.key.up1, b.key.up2}, b.key.up_dt);
+                p.unit_up = p.gpu_up_w.nbytes() / static_cast<size_t>(p.l1_slots);
+            }
+            p.gpu_down_w = resident_arena.alloc_tensor({p.l1_slots, b.key.d1, b.key.d2}, b.key.d_dt);
+            p.unit_down = p.gpu_down_w.nbytes() / static_cast<size_t>(p.l1_slots);
+            p.d_slot_map = resident_arena.alloc_tensor({static_cast<int64_t>(b.raw_layers.size()) * p.E}, DType::I32);
+
+            GlobalExpertArena::Config ac{};
+            ac.num_layers = static_cast<int>(b.raw_layers.size());
+            ac.experts_per_layer = p.E;
+            ac.l1_slots = p.l1_slots;
+            ac.decay = 0.92;
+            ac.swap_decay = 0.97;
+            ac.adapt_every = 1;
+            // Ring covers multiple full decode steps across all layers so hot decode
+            // sightings are not flushed out by downstream layers before the next step.
+            ac.recent_window = std::max(64, ac.num_layers * 8 * 32);
+            ac.recent_min = 1;
+            ac.swap_margin = 1.15;
+            p.arena = GlobalExpertArena(ac);
+            p.layers.resize(b.raw_layers.size());
+            // Interleave L1 slots across all pool layers by rank so ElasticSlotBorrower
+            // borrows only the coldest ~15% from every layer instead of wiping tail layers.
+            int max_res = 0;
+            for (const size_t ridx : b.raw_layers) max_res = std::max(max_res, cfg_out.gpu_experts[ridx]);
+            int next_slot = 0;
+            for (size_t pl = 0; pl < b.raw_layers.size(); ++pl) {
+                pool_assign[b.raw_layers[pl]].slot_assignment.reserve(
+                    static_cast<size_t>(cfg_out.gpu_experts[b.raw_layers[pl]]));
+            }
+            for (int r = 0; r < max_res; ++r) {
+                for (const size_t ridx : b.raw_layers) {
+                    if (r < cfg_out.gpu_experts[ridx]) {
+                        pool_assign[ridx].slot_assignment.push_back(next_slot++);
+                    }
+                }
+            }
+            if (l2 && l2->enabled) {
+                const int cold_slots = static_cast<int>(b.raw_layers.size()) * p.E - p.l1_slots;
+                const size_t unit = p.slot_weight_bytes();
+                const size_t cold_bytes = static_cast<size_t>(std::max(0, cold_slots)) * unit;
+                const size_t avail_l2 = l2->pinned_remaining > reserved_l2 ? (l2->pinned_remaining - reserved_l2) : 0;
+                if (cold_slots > 0 && unit > 0 && avail_l2 >= cold_bytes) {
+                    const int spare = std::min(32, static_cast<int>((avail_l2 - cold_bytes) / unit));
+                    if (p.init_disjoint_l2(cold_slots, spare)) {
+                        reserved_l2 += cold_bytes + static_cast<size_t>(spare) * unit;
+                    }
+                }
+            }
+            built_pools.push_back(b.pool);
+        }
+        if (!built_pools.empty()) {
+            std::clog << "MoE shared L1 pools: buckets=" << built_pools.size();
+            for (const auto& p : built_pools)
+                std::clog << " [layers=" << p->layers.size() << " l1_slots=" << p->l1_slots
+                          << (p->disjoint_l2 ? " disjoint_l2=1" : "") << "]";
+            std::clog << '\n';
+        }
+    }
+
     auto upload_moe = [&](LoadedLayerRaw& lr, CudaArena& arena) {
         CudaSparseMoELayer L;
         L.cfg = cfg_out.moe;
@@ -564,9 +784,11 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         L.cpu_up_scale = std::move(lr.expert_up_scale);
         if (!lr.router_bias.bytes().empty()) L.router_bias = upload_cuda_weight(ctx, arena, lr.router_bias);
         // Expert slots are independently managed by the session, including while other layers run.
+        const auto& pa = pool_assign[layer_index];
         upload_expert_weights(ctx, resident_arena, L, lr.experts_gate_up, lr.experts_up, lr.experts_down,
             ranked_experts.empty() ? std::span<const int32_t>{} : std::span<const int32_t>(ranked_experts[layer_index]),
-            l2);
+            l2, pa.pool.get(), pa.pool_layer, pa.slot_offset, pa.slot_assignment);
+        L.global_pool = pa.pool;
         if (lr.has_shared) {
             L.cfg.shared_intermediate_size = static_cast<int>(lr.shared_down.desc.shape[1]);
             // Route the shared expert through upload_cuda_matrix so dense
@@ -574,8 +796,12 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             L.shared_gate_up_w = upload_cuda_matrix(ctx, arena, lr.shared_gate_up, false, pack_native);
             L.shared_down_w = upload_cuda_matrix(ctx, arena, lr.shared_down, false, pack_native);
         }
+        const int moe_idx = static_cast<int>(moe_layers.size());
         moe_layers.push_back(std::move(L));
-        return static_cast<int>(moe_layers.size() - 1);
+        if (pa.pool) {
+            pool_assign[layer_index].moe_index = moe_idx;
+        }
+        return moe_idx;
     };
 
     for (size_t i = 0; i < raw.layers.size(); ++i) {
@@ -758,9 +984,13 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         pcfg.head_offsets = q4.ple_head_offsets;
         pcfg.head_vocab_sizes = q4.ple_head_vocab_sizes;
         pcfg.ram_budget_bytes = q4.ngram_ram_budget_bytes;
+        for (const auto& sh : q4.ple_table_shards) {
+            pcfg.segments.push_back({sh.path, sh.data_offset, sh.row_start, sh.row_count});
+        }
         switch (q4.ple_table_dtype) {
             case DType::IQ4_NL: pcfg.format = NgramRowFormat::IQ4_NL; break;
             case DType::Q4_0: pcfg.format = NgramRowFormat::Q4_0; break;
+            case DType::F8_E4M3: pcfg.format = NgramRowFormat::FP8_E4M3; break;
             case DType::F16: pcfg.format = NgramRowFormat::F16; break;
             case DType::BF16: pcfg.format = NgramRowFormat::BF16; break;
             case DType::F32: pcfg.format = NgramRowFormat::F32; break;
@@ -771,7 +1001,151 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                   << ", head_dim=" << pcfg.head_dim << ", format=" << ngram_row_format_name(pcfg.format)
                   << ", ram_lru_mib=" << (pcfg.ram_budget_bytes >> 20) << ")\n";
     }
+    if (out_pools) {
+        for (size_t i = 0; i < pool_assign.size(); ++i) {
+            const auto& pa = pool_assign[i];
+            if (!pa.pool || pa.pool_layer < 0 || pa.moe_index < 0) continue;
+            auto* ml = &moe_layers[static_cast<size_t>(pa.moe_index)];
+            auto& lr_slot = pa.pool->layers[static_cast<size_t>(pa.pool_layer)];
+            lr_slot.layer = ml;
+            lr_slot.model_moe_index = pa.moe_index;
+            lr_slot.E = pa.pool->E;
+        }
+        for (auto& p : built_pools) {
+            std::vector<int32_t> initial_gids(static_cast<size_t>(p->l1_slots), -1);
+            for (size_t pl = 0; pl < p->layers.size(); ++pl) {
+                const auto* ml = p->layers[pl].layer;
+                if (!ml) continue;
+                for (int e = 0; e < p->E; ++e) {
+                    const int slot = ml->expert_to_slot[static_cast<size_t>(e)];
+                    if (slot >= 0 && slot < p->l1_slots) {
+                        initial_gids[static_cast<size_t>(slot)] =
+                            GlobalExpertArena::global_id(static_cast<int>(pl), e, p->E);
+                    }
+                }
+            }
+            p->arena.set_resident(initial_gids);
+            if (heat_prior && heat_prior->initialized()) {
+                for (size_t pl = 0; pl < p->layers.size(); ++pl) {
+                    const auto* ml = p->layers[pl].layer;
+                    if (!ml || ml->model_layer_index < 0 || ml->model_layer_index >= heat_prior->num_layers()) continue;
+                    std::vector<double> layer_heat(static_cast<size_t>(p->E), 0.0);
+                    for (int e = 0; e < p->E; ++e) {
+                        const int32_t global_gid = GlobalExpertArena::global_id(ml->model_layer_index, e, p->E);
+                        layer_heat[static_cast<size_t>(e)] = heat_prior->placement_heat(global_gid);
+                    }
+                    p->arena.set_heat(static_cast<int>(pl), layer_heat);
+                }
+            }
+            p->init_cuda_resources(ctx);
+        }
+        *out_pools = std::move(built_pools);
+    }
     return true;
+}
+
+static HostTensor quantize_3d_host(CpuWorkers& workers, const HostTensor& src, DType target_dt) {
+    if (src.bytes().empty() || src.desc.ndim != 3) return src;
+    const DType dt = src.desc.dtype;
+    if (dt != DType::BF16 && dt != DType::F16 && dt != DType::F32) return src;
+    if (target_dt != DType::Q8_0 && target_dt != DType::Q4_0) return src;
+    const int64_t d0 = src.desc.shape[0], d1 = src.desc.shape[1], cols = src.desc.shape[2];
+    if (cols <= 0 || cols % 32 != 0) return src;
+    auto dst = HostTensor::create({d0, d1, cols}, target_dt);
+    dst.desc.name = src.desc.name;
+    const int64_t total_rows = d0 * d1;
+    const size_t src_row_bytes = row_nbytes(dt, cols);
+    const size_t dst_row_bytes = row_nbytes(target_dt, cols);
+    const uint8_t* src_base = src.bytes().data();
+    uint8_t* dst_base = dst.storage.data();
+    workers.run(total_rows, [&](int64_t first, int64_t last) {
+        std::vector<float> buf(static_cast<size_t>(cols));
+        for (int64_t r = first; r < last; ++r) {
+            const uint8_t* s = src_base + static_cast<size_t>(r) * src_row_bytes;
+            if (dt == DType::F32) std::memcpy(buf.data(), s, static_cast<size_t>(cols) * sizeof(float));
+            else if (dt == DType::F16) convert_f16_to_f32(reinterpret_cast<const uint16_t*>(s), buf.data(), cols);
+            else convert_bf16_to_f32(reinterpret_cast<const uint16_t*>(s), buf.data(), cols);
+            uint8_t* out = dst_base + static_cast<size_t>(r) * dst_row_bytes;
+            if (target_dt == DType::Q4_0)
+                quantize_row_q4_0(buf.data(), reinterpret_cast<BlockQ4_0*>(out), cols);
+            else
+                quantize_row_q8_0(buf.data(), reinterpret_cast<BlockQ8_0*>(out), cols);
+        }
+    });
+    return dst;
+}
+
+static void upload_mtp_weights(CudaContext& ctx, CudaArena& weights, const LoadedModelRaw& raw,
+                               const HybridModelConfig& cfg, bool pack_native, int mtp_draft_head_mode,
+                               const CudaLoadHooks& hooks, const Tensor& tok_embeddings,
+                               const Tensor& final_norm_w, const Tensor& lm_head_w,
+                               CudaQwen4ExpWeights& qwen4exp, CudaModelWeights::NativeMtp& mtp,
+                               bool streams_weights) {
+    mtp.projection = upload_cuda_matrix(ctx, weights, raw.mtp_projection, false, pack_native);
+    mtp.projection_scale = raw.mtp_projection_scale;
+    mtp.head_scale = raw.mtp_head_scale;
+    mtp.enorm = upload_cuda_weight(ctx, weights, raw.mtp_enorm);
+    mtp.hnorm = upload_cuda_weight(ctx, weights, raw.mtp_hnorm);
+    mtp.embedding = raw.mtp_embedding.bytes().empty() ?
+        tok_embeddings : upload_cuda_weight(ctx, weights, raw.mtp_embedding);
+    mtp.head = raw.mtp_head.bytes().empty() ? lm_head_w : upload_cuda_matrix(ctx, weights, raw.mtp_head, true);
+    mtp.head_norm = raw.mtp_head_norm.bytes().empty() ?
+        final_norm_w : upload_cuda_weight(ctx, weights, raw.mtp_head_norm);
+    if (cfg.qwen4exp.enabled()) {
+        qwen4exp.mtp_hc_head_norm = upload_cuda_weight(ctx, weights, raw.mtp_hc_head_norm);
+        qwen4exp.mtp_hc_head_down = upload_cuda_matrix(ctx, weights, raw.mtp_hc_head_down, false, pack_native);
+        qwen4exp.mtp_hc_head_up = upload_cuda_matrix(ctx, weights, raw.mtp_hc_head_up, false, pack_native);
+    }
+    hooks.allocate_mtp_seed(weights, cfg.qwen4exp.enabled()
+        ? cfg.qwen4exp.residual_streams * cfg.dense.hidden_size
+        : cfg.dense.hidden_size);
+    if (mtp_draft_head_mode > 0) {
+        const auto& head_raw = !raw.mtp_head.bytes().empty() ? raw.mtp_head :
+                               !raw.lm_head_w.bytes().empty() ? raw.lm_head_w : raw.tok_embeddings;
+        const auto head_dtype = head_raw.desc.dtype;
+        const double bpw = 8.0 * dtype_type_size(head_dtype) / dtype_block_size(head_dtype);
+        const int64_t rows = head_raw.desc.shape[0], cols = head_raw.desc.shape[1];
+        const DType draft_dtype = cfg.moe.mtp_draft_q2 ? DType::Q2_0 : DType::Q4_0;
+        const int64_t draft_block = static_cast<int64_t>(dtype_block_size(draft_dtype));
+        const double draft_bpw = 8.0 * dtype_type_size(draft_dtype) / draft_block;
+        const size_t draft_bytes = static_cast<size_t>(rows) *
+            (static_cast<size_t>(cols) / static_cast<size_t>(draft_block)) * dtype_type_size(draft_dtype);
+        const size_t aligned_used = detail::checked_align_up(weights.used(), size_t{256});
+        const double min_bpw = cfg.moe.mtp_draft_q2 ? draft_bpw + 0.25 : 4.5;
+        const bool eligible = cols > 0 && cols % draft_block == 0 && bpw > min_bpw &&
+            (mtp_draft_head_mode == 2 || !streams_weights) &&
+            aligned_used <= weights.capacity() && draft_bytes <= weights.capacity() - aligned_used;
+        if (eligible) {
+            auto draft = HostTensor::create({rows, cols}, draft_dtype);
+            const size_t src_row_bytes = row_nbytes(head_dtype, cols);
+            const size_t dst_row_bytes = row_nbytes(draft_dtype, cols);
+            auto& workers = ctx.cpu_workers();
+            workers.run(rows, [&](int64_t first, int64_t last) {
+                std::vector<float> buf(cols);
+                for (int64_t r = first; r < last; ++r) {
+                    const auto* src = head_raw.bytes().data() + r * src_row_bytes;
+                    switch (head_dtype) {
+                        case DType::F32: std::memcpy(buf.data(), src, cols * sizeof(float)); break;
+                        case DType::F16: convert_f16_to_f32(reinterpret_cast<const uint16_t*>(src), buf.data(), cols); break;
+                        case DType::BF16: convert_bf16_to_f32(reinterpret_cast<const uint16_t*>(src), buf.data(), cols); break;
+                        case DType::Q8_0: dequantize_row_q8_0(reinterpret_cast<const BlockQ8_0*>(src), buf.data(), cols); break;
+                        case DType::Q6_K: dequantize_row_q6_k(reinterpret_cast<const BlockQ6_K*>(src), buf.data(), cols); break;
+                        case DType::Q5_K: dequantize_row_q5_k(reinterpret_cast<const BlockQ5_K*>(src), buf.data(), cols); break;
+                        case DType::Q4_K: dequantize_row_q4_k(reinterpret_cast<const BlockQ4_K*>(src), buf.data(), cols); break;
+                        default: return;
+                    }
+                    auto* dst = draft.storage.data() + r * dst_row_bytes;
+                    if (draft_dtype == DType::Q2_0)
+                        quantize_row_q2_0_host(buf.data(), dst, cols);
+                    else
+                        quantize_row_q4_0(buf.data(), reinterpret_cast<BlockQ4_0*>(dst), cols);
+                }
+            });
+            mtp.draft_head_q4 = upload_cuda_weight(ctx, weights, draft);
+            std::clog << "MTP draft head " << dtype_name(draft_dtype) << " quantized ("
+                      << rows << "x" << cols << ", " << bpw << " -> " << draft_bpw << " bpw)\n";
+        }
+    }
 }
 
 void CudaModelWeights::set_moe_gpu_experts(int count) {
@@ -789,6 +1163,48 @@ void CudaModelWeights::sync_moe_device_dispatch(CudaContext& ctx) {
                             ctx.stream()))
         return;
     moe_dispatch_.sync_slot_map(arena.slot_map().data(), ctx.stream());
+    // Pre-warm MMQ occupancy probes at load time so first prefill chunk avoids
+    // ~180ms of lazy cudaFuncSetAttribute / module setup stalls.
+    if (cfg_.qwen4exp.enabled()) {
+        cuda_ops::prepare_mmq_capture(DType::Q8_A, false, false);
+    }
+}
+
+int CudaModelWeights::qwen4_ple_width() const {
+    return qwen4exp_.ple_table ? qwen4exp_.ple_table->config().output_dim() : 0;
+}
+
+void CudaModelWeights::release(CudaContext& ctx) {
+    ctx.synchronize();
+    ctx.attach_moe_window({nullptr, +[](CudaMoeWindow*) {}});
+    stage_.init(ctx, {}, 0);
+    gdn_stages_.clear();
+    moe_dispatch_.release();
+    moe_pools_.clear();
+    global_expert_arena_.reset();
+    qwen4exp_ = {};
+    mtp_ = {};
+    dense_layers_.clear();
+    gdn_layers_.clear();
+    moe_layers_.clear();
+    layer_kinds_.clear();
+    layer_indices_.clear();
+    tok_embeddings_ = {};
+    mapped_tok_embeddings_.reset();
+    final_norm_w_ = {};
+    lm_head_w_ = {};
+    gemma_inputs_ = {};
+    raw_ir_graph_ = {};
+    fused_ir_graph_ = {};
+    preview_ir_graph_ = {};
+    preview_fused_ir_graph_ = {};
+    placement_.reset();
+    gguf_weights_.release();
+    if (ctx.weight_arena_owner_.lock() == weight_arena_owner_) {
+        ctx.weight_arena().release();
+        ctx.owned_weight_end_.reset();
+        ctx.weight_arena_owner_.reset();
+    }
 }
 
 CudaArena& CudaModelWeights::select_load_arena(CudaContext& ctx, bool private_weights, bool& resize) {
@@ -848,7 +1264,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     L2HostBudget l2_host;
     {
         const auto& report = weight_placement.report;
-        const size_t host_available = query_host_available_memory_bytes();
+        const size_t host_available = query_host_available_memory_bytes() + raw_heap_storage_bytes(raw);
         // Explicit per-layer overrides keep their lazy mapped complement, so the
         // eager resident copy is limited to the automatic arena placement.
         if (cfg_.moe.global_arena && moe_gpu_experts_override_ < 0 && report.moe_global_arena &&
@@ -860,12 +1276,15 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
                       << " pinned_bytes=" << l2_host.pinned_remaining << '\n';
         }
     }
-    const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, pack_native, plan) : 0;
+    const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, pack_native, plan, {},
+        weight_placement.offload_tok_embeddings) : 0;
     ctx.synchronize();
     hooks.release_sessions();
     stage_.init(ctx, {}, 0);
     gdn_stages_.clear();
     mtp_ = {};
+    moe_pools_.clear();
+    mapped_tok_embeddings_.reset();
     if (!private_weights) gguf_weights_.release();
     hooks.set_placement(kv_dtype, budget);
     if (resize) {
@@ -883,77 +1302,13 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
                                     qwen4exp_, hooks,
                                     layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
                                     placement.ranked_experts, pack_native, stage_, trunk_bytes, gdn_stages_,
-                                    &l2_host)) {
+                                    &l2_host, &moe_pools_, global_expert_arena_.get(),
+                                    weight_placement.offload_tok_embeddings, &mapped_tok_embeddings_)) {
         return false;
     }
     if (load_mtp_) {
-        mtp_.projection = upload_cuda_matrix(ctx, weights, raw.mtp_projection, false, pack_native);
-        mtp_.projection_scale = raw.mtp_projection_scale;
-        mtp_.head_scale = raw.mtp_head_scale;
-        mtp_.enorm = upload_cuda_weight(ctx, weights, raw.mtp_enorm);
-        mtp_.hnorm = upload_cuda_weight(ctx, weights, raw.mtp_hnorm);
-        mtp_.embedding = raw.mtp_embedding.bytes().empty() ?
-            tok_embeddings_ : upload_cuda_weight(ctx, weights, raw.mtp_embedding);
-        mtp_.head = raw.mtp_head.bytes().empty() ? lm_head_w_ : upload_cuda_matrix(ctx, weights, raw.mtp_head, true);
-        mtp_.head_norm = raw.mtp_head_norm.bytes().empty() ?
-            final_norm_w_ : upload_cuda_weight(ctx, weights, raw.mtp_head_norm);
-        if (cfg_.qwen4exp.enabled()) {
-            qwen4exp_.mtp_hc_head_norm = upload_cuda_weight(ctx, weights, raw.mtp_hc_head_norm);
-            qwen4exp_.mtp_hc_head_down = upload_cuda_matrix(ctx, weights, raw.mtp_hc_head_down, false, pack_native);
-            qwen4exp_.mtp_hc_head_up = upload_cuda_matrix(ctx, weights, raw.mtp_hc_head_up, false, pack_native);
-        }
-        hooks.allocate_mtp_seed(weights, cfg_.qwen4exp.enabled()
-            ? cfg_.qwen4exp.residual_streams * cfg_.dense.hidden_size
-            : cfg_.dense.hidden_size);
-        if (mtp_draft_head_mode_ > 0) {
-            const auto& head_raw = !raw.mtp_head.bytes().empty() ? raw.mtp_head :
-                                   !raw.lm_head_w.bytes().empty() ? raw.lm_head_w : raw.tok_embeddings;
-            const auto head_dtype = head_raw.desc.dtype;
-            const double bpw = 8.0 * dtype_type_size(head_dtype) / dtype_block_size(head_dtype);
-            const int64_t rows = head_raw.desc.shape[0], cols = head_raw.desc.shape[1];
-            const DType draft_dtype = cfg_.moe.mtp_draft_q2 ? DType::Q2_0 : DType::Q4_0;
-            const int64_t draft_block = static_cast<int64_t>(dtype_block_size(draft_dtype));
-            const double draft_bpw = 8.0 * dtype_type_size(draft_dtype) / draft_block;
-            const size_t draft_bytes = static_cast<size_t>(rows) *
-                (static_cast<size_t>(cols) / static_cast<size_t>(draft_block)) * dtype_type_size(draft_dtype);
-            const size_t aligned_used = detail::checked_align_up(weights.used(), size_t{256});
-            // Keep the historical Q4_0 gate bit-for-bit; the Q2_0 option admits
-            // heavier heads because the compact target is genuinely smaller.
-            const double min_bpw = cfg_.moe.mtp_draft_q2 ? draft_bpw + 0.25 : 4.5;
-            const bool eligible = cols > 0 && cols % draft_block == 0 && bpw > min_bpw &&
-                (mtp_draft_head_mode_ == 2 || !streams_weights()) &&
-                aligned_used <= weights.capacity() && draft_bytes <= weights.capacity() - aligned_used;
-            if (eligible) {
-                auto draft = HostTensor::create({rows, cols}, draft_dtype);
-                const size_t src_row_bytes = row_nbytes(head_dtype, cols);
-                const size_t dst_row_bytes = row_nbytes(draft_dtype, cols);
-                auto& workers = ctx.cpu_workers();
-                workers.run(rows, [&](int64_t first, int64_t last) {
-                    std::vector<float> buf(cols);
-                    for (int64_t r = first; r < last; ++r) {
-                        const auto* src = head_raw.bytes().data() + r * src_row_bytes;
-                        switch (head_dtype) {
-                            case DType::F32: std::memcpy(buf.data(), src, cols * sizeof(float)); break;
-                            case DType::F16: convert_f16_to_f32(reinterpret_cast<const uint16_t*>(src), buf.data(), cols); break;
-                            case DType::BF16: convert_bf16_to_f32(reinterpret_cast<const uint16_t*>(src), buf.data(), cols); break;
-                            case DType::Q8_0: dequantize_row_q8_0(reinterpret_cast<const BlockQ8_0*>(src), buf.data(), cols); break;
-                            case DType::Q6_K: dequantize_row_q6_k(reinterpret_cast<const BlockQ6_K*>(src), buf.data(), cols); break;
-                            case DType::Q5_K: dequantize_row_q5_k(reinterpret_cast<const BlockQ5_K*>(src), buf.data(), cols); break;
-                            case DType::Q4_K: dequantize_row_q4_k(reinterpret_cast<const BlockQ4_K*>(src), buf.data(), cols); break;
-                            default: return;
-                        }
-                        auto* dst = draft.storage.data() + r * dst_row_bytes;
-                        if (draft_dtype == DType::Q2_0)
-                            quantize_row_q2_0_host(buf.data(), dst, cols);
-                        else
-                            quantize_row_q4_0(buf.data(), reinterpret_cast<BlockQ4_0*>(dst), cols);
-                    }
-                });
-                mtp_.draft_head_q4 = upload_cuda_weight(ctx, weights, draft);
-                std::clog << "MTP draft head " << dtype_name(draft_dtype) << " quantized ("
-                          << rows << "x" << cols << ", " << bpw << " -> " << draft_bpw << " bpw)\n";
-            }
-        }
+        upload_mtp_weights(ctx, weights, raw, cfg_, pack_native, mtp_draft_head_mode_, hooks,
+                           tok_embeddings_, final_norm_w_, lm_head_w_, qwen4exp_, mtp_, streams_weights());
     }
     uploads.finish();
     rebuild_ir();
@@ -972,11 +1327,24 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
 bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& path, std::string* err, int max_seq_override,
                                     CudaLoadSettings settings, const CudaLoadHooks& hooks) {
     LoadedModelRaw raw;
-    if (load_mtp_) {
-        if (err) *err = "--spec-mtp requires a GGUF model";
+    if (!parse_safetensors_model_raw(path, max_seq_override, raw, err)) return false;
+    if (load_mtp_ && raw.mtp_projection.bytes().empty()) {
+        if (err) *err = "--spec-mtp requires a Safetensors model with MTP weights";
         return false;
     }
-    if (!parse_safetensors_model_raw(path, max_seq_override, raw, err)) return false;
+    if (!load_mtp_ && raw.layers.size() > static_cast<size_t>(raw.cfg.num_layers)) {
+        raw.layers.resize(static_cast<size_t>(raw.cfg.num_layers));
+    }
+    if (load_mtp_ && dense_q8_eligible(raw)) {
+        for (size_t li = static_cast<size_t>(raw.cfg.num_layers); li < raw.layers.size(); ++li) {
+            auto& ml = raw.layers[li];
+            // Quantize unquantized MTP drafter experts to Q4_0 so they stay fast in VRAM
+            // without starving trunk L1 expert slots or overflowing pinned L2 budgets.
+            ml.experts_gate_up = quantize_3d_host(ctx.cpu_workers(), ml.experts_gate_up, DType::Q4_0);
+            ml.experts_up = quantize_3d_host(ctx.cpu_workers(), ml.experts_up, DType::Q4_0);
+            ml.experts_down = quantize_3d_host(ctx.cpu_workers(), ml.experts_down, DType::Q4_0);
+        }
+    }
     // Compress eligible BF16 dense/HC/head weights to Q8_0 for the whole load so
     // placement budgeting and uploads agree and the freed VRAM becomes L1 slots.
     const DenseQ8Guard dense_guard(raw);
@@ -1007,7 +1375,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     L2HostBudget l2_host;
     {
         const auto& report = weight_placement.report;
-        const size_t host_available = query_host_available_memory_bytes();
+        const size_t host_available = query_host_available_memory_bytes() + raw_heap_storage_bytes(raw);
         // Explicit per-layer overrides keep their lazy mapped complement, so the
         // eager resident copy is limited to the automatic arena placement.
         if (cfg_.moe.global_arena && moe_gpu_experts_override_ < 0 && report.moe_global_arena &&
@@ -1019,12 +1387,15 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
                       << " pinned_bytes=" << l2_host.pinned_remaining << '\n';
         }
     }
-    const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, false, plan) : 0;
+    const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, false, plan, {},
+        weight_placement.offload_tok_embeddings) : 0;
     ctx.synchronize();
     hooks.release_sessions();
     stage_.init(ctx, {}, 0);
     gdn_stages_.clear();
     mtp_ = {};
+    moe_pools_.clear();
+    mapped_tok_embeddings_.reset();
     if (!private_weights) gguf_weights_.release();
     hooks.set_placement(kv_dtype, budget);
     if (resize) {
@@ -1041,8 +1412,14 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     if (!upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     qwen4exp_, hooks,
                                     layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
-                                    placement.ranked_experts, false, stage_, trunk_bytes, gdn_stages_, &l2_host)) {
+                                    placement.ranked_experts, false, stage_, trunk_bytes, gdn_stages_, &l2_host,
+                                    &moe_pools_, global_expert_arena_.get(),
+                                    weight_placement.offload_tok_embeddings, &mapped_tok_embeddings_)) {
         return false;
+    }
+    if (load_mtp_) {
+        upload_mtp_weights(ctx, weights, raw, cfg_, false, mtp_draft_head_mode_, hooks,
+                           tok_embeddings_, final_norm_w_, lm_head_w_, qwen4exp_, mtp_, streams_weights());
     }
     uploads.finish();
     rebuild_ir();
@@ -1076,8 +1453,14 @@ void CudaModelWeights::inspect_cuda(CudaContext& ctx, ModelMemory& result) const
             if (w->data && counted.insert(w->ptr()).second) result.weight_bytes[w->dtype] += w->nbytes();
         }
     };
-    count({&tok_embeddings_, &lm_head_w_, &final_norm_w_, &gemma_inputs_.token_embeddings,
-           &gemma_inputs_.projection, &gemma_inputs_.norm});
+    if (mapped_tok_embeddings_ && tok_embeddings_.data) {
+        result.host_weight_bytes += tok_embeddings_.nbytes();
+        count({&lm_head_w_, &final_norm_w_, &gemma_inputs_.token_embeddings,
+               &gemma_inputs_.projection, &gemma_inputs_.norm});
+    } else {
+        count({&tok_embeddings_, &lm_head_w_, &final_norm_w_, &gemma_inputs_.token_embeddings,
+               &gemma_inputs_.projection, &gemma_inputs_.norm});
+    }
     for (const auto& l : dense_layers_) {
         count({&l.attn_norm_w, &l.q_proj, &l.k_proj, &l.v_proj, &l.q_bias, &l.k_bias, &l.v_bias,
                &l.q_norm_w, &l.k_norm_w, &l.rope_factors, &l.o_proj, &l.mlp_norm_w,

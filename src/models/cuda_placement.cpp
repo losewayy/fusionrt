@@ -27,6 +27,31 @@ thread_local bool g_cuda_dense_q8 = false;
 void set_cuda_dense_q8_compression(bool enabled) { g_cuda_dense_q8 = enabled; }
 bool cuda_dense_q8_compression() { return g_cuda_dense_q8; }
 
+size_t raw_heap_storage_bytes(const LoadedModelRaw& raw) {
+    size_t total = 0;
+    auto add = [&](const HostTensor& t) {
+        if (!t.is_file_backed()) total += t.storage.capacity();
+    };
+    for (const auto* t : {&raw.tok_embeddings, &raw.final_norm_w, &raw.lm_head_w, &raw.rope_factors,
+                          &raw.output_hc_norm, &raw.output_hc_down, &raw.output_hc_up,
+                          &raw.mtp_projection, &raw.mtp_embedding, &raw.mtp_enorm, &raw.mtp_hnorm,
+                          &raw.mtp_head, &raw.mtp_head_norm,
+                          &raw.mtp_hc_head_norm, &raw.mtp_hc_head_down, &raw.mtp_hc_head_up}) {
+        add(*t);
+    }
+    for (const auto& l : raw.layers) {
+        for (const auto* t : {&l.attn_norm, &l.q_proj, &l.k_proj, &l.v_proj, &l.o_proj,
+                              &l.qkv_proj, &l.z_proj, &l.a_proj, &l.b_proj,
+                              &l.router_w, &l.shared_gate_up, &l.shared_down,
+                              &l.experts_gate_up, &l.experts_up, &l.experts_down,
+                              &l.hc_attn_down, &l.hc_attn_up, &l.hc_ffn_down, &l.hc_ffn_up,
+                              &l.indexer_q_proj, &l.indexer_k_proj}) {
+            add(*t);
+        }
+    }
+    return total;
+}
+
 DType cuda_matrix_dtype(const CostHardware& hw, const HostTensor& t, bool is_vocab_head) {
     const auto& desc = t.desc;
     if (desc.ndim != 2 || !std::in_range<int>(desc.shape[0]) || !std::in_range<int>(desc.shape[1])) {
@@ -121,7 +146,8 @@ std::vector<MoeLayerHeat> fprof_layer_heat(const std::vector<MoeLayerCost>& cost
 
 size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
                                      std::span<const int> placements, bool pack_native,
-                             const fit_offload::Plan* fit, std::span<size_t> trunk_bytes) {
+                             const fit_offload::Plan* fit, std::span<size_t> trunk_bytes,
+                             bool offload_tok_embeddings) {
     size_t bytes = 0;
     auto reserve = [&](size_t n) { bytes += (n + 255) & ~size_t{255}; };
     auto weight = [&](const HostTensor& t, bool is_vocab_head = false) {
@@ -132,7 +158,7 @@ size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
         if (t.hadamard_signs) reserve(t.hadamard_signs->size());
     };
     if (raw.lm_head_w.bytes().empty()) weight(raw.tok_embeddings, true);
-    else {
+    else if (!offload_tok_embeddings) {
         reserve(raw.tok_embeddings.bytes().size());
         if (raw.tok_embeddings.hadamard_signs) reserve(raw.tok_embeddings.hadamard_signs->size());
     }
@@ -339,7 +365,10 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         if (cost.experts) all_expert_bytes += cost.gpu_bytes(cost.experts);
     if (raw.cfg.moe.global_arena && expert_layers > 0 && all_expert_bytes > available / 2 &&
         available >= (size_t{256} << 20) && raw.cfg.moe.vram_reserve_mib > 0) {
-        const size_t reserve = std::min(static_cast<size_t>(raw.cfg.moe.vram_reserve_mib) << 20, available / 8);
+        // Reserve extra CUDA Graph & workspace headroom when native MTP verify is active.
+        const size_t mtp_extra = raw.layers.size() > static_cast<size_t>(raw.cfg.num_layers) ? (size_t{128} << 20) : 0;
+        const size_t reserve = std::min((static_cast<size_t>(raw.cfg.moe.vram_reserve_mib) << 20) + mtp_extra,
+                                        available / 8);
         effective -= reserve;
         available -= reserve;
         std::clog << "MoE global arena vram_reserve_bytes=" << reserve << '\n';
@@ -358,9 +387,19 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
                   << " profile_limit_bytes=" << profile_limit << " effective_budget_bytes=" << effective
                   << " runtime_reserve_bytes=" << runtime_reserve << " usable_bytes=" << available;
     };
+    const size_t reclaimable_raw_heap = raw_heap_storage_bytes(raw);
+    const size_t tok_emb_bytes = raw.tok_embeddings.bytes().size();
+    const bool offload_tok_emb = owns_arena && !raw.lm_head_w.bytes().empty() &&
+        !raw.tok_embeddings.hadamard_signs &&
+        expert_layers > 0 && all_expert_bytes > available / 2 &&
+        tok_emb_bytes >= (size_t{64} << 20) &&
+        (query_host_available_memory_bytes() + reclaimable_raw_heap) >= (tok_emb_bytes + (size_t{4} << 30));
+    if (offload_tok_emb)
+        std::clog << "MoE tok_embeddings mapped-host offload bytes=" << tok_emb_bytes << '\n';
     const auto arena_remaining = owns_arena ? std::numeric_limits<size_t>::max() :
         ctx.weight_arena().capacity() - ctx.weight_arena().used();
-    const size_t all_fixed = cuda_model_arena_bytes(raw, ctx.cost_hardware(), {}, false, nullptr, trunk_bytes);
+    const size_t all_fixed = cuda_model_arena_bytes(raw, ctx.cost_hardware(), {}, false, nullptr, trunk_bytes,
+                                                    offload_tok_emb);
     size_t fixed = all_fixed;
     if (!fit && fixed > arena_remaining) throw std::runtime_error("CUDA weight arena cannot fit mandatory model weights");
     size_t explicit_expert_bytes = 0;
@@ -472,8 +511,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
                       << " (falling back to the route prior)\n";
     }
     if (heat.empty()) heat = load_moe_heat(costs, raw.cfg.moe);
-    const bool balanced = arena_cross_layer ||
-        (raw.cfg.moe.dynamic_cache && raw.cfg.moe.route_profile.empty() && !heat_from_fprof);
+    const bool balanced = raw.cfg.moe.route_profile.empty() && !heat_from_fprof;
     // Reserve capture separately from the WDDM cushion: the live guard needs
     // that cushion to remain even after lazy runtime allocations and KV growth.
     const size_t graph_target = !raw.cfg.qwen4exp.enabled() && expert_layers && ctx.device_profile().recommend_cuda_graph
@@ -521,7 +559,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     auto consider_native_panels = [&](size_t margin) {
         if (!pack_native || !owns_arena || (fit && fit->window_bytes) ||
             !cuda_ops::mxfp4_native_enabled() || !cuda_ops::mxfp4_native_supported()) return;
-        const auto additional = cuda_model_arena_bytes(raw, ctx.cost_hardware(), {}, true, fit) - fixed;
+        const auto additional = cuda_model_arena_bytes(raw, ctx.cost_hardware(), {}, true, fit, {}, offload_tok_emb) - fixed;
         *pack_native = additional > 0 && additional <= margin;
         if (*pack_native) native_panel_bytes = additional;
     };
@@ -533,7 +571,12 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     int reported_windows = 0;
     size_t tier3_ssd_bytes = 0;
     size_t tier3_ram_lru_bytes = 0;
-    if (!raw.cfg.qwen4exp.ngram_table_path.empty()) {
+    if (!raw.cfg.qwen4exp.ple_table_shards.empty()) {
+        const size_t row_bytes = static_cast<size_t>(raw.cfg.qwen4exp.ple_head_dim) *
+                                 dtype_type_size(raw.cfg.qwen4exp.ple_table_dtype);
+        tier3_ssd_bytes = static_cast<size_t>(raw.cfg.qwen4exp.ple_table_rows) * row_bytes;
+        tier3_ram_lru_bytes = std::min<size_t>(raw.cfg.qwen4exp.ngram_ram_budget_bytes, size_t{512} << 20);
+    } else if (!raw.cfg.qwen4exp.ngram_table_path.empty()) {
         std::error_code ec;
         const auto sz = std::filesystem::file_size(
             std::filesystem::path(std::u8string(raw.cfg.qwen4exp.ngram_table_path.begin(),
@@ -574,8 +617,11 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     };
     const auto apply_host_budget = [&](size_t cpu_weight_bytes) {
         if (!settings.adaptive_host_budget) return;
-        const auto host = select_host_cache_budget(query_host_available_memory_bytes(),
-            query_host_total_memory_bytes(), cpu_weight_bytes);
+        const size_t raw_avail = query_host_available_memory_bytes() + reclaimable_raw_heap;
+        const size_t emb_host = offload_tok_emb ? tok_emb_bytes : 0;
+        const size_t effective_avail = raw_avail - std::min(raw_avail, emb_host);
+        const auto host = select_host_cache_budget(effective_avail,
+            query_host_total_memory_bytes(), cpu_weight_bytes + emb_host);
         host_kv_budget = host.kv_bytes;
         host_checkpoint_budget = host.checkpoint_bytes;
         host_commit.host_kv_bytes = host.kv_bytes;
@@ -774,6 +820,10 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         arena_config.num_layers = static_cast<int>(moe_layer_ids.size());
         arena_config.experts_per_layer = experts_per_layer;
         arena_config.l1_slots = experts_gpu;
+        // push_recent() records every routed expert per layer (~8 per layer * num_layers per token),
+        // so size the window in token-steps (32 tokens) rather than raw pushes.
+        arena_config.recent_window = std::max(64, arena_config.num_layers * 8 * 32);
+        arena_config.swap_margin = 1.25;
         GlobalExpertArena arena(arena_config);
         std::vector<int32_t> resident;
         resident.reserve(static_cast<size_t>(experts_gpu));
@@ -801,22 +851,26 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
                 }
             }
             size_t l2_bytes = 0;
+            size_t max_unit = 0;
             for (size_t a = 0; a < moe_layer_ids.size(); ++a) {
                 const auto& cost = costs[moe_layer_ids[a]];
                 const int cold = experts_per_layer - std::min(raw.cfg.gpu_experts[moe_layer_ids[a]], experts_per_layer);
                 size_t unit = 0;
                 for (const auto bytes : cost.expert_tensor_bytes) unit += (bytes + 255) & ~size_t{255};
+                max_unit = std::max(max_unit, unit);
                 l2_bytes += unit * static_cast<size_t>(std::max(0, cold));
             }
-            const size_t host_avail = query_host_available_memory_bytes();
+            const size_t raw_host_avail = query_host_available_memory_bytes() + reclaimable_raw_heap;
+            const size_t host_avail = raw_host_avail - std::min(raw_host_avail, offload_tok_emb ? tok_emb_bytes : size_t{0});
             if (host_avail > 0) {
                 const size_t ram_reserve = static_cast<size_t>(std::max(0, raw.cfg.moe.ram_reserve_mib)) << 20;
                 const size_t usable = host_avail - std::min(host_avail, ram_reserve);
-                // Allow page-locking up to 75% of usable host RAM for the L2 expert complement
-                // (avoiding artificial 3 GiB caps so 36+ GB hosts keep 10-16 GiB pinned).
-                const size_t pinned_cap = (usable * 3) / 4;
-                report.l2_pinned_bytes = std::min(l2_bytes, pinned_cap);
-                report.l2_pageable_bytes = std::min(l2_bytes, usable) - report.l2_pinned_bytes;
+                // Allow page-locking up to 80% of usable host RAM for the L2 expert complement
+                // plus small exchange spare slots when available (avoiding arbitrary 3 GiB caps).
+                const size_t pinned_cap = (usable * 4) / 5;
+                const size_t spare = size_t{32} * max_unit;
+                report.l2_pinned_bytes = std::min(l2_bytes + spare, pinned_cap);
+                report.l2_pageable_bytes = std::min(l2_bytes, usable) - std::min(l2_bytes, report.l2_pinned_bytes);
                 report.expert_ssd_spill_bytes = l2_bytes - std::min(l2_bytes, usable);
             } else {
                 report.l2_pageable_bytes = l2_bytes;
@@ -842,7 +896,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         }
     }
     return {{kv_bytes, budget.graph_bytes, host_commit.host_kv_bytes, host_commit.host_checkpoint_bytes,
-             host_commit.host_pinned_bytes}, std::move(report), std::move(built_arena)};
+             host_commit.host_pinned_bytes}, std::move(report), std::move(built_arena), offload_tok_emb};
 }
 
 JsonObject cuda_placement_json(const CudaPlacementReport& report) {

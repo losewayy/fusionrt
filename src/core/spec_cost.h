@@ -70,8 +70,11 @@ public:
         const auto round = rounds_++;
         if (cap == 0 || round == 0) return 0;
         if (round == 1) return 1;
+        // If round 1 skipped recording (e.g. initial CUDA graph capture), measure k=1 immediately on round 2.
+        if (round == 2 && !verify_[1].measured && cap >= 1) return 1;
         const int best = best_depth(cap, catchup_rows);
-        constexpr unsigned exploration_interval = 8;
+        const unsigned exploration_interval =
+            (round >= 8 && best == 0 && (!acceptance_[0].measured || acceptance_[0].mean >= 0.40)) ? 4u : 8u;
         if (round % exploration_interval != 0) return best;
         // Visit unmeasured widths even when a local optimum borders a slow width.
         // A confidence cutoff can prevent a width from being measured on a probe.
@@ -91,7 +94,8 @@ private:
         bool measured = false;
         void add(double value) {
             if (!std::isfinite(value) || value < 0) return;
-            constexpr double alpha = 0.125;
+            // Damp isolated cold-miss latency spikes so early L1 cache misses do not starve speculation.
+            const double alpha = (measured && value > 2.2 * mean) ? 0.04 : 0.22;
             mean = measured ? std::lerp(mean, value, alpha) : value;
             measured = true;
         }

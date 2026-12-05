@@ -415,7 +415,8 @@ SocketHandle listen_on(const std::string& host, int port) {
 void http::serve_backend_http(const ServeBackend& backend, const HybridModelConfig& cfg, const BpeTokenizer& tokenizer,
                               const std::string& model_name, const std::string& host, int port,
                               std::span<const Image> preset_images, const ServeSpeculation& speculation,
-                              std::stop_token shutdown, const std::function<void(int)>& on_listen) {
+                              std::stop_token shutdown, const std::function<void(int)>& on_listen,
+                              ServeIdlePolicy idle) {
     const bool vision = static_cast<bool>(backend.encode_vision);
     if (backend.slots < 1 || (backend.slots > 1 && !backend.begin))
         throw std::invalid_argument("Multiple inference slots require a resumable backend");
@@ -447,6 +448,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         health["continuous_batching"] = backend.slots > 1;
         health["scheduler_slots"] = backend.slots;
         health["fused_decode_enabled"] = static_cast<bool>(backend.decode_round);
+        health["lifecycle"] = backend.lifecycle_state ? lifecycle_state_name(backend.lifecycle_state()) : "ready";
         std::lock_guard lock(health_mutex);
         snapshot = std::move(health);
     };
@@ -454,6 +456,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
 
     auto post = [&](const Write& write, const Request& req, std::optional<agent::Protocol> protocol,
                     const std::atomic_bool& cancelled) -> InferenceTask {
+        if (backend.ensure_loaded && backend.ensure_loaded()) refresh_health();
         const JsonValue parsed = [&] {
             try {
                 return JsonValue::parse(req.body);
@@ -463,7 +466,8 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         }();
         if (!parsed.is_object()) throw std::invalid_argument("Expected a JSON object");
         const auto& obj = parsed.as_object();
-        const int context = backend.max_context;
+        const int context = backend.active_max_context ? backend.active_max_context() : backend.max_context;
+        const auto active_spec = backend.active_speculation ? backend.active_speculation() : speculation;
         const auto id = ++request_id;
         if (protocol) {
             const auto input = agent::parse_request(obj, *protocol, vision);
@@ -487,7 +491,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                 constraint = &json_constraints.try_emplace(root, tokenizer, cfg.vocab_size, root).first->second;
             }
             auto task = complete_agent(write, backend, tokenizer, model_name, *protocol, input, rendered, prompt.tokens,
-                                       system_prefix_tokens, context, id, constraint, prompt.inputs_embeds, speculation, cancelled);
+                                       system_prefix_tokens, context, id, constraint, prompt.inputs_embeds, active_spec, cancelled);
             for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
         } else {
             const auto& text = agent::field(obj, "prompt");
@@ -507,7 +511,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                 prompt = backend.encode_vision(marked + text.as_string(), images, offsets, context);
             }
             auto task = complete(write, backend, tokenizer, model_name, prompt.tokens, params, context,
-                                 id, prompt.inputs_embeds, speculation, cancelled);
+                                 id, prompt.inputs_embeds, active_spec, cancelled);
             for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
         }
     };
@@ -535,10 +539,23 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             ready.set_exception(std::current_exception());
             return;
         }
+        InferenceQueue::IdleHooks idle_hooks;
+        idle_hooks.sleep_seconds = idle.sleep_seconds;
+        idle_hooks.unload_seconds = idle.unload_seconds;
+        idle_hooks.sleep_idle = backend.sleep_idle;
+        idle_hooks.unload_idle = backend.unload_idle;
+        idle_hooks.on_state_change = [&] {
+            try { refresh_health(); }
+            catch (const std::exception& e) { std::clog << "HTTP health refresh: " << e.what() << '\n'; }
+        };
+        if (backend.lifecycle_state) {
+            idle_hooks.is_sleeping = [&] { return backend.lifecycle_state() == ServeLifecycleState::Sleeping; };
+            idle_hooks.is_unloaded = [&] { return backend.lifecycle_state() == ServeLifecycleState::Unloaded; };
+        }
         queue.run(stop, static_cast<size_t>(backend.slots), [&] {
             try { refresh_health(); }
             catch (const std::exception& e) { std::clog << "HTTP health refresh: " << e.what() << '\n'; }
-        }, backend.decode_round);
+        }, backend.decode_round, idle_hooks);
     });
     startup.get();
 
@@ -617,16 +634,49 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
 void serve_http(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tokenizer,
                 const std::string& model_name, const std::string& host, int port, std::optional<bool> graph,
                 const VisionEncoder* vision, std::span<const Image> preset_images, ServeSpeculation speculation,
-                std::stop_token shutdown, bool block_diffusion) {
+                std::stop_token shutdown, bool block_diffusion, CudaServeLifecycle lifecycle) {
     const auto& cfg = model.config();
-    if (block_diffusion && (!cfg.block_diffusion.block_size || vision || speculation.enabled()))
+    const bool vision_configured = vision != nullptr || static_cast<bool>(lifecycle.vision);
+    if (block_diffusion && (!cfg.block_diffusion.block_size || vision_configured || speculation.enabled()))
         throw std::invalid_argument("Block diffusion serving requires Clover preview weights without images or speculation");
     if (!block_diffusion && model.num_slots() == 1) model.enable_secondary_cache_slot(true);
     ServeBackend backend{};
     backend.backend_name = "cuda";
     backend.device_name = ctx.info().name;
-    backend.max_context = std::min(cfg.dense.max_seq_len, model.cuda_max_active_tokens());
+    backend.max_context = model.cuda_is_loaded() ? std::min(cfg.dense.max_seq_len, model.cuda_max_active_tokens())
+                                                 : cfg.dense.max_seq_len;
+    backend.active_max_context = [&] {
+        return model.cuda_is_loaded() ? std::min(model.config().dense.max_seq_len, model.cuda_max_active_tokens())
+                                      : model.config().dense.max_seq_len;
+    };
     backend.diffusion_block = block_diffusion ? cfg.block_diffusion.block_size : 0;
+    backend.lifecycle_state = [&] {
+        return !model.cuda_is_loaded() ? ServeLifecycleState::Unloaded
+             : model.cuda_is_sleeping() ? ServeLifecycleState::Sleeping
+                                        : ServeLifecycleState::Ready;
+    };
+    backend.ensure_loaded = [&]() -> bool {
+        if (!model.cuda_is_loaded()) {
+            if (!lifecycle.on_load) throw std::runtime_error("Model is unloaded and no loader was provided");
+            lifecycle.on_load();
+            return true;
+        }
+        if (model.cuda_is_sleeping()) {
+            if (model.wake_cuda(ctx)) return true;
+        }
+        return false;
+    };
+    backend.sleep_idle = [&]() -> bool {
+        if (!model.cuda_is_loaded() || model.cuda_is_sleeping()) return false;
+        model.sleep_cuda(ctx);
+        return model.cuda_is_sleeping();
+    };
+    backend.unload_idle = [&]() -> bool {
+        if (!model.cuda_is_loaded()) return false;
+        model.unload_cuda(ctx);
+        if (lifecycle.on_unload) lifecycle.on_unload();
+        return !model.cuda_is_loaded();
+    };
     backend.generate = [&](const auto& prompt, int limit, auto& stats, GenerationOptions options) {
         options.block_diffusion = block_diffusion;
         if (block_diffusion) options.reuse_prefix = false;
@@ -643,24 +693,41 @@ void serve_http(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tokeni
                                           stats, std::move(options));
         };
         const char* disable_fusion = std::getenv("FUSIONRT_DISABLE_FUSED_CB");
-        if ((!disable_fusion || std::string_view(disable_fusion) != "1") && model.can_serve_cuda_decode_batch()) {
-            backend.decode_round = [&](auto items) { model.serve_cuda_decode_batch(ctx, items); };
+        if ((!disable_fusion || std::string_view(disable_fusion) != "1") &&
+            (!model.cuda_is_loaded() || model.can_serve_cuda_decode_batch())) {
+            backend.decode_round = [&](auto items) {
+                if (model.can_serve_cuda_decode_batch()) model.serve_cuda_decode_batch(ctx, items);
+            };
         }
     }
-    if (vision) backend.encode_vision = [&](auto text, auto images, auto offsets, int context) {
-        auto prompt = encode_vision_prompt(ctx, *vision, tokenizer, text, images, offsets, context,
-                                           model.cuda_generation_reserve_bytes());
-        return ServePrompt{std::move(prompt.tokens), std::move(prompt.inputs_embeds), std::move(prompt.images)};
-    };
+    if (vision_configured) {
+        backend.encode_vision = [&, vision](auto text, auto images, auto offsets, int context) {
+            const VisionEncoder* active_vision = lifecycle.vision ? lifecycle.vision() : vision;
+            if (!active_vision) throw std::runtime_error("Vision encoder is not loaded");
+            auto prompt = encode_vision_prompt(ctx, *active_vision, tokenizer, text, images, offsets, context,
+                                               model.cuda_generation_reserve_bytes());
+            return ServePrompt{std::move(prompt.tokens), std::move(prompt.inputs_embeds), std::move(prompt.images)};
+        };
+    }
+    if (lifecycle.draft) {
+        backend.active_speculation = [&, speculation] {
+            ServeSpeculation current = speculation;
+            current.draft = lifecycle.draft();
+            return current;
+        };
+    }
     backend.validate_capacity = [&](int tokens) { model.validate_cuda_kv_capacity(tokens); };
     backend.reset_state = [&] { FUSIONRT_CUDA_CHECK(cudaSetDevice(ctx.info().device_id)); };
-    const auto placement = model.cuda_placement();
     backend.health = [&] {
-        auto health = http::health_body(model_name, cfg, model.num_slots(), model.cuda_max_active_tokens(),
-                                        model.cuda_cache_memory());
+        const bool loaded = model.cuda_is_loaded();
+        const int active_tokens = loaded ? model.cuda_max_active_tokens() : model.config().dense.max_seq_len;
+        auto health = http::health_body(model_name, model.config(), model.num_slots(), active_tokens,
+                                        loaded ? model.cuda_cache_memory() : ModelMemory{});
+        health["loaded"] = loaded;
+        health["sleeping"] = loaded && model.cuda_is_sleeping();
         health["kv_dtype_requested"] = ctx.requested_kv_dtype() ? dtype_name(*ctx.requested_kv_dtype()) : "auto";
-        health["kv_dtype"] = dtype_name(model.cuda_kv_dtype());
-        if (placement) {
+        health["kv_dtype"] = dtype_name(loaded ? model.cuda_kv_dtype() : ctx.kv_dtype());
+        if (const auto placement = model.cuda_placement()) {
             health["placement"] = cuda_placement_json(*placement);
             health["host_kv_budget_bytes"] = static_cast<int64_t>(placement->host_kv_budget_bytes);
             health["host_checkpoint_budget_bytes"] = static_cast<int64_t>(placement->host_checkpoint_budget_bytes);
@@ -670,19 +737,22 @@ void serve_http(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tokeni
             }
             if (placement->moe_pcie_frac >= 0.0) health["moe_pcie_frac"] = placement->moe_pcie_frac;
         }
-        health["borrowed_expert_bytes"] = static_cast<int64_t>(model.cuda_borrowed_expert_bytes());
+        health["borrowed_expert_bytes"] = static_cast<int64_t>(loaded ? model.cuda_borrowed_expert_bytes() : 0);
         int full_gpu = 0, resident = 0, slabs = 0;
-        for (const auto& layer : model.moe_layers()) {
-            full_gpu += layer.cfg.gpu_resident_experts == layer.cfg.num_experts;
-            resident += layer.cfg.gpu_resident_experts;
-            slabs += layer.borrowed_gate_up_w.data != nullptr;
+        if (loaded) {
+            for (const auto& layer : model.moe_layers()) {
+                full_gpu += layer.cfg.gpu_resident_experts == layer.cfg.num_experts;
+                resident += layer.cfg.gpu_resident_experts;
+                slabs += layer.borrowed_gate_up_w.data != nullptr;
+            }
         }
         health["full_gpu_expert_layers"] = full_gpu;
         health["gpu_resident_experts"] = resident;
         health["borrowed_expert_slabs"] = slabs;
         return health;
     };
-    http::serve_backend_http(backend, cfg, tokenizer, model_name, host, port, preset_images, speculation, shutdown);
+    http::serve_backend_http(backend, cfg, tokenizer, model_name, host, port, preset_images, speculation, shutdown,
+                             {}, lifecycle.idle);
 }
 #endif
 

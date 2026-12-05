@@ -360,6 +360,7 @@ public:
     void fork(Table& dst, const Table& src, int tokens);
     void truncate(Table& table, int tokens);
     bool spill_table_to_host(CudaContext& ctx, Table& table);
+    bool spill_tables_to_host(CudaContext& ctx, std::span<Table* const> tables);
     void release();
     void set_kv_vram_budget_bytes(size_t bytes);
     void set_kv_host_budget_bytes(size_t bytes);

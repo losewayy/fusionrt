@@ -141,9 +141,16 @@ struct Qwen4ExpConfig {
     std::vector<uint64_t> ple_layer_multipliers{};
     std::vector<uint64_t> ple_head_offsets{};
     std::vector<uint64_t> ple_head_vocab_sizes{};
+    struct PleShard {
+        std::string path;
+        uint64_t data_offset = 0;
+        uint64_t row_start = 0;
+        uint64_t row_count = 0;
+    };
     uint64_t ple_table_offset = 0;
     uint64_t ple_table_rows = 0;
     DType ple_table_dtype = DType::IQ4_NL;
+    std::vector<PleShard> ple_table_shards{};
     std::string ngram_table_path{}; // split shard or sidecar file for n-gram PLE table
     size_t ngram_ram_budget_bytes = 256ull * 1024 * 1024;
     // Optional int8 Hyper-Connection residual weights (int8_t + per-row fp16 scale).
@@ -151,7 +158,9 @@ struct Qwen4ExpConfig {
     bool hc8 = false;
 
     bool enabled() const { return residual_streams > 1 && hc_low_rank > 0; }
-    bool has_ple() const { return !ple_layers.empty() && ple_head_dim > 0 && !ngram_table_path.empty(); }
+    bool has_ple() const {
+        return !ple_layers.empty() && ple_head_dim > 0 && (!ngram_table_path.empty() || !ple_table_shards.empty());
+    }
 };
 
 struct HybridModelConfig {
@@ -383,6 +392,7 @@ struct CudaGdnState {
 
 class MoeDynamicCache;
 struct CpuMoePreparedWeights;
+struct CudaMoePool;
 
 struct CudaSparseMoELayer {
     MoEConfig cfg;
@@ -400,6 +410,8 @@ struct CudaSparseMoELayer {
     mutable std::vector<int32_t> expert_to_slot;
     Tensor d_expert_to_slot;
     std::shared_ptr<MoeDynamicCache> dynamic_cache;
+    std::shared_ptr<CudaMoePool> global_pool;
+    int pool_layer_index = -1;
     double measured_h2d_gbps = 0.0;
     mutable double measured_cpu_gbps = 0.0;
     HostTensor cpu_gate_up_w;     // [offloaded, (2*)inter, hidden]

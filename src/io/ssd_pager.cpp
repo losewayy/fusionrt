@@ -54,12 +54,28 @@ void SsdPager::validate_row(uint64_t row_id) const {
 }
 
 void SsdPager::open(const SsdPagerConfig& config) {
-    if (config.path.empty()) throw std::invalid_argument("SsdPager: path is empty");
+    if (config.path.empty() && config.segments.empty()) throw std::invalid_argument("SsdPager: path is empty");
     if (config.row_bytes == 0) throw std::invalid_argument("SsdPager: row_bytes must be > 0");
-    if (config.row_count > 0 &&
-        (config.row_count > (std::numeric_limits<uint64_t>::max() - config.data_offset) /
-                                static_cast<uint64_t>(config.row_bytes)))
-        throw std::invalid_argument("SsdPager: row range overflows the 64-bit file offset space");
+    if (config.segments.empty()) {
+        if (config.row_count > 0 &&
+            (config.row_count > (std::numeric_limits<uint64_t>::max() - config.data_offset) /
+                                    static_cast<uint64_t>(config.row_bytes)))
+            throw std::invalid_argument("SsdPager: row range overflows the 64-bit file offset space");
+    } else {
+        uint64_t expected_start = 0;
+        for (const auto& seg : config.segments) {
+            if (seg.path.empty()) throw std::invalid_argument("SsdPager: segment path is empty");
+            if (seg.row_start != expected_start)
+                throw std::invalid_argument("SsdPager: segments must be contiguous from row 0");
+            if (seg.row_count > 0 &&
+                seg.row_count > (std::numeric_limits<uint64_t>::max() - seg.data_offset) /
+                                    static_cast<uint64_t>(config.row_bytes))
+                throw std::invalid_argument("SsdPager: segment range overflows the 64-bit file offset space");
+            expected_start += seg.row_count;
+        }
+        if (expected_start != config.row_count)
+            throw std::invalid_argument("SsdPager: segment row total disagrees with row_count");
+    }
 
     close();
 
@@ -100,18 +116,43 @@ void SsdPager::open(const SsdPagerConfig& config) {
 }
 
 void SsdPager::open_file() {
+    auto open_one = [](const std::string& p) {
 #ifdef _WIN32
-    const std::wstring wide = utf8_to_wide(config_.path);
-    file_ = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                        FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
-    if (file_ == INVALID_HANDLE_VALUE) {
-        file_ = nullptr;
-        throw std::runtime_error("SsdPager: cannot open file: " + config_.path);
-    }
+        const std::wstring wide = utf8_to_wide(p);
+        HANDLE h = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("SsdPager: cannot open file: " + p);
+        return static_cast<void*>(h);
 #else
-    fd_ = ::open(config_.path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd_ < 0) throw std::runtime_error("SsdPager: cannot open file: " + config_.path);
+        const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) throw std::runtime_error("SsdPager: cannot open file: " + p);
+        return fd;
 #endif
+    };
+    if (config_.segments.empty()) {
+#ifdef _WIN32
+        file_ = open_one(config_.path);
+#else
+        fd_ = open_one(config_.path);
+#endif
+        return;
+    }
+    std::unordered_map<std::string, size_t> path_map;
+    segment_file_idx_.clear();
+    segment_file_idx_.reserve(config_.segments.size());
+    for (const auto& seg : config_.segments) {
+        auto [it, inserted] = path_map.emplace(seg.path, 0);
+        if (inserted) {
+#ifdef _WIN32
+            it->second = segment_files_.size();
+            segment_files_.push_back(open_one(seg.path));
+#else
+            it->second = segment_fds_.size();
+            segment_fds_.push_back(open_one(seg.path));
+#endif
+        }
+        segment_file_idx_.push_back(it->second);
+    }
 }
 
 void SsdPager::close_file() {
@@ -120,12 +161,21 @@ void SsdPager::close_file() {
         CloseHandle(static_cast<HANDLE>(file_));
         file_ = nullptr;
     }
+    for (void* h : segment_files_) {
+        if (h != nullptr) CloseHandle(static_cast<HANDLE>(h));
+    }
+    segment_files_.clear();
 #else
     if (fd_ >= 0) {
         ::close(fd_);
         fd_ = -1;
     }
+    for (int fd : segment_fds_) {
+        if (fd >= 0) ::close(fd);
+    }
+    segment_fds_.clear();
 #endif
+    segment_file_idx_.clear();
 }
 
 void SsdPager::close() {
@@ -165,16 +215,42 @@ void SsdPager::close() {
 }
 
 void SsdPager::read_row(uint64_t row_id, uint8_t* dst) const {
-    const uint64_t offset = config_.data_offset + row_id * static_cast<uint64_t>(config_.row_bytes);
+    uint64_t offset = 0;
+#ifdef _WIN32
+    HANDLE handle = static_cast<HANDLE>(file_);
+#else
+    int rfd = fd_;
+#endif
+    if (config_.segments.empty()) {
+        offset = config_.data_offset + row_id * static_cast<uint64_t>(config_.row_bytes);
+    } else {
+        auto it = std::upper_bound(config_.segments.begin(), config_.segments.end(), row_id,
+                                   [](uint64_t id, const SsdPagerConfig::FileSegment& s) { return id < s.row_start; });
+        if (it == config_.segments.begin()) throw std::out_of_range("SsdPager: row outside segments");
+        --it;
+        const size_t seg_i = static_cast<size_t>(it - config_.segments.begin());
+        if (row_id - it->row_start >= it->row_count) throw std::out_of_range("SsdPager: row outside segment range");
+        offset = it->data_offset + (row_id - it->row_start) * static_cast<uint64_t>(config_.row_bytes);
+#ifdef _WIN32
+        handle = static_cast<HANDLE>(segment_files_[segment_file_idx_[seg_i]]);
+#else
+        rfd = segment_fds_[segment_file_idx_[seg_i]];
+#endif
+    }
     const size_t len = config_.row_bytes;
 #ifdef _WIN32
-    const HANDLE handle = static_cast<HANDLE>(file_);
+    struct ThreadEvent {
+        HANDLE h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        ~ThreadEvent() { if (h) CloseHandle(h); }
+    };
+    static thread_local ThreadEvent ev;
+    if (ev.h == nullptr) throw_io_error("CreateEvent failed");
     size_t done = 0;
     while (done < len) {
         const size_t chunk = std::min<size_t>(len - done, size_t{1} << 30);
+        ResetEvent(ev.h);
         OVERLAPPED overlapped{};
-        overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (overlapped.hEvent == nullptr) throw_io_error("CreateEvent failed");
+        overlapped.hEvent = ev.h;
         const uint64_t chunk_offset = offset + done;
         overlapped.Offset = static_cast<DWORD>(chunk_offset & 0xFFFFFFFFull);
         overlapped.OffsetHigh = static_cast<DWORD>(chunk_offset >> 32);
@@ -189,7 +265,6 @@ void SsdPager::read_row(uint64_t row_id, uint8_t* dst) const {
                     error = ERROR_SUCCESS;
             }
         }
-        CloseHandle(overlapped.hEvent);
         if (error != ERROR_SUCCESS) throw_io_error("ReadFile failed");
         if (got == 0) throw_io_error("unexpected end of file");
         done += static_cast<size_t>(got);
@@ -197,7 +272,7 @@ void SsdPager::read_row(uint64_t row_id, uint8_t* dst) const {
 #else
     size_t done = 0;
     while (done < len) {
-        const ssize_t got = ::pread(fd_, dst + done, len - done, static_cast<off_t>(offset + done));
+        const ssize_t got = ::pread(rfd, dst + done, len - done, static_cast<off_t>(offset + done));
         if (got < 0) {
             if (errno == EINTR) continue;
             throw_io_error("pread failed");
@@ -292,22 +367,45 @@ void SsdPager::fetch_rows(std::span<const uint64_t> row_ids, uint8_t* dst) {
         std::shared_ptr<InFlightRow> row;
     };
     std::vector<Pending> pending;
-    pending.reserve(row_ids.size());
+    std::vector<std::pair<uint64_t, size_t>> misses;
+    misses.reserve(row_ids.size());
     const size_t stride = config_.row_bytes;
-    for (size_t i = 0; i < row_ids.size(); ++i) {
-        const uint64_t row_id = row_ids[i];
-        uint8_t* const out = dst + i * stride;
+    {
+        std::lock_guard lk(cache_mutex_);
+        for (size_t i = 0; i < row_ids.size(); ++i) {
+            const uint64_t row_id = row_ids[i];
+            if (!cache_lookup_locked(row_id, dst + i * stride)) {
+                misses.emplace_back(row_id, i);
+            }
+        }
+    }
+    if (misses.empty()) return;
+
+    // Sort cache misses by disk order and enqueue under a single lock batch.
+    std::sort(misses.begin(), misses.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    pending.reserve(misses.size());
+    std::vector<uint64_t> to_enqueue;
+    to_enqueue.reserve(misses.size());
+    {
+        std::lock_guard lk(inflight_mutex_);
+        for (const auto& [row_id, index] : misses) {
+            auto it = inflight_.find(row_id);
+            if (it == inflight_.end()) {
+                auto row = std::make_shared<InFlightRow>();
+                row->bytes.resize(stride);
+                it = inflight_.emplace(row_id, std::move(row)).first;
+                to_enqueue.push_back(row_id);
+            }
+            pending.push_back(Pending{index, it->second});
+        }
+    }
+    if (!to_enqueue.empty()) {
         {
-            std::lock_guard lk(cache_mutex_);
-            if (cache_lookup_locked(row_id, out)) continue;
-        }
-        bool created = false;
-        auto row = acquire_inflight(row_id, created);
-        if (created) {
             std::lock_guard lk(queue_mutex_);
-            enqueue_locked(row_id);
+            for (const uint64_t row_id : to_enqueue) queue_.push_back(row_id);
         }
-        pending.push_back(Pending{i, std::move(row)});
+        queue_cv_.notify_all();
     }
 
     for (const auto& item : pending) {
@@ -316,9 +414,7 @@ void SsdPager::fetch_rows(std::span<const uint64_t> row_ids, uint8_t* dst) {
             item.row->cv.wait(lk, [&] { return item.row->done; });
             if (!item.row->error.empty()) throw std::runtime_error("SsdPager: " + item.row->error);
         }
-        std::lock_guard lk(cache_mutex_);
         std::memcpy(dst + item.index * stride, item.row->bytes.data(), stride);
-        cache_insert_locked(row_ids[item.index], item.row->bytes.data());
     }
 }
 

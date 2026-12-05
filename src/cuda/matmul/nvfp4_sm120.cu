@@ -1,4 +1,8 @@
 #include "nvfp4_quantize.cuh"
+#include "nvfp4_sm120.cuh"
+
+#include <cmath>
+#include <stdexcept>
 
 namespace fusionrt::cuda_ops {
 
@@ -9,4 +13,682 @@ void launch_sm120_nvfp4_quantize(const void* x, DType dtype, float global, const
                            scale_layout(rows, cols), stream);
 }
 
+namespace nvfp4_sm120 {
+namespace {
+
+constexpr int kBlockElems = 64;
+constexpr int kSubElems = 16;
+constexpr int kBK = 2;
+constexpr int kWN = 4;
+
+struct Nvfp4Act2 {
+    uint32_t* hi_words;
+    uint32_t* hi_scales;
+    uint32_t* lo_words;
+    uint32_t* lo_scales;
+    float* globals;
+};
+
+__host__ __device__ size_t align256(size_t v) {
+    return (v + size_t{255}) & ~size_t{255};
+}
+
+Nvfp4Act2 make_act_layout(void* buf, int rows, int K) {
+    const size_t groups = static_cast<size_t>(K / kBlockElems);
+    const size_t r = static_cast<size_t>(rows);
+    const size_t words_bytes = align256(r * groups * 8 * sizeof(uint32_t));
+    const size_t scales_bytes = align256(r * groups * sizeof(uint32_t));
+    auto* base = static_cast<uint8_t*>(buf);
+    Nvfp4Act2 out{};
+    out.hi_words = reinterpret_cast<uint32_t*>(base);
+    out.lo_words = reinterpret_cast<uint32_t*>(base + words_bytes);
+    out.hi_scales = reinterpret_cast<uint32_t*>(base + 2 * words_bytes);
+    out.lo_scales = reinterpret_cast<uint32_t*>(base + 2 * words_bytes + scales_bytes);
+    out.globals = reinterpret_cast<float*>(base + 2 * words_bytes + 2 * scales_bytes);
+    return out;
+}
+
+__device__ __forceinline__ float fp4_val_f32(unsigned nib) {
+    const unsigned m = nib & 7u;
+    const float mag = (m < 2u)
+        ? (0.5f * static_cast<float>(m))
+        : (((m & 1u) ? 1.5f : 1.0f) * static_cast<float>(1u << ((m >> 1) - 1u)));
+    return (nib & 8u) ? -mag : mag;
+}
+
+__device__ __forceinline__ uint8_t f32_to_ue4m3(float v) {
+    const __nv_fp8_storage_t s = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+    const uint8_t u = static_cast<uint8_t>(s) & 0x7fu;
+    return u == 0x7fu ? 0x7eu : u;
+}
+
+__device__ __forceinline__ float ue4m3_to_f32(uint8_t u) {
+    return __half2float(__half(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(u), __NV_E4M3)));
+}
+
+__device__ __forceinline__ unsigned clean_ue4m3_x4(unsigned v) {
+    v &= 0x7f7f7f7fu;
+    const unsigned mask7f = ((v + 0x01010101u) & 0x80808080u) >> 7;
+    return v & ~(mask7f * 0x7fu);
+}
+
+__device__ __forceinline__ float silu_fn(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float gelu_tanh_fn(float x) {
+    return (0.5f * x) * (1.0f + tanhf(0.7978845608028654f * x * (1.0f + 0.044715f * x * x)));
+}
+
+template <bool HasSwiglu, bool Geglu, bool HasNorm>
+__global__ void k_quantize_nvfp4_act2(const float* __restrict__ src, const float* __restrict__ norm_w,
+                                      float eps, Nvfp4Act2 dst, int rows, int K) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (row >= rows) return;
+
+    const int groups = K / kBlockElems;
+    const int nb = K / kSubElems;
+    float sum_sq = 0.0f;
+    float row_amax = 0.0f;
+
+    if constexpr (HasSwiglu) {
+        const float* g_row = src + static_cast<int64_t>(row) * 2 * K;
+        const float* u_row = g_row + K;
+        for (int i = lane; i < K / 4; i += 32) {
+            const float4 gv = __ldg(reinterpret_cast<const float4*>(g_row) + i);
+            const float4 uv = __ldg(reinterpret_cast<const float4*>(u_row) + i);
+            const float a0 = (Geglu ? gelu_tanh_fn(gv.x) : silu_fn(gv.x)) * uv.x;
+            const float a1 = (Geglu ? gelu_tanh_fn(gv.y) : silu_fn(gv.y)) * uv.y;
+            const float a2 = (Geglu ? gelu_tanh_fn(gv.z) : silu_fn(gv.z)) * uv.z;
+            const float a3 = (Geglu ? gelu_tanh_fn(gv.w) : silu_fn(gv.w)) * uv.w;
+            row_amax = fmaxf(row_amax, fmaxf(fmaxf(fabsf(a0), fabsf(a1)), fmaxf(fabsf(a2), fabsf(a3))));
+        }
+    } else {
+        const float* x_row = src + static_cast<int64_t>(row) * K;
+        for (int i = lane; i < K / 4; i += 32) {
+            const float4 xv = __ldg(reinterpret_cast<const float4*>(x_row) + i);
+            if constexpr (HasNorm) {
+                const float4 nw = __ldg(reinterpret_cast<const float4*>(norm_w) + i);
+                sum_sq += xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+                row_amax = fmaxf(row_amax, fmaxf(fmaxf(fabsf(xv.x * nw.x), fabsf(xv.y * nw.y)),
+                                                 fmaxf(fabsf(xv.z * nw.z), fabsf(xv.w * nw.w))));
+            } else {
+                row_amax = fmaxf(row_amax, fmaxf(fmaxf(fabsf(xv.x), fabsf(xv.y)),
+                                                 fmaxf(fabsf(xv.z), fabsf(xv.w))));
+            }
+        }
+    }
+
+    float inv_rms = 1.0f;
+    if constexpr (HasNorm) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
+        inv_rms = rsqrtf(sum_sq / static_cast<float>(K) + eps);
+    }
+    row_amax = __int_as_float(__reduce_max_sync(0xffffffffu, __float_as_int(row_amax))) * inv_rms;
+
+    const float g_a = (row_amax > 0.0f) ? (row_amax * (1.0f / (6.0f * 256.0f))) : 0.0f;
+    const float raw_inv_ga = (g_a > 0.0f) ? (1.0f / g_a) : 0.0f;
+    const float inv_ga = isfinite(raw_inv_ga) ? raw_inv_ga : 0.0f;
+    if (lane == 0) dst.globals[row] = g_a;
+
+    uint32_t* row_hw = dst.hi_words + static_cast<int64_t>(row) * groups * 8;
+    uint32_t* row_lw = dst.lo_words + static_cast<int64_t>(row) * groups * 8;
+    uint32_t* row_hs = dst.hi_scales + static_cast<int64_t>(row) * groups;
+    uint32_t* row_ls = dst.lo_scales + static_cast<int64_t>(row) * groups;
+
+    for (int b = lane; b < nb; b += 32) {
+        float v[16];
+        float bm = 0.0f;
+        const int base4 = b * 4;
+        if constexpr (HasSwiglu) {
+            const float* g_row = src + static_cast<int64_t>(row) * 2 * K;
+            const float* u_row = g_row + K;
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float4 gv = __ldg(reinterpret_cast<const float4*>(g_row) + base4 + q);
+                const float4 uv = __ldg(reinterpret_cast<const float4*>(u_row) + base4 + q);
+                const float a0 = (Geglu ? gelu_tanh_fn(gv.x) : silu_fn(gv.x)) * uv.x;
+                const float a1 = (Geglu ? gelu_tanh_fn(gv.y) : silu_fn(gv.y)) * uv.y;
+                const float a2 = (Geglu ? gelu_tanh_fn(gv.z) : silu_fn(gv.z)) * uv.z;
+                const float a3 = (Geglu ? gelu_tanh_fn(gv.w) : silu_fn(gv.w)) * uv.w;
+                v[4 * q + 0] = a0; v[4 * q + 1] = a1; v[4 * q + 2] = a2; v[4 * q + 3] = a3;
+                bm = fmaxf(bm, fmaxf(fmaxf(fabsf(a0), fabsf(a1)), fmaxf(fabsf(a2), fabsf(a3))));
+            }
+        } else {
+            const float* x_row = src + static_cast<int64_t>(row) * K;
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                float4 xv = __ldg(reinterpret_cast<const float4*>(x_row) + base4 + q);
+                if constexpr (HasNorm) {
+                    const float4 nw = __ldg(reinterpret_cast<const float4*>(norm_w) + base4 + q);
+                    xv.x *= inv_rms * nw.x;
+                    xv.y *= inv_rms * nw.y;
+                    xv.z *= inv_rms * nw.z;
+                    xv.w *= inv_rms * nw.w;
+                }
+                v[4 * q + 0] = xv.x; v[4 * q + 1] = xv.y; v[4 * q + 2] = xv.z; v[4 * q + 3] = xv.w;
+                bm = fmaxf(bm, fmaxf(fmaxf(fabsf(xv.x), fabsf(xv.y)), fmaxf(fabsf(xv.z), fabsf(xv.w))));
+            }
+        }
+
+        const uint8_t s1 = f32_to_ue4m3(bm * inv_ga * (1.0f / 6.0f));
+        const float d1 = ue4m3_to_f32(s1) * g_a;
+        const float raw_inv1 = (d1 > 0.0f) ? (1.0f / d1) : 0.0f;
+        const float inv1 = isfinite(raw_inv1) ? raw_inv1 : 0.0f;
+
+        uint32_t w1_0 = 0, w1_1 = 0;
+        float rm = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float x0 = v[2 * j], x1 = v[2 * j + 1];
+            const __nv_fp4x2_e2m1 pair(make_float2(x0 * inv1, x1 * inv1));
+            const unsigned raw = static_cast<unsigned>(pair.__x);
+            if (j < 4) w1_0 |= raw << (8 * j);
+            else w1_1 |= raw << (8 * (j - 4));
+            const float r0 = x0 - d1 * fp4_val_f32(raw & 15u);
+            const float r1 = x1 - d1 * fp4_val_f32((raw >> 4) & 15u);
+            v[2 * j] = r0;
+            v[2 * j + 1] = r1;
+            rm = fmaxf(rm, fmaxf(fabsf(r0), fabsf(r1)));
+        }
+
+        const uint8_t s2 = f32_to_ue4m3(rm * inv_ga * (1.0f / 6.0f));
+        const float d2 = ue4m3_to_f32(s2) * g_a;
+        const float raw_inv2 = (d2 > 0.0f) ? (1.0f / d2) : 0.0f;
+        const float inv2 = isfinite(raw_inv2) ? raw_inv2 : 0.0f;
+
+        uint32_t w2_0 = 0, w2_1 = 0;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const __nv_fp4x2_e2m1 pair(make_float2(v[2 * j] * inv2, v[2 * j + 1] * inv2));
+            const unsigned raw = static_cast<unsigned>(pair.__x);
+            if (j < 4) w2_0 |= raw << (8 * j);
+            else w2_1 |= raw << (8 * (j - 4));
+        }
+
+        reinterpret_cast<uint2*>(row_hw + b * 2)[0] = make_uint2(w1_0, w1_1);
+        reinterpret_cast<uint2*>(row_lw + b * 2)[0] = make_uint2(w2_0, w2_1);
+
+        const unsigned sh1 = static_cast<unsigned>(s1) << (8 * (lane & 3));
+        const unsigned p1 = sh1 | __shfl_xor_sync(0xffffffffu, sh1, 1) | __shfl_xor_sync(0xffffffffu, sh1, 2);
+        const unsigned sh2 = static_cast<unsigned>(s2) << (8 * (lane & 3));
+        const unsigned p2 = sh2 | __shfl_xor_sync(0xffffffffu, sh2, 1) | __shfl_xor_sync(0xffffffffu, sh2, 2);
+        if ((lane & 3) == 0) {
+            row_hs[b >> 2] = p1;
+            row_ls[b >> 2] = p2;
+        }
+    }
+}
+
+__device__ __forceinline__ unsigned compact_nibbles(unsigned word) {
+    const unsigned lo = word & 0x0f0f0f0fu;
+    const unsigned pairs = (lo | (lo >> 4)) & 0x00ff00ffu;
+    return (pairs | (pairs >> 8)) & 0xffffu;
+}
+
+__device__ __forceinline__ uint4 load_a_frag(const unsigned* p) {
+    uint4 v;
+    const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(addr));
+    return v;
+}
+
+__device__ __forceinline__ uint2 load_b_frag(const unsigned* p) {
+    uint2 v;
+    const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+        : "=r"(v.x), "=r"(v.y) : "r"(addr));
+    return v;
+}
+
+__device__ __forceinline__ void mma_nvfp4(float4& c, uint4 a, uint2 b, unsigned sfa, unsigned sfb) {
+    constexpr unsigned short kId = 0;
+    asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};"
+                 : "+f"(c.x), "+f"(c.y), "+f"(c.z), "+f"(c.w)
+                 : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y),
+                   "r"(sfa), "h"(kId), "h"(kId), "r"(sfb), "h"(kId), "h"(kId));
+}
+
+template <int BM, int BN>
+struct Nvfp4Smem {
+    alignas(16) unsigned a_words[2][BM][kBK * 8 + 4];
+    unsigned a_scale[2][kBK][BM];
+    alignas(16) unsigned b_words[BN][kBK * 8 + 4];
+    unsigned b_scale[kBK][BN];
+    float b_global[kBK][BN];
+    int32_t in_rows[BM];
+    int32_t out_rows[BM];
+    float act_g[BM];
+};
+
+struct RegABlock {
+    uint4 w0, w1;
+    unsigned sc;
+};
+
+struct RegBBlock {
+    uint4 w0, w1;
+    unsigned sc;
+    float wg;
+};
+
+__device__ __forceinline__ RegABlock load_a_global(const Nvfp4Act2& act, int term, int row, int kb, int groups, bool valid) {
+    RegABlock out{};
+    if (!valid || row < 0) return out;
+    const uint32_t* wsrc = (term == 0 ? act.hi_words : act.lo_words) + (static_cast<int64_t>(row) * groups + kb) * 8;
+    const uint32_t* ssrc = (term == 0 ? act.hi_scales : act.lo_scales) + (static_cast<int64_t>(row) * groups + kb);
+    out.w0 = __ldg(reinterpret_cast<const uint4*>(wsrc));
+    out.w1 = __ldg(reinterpret_cast<const uint4*>(wsrc) + 1);
+    out.sc = clean_ue4m3_x4(__ldg(ssrc));
+    return out;
+}
+
+template <bool Scaled>
+__device__ __forceinline__ RegBBlock load_b_global(const uint8_t* w_base, int n_local, int n_valid, int kb, int groups, bool k_valid) {
+    RegBBlock out{};
+    if (!k_valid || n_local >= n_valid) return out;
+    constexpr size_t blk_bytes = Scaled ? 40 : 36;
+    const uint8_t* blk = w_base + (static_cast<int64_t>(n_local) * groups + kb) * blk_bytes;
+    out.sc = clean_ue4m3_x4(__ldg(reinterpret_cast<const unsigned*>(blk)));
+    unsigned mw[8];
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const unsigned a = __ldg(reinterpret_cast<const unsigned*>(blk + 4 + g * 8));
+        const unsigned b = __ldg(reinterpret_cast<const unsigned*>(blk + 8 + g * 8));
+        mw[2 * g + 0] = compact_nibbles(a) | (compact_nibbles(b) << 16);
+        mw[2 * g + 1] = compact_nibbles(a >> 4) | (compact_nibbles(b >> 4) << 16);
+    }
+    out.w0 = make_uint4(mw[0], mw[1], mw[2], mw[3]);
+    out.w1 = make_uint4(mw[4], mw[5], mw[6], mw[7]);
+    out.wg = Scaled ? __ldg(reinterpret_cast<const float*>(blk + 36)) : 1.0f;
+    return out;
+}
+
+template <int BM, int BN, bool Scaled>
+__device__ __forceinline__ void store_a_smem(Nvfp4Smem<BM, BN>& sm, const RegABlock& r, int term, int m, int part) {
+    unsigned* dst = sm.a_words[term][m] + part * 8;
+    reinterpret_cast<uint4*>(dst)[0] = r.w0;
+    reinterpret_cast<uint4*>(dst)[1] = r.w1;
+    sm.a_scale[term][part][m] = r.sc;
+}
+
+template <int BM, int BN, bool Scaled>
+__device__ __forceinline__ void store_b_smem(Nvfp4Smem<BM, BN>& sm, const RegBBlock& r, int n, int part) {
+    unsigned* dst = sm.b_words[n] + part * 8;
+    reinterpret_cast<uint4*>(dst)[0] = r.w0;
+    reinterpret_cast<uint4*>(dst)[1] = r.w1;
+    sm.b_scale[part][n] = r.sc;
+    if constexpr (Scaled) sm.b_global[part][n] = r.wg;
+}
+
+template <int BM, int BN, int WM, int Threads, bool Scaled, bool Grouped, bool ScatterAdd = false>
+__global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
+    Nvfp4Act2 act, const uint8_t* __restrict__ w, float* __restrict__ y,
+    int M, int N, int K,
+    const MoeExpertTile* __restrict__ tiles, const int* __restrict__ tile_count,
+    const int32_t* __restrict__ order, int input_divisor, int output_stride,
+    const float* __restrict__ scatter_weights, int scatter_divisor) {
+    __shared__ Nvfp4Smem<BM, BN> sm;
+    const int tid = threadIdx.x;
+    const int groups = K / kBlockElems;
+    constexpr size_t blk_bytes = Scaled ? 40 : 36;
+
+    int tile_m_count = 0;
+    int n0 = 0;
+    int64_t m_stride_y = N;
+    const uint8_t* w_tile = w;
+
+    if constexpr (Grouped) {
+        const int task = blockIdx.y;
+        if (task >= *tile_count) return;
+        const MoeExpertTile tile = tiles[task];
+        tile_m_count = tile.count;
+        n0 = blockIdx.x * BN;
+        m_stride_y = output_stride;
+        w_tile = w + (static_cast<int64_t>(tile.slot) * N + n0) * groups * blk_bytes;
+        const int32_t* tile_order = order + tile.first;
+        if (tid < BM) {
+            if (tid < tile_m_count) {
+                const int32_t route = tile_order[tid];
+                const int32_t in_r = route / input_divisor;
+                sm.in_rows[tid] = in_r;
+                if constexpr (ScatterAdd) {
+                    sm.out_rows[tid] = route / scatter_divisor;
+                    sm.act_g[tid] = __ldg(&act.globals[in_r]) * __ldg(&scatter_weights[route]);
+                } else {
+                    sm.out_rows[tid] = route;
+                    sm.act_g[tid] = __ldg(&act.globals[in_r]);
+                }
+            } else {
+                sm.in_rows[tid] = -1;
+                sm.out_rows[tid] = -1;
+                sm.act_g[tid] = 0.0f;
+            }
+        }
+    } else {
+        const int m0 = blockIdx.y * BM;
+        n0 = blockIdx.x * BN;
+        tile_m_count = min(BM, M - m0);
+        if (tile_m_count <= 0 || n0 >= N) return;
+        w_tile = w + static_cast<int64_t>(n0) * groups * blk_bytes;
+        if (tid < BM) {
+            if (tid < tile_m_count) {
+                const int gm = m0 + tid;
+                sm.in_rows[tid] = gm;
+                sm.out_rows[tid] = gm;
+                sm.act_g[tid] = __ldg(&act.globals[gm]);
+            } else {
+                sm.in_rows[tid] = -1;
+                sm.out_rows[tid] = -1;
+                sm.act_g[tid] = 0.0f;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int n_valid = min(BN, N - n0);
+    constexpr int ATotal = 2 * BM * kBK;
+    constexpr int BTotal = BN * kBK;
+    constexpr int ASteps = (ATotal + Threads - 1) / Threads;
+    constexpr int BSteps = (BTotal + Threads - 1) / Threads;
+
+    // Prologue: load k = 0 into SMEM.
+    #pragma unroll
+    for (int s = 0; s < ASteps; ++s) {
+        const int idx = tid + s * Threads;
+        if (idx < ATotal) {
+            const int part = idx % kBK;
+            const int tmp = idx / kBK;
+            const int m = tmp % BM;
+            const int term = tmp / BM;
+            const auto r = load_a_global(act, term, sm.in_rows[m], part, groups, part < groups);
+            store_a_smem<BM, BN, Scaled>(sm, r, term, m, part);
+        }
+    }
+    #pragma unroll
+    for (int s = 0; s < BSteps; ++s) {
+        const int idx = tid + s * Threads;
+        if (idx < BTotal) {
+            const int part = idx % kBK;
+            const int n = idx / kBK;
+            const auto r = load_b_global<Scaled>(w_tile, n, n_valid, part, groups, part < groups);
+            store_b_smem<BM, BN, Scaled>(sm, r, n, part);
+        }
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = (warp / (BN / (kWN * 8))) * (WM * 16);
+    const int wn = (warp % (BN / (kWN * 8))) * (kWN * 8);
+    const int group = lane >> 2;
+    const int word = lane & 3;
+
+    float4 c[WM][kWN]{};
+
+    for (int k = 0; k < groups; k += kBK) {
+        const int nk = k + kBK;
+        const bool has_next = nk < groups;
+        RegABlock reg_a[ASteps > 0 ? ASteps : 1];
+        RegBBlock reg_b[BSteps > 0 ? BSteps : 1];
+        if (has_next) {
+            #pragma unroll
+            for (int s = 0; s < ASteps; ++s) {
+                const int idx = tid + s * Threads;
+                if (idx < ATotal) {
+                    const int part = idx % kBK;
+                    const int tmp = idx / kBK;
+                    const int m = tmp % BM;
+                    const int term = tmp / BM;
+                    reg_a[s] = load_a_global(act, term, sm.in_rows[m], nk + part, groups, nk + part < groups);
+                }
+            }
+            #pragma unroll
+            for (int s = 0; s < BSteps; ++s) {
+                const int idx = tid + s * Threads;
+                if (idx < BTotal) {
+                    const int part = idx % kBK;
+                    const int n = idx / kBK;
+                    reg_b[s] = load_b_global<Scaled>(w_tile, n, n_valid, nk + part, groups, nk + part < groups);
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int part = 0; part < kBK; ++part) {
+            uint2 bv[kWN];
+            unsigned bs[kWN];
+            #pragma unroll
+            for (int ni = 0; ni < kWN; ++ni) {
+                const int n = wn + ni * 8;
+                bv[ni] = load_b_frag(sm.b_words[n + (lane & 7)] + part * 8 + ((lane >> 3) & 1) * 4);
+                bs[ni] = sm.b_scale[part][n + group];
+            }
+            if constexpr (Scaled) {
+                float4 p[WM][kWN]{};
+                #pragma unroll
+                for (int term = 0; term < 2; ++term) {
+                    #pragma unroll
+                    for (int mi = 0; mi < WM; ++mi) {
+                        const int m = wm + mi * 16;
+                        const uint4 av = load_a_frag(sm.a_words[term][m + (lane & 15)] + part * 8 + (lane >> 4) * 4);
+                        const unsigned as = sm.a_scale[term][part][m + group + (lane & 1) * 8];
+                        #pragma unroll
+                        for (int ni = 0; ni < kWN; ++ni) {
+                            mma_nvfp4(p[mi][ni], av, bv[ni], as, bs[ni]);
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int ni = 0; ni < kWN; ++ni) {
+                    const int n = wn + ni * 8 + 2 * word;
+                    const float wg0 = sm.b_global[part][n];
+                    const float wg1 = sm.b_global[part][n + 1];
+                    #pragma unroll
+                    for (int mi = 0; mi < WM; ++mi) {
+                        c[mi][ni].x = fmaf(p[mi][ni].x, wg0, c[mi][ni].x);
+                        c[mi][ni].y = fmaf(p[mi][ni].y, wg1, c[mi][ni].y);
+                        c[mi][ni].z = fmaf(p[mi][ni].z, wg0, c[mi][ni].z);
+                        c[mi][ni].w = fmaf(p[mi][ni].w, wg1, c[mi][ni].w);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int term = 0; term < 2; ++term) {
+                    #pragma unroll
+                    for (int mi = 0; mi < WM; ++mi) {
+                        const int m = wm + mi * 16;
+                        const uint4 av = load_a_frag(sm.a_words[term][m + (lane & 15)] + part * 8 + (lane >> 4) * 4);
+                        const unsigned as = sm.a_scale[term][part][m + group + (lane & 1) * 8];
+                        #pragma unroll
+                        for (int ni = 0; ni < kWN; ++ni) {
+                            mma_nvfp4(c[mi][ni], av, bv[ni], as, bs[ni]);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (has_next) {
+            __syncthreads();
+            #pragma unroll
+            for (int s = 0; s < ASteps; ++s) {
+                const int idx = tid + s * Threads;
+                if (idx < ATotal) {
+                    const int part = idx % kBK;
+                    const int tmp = idx / kBK;
+                    const int m = tmp % BM;
+                    const int term = tmp / BM;
+                    store_a_smem<BM, BN, Scaled>(sm, reg_a[s], term, m, part);
+                }
+            }
+            #pragma unroll
+            for (int s = 0; s < BSteps; ++s) {
+                const int idx = tid + s * Threads;
+                if (idx < BTotal) {
+                    const int part = idx % kBK;
+                    const int n = idx / kBK;
+                    store_b_smem<BM, BN, Scaled>(sm, reg_b[s], n, part);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (int mi = 0; mi < WM; ++mi) {
+        const int r0 = wm + 16 * mi + group;
+        const int r1 = r0 + 8;
+        const int32_t out0 = sm.out_rows[r0];
+        const int32_t out1 = sm.out_rows[r1];
+        const float ag0 = sm.act_g[r0];
+        const float ag1 = sm.act_g[r1];
+        #pragma unroll
+        for (int ni = 0; ni < kWN; ++ni) {
+            const int n_rel = wn + 8 * ni + 2 * word;
+            const int col = n0 + n_rel;
+            const float4 v = c[mi][ni];
+            if (out0 >= 0) {
+                float* yp0 = y + static_cast<int64_t>(out0) * m_stride_y + col;
+                if constexpr (ScatterAdd) {
+                    if (col < N) atomicAdd(yp0, v.x * ag0);
+                    if (col + 1 < N) atomicAdd(yp0 + 1, v.y * ag0);
+                } else if (col + 1 < N) {
+                    if (reinterpret_cast<uintptr_t>(yp0) % alignof(float2) == 0)
+                        *reinterpret_cast<float2*>(yp0) = make_float2(v.x * ag0, v.y * ag0);
+                    else { yp0[0] = v.x * ag0; yp0[1] = v.y * ag0; }
+                } else if (col < N) {
+                    yp0[0] = v.x * ag0;
+                }
+            }
+            if (out1 >= 0) {
+                float* yp1 = y + static_cast<int64_t>(out1) * m_stride_y + col;
+                if constexpr (ScatterAdd) {
+                    if (col < N) atomicAdd(yp1, v.z * ag1);
+                    if (col + 1 < N) atomicAdd(yp1 + 1, v.w * ag1);
+                } else if (col + 1 < N) {
+                    if (reinterpret_cast<uintptr_t>(yp1) % alignof(float2) == 0)
+                        *reinterpret_cast<float2*>(yp1) = make_float2(v.z * ag1, v.w * ag1);
+                    else { yp1[0] = v.z * ag1; yp1[1] = v.w * ag1; }
+                } else if (col < N) {
+                    yp1[0] = v.z * ag1;
+                }
+            }
+        }
+    }
+}
+
+}  // namespace
+
+size_t act_bytes(int rows, int K) {
+    if (rows <= 0 || K <= 0 || K % kBlockElems != 0) return 0;
+    const size_t groups = static_cast<size_t>(K / kBlockElems);
+    const size_t r = static_cast<size_t>(rows);
+    const size_t words_bytes = align256(r * groups * 8 * sizeof(uint32_t));
+    const size_t scales_bytes = align256(r * groups * sizeof(uint32_t));
+    const size_t globals_bytes = align256(r * sizeof(float));
+    return 2 * words_bytes + 2 * scales_bytes + globals_bytes;
+}
+
+void quantize_f32(const float* x, const float* norm_w, float eps, void* act_buf,
+                  int rows, int K, cudaStream_t stream) {
+    if (rows <= 0) return;
+    if (K <= 0 || K % kBlockElems != 0)
+        throw std::invalid_argument("nvfp4_sm120::quantize_f32 requires K divisible by 64");
+    const auto dst = make_act_layout(act_buf, rows, K);
+    constexpr int warps = 4;
+    const int grid = (rows + warps - 1) / warps;
+    if (norm_w)
+        k_quantize_nvfp4_act2<false, false, true><<<grid, warps * 32, 0, stream>>>(x, norm_w, eps, dst, rows, K);
+    else
+        k_quantize_nvfp4_act2<false, false, false><<<grid, warps * 32, 0, stream>>>(x, nullptr, eps, dst, rows, K);
+}
+
+void swiglu_quantize_f32(const float* gate_up, void* act_buf, int rows, int inter,
+                         bool geglu, cudaStream_t stream) {
+    if (rows <= 0) return;
+    if (inter <= 0 || inter % kBlockElems != 0)
+        throw std::invalid_argument("nvfp4_sm120::swiglu_quantize_f32 requires inter divisible by 64");
+    const auto dst = make_act_layout(act_buf, rows, inter);
+    constexpr int warps = 4;
+    const int grid = (rows + warps - 1) / warps;
+    if (geglu)
+        k_quantize_nvfp4_act2<true, true, false><<<grid, warps * 32, 0, stream>>>(gate_up, nullptr, 0.0f, dst, rows, inter);
+    else
+        k_quantize_nvfp4_act2<true, false, false><<<grid, warps * 32, 0, stream>>>(gate_up, nullptr, 0.0f, dst, rows, inter);
+}
+
+void gemm_dense(const void* act_buf, const void* w, DType w_dtype, float* y,
+                int M, int N, int K, cudaStream_t stream) {
+    if (M <= 0 || N <= 0) return;
+    const auto act = make_act_layout(const_cast<void*>(act_buf), M, K);
+    const auto* wb = static_cast<const uint8_t*>(w);
+    const bool scaled = w_dtype == DType::NVFP4_SCALED;
+    if (M >= 64) {
+        const dim3 grid((N + 127) / 128, (M + 63) / 64);
+        if (scaled)
+            k_nvfp4_sm120_gemm<64, 128, 2, 256, true, false><<<grid, 256, 0, stream>>>(
+                act, wb, y, M, N, K, nullptr, nullptr, nullptr, 1, N, nullptr, 1);
+        else
+            k_nvfp4_sm120_gemm<64, 128, 2, 256, false, false><<<grid, 256, 0, stream>>>(
+                act, wb, y, M, N, K, nullptr, nullptr, nullptr, 1, N, nullptr, 1);
+    } else if (M >= 32) {
+        const dim3 grid((N + 127) / 128, (M + 31) / 32);
+        if (scaled)
+            k_nvfp4_sm120_gemm<32, 128, 1, 256, true, false><<<grid, 256, 0, stream>>>(
+                act, wb, y, M, N, K, nullptr, nullptr, nullptr, 1, N, nullptr, 1);
+        else
+            k_nvfp4_sm120_gemm<32, 128, 1, 256, false, false><<<grid, 256, 0, stream>>>(
+                act, wb, y, M, N, K, nullptr, nullptr, nullptr, 1, N, nullptr, 1);
+    } else {
+        const dim3 grid((N + 127) / 128, (M + 15) / 16);
+        if (scaled)
+            k_nvfp4_sm120_gemm<16, 128, 1, 128, true, false><<<grid, 128, 0, stream>>>(
+                act, wb, y, M, N, K, nullptr, nullptr, nullptr, 1, N, nullptr, 1);
+        else
+            k_nvfp4_sm120_gemm<16, 128, 1, 128, false, false><<<grid, 128, 0, stream>>>(
+                act, wb, y, M, N, K, nullptr, nullptr, nullptr, 1, N, nullptr, 1);
+    }
+}
+
+void gemm_grouped_moe(const void* act_buf, int act_rows, const Tensor& w, float* y,
+                      const MoeExpertTile* tiles, const int* tile_count, const int32_t* order,
+                      int tile_rows, int tile_capacity, int N, int K,
+                      int input_divisor, int output_stride, cudaStream_t stream,
+                      const float* scatter_weights, int scatter_divisor) {
+    if (tile_capacity <= 0 || N <= 0 || act_rows <= 0) return;
+    const auto act = make_act_layout(const_cast<void*>(act_buf), act_rows, K);
+    const auto* wb = w.ptr<uint8_t>();
+    const bool scaled = w.dtype == DType::NVFP4_SCALED;
+    const bool scatter = scatter_weights != nullptr;
+    const dim3 grid(static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>(tile_capacity));
+    auto launch = [&]<int BM, int Threads>() {
+        if (scatter) {
+            if (scaled)
+                k_nvfp4_sm120_gemm<BM, 128, 1, Threads, true, true, true><<<grid, Threads, 0, stream>>>(
+                    act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride,
+                    scatter_weights, scatter_divisor);
+            else
+                k_nvfp4_sm120_gemm<BM, 128, 1, Threads, false, true, true><<<grid, Threads, 0, stream>>>(
+                    act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride,
+                    scatter_weights, scatter_divisor);
+        } else {
+            if (scaled)
+                k_nvfp4_sm120_gemm<BM, 128, 1, Threads, true, true, false><<<grid, Threads, 0, stream>>>(
+                    act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride, nullptr, 1);
+            else
+                k_nvfp4_sm120_gemm<BM, 128, 1, Threads, false, true, false><<<grid, Threads, 0, stream>>>(
+                    act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride, nullptr, 1);
+        }
+    };
+    if (tile_rows == 32) launch.template operator()<32, 256>();
+    else launch.template operator()<16, 128>();
+}
+
+}  // namespace nvfp4_sm120
 }  // namespace fusionrt::cuda_ops

@@ -440,6 +440,122 @@ inline void test_qwen4exp_ops() {
                 }
             }
         }
+        // Verify multi-block warp scoring + radix Top-K + Split-K grouped sparse GQA at Qwen4-like dimensions.
+        {
+            auto rewind = ctx.scratch_arena().scoped_rewind();
+            auto& arena = ctx.scratch_arena();
+            const int M2 = 2, qh2 = 16, kvh2 = 2, hd2 = 256;
+            const int ih2 = 4, id2 = 128, tk2 = 128, blks2 = 260, kvl2 = 1044, sp2 = 1040;
+            HostTensor h_idxq = rand_f32({M2, ih2, id2}, rng, 0.25f);
+            HostTensor h_pooled = rand_f32({blks2, id2}, rng, 0.25f);
+            HostTensor h_q = rand_f32({M2, qh2, hd2}, rng, 0.2f);
+            HostTensor h_K = rand_f32({kvl2, kvh2, hd2}, rng, 0.2f);
+            HostTensor h_V = rand_f32({kvl2, kvh2, hd2}, rng, 0.2f);
+            Tensor d_idxq = ctx.upload(h_idxq, false);
+            Tensor d_pooled = ctx.upload(h_pooled, false);
+            Tensor d_topk = arena.alloc_tensor({M2, tk2}, DType::I32);
+            Tensor d_scores = arena.alloc_tensor({M2, blks2}, DType::F32);
+            cuda_ops::qsa_indexer_topk_f32(d_idxq.ptr<float>(), d_pooled.ptr<float>(), d_topk.ptr<int32_t>(),
+                                           M2, ih2, id2, blks2, sp2, tk2, 0.088388f,
+                                           ctx.stream(), false, d_scores.ptr<float>());
+            HostTensor got_topk = ctx.download(d_topk);
+            auto ref_topk = topk_ref(h_idxq.data<float>(), h_pooled.data<float>(), M2, ih2, id2,
+                                     blks2, sp2, tk2, 0.088388f);
+            for (int i = 0; i < M2 * tk2; ++i) {
+                check(got_topk.data<int32_t>()[i] == ref_topk[static_cast<size_t>(i)],
+                      "QSA radix topk mismatch at " + std::to_string(i));
+            }
+
+            auto cache = make_cuda_kv_view(arena, DType::F16, kvl2, kvh2, hd2);
+            CudaKvPool pool;
+            CudaKvPool::Table table;
+            pool.ensure(ctx, std::span(&cache, 1), table, 0, kvl2);
+            Tensor d_K = ctx.upload(h_K, false);
+            Tensor d_V = ctx.upload(h_V, false);
+            Tensor d_q = ctx.upload(h_q, false);
+            Tensor d_out = arena.alloc_tensor({M2, qh2, hd2}, DType::F32);
+            const size_t split_floats = cuda_ops::qsa_sparse_gqa_split_floats(M2, qh2, kvh2, hd2, tk2);
+            check(split_floats > 0, "Expected Split-K scratch for QSA large top_k test");
+            Tensor d_split = arena.alloc_tensor({static_cast<int64_t>(split_floats)}, DType::F32);
+            cuda_ops::batched_qk_norm_rope_kv_append_f32(
+                nullptr, d_K.ptr<float>(), d_V.ptr<float>(), nullptr, nullptr, nullptr, nullptr,
+                kvl2, 0, kvh2, hd2, 0, 0, kvl2, 1000000.0f, 1e-6f, true,
+                ctx.stream(), 0, kvh2 * hd2, kvh2 * hd2, nullptr, DType::F16, cache, false);
+            cuda_ops::qsa_sparse_gqa_f32(d_q.ptr<float>(), nullptr, nullptr, cache, d_topk.ptr<int32_t>(),
+                                         d_out.ptr<float>(), M2, qh2, kvh2, hd2, tk2, sp2,
+                                         1.0f / std::sqrt(static_cast<float>(hd2)), ctx.stream(),
+                                         d_split.ptr<float>(), split_floats);
+            ctx.synchronize();
+            std::vector<double> Kd(static_cast<size_t>(kvl2) * kvh2 * hd2);
+            std::vector<double> Vd(static_cast<size_t>(kvl2) * kvh2 * hd2);
+            for (size_t i = 0; i < Kd.size(); ++i) {
+                Kd[i] = static_cast<double>(fp16_to_fp32(fp32_to_fp16(h_K.data<float>()[i])));
+                Vd[i] = static_cast<double>(fp16_to_fp32(fp32_to_fp16(h_V.data<float>()[i])));
+            }
+            auto gqa_expected = gqa_ref(h_q.data<float>(), Kd, Vd, got_topk.data<int32_t>(), M2, qh2, kvh2,
+                                        hd2, tk2, sp2, 1.0f / std::sqrt(static_cast<float>(hd2)));
+            HostTensor got_out = ctx.download(d_out);
+            std::vector<float> got_vec(got_out.data<float>(),
+                                       got_out.data<float>() + static_cast<size_t>(M2) * qh2 * hd2);
+            expect_close(got_vec, gqa_expected, 0.0, 2e-3, "QSA Split-K paged F16 GQA");
+        }
+        // Verify MMA sparse GQA on paged Q8_0 at Qwen4-like prefill scale (M=64, pos>=2048, top_k=512, hd=256)
+        // and HD=128 parity.
+        for (int hd_case : {128, 256}) {
+            auto rewind = ctx.scratch_arena().scoped_rewind();
+            auto& arena = ctx.scratch_arena();
+            const int M3 = (hd_case == 256) ? 32 : 8;
+            const int qh3 = (hd_case == 256) ? 32 : 16;
+            const int kvh3 = 2;
+            const int tk3 = (hd_case == 256) ? 512 : 128;
+            const int sp3 = (hd_case == 256) ? 2048 : 512;
+            const int kvl3 = sp3 + M3;
+            const int blks3 = kvl3 / kQsaBlockTokens;
+            HostTensor h_q = rand_f32({M3, qh3, hd_case}, rng, 0.2f);
+            HostTensor h_K = rand_f32({kvl3, kvh3, hd_case}, rng, 0.2f);
+            HostTensor h_V = rand_f32({kvl3, kvh3, hd_case}, rng, 0.2f);
+            HostTensor h_topk({M3, tk3}, DType::I32);
+            for (int m = 0; m < M3; ++m) {
+                const int elig = (sp3 + m) / kQsaBlockTokens;
+                for (int k = 0; k < tk3; ++k) {
+                    h_topk.data<int32_t>()[static_cast<size_t>(m) * tk3 + k] =
+                        (elig > 0) ? static_cast<int32_t>((static_cast<size_t>(k) * 7 + m * 3) % std::min(elig, blks3)) : -1;
+                }
+            }
+            auto cache = make_cuda_kv_view(arena, DType::Q8_0, kvl3, kvh3, hd_case);
+            CudaKvPool pool;
+            CudaKvPool::Table table;
+            pool.ensure(ctx, std::span(&cache, 1), table, 0, kvl3);
+            Tensor d_K = ctx.upload(h_K, false);
+            Tensor d_V = ctx.upload(h_V, false);
+            Tensor d_q = ctx.upload(h_q, false);
+            Tensor d_topk = ctx.upload(h_topk, false);
+            Tensor d_out = arena.alloc_tensor({M3, qh3, hd_case}, DType::F32);
+            const size_t split_floats = cuda_ops::qsa_sparse_gqa_split_floats(M3, qh3, kvh3, hd_case, tk3);
+            Tensor d_split = split_floats ? arena.alloc_tensor({static_cast<int64_t>(split_floats)}, DType::F32) : Tensor{};
+            cuda_ops::batched_qk_norm_rope_kv_append_f32(
+                nullptr, d_K.ptr<float>(), d_V.ptr<float>(), nullptr, nullptr, nullptr, nullptr,
+                kvl3, 0, kvh3, hd_case, 0, 0, kvl3, 1000000.0f, 1e-6f, true,
+                ctx.stream(), 0, kvh3 * hd_case, kvh3 * hd_case, nullptr, DType::Q8_0, cache, false);
+            cuda_ops::qsa_sparse_gqa_f32(d_q.ptr<float>(), nullptr, nullptr, cache, d_topk.ptr<int32_t>(),
+                                         d_out.ptr<float>(), M3, qh3, kvh3, hd_case, tk3, sp3,
+                                         1.0f / std::sqrt(static_cast<float>(hd_case)), ctx.stream(),
+                                         d_split.data ? d_split.ptr<float>() : nullptr, split_floats);
+            ctx.synchronize();
+            std::vector<double> Kd(static_cast<size_t>(kvl3) * kvh3 * hd_case);
+            std::vector<double> Vd(static_cast<size_t>(kvl3) * kvh3 * hd_case);
+            for (size_t i = 0; i < Kd.size(); ++i) {
+                Kd[i] = static_cast<double>(h_K.data<float>()[i]);
+                Vd[i] = static_cast<double>(h_V.data<float>()[i]);
+            }
+            auto gqa_expected = gqa_ref(h_q.data<float>(), Kd, Vd, h_topk.data<int32_t>(), M3, qh3, kvh3,
+                                        hd_case, tk3, sp3, 1.0f / std::sqrt(static_cast<float>(hd_case)));
+            HostTensor got_out = ctx.download(d_out);
+            std::vector<float> got_vec(got_out.data<float>(),
+                                       got_out.data<float>() + static_cast<size_t>(M3) * qh3 * hd_case);
+            expect_close(got_vec, gqa_expected, 0.0, 1e-2,
+                         "QSA MMA paged Q8_0 GQA hd=" + std::to_string(hd_case));
+        }
     }
     std::cout << "  [PASS] QSA pooling + shared indexer Top-K + sparse GQA (contiguous F32 and paged F16)\n";
     std::cout << "Qwen4Exp ops differential tests passed.\n";

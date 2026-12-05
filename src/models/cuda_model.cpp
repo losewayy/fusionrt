@@ -54,6 +54,11 @@ void FusionModel::init_synthetic(CudaContext& ctx, uint64_t seed) {
     if (cuda_context_id_) require_cuda_context(ctx);
     const auto runtime = ctx.lock_runtime();
     const auto device = ctx.activate();
+    if (sleep_scratch_bytes_ > 0 && ctx.scratch_arena().capacity() == 0) {
+        ctx.scratch_arena().init(sleep_scratch_bytes_);
+    }
+    cuda_sleeping_ = false;
+    sleep_scratch_bytes_ = 0;
     weights_->init_synthetic(ctx, seed, load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
 }
 
@@ -67,6 +72,11 @@ bool FusionModel::load_gguf(CudaContext& ctx, const std::string& path, std::stri
         return false;
     }
     const auto device = ctx.activate();
+    if (sleep_scratch_bytes_ > 0 && ctx.scratch_arena().capacity() == 0) {
+        ctx.scratch_arena().init(sleep_scratch_bytes_);
+    }
+    cuda_sleeping_ = false;
+    sleep_scratch_bytes_ = 0;
     auto settings = sessions_->load_settings();
     settings.attached_device_bytes = attached_device_bytes;
     settings.attached_resident_device_bytes = attached_resident_device_bytes;
@@ -84,11 +94,83 @@ bool FusionModel::load_safetensors(CudaContext& ctx, const std::string& path, st
         return false;
     }
     const auto device = ctx.activate();
+    if (sleep_scratch_bytes_ > 0 && ctx.scratch_arena().capacity() == 0) {
+        ctx.scratch_arena().init(sleep_scratch_bytes_);
+    }
+    cuda_sleeping_ = false;
+    sleep_scratch_bytes_ = 0;
     auto settings = sessions_->load_settings();
     settings.attached_device_bytes = attached_device_bytes;
     settings.attached_resident_device_bytes = attached_resident_device_bytes;
     return weights_->load_safetensors(ctx, path, err, context, settings,
                                       load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
+}
+
+bool FusionModel::cuda_is_loaded() const {
+    const std::lock_guard lock(cuda_mutex_);
+    return cuda_context_id_ != 0 && sessions_->initialized();
+}
+
+bool FusionModel::cuda_is_sleeping() const {
+    const std::lock_guard lock(cuda_mutex_);
+    return cuda_context_id_ != 0 && sessions_->initialized() && cuda_sleeping_;
+}
+
+void FusionModel::sleep_cuda(CudaContext& ctx) {
+    const std::lock_guard lock(cuda_mutex_);
+    sessions_->require_no_leases();
+    if (cuda_context_id_ == 0 || !sessions_->initialized() || cuda_sleeping_) return;
+    require_cuda_context(ctx);
+    const auto runtime = ctx.lock_runtime();
+    const auto device = ctx.activate();
+    executor_->invalidate_capture();
+    executor_->reset_decode_batch_workspace();
+    sessions_->sleep_idle(ctx, weights_->borrowable_experts());
+    if (ctx.scratch_arena().capacity() > 0) {
+        sleep_scratch_bytes_ = ctx.scratch_arena().capacity();
+        ctx.scratch_arena().release();
+    }
+    cuda_sleeping_ = true;
+}
+
+bool FusionModel::wake_cuda(CudaContext& ctx) {
+    const std::lock_guard lock(cuda_mutex_);
+    if (cuda_context_id_ == 0 || !sessions_->initialized()) return false;
+    if (!cuda_sleeping_) return true;
+    require_cuda_context(ctx);
+    const auto runtime = ctx.lock_runtime();
+    const auto device = ctx.activate();
+    if (sleep_scratch_bytes_ > 0 && ctx.scratch_arena().capacity() == 0) {
+        ctx.scratch_arena().init(sleep_scratch_bytes_);
+    }
+    sleep_scratch_bytes_ = 0;
+    cuda_sleeping_ = false;
+    return true;
+}
+
+void FusionModel::unload_cuda(CudaContext& ctx) {
+    const std::lock_guard lock(cuda_mutex_);
+    sessions_->require_no_leases();
+    if (cuda_context_id_ == 0) {
+        cuda_sleeping_ = false;
+        sleep_scratch_bytes_ = 0;
+        return;
+    }
+    require_cuda_context(ctx);
+    const auto runtime = ctx.lock_runtime();
+    const auto device = ctx.activate();
+    ctx.synchronize();
+    executor_->invalidate_capture();
+    executor_->reset_decode_batch_workspace();
+    sessions_->release_cuda_sessions();
+    weights_->release(ctx);
+    if (ctx.scratch_arena().capacity() > 0 && sleep_scratch_bytes_ == 0) {
+        sleep_scratch_bytes_ = ctx.scratch_arena().capacity();
+    }
+    ctx.scratch_arena().release();
+    cuda_context_id_ = 0;
+    cuda_driver_context_ = nullptr;
+    cuda_sleeping_ = false;
 }
 
 void FusionModel::set_num_slots(int n) {

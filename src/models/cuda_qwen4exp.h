@@ -25,8 +25,8 @@ struct Qwen4ExpReplay {
     void fold(CudaContext& ctx, const CudaModelWeights& weights, CudaQwen4ExpState& state, int columns) const;
 };
 
-// Per-layer split CUDA Graph cache for M=1 qwen4exp decode (pre-MoE per layer,
-// QSA post-attention/pre-MoE, and final HC + LM head tail).
+// Per-layer split CUDA Graph cache for M=1..9 qwen4exp decode/verify
+// (pre-MoE per layer, QSA post-attention/pre-MoE, and final HC + LM head tail).
 struct Qwen4ExpGraphCache {
     struct Key {
         const void* tok_embd = nullptr;
@@ -39,9 +39,16 @@ struct Qwen4ExpGraphCache {
         const void* nextn_out = nullptr;
         const void* ple_conv = nullptr;
         const void* gdn_first = nullptr;
+        const void* ple_norm_record = nullptr;
+        const void* gdn_replay = nullptr;
+        const void* q4_replay = nullptr;
         size_t scratch_offset = 0;
         bool use_fused = true;
         bool compute_logits = true;
+        bool all_logits = false;
+        bool verify = false;
+        bool moe_fused = false;
+        int M = 1;
         int num_layers = 0;
 
         bool operator==(const Key& o) const = default;
@@ -52,14 +59,53 @@ struct Qwen4ExpGraphCache {
     bool capture_failed = false;
     std::vector<std::unique_ptr<CudaGraphExec>> pre_attn;
     std::vector<std::unique_ptr<CudaGraphExec>> qsa_post_attn;
+    std::vector<std::unique_ptr<CudaGraphExec>> fused_segments;
     std::unique_ptr<CudaGraphExec> tail;
 
     void reset() {
         for (auto& g : pre_attn) if (g) g->reset();
         for (auto& g : qsa_post_attn) if (g) g->reset();
+        for (auto& g : fused_segments) if (g) g->reset();
         if (tail) tail->reset();
         pre_attn.clear();
         qsa_post_attn.clear();
+        fused_segments.clear();
+        tail.reset();
+        initialized = false;
+    }
+};
+
+// Split CUDA Graph cache for the M=1 Qwen4Exp MTP draft step (layer blk.num_layers):
+// captures project+hc_attn before QSA, hc_post+hc_ffn after QSA, and final head tail after MoE.
+struct Qwen4ExpMtpGraphCache {
+    struct Key {
+        const void* tok_id = nullptr;
+        const void* seed_hc = nullptr;
+        const void* next_hidden_out = nullptr;
+        const void* logits = nullptr;
+        const void* res_hc = nullptr;
+        const void* mixed = nullptr;
+        const void* block_out = nullptr;
+        const void* inject = nullptr;
+        size_t scratch_offset = 0;
+        bool use_fused = true;
+
+        bool operator==(const Key& o) const = default;
+    };
+
+    Key key{};
+    bool initialized = false;
+    bool capture_failed = false;
+    std::unique_ptr<CudaGraphExec> pre_attn;
+    std::unique_ptr<CudaGraphExec> post_attn;
+    std::unique_ptr<CudaGraphExec> tail;
+
+    void reset() {
+        if (pre_attn) pre_attn->reset();
+        if (post_attn) post_attn->reset();
+        if (tail) tail->reset();
+        pre_attn.reset();
+        post_attn.reset();
         tail.reset();
         initialized = false;
     }
@@ -91,7 +137,7 @@ void execute_qwen4exp_mtp_step_cuda(
     CudaContext& ctx, const CudaModelWeights& weights, CudaQwen4ExpState& q4_state,
     const std::vector<CudaKvView>& kv_states, const Tensor& tok_id_dev,
     const float* seed_hc, float* next_hidden_out, Tensor& logits_buf,
-    int position, bool use_draft_hidden, bool use_fused);
+    int position, bool use_draft_hidden, bool use_fused, bool use_graph = false);
 
 }  // namespace fusionrt
 #endif

@@ -791,6 +791,43 @@ __device__ __forceinline__ unsigned iq4_lookup_word(unsigned indices) {
     return (first & ~mask) | (second & mask);
 }
 
+template <DType Format, class W, int BN, int BK, int Threads>
+__device__ __forceinline__ void load_nvfp4_tile(const W* w, typename WeightTileCodec<W>::template Tile<BN, BK>& ws,
+                                                int n0, int N, int K, int kb) {
+    static_assert(Format == DType::NVFP4 || Format == DType::NVFP4_SCALED);
+    static_assert(BK % 2 == 0);
+    constexpr int blocks_per_tile = BK / 2;
+    const int word = threadIdx.x % 8;
+    const int stride = K / 64;
+    for (int n = threadIdx.x / 8; n < BN; n += Threads / 8) {
+        const auto* row = w + static_cast<int64_t>(n0 + min(n, N - 1 - n0)) * stride + kb / 2;
+        #pragma unroll
+        for (int blk = 0; blk < blocks_per_tile; ++blk) {
+            const auto* src = reinterpret_cast<const unsigned*>(row[blk].packed);
+            const unsigned v = __ldg(src + 1 + word);
+            auto decode_nibs = [](unsigned nibs) -> unsigned {
+                const unsigned sel = (nibs & 0x07u) | ((nibs >> 4) & 0x0070u) |
+                                     ((nibs >> 8) & 0x0700u) | ((nibs >> 12) & 0x7000u);
+                const unsigned pos = __byte_perm(0x03020100u, 0x0c080604u, sel);
+                const unsigned neg = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, sel);
+                const unsigned mask = ((nibs >> 3) & 0x01010101u) * 255u;
+                return (pos & ~mask) | (neg & mask);
+            };
+            const int seg = (blk * 2 + word / 4) * 2 + (word / 2) % 2;
+            ws.segment(n, seg)[word % 2] = decode_nibs(v & 0x0f0f0f0fu);
+            ws.segment(n, seg)[word % 2 + 2] = decode_nibs((v >> 4) & 0x0f0f0f0fu);
+            if (word < 2) {
+                const unsigned sc = __ldg(src);
+                const float gs = (Format == DType::NVFP4_SCALED)
+                    ? __ldg(reinterpret_cast<const float*>(src + 9)) : 1.0f;
+                const float lo = codec_detail::nvfp4_scale(static_cast<uint8_t>(sc >> (16 * word))) * gs;
+                const float hi = codec_detail::nvfp4_scale(static_cast<uint8_t>(sc >> (16 * word + 8))) * gs;
+                ws.set_scale(blk * 2 + word, n, lo, hi);
+            }
+        }
+    }
+}
+
 template <class W, int BN, int BK, int Threads>
 __device__ __forceinline__ void load_codec_tile(const W* w, typename WeightTileCodec<W>::template Tile<BN, BK>& ws,
                                                int n0, int N, int K, int kb) {
@@ -908,6 +945,11 @@ __device__ __forceinline__ void load_mmq_tile(
         if constexpr (BK == 4 && (std::is_same_v<typename W::Codec, IntegerWeightBasis<DType::Q2_K>> ||
                                   std::is_same_v<typename W::Codec, WeightCodec<DType::Q3_K>>)) {
             load_subbyte_k_tile<W, BN, Threads>(w, ws, n0, N, K, kb);
+        } else if constexpr (BK % 2 == 0 && (std::is_same_v<typename W::Codec, WeightCodec<DType::NVFP4>> ||
+                                              std::is_same_v<typename W::Codec, WeightCodec<DType::NVFP4_SCALED>>)) {
+            constexpr DType nv_fmt = std::is_same_v<typename W::Codec, WeightCodec<DType::NVFP4_SCALED>>
+                ? DType::NVFP4_SCALED : DType::NVFP4;
+            load_nvfp4_tile<nv_fmt, W, BN, BK, Threads>(w, ws, n0, N, K, kb);
         } else if constexpr (iq_basis::supported<Codec::iq_format>) {
             load_iq_codec_tile<Codec::iq_format, W, BN, BK, Threads>(w, ws, n0, N, K, kb);
         } else {

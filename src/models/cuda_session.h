@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include "fusionrt/model_types.h"
 #include "cuda_prefix.h"
 
@@ -16,12 +17,14 @@ struct CudaQsaIndexerState {
 };
 
 struct Qwen4ExpGraphCache;
+struct Qwen4ExpMtpGraphCache;
 
 struct CudaQwen4ExpState {
     Tensor ple_conv_state;               // [(K-1)*D, hc*H] F32 (aliased inside gdn_data)
     std::vector<int32_t> ple_prev_tokens; // trailing (ngram_size - 1) tokens in oldest-first order
     std::vector<CudaQsaIndexerState> qsa;
-    std::shared_ptr<Qwen4ExpGraphCache> graph_cache;
+    std::array<std::shared_ptr<Qwen4ExpGraphCache>, 10> graph_caches;
+    std::shared_ptr<Qwen4ExpMtpGraphCache> mtp_graph_cache;
 };
 
 class CudaSessionManager {
@@ -38,6 +41,7 @@ public:
     void configure_placement(DType, CudaPlacementCommitment);
     void start_sessions(DType, size_t slab_count);
     void release_cuda_sessions();
+    void sleep_idle(CudaContext&, std::span<CudaSparseMoELayer>);
     void set_kv_vram_budget_bytes(size_t bytes) {
         cuda_kv_pool_.set_kv_vram_budget_bytes(bytes);
         requested_kv_budget_ = bytes;

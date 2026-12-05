@@ -221,6 +221,10 @@ __m128i basis16(const uint8_t* w, int first) {
         const auto packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + offset));
         const auto indices = _mm_and_si128(first % 32 ? _mm_srli_epi16(packed, 4) : packed, _mm_set1_epi8(15));
         return _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(Basis::nibble_grid())), indices);
+    } else if constexpr (Type == DType::NVFP4 || Type == DType::NVFP4_SCALED) {
+        const auto p8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(w + 4 + (first / 2)));
+        const auto indices = _mm_and_si128(_mm_unpacklo_epi64(p8, _mm_srli_epi16(p8, 4)), _mm_set1_epi8(15));
+        return _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(codec_detail::kvalues_fp4)), indices);
     } else {
         const int word = first / 4;
         return _mm_setr_epi32(static_cast<int32_t>(Basis::decode_word(w, word)),

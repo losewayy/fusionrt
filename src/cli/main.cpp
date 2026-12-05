@@ -15,6 +15,7 @@
 #include "../core/moe_residency.h"
 #include "../models/cuda_placement.h"
 #include "../models/cuda_moe_window.h"
+#include "../models/model_loader.h"
 #endif
 #ifdef FUSIONRT_ENABLE_VULKAN
 #include "fusionrt/vulkan_backend.h"
@@ -41,6 +42,17 @@ using namespace fusionrt;
 using fusionrt::cli::parse_integer;
 
 namespace {
+
+double parse_nonnegative_seconds(std::string_view option, std::string_view value) {
+    if (value.empty()) throw std::invalid_argument("Invalid number for " + std::string(option) + ": empty");
+    std::string raw(value);
+    size_t idx = 0;
+    const double seconds = std::stod(raw, &idx);
+    if (idx != raw.size() || !std::isfinite(seconds) || seconds < 0.0) {
+        throw std::invalid_argument("Expected non-negative number for " + std::string(option) + ": " + raw);
+    }
+    return seconds;
+}
 
 void print_usage(std::string_view command = {}) {
     const auto show = [&](std::string_view name) { return command.empty() || command == name; };
@@ -70,6 +82,7 @@ void print_usage(std::string_view command = {}) {
     if (show("serve")) std::cout << "fusionrt serve --model PATH [--host HOST] [--port N] [--max-seq N] [--slots N]\n"
         << "  [--backend cuda|vulkan] [--vk-device N] [--mmproj GGUF|--no-mmproj] [--image PATH]...\n"
         << "  CUDA: [--graph|--no-graph] [--block-diffusion] [--trace-moe-routes FILE]\n"
+        << "        [--lazy] [--idle-sleep SEC] [--idle-unload SEC]\n"
         << "  CUDA GGUF: [--preflight] (report planned placement as JSON)\n"
         << placement << vulkan << elastic << speculative;
     if (show("inspect")) std::cout << "fusionrt inspect --model PATH [--max-seq N] [--device-memory [--mmproj GGUF|--no-mmproj]]\n"
@@ -408,11 +421,25 @@ void load_tokenizer(BpeTokenizer& tok, const std::string& model_path, int* conte
     }
     const auto model = utf8_path(model_path);
     std::error_code ec;
-    const auto path = ((std::filesystem::is_directory(model, ec) ? model : model.parent_path()) / "tokenizer.json").u8string();
-    const std::string expected(path.begin(), path.end());
-    if (tok.load_from_json(expected, &error)) return;
+    const auto dir = std::filesystem::is_directory(model, ec) ? model : model.parent_path();
+    const std::array<std::filesystem::path, 2> candidates = {
+        dir / "tokenizer.json",
+        dir / "tokenizer-compat" / "tokenizer.json",
+    };
+    std::string first_expected;
+    for (const auto& candidate : candidates) {
+        if (first_expected.empty()) {
+            const auto u8 = candidate.u8string();
+            first_expected.assign(u8.begin(), u8.end());
+        }
+        ec.clear();
+        if (!std::filesystem::is_regular_file(candidate, ec)) continue;
+        const auto u8 = candidate.u8string();
+        const std::string path(u8.begin(), u8.end());
+        if (tok.load_from_json(path, &error)) return;
+    }
     if (error.empty()) error = "expected a supported model.vocab object";
-    throw std::runtime_error("Cannot load tokenizer at " + expected + ": " + error);
+    throw std::runtime_error("Cannot load tokenizer at " + first_expected + ": " + error);
 }
 
 std::vector<Image> load_images(const std::vector<std::string>& paths) {
@@ -498,8 +525,11 @@ bool cuda_moe_has_cold(const FusionModel& model) {
 // model has no cold experts / no elastic window.
 int cuda_moe_auto_ubatch(CudaContext& ctx, const FusionModel& model, int max_seq) {
     if (!cuda_moe_has_cold(model)) return 0;
+    bool has_pool = false;
+    for (const auto& layer : model.moe_layers())
+        if (layer.global_pool) { has_pool = true; break; }
     auto* window = ctx.moe_window();
-    if (!window || !window->enabled()) return 0;
+    if (!has_pool && (!window || !window->enabled())) return 0;
     size_t max_missing = 0;
     for (const auto& layer : model.moe_layers()) {
         const int cold = layer.cfg.num_experts - layer.cfg.gpu_resident_experts;
@@ -622,7 +652,8 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     std::optional<int> vk_device;
     std::optional<bool> graph;
     bool inspect_device = false, kv_dtype_specified = false, block_diffusion = false;
-    bool no_mmproj = false, preflight = false;
+    bool no_mmproj = false, preflight = false, lazy = false;
+    double idle_sleep = 0.0, idle_unload = 0.0;
     [[maybe_unused]] bool elastic_vram = true;
     SamplingParams sampling;
     sampling.temperature = 0.7f;
@@ -657,6 +688,10 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         }
         if (cmd == "serve" && arg == "--preflight") {
             preflight = true;
+            continue;
+        }
+        if (cmd == "serve" && arg == "--lazy") {
+            lazy = true;
             continue;
         }
         if (cmd == "serve" && arg == "--spec-mtp") {
@@ -697,6 +732,8 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             slots = parse_integer(arg, value);
             if (slots < 1) throw std::invalid_argument("Expected --slots >= 1");
         }
+        else if (cmd == "serve" && arg == "--idle-sleep") idle_sleep = parse_nonnegative_seconds(arg, value);
+        else if (cmd == "serve" && arg == "--idle-unload") idle_unload = parse_nonnegative_seconds(arg, value);
         else if (cmd == "chat" && arg == "--system") system = value;
         else if (cmd == "chat" && arg == "--max-tokens") steps = parse_integer(arg, value);
         else if (cmd != "chat" || !parse_sampling(arg, value, sampling)) {
@@ -822,6 +859,8 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         if (placement.fit_explicit && backend != "cuda") throw std::invalid_argument("--fit requires CUDA");
         if (backend != "cuda" && backend != "vulkan") throw std::invalid_argument("Unknown --backend: " + backend);
         if (vk_device && backend != "vulkan") throw std::invalid_argument("--vk-device requires the Vulkan backend");
+        if ((lazy || idle_sleep > 0.0 || idle_unload > 0.0) && backend != "cuda")
+            throw std::invalid_argument("--lazy, --idle-sleep and --idle-unload require CUDA serve");
         if (block_diffusion && (backend != "cuda" || !is_gguf(path) || !mmproj.empty() ||
                                 speculative.enabled() || !route_trace_path.empty()))
             throw std::invalid_argument("Block diffusion serves Clover preview GGUF on CUDA without images, speculation or tracing");
@@ -876,10 +915,16 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     if (cmd != "serve" && (cmd != "inspect" || inspect_device)) profile.discover(argv[0]);
     if (cmd == "inspect" && inspect_device && mmproj.empty() && !no_mmproj)
         mmproj = cli::discover_auto_mmproj(path);
-    constexpr size_t scratch_mib = 256;
+    constexpr size_t scratch_mib = 384;
     CudaContext ctx(0, 0, preflight ? 0 : scratch_mib);
     ctx.set_kv_dtype(kv_dtype);
-    FusionModel model(placement.configure());
+    HybridModelConfig initial_cfg = placement.configure();
+    if (cmd == "serve" && lazy && !preflight) {
+        std::string cfg_err;
+        if (!model_io::inspect_model_config(path, max_seq, initial_cfg, &cfg_err))
+            throw std::runtime_error("Error reading model metadata for --lazy: " + cfg_err);
+    }
+    FusionModel model(std::move(initial_cfg));
     model.set_num_slots(slots);
     auto serve_placement = placement;
     if (cmd == "serve" && !serve_placement.host_explicit) {
@@ -899,13 +944,27 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     }
     BpeTokenizer tokenizer;
     if (cmd != "inspect") load_tokenizer(tokenizer, path);
-    auto draft = load_draft_model(ctx, tokenizer, speculative, max_seq);
+    std::unique_ptr<FusionModel> draft;
+    std::unique_ptr<VisionEncoder> vision;
     const size_t mmproj_bytes = mmproj.empty() ? 0 : VisionEncoder::planned_weight_bytes(mmproj);
-    load_cuda_model(ctx, model, path, max_seq, mmproj_bytes, draft.get());
-    // Serve/chat benefit from the same cold-MoE large-T ubatch as bench/run.
-    if (cmd != "inspect")
-        if (const int auto_ubatch = cuda_moe_auto_ubatch(ctx, model, max_seq); auto_ubatch > 0)
-            ctx.set_prefill_batch(auto_ubatch);
+    auto load_cuda_assets = [&] {
+        vision.reset();
+        draft.reset();
+        if (ctx.scratch_arena().capacity() == 0) ctx.scratch_arena().init(scratch_mib << 20);
+        serve_placement.apply(ctx, model);
+        draft = load_draft_model(ctx, tokenizer, speculative, max_seq);
+        load_cuda_model(ctx, model, path, max_seq, mmproj_bytes, draft.get());
+        // Serve/chat benefit from the same cold-MoE large-T ubatch as bench/run.
+        if (cmd != "inspect") {
+            if (const int auto_ubatch = cuda_moe_auto_ubatch(ctx, model, max_seq); auto_ubatch > 0)
+                ctx.set_prefill_batch(auto_ubatch);
+        }
+        if (cmd == "serve" && !mmproj.empty()) {
+            vision = std::make_unique<VisionEncoder>(ctx, mmproj, model.config().dense.hidden_size, mmproj_bytes,
+                model.cuda_generation_reserve_bytes() + (draft ? draft->cuda_generation_reserve_bytes() : 0));
+        }
+    };
+    if (cmd != "serve" || !lazy) load_cuda_assets();
     if (cmd == "inspect") {
         WeightSummary sizes;
         std::string err;
@@ -947,10 +1006,6 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         return 0;
     }
     if (cmd == "chat") return interactive_chat(ctx, model, tokenizer, system, sampling, steps, true, graph, true);
-    std::unique_ptr<VisionEncoder> vision;
-    if (!mmproj.empty())
-        vision = std::make_unique<VisionEncoder>(ctx, mmproj, model.config().dense.hidden_size, mmproj_bytes,
-            model.cuda_generation_reserve_bytes() + (draft ? draft->cuda_generation_reserve_bytes() : 0));
     const auto preset_images = load_images(image_paths);
     std::unique_ptr<MoeRouteTrace> route_trace;
     if (!route_trace_path.empty()) route_trace = std::make_unique<MoeRouteTrace>(route_trace_path);
@@ -958,9 +1013,18 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         std::clog << "MoE route trace: collect offline heat with sampled decoding (request temp 1.0); "
                      "greedy temp 0 loops fake high repeat-hit rates\n";
     ctx.moe_route_trace = route_trace.get();
+    CudaServeLifecycle lifecycle;
+    lifecycle.idle = {idle_sleep, idle_unload};
+    lifecycle.on_load = load_cuda_assets;
+    lifecycle.on_unload = [&] {
+        vision.reset();
+        draft.reset();
+    };
+    if (!mmproj.empty()) lifecycle.vision = [&] { return vision.get(); };
+    if (!speculative.draft_path.empty()) lifecycle.draft = [&] { return draft.get(); };
     serve_http(ctx, model, tokenizer, model_filename(path), host, port, graph, vision.get(), preset_images,
                {speculative.ngram, draft.get(), speculative.draft_tokens, speculative.mtp, speculative.p_min,
-                speculative.auto_draft_tokens()}, {}, block_diffusion);
+                speculative.auto_draft_tokens()}, {}, block_diffusion, std::move(lifecycle));
     return 0;
 #endif
 }
@@ -1108,7 +1172,7 @@ int cmd_bench_model(int argc, char** argv) {
     auto* op_trace = profile_ops.empty() ? nullptr : &trace;
     if (backend == "cuda") {
 #ifdef FUSIONRT_ENABLE_CUDA
-        CudaContext ctx(0, 0, 256);
+        CudaContext ctx(0, 0, 384);
         ctx.set_kv_dtype(kv_dtype);
         FusionModel model(placement.configure());
         placement.apply(ctx, model);
@@ -1257,7 +1321,7 @@ int cmd_bench_real(int argc, char** argv) {
     throw std::runtime_error("bench-real requires a CUDA build");
 #else
     profile.discover(argv[0]);
-    CudaContext ctx(0, 0, 256);
+    CudaContext ctx(0, 0, 384);
     ctx.set_kv_dtype(kv_dtype);
     FusionModel model(placement.configure());
     placement.apply(ctx, model);
@@ -1472,7 +1536,7 @@ int cmd_run(int argc, char** argv) {
         std::cerr << "CUDA backend was not enabled in this build.\n";
         return 1;
 #else
-        CudaContext ctx(0, model_path.empty() ? 512 : 0, 256);
+        CudaContext ctx(0, model_path.empty() ? 512 : 0, 384);
         const auto load_start = std::chrono::steady_clock::now();
         placement.apply(ctx, model);
         ctx.set_cpu_moe_q8(!cpu_moe_f32);

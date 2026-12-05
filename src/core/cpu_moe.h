@@ -68,6 +68,19 @@ struct CpuMoeTraffic {
     int tile_count = 0;
 };
 
+// Optional disjoint slab storage for L2 experts kept outside per-layer HostTensors.
+struct CpuMoeL2Slabs {
+    int slab_slots = 0;
+    size_t unit_gate = 0;
+    size_t unit_up = 0;
+    size_t unit_down = 0;
+    std::span<const uint8_t* const> gate_slabs;
+    std::span<const uint8_t* const> up_slabs;
+    std::span<const uint8_t* const> down_slabs;
+    const int32_t* expert_to_l2_slot = nullptr;
+    int num_experts = 0;
+};
+
 // Routes are token-major and ordered by the router within each token.
 // Nonnegative slots in offloaded_slots identify cold experts handled by another device.
 int cpu_moe_accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
@@ -76,7 +89,8 @@ int cpu_moe_accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const float* input, float* output, CpuMoeMode mode = CpuMoeMode::Parallel,
     bool geglu = false, const float* gate_scale = nullptr, const float* up_scale = nullptr,
     const int32_t* expert_to_slot = nullptr, const CpuMoePreparedWeights* prepared = nullptr,
-    CpuMoeTraffic* traffic = nullptr, std::span<const int32_t> offloaded_slots = {});
+    CpuMoeTraffic* traffic = nullptr, std::span<const int32_t> offloaded_slots = {},
+    const CpuMoeL2Slabs* l2_slabs = nullptr);
 
 // The gate tensor also holds up when the separate up tensor is empty.
 void cpu_moe_accumulate(const HostTensor& gate, const HostTensor& up, const HostTensor& down,

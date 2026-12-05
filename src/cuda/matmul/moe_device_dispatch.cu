@@ -66,6 +66,123 @@ __global__ void moe_plan_device_kernel(const int32_t* __restrict__ d_routed_ids,
     }
 }
 
+__global__ void k_moe_async_dispatch(int layer, int experts,
+                                     const int32_t* __restrict__ d_slot_map,
+                                     const int32_t* __restrict__ topk_ids,
+                                     const float* __restrict__ topk_w,
+                                     const float* __restrict__ x_norm,
+                                     int M, int K, int H,
+                                     uint32_t* __restrict__ d_layer_seq,
+                                     int32_t* __restrict__ d_layer_miss,
+                                     MoeAsyncSlotMeta* __restrict__ meta,
+                                     float* __restrict__ dev_x_in) {
+    __shared__ int s_miss;
+    const int tid = threadIdx.x;
+    if (tid == 0) s_miss = 0;
+    __syncthreads();
+
+    const int routes = M * K;
+    for (int r = tid; r < routes; r += blockDim.x) {
+        const int32_t id = topk_ids[r];
+        const float w = topk_w[r];
+        meta->routed_ids[r] = id;
+        meta->routed_weights[r] = w;
+        const int32_t slot = (id >= 0 && id < experts) ? d_slot_map[id] : -1;
+        if (slot < 0) atomicAdd(&s_miss, 1);
+    }
+    __syncthreads();
+
+    const int miss = s_miss;
+    if (tid == 0) {
+        d_layer_miss[layer] = miss;
+        meta->M = M;
+        meta->K = K;
+        meta->miss_count = miss;
+    }
+    if (miss > 0) {
+        const int total = M * H;
+        if ((total & 3) == 0 &&
+            (reinterpret_cast<uintptr_t>(x_norm) & 15) == 0 &&
+            (reinterpret_cast<uintptr_t>(dev_x_in) & 15) == 0) {
+            const int vecs = total >> 2;
+            const auto* src4 = reinterpret_cast<const float4*>(x_norm);
+            auto* dst4 = reinterpret_cast<float4*>(dev_x_in);
+            for (int i = tid; i < vecs; i += blockDim.x) dst4[i] = src4[i];
+        } else {
+            for (int i = tid; i < total; i += blockDim.x) dev_x_in[i] = x_norm[i];
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const uint32_t seq = d_layer_seq[layer] + 1u;
+        d_layer_seq[layer] = seq;
+        meta->seq = seq;
+        if (miss > 0) {
+            __threadfence_system();
+            meta->doorbell = (seq << 1) | 1u;
+            __threadfence_system();
+        } else {
+            meta->doorbell = (seq << 1);
+        }
+    }
+}
+
+__global__ void k_moe_async_wait_done(int layer,
+                                      const uint32_t* __restrict__ d_layer_seq,
+                                      const int32_t* __restrict__ d_layer_miss,
+                                      const MoeAsyncSlotMeta* __restrict__ meta,
+                                      const uint32_t* __restrict__ dev_abort) {
+    if (d_layer_miss[layer] == 0) return;
+    const uint32_t seq = d_layer_seq[layer];
+    while (meta->done_seq < seq && *(const volatile uint32_t*)dev_abort == 0u) {
+#if __CUDA_ARCH__ >= 700
+        __nanosleep(64);
+#endif
+    }
+    __threadfence_system();
+}
+
+__global__ void k_moe_async_merge_out(int layer,
+                                      const int32_t* __restrict__ d_layer_miss,
+                                      const float* __restrict__ moe_out,
+                                      const float* __restrict__ dev_cpu_out,
+                                      float* __restrict__ x_in_out,
+                                      int total_elems,
+                                      bool has_gpu_out,
+                                      bool add_residual) {
+    const bool has_miss = d_layer_miss[layer] > 0;
+    const int idx0 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    if ((total_elems & 3) == 0 &&
+        (!has_gpu_out || (reinterpret_cast<uintptr_t>(moe_out) & 15) == 0) &&
+        (!has_miss || (reinterpret_cast<uintptr_t>(dev_cpu_out) & 15) == 0) &&
+        (reinterpret_cast<uintptr_t>(x_in_out) & 15) == 0) {
+        const int vecs = total_elems >> 2;
+        const auto* g4 = has_gpu_out ? reinterpret_cast<const float4*>(moe_out) : nullptr;
+        const auto* c4 = has_miss ? reinterpret_cast<const float4*>(dev_cpu_out) : nullptr;
+        auto* out4 = reinterpret_cast<float4*>(x_in_out);
+        for (int i = idx0; i < vecs; i += stride) {
+            float4 v = g4 ? g4[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (c4) {
+                const float4 cv = c4[i];
+                v.x += cv.x; v.y += cv.y; v.z += cv.z; v.w += cv.w;
+            }
+            if (add_residual) {
+                const float4 prev = out4[i];
+                v.x += prev.x; v.y += prev.y; v.z += prev.z; v.w += prev.w;
+            }
+            out4[i] = v;
+        }
+        return;
+    }
+    for (int i = idx0; i < total_elems; i += stride) {
+        float v = has_gpu_out ? moe_out[i] : 0.0f;
+        if (has_miss) v += dev_cpu_out[i];
+        if (add_residual) x_in_out[i] += v;
+        else x_in_out[i] = v;
+    }
+}
+
 }  // namespace
 
 MoeDeviceDispatchState::~MoeDeviceDispatchState() {
@@ -239,6 +356,104 @@ bool MoeDeviceDispatchState::zero_doorbell_fast_path(int T, cudaStream_t stream)
     if (!ready_ || T < 1 || T > kMoeVerifyWindows) return false;
     if (!cuda_ok(cudaStreamSynchronize(stream))) return false;
     return host_bell_->has_miss == 0;
+}
+
+MoeAsyncRingState::~MoeAsyncRingState() {
+    release();
+}
+
+void MoeAsyncRingState::set_abort() {
+    if (host_abort_) *(volatile uint32_t*)host_abort_ = 1u;
+}
+
+void MoeAsyncRingState::release() {
+    set_abort();
+    if (host_meta_) cudaFreeHost(host_meta_);
+    if (host_x_in_) cudaFreeHost(host_x_in_);
+    if (host_cpu_out_) cudaFreeHost(host_cpu_out_);
+    if (host_abort_) cudaFreeHost(host_abort_);
+    if (d_layer_seq_) cudaFree(d_layer_seq_);
+    if (d_layer_miss_) cudaFree(d_layer_miss_);
+    host_meta_ = dev_meta_ = nullptr;
+    host_x_in_ = dev_x_in_ = nullptr;
+    host_cpu_out_ = dev_cpu_out_ = nullptr;
+    host_abort_ = dev_abort_ = nullptr;
+    d_layer_seq_ = nullptr;
+    d_layer_miss_ = nullptr;
+    ready_ = false;
+}
+
+bool MoeAsyncRingState::init(int num_layers, int hidden, int max_k, cudaStream_t stream) {
+    if (num_layers <= 0 || hidden <= 0 || max_k <= 0 || max_k > kMoeAsyncMaxK) return false;
+    if (ready_ && num_layers_ == num_layers && hidden_ == hidden && max_k_ == max_k) return true;
+    release();
+    num_layers_ = num_layers;
+    hidden_ = hidden;
+    max_k_ = max_k;
+
+    const size_t meta_bytes = static_cast<size_t>(num_layers_) * sizeof(MoeAsyncSlotMeta);
+    const size_t vec_bytes = static_cast<size_t>(num_layers_) * kMoeAsyncMaxM * static_cast<size_t>(hidden_) * sizeof(float);
+    auto alloc_mapped = [](void** h, void** d, size_t bytes) {
+        return cuda_ok(cudaHostAlloc(h, bytes, cudaHostAllocMapped | cudaHostAllocPortable)) &&
+               cuda_ok(cudaHostGetDevicePointer(d, *h, 0));
+    };
+    void *hm = nullptr, *dm = nullptr, *hx = nullptr, *dx = nullptr, *ho = nullptr, *d_o = nullptr, *ha = nullptr, *da = nullptr;
+    if (!alloc_mapped(&hm, &dm, meta_bytes) ||
+        !alloc_mapped(&hx, &dx, vec_bytes) ||
+        !alloc_mapped(&ho, &d_o, vec_bytes) ||
+        !alloc_mapped(&ha, &da, sizeof(uint32_t)) ||
+        !cuda_ok(cudaMalloc(&d_layer_seq_, static_cast<size_t>(num_layers_) * sizeof(uint32_t))) ||
+        !cuda_ok(cudaMalloc(&d_layer_miss_, static_cast<size_t>(num_layers_) * sizeof(int32_t)))) {
+        if (hm) cudaFreeHost(hm);
+        if (hx) cudaFreeHost(hx);
+        if (ho) cudaFreeHost(ho);
+        if (ha) cudaFreeHost(ha);
+        release();
+        return false;
+    }
+    host_meta_ = static_cast<MoeAsyncSlotMeta*>(hm);
+    dev_meta_ = static_cast<MoeAsyncSlotMeta*>(dm);
+    host_x_in_ = static_cast<float*>(hx);
+    dev_x_in_ = static_cast<float*>(dx);
+    host_cpu_out_ = static_cast<float*>(ho);
+    dev_cpu_out_ = static_cast<float*>(d_o);
+    host_abort_ = static_cast<uint32_t*>(ha);
+    dev_abort_ = static_cast<uint32_t*>(da);
+
+    std::fill_n(reinterpret_cast<uint8_t*>(host_meta_), meta_bytes, uint8_t{0});
+    std::fill_n(host_x_in_, vec_bytes / sizeof(float), 0.0f);
+    std::fill_n(host_cpu_out_, vec_bytes / sizeof(float), 0.0f);
+    *host_abort_ = 0u;
+    if (!cuda_ok(cudaMemsetAsync(d_layer_seq_, 0, static_cast<size_t>(num_layers_) * sizeof(uint32_t), stream)) ||
+        !cuda_ok(cudaMemsetAsync(d_layer_miss_, 0, static_cast<size_t>(num_layers_) * sizeof(int32_t), stream))) {
+        release();
+        return false;
+    }
+    ready_ = true;
+    return true;
+}
+
+void MoeAsyncRingState::launch_dispatch(int layer, int experts, const int32_t* d_slot_map,
+                                      const int32_t* topk_ids, const float* topk_w, const float* x_norm,
+                                      int M, int K, cudaStream_t stream) {
+    const size_t x_off = static_cast<size_t>(layer) * kMoeAsyncMaxM * static_cast<size_t>(hidden_);
+    k_moe_async_dispatch<<<1, 256, 0, stream>>>(
+        layer, experts, d_slot_map, topk_ids, topk_w, x_norm, M, K, hidden_,
+        d_layer_seq_, d_layer_miss_, dev_meta_ + layer, dev_x_in_ + x_off);
+}
+
+void MoeAsyncRingState::launch_wait_done(int layer, cudaStream_t stream) {
+    k_moe_async_wait_done<<<1, 1, 0, stream>>>(
+        layer, d_layer_seq_, d_layer_miss_, dev_meta_ + layer, dev_abort_);
+}
+
+void MoeAsyncRingState::launch_merge_out(int layer, const float* moe_out, float* x_in_out,
+                                       int total_elems, bool has_gpu_out, bool add_residual, cudaStream_t stream) {
+    const size_t x_off = static_cast<size_t>(layer) * kMoeAsyncMaxM * static_cast<size_t>(hidden_);
+    const int threads = 256;
+    const int blocks = std::min(128, std::max(1, (total_elems + threads * 4 - 1) / (threads * 4)));
+    k_moe_async_merge_out<<<blocks, threads, 0, stream>>>(
+        layer, d_layer_miss_, moe_out, dev_cpu_out_ + x_off, x_in_out, total_elems, has_gpu_out, add_residual);
 }
 
 }  // namespace fusionrt::cuda_ops

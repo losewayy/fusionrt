@@ -1,6 +1,9 @@
 #include "cuda_qwen4exp.h"
 #include "cuda_dispatch.h"
+#include "cuda_moe_pool.h"
 #include "cuda_ir.h"
+#include "cuda_profile.h"
+#include "../core/moe_route_trace.h"
 #include "../core/ngram_table.h"
 #include "../cuda/epilogue/gated_residual.h"
 #include "../cuda/sequence/flash_attention.h"
@@ -8,8 +11,10 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <iostream>
 #include <stdexcept>
 
 namespace fusionrt {
@@ -100,6 +105,29 @@ void update_qsa_indexer_cache(CudaContext& ctx, CudaQsaIndexerState& qs,
     }
 }
 
+struct PrefillInnerProf {
+    bool on = false;
+    double hc_norm = 0, hc_down = 0, hc_up = 0, hc_mean = 0;
+    double gdn_proj = 0, gdn_rec = 0, gdn_out = 0;
+    double qsa_proj = 0, qsa_idx = 0, qsa_attn = 0, qsa_out = 0;
+    void reset(bool en) {
+        on = en;
+        hc_norm = hc_down = hc_up = hc_mean = 0;
+        gdn_proj = gdn_rec = gdn_out = 0;
+        qsa_proj = qsa_idx = qsa_attn = qsa_out = 0;
+    }
+};
+thread_local PrefillInnerProf g_pp_inner;
+
+template <typename Fn>
+void pp_inner_time(double& acc, cudaStream_t stream, Fn&& fn) {
+    if (!g_pp_inner.on) { fn(); return; }
+    const auto t0 = std::chrono::steady_clock::now();
+    fn();
+    FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
+    acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
 void run_hc_mix(CudaContext& ctx, const float* res_hc,
                 const Tensor& w_norm, const Tensor& w_down_inject,
                 const Tensor& w_down, const Tensor& w_up, const Tensor& w_inject,
@@ -109,33 +137,48 @@ void run_hc_mix(CudaContext& ctx, const float* res_hc,
     const auto stream = ctx.stream();
     const int hc_dim = hc * H;
     auto xn = cuda_scratch(ctx, {M, hc_dim});
-    cuda_ops::hc_grouped_rmsnorm_f32(res_hc, w_norm.ptr<float>(), xn.ptr<float>(), M, hc, H, eps, stream);
+    pp_inner_time(g_pp_inner.hc_norm, stream, [&]() {
+        cuda_ops::hc_grouped_rmsnorm_f32(res_hc, w_norm.ptr<float>(), xn.ptr<float>(), M, hc, H, eps, stream);
+    });
 
     auto lo_silu = cuda_scratch(ctx, {M, hc_lr});
     const float inv_hc = 1.0f / static_cast<float>(hc);
-    if (w_down_inject.data) {
-        auto lo_inject = cuda_scratch(ctx, {M, hc_lr + hc});
-        dispatch_linear(ctx, xn.ptr<float>(), w_down_inject, lo_inject.ptr<float>(),
-                        M, hc_lr + hc, hc_dim, use_fused, verify);
-        cuda_ops::hc_scale_silu_split_f32(lo_inject.ptr<float>(), lo_silu.ptr<float>(), inject_out,
-                                          M, hc_lr, hc, inv_hc, stream);
-    } else {
-        auto lo_raw = cuda_scratch(ctx, {M, hc_lr});
-        dispatch_linear(ctx, xn.ptr<float>(), w_down, lo_raw.ptr<float>(),
-                        M, hc_lr, hc_dim, use_fused, verify);
-        cuda_ops::hc_scale_silu_split_f32(lo_raw.ptr<float>(), lo_silu.ptr<float>(), nullptr,
-                                          M, hc_lr, hc, inv_hc, stream);
-        if (inject_out && w_inject.data) {
-            dispatch_linear(ctx, xn.ptr<float>(), w_inject, inject_out,
-                            M, hc, hc_dim, use_fused, verify);
-            cuda_ops::scale_f32(inject_out, M * hc, inv_hc, stream);
+    pp_inner_time(g_pp_inner.hc_down, stream, [&]() {
+        if (w_down_inject.data) {
+            auto lo_inject = cuda_scratch(ctx, {M, hc_lr + hc});
+            dispatch_linear(ctx, xn.ptr<float>(), w_down_inject, lo_inject.ptr<float>(),
+                            M, hc_lr + hc, hc_dim, use_fused, verify);
+            cuda_ops::hc_scale_silu_split_f32(lo_inject.ptr<float>(), lo_silu.ptr<float>(), inject_out,
+                                              M, hc_lr, hc, inv_hc, stream);
+        } else {
+            auto lo_raw = cuda_scratch(ctx, {M, hc_lr});
+            dispatch_linear(ctx, xn.ptr<float>(), w_down, lo_raw.ptr<float>(),
+                            M, hc_lr, hc_dim, use_fused, verify);
+            cuda_ops::hc_scale_silu_split_f32(lo_raw.ptr<float>(), lo_silu.ptr<float>(), nullptr,
+                                              M, hc_lr, hc, inv_hc, stream);
+            if (inject_out && w_inject.data) {
+                dispatch_linear(ctx, xn.ptr<float>(), w_inject, inject_out,
+                                M, hc, hc_dim, use_fused, verify);
+                cuda_ops::scale_f32(inject_out, M * hc, inv_hc, stream);
+            }
         }
-    }
+    });
 
-    auto gate = cuda_scratch(ctx, {M, hc_dim});
-    dispatch_linear(ctx, lo_silu.ptr<float>(), w_up, gate.ptr<float>(),
-                    M, hc_dim, hc_lr, use_fused, verify);
-    cuda_ops::hc_pre_gated_mean_f32(xn.ptr<float>(), gate.ptr<float>(), mixed_out, M, hc, H, stream);
+    if (M >= 1 && M <= 8 && w_up.dtype == DType::Q8_A && hc_lr == 256 && hc == 4) {
+        pp_inner_time(g_pp_inner.hc_up, stream, [&]() {
+            cuda_ops::hc_up_pre_gated_mean_q8_a(lo_silu.ptr<float>(), xn.ptr<float>(), w_up.ptr(),
+                                                 mixed_out, M, H, hc, hc_lr, stream);
+        });
+    } else {
+        auto gate = cuda_scratch(ctx, {M, hc_dim});
+        pp_inner_time(g_pp_inner.hc_up, stream, [&]() {
+            dispatch_linear(ctx, lo_silu.ptr<float>(), w_up, gate.ptr<float>(),
+                            M, hc_dim, hc_lr, use_fused, verify);
+        });
+        pp_inner_time(g_pp_inner.hc_mean, stream, [&]() {
+            cuda_ops::hc_pre_gated_mean_f32(xn.ptr<float>(), gate.ptr<float>(), mixed_out, M, hc, H, stream);
+        });
+    }
 }
 
 void run_qwen4_ple(CudaContext& ctx, const CudaQwen4ExpLayer& q4l, const Qwen4ExpConfig& q4,
@@ -149,18 +192,25 @@ void run_qwen4_ple(CudaContext& ctx, const CudaQwen4ExpLayer& q4l, const Qwen4Ex
 
     auto key_raw = cuda_scratch(ctx, {M, hc_dim});
     auto val = cuda_scratch(ctx, {M, H});
-    dispatch_linear(ctx, ple_emb.ptr<float>(), q4l.ple_key, key_raw.ptr<float>(), M, hc_dim, ple_in_dim, use_fused, verify);
-    dispatch_linear(ctx, ple_emb.ptr<float>(), q4l.ple_value, val.ptr<float>(), M, H, ple_in_dim, use_fused, verify);
+    const std::array<SharedLinearTarget, 2> ple_targets{{
+        {&q4l.ple_key, key_raw.ptr<float>()},
+        {&q4l.ple_value, val.ptr<float>()},
+    }};
+    if (!dispatch_shared_q8_1_linears(ctx, ple_emb.ptr<float>(), M, ple_in_dim, ple_targets, use_fused, verify)) {
+        dispatch_linear(ctx, ple_emb.ptr<float>(), q4l.ple_key, key_raw.ptr<float>(), M, hc_dim, ple_in_dim, use_fused, verify);
+        dispatch_linear(ctx, ple_emb.ptr<float>(), q4l.ple_value, val.ptr<float>(), M, H, ple_in_dim, use_fused, verify);
+    }
 
     auto key = cuda_scratch(ctx, {M, hc_dim});
     auto query = cuda_scratch(ctx, {M, hc_dim});
     cuda_ops::hc_grouped_rmsnorm_f32(key_raw.ptr<float>(), q4l.ple_norm_key.ptr<float>(), key.ptr<float>(), M, hc, H, eps, stream);
     cuda_ops::hc_grouped_rmsnorm_f32(res_hc, q4l.ple_norm_query.ptr<float>(), query.ptr<float>(), M, hc, H, eps, stream);
 
-    auto gated = cuda_scratch(ctx, {M, hc_dim});
+    // Reuse dead activation buffers: key_raw died after key rmsnorm; key/query die after gating.
+    Tensor gated = key_raw;
     cuda_ops::ple_gate_value_f32(key.ptr<float>(), query.ptr<float>(), val.ptr<float>(), gated.ptr<float>(), M, hc, H, stream);
 
-    auto norm_gated = cuda_scratch(ctx, {M, hc_dim});
+    Tensor norm_gated = key;
     cuda_ops::hc_grouped_rmsnorm_f32(gated.ptr<float>(), q4l.ple_norm_conv.ptr<float>(), norm_gated.ptr<float>(), M, hc, H, eps, stream);
 
     const bool read_only = q4_replay != nullptr;
@@ -197,68 +247,82 @@ void run_qwen4_gdn(CudaContext& ctx, const CudaGatedDeltaNetLayer& L, const Cuda
 
     const int total_proj = conv_dim + v_dim + 2 * nv;
     Tensor packed_out, qkv_t, z_t, a_t, b_t;
-    if (L.projection_packs[0].data && L.projection_packs[0].shape[0] == total_proj) {
-        packed_out = cuda_scratch(ctx, {M, total_proj});
-        dispatch_linear(ctx, attn_in, L.projection_packs[0], packed_out.ptr<float>(), M, total_proj, H, use_fused, verify);
-        qkv_p = packed_out.ptr<float>();
-        z_p = qkv_p + conv_dim;
-        a_p = z_p + v_dim;
-        b_p = a_p + nv;
-        s_qkv = s_z = s_a = s_b = total_proj;
-    } else {
-        qkv_t = cuda_scratch(ctx, {M, conv_dim});
-        z_t = cuda_scratch(ctx, {M, v_dim});
-        a_t = cuda_scratch(ctx, {M, nv});
-        b_t = cuda_scratch(ctx, {M, nv});
-        dispatch_linear(ctx, attn_in, L.qkv_proj, qkv_t.ptr<float>(), M, conv_dim, H, use_fused, verify);
-        dispatch_linear(ctx, attn_in, L.z_proj, z_t.ptr<float>(), M, v_dim, H, use_fused, verify);
-        dispatch_linear(ctx, attn_in, L.a_proj, a_t.ptr<float>(), M, nv, H, use_fused, verify);
-        dispatch_linear(ctx, attn_in, L.b_proj, b_t.ptr<float>(), M, nv, H, use_fused, verify);
-        qkv_p = qkv_t.ptr<float>();
-        z_p = z_t.ptr<float>();
-        a_p = a_t.ptr<float>();
-        b_p = b_t.ptr<float>();
-    }
+    pp_inner_time(g_pp_inner.gdn_proj, stream, [&]() {
+        if (L.projection_packs[0].data && L.projection_packs[0].shape[0] == total_proj) {
+            packed_out = cuda_scratch(ctx, {M, total_proj});
+            dispatch_linear(ctx, attn_in, L.projection_packs[0], packed_out.ptr<float>(), M, total_proj, H, use_fused, verify);
+            qkv_p = packed_out.ptr<float>();
+            z_p = qkv_p + conv_dim;
+            a_p = z_p + v_dim;
+            b_p = a_p + nv;
+            s_qkv = s_z = s_a = s_b = total_proj;
+        } else {
+            qkv_t = cuda_scratch(ctx, {M, conv_dim});
+            z_t = cuda_scratch(ctx, {M, v_dim});
+            a_t = cuda_scratch(ctx, {M, nv});
+            b_t = cuda_scratch(ctx, {M, nv});
+            const std::array<SharedLinearTarget, 4> gdn_targets{{
+                {&L.qkv_proj, qkv_t.ptr<float>()},
+                {&L.z_proj, z_t.ptr<float>()},
+                {&L.a_proj, a_t.ptr<float>()},
+                {&L.b_proj, b_t.ptr<float>()},
+            }};
+            if (!dispatch_shared_q8_1_linears(ctx, attn_in, M, H, gdn_targets, use_fused, verify)) {
+                dispatch_linear(ctx, attn_in, L.qkv_proj, qkv_t.ptr<float>(), M, conv_dim, H, use_fused, verify);
+                dispatch_linear(ctx, attn_in, L.z_proj, z_t.ptr<float>(), M, v_dim, H, use_fused, verify);
+                dispatch_linear(ctx, attn_in, L.a_proj, a_t.ptr<float>(), M, nv, H, use_fused, verify);
+                dispatch_linear(ctx, attn_in, L.b_proj, b_t.ptr<float>(), M, nv, H, use_fused, verify);
+            }
+            qkv_p = qkv_t.ptr<float>();
+            z_p = z_t.ptr<float>();
+            a_p = a_t.ptr<float>();
+            b_p = b_t.ptr<float>();
+        }
+    });
 
     auto gdn_y = cuda_scratch(ctx, {M, v_dim});
-    if (replay && M > 1) {
-        replay->record(ctx, gdn_index, L, state, M, {qkv_p, z_p, a_p, b_p},
-                       {s_qkv, s_z, s_a, s_b}, gdn_y.ptr<float>(), c.rms_norm_eps);
-    } else if (M == 1) {
-        if (use_fused) {
-            float* scratch = nullptr;
-            if (dv >= 64 && (dk == 64 || dk == 128)) {
-                scratch = cuda_scratch(ctx, {conv_dim + v_dim + 2 * nv}).ptr<float>();
+    pp_inner_time(g_pp_inner.gdn_rec, stream, [&]() {
+        if (replay && M > 1) {
+            replay->record(ctx, gdn_index, L, state, M, {qkv_p, z_p, a_p, b_p},
+                           {s_qkv, s_z, s_a, s_b}, gdn_y.ptr<float>(), c.rms_norm_eps);
+        } else if (M == 1) {
+            if (use_fused) {
+                float* scratch = nullptr;
+                if (dv >= 64 && (dk == 64 || dk == 128)) {
+                    scratch = cuda_scratch(ctx, {conv_dim + v_dim + 2 * nv}).ptr<float>();
+                }
+                cuda_ops::fused_gated_deltanet_step_f32(
+                    qkv_p, z_p, a_p, b_p,
+                    L.conv_w.ptr<float>(), L.conv_bias.ptr<float>(), L.A_log.ptr<float>(), L.dt_bias.ptr<float>(),
+                    L.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
+                    gdn_y.ptr<float>(), nk, nv, dk, dv, c.rms_norm_eps, q_scale, stream, scratch,
+                    c.tiled_value_heads, c.conv_kernel_size, bf16_state, c.sigmoid_output_gate);
+            } else {
+                auto sqkv = cuda_scratch(ctx, {conv_dim});
+                auto sy = cuda_scratch(ctx, {v_dim});
+                cuda_ops::unfused_gated_deltanet_step_f32(
+                    qkv_p, z_p, a_p, b_p,
+                    L.conv_w.ptr<float>(), L.conv_bias.ptr<float>(), L.A_log.ptr<float>(), L.dt_bias.ptr<float>(),
+                    L.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
+                    gdn_y.ptr<float>(), sqkv.ptr<float>(), sy.ptr<float>(),
+                    nk, nv, dk, dv, c.rms_norm_eps, q_scale, stream, c.tiled_value_heads, c.conv_kernel_size,
+                    bf16_state, c.sigmoid_output_gate);
             }
-            cuda_ops::fused_gated_deltanet_step_f32(
-                qkv_p, z_p, a_p, b_p,
-                L.conv_w.ptr<float>(), L.conv_bias.ptr<float>(), L.A_log.ptr<float>(), L.dt_bias.ptr<float>(),
-                L.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
-                gdn_y.ptr<float>(), nk, nv, dk, dv, c.rms_norm_eps, q_scale, stream, scratch,
-                c.tiled_value_heads, c.conv_kernel_size, bf16_state, c.sigmoid_output_gate);
         } else {
-            auto sqkv = cuda_scratch(ctx, {conv_dim});
-            auto sy = cuda_scratch(ctx, {v_dim});
-            cuda_ops::unfused_gated_deltanet_step_f32(
-                qkv_p, z_p, a_p, b_p,
+            auto gdn_ws = cuda_scratch(ctx, {static_cast<int64_t>(
+                cuda_ops::gated_deltanet_prefill_scratch_floats(M, nk, nv, dk, dv))});
+            cuda_ops::fused_gated_deltanet_prefill_f32(
+                qkv_p, s_qkv, z_p, s_z, a_p, s_a, b_p, s_b,
                 L.conv_w.ptr<float>(), L.conv_bias.ptr<float>(), L.A_log.ptr<float>(), L.dt_bias.ptr<float>(),
                 L.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
-                gdn_y.ptr<float>(), sqkv.ptr<float>(), sy.ptr<float>(),
-                nk, nv, dk, dv, c.rms_norm_eps, q_scale, stream, c.tiled_value_heads, c.conv_kernel_size,
-                bf16_state, c.sigmoid_output_gate);
+                gdn_y.ptr<float>(), M, nk, nv, dk, dv, c.rms_norm_eps, q_scale, stream,
+                gdn_ws.ptr<float>(), gdn_ws.numel(), c.tiled_value_heads, c.conv_kernel_size,
+                ctx.cost_hardware().sm_count, bf16_state, c.sigmoid_output_gate);
         }
-    } else {
-        auto gdn_ws = cuda_scratch(ctx, {static_cast<int64_t>(
-            cuda_ops::gated_deltanet_prefill_scratch_floats(M, nk, nv, dk, dv))});
-        cuda_ops::fused_gated_deltanet_prefill_f32(
-            qkv_p, s_qkv, z_p, s_z, a_p, s_a, b_p, s_b,
-            L.conv_w.ptr<float>(), L.conv_bias.ptr<float>(), L.A_log.ptr<float>(), L.dt_bias.ptr<float>(),
-            L.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
-            gdn_y.ptr<float>(), M, nk, nv, dk, dv, c.rms_norm_eps, q_scale, stream,
-            gdn_ws.ptr<float>(), gdn_ws.numel(), c.tiled_value_heads, c.conv_kernel_size,
-            ctx.cost_hardware().sm_count, bf16_state, c.sigmoid_output_gate);
-    }
-    dispatch_linear(ctx, gdn_y.ptr<float>(), L.o_proj, attn_out, M, H, v_dim, use_fused, verify);
+    });
+    pp_inner_time(g_pp_inner.gdn_out, stream, [&]() {
+        dispatch_linear(ctx, gdn_y.ptr<float>(), L.o_proj, attn_out, M, H, v_dim, use_fused, verify);
+    });
 }
 
 void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4ExpLayer& q4l,
@@ -274,14 +338,70 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
     const int rot_dim = c.rotary_dims();
     const float scale = L.attention_scale > 0.0f ? L.attention_scale : 1.0f / std::sqrt(static_cast<float>(hd));
 
-    // 1. Update QSA indexer pooled K cache (if this layer has an indexer)
+    // 1. Project Q (+gate), K, V, and optional QSA indexer K/Q together so decode quantizes attn_in once.
     const bool has_indexer = q4l.qsa_index >= 0 && q4l.indexer_k_proj.data != nullptr;
     const int block_tokens = q4l.qsa_compress_ratio > 0 ? q4l.qsa_compress_ratio : q4.qsa_block_tokens;
     const int idx_h = q4.indexer_head_count;
     const int idx_d = q4.indexer_key_length;
+    const int max_q_pos = start_pos + M - 1;
+    const bool use_sparse = has_indexer && block_tokens > 0 && q4.qsa_top_k > 0 &&
+                            (max_q_pos / block_tokens) > q4.qsa_top_k;
+    const int q_proj_rows = c.gated_q_attn ? 2 * q_dim : q_dim;
+    const int total_qkv = q_proj_rows + 2 * kv_dim;
+    const bool packed_qkv_ok = L.projection_packs[0].data && L.projection_packs[0].shape[0] == total_qkv;
+    Tensor k_idx_raw, q_idx, packed_qkv, q_full_t, k_t, v_t;
+    float* q_full_p = nullptr;
+    float* k_p = nullptr;
+    float* v_p = nullptr;
+    int q_stride = q_proj_rows, k_stride = kv_dim, v_stride = kv_dim;
+
+    if (packed_qkv_ok) {
+        packed_qkv = cuda_scratch(ctx, {M, total_qkv});
+        q_full_p = packed_qkv.ptr<float>();
+        k_p = q_full_p + q_proj_rows;
+        v_p = k_p + kv_dim;
+        q_stride = k_stride = v_stride = total_qkv;
+    } else {
+        q_full_t = cuda_scratch(ctx, {M, q_proj_rows});
+        k_t = cuda_scratch(ctx, {M, kv_dim});
+        v_t = cuda_scratch(ctx, {M, kv_dim});
+        q_full_p = q_full_t.ptr<float>();
+        k_p = k_t.ptr<float>();
+        v_p = v_t.ptr<float>();
+    }
+    if (has_indexer) k_idx_raw = cuda_scratch(ctx, {M, idx_d});
+    if (use_sparse) q_idx = cuda_scratch(ctx, {M, idx_h * idx_d});
+
+    std::array<SharedLinearTarget, 5> qsa_targets{};
+    size_t qsa_target_count = 0;
+    if (has_indexer) qsa_targets[qsa_target_count++] = {&q4l.indexer_k_proj, k_idx_raw.ptr<float>()};
+    if (use_sparse) qsa_targets[qsa_target_count++] = {&q4l.indexer_q_proj, q_idx.ptr<float>()};
+    if (packed_qkv_ok) {
+        qsa_targets[qsa_target_count++] = {&L.projection_packs[0], packed_qkv.ptr<float>()};
+    } else {
+        qsa_targets[qsa_target_count++] = {&L.q_proj, q_full_p};
+        qsa_targets[qsa_target_count++] = {&L.k_proj, k_p};
+        qsa_targets[qsa_target_count++] = {&L.v_proj, v_p};
+    }
+    bool shared_qsa_ok = false;
+    pp_inner_time(g_pp_inner.qsa_proj, stream, [&]() {
+        shared_qsa_ok = dispatch_shared_q8_1_linears(
+            ctx, attn_in, M, H, std::span<const SharedLinearTarget>(qsa_targets.data(), qsa_target_count),
+            use_fused, verify);
+        if (!shared_qsa_ok) {
+            if (has_indexer) {
+                dispatch_linear(ctx, attn_in, q4l.indexer_k_proj, k_idx_raw.ptr<float>(), M, idx_d, H, use_fused, verify);
+            }
+            if (packed_qkv_ok) {
+                dispatch_linear(ctx, attn_in, L.projection_packs[0], packed_qkv.ptr<float>(), M, total_qkv, H, use_fused, verify);
+            } else {
+                dispatch_linear(ctx, attn_in, L.q_proj, q_full_p, M, q_proj_rows, H, use_fused, verify);
+                dispatch_linear(ctx, attn_in, L.k_proj, k_p, M, kv_dim, H, use_fused, verify);
+                dispatch_linear(ctx, attn_in, L.v_proj, v_p, M, kv_dim, H, use_fused, verify);
+            }
+        }
+    });
     if (has_indexer) {
-        auto k_idx_raw = cuda_scratch(ctx, {M, idx_d});
-        dispatch_linear(ctx, attn_in, q4l.indexer_k_proj, k_idx_raw.ptr<float>(), M, idx_d, H, use_fused, verify);
         if (q4_replay) {
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
                 q4_replay->qsa_raw_k[static_cast<size_t>(q4l.qsa_index)].ptr(),
@@ -292,33 +412,6 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
                                  k_idx_raw.ptr<float>(), q4l.indexer_k_norm, M, start_pos,
                                  block_tokens, idx_d, rot_dim, c.rms_norm_eps, c.rope_theta,
                                  /*update_tail=*/q4_replay == nullptr);
-    }
-
-    // 2. Project Q (+gate), K, V
-    const int q_proj_rows = c.gated_q_attn ? 2 * q_dim : q_dim;
-    const int total_qkv = q_proj_rows + 2 * kv_dim;
-    Tensor packed_qkv, q_full_t, k_t, v_t;
-    float* q_full_p = nullptr;
-    float* k_p = nullptr;
-    float* v_p = nullptr;
-    int q_stride = q_proj_rows, k_stride = kv_dim, v_stride = kv_dim;
-    if (L.projection_packs[0].data && L.projection_packs[0].shape[0] == total_qkv) {
-        packed_qkv = cuda_scratch(ctx, {M, total_qkv});
-        dispatch_linear(ctx, attn_in, L.projection_packs[0], packed_qkv.ptr<float>(), M, total_qkv, H, use_fused, verify);
-        q_full_p = packed_qkv.ptr<float>();
-        k_p = q_full_p + q_proj_rows;
-        v_p = k_p + kv_dim;
-        q_stride = k_stride = v_stride = total_qkv;
-    } else {
-        q_full_t = cuda_scratch(ctx, {M, q_proj_rows});
-        k_t = cuda_scratch(ctx, {M, kv_dim});
-        v_t = cuda_scratch(ctx, {M, kv_dim});
-        dispatch_linear(ctx, attn_in, L.q_proj, q_full_t.ptr<float>(), M, q_proj_rows, H, use_fused, verify);
-        dispatch_linear(ctx, attn_in, L.k_proj, k_t.ptr<float>(), M, kv_dim, H, use_fused, verify);
-        dispatch_linear(ctx, attn_in, L.v_proj, v_t.ptr<float>(), M, kv_dim, H, use_fused, verify);
-        q_full_p = q_full_t.ptr<float>();
-        k_p = k_t.ptr<float>();
-        v_p = v_t.ptr<float>();
     }
 
     float* q_p = q_full_p;
@@ -342,28 +435,36 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
 
     // 3. Attention: sparse QSA when eligible blocks exceed top_k, otherwise exact dense GQA
     auto attn_raw = cuda_scratch(ctx, {M, q_dim});
-    const int max_q_pos = start_pos + M - 1;
-    const bool use_sparse = has_indexer && block_tokens > 0 && q4.qsa_top_k > 0 &&
-                            (max_q_pos / block_tokens) > q4.qsa_top_k;
     if (use_sparse) {
-        auto q_idx = cuda_scratch(ctx, {M, idx_h * idx_d});
-        dispatch_linear(ctx, attn_in, q4l.indexer_q_proj, q_idx.ptr<float>(), M, idx_h * idx_d, H, use_fused, verify);
-        cuda_ops::qsa_norm_rope_q_f32(q_idx.ptr<float>(), q4l.indexer_q_norm.ptr<float>(),
-                                      M, idx_h, idx_d, rot_dim, c.rms_norm_eps, c.rope_theta, start_pos, stream);
-        const int total_blocks = (start_pos + M) / block_tokens;
         auto topk_blocks = cuda_scratch(ctx, {M, q4.qsa_top_k}, DType::I32);
-        auto score_scratch = cuda_scratch(ctx, {M, std::max(1, total_blocks)});
-        const float idx_scale = 1.0f / std::sqrt(static_cast<float>(idx_d));
-        cuda_ops::qsa_indexer_topk_f32(
-            q_idx.ptr<float>(), q4_state.qsa[static_cast<size_t>(q4l.qsa_index)].pooled_k.ptr<float>(),
-            topk_blocks.ptr<int32_t>(), M, idx_h, idx_d, total_blocks, start_pos,
-            q4.qsa_top_k, idx_scale, stream, /*relu_scores=*/true, score_scratch.ptr<float>());
-        cuda_ops::qsa_sparse_gqa_f32(
-            q_p, nullptr, nullptr, kv_state, topk_blocks.ptr<int32_t>(),
-            attn_raw.ptr<float>(), M, nq, nkv, hd, q4.qsa_top_k, start_pos, scale, stream);
-        if (c.gated_q_attn) {
-            cuda_ops::apply_sigmoid_gate_f32(attn_raw.ptr<float>(), gate_p, M * q_dim, stream);
-        }
+        pp_inner_time(g_pp_inner.qsa_idx, stream, [&]() {
+            if (!shared_qsa_ok) {
+                dispatch_linear(ctx, attn_in, q4l.indexer_q_proj, q_idx.ptr<float>(), M, idx_h * idx_d, H, use_fused, verify);
+            }
+            cuda_ops::qsa_norm_rope_q_f32(q_idx.ptr<float>(), q4l.indexer_q_norm.ptr<float>(),
+                                          M, idx_h, idx_d, rot_dim, c.rms_norm_eps, c.rope_theta, start_pos, stream);
+            const int total_blocks = (start_pos + M) / block_tokens;
+            auto score_scratch = cuda_scratch(ctx, {M, std::max(1, total_blocks)});
+            const float idx_scale = 1.0f / std::sqrt(static_cast<float>(idx_d));
+            cuda_ops::qsa_indexer_topk_f32(
+                q_idx.ptr<float>(), q4_state.qsa[static_cast<size_t>(q4l.qsa_index)].pooled_k.ptr<float>(),
+                topk_blocks.ptr<int32_t>(), M, idx_h, idx_d, total_blocks, start_pos,
+                q4.qsa_top_k, idx_scale, stream, /*relu_scores=*/true, score_scratch.ptr<float>());
+        });
+        pp_inner_time(g_pp_inner.qsa_attn, stream, [&]() {
+            const size_t split_floats = cuda_ops::qsa_sparse_gqa_split_floats(M, nq, nkv, hd, q4.qsa_top_k);
+            Tensor split_scratch;
+            if (split_floats > 0) {
+                split_scratch = cuda_scratch(ctx, {static_cast<int64_t>(split_floats)});
+            }
+            cuda_ops::qsa_sparse_gqa_f32(
+                q_p, nullptr, nullptr, kv_state, topk_blocks.ptr<int32_t>(),
+                attn_raw.ptr<float>(), M, nq, nkv, hd, q4.qsa_top_k, start_pos, scale, stream,
+                split_floats > 0 ? split_scratch.ptr<float>() : nullptr, split_floats);
+            if (c.gated_q_attn) {
+                cuda_ops::apply_sigmoid_gate_f32(attn_raw.ptr<float>(), gate_p, M * q_dim, stream);
+            }
+        });
     } else if (M == 1) {
         const int visible = start_pos + 1;
         const int splits = cuda_ops::gqa_decode_split_capacity(ctx.cost_hardware(), visible,
@@ -396,7 +497,9 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
         }
     }
 
-    dispatch_linear(ctx, attn_raw.ptr<float>(), L.o_proj, attn_out, M, H, q_dim, use_fused, verify);
+    pp_inner_time(g_pp_inner.qsa_out, stream, [&]() {
+        dispatch_linear(ctx, attn_raw.ptr<float>(), L.o_proj, attn_out, M, H, q_dim, use_fused, verify);
+    });
 }
 
 void project_qwen4_mtp_hc(CudaContext& ctx, const CudaModelWeights& weights,
@@ -503,19 +606,73 @@ void execute_qwen4exp_trunk_cuda(
     const float eps = cfg.dense.rms_norm_eps;
 
     // 1. Lookup PLE n-gram embeddings on CPU/SSD pager and upload [M, ple_in_dim]
+    auto& dp = decode_step_prof();
+    const bool step_prof = dp.active && M == 1;
+    static const bool prefill_prof_env = []() {
+        const char* e = std::getenv("FUSIONRT_PREFILL_PROFILE");
+        return e && e[0] == '1';
+    }();
+    const bool prefill_prof = prefill_prof_env && M > 1;
+    struct PrefillProf {
+        bool on = false;
+        double ple_lookup_ms = 0, ple_h2d_ms = 0, ple_proj_ms = 0;
+        double hc_ms = 0, gdn_ms = 0, qsa_ms = 0, moe_ms = 0, lm_ms = 0;
+        std::chrono::steady_clock::time_point t_wall0;
+    } pp{prefill_prof};
+    auto pp_run = [&](double& acc, auto&& fn) {
+        if (!pp.on) { fn(); return; }
+        const auto t0 = std::chrono::steady_clock::now();
+        fn();
+        FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
+        acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    if (pp.on) { pp.t_wall0 = std::chrono::steady_clock::now(); g_pp_inner.reset(true); }
+    else { g_pp_inner.on = false; }
+    auto ensure_ev = [](cudaEvent_t& ev) {
+        if (!ev) FUSIONRT_CUDA_CHECK(cudaEventCreate(&ev));
+    };
     Tensor ple_emb;
     if (q4.has_ple() && q4w.ple_table) {
         if (static_cast<int>(host_tokens.size()) < M) {
             throw std::invalid_argument("Qwen4Exp PLE lookup requires host token IDs");
         }
         const int ple_in_dim = q4w.ple_table->config().output_dim();
-        thread_local std::vector<float> ple_host;
-        ple_host.resize(static_cast<size_t>(M) * ple_in_dim);
+        struct PinnedPleHost {
+            float* ptr = nullptr;
+            size_t cap = 0;
+            ~PinnedPleHost() { if (ptr) (void)cudaFreeHost(ptr); }
+            float* ensure(size_t n) {
+                if (n > cap) {
+                    if (ptr) { (void)cudaFreeHost(ptr); ptr = nullptr; cap = 0; }
+                    FUSIONRT_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&ptr), n * sizeof(float), cudaHostAllocDefault));
+                    cap = n;
+                }
+                return ptr;
+            }
+        };
+        thread_local PinnedPleHost ple_host;
+        float* ple_host_ptr = ple_host.ensure(static_cast<size_t>(M) * ple_in_dim);
+        const auto t_ple0 = (step_prof || pp.on) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         q4w.ple_table->lookup_tokens(host_tokens.first(static_cast<size_t>(M)),
-                                     q4_state.ple_prev_tokens, ple_host.data());
+                                     q4_state.ple_prev_tokens, ple_host_ptr);
+        if (step_prof || pp.on) {
+            const double ple_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_ple0).count();
+            if (step_prof) dp.ple_lookup_ms += ple_ms;
+            if (pp.on) pp.ple_lookup_ms += ple_ms;
+        }
         ple_emb = cuda_scratch(ctx, {M, ple_in_dim});
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ple_emb.ptr(), ple_host.data(), ple_emb.nbytes(),
-                                            cudaMemcpyHostToDevice, stream));
+        if (step_prof) {
+            ensure_ev(dp.ev_ple_a);
+            ensure_ev(dp.ev_ple_b);
+            dp.has_ple_h2d = true;
+            FUSIONRT_CUDA_CHECK(cudaEventRecord(dp.ev_ple_a, stream));
+        }
+        pp_run(pp.ple_h2d_ms, [&]() {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ple_emb.ptr(), ple_host_ptr, ple_emb.nbytes(),
+                                                cudaMemcpyHostToDevice, stream));
+        });
+        if (step_prof) FUSIONRT_CUDA_CHECK(cudaEventRecord(dp.ev_ple_b, stream));
         if (q4_replay) {
             q4_replay->tokens.assign(host_tokens.begin(), host_tokens.begin() + M);
             q4_replay->start_pos = start_pos;
@@ -529,23 +686,47 @@ void execute_qwen4exp_trunk_cuda(
     }
 
     // 2. Expand input embeddings [M, H] -> res_hc [M, hc, H]
-    auto res_hc = cuda_scratch(ctx, {M, hc_dim});
+    // Alias res_hc directly to nextn_out during prefill so M=4096 fits inside 384 MiB Arena
+    // without duplicating the 128 MiB [M, hc*H] residual buffer.
+    const int sub_cap = (!verify && !q4_replay && !gdn_replay && M > 1024) ? 1024 : M;
+    const bool alias_nextn = nextn_out != nullptr && !verify;
+    auto res_hc = alias_nextn
+        ? Tensor::make_contiguous({M, hc_dim}, DType::F32, Backend::CUDA, nextn_out)
+        : cuda_scratch(ctx, {M, hc_dim});
     auto mixed = cuda_scratch(ctx, {M, H});
-    auto block_out = cuda_scratch(ctx, {M, H});
+    auto block_out = cuda_scratch(ctx, {sub_cap, H});
     auto inject = cuda_scratch(ctx, {M, hc});
 
     const auto& dense_layers = weights.dense_layers();
     const auto& gdn_layers = weights.gdn_layers();
     const auto& moe_layers = weights.moe_layers();
+    const int route_pos = ctx.moe_route_trace && ctx.moe_route_trace->enabled_for(&moe_layers) ? start_pos : -1;
 
-    const bool can_graph = use_graph && M == 1 && !verify && !q4_replay && !gdn_replay &&
-                           !layer_trace && !ctx.moe_route_trace;
+    const bool async_moe_ready = (M >= 1 && M <= cuda_ops::kMoeAsyncMaxM && !layer_trace && !ctx.moe_route_trace) && [&]() {
+        if (!ctx.cpu_moe_q8()) return false;
+        for (const auto& ml : moe_layers) {
+            if (ml.cfg.gpu_resident_experts >= ml.cfg.num_experts) continue;
+            auto* p = ml.global_pool.get();
+            if (!p || ml.pool_layer_index < 0 || p->prefill_active ||
+                ml.cfg.top_k > cuda_ops::kMoeAsyncMaxK || !p->ensure_async_ring(ctx))
+                return false;
+        }
+        return true;
+    }();
+    if (async_moe_ready) {
+        for (const auto& p : weights.moe_pools()) {
+            if (p) p->begin_async_step(ctx, stream);
+        }
+    }
+
+    // Cap verify CUDA Graph caches at M <= 4 to avoid WDDM VRAM overcommitment from
+    // hundreds of unused wide-batch graph instances.
+    const bool can_graph = use_graph && M >= 1 && M <= 4 && !layer_trace && !ctx.moe_route_trace && !step_prof;
     Qwen4ExpGraphCache* gc = nullptr;
     if (can_graph) {
-        if (!q4_state.graph_cache) {
-            q4_state.graph_cache = std::make_shared<Qwen4ExpGraphCache>();
-        }
-        gc = q4_state.graph_cache.get();
+        auto& slot = q4_state.graph_caches[static_cast<size_t>(M)];
+        if (!slot) slot = std::make_shared<Qwen4ExpGraphCache>();
+        gc = slot.get();
         if (!gc->capture_failed) {
             Qwen4ExpGraphCache::Key key;
             key.tok_embd = tok_embd_in.ptr();
@@ -558,21 +739,36 @@ void execute_qwen4exp_trunk_cuda(
             key.nextn_out = nextn_out;
             key.ple_conv = q4_state.ple_conv_state.data ? q4_state.ple_conv_state.ptr() : nullptr;
             key.gdn_first = gdn_states.empty() ? nullptr : gdn_states[0].recurrence.ptr();
+            key.ple_norm_record = (q4_replay && q4_replay->ple_norm_record.data) ? q4_replay->ple_norm_record.ptr() : nullptr;
+            key.gdn_replay = gdn_replay ? (!gdn_replay->layers.empty() ? gdn_replay->layers[0].khat.ptr() : nullptr) : nullptr;
+            key.q4_replay = q4_replay;
             key.scratch_offset = ctx.scratch_arena().used();
             key.use_fused = use_fused;
             key.compute_logits = compute_logits;
+            key.all_logits = all_logits;
+            key.verify = verify;
+            key.moe_fused = async_moe_ready;
+            key.M = M;
             key.num_layers = cfg.num_layers;
             if (!gc->initialized || !(gc->key == key)) {
                 gc->reset();
                 gc->key = key;
                 gc->pre_attn.resize(static_cast<size_t>(cfg.num_layers));
                 gc->qsa_post_attn.resize(static_cast<size_t>(cfg.num_layers));
+                if (key.moe_fused) {
+                    int qsa_count = 0;
+                    for (const auto& q4l : q4w.layers) {
+                        if (q4l.kind != 1) ++qsa_count;
+                    }
+                    gc->fused_segments.resize(static_cast<size_t>(qsa_count) + 1);
+                }
                 gc->initialized = true;
             }
         }
     }
 
     const bool defer_post_moe = (gc != nullptr && !gc->capture_failed && cfg.num_layers > 0);
+    if (step_prof) dp.graph_mode = defer_post_moe;
     auto run_segment = [&](std::unique_ptr<CudaGraphExec>& slot, auto&& fn) {
         if (!gc || gc->capture_failed) {
             fn();
@@ -592,114 +788,11 @@ void execute_qwen4exp_trunk_cuda(
         slot->launch(stream);
     };
 
-    if (!defer_post_moe) {
-        cuda_ops::gated_residual_expand_f32(tok_embd_in.ptr<float>(), res_hc.ptr<float>(), nullptr, M, hc, H, stream);
-    }
-
-    for (int il = 0; il < cfg.num_layers; ++il) {
-        const auto& q4l = q4w.layers[static_cast<size_t>(il)];
-
-        if (defer_post_moe) {
-            if (q4l.kind == 1) {
-                // GDN layer (30 of 40): fold previous post-MoE inject + PLE + HC attn + GDN + post-attn inject + HC ffn
-                // into a single zero-pos-dependence CUDA Graph.
-                run_segment(gc->pre_attn[static_cast<size_t>(il)], [&]() {
-                    if (il == 0) {
-                        cuda_ops::gated_residual_expand_f32(tok_embd_in.ptr<float>(), res_hc.ptr<float>(), nullptr, M, hc, H, stream);
-                    } else {
-                        cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
-                    }
-                    if (q4l.has_ple && ple_emb.data) {
-                        run_qwen4_ple(ctx, q4l, q4, q4_state, ple_emb, res_hc.ptr<float>(),
-                                      M, hc, H, eps, use_fused, verify, nullptr);
-                    }
-                    run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
-                               q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
-                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
-                    run_qwen4_gdn(ctx, gdn_layers[q4l.sub_index], gdn_states[q4l.sub_index], q4l.sub_index,
-                                  mixed.ptr<float>(), block_out.ptr<float>(), M, use_fused, verify, nullptr);
-                    cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), block_out.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
-                    run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
-                               q4l.hc_ffn_down, q4l.hc_ffn_up, q4l.hc_ffn_inject,
-                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
-                });
-            } else {
-                // QSA layer (10 of 40): graph-capture pre-attention (prev post-MoE + PLE + HC attn) and
-                // post-attention (post-attn inject + HC ffn), keeping pos-dependent QSA attention eager.
-                run_segment(gc->pre_attn[static_cast<size_t>(il)], [&]() {
-                    if (il == 0) {
-                        cuda_ops::gated_residual_expand_f32(tok_embd_in.ptr<float>(), res_hc.ptr<float>(), nullptr, M, hc, H, stream);
-                    } else {
-                        cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
-                    }
-                    if (q4l.has_ple && ple_emb.data) {
-                        run_qwen4_ple(ctx, q4l, q4, q4_state, ple_emb, res_hc.ptr<float>(),
-                                      M, hc, H, eps, use_fused, verify, nullptr);
-                    }
-                    run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
-                               q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
-                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
-                });
-                run_qwen4_qsa(ctx, dense_layers[q4l.sub_index], q4l, q4, kv_states[q4l.sub_index], q4_state,
-                              mixed.ptr<float>(), block_out.ptr<float>(), M, start_pos, use_fused, verify, nullptr);
-                run_segment(gc->qsa_post_attn[static_cast<size_t>(il)], [&]() {
-                    cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), block_out.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
-                    run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
-                               q4l.hc_ffn_down, q4l.hc_ffn_up, q4l.hc_ffn_inject,
-                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
-                });
-            }
-            {
-                auto moe_rewind = ctx.scratch_arena().scoped_rewind();
-                Tensor moe_io = mixed.view({H});
-                moe_layers[static_cast<size_t>(q4l.moe_index)].forward_prefill_cuda(
-                    ctx, moe_io, 1, use_fused, q4l.moe_index, -1, true);
-            }
-            continue;
-        }
-
-        if (q4l.has_ple && ple_emb.data) {
-            run_qwen4_ple(ctx, q4l, q4, q4_state, ple_emb, res_hc.ptr<float>(),
-                          M, hc, H, eps, use_fused, verify, q4_replay);
-        }
-
-        // Attention / GDN sublayer
-        run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
-                   q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
-                   mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
-        if (q4l.kind == 1) {
-            run_qwen4_gdn(ctx, gdn_layers[q4l.sub_index], gdn_states[q4l.sub_index], q4l.sub_index,
-                          mixed.ptr<float>(), block_out.ptr<float>(), M, use_fused, verify, gdn_replay);
-        } else {
-            run_qwen4_qsa(ctx, dense_layers[q4l.sub_index], q4l, q4, kv_states[q4l.sub_index], q4_state,
-                          mixed.ptr<float>(), block_out.ptr<float>(), M, start_pos, use_fused, verify, q4_replay);
-        }
-        cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), block_out.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
-
-        // MoE FFN sublayer
-        run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
-                   q4l.hc_ffn_down, q4l.hc_ffn_up, q4l.hc_ffn_inject,
-                   mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
-        Tensor moe_io = (M == 1) ? mixed.view({H}) : mixed;
-        moe_layers[static_cast<size_t>(q4l.moe_index)].forward_prefill_cuda(
-            ctx, moe_io, M, use_fused, M == 1 ? q4l.moe_index : -1, -1, !verify);
-        cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
-
-        if (layer_trace) {
-            if (layer_trace->outputs.size() <= static_cast<size_t>(il)) layer_trace->outputs.resize(static_cast<size_t>(il) + 1);
-            layer_trace->outputs[static_cast<size_t>(il)].resize(H);
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
-                layer_trace->outputs[static_cast<size_t>(il)].data(),
-                res_hc.ptr<float>() + static_cast<size_t>(M - 1) * hc_dim,
-                static_cast<size_t>(H) * sizeof(float), cudaMemcpyDeviceToHost, stream));
-        }
-    }
-
     auto run_tail = [&]() {
         if (defer_post_moe) {
             cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
         }
-        if (nextn_out) {
+        if (nextn_out && nextn_out != res_hc.ptr()) {
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
                 nextn_out, res_hc.ptr(), static_cast<size_t>(M) * hc_dim * sizeof(float),
                 cudaMemcpyDeviceToDevice, stream));
@@ -712,16 +805,318 @@ void execute_qwen4exp_trunk_cuda(
                                             : res_hc.ptr<float>();
             auto final_h = cuda_scratch(ctx, {logit_rows, H});
             const Tensor empty;
-            run_hc_mix(ctx, hc_src, q4w.output_hc_norm, empty, q4w.output_hc_down, q4w.output_hc_up, empty,
-                       final_h.ptr<float>(), nullptr, logit_rows, hc, H, hc_lr, eps, use_fused, verify);
-            dispatch_linear(ctx, final_h.ptr<float>(), weights.lm_head(), logits_buf.ptr<float>(),
-                            logit_rows, cfg.vocab_size, H, use_fused, verify);
+            pp_run(pp.hc_ms, [&]() {
+                run_hc_mix(ctx, hc_src, q4w.output_hc_norm, empty, q4w.output_hc_down, q4w.output_hc_up, empty,
+                           final_h.ptr<float>(), nullptr, logit_rows, hc, H, hc_lr, eps, use_fused, verify);
+            });
+            pp_run(pp.lm_ms, [&]() {
+                dispatch_linear(ctx, final_h.ptr<float>(), weights.lm_head(), logits_buf.ptr<float>(),
+                                logit_rows, cfg.vocab_size, H, use_fused, verify);
+            });
         }
     };
+
+    if (defer_post_moe && gc->key.moe_fused) {
+        auto emit_pre_attn = [&](int il) {
+            const auto& q4l = q4w.layers[static_cast<size_t>(il)];
+            if (il == 0) {
+                cuda_ops::gated_residual_expand_f32(tok_embd_in.ptr<float>(), res_hc.ptr<float>(), nullptr, M, hc, H, stream);
+            } else {
+                cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
+            }
+            if (q4l.has_ple && ple_emb.data) {
+                run_qwen4_ple(ctx, q4l, q4, q4_state, ple_emb, res_hc.ptr<float>(),
+                              M, hc, H, eps, use_fused, verify, q4_replay);
+            }
+            run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
+                       q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
+                       mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
+        };
+        auto emit_post_attn_moe = [&](int il) {
+            const auto& q4l = q4w.layers[static_cast<size_t>(il)];
+            cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), block_out.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
+            run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
+                       q4l.hc_ffn_down, q4l.hc_ffn_up, q4l.hc_ffn_inject,
+                       mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
+            auto moe_rewind = ctx.scratch_arena().scoped_rewind();
+            Tensor moe_io = (M == 1) ? mixed.view({H}) : mixed;
+            moe_layers[static_cast<size_t>(q4l.moe_index)].forward_prefill_cuda(
+                ctx, moe_io, M, use_fused, q4l.moe_index, -1, true);
+        };
+        std::vector<int> qsa_layers;
+        for (int il = 0; il < cfg.num_layers; ++il) {
+            if (q4w.layers[static_cast<size_t>(il)].kind != 1) qsa_layers.push_back(il);
+        }
+        const size_t seg_count = qsa_layers.size() + 1;
+        std::unique_ptr<CudaGraphExec> fallback_slot;
+        for (size_t seg = 0; seg < seg_count; ++seg) {
+            const int prev_qsa = (seg == 0) ? -1 : qsa_layers[seg - 1];
+            const int next_qsa = (seg < qsa_layers.size()) ? qsa_layers[seg] : cfg.num_layers;
+            auto& seg_slot = (!gc->capture_failed && seg < gc->fused_segments.size())
+                ? gc->fused_segments[seg] : fallback_slot;
+            run_segment(seg_slot, [&]() {
+                if (prev_qsa >= 0) emit_post_attn_moe(prev_qsa);
+                for (int il = prev_qsa + 1; il < next_qsa; ++il) {
+                    emit_pre_attn(il);
+                    const auto& q4l = q4w.layers[static_cast<size_t>(il)];
+                    run_qwen4_gdn(ctx, gdn_layers[q4l.sub_index], gdn_states[q4l.sub_index], q4l.sub_index,
+                                  mixed.ptr<float>(), block_out.ptr<float>(), M, use_fused, verify, gdn_replay);
+                    emit_post_attn_moe(il);
+                }
+                if (next_qsa < cfg.num_layers) emit_pre_attn(next_qsa);
+                else run_tail();
+            });
+            ctx.submit_moe_gpu_work();
+            if (next_qsa < cfg.num_layers) {
+                const auto& q4l = q4w.layers[static_cast<size_t>(next_qsa)];
+                run_qwen4_qsa(ctx, dense_layers[q4l.sub_index], q4l, q4, kv_states[q4l.sub_index], q4_state,
+                              mixed.ptr<float>(), block_out.ptr<float>(), M, start_pos, use_fused, verify, q4_replay);
+            }
+        }
+        return;
+    }
+
+    if (!defer_post_moe) {
+        cuda_ops::gated_residual_expand_f32(tok_embd_in.ptr<float>(), res_hc.ptr<float>(), nullptr, M, hc, H, stream);
+    }
+    const double pp_pre_loop_ms = pp.on
+        ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pp.t_wall0).count()
+        : 0.0;
+
+    for (int il = 0; il < cfg.num_layers; ++il) {
+        const auto t_layer0 = pp.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const double h0 = pp.hc_ms, g0 = pp.gdn_ms, q0 = pp.qsa_ms, m0 = pp.moe_ms, p0 = pp.ple_proj_ms;
+        const auto& q4l = q4w.layers[static_cast<size_t>(il)];
+
+        if (defer_post_moe) {
+            auto* le = step_prof ? &dp.layer(il) : nullptr;
+            if (q4l.kind == 1) {
+                // GDN layer (30 of 40): fold previous post-MoE inject + PLE + HC attn + GDN + post-attn inject + HC ffn
+                // into a single zero-pos-dependence CUDA Graph.
+                if (le) {
+                    ++dp.gdn_layers;
+                    le->is_qsa = false;
+                    le->has_pre = true;
+                    ensure_ev(le->pre_a);
+                    ensure_ev(le->pre_b);
+                    FUSIONRT_CUDA_CHECK(cudaEventRecord(le->pre_a, stream));
+                }
+                run_segment(gc->pre_attn[static_cast<size_t>(il)], [&]() {
+                    if (il == 0) {
+                        cuda_ops::gated_residual_expand_f32(tok_embd_in.ptr<float>(), res_hc.ptr<float>(), nullptr, M, hc, H, stream);
+                    } else {
+                        cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
+                    }
+                    if (q4l.has_ple && ple_emb.data) {
+                        run_qwen4_ple(ctx, q4l, q4, q4_state, ple_emb, res_hc.ptr<float>(),
+                                      M, hc, H, eps, use_fused, verify, q4_replay);
+                    }
+                    run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
+                               q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
+                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
+                    run_qwen4_gdn(ctx, gdn_layers[q4l.sub_index], gdn_states[q4l.sub_index], q4l.sub_index,
+                                  mixed.ptr<float>(), block_out.ptr<float>(), M, use_fused, verify, gdn_replay);
+                    cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), block_out.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
+                    run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
+                               q4l.hc_ffn_down, q4l.hc_ffn_up, q4l.hc_ffn_inject,
+                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
+                });
+                if (le) FUSIONRT_CUDA_CHECK(cudaEventRecord(le->pre_b, stream));
+            } else {
+                // QSA layer (10 of 40): graph-capture pre-attention (prev post-MoE + PLE + HC attn) and
+                // post-attention (post-attn inject + HC ffn), keeping pos-dependent QSA attention eager.
+                if (le) {
+                    ++dp.qsa_layers;
+                    le->is_qsa = true;
+                    le->has_pre = true;
+                    le->has_qsa = true;
+                    le->has_post = true;
+                    ensure_ev(le->pre_a);
+                    ensure_ev(le->pre_b);
+                    ensure_ev(le->qsa_a);
+                    ensure_ev(le->qsa_b);
+                    ensure_ev(le->post_a);
+                    ensure_ev(le->post_b);
+                    FUSIONRT_CUDA_CHECK(cudaEventRecord(le->pre_a, stream));
+                }
+                run_segment(gc->pre_attn[static_cast<size_t>(il)], [&]() {
+                    if (il == 0) {
+                        cuda_ops::gated_residual_expand_f32(tok_embd_in.ptr<float>(), res_hc.ptr<float>(), nullptr, M, hc, H, stream);
+                    } else {
+                        cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
+                    }
+                    if (q4l.has_ple && ple_emb.data) {
+                        run_qwen4_ple(ctx, q4l, q4, q4_state, ple_emb, res_hc.ptr<float>(),
+                                      M, hc, H, eps, use_fused, verify, q4_replay);
+                    }
+                    run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
+                               q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
+                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
+                });
+                if (le) {
+                    FUSIONRT_CUDA_CHECK(cudaEventRecord(le->pre_b, stream));
+                    FUSIONRT_CUDA_CHECK(cudaEventRecord(le->qsa_a, stream));
+                }
+                run_qwen4_qsa(ctx, dense_layers[q4l.sub_index], q4l, q4, kv_states[q4l.sub_index], q4_state,
+                              mixed.ptr<float>(), block_out.ptr<float>(), M, start_pos, use_fused, verify, q4_replay);
+                if (le) {
+                    FUSIONRT_CUDA_CHECK(cudaEventRecord(le->qsa_b, stream));
+                    FUSIONRT_CUDA_CHECK(cudaEventRecord(le->post_a, stream));
+                }
+                run_segment(gc->qsa_post_attn[static_cast<size_t>(il)], [&]() {
+                    cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), block_out.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
+                    run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
+                               q4l.hc_ffn_down, q4l.hc_ffn_up, q4l.hc_ffn_inject,
+                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
+                });
+                if (le) FUSIONRT_CUDA_CHECK(cudaEventRecord(le->post_b, stream));
+            }
+            {
+                auto moe_rewind = ctx.scratch_arena().scoped_rewind();
+                Tensor moe_io = (M == 1) ? mixed.view({H}) : mixed;
+                moe_layers[static_cast<size_t>(q4l.moe_index)].forward_prefill_cuda(
+                    ctx, moe_io, M, use_fused, q4l.moe_index, -1, true);
+            }
+            continue;
+        }
+
+        auto* le = step_prof ? &dp.layer(il) : nullptr;
+        if (le) {
+            if (q4l.kind == 1) ++dp.gdn_layers;
+            else ++dp.qsa_layers;
+            le->is_qsa = (q4l.kind != 1);
+            le->has_pre = true;
+            ensure_ev(le->pre_a);
+            ensure_ev(le->pre_b);
+            FUSIONRT_CUDA_CHECK(cudaEventRecord(le->pre_a, stream));
+        }
+
+        // PLE + Attention/GDN + FFN HC prep can run in <=1024-token causal slices so
+        // M=4096 prefill shares one MoE ring upload across the whole prompt.
+        for (int sub = 0; sub < M; sub += sub_cap) {
+            const int sm = std::min(sub_cap, M - sub);
+            float* sub_res_hc = res_hc.ptr<float>() + static_cast<size_t>(sub) * hc_dim;
+            float* sub_mixed = mixed.ptr<float>() + static_cast<size_t>(sub) * H;
+            float* sub_inject = inject.ptr<float>() + static_cast<size_t>(sub) * hc;
+            const Tensor sub_ple = (q4l.has_ple && ple_emb.data)
+                ? (sub_cap < M ? ple_emb.slice_dim0(sub, sm) : ple_emb)
+                : Tensor{};
+
+            if (q4l.has_ple && sub_ple.data) {
+                pp_run(pp.ple_proj_ms, [&]() {
+                    run_qwen4_ple(ctx, q4l, q4, q4_state, sub_ple, sub_res_hc,
+                                  sm, hc, H, eps, use_fused, verify, q4_replay);
+                });
+            }
+
+            // Attention / GDN sublayer
+            pp_run(pp.hc_ms, [&]() {
+                run_hc_mix(ctx, sub_res_hc, q4l.hc_attn_norm, q4l.hc_attn_down_inject,
+                           q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
+                           sub_mixed, sub_inject, sm, hc, H, hc_lr, eps, use_fused, verify);
+            });
+            if (q4l.kind == 1) {
+                pp_run(pp.gdn_ms, [&]() {
+                    run_qwen4_gdn(ctx, gdn_layers[q4l.sub_index], gdn_states[q4l.sub_index], q4l.sub_index,
+                                  sub_mixed, block_out.ptr<float>(), sm, use_fused, verify, gdn_replay);
+                });
+            } else {
+                if (le) {
+                    FUSIONRT_CUDA_CHECK(cudaEventRecord(le->pre_b, stream));
+                    le->has_qsa = true;
+                    ensure_ev(le->qsa_a);
+                    ensure_ev(le->qsa_b);
+                    FUSIONRT_CUDA_CHECK(cudaEventRecord(le->qsa_a, stream));
+                }
+                pp_run(pp.qsa_ms, [&]() {
+                    run_qwen4_qsa(ctx, dense_layers[q4l.sub_index], q4l, q4, kv_states[q4l.sub_index], q4_state,
+                                  sub_mixed, block_out.ptr<float>(), sm, start_pos + sub, use_fused, verify, q4_replay);
+                });
+                if (le) {
+                    FUSIONRT_CUDA_CHECK(cudaEventRecord(le->qsa_b, stream));
+                    le->has_post = true;
+                    ensure_ev(le->post_a);
+                    ensure_ev(le->post_b);
+                    FUSIONRT_CUDA_CHECK(cudaEventRecord(le->post_a, stream));
+                }
+            }
+            pp_run(pp.hc_ms, [&]() {
+                cuda_ops::hc_post_inject_f32(sub_res_hc, block_out.ptr<float>(), sub_inject, sm, hc, H, stream);
+
+                // MoE FFN sublayer
+                run_hc_mix(ctx, sub_res_hc, q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
+                           q4l.hc_ffn_down, q4l.hc_ffn_up, q4l.hc_ffn_inject,
+                           sub_mixed, sub_inject, sm, hc, H, hc_lr, eps, use_fused, verify);
+            });
+        }
+        if (le) {
+            FUSIONRT_CUDA_CHECK(cudaEventRecord(le->is_qsa ? le->post_b : le->pre_b, stream));
+        }
+        Tensor moe_io = (M == 1) ? mixed.view({H}) : mixed;
+        pp_run(pp.moe_ms, [&]() {
+            moe_layers[static_cast<size_t>(q4l.moe_index)].forward_prefill_cuda(
+                ctx, moe_io, M, use_fused, q4l.moe_index, route_pos, true);
+        });
+        pp_run(pp.hc_ms, [&]() {
+            cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
+        });
+
+        if (layer_trace) {
+            if (layer_trace->outputs.size() <= static_cast<size_t>(il)) layer_trace->outputs.resize(static_cast<size_t>(il) + 1);
+            layer_trace->outputs[static_cast<size_t>(il)].resize(H);
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                layer_trace->outputs[static_cast<size_t>(il)].data(),
+                res_hc.ptr<float>() + static_cast<size_t>(M - 1) * hc_dim,
+                static_cast<size_t>(H) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        }
+
+        if (pp.on && M >= 3968) {
+            const double lw = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_layer0).count();
+            if (lw > 75.0 || il == 0 || il == cfg.num_layers - 1) {
+                std::cerr << "[P_LAYER L" << il << " M=" << M << "] wall=" << lw
+                          << " ple=" << (pp.ple_proj_ms - p0)
+                          << " hc=" << (pp.hc_ms - h0)
+                          << " gdn=" << (pp.gdn_ms - g0)
+                          << " qsa=" << (pp.qsa_ms - q0)
+                          << " moe=" << (pp.moe_ms - m0) << "ms\n";
+            }
+        }
+    }
+
+    if (step_prof) {
+        ensure_ev(dp.ev_tail_a);
+        ensure_ev(dp.ev_tail_b);
+        dp.has_tail = true;
+        FUSIONRT_CUDA_CHECK(cudaEventRecord(dp.ev_tail_a, stream));
+    }
     if (defer_post_moe) {
         run_segment(gc->tail, run_tail);
     } else {
         run_tail();
+    }
+    if (step_prof) FUSIONRT_CUDA_CHECK(cudaEventRecord(dp.ev_tail_b, stream));
+    if (pp.on) {
+        FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
+        const double wall_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - pp.t_wall0).count();
+        std::cerr << "[PREFILL_PROF M=" << M << " pos=" << start_pos << " sub_cap=" << sub_cap << "]"
+                  << " wall=" << wall_ms << "ms"
+                  << " pre_loop=" << pp_pre_loop_ms << "ms"
+                  << " ple_lookup=" << pp.ple_lookup_ms << "ms"
+                  << " ple_h2d=" << pp.ple_h2d_ms << "ms"
+                  << " ple_proj=" << pp.ple_proj_ms << "ms"
+                  << " hc=" << pp.hc_ms << "ms"
+                  << " gdn=" << pp.gdn_ms << "ms"
+                  << " qsa=" << pp.qsa_ms << "ms"
+                  << " moe=" << pp.moe_ms << "ms"
+                  << " lm=" << pp.lm_ms << "ms\n";
+        std::cerr << "[PREFILL_INNER M=" << M << "]"
+                  << " hc(norm=" << g_pp_inner.hc_norm << ",dn=" << g_pp_inner.hc_down
+                  << ",up=" << g_pp_inner.hc_up << ",mn=" << g_pp_inner.hc_mean << ")"
+                  << " gdn(p=" << g_pp_inner.gdn_proj << ",r=" << g_pp_inner.gdn_rec << ",o=" << g_pp_inner.gdn_out << ")"
+                  << " qsa(p=" << g_pp_inner.qsa_proj << ",i=" << g_pp_inner.qsa_idx
+                  << ",a=" << g_pp_inner.qsa_attn << ",o=" << g_pp_inner.qsa_out << ")ms\n";
+        g_pp_inner.on = false;
     }
 }
 
@@ -747,42 +1142,53 @@ void append_qwen4exp_mtp_kv_rows_cuda(
     const int K = d.num_key_value_heads * d.head_dim;
     const int rot_dim = d.rotary_dims();
 
-    auto res_hc = cuda_scratch(ctx, {rows, hc_dim});
-    project_qwen4_mtp_hc(ctx, weights, ids, seed, res_hc.ptr<float>(), rows, zero_first, use_fused);
+    for (int off = 0; off < rows; off += 1024) {
+        auto chunk_rewind = ctx.scratch_arena().scoped_rewind();
+        const int cr = std::min(1024, rows - off);
+        Tensor sub_ids = (cr == rows && off == 0) ? ids : ids.slice_dim0(off, cr);
+        const float* sub_seed = zero_first
+            ? (off == 0 ? seed : seed + static_cast<size_t>(off - 1) * hc_dim)
+            : (seed + static_cast<size_t>(off) * hc_dim);
+        const bool sub_zero_first = zero_first && (off == 0);
+        const int sub_pos = position + off;
 
-    auto mixed = cuda_scratch(ctx, {rows, H});
-    run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
-               q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
-               mixed.ptr<float>(), nullptr, rows, hc, H, hc_lr, eps, use_fused, false);
+        auto res_hc = cuda_scratch(ctx, {cr, hc_dim});
+        project_qwen4_mtp_hc(ctx, weights, sub_ids, sub_seed, res_hc.ptr<float>(), cr, sub_zero_first, use_fused);
 
-    if (q4l.qsa_index >= 0 && q4l.indexer_k_proj.data) {
-        const int idx_d = q4.indexer_key_length;
-        const int block_tokens = q4l.qsa_compress_ratio > 0 ? q4l.qsa_compress_ratio : q4.qsa_block_tokens;
-        auto k_idx_raw = cuda_scratch(ctx, {rows, idx_d});
-        dispatch_linear(ctx, mixed.ptr<float>(), q4l.indexer_k_proj, k_idx_raw.ptr<float>(), rows, idx_d, H, use_fused);
-        update_qsa_indexer_cache(ctx, q4_state.qsa[static_cast<size_t>(q4l.qsa_index)],
-                                 k_idx_raw.ptr<float>(), q4l.indexer_k_norm, rows, position,
-                                 block_tokens, idx_d, rot_dim, eps, d.rope_theta, /*update_tail=*/true);
+        auto mixed = cuda_scratch(ctx, {cr, H});
+        run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
+                   q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
+                   mixed.ptr<float>(), nullptr, cr, hc, H, hc_lr, eps, use_fused, false);
+
+        if (q4l.qsa_index >= 0 && q4l.indexer_k_proj.data) {
+            const int idx_d = q4.indexer_key_length;
+            const int block_tokens = q4l.qsa_compress_ratio > 0 ? q4l.qsa_compress_ratio : q4.qsa_block_tokens;
+            auto k_idx_raw = cuda_scratch(ctx, {cr, idx_d});
+            dispatch_linear(ctx, mixed.ptr<float>(), q4l.indexer_k_proj, k_idx_raw.ptr<float>(), cr, idx_d, H, use_fused);
+            update_qsa_indexer_cache(ctx, q4_state.qsa[static_cast<size_t>(q4l.qsa_index)],
+                                     k_idx_raw.ptr<float>(), q4l.indexer_k_norm, cr, sub_pos,
+                                     block_tokens, idx_d, rot_dim, eps, d.rope_theta, /*update_tail=*/true);
+        }
+
+        auto key = cuda_scratch(ctx, {cr, K});
+        auto value = cuda_scratch(ctx, {cr, K});
+        dispatch_linear(ctx, mixed.ptr<float>(), layer.k_proj, key.ptr<float>(), cr, K, H, use_fused);
+        dispatch_linear(ctx, mixed.ptr<float>(), layer.v_proj, value.ptr<float>(), cr, K, H, use_fused);
+        const cuda_ops::CudaMultimodalRope mrope{nullptr, 0, d.mrope_sections[0], d.mrope_sections[1], d.mrope_sections[2]};
+        cuda_ops::fused_bias_qk_norm_rope_kv_append_f32(
+            nullptr, key.ptr<float>(), value.ptr<float>(),
+            nullptr, layer.k_norm_w.ptr<float>(), nullptr, layer.k_bias.ptr<float>(), layer.v_bias.ptr<float>(),
+            false, nullptr, nullptr, cr, 0, d.num_key_value_heads, d.head_dim, rot_dim, sub_pos, nullptr,
+            d.rope_theta, d.rms_norm_eps, d.rope_neox, stream, 0, K, K, layer.rope_factors.ptr<float>(),
+            cache.dtype, cache, layer.v_norm, mrope);
     }
-
-    auto key = cuda_scratch(ctx, {rows, K});
-    auto value = cuda_scratch(ctx, {rows, K});
-    dispatch_linear(ctx, mixed.ptr<float>(), layer.k_proj, key.ptr<float>(), rows, K, H, use_fused);
-    dispatch_linear(ctx, mixed.ptr<float>(), layer.v_proj, value.ptr<float>(), rows, K, H, use_fused);
-    const cuda_ops::CudaMultimodalRope mrope{nullptr, 0, d.mrope_sections[0], d.mrope_sections[1], d.mrope_sections[2]};
-    cuda_ops::fused_bias_qk_norm_rope_kv_append_f32(
-        nullptr, key.ptr<float>(), value.ptr<float>(),
-        nullptr, layer.k_norm_w.ptr<float>(), nullptr, layer.k_bias.ptr<float>(), layer.v_bias.ptr<float>(),
-        false, nullptr, nullptr, rows, 0, d.num_key_value_heads, d.head_dim, rot_dim, position, nullptr,
-        d.rope_theta, d.rms_norm_eps, d.rope_neox, stream, 0, K, K, layer.rope_factors.ptr<float>(),
-        cache.dtype, cache, layer.v_norm, mrope);
 }
 
 void execute_qwen4exp_mtp_step_cuda(
     CudaContext& ctx, const CudaModelWeights& weights, CudaQwen4ExpState& q4_state,
     const std::vector<CudaKvView>& kv_states, const Tensor& tok_id_dev,
     const float* seed_hc, float* next_hidden_out, Tensor& logits_buf,
-    int position, bool use_draft_hidden, bool use_fused) {
+    int position, bool use_draft_hidden, bool use_fused, bool use_graph) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const auto& cfg = weights.config();
@@ -801,15 +1207,58 @@ void execute_qwen4exp_mtp_step_cuda(
     const auto& cache = kv_states.back();
 
     auto res_hc = cuda_scratch(ctx, {1, hc_dim});
-    project_qwen4_mtp_hc(ctx, weights, tok_id_dev, seed_hc, res_hc.ptr<float>(), 1, false, use_fused);
-
     auto mixed = cuda_scratch(ctx, {1, H});
     auto block_out = cuda_scratch(ctx, {1, H});
     auto inject = cuda_scratch(ctx, {1, hc});
 
-    run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
-               q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
-               mixed.ptr<float>(), inject.ptr<float>(), 1, hc, H, hc_lr, eps, use_fused, false);
+    Qwen4ExpMtpGraphCache* gc = nullptr;
+    if (use_graph) {
+        if (!q4_state.mtp_graph_cache) q4_state.mtp_graph_cache = std::make_shared<Qwen4ExpMtpGraphCache>();
+        gc = q4_state.mtp_graph_cache.get();
+        if (!gc->capture_failed) {
+            Qwen4ExpMtpGraphCache::Key key;
+            key.tok_id = tok_id_dev.ptr();
+            key.seed_hc = seed_hc;
+            key.next_hidden_out = next_hidden_out;
+            key.logits = logits_buf.ptr();
+            key.res_hc = res_hc.ptr();
+            key.mixed = mixed.ptr();
+            key.block_out = block_out.ptr();
+            key.inject = inject.ptr();
+            key.scratch_offset = ctx.scratch_arena().used();
+            key.use_fused = use_fused;
+            if (!gc->initialized || !(gc->key == key)) {
+                gc->reset();
+                gc->key = key;
+                gc->initialized = true;
+            }
+        }
+    }
+    auto run_seg = [&](std::unique_ptr<CudaGraphExec>* slot, auto&& fn) {
+        if (!gc || gc->capture_failed || !slot) {
+            fn();
+            return;
+        }
+        if (!*slot) *slot = std::make_unique<CudaGraphExec>();
+        if (!(*slot)->valid()) {
+            try {
+                (*slot)->capture(stream, fn);
+            } catch (...) {
+                gc->capture_failed = true;
+                gc->reset();
+                fn();
+                return;
+            }
+        }
+        (*slot)->launch(stream);
+    };
+
+    run_seg(gc ? &gc->pre_attn : nullptr, [&]() {
+        project_qwen4_mtp_hc(ctx, weights, tok_id_dev, seed_hc, res_hc.ptr<float>(), 1, false, use_fused);
+        run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
+                   q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
+                   mixed.ptr<float>(), inject.ptr<float>(), 1, hc, H, hc_lr, eps, use_fused, false);
+    });
     // Avoid clobbering blk.40 raw_tail_k during speculative chained draft steps (depth > 1).
     CudaQwen4ExpState* qsa_state_ptr = &q4_state;
     CudaQwen4ExpLayer q4l_eff = q4l;
@@ -822,28 +1271,33 @@ void execute_qwen4exp_mtp_step_cuda(
     }
     run_qwen4_qsa(ctx, layer, q4l_eff, q4, cache, *qsa_state_ptr,
                   mixed.ptr<float>(), block_out.ptr<float>(), 1, position, use_fused, false, nullptr);
-    cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), block_out.ptr<float>(), inject.ptr<float>(), 1, hc, H, stream);
 
-    run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
-               q4l.hc_ffn_down, q4l.hc_ffn_up, q4l.hc_ffn_inject,
-               mixed.ptr<float>(), inject.ptr<float>(), 1, hc, H, hc_lr, eps, use_fused, false);
-    Tensor moe_io = mixed.view({H});
-    moe.forward_prefill_cuda(ctx, moe_io, 1, use_fused, q4l.moe_index, -1, true);
-    cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), mixed.ptr<float>(), inject.ptr<float>(), 1, hc, H, stream);
-
-    if (next_hidden_out) {
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(next_hidden_out, res_hc.ptr(),
-                                            static_cast<size_t>(hc_dim) * sizeof(float),
-                                            cudaMemcpyDeviceToDevice, stream));
+    run_seg(gc ? &gc->post_attn : nullptr, [&]() {
+        cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), block_out.ptr<float>(), inject.ptr<float>(), 1, hc, H, stream);
+        run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
+                   q4l.hc_ffn_down, q4l.hc_ffn_up, q4l.hc_ffn_inject,
+                   mixed.ptr<float>(), inject.ptr<float>(), 1, hc, H, hc_lr, eps, use_fused, false);
+    });
+    {
+        auto moe_rewind = ctx.scratch_arena().scoped_rewind();
+        Tensor moe_io = mixed.view({H});
+        moe.forward_prefill_cuda(ctx, moe_io, 1, use_fused, q4l.moe_index, -1, true);
     }
-
-    auto final_h = cuda_scratch(ctx, {1, H});
-    const Tensor empty;
-    run_hc_mix(ctx, res_hc.ptr<float>(), q4w.mtp_hc_head_norm, empty,
-               q4w.mtp_hc_head_down, q4w.mtp_hc_head_up, empty,
-               final_h.ptr<float>(), nullptr, 1, hc, H, hc_lr, eps, use_fused, false);
-    const Tensor& head = mtp.draft_head_q4.data ? mtp.draft_head_q4 : mtp.head;
-    dispatch_linear(ctx, final_h.ptr<float>(), head, logits_buf.ptr<float>(), 1, cfg.vocab_size, H, use_fused);
+    run_seg(gc ? &gc->tail : nullptr, [&]() {
+        cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), mixed.ptr<float>(), inject.ptr<float>(), 1, hc, H, stream);
+        if (next_hidden_out) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(next_hidden_out, res_hc.ptr(),
+                                                static_cast<size_t>(hc_dim) * sizeof(float),
+                                                cudaMemcpyDeviceToDevice, stream));
+        }
+        auto final_h = cuda_scratch(ctx, {1, H});
+        const Tensor empty;
+        run_hc_mix(ctx, res_hc.ptr<float>(), q4w.mtp_hc_head_norm, empty,
+                   q4w.mtp_hc_head_down, q4w.mtp_hc_head_up, empty,
+                   final_h.ptr<float>(), nullptr, 1, hc, H, hc_lr, eps, use_fused, false);
+        const Tensor& head = mtp.draft_head_q4.data ? mtp.draft_head_q4 : mtp.head;
+        dispatch_linear(ctx, final_h.ptr<float>(), head, logits_buf.ptr<float>(), 1, cfg.vocab_size, H, use_fused);
+    });
 }
 
 }  // namespace fusionrt

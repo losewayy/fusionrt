@@ -61,6 +61,221 @@ int GlobalExpertArena::resident_count() const {
                                           [](int32_t gid) { return gid >= 0; }));
 }
 
+void GlobalExpertArena::observe_step_decay() {
+    if (!initialized_) return;
+    if (observations_ % config_.adapt_every == 0) {
+        for (auto& value : heat_) value *= config_.decay;
+    }
+    ++observations_;
+    for (auto& value : placement_heat_) value *= config_.swap_decay;
+}
+
+void GlobalExpertArena::observe_layer_routes(int layer, std::span<const int32_t> experts) {
+    if (!initialized_ || layer < 0 || layer >= config_.num_layers) return;
+    const int base = layer * config_.experts_per_layer;
+    for (const int expert : experts) {
+        if (expert < 0 || expert >= config_.experts_per_layer) continue;
+        const int32_t gid = base + expert;
+        heat_[gid] += 1.0;
+        placement_heat_[gid] += 1.0;
+        push_recent(gid);
+    }
+}
+
+void GlobalExpertArena::warm_prefill_layer(int layer, std::span<const int32_t> experts) {
+    if (!initialized_ || layer < 0 || layer >= config_.num_layers) return;
+    const int base = layer * config_.experts_per_layer;
+    for (const int expert : experts) {
+        if (expert < 0 || expert >= config_.experts_per_layer) continue;
+        const int32_t gid = base + expert;
+        heat_[gid] += 1.0;
+        placement_heat_[gid] += 1.0;
+    }
+}
+
+void GlobalExpertArena::normalize_prefill_heat(double max_heat) {
+    if (!initialized_ || max_heat <= 0.0) return;
+    double peak = 0.0;
+    for (const double value : placement_heat_) peak = std::max(peak, value);
+    if (peak > max_heat) {
+        const double scale = max_heat / peak;
+        for (double& value : placement_heat_) value *= scale;
+        for (double& value : heat_) value *= scale;
+    }
+    std::fill(recent_counts_.begin(), recent_counts_.end(), 0);
+    ring_.clear();
+    ring_pos_ = 0;
+}
+
+std::vector<GlobalExpertArena::SwapOp> GlobalExpertArena::plan_layer_swaps(
+    int layer, int max_swaps, std::span<const int32_t> recent_experts, bool force, int active_l1_limit) {
+    std::vector<SwapOp> plan;
+    if (!initialized_ || layer < 0 || layer >= config_.num_layers || max_swaps <= 0) return plan;
+    const int base = layer * config_.experts_per_layer;
+    const int min_sightings = (!force && config_.recent_window > 0) ? std::max(1, config_.recent_min) : 0;
+
+    std::vector<int32_t> protected_gids;
+    protected_gids.reserve(recent_experts.size());
+    std::vector<int32_t> candidates;
+    candidates.reserve(recent_experts.size());
+    for (const int32_t expert : recent_experts) {
+        if (expert < 0 || expert >= config_.experts_per_layer) continue;
+        const int32_t gid = base + expert;
+        if (std::find(protected_gids.begin(), protected_gids.end(), gid) != protected_gids.end()) continue;
+        protected_gids.push_back(gid);
+        if (slot_map_[gid] >= 0) continue;
+        if (!(placement_heat_[gid] > 0.0) && !force) continue;
+        if (recent_sightings(gid) < min_sightings) continue;
+        candidates.push_back(gid);
+    }
+    if (candidates.empty()) return plan;
+
+    std::sort(candidates.begin(), candidates.end(), [&](int32_t lhs, int32_t rhs) {
+        if (placement_heat_[lhs] != placement_heat_[rhs]) return placement_heat_[lhs] > placement_heat_[rhs];
+        return lhs < rhs;
+    });
+
+    const size_t limit = active_l1_limit >= 0
+        ? std::min(slot_to_expert_.size(), static_cast<size_t>(active_l1_limit))
+        : slot_to_expert_.size();
+    std::vector<std::pair<double, int32_t>> victims;
+    victims.reserve(limit);
+    for (size_t slot = 0; slot < limit; ++slot) {
+        const int32_t gid = slot_to_expert_[slot];
+        if (gid < 0) continue;
+        if (std::find(protected_gids.begin(), protected_gids.end(), gid) != protected_gids.end()) continue;
+        victims.emplace_back(placement_heat_[gid], static_cast<int32_t>(slot));
+    }
+    std::sort(victims.begin(), victims.end(), [](const auto& lhs, const auto& rhs) {
+        if (lhs.first != rhs.first) return lhs.first < rhs.first;
+        return lhs.second < rhs.second;
+    });
+
+    size_t next_victim = 0;
+    for (const int32_t candidate : candidates) {
+        if (static_cast<int>(plan.size()) >= max_swaps || next_victim >= victims.size()) break;
+        if (!force && !(placement_heat_[candidate] > config_.swap_margin * victims[next_victim].first)) break;
+        SwapOp op;
+        op.evict_slot = victims[next_victim].second;
+        op.evict_expert = slot_to_expert_[op.evict_slot];
+        op.promote_expert = candidate;
+        op.l2_index = l2_index_[candidate];
+        plan.push_back(op);
+        ++next_victim;
+    }
+    return plan;
+}
+
+std::vector<GlobalExpertArena::SwapOp> GlobalExpertArena::plan_batch_swaps(
+    std::span<const std::pair<int, std::span<const int32_t>>> layer_routes,
+    int total_budget, int per_layer_cap, size_t& round_robin_cursor,
+    bool force, int active_l1_limit) {
+    std::vector<SwapOp> plan;
+    const size_t n_routes = layer_routes.size();
+    if (!initialized_ || n_routes == 0 || total_budget <= 0 || per_layer_cap <= 0) return plan;
+    const int min_sightings = (!force && config_.recent_window > 0) ? std::max(1, config_.recent_min) : 0;
+
+    std::vector<int32_t> protected_gids;
+    protected_gids.reserve(n_routes * 8);
+    for (size_t idx = 0; idx < n_routes; ++idx) {
+        const auto& [layer, recent_experts] = layer_routes[idx];
+        if (layer < 0 || layer >= config_.num_layers) continue;
+        const int base = layer * config_.experts_per_layer;
+        for (const int32_t expert : recent_experts) {
+            if (expert < 0 || expert >= config_.experts_per_layer) continue;
+            protected_gids.push_back(base + expert);
+        }
+    }
+    std::sort(protected_gids.begin(), protected_gids.end());
+    protected_gids.erase(std::unique(protected_gids.begin(), protected_gids.end()), protected_gids.end());
+
+    const size_t limit = active_l1_limit >= 0
+        ? std::min(slot_to_expert_.size(), static_cast<size_t>(active_l1_limit))
+        : slot_to_expert_.size();
+    std::vector<std::pair<double, int32_t>> victims;
+    victims.reserve(limit);
+    for (size_t slot = 0; slot < limit; ++slot) {
+        const int32_t gid = slot_to_expert_[slot];
+        if (gid < 0) continue;
+        if (std::binary_search(protected_gids.begin(), protected_gids.end(), gid)) continue;
+        victims.emplace_back(placement_heat_[gid], static_cast<int32_t>(slot));
+    }
+    if (victims.empty()) return plan;
+
+    const size_t need_victims = std::min(victims.size(), static_cast<size_t>(total_budget));
+    std::partial_sort(victims.begin(), victims.begin() + need_victims, victims.end(),
+                      [](const auto& lhs, const auto& rhs) {
+                          if (lhs.first != rhs.first) return lhs.first < rhs.first;
+                          return lhs.second < rhs.second;
+                      });
+    const double min_victim_heat = victims[0].first;
+
+    // Global cross-layer candidate ranking: compare all eligible non-resident experts
+    // across every layer against the coldest unprotected L1 residents by net heat gain.
+    std::vector<int32_t> global_cands;
+    global_cands.reserve(256);
+    if (force) {
+        for (const int32_t gid : protected_gids) {
+            if (slot_map_[gid] < 0 && recent_sightings(gid) >= min_sightings) {
+                global_cands.push_back(gid);
+            }
+        }
+    } else {
+        const double min_bar = config_.swap_margin * min_victim_heat;
+        for (int32_t gid = 0; gid < total_; ++gid) {
+            if (slot_map_[gid] >= 0) continue;
+            if (!(placement_heat_[gid] > min_bar)) continue;
+            if (recent_sightings(gid) < min_sightings) continue;
+            global_cands.push_back(gid);
+        }
+    }
+    if (global_cands.empty()) return plan;
+
+    std::sort(global_cands.begin(), global_cands.end(), [&](int32_t lhs, int32_t rhs) {
+        if (placement_heat_[lhs] != placement_heat_[rhs]) return placement_heat_[lhs] > placement_heat_[rhs];
+        return lhs < rhs;
+    });
+
+    std::vector<int> layer_taken(static_cast<size_t>(config_.num_layers), 0);
+    size_t next_victim = 0;
+    for (const int32_t cand : global_cands) {
+        if (static_cast<int>(plan.size()) >= total_budget || next_victim >= need_victims) break;
+        const int layer = cand / config_.experts_per_layer;
+        if (layer_taken[static_cast<size_t>(layer)] >= per_layer_cap) continue;
+        if (!force && !(placement_heat_[cand] > config_.swap_margin * victims[next_victim].first)) {
+            break;  // Candidates sorted descending, victims ascending: remaining pairs cannot pass margin.
+        }
+        SwapOp op;
+        op.evict_slot = victims[next_victim].second;
+        op.evict_expert = slot_to_expert_[op.evict_slot];
+        op.promote_expert = cand;
+        op.l2_index = l2_index_[cand];
+        plan.push_back(op);
+        ++layer_taken[static_cast<size_t>(layer)];
+        ++next_victim;
+    }
+    round_robin_cursor = (round_robin_cursor + 1) % n_routes;
+    return plan;
+}
+
+bool GlobalExpertArena::release_slot_for_swap(int32_t slot, int32_t expected_expert) {
+    if (!initialized_ || slot < 0 || slot >= static_cast<int32_t>(slot_to_expert_.size())) return false;
+    if (slot_to_expert_[slot] != expected_expert || !valid_gid(expected_expert)) return false;
+    slot_map_[expected_expert] = -1;
+    slot_to_expert_[slot] = -1;
+    return true;
+}
+
+bool GlobalExpertArena::complete_swap(int32_t slot, int32_t promote_expert) {
+    if (!initialized_ || slot < 0 || slot >= static_cast<int32_t>(slot_to_expert_.size())) return false;
+    if (slot_to_expert_[slot] >= 0 || !valid_gid(promote_expert) || slot_map_[promote_expert] >= 0) return false;
+    slot_to_expert_[slot] = promote_expert;
+    slot_map_[promote_expert] = slot;
+    rebuild_l2_indices();
+    ++swap_count_;
+    return true;
+}
+
 void GlobalExpertArena::observe_routing(int layer, std::span<const int32_t> experts) {
     if (!initialized_ || layer < 0 || layer >= config_.num_layers) return;
     if (observations_ % config_.adapt_every == 0) {

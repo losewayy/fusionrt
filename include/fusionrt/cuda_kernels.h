@@ -221,6 +221,9 @@ void pack_mxfp4_native_weights(const void* weight, void* packed, int N, int K, c
 // Rounds activations to MXFP4 before MMA. Returns false on unsupported configurations.
 bool try_mxfp4_native_q8_1(const void* x, const void* weight, float* out, int M, int N, int K,
                           CudaArena& scratch, cudaStream_t stream, const void* prepacked = nullptr);
+bool nvfp4_native_supported();
+bool try_nvfp4_native_f32(const float* x, const float* norm_w, const void* w, DType w_dtype, float* y,
+                          int M, int N, int K, float eps, CudaArena& scratch, cudaStream_t stream);
 void codec_mmq_q8_1(const void* x, const void* weight, DType dtype, float* out,
                      int M, int N, int K, cudaStream_t stream, const CostHardware& hw = {},
                      Q8Layout layout = Q8Layout::LegacyAoS);
@@ -434,6 +437,9 @@ void fused_gemv_q4_a(const float* x, const void* w_q4_a, float* y,
 void fused_gemv_q8_a(const float* x, const void* w_q8_a, float* y,
                      int M, int N, int K, cudaStream_t stream);
 
+void hc_up_pre_gated_mean_q8_a(const float* lo_silu, const float* xn, const void* w_up, float* out,
+                               int M, int H, int hc, int K, cudaStream_t stream);
+
 // Prefill cuBLAS FP16 Tensor Core helpers (M >= 16)
 void dequantize_to_f16(const void* w, DType dt, uint16_t* out_f16, int N, int K, cudaStream_t stream);
 void pack_bf16_gemm_pair(const float* x, const uint16_t* w, uint16_t* x_pair, uint16_t* w_pair,
@@ -524,7 +530,7 @@ void moe_indexed_swiglu_gemv(
     const float* topk_weight, float* out, float* scratch_inter,
     int hidden, int inter, int top_k, int resident, cudaStream_t stream, int first_expert = 0, bool geglu = false,
     const float* gate_scale = nullptr, const float* up_scale = nullptr, const int32_t* expert_to_slot = nullptr,
-    int rows = 1);
+    int rows = 1, CudaArena* arena = nullptr);
 void moe_gather_rows(const float* x, const int32_t* routes, float* gathered,
                      int rows, int width, int top_k, cudaStream_t stream);
 void moe_merge_residual_f32(const float* gpu, const float* cpu, float* residual, int n,

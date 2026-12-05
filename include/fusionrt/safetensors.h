@@ -3,6 +3,7 @@
 #include "fusionrt/tensor.h"
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -21,9 +22,12 @@ class SafetensorsFile {
 public:
     bool load(const std::string& path, std::string* err = nullptr);
 
+    const std::string& path() const { return path_; }
+    uint64_t data_offset() const { return data_offset_; }
     const std::map<std::string, std::string>& metadata() const { return metadata_; }
     const std::vector<SafetensorsEntry>& tensors() const { return tensors_; }
     const SafetensorsEntry* find_tensor(const std::string& name) const;
+    const std::vector<int64_t>* find_i64(const std::string& name) const;
     // True for header entries parsed but not exposed as tensors (I64/U32/F64
     // bookkeeping sidecars), so an index weight_map entry for them still
     // validates against the shard.
@@ -37,19 +41,28 @@ public:
                       std::string* err = nullptr);
 
 private:
+    std::string path_;
     std::shared_ptr<const uint8_t> mapping_;
     uint64_t data_offset_ = 0;
     std::map<std::string, std::string> metadata_;
     std::vector<SafetensorsEntry> tensors_;
     std::map<std::string, size_t> tensor_index_;
+    std::map<std::string, std::vector<int64_t>> i64_tensors_;
     std::set<std::string> skipped_;
 };
 
 // A Hugging Face checkpoint is either a single file or an indexed set of shards.
 class SafetensorsCheckpoint {
 public:
+    struct TensorLocation {
+        std::string path;
+        uint64_t file_offset = 0;
+        const SafetensorsEntry* entry = nullptr;
+    };
     bool load(const std::string& path, std::string* err = nullptr);
     const SafetensorsEntry* find_tensor(const std::string& name) const;
+    std::optional<TensorLocation> find_location(const std::string& name) const;
+    std::vector<int64_t> read_i64_array(const std::string& name) const;
     HostTensor read_tensor(const std::string& name) const;
     HostTensor view_tensor(const std::string& name) const;
     size_t size() const { return locations_.size(); }
@@ -58,6 +71,7 @@ public:
 private:
     std::vector<SafetensorsFile> shards_;
     std::map<std::string, size_t> locations_;
+    std::map<std::string, size_t> i64_locations_;
 };
 
 // A ModelOpt / RadixArk NVFP4 linear stored as sibling tensors:

@@ -1211,7 +1211,7 @@ void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
                 cuda_ops::moe_indexed_swiglu_gemv(x.ptr<float>(), di.ptr<int32_t>(), layer.gpu_gate_up_w.ptr(),
                     DType::Q4_K, nullptr, DType::F32, layer.gpu_down_w.ptr(), DType::Q4_K, dw.ptr<float>(),
                     out.ptr<float>(), scratch.ptr<float>(), width, width, top_k, experts, ctx.stream(), 0, false,
-                    nullptr, nullptr, dm.ptr<int32_t>(), m);
+                    nullptr, nullptr, dm.ptr<int32_t>(), m, &ctx.scratch_arena());
             };
             project(2, y);
             project(1, z);

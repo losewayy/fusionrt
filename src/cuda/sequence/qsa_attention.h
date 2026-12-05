@@ -34,10 +34,16 @@ void qsa_indexer_topk_f32(const float* index_q, const float* pooled_k,
 //    out: [M, q_heads, head_dim]
 //    Attends to all tokens in valid topk_blocks[m] (4 tokens each) PLUS tail tokens
 //    [ (q_pos / 4) * 4 .. q_pos ] with online softmax in FP32. Indexer scores are NOT added.
+//    Optional split_scratch (of size >= qsa_sparse_gqa_split_floats(...) floats) enables
+//    parallel Split-K execution across SMs for long top_k.
+int qsa_sparse_gqa_splits(int M, int kv_heads, int top_k, int head_dim, int q_heads);
+size_t qsa_sparse_gqa_split_floats(int M, int q_heads, int kv_heads, int head_dim, int top_k);
+
 void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_contig,
                         CudaKvView kv_view, const int32_t* topk_blocks, float* out,
                         int M, int q_heads, int kv_heads, int head_dim,
-                        int top_k, int start_pos, float attn_scale, cudaStream_t stream);
+                        int top_k, int start_pos, float attn_scale, cudaStream_t stream,
+                        float* split_scratch = nullptr, size_t split_scratch_floats = 0);
 
 // 4. QSA Indexer Q norm + partial NeoX RoPE in-place on index_q[M, index_heads, index_dim].
 void qsa_norm_rope_q_f32(float* index_q, const float* norm_w, int M, int index_heads,

@@ -627,7 +627,11 @@ template<class W>
 void launch_batched_q8_1(const void* x, const void* w, float* y, int M, int N, int K,
                          cudaStream_t stream, GemvGeometry geometry, bool cache) {
     const bool lm_head = (std::is_same_v<W, BlockQ4_K> || q6_quant<W>) && N >= 100000;
-    if (geometry.warps != 4 && geometry.warps != 8)
+    if (std::is_same_v<W, BlockQ8_A> && N <= 512) {
+        geometry.warps = N <= 64 ? 1 : 2;
+        geometry.rows_per_warp = 1;
+    }
+    if (geometry.warps != 1 && geometry.warps != 2 && geometry.warps != 4 && geometry.warps != 8)
         geometry.warps = std::is_same_v<W, BlockQ6_K> && lm_head && K <= 1024 ? 8 : 4;
     if (geometry.rows_per_warp != 1 && geometry.rows_per_warp != 2) {
         const bool wide_q6_a = std::is_same_v<W, BlockQ6_A> && N >= 4096 && K >= 4096;
@@ -1064,8 +1068,88 @@ void gemv_q4_a_q8_1(const void* x, const void* w, float* y, int N, int K, cudaSt
     else launch_gemv_q8_1<BlockQ4_A, 8>(x, w, y, N, K, stream, geometry);
 }
 
+template <int WARPS>
+__global__ void k_gemv_q8_a_k256(const BlockQ8_1* __restrict__ x, const BlockQ8_A* __restrict__ w,
+                                 float* __restrict__ y, int N) {
+    // 256 elements = 8 Q8_1 groups -> 4 rows per warp (8 lanes per row), zero idle lanes.
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = (blockIdx.x * WARPS + warp) * 4 + (lane >> 3);
+    if (row >= N) return;
+    const int g = lane & 7;
+    const auto* qs = reinterpret_cast<const uint4*>(x + g);
+    const uint4 lo = __ldg(qs);
+    const uint4 hi = __ldg(qs + 1);
+    const float d_x = __ldg(&x[g].d);
+    const auto basis = load_dot_weight(w[row], g);
+    float acc = basis.d * d_x * static_cast<float>(dot_q8_words(basis.lo, lo) + dot_q8_words(basis.hi, hi));
+    acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+    if (g == 0) y[row] = acc;
+}
+
+template <int WARPS>
+__global__ void k_hc_up_pre_gated_mean_q8_a(const float* __restrict__ lo_silu, const float* __restrict__ xn,
+                                            const BlockQ8_A* __restrict__ w_up, float* __restrict__ out,
+                                            int M, int H, int hc) {
+    __shared__ alignas(16) int8_t s_qs[8][32];
+    __shared__ float s_dx[8];
+
+    const int m = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    // 8 warps = 256 threads: each warp quantizes 1 of the 8 Q8_1 groups of lo_silu[m, 0..255].
+    const float v = __ldg(&lo_silu[static_cast<int64_t>(m) * 256 + tid]);
+    const float amax = __int_as_float(__reduce_max_sync(0xffffffffu, __float_as_int(fabsf(v))));
+    const float mul = amax > 0.0f ? __fdividef(127.0f, amax) : 0.0f;
+    const float d_q = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+    s_qs[warp][lane] = static_cast<int8_t>(__float2int_rn(v * mul));
+    if (lane == 0) s_dx[warp] = d_q;
+    __syncthreads();
+
+    const int h = blockIdx.x * WARPS + warp;
+    if (h >= H) return;
+
+    const int c = lane >> 3;
+    const int g = lane & 7;
+    const uint4 lo_q = *reinterpret_cast<const uint4*>(&s_qs[g][0]);
+    const uint4 hi_q = *reinterpret_cast<const uint4*>(&s_qs[g][16]);
+    const float dx = s_dx[g];
+    const auto basis = load_dot_weight(w_up[static_cast<int64_t>(c) * H + h], g);
+    float acc = basis.d * dx * static_cast<float>(dot_q8_words(basis.lo, lo_q) + dot_q8_words(basis.hi, hi_q));
+    acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+
+    float term = 0.0f;
+    if (g == 0) {
+        const float sig = 1.0f / (1.0f + expf(-acc));
+        term = sig * __ldg(&xn[(static_cast<int64_t>(m) * hc + c) * H + h]);
+    }
+    term += __shfl_xor_sync(0xffffffffu, term, 8);
+    term += __shfl_xor_sync(0xffffffffu, term, 16);
+    if (lane == 0) out[static_cast<int64_t>(m) * H + h] = term * 0.25f;
+}
+
 void gemv_q8_a_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
                     GemvGeometry geometry) {
+    if (K == 256 && N >= 64) {
+        constexpr int warps = 8;
+        k_gemv_q8_a_k256<warps><<<(N + warps * 4 - 1) / (warps * 4), warps * 32, 0, stream>>>(
+            static_cast<const BlockQ8_1*>(x), static_cast<const BlockQ8_A*>(w), y, N);
+        return;
+    }
+    if (N <= 64) {
+        launch_gemv_q8_1<BlockQ8_A, 1, 1>(x, w, y, N, K, stream);
+        return;
+    }
+    if (N <= 512) {
+        launch_gemv_q8_1<BlockQ8_A, 1, 2>(x, w, y, N, K, stream);
+        return;
+    }
     launch_gemv_q8_1<BlockQ8_A>(x, w, y, N, K, stream, geometry);
 }
 
@@ -1242,6 +1326,16 @@ void linear_repacked_k_f32(const float* x, const void* w, DType dtype, float* y,
                            int M, int N, int K, cudaStream_t stream) {
     if (dtype == DType::Q4_KA) launch_repacked_k<8>(x, w, y, M, N, K, stream, true);
     else launch_repacked_k<9>(x, w, y, M, N, K, stream, true);
+}
+
+void hc_up_pre_gated_mean_q8_a(const float* lo_silu, const float* xn, const void* w_up, float* out,
+                               int M, int H, int hc, int K, cudaStream_t stream) {
+    if (M <= 0 || H <= 0 || hc != 4 || K != 256)
+        throw std::invalid_argument("Invalid hc_up_pre_gated_mean_q8_a dimensions");
+    constexpr int warps = 8;
+    const dim3 grid((H + warps - 1) / warps, M);
+    k_hc_up_pre_gated_mean_q8_a<warps><<<grid, warps * 32, 0, stream>>>(
+        lo_silu, xn, static_cast<const BlockQ8_A*>(w_up), out, M, H, hc);
 }
 
 void linear_q2_k_f32(const float* x, const void* w, float* y,

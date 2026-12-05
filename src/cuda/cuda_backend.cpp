@@ -474,17 +474,31 @@ void CudaKvPool::truncate(Table& table, int tokens) {
 }
 
 bool CudaKvPool::spill_table_to_host(CudaContext& ctx, Table& table) {
-    if (table.pages_.empty()) return true;
+    Table* target = &table;
+    return spill_tables_to_host(ctx, {&target, 1});
+}
+
+bool CudaKvPool::spill_tables_to_host(CudaContext& ctx, std::span<Table* const> tables) {
+    std::unordered_map<int, std::vector<SlotPage>> grouped;
+    for (Table* table : tables) {
+        if (!table) continue;
+        for (int p = 0; p < static_cast<int>(table->pages_.size()); ++p) {
+            const int id = table->pages_[p];
+            if (id < 0) continue;
+            grouped[id].push_back({table, p});
+        }
+    }
+    if (grouped.empty()) return true;
     if (page_bytes_ == 0) return false;
     std::vector<SpillPage> victims;
-    victims.reserve(table.pages_.size());
-    for (int p = 0; p < static_cast<int>(table.pages_.size()); ++p) {
-        const int id = table.pages_[p];
-        if (id < 0) continue;
-        if (physical_[id].refs != 1) return false;
-        victims.push_back({id, {{&table, p}}});
+    victims.reserve(grouped.size());
+    for (auto& [id, owners] : grouped) {
+        if (owners.size() != physical_[id].refs) return false;
+        victims.push_back({id, std::move(owners)});
     }
-    if (victims.empty()) return true;
+    std::sort(victims.begin(), victims.end(), [](const SpillPage& a, const SpillPage& b) {
+        return a.device_id < b.device_id;
+    });
     const size_t host_free = host_budget_bytes_ > host_bytes() ? (host_budget_bytes_ - host_bytes()) / page_bytes_ : 0;
     if (victims.size() > host_free) return false;
     try {

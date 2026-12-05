@@ -202,7 +202,8 @@ void test_cuda_streamed_codec_experts(CudaContext& ctx) {
                 const auto inter = cuda_scratch(ctx, {top_k, I});
                 cuda_ops::moe_indexed_swiglu_gemv(x.ptr<float>(), di.ptr<int32_t>(), layer.gpu_gate_up_w.ptr(), f.type,
                     layer.gpu_up_w.ptr(), f.type, layer.gpu_down_w.ptr(), f.type, dw.ptr<float>(), y.ptr<float>(),
-                    inter.ptr<float>(), H, I, top_k, 1, stream);
+                    inter.ptr<float>(), H, I, top_k, 1, stream, 0, false, nullptr, nullptr, nullptr, 1,
+                    &ctx.scratch_arena());
             } else {
                 const auto stride = streamed_expert_stride(layer, ctx, m, minimum);
                 const auto capacity = streamed_expert_capacity(layer, stride);

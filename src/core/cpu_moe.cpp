@@ -722,7 +722,8 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const int32_t* indices, const float* weights, int first_cold, int host_first, int rows, int top_k,
     const float* input, float* output, CpuMoeMode mode, bool geglu, const float* gate_scale,
     const float* up_scale, const int32_t* expert_to_slot, const CpuMoePreparedWeights* prepared,
-    CpuMoeTraffic* traffic, std::span<const int32_t> offloaded_slots) {
+    CpuMoeTraffic* traffic, std::span<const int32_t> offloaded_slots,
+    const CpuMoeL2Slabs* l2_slabs) {
     auto activate = [&](float g, float u, [[maybe_unused]] int route) {
         if constexpr (ExpertOps) {
             const int expert = indices[route];
@@ -738,8 +739,9 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     scratch.offsets.resize(static_cast<size_t>(rows) + 1);
     const int hidden = static_cast<int>(down.desc.shape[1]);
     const int inter = static_cast<int>(down.desc.shape[2]);
-    const bool packed = up.bytes().empty();
-    if (mode != CpuMoeMode::ParallelQ8) prepared = nullptr;
+    const bool use_l2 = l2_slabs && l2_slabs->slab_slots > 0 && l2_slabs->expert_to_l2_slot != nullptr;
+    const bool packed = use_l2 ? l2_slabs->up_slabs.empty() : up.bytes().empty();
+    if (mode != CpuMoeMode::ParallelQ8 || use_l2) prepared = nullptr;
     const auto plane = [prepared, rows](const CpuMoeRepackedMatrix CpuMoePreparedWeights::* member) {
         const auto* p = prepared ? &(prepared->*member) : nullptr;
         return p && p->use_packed(rows == 1) ? p : nullptr;
@@ -764,6 +766,19 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
             if constexpr (MappedSlots) {
                 if (expert_to_slot[id] >= 0) continue;
             } else if (id < first_cold) continue;
+            if (use_l2) {
+                if (id < 0 || id >= l2_slabs->num_experts) continue;
+                const int32_t l2s = l2_slabs->expert_to_l2_slot[id];
+                if (l2s < 0) continue;
+                const size_t slab = static_cast<size_t>(l2s / l2_slabs->slab_slots);
+                const size_t off = static_cast<size_t>(l2s % l2_slabs->slab_slots);
+                const auto* g = l2_slabs->gate_slabs[slab] + off * l2_slabs->unit_gate;
+                const auto* u = packed ? (g + static_cast<size_t>(inter) * gate_stride)
+                                       : (l2_slabs->up_slabs[slab] + off * l2_slabs->unit_up);
+                const auto* d = l2_slabs->down_slabs[slab] + off * l2_slabs->unit_down;
+                jobs.push_back({route, g, u, d});
+                continue;
+            }
             const size_t expert = static_cast<size_t>(id - host_first);
             const size_t first = expert * inter;
             const auto* g = gate_data + first * (packed ? 2 : 1) * gate_stride;
@@ -1117,15 +1132,15 @@ int cpu_moe_accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const int32_t* indices, const float* weights, int first_cold, int host_first, int rows, int top_k,
     const float* input, float* output, CpuMoeMode mode, bool geglu, const float* gate_scale, const float* up_scale,
     const int32_t* expert_to_slot, const CpuMoePreparedWeights* prepared, CpuMoeTraffic* traffic,
-    std::span<const int32_t> offloaded_slots) {
+    std::span<const int32_t> offloaded_slots, const CpuMoeL2Slabs* l2_slabs) {
     auto run = [&]<bool MappedSlots>() {
         if (geglu || gate_scale || up_scale)
             return accumulate_layer<true, MappedSlots>(workers, scratch, gate, up, down, indices, weights, first_cold,
                 host_first, rows, top_k, input, output, mode, geglu, gate_scale, up_scale, expert_to_slot, prepared,
-                traffic, offloaded_slots);
+                traffic, offloaded_slots, l2_slabs);
         return accumulate_layer<false, MappedSlots>(workers, scratch, gate, up, down, indices, weights, first_cold,
             host_first, rows, top_k, input, output, mode, false, nullptr, nullptr, expert_to_slot, prepared,
-            traffic, offloaded_slots);
+            traffic, offloaded_slots, l2_slabs);
     };
     return expert_to_slot ? run.template operator()<true>() : run.template operator()<false>();
 }
