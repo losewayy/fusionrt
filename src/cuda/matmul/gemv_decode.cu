@@ -1,6 +1,7 @@
 #include "weight_tiles.cuh"
 #include "packed_gemv.cuh"
 #include "../byte_interval.h"
+#include "../epilogue/gated_residual.h"
 
 #include <algorithm>
 
@@ -1089,10 +1090,10 @@ __global__ void k_gemv_q8_a_k256(const BlockQ8_1* __restrict__ x, const BlockQ8_
     if (g == 0) y[row] = acc;
 }
 
-template <int WARPS>
+template <int WARPS, bool Packed = false>
 __global__ void k_hc_up_pre_gated_mean_q8_a(const float* __restrict__ lo_silu, const float* __restrict__ xn,
                                             const BlockQ8_A* __restrict__ w_up, float* __restrict__ out,
-                                            int M, int H, int hc) {
+                                            int M, int H, int hc, const BlockQ8_1* packed, HcReadRows input) {
     __shared__ alignas(16) int8_t s_qs[8][32];
     __shared__ float s_dx[8];
 
@@ -1101,23 +1102,35 @@ __global__ void k_hc_up_pre_gated_mean_q8_a(const float* __restrict__ lo_silu, c
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    // 8 warps = 256 threads: each warp quantizes 1 of the 8 Q8_1 groups of lo_silu[m, 0..255].
-    const float v = __ldg(&lo_silu[static_cast<int64_t>(m) * 256 + tid]);
-    const float amax = __int_as_float(__reduce_max_sync(0xffffffffu, __float_as_int(fabsf(v))));
-    const float mul = amax > 0.0f ? __fdividef(127.0f, amax) : 0.0f;
-    const float d_q = amax > 0.0f ? (amax / 127.0f) : 0.0f;
-    s_qs[warp][lane] = static_cast<int8_t>(__float2int_rn(v * mul));
-    if (lane == 0) s_dx[warp] = d_q;
-    __syncthreads();
+    if constexpr (!Packed) {
+        // The legacy read packs each of its eight activation groups in shared memory.
+        const float v = __ldg(&lo_silu[static_cast<int64_t>(m) * 256 + tid]);
+        const float amax = __int_as_float(__reduce_max_sync(0xffffffffu, __float_as_int(fabsf(v))));
+        const float mul = amax > 0.0f ? __fdividef(127.0f, amax) : 0.0f;
+        const float d_q = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+        s_qs[warp][lane] = static_cast<int8_t>(__float2int_rn(v * mul));
+        if (lane == 0) s_dx[warp] = d_q;
+        __syncthreads();
+    }
 
     const int h = blockIdx.x * WARPS + warp;
     if (h >= H) return;
 
     const int c = lane >> 3;
     const int g = lane & 7;
-    const uint4 lo_q = *reinterpret_cast<const uint4*>(&s_qs[g][0]);
-    const uint4 hi_q = *reinterpret_cast<const uint4*>(&s_qs[g][16]);
-    const float dx = s_dx[g];
+    uint4 lo_q, hi_q;
+    float dx;
+    if constexpr (Packed) {
+        const auto& activation = packed[m * 8 + g];
+        const auto* words = reinterpret_cast<const uint4*>(activation.qs);
+        lo_q = __ldg(words);
+        hi_q = __ldg(words + 1);
+        dx = __ldg(&activation.d);
+    } else {
+        lo_q = *reinterpret_cast<const uint4*>(&s_qs[g][0]);
+        hi_q = *reinterpret_cast<const uint4*>(&s_qs[g][16]);
+        dx = s_dx[g];
+    }
     const auto basis = load_dot_weight(w_up[static_cast<int64_t>(c) * H + h], g);
     float acc = basis.d * dx * static_cast<float>(dot_q8_words(basis.lo, lo_q) + dot_q8_words(basis.hi, hi_q));
     acc += __shfl_xor_sync(0xffffffffu, acc, 4);
@@ -1127,7 +1140,10 @@ __global__ void k_hc_up_pre_gated_mean_q8_a(const float* __restrict__ lo_silu, c
     float term = 0.0f;
     if (g == 0) {
         const float sig = 1.0f / (1.0f + expf(-acc));
-        term = sig * __ldg(&xn[(static_cast<int64_t>(m) * hc + c) * H + h]);
+        if constexpr (Packed)
+            term = sig * hc_normalized_value(input, m, c, h, hc, H);
+        else
+            term = sig * __ldg(&xn[(static_cast<int64_t>(m) * hc + c) * H + h]);
     }
     term += __shfl_xor_sync(0xffffffffu, term, 8);
     term += __shfl_xor_sync(0xffffffffu, term, 16);
@@ -1335,7 +1351,18 @@ void hc_up_pre_gated_mean_q8_a(const float* lo_silu, const float* xn, const void
     constexpr int warps = 8;
     const dim3 grid((H + warps - 1) / warps, M);
     k_hc_up_pre_gated_mean_q8_a<warps><<<grid, warps * 32, 0, stream>>>(
-        lo_silu, xn, static_cast<const BlockQ8_A*>(w_up), out, M, H, hc);
+        lo_silu, xn, static_cast<const BlockQ8_A*>(w_up), out, M, H, hc, nullptr, {});
+}
+
+void hc_up_gemv_q8_a(const void* packed, const void* up, HcReadRows input, float* mixed,
+                     int width, cudaStream_t stream) {
+    if (width <= 0 || !packed || !up || !input.residual || !input.norm || !input.inverse_rms || !mixed)
+        throw std::invalid_argument("Invalid HC packed decode inputs");
+    constexpr int warps = 8;
+    const unsigned blocks = (width - 1) / warps + 1;
+    k_hc_up_pre_gated_mean_q8_a<warps, true><<<blocks, warps * 32, 0, stream>>>(
+        nullptr, nullptr, static_cast<const BlockQ8_A*>(up), mixed, 1, width, 4,
+        static_cast<const BlockQ8_1*>(packed), input);
 }
 
 void linear_q2_k_f32(const float* x, const void* w, float* y,

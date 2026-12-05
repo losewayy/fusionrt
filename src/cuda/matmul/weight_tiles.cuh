@@ -893,12 +893,14 @@ __device__ __forceinline__ int mmq_copy_row(int row) {
     return row;
 }
 
-template <class W, int BM, int BN, int BK, int Threads, bool Gated = false, bool ExpandQ4 = false>
+template <class W, int BM, int BN, int BK, int Threads, bool Gated = false, bool ExpandQ4 = false,
+          int HcStreams = 0>
 __device__ __forceinline__ void load_mmq_tile(
     const BlockQ8_1* x, const W* w, typename WeightTileCodec<W, Gated, ExpandQ4>::template ActivationTile<BM, BK>& xs,
     typename WeightTileCodec<W, Gated, ExpandQ4>::template Tile<BN, BK>& ws,
     int m0, int n0, int M, int N, int K, int kb, const int32_t* rows = nullptr, int divisor = 1) {
     using Codec = WeightTileCodec<W, Gated, ExpandQ4>;
+    static_assert(HcStreams == 0 || (!Gated && std::is_same_v<W, BlockQ8_A>));
     constexpr int subs = Codec::block_size / 32;
     constexpr bool tail = subs < BK;
     const int slot = threadIdx.x % BK;
@@ -993,7 +995,13 @@ __device__ __forceinline__ void load_mmq_tile(
     } else {
         const int first = mmq_copy_row<Codec::segments, BK>(threadIdx.x / BK);
         for (int n = first; n < BN; n += Threads / BK) {
-            const W& src = w[mmq_weight_row<Gated>(n, n0, N) * (K / Codec::block_size) + xsub / subs];
+            int64_t row = mmq_weight_row<Gated>(n, n0, N);
+            if constexpr (HcStreams != 0) {
+                // Neighboring logical columns are streams of the same hidden value.
+                // The packed weight rows stay in their original stream-major order.
+                row = (row % HcStreams) * (N / HcStreams) + row / HcStreams;
+            }
+            const W& src = w[row * (K / Codec::block_size) + xsub / subs];
             Codec::template stage<BN, BK>(ws, src, n, slot, xsub % subs);
         }
     }

@@ -61,6 +61,37 @@ void hc_pre_gated_mean_f32(const float* xn, const float* gate, float* out,
 void hc_post_inject_f32(float* res_hc, const float* block_out, const float* inject,
                         int M, int hc, int H, cudaStream_t stream);
 
+// The fused mix reconstructs the normalized value using the original, rounded
+// residual and one inverse RMS per stream, instead of materializing FP32 rows.
+struct HcReadRows {
+    const float* residual = nullptr;     // [rows, streams, width]
+    const float* norm = nullptr;         // [streams, width]
+    const float* inverse_rms = nullptr;  // [rows, streams]
+};
+
+// Optionally apply a preceding sublayer's write before the grouped norm. Both
+// preceding inputs are present or both null; injection is already scaled.
+void hc_norm_pack_q8_1(float* residual, const float* norm, const float* previous_out,
+                       const float* previous_inject, float* inverse_rms, void* packed,
+                       int rows, int streams, int width, float eps, cudaStream_t stream);
+
+// Pack the scaled SiLU of the low-rank rows, and split out the scaled injection.
+void hc_scale_silu_pack_q8_1(const float* down, void* packed, float* inject,
+                             int rows, int streams, int rank, bool decode, cudaStream_t stream);
+
+void hc_up_mmq_q8_a(const void* packed, const void* up, HcReadRows input, float* mixed,
+                     int rows, int width, cudaStream_t stream);
+void hc_up_gemv_q8_a(const void* packed, const void* up, HcReadRows input, float* mixed,
+                     int width, cudaStream_t stream);
+
+#ifdef __CUDACC__
+__device__ __forceinline__ float hc_normalized_value(HcReadRows input, int row, int stream, int h,
+                                                      int streams, int width) {
+    const int64_t group = static_cast<int64_t>(row) * streams + stream;
+    return input.residual[group * width + h] * input.inverse_rms[group] * input.norm[stream * width + h];
+}
+#endif
+
 // 5. PLE per-stream signed-sqrt-sigmoid gate applied to broadcast value:
 //    s[m, c] = dot(key[m, c], query[m, c]) / sqrt(H)
 //    g[m, c] = sigmoid(sgn(s) * sqrt(max(|s|, 1e-6)))

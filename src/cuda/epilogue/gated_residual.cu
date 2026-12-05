@@ -1,4 +1,5 @@
 #include "gated_residual.h"
+#include "q8_1_store.cuh"
 #include "../cuda_common.cuh"
 
 #include <algorithm>
@@ -272,6 +273,61 @@ __global__ void k_hc_grouped_rmsnorm(const float* __restrict__ x, const float* _
     for (int h = tid; h < H; h += blockDim.x) dst[h] = src[h] * inv * wc[h];
 }
 
+template <bool Write>
+__global__ void k_hc_norm_pack(float* __restrict__ residual, const float* __restrict__ norm,
+                               const float* __restrict__ previous_out,
+                               const float* __restrict__ previous_inject, float* __restrict__ inverse_rms,
+                               BlockQ8_1* __restrict__ packed, int streams, int width, float eps) {
+    __shared__ float red[32];
+    const int64_t group = blockIdx.x;
+    const int stream = group % streams;
+    const int tid = threadIdx.x;
+    float* row = residual + group * width;
+    const float* weight = norm + static_cast<int64_t>(stream) * width;
+    float coefficient = 0.f;
+    if constexpr (Write) coefficient = 2.f / (1.f + expf(-previous_inject[group]));
+    const int64_t previous_row = (group / streams) * width;
+
+    // Match the separate write and 256-thread grouped RMS reduction exactly.
+    float square = 0.f;
+    for (int h = tid; h < width; h += blockDim.x) {
+        float value = row[h];
+        if constexpr (Write) {
+            value = fmaf(previous_out[previous_row + h], coefficient, value);
+            row[h] = value;
+        }
+        square += value * value;
+    }
+    const float inverse = rsqrtf(block_reduce_sum(square, red) / static_cast<float>(width) + eps);
+    if (tid == 0) inverse_rms[group] = inverse;
+
+    auto* out = packed + group * (width / 32);
+    const auto* rows4 = reinterpret_cast<const float4*>(row);
+    const auto* weights4 = reinterpret_cast<const float4*>(weight);
+    for (int col = tid; col < width / 4; col += blockDim.x) {
+        const float4 v = rows4[col], w = weights4[col];
+        store_q8_1x4(make_float4(v.x * inverse * w.x, v.y * inverse * w.y,
+                                v.z * inverse * w.z, v.w * inverse * w.w), out + col / 8);
+    }
+}
+
+template <bool Decode>
+__global__ void k_hc_scale_silu_pack(const float* __restrict__ down, BlockQ8_1* __restrict__ packed,
+                                     float* __restrict__ inject, int streams, int rank, float scale) {
+    const int64_t row = blockIdx.y;
+    const float* src = down + row * (rank + (inject ? streams : 0));
+    if (inject && blockIdx.x == 0) {
+        for (int c = threadIdx.x; c < streams; c += blockDim.x)
+            inject[row * streams + c] = src[rank + c] * scale;
+    }
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= rank / 4) return;
+    src += 4 * col;
+    store_q8_1x4<false, Decode>(make_float4(silu_f(src[0] * scale), silu_f(src[1] * scale),
+                                          silu_f(src[2] * scale), silu_f(src[3] * scale)),
+                               packed + row * (rank / 32) + col / 8);
+}
+
 __global__ void k_hc_scale_silu_split(const float* __restrict__ src, float* __restrict__ lo_silu,
                                       float* __restrict__ inject_out, int M, int n_lo, int hc, float scale) {
     const int stride_in = inject_out ? (n_lo + hc) : n_lo;
@@ -425,6 +481,40 @@ void hc_post_inject_f32(float* res_hc, const float* block_out, const float* inje
     if (M <= 0) return;
     const int64_t total = static_cast<int64_t>(M) * hc * H;
     k_hc_post_inject<<<gr_grid_blocks(total), kGRThreads, 0, stream>>>(res_hc, block_out, inject, M, hc, H);
+}
+
+void hc_norm_pack_q8_1(float* residual, const float* norm, const float* previous_out,
+                       const float* previous_inject, float* inverse_rms, void* packed,
+                       int rows, int streams, int width, float eps, cudaStream_t stream) {
+    if (rows == 0) return;
+    const int64_t groups = static_cast<int64_t>(rows) * streams;
+    if (rows < 0 || streams <= 0 || groups > INT32_MAX || width <= 0 || width % 32 != 0 ||
+        !residual || !norm || !inverse_rms || !packed || bool(previous_out) != bool(previous_inject) ||
+        (reinterpret_cast<uintptr_t>(residual) | reinterpret_cast<uintptr_t>(norm)) % alignof(float4) != 0)
+        throw std::invalid_argument("Invalid HC grouped norm inputs");
+    const unsigned grid = static_cast<unsigned>(groups);
+    auto* out = static_cast<BlockQ8_1*>(packed);
+    if (previous_out)
+        k_hc_norm_pack<true><<<grid, kGRThreads, 0, stream>>>(
+            residual, norm, previous_out, previous_inject, inverse_rms, out, streams, width, eps);
+    else
+        k_hc_norm_pack<false><<<grid, kGRThreads, 0, stream>>>(
+            residual, norm, nullptr, nullptr, inverse_rms, out, streams, width, eps);
+}
+
+void hc_scale_silu_pack_q8_1(const float* down, void* packed, float* inject,
+                             int rows, int streams, int rank, bool decode, cudaStream_t stream) {
+    if (rows == 0) return;
+    if (rows < 0 || rows > 65535 || streams <= 0 || rank <= 0 || rank % 32 != 0 || !down || !packed)
+        throw std::invalid_argument("Invalid HC SiLU pack inputs");
+    constexpr int threads = 128;
+    const dim3 grid((rank - 1) / (4 * threads) + 1, rows);
+    auto* out = static_cast<BlockQ8_1*>(packed);
+    const float scale = 1.f / static_cast<float>(streams);
+    if (decode)
+        k_hc_scale_silu_pack<true><<<grid, threads, 0, stream>>>(down, out, inject, streams, rank, scale);
+    else
+        k_hc_scale_silu_pack<false><<<grid, threads, 0, stream>>>(down, out, inject, streams, rank, scale);
 }
 
 void ple_gate_value_f32(const float* key, const float* query, const float* value, float* gated,

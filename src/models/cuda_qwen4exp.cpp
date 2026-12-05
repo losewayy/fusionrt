@@ -128,14 +128,57 @@ void pp_inner_time(double& acc, cudaStream_t stream, Fn&& fn) {
     acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-void run_hc_mix(CudaContext& ctx, const float* res_hc,
+enum class HcMixPath { Reference, Trunk };
+
+void run_hc_mix(CudaContext& ctx, float* res_hc,
                 const Tensor& w_norm, const Tensor& w_down_inject,
                 const Tensor& w_down, const Tensor& w_up, const Tensor& w_inject,
                 float* mixed_out, float* inject_out,
-                int M, int hc, int H, int hc_lr, float eps, bool use_fused, bool verify) {
+                int M, int hc, int H, int hc_lr, float eps, bool use_fused, bool verify,
+                HcMixPath path = HcMixPath::Reference, const float* previous_out = nullptr) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const int hc_dim = hc * H;
+    const auto& down = w_down_inject.data ? w_down_inject : w_down;
+    const bool combined = w_down_inject.data && inject_out;
+    const bool prefill = M >= std::max(16, ctx.mmq_crossover_m());
+    if (path == HcMixPath::Trunk && use_fused && !verify && ctx.info().sm_major >= 8 &&
+        (M == 1 || prefill) && hc == 4 && H % 64 == 0 && hc_lr == 256 &&
+        down.dtype == DType::Q8_A && w_up.dtype == DType::Q8_A &&
+        !down.hadamard_block && !w_up.hadamard_block &&
+        (combined || (!w_down_inject.data && !w_inject.data && !inject_out))) {
+        auto inverse = cuda_scratch(ctx, {M, hc});
+        auto raw_down = cuda_scratch(ctx, {M, hc_lr + (combined ? hc : 0)});
+        auto& arena = ctx.scratch_arena();
+        auto* low = arena.alloc(static_cast<size_t>(M) * row_nbytes(DType::Q8_1, hc_lr));
+        {
+            auto down_rewind = arena.scoped_rewind();
+            auto* input = arena.alloc(static_cast<size_t>(M) * row_nbytes(DType::Q8_1, hc_dim));
+            pp_inner_time(g_pp_inner.hc_norm, stream, [&]() {
+                cuda_ops::hc_norm_pack_q8_1(res_hc, w_norm.ptr<float>(), previous_out,
+                    previous_out ? inject_out : nullptr, inverse.ptr<float>(), input, M, hc, H, eps, stream);
+            });
+            pp_inner_time(g_pp_inner.hc_down, stream, [&]() {
+                const int channels = hc_lr + (combined ? hc : 0);
+                if (M == 1)
+                    cuda_ops::gemv_q8_a_q8_1(input, down.ptr(), raw_down.ptr<float>(), channels, hc_dim,
+                                             stream, ctx.preferred_gemv_geometry());
+                else
+                    cuda_ops::mmq_tuned_q8_1(input, down.ptr(), down.dtype, raw_down.ptr<float>(),
+                                            M, channels, hc_dim, stream, ctx.cost_hardware(), &arena);
+                cuda_ops::hc_scale_silu_pack_q8_1(raw_down.ptr<float>(), low, inject_out, M, hc, hc_lr,
+                                                   M == 1, stream);
+            });
+        }
+        const cuda_ops::HcReadRows rows{res_hc, w_norm.ptr<float>(), inverse.ptr<float>()};
+        pp_inner_time(g_pp_inner.hc_up, stream, [&]() {
+            if (M == 1) cuda_ops::hc_up_gemv_q8_a(low, w_up.ptr(), rows, mixed_out, H, stream);
+            else cuda_ops::hc_up_mmq_q8_a(low, w_up.ptr(), rows, mixed_out, M, H, stream);
+        });
+        return;
+    }
+    if (previous_out)
+        cuda_ops::hc_post_inject_f32(res_hc, previous_out, inject_out, M, hc, H, stream);
     auto xn = cuda_scratch(ctx, {M, hc_dim});
     pp_inner_time(g_pp_inner.hc_norm, stream, [&]() {
         cuda_ops::hc_grouped_rmsnorm_f32(res_hc, w_norm.ptr<float>(), xn.ptr<float>(), M, hc, H, eps, stream);
@@ -802,13 +845,13 @@ void execute_qwen4exp_trunk_cuda(
             auto tail_rewind = ctx.scratch_arena().scoped_rewind();
             const bool tail_only = !all_logits && M > 1;
             const int logit_rows = tail_only ? 1 : M;
-            const float* hc_src = tail_only ? (res_hc.ptr<float>() + static_cast<size_t>(M - 1) * hc_dim)
-                                            : res_hc.ptr<float>();
+            float* hc_src = tail_only ? (res_hc.ptr<float>() + static_cast<size_t>(M - 1) * hc_dim)
+                                      : res_hc.ptr<float>();
             auto final_h = cuda_scratch(ctx, {logit_rows, H});
             const Tensor empty;
             pp_run(pp.hc_ms, [&]() {
                 run_hc_mix(ctx, hc_src, q4w.output_hc_norm, empty, q4w.output_hc_down, q4w.output_hc_up, empty,
-                           final_h.ptr<float>(), nullptr, logit_rows, hc, H, hc_lr, eps, use_fused, verify);
+                           final_h.ptr<float>(), nullptr, logit_rows, hc, H, hc_lr, eps, use_fused, verify, HcMixPath::Trunk);
             });
             pp_run(pp.lm_ms, [&]() {
                 dispatch_linear(ctx, final_h.ptr<float>(), weights.lm_head(), logits_buf.ptr<float>(),
@@ -831,14 +874,14 @@ void execute_qwen4exp_trunk_cuda(
             }
             run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
                        q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
-                       mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
+                       mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify, HcMixPath::Trunk);
         };
         auto emit_post_attn_moe = [&](int il) {
             const auto& q4l = q4w.layers[static_cast<size_t>(il)];
-            cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), block_out.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
             run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
                        q4l.hc_ffn_down, q4l.hc_ffn_up, q4l.hc_ffn_inject,
-                       mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
+                       mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify,
+                       HcMixPath::Trunk, block_out.ptr<float>());
             auto moe_rewind = ctx.scratch_arena().scoped_rewind();
             Tensor moe_io = (M == 1) ? mixed.view({H}) : mixed;
             moe_layers[static_cast<size_t>(q4l.moe_index)].forward_prefill_cuda(
@@ -914,13 +957,13 @@ void execute_qwen4exp_trunk_cuda(
                     }
                     run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
                                q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
-                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
+                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify, HcMixPath::Trunk);
                     run_qwen4_gdn(ctx, gdn_layers[q4l.sub_index], gdn_states[q4l.sub_index], q4l.sub_index,
                                   mixed.ptr<float>(), block_out.ptr<float>(), M, use_fused, verify, gdn_replay);
-                    cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), block_out.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
                     run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
                                q4l.hc_ffn_down, q4l.hc_ffn_up, q4l.hc_ffn_inject,
-                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
+                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify,
+                               HcMixPath::Trunk, block_out.ptr<float>());
                 });
                 if (le) FUSIONRT_CUDA_CHECK(cudaEventRecord(le->pre_b, stream));
             } else {
@@ -952,7 +995,7 @@ void execute_qwen4exp_trunk_cuda(
                     }
                     run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
                                q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
-                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
+                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify, HcMixPath::Trunk);
                 });
                 if (le) {
                     FUSIONRT_CUDA_CHECK(cudaEventRecord(le->pre_b, stream));
@@ -965,10 +1008,10 @@ void execute_qwen4exp_trunk_cuda(
                     FUSIONRT_CUDA_CHECK(cudaEventRecord(le->post_a, stream));
                 }
                 run_segment(gc->qsa_post_attn[static_cast<size_t>(il)], [&]() {
-                    cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), block_out.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
                     run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
                                q4l.hc_ffn_down, q4l.hc_ffn_up, q4l.hc_ffn_inject,
-                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify);
+                               mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify,
+                               HcMixPath::Trunk, block_out.ptr<float>());
                 });
                 if (le) FUSIONRT_CUDA_CHECK(cudaEventRecord(le->post_b, stream));
             }
@@ -1014,7 +1057,7 @@ void execute_qwen4exp_trunk_cuda(
             pp_run(pp.hc_ms, [&]() {
                 run_hc_mix(ctx, sub_res_hc, q4l.hc_attn_norm, q4l.hc_attn_down_inject,
                            q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
-                           sub_mixed, sub_inject, sm, hc, H, hc_lr, eps, use_fused, verify);
+                           sub_mixed, sub_inject, sm, hc, H, hc_lr, eps, use_fused, verify, HcMixPath::Trunk);
             });
             if (q4l.kind == 1) {
                 pp_run(pp.gdn_ms, [&]() {
@@ -1042,12 +1085,11 @@ void execute_qwen4exp_trunk_cuda(
                 }
             }
             pp_run(pp.hc_ms, [&]() {
-                cuda_ops::hc_post_inject_f32(sub_res_hc, block_out.ptr<float>(), sub_inject, sm, hc, H, stream);
-
                 // MoE FFN sublayer
                 run_hc_mix(ctx, sub_res_hc, q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
                            q4l.hc_ffn_down, q4l.hc_ffn_up, q4l.hc_ffn_inject,
-                           sub_mixed, sub_inject, sm, hc, H, hc_lr, eps, use_fused, verify);
+                           sub_mixed, sub_inject, sm, hc, H, hc_lr, eps, use_fused, verify,
+                           HcMixPath::Trunk, block_out.ptr<float>());
             });
         }
         if (le) {

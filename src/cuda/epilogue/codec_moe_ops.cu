@@ -1,4 +1,5 @@
 #include "epilogue_common.cuh"
+#include "q8_1_store.cuh"
 #include "../matmul/packed_gemv_basis.cuh"
 #include "../matmul/weight_tiles.cuh"
 #include "fusionrt/weight_codec.h"
@@ -628,27 +629,6 @@ __global__ void k_embed_lookup_repacked_f32(const Block* __restrict__ table,
         val = repacked_k_value(b, lane);
     }
     out[index] = val;
-}
-
-template<bool ExactReciprocal = false>
-__device__ __forceinline__ void store_q8_1x4(float4 v, BlockQ8_1* out) {
-    const int lane = threadIdx.x & 31;
-    const unsigned group = 0xffu << (lane & ~7);
-    const int local = max(max(__float_as_int(fabsf(v.x)), __float_as_int(fabsf(v.y))),
-                          max(__float_as_int(fabsf(v.z)), __float_as_int(fabsf(v.w))));
-    const float amax = __int_as_float(__reduce_max_sync(group, local));
-    const float mul = amax > 0.0f
-        ? (ExactReciprocal ? __fdiv_rn(127.0f, amax) : __fdividef(127.0f, amax))
-        : 0.0f;
-    const int x = __float2int_rn(v.x * mul), y = __float2int_rn(v.y * mul);
-    const int z = __float2int_rn(v.z * mul), w = __float2int_rn(v.w * mul);
-    out->qs[lane & 7] = (x & 255u) | ((y & 255u) << 8) | ((z & 255u) << 16) | ((w & 255u) << 24);
-    const int sum = __reduce_add_sync(0xfu << (lane & ~3), x + y + z + w);
-    const int hi = __shfl_sync(group, sum, (lane & ~7) + 4);
-    if ((lane & 7) == 0) {
-        const float d = amax * (1.0f / 127.0f);
-        *reinterpret_cast<float4*>(&out->d) = make_float4(d, d * sum, d * hi, d * (sum + hi));
-    }
 }
 
 constexpr int kQuantThreads = 256;
