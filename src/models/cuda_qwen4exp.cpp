@@ -4,6 +4,7 @@
 #include "cuda_ple_upload.h"
 #include "cuda_ir.h"
 #include "cuda_profile.h"
+#include "cuda_qsa_indexer.h"
 #include "../core/moe_route_trace.h"
 #include "../core/ngram_table.h"
 #include "../cuda/epilogue/gated_residual.h"
@@ -511,14 +512,14 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
             cuda_ops::qsa_norm_rope_q_f32(q_idx.ptr<float>(), q4l.indexer_q_norm.ptr<float>(),
                                           M, idx_h, idx_d, rot_dim, c.rms_norm_eps, c.rope_theta, start_pos, stream);
             const int total_blocks = (start_pos + M) / block_tokens;
-            auto score_scratch = cuda_scratch(ctx, {M, std::max(1, total_blocks)});
             const float idx_scale = 1.0f / std::sqrt(static_cast<float>(idx_d));
-            cuda_ops::qsa_indexer_topk_f32(
-                q_idx.ptr<float>(), q4_state.qsa[static_cast<size_t>(q4l.qsa_index)].pooled_k.ptr<float>(),
+            qsa_indexer_topk_tiled(
+                ctx, q_idx.ptr<float>(), q4_state.qsa[static_cast<size_t>(q4l.qsa_index)].pooled_k.ptr<float>(),
                 topk_blocks.ptr<int32_t>(), M, idx_h, idx_d, total_blocks, start_pos,
-                q4.qsa_top_k, idx_scale, stream, /*relu_scores=*/true, score_scratch.ptr<float>());
+                q4.qsa_top_k, idx_scale, /*relu_scores=*/true);
         });
         pp_inner_time(g_pp_inner.qsa_attn, stream, [&]() {
+            const auto rewind_split = ctx.scratch_arena().scoped_rewind();
             const size_t split_floats = cuda_ops::qsa_sparse_gqa_split_floats(M, nq, nkv, hd, q4.qsa_top_k);
             Tensor split_scratch;
             if (split_floats > 0) {

@@ -3,6 +3,7 @@
 #include "test_support.h"
 #include "../src/cuda/epilogue/gated_residual.h"
 #include "../src/cuda/sequence/qsa_attention.h"
+#include "../src/models/cuda_qsa_indexer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -439,6 +440,29 @@ inline void test_qwen4exp_ops() {
                           ptag + " GQA output depends on indexer scores (logit leak)");
                 }
             }
+        }
+        // Force three-row score tiles, including a tail and causal block boundaries.
+        {
+            auto& arena = ctx.scratch_arena();
+            const auto rewind = arena.scoped_rewind();
+            constexpr int rows = 7, heads = 4, dim = 128, blocks = 260, top_k = 96, first = 1031;
+            const auto query = ctx.upload(rand_f32({rows, heads, dim}, rng, 0.25f), false);
+            const auto keys = ctx.upload(rand_f32({blocks, dim}, rng, 0.25f), false);
+            auto reference = arena.alloc_tensor({rows, top_k}, DType::I32);
+            auto tiled = arena.alloc_tensor({rows, top_k}, DType::I32);
+            auto scores = arena.alloc_tensor({rows, blocks}, DType::F32);
+            cuda_ops::qsa_indexer_topk_f32(query.ptr<float>(), keys.ptr<float>(), reference.ptr<int32_t>(),
+                rows, heads, dim, blocks, first, top_k, 0.088388f, ctx.stream(), true, scores.ptr<float>());
+            const size_t headroom = detail::checked_align_up(3 * blocks * sizeof(float), size_t{256});
+            (void)arena.alloc(arena.capacity() - headroom - arena.used(), 1);
+            const size_t used = arena.used();
+            qsa_indexer_topk_tiled(ctx, query.ptr<float>(), keys.ptr<float>(), tiled.ptr<int32_t>(),
+                rows, heads, dim, blocks, first, top_k, 0.088388f, true);
+            check(arena.used() == used, "QSA scores remained live after Top-K");
+            const auto expected = ctx.download(reference);
+            const auto actual = ctx.download(tiled);
+            check(std::memcmp(expected.data<int32_t>(), actual.data<int32_t>(), tiled.nbytes()) == 0,
+                  "QSA tiled Top-K changed block selection");
         }
         // Verify multi-block warp scoring + radix Top-K + Split-K grouped sparse GQA at Qwen4-like dimensions.
         {
