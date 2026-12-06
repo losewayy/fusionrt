@@ -58,8 +58,10 @@ private:
     };
 
     Slot& acquire(Transfer&);
+    static void pack(std::span<const PackTask>) noexcept;
     static void CUDART_CB pack_decode(void*) noexcept;
 
+    CudaContext& ctx_;
     CUcontext context_;
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, decltype(&cudaStreamDestroy)>
         pack_stream_{nullptr, cudaStreamDestroy};

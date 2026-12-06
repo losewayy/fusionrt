@@ -1,5 +1,6 @@
 #include "cuda_expert_cache.h"
 #include "expert_store.h"
+#include "../core/cpu_moe.h"
 
 #include <algorithm>
 #include <chrono>
@@ -19,7 +20,7 @@ uint64_t elapsed_ns(Clock::time_point start) {
 
 }  // namespace
 
-CudaExpertCache::CudaExpertCache(CudaContext& ctx) : context_(ctx.driver_context()) {
+CudaExpertCache::CudaExpertCache(CudaContext& ctx) : ctx_(ctx), context_(ctx.driver_context()) {
     const auto device = ctx.activate();
     cudaStream_t pack_stream = nullptr;
     FUSIONRT_CUDA_CHECK(cudaStreamCreateWithFlags(&pack_stream, cudaStreamNonBlocking));
@@ -72,13 +73,16 @@ void CudaExpertCache::retain_source(std::shared_ptr<const ExpertStore> source) {
     sources_.push_back(std::move(source));
 }
 
+void CudaExpertCache::pack(std::span<const PackTask> tasks) noexcept {
+    for (const auto& task : tasks) {
+        std::memcpy(task.destination, task.source, task.size);
+    }
+}
+
 void CUDART_CB CudaExpertCache::pack_decode(void* payload) noexcept {
     const auto& slot = *static_cast<Slot*>(payload);
     const auto start = Clock::now();
-    for (size_t i = 0; i < slot.task_count; ++i) {
-        const auto& task = slot.tasks[i];
-        std::memcpy(task.destination, task.source, task.size);
-    }
+    pack(std::span(slot.tasks).first(slot.task_count));
     slot.decode_pack_ns->fetch_add(elapsed_ns(start), std::memory_order_relaxed);
 }
 
@@ -109,6 +113,7 @@ CudaExpertCache::Slot& CudaExpertCache::acquire(Transfer& transfer) {
 
 void CudaExpertCache::upload(std::span<const ExpertUpload> copies, cudaStream_t stream, ExpertUploadPhase phase) {
     const bool async_pack = phase == ExpertUploadPhase::Decode;
+    const bool parallel_pack = phase == ExpertUploadPhase::Prefill;
     for (const auto& copy : copies) {
         if (!copy.destination || copy.source.empty()) throw std::invalid_argument("Invalid expert upload span");
     }
@@ -123,12 +128,12 @@ void CudaExpertCache::upload(std::span<const ExpertUpload> copies, cudaStream_t 
         std::array<size_t, max_copies> sizes{};
         size_t count = 0, used = 0;
         slot.task_count = 0;
-        const auto pack = Clock::now();
+        const auto pack_start = Clock::now();
         while (entry < copies.size() && used < slot_bytes && count < max_copies) {
             const auto& copy = copies[entry];
             const size_t len = std::min(copy.source.size() - offset, slot_bytes - used);
             auto* host = slot.host.get() + used;
-            if (async_pack) {
+            if (async_pack || parallel_pack) {
                 slot.tasks[slot.task_count++] = {copy.source.data() + offset, host, len};
             } else {
                 std::memcpy(host, copy.source.data() + offset, len);
@@ -144,7 +149,19 @@ void CudaExpertCache::upload(std::span<const ExpertUpload> copies, cudaStream_t 
                 offset = 0;
             }
         }
-        if (!async_pack) transfer.pack_ns += elapsed_ns(pack);
+        if (parallel_pack) {
+            // The CPU slices write disjoint spans of this reserved slot. Join
+            // them before submitting DMA; the Decode callback stays independent.
+            const auto tasks = std::span<const PackTask>(slot.tasks).first(slot.task_count);
+            if (tasks.size() > 1) {
+                ctx_.cpu_workers().run(static_cast<int64_t>(tasks.size()), [&](int64_t begin, int64_t end) {
+                    pack(tasks.subspan(static_cast<size_t>(begin), static_cast<size_t>(end - begin)));
+                });
+            } else {
+                pack(tasks);
+            }
+        }
+        if (!async_pack) transfer.pack_ns += elapsed_ns(pack_start);
         const auto submit = Clock::now();
         try {
             if (async_pack) {
