@@ -866,10 +866,13 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
         auto* position = positions.ptr<int>();
         const CudaIRVision vision{nullptr, capture ? capture->rope_offset : 0, {}, 0};
         if (q4_enabled) {
+            // An anchor-only round always commits its one input. Advance the
+            // live state as in Decode; there is no verification prefix to fold.
+            const bool record_prefix = rows > 1;
             execute_qwen4exp_trunk_cuda(ctx, weights_, sessions_.qwen4exp_state(), sessions_.kv(), sessions_.gdn(),
-                hidden, input, batch_logits, rows, pos, use_fused, true, true, true,
-                nextn.ptr<float>(), capture && capture->replay ? &*capture->replay : nullptr,
-                capture && capture->q4_replay ? &*capture->q4_replay : nullptr,
+                hidden, input, batch_logits, rows, pos, use_fused, true, true, record_prefix,
+                nextn.ptr<float>(), record_prefix && capture && capture->replay ? &*capture->replay : nullptr,
+                record_prefix && capture && capture->q4_replay ? &*capture->q4_replay : nullptr,
                 nullptr, capture && capture->enabled);
         } else {
             execute_ir_graph_cuda(ir, ws, ctx, hidden, ids, batch_logits, rows, pos, pos,
