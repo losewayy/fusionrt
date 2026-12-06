@@ -128,7 +128,7 @@ void execute_qwen4exp_trunk_cuda(
 void append_qwen4exp_mtp_kv_rows_cuda(
     CudaContext& ctx, const CudaModelWeights& weights, CudaQwen4ExpState& q4_state,
     const std::vector<CudaKvView>& kv_states, const Tensor& ids, const float* seed,
-    int position, int rows, bool zero_first, bool use_fused);
+    int position, int rows, bool zero_first, bool use_fused, std::span<const int32_t> host_tokens);
 
 // Runs one Qwen4Exp MTP draft step (blk.num_layers): projects (token, seed [1, hc*H]),
 // runs HC-QSA + HC-MoE, writes updated res_hc [1, hc*H] into next_hidden_out, and writes
@@ -137,7 +137,7 @@ void execute_qwen4exp_mtp_step_cuda(
     CudaContext& ctx, const CudaModelWeights& weights, CudaQwen4ExpState& q4_state,
     const std::vector<CudaKvView>& kv_states, const Tensor& tok_id_dev,
     const float* seed_hc, float* next_hidden_out, Tensor& logits_buf,
-    int position, bool use_draft_hidden, bool use_fused, bool use_graph = false);
+    int position, int32_t host_token, bool use_draft_hidden, bool use_fused, bool use_graph = false);
 
 }  // namespace fusionrt
 #endif

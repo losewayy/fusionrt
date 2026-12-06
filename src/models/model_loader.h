@@ -6,6 +6,8 @@
 #include <string_view>
 #include <vector>
 
+namespace fusionrt { class ExpertStore; }
+
 namespace fusionrt::model_io {
 
 // Uniform residency class for any checkpoint tensor name (GGUF or Hugging Face).
@@ -69,6 +71,7 @@ struct LoadedLayerRaw {
     GdnPreviewWeights<HostTensor> preview;
     // MoE extras
     HostTensor router_w, experts_gate_up, experts_up, experts_down, shared_gate_up, shared_down;
+    std::shared_ptr<const ExpertStore> expert_store;
     HostTensor router_bias, shared_gate, router_scale, expert_gate_scale, expert_up_scale, expert_down_scale;
     HostTensor routed_norm, dense_post_norm, routed_post_norm;
     bool has_shared = false;
@@ -92,6 +95,7 @@ struct LoadedModelRaw {
     HostTensor mtp_hc_head_norm, mtp_hc_head_down, mtp_hc_head_up;
     float mtp_projection_scale = 1.f, mtp_head_scale = 1.f;
     GemmaLayerInputWeights<HostTensor> gemma_inputs;
+    std::vector<HostTensor> ple_table_views;
     bool hadamard_folded = false;
     std::vector<LoadedLayerRaw> layers;
 };
@@ -108,7 +112,8 @@ HostTensor concat_rows_same_dtype(const std::vector<HostTensor>& parts);
 HostTensor stack_expert_matrices(std::vector<HostTensor> mats, int64_t rows, int64_t cols);
 HostTensor to_f32_host(const HostTensor&);
 bool parse_gguf_model_raw(const std::string&, int max_seq_override, LoadedModelRaw&, std::string* err);
-bool parse_safetensors_model_raw(const std::string&, int max_seq_override, LoadedModelRaw&, std::string* err);
+bool parse_safetensors_model_raw(const std::string&, int max_seq_override, LoadedModelRaw&, std::string* err,
+                                bool map_experts = false);
 bool inspect_model_config(const std::string& path, int max_seq_override, HybridModelConfig& out, std::string* err = nullptr);
 
 }  // namespace fusionrt::model_io

@@ -1,15 +1,21 @@
 #pragma once
 
-#include "fusionrt/tensor.h"
+#include "fusionrt/packed_weight_source.h"
 
 #include <array>
 
 namespace fusionrt {
 
+class CpuWorkers;
+struct CpuMoeWorkspace;
+struct CpuMoeL2Slabs;
+
 // Immutable mapped weight bank for one routed layer. Residency does not
 // change these views, including for experts whose GPU copies are evicted.
 class ExpertStore {
 public:
+    using EncodedPlanes = std::array<std::vector<MappedQuantizedMatrix>, 3>;
+
     ExpertStore(HostTensor gate, HostTensor up, HostTensor down)
         : planes_{std::move(gate), std::move(up), std::move(down)} {
         const int64_t experts = planes_[0].desc.shape[0];
@@ -27,6 +33,8 @@ public:
         }
     }
 
+    explicit ExpertStore(EncodedPlanes);
+
     static bool supports_mapped(const HostTensor& gate, const HostTensor& up, const HostTensor& down) {
         return gate.is_file_backed() && down.is_file_backed() && (up.bytes().empty() || up.is_file_backed());
     }
@@ -38,15 +46,25 @@ public:
     }
 
     const HostTensor& plane(size_t index) const { return planes_.at(index); }
-    std::span<const uint8_t> expert(size_t index, int id) const {
+    size_t expert_bytes(size_t index) const { return sizes_.at(index); }
+    bool has_encoded_planes() const { return !encoded_[0].empty(); }
+    PackedWeightSource expert(size_t index, int id) const {
         if (id < 0 || id >= planes_[0].desc.shape[0]) throw std::out_of_range("Expert ID exceeds backing");
         const auto stride = sizes_.at(index);
         if (!stride) return {};
+        if (has_encoded_planes()) return encoded_[index][static_cast<size_t>(id)].source();
         return planes_[index].bytes().subspan(static_cast<size_t>(id) * stride, stride);
     }
 
+    // Only the unique experts used by this CPU call are packed into ordinary
+    // scratch, never the model's entire cold complement.
+    void stage_cold(CpuWorkers*, CpuMoeWorkspace&, std::span<const int32_t> routes,
+                    int resident, const int32_t* expert_to_slot,
+                    std::span<const int32_t> offloaded, CpuMoeL2Slabs&) const;
+
 private:
-    const std::array<HostTensor, 3> planes_;
+    std::array<HostTensor, 3> planes_;
+    const EncodedPlanes encoded_{};
     std::array<size_t, 3> sizes_{};
 };
 

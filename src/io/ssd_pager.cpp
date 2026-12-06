@@ -71,6 +71,8 @@ void SsdPager::open(const SsdPagerConfig& config) {
                 seg.row_count > (std::numeric_limits<uint64_t>::max() - seg.data_offset) /
                                     static_cast<uint64_t>(config.row_bytes))
                 throw std::invalid_argument("SsdPager: segment range overflows the 64-bit file offset space");
+            if (seg.mapped_rows && seg.row_count > seg.mapped_size / config.row_bytes)
+                throw std::invalid_argument("SsdPager: segment range exceeds its mapping");
             expected_start += seg.row_count;
         }
         if (expected_start != config.row_count)
@@ -141,6 +143,10 @@ void SsdPager::open_file() {
     segment_file_idx_.clear();
     segment_file_idx_.reserve(config_.segments.size());
     for (const auto& seg : config_.segments) {
+        if (seg.mapped_rows) {
+            segment_file_idx_.push_back(0);  // read_row does not use a file handle for a mapped segment.
+            continue;
+        }
         auto [it, inserted] = path_map.emplace(seg.path, 0);
         if (inserted) {
 #ifdef _WIN32
@@ -211,6 +217,7 @@ void SsdPager::close() {
         inflight_.clear();
     }
     close_file();
+    for (auto& seg : config_.segments) seg.mapped_rows.reset();
     open_ = false;
 }
 
@@ -229,8 +236,14 @@ void SsdPager::read_row(uint64_t row_id, uint8_t* dst) const {
         if (it == config_.segments.begin()) throw std::out_of_range("SsdPager: row outside segments");
         --it;
         const size_t seg_i = static_cast<size_t>(it - config_.segments.begin());
-        if (row_id - it->row_start >= it->row_count) throw std::out_of_range("SsdPager: row outside segment range");
-        offset = it->data_offset + (row_id - it->row_start) * static_cast<uint64_t>(config_.row_bytes);
+        const auto local_row = row_id - it->row_start;
+        if (local_row >= it->row_count) throw std::out_of_range("SsdPager: row outside segment range");
+        const auto local_offset = local_row * static_cast<uint64_t>(config_.row_bytes);
+        if (it->mapped_rows) {
+            std::memcpy(dst, it->mapped_rows.get() + local_offset, config_.row_bytes);
+            return;
+        }
+        offset = it->data_offset + local_offset;
 #ifdef _WIN32
         handle = static_cast<HANDLE>(segment_files_[segment_file_idx_[seg_i]]);
 #else

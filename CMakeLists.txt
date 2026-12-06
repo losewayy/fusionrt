@@ -253,6 +253,7 @@ set(FUSIONRT_SOURCES
     src/io/safetensors.cpp
     src/io/tokenizer.cpp
     src/models/model_loader.cpp
+    src/models/expert_store.cpp
     src/models/clover_loader.cpp
     src/core/block_diffusion.cpp
     src/models/model_graph.cpp

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fusionrt/cuda_backend.h"
+#include "fusionrt/packed_weight_source.h"
 
 #include <array>
 #include <atomic>
@@ -14,7 +15,7 @@ class ExpertStore;
 
 struct ExpertUpload {
     uint8_t* destination;
-    std::span<const uint8_t> source;
+    PackedWeightSource source;
 };
 
 enum class ExpertUploadPhase { Load, Decode, Prefill, Restore };
@@ -36,8 +37,9 @@ public:
 private:
     static constexpr size_t max_copies = 128;
     struct PackTask {
-        const uint8_t* source;
+        PackedWeightSource source;
         uint8_t* destination;
+        size_t offset;
         size_t size;
     };
     struct Slot {

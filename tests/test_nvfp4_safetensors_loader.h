@@ -1,7 +1,11 @@
 #pragma once
 
+#include "../src/core/cpu_moe.h"
+#include "../src/io/ssd_pager.h"
+#include "../src/models/expert_store.h"
 #include "../src/models/model_loader.h"
 #include "fusionrt/safetensors.h"
+#include "fusionrt/weight_codec.h"
 
 #include <algorithm>
 #include <cmath>
@@ -249,6 +253,66 @@ inline void test_nvfp4_safetensors_loader() {
     check(runtime.desc.dtype == DType::NVFP4_SCALED, "a non-unit global scale selects NVFP4_SCALED");
     check(runtime.desc.numel() == rows * cols, "runtime tensor keeps every weight");
     check(runtime.storage.size() == static_cast<size_t>(rows * cols / 64) * 40, "runtime block size");
+    const auto mapped = map_nvfp4_triplet(checkpoint, triplet);
+    check(mapped.values.is_file_backed() && mapped.block_scales.is_file_backed(),
+          "deferred encoding retains both original mappings");
+    check(mapped.desc.data == nullptr, "the mapped matrix must not materialize its runtime layout");
+    const auto source = mapped.source();
+    const size_t split_at = 2 * source.block_bytes;
+    std::vector<uint8_t> split(source.size(), 0xff);
+    source.pack(split.data() + split_at, split_at, split.size() - split_at);
+    source.pack(split.data(), 0, split_at);
+    check(split == runtime.storage, "out-of-order block slices must match eager packing");
+    for (int64_t i = 0; i < rows * cols; ++i) {
+        const float value = WeightCodec<DType::NVFP4_SCALED>::value(
+            split.data() + (i / 64) * source.block_bytes, static_cast<int>(i % 64));
+        check(value == decoded.data<float>()[i], "runtime blocks must decode to the independent FP32 reference");
+    }
+    {
+        const auto compact = map_nvfp4_triplet(checkpoint, triplet, Nvfp4ScaleStorage::PerProjection);
+        const auto source = compact.source();
+        std::vector<uint8_t> blocks(source.size());
+        source.pack(blocks.data(), 0, blocks.size());
+        check(compact.desc.dtype == DType::NVFP4 && compact.global == global, "compact expert has one projection scale");
+        for (int64_t i = 0; i < rows * cols; ++i) {
+            const float value = WeightCodec<DType::NVFP4>::value(
+                blocks.data() + (i / 64) * source.block_bytes, static_cast<int>(i % 64));
+            check(value * compact.global == decoded.data<float>()[i], "sidecar scale preserves the reference weights");
+        }
+    }
+    {
+        ExpertStore::EncodedPlanes planes;
+        planes[0] = {mapped, mapped};
+        planes[2] = {mapped, mapped};
+        const ExpertStore bank(std::move(planes));
+        const int32_t routes[] = {1, 0, 1};
+        const int32_t residents[] = {0, -1};
+        CpuMoeWorkspace workspace;
+        CpuMoeL2Slabs slabs;
+        bank.stage_cold(nullptr, workspace, routes, 1, residents, {}, slabs);
+        check(slabs.expert_to_l2_slot[0] == -1 && slabs.expert_to_l2_slot[1] == 0,
+              "only the distinct cold expert occupies CPU staging");
+        check(slabs.gate_slabs.size() == 1 && slabs.down_slabs.size() == 1 &&
+              std::memcmp(slabs.gate_slabs[0], split.data(), split.size()) == 0,
+              "CPU staging uses the same packed blocks as GPU uploads");
+    }
+    {
+        auto owner = std::make_shared<const HostTensor>(mapped.values);
+        const auto bytes = owner->payload();
+        io::SsdPagerConfig config;
+        config.row_count = rows;
+        config.row_bytes = cols / 2;
+        config.ram_budget_bytes = config.row_bytes;
+        config.segments.push_back({(dir_path / "not-a-file").string(), 0, 0, rows,
+                                   {std::move(owner), bytes.data()}, bytes.size()});
+        io::SsdPager pager(config);
+        const uint64_t ids[] = {2, 0};
+        std::vector<uint8_t> fetched(2 * config.row_bytes);
+        pager.fetch_rows(ids, fetched.data());
+        check(std::memcmp(fetched.data(), bytes.data() + 2 * config.row_bytes, config.row_bytes) == 0 &&
+              std::memcmp(fetched.data() + config.row_bytes, bytes.data(), config.row_bytes) == 0,
+              "row pager uses the retained mapping without opening a separate file");
+    }
     const uint8_t* out = runtime.storage.data();
     for (int group = 0; group < 4; ++group) check(out[group] == scale_bytes[group], "runtime block scale bytes");
     for (int group = 0; group < 4; ++group) {

@@ -286,7 +286,8 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
     L2HostBudget* l2 = nullptr, CudaMoePool* pool = nullptr, int pool_layer = -1, int pool_slot_offset = 0,
     std::span<const int32_t> slot_assignment = {}, CudaExpertCache* readonly_cache = nullptr) {
     const int resident = layer.cfg.gpu_resident_experts, experts = layer.cfg.num_experts;
-    layer.expert_store = ExpertStore::from_mapped(gate, up, down);
+    if (!layer.expert_store) layer.expert_store = ExpertStore::from_mapped(gate, up, down);
+    const bool encoded = layer.expert_store && layer.expert_store->has_encoded_planes();
     if (readonly_cache) {
         if (!layer.expert_store) throw std::logic_error("Missing immutable expert backing");
         readonly_cache->retain_source(layer.expert_store);
@@ -310,7 +311,7 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
         layer.d_expert_to_slot = arena.alloc_tensor({experts}, DType::I32);
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(layer.d_expert_to_slot.ptr(), layer.expert_to_slot.data(),
             layer.d_expert_to_slot.nbytes(), cudaMemcpyHostToDevice, ctx.stream()));
-        if (layer.cfg.dynamic_cache && resident < experts) {
+        if (layer.cfg.dynamic_cache && resident < experts && !encoded) {
             layer.dynamic_cache = std::make_shared<MoeDynamicCache>(experts, slots);
             layer.dynamic_cache->set_adapt_interval(2);
         }
@@ -321,14 +322,14 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
     const auto start = calibrate ? Clock::now() : Clock::time_point{};
     size_t uploaded = 0;
     auto split = [&](HostTensor& weights, Tensor& gpu, const Tensor& pool_gpu, HostTensor& cpu, size_t plane) {
-        const auto bytes = layer.expert_store ? layer.expert_store->plane(plane).bytes() : weights.bytes();
-        if (bytes.empty()) return;
+        const auto bytes = weights.bytes();
+        const size_t unit = layer.expert_store ? layer.expert_store->expert_bytes(plane) : bytes.size() / experts;
+        if (!unit) return;
         if (!resident) {
             cpu = std::move(weights);
             return;
         }
         const auto& shape = weights.desc.shape;
-        const size_t unit = bytes.size() / experts;
         if (pooled || readonly_cache) {
             gpu = pooled ? pool_gpu : arena.alloc_tensor({resident, shape[1], shape[2]}, weights.desc.dtype);
             std::vector<ExpertUpload> copies;
@@ -361,8 +362,8 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
         }
         ctx.synchronize();
         if (!disjoint) {
-            if (resident < experts) {
-                if (slots.empty() && !pooled) cpu = weights.slice_dim0(resident, experts - resident);
+            if (encoded || resident < experts) {
+                if (slots.empty() && !pooled && !encoded) cpu = weights.slice_dim0(resident, experts - resident);
                 else cpu = std::move(weights);
             }
             weights = {};
@@ -585,7 +586,8 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                                      const GlobalExpertArena* heat_prior = nullptr,
                                      bool offload_tok_embeddings = false,
                                      std::shared_ptr<void>* out_mapped_tok_emb = nullptr,
-                                     const std::shared_ptr<CudaExpertCache>& readonly_cache = {}) {
+                                     const std::shared_ptr<CudaExpertCache>& readonly_cache = {},
+                                     bool gather_tok_embeddings = false) {
     cfg_out = raw.cfg;
     qwen4exp = {};
     if (cfg_out.qwen4exp.has_ple()) {
@@ -595,7 +597,12 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         upload_cuda_weight(ctx, resident_arena, raw.rope_factors);
     int H = cfg_out.dense.hidden_size;
     const bool tied = raw.lm_head_w.bytes().empty();
-    if (!tied && offload_tok_embeddings && out_mapped_tok_emb) {
+    if (gather_tok_embeddings) {
+        qwen4exp.host_token_embeddings = std::move(raw.tok_embeddings);
+        tok_emb = qwen4exp.host_token_embeddings.desc;
+        tok_emb.backend = Backend::CUDA;
+        tok_emb.data = nullptr;
+    } else if (!tied && offload_tok_embeddings && out_mapped_tok_emb) {
         const auto bytes = raw.tok_embeddings.bytes().size();
         void* host_ptr = nullptr;
         void* dev_ptr = nullptr;
@@ -681,7 +688,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             const int E = static_cast<int>(lr.router_w.desc.shape[0]);
             const int res = cfg_out.gpu_experts[static_cast<size_t>(i)];
             if (res <= 0 || res >= E) continue;
-            const bool has_up = !lr.experts_up.bytes().empty();
+            const bool has_up = lr.expert_store ? lr.expert_store->expert_bytes(1) != 0 : !lr.experts_up.bytes().empty();
             const PoolKey k{
                 lr.experts_gate_up.desc.dtype,
                 has_up ? lr.experts_up.desc.dtype : DType::F32,
@@ -809,6 +816,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         if (!lr.router_bias.bytes().empty()) L.router_bias = upload_cuda_weight(ctx, arena, lr.router_bias);
         // Expert slots are independently managed by the session, including while other layers run.
         const auto& pa = pool_assign[layer_index];
+        L.expert_store = std::move(lr.expert_store);
         upload_expert_weights(ctx, resident_arena, L, lr.experts_gate_up, lr.experts_up, lr.experts_down,
             ranked_experts.empty() ? std::span<const int32_t>{} : std::span<const int32_t>(ranked_experts[layer_index]),
             l2, pa.pool.get(), pa.pool_layer, pa.slot_offset, pa.slot_assignment, readonly_cache.get());
@@ -1011,6 +1019,19 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         for (const auto& sh : q4.ple_table_shards) {
             pcfg.segments.push_back({sh.path, sh.data_offset, sh.row_start, sh.row_count});
         }
+        if (!raw.ple_table_views.empty()) {
+            if (raw.ple_table_views.size() != pcfg.segments.size())
+                throw std::logic_error("Incomplete mapped PLE table");
+            for (size_t i = 0; i < pcfg.segments.size(); ++i) {
+                auto table = std::make_shared<const HostTensor>(std::move(raw.ple_table_views[i]));
+                if (!table->is_file_backed() || table->desc.dtype != q4.ple_table_dtype ||
+                    table->desc.ndim != 2 || table->desc.shape[1] != pcfg.head_dim)
+                    throw std::runtime_error("Invalid mapped PLE table geometry");
+                const auto bytes = table->payload();
+                pcfg.segments[i].mapped_rows = {std::move(table), bytes.data()};
+                pcfg.segments[i].mapped_size = bytes.size();
+            }
+        }
         switch (q4.ple_table_dtype) {
             case DType::IQ4_NL: pcfg.format = NgramRowFormat::IQ4_NL; break;
             case DType::Q4_0: pcfg.format = NgramRowFormat::Q4_0; break;
@@ -1023,6 +1044,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         qwen4exp.ple_table = std::make_shared<Qwen4PleTable>(pcfg);
         std::clog << "Qwen4Exp PLE table attached (rows=" << pcfg.row_count
                   << ", head_dim=" << pcfg.head_dim << ", format=" << ngram_row_format_name(pcfg.format)
+                  << ", source=" << (raw.ple_table_views.empty() ? "file" : "mmap")
                   << ", ram_lru_mib=" << (pcfg.ram_budget_bytes >> 20) << ")\n";
     }
     if (out_pools) {
@@ -1198,6 +1220,36 @@ int CudaModelWeights::qwen4_ple_width() const {
     return qwen4exp_.ple_table ? qwen4exp_.ple_table->config().output_dim() : 0;
 }
 
+bool CudaModelWeights::upload_token_rows(CudaContext& ctx, std::span<const int32_t> tokens,
+                                         float* dest, float scale) const {
+    const auto& table = qwen4exp_.host_token_embeddings;
+    if (!table.is_file_backed()) return false;
+    const int width = static_cast<int>(table.desc.shape[1]);
+    auto& staging = *qwen4exp_.ple_upload;
+    const size_t limit = static_cast<size_t>(staging.chunk_rows(width));
+    for (size_t begin = 0; begin < tokens.size(); begin += limit) {
+        const auto batch = tokens.subspan(begin, std::min(limit, tokens.size() - begin));
+        float* const output = staging.acquire();
+        for (size_t i = 0; i < batch.size(); ++i) {
+            const int32_t token = batch[i];
+            if (token < 0 || token >= table.desc.shape[0])
+                throw std::out_of_range("Token ID exceeds the mmap embedding table");
+            const auto row = table.slice_dim0(token, 1);
+            float* const dst = output + i * width;
+            if (table.desc.dtype == DType::BF16) convert_bf16_to_f32(row.data<uint16_t>(), dst, width);
+            else if (table.desc.dtype == DType::F16) convert_f16_to_f32(row.data<uint16_t>(), dst, width);
+            else {
+                const auto decoded = to_f32_host(row);
+                std::memcpy(dst, decoded.data<float>(), static_cast<size_t>(width) * sizeof(float));
+            }
+        }
+        staging.upload(dest + begin * width, batch.size() * width, ctx.stream());
+        if (scale != 1.f)
+            cuda_ops::scale_f32(dest + begin * width, static_cast<int>(batch.size() * width), scale, ctx.stream());
+    }
+    return true;
+}
+
 void CudaModelWeights::release(CudaContext& ctx) {
     ctx.synchronize();
     ctx.attach_moe_window({nullptr, +[](CudaMoeWindow*) {}});
@@ -1331,7 +1383,8 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
                                     layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
                                     placement.ranked_experts, pack_native, stage_, trunk_bytes, gdn_stages_,
                                     &l2_host, &moe_pools_, global_expert_arena_.get(),
-                                    weight_placement.offload_tok_embeddings, &mapped_tok_embeddings_, readonly_cache)) {
+                                    weight_placement.offload_tok_embeddings, &mapped_tok_embeddings_, readonly_cache,
+                                    weight_placement.gather_tok_embeddings)) {
         return false;
     }
     if (load_mtp_) {
@@ -1355,7 +1408,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
 bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& path, std::string* err, int max_seq_override,
                                     CudaLoadSettings settings, const CudaLoadHooks& hooks) {
     LoadedModelRaw raw;
-    if (!parse_safetensors_model_raw(path, max_seq_override, raw, err)) return false;
+    if (!parse_safetensors_model_raw(path, max_seq_override, raw, err, true)) return false;
     if (load_mtp_ && raw.mtp_projection.bytes().empty()) {
         if (err) *err = "--spec-mtp requires a Safetensors model with MTP weights";
         return false;
@@ -1363,7 +1416,8 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     if (!load_mtp_ && raw.layers.size() > static_cast<size_t>(raw.cfg.num_layers)) {
         raw.layers.resize(static_cast<size_t>(raw.cfg.num_layers));
     }
-    if (load_mtp_ && dense_q8_eligible(raw)) {
+    settings.mapped_expert_source = std::ranges::any_of(raw.layers, [](const auto& l) { return bool(l.expert_store); });
+    if (load_mtp_ && !settings.mapped_expert_source && dense_q8_eligible(raw)) {
         for (size_t li = static_cast<size_t>(raw.cfg.num_layers); li < raw.layers.size(); ++li) {
             auto& ml = raw.layers[li];
             // Quantize unquantized MTP drafter experts to Q4_0 so they stay fast in VRAM
@@ -1437,13 +1491,16 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     }
     stage_.init(ctx, fit, raw.cfg.num_layers);
     if (stage_.capacity()) std::clog << "Fit streaming async_h2d=" << stage_.overlaps() << '\n';
+    auto readonly_cache = weight_placement.readonly_expert_cache
+        ? std::make_shared<CudaExpertCache>(ctx) : nullptr;
     CudaContext::WeightUploadBatch uploads(ctx);
     if (!upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     qwen4exp_, hooks,
                                     layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
                                     placement.ranked_experts, false, stage_, trunk_bytes, gdn_stages_, &l2_host,
                                     &moe_pools_, global_expert_arena_.get(),
-                                    weight_placement.offload_tok_embeddings, &mapped_tok_embeddings_)) {
+                                    weight_placement.offload_tok_embeddings, &mapped_tok_embeddings_, readonly_cache,
+                                    weight_placement.gather_tok_embeddings)) {
         return false;
     }
     if (load_mtp_) {
@@ -1482,7 +1539,7 @@ void CudaModelWeights::inspect_cuda(CudaContext& ctx, ModelMemory& result) const
             if (w->data && counted.insert(w->ptr()).second) result.weight_bytes[w->dtype] += w->nbytes();
         }
     };
-    if (mapped_tok_embeddings_ && tok_embeddings_.data) {
+    if (qwen4exp_.host_token_embeddings.is_file_backed() || (mapped_tok_embeddings_ && tok_embeddings_.data)) {
         result.host_weight_bytes += tok_embeddings_.nbytes();
         count({&lm_head_w_, &final_norm_w_, &gemma_inputs_.token_embeddings,
                &gemma_inputs_.projection, &gemma_inputs_.norm});

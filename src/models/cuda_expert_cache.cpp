@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstring>
 #include <iostream>
 #include <stdexcept>
 
@@ -75,7 +74,7 @@ void CudaExpertCache::retain_source(std::shared_ptr<const ExpertStore> source) {
 
 void CudaExpertCache::pack(std::span<const PackTask> tasks) noexcept {
     for (const auto& task : tasks) {
-        std::memcpy(task.destination, task.source, task.size);
+        task.source.pack(task.destination, task.offset, task.size);
     }
 }
 
@@ -115,7 +114,10 @@ void CudaExpertCache::upload(std::span<const ExpertUpload> copies, cudaStream_t 
     const bool async_pack = phase == ExpertUploadPhase::Decode;
     const bool parallel_pack = phase == ExpertUploadPhase::Prefill;
     for (const auto& copy : copies) {
-        if (!copy.destination || copy.source.empty()) throw std::invalid_argument("Invalid expert upload span");
+        const auto& src = copy.source;
+        if (!copy.destination || !src.values || src.empty() || !src.block_bytes ||
+            src.block_bytes > slot_bytes || src.size() % src.block_bytes)
+            throw std::invalid_argument("Invalid expert upload span");
     }
     size_t entry = 0, offset = 0;
     while (entry < copies.size()) {
@@ -131,12 +133,14 @@ void CudaExpertCache::upload(std::span<const ExpertUpload> copies, cudaStream_t 
         const auto pack_start = Clock::now();
         while (entry < copies.size() && used < slot_bytes && count < max_copies) {
             const auto& copy = copies[entry];
-            const size_t len = std::min(copy.source.size() - offset, slot_bytes - used);
+            const size_t remaining = std::min(copy.source.size() - offset, slot_bytes - used);
+            const size_t len = remaining - remaining % copy.source.block_bytes;
+            if (!len) break;  // Leave an incomplete final block for the next slot.
             auto* host = slot.host.get() + used;
             if (async_pack || parallel_pack) {
-                slot.tasks[slot.task_count++] = {copy.source.data() + offset, host, len};
+                slot.tasks[slot.task_count++] = {copy.source, host, offset, len};
             } else {
-                std::memcpy(host, copy.source.data() + offset, len);
+                copy.source.pack(host, offset, len);
             }
             destinations[count] = copy.destination + offset;
             sources[count] = host;

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fusionrt/tensor.h"
+#include "fusionrt/packed_weight_source.h"
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -96,6 +96,12 @@ std::vector<Nvfp4Triplet> find_nvfp4_triplets(const SafetensorsCheckpoint& check
 // CPU reference dequantization: E2M1 * E4M3 block scale * F32 global scale.
 HostTensor decode_nvfp4_triplet_to_f32(const SafetensorsCheckpoint& checkpoint,
                                        const Nvfp4Triplet& triplet);
+
+// Uses the same codec as eager packing, without allocating the packed matrix.
+// A projection bank can keep the global scale in metadata instead of every block.
+enum class Nvfp4ScaleStorage { InBlocks, PerProjection };
+MappedQuantizedMatrix map_nvfp4_triplet(const SafetensorsCheckpoint&, const Nvfp4Triplet&,
+                                      Nvfp4ScaleStorage = Nvfp4ScaleStorage::InBlocks);
 
 // Adopts a triplet into the packed runtime layout (DType::NVFP4, or
 // DType::NVFP4_SCALED when the global scale is not one) without expanding to F32.

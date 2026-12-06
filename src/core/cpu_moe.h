@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fusionrt/tensor.h"
+#include <array>
 #include <cstddef>
 #include <memory>
 #include <span>
@@ -71,6 +72,11 @@ struct CpuMoeWorkspace {
     std::vector<float> activation, down_dots;
     std::vector<CpuQ8K> input_q8, activation_q8;
     std::vector<CpuQ8Small> input_q8_small, activation_q8_small;
+    struct {
+        std::vector<uint8_t> data;
+        std::vector<int32_t> slots, ids;
+        std::array<std::vector<const uint8_t*>, 3> planes;
+    } expert_staging;
 };
 
 struct CpuMoePreparedWeights;

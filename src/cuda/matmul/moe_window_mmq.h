@@ -13,6 +13,17 @@ struct MoeWindowBank {
     const void* down;
 };
 
+struct MoeProjectionScales {
+    const float* gate = nullptr;  // Indexed by logical expert ID, not its cache slot.
+    const float* up = nullptr;
+};
+
+bool moe_grouped_mmq_f32(const float* x, const int32_t* ids, const float* route_weights,
+                         const int32_t* expert_to_slot, const Tensor& gate, const Tensor& up,
+                         const Tensor& down, float* output, int rows, int hidden, int inter,
+                         int top_k, int experts, bool geglu, CudaArena& arena, cudaStream_t stream,
+                         int first_slot, MoeProjectionScales scales);
+
 bool moe_grouped_window_mmq_f32(const float* x, const int32_t* ids, const float* route_weights,
                                 const Tensor& gate, const Tensor& up, const Tensor& down,
                                 const MoeWindowBank& window, float* output, int rows, int hidden, int inter,

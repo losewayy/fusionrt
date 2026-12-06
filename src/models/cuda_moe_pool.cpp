@@ -1561,7 +1561,11 @@ void CudaMoePool::async_worker_loop() {
                         ? CpuMoeMode::ParallelQ8_1 : CpuMoeMode::ParallelF32;
                     CpuMoeL2Slabs l2s{};
                     const CpuMoeL2Slabs* l2_ptr = nullptr;
-                    if (disjoint_l2) {
+                    if (layer->expert_store && layer->expert_store->has_encoded_planes()) {
+                        layer->expert_store->stage_cold(async_cpu_workers_, *async_cpu_ws_,
+                            {m->routed_ids, static_cast<size_t>(m->M) * m->K}, gpu_E, mapping, {}, l2s);
+                        l2_ptr = &l2s;
+                    } else if (disjoint_l2) {
                         await_inflight_evict_if_needed(l, {m->routed_ids, static_cast<size_t>(m->M) * m->K});
                         if (fill_cpu_l2_slabs(l, l2s)) l2_ptr = &l2s;
                     }

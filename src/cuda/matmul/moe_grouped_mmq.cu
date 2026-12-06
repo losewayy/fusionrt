@@ -182,11 +182,12 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
                             const int32_t* expert_to_slot, const Tensor& gate, const Tensor& up,
                             const Tensor& down, float* output, int rows, int hidden, int inter,
                             int top_k, int experts, bool geglu, CudaArena& arena, cudaStream_t stream,
-                            int first_slot, const MoeWindowBank* window) {
+                            int first_slot, const MoeWindowBank* window, MoeProjectionScales scales) {
     const int slots = window ? experts : static_cast<int>(gate.shape[0]);
 #ifdef FUSIONRT_NVFP4_SM120
     if (!window && (gate.dtype == DType::NVFP4 || gate.dtype == DType::NVFP4_SCALED) &&
         (!up.data || up.dtype == gate.dtype) && down.dtype == gate.dtype &&
+        ((!scales.gate && !scales.up) || (up.data && gate.dtype == DType::NVFP4)) &&
         hidden > 0 && hidden % 64 == 0 && inter > 0 && inter % 64 == 0 &&
         rows > 0 && top_k > 0 && slots > 0 && rows <= 65535 / top_k &&
         reinterpret_cast<uintptr_t>(x) % 16 == 0 && reinterpret_cast<uintptr_t>(gate.ptr()) % 4 == 0 &&
@@ -262,9 +263,11 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
                                                   tile_rows, capacity, 2 * inter, hidden, top_k, 2 * inter, stream);
                 } else {
                     nvfp4_sm120::gemm_grouped_moe(p_act, rows, gate, p_work, tasks, sizes, indices,
-                                                  tile_rows, capacity, inter, hidden, top_k, 2 * inter, stream);
+                                                  tile_rows, capacity, inter, hidden, top_k, 2 * inter, stream,
+                                                  nullptr, 1, ids, scales.gate);
                     nvfp4_sm120::gemm_grouped_moe(p_act, rows, up, p_work + inter, tasks, sizes, indices,
-                                                  tile_rows, capacity, inter, hidden, top_k, 2 * inter, stream);
+                                                  tile_rows, capacity, inter, hidden, top_k, 2 * inter, stream,
+                                                  nullptr, 1, ids, scales.up);
                 }
                 if (log_sub) FUSIONRT_CUDA_CHECK(cudaEventRecord(ev[3], stream));
                 // Lifetime 2: SwiGLU/GeGLU reads p_work -> overwrites dead p_act; down scatter-adds into output.
@@ -290,6 +293,7 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
         }
     }
 #endif
+    if (scales.gate || scales.up) return false;
     if (!moe_grouped_mmq_fits(arena, rows, hidden, inter, top_k, slots)) return false;
     const int routes = rows * top_k;
     // Number of nonempty tiles is at most one tail per slot plus full tiles.
@@ -470,8 +474,17 @@ bool moe_grouped_mmq_f32(const float* x, const int32_t* ids, const float* route_
                           const Tensor& down, float* output, int rows, int hidden, int inter,
                           int top_k, int experts, bool geglu, CudaArena& arena, cudaStream_t stream,
                           int first_slot) {
+    return moe_grouped_mmq_f32(x, ids, route_weights, expert_to_slot, gate, up, down, output, rows,
+                               hidden, inter, top_k, experts, geglu, arena, stream, first_slot, {});
+}
+
+bool moe_grouped_mmq_f32(const float* x, const int32_t* ids, const float* route_weights,
+                          const int32_t* expert_to_slot, const Tensor& gate, const Tensor& up,
+                          const Tensor& down, float* output, int rows, int hidden, int inter,
+                          int top_k, int experts, bool geglu, CudaArena& arena, cudaStream_t stream,
+                          int first_slot, MoeProjectionScales scales) {
     return moe_grouped_mmq(x, ids, route_weights, expert_to_slot, gate, up, down, output, rows, hidden,
-                           inter, top_k, experts, geglu, arena, stream, first_slot, nullptr);
+                           inter, top_k, experts, geglu, arena, stream, first_slot, nullptr, scales);
 }
 
 bool moe_grouped_window_mmq_f32(const float* x, const int32_t* ids, const float* route_weights,
@@ -479,7 +492,7 @@ bool moe_grouped_window_mmq_f32(const float* x, const int32_t* ids, const float*
                                 const MoeWindowBank& window, float* output, int rows, int hidden, int inter,
                                 int top_k, int experts, bool geglu, CudaArena& arena, cudaStream_t stream) {
     return moe_grouped_mmq(x, ids, route_weights, nullptr, gate, up, down, output, rows, hidden,
-                           inter, top_k, experts, geglu, arena, stream, 0, &window);
+                           inter, top_k, experts, geglu, arena, stream, 0, &window, {});
 }
 
 }  // namespace fusionrt::cuda_ops

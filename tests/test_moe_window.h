@@ -2,7 +2,110 @@
 // codec fixtures. Exercises the elastic MoE window: dual-stream prefill parity,
 // single-window degradation, partial coverage with CPU complement, large/small-T
 // switching with lazy rebuild, cancel/retire safety and the decode PCIe split.
+static void test_cuda_native_nvfp4(CudaContext& ctx) {
+    if (!cuda_ops::nvfp4_native_supported()) return;
+    {
+        // The four sub-block scales occupy different bytes of one MMA operand.
+        // Each output reads exactly one sub-block, including the fourth.
+        constexpr int rows = 16, width = 64, outputs = 8;
+        HostTensor activation = model_io::make_zeros_f32({rows, width});
+        HostTensor weight({outputs, width}, DType::NVFP4_SCALED);
+        constexpr float global = 0.25f;
+        for (int col = 0; col < outputs; ++col) {
+            const int sub_block = col / 2;
+            auto* block = weight.storage.data() + static_cast<size_t>(col) * dtype_type_size(weight.desc.dtype);
+            block[sub_block] = 0x38; // E4M3 1.0
+            block[4 + sub_block * 8 + col % 2] = 0x02; // E2M1 1.0
+            std::memcpy(block + 36, &global, sizeof(global));
+        }
+        for (int row = 0; row < rows; ++row) {
+            for (int sub_block = 0; sub_block < 4; ++sub_block) {
+                activation.data<float>()[row * width + sub_block * 16] = 3.f + sub_block;
+                activation.data<float>()[row * width + sub_block * 16 + 1] = 1.125f;
+            }
+        }
+        auto& arena = ctx.scratch_arena();
+        const auto rewind = arena.scoped_rewind();
+        const auto x = ctx.upload(activation, false), w = ctx.upload(weight, false);
+        const auto y = cuda_scratch(ctx, {rows, outputs});
+        if (!cuda_ops::try_nvfp4_native_f32(x.ptr<float>(), nullptr, w.ptr(), weight.desc.dtype,
+                y.ptr<float>(), rows, outputs, width, 0.f, arena, ctx.stream()))
+            throw std::runtime_error("SM120 NVFP4 activation-scale fixture declined");
+        const auto result = ctx.download(y);
+        for (int row = 0; row < rows; ++row) {
+            for (int col = 0; col < outputs; ++col) {
+                const float expected = (col % 2 ? 1.125f : 3.f + col / 2) * global;
+                const float actual = result.data<float>()[row * outputs + col];
+                if (!(std::abs(actual - expected) < 0.005f))
+                    throw std::runtime_error("SM120 NVFP4 activation scale mismatch at output " +
+                        std::to_string(col) + ": " + std::to_string(actual) + " vs " + std::to_string(expected));
+            }
+        }
+        std::cout << "  [PASS] SM120 NVFP4 packs all four activation scales\n";
+
+        {
+            constexpr int tiled_width = 256, tiled_rows = 17;
+            HostTensor selected({tiled_width, tiled_width}, DType::NVFP4_SCALED);
+            HostTensor values({tiled_rows, tiled_width}, DType::F32);
+            const float samples[] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+            for (int col = 0; col < tiled_width; ++col) {
+                auto* block = selected.storage.data() + (col * (tiled_width / 64) + col / 64) * 40;
+                const int group = col % 64 / 16;
+                block[group] = 0x38;
+                block[4 + 8 * group + col % 8] = (col % 16 < 8) ? 0x02 : 0x20;
+                std::memcpy(block + 36, &global, sizeof(global));
+            }
+            for (int m = 0; m < tiled_rows; ++m) for (int k = 0; k < tiled_width; ++k) {
+                const float sign = ((m + (k >> 3) + (k >> 5)) & 1) ? -1.f : 1.f;
+                values.data<float>()[m * tiled_width + k] = sign * samples[(m * 3 + k + (k >> 3) + (k >> 6)) % 8];
+            }
+            const auto matrix = ctx.upload(selected, false), input = ctx.upload(values, false);
+            const auto dest = cuda_scratch(ctx, {tiled_rows, tiled_width});
+            if (!cuda_ops::try_nvfp4_native_f32(input.ptr<float>(), nullptr, matrix.ptr(), matrix.dtype,
+                    dest.ptr<float>(), tiled_rows, tiled_width, tiled_width, 0.f, arena, ctx.stream()))
+                throw std::runtime_error("SM120 NVFP4 identity fixture declined");
+            const auto got = ctx.download(dest);
+            for (int i = 0; i < tiled_rows * tiled_width; ++i) {
+                if (!(std::abs(got.data<float>()[i] - global * values.data<float>()[i]) <= 0.005f))
+                    throw std::runtime_error("SM120 NVFP4 reused a stale K fragment at element " + std::to_string(i));
+            }
+            std::cout << "  [PASS] SM120 NVFP4 multi-tile K identity\n";
+        }
+
+        constexpr int tokens = 17, H = 256, I = 128, E = 4, K = 2;
+        const auto& fixture = *std::ranges::find(codec_fixtures, DType::NVFP4_SCALED, &CodecFixture::type);
+        const auto gate = packed_fixture(fixture, {E, I, H});
+        auto up = packed_fixture(fixture, {E, I, H});
+        auto down = packed_fixture(fixture, {E, H, I});
+        for (size_t j = 4; j < up.storage.size(); j += 40) up.storage[j] ^= 0x88;
+        for (size_t j = 11; j < down.storage.size(); j += 40) down.storage[j] ^= 0x77;
+        HostTensor embeds({tokens, H}, DType::F32), routes({tokens, K}, DType::F32), ids({tokens, K}, DType::I32);
+        const auto input = codec_input(tokens, H);
+        std::copy(input.begin(), input.end(), embeds.data<float>());
+        for (int m = 0; m < tokens; ++m) {
+            ids.data<int32_t>()[m * K] = m % E;
+            ids.data<int32_t>()[m * K + 1] = (m + 1) % E;
+            routes.data<float>()[m * K] = 0.625f;
+            routes.data<float>()[m * K + 1] = 0.375f;
+        }
+        const auto reference = codec_reference_moe(gate, up, down, input,
+            {ids.data<int32_t>(), tokens * K}, {routes.data<float>(), tokens * K}, tokens, K);
+        const auto d_x = ctx.upload(embeds, false), d_ids = ctx.upload(ids, false), d_routes = ctx.upload(routes, false);
+        const auto d_gate = ctx.upload(gate, false), d_up = ctx.upload(up, false), d_down = ctx.upload(down, false);
+        const auto d_output = cuda_scratch(ctx, {tokens, H});
+        if (!cuda_ops::moe_grouped_mmq_f32(d_x.ptr<float>(), d_ids.ptr<int32_t>(), d_routes.ptr<float>(), nullptr,
+                d_gate, d_up, d_down, d_output.ptr<float>(), tokens, H, I, K, E, false, arena, ctx.stream(), 0))
+            throw std::runtime_error("SM120 NVFP4 grouped MoE fixture declined");
+        const auto output = ctx.download(d_output);
+        const double error = codec_rel_l2({output.data<float>(), reference.size()}, reference);
+        if (!(error < 0.025)) throw std::runtime_error("SM120 NVFP4 grouped MoE exceeds the FP32 error bound");
+        std::cout << "  [PASS] SM120 NVFP4 grouped MoE versus FP32, rel-L2=" << error << '\n';
+    }
+}
+
 void test_cuda_moe_window(CudaContext& ctx) {
+    const auto device = ctx.activate();
+    test_cuda_native_nvfp4(ctx);
     struct Restore {
         CudaContext& ctx;
         DeviceProfile profile;

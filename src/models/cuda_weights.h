@@ -34,6 +34,7 @@ struct CudaQwen4ExpWeights {
     int qsa_layer_count = 0;
     std::shared_ptr<Qwen4PleTable> ple_table;
     std::shared_ptr<PinnedPleHost> ple_upload;
+    HostTensor host_token_embeddings;
 };
 
 // The facade wires runtime resources into the loader without making the loader depend on them.
@@ -97,6 +98,7 @@ public:
     bool recommended_cuda_graph() const;
     const HybridModelConfig& config() const { return cfg_; }
     const Tensor& embeddings() const { return tok_embeddings_; }
+    bool upload_token_rows(CudaContext&, std::span<const int32_t> tokens, float* dest, float scale = 1.f) const;
     const Tensor& lm_head() const { return lm_head_w_; }
     const auto& dense_layers() const { return dense_layers_; }
     const auto& gdn_layers() const { return gdn_layers_; }

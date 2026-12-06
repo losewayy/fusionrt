@@ -105,9 +105,10 @@ float triplet_global_scale(const SafetensorsCheckpoint& checkpoint, const Nvfp4T
     if (triplet.global_scale.empty()) return 1.0f;
     const auto tensor = checkpoint.view_tensor(triplet.global_scale);
     if (tensor.desc.numel() != 1) throw std::runtime_error("Invalid NVFP4 global scale: " + triplet.global_scale);
-    const float value = scalar_value(tensor);
+    const float scalar = scalar_value(tensor);
+    const float value = triplet.global_is_inverse ? 1.0f / scalar : scalar;
     if (!std::isfinite(value) || value <= 0.0f) throw std::runtime_error("Invalid NVFP4 global scale: " + triplet.global_scale);
-    return triplet.global_is_inverse ? 1.0f / value : value;
+    return value;
 }
 
 struct Nvfp4Geometry {
@@ -196,42 +197,57 @@ HostTensor decode_nvfp4_triplet_to_f32(const SafetensorsCheckpoint& checkpoint,
     return out;
 }
 
-HostTensor pack_nvfp4_triplet_host(const SafetensorsCheckpoint& checkpoint,
-                                   const Nvfp4Triplet& triplet) {
+namespace {
+
+template<DType Format>
+void encode_nvfp4_blocks(const uint8_t* packed, const uint8_t* scales, float global,
+                         uint8_t* output, size_t first, size_t count) noexcept {
+    constexpr size_t stride = dtype_type_size(Format);
+    for (size_t b = first; b < first + count; ++b, output += stride) {
+        std::memcpy(output, scales + b * 4, 4);
+        for (int group = 0; group < 4; ++group) {
+            const uint8_t* src = packed + b * 32 + group * 8;
+            auto* dst = output + 4 + group * 8;
+            for (int i = 0; i < 4; ++i) {
+                // ModelOpt pairs adjacent nibbles; the runtime pairs the halves.
+                dst[2 * i] = (src[i] & 15u) | ((src[4 + i] & 15u) << 4);
+                dst[2 * i + 1] = (src[i] >> 4) | (src[4 + i] & 0xf0u);
+            }
+        }
+        if constexpr (Format == DType::NVFP4_SCALED)
+            std::memcpy(output + dtype_type_size(DType::NVFP4), &global, sizeof(global));
+    }
+}
+
+}  // namespace
+
+MappedQuantizedMatrix map_nvfp4_triplet(const SafetensorsCheckpoint& checkpoint,
+                                      const Nvfp4Triplet& triplet, Nvfp4ScaleStorage scale_storage) {
     const auto geometry = nvfp4_geometry(checkpoint, triplet);
     if (geometry.cols % 64 != 0)
         throw std::runtime_error("NVFP4 weights require 64-element column blocks: " + triplet.prefix);
-    const auto values = checkpoint.view_tensor(triplet.weight);
-    const auto scales = checkpoint.view_tensor(triplet.scale);
+    if ((triplet.rows && triplet.rows != geometry.rows) || (triplet.cols && triplet.cols != geometry.cols))
+        throw std::runtime_error("NVFP4 matrix dimensions disagree with the model: " + triplet.prefix);
+    auto values = checkpoint.view_tensor(triplet.weight);
+    auto scales = checkpoint.view_tensor(triplet.scale);
     const float global = triplet_global_scale(checkpoint, triplet);
-    const uint8_t* packed = values.bytes().data();
-    const uint8_t* block_scales = scales.bytes().data();
-    auto out = HostTensor::create({geometry.rows, geometry.cols}, DType::NVFP4);
-    out.desc.name = triplet.weight;
-    for (int64_t b = 0; b < out.desc.numel() / 64; ++b) {
-        auto* dst = out.storage.data() + b * 36;
-        for (int group = 0; group < 4; ++group) {
-            const uint8_t scale = block_scales[b * 4 + group];
-            if (scale >= 127) throw std::runtime_error("Invalid unsigned E4M3 block scale: " + triplet.prefix);
-            dst[group] = scale;
-            const uint8_t* src = packed + b * 32 + group * 8;
-            for (int i = 0; i < 8; ++i) {
-                // ModelOpt pairs adjacent nibbles; GGUF pairs two eight-value halves.
-                const unsigned shift = 4 * (i % 2);
-                dst[4 + group * 8 + i] =
-                    ((src[i / 2] >> shift) & 15u) | (((src[4 + i / 2] >> shift) & 15u) << 4);
-            }
-        }
-    }
-    if (global == 1.0f) return out;
-    auto scaled = HostTensor::create({geometry.rows, geometry.cols}, DType::NVFP4_SCALED);
-    scaled.desc.name = out.desc.name;
-    for (size_t block = 0; block < out.storage.size() / 36; ++block) {
-        auto* bytes = scaled.storage.data() + block * 40;
-        std::memcpy(bytes, out.storage.data() + block * 36, 36);
-        std::memcpy(bytes + 36, &global, sizeof(global));
-    }
-    return scaled;
+    if (std::ranges::any_of(scales.bytes(), [](uint8_t scale) { return scale >= 127; }))
+        throw std::runtime_error("Invalid unsigned E4M3 block scale: " + triplet.prefix);
+    const bool scaled = scale_storage == Nvfp4ScaleStorage::InBlocks && global != 1.f;
+    auto desc = Tensor::make_contiguous({geometry.rows, geometry.cols},
+        scaled ? DType::NVFP4_SCALED : DType::NVFP4, Backend::CPU);
+    desc.name = triplet.weight;
+    return {std::move(desc), std::move(values), std::move(scales), global,
+            scaled ? encode_nvfp4_blocks<DType::NVFP4_SCALED> : encode_nvfp4_blocks<DType::NVFP4>};
+}
+
+HostTensor pack_nvfp4_triplet_host(const SafetensorsCheckpoint& checkpoint,
+                                   const Nvfp4Triplet& triplet) {
+    const auto mapped = map_nvfp4_triplet(checkpoint, triplet);
+    auto out = HostTensor::create({mapped.desc.shape[0], mapped.desc.shape[1]}, mapped.desc.dtype);
+    out.desc.name = mapped.desc.name;
+    mapped.source().pack(out.storage.data(), 0, out.storage.size());
+    return out;
 }
 
 bool SafetensorsFile::load(const std::string& path, std::string* err) {

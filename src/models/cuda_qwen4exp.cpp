@@ -591,7 +591,7 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
 
 void project_qwen4_mtp_hc(CudaContext& ctx, const CudaModelWeights& weights,
                           const Tensor& ids, const float* seed_hc, float* res_hc_out,
-                          int rows, bool zero_first, bool use_fused) {
+                          int rows, bool zero_first, bool use_fused, const float* staged_embeddings = nullptr) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const auto& cfg = weights.config();
@@ -601,11 +601,14 @@ void project_qwen4_mtp_hc(CudaContext& ctx, const CudaModelWeights& weights,
     const int hc_dim = hc * H;
     const float eps = cfg.dense.rms_norm_eps;
 
-    auto emb = cuda_scratch(ctx, {rows, H});
-    cuda_ops::embed_lookup_f32(mtp.embedding.ptr(), mtp.embedding.dtype, ids.ptr<int32_t>(),
-                               emb.ptr<float>(), rows, H, static_cast<int>(mtp.embedding.shape[0]), stream);
+    if (!staged_embeddings) {
+        const auto emb = cuda_scratch(ctx, {rows, H});
+        cuda_ops::embed_lookup_f32(mtp.embedding.ptr(), mtp.embedding.dtype, ids.ptr<int32_t>(),
+                                   emb.ptr<float>(), rows, H, static_cast<int>(mtp.embedding.shape[0]), stream);
+        staged_embeddings = emb.ptr<float>();
+    }
     auto e_norm = cuda_scratch(ctx, {rows, H});
-    cuda_ops::rmsnorm_f32(emb.ptr<float>(), mtp.enorm.ptr<float>(), e_norm.ptr<float>(), rows, H, eps, stream);
+    cuda_ops::rmsnorm_f32(staged_embeddings, mtp.enorm.ptr<float>(), e_norm.ptr<float>(), rows, H, eps, stream);
 
     auto h_norm = cuda_scratch(ctx, {rows, hc_dim});
     const int zero_rows = zero_first ? 1 : 0;
@@ -1229,7 +1232,7 @@ void execute_qwen4exp_trunk_cuda(
 void append_qwen4exp_mtp_kv_rows_cuda(
     CudaContext& ctx, const CudaModelWeights& weights, CudaQwen4ExpState& q4_state,
     const std::vector<CudaKvView>& kv_states, const Tensor& ids, const float* seed,
-    int position, int rows, bool zero_first, bool use_fused) {
+    int position, int rows, bool zero_first, bool use_fused, std::span<const int32_t> host_tokens) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const auto& cfg = weights.config();
@@ -1259,7 +1262,14 @@ void append_qwen4exp_mtp_kv_rows_cuda(
         const int sub_pos = position + off;
 
         auto res_hc = cuda_scratch(ctx, {cr, hc_dim});
-        project_qwen4_mtp_hc(ctx, weights, sub_ids, sub_seed, res_hc.ptr<float>(), cr, sub_zero_first, use_fused);
+        Tensor embedding_rows;
+        if (!weights.mtp().embedding.data) {
+            embedding_rows = cuda_scratch(ctx, {cr, H});
+            if (!weights.upload_token_rows(ctx, host_tokens.subspan(off, cr), embedding_rows.ptr<float>()))
+                throw std::logic_error("Missing MTP input embedding table");
+        }
+        project_qwen4_mtp_hc(ctx, weights, sub_ids, sub_seed, res_hc.ptr<float>(), cr, sub_zero_first, use_fused,
+                           embedding_rows.ptr<float>());
 
         auto mixed = cuda_scratch(ctx, {cr, H});
         run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
@@ -1294,7 +1304,7 @@ void execute_qwen4exp_mtp_step_cuda(
     CudaContext& ctx, const CudaModelWeights& weights, CudaQwen4ExpState& q4_state,
     const std::vector<CudaKvView>& kv_states, const Tensor& tok_id_dev,
     const float* seed_hc, float* next_hidden_out, Tensor& logits_buf,
-    int position, bool use_draft_hidden, bool use_fused, bool use_graph) {
+    int position, int32_t host_token, bool use_draft_hidden, bool use_fused, bool use_graph) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const auto& cfg = weights.config();
@@ -1316,6 +1326,13 @@ void execute_qwen4exp_mtp_step_cuda(
     auto mixed = cuda_scratch(ctx, {1, H});
     auto block_out = cuda_scratch(ctx, {1, H});
     auto inject = cuda_scratch(ctx, {1, hc});
+    Tensor embedding_rows;
+    if (!mtp.embedding.data) {
+        // Replay only consumes the device row; never capture the host upload.
+        embedding_rows = cuda_scratch(ctx, {1, H});
+        if (!weights.upload_token_rows(ctx, {&host_token, 1}, embedding_rows.ptr<float>()))
+            throw std::logic_error("Missing MTP input embedding table");
+    }
 
     Qwen4ExpMtpGraphCache* gc = nullptr;
     if (use_graph) {
@@ -1323,7 +1340,7 @@ void execute_qwen4exp_mtp_step_cuda(
         gc = q4_state.mtp_graph_cache.get();
         if (!gc->capture_failed) {
             Qwen4ExpMtpGraphCache::Key key;
-            key.tok_id = tok_id_dev.ptr();
+            key.tok_id = embedding_rows.data ? embedding_rows.ptr() : tok_id_dev.ptr();
             key.seed_hc = seed_hc;
             key.next_hidden_out = next_hidden_out;
             key.logits = logits_buf.ptr();
@@ -1360,7 +1377,8 @@ void execute_qwen4exp_mtp_step_cuda(
     };
 
     run_seg(gc ? &gc->pre_attn : nullptr, [&]() {
-        project_qwen4_mtp_hc(ctx, weights, tok_id_dev, seed_hc, res_hc.ptr<float>(), 1, false, use_fused);
+        project_qwen4_mtp_hc(ctx, weights, tok_id_dev, seed_hc, res_hc.ptr<float>(), 1, false, use_fused,
+                           embedding_rows.ptr<float>());
         run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
                    q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
                    mixed.ptr<float>(), inject.ptr<float>(), 1, hc, H, hc_lr, eps, use_fused, false);

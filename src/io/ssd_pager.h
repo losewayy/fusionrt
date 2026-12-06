@@ -24,6 +24,9 @@ struct SsdPagerConfig {
         uint64_t data_offset = 0;
         uint64_t row_start = 0;
         uint64_t row_count = 0;
+        // Optional immutable view starting at row_start, not the file origin.
+        std::shared_ptr<const uint8_t> mapped_rows{};
+        size_t mapped_size = 0;
     };
 
     std::string path;

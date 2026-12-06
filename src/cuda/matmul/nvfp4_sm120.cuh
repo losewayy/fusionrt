@@ -20,6 +20,7 @@ void gemm_grouped_moe(const void* act_buf, int act_rows, const Tensor& w, float*
                       const MoeExpertTile* tiles, const int* tile_count, const int32_t* order,
                       int tile_rows, int tile_capacity, int N, int K,
                       int input_divisor, int output_stride, cudaStream_t stream,
-                      const float* scatter_weights = nullptr, int scatter_divisor = 1);
+                      const float* scatter_weights = nullptr, int scatter_divisor = 1,
+                      const int32_t* expert_ids = nullptr, const float* projection_scales = nullptr);
 
 }  // namespace fusionrt::cuda_ops::nvfp4_sm120

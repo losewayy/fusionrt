@@ -213,9 +213,14 @@ __global__ void k_quantize_nvfp4_act2(const float* __restrict__ src, const float
         reinterpret_cast<uint2*>(row_lw + b * 2)[0] = make_uint2(w2_0, w2_1);
 
         const unsigned sh1 = static_cast<unsigned>(s1) << (8 * (lane & 3));
-        const unsigned p1 = sh1 | __shfl_xor_sync(0xffffffffu, sh1, 1) | __shfl_xor_sync(0xffffffffu, sh1, 2);
         const unsigned sh2 = static_cast<unsigned>(s2) << (8 * (lane & 3));
-        const unsigned p2 = sh2 | __shfl_xor_sync(0xffffffffu, sh2, 1) | __shfl_xor_sync(0xffffffffu, sh2, 2);
+        // Each 64-element block uses four lanes, even on the last partial warp.
+        // Combine pairs first so the second shuffle also brings in lane ^ 3.
+        const unsigned group_mask = 0xfu << (lane & ~3);
+        const unsigned pair1 = sh1 | __shfl_xor_sync(group_mask, sh1, 1);
+        const unsigned pair2 = sh2 | __shfl_xor_sync(group_mask, sh2, 1);
+        const unsigned p1 = pair1 | __shfl_xor_sync(group_mask, pair1, 2);
+        const unsigned p2 = pair2 | __shfl_xor_sync(group_mask, pair2, 2);
         if ((lane & 3) == 0) {
             row_hs[b >> 2] = p1;
             row_ls[b >> 2] = p2;
@@ -232,16 +237,17 @@ __device__ __forceinline__ unsigned compact_nibbles(unsigned word) {
 __device__ __forceinline__ uint4 load_a_frag(const unsigned* p) {
     uint4 v;
     const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(p));
-    asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(addr));
+    // The same shared address holds a different tile on the next K iteration.
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(addr) : "memory");
     return v;
 }
 
 __device__ __forceinline__ uint2 load_b_frag(const unsigned* p) {
     uint2 v;
     const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(p));
-    asm("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
-        : "=r"(v.x), "=r"(v.y) : "r"(addr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+        : "=r"(v.x), "=r"(v.y) : "r"(addr) : "memory");
     return v;
 }
 
@@ -332,7 +338,8 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
     int M, int N, int K,
     const MoeExpertTile* __restrict__ tiles, const int* __restrict__ tile_count,
     const int32_t* __restrict__ order, int input_divisor, int output_stride,
-    const float* __restrict__ scatter_weights, int scatter_divisor) {
+    const float* __restrict__ scatter_weights, int scatter_divisor,
+    const int32_t* __restrict__ expert_ids = nullptr, const float* __restrict__ projection_scales = nullptr) {
     __shared__ Nvfp4Smem<BM, BN> sm;
     const int tid = threadIdx.x;
     const int groups = K / kBlockElems;
@@ -363,6 +370,7 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
                 } else {
                     sm.out_rows[tid] = route;
                     sm.act_g[tid] = __ldg(&act.globals[in_r]);
+                    if (projection_scales) sm.act_g[tid] *= __ldg(projection_scales + expert_ids[route]);
                 }
             } else {
                 sm.in_rows[tid] = -1;
@@ -660,7 +668,8 @@ void gemm_grouped_moe(const void* act_buf, int act_rows, const Tensor& w, float*
                       const MoeExpertTile* tiles, const int* tile_count, const int32_t* order,
                       int tile_rows, int tile_capacity, int N, int K,
                       int input_divisor, int output_stride, cudaStream_t stream,
-                      const float* scatter_weights, int scatter_divisor) {
+                      const float* scatter_weights, int scatter_divisor,
+                      const int32_t* expert_ids, const float* projection_scales) {
     if (tile_capacity <= 0 || N <= 0 || act_rows <= 0) return;
     const auto act = make_act_layout(const_cast<void*>(act_buf), act_rows, K);
     const auto* wb = w.ptr<uint8_t>();
@@ -680,10 +689,12 @@ void gemm_grouped_moe(const void* act_buf, int act_rows, const Tensor& w, float*
         } else {
             if (scaled)
                 k_nvfp4_sm120_gemm<BM, 128, 1, Threads, true, true, false><<<grid, Threads, 0, stream>>>(
-                    act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride, nullptr, 1);
+                    act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride, nullptr, 1,
+                    expert_ids, projection_scales);
             else
                 k_nvfp4_sm120_gemm<BM, 128, 1, Threads, false, true, false><<<grid, Threads, 0, stream>>>(
-                    act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride, nullptr, 1);
+                    act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride, nullptr, 1,
+                    expert_ids, projection_scales);
         }
     };
     if (tile_rows == 32) launch.template operator()<32, 256>();

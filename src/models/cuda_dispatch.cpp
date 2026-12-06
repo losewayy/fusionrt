@@ -4,6 +4,7 @@
 #include "cuda_moe_prefill.h"
 #include "cuda_shared_expert_prefill.h"
 #include "cuda_moe_window.h"
+#include "expert_store.h"
 #include "../cuda/epilogue/elementwise_ops.h"
 #include "../cuda/sequence/block_diffusion.h"
 #include "../core/cpu_moe.h"
@@ -1012,8 +1013,10 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         FUSIONRT_CUDA_CHECK(cudaEventDestroy(b));
         acc += dt;
     };
+    const cuda_ops::MoeProjectionScales projection_scales{gate_scale.ptr<float>(), up_scale.ptr<float>()};
     const bool group_hot = allow_grouped && use_fused && M >= batch_min &&
-        H % 32 == 0 && I % 32 == 0 && !gate_scale.data && !up_scale.data;
+        H % 32 == 0 && I % 32 == 0 && ((!projection_scales.gate && !projection_scales.up) ||
+            (gpu_gate_up_w.dtype == DType::NVFP4 && cuda_ops::nvfp4_native_supported()));
     bool allow_device_grouping = group_hot && (!capturing || device_routing);
     bool grouped_base = false, grouped_borrowed = false;
     const bool elastic_prefill = pool && pool->prefill_covers_layer(pool_layer_index) && !capturing &&
@@ -1216,7 +1219,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                 }
                 return cuda_ops::moe_grouped_mmq_f32(x_norm.ptr<float>() + row * H, topk_idx.ptr<int32_t>() + row * K,
                     topk_w.ptr<float>() + row * K, d_expert_to_slot.ptr<int32_t>(), gate, up, down,
-                    out.ptr<float>() + row * H, count, H, I, K, E, geglu, arena, stream, first);
+                    out.ptr<float>() + row * H, count, H, I, K, E, geglu, arena, stream, first, projection_scales);
             };
             // Bound route scratch by the available arena rather than falling back to
             // batch GEMV for the whole prompt when one large allocation does not fit.
@@ -1367,18 +1370,23 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         const auto cpu_mode = ctx.cpu_moe_q8() ? CpuMoeMode::ParallelQ8_1 : CpuMoeMode::ParallelF32;
         CpuMoeL2Slabs l2s{};
         const CpuMoeL2Slabs* l2_ptr = nullptr;
-        if (pool && pool->disjoint_l2 && pool_layer_index >= 0) {
+        const auto offloaded = (streamed || window_handled) ?
+            std::span<const int32_t>(streamed_slots, E) : std::span<const int32_t>{};
+        auto& workspace = ctx.cpu_moe_workspace();
+        if (expert_store && expert_store->has_encoded_planes()) {
+            expert_store->stage_cold(&ctx.cpu_workers(), workspace,
+                {host_indices, static_cast<size_t>(M) * K}, gpu_E, mapping, offloaded, l2s);
+            l2_ptr = &l2s;
+        } else if (pool && pool->disjoint_l2 && pool_layer_index >= 0) {
             pool->await_inflight_evict_if_needed(pool_layer_index, {host_indices, static_cast<size_t>(M) * K});
             if (pool->fill_cpu_l2_slabs(pool_layer_index, l2s)) l2_ptr = &l2s;
         }
-        const int cold = cpu_moe_accumulate_layer(&ctx.cpu_workers(), ctx.cpu_moe_workspace(), cpu_gate_up_w,
+        const int cold = cpu_moe_accumulate_layer(&ctx.cpu_workers(), workspace, cpu_gate_up_w,
             cpu_up_w, cpu_down_w, host_indices, host_weights, gpu_E, mapping ? 0 : base, M, K, host_x, host_out,
             cpu_mode, geglu,
             cpu_gate_scale.bytes().empty() ? nullptr : cpu_gate_scale.data<float>(),
             cpu_up_scale.bytes().empty() ? nullptr : cpu_up_scale.data<float>(), mapping, cpu_prepared_w.get(),
-            observed ? &cpu_work : nullptr,
-            (streamed || window_handled) ? std::span<const int32_t>(streamed_slots, E) : std::span<const int32_t>{},
-            l2_ptr);
+            observed ? &cpu_work : nullptr, offloaded, l2_ptr);
         cold_cpu_routes = cold;
         const auto compute_end = measure || calibrate ? Clock::now() : Clock::time_point{};
         if (calibrate && cold > 0) {

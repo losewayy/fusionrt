@@ -1,4 +1,5 @@
 #include "cuda_placement.h"
+#include "cuda_expert_cache.h"
 #include "expert_store.h"
 #include "cuda_memory_budget.h"
 #include "cuda_moe_window.h"
@@ -227,11 +228,15 @@ size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
         }
         if (i < trunk_bytes.size()) trunk_bytes[i] = bytes - before;
         if (fit && i >= fit->resident_layers && i < static_cast<size_t>(raw.cfg.num_layers)) bytes = before;
-        for (const auto* t : {&l.experts_gate_up, &l.experts_up, &l.experts_down}) {
-            if (t->bytes().empty()) continue;
-            const auto experts = static_cast<size_t>(t->desc.shape[0]);
-            const int resident = placements.empty() ? 0 : placements[i];
-            reserve(t->bytes().size() / experts * resident);
+        const int resident = placements.empty() ? 0 : placements[i];
+        if (l.expert_store) {
+            for (size_t p = 0; p < 3; ++p) reserve(l.expert_store->expert_bytes(p) * resident);
+        } else {
+            for (const auto* t : {&l.experts_gate_up, &l.experts_up, &l.experts_down}) {
+                if (t->bytes().empty()) continue;
+                const auto experts = static_cast<size_t>(t->desc.shape[0]);
+                reserve(t->bytes().size() / experts * resident);
+            }
         }
         if (!placements.empty() && placements[i] > 0 && mapped_moe_slots(raw.cfg.moe))
             reserve(l.router_w.desc.shape[0] * sizeof(int32_t));
@@ -301,8 +306,12 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         c.top_k = raw.cfg.moe.top_k;
         c.hidden = raw.cfg.moe.hidden_size;
         c.mapped_slots = mapped_moe_slots(raw.cfg.moe);
-        c.expert_tensor_bytes = {layer.experts_gate_up.bytes().size() / c.experts, layer.experts_up.bytes().size() / c.experts,
-                                 layer.experts_down.bytes().size() / c.experts};
+        if (layer.expert_store) {
+            for (size_t p = 0; p < 3; ++p) c.expert_tensor_bytes[p] = layer.expert_store->expert_bytes(p);
+        } else {
+            c.expert_tensor_bytes = {layer.experts_gate_up.bytes().size() / c.experts, layer.experts_up.bytes().size() / c.experts,
+                                     layer.experts_down.bytes().size() / c.experts};
+        }
         ++expert_layers;
     }
     int experts_per_layer = 0;
@@ -403,13 +412,24 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     };
     const size_t reclaimable_raw_heap = raw_heap_storage_bytes(raw);
     const size_t tok_emb_bytes = raw.tok_embeddings.bytes().size();
-    const bool offload_tok_emb = owns_arena && !raw.lm_head_w.bytes().empty() &&
-        !raw.tok_embeddings.hadamard_signs &&
+    const auto pin_usage = cuda_pinned_host_usage();
+    const size_t pinned_headroom = pin_usage.limit_bytes - std::min(pin_usage.limit_bytes, pin_usage.reserved_bytes);
+    const size_t cache_pins = settings.mapped_expert_source ?
+        CudaExpertCache::slot_count * CudaExpertCache::slot_bytes : 0;
+    const bool can_offload_tok_emb = owns_arena && !raw.lm_head_w.bytes().empty() &&
+        !raw.tok_embeddings.hadamard_signs && !raw.tok_embeddings.desc.hadamard_block &&
         expert_layers > 0 && all_expert_bytes > available / 2 &&
-        tok_emb_bytes >= (size_t{64} << 20) &&
-        (query_host_available_memory_bytes() + reclaimable_raw_heap) >= (tok_emb_bytes + (size_t{4} << 30));
+        tok_emb_bytes >= (size_t{64} << 20);
+    // The PLE executor already receives the host token IDs on all its trunk
+    // and draft entry points. Reuse its staging slot instead of pinning a table.
+    const bool gather_tok_emb = can_offload_tok_emb && raw.cfg.qwen4exp.has_ple() &&
+        raw.tok_embeddings.is_file_backed();
+    const bool offload_tok_emb = gather_tok_emb || (can_offload_tok_emb &&
+        tok_emb_bytes <= pinned_headroom - std::min(pinned_headroom, cache_pins) &&
+        (query_host_available_memory_bytes() + reclaimable_raw_heap) >= (tok_emb_bytes + (size_t{4} << 30)));
     if (offload_tok_emb)
-        std::clog << "MoE tok_embeddings mapped-host offload bytes=" << tok_emb_bytes << '\n';
+        std::clog << "MoE tok_embeddings " << (gather_tok_emb ? "mmap row upload" : "mapped-host offload")
+                  << " bytes=" << tok_emb_bytes << '\n';
     const auto arena_remaining = owns_arena ? std::numeric_limits<size_t>::max() :
         ctx.weight_arena().capacity() - ctx.weight_arena().used();
     const size_t all_fixed = cuda_model_arena_bytes(raw, ctx.cost_hardware(), {}, false, nullptr, trunk_bytes,
@@ -632,7 +652,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     const auto apply_host_budget = [&](size_t cpu_weight_bytes) {
         if (!settings.adaptive_host_budget) return;
         const size_t raw_avail = query_host_available_memory_bytes() + reclaimable_raw_heap;
-        const size_t emb_host = offload_tok_emb ? tok_emb_bytes : 0;
+        const size_t emb_host = offload_tok_emb && !gather_tok_emb ? tok_emb_bytes : 0;
         const size_t effective_avail = raw_avail - std::min(raw_avail, emb_host);
         const auto host = select_host_cache_budget(effective_avail,
             query_host_total_memory_bytes(), cpu_weight_bytes + emb_host);
@@ -821,11 +841,15 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     reported_windows = window_pool ? window_count : 0;
     ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{window_pool, window_count, window_layers}));
     CudaPlacementReport report = make_report(expert_gpu + window_pool, experts_total, experts_gpu);
-    const bool mapped_experts = live_expert_budget && arena_cross_layer &&
+    const bool encoded_experts = std::ranges::any_of(raw.layers, [](const auto& l) { return bool(l.expert_store); });
+    const bool mapped_experts = (live_expert_budget || encoded_experts) &&
         std::ranges::all_of(raw.layers, [](const auto& layer) {
             return layer.router_w.bytes().empty() ||
+                layer.expert_store ||
                 ExpertStore::supports_mapped(layer.experts_gate_up, layer.experts_up, layer.experts_down);
         });
+    if (encoded_experts && !mapped_experts)
+        throw std::runtime_error("A composite expert checkpoint needs immutable backing for all routed layers");
     std::shared_ptr<GlobalExpertArena> built_arena;
     if (raw.cfg.moe.global_arena && expert_layers > 0 && !uniform_moe)
         std::clog << "MoE global arena skipped: layers do not share one expert count\n";
@@ -881,7 +905,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             }
             const size_t raw_host_avail = query_host_available_memory_bytes() + reclaimable_raw_heap;
             const size_t host_avail = raw_host_avail - std::min(raw_host_avail, offload_tok_emb ? tok_emb_bytes : size_t{0});
-            if (mapped_experts) {
+            if (mapped_experts && (arena_cross_layer || encoded_experts)) {
                 // The mmap owns every CPU expert; the only pinned weight bytes
                 // belong to the model-wide staging cache, not the complement.
                 report.expert_ssd_spill_bytes = l2_bytes;
@@ -924,10 +948,10 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             std::clog << "MoE global arena fallback: slot table failed validation, keeping per-layer placement\n";
         }
     }
-    const bool readonly_cache = mapped_experts && static_cast<bool>(built_arena);
+    const bool readonly_cache = encoded_experts || (mapped_experts && arena_cross_layer && built_arena);
     return {{kv_bytes, budget.graph_bytes, host_commit.host_kv_bytes, host_commit.host_checkpoint_bytes,
              host_commit.host_pinned_bytes}, std::move(report), std::move(built_arena), offload_tok_emb,
-             readonly_cache};
+             readonly_cache, gather_tok_emb};
 }
 
 JsonObject cuda_placement_json(const CudaPlacementReport& report) {
