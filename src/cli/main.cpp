@@ -44,6 +44,8 @@ using fusionrt::cli::parse_integer;
 
 namespace {
 
+constexpr int kExplicitCudaUbatchMax = 2 * kMoePrefillUbatchMax;
+
 double parse_nonnegative_seconds(std::string_view option, std::string_view value) {
     if (value.empty()) throw std::invalid_argument("Invalid number for " + std::string(option) + ": empty");
     std::string raw(value);
@@ -522,10 +524,6 @@ bool cuda_moe_has_cold(const FusionModel& model) {
         if (layer.cfg.gpu_resident_experts < layer.cfg.num_experts) return true;
     return false;
 }
-
-// Large-T prefill ubatch that the cold-expert window can stream, or 0 when the
-// model has no cold experts / no elastic window.
-constexpr int kExplicitCudaUbatchMax = 2 * kMoePrefillUbatchMax;
 
 size_t cuda_prefill_scratch_mib(int rows) {
     constexpr size_t mib = size_t{1} << 20;

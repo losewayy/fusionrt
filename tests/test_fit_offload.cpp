@@ -270,9 +270,12 @@ void mapped_expert_backing() {
     require(static_cast<bool>(store), "Keep the mapped expert source");
     weight = {};
     bytes.reset();
-    require(store->expert(0, 1).size() == desc.nbytes() / 2 &&
-            store->expert(0, 1).front() == 73 && store->expert(1, 1).empty(),
-            "Source survives loader teardown and preserves split-plane indexing");
+    const auto source = store->expert(0, 1);
+    require(source.size() == desc.nbytes() / 2 && store->expert(1, 1).empty(),
+            "Mapped source preserves split-plane indexing");
+    uint8_t first = 0;
+    source.pack(&first, 0, sizeof(first));
+    require(first == 73, "Mapped source survives loader teardown");
 }
 
 void preallocated_arena() {
