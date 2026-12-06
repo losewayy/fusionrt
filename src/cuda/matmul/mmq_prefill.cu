@@ -1100,7 +1100,9 @@ static void launch_expert_mmq(const BlockQ8_1* x, const Tensor& w, float* y, con
                 locations, static_cast<const W*>(window), first_column, width, first_task);
         };
         if constexpr (WindowOnly) {
-            if (width <= 16) launch_bank.template operator()<true, 16, 2>();
+            // A narrow panel has only one column group. Use four warps over
+            // its 64 rows rather than keeping two row fragments per warp.
+            if (width <= 16) launch_bank.template operator()<true, 16, 1>();
             else if (width <= 32) launch_bank.template operator()<true, 32, 4>();
             else launch_bank.template operator()<true, kMoeMmqColumns, 4>();
         } else if (locations) {
