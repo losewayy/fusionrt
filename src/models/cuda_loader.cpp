@@ -15,6 +15,7 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -34,10 +35,8 @@ using namespace model_io;
 
 namespace {
 
-// Large Safetensors MoE model (e.g. NVFP4 experts) whose dense / HC / head
-// weights are BF16: compress eligible dense 2D matrices to Q8_0 on load so the
-// freed VRAM becomes extra L1 expert slots. Requires an untied lm_head so the
-// token-embedding lookup table is never quantized.
+// Large Safetensors MoE models benefit from storing eligible BF16 linears
+// as Q8_A. Requires an untied lm_head so the token lookup table stays intact.
 bool dense_q8_eligible(const LoadedModelRaw& raw) {
     if (raw.lm_head_w.bytes().empty()) return false;  // tied embeddings: skip
     int moe_layers = 0, experts = 0;
@@ -1121,6 +1120,53 @@ static HostTensor quantize_3d_host(CpuWorkers& workers, const HostTensor& src, D
     return dst;
 }
 
+static void encode_bf16_q8_a(const uint8_t* values, const uint8_t*, float, uint8_t* output,
+                             size_t first, size_t count) noexcept {
+    constexpr size_t elements = dtype_block_size(DType::Q8_A);
+    constexpr size_t bf16_bytes = elements * sizeof(uint16_t);
+    std::array<uint16_t, elements> bf16;
+    std::array<float, elements> f32;
+    std::array<BlockQ8_0, elements / dtype_block_size(DType::Q8_0)> q8;
+    BlockQ8_A block;
+    for (size_t b = first; b < first + count; ++b, output += sizeof(block)) {
+        std::memcpy(bf16.data(), values + b * bf16_bytes, bf16_bytes);
+        convert_bf16_to_f32(bf16.data(), f32.data(), elements);
+        quantize_row_q8_0(f32.data(), q8.data(), elements);
+        repack_q8_0_to_q8_a(q8.data(), &block, elements);
+        std::memcpy(output, &block, sizeof(block));
+    }
+}
+
+static void map_bf16_experts_q8_a(LoadedLayerRaw& layer) {
+    if (layer.expert_store) return;
+    const std::array sources{&layer.experts_gate_up, &layer.experts_up, &layer.experts_down};
+    if (!ExpertStore::supports_mapped(*sources[0], *sources[1], *sources[2])) return;
+    constexpr auto block = static_cast<int64_t>(dtype_block_size(DType::Q8_A));
+    const auto experts = sources[0]->desc.shape[0];
+    for (const auto* source : sources) {
+        if (source->bytes().empty()) continue;
+        const auto& d = source->desc;
+        if (d.ndim != 3 || d.dtype != DType::BF16 || d.shape[0] != experts ||
+            d.shape[2] < block || d.shape[2] % block || !d.is_contiguous() ||
+            d.hadamard_block || source->hadamard_signs) return;
+    }
+    ExpertStore::EncodedPlanes planes;
+    for (size_t p = 0; p < sources.size(); ++p) {
+        const auto& source = *sources[p];
+        if (source.bytes().empty()) continue;
+        const auto rows = source.desc.shape[1], cols = source.desc.shape[2];
+        const auto desc = Tensor::make_contiguous({rows, cols}, DType::Q8_A, Backend::CPU);
+        planes[p].reserve(static_cast<size_t>(experts));
+        for (int64_t e = 0; e < experts; ++e)
+            planes[p].push_back({desc, source.slice_dim0(e, 1), {}, 1.f, encode_bf16_q8_a});
+    }
+    layer.expert_store = std::make_shared<const ExpertStore>(std::move(planes));
+    for (size_t p = 0; p < sources.size(); ++p) {
+        *sources[p] = {};
+        sources[p]->desc = layer.expert_store->plane(p).desc;
+    }
+}
+
 static void upload_mtp_weights(CudaContext& ctx, CudaArena& weights, const LoadedModelRaw& raw,
                                const HybridModelConfig& cfg, bool pack_native, int mtp_draft_head_mode,
                                const CudaLoadHooks& hooks, const Tensor& tok_embeddings,
@@ -1417,19 +1463,22 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
         raw.layers.resize(static_cast<size_t>(raw.cfg.num_layers));
     }
     settings.mapped_expert_source = std::ranges::any_of(raw.layers, [](const auto& l) { return bool(l.expert_store); });
-    if (load_mtp_ && !settings.mapped_expert_source && dense_q8_eligible(raw)) {
+    // Placement and upload must see the same runtime weight layouts.
+    const DenseQ8Guard dense_guard(raw);
+    if (load_mtp_ && cuda_dense_q8_compression()) {
         for (size_t li = static_cast<size_t>(raw.cfg.num_layers); li < raw.layers.size(); ++li) {
             auto& ml = raw.layers[li];
-            // Quantize unquantized MTP drafter experts to Q4_0 so they stay fast in VRAM
-            // without starving trunk L1 expert slots or overflowing pinned L2 budgets.
-            ml.experts_gate_up = quantize_3d_host(ctx.cpu_workers(), ml.experts_gate_up, DType::Q4_0);
-            ml.experts_up = quantize_3d_host(ctx.cpu_workers(), ml.experts_up, DType::Q4_0);
-            ml.experts_down = quantize_3d_host(ctx.cpu_workers(), ml.experts_down, DType::Q4_0);
+            if (settings.mapped_expert_source) {
+                // Encode only the slices that enter the bounded upload slots.
+                map_bf16_experts_q8_a(ml);
+            } else {
+                // Preserve the existing policy for non-mapped draft experts.
+                ml.experts_gate_up = quantize_3d_host(ctx.cpu_workers(), ml.experts_gate_up, DType::Q4_0);
+                ml.experts_up = quantize_3d_host(ctx.cpu_workers(), ml.experts_up, DType::Q4_0);
+                ml.experts_down = quantize_3d_host(ctx.cpu_workers(), ml.experts_down, DType::Q4_0);
+            }
         }
     }
-    // Compress eligible BF16 dense/HC/head weights to Q8_0 for the whole load so
-    // placement budgeting and uploads agree and the freed VRAM becomes L1 slots.
-    const DenseQ8Guard dense_guard(raw);
     bool resize = false;
     auto& weights = select_load_arena(ctx, false, resize);
     const bool private_weights = &weights == &gguf_weights_;
