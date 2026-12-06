@@ -1,4 +1,5 @@
 #include "cuda_placement.h"
+#include "expert_store.h"
 #include "cuda_memory_budget.h"
 #include "cuda_moe_window.h"
 #include "../core/cpu_moe.h"
@@ -820,6 +821,11 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     reported_windows = window_pool ? window_count : 0;
     ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{window_pool, window_count, window_layers}));
     CudaPlacementReport report = make_report(expert_gpu + window_pool, experts_total, experts_gpu);
+    const bool mapped_experts = live_expert_budget && arena_cross_layer &&
+        std::ranges::all_of(raw.layers, [](const auto& layer) {
+            return layer.router_w.bytes().empty() ||
+                ExpertStore::supports_mapped(layer.experts_gate_up, layer.experts_up, layer.experts_down);
+        });
     std::shared_ptr<GlobalExpertArena> built_arena;
     if (raw.cfg.moe.global_arena && expert_layers > 0 && !uniform_moe)
         std::clog << "MoE global arena skipped: layers do not share one expert count\n";
@@ -875,7 +881,11 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             }
             const size_t raw_host_avail = query_host_available_memory_bytes() + reclaimable_raw_heap;
             const size_t host_avail = raw_host_avail - std::min(raw_host_avail, offload_tok_emb ? tok_emb_bytes : size_t{0});
-            if (host_avail > 0) {
+            if (mapped_experts) {
+                // The mmap owns every CPU expert; the only pinned weight bytes
+                // belong to the model-wide staging cache, not the complement.
+                report.expert_ssd_spill_bytes = l2_bytes;
+            } else if (host_avail > 0) {
                 const size_t ram_reserve = static_cast<size_t>(std::max(0, raw.cfg.moe.ram_reserve_mib)) << 20;
                 const size_t usable = host_avail - std::min(host_avail, ram_reserve);
                 // Allow page-locking up to 80% of usable host RAM for the L2 expert complement
@@ -914,8 +924,10 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             std::clog << "MoE global arena fallback: slot table failed validation, keeping per-layer placement\n";
         }
     }
+    const bool readonly_cache = mapped_experts && static_cast<bool>(built_arena);
     return {{kv_bytes, budget.graph_bytes, host_commit.host_kv_bytes, host_commit.host_checkpoint_bytes,
-             host_commit.host_pinned_bytes}, std::move(report), std::move(built_arena), offload_tok_emb};
+             host_commit.host_pinned_bytes}, std::move(report), std::move(built_arena), offload_tok_emb,
+             readonly_cache};
 }
 
 JsonObject cuda_placement_json(const CudaPlacementReport& report) {

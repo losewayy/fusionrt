@@ -27,10 +27,13 @@ public:
         }
     }
 
+    static bool supports_mapped(const HostTensor& gate, const HostTensor& up, const HostTensor& down) {
+        return gate.is_file_backed() && down.is_file_backed() && (up.bytes().empty() || up.is_file_backed());
+    }
+
     static std::shared_ptr<const ExpertStore> from_mapped(
         const HostTensor& gate, const HostTensor& up, const HostTensor& down) {
-        if (!gate.is_file_backed() || !down.is_file_backed() || (!up.bytes().empty() && !up.is_file_backed()))
-            return {};
+        if (!supports_mapped(gate, up, down)) return {};
         return std::make_shared<const ExpertStore>(gate, up, down);
     }
 

@@ -1,4 +1,5 @@
 #include "cuda_moe_pool.h"
+#include "expert_store.h"
 #include "cuda_profile.h"
 #include "../core/cpu_moe.h"
 
@@ -60,6 +61,15 @@ void copy_experts_to_pool_slots(const CudaSparseMoELayer& layer, int pool_layer,
                                 cudaStream_t stream) {
     const int n = static_cast<int>(expert_ids.size());
     if (n <= 0) return;
+    if (pool.readonly_cache) {
+        std::vector<ExpertUpload> copies;
+        copies.reserve(expert_ids.size() * 3);
+        for (int k = 0; k < n; ++k) {
+            pool.append_readonly_upload(copies, layer, expert_ids[static_cast<size_t>(k)], dst_slot_start + k);
+        }
+        pool.readonly_cache->upload(copies, stream, ExpertUploadPhase::Prefill);
+        return;
+    }
 
     struct CopyOp {
         void* dst;
@@ -244,6 +254,23 @@ CudaMoePool::~CudaMoePool() {
     release_cuda_resources();
 }
 
+void CudaMoePool::append_readonly_upload(std::vector<ExpertUpload>& copies, const CudaSparseMoELayer& layer,
+                                          int expert, int slot) const {
+    if (!layer.expert_store || slot < 0 || slot >= l1_slots)
+        throw std::logic_error("Invalid readonly expert placement");
+    const std::array<const Tensor*, 3> planes{&gpu_gate_up_w, &gpu_up_w, &gpu_down_w};
+    const std::array strides{unit_gate, unit_up, unit_down};
+    for (size_t plane = 0; plane < planes.size(); ++plane) {
+        if (!strides[plane]) continue;
+        const auto source = layer.expert_store->expert(plane, expert);
+        if (source.size() != strides[plane]) throw std::logic_error("Expert layout changed while loading");
+        copies.push_back({
+            const_cast<uint8_t*>(planes[plane]->ptr<uint8_t>()) + static_cast<size_t>(slot) * strides[plane],
+            source,
+        });
+    }
+}
+
 bool CudaMoePool::init_disjoint_l2(int cold_slots, int spare_slots) {
     if (cold_slots <= 0 || slot_weight_bytes() == 0) return false;
     l2_slabs.clear();
@@ -360,7 +387,7 @@ void CudaMoePool::init_cuda_resources(CudaContext& ctx) {
     }
     for (int p = 0; p < 2; ++p) prefill_pinned_maps[p] = alloc_pinned_ints(total_slots_map);
     const size_t batch_staging = slot_weight_bytes() * 4;
-    pinned_swap_staging = alloc_pinned_bytes(batch_staging);
+    if (!readonly_cache) pinned_swap_staging = alloc_pinned_bytes(batch_staging);
     pinned_swap_capacity = pinned_swap_staging ? batch_staging : 0;
     if (disjoint_l2 && l1_slots >= 4 && !layers.empty()) {
         const double ideal_frac = (layers.size() >= 3 && l1_slots > 2 * E + 32)
@@ -511,12 +538,12 @@ void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<co
     const size_t per_slot = slot_weight_bytes();
     int unpinned_slots_left = (per_slot > 0 && pinned_swap_capacity > 0)
         ? static_cast<int>(pinned_swap_capacity / per_slot) : 0;
-    const auto layer_all_pinned = [&](int pl) {
-        if (disjoint_l2) return true;
+    const auto needs_legacy_staging = [&](int pl) {
+        if (readonly_cache || disjoint_l2) return false;
         const auto* l = layers[static_cast<size_t>(pl)].layer;
-        return l->cpu_gate_up_w.is_pinned() &&
-               (l->cpu_up_w.bytes().empty() || l->cpu_up_w.is_pinned()) &&
-               l->cpu_down_w.is_pinned();
+        return !l->cpu_gate_up_w.is_pinned() ||
+               (!l->cpu_up_w.bytes().empty() && !l->cpu_up_w.is_pinned()) ||
+               !l->cpu_down_w.is_pinned();
     };
 
     std::vector<bool> dirty(layers.size(), false);
@@ -528,8 +555,8 @@ void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<co
         int n_layer = -1, n_exp = -1;
         GlobalExpertArena::split_id(op.promote_expert, E, &n_layer, &n_exp);
         if (n_layer < 0 || static_cast<size_t>(n_layer) >= layers.size()) continue;
-        const bool pinned_ok = layer_all_pinned(n_layer);
-        if (!pinned_ok && unpinned_slots_left <= 0) continue;
+        const bool stage_legacy = needs_legacy_staging(n_layer);
+        if (stage_legacy && unpinned_slots_left <= 0) continue;
         int v_layer = -1, v_exp = -1;
         GlobalExpertArena::split_id(op.evict_expert, E, &v_layer, &v_exp);
         if (v_layer < 0 || v_exp < 0) continue;
@@ -549,7 +576,7 @@ void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<co
         }
         dirty[static_cast<size_t>(v_layer)] = true;
         pending_commits.push_back({n_layer, n_exp, op.evict_slot, v_layer, v_exp, src_l2, dst_l2});
-        if (!pinned_ok) --unpinned_slots_left;
+        if (stage_legacy) --unpinned_slots_left;
     }
     if (pending_commits.empty()) return;
 
@@ -614,6 +641,12 @@ void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<co
         for (const auto& c : pending_commits) copy_l1_to_l2(c.slot, c.dst_l2_slot);
         for (const auto& c : pending_commits) copy_l2_to_l1(c.src_l2_slot, c.slot);
         swap_d2h_inflight_.store(true, std::memory_order_release);
+    } else if (readonly_cache) {
+        std::vector<ExpertUpload> copies;
+        copies.reserve(pending_commits.size() * 3);
+        for (const auto& c : pending_commits)
+            append_readonly_upload(copies, *layers[static_cast<size_t>(c.pool_layer)].layer, c.expert, c.slot);
+        readonly_cache->upload(copies, swap_stream, ExpertUploadPhase::Decode);
     } else {
         uint8_t* staging_cursor = pinned_swap_staging.get();
         for (const auto& c : pending_commits) {
@@ -1204,6 +1237,7 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
         }
         borrow_backup_begin = l1_slots;
     } else {
+        std::vector<ExpertUpload> copies;
         uint8_t* staging_cursor = nullptr;
         for (int s = 0; s < l1_slots; ++s) {
             if (keep_slot[static_cast<size_t>(s)]) continue;
@@ -1211,10 +1245,12 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
             if (gid < 0) continue;
             int l = -1, e = -1;
             GlobalExpertArena::split_id(gid, E, &l, &e);
-            if (l >= 0 && e >= 0) {
-                copy_single_expert_to_slot(*layers[static_cast<size_t>(l)].layer, *this, e, s, staging_cursor, swap_stream);
-            }
+            if (l < 0 || e < 0) continue;
+            const auto& layer = *layers[static_cast<size_t>(l)].layer;
+            if (readonly_cache) append_readonly_upload(copies, layer, e, s);
+            else copy_single_expert_to_slot(layer, *this, e, s, staging_cursor, swap_stream);
         }
+        if (readonly_cache) readonly_cache->upload(copies, swap_stream, ExpertUploadPhase::Restore);
     }
     arena.set_resident(target_resident);
     if (prefill_warmed && !has_decoded_) arena.normalize_prefill_heat(0.5);

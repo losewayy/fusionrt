@@ -29,6 +29,7 @@ struct CudaWeightPlacement {
     CudaPlacementReport report;
     std::shared_ptr<GlobalExpertArena> global_arena;
     bool offload_tok_embeddings = false;
+    bool readonly_expert_cache = false;
 };
 
 size_t cuda_model_arena_bytes(const model_io::LoadedModelRaw&, const CostHardware&,

@@ -4,6 +4,7 @@
 #include "cuda_ir.h"
 #include "cuda_placement.h"
 #include "cuda_moe_pool.h"
+#include "cuda_expert_cache.h"
 #include "cuda_moe_window.h"
 #include "model_loader.h"
 #include "../core/cpu_moe_repack.h"
@@ -283,9 +284,13 @@ void materialize_cold_expert(HostTensor& tensor, L2HostBudget& budget) {
 void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELayer& layer,
     HostTensor& gate, HostTensor& up, HostTensor& down, std::span<const int32_t> ranking,
     L2HostBudget* l2 = nullptr, CudaMoePool* pool = nullptr, int pool_layer = -1, int pool_slot_offset = 0,
-    std::span<const int32_t> slot_assignment = {}) {
+    std::span<const int32_t> slot_assignment = {}, CudaExpertCache* readonly_cache = nullptr) {
     const int resident = layer.cfg.gpu_resident_experts, experts = layer.cfg.num_experts;
     layer.expert_store = ExpertStore::from_mapped(gate, up, down);
+    if (readonly_cache) {
+        if (!layer.expert_store) throw std::logic_error("Missing immutable expert backing");
+        readonly_cache->retain_source(layer.expert_store);
+    }
     const auto slots = ranking.empty() ? ranking : ranking.first(resident);
     const bool pooled = pool && pool_layer >= 0;
     const bool disjoint = pooled && pool->disjoint_l2;
@@ -324,15 +329,23 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
         }
         const auto& shape = weights.desc.shape;
         const size_t unit = bytes.size() / experts;
-        if (pooled) {
-            gpu = pool_gpu;
+        if (pooled || readonly_cache) {
+            gpu = pooled ? pool_gpu : arena.alloc_tensor({resident, shape[1], shape[2]}, weights.desc.dtype);
+            std::vector<ExpertUpload> copies;
+            if (readonly_cache) copies.reserve(static_cast<size_t>(resident));
             for (int slot = 0; slot < resident; ++slot) {
                 const int eid = slots.empty() ? slot : slots[slot];
                 const int dst_s = slot_assignment.empty() ? (pool_slot_offset + slot)
                                                           : slot_assignment[static_cast<size_t>(slot)];
-                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(gpu.ptr<uint8_t>() + unit * dst_s,
-                                                    bytes.data() + unit * eid, unit, cudaMemcpyHostToDevice, ctx.stream()));
+                auto* destination = gpu.ptr<uint8_t>() + unit * dst_s;
+                if (readonly_cache) {
+                    copies.push_back({destination, layer.expert_store->expert(plane, eid)});
+                } else {
+                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(destination, bytes.data() + unit * eid, unit,
+                                                       cudaMemcpyHostToDevice, ctx.stream()));
+                }
             }
+            if (readonly_cache) readonly_cache->upload(copies, ctx.stream(), ExpertUploadPhase::Load);
             uploaded += unit * static_cast<size_t>(resident);
         } else {
             gpu = arena.alloc_tensor({resident, shape[1], shape[2]}, weights.desc.dtype);
@@ -394,7 +407,9 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
         materialize_cold_expert(layer.cpu_up_w, *l2);
         materialize_cold_expert(layer.cpu_down_w, *l2);
     }
-    if (ctx.cpu_moe_q8() && resident < experts) {
+    // The mapped codec is already consumable by the cold path. Do not
+    // materialize a second model-sized CPU image for cache-enabled GGUF.
+    if (!readonly_cache && ctx.cpu_moe_q8() && resident < experts) {
         auto& workers = ctx.cpu_workers();
         constexpr auto policy = CpuMoeRepackPolicy::IfFaster;
         CpuMoePreparedWeights weights{cpu_moe_prepare_weight(workers, layer.cpu_gate_up_w, policy),
@@ -569,7 +584,8 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                                      std::vector<std::shared_ptr<CudaMoePool>>* out_pools = nullptr,
                                      const GlobalExpertArena* heat_prior = nullptr,
                                      bool offload_tok_embeddings = false,
-                                     std::shared_ptr<void>* out_mapped_tok_emb = nullptr) {
+                                     std::shared_ptr<void>* out_mapped_tok_emb = nullptr,
+                                     const std::shared_ptr<CudaExpertCache>& readonly_cache = {}) {
     cfg_out = raw.cfg;
     qwen4exp = {};
     if (cfg_out.qwen4exp.has_ple()) {
@@ -690,6 +706,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         }
         for (auto& b : buckets) {
             auto& p = *b.pool;
+            p.readonly_cache = readonly_cache;
             p.E = b.key.E;
             p.l1_slots = b.total_slots;
             p.dtype_gate = b.key.gu_dt;
@@ -794,7 +811,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         const auto& pa = pool_assign[layer_index];
         upload_expert_weights(ctx, resident_arena, L, lr.experts_gate_up, lr.experts_up, lr.experts_down,
             ranked_experts.empty() ? std::span<const int32_t>{} : std::span<const int32_t>(ranked_experts[layer_index]),
-            l2, pa.pool.get(), pa.pool_layer, pa.slot_offset, pa.slot_assignment);
+            l2, pa.pool.get(), pa.pool_layer, pa.slot_offset, pa.slot_assignment, readonly_cache.get());
         L.global_pool = pa.pool;
         if (lr.has_shared) {
             L.cfg.shared_intermediate_size = static_cast<int>(lr.shared_down.desc.shape[1]);
@@ -1291,6 +1308,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     stage_.init(ctx, {}, 0);
     gdn_stages_.clear();
     mtp_ = {};
+    for (auto& pool : moe_pools_) pool->release_cuda_resources();
     moe_pools_.clear();
     mapped_tok_embeddings_.reset();
     if (!private_weights) gguf_weights_.release();
@@ -1305,13 +1323,15 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     }
     stage_.init(ctx, fit, raw.cfg.num_layers);
     if (stage_.capacity()) std::clog << "Fit streaming async_h2d=" << stage_.overlaps() << '\n';
+    auto readonly_cache = weight_placement.readonly_expert_cache
+        ? std::make_shared<CudaExpertCache>(ctx) : nullptr;
     CudaContext::WeightUploadBatch uploads(ctx);
     if (!upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     qwen4exp_, hooks,
                                     layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
                                     placement.ranked_experts, pack_native, stage_, trunk_bytes, gdn_stages_,
                                     &l2_host, &moe_pools_, global_expert_arena_.get(),
-                                    weight_placement.offload_tok_embeddings, &mapped_tok_embeddings_)) {
+                                    weight_placement.offload_tok_embeddings, &mapped_tok_embeddings_, readonly_cache)) {
         return false;
     }
     if (load_mtp_) {
@@ -1402,6 +1422,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     stage_.init(ctx, {}, 0);
     gdn_stages_.clear();
     mtp_ = {};
+    for (auto& pool : moe_pools_) pool->release_cuda_resources();
     moe_pools_.clear();
     mapped_tok_embeddings_.reset();
     if (!private_weights) gguf_weights_.release();

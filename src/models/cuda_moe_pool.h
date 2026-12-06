@@ -5,6 +5,7 @@
 #include "../cuda/matmul/moe_device_dispatch.cuh"
 
 #ifdef FUSIONRT_ENABLE_CUDA
+#include "cuda_expert_cache.h"
 #include <cuda_runtime.h>
 
 #include <array>
@@ -111,6 +112,8 @@ struct CudaMoePool {
     void init_cuda_resources(CudaContext& ctx);
     void release_cuda_resources();
     size_t slot_weight_bytes() const { return unit_gate + unit_up + unit_down; }
+    std::shared_ptr<CudaExpertCache> readonly_cache;
+    void append_readonly_upload(std::vector<ExpertUpload>&, const CudaSparseMoELayer&, int expert, int slot) const;
 
     void on_layer_step_begin(int pool_layer, cudaStream_t stream);
     void drain_swaps(cudaStream_t stream);
