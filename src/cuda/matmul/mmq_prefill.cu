@@ -1,5 +1,6 @@
 #include "../context_id.h"
 #include "weight_tiles.cuh"
+#include "linear_prefill_f32.cuh"
 #include "mmq_stream_k.cuh"
 #include "moe_grouped_mmq.cuh"
 #include "nvfp4_sm120.cuh"
@@ -1144,6 +1145,16 @@ namespace matmul {
 
 void launch_gemm_tiled_f32(const float* x, const float* w, float* y,
                            int M, int N, int K, cudaStream_t stream) {
+    // Keep narrow projections, tails and unaligned subviews on the original FP32 kernel.
+    if (M >= 4 * kF32PrefillRows && N >= kF32PrefillCols && K >= 4 * kF32PrefillDepth &&
+        M % kF32PrefillRows == 0 && N % kF32PrefillCols == 0 && K % kF32PrefillDepth == 0 &&
+        reinterpret_cast<uintptr_t>(x) % alignof(float4) == 0 &&
+        reinterpret_cast<uintptr_t>(w) % alignof(float4) == 0 &&
+        reinterpret_cast<uintptr_t>(y) % alignof(float4) == 0) {
+        const auto grid = matrix_grid(M, N, kF32PrefillRows, kF32PrefillCols);
+        k_linear_gemm_register_f32<<<grid, kF32PrefillThreads, 0, stream>>>(x, w, y, N, K);
+        return;
+    }
     dim3 block(16, 16);
     const dim3 grid = matrix_grid(M, N, 16, 16);
     k_linear_gemm_tiled_f32<<<grid, block, 0, stream>>>(x, w, y, M, N, K);

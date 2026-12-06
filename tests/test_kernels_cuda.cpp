@@ -1224,6 +1224,29 @@ void test_cuda_wave2_prefill(CudaContext& ctx) {
         auto h = ctx.download(t);
         return std::vector<float>(h.data<float>(), h.data<float>() + h.desc.numel());
     };
+    {
+        const auto rewind = arena.scoped_rewind();
+        constexpr int rows = 128, cols = 64, width = 2048;
+        std::mt19937_64 linear_rng(193);
+        auto input = rand_f32({rows, width}, linear_rng, 1.73f);
+        auto weight = rand_f32({cols, width}, linear_rng, 0.06f);
+        input.data<float>()[0] = std::numeric_limits<float>::infinity();
+        weight.data<float>()[0] = 0.06f;
+        const auto dx = ctx.upload(input, false);
+        const auto dw = ctx.upload(weight, false);
+        auto actual = arena.alloc_tensor({rows, cols}, DType::F32);
+
+        // An unaligned output selects the existing scalar FP32 tile.
+        auto ref_storage = arena.alloc_tensor({rows * cols + 1}, DType::F32);
+        auto ref = Tensor::make_contiguous({rows, cols}, DType::F32, Backend::CUDA, ref_storage.ptr<float>() + 1);
+        cuda_ops::linear_f32(dx.ptr<float>(), dw.ptr<float>(), ref.ptr<float>(), rows, cols, width, ctx.stream());
+        cuda_ops::linear_f32(dx.ptr<float>(), dw.ptr<float>(), actual.ptr<float>(), rows, cols, width, ctx.stream());
+        const auto expected = ctx.download(ref);
+        const auto got = ctx.download(actual);
+        if (std::memcmp(got.storage.data(), expected.storage.data(), actual.nbytes()) != 0) {
+            throw std::runtime_error("Register-tiled FP32 prefill changed the scalar accumulation result");
+        }
+    }
     auto mark = arena.mark();
     constexpr int M = 128, N = 73, K = 768;
     HostTensor x = rand_f32({M, K}, rng);
