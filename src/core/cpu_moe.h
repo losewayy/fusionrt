@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fusionrt/tensor.h"
+#include "fusionrt/packed_weight_source.h"
 #include <array>
 #include <cstddef>
 #include <memory>
@@ -99,6 +99,19 @@ struct CpuMoeL2Slabs {
     int num_experts = 0;
 };
 
+// Read-only projections indexed by checkpoint expert ID. The original mmap
+// outlives the worker job; GPU slot ownership is independent of these views.
+struct CpuMoeMappedNvfp4 {
+    using Dot = float (*)(const uint8_t*, const uint8_t*, float, const CpuQ8Small*, int);
+
+    std::span<const MappedQuantizedMatrix> gate, up, down;
+    Dot dot = nullptr;
+
+    explicit operator bool() const { return dot != nullptr; }
+};
+
+CpuMoeMappedNvfp4::Dot cpu_moe_mapped_nvfp4_dot(CpuMoeMode mode);
+
 // Routes are token-major and ordered by the router within each token.
 // Nonnegative slots in offloaded_slots identify cold experts handled by another device.
 int cpu_moe_accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
@@ -108,7 +121,7 @@ int cpu_moe_accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     bool geglu = false, const float* gate_scale = nullptr, const float* up_scale = nullptr,
     const int32_t* expert_to_slot = nullptr, const CpuMoePreparedWeights* prepared = nullptr,
     CpuMoeTraffic* traffic = nullptr, std::span<const int32_t> offloaded_slots = {},
-    const CpuMoeL2Slabs* l2_slabs = nullptr);
+    const CpuMoeL2Slabs* l2_slabs = nullptr, const CpuMoeMappedNvfp4& mapped = {});
 
 // The gate tensor also holds up when the separate up tensor is empty.
 void cpu_moe_accumulate(const HostTensor& gate, const HostTensor& up, const HostTensor& down,
@@ -132,6 +145,7 @@ CpuMoeQ8SmallRows cpu_moe_basis_q8_rows(DType dtype);
 void cpu_moe_quantize_q8(const float* input, CpuQ8K* output, int cols);
 void cpu_moe_quantize_q8_small(const float* input, CpuQ8Small* output, int cols);
 #ifdef FUSIONRT_CPU_MOE_AVX2
+CpuMoeMappedNvfp4::Dot cpu_moe_avx2_mapped_nvfp4_dot();
 CpuMoeDot cpu_moe_avx2_dot(DType dtype);
 CpuMoeF32Rows cpu_moe_avx2_f32_rows(DType dtype);
 CpuMoeQ8SmallDot cpu_moe_avx2_basis_q8_dot(DType dtype);
@@ -142,6 +156,7 @@ void cpu_moe_avx2_quantize_q8(const float* input, CpuQ8K* output, int cols);
 void cpu_moe_avx2_quantize_q8_small(const float* input, CpuQ8Small* output, int cols, bool match_q8_1);
 #endif
 #ifdef FUSIONRT_CPU_MOE_AVX512
+CpuMoeMappedNvfp4::Dot cpu_moe_avx512_mapped_nvfp4_dot();
 CpuMoeQ8Dot cpu_moe_avx512_q8_dot(DType dtype, bool wide);
 CpuMoeQ8Rows cpu_moe_avx512_q8_rows(DType dtype);
 CpuMoeQ8SmallDot cpu_moe_avx512_small_dot(DType dtype);

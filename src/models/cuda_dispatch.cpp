@@ -1375,10 +1375,14 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         const auto offloaded = (streamed || window_handled) ?
             std::span<const int32_t>(streamed_slots, E) : std::span<const int32_t>{};
         auto& workspace = ctx.cpu_moe_workspace();
+        CpuMoeMappedNvfp4 mapped;
         if (expert_store && expert_store->has_encoded_planes()) {
-            expert_store->stage_cold(&ctx.cpu_workers(), workspace,
-                {host_indices, static_cast<size_t>(M) * K}, gpu_E, mapping, offloaded, l2s);
-            l2_ptr = &l2s;
+            if (M <= cuda_ops::kMoeAsyncMaxM) mapped = expert_store->cpu_mapped_nvfp4(cpu_mode);
+            if (!mapped) {
+                expert_store->stage_cold(&ctx.cpu_workers(), workspace,
+                    {host_indices, static_cast<size_t>(M) * K}, gpu_E, mapping, offloaded, l2s);
+                l2_ptr = &l2s;
+            }
         } else if (pool && pool->disjoint_l2 && pool_layer_index >= 0) {
             pool->await_inflight_evict_if_needed(pool_layer_index, {host_indices, static_cast<size_t>(M) * K});
             if (pool->fill_cpu_l2_slabs(pool_layer_index, l2s)) l2_ptr = &l2s;
@@ -1388,7 +1392,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             cpu_mode, geglu,
             cpu_gate_scale.bytes().empty() ? nullptr : cpu_gate_scale.data<float>(),
             cpu_up_scale.bytes().empty() ? nullptr : cpu_up_scale.data<float>(), mapping, cpu_prepared_w.get(),
-            observed ? &cpu_work : nullptr, offloaded, l2_ptr);
+            observed ? &cpu_work : nullptr, offloaded, l2_ptr, mapped);
         cold_cpu_routes = cold;
         const auto compute_end = measure || calibrate ? Clock::now() : Clock::time_point{};
         if (calibrate && cold > 0) {

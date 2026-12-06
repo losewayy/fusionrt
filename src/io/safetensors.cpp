@@ -251,7 +251,8 @@ MappedQuantizedMatrix map_nvfp4_triplet(const SafetensorsCheckpoint& checkpoint,
 #endif
     if (avx2) encode = nvfp4_encoder_avx2(scaled);
 #endif
-    return {std::move(desc), std::move(values), std::move(scales), global, encode};
+    return {std::move(desc), std::move(values), std::move(scales), global, encode,
+            MappedWeightLayout::ModelOptNvfp4};
 }
 
 HostTensor pack_nvfp4_triplet_host(const SafetensorsCheckpoint& checkpoint,

@@ -36,6 +36,8 @@ struct PackedWeightSource {
     Encode encode = nullptr;
 };
 
+enum class MappedWeightLayout : uint8_t { Other, ModelOptNvfp4 };
+
 // Metadata describes the runtime layout, not a contiguous host allocation.
 // Keep the original mappings alive independently of the checkpoint index.
 struct MappedQuantizedMatrix {
@@ -44,6 +46,7 @@ struct MappedQuantizedMatrix {
     HostTensor block_scales;
     float global = 1.f;
     PackedWeightSource::Encode encode = nullptr;
+    MappedWeightLayout layout = MappedWeightLayout::Other;
 
     PackedWeightSource source() const {
         return {values.bytes().data(), block_scales.bytes().data(), desc.nbytes(),

@@ -120,7 +120,7 @@ inline void test_nvfp4_safetensors_loader() {
     //    present in the shard but omitted from model.safetensors.index.json.
     TempDir dir;
     const auto dir_path = dir.path;
-    constexpr int64_t rows = 3, cols = 128;
+    constexpr int64_t rows = 128, cols = 128;
     const std::string prefix = "model.language_model.layers.0.mlp.experts.0.gate_proj";
     const std::string shard_name = "model-00001-of-00001.safetensors";
     constexpr float global = 0.75f;
@@ -295,6 +295,76 @@ inline void test_nvfp4_safetensors_loader() {
         check(slabs.gate_slabs.size() == 1 && slabs.down_slabs.size() == 1 &&
               std::memcmp(slabs.gate_slabs[0], split.data(), split.size()) == 0,
               "CPU staging uses the same packed blocks as GPU uploads");
+    }
+    if (const auto dot = cpu_moe_mapped_nvfp4_dot(CpuMoeMode::ParallelQ8_1)) {
+        std::array<float, 3 * cols> input;
+        for (size_t i = 0; i < input.size(); ++i)
+            input[i] = (i % 32 == 0 ? 127 : static_cast<int>((i * 17) % 255) - 127) / 64.f;
+        std::array<CpuQ8Small, cols / 32> q8;
+        cpu_moe_quantize_q8_small(input.data(), q8.data(), cols);
+        const auto legacy_dot = cpu_moe_basis_q8_dot(runtime.desc.dtype);
+        check(legacy_dot != nullptr, "runtime NVFP4 integer dot is available");
+        for (int64_t row = 0; row < rows; ++row) {
+            const float actual = dot(mapped.values.bytes().data() + row * (cols / 2),
+                mapped.block_scales.bytes().data() + row * (cols / 16), mapped.global, q8.data(), cols);
+            const float legacy = legacy_dot(runtime.bytes().data() + row * row_nbytes(runtime.desc.dtype, cols),
+                                            q8.data(), cols);
+            float reference = 0.f;
+            for (int64_t i = 0; i < cols; ++i) reference += decoded.data<float>()[row * cols + i] * input[i];
+            check(std::fabs(actual - legacy) < 1e-5f, "mapped GEMV matches the packed Q8 dot");
+            check(std::fabs(actual - reference) < 1e-5f, "mapped GEMV matches the FP32 reference");
+        }
+
+        constexpr int64_t hidden = cols, intermediate = cols / 2;
+        const auto slice_projection = [](MappedQuantizedMatrix m, int64_t start, int64_t count,
+                                         int64_t height, int64_t width) {
+            m.values = m.values.slice_dim0(start, count);
+            m.block_scales = m.block_scales.slice_dim0(start, count);
+            m.desc = Tensor::make_contiguous({height, width}, m.desc.dtype, Backend::CPU);
+            return m;
+        };
+        const int32_t routes[] = {1, 0, 2, 1, 1, 0};
+        const int32_t residents[] = {0, -1, -1}, streamed[] = {-1, -1, 0};
+        const float proj[] = {global, global, global};
+        CpuWorkers workers(2);
+        for (bool fused : {false, true}) {
+            const auto matrix = fused ? mapped : map_nvfp4_triplet(checkpoint, triplet, Nvfp4ScaleStorage::PerProjection);
+            const auto down = slice_projection(matrix, 0, intermediate, hidden, intermediate);
+            auto gate = fused ? matrix : slice_projection(matrix, 0, intermediate, intermediate, hidden);
+            ExpertStore::EncodedPlanes planes;
+            planes[0] = {gate, gate, gate};
+            if (!fused) {
+                auto up = slice_projection(matrix, intermediate, intermediate, intermediate, hidden);
+                planes[1] = {up, up, up};
+            }
+            planes[2] = {down, down, down};
+            const ExpertStore bank(std::move(planes));
+            const auto direct = bank.cpu_mapped_nvfp4(CpuMoeMode::ParallelQ8_1);
+            check(static_cast<bool>(direct), "complete ModelOpt bank exposes mmap expert views");
+            check(!bank.cpu_mapped_nvfp4(CpuMoeMode::ParallelF32), "FP32 mode keeps the staged fallback");
+            const float* scale = fused ? nullptr : proj;
+            const float weight = fused ? 0.25f : 0.25f * global;
+            const float weights[] = {weight, weight, weight, weight, weight, weight};
+            CpuMoeWorkspace staging, zero_copy;
+            for (int n : {1, 3}) {
+                CpuMoeL2Slabs slabs;
+                bank.stage_cold(&workers, staging, {routes, static_cast<size_t>(2 * n)}, 1, residents, streamed, slabs);
+                std::array<float, input.size()> before{}, after{};
+                const auto run = [&](auto& workspace, auto& out, const CpuMoeL2Slabs* packed_slabs,
+                                     const CpuMoeMappedNvfp4& views) {
+                    return cpu_moe_accumulate_layer(&workers, workspace, bank.plane(0), bank.plane(1), bank.plane(2),
+                        routes, weights, 1, 0, n, 2, input.data(), out.data(), CpuMoeMode::ParallelQ8_1, true,
+                        scale, scale, residents, nullptr, nullptr, streamed, packed_slabs, views);
+                };
+                const int expected = n == 1 ? 1 : 3;
+                check(run(staging, before, &slabs, {}) == expected && run(zero_copy, after, nullptr, direct) == expected,
+                      "mapped MoE skips resident and offloaded routes");
+                check(zero_copy.expert_staging.data.empty(), "mapped MoE never materializes a weight slab");
+                for (int i = 0; i < n * hidden; ++i)
+                    check(std::fabs(after[i] - before[i]) <= 1e-5f * std::max(1.f, std::fabs(before[i])),
+                          "mapped MoE matches packed gate/up/down and route reduction");
+            }
+        }
     }
     {
         auto owner = std::make_shared<const HostTensor>(mapped.values);

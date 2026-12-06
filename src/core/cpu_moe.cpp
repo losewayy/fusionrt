@@ -595,6 +595,17 @@ CpuMoeQ8SmallDot cpu_moe_vnni_small_dot(DType dtype) {
     return nullptr;
 }
 
+CpuMoeMappedNvfp4::Dot cpu_moe_mapped_nvfp4_dot(CpuMoeMode mode) {
+    if (mode != CpuMoeMode::ParallelQ8_1) return nullptr;
+#ifdef FUSIONRT_CPU_MOE_AVX512
+    if (use_avx512_vnni()) return cpu_moe_avx512_mapped_nvfp4_dot();
+#endif
+#ifdef FUSIONRT_CPU_MOE_AVX2
+    if (use_avx2()) return cpu_moe_avx2_mapped_nvfp4_dot();
+#endif
+    return nullptr;
+}
+
 CpuMoeQ8SmallDot cpu_moe_basis_q8_dot(DType dtype) {
     if (const auto vnni = cpu_moe_vnni_small_dot(dtype)) return vnni;
 #ifdef FUSIONRT_CPU_MOE_AVX2
@@ -747,7 +758,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const float* input, float* output, CpuMoeMode mode, bool geglu, const float* gate_scale,
     const float* up_scale, const int32_t* expert_to_slot, const CpuMoePreparedWeights* prepared,
     CpuMoeTraffic* traffic, std::span<const int32_t> offloaded_slots,
-    const CpuMoeL2Slabs* l2_slabs) {
+    const CpuMoeL2Slabs* l2_slabs, const CpuMoeMappedNvfp4& mapped) {
     auto activate = [&](float g, float u, [[maybe_unused]] int route) {
         if constexpr (ExpertOps) {
             const int expert = indices[route];
@@ -764,13 +775,14 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const int hidden = static_cast<int>(down.desc.shape[1]);
     const int inter = static_cast<int>(down.desc.shape[2]);
     const bool use_l2 = l2_slabs && l2_slabs->slab_slots > 0 && l2_slabs->expert_to_l2_slot != nullptr;
-    const bool packed = use_l2 ? l2_slabs->up_slabs.empty() : up.bytes().empty();
+    const bool packed = mapped ? mapped.up.empty() :
+        use_l2 ? l2_slabs->up_slabs.empty() : up.bytes().empty();
     const bool match_q8_1 = mode == CpuMoeMode::ParallelQ8_1;
     const bool quantize_codecs = mode == CpuMoeMode::ParallelQ8 || match_q8_1;
     const auto native_small = [](DType type) {
         return visit_native_moe_q8_1(type, []<DType Type> { return native_q8_1_dot<Type>; });
     };
-    if (!quantize_codecs || use_l2) prepared = nullptr;
+    if (!quantize_codecs || use_l2 || mapped) prepared = nullptr;
     const auto plane = [&](DType type, const CpuMoeRepackedMatrix CpuMoePreparedWeights::* member) {
         // Native K repacks are laid out for the legacy Q8K dot.
         const auto* p = prepared && !(match_q8_1 && native_small(type)) ? &(prepared->*member) : nullptr;
@@ -779,7 +791,8 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const auto* repacked_gate = plane(gate.desc.dtype, &CpuMoePreparedWeights::gate);
     const auto* repacked_up = packed ? repacked_gate : plane(up.desc.dtype, &CpuMoePreparedWeights::up);
     const auto* repacked_down = plane(down.desc.dtype, &CpuMoePreparedWeights::down);
-    const auto layout = [](const HostTensor& tensor, int cols, const CpuMoeRepackedMatrix* p) {
+    const auto layout = [&](const HostTensor& tensor, int cols, const CpuMoeRepackedMatrix* p) {
+        if (mapped) return std::pair{static_cast<const uint8_t*>(nullptr), static_cast<size_t>(cols / 2 + cols / 16)};
         return p ? std::pair{p->data.get(), p->stride}
                  : std::pair{tensor.bytes().data(), row_nbytes(tensor.desc.dtype, cols)};
     };
@@ -796,6 +809,10 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
             if constexpr (MappedSlots) {
                 if (expert_to_slot[id] >= 0) continue;
             } else if (id < first_cold) continue;
+            if (mapped) {
+                jobs.push_back({route, nullptr, nullptr, nullptr});
+                continue;
+            }
             if (use_l2) {
                 if (id < 0 || id >= l2_slabs->num_experts) continue;
                 const int32_t l2s = l2_slabs->expert_to_l2_slot[id];
@@ -840,10 +857,10 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     auto& act = scratch.activation;
     act.reserve(static_cast<size_t>(rows) * top_k * inter);
     act.resize(static_cast<size_t>(cold) * inter);
-    const auto gate_dot = repacked_gate ? nullptr : row_dot(gate.desc.dtype, mode);
-    const auto up_dot = packed ? gate_dot : repacked_up ? nullptr : row_dot(up.desc.dtype, mode);
-    const auto down_dot = repacked_down ? nullptr : row_dot(down.desc.dtype, mode);
-    const bool integer = quantize_codecs || mode == CpuMoeMode::Parallel;
+    const auto gate_dot = mapped || repacked_gate ? nullptr : row_dot(gate.desc.dtype, mode);
+    const auto up_dot = packed ? gate_dot : mapped || repacked_up ? nullptr : row_dot(up.desc.dtype, mode);
+    const auto down_dot = mapped || repacked_down ? nullptr : row_dot(down.desc.dtype, mode);
+    const bool integer = !mapped && (quantize_codecs || mode == CpuMoeMode::Parallel);
     const auto dot_k = [&](DType type) -> CpuMoeQ8Dot {
         if (match_q8_1 && native_small(type)) return nullptr;
         return integer && (quantize_codecs || type != DType::Q5_K) ? cpu_moe_q8_dot(type) : nullptr;
@@ -879,7 +896,8 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const auto gate_rows_q8 = q8_rows(gate.desc.dtype, gate_q8, repacked_gate);
     const auto up_rows_q8 = packed ? gate_rows_q8 : q8_rows(up.desc.dtype, up_q8, repacked_up);
     const auto down_rows_q8 = q8_rows(down.desc.dtype, down_q8, repacked_down);
-    const bool quantize_input_q8 = gate_q8 || up_q8, quantize_input_small = gate_small || up_small;
+    const bool quantize_input_q8 = gate_q8 || up_q8;
+    const bool quantize_input_small = mapped || gate_small || up_small;
     if (quantize_input_q8 || quantize_input_small) {
         if (quantize_input_q8) scratch.input_q8.resize(static_cast<size_t>(rows) * hidden_blocks);
         if (quantize_input_small) scratch.input_q8_small.resize(static_cast<size_t>(rows) * hidden_small_blocks);
@@ -898,7 +916,8 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
         else quantize(0, rows);
     }
     if (down_q8) scratch.activation_q8.resize(static_cast<size_t>(cold) * inter_blocks);
-    if (down_small) scratch.activation_q8_small.resize(static_cast<size_t>(cold) * inter_small_blocks);
+    const bool quantize_down_small = mapped || down_small;
+    if (quantize_down_small) scratch.activation_q8_small.resize(static_cast<size_t>(cold) * inter_small_blocks);
     const auto small_rows = [rows](DType type, CpuMoeQ8SmallDot dot, const CpuMoeRepackedMatrix* p) -> CpuMoeQ8SmallRows {
         if (rows <= 1 || !dot) return nullptr;
         if (p) return cpu_moe_repacked_small_rows(type, p->prefill_isa);
@@ -908,9 +927,9 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const auto gate_rows_small = small_rows(gate.desc.dtype, gate_small, repacked_gate);
     const auto up_rows_small = packed ? gate_rows_small : small_rows(up.desc.dtype, up_small, repacked_up);
     const auto down_rows_small = small_rows(down.desc.dtype, down_small, repacked_down);
-    const auto gate_codec = gate_q8 || gate_small ? nullptr : f32_rows(gate.desc.dtype, rows, mode);
-    const auto up_codec = packed ? gate_codec : (up_q8 || up_small) ? nullptr : f32_rows(up.desc.dtype, rows, mode);
-    const auto down_codec = down_q8 || down_small ? nullptr : f32_rows(down.desc.dtype, rows, mode);
+    const auto gate_codec = mapped || gate_q8 || gate_small ? nullptr : f32_rows(gate.desc.dtype, rows, mode);
+    const auto up_codec = packed ? gate_codec : mapped || up_q8 || up_small ? nullptr : f32_rows(up.desc.dtype, rows, mode);
+    const auto down_codec = mapped || down_q8 || down_small ? nullptr : f32_rows(down.desc.dtype, rows, mode);
     const bool batched_gate = gate_rows_q8 || up_rows_q8 || gate_rows_small || up_rows_small || gate_codec || up_codec;
     const bool batched_down = down_rows_q8 || down_rows_small || down_codec;
     constexpr int tile_rows = cpu_moe_repack::kTileRows;
@@ -969,6 +988,21 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
             idx += limit - first;
         }
     };
+    auto mapped_project = [&](const MappedQuantizedMatrix& matrix, int cols) {
+        const auto* values = matrix.values.bytes().data();
+        const auto* scales = matrix.block_scales.bytes().data();
+        // Compact NVFP4 still applies its per-projection scale in the same
+        // epilogue as the packed path (down's scale is in the route weight).
+        const float global = matrix.desc.dtype == DType::NVFP4_SCALED ? matrix.global : 1.f;
+        return [=, dot = mapped.dot](size_t row, const CpuQ8Small* x) {
+            return dot(values + row * (cols / 2), scales + row * (cols / 16), global, x, cols);
+        };
+    };
+    auto mapped_down = [&](size_t j) {
+        const auto projection = mapped_project(mapped.down[indices[jobs[j].row]], inter);
+        const auto* x = scratch.activation_q8_small.data() + j * inter_small_blocks;
+        return [projection, x](size_t row) { return projection(row, x); };
+    };
     auto gate_up = [&](int64_t begin, int64_t end) {
         for (auto idx = begin; idx < end;) {
             const int tile = static_cast<int>(idx / inter);
@@ -979,8 +1013,18 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
             const auto token = static_cast<size_t>(job.row / top_k);
             const auto* x = input + token * hidden;
             const auto* qx = (gate_q8 || up_q8) ? scratch.input_q8.data() + token * hidden_blocks : nullptr;
-            const auto* sx = (gate_small || up_small) ? scratch.input_q8_small.data() + token * hidden_small_blocks : nullptr;
+            const auto* sx = quantize_input_small ? scratch.input_q8_small.data() + token * hidden_small_blocks : nullptr;
             auto* dst = act.data() + static_cast<size_t>(job_id) * inter;
+            if (mapped) {
+                const int expert = indices[job.row];
+                const auto g = mapped_project(mapped.gate[expert], hidden);
+                const auto u = mapped_project(packed ? mapped.gate[expert] : mapped.up[expert], hidden);
+                const int up_first = packed ? inter : 0;
+                for (auto row = first; row < limit; ++row)
+                    dst[row] = activate(g(row, sx), u(up_first + row, sx), job.row);
+                idx += limit - first;
+                continue;
+            }
             for (auto row = first; row < limit; ++row) {
                 const auto* g_row = job.gate + row * gate_stride;
                 const auto* u_row = job.up + row * up_stride;
@@ -1004,7 +1048,11 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                 output[row] += weight * dot(w, activation, inter);
         };
         for (size_t j = 0; j < jobs.size(); ++j) {
-            if (down_q8) project(j, down_q8, scratch.activation_q8.data() + j * inter_blocks);
+            if (mapped) {
+                const auto dot = mapped_down(j);
+                const float weight = weights[jobs[j].row];
+                for (auto row = begin; row < end; ++row) output[row] += weight * dot(row);
+            } else if (down_q8) project(j, down_q8, scratch.activation_q8.data() + j * inter_blocks);
             else if (down_small) project(j, down_small, scratch.activation_q8_small.data() + j * inter_small_blocks);
             else project(j, down_dot, act.data() + j * inter);
         }
@@ -1016,6 +1064,10 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
             float acc = 0.0f;
             for (int j = scratch.offsets[token]; j < scratch.offsets[token + 1]; ++j) {
                 const auto& job = jobs[j];
+                if (mapped) {
+                    acc += weights[job.row] * mapped_down(j)(row);
+                    continue;
+                }
                 const auto* d_row = job.down + row * down_stride;
                 const float dot = down_q8 ? down_q8(d_row, scratch.activation_q8.data() + static_cast<size_t>(j) * inter_blocks, inter)
                     : down_small ? down_small(d_row, scratch.activation_q8_small.data() + static_cast<size_t>(j) * inter_small_blocks, inter)
@@ -1030,7 +1082,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
             for (auto job = begin; job < end; ++job)
                 cpu_moe_quantize_q8(act.data() + job * inter, scratch.activation_q8.data() + job * inter_blocks, inter);
         }
-        if (down_small) {
+        if (quantize_down_small) {
             for (auto job = begin; job < end; ++job)
                 quantize_q8_small(act.data() + job * inter,
                     scratch.activation_q8_small.data() + job * inter_small_blocks, inter, match_q8_1);
@@ -1069,17 +1121,21 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                     else std::this_thread::yield();
                 }
                 std::atomic_ref cursor(state[j].down_cursor);
-                auto project = [&](auto dot, const auto* x) {
+                auto project_rows = [&](auto dot) {
                     auto* dst = dots.data() + static_cast<size_t>(j) * hidden;
                     while (cursor.load(std::memory_order_relaxed) < hidden) {
                         const auto begin = cursor.fetch_add(down_grain, std::memory_order_relaxed);
                         const auto end = std::min<int64_t>(int64_t{begin} + down_grain, hidden);
                         if (begin >= end) break;
-                        auto* w = jobs[j].down + begin * down_stride;
-                        for (auto row = begin; row < end; ++row, w += down_stride) dst[row] = dot(w, x, inter);
+                        for (auto row = begin; row < end; ++row) dst[row] = dot(row);
                     }
                 };
-                if (down_q8) project(down_q8, scratch.activation_q8.data() + static_cast<size_t>(j) * inter_blocks);
+                auto project = [&](auto dot, const auto* x) {
+                    const auto* w = jobs[j].down;
+                    project_rows([&](auto row) { return dot(w + row * down_stride, x, inter); });
+                };
+                if (mapped) project_rows(mapped_down(j));
+                else if (down_q8) project(down_q8, scratch.activation_q8.data() + static_cast<size_t>(j) * inter_blocks);
                 else if (down_small) project(down_small, scratch.activation_q8_small.data() + static_cast<size_t>(j) * inter_small_blocks);
                 else project(down_dot, act.data() + static_cast<size_t>(j) * inter);
             }
@@ -1101,7 +1157,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
         if (workers) workers->run(gate_units, gate_up);
         else gate_up(0, gate_units);
     }
-    if ((down_q8 || down_small) && workers && cold >= 2LL * workers->count() &&
+    if ((down_q8 || quantize_down_small) && workers && cold >= 2LL * workers->count() &&
         int64_t{cold} * inter >= 2048LL * workers->count())
         workers->run(cold, quantize_down_rows);
     else quantize_down();
@@ -1168,15 +1224,16 @@ int cpu_moe_accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const int32_t* indices, const float* weights, int first_cold, int host_first, int rows, int top_k,
     const float* input, float* output, CpuMoeMode mode, bool geglu, const float* gate_scale, const float* up_scale,
     const int32_t* expert_to_slot, const CpuMoePreparedWeights* prepared, CpuMoeTraffic* traffic,
-    std::span<const int32_t> offloaded_slots, const CpuMoeL2Slabs* l2_slabs) {
+    std::span<const int32_t> offloaded_slots, const CpuMoeL2Slabs* l2_slabs,
+    const CpuMoeMappedNvfp4& mapped) {
     auto run = [&]<bool MappedSlots>() {
         if (geglu || gate_scale || up_scale)
             return accumulate_layer<true, MappedSlots>(workers, scratch, gate, up, down, indices, weights, first_cold,
                 host_first, rows, top_k, input, output, mode, geglu, gate_scale, up_scale, expert_to_slot, prepared,
-                traffic, offloaded_slots, l2_slabs);
+                traffic, offloaded_slots, l2_slabs, mapped);
         return accumulate_layer<false, MappedSlots>(workers, scratch, gate, up, down, indices, weights, first_cold,
             host_first, rows, top_k, input, output, mode, false, nullptr, nullptr, expert_to_slot, prepared,
-            traffic, offloaded_slots, l2_slabs);
+            traffic, offloaded_slots, l2_slabs, mapped);
     };
     return expert_to_slot ? run.template operator()<true>() : run.template operator()<false>();
 }

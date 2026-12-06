@@ -9,6 +9,7 @@ namespace fusionrt {
 ExpertStore::ExpertStore(EncodedPlanes encoded) : encoded_(std::move(encoded)) {
     const auto experts = static_cast<int64_t>(encoded_[0].size());
     if (!experts || encoded_[2].empty()) throw std::invalid_argument("Incomplete encoded expert bank");
+    bool modelopt = true;
     for (size_t p = 0; p < encoded_.size(); ++p) {
         const auto& plane = encoded_[p];
         if (plane.empty()) continue;
@@ -22,10 +23,28 @@ ExpertStore::ExpertStore(EncodedPlanes encoded) : encoded_(std::move(encoded)) {
                 expert.desc.shape != d.shape || !expert.desc.is_contiguous() ||
                 expert.desc.hadamard_block || expert.desc.byte_offset)
                 throw std::invalid_argument("Encoded experts must have immutable backing and a common layout");
+            const bool native = expert.layout == MappedWeightLayout::ModelOptNvfp4;
+            if (native) {
+                const auto count = static_cast<size_t>(expert.desc.numel());
+                if ((d.dtype != DType::NVFP4 && d.dtype != DType::NVFP4_SCALED) ||
+                    d.shape[1] % 64 || expert.values.bytes().size() != count / 2 ||
+                    expert.block_scales.bytes().size() != count / 16)
+                    throw std::invalid_argument("Invalid ModelOpt NVFP4 expert views");
+            }
+            modelopt &= native;
         }
         planes_[p].desc = Tensor::make_contiguous({experts, d.shape[0], d.shape[1]}, d.dtype, Backend::CPU);
         sizes_[p] = d.nbytes();
     }
+    modelopt_nvfp4_ = modelopt;
+}
+
+CpuMoeMappedNvfp4 ExpertStore::cpu_mapped_nvfp4(CpuMoeMode mode) const {
+    if (modelopt_nvfp4_) {
+        if (const auto dot = cpu_moe_mapped_nvfp4_dot(mode))
+            return {encoded_[0], encoded_[1], encoded_[2], dot};
+    }
+    return {};
 }
 
 void ExpertStore::stage_cold(CpuWorkers* workers, CpuMoeWorkspace& ws, std::span<const int32_t> routes,

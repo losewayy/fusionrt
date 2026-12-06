@@ -358,6 +358,35 @@ CpuMoeF32Rows cpu_moe_avx2_f32_rows(DType dtype) {
 #endif
 }
 
+CpuMoeMappedNvfp4::Dot cpu_moe_avx2_mapped_nvfp4_dot() {
+#ifdef __AVX2__
+    return [](const uint8_t* weight, const uint8_t* scales, float global,
+              const CpuQ8Small* input, int cols) {
+        using namespace cpu_moe_x86;
+        const auto grid = _mm256_broadcastsi128_si256(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(codec_detail::kvalues_fp4)));
+        float sum = 0.f;
+        for (int group = 0; group < cols / 32; ++group, weight += 16, scales += 2) {
+            const auto packed = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(weight)));
+            // Each widened word becomes two adjacent 8-bit indices.
+            const auto even = _mm256_and_si256(packed, _mm256_set1_epi16(15));
+            const auto odd = _mm256_and_si256(_mm256_slli_epi16(packed, 4), _mm256_set1_epi16(0x0f00));
+            const auto codes = _mm256_shuffle_epi8(grid, _mm256_or_si256(even, odd));
+            const auto& x = input[group];
+            const auto dots = dot_unsigned_halves<false>(
+                _mm256_abs_epi8(codes), _mm256_sign_epi8(load_bytes(x.values), codes));
+            const float lo = codec_detail::nvfp4_scale(scales[0]) * global;
+            const float hi = codec_detail::nvfp4_scale(scales[1]) * global;
+            sum += (lo * x.scale) * static_cast<float>(dots[0]) +
+                   (hi * x.scale) * static_cast<float>(dots[1]);
+        }
+        return sum;
+    };
+#else
+    return nullptr;
+#endif
+}
+
 CpuMoeQ8SmallDot cpu_moe_avx2_basis_q8_dot(DType dtype) {
 #ifdef __AVX2__
     const auto visit = []<DType Type> { return cpu_moe_x86::basis_q8_dot<Type, false>; };

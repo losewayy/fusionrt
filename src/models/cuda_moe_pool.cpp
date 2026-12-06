@@ -1561,10 +1561,14 @@ void CudaMoePool::async_worker_loop() {
                         ? CpuMoeMode::ParallelQ8_1 : CpuMoeMode::ParallelF32;
                     CpuMoeL2Slabs l2s{};
                     const CpuMoeL2Slabs* l2_ptr = nullptr;
+                    CpuMoeMappedNvfp4 mapped;
                     if (layer->expert_store && layer->expert_store->has_encoded_planes()) {
-                        layer->expert_store->stage_cold(async_cpu_workers_, *async_cpu_ws_,
-                            {m->routed_ids, static_cast<size_t>(m->M) * m->K}, gpu_E, mapping, {}, l2s);
-                        l2_ptr = &l2s;
+                        mapped = layer->expert_store->cpu_mapped_nvfp4(cpu_mode);
+                        if (!mapped) {
+                            layer->expert_store->stage_cold(async_cpu_workers_, *async_cpu_ws_,
+                                {m->routed_ids, static_cast<size_t>(m->M) * m->K}, gpu_E, mapping, {}, l2s);
+                            l2_ptr = &l2s;
+                        }
                     } else if (disjoint_l2) {
                         await_inflight_evict_if_needed(l, {m->routed_ids, static_cast<size_t>(m->M) * m->K});
                         if (fill_cpu_l2_slabs(l, l2s)) l2_ptr = &l2s;
@@ -1577,7 +1581,7 @@ void CudaMoePool::async_worker_loop() {
                         cpu_mode, layer->geglu,
                         layer->cpu_gate_scale.bytes().empty() ? nullptr : layer->cpu_gate_scale.data<float>(),
                         layer->cpu_up_scale.bytes().empty() ? nullptr : layer->cpu_up_scale.data<float>(),
-                        mapping, layer->cpu_prepared_w.get(), nullptr, {}, l2_ptr);
+                        mapping, layer->cpu_prepared_w.get(), nullptr, {}, l2_ptr, mapped);
                     std::atomic_thread_fence(std::memory_order_release);
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
                     _mm_sfence();
