@@ -464,6 +464,41 @@ inline void test_qwen4exp_ops() {
             check(std::memcmp(expected.data<int32_t>(), actual.data<int32_t>(), tiled.nbytes()) == 0,
                   "QSA tiled Top-K changed block selection");
         }
+        // The split-TF32 dot omits the low-low term. Without FP32 refinement
+        // these two keys tie and the lower block ID incorrectly wins.
+        {
+            auto& arena = ctx.scratch_arena();
+            const auto rewind = arena.scoped_rewind();
+            constexpr int rows = 16, heads = 4, dim = 128, blocks = 32;
+            constexpr int first = blocks * cuda_ops::kQsaBlockTokens;
+            constexpr float delta = 0x1.8p-12f;
+            auto query = rand_f32({rows, heads, dim}, rng, 0.f);
+            auto keys = rand_f32({blocks, dim}, rng, 0.f);
+            for (int m = 0; m < rows; ++m) {
+                query.data<float>()[m * heads * dim] = 1.5f + delta;
+                query.data<float>()[m * heads * dim + 1] = 1.5f - delta;
+            }
+            keys.data<float>()[0] = keys.data<float>()[1] = 1.5f;
+            keys.data<float>()[dim] = 1.5f + delta;
+            keys.data<float>()[dim + 1] = 1.5f - delta;
+
+            const auto gpu_query = ctx.upload(query, false);
+            const auto gpu_keys = ctx.upload(keys, false);
+            auto scalar = arena.alloc_tensor({rows, 1}, DType::I32);
+            auto refined = arena.alloc_tensor({rows, 1}, DType::I32);
+            auto scores = arena.alloc_tensor({rows, blocks}, DType::F32);
+            auto* magnitude = static_cast<unsigned*>(arena.alloc(cuda_ops::kQsaScoreMagnitudeBytes));
+            cuda_ops::qsa_indexer_topk_f32(gpu_query.ptr<float>(), gpu_keys.ptr<float>(), scalar.ptr<int32_t>(),
+                rows, heads, dim, blocks, first, 1, 1.f, ctx.stream(), true, scores.ptr<float>());
+            cuda_ops::qsa_indexer_topk_f32(gpu_query.ptr<float>(), gpu_keys.ptr<float>(), refined.ptr<int32_t>(),
+                rows, heads, dim, blocks, first, 1, 1.f, ctx.stream(), true, scores.ptr<float>(), magnitude);
+            const auto expected = ctx.download(scalar);
+            const auto actual = ctx.download(refined);
+            for (int m = 0; m < rows; ++m) {
+                check(expected.data<int32_t>()[m] == 1, "QSA near-tie fixture lost its FP32 winner");
+                check(actual.data<int32_t>()[m] == 1, "QSA Tensor Core near-tie refinement changed Top-K");
+            }
+        }
         // Verify multi-block warp scoring + radix Top-K + Split-K grouped sparse GQA at Qwen4-like dimensions.
         {
             auto rewind = ctx.scratch_arena().scoped_rewind();

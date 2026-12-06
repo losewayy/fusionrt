@@ -2,6 +2,7 @@
 #include "../cuda_common.cuh"
 #include "attention_common.cuh"
 #include "attention_mma.cuh"
+#include "qsa_indexer_mma.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -97,22 +98,8 @@ __device__ __forceinline__ uint32_t qsa_order_key(float s) {
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
-__global__ void __launch_bounds__(kQsaScoreWarps * 32)
-k_qsa_score_blocks(const float* __restrict__ index_q, const float* __restrict__ pooled_k,
-                   float* __restrict__ score_scratch, int index_heads, int index_dim,
-                   int total_blocks, int start_pos, int top_k, float score_scale, bool relu_scores) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int b = blockIdx.x * kQsaScoreWarps + warp;
-    const int m = blockIdx.y;
-
-    const int q_pos = start_pos + m;
-    int eligible = q_pos / kQsaBlockTokens;
-    if (eligible > total_blocks) eligible = total_blocks;
-    if (eligible <= top_k || b >= eligible) return;
-
-    const float* qrow = index_q + static_cast<int64_t>(m) * index_heads * index_dim;
-    const float* krow = pooled_k + static_cast<int64_t>(b) * index_dim;
+__device__ __forceinline__ float qsa_score_reference(
+    const float* qrow, const float* krow, int index_heads, int index_dim, int lane, bool relu_scores) {
     float acc = 0.0f;
 
     if (index_dim <= 256) {
@@ -138,37 +125,34 @@ k_qsa_score_blocks(const float* __restrict__ index_q, const float* __restrict__ 
             acc += relu_scores ? fmaxf(0.0f, dot) : dot;
         }
     }
-    if (lane == 0) {
-        score_scratch[static_cast<int64_t>(m) * total_blocks + b] = acc * score_scale;
-    }
+    return acc;
 }
 
-__global__ void __launch_bounds__(kQsaIndexerThreads)
-k_qsa_radix_topk(const float* __restrict__ score_scratch, int32_t* __restrict__ topk_blocks,
-                 int total_blocks, int start_pos, int top_k) {
-    __shared__ int hist[256];
-    __shared__ int s_a[kQsaIndexerThreads];
-    __shared__ int s_b[kQsaIndexerThreads];
-    __shared__ int s_digit;
-    __shared__ int s_above;
+__global__ void __launch_bounds__(kQsaScoreWarps * 32)
+k_qsa_score_blocks(const float* __restrict__ index_q, const float* __restrict__ pooled_k,
+                   float* __restrict__ score_scratch, int index_heads, int index_dim,
+                   int total_blocks, int start_pos, int top_k, float score_scale, bool relu_scores) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int b = blockIdx.x * kQsaScoreWarps + warp;
+    const int m = blockIdx.y;
 
-    const int m = blockIdx.x;
-    const int t = threadIdx.x;
     const int q_pos = start_pos + m;
     int eligible = q_pos / kQsaBlockTokens;
     if (eligible > total_blocks) eligible = total_blocks;
-    int32_t* dst = topk_blocks + static_cast<int64_t>(m) * top_k;
+    if (eligible <= top_k || b >= eligible) return;
 
-    if (eligible <= top_k) {
-        for (int i = t; i < top_k; i += blockDim.x) dst[i] = i < eligible ? i : -1;
-        return;
+    const float* qrow = index_q + static_cast<int64_t>(m) * index_heads * index_dim;
+    const float* krow = pooled_k + static_cast<int64_t>(b) * index_dim;
+    const float score = qsa_score_reference(qrow, krow, index_heads, index_dim, lane, relu_scores) * score_scale;
+    if (lane == 0) {
+        score_scratch[static_cast<int64_t>(m) * total_blocks + b] = score;
     }
+}
 
-    const float* scores = score_scratch + static_cast<int64_t>(m) * total_blocks;
-    const int per = (eligible + kQsaIndexerThreads - 1) / kQsaIndexerThreads;
-    const int b0 = t * per;
-    const int b1 = min(b0 + per, eligible);
-
+__device__ __forceinline__ uint2 qsa_radix_cutoff(
+    const float* scores, int b0, int b1, int top_k, int* hist, int* s_digit, int* s_above) {
+    const int t = threadIdx.x;
     uint32_t prefix = 0;
     int above = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
@@ -187,17 +171,93 @@ k_qsa_radix_topk(const float* __restrict__ score_scratch, int32_t* __restrict__ 
                 if (cum + hist[d] >= top_k) break;
                 cum += hist[d];
             }
-            s_digit = d;
-            s_above = cum;
+            *s_digit = d;
+            *s_above = cum;
         }
         __syncthreads();
-        prefix |= static_cast<uint32_t>(s_digit) << shift;
-        above = s_above;
+        prefix |= static_cast<uint32_t>(*s_digit) << shift;
+        above = *s_above;
         __syncthreads();
     }
 
-    const uint32_t thr = prefix;
-    const int eq_budget = top_k - above;
+    return make_uint2(prefix, static_cast<unsigned>(above));
+}
+
+struct QsaScoreRefinement {
+    const float* queries = nullptr;
+    const float* keys = nullptr;
+    const unsigned* magnitude = nullptr;
+    int heads = 0;
+    int dim = 0;
+    float scale = 0.f;
+    bool relu = false;
+};
+
+template <bool Refine>
+__global__ void __launch_bounds__(kQsaIndexerThreads)
+k_qsa_radix_topk(float* __restrict__ score_scratch, int32_t* __restrict__ topk_blocks,
+                 int total_blocks, int start_pos, int top_k, QsaScoreRefinement refine = {}) {
+    __shared__ int hist[256];
+    __shared__ int s_a[kQsaIndexerThreads];
+    __shared__ int s_b[kQsaIndexerThreads];
+    __shared__ int s_digit;
+    __shared__ int s_above;
+
+    const int m = blockIdx.x;
+    const int t = threadIdx.x;
+    const int q_pos = start_pos + m;
+    int eligible = q_pos / kQsaBlockTokens;
+    if (eligible > total_blocks) eligible = total_blocks;
+    int32_t* dst = topk_blocks + static_cast<int64_t>(m) * top_k;
+
+    if (eligible <= top_k) {
+        for (int i = t; i < top_k; i += blockDim.x) dst[i] = i < eligible ? i : -1;
+        return;
+    }
+
+    float* scores = score_scratch + static_cast<int64_t>(m) * total_blocks;
+    const int per = (eligible + kQsaIndexerThreads - 1) / kQsaIndexerThreads;
+    const int b0 = t * per;
+    const int b1 = min(b0 + per, eligible);
+
+    auto cutoff = qsa_radix_cutoff(scores, b0, b1, top_k, hist, &s_digit, &s_above);
+    if constexpr (Refine) {
+        // Only scores inside the rounding-error band can change sides of the cutoff.
+        // The fast path preserves the order of candidates outside this band.
+        __shared__ int count;
+        if (t == 0) count = 0;
+        __syncthreads();
+        const unsigned pivot_bits = cutoff.x & 0x80000000u ? (cutoff.x & 0x7fffffffu) : ~cutoff.x;
+        const float pivot = __uint_as_float(pivot_bits);
+        // Bound the absolute product sum using the actual input magnitudes. The factor
+        // covers split-TF32 truncation and the FP32 reductions (including cancellation).
+        const float max_sum = (refine.heads * refine.dim) * __uint_as_float(refine.magnitude[0]) *
+                              __uint_as_float(refine.magnitude[1]);
+        const float band = fabsf(refine.scale) * max_sum * 0x1p-13f + 0x1p-119f;
+        const bool rescore_all = !isfinite(band) || !isfinite(pivot);
+        for (int b = b0; b < b1; ++b) {
+            if (rescore_all || fabsf(scores[b] - pivot) <= band) {
+                const int slot = atomicAdd(&count, 1);
+                if (slot < kQsaIndexerThreads) s_a[slot] = b;
+            }
+        }
+        __syncthreads();
+        const int lane = t & 31;
+        const int warps = kQsaIndexerThreads / 32;
+        const int n = count > kQsaIndexerThreads ? eligible : count;
+        const float* qrow = refine.queries + static_cast<size_t>(m) * refine.heads * refine.dim;
+        for (int i = t / 32; i < n; i += warps) {
+            const int b = count > kQsaIndexerThreads ? i : s_a[i];
+            const float value = qsa_score_reference(qrow, refine.keys + static_cast<size_t>(b) * refine.dim,
+                                                    refine.heads, refine.dim, lane, refine.relu);
+            if (lane == 0) scores[b] = value * refine.scale;
+        }
+        __syncthreads();
+        cutoff = qsa_radix_cutoff(scores, b0, b1, top_k, hist, &s_digit, &s_above);
+    }
+
+    const uint32_t thr = cutoff.x;
+    const int eq_budget = top_k - static_cast<int>(cutoff.y);
     int gt = 0;
     int eq = 0;
     for (int b = b0; b < b1; ++b) {
@@ -678,7 +738,7 @@ void qsa_pool_index_keys_f32(const float* raw_index_k, float* pooled_k,
 void qsa_indexer_topk_f32(const float* index_q, const float* pooled_k,
                           int32_t* topk_blocks, int M, int index_heads, int index_dim,
                           int total_blocks, int start_pos, int top_k, float score_scale,
-                          cudaStream_t stream, bool relu_scores, float* score_scratch) {
+                          cudaStream_t stream, bool relu_scores, float* score_scratch, unsigned* magnitude_scratch) {
     if (M == 0) return;
     if (M < 0 || start_pos < 0) throw std::invalid_argument("QSA indexer requires M >= 0 and start_pos >= 0");
     if (index_heads <= 0 || index_dim <= 0) throw std::invalid_argument("QSA indexer requires positive head/dim");
@@ -691,13 +751,36 @@ void qsa_indexer_topk_f32(const float* index_q, const float* pooled_k,
         const int max_q_pos = start_pos + M - 1;
         const int max_eligible = std::min(max_q_pos / kQsaBlockTokens, total_blocks);
         if (max_eligible > top_k) {
+            int device = 0;
+            int major = 0;
+            if (magnitude_scratch && qsa_indexer_mma_shape(M, index_heads, index_dim) &&
+                reinterpret_cast<uintptr_t>(index_q) % alignof(float4) == 0 &&
+                reinterpret_cast<uintptr_t>(pooled_k) % alignof(float4) == 0 &&
+                cudaGetDevice(&device) == cudaSuccess &&
+                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+                major >= 8) {
+                FUSIONRT_CUDA_CHECK(cudaMemsetAsync(magnitude_scratch, 0, kQsaScoreMagnitudeBytes, stream));
+                k_qsa_max_magnitude<<<dim3(128, 2), 256, 0, stream>>>(
+                    index_q, pooled_k, static_cast<size_t>(M) * index_heads * index_dim,
+                    static_cast<size_t>(max_eligible) * index_dim, magnitude_scratch);
+                const dim3 grid((max_eligible + kQsaMmaKeys - 1) / kQsaMmaKeys,
+                                (M + kQsaMmaQueries - 1) / kQsaMmaQueries);
+                k_qsa_score_mma<4, 128><<<grid, kQsaMmaThreads, 0, stream>>>(
+                    index_q, pooled_k, score_scratch, M, total_blocks, start_pos, total_blocks,
+                    top_k, score_scale, relu_scores);
+                const QsaScoreRefinement refine{index_q, pooled_k, magnitude_scratch, index_heads,
+                                                index_dim, score_scale, relu_scores};
+                k_qsa_radix_topk<true><<<M, kQsaIndexerThreads, 0, stream>>>(
+                    score_scratch, topk_blocks, total_blocks, start_pos, top_k, refine);
+                return;
+            }
             const dim3 score_grid(static_cast<unsigned>((max_eligible + kQsaScoreWarps - 1) / kQsaScoreWarps),
                                   static_cast<unsigned>(M));
             k_qsa_score_blocks<<<score_grid, kQsaScoreWarps * 32, 0, stream>>>(
                 index_q, pooled_k, score_scratch, index_heads, index_dim, total_blocks,
                 start_pos, top_k, score_scale, relu_scores);
         }
-        k_qsa_radix_topk<<<M, kQsaIndexerThreads, 0, stream>>>(
+        k_qsa_radix_topk<false><<<M, kQsaIndexerThreads, 0, stream>>>(
             score_scratch, topk_blocks, total_blocks, start_pos, top_k);
     } else {
         k_qsa_indexer_topk<<<M, kQsaIndexerThreads, 0, stream>>>(
@@ -753,18 +836,21 @@ __device__ __forceinline__ void qsa_load_kv_half_tile(
                 val = make_uint4(pack2(f0.x, f0.y), pack2(f0.z, f0.w),
                                  pack2(f1.x, f1.y), pack2(f1.z, f1.w));
             } else if constexpr (std::is_same_v<Cache, int8_t>) {
-                const float sc = __half2float(__ldg(kv_scales<IsValue, false>(cache, tok, kvh, HD) + (col8 >> 5)));
+                const half scale = __ldg(kv_scales<IsValue, false>(cache, tok, kvh, HD) + (col8 >> 5));
                 const uint2 q8 = *reinterpret_cast<const uint2*>(row_ptr + col8);
-                auto pack_i8x2 = [sc](unsigned word, int shift) -> unsigned {
-                    const float a = static_cast<float>(static_cast<int8_t>((word >> shift) & 0xffu)) * sc;
-                    const float b = static_cast<float>(static_cast<int8_t>((word >> (shift + 8)) & 0xffu)) * sc;
-                    const half2 h2 = __floats2half2_rn(a, b);
-                    unsigned out = 0u;
-                    std::memcpy(&out, &h2, sizeof(out));
-                    return out;
+                const auto pack = [scale](unsigned bytes, unsigned selector) -> unsigned {
+                    // Combine two biased int8s with the FP16 exponent of 1024, then
+                    // subtract 1152 to recover the signed values exactly in half2.
+                    const unsigned word = __byte_perm(bytes ^ 0x80808080u, 0x64646464u, selector);
+                    __half2_raw biased;
+                    biased.x = static_cast<unsigned short>(word);
+                    biased.y = static_cast<unsigned short>(word >> 16);
+                    const half2 bias = __half2half2(__ushort_as_half(0x6480u));
+                    const __half2_raw value = __hmul2(__hsub2(half2(biased), bias), __half2half2(scale));
+                    return static_cast<unsigned>(value.x) | (static_cast<unsigned>(value.y) << 16);
                 };
-                val = make_uint4(pack_i8x2(q8.x, 0), pack_i8x2(q8.x, 16),
-                                 pack_i8x2(q8.y, 0), pack_i8x2(q8.y, 16));
+                val = make_uint4(pack(q8.x, 0x5150u), pack(q8.x, 0x5352u),
+                                 pack(q8.y, 0x5150u), pack(q8.y, 0x5352u));
             }
         }
         *reinterpret_cast<uint4*>(dst + attention_offset<HD>(c, col8)) = val;

@@ -6,6 +6,11 @@
 namespace fusionrt::cuda_ops {
 
 inline constexpr int kQsaBlockTokens = 4;
+inline constexpr size_t kQsaScoreMagnitudeBytes = 2 * sizeof(unsigned);
+
+inline constexpr bool qsa_indexer_mma_shape(int rows, int heads, int dim) {
+    return rows >= 16 && heads == 4 && dim == 128;
+}
 
 // 1. Pool complete 4-token micro-blocks of raw index keys [kv_len, index_dim] ->
 //    pooled_k[num_complete_blocks, index_dim], applying optional RMSNorm (norm_w, eps, offset_norm)
@@ -22,11 +27,14 @@ void qsa_pool_index_keys_f32(const float* raw_index_k, float* pooled_k,
 //    computes shared score(m, b) = sum_{h} (relu ? max(0, dot) : dot)(index_q[m, h], pooled_k[b]) * score_scale,
 //    writes top-K block indices (sorted ascending by block id; -1 padded if < top_k eligible)
 //    into topk_blocks[M, top_k]. Deterministic tie-break: smaller block index wins.
-//    When top_k > 64 (up to 512, e.g. Qwen4 2048 tokens), pass score_scratch[M, total_blocks].
+//    When top_k > 64 (up to 512), pass score_scratch[M, total_blocks].
+//    Optional magnitude_scratch[2] enables tiled Tensor Core scores on supported shapes/devices;
+//    candidates near the selection boundary are rescored with the scalar FP32 dot product.
 void qsa_indexer_topk_f32(const float* index_q, const float* pooled_k,
                           int32_t* topk_blocks, int M, int index_heads, int index_dim,
                           int total_blocks, int start_pos, int top_k, float score_scale,
-                          cudaStream_t stream, bool relu_scores = false, float* score_scratch = nullptr);
+                          cudaStream_t stream, bool relu_scores = false, float* score_scratch = nullptr,
+                          unsigned* magnitude_scratch = nullptr);
 
 // 3. Sparse GQA Attention over contiguous F32 K/V or paged CudaKvView (F32 / F16 / BF16 / Q8_0 / K8V4 / K4V4):
 //    q: [M, q_heads, head_dim]
