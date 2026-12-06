@@ -61,7 +61,9 @@ public:
     };
 
     ElasticSlotBorrower() = default;
-    explicit ElasticSlotBorrower(GlobalExpertArena& arena, Config config = {})
+    explicit ElasticSlotBorrower(GlobalExpertArena& arena)
+        : ElasticSlotBorrower(arena, Config{}) {}
+    explicit ElasticSlotBorrower(GlobalExpertArena& arena, Config config)
         : arena_(&arena), config_(config) {}
 
     void bind(GlobalExpertArena& arena) { arena_ = &arena; }
