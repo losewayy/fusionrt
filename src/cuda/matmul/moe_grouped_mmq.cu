@@ -185,15 +185,15 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
                             int first_slot, const MoeWindowBank* window, MoeProjectionScales scales) {
     const int slots = window ? experts : static_cast<int>(gate.shape[0]);
 #ifdef FUSIONRT_NVFP4_SM120
-    if (!window && (gate.dtype == DType::NVFP4 || gate.dtype == DType::NVFP4_SCALED) &&
+    if (native_fp4_moe(gate.dtype) &&
         (!up.data || up.dtype == gate.dtype) && down.dtype == gate.dtype &&
         ((!scales.gate && !scales.up) || (up.data && gate.dtype == DType::NVFP4)) &&
+        (!window || (window->locations && window->gate && (!up.data || window->up) && window->down)) &&
         hidden > 0 && hidden % 64 == 0 && inter > 0 && inter % 64 == 0 &&
         rows > 0 && top_k > 0 && slots > 0 && rows <= 65535 / top_k &&
         reinterpret_cast<uintptr_t>(x) % 16 == 0 && reinterpret_cast<uintptr_t>(gate.ptr()) % 4 == 0 &&
         (!up.data || reinterpret_cast<uintptr_t>(up.ptr()) % 4 == 0) &&
-        reinterpret_cast<uintptr_t>(down.ptr()) % 4 == 0 &&
-        nvfp4_native_supported()) {
+        reinterpret_cast<uintptr_t>(down.ptr()) % 4 == 0) {
         const int routes = rows * top_k;
         const int tile_rows = rows >= 512 ? 32 : 16;
         const int capacity = static_cast<int>(std::min<int64_t>(routes, int64_t{routes / tile_rows} + slots));
@@ -258,16 +258,21 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
                 if (log_sub) FUSIONRT_CUDA_CHECK(cudaEventRecord(ev[2], stream));
                 const auto* indices = static_cast<const int32_t*>(p_order);
                 const auto* sizes = static_cast<const int*>(p_total);
+                const auto* locations = window ? window->locations : nullptr;
+                const nvfp4_sm120::GroupedProjection gate_source{ids, scales.gate, locations, window ? window->gate : nullptr};
+                const nvfp4_sm120::GroupedProjection up_source{ids, scales.up, locations, window ? window->up : nullptr};
+                const nvfp4_sm120::GroupedProjection down_source{ids, nullptr, locations, window ? window->down : nullptr};
                 if (!up.data) {
                     nvfp4_sm120::gemm_grouped_moe(p_act, rows, gate, p_work, tasks, sizes, indices,
-                                                  tile_rows, capacity, 2 * inter, hidden, top_k, 2 * inter, stream);
+                                                  tile_rows, capacity, 2 * inter, hidden, top_k, 2 * inter, stream,
+                                                  nullptr, 1, gate_source);
                 } else {
                     nvfp4_sm120::gemm_grouped_moe(p_act, rows, gate, p_work, tasks, sizes, indices,
                                                   tile_rows, capacity, inter, hidden, top_k, 2 * inter, stream,
-                                                  nullptr, 1, ids, scales.gate);
+                                                  nullptr, 1, gate_source);
                     nvfp4_sm120::gemm_grouped_moe(p_act, rows, up, p_work + inter, tasks, sizes, indices,
                                                   tile_rows, capacity, inter, hidden, top_k, 2 * inter, stream,
-                                                  nullptr, 1, ids, scales.up);
+                                                  nullptr, 1, up_source);
                 }
                 if (log_sub) FUSIONRT_CUDA_CHECK(cudaEventRecord(ev[3], stream));
                 // Lifetime 2: SwiGLU/GeGLU reads p_work -> overwrites dead p_act; down scatter-adds into output.
@@ -276,7 +281,7 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
                 FUSIONRT_CUDA_CHECK(cudaMemsetAsync(output, 0, static_cast<size_t>(rows) * hidden * sizeof(float), stream));
                 nvfp4_sm120::gemm_grouped_moe(p_act, routes, down, output, tasks, sizes, indices,
                                               tile_rows, capacity, hidden, inter, 1, hidden, stream,
-                                              route_weights, top_k);
+                                              route_weights, top_k, down_source);
                 if (log_sub) FUSIONRT_CUDA_CHECK(cudaEventRecord(ev[5], stream));
                 if (log_sub) {
                     FUSIONRT_CUDA_CHECK(cudaEventRecord(ev[6], stream));
@@ -490,9 +495,10 @@ bool moe_grouped_mmq_f32(const float* x, const int32_t* ids, const float* route_
 bool moe_grouped_window_mmq_f32(const float* x, const int32_t* ids, const float* route_weights,
                                 const Tensor& gate, const Tensor& up, const Tensor& down,
                                 const MoeWindowBank& window, float* output, int rows, int hidden, int inter,
-                                int top_k, int experts, bool geglu, CudaArena& arena, cudaStream_t stream) {
+                                int top_k, int experts, bool geglu, CudaArena& arena, cudaStream_t stream,
+                                MoeProjectionScales scales) {
     return moe_grouped_mmq(x, ids, route_weights, nullptr, gate, up, down, output, rows, hidden,
-                           inter, top_k, experts, geglu, arena, stream, 0, &window, {});
+                           inter, top_k, experts, geglu, arena, stream, 0, &window, scales);
 }
 
 }  // namespace fusionrt::cuda_ops

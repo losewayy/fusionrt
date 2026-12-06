@@ -24,9 +24,13 @@ std::array<const Tensor*, 3> banks(const CudaMoePool& p) {
 }
 
 bool supports_window(const CudaSparseMoELayer& layer, const CudaMoePool& pool) {
-    if (!layer.expert_store || layer.gate_scale.data || layer.up_scale.data ||
+    const auto gate_type = pool.gpu_gate_up_w.dtype;
+    const bool native = cuda_ops::native_fp4_moe(gate_type);
+    const bool scaled = layer.gate_scale.data || layer.up_scale.data;
+    if (!layer.expert_store || (scaled && (!native || gate_type != DType::NVFP4 || !pool.gpu_up_w.data)) ||
         layer.borrowed_gate_up_w.data || layer.cfg.gpu_resident_experts <= 0 ||
         layer.cfg.hidden_size % 32 || layer.cfg.intermediate_size % 32 ||
+        (native && (layer.cfg.hidden_size % 64 || layer.cfg.intermediate_size % 64)) ||
         layer.expert_to_slot.size() != static_cast<size_t>(pool.E)) return false;
 
     const auto stride = strides(pool);
@@ -37,9 +41,9 @@ bool supports_window(const CudaSparseMoELayer& layer, const CudaMoePool& pool) {
             if (!host.bytes().empty()) return false;
             continue;
         }
-        // Native FP4 has its own grouped kernel and keeps its existing path.
         const auto type = resident[p]->dtype;
-        if (!supports_cuda_mmq_prefill(type) || type == DType::NVFP4 || type == DType::NVFP4_SCALED ||
+        if ((!native && (!supports_cuda_mmq_prefill(type) || type == DType::NVFP4 || type == DType::NVFP4_SCALED)) ||
+            (native && type != gate_type) ||
             type != host.desc.dtype || host.desc.hadamard_block || host.hadamard_signs ||
             layer.expert_store->expert(p, 0).size() != stride[p]) return false;
     }
@@ -51,7 +55,8 @@ bool supports_window(const CudaSparseMoELayer& layer, const CudaMoePool& pool) {
 std::unique_ptr<CudaSharedExpertPrefill> CudaSharedExpertPrefill::plan(
     CudaContext& ctx, std::span<const std::shared_ptr<CudaMoePool>> pools,
     std::span<const CudaSparseMoELayer> ordered_layers) {
-    if (pools.size() < 2 || ordered_layers.empty()) return {};
+    if (pools.empty() || ordered_layers.empty() ||
+        (pools.size() == 1 && !cuda_ops::native_fp4_moe(pools.front()->gpu_gate_up_w.dtype))) return {};
     auto prefill = std::unique_ptr<CudaSharedExpertPrefill>(new CudaSharedExpertPrefill(ctx));
     size_t covered = 0;
     for (const auto& pool : pools) {

@@ -74,11 +74,24 @@ static void test_cuda_native_nvfp4(CudaContext& ctx) {
 
         constexpr int tokens = 17, H = 256, I = 128, E = 4, K = 2;
         const auto& fixture = *std::ranges::find(codec_fixtures, DType::NVFP4_SCALED, &CodecFixture::type);
-        const auto gate = packed_fixture(fixture, {E, I, H});
+        auto gate = packed_fixture(fixture, {E, I, H});
         auto up = packed_fixture(fixture, {E, I, H});
         auto down = packed_fixture(fixture, {E, H, I});
         for (size_t j = 4; j < up.storage.size(); j += 40) up.storage[j] ^= 0x88;
         for (size_t j = 11; j < down.storage.size(); j += 40) down.storage[j] ^= 0x77;
+        HostTensor scales({E}, DType::F32);
+        for (int expert = 0; expert < E; ++expert) {
+            const float scalar = 0.25f * (expert + 1);
+            scales.data<float>()[expert] = scalar;
+            for (auto* plane : {&gate, &up, &down}) {
+                const size_t bytes = plane->storage.size() / E;
+                auto* data = plane->storage.data() + expert * bytes;
+                for (size_t b = 0; b < bytes; b += 40) {
+                    data[b + 5] ^= static_cast<uint8_t>(expert * 0x13);
+                    std::memcpy(data + b + 36, &scalar, sizeof(scalar));
+                }
+            }
+        }
         HostTensor embeds({tokens, H}, DType::F32), routes({tokens, K}, DType::F32), ids({tokens, K}, DType::I32);
         const auto input = codec_input(tokens, H);
         std::copy(input.begin(), input.end(), embeds.data<float>());
@@ -100,6 +113,40 @@ static void test_cuda_native_nvfp4(CudaContext& ctx) {
         const double error = codec_rel_l2({output.data<float>(), reference.size()}, reference);
         if (!(error < 0.025)) throw std::runtime_error("SM120 NVFP4 grouped MoE exceeds the FP32 error bound");
         std::cout << "  [PASS] SM120 NVFP4 grouped MoE versus FP32, rel-L2=" << error << '\n';
+
+        const auto bank = [&](const HostTensor& plane, const std::array<int, 2>& experts) {
+            HostTensor packed({2, plane.desc.shape[1], plane.desc.shape[2]}, DType::NVFP4);
+            const size_t bytes = plane.storage.size() / E;
+            for (size_t slot = 0; slot < experts.size(); ++slot) {
+                const auto* source = plane.storage.data() + experts[slot] * bytes;
+                for (size_t b = 0; b < bytes / 40; ++b)
+                    std::memcpy(packed.storage.data() + (slot * (bytes / 40) + b) * 36, source + b * 40, 36);
+            }
+            return ctx.upload(packed, false);
+        };
+        constexpr std::array hot{2, 0}, cold{3, 1};
+        const std::array resident{bank(gate, hot), bank(up, hot), bank(down, hot)};
+        const std::array streamed{bank(gate, cold), bank(up, cold), bank(down, cold)};
+        HostTensor locations({E}, DType::I32);
+        for (size_t slot = 0; slot < hot.size(); ++slot) {
+            locations.data<int32_t>()[hot[slot]] = static_cast<int32_t>(slot);
+            locations.data<int32_t>()[cold[slot]] = ~static_cast<int32_t>(slot);
+        }
+        const auto d_locations = ctx.upload(locations, false), d_scales = ctx.upload(scales, false);
+        for (int r = 0; r < tokens * K; ++r)
+            routes.data<float>()[r] *= scales.data<float>()[ids.data<int32_t>()[r]];
+        const auto weighted_down = ctx.upload(routes, false);
+        const cuda_ops::MoeWindowBank address{d_locations.ptr<int32_t>(),
+            streamed[0].ptr(), streamed[1].ptr(), streamed[2].ptr()};
+        if (!cuda_ops::moe_grouped_window_mmq_f32(d_x.ptr<float>(), d_ids.ptr<int32_t>(), weighted_down.ptr<float>(),
+                resident[0], resident[1], resident[2], address, d_output.ptr<float>(), tokens, H, I, K, E, false,
+                arena, ctx.stream(), {d_scales.ptr<float>(), d_scales.ptr<float>()}))
+            throw std::runtime_error("SM120 NVFP4 rejected the compact signed expert window");
+        const auto from_window = ctx.download(d_output);
+        const std::span<const float> expected(output.data<float>(), reference.size());
+        const double window_error = codec_rel_l2({from_window.data<float>(), reference.size()}, expected);
+        if (!(window_error < 2e-6)) throw std::runtime_error("SM120 NVFP4 signed expert window changed output");
+        std::cout << "  [PASS] SM120 NVFP4 permuted hot/cold windows and projection scales, rel-L2=" << window_error << '\n';
     }
 }
 

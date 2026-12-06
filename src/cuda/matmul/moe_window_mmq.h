@@ -4,6 +4,10 @@
 
 namespace fusionrt::cuda_ops {
 
+inline bool native_fp4_moe(DType type) {
+    return (type == DType::NVFP4 || type == DType::NVFP4_SCALED) && nvfp4_native_supported();
+}
+
 // Per-logical-expert location: a nonnegative resident slot, or the bitwise
 // complement of a slot in the streamed bank. Both banks use the same codecs.
 struct MoeWindowBank {
@@ -27,7 +31,8 @@ bool moe_grouped_mmq_f32(const float* x, const int32_t* ids, const float* route_
 bool moe_grouped_window_mmq_f32(const float* x, const int32_t* ids, const float* route_weights,
                                 const Tensor& gate, const Tensor& up, const Tensor& down,
                                 const MoeWindowBank& window, float* output, int rows, int hidden, int inter,
-                                int top_k, int experts, bool geglu, CudaArena& arena, cudaStream_t stream);
+                                int top_k, int experts, bool geglu, CudaArena& arena, cudaStream_t stream,
+                                MoeProjectionScales scales = {});
 
 // One route plan per logical chunk. Gate and down reuse the same scratch tail.
 struct MoeWindowChunk {

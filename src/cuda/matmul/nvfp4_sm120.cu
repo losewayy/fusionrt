@@ -338,8 +338,7 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
     int M, int N, int K,
     const MoeExpertTile* __restrict__ tiles, const int* __restrict__ tile_count,
     const int32_t* __restrict__ order, int input_divisor, int output_stride,
-    const float* __restrict__ scatter_weights, int scatter_divisor,
-    const int32_t* __restrict__ expert_ids = nullptr, const float* __restrict__ projection_scales = nullptr) {
+    const float* __restrict__ scatter_weights, int scatter_divisor, GroupedProjection projection = {}) {
     __shared__ Nvfp4Smem<BM, BN> sm;
     const int tid = threadIdx.x;
     const int groups = K / kBlockElems;
@@ -357,7 +356,10 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
         tile_m_count = tile.count;
         n0 = blockIdx.x * BN;
         m_stride_y = output_stride;
-        w_tile = w + (static_cast<int64_t>(tile.slot) * N + n0) * groups * blk_bytes;
+        const int location = projection.locations ? projection.locations[tile.slot] : tile.slot;
+        const auto* bank = location < 0 ? static_cast<const uint8_t*>(projection.streamed) : w;
+        const int slot = location < 0 ? ~location : location;
+        w_tile = bank + (static_cast<int64_t>(slot) * N + n0) * groups * blk_bytes;
         const int32_t* tile_order = order + tile.first;
         if (tid < BM) {
             if (tid < tile_m_count) {
@@ -370,7 +372,7 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
                 } else {
                     sm.out_rows[tid] = route;
                     sm.act_g[tid] = __ldg(&act.globals[in_r]);
-                    if (projection_scales) sm.act_g[tid] *= __ldg(projection_scales + expert_ids[route]);
+                    if (projection.scales) sm.act_g[tid] *= __ldg(projection.scales + projection.expert_ids[route]);
                 }
             } else {
                 sm.in_rows[tid] = -1;
@@ -668,8 +670,7 @@ void gemm_grouped_moe(const void* act_buf, int act_rows, const Tensor& w, float*
                       const MoeExpertTile* tiles, const int* tile_count, const int32_t* order,
                       int tile_rows, int tile_capacity, int N, int K,
                       int input_divisor, int output_stride, cudaStream_t stream,
-                      const float* scatter_weights, int scatter_divisor,
-                      const int32_t* expert_ids, const float* projection_scales) {
+                      const float* scatter_weights, int scatter_divisor, GroupedProjection projection) {
     if (tile_capacity <= 0 || N <= 0 || act_rows <= 0) return;
     const auto act = make_act_layout(const_cast<void*>(act_buf), act_rows, K);
     const auto* wb = w.ptr<uint8_t>();
@@ -681,20 +682,20 @@ void gemm_grouped_moe(const void* act_buf, int act_rows, const Tensor& w, float*
             if (scaled)
                 k_nvfp4_sm120_gemm<BM, 128, 1, Threads, true, true, true><<<grid, Threads, 0, stream>>>(
                     act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride,
-                    scatter_weights, scatter_divisor);
+                    scatter_weights, scatter_divisor, projection);
             else
                 k_nvfp4_sm120_gemm<BM, 128, 1, Threads, false, true, true><<<grid, Threads, 0, stream>>>(
                     act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride,
-                    scatter_weights, scatter_divisor);
+                    scatter_weights, scatter_divisor, projection);
         } else {
             if (scaled)
                 k_nvfp4_sm120_gemm<BM, 128, 1, Threads, true, true, false><<<grid, Threads, 0, stream>>>(
                     act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride, nullptr, 1,
-                    expert_ids, projection_scales);
+                    projection);
             else
                 k_nvfp4_sm120_gemm<BM, 128, 1, Threads, false, true, false><<<grid, Threads, 0, stream>>>(
                     act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride, nullptr, 1,
-                    expert_ids, projection_scales);
+                    projection);
         }
     };
     if (tile_rows == 32) launch.template operator()<32, 256>();

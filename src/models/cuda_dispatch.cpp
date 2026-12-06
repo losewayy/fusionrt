@@ -867,6 +867,7 @@ bool CudaSparseMoELayer::try_prefill_expert_chunk(CudaContext& ctx, Tensor& acti
         !pool || !pool->shared_prefill || !pool->prefill_covers_layer(pool_layer_index) ||
         pool->prefill_restore_failed || pool->l1_slots <= 0 || cfg.gpu_resident_experts <= 0 ||
         norm_w.data || router_scale.data || gate_scale.data || up_scale.data || borrowed_gate_up_w.data ||
+        cuda_ops::native_fp4_moe(gpu_gate_up_w.dtype) ||
         !supports_grouped_moe(gpu_gate_up_w) || !supports_grouped_moe(gpu_down_w) ||
         (gpu_up_w.data && !supports_grouped_moe(gpu_up_w)))
         return false;
@@ -1014,14 +1015,15 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         acc += dt;
     };
     const cuda_ops::MoeProjectionScales projection_scales{gate_scale.ptr<float>(), up_scale.ptr<float>()};
-    const bool group_hot = allow_grouped && use_fused && M >= batch_min &&
+    auto* shared_prefill = pool ? pool->shared_prefill : nullptr;
+    const bool native_fp4 = cuda_ops::native_fp4_moe(gpu_gate_up_w.dtype);
+    const bool group_hot = allow_grouped && use_fused && (M >= batch_min || (shared_prefill && native_fp4)) &&
         H % 32 == 0 && I % 32 == 0 && ((!projection_scales.gate && !projection_scales.up) ||
-            (gpu_gate_up_w.dtype == DType::NVFP4 && cuda_ops::nvfp4_native_supported()));
+            (gpu_gate_up_w.dtype == DType::NVFP4 && native_fp4));
     bool allow_device_grouping = group_hot && (!capturing || device_routing);
     bool grouped_base = false, grouped_borrowed = false;
     const bool elastic_prefill = pool && pool->prefill_covers_layer(pool_layer_index) && !capturing &&
         !admit && route_pos < 0;
-    auto* shared_prefill = pool ? pool->shared_prefill : nullptr;
     if (shared_prefill && (!elastic_prefill || !allow_grouped || !use_fused))
         throw std::logic_error("Shared MoE prefill cannot use the resident-only dispatch");
     auto* moe_window = ctx.moe_window();
@@ -1215,7 +1217,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                     return cuda_ops::moe_grouped_window_mmq_f32(x_norm.ptr<float>() + row * H,
                         topk_idx.ptr<int32_t>() + row * K, topk_w.ptr<float>() + row * K, gate, up, down,
                         shared_prefill->bank(*this, elastic_ring_parity), out.ptr<float>() + row * H,
-                        count, H, I, K, E, geglu, arena, stream);
+                        count, H, I, K, E, geglu, arena, stream, projection_scales);
                 }
                 return cuda_ops::moe_grouped_mmq_f32(x_norm.ptr<float>() + row * H, topk_idx.ptr<int32_t>() + row * K,
                     topk_w.ptr<float>() + row * K, d_expert_to_slot.ptr<int32_t>(), gate, up, down,

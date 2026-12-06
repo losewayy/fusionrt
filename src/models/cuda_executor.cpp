@@ -453,16 +453,19 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     auto& pa = prof_acc();
 
     const int end = start_pos + count;
-    CudaExpertPrefillPhase prefill_pool_guard(ctx, weights_.moe_pools());
+    const auto& pools = weights_.moe_pools();
+    CudaExpertPrefillPhase prefill_pool_guard(ctx, pools);
     const bool allow_prefill_windows = count >= 256 && !ctx.moe_route_trace &&
         (!cancel || !cancel->load(std::memory_order_relaxed));
     std::span<const CudaSparseMoELayer> ordered_layers;
-    if (allow_prefill_windows && use_fused && !prefix && !ws.prefill_tail && weights_.moe_pools().size() > 1) {
+    const bool shared_window = pools.size() > 1 ||
+        (pools.size() == 1 && cuda_ops::native_fp4_moe(pools.front()->gpu_gate_up_w.dtype));
+    if (allow_prefill_windows && use_fused && !prefix && !ws.prefill_tail && shared_window) {
         // The eager graph must visit the complete routed layer sequence once
         // per chunk. A graph segment or reordered graph cannot borrow it.
         const auto& routed = weights_.moe_layers();
         size_t seen = 0;
-        const bool ordered_ir = q4_enabled || (std::ranges::all_of(ir.nodes, [&](const auto& node) {
+        const bool ordered_ir = q4_enabled ? !weights_.has_native_mtp() : (std::ranges::all_of(ir.nodes, [&](const auto& node) {
             return !node.alive || node.op != OpKind::MOE_FFN_BLOCK || node.layer_index == static_cast<int>(seen++);
         }) && seen == routed.size());
         if (ordered_ir) ordered_layers = routed;

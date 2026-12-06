@@ -525,9 +525,15 @@ bool cuda_moe_has_cold(const FusionModel& model) {
 
 // Large-T prefill ubatch that the cold-expert window can stream, or 0 when the
 // model has no cold experts / no elastic window.
+constexpr int kExplicitCudaUbatchMax = 2 * kMoePrefillUbatchMax;
+
 size_t cuda_prefill_scratch_mib(int rows) {
     constexpr size_t mib = size_t{1} << 20;
-    return (cuda_prefill_scratch_budget(rows) + mib - 1) / mib;
+    // The opt-in 16K chunk also carries embeddings and multiple residual
+    // streams. Keep auto selection at 8K and charge the extra scratch up front.
+    const size_t extra = static_cast<size_t>(std::max(0, rows - kMoePrefillUbatchMax)) *
+                         (kMoePrefillResidentScratchPerToken / 2);
+    return (cuda_prefill_scratch_budget(rows) + extra + mib - 1) / mib;
 }
 
 int cuda_moe_auto_ubatch(CudaContext& ctx, const FusionModel& model, int max_seq) {
@@ -1158,7 +1164,7 @@ int cmd_bench_model(int argc, char** argv) {
     }
     if (ubatch_auto) {
         if (backend != "cuda") throw std::invalid_argument("--ubatch auto requires the CUDA backend");
-    } else if (const int limit = backend == "cuda" ? kMoePrefillUbatchMax : 512;
+    } else if (const int limit = backend == "cuda" ? kExplicitCudaUbatchMax : 512;
                ubatch <= 0 || ubatch > limit) {
         throw std::invalid_argument("--ubatch must be between 1 and " + std::to_string(limit));
     }
@@ -1328,8 +1334,8 @@ int cmd_bench_real(int argc, char** argv) {
     throw std::runtime_error("bench-real requires a CUDA build");
 #else
     profile.discover(argv[0]);
-    if (ubatch_explicit && (ubatch <= 0 || ubatch > kMoePrefillUbatchMax))
-        throw std::invalid_argument("--ubatch must be between 1 and " + std::to_string(kMoePrefillUbatchMax));
+    if (ubatch_explicit && (ubatch <= 0 || ubatch > kExplicitCudaUbatchMax))
+        throw std::invalid_argument("--ubatch must be between 1 and " + std::to_string(kExplicitCudaUbatchMax));
     CudaContext ctx(0, 0, cuda_prefill_scratch_mib(ubatch_explicit ? ubatch : 0));
     ctx.set_kv_dtype(kv_dtype);
     FusionModel model(placement.configure());
@@ -1484,9 +1490,9 @@ int cmd_run(int argc, char** argv) {
         throw std::invalid_argument("--fit requires a CUDA model file (--model)");
     if (placement.cuda_only && backend_s != "cuda") throw std::invalid_argument("KV budgets and CPU thread settings require CUDA");
     if (steps < 0 || max_seq <= 0) throw std::invalid_argument("Invalid --steps or --max-seq");
-    if (ubatch && (backend_s != "cuda" || *ubatch <= 0 || *ubatch > kMoePrefillUbatchMax))
+    if (ubatch && (backend_s != "cuda" || *ubatch <= 0 || *ubatch > kExplicitCudaUbatchMax))
         throw std::invalid_argument("--ubatch requires CUDA and a value between 1 and " +
-                                    std::to_string(kMoePrefillUbatchMax));
+                                    std::to_string(kExplicitCudaUbatchMax));
     if (slots < 1 || warmup < 0) throw std::invalid_argument("Expected --slots >= 1 and --warmup >= 0");
     if ((slots != 1 || warmup || trace_moe || !route_trace_path.empty() || cpu_moe_f32) && (backend_s != "cuda" || chat_mode))
         throw std::invalid_argument("--slots, --warmup, --trace-moe and --cpu-moe-f32 require non-interactive CUDA run");
