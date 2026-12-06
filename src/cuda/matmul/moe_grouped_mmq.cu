@@ -1,6 +1,8 @@
 #include "moe_grouped_mmq.cuh"
 #include "moe_window_mmq.h"
 #include "nvfp4_sm120.cuh"
+#include "../epilogue/epilogue_common.cuh"
+#include "../epilogue/q8_1_store.cuh"
 #include "fusionrt/cuda_kernels.h"
 
 #include <algorithm>
@@ -8,6 +10,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 
 namespace fusionrt::cuda_ops {
 namespace {
@@ -72,18 +75,60 @@ __global__ void k_plan_moe_tiles(int* counts, int* offsets, MoeExpertTile* tiles
 
 __global__ void k_sum_moe_routes(const float* projected, const float* weights, const int32_t* ids,
                                  const int32_t* map, float* out, int rows, int hidden, int top_k,
-                                 int experts, int first, int slots) {
+                                 int experts, int first, int slots, int first_column, int width, bool add_output) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= rows * hidden) return;
-    const int token = i / hidden, column = i % hidden;
+    if (i >= rows * width) return;
+    const int token = i / width, column = i % width;
     const int64_t start = static_cast<int64_t>(token) * top_k;
     float sum = 0.0f;
     for (int k = 0; k < top_k; ++k) {
         const auto route = start + k;
         if (resident_slot(ids[route], map, experts, first, slots) >= 0)
-            sum = fmaf(weights[route], projected[route * hidden + column], sum);
+            sum = fmaf(weights[route], projected[route * width + column], sum);
     }
-    out[i] = sum;
+    auto& value = out[static_cast<int64_t>(token) * hidden + first_column + column];
+    value = add_output ? sum + value : sum;
+}
+
+__device__ int task_route(int row, int first_task, const MoeExpertTile* tiles, const int* total,
+                           const int32_t* order) {
+    const int task = first_task + row / kMoeChunkTileRows;
+    if (task >= *total) return -1;
+    const auto tile = tiles[task];
+    const int local = row % kMoeChunkTileRows;
+    return local < tile.count ? order[tile.first + local] : -1;
+}
+
+__global__ void k_pack_moe_wave(const float* x, BlockQ8_1* packed, int hidden, int top_k,
+                                int first_task, const MoeExpertTile* tiles, const int* total,
+                                const int32_t* order) {
+    const int row = blockIdx.x;
+    const int route = task_route(row, first_task, tiles, total, order);
+    if (route < 0) return;
+    const auto* source = reinterpret_cast<const float4*>(x + static_cast<int64_t>(route / top_k) * hidden);
+    auto* output = packed + static_cast<int64_t>(row) * (hidden / 32);
+    for (int column = threadIdx.x; column < hidden / 4; column += blockDim.x)
+        store_q8_1x4(source[column], output + column / 8);
+}
+
+template<bool Gelu>
+__global__ void k_quantize_gate_panel(const float* gate_up, BlockQ8_1* activated,
+                                      const int32_t* ids, int experts, int rows, int inter, int first_column,
+                                      int width, int first_task, const MoeExpertTile* tiles, const int* total,
+                                      const int32_t* order) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int vectors = width / 4;
+    const int row = i / vectors, column = (i % vectors) * 4;
+    if (row >= rows) return;
+    const int route = first_task >= 0 ? task_route(row, first_task, tiles, total, order)
+        : (ids[row] >= 0 && ids[row] < experts ? row : -1);
+    if (route < 0) return;
+    const auto* panel = gate_up + static_cast<int64_t>(row) * 2 * width + column;
+    const auto g = *reinterpret_cast<const float4*>(panel);
+    const auto u = *reinterpret_cast<const float4*>(panel + width);
+    store_q8_1x4(make_float4(gated_activation<Gelu>(g.x, u.x), gated_activation<Gelu>(g.y, u.y),
+                             gated_activation<Gelu>(g.z, u.z), gated_activation<Gelu>(g.w, u.w)),
+               activated + static_cast<int64_t>(route) * (inter / 32) + (first_column + column) / 32);
 }
 
 auto grouped_workspace(int rows, int hidden, int inter, int routes, int slots, int capacity) {
@@ -100,18 +145,19 @@ auto grouped_workspace(int rows, int hidden, int inter, int routes, int slots, i
     };
 }
 
-int tile_capacity(int routes, int slots) {
-    return static_cast<int>(std::min<int64_t>(routes, int64_t{routes / kMoeTileRows} + slots));
+int tile_capacity(int routes, int slots, int tile_rows = kMoeTileRows) {
+    return static_cast<int>(std::min<int64_t>(routes, int64_t{routes / tile_rows} + slots));
 }
 
-bool fits(const CudaArena& arena, const std::array<Tensor, 9>& work) {
+template<size_t Size>
+std::optional<size_t> workspace_end(const CudaArena& arena, const std::array<Tensor, Size>& work) {
     auto offset = arena.used();
     for (const auto& t : work) {
         offset = fusionrt::detail::checked_align_up(offset, size_t{256});
-        if (offset > arena.capacity() || t.nbytes() > arena.capacity() - offset) return false;
+        if (offset > arena.capacity() || t.nbytes() > arena.capacity() - offset) return std::nullopt;
         offset += t.nbytes();
     }
-    return true;
+    return offset;
 }
 
 }  // namespace
@@ -129,7 +175,7 @@ bool moe_grouped_mmq_fits(const CudaArena& arena, int rows, int hidden, int inte
     const int routes = rows * top_k;
     const int capacity = tile_capacity(routes, slots);
     if (int64_t{capacity} * ((std::max<int64_t>(hidden, 2LL * inter) - 1) / 64 + 1) > INT_MAX) return false;
-    return fits(arena, grouped_workspace(rows, hidden, inter, routes, slots, capacity));
+    return workspace_end(arena, grouped_workspace(rows, hidden, inter, routes, slots, capacity)).has_value();
 }
 
 static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* route_weights,
@@ -276,8 +322,147 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
     launch_mmq_expert_tiles(activated.ptr<BlockQ8_1>(), down, projected.ptr<float>(), tasks, sizes,
                             capacity, indices, 1, hidden, stream, locations, window ? window->down : nullptr);
     k_sum_moe_routes<<<(rows * hidden + 255) / 256, 256, 0, stream>>>(projected.ptr<float>(), route_weights,
-        ids, expert_to_slot, output, rows, hidden, top_k, experts, first_slot, slots);
+        ids, expert_to_slot, output, rows, hidden, top_k, experts, first_slot, slots, 0, hidden, false);
     return true;
+}
+
+MoeWindowChunk reserve_moe_window_chunk(CudaArena& arena, const Tensor& staging, int rows, int hidden, int inter,
+                                        int top_k, int experts, int row_tile) {
+    if (rows <= 0 || rows > 65535 || row_tile < kMoeChunkTileRows ||
+        hidden <= 0 || hidden % 32 || inter <= 0 || inter % 32 || top_k <= 0 ||
+        experts < top_k || rows > (INT_MAX - 255) / std::max<int64_t>(hidden, top_k * 32LL))
+        return {};
+
+    const int routes = rows * top_k;
+    const int capacity = tile_capacity(routes, experts, kMoeChunkTileRows);
+    std::array live{
+        Tensor::make_contiguous({routes}, DType::I32, Backend::CUDA),
+        Tensor::make_contiguous({capacity, static_cast<int64_t>(sizeof(MoeExpertTile) / sizeof(int))}, DType::I32, Backend::CUDA),
+        Tensor::make_contiguous({1}, DType::I32, Backend::CUDA),
+        Tensor::make_contiguous({routes, inter}, DType::Q8_1, Backend::CUDA),
+    };
+    const auto end = workspace_end(arena, live);
+    if (!end) return {};
+    const auto start = fusionrt::detail::checked_align_up(*end, size_t{256});
+    // Leave room for two ordinary activation row tiles. This also keeps the
+    // long-chunk path from consuming the last free bytes of the shared arena.
+    const size_t reserve = static_cast<size_t>(row_tile) * hidden * 2 * sizeof(float) + 512;
+    const size_t free_bytes = start <= arena.capacity() ? arena.capacity() - start : 0;
+    const size_t workspace = free_bytes > reserve ? free_bytes - reserve : 0;
+    const size_t reusable = staging.data ? staging.nbytes() : 0;
+    const size_t fp32_column = static_cast<size_t>(routes) * sizeof(float);
+    int down_columns = 2 * kMoeMmqColumns;
+    while (down_columns > 0 && fp32_column * down_columns > std::max(workspace, reusable)) down_columns /= 2;
+    down_columns = std::min(hidden, down_columns);
+
+    const size_t qx_stride = row_nbytes(DType::Q8_1, hidden);
+    const size_t qx_bytes = qx_stride * static_cast<size_t>(rows);
+    int gate_columns = std::min(inter, kMoeMmqColumns);
+    int wave_tiles = 0;
+    if (qx_bytes + 2 * fp32_column * gate_columns > workspace) {
+        gate_columns = 32;
+        if (qx_bytes + 2 * fp32_column * gate_columns > workspace) {
+            // Process consecutive tiles from the chunk-wide expert plan, not
+            // input row slices. No expert plan or weight window is recreated.
+            const size_t wave_tile_bytes = static_cast<size_t>(kMoeChunkTileRows) *
+                (qx_stride + 64 * sizeof(float));
+            wave_tiles = static_cast<int>(std::min<size_t>(row_tile / kMoeChunkTileRows, workspace / wave_tile_bytes));
+            gate_columns = 0;
+            if (wave_tiles != 0) {
+                const size_t wave_rows = static_cast<size_t>(wave_tiles) * kMoeChunkTileRows;
+                const auto product_row_bytes = std::max(workspace - wave_rows * qx_stride, reusable) / wave_rows;
+                const auto columns = std::min<size_t>(inter, product_row_bytes / (2 * sizeof(float)));
+                gate_columns = static_cast<int>(columns / 32 * 32);
+            }
+        }
+    }
+    // The plan's counters and offsets are transient and obey the same budget.
+    if (down_columns < 8 || gate_columns == 0 ||
+        static_cast<size_t>(experts) * 2 * sizeof(int) + 256 > workspace) return {};
+    for (auto& t : live) t.data = arena.alloc(t.nbytes());
+    auto& [order, tiles, total, activated] = live;
+    return {order, tiles, total, activated, staging, capacity, gate_columns, down_columns, wave_tiles};
+}
+
+void moe_window_chunk_gate(const MoeWindowChunk& chunk, const float* x, const int32_t* ids,
+                            const Tensor& gate, const Tensor& up, const MoeWindowBank& window,
+                            int rows, int hidden, int inter, int top_k, int experts, bool geglu,
+                            CudaArena& arena, cudaStream_t stream) {
+    const int routes = rows * top_k;
+    const auto* tasks = chunk.tiles.ptr<MoeExpertTile>();
+    const auto* order = chunk.order.ptr<int32_t>();
+    const auto* total = chunk.tile_count.ptr<int>();
+    constexpr int threads = 256;
+    {
+        auto rewind = arena.scoped_rewind();
+        const size_t bytes = static_cast<size_t>(experts) * sizeof(int);
+        auto* counts = static_cast<int*>(arena.alloc(bytes));
+        auto* offsets = static_cast<int*>(arena.alloc(bytes));
+        const int blocks = (routes + threads - 1) / threads;
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(counts, 0, bytes, stream));
+        k_bin_moe_routes<false><<<blocks, threads, 0, stream>>>(
+            ids, nullptr, counts, nullptr, nullptr, routes, experts, 0, experts);
+        k_plan_moe_tiles<kMoeChunkTileRows><<<1, plan_warps * 32, 0, stream>>>(
+            counts, offsets, chunk.tiles.ptr<MoeExpertTile>(), chunk.tile_count.ptr<int>(), experts);
+        k_bin_moe_routes<true><<<blocks, threads, 0, stream>>>(
+            ids, nullptr, counts, offsets, chunk.order.ptr<int32_t>(), routes, experts, 0, experts);
+    }
+    auto rewind = arena.scoped_rewind();
+    const bool compact = chunk.wave_tiles != 0;
+    const int tile_step = compact ? chunk.wave_tiles : chunk.capacity;
+    const int packed_rows = compact ? tile_step * kMoeChunkTileRows : rows;
+    const int panel_rows = compact ? packed_rows : routes;
+    auto* packed = static_cast<BlockQ8_1*>(arena.alloc(static_cast<size_t>(packed_rows) * row_nbytes(DType::Q8_1, hidden)));
+    const size_t product_bytes = static_cast<size_t>(panel_rows) * 2 * chunk.gate_columns * sizeof(float);
+    auto* product = product_bytes <= chunk.staging.nbytes() && chunk.staging.data
+        ? chunk.staging.ptr<float>() : static_cast<float*>(arena.alloc(product_bytes));
+    if (!compact) quantize_x_q8_1(x, nullptr, nullptr, nullptr, packed, rows, hidden, 0.0f, stream);
+    for (int tile = 0; tile < chunk.capacity; tile += tile_step) {
+        const int task_count = std::min(tile_step, chunk.capacity - tile);
+        const int first_task = compact ? tile : -1;
+        const int active_rows = compact ? task_count * kMoeChunkTileRows : routes;
+        if (compact)
+            k_pack_moe_wave<<<active_rows, 128, 0, stream>>>(x, packed, hidden, top_k, tile, tasks, total, order);
+
+        for (int column = 0; column < inter; column += chunk.gate_columns) {
+            const int width = std::min(chunk.gate_columns, inter - column);
+            launch_mmq_expert_panel(packed, gate, product, tasks, total, task_count, order, top_k,
+                                    2 * width, column, width, stream, window.locations, window.gate, first_task);
+            launch_mmq_expert_panel(packed, up.data ? up : gate, product + width, tasks, total, task_count, order, top_k,
+                                    2 * width, up.data ? column : inter + column, width, stream, window.locations,
+                                    up.data ? window.up : window.gate, first_task);
+            const int blocks = (active_rows * (width / 4) + threads - 1) / threads;
+            if (geglu)
+                k_quantize_gate_panel<true><<<blocks, threads, 0, stream>>>(product, chunk.activated.ptr<BlockQ8_1>(),
+                    ids, experts, active_rows, inter, column, width, first_task, tasks, total, order);
+            else
+                k_quantize_gate_panel<false><<<blocks, threads, 0, stream>>>(product, chunk.activated.ptr<BlockQ8_1>(),
+                    ids, experts, active_rows, inter, column, width, first_task, tasks, total, order);
+        }
+    }
+    FUSIONRT_CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_window_chunk_down(const MoeWindowChunk& chunk, const int32_t* ids, const float* route_weights,
+                            const Tensor& down, const MoeWindowBank& window, float* output,
+                            int rows, int hidden, int top_k, int experts, bool add_output,
+                            CudaArena& arena, cudaStream_t stream) {
+    auto rewind = arena.scoped_rewind();
+    const size_t product_bytes = static_cast<size_t>(rows) * top_k * chunk.down_columns * sizeof(float);
+    auto* product = product_bytes <= chunk.staging.nbytes() && chunk.staging.data
+        ? chunk.staging.ptr<float>() : static_cast<float*>(arena.alloc(product_bytes));
+    constexpr int threads = 256;
+    // Each stripe consumes distinct weight rows. Sum in routing-rank order,
+    // not expert order, to keep the original FP32 accumulation.
+    for (int column = 0; column < hidden; column += chunk.down_columns) {
+        const int width = std::min(chunk.down_columns, hidden - column);
+        launch_mmq_expert_panel(chunk.activated.ptr<BlockQ8_1>(), down, product, chunk.tiles.ptr<MoeExpertTile>(),
+            chunk.tile_count.ptr<int>(), chunk.capacity, chunk.order.ptr<int32_t>(), 1, width, column, width,
+            stream, window.locations, window.down);
+        k_sum_moe_routes<<<(rows * width + threads - 1) / threads, threads, 0, stream>>>(
+            product, route_weights, ids, nullptr, output, rows, hidden, top_k, experts, 0, experts, column, width, add_output);
+    }
+    FUSIONRT_CUDA_CHECK(cudaGetLastError());
 }
 
 bool moe_grouped_mmq_f32(const float* x, const int32_t* ids, const float* route_weights,

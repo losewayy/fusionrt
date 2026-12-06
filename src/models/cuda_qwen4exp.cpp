@@ -1132,6 +1132,8 @@ void execute_qwen4exp_trunk_cuda(
                 moe.forward_prefill_cuda(ctx, moe_io, M, use_fused, q4l.moe_index, route_pos, true);
                 return;
             }
+            // Attention no longer uses block_out; both paths use the same stream.
+            if (moe.try_prefill_expert_chunk(ctx, mixed, block_out, M, sub_cap, use_fused, route_pos)) return;
             CudaMoePrefillTile tile;
             for (int row = 0; row < M; row += sub_cap) {
                 const int rows = std::min(sub_cap, M - row);

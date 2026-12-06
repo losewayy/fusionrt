@@ -796,6 +796,136 @@ void vision_linear_cuda(CudaContext& ctx, const Tensor& input, const Tensor& wei
 
 }  // namespace model_io
 
+namespace {
+
+bool supports_grouped_moe(const Tensor& w) {
+    return !w.hadamard_block && supports_cuda_mmq_prefill(w.dtype);
+}
+
+void route_moe(CudaContext& ctx, const CudaSparseMoELayer& layer, const Tensor& input, Tensor& logits,
+               Tensor& indices, Tensor& weights, int rows, float coreset_top_p) {
+    const auto stream = ctx.stream();
+    const auto& cfg = layer.cfg;
+    const int E = cfg.num_experts, K = cfg.top_k;
+    auto* ids = indices.ptr<int32_t>();
+    auto* probs = weights.ptr<float>();
+    cuda_ops::linear_f32(input.ptr<float>(), layer.router_w.ptr<float>(), logits.ptr<float>(),
+                         rows, E, cfg.hidden_size, stream);
+    if (coreset_top_p > 0.0f) {
+        cuda_ops::moe_topk_router_f32(logits.ptr<float>(), ids, probs, E, K, false, stream,
+                                     nullptr, false, 1.0f, 1, 1, rows);
+        cuda_ops::moe_coreset_mask_f32(logits.ptr<float>(), ids, probs, rows, E, K, coreset_top_p, stream);
+    }
+    cuda_ops::moe_topk_router_f32(logits.ptr<float>(), ids, probs,
+        E, K, cfg.norm_topk_prob, stream, layer.router_bias.ptr<float>(), cfg.sigmoid_router,
+        cfg.expert_weights_scale, cfg.expert_groups, cfg.expert_groups_used, rows);
+    if (layer.down_scale.data)
+        cuda_ops::scale_moe_routes_f32(probs, ids, layer.down_scale.ptr<float>(), rows * K, stream);
+    if (coreset_top_p > 0.0f)
+        cuda_ops::moe_skip_zero_routes(ids, probs, rows * K, stream);
+}
+
+void run_shared_expert(CudaContext& ctx, const CudaSparseMoELayer& layer, const Tensor& input,
+                       Tensor& output, int rows, bool use_fused, bool accumulate, const Tensor* staging = nullptr) {
+    auto scratch = ctx.scratch_arena().scoped_rewind();
+    const auto stream = ctx.stream();
+    const int H = layer.cfg.hidden_size, width = layer.cfg.shared_intermediate_size;
+    const size_t gate_bytes = static_cast<size_t>(rows) * 2 * width * sizeof(float);
+    Tensor sh_gu = staging && staging->data && gate_bytes <= staging->nbytes()
+        ? Tensor::make_contiguous({rows, 2 * width}, DType::F32, Backend::CUDA, staging->data)
+        : cuda_scratch(ctx, {rows, 2 * width});
+    dispatch_linear(ctx, input.ptr<float>(), layer.shared_gate_up_w, sh_gu.ptr<float>(),
+                    rows, 2 * width, H, use_fused);
+    Tensor sh_act = cuda_scratch(ctx, {rows, width});
+    cuda_ops::swiglu_interleaved_f32(sh_gu.ptr<float>(), sh_act.ptr<float>(), rows, width, stream);
+    Tensor sh_down = accumulate ? cuda_scratch(ctx, {rows, H}) : output;
+    Tensor shared_logits;
+    if (layer.shared_gate_w.data) {
+        shared_logits = cuda_scratch(ctx, {rows});
+        // Read the input before the down projection if the epilogue is in place.
+        cuda_ops::linear_f32(input.ptr<float>(), layer.shared_gate_w.ptr<float>(),
+                            shared_logits.ptr<float>(), rows, 1, H, stream);
+    }
+    dispatch_linear(ctx, sh_act.ptr<float>(), layer.shared_down_w, sh_down.ptr<float>(),
+                    rows, H, width, use_fused);
+    if (shared_logits.data)
+        cuda_ops::apply_row_sigmoid_gate_f32(sh_down.ptr<float>(), shared_logits.ptr<float>(), rows, H, stream);
+    if (accumulate)
+        cuda_ops::add_residual_f32(output.ptr<float>(), sh_down.ptr<float>(), output.ptr<float>(), rows * H, stream);
+}
+
+}  // namespace
+
+bool CudaSparseMoELayer::try_prefill_expert_chunk(CudaContext& ctx, Tensor& activations, const Tensor& staging,
+                                                 int rows, int row_tile, bool use_fused, int route_pos) const {
+    const int H = cfg.hidden_size, I = cfg.intermediate_size, E = cfg.num_experts, K = cfg.top_k;
+    auto* pool = global_pool.get();
+    const int minimum = cuda_mmq_prefill_min_rows(ctx);
+    if (!use_fused || row_tile < minimum || rows <= row_tile ||
+        (rows % row_tile && rows % row_tile < minimum) || route_pos >= 0 || ctx.moe_timing ||
+        !pool || !pool->shared_prefill || !pool->prefill_covers_layer(pool_layer_index) ||
+        pool->prefill_restore_failed || pool->l1_slots <= 0 || cfg.gpu_resident_experts <= 0 ||
+        norm_w.data || router_scale.data || gate_scale.data || up_scale.data || borrowed_gate_up_w.data ||
+        !supports_grouped_moe(gpu_gate_up_w) || !supports_grouped_moe(gpu_down_w) ||
+        (gpu_up_w.data && !supports_grouped_moe(gpu_up_w)))
+        return false;
+
+    auto& arena = ctx.scratch_arena();
+    auto rewind = arena.scoped_rewind();
+    Tensor ids = Tensor::make_contiguous({rows, K}, DType::I32, Backend::CUDA);
+    Tensor weights = Tensor::make_contiguous({rows, K}, DType::F32, Backend::CUDA);
+    for (auto* t : {&ids, &weights}) {
+        const auto start = detail::checked_align_up(arena.used(), size_t{256});
+        if (start > arena.capacity() || t->nbytes() > arena.capacity() - start) return false;
+        t->data = arena.alloc(t->nbytes());
+    }
+    const auto chunk = cuda_ops::reserve_moe_window_chunk(arena, staging, rows, H, I, K, E, row_tile);
+    if (!chunk.capacity) return false;
+    // The router and shared expert still use the exact original row tiles.
+    // Keep room for the largest projection's activation workspace, too.
+    const int64_t width = cfg.has_shared_expert ? cfg.shared_intermediate_size : 0;
+    const size_t tile_bytes = static_cast<size_t>(row_tile) * sizeof(float) *
+        std::max<int64_t>(E, 3 * width + 1 + std::max<int64_t>(width, H)) + 1024;
+    if (tile_bytes > arena.capacity() - arena.used()) return false;
+
+    const auto stream = ctx.stream();
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+    if (capture != cudaStreamCaptureStatusNone) return false;
+
+    for (int row = 0; row < rows; row += row_tile) {
+        const int count = std::min(row_tile, rows - row);
+        auto tile_scratch = arena.scoped_rewind();
+        auto logits = cuda_scratch(ctx, {count, E});
+        auto tile_ids = ids.slice_dim0(row, count);
+        auto tile_weights = weights.slice_dim0(row, count);
+        route_moe(ctx, *this, activations.slice_dim0(row, count), logits, tile_ids, tile_weights, count, 0.0f);
+    }
+    const int parity = pool->shared_prefill->prepare(*this, stream);
+    pool->record_prefill_routes_async(pool_layer_index, ids.ptr<int32_t>(), rows * K, stream);
+    const auto window = pool->shared_prefill->bank(*this, parity);
+    cuda_ops::moe_window_chunk_gate(chunk, activations.ptr<float>(), ids.ptr<int32_t>(),
+        gpu_gate_up_w, gpu_up_w, window, rows, H, I, K, E, geglu, arena, stream);
+    // The routed experts only need their gated activations from here on.
+    // Let the shared expert seed the final output in the original input buffer.
+    if (cfg.has_shared_expert) {
+        for (int row = 0; row < rows; row += row_tile) {
+            const int count = std::min(row_tile, rows - row);
+            auto tile = activations.slice_dim0(row, count);
+            run_shared_expert(ctx, *this, tile, tile, count, use_fused, false, &staging);
+        }
+    }
+    cuda_ops::moe_window_chunk_down(chunk, ids.ptr<int32_t>(), weights.ptr<float>(), gpu_down_w, window,
+        activations.ptr<float>(), rows, H, K, E, cfg.has_shared_expert, arena, stream);
+    pool->shared_prefill->retire(*this, parity, stream);
+    if (auto* counters = ctx.moe_route_counters) {
+        // As with the original zero-D2H window path, individual hits aren't read back.
+        counters->total += int64_t{rows} * K;
+        counters->pcie += int64_t{rows} * K;
+    }
+    return true;
+}
+
 void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out, int M, bool use_fused,
                                              int moe_index, int route_pos) const {
     forward_prefill_cuda(ctx, x_in_out, M, use_fused, moe_index, route_pos, true);
@@ -882,9 +1012,6 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         FUSIONRT_CUDA_CHECK(cudaEventDestroy(b));
         acc += dt;
     };
-    const auto supports_group = [](const Tensor& w) {
-        return !w.hadamard_block && supports_cuda_mmq_prefill(w.dtype);
-    };
     const bool group_hot = allow_grouped && use_fused && M >= batch_min &&
         H % 32 == 0 && I % 32 == 0 && !gate_scale.data && !up_scale.data;
     bool allow_device_grouping = group_hot && (!capturing || device_routing);
@@ -947,25 +1074,11 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                               M, H, cfg.rms_norm_eps, stream);
     }
     Tensor logits = cuda_scratch(ctx, {M, E});
-    cuda_ops::linear_f32(router_input.ptr<float>(), router_w.ptr<float>(), logits.ptr<float>(), M, E, H, stream);
     if (!cold_experts || async_ring_eligible) {
         topk_idx = cuda_scratch(ctx, {M, K}, DType::I32);
         topk_w = cuda_scratch(ctx, {M, K});
     }
-    if (coreset_top_p > 0.0f) {
-        cuda_ops::moe_topk_router_f32(logits.ptr<float>(), topk_idx.ptr<int>(), topk_w.ptr<float>(),
-            E, K, false, stream, nullptr, false, 1.0f, 1, 1, M);
-        cuda_ops::moe_coreset_mask_f32(logits.ptr<float>(), topk_idx.ptr<int>(), topk_w.ptr<float>(),
-            M, E, K, coreset_top_p, stream);
-    }
-    cuda_ops::moe_topk_router_f32(logits.ptr<float>(), topk_idx.ptr<int>(), topk_w.ptr<float>(),
-        E, K, cfg.norm_topk_prob, stream, router_bias.ptr<float>(), cfg.sigmoid_router,
-        cfg.expert_weights_scale, cfg.expert_groups, cfg.expert_groups_used, M);
-    if (down_scale.data)
-        cuda_ops::scale_moe_routes_f32(topk_w.ptr<float>(), topk_idx.ptr<int>(),
-                                       down_scale.ptr<float>(), M * K, stream);
-    if (coreset_top_p > 0.0f)
-        cuda_ops::moe_skip_zero_routes(topk_idx.ptr<int32_t>(), topk_w.ptr<float>(), M * K, stream);
+    route_moe(ctx, *this, router_input, logits, topk_idx, topk_w, M, coreset_top_p);
 
     float* host_x = nullptr;
     float* host_out = nullptr;
@@ -1090,8 +1203,8 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         };
         int last_grouped_batch = 0;
         const auto run_grouped = [&](const Tensor& gate, const Tensor& up, const Tensor& down, Tensor& out, int first) {
-            if (!allow_device_grouping || !supports_group(gate) || !supports_group(down) ||
-                (up.data && !supports_group(up))) return false;
+            if (!allow_device_grouping || !supports_grouped_moe(gate) || !supports_grouped_moe(down) ||
+                (up.data && !supports_grouped_moe(up))) return false;
             int batch = M;
             const auto launch = [&](int begin, int count) {
                 const auto row = static_cast<size_t>(begin);
@@ -1159,21 +1272,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
 
     if (cfg.has_shared_expert) {
         wall_call(l_sh_w, s_msp.sh_ms, [&]() {
-            auto shared_scratch = arena.scoped_rewind();
-            const int width = cfg.shared_intermediate_size;
-            Tensor sh_gu = cuda_scratch(ctx, {M, 2 * width});
-            dispatch_linear(ctx, x_norm.ptr<float>(), shared_gate_up_w, sh_gu.ptr<float>(), M, 2 * width, H, use_fused);
-            Tensor sh_act = cuda_scratch(ctx, {M, width});
-            cuda_ops::swiglu_interleaved_f32(sh_gu.ptr<float>(), sh_act.ptr<float>(), M, width, stream);
-            Tensor sh_down = gpu_E ? cuda_scratch(ctx, {M, H}) : moe_out;
-            dispatch_linear(ctx, sh_act.ptr<float>(), shared_down_w, sh_down.ptr<float>(), M, H, width, use_fused);
-            if (shared_gate_w.data) {
-                Tensor shared_logits = cuda_scratch(ctx, {M});
-                cuda_ops::linear_f32(x_norm.ptr<float>(), shared_gate_w.ptr<float>(), shared_logits.ptr<float>(), M, 1, H, stream);
-                cuda_ops::apply_row_sigmoid_gate_f32(sh_down.ptr<float>(), shared_logits.ptr<float>(), M, H, stream);
-            }
-            if (gpu_E)
-                cuda_ops::add_residual_f32(moe_out.ptr<float>(), sh_down.ptr<float>(), moe_out.ptr<float>(), M * H, stream);
+            run_shared_expert(ctx, *this, x_norm, moe_out, M, use_fused, gpu_E > 0);
         });
     }
     const auto t_moe_post = moe_subprof ? Clock::now() : Clock::time_point{};

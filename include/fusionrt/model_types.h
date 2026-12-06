@@ -432,6 +432,9 @@ struct CudaSparseMoELayer {
                               int moe_index, int route_pos, bool allow_grouped, MoeTraceWork* observation = nullptr,
                               bool device_routing = false, float coreset_top_p = 0.0f,
                               CudaMoePrefillTile* tile = nullptr) const;
+    bool try_prefill_expert_chunk(CudaContext& ctx, Tensor& activations, const Tensor& staging,
+                                  int rows, int row_tile,
+                                  bool use_fused, int route_pos) const;
 };
 #endif
 

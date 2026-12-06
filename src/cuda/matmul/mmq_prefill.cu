@@ -596,16 +596,18 @@ void k_mmq_q8_1_iq2_s_reuse(const BlockQ8_1* x, const W* w, float* y, int M, int
     mmq_q8_1_block<W, 256, 128, 2, 4, 8, 1>(x, w, y, M, N, K);
 }
 
-template<class W, bool Window>
+template<class W, int BM, int BN, int WM, bool Window>
 __global__ __launch_bounds__(128)
 void k_mmq_expert_tiles(const BlockQ8_1* x, const W* w, float* y, const MoeExpertTile* tiles,
                         const int* tile_count, const int32_t* order, int N, int K,
                         int input_divisor, int output_stride, int columns,
-                        const int32_t* locations, const W* window) {
-    constexpr int BM = kMoeTileRows, BN = 64, WN = 2, BK = 4, WM = 1;
-    using Storage = MmqBuffers<W, BM, BN, BK>;
+                        const int32_t* locations, const W* window, int first_column, int width, int first_task) {
+    constexpr int WN = 2, BK = 4;
+    constexpr int stages = sizeof(MmqBuffers<W, BM, BN, BK>) <= 48 * 1024 ? 2 : 1;
+    using Storage = MmqBuffers<W, BM, BN, BK, stages>;
     static_assert(sizeof(Storage) <= 48 * 1024);
-    const int task = blockIdx.x / columns;
+    const int local_task = blockIdx.x / columns;
+    const int task = local_task + max(first_task, 0);
     if (task >= *tile_count) return;
     const auto tile = tiles[task];
     const int n0 = (blockIdx.x % columns) * BN;
@@ -618,10 +620,19 @@ void k_mmq_expert_tiles(const BlockQ8_1* x, const W* w, float* y, const MoeExper
             slot = ~slot;
         }
     }
-    const auto* weight = bank + static_cast<int64_t>(slot) * N * (K / WeightTileCodec<W>::block_size);
+    const int weight_stride = K / WeightTileCodec<W>::block_size;
+    const auto* weight = bank + (static_cast<int64_t>(slot) * N + first_column) * weight_stride;
     __shared__ Storage storage;
-    mmq_q8_1_tile<W, BM, BN, WN, BK, WM>(x, weight, y, tile.count, N, K, 0, n0, storage,
-        false, nullptr, 0, 0, order + tile.first, input_divisor, output_stride);
+    const int32_t* row_order = order + tile.first;
+    if (first_task >= 0) {
+        // A compact gate wave already laid out the input in task order.
+        const int64_t row = static_cast<int64_t>(local_task) * BM;
+        x += row * (K / 32);
+        y += row * output_stride;
+        row_order = nullptr;
+    }
+    mmq_q8_1_tile<W, BM, BN, WN, BK, WM, false, stages>(x, weight, y, tile.count, width, K, 0, n0, storage,
+        false, nullptr, 0, 0, row_order, input_divisor, output_stride);
 }
 
 template <typename W, int BM, int BN, int WN, int BK, int WM, int Stages, bool ExpandQ4 = false>
@@ -1074,20 +1085,29 @@ __global__ void k_q5_ka_gemv(const void* x, const BlockQ5_KA* w, float* y, int N
 
 }  // namespace
 
-void launch_mmq_expert_tiles(const BlockQ8_1* x, const Tensor& w, float* y, const MoeExpertTile* tiles,
-                            const int* tile_count, int capacity, const int32_t* order,
-                            int divisor, int stride, cudaStream_t stream,
-                            const int32_t* locations, const void* window) {
+template<int BM, bool WindowOnly>
+static void launch_expert_mmq(const BlockQ8_1* x, const Tensor& w, float* y, const MoeExpertTile* tiles,
+                              const int* tile_count, int capacity, const int32_t* order,
+                              int divisor, int stride, int first_column, int width, cudaStream_t stream,
+                              const int32_t* locations, const void* window, int first_task) {
     const int n = static_cast<int>(w.shape[1]), k = static_cast<int>(w.shape[2]);
-    const int columns = (n - 1) / 64 + 1;
     const auto launch = [&]<class W> {
-        if (locations)
-            k_mmq_expert_tiles<W, true><<<capacity * columns, 128, 0, stream>>>(
+        const auto launch_bank = [&]<bool Window, int BN, int WM> {
+            constexpr int threads = (BM / (WM * 16)) * (BN / 16) * 32;
+            const int columns = (width - 1) / BN + 1;
+            k_mmq_expert_tiles<W, BM, BN, WM, Window><<<capacity * columns, threads, 0, stream>>>(
                 x, w.ptr<W>(), y, tiles, tile_count, order, n, k, divisor, stride, columns,
-                locations, static_cast<const W*>(window));
-        else
-            k_mmq_expert_tiles<W, false><<<capacity * columns, 128, 0, stream>>>(
-                x, w.ptr<W>(), y, tiles, tile_count, order, n, k, divisor, stride, columns, nullptr, nullptr);
+                locations, static_cast<const W*>(window), first_column, width, first_task);
+        };
+        if constexpr (WindowOnly) {
+            if (width <= 16) launch_bank.template operator()<true, 16, 2>();
+            else if (width <= 32) launch_bank.template operator()<true, 32, 4>();
+            else launch_bank.template operator()<true, kMoeMmqColumns, 4>();
+        } else if (locations) {
+            launch_bank.template operator()<true, kMoeMmqColumns, 1>();
+        } else {
+            launch_bank.template operator()<false, kMoeMmqColumns, 1>();
+        }
     };
     switch (w.dtype) {
 #define FUSIONRT_MMQ_EXPERT(type, block, stem, alignment, wide) \
@@ -1100,6 +1120,22 @@ void launch_mmq_expert_tiles(const BlockQ8_1* x, const Tensor& w, float* y, cons
             else throw std::invalid_argument("Unsupported indexed expert MMQ dtype");
         });
     }
+}
+
+void launch_mmq_expert_tiles(const BlockQ8_1* x, const Tensor& w, float* y, const MoeExpertTile* tiles,
+                            const int* tile_count, int capacity, const int32_t* order,
+                            int divisor, int stride, cudaStream_t stream,
+                            const int32_t* locations, const void* window) {
+    launch_expert_mmq<kMoeTileRows, false>(x, w, y, tiles, tile_count, capacity, order, divisor, stride,
+        0, static_cast<int>(w.shape[1]), stream, locations, window, -1);
+}
+
+void launch_mmq_expert_panel(const BlockQ8_1* x, const Tensor& w, float* y, const MoeExpertTile* tiles,
+                             const int* tile_count, int capacity, const int32_t* order,
+                             int divisor, int stride, int first_column, int width, cudaStream_t stream,
+                             const int32_t* locations, const void* window, int first_task) {
+    launch_expert_mmq<kMoeChunkTileRows, true>(x, w, y, tiles, tile_count, capacity, order, divisor, stride,
+        first_column, width, stream, locations, window, first_task);
 }
 
 namespace matmul {

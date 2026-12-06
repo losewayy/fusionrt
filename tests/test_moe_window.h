@@ -122,7 +122,7 @@ void test_cuda_moe_window(CudaContext& ctx) {
     // A signed window map must select the same expert even when neither bank
     // is in logical order. Give every expert distinct weights.
     {
-        constexpr int M = 33;
+        constexpr int M = 211;
         const auto permute_rows = [&](HostTensor weight) {
             const auto bytes = row_nbytes(weight.desc.dtype, weight.desc.shape[2]);
             const auto per_expert = weight.bytes().size() / E;
@@ -147,7 +147,8 @@ void test_cuda_moe_window(CudaContext& ctx) {
             return ctx.upload(bank, false);
         };
 
-        const auto [x, w, idx, input] = upload_routes(M, K, 3);
+        auto [x, w, idx, input] = upload_routes(M, K, 3);
+        idx.data<int32_t>()[M * K - 1] = -1;
         const auto dx = ctx.upload(x, false), dw = ctx.upload(w, false), di = ctx.upload(idx, false);
         const auto dl = ctx.upload(locations, false);
         const std::array full{ctx.upload(logical[0], false), ctx.upload(logical[1], false), ctx.upload(logical[2], false)};
@@ -156,15 +157,43 @@ void test_cuda_moe_window(CudaContext& ctx) {
         auto& arena = ctx.scratch_arena();
         auto rewind = arena.scoped_rewind();
         const auto expected = cuda_scratch(ctx, {M, H}), actual = cuda_scratch(ctx, {M, H});
+        const cuda_ops::MoeWindowBank bank{dl.ptr<int32_t>(), window[0].data, window[1].data, window[2].data};
         if (!cuda_ops::moe_grouped_mmq_f32(dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(), nullptr,
                 full[0], full[1], full[2], expected.ptr<float>(), M, H, I, K, E, false, arena, ctx.stream(), 0) ||
             !cuda_ops::moe_grouped_window_mmq_f32(dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(),
-                fixed[0], fixed[1], fixed[2], {dl.ptr<int32_t>(), window[0].data, window[1].data, window[2].data},
-                actual.ptr<float>(), M, H, I, K, E, false, arena, ctx.stream()))
+                fixed[0], fixed[1], fixed[2], bank, actual.ptr<float>(), M, H, I, K, E, false, arena, ctx.stream()))
             throw std::runtime_error("Shared MoE MMQ declined a valid signed location table");
         const auto reference = ctx.download(expected), result = ctx.download(actual);
         if (!std::ranges::equal(reference.bytes(), result.bytes()))
             throw std::runtime_error("Shared MoE MMQ changed output when experts moved between banks");
+
+        // Exercise both a full activation pack and compact waves with a narrow
+        // down panel. Neither may change the original summation or its addend.
+        cuda_ops::add_residual_f32(expected.ptr<float>(), dx.ptr<float>(), expected.ptr<float>(), M * H, ctx.stream());
+        const auto with_addend = ctx.download(expected);
+        constexpr int row_tile = 64;
+        const size_t route_bytes = M * K * (sizeof(int32_t) + row_nbytes(DType::Q8_1, I));
+        const size_t reserved_bytes = 2 * row_tile * H * sizeof(float) + 512;
+        const size_t gate_wave_bytes = row_tile * (row_nbytes(DType::Q8_1, H) + 2 * 32 * sizeof(float));
+        CudaArena bounded;
+        bounded.init(route_bytes + reserved_bytes + gate_wave_bytes + 4 * 256);
+        const auto staging = cuda_scratch(ctx, {M, K * 16});
+        for (auto* scratch : {&arena, &bounded}) {
+            auto scope = scratch->scoped_rewind();
+            const auto chunk = cuda_ops::reserve_moe_window_chunk(*scratch, staging, M, H, I, K, E, row_tile);
+            if (!chunk.capacity || (scratch == &bounded ? chunk.wave_tiles == 0 || chunk.down_columns != 16
+                                                       : chunk.wave_tiles != 0))
+                throw std::runtime_error("Expected distinct full and bounded MoE chunk plans");
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(actual.ptr(), dx.ptr(), dx.nbytes(),
+                                               cudaMemcpyDeviceToDevice, ctx.stream()));
+            cuda_ops::moe_window_chunk_gate(chunk, dx.ptr<float>(), di.ptr<int32_t>(), fixed[0], fixed[1],
+                bank, M, H, I, K, E, false, *scratch, ctx.stream());
+            cuda_ops::moe_window_chunk_down(chunk, di.ptr<int32_t>(), dw.ptr<float>(), fixed[2], bank,
+                actual.ptr<float>(), M, H, K, E, true, *scratch, ctx.stream());
+            const auto chunked = ctx.download(actual);
+            if (!std::ranges::equal(with_addend.bytes(), chunked.bytes()))
+                throw std::runtime_error("Whole-chunk MoE differs from grouped MMQ in route-rank order");
+        }
     }
     std::cout << "  [PASS] Grouped MMQ exact parity with permuted resident and streamed banks\n";
 
