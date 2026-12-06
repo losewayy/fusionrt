@@ -1,5 +1,6 @@
 #include "cuda_executor.h"
 #include "cuda_moe_pool.h"
+#include "cuda_shared_expert_prefill.h"
 #include "multimodal_positions.h"
 #include "cuda_ir.h"
 #include "cuda_qwen4exp.h"
@@ -452,45 +453,24 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     auto& pa = prof_acc();
 
     const int end = start_pos + count;
-    struct PrefillPoolGuard {
-        CudaContext& ctx;
-        const std::vector<std::shared_ptr<CudaMoePool>>& pools;
-        bool active = false;
-        PrefillPoolGuard(CudaContext& c, const std::vector<std::shared_ptr<CudaMoePool>>& p, int total_tokens,
-                         bool enable)
-            : ctx(c), pools(p), active(enable && !p.empty()) {
-            if (active) {
-                const char* pe = std::getenv("FUSIONRT_PREFILL_PROFILE");
-                const bool pprof = pe && pe[0] == '1';
-                const auto t0 = pprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                for (const auto& pool : pools) pool->begin_prefill(ctx, total_tokens);
-                if (pprof) {
-                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                    std::cerr << "[PP_GUARD begin M=" << total_tokens << "] " << ms << "ms\n";
-                }
-            }
-        }
-        ~PrefillPoolGuard() {
-            if (active) {
-                const char* pe = std::getenv("FUSIONRT_PREFILL_PROFILE");
-                const bool pprof = pe && pe[0] == '1';
-                const auto t0 = pprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                for (const auto& pool : pools) pool->end_prefill(ctx);
-                if (pprof) {
-                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                    std::cerr << "[PP_GUARD end] " << ms << "ms\n";
-                }
-            }
-        }
-        PrefillPoolGuard(const PrefillPoolGuard&) = delete;
-        PrefillPoolGuard& operator=(const PrefillPoolGuard&) = delete;
-    };
-    const PrefillPoolGuard prefill_pool_guard(ctx, weights_.moe_pools(), count,
-        count >= 256 && !ctx.moe_route_trace && (!cancel || !cancel->load(std::memory_order_relaxed)));
+    CudaExpertPrefillPhase prefill_pool_guard(ctx, weights_.moe_pools());
+    const bool allow_prefill_windows = count >= 256 && !ctx.moe_route_trace &&
+        (!cancel || !cancel->load(std::memory_order_relaxed));
+    std::span<const CudaSparseMoELayer> ordered_layers;
+    if (allow_prefill_windows && use_fused && !prefix && !ws.prefill_tail && weights_.moe_pools().size() > 1) {
+        // The eager graph must visit the complete routed layer sequence once
+        // per chunk. A graph segment or reordered graph cannot borrow it.
+        const auto& routed = weights_.moe_layers();
+        size_t seen = 0;
+        const bool ordered_ir = q4_enabled || (std::ranges::all_of(ir.nodes, [&](const auto& node) {
+            return !node.alive || node.op != OpKind::MOE_FFN_BLOCK || node.layer_index == static_cast<int>(seen++);
+        }) && seen == routed.size());
+        if (ordered_ir) ordered_layers = routed;
+    }
     // Keep the nearest page boundaries and space earlier ones further apart, plus any pinned prefix anchor.
     // When elastic PCIe streaming is active, avoid splitting the tail into 4 extra chunks that each re-stream L2.
     constexpr std::array full_page_offsets{15, 7, 3, 1, 0};
-    const bool lean_checkpoints = prefill_pool_guard.active && inputs_embeds.empty();
+    const bool lean_checkpoints = allow_prefill_windows && !weights_.moe_pools().empty() && inputs_embeds.empty();
     size_t next_checkpoint = lean_checkpoints ? (full_page_offsets.size() - 1) : 0;
     const auto safe_boundary = [&](int pos) {
         for (const auto& span : inputs_embeds) {
@@ -506,33 +486,57 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     // covers it when chat replay changes the prompt's trailing text/template.
     const int image_end = inputs_embeds.empty() ? 0 :
         start_pos + inputs_embeds.back().start + static_cast<int>(inputs_embeds.back().rows.shape[0]);
-    const auto checkpoint_after = [&](int position) {
+    const auto checkpoint_after = [&](int position, size_t& cursor) {
         if (!save_prefix_checkpoints) return end;
         int extra = end;
         if (prefix_anchor_tokens > position) extra = std::min(extra, prefix_anchor_tokens);
         if (image_end > position && image_end > last_page_boundary) extra = std::min(extra, image_end);
-        while (next_checkpoint < full_page_offsets.size()) {
-            const int boundary = safe_boundary(last_page_boundary - full_page_offsets[next_checkpoint] * kKvPageTokens);
+        while (cursor < full_page_offsets.size()) {
+            const int boundary = safe_boundary(last_page_boundary - full_page_offsets[cursor] * kKvPageTokens);
             if (boundary <= position || (lean_checkpoints && (end - boundary) <= kKvPageTokens)) {
-                ++next_checkpoint;
+                ++cursor;
                 continue;
             }
             if (extra < boundary) return extra;
-            ++next_checkpoint;
+            ++cursor;
             return boundary;
         }
         return extra;
     };
-    int checkpoint = checkpoint_after(start_pos);
-    for (int begin = 0; begin < count;) {
-        if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
+    const auto rows_before = [&](int begin, int boundary) {
         const int position = start_pos + begin;
-        int rows = std::min(capacity, std::min(end, checkpoint) - position);
+        int rows = std::min(capacity, std::min(end, boundary) - position);
         if (bounds.data) for (const auto& span : inputs_embeds) {
             if (!span.bidirectional || span.start < begin || span.start >= begin + rows) continue;
             const int span_end = span.start + static_cast<int>(span.rows.shape[0]);
             if (span_end > begin + rows) rows = span.start == begin ? span_end - begin : span.start - begin;
         }
+        return rows;
+    };
+    int checkpoint = checkpoint_after(start_pos, next_checkpoint);
+    if (!ordered_layers.empty()) {
+        // A borrowed tail cannot dispatch indexed GEMV with the original
+        // resident map. Keep the old path for short chunks or layer tails:
+        // substituting grouped MMQ changes their numerical reduction.
+        const int minimum = cuda_mmq_prefill_min_rows(ctx);
+        size_t cursor = next_checkpoint;
+        int boundary = checkpoint;
+        for (int begin = 0; begin < count;) {
+            const int rows = rows_before(begin, boundary);
+            const int tile = q4_enabled && rows > kMoePrefillUntiledRows ? kMoePrefillLayerTileRows : rows;
+            if (tile < minimum || (rows % tile && rows % tile < minimum)) {
+                ordered_layers = {};
+                break;
+            }
+            begin += rows;
+            if (start_pos + begin == boundary && boundary < end) boundary = checkpoint_after(boundary, cursor);
+        }
+    }
+    prefill_pool_guard.enter(count, allow_prefill_windows, ordered_layers);
+    for (int begin = 0; begin < count;) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
+        const int position = start_pos + begin;
+        const int rows = rows_before(begin, checkpoint);
         const int* image_mask = nullptr;
         if (bounds.data) {
             std::fill_n(image_bounds.begin(), 2 * rows, -1);
@@ -549,7 +553,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                 static_cast<size_t>(2 * rows) * sizeof(int), cudaMemcpyHostToDevice, ctx.stream()));
         }
         const bool last = begin + rows == count;
-        for (const auto& pool : weights_.moe_pools()) pool->set_prefill_has_more_chunks(!last);
+        prefill_pool_guard.begin_chunk(!last);
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.ptr(), token_ids + begin, rows * sizeof(int32_t),
                                             cudaMemcpyHostToDevice, ctx.stream()));
         embed_tokens(ctx, weights_.embeddings(), ids, hidden, rows, H, weights_.config().embed_scale);
@@ -624,7 +628,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         begin += rows;
         if (position + rows == checkpoint && checkpoint < end) {
             save_prefix_checkpoint(ctx, checkpoint, nullptr, checkpoint == prefix_anchor_tokens);
-            checkpoint = checkpoint_after(checkpoint);
+            checkpoint = checkpoint_after(checkpoint, next_checkpoint);
         }
         if (pa.enabled) {
             std::cerr << "[PROF prefill M=" << rows << " ubatch=" << rows << " pos=" << position << "] x16=" << pa.x16_ms << "ms w16=" << pa.w16_ms
@@ -633,6 +637,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                       << "ms lm=" << pa.lm_ms << "ms\n";
         }
     }
+    prefill_pool_guard.finish();
     if (rows_pruned) *rows_pruned = ws.prefill_rows_pruned;
 }
 

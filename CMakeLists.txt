@@ -268,6 +268,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/models/cuda_dispatch.cpp
         src/models/cuda_moe_pool.cpp
         src/models/cuda_expert_cache.cpp
+        src/models/cuda_shared_expert_prefill.cpp
         src/models/cuda_moe_window.cpp
         src/models/cuda_loader.cpp
         src/models/cuda_placement.cpp

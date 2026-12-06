@@ -5,6 +5,10 @@
 #include "../src/cuda/matmul/mxfp4_scale.h"
 #include "fusionrt/repack.h"
 
+#ifdef FUSIONRT_ENABLE_CUDA
+#include "../src/cuda/matmul/moe_window_mmq.h"
+#endif
+
 namespace fusionrt::test {
 
 // Packed blocks and expected FP32 fingerprints from the ggml reference decoder.

@@ -1,0 +1,105 @@
+#pragma once
+
+#include "../cuda/matmul/moe_window_mmq.h"
+
+#include <array>
+#include <condition_variable>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <thread>
+#include <type_traits>
+#include <vector>
+
+namespace fusionrt {
+
+struct CudaMoePool;
+struct CudaSparseMoELayer;
+
+// One request borrows a tail from a single resident pool. Every routed layer
+// keeps its other resident weights in place and streams only its complement.
+class CudaSharedExpertPrefill {
+public:
+    static std::unique_ptr<CudaSharedExpertPrefill> plan(
+        CudaContext&, std::span<const std::shared_ptr<CudaMoePool>>,
+        std::span<const CudaSparseMoELayer> ordered_layers);
+    ~CudaSharedExpertPrefill();
+
+    void start();
+    void begin_chunk(bool has_next);
+    int prepare(const CudaSparseMoELayer&, cudaStream_t);
+    cuda_ops::MoeWindowBank bank(const CudaSparseMoELayer&, int index) const;
+    void retire(const CudaSparseMoELayer&, int index, cudaStream_t);
+    void finish();
+
+    int retained_slots(const CudaMoePool&) const;
+    // Restore the same target the per-pool planner chose, but move weights
+    // that are still live on the device without uploading them again.
+    void reuse_resident(CudaMoePool&, std::span<const int32_t> target,
+                        std::span<uint8_t> keep, cudaStream_t) const;
+
+private:
+    explicit CudaSharedExpertPrefill(CudaContext& ctx) : ctx_(ctx) {}
+
+    struct Layer {
+        const CudaSparseMoELayer* weights;
+        int32_t* host_locations = nullptr;
+        int32_t* device_locations = nullptr;
+    };
+    struct Window {
+        std::array<uint8_t*, 3> planes{};
+        std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, decltype(&cudaEventDestroy)>
+            ready{nullptr, cudaEventDestroy}, used{nullptr, cudaEventDestroy};
+    };
+
+    bool choose_donor(std::span<const std::shared_ptr<CudaMoePool>>);
+    std::array<size_t, 3> cold_bytes(const CudaMoePool&, size_t borrowed) const;
+    const Layer& current_layer(const CudaSparseMoELayer&) const;
+    void open_stream();
+    void issue_uploads();
+    void upload_layer(size_t job);
+    void stop_issuer();
+
+    CudaContext& ctx_;
+    CudaMoePool* donor_ = nullptr;
+    int donor_cutoff_ = 0;
+    std::array<size_t, 3> plane_bytes_{};
+    std::vector<Layer> layers_;
+    std::array<Window, 2> windows_;
+    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, decltype(&cudaStreamDestroy)>
+        copy_{nullptr, cudaStreamDestroy};
+    std::thread issuer_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    size_t consumed_ = 0;
+    size_t submitted_ = 0;
+    size_t reserved_ = 0;
+    std::exception_ptr failure_;
+    bool stopping_ = false;
+    bool started_ = false;
+    bool drained_ = false;
+};
+
+// Owns the pool transition and drains the shared issuer before any pool
+// restores its Decode slots, including when Prefill is cancelled.
+class CudaExpertPrefillPhase {
+public:
+    CudaExpertPrefillPhase(CudaContext& ctx, std::span<const std::shared_ptr<CudaMoePool>> pools)
+        : ctx_(ctx), pools_(pools) {}
+    ~CudaExpertPrefillPhase();
+    CudaExpertPrefillPhase(const CudaExpertPrefillPhase&) = delete;
+    CudaExpertPrefillPhase& operator=(const CudaExpertPrefillPhase&) = delete;
+
+    void enter(int tokens, bool enable, std::span<const CudaSparseMoELayer> ordered_layers);
+    void begin_chunk(bool has_next);
+    void finish();
+
+private:
+    CudaContext& ctx_;
+    std::span<const std::shared_ptr<CudaMoePool>> pools_;
+    std::unique_ptr<CudaSharedExpertPrefill> shared_;
+    size_t opened_ = 0;
+};
+
+}  // namespace fusionrt

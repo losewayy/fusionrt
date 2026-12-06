@@ -2,6 +2,7 @@
 #include "cuda_profile.h"
 #include "cuda_moe_pool.h"
 #include "cuda_moe_prefill.h"
+#include "cuda_shared_expert_prefill.h"
 #include "cuda_moe_window.h"
 #include "../cuda/epilogue/elementwise_ops.h"
 #include "../cuda/sequence/block_diffusion.h"
@@ -850,6 +851,8 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     }
     auto* timing = ctx.moe_timing && moe_index >= 0 ? &ctx.moe_timing->layer(moe_index) : nullptr;
     auto* pool = global_pool.get();
+    if (pool && pool->prefill_restore_failed)
+        throw std::runtime_error("Could not restore CUDA MoE residency; reload the model");
     const int slot_count = pool ? pool->l1_slots : base;
     cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
     FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
@@ -888,6 +891,9 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     bool grouped_base = false, grouped_borrowed = false;
     const bool elastic_prefill = pool && pool->prefill_covers_layer(pool_layer_index) && !capturing &&
         !admit && route_pos < 0;
+    auto* shared_prefill = pool ? pool->shared_prefill : nullptr;
+    if (shared_prefill && (!elastic_prefill || !allow_grouped || !use_fused))
+        throw std::logic_error("Shared MoE prefill cannot use the resident-only dispatch");
     auto* moe_window = ctx.moe_window();
     const bool window_pool = !elastic_prefill && cold_experts && moe_window && moe_window->enabled();
     const size_t cold_stride = (!elastic_prefill && allow_grouped && use_fused)
@@ -1047,8 +1053,13 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                 elastic_ring_parity = tile->window;
                 elastic_ring_prepared = true;
             } else {
-                elastic_ring_prepared = pool->prepare_prefill_layer(pool_layer_index, stream, elastic_ring_parity,
-                                                                    true, pool->prefill_has_more_chunks);
+                if (shared_prefill) {
+                    elastic_ring_parity = shared_prefill->prepare(*this, stream);
+                    elastic_ring_prepared = true;
+                } else {
+                    elastic_ring_prepared = pool->prepare_prefill_layer(pool_layer_index, stream, elastic_ring_parity,
+                                                                        true, pool->prefill_has_more_chunks);
+                }
                 if (tile) tile->window = elastic_ring_parity;
             }
             if (elastic_ring_prepared) {
@@ -1084,6 +1095,12 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             int batch = M;
             const auto launch = [&](int begin, int count) {
                 const auto row = static_cast<size_t>(begin);
+                if (shared_prefill) {
+                    return cuda_ops::moe_grouped_window_mmq_f32(x_norm.ptr<float>() + row * H,
+                        topk_idx.ptr<int32_t>() + row * K, topk_w.ptr<float>() + row * K, gate, up, down,
+                        shared_prefill->bank(*this, elastic_ring_parity), out.ptr<float>() + row * H,
+                        count, H, I, K, E, geglu, arena, stream);
+                }
                 return cuda_ops::moe_grouped_mmq_f32(x_norm.ptr<float>() + row * H, topk_idx.ptr<int32_t>() + row * K,
                     topk_w.ptr<float>() + row * K, d_expert_to_slot.ptr<int32_t>(), gate, up, down,
                     out.ptr<float>() + row * H, count, H, I, K, E, geglu, arena, stream, first);
@@ -1105,8 +1122,10 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             wall_call(l_grp_w, s_msp.grp_ms, [&]() {
                 grouped_base = run_grouped(gpu_gate_up_w, gpu_up_w, gpu_down_w, moe_out, 0);
                 base_batch = grouped_base ? last_grouped_batch : 0;
-                if (!grouped_base)
+                if (!grouped_base) {
+                    if (shared_prefill) throw std::runtime_error("Shared MoE window has no compatible grouped MMQ tile");
                     run_hot(gpu_gate_up_w, gpu_up_w, gpu_down_w, moe_out, 0, slot_count, topk_idx.ptr<int32_t>());
+                }
             });
         }
         if (borrowed) {
@@ -1131,7 +1150,9 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         }
         if (elastic_ring_prepared && elastic_ring_parity >= 0) {
             wall_call(l_done_w, s_msp.done_ms, [&]() {
-                if (!tile || tile->last) pool->record_prefill_layer_done(elastic_ring_parity, stream);
+                if (tile && !tile->last) return;
+                if (shared_prefill) shared_prefill->retire(*this, elastic_ring_parity, stream);
+                else pool->record_prefill_layer_done(elastic_ring_parity, stream);
             });
         }
     }
@@ -1291,7 +1312,9 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             FUSIONRT_CUDA_CHECK(cudaMemsetAsync(moe_out.ptr(), 0, moe_out.nbytes(), stream));
         }
     } else if (timing) timing->hot += M * K;
-    const int telemetry_slots = elastic_ring_prepared ? pool->borrower.plan().borrow_begin : slot_count;
+    int telemetry_slots = slot_count;
+    if (elastic_ring_prepared)
+        telemetry_slots = shared_prefill ? shared_prefill->retained_slots(*pool) : pool->borrower.plan().borrow_begin;
     if (observed) {
         if (host_indices) {
             if (!cold_experts || full_window || elastic_ring_prepared) ctx.await_moe_input_ready(input_doorbell_seq);

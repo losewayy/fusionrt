@@ -596,11 +596,12 @@ void k_mmq_q8_1_iq2_s_reuse(const BlockQ8_1* x, const W* w, float* y, int M, int
     mmq_q8_1_block<W, 256, 128, 2, 4, 8, 1>(x, w, y, M, N, K);
 }
 
-template<class W>
+template<class W, bool Window>
 __global__ __launch_bounds__(128)
 void k_mmq_expert_tiles(const BlockQ8_1* x, const W* w, float* y, const MoeExpertTile* tiles,
                         const int* tile_count, const int32_t* order, int N, int K,
-                        int input_divisor, int output_stride, int columns) {
+                        int input_divisor, int output_stride, int columns,
+                        const int32_t* locations, const W* window) {
     constexpr int BM = kMoeTileRows, BN = 64, WN = 2, BK = 4, WM = 1;
     using Storage = MmqBuffers<W, BM, BN, BK>;
     static_assert(sizeof(Storage) <= 48 * 1024);
@@ -608,7 +609,16 @@ void k_mmq_expert_tiles(const BlockQ8_1* x, const W* w, float* y, const MoeExper
     if (task >= *tile_count) return;
     const auto tile = tiles[task];
     const int n0 = (blockIdx.x % columns) * BN;
-    const auto* weight = w + static_cast<int64_t>(tile.slot) * N * (K / WeightTileCodec<W>::block_size);
+    const W* bank = w;
+    int slot = tile.slot;
+    if constexpr (Window) {
+        slot = locations[slot];
+        if (slot < 0) {
+            bank = window;
+            slot = ~slot;
+        }
+    }
+    const auto* weight = bank + static_cast<int64_t>(slot) * N * (K / WeightTileCodec<W>::block_size);
     __shared__ Storage storage;
     mmq_q8_1_tile<W, BM, BN, WN, BK, WM>(x, weight, y, tile.count, N, K, 0, n0, storage,
         false, nullptr, 0, 0, order + tile.first, input_divisor, output_stride);
@@ -1066,12 +1076,18 @@ __global__ void k_q5_ka_gemv(const void* x, const BlockQ5_KA* w, float* y, int N
 
 void launch_mmq_expert_tiles(const BlockQ8_1* x, const Tensor& w, float* y, const MoeExpertTile* tiles,
                             const int* tile_count, int capacity, const int32_t* order,
-                            int divisor, int stride, cudaStream_t stream) {
+                            int divisor, int stride, cudaStream_t stream,
+                            const int32_t* locations, const void* window) {
     const int n = static_cast<int>(w.shape[1]), k = static_cast<int>(w.shape[2]);
     const int columns = (n - 1) / 64 + 1;
     const auto launch = [&]<class W> {
-        k_mmq_expert_tiles<W><<<capacity * columns, 128, 0, stream>>>(
-            x, w.ptr<W>(), y, tiles, tile_count, order, n, k, divisor, stride, columns);
+        if (locations)
+            k_mmq_expert_tiles<W, true><<<capacity * columns, 128, 0, stream>>>(
+                x, w.ptr<W>(), y, tiles, tile_count, order, n, k, divisor, stride, columns,
+                locations, static_cast<const W*>(window));
+        else
+            k_mmq_expert_tiles<W, false><<<capacity * columns, 128, 0, stream>>>(
+                x, w.ptr<W>(), y, tiles, tile_count, order, n, k, divisor, stride, columns, nullptr, nullptr);
     };
     switch (w.dtype) {
 #define FUSIONRT_MMQ_EXPERT(type, block, stem, alignment, wide) \

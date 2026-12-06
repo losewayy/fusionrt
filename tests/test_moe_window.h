@@ -119,6 +119,55 @@ void test_cuda_moe_window(CudaContext& ctx) {
     }
     std::cout << "  [PASS] MoE dual-window prefill parity (FP32 rel-L2 and bitwise vs legacy)\n";
 
+    // A signed window map must select the same expert even when neither bank
+    // is in logical order. Give every expert distinct weights.
+    {
+        constexpr int M = 33;
+        const auto permute_rows = [&](HostTensor weight) {
+            const auto bytes = row_nbytes(weight.desc.dtype, weight.desc.shape[2]);
+            const auto per_expert = weight.bytes().size() / E;
+            for (int e = 0; e < E; ++e) {
+                auto* start = weight.storage.data() + e * per_expert;
+                std::rotate(start, start + e * bytes, start + per_expert);
+            }
+            return weight;
+        };
+        const std::array logical{permute_rows(gate), permute_rows(up), permute_rows(down)};
+        constexpr std::array<int, E / 2> hot{6, 0, 7, 2}, cold{5, 1, 4, 3};
+        HostTensor locations({E}, DType::I32);
+        for (size_t i = 0; i < hot.size(); ++i) {
+            locations.data<int32_t>()[hot[i]] = static_cast<int32_t>(i);
+            locations.data<int32_t>()[cold[i]] = ~static_cast<int32_t>(i);
+        }
+        const auto upload_bank = [&](const HostTensor& weight, const auto& order) {
+            const size_t stride = weight.bytes().size() / E;
+            HostTensor bank({static_cast<int64_t>(order.size()), weight.desc.shape[1], weight.desc.shape[2]}, weight.desc.dtype);
+            for (size_t i = 0; i < order.size(); ++i)
+                std::memcpy(bank.storage.data() + i * stride, weight.bytes().data() + order[i] * stride, stride);
+            return ctx.upload(bank, false);
+        };
+
+        const auto [x, w, idx, input] = upload_routes(M, K, 3);
+        const auto dx = ctx.upload(x, false), dw = ctx.upload(w, false), di = ctx.upload(idx, false);
+        const auto dl = ctx.upload(locations, false);
+        const std::array full{ctx.upload(logical[0], false), ctx.upload(logical[1], false), ctx.upload(logical[2], false)};
+        const std::array fixed{upload_bank(logical[0], hot), upload_bank(logical[1], hot), upload_bank(logical[2], hot)};
+        const std::array window{upload_bank(logical[0], cold), upload_bank(logical[1], cold), upload_bank(logical[2], cold)};
+        auto& arena = ctx.scratch_arena();
+        auto rewind = arena.scoped_rewind();
+        const auto expected = cuda_scratch(ctx, {M, H}), actual = cuda_scratch(ctx, {M, H});
+        if (!cuda_ops::moe_grouped_mmq_f32(dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(), nullptr,
+                full[0], full[1], full[2], expected.ptr<float>(), M, H, I, K, E, false, arena, ctx.stream(), 0) ||
+            !cuda_ops::moe_grouped_window_mmq_f32(dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(),
+                fixed[0], fixed[1], fixed[2], {dl.ptr<int32_t>(), window[0].data, window[1].data, window[2].data},
+                actual.ptr<float>(), M, H, I, K, E, false, arena, ctx.stream()))
+            throw std::runtime_error("Shared MoE MMQ declined a valid signed location table");
+        const auto reference = ctx.download(expected), result = ctx.download(actual);
+        if (!std::ranges::equal(reference.bytes(), result.bytes()))
+            throw std::runtime_error("Shared MoE MMQ changed output when experts moved between banks");
+    }
+    std::cout << "  [PASS] Grouped MMQ exact parity with permuted resident and streamed banks\n";
+
     // --- Single-window degradation and partial coverage with CPU complement ---
     for (const int slots : {E, 3}) {
         constexpr int M = 48;

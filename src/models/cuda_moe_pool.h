@@ -21,6 +21,7 @@
 namespace fusionrt {
 
 struct CpuMoeL2Slabs;
+class CudaSharedExpertPrefill;
 
 // Shared cross-layer L1 GPU pool for a compatibility equivalence class of MoE
 // layers (identical expert tensor geometry and quant codecs). Layers in the pool
@@ -95,6 +96,8 @@ struct CudaMoePool {
 
     // Elastic prefill double-buffered streaming state over borrowed L1 tail
     bool prefill_active = false;
+    bool prefill_restore_failed = false;
+    CudaSharedExpertPrefill* shared_prefill = nullptr;  // request-owned until end_prefill
     bool prefill_warmed = false;
     int ring_slots = 0;
     int ring_cursor = 0;
@@ -205,11 +208,11 @@ struct CudaMoePool {
     void stop_prefill_issuer();
     void prefill_issuer_loop();
     void set_prefill_has_more_chunks(bool more) { prefill_has_more_chunks = more; }
-    void begin_prefill(CudaContext& ctx, int total_tokens);
+    void begin_prefill(CudaContext& ctx, int total_tokens, CudaSharedExpertPrefill* shared = nullptr);
     bool prefill_covers_layer(int pool_layer) const {
-        return prefill_active && pool_layer >= 0 &&
-               static_cast<size_t>(pool_layer) < prefill_layer_ok.size() &&
-               prefill_layer_ok[static_cast<size_t>(pool_layer)] != 0;
+        if (!prefill_active || pool_layer < 0 || static_cast<size_t>(pool_layer) >= layers.size()) return false;
+        return shared_prefill || (static_cast<size_t>(pool_layer) < prefill_layer_ok.size() &&
+                                 prefill_layer_ok[static_cast<size_t>(pool_layer)] != 0);
     }
     void enqueue_prefill_ring(int pool_layer, int parity);
     bool prepare_prefill_layer(int pool_layer, cudaStream_t stream, int& out_parity, bool prefetch_next, bool has_more_chunks);

@@ -1,4 +1,5 @@
 #include "cuda_moe_pool.h"
+#include "cuda_shared_expert_prefill.h"
 #include "expert_store.h"
 #include "cuda_profile.h"
 #include "../core/cpu_moe.h"
@@ -688,7 +689,8 @@ int full_prefill_borrow_slots(const CudaMoePool& pool, int windows) {
 
 }  // namespace
 
-void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens) {
+void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens, CudaSharedExpertPrefill* shared) {
+    if (prefill_restore_failed) throw std::runtime_error("Could not restore CUDA MoE residency; reload the model");
     if (prefill_active || l1_slots < 4 || layers.empty() || !prefill_pinned_maps[0] || !prefill_pinned_maps[1])
         return;
     finish_async_step(ctx, ctx.stream(), true);
@@ -714,9 +716,11 @@ void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens) {
                           << "l1_slots=" << l1_slots << " layers=" << layers.size() << '\n';
                 return;
             }
-            std::clog << "MoE readonly prefill: single-window GPU streaming "
-                      << "l1_slots=" << l1_slots << " window_slots=" << single_slots
-                      << " layers=" << layers.size() << '\n';
+            if (!shared) {
+                std::clog << "MoE readonly prefill: single-window GPU streaming "
+                          << "l1_slots=" << l1_slots << " window_slots=" << single_slots
+                          << " layers=" << layers.size() << '\n';
+            }
         }
     } else if (!borrower.enter_prefill(total_tokens, ideal_frac)) {
         return;
@@ -726,6 +730,7 @@ void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens) {
     const int windows = plan.window_count();
     ring_slots = plan.rings[0].slots();
     prefill_active = true;
+    shared_prefill = shared;
     prefill_warmed = false;
     ring_cursor = 0;
     ring_queued_layer = -1;
@@ -808,6 +813,9 @@ void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens) {
             }
         }
     }
+    // Keep the per-pool warm target and route histogram, not its upload
+    // schedule, when the request uses windows shared across pools.
+    if (shared_prefill) return;
     prefill_missing_experts.assign(n, {});
     prefill_layer_ok.assign(n, 0);
 
@@ -1052,6 +1060,8 @@ void CudaMoePool::record_prefill_routes_async(int pool_layer, const int32_t* d_t
 
 void CudaMoePool::end_prefill(CudaContext& ctx) {
     if (!prefill_active) return;
+    auto* shared = std::exchange(shared_prefill, nullptr);
+    if (shared) prefill_restore_failed = true;
     {
         std::unique_lock<std::mutex> lk(prefill_mu_);
         prefill_cv_.wait(lk, [&]() {
@@ -1111,6 +1121,7 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
         }
     }
 
+    if (shared) shared->reuse_resident(*this, target_resident, keep_slot, swap_stream);
     // Upload only slots that changed or were overwritten by the prefill rings, batched over swap_stream.
     if (disjoint_l2) {
         const size_t total_gids = n * static_cast<size_t>(E);
@@ -1344,6 +1355,7 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
         }
     }
     FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(swap_stream));
+    prefill_restore_failed = false;
     prefill_active = false;
     prefill_warmed = false;
     decode_ticks = 0;
