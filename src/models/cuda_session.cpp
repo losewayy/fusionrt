@@ -264,7 +264,7 @@ void CudaSessionManager::sleep_idle(CudaContext& ctx, std::span<CudaSparseMoELay
             host->mtp_hidden_bytes = src.mtp_hidden_bytes;
             uint8_t* dst = nullptr;
             const bool pin_allowed = pinned + bytes <= host_pinned_budget_bytes_;
-            const auto alloc = pin_allowed ? cudaMallocHost(reinterpret_cast<void**>(&dst), bytes)
+            const auto alloc = pin_allowed ? cuda_host_alloc(reinterpret_cast<void**>(&dst), bytes)
                                            : cudaErrorMemoryAllocation;
             if (alloc == cudaErrorMemoryAllocation) {
                 (void)cudaGetLastError();
@@ -833,7 +833,7 @@ void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, cons
         // Pinned checkpoints stay within the pinned ceiling; the overflow uses
         // pageable memory instead of silently dropping the snapshot.
         const bool pin_allowed = host_bytes_used().second + snapshot_bytes <= host_pinned_budget_bytes_;
-        const auto host_alloc = pin_allowed ? cudaMallocHost(reinterpret_cast<void**>(&host_dst), snapshot_bytes)
+        const auto host_alloc = pin_allowed ? cuda_host_alloc(reinterpret_cast<void**>(&host_dst), snapshot_bytes)
                                             : cudaErrorMemoryAllocation;
         if (host_alloc == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();

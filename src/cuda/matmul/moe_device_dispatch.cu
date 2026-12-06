@@ -1,4 +1,5 @@
 #include "moe_device_dispatch.cuh"
+#include "fusionrt/cuda_host_memory.h"
 
 #include <cuda_runtime.h>
 
@@ -199,7 +200,7 @@ void MoeDeviceDispatchState::release() {
     if (d_miss_weights_) cudaFree(d_miss_weights_);
     if (d_hit_count_) cudaFree(d_hit_count_);
     if (d_miss_count_) cudaFree(d_miss_count_);
-    if (host_bell_) cudaFreeHost(host_bell_);
+    if (host_bell_) cuda_host_free(host_bell_);
     d_slot_map_ = nullptr;
     d_hit_tokens_ = nullptr;
     d_hit_slots_ = nullptr;
@@ -242,12 +243,12 @@ bool MoeDeviceDispatchState::init(int total_experts, int experts_per_layer, int 
     if (alloc_ok) {
         void* host = nullptr;
         void* device = nullptr;
-        if (cuda_ok(cudaHostAlloc(&host, sizeof(MoeDoorbell), cudaHostAllocMapped | cudaHostAllocPortable)) &&
+        if (cuda_ok(cuda_host_alloc(&host, sizeof(MoeDoorbell), cudaHostAllocMapped | cudaHostAllocPortable)) &&
             cuda_ok(cudaHostGetDevicePointer(&device, host, 0))) {
             host_bell_ = static_cast<MoeDoorbell*>(host);
             device_bell_ = static_cast<MoeDoorbell*>(device);
         } else {
-            if (host) cudaFreeHost(host);
+            if (host) cuda_host_free(host);
             release();
             return false;
         }
@@ -368,10 +369,10 @@ void MoeAsyncRingState::set_abort() {
 
 void MoeAsyncRingState::release() {
     set_abort();
-    if (host_meta_) cudaFreeHost(host_meta_);
-    if (host_x_in_) cudaFreeHost(host_x_in_);
-    if (host_cpu_out_) cudaFreeHost(host_cpu_out_);
-    if (host_abort_) cudaFreeHost(host_abort_);
+    if (host_meta_) cuda_host_free(host_meta_);
+    if (host_x_in_) cuda_host_free(host_x_in_);
+    if (host_cpu_out_) cuda_host_free(host_cpu_out_);
+    if (host_abort_) cuda_host_free(host_abort_);
     if (d_layer_seq_) cudaFree(d_layer_seq_);
     if (d_layer_miss_) cudaFree(d_layer_miss_);
     host_meta_ = dev_meta_ = nullptr;
@@ -394,7 +395,7 @@ bool MoeAsyncRingState::init(int num_layers, int hidden, int max_k, cudaStream_t
     const size_t meta_bytes = static_cast<size_t>(num_layers_) * sizeof(MoeAsyncSlotMeta);
     const size_t vec_bytes = static_cast<size_t>(num_layers_) * kMoeAsyncMaxM * static_cast<size_t>(hidden_) * sizeof(float);
     auto alloc_mapped = [](void** h, void** d, size_t bytes) {
-        return cuda_ok(cudaHostAlloc(h, bytes, cudaHostAllocMapped | cudaHostAllocPortable)) &&
+        return cuda_ok(cuda_host_alloc(h, bytes, cudaHostAllocMapped | cudaHostAllocPortable)) &&
                cuda_ok(cudaHostGetDevicePointer(d, *h, 0));
     };
     void *hm = nullptr, *dm = nullptr, *hx = nullptr, *dx = nullptr, *ho = nullptr, *d_o = nullptr, *ha = nullptr, *da = nullptr;
@@ -404,10 +405,10 @@ bool MoeAsyncRingState::init(int num_layers, int hidden, int max_k, cudaStream_t
         !alloc_mapped(&ha, &da, sizeof(uint32_t)) ||
         !cuda_ok(cudaMalloc(&d_layer_seq_, static_cast<size_t>(num_layers_) * sizeof(uint32_t))) ||
         !cuda_ok(cudaMalloc(&d_layer_miss_, static_cast<size_t>(num_layers_) * sizeof(int32_t)))) {
-        if (hm) cudaFreeHost(hm);
-        if (hx) cudaFreeHost(hx);
-        if (ho) cudaFreeHost(ho);
-        if (ha) cudaFreeHost(ha);
+        if (hm) cuda_host_free(hm);
+        if (hx) cuda_host_free(hx);
+        if (ho) cuda_host_free(ho);
+        if (ha) cuda_host_free(ha);
         release();
         return false;
     }

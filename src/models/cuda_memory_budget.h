@@ -96,6 +96,34 @@ struct CudaMemoryBudget {
     }
 };
 
+struct CudaResourcePlan {
+    size_t live_headroom;
+    size_t residency_reserve;
+    size_t pending_device_bytes;
+    std::optional<size_t> profile_headroom;
+
+    size_t available(size_t headroom_without_reserve) const noexcept {
+        const size_t capped = std::min(headroom_without_reserve, profile_headroom.value_or(live_headroom));
+        return capped - std::min(capped, pending_device_bytes);
+    }
+};
+
+// Partial MoE uses live physical headroom. A performance estimate carried by
+// a saved profile is not an operator-specified cap for this placement.
+inline CudaResourcePlan plan_cuda_resources(const CudaMemoryBudget& memory, bool live_expert_budget,
+                                            double profile_mib, size_t reclaimable, size_t known_resident,
+                                            size_t pending, bool elastic) {
+    auto headroom = memory.headroom(reclaimable);
+    if (live_expert_budget) {
+        // Attachments known to the caller are a lower bound on occupancy when
+        // DXGI lags allocation. Do not charge them twice against live free bytes.
+        headroom = std::min(headroom, memory.total - std::min(memory.total, known_resident));
+    }
+    return {headroom, memory.static_reserve(elastic), pending,
+            live_expert_budget ? std::nullopt
+                               : memory.profile_headroom(profile_mib, reclaimable, known_resident)};
+}
+
 #if defined(FUSIONRT_ENABLE_CUDA) && defined(_WIN32)
 namespace detail {
 

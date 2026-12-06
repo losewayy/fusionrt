@@ -1,6 +1,7 @@
 #include "cuda_qwen4exp.h"
 #include "cuda_dispatch.h"
 #include "cuda_moe_pool.h"
+#include "cuda_ple_upload.h"
 #include "cuda_ir.h"
 #include "cuda_profile.h"
 #include "../core/moe_route_trace.h"
@@ -704,42 +705,44 @@ void execute_qwen4exp_trunk_cuda(
             throw std::invalid_argument("Qwen4Exp PLE lookup requires host token IDs");
         }
         const int ple_in_dim = q4w.ple_table->config().output_dim();
-        struct PinnedPleHost {
-            float* ptr = nullptr;
-            size_t cap = 0;
-            ~PinnedPleHost() { if (ptr) (void)cudaFreeHost(ptr); }
-            float* ensure(size_t n) {
-                if (n > cap) {
-                    if (ptr) { (void)cudaFreeHost(ptr); ptr = nullptr; cap = 0; }
-                    FUSIONRT_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&ptr), n * sizeof(float), cudaHostAllocDefault));
-                    cap = n;
-                }
-                return ptr;
-            }
-        };
-        thread_local PinnedPleHost ple_host;
-        float* ple_host_ptr = ple_host.ensure(static_cast<size_t>(M) * ple_in_dim);
-        const auto t_ple0 = (step_prof || pp.on) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        q4w.ple_table->lookup_tokens(host_tokens.first(static_cast<size_t>(M)),
-                                     q4_state.ple_prev_tokens, ple_host_ptr);
-        if (step_prof || pp.on) {
-            const double ple_ms = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - t_ple0).count();
-            if (step_prof) dp.ple_lookup_ms += ple_ms;
-            if (pp.on) pp.ple_lookup_ms += ple_ms;
-        }
+        auto& upload = *q4w.ple_upload;
+        const int chunk_limit = upload.chunk_rows(ple_in_dim);
+        const auto tokens = host_tokens.first(static_cast<size_t>(M));
+        std::vector<int32_t> chunk_history;
+        auto history = std::span<const int32_t>(q4_state.ple_prev_tokens);
         ple_emb = cuda_scratch(ctx, {M, ple_in_dim});
-        if (step_prof) {
-            ensure_ev(dp.ev_ple_a);
-            ensure_ev(dp.ev_ple_b);
-            dp.has_ple_h2d = true;
-            FUSIONRT_CUDA_CHECK(cudaEventRecord(dp.ev_ple_a, stream));
+        for (int row = 0; row < M;) {
+            const int count = std::min(chunk_limit, M - row);
+            const auto chunk = tokens.subspan(static_cast<size_t>(row), static_cast<size_t>(count));
+            const auto t_ple0 = (step_prof || pp.on) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            q4w.ple_table->lookup_tokens(chunk, history, upload.acquire());
+            if (step_prof || pp.on) {
+                const double ple_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_ple0).count();
+                if (step_prof) dp.ple_lookup_ms += ple_ms;
+                if (pp.on) pp.ple_lookup_ms += ple_ms;
+            }
+            if (step_prof) {
+                ensure_ev(dp.ev_ple_a);
+                ensure_ev(dp.ev_ple_b);
+                dp.has_ple_h2d = true;
+                FUSIONRT_CUDA_CHECK(cudaEventRecord(dp.ev_ple_a, stream));
+            }
+            pp_run(pp.ple_h2d_ms, [&]() {
+                upload.upload(ple_emb.ptr<float>() + static_cast<size_t>(row) * ple_in_dim,
+                              chunk.size() * ple_in_dim, stream);
+            });
+            if (step_prof) FUSIONRT_CUDA_CHECK(cudaEventRecord(dp.ev_ple_b, stream));
+
+            row += count;
+            if (row < M) {
+                // The upload tiles do not define the model's n-gram boundaries.
+                // Carry the tail locally; speculative verification must not change the live history.
+                if (row == count) chunk_history.assign(history.begin(), history.end());
+                update_ple_prev_tokens(chunk_history, chunk, q4.ple_ngram_size - 1);
+                history = chunk_history;
+            }
         }
-        pp_run(pp.ple_h2d_ms, [&]() {
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ple_emb.ptr(), ple_host_ptr, ple_emb.nbytes(),
-                                                cudaMemcpyHostToDevice, stream));
-        });
-        if (step_prof) FUSIONRT_CUDA_CHECK(cudaEventRecord(dp.ev_ple_b, stream));
         if (q4_replay) {
             q4_replay->tokens.assign(host_tokens.begin(), host_tokens.begin() + M);
             q4_replay->start_pos = start_pos;

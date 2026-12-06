@@ -1,3 +1,5 @@
+#include "cuda_ple_upload.h"
+#include "expert_store.h"
 #include "cuda_weights.h"
 #include "cuda_ir.h"
 #include "cuda_placement.h"
@@ -237,15 +239,15 @@ struct L2HostBudget {
 
 std::shared_ptr<uint8_t> alloc_pinned_host(size_t bytes) {
     void* ptr = nullptr;
-    if (cudaHostAlloc(&ptr, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+    if (cuda_host_alloc(&ptr, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         (void)cudaGetLastError();
-        if (cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault) != cudaSuccess) {
+        if (cuda_host_alloc(&ptr, bytes, cudaHostAllocDefault) != cudaSuccess) {
             (void)cudaGetLastError();
             return {};
         }
     }
     return std::shared_ptr<uint8_t>(static_cast<uint8_t*>(ptr),
-        [](uint8_t* p) { (void)cudaFreeHost(p); });
+        [](uint8_t* p) { (void)cuda_host_free(p); });
 }
 
 void materialize_cold_expert(HostTensor& tensor, L2HostBudget& budget) {
@@ -283,6 +285,7 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
     L2HostBudget* l2 = nullptr, CudaMoePool* pool = nullptr, int pool_layer = -1, int pool_slot_offset = 0,
     std::span<const int32_t> slot_assignment = {}) {
     const int resident = layer.cfg.gpu_resident_experts, experts = layer.cfg.num_experts;
+    layer.expert_store = ExpertStore::from_mapped(gate, up, down);
     const auto slots = ranking.empty() ? ranking : ranking.first(resident);
     const bool pooled = pool && pool_layer >= 0;
     const bool disjoint = pooled && pool->disjoint_l2;
@@ -312,8 +315,8 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
     if (calibrate) ctx.synchronize();
     const auto start = calibrate ? Clock::now() : Clock::time_point{};
     size_t uploaded = 0;
-    auto split = [&](HostTensor& weights, Tensor& gpu, const Tensor& pool_gpu, HostTensor& cpu) {
-        const auto bytes = weights.bytes();
+    auto split = [&](HostTensor& weights, Tensor& gpu, const Tensor& pool_gpu, HostTensor& cpu, size_t plane) {
+        const auto bytes = layer.expert_store ? layer.expert_store->plane(plane).bytes() : weights.bytes();
         if (bytes.empty()) return;
         if (!resident) {
             cpu = std::move(weights);
@@ -352,9 +355,9 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
             weights = {};
         }
     };
-    split(gate, layer.gpu_gate_up_w, pooled ? pool->gpu_gate_up_w : Tensor{}, layer.cpu_gate_up_w);
-    split(up, layer.gpu_up_w, pooled ? pool->gpu_up_w : Tensor{}, layer.cpu_up_w);
-    split(down, layer.gpu_down_w, pooled ? pool->gpu_down_w : Tensor{}, layer.cpu_down_w);
+    split(gate, layer.gpu_gate_up_w, pooled ? pool->gpu_gate_up_w : Tensor{}, layer.cpu_gate_up_w, 0);
+    split(up, layer.gpu_up_w, pooled ? pool->gpu_up_w : Tensor{}, layer.cpu_up_w, 1);
+    split(down, layer.gpu_down_w, pooled ? pool->gpu_down_w : Tensor{}, layer.cpu_down_w, 2);
     if (calibrate) {
         const double elapsed_ns = std::chrono::duration<double, std::nano>(Clock::now() - start).count();
         if (elapsed_ns > 0.0) layer.measured_h2d_gbps = uploaded / elapsed_ns;
@@ -382,13 +385,6 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
         keep_meta(gate, layer.cpu_gate_up_w);
         keep_meta(up, layer.cpu_up_w);
         keep_meta(down, layer.cpu_down_w);
-        if (l2 && l2->enabled) {
-            const size_t cold_bytes = static_cast<size_t>(experts - resident) * (ug + uu + ud);
-            l2->owned_bytes += cold_bytes;
-            l2->pinned_bytes += cold_bytes;
-            l2->pinned_remaining -= std::min(l2->pinned_remaining, cold_bytes);
-            l2->owned_remaining -= std::min(l2->owned_remaining, cold_bytes);
-        }
         return;
     }
     // Materialize after the H2D calibration so the eager host copy is not
@@ -575,6 +571,10 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                                      bool offload_tok_embeddings = false,
                                      std::shared_ptr<void>* out_mapped_tok_emb = nullptr) {
     cfg_out = raw.cfg;
+    qwen4exp = {};
+    if (cfg_out.qwen4exp.has_ple()) {
+        qwen4exp.ple_upload = std::make_shared<PinnedPleHost>();
+    }
     const Tensor rope_factors = raw.rope_factors.bytes().empty() ? Tensor{} :
         upload_cuda_weight(ctx, resident_arena, raw.rope_factors);
     int H = cfg_out.dense.hidden_size;
@@ -583,18 +583,18 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         const auto bytes = raw.tok_embeddings.bytes().size();
         void* host_ptr = nullptr;
         void* dev_ptr = nullptr;
-        if (cudaHostAlloc(&host_ptr, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+        if (cuda_host_alloc(&host_ptr, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
             cudaHostGetDevicePointer(&dev_ptr, host_ptr, 0) == cudaSuccess && dev_ptr) {
             std::memcpy(host_ptr, raw.tok_embeddings.bytes().data(), bytes);
             *out_mapped_tok_emb = std::shared_ptr<void>(host_ptr, [](void* p) {
-                if (p) (void)cudaFreeHost(p);
+                if (p) (void)cuda_host_free(p);
             });
             tok_emb = raw.tok_embeddings.desc;
             tok_emb.backend = Backend::CUDA;
             tok_emb.data = dev_ptr;
             tok_emb.byte_offset = 0;
         } else {
-            if (host_ptr) (void)cudaFreeHost(host_ptr);
+            if (host_ptr) (void)cuda_host_free(host_ptr);
             (void)cudaGetLastError();
             throw std::runtime_error("Failed to pin mapped host tok_embeddings");
         }
@@ -605,7 +605,6 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
     final_norm = raw.final_norm_w.bytes().empty() ? Tensor{} : upload_cuda_weight(ctx, resident_arena, raw.final_norm_w);
     lm_head = tied ? tok_emb : upload_cuda_matrix(ctx, resident_arena, raw.lm_head_w, true);
     gemma_inputs = {};
-    qwen4exp = {};
     auto upload_hc_matrix = [&](CudaArena& target_arena, const HostTensor& src) {
         if (cfg_out.qwen4exp.hc8 && src.desc.ndim == 2 && (src.desc.shape[1] % 32 == 0) &&
             (src.desc.dtype == DType::F32 || src.desc.dtype == DType::F16 || src.desc.dtype == DType::BF16)) {
@@ -689,7 +688,6 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             found->raw_layers.push_back(static_cast<size_t>(i));
             found->total_slots += res;
         }
-        size_t reserved_l2 = 0;
         for (auto& b : buckets) {
             auto& p = *b.pool;
             p.E = b.key.E;
@@ -741,11 +739,20 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                 const int cold_slots = static_cast<int>(b.raw_layers.size()) * p.E - p.l1_slots;
                 const size_t unit = p.slot_weight_bytes();
                 const size_t cold_bytes = static_cast<size_t>(std::max(0, cold_slots)) * unit;
-                const size_t avail_l2 = l2->pinned_remaining > reserved_l2 ? (l2->pinned_remaining - reserved_l2) : 0;
+                const size_t avail_l2 = std::min(l2->pinned_remaining, l2->owned_remaining);
                 if (cold_slots > 0 && unit > 0 && avail_l2 >= cold_bytes) {
-                    const int spare = std::min(32, static_cast<int>((avail_l2 - cold_bytes) / unit));
+                    const int spare = static_cast<int>(std::min(size_t{32}, (avail_l2 - cold_bytes) / unit));
+                    const size_t bytes = cold_bytes + static_cast<size_t>(spare) * unit;
+                    // Commit each slab cohort before materialization by any layer.
+                    // A later pageable/mapped cohort may spend only the remainder.
+                    l2->pinned_remaining -= bytes;
+                    l2->owned_remaining -= bytes;
                     if (p.init_disjoint_l2(cold_slots, spare)) {
-                        reserved_l2 += cold_bytes + static_cast<size_t>(spare) * unit;
+                        l2->pinned_bytes += bytes;
+                        l2->owned_bytes += bytes;
+                    } else {
+                        l2->pinned_remaining += bytes;
+                        l2->owned_remaining += bytes;
                     }
                 }
             }
@@ -1250,6 +1257,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     fit_offload::Plan fit;
     auto* plan = auto_fit_ ? &fit : nullptr;
     std::vector<size_t> trunk_bytes(plan ? raw.cfg.num_layers : 0);
+    settings.mapped_expert_source = true;
     const auto weight_placement = plan_cuda_placement(ctx, raw, moe_gpu_experts_override_, settings, kv_dtype, resize,
         settings.releasable_session_bytes + stage_.capacity() + (resize ? weights.capacity() : 0), placement,
         &pack_native, plan, trunk_bytes, preflight == nullptr);

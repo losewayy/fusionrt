@@ -22,7 +22,7 @@ public:
         for (size_t i = 0; i < slots_.size(); ++i)
             if (plan.slots[i]) slots_[i].init(plan.slots[i]);
         if (slots_[1].capacity()) {
-            const auto status = cudaMallocHost(reinterpret_cast<void**>(&pinned_), capacity());
+            const auto status = cuda_host_alloc(reinterpret_cast<void**>(&pinned_), capacity());
             if (status == cudaErrorMemoryAllocation) {
                 (void)cudaGetLastError();
                 return;  // Ordered copies still work with the already-bound device slots.
@@ -145,7 +145,7 @@ private:
         if (context_) {
             const CudaDeviceGuard guard(context_, std::nothrow);
             copy_.reset(); // Drain copies before freeing host buffers or their device destinations.
-            if (pinned_) (void)cudaFreeHost(std::exchange(pinned_, nullptr));
+            if (pinned_) (void)cuda_host_free(std::exchange(pinned_, nullptr));
             for (auto& arena : slots_) arena.release();
             context_ = nullptr;
         }

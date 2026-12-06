@@ -137,6 +137,7 @@ void test_cuda_streamed_codec_experts(CudaContext& ctx) {
 
     // Compare the actual overlapped dispatch against the same quantized
     // branches executed serially, with an independently masked CPU route list.
+    // The serial CPU expert uses the dispatcher's 32-element Q8_1 activation contract.
     constexpr int H = 256, I = 256;
     const auto& f = *std::ranges::find(codec_fixtures, DType::Q3_K, &CodecFixture::type);
     auto overlap_profile = profile;
@@ -224,7 +225,7 @@ void test_cuda_streamed_codec_experts(CudaContext& ctx) {
             CpuMoeWorkspace workspace;
             if (cpu_moe_accumulate_layer(&pool, workspace, layer.cpu_gate_up_w, layer.cpu_up_w, layer.cpu_down_w,
                 ids.data<int32_t>(), weights.data<float>(), first_cold, first_cold, m, top_k, host_x.data<float>(),
-                cold.data<float>(), CpuMoeMode::ParallelQ8, false, nullptr, nullptr, nullptr,
+                cold.data<float>(), CpuMoeMode::ParallelQ8_1, false, nullptr, nullptr, nullptr,
                 layer.cpu_prepared_w.get()) != m) throw std::runtime_error("Expected one CPU route per token");
             const auto dc = ctx.upload(cold, false);
             cuda_ops::moe_merge_residual_f32(y.ptr<float>(), dc.ptr<float>(), serial.ptr<float>(), m * H, true, stream);

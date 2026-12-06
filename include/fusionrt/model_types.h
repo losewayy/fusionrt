@@ -418,6 +418,7 @@ struct CudaSparseMoELayer {
     HostTensor cpu_up_w;
     HostTensor cpu_down_w;        // [offloaded, hidden, inter]
     std::shared_ptr<const CpuMoePreparedWeights> cpu_prepared_w;
+    std::shared_ptr<const class ExpertStore> expert_store;
     Tensor shared_gate_up_w;      // [2*shared_inter, hidden]
     Tensor shared_down_w;         // [hidden, shared_inter]
 

@@ -223,13 +223,13 @@ void CudaKvPool::spill_pages_to_host(CudaContext& ctx, std::span<const SpillPage
     batch.reserve(victims.size());
     for (size_t i = 0; i < victims.size(); ++i) {
         uint8_t* data = nullptr;
-        const auto status = cudaMallocHost(&data, page_bytes_);
+        const auto status = cuda_host_alloc(&data, page_bytes_);
         if (status == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();
             throw KvVramExhausted("Unable to allocate pinned host KV memory");
         }
         FUSIONRT_CUDA_CHECK(status);
-        batch.emplace_back(data, cudaFreeHost);
+        batch.emplace_back(data, cuda_host_free);
     }
     try {
         for (size_t i = 0; i < victims.size(); ++i) {
@@ -771,7 +771,7 @@ void CudaContext::release_device_resources() noexcept {
     moe_window_.reset();  // drains its copy stream while the compute stream is alive
     if (stream_) (void)cudaStreamSynchronize(stream());
     if (moe_input_ready_) cudaEventDestroy(moe_input_ready_);
-    if (moe_doorbell_host_) { (void)cudaFreeHost(moe_doorbell_host_); moe_doorbell_host_ = nullptr; }
+    if (moe_doorbell_host_) { (void)cuda_host_free(moe_doorbell_host_); moe_doorbell_host_ = nullptr; }
     moe_doorbell_dev_ = nullptr;
     moe_doorbell_seq_ = 0;
     if (l2_flush_buf_) cudaFree(l2_flush_buf_);
@@ -791,7 +791,7 @@ float* CudaContext::moe_transfer_buffer(size_t bytes) {
             FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&moe_input_ready_, cudaEventDisableTiming));
         }
         float* data = nullptr;
-        FUSIONRT_CUDA_CHECK(cudaMallocHost(&data, bytes));
+        FUSIONRT_CUDA_CHECK(cuda_host_alloc(&data, bytes));
         moe_transfer_.reset(data);
         moe_transfer_bytes_ = bytes;
     }
@@ -818,14 +818,14 @@ bool CudaContext::ensure_moe_doorbell() {
     const auto device = activate();
     (void)device;
     void* host = nullptr;
-    if (cudaHostAlloc(&host, 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+    if (cuda_host_alloc(&host, 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         (void)cudaGetLastError();
         return false;
     }
     void* dev = nullptr;
     if (cudaHostGetDevicePointer(&dev, host, 0) != cudaSuccess || !dev) {
         (void)cudaGetLastError();
-        (void)cudaFreeHost(host);
+        (void)cuda_host_free(host);
         return false;
     }
     *static_cast<volatile unsigned int*>(host) = 0;
@@ -903,7 +903,7 @@ Tensor CudaContext::upload(const HostTensor& ht, bool persistent) {
 CudaContext::WeightUploadBatch::WeightUploadBatch(CudaContext& ctx) : ctx_(ctx) {
     if (ctx_.weight_upload_batch_) throw std::logic_error("CUDA weight upload batch is already active");
     void* memory = nullptr;
-    const auto allocated = cudaMallocHost(&memory, slab_bytes_ * ready_.size());
+    const auto allocated = cuda_host_alloc(&memory, slab_bytes_ * ready_.size());
     if (allocated == cudaErrorMemoryAllocation || allocated == cudaErrorNotSupported) {
         (void)cudaGetLastError();
         ctx_.weight_upload_batch_ = this;

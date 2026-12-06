@@ -12,6 +12,7 @@
 namespace fusionrt {
 
 class Qwen4PleTable;
+class PinnedPleHost;
 
 struct CudaQwen4ExpLayer {
     int kind = 0;         // 0=QSA, 1=GDN
@@ -32,6 +33,7 @@ struct CudaQwen4ExpWeights {
     std::vector<CudaQwen4ExpLayer> layers;
     int qsa_layer_count = 0;
     std::shared_ptr<Qwen4PleTable> ple_table;
+    std::shared_ptr<PinnedPleHost> ple_upload;
 };
 
 // The facade wires runtime resources into the loader without making the loader depend on them.
@@ -46,6 +48,7 @@ struct CudaLoadSettings {
     size_t host_kv_budget_bytes = 0;            // Explicit or current host KV spill budget.
     size_t host_checkpoint_budget_bytes = 0;    // Current host recurrent-checkpoint budget.
     bool adaptive_host_budget = false;          // Re-derive host budgets from free RAM after planning.
+    bool mapped_expert_source = false;          // The GGUF loader can retain immutable expert views.
     DType gdn_state_dtype = DType::F32;         // Recurrent state storage precision (fp32 or bf16).
 };
 

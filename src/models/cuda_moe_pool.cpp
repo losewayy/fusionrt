@@ -21,15 +21,15 @@ namespace {
 std::shared_ptr<uint8_t> alloc_pinned_bytes(size_t bytes) {
     if (!bytes) return {};
     void* ptr = nullptr;
-    if (cudaHostAlloc(&ptr, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+    if (cuda_host_alloc(&ptr, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         (void)cudaGetLastError();
-        if (cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault) != cudaSuccess) {
+        if (cuda_host_alloc(&ptr, bytes, cudaHostAllocDefault) != cudaSuccess) {
             (void)cudaGetLastError();
             return {};
         }
     }
     return std::shared_ptr<uint8_t>(static_cast<uint8_t*>(ptr),
-                                    [](uint8_t* p) { (void)cudaFreeHost(p); });
+                                    [](uint8_t* p) { (void)cuda_host_free(p); });
 }
 
 const uint8_t* resolve_dev_ptr(const std::shared_ptr<uint8_t>& host) {
@@ -47,12 +47,12 @@ const uint8_t* resolve_dev_ptr(const std::shared_ptr<uint8_t>& host) {
 std::shared_ptr<int32_t> alloc_pinned_ints(size_t count) {
     if (!count) return {};
     void* ptr = nullptr;
-    if (cudaHostAlloc(&ptr, count * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+    if (cuda_host_alloc(&ptr, count * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
         (void)cudaGetLastError();
         return {};
     }
     return std::shared_ptr<int32_t>(static_cast<int32_t*>(ptr),
-                                    [](int32_t* p) { (void)cudaFreeHost(p); });
+                                    [](int32_t* p) { (void)cuda_host_free(p); });
 }
 
 void copy_experts_to_pool_slots(const CudaSparseMoELayer& layer, int pool_layer, const CudaMoePool& pool,

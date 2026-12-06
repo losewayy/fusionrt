@@ -338,17 +338,33 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     const size_t scratch = ctx.scratch_arena().capacity();
     // Live measurements include scratch and resident attachments; use known
     // allocations as a lower bound if residency reporting lags.
-    const auto profile_headroom = memory.profile_headroom(ctx.device_profile().vram_total_mb, reclaim_bytes,
-        fit_offload::add(scratch, settings.attached_resident_device_bytes));
-    const bool profile_capped = profile_headroom.has_value();
-    const size_t profile_limit = profile_headroom.value_or(memory.total);
-    const auto headroom = memory.headroom(reclaim_bytes);
-    auto static_reserve = memory.static_reserve(ctx.device_profile().elastic_vram);
     const auto pending_device_bytes = fit_offload::add(attached_device_bytes, settings.pending_scratch_bytes);
-    const auto model_budget_after_attachments = [&](size_t bytes) {
-        const auto available = std::min(bytes, profile_limit);
-        return available - std::min(available, pending_device_bytes);
+    size_t all_expert_bytes = 0;
+    for (const auto& cost : costs)
+        if (cost.experts) all_expert_bytes += cost.gpu_bytes(cost.experts);
+    const auto plan_resources = [&](bool live) {
+        return plan_cuda_resources(memory, live, ctx.device_profile().vram_total_mb, reclaim_bytes,
+            fit_offload::add(scratch, settings.attached_resident_device_bytes),
+            pending_device_bytes, ctx.device_profile().elastic_vram);
     };
+    const auto physical = plan_resources(true);
+    bool live_expert_budget = false;
+    if (settings.mapped_expert_source && raw.cfg.moe.global_arena && all_expert_bytes && override_count < 0) {
+        const size_t resident_bytes = cuda_model_arena_bytes(raw, ctx.cost_hardware(), {}, false);
+        const size_t mandatory_bytes = fit_offload::add(session_bytes, kv_bytes);
+        const size_t full_bytes = fit_offload::add(fit_offload::add(resident_bytes, all_expert_bytes), mandatory_bytes);
+        const size_t live_budget = physical.live_headroom -
+            std::min(physical.live_headroom, physical.residency_reserve);
+        // A profile-sized placement of an otherwise resident model is a
+        // separate policy. Bypass stale capacity only for physical offload.
+        live_expert_budget = full_bytes > physical.available(live_budget);
+    }
+    const auto resources = live_expert_budget ? physical : plan_resources(false);
+    const bool profile_capped = resources.profile_headroom.has_value();
+    const size_t profile_limit = resources.profile_headroom.value_or(memory.total);
+    const size_t headroom = resources.live_headroom;
+    auto static_reserve = resources.residency_reserve;
+    const auto model_budget_after_attachments = [&](size_t bytes) { return resources.available(bytes); };
     auto effective = model_budget_after_attachments(headroom - std::min(headroom, static_reserve));
     // Runtime growth is already covered by the local cushion with live NVML,
     // but keep charging it within an independent, explicitly lower profile cap.
@@ -360,9 +376,6 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     // fight resident experts. Only partial offload pays it, and the reserve is
     // capped at 5% of the budget so a tiny device cannot be starved by the
     // default 400 MiB.
-    size_t all_expert_bytes = 0;
-    for (const auto& cost : costs)
-        if (cost.experts) all_expert_bytes += cost.gpu_bytes(cost.experts);
     if (raw.cfg.moe.global_arena && expert_layers > 0 && all_expert_bytes > available / 2 &&
         available >= (size_t{256} << 20) && raw.cfg.moe.vram_reserve_mib > 0) {
         // Reserve extra CUDA Graph & workspace headroom when native MTP verify is active.
@@ -867,7 +880,13 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
                 const size_t usable = host_avail - std::min(host_avail, ram_reserve);
                 // Allow page-locking up to 80% of usable host RAM for the L2 expert complement
                 // plus small exchange spare slots when available (avoiding arbitrary 3 GiB caps).
-                const size_t pinned_cap = (usable * 4) / 5;
+                const auto pins = cuda_pinned_host_usage();
+                const size_t pin_headroom = pins.limit_bytes - pins.reserved_bytes;
+                // Capacity for decode bridge, session pages and loaders is not
+                // part of the legacy L2 complement.
+                constexpr size_t other_host_pins = size_t{512} << 20;
+                const size_t pinned_cap = std::min(usable - usable / 5,
+                    pin_headroom - std::min(pin_headroom, other_host_pins));
                 const size_t spare = size_t{32} * max_unit;
                 report.l2_pinned_bytes = std::min(l2_bytes + spare, pinned_cap);
                 report.l2_pageable_bytes = std::min(l2_bytes, usable) - std::min(l2_bytes, report.l2_pinned_bytes);

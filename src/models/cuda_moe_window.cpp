@@ -192,11 +192,11 @@ bool CudaMoeWindow::ensure_ring(CudaContext& ctx) {
     if (ring_) return true;
     const CudaDeviceGuard guard(driver_, std::nothrow);
     const int windows = std::max(1, plan_.windows);
-    if (cudaMallocHost(reinterpret_cast<void**>(&ring_), ring_half_ * static_cast<size_t>(windows)) == cudaSuccess)
+    if (cuda_host_alloc(reinterpret_cast<void**>(&ring_), ring_half_ * static_cast<size_t>(windows)) == cudaSuccess)
         return true;
     ring_ = nullptr;
     cudaGetLastError();
-    if (windows > 1 && cudaMallocHost(reinterpret_cast<void**>(&ring_), ring_half_) == cudaSuccess) {
+    if (windows > 1 && cuda_host_alloc(reinterpret_cast<void**>(&ring_), ring_half_) == cudaSuccess) {
         // Pinned host RAM is scarce: collapse to a single staging half and drop
         // double-buffering (prefetch_next checks plan_.windows < 2).
         plan_.windows = 1;
@@ -211,9 +211,9 @@ void CudaMoeWindow::release_registered(LayerState& state) {
     if (driver_) {
         const CudaDeviceGuard guard(driver_, std::nothrow);
         for (auto*& ptr : state.registered_ptrs_) {
-            if (ptr) { (void)cudaHostUnregister(const_cast<void*>(ptr)); ptr = nullptr; }
+            if (ptr) { (void)cuda_host_unregister(const_cast<void*>(ptr)); ptr = nullptr; }
         }
-        if (state.pinned_map) { cudaFreeHost(state.pinned_map); state.pinned_map = nullptr; }
+        if (state.pinned_map) { cuda_host_free(state.pinned_map); state.pinned_map = nullptr; }
         (void)cudaGetLastError();
     } else {
         for (auto*& ptr : state.registered_ptrs_) ptr = nullptr;
@@ -243,7 +243,7 @@ bool CudaMoeWindow::register_host(LayerState& state, const CudaSparseMoELayer& l
         const auto bytes = host[i]->bytes();
         if (bytes.empty()) continue;
         const void* ptr = bytes.data();
-        if (cudaHostRegister(const_cast<void*>(ptr), bytes.size(), cudaHostRegisterReadOnly) != cudaSuccess) {
+        if (cuda_host_register(const_cast<void*>(ptr), bytes.size(), cudaHostRegisterReadOnly) != cudaSuccess) {
             (void)cudaGetLastError();
             release_registered(state);
             return false;
@@ -252,7 +252,7 @@ bool CudaMoeWindow::register_host(LayerState& state, const CudaSparseMoELayer& l
     }
     const size_t map_bytes = align_up(static_cast<size_t>(layer.cfg.num_experts) * sizeof(int32_t));
     int32_t* map = nullptr;
-    if (cudaMallocHost(reinterpret_cast<void**>(&map), map_bytes) != cudaSuccess) {
+    if (cuda_host_alloc(reinterpret_cast<void**>(&map), map_bytes) != cudaSuccess) {
         (void)cudaGetLastError();
         release_registered(state);
         return false;
@@ -746,9 +746,9 @@ int CudaMoeWindow::admit_experts(CudaContext& ctx, LayerState& state, const Cuda
     const CudaDeviceGuard guard(driver_, std::nothrow);
     if (stride > bounce_stride_) {
         if (copy_stream_) cudaStreamSynchronize(copy_stream_);
-        if (bounce_) { cudaFreeHost(bounce_); bounce_ = nullptr; }
+        if (bounce_) { cuda_host_free(bounce_); bounce_ = nullptr; }
         for (auto& ev : bounce_ready_) if (ev) { cudaEventDestroy(ev); ev = nullptr; }
-        if (cudaMallocHost(reinterpret_cast<void**>(&bounce_), stride * bounce_ready_.size()) != cudaSuccess) {
+        if (cuda_host_alloc(reinterpret_cast<void**>(&bounce_), stride * bounce_ready_.size()) != cudaSuccess) {
             bounce_ = nullptr;
             bounce_stride_ = 0;
             return 0;
@@ -838,10 +838,10 @@ bool CudaMoeWindow::decode_layer(CudaContext& ctx, const CudaSparseMoELayer& lay
     const size_t map_bytes = static_cast<size_t>(E) * sizeof(int32_t);
     if (align_up(map_bytes) > map_bounce_bytes_) {
         if (copy_stream_) cudaStreamSynchronize(copy_stream_);
-        if (map_bounce_) cudaFreeHost(map_bounce_);
+        if (map_bounce_) cuda_host_free(map_bounce_);
         map_bounce_ = nullptr;
         map_bounce_bytes_ = 0;
-        if (cudaMallocHost(reinterpret_cast<void**>(&map_bounce_), align_up(map_bytes)) != cudaSuccess)
+        if (cuda_host_alloc(reinterpret_cast<void**>(&map_bounce_), align_up(map_bytes)) != cudaSuccess)
             return false;
         map_bounce_bytes_ = align_up(map_bytes);
     }
@@ -963,9 +963,9 @@ void CudaMoeWindow::retire() {
         if (decode_done_) { cudaEventDestroy(decode_done_); decode_done_ = nullptr; }
         if (copy_stream_) { cudaStreamDestroy(copy_stream_); copy_stream_ = nullptr; }
     }
-    if (ring_) { cudaFreeHost(ring_); ring_ = nullptr; }
-    if (bounce_) { cudaFreeHost(bounce_); bounce_ = nullptr; }
-    if (map_bounce_) { cudaFreeHost(map_bounce_); map_bounce_ = nullptr; }
+    if (ring_) { cuda_host_free(ring_); ring_ = nullptr; }
+    if (bounce_) { cuda_host_free(bounce_); bounce_ = nullptr; }
+    if (map_bounce_) { cuda_host_free(map_bounce_); map_bounce_ = nullptr; }
     map_bounce_bytes_ = 0;
     bounce_stride_ = 0;
     pool_.release();

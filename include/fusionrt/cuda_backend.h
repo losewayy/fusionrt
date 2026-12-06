@@ -3,6 +3,7 @@
 #include "fusionrt/arena_mark.h"
 
 #include "fusionrt/cost_model.h"
+#include "fusionrt/cuda_host_memory.h"
 #include "fusionrt/device_profile.h"
 #include "fusionrt/tensor.h"
 #include <cuda_runtime.h>
@@ -257,7 +258,7 @@ private:
     private:
         static constexpr size_t slab_bytes_ = 8 * 1024 * 1024;
         CudaContext& ctx_;
-        std::unique_ptr<uint8_t, decltype(&cudaFreeHost)> staging_{nullptr, cudaFreeHost};
+        std::unique_ptr<uint8_t, decltype(&cuda_host_free)> staging_{nullptr, cuda_host_free};
         std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, decltype(&cudaEventDestroy)>, 2> ready_{
             {{nullptr, cudaEventDestroy}, {nullptr, cudaEventDestroy}}};
         size_t slot_ = 0;
@@ -288,7 +289,7 @@ private:
     size_t l2_flush_bytes_ = 0;
     int prefill_batch_ = 512;
     std::optional<DType> kv_request_ = DType::F32;
-    std::unique_ptr<float, decltype(&cudaFreeHost)> moe_transfer_{nullptr, cudaFreeHost};
+    std::unique_ptr<float, decltype(&cuda_host_free)> moe_transfer_{nullptr, cuda_host_free};
     size_t moe_transfer_bytes_ = 0;
     cudaEvent_t moe_input_ready_ = nullptr;
     unsigned int* moe_doorbell_host_ = nullptr;  // host-visible mapped word
@@ -382,9 +383,9 @@ private:
         size_t refs = 0;
         int next_free = -1;
     };
-    using PinnedPage = std::unique_ptr<uint8_t, decltype(&cudaFreeHost)>;
+    using PinnedPage = std::unique_ptr<uint8_t, decltype(&cuda_host_free)>;
     struct HostPage {
-        PinnedPage data{nullptr, cudaFreeHost};
+        PinnedPage data{nullptr, cuda_host_free};
         size_t refs = 0;
         int next_free = -1;
     };

@@ -118,7 +118,7 @@ private:
     size_t pending_kv_commitment_bytes() const;
     struct GdnSnapshot {
         std::unique_ptr<uint8_t, decltype(&cudaFree)> data{nullptr, cudaFree};
-        std::unique_ptr<uint8_t, decltype(&cudaFreeHost)> pinned_host{nullptr, cudaFreeHost};
+        std::unique_ptr<uint8_t, decltype(&cuda_host_free)> pinned_host{nullptr, cuda_host_free};
         std::vector<uint8_t> pageable_host;
         size_t ssm_bytes = 0;
         size_t logits_bytes = 0;

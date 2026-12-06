@@ -1,7 +1,9 @@
 #include "test_support.h"
 #include "test_gdn_replay.h"
 #include "../src/cuda/sequence/flash_attention.h"
+#ifdef FUSIONRT_ENABLE_CUDA
 #include "../src/cuda/sequence/gdn_output.h"
+#endif
 #include "../src/models/cuda_ir.h"
 
 #include <cstring>

@@ -1,4 +1,6 @@
 #include "../src/models/cuda_memory_budget.h"
+#include "../src/core/host_pin_budget.h"
+#include "../src/models/expert_store.h"
 
 #include <array>
 #include <iostream>
@@ -227,6 +229,52 @@ void kv_types_and_rounding() {
             "KV commitment must round explicit caps down to whole pages");
 }
 
+void live_moe_and_pinned_admission() {
+    constexpr size_t MiB = size_t{1} << 20;
+    fusionrt::CudaMemoryBudget memory;
+    memory.free = 10578 * MiB;
+    memory.total = 12200 * MiB;
+    memory.wddm = WddmMemory{11176 * MiB, 598 * MiB};
+    memory.uses_wddm = true;
+    memory.nvml_free = 9620 * MiB;
+    const auto legacy = fusionrt::plan_cuda_resources(memory, false, 8014.29, 0, 384 * MiB, 0, true);
+    const auto moe = fusionrt::plan_cuda_resources(memory, true, 8014.29, 0, 384 * MiB, 0, true);
+    require(legacy.available(legacy.live_headroom) / MiB == 7416,
+            "Fixture must reproduce the old profile cap");
+    require(moe.available(moe.live_headroom - moe.residency_reserve) == 9364 * MiB,
+            "MoE must use live NVML/DXGI headroom and still pay its residency reserve");
+    const auto attached = fusionrt::plan_cuda_resources(memory, true, 8014.29, 0, memory.total, 0, true);
+    require(attached.live_headroom == 0, "Known resident attachments must bound live free space");
+
+    fusionrt::HostPinBudget quota(11706 * MiB);
+    auto pool = quota.reserve(9000 * MiB);
+    require(pool && quota.reserved() == 9000 * MiB,
+            "Reserve pool memory before calling the pin allocator");
+    require(!quota.reserve(5622 * MiB) && quota.reserved() == 9000 * MiB,
+            "Reject the old 14628 MiB overcommit before the allocator runs");
+    {
+        auto trial = quota.reserve(2706 * MiB);
+        require(trial && quota.available() == 0, "Charge pending allocations too");
+    }
+    require(quota.available() == 2706 * MiB, "A failed allocation must return all pending capacity");
+    pool = {};
+    require(quota.reserved() == 0, "Unload must return the pool capacity");
+}
+
+void mapped_expert_backing() {
+    auto desc = fusionrt::Tensor::make_contiguous({2, 1, 256}, DType::Q4_K, fusionrt::Backend::CPU);
+    auto bytes = std::make_shared<std::vector<uint8_t>>(desc.nbytes());
+    (*bytes)[desc.nbytes() / 2] = 73;
+    auto weight = fusionrt::HostTensor::mapped(desc, {bytes, bytes->data()}, bytes->size());
+    const auto store = fusionrt::ExpertStore::from_mapped(weight, {}, weight);
+    require(static_cast<bool>(store), "Keep the mapped expert source");
+    weight = {};
+    bytes.reset();
+    require(store->expert(0, 1).size() == desc.nbytes() / 2 &&
+            store->expert(0, 1).front() == 73 && store->expert(1, 1).empty(),
+            "Source survives loader teardown and preserves split-plane indexing");
+}
+
 void preallocated_arena() {
     constexpr std::array<size_t, 3> layers{30, 25, 20};
     Budget b{35, 70, 20, 5, 5, false};
@@ -250,7 +298,9 @@ int main() {
         mixed_27b_like_window();
         kv_types_and_rounding();
         preallocated_arena();
-        std::cout << "Fit planner: 6 CPU test groups passed\n";
+        live_moe_and_pinned_admission();
+        mapped_expert_backing();
+        std::cout << "Fit planner: 8 CPU test groups passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Fit planner test failed: " << e.what() << '\n';

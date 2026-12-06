@@ -1452,7 +1452,7 @@ std::pair<int32_t, float> CudaExecutor::read_mtp(CudaContext& ctx, const MtpDraf
 
 struct CudaExecutor::Bench {
     CudaIRWorkspace ws;
-    std::unique_ptr<void, decltype(&cudaFreeHost)> host_logits{nullptr, cudaFreeHost};
+    std::unique_ptr<void, decltype(&cuda_host_free)> host_logits{nullptr, cuda_host_free};
     int32_t* host_args = nullptr;
     size_t logits_bytes = 0;
     Tensor args;
@@ -1472,7 +1472,7 @@ CudaExecutor::Request<CudaExecutor::Bench> CudaExecutor::begin_bench(CudaContext
     Request<Bench> bench(new Bench(weights_.fused_ir(), weights_, ctx.stream()), [](Bench* p) { delete p; });
     void* host_ptr = nullptr;
     bench->logits_bytes = work_.logits.nbytes();
-    FUSIONRT_CUDA_CHECK(cudaMallocHost(&host_ptr, bench->logits_bytes + sizeof(int32_t) * std::max(pp, 3)));
+    FUSIONRT_CUDA_CHECK(cuda_host_alloc(&host_ptr, bench->logits_bytes + sizeof(int32_t) * std::max(pp, 3)));
     bench->host_logits.reset(host_ptr);
     bench->host_args = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(host_ptr) + bench->logits_bytes);
     return bench;
