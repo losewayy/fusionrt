@@ -93,6 +93,16 @@ void GlobalExpertArena::warm_prefill_layer(int layer, std::span<const int32_t> e
     }
 }
 
+void GlobalExpertArena::warm_prefill_counts(int layer, std::span<const int32_t> counts) {
+    if (!initialized_ || layer < 0 || layer >= config_.num_layers ||
+        counts.size() != static_cast<size_t>(config_.experts_per_layer)) return;
+    const auto base = static_cast<size_t>(layer) * config_.experts_per_layer;
+    for (size_t expert = 0; expert < counts.size(); ++expert) {
+        heat_[base + expert] += counts[expert];
+        placement_heat_[base + expert] += counts[expert];
+    }
+}
+
 void GlobalExpertArena::normalize_prefill_heat(double max_heat) {
     if (!initialized_ || max_heat <= 0.0) return;
     double peak = 0.0;

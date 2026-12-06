@@ -1,3 +1,4 @@
+#include "fusionrt/cost_model.h"
 #include "fusionrt/bench.h"
 #include "fusionrt/gguf.h"
 #include "fusionrt/json.h"
@@ -70,6 +71,7 @@ void print_usage(std::string_view command = {}) {
         << "\nUsage: fusionrt <info|run|chat|serve|inspect|bench-model|bench|bench-real> [options]\n"
         << "Use fusionrt <command> --help for details. generate is an alias for run.\n";
     if (show("run")) std::cout << "fusionrt run [--model PATH] [--arch dense|hybrid|moe] [--dtype f32|f16|bf16|q4|q8]\n"
+        << "  [--ubatch N (CUDA prefill chunk limit)]\n"
         << "  [--backend cuda|vulkan] [--vk-device N] [--prompt TEXT] [--steps N] [--max-seq N] [--chat]\n"
         << "  [--stream] [--ignore-eos] [--chatml] [--graph|--no-graph] [--unfused]\n"
         << "  [--block-diffusion] (Clover preview weights, CUDA)\n"
@@ -523,6 +525,11 @@ bool cuda_moe_has_cold(const FusionModel& model) {
 
 // Large-T prefill ubatch that the cold-expert window can stream, or 0 when the
 // model has no cold experts / no elastic window.
+size_t cuda_prefill_scratch_mib(int rows) {
+    constexpr size_t mib = size_t{1} << 20;
+    return (cuda_prefill_scratch_budget(rows) + mib - 1) / mib;
+}
+
 int cuda_moe_auto_ubatch(CudaContext& ctx, const FusionModel& model, int max_seq) {
     if (!cuda_moe_has_cold(model)) return 0;
     bool has_pool = false;
@@ -1151,9 +1158,9 @@ int cmd_bench_model(int argc, char** argv) {
     }
     if (ubatch_auto) {
         if (backend != "cuda") throw std::invalid_argument("--ubatch auto requires the CUDA backend");
-    } else if (ubatch <= 0 || ubatch > (backend == "cuda" ? 4096 : 512)) {
-        throw std::invalid_argument(backend == "cuda" ? "--ubatch must be between 1 and 4096"
-                                                      : "--ubatch must be between 1 and 512");
+    } else if (const int limit = backend == "cuda" ? kMoePrefillUbatchMax : 512;
+               ubatch <= 0 || ubatch > limit) {
+        throw std::invalid_argument("--ubatch must be between 1 and " + std::to_string(limit));
     }
     if (decode_prefix != 0 && tg == 0) {
         throw std::invalid_argument("--decode-prefix requires a positive generation count and a valid context length");
@@ -1172,7 +1179,7 @@ int cmd_bench_model(int argc, char** argv) {
     auto* op_trace = profile_ops.empty() ? nullptr : &trace;
     if (backend == "cuda") {
 #ifdef FUSIONRT_ENABLE_CUDA
-        CudaContext ctx(0, 0, 384);
+        CudaContext ctx(0, 0, cuda_prefill_scratch_mib(ubatch_auto ? 0 : ubatch));
         ctx.set_kv_dtype(kv_dtype);
         FusionModel model(placement.configure());
         placement.apply(ctx, model);
@@ -1321,16 +1328,15 @@ int cmd_bench_real(int argc, char** argv) {
     throw std::runtime_error("bench-real requires a CUDA build");
 #else
     profile.discover(argv[0]);
-    CudaContext ctx(0, 0, 384);
+    if (ubatch_explicit && (ubatch <= 0 || ubatch > kMoePrefillUbatchMax))
+        throw std::invalid_argument("--ubatch must be between 1 and " + std::to_string(kMoePrefillUbatchMax));
+    CudaContext ctx(0, 0, cuda_prefill_scratch_mib(ubatch_explicit ? ubatch : 0));
     ctx.set_kv_dtype(kv_dtype);
     FusionModel model(placement.configure());
     placement.apply(ctx, model);
     model.enable_native_mtp(speculative.mtp);
     model.set_mtp_draft_head(speculative.mtp_draft_head);
-    if (ubatch_explicit) {
-        if (ubatch <= 0 || ubatch > 4096) throw std::invalid_argument("--ubatch must be between 1 and 4096");
-        ctx.set_prefill_batch(ubatch);
-    }
+    if (ubatch_explicit) ctx.set_prefill_batch(ubatch);
     BpeTokenizer tokenizer;
     load_tokenizer(tokenizer, path);
     const int longest = *std::max_element(lengths.begin(), lengths.end());
@@ -1411,7 +1417,7 @@ int cmd_run(int argc, char** argv) {
     std::string mmproj;
     std::vector<std::string> image_paths;
     std::string prompt = "Hello fusionrt";
-    std::optional<int> steps_option;
+    std::optional<int> steps_option, ubatch;
     SpeculativeArgs speculative;
     int max_seq = 4096, slots = 1, warmup = 0;
     int vk_dev = 0;
@@ -1448,6 +1454,7 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--image" && i + 1 < argc) image_paths.push_back(argv[++i]);
         else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
         else if (a == "--steps" && i + 1 < argc) steps_option = parse_integer(a, argv[++i]);
+        else if (a == "--ubatch" && i + 1 < argc) ubatch = parse_integer(a, argv[++i]);
         else if (a == "--max-seq" && i + 1 < argc) max_seq = parse_integer(a, argv[++i]);
         else if (a == "--slots" && i + 1 < argc) slots = parse_integer(a, argv[++i]);
         else if (a == "--warmup" && i + 1 < argc) warmup = parse_integer(a, argv[++i]);
@@ -1477,6 +1484,9 @@ int cmd_run(int argc, char** argv) {
         throw std::invalid_argument("--fit requires a CUDA model file (--model)");
     if (placement.cuda_only && backend_s != "cuda") throw std::invalid_argument("KV budgets and CPU thread settings require CUDA");
     if (steps < 0 || max_seq <= 0) throw std::invalid_argument("Invalid --steps or --max-seq");
+    if (ubatch && (backend_s != "cuda" || *ubatch <= 0 || *ubatch > kMoePrefillUbatchMax))
+        throw std::invalid_argument("--ubatch requires CUDA and a value between 1 and " +
+                                    std::to_string(kMoePrefillUbatchMax));
     if (slots < 1 || warmup < 0) throw std::invalid_argument("Expected --slots >= 1 and --warmup >= 0");
     if ((slots != 1 || warmup || trace_moe || !route_trace_path.empty() || cpu_moe_f32) && (backend_s != "cuda" || chat_mode))
         throw std::invalid_argument("--slots, --warmup, --trace-moe and --cpu-moe-f32 require non-interactive CUDA run");
@@ -1536,7 +1546,8 @@ int cmd_run(int argc, char** argv) {
         std::cerr << "CUDA backend was not enabled in this build.\n";
         return 1;
 #else
-        CudaContext ctx(0, model_path.empty() ? 512 : 0, 384);
+        CudaContext ctx(0, model_path.empty() ? 512 : 0, cuda_prefill_scratch_mib(ubatch.value_or(0)));
+        if (ubatch) ctx.set_prefill_batch(*ubatch);
         const auto load_start = std::chrono::steady_clock::now();
         placement.apply(ctx, model);
         ctx.set_cpu_moe_q8(!cpu_moe_f32);
@@ -1559,8 +1570,10 @@ int cmd_run(int argc, char** argv) {
             draft = load_draft_model(ctx, tok, speculative, max_seq);
             mmproj_bytes = mmproj.empty() ? 0 : VisionEncoder::planned_weight_bytes(mmproj);
             load_cuda_model(ctx, model, model_path, max_seq, mmproj_bytes, draft.get());
-            if (const int auto_ubatch = cuda_moe_auto_ubatch(ctx, model, max_seq); auto_ubatch > 0)
-                ctx.set_prefill_batch(auto_ubatch);
+            if (!ubatch) {
+                if (const int auto_ubatch = cuda_moe_auto_ubatch(ctx, model, max_seq); auto_ubatch > 0)
+                    ctx.set_prefill_batch(auto_ubatch);
+            }
         } else {
             model.init_synthetic(ctx, 42);
             model.set_device_profile(ctx, profile.load(elastic_vram, ctx.device_identity()));

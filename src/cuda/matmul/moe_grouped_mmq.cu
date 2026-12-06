@@ -115,6 +115,13 @@ bool fits(const CudaArena& arena, const std::array<Tensor, 9>& work) {
 
 }  // namespace
 
+void accumulate_moe_route_counts(const int32_t* ids, int routes, int32_t* counts, int experts, cudaStream_t stream) {
+    constexpr int threads = 256;
+    k_bin_moe_routes<false><<<1 + (routes - 1) / threads, threads, 0, stream>>>(
+        ids, nullptr, counts, nullptr, nullptr, routes, experts, 0, experts);
+    FUSIONRT_CUDA_CHECK(cudaGetLastError());
+}
+
 bool moe_grouped_mmq_fits(const CudaArena& arena, int rows, int hidden, int inter, int top_k, int slots) {
     // The Q8 activation kernel uses routes as its grid-Y dimension.
     if (rows <= 0 || top_k <= 0 || slots <= 0 || rows > 65535 / top_k) return false;

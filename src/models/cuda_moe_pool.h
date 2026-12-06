@@ -30,6 +30,12 @@ struct CpuMoeL2Slabs;
 //   2. Non-blocking async L2->L1 swaps on a private copy stream with 2-phase slot commits
 //   3. Zero-malloc double-buffered ElasticSlotBorrower streaming during large-T prefill
 //   4. End-of-prefill Bayes-optimal global top-K L1 warmup seeding before token #1
+// Retains the prepared layer window while the logical chunk is evaluated in tiles.
+struct CudaMoePrefillTile {
+    int window = -1;
+    bool last = false;
+};
+
 struct CudaMoePool {
     struct LayerRef {
         CudaSparseMoELayer* layer = nullptr;
@@ -102,6 +108,8 @@ struct CudaMoePool {
     std::array<std::shared_ptr<int32_t>, 2> prefill_pinned_maps;  // [2][layers * E] pinned
     std::shared_ptr<int32_t> prefill_pinned_idx;
     size_t prefill_pinned_idx_cap = 0;
+    std::shared_ptr<int32_t> prefill_route_counts_host;
+    int32_t* prefill_route_counts_device = nullptr;  // executor scratch, valid through end_prefill
     std::vector<std::pair<int, int>> prefill_recorded_batches;  // (pool_layer, count_ints)
 
     ~CudaMoePool();

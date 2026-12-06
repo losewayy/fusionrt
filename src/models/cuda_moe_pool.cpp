@@ -448,6 +448,8 @@ void CudaMoePool::release_cuda_resources() {
     pinned_swap_staging.reset();
     pinned_swap_capacity = 0;
     for (int p = 0; p < 2; ++p) prefill_pinned_maps[p].reset();
+    prefill_route_counts_host.reset();
+    prefill_route_counts_device = nullptr;
     prefill_pinned_idx.reset();
     borrow_backup_gate.reset();
     borrow_backup_up.reset();
@@ -663,8 +665,32 @@ void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<co
     if (out_moves) *out_moves += static_cast<int>(pending_commits.size());
 }
 
+namespace {
+
+int full_prefill_borrow_slots(const CudaMoePool& pool, int windows) {
+    const int layer_count = static_cast<int>(pool.layers.size());
+    std::vector<int> missing(static_cast<size_t>(layer_count), pool.E);
+    for (int slot = 0; slot < pool.l1_slots; ++slot) {
+        const int gid = pool.arena.slot_expert(slot);
+        if (gid < 0 || gid / pool.E >= layer_count) return 0;
+        --missing[static_cast<size_t>(gid / pool.E)];
+    }
+    int worst = *std::ranges::max_element(missing);
+    // Each borrowed hot slot becomes a cold expert for its owner. Choose the
+    // first tail whose smaller window still holds every layer's complement.
+    for (int borrowed = 1; borrowed < pool.l1_slots; ++borrowed) {
+        const int gid = pool.arena.slot_expert(pool.l1_slots - borrowed);
+        worst = std::max(worst, ++missing[static_cast<size_t>(gid / pool.E)]);
+        if (borrowed / windows >= worst) return borrowed;
+    }
+    return 0;
+}
+
+}  // namespace
+
 void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens) {
-    if (prefill_active || l1_slots < 4 || layers.empty()) return;
+    if (prefill_active || l1_slots < 4 || layers.empty() || !prefill_pinned_maps[0] || !prefill_pinned_maps[1])
+        return;
     finish_async_step(ctx, ctx.stream(), true);
     async_active_.store(false, std::memory_order_release);
     drain_swaps(ctx.stream());
@@ -679,10 +705,26 @@ void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens) {
         .min_fraction = std::min(0.5, ideal_frac),
         .max_fraction = ideal_frac,
     });
-    if (!borrower.enter_prefill(total_tokens, ideal_frac)) return;
+    if (readonly_cache) {
+        const int double_slots = full_prefill_borrow_slots(*this, 2);
+        if (!borrower.enter_prefill_slots(total_tokens, double_slots, 2)) {
+            const int single_slots = full_prefill_borrow_slots(*this, 1);
+            if (!borrower.enter_prefill_slots(total_tokens, single_slots, 1)) {
+                std::clog << "MoE readonly prefill: no whole-layer window fits "
+                          << "l1_slots=" << l1_slots << " layers=" << layers.size() << '\n';
+                return;
+            }
+            std::clog << "MoE readonly prefill: single-window GPU streaming "
+                      << "l1_slots=" << l1_slots << " window_slots=" << single_slots
+                      << " layers=" << layers.size() << '\n';
+        }
+    } else if (!borrower.enter_prefill(total_tokens, ideal_frac)) {
+        return;
+    }
 
     const auto& plan = borrower.plan();
-    ring_slots = std::min(plan.rings[0].slots(), plan.rings[1].slots());
+    const int windows = plan.window_count();
+    ring_slots = plan.rings[0].slots();
     prefill_active = true;
     prefill_warmed = false;
     ring_cursor = 0;
@@ -745,16 +787,25 @@ void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens) {
     }
 
     const size_t n = layers.size();
-    int max_k = 1;
-    for (const auto& lr : layers) {
-        if (lr.layer) max_k = std::max(max_k, lr.layer->cfg.top_k);
-    }
-    const size_t need_idx_cap = static_cast<size_t>(std::max(1, total_tokens)) * n * static_cast<size_t>(max_k);
-    if (prefill_pinned_idx_cap < need_idx_cap) {
-        auto buf = alloc_pinned_ints(need_idx_cap);
-        if (buf) {
-            prefill_pinned_idx = std::move(buf);
-            prefill_pinned_idx_cap = need_idx_cap;
+    if (!has_decoded_ && readonly_cache) {
+        const size_t counts = n * static_cast<size_t>(E);
+        if (!prefill_route_counts_host) prefill_route_counts_host = alloc_pinned_ints(counts);
+        if (prefill_route_counts_host) {
+            const size_t bytes = counts * sizeof(int32_t);
+            prefill_route_counts_device = static_cast<int32_t*>(ctx.scratch_arena().alloc(bytes));
+            FUSIONRT_CUDA_CHECK(cudaMemsetAsync(prefill_route_counts_device, 0, bytes, ctx.stream()));
+        }
+    } else if (!has_decoded_) {
+        int max_k = 1;
+        for (const auto& lr : layers) {
+            if (lr.layer) max_k = std::max(max_k, lr.layer->cfg.top_k);
+        }
+        const size_t need_idx_cap = static_cast<size_t>(total_tokens) * n * static_cast<size_t>(max_k);
+        if (prefill_pinned_idx_cap < need_idx_cap) {
+            if (auto buf = alloc_pinned_ints(need_idx_cap)) {
+                prefill_pinned_idx = std::move(buf);
+                prefill_pinned_idx_cap = need_idx_cap;
+            }
         }
     }
     prefill_missing_experts.assign(n, {});
@@ -773,7 +824,7 @@ void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens) {
         if (static_cast<int>(missing.size()) <= ring_slots) {
             prefill_layer_ok[i] = 1;
             prefill_covered_layers_.push_back(static_cast<int>(i));
-            for (int p = 0; p < 2; ++p) {
+            for (int p = 0; p < windows; ++p) {
                 if (!prefill_pinned_maps[p]) continue;
                 int32_t* map = prefill_pinned_maps[p].get() + i * static_cast<size_t>(E);
                 const int ring_begin = plan.rings[p].begin;
@@ -787,6 +838,8 @@ void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens) {
             }
         }
     }
+    if (readonly_cache && prefill_covered_layers_.size() != n)
+        throw std::logic_error("MoE prefill window omitted a readonly layer");
     if (!prefill_covered_layers_.empty()) {
         ensure_prefill_issuer();
         const int cov_n = static_cast<int>(prefill_covered_layers_.size());
@@ -798,11 +851,9 @@ void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens) {
             prefill_step_submitted_ = -1;
             prefill_chunk_end_step_ = cov_n;
             prefill_issuer_err_.clear();
-            prefill_jobs_.push_back({0, prefill_covered_layers_[0], 0});
-            prefill_step_enqueued_ = 1;
-            if (cov_n >= 2) {
-                prefill_jobs_.push_back({1, prefill_covered_layers_[1], 1});
-                prefill_step_enqueued_ = 2;
+            prefill_step_enqueued_ = std::min(cov_n, windows);
+            for (int step = 0; step < prefill_step_enqueued_; ++step) {
+                prefill_jobs_.push_back({step, prefill_covered_layers_[static_cast<size_t>(step)], step});
             }
         }
         prefill_cv_.notify_all();
@@ -910,7 +961,7 @@ bool CudaMoePool::prepare_prefill_layer(int pool_layer, cudaStream_t stream, int
     {
         std::unique_lock<std::mutex> lk(prefill_mu_);
         my_step = prefill_step_cursor_++;
-        parity = my_step & 1;
+        parity = my_step % borrower.plan().window_count();
         const int chunk_idx = cov_n > 0 ? (my_step / cov_n) : 0;
         const int target_end = (chunk_idx + (has_more_chunks ? 2 : 1)) * cov_n;
         prefill_chunk_end_step_ = std::max(prefill_chunk_end_step_, target_end);
@@ -959,7 +1010,8 @@ void CudaMoePool::record_prefill_layer_done(int parity, cudaStream_t stream) {
         if (prefill_step_enqueued_ < prefill_chunk_end_step_) {
             const int next_s = prefill_step_enqueued_++;
             const int next_layer = prefill_covered_layers_[static_cast<size_t>(next_s % cov_n)];
-            prefill_jobs_.push_back({next_s, next_layer, parity});
+            const int window = next_s % borrower.plan().window_count();
+            prefill_jobs_.push_back({next_s, next_layer, window});
             notify = true;
         }
     }
@@ -968,7 +1020,15 @@ void CudaMoePool::record_prefill_layer_done(int parity, cudaStream_t stream) {
 
 void CudaMoePool::record_prefill_routes_async(int pool_layer, const int32_t* d_topk_idx, int count_ints,
                                               cudaStream_t stream) {
-    if (!prefill_active || count_ints <= 0 || !d_topk_idx) return;
+    if (!prefill_active || has_decoded_ || count_ints <= 0 || !d_topk_idx) return;
+    if (readonly_cache) {
+        if (prefill_route_counts_device) {
+            cuda_ops::accumulate_moe_route_counts(d_topk_idx, count_ints,
+                prefill_route_counts_device + static_cast<size_t>(pool_layer) * E, E, stream);
+            prefill_warmed = true;
+        }
+        return;
+    }
     size_t used_ints = 0;
     for (const auto& b : prefill_recorded_batches) used_ints += static_cast<size_t>(b.second);
     if (used_ints + static_cast<size_t>(count_ints) > prefill_pinned_idx_cap) {
@@ -999,10 +1059,20 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
         });
     }
     const auto stream = ctx.stream();
+    const size_t layer_count = layers.size();
+    if (prefill_route_counts_device) {
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(prefill_route_counts_host.get(), prefill_route_counts_device,
+            layer_count * E * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    }
     FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
     if (swap_stream) FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(swap_stream));
 
-    if (prefill_warmed && !has_decoded_ && prefill_pinned_idx) {
+    if (prefill_route_counts_device && prefill_warmed) {
+        for (size_t layer = 0; layer < layer_count; ++layer) {
+            arena.warm_prefill_counts(static_cast<int>(layer),
+                {prefill_route_counts_host.get() + layer * E, static_cast<size_t>(E)});
+        }
+    } else if (prefill_warmed && !has_decoded_ && prefill_pinned_idx) {
         size_t offset = 0;
         for (const auto& [pl, cnt] : prefill_recorded_batches) {
             arena.warm_prefill_layer(pl, std::span<const int32_t>(prefill_pinned_idx.get() + offset,
@@ -1012,6 +1082,7 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
     }
     prefill_recorded_batches.clear();
 
+    prefill_route_counts_device = nullptr;
     const auto leave = borrower.leave_prefill();
     const int borrow_begin = leave.restored.begin;
     const size_t n = layers.size();

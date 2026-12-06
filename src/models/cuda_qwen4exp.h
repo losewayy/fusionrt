@@ -121,7 +121,7 @@ void execute_qwen4exp_trunk_cuda(
     int M, int start_pos, bool use_fused, bool compute_logits, bool all_logits,
     bool verify = false, float* nextn_out = nullptr,
     GdnReplay* gdn_replay = nullptr, Qwen4ExpReplay* q4_replay = nullptr,
-    LayerTrace* layer_trace = nullptr, bool use_graph = false);
+    LayerTrace* layer_trace = nullptr, bool use_graph = false, bool reuse_embedding_scratch = false);
 
 // Populates KV cache and QSA indexer K cache for verified Qwen4Exp MTP rows (blk.num_layers).
 // `seed` has shape [rows, hc * H] (or [rows - 1, hc * H] when zero_first is true).

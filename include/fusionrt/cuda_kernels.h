@@ -538,6 +538,7 @@ void moe_merge_residual_f32(const float* gpu, const float* cpu, float* residual,
 void moe_scatter_add(const float* projected, const int32_t* routes, const float* weights, float* out,
                      int rows, int width, int top_k, cudaStream_t stream);
 bool moe_grouped_mmq_fits(const CudaArena& arena, int rows, int hidden, int inter, int top_k, int slots);
+void accumulate_moe_route_counts(const int32_t* ids, int routes, int32_t* counts, int experts, cudaStream_t stream);
 bool moe_grouped_mmq_f32(const float* x, const int32_t* ids, const float* route_weights,
                           const int32_t* expert_to_slot, const Tensor& gate, const Tensor& up,
                           const Tensor& down, float* output, int rows, int hidden, int inter,

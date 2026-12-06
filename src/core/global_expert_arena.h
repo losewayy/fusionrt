@@ -88,6 +88,7 @@ public:
     void observe_step_decay();
     void observe_layer_routes(int layer, std::span<const int32_t> experts);
     void warm_prefill_layer(int layer, std::span<const int32_t> experts);
+    void warm_prefill_counts(int layer, std::span<const int32_t> counts);
     void normalize_prefill_heat(double max_heat = 4.0);
     std::vector<SwapOp> plan_layer_swaps(int layer, int max_swaps, std::span<const int32_t> recent_experts,
                                          bool force = false, int active_l1_limit = -1);

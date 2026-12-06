@@ -15,7 +15,7 @@ namespace fusionrt {
 
 // Phase-shared elastic slot borrowing for large-T prefill. During a long
 // prefill the coldest tail of the L1 resident range is repurposed in place (no
-// cudaMalloc/cudaFree) as a double-buffered streaming ring for whole-layer
+// cudaMalloc/cudaFree) as one or two streaming windows for whole-layer
 // grouped MMQ / FP4 windows; the hot prefix keeps its slots. Leaving prefill
 // restores the borrowed range and reports the exact displaced gids (hottest
 // first) so the owner can background-refill them from L2 pinned RAM.
@@ -39,6 +39,7 @@ struct ElasticSlotPlan {
 
     Range borrowed() const { return {borrow_begin, active ? l1_slots : borrow_begin}; }
     int borrowed_slots() const { return active ? l1_slots - borrow_begin : 0; }
+    int window_count() const { return active ? (rings[1].empty() ? 1 : kRingCount) : 0; }
 };
 
 // Backend-agnostic state machine. The arena's slot table stays authoritative;
@@ -72,15 +73,21 @@ public:
     // ring. Returns false (leaving state untouched) for short prompts, missing
     // arenas or a second enter while already active.
     bool enter_prefill(int token_count, double borrow_fraction = 0.6) {
-        if (plan_.active || !arena_ || !arena_->initialized()) return false;
-        if (token_count < config_.min_prefill_tokens || !std::isfinite(borrow_fraction)) return false;
+        if (!arena_ || !std::isfinite(borrow_fraction)) return false;
         const int l1 = arena_->l1_slots();
         if (l1 < 4) return false;
         const double fraction = std::clamp(borrow_fraction, config_.min_fraction, config_.max_fraction);
-        // The hot prefix always keeps at least one slot.
-        int borrow = static_cast<int>(std::lround(fraction * static_cast<double>(l1)));
-        borrow = std::clamp(borrow, 0, l1 - 1);
-        if (borrow < ElasticSlotPlan::kRingCount) return false;
+        const int borrow = static_cast<int>(std::lround(fraction * static_cast<double>(l1)));
+        return enter_prefill_slots(token_count, std::clamp(borrow, 0, l1 - 1));
+    }
+
+    bool enter_prefill_slots(int token_count, int borrow, int windows = ElasticSlotPlan::kRingCount) {
+        if (plan_.active || !arena_ || !arena_->initialized() ||
+            token_count < config_.min_prefill_tokens ||
+            windows < 1 || windows > ElasticSlotPlan::kRingCount || borrow < windows)
+            return false;
+        const int l1 = arena_->l1_slots();
+        if (borrow >= l1) return false;  // Preserve a nonempty fixed hot region.
         const int begin = l1 - borrow;
 
         std::vector<std::pair<double, int32_t>> displaced;
@@ -99,9 +106,9 @@ public:
         next.active = true;
         next.l1_slots = l1;
         next.borrow_begin = begin;
-        const int half = borrow / 2;
-        next.rings[0] = {begin, begin + half};
-        next.rings[1] = {begin + half, l1};
+        const int first_end = begin + borrow / windows;
+        next.rings[0] = {begin, first_end};
+        if (windows == 2) next.rings[1] = {first_end, l1};
 
         refill_gids_.clear();
         refill_gids_.reserve(displaced.size());

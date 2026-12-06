@@ -859,22 +859,31 @@ inline ColdExpertPath select_cold_expert_path(const CostHardware& hw, size_t exp
 
 // --- MoE large-T prefill batching and small-T dual-bus split ---
 
-inline constexpr int kMoePrefillUbatchMax = 4096;
+inline constexpr int kMoePrefillUntiledRows = 4096;
+inline constexpr int kMoePrefillUbatchMax = 8192;
+inline constexpr int kMoePrefillLayerTileRows = 1024;
 // Non-tileable per-token scratch (normalized input packet, router outputs and
 // the MoE output tile) at hidden sizes up to 4096. The grouped route workspace
 // and attention/GDN tiles shrink themselves to the remaining arena.
 inline constexpr size_t kMoePrefillResidentScratchPerToken = 32 * 1024;
+inline constexpr size_t kCudaPrefillDefaultScratchBytes = size_t{384} << 20;
+
+inline constexpr size_t cuda_prefill_scratch_budget(int rows) {
+    const size_t extra_rows = static_cast<size_t>(std::max(0, rows - kMoePrefillUntiledRows));
+    return kCudaPrefillDefaultScratchBytes + extra_rows * kMoePrefillResidentScratchPerToken;
+}
 
 // Cold-expert MoE prefill rescans the whole host expert set once per ubatch.
-// Grow the block while the resident scratch stays safe; 4096 additionally
+// Grow the block while the resident scratch stays safe. Large tiles additionally
 // needs a roomy arena and a measured PCIe link so streaming stays the bound.
 inline int select_moe_prefill_ubatch(const CostHardware& hw, size_t layer_missing_bytes,
                                      size_t scratch_budget, int max_seq) {
     const int ceiling = std::min(max_seq, kMoePrefillUbatchMax);
     if (!layer_missing_bytes || ceiling <= 512) return std::max(1, std::min(512, ceiling));
-    const bool roomy = scratch_budget >= size_t{384} * 1024 * 1024 && hw.pcie_h2d_gbps > 0;
-    for (const int candidate : {4096, 2048, 1024, 512}) {
-        if (candidate > ceiling || (candidate == 4096 && !roomy)) continue;
+    const bool roomy = scratch_budget >= kCudaPrefillDefaultScratchBytes && hw.pcie_h2d_gbps > 0;
+    for (const int candidate : {kMoePrefillUbatchMax, kMoePrefillUntiledRows, 2048, 1024, 512}) {
+        if (candidate > ceiling || (candidate >= kMoePrefillUntiledRows &&
+            (!roomy || scratch_budget < cuda_prefill_scratch_budget(candidate)))) continue;
         if (static_cast<size_t>(candidate) * kMoePrefillResidentScratchPerToken <= scratch_budget)
             return candidate;
     }

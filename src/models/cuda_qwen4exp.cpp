@@ -662,7 +662,7 @@ void execute_qwen4exp_trunk_cuda(
     int M, int start_pos, bool use_fused, bool compute_logits, bool all_logits,
     bool verify, float* nextn_out,
     GdnReplay* gdn_replay, Qwen4ExpReplay* q4_replay,
-    LayerTrace* layer_trace, bool use_graph) {
+    LayerTrace* layer_trace, bool use_graph, bool reuse_embedding_scratch) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const auto& cfg = weights.config();
@@ -759,12 +759,15 @@ void execute_qwen4exp_trunk_cuda(
     // 2. Expand input embeddings [M, H] -> res_hc [M, hc, H]
     // Alias res_hc directly to nextn_out during prefill so M=4096 fits inside 384 MiB Arena
     // without duplicating the 128 MiB [M, hc*H] residual buffer.
-    const int sub_cap = (!verify && !q4_replay && !gdn_replay && M > 1024) ? 1024 : M;
+    const int sub_cap = (!verify && !q4_replay && !gdn_replay) ? std::min(M, kMoePrefillLayerTileRows) : M;
+    const bool tiled_moe = reuse_embedding_scratch && M > kMoePrefillUntiledRows;
     const bool alias_nextn = nextn_out != nullptr && !verify;
     auto res_hc = alias_nextn
         ? Tensor::make_contiguous({M, hc_dim}, DType::F32, Backend::CUDA, nextn_out)
         : cuda_scratch(ctx, {M, hc_dim});
-    auto mixed = cuda_scratch(ctx, {M, H});
+    // The prefill executor owns this scratch tensor and the stream consumes it
+    // in the residual expand before any layer writes to its storage.
+    auto mixed = tiled_moe ? tok_embd_in.slice_dim0(0, M) : cuda_scratch(ctx, {M, H});
     auto block_out = cuda_scratch(ctx, {sub_cap, H});
     auto inject = cuda_scratch(ctx, {M, hc});
 
@@ -1062,8 +1065,8 @@ void execute_qwen4exp_trunk_cuda(
             FUSIONRT_CUDA_CHECK(cudaEventRecord(le->pre_a, stream));
         }
 
-        // PLE + Attention/GDN + FFN HC prep can run in <=1024-token causal slices so
-        // M=4096 prefill shares one MoE ring upload across the whole prompt.
+        // Prepare causal tiles in order. The routed FFN below keeps its expert
+        // window for the complete logical chunk, independent of those tiles.
         for (int sub = 0; sub < M; sub += sub_cap) {
             const int sm = std::min(sub_cap, M - sub);
             float* sub_res_hc = res_hc.ptr<float>() + static_cast<size_t>(sub) * hc_dim;
@@ -1122,10 +1125,22 @@ void execute_qwen4exp_trunk_cuda(
         if (le) {
             FUSIONRT_CUDA_CHECK(cudaEventRecord(le->is_qsa ? le->post_b : le->pre_b, stream));
         }
-        Tensor moe_io = (M == 1) ? mixed.view({H}) : mixed;
         pp_run(pp.moe_ms, [&]() {
-            moe_layers[static_cast<size_t>(q4l.moe_index)].forward_prefill_cuda(
-                ctx, moe_io, M, use_fused, q4l.moe_index, route_pos, true);
+            const auto& moe = moe_layers[static_cast<size_t>(q4l.moe_index)];
+            if (!tiled_moe) {
+                Tensor moe_io = (M == 1) ? mixed.view({H}) : mixed;
+                moe.forward_prefill_cuda(ctx, moe_io, M, use_fused, q4l.moe_index, route_pos, true);
+                return;
+            }
+            CudaMoePrefillTile tile;
+            for (int row = 0; row < M; row += sub_cap) {
+                const int rows = std::min(sub_cap, M - row);
+                auto activations = mixed.slice_dim0(row, rows);
+                tile.last = row + rows == M;
+                moe.forward_prefill_cuda(ctx, activations, rows, use_fused, q4l.moe_index,
+                                         route_pos < 0 ? route_pos : route_pos + row, true,
+                                         nullptr, false, 0.0f, &tile);
+            }
         });
         pp_run(pp.hc_ms, [&]() {
             cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);

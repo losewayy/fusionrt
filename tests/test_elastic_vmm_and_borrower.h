@@ -48,6 +48,7 @@ inline void test_elastic_slot_borrower() {
     require(borrower.active(), "borrower must activate");
     const auto plan = borrower.plan();
     require(plan.active && plan.l1_slots == 100, "plan must record the L1 geometry");
+    require(plan.window_count() == 2, "default prefill borrow uses two windows");
     require(plan.borrow_begin == 40 && plan.borrowed_slots() == 60, "borrow 60 coldest tail slots");
     require(plan.rings[0].begin == 40 && plan.rings[0].end == 70, "ring[0] geometry");
     require(plan.rings[1].begin == 70 && plan.rings[1].end == 100, "ring[1] geometry");
@@ -90,6 +91,14 @@ inline void test_elastic_slot_borrower() {
     require(borrower.plan().borrowed_slots() == 50 && borrower.plan().borrow_begin == 50,
             "borrow fraction must clamp to 50%");
     require(borrower.leave_prefill().refill_list.size() == 50, "50% refill list");
+
+    // A whole layer may fit one window but not two. Its tail remains reversible.
+    require(!borrower.enter_prefill_slots(4096, 1, 2), "undersized double window must be rejected");
+    require(borrower.enter_prefill_slots(4096, 35, 1), "enter single-window prefill");
+    const auto single = borrower.plan();
+    require(single.window_count() == 1 && single.rings[1].empty(), "single window has no alternate slot");
+    require(single.rings[0].begin == 65 && single.rings[0].end == 100, "single window uses the entire tail");
+    require(borrower.leave_prefill().refill_list.size() == 35, "single window must restore all borrowed slots");
 
     std::cout << "  [PASS] Elastic slot borrower rings, hot prefix and refill ordering\n";
 }

@@ -27,6 +27,9 @@ void test_cuda_moe_window(CudaContext& ctx) {
     const auto& hw = ctx.cost_hardware();
 
     // --- Cost-model segments (pure, also exercised by the CPU-only suite) ---
+    if (select_moe_prefill_ubatch(hw, 64 << 20, cuda_prefill_scratch_budget(4096), 8192) != 4096 ||
+        select_moe_prefill_ubatch(hw, 64 << 20, cuda_prefill_scratch_budget(8192), 8192) != 8192)
+        throw std::runtime_error("8K prefill requires its scratch budget");
     if (select_moe_prefill_ubatch(hw, 0, 512 << 20, 4096) != 512 ||
         select_moe_prefill_ubatch(hw, 64 << 20, 512 << 20, 4096) < 2048 ||
         select_moe_prefill_ubatch(hw, 64 << 20, 8 << 20, 4096) != 512 ||

@@ -802,7 +802,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
 
 void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out, int M, bool use_fused,
                                              int moe_index, int route_pos, bool allow_grouped, MoeTraceWork* observed,
-                                             bool device_routing, float coreset_top_p) const {
+                                             bool device_routing, float coreset_top_p, CudaMoePrefillTile* tile) const {
     using Clock = std::chrono::steady_clock;
     static const bool pprof = []() {
         const char* e = std::getenv("FUSIONRT_PREFILL_PROFILE");
@@ -1043,8 +1043,14 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     };
     if (elastic_prefill) {
         wall_call(l_prep_w, s_msp.prep_ms, [&]() {
-            elastic_ring_prepared = pool->prepare_prefill_layer(pool_layer_index, stream, elastic_ring_parity,
-                                                                true, pool->prefill_has_more_chunks);
+            if (tile && tile->window >= 0) {
+                elastic_ring_parity = tile->window;
+                elastic_ring_prepared = true;
+            } else {
+                elastic_ring_prepared = pool->prepare_prefill_layer(pool_layer_index, stream, elastic_ring_parity,
+                                                                    true, pool->prefill_has_more_chunks);
+                if (tile) tile->window = elastic_ring_parity;
+            }
             if (elastic_ring_prepared) {
                 pool->record_prefill_routes_async(pool_layer_index, topk_idx.ptr<int32_t>(), M * K, stream);
             }
@@ -1125,7 +1131,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         }
         if (elastic_ring_prepared && elastic_ring_parity >= 0) {
             wall_call(l_done_w, s_msp.done_ms, [&]() {
-                pool->record_prefill_layer_done(elastic_ring_parity, stream);
+                if (!tile || tile->last) pool->record_prefill_layer_done(elastic_ring_parity, stream);
             });
         }
     }

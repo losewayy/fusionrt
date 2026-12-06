@@ -248,7 +248,9 @@ int CudaExecutor::prefill_batch_limit(CudaContext& ctx, bool verify) const {
     const bool q4_enabled = weights_.config().qwen4exp.enabled();
     for (; rows > 1; rows /= 2) {
         const size_t layer_rows = static_cast<size_t>(rows);
-        const size_t sub_rows = (q4_enabled && !verify && rows > 512) ? size_t{512} : layer_rows;
+        const bool tiled_moe = q4_enabled && !verify && rows > kMoePrefillUntiledRows;
+        const size_t sub_rows = q4_enabled && !verify
+            ? std::min(layer_rows, tiled_moe ? size_t{kMoePrefillLayerTileRows} : size_t{512}) : layer_rows;
         const size_t dense = dense_extra * sub_rows;
         size_t recurrent = 0;
         if (!weights_.gdn_layers().empty()) {
@@ -264,12 +266,13 @@ int CudaExecutor::prefill_batch_limit(CudaContext& ctx, bool verify) const {
         size_t live = 0;
         if (q4_enabled) {
             const auto& q4 = weights_.config().qwen4exp;
-            const size_t trunk = ((2 + static_cast<size_t>(q4.residual_streams)) * d.hidden_size + ple_w) * layer_rows +
-                static_cast<size_t>(d.hidden_size) * sub_rows;
+            const size_t hidden_copies = tiled_moe ? 1 : 2;
+            const size_t trunk = ((hidden_copies + static_cast<size_t>(q4.residual_streams)) * d.hidden_size +
+                ple_w + q4.residual_streams) * layer_rows + static_cast<size_t>(d.hidden_size) * sub_rows;
             const size_t moe_grouped_floor = (size_t{14} << 20);  // ~56 MiB grouped workspace at batch=512
             const size_t moe_layer = (2 * static_cast<size_t>(d.hidden_size) + weights_.config().moe.num_experts +
-                3 * weights_.config().moe.top_k + 3 * weights_.config().moe.shared_intermediate_size) * layer_rows +
-                moe_grouped_floor;
+                3 * weights_.config().moe.top_k + 3 * weights_.config().moe.shared_intermediate_size) *
+                (tiled_moe ? sub_rows : layer_rows) + moe_grouped_floor;
             const size_t sub_layer = std::max(dense, recurrent);
             live = (trunk + std::max(sub_layer, moe_layer)) * sizeof(float);
         } else {
@@ -558,7 +561,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         if (q4_enabled) {
             execute_qwen4exp_trunk_cuda(ctx, weights_, sessions_.qwen4exp_state(), sessions_.kv(), sessions_.gdn(),
                 hidden, {token_ids + begin, static_cast<size_t>(rows)}, work_.logits, rows, position, use_fused,
-                last && compute_logits, false, false, nextn, nullptr, nullptr, last ? layer_trace : nullptr);
+                last && compute_logits, false, false, nextn, nullptr, nullptr, last ? layer_trace : nullptr,
+                false, /*reuse_embedding_scratch=*/true);
         } else if (layer_trace || op_trace) {
             execute_ir_graph_cuda<true>(ir, ws, ctx, hidden, ids, work_.logits, rows, position, position,
                 nullptr, nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(),
