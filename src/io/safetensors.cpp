@@ -12,6 +12,10 @@
 
 namespace fusionrt {
 
+#ifdef FUSIONRT_NVFP4_ENCODER_AVX2
+PackedWeightSource::Encode nvfp4_encoder_avx2(bool scaled) noexcept;
+#endif
+
 namespace {
 
 // Every Safetensors dtype needs a byte width so offsets can be validated.
@@ -237,8 +241,17 @@ MappedQuantizedMatrix map_nvfp4_triplet(const SafetensorsCheckpoint& checkpoint,
     auto desc = Tensor::make_contiguous({geometry.rows, geometry.cols},
         scaled ? DType::NVFP4_SCALED : DType::NVFP4, Backend::CPU);
     desc.name = triplet.weight;
-    return {std::move(desc), std::move(values), std::move(scales), global,
-            scaled ? encode_nvfp4_blocks<DType::NVFP4_SCALED> : encode_nvfp4_blocks<DType::NVFP4>};
+    PackedWeightSource::Encode encode = scaled ? encode_nvfp4_blocks<DType::NVFP4_SCALED>
+                                              : encode_nvfp4_blocks<DType::NVFP4>;
+#ifdef FUSIONRT_NVFP4_ENCODER_AVX2
+#if defined(_WIN32)
+    static const bool avx2 = IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE) != 0;
+#else
+    static const bool avx2 = __builtin_cpu_supports("avx2");
+#endif
+    if (avx2) encode = nvfp4_encoder_avx2(scaled);
+#endif
+    return {std::move(desc), std::move(values), std::move(scales), global, encode};
 }
 
 HostTensor pack_nvfp4_triplet_host(const SafetensorsCheckpoint& checkpoint,

@@ -530,6 +530,17 @@ endif()
 add_library(fusionrt_core STATIC ${FUSIONRT_SOURCES})
 target_link_libraries(fusionrt_core PUBLIC fusionrt_ops)
 
+if((MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64") OR
+   (NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$"))
+    target_sources(fusionrt_core PRIVATE src/io/nvfp4_avx2.cpp)
+    set_property(SOURCE src/io/safetensors.cpp APPEND PROPERTY COMPILE_DEFINITIONS FUSIONRT_NVFP4_ENCODER_AVX2)
+    if(MSVC)
+        set_source_files_properties(src/io/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
+    else()
+        set_source_files_properties(src/io/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS -mavx2)
+    endif()
+endif()
+
 target_compile_definitions(fusionrt_core PUBLIC
     FUSIONRT_VERSION="0.2.0"
 )
