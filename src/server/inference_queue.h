@@ -2,6 +2,7 @@
 
 #include "http_transport.h"
 #include "fusionrt/models.h"
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <coroutine>
@@ -86,11 +87,18 @@ public:
     };
 
     void run(std::stop_token stop, size_t slots, const std::function<void()>& on_retire,
-             const DecodeRound& decode_round = {}, const IdleHooks& idle = {}) {
+             const DecodeRound& decode_round = {}) {
+        run(stop, slots, on_retire, decode_round, IdleHooks{});
+    }
+
+    void run(std::stop_token stop, size_t slots, const std::function<void()>& on_retire,
+             const DecodeRound& decode_round, const IdleHooks& idle) {
         using Clock = std::chrono::steady_clock;
         using Progress = GenerationProgress;
         std::vector<Job> active;
         Clock::time_point idle_since = Clock::now();
+        auto last_sleep_attempt = Clock::time_point::min();
+        auto last_unload_attempt = Clock::time_point::min();
         const auto retire = [&](Job& job) {
             job.task = {}; // GPU lease and response state are released before reusing this slot.
             on_retire();
@@ -139,11 +147,11 @@ public:
                             return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(sec));
                         };
                         if (idle.unload_seconds > 0 && idle.unload_idle) {
-                            deadline = idle_since + to_dur(idle.unload_seconds);
+                            deadline = std::max(idle_since, last_unload_attempt) + to_dur(idle.unload_seconds);
                             action = IdleAction::unload;
                         }
                         if (!sleeping && idle.sleep_seconds > 0 && idle.sleep_idle) {
-                            const auto sleep_at = idle_since + to_dur(idle.sleep_seconds);
+                            const auto sleep_at = std::max(idle_since, last_sleep_attempt) + to_dur(idle.sleep_seconds);
                             if (!deadline || sleep_at < *deadline) {
                                 deadline = sleep_at;
                                 action = IdleAction::sleep;
@@ -156,7 +164,11 @@ public:
                     else active.push_back(std::move(*job));
                 } else if (!stop.stop_requested() && active.empty() && action != IdleAction::none &&
                            deadline && Clock::now() >= *deadline) {
-                    const bool changed = action == IdleAction::sleep ? idle.sleep_idle() : idle.unload_idle();
+                    const bool sleeping = action == IdleAction::sleep;
+                    const bool changed = sleeping ? idle.sleep_idle() : idle.unload_idle();
+                    // Retry each action on its own interval. A failing sleep must not
+                    // postpone unload or spin on an already expired deadline.
+                    (sleeping ? last_sleep_attempt : last_unload_attempt) = Clock::now();
                     if (changed && idle.on_state_change) idle.on_state_change();
                 }
             }

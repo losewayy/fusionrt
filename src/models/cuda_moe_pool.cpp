@@ -1455,7 +1455,6 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
 
     auto& dp = decode_step_prof();
     auto* counters = ctx.moe_route_counters;
-    const int telemetry_slots = prefill_active ? borrower.plan().borrow_begin : l1_slots;
     std::vector<std::pair<int, std::span<const int32_t>>> missed_layers;
 
     for (size_t l = 0; l < L; ++l) {
@@ -1466,14 +1465,10 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
         const int routes = M * K;
         if (routes <= 0 || routes > cuda_ops::kMoeAsyncMaxM * cuda_ops::kMoeAsyncMaxK) continue;
 
-        const auto* layer = layers[l].layer;
-        int64_t vram = 0, cpu = 0;
-        for (int i = 0; i < routes; ++i) {
-            const int32_t exp = m->routed_ids[i];
-            const int32_t slot = (exp >= 0 && exp < E) ? layer->expert_to_slot[static_cast<size_t>(exp)] : -1;
-            if (slot >= 0 && slot < telemetry_slots) ++vram;
-            else ++cpu;
-        }
+        // The finished dispatch used the map before on_layer_step_begin
+        // published any completed swaps. Count the misses it actually recorded.
+        const int cpu = m->miss_count;
+        const int vram = routes - cpu;
         if (counters) {
             counters->total += routes;
             counters->vram += vram;
@@ -1481,12 +1476,12 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
             if (M == 1 && cpu > 0) ++counters->decode_windows;
         }
         if (dp.active && M == 1) {
-            dp.moe_vram_hits += static_cast<int>(vram);
-            dp.moe_cpu_misses += static_cast<int>(cpu);
+            dp.moe_vram_hits += vram;
+            dp.moe_cpu_misses += cpu;
         }
         const std::span<const int32_t> ids(m->routed_ids, static_cast<size_t>(routes));
         arena.observe_layer_routes(static_cast<int>(l), ids);
-        if (m->miss_count > 0) missed_layers.emplace_back(static_cast<int>(l), ids);
+        if (cpu > 0) missed_layers.emplace_back(static_cast<int>(l), ids);
     }
 
     if (swap_in_flight && missed_layers.empty() == false) {

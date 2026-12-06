@@ -528,6 +528,45 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             error(enqueue, "500 Internal Server Error", e.what(), protocol);
         }
     };
+    const auto refresh_health_safely = [&] {
+        try {
+            refresh_health();
+        } catch (const std::exception& e) {
+            std::clog << "HTTP health refresh: " << e.what() << '\n';
+        } catch (...) {
+            std::clog << "HTTP health refresh: unknown exception\n";
+        }
+    };
+    const auto guard_idle_hook = [&](const char* name, std::function<bool()> hook, bool fallback = false)
+        -> std::function<bool()> {
+        if (!hook) return {};
+        return [name, hook = std::move(hook), fallback, &refresh_health_safely] {
+            try {
+                return hook();
+            } catch (const std::exception& e) {
+                std::clog << "HTTP idle " << name << ": " << e.what() << '\n';
+            } catch (...) {
+                std::clog << "HTTP idle " << name << ": unknown exception\n";
+            }
+            refresh_health_safely(); // The hook may have changed state before failing.
+            return fallback;
+        };
+    };
+    InferenceQueue::IdleHooks idle_hooks;
+    idle_hooks.sleep_seconds = idle.sleep_seconds;
+    idle_hooks.unload_seconds = idle.unload_seconds;
+    idle_hooks.sleep_idle = guard_idle_hook("sleep", backend.sleep_idle);
+    idle_hooks.unload_idle = guard_idle_hook("unload", backend.unload_idle);
+    idle_hooks.on_state_change = refresh_health_safely;
+    if (backend.lifecycle_state) {
+        // On a failed probe, do not attempt that transition on an unknown state.
+        idle_hooks.is_sleeping = guard_idle_hook("sleep state", [&] {
+            return backend.lifecycle_state() == ServeLifecycleState::Sleeping;
+        }, true);
+        idle_hooks.is_unloaded = guard_idle_hook("unload state", [&] {
+            return backend.lifecycle_state() == ServeLifecycleState::Unloaded;
+        }, true);
+    }
     InferenceQueue queue;
     std::promise<void> ready;
     auto startup = ready.get_future();
@@ -539,23 +578,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             ready.set_exception(std::current_exception());
             return;
         }
-        InferenceQueue::IdleHooks idle_hooks;
-        idle_hooks.sleep_seconds = idle.sleep_seconds;
-        idle_hooks.unload_seconds = idle.unload_seconds;
-        idle_hooks.sleep_idle = backend.sleep_idle;
-        idle_hooks.unload_idle = backend.unload_idle;
-        idle_hooks.on_state_change = [&] {
-            try { refresh_health(); }
-            catch (const std::exception& e) { std::clog << "HTTP health refresh: " << e.what() << '\n'; }
-        };
-        if (backend.lifecycle_state) {
-            idle_hooks.is_sleeping = [&] { return backend.lifecycle_state() == ServeLifecycleState::Sleeping; };
-            idle_hooks.is_unloaded = [&] { return backend.lifecycle_state() == ServeLifecycleState::Unloaded; };
-        }
-        queue.run(stop, static_cast<size_t>(backend.slots), [&] {
-            try { refresh_health(); }
-            catch (const std::exception& e) { std::clog << "HTTP health refresh: " << e.what() << '\n'; }
-        }, backend.decode_round, idle_hooks);
+        queue.run(stop, static_cast<size_t>(backend.slots), refresh_health_safely, backend.decode_round, idle_hooks);
     });
     startup.get();
 
