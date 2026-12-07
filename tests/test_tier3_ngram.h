@@ -147,16 +147,13 @@ inline void run_ssd_pager_test() {
     {
         fusionrt::io::SsdPager pager(make_config(32 * kRowBytes));
 
-        std::vector<uint64_t> prefetched;
-        for (uint64_t i = 0; i < 16; ++i) prefetched.push_back(200 + i);
-        pager.prefetch_rows(prefetched);
-
         std::vector<uint64_t> first;
         for (uint64_t i = 0; i < 48; ++i) first.push_back(i);
-        first.insert(first.end(), prefetched.begin(), prefetched.end());
         std::vector<uint8_t> first_out(first.size() * kRowBytes);
         pager.fetch_rows(first, first_out.data());
         verify(first, first_out);
+        const auto cold = pager.stats();
+        check(cold.cache_misses == first.size() && cold.cache_hits == 0, "SsdPager cold lookup counts");
 
         // Warm set of 16 rows fits inside the 32-row budget, so the second
         // fetch issues no reads and must be served entirely from the LRU.
@@ -164,17 +161,27 @@ inline void run_ssd_pager_test() {
         for (uint64_t i = 0; i < warm.size(); ++i) warm[i] = i;
         std::vector<uint8_t> warm_out(warm.size() * kRowBytes);
         pager.fetch_rows(warm, warm_out.data());
+        const auto before_repeat = pager.stats();
         pager.fetch_rows(warm, warm_out.data());
         verify(warm, warm_out);
 
         const auto stats = pager.stats();
-        check(stats.cache_hits >= warm.size(), "SsdPager reported no cache hits");
-        check(stats.cache_misses >= first.size(), "SsdPager reported too few cache misses");
+        check(stats.cache_hits - before_repeat.cache_hits == warm.size() &&
+              stats.cache_misses == before_repeat.cache_misses, "SsdPager warm lookup counts");
         check(stats.evictions > 0, "SsdPager never evicted with a 32-row budget");
         check(stats.cached_bytes <= 32 * kRowBytes, "SsdPager exceeded the RAM budget");
         check(stats.cached_rows <= 32, "SsdPager cached more rows than the budget allows");
         check(stats.bytes_read_from_disk > 0, "SsdPager reported no disk reads");
         check(stats.ram_budget_bytes == 32 * kRowBytes, "SsdPager reported the wrong budget");
+
+        // A prefetched row may already be cached or still in flight at fetch.
+        // Both schedules must return the same bytes.
+        std::vector<uint64_t> prefetched;
+        for (uint64_t i = 0; i < 16; ++i) prefetched.push_back(200 + i);
+        pager.prefetch_rows(prefetched);
+        std::vector<uint8_t> prefetched_out(prefetched.size() * kRowBytes);
+        pager.fetch_rows(prefetched, prefetched_out.data());
+        verify(prefetched, prefetched_out);
 
         bool threw = false;
         try {
