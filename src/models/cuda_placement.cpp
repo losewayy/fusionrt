@@ -314,11 +314,14 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         }
         ++expert_layers;
     }
+    const size_t trunk_cost_count = std::min<size_t>(costs.size(), static_cast<size_t>(raw.cfg.num_layers));
     int experts_per_layer = 0;
-    const auto moe_layer_ids = uniform_moe_layers(costs, &experts_per_layer);
+    const auto moe_layer_ids = uniform_moe_layers(
+        std::span<const MoeLayerCost>(costs.data(), trunk_cost_count), &experts_per_layer);
     const bool uniform_moe = !moe_layer_ids.empty() &&
         static_cast<int>(moe_layer_ids.size()) == std::count_if(
-            costs.begin(), costs.end(), [](const MoeLayerCost& cost) { return cost.experts > 0; });
+            costs.begin(), costs.begin() + static_cast<std::ptrdiff_t>(trunk_cost_count),
+            [](const MoeLayerCost& cost) { return cost.experts > 0; });
 
     if (active_tokens <= 0) active_tokens = d.max_seq_len;
     active_tokens = std::min(active_tokens, d.max_seq_len);
@@ -388,10 +391,12 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     // default 400 MiB.
     if (raw.cfg.moe.global_arena && expert_layers > 0 && all_expert_bytes > available / 2 &&
         available >= (size_t{256} << 20) && raw.cfg.moe.vram_reserve_mib > 0) {
+        const size_t base_reserve = static_cast<size_t>(raw.cfg.moe.vram_reserve_mib) << 20;
         // Reserve extra CUDA Graph & workspace headroom when native MTP verify is active.
-        const size_t mtp_extra = raw.layers.size() > static_cast<size_t>(raw.cfg.num_layers) ? (size_t{128} << 20) : 0;
-        const size_t reserve = std::min((static_cast<size_t>(raw.cfg.moe.vram_reserve_mib) << 20) + mtp_extra,
-                                        available / 8);
+        const size_t mtp_extra = raw.layers.size() > static_cast<size_t>(raw.cfg.num_layers)
+            ? (size_t{128} << 20)
+            : 0;
+        const size_t reserve = std::min(base_reserve + mtp_extra, available / 8);
         effective -= reserve;
         available -= reserve;
         std::clog << "MoE global arena vram_reserve_bytes=" << reserve << '\n';
@@ -696,10 +701,58 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         }
         return res;
     };
+    std::shared_ptr<GlobalExpertArena> fprof_prior_arena;
     if (override_count < 0) {
         if (choice.gpu_experts.empty() || pin_mtp_moe)
             choice = plan_experts(expert_budget);
         raw.cfg.gpu_experts = std::move(choice.gpu_experts);
+        if (heat_from_fprof && uniform_moe && !moe_layer_ids.empty() && experts_per_layer > 0) {
+            int trunk_gpu_slots = 0;
+            for (const int li : moe_layer_ids) trunk_gpu_slots += raw.cfg.gpu_experts[static_cast<size_t>(li)];
+            if (trunk_gpu_slots > 0 && trunk_gpu_slots < static_cast<int>(moe_layer_ids.size()) * experts_per_layer) {
+                GlobalExpertArena::Config prior_cfg{};
+                prior_cfg.num_layers = static_cast<int>(moe_layer_ids.size());
+                prior_cfg.experts_per_layer = experts_per_layer;
+                prior_cfg.l1_slots = trunk_gpu_slots;
+                auto loaded_prior = std::make_shared<GlobalExpertArena>(prior_cfg);
+                if (loaded_prior->load_fprof(utf8_fs_path(raw.cfg.moe.heat_profile))) {
+                    std::vector<int> counts(moe_layer_ids.size(), 0);
+                    for (int s = 0; s < loaded_prior->l1_slots(); ++s) {
+                        const int32_t gid = loaded_prior->slot_expert(s);
+                        if (gid >= 0) ++counts[static_cast<size_t>(gid / experts_per_layer)];
+                    }
+                    // Ensure every trunk pool layer keeps >= 1 L1 slot so CudaMoePool tracks all layers.
+                    if (trunk_gpu_slots >= static_cast<int>(moe_layer_ids.size())) {
+                        for (size_t a = 0; a < counts.size(); ++a) {
+                            if (counts[a] > 0) continue;
+                            const auto donor_it = std::max_element(counts.begin(), counts.end());
+                            if (*donor_it <= 1) break;
+                            const size_t donor = static_cast<size_t>(donor_it - counts.begin());
+                            --counts[donor];
+                            ++counts[a];
+                        }
+                    }
+                    if (choice.ranked_experts.size() < raw.layers.size())
+                        choice.ranked_experts.resize(raw.layers.size());
+                    for (size_t a = 0; a < moe_layer_ids.size(); ++a) {
+                        const int li = moe_layer_ids[a];
+                        raw.cfg.gpu_experts[static_cast<size_t>(li)] = counts[a];
+                        auto& ranked = choice.ranked_experts[static_cast<size_t>(li)];
+                        ranked.resize(static_cast<size_t>(experts_per_layer));
+                        std::iota(ranked.begin(), ranked.end(), 0);
+                        std::sort(ranked.begin(), ranked.end(), [&](int32_t lhs, int32_t rhs) {
+                            const double hl = loaded_prior->heat(
+                                GlobalExpertArena::global_id(static_cast<int>(a), lhs, experts_per_layer));
+                            const double hr = loaded_prior->heat(
+                                GlobalExpertArena::global_id(static_cast<int>(a), rhs, experts_per_layer));
+                            if (hl != hr) return hl > hr;
+                            return lhs < rhs;
+                        });
+                    }
+                    fprof_prior_arena = std::move(loaded_prior);
+                }
+            }
+        }
     } else {
         for (const auto& layer : heat) choice.ranked_experts.push_back(layer.ranked_experts);
     }
@@ -875,14 +928,54 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             const auto& layer_heat = heat.size() == costs.size() ? &heat[moe_layer_ids[a]] : nullptr;
             const bool ranked = layer_heat &&
                 layer_heat->ranked_experts.size() == static_cast<size_t>(experts_per_layer);
+            const auto* choice_ranked = (!ranked && moe_layer_ids[a] < choice.ranked_experts.size() &&
+                choice.ranked_experts[moe_layer_ids[a]].size() == static_cast<size_t>(experts_per_layer))
+                ? &choice.ranked_experts[moe_layer_ids[a]]
+                : nullptr;
             for (int r = 0; r < count; ++r) {
-                const int expert = ranked ? layer_heat->ranked_experts[r] : r;
+                const int expert = ranked ? layer_heat->ranked_experts[r]
+                    : (choice_ranked ? (*choice_ranked)[static_cast<size_t>(r)] : r);
                 resident.push_back(GlobalExpertArena::global_id(static_cast<int>(a), expert, experts_per_layer));
             }
         }
         if (resident.size() == static_cast<size_t>(experts_gpu) && arena.set_resident(resident) &&
             arena.check_invariants(nullptr)) {
-            if (heat.size() == costs.size()) {
+            if (fprof_prior_arena) {
+                // Normalize loaded prior heats so the L1 boundary slot starts around 2.0
+                // regardless of calibration length, allowing new domains to adapt while
+                // shielding stable residents behind swap_margin.
+                std::vector<double> all_prior;
+                all_prior.reserve(moe_layer_ids.size() * static_cast<size_t>(experts_per_layer));
+                double max_prior = 0.0;
+                for (size_t a = 0; a < moe_layer_ids.size(); ++a) {
+                    for (int e = 0; e < experts_per_layer; ++e) {
+                        const double h = fprof_prior_arena->heat(
+                            GlobalExpertArena::global_id(static_cast<int>(a), e, experts_per_layer));
+                        all_prior.push_back(h);
+                        max_prior = std::max(max_prior, h);
+                    }
+                }
+                double scale = 1.0;
+                if (experts_gpu > 0 && static_cast<size_t>(experts_gpu) <= all_prior.size()) {
+                    const size_t nth = static_cast<size_t>(experts_gpu - 1);
+                    std::nth_element(all_prior.begin(), all_prior.begin() + nth, all_prior.end(),
+                                     [](double x, double y) { return x > y; });
+                    const double prior_boundary = all_prior[nth];
+                    if (prior_boundary > 0.0) scale = 2.0 / prior_boundary;
+                    else if (max_prior > 0.0) scale = 8.0 / max_prior;
+                } else if (max_prior > 0.0) {
+                    scale = 8.0 / max_prior;
+                }
+                std::vector<double> raw_heat(static_cast<size_t>(experts_per_layer));
+                for (size_t a = 0; a < moe_layer_ids.size(); ++a) {
+                    for (int e = 0; e < experts_per_layer; ++e) {
+                        const double h = fprof_prior_arena->heat(
+                            GlobalExpertArena::global_id(static_cast<int>(a), e, experts_per_layer));
+                        raw_heat[static_cast<size_t>(e)] = std::min(32.0, h * scale);
+                    }
+                    arena.set_heat(static_cast<int>(a), raw_heat);
+                }
+            } else if (heat.size() == costs.size()) {
                 std::vector<double> frequencies(static_cast<size_t>(experts_per_layer));
                 for (size_t a = 0; a < moe_layer_ids.size(); ++a) {
                     const auto& layer_heat = heat[moe_layer_ids[a]];
@@ -951,7 +1044,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     const bool readonly_cache = encoded_experts || (mapped_experts && arena_cross_layer && built_arena);
     return {{kv_bytes, budget.graph_bytes, host_commit.host_kv_bytes, host_commit.host_checkpoint_bytes,
              host_commit.host_pinned_bytes}, std::move(report), std::move(built_arena), offload_tok_emb,
-             readonly_cache, gather_tok_emb};
+             readonly_cache, gather_tok_emb, static_cast<bool>(fprof_prior_arena)};
 }
 
 JsonObject cuda_placement_json(const CudaPlacementReport& report) {

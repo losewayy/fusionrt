@@ -732,14 +732,14 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             ac.num_layers = static_cast<int>(b.raw_layers.size());
             ac.experts_per_layer = p.E;
             ac.l1_slots = p.l1_slots;
-            ac.decay = 0.92;
-            ac.swap_decay = 0.97;
-            ac.adapt_every = 1;
+            ac.decay = 0.85;
+            ac.swap_decay = 0.96;
+            ac.adapt_every = 16;
             // Ring covers multiple full decode steps across all layers so hot decode
             // sightings are not flushed out by downstream layers before the next step.
             ac.recent_window = std::max(64, ac.num_layers * 8 * 32);
-            ac.recent_min = 1;
-            ac.swap_margin = 1.15;
+            ac.recent_min = 2;
+            ac.swap_margin = 1.25;
             p.arena = GlobalExpertArena(ac);
             p.layers.resize(b.raw_layers.size());
             // Interleave L1 slots across all pool layers by rank so ElasticSlotBorrower
@@ -1073,10 +1073,14 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             if (heat_prior && heat_prior->initialized()) {
                 for (size_t pl = 0; pl < p->layers.size(); ++pl) {
                     const auto* ml = p->layers[pl].layer;
-                    if (!ml || ml->model_layer_index < 0 || ml->model_layer_index >= heat_prior->num_layers()) continue;
+                    if (!ml) continue;
+                    const int heat_layer = p->layers[pl].model_moe_index >= 0 &&
+                        p->layers[pl].model_moe_index < heat_prior->num_layers()
+                        ? p->layers[pl].model_moe_index : ml->model_layer_index;
+                    if (heat_layer < 0 || heat_layer >= heat_prior->num_layers()) continue;
                     std::vector<double> layer_heat(static_cast<size_t>(p->E), 0.0);
                     for (int e = 0; e < p->E; ++e) {
-                        const int32_t global_gid = GlobalExpertArena::global_id(ml->model_layer_index, e, p->E);
+                        const int32_t global_gid = GlobalExpertArena::global_id(heat_layer, e, p->E);
                         layer_heat[static_cast<size_t>(e)] = heat_prior->placement_heat(global_gid);
                     }
                     p->arena.set_heat(static_cast<int>(pl), layer_heat);
@@ -1424,13 +1428,15 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     auto readonly_cache = weight_placement.readonly_expert_cache
         ? std::make_shared<CudaExpertCache>(ctx) : nullptr;
     CudaContext::WeightUploadBatch uploads(ctx);
-    if (!upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
+    if (upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     qwen4exp_, hooks,
                                     layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
                                     placement.ranked_experts, pack_native, stage_, trunk_bytes, gdn_stages_,
                                     &l2_host, &moe_pools_, global_expert_arena_.get(),
                                     weight_placement.offload_tok_embeddings, &mapped_tok_embeddings_, readonly_cache,
                                     weight_placement.gather_tok_embeddings)) {
+        for (auto& pool : moe_pools_) pool->fprof_seeded = weight_placement.fprof_seeded;
+    } else {
         return false;
     }
     if (load_mtp_) {
@@ -1543,13 +1549,15 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     auto readonly_cache = weight_placement.readonly_expert_cache
         ? std::make_shared<CudaExpertCache>(ctx) : nullptr;
     CudaContext::WeightUploadBatch uploads(ctx);
-    if (!upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
+    if (upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     qwen4exp_, hooks,
                                     layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
                                     placement.ranked_experts, false, stage_, trunk_bytes, gdn_stages_, &l2_host,
                                     &moe_pools_, global_expert_arena_.get(),
                                     weight_placement.offload_tok_embeddings, &mapped_tok_embeddings_, readonly_cache,
                                     weight_placement.gather_tok_embeddings)) {
+        for (auto& pool : moe_pools_) pool->fprof_seeded = weight_placement.fprof_seeded;
+    } else {
         return false;
     }
     if (load_mtp_) {

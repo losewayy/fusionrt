@@ -2,6 +2,7 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "cuda_executor.h"
+#include "cuda_moe_pool.h"
 #include "cuda_session.h"
 #include "cuda_weights.h"
 #endif
@@ -318,6 +319,58 @@ CudaPlacementReport FusionModel::preflight_cuda_gguf(CudaContext& ctx, const std
 std::optional<CudaPlacementReport> FusionModel::cuda_placement() const {
     const std::lock_guard lock(cuda_mutex_);
     return weights_->placement();
+}
+
+bool FusionModel::save_moe_fprof_cuda(const std::string& path) const {
+    if (path.empty()) return false;
+    const std::lock_guard lock(cuda_mutex_);
+    const auto fspath = std::filesystem::path(std::u8string(path.begin(), path.end()));
+    const auto& pools = weights_->moe_pools();
+    if (!pools.empty()) {
+        int total_layers = 0;
+        int experts = 0;
+        int total_slots = 0;
+        bool has_lifetime = false;
+        for (const auto& p : pools) {
+            if (!p || !p->arena.initialized()) continue;
+            if (!experts) experts = p->E;
+            else if (p->E != experts) { experts = 0; break; }
+            total_layers += p->arena.num_layers();
+            total_slots += p->arena.l1_slots();
+            if (p->lifetime_observations > 0 &&
+                p->lifetime_counts.size() == static_cast<size_t>(p->arena.num_layers()) * static_cast<size_t>(p->E)) {
+                has_lifetime = true;
+            }
+        }
+        if (total_layers > 0 && experts > 0 && total_slots > 0 && total_slots < total_layers * experts) {
+            GlobalExpertArena::Config cfg{};
+            cfg.num_layers = total_layers;
+            cfg.experts_per_layer = experts;
+            cfg.l1_slots = total_slots;
+            GlobalExpertArena merged(cfg);
+            for (const auto& p : pools) {
+                if (!p || !p->arena.initialized()) continue;
+                const bool use_life = has_lifetime && p->lifetime_observations > 0 &&
+                    p->lifetime_counts.size() == p->layers.size() * static_cast<size_t>(experts);
+                for (size_t pl = 0; pl < p->layers.size(); ++pl) {
+                    const auto& lr = p->layers[pl];
+                    if (lr.model_moe_index < 0 || lr.model_moe_index >= total_layers) continue;
+                    std::vector<double> layer_heat(static_cast<size_t>(experts), 0.0);
+                    for (int e = 0; e < experts; ++e) {
+                        layer_heat[static_cast<size_t>(e)] = use_life
+                            ? p->lifetime_counts[pl * static_cast<size_t>(experts) + static_cast<size_t>(e)]
+                            : p->arena.heat(GlobalExpertArena::global_id(static_cast<int>(pl), e, experts));
+                    }
+                    merged.set_heat(lr.model_moe_index, layer_heat);
+                }
+            }
+            return merged.save_fprof(fspath);
+        }
+    }
+    if (const auto& prior = weights_->global_expert_arena(); prior && prior->initialized()) {
+        return prior->save_fprof(fspath);
+    }
+    return false;
 }
 
 ModelMemory FusionModel::inspect_cuda(CudaContext& ctx) {

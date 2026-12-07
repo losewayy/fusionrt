@@ -125,6 +125,7 @@ public:
     CudaPlacementReport preflight_cuda_gguf(CudaContext& ctx, const std::string& path, int context,
                                            size_t attached_device_bytes, size_t pending_scratch_bytes);
     std::optional<CudaPlacementReport> cuda_placement() const;
+    bool save_moe_fprof_cuda(const std::string& path) const;
     int prefill_batch_limit(CudaContext& ctx, bool verify = false) const;
 
     const std::vector<CudaDenseGQALayer>& dense_layers() const;

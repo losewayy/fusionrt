@@ -1077,17 +1077,32 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
     FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
     if (swap_stream) FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(swap_stream));
 
-    if (prefill_route_counts_device && prefill_warmed) {
-        for (size_t layer = 0; layer < layer_count; ++layer) {
-            arena.warm_prefill_counts(static_cast<int>(layer),
-                {prefill_route_counts_host.get() + layer * E, static_cast<size_t>(E)});
+    if (prefill_warmed && !has_decoded_ && !fprof_seeded) {
+        if (prefill_route_counts_device) {
+            for (size_t layer = 0; layer < layer_count; ++layer) {
+                arena.warm_prefill_counts(static_cast<int>(layer),
+                    {prefill_route_counts_host.get() + layer * E, static_cast<size_t>(E)});
+            }
+        } else if (prefill_pinned_idx) {
+            size_t offset = 0;
+            for (const auto& [pl, cnt] : prefill_recorded_batches) {
+                arena.warm_prefill_layer(pl, std::span<const int32_t>(prefill_pinned_idx.get() + offset,
+                                                                      static_cast<size_t>(cnt)));
+                offset += static_cast<size_t>(cnt);
+            }
         }
-    } else if (prefill_warmed && !has_decoded_ && prefill_pinned_idx) {
-        size_t offset = 0;
-        for (const auto& [pl, cnt] : prefill_recorded_batches) {
-            arena.warm_prefill_layer(pl, std::span<const int32_t>(prefill_pinned_idx.get() + offset,
-                                                                  static_cast<size_t>(cnt)));
-            offset += static_cast<size_t>(cnt);
+        arena.normalize_prefill_heat(1.0);
+    }
+    if (!has_decoded_) {
+        decode_ticks = 0;
+        window_routes = 0;
+        window_misses = 0;
+        if (prefill_warmed && prefill_route_counts_device) {
+            if (lifetime_counts.size() != layer_count * E) lifetime_counts.assign(layer_count * E, 0.0);
+            for (size_t i = 0; i < layer_count * E; ++i) {
+                lifetime_counts[i] += static_cast<double>(prefill_route_counts_host.get()[i]);
+            }
+            ++lifetime_observations;
         }
     }
     prefill_recorded_batches.clear();
@@ -1097,11 +1112,11 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
     const int borrow_begin = leave.restored.begin;
     const size_t n = layers.size();
 
-    // Seed L1 with prompt top-K only before first decode; after decode has warmed
-    // L1, preserve the entire L1 working set cleanly across subsequent prefills.
+    // Seed L1 with prompt top-K only before first decode on cold starts; when a
+    // calibrated .fprof initialized L1 or decode already ran, preserve L1 cleanly.
     std::vector<int32_t> target_resident(static_cast<size_t>(l1_slots), -1);
     std::vector<uint8_t> keep_slot(static_cast<size_t>(l1_slots), 0);
-    if (prefill_warmed && !has_decoded_) {
+    if (prefill_warmed && !has_decoded_ && !fprof_seeded) {
         for (int s = 0; s < borrow_begin; ++s) {
             target_resident[static_cast<size_t>(s)] = arena.slot_expert(s);
             keep_slot[static_cast<size_t>(s)] = 1;
@@ -1335,7 +1350,6 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
         if (readonly_cache) readonly_cache->upload(copies, swap_stream, ExpertUploadPhase::Restore);
     }
     arena.set_resident(target_resident);
-    if (prefill_warmed && !has_decoded_) arena.normalize_prefill_heat(0.5);
     for (size_t i = 0; i < n; ++i) {
         auto* layer = layers[i].layer;
         for (int e = 0; e < E; ++e) {
@@ -1481,10 +1495,21 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
         }
         const std::span<const int32_t> ids(m->routed_ids, static_cast<size_t>(routes));
         arena.observe_layer_routes(static_cast<int>(l), ids);
+        if (lifetime_counts.size() != L * static_cast<size_t>(E)) {
+            lifetime_counts.assign(L * static_cast<size_t>(E), 0.0);
+        }
+        const size_t base = l * static_cast<size_t>(E);
+        for (const int32_t eid : ids) {
+            if (eid >= 0 && eid < E) lifetime_counts[base + static_cast<size_t>(eid)] += 1.0;
+        }
         if (cpu > 0) missed_layers.emplace_back(static_cast<int>(l), ids);
+        window_routes += routes;
+        window_misses += cpu;
     }
+    ++lifetime_observations;
 
-    if (swap_in_flight && missed_layers.empty() == false) {
+    const int adapt_every = std::max(1, arena.config().adapt_every);
+    if (swap_in_flight && !missed_layers.empty()) {
         static const bool pprof = []() {
             const char* e = std::getenv("FUSIONRT_PREFILL_PROFILE");
             return e && e[0] == '1';
@@ -1493,27 +1518,31 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
             std::fprintf(stderr, "[SWAP_SKIP tick=%lld] swap_in_flight still busy!\n", static_cast<long long>(decode_ticks));
         }
     }
-    if (!swap_in_flight && !missed_layers.empty()) {
-        const bool burst = decode_ticks <= 32;
-        const int total_budget = burst ? 48 : 16;
-        const int per_layer = burst ? 6 : 2;
-        int dbg_moves = 0;
-        // Enforce swap_margin + recent_min even during ticks 1..24 so 1-hit cold misses
-        // never thrash warm L1 residents (Basalt/Strata heat-gated hysteresis).
-        launch_swaps_batch(missed_layers, stream, false, total_budget, per_layer,
-                           dp.active ? &dp.moe_admit_host_ms : nullptr,
-                           dp.active ? &dp.moe_admit_bytes : nullptr,
-                           &dbg_moves);
-        if (dp.active) dp.moe_admit_moves += dbg_moves;
-        static const bool pprof = []() {
-            const char* e = std::getenv("FUSIONRT_PREFILL_PROFILE");
-            return e && e[0] == '1';
-        }();
-        if (pprof && (decode_ticks == 1 || decode_ticks == 16 || decode_ticks == 32 || decode_ticks == 63)) {
-            std::fprintf(stderr, "[SWAP_STAT tick=%lld] missed_layers=%zu moves=%d hit=%lld/%lld\n",
-                         static_cast<long long>(decode_ticks), missed_layers.size(), dbg_moves,
-                         counters ? static_cast<long long>(counters->vram) : -1LL,
-                         counters ? static_cast<long long>(counters->total) : -1LL);
+    if (!swap_in_flight && (decode_ticks % adapt_every == 0)) {
+        const double miss_rate = window_routes > 0
+            ? static_cast<double>(window_misses) / static_cast<double>(window_routes)
+            : 0.0;
+        window_routes = 0;
+        window_misses = 0;
+        if (!missed_layers.empty()) {
+            const int total_budget = miss_rate > 0.20 ? 64 : (miss_rate > 0.12 ? 32 : (miss_rate > 0.07 ? 12 : 4));
+            const int per_layer = miss_rate > 0.20 ? 8 : (miss_rate > 0.12 ? 4 : (miss_rate > 0.07 ? 2 : 1));
+            int dbg_moves = 0;
+            launch_swaps_batch(missed_layers, stream, false, total_budget, per_layer,
+                               dp.active ? &dp.moe_admit_host_ms : nullptr,
+                               dp.active ? &dp.moe_admit_bytes : nullptr,
+                               &dbg_moves);
+            if (dp.active) dp.moe_admit_moves += dbg_moves;
+            static const bool pprof = []() {
+                const char* e = std::getenv("FUSIONRT_PREFILL_PROFILE");
+                return e && e[0] == '1';
+            }();
+            if (pprof && (decode_ticks == 16 || decode_ticks == 32 || decode_ticks == 64 || decode_ticks == 128)) {
+                std::fprintf(stderr, "[SWAP_STAT tick=%lld] miss=%.2f missed_layers=%zu moves=%d hit=%lld/%lld\n",
+                             static_cast<long long>(decode_ticks), miss_rate, missed_layers.size(), dbg_moves,
+                             counters ? static_cast<long long>(counters->vram) : -1LL,
+                             counters ? static_cast<long long>(counters->total) : -1LL);
+            }
         }
     }
     async_active_.store(false, std::memory_order_release);

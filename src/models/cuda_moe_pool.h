@@ -91,8 +91,13 @@ struct CudaMoePool {
     size_t pinned_swap_capacity = 0;
     bool swap_in_flight = false;
     bool has_decoded_ = false;
+    bool fprof_seeded = false;
     std::vector<PendingCommit> pending_commits;
     int64_t decode_ticks = 0;
+    int64_t window_routes = 0;
+    int64_t window_misses = 0;
+    std::vector<double> lifetime_counts;
+    int64_t lifetime_observations = 0;
 
     // Elastic prefill double-buffered streaming state over borrowed L1 tail
     bool prefill_active = false;

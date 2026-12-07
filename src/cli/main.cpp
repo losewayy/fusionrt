@@ -63,7 +63,7 @@ void print_usage(std::string_view command = {}) {
     const auto placement = "  CUDA: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE|--no-profile] [--threads N] [--cpu-affinity auto|spread|none]\n"
                            "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB] [--gdn-state-dtype fp32|bf16]\n"
                            "  [--moe-gpu-experts N] [--moe-route-profile FILE] [--moe-dynamic-cache]\n"
-                           "  [--moe-global-arena|--no-moe-global-arena] [--moe-fprof FILE] [--vram-reserve-mib N] [--ram-reserve-mib N]\n"
+                           "  [--moe-global-arena|--no-moe-global-arena] [--moe-fprof FILE] [--save-moe-fprof FILE] [--vram-reserve-mib N] [--ram-reserve-mib N]\n"
                            "  [--hc8|--no-hc8] [--mtp-draft-q2]\n";
     const auto vulkan = "  Vulkan: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE|--no-profile]\n";
     const auto elastic = "  [--elastic-vram|--no-elastic-vram] (enabled by default)\n";
@@ -235,6 +235,7 @@ struct CudaPlacementOptions {
     double moe_pcie_frac = -1.0;
     bool global_arena = true;
     std::string heat_profile;
+    std::string save_heat_profile;
     int vram_reserve_mib = 400, ram_reserve_mib = 2048;
     bool hc8 = false, mtp_draft_q2 = false;
 
@@ -280,6 +281,12 @@ struct CudaPlacementOptions {
         if (option == "--moe-fprof") {
             if (value.empty() || value.starts_with("--")) throw std::invalid_argument("Expected a file for --moe-fprof");
             heat_profile = value;
+            specified = cuda_only = true;
+            return true;
+        }
+        if (option == "--save-moe-fprof") {
+            if (value.empty() || value.starts_with("--")) throw std::invalid_argument("Expected a file for --save-moe-fprof");
+            save_heat_profile = value;
             specified = cuda_only = true;
             return true;
         }
@@ -888,6 +895,8 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             speculative.mtp = true;
             speculative.draft_tokens = 0;
             std::clog << "auto-config: enabled --spec-mtp --draft-tokens auto (native MTP detected; pass --no-spec-mtp to disable)\n";
+        } else if (speculative.mtp && !speculative.draft_tokens_set) {
+            speculative.draft_tokens = 0;
         }
         if (backend == "vulkan") {
 #ifndef FUSIONRT_ENABLE_VULKAN
@@ -1314,6 +1323,8 @@ int cmd_bench_real(int argc, char** argv) {
         speculative.mtp = true;
         speculative.draft_tokens = 0;
         std::clog << "auto-config: enabled --spec-mtp --draft-tokens auto (native MTP detected; pass --no-spec-mtp to disable)\n";
+    } else if (speculative.mtp && !speculative.draft_tokens_set) {
+        speculative.draft_tokens = 0;
     }
     speculative.validate(true);
 
@@ -1334,7 +1345,11 @@ int cmd_bench_real(int argc, char** argv) {
     profile.discover(argv[0]);
     if (ubatch_explicit && (ubatch <= 0 || ubatch > kExplicitCudaUbatchMax))
         throw std::invalid_argument("--ubatch must be between 1 and " + std::to_string(kExplicitCudaUbatchMax));
-    CudaContext ctx(0, 0, cuda_prefill_scratch_mib(ubatch_explicit ? ubatch : 0));
+    const int longest = *std::max_element(lengths.begin(), lengths.end());
+    const size_t bench_scratch_mib = (!ubatch_explicit && longest == 0)
+        ? std::min<size_t>(cuda_prefill_scratch_mib(0), 128)
+        : cuda_prefill_scratch_mib(ubatch_explicit ? ubatch : 0);
+    CudaContext ctx(0, 0, bench_scratch_mib);
     ctx.set_kv_dtype(kv_dtype);
     FusionModel model(placement.configure());
     placement.apply(ctx, model);
@@ -1343,7 +1358,6 @@ int cmd_bench_real(int argc, char** argv) {
     if (ubatch_explicit) ctx.set_prefill_batch(ubatch);
     BpeTokenizer tokenizer;
     load_tokenizer(tokenizer, path);
-    const int longest = *std::max_element(lengths.begin(), lengths.end());
     const int context = max_seq > 0 ? max_seq : std::max(4096, longest + decode_tokens + 16);
     configure_cuda_model_profile(ctx, model, profile, true, graph_option);
     const auto load_start = std::chrono::steady_clock::now();
@@ -1405,6 +1419,12 @@ int cmd_bench_real(int argc, char** argv) {
     }
     if (json_stdout) std::cout << json << '\n';
     else std::cout << report.markdown();
+    if (!placement.save_heat_profile.empty()) {
+        if (model.save_moe_fprof_cuda(placement.save_heat_profile))
+            std::clog << "MoE global arena saved fprof " << placement.save_heat_profile << '\n';
+        else
+            std::clog << "MoE global arena could not write fprof " << placement.save_heat_profile << '\n';
+    }
     return 0;
 #endif
 }
@@ -1506,6 +1526,8 @@ int cmd_run(int argc, char** argv) {
         speculative.mtp = true;
         speculative.draft_tokens = 0;
         std::clog << "auto-config: enabled --spec-mtp --draft-tokens auto (native MTP detected; pass --no-spec-mtp to disable)\n";
+    } else if (speculative.mtp && !speculative.draft_tokens_set) {
+        speculative.draft_tokens = 0;
     }
     if (trace_moe && speculative.enabled()) throw std::invalid_argument("--trace-moe requires standard decoding");
     if (block_diffusion && (backend_s != "cuda" || model_path.empty() || chat_mode || speculative.enabled() ||
@@ -1550,7 +1572,10 @@ int cmd_run(int argc, char** argv) {
         std::cerr << "CUDA backend was not enabled in this build.\n";
         return 1;
 #else
-        CudaContext ctx(0, model_path.empty() ? 512 : 0, cuda_prefill_scratch_mib(ubatch.value_or(0)));
+        const size_t run_scratch_mib = (!chat_mode && !ubatch && image_paths.empty() && !model_path.empty() && prompt.size() <= 4096)
+            ? std::min<size_t>(cuda_prefill_scratch_mib(0), 144)
+            : cuda_prefill_scratch_mib(ubatch.value_or(0));
+        CudaContext ctx(0, model_path.empty() ? 512 : 0, run_scratch_mib);
         if (ubatch) ctx.set_prefill_batch(*ubatch);
         const auto load_start = std::chrono::steady_clock::now();
         placement.apply(ctx, model);
@@ -1737,6 +1762,12 @@ int cmd_run(int argc, char** argv) {
                     std::cout << '\n';
                 }
             }
+        }
+        if (!placement.save_heat_profile.empty()) {
+            if (model.save_moe_fprof_cuda(placement.save_heat_profile))
+                std::clog << "MoE global arena saved fprof " << placement.save_heat_profile << '\n';
+            else
+                std::clog << "MoE global arena could not write fprof " << placement.save_heat_profile << '\n';
         }
         return 0;
 #endif
