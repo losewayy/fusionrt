@@ -1,0 +1,87 @@
+#version 450
+
+// Bin MoE routes [M * top_k] into resident slots [0..resident-1] and emit active (slot, m_tile) work tiles.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Ids { int ids[]; };
+layout(std430, binding = 1) readonly buffer SlotMap { int expert_to_slot[]; };
+layout(std430, binding = 2) writeonly buffer SortedRoutes { uint sorted_routes[]; };
+layout(std430, binding = 3) writeonly buffer TileMeta { uvec4 tile_meta[]; };
+layout(std430, binding = 4) writeonly buffer Counters { uint counters[]; };
+
+layout(push_constant) uniform Push {
+    int M, top_k, num_experts, resident, mapped, block_m;
+} pc;
+
+shared uint s_counts[1024];
+shared uint s_offsets[1024];
+shared uint s_cursors[1024];
+shared uint s_tile_offsets[1024];
+shared uint s_slot_expert[1024];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint R = uint(pc.M * pc.top_k);
+    const uint S = uint(pc.resident);
+    const uint BM = uint(pc.block_m);
+
+    for (uint s = tid; s < S; s += 256u) {
+        s_counts[s] = 0u;
+        s_slot_expert[s] = s;
+    }
+    barrier();
+
+    for (uint r = tid; r < R; r += 256u) {
+        const int eid = ids[r];
+        int slot = -1;
+        if (eid >= 0 && eid < pc.num_experts) {
+            slot = pc.mapped != 0 ? expert_to_slot[eid] : eid;
+        }
+        if (slot >= 0 && slot < pc.resident) {
+            atomicAdd(s_counts[slot], 1u);
+            if (pc.mapped != 0) s_slot_expert[slot] = uint(eid);
+        }
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint route_acc = 0u;
+        uint tile_acc = 0u;
+        for (uint s = 0u; s < S; ++s) {
+            const uint c = s_counts[s];
+            s_offsets[s] = route_acc;
+            s_cursors[s] = route_acc;
+            s_tile_offsets[s] = tile_acc;
+            route_acc += c;
+            tile_acc += (c + BM - 1u) / BM;
+        }
+        counters[0] = tile_acc;
+        counters[1] = route_acc;
+    }
+    barrier();
+
+    for (uint r = tid; r < R; r += 256u) {
+        const int eid = ids[r];
+        int slot = -1;
+        if (eid >= 0 && eid < pc.num_experts) {
+            slot = pc.mapped != 0 ? expert_to_slot[eid] : eid;
+        }
+        if (slot >= 0 && slot < pc.resident) {
+            const uint dst = atomicAdd(s_cursors[slot], 1u);
+            sorted_routes[dst] = r;
+        }
+    }
+
+    for (uint s = tid; s < S; s += 256u) {
+        const uint cnt = s_counts[s];
+        if (cnt == 0u) continue;
+        const uint start0 = s_offsets[s];
+        const uint t0 = s_tile_offsets[s];
+        const uint ntiles = (cnt + BM - 1u) / BM;
+        const uint eid = s_slot_expert[s];
+        for (uint t = 0u; t < ntiles; ++t) {
+            const uint off = t * BM;
+            tile_meta[t0 + t] = uvec4(s, start0 + off, min(BM, cnt - off), eid);
+        }
+    }
+}

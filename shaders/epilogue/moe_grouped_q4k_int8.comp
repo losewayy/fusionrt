@@ -1,0 +1,171 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+// Grouped INT8 CoopMat MoE Q4_K kernel:
+// mode=1: fused gate+up projection with SiLU/GeGLU and per-expert scales -> intermediate[route, I]
+// mode=2: down projection from packed intermediate -> group_down[route, H]
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer PackedX { uint packed[]; };
+layout(std430, binding = 1) readonly buffer W { uint w[]; };
+layout(std430, binding = 2) readonly buffer SortedRoutes { uint sorted_routes[]; };
+layout(std430, binding = 3) readonly buffer TileMeta { uvec4 tile_meta[]; };
+layout(std430, binding = 4) readonly buffer Counters { uint counters[]; };
+layout(std430, binding = 5) writeonly buffer Out { float out_buf[]; };
+layout(std430, binding = 6) readonly buffer AuxA { float aux_a[]; };
+layout(std430, binding = 7) readonly buffer AuxB { float aux_b[]; };
+
+layout(push_constant) uniform Push {
+    int mode, M, K, N, top_k, flags;
+    uint up_offset;
+    int resident;
+} pc;
+
+#define FUSIONRT_MAINLINE_ONLY
+#include "codec_common.glsl"
+#include "activation.glsl"
+#include "../matmul/q4k_int8_layout.glsl"
+
+const uint BM = 16u;
+const uint BK = Q4K_INT8_BLOCK;       // 32
+const uint WORDS = Q4K_INT8_QUANT_WORDS; // 8
+const uint BN_GATE = 32u;
+const uint BN_DOWN = 64u;
+const uint PROD_STRIDE = 16u;         // 64 int32 columns / 4
+const uint HALF_TILE = 16u;
+
+shared uint s_routes[BM];
+shared uint s_act_rows[BM];
+shared i8vec4 s_act[BM * WORDS];
+shared float s_a_scales[BM];
+shared int s_a_sums[BM];
+shared i8vec4 s_w[BN_DOWN * WORDS];
+shared vec2 s_w_affine[BN_DOWN];
+shared ivec4 s_prod[BM * PROD_STRIDE];
+
+i8vec4 unpack_bytes(uint bits) {
+    return i8vec4(ivec4(bits << 24u, bits << 16u, bits << 8u, bits) >> 24);
+}
+
+void main() {
+    if (gl_WorkGroupID.y >= counters[0]) return;
+    const uint tid = gl_LocalInvocationIndex;
+    const uvec4 meta = tile_meta[gl_WorkGroupID.y];
+    const uint slot = meta.x;
+    const uint start = meta.y;
+    const uint count = meta.z;
+    const uint expert = meta.w;
+    const bool gate_up = (pc.mode == 1);
+    const bool separate = (pc.flags & 2) != 0;
+    const uint bn = gate_up ? BN_GATE : BN_DOWN;
+    const uint n0 = gl_WorkGroupID.x * bn;
+
+    if (tid < count) {
+        const uint r = sorted_routes[start + tid];
+        s_routes[tid] = r;
+        s_act_rows[tid] = gate_up ? (r / uint(pc.top_k)) : r;
+    }
+    barrier();
+
+    const uvec2 block = weight_block_layout(DTYPE_Q4_K);
+    const uint k_tiles = uint(pc.K) / BK;
+    const uint row_bytes = (uint(pc.K) / block.x) * block.y;
+    const uint slot_stride_g = (separate ? slot : 2u * slot) * uint(pc.N) * row_bytes;
+    const uint slot_stride_u = separate
+        ? pc.up_offset + slot * uint(pc.N) * row_bytes
+        : slot_stride_g + uint(pc.N) * row_bytes;
+    const uint slot_stride_d = slot * uint(pc.N) * row_bytes;
+
+    vec4 acc[2] = vec4[2](vec4(0.0), vec4(0.0));
+    const uint ar = tid / WORDS;
+    const uint aword = tid % WORDS;
+    const bool valid_a = ar < count;
+
+    for (uint k = 0u; k < uint(pc.K); k += BK) {
+        const uint a_base = valid_a ? ((s_act_rows[ar] * k_tiles + k / BK) * Q4K_INT8_RECORD_WORDS) : 0u;
+        s_act[tid] = unpack_bytes(valid_a ? packed[a_base + aword] : 0u);
+        if (aword == 0u) {
+            s_a_scales[ar] = valid_a ? uintBitsToFloat(packed[a_base + Q4K_INT8_SCALE_WORD]) : 0.0;
+            s_a_sums[ar] = valid_a ? int(packed[a_base + Q4K_INT8_SUM_WORD]) : 0;
+        }
+
+        const uint k_blk_off = (k / block.x) * block.y;
+        const uint k_inner = k % block.x;
+        for (uint i = tid; i < BN_DOWN * WORDS; i += 128u) {
+            const uint r = i / WORDS;
+            const uint word = i % WORDS;
+            uint col = 0u;
+            uint row_base = 0u;
+            if (gate_up) {
+                const bool is_up = r >= BN_GATE;
+                col = n0 + (is_up ? r - BN_GATE : r);
+                row_base = (is_up ? slot_stride_u : slot_stride_g) + col * row_bytes + k_blk_off;
+            } else {
+                col = n0 + r;
+                row_base = slot_stride_d + col * row_bytes + k_blk_off;
+            }
+            const bool valid_col = col < uint(pc.N);
+            s_w[i] = unpack_bytes(valid_col
+                ? weight_k45_shifted_lows4(DTYPE_Q4_K, row_base, k_inner + word * 4u) & 0x0f0f0f0fu
+                : 0u);
+            if (word == 0u) {
+                s_w_affine[r] = valid_col ? weight_k45_affine(row_base, k_inner / BK) : vec2(0.0);
+            }
+        }
+        barrier();
+
+        const uint col_sub = gl_SubgroupID * HALF_TILE;
+        coopmat<int8_t, gl_ScopeSubgroup, HALF_TILE, BK, gl_MatrixUseA> a;
+        coopmat<int8_t, gl_ScopeSubgroup, BK, HALF_TILE, gl_MatrixUseB> b;
+        coopMatLoad(a, s_act, 0u, WORDS, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b, s_w, col_sub * WORDS, WORDS, gl_CooperativeMatrixLayoutColumnMajor);
+        coopmat<int, gl_ScopeSubgroup, HALF_TILE, HALF_TILE, gl_MatrixUseAccumulator> d =
+            coopMatMulAdd(a, b, coopmat<int, gl_ScopeSubgroup, HALF_TILE, HALF_TILE, gl_MatrixUseAccumulator>(0));
+        coopMatStore(d, s_prod, col_sub / 4u, PROD_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+
+        const uint r_acc = tid / 8u;
+        const uint c_base = tid % 8u;
+        for (uint j = 0u; j < 2u; ++j) {
+            const uint c4 = j * 8u + c_base;
+            const uint c = c4 * 4u;
+            const vec4 scales = vec4(s_w_affine[c].x, s_w_affine[c + 1u].x, s_w_affine[c + 2u].x, s_w_affine[c + 3u].x);
+            const vec4 offsets = vec4(s_w_affine[c].y, s_w_affine[c + 1u].y, s_w_affine[c + 2u].y, s_w_affine[c + 3u].y);
+            const vec4 affine = fma(scales, vec4(s_prod[r_acc * PROD_STRIDE + c4]), offsets * float(s_a_sums[r_acc]));
+            acc[j] = fma(vec4(s_a_scales[r_acc]), affine, acc[j]);
+        }
+        barrier();
+    }
+
+    const uint r = tid / 8u;
+    if (r >= count) return;
+    const uint route_idx = s_routes[r];
+    if (gate_up) {
+        const uint col = n0 + (tid % 8u) * 4u;
+        if (col >= uint(pc.N)) return;
+        vec4 g = acc[0];
+        vec4 u = acc[1];
+        if ((pc.flags & 8) != 0) g *= aux_a[expert];
+        if ((pc.flags & 16) != 0) u *= aux_b[expert];
+        vec4 act;
+        if ((pc.flags & 4) != 0) {
+            act = gelu_tanh(g);
+        } else {
+            act = vec4(silu(g.x), silu(g.y), silu(g.z), silu(g.w));
+        }
+        const vec4 val = act * u;
+        const uint out_base = route_idx * uint(pc.N) + col;
+        for (uint k = 0u; k < 4u && col + k < uint(pc.N); ++k) out_buf[out_base + k] = val[k];
+    } else {
+        for (uint j = 0u; j < 2u; ++j) {
+            const uint col = n0 + j * 32u + (tid % 8u) * 4u;
+            if (col >= uint(pc.N)) continue;
+            const uint out_base = route_idx * uint(pc.N) + col;
+            for (uint k = 0u; k < 4u && col + k < uint(pc.N); ++k) out_buf[out_base + k] = acc[j][k];
+        }
+    }
+}

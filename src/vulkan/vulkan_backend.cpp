@@ -1004,6 +1004,8 @@ const VkPipelineEntry& VkContext::get_pipeline_with_specialization(const std::st
         shader_name == "matmul/gemv_quant_k_storage16_glu.spv" ||
         shader_name.starts_with("matmul/gemv_quant_k_storage16_wide") ||
         shader_name.starts_with("matmul/gemm_tensor_quant") ||
+        shader_name == "epilogue/moe_grouped_q4k_int8.spv" ||
+        shader_name == "epilogue/moe_grouped_coopmat.spv" ||
         shader_name.starts_with("matmul/gemm_tensor_panel") ||
         shader_name == "sequence/gdn_chunk_bf16.spv" || shader_name == "sequence/gdn_normalize.spv" ||
         shader_name.starts_with("sequence/flash_attention_prefill_tensor") ||

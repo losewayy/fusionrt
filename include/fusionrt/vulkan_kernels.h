@@ -65,6 +65,22 @@ struct PushMoeQuant {
     uint32_t gate_offset, up_offset, down_offset;
     float route_scale;
 };
+struct PushMoeGroupBin {
+    int M, top_k, num_experts, resident, mapped, block_m;
+};
+struct PushMoeGroupQ4k {
+    int mode, M, K, N, top_k, flags;
+    uint32_t up_offset;
+    int resident;
+};
+struct PushMoeGroupCoopmat {
+    int mode, M, K, N, top_k, flags, gate_dtype, up_dtype, down_dtype;
+    uint32_t up_offset;
+    int resident;
+};
+struct PushMoeGroupCombine {
+    int M, H, num_experts, top_k, resident, flags;
+};
 struct PushGemma {
     int mode = 0, M = 0, N = 0, num_q_heads = 0, num_kv_heads = 0, head_dim = 0;
     int rot_dim = 0, start_pos = 0, kv_dtype = 0, flags = 0;

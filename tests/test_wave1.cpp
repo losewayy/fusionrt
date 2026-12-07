@@ -7,6 +7,7 @@
 #include "test_vulkan_v3_replay.h"
 #include "test_vulkan_perf_c.h"
 #include "test_vulkan_moe_store.h"
+#include "test_vulkan_moe_prefill.h"
 #endif
 #include "test_support.h"
 #include "test_adaptive_tier23.h"

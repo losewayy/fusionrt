@@ -684,22 +684,70 @@ void VulkanDispatch::append_moe_route(Batch& batch, const VulkanMoeWeights& laye
            {scratch.router_logits, scratch.indices, scratch.weights, layer.router_bias, {}, {}, {}, {}, layer.down_scale}, push);
 }
 
+namespace {
+
+struct MoeGroupSelection {
+    bool grouped = false;
+    bool int8_gate = false;
+    bool int8_down = false;
+    int max_tiles = 0;
+    int packed_words = 0;
+};
+
+MoeGroupSelection select_moe_group(const VkContext& ctx, const VulkanMoeWeights& layer, int hidden, int rows) {
+    MoeGroupSelection sel;
+    const auto& cfg = layer.cfg;
+    const int crossover = std::max(16, ctx.device_profile().mmq_crossover_m);
+    if (rows < crossover || cfg.gpu_resident_experts <= 0 || cfg.gpu_resident_experts > 1024 ||
+        hidden <= 0 || cfg.intermediate_size <= 0 || cfg.top_k <= 0)
+        return sel;
+    const int64_t routes = int64_t{rows} * cfg.top_k;
+    if (routes > 65535) return sel;
+    const bool int8_ok = ctx.supports_int8_coopmat() && ctx.info().has_subgroup_arithmetic;
+    const bool fp16_ok = ctx.supports_coopmat() && ctx.info().has_subgroup_arithmetic;
+    const bool sep = layer.up_offset != 0;
+    const bool int8_gate = int8_ok && hidden % 32 == 0 && layer.gpu_gate_up_w.dtype == DType::Q4_K &&
+        (!sep || layer.up_dtype == DType::Q4_K);
+    const bool fp16_gate = fp16_ok &&
+        hidden % dtype_block_size(layer.gpu_gate_up_w.dtype) == 0 &&
+        (!sep || hidden % dtype_block_size(layer.up_dtype) == 0);
+    const bool int8_down = int8_ok && cfg.intermediate_size % 32 == 0 && layer.gpu_down_w.dtype == DType::Q4_K;
+    const bool fp16_down = fp16_ok && cfg.intermediate_size % dtype_block_size(layer.gpu_down_w.dtype) == 0;
+    if (!(int8_gate || fp16_gate) || !(int8_down || fp16_down)) return sel;
+
+    sel.grouped = true;
+    sel.int8_gate = int8_gate;
+    sel.int8_down = int8_down;
+    sel.max_tiles = static_cast<int>(std::min<int64_t>(routes, cfg.gpu_resident_experts + routes / 16));
+    const int64_t g_blocks = int8_gate ? int64_t{rows} * (hidden / 32) : 0;
+    const int64_t d_blocks = int8_down ? routes * (cfg.intermediate_size / 32) : 0;
+    sel.packed_words = static_cast<int>(std::max(g_blocks, d_blocks) * 10);
+    return sel;
+}
+
+}  // namespace
+
+bool VulkanDispatch::can_group_moe_prefill(const VkContext& ctx, const VulkanMoeWeights& layer, int hidden, int rows,
+                                           int* packed_words, int* max_tiles) {
+    const auto sel = select_moe_group(ctx, layer, hidden, rows);
+    if (packed_words) *packed_words = sel.packed_words;
+    if (max_tiles) *max_tiles = sel.max_tiles;
+    return sel.grouped;
+}
+
 void VulkanDispatch::append_moe_experts(Batch& batch, const VulkanMoeWeights& layer, MoeScratch& scratch,
                                         const Tensor& input, const Tensor& output, int hidden, int rows) {
     const auto& cfg = layer.cfg;
     const int inter = cfg.intermediate_size, top_k = cfg.top_k;
     const bool geglu = layer.router_scale.vk_buffer != 0;
     const int mapped = layer.slot_map.vk_buffer ? 1 : 0;
-    vk_ops::PushMoeQuant push{1, rows, hidden, inter, cfg.num_experts, top_k,
-        mapped | (layer.up_offset ? 2 : 0) | (geglu ? 4 : 0) |
-        (layer.gate_scale.vk_buffer ? 8 : 0) | (layer.up_scale.vk_buffer ? 16 : 0),
-        0, 0, static_cast<int>(layer.gpu_gate_up_w.dtype), static_cast<int>(layer.up_dtype),
-        static_cast<int>(layer.gpu_down_w.dtype), cfg.gpu_resident_experts, 0, 0, layer.up_offset, 0, 1.f};
-    if (push.resident)
-        append(batch, "epilogue/moe_quant_ops.spv", inter,
-               {scratch.normalized, scratch.indices, {}, layer.gate_scale, layer.slot_map, layer.gate_region,
-                scratch.intermediate, {}, layer.up_scale}, push, top_k, rows);
-    if (cfg.has_shared_expert) {
+    const auto sel = select_moe_group(batch.ctx, layer, hidden, rows);
+    const bool use_grouped = sel.grouped && scratch.group_sorted_routes.vk_buffer &&
+        scratch.group_tiles.vk_buffer && scratch.group_counters.vk_buffer && scratch.group_down.vk_buffer &&
+        (!(sel.int8_gate || sel.int8_down) || scratch.group_packed.vk_buffer != 0);
+
+    auto append_shared_expert = [&] {
+        if (!cfg.has_shared_expert) return;
         const int shared = cfg.shared_intermediate_size;
         append_linear(batch, scratch.normalized, layer.shared_gate_up_w, scratch.shared_gate_up, rows, 2 * shared, hidden);
         append(batch, "swiglu.comp", element_groups(rows * shared), {scratch.shared_gate_up, scratch.shared_activated},
@@ -723,7 +771,84 @@ void VulkanDispatch::append_moe_experts(Batch& batch, const VulkanMoeWeights& la
                 if (!aligned) append_copy(batch, down, scratch.shared_down, {{0, offset, stride}});
             }
         }
+    };
+
+    if (use_grouped) {
+        const vk_ops::PushMoeGroupBin bin_push{rows, top_k, cfg.num_experts, cfg.gpu_resident_experts, mapped, 16};
+        append(batch, "epilogue/moe_group_bin.spv", 1,
+               {scratch.indices, layer.slot_map, scratch.group_sorted_routes, scratch.group_tiles, scratch.group_counters},
+               bin_push);
+
+        const int gate_flags = (layer.up_offset ? 2 : 0) | (geglu ? 4 : 0) |
+            (layer.gate_scale.vk_buffer ? 8 : 0) | (layer.up_scale.vk_buffer ? 16 : 0);
+        const auto append_pack_q4k = [&](const Tensor& src, int pack_rows, int pack_k) {
+            const uint32_t blocks = static_cast<uint32_t>(pack_rows) * static_cast<uint32_t>(pack_k / 32);
+            const uint32_t groups = (blocks + 1u) / 2u;
+            const uint32_t gx = std::min(groups, 65535u);
+            append(batch, "matmul/pack_q4k_int8_activation.spv", gx,
+                   {src, scratch.group_packed}, blocks, (groups + gx - 1u) / gx);
+            batch.ops.back().compute_class = "fp32";
+        };
+        if (sel.int8_gate) {
+            append_pack_q4k(scratch.normalized, rows, hidden);
+            const vk_ops::PushMoeGroupQ4k push{1, rows, hidden, inter, top_k, gate_flags,
+                                               layer.up_offset, cfg.gpu_resident_experts};
+            append(batch, "epilogue/moe_grouped_q4k_int8.spv", (inter + 31) / 32,
+                   {scratch.group_packed, layer.gate_region, scratch.group_sorted_routes, scratch.group_tiles,
+                    scratch.group_counters, scratch.intermediate, layer.gate_scale, layer.up_scale},
+                   push, sel.max_tiles);
+            batch.ops.back().compute_class = "int8";
+        } else {
+            const vk_ops::PushMoeGroupCoopmat push{1, rows, hidden, inter, top_k, gate_flags,
+                static_cast<int>(layer.gpu_gate_up_w.dtype), static_cast<int>(layer.up_dtype),
+                static_cast<int>(layer.gpu_down_w.dtype), layer.up_offset, cfg.gpu_resident_experts};
+            append(batch, "epilogue/moe_grouped_coopmat.spv", (inter + 31) / 32,
+                   {scratch.normalized, layer.gate_region, scratch.group_sorted_routes, scratch.group_tiles,
+                    scratch.group_counters, scratch.intermediate, layer.gate_scale, layer.up_scale},
+                   push, sel.max_tiles);
+            batch.ops.back().compute_class = "fp16";
+        }
+
+        append_shared_expert();
+
+        if (sel.int8_down) {
+            append_pack_q4k(scratch.intermediate, rows * top_k, inter);
+            const vk_ops::PushMoeGroupQ4k push{2, rows, inter, hidden, top_k, 0, 0u, cfg.gpu_resident_experts};
+            append(batch, "epilogue/moe_grouped_q4k_int8.spv", (hidden + 63) / 64,
+                   {scratch.group_packed, layer.gpu_down_w, scratch.group_sorted_routes, scratch.group_tiles,
+                    scratch.group_counters, scratch.group_down, {}, {}},
+                   push, sel.max_tiles);
+            batch.ops.back().compute_class = "int8";
+        } else {
+            const vk_ops::PushMoeGroupCoopmat push{2, rows, inter, hidden, top_k, 0,
+                static_cast<int>(layer.gpu_gate_up_w.dtype), static_cast<int>(layer.up_dtype),
+                static_cast<int>(layer.gpu_down_w.dtype), 0u, cfg.gpu_resident_experts};
+            append(batch, "epilogue/moe_grouped_coopmat.spv", (hidden + 63) / 64,
+                   {scratch.intermediate, layer.gpu_down_w, scratch.group_sorted_routes, scratch.group_tiles,
+                    scratch.group_counters, scratch.group_down, {}, {}},
+                   push, sel.max_tiles);
+            batch.ops.back().compute_class = "fp16";
+        }
+
+        const int combine_flags = mapped | (geglu ? 0 : 2) | (cfg.has_shared_expert ? 4 : 0);
+        const vk_ops::PushMoeGroupCombine combine_push{rows, hidden, cfg.num_experts, top_k,
+                                                       cfg.gpu_resident_experts, combine_flags};
+        append(batch, "epilogue/moe_group_combine.spv", (hidden + 255) / 256,
+               {input, scratch.indices, scratch.weights, layer.slot_map, scratch.group_down, output, scratch.shared_down},
+               combine_push, rows);
+        return;
     }
+
+    vk_ops::PushMoeQuant push{1, rows, hidden, inter, cfg.num_experts, top_k,
+        mapped | (layer.up_offset ? 2 : 0) | (geglu ? 4 : 0) |
+        (layer.gate_scale.vk_buffer ? 8 : 0) | (layer.up_scale.vk_buffer ? 16 : 0),
+        0, 0, static_cast<int>(layer.gpu_gate_up_w.dtype), static_cast<int>(layer.up_dtype),
+        static_cast<int>(layer.gpu_down_w.dtype), cfg.gpu_resident_experts, 0, 0, layer.up_offset, 0, 1.f};
+    if (push.resident)
+        append(batch, "epilogue/moe_quant_ops.spv", inter,
+               {scratch.normalized, scratch.indices, {}, layer.gate_scale, layer.slot_map, layer.gate_region,
+                scratch.intermediate, {}, layer.up_scale}, push, top_k, rows);
+    append_shared_expert();
     push.mode = 2;
     push.flags = mapped | (geglu ? 0 : 2) | (cfg.has_shared_expert ? 4 : 0);
     append(batch, "epilogue/moe_quant_ops.spv", hidden,

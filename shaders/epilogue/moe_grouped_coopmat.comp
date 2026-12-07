@@ -1,0 +1,208 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Generalized WeightCodec grouped FP16 CoopMat MoE kernel supporting fused/split gate_up & down.
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer W { uint w[]; };
+layout(std430, binding = 2) readonly buffer SortedRoutes { uint sorted_routes[]; };
+layout(std430, binding = 3) readonly buffer TileMeta { uvec4 tile_meta[]; };
+layout(std430, binding = 4) readonly buffer Counters { uint counters[]; };
+layout(std430, binding = 5) writeonly buffer Out { float out_buf[]; };
+layout(std430, binding = 6) readonly buffer AuxA { float aux_a[]; };
+layout(std430, binding = 7) readonly buffer AuxB { float aux_b[]; };
+
+layout(push_constant) uniform Push {
+    int mode, M, K, N, top_k, flags, gate_dtype, up_dtype, down_dtype;
+    uint up_offset;
+    int resident;
+} pc;
+
+#include "codec_common.glsl"
+#include "activation.glsl"
+
+const uint BM = 16u;
+const uint BK = 32u;
+const uint CM = 16u;
+const uint VECTOR = 4u;
+const uint K_STRIDE = BK / VECTOR;  // 8
+const uint BN_GATE = 32u;
+const uint BN_DOWN = 64u;
+const uint Y_STRIDE = BN_DOWN / VECTOR; // 16
+
+shared uint s_routes[BM];
+shared uint s_act_rows[BM];
+shared f16vec4 s_x[BM * K_STRIDE];
+shared f16vec4 s_w[BN_DOWN * K_STRIDE];
+shared vec4 s_y[BM * Y_STRIDE];
+
+vec4 load_weight4(int dtype, uint row_off, uint k, uvec2 block) {
+    if ((dtype == DTYPE_F8_E4M3 || dtype == DTYPE_F8_E5M2) && k + 3u < uint(pc.K))
+        return fp8_unpack4(read_u32(row_off + k), dtype == DTYPE_F8_E4M3);
+    if (has_kblock_vec4(dtype) && k + 3u < uint(pc.K))
+        return dequantize_kblock_vec4(dtype, row_off + (k / block.x) * block.y, k % block.x);
+    vec4 b = vec4(0.0);
+    if (k + 1u < uint(pc.K)) {
+        b.xy = dequantize_weight_pair(dtype, row_off, k, uint(pc.K), block);
+    } else {
+        b.x = dequantize_weight(dtype, row_off, k, block);
+    }
+    if (k + 2u < uint(pc.K)) {
+        if (k + 3u < uint(pc.K)) {
+            b.zw = dequantize_weight_pair(dtype, row_off, k + 2u, uint(pc.K), block);
+        } else {
+            b.z = dequantize_weight(dtype, row_off, k + 2u, block);
+        }
+    }
+    return b;
+}
+
+void main() {
+    if (gl_WorkGroupID.y >= counters[0]) return;
+    const uint tid = gl_LocalInvocationIndex;
+    const uvec4 meta = tile_meta[gl_WorkGroupID.y];
+    const uint slot = meta.x;
+    const uint start = meta.y;
+    const uint count = meta.z;
+    const uint expert = meta.w;
+    const bool gate_up = (pc.mode == 1);
+    const bool separate = (pc.flags & 2) != 0;
+    const uint bn = gate_up ? BN_GATE : BN_DOWN;
+    const uint n0 = gl_WorkGroupID.x * bn;
+
+    if (tid < count) {
+        const uint r = sorted_routes[start + tid];
+        s_routes[tid] = r;
+        s_act_rows[tid] = gate_up ? (r / uint(pc.top_k)) : r;
+    }
+    barrier();
+
+    const int g_dt = gate_up ? pc.gate_dtype : pc.down_dtype;
+    const int u_dt = gate_up && separate ? pc.up_dtype : g_dt;
+    const uvec2 block_g = weight_block_layout(g_dt);
+    const uvec2 block_u = weight_block_layout(u_dt);
+    const uint stride_g = row_bytes_for_dtype(g_dt, pc.K);
+    const uint stride_u = row_bytes_for_dtype(u_dt, pc.K);
+
+    const uint slot_off_g = (gate_up ? (separate ? slot : 2u * slot) : slot) * uint(pc.N) * stride_g;
+    const uint slot_off_u = separate
+        ? pc.up_offset + slot * uint(pc.N) * stride_u
+        : slot_off_g + uint(pc.N) * stride_g;
+
+    const bool split_codecs = gate_up && separate && (u_dt != g_dt);
+    if (!split_codecs) load_codec_grid(g_dt);
+
+    coopmat<float, gl_ScopeSubgroup, CM, CM, gl_MatrixUseAccumulator> sum =
+        coopmat<float, gl_ScopeSubgroup, CM, CM, gl_MatrixUseAccumulator>(0.0);
+
+    const uint ar = tid / K_STRIDE;
+    const uint k_sub = (tid % K_STRIDE) * VECTOR;
+    const bool valid_a = ar < count;
+
+    for (uint k_base = 0u; k_base < uint(pc.K); k_base += BK) {
+        const uint k_cur = k_base + k_sub;
+        vec4 ax = vec4(0.0);
+        if (valid_a && k_cur < uint(pc.K)) {
+            const uint x_base = s_act_rows[ar] * uint(pc.K) + k_cur;
+            if (k_cur + 3u < uint(pc.K)) {
+                ax = vec4(x[x_base], x[x_base + 1u], x[x_base + 2u], x[x_base + 3u]);
+            } else {
+                for (uint q = 0u; q < 4u && k_cur + q < uint(pc.K); ++q) ax[q] = x[x_base + q];
+            }
+        }
+        s_x[tid] = f16vec4(ax);
+
+        if (split_codecs) {
+            load_codec_grid(g_dt);
+            for (uint i = tid; i < BN_GATE * K_STRIDE; i += 128u) {
+                const uint r = i / K_STRIDE;
+                const uint k = k_base + (i % K_STRIDE) * VECTOR;
+                const uint col = n0 + r;
+                vec4 wb = vec4(0.0);
+                if (col < uint(pc.N) && k < uint(pc.K) && stride_g != 0u)
+                    wb = load_weight4(g_dt, slot_off_g + col * stride_g, k, block_g);
+                s_w[i] = f16vec4(wb);
+            }
+            barrier();
+            load_codec_grid(u_dt);
+            for (uint i = tid; i < BN_GATE * K_STRIDE; i += 128u) {
+                const uint r = i / K_STRIDE;
+                const uint k = k_base + (i % K_STRIDE) * VECTOR;
+                const uint col = n0 + r;
+                vec4 wb = vec4(0.0);
+                if (col < uint(pc.N) && k < uint(pc.K) && stride_u != 0u)
+                    wb = load_weight4(u_dt, slot_off_u + col * stride_u, k, block_u);
+                s_w[BN_GATE * K_STRIDE + i] = f16vec4(wb);
+            }
+        } else {
+            for (uint i = tid; i < BN_DOWN * K_STRIDE; i += 128u) {
+                const uint r = i / K_STRIDE;
+                const uint k = k_base + (i % K_STRIDE) * VECTOR;
+                uint col = 0u;
+                uint row_off = 0u;
+                if (gate_up) {
+                    const bool is_up = r >= BN_GATE;
+                    col = n0 + (is_up ? r - BN_GATE : r);
+                    row_off = (is_up ? slot_off_u : slot_off_g) + col * stride_g;
+                } else {
+                    col = n0 + r;
+                    row_off = slot_off_g + col * stride_g;
+                }
+                vec4 wb = vec4(0.0);
+                if (col < uint(pc.N) && k < uint(pc.K) && stride_g != 0u)
+                    wb = load_weight4(g_dt, row_off, k, block_g);
+                s_w[i] = f16vec4(wb);
+            }
+        }
+        barrier();
+
+        const uint col_sub = gl_SubgroupID * CM;
+        for (uint ks = 0u; ks < BK; ks += CM) {
+            coopmat<float16_t, gl_ScopeSubgroup, CM, CM, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, CM, CM, gl_MatrixUseB> b;
+            coopMatLoad(a, s_x, ks / VECTOR, K_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, s_w, col_sub * K_STRIDE + ks / VECTOR, K_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            sum = coopMatMulAdd(a, b, sum);
+        }
+        barrier();
+    }
+
+    coopMatStore(sum, s_y, gl_SubgroupID * 4u, Y_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    const uint r = tid / 8u;
+    if (r >= count) return;
+    const uint route_idx = s_routes[r];
+    if (gate_up) {
+        const uint c4 = tid % 8u;
+        const uint col = n0 + c4 * 4u;
+        if (col >= uint(pc.N)) return;
+        vec4 g = s_y[r * Y_STRIDE + c4];
+        vec4 u = s_y[r * Y_STRIDE + 8u + c4];
+        if ((pc.flags & 8) != 0) g *= aux_a[expert];
+        if ((pc.flags & 16) != 0) u *= aux_b[expert];
+        vec4 act;
+        if ((pc.flags & 4) != 0) {
+            act = gelu_tanh(g);
+        } else {
+            act = vec4(silu(g.x), silu(g.y), silu(g.z), silu(g.w));
+        }
+        const vec4 val = act * u;
+        const uint out_base = route_idx * uint(pc.N) + col;
+        for (uint k = 0u; k < 4u && col + k < uint(pc.N); ++k) out_buf[out_base + k] = val[k];
+    } else {
+        for (uint j = 0u; j < 2u; ++j) {
+            const uint c4 = j * 8u + (tid % 8u);
+            const uint col = n0 + c4 * 4u;
+            if (col >= uint(pc.N)) continue;
+            const vec4 val = s_y[r * Y_STRIDE + c4];
+            const uint out_base = route_idx * uint(pc.N) + col;
+            for (uint k = 0u; k < 4u && col + k < uint(pc.N); ++k) out_buf[out_base + k] = val[k];
+        }
+    }
+}

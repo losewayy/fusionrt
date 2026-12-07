@@ -48,6 +48,7 @@ struct VulkanDispatch {
     struct MoeScratch {
         Tensor normalized, router_input, router_logits, indices, weights, intermediate;
         Tensor shared_gate_up, shared_activated, shared_down, shared_gate, gate_scalar, gated_row;
+        Tensor group_sorted_routes, group_tiles, group_counters, group_packed, group_down;
     };
 
     static void append_embedding(Batch&, const Tensor& embeddings, const Tensor& token, const Tensor& output,
@@ -87,6 +88,8 @@ struct VulkanDispatch {
     static void append_moe(Batch&, const VulkanMoeWeights&, MoeScratch&,
                            const Tensor& input, const Tensor& output, int hidden, int rows);
     static void append_moe_route(Batch&, const VulkanMoeWeights&, MoeScratch&, const Tensor& input, int hidden, int rows);
+    static bool can_group_moe_prefill(const VkContext&, const VulkanMoeWeights&, int hidden, int rows,
+                                      int* packed_words = nullptr, int* max_tiles = nullptr);
     static void append_moe_experts(Batch&, const VulkanMoeWeights&, MoeScratch&,
                                    const Tensor& input, const Tensor& output, int hidden, int rows);
     static void append_head(Batch&, const Tensor& norm, const Tensor& head, Tensor& normalized, Tensor& logits,

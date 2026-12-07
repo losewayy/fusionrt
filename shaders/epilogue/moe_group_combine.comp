@@ -1,0 +1,39 @@
+#version 450
+
+// Deterministic route-order reduction across top_k down projections + optional residual & shared expert.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer XInput { float x_input[]; };
+layout(std430, binding = 1) readonly buffer Ids { int ids[]; };
+layout(std430, binding = 2) readonly buffer Routes { float routes[]; };
+layout(std430, binding = 3) readonly buffer SlotMap { int expert_to_slot[]; };
+layout(std430, binding = 4) readonly buffer DownBuf { float down_buf[]; };
+layout(std430, binding = 5) writeonly buffer Out { float y[]; };
+layout(std430, binding = 6) readonly buffer SharedDown { float shared_down[]; };
+
+layout(push_constant) uniform Push {
+    int M, H, num_experts, top_k, resident, flags;
+} pc;
+
+void main() {
+    const uint h = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    const uint m = gl_WorkGroupID.y;
+    if (h >= uint(pc.H) || m >= uint(pc.M)) return;
+
+    float sum = 0.0;
+    const uint base = m * uint(pc.top_k);
+    for (int k = 0; k < pc.top_k; ++k) {
+        const uint r = base + uint(k);
+        const int eid = ids[r];
+        int slot = -1;
+        if (eid >= 0 && eid < pc.num_experts) {
+            slot = (pc.flags & 1) != 0 ? expert_to_slot[eid] : eid;
+        }
+        if (slot < 0 || slot >= pc.resident) continue;
+        sum += routes[r] * down_buf[r * uint(pc.H) + h];
+    }
+    const uint idx = m * uint(pc.H) + h;
+    if ((pc.flags & 2) != 0) sum += x_input[idx];
+    if ((pc.flags & 4) != 0) sum += shared_down[idx];
+    y[idx] = sum;
+}

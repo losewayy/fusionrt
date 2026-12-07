@@ -180,6 +180,12 @@ VkDeviceSize VulkanExecutor::scratch_bytes(const VkContext& ctx, int rows, bool 
             bytes += tile(2 * moe.shared_intermediate_size) + tile(moe.shared_intermediate_size) + tile(h);
             if (layer.shared_gate_w.vk_buffer) bytes += tile(1) + padded(1) + padded(h);
         }
+        int packed_words = 0, max_tiles = 0;
+        if (VulkanDispatch::can_group_moe_prefill(ctx, layer, static_cast<int>(h), rows, &packed_words, &max_tiles)) {
+            const int64_t R = int64_t{rows} * moe.top_k;
+            bytes += padded(R) + padded(4LL * max_tiles) + padded(4) + padded(R * h) +
+                     (packed_words > 0 ? padded(packed_words) : 0) + 8 * align;
+        }
         moe_scratch = std::max(moe_scratch, bytes);
     }
 
@@ -419,6 +425,22 @@ std::vector<float> VulkanExecutor::forward_impl(VkContext& ctx, std::span<const 
                 moe.shared_gate = scratch(1);
                 moe.gate_scalar = scratch(1, 1);
                 moe.gated_row = scratch(hidden, 1);
+            }
+        }
+        int packed_words = 0, max_tiles = 0;
+        if (VulkanDispatch::can_group_moe_prefill(ctx, layer, hidden, rows, &packed_words, &max_tiles)) {
+            const int64_t R = int64_t{rows} * layer.cfg.top_k;
+            const auto align = std::max<VkDeviceSize>(ctx.info().min_storage_offset_align, 256);
+            const auto aligned = [align](VkDeviceSize n) { return ((n + align - 1) / align) * align; };
+            VkDeviceSize need = aligned(R * sizeof(int32_t)) + aligned(int64_t{max_tiles} * 4 * sizeof(int32_t)) +
+                aligned(4 * sizeof(int32_t)) + aligned(R * hidden * sizeof(float)) +
+                (packed_words > 0 ? aligned(int64_t{packed_words} * sizeof(int32_t)) : 0);
+            if (arena.capacity() > arena.used() && arena.capacity() - arena.used() >= need) {
+                moe.group_sorted_routes = arena.alloc_tensor({R}, DType::I32);
+                moe.group_tiles = arena.alloc_tensor({max_tiles, 4}, DType::I32);
+                moe.group_counters = arena.alloc_tensor({4}, DType::I32);
+                moe.group_down = arena.alloc_tensor({R, hidden}, DType::F32);
+                if (packed_words > 0) moe.group_packed = arena.alloc_tensor({packed_words}, DType::I32);
             }
         }
         if (layer.cpu_down.bytes().empty()) {
