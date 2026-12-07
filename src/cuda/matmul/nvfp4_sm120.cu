@@ -344,13 +344,13 @@ __device__ __forceinline__ void store_b_smem(Nvfp4Smem<BM, BN, BK>& sm, const Re
     if constexpr (Scaled) sm.b_global[part][n] = r.wg;
 }
 
-template <int BM, int BN, int WM, int Threads, bool Scaled, bool Grouped, bool ScatterAdd = false, int BK = kDefaultKBlocks>
+template <int BM, int BN, int WM, int Threads, bool Scaled, bool Grouped, int BK = kDefaultKBlocks>
 __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
     Nvfp4Act2 act, const uint8_t* __restrict__ w, float* __restrict__ y,
     int M, int N, int K,
     const MoeExpertTile* __restrict__ tiles, const int* __restrict__ tile_count,
-    const int32_t* __restrict__ order, int input_divisor, int output_stride,
-    const float* __restrict__ scatter_weights, int scatter_divisor, GroupedProjection projection = {}) {
+    const int32_t* __restrict__ order, int input_divisor, int output_stride, int expert_rows,
+    GroupedProjection projection = {}) {
     __shared__ Nvfp4Smem<BM, BN, BK> sm;
     const int tid = threadIdx.x;
     const int groups = K / kBlockElems;
@@ -371,21 +371,17 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
         const int location = projection.locations ? projection.locations[tile.slot] : tile.slot;
         const auto* bank = location < 0 ? static_cast<const uint8_t*>(projection.streamed) : w;
         const int slot = location < 0 ? ~location : location;
-        w_tile = bank + (static_cast<int64_t>(slot) * N + n0) * groups * blk_bytes;
+        w_tile = bank + (static_cast<int64_t>(slot) * expert_rows + projection.first_column + n0) * groups * blk_bytes;
         const int32_t* tile_order = order + tile.first;
         if (tid < BM) {
             if (tid < tile_m_count) {
                 const int32_t route = tile_order[tid];
                 const int32_t in_r = route / input_divisor;
                 sm.in_rows[tid] = in_r;
-                if constexpr (ScatterAdd) {
-                    sm.out_rows[tid] = route / scatter_divisor;
-                    sm.act_g[tid] = __ldg(&act.globals[in_r]) * __ldg(&scatter_weights[route]);
-                } else {
-                    sm.out_rows[tid] = route;
-                    sm.act_g[tid] = __ldg(&act.globals[in_r]);
-                    if (projection.scales) sm.act_g[tid] *= __ldg(projection.scales + projection.expert_ids[route]);
-                }
+                sm.out_rows[tid] = route;
+                sm.act_g[tid] = __ldg(&act.globals[in_r]);
+                if (projection.scales) sm.act_g[tid] *= __ldg(projection.scales + projection.expert_ids[route]);
+                if (projection.route_weights) sm.act_g[tid] *= __ldg(projection.route_weights + route);
             } else {
                 sm.in_rows[tid] = -1;
                 sm.out_rows[tid] = -1;
@@ -577,10 +573,7 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
             const float4 v = c[mi][ni];
             if (out0 >= 0) {
                 float* yp0 = y + static_cast<int64_t>(out0) * m_stride_y + col;
-                if constexpr (ScatterAdd) {
-                    if (col < N) atomicAdd(yp0, v.x * ag0);
-                    if (col + 1 < N) atomicAdd(yp0 + 1, v.y * ag0);
-                } else if (col + 1 < N) {
+                if (col + 1 < N) {
                     if (reinterpret_cast<uintptr_t>(yp0) % alignof(float2) == 0)
                         *reinterpret_cast<float2*>(yp0) = make_float2(v.x * ag0, v.y * ag0);
                     else { yp0[0] = v.x * ag0; yp0[1] = v.y * ag0; }
@@ -590,10 +583,7 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
             }
             if (out1 >= 0) {
                 float* yp1 = y + static_cast<int64_t>(out1) * m_stride_y + col;
-                if constexpr (ScatterAdd) {
-                    if (col < N) atomicAdd(yp1, v.z * ag1);
-                    if (col + 1 < N) atomicAdd(yp1 + 1, v.w * ag1);
-                } else if (col + 1 < N) {
+                if (col + 1 < N) {
                     if (reinterpret_cast<uintptr_t>(yp1) % alignof(float2) == 0)
                         *reinterpret_cast<float2*>(yp1) = make_float2(v.z * ag1, v.w * ag1);
                     else { yp1[0] = v.z * ag1; yp1[1] = v.w * ag1; }
@@ -655,26 +645,26 @@ void gemm_dense(const void* act_buf, const void* w, DType w_dtype, float* y,
         const dim3 grid((N + 127) / 128, (M + 63) / 64);
         if (scaled)
             k_nvfp4_sm120_gemm<64, 128, 2, 256, true, false><<<grid, 256, 0, stream>>>(
-                act, wb, y, M, N, K, nullptr, nullptr, nullptr, 1, N, nullptr, 1);
+                act, wb, y, M, N, K, nullptr, nullptr, nullptr, 1, N, N);
         else
             k_nvfp4_sm120_gemm<64, 128, 2, 256, false, false><<<grid, 256, 0, stream>>>(
-                act, wb, y, M, N, K, nullptr, nullptr, nullptr, 1, N, nullptr, 1);
+                act, wb, y, M, N, K, nullptr, nullptr, nullptr, 1, N, N);
     } else if (M >= 32) {
         const dim3 grid((N + 127) / 128, (M + 31) / 32);
         if (scaled)
             k_nvfp4_sm120_gemm<32, 128, 1, 256, true, false><<<grid, 256, 0, stream>>>(
-                act, wb, y, M, N, K, nullptr, nullptr, nullptr, 1, N, nullptr, 1);
+                act, wb, y, M, N, K, nullptr, nullptr, nullptr, 1, N, N);
         else
             k_nvfp4_sm120_gemm<32, 128, 1, 256, false, false><<<grid, 256, 0, stream>>>(
-                act, wb, y, M, N, K, nullptr, nullptr, nullptr, 1, N, nullptr, 1);
+                act, wb, y, M, N, K, nullptr, nullptr, nullptr, 1, N, N);
     } else {
         const dim3 grid((N + 127) / 128, (M + 15) / 16);
         if (scaled)
             k_nvfp4_sm120_gemm<16, 128, 1, 128, true, false><<<grid, 128, 0, stream>>>(
-                act, wb, y, M, N, K, nullptr, nullptr, nullptr, 1, N, nullptr, 1);
+                act, wb, y, M, N, K, nullptr, nullptr, nullptr, 1, N, N);
         else
             k_nvfp4_sm120_gemm<16, 128, 1, 128, false, false><<<grid, 128, 0, stream>>>(
-                act, wb, y, M, N, K, nullptr, nullptr, nullptr, 1, N, nullptr, 1);
+                act, wb, y, M, N, K, nullptr, nullptr, nullptr, 1, N, N);
     }
 }
 
@@ -682,33 +672,22 @@ void gemm_grouped_moe(const void* act_buf, int act_rows, const Tensor& w, float*
                       const MoeExpertTile* tiles, const int* tile_count, const int32_t* order,
                       int tile_rows, int tile_capacity, int N, int K,
                       int input_divisor, int output_stride, cudaStream_t stream,
-                      const float* scatter_weights, int scatter_divisor, GroupedProjection projection) {
+                      GroupedProjection projection) {
     if (tile_capacity <= 0 || N <= 0 || act_rows <= 0) return;
+    const int expert_rows = static_cast<int>(w.shape[1]);
+    if (projection.first_column < 0 || projection.first_column > expert_rows - N)
+        throw std::invalid_argument("Invalid NVFP4 expert column panel");
     const auto act = make_act_layout(const_cast<void*>(act_buf), act_rows, K);
     const auto* wb = w.ptr<uint8_t>();
     const bool scaled = w.dtype == DType::NVFP4_SCALED;
-    const bool scatter = scatter_weights != nullptr;
     const dim3 grid(static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>(tile_capacity));
     auto launch = [&]<int BM, int Threads, int KBlocks = kDefaultKBlocks>() {
-        if (scatter) {
-            if (scaled)
-                k_nvfp4_sm120_gemm<BM, 128, 1, Threads, true, true, true><<<grid, Threads, 0, stream>>>(
-                    act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride,
-                    scatter_weights, scatter_divisor, projection);
-            else
-                k_nvfp4_sm120_gemm<BM, 128, 1, Threads, false, true, true, KBlocks><<<grid, Threads, 0, stream>>>(
-                    act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride,
-                    scatter_weights, scatter_divisor, projection);
-        } else {
-            if (scaled)
-                k_nvfp4_sm120_gemm<BM, 128, 1, Threads, true, true, false><<<grid, Threads, 0, stream>>>(
-                    act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride, nullptr, 1,
-                    projection);
-            else
-                k_nvfp4_sm120_gemm<BM, 128, 1, Threads, false, true, false, KBlocks><<<grid, Threads, 0, stream>>>(
-                    act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride, nullptr, 1,
-                    projection);
-        }
+        if (scaled)
+            k_nvfp4_sm120_gemm<BM, 128, 1, Threads, true, true><<<grid, Threads, 0, stream>>>(
+                act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride, expert_rows, projection);
+        else
+            k_nvfp4_sm120_gemm<BM, 128, 1, Threads, false, true, KBlocks><<<grid, Threads, 0, stream>>>(
+                act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride, expert_rows, projection);
     };
     if (tile_rows != 32) {
         launch.template operator()<16, 128>();

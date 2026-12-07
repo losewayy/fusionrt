@@ -2,8 +2,9 @@
 // codec fixtures. Exercises the elastic MoE window: dual-stream prefill parity,
 // single-window degradation, partial coverage with CPU complement, large/small-T
 // switching with lazy rebuild, cancel/retire safety and the decode PCIe split.
-static void test_cuda_nvfp4_scatter_order(CudaContext& ctx) {
-    constexpr int tokens = 512, hidden = 256, intermediate = 512, experts = 5, top_k = 4;
+static void test_cuda_nvfp4_route_order(CudaContext& ctx) {
+    // The down projection must cross a panel boundary and handle a short tail.
+    constexpr int tokens = 512, hidden = 576, intermediate = 256, experts = 5, top_k = 4;
     const auto& fixture = *std::ranges::find(codec_fixtures, DType::NVFP4, &CodecFixture::type);
     const auto make_plane = [&](int n, int k, int salt) {
         auto plane = packed_fixture(fixture, {experts, n, k});
@@ -30,7 +31,8 @@ static void test_cuda_nvfp4_scatter_order(CudaContext& ctx) {
     constexpr std::array route_weights{0.37f, 0.29f, 0.21f, 0.13f};
     for (int row = 0; row < tokens; ++row) {
         for (int route = 0; route < top_k; ++route) {
-            ids.data<int32_t>()[row * top_k + route] = (row + row / 7 + 2 * route) % experts;
+            ids.data<int32_t>()[row * top_k + route] = (row + route) % 11 == 0
+                ? -1 : (row + row / 7 + 2 * route) % experts;
             weights.data<float>()[row * top_k + route] = route_weights[route];
         }
     }
@@ -45,7 +47,6 @@ static void test_cuda_nvfp4_scatter_order(CudaContext& ctx) {
 
     const size_t elements = tokens * hidden;
     std::vector<float> reference(elements, 0.0f);
-    std::vector<double> sum_abs(elements, 0.0);
     for (int route = 0; route < top_k; ++route) {
         auto route_scratch = arena.scoped_rewind();
         HostTensor one_id({tokens, 1}, DType::I32), one_weight({tokens, 1}, DType::F32);
@@ -63,32 +64,17 @@ static void test_cuda_nvfp4_scatter_order(CudaContext& ctx) {
         const auto* part = term.data<float>();
         if (std::memcmp(part, wide.data<float>(), elements * sizeof(float)) != 0)
             throw std::runtime_error("SM120 NVFP4 wide tile changed a fixed route contribution");
-        for (size_t i = 0; i < elements; ++i) {
-            reference[i] += part[i];
-            sum_abs[i] += std::abs(static_cast<double>(part[i]));
-        }
+        for (size_t i = 0; i < elements; ++i) reference[i] += part[i];
     }
 
     const auto d_ids = ctx.upload(ids, false), d_weights = ctx.upload(weights, false);
-    double max_error = 0.0;
-    // Bound the difference between two FP32 sums of the exact same products.
-    // This also stays tight when route contributions nearly cancel.
-    constexpr double rounding = top_k * std::numeric_limits<float>::epsilon();
     for (int run = 0; run < 3; ++run) {
         launch(d_ids, d_weights, top_k, 0, tokens);
         const auto output = ctx.download(y);
-        for (size_t i = 0; i < elements; ++i) {
-            const double error = std::abs(static_cast<double>(output.data<float>()[i]) - reference[i]);
-            const double bound = rounding * sum_abs[i];
-            if (!(error <= bound)) {
-                std::cerr << "NVFP4 scatter index=" << i << " error=" << error << " bound=" << bound << '\n';
-                throw std::runtime_error("SM120 NVFP4 output differs from the fixed-order route sum beyond FP32 rounding");
-            }
-            max_error = std::max(max_error, error);
-        }
+        if (std::memcmp(reference.data(), output.data<float>(), elements * sizeof(float)) != 0)
+            throw std::runtime_error("SM120 NVFP4 output differs from the bitwise fixed-order route sum");
     }
-    std::cout << "  [PASS] SM120 NVFP4 fixed routes: tile contributions bitwise equal, scatter max abs="
-              << max_error << '\n';
+    std::cout << "  [PASS] SM120 NVFP4 fixed routes: bitwise tile and route-sum parity\n";
 }
 
 static void test_cuda_native_nvfp4(CudaContext& ctx) {
@@ -237,7 +223,7 @@ static void test_cuda_native_nvfp4(CudaContext& ctx) {
         if (!(window_error < 2e-6)) throw std::runtime_error("SM120 NVFP4 signed expert window changed output");
         std::cout << "  [PASS] SM120 NVFP4 permuted hot/cold windows and projection scales, rel-L2=" << window_error << '\n';
     }
-    test_cuda_nvfp4_scatter_order(ctx);
+    test_cuda_nvfp4_route_order(ctx);
 }
 
 void test_cuda_moe_window(CudaContext& ctx) {
