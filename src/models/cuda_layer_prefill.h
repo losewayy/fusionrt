@@ -1,0 +1,22 @@
+#pragma once
+
+#include "cuda_ir.h"
+
+#ifdef FUSIONRT_ENABLE_CUDA
+#include <atomic>
+
+namespace fusionrt {
+
+class CudaSessionManager;
+
+// Each segment ends at a routed layer with exactly one live residual, or at
+// the end of the graph. Unproven boundaries keep the usual token-major path.
+std::vector<CudaIRSegment> plan_cuda_layer_prefill(CudaIRWorkspace&);
+
+void execute_cuda_layer_prefill(CudaContext&, CudaIRWorkspace&, const CudaSessionManager&,
+                                std::span<const CudaIRSegment>, Tensor& hidden, const Tensor& ids,
+                                Tensor& logits, int position, int rows, int tile_rows,
+                                bool compute_logits, const std::atomic_bool* cancel);
+
+}  // namespace fusionrt
+#endif

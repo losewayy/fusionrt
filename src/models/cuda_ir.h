@@ -47,22 +47,24 @@ int mla_attention_splits(const CostHardware& hw, const DenseGQAConfig& cfg, int 
 struct CudaIRWorkspace {
     const MiniGraph* plan_graph;
     const CudaModelWeights* weights;
-    struct SplitProof { int cut, boundary; bool valid; };
-    std::optional<SplitProof> split;
     std::optional<CudaPrefillTail> prefill_tail;
     bool compact_prefill_last = false;
     bool prefill_rows_pruned = false;
 
     bool can_split(int cut, int boundary) {
-        if (!split || split->cut != cut || split->boundary != boundary)
-            split = SplitProof{cut, boundary, cuda_ir_can_split(*plan_graph, cut, boundary)};
-        return split->valid;
+        if (cut <= 0 || static_cast<size_t>(cut) >= split_proofs.size() ||
+            plan_graph->nodes[cut - 1].out != boundary) return false;
+        auto& proof = split_proofs[cut];
+        if (proof < 0) proof = cuda_ir_can_split(*plan_graph, cut, boundary);
+        return proof == 1;
     }
+    std::vector<int8_t> split_proofs;
     std::vector<int> last_use;
     std::vector<Tensor> bufs;
 
     explicit CudaIRWorkspace(const MiniGraph& graph, const CudaModelWeights* model = nullptr)
-        : plan_graph(&graph), weights(model), last_use(graph.values.size(), -1), bufs(graph.values.size()) {
+        : plan_graph(&graph), weights(model), split_proofs(graph.nodes.size(), -1),
+          last_use(graph.values.size(), -1), bufs(graph.values.size()) {
         graph.validate();
         int num_nodes = static_cast<int>(graph.nodes.size());
         for (int i = 0; i < num_nodes; ++i) {
@@ -102,6 +104,7 @@ struct CudaIRSegment {
     int boundary_value = -1;
     Tensor* boundary = nullptr;
     bool device_moe_routing = false;
+    CudaMoePrefillTile* moe_tile = nullptr;
 };
 
 struct CudaIRVision {

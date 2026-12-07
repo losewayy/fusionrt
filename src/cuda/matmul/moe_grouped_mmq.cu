@@ -153,15 +153,58 @@ int tile_capacity(int routes, int slots, int tile_rows = kMoeTileRows) {
     return static_cast<int>(std::min<int64_t>(routes, int64_t{routes / tile_rows} + slots));
 }
 
-template<size_t Size>
-std::optional<size_t> workspace_end(const CudaArena& arena, const std::array<Tensor, Size>& work) {
-    auto offset = arena.used();
-    for (const auto& t : work) {
+std::optional<size_t> workspace_end(size_t offset, size_t capacity, std::span<const size_t> sizes) {
+    for (const size_t bytes : sizes) {
         offset = fusionrt::detail::checked_align_up(offset, size_t{256});
-        if (offset > arena.capacity() || t.nbytes() > arena.capacity() - offset) return std::nullopt;
-        offset += t.nbytes();
+        if (offset > capacity || bytes > capacity - offset) return std::nullopt;
+        offset += bytes;
     }
     return offset;
+}
+
+template<size_t Size>
+std::optional<size_t> workspace_end(size_t offset, size_t capacity, const std::array<Tensor, Size>& work) {
+    std::array<size_t, Size> sizes{};
+    std::ranges::transform(work, sizes.begin(), [](const Tensor& t) { return t.nbytes(); });
+    return workspace_end(offset, capacity, sizes);
+}
+
+bool grouped_mmq_fits(size_t offset, size_t bytes, int rows, int hidden, int inter, int top_k, int slots) {
+    // The Q8 activation kernel uses routes as its grid-Y dimension.
+    if (rows <= 0 || top_k <= 0 || slots <= 0 || rows > 65535 / top_k) return false;
+    const int routes = rows * top_k;
+    const int capacity = tile_capacity(routes, slots);
+    if (int64_t{capacity} * ((std::max<int64_t>(hidden, 2LL * inter) - 1) / 64 + 1) > INT_MAX) return false;
+    return workspace_end(offset, bytes, grouped_workspace(rows, hidden, inter, routes, slots, capacity)).has_value();
+}
+
+#ifdef FUSIONRT_NVFP4_SM120
+bool supports_native_grouped(const Tensor& gate, const Tensor& up, const Tensor& down,
+                             int hidden, int inter, MoeProjectionScales scales) {
+    return native_fp4_moe(gate.dtype) && (!up.data || up.dtype == gate.dtype) && down.dtype == gate.dtype &&
+        ((!scales.gate && !scales.up) || (up.data && gate.dtype == DType::NVFP4)) &&
+        hidden > 0 && hidden % 64 == 0 && inter > 0 && inter % 64 == 0 &&
+        reinterpret_cast<uintptr_t>(gate.ptr()) % 4 == 0 &&
+        (!up.data || reinterpret_cast<uintptr_t>(up.ptr()) % 4 == 0) &&
+        reinterpret_cast<uintptr_t>(down.ptr()) % 4 == 0;
+}
+
+auto native_grouped_workspace(int rows, int hidden, int inter, int routes, int slots, int capacity) {
+    return std::array{
+        static_cast<size_t>(slots) * sizeof(int),
+        static_cast<size_t>(slots) * sizeof(int),
+        static_cast<size_t>(routes) * sizeof(int32_t),
+        static_cast<size_t>(capacity) * sizeof(MoeExpertTile),
+        sizeof(int),
+        std::max(nvfp4_sm120::act_bytes(rows, hidden), nvfp4_sm120::act_bytes(routes, inter)),
+        static_cast<size_t>(routes) * 2 * inter * sizeof(float),
+    };
+}
+#endif
+
+bool grouped_integer_weight(DType type) {
+    return cost_detail::mmq_weight_alignment(type) != 0 || type == DType::Q2_K ||
+        (is_weight_codec_dtype(type) && !dtype_is_fp8(type));
 }
 
 }  // namespace
@@ -174,12 +217,31 @@ void accumulate_moe_route_counts(const int32_t* ids, int routes, int32_t* counts
 }
 
 bool moe_grouped_mmq_fits(const CudaArena& arena, int rows, int hidden, int inter, int top_k, int slots) {
-    // The Q8 activation kernel uses routes as its grid-Y dimension.
-    if (rows <= 0 || top_k <= 0 || slots <= 0 || rows > 65535 / top_k) return false;
-    const int routes = rows * top_k;
-    const int capacity = tile_capacity(routes, slots);
-    if (int64_t{capacity} * ((std::max<int64_t>(hidden, 2LL * inter) - 1) / 64 + 1) > INT_MAX) return false;
-    return workspace_end(arena, grouped_workspace(rows, hidden, inter, routes, slots, capacity)).has_value();
+    return grouped_mmq_fits(arena.used(), arena.capacity(), rows, hidden, inter, top_k, slots);
+}
+
+bool moe_grouped_window_fits(const Tensor& gate, const Tensor& up, const Tensor& down,
+                             int rows, int hidden, int inter, int top_k, int experts,
+                             MoeProjectionScales scales, size_t workspace_bytes) {
+    if (rows <= 0 || hidden <= 0 || inter <= 0 || hidden % 32 || inter % 32 ||
+        top_k <= 0 || experts < top_k || rows > 65535 / top_k) return false;
+    const auto packed = [](const Tensor& t, int64_t out, int in) {
+        return t.data && t.ndim == 3 && t.shape[1] == out && t.shape[2] == in &&
+            in % dtype_block_size(t.dtype) == 0 && t.is_contiguous() && !t.hadamard_block && !t.hadamard_signs;
+    };
+    if (!packed(gate, up.data ? inter : 2LL * inter, hidden) ||
+        (up.data && !packed(up, inter, hidden)) || !packed(down, hidden, inter)) return false;
+#ifdef FUSIONRT_NVFP4_SM120
+    if (supports_native_grouped(gate, up, down, hidden, inter, scales) && int64_t{rows} * hidden <= INT_MAX - 255) {
+        const int routes = rows * top_k;
+        const int capacity = tile_capacity(routes, experts, rows >= 512 ? 32 : 16);
+        if (capacity <= 65535 && workspace_end(0, workspace_bytes,
+            native_grouped_workspace(rows, hidden, inter, routes, experts, capacity))) return true;
+    }
+#endif
+    return !scales.gate && !scales.up && grouped_integer_weight(gate.dtype) &&
+        (!up.data || grouped_integer_weight(up.dtype)) && grouped_integer_weight(down.dtype) &&
+        grouped_mmq_fits(0, workspace_bytes, rows, hidden, inter, top_k, experts);
 }
 
 static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* route_weights,
@@ -189,36 +251,16 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
                             int first_slot, const MoeWindowBank* window, MoeProjectionScales scales) {
     const int slots = window ? experts : static_cast<int>(gate.shape[0]);
 #ifdef FUSIONRT_NVFP4_SM120
-    if (native_fp4_moe(gate.dtype) &&
-        (!up.data || up.dtype == gate.dtype) && down.dtype == gate.dtype &&
-        ((!scales.gate && !scales.up) || (up.data && gate.dtype == DType::NVFP4)) &&
+    if (supports_native_grouped(gate, up, down, hidden, inter, scales) &&
         (!window || (window->locations && window->gate && (!up.data || window->up) && window->down)) &&
-        hidden > 0 && hidden % 64 == 0 && inter > 0 && inter % 64 == 0 &&
         rows > 0 && top_k > 0 && slots > 0 && rows <= 65535 / top_k && int64_t{rows} * hidden <= INT_MAX - 255 &&
-        reinterpret_cast<uintptr_t>(x) % 16 == 0 && reinterpret_cast<uintptr_t>(gate.ptr()) % 4 == 0 &&
-        (!up.data || reinterpret_cast<uintptr_t>(up.ptr()) % 4 == 0) &&
-        reinterpret_cast<uintptr_t>(down.ptr()) % 4 == 0) {
+        reinterpret_cast<uintptr_t>(x) % 16 == 0) {
         const int routes = rows * top_k;
         const int tile_rows = rows >= 512 ? 32 : 16;
-        const int capacity = static_cast<int>(std::min<int64_t>(routes, int64_t{routes / tile_rows} + slots));
+        const int capacity = tile_capacity(routes, slots, tile_rows);
         if (capacity <= 65535) {
-            const size_t act_x_bytes = nvfp4_sm120::act_bytes(rows, hidden);
-            const size_t act_i_bytes = nvfp4_sm120::act_bytes(routes, inter);
-            const size_t act_bytes = std::max(act_x_bytes, act_i_bytes);
-            auto t_counts = Tensor::make_contiguous({slots}, DType::I32, Backend::CUDA);
-            auto t_offsets = Tensor::make_contiguous({slots}, DType::I32, Backend::CUDA);
-            auto t_order = Tensor::make_contiguous({routes}, DType::I32, Backend::CUDA);
-            auto t_tiles = Tensor::make_contiguous({capacity, static_cast<int64_t>(sizeof(MoeExpertTile) / sizeof(int))}, DType::I32, Backend::CUDA);
-            auto t_total = Tensor::make_contiguous({1}, DType::I32, Backend::CUDA);
-            auto t_gu = Tensor::make_contiguous({routes, 2LL * inter}, DType::F32, Backend::CUDA);
-            const size_t work_bytes = t_gu.nbytes();
-            size_t need = 0;
-            for (const size_t b : {t_counts.nbytes(), t_offsets.nbytes(), t_order.nbytes(),
-                                   t_tiles.nbytes(), t_total.nbytes(), act_bytes, work_bytes}) {
-                need = fusionrt::detail::checked_align_up(need, size_t{256}) + b;
-            }
-            const size_t base_used = fusionrt::detail::checked_align_up(arena.used(), size_t{256});
-            if (base_used <= arena.capacity() && need <= arena.capacity() - base_used) {
+            const auto workspace = native_grouped_workspace(rows, hidden, inter, routes, slots, capacity);
+            if (workspace_end(arena.used(), arena.capacity(), workspace)) {
                 static const bool pprof = []() {
                     const char* e = std::getenv("FUSIONRT_PREFILL_PROFILE");
                     return e && e[0] == '1';
@@ -233,17 +275,19 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
                     FUSIONRT_CUDA_CHECK(cudaEventRecord(ev[0], stream));
                 }
                 auto rewind = arena.scoped_rewind();
-                void* p_counts = arena.alloc(t_counts.nbytes());
-                void* p_offsets = arena.alloc(t_offsets.nbytes());
-                void* p_order = arena.alloc(t_order.nbytes());
-                void* p_tiles = arena.alloc(t_tiles.nbytes());
-                void* p_total = arena.alloc(t_total.nbytes());
+                const auto [counts_bytes, offsets_bytes, order_bytes, tiles_bytes, total_bytes,
+                            act_bytes, work_bytes] = workspace;
+                void* p_counts = arena.alloc(counts_bytes);
+                void* p_offsets = arena.alloc(offsets_bytes);
+                void* p_order = arena.alloc(order_bytes);
+                void* p_tiles = arena.alloc(tiles_bytes);
+                void* p_total = arena.alloc(total_bytes);
                 void* p_act = arena.alloc(act_bytes);
                 float* p_work = static_cast<float*>(arena.alloc(work_bytes));
 
                 const int blocks = (routes + 255) / 256;
                 auto* tasks = static_cast<MoeExpertTile*>(p_tiles);
-                FUSIONRT_CUDA_CHECK(cudaMemsetAsync(p_counts, 0, t_counts.nbytes(), stream));
+                FUSIONRT_CUDA_CHECK(cudaMemsetAsync(p_counts, 0, counts_bytes, stream));
                 k_bin_moe_routes<false><<<blocks, 256, 0, stream>>>(
                     ids, expert_to_slot, static_cast<int*>(p_counts), nullptr, nullptr, routes, experts, first_slot, slots);
                 if (tile_rows == 32) {
@@ -361,7 +405,7 @@ MoeWindowChunk reserve_moe_window_chunk(CudaArena& arena, const Tensor& staging,
         Tensor::make_contiguous({1}, DType::I32, Backend::CUDA),
         Tensor::make_contiguous({routes, inter}, DType::Q8_1, Backend::CUDA),
     };
-    const auto end = workspace_end(arena, live);
+    const auto end = workspace_end(arena.used(), arena.capacity(), live);
     if (!end) return {};
     const auto start = fusionrt::detail::checked_align_up(*end, size_t{256});
     // Leave room for two ordinary activation row tiles. This also keeps the

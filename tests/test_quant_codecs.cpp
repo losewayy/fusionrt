@@ -7,6 +7,7 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../src/cuda/matmul/moe_window_mmq.h"
+#include "../src/models/cuda_layer_prefill.h"
 #endif
 
 namespace fusionrt::test {

@@ -908,7 +908,7 @@ void execute_ir_graph_cuda(
                 const int index = trace_routes || (rows == 1 && !(segment && segment->boundary)) ? node.layer_index : -1;
                 L.forward_prefill_cuda(ctx, x_v, rows, use_fused, index, trace_routes ? start_pos : -1,
                     !verify, observed ? &observed->moe : nullptr, segment && segment->device_moe_routing,
-                    g.moe_coreset_top_p);
+                    g.moe_coreset_top_p, segment ? segment->moe_tile : nullptr);
                 break;
             }
         }

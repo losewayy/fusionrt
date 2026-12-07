@@ -106,6 +106,11 @@ public:
     void clear_bench_graph(Bench&);
 
 private:
+    struct PrefillWorkspace {
+        int rows;
+        size_t grouped_bytes;
+    };
+    PrefillWorkspace prefill_workspace(CudaContext&, bool verify, int row_limit, size_t resident_bytes = 0) const;
     void project_mtp_input(CudaContext&, const Tensor& ids, const float* seed, float* projected,
                            int rows, bool zero_first, bool fused, const CudaIRVision&);
     void append_mtp_kv_rows(CudaContext&, const Tensor& ids, const float* seed, int position, int rows, bool fused,

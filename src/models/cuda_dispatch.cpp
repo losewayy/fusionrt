@@ -1226,7 +1226,10 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             // Bound route scratch by the available arena rather than falling back to
             // batch GEMV for the whole prompt when one large allocation does not fit.
             while (!launch(0, batch)) {
-                batch /= 2;
+                if (batch <= batch_min) return false;
+                // The shared-window planner guarantees the minimum tile, not
+                // that every larger tile from the halving sequence will fit.
+                batch = shared_prefill ? std::max(batch_min, batch / 2) : batch / 2;
                 if (batch < batch_min) return false;
             }
             last_grouped_batch = batch;

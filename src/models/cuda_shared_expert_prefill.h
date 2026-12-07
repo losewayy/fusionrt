@@ -23,7 +23,7 @@ class CudaSharedExpertPrefill {
 public:
     static std::unique_ptr<CudaSharedExpertPrefill> plan(
         CudaContext&, std::span<const std::shared_ptr<CudaMoePool>>,
-        std::span<const CudaSparseMoELayer> ordered_layers);
+        std::span<const CudaSparseMoELayer> ordered_layers, size_t grouped_workspace);
     ~CudaSharedExpertPrefill();
 
     void start();
@@ -91,7 +91,8 @@ public:
     CudaExpertPrefillPhase(const CudaExpertPrefillPhase&) = delete;
     CudaExpertPrefillPhase& operator=(const CudaExpertPrefillPhase&) = delete;
 
-    void enter(int tokens, bool enable, std::span<const CudaSparseMoELayer> ordered_layers);
+    bool enter(int tokens, bool enable, std::span<const CudaSparseMoELayer> ordered_layers,
+               size_t grouped_workspace, bool require_shared = false);
     void begin_chunk(bool has_next);
     void finish();
 

@@ -275,6 +275,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/models/cuda_placement.cpp
         src/models/cuda_session.cpp
         src/models/cuda_ir.cpp
+        src/models/cuda_layer_prefill.cpp
         src/models/cuda_qwen4exp.cpp
         src/models/cuda_trace.cpp
         src/models/cuda_executor.cpp

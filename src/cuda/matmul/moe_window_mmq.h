@@ -22,6 +22,11 @@ struct MoeProjectionScales {
     const float* up = nullptr;
 };
 
+// Preflight the two-bank consumer before the cache lends resident slots.
+bool moe_grouped_window_fits(const Tensor& gate, const Tensor& up, const Tensor& down,
+                             int rows, int hidden, int inter, int top_k, int experts,
+                             MoeProjectionScales scales, size_t workspace_bytes);
+
 bool moe_grouped_mmq_f32(const float* x, const int32_t* ids, const float* route_weights,
                          const int32_t* expert_to_slot, const Tensor& gate, const Tensor& up,
                          const Tensor& down, float* output, int rows, int hidden, int inter,

@@ -3,6 +3,7 @@
 #include "cuda_shared_expert_prefill.h"
 #include "multimodal_positions.h"
 #include "cuda_ir.h"
+#include "cuda_layer_prefill.h"
 #include "cuda_qwen4exp.h"
 #include "cuda_profile.h"
 #include "cuda_memory_budget.h"
@@ -226,6 +227,11 @@ static bool run_forward_token_step_cuda(
 }
 
 int CudaExecutor::prefill_batch_limit(CudaContext& ctx, bool verify) const {
+    return prefill_workspace(ctx, verify, ctx.prefill_batch()).rows;
+}
+
+CudaExecutor::PrefillWorkspace CudaExecutor::prefill_workspace(CudaContext& ctx, bool verify,
+                                                              int row_limit, size_t resident_bytes) const {
     const auto& d = weights_.config().dense;
     const auto& g = weights_.config().gdn;
     const int q = d.num_attention_heads * d.head_dim;
@@ -244,8 +250,10 @@ int CudaExecutor::prefill_batch_limit(CudaContext& ctx, bool verify) const {
         }
     }
     const auto& arena = ctx.scratch_arena();
-    const size_t available = arena.capacity() - arena.used();
-    int rows = std::min(ctx.prefill_batch(), d.max_seq_len);
+    const size_t space = arena.capacity() - arena.used();
+    if (resident_bytes > space) return {1, 0};
+    const size_t available = space - resident_bytes;
+    int rows = std::min(row_limit, d.max_seq_len);
     const bool q4_enabled = weights_.config().qwen4exp.enabled();
     for (; rows > 1; rows /= 2) {
         const size_t layer_rows = static_cast<size_t>(rows);
@@ -265,17 +273,17 @@ int CudaExecutor::prefill_batch_limit(CudaContext& ctx, bool verify) const {
             static_cast<size_t>(weights_.per_layer_embedding_width()) :
             static_cast<size_t>(weights_.qwen4_ple_width());
         size_t live = 0;
+        constexpr size_t moe_grouped_floor = size_t{56} << 20;
         if (q4_enabled) {
             const auto& q4 = weights_.config().qwen4exp;
             const size_t hidden_copies = tiled_moe ? 1 : 2;
             const size_t trunk = ((hidden_copies + static_cast<size_t>(q4.residual_streams)) * d.hidden_size +
                 ple_w + q4.residual_streams) * layer_rows + static_cast<size_t>(d.hidden_size) * sub_rows;
-            const size_t moe_grouped_floor = (size_t{14} << 20);  // ~56 MiB grouped workspace at batch=512
             const size_t moe_layer = (2 * static_cast<size_t>(d.hidden_size) + weights_.config().moe.num_experts +
                 3 * weights_.config().moe.top_k + 3 * weights_.config().moe.shared_intermediate_size) *
-                (tiled_moe ? sub_rows : layer_rows) + moe_grouped_floor;
+                (tiled_moe ? sub_rows : layer_rows);
             const size_t sub_layer = std::max(dense, recurrent);
-            live = (trunk + std::max(sub_layer, moe_layer)) * sizeof(float);
+            live = (trunk + std::max(sub_layer, moe_layer + moe_grouped_floor / sizeof(float))) * sizeof(float);
         } else {
             const size_t moe = weights_.moe_layers().empty() ? 0 :
                 (4 * static_cast<size_t>(d.hidden_size) + weights_.config().moe.num_experts + 2 * weights_.config().moe.top_k +
@@ -293,9 +301,13 @@ int CudaExecutor::prefill_batch_limit(CudaContext& ctx, bool verify) const {
         const size_t nextn = capture_mtp_hidden_
             ? ((q4_enabled && !verify) ? size_t{1} : (layer_rows + 1)) * nextn_cols * sizeof(float)
             : 0;
-        if (live + verify_logits + nextn + 64 * 1024 <= available) break;
+        const size_t required = live + verify_logits + nextn + 64 * 1024;
+        if (required <= available) {
+            // The QSA/HC trunk planner already counted room for grouped kernels.
+            return {rows, available - required + (q4_enabled ? moe_grouped_floor : 0)};
+        }
     }
-    return rows;
+    return {rows, 0};
 }
 
 void CudaExecutor::validate_input_embeddings(std::span<const InputEmbedding> spans, size_t tokens) const {
@@ -403,7 +415,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     auto restore = arena.scoped_rewind();
 
     ensure_kv(ctx, start_pos, start_pos + count);
-    const int capacity = std::min(count, prefill_batch_limit(ctx));
+    const auto eager = prefill_workspace(ctx, false, ctx.prefill_batch());
+    int capacity = std::min(count, eager.rows);
     const bool gemma_images = !inputs_embeds.empty() && weights_.config().model_architecture == "gemma4";
     if (gemma_images) for (const auto& span : inputs_embeds) {
         if (span.bidirectional && span.rows.shape[0] > capacity)
@@ -424,11 +437,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(rope_positions.ptr(), positions.data(), rope_positions.nbytes(),
                                            cudaMemcpyHostToDevice, ctx.stream()));
     }
-    Tensor ids = cuda_scratch(ctx, {capacity}, DType::I32);
-    Tensor hidden = cuda_scratch(ctx, {capacity, H});
     const bool q4_enabled = weights_.config().qwen4exp.enabled();
     const int nextn_cols = q4_enabled ? weights_.config().qwen4exp.residual_streams * H : H;
-    const auto nextn_rows = capture_mtp_hidden_ ? cuda_scratch(ctx, {capacity + 1, nextn_cols}) : Tensor{};
     const auto& ir = use_fused ? weights_.fused_ir() : weights_.raw_ir();
     CudaIRWorkspace ws(ir, &weights_);
     if (!q4_enabled && allow_row_prune && compute_logits && !layer_trace && !op_trace && !replay && inputs_embeds.empty() && !rope_offset) {
@@ -458,9 +468,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     const bool allow_prefill_windows = count >= 256 && !ctx.moe_route_trace &&
         (!cancel || !cancel->load(std::memory_order_relaxed));
     std::span<const CudaSparseMoELayer> ordered_layers;
-    const bool shared_window = pools.size() > 1 ||
-        (pools.size() == 1 && cuda_ops::native_fp4_moe(pools.front()->gpu_gate_up_w.dtype));
-    if (allow_prefill_windows && use_fused && !prefix && !ws.prefill_tail && shared_window) {
+    if (allow_prefill_windows && use_fused && !prefix && !ws.prefill_tail) {
         // The eager graph must visit the complete routed layer sequence once
         // per chunk. A graph segment or reordered graph cannot borrow it.
         const auto& routed = weights_.moe_layers();
@@ -506,9 +514,9 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         }
         return extra;
     };
-    const auto rows_before = [&](int begin, int boundary) {
+    const auto rows_before = [&](int begin, int boundary, int limit) {
         const int position = start_pos + begin;
-        int rows = std::min(capacity, std::min(end, boundary) - position);
+        int rows = std::min(limit, std::min(end, boundary) - position);
         if (bounds.data) for (const auto& span : inputs_embeds) {
             if (!span.bidirectional || span.start < begin || span.start >= begin + rows) continue;
             const int span_end = span.start + static_cast<int>(span.rows.shape[0]);
@@ -517,29 +525,52 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         return rows;
     };
     int checkpoint = checkpoint_after(start_pos, next_checkpoint);
-    if (!ordered_layers.empty()) {
-        // A borrowed tail cannot dispatch indexed GEMV with the original
-        // resident map. Keep the old path for short chunks or layer tails:
-        // substituting grouped MMQ changes their numerical reduction.
-        const int minimum = cuda_mmq_prefill_min_rows(ctx);
+    const int minimum = cuda_mmq_prefill_min_rows(ctx);
+    const auto grouped_rows_fit = [&](int limit, int layer_tile) {
         size_t cursor = next_checkpoint;
         int boundary = checkpoint;
         for (int begin = 0; begin < count;) {
-            const int rows = rows_before(begin, boundary);
-            const int tile = q4_enabled && rows > kMoePrefillUntiledRows ? kMoePrefillLayerTileRows : rows;
-            if (tile < minimum || (rows % tile && rows % tile < minimum)) {
-                ordered_layers = {};
-                break;
-            }
+            const int rows = rows_before(begin, boundary, limit);
+            int tile = rows;
+            if (layer_tile) tile = std::min(rows, layer_tile);
+            else if (q4_enabled && rows > kMoePrefillUntiledRows) tile = kMoePrefillLayerTileRows;
+            if (tile < minimum || (rows % tile && rows % tile < minimum)) return false;
             begin += rows;
             if (start_pos + begin == boundary && boundary < end) boundary = checkpoint_after(boundary, cursor);
         }
+        return true;
+    };
+
+    std::vector<CudaIRSegment> layer_plan;
+    int layer_tile = 0;
+    const int logical_rows = std::min({count, ctx.prefill_batch(), weights_.config().dense.max_seq_len});
+    if (!q4_enabled && !ordered_layers.empty() && logical_rows > capacity && !capture_mtp_hidden_ &&
+        !layer_trace && !op_trace && inputs_embeds.empty() && !rope_offset) {
+        layer_plan = plan_cuda_layer_prefill(ws);
+        // Hold one logical residual and its IDs; the ordinary IR work buffers
+        // are budgeted for a physical tile and reused across the whole graph.
+        const size_t frame_bytes = static_cast<size_t>(logical_rows) * (H * sizeof(float) + sizeof(int32_t)) + 512;
+        const auto tiled = prefill_workspace(ctx, false, std::min(eager.rows, kMoePrefillLayerTileRows), frame_bytes);
+        if (!layer_plan.empty() && grouped_rows_fit(logical_rows, tiled.rows) &&
+            prefill_pool_guard.enter(count, true, ordered_layers, tiled.grouped_bytes, true)) {
+            capacity = logical_rows;
+            layer_tile = tiled.rows;
+            std::clog << "MoE layer-major prefill: logical_rows=" << capacity << " tile_rows=" << layer_tile << '\n';
+        }
     }
-    prefill_pool_guard.enter(count, allow_prefill_windows, ordered_layers);
+    Tensor ids = cuda_scratch(ctx, {capacity}, DType::I32);
+    Tensor hidden = cuda_scratch(ctx, {capacity, H});
+    const auto nextn_rows = capture_mtp_hidden_ ? cuda_scratch(ctx, {capacity + 1, nextn_cols}) : Tensor{};
+    if (!layer_tile) {
+        // A borrowed tail cannot use the original resident map for a short
+        // GEMV tile; preserve the ordinary per-pool path for such requests.
+        if (!ordered_layers.empty() && !grouped_rows_fit(capacity, 0)) ordered_layers = {};
+        prefill_pool_guard.enter(count, allow_prefill_windows, ordered_layers, eager.grouped_bytes);
+    }
     for (int begin = 0; begin < count;) {
         if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
         const int position = start_pos + begin;
-        const int rows = rows_before(begin, checkpoint);
+        const int rows = rows_before(begin, checkpoint, capacity);
         const int* image_mask = nullptr;
         if (bounds.data) {
             std::fill_n(image_bounds.begin(), 2 * rows, -1);
@@ -572,6 +603,9 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                 hidden, host_tokens, work_.logits, rows, position, use_fused,
                 last && compute_logits, false, false, nextn, nullptr, nullptr, last ? layer_trace : nullptr,
                 false, /*reuse_embedding_scratch=*/true);
+        } else if (layer_tile) {
+            execute_cuda_layer_prefill(ctx, ws, sessions_, layer_plan, hidden, ids, work_.logits,
+                position, rows, layer_tile, last && compute_logits, cancel);
         } else if (layer_trace || op_trace) {
             execute_ir_graph_cuda<true>(ir, ws, ctx, hidden, ids, work_.logits, rows, position, position,
                 nullptr, nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(),

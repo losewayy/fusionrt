@@ -226,8 +226,35 @@ static void test_cuda_native_nvfp4(CudaContext& ctx) {
     test_cuda_nvfp4_route_order(ctx);
 }
 
+static void test_cuda_layer_prefill_plan() {
+    MiniGraph graph;
+    graph.hidden_size = 32;
+    graph.input_value = graph.new_value(32);
+    const int first = graph.new_value(32), second = graph.new_value(32);
+    graph.output_value = graph.new_value(32);
+    graph.add_node({.op = OpKind::MOE_FFN_BLOCK, .inputs = {graph.input_value},
+                    .out = first, .output_cols = 32, .layer_index = 0});
+    graph.add_node({.op = OpKind::MOE_FFN_BLOCK, .inputs = {first},
+                    .out = second, .output_cols = 32, .layer_index = 1});
+    graph.add_node({.op = OpKind::ADD_RESIDUAL, .inputs = {second, second},
+                    .out = graph.output_value, .output_cols = 32});
+    CudaIRWorkspace workspace(graph);
+    const auto plan = plan_cuda_layer_prefill(workspace);
+    if (plan.size() != 3 || plan[0].boundary_value != first ||
+        plan[1].input_value != first || plan[1].boundary_value != second || plan[2].input_value != second)
+        throw std::runtime_error("Layer-major MoE plan did not preserve the residual order");
+
+    // An edge over both cuts cannot be reconstructed from a single residual.
+    graph.nodes.back().inputs[1] = graph.input_value;
+    CudaIRWorkspace crossing(graph);
+    if (!plan_cuda_layer_prefill(crossing).empty())
+        throw std::runtime_error("Layer-major MoE plan discarded a live activation");
+    std::cout << "  [PASS] MoE layer-major prefill IR boundary proof\n";
+}
+
 void test_cuda_moe_window(CudaContext& ctx) {
     const auto device = ctx.activate();
+    test_cuda_layer_prefill_plan();
     test_cuda_native_nvfp4(ctx);
     struct Restore {
         CudaContext& ctx;
@@ -384,6 +411,13 @@ void test_cuda_moe_window(CudaContext& ctx) {
         auto& arena = ctx.scratch_arena();
         auto rewind = arena.scoped_rewind();
         const auto expected = cuda_scratch(ctx, {M, H}), actual = cuda_scratch(ctx, {M, H});
+        const auto available = arena.capacity() - detail::checked_align_up(arena.used(), size_t{256});
+        const auto can_use_window = [&](size_t bytes, cuda_ops::MoeProjectionScales scales = {}) {
+            return cuda_ops::moe_grouped_window_fits(fixed[0], fixed[1], fixed[2], M, H, I, K, E, scales, bytes);
+        };
+        if (!can_use_window(available) || can_use_window(256) ||
+            can_use_window(available, {dw.ptr<float>(), nullptr}))
+            throw std::runtime_error("MoE window preflight ignored its workspace or projection scales");
         const cuda_ops::MoeWindowBank bank{dl.ptr<int32_t>(), window[0].data, window[1].data, window[2].data};
         if (!cuda_ops::moe_grouped_mmq_f32(dx.ptr<float>(), di.ptr<int32_t>(), dw.ptr<float>(), nullptr,
                 full[0], full[1], full[2], expected.ptr<float>(), M, H, I, K, E, false, arena, ctx.stream(), 0) ||
