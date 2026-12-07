@@ -1,12 +1,10 @@
 #pragma once
 
-#include "fusionrt/model_types.h"
+#include "loaded_model_weights.h"
 #include <random>
 #include <string>
 #include <string_view>
 #include <vector>
-
-namespace fusionrt { class ExpertStore; }
 
 namespace fusionrt::model_io {
 
@@ -51,55 +49,6 @@ struct HfTextConfig {
 };
 
 bool read_hf_text_config(const std::string& config_path, HfTextConfig& out, std::string* err = nullptr);
-
-struct LoadedLayerRaw {
-    int kind = 0;  // 0=dense, 1=gdn, 2=moe
-    bool gated_q_attn = false;
-    int kv_source_layer = -1;
-    int sliding_window = 0;
-    int query_heads = 0, kv_heads = 0, head_dim = 0, rotary_dims = 0;
-    float rope_theta = 0.0f;
-    float output_scale = 1.0f;
-    HostTensor attn_post_norm, ffn_post_norm;
-    HostTensor ple_gate, ple_projection, ple_post_norm;
-    // Dense
-    HostTensor attn_norm, q_proj, k_proj, v_proj, qkv_proj, q_norm, k_norm, o_proj, mlp_norm, gate_up, gate, up, down;
-    HostTensor q_bias, k_bias, v_bias;
-    HostTensor mla_q_a, mla_q_a_norm, mla_kv_a, mla_kv_a_norm, mla_kv_b, mla_k_b, mla_v_b;
-    // GDN extras
-    HostTensor z_proj, a_proj, b_proj, conv_w, conv_bias, A_log, dt_bias, gdn_norm_w;
-    GdnPreviewWeights<HostTensor> preview;
-    // MoE extras
-    HostTensor router_w, experts_gate_up, experts_up, experts_down, shared_gate_up, shared_down;
-    std::shared_ptr<const ExpertStore> expert_store;
-    HostTensor router_bias, shared_gate, router_scale, expert_gate_scale, expert_up_scale, expert_down_scale;
-    HostTensor routed_norm, dense_post_norm, routed_post_norm;
-    bool has_shared = false;
-    // Qwen4Exp HyperConnection, QSA indexer, and PLE
-    int qsa_compress_ratio = 0;
-    bool has_qwen4_ple = false;
-    HostTensor hc_attn_norm, hc_attn_down_inject, hc_attn_down, hc_attn_up, hc_attn_inject;
-    HostTensor hc_ffn_norm, hc_ffn_down_inject, hc_ffn_down, hc_ffn_up, hc_ffn_inject;
-    HostTensor indexer_q_proj, indexer_q_norm, indexer_k_proj, indexer_k_norm;
-    HostTensor qwen4_ple_key, qwen4_ple_value, qwen4_ple_norm_key, qwen4_ple_norm_query, qwen4_ple_norm_conv, qwen4_ple_conv1d;
-};
-
-struct LoadedModelRaw {
-    HybridModelConfig cfg;
-    HostTensor tok_embeddings;
-    HostTensor final_norm_w;
-    HostTensor lm_head_w;
-    HostTensor rope_factors;
-    HostTensor mtp_projection, mtp_embedding, mtp_enorm, mtp_hnorm, mtp_head_norm, mtp_head;
-    HostTensor output_hc_norm, output_hc_down, output_hc_up;
-    HostTensor mtp_hc_head_norm, mtp_hc_head_down, mtp_hc_head_up;
-    float mtp_projection_scale = 1.f, mtp_head_scale = 1.f;
-    GemmaLayerInputWeights<HostTensor> gemma_inputs;
-    std::vector<HostTensor> ple_table_views;
-    bool hadamard_folded = false;
-    std::vector<LoadedLayerRaw> layers;
-};
-
 
 HostTensor make_rand_f32(const std::vector<int64_t>& shape, std::mt19937_64& rng, float scale = 0.05f);
 HostTensor make_ones_f32(const std::vector<int64_t>& shape);

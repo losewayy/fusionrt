@@ -1,0 +1,169 @@
+// Single implementation, compiled with cuda_placement.cpp.
+#include "fusionrt/repack.h"
+
+namespace fusionrt {
+using model_io::LoadedModelRaw;
+
+namespace {
+thread_local bool g_cuda_dense_q8 = false;
+}  // namespace
+
+void set_cuda_dense_q8_compression(bool enabled) { g_cuda_dense_q8 = enabled; }
+bool cuda_dense_q8_compression() { return g_cuda_dense_q8; }
+
+size_t raw_heap_storage_bytes(const LoadedModelRaw& raw) {
+    size_t total = 0;
+    auto add = [&](const HostTensor& t) {
+        if (!t.is_file_backed()) total += t.storage.capacity();
+    };
+    for (const auto* t : {&raw.tok_embeddings, &raw.final_norm_w, &raw.lm_head_w, &raw.rope_factors,
+                          &raw.qwen4.output.norm, &raw.qwen4.output.down, &raw.qwen4.output.up,
+                          &raw.mtp_projection, &raw.mtp_embedding, &raw.mtp_enorm, &raw.mtp_hnorm,
+                          &raw.mtp_head, &raw.mtp_head_norm,
+                          &raw.qwen4.draft_output.norm, &raw.qwen4.draft_output.down, &raw.qwen4.draft_output.up}) {
+        add(*t);
+    }
+    for (const auto& l : raw.layers) {
+        for (const auto* t : {&l.attn_norm, &l.q_proj, &l.k_proj, &l.v_proj, &l.o_proj,
+                              &l.qkv_proj, &l.z_proj, &l.a_proj, &l.b_proj,
+                              &l.router_w, &l.shared_gate_up, &l.shared_down,
+                              &l.experts_gate_up, &l.experts_up, &l.experts_down,
+                              &l.qwen4.attention.down, &l.qwen4.attention.up, &l.qwen4.feed_forward.down, &l.qwen4.feed_forward.up,
+                              &l.qwen4.indexer.q_proj, &l.qwen4.indexer.k_proj}) {
+            add(*t);
+        }
+    }
+    return total;
+}
+
+DType cuda_matrix_dtype(const CostHardware& hw, const HostTensor& t, bool is_vocab_head) {
+    const auto& desc = t.desc;
+    if (desc.ndim != 2 || !std::in_range<int>(desc.shape[0]) || !std::in_range<int>(desc.shape[1])) {
+        return desc.dtype;
+    }
+    const int rows = static_cast<int>(desc.shape[0]), cols = static_cast<int>(desc.shape[1]);
+    // Q5 token lookups still consume the original GGUF layout.
+    if (is_vocab_head && desc.dtype == DType::Q5_K) return desc.dtype;
+    // Compress large BF16 dense linears to 8-bit to free VRAM for L1 experts.
+    // Target Q8_A (the block-repacked Q8_0 the tuned decode/prefill kernels
+    // consume); the 256-column guard keeps small conv/kernel tensors (GDN conv,
+    // etc.) in their original layout, and only matrices that route through
+    // upload_cuda_matrix() reach here, so budget and upload stay in sync.
+    if (g_cuda_dense_q8 && desc.dtype == DType::BF16 && cols >= 256 && cols % 256 == 0 &&
+        !desc.hadamard_block && !t.hadamard_signs) {
+        return DType::Q8_A;
+    }
+    const bool allow_q6_a = desc.dtype == DType::Q6_K && should_repack_q6_a(hw, rows, cols, is_vocab_head);
+    return repack::repacked_dtype_for(desc.dtype, rows, cols, allow_q6_a);
+}
+
+size_t cuda_mxfp4_panel_bytes(const HostTensor& src) {
+    const auto& d = src.desc;
+    if (d.dtype != DType::MXFP4 || d.ndim != 2 || !std::in_range<int>(d.shape[0]) ||
+        !std::in_range<int>(d.shape[1]) || !cuda_ops::mxfp4_native_enabled() || !cuda_ops::mxfp4_native_supported()) return 0;
+    return cuda_ops::mxfp4_native_weight_bytes(static_cast<int>(d.shape[0]), static_cast<int>(d.shape[1]));
+}
+
+DType mla_weight_dtype(DType source) {
+    return source == DType::F32 ? DType::F32 : DType::F16;
+}
+
+size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
+                                     std::span<const int> placements, bool pack_native,
+                             const fit_offload::Plan* fit, std::span<size_t> trunk_bytes,
+                             bool offload_tok_embeddings) {
+    size_t bytes = 0;
+    auto reserve = [&](size_t n) { bytes += (n + 255) & ~size_t{255}; };
+    auto weight = [&](const HostTensor& t, bool is_vocab_head = false) {
+        if (t.bytes().empty()) return;
+        const auto dtype = cuda_matrix_dtype(hw, t, is_vocab_head);
+        reserve(t.desc.numel() / dtype_block_size(dtype) * dtype_type_size(dtype));
+        if (pack_native && !is_vocab_head) reserve(cuda_mxfp4_panel_bytes(t));
+        if (t.hadamard_signs) reserve(t.hadamard_signs->size());
+    };
+    if (raw.lm_head_w.bytes().empty()) weight(raw.tok_embeddings, true);
+    else if (!offload_tok_embeddings) {
+        reserve(raw.tok_embeddings.bytes().size());
+        if (raw.tok_embeddings.hadamard_signs) reserve(raw.tok_embeddings.hadamard_signs->size());
+    }
+    reserve(raw.gemma_inputs.token_embeddings.bytes().size());
+    for (const auto* t : {&raw.final_norm_w, &raw.rope_factors, &raw.gemma_inputs.projection, &raw.gemma_inputs.norm,
+                          &raw.qwen4.output.norm, &raw.qwen4.output.down, &raw.qwen4.output.up}) weight(*t);
+    weight(raw.lm_head_w, true);
+    const auto& d = raw.cfg.dense;
+    reserve(sizeof(float) * static_cast<size_t>(d.hidden_size));
+    reserve(sizeof(float) * static_cast<size_t>(raw.cfg.vocab_size));
+    reserve(sizeof(int32_t) * (1 + static_cast<size_t>(d.max_seq_len)));
+    reserve(sizeof(int32_t));
+    reserve(sizeof(int32_t));
+    reserve(sizeof(int32_t));
+    if (raw.layers.size() > static_cast<size_t>(raw.cfg.num_layers)) {
+        for (const auto* tensor : {&raw.mtp_projection, &raw.mtp_embedding, &raw.mtp_enorm, &raw.mtp_hnorm,
+                                   &raw.mtp_head_norm, &raw.qwen4.draft_output.norm, &raw.qwen4.draft_output.down,
+                                   &raw.qwen4.draft_output.up}) weight(*tensor);
+        weight(raw.mtp_head, true);
+        const size_t seed_cols = raw.cfg.qwen4exp.enabled()
+            ? static_cast<size_t>(raw.cfg.qwen4exp.residual_streams) * d.hidden_size
+            : static_cast<size_t>(d.hidden_size);
+        reserve(seed_cols * sizeof(float));
+    }
+    for (size_t i = 0; i < raw.layers.size(); ++i) {
+        const auto& l = raw.layers[i];
+        const auto before = bytes;
+        for (const auto* t : {&l.attn_norm, &l.q_proj, &l.k_proj, &l.v_proj, &l.q_norm, &l.k_norm,
+                             &l.q_bias, &l.k_bias, &l.v_bias, &l.o_proj, &l.mlp_norm, &l.gate_up,
+                             &l.attn_post_norm, &l.ffn_post_norm,
+                             &l.ple_gate, &l.ple_projection, &l.ple_post_norm,
+                             &l.mla_q_a, &l.mla_q_a_norm, &l.mla_kv_a, &l.mla_kv_a_norm,
+                             &l.gate, &l.up, &l.down, &l.z_proj, &l.a_proj, &l.b_proj,
+                             &l.conv_w, &l.conv_bias, &l.A_log, &l.dt_bias, &l.gdn_norm_w,
+                             &l.preview.right_conv, &l.preview.logit_scale, &l.preview.history_bias, &l.preview.history_length,
+                             &l.router_w, &l.router_bias, &l.shared_gate_up, &l.shared_down, &l.shared_gate,
+                             &l.router_scale, &l.routed_norm, &l.dense_post_norm, &l.routed_post_norm,
+                             &l.expert_gate_scale, &l.expert_up_scale, &l.expert_down_scale,
+                             &l.qwen4.attention.norm, &l.qwen4.attention.down_inject, &l.qwen4.attention.down, &l.qwen4.attention.up, &l.qwen4.attention.inject,
+                             &l.qwen4.feed_forward.norm, &l.qwen4.feed_forward.down_inject, &l.qwen4.feed_forward.down, &l.qwen4.feed_forward.up, &l.qwen4.feed_forward.inject,
+                             &l.qwen4.indexer.q_proj, &l.qwen4.indexer.q_norm, &l.qwen4.indexer.k_proj, &l.qwen4.indexer.k_norm,
+                             &l.qwen4.ple.key, &l.qwen4.ple.value, &l.qwen4.ple.norm_key, &l.qwen4.ple.norm_query,
+                             &l.qwen4.ple.norm_conv, &l.qwen4.ple.conv1d}) {
+            weight(*t);
+        }
+        if (d.mla.latent_rank > 0) {
+            const auto split_bytes = [](const HostTensor& t) {
+                return t.desc.numel() * dtype_type_size(mla_weight_dtype(t.desc.dtype));
+            };
+            if (l.mla_kv_b.bytes().empty()) {
+                reserve(split_bytes(l.mla_k_b));
+                reserve(split_bytes(l.mla_v_b));
+            } else {
+                const size_t unit = static_cast<size_t>(d.num_attention_heads) * d.mla.latent_rank *
+                    dtype_type_size(mla_weight_dtype(l.mla_kv_b.desc.dtype));
+                reserve(unit * (d.head_dim - d.mla.rope_dims));
+                reserve(unit * d.mla.value_dim);
+            }
+        }
+        if (l.kind == 1) weight(l.qkv_proj);
+        if ((fit || !trunk_bytes.empty()) && l.kind != 2 && !l.router_w.bytes().empty() &&
+            l.router_scale.bytes().empty() && l.mlp_norm.bytes().empty()) {
+            // The attention/recurrent and expert block each upload this norm in this layout.
+            weight(l.attn_norm);
+        }
+        if (i < trunk_bytes.size()) trunk_bytes[i] = bytes - before;
+        if (fit && i >= fit->resident_layers && i < static_cast<size_t>(raw.cfg.num_layers)) bytes = before;
+        const int resident = placements.empty() ? 0 : placements[i];
+        if (l.expert_store) {
+            for (size_t p = 0; p < 3; ++p) reserve(l.expert_store->expert_bytes(p) * resident);
+        } else {
+            for (const auto* t : {&l.experts_gate_up, &l.experts_up, &l.experts_down}) {
+                if (t->bytes().empty()) continue;
+                const auto experts = static_cast<size_t>(t->desc.shape[0]);
+                reserve(t->bytes().size() / experts * resident);
+            }
+        }
+        if (!placements.empty() && placements[i] > 0 && mapped_moe_slots(raw.cfg.moe))
+            reserve(l.router_w.desc.shape[0] * sizeof(int32_t));
+    }
+    return bytes;
+}
+
+}  // namespace fusionrt

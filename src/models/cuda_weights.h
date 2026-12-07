@@ -90,7 +90,7 @@ public:
     void rebuild_ir();
     void inspect_cuda(CudaContext&, ModelMemory&) const;
     void release(CudaContext&);
-    int qwen4_ple_width() const;
+    int layered_ple_width() const;
     const auto& placement() const { return placement_; }
     void enable_native_mtp(bool enabled) { load_mtp_ = enabled; }
     void set_mtp_draft_head(int mode) { mtp_draft_head_mode_ = mode; }

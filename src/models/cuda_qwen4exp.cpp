@@ -1,4 +1,5 @@
 #include "cuda_qwen4exp.h"
+#include "cuda_trunk_policy.h"
 #include "cuda_dispatch.h"
 #include "cuda_moe_pool.h"
 #include "cuda_ple_upload.h"
@@ -1422,6 +1423,55 @@ void execute_qwen4exp_mtp_step_cuda(
         const Tensor& head = mtp.draft_head_q4.data ? mtp.draft_head_q4 : mtp.head;
         dispatch_linear(ctx, final_h.ptr<float>(), head, logits_buf.ptr<float>(), 1, cfg.vocab_size, H, use_fused);
     });
+}
+
+struct CudaTrunkReplay {
+    Qwen4ExpReplay records;
+};
+
+void CudaTrunkReplayDeleter::operator()(CudaTrunkReplay* replay) const { delete replay; }
+
+CudaTrunkReplayPtr make_layered_trunk_replay(CudaContext& ctx, const CudaModelWeights& weights, int rows) {
+    return CudaTrunkReplayPtr(new CudaTrunkReplay{{ctx, weights, rows}});
+}
+
+void fold_layered_trunk_replay(CudaContext& ctx, const CudaModelWeights& weights, CudaSessionManager& sessions,
+                               const CudaTrunkReplay& replay, int columns) {
+    replay.records.fold(ctx, weights, sessions.qwen4exp_state(), columns);
+}
+
+bool layered_trunk_graph_ready(CudaSessionManager& sessions, int rows) {
+    const auto& graph = sessions.qwen4exp_state().graph_caches[static_cast<size_t>(rows)];
+    return graph && graph->initialized && !graph->capture_failed;
+}
+
+bool layered_draft_graph_ready(CudaSessionManager& sessions) {
+    const auto& graph = sessions.qwen4exp_state().mtp_graph_cache;
+    return graph && graph->initialized && !graph->capture_failed;
+}
+
+void execute_layered_trunk(CudaContext& ctx, const CudaModelWeights& weights, CudaSessionManager& sessions,
+    const Tensor& embeddings, std::span<const int32_t> host_tokens, Tensor& logits,
+    int rows, int start_pos, bool fused, bool compute_logits, bool all_logits,
+    bool verify, float* draft_seed, GdnReplay* gdn, CudaTrunkReplay* replay, LayerTrace* trace,
+    bool use_graph, bool reuse_embedding_scratch) {
+    execute_qwen4exp_trunk_cuda(ctx, weights, sessions.qwen4exp_state(), sessions.kv(), sessions.gdn(),
+        embeddings, host_tokens, logits, rows, start_pos, fused, compute_logits, all_logits, verify,
+        draft_seed, gdn, replay ? &replay->records : nullptr, trace, use_graph, reuse_embedding_scratch);
+}
+
+void append_layered_draft_kv(CudaContext& ctx, const CudaModelWeights& weights, CudaSessionManager& sessions,
+    const Tensor& ids, const float* seed, int position, int rows, bool zero_first,
+    bool fused, std::span<const int32_t> host_tokens) {
+    append_qwen4exp_mtp_kv_rows_cuda(ctx, weights, sessions.qwen4exp_state(), sessions.kv(),
+        ids, seed, position, rows, zero_first, fused, host_tokens);
+}
+
+void execute_layered_draft(CudaContext& ctx, const CudaModelWeights& weights, CudaSessionManager& sessions,
+    const Tensor& id, const float* seed, float* next_hidden, Tensor& logits,
+    int position, int32_t host_token, bool use_draft_hidden, bool fused, bool use_graph) {
+    execute_qwen4exp_mtp_step_cuda(ctx, weights, sessions.qwen4exp_state(), sessions.kv(), id,
+        seed, next_hidden, logits, position, host_token, use_draft_hidden, fused, use_graph);
 }
 
 }  // namespace fusionrt

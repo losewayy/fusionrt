@@ -1,4 +1,5 @@
 #include "cuda_placement.h"
+#include "cuda_weight_layout.h"
 #include "cuda_expert_cache.h"
 #include "expert_store.h"
 #include "cuda_memory_budget.h"
@@ -7,7 +8,6 @@
 #include "../core/global_expert_arena.h"
 #include "../core/moe_residency.h"
 #include "fusionrt/cuda_kernels.h"
-#include "fusionrt/repack.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include <algorithm>
@@ -19,230 +19,12 @@
 #include <stdexcept>
 #include <utility>
 
+#include "cuda_weight_layout.inc"
+
 namespace fusionrt {
 using model_io::LoadedModelRaw;
 
-namespace {
-thread_local bool g_cuda_dense_q8 = false;
-}  // namespace
-
-void set_cuda_dense_q8_compression(bool enabled) { g_cuda_dense_q8 = enabled; }
-bool cuda_dense_q8_compression() { return g_cuda_dense_q8; }
-
-size_t raw_heap_storage_bytes(const LoadedModelRaw& raw) {
-    size_t total = 0;
-    auto add = [&](const HostTensor& t) {
-        if (!t.is_file_backed()) total += t.storage.capacity();
-    };
-    for (const auto* t : {&raw.tok_embeddings, &raw.final_norm_w, &raw.lm_head_w, &raw.rope_factors,
-                          &raw.output_hc_norm, &raw.output_hc_down, &raw.output_hc_up,
-                          &raw.mtp_projection, &raw.mtp_embedding, &raw.mtp_enorm, &raw.mtp_hnorm,
-                          &raw.mtp_head, &raw.mtp_head_norm,
-                          &raw.mtp_hc_head_norm, &raw.mtp_hc_head_down, &raw.mtp_hc_head_up}) {
-        add(*t);
-    }
-    for (const auto& l : raw.layers) {
-        for (const auto* t : {&l.attn_norm, &l.q_proj, &l.k_proj, &l.v_proj, &l.o_proj,
-                              &l.qkv_proj, &l.z_proj, &l.a_proj, &l.b_proj,
-                              &l.router_w, &l.shared_gate_up, &l.shared_down,
-                              &l.experts_gate_up, &l.experts_up, &l.experts_down,
-                              &l.hc_attn_down, &l.hc_attn_up, &l.hc_ffn_down, &l.hc_ffn_up,
-                              &l.indexer_q_proj, &l.indexer_k_proj}) {
-            add(*t);
-        }
-    }
-    return total;
-}
-
-DType cuda_matrix_dtype(const CostHardware& hw, const HostTensor& t, bool is_vocab_head) {
-    const auto& desc = t.desc;
-    if (desc.ndim != 2 || !std::in_range<int>(desc.shape[0]) || !std::in_range<int>(desc.shape[1])) {
-        return desc.dtype;
-    }
-    const int rows = static_cast<int>(desc.shape[0]), cols = static_cast<int>(desc.shape[1]);
-    // Q5 token lookups still consume the original GGUF layout.
-    if (is_vocab_head && desc.dtype == DType::Q5_K) return desc.dtype;
-    // Compress large BF16 dense linears to 8-bit to free VRAM for L1 experts.
-    // Target Q8_A (the block-repacked Q8_0 the tuned decode/prefill kernels
-    // consume); the 256-column guard keeps small conv/kernel tensors (GDN conv,
-    // etc.) in their original layout, and only matrices that route through
-    // upload_cuda_matrix() reach here, so budget and upload stay in sync.
-    if (g_cuda_dense_q8 && desc.dtype == DType::BF16 && cols >= 256 && cols % 256 == 0 &&
-        !desc.hadamard_block && !t.hadamard_signs) {
-        return DType::Q8_A;
-    }
-    const bool allow_q6_a = desc.dtype == DType::Q6_K && should_repack_q6_a(hw, rows, cols, is_vocab_head);
-    return repack::repacked_dtype_for(desc.dtype, rows, cols, allow_q6_a);
-}
-
-size_t cuda_mxfp4_panel_bytes(const HostTensor& src) {
-    const auto& d = src.desc;
-    if (d.dtype != DType::MXFP4 || d.ndim != 2 || !std::in_range<int>(d.shape[0]) ||
-        !std::in_range<int>(d.shape[1]) || !cuda_ops::mxfp4_native_enabled() || !cuda_ops::mxfp4_native_supported()) return 0;
-    return cuda_ops::mxfp4_native_weight_bytes(static_cast<int>(d.shape[0]), static_cast<int>(d.shape[1]));
-}
-
-DType mla_weight_dtype(DType source) {
-    return source == DType::F32 ? DType::F32 : DType::F16;
-}
-
-bool mapped_moe_slots(const MoEConfig& config) {
-    return config.dynamic_cache || !config.route_profile.empty();
-}
-
-std::vector<MoeLayerHeat> load_moe_heat(std::span<const MoeLayerCost> costs, const MoEConfig& config) {
-    const auto& path = config.route_profile;
-    return moe_layer_heat(costs, std::filesystem::path(std::u8string(path.begin(), path.end())), config.dynamic_cache);
-}
-
-namespace {
-
-// MoE layers must share one expert count for the unified global id space.
-std::vector<int> uniform_moe_layers(std::span<const MoeLayerCost> costs, int* experts_per_layer) {
-    std::vector<int> layers;
-    int experts = 0;
-    for (size_t i = 0; i < costs.size(); ++i) {
-        if (!costs[i].experts) continue;
-        if (!experts) experts = costs[i].experts;
-        else if (costs[i].experts != experts) return {};
-        layers.push_back(static_cast<int>(i));
-    }
-    if (experts_per_layer) *experts_per_layer = experts;
-    return layers;
-}
-
-std::filesystem::path utf8_fs_path(const std::string& path) {
-    return std::filesystem::path(std::u8string(path.begin(), path.end()));
-}
-
-// Rebuilds per-layer MoeLayerHeat from a saved .fprof profile. Returns an empty
-// vector when the profile is absent, unreadable or sized for another model.
-std::vector<MoeLayerHeat> fprof_layer_heat(const std::vector<MoeLayerCost>& costs,
-                                           const std::vector<int>& moe_layers, int experts_per_layer,
-                                           const std::string& path) {
-    if (path.empty() || experts_per_layer <= 0 || moe_layers.empty()) return {};
-    GlobalExpertArena::Config arena_config{};
-    arena_config.num_layers = static_cast<int>(moe_layers.size());
-    arena_config.experts_per_layer = experts_per_layer;
-    arena_config.l1_slots = experts_per_layer;
-    GlobalExpertArena arena(arena_config);
-    if (!arena.load_fprof(utf8_fs_path(path))) return {};
-    std::vector<MoeLayerHeat> result;
-    result.reserve(costs.size());
-    std::vector<double> heat(static_cast<size_t>(experts_per_layer));
-    for (size_t i = 0; i < costs.size(); ++i) {
-        const auto it = std::find(moe_layers.begin(), moe_layers.end(), static_cast<int>(i));
-        if (it == moe_layers.end()) {
-            result.emplace_back(std::span<const double>{});
-            continue;
-        }
-        const int layer = static_cast<int>(it - moe_layers.begin());
-        for (int expert = 0; expert < experts_per_layer; ++expert)
-            heat[static_cast<size_t>(expert)] = arena.heat(GlobalExpertArena::global_id(layer, expert, experts_per_layer));
-        result.emplace_back(heat);
-    }
-    return result;
-}
-
-}  // namespace
-
-size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
-                                     std::span<const int> placements, bool pack_native,
-                             const fit_offload::Plan* fit, std::span<size_t> trunk_bytes,
-                             bool offload_tok_embeddings) {
-    size_t bytes = 0;
-    auto reserve = [&](size_t n) { bytes += (n + 255) & ~size_t{255}; };
-    auto weight = [&](const HostTensor& t, bool is_vocab_head = false) {
-        if (t.bytes().empty()) return;
-        const auto dtype = cuda_matrix_dtype(hw, t, is_vocab_head);
-        reserve(t.desc.numel() / dtype_block_size(dtype) * dtype_type_size(dtype));
-        if (pack_native && !is_vocab_head) reserve(cuda_mxfp4_panel_bytes(t));
-        if (t.hadamard_signs) reserve(t.hadamard_signs->size());
-    };
-    if (raw.lm_head_w.bytes().empty()) weight(raw.tok_embeddings, true);
-    else if (!offload_tok_embeddings) {
-        reserve(raw.tok_embeddings.bytes().size());
-        if (raw.tok_embeddings.hadamard_signs) reserve(raw.tok_embeddings.hadamard_signs->size());
-    }
-    reserve(raw.gemma_inputs.token_embeddings.bytes().size());
-    for (const auto* t : {&raw.final_norm_w, &raw.rope_factors, &raw.gemma_inputs.projection, &raw.gemma_inputs.norm,
-                          &raw.output_hc_norm, &raw.output_hc_down, &raw.output_hc_up}) weight(*t);
-    weight(raw.lm_head_w, true);
-    const auto& d = raw.cfg.dense;
-    reserve(sizeof(float) * static_cast<size_t>(d.hidden_size));
-    reserve(sizeof(float) * static_cast<size_t>(raw.cfg.vocab_size));
-    reserve(sizeof(int32_t) * (1 + static_cast<size_t>(d.max_seq_len)));
-    reserve(sizeof(int32_t));
-    reserve(sizeof(int32_t));
-    reserve(sizeof(int32_t));
-    if (raw.layers.size() > static_cast<size_t>(raw.cfg.num_layers)) {
-        for (const auto* tensor : {&raw.mtp_projection, &raw.mtp_embedding, &raw.mtp_enorm, &raw.mtp_hnorm,
-                                   &raw.mtp_head_norm, &raw.mtp_hc_head_norm, &raw.mtp_hc_head_down,
-                                   &raw.mtp_hc_head_up}) weight(*tensor);
-        weight(raw.mtp_head, true);
-        const size_t seed_cols = raw.cfg.qwen4exp.enabled()
-            ? static_cast<size_t>(raw.cfg.qwen4exp.residual_streams) * d.hidden_size
-            : static_cast<size_t>(d.hidden_size);
-        reserve(seed_cols * sizeof(float));
-    }
-    for (size_t i = 0; i < raw.layers.size(); ++i) {
-        const auto& l = raw.layers[i];
-        const auto before = bytes;
-        for (const auto* t : {&l.attn_norm, &l.q_proj, &l.k_proj, &l.v_proj, &l.q_norm, &l.k_norm,
-                             &l.q_bias, &l.k_bias, &l.v_bias, &l.o_proj, &l.mlp_norm, &l.gate_up,
-                             &l.attn_post_norm, &l.ffn_post_norm,
-                             &l.ple_gate, &l.ple_projection, &l.ple_post_norm,
-                             &l.mla_q_a, &l.mla_q_a_norm, &l.mla_kv_a, &l.mla_kv_a_norm,
-                             &l.gate, &l.up, &l.down, &l.z_proj, &l.a_proj, &l.b_proj,
-                             &l.conv_w, &l.conv_bias, &l.A_log, &l.dt_bias, &l.gdn_norm_w,
-                             &l.preview.right_conv, &l.preview.logit_scale, &l.preview.history_bias, &l.preview.history_length,
-                             &l.router_w, &l.router_bias, &l.shared_gate_up, &l.shared_down, &l.shared_gate,
-                             &l.router_scale, &l.routed_norm, &l.dense_post_norm, &l.routed_post_norm,
-                             &l.expert_gate_scale, &l.expert_up_scale, &l.expert_down_scale,
-                             &l.hc_attn_norm, &l.hc_attn_down_inject, &l.hc_attn_down, &l.hc_attn_up, &l.hc_attn_inject,
-                             &l.hc_ffn_norm, &l.hc_ffn_down_inject, &l.hc_ffn_down, &l.hc_ffn_up, &l.hc_ffn_inject,
-                             &l.indexer_q_proj, &l.indexer_q_norm, &l.indexer_k_proj, &l.indexer_k_norm,
-                             &l.qwen4_ple_key, &l.qwen4_ple_value, &l.qwen4_ple_norm_key, &l.qwen4_ple_norm_query,
-                             &l.qwen4_ple_norm_conv, &l.qwen4_ple_conv1d}) {
-            weight(*t);
-        }
-        if (d.mla.latent_rank > 0) {
-            const auto split_bytes = [](const HostTensor& t) {
-                return t.desc.numel() * dtype_type_size(mla_weight_dtype(t.desc.dtype));
-            };
-            if (l.mla_kv_b.bytes().empty()) {
-                reserve(split_bytes(l.mla_k_b));
-                reserve(split_bytes(l.mla_v_b));
-            } else {
-                const size_t unit = static_cast<size_t>(d.num_attention_heads) * d.mla.latent_rank *
-                    dtype_type_size(mla_weight_dtype(l.mla_kv_b.desc.dtype));
-                reserve(unit * (d.head_dim - d.mla.rope_dims));
-                reserve(unit * d.mla.value_dim);
-            }
-        }
-        if (l.kind == 1) weight(l.qkv_proj);
-        if ((fit || !trunk_bytes.empty()) && l.kind != 2 && !l.router_w.bytes().empty() &&
-            l.router_scale.bytes().empty() && l.mlp_norm.bytes().empty()) {
-            // The attention/recurrent and expert block each upload this norm in this layout.
-            weight(l.attn_norm);
-        }
-        if (i < trunk_bytes.size()) trunk_bytes[i] = bytes - before;
-        if (fit && i >= fit->resident_layers && i < static_cast<size_t>(raw.cfg.num_layers)) bytes = before;
-        const int resident = placements.empty() ? 0 : placements[i];
-        if (l.expert_store) {
-            for (size_t p = 0; p < 3; ++p) reserve(l.expert_store->expert_bytes(p) * resident);
-        } else {
-            for (const auto* t : {&l.experts_gate_up, &l.experts_up, &l.experts_down}) {
-                if (t->bytes().empty()) continue;
-                const auto experts = static_cast<size_t>(t->desc.shape[0]);
-                reserve(t->bytes().size() / experts * resident);
-            }
-        }
-        if (!placements.empty() && placements[i] > 0 && mapped_moe_slots(raw.cfg.moe))
-            reserve(l.router_w.desc.shape[0] * sizeof(int32_t));
-    }
-    return bytes;
-}
+#include "cuda_placement_arena.inc"
 
 CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, int override_count,
     const CudaLoadSettings& settings, DType& dtype, bool owns_arena, size_t reclaim_bytes,
@@ -287,13 +69,13 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         }
         if (raw.cfg.qwen4exp.enabled()) {
             const auto& q4 = raw.cfg.qwen4exp;
-            if (layer.has_qwen4_ple && q4.ple_conv_kernel > 1) {
+            if (layer.qwen4.ple.enabled && q4.ple_conv_kernel > 1) {
                 const size_t hist = static_cast<size_t>(q4.ple_conv_kernel - 1) * std::max(1, q4.ple_ngram_size);
                 const size_t ple_bytes = align(hist * static_cast<size_t>(q4.residual_streams) * d.hidden_size * sizeof(float));
                 session_bytes += ple_bytes;
                 recurrent_bytes += ple_bytes;
             }
-            if (layer.kind == 0 && !layer.indexer_k_proj.bytes().empty() && q4.qsa_block_tokens > 0) {
+            if (layer.kind == 0 && !layer.qwen4.indexer.k_proj.bytes().empty() && q4.qsa_block_tokens > 0) {
                 const size_t max_pools = static_cast<size_t>((d.max_seq_len + q4.qsa_block_tokens - 1) / q4.qsa_block_tokens);
                 const size_t idx_dim = static_cast<size_t>(q4.indexer_key_length);
                 session_bytes += align(max_pools * idx_dim * sizeof(float)) +
@@ -906,184 +688,18 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     std::shared_ptr<GlobalExpertArena> built_arena;
     if (raw.cfg.moe.global_arena && expert_layers > 0 && !uniform_moe)
         std::clog << "MoE global arena skipped: layers do not share one expert count\n";
-    // Unified global expert arena for partial-offload MoE. It mirrors the
-    // planner's chosen residents into one uniform id space, records the exact
-    // L2 host complement and derives the 4-class VRAM/RAM/SSD budget split.
-    // Non-uniform or fully resident models keep the per-layer path untouched.
+    // Only uniform, partially offloaded MoE can use the shared resident ID map.
     if (raw.cfg.moe.global_arena && uniform_moe && experts_per_layer > 0 && experts_gpu > 0 &&
         experts_gpu < experts_total) {
-        GlobalExpertArena::Config arena_config{};
-        arena_config.num_layers = static_cast<int>(moe_layer_ids.size());
-        arena_config.experts_per_layer = experts_per_layer;
-        arena_config.l1_slots = experts_gpu;
-        // push_recent() records every routed expert per layer (~8 per layer * num_layers per token),
-        // so size the window in token-steps (32 tokens) rather than raw pushes.
-        arena_config.recent_window = std::max(64, arena_config.num_layers * 8 * 32);
-        arena_config.swap_margin = 1.25;
-        GlobalExpertArena arena(arena_config);
-        std::vector<int32_t> resident;
-        resident.reserve(static_cast<size_t>(experts_gpu));
-        for (size_t a = 0; a < moe_layer_ids.size(); ++a) {
-            const int count = std::min(raw.cfg.gpu_experts[moe_layer_ids[a]], experts_per_layer);
-            const auto& layer_heat = heat.size() == costs.size() ? &heat[moe_layer_ids[a]] : nullptr;
-            const bool ranked = layer_heat &&
-                layer_heat->ranked_experts.size() == static_cast<size_t>(experts_per_layer);
-            const auto* choice_ranked = (!ranked && moe_layer_ids[a] < choice.ranked_experts.size() &&
-                choice.ranked_experts[moe_layer_ids[a]].size() == static_cast<size_t>(experts_per_layer))
-                ? &choice.ranked_experts[moe_layer_ids[a]]
-                : nullptr;
-            for (int r = 0; r < count; ++r) {
-                const int expert = ranked ? layer_heat->ranked_experts[r]
-                    : (choice_ranked ? (*choice_ranked)[static_cast<size_t>(r)] : r);
-                resident.push_back(GlobalExpertArena::global_id(static_cast<int>(a), expert, experts_per_layer));
-            }
-        }
-        if (resident.size() == static_cast<size_t>(experts_gpu) && arena.set_resident(resident) &&
-            arena.check_invariants(nullptr)) {
-            if (fprof_prior_arena) {
-                // Normalize loaded prior heats so the L1 boundary slot starts around 2.0
-                // regardless of calibration length, allowing new domains to adapt while
-                // shielding stable residents behind swap_margin.
-                std::vector<double> all_prior;
-                all_prior.reserve(moe_layer_ids.size() * static_cast<size_t>(experts_per_layer));
-                double max_prior = 0.0;
-                for (size_t a = 0; a < moe_layer_ids.size(); ++a) {
-                    for (int e = 0; e < experts_per_layer; ++e) {
-                        const double h = fprof_prior_arena->heat(
-                            GlobalExpertArena::global_id(static_cast<int>(a), e, experts_per_layer));
-                        all_prior.push_back(h);
-                        max_prior = std::max(max_prior, h);
-                    }
-                }
-                double scale = 1.0;
-                if (experts_gpu > 0 && static_cast<size_t>(experts_gpu) <= all_prior.size()) {
-                    const size_t nth = static_cast<size_t>(experts_gpu - 1);
-                    std::nth_element(all_prior.begin(), all_prior.begin() + nth, all_prior.end(),
-                                     [](double x, double y) { return x > y; });
-                    const double prior_boundary = all_prior[nth];
-                    if (prior_boundary > 0.0) scale = 2.0 / prior_boundary;
-                    else if (max_prior > 0.0) scale = 8.0 / max_prior;
-                } else if (max_prior > 0.0) {
-                    scale = 8.0 / max_prior;
-                }
-                std::vector<double> raw_heat(static_cast<size_t>(experts_per_layer));
-                for (size_t a = 0; a < moe_layer_ids.size(); ++a) {
-                    for (int e = 0; e < experts_per_layer; ++e) {
-                        const double h = fprof_prior_arena->heat(
-                            GlobalExpertArena::global_id(static_cast<int>(a), e, experts_per_layer));
-                        raw_heat[static_cast<size_t>(e)] = std::min(32.0, h * scale);
-                    }
-                    arena.set_heat(static_cast<int>(a), raw_heat);
-                }
-            } else if (heat.size() == costs.size()) {
-                std::vector<double> frequencies(static_cast<size_t>(experts_per_layer));
-                for (size_t a = 0; a < moe_layer_ids.size(); ++a) {
-                    const auto& layer_heat = heat[moe_layer_ids[a]];
-                    if (layer_heat.ranked_experts.size() != static_cast<size_t>(experts_per_layer)) continue;
-                    for (int r = 0; r < experts_per_layer; ++r)
-                        frequencies[layer_heat.ranked_experts[r]] =
-                            layer_heat.cumulative_hits[r + 1] - layer_heat.cumulative_hits[r];
-                    arena.set_heat(static_cast<int>(a), frequencies);
-                }
-            }
-            size_t l2_bytes = 0;
-            size_t max_unit = 0;
-            for (size_t a = 0; a < moe_layer_ids.size(); ++a) {
-                const auto& cost = costs[moe_layer_ids[a]];
-                const int cold = experts_per_layer - std::min(raw.cfg.gpu_experts[moe_layer_ids[a]], experts_per_layer);
-                size_t unit = 0;
-                for (const auto bytes : cost.expert_tensor_bytes) unit += (bytes + 255) & ~size_t{255};
-                max_unit = std::max(max_unit, unit);
-                l2_bytes += unit * static_cast<size_t>(std::max(0, cold));
-            }
-            const size_t raw_host_avail = query_host_available_memory_bytes() + reclaimable_raw_heap;
-            const size_t host_avail = raw_host_avail - std::min(raw_host_avail, offload_tok_emb ? tok_emb_bytes : size_t{0});
-            if (mapped_experts && (arena_cross_layer || encoded_experts)) {
-                // The mmap owns every CPU expert; the only pinned weight bytes
-                // belong to the model-wide staging cache, not the complement.
-                report.expert_ssd_spill_bytes = l2_bytes;
-            } else if (host_avail > 0) {
-                const size_t ram_reserve = static_cast<size_t>(std::max(0, raw.cfg.moe.ram_reserve_mib)) << 20;
-                const size_t usable = host_avail - std::min(host_avail, ram_reserve);
-                // Allow page-locking up to 80% of usable host RAM for the L2 expert complement
-                // plus small exchange spare slots when available (avoiding arbitrary 3 GiB caps).
-                const auto pins = cuda_pinned_host_usage();
-                const size_t pin_headroom = pins.limit_bytes - pins.reserved_bytes;
-                // Capacity for decode bridge, session pages and loaders is not
-                // part of the legacy L2 complement.
-                constexpr size_t other_host_pins = size_t{512} << 20;
-                const size_t pinned_cap = std::min(usable - usable / 5,
-                    pin_headroom - std::min(pin_headroom, other_host_pins));
-                const size_t spare = size_t{32} * max_unit;
-                report.l2_pinned_bytes = std::min(l2_bytes + spare, pinned_cap);
-                report.l2_pageable_bytes = std::min(l2_bytes, usable) - std::min(l2_bytes, report.l2_pinned_bytes);
-                report.expert_ssd_spill_bytes = l2_bytes - std::min(l2_bytes, usable);
-            } else {
-                report.l2_pageable_bytes = l2_bytes;
-            }
-            report.moe_global_arena = true;
-            report.l1_expert_slots = arena.l1_slots();
-            report.l2_expert_slots = arena.l2_slots();
-            if (persist_heat_profile && !raw.cfg.moe.heat_profile.empty() &&
-                !raw.cfg.moe.route_profile.empty()) {
-                if (arena.save_fprof(utf8_fs_path(raw.cfg.moe.heat_profile)))
-                    std::clog << "MoE global arena saved fprof " << raw.cfg.moe.heat_profile << '\n';
-                else
-                    std::clog << "MoE global arena could not write fprof " << raw.cfg.moe.heat_profile << '\n';
-            }
-            std::clog << "MoE global arena l1_slots=" << report.l1_expert_slots
-                      << " l2_slots=" << report.l2_expert_slots << " l2_bytes=" << l2_bytes
-                      << " l2_pinned_bytes=" << report.l2_pinned_bytes
-                      << " l2_pageable_bytes=" << report.l2_pageable_bytes
-                      << " expert_ssd_spill_bytes=" << report.expert_ssd_spill_bytes << '\n';
-            built_arena = std::make_shared<GlobalExpertArena>(std::move(arena));
-        } else {
-            std::clog << "MoE global arena fallback: slot table failed validation, keeping per-layer placement\n";
-        }
+        built_arena = build_placement_arena(raw.cfg.moe, costs, heat, moe_layer_ids, experts_per_layer,
+            raw.cfg.gpu_experts, experts_gpu, choice.ranked_experts, fprof_prior_arena.get(), persist_heat_profile,
+            mapped_experts && (arena_cross_layer || encoded_experts), reclaimable_raw_heap,
+            offload_tok_emb ? tok_emb_bytes : 0, report);
     }
     const bool readonly_cache = encoded_experts || (mapped_experts && arena_cross_layer && built_arena);
     return {{kv_bytes, budget.graph_bytes, host_commit.host_kv_bytes, host_commit.host_checkpoint_bytes,
              host_commit.host_pinned_bytes}, std::move(report), std::move(built_arena), offload_tok_emb,
              readonly_cache, gather_tok_emb, static_cast<bool>(fprof_prior_arena)};
-}
-
-JsonObject cuda_placement_json(const CudaPlacementReport& report) {
-    JsonObject out{
-        {"schema", "fusionrt.placement.v1"},
-        {"device_budget_bytes", static_cast<int64_t>(report.device_budget_bytes)},
-        {"required_device_bytes", static_cast<int64_t>(report.required_device_bytes)},
-        {"attached_device_bytes", static_cast<int64_t>(report.attached_device_bytes)},
-        {"total_layers", report.total_layers},
-        {"gpu_resident_layers", report.gpu_resident_layers},
-        {"host_streamed_weight_bytes", static_cast<int64_t>(report.host_streamed_weight_bytes)},
-        {"total_experts", report.total_experts},
-        {"gpu_resident_experts", report.gpu_resident_experts},
-        {"kv_dtype", dtype_name(report.kv_dtype)},
-        {"max_seq", report.max_seq},
-        {"max_active_tokens", report.max_active_tokens},
-        {"host_kv_budget_bytes", static_cast<int64_t>(report.host_kv_budget_bytes)},
-        {"host_checkpoint_budget_bytes", static_cast<int64_t>(report.host_checkpoint_budget_bytes)},
-    };
-    if (report.moe_window_bytes > 0) {
-        out["moe_window_bytes"] = static_cast<int64_t>(report.moe_window_bytes);
-        out["moe_windows"] = report.moe_windows;
-    }
-    if (report.moe_pcie_frac >= 0.0) out["moe_pcie_frac"] = report.moe_pcie_frac;
-    if (report.tier3_ssd_bytes > 0) {
-        out["tier3_ssd_bytes"] = static_cast<int64_t>(report.tier3_ssd_bytes);
-        out["tier3_ram_lru_bytes"] = static_cast<int64_t>(report.tier3_ram_lru_bytes);
-    }
-    if (report.storage_read_256k_gbps > 0.0) out["storage_read_256k_gbps"] = report.storage_read_256k_gbps;
-    if (report.storage_rand4k_read_us > 0.0) out["storage_rand4k_read_us"] = report.storage_rand4k_read_us;
-    if (report.moe_global_arena) {
-        out["moe_global_arena"] = true;
-        out["l1_expert_slots"] = report.l1_expert_slots;
-        out["l2_expert_slots"] = report.l2_expert_slots;
-        out["l2_pinned_bytes"] = static_cast<int64_t>(report.l2_pinned_bytes);
-        out["l2_pageable_bytes"] = static_cast<int64_t>(report.l2_pageable_bytes);
-        out["expert_ssd_spill_bytes"] = static_cast<int64_t>(report.expert_ssd_spill_bytes);
-    }
-    return out;
 }
 
 }  // namespace fusionrt

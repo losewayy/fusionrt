@@ -1,4 +1,5 @@
 #include "cuda_trace.h"
+#include "cuda_placement.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 
@@ -376,6 +377,45 @@ void CudaTraceObserver::collect(int first, int end, int rows, int pos, int start
         work.total_ms = elapsed(i);
         trace_->add(std::move(work));
     }
+}
+
+JsonObject cuda_placement_json(const CudaPlacementReport& report) {
+    JsonObject out{
+        {"schema", "fusionrt.placement.v1"},
+        {"device_budget_bytes", static_cast<int64_t>(report.device_budget_bytes)},
+        {"required_device_bytes", static_cast<int64_t>(report.required_device_bytes)},
+        {"attached_device_bytes", static_cast<int64_t>(report.attached_device_bytes)},
+        {"total_layers", report.total_layers},
+        {"gpu_resident_layers", report.gpu_resident_layers},
+        {"host_streamed_weight_bytes", static_cast<int64_t>(report.host_streamed_weight_bytes)},
+        {"total_experts", report.total_experts},
+        {"gpu_resident_experts", report.gpu_resident_experts},
+        {"kv_dtype", dtype_name(report.kv_dtype)},
+        {"max_seq", report.max_seq},
+        {"max_active_tokens", report.max_active_tokens},
+        {"host_kv_budget_bytes", static_cast<int64_t>(report.host_kv_budget_bytes)},
+        {"host_checkpoint_budget_bytes", static_cast<int64_t>(report.host_checkpoint_budget_bytes)},
+    };
+    if (report.moe_window_bytes > 0) {
+        out["moe_window_bytes"] = static_cast<int64_t>(report.moe_window_bytes);
+        out["moe_windows"] = report.moe_windows;
+    }
+    if (report.moe_pcie_frac >= 0.0) out["moe_pcie_frac"] = report.moe_pcie_frac;
+    if (report.tier3_ssd_bytes > 0) {
+        out["tier3_ssd_bytes"] = static_cast<int64_t>(report.tier3_ssd_bytes);
+        out["tier3_ram_lru_bytes"] = static_cast<int64_t>(report.tier3_ram_lru_bytes);
+    }
+    if (report.storage_read_256k_gbps > 0.0) out["storage_read_256k_gbps"] = report.storage_read_256k_gbps;
+    if (report.storage_rand4k_read_us > 0.0) out["storage_rand4k_read_us"] = report.storage_rand4k_read_us;
+    if (report.moe_global_arena) {
+        out["moe_global_arena"] = true;
+        out["l1_expert_slots"] = report.l1_expert_slots;
+        out["l2_expert_slots"] = report.l2_expert_slots;
+        out["l2_pinned_bytes"] = static_cast<int64_t>(report.l2_pinned_bytes);
+        out["l2_pageable_bytes"] = static_cast<int64_t>(report.l2_pageable_bytes);
+        out["expert_ssd_spill_bytes"] = static_cast<int64_t>(report.expert_ssd_spill_bytes);
+    }
+    return out;
 }
 
 }  // namespace fusionrt

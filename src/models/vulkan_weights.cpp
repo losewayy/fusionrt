@@ -57,7 +57,7 @@ bool fits_bf16_exactly(const HostTensor& tensor) {
     return true;
 }
 
-bool pack_vk_qkv(const LoadedLayerRaw& l) {
+bool pack_vk_qkv(const model_io::LoadedAttentionWeights& l) {
     return !l.gated_q_attn && !l.k_proj.bytes().empty() && !l.v_proj.bytes().empty() &&
            l.q_bias.bytes().empty() && l.k_bias.bytes().empty() && l.v_bias.bytes().empty() &&
            l.q_proj.desc.dtype == l.k_proj.desc.dtype && l.q_proj.desc.dtype == l.v_proj.desc.dtype &&
@@ -221,7 +221,7 @@ std::vector<Tensor> upload_mla_matrix(VkContext& ctx, const HostTensor& fp, DTyp
     return views;
 }
 
-void upload_mla_b(VkContext& ctx, const LoadedLayerRaw& raw, VulkanDenseWeights& layer) {
+void upload_mla_b(VkContext& ctx, const model_io::LoadedMlaWeights& raw, VulkanDenseWeights& layer) {
     if (raw.mla_kv_b.bytes().empty()) {
         layer.mla_k_b = upload_mla_matrix(ctx, to_f32_host(raw.mla_k_b), mla_matrix_dtype(raw.mla_k_b));
         layer.mla_v_b = upload_mla_matrix(ctx, to_f32_host(raw.mla_v_b), mla_matrix_dtype(raw.mla_v_b));
@@ -314,7 +314,7 @@ void validate_vulkan_model(const model_io::LoadedModelRaw& raw) {
     if (cfg.model_architecture == "qwen4exp" || q4.enabled() || q4.has_ple() ||
         q4.residual_streams != 1 || q4.hc_low_rank > 0 || q4.qsa_top_k > 0 ||
         q4.indexer_top_k > 0 || !q4.ple_layers.empty() ||
-        !q4.ple_table_shards.empty() || !raw.ple_table_views.empty())
+        !q4.ple_table_shards.empty() || !raw.qwen4.ple_table_views.empty())
         throw std::invalid_argument("Unsupported Vulkan graph: qwen4exp requires CUDA");
     if (cfg.dense.mrope_sections[0] != 0 || cfg.dense.mrope_sections[1] != 0 || cfg.dense.mrope_sections[2] != 0)
         throw std::invalid_argument("Unsupported Vulkan graph: MRoPE requires CUDA");
@@ -323,12 +323,7 @@ void validate_vulkan_model(const model_io::LoadedModelRaw& raw) {
     for (const auto& l : raw.layers) {
         if (l.kind < 0 || l.kind > 2)
             throw std::invalid_argument("Unsupported Vulkan layer kind");
-        if (l.has_qwen4_ple || !l.hc_attn_norm.bytes().empty() || !l.hc_attn_down_inject.bytes().empty() ||
-            !l.hc_attn_down.bytes().empty() || !l.hc_attn_up.bytes().empty() || !l.hc_attn_inject.bytes().empty() ||
-            !l.hc_ffn_norm.bytes().empty() || !l.hc_ffn_down_inject.bytes().empty() || !l.hc_ffn_down.bytes().empty() ||
-            !l.hc_ffn_up.bytes().empty() || !l.hc_ffn_inject.bytes().empty() || !l.indexer_q_proj.bytes().empty() ||
-            !l.indexer_q_norm.bytes().empty() || !l.indexer_k_proj.bytes().empty() ||
-            !l.indexer_k_norm.bytes().empty() || l.qsa_compress_ratio > 0.f)
+        if (!l.qwen4.empty())
             throw std::invalid_argument("Unsupported Vulkan layer graph: qwen4exp extensions require CUDA");
         if (l.kind == 1 && cfg.gdn.sigmoid_output_gate)
             throw std::invalid_argument("Unsupported Vulkan GDN graph: sigmoid output gate requires CUDA");

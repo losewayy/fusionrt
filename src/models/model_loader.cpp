@@ -651,9 +651,9 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
     };
     out.tok_embeddings = req("token_embd.weight");
     if (qwen4exp) {
-        out.output_hc_norm = to_f32_host(req("output_hc_norm.weight"));
-        out.output_hc_down = req("output_hc_down.weight");
-        out.output_hc_up = req("output_hc_up.weight");
+        out.qwen4.output.norm = to_f32_host(req("output_hc_norm.weight"));
+        out.qwen4.output.down = req("output_hc_down.weight");
+        out.qwen4.output.up = req("output_hc_up.weight");
     } else {
         out.final_norm_w = to_f32_host(gf.view_tensor("output_norm.weight"));
     }
@@ -902,8 +902,8 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
     if (qwen4exp) {
         const int64_t hc_dim = static_cast<int64_t>(out.cfg.qwen4exp.residual_streams) * H;
         const int64_t hc_lr = out.cfg.qwen4exp.hc_low_rank;
-        if (out.output_hc_norm.desc.ndim != 1 || out.output_hc_norm.desc.shape[0] != hc_dim ||
-            !matrix(out.output_hc_down, hc_lr, hc_dim) || !matrix(out.output_hc_up, hc_dim, hc_lr)) {
+        if (out.qwen4.output.norm.desc.ndim != 1 || out.qwen4.output.norm.desc.shape[0] != hc_dim ||
+            !matrix(out.qwen4.output.down, hc_lr, hc_dim) || !matrix(out.qwen4.output.up, hc_dim, hc_lr)) {
             if (err) *err = "Invalid GGUF qwen4exp output_hc tensor shapes";
             return false;
         }
@@ -1073,23 +1073,23 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                             throw std::runtime_error("Invalid qwen4exp HC down/inject shape: " + p + tag);
                     }
                 };
-                load_hc("hc_attn", L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject);
-                load_hc("hc_ffn", L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject);
+                load_hc("hc_attn", L.qwen4.attention.norm, L.qwen4.attention.down_inject, L.qwen4.attention.down, L.qwen4.attention.up, L.qwen4.attention.inject);
+                load_hc("hc_ffn", L.qwen4.feed_forward.norm, L.qwen4.feed_forward.down_inject, L.qwen4.feed_forward.down, L.qwen4.feed_forward.up, L.qwen4.feed_forward.inject);
                 const auto& ple_layers = out.cfg.qwen4exp.ple_layers;
                 if (std::find(ple_layers.begin(), ple_layers.end(), i) != ple_layers.end()) {
-                    L.has_qwen4_ple = true;
-                    L.qwen4_ple_key = req(p + "ple_key.weight");
-                    L.qwen4_ple_value = req(p + "ple_value.weight");
-                    L.qwen4_ple_norm_key = to_f32_host(req(p + "ple_norm_key.weight"));
-                    L.qwen4_ple_norm_query = to_f32_host(req(p + "ple_norm_query.weight"));
-                    L.qwen4_ple_norm_conv = to_f32_host(req(p + "ple_norm_conv.weight"));
-                    L.qwen4_ple_conv1d = to_f32_host(req(p + "ple_conv1d.weight"));
+                    L.qwen4.ple.enabled = true;
+                    L.qwen4.ple.key = req(p + "ple_key.weight");
+                    L.qwen4.ple.value = req(p + "ple_value.weight");
+                    L.qwen4.ple.norm_key = to_f32_host(req(p + "ple_norm_key.weight"));
+                    L.qwen4.ple.norm_query = to_f32_host(req(p + "ple_norm_query.weight"));
+                    L.qwen4.ple.norm_conv = to_f32_host(req(p + "ple_norm_conv.weight"));
+                    L.qwen4.ple.conv1d = to_f32_host(req(p + "ple_conv1d.weight"));
                     const int ple_in_dim = (out.cfg.qwen4exp.ple_ngram_size - 1) * out.cfg.qwen4exp.ple_heads_per_ngram *
                                            out.cfg.qwen4exp.ple_head_dim;
-                    if (!matrix(L.qwen4_ple_key, hc_dim, ple_in_dim) || !matrix(L.qwen4_ple_value, H, ple_in_dim) ||
-                        L.qwen4_ple_norm_key.desc.numel() != hc_dim || L.qwen4_ple_norm_query.desc.numel() != hc_dim ||
-                        L.qwen4_ple_norm_conv.desc.numel() != hc_dim ||
-                        L.qwen4_ple_conv1d.desc.numel() != int64_t{hc_dim} * out.cfg.qwen4exp.ple_conv_kernel) {
+                    if (!matrix(L.qwen4.ple.key, hc_dim, ple_in_dim) || !matrix(L.qwen4.ple.value, H, ple_in_dim) ||
+                        L.qwen4.ple.norm_key.desc.numel() != hc_dim || L.qwen4.ple.norm_query.desc.numel() != hc_dim ||
+                        L.qwen4.ple.norm_conv.desc.numel() != hc_dim ||
+                        L.qwen4.ple.conv1d.desc.numel() != int64_t{hc_dim} * out.cfg.qwen4exp.ple_conv_kernel) {
                         throw std::runtime_error("Invalid qwen4exp PLE tensor shapes: " + p);
                     }
                 }
@@ -1442,18 +1442,18 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                 L.o_proj = req(p + "attn_output.weight");
                 if (!matrix(L.o_proj, H, q_dim)) throw std::runtime_error("Invalid GGUF attention output shape: " + p);
                 if (qwen4exp) {
-                    L.qsa_compress_ratio = layer_int("attention.compress_ratios", i, out.cfg.qwen4exp.qsa_block_tokens);
+                    L.qwen4.indexer.compression_ratio = layer_int("attention.compress_ratios", i, out.cfg.qwen4exp.qsa_block_tokens);
                     if (gf.find_tensor(p + "indexer.q_proj.weight")) {
                         const int idx_h = out.cfg.qwen4exp.indexer_head_count;
                         const int idx_d = out.cfg.qwen4exp.indexer_key_length;
-                        L.indexer_q_proj = req(p + "indexer.q_proj.weight");
-                        L.indexer_k_proj = req(p + "indexer.k_proj.weight");
-                        L.indexer_q_norm = to_f32_host(req(p + "indexer.q_norm.weight"));
-                        L.indexer_k_norm = to_f32_host(req(p + "indexer.k_norm.weight"));
-                        if (!matrix(L.indexer_q_proj, int64_t{idx_h} * idx_d, H) ||
-                            !matrix(L.indexer_k_proj, idx_d, H) ||
-                            L.indexer_q_norm.desc.numel() != idx_d ||
-                            L.indexer_k_norm.desc.numel() != idx_d) {
+                        L.qwen4.indexer.q_proj = req(p + "indexer.q_proj.weight");
+                        L.qwen4.indexer.k_proj = req(p + "indexer.k_proj.weight");
+                        L.qwen4.indexer.q_norm = to_f32_host(req(p + "indexer.q_norm.weight"));
+                        L.qwen4.indexer.k_norm = to_f32_host(req(p + "indexer.k_norm.weight"));
+                        if (!matrix(L.qwen4.indexer.q_proj, int64_t{idx_h} * idx_d, H) ||
+                            !matrix(L.qwen4.indexer.k_proj, idx_d, H) ||
+                            L.qwen4.indexer.q_norm.desc.numel() != idx_d ||
+                            L.qwen4.indexer.k_norm.desc.numel() != idx_d) {
                             throw std::runtime_error("Invalid qwen4exp indexer tensor shapes: " + p);
                         }
                     }
@@ -1525,9 +1525,9 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
             out.mtp_head_norm = norm("shared_head_norm", true, H);
             if (qwen4exp) {
                 const int64_t hc_lr = out.cfg.qwen4exp.hc_low_rank;
-                out.mtp_hc_head_norm = norm("hc_head_norm", false, hc_dim);
-                out.mtp_hc_head_down = weights("hc_head_down", hc_lr, hc_dim, false);
-                out.mtp_hc_head_up = weights("hc_head_up", hc_dim, hc_lr, false);
+                out.qwen4.draft_output.norm = norm("hc_head_norm", false, hc_dim);
+                out.qwen4.draft_output.down = weights("hc_head_down", hc_lr, hc_dim, false);
+                out.qwen4.draft_output.up = weights("hc_head_up", hc_dim, hc_lr, false);
             }
             const auto scale = [&](std::string_view name) {
                 const auto key = nextn + std::string(name) + ".scale";
@@ -1785,17 +1785,17 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             for (int64_t k = 0; k < t.desc.numel(); ++k) ptr[k] += 1.0f;
             return t;
         };
-        out.output_hc_norm = unit_offset_norm(req(mixer + "hc_norm.weight"));
-        out.output_hc_down = req(mixer + "input_mix_weight_down.weight");
-        out.output_hc_up = req(mixer + "input_mix_weight_up.weight");
-        if (out.output_hc_norm.desc.ndim != 1 || out.output_hc_norm.desc.shape[0] % H != 0 ||
-            out.output_hc_up.desc.ndim != 2 || out.output_hc_down.desc.ndim != 2)
+        out.qwen4.output.norm = unit_offset_norm(req(mixer + "hc_norm.weight"));
+        out.qwen4.output.down = req(mixer + "input_mix_weight_down.weight");
+        out.qwen4.output.up = req(mixer + "input_mix_weight_up.weight");
+        if (out.qwen4.output.norm.desc.ndim != 1 || out.qwen4.output.norm.desc.shape[0] % H != 0 ||
+            out.qwen4.output.up.desc.ndim != 2 || out.qwen4.output.down.desc.ndim != 2)
             throw std::runtime_error("Invalid Qwen4 hyper_connection_mixer shapes");
-        const int64_t hc = out.output_hc_norm.desc.shape[0] / H;
+        const int64_t hc = out.qwen4.output.norm.desc.shape[0] / H;
         const int64_t hc_dim = hc * H;
-        const int64_t hc_lr = out.output_hc_up.desc.shape[1];
+        const int64_t hc_lr = out.qwen4.output.up.desc.shape[1];
         if (hc < 2 || hc > 16 || hc_lr <= 0 || hc_lr > INT_MAX ||
-            !matrix(out.output_hc_up, hc_dim, hc_lr) || !matrix(out.output_hc_down, hc_lr, hc_dim))
+            !matrix(out.qwen4.output.up, hc_dim, hc_lr) || !matrix(out.qwen4.output.down, hc_lr, hc_dim))
             throw std::runtime_error("Invalid Qwen4 hyper_connection_mixer shapes");
         q4.residual_streams = static_cast<int>(hc);
         q4.hc_low_rank = static_cast<int>(hc_lr);
@@ -1882,8 +1882,8 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                     !matrix(down, hc_lr, hc_dim) || !matrix(inject, hc, hc_dim))
                     throw std::runtime_error("Invalid Qwen4 Hyper-Connection shapes: " + p + tag);
             };
-            load_hc("attn_hyper_connection", L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject);
-            load_hc("mlp_hyper_connection", L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject);
+            load_hc("attn_hyper_connection", L.qwen4.attention.norm, L.qwen4.attention.down, L.qwen4.attention.up, L.qwen4.attention.inject);
+            load_hc("mlp_hyper_connection", L.qwen4.feed_forward.norm, L.qwen4.feed_forward.down, L.qwen4.feed_forward.up, L.qwen4.feed_forward.inject);
 
             if (gdn_layer) {
                 L.kind = 1;
@@ -1975,15 +1975,15 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                 L.k_norm = unit_offset_norm(req(p + "self_attn.k_norm.weight"));
                 if (L.q_norm.desc.numel() != layer_hd || L.k_norm.desc.numel() != layer_hd)
                     throw std::runtime_error("Invalid Qwen4 QSA Q/K norm width: " + p);
-                L.qsa_compress_ratio = q4.qsa_block_tokens;
+                L.qwen4.indexer.compression_ratio = q4.qsa_block_tokens;
                 if (const auto* qk = sf.find_tensor(p + "self_attn.indexer.index_qk_proj.weight"); qk) {
                     const bool qk_packed = qk->dtype == DType::U8 || qk->dtype == DType::I8;
                     if (qk->shape.size() != 2 || (qk_packed ? 2 * qk->shape[1] : qk->shape[1]) != H)
                         throw std::runtime_error("Invalid Qwen4 QSA indexer projection: " + p);
-                    L.indexer_q_norm = unit_offset_norm(req(p + "self_attn.indexer.q_layernorm.weight"));
-                    L.indexer_k_norm = unit_offset_norm(req(p + "self_attn.indexer.k_layernorm.weight"));
-                    const int64_t idx_d = L.indexer_q_norm.desc.numel();
-                    if (idx_d <= 0 || L.indexer_k_norm.desc.numel() != idx_d ||
+                    L.qwen4.indexer.q_norm = unit_offset_norm(req(p + "self_attn.indexer.q_layernorm.weight"));
+                    L.qwen4.indexer.k_norm = unit_offset_norm(req(p + "self_attn.indexer.k_layernorm.weight"));
+                    const int64_t idx_d = L.qwen4.indexer.q_norm.desc.numel();
+                    if (idx_d <= 0 || L.qwen4.indexer.k_norm.desc.numel() != idx_d ||
                         qk->shape[0] <= idx_d || (qk->shape[0] - idx_d) % idx_d != 0)
                         throw std::runtime_error("Invalid Qwen4 QSA indexer geometry: " + p);
                     const int64_t idx_h = (qk->shape[0] - idx_d) / idx_d;
@@ -1995,8 +1995,8 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                         throw std::runtime_error("Inconsistent Qwen4 QSA indexer geometry: " + p);
                     }
                     auto qk_weight = req(p + "self_attn.indexer.index_qk_proj.weight", {qk->shape[0], H});
-                    L.indexer_q_proj = qk_weight.slice_dim0(0, idx_h * idx_d);
-                    L.indexer_k_proj = qk_weight.slice_dim0(idx_h * idx_d, idx_d);
+                    L.qwen4.indexer.q_proj = qk_weight.slice_dim0(0, idx_h * idx_d);
+                    L.qwen4.indexer.k_proj = qk_weight.slice_dim0(idx_h * idx_d, idx_d);
                 }
             }
 
@@ -2078,13 +2078,13 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
 
             if (L.kind == 1) validate_gdn_layer(L, g.conv_kernel_size, g, p, true);
             if (sf.find_tensor(p + "ple.key_proj.weight")) {
-                L.has_qwen4_ple = true;
-                L.qwen4_ple_key = req(p + "ple.key_proj.weight");
-                L.qwen4_ple_value = req(p + "ple.value_proj.weight");
-                L.qwen4_ple_norm_key = unit_offset_norm(req(p + "ple.norm_key.weight"));
-                L.qwen4_ple_norm_query = unit_offset_norm(req(p + "ple.norm_query.weight"));
-                L.qwen4_ple_norm_conv = unit_offset_norm(req(p + "ple.norm_conv.weight"));
-                L.qwen4_ple_conv1d = to_f32_host(req(p + "ple.conv1d.weight"));
+                L.qwen4.ple.enabled = true;
+                L.qwen4.ple.key = req(p + "ple.key_proj.weight");
+                L.qwen4.ple.value = req(p + "ple.value_proj.weight");
+                L.qwen4.ple.norm_key = unit_offset_norm(req(p + "ple.norm_key.weight"));
+                L.qwen4.ple.norm_query = unit_offset_norm(req(p + "ple.norm_query.weight"));
+                L.qwen4.ple.norm_conv = unit_offset_norm(req(p + "ple.norm_conv.weight"));
+                L.qwen4.ple.conv1d = to_f32_host(req(p + "ple.conv1d.weight"));
                 if (layer_idx >= 0) q4.ple_layers.push_back(layer_idx);
                 const std::string ple_prefix = p + "ple.ple_embedding.";
                 if (q4.ple_table_shards.empty() && sf.find_location(ple_prefix + "ngram_embedding.shard_0.weight")) {
@@ -2121,7 +2121,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                         }
                         const uint64_t shard_rows = static_cast<uint64_t>(loc->entry->shape[0]);
                         q4.ple_table_shards.push_back({loc->path, loc->file_offset, row_cursor, shard_rows});
-                        if (map_experts) out.ple_table_views.push_back(sf.view_tensor(name));
+                        if (map_experts) out.qwen4.ple_table_views.push_back(sf.view_tensor(name));
                         row_cursor += shard_rows;
                     }
                     q4.ple_table_rows = row_cursor;
@@ -2152,9 +2152,9 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                 std::memcpy(dst + half_row, fc_hid.bytes().data() + static_cast<size_t>(r) * half_row, half_row);
             }
             const std::string mtp_mixer = "mtp.hyper_connection_mixer.";
-            out.mtp_hc_head_norm = unit_offset_norm(req(mtp_mixer + "hc_norm.weight", {hc_dim}));
-            out.mtp_hc_head_down = req(mtp_mixer + "input_mix_weight_down.weight", {hc_lr, hc_dim});
-            out.mtp_hc_head_up = req(mtp_mixer + "input_mix_weight_up.weight", {hc_dim, hc_lr});
+            out.qwen4.draft_output.norm = unit_offset_norm(req(mtp_mixer + "hc_norm.weight", {hc_dim}));
+            out.qwen4.draft_output.down = req(mtp_mixer + "input_mix_weight_down.weight", {hc_lr, hc_dim});
+            out.qwen4.draft_output.up = req(mtp_mixer + "input_mix_weight_up.weight", {hc_dim, hc_lr});
             out.layers.emplace_back();
             parse_qwen4_layer("mtp.layers.0.", out.layers.back(), -1);
         }

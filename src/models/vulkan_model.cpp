@@ -4,6 +4,11 @@
 #include "vulkan_executor.h"
 #include "vulkan_session.h"
 #include "vulkan_weights.h"
+#include "vulkan_spec_moe.h"
+#include "../core/ngram_draft.h"
+
+#include <algorithm>
+#include <chrono>
 
 namespace fusionrt {
 
@@ -130,6 +135,401 @@ std::vector<int32_t> FusionModel::generate_vulkan(VkContext& ctx, const std::vec
     auto* draft = generation.draft_model ? generation.draft_model->vulkan_.get() : nullptr;
     return vulkan_->executor.generate_vulkan(ctx, prompt_ids, max_new_tokens, stats, keep_state, start_pos, stop_eos_id,
         generation, draft ? &draft->executor : nullptr, draft ? &draft->context : nullptr);
+}
+
+namespace {
+
+int32_t selectable_id(int32_t id) {
+    if (id < 0) throw std::invalid_argument("Sampling found no selectable logits");
+    return id;
+}
+
+}  // namespace
+
+std::vector<float> VulkanExecutor::prefill_vulkan(VkContext& ctx, std::span<const int32_t> tokens, int start_pos,
+                                                 const GenerationOptions& options, int& prefilled, bool compute_logits,
+                                                 std::span<int32_t> greedy_id, int checkpoint_at) {
+    const auto& cfg = weights_.config();
+    const int hidden = static_cast<int>(weights_.embeddings().shape[1]);
+    const auto cancel = [&] { return options.cancel && options.cancel->load(std::memory_order_relaxed); };
+    std::vector<std::pair<int, int>> ranges;
+    for (const auto& span : options.inputs_embeds) {
+        const auto& t = span.host_rows;
+        if (span.start < 0 || t.desc.ndim != 2 || t.desc.dtype != DType::F32 || t.desc.shape[0] <= 0 ||
+            t.desc.shape[1] != hidden || t.bytes().size() != t.desc.nbytes() ||
+            static_cast<size_t>(span.start) > tokens.size() ||
+            static_cast<size_t>(t.desc.shape[0]) > tokens.size() - span.start)
+            throw std::invalid_argument("Invalid Vulkan input embedding span");
+        if (span.bidirectional && cfg.dense.mla.latent_rank > 0)
+            throw std::invalid_argument("Vulkan MLA requires causal attention");
+        ranges.emplace_back(span.start, span.start + static_cast<int>(t.desc.shape[0]));
+    }
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 1; i < ranges.size(); ++i)
+        if (ranges[i - 1].second > ranges[i].first)
+            throw std::invalid_argument("Vulkan input embedding spans overlap");
+
+    if (cancel()) return {};
+    int min_bidir = 0;
+    for (const auto& span : options.inputs_embeds)
+        if (span.bidirectional) min_bidir = std::max(min_bidir, static_cast<int>(span.host_rows.desc.shape[0]));
+    int capacity = std::min(std::max(ctx.prefill_batch(), min_bidir), static_cast<int>(tokens.size()));
+    capacity = std::max(1, capacity);
+    while (capacity > 1 && !ctx.try_reserve_scratch_memory(scratch_bytes(ctx, capacity, !ranges.empty()))) capacity /= 2;
+    for (const auto& span : options.inputs_embeds)
+        if (span.bidirectional && span.host_rows.desc.shape[0] > capacity)
+            throw std::invalid_argument("Vulkan bidirectional span exceeds the available prefill batch");
+
+    std::vector<float> logits;
+    if (checkpoint_at > 0 && checkpoint_at == start_pos) sessions_.checkpoint_slot(ctx, checkpoint_at);
+    while (prefilled < static_cast<int>(tokens.size()) && !cancel()) {
+        int rows = std::min(capacity, static_cast<int>(tokens.size()) - prefilled);
+        for (const auto& span : options.inputs_embeds) {
+            if (!span.bidirectional || span.start < prefilled || span.start >= prefilled + rows) continue;
+            const int end = span.start + static_cast<int>(span.host_rows.desc.shape[0]);
+            if (end > prefilled + rows && span.start != prefilled) rows = span.start - prefilled;
+        }
+        const int to_checkpoint = checkpoint_at - start_pos - prefilled;
+        if (to_checkpoint > 0) rows = std::min(rows, to_checkpoint);
+        const bool predict = compute_logits && prefilled + rows == tokens.size();
+        logits = forward_impl(ctx, tokens.subspan(prefilled, rows), start_pos + prefilled, predict,
+                              options.inputs_embeds, prefilled, ForwardMode::Trunk,
+                              predict ? greedy_id : std::span<int32_t>{});
+        prefilled += rows;
+        if (checkpoint_at > 0 && start_pos + prefilled == checkpoint_at)
+            sessions_.checkpoint_slot(ctx, checkpoint_at);
+    }
+    return logits;
+}
+
+std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::vector<int32_t>& prompt_ids,
+                                                     int max_new_tokens, GenerationStats* stats,
+                                                     bool keep_state, int start_pos, int32_t stop_eos_id) {
+    return generate_vulkan(ctx, prompt_ids, max_new_tokens, stats, keep_state, start_pos, stop_eos_id, {});
+}
+
+std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::vector<int32_t>& prompt_ids,
+                                                     int max_new_tokens, GenerationStats* stats,
+                                                     bool keep_state, int start_pos, int32_t stop_eos_id,
+                                                     const GenerationOptions& options, VulkanExecutor* draft,
+                                                     VkContext* draft_ctx) {
+    const auto& cfg = weights_.config();
+    if (max_new_tokens < 0 || start_pos < 0) throw std::invalid_argument("Invalid generation length or start position");
+    if (!keep_state) start_pos = 0;
+    std::vector<int32_t> tokens = prompt_ids;
+    if (tokens.empty()) tokens.push_back(std::min(1, cfg.vocab_size - 1));
+    validate_token_ids(tokens, start_pos, cfg.vocab_size);
+    const auto total_tokens = static_cast<size_t>(start_pos) + tokens.size();
+    const int context = cfg.dense.max_seq_len;
+    if (total_tokens > static_cast<size_t>(context)) throw prompt_context_error(total_tokens, context);
+    max_new_tokens = std::min(max_new_tokens, context - static_cast<int>(total_tokens));
+    const int prompt_len = static_cast<int>(tokens.size());
+    const bool native_mtp = options.spec_mtp;
+    const bool stochastic = options.sampling.temperature > 0.f;
+    const bool auto_depth = native_mtp && (options.auto_draft_tokens || options.draft_tokens == 0);
+    const int modes = (options.spec_ngram > 0) + (options.draft_model != nullptr) + native_mtp;
+    if (options.spec_ngram < 0 || modes > 1 || options.draft_tokens < 0 || (!native_mtp && options.draft_tokens == 0))
+        throw std::invalid_argument("Choose one speculative decoding mode. Auto draft depth requires native MTP");
+    if (native_mtp && (!weights_.mtp().projection.vk_buffer || keep_state))
+        throw std::invalid_argument("Vulkan native MTP requires a loaded NextN block and a fresh request");
+    if (native_mtp && (!std::isfinite(options.spec_p_min) || options.spec_p_min < 0.f || options.spec_p_min > 1.f))
+        throw std::invalid_argument("MTP draft probability cutoff must be in [0, 1]");
+    if (options.draft_model && (!draft || !draft_ctx || draft == this || keep_state ||
+        draft->weights_.config().vocab_size != cfg.vocab_size))
+        throw std::invalid_argument("Vulkan draft model needs a compatible vocabulary and a fresh request");
+    if (modes && !options.inputs_embeds.empty())
+        throw std::invalid_argument("Vulkan speculative decoding requires a text prompt");
+    const int draft_cap = options.spec_ngram > 0 ? options.spec_ngram :
+        options.draft_tokens > 0 ? options.draft_tokens : MtpDepthController::max_depth;
+    int batch_limit = modes ? std::min(max_new_tokens, 1 + std::min(draft_cap, MtpDepthController::max_depth)) : 1;
+    while (batch_limit > 1 && !ctx.try_reserve_scratch_memory(scratch_bytes(ctx, batch_limit, false, true)))
+        --batch_limit;
+    const bool speculative = batch_limit > 1;
+    GenerationStats spec_stats;
+    spec_stats.speculative_active = speculative;
+    options.sampling.validate();
+    const auto* json = options.json_constraint;
+    const bool greedy = !stochastic && !json;
+    const bool greedy_mtp = native_mtp && greedy && options.spec_p_min <= 0.f;
+    if (json && json->vocab_size() != static_cast<size_t>(cfg.vocab_size))
+        throw std::invalid_argument("JSON grammar vocabulary does not match Vulkan model");
+    if (json && max_new_tokens == 0) throw std::invalid_argument("JSON generation needs room for output tokens");
+    if (options.think_close_id >= 0) validate_token_id(options.think_close_id, 0, cfg.vocab_size);
+    auto grammar = json ? json->initial_state() : JsonGrammarState{};
+    std::mt19937_64 rng(options.sampling.seed);
+    const auto cancel = [&] { return options.cancel && options.cancel->load(std::memory_order_relaxed); };
+    const int draft_context = draft ? draft->weights_.config().dense.max_seq_len : 0;
+    const bool reuse = !keep_state && options.reuse_prefix && options.inputs_embeds.empty();
+    const bool started = !cancel();
+    int cached = 0;
+    if (started) {
+        if (keep_state) sessions_.discard_slot_tokens();
+        else cached = sessions_.begin_slot(ctx, tokens, reuse);
+        sessions_.start_turn(ctx, weights_, start_pos == 0 && !cached, !keep_state && !cached);
+        // NextN catch-up restarts at token zero even when the trunk resumes.
+        if (cached && native_mtp) sessions_.reset_gdn_from(ctx, trunk_gdn_count());
+        if (speculative && draft && prompt_len < draft_context) {
+            draft->sessions_.begin_slot(*draft_ctx, tokens, false);
+            draft->sessions_.start_turn(*draft_ctx, draft->weights_, true, true);
+        }
+    }
+
+    using Clock = std::chrono::steady_clock;
+    const auto tp0 = Clock::now();
+    int prefilled = 0;
+    int32_t selected_id = -1;
+    const auto greedy_id = greedy ? std::span(&selected_id, 1) : std::span<int32_t>{};
+    int checkpoint_at = 0;
+    if (reuse && sessions_.page_table().vk_buffer && sessions_.gdn_count() && prompt_len > 1) {
+        const int boundary = (prompt_len - 1) / VulkanSessionManager::page_tokens * VulkanSessionManager::page_tokens;
+        checkpoint_at = std::max(cached, boundary ? boundary : prompt_len - 1);
+    }
+    auto logits = prefill_vulkan(ctx, std::span(tokens).subspan(cached), start_pos + cached,
+                                 options, prefilled, max_new_tokens > 0, greedy_id, checkpoint_at);
+    const auto tp1 = Clock::now();
+    const double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+
+    int pos = start_pos + cached + prefilled;
+    int gen_count = 0;
+    int decode_steps = 0;
+    bool in_thought = !json && options.open_thought && options.thinking_budget > 0 && options.think_close_id >= 0;
+    int thinking_tokens = 0;
+    const auto should_force_think_close = [&] {
+        return in_thought && thinking_tokens >= options.thinking_budget;
+    };
+    bool cancelled = cached + prefilled < prompt_len || cancel();
+    if (!cancelled && options.on_prefill) cancelled = !options.on_prefill(prompt_len, cached);
+    const auto td0 = Clock::now();
+    const auto remaining = [&] { return max_new_tokens - gen_count; };
+    const auto emit = [&](int32_t id) {
+        cancelled = cancel();
+        if (cancelled) return false;
+        if (json && !json->accept(grammar, id)) throw std::logic_error("Sampled a token outside the JSON grammar");
+        tokens.push_back(id);
+        ++gen_count;
+        if (in_thought) {
+            if (id == options.think_close_id) in_thought = false;
+            else ++thinking_tokens;
+        }
+        const bool eos = id == stop_eos_id;
+        const bool callback_stop = !eos && options.on_token && !options.on_token(id);
+        cancelled = cancel();
+        return !eos && !callback_stop && !cancelled && remaining() &&
+            (!json || (!grammar.sealed() && !json->is_end(id)));
+    };
+    const auto choose = [&](std::span<float> row, const Sampler::Distribution* q, int32_t proposal) {
+        if (json) json->mask(row, grammar, remaining());
+        if (!stochastic) return Sampler::argmax(row.data(), cfg.vocab_size);
+        if (!q) return Sampler::sample(row.data(), cfg.vocab_size, tokens, options.sampling, rng);
+        const auto p = Sampler::distribution(row.data(), cfg.vocab_size, tokens, options.sampling);
+        return vulkan_detail::verify_sample(p, *q, proposal, rng);
+    };
+    const auto decode = [&](int32_t token, bool predict = true) {
+        const MoeDecodeScope scope(&ctx);
+        ++decode_steps;
+        logits = forward_impl(ctx, {&token, 1}, pos++, predict, {}, 0, ForwardMode::Trunk,
+                              predict ? greedy_id : std::span<int32_t>{});
+        if (!predict) return int32_t{-1};
+        return greedy ? selectable_id(selected_id) : choose(logits, nullptr, -1);
+    };
+
+    bool running = max_new_tokens && !cancelled && emit(greedy ? selectable_id(selected_id) : choose(logits, nullptr, -1));
+    int draft_pos = 0, mtp_pos = 0;
+    if (speculative && running && draft && prompt_len < draft_context) {
+        int prefilled_draft = 0;
+        GenerationOptions draft_options;
+        draft_options.cancel = options.cancel;
+        draft->prefill_vulkan(*draft_ctx, prompt_ids.empty() ? std::span(tokens).first(1) : std::span(prompt_ids),
+                              0, draft_options, prefilled_draft, false);
+        draft_pos = prefilled_draft;
+    }
+    MtpDepthController controller;
+    std::mt19937_64 draft_rng(options.sampling.seed ^ UINT64_C(0x9e3779b97f4a7c15));
+    const size_t trunk_gdn = trunk_gdn_count();
+    const auto elapsed_ms = [](Clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    };
+    while (running && !cancel()) {
+        if (!speculative) {
+            if (should_force_think_close()) {
+                decode(tokens.back(), false);
+                running = emit(options.think_close_id);
+            } else {
+                running = emit(decode(tokens.back()));
+            }
+            continue;
+        }
+        const int start = pos;
+        int limit = std::min(remaining() - 1, batch_limit - 1);
+        if (in_thought) limit = std::min(limit, std::max(0, options.thinking_budget - thinking_tokens - 1));
+        if (auto_depth) limit = controller.choose_depth(limit, std::max(0, start - mtp_pos));
+        std::vector<int32_t> input{tokens.back()};
+        std::vector<Sampler::Distribution> draft_probs;
+        if (limit > 0 && draft && start < draft_context) {
+            limit = std::min(limit, draft_context - start);
+            while (draft_pos < start && !cancel()) {
+                draft->forward_batch_vulkan(*draft_ctx, {&tokens[draft_pos], 1}, draft_pos, false);
+                ++draft_pos;
+            }
+            const auto gdn = draft->trunk_gdn_count();
+            draft->sessions_.snapshot_gdn_state(*draft_ctx, 0, gdn);
+            auto history = tokens;
+            for (int i = 0; i < limit && !cancel(); ++i) {
+                auto row = draft->forward_batch_vulkan(*draft_ctx, {&input.back(), 1}, draft_pos++);
+                if (stochastic) {
+                    auto q = Sampler::distribution(row.data(), cfg.vocab_size, history, options.sampling);
+                    input.push_back(Sampler::draw(q, draft_rng));
+                    history.push_back(input.back());
+                    std::sort(q.begin(), q.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+                    draft_probs.push_back(std::move(q));
+                } else {
+                    input.push_back(Sampler::argmax(row.data(), cfg.vocab_size));
+                }
+            }
+        } else if (limit > 0 && native_mtp) {
+            const auto catchup_begin = Clock::now();
+            const int previous_mtp_pos = mtp_pos;
+            const int crossover = std::max(32, ctx.device_profile().mmq_crossover_m);
+            int catchup_rows = std::min(start - mtp_pos, ctx.prefill_batch());
+            while (catchup_rows >= crossover && !ctx.try_reserve_scratch_memory(scratch_bytes(ctx, catchup_rows, false, false, true)))
+                catchup_rows /= 2;
+            while (mtp_pos < start && !cancel()) {
+                const int batch_rows = std::min(catchup_rows, start - mtp_pos);
+                const int count = batch_rows >= crossover ? batch_rows : 1;
+                forward_impl(ctx, std::span(tokens).subspan(mtp_pos, count), mtp_pos, false, {}, 0, ForwardMode::Draft);
+                mtp_pos += count;
+            }
+            if (auto_depth) controller.observe_catchup(mtp_pos - previous_mtp_pos, elapsed_ms(catchup_begin));
+            const auto end_gdn = sessions_.gdn_count();
+            int tentative = 0;
+            double state_ms = 0;
+            for (int i = 0; i < limit && !cancel(); ++i) {
+                if (i == 1) {
+                    const auto snapshot = Clock::now();
+                    sessions_.snapshot_gdn_state(ctx, trunk_gdn, end_gdn);
+                    if (auto_depth) state_ms = elapsed_ms(snapshot);
+                }
+                const auto draft_begin = Clock::now();
+                int32_t proposal = -1;
+                const auto row = forward_mtp_step_vulkan(ctx, input.back(), start + i, i != 0, true,
+                    greedy_mtp ? std::span(&proposal, 1) : std::span<int32_t>{});
+                proposal = greedy_mtp ? selectable_id(proposal) : Sampler::argmax(row.data(), cfg.vocab_size);
+                if (auto_depth) controller.observe_draft(elapsed_ms(draft_begin));
+                if (i == 0) {
+                    mtp_pos = start + 1;
+                    ++spec_stats.mtp_reused_kv_rows;
+                } else {
+                    ++tentative;
+                }
+                if (options.spec_p_min > 0.f && vulkan_detail::draft_confidence(row, proposal) < options.spec_p_min) {
+                    ++spec_stats.mtp_cutoffs;
+                    break;
+                }
+                input.push_back(proposal);
+                ++spec_stats.mtp_proposed_by_depth[i];
+            }
+            if (tentative) {
+                const auto restore = Clock::now();
+                sessions_.restore_gdn_state(ctx, trunk_gdn, end_gdn);
+                if (auto_depth) controller.observe_draft_state(state_ms + elapsed_ms(restore));
+            }
+            spec_stats.mtp_rewound_kv_rows += tentative;
+        } else if (limit > 0 && options.spec_ngram) {
+            lookup_draft(tokens, limit, input, options.cancel);
+        }
+        if (cancel()) break;
+
+        const int proposed = static_cast<int>(input.size()) - 1;
+        const auto begin = Clock::now();
+        if (!proposed) {
+            if (should_force_think_close()) {
+                decode(input.front(), false);
+                running = emit(options.think_close_id);
+                continue;
+            }
+            const auto next = decode(input.front());
+            if (auto_depth) controller.observe_verify(1, elapsed_ms(begin));
+            running = emit(next);
+            continue;
+        }
+
+        spec_stats.spec_proposed += proposed;
+        const auto checkpoint_bytes = native_mtp ? sessions_.gdn_checkpoint_bytes(ctx, trunk_gdn, proposed) : 0;
+        auto& arena = ctx.scratch_arena();
+        const bool checkpoint = checkpoint_bytes &&
+            ctx.try_reserve_scratch_memory(checkpoint_bytes + scratch_bytes(ctx, proposed + 1, false, true));
+        auto checkpoint_scope = arena.scoped_rewind();
+        const auto checkpoints = checkpoint ? sessions_.allocate_gdn_checkpoints(ctx, trunk_gdn, proposed) :
+                                              std::vector<VulkanGdnCheckpoint>{};
+        sessions_.snapshot_gdn_state(ctx, 0, trunk_gdn);
+        std::array<int32_t, MtpDepthController::max_depth + 1> verified_ids;
+        logits = forward_verify_vulkan(ctx, input, start,
+            greedy ? std::span(verified_ids).first(proposed + 1) : std::span<int32_t>{}, checkpoints);
+        if (auto_depth) controller.observe_verify(proposed + 1, elapsed_ms(begin));
+        pos += proposed + 1;
+        for (int i = 0; i <= proposed; ++i) {
+            const bool bonus = i == proposed;
+            const auto proposal = bonus ? -1 : input[i + 1];
+            const Sampler::Distribution point_mass{{1.0, proposal}};
+            const auto* q = !bonus && stochastic ? (draft ? &draft_probs[i] : &point_mass) : nullptr;
+            const auto id = (bonus && should_force_think_close()) ? options.think_close_id :
+                greedy ? selectable_id(verified_ids[i]) :
+                choose(std::span(logits).subspan(static_cast<size_t>(i) * cfg.vocab_size, cfg.vocab_size), q, proposal);
+            const bool accepted = !bonus && id == proposal;
+            const auto before = gen_count;
+            running = emit(id);
+            if (gen_count == before) break;
+            spec_stats.spec_accepted += accepted;
+            if (native_mtp && !bonus) {
+                ++spec_stats.mtp_checked_by_depth[i];
+                spec_stats.mtp_accepted_by_depth[i] += accepted;
+                if (auto_depth) controller.observe_acceptance(i + 1, accepted);
+            }
+            if (!accepted || !running) break;
+        }
+        // The last emitted token is pending. Retain only the verified prefix before it.
+        const int kept = std::max(start, start_pos + static_cast<int>(tokens.size()) - 1);
+        if (kept < pos) {
+            const auto rewind = Clock::now();
+            if (kept > start && !checkpoints.empty()) {
+                sessions_.restore_gdn_checkpoint(ctx, checkpoints, kept - start);
+            } else if (trunk_gdn) {
+                sessions_.restore_gdn_state(ctx, 0, trunk_gdn);
+                if (kept > start)
+                    forward_impl(ctx, std::span(input).first(kept - start), start, false, {}, 0, ForwardMode::Verify);
+            }
+            if (auto_depth) controller.observe_rewind(kept - start, elapsed_ms(rewind));
+            pos = kept;
+        }
+        decode_steps += kept - start;
+        if (draft && draft_pos > kept) {
+            const auto gdn = draft->trunk_gdn_count();
+            draft->sessions_.restore_gdn_state(*draft_ctx, 0, gdn);
+            if (gdn)
+                for (int i = 0; i < kept - start; ++i)
+                    draft->forward_batch_vulkan(*draft_ctx, {&input[i], 1}, start + i, false);
+            draft_pos = kept;
+        }
+    }
+    if (keep_state && gen_count && pos < start_pos + static_cast<int>(tokens.size())) decode(tokens.back(), false);
+    cancelled = cancelled || cancel();
+    if (started && reuse && !cancelled) sessions_.save_slot(ctx, std::span(tokens).first(pos));
+    const auto td1 = Clock::now();
+    const double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+
+    if (stats) {
+        *stats = spec_stats;
+        stats->prompt_tokens = static_cast<int>(prompt_ids.size());
+        stats->prefilled_tokens = prefilled;
+        stats->generated_tokens = gen_count;
+        stats->prefill_ms = prefill_ms;
+        stats->decode_ms = decode_ms;
+        stats->prefill_tok_per_s = prefill_ms > 0.0 ? prefilled * 1000.0 / prefill_ms : 0.0;
+        stats->decode_tok_per_s = decode_ms > 0.0 ? decode_steps * 1000.0 / decode_ms : 0.0;
+        stats->cancelled = cancelled;
+        stats->json_complete = json && grammar.complete();
+    }
+    return tokens;
 }
 
 }  // namespace fusionrt
