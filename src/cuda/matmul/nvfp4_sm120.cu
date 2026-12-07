@@ -18,7 +18,8 @@ namespace {
 
 constexpr int kBlockElems = 64;
 constexpr int kSubElems = 16;
-constexpr int kBK = 2;
+constexpr int kDefaultKBlocks = 2;
+constexpr int kWideKBlocks = 4;
 constexpr int kWN = 4;
 
 struct Nvfp4Act2 {
@@ -260,13 +261,13 @@ __device__ __forceinline__ void mma_nvfp4(float4& c, uint4 a, uint2 b, unsigned 
                    "r"(sfa), "h"(kId), "h"(kId), "r"(sfb), "h"(kId), "h"(kId));
 }
 
-template <int BM, int BN>
+template <int BM, int BN, int BK>
 struct Nvfp4Smem {
-    alignas(16) unsigned a_words[2][BM][kBK * 8 + 4];
-    unsigned a_scale[2][kBK][BM];
-    alignas(16) unsigned b_words[BN][kBK * 8 + 4];
-    unsigned b_scale[kBK][BN];
-    float b_global[kBK][BN];
+    alignas(16) unsigned a_words[2][BM][BK * 8 + 4];
+    unsigned a_scale[2][BK][BM];
+    alignas(16) unsigned b_words[BN][BK * 8 + 4];
+    unsigned b_scale[BK][BN];
+    float b_global[BK][BN];
     int32_t in_rows[BM];
     int32_t out_rows[BM];
     float act_g[BM];
@@ -294,7 +295,7 @@ __device__ __forceinline__ RegABlock load_a_global(const Nvfp4Act2& act, int ter
     return out;
 }
 
-template <bool Scaled>
+template <bool Scaled, bool PackPairs>
 __device__ __forceinline__ RegBBlock load_b_global(const uint8_t* w_base, int n_local, int n_valid, int kb, int groups, bool k_valid) {
     RegBBlock out{};
     if (!k_valid || n_local >= n_valid) return out;
@@ -306,8 +307,19 @@ __device__ __forceinline__ RegBBlock load_b_global(const uint8_t* w_base, int n_
     for (int g = 0; g < 4; ++g) {
         const unsigned a = __ldg(reinterpret_cast<const unsigned*>(blk + 4 + g * 8));
         const unsigned b = __ldg(reinterpret_cast<const unsigned*>(blk + 8 + g * 8));
-        mw[2 * g + 0] = compact_nibbles(a) | (compact_nibbles(b) << 16);
-        mw[2 * g + 1] = compact_nibbles(a >> 4) | (compact_nibbles(b >> 4) << 16);
+        if constexpr (PackPairs) {
+            // Gather even/odd nibbles from byte pairs before concatenating.
+            constexpr unsigned pick = 0x00f000f0u;
+            const auto al = (a & ~pick) | ((a >> 4) & pick);
+            const auto bl = (b & ~pick) | ((b >> 4) & pick);
+            const auto ah = ((a >> 4) & ~pick) | ((a >> 8) & pick);
+            const auto bh = ((b >> 4) & ~pick) | ((b >> 8) & pick);
+            mw[2 * g] = __byte_perm(al, bl, 0x6420);
+            mw[2 * g + 1] = __byte_perm(ah, bh, 0x6420);
+        } else {
+            mw[2 * g] = compact_nibbles(a) | (compact_nibbles(b) << 16);
+            mw[2 * g + 1] = compact_nibbles(a >> 4) | (compact_nibbles(b >> 4) << 16);
+        }
     }
     out.w0 = make_uint4(mw[0], mw[1], mw[2], mw[3]);
     out.w1 = make_uint4(mw[4], mw[5], mw[6], mw[7]);
@@ -315,16 +327,16 @@ __device__ __forceinline__ RegBBlock load_b_global(const uint8_t* w_base, int n_
     return out;
 }
 
-template <int BM, int BN, bool Scaled>
-__device__ __forceinline__ void store_a_smem(Nvfp4Smem<BM, BN>& sm, const RegABlock& r, int term, int m, int part) {
+template <int BM, int BN, bool Scaled, int BK>
+__device__ __forceinline__ void store_a_smem(Nvfp4Smem<BM, BN, BK>& sm, const RegABlock& r, int term, int m, int part) {
     unsigned* dst = sm.a_words[term][m] + part * 8;
     reinterpret_cast<uint4*>(dst)[0] = r.w0;
     reinterpret_cast<uint4*>(dst)[1] = r.w1;
     sm.a_scale[term][part][m] = r.sc;
 }
 
-template <int BM, int BN, bool Scaled>
-__device__ __forceinline__ void store_b_smem(Nvfp4Smem<BM, BN>& sm, const RegBBlock& r, int n, int part) {
+template <int BM, int BN, bool Scaled, int BK>
+__device__ __forceinline__ void store_b_smem(Nvfp4Smem<BM, BN, BK>& sm, const RegBBlock& r, int n, int part) {
     unsigned* dst = sm.b_words[n] + part * 8;
     reinterpret_cast<uint4*>(dst)[0] = r.w0;
     reinterpret_cast<uint4*>(dst)[1] = r.w1;
@@ -332,14 +344,14 @@ __device__ __forceinline__ void store_b_smem(Nvfp4Smem<BM, BN>& sm, const RegBBl
     if constexpr (Scaled) sm.b_global[part][n] = r.wg;
 }
 
-template <int BM, int BN, int WM, int Threads, bool Scaled, bool Grouped, bool ScatterAdd = false>
+template <int BM, int BN, int WM, int Threads, bool Scaled, bool Grouped, bool ScatterAdd = false, int BK = kDefaultKBlocks>
 __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
     Nvfp4Act2 act, const uint8_t* __restrict__ w, float* __restrict__ y,
     int M, int N, int K,
     const MoeExpertTile* __restrict__ tiles, const int* __restrict__ tile_count,
     const int32_t* __restrict__ order, int input_divisor, int output_stride,
     const float* __restrict__ scatter_weights, int scatter_divisor, GroupedProjection projection = {}) {
-    __shared__ Nvfp4Smem<BM, BN> sm;
+    __shared__ Nvfp4Smem<BM, BN, BK> sm;
     const int tid = threadIdx.x;
     const int groups = K / kBlockElems;
     constexpr size_t blk_bytes = Scaled ? 40 : 36;
@@ -402,8 +414,8 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
     __syncthreads();
 
     const int n_valid = min(BN, N - n0);
-    constexpr int ATotal = 2 * BM * kBK;
-    constexpr int BTotal = BN * kBK;
+    constexpr int ATotal = 2 * BM * BK;
+    constexpr int BTotal = BN * BK;
     constexpr int ASteps = (ATotal + Threads - 1) / Threads;
     constexpr int BSteps = (BTotal + Threads - 1) / Threads;
 
@@ -412,8 +424,8 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
     for (int s = 0; s < ASteps; ++s) {
         const int idx = tid + s * Threads;
         if (idx < ATotal) {
-            const int part = idx % kBK;
-            const int tmp = idx / kBK;
+            const int part = idx % BK;
+            const int tmp = idx / BK;
             const int m = tmp % BM;
             const int term = tmp / BM;
             const auto r = load_a_global(act, term, sm.in_rows[m], part, groups, part < groups);
@@ -424,9 +436,9 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
     for (int s = 0; s < BSteps; ++s) {
         const int idx = tid + s * Threads;
         if (idx < BTotal) {
-            const int part = idx % kBK;
-            const int n = idx / kBK;
-            const auto r = load_b_global<Scaled>(w_tile, n, n_valid, part, groups, part < groups);
+            const int part = idx % BK;
+            const int n = idx / BK;
+            const auto r = load_b_global<Scaled, BK == kWideKBlocks>(w_tile, n, n_valid, part, groups, part < groups);
             store_b_smem<BM, BN, Scaled>(sm, r, n, part);
         }
     }
@@ -441,8 +453,8 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
 
     float4 c[WM][kWN]{};
 
-    for (int k = 0; k < groups; k += kBK) {
-        const int nk = k + kBK;
+    for (int k = 0; k < groups; k += BK) {
+        const int nk = k + BK;
         const bool has_next = nk < groups;
         RegABlock reg_a[ASteps > 0 ? ASteps : 1];
         RegBBlock reg_b[BSteps > 0 ? BSteps : 1];
@@ -451,8 +463,8 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
             for (int s = 0; s < ASteps; ++s) {
                 const int idx = tid + s * Threads;
                 if (idx < ATotal) {
-                    const int part = idx % kBK;
-                    const int tmp = idx / kBK;
+                    const int part = idx % BK;
+                    const int tmp = idx / BK;
                     const int m = tmp % BM;
                     const int term = tmp / BM;
                     reg_a[s] = load_a_global(act, term, sm.in_rows[m], nk + part, groups, nk + part < groups);
@@ -462,15 +474,15 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
             for (int s = 0; s < BSteps; ++s) {
                 const int idx = tid + s * Threads;
                 if (idx < BTotal) {
-                    const int part = idx % kBK;
-                    const int n = idx / kBK;
-                    reg_b[s] = load_b_global<Scaled>(w_tile, n, n_valid, nk + part, groups, nk + part < groups);
+                    const int part = idx % BK;
+                    const int n = idx / BK;
+                    reg_b[s] = load_b_global<Scaled, BK == kWideKBlocks>(w_tile, n, n_valid, nk + part, groups, nk + part < groups);
                 }
             }
         }
 
         #pragma unroll
-        for (int part = 0; part < kBK; ++part) {
+        for (int part = 0; part < BK; ++part) {
             uint2 bv[kWN];
             unsigned bs[kWN];
             #pragma unroll
@@ -530,8 +542,8 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
             for (int s = 0; s < ASteps; ++s) {
                 const int idx = tid + s * Threads;
                 if (idx < ATotal) {
-                    const int part = idx % kBK;
-                    const int tmp = idx / kBK;
+                    const int part = idx % BK;
+                    const int tmp = idx / BK;
                     const int m = tmp % BM;
                     const int term = tmp / BM;
                     store_a_smem<BM, BN, Scaled>(sm, reg_a[s], term, m, part);
@@ -541,8 +553,8 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
             for (int s = 0; s < BSteps; ++s) {
                 const int idx = tid + s * Threads;
                 if (idx < BTotal) {
-                    const int part = idx % kBK;
-                    const int n = idx / kBK;
+                    const int part = idx % BK;
+                    const int n = idx / BK;
                     store_b_smem<BM, BN, Scaled>(sm, reg_b[s], n, part);
                 }
             }
@@ -677,14 +689,14 @@ void gemm_grouped_moe(const void* act_buf, int act_rows, const Tensor& w, float*
     const bool scaled = w.dtype == DType::NVFP4_SCALED;
     const bool scatter = scatter_weights != nullptr;
     const dim3 grid(static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>(tile_capacity));
-    auto launch = [&]<int BM, int Threads>() {
+    auto launch = [&]<int BM, int Threads, int KBlocks = kDefaultKBlocks>() {
         if (scatter) {
             if (scaled)
                 k_nvfp4_sm120_gemm<BM, 128, 1, Threads, true, true, true><<<grid, Threads, 0, stream>>>(
                     act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride,
                     scatter_weights, scatter_divisor, projection);
             else
-                k_nvfp4_sm120_gemm<BM, 128, 1, Threads, false, true, true><<<grid, Threads, 0, stream>>>(
+                k_nvfp4_sm120_gemm<BM, 128, 1, Threads, false, true, true, KBlocks><<<grid, Threads, 0, stream>>>(
                     act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride,
                     scatter_weights, scatter_divisor, projection);
         } else {
@@ -693,13 +705,19 @@ void gemm_grouped_moe(const void* act_buf, int act_rows, const Tensor& w, float*
                     act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride, nullptr, 1,
                     projection);
             else
-                k_nvfp4_sm120_gemm<BM, 128, 1, Threads, false, true, false><<<grid, Threads, 0, stream>>>(
+                k_nvfp4_sm120_gemm<BM, 128, 1, Threads, false, true, false, KBlocks><<<grid, Threads, 0, stream>>>(
                     act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride, nullptr, 1,
                     projection);
         }
     };
-    if (tile_rows == 32) launch.template operator()<32, 256>();
-    else launch.template operator()<16, 128>();
+    if (tile_rows != 32) {
+        launch.template operator()<16, 128>();
+    } else if (!scaled && K % (kBlockElems * kWideKBlocks) == 0) {
+        // More K blocks per CTA barrier, with the same accumulation order.
+        launch.template operator()<32, 256, kWideKBlocks>();
+    } else {
+        launch.template operator()<32, 256>();
+    }
 }
 
 }  // namespace nvfp4_sm120

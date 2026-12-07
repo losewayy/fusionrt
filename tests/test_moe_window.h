@@ -2,6 +2,95 @@
 // codec fixtures. Exercises the elastic MoE window: dual-stream prefill parity,
 // single-window degradation, partial coverage with CPU complement, large/small-T
 // switching with lazy rebuild, cancel/retire safety and the decode PCIe split.
+static void test_cuda_nvfp4_scatter_order(CudaContext& ctx) {
+    constexpr int tokens = 512, hidden = 256, intermediate = 512, experts = 5, top_k = 4;
+    const auto& fixture = *std::ranges::find(codec_fixtures, DType::NVFP4, &CodecFixture::type);
+    const auto make_plane = [&](int n, int k, int salt) {
+        auto plane = packed_fixture(fixture, {experts, n, k});
+        const size_t expert_bytes = plane.storage.size() / experts;
+        for (int expert = 0; expert < experts; ++expert) {
+            for (size_t offset = 0; offset < expert_bytes; offset += fixture.bytes)
+                plane.storage[expert * expert_bytes + offset + 5] ^= static_cast<uint8_t>((expert + 1) * salt);
+        }
+        return ctx.upload(plane, false);
+    };
+
+    auto& arena = ctx.scratch_arena();
+    const auto rewind = arena.scoped_rewind();
+    const auto gate = make_plane(intermediate, hidden, 0x13);
+    const auto up = make_plane(intermediate, hidden, 0x2d);
+    const auto down = make_plane(hidden, intermediate, 0x37);
+    HostTensor input({tokens, hidden}, DType::F32);
+    const auto values = codec_input(tokens, hidden);
+    std::copy(values.begin(), values.end(), input.data<float>());
+    const auto x = ctx.upload(input, false);
+    const auto y = cuda_scratch(ctx, {tokens, hidden});
+
+    HostTensor ids({tokens, top_k}, DType::I32), weights({tokens, top_k}, DType::F32);
+    constexpr std::array route_weights{0.37f, 0.29f, 0.21f, 0.13f};
+    for (int row = 0; row < tokens; ++row) {
+        for (int route = 0; route < top_k; ++route) {
+            ids.data<int32_t>()[row * top_k + route] = (row + row / 7 + 2 * route) % experts;
+            weights.data<float>()[row * top_k + route] = route_weights[route];
+        }
+    }
+    const auto launch = [&](const Tensor& route_ids, const Tensor& route_scale, int routes, int first, int count) {
+        const auto offset = static_cast<size_t>(first) * hidden;
+        const auto route_offset = static_cast<size_t>(first) * routes;
+        if (!cuda_ops::moe_grouped_mmq_f32(x.ptr<float>() + offset, route_ids.ptr<int32_t>() + route_offset,
+                route_scale.ptr<float>() + route_offset, nullptr, gate, up, down, y.ptr<float>() + offset,
+                count, hidden, intermediate, routes, experts, false, arena, ctx.stream(), 0))
+            throw std::runtime_error("SM120 NVFP4 fixed-route fixture declined");
+    };
+
+    const size_t elements = tokens * hidden;
+    std::vector<float> reference(elements, 0.0f);
+    std::vector<double> sum_abs(elements, 0.0);
+    for (int route = 0; route < top_k; ++route) {
+        auto route_scratch = arena.scoped_rewind();
+        HostTensor one_id({tokens, 1}, DType::I32), one_weight({tokens, 1}, DType::F32);
+        for (int row = 0; row < tokens; ++row) {
+            one_id.data<int32_t>()[row] = ids.data<int32_t>()[row * top_k + route];
+            one_weight.data<float>()[row] = weights.data<float>()[row * top_k + route];
+        }
+        const auto d_id = ctx.upload(one_id, false), d_weight = ctx.upload(one_weight, false);
+        // One contribution per output, using the small-row (two K blocks) path.
+        launch(d_id, d_weight, 1, 0, tokens / 2);
+        launch(d_id, d_weight, 1, tokens / 2, tokens / 2);
+        const auto term = ctx.download(y);
+        launch(d_id, d_weight, 1, 0, tokens);
+        const auto wide = ctx.download(y);
+        const auto* part = term.data<float>();
+        if (std::memcmp(part, wide.data<float>(), elements * sizeof(float)) != 0)
+            throw std::runtime_error("SM120 NVFP4 wide tile changed a fixed route contribution");
+        for (size_t i = 0; i < elements; ++i) {
+            reference[i] += part[i];
+            sum_abs[i] += std::abs(static_cast<double>(part[i]));
+        }
+    }
+
+    const auto d_ids = ctx.upload(ids, false), d_weights = ctx.upload(weights, false);
+    double max_error = 0.0;
+    // Bound the difference between two FP32 sums of the exact same products.
+    // This also stays tight when route contributions nearly cancel.
+    constexpr double rounding = top_k * std::numeric_limits<float>::epsilon();
+    for (int run = 0; run < 3; ++run) {
+        launch(d_ids, d_weights, top_k, 0, tokens);
+        const auto output = ctx.download(y);
+        for (size_t i = 0; i < elements; ++i) {
+            const double error = std::abs(static_cast<double>(output.data<float>()[i]) - reference[i]);
+            const double bound = rounding * sum_abs[i];
+            if (!(error <= bound)) {
+                std::cerr << "NVFP4 scatter index=" << i << " error=" << error << " bound=" << bound << '\n';
+                throw std::runtime_error("SM120 NVFP4 output differs from the fixed-order route sum beyond FP32 rounding");
+            }
+            max_error = std::max(max_error, error);
+        }
+    }
+    std::cout << "  [PASS] SM120 NVFP4 fixed routes: tile contributions bitwise equal, scatter max abs="
+              << max_error << '\n';
+}
+
 static void test_cuda_native_nvfp4(CudaContext& ctx) {
     if (!cuda_ops::nvfp4_native_supported()) return;
     {
@@ -148,6 +237,7 @@ static void test_cuda_native_nvfp4(CudaContext& ctx) {
         if (!(window_error < 2e-6)) throw std::runtime_error("SM120 NVFP4 signed expert window changed output");
         std::cout << "  [PASS] SM120 NVFP4 permuted hot/cold windows and projection scales, rel-L2=" << window_error << '\n';
     }
+    test_cuda_nvfp4_scatter_order(ctx);
 }
 
 void test_cuda_moe_window(CudaContext& ctx) {
@@ -239,8 +329,9 @@ void test_cuda_moe_window(CudaContext& ctx) {
         const auto reference = codec_reference_moe(gate, up, down, input,
             {idx.data<int32_t>(), M * K}, {w.data<float>(), M * K}, M, K);
         const size_t window_bytes = map_bytes + E * stride;
-        ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{2 * window_bytes, 2, 1}));
-        auto* window = ctx.moe_window();
+        // Retire each fixture's host registrations before the next fixture
+        // starts uploading unrelated buffers from the same heap.
+        const auto window = make_cuda_moe_window(ctx, MoeWindowPlan{2 * window_bytes, 2, 1});
         if (!window || window->windows() != 2) throw std::runtime_error("Dual window not planned");
         auto rewind = ctx.scratch_arena().scoped_rewind();
         const auto out = cuda_scratch(ctx, {M, H});
@@ -356,8 +447,7 @@ void test_cuda_moe_window(CudaContext& ctx) {
         const auto reference = codec_reference_moe(gate, up, down, input,
             {idx.data<int32_t>(), M * K}, {w.data<float>(), M * K}, M, K);
         const size_t window_bytes = map_bytes + static_cast<size_t>(slots) * stride;
-        ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{window_bytes, 1, 1}));
-        auto* window = ctx.moe_window();
+        const auto window = make_cuda_moe_window(ctx, MoeWindowPlan{window_bytes, 1, 1});
         if (window->windows() != 1) throw std::runtime_error("Single window not planned");
         auto rewind = ctx.scratch_arena().scoped_rewind();
         const auto out = cuda_scratch(ctx, {M, H});
@@ -394,8 +484,7 @@ void test_cuda_moe_window(CudaContext& ctx) {
             {idx.data<int32_t>(), M * K}, {w.data<float>(), M * K}, M, K);
         const size_t window_bytes = map_bytes + E * stride;
         for (const int pass : {0, 1}) {
-            ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{2 * window_bytes, 2, 2}));
-            auto* window = ctx.moe_window();
+            const auto window = make_cuda_moe_window(ctx, MoeWindowPlan{2 * window_bytes, 2, 2});
             auto rewind = ctx.scratch_arena().scoped_rewind();
             const auto out = cuda_scratch(ctx, {M, H});
             std::vector<int32_t> host_map(E, -2);
@@ -440,8 +529,7 @@ void test_cuda_moe_window(CudaContext& ctx) {
         const size_t slice = map_bytes + 4 * stride;
         const auto run_decode = [&](double frac, bool expect_gpu, int token) {
             ctx.set_moe_pcie_frac(frac);
-            ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{slice, 1, 1}));
-            auto* window = ctx.moe_window();
+            auto window = make_cuda_moe_window(ctx, MoeWindowPlan{slice, 1, 1});
             auto rewind = ctx.scratch_arena().scoped_rewind();
             const auto out = cuda_scratch(ctx, {1, H});
             cudaMemsetAsync(out.ptr(), 0, out.nbytes(), ctx.stream());
@@ -466,7 +554,7 @@ void test_cuda_moe_window(CudaContext& ctx) {
         };
         run_decode(0.0, false, 0);     // split disabled: pure CPU complement
         run_decode(0.5, true, 1);      // explicit fraction admits cold experts
-        auto* window = run_decode(-1.0, true, 2);  // auto: >=4 misses, net-positive
+        auto window = run_decode(-1.0, true, 2);  // auto: >=4 misses, net-positive
         // Second token on the same window hits the resident cache even with frac 0.
         ctx.set_moe_pcie_frac(0.0);
         {
@@ -479,7 +567,8 @@ void test_cuda_moe_window(CudaContext& ctx) {
                     true, nullptr))
                 throw std::runtime_error("Resident decode hit did not run on GPU");
         }
-        // Switch back to large-T prefill on the same pool, then to decode again.
+        window.reset();
+        // Switch from large-T prefill to Decode on one pool.
         {
             constexpr int M = 32;
             auto prefill = make_layer(0, 0);
@@ -488,15 +577,14 @@ void test_cuda_moe_window(CudaContext& ctx) {
             auto rewind = ctx.scratch_arena().scoped_rewind();
             const auto out = cuda_scratch(ctx, {M, H});
             std::vector<int32_t> host_map(E, -2);
-            ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{2 * (map_bytes + E * stride), 2, 1}));
-            if (!ctx.moe_window()->stream_layer(ctx, prefill, M, minimum, {pidx.data<int32_t>(), M * K},
+            const auto switched = make_cuda_moe_window(ctx, MoeWindowPlan{2 * (map_bytes + E * stride), 2, 1});
+            if (!switched->stream_layer(ctx, prefill, M, minimum, {pidx.data<int32_t>(), M * K},
                     host_map.data(), pdx.ptr<float>(), pdi.ptr<int32_t>(), pdw.ptr<float>(), out.ptr<float>(),
                     false, nullptr))
                 throw std::runtime_error("Decode->prefill mode switch declined");
             // Large-T back to small-T on the same pool: entering Resident now
             // bulk-populates each slice with the deterministic cold selection, so
             // the first decode already hits full hot residency (no CPU fallback).
-            auto* switched = ctx.moe_window();
             const auto lazy_decode = [&](double frac, bool expect_gpu) {
                 ctx.set_moe_pcie_frac(frac);
                 auto lazy_rewind = ctx.scratch_arena().scoped_rewind();
@@ -533,8 +621,7 @@ void test_cuda_moe_window(CudaContext& ctx) {
         const auto reference = codec_reference_moe(gate, up, down, input,
             {idx.data<int32_t>(), M * K}, {w.data<float>(), M * K}, M, K);
         const size_t window_bytes = map_bytes + E * stride;
-        ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{2 * window_bytes, 2, 2}));
-        auto* window = ctx.moe_window();
+        const auto window = make_cuda_moe_window(ctx, MoeWindowPlan{2 * window_bytes, 2, 2});
         if (window->windows() != 2) throw std::runtime_error("Zero-copy window not planned");
         // Register all cold layers before the first stream so Layer 1 is prefetched
         // while Layer 0 runs and the DMA reads the pinned host tensors directly.
@@ -571,8 +658,7 @@ void test_cuda_moe_window(CudaContext& ctx) {
         const auto reference = codec_reference_moe(gate, up, down, input,
             {idx.data<int32_t>(), DK}, {w.data<float>(), DK}, 1, DK);
         std::array<CudaSparseMoELayer, 1> layers{std::move(layer)};
-        ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{map_bytes + E * stride, 1, 1}));
-        auto* window = ctx.moe_window();
+        const auto window = make_cuda_moe_window(ctx, MoeWindowPlan{map_bytes + E * stride, 1, 1});
         window->register_layers(ctx, std::span<const CudaSparseMoELayer>(layers));  // bulk populates every slot
         ctx.set_moe_pcie_frac(0.0);
         auto rewind = ctx.scratch_arena().scoped_rewind();
@@ -618,6 +704,7 @@ void test_cuda_moe_window(CudaContext& ctx) {
             norm += double(v) * v;
         }
         if (!(norm > 0)) throw std::runtime_error("Window dispatch produced a zero output");
+        ctx.attach_moe_window(make_cuda_moe_window(ctx, {}));
     }
     std::cout << "  [PASS] MoE window end-to-end dispatch full coverage\n";
 }
