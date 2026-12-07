@@ -1,3 +1,4 @@
+#include "expert_store.h"
 #include "vulkan_weights.h"
 #include "vulkan_session.h"
 #include "vulkan_spec_moe.h"
@@ -140,8 +141,13 @@ std::pair<VkDeviceSize, VkDeviceSize> vulkan_model_bytes(const VkContext& ctx, c
             for (const auto* t : {&l.shared_gate_up, &l.shared_down, &l.shared_gate}) matrix(*t);
             const auto experts = l.router_w.desc.shape[0];
             if (resident[i] > 0) {
-                for (const auto* t : {&l.experts_gate_up, &l.experts_up, &l.experts_down})
-                    add(t->desc.nbytes() / experts * resident[i]);
+                const auto expert_bytes = [&](size_t idx, const HostTensor& tensor) -> size_t {
+                    if (l.expert_store) return l.expert_store->expert_bytes(idx);
+                    return tensor.desc.nbytes() / experts;
+                };
+                add(expert_bytes(0, l.experts_gate_up) * resident[i]);
+                add(expert_bytes(1, l.experts_up) * resident[i]);
+                add(expert_bytes(2, l.experts_down) * resident[i]);
                 if (resident[i] < experts) add(experts * sizeof(int32_t));
             }
         }
@@ -302,8 +308,45 @@ void VulkanModelWeights::set_expert_admission_paused(bool paused) const {
         if (layer.cache) layer.cache->set_admission_paused(paused);
 }
 
+void validate_vulkan_model(const model_io::LoadedModelRaw& raw) {
+    const auto& cfg = raw.cfg;
+    const auto& q4 = cfg.qwen4exp;
+    if (cfg.model_architecture == "qwen4exp" || q4.enabled() || q4.has_ple() ||
+        q4.residual_streams != 1 || q4.hc_low_rank > 0 || q4.qsa_top_k > 0 ||
+        q4.indexer_top_k > 0 || !q4.ple_layers.empty() ||
+        !q4.ple_table_shards.empty() || !raw.ple_table_views.empty())
+        throw std::invalid_argument("Unsupported Vulkan graph: qwen4exp requires CUDA");
+    if (cfg.dense.mrope_sections[0] != 0 || cfg.dense.mrope_sections[1] != 0 || cfg.dense.mrope_sections[2] != 0)
+        throw std::invalid_argument("Unsupported Vulkan graph: MRoPE requires CUDA");
+    if (cfg.deepstack_layers > 0)
+        throw std::invalid_argument("Unsupported Vulkan graph: DeepStack requires CUDA");
+    for (const auto& l : raw.layers) {
+        if (l.kind < 0 || l.kind > 2)
+            throw std::invalid_argument("Unsupported Vulkan layer kind");
+        if (l.has_qwen4_ple || !l.hc_attn_norm.bytes().empty() || !l.hc_attn_down_inject.bytes().empty() ||
+            !l.hc_attn_down.bytes().empty() || !l.hc_attn_up.bytes().empty() || !l.hc_attn_inject.bytes().empty() ||
+            !l.hc_ffn_norm.bytes().empty() || !l.hc_ffn_down_inject.bytes().empty() || !l.hc_ffn_down.bytes().empty() ||
+            !l.hc_ffn_up.bytes().empty() || !l.hc_ffn_inject.bytes().empty() || !l.indexer_q_proj.bytes().empty() ||
+            !l.indexer_q_norm.bytes().empty() || !l.indexer_k_proj.bytes().empty() ||
+            !l.indexer_k_norm.bytes().empty() || l.qsa_compress_ratio > 0.f)
+            throw std::invalid_argument("Unsupported Vulkan layer graph: qwen4exp extensions require CUDA");
+        if (l.kind == 1 && cfg.gdn.sigmoid_output_gate)
+            throw std::invalid_argument("Unsupported Vulkan GDN graph: sigmoid output gate requires CUDA");
+        if (l.expert_store && l.expert_store->has_encoded_planes())
+            throw std::invalid_argument("Unsupported Vulkan composite expert weights: encoded expert planes require packed weights or CUDA");
+        if (!l.router_w.bytes().empty()) {
+            const int64_t experts = l.router_w.desc.shape[0];
+            const bool has_store_planes = l.expert_store && l.expert_store->expert_bytes(0) > 0 && l.expert_store->expert_bytes(2) > 0;
+            const bool has_raw_planes = !l.experts_gate_up.bytes().empty() && !l.experts_down.bytes().empty();
+            if (experts <= 0 || (!has_store_planes && !has_raw_planes))
+                throw std::invalid_argument("Unsupported or incomplete Vulkan MoE expert weights");
+        }
+    }
+}
+
 void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const VulkanLoadHooks& hooks,
                                 DType default_kv_type) {
+    validate_vulkan_model(raw);
     const auto& cfg = raw.cfg;
     const bool mla = cfg.dense.mla.latent_rank > 0;
     DType kv_type = ctx.kv_dtype().value_or(mla ? DType::F32 : default_kv_type);
@@ -480,7 +523,7 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
         L.cfg = cfg.moe;
         L.cfg.has_shared_expert = lr.has_shared;
         L.cfg.num_experts = static_cast<int>(lr.router_w.desc.shape[0]);
-        L.cfg.intermediate_size = static_cast<int>(lr.experts_down.desc.shape[2]);
+        L.cfg.intermediate_size = static_cast<int>((lr.expert_store ? lr.expert_store->plane(2) : lr.experts_down).desc.shape[2]);
         L.norm_w = upload_f32(!lr.router_scale.bytes().empty() ? lr.routed_norm :
                               lr.mlp_norm.bytes().empty() ? lr.attn_norm : lr.mlp_norm);
         L.router_w = upload_f32(lr.router_w);
@@ -705,6 +748,9 @@ void VulkanModelWeights::init_synthetic_vulkan(VkContext& ctx, uint64_t seed, co
 
 bool VulkanModelWeights::load_gguf_vulkan(VkContext& ctx, const std::string& path, std::string* err,
                                          int max_seq_override, const VulkanLoadHooks& hooks) {
+    HybridModelConfig meta;
+    if (model_io::inspect_model_config(path, max_seq_override, meta) && meta.model_architecture == "qwen4exp")
+        throw std::invalid_argument("Unsupported Vulkan graph: qwen4exp requires CUDA");
     LoadedModelRaw raw;
     if (!parse_gguf_model_raw(path, max_seq_override, raw, err)) return false;
     if (load_mtp_ && raw.mtp_projection.bytes().empty()) {
@@ -730,7 +776,10 @@ bool VulkanModelWeights::load_safetensors_vulkan(VkContext& ctx, const std::stri
         if (err) *err = "--spec-mtp requires a GGUF model";
         return false;
     }
-    if (!parse_safetensors_model_raw(path, max_seq_override, raw, err)) return false;
+    HybridModelConfig meta;
+    if (model_io::inspect_model_config(path, max_seq_override, meta) && meta.model_architecture == "qwen4exp")
+        throw std::invalid_argument("Unsupported Vulkan graph: qwen4exp requires CUDA");
+    if (!parse_safetensors_model_raw(path, max_seq_override, raw, err, true)) return false;
     raw.cfg.moe.route_profile = cfg_.moe.route_profile;
     raw.cfg.moe.dynamic_cache = cfg_.moe.dynamic_cache;
     upload(ctx, raw, hooks, DType::F16);

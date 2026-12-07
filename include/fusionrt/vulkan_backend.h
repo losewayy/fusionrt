@@ -172,6 +172,9 @@ public:
     VkArena& scratch_arena() { return scratch_arena_; }
 
     Tensor upload(const HostTensor& ht, bool persistent = true);
+    Tensor upload_slices(std::span<const int64_t> shape, DType dtype,
+                         std::span<const std::span<const uint8_t>> slices,
+                         bool persistent = true, const std::string& name = "");
     HostTensor download(const Tensor& t);
     void write_buffer(const Tensor& target, std::span<const std::byte> bytes);
     Tensor update_decode_args(int32_t token, int32_t position);
@@ -236,6 +239,9 @@ private:
     void submit_once(const std::function<void(VkCommandBuffer)>& record);
     void submit_recorded(VkCommandBuffer cmd);
     static void validate_batch_copy(const VkBatchDispatch& dispatch);
+    Tensor upload_spans(std::span<const int64_t> shape, DType dtype,
+                        std::span<const std::span<const uint8_t>> slices,
+                        size_t total_bytes, bool persistent, const std::string& name);
     void copy_buffer(VkBuffer src, VkDeviceSize src_off, VkBuffer dst, VkDeviceSize dst_off, VkDeviceSize bytes);
     void dispatch_readback_bytes(std::vector<VkBatchDispatch>& dispatches, const Tensor& source,
                                  std::span<std::byte> output, ReadbackReplay* replay);

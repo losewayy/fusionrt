@@ -1,5 +1,6 @@
 #pragma once
 
+#include "expert_store.h"
 #include "model_loader.h"
 #include "vulkan_weights.h"
 #include "fusionrt/vulkan_dispatch.h"
@@ -32,9 +33,13 @@ inline std::vector<MoeLayerCost> moe_costs(const model_io::LoadedModelRaw& raw) 
         cost.hidden = static_cast<int>(layer.router_w.desc.shape[1]);
         cost.top_k = raw.cfg.moe.top_k;
         cost.mapped_slots = true;
-        cost.expert_tensor_bytes = {layer.experts_gate_up.bytes().size() / cost.experts,
-                                    layer.experts_up.bytes().size() / cost.experts,
-                                    layer.experts_down.bytes().size() / cost.experts};
+        const auto expert_plane_bytes = [&](size_t idx, const HostTensor& tensor) -> size_t {
+            if (layer.expert_store) return layer.expert_store->expert_bytes(idx);
+            return tensor.bytes().empty() ? 0 : tensor.bytes().size() / cost.experts;
+        };
+        cost.expert_tensor_bytes = {expert_plane_bytes(0, layer.experts_gate_up),
+                                    expert_plane_bytes(1, layer.experts_up),
+                                    expert_plane_bytes(2, layer.experts_down)};
     }
     return costs;
 }
@@ -81,37 +86,54 @@ inline size_t model_budget(VkContext& ctx) {
     return std::max<VkDeviceSize>(arena.capacity(), wddm_model_available(total, ctx.scratch_arena().capacity(), 0));
 }
 
-inline HostTensor pack_experts(const HostTensor& source, std::span<const int32_t> slots) {
-    if (source.bytes().empty()) return {};
-    const auto& s = source.desc.shape;
-    auto packed = HostTensor::create({static_cast<int64_t>(slots.size()), s[1], s[2]}, source.desc.dtype);
-    const auto unit = source.bytes().size() / s[0];
-    for (size_t slot = 0; slot < slots.size(); ++slot)
-        std::memcpy(packed.storage.data() + slot * unit, source.bytes().data() + slots[slot] * unit, unit);
-    return packed;
-}
-
 inline void upload_experts(VkContext& ctx, VulkanMoeWeights& layer, const model_io::LoadedLayerRaw& raw,
                            int resident, std::span<const int32_t> ranking) {
     const int experts = layer.cfg.num_experts;
     layer.cfg.gpu_resident_experts = resident;
+    auto store = raw.expert_store;
+    if (!store && ExpertStore::supports_mapped(raw.experts_gate_up, raw.experts_up, raw.experts_down))
+        store = ExpertStore::from_mapped(raw.experts_gate_up, raw.experts_up, raw.experts_down);
+    if (store && store->has_encoded_planes())
+        throw std::invalid_argument("Vulkan backend does not support composite encoded expert weights");
+    layer.expert_store = store;
+
+    const auto plane_tensor = [&](size_t idx, const HostTensor& fallback) -> const HostTensor& {
+        return store ? store->plane(idx) : fallback;
+    };
     if (resident < experts) {
-        layer.cpu_gate = raw.experts_gate_up;
-        layer.cpu_up = raw.experts_up;
-        layer.cpu_down = raw.experts_down;
+        layer.cpu_gate = plane_tensor(0, raw.experts_gate_up);
+        layer.cpu_up = plane_tensor(1, raw.experts_up);
+        layer.cpu_down = plane_tensor(2, raw.experts_down);
         if (!raw.expert_gate_scale.bytes().empty()) layer.cpu_gate_scale = model_io::to_f32_host(raw.expert_gate_scale);
         if (!raw.expert_up_scale.bytes().empty()) layer.cpu_up_scale = model_io::to_f32_host(raw.expert_up_scale);
     }
     if (!resident) return;
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
-    const auto upload = [&](const HostTensor& source) {
-        if (source.bytes().empty()) return Tensor{};
-        return ctx.upload(resident == experts ? source : pack_experts(source, ranking.first(resident)), true);
+    std::vector<std::span<const uint8_t>> slices;
+    slices.reserve(static_cast<size_t>(resident));
+    const auto upload = [&](size_t idx, const HostTensor& fallback) {
+        const auto& source = plane_tensor(idx, fallback);
+        const size_t unit = store ? store->expert_bytes(idx)
+                                  : (source.bytes().empty() ? 0 : source.bytes().size() / experts);
+        if (!unit) return Tensor{};
+        const auto payload = source.bytes();
+        slices.clear();
+        for (int slot = 0; slot < resident; ++slot) {
+            const int32_t eid = ranking.empty() ? slot : ranking[static_cast<size_t>(slot)];
+            if (store) {
+                const auto view = store->expert(idx, eid);
+                slices.emplace_back(view.values, view.bytes);
+            } else {
+                slices.push_back(payload.subspan(static_cast<size_t>(eid) * unit, unit));
+            }
+        }
+        const std::array<int64_t, 3> shape{resident, source.desc.shape[1], source.desc.shape[2]};
+        return ctx.upload_slices(shape, source.desc.dtype, slices, true, source.desc.name);
     };
-    layer.gpu_gate_up_w = upload(raw.experts_gate_up);
-    layer.gpu_up_w = upload(raw.experts_up);
-    layer.gpu_down_w = upload(raw.experts_down);
+    layer.gpu_gate_up_w = upload(0, raw.experts_gate_up);
+    layer.gpu_up_w = upload(1, raw.experts_up);
+    layer.gpu_down_w = upload(2, raw.experts_down);
     if (resident == experts) return;
 
     const auto slots = ranking.first(resident);
@@ -135,6 +157,10 @@ inline size_t expert_bytes(const HostTensor& matrix) {
 }
 
 inline size_t cache_copy_bytes(const VulkanMoeWeights& layer) {
+    if (layer.expert_store) {
+        return layer.expert_store->expert_bytes(0) + layer.expert_store->expert_bytes(1) +
+               layer.expert_store->expert_bytes(2);
+    }
     return expert_bytes(layer.cpu_gate) + expert_bytes(layer.cpu_up) + expert_bytes(layer.cpu_down);
 }
 
@@ -148,16 +174,29 @@ inline void update_expert_cache(VkContext& ctx, const VulkanMoeWeights& layer, s
     auto& arena = ctx.scratch_arena();
     auto restore = arena.scoped_rewind();
     VulkanDispatch::Batch batch{ctx};
-    const auto copy = [&](const HostTensor& source, const Tensor& target) {
+    const auto copy = [&](size_t idx, const HostTensor& source, const Tensor& target) {
+        if (layer.expert_store) {
+            const size_t unit = layer.expert_store->expert_bytes(idx);
+            if (!unit) return;
+            const auto& plane = layer.expert_store->plane(idx);
+            const auto view = layer.expert_store->expert(idx, move->expert);
+            const std::array<int64_t, 3> shape{1, plane.desc.shape[1], plane.desc.shape[2]};
+            const std::array<std::span<const uint8_t>, 1> slice{std::span<const uint8_t>(view.values, view.bytes)};
+            const auto staging = ctx.upload_slices(shape, plane.desc.dtype, slice, false, plane.desc.name);
+            VulkanDispatch::append_copy(batch, staging, target, {{0, unit * move->slot, unit}});
+            return;
+        }
         if (source.bytes().empty()) return;
         const auto unit = expert_bytes(source);
-        auto part = source.slice_dim0(move->expert, 1);
-        const auto staging = ctx.upload(part, false);
+        const std::array<int64_t, 3> shape{1, source.desc.shape[1], source.desc.shape[2]};
+        const std::array<std::span<const uint8_t>, 1> slice{
+            source.payload().subspan(static_cast<size_t>(move->expert) * unit, unit)};
+        const auto staging = ctx.upload_slices(shape, source.desc.dtype, slice, false, source.desc.name);
         VulkanDispatch::append_copy(batch, staging, target, {{0, unit * move->slot, unit}});
     };
-    copy(layer.cpu_gate, layer.gpu_gate_up_w);
-    copy(layer.cpu_up, layer.gpu_up_w);
-    copy(layer.cpu_down, layer.gpu_down_w);
+    copy(0, layer.cpu_gate, layer.gpu_gate_up_w);
+    copy(1, layer.cpu_up, layer.gpu_up_w);
+    copy(2, layer.cpu_down, layer.gpu_down_w);
     auto updated = layer.expert_to_slot;
     const auto old = std::find(updated.begin(), updated.end(), move->slot);
     *old = -1;

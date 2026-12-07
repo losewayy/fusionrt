@@ -34,6 +34,10 @@ int main(int argc, char** argv) {
                 test_vulkan_q4k_int8();
                 return 0;
             }
+            if (argc == 2 && std::string_view(argv[1]) == "--vulkan-moe-store") {
+                test_vulkan_moe_store();
+                return 0;
+            }
 #endif
 #ifdef FUSIONRT_ENABLE_CUDA
             if (argc == 2 && std::string_view(argv[1]) == "--gdn-replay") {

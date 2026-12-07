@@ -36,37 +36,87 @@ void VkContext::copy_buffer(VkBuffer src, VkDeviceSize src_off, VkBuffer dst, Vk
     });
 }
 
-Tensor VkContext::upload(const HostTensor& ht, bool persistent) {
+Tensor VkContext::upload_spans(std::span<const int64_t> shape, DType dtype,
+                               std::span<const std::span<const uint8_t>> slices,
+                               size_t total_bytes, bool persistent, const std::string& name) {
     VkArena& arena = persistent ? weight_arena_ : scratch_arena_;
-    const auto payload = ht.payload();
-    const auto dims = ht.desc.dimensions();
     auto rollback = arena.scoped_rewind();
-    Tensor dst = arena.alloc_tensor({dims.begin(), dims.end()}, ht.desc.dtype, ht.desc.name);
-    const auto nbytes = payload.size();
-    if (nbytes && arena.mapped()) {
+    Tensor dst = arena.alloc_tensor({shape.begin(), shape.end()}, dtype, name);
+    if (total_bytes && arena.mapped()) {
         readback_command_.reset();
         // Coherent UMA memory becomes visible to the device at queue submission.
         auto* target = static_cast<std::byte*>(arena.mapped()) + dst.vk_offset;
-        std::memcpy(target, payload.data(), nbytes);
-        const auto padded = (nbytes + 3) & ~size_t{3};
-        std::memset(target + nbytes, 0, padded - nbytes);
+        size_t off = 0;
+        for (const auto slice : slices) {
+            if (slice.empty()) continue;
+            std::memcpy(target + off, slice.data(), slice.size());
+            off += slice.size();
+        }
+        const auto padded = (total_bytes + 3) & ~size_t{3};
+        std::memset(target + total_bytes, 0, padded - total_bytes);
         rollback.commit();
         return dst;
     }
-    VkDeviceSize chunk_cap = std::max<VkDeviceSize>(4096, staging_arena_.capacity());
-    for (size_t off = 0; off < nbytes; off += static_cast<size_t>(chunk_cap)) {
-        size_t chunk = std::min<size_t>(nbytes - off, static_cast<size_t>(chunk_cap));
+    const size_t chunk_cap = std::max<size_t>(4096, static_cast<size_t>(staging_arena_.capacity()) & ~size_t{3});
+    size_t dst_off = 0, st_fill = 0, chunk_limit = 0;
+    VkDeviceSize st_off = 0;
+    uint8_t* stage = nullptr;
+    const auto begin_chunk = [&] {
         staging_arena_.reset();
-        const auto padded = (chunk + 3) & ~size_t{3};
-        const auto st_off = staging_arena_.alloc(padded);
-        auto* stage = static_cast<uint8_t*>(staging_arena_.mapped()) + st_off;
-        std::memcpy(stage, payload.data() + off, chunk);
-        std::memset(stage + chunk, 0, padded - chunk);
+        chunk_limit = std::min(total_bytes - dst_off, chunk_cap);
+        const size_t reserve = (chunk_limit + 3) & ~size_t{3};
+        st_off = staging_arena_.alloc(reserve);
+        stage = static_cast<uint8_t*>(staging_arena_.mapped()) + st_off;
+        st_fill = 0;
+    };
+    const auto flush_chunk = [&] {
+        if (st_fill == 0) return;
+        const size_t padded = (st_fill + 3) & ~size_t{3};
+        if (padded > st_fill) std::memset(stage + st_fill, 0, padded - st_fill);
         copy_buffer(staging_arena_.buffer(), st_off,
-                    reinterpret_cast<VkBuffer>(dst.vk_buffer), dst.vk_offset + off, padded);
+                    reinterpret_cast<VkBuffer>(dst.vk_buffer), dst.vk_offset + dst_off, padded);
+        dst_off += st_fill;
+        stage = nullptr;
+        st_fill = 0;
+        chunk_limit = 0;
+    };
+    for (const auto slice : slices) {
+        size_t pos = 0;
+        while (pos < slice.size()) {
+            if (!stage) begin_chunk();
+            const size_t take = std::min(slice.size() - pos, chunk_limit - st_fill);
+            std::memcpy(stage + st_fill, slice.data() + pos, take);
+            st_fill += take;
+            pos += take;
+            if (st_fill == chunk_limit) flush_chunk();
+        }
     }
+    flush_chunk();
     rollback.commit();
     return dst;
+}
+
+Tensor VkContext::upload_slices(std::span<const int64_t> shape, DType dtype,
+                                std::span<const std::span<const uint8_t>> slices,
+                                bool persistent, const std::string& name) {
+    const Tensor desc = Tensor::from_shape({shape.begin(), shape.end()}, dtype, Backend::CPU);
+    const size_t expected = desc.nbytes();
+    size_t total = 0;
+    for (const auto slice : slices) {
+        if (slice.size() > expected - total)
+            throw std::invalid_argument("Vulkan upload slice total exceeds tensor size");
+        total += slice.size();
+    }
+    if (total != expected)
+        throw std::invalid_argument("Vulkan upload slice total does not match tensor size");
+    return upload_spans(shape, dtype, slices, total, persistent, name);
+}
+
+Tensor VkContext::upload(const HostTensor& ht, bool persistent) {
+    const auto payload = ht.payload();
+    const auto dims = ht.desc.dimensions();
+    const std::array<std::span<const uint8_t>, 1> single{payload};
+    return upload_spans(dims, ht.desc.dtype, single, payload.size(), persistent, ht.desc.name);
 }
 
 void VkContext::write_buffer(const Tensor& target, std::span<const std::byte> bytes) {

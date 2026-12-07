@@ -44,10 +44,13 @@ struct VulkanGdnWeights {
     Tensor mlp_norm_w, gate_up_proj, gate_proj, up_proj, down_proj;
 };
 
+class ExpertStore;
+
 struct VulkanMoeWeights : VkSparseMoELayer {
     Tensor router_bias, router_scale, gate_scale, up_scale, down_scale, gate_region;
     Tensor gpu_up_w, slot_map;
     HostTensor cpu_gate, cpu_up, cpu_down, cpu_gate_scale, cpu_up_scale;
+    std::shared_ptr<const ExpertStore> expert_store;
     mutable std::vector<int32_t> expert_to_slot;
     mutable std::optional<MoeDynamicCache> cache;
     mutable CostHardware cache_hardware;

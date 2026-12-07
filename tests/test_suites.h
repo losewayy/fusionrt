@@ -91,6 +91,7 @@ void test_cuda_gemma4_gguf();
 #endif
 #ifdef FUSIONRT_ENABLE_VULKAN
 void test_vulkan_all_devices();
+void test_vulkan_moe_store();
 #endif
 #ifdef FUSIONRT_ENABLE_VULKAN
 void test_vulkan_batched_vs_unbatched();
