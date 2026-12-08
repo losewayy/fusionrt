@@ -1071,6 +1071,11 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                         inject = req(p + tag + "_inject.weight");
                         if (!matrix(down, hc_lr, hc_dim) || !matrix(inject, hc, hc_dim))
                             throw std::runtime_error("Invalid qwen4exp HC down/inject shape: " + p + tag);
+                        if (down.desc.dtype == inject.desc.dtype && same_weight_basis(down, inject)) {
+                            down_inject = concat_rows_same_dtype({down, inject});
+                            down = HostTensor{};
+                            inject = HostTensor{};
+                        }
                     }
                 };
                 load_hc("hc_attn", L.qwen4.attention.norm, L.qwen4.attention.down_inject, L.qwen4.attention.down, L.qwen4.attention.up, L.qwen4.attention.inject);
@@ -1871,8 +1876,8 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             if (gdn_layer == qsa_layer)
                 throw std::runtime_error("Qwen4 layer must have exactly one attention family: " + p);
 
-            const auto load_hc = [&](const std::string& tag, HostTensor& norm, HostTensor& down,
-                                     HostTensor& up, HostTensor& inject) {
+            const auto load_hc = [&](const std::string& tag, HostTensor& norm, HostTensor& down_inject,
+                                     HostTensor& down, HostTensor& up, HostTensor& inject) {
                 const auto hp = p + tag + ".";
                 norm = unit_offset_norm(req(hp + "hc_norm.weight"));
                 up = req(hp + "input_mix_weight_up.weight");
@@ -1881,9 +1886,16 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                 if (norm.desc.ndim != 1 || norm.desc.shape[0] != hc_dim || !matrix(up, hc_dim, hc_lr) ||
                     !matrix(down, hc_lr, hc_dim) || !matrix(inject, hc, hc_dim))
                     throw std::runtime_error("Invalid Qwen4 Hyper-Connection shapes: " + p + tag);
+                if (down.desc.dtype == inject.desc.dtype && same_weight_basis(down, inject)) {
+                    down_inject = concat_rows_same_dtype({down, inject});
+                    down = HostTensor{};
+                    inject = HostTensor{};
+                }
             };
-            load_hc("attn_hyper_connection", L.qwen4.attention.norm, L.qwen4.attention.down, L.qwen4.attention.up, L.qwen4.attention.inject);
-            load_hc("mlp_hyper_connection", L.qwen4.feed_forward.norm, L.qwen4.feed_forward.down, L.qwen4.feed_forward.up, L.qwen4.feed_forward.inject);
+            load_hc("attn_hyper_connection", L.qwen4.attention.norm, L.qwen4.attention.down_inject,
+                    L.qwen4.attention.down, L.qwen4.attention.up, L.qwen4.attention.inject);
+            load_hc("mlp_hyper_connection", L.qwen4.feed_forward.norm, L.qwen4.feed_forward.down_inject,
+                    L.qwen4.feed_forward.down, L.qwen4.feed_forward.up, L.qwen4.feed_forward.inject);
 
             if (gdn_layer) {
                 L.kind = 1;
