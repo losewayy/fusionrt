@@ -20,6 +20,11 @@ void qsa_pool_index_keys_f32(const float* raw_index_k, float* pooled_k,
                              int index_dim, int rope_dim, float eps, bool offset_norm,
                              float rope_theta, int block_offset, cudaStream_t stream);
 
+void qsa_append_and_pool_m1_f32(const float* raw_index_k, float* pooled_k, float* raw_tail_k,
+                                const float* norm_w, const int* pos_dev, int start_pos,
+                                int block_tokens, int index_dim, int rope_dim, float eps,
+                                bool offset_norm, float rope_theta, cudaStream_t stream);
+
 // 2. Shared QSA Indexer Top-K block selection:
 //    index_q: [M, index_heads, index_dim] (already normed/RoPE'd)
 //    pooled_k: [total_blocks, index_dim]
@@ -34,7 +39,7 @@ void qsa_indexer_topk_f32(const float* index_q, const float* pooled_k,
                           int32_t* topk_blocks, int M, int index_heads, int index_dim,
                           int total_blocks, int start_pos, int top_k, float score_scale,
                           cudaStream_t stream, bool relu_scores = false, float* score_scratch = nullptr,
-                          unsigned* magnitude_scratch = nullptr);
+                          unsigned* magnitude_scratch = nullptr, const int* pos_dev = nullptr);
 
 // 3. Sparse GQA Attention over contiguous F32 K/V or paged CudaKvView (F32 / F16 / BF16 / Q8_0 / K8V4 / K4V4):
 //    q: [M, q_heads, head_dim]
@@ -51,12 +56,13 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
                         CudaKvView kv_view, const int32_t* topk_blocks, float* out,
                         int M, int q_heads, int kv_heads, int head_dim,
                         int top_k, int start_pos, float attn_scale, cudaStream_t stream,
-                        float* split_scratch = nullptr, size_t split_scratch_floats = 0);
+                        float* split_scratch = nullptr, size_t split_scratch_floats = 0,
+                        const int* pos_dev = nullptr);
 
 // 4. QSA Indexer Q norm + partial NeoX RoPE in-place on index_q[M, index_heads, index_dim].
 void qsa_norm_rope_q_f32(float* index_q, const float* norm_w, int M, int index_heads,
                          int index_dim, int rope_dim, float eps, float rope_theta,
-                         int start_pos, cudaStream_t stream);
+                         int start_pos, cudaStream_t stream, const int* pos_dev = nullptr);
 
 }  // namespace fusionrt::cuda_ops
 #endif

@@ -11,7 +11,8 @@ namespace fusionrt {
 // causal block set and the Top-K ordering for each query are unchanged.
 inline void qsa_indexer_topk_tiled(CudaContext& ctx, const float* index_q, const float* pooled_k,
                                    int32_t* topk_blocks, int rows, int heads, int dim, int total_blocks,
-                                   int start_pos, int top_k, float score_scale, bool relu_scores) {
+                                   int start_pos, int top_k, float score_scale, bool relu_scores,
+                                   const int* pos_dev = nullptr) {
     if (rows == 0) return;
     auto& arena = ctx.scratch_arena();
     const auto rewind = arena.scoped_rewind();
@@ -21,7 +22,7 @@ inline void qsa_indexer_topk_tiled(CudaContext& ctx, const float* index_q, const
     const int tile_rows = static_cast<int>(std::min(static_cast<size_t>(rows), available / row_bytes));
     if (tile_rows == 0) throw CudaArenaExhausted("QSA indexer workspace cannot fit one score row");
     const size_t score_bytes = static_cast<size_t>(tile_rows) * row_bytes;
-    const bool use_mma = cuda_ops::qsa_indexer_mma_shape(tile_rows, heads, dim) &&
+    const bool use_mma = !pos_dev && cuda_ops::qsa_indexer_mma_shape(tile_rows, heads, dim) &&
                          available - score_bytes >= cuda_ops::kQsaScoreMagnitudeBytes;
     const size_t extra = use_mma ? cuda_ops::kQsaScoreMagnitudeBytes : 0;
     auto* scores = static_cast<float*>(arena.alloc(score_bytes + extra));
@@ -34,7 +35,7 @@ inline void qsa_indexer_topk_tiled(CudaContext& ctx, const float* index_q, const
         const auto offset = static_cast<size_t>(begin);
         cuda_ops::qsa_indexer_topk_f32(index_q + offset * heads * dim, pooled_k,
             topk_blocks + offset * top_k, count, heads, dim, total_blocks, start_pos + begin,
-            top_k, score_scale, ctx.stream(), relu_scores, scores, magnitude);
+            top_k, score_scale, ctx.stream(), relu_scores, scores, magnitude, pos_dev);
         begin += count;
     }
 }

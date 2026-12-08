@@ -1118,9 +1118,16 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
                          weights_.config().embed_scale, work_.invalid_token.ptr<int>());
         if (dp.active) FUSIONRT_CUDA_CHECK(cudaEventRecord(dp.ev_embed_done, ctx.stream()));
         const bool use_layered_graph = graph && r.trace == nullptr;
+        if (use_layered_graph) {
+            const int kv_len = pos + 1;
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(work_.position.ptr(), &pos, sizeof(pos), cudaMemcpyHostToDevice, ctx.stream()));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(work_.kv_length.ptr(), &kv_len, sizeof(kv_len), cudaMemcpyHostToDevice, ctx.stream()));
+        }
         execute_layered_trunk(ctx, weights_, sessions_,
             work_.hidden, {&host_tok, 1}, work_.logits, 1, pos, r.fused, true, false,
-            false, nullptr, nullptr, nullptr, nullptr, use_layered_graph);
+            false, nullptr, nullptr, nullptr, nullptr, use_layered_graph, false,
+            use_layered_graph ? work_.position.ptr<int>() : nullptr,
+            use_layered_graph ? work_.kv_length.ptr<int>() : nullptr);
         if (argmax) {
             const auto arg_t0 = dp.active ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (dp.active) {

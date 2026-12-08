@@ -416,7 +416,8 @@ void run_qwen4_gdn(CudaContext& ctx, const CudaGatedDeltaNetLayer& L, const Cuda
 void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4ExpLayer& q4l,
                    const Qwen4ExpConfig& q4, const CudaKvView& kv_state, CudaQwen4ExpState& q4_state,
                    const float* attn_in, float* attn_out, int M, int start_pos,
-                   bool use_fused, bool verify, Qwen4ExpReplay* q4_replay) {
+                   bool use_fused, bool verify, Qwen4ExpReplay* q4_replay,
+                   const int* pos_dev = nullptr, const int* kv_len_dev = nullptr, int qsa_cap = 0) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const auto& c = L.cfg;
@@ -431,6 +432,7 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
     const int block_tokens = q4l.qsa_compress_ratio > 0 ? q4l.qsa_compress_ratio : q4.qsa_block_tokens;
     const int idx_h = q4.indexer_head_count;
     const int idx_d = q4.indexer_key_length;
+    const bool qsa_graph = (M == 1 && pos_dev != nullptr && kv_len_dev != nullptr && !q4_replay);
     const int max_q_pos = start_pos + M - 1;
     const bool use_sparse = has_indexer && block_tokens > 0 && q4.qsa_top_k > 0 &&
                             (max_q_pos / block_tokens) > q4.qsa_top_k;
@@ -490,16 +492,24 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
         }
     });
     if (has_indexer) {
-        if (q4_replay) {
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
-                q4_replay->qsa_raw_k[static_cast<size_t>(q4l.qsa_index)].ptr(),
-                k_idx_raw.ptr(), static_cast<size_t>(M) * idx_d * sizeof(float),
-                cudaMemcpyDeviceToDevice, stream));
+        auto& qs = q4_state.qsa[static_cast<size_t>(q4l.qsa_index)];
+        if (qsa_graph && qs.pooled_k.data && qs.raw_tail_k.data) {
+            cuda_ops::qsa_append_and_pool_m1_f32(
+                k_idx_raw.ptr<float>(), qs.pooled_k.ptr<float>(), qs.raw_tail_k.ptr<float>(),
+                q4l.indexer_k_norm.ptr<float>(), pos_dev, start_pos, block_tokens, idx_d, rot_dim,
+                c.rms_norm_eps, /*offset_norm=*/false, c.rope_theta, stream);
+        } else {
+            if (q4_replay) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                    q4_replay->qsa_raw_k[static_cast<size_t>(q4l.qsa_index)].ptr(),
+                    k_idx_raw.ptr(), static_cast<size_t>(M) * idx_d * sizeof(float),
+                    cudaMemcpyDeviceToDevice, stream));
+            }
+            update_qsa_indexer_cache(ctx, qs,
+                                     k_idx_raw.ptr<float>(), q4l.indexer_k_norm, M, start_pos,
+                                     block_tokens, idx_d, rot_dim, c.rms_norm_eps, c.rope_theta,
+                                     /*update_tail=*/q4_replay == nullptr);
         }
-        update_qsa_indexer_cache(ctx, q4_state.qsa[static_cast<size_t>(q4l.qsa_index)],
-                                 k_idx_raw.ptr<float>(), q4l.indexer_k_norm, M, start_pos,
-                                 block_tokens, idx_d, rot_dim, c.rms_norm_eps, c.rope_theta,
-                                 /*update_tail=*/q4_replay == nullptr);
     }
 
     float* q_p = q_full_p;
@@ -519,7 +529,7 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
         q_p, k_p, v_p, L.q_norm_w.ptr<float>(), L.k_norm_w.ptr<float>(),
         nullptr, nullptr, M, nq, nkv, hd, rot_dim, start_pos, c.max_seq_len,
         c.rope_theta, c.rms_norm_eps, c.rope_neox, stream, q_stride, k_stride, v_stride,
-        L.rope_factors.ptr<float>(), kv_state.dtype, kv_state, L.v_norm, nullptr, mrope, nullptr);
+        L.rope_factors.ptr<float>(), kv_state.dtype, kv_state, L.v_norm, qsa_graph ? pos_dev : nullptr, mrope, nullptr);
 
     // 3. Attention: sparse QSA when eligible blocks exceed top_k, otherwise exact dense GQA
     auto attn_raw = cuda_scratch(ctx, {M, q_dim});
@@ -530,13 +540,14 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
                 dispatch_linear(ctx, attn_in, q4l.indexer_q_proj, q_idx.ptr<float>(), M, idx_h * idx_d, H, use_fused, verify);
             }
             cuda_ops::qsa_norm_rope_q_f32(q_idx.ptr<float>(), q4l.indexer_q_norm.ptr<float>(),
-                                          M, idx_h, idx_d, rot_dim, c.rms_norm_eps, c.rope_theta, start_pos, stream);
-            const int total_blocks = (start_pos + M) / block_tokens;
+                                          M, idx_h, idx_d, rot_dim, c.rms_norm_eps, c.rope_theta, start_pos, stream,
+                                          qsa_graph ? pos_dev : nullptr);
+            const int total_blocks = qsa_graph && qsa_cap > 0 ? qsa_cap : ((start_pos + M) / block_tokens);
             const float idx_scale = 1.0f / std::sqrt(static_cast<float>(idx_d));
             qsa_indexer_topk_tiled(
                 ctx, q_idx.ptr<float>(), q4_state.qsa[static_cast<size_t>(q4l.qsa_index)].pooled_k.ptr<float>(),
                 topk_blocks.ptr<int32_t>(), M, idx_h, idx_d, total_blocks, start_pos,
-                q4.qsa_top_k, idx_scale, /*relu_scores=*/true);
+                q4.qsa_top_k, idx_scale, /*relu_scores=*/true, qsa_graph ? pos_dev : nullptr);
         });
         pp_inner_time(g_pp_inner.qsa_attn, stream, [&]() {
             const auto rewind_split = ctx.scratch_arena().scoped_rewind();
@@ -548,20 +559,21 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
             cuda_ops::qsa_sparse_gqa_f32(
                 q_p, nullptr, nullptr, kv_state, topk_blocks.ptr<int32_t>(),
                 attn_raw.ptr<float>(), M, nq, nkv, hd, q4.qsa_top_k, start_pos, scale, stream,
-                split_floats > 0 ? split_scratch.ptr<float>() : nullptr, split_floats);
+                split_floats > 0 ? split_scratch.ptr<float>() : nullptr, split_floats,
+                qsa_graph ? pos_dev : nullptr);
             if (c.gated_q_attn) {
                 cuda_ops::apply_sigmoid_gate_f32(attn_raw.ptr<float>(), gate_p, M * q_dim, stream);
             }
         });
     } else if (M == 1) {
-        const int visible = start_pos + 1;
+        const int visible = qsa_graph && qsa_cap > 0 ? qsa_cap : (start_pos + 1);
         const int splits = cuda_ops::gqa_decode_split_capacity(ctx.cost_hardware(), visible,
             nq, nkv, hd, kv_state.dtype, kMaxDecodeSplits);
         auto part_out = cuda_scratch(ctx, {nq, splits, hd});
         auto part_ml = cuda_scratch(ctx, {nq, splits, 2});
         cuda_ops::gqa_splitk_decode_f32(
             q_p, nullptr, nullptr, attn_raw.ptr<float>(), part_out.ptr<float>(), part_ml.ptr<float>(),
-            nq, nkv, hd, nullptr, visible, c.max_seq_len, scale, splits, stream, true,
+            nq, nkv, hd, qsa_graph ? kv_len_dev : nullptr, visible, c.max_seq_len, scale, splits, stream, true,
             kv_state.dtype, nullptr, nullptr, kv_state, 0);
         if (c.gated_q_attn) {
             cuda_ops::apply_sigmoid_gate_f32(attn_raw.ptr<float>(), gate_p, q_dim, stream);
@@ -685,7 +697,8 @@ void execute_qwen4exp_trunk_cuda(
     int M, int start_pos, bool use_fused, bool compute_logits, bool all_logits,
     bool verify, float* nextn_out,
     GdnReplay* gdn_replay, Qwen4ExpReplay* q4_replay,
-    LayerTrace* layer_trace, bool use_graph, bool reuse_embedding_scratch) {
+    LayerTrace* layer_trace, bool use_graph, bool reuse_embedding_scratch,
+    const int* pos_dev, const int* kv_len_dev) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const auto& cfg = weights.config();
@@ -819,6 +832,36 @@ void execute_qwen4exp_trunk_cuda(
     // Cap verify CUDA Graph caches at M <= 4 to avoid WDDM VRAM overcommitment from
     // hundreds of unused wide-batch graph instances.
     const bool can_graph = use_graph && M >= 1 && M <= 4 && !layer_trace && !ctx.moe_route_trace && !step_prof;
+    const bool qsa_in_graph = (M == 1 && pos_dev != nullptr && kv_len_dev != nullptr &&
+                               !verify && !q4_replay && !gdn_replay);
+    bool qsa_sparse_any = false;
+    int qsa_cap = 0;
+    if (can_graph && qsa_in_graph && !q4w.layers.empty()) {
+        int bt = q4.qsa_block_tokens > 0 ? q4.qsa_block_tokens : cuda_ops::kQsaBlockTokens;
+        int max_pooled = 0;
+        for (const auto& q4l : q4w.layers) {
+            if (q4l.kind != 1 && q4l.qsa_index >= 0 && q4l.indexer_k_proj.data) {
+                if (q4l.qsa_compress_ratio > 0) bt = q4l.qsa_compress_ratio;
+                const auto qs_idx = static_cast<size_t>(q4l.qsa_index);
+                if (qs_idx < q4_state.qsa.size() && q4_state.qsa[qs_idx].pooled_k.data) {
+                    max_pooled = std::max(max_pooled, static_cast<int>(q4_state.qsa[qs_idx].pooled_k.shape[0]));
+                }
+                if (q4.qsa_top_k > 0 && (start_pos / bt) > q4.qsa_top_k) qsa_sparse_any = true;
+            }
+        }
+        if (qsa_sparse_any) {
+            const int needed = std::max(q4.qsa_top_k + 1, (start_pos + 1) / bt + 1);
+            int cap = 1024;
+            while (cap < needed) cap *= 2;
+            qsa_cap = max_pooled > 0 ? std::min(cap, max_pooled) : cap;
+        } else if (q4.qsa_top_k > 0 && bt > 0) {
+            qsa_cap = std::min(cfg.dense.max_seq_len, (q4.qsa_top_k + 1) * bt);
+        } else {
+            int cap = 256;
+            while (cap < start_pos + 1 && cap < cfg.dense.max_seq_len) cap *= 2;
+            qsa_cap = std::min(cap, cfg.dense.max_seq_len);
+        }
+    }
     Qwen4ExpGraphCache* gc = nullptr;
     if (can_graph) {
         auto& slot = q4_state.graph_caches[static_cast<size_t>(M)];
@@ -839,12 +882,17 @@ void execute_qwen4exp_trunk_cuda(
             key.ple_norm_record = (q4_replay && q4_replay->ple_norm_record.data) ? q4_replay->ple_norm_record.ptr() : nullptr;
             key.gdn_replay = gdn_replay ? (!gdn_replay->layers.empty() ? gdn_replay->layers[0].khat.ptr() : nullptr) : nullptr;
             key.q4_replay = q4_replay;
+            key.pos_dev = qsa_in_graph ? pos_dev : nullptr;
+            key.kv_len_dev = qsa_in_graph ? kv_len_dev : nullptr;
             key.scratch_offset = ctx.scratch_arena().used();
             key.use_fused = use_fused;
             key.compute_logits = compute_logits;
             key.all_logits = all_logits;
             key.verify = verify;
             key.moe_fused = async_moe_ready;
+            key.qsa_in_graph = qsa_in_graph;
+            key.qsa_sparse = qsa_sparse_any;
+            key.qsa_cap = qsa_cap;
             key.M = M;
             key.num_layers = cfg.num_layers;
             if (!gc->initialized || !(gc->key == key)) {
@@ -853,11 +901,15 @@ void execute_qwen4exp_trunk_cuda(
                 gc->pre_attn.resize(static_cast<size_t>(cfg.num_layers));
                 gc->qsa_post_attn.resize(static_cast<size_t>(cfg.num_layers));
                 if (key.moe_fused) {
-                    int qsa_count = 0;
-                    for (const auto& q4l : q4w.layers) {
-                        if (q4l.kind != 1) ++qsa_count;
+                    if (key.qsa_in_graph) {
+                        gc->fused_segments.resize(1);
+                    } else {
+                        int qsa_count = 0;
+                        for (const auto& q4l : q4w.layers) {
+                            if (q4l.kind != 1) ++qsa_count;
+                        }
+                        gc->fused_segments.resize(static_cast<size_t>(qsa_count) + 1);
                     }
-                    gc->fused_segments.resize(static_cast<size_t>(qsa_count) + 1);
                 }
                 gc->initialized = true;
             }
@@ -940,12 +992,34 @@ void execute_qwen4exp_trunk_cuda(
             moe_layers[static_cast<size_t>(q4l.moe_index)].forward_prefill_cuda(
                 ctx, moe_io, M, use_fused, q4l.moe_index, -1, true);
         };
+        std::unique_ptr<CudaGraphExec> fallback_slot;
+        if (gc->key.qsa_in_graph) {
+            auto& seg_slot = (!gc->capture_failed && !gc->fused_segments.empty())
+                ? gc->fused_segments[0] : fallback_slot;
+            run_segment(seg_slot, [&]() {
+                for (int il = 0; il < cfg.num_layers; ++il) {
+                    emit_pre_attn(il);
+                    const auto& q4l = q4w.layers[static_cast<size_t>(il)];
+                    if (q4l.kind == 1) {
+                        run_qwen4_gdn(ctx, gdn_layers[q4l.sub_index], gdn_states[q4l.sub_index], q4l.sub_index,
+                                      mixed.ptr<float>(), block_out.ptr<float>(), M, use_fused, verify, gdn_replay);
+                    } else {
+                        run_qwen4_qsa(ctx, dense_layers[q4l.sub_index], q4l, q4, kv_states[q4l.sub_index], q4_state,
+                                      mixed.ptr<float>(), block_out.ptr<float>(), M, start_pos, use_fused, verify,
+                                      q4_replay, pos_dev, kv_len_dev, gc->key.qsa_cap);
+                    }
+                    emit_post_attn_moe(il);
+                }
+                run_tail();
+            });
+            ctx.submit_moe_gpu_work();
+            return;
+        }
         std::vector<int> qsa_layers;
         for (int il = 0; il < cfg.num_layers; ++il) {
             if (q4w.layers[static_cast<size_t>(il)].kind != 1) qsa_layers.push_back(il);
         }
         const size_t seg_count = qsa_layers.size() + 1;
-        std::unique_ptr<CudaGraphExec> fallback_slot;
         for (size_t seg = 0; seg < seg_count; ++seg) {
             const int prev_qsa = (seg == 0) ? -1 : qsa_layers[seg - 1];
             const int next_qsa = (seg < qsa_layers.size()) ? qsa_layers[seg] : cfg.num_layers;
@@ -1454,10 +1528,11 @@ void execute_layered_trunk(CudaContext& ctx, const CudaModelWeights& weights, Cu
     const Tensor& embeddings, std::span<const int32_t> host_tokens, Tensor& logits,
     int rows, int start_pos, bool fused, bool compute_logits, bool all_logits,
     bool verify, float* draft_seed, GdnReplay* gdn, CudaTrunkReplay* replay, LayerTrace* trace,
-    bool use_graph, bool reuse_embedding_scratch) {
+    bool use_graph, bool reuse_embedding_scratch, const int* pos_dev, const int* kv_len_dev) {
     execute_qwen4exp_trunk_cuda(ctx, weights, sessions.qwen4exp_state(), sessions.kv(), sessions.gdn(),
         embeddings, host_tokens, logits, rows, start_pos, fused, compute_logits, all_logits, verify,
-        draft_seed, gdn, replay ? &replay->records : nullptr, trace, use_graph, reuse_embedding_scratch);
+        draft_seed, gdn, replay ? &replay->records : nullptr, trace, use_graph, reuse_embedding_scratch,
+        pos_dev, kv_len_dev);
 }
 
 void append_layered_draft_kv(CudaContext& ctx, const CudaModelWeights& weights, CudaSessionManager& sessions,

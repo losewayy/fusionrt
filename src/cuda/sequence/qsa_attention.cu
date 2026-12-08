@@ -82,6 +82,69 @@ __global__ void k_qsa_pool(const float* __restrict__ raw, float* __restrict__ po
     for (int i = tid; i < index_dim; i += blockDim.x) dst[i] = vec[i];
 }
 
+template <bool HasNorm>
+__global__ void k_qsa_append_and_pool_m1(const float* __restrict__ raw_k, float* __restrict__ pooled_k,
+                                         float* __restrict__ raw_tail_k, const float* __restrict__ norm_w,
+                                         const int* __restrict__ pos_dev, int start_pos, int block_tokens,
+                                         int index_dim, int rope_dim, float eps, bool offset_norm,
+                                         float rope_theta) {
+    extern __shared__ float smem[];
+    float* vec = smem;               // [index_dim]
+    float* red = smem + index_dim;   // [32]
+
+    const int tid = threadIdx.x;
+    const int pos_cur = pos_dev ? *pos_dev : start_pos;
+    const int tail_len = pos_cur % block_tokens;
+    const int block_offset = pos_cur / block_tokens;
+
+    for (int i = tid; i < index_dim; i += blockDim.x) {
+        raw_tail_k[static_cast<int64_t>(tail_len) * index_dim + i] = raw_k[i];
+    }
+    __syncthreads();
+    if (tail_len + 1 != block_tokens) return;
+
+    const float inv_bt = 1.0f / static_cast<float>(block_tokens);
+    for (int i = tid; i < index_dim; i += blockDim.x) {
+        float s = 0.0f;
+        for (int t = 0; t < block_tokens; ++t) s += raw_tail_k[static_cast<int64_t>(t) * index_dim + i];
+        vec[i] = s * inv_bt;
+    }
+    __syncthreads();
+
+    if constexpr (HasNorm) {
+        float sq = 0.0f;
+        for (int i = tid; i < index_dim; i += blockDim.x) {
+            const float v = vec[i];
+            sq += v * v;
+        }
+        const float inv = rsqrtf(block_reduce_sum(sq, red) / static_cast<float>(index_dim) + eps);
+        for (int i = tid; i < index_dim; i += blockDim.x) {
+            const float w = offset_norm ? 1.0f + norm_w[i] : norm_w[i];
+            vec[i] = vec[i] * inv * w;
+        }
+        __syncthreads();
+    }
+
+    const int half = rope_dim >> 1;
+    if (half > 0) {
+        const int pos = block_offset;
+        for (int p = tid; p < half; p += blockDim.x) {
+            const float freq = powf(rope_theta, -static_cast<float>(2 * p) / static_cast<float>(rope_dim));
+            const float angle = static_cast<float>(pos) * freq;
+            float sn = 0.0f, cs = 0.0f;
+            sincosf(angle, &sn, &cs);
+            const float x0 = vec[p];
+            const float x1 = vec[p + half];
+            vec[p] = x0 * cs - x1 * sn;
+            vec[p + half] = x0 * sn + x1 * cs;
+        }
+        __syncthreads();
+    }
+
+    float* dst = pooled_k + static_cast<int64_t>(block_offset) * index_dim;
+    for (int i = tid; i < index_dim; i += blockDim.x) dst[i] = vec[i];
+}
+
 // -----------------------------------------------------------------------------
 // Shared indexer Top-K block selection
 // -----------------------------------------------------------------------------
@@ -131,13 +194,14 @@ __device__ __forceinline__ float qsa_score_reference(
 __global__ void __launch_bounds__(kQsaScoreWarps * 32)
 k_qsa_score_blocks(const float* __restrict__ index_q, const float* __restrict__ pooled_k,
                    float* __restrict__ score_scratch, int index_heads, int index_dim,
-                   int total_blocks, int start_pos, int top_k, float score_scale, bool relu_scores) {
+                   int total_blocks, int start_pos, int top_k, float score_scale, bool relu_scores,
+                   const int* __restrict__ pos_dev) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int b = blockIdx.x * kQsaScoreWarps + warp;
     const int m = blockIdx.y;
 
-    const int q_pos = start_pos + m;
+    const int q_pos = (pos_dev ? *pos_dev : start_pos) + m;
     int eligible = q_pos / kQsaBlockTokens;
     if (eligible > total_blocks) eligible = total_blocks;
     if (eligible <= top_k || b >= eligible) return;
@@ -196,7 +260,8 @@ struct QsaScoreRefinement {
 template <bool Refine>
 __global__ void __launch_bounds__(kQsaIndexerThreads)
 k_qsa_radix_topk(float* __restrict__ score_scratch, int32_t* __restrict__ topk_blocks,
-                 int total_blocks, int start_pos, int top_k, QsaScoreRefinement refine = {}) {
+                 int total_blocks, int start_pos, int top_k, QsaScoreRefinement refine = {},
+                 const int* __restrict__ pos_dev = nullptr) {
     __shared__ int hist[256];
     __shared__ int s_a[kQsaIndexerThreads];
     __shared__ int s_b[kQsaIndexerThreads];
@@ -205,7 +270,7 @@ k_qsa_radix_topk(float* __restrict__ score_scratch, int32_t* __restrict__ topk_b
 
     const int m = blockIdx.x;
     const int t = threadIdx.x;
-    const int q_pos = start_pos + m;
+    const int q_pos = (pos_dev ? *pos_dev : start_pos) + m;
     int eligible = q_pos / kQsaBlockTokens;
     if (eligible > total_blocks) eligible = total_blocks;
     int32_t* dst = topk_blocks + static_cast<int64_t>(m) * top_k;
@@ -314,7 +379,7 @@ k_qsa_radix_topk(float* __restrict__ score_scratch, int32_t* __restrict__ topk_b
 
 __global__ void k_qsa_norm_rope_q(float* __restrict__ index_q, const float* __restrict__ norm_w,
                                   int index_heads, int index_dim, int rope_dim, float eps,
-                                  float rope_theta, int start_pos) {
+                                  float rope_theta, int start_pos, const int* __restrict__ pos_dev) {
     __shared__ float red[32];
     const int row = blockIdx.x;  // m * index_heads + h
     const int m = row / index_heads;
@@ -326,7 +391,7 @@ __global__ void k_qsa_norm_rope_q(float* __restrict__ index_q, const float* __re
     for (int d = tid; d < index_dim; d += blockDim.x) q[d] = q[d] * inv * norm_w[d];
     __syncthreads();
     const int half = rope_dim >> 1;
-    const int pos = start_pos + m;
+    const int pos = (pos_dev ? *pos_dev : start_pos) + m;
     for (int p = tid; p < half; p += blockDim.x) {
         const float freq = powf(rope_theta, -static_cast<float>(2 * p) / static_cast<float>(rope_dim));
         float sn = 0.0f, cs = 0.0f;
@@ -443,7 +508,7 @@ __global__ void k_qsa_sparse_gqa(const float* __restrict__ q, const Cache* __res
                                  const Cache* __restrict__ v_src, CudaKvView cache,
                                  const int32_t* __restrict__ topk_blocks, float* __restrict__ out,
                                  int q_heads, int kv_heads, int head_dim,
-                                 int top_k, int start_pos, float attn_scale) {
+                                 int top_k, int start_pos, float attn_scale, const int* __restrict__ pos_dev) {
     extern __shared__ float smem[];
     float* red = smem;             // [32]
     float* q_sh = red + 32;        // [head_dim]
@@ -460,7 +525,7 @@ __global__ void k_qsa_sparse_gqa(const float* __restrict__ q, const Cache* __res
     for (int d = tid; d < head_dim; d += blockDim.x) q_sh[d] = q[row_base + d];
     __syncthreads();
 
-    const int q_pos = start_pos + m;
+    const int q_pos = (pos_dev ? *pos_dev : start_pos) + m;
     const int cur_block = q_pos / kQsaBlockTokens;
 
     constexpr int kQsaMaxElemsPerThread = 4;  // Supports head_dim up to 4 * 256 = 1024.
@@ -529,7 +594,7 @@ k_qsa_sparse_gqa_grouped(const float* __restrict__ q, const Cache* __restrict__ 
                          const int32_t* __restrict__ topk_blocks, float* __restrict__ out,
                          float* __restrict__ part_out, float* __restrict__ part_m, float* __restrict__ part_l,
                          int q_heads, int kv_heads, int head_dim, int top_k, int start_pos,
-                         float attn_scale, int n_splits) {
+                         float attn_scale, int n_splits, const int* __restrict__ pos_dev) {
     extern __shared__ float smem[];
     const int group = q_heads / kv_heads;
     float* sq = smem;                                       // [group * head_dim]
@@ -559,7 +624,7 @@ k_qsa_sparse_gqa_grouped(const float* __restrict__ q, const Cache* __restrict__ 
     }
 
     float acc[MAX_GROUP] = {};
-    const int q_pos = start_pos + m;
+    const int q_pos = (pos_dev ? *pos_dev : start_pos) + m;
     const int cur_block = q_pos / kQsaBlockTokens;
     const int tail_start = cur_block * kQsaBlockTokens;
     const int tail_len = q_pos - tail_start + 1;
@@ -735,10 +800,36 @@ void qsa_pool_index_keys_f32(const float* raw_index_k, float* pooled_k,
     else launch.template operator()<false>();
 }
 
+void qsa_append_and_pool_m1_f32(const float* raw_index_k, float* pooled_k, float* raw_tail_k,
+                                const float* norm_w, const int* pos_dev, int start_pos,
+                                int block_tokens, int index_dim, int rope_dim, float eps,
+                                bool offset_norm, float rope_theta, cudaStream_t stream) {
+    if (!raw_index_k || !pooled_k || !raw_tail_k)
+        throw std::invalid_argument("QSA M=1 pool requires raw, pooled and tail buffers");
+    if (block_tokens <= 0 || index_dim <= 0)
+        throw std::invalid_argument("QSA M=1 pool requires positive block_tokens and index_dim");
+    if (rope_dim < 0 || rope_dim > index_dim)
+        throw std::invalid_argument("QSA M=1 pool requires 0 <= rope_dim <= index_dim");
+
+    const int threads = qsa_round_threads(index_dim);
+    const size_t smem_bytes = (static_cast<size_t>(index_dim) + 32) * sizeof(float);
+    auto launch = [&]<bool HasNorm>() {
+        constexpr auto kernel = k_qsa_append_and_pool_m1<HasNorm>;
+        if (smem_bytes > 48 * 1024)
+            FUSIONRT_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
+        kernel<<<1, threads, smem_bytes, stream>>>(
+            raw_index_k, pooled_k, raw_tail_k, norm_w, pos_dev, start_pos, block_tokens,
+            index_dim, rope_dim, eps, offset_norm, rope_theta);
+    };
+    if (norm_w) launch.template operator()<true>();
+    else launch.template operator()<false>();
+}
+
 void qsa_indexer_topk_f32(const float* index_q, const float* pooled_k,
                           int32_t* topk_blocks, int M, int index_heads, int index_dim,
                           int total_blocks, int start_pos, int top_k, float score_scale,
-                          cudaStream_t stream, bool relu_scores, float* score_scratch, unsigned* magnitude_scratch) {
+                          cudaStream_t stream, bool relu_scores, float* score_scratch, unsigned* magnitude_scratch,
+                          const int* pos_dev) {
     if (M == 0) return;
     if (M < 0 || start_pos < 0) throw std::invalid_argument("QSA indexer requires M >= 0 and start_pos >= 0");
     if (index_heads <= 0 || index_dim <= 0) throw std::invalid_argument("QSA indexer requires positive head/dim");
@@ -746,14 +837,14 @@ void qsa_indexer_topk_f32(const float* index_q, const float* pooled_k,
     if (top_k < 1 || top_k > kQsaLargeTopKMax) throw std::invalid_argument("QSA indexer requires 1 <= top_k <= 512");
     if (!index_q || !pooled_k || !topk_blocks) throw std::invalid_argument("QSA indexer requires all buffers");
 
-    if (top_k > kQsaTopKMax || score_scratch != nullptr) {
-        if (!score_scratch) throw std::invalid_argument("QSA indexer with top_k > 64 requires score_scratch");
+    if (top_k > kQsaTopKMax || score_scratch != nullptr || pos_dev != nullptr) {
+        if (!score_scratch) throw std::invalid_argument("QSA indexer with top_k > 64 or pos_dev requires score_scratch");
         const int max_q_pos = start_pos + M - 1;
-        const int max_eligible = std::min(max_q_pos / kQsaBlockTokens, total_blocks);
-        if (max_eligible > top_k) {
+        const int max_eligible = pos_dev ? total_blocks : std::min(max_q_pos / kQsaBlockTokens, total_blocks);
+        if (pos_dev || max_eligible > top_k) {
             int device = 0;
             int major = 0;
-            if (magnitude_scratch && qsa_indexer_mma_shape(M, index_heads, index_dim) &&
+            if (!pos_dev && magnitude_scratch && qsa_indexer_mma_shape(M, index_heads, index_dim) &&
                 reinterpret_cast<uintptr_t>(index_q) % alignof(float4) == 0 &&
                 reinterpret_cast<uintptr_t>(pooled_k) % alignof(float4) == 0 &&
                 cudaGetDevice(&device) == cudaSuccess &&
@@ -778,10 +869,10 @@ void qsa_indexer_topk_f32(const float* index_q, const float* pooled_k,
                                   static_cast<unsigned>(M));
             k_qsa_score_blocks<<<score_grid, kQsaScoreWarps * 32, 0, stream>>>(
                 index_q, pooled_k, score_scratch, index_heads, index_dim, total_blocks,
-                start_pos, top_k, score_scale, relu_scores);
+                start_pos, top_k, score_scale, relu_scores, pos_dev);
         }
         k_qsa_radix_topk<false><<<M, kQsaIndexerThreads, 0, stream>>>(
-            score_scratch, topk_blocks, total_blocks, start_pos, top_k);
+            score_scratch, topk_blocks, total_blocks, start_pos, top_k, {}, pos_dev);
     } else {
         k_qsa_indexer_topk<<<M, kQsaIndexerThreads, 0, stream>>>(
             index_q, pooled_k, topk_blocks, index_heads, index_dim, total_blocks, start_pos,
@@ -791,11 +882,11 @@ void qsa_indexer_topk_f32(const float* index_q, const float* pooled_k,
 
 void qsa_norm_rope_q_f32(float* index_q, const float* norm_w, int M, int index_heads,
                          int index_dim, int rope_dim, float eps, float rope_theta,
-                         int start_pos, cudaStream_t stream) {
+                         int start_pos, cudaStream_t stream, const int* pos_dev) {
     if (M <= 0) return;
     const int threads = qsa_round_threads(index_dim);
     k_qsa_norm_rope_q<<<M * index_heads, threads, 0, stream>>>(
-        index_q, norm_w, index_heads, index_dim, rope_dim, eps, rope_theta, start_pos);
+        index_q, norm_w, index_heads, index_dim, rope_dim, eps, rope_theta, start_pos, pos_dev);
 }
 
 template <typename Cache, int HD, int Bc, bool IsValue>
@@ -865,7 +956,7 @@ k_qsa_sparse_gqa_mma(const float* __restrict__ q,
                      float* __restrict__ out,
                      float* __restrict__ part_out, float* __restrict__ part_m, float* __restrict__ part_l,
                      int q_heads, int kv_heads, int top_k, int start_pos,
-                     float attn_scale, int n_splits) {
+                     float attn_scale, int n_splits, const int* __restrict__ pos_dev) {
     static_assert(HD == 128 || HD == 256);
     constexpr int kRows = 16;
     constexpr int kBc = 32;
@@ -923,7 +1014,7 @@ k_qsa_sparse_gqa_mma(const float* __restrict__ q,
     }
 
     float4 o_acc[kNOutTiles] = {};
-    const int q_pos = start_pos + m;
+    const int q_pos = (pos_dev ? *pos_dev : start_pos) + m;
     const int cur_block = q_pos / kQsaBlockTokens;
     const int tail_start = cur_block * kQsaBlockTokens;
     const int tail_len = q_pos - tail_start + 1;
@@ -1088,7 +1179,8 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
                         CudaKvView kv_view, const int32_t* topk_blocks, float* out,
                         int M, int q_heads, int kv_heads, int head_dim,
                         int top_k, int start_pos, float attn_scale, cudaStream_t stream,
-                        float* split_scratch, size_t split_scratch_floats) {
+                        float* split_scratch, size_t split_scratch_floats,
+                        const int* pos_dev) {
     if (M == 0) return;
     if (M < 0 || start_pos < 0) throw std::invalid_argument("QSA GQA requires M >= 0 and start_pos >= 0");
     if (q_heads <= 0 || kv_heads <= 0 || q_heads % kv_heads != 0)
@@ -1119,11 +1211,11 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
                 if (head_dim == 128) {
                     k_qsa_sparse_gqa_mma<Cache, 128><<<grid, 128, 0, stream>>>(
                         q, nullptr, nullptr, kv_view, topk_blocks, out, part_out, part_m, part_l,
-                        q_heads, kv_heads, top_k, start_pos, attn_scale, splits);
+                        q_heads, kv_heads, top_k, start_pos, attn_scale, splits, pos_dev);
                 } else {
                     k_qsa_sparse_gqa_mma<Cache, 256><<<grid, 128, 0, stream>>>(
                         q, nullptr, nullptr, kv_view, topk_blocks, out, part_out, part_m, part_l,
-                        q_heads, kv_heads, top_k, start_pos, attn_scale, splits);
+                        q_heads, kv_heads, top_k, start_pos, attn_scale, splits, pos_dev);
                 }
             };
             if (kv_view.dtype == DType::F16) launch_mma.template operator()<half>();
@@ -1146,7 +1238,7 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
             const Cache* vc = kv_view.pages ? nullptr : reinterpret_cast<const Cache*>(v_contig);
             k_qsa_sparse_gqa_grouped<Cache, MAX_G><<<grid, 256, smem_bytes, stream>>>(
                 q, kc, vc, kv_view, topk_blocks, out, part_out, part_m, part_l,
-                q_heads, kv_heads, head_dim, top_k, start_pos, attn_scale, splits);
+                q_heads, kv_heads, head_dim, top_k, start_pos, attn_scale, splits, pos_dev);
         };
         auto dispatch_group = [&]<typename Cache>() {
             if (group <= 1) launch_group.template operator()<Cache, 1>();
@@ -1180,7 +1272,7 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
         const Cache* kc = kv_view.pages ? nullptr : reinterpret_cast<const Cache*>(k_contig);
         const Cache* vc = kv_view.pages ? nullptr : reinterpret_cast<const Cache*>(v_contig);
         k_qsa_sparse_gqa<Cache><<<grid, threads, smem_bytes, stream>>>(
-            q, kc, vc, kv_view, topk_blocks, out, q_heads, kv_heads, head_dim, top_k, start_pos, attn_scale);
+            q, kc, vc, kv_view, topk_blocks, out, q_heads, kv_heads, head_dim, top_k, start_pos, attn_scale, pos_dev);
     };
     if (!kv_view.pages) launch.template operator()<float>();
     else if (kv_view.dtype == DType::F16) launch.template operator()<half>();

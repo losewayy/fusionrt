@@ -42,12 +42,17 @@ struct Qwen4ExpGraphCache {
         const void* ple_norm_record = nullptr;
         const void* gdn_replay = nullptr;
         const void* q4_replay = nullptr;
+        const void* pos_dev = nullptr;
+        const void* kv_len_dev = nullptr;
         size_t scratch_offset = 0;
         bool use_fused = true;
         bool compute_logits = true;
         bool all_logits = false;
         bool verify = false;
         bool moe_fused = false;
+        bool qsa_in_graph = false;
+        bool qsa_sparse = false;
+        int qsa_cap = 0;
         int M = 1;
         int num_layers = 0;
 
@@ -121,7 +126,8 @@ void execute_qwen4exp_trunk_cuda(
     int M, int start_pos, bool use_fused, bool compute_logits, bool all_logits,
     bool verify = false, float* nextn_out = nullptr,
     GdnReplay* gdn_replay = nullptr, Qwen4ExpReplay* q4_replay = nullptr,
-    LayerTrace* layer_trace = nullptr, bool use_graph = false, bool reuse_embedding_scratch = false);
+    LayerTrace* layer_trace = nullptr, bool use_graph = false, bool reuse_embedding_scratch = false,
+    const int* pos_dev = nullptr, const int* kv_len_dev = nullptr);
 
 // Populates KV cache and QSA indexer K cache for verified Qwen4Exp MTP rows (blk.num_layers).
 // `seed` has shape [rows, hc * H] (or [rows - 1, hc * H] when zero_first is true).
