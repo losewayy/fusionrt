@@ -4,6 +4,8 @@
 
 namespace fusionrt::test {
 void test_wave1_inputs();
+void test_sam_draft();
+void micro_sam_draft();
 #ifdef FUSIONRT_ENABLE_VULKAN
 void test_vulkan_q4k_int8();
 #endif

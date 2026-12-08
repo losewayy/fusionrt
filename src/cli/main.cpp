@@ -10,6 +10,7 @@
 #include "cli_args.h"
 #include "auto_defaults.h"
 #include "../bench/real_bench.h"
+#include "../io/spec_corpus.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "fusionrt/cuda_backend.h"
 #include "../core/moe_route_trace.h"
@@ -68,6 +69,7 @@ void print_usage(std::string_view command = {}) {
     const auto vulkan = "  Vulkan: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE|--no-profile]\n";
     const auto elastic = "  [--elastic-vram|--no-elastic-vram] (enabled by default)\n";
     const auto speculative = "  [--spec-ngram K | --no-spec-ngram | --draft-model GGUF | --spec-mtp | --no-spec-mtp] [--draft-tokens N|auto] [--spec-p-min N]\n"
+                             "  [--spec-corpus FILE-OR-DIR ...] (run, serve, bench-real; defaults to --spec-ngram 7)\n"
                              "  Native MTP is opt-in. CUDA --fit, CUDA Graph, CPU affinity and companion --mmproj can be selected automatically.\n";
     if (command.empty()) std::cout << "fusionrt " << FUSIONRT_VERSION
         << "\nUsage: fusionrt <info|run|chat|serve|inspect|bench-model|bench|bench-real|eval-ppl> [options]\n"
@@ -95,8 +97,9 @@ void print_usage(std::string_view command = {}) {
         << "  [--backend cuda|vulkan] [--vk-device N] [--ubatch N] [--reps N] [--graph|--no-graph] [--profile-ops FILE]\n"
         << placement << vulkan << "  Vulkan benchmark speculation:\n" << speculative;
     if (show("bench")) std::cout << "fusionrt bench [--suite all|fusions|blocks|vulkan|mmq] [--output FILE] [--vk-device N]\n";
-    if (show("bench-real")) std::cout << "fusionrt bench-real --model PATH [-t conv,struct,prose|all] [-p 0,4096,16384] [-r N]\n"
-        << "  [--decode-tokens N] [--output FILE] [--json] [--graph|--no-graph] [--max-seq N]\n"
+    if (show("bench-real")) std::cout << "fusionrt bench-real --model PATH [-t conv,struct,prose,code|all] [-p 0,4096,16384] [-r N]\n"
+        << "  [--decode-tokens N] [--output FILE] [--json] [--token-ids] [--graph|--no-graph] [--max-seq N]\n"
+        << "  Default/all: conv,struct,prose. Select code explicitly.\n" << speculative
         << placement << "  Real-prompt cold/warm decode, prefill, expert hit and MTP acceptance report (CUDA).\n";
     if (show("eval-ppl")) std::cout << "fusionrt eval-ppl --model PATH [--prompt TEXT] [--tokens N] [--max-seq N]\n"
         << "  [--graph|--no-graph] [--unfused]\n"
@@ -207,9 +210,17 @@ struct SpeculativeArgs : cli::SpeculativeArgs {
 
     bool auto_draft_tokens() const { return draft_tokens == 0; }
 
+    void apply_corpus_default() {
+        if (!ngram_set && !no_ngram && !corpus_paths.empty()) ngram = 7;
+    }
+
+    std::shared_ptr<const SamDraftIndex> load_corpus(const BpeTokenizer& tokenizer, int vocab_size) const {
+        return ngram > 0 ? load_spec_corpus(corpus_paths, tokenizer, vocab_size) : nullptr;
+    }
+
 #ifdef FUSIONRT_ENABLE_VULKAN
-    void apply(FusionModel& target, FusionModel* draft) const {
-        if (enabled()) target.set_vulkan_speculation(ngram, draft, draft_tokens, mtp, p_min);
+    void apply(FusionModel& target, FusionModel* draft, std::shared_ptr<const SamDraftIndex> corpus = {}) const {
+        if (enabled()) target.set_vulkan_speculation(ngram, draft, draft_tokens, mtp, p_min, std::move(corpus));
     }
 #endif
 
@@ -749,6 +760,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         else if ((cmd == "serve" || cmd == "inspect") && arg == "--mmproj") mmproj = value;
         else if (cmd == "serve" && arg == "--trace-moe-routes") route_trace_path = value;
         else if (cmd == "serve" && arg == "--image") image_paths.push_back(value);
+        else if (cmd == "serve" && arg == "--spec-corpus") speculative.add_corpus(value);
         else if (cmd == "serve" && speculative.parse(arg, value)) continue;
         else if (cmd == "serve" && arg == "--slots") {
             slots = parse_integer(arg, value);
@@ -770,6 +782,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         throw std::invalid_argument("inspect device options require --device-memory");
     if (!mmproj.empty() && no_mmproj) throw std::invalid_argument("--mmproj and --no-mmproj cannot be combined");
     sampling.validate();
+    speculative.apply_corpus_default();
     speculative.validate(!path.empty());
     if (!image_paths.empty() && mmproj.empty()) throw std::invalid_argument("--image requires --mmproj");
     GgufFile header;
@@ -917,7 +930,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             load_tokenizer(tokenizer, path);
             const auto draft = load_vulkan_draft(ctx, tokenizer, speculative, max_seq);
             load_vulkan_model(ctx, model, path, max_seq);
-            speculative.apply(model, draft.model.get());
+            speculative.apply(model, draft.model.get(), speculative.load_corpus(tokenizer, model.config().vocab_size));
             std::unique_ptr<VulkanVisionEncoder> vision;
             if (!mmproj.empty())
                 vision = std::make_unique<VulkanVisionEncoder>(ctx, mmproj, model.config().dense.hidden_size);
@@ -1043,7 +1056,8 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     if (!speculative.draft_path.empty()) lifecycle.draft = [&] { return draft.get(); };
     serve_http(ctx, model, tokenizer, model_filename(path), host, port, graph, vision.get(), preset_images,
                {speculative.ngram, draft.get(), speculative.draft_tokens, speculative.mtp, speculative.p_min,
-                speculative.auto_draft_tokens()}, {}, block_diffusion, std::move(lifecycle));
+                speculative.auto_draft_tokens(), speculative.load_corpus(tokenizer, model.config().vocab_size)},
+               {}, block_diffusion, std::move(lifecycle));
     return 0;
 #endif
 }
@@ -1276,7 +1290,7 @@ int cmd_bench_real(int argc, char** argv) {
     std::string path, backend = "cuda", output;
     std::vector<std::string> fixture_args, prefill_args;
     int reps = 1, decode_tokens = 128, max_seq = 0, ubatch = 512;
-    bool ubatch_explicit = false, json_stdout = false;
+    bool ubatch_explicit = false, json_stdout = false, report_token_ids = false;
     std::optional<DType> kv_dtype;
     std::optional<bool> graph_option;
     ProfileSelection profile;
@@ -1292,6 +1306,8 @@ int cmd_bench_real(int argc, char** argv) {
         if (placement.parse_flag(a)) continue;
         if (a == "--no-profile") profile.disabled = true;
         else if (a == "--json") json_stdout = true;
+        else if (a == "--token-ids") report_token_ids = true;
+        else if (a == "--spec-corpus" && i + 1 < argc) speculative.add_corpus(argv[++i]);
         else if (a == "--graph" || a == "--no-graph") graph_option = a == "--graph";
         else if (a == "--model" && i + 1 < argc) path = argv[++i];
         else if (a == "--backend" && i + 1 < argc) backend = argv[++i];
@@ -1321,6 +1337,7 @@ int cmd_bench_real(int argc, char** argv) {
     if (speculative.mtp && !speculative.draft_tokens_set) {
         speculative.draft_tokens = 0;
     }
+    speculative.apply_corpus_default();
     speculative.validate(true);
 
     std::string fixture_list;
@@ -1379,6 +1396,8 @@ int cmd_bench_real(int argc, char** argv) {
     measure.graph = graph;
     measure.spec_mtp = speculative.mtp;
     measure.spec_ngram = speculative.ngram;
+    measure.spec_corpus = speculative.load_corpus(tokenizer, model.config().vocab_size);
+    measure.report_token_ids = report_token_ids;
     measure.draft_model = draft.get();
     measure.draft_tokens = speculative.draft_tokens;
     measure.spec_p_min = speculative.p_min;
@@ -1576,6 +1595,7 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--spec-mtp") speculative.mtp = true;
         else if (a == "--no-spec-mtp") speculative.no_mtp = true;
         else if (a == "--no-spec-ngram") speculative.no_ngram = true;
+        else if (a == "--spec-corpus" && i + 1 < argc) speculative.add_corpus(argv[++i]);
         else if (i + 1 < argc && speculative.parse(a, argv[i + 1])) ++i;
         else if (a == "--mmproj" && i + 1 < argc) mmproj = argv[++i];
         else if (a == "--image" && i + 1 < argc) image_paths.push_back(argv[++i]);
@@ -1626,6 +1646,7 @@ int cmd_run(int argc, char** argv) {
     if (speculative.mtp && !speculative.draft_tokens_set) {
         speculative.draft_tokens = 0;
     }
+    speculative.apply_corpus_default();
     if (trace_moe && speculative.enabled()) throw std::invalid_argument("--trace-moe requires standard decoding");
     if (block_diffusion && (backend_s != "cuda" || model_path.empty() || chat_mode || speculative.enabled() ||
                             json_grammar || !mmproj.empty() || !profile_ops.empty() || !layer_trace.empty() ||
@@ -1739,6 +1760,7 @@ int cmd_run(int argc, char** argv) {
         options.sampling = sampling;
         options.json_constraint = constraint ? &*constraint : nullptr;
         options.spec_ngram = speculative.ngram;
+        options.spec_corpus = speculative.load_corpus(tok, model.config().vocab_size);
         options.spec_mtp = speculative.mtp;
         options.spec_p_min = speculative.p_min;
         options.draft_model = draft.get();
@@ -1886,7 +1908,7 @@ int cmd_run(int argc, char** argv) {
         const auto draft = load_vulkan_draft(ctx, tok, speculative, max_seq);
         if (model_path.empty()) model.init_synthetic_vulkan(ctx, 42);
         else load_vulkan_model(ctx, model, model_path, max_seq);
-        speculative.apply(model, draft.model.get());
+        speculative.apply(model, draft.model.get(), speculative.load_corpus(tok, model.config().vocab_size));
         if (graph_option.value_or(false))
             std::clog << "--graph requested, using eager decoding because the backend is Vulkan\n";
         const bool stop_on_eos = !model_path.empty() && !ignore_eos;

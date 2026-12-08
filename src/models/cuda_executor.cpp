@@ -11,6 +11,7 @@
 #include "../cuda/sequence/flash_attention.h"
 #include "../core/moe_residency.h"
 #include "../core/moe_route_trace.h"
+#include "../core/spec_cost.h"
 #include "fusionrt/sampler.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -839,6 +840,9 @@ struct CudaExecutor::Verify {
     Tensor mtp_rows;
     bool enabled = false;
     bool draft_graph_enabled = false;
+    bool native_mtp = false;
+    bool sam_target = false;
+    int batch_limit = 0;
     int rope_offset = 0;
     int kv_end = 0;
     CudaSpecGraphFallback fallback;
@@ -873,23 +877,29 @@ bool launch_cuda_spec_graph(cudaStream_t stream, CudaSpecGraphEntry& entry, Cuda
 
 bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& input, int pos, bool use_fused,
                                std::vector<float>& logits, std::vector<int32_t>& argmax, bool greedy,
-                               bool retain_last_logits, Verify* capture) {
+                                bool retain_last_logits, Verify* capture, const Tensor* caller_logits) {
+    const int rows = static_cast<int>(input.size());
+    if (input.empty() || (capture && (input.size() > static_cast<size_t>(capture->batch_limit) ||
+        capture->batch_limit > MtpDepthController::max_depth + 1 || (capture->sam_target && rows < 2))))
+        throw std::invalid_argument("Invalid CUDA speculative verification width");
     const auto device = ctx.activate();
     auto& arena = ctx.scratch_arena();
     auto restore = arena.scoped_rewind();
-    const int rows = static_cast<int>(input.size());
     const int vocab = weights_.config().vocab_size;
     validate_token_ids(input, pos, vocab);
     const int H = static_cast<int>(weights_.embeddings().shape[1]);
     ensure_kv(ctx, pos, pos + rows);
     Tensor ids = cuda_scratch(ctx, {rows}, DType::I32);
     Tensor hidden = cuda_scratch(ctx, {rows, H});
-    Tensor batch_logits = cuda_scratch(ctx, {rows, vocab});
-    Tensor positions, nextn;
+    Tensor batch_logits = caller_logits ? *caller_logits : allocate_verify_logits(ctx, rows);
+    Tensor positions;
+    const bool layered = CudaTrunkPolicy::from(weights_.config()).is_layered();
+    const bool verify_decode_math = capture && capture->sam_target && !layered && use_fused &&
+        weights_.moe_layers().empty() && can_decode_batch();
+    float* nextn = capture && capture->native_mtp ? capture->mtp_rows.slice_dim0(1, rows).ptr<float>() : nullptr;
     std::array<int, 9> base{};
-    if (capture) {
+    if (capture && (capture->native_mtp || capture->enabled || verify_decode_math)) {
         positions = cuda_scratch(ctx, {rows + 1}, DType::I32);
-        nextn = capture->mtp_rows.slice_dim0(1, rows);
         std::iota(base.begin(), base.begin() + rows + 1, pos);
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(positions.ptr(), base.data(), positions.nbytes(),
                                             cudaMemcpyHostToDevice, ctx.stream()));
@@ -907,8 +917,6 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
     } crossover{ctx, ctx.mmq_crossover_m()};
     ctx.set_mmq_crossover_m(std::min(ctx.mmq_crossover_m(), 9));
     const auto body_mark = arena.mark();
-    const auto trunk = CudaTrunkPolicy::from(weights_.config());
-    const bool layered = trunk.is_layered();
     const auto body = [&] {
         if (!weights_.upload_token_rows(ctx, input, hidden.ptr<float>(), weights_.config().embed_scale))
             embed_tokens(ctx, weights_.embeddings(), ids, hidden, rows, H, weights_.config().embed_scale);
@@ -920,14 +928,15 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
             const bool record_prefix = rows > 1;
             execute_layered_trunk(ctx, weights_, sessions_,
                 hidden, input, batch_logits, rows, pos, use_fused, true, true, record_prefix,
-                nextn.ptr<float>(), record_prefix && capture && capture->replay ? &*capture->replay : nullptr,
+                nextn, record_prefix && capture && capture->replay ? &*capture->replay : nullptr,
                 record_prefix && capture ? capture->layered_replay.get() : nullptr,
-                nullptr, capture && capture->enabled);
+                nullptr, capture && capture->enabled, false, nullptr, nullptr,
+                capture && capture->sam_target ? capture->kv_end : 0);
         } else {
             execute_ir_graph_cuda(ir, ws, ctx, hidden, ids, batch_logits, rows, pos, pos,
                 position, position ? position + 1 : nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(),
                 sessions_.gdn(), weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, true, true, nullptr,
-                nextn.ptr<float>(), capture && capture->replay ? &*capture->replay : nullptr, nullptr, vision);
+                nextn, capture && capture->replay ? &*capture->replay : nullptr, nullptr, vision, nullptr, verify_decode_math);
         }
         if (greedy) for (int row = 0; row < rows; ++row) {
             Tensor row_logits = batch_logits.slice_dim0(row, 1);
@@ -938,7 +947,7 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
     bool used_graph = false;
     if (layered) {
         body();
-        if (capture && capture->enabled && rows >= 1 && rows <= 9) {
+        if (capture && capture->enabled && rows <= 4) {
             used_graph = layered_trunk_graph_ready(sessions_, rows);
         }
     } else if (capture && capture->enabled) {
@@ -969,7 +978,7 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
             sessions_.expert_residency_generation(), full || split.has_value(), graph_body,
             [&] {
                 sessions_.require_cuda_graph_headroom(ctx, capture->graphs[rows].graph, pos, capture->kv_end);
-                prepare_cuda_ir_capture(ir, ctx, rows, use_fused, true);
+                if (!verify_decode_math) prepare_cuda_ir_capture(ir, ctx, rows, use_fused, true);
             }, &capture->fallback);
         if (used_graph && split) {
             // The streamed tail runs eagerly with all W rows per layer upload.
@@ -979,7 +988,7 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
             execute_ir_graph_cuda(ir, ws, ctx, hidden, ids, batch_logits, rows, pos, pos,
                 nullptr, nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(),
                 sessions_.gdn(), weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, true, true, &suffix,
-                nextn.ptr<float>(), capture->replay ? &*capture->replay : nullptr, nullptr, vision);
+                 nextn, capture->replay ? &*capture->replay : nullptr, nullptr, vision);
             if (greedy) for (int row = 0; row < rows; ++row) {
                 Tensor row_logits = batch_logits.slice_dim0(row, 1);
                 Tensor row_id = ids.slice_dim0(row, 1);
@@ -1011,28 +1020,69 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
     return used_graph;
 }
 
+int CudaExecutor::sam_verify_batch_limit(CudaContext& ctx, int cap) const {
+    const auto& cfg = weights_.config();
+    const auto aligned = [](size_t bytes) { return (bytes + 255) & ~size_t{255}; };
+    for (int rows = std::min({cap, ctx.prefill_batch(), MtpDepthController::max_depth + 1}); rows > 1; --rows) {
+        const auto bytes = [&](size_t columns) { return aligned(rows * columns * sizeof(float)); };
+        size_t records = 0;
+        if (!weights_.gdn_layers().empty()) records += aligned(sizeof(int32_t));
+        for (const auto& layer : weights_.gdn_layers()) {
+            const auto& g = layer.cfg;
+            const size_t keys = g.num_k_heads * g.head_k_dim;
+            const size_t values = g.num_v_heads * g.head_v_dim;
+            records += bytes(keys) + bytes(values) + bytes(g.num_v_heads) + bytes(2 * keys + values);
+        }
+        const auto& q4 = cfg.qwen4exp;
+        if (CudaTrunkPolicy::from(cfg).is_layered()) {
+            if (q4.has_ple() && q4.ple_conv_kernel > 1)
+                records += bytes(q4.residual_streams * cfg.dense.hidden_size);
+            records += weights_.qwen4exp().qsa_layer_count * bytes(q4.indexer_key_length);
+        }
+        if (prefill_workspace(ctx, true, rows, records).rows == rows) return rows;
+    }
+    return 1;
+}
+
+Tensor CudaExecutor::allocate_verify_logits(CudaContext& ctx, int rows) const {
+    return cuda_scratch(ctx, {rows, weights_.config().vocab_size});
+}
+
+void CudaExecutor::retain_verified_logits(CudaContext& ctx, const Tensor& rows, int kept_rows) {
+    if (!kept_rows) return;
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(work_.logits.ptr(), rows.slice_dim0(kept_rows - 1, 1).ptr(),
+                                        work_.logits.nbytes(), cudaMemcpyDeviceToDevice, ctx.stream()));
+}
+
 CudaExecutor::Request<CudaExecutor::Verify> CudaExecutor::begin_verify(
-    CudaContext& ctx, bool native_mtp, bool use_graph, int batch_limit, int rope_offset, int kv_end) {
+    CudaContext& ctx, bool native_mtp, bool use_graph, int batch_limit, int rope_offset, int kv_end, bool sam_target) {
+    if ((native_mtp || sam_target) && (batch_limit < 1 || batch_limit > MtpDepthController::max_depth + 1))
+        throw std::invalid_argument("Invalid CUDA speculative batch limit");
     Request<Verify> verify(new Verify, [](Verify* p) { delete p; });
     const auto trunk = CudaTrunkPolicy::from(weights_.config());
     const bool layered = trunk.is_layered();
     verify->rope_offset = rope_offset;
     verify->kv_end = kv_end;
-    verify->enabled = native_mtp && use_graph && !prof_acc().enabled &&
+    verify->native_mtp = native_mtp;
+    verify->sam_target = sam_target;
+    verify->batch_limit = batch_limit;
+    verify->enabled = (native_mtp || sam_target) && use_graph && !prof_acc().enabled &&
         (layered || can_use_cuda_graph() || has_graph_prefix(true) || has_graph_prefix(false));
     // The MTP draft layer is never weight-staged, so its graph is independent of trunk streaming.
     verify->draft_graph_enabled = native_mtp && use_graph && !prof_acc().enabled;
     if (native_mtp) {
         const int seed_cols = trunk.draft_seed_columns(weights_.config().dense.hidden_size);
         verify->mtp_rows = cuda_scratch(ctx, {batch_limit + 1, seed_cols});
-        if (sessions_.recurrent_bytes()) verify->replay.emplace(ctx, weights_.gdn_layers(), batch_limit);
+    }
+    if (native_mtp || sam_target) {
+        if (!weights_.gdn_layers().empty()) verify->replay.emplace(ctx, weights_.gdn_layers(), batch_limit);
         if (layered) verify->layered_replay = make_layered_trunk_replay(ctx, weights_, batch_limit);
     }
     return verify;
 }
 
 bool CudaExecutor::replay_records_active(const Verify& verify) const {
-    return verify.replay.has_value();
+    return verify.replay.has_value() || verify.layered_replay != nullptr;
 }
 
 void CudaExecutor::fold_verified_recurrence(CudaContext& ctx, const Verify& verify, int columns) {

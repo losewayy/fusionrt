@@ -61,6 +61,14 @@ The design that emerges is a single global address space with a small resident t
 
 Benchmarks have to reflect this structure. A realistic suite exercises conversational turns that reuse long prefixes, structured generation that keeps the router concentrated on a few experts, and narrative analysis that spreads activations across the tail. Reporting cold and warm token rates, expert hit rates, and speculative acceptance together exposes regressions that a single average throughput number would hide.)";
 
+constexpr std::string_view kCodeBody = R"CODE(You have finished reviewing a CLI edit. Now emit the write_file tool call with the entire updated src/cli/bench_args.cpp. The response has already started with the tool name, path and opening content quote. Continue the JSON string directly; no reasoning, Markdown or summary.
+
+The approved change is to accept --cache-dir and assign its required value to options.cache_dir alongside --model. BenchArgs already defines cache_dir. Copy all unchanged source, comments, indentation and line breaks exactly. Do not modify any other file.
+
+Existing read_file result (JSON, before the edit):
+{"path":"src/cli/bench_args.cpp","content":"#include \"bench_args.h\"\n#include \"cli_args.h\"\n\n#include <stdexcept>\n#include <string>\n#include <string_view>\n\nnamespace engine::cli {\n\nBenchArgs parse_bench_args(std::span<const std::string_view> args) {\n    BenchArgs options;\n    for (size_t i = 0; i < args.size(); ++i) {\n        const auto option = args[i];\n        if (option == \"--model\") {\n            options.model = require_value(args, i, option);\n        } else if (option == \"--reps\") {\n            options.reps = parse_integer(option, require_value(args, i, option));\n        } else if (option == \"--tokens\") {\n            options.tokens = parse_integer(option, require_value(args, i, option));\n        } else if (option == \"--output\") {\n            options.output = require_value(args, i, option);\n        } else if (option == \"--quiet\") {\n            options.quiet = true;\n        } else {\n            throw std::invalid_argument(\"Unknown bench option: \" + std::string(option));\n        }\n    }\n    if (options.model.empty()) {\n        throw std::invalid_argument(\"Missing --model\");\n    }\n    return options;\n}\n\n}  // namespace engine::cli\n"})CODE";
+constexpr std::string_view kCodeToolPrefix = R"CODE({"name":"write_file","arguments":{"path":"src/cli/bench_args.cpp","content":")CODE";
+
 std::vector<ChatMessage> fixture_messages(RealFixture fixture, size_t approx_chars) {
     std::vector<ChatMessage> messages;
     if (fixture == RealFixture::conv) {
@@ -94,6 +102,7 @@ std::vector<ChatMessage> fixture_messages(RealFixture fixture, size_t approx_cha
         return messages;
     }
     const auto body = expand_real_prompt(fixture, approx_chars);
+    if (fixture == RealFixture::code) return {{"user", body}};
     const std::string instruction = fixture == RealFixture::struct_json
         ? "Emit a serving plan that matches this schema exactly. Keep the JSON valid and do not add prose."
         : "Write a long-form technical analysis of the memory hierarchy implications described below. "
@@ -108,6 +117,7 @@ std::optional<RealFixture> real_fixture_from_name(std::string_view name) {
     if (name == "conv") return RealFixture::conv;
     if (name == "struct" || name == "struct_json") return RealFixture::struct_json;
     if (name == "prose") return RealFixture::prose;
+    if (name == "code") return RealFixture::code;
     return std::nullopt;
 }
 
@@ -116,6 +126,7 @@ std::string_view real_fixture_name(RealFixture fixture) {
         case RealFixture::conv: return "conv";
         case RealFixture::struct_json: return "struct";
         case RealFixture::prose: return "prose";
+        case RealFixture::code: return "code";
     }
     return "conv";
 }
@@ -133,7 +144,7 @@ std::vector<RealFixture> parse_real_fixtures(std::string_view list) {
             const auto fixture = real_fixture_from_name(token);
             if (!fixture)
                 throw std::invalid_argument("Unknown bench-real fixture '" + std::string(token) +
-                                            "' (expected conv, struct or prose)");
+                                            "' (expected conv, struct, prose or code)");
             if (std::find(fixtures.begin(), fixtures.end(), *fixture) == fixtures.end()) fixtures.push_back(*fixture);
         }
         if (comma == std::string_view::npos) break;
@@ -167,6 +178,7 @@ std::string real_fixture_text(RealFixture fixture) {
         case RealFixture::conv: return std::string(kConvBody);
         case RealFixture::struct_json: return std::string(kStructBody);
         case RealFixture::prose: return std::string(kProseBody);
+        case RealFixture::code: return std::string(kCodeBody);
     }
     return {};
 }
@@ -195,9 +207,27 @@ std::vector<int32_t> build_real_prompt(RealFixture fixture, int target_tokens, c
     std::vector<int32_t> ids;
     for (int attempt = 0; attempt < 8; ++attempt) {
         const auto messages = fixture_messages(fixture, chars);
-        ids = tokenizer.encode(tokenizer.format_chat_messages(messages));
+        auto rendered = tokenizer.format_chat_messages(messages);
+        if (fixture == RealFixture::code) {
+            if (tokenizer.token_id("<think>") >= 0 && tokenizer.token_id("</think>") >= 0) {
+                // Some templates open the reasoning block; Qwen4's renderer only opens the assistant turn.
+                if (!rendered.ends_with("<think>\n")) rendered += "<think>\n";
+                rendered += "\n</think>\n\n";
+            }
+            rendered += kCodeToolPrefix;
+        }
+        ids = tokenizer.encode(rendered);
         if (target_tokens <= 0 || static_cast<int>(ids.size()) >= target_tokens) break;
         chars *= 2;
+    }
+    if (fixture == RealFixture::code && target_tokens > 0 && static_cast<int>(ids.size()) > target_tokens) {
+        // Keep the user terminator and assistant prefix when trimming a padded ChatML fixture.
+        const auto end_id = tokenizer.token_id("<|im_end|>");
+        const auto tail = end_id < 0 ? ids.rend() : std::find(ids.rbegin(), ids.rend(), end_id);
+        if (tail != ids.rend()) {
+            const auto keep = std::distance(ids.rbegin(), tail) + 1;
+            if (keep < target_tokens) ids.erase(ids.begin() + (target_tokens - keep), ids.end() - keep);
+        }
     }
     if (target_tokens > 0 && static_cast<int>(ids.size()) > target_tokens)
         ids.resize(static_cast<size_t>(target_tokens));
@@ -214,8 +244,8 @@ std::string RealBenchReport::markdown() const {
     out << "- cuda_graph: " << graph << "\n";
     out << "- load_ms: " << std::fixed << std::setprecision(1) << load_ms << "\n\n";
     out << "| fixture | prompt | tokens | prefill tok/s | cold tok/s | warm tok/s | 2nd prefill ms | "
-           "VRAM hit % | PCIe hit % | CPU fallback % | MTP accept % | tok/window |\n";
-    out << "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n";
+           "VRAM hit % | PCIe hit % | CPU fallback % | draft accept % | tok/window | cold accepted/proposed | warm accepted/proposed |\n";
+    out << "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n";
     for (const auto& run : runs) {
         out << "| " << run.fixture << " | " << run.prompt_kind << " | " << run.prompt_tokens
             << " | " << std::setprecision(2) << run.prefill_tok_s
@@ -226,7 +256,9 @@ std::string RealBenchReport::markdown() const {
             << " | " << run.pcie_hit_pct
             << " | " << run.cpu_fallback_pct
             << " | " << run.mtp_accept_pct
-            << " | " << run.tokens_per_window << " |\n";
+            << " | " << run.tokens_per_window
+            << " | " << run.cold_spec_accepted << '/' << run.cold_spec_proposed
+            << " | " << run.warm_spec_accepted << '/' << run.warm_spec_proposed << " |\n";
     }
     return out.str();
 }
@@ -242,7 +274,7 @@ JsonObject RealBenchReport::json() const {
     };
     JsonArray rows;
     for (const auto& run : runs) {
-        rows.emplace_back(JsonObject{
+        JsonObject row{
             {"fixture", run.fixture},
             {"prompt", run.prompt_kind},
             {"prompt_tokens", run.prompt_tokens},
@@ -259,7 +291,15 @@ JsonObject RealBenchReport::json() const {
             {"mtp_accept_pct", run.mtp_accept_pct},
             {"tokens_per_window", run.tokens_per_window},
             {"cuda_graph", run.graph},
-        });
+            {"cold_spec_proposed", run.cold_spec_proposed}, {"cold_spec_accepted", run.cold_spec_accepted},
+            {"warm_spec_proposed", run.warm_spec_proposed}, {"warm_spec_accepted", run.warm_spec_accepted},
+            {"sam_verify_graph_steps", run.sam_verify_graph_steps},
+        };
+        if (!run.cold_token_ids.empty()) {
+            row["cold_token_ids"] = JsonArray(run.cold_token_ids.begin(), run.cold_token_ids.end());
+            row["warm_token_ids"] = JsonArray(run.warm_token_ids.begin(), run.warm_token_ids.end());
+        }
+        rows.emplace_back(std::move(row));
     }
     root["fixtures"] = std::move(rows);
     return root;
@@ -297,31 +337,47 @@ RealBenchStats measure_real_fixture(CudaContext& ctx, FusionModel& model, const 
     gen.sampling.top_k = 1;
     gen.sampling.repeat_penalty = 1.0f;
     gen.spec_ngram = options.spec_ngram;
+    gen.spec_corpus = options.spec_corpus;
     gen.spec_mtp = options.spec_mtp;
     gen.draft_model = options.draft_model;
     gen.draft_tokens = options.draft_tokens;
     gen.spec_p_min = options.spec_p_min;
     gen.auto_draft_tokens = options.auto_draft_tokens;
+    // An explicit reset makes the first prefill cold. Keep its checkpoint so
+    // the second pass measures a real prefix hit rather than another prefill.
+    gen.reuse_prefix = true;
 
     std::vector<double> cold, warm, second_prefill;
     GenerationStats cold_stats{}, warm_stats{};
+    const auto save_ids = [&](const std::vector<int32_t>& ids, std::vector<int32_t>& output) {
+        if (!options.report_token_ids) return;
+        const auto generated = std::span(ids).subspan(prompt.size());
+        if (!output.empty() && !std::ranges::equal(output, generated))
+            throw std::runtime_error("Greedy token IDs changed between benchmark repetitions");
+        output.assign(generated.begin(), generated.end());
+    };
     for (int rep = 0; rep < stats.repeats; ++rep) {
         model.reset_kv_and_state(ctx);
         GenerationStats cold_run;
-        gen.reuse_prefix = false;
         gen.op_trace = nullptr;
-        (void)model.generate_cuda(ctx, prompt, decode_tokens, options.use_fused, options.graph, &cold_run, false, 0,
-                                  -1, gen);
+        const auto cold_ids = model.generate_cuda(ctx, prompt, decode_tokens, options.use_fused, options.graph,
+                                                  &cold_run, false, 0, -1, gen);
+        save_ids(cold_ids, stats.cold_token_ids);
         cold.push_back(cold_run.decode_tok_per_s);
         cold_stats = cold_run;
 
         GenerationStats warm_run;
-        gen.reuse_prefix = true;
-        (void)model.generate_cuda(ctx, prompt, decode_tokens, options.use_fused, options.graph, &warm_run, false, 0,
-                                  -1, gen);
+        const auto warm_ids = model.generate_cuda(ctx, prompt, decode_tokens, options.use_fused, options.graph,
+                                                  &warm_run, false, 0, -1, gen);
+        save_ids(warm_ids, stats.warm_token_ids);
         warm.push_back(warm_run.decode_tok_per_s);
         second_prefill.push_back(warm_run.prefill_ms);
         warm_stats = warm_run;
+        stats.cold_spec_proposed += cold_run.spec_proposed;
+        stats.cold_spec_accepted += cold_run.spec_accepted;
+        stats.warm_spec_proposed += warm_run.spec_proposed;
+        stats.warm_spec_accepted += warm_run.spec_accepted;
+        stats.sam_verify_graph_steps += cold_run.sam_verify_graph_steps + warm_run.sam_verify_graph_steps;
     }
 
     stats.cold_tok_s = median_of(cold);

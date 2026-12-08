@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <limits>
 
+#include "sam_draft.h"
+
 namespace fusionrt {
 
 inline bool prefix_restore_worthwhile(double restore_ms, double recompute_ms) {
@@ -109,6 +111,123 @@ private:
     Average typical_rewind_;
     uint64_t rounds_ = 0;
     int next_probe_ = 2;
+};
+
+class SamDraftGate {
+public:
+    static constexpr int max_draft = 7;
+    static constexpr int min_match_dynamic = 4;
+    static constexpr int min_match_corpus = 6;
+
+    struct Decision {
+        int width = 0;  // Number of proposals, not including the anchor.
+        double rate = 0;
+        bool probe = false;
+    };
+
+    void advance(int steps = 1) {
+        for (auto& source : sources_) source.cooldown = std::max(0, source.cooldown - steps);
+    }
+    void observe_ar(double ms) { ar_.add(ms); }
+    void observe_lookup(double ms) { lookup_.add(ms); }
+
+    Decision choose(SamDraftMatch match, uint64_t suffix, int limit) const {
+        if (match.match_len < (match.from_corpus ? min_match_corpus : min_match_dynamic) || ar_.mean <= 0) return {};
+        const auto& source = sources_[match.from_corpus];
+        if (source.cooldown && (match.match_len < 8 || suffix == source.failed_suffix)) return {};
+        const auto failed_end = source.failed_probes.begin() + source.failed_count;
+        if (std::find(source.failed_probes.begin(), failed_end, suffix) != failed_end) return {};
+        const auto& bucket = source.buckets[bucket_index(match)];
+        if (bucket.short_probe_failed) return {};
+        const auto cap = std::min({match.draft_len, limit, max_draft});
+        Decision best;
+        double survival = 1, accepted = 0;
+        for (int k = 1; k <= cap; ++k) {
+            survival *= bucket.acceptance[k - 1].mean;
+            accepted += survival;
+            if (verify_[k - 1].mean <= 0 || !bucket.acceptance[0].measured) continue;
+            const double rate = (1 + accepted) / (verify_[k - 1].mean + lookup_.mean);
+            if (rate > minimum_rate() && rate > best.rate) best = {k, rate, false};
+        }
+        const size_t probe_budget = match.match_len <= 5 ? 1 : bucket.probe_suffixes.size();
+        if (cap <= 0 || bucket.probes >= probe_budget ||
+            std::find(bucket.probe_suffixes.begin(), bucket.probe_suffixes.begin() + bucket.probes, suffix) !=
+                bucket.probe_suffixes.begin() + bucket.probes) return best;
+
+        int probe = match.match_len < 8 ? std::min(3, cap) : cap;
+        if (bucket.probes != 0 && probe == bucket.last_probe_width) {
+            // Sample a different width directly; there is no sequential ramp.
+            // Sample the 4-row graph regime after a wider eager probe.
+            if (match.match_len >= 8 && probe > 3) probe = 3;
+            else if (match.match_len < 8 && cap > probe && best.width) probe = cap;
+            else if (probe > 1) probe = (probe + 1) / 2;
+            else return best;
+        }
+        if (probe != best.width && (!best.width || !verify_[probe - 1].measured))
+            return {probe, best.rate, true};
+        return best;
+    }
+
+    void observe_verify(SamDraftMatch match, uint64_t suffix, Decision decision,
+                        int accepted, int checked, double ms) {
+        if (decision.width <= 0 || decision.width > max_draft || !(ms > 0) || !std::isfinite(ms)) return;
+        auto& source = sources_[match.from_corpus];
+        auto& bucket = source.buckets[bucket_index(match)];
+        verify_[decision.width - 1].add(ms);
+        for (int i = 0; i < std::min(checked, decision.width); ++i)
+            bucket.acceptance[i].add(i < accepted ? 1.0 : 0.0);
+        if (decision.probe && bucket.probes < bucket.probe_suffixes.size()) {
+            bucket.probe_suffixes[bucket.probes++] = suffix;
+            bucket.last_probe_width = decision.width;
+        }
+        if (!accepted || (1 + accepted) / (ms + lookup_.mean) <= minimum_rate()) {
+            if (decision.probe && source.failed_count < source.failed_probes.size())
+                source.failed_probes[source.failed_count++] = suffix;
+            if (decision.probe && match.match_len <= 5) bucket.short_probe_failed = true;
+            source.failed_suffix = suffix;
+            source.cooldown = source.next_cooldown;
+            source.next_cooldown = std::min(128, source.next_cooldown * 2);
+        } else {
+            source.cooldown = 0;
+            source.next_cooldown = 32;
+        }
+    }
+
+private:
+    struct Average {
+        double mean = 0;
+        bool measured = false;
+
+        void add(double sample) {
+            if (!std::isfinite(sample) || sample < 0) return;
+            mean = measured ? std::lerp(mean, sample, 0.22) : sample;
+            measured = true;
+        }
+    };
+    struct Bucket {
+        std::array<Average, max_draft> acceptance;
+        std::array<uint64_t, 2> probe_suffixes{};
+        size_t probes = 0;
+        int last_probe_width = 0;
+        bool short_probe_failed = false;
+    };
+    struct Source {
+        std::array<Bucket, 3> buckets{};
+        std::array<uint64_t, 5> failed_probes{};
+        size_t failed_count = 0;
+        uint64_t failed_suffix = 0;
+        int cooldown = 0;
+        int next_cooldown = 32;
+    };
+
+    static size_t bucket_index(SamDraftMatch match) {
+        return match.match_len >= 8 ? 2 : match.match_len >= 6 ? 1 : 0;
+    }
+    double minimum_rate() const { return 1.03 / ar_.mean; }
+
+    Average ar_, lookup_;
+    std::array<Average, max_draft> verify_{};
+    std::array<Source, 2> sources_{};
 };
 
 }  // namespace fusionrt

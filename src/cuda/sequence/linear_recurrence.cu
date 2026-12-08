@@ -817,7 +817,7 @@ __global__ void k_gdn_verify_record(
     }
 }
 
-// Closed-form state fold. StateT parameterizes the single RNE write-back precision.
+// Apply the recorded columns in decode order. StateT controls the write-back precision.
 template <class StateT>
 __global__ void k_gdn_replay_fold(StateT* __restrict__ ssm_state,
                                   const float* __restrict__ khat, const float* __restrict__ delta,
@@ -829,18 +829,18 @@ __global__ void k_gdn_replay_fold(StateT* __restrict__ ssm_state,
     const int m = *commit;
     if (m <= 0) return;
     const int kh = tiled_value_heads ? vh % nk : vh / (nv / nk);
-    float decay[8], suffix[8];
+    float decay[8];
     for (int t = 0; t < m; ++t) decay[t] = alpha[t * nv + vh];
-    suffix[m - 1] = 1.0f;
-    for (int t = m - 2; t >= 0; --t) suffix[t] = suffix[t + 1] * decay[t + 1];
-    const float total = suffix[0] * decay[0];
     StateT* S = ssm_state + static_cast<int64_t>(vh) * dk * dv;
     const float* dcol = delta + vh * dv + j;
     for (int i = 0; i < dk; ++i) {
-        float acc = static_cast<float>(S[i * dv + j]) * total;
+        float acc = static_cast<float>(S[i * dv + j]);
         const float* kcol = khat + kh * dk + i;
-        for (int t = 0; t < m; ++t)
-            acc += dcol[static_cast<int64_t>(t) * nv * dv] * kcol[static_cast<int64_t>(t) * nk * dk] * suffix[t];
+        for (int t = 0; t < m; ++t) {
+            // Decode rounds the decay before the rank-one update's FMA.
+            const float decayed = __fmul_rn(acc, decay[t]);
+            acc = fmaf(kcol[static_cast<int64_t>(t) * nk * dk], dcol[static_cast<int64_t>(t) * nv * dv], decayed);
+        }
         S[i * dv + j] = static_cast<StateT>(acc);
     }
 }

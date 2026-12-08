@@ -35,6 +35,9 @@ inline void test_real_bench_fixtures() {
 
     const auto all = bench::parse_real_fixtures("all");
     require(all.size() == 3, "parse_real_fixtures(all) must return all three fixtures");
+    require(bench::parse_real_fixtures("code") == std::vector{bench::RealFixture::code} &&
+            bench::real_fixture_text(bench::RealFixture::code).find("write_file") != std::string::npos,
+            "code fixture must be an explicit Coding Agent edit workload");
     require(bench::parse_real_fixtures("conv,prose").size() == 2, "comma separated fixture subset");
     require(bench::parse_real_fixtures("conv,conv").size() == 1, "duplicate fixtures must be collapsed");
     require(bench::real_fixture_from_name("struct").has_value(), "struct fixture alias");

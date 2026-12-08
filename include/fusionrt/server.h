@@ -32,6 +32,7 @@ struct ServeSpeculation {
     bool mtp = false;
     float p_min = 0.1f;
     bool auto_draft_tokens = false;
+    std::shared_ptr<const SamDraftIndex> spec_corpus;
 
     const char* mode() const { return mtp ? "mtp" : draft ? "draft" : ngram > 0 ? "ngram" : "none"; }
     bool enabled() const { return mtp || draft || ngram > 0; }
@@ -47,6 +48,7 @@ struct ServeSpeculation {
         }
         if (embeds.empty()) {
             options.spec_ngram = ngram;
+            if (ngram > 0) options.spec_corpus = spec_corpus;
             options.draft_model = draft;
         }
         return options;

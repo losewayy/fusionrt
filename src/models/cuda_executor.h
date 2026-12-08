@@ -80,10 +80,13 @@ public:
     void reset_decode_batch_workspace() { decode_batch_.reset(); }
 
     Request<Verify> begin_verify(CudaContext&, bool native_mtp, bool graph, int batch_limit,
-                                 int rope_offset = 0, int kv_end = 0);
+                                 int rope_offset = 0, int kv_end = 0, bool sam_target = false);
+    int sam_verify_batch_limit(CudaContext&, int cap) const;
+    Tensor allocate_verify_logits(CudaContext&, int rows) const;
+    void retain_verified_logits(CudaContext&, const Tensor&, int kept_rows);
     bool verify_cuda(CudaContext&, const std::vector<int32_t>&, int pos, bool fused,
                      std::vector<float>&, std::vector<int32_t>&, bool greedy, bool retain_last_logits,
-                     Verify* = nullptr);
+                     Verify* = nullptr, const Tensor* caller_logits = nullptr);
     // ReplaySSM: verify left the recurrent state untouched; fold the accepted prefix.
     bool replay_records_active(const Verify&) const;
     void fold_verified_recurrence(CudaContext&, const Verify&, int columns);

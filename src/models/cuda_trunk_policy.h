@@ -43,7 +43,7 @@ void execute_layered_trunk(CudaContext&, const CudaModelWeights&, CudaSessionMan
     int rows, int start_pos, bool fused, bool compute_logits, bool all_logits,
     bool verify, float* draft_seed, GdnReplay*, CudaTrunkReplay*, LayerTrace*,
     bool use_graph, bool reuse_embedding_scratch = false,
-    const int* pos_dev = nullptr, const int* kv_len_dev = nullptr);
+    const int* pos_dev = nullptr, const int* kv_len_dev = nullptr, int sam_graph_kv_end = 0);
 
 void append_layered_draft_kv(CudaContext&, const CudaModelWeights&, CudaSessionManager&,
     const Tensor& ids, const float* seed, int position, int rows, bool zero_first,

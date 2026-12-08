@@ -1,4 +1,5 @@
 #include "test_support.h"
+#include "test_sam_draft_support.h"
 #include "test_host_budget_and_gdn_bf16.h"
 #include "test_moe_route_heat.h"
 #include "../src/core/spec_cost.h"
@@ -1882,33 +1883,37 @@ void test_stage7a_speculative() {
             GenerationOptions options;
             options.spec_ngram = 4;
             GenerationStats stats;
+            const ScopedSamCosts fixed_costs;
+            const auto prefix = std::span(baseline).first(prompt.size() + 1);
+            const std::array<int32_t, 3> continuation{baseline[prompt.size() + 1],
+                (baseline[prompt.size() + 2] + 1) % cfg.vocab_size, 0};
+            options.spec_corpus = sam_fixture(prefix, continuation);
             const auto actual = target.generate_cuda(ctx, prompt, steps, true, true, &stats, false, 0, -1, options);
-            bool exercised_rejection = stats.spec_accepted < stats.spec_proposed;
-            if (actual != baseline || stats.spec_proposed == 0) {
-                throw std::runtime_error(std::string(arch) + " prompt lookup must match greedy IDs and emit proposals");
-            }
-            if (!exercised_rejection) {
-                for (uint64_t s = 506; s < 520 && !exercised_rejection; ++s) {
-                    FusionModel probe(cfg);
-                    probe.init_synthetic(ctx, s);
-                    const auto ref = probe.generate_cuda(ctx, prompt, steps, true, true);
-                    GenerationStats rstats;
-                    const auto got = probe.generate_cuda(ctx, prompt, steps, true, true, &rstats, false, 0, -1, options);
-                    if (got != ref) {
-                        throw std::runtime_error(std::string(arch) + " prompt lookup must match greedy IDs");
-                    }
-                    exercised_rejection = rstats.spec_proposed > 0 && rstats.spec_accepted < rstats.spec_proposed;
-                }
-            }
-            if (!exercised_rejection) {
-                throw std::runtime_error(std::string(arch) + " prompt lookup must exercise rejection and match greedy IDs");
-            }
+            if (actual != baseline || stats.spec_accepted == 0 || stats.spec_accepted >= stats.spec_proposed ||
+                stats.sam_verify_graph_steps == 0)
+                throw std::runtime_error(std::string(arch) + " SAM graph must exercise partial rejection and match greedy IDs");
+
+            options.reuse_prefix = true;
+            const int first_steps = 3;
+            const auto first_turn = target.generate_cuda(ctx, prompt, first_steps, true, true, &stats, false, 0, -1, options);
+            if (!stats.spec_proposed || !std::ranges::equal(first_turn, std::span(baseline).first(first_turn.size())))
+                throw std::runtime_error("SAM prefix fixture did not verify the first turn");
+            const auto kept = std::span(first_turn).first(first_turn.size() - 1);
+            const std::vector<int32_t> next_turn(kept.begin(), kept.end());
+            GenerationOptions reuse_options;
+            reuse_options.reuse_prefix = true;
+            const auto resumed = target.generate_cuda(ctx, next_turn, steps - first_steps + 1, true, true,
+                                                       &stats, false, 0, -1, reuse_options);
+            if (resumed != baseline || stats.prefilled_tokens > 1)
+                throw std::runtime_error("SAM retained the wrong prefix state or final logits");
+            target.reset_kv_and_state(ctx);
 
             auto draft_cfg = cfg;
             draft_cfg.dense.max_seq_len = static_cast<int>(prompt.size()) + 8;
             FusionModel draft(draft_cfg);
             draft.init_synthetic(ctx, 505);
             options.spec_ngram = 0;
+            options.spec_corpus.reset();
             options.draft_model = &draft;
             options.reuse_prefix = true;
             const auto run = [&](const std::vector<int32_t>& ids) {
@@ -2008,6 +2013,8 @@ void test_review_speculation() {
         throw std::runtime_error("Unfused draft verification changed quantized decode");
     options.draft_model = nullptr;
     options.spec_ngram = 4;
+    const ScopedSamCosts fixed_costs;
+    options.spec_corpus = sam_fixture(std::span(baseline).first(valid.size() + 1), std::array<int32_t, 4>{});
     reject_invalid();
     if (target.generate_cuda(ctx, valid, 10, false, false, &stats, false, 0, -1, options) != baseline ||
         stats.spec_proposed == 0)
@@ -2035,6 +2042,8 @@ void test_review_speculation() {
     ctx.set_prefill_batch(2);
     arena.alloc(arena.capacity() - arena.used() - 96 * 1024);
     const auto ordinary = wide.generate_cuda(ctx, valid, 4, true, false);
+    options.spec_corpus = sam_fixture(std::span(ordinary).first(valid.size() + 1),
+                                      std::span(ordinary).subspan(valid.size() + 1));
     options.json_constraint = nullptr;
     if (wide.prefill_batch_limit(ctx) != 2 || wide.prefill_batch_limit(ctx, true) != 1 ||
         wide.generate_cuda(ctx, valid, 4, true, false, &stats, false, 0, -1, options) != ordinary ||

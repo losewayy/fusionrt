@@ -7,7 +7,7 @@
 #include "fusionrt/cuda_kernels.h"
 #include "../core/moe_route_trace.h"
 #include "../core/spec_cost.h"
-#include "../core/ngram_draft.h"
+#include "sam_draft_runtime.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include <algorithm>
@@ -93,6 +93,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         throw std::invalid_argument("JSON constraint vocabulary does not match model");
     if (options.think_close_id >= 0) validate_token_id(options.think_close_id, 0, cfg_.vocab_size);
     const bool native_mtp = options.spec_mtp;
+    const bool sam_enabled = options.spec_ngram > 0;
     const bool auto_mtp_depth = native_mtp && (options.auto_draft_tokens || options.draft_tokens == 0);
     if (native_mtp && (!std::isfinite(options.spec_p_min) || options.spec_p_min < 0.f || options.spec_p_min > 1.f))
         throw std::invalid_argument("MTP draft probability cutoff must be in [0, 1]");
@@ -125,7 +126,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         DraftFallback::kv_capacity : DraftFallback::context_limit;
     auto draft_fallback = draft && prompt_len >= draft_end ? draft_limit : DraftFallback::none;
     const bool draft_eligible = !draft || (draft_fallback == DraftFallback::none && max_new_tokens > 2);
-    const int batch_limit = modes > 0 && draft_eligible && max_new_tokens > 1
+    const int batch_limit = sam_enabled && max_new_tokens > 1
+        ? executor_->sam_verify_batch_limit(ctx, std::min({options.spec_ngram, SamDraftGate::max_draft, max_new_tokens - 1}) + 1)
+        : modes > 0 && draft_eligible && max_new_tokens > 1
         ? std::min(prefill_batch_limit(ctx, true), native_mtp ? MtpDepthController::max_depth + 1 : cfg_.dense.max_seq_len) : 1;
     bool speculative = batch_limit >= 2;
     if (speculative && options.op_trace) {
@@ -298,6 +301,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     const int mtp_prefilled = native_mtp && speculative ? prefilled : 0;
     int gen_count = 0;
     int spec_proposed = 0, spec_accepted = 0;
+    int sam_verify_graph_steps = 0;
     GenerationStats mtp_stats;
     bool in_thought = !json && options.open_thought && options.thinking_budget > 0 && options.think_close_id >= 0;
     int thinking_tokens = 0;
@@ -324,9 +328,10 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         return gen_count < max_new_tokens && !(json && (grammar.sealed() || json->is_end(token)));
     };
     auto td0 = std::chrono::high_resolution_clock::now();
-    if (!speculative && greedy && use_graph && executor_->can_use_cuda_graph() && !options.on_token && !options.cancel &&
+    const bool device_ar = greedy && use_graph && executor_->can_use_cuda_graph() && !options.on_token && !options.cancel &&
         stop_eos_id < 0 && !in_thought && max_new_tokens > 1 &&
-        static_cast<int64_t>(pos) + max_new_tokens <= executor_->token_history_capacity()) {
+        static_cast<int64_t>(pos) + max_new_tokens <= executor_->token_history_capacity();
+    if (!speculative && device_ar) {
         // Graph replay feeds the next greedy step and records IDs on the device.
         executor_->clear_invalid_token(ctx);
         int first_pos = pos;
@@ -379,7 +384,12 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     } else {
         auto& spec_arena = ctx.scratch_arena();
         auto restore = spec_arena.scoped_rewind();
-        auto verify = executor_->begin_verify(ctx, native_mtp, use_graph, batch_limit, rope_offset, kv_end);
+        CudaExecutor::Request<CudaExecutor::Verify> verify{nullptr, nullptr};
+        if (native_mtp) verify = executor_->begin_verify(ctx, true, use_graph, batch_limit, rope_offset, kv_end);
+        size_t sam_replay_bytes = 0;
+        std::optional<SamDraftRuntime> sam;
+        if (sam_enabled) sam.emplace(options.spec_corpus);
+        if (sam && device_ar) executor_->clear_invalid_token(ctx);
         const bool profile_verify = native_mtp && std::getenv("FUSIONRT_MTP_PROFILE");
         const bool time_verify = profile_verify || auto_mtp_depth;
         MtpDepthController depth_controller;
@@ -393,7 +403,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         const size_t draft_ssm = draft_sessions ? draft_sessions->recurrent_bytes() : 0;
         // ReplaySSM verify never mutates the target state, so no snapshot is needed.
         const bool replay_records = native_mtp && executor_->replay_records_active(*verify);
-        const size_t target_ssm = replay_records ? 0 : sessions_->recurrent_bytes();
+        const size_t target_ssm = replay_records || sam ? 0 : sessions_->recurrent_bytes();
         CudaArena snapshots;
         void* target_snapshot = nullptr;
         void* draft_snapshot = nullptr;
@@ -418,16 +428,13 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             [](const auto& ml) { return ml.cfg.gpu_resident_experts < ml.cfg.num_experts; });
         const int auto_cap = (native_mtp && partial_offload) ? 3 : MtpDepthController::max_depth;
         const int draft_cap = options.draft_tokens > 0 ? options.draft_tokens : auto_cap;
-        int ngram_depth = 1, ngram_misses = 0, ngram_pause = 0;
         bool pending_on_device = greedy, reset_decode_position = true;
         bool running = max_new_tokens > 0 && emit(next_tok);
         while (running && !cancelled()) {
             const int remaining = max_new_tokens - gen_count;
             const int start = pos;
-            const bool ngram_probe = options.spec_ngram > 0 && ngram_pause == 0;
-            if (ngram_pause > 0) --ngram_pause;
             int limit = std::min({remaining - 1, batch_limit - 1, (draft || native_mtp) ? draft_cap :
-                                  ngram_probe ? ngram_depth : 0});
+                                  sam ? options.spec_ngram : 0});
             if (in_thought) limit = std::min(limit, std::max(0, options.thinking_budget - thinking_tokens - 1));
             if (auto_mtp_depth) limit = depth_controller.choose_depth(limit);
             input.assign(1, tokens.back());
@@ -511,18 +518,34 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     input.push_back(proposal);
                     ++mtp_stats.mtp_proposed_by_depth[i];
                 }
-            } else if (ngram_probe && limit > 0) {
-                lookup_draft(tokens, limit, input, options.cancel);
+            } else if (sam) {
+                sam->propose(tokens, limit, input, options.cancel);
             }
             if (cancelled()) break;
             const int proposed = static_cast<int>(input.size()) - 1;
             if (proposed == 0 && !native_mtp) {
-                if (ngram_probe && limit > 0 && ++ngram_misses >= 3) {
-                    ngram_pause = 8;
-                    ngram_misses = 0;
-                }
+                const auto ar_start = sam ? SamDraftRuntime::Clock::now() : SamDraftRuntime::Clock::time_point{};
                 if (!pending_on_device) {
                     executor_->set_token(ctx, input.data());
+                }
+                if (sam && device_ar) {
+                    // Keep the target's GPU-only decode between SAM checks; do not
+                    // replace its batched D2H with one synchronization per token.
+                    const int steps = std::min(remaining, 8);
+                    for (int i = 0; i < steps; ++i) {
+                        decode(reset_decode_position);
+                        reset_decode_position = false;
+                        if (!used_cuda_graph) executor_->store_token_history(ctx, pos);
+                    }
+                    std::array<int32_t, 8> ids{};
+                    const auto produced = std::span(ids).first(steps);
+                    executor_->download_token_history(ctx, start + 1, produced, true);
+                    if (std::find(produced.begin(), produced.end(), -1) != produced.end())
+                        throw std::runtime_error("Sampling found no selectable logits");
+                    sam->observe_ar(ar_start, steps);
+                    for (auto id : produced) running = emit(id);
+                    pending_on_device = true;
+                    continue;
                 }
                 decode(reset_decode_position);
                 reset_decode_position = false;
@@ -532,25 +555,41 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 } else {
                     pending_on_device = greedy;
                     if (greedy) next_tok = executor_->download_argmax(ctx);
+                    else if (sam && gpu_topk) next_tok = executor_->sample_topk_gpu(ctx, options.sampling, rng);
                     else {
                         auto host = ctx.download(executor_->logits());
+                        if (sam) weights_->finish_moe_async_step(ctx, false);
                         next_tok = sample_cpu(host.data<float>(), remaining);
                     }
                 }
+                if (sam && !should_force_think_close()) sam->observe_ar(ar_start);
                 running = emit(next_tok);
                 continue;
             }
 
             spec_proposed += proposed;
             if (proposed > 0 && target_snapshot) sessions_->save_recurrent(ctx, target_snapshot);
-            const auto verify_start = time_verify ? std::chrono::steady_clock::now() :
+            const auto verify_start = time_verify || sam ? std::chrono::steady_clock::now() :
                                                    std::chrono::steady_clock::time_point{};
+            if (sam && !verify) {
+                // Replay records are overwritten on every verify, so leave their
+                // addresses available to ordinary decode between verify rounds.
+                // This preserves the AR graph's scratch layout after rejection.
+                const auto offset = spec_arena.used();
+                auto reserve = spec_arena.scoped_rewind();
+                verify = executor_->begin_verify(ctx, false, use_graph, batch_limit, rope_offset, kv_end, true);
+                sam_replay_bytes = spec_arena.used() - offset;
+            }
+            auto round_scratch = spec_arena.scoped_rewind();
+            if (sam_replay_bytes) spec_arena.alloc(sam_replay_bytes, 1);
+            const auto retained_rows = sam && reuse ? executor_->allocate_verify_logits(ctx, proposed + 1) : Tensor{};
             const bool verify_used_graph = executor_->verify_cuda(ctx, input, start, use_fused, rows, row_ids, greedy,
                             reuse && !native_mtp && target_snapshot,
-                            native_mtp ? verify.get() : nullptr);
+                             verify.get(), retained_rows.data ? &retained_rows : nullptr);
             if (verify_used_graph) {
                 used_cuda_graph = true;
-                ++mtp_stats.mtp_verify_graph_steps;
+                if (native_mtp) ++mtp_stats.mtp_verify_graph_steps;
+                else if (sam) ++sam_verify_graph_steps;
             }
             if (time_verify) {
                 const double ms = std::chrono::duration<double, std::milli>(
@@ -569,7 +608,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             }
             pending_on_device = false;
             reset_decode_position = true;
-            int accepted_count = 0;
+            int accepted_count = 0, checked_count = 0;
             for (int i = 0; i <= proposed; ++i) {
                 const bool bonus = i == proposed;
                 if (bonus && should_force_think_close()) {
@@ -590,6 +629,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 const bool accepted = !bonus && next_tok == input[i + 1];
                 spec_accepted += accepted;
                 accepted_count += accepted;
+                checked_count += !bonus;
                 if (native_mtp && !bonus) {
                     ++mtp_stats.mtp_checked_by_depth[i];
                     mtp_stats.mtp_accepted_by_depth[i] += accepted;
@@ -598,19 +638,10 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 running = emit(next_tok);
                 if (!accepted || !running) break;
             }
-            if (ngram_probe) {
-                if (accepted_count == proposed) {
-                    ngram_misses = 0;
-                    if (proposed == ngram_depth && ngram_depth < options.spec_ngram) ++ngram_depth;
-                } else {
-                    ngram_depth = std::max(1, accepted_count);
-                    ngram_pause = accepted_count == 0 ? 8 : 0;
-                    ngram_misses = 0;
-                }
-            }
             // The last emitted token is pending. Only earlier tokens belong to the live KV/SSM prefix.
             const int kept = start_pos + static_cast<int>(tokens.size()) - 1;
-            if (replay_records && proposed > 0)
+            if (retained_rows.data) executor_->retain_verified_logits(ctx, retained_rows, kept - start);
+            if ((replay_records || sam) && proposed > 0)
                 executor_->fold_verified_recurrence(ctx, *verify, kept - start);
             if (cancelled()) break;
             pos = start + proposed + 1;
@@ -641,6 +672,10 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     draft_pos = start;
                     while (draft_pos < kept && !cancelled()) draft_step(&tokens[draft_pos], false);
                 } else draft_pos = kept;
+            }
+            if (sam) {
+                ctx.synchronize();
+                sam->observe_verify(verify_start, accepted_count, checked_count);
             }
         }
         ctx.synchronize();
@@ -682,6 +717,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         stats->prefilled_tokens = prefilled;
         stats->spec_proposed = spec_proposed;
         stats->spec_accepted = spec_accepted;
+        stats->sam_verify_graph_steps = sam_verify_graph_steps;
         stats->mtp_proposed_by_depth = mtp_stats.mtp_proposed_by_depth;
         stats->mtp_accepted_by_depth = mtp_stats.mtp_accepted_by_depth;
         stats->mtp_checked_by_depth = mtp_stats.mtp_checked_by_depth;
@@ -699,7 +735,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         stats->used_cuda_graph = used_cuda_graph;
         stats->cancelled = cancelled();
         stats->json_complete = json && grammar.complete();
-        stats->speculative_active = speculative;
+        stats->speculative_active = speculative && (!sam_enabled || spec_proposed > 0);
         stats->prefill_ms = prefill_ms;
         stats->decode_ms = decode_ms;
         stats->prefill_tok_per_s = (prefill_ms > 0.0) ? (static_cast<double>(prefilled) * 1000.0 / prefill_ms) : 0.0;

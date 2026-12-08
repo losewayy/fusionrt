@@ -6,10 +6,10 @@
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace fusionrt::test {
 
-// ReplaySSM differential: read-only width-W verify + closed-form fold of a random
+// ReplaySSM differential: read-only width-W verify + ordered fold of a random
 // committed prefix m in [0, W] against the production per-token decode baseline.
 void test_gdn_replay(CudaContext& ctx) {
-    std::cout << "Testing ReplaySSM verify records and closed-form fold...\n";
+    std::cout << "Testing ReplaySSM verify records and ordered fold...\n";
     std::mt19937_64 rng(20260207);
     struct Cfg { int nk, nv, dk, dv; bool tiled; };
     const Cfg cfgs[] = {{2, 4, 64, 64, true}, {2, 4, 64, 64, false},
@@ -117,6 +117,29 @@ void test_gdn_replay(CudaContext& ctx) {
                 if (std::memcmp(h_cs_fold.data<float>(), h_cs0.data<float>(), h_cs0.desc.numel() * sizeof(float)) != 0 ||
                     std::memcmp(h_ss_fold.data<float>(), h_ss0.data<float>(), h_ss0.desc.numel() * sizeof(float)) != 0)
                     throw std::runtime_error(tag + ": m=0 fold was not a strict no-op");
+            } else {
+                // Isolate the commit arithmetic from verify's projections and
+                // reductions: equal records must produce exactly the ordered update.
+                const auto& record = replay.layers.front();
+                const auto keys = ctx.download(record.khat);
+                const auto deltas = ctx.download(record.delta);
+                const auto alphas = ctx.download(record.alpha);
+                for (int vh = 0; vh < nv; ++vh) {
+                    const int kh = cfg.tiled ? vh % nk : vh / (nv / nk);
+                    for (int k = 0; k < dk; ++k) {
+                        for (int v = 0; v < dv; ++v) {
+                            const int i = (vh * dk + k) * dv + v;
+                            float expected = h_ss0.data<float>()[i];
+                            for (int t = 0; t < m; ++t) {
+                                expected = std::fma(keys.data<float>()[t * q_dim + kh * dk + k],
+                                    deltas.data<float>()[t * v_dim + vh * dv + v],
+                                    expected * alphas.data<float>()[t * nv + vh]);
+                            }
+                            if (h_ss_fold.data<float>()[i] != expected)
+                                throw std::runtime_error(tag + ": recurrence did not match ordered decode updates");
+                        }
+                    }
+                }
             }
             expect_close(std::vector<float>(h_cs_fold.data<float>(), h_cs_fold.data<float>() + conv_dim * 3),
                          std::vector<double>(base_cs_at_m.begin(), base_cs_at_m.end()), 1e-4, 1e-4, tag + " conv");

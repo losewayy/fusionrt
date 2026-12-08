@@ -24,6 +24,10 @@ int main(int argc, char** argv) {
     std::cout << std::unitbuf;
     try {
         if (argc > 1) {
+            if (argc == 2 && std::string_view(argv[1]) == "--sam-micro") {
+                micro_sam_draft();
+                return 0;
+            }
             if (argc == 2 && std::string_view(argv[1]) == "--tier3-ngram") {
                 test_tier3_ngram();
                 std::cout << "\nTIER 3 N-GRAM TESTS PASSED!\n";
@@ -89,6 +93,7 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("Unknown test option");
         }
         test_quant_and_io();
+        test_sam_draft();
         test_wave1_inputs();
         test_gdn_loader_shapes();
         test_safetensors_moe_attention();

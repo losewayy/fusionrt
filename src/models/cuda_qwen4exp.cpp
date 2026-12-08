@@ -145,12 +145,10 @@ void run_hc_mix(CudaContext& ctx, float* res_hc,
     const int hc_dim = hc * H;
     const auto& down = w_down_inject.data ? w_down_inject : w_down;
     const bool combined = w_down_inject.data && inject_out;
-    // A short verification window represents independent Decode rows. Use
-    // the same Q8_1 rounding and GEMV reductions before the recurrent layer.
-    const bool decode_rows = M == 1 || (verify && M >= 2 && M <= 4);
+    const bool decode = M == 1;
     const bool prefill = !verify && M >= std::max(16, ctx.mmq_crossover_m());
     if (path == HcMixPath::Trunk && use_fused && ctx.info().sm_major >= 8 &&
-        (decode_rows || prefill) && hc == 4 && H % 64 == 0 && hc_lr == 256 &&
+        (decode || prefill) && hc == 4 && H % 64 == 0 && hc_lr == 256 &&
         down.dtype == DType::Q8_A && w_up.dtype == DType::Q8_A &&
         !down.hadamard_block && !w_up.hadamard_block &&
         (combined || (!w_down_inject.data && !w_inject.data && !inject_out))) {
@@ -167,33 +165,21 @@ void run_hc_mix(CudaContext& ctx, float* res_hc,
             });
             pp_inner_time(g_pp_inner.hc_down, stream, [&]() {
                 const int channels = hc_lr + (combined ? hc : 0);
-                if (decode_rows) {
-                    const auto* packed = static_cast<const BlockQ8_1*>(input);
-                    for (int row = 0; row < M; ++row) {
-                        const auto index = static_cast<size_t>(row);
-                        cuda_ops::gemv_q8_a_q8_1(packed + index * (hc_dim / 32), down.ptr(),
-                            raw_down.ptr<float>() + index * channels, channels, hc_dim,
-                            stream, ctx.preferred_gemv_geometry());
-                    }
+                if (decode) {
+                    cuda_ops::gemv_q8_a_q8_1(input, down.ptr(), raw_down.ptr<float>(), channels, hc_dim,
+                                             stream, ctx.preferred_gemv_geometry());
                 } else {
                     cuda_ops::mmq_tuned_q8_1(input, down.ptr(), down.dtype, raw_down.ptr<float>(),
                                             M, channels, hc_dim, stream, ctx.cost_hardware(), &arena);
                 }
                 cuda_ops::hc_scale_silu_pack_q8_1(raw_down.ptr<float>(), low, inject_out, M, hc, hc_lr,
-                                                   decode_rows, stream);
+                                                   decode, stream);
             });
         }
         const cuda_ops::HcReadRows rows{res_hc, w_norm.ptr<float>(), inverse.ptr<float>()};
         pp_inner_time(g_pp_inner.hc_up, stream, [&]() {
-            if (decode_rows) {
-                const auto* packed = static_cast<const BlockQ8_1*>(low);
-                for (int row = 0; row < M; ++row) {
-                    const auto index = static_cast<size_t>(row);
-                    const cuda_ops::HcReadRows input{res_hc + index * hc_dim, rows.norm,
-                                                     rows.inverse_rms + index * hc};
-                    cuda_ops::hc_up_gemv_q8_a(packed + index * (hc_lr / 32), w_up.ptr(),
-                                              input, mixed_out + index * H, H, stream);
-                }
+            if (decode) {
+                cuda_ops::hc_up_gemv_q8_a(low, w_up.ptr(), rows, mixed_out, H, stream);
             } else {
                 cuda_ops::hc_up_mmq_q8_a(low, w_up.ptr(), rows, mixed_out, M, H, stream);
             }
@@ -671,11 +657,11 @@ void Qwen4ExpReplay::fold(CudaContext& ctx, const CudaModelWeights& weights,
     if (ple_norm_record.data && state.ple_conv_state.data) {
         const int hist = (q4.ple_conv_kernel - 1) * q4.ple_ngram_size;
         advance_ple_conv_state(ctx, state.ple_conv_state, ple_norm_record.ptr<float>(), columns, hc_dim, hist);
-        if (!tokens.empty()) {
-            const int take = std::min(columns, static_cast<int>(tokens.size()));
-            update_ple_prev_tokens(state.ple_prev_tokens, std::span<const int32_t>(tokens.data(), take),
-                                   q4.ple_ngram_size - 1);
-        }
+    }
+    if (q4.has_ple() && !tokens.empty()) {
+        const int take = std::min(columns, static_cast<int>(tokens.size()));
+        update_ple_prev_tokens(state.ple_prev_tokens, std::span<const int32_t>(tokens.data(), take),
+                               q4.ple_ngram_size - 1);
     }
     const int rot_dim = cfg.dense.rotary_dims();
     for (int il = 0; il < cfg.num_layers; ++il) {
@@ -698,7 +684,8 @@ void execute_qwen4exp_trunk_cuda(
     bool verify, float* nextn_out,
     GdnReplay* gdn_replay, Qwen4ExpReplay* q4_replay,
     LayerTrace* layer_trace, bool use_graph, bool reuse_embedding_scratch,
-    const int* pos_dev, const int* kv_len_dev) {
+    const int* pos_dev, const int* kv_len_dev,
+    const CudaSessionManager* verify_sessions, int verify_kv_end) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const auto& cfg = weights.config();
@@ -926,10 +913,16 @@ void execute_qwen4exp_trunk_cuda(
         if (!slot) slot = std::make_unique<CudaGraphExec>();
         if (!slot->valid()) {
             try {
+                if (verify_sessions) verify_sessions->require_cuda_graph_headroom(ctx, *slot, start_pos, verify_kv_end);
                 slot->capture(stream, fn);
             } catch (...) {
                 gc->capture_failed = true;
-                gc->reset();
+                // Continue this traversal eagerly with the same segment boundaries.
+                // Later layers still index the slot vectors for this invocation.
+                for (auto& graph : gc->pre_attn) graph.reset();
+                for (auto& graph : gc->qsa_post_attn) graph.reset();
+                for (auto& graph : gc->fused_segments) graph.reset();
+                gc->tail.reset();
                 fn();
                 return;
             }
@@ -1528,11 +1521,11 @@ void execute_layered_trunk(CudaContext& ctx, const CudaModelWeights& weights, Cu
     const Tensor& embeddings, std::span<const int32_t> host_tokens, Tensor& logits,
     int rows, int start_pos, bool fused, bool compute_logits, bool all_logits,
     bool verify, float* draft_seed, GdnReplay* gdn, CudaTrunkReplay* replay, LayerTrace* trace,
-    bool use_graph, bool reuse_embedding_scratch, const int* pos_dev, const int* kv_len_dev) {
+    bool use_graph, bool reuse_embedding_scratch, const int* pos_dev, const int* kv_len_dev, int sam_graph_kv_end) {
     execute_qwen4exp_trunk_cuda(ctx, weights, sessions.qwen4exp_state(), sessions.kv(), sessions.gdn(),
         embeddings, host_tokens, logits, rows, start_pos, fused, compute_logits, all_logits, verify,
         draft_seed, gdn, replay ? &replay->records : nullptr, trace, use_graph, reuse_embedding_scratch,
-        pos_dev, kv_len_dev);
+        pos_dev, kv_len_dev, sam_graph_kv_end > 0 ? &sessions : nullptr, sam_graph_kv_end);
 }
 
 void append_layered_draft_kv(CudaContext& ctx, const CudaModelWeights& weights, CudaSessionManager& sessions,

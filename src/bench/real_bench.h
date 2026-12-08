@@ -19,11 +19,11 @@ namespace fusionrt::bench {
 // Built-in realistic prompt fixtures. They target the three decode regimes a
 // serving deployment actually sees: multi-turn technical dialogue, structured
 // JSON/code emission, and long-form narrative analysis.
-enum class RealFixture { conv, struct_json, prose };
+enum class RealFixture { conv, struct_json, prose, code };
 
 std::optional<RealFixture> real_fixture_from_name(std::string_view name);
 std::string_view real_fixture_name(RealFixture fixture);
-// Accepts "all" or a comma separated subset ("conv,struct,prose").
+// "all" preserves conv, struct and prose. Select code explicitly.
 std::vector<RealFixture> parse_real_fixtures(std::string_view list);
 // Accepts "0" (natural length) or a comma separated token length list.
 std::vector<int> parse_prefill_lengths(std::string_view list);
@@ -56,6 +56,10 @@ struct RealBenchStats {
     double mtp_accept_pct = 0.0;
     double tokens_per_window = 0.0;  // decode tokens between MoE window spills
     bool graph = false;
+    int64_t cold_spec_proposed = 0, cold_spec_accepted = 0;
+    int64_t warm_spec_proposed = 0, warm_spec_accepted = 0;
+    int64_t sam_verify_graph_steps = 0;
+    std::vector<int32_t> cold_token_ids, warm_token_ids;
 };
 
 struct RealBenchReport {
@@ -84,6 +88,8 @@ struct RealBenchMeasureOptions {
     int draft_tokens = 4;
     float spec_p_min = 0.1f;
     FusionModel* draft_model = nullptr;
+    std::shared_ptr<const SamDraftIndex> spec_corpus;
+    bool report_token_ids = false;
 };
 
 // Runs cold and warm passes for one fixture prompt. `base` carries the

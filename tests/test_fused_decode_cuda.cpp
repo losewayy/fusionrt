@@ -339,6 +339,59 @@ void test_executor(CudaContext& ctx, DType weights_dtype, int width) {
     require(ctx.mmq_crossover_m() == 4, "Independent decode changed the prefill crossover");
     for (auto row : requests) sessions.release_lease(row.slot, false);
 }
+
+void test_sam_verify_decode_math(CudaContext& ctx) {
+    HybridModelConfig cfg;
+    cfg.num_layers = 2;
+    cfg.vocab_size = 128;
+    cfg.dense.hidden_size = 256;
+    cfg.dense.intermediate_size = 512;
+    cfg.dense.num_attention_heads = 4;
+    cfg.dense.num_key_value_heads = 1;
+    cfg.dense.head_dim = 64;
+    cfg.dense.max_seq_len = 3 * kKvPageTokens;
+    cfg.dense.weight_dtype = DType::Q4_0;
+    ctx.set_kv_dtype(DType::F16);
+    FusionModel model(cfg);
+    model.init_synthetic(ctx, 307);
+    auto& executor = CudaReviewTestAccess::executor(model);
+    auto& sessions = CudaReviewTestAccess::sessions(model);
+    constexpr int prefix = kKvPageTokens - 2, rows = 4, kept = 2;
+    const std::vector<int32_t> proposals{17, 31, 19, 22};
+    std::vector<int32_t> prompt(prefix);
+    for (int i = 0; i < prefix; ++i) prompt[i] = (3 * i + 11) % cfg.vocab_size;
+    const auto prepare = [&] {
+        sessions.reset_kv_and_state(ctx);
+        executor.execute_prefill_chunks(ctx, prompt.data(), prefix, 0, true, nullptr, nullptr, false);
+    };
+    prepare();
+    auto decode = executor.begin_decode(true);
+    std::array<HostTensor, rows> reference;
+    for (int i = 0; i < rows; ++i) {
+        executor.decode(ctx, *decode, prefix + i, false, false, true, &proposals[i]);
+        reference[i] = ctx.download(executor.logits());
+    }
+    const auto reference_kv = download_live_kv(ctx, sessions, prefix + rows);
+    for (bool graph : {false, true}) {
+        prepare();
+        auto scope = ctx.scratch_arena().scoped_rewind();
+        auto verify = executor.begin_verify(ctx, false, graph, rows, 0, prefix + rows, true);
+        std::vector<float> logits;
+        std::vector<int32_t> argmax;
+        executor.verify_cuda(ctx, proposals, prefix, true, logits, argmax, false, false, verify.get());
+        require(download_live_kv(ctx, sessions, prefix + rows) == reference_kv,
+                "SAM verification wrote different KV bytes than scalar decode");
+        for (int i = 0; i < rows; ++i) {
+            require(std::memcmp(logits.data() + i * cfg.vocab_size, reference[i].data<float>(),
+                                cfg.vocab_size * sizeof(float)) == 0, "SAM verification changed scalar logits");
+        }
+        sessions.truncate(prefix + kept);
+        executor.decode(ctx, *decode, prefix + kept, graph, false, true, &proposals[kept]);
+        const auto resumed = ctx.download(executor.logits());
+        require(std::memcmp(resumed.data<float>(), reference[kept].data<float>(), resumed.bytes().size()) == 0,
+                "Scalar decode diverged after rejecting the verification tail");
+    }
+}
 }  // namespace
 
 int main() {
@@ -364,6 +417,7 @@ int main() {
         }
         test_executor(ctx, DType::F32, 2);
         test_executor(ctx, DType::Q4_0, 4);
+        test_sam_verify_decode_math(ctx);
         for (int width = 2; width <= 8; ++width) test_executor(ctx, DType::Q4_A, width);
         test_executor(ctx, DType::Q8_A, 4);
         std::cout << "[PASS] Fused CUDA decode: scalar-identical logits and live F16 KV (M=2..8); "

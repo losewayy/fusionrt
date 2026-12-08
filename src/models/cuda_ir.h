@@ -138,7 +138,8 @@ void execute_ir_graph_cuda(
     bool use_fused, OpTrace* op_trace = nullptr, CudaOpTimer* timer = nullptr,
     LayerTrace* layer_trace = nullptr, bool compute_logits = true, bool all_logits = false,
     const CudaIRSegment* segment = nullptr, float* nextn_out = nullptr, GdnReplay* replay = nullptr, const int* image_bounds = nullptr,
-    CudaIRVision vision = {}, const CudaIRDecodeBatch* decode_batch = nullptr);
+    CudaIRVision vision = {}, const CudaIRDecodeBatch* decode_batch = nullptr,
+    bool verify_decode_math = false);
 
 }  // namespace fusionrt
 #endif

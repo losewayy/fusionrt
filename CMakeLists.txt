@@ -126,6 +126,7 @@ add_library(fusionrt_ops STATIC
     src/core/json.cpp
     src/core/device_profile.cpp
     src/core/ngram_table.cpp
+    src/core/sam_draft.cpp
     src/core/global_expert_arena.cpp
     src/io/ssd_pager.cpp
 )
@@ -252,6 +253,7 @@ set(FUSIONRT_SOURCES
     src/models/vision.cpp
     src/io/safetensors.cpp
     src/io/tokenizer.cpp
+    src/io/spec_corpus.cpp
     src/models/model_loader.cpp
     src/models/expert_store.cpp
     src/models/clover_loader.cpp
@@ -582,6 +584,7 @@ if(FUSIONRT_BUILD_CLI)
 endif()
 
 if(FUSIONRT_BUILD_TESTS)
+    target_compile_definitions(fusionrt_core PRIVATE FUSIONRT_TEST_SAM_GATE)
     enable_testing()
     if(FUSIONRT_ENABLE_VULKAN AND SPIRV_VAL_EXECUTABLE)
         foreach(SHADER_SPV IN LISTS SHADER_SPV_OUTPUTS)
@@ -633,11 +636,13 @@ if(FUSIONRT_BUILD_TESTS)
         tests/test_model_state.cpp
         tests/test_block_diffusion.cpp
         tests/test_spec_and_protocols.cpp
+        tests/test_sam_draft.cpp
         tests/test_wave1.cpp
         tests/test_dit_ops.cpp
         tests/test_nvfp4_ops.cpp
     )
     target_include_directories(fusionrt_tests PRIVATE src/server)
+    target_compile_definitions(fusionrt_tests PRIVATE FUSIONRT_TEST_SAM_GATE)
     target_link_libraries(fusionrt_tests PRIVATE fusionrt_core)
     if(FUSIONRT_ENABLE_VULKAN)
         add_custom_command(TARGET fusionrt_tests POST_BUILD

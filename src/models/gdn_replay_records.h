@@ -12,7 +12,7 @@ namespace fusionrt {
 
 // ReplaySSM: verify reads S0 without mutating it and emits compact per-layer records
 // (normalized keys, FP32 deltas, scalar decays, raw conv inputs). After acceptance the
-// committed prefix is folded into the live state in closed form, so neither a full
+// committed prefix is folded into the live state in one dispatch per layer, so neither a full
 // target-state snapshot nor a per-token rejection replay is needed.
 struct GdnReplay {
     struct LayerRecords {

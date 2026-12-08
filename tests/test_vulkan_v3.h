@@ -1,6 +1,7 @@
 #pragma once
 
 #include "test_vulkan_v2.h"
+#include "test_sam_draft_support.h"
 
 namespace fusionrt::test {
 namespace {
@@ -211,6 +212,10 @@ void test_vk_v3_speculation(VkContext& vk) {
     };
     GenerationOptions options;
     options.spec_ngram = 4;
+    const ScopedSamCosts fixed_costs;
+    const std::array<int32_t, 3> continuation{baseline[prompt.size() + 1],
+        (baseline[prompt.size() + 2] + 1) % cfg.vocab_size, 0};
+    options.spec_corpus = sam_fixture(std::span(baseline).first(prompt.size() + 1), continuation);
     const auto ngram_stats = verify(options);
     if (ngram_stats.spec_accepted >= ngram_stats.spec_proposed)
         throw std::runtime_error("N-gram fixture did not exercise target recurrent rollback");

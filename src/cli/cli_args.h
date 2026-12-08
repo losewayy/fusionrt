@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace fusionrt::cli {
 
@@ -21,6 +22,8 @@ T parse_integer(std::string_view option, std::string_view value) {
 
 struct SpeculativeArgs {
     int ngram = 0;
+    bool ngram_set = false;
+    std::vector<std::filesystem::path> corpus_paths;
     std::string draft_path;
     int draft_tokens = 4;
     bool draft_tokens_set = false;
@@ -29,7 +32,10 @@ struct SpeculativeArgs {
     bool p_min_set = false;
 
     bool parse(std::string_view option, std::string_view value) {
-        if (option == "--spec-ngram") ngram = parse_integer(option, value);
+        if (option == "--spec-ngram") {
+            ngram = parse_integer(option, value);
+            ngram_set = true;
+        }
         else if (option == "--draft-model") draft_path = value;
         else if (option == "--draft-tokens") {
             if (value == "auto") draft_tokens = 0;
@@ -49,6 +55,11 @@ struct SpeculativeArgs {
     }
 
     bool enabled() const { return ngram > 0 || !draft_path.empty() || mtp; }
+
+    void add_corpus(std::string_view value) {
+        if (value.empty()) throw std::invalid_argument("Expected --spec-corpus <file-or-dir>");
+        corpus_paths.emplace_back(std::u8string(value.begin(), value.end()));
+    }
 
     void validate(bool has_target) const {
         if (p_min_set && !mtp) throw std::invalid_argument("--spec-p-min requires --spec-mtp");

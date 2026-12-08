@@ -1,4 +1,5 @@
 #include "test_support.h"
+#include "test_sam_draft_support.h"
 #include "../src/models/cuda_executor.h"
 #include "../src/models/cuda_graph_prefix.h"
 #include "../src/models/cuda_memory_budget.h"
@@ -690,9 +691,15 @@ void test_cuda_session_slots() {
             opts.open_thought = true;
             opts.thinking_budget = 3;
             opts.think_close_id = close_id;
+            const auto baseline = model.generate_cuda(ctx, rep_prompt, 10, true, false, nullptr, false, 0, -1, opts);
             opts.spec_ngram = 4;
-            const auto out = model.generate_cuda(ctx, rep_prompt, 10, true, false, nullptr, false, 0, -1, opts);
-            if (out.size() != rep_prompt.size() + 10 || out[rep_prompt.size() + 3] != close_id) {
+            const ScopedSamCosts fixed_costs;
+            opts.spec_corpus = sam_fixture(std::span(baseline).first(rep_prompt.size() + 1),
+                                           std::span(baseline).subspan(rep_prompt.size() + 1));
+            GenerationStats stats;
+            const auto out = model.generate_cuda(ctx, rep_prompt, 10, true, false, &stats, false, 0, -1, opts);
+            if (out != baseline || !stats.spec_proposed || out.size() != rep_prompt.size() + 10 ||
+                out[rep_prompt.size() + 3] != close_id) {
                 throw std::runtime_error("Speculative ngram thinking budget did not force </think>");
             }
         }
