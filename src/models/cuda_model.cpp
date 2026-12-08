@@ -177,6 +177,9 @@ void FusionModel::unload_cuda(CudaContext& ctx) {
     ctx.synchronize();
     executor_->invalidate_capture();
     executor_->reset_decode_batch_workspace();
+#ifdef FUSIONRT_HAS_NVRTC
+    executor_->discard_decode_jit();
+#endif
     sessions_->release_cuda_sessions();
     weights_->release(ctx);
     if (ctx.scratch_arena().capacity() > 0 && sleep_scratch_bytes_ == 0) {

@@ -256,7 +256,8 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
             return emit(*next);
         }
         if (!turn.decode) turn.decode = executor_->begin_decode(true, nullptr, false, image_rope_offset(opts.inputs_embeds),
-                                                                stats.prompt_tokens + std::max(0, turn.max_new_tokens - 1));
+                                                                stats.prompt_tokens + std::max(0, turn.max_new_tokens - 1),
+                                                                opts.inputs_embeds.empty() && !opts.layer_trace && !opts.op_trace);
         // Restore token and position for each scalar step; do not replay a graph
         // across different KV/recurrent bindings.
         stats.used_cuda_graph = executor_->decode(ctx, *turn.decode, turn.pos, turn.graph && sessions_->num_leases() == 1,

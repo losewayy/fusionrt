@@ -1,5 +1,6 @@
 #pragma once
 #include "cuda_decode_jit.h"
+#include "cuda_megakernel.h"
 
 #include "cuda_session.h"
 #include "cuda_weights.h"
@@ -21,13 +22,19 @@ public:
     void allocate_workspace(CudaArena&, int hidden, int vocab, int context);
 #ifdef FUSIONRT_HAS_NVRTC
     void prepare_decode_jit(CudaContext&);
-    void discard_decode_jit() { decode_jit_.clear(); }
+    void discard_decode_jit() { decode_jit_.clear(); megakernel_.reset(); }
 #endif
     void allocate_mtp_seed(CudaArena& arena, int hidden) {
         mtp_seed_ = arena.alloc_tensor({1, hidden}, DType::F32);
     }
-    void invalidate_graph() { work_.decode_graph.reset(); work_.graph_captured = false; sessions_.invalidate_qwen4exp_graphs(); }
-    void invalidate_capture() { work_.graph_captured = false; sessions_.invalidate_qwen4exp_graphs(); }
+    void invalidate_graph() { work_.decode_graph.reset(); invalidate_capture(); }
+    void invalidate_capture() {
+        work_.graph_captured = false;
+        sessions_.invalidate_qwen4exp_graphs();
+#ifdef FUSIONRT_HAS_NVRTC
+        if (megakernel_) megakernel_->invalidate();
+#endif
+    }
     bool can_use_cuda_graph() const;
     bool has_graph_prefix(bool fused) const;
     bool supports_split_cuda_graph() const;
@@ -73,9 +80,9 @@ public:
     struct Bench;
     template<class T> using Request = std::unique_ptr<T, void(*)(T*)>;
     Request<Decode> begin_decode(bool fused, OpTrace* trace = nullptr, bool allocate_timer = false,
-                                 int rope_offset = 0, int kv_end = 0);
+                                 int rope_offset = 0, int kv_end = 0, bool allow_megakernel = true);
     bool decode(CudaContext&, Decode&, int pos, bool graph, bool argmax, bool first_step = true,
-                const int32_t* token = nullptr, bool ensure = true);
+                const int32_t* token = nullptr, bool ensure = true, bool* wrote_history = nullptr);
 
     struct DecodeBatchRow { size_t slot; int position; int32_t token; };
     bool can_decode_batch() const;
@@ -103,7 +110,7 @@ public:
 
     Request<Bench> begin_bench(CudaContext&, int pp);
     int32_t* bench_args(Bench&);
-    void prepare_bench_decode(CudaContext&, Bench&);
+    void prepare_bench_decode(CudaContext&, Bench&, bool allow_megakernel);
     bool bench_prefill_prefers_eager(CudaContext&, int pp) const;
     bool bench_prefill(CudaContext&, Bench&, int pp, bool replay_prefix = false, bool* rows_pruned = nullptr);
     void bench_decode(CudaContext&, Bench&, int pos, bool graph);
@@ -128,6 +135,7 @@ private:
     CudaSessionManager& sessions_;
 #ifdef FUSIONRT_HAS_NVRTC
     CudaDecodeJitPlan decode_jit_;
+    std::unique_ptr<CudaMegakernel> megakernel_;
 #endif
     struct Workspace {
         Tensor hidden, logits, token_ids, position, kv_length, invalid_token;

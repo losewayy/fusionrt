@@ -14,6 +14,7 @@ struct Program {
     std::string_view source;
     std::string_view entry;
     std::string_view profile;
+    bool native_only = false;
 };
 
 struct CacheStats {

@@ -69,6 +69,12 @@ bool release_geometry(const CudaContext& ctx, DecodeSpec& spec) {
 
 void CudaExecutor::prepare_decode_jit(CudaContext& ctx) {
     decode_jit_.clear();
+    try {
+        megakernel_ = CudaMegakernel::prepare(ctx, weights_, sessions_.dtype());
+    } catch (const std::runtime_error& error) {
+        megakernel_.reset();
+        std::clog << "Megakernel prewarm failed, using static decode: " << error.what() << '\n';
+    }
     if (weights_.streams_weights() || CudaTrunkPolicy::from(weights_.config()).is_layered()) return;
     const auto& graph = weights_.fused_ir();
     if (graph.block_preview || !sample_cuda_memory(ctx).has_graph_headroom(ctx.device_profile().elastic_vram)) return;

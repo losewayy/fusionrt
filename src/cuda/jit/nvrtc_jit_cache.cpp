@@ -135,6 +135,7 @@ Digest NvrtcJitCache::key(const Program& program) const {
     append(program.signature);
     append(program.entry);
     append(hex(sha256(program.source)));
+    if (program.native_only) append("native-cubin-only");
     return sha256(fields);
 }
 
@@ -175,7 +176,7 @@ CUfunction NvrtcJitCache::prewarm(const Program& request) {
         ++stats_.compiled;
         return result;
     };
-    if (from_disk(ImageKind::cubin) || from_disk(ImageKind::ptx)) return slot.function;
+    if (from_disk(ImageKind::cubin) || (!request.native_only && from_disk(ImageKind::ptx))) return slot.function;
     auto native = compile_image(sm_, ImageKind::cubin);
     auto status = CUDA_SUCCESS;
     if (!native.image.bytes.empty()) {
@@ -188,7 +189,7 @@ CUfunction NvrtcJitCache::prewarm(const Program& request) {
     const bool unsupported = native.status == NVRTC_ERROR_INVALID_OPTION ||
         (native.status == NVRTC_SUCCESS && native.image.bytes.empty()) ||
         status == CUDA_ERROR_NO_BINARY_FOR_GPU || status == CUDA_ERROR_INVALID_IMAGE;
-    if (unsupported) {
+    if (unsupported && !request.native_only) {
         if (const int arch = virtual_arch(sm_); arch >= 80) {
             auto ptx = compile_image(arch, ImageKind::ptx);
             if (!ptx.image.bytes.empty() && load(ptx.image) == CUDA_SUCCESS) {

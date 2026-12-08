@@ -1129,25 +1129,54 @@ struct CudaExecutor::Decode {
     int rope_offset;
     int kv_end;
     bool capture_failed = false;
+#ifdef FUSIONRT_HAS_NVRTC
+    bool use_megakernel = false;
+    int megakernel_next_position = -1;
+#endif
     Decode(const MiniGraph& graph, const CudaModelWeights& weights, OpTrace* t, bool f, int offset, int end)
         : ir(graph), ws(graph, &weights), trace(t), fused(f), rope_offset(offset), kv_end(end) {}
 };
 
 CudaExecutor::Request<CudaExecutor::Decode> CudaExecutor::begin_decode(bool fused, OpTrace* trace, bool allocate_timer,
-                                                                       int rope_offset, int kv_end) {
+                                                                       int rope_offset, int kv_end, bool allow_megakernel) {
     Request<Decode> request(new Decode(weights_.ir(fused), weights_, trace, fused, rope_offset, kv_end), [](Decode* p) { delete p; });
 #ifdef FUSIONRT_HAS_NVRTC
     if (fused && !decode_jit_.empty()) request->ws.decode_jit = &decode_jit_;
+    request->use_megakernel = allow_megakernel && fused && !trace && !rope_offset;
+#else
+    (void)allow_megakernel;
 #endif
     if (trace && allocate_timer) request->timer = std::make_unique<CudaOpTimer>(request->ir.nodes.size());
     return request;
 }
 
 bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool argmax, bool first_step,
-                          const int32_t* token, bool ensure) {
+                          const int32_t* token, bool ensure, bool* wrote_history) {
     const auto device = ctx.activate();
     if (ensure) ensure_kv(ctx, pos, pos + 1);
     if (token) set_token(ctx, token);
+    if (wrote_history) *wrote_history = false;
+#ifdef FUSIONRT_HAS_NVRTC
+    if (r.use_megakernel && megakernel_ && !prof_acc().enabled && !decode_step_prof().enabled && !ctx.moe_route_trace &&
+        !capture_mtp_hidden_ && megakernel_->bind(ctx, sessions_)) {
+        if (first_step || token || !argmax || r.megakernel_next_position != pos) {
+            const int length = pos + 1;
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(work_.position.ptr(), &pos, sizeof(pos), cudaMemcpyHostToDevice, ctx.stream()));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(work_.kv_length.ptr(), &length, sizeof(length), cudaMemcpyHostToDevice, ctx.stream()));
+        }
+        const auto args = megakernel_->step(work_.hidden.ptr<float>(), work_.logits.ptr<float>(), work_.token_ids.ptr<int>(),
+            work_.position.ptr<int>(), work_.kv_length.ptr<int>(), work_.invalid_token.ptr<int>(),
+            static_cast<int>(work_.token_ids.shape[0] - 1), argmax);
+        const bool used_graph = megakernel_->decode(ctx, sessions_, args, pos, r.kv_end, graph);
+        r.megakernel_next_position = argmax ? pos + 1 : -1;
+        if (wrote_history) *wrote_history = argmax;
+        return used_graph;
+    }
+    if (r.megakernel_next_position >= 0) {
+        first_step = true;
+        r.megakernel_next_position = -1;
+    }
+#endif
     if (work_.graph_rope_offset != r.rope_offset) {
         work_.graph_captured = false;
         work_.graph_rope_offset = r.rope_offset;
@@ -1210,12 +1239,14 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
         }
         return use_layered_graph && layered_trunk_graph_ready(sessions_, 1);
     }
-    return run_forward_token_step_cuda(ctx, weights_.config(), weights_.embeddings(), r.ir, r.ws,
+    const bool used_graph = run_forward_token_step_cuda(ctx, weights_.config(), weights_.embeddings(), r.ir, r.ws,
         work_.hidden, work_.logits, work_.token_ids, work_.position, work_.kv_length, work_.invalid_token.ptr<int>(),
         weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(), weights_.moe_layers(),
         sessions_, r.capture_failed, work_.decode_graph, work_.graph_captured, work_.graph_fused, work_.graph_has_argmax,
         work_.graph_split_bucket, work_.graph_prefix_cut, pos, r.fused, graph, argmax, first_step,
         r.trace, r.timer.get(), r.rope_offset, r.kv_end);
+    if (wrote_history) *wrote_history = used_graph && argmax && work_.graph_prefix_cut == 0;
+    return used_graph;
 }
 
 struct CudaExecutor::DecodeBatchWorkspace {
@@ -1583,6 +1614,9 @@ struct CudaExecutor::Bench {
     int prefix_cut = 0;
     bool prefix_captured = false;
     bool prefix_capture_failed = false;
+#ifdef FUSIONRT_HAS_NVRTC
+    bool megakernel = false;
+#endif
     Bench(const MiniGraph& ir, const CudaModelWeights& weights, cudaStream_t s) : ws(ir, &weights), stream(s) {}
     ~Bench() { (void)cudaStreamSynchronize(stream); }
 };
@@ -1600,10 +1634,14 @@ CudaExecutor::Request<CudaExecutor::Bench> CudaExecutor::begin_bench(CudaContext
 
 int32_t* CudaExecutor::bench_args(Bench& b) { return b.host_args; }
 
-void CudaExecutor::prepare_bench_decode(CudaContext& ctx, Bench& b) {
+void CudaExecutor::prepare_bench_decode(CudaContext& ctx, Bench& b, bool allow_megakernel) {
     b.args = cuda_scratch(ctx, {3}, DType::I32);
 #ifdef FUSIONRT_HAS_NVRTC
     if (!decode_jit_.empty()) b.ws.decode_jit = &decode_jit_;
+    b.megakernel = allow_megakernel && megakernel_ && !prof_acc().enabled && !decode_step_prof().enabled &&
+        !ctx.moe_route_trace && megakernel_->bind(ctx, sessions_);
+#else
+    (void)allow_megakernel;
 #endif
 }
 
@@ -1627,6 +1665,16 @@ bool CudaExecutor::bench_prefill(CudaContext& ctx, Bench& b, int pp, bool replay
 void CudaExecutor::bench_decode(CudaContext& ctx, Bench& b, int pos, bool graph) {
     const auto device = ctx.activate();
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(b.args.ptr(), b.host_args, b.args.nbytes(), cudaMemcpyHostToDevice, ctx.stream()));
+#ifdef FUSIONRT_HAS_NVRTC
+    if (b.megakernel) {
+        auto* input = b.args.ptr<int>();
+        megakernel_->launch(ctx, megakernel_->step(work_.hidden.ptr<float>(), work_.logits.ptr<float>(),
+                                                  input, input + 1, input + 2));
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(b.host_logits.get(), work_.logits.ptr(), b.logits_bytes,
+                                           cudaMemcpyDeviceToHost, ctx.stream()));
+        return;
+    }
+#endif
     const int H = static_cast<int>(weights_.embeddings().shape[1]);
     auto embed_step = [&] {
         if (!weights_.upload_token_rows(ctx, {b.host_args, 1}, work_.hidden.ptr<float>(), weights_.config().embed_scale))
@@ -1686,6 +1734,9 @@ bool CudaExecutor::bench_decode_prefix(CudaContext& ctx, Bench& b, int pos) {
 }
 
 bool CudaExecutor::bench_decode_needs_capture(CudaContext& ctx, const Bench& b, int pos) const {
+#ifdef FUSIONRT_HAS_NVRTC
+    if (b.megakernel) return !b.graph.valid();
+#endif
     return b.decode_bucket != decode_split_bucket(ctx, weights_.config().dense, 1, pos + 1, true);
 }
 

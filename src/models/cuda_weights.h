@@ -101,6 +101,7 @@ public:
     const Tensor& embeddings() const { return tok_embeddings_; }
     bool upload_token_rows(CudaContext&, std::span<const int32_t> tokens, float* dest, float scale = 1.f) const;
     const Tensor& lm_head() const { return lm_head_w_; }
+    const Tensor& final_norm() const { return final_norm_w_; }
     const auto& dense_layers() const { return dense_layers_; }
     const auto& gdn_layers() const { return gdn_layers_; }
     const auto& moe_layers() const { return moe_layers_; }

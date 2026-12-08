@@ -231,10 +231,12 @@ if(FUSIONRT_ENABLE_CUDA)
             src/cuda/jit/artifact_store.cpp
             src/cuda/jit/nvrtc_jit_cache.cpp
             src/cuda/jit/decode_jit.cpp
-            src/cuda/jit/decode_source.cpp)
+            src/cuda/jit/decode_source.cpp
+            src/cuda/jit/megakernel_jit.cpp
+            src/cuda/jit/megakernel_source.cpp)
         target_compile_definitions(fusionrt_ops PUBLIC FUSIONRT_HAS_NVRTC=1)
         target_link_libraries(fusionrt_ops PRIVATE CUDA::nvrtc)
-        list(APPEND FUSIONRT_CUDA_JIT_SOURCES src/models/cuda_decode_jit.cpp)
+        list(APPEND FUSIONRT_CUDA_JIT_SOURCES src/models/cuda_decode_jit.cpp src/models/cuda_megakernel.cpp)
     endif()
     if(FUSIONRT_HAS_NVFP4)
         target_link_libraries(fusionrt_ops PUBLIC CUDA::cublasLt)
@@ -644,6 +646,17 @@ if(FUSIONRT_BUILD_TESTS)
             add_test(NAME fusionrt_cuda_nvrtc_jit COMMAND fusionrt_nvrtc_jit_tests
                 "${CMAKE_CURRENT_BINARY_DIR}/v2-stage3-logs")
             set_tests_properties(fusionrt_cuda_nvrtc_jit PROPERTIES LABELS gpu TIMEOUT 180)
+            add_executable(test_megakernel_cuda tests/test_megakernel_cuda.cpp)
+            target_include_directories(test_megakernel_cuda PRIVATE src)
+            target_link_libraries(test_megakernel_cuda PRIVATE fusionrt_core)
+            add_test(NAME fusionrt_cuda_megakernel COMMAND test_megakernel_cuda
+                "${CMAKE_CURRENT_BINARY_DIR}/v2-stage4-logs" parity)
+            add_test(NAME fusionrt_cuda_megakernel_warm COMMAND test_megakernel_cuda
+                "${CMAKE_CURRENT_BINARY_DIR}/v2-stage4-logs" warm)
+            set_tests_properties(fusionrt_cuda_megakernel fusionrt_cuda_megakernel_warm
+                PROPERTIES LABELS gpu TIMEOUT 180 SKIP_RETURN_CODE 77)
+            set_tests_properties(fusionrt_cuda_megakernel PROPERTIES FIXTURES_SETUP megakernel_cubin)
+            set_tests_properties(fusionrt_cuda_megakernel_warm PROPERTIES FIXTURES_REQUIRED megakernel_cubin)
         endif()
 
         add_executable(fusionrt_attention_tests tests/test_attention_noncausal.cpp)

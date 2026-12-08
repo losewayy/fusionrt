@@ -308,11 +308,15 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     const auto should_force_think_close = [&] {
         return in_thought && thinking_tokens >= options.thinking_budget;
     };
-    auto request = executor_->begin_decode(use_fused, options.op_trace, max_new_tokens > 1, rope_offset, kv_end);
+    auto request = executor_->begin_decode(use_fused, options.op_trace, max_new_tokens > 1, rope_offset, kv_end,
+                                            modes == 0 && embeds.empty() && !options.layer_trace);
     if (options.op_trace && max_new_tokens > 1) options.op_trace->mode = "decode";
     bool used_cuda_graph = false;
+    bool wrote_history = false;
     auto decode = [&](bool first_step) {
-        used_cuda_graph = executor_->decode(ctx, *request, pos++, use_graph, greedy, first_step);
+        const bool replayed = executor_->decode(ctx, *request, pos++, use_graph, greedy, first_step,
+                                                nullptr, true, &wrote_history);
+        used_cuda_graph = replayed;
     };
     auto emit = [&](int32_t token) {
         if (cancelled()) return false;
@@ -342,7 +346,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         for (int step = 1; step < max_new_tokens; ++step) {
             const auto ts0 = dprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             decode(step == 1);
-            if (!used_cuda_graph) executor_->store_token_history(ctx, pos);
+            if (!wrote_history) executor_->store_token_history(ctx, pos);
             if (dprof) {
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                 if (ms > 40.0 || step <= 3) {
@@ -413,7 +417,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             if (draft_ssm) draft_snapshot = snapshots.alloc(draft_ssm);
         }
         auto draft_request = (draft ? draft->executor_ : executor_)->begin_decode(use_fused, nullptr, false, 0,
-                                                                                  std::min(kv_end, draft_end));
+                                                                                  std::min(kv_end, draft_end), false);
         const bool draft_greedy = options.sampling.greedy();
         const bool draft_graph = use_graph && draft && draft->executor_->can_use_cuda_graph();
         auto draft_step = [&](const int32_t* token, bool need_argmax, bool first_step = true) {
@@ -535,7 +539,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     for (int i = 0; i < steps; ++i) {
                         decode(reset_decode_position);
                         reset_decode_position = false;
-                        if (!used_cuda_graph) executor_->store_token_history(ctx, pos);
+                        if (!wrote_history) executor_->store_token_history(ctx, pos);
                     }
                     std::array<int32_t, 8> ids{};
                     const auto produced = std::span(ids).first(steps);
@@ -824,7 +828,7 @@ std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int
 
     if (tg > 0) {
         executor_->ensure_kv(ctx, 0, decode_prefix + tg);
-        executor_->prepare_bench_decode(ctx, *bench);
+        executor_->prepare_bench_decode(ctx, *bench, trace == nullptr);
         capture(decode_prefix, false);
         CudaSessionManager::HostRecurrentState recurrent_prefix;
         if (!prefix.empty()) {

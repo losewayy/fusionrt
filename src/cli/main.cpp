@@ -1541,8 +1541,8 @@ int cmd_eval_ppl(int argc, char** argv) {
               << " mode=" << (speculative.mtp ? "mtp" : "bare")
               << " tokens=" << res.tokens
               << " ppl=" << res.ppl
-              << " mean_nll=" << res.mean_nll
-              << std::setprecision(2)
+              << " mean_nll=" << std::defaultfloat << std::setprecision(std::numeric_limits<double>::max_digits10) << res.mean_nll
+              << std::fixed << std::setprecision(2)
               << " tok_s=" << res.tok_s
               << " vram_hit_pct=" << res.vram_hit_pct
               << " mtp_accept_pct=" << res.mtp_accept_pct
