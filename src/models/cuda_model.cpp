@@ -3,6 +3,7 @@
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "cuda_executor.h"
 #include "cuda_moe_pool.h"
+#include "cuda_moe_prefetch.h"
 #include "cuda_session.h"
 #include "cuda_weights.h"
 #endif
@@ -325,6 +326,7 @@ bool FusionModel::save_moe_fprof_cuda(const std::string& path) const {
     if (path.empty()) return false;
     const std::lock_guard lock(cuda_mutex_);
     const auto fspath = std::filesystem::path(std::u8string(path.begin(), path.end()));
+    const auto prefetch = weights_->moe_prefetch() ? weights_->moe_prefetch()->fprof_section() : std::string{};
     const auto& pools = weights_->moe_pools();
     if (!pools.empty()) {
         int total_layers = 0;
@@ -364,11 +366,11 @@ bool FusionModel::save_moe_fprof_cuda(const std::string& path) const {
                     merged.set_heat(lr.model_moe_index, layer_heat);
                 }
             }
-            return merged.save_fprof(fspath);
+            return merged.save_fprof(fspath, prefetch);
         }
     }
     if (const auto& prior = weights_->global_expert_arena(); prior && prior->initialized()) {
-        return prior->save_fprof(fspath);
+        return prior->save_fprof(fspath, prefetch);
     }
     return false;
 }

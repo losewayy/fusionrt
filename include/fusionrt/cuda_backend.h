@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 #include "fusionrt/arena_mark.h"
 
 #include "fusionrt/cost_model.h"
@@ -22,6 +24,9 @@
 #include <vector>
 
 namespace fusionrt {
+
+// Optional background CUDA submissions must not race a global graph capture.
+std::mutex& cuda_graph_submission_mutex();
 
 class CpuWorkers;
 class MoeRouteTrace;

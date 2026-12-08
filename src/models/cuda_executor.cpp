@@ -1,5 +1,6 @@
 #include "cuda_executor.h"
 #include "cuda_moe_pool.h"
+#include "cuda_moe_prefetch.h"
 #include "cuda_shared_expert_prefill.h"
 #include "multimodal_positions.h"
 #include "cuda_ir.h"
@@ -592,6 +593,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         }
         const bool last = begin + rows == count;
         prefill_pool_guard.begin_chunk(!last);
+        const CudaMoePrefillSample sample(weights_.moe_prefetch(), ctx.stream());
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.ptr(), token_ids + begin, rows * sizeof(int32_t),
                                             cudaMemcpyHostToDevice, ctx.stream()));
         const std::span<const int32_t> host_tokens(token_ids + begin, static_cast<size_t>(rows));

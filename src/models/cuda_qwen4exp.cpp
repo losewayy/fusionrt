@@ -811,6 +811,12 @@ void execute_qwen4exp_trunk_cuda(
         return true;
     }();
     if (async_moe_ready) {
+        if (weights.moe_prefetch() && std::ranges::any_of(weights.moe_pools(), [](const auto& pool) {
+                return pool && pool->async_step_in_flight;
+            })) {
+            FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
+            weights.finish_moe_async_step(ctx, false);
+        }
         for (const auto& p : weights.moe_pools()) {
             if (p) p->begin_async_step(ctx, stream);
         }

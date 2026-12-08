@@ -7,6 +7,7 @@
 #include "../src/cuda/epilogue/gated_residual.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <numeric>
@@ -96,6 +97,55 @@ inline void test_moe_device_dispatch(CudaContext& ctx) {
         d_ids = ctx.upload(h_ids, false);
         d_weights = ctx.upload(h_w, false);
     };
+
+    {
+        // Replay the same graph with late/stale publication, then both ping-pong slots.
+        cuda_ops::MoeAsyncRingState ring;
+        require(ring.init(1, 4, 2, ctx.stream()), "prefetch test ring");
+        Tensor ids, weights;
+        upload_routes(2, 2, {2, 0, 2, 1}, {0.5f, 0.5f, 0.5f, 0.5f}, ids, weights);
+        const auto input = ctx.upload(HostTensor::create({2, 4}, DType::F32), false);
+        auto resolved = ctx.upload(HostTensor::create({4}, DType::I32), false);
+        const auto stream = ctx.stream();
+        CudaGraphExec graph;
+        graph.capture(stream, [&] {
+            ring.launch_dispatch(0, 4, state.d_slot_map() + 4, ids.ptr<int32_t>(), weights.ptr<float>(),
+                                 input.ptr<float>(), 2, 2, stream, resolved.ptr<int32_t>(), 2);
+        });
+        auto* meta = ring.host_meta(0);
+        const auto publication = cuda_ops::moe_prefetch_route(2, 1);
+        cudaStream_t copy = nullptr;
+        FUSIONRT_CUDA_CHECK(cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking));
+        const std::unique_ptr<std::remove_pointer_t<cudaStream_t>, decltype(&cudaStreamDestroy)>
+            copy_guard(copy, cudaStreamDestroy);
+        const auto begin = [&](uint32_t generation) {
+            std::atomic_ref(meta->prefetch_generation).store(generation, std::memory_order_release);
+        };
+        begin(1);
+        graph.launch(stream);
+        ctx.synchronize();
+        ring.publish_prefetch(0, 1, publication, copy);
+        FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(copy));
+        require(meta->miss_count == 2 && meta->miss_mask[0] && meta->miss_mask[2] &&
+                !meta->miss_mask[1] && !meta->prefetch_hit_slots, "late copy changed CPU ownership");
+        begin(2);
+        graph.launch(stream);
+        ctx.synchronize();
+        require(meta->miss_count == 2, "stale prefetch used after graph replay");
+        static_assert(cuda_ops::kMoePrefetchSlots == 2);
+        for (int slot = 0; slot < cuda_ops::kMoePrefetchSlots; ++slot) {
+            const uint32_t generation = 3 + slot;
+            begin(generation);
+            ring.publish_prefetch(0, generation, cuda_ops::moe_prefetch_route(2, slot), copy);
+            FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(copy));
+            graph.launch(stream);
+            ctx.synchronize();
+            const auto snapshot = ctx.download(resolved);
+            require(meta->miss_count == 0 && !meta->miss_mask[0] && !meta->miss_mask[2] &&
+                    meta->prefetch_hit_slots == (1u << slot) && snapshot.data<int32_t>()[2] == 2 + slot,
+                    "early prefetch did not claim both references to the same expert");
+        }
+    }
 
     // ------------------------------------------------------------------
     // T=1, 100% VRAM hit.

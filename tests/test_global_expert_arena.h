@@ -2,6 +2,7 @@
 
 #include "test_support.h"
 #include "../src/core/global_expert_arena.h"
+#include "../src/core/moe_prefetch.h"
 #include "../src/bench/real_bench.h"
 
 #include <array>
@@ -245,8 +246,20 @@ inline void test_global_expert_arena() {
         const std::array<int32_t, 1> tail{3};
         for (int tick = 0; tick < 3; ++tick) arena.observe_routing(1, tail);
         require(arena.save_fprof(fixture.path), "save .fprof");
+        constexpr std::array expert_counts{4, 4, 4};
+        fusionrt::MoePrefetchPredictor transitions(expert_counts, 42);
+        require(!transitions.load(fixture.path), "old .fprof must not seed transitions");
+        const std::array<int32_t, 2> from{0, 1}, to{2, 3};
+        for (int tick = 0; tick < 8; ++tick) transitions.observe(2, 2, from, to, 2, 1, 1);
+        require(arena.save_fprof(fixture.path, transitions.fprof_section()), "save transitions");
         GlobalExpertArena loaded(config);
         require(loaded.load_fprof(fixture.path), "load .fprof");
+        fusionrt::MoePrefetchPredictor restored(expert_counts, 42), mismatch(expert_counts, 43);
+        require(restored.load(fixture.path) && !mismatch.load(fixture.path), "transition model signature");
+        const std::array<int32_t, 4> slots{-1, -1, -1, 0};
+        std::array<fusionrt::MoePrefetchPredictor::Candidate, 2> picks;
+        require(restored.predict(0, 2, from, slots, picks) == 1 && picks.front().expert == 2,
+                "same-token co-occurrence and resident filter");
         require(loaded.check_invariants(), "fprof seeded invariants");
         for (int32_t gid = 0; gid < arena.total_experts(); ++gid) {
             const double expected = arena.heat(gid);

@@ -480,7 +480,7 @@ std::vector<int32_t> GlobalExpertArena::ranked_heat() const {
     return order;
 }
 
-bool GlobalExpertArena::save_fprof(const std::filesystem::path& path) const {
+bool GlobalExpertArena::save_fprof(const std::filesystem::path& path, std::string_view prefetch) const {
     if (!initialized_) return false;
     std::ofstream out(path, std::ios::binary);
     if (!out) return false;
@@ -490,6 +490,7 @@ bool GlobalExpertArena::save_fprof(const std::filesystem::path& path) const {
     out << "l1_slots " << config_.l1_slots << '\n';
     out << "decay " << std::setprecision(10) << config_.decay << '\n';
     out << "observations " << observations_ << '\n';
+    out << prefetch;
     out << "heat\n";
     for (const int32_t gid : ranked_heat()) {
         if (!(heat_[gid] > 0.0)) continue;

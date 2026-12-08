@@ -13,6 +13,7 @@ namespace fusionrt {
 
 class Qwen4PleTable;
 class PinnedPleHost;
+class CudaMoePrefetch;
 
 struct CudaQwen4ExpLayer {
     int kind = 0;         // 0=QSA, 1=GDN
@@ -112,6 +113,7 @@ public:
     std::span<CudaSparseMoELayer> borrowable_experts() { return moe_layers_; }
     const std::vector<std::shared_ptr<CudaMoePool>>& moe_pools() const { return moe_pools_; }
     std::vector<std::shared_ptr<CudaMoePool>>& moe_pools() { return moe_pools_; }
+    CudaMoePrefetch* moe_prefetch() const { return moe_prefetch_.get(); }
     void finish_moe_async_step(CudaContext& ctx, bool sync_stream = true) const;
     const auto& raw_ir() const { return raw_ir_graph_; }
     const auto& fused_ir() const { return fused_ir_graph_; }
@@ -143,6 +145,7 @@ private:
     std::vector<CudaSparseMoELayer> moe_layers_;
     std::shared_ptr<GlobalExpertArena> global_expert_arena_;
     std::vector<std::shared_ptr<CudaMoePool>> moe_pools_;
+    std::shared_ptr<CudaMoePrefetch> moe_prefetch_;
     cuda_ops::MoeDeviceDispatchState moe_dispatch_;
     CudaQwen4ExpWeights qwen4exp_;
     NativeMtp mtp_;

@@ -5,6 +5,7 @@
 #include "cuda_placement.h"
 #include "cuda_weight_layout.h"
 #include "cuda_moe_pool.h"
+#include "cuda_moe_prefetch.h"
 #include "cuda_expert_cache.h"
 #include "cuda_moe_window.h"
 #include "model_loader.h"
@@ -331,7 +332,8 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
         }
         const auto& shape = weights.desc.shape;
         if (pooled || readonly_cache) {
-            gpu = pooled ? pool_gpu : arena.alloc_tensor({resident, shape[1], shape[2]}, weights.desc.dtype);
+            gpu = pooled ? pool_gpu.slice_dim0(0, pool->l1_slots)
+                         : arena.alloc_tensor({resident, shape[1], shape[2]}, weights.desc.dtype);
             std::vector<ExpertUpload> copies;
             if (readonly_cache) copies.reserve(static_cast<size_t>(resident));
             for (int slot = 0; slot < resident; ++slot) {
@@ -711,6 +713,13 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             found->raw_layers.push_back(static_cast<size_t>(i));
             found->total_slots += res;
         }
+        const auto prefetch_mode = moe_prefetch_mode();
+        const auto& prefetch_hw = ctx.cost_hardware();
+        const bool auto_prefetch = prefetch_mode == MoePrefetchMode::Auto && !readonly_cache &&
+            prefetch_hw.pcie_h2d_gbps > 0 &&
+            prefetch_hw.pcie_h2d_gbps >= 0.6 * std::max(1.0, prefetch_hw.cpu_q4_gemv_gbps);
+        const bool reserve_prefetch = prefetch_mode == MoePrefetchMode::Reserve || auto_prefetch ||
+            (prefetch_mode == MoePrefetchMode::Enabled && prefetch_hw.pcie_h2d_gbps > 0);
         for (auto& b : buckets) {
             auto& p = *b.pool;
             p.readonly_cache = readonly_cache;
@@ -728,6 +737,16 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             p.gpu_down_w = resident_arena.alloc_tensor({p.l1_slots, b.key.d1, b.key.d2}, b.key.d_dt);
             p.unit_down = p.gpu_down_w.nbytes() / static_cast<size_t>(p.l1_slots);
             p.d_slot_map = resident_arena.alloc_tensor({static_cast<int64_t>(b.raw_layers.size()) * p.E}, DType::I32);
+            const int reserve = cuda_ops::kMoePrefetchSlots;
+            const int cold = static_cast<int>(b.raw_layers.size()) * p.E - p.l1_slots;
+            const bool can_pin_l2 = l2 && l2->enabled &&
+                static_cast<size_t>(cold + reserve) * p.slot_weight_bytes() <=
+                    std::min(l2->pinned_remaining, l2->owned_remaining);
+            if (reserve_prefetch && (readonly_cache || can_pin_l2) &&
+                p.E < UINT16_MAX / reserve && p.l1_slots >= static_cast<int>(b.raw_layers.size()) + reserve) {
+                p.prefetch_slots = reserve;
+                p.l1_slots -= reserve;
+            }
 
             GlobalExpertArena::Config ac{};
             ac.num_layers = static_cast<int>(b.raw_layers.size());
@@ -752,8 +771,11 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                 pool_assign[b.raw_layers[pl]].slot_assignment.reserve(
                     static_cast<size_t>(cfg_out.gpu_experts[b.raw_layers[pl]]));
             }
-            for (int r = 0; r < max_res; ++r) {
+            // Keep at least one hot expert per layer; remove the least preferred
+            // experts, not the physical tensor bytes, from ordinary residency.
+            for (int r = 0; r < max_res && next_slot < p.l1_slots; ++r) {
                 for (const size_t ridx : b.raw_layers) {
+                    if (next_slot == p.l1_slots) break;
                     if (r < cfg_out.gpu_experts[ridx]) {
                         pool_assign[ridx].slot_assignment.push_back(next_slot++);
                     }
@@ -786,6 +808,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             std::clog << "MoE shared L1 pools: buckets=" << built_pools.size();
             for (const auto& p : built_pools)
                 std::clog << " [layers=" << p->layers.size() << " l1_slots=" << p->l1_slots
+                          << " prefetch_slots=" << p->prefetch_slots
                           << (p->disjoint_l2 ? " disjoint_l2=1" : "") << "]";
             std::clog << '\n';
         }
@@ -798,7 +821,8 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         L.cfg.num_experts = static_cast<int>(lr.router_w.desc.shape[0]);
         const auto layer_index = static_cast<size_t>(&lr - raw.layers.data());
         L.model_layer_index = static_cast<int>(layer_index);
-        const int resident = cfg_out.gpu_experts[layer_index];
+        const auto& pa = pool_assign[layer_index];
+        const int resident = pa.pool ? static_cast<int>(pa.slot_assignment.size()) : cfg_out.gpu_experts[layer_index];
         L.cfg.gpu_resident_experts = resident;
         L.cfg.intermediate_size = static_cast<int>(lr.experts_down.desc.shape[2]);
         L.geglu = !lr.router_scale.bytes().empty();
@@ -815,7 +839,6 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         L.cpu_up_scale = std::move(lr.expert_up_scale);
         if (!lr.router_bias.bytes().empty()) L.router_bias = upload_cuda_weight(ctx, arena, lr.router_bias);
         // Expert slots are independently managed by the session, including while other layers run.
-        const auto& pa = pool_assign[layer_index];
         L.expert_store = std::move(lr.expert_store);
         upload_expert_weights(ctx, resident_arena, L, lr.experts_gate_up, lr.experts_up, lr.experts_down,
             ranked_experts.empty() ? std::span<const int32_t>{} : std::span<const int32_t>(ranked_experts[layer_index]),
@@ -1303,6 +1326,7 @@ bool CudaModelWeights::upload_token_rows(CudaContext& ctx, std::span<const int32
 
 void CudaModelWeights::release(CudaContext& ctx) {
     ctx.synchronize();
+    moe_prefetch_.reset();
     ctx.attach_moe_window({nullptr, +[](CudaMoeWindow*) {}});
     stage_.init(ctx, {}, 0);
     gdn_stages_.clear();
@@ -1411,6 +1435,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     stage_.init(ctx, {}, 0);
     gdn_stages_.clear();
     mtp_ = {};
+    moe_prefetch_.reset();
     for (auto& pool : moe_pools_) pool->release_cuda_resources();
     moe_pools_.clear();
     mapped_tok_embeddings_.reset();
@@ -1445,6 +1470,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
                            tok_embeddings_, final_norm_w_, lm_head_w_, qwen4exp_, mtp_, streams_weights());
     }
     uploads.finish();
+    moe_prefetch_ = CudaMoePrefetch::create(ctx, *this);
     rebuild_ir();
     if (l2_host.enabled)
         std::clog << "MoE L2 host complement copied_bytes=" << l2_host.owned_bytes
@@ -1532,6 +1558,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     stage_.init(ctx, {}, 0);
     gdn_stages_.clear();
     mtp_ = {};
+    moe_prefetch_.reset();
     for (auto& pool : moe_pools_) pool->release_cuda_resources();
     moe_pools_.clear();
     mapped_tok_embeddings_.reset();
@@ -1566,6 +1593,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
                            tok_embeddings_, final_norm_w_, lm_head_w_, qwen4exp_, mtp_, streams_weights());
     }
     uploads.finish();
+    moe_prefetch_ = CudaMoePrefetch::create(ctx, *this);
     rebuild_ir();
     if (l2_host.enabled)
         std::clog << "MoE L2 host complement copied_bytes=" << l2_host.owned_bytes

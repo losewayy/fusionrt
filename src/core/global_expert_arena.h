@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace fusionrt {
@@ -128,7 +129,7 @@ public:
     std::vector<int32_t> ranked_heat() const;
 
     // Lightweight heat profile: ~L*E ranked (layer, expert) rows, text only.
-    bool save_fprof(const std::filesystem::path& path) const;
+    bool save_fprof(const std::filesystem::path& path, std::string_view prefetch = {}) const;
     bool load_fprof(const std::filesystem::path& path);
 
     // Full consistency audit (tests and debug assertions). Optionally reports

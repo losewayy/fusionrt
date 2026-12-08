@@ -118,6 +118,7 @@ else()
 endif()
 
 add_library(fusionrt_ops STATIC
+    src/core/moe_prefetch.cpp
     src/core/attention_ops.cpp
     src/core/tensor.cpp
     src/core/repack.cpp
@@ -158,6 +159,10 @@ if((MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64") OR
 endif()
 
 if(FUSIONRT_ENABLE_CUDA)
+    if(MSVC)
+        set_source_files_properties(src/cuda/matmul/moe_device_dispatch.cu PROPERTIES
+            COMPILE_OPTIONS "-Xcompiler=/Zc:preprocessor")
+    endif()
     target_sources(fusionrt_ops PRIVATE
         src/cuda/cuda_backend.cpp
         src/cuda/cuda_host_memory.cpp
@@ -270,6 +275,7 @@ if(FUSIONRT_ENABLE_CUDA)
     list(APPEND FUSIONRT_SOURCES
         src/models/cuda_dispatch.cpp
         src/models/cuda_moe_pool.cpp
+        src/models/cuda_moe_prefetch.cpp
         src/models/cuda_expert_cache.cpp
         src/models/cuda_shared_expert_prefill.cpp
         src/models/cuda_moe_window.cpp

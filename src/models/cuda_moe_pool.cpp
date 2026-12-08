@@ -1,4 +1,5 @@
 #include "cuda_moe_pool.h"
+#include "cuda_moe_prefetch.h"
 #include "cuda_shared_expert_prefill.h"
 #include "expert_store.h"
 #include "cuda_profile.h"
@@ -257,7 +258,7 @@ CudaMoePool::~CudaMoePool() {
 
 void CudaMoePool::append_readonly_upload(std::vector<ExpertUpload>& copies, const CudaSparseMoELayer& layer,
                                           int expert, int slot) const {
-    if (!layer.expert_store || slot < 0 || slot >= l1_slots)
+    if (!layer.expert_store || slot < 0 || slot >= l1_slots + prefetch_slots)
         throw std::logic_error("Invalid readonly expert placement");
     const std::array<const Tensor*, 3> planes{&gpu_gate_up_w, &gpu_up_w, &gpu_down_w};
     const std::array strides{unit_gate, unit_up, unit_down};
@@ -423,6 +424,11 @@ void CudaMoePool::release_cuda_resources() {
     stop_prefill_issuer();
     stop_async_worker();
     async_ring.reset();
+    if (profile_async_wait) {
+        std::clog << "MoE async wait: ar_ns=" << profiled_wait_ns[0] << " verify_ns=" << profiled_wait_ns[1]
+                  << " ar_cpu_misses=" << profiled_cpu_misses[0] << " verify_cpu_misses=" << profiled_cpu_misses[1] << '\n';
+        profile_async_wait = false;
+    }
     if (device_id < 0) return;
     int prev = -1;
     (void)cudaGetDevice(&prev);
@@ -534,7 +540,9 @@ void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<co
                                      cudaStream_t stream, bool force, int total_budget, int per_layer_cap,
                                      double* out_host_ms, size_t* out_bytes, int* out_moves) {
     if (prefill_active || layer_routes.empty() || total_budget <= 0 || per_layer_cap <= 0) return;
-    if (swap_in_flight) return;
+    // An eager layer can fall back inside an otherwise asynchronous traversal.
+    // Defer its swap: the issuer can still take leases until the step closes.
+    if (swap_in_flight || (prefetch && async_step_in_flight)) return;
     if (!force && (decode_ticks % arena.config().adapt_every != 0)) return;
 
     const auto t0 = out_host_ms ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -566,7 +574,7 @@ void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<co
         int src_l2 = -1, dst_l2 = -1;
         if (disjoint_l2) {
             src_l2 = layers[static_cast<size_t>(n_layer)].expert_to_l2_slot[static_cast<size_t>(n_exp)];
-            if (src_l2 < 0) continue;
+            if (src_l2 < 0 || src_l2 == prefetch_l2_lease.load(std::memory_order_acquire)) continue;
         }
         if (!arena.release_slot_for_swap(op.evict_slot, op.evict_expert)) continue;
         layers[static_cast<size_t>(v_layer)].layer->expert_to_slot[v_exp] = -1;
@@ -694,6 +702,7 @@ void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens, CudaSharedEx
     if (prefill_active || l1_slots < 4 || layers.empty() || !prefill_pinned_maps[0] || !prefill_pinned_maps[1])
         return;
     finish_async_step(ctx, ctx.stream(), true);
+    if (prefetch) prefetch->drain_l2_source(*this);
     async_active_.store(false, std::memory_order_release);
     drain_swaps(ctx.stream());
     // Target ~2 full layers + 16 slots so both double-buffered rings hold 100% of any
@@ -1394,6 +1403,8 @@ bool CudaMoePool::ensure_async_ring(CudaContext& ctx) {
     }
     auto ring = std::make_unique<cuda_ops::MoeAsyncRingState>();
     if (!ring->init(static_cast<int>(layers.size()), H, max_k, ctx.stream())) return false;
+    const auto* wait_profile = std::getenv("FUSIONRT_MOE_WAIT_PROFILE");
+    profile_async_wait = wait_profile && std::string_view(wait_profile) == "1";
     async_ring = std::move(ring);
     async_worker_seq.assign(layers.size(), 0u);
     async_consumed_seq.assign(layers.size(), 0u);
@@ -1433,6 +1444,7 @@ void CudaMoePool::begin_async_step(CudaContext& ctx, cudaStream_t stream) {
         async_cv_.notify_one();
     }
     async_step_in_flight = true;
+    if (prefetch) prefetch->begin(*this);
 }
 
 void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool sync_stream) {
@@ -1445,6 +1457,7 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
         return;
     }
     if (sync_stream) FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (prefetch) prefetch->finish(*this);
     async_step_in_flight = false;
 
     bool any_fired = false;
@@ -1485,6 +1498,11 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
         // The finished dispatch used the map before on_layer_step_begin
         // published any completed swaps. Count the misses it actually recorded.
         const int cpu = m->miss_count;
+        if (profile_async_wait) {
+            const int mode = M > 1;
+            profiled_wait_ns[mode] += m->wait_ns;
+            profiled_cpu_misses[mode] += cpu;
+        }
         const int vram = routes - cpu;
         if (counters) {
             counters->total += routes;
@@ -1592,6 +1610,15 @@ void CudaMoePool::async_worker_loop() {
                         ? static_cast<int>(layer->borrowed_gate_up_w.shape[0]) : 0;
                     const int base = gpu_E - borrowed;
                     const auto* mapping = layer->expert_to_slot.empty() ? nullptr : layer->expert_to_slot.data();
+                    std::array<int32_t, cuda_ops::kMoeAsyncMaxM * cuda_ops::kMoeAsyncMaxK> cold_ids;
+                    std::span<const int32_t> routes(m->routed_ids, static_cast<size_t>(m->M) * m->K);
+                    if (prefetch_slots) {
+                        for (size_t r = 0; r < routes.size(); ++r)
+                            cold_ids[r] = m->miss_mask[r] ? routes[r] : -1;
+                        routes = std::span(cold_ids).first(routes.size());
+                        mapping = nullptr;
+                    }
+                    const int first_cold = prefetch_slots ? 0 : gpu_E;
                     const auto cpu_mode = async_cpu_q8_.load(std::memory_order_acquire)
                         ? CpuMoeMode::ParallelQ8_1 : CpuMoeMode::ParallelF32;
                     CpuMoeL2Slabs l2s{};
@@ -1601,17 +1628,17 @@ void CudaMoePool::async_worker_loop() {
                         mapped = layer->expert_store->cpu_mapped_nvfp4(cpu_mode);
                         if (!mapped) {
                             layer->expert_store->stage_cold(async_cpu_workers_, *async_cpu_ws_,
-                                {m->routed_ids, static_cast<size_t>(m->M) * m->K}, gpu_E, mapping, {}, l2s);
+                                routes, first_cold, mapping, {}, l2s);
                             l2_ptr = &l2s;
                         }
                     } else if (disjoint_l2) {
-                        await_inflight_evict_if_needed(l, {m->routed_ids, static_cast<size_t>(m->M) * m->K});
+                        await_inflight_evict_if_needed(l, routes);
                         if (fill_cpu_l2_slabs(l, l2s)) l2_ptr = &l2s;
                     }
                     (void)cpu_moe_accumulate_layer(
                         async_cpu_workers_, *async_cpu_ws_,
                         layer->cpu_gate_up_w, layer->cpu_up_w, layer->cpu_down_w,
-                        m->routed_ids, m->routed_weights, gpu_E, mapping ? 0 : base,
+                        routes.data(), m->routed_weights, first_cold, (prefetch_slots || mapping) ? 0 : base,
                         m->M, m->K, async_ring->host_x_in(l), async_ring->host_cpu_out(l),
                         cpu_mode, layer->geglu,
                         layer->cpu_gate_scale.bytes().empty() ? nullptr : layer->cpu_gate_scale.data<float>(),

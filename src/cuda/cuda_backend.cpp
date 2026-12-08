@@ -18,6 +18,11 @@
 
 namespace fusionrt {
 
+std::mutex& cuda_graph_submission_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
 static inline void cpu_relax_pause() {
 #ifdef FUSIONRT_X86_PAUSE
     _mm_pause();
@@ -609,6 +614,7 @@ void CudaGraphExec::capture(cudaStream_t stream, const std::function<void()>& fn
     const CudaDeviceGuard device(context);
     CudaGraphExec next;
     next.context_ = context;
+    const std::lock_guard capture_guard(cuda_graph_submission_mutex());
     FUSIONRT_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
     try {
         fn();

@@ -1,6 +1,7 @@
 #include "cuda_ir.h"
 #include "cuda_profile.h"
 #include "cuda_moe_pool.h"
+#include "cuda_moe_prefetch.h"
 #include "cuda_moe_prefill.h"
 #include "cuda_shared_expert_prefill.h"
 #include "cuda_moe_window.h"
@@ -905,6 +906,8 @@ bool CudaSparseMoELayer::try_prefill_expert_chunk(CudaContext& ctx, Tensor& acti
     }
     const int parity = pool->shared_prefill->prepare(*this, stream);
     pool->record_prefill_routes_async(pool_layer_index, ids.ptr<int32_t>(), rows * K, stream);
+    if (pool->prefetch) pool->prefetch->record_sample(pool->layers[pool_layer_index].model_moe_index,
+                                                    ids.ptr<int32_t>(), rows, K, stream);
     const auto window = pool->shared_prefill->bank(*this, parity);
     cuda_ops::moe_window_chunk_gate(chunk, activations.ptr<float>(), ids.ptr<int32_t>(),
         gpu_gate_up_w, gpu_up_w, window, rows, H, I, K, E, geglu, arena, stream);
@@ -1084,6 +1087,9 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         topk_w = cuda_scratch(ctx, {M, K});
     }
     route_moe(ctx, *this, router_input, logits, topk_idx, topk_w, M, coreset_top_p);
+    if (!capturing && pool && pool->prefetch)
+        pool->prefetch->record_sample(pool->layers[pool_layer_index].model_moe_index,
+                                     topk_idx.ptr<int32_t>(), M, K, stream);
 
     float* host_x = nullptr;
     float* host_out = nullptr;
@@ -1114,9 +1120,14 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     const auto cold_staging_bytes = cold_cap ? cold_map_bytes + cold_cap * cold_stride :
         (window_pool ? cold_map_bytes : 0);
     const bool observe_mapped_routes = observed && borrowed > 0;
+    // Logits are dead after routing. Reuse their storage for the dispatch's
+    // immutable placement snapshot, keeping original expert IDs for scales.
+    auto* resolved = async_ring_eligible && pool->prefetch_slots
+        ? static_cast<int32_t*>(logits.data) : nullptr;
+    const auto* hot_map = resolved ? resolved : d_expert_to_slot.ptr<int32_t>();
     if (async_ring_eligible) {
         pool->async_ring->launch_dispatch(pool_layer_index, E, d_expert_to_slot.ptr<int32_t>(),
-            topk_idx.ptr<int32_t>(), topk_w.ptr<float>(), x_norm.ptr<float>(), M, K, stream);
+            topk_idx.ptr<int32_t>(), topk_w.ptr<float>(), x_norm.ptr<float>(), M, K, stream, resolved, slot_count);
     } else if (cold_experts && !full_window && !elastic_prefill) {
         const auto input_bytes = x_norm.nbytes() + topk_w.nbytes() + topk_idx.nbytes();
         const auto packet_bytes = input_bytes + x_norm.nbytes();
@@ -1202,7 +1213,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                     x_norm.ptr<float>() + hidden_offset, indices + route_offset, gate.ptr(), gate.dtype,
                     up.data ? up.ptr() : nullptr, up.dtype, down.ptr(), down.dtype, topk_w.ptr<float>() + route_offset,
                     out.ptr<float>() + hidden_offset, inter, H, I, K, count, stream, first,
-                    geglu, gate_scale.ptr<float>(), up_scale.ptr<float>(), d_expert_to_slot.ptr<int32_t>(),
+                    geglu, gate_scale.ptr<float>(), up_scale.ptr<float>(), hot_map,
                     std::min(batch, M - row), ctx.cpu_moe_q8() ? &arena : nullptr);
             }
         };
@@ -1220,7 +1231,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                         count, H, I, K, E, geglu, arena, stream, projection_scales);
                 }
                 return cuda_ops::moe_grouped_mmq_f32(x_norm.ptr<float>() + row * H, topk_idx.ptr<int32_t>() + row * K,
-                    topk_w.ptr<float>() + row * K, d_expert_to_slot.ptr<int32_t>(), gate, up, down,
+                    topk_w.ptr<float>() + row * K, hot_map, gate, up, down,
                     out.ptr<float>() + row * H, count, H, I, K, E, geglu, arena, stream, first, projection_scales);
             };
             // Bound route scratch by the available arena rather than falling back to
@@ -1241,11 +1252,14 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         int base_batch = 0, borrowed_batch = 0;
         if (slot_count > 0) {
             wall_call(l_grp_w, s_msp.grp_ms, [&]() {
-                grouped_base = run_grouped(gpu_gate_up_w, gpu_up_w, gpu_down_w, moe_out, 0);
+                const auto& gate = resolved ? pool->gpu_gate_up_w : gpu_gate_up_w;
+                const auto& up = resolved ? pool->gpu_up_w : gpu_up_w;
+                const auto& down = resolved ? pool->gpu_down_w : gpu_down_w;
+                grouped_base = run_grouped(gate, up, down, moe_out, 0);
                 base_batch = grouped_base ? last_grouped_batch : 0;
                 if (!grouped_base) {
                     if (shared_prefill) throw std::runtime_error("Shared MoE window has no compatible grouped MMQ tile");
-                    run_hot(gpu_gate_up_w, gpu_up_w, gpu_down_w, moe_out, 0, slot_count, topk_idx.ptr<int32_t>());
+                    run_hot(gate, up, down, moe_out, 0, static_cast<int>(gate.shape[0]), topk_idx.ptr<int32_t>());
                 }
             });
         }
@@ -1287,7 +1301,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     if (dp_layer) FUSIONRT_CUDA_CHECK(cudaEventRecord(dp_layer->moe_hot, stream));
     if (async_ring_eligible) {
         if (dp_layer) FUSIONRT_CUDA_CHECK(cudaEventRecord(dp_layer->moe_pcie, stream));
-        pool->async_ring->launch_wait_done(pool_layer_index, stream);
+        pool->async_ring->launch_wait_done(pool_layer_index, stream, pool->profile_async_wait);
         const bool add_residual = !router_scale.data && !prenormalized;
         pool->async_ring->launch_merge_out(pool_layer_index, moe_out.ptr<float>(), x_in_out.ptr<float>(),
                                            M * H, has_gpu_output, add_residual, stream);

@@ -136,6 +136,12 @@ private:
 
 inline constexpr int kMoeAsyncMaxM = 9;
 inline constexpr int kMoeAsyncMaxK = 16;
+inline constexpr int kMoePrefetchSlots = 2;
+
+// One optional (expert + 1, relative slot) pair plus the target dispatch generation.
+constexpr uint16_t moe_prefetch_route(int expert, int slot) {
+    return static_cast<uint16_t>((expert + 1) * kMoePrefetchSlots + slot);
+}
 
 // Coherent mapped host slot metadata per MoE layer for zero-doorbell graph-safe dispatch.
 struct alignas(64) MoeAsyncSlotMeta {
@@ -145,8 +151,13 @@ struct alignas(64) MoeAsyncSlotMeta {
     int32_t M;
     int32_t K;
     int32_t miss_count;
+    uint32_t prefetch_hit_slots;
+    alignas(4) uint32_t prefetch_generation; // host publishes between traversals
+    alignas(8) uint64_t prefetch_ready; // device-only; producer release, dispatch acquire
+    uint64_t wait_ns;
     int32_t routed_ids[kMoeAsyncMaxM * kMoeAsyncMaxK];
     float routed_weights[kMoeAsyncMaxM * kMoeAsyncMaxK];
+    uint8_t miss_mask[kMoeAsyncMaxM * kMoeAsyncMaxK];
 };
 
 // Graph-capturable GPU->CPU mapped ring for all MoE layers in a pool.
@@ -167,8 +178,10 @@ public:
 
     void launch_dispatch(int layer, int experts, const int32_t* d_slot_map,
                          const int32_t* topk_ids, const float* topk_w, const float* x_norm,
-                         int M, int K, cudaStream_t stream);
-    void launch_wait_done(int layer, cudaStream_t stream);
+                         int M, int K, cudaStream_t stream, int32_t* resolved = nullptr,
+                         int prefetch_base = 0);
+    void publish_prefetch(int layer, uint32_t generation, uint16_t route, cudaStream_t stream);
+    void launch_wait_done(int layer, cudaStream_t stream, bool profile = false);
     void launch_merge_out(int layer, const float* moe_out, float* x_in_out,
                           int total_elems, bool has_gpu_out, bool add_residual, cudaStream_t stream);
 

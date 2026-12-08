@@ -2,6 +2,7 @@
 #include "fusionrt/cuda_host_memory.h"
 
 #include <cuda_runtime.h>
+#include <cuda/atomic>
 
 #include <algorithm>
 
@@ -67,6 +68,10 @@ __global__ void moe_plan_device_kernel(const int32_t* __restrict__ d_routed_ids,
     }
 }
 
+__global__ void k_publish_prefetch_slot(uint64_t* ready, uint64_t publication) {
+    cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(*ready).store(publication, cuda::memory_order_release);
+}
+
 __global__ void k_moe_async_dispatch(int layer, int experts,
                                      const int32_t* __restrict__ d_slot_map,
                                      const int32_t* __restrict__ topk_ids,
@@ -76,19 +81,48 @@ __global__ void k_moe_async_dispatch(int layer, int experts,
                                      uint32_t* __restrict__ d_layer_seq,
                                      int32_t* __restrict__ d_layer_miss,
                                      MoeAsyncSlotMeta* __restrict__ meta,
-                                     float* __restrict__ dev_x_in) {
+                                     float* __restrict__ dev_x_in,
+                                     int32_t* __restrict__ resolved, int prefetch_base) {
     __shared__ int s_miss;
+    __shared__ uint32_t ready_route;
+    __shared__ uint32_t hit_slots;
+    __shared__ uint32_t seq;
     const int tid = threadIdx.x;
-    if (tid == 0) s_miss = 0;
+    if (tid == 0) {
+        s_miss = 0;
+        hit_slots = 0;
+        seq = d_layer_seq[layer] + 1u;
+        ready_route = 0;
+        if (resolved) {
+            const auto generation = cuda::atomic_ref<uint32_t, cuda::thread_scope_system>(meta->prefetch_generation)
+                .load(cuda::memory_order_acquire);
+            const auto ready = cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(meta->prefetch_ready)
+                .load(cuda::memory_order_acquire);
+            if (static_cast<uint32_t>(ready >> 32) == generation) ready_route = static_cast<uint32_t>(ready);
+        }
+    }
     __syncthreads();
 
+    if (resolved) {
+        for (int e = tid; e < experts; e += blockDim.x) {
+            int32_t slot = d_slot_map[e];
+            if (slot < 0 && static_cast<int>(ready_route / kMoePrefetchSlots) == e + 1)
+                slot = prefetch_base + static_cast<int>(ready_route % kMoePrefetchSlots);
+            resolved[e] = slot;
+        }
+        __syncthreads();
+    }
     const int routes = M * K;
     for (int r = tid; r < routes; r += blockDim.x) {
         const int32_t id = topk_ids[r];
         const float w = topk_w[r];
         meta->routed_ids[r] = id;
         meta->routed_weights[r] = w;
-        const int32_t slot = (id >= 0 && id < experts) ? d_slot_map[id] : -1;
+        const int32_t slot = (id >= 0 && id < experts) ? (resolved ? resolved[id] : d_slot_map[id]) : -1;
+        if (resolved) {
+            meta->miss_mask[r] = slot < 0;
+            if (slot >= prefetch_base) atomicOr(&hit_slots, 1u << (slot - prefetch_base));
+        }
         if (slot < 0) atomicAdd(&s_miss, 1);
     }
     __syncthreads();
@@ -99,6 +133,7 @@ __global__ void k_moe_async_dispatch(int layer, int experts,
         meta->M = M;
         meta->K = K;
         meta->miss_count = miss;
+        if (resolved) meta->prefetch_hit_slots = hit_slots;
     }
     if (miss > 0) {
         const int total = M * H;
@@ -113,14 +148,16 @@ __global__ void k_moe_async_dispatch(int layer, int experts,
             for (int i = tid; i < total; i += blockDim.x) dev_x_in[i] = x_norm[i];
         }
     }
+    // The host also consumes all-resident routes. Each publishing lane fences
+    // its own mapped writes, including the activation packet before a CPU miss.
+    if (resolved) __threadfence_system();
     __syncthreads();
     if (tid == 0) {
-        const uint32_t seq = d_layer_seq[layer] + 1u;
         d_layer_seq[layer] = seq;
         meta->seq = seq;
-        if (miss > 0) {
+        if (miss > 0 || resolved) {
             __threadfence_system();
-            meta->doorbell = (seq << 1) | 1u;
+            meta->doorbell = (seq << 1) | (miss > 0 ? 1u : 0u);
             __threadfence_system();
         } else {
             meta->doorbell = (seq << 1);
@@ -128,18 +165,31 @@ __global__ void k_moe_async_dispatch(int layer, int experts,
     }
 }
 
+__device__ uint64_t moe_global_time_ns() {
+    uint64_t now;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+    return now;
+}
+
+template<bool Profile>
 __global__ void k_moe_async_wait_done(int layer,
                                       const uint32_t* __restrict__ d_layer_seq,
                                       const int32_t* __restrict__ d_layer_miss,
-                                      const MoeAsyncSlotMeta* __restrict__ meta,
+                                      MoeAsyncSlotMeta* __restrict__ meta,
                                       const uint32_t* __restrict__ dev_abort) {
-    if (d_layer_miss[layer] == 0) return;
+    if (d_layer_miss[layer] == 0) {
+        if constexpr (Profile) meta->wait_ns = 0;
+        return;
+    }
+    uint64_t start = 0;
+    if constexpr (Profile) start = moe_global_time_ns();
     const uint32_t seq = d_layer_seq[layer];
     while (meta->done_seq < seq && *(const volatile uint32_t*)dev_abort == 0u) {
 #if __CUDA_ARCH__ >= 700
         __nanosleep(64);
 #endif
     }
+    if constexpr (Profile) meta->wait_ns = moe_global_time_ns() - start;
     __threadfence_system();
 }
 
@@ -436,16 +486,25 @@ bool MoeAsyncRingState::init(int num_layers, int hidden, int max_k, cudaStream_t
 
 void MoeAsyncRingState::launch_dispatch(int layer, int experts, const int32_t* d_slot_map,
                                       const int32_t* topk_ids, const float* topk_w, const float* x_norm,
-                                      int M, int K, cudaStream_t stream) {
+                                      int M, int K, cudaStream_t stream, int32_t* resolved, int prefetch_base) {
     const size_t x_off = static_cast<size_t>(layer) * kMoeAsyncMaxM * static_cast<size_t>(hidden_);
     k_moe_async_dispatch<<<1, 256, 0, stream>>>(
         layer, experts, d_slot_map, topk_ids, topk_w, x_norm, M, K, hidden_,
-        d_layer_seq_, d_layer_miss_, dev_meta_ + layer, dev_x_in_ + x_off);
+        d_layer_seq_, d_layer_miss_, dev_meta_ + layer, dev_x_in_ + x_off, resolved, prefetch_base);
 }
 
-void MoeAsyncRingState::launch_wait_done(int layer, cudaStream_t stream) {
-    k_moe_async_wait_done<<<1, 1, 0, stream>>>(
-        layer, d_layer_seq_, d_layer_miss_, dev_meta_ + layer, dev_abort_);
+void MoeAsyncRingState::publish_prefetch(int layer, uint32_t generation, uint16_t route, cudaStream_t stream) {
+    k_publish_prefetch_slot<<<1, 1, 0, stream>>>(
+        &dev_meta_[layer].prefetch_ready, (static_cast<uint64_t>(generation) << 32) | route);
+}
+
+void MoeAsyncRingState::launch_wait_done(int layer, cudaStream_t stream, bool profile) {
+    if (profile)
+        k_moe_async_wait_done<true><<<1, 1, 0, stream>>>(
+            layer, d_layer_seq_, d_layer_miss_, dev_meta_ + layer, dev_abort_);
+    else
+        k_moe_async_wait_done<false><<<1, 1, 0, stream>>>(
+            layer, d_layer_seq_, d_layer_miss_, dev_meta_ + layer, dev_abort_);
 }
 
 void MoeAsyncRingState::launch_merge_out(int layer, const float* moe_out, float* x_in_out,

@@ -22,6 +22,7 @@ namespace fusionrt {
 
 struct CpuMoeL2Slabs;
 class CudaSharedExpertPrefill;
+class CudaMoePrefetch;
 
 // Shared cross-layer L1 GPU pool for a compatibility equivalence class of MoE
 // layers (identical expert tensor geometry and quant codecs). Layers in the pool
@@ -76,6 +77,9 @@ struct CudaMoePool {
     size_t unit_up = 0;
     size_t unit_down = 0;
     int l1_slots = 0;
+    int prefetch_slots = 0;  // physical slots past the exclusive resident/borrower range
+    CudaMoePrefetch* prefetch = nullptr;
+    std::atomic<int> prefetch_l2_lease{-1};
     int E = 0;
     int device_id = -1;
     std::vector<LayerRef> layers;
@@ -151,6 +155,8 @@ struct CudaMoePool {
     CpuMoeWorkspace* async_cpu_ws_ = nullptr;
     std::atomic<bool> async_cpu_q8_{true};
     bool async_step_in_flight = false;
+    bool profile_async_wait = false;
+    std::array<uint64_t, 2> profiled_wait_ns{}, profiled_cpu_misses{};
     size_t async_swap_cursor = 0;
 
     // Disjoint pinned L2 host tier (L1 U L2 bijection across all pool layers)
