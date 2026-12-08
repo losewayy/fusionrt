@@ -13,7 +13,7 @@ flowchart LR
     W["上游权重<br/>GGUF (21+ 量化) / HF Safetensors"] --> P["inferpeak 硬件画像<br/>(cost_model.h)"]
     P --> S["有界显存调度器<br/>热 GPU L1 专家 · 分层主机 MoE · 分页 KV"]
     S --> B["CUDA Graph + MMQ / NVFP4<br/>或 Vulkan 协同矩阵"]
-    B --> O["CLI (run / bench) · OpenAI/Anthropic HTTP (:v1) · ComfyUI / WebUI"]
+    B --> O["CLI (run / bench) · OpenAI/Anthropic HTTP (:v1) · WebUI · ComfyUI"]
 ```
 
 - **原权重直读，零转换**：支持 21+ 种 GGUF 量化（`Q4_K`、`Q6_K`、`Q8_0`、`IQ*`、`MXFP4`、`PTQ1_0`、`NVFP4` 等）和 Hugging Face 目录直读。
@@ -94,7 +94,7 @@ Vulkan 测试固定加载 `nv-vk64.json` 以选中 RTX 5070 Ti 独显；缺失�
 
 - [inferpeak](https://github.com/losewayy/inferpeak) — 跨后端硬件带宽、缓存拐点与算力画像工具，导出 `device_profile.<backend>.json`。
 - [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT) — 基于 `fusionrt_ops` 的 ComfyUI GGUF 与 `NVFP4` 扩散加速扩展。
-- [fusionrt-ui](https://github.com/losewayy/fusionrt-ui) — 精密仪器风桌面控制台、实时示波器与 Go 单文件启动器。
+- [webui](webui/README.md) — 精密仪器风桌面控制台、实时示波器与 Go 单文件启动器（位于 `webui/`）。
 - [kernprobe](https://github.com/losewayy/kernprobe) — 差分数值检验与算子 Roofline 分析工具。
 
 ## License

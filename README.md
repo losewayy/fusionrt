@@ -13,7 +13,7 @@ flowchart LR
     W["GGUF (21+ quants) / HF Safetensors"] --> P["inferpeak hardware profile<br/>(cost_model.h)"]
     P --> S["Bounded VRAM Scheduler<br/>Hot L1 GPU Experts · Tiered Host MoE · Paged KV"]
     S --> B["CUDA Graph + MMQ / NVFP4<br/>or Vulkan CoopMat"]
-    B --> O["CLI (run / bench) · OpenAI/Anthropic HTTP (:v1) · ComfyUI / WebUI"]
+    B --> O["CLI (run / bench) · OpenAI/Anthropic HTTP (:v1) · WebUI · ComfyUI"]
 ```
 
 - **Zero conversion**: Load upstream GGUF (`Q4_K`/`Q6_K`/`Q8_0`/`IQ*`/`MXFP4`/`PTQ1_0`/`NVFP4`) or Hugging Face `config.json` + Safetensors directories straight from disk.
@@ -94,7 +94,7 @@ Vulkan runs pin `nv-vk64.json` so the discrete RTX 5070 Ti is selected over the 
 
 - [inferpeak](https://github.com/losewayy/inferpeak) — Hardware memory-bandwidth and compute profiler generating `device_profile.<backend>.json`.
 - [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT) — ComfyUI extension powered by `fusionrt_ops` for GGUF and `NVFP4` diffusion models.
-- [fusionrt-ui](https://github.com/losewayy/fusionrt-ui) — Precision Instrument desktop console and Go launcher for `fusionrt serve`.
+- [webui](webui/README.md) — Precision Instrument desktop console and Go launcher for `fusionrt serve` (`webui/`).
 - [kernprobe](https://github.com/losewayy/kernprobe) — Differential logits parity and operator roofline toolkit.
 
 ## License

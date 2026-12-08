@@ -43,3 +43,8 @@ Thumbs.db
 # Benchmark outputs
 bench_results/
 *.bench.json
+
+# WebUI dependencies & build outputs
+node_modules/
+webui/dist/
+webui/.preview/

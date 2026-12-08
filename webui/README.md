@@ -19,6 +19,7 @@ flowchart LR
 Requires Node.js and Go 1.23+.
 
 ```sh
+cd webui
 npm ci
 npm run check
 npm run bundle
