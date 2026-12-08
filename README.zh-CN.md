@@ -25,41 +25,58 @@ CLI 会在适用时自动选择硬件画像、配套视觉投影、CUDA Graph �
 
 ## 实测对比
 
-![CUDA 解码吞吐](docs/benchmarks_decode.svg)
+2026-12-08 在 Windows 11 专业版（26200）、AMD Ryzen 9 8945HX、2×16 GiB DDR5-5600、RTX 5070 Ti Laptop GPU（`sm_120`，12 GB 物理显存，驱动 621.47）上单进程独占实测。
 
-![CUDA 与 Vulkan 预填吞吐](docs/benchmarks_prefill_kv.svg)
+- **FusionRT**：Qwen4 16K–256K、三域 Decode 与 Qwen4 `bench-model` 补测为本地 `main` `4bae0b6`，Qwen4 4K/8K `--ubatch 16384` 基线与其余 11 套 `bench-model` 模型为本地 `main` `44aff7d`（MSVC + CUDA 13.4 + Vulkan SDK Release，`CMAKE_CUDA_ARCHITECTURES=120-real`）。
+- **Basalt**：官方 Windows x64 `v0.7.1`（`7f065b409b`），本机 `Qwen4-35B-A3B-NVFP4.basalt`。
+- **Strata**：官方 `v0.2.29`（`3f72fa2`）包内 `strata-q4-lite` CUDA 13 `0.1.77`（`84b1e8307f54`），本机 `Qwen4-35B-A3B-Compact.strata` + `Qwen4-35B-A3B-PLE-Q4.gguf`（`--spec 0`）。
+- **llama.cpp**：官方 Windows 发行版 `b13070`（`b40e0def7`），CUDA 13.5 / Vulkan 包。
 
-2026-12-02 在 Windows WDDM、RTX 5070 Ti Laptop GPU（12 GB）上实测，同一时刻只运行一个 GPU 进程。FusionRT 为 `91e51d1`；对照为 llama.cpp 官方 CUDA 13.5 发行版 `b12921`（`08dc1cea9`），Bonsai 除外，使用 PrismML `43f31f4`。除非另有说明，使用 ubatch 512，数值为三次测量的均值，单位为 token/s。这里的 `bench-model` / `llama-bench` 吞吐不是端到端 `run` 吞吐。
+### Qwen4-35B-A3B 四引擎横评（CUDA）
 
-### CUDA 单路吞吐（F16 KV）
+吞吐单位为 `tok/s`，均禁用前缀复用。显存为 NVML 采样全卡峰值（`MiB`，含桌面 WDDM 占用），主机内存为 Windows `PeakWorkingSetSize`（`MiB`）。
 
-| 模型 / 量化 | 提示词 / 生成 | 对照预填 / 解码 | FusionRT 预填 / 解码 |
-| :--- | ---: | ---: | ---: |
-| Gemma 4 E2B Q4_K_M | 2048 / 128 | 25004.79 / 222.07 | 26389.79 / 243.16 |
-| Gemma 4 E4B Q4_K_M | 2048 / 128 | 10056.86 / 122.18 | 9189.67 / 145.10 |
-| Qwen3-0.6B Q4_K_M | 512 / 64 | 30547.59 / 573.04 | 40873.92 / 705.68 |
-| Qwen3-0.6B Q6_K | 512 / 64 | 29027.18 / 517.06 | 31952.26 / 602.41 |
-| Qwen3.5-2B UD-Q4_K_XL | 512 / 64 | 14725.18 / 273.50 | 15042.32 / 298.43 |
-| Qwen3.5-2B Q6_K | 512 / 64 | 12864.12 / 242.32 | 12990.90 / 261.49 |
-| Qwen3VL-4B Q4_K_M | 512 / 64 | 7480.83 / 152.17 | 6606.24 / 180.46 |
-| Ternary-Bonsai PTQ1_0 | 2048 / 128 | 1285.34 / 66.88 | 1332.71 / 68.69 |
-| Qwen3.8-27B CRACK IQ2_M | 512 / 64 | 936.91 / 34.98 | 666.09 / 32.36 |
+| 引擎 | 4K | 8K | 16K | 64K | 128K | 256K | Conv | Struct | Prose | 显存峰值 MiB | 主机 RSS 峰值 MiB | 格式 / 权重 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| FusionRT (`4bae0b6`) | — | — | 3,409.6 | 3,291.7 | 3,051.4 | 2,612.3 | 102.79 | 104.63 | 99.14 | 11,749 | 22,456 | RadixArk NVFP4 Safetensors 原读（`Q8_0` KV） |
+| FusionRT (`4bae0b6`) | — | — | 2,232.4 | 2,251.0 | 2,054.5 | 1,856.6 | 90.58 | 89.24 | 88.40 | 11,383 | 21,648 | 分片 `UD-Q4_K_M` GGUF 原读（`Q8_0` KV） |
+| FusionRT (`44aff7d` 基线) | 3,625.84 | 4,054.94 | 4,038.26 | 3,089.75 | 2,283.59 | 1,423.51 | 86.78 | 93.85 | 104.65 | 11,672 | 23,351 | RadixArk NVFP4 Safetensors 原读（`Q8_0` KV） |
+| FusionRT (`44aff7d` 基线) | 3,001.85 | 3,709.16 | 3,163.77 | 2,542.39 | 1,962.28 | 1,295.47 | 83.05 | 82.92 | 85.97 | 11,627 | 23,305 | 分片 `UD-Q4_K_M` GGUF 原读（`Q8_0` KV） |
+| llama.cpp (`b13070`) | 1,263.24 | 1,608.88 | 1,639.55 | 1,394.00 | 1,308.51 | 1,079.73 | 50.25 | 51.15 | 50.70 | 12,032 | 22,537 | 同一分片 `UD-Q4_K_M` GGUF（`Q8_0` KV） |
+| Basalt (`v0.7.1`) | 4,428.59 | 4,889.29 | 6,166.82 | 4,697.25 | 6,054.11 | 5,824.39 | 128.30 | 109.73 | 115.47 | 12,146 | 21,342 | 预打包 `NVFP4.basalt`（`int8` KV） |
+| Strata (`q4-lite 0.1.77`) | 2,987.38 | 2,984.23 | 2,982.98 | 2,878.75 | 2,750.42 | 2,420.95 | 115.51 | 114.55 | 115.06 | 11,928 | 16,211 | `Compact.strata` + `PLE-Q4.gguf`（`int8` KV） |
 
-FusionRT 两项 Gemma 测试均报告 `row_prune=true`；默认策略在可以裁剪共享 KV 尾部时使用即时预填。
+权重格式、量化与精度边界说明：
 
-CRACK 两边均使用默认分层和图策略。FusionRT 有 64/64 个主干层驻留显存，流式加载 0 层，报告 `graph=false`。llama.cpp 在同配置的详细日志运行中报告 66/66 层卸载到 GPU（其计数包含非主干层）。 独立 CUDA 跟踪确认发生图启动。
+- **测试口径**：`44aff7d` 的 4K–256K 使用 `bench-real --ubatch 16384 --decode-tokens 8` 首遍 `prefill_tok_s`。`4bae0b6` 的 16K–256K 使用 `bench-real --decode-tokens 1 --graph` 默认 ubatch 下重置状态无前缀命中的第二遍（warm kernel、零前缀复用）Prefill 吞吐（冷进程首遍 256K `prefill_tok_s` 亦分别为 `2,575.35` 与 `1,893.10 tok/s`），显存与 RSS 峰值取自同版本 `bench-model`。
+- **同 GGUF 对比 llama.cpp**：直接读取同一套分片 `UD-Q4_K_M` GGUF 时，FusionRT（`4bae0b6`）三域 Decode（`90.58 / 89.24 / 88.40 tok/s`）为 `llama.cpp b13070`（`50.25 / 51.15 / 50.70 tok/s`）的 **1.80× / 1.74× / 1.74×**，256K Prefill 快 **1.72×**（`1,856.6` vs `1,079.73 tok/s`）。同一权重文件仍不代表聊天模板与 KV 实现逐 token 等价。
+- **跨格式精度差异（不隐瞒短板）**：Basalt 使用专用 `.basalt` 包（重排专家、低精度 dense/HC、量化 PLE，且 Decode 启用 `--spec 8` MTP），仍是 256K Prefill（`5,824.39 tok/s`）与 Conv/Prose Decode 最快的引擎；Strata 使用 `Compact` 混合低比特量化 + `Q4` PLE，Decode 稳定在 `115 tok/s` 一线。FusionRT 直接原读 RadixArk NVFP4 并配合 `Q8_0` KV（相对 BF16 已有量化，并非绝对无损），在 64K–256K Prefill 上（`3,291.7 / 3,051.4 / 2,612.3 tok/s`）超过 Strata q4-lite，但长文本绝对吞吐仍低于 Basalt 低精度专有路径。
 
-### CUDA 长上下文（K8V4）
+### 本机 13 套文本模型对比 `llama.cpp b13070`（`pp512 / tg192`）
 
-每项测一次。预填从空缓存处理 31800 token；解码先单独准备 31800 token 前缀，再生成 128 token。对照使用 `q8_0` Key、`q4_0` Value 并开启 Flash Attention（`-fa on`）。两边均自动分配权重，Qwen3.6 的工作分布在 CPU 和 GPU 上。
+单元格依次为 **pp512 tok/s / tg192 tok/s / NVML 全卡峰值 MiB**（FusionRT `bench-model` 取中位数，`llama-bench` 取两次平均）。Vulkan 测试固定 NVIDIA `nv-vk64.json` 以免误选核显。Qwen4 行于 `4bae0b6` 实测，其余 11 套模型于 `44aff7d` 实测。
 
-| 模型 | 对照 pp31800 / tg128 | FusionRT pp31800 / tg128 |
-| :--- | ---: | ---: |
-| Gemma 4 E2B Q4_K_M | 15190.52 / 148.80 | 10096.87 / 130.97 |
-| Ternary-Bonsai PTQ1_0 | 1000.06 / 33.09 | 1116.77 / 45.52 |
-| Qwen3.6-35B-A3B UD-Q3_K_XL | 924.19 / 44.42 | 613.99 / 27.80 |
+| 模型 / 权重 | FusionRT CUDA | FusionRT Vulkan | llama.cpp CUDA | llama.cpp Vulkan |
+|---|---:|---:|---:|---:|
+| Clover-35B-A3B Preview · `AD-IQ3_S/IQ3_XXS` | 1,049.12 / 80.22 / 11,224 | OOM | 933.97 / 79.81 / 11,441 | 95.88 / 48.18 / 11,031 |
+| Gemma 4 E2B IT · `Q4_K_M` | 23,542.12 / 260.79 / 5,162 | 6,148.77 / 125.48 / 5,054 | 21,999.08 / 237.89 / 3,523 | 23,151.76 / 207.48 / 3,386 |
+| Gemma 4 E4B IT · `Q4_K_M` | 10,284.00 / 157.45 / 6,652 | 3,711.24 / 81.63 / 6,529 | 9,644.86 / 135.93 / 5,111 | 9,678.93 / 130.17 / 4,983 |
+| Qwen3-0.6B · `Q4_K_M` | 43,714.54 / 756.66 / 2,326 | 21,688.62 / 411.29 / 2,125 | 32,543.59 / 617.49 / 2,965 | 33,971.49 / 499.93 / 2,881 |
+| Qwen3-0.6B · `Q6_K` | 36,027.51 / 644.73 / 2,440 | 20,385.35 / 371.97 / 2,215 | 27,446.40 / 539.33 / 3,059 | 30,523.97 / 490.39 / 2,974 |
+| Qwen3.5-2B · `Q4_K_M` | 17,036.14 / 358.81 / 3,142 | 不支持 | 15,629.91 / 307.38 / 3,223 | 15,169.38 / 262.55 / 3,161 |
+| Qwen3.5-2B · `Q6_K` | 14,467.65 / 296.41 / 3,480 | 不支持 | 13,998.86 / 278.19 / 3,501 | 14,635.32 / 248.89 / 3,437 |
+| Qwen3.5-2B · `UD-Q4_K_XL` | 16,497.42 / 338.68 / 3,230 | 不支持 | 15,836.98 / 304.98 / 3,379 | 15,491.40 / 258.31 / 3,217 |
+| Qwen3.8-27B CRACK · `IQ2_M` | 1,001.52 / 40.12 / 11,618 | 不支持 | 1,033.87 / 38.15 / 11,121 | 109.94 / 28.62 / 10,635 |
+| Qwen3VL-4B Instruct · `Q4_K_M` | 7,455.49 / 200.36 / 4,368 | 不支持 | 8,014.79 / 168.34 / 5,309 | 7,398.07 / 165.29 / 5,765 |
+| Qwen4-35B-A3B · `UD-Q4_K_M` | 370.42 / 83.56 / 11,383 | 不支持 | 495.45 / 49.35 / 10,921 | 264.93 / 29.46 / 11,383 |
+| Qwen4-35B-A3B · `NVFP4` | 268.03 / 101.35 / 11,749 | 不支持 | 不支持 | 不支持 |
+| Ternary Bonsai 2.5 27B · `PTQ1_0-MTP` | 1,482.95 / 75.11 / 8,626 | 不支持 | 不支持 | 不支持 |
 
-两套对照都以量化格式存储 KV。预编译的 Flash Attention 向量内核缺少 `q8_0`/`q4_0` 组合时，会在计算注意力前将 K 和 V 转为 F16。 Qwen3.6 的 llama.cpp 对照使用 `-fitt 1024 -fitc 31928`：默认全 GPU 分配的模型缓冲区超出物理显存，因此在计时前停止了该次运行。
+短板与覆盖边界说明：
+
+- FusionRT CUDA 在双方共同支持的全部 11 套模型上 Decode 均高于 `llama.cpp b13070`，但在短提示词 `pp512` 上，`Qwen4 UD-Q4_K_M`（`370.42` vs `495.45`）、`Qwen3VL-4B`（`7,455.49` vs `8,014.79`）与 `Qwen3.8-27B CRACK IQ2_M`（`1,001.52` vs `1,033.87`）仍落后。
+- FusionRT Vulkan 在小模型（`Gemma 4 E2B/E4B`、`Qwen3-0.6B`）显著慢于 `llama.cpp Vulkan`，`Clover` 触发 scratch 显存不足 OOM，`Qwen4` 明确要求 CUDA，测试的 `Qwen3.5`、`Qwen3VL`、`CRACK` 与 `Bonsai` 变体目前受限于 Vulkan 后端 MRoPE 支持。
+- `llama.cpp b13070` 不支持本机 `Bonsai PTQ1_0`（`ggml type 143`）与原始 `NVFP4` Safetensors 目录。
 
 ### Vulkan KV 缓存
 

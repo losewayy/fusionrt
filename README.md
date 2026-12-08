@@ -25,41 +25,58 @@ Scoped to single-GPU consumer hardware, `fusionrt` structures a few core layers 
 
 ## Benchmarks
 
-![CUDA decode throughput](docs/benchmarks_decode.svg)
+Measured on 2026-12-08 on Windows 11 Pro (26200), AMD Ryzen 9 8945HX, 2×16 GiB DDR5-5600, NVIDIA GeForce RTX 5070 Ti Laptop GPU (`sm_120`, 12 GB physical VRAM, driver 621.47), one GPU process at a time.
 
-![CUDA and Vulkan prefill throughput](docs/benchmarks_prefill_kv.svg)
+- **FusionRT**: Local `main` `4bae0b6` (Qwen4 16K–256K, 3-domain Decode, and Qwen4 `bench-model` cells) and `44aff7d` (Qwen4 4K/8K `--ubatch 16384` baseline and the remaining 11 `bench-model` models), Release build with MSVC + CUDA 13.4 + Vulkan SDK (`CMAKE_CUDA_ARCHITECTURES=120-real`).
+- **Basalt**: Official Windows x64 `v0.7.1` (`7f065b409b`), local `Qwen4-35B-A3B-NVFP4.basalt`.
+- **Strata**: Official `v0.2.29` (`3f72fa2`) `strata-q4-lite` CUDA 13 `0.1.77` (`84b1e8307f54`), local `Qwen4-35B-A3B-Compact.strata` + `Qwen4-35B-A3B-PLE-Q4.gguf` (`--spec 0`).
+- **llama.cpp**: Official Windows release `b13070` (`b40e0def7`), CUDA 13.5 and Vulkan builds.
 
-Measured on 2026-12-02 on Windows WDDM with an RTX 5070 Ti Laptop GPU (12 GB), one GPU process at a time. FusionRT is `91e51d1`; the reference is the official llama.cpp CUDA 13.5 release `b12921` (`08dc1cea9`), except Bonsai, which uses PrismML `43f31f4`. Unless noted, throughput is the mean of three repetitions in tokens/s, ubatch 512. These are `bench-model` / `llama-bench` measurements, not end-to-end `run` throughput.
+### Qwen4-35B-A3B 4-engine comparison (CUDA)
 
-### Single-stream CUDA, F16 KV
+Throughput in `tok/s`; zero prefix cache reuse in all engines. VRAM is sampled NVML full-card peak (`MiB`, including desktop WDDM); host RSS is Windows `PeakWorkingSetSize` (`MiB`).
 
-| Model / quantization | Prompt / generation | Reference prefill / decode | FusionRT prefill / decode |
-| :--- | ---: | ---: | ---: |
-| Gemma 4 E2B Q4_K_M | 2048 / 128 | 25004.79 / 222.07 | 26389.79 / 243.16 |
-| Gemma 4 E4B Q4_K_M | 2048 / 128 | 10056.86 / 122.18 | 9189.67 / 145.10 |
-| Qwen3-0.6B Q4_K_M | 512 / 64 | 30547.59 / 573.04 | 40873.92 / 705.68 |
-| Qwen3-0.6B Q6_K | 512 / 64 | 29027.18 / 517.06 | 31952.26 / 602.41 |
-| Qwen3.5-2B UD-Q4_K_XL | 512 / 64 | 14725.18 / 273.50 | 15042.32 / 298.43 |
-| Qwen3.5-2B Q6_K | 512 / 64 | 12864.12 / 242.32 | 12990.90 / 261.49 |
-| Qwen3VL-4B Q4_K_M | 512 / 64 | 7480.83 / 152.17 | 6606.24 / 180.46 |
-| Ternary-Bonsai PTQ1_0 | 2048 / 128 | 1285.34 / 66.88 | 1332.71 / 68.69 |
-| Qwen3.8-27B CRACK IQ2_M | 512 / 64 | 936.91 / 34.98 | 666.09 / 32.36 |
+| Engine | 4K | 8K | 16K | 64K | 128K | 256K | Conv | Struct | Prose | Peak VRAM MiB | Peak RSS MiB | Format / weights |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| FusionRT (`4bae0b6`) | — | — | 3,409.6 | 3,291.7 | 3,051.4 | 2,612.3 | 102.79 | 104.63 | 99.14 | 11,749 | 22,456 | RadixArk NVFP4 Safetensors (`Q8_0` KV) |
+| FusionRT (`4bae0b6`) | — | — | 2,232.4 | 2,251.0 | 2,054.5 | 1,856.6 | 90.58 | 89.24 | 88.40 | 11,383 | 21,648 | Split `UD-Q4_K_M` GGUF (`Q8_0` KV) |
+| FusionRT (`44aff7d` baseline) | 3,625.84 | 4,054.94 | 4,038.26 | 3,089.75 | 2,283.59 | 1,423.51 | 86.78 | 93.85 | 104.65 | 11,672 | 23,351 | RadixArk NVFP4 Safetensors (`Q8_0` KV) |
+| FusionRT (`44aff7d` baseline) | 3,001.85 | 3,709.16 | 3,163.77 | 2,542.39 | 1,962.28 | 1,295.47 | 83.05 | 82.92 | 85.97 | 11,627 | 23,305 | Split `UD-Q4_K_M` GGUF (`Q8_0` KV) |
+| llama.cpp (`b13070`) | 1,263.24 | 1,608.88 | 1,639.55 | 1,394.00 | 1,308.51 | 1,079.73 | 50.25 | 51.15 | 50.70 | 12,032 | 22,537 | Same split `UD-Q4_K_M` GGUF (`Q8_0` KV) |
+| Basalt (`v0.7.1`) | 4,428.59 | 4,889.29 | 6,166.82 | 4,697.25 | 6,054.11 | 5,824.39 | 128.30 | 109.73 | 115.47 | 12,146 | 21,342 | Prepacked `NVFP4.basalt` (`int8` KV) |
+| Strata (`q4-lite 0.1.77`) | 2,987.38 | 2,984.23 | 2,982.98 | 2,878.75 | 2,750.42 | 2,420.95 | 115.51 | 114.55 | 115.06 | 11,928 | 16,211 | `Compact.strata` + `PLE-Q4.gguf` (`int8` KV) |
 
-FusionRT reported `row_prune=true` on both Gemma runs; the default policy uses eager prefill when it can prune the shared-KV tail.
+Notes on weights, quantization, and precision boundaries:
 
-CRACK uses default placement and graph policy on both engines. FusionRT kept 64/64 repeating layers resident, streamed 0 and reported `graph=false`. In a matching verbose run, llama.cpp reported 66/66 layers offloaded (its counter includes non-trunk layers). A separate CUDA trace confirmed graph launches.
+- **Methodology**: `44aff7d` 4K–256K ran `bench-real --ubatch 16384 --decode-tokens 8` (first-pass `prefill_tok_s`). `4bae0b6` 16K–256K ran `bench-real --decode-tokens 1 --graph` with default ubatch and zero prefix-cache hit on the second prefill pass (cold first-pass 256K `prefill_tok_s` also reached `2,575.35` on NVFP4 and `1,893.10` on GGUF); its VRAM and RSS peaks are from the matching `bench-model` run.
+- **Same GGUF vs llama.cpp**: Reading the exact same `UD-Q4_K_M` GGUF without re-packing, FusionRT (`4bae0b6`) delivers **1.80× / 1.74× / 1.74×** the 3-domain Decode throughput of `llama.cpp b13070` (`90.58 / 89.24 / 88.40` vs `50.25 / 51.15 / 50.70 tok/s`) and **1.72×** at 256K Prefill (`1,856.6` vs `1,079.73 tok/s`). Even on the same GGUF file, chat templates and KV implementations differ across engines so outputs are not bitwise identical.
+- **Non-iso-precision tradeoffs**: Basalt uses an engine-specific `.basalt` package (repacked experts, low-precision dense/HC, quantized PLE, and `--spec 8` MTP during decode) and leads on 256K prefill (`5,824.39 tok/s`) and Conv/Prose decode; Strata uses `Compact` mixed low-bit quantization plus `Q4` PLE and leads `UD-Q4_K_M` on decode (`115 tok/s`). FusionRT loads un-converted RadixArk NVFP4 Safetensors directly with `Q8_0` KV (quantized relative to BF16, not lossless) and surpasses Strata at 64K–256K prefill (`3,291.7 / 3,051.4 / 2,612.3 tok/s`), while trading lower 256K prefill against Basalt's `.basalt` low-precision path.
 
-### Long-context CUDA, K8V4
+### Local 13-model matrix vs `llama.cpp b13070` (`pp512 / tg192`)
 
-One repetition per test. Prefill processes 31,800 tokens from an empty cache; decode generates 128 tokens after a separate 31,800-token prefix. The references use `q8_0` keys, `q4_0` values and Flash Attention (`-fa on`). Placement is automatic; Qwen3.6 splits work across CPU and GPU.
+Each cell shows **pp512 tok/s / tg192 tok/s / NVML full-card peak MiB** (`bench-model` median in FusionRT; `llama-bench` 2-run mean in `llama.cpp`). Vulkan runs pin NVIDIA `nv-vk64.json` so the discrete RTX 5070 Ti is selected instead of the integrated GPU. Qwen4 FusionRT rows were measured on `4bae0b6`; the remaining 11 models on `44aff7d`.
 
-| Model | Reference pp31800 / tg128 | FusionRT pp31800 / tg128 |
-| :--- | ---: | ---: |
-| Gemma 4 E2B Q4_K_M | 15190.52 / 148.80 | 10096.87 / 130.97 |
-| Ternary-Bonsai PTQ1_0 | 1000.06 / 33.09 | 1116.77 / 45.52 |
-| Qwen3.6-35B-A3B UD-Q3_K_XL | 924.19 / 44.42 | 613.99 / 27.80 |
+| Model / weights | FusionRT CUDA | FusionRT Vulkan | llama.cpp CUDA | llama.cpp Vulkan |
+|---|---:|---:|---:|---:|
+| Clover-35B-A3B Preview · `AD-IQ3_S/IQ3_XXS` | 1,049.12 / 80.22 / 11,224 | OOM | 933.97 / 79.81 / 11,441 | 95.88 / 48.18 / 11,031 |
+| Gemma 4 E2B IT · `Q4_K_M` | 23,542.12 / 260.79 / 5,162 | 6,148.77 / 125.48 / 5,054 | 21,999.08 / 237.89 / 3,523 | 23,151.76 / 207.48 / 3,386 |
+| Gemma 4 E4B IT · `Q4_K_M` | 10,284.00 / 157.45 / 6,652 | 3,711.24 / 81.63 / 6,529 | 9,644.86 / 135.93 / 5,111 | 9,678.93 / 130.17 / 4,983 |
+| Qwen3-0.6B · `Q4_K_M` | 43,714.54 / 756.66 / 2,326 | 21,688.62 / 411.29 / 2,125 | 32,543.59 / 617.49 / 2,965 | 33,971.49 / 499.93 / 2,881 |
+| Qwen3-0.6B · `Q6_K` | 36,027.51 / 644.73 / 2,440 | 20,385.35 / 371.97 / 2,215 | 27,446.40 / 539.33 / 3,059 | 30,523.97 / 490.39 / 2,974 |
+| Qwen3.5-2B · `Q4_K_M` | 17,036.14 / 358.81 / 3,142 | Unsupported | 15,629.91 / 307.38 / 3,223 | 15,169.38 / 262.55 / 3,161 |
+| Qwen3.5-2B · `Q6_K` | 14,467.65 / 296.41 / 3,480 | Unsupported | 13,998.86 / 278.19 / 3,501 | 14,635.32 / 248.89 / 3,437 |
+| Qwen3.5-2B · `UD-Q4_K_XL` | 16,497.42 / 338.68 / 3,230 | Unsupported | 15,836.98 / 304.98 / 3,379 | 15,491.40 / 258.31 / 3,217 |
+| Qwen3.8-27B CRACK · `IQ2_M` | 1,001.52 / 40.12 / 11,618 | Unsupported | 1,033.87 / 38.15 / 11,121 | 109.94 / 28.62 / 10,635 |
+| Qwen3VL-4B Instruct · `Q4_K_M` | 7,455.49 / 200.36 / 4,368 | Unsupported | 8,014.79 / 168.34 / 5,309 | 7,398.07 / 165.29 / 5,765 |
+| Qwen4-35B-A3B · `UD-Q4_K_M` | 370.42 / 83.56 / 11,383 | Unsupported | 495.45 / 49.35 / 10,921 | 264.93 / 29.46 / 11,383 |
+| Qwen4-35B-A3B · `NVFP4` | 268.03 / 101.35 / 11,749 | Unsupported | Unsupported | Unsupported |
+| Ternary Bonsai 2.5 27B · `PTQ1_0-MTP` | 1,482.95 / 75.11 / 8,626 | Unsupported | Unsupported | Unsupported |
 
-Both references stored quantized KV. In runs where the prebuilt Flash Attention vector kernel lacked the `q8_0`/`q4_0` pair, it converted K and V to F16 for attention. For Qwen3.6, llama.cpp used `-fitt 1024 -fitc 31928`: its default all-GPU placement allocated a model buffer larger than physical VRAM, so that run was stopped before timing.
+Observed gaps and compatibility limits:
+
+- FusionRT CUDA `pp512` trails `llama.cpp` on `Qwen4 UD-Q4_K_M` (`370.42` vs `495.45`), `Qwen3VL-4B` (`7,455.49` vs `8,014.79`), and `Qwen3.8-27B CRACK IQ2_M` (`1,001.52` vs `1,033.87`), while leading Decode across all 11 mutually supported CUDA models.
+- FusionRT Vulkan trails `llama.cpp` Vulkan on small dense models (`Gemma 4 E2B/E4B`, `Qwen3-0.6B`), runs out of scratch memory on `Clover`, requires CUDA for `Qwen4`, and hits MRoPE backend limits on the tested `Qwen3.5`, `Qwen3VL`, `CRACK`, and `Bonsai` variants.
+- `llama.cpp b13070` does not open the local `Bonsai PTQ1_0` GGUF (`ggml type 143`) or raw `NVFP4` Safetensors directories.
 
 ### Vulkan KV cache
 
