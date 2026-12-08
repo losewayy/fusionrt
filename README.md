@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md)
 
 This is a personal research project focused on quantized single-GPU kernels, paged KV caching, and hardware-guided heterogeneous execution, primarily tested on an RTX 5070 Ti Laptop GPU (`sm_120`). It is under active development and not intended as a drop-in production replacement.
 
-The CLI automatically selects available hardware profiles, companion vision projectors, CUDA Graphs, native MTP and CUDA `--fit` placement when applicable. See the [CLI guide](docs/CLI_GUIDE.md) for defaults and overrides. CUDA also supports fused continuous batching for compatible requests; the server provides prefix caching, reasoning replay, thinking budgets and a compaction fallback. Vulkan includes cooperative-matrix prefill and seven KV formats. Availability and incompatibilities depend on backend and model; see the guide for details.
+The CLI automatically selects available hardware profiles, companion vision projectors, CUDA Graphs and CUDA `--fit` placement when applicable. See the [CLI guide](docs/CLI_GUIDE.md) for defaults and overrides. CUDA also supports fused continuous batching for compatible requests; the server provides prefix caching, reasoning replay, thinking budgets and a compaction fallback. Vulkan includes cooperative-matrix prefill and seven KV formats. Availability and incompatibilities depend on backend and model; see the guide for details.
 
 ## Related projects (all WIP)
 

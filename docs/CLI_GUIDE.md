@@ -18,11 +18,11 @@ FusionRT 会按硬件与权重自动把能开的最优能力全部打开，只�
 | **KV Cache 精度（`--kv-dtype`）** | 默认 `auto`，**加载模型时一次性定死**，整个运行期绝不中途切换或清空前缀缓存 | `--kv-dtype f16\|bf16\|fp8\|q8_0\|k8v4\|k4v4\|f32` |
 | **超显存自动分层（`--fit`）** | 默认开启（仅 CUDA）；显存装得下时零开销且保持 CUDA Graph，装不下时自动把溢出层流式卸载到内存 | `--no-fit`（超显存时直接拒载） |
 | **混合 MoE 物理核亲和性** | 默认 `auto`（存在 CPU 冷专家时自动分散绑到物理核，避免超线程争抢；全 GPU 模型不启动 CPU 线程池） | `--cpu-affinity none` 或 `--threads N` |
-| **原生 MTP 投机解码** | 检测到 GGUF 内嵌原生 MTP / NextN 权重，且未开启互斥模式（`--slots > 1` / `--block-diffusion` / `--image` / 路由跟踪）时，自动启用 `--spec-mtp --draft-tokens auto` | `--no-spec-mtp` 关闭，或 `--draft-tokens N` 固定深度 |
+| **原生 MTP 投机解码** | 默认关闭。模型含原生 MTP / NextN 权重且未开启互斥模式时，可用 `--spec-mtp` 启用 | `--draft-tokens N` 固定深度，或用 `--draft-tokens auto` 自适应 |
 | **多模态视觉投影（`--mmproj`）** | `serve`（非块扩散）、`run --image` 和 `inspect --device-memory` 扫描同目录的 `mmproj*.gguf`，按模型身份和输出宽度匹配。CUDA 将投影权重计入显存预算 | `--mmproj FILE` 指定文件，或 `--no-mmproj` 禁用 |
 | **IR 融合与共享 KV 尾部裁剪** | 默认全部开启（`row-prune=last`） | `--unfused` / `FUSIONRT_PREFILL_ROW_PRUNE=off` |
 
-每次自动启用硬件画像、伴生 `mmproj` 或原生 MTP 时，启动日志都会打印一行 `auto-config:` 提示，透明可查。
+每次自动启用硬件画像或伴生 `mmproj` 时，启动日志都会打印一行 `auto-config:` 提示，透明可查。
 
 ---
 
@@ -68,8 +68,8 @@ FusionRT 会按硬件与权重自动把能开的最优能力全部打开，只�
 |---|---|---|---|
 | `--mmproj GGUF` / `--no-mmproj` | 自动发现（`serve` 与 `run --image`） | 挂载视觉投影权重 | 与 `--block-diffusion` 互斥 |
 | `--image PATH` | 空 | 传入图片路径（可重复） | 支持非交错 8-bit PNG、24/32-bit 未压缩 BMP、PPM、PGM |
-| `--spec-mtp` / `--no-spec-mtp` | 检测到原生 MTP 时自动开启 | 启用原生 MTP / NextN 投机解码 | 与 `--spec-ngram`、`--draft-model`、`--block-diffusion` 互斥；`serve` 下开启会退出 `--slots > 1` 连续合批 |
-| `--draft-tokens N\|auto` | 自动启用 MTP 时为 `auto`；手动默认 `4` | 投机草稿长度，`auto`（或 `0`）为动态深度 | `auto` 仅支持 `--spec-mtp` |
+| `--spec-mtp` / `--no-spec-mtp` | 默认关闭 | 启用原生 MTP / NextN 投机解码 | 与 `--spec-ngram`、`--draft-model`、`--block-diffusion` 互斥；`serve` 下开启会退出 `--slots > 1` 连续合批 |
+| `--draft-tokens N\|auto` | 显式启用 MTP 时默认为 `auto`；其他投机模式默认 `4` | 投机草稿长度，`auto`为动态深度 | `auto` 仅支持 `--spec-mtp` |
 | `--spec-p-min F` | `0.1` | MTP 草稿概率截断阈值（0–1） | 仅配合 `--spec-mtp` |
 | `--draft-model GGUF` / `--spec-ngram K` | 关闭 | 外挂小模型草稿投机 / N-gram 投机 | 适用于无原生 MTP 的模型，三类投机互斥 |
 | `--block-diffusion` | 关闭 | 启用 Clover 预览版 GGUF 块扩散解码 | 仅 CUDA + Clover；与 `--mmproj`、投机解码、路由跟踪、连续合批全互斥 |
@@ -94,7 +94,7 @@ CUDA 下运行 `fusionrt bench --suite mmq --output mmq.json` 可测量 Q5_KA �
 ## 三、常用场景示例
 
 ```bash
-# 1. 日常最省心启动（自动发现画像、伴生 mmproj、原生 MTP、超显存自动分层、物理核亲和性）
+# 1. 日常最省心启动（自动发现画像、伴生 mmproj、超显存自动分层、物理核亲和性）
 fusionrt serve --model /path/to/model.gguf
 
 # 2. 跑 32K 长上下文（启动时定死压缩 KV，不中途切换）

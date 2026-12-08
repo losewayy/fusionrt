@@ -1,13 +1,11 @@
 #pragma once
 
-#include "fusionrt/gguf.h"
 #include "fusionrt/vision.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -54,38 +52,6 @@ inline std::string discover_default_profile(const char* argv0 = nullptr) {
         ec.clear();
     }
     return {};
-}
-
-// Peek GGUF or Safetensors checkpoint metadata to check whether it embeds native MTP weights.
-inline bool gguf_has_native_mtp(const std::string& model_path) {
-    if (model_path.empty()) return false;
-    const auto p = utf8_fs_path(model_path);
-    const auto ext = p.extension();
-    if (ext != ".gguf") {
-        std::error_code ec;
-        std::filesystem::path idx = std::filesystem::is_directory(p, ec)
-            ? (p / "model.safetensors.index.json")
-            : (p.parent_path() / "model.safetensors.index.json");
-        if (std::filesystem::is_regular_file(idx, ec)) {
-            std::ifstream in(idx);
-            std::string buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-            return buf.find("mtp.fc_embedding.weight") != std::string::npos &&
-                   buf.find("mtp.layers.0.mlp.gate.weight") != std::string::npos;
-        }
-        return false;
-    }
-    GgufFile header;
-    std::string err;
-    if (!header.load(model_path, &err, false)) return false;
-    const auto arch = header.get_string("general.architecture", "");
-    if (arch != "qwen35" && arch != "qwen35moe") return false;
-    const auto prefix = arch + ".";
-    const auto layers = header.get_int(prefix + "block_count", 0);
-    const auto mtp_layers = header.get_int(prefix + "nextn_predict_layers", 0);
-    const auto trunk_layers = layers - mtp_layers;
-    if (trunk_layers <= 0 || mtp_layers <= 0) return false;
-    const std::string eh_key = "blk." + std::to_string(trunk_layers) + ".nextn.eh_proj.weight";
-    return header.find_tensor(eh_key) != nullptr;
 }
 
 inline int mmproj_precision_rank(std::string_view lower_name) {

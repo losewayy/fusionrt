@@ -17,6 +17,16 @@ class CudaExecutor;
 struct VulkanModelRuntime;
 #endif
 
+struct EvalPplResult {
+    double ppl = 0.0;
+    double mean_nll = 0.0;
+    double tok_s = 0.0;
+    double mtp_accept_pct = 0.0;
+    double vram_hit_pct = 0.0;
+    int tokens = 0;
+    int l1_slots = 0;
+};
+
 class FusionModel;
 
 struct GenerationOptions {
@@ -126,6 +136,10 @@ public:
                                            size_t attached_device_bytes, size_t pending_scratch_bytes);
     std::optional<CudaPlacementReport> cuda_placement() const;
     bool save_moe_fprof_cuda(const std::string& path) const;
+    EvalPplResult eval_ppl_cuda(CudaContext& ctx, std::span<const int32_t> tokens,
+                                bool use_fused = true, bool use_graph = true,
+                                bool spec_mtp = false, int draft_tokens = 2,
+                                float spec_p_min = 0.1f, int prompt_prefix = 1);
     int prefill_batch_limit(CudaContext& ctx, bool verify = false) const;
 
     const std::vector<CudaDenseGQALayer>& dense_layers() const;

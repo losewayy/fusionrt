@@ -68,9 +68,9 @@ void print_usage(std::string_view command = {}) {
     const auto vulkan = "  Vulkan: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE|--no-profile]\n";
     const auto elastic = "  [--elastic-vram|--no-elastic-vram] (enabled by default)\n";
     const auto speculative = "  [--spec-ngram K | --no-spec-ngram | --draft-model GGUF | --spec-mtp | --no-spec-mtp] [--draft-tokens N|auto] [--spec-p-min N]\n"
-                             "  Native MTP, auto --fit, CUDA Graph, physical-core affinity and companion --mmproj are auto-enabled when applicable.\n";
+                             "  Native MTP is opt-in. CUDA --fit, CUDA Graph, CPU affinity and companion --mmproj can be selected automatically.\n";
     if (command.empty()) std::cout << "fusionrt " << FUSIONRT_VERSION
-        << "\nUsage: fusionrt <info|run|chat|serve|inspect|bench-model|bench|bench-real> [options]\n"
+        << "\nUsage: fusionrt <info|run|chat|serve|inspect|bench-model|bench|bench-real|eval-ppl> [options]\n"
         << "Use fusionrt <command> --help for details. generate is an alias for run.\n";
     if (show("run")) std::cout << "fusionrt run [--model PATH] [--arch dense|hybrid|moe] [--dtype f32|f16|bf16|q4|q8]\n"
         << "  [--ubatch N (CUDA prefill chunk limit)]\n"
@@ -98,6 +98,10 @@ void print_usage(std::string_view command = {}) {
     if (show("bench-real")) std::cout << "fusionrt bench-real --model PATH [-t conv,struct,prose|all] [-p 0,4096,16384] [-r N]\n"
         << "  [--decode-tokens N] [--output FILE] [--json] [--graph|--no-graph] [--max-seq N]\n"
         << placement << "  Real-prompt cold/warm decode, prefill, expert hit and MTP acceptance report (CUDA).\n";
+    if (show("eval-ppl")) std::cout << "fusionrt eval-ppl --model PATH [--prompt TEXT] [--tokens N] [--max-seq N]\n"
+        << "  [--graph|--no-graph] [--unfused]\n"
+        << "  [--spec-mtp [--draft-tokens N|auto] [--spec-p-min N]]\n"
+        << placement << "  Evaluate teacher-forced token perplexity over up to N tokens (CUDA).\n";
     if (command == "info") std::cout << "fusionrt info\n";
 }
 
@@ -198,7 +202,7 @@ struct SpeculativeArgs : cli::SpeculativeArgs {
             else throw std::invalid_argument("--mtp-draft-head must be auto|native|q4");
             return true;
         }
-        return cli::SpeculativeArgs::parse(option, option == "--draft-tokens" && value == "auto" ? "0" : value);
+        return cli::SpeculativeArgs::parse(option, value);
     }
 
     bool auto_draft_tokens() const { return draft_tokens == 0; }
@@ -890,12 +894,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             if (!mmproj.empty())
                 std::clog << "auto-config: attached --mmproj " << model_filename(mmproj) << " (pass --no-mmproj to disable)\n";
         }
-        if (!speculative.enabled() && !speculative.no_mtp && !block_diffusion && slots == 1 && route_trace_path.empty() &&
-            cli::gguf_has_native_mtp(path)) {
-            speculative.mtp = true;
-            speculative.draft_tokens = 0;
-            std::clog << "auto-config: enabled --spec-mtp --draft-tokens auto (native MTP detected; pass --no-spec-mtp to disable)\n";
-        } else if (speculative.mtp && !speculative.draft_tokens_set) {
+        if (speculative.mtp && !speculative.draft_tokens_set) {
             speculative.draft_tokens = 0;
         }
         if (backend == "vulkan") {
@@ -1319,11 +1318,7 @@ int cmd_bench_real(int argc, char** argv) {
     if (reps <= 0 || decode_tokens <= 0) throw std::invalid_argument("bench-real requires positive --reps and --decode-tokens");
     if (backend != "cuda") throw std::invalid_argument("bench-real requires the CUDA backend");
     if (placement.fit_explicit && backend != "cuda") throw std::invalid_argument("--fit requires CUDA");
-    if (!speculative.enabled() && !speculative.no_mtp && cli::gguf_has_native_mtp(path)) {
-        speculative.mtp = true;
-        speculative.draft_tokens = 0;
-        std::clog << "auto-config: enabled --spec-mtp --draft-tokens auto (native MTP detected; pass --no-spec-mtp to disable)\n";
-    } else if (speculative.mtp && !speculative.draft_tokens_set) {
+    if (speculative.mtp && !speculative.draft_tokens_set) {
         speculative.draft_tokens = 0;
     }
     speculative.validate(true);
@@ -1429,6 +1424,114 @@ int cmd_bench_real(int argc, char** argv) {
 #endif
 }
 
+int cmd_eval_ppl(int argc, char** argv) {
+    std::string path, prompt;
+    int eval_tokens = 128, max_seq = 0;
+    bool use_fused = true;
+    std::optional<DType> kv_dtype;
+    std::optional<bool> graph_option;
+    ProfileSelection profile;
+    CudaPlacementOptions placement;
+    SpeculativeArgs speculative;
+    auto parse_pos_int = [](std::string_view option, std::string_view arg) {
+        const int value = parse_integer(option, arg);
+        if (value <= 0) throw std::invalid_argument("Expected a positive integer for " + std::string(option));
+        return value;
+    };
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (placement.parse_flag(a)) continue;
+        if (a == "--no-profile") profile.disabled = true;
+        else if (a == "--graph" || a == "--no-graph") graph_option = a == "--graph";
+        else if (a == "--unfused") use_fused = false;
+        else if (a == "--model" && i + 1 < argc) path = argv[++i];
+        else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
+        else if (a == "--tokens" && i + 1 < argc) eval_tokens = parse_pos_int(a, argv[++i]);
+        else if (a == "--max-seq" && i + 1 < argc) max_seq = parse_pos_int(a, argv[++i]);
+        else if (a == "--profile" && i + 1 < argc) profile.path = argv[++i];
+        else if ((a == "--kv-type" || a == "--kv-dtype") && i + 1 < argc) kv_dtype = parse_kv_type(argv[++i]);
+        else if (a == "--spec-mtp") speculative.mtp = true;
+        else if (a == "--no-spec-mtp") speculative.no_mtp = true;
+        else if (i + 1 < argc && speculative.parse(a, argv[i + 1])) ++i;
+        else if (i + 1 < argc && placement.parse(a, argv[i + 1])) ++i;
+        else throw std::invalid_argument("Unknown or incomplete eval-ppl option: " + a);
+    }
+    if (path.empty()) throw std::invalid_argument("eval-ppl requires --model");
+    if (speculative.ngram != 0 || !speculative.draft_path.empty())
+        throw std::invalid_argument("eval-ppl supports only standard decoding and native MTP");
+    if (speculative.mtp && !speculative.draft_tokens_set) {
+        speculative.draft_tokens = 2;
+    }
+    speculative.validate(true);
+#ifndef FUSIONRT_ENABLE_CUDA
+    (void)eval_tokens;
+    (void)max_seq;
+    (void)use_fused;
+    (void)kv_dtype;
+    (void)graph_option;
+    (void)profile;
+    (void)prompt;
+    throw std::runtime_error("eval-ppl requires CUDA");
+#else
+    if (prompt.empty()) {
+        prompt =
+            "Modern sparse Mixture-of-Experts language models achieve strong quality per FLOP by activating "
+            "only a small subset of feed-forward experts per token while maintaining large total capacity across "
+            "all layers. Under tight GPU memory budgets such as a 12 GB laptop adapter, only the hottest subset "
+            "of routed experts fits inside device HBM, while the remaining cold experts reside in host memory "
+            "and execute on CPU workers or stream dynamically over PCIe. To keep decode throughput high, the "
+            "runtime tracks exponential moving averages of per-layer expert frequency, avoids evicting active "
+            "residents during transient spikes, and isolates speculative draft proposals so rejected guesses "
+            "never pollute the resident working set.\n\n"
+            "```python\n"
+            "def balanced_partition(weights, capacity):\n"
+            "    selected, total = [], 0\n"
+            "    for idx, w in sorted(enumerate(weights), key=lambda kv: -kv[1]):\n"
+            "        if total + w <= capacity:\n"
+            "            selected.append(idx)\n"
+            "            total += w\n"
+            "    return sorted(selected)\n"
+            "```\n\n"
+            "Thermodynamic equilibrium in coupled ocean-atmosphere circulation distributes solar heating "
+            "across latitudes through baroclinic eddies, deep convection, and slow abyssal overturning. "
+            "Accurate numerical modeling requires balancing spatial resolution against memory bandwidth.";
+    }
+    profile.discover(argv[0]);
+    CudaContext ctx(0, 0, std::min<size_t>(cuda_prefill_scratch_mib(0), 128));
+    ctx.set_kv_dtype(kv_dtype);
+    FusionModel model(placement.configure());
+    placement.apply(ctx, model);
+    model.enable_native_mtp(speculative.mtp);
+    model.set_mtp_draft_head(speculative.mtp_draft_head);
+    BpeTokenizer tokenizer;
+    load_tokenizer(tokenizer, path);
+    auto token_ids = tokenizer.encode(prompt, false);
+    if (token_ids.size() < 2)
+        throw std::invalid_argument("eval-ppl prompt tokenized to fewer than 2 tokens");
+    const size_t eval_span = static_cast<size_t>(eval_tokens) + 1;
+    if (token_ids.size() > eval_span) token_ids.resize(eval_span);
+    const int context = max_seq > 0 ? max_seq : std::max(512, static_cast<int>(token_ids.size()) + 16);
+    configure_cuda_model_profile(ctx, model, profile, true, graph_option);
+    load_cuda_model(ctx, model, path, context);
+    const bool graph = graph_option.value_or(model.recommended_cuda_graph());
+    const EvalPplResult res = model.eval_ppl_cuda(
+        ctx, token_ids, use_fused, graph,
+        speculative.mtp, speculative.draft_tokens, speculative.p_min, 1);
+    std::cout << std::fixed << std::setprecision(4)
+              << "eval-ppl: model=" << model_filename(path)
+              << " mode=" << (speculative.mtp ? "mtp" : "bare")
+              << " tokens=" << res.tokens
+              << " ppl=" << res.ppl
+              << " mean_nll=" << res.mean_nll
+              << std::setprecision(2)
+              << " tok_s=" << res.tok_s
+              << " vram_hit_pct=" << res.vram_hit_pct
+              << " mtp_accept_pct=" << res.mtp_accept_pct
+              << " l1_slots=" << res.l1_slots << '\n';
+    return 0;
+#endif
+}
+
 int cmd_run(int argc, char** argv) {
     std::string arch = "hybrid";
     std::string dtype_s = "f32";
@@ -1520,13 +1623,7 @@ int cmd_run(int argc, char** argv) {
         if (!mmproj.empty())
             std::clog << "auto-config: attached --mmproj " << model_filename(mmproj) << " (pass --no-mmproj to disable)\n";
     }
-    if (!model_path.empty() && !speculative.enabled() && !speculative.no_mtp && !block_diffusion && !chat_mode &&
-        !trace_moe && route_trace_path.empty() && (image_paths.empty() || backend_s == "cuda") &&
-        cli::gguf_has_native_mtp(model_path)) {
-        speculative.mtp = true;
-        speculative.draft_tokens = 0;
-        std::clog << "auto-config: enabled --spec-mtp --draft-tokens auto (native MTP detected; pass --no-spec-mtp to disable)\n";
-    } else if (speculative.mtp && !speculative.draft_tokens_set) {
+    if (speculative.mtp && !speculative.draft_tokens_set) {
         speculative.draft_tokens = 0;
     }
     if (trace_moe && speculative.enabled()) throw std::invalid_argument("--trace-moe requires standard decoding");
@@ -1935,6 +2032,7 @@ int main(int argc, char** argv) {
         if (cmd == "inspect" || cmd == "chat" || cmd == "serve") return cmd_daily(cmd, argc, argv);
         if (cmd == "bench-model") return cmd_bench_model(argc, argv);
         if (cmd == "bench-real") return cmd_bench_real(argc, argv);
+        if (cmd == "eval-ppl") return cmd_eval_ppl(argc, argv);
         if (cmd == "bench") {
             std::string suite = "all";
             std::string output = "bench_report.v1.json";

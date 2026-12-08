@@ -279,6 +279,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/models/cuda_qwen4exp.cpp
         src/models/cuda_trace.cpp
         src/models/cuda_executor.cpp
+        src/models/cuda_eval_ppl.cpp
         src/models/cuda_generate.cpp
         src/models/cuda_serve.cpp
         src/models/cuda_block_diffusion.cpp

@@ -406,6 +406,14 @@ void test_cuda_frontier(CudaContext& ctx) {
         stats.spec_proposed == 0)
         throw std::runtime_error("Adaptive native MTP must preserve exact greedy IDs and explore a draft");
 
+    const auto bare_score = model.eval_ppl_cuda(ctx, normal);
+    const auto mtp_score = model.eval_ppl_cuda(ctx, normal, true, true, true, 3, 0.0f);
+    const auto one_score = model.eval_ppl_cuda(ctx, std::span{normal}.first(2));
+    if (bare_score.tokens != static_cast<int>(normal.size()) - 1 || mtp_score.tokens != bare_score.tokens ||
+        one_score.tokens != 1 || !std::isfinite(one_score.ppl) || !std::isfinite(bare_score.ppl) ||
+        !std::isfinite(mtp_score.ppl) || std::abs(bare_score.mean_nll - mtp_score.mean_nll) > 1e-3)
+        throw std::runtime_error("Perplexity must score every target once with or without native MTP");
+
     ServeSpeculation serve;
     serve.mtp = true;
     serve.draft_tokens = 3;
