@@ -214,8 +214,20 @@ k_qsa_score_blocks(const float* __restrict__ index_q, const float* __restrict__ 
     }
 }
 
+__device__ __forceinline__ void qsa_hist_add(int* hist, int bin, bool active) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+    const unsigned mask = __match_any_sync(0xffffffffu, active ? bin : -1);
+    if (active) {
+        const int lane = threadIdx.x & 31;
+        if (__ffs(mask) - 1 == lane) atomicAdd(&hist[bin], __popc(mask));
+    }
+#else
+    if (active) atomicAdd(&hist[bin], 1);
+#endif
+}
+
 __device__ __forceinline__ uint2 qsa_radix_cutoff(
-    const float* scores, int b0, int b1, int top_k, int* hist, int* s_digit, int* s_above) {
+    const float* scores, int eligible, int top_k, int* hist, int* s_digit, int* s_above) {
     const int t = threadIdx.x;
     uint32_t prefix = 0;
     int above = 0;
@@ -223,9 +235,12 @@ __device__ __forceinline__ uint2 qsa_radix_cutoff(
         for (int i = t; i < 256; i += kQsaIndexerThreads) hist[i] = 0;
         __syncthreads();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-        for (int b = b0; b < b1; ++b) {
-            const uint32_t k = qsa_order_key(scores[b]);
-            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], 1);
+        for (int base = 0; base < eligible; base += kQsaIndexerThreads) {
+            const int b = base + t;
+            const bool in_range = b < eligible;
+            const uint32_t k = in_range ? qsa_order_key(scores[b]) : 0u;
+            const bool match = in_range && ((k & hi_mask) == (prefix & hi_mask));
+            qsa_hist_add(hist, static_cast<int>((k >> shift) & 255), match);
         }
         __syncthreads();
         if (t == 0) {
@@ -262,14 +277,20 @@ __global__ void __launch_bounds__(kQsaIndexerThreads)
 k_qsa_radix_topk(float* __restrict__ score_scratch, int32_t* __restrict__ topk_blocks,
                  int total_blocks, int start_pos, int top_k, QsaScoreRefinement refine = {},
                  const int* __restrict__ pos_dev = nullptr) {
+    constexpr int kMaxCandBuf = 1024;
     __shared__ int hist[256];
-    __shared__ int s_a[kQsaIndexerThreads];
-    __shared__ int s_b[kQsaIndexerThreads];
+    __shared__ int s_warp[8];
+    __shared__ int s_eq_warp[8];
     __shared__ int s_digit;
     __shared__ int s_above;
+    __shared__ int s_cand[Refine ? kMaxCandBuf : 1];
+    __shared__ float s_q[Refine ? 512 : 1];
+    __shared__ float s_qnorm[Refine ? 8 : 1];
 
     const int m = blockIdx.x;
     const int t = threadIdx.x;
+    const int lane = t & 31;
+    const int warp = t >> 5;
     const int q_pos = (pos_dev ? *pos_dev : start_pos) + m;
     int eligible = q_pos / kQsaBlockTokens;
     if (eligible > total_blocks) eligible = total_blocks;
@@ -281,99 +302,151 @@ k_qsa_radix_topk(float* __restrict__ score_scratch, int32_t* __restrict__ topk_b
     }
 
     float* scores = score_scratch + static_cast<int64_t>(m) * total_blocks;
-    const int per = (eligible + kQsaIndexerThreads - 1) / kQsaIndexerThreads;
-    const int b0 = t * per;
-    const int b1 = min(b0 + per, eligible);
+    auto cutoff = qsa_radix_cutoff(scores, eligible, top_k, hist, &s_digit, &s_above);
 
-    auto cutoff = qsa_radix_cutoff(scores, b0, b1, top_k, hist, &s_digit, &s_above);
     if constexpr (Refine) {
-        // Only scores inside the rounding-error band can change sides of the cutoff.
-        // The fast path preserves the order of candidates outside this band.
         __shared__ int count;
+        const int q_elems = refine.heads * refine.dim;
+        const float* qrow = refine.queries + static_cast<size_t>(m) * q_elems;
+        if (q_elems <= 512) {
+            for (int i = t; i < q_elems; i += kQsaIndexerThreads) s_q[i] = qrow[i];
+            __syncthreads();
+            if (warp < refine.heads) {
+                float sq = 0.0f;
+                for (int d = lane; d < refine.dim; d += 32) {
+                    const float v = s_q[warp * refine.dim + d];
+                    sq += v * v;
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+                if (lane == 0) s_qnorm[warp] = sqrtf(sq);
+            }
+        }
         if (t == 0) count = 0;
         __syncthreads();
+
         const unsigned pivot_bits = cutoff.x & 0x80000000u ? (cutoff.x & 0x7fffffffu) : ~cutoff.x;
         const float pivot = __uint_as_float(pivot_bits);
-        // Bound the absolute product sum using the actual input magnitudes. The factor
-        // covers split-TF32 truncation and the FP32 reductions (including cancellation).
-        const float max_sum = (refine.heads * refine.dim) * __uint_as_float(refine.magnitude[0]) *
-                              __uint_as_float(refine.magnitude[1]);
-        const float band = fabsf(refine.scale) * max_sum * 0x1p-13f + 0x1p-119f;
-        const bool rescore_all = !isfinite(band) || !isfinite(pivot);
-        for (int b = b0; b < b1; ++b) {
+        float q_norm_sum = 0.0f;
+        if (q_elems <= 512) {
+            for (int h = 0; h < refine.heads; ++h) q_norm_sum += s_qnorm[h];
+        } else {
+            q_norm_sum = static_cast<float>(q_elems) * __uint_as_float(refine.magnitude[0]);
+        }
+        const float q_max = __uint_as_float(refine.magnitude[0]);
+        const float k_norm = __uint_as_float(refine.magnitude[1]);
+        const float max_sum = q_norm_sum * k_norm;
+        // 3-product split-TF32 truncation + 128-element FP32 accumulation diff <= 2^-16 * max_sum;
+        // factor 2^-14 adds ~4x headroom on both sides of the coarse cutoff pivot.
+        const float band = fabsf(refine.scale) * max_sum * 0x1p-14f + 0x1p-119f;
+        const bool rescore_all = !isfinite(band) || !isfinite(pivot) || !isfinite(q_max);
+
+        for (int b = t; b < eligible; b += kQsaIndexerThreads) {
             if (rescore_all || fabsf(scores[b] - pivot) <= band) {
                 const int slot = atomicAdd(&count, 1);
-                if (slot < kQsaIndexerThreads) s_a[slot] = b;
+                if (slot < kMaxCandBuf) s_cand[slot] = b;
             }
         }
         __syncthreads();
-        const int lane = t & 31;
-        const int warps = kQsaIndexerThreads / 32;
-        const int n = count > kQsaIndexerThreads ? eligible : count;
-        const float* qrow = refine.queries + static_cast<size_t>(m) * refine.heads * refine.dim;
-        for (int i = t / 32; i < n; i += warps) {
-            const int b = count > kQsaIndexerThreads ? i : s_a[i];
-            const float value = qsa_score_reference(qrow, refine.keys + static_cast<size_t>(b) * refine.dim,
-                                                    refine.heads, refine.dim, lane, refine.relu);
-            if (lane == 0) scores[b] = value * refine.scale;
+
+        const int total_cand = count;
+        if (total_cand > 0) {
+            const float* qsrc = (q_elems <= 512) ? s_q : qrow;
+            constexpr int warps = kQsaIndexerThreads / 32;
+            if (total_cand <= kMaxCandBuf) {
+                for (int i = warp; i < total_cand; i += warps) {
+                    const int b = s_cand[i];
+                    const float value = qsa_score_reference(qsrc, refine.keys + static_cast<size_t>(b) * refine.dim,
+                                                            refine.heads, refine.dim, lane, refine.relu);
+                    if (lane == 0) scores[b] = value * refine.scale;
+                }
+            } else {
+                // Rare >kMaxCandBuf ties: process only matching blocks in kMaxCandBuf batches
+                // without recomputing non-band candidates.
+                int pos = 0;
+                while (pos < eligible) {
+                    if (t == 0) count = 0;
+                    __syncthreads();
+                    int next_pos = eligible;
+                    for (int base = pos; base < eligible; base += kQsaIndexerThreads) {
+                        if (base > pos && count + kQsaIndexerThreads > kMaxCandBuf) {
+                            next_pos = base;
+                            break;
+                        }
+                        const int b = base + t;
+                        if (b < eligible && (rescore_all || fabsf(scores[b] - pivot) <= band)) {
+                            const int slot = atomicAdd(&count, 1);
+                            s_cand[slot] = b;
+                        }
+                        __syncthreads();
+                    }
+                    const int batch = count;
+                    for (int i = warp; i < batch; i += warps) {
+                        const int b = s_cand[i];
+                        const float value = qsa_score_reference(qsrc, refine.keys + static_cast<size_t>(b) * refine.dim,
+                                                                refine.heads, refine.dim, lane, refine.relu);
+                        if (lane == 0) scores[b] = value * refine.scale;
+                    }
+                    __syncthreads();
+                    pos = next_pos;
+                }
+            }
+            __syncthreads();
+            cutoff = qsa_radix_cutoff(scores, eligible, top_k, hist, &s_digit, &s_above);
         }
-        __syncthreads();
-        cutoff = qsa_radix_cutoff(scores, b0, b1, top_k, hist, &s_digit, &s_above);
     }
 
     const uint32_t thr = cutoff.x;
     const int eq_budget = top_k - static_cast<int>(cutoff.y);
-    int gt = 0;
-    int eq = 0;
-    for (int b = b0; b < b1; ++b) {
-        const uint32_t k = qsa_order_key(scores[b]);
-        if (k > thr) ++gt;
-        else if (k == thr) ++eq;
-    }
-    s_a[t] = gt;
-    s_b[t] = eq;
-    __syncthreads();
+    int out_pos = 0;
+    int eq_taken = 0;
 
-    if (t == 0) {
-        int ag = 0, ae = 0;
-        for (int i = 0; i < kQsaIndexerThreads; ++i) {
-            const int g = s_a[i], e = s_b[i];
-            s_a[i] = ag;
-            s_b[i] = ae;
-            ag += g;
-            ae += e;
-        }
-    }
-    __syncthreads();
+    for (int base = 0; base < eligible; base += kQsaIndexerThreads) {
+        if (out_pos >= top_k) break;
+        const int b = base + t;
+        const bool in_range = b < eligible;
+        const uint32_t k = in_range ? qsa_order_key(scores[b]) : 0u;
+        const bool is_gt = in_range && (k > thr);
+        const bool is_eq = in_range && (k == thr) && (eq_taken < eq_budget);
+        if (!__syncthreads_or(is_gt || is_eq)) continue;
 
-    const int eq_before = s_b[t];
-    int my_eq = eq_budget - eq_before;
-    if (my_eq < 0) my_eq = 0;
-    if (my_eq > eq) my_eq = eq;
-    const int sel = gt + my_eq;
-    __syncthreads();
-    s_a[t] = sel;
-    __syncthreads();
-    if (t == 0) {
-        int a = 0;
-        for (int i = 0; i < kQsaIndexerThreads; ++i) {
-            const int c = s_a[i];
-            s_a[i] = a;
-            a += c;
+        const unsigned eq_mask = __ballot_sync(0xffffffffu, is_eq);
+        if (lane == 0) s_eq_warp[warp] = __popc(eq_mask);
+        __syncthreads();
+        if (t == 0) {
+            int sum = 0;
+            for (int w = 0; w < 8; ++w) {
+                const int c = s_eq_warp[w];
+                s_eq_warp[w] = sum;
+                sum += c;
+            }
+            s_digit = sum;
         }
-    }
-    __syncthreads();
+        __syncthreads();
 
-    int wpos = s_a[t];
-    int eq_left = my_eq;
-    for (int b = b0; b < b1; ++b) {
-        const uint32_t k = qsa_order_key(scores[b]);
-        if (k > thr) {
-            dst[wpos++] = b;
-        } else if (k == thr && eq_left > 0) {
-            dst[wpos++] = b;
-            --eq_left;
+        const int eq_rank = eq_taken + s_eq_warp[warp] + __popc(eq_mask & ((1u << lane) - 1u));
+        const bool take = is_gt || (is_eq && eq_rank < eq_budget);
+        const unsigned take_mask = __ballot_sync(0xffffffffu, take);
+        if (lane == 0) s_warp[warp] = __popc(take_mask);
+        __syncthreads();
+        if (t == 0) {
+            int sum = 0;
+            for (int w = 0; w < 8; ++w) {
+                const int c = s_warp[w];
+                s_warp[w] = sum;
+                sum += c;
+            }
+            s_above = sum;
         }
+        __syncthreads();
+
+        if (take) {
+            const int local_idx = s_warp[warp] + __popc(take_mask & ((1u << lane) - 1u));
+            dst[out_pos + local_idx] = b;
+        }
+        out_pos += s_above;
+        eq_taken += s_digit;
+        __syncthreads();
     }
 }
 

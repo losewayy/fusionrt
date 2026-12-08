@@ -102,13 +102,39 @@ k_qsa_score_mma(const float* __restrict__ queries, const float* __restrict__ key
 
 __global__ void k_qsa_max_magnitude(const float* queries, const float* keys,
                                      size_t query_count, size_t key_count, unsigned* magnitude) {
+    // magnitude[0]: global max |q| (checked for non-finite inputs).
+    // magnitude[1]: max Euclidean L2 norm across key rows (padded to next 128-dim block).
     const bool is_key = blockIdx.y != 0;
-    const float* values = is_key ? keys : queries;
-    const size_t count = is_key ? key_count : query_count;
     unsigned peak = 0;
-    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
-        const float value = fabsf(values[i]);
-        peak = max(peak, __float_as_uint(isfinite(value) ? value : CUDART_INF_F));
+    if (!is_key) {
+        for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < query_count; i += gridDim.x * blockDim.x) {
+            const float value = fabsf(queries[i]);
+            peak = max(peak, __float_as_uint(isfinite(value) ? value : CUDART_INF_F));
+        }
+    } else {
+        constexpr int kDim = 128;
+        const size_t num_keys = key_count / kDim;
+        const int lane = threadIdx.x & 31;
+        const int warp_in_block = threadIdx.x >> 5;
+        const int warps_per_block = blockDim.x >> 5;
+        const size_t total_warps = static_cast<size_t>(gridDim.x) * warps_per_block;
+        const size_t start_warp = static_cast<size_t>(blockIdx.x) * warps_per_block + warp_in_block;
+        for (size_t b = start_warp; b < num_keys; b += total_warps) {
+            const float4 v = *reinterpret_cast<const float4*>(keys + b * kDim + lane * 4);
+            const float check = v.x + v.y + v.z + v.w;
+            float sq = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, d);
+            const bool bad = __any_sync(0xffffffffu, !isfinite(check) || !isfinite(sq));
+            const float norm = bad ? CUDART_INF_F : (sqrtf(sq) * (1.0f + 0x1p-20f));
+            peak = max(peak, __float_as_uint(norm));
+        }
+        // Scalar tail if key_count is not a multiple of 128.
+        for (size_t i = num_keys * kDim + blockIdx.x * blockDim.x + threadIdx.x;
+             i < key_count; i += gridDim.x * blockDim.x) {
+            const float v = fabsf(keys[i]) * static_cast<float>(kDim);
+            peak = max(peak, __float_as_uint(isfinite(v) ? v : CUDART_INF_F));
+        }
     }
     #pragma unroll
     for (int d = 16; d > 0; d >>= 1) peak = max(peak, __shfl_xor_sync(0xffffffffu, peak, d));
