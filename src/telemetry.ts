@@ -50,6 +50,27 @@ export function toTrace(message: Message, conversation: Conversation): Trace | u
   }
 }
 
+export function traceReport(trace: Trace) {
+  return {
+    id: trace.id,
+    model: trace.modelName,
+    phase: trace.kind,
+    finish_reason: trace.finishReason ?? null,
+    input_tokens: trace.usage.inputTokens ?? null,
+    output_tokens: trace.usage.completionTokens ?? null,
+    cached_tokens: trace.usage.cachedTokens ?? null,
+    ttft_ms: trace.usage.firstTokenMs ?? null,
+    decode_tok_s: trace.decode ?? null,
+    prefill_tok_s: trace.prefill ?? null,
+    elapsed_ms: Math.round(trace.usage.elapsedMs),
+  }
+}
+
+export function logLevel(line: string): 'error' | 'warn' | 'info' {
+  if (/\b(error|fatal|failed|failure)\b/i.test(line)) return 'error'
+  if (/\b(warn|warning)\b/i.test(line)) return 'warn'
+  return 'info'
+}
 export function collectTraces(conversations: Conversation[]) {
   return conversations.flatMap((conversation) =>
     [...conversation.messages].reverse().flatMap((message) => toTrace(message, conversation) ?? []))

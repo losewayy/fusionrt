@@ -535,7 +535,7 @@
             loading={changing || runtime.phase === 'loading'}
             start={() => startModel()} {unload} openPanel={() => (panelOpen = true)} copyApi={() => toClipboard(location.origin + '/v1')}
             retry={() => void poll()} addModel={() => browse('model')} openSettings={() => (view = 'settings')}
-            openPlayground={() => (view = 'playground')} bind:panel {logs} {refreshLogs} />
+            openPlayground={() => (view = 'playground')} bind:panel {logs} {refreshLogs} copy={toClipboard} />
         {:else}
           <Playground {t} {locale} conversation={current} {history} model={selected} {health} {loaded} {busy}
             generating={generatingHere} {canSend} {sendLabel} pictures={activePictures} {liveRate} {liveTtft} {liveTokens}

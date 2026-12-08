@@ -7,7 +7,7 @@
   import { formatTime, streamRate } from './metrics'
   import { bandwidthLabel, percentLabel, sizeLabel, type Health, type LaunchConfig, type Model, type Runtime } from './runtime'
   import {
-    average, devicePlan, expertResidency, fixed, gib, grouped, heat, heatColor, peak, percent, series,
+    average, devicePlan, expertResidency, fixed, gib, grouped, heat, heatColor, logLevel, peak, percent, series, traceReport,
     type Sample, type Trace,
   } from './telemetry'
 
@@ -18,7 +18,7 @@
   let {
     t, model, config, runtime, health, connected, traces, samples, streaming, liveRate,
     loadLabel, canLoad, loading, start, unload, openPanel, copyApi, retry, addModel, openSettings, openPlayground,
-    panel = $bindable(), logs, refreshLogs,
+    panel = $bindable(), logs, refreshLogs, copy,
   }: {
     t: Copy
     model?: Model
@@ -44,13 +44,15 @@
     panel: Panel
     logs: string[]
     refreshLogs: () => void
+    copy: (value: string) => void
   } = $props()
 
   let channels = $state<Record<Channel, boolean>>({ decode: true, prefill: true, hit: true })
   let filter = $state<Filter>('all')
   let selectedId = $state('')
   let follow = $state(true)
-  let logBox = $state<HTMLPreElement>()
+  let warningsOnly = $state(false)
+  let logBox = $state<HTMLDivElement>()
 
   const placement = $derived(health?.placement)
   const latest = $derived(traces[0])
@@ -79,6 +81,16 @@
   const prefillHeat = $derived(heatReady ? heatColor(heat(latest?.prefill, peak(samples, 'prefill')), 28) : 'var(--ink-primary)')
   const rate = $derived(latest?.usage ? streamRate(latest.usage) : undefined)
   const bytes = (value?: number) => value === undefined ? '--' : sizeLabel(value)
+  const traceSamples = $derived(traces.map((trace) => ({ decode: trace.decode, prefill: trace.prefill, hit: trace.hit })))
+  const bestDecode = $derived(peak(traceSamples, 'decode'))
+  const sessionHit = $derived.by(() => {
+    const input = traces.reduce((total, trace) => total + (trace.usage.inputTokens ?? 0), 0)
+    const cached = traces.reduce((total, trace) => total + (trace.usage.cachedTokens ?? 0), 0)
+    return input > 0 ? cached / input : undefined
+  })
+  const logLines = $derived(logs.map((text, index) => ({ number: index + 1, text, level: logLevel(text) })))
+  const visibleLogs = $derived(warningsOnly ? logLines.filter((line) => line.level !== 'info') : logLines)
+  const warningCount = $derived(logLines.filter((line) => line.level !== 'info').length)
 
   function toggle(channel: Channel) {
     channels[channel] = !channels[channel]
@@ -304,7 +316,13 @@
         </div>
       {:else if panel === 'logs'}
         <div class="flex items-center gap-1.5">
-          <button type="button" class="btn-instrument px-2.5 py-1 rounded text-[11px] font-mono-num" aria-pressed={follow} onclick={() => (follow = !follow)}>{t.follow}</button>
+          <button type="button" class="filter-btn btn-instrument px-2.5 py-1 rounded text-[11px] font-mono-num" data-active={!warningsOnly}
+            onclick={() => (warningsOnly = false)}>{t.filterAll}</button>
+          <button type="button" class="filter-btn btn-instrument px-2.5 py-1 rounded text-[11px] font-mono-num" data-active={warningsOnly}
+            onclick={() => (warningsOnly = true)}>{t.filterWarnings} {warningCount}</button>
+          <button type="button" class="filter-btn btn-instrument px-2.5 py-1 rounded text-[11px] font-mono-num" data-active={follow}
+            aria-pressed={follow} onclick={() => (follow = !follow)}>{t.follow}</button>
+          <button type="button" class="btn-instrument px-2.5 py-1 rounded text-[11px] font-mono-num" onclick={() => copy(logs.join('\n'))}>{t.copy}</button>
           <button type="button" class="btn-instrument px-2.5 py-1 rounded text-[11px] font-mono-num" onclick={refreshLogs}>{t.loadLogs}</button>
         </div>
       {/if}
@@ -312,7 +330,25 @@
 
     <div class="panel-body">
       {#if panel === 'requests'}
-        <div class="overflow-x-auto h-full">
+        <div class="px-4 sm:px-5 py-3 hairline-b grid grid-cols-2 sm:grid-cols-4 gap-3 font-mono-num">
+          <div>
+            <div class="micro-label">{t.measuredTurns}</div>
+            <div class="mt-1 text-sm font-semibold">{traces.length}</div>
+          </div>
+          <div>
+            <div class="micro-label">{t.scopeAvg} · {t.traceDecode}</div>
+            <div class="mt-1 text-sm font-semibold">{fixed(average(traceSamples, 'decode'), 1)} <span class="text-[10px]" style="color: var(--ink-muted);">tok/s</span></div>
+          </div>
+          <div>
+            <div class="micro-label">{t.scopePeak} · {t.traceDecode}</div>
+            <div class="mt-1 text-sm font-semibold">{fixed(bestDecode, 1)} <span class="text-[10px]" style="color: var(--ink-muted);">tok/s</span></div>
+          </div>
+          <div>
+            <div class="micro-label">{t.cacheRate}</div>
+            <div class="mt-1 text-sm font-semibold">{percent(sessionHit)}</div>
+          </div>
+        </div>
+        <div class="overflow-x-auto">
           <table class="w-full text-left border-collapse">
             <thead>
               <tr class="hairline-b text-[10px] font-mono-num uppercase tracking-wider" style="color: var(--ink-muted); background: var(--bg-well);">
@@ -321,7 +357,7 @@
                 <th class="py-2.5 px-4">{t.promptGen}</th>
                 <th class="py-2.5 px-4 text-right">{t.tracePrefill}</th>
                 <th class="py-2.5 px-4 text-right">{t.traceDecode}</th>
-                <th class="py-2.5 px-4 text-right">{t.ttft}</th>
+                <th class="py-2.5 px-4 text-right normal-case">{t.ttft}</th>
               </tr>
             </thead>
             <tbody class="divide-y text-xs font-mono-num" style="border-color: var(--border-hairline);">
@@ -334,7 +370,12 @@
                   <td class="py-2.5 px-4" style="color: var(--ink-secondary);">{trace.modelName} · {trace.kind === 'prefill' ? t.dominantPrefill : t.dominantDecode}</td>
                   <td class="py-2.5 px-4" style="color: var(--ink-muted);">{grouped(trace.usage.inputTokens)} / {grouped(trace.usage.completionTokens)}</td>
                   <td class="py-2.5 px-4 text-right" style="color: var(--signal-blue);">{grouped(trace.prefill)} tok/s</td>
-                  <td class="py-2.5 px-4 text-right font-semibold" style="color: var(--ink-primary);">{fixed(trace.decode, 2)} tok/s</td>
+                  <td class="py-2.5 px-4 text-right">
+                    <div class="font-semibold" style="color: var(--ink-primary);">{fixed(trace.decode, 2)} tok/s</div>
+                    <div class="mt-1 h-1 rounded-full meter-track overflow-hidden flex justify-end">
+                      <div style="width: {bestDecode && trace.decode ? Math.min(100, (trace.decode / bestDecode) * 100) : 0}%; background: var(--accent);"></div>
+                    </div>
+                  </td>
                   <td class="py-2.5 px-4 text-right" style="color: var(--ink-secondary);">{fixed(trace.usage.firstTokenMs, 0)} ms</td>
                 </tr>
               {:else}
@@ -400,21 +441,35 @@
           </section>
         </div>
       {:else}
-        <pre class="runtime-log h-full rounded-none border-0" bind:this={logBox}>{logs.length ? logs.join('\n') : t.noLogs}</pre>
+        <div class="log-view" bind:this={logBox}>
+          {#each visibleLogs as line (line.number)}
+            <div class="log-line" data-level={line.level}>
+              <span class="log-no">{line.number}</span>
+              <span class="log-text">{line.text}</span>
+            </div>
+          {:else}
+            <p class="p-4 text-xs" style="color: var(--ink-muted);">{warningsOnly ? t.noWarnings : t.noLogs}</p>
+          {/each}
+        </div>
       {/if}
     </div>
 
     {#if panel === 'requests'}
-      <div class="px-4 sm:px-5 py-3 hairline-t flex flex-wrap items-center justify-between gap-3 text-xs font-mono-num" style="background: var(--bg-well); color: var(--ink-secondary);">
-        <span>
-          {#if selected}
-            [{selected.id}] {selected.modelName} · {grouped(selected.usage.cachedTokens)} / {grouped(selected.usage.inputTokens)} {t.cachedLabel} · {fixed(selected.usage.elapsedMs / 1000, 2)} s
-            {#if selected.finishReason === 'length'}· {t.truncated}{/if}
-          {:else}
-            {t.traceSelectHint}
-          {/if}
-        </span>
-        <span class="px-2 py-0.5 rounded text-[11px]" style="background: var(--bg-surface); border: 1px solid var(--border-hairline); color: var(--ink-primary);">{traces.length} {t.measuredTurns}</span>
+      <div class="px-4 sm:px-5 py-3 hairline-t flex flex-wrap items-center justify-between gap-3 text-[11px] font-mono-num" style="background: var(--bg-well); color: var(--ink-secondary);">
+        {#if selected}
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <span class="font-medium" style="color: var(--ink-primary);">{selected.id}</span>
+            <span>{selected.modelName}</span>
+            <span>{t.firstToken} {fixed(selected.usage.firstTokenMs, 0)} ms</span>
+            <span>{t.tracePrefill} {grouped(selected.prefill)} tok/s</span>
+            <span>{t.cached} {grouped(selected.usage.cachedTokens)} / {grouped(selected.usage.inputTokens)}</span>
+            <span>{t.elapsed} {fixed(selected.usage.elapsedMs / 1000, 2)} s</span>
+            {#if selected.finishReason === 'length'}<span style="color: var(--signal-amber);">{t.truncated}</span>{/if}
+          </div>
+          <button type="button" class="btn-instrument px-2 py-1 rounded text-[11px]" onclick={() => copy(JSON.stringify(traceReport(selected), null, 2))}>{t.copy}</button>
+        {:else}
+          <span>{t.traceSelectHint}</span>
+        {/if}
       </div>
     {/if}
   </div>

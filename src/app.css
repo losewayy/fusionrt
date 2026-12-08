@@ -454,6 +454,47 @@ textarea.field-control {
   height: 100%;
 }
 
+.log-view {
+  max-height: 380px;
+  overflow: auto;
+  padding: 6px 0;
+  font: 11px/1.65 var(--font-mono);
+  color: var(--ink-secondary);
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.log-line {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  gap: 10px;
+  padding: 1px 12px 1px 0;
+}
+
+.log-line:hover {
+  background-color: var(--bg-well);
+}
+
+.log-no {
+  text-align: right;
+  color: var(--ink-muted);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.log-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.log-line[data-level="warn"] .log-text {
+  color: var(--signal-amber);
+}
+
+.log-line[data-level="error"] .log-text {
+  color: var(--danger);
+}
+
 .footer-ticker {
   position: sticky;
   bottom: 0;
