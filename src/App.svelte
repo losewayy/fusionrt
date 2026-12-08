@@ -1,52 +1,39 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte'
-  import {
-    ArrowRight, ArrowUp, Box, ChevronDown, Ellipsis, MessageCircle, Moon, PanelLeft,
-    PanelRight, Paperclip, Play, Plus, Settings as Gear, Square, Sun, X,
-  } from '@lucide/svelte'
+  import { onMount } from 'svelte'
+  import { Moon, SlidersHorizontal, Settings as Gear, Sun } from '@lucide/svelte'
   import { Dialog } from 'bits-ui'
-  import { Button } from '$lib/components/ui/button/index.js'
-  import * as Alert from '$lib/components/ui/alert/index.js'
-  import * as Dropdown from '$lib/components/ui/dropdown-menu/index.js'
-  import * as Scroller from '$lib/components/ui/message-scroller/index.js'
-  import * as Input from '$lib/components/ui/input-group/index.js'
-  import { Spinner } from '$lib/components/ui/spinner/index.js'
-  import Inspector from './Inspector.svelte'
-  import AssistantReply from './AssistantReply.svelte'
-  import ResizeHandle from './ResizeHandle.svelte'
+  import EnginePanel from './EnginePanel.svelte'
+  import Playground from './Playground.svelte'
   import Settings from './Settings.svelte'
-  import { copy, reasoningLabel, type Locale } from './i18n'
-  import { conversationTitle, loadHistory, newConversation, saveHistory, type Conversation, type Message, type Picture } from './history'
+  import Telemetry from './Telemetry.svelte'
   import { preparePicture, streamReply, verifyToolCall } from './chat'
   import { diagnosticText } from './diagnostics'
-  import { effectiveContext, summarizeTurns } from './metrics'
-  import { errorText, formatCommand, launcher, liveHealth, reasoningModes, sameConfig, setReasoning, sizeLabel, type Library, type LaunchConfig, type Model, type Runtime } from './runtime'
+  import { conversationTitle, loadHistory, newConversation, saveHistory, type Conversation, type Message, type Picture, type TurnUsage } from './history'
+  import { copy, type Locale } from './i18n'
+  import { effectiveContext, streamRate, summarizeTurns } from './metrics'
+  import {
+    errorText, formatCommand, launcher, liveHealth, sameConfig, sizeLabel,
+    type Library, type LaunchConfig, type Model, type Runtime,
+  } from './runtime'
+  import { cacheHit, collectTraces, gib, prefillRate, pushSample, type Sample } from './telemetry'
 
-  type Theme = 'system' | 'light' | 'dark'
+  type Theme = 'light' | 'dark'
+  type View = 'telemetry' | 'playground' | 'settings'
   type PathKind = 'directory' | 'model' | 'profile'
+
   const prefsKey = 'fusionrt-appearance-v1'
-  const splitterWidth = 7
-  const chatReserve = 340
-  const minLeft = 158
-  const minRight = 245
   function loadAppearance() {
     try { return JSON.parse(localStorage.getItem(prefsKey) || '{}') } catch { return {} }
   }
   const prefs = loadAppearance()
   const saved = loadHistory()
   const themeQuery = matchMedia('(prefers-color-scheme: dark)')
-  const motionQuery = matchMedia('(prefers-reduced-motion: reduce)')
+
   let locale = $state<Locale>(prefs.locale === 'en' ? 'en' : prefs.locale === 'zh-CN' || navigator.language.startsWith('zh') ? 'zh-CN' : 'en')
-  let theme = $state<Theme>(prefs.theme === 'dark' || prefs.theme === 'light' ? prefs.theme : 'system')
-  let systemDark = $state(themeQuery.matches)
-  let reduceMotion = $state(motionQuery.matches)
-  let leftWidth = $state(clampSize(prefs.leftWidth, 232, minLeft, 400))
-  let rightWidth = $state(clampSize(prefs.rightWidth, 304, minRight, 450))
-  let leftOpen = $state(prefs.leftOpen !== false)
-  let rightOpen = $state(prefs.rightOpen !== false)
-  let inspectorTab = $state('model')
-  let workspaceWidth = $state(1200)
-  let page = $state<'chat' | 'settings'>('chat')
+  let theme = $state<Theme>(prefs.theme === 'dark' || prefs.theme === 'light' ? prefs.theme : themeQuery.matches ? 'dark' : 'light')
+  let view = $state<View>('telemetry')
+  let panelOpen = $state(false)
+  let live = $state(true)
   let history = $state(saved.conversations)
   let currentId = $state(saved.currentId)
   let library = $state<Library>()
@@ -57,25 +44,27 @@
   let changing = $state(false)
   let pickerBusy = $state(false)
   let pendingReply = $state<{ conversationId: string; controller: AbortController; streaming: boolean } | null>(null)
-  let newMessageIds = $state<string[]>([])
   let pictures = $state<Record<string, Picture[]>>({})
   let deleteId = $state<string | null>(null)
   let deleteOpen = $state(false)
   let quitOpen = $state(false)
-  let notice = $state<{ title: string; detail?: string } | null>(null)
-  let storageUnavailable = $state(false)
+  let toast = $state<{ id: number; title: string; detail?: string; sticky?: boolean } | null>(null)
   let logs = $state<string[]>([])
   let toolBusy = $state(false)
   let toolResult = $state('')
-  let imageInput = $state<HTMLInputElement>()
-  let composer = $state<HTMLTextAreaElement | null>(null)
-  let transcript = $state<ReturnType<typeof Scroller.Viewport>>()
+  let samples = $state<Sample[]>([])
+  let calibration = $state<number | undefined>(undefined)
+  let liveRate = $state<number | undefined>(undefined)
+  let liveTtft = $state<number | undefined>(undefined)
+  let liveTokens = $state<number | undefined>(undefined)
+  let activeReply: Message | undefined
+  let streamStarted = 0
+  let firstDeltaAt: number | undefined
+  let toastTimer: ReturnType<typeof setTimeout> | undefined
 
   const t = $derived(copy[locale])
-  const isDark = $derived(theme === 'dark' || (theme === 'system' && systemDark))
   const current = $derived(history.find((item) => item.id === currentId) ?? history[0])
   const selected = $derived(library?.models.find((model) => model.id === current.modelId))
-  const reasoning = $derived(current.sampling.reasoning ?? 'auto')
   const loaded = $derived(runtime.phase === 'ready' && runtime.model?.id === selected?.id && !!selected)
   const health = $derived(runtime.phase === 'ready' ? runtime.health : undefined)
   const summary = $derived(summarizeTurns(current.messages))
@@ -86,7 +75,7 @@
   const contextUsed = $derived(modelUsage?.inputTokens !== undefined && modelUsage?.completionTokens !== undefined &&
     (liveContext === undefined || liveContext === modelUsage.contextLimit) ? modelUsage.inputTokens + modelUsage.completionTokens : undefined)
   const cacheRate = $derived(summary.input > 0
-    ? (summary.cached / summary.input).toLocaleString(locale, { style: 'percent', maximumFractionDigits: 1 }) : '—')
+    ? (summary.cached / summary.input).toLocaleString(locale, { style: 'percent', maximumFractionDigits: 1 }) : '--')
   const busy = $derived(changing || runtime.phase === 'loading' || !!pendingReply || toolBusy)
   const generatingHere = $derived(pendingReply?.conversationId === current.id && pendingReply.streaming)
   const pendingConfig = $derived(!!(loaded && config && runtime.config && !sameConfig(config, runtime.config)))
@@ -94,40 +83,44 @@
   const sendLabel = $derived(loaded ? t.send : runtime.phase === 'ready' ? t.switchSend : t.startSend)
   const activePictures = $derived(pictures[current.id] ?? [])
   const canSend = $derived(connected && !!selected && !busy && !!(current.draft.trim() || activePictures.length))
-  const showRight = $derived(page === 'chat' && rightOpen)
-  const sideSpace = $derived(workspaceWidth - chatReserve)
-  const shownLeft = $derived(Math.min(leftWidth, Math.max(minLeft, sideSpace - (showRight ? minRight + splitterWidth : 0))))
-  const maxRight = $derived(Math.min(450, Math.max(minRight, sideSpace - (leftOpen ? shownLeft + splitterWidth : 0))))
-  const shownRight = $derived(Math.min(rightWidth, maxRight))
-  const maxLeft = $derived(Math.min(400, Math.max(minLeft, sideSpace - (showRight ? shownRight + splitterWidth : 0))))
-  const statusLabel = $derived(!connected ? t.disconnected : runtime.phase === 'loading' ? t.loading : runtime.phase === 'ready' ? t.ready : runtime.phase === 'error' ? t.failed : t.idle)
-
-  function clampSize(value: unknown, fallback: number, min: number, max: number) {
-    return typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback
-  }
+  const traces = $derived(collectTraces(history))
+  const lastTurn = $derived(latestUsage ? {
+    decode: streamRate(latestUsage), firstTokenMs: latestUsage.firstTokenMs,
+    completionTokens: latestUsage.completionTokens, hit: cacheHit(latestUsage),
+  } : undefined)
+  const deviceBudget = $derived(gib(health?.placement?.device_budget_bytes, 1))
+  const statusLabel = $derived.by(() => {
+    if (!connected) return t.disconnected
+    if (runtime.phase === 'loading') return t.loading
+    if (pendingReply?.streaming) return t.streaming
+    if (runtime.phase === 'error') return t.failed
+    if (runtime.phase === 'ready') {
+      const device = health?.device
+      return device ? device + (deviceBudget ? ' · ' + deviceBudget.toFixed(0) + 'G' : '') : t.ready
+    }
+    return t.idle
+  })
+  const statusTone = $derived(!connected || runtime.phase === 'idle' || runtime.phase === 'error' ? 'idle'
+    : runtime.phase === 'loading' || pendingReply?.streaming ? 'busy' : 'live')
 
   $effect(() => {
-    document.documentElement.dataset.theme = isDark ? 'dark' : 'light'
+    document.documentElement.dataset.theme = theme
     document.documentElement.lang = locale
     document.title = 'FusionRT'
-    try { localStorage.setItem(prefsKey, JSON.stringify({ locale, theme, leftWidth, rightWidth, leftOpen, rightOpen })) } catch { /* optional preferences */ }
+    try { localStorage.setItem(prefsKey, JSON.stringify({ locale, theme })) } catch { /* optional preferences */ }
   })
 
   onMount(() => {
-    const updateTheme = () => { systemDark = themeQuery.matches }
-    const updateMotion = () => { reduceMotion = motionQuery.matches }
-    themeQuery.addEventListener('change', updateTheme)
-    motionQuery.addEventListener('change', updateMotion)
-    void launcher.library().then(applyLibrary).catch((error) => notify(t.disconnected, error))
+    void launcher.library().then(applyLibrary).catch(() => notify(t.disconnected))
     void poll()
-    const timer = setInterval(() => { if (!document.hidden) void poll() }, 1400)
-    const visible = () => { if (!document.hidden) void poll() }
+    const pollTimer = setInterval(() => { if (!document.hidden && live) void poll() }, 1400)
+    const sampleTimer = setInterval(sample, 500)
+    const visible = () => { if (!document.hidden && live) void poll() }
     document.addEventListener('visibilitychange', visible)
     window.addEventListener('pagehide', save)
     return () => {
-      clearInterval(timer)
-      themeQuery.removeEventListener('change', updateTheme)
-      motionQuery.removeEventListener('change', updateMotion)
+      clearInterval(pollTimer)
+      clearInterval(sampleTimer)
       document.removeEventListener('visibilitychange', visible)
       window.removeEventListener('pagehide', save)
       pendingReply?.controller.abort()
@@ -135,11 +128,15 @@
   })
 
   function save() {
-    storageUnavailable = !saveHistory({ conversations: history, currentId })
+    const unavailable = !saveHistory({ conversations: history, currentId })
+    if (unavailable && !toast?.sticky) notify(t.historyError, undefined, true)
   }
 
-  function notify(title: string, error?: unknown) {
-    notice = { title, detail: error === undefined ? undefined : errorText(error) }
+  function notify(title: string, error?: unknown, sticky = false) {
+    const id = Date.now()
+    toast = { id, title, detail: error === undefined ? undefined : errorText(error), sticky }
+    clearTimeout(toastTimer)
+    if (!sticky) toastTimer = setTimeout(() => { if (toast?.id === id) toast = null }, 2600)
   }
 
   function updateRuntime(next: Runtime) {
@@ -156,7 +153,7 @@
       connected = true
       updateRuntime(snapshot)
       if (snapshot.phase === 'ready' && snapshot.revision === runtime.revision) {
-        // The live counters are useful after generation; a transient health timeout
+        // Live counters change during generation; a transient health timeout
         // should not discard the supervisor's ready state.
         const metrics = await liveHealth().catch(() => undefined)
         if (metrics && runtime.phase === 'ready' && runtime.revision === snapshot.revision) runtime.health = metrics
@@ -166,6 +163,31 @@
     } finally {
       polling = false
     }
+  }
+
+  function appendSample(sample: Sample) {
+    const previous = samples[samples.length - 1]
+    samples = pushSample(samples, {
+      decode: sample.decode ?? previous?.decode,
+      prefill: sample.prefill ?? previous?.prefill,
+      hit: sample.hit ?? previous?.hit,
+    })
+  }
+
+  function sample() {
+    if (!live || !pendingReply?.streaming || !activeReply || firstDeltaAt === undefined || calibration === undefined) return
+    const seconds = (performance.now() - firstDeltaAt) / 1000
+    if (seconds < 0.25) return
+    const tokens = (activeReply.text.length + (activeReply.reasoning?.length ?? 0)) * calibration
+    liveTokens = tokens
+    liveRate = tokens / seconds
+    appendSample({ decode: liveRate })
+  }
+
+  function recordTurn(reply: Message, usage: TurnUsage) {
+    const chars = reply.text.length + (reply.reasoning?.length ?? 0)
+    if (usage.completionTokens && chars > 0) calibration = usage.completionTokens / chars
+    if (live) appendSample({ decode: streamRate(usage), prefill: prefillRate(usage), hit: cacheHit(usage) })
   }
 
   function resetConfig() {
@@ -185,30 +207,18 @@
     if (id === current.modelId) return
     current.modelId = id
     resetConfig()
-    notice = null
+    toast = null
     save()
   }
 
   function openConversation(item: Conversation) {
-    page = 'chat'
+    view = 'playground'
     if (currentId !== item.id) {
       currentId = item.id
-      newMessageIds = []
       resetConfig()
-      notice = null
+      toast = null
       save()
     }
-  }
-
-  function openSettings() {
-    newMessageIds = []
-    page = 'settings'
-  }
-
-  function openSampling() {
-    rightOpen = true
-    inspectorTab = 'sampling'
-    void tick().then(() => document.getElementById('sampling-reasoning')?.focus({ preventScroll: true }))
   }
 
   function createConversation() {
@@ -217,9 +227,13 @@
       history = [item, ...history]
       openConversation(item)
     } else {
-      page = 'chat'
+      view = 'playground'
     }
-    void tick().then(() => composer?.focus())
+  }
+
+  function askDelete(item: Conversation) {
+    deleteId = item.id
+    deleteOpen = true
   }
 
   function deleteConversation() {
@@ -246,7 +260,7 @@
       }
       return true
     } catch (error) {
-      notify(t.modelLibrary, error)
+      notify(t.modelLibrary, error, true)
       return false
     }
   }
@@ -258,15 +272,15 @@
       const result = await launcher.pick(kind)
       if (result.path) await changePath(kind, result.path)
     } catch (error) {
-      page = 'settings'
-      notify(t.modelLibrary, error)
+      view = 'settings'
+      notify(t.modelLibrary, error, true)
     } finally {
       pickerBusy = false
     }
   }
 
   async function scan() {
-    try { applyLibrary(await launcher.scan()) } catch (error) { notify(t.modelLibrary, error) }
+    try { applyLibrary(await launcher.scan()) } catch (error) { notify(t.modelLibrary, error, true) }
   }
 
   async function toClipboard(value: string) {
@@ -274,14 +288,14 @@
       await navigator.clipboard.writeText(value)
       notify(t.copied)
     } catch (error) {
-      notify(t.copyFailed, error)
+      notify(t.copyFailed, error, true)
     }
   }
 
   async function copyCommand() {
     if (!selected || !config || !library) return
     try { await toClipboard(formatCommand(await launcher.command(selected.id, config), library.platform)) }
-    catch (error) { notify(t.copyFailed, error) }
+    catch (error) { notify(t.copyFailed, error, true) }
   }
 
   async function awaitReady(started: Runtime, signal?: AbortSignal) {
@@ -302,7 +316,7 @@
     if (busy || (!restore && (!selected || !config))) return
     const target = current
     changing = true
-    notice = null
+    toast = null
     try {
       const started = restore ? await launcher.restore() : await launcher.load(selected!.id, config!)
       await awaitReady(started)
@@ -311,7 +325,7 @@
       applyLibrary(next)
       save()
     } catch (error) {
-      if (!(error instanceof DOMException && error.name === 'AbortError')) notify(t.failedToLoad, error)
+      if (!(error instanceof DOMException && error.name === 'AbortError')) notify(t.failedToLoad, error, true)
     } finally {
       changing = false
     }
@@ -319,7 +333,7 @@
 
   async function unload() {
     if (runtime.phase === 'loading') pendingReply?.controller.abort()
-    try { updateRuntime(await launcher.unload()) } catch (error) { notify(t.unload, error) }
+    try { updateRuntime(await launcher.unload()) } catch (error) { notify(t.unload, error, true) }
   }
 
   async function quit() {
@@ -330,7 +344,7 @@
       await launcher.quit()
       connected = false
       runtime = { phase: 'idle', canRestore: false, revision: 0 }
-    } catch (error) { notify(t.quit, error) }
+    } catch (error) { notify(t.quit, error, true) }
   }
 
   async function attachImages(event: Event) {
@@ -340,15 +354,18 @@
     const previous = pictures[target] ?? []
     picker.value = ''
     if (previous.length + files.length > 2 || files.some((file) => file.size > 16 * 2 ** 20)) {
-      notify(t.imageLimit)
+      notify(t.imageLimit, undefined, true)
       return
     }
     try { pictures[target] = [...previous, ...await Promise.all(files.map(preparePicture))] }
-    catch (error) { notify(t.imageFailed, error) }
+    catch (error) { notify(t.imageFailed, error, true) }
   }
 
-  async function send(event: SubmitEvent) {
-    event.preventDefault()
+  function removePicture(index: number) {
+    pictures[current.id] = activePictures.filter((_, position) => position !== index)
+  }
+
+  async function send() {
     if (!canSend || !selected || !config) return
     const target = current
     const prompt = target.draft.trim()
@@ -360,57 +377,63 @@
     const { signal } = controller
     if ((sampling.temperature !== undefined && (!Number.isFinite(sampling.temperature) || sampling.temperature < 0 || sampling.temperature > 2)) ||
         (sampling.topP !== undefined && (!Number.isFinite(sampling.topP) || sampling.topP < 0 || sampling.topP > 1))) {
-      notify(t.failedToSend, t.sampling)
+      notify(t.failedToSend, t.sampling, true)
       return
     }
     pendingReply = { conversationId: target.id, controller, streaming: false }
-    notice = null
+    toast = null
+    liveRate = undefined
+    liveTokens = undefined
+    liveTtft = undefined
+    firstDeltaAt = undefined
+    streamStarted = performance.now()
     let reply: Message | undefined
     try {
-      const live = loaded && health ? health : await awaitReady(await launcher.load(model.id, requested), signal)
+      const ready = loaded && health ? health : await awaitReady(await launcher.load(model.id, requested), signal)
       signal.throwIfAborted()
       if (library && runtime.config) library.presets[model.id] = { ...runtime.config }
-      if (!live.vision && (attached.length || target.messages.some((message) => message.pictures?.length))) throw new Error(t.imagesUnsupported)
+      if (!ready.vision && (attached.length || target.messages.some((message) => message.pictures?.length))) throw new Error(t.imagesUnsupported)
       const promptMessage: Message = { id: crypto.randomUUID(), role: 'user', text: prompt, pictures: attached.length ? attached : undefined }
       const context = [...target.messages.filter((message) => message.role === 'user' || message.text || message.reasoning), promptMessage]
-      const replyId = crypto.randomUUID()
-      const visibleTurn = page === 'chat' && target.id === currentId
-      if (visibleTurn) transcript?.followIfAtBottom()
-      target.messages.push(promptMessage, { id: replyId, role: 'assistant', text: '', modelName: model.name, modelId: model.id })
-      if (visibleTurn) newMessageIds = [promptMessage.id, replyId]
+      target.messages.push(promptMessage, { id: crypto.randomUUID(), role: 'assistant', text: '', modelName: model.name, modelId: model.id })
       reply = target.messages[target.messages.length - 1]
+      activeReply = reply
       target.draft = ''
       pendingReply.streaming = true
       pictures[target.id] = []
       history = [target, ...history.filter((item) => item.id !== target.id)]
       save()
-      const { finishReason, ...usage } = await streamReply(live.model, context, sampling, signal, (content, reasoning) => {
+      const { finishReason, ...usage } = await streamReply(ready.model, context, sampling, signal, (content, reasoning) => {
         if (!reply) return
+        if (firstDeltaAt === undefined) {
+          firstDeltaAt = performance.now()
+          liveTtft = firstDeltaAt - streamStarted
+        }
         reply.text += content
         if (reasoning) reply.reasoning = (reply.reasoning ?? '') + reasoning
       })
       reply.finishReason = finishReason
-      reply.usage = { ...usage, contextLimit: effectiveContext(live) }
+      reply.usage = { ...usage, contextLimit: effectiveContext(ready) }
+      recordTurn(reply, usage)
     } catch (error) {
       if (reply) reply.unfinished = true
-      if (!signal.aborted) notify(t.failedToSend, error)
+      if (!signal.aborted) notify(t.failedToSend, error, true)
     } finally {
       pendingReply = null
+      activeReply = undefined
+      liveRate = undefined
+      liveTokens = undefined
       save()
       void poll()
     }
   }
 
-  function composerKey(event: KeyboardEvent) {
-    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
-      event.preventDefault()
-      const textarea = event.currentTarget as HTMLTextAreaElement
-      textarea.form?.requestSubmit()
-    }
+  function stop() {
+    pendingReply?.controller.abort()
   }
 
   async function refreshLogs() {
-    try { logs = await launcher.logs() } catch (error) { notify(t.runtimeLogs, error) }
+    try { logs = await launcher.logs() } catch (error) { notify(t.runtimeLogs, error, true) }
   }
 
   async function runTool() {
@@ -428,231 +451,102 @@
   }
 </script>
 
-<header class="topbar">
-  <div class="top-left">
-    <Button variant="ghost" size="icon-sm" aria-label={leftOpen ? t.hideHistory : t.showHistory} title={leftOpen ? t.hideHistory : t.showHistory} aria-controls="history-sidebar" aria-pressed={leftOpen} onclick={() => (leftOpen = !leftOpen)}><PanelLeft size={17} /></Button>
-    <span class="wordmark">FusionRT</span>
-  </div>
-  <div class="top-actions">
-    <span class="app-status" data-phase={connected ? runtime.phase : 'disconnected'} aria-live="polite"><span></span>{statusLabel}</span>
-    <Button variant="ghost" size="icon-sm" class="theme-toggle" aria-label={isDark ? t.light : t.dark} title={isDark ? t.light : t.dark} onclick={() => (theme = isDark ? 'light' : 'dark')}>{#if isDark}<Sun size={17} />{:else}<Moon size={17} />{/if}</Button>
-    <Button variant="ghost" size="icon-sm" aria-label={showRight ? t.hideInspector : t.showInspector} title={showRight ? t.hideInspector : t.showInspector} aria-controls="inspector-sidebar"
-      aria-pressed={showRight} onclick={() => { if (page === 'settings') { page = 'chat'; rightOpen = true } else rightOpen = !rightOpen }}><PanelRight size={17} /></Button>
-  </div>
-</header>
-
-<main class="workspace" bind:clientWidth={workspaceWidth}
-  style:--workspace-width={workspaceWidth + 'px'} style:--chat-reserve={chatReserve + 'px'} style:--splitter-width={splitterWidth + 'px'}
-  style:--left-preferred={leftWidth + 'px'} style:--right-preferred={rightWidth + 'px'}
-  style:--left-min={minLeft + 'px'} style:--right-min={minRight + 'px'}
-  class:left-open={leftOpen} class:right-open={showRight}>
-  <div class="workspace-rail history-rail" inert={!leftOpen}>
-    <aside class="library" id="history-sidebar" aria-label={t.conversations}>
-      <div class="library-title"><h2>{t.conversations}</h2></div>
-      <Button size="sm" variant="outline" class="new-conversation" onclick={createConversation}><Plus size={15} />{t.newChat}</Button>
-      <div class="conversation-list">
-        {#each history as item (item.id)}
-          {@const title = conversationTitle(item, t.untitled)}
-          <div class="history-row" class:current={item.id === current.id && page === 'chat'}>
-            <button class="conversation-item" type="button" aria-current={item.id === current.id && page === 'chat' ? 'true' : undefined} title={title} onclick={() => openConversation(item)}>
-              <MessageCircle size={15} strokeWidth={1.7} /><span>{title}</span>
-              {#if pendingReply?.conversationId === item.id}<Spinner class="history-spinner" aria-label={t.generating} />{/if}
-            </button>
-            <Dropdown.Root>
-              <Dropdown.Trigger class="history-more" aria-label={title + ' · ' + t.settings}><Ellipsis size={16} /></Dropdown.Trigger>
-              <Dropdown.Content align="end">
-                <Dropdown.Item variant="destructive" disabled={pendingReply?.conversationId === item.id} onSelect={() => { deleteId = item.id; deleteOpen = true }}>{t.removeChat}</Dropdown.Item>
-              </Dropdown.Content>
-            </Dropdown.Root>
-          </div>
-        {/each}
-      </div>
-      <div class="library-footer">
-        <Button variant="ghost" class="settings-button" aria-current={page === 'settings' ? 'page' : undefined} onclick={openSettings}><Gear size={17} />{t.settings}</Button>
-      </div>
-    </aside>
-    <ResizeHandle label={t.resizeHistory} controls="history-sidebar" value={shownLeft} min={minLeft} max={maxLeft} direction={1} change={(width) => (leftWidth = width)} />
-  </div>
-
-  <div class="content">
-    {#if notice || storageUnavailable}
-      <Alert.Root class="notice">
-        <div><strong>{notice?.title ?? t.historyError}</strong>{#if notice?.detail}<p>{notice.detail}</p>{/if}</div>
-        {#if notice}<Button size="icon-sm" variant="ghost" aria-label={t.dismiss} onclick={() => (notice = null)}><X size={16} /></Button>{/if}
-      </Alert.Root>
-    {/if}
-    {#if page === 'settings'}
-      <Settings {t} bind:locale bind:theme {library} busy={pickerBusy || busy}
-        back={() => (page = 'chat')} {browse} path={changePath} {scan} copy={toClipboard} quit={() => (quitOpen = true)} />
-    {:else}
-      <section class="conversation" aria-labelledby="model-heading">
-        <header class="chat-toolbar">
-          <div class="chat-model">
-            <div class="chat-model-title">
-              <h1 id="model-heading">
-                <Dropdown.Root>
-                  <Dropdown.Trigger class="model-picker" aria-label={t.pickModel + (selected ? ' · ' + selected.name : '')} title={t.pickModel} disabled={changing || runtime.phase === 'loading'}>
-                    <span>{selected?.name ?? t.pickModel}</span><ChevronDown size={15} />
-                  </Dropdown.Trigger>
-                  <Dropdown.Content align="start" sideOffset={7} class="model-menu">
-                    <Dropdown.Label>{t.localModels}</Dropdown.Label>
-                    <Dropdown.RadioGroup value={current.modelId} onValueChange={choose}>
-                      {#each library?.models ?? [] as model (model.id)}
-                        <Dropdown.RadioItem value={model.id} textValue={model.name} class="model-option" closeOnSelect>
-                          <Box size={15} />
-                          <div><span title={model.path}>{model.name}</span><small>{model.format.toUpperCase()} · {sizeLabel(model.size)}</small></div>
-                          {#if runtime.phase === 'ready' && runtime.model?.id === model.id}<small class="menu-live">{t.running}</small>{/if}
-                        </Dropdown.RadioItem>
-                      {/each}
-                    </Dropdown.RadioGroup>
-                    <Dropdown.Separator />
-                    <Dropdown.Item onSelect={() => browse('model')} disabled={pickerBusy || !connected}><Plus size={16} />{t.fromDisk}</Dropdown.Item>
-                    <Dropdown.Item onSelect={openSettings}><Gear size={16} />{t.modelLibrary}</Dropdown.Item>
-                  </Dropdown.Content>
-                </Dropdown.Root>
-              </h1>
-              {#if loaded}<span class="model-status live"><span></span>{t.running}</span>{/if}
-            </div>
-            {#if health && loaded}
-              <p class="model-config">
-                {health.backend.toUpperCase()} · {health.max_seq?.toLocaleString(locale) ?? '—'} tokens{health.kv_dtype && health.kv_dtype !== 'auto' ? ' · KV ' + health.kv_dtype.toUpperCase() : ''}
-                {#if health.placement && (health.placement.host_streamed_weight_bytes > 0 || health.placement.gpu_resident_experts < health.placement.total_experts)}
-                  <button type="button" class="placement-link" onclick={() => { rightOpen = true; inspectorTab = 'status' }}>
-                    {health.placement.host_streamed_weight_bytes > 0 ? t.streamingWeights : t.cpuExperts}
-                  </button>
-                {/if}
-              </p>
-            {:else if selected && config}
-              <p class="model-config">{config.backend.toUpperCase()} · {config.context?.toLocaleString(locale) ?? '—'} tokens · KV {config.kv === 'auto' ? t.auto : config.kv.toUpperCase()}</p>
-            {/if}
-          </div>
-          <div class="chat-actions">
-            {#if runtime.phase === 'loading'}
-              <Button size="sm" variant="ghost" onclick={unload}><X size={15} />{t.stopLoad}</Button>
-            {:else if selected}
-              {#if !loaded || pendingConfig}
-                <Button size="sm" onclick={() => startModel()} disabled={busy || !connected}><Play size={14} />{loadLabel}</Button>
-              {/if}
-              {#if runtime.phase === 'ready'}
-                <Button size="icon-sm" variant="ghost" title={t.unload} aria-label={t.unload} disabled={busy} onclick={unload}><Square size={15} /></Button>
-              {/if}
-            {/if}
-          </div>
-        </header>
-        {#if runtime.phase === 'error'}
-          <div class="chat-notice" role="alert"><div><strong>{t.failed}</strong><p>{runtime.error}</p></div>
-            {#if runtime.canRestore}<Button variant="outline" size="sm" onclick={() => startModel(true)} disabled={busy}>{t.restore}</Button>{/if}
-          </div>
-        {:else if pendingReply && pendingReply.conversationId !== current.id && runtime.phase === 'ready'}
-          <p class="conversation-note" role="status">{t.otherChat}</p>
-        {:else if runtime.phase === 'ready' && !loaded}
-          <p class="conversation-note">{t.active} · {runtime.model?.name}</p>
-        {/if}
-
-        <div class="conversation-body">
-          {#key current.id}
-            <Scroller.Provider autoScroll={true}>
-              <Scroller.Root class="message-scroller">
-                <Scroller.Viewport bind:this={transcript} aria-label={t.historyLabel}>
-                  <Scroller.Content class="message-list" aria-label={t.messages}>
-                    {#each current.messages as message (message.id)}
-                      {@const streaming = generatingHere && message.id === current.messages[current.messages.length - 1]?.id}
-                      <Scroller.Item id={message.id} class="message-row" data-role={message.role} data-enter={newMessageIds.includes(message.id) ? message.role : undefined}>
-                        {#if message.pictures?.length}
-                          <div class="message-pictures">{#each message.pictures as picture}<img src={picture.uri} alt={picture.name} loading="lazy" />{/each}</div>
-                        {/if}
-                        {#if message.role === 'assistant'}
-                          <AssistantReply {message} {streaming} {t} {locale} {openSampling} />
-                        {:else if message.text || !message.pictures?.length}
-                          <p class="message-text"><span class="sr-only">{t.roleUser} </span>{message.text}</p>
-                        {/if}
-                      </Scroller.Item>
-                    {/each}
-                  </Scroller.Content>
-                </Scroller.Viewport>
-                {#if current.messages.length}<Scroller.Button aria-label={t.latest} behavior={reduceMotion ? 'instant' : 'smooth'} />{/if}
-              </Scroller.Root>
-            </Scroller.Provider>
-          {/key}
-          {#if !current.messages.length}
-            <div class="chat-empty">
-              <div class="chat-empty-icon"><MessageCircle size={24} strokeWidth={1.4} /></div>
-              <h2>{t.emptyTitle}</h2>
-              <p>{runtime.phase === 'loading' ? t.loading : loaded ? t.emptyReady : selected ? t.emptyModel : t.emptyLibrary}</p>
-              {#if !selected && runtime.phase !== 'loading'}
-                <Button variant="outline" size="sm" onclick={openSettings}>{t.modelLibrary}<ArrowRight size={15} /></Button>
-              {/if}
-            </div>
-          {/if}
+<div class="min-h-screen flex flex-col">
+  <header class="instrument-bar">
+    <div class="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
+      <div class="flex items-center gap-3 min-w-0">
+        <div class="flex items-center gap-2 shrink-0">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="20" height="20" rx="4" stroke="currentColor" stroke-width="1.8" />
+            <rect x="6" y="6" width="5" height="12" rx="1" fill="var(--accent)" />
+            <rect x="13" y="6" width="5" height="5" rx="1" fill="currentColor" />
+            <rect x="13" y="13" width="5" height="5" rx="1" fill="currentColor" fill-opacity="0.35" />
+          </svg>
+          <span class="font-semibold tracking-tight text-sm">FusionRT</span>
+          <span class="hidden sm:inline-block font-mono-num text-[11px] px-1.5 py-0.5 rounded badge-neutral">{health?.engine_version ?? '--'}</span>
         </div>
 
-        <form class="composer" onsubmit={send}>
-          {#if activePictures.length}
-            <div class="picture-drafts">
-              {#each activePictures as picture, index}
-                <div><img src={picture.uri} alt={picture.name} /><Button type="button" variant="ghost" size="icon-xs" aria-label={t.removeImage + ' ' + picture.name}
-                  disabled={!!pendingReply} onclick={() => (pictures[current.id] = activePictures.filter((_, i) => i !== index))}><X size={13} /></Button></div>
-              {/each}
-            </div>
-          {/if}
-          <Input.Root class="composer-box">
-            <Input.Textarea bind:ref={composer} bind:value={current.draft} class="composer-input" rows={1} placeholder={t.composer} aria-label={t.composer}
-              readonly={pendingReply?.conversationId === current.id && !generatingHere} onkeydown={composerKey} />
-            <Input.Addon align="inline-end" class="composer-actions">
-              {#if selected}
-                <Dropdown.Root>
-                  <Dropdown.Trigger type="button" class="reasoning-picker" aria-label={t.reasoningEffort + ' · ' + reasoningLabel(t, reasoning)}>
-                    <span>{t.thinkingControl}</span><strong>{reasoning === 'auto' ? t.thinkingDefault : reasoningLabel(t, reasoning)}</strong><ChevronDown size={12} aria-hidden="true" />
-                  </Dropdown.Trigger>
-                  <Dropdown.Content align="end" side="top" sideOffset={7}>
-                    <Dropdown.RadioGroup value={reasoning} onValueChange={(value) => { setReasoning(current.sampling, value); save() }}>
-                      {#each reasoningModes as mode (mode)}
-                        <Dropdown.RadioItem value={mode} closeOnSelect>{reasoningLabel(t, mode)}</Dropdown.RadioItem>
-                      {/each}
-                    </Dropdown.RadioGroup>
-                  </Dropdown.Content>
-                </Dropdown.Root>
-              {/if}
-              {#if loaded && health?.vision}
-                <Input.Button type="button" size="icon-sm" title={t.attachment} aria-label={t.attachment} disabled={busy} onclick={() => imageInput?.click()}><Paperclip size={16} /></Input.Button>
-                <input class="sr-only" tabindex="-1" type="file" accept="image/jpeg,image/png,image/webp" multiple aria-label={t.attachment} bind:this={imageInput} onchange={attachImages} />
-              {/if}
-              {#if generatingHere}
-                <Input.Button type="button" size="icon-sm" class="send-button" title={t.stop} aria-label={t.stop} onclick={() => pendingReply?.controller.abort()}><Square size={14} fill="currentColor" /></Input.Button>
-              {:else if selected && !loaded && current.draft.trim()}
-                <Input.Button type="submit" class="send-button" disabled={!canSend}><ArrowUp size={16} />{sendLabel}</Input.Button>
-              {:else}
-                <Input.Button type="submit" size="icon-sm" class="send-button" title={sendLabel} aria-label={sendLabel} disabled={!canSend}><ArrowUp size={18} /></Input.Button>
-              {/if}
-            </Input.Addon>
-          </Input.Root>
-          <dl class="composer-metrics">
-            <div title={t.contextUsageHint}>
-              <dt>{t.contextUsage}</dt>
-              <dd>{contextUsed?.toLocaleString(locale) ?? '—'} / {contextLimit?.toLocaleString(locale) ?? '—'} tokens</dd>
-            </div>
-            <div title={t.cacheRateHint}>
-              <dt>{t.cacheRate}</dt><dd>{cacheRate}</dd>
-            </div>
-          </dl>
-        </form>
-      </section>
-    {/if}
-  </div>
+        <div class="h-4 w-px hidden sm:block" style="background: var(--border-hairline);"></div>
 
-  <div class="workspace-rail inspector-rail" inert={!showRight}>
-    <ResizeHandle label={t.resizeInspector} controls="inspector-sidebar" value={shownRight} min={minRight} max={maxRight} direction={-1} change={(width) => (rightWidth = width)} />
-    {#if config}
-      <Inspector {t} model={selected} bind:config bind:sampling={current.sampling} bind:tab={inspectorTab} {runtime} {health} usage={latestUsage ?? current.usage}
-        busy={busy || !connected} active={loaded} pending={pendingConfig} action={loadLabel}
-        start={() => startModel()} command={copyCommand} restore={() => startModel(true)}
-        profile={library?.profile ?? ''} diagnostics={() => toClipboard(diagnosticText(runtime))}
-        {logs} {refreshLogs} {toolResult} {toolBusy} {runTool} />
+        <div class="relative min-w-0">
+          <label for="model-select" class="sr-only">{t.pickModel}</label>
+          <select id="model-select" class="model-select font-mono-num text-xs font-medium py-1.5 pl-2.5 pr-7 rounded-md max-w-[190px] sm:max-w-[270px] truncate"
+            value={current.modelId} disabled={changing || runtime.phase === 'loading' || !library?.models.length}
+            onchange={(event) => choose(event.currentTarget.value)}>
+            {#if library?.models.length}
+              {#each library.models as model (model.id)}
+                <option value={model.id}>{model.name} · {sizeLabel(model.size)}</option>
+              {/each}
+            {:else}
+              <option value="">{t.pickModel}</option>
+            {/if}
+          </select>
+        </div>
+      </div>
+
+      <nav class="seg-control flex items-center shrink-0" aria-label="Views">
+        <button type="button" class="seg-btn px-3 py-1 text-xs font-medium" class:active={view === 'telemetry'} onclick={() => (view = 'telemetry')}>{t.telemetry}</button>
+        <button type="button" class="seg-btn px-3 py-1 text-xs font-medium" class:active={view === 'playground'} onclick={() => (view = 'playground')}>{t.playground}</button>
+      </nav>
+
+      <div class="flex items-center gap-2 shrink-0">
+        <div class="hidden md:flex items-center gap-2 px-2.5 py-1 rounded-md text-[11px] font-mono-num status-pill" aria-live="polite">
+          <span class="pulse-dot" class:idle={statusTone === 'idle'} class:busy={statusTone === 'busy'}></span>
+          <span>{statusLabel}</span>
+        </div>
+        <button type="button" class="btn-instrument px-2.5 py-1.5 rounded-md text-xs font-mono-num" title={t.liveHint} aria-pressed={live} onclick={() => (live = !live)}>
+          <span style="color: {live ? 'var(--signal-green)' : 'var(--ink-muted)'};">{live ? t.live : t.paused}</span>
+        </button>
+        <button type="button" class="btn-instrument w-8 h-8 rounded-md flex items-center justify-center" title={t.openPanel} aria-label={t.openPanel}
+          disabled={!config} onclick={() => (panelOpen = true)}><SlidersHorizontal size={14} /></button>
+        <button type="button" class="btn-instrument w-8 h-8 rounded-md flex items-center justify-center" title={t.settings} aria-label={t.settings}
+          onclick={() => (view = 'settings')}><Gear size={14} /></button>
+        <button type="button" class="btn-instrument w-8 h-8 rounded-md flex items-center justify-center" title={t.themeHint} aria-label={t.themeHint}
+          onclick={() => (theme = theme === 'dark' ? 'light' : 'dark')}>
+          {#if theme === 'dark'}<Sun size={14} />{:else}<Moon size={14} />{/if}
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5">
+    {#if view === 'settings'}
+      <Settings {t} bind:locale bind:theme {library} busy={pickerBusy || busy} back={() => (view = 'telemetry')}
+        {browse} path={changePath} {scan} copy={toClipboard} quit={() => (quitOpen = true)} />
+    {:else if view === 'telemetry'}
+      <Telemetry {t} model={selected} {config} {runtime} {health} {connected} {traces} {samples}
+        streaming={!!pendingReply?.streaming} {liveRate} {loadLabel} canLoad={connected && !busy && (!loaded || pendingConfig)}
+        start={() => startModel()} {unload} openPanel={() => (panelOpen = true)} copyApi={() => toClipboard(location.origin + '/v1')} />
     {:else}
-      <aside class="inspector" id="inspector-sidebar"><p class="side-empty">{t.noModels}</p></aside>
+      <Playground {t} {locale} conversation={current} {history} model={selected} {health} {loaded} {busy}
+        generating={generatingHere} {canSend} {sendLabel} pictures={activePictures} {liveRate} {liveTtft} {liveTokens}
+        {lastTurn} {contextUsed} {contextLimit} {cacheRate} engine={library?.engine}
+        submit={() => void send()} {stop} {openConversation} {createConversation} deleteConversation={askDelete}
+        {attachImages} {removePicture} copy={toClipboard} />
     {/if}
-  </div>
-</main>
+  </main>
+
+  {#if config}
+    <EnginePanel {t} bind:open={panelOpen} model={selected} bind:config bind:sampling={current.sampling} {runtime} {health}
+      usage={latestUsage ?? current.usage} busy={busy || !connected} active={loaded} pending={pendingConfig} action={loadLabel}
+      start={() => startModel()} command={copyCommand} restore={() => startModel(true)} profile={library?.profile ?? ''}
+      diagnostics={() => toClipboard(diagnosticText(runtime))} {logs} {refreshLogs} {toolResult} {toolBusy} {runTool} />
+  {/if}
+
+  {#if toast}
+    <div class="toast-bar" data-tone={toast.sticky ? 'error' : 'info'} role="status" aria-live="polite">
+      <div class="flex items-start gap-3">
+        <div>
+          <div>{toast.title}</div>
+          {#if toast.detail}<div class="mt-0.5 opacity-80 break-words">{toast.detail}</div>{/if}
+        </div>
+        {#if toast.sticky}
+          <button type="button" class="shrink-0 underline" onclick={() => (toast = null)}>{t.dismiss}</button>
+        {/if}
+      </div>
+    </div>
+  {/if}
+</div>
 
 <Dialog.Root bind:open={deleteOpen}>
   <Dialog.Portal>
@@ -660,9 +554,9 @@
     <Dialog.Content class="confirm-dialog">
       <Dialog.Title>{t.removeChat}</Dialog.Title>
       <Dialog.Description>{t.confirmDelete}</Dialog.Description>
-      <div>
-        <Button variant="outline" onclick={() => (deleteOpen = false)}>{t.cancel}</Button>
-        <Button variant="destructive" onclick={deleteConversation}>{t.removeChat}</Button>
+      <div class="flex justify-end gap-2">
+        <button type="button" class="btn-instrument px-3 py-1.5 rounded-md text-xs" onclick={() => (deleteOpen = false)}>{t.cancel}</button>
+        <button type="button" class="btn-accent px-3 py-1.5 rounded-md text-xs" onclick={deleteConversation}>{t.removeChat}</button>
       </div>
     </Dialog.Content>
   </Dialog.Portal>
@@ -674,9 +568,9 @@
     <Dialog.Content class="confirm-dialog">
       <Dialog.Title>{t.quit}</Dialog.Title>
       <Dialog.Description>{t.confirmQuit}</Dialog.Description>
-      <div>
-        <Button variant="outline" onclick={() => (quitOpen = false)}>{t.cancel}</Button>
-        <Button variant="destructive" onclick={quit}>{t.quit}</Button>
+      <div class="flex justify-end gap-2">
+        <button type="button" class="btn-instrument px-3 py-1.5 rounded-md text-xs" onclick={() => (quitOpen = false)}>{t.cancel}</button>
+        <button type="button" class="btn-accent px-3 py-1.5 rounded-md text-xs" onclick={quit}>{t.quit}</button>
       </div>
     </Dialog.Content>
   </Dialog.Portal>

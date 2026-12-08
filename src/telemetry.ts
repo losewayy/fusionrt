@@ -1,0 +1,99 @@
+import type { Conversation, Message, TurnUsage } from './history'
+import { streamRate } from './metrics'
+import type { Health, Placement } from './runtime'
+
+export type Trace = {
+  id: string
+  conversationId: string
+  modelName: string
+  usage: TurnUsage
+  decode?: number
+  prefill?: number
+  hit?: number
+  kind: 'decode' | 'prefill'
+  finishReason?: string
+}
+
+export type Sample = { decode?: number; prefill?: number; hit?: number }
+
+export const sampleWindow = 40
+
+export function prefillRate(usage: TurnUsage) {
+  const tokens = usage.inputTokens
+  const seconds = (usage.firstTokenMs ?? 0) / 1000
+  return tokens && seconds > 0 ? tokens / seconds : undefined
+}
+
+export function cacheHit(usage: TurnUsage) {
+  const input = usage.inputTokens
+  return input && input > 0 && usage.cachedTokens !== undefined ? usage.cachedTokens / input : undefined
+}
+
+export function dominantPhase(usage: TurnUsage): Trace['kind'] {
+  const prefill = usage.firstTokenMs ?? 0
+  return prefill > usage.elapsedMs - prefill ? 'prefill' : 'decode'
+}
+
+export function toTrace(message: Message, conversation: Conversation): Trace | undefined {
+  if (message.role !== 'assistant' || !message.usage) return undefined
+  const usage = message.usage
+  return {
+    id: 'TR-' + message.id.slice(0, 4).toUpperCase(),
+    conversationId: conversation.id,
+    modelName: message.modelName ?? conversation.modelId,
+    usage,
+    decode: streamRate(usage),
+    prefill: prefillRate(usage),
+    hit: cacheHit(usage),
+    kind: dominantPhase(usage),
+    finishReason: message.finishReason,
+  }
+}
+
+export function collectTraces(conversations: Conversation[]) {
+  return conversations.flatMap((conversation) =>
+    [...conversation.messages].reverse().flatMap((message) => toTrace(message, conversation) ?? []))
+}
+
+export function pushSample(samples: Sample[], sample: Sample) {
+  return [...samples.slice(-(sampleWindow - 1)), sample]
+}
+
+export function devicePlan(placement: Placement) {
+  return placement.required_device_bytes + placement.attached_device_bytes
+}
+
+export function expertResidency(placement: Placement) {
+  return placement.total_experts > 0 ? placement.gpu_resident_experts / placement.total_experts : undefined
+}
+
+export function hostResidentBytes(health: Health) {
+  const placement = health.placement
+  return (health.host_kv_bytes ?? 0) + (placement?.host_streamed_weight_bytes ?? 0) + (placement?.tier3_ram_lru_bytes ?? 0)
+}
+
+export function gib(bytes: number | undefined, digits = 2) {
+  return bytes === undefined || !Number.isFinite(bytes) ? undefined : Number((bytes / 2 ** 30).toFixed(digits))
+}
+
+export function fixed(value: number | undefined, digits = 1) {
+  return value === undefined || !Number.isFinite(value) ? '--' : value.toFixed(digits)
+}
+
+export function grouped(value: number | undefined) {
+  return value === undefined || !Number.isFinite(value) ? '--' : Math.round(value).toLocaleString('en-US')
+}
+
+export function percent(value: number | undefined, digits = 1) {
+  return value === undefined || !Number.isFinite(value) ? '--' : (value * 100).toFixed(digits) + '%'
+}
+
+export function peak(samples: Sample[], channel: keyof Sample) {
+  const values = samples.map((sample) => sample[channel]).filter((value): value is number => value !== undefined)
+  return values.length ? Math.max(...values) : undefined
+}
+
+export function average(samples: Sample[], channel: keyof Sample) {
+  const values = samples.map((sample) => sample[channel]).filter((value): value is number => value !== undefined)
+  return values.length ? values.reduce((total, value) => total + value, 0) / values.length : undefined
+}
