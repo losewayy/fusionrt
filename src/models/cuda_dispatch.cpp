@@ -180,6 +180,44 @@ DecodeGemv decode_gemv(DType dtype) {
         default: return nullptr;
     }
 }
+#ifdef FUSIONRT_HAS_NVRTC
+bool try_decode_jit(CudaContext& ctx, const cuda_jit::DecodeKernel* kernel,
+                    cuda_jit::DecodeArguments args, CudaLinearObservation* observed) {
+    if (!kernel || !kernel->function || !args.input || !args.weight || !args.output ||
+        reinterpret_cast<uintptr_t>(args.weight) % 16 != 0) return false;
+    using cuda_jit::DecodeOp;
+    const auto op = kernel->spec.op;
+    const bool norm = op == DecodeOp::norm || op == DecodeOp::add_norm;
+    const bool gated = op == DecodeOp::swiglu || op == DecodeOp::geglu;
+    const auto overlaps = [](const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
+        const auto x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
+        return x < y + b_bytes && y < x + a_bytes;
+    };
+    const auto k_bytes = static_cast<size_t>(kernel->spec.k) * sizeof(float);
+    const auto y_bytes = static_cast<size_t>(kernel->spec.n) * sizeof(float);
+    if (norm && !args.norm) return false;
+    if ((norm || gated) && overlaps(args.output, y_bytes, args.input, gated ? 2 * k_bytes : k_bytes)) return false;
+    if (norm && overlaps(args.output, y_bytes, args.norm, k_bytes)) return false;
+    if (op == DecodeOp::add_norm) {
+        if (!args.residual || overlaps(args.output, y_bytes, args.residual, k_bytes)) return false;
+        if (args.residual_out) {
+            for (const auto* input : {args.input, static_cast<const void*>(args.residual),
+                                      static_cast<const void*>(args.norm)}) {
+                if (overlaps(args.residual_out, k_bytes, input, k_bytes)) return false;
+            }
+            if (overlaps(args.residual_out, k_bytes, args.output, y_bytes)) return false;
+        }
+    }
+    if (!norm && !gated && reinterpret_cast<uintptr_t>(args.input) % alignof(BlockQ8_1) != 0) return false;
+    if (op == DecodeOp::pair && (!args.secondary_weight || !args.secondary_out ||
+        reinterpret_cast<uintptr_t>(args.secondary_weight) % 16 != 0)) return false;
+    cuda_jit::launch_decode(*kernel, ctx.stream(), args);
+    ctx.record_nvrtc_jit_launch(norm ? 0 : gated ? 1 : 2);
+    CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
+    return true;
+}
+#endif
+
 PrefillMmq prefill_mmq(DType dtype) {
     switch (dtype) {
 #define FUSIONRT_MMQ_FN(dtype, block, stem, alignment, wide) case DType::dtype: return cuda_ops::mmq_##stem##_q8_1;
@@ -290,7 +328,14 @@ bool use_batched_q8_1(const CudaContext& ctx, const Tensor& w, int rows, int col
 
 static bool try_q8_1_linear(CudaContext& ctx, const float* x, const float* res_b,
                             const float* norm_w, float* res_out, const Tensor& w,
-                            float* y, int M, int N, int K, float eps, bool use_fused, bool verify, CudaLinearObservation* observed) {
+                            float* y, int M, int N, int K, float eps, bool use_fused, bool verify,
+                            CudaLinearObservation* observed, const cuda_jit::DecodeKernel* jit = nullptr) {
+#ifdef FUSIONRT_HAS_NVRTC
+    if (M == 1 && norm_w && jit && jit->function && jit->spec.op != cuda_jit::DecodeOp::gemv &&
+        try_decode_jit(ctx, jit, {x, w.ptr(), y, res_b, norm_w, res_out, eps}, observed)) return true;
+#else
+    (void)jit;
+#endif
     auto gemv = M == 1 ? decode_gemv(w.dtype) : nullptr;
     auto mmq = M > 1 && M >= ctx.mmq_crossover_m() && (use_fused || verify) ? prefill_mmq(w.dtype) : nullptr;
     const bool batched = N > 0 && use_batched_q8_1(ctx, w, M, K, use_fused, verify);
@@ -301,7 +346,13 @@ static bool try_q8_1_linear(CudaContext& ctx, const float* x, const float* res_b
     void* q8 = arena.alloc(static_cast<size_t>(M) * row_nbytes(DType::Q8_1, K));
     cuda_ops::quantize_x_q8_1(x, res_b, norm_w, res_out, q8, M, K, eps, ctx.stream());
     bool launched = true;
-    if (gemv) gemv(q8, w.ptr(), y, N, K, ctx.stream(), ctx.preferred_gemv_geometry());
+    if (gemv) {
+#ifdef FUSIONRT_HAS_NVRTC
+        if (!jit || !jit->function || jit->spec.op != cuda_jit::DecodeOp::gemv ||
+            !try_decode_jit(ctx, jit, {q8, w.ptr(), y}, observed))
+#endif
+            gemv(q8, w.ptr(), y, N, K, ctx.stream(), ctx.preferred_gemv_geometry());
+    }
     else if (mmq) cuda_ops::mmq_tuned_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), ctx.cost_hardware(),
                                           verify ? nullptr : &arena);
     else if (batched) {
@@ -627,7 +678,8 @@ static void codec_linear(CudaContext& ctx, const float* x, const float* norm, co
 }
 
 void dispatch_linear(CudaContext& ctx, const float* x, const Tensor& w, float* y, int M, int N, int K,
-                     bool use_fused, bool verify, CudaLinearObservation* observed, bool independent_decode) {
+                     bool use_fused, bool verify, CudaLinearObservation* observed, bool independent_decode,
+                     const cuda_jit::DecodeKernel* jit) {
     if (independent_decode) {
         if (try_independent_q8_1(ctx, x, nullptr, nullptr, nullptr, w, y, M, N, K, 0.0f, observed)) return;
         for (int row = 0; row < M; ++row)
@@ -640,7 +692,7 @@ void dispatch_linear(CudaContext& ctx, const float* x, const Tensor& w, float* y
         codec_linear(ctx, x, nullptr, w, y, M, N, K, 0.0f, use_fused, verify, observed);
         return;
     }
-    if (try_q8_1_linear(ctx, x, nullptr, nullptr, nullptr, w, y, M, N, K, 0.0f, use_fused, verify, observed) ||
+    if (try_q8_1_linear(ctx, x, nullptr, nullptr, nullptr, w, y, M, N, K, 0.0f, use_fused, verify, observed, jit) ||
         (use_fused && !verify && try_cublas_prefill(ctx, x, nullptr, w, y, M, N, K, 0.0f, observed))) {
         return;
     }
@@ -693,7 +745,7 @@ void dispatch_linear(CudaContext& ctx, const float* x, const Tensor& w, float* y
 
 void dispatch_rmsnorm_linear(CudaContext& ctx, const float* x, const Tensor& norm_w, const Tensor& w,
                              float* y, int M, int N, int K, float eps, bool use_fused, bool verify,
-                             CudaLinearObservation* observed, bool independent_decode) {
+                             CudaLinearObservation* observed, bool independent_decode, const cuda_jit::DecodeKernel* jit) {
     if (independent_decode) {
         if (try_independent_q8_1(ctx, x, nullptr, norm_w.ptr<float>(), nullptr, w, y, M, N, K, eps, observed)) return;
         for (int row = 0; row < M; ++row)
@@ -706,7 +758,7 @@ void dispatch_rmsnorm_linear(CudaContext& ctx, const float* x, const Tensor& nor
         codec_linear(ctx, x, norm_w.ptr<float>(), w, y, M, N, K, eps, use_fused, verify, observed);
         return;
     }
-    if (try_q8_1_linear(ctx, x, nullptr, norm_w.ptr<float>(), nullptr, w, y, M, N, K, eps, use_fused, verify, observed) ||
+    if (try_q8_1_linear(ctx, x, nullptr, norm_w.ptr<float>(), nullptr, w, y, M, N, K, eps, use_fused, verify, observed, jit) ||
         (use_fused && !verify && try_cublas_prefill(ctx, x, norm_w.ptr<float>(), w, y, M, N, K, eps, observed))) {
         return;
     }
@@ -754,7 +806,8 @@ void dispatch_rmsnorm_linear(CudaContext& ctx, const float* x, const Tensor& nor
 void dispatch_add_rmsnorm_linear(CudaContext& ctx, const float* a, const float* b,
                                  const Tensor& norm_w, const Tensor& w,
                                  float* res_out, float* y, int M, int N, int K, float eps, bool use_fused,
-                                 bool verify, CudaLinearObservation* observed, bool independent_decode) {
+                                 bool verify, CudaLinearObservation* observed, bool independent_decode,
+                                 const cuda_jit::DecodeKernel* jit) {
     if (independent_decode) {
         if (try_independent_q8_1(ctx, a, b, norm_w.ptr<float>(), res_out, w, y, M, N, K, eps, observed)) return;
         for (int row = 0; row < M; ++row) {
@@ -777,7 +830,7 @@ void dispatch_add_rmsnorm_linear(CudaContext& ctx, const float* a, const float* 
             return;
         }
     }
-    if (try_q8_1_linear(ctx, a, b, norm_w.ptr<float>(), res_out, w, y, M, N, K, eps, use_fused, verify, observed) ||
+    if (try_q8_1_linear(ctx, a, b, norm_w.ptr<float>(), res_out, w, y, M, N, K, eps, use_fused, verify, observed, jit) ||
         try_packed_q8_1_linear(ctx, a, norm_w.ptr<float>(), w, y, M, N, K, eps, use_fused, verify, observed, b, res_out)) return;
     Tensor x_norm = cuda_scratch(ctx, {M, K});
     cuda_ops::add_rmsnorm_f32(a, b, norm_w.ptr<float>(), res_out, x_norm.ptr<float>(), M, K, eps, ctx.stream());

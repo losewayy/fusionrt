@@ -62,6 +62,9 @@ void FusionModel::init_synthetic(CudaContext& ctx, uint64_t seed) {
     cuda_sleeping_ = false;
     sleep_scratch_bytes_ = 0;
     weights_->init_synthetic(ctx, seed, load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
+#ifdef FUSIONRT_HAS_NVRTC
+    executor_->prepare_decode_jit(ctx);
+#endif
 }
 
 bool FusionModel::load_gguf(CudaContext& ctx, const std::string& path, std::string* err, int context, bool own_weights,
@@ -82,8 +85,13 @@ bool FusionModel::load_gguf(CudaContext& ctx, const std::string& path, std::stri
     auto settings = sessions_->load_settings();
     settings.attached_device_bytes = attached_device_bytes;
     settings.attached_resident_device_bytes = attached_resident_device_bytes;
-    return weights_->load_gguf(ctx, path, err, context, own_weights, settings,
+    const bool loaded = weights_->load_gguf(ctx, path, err, context, own_weights, settings,
                                load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
+#ifdef FUSIONRT_HAS_NVRTC
+    executor_->discard_decode_jit();
+    if (loaded) executor_->prepare_decode_jit(ctx);
+#endif
+    return loaded;
 }
 
 bool FusionModel::load_safetensors(CudaContext& ctx, const std::string& path, std::string* err, int context,
@@ -104,8 +112,13 @@ bool FusionModel::load_safetensors(CudaContext& ctx, const std::string& path, st
     auto settings = sessions_->load_settings();
     settings.attached_device_bytes = attached_device_bytes;
     settings.attached_resident_device_bytes = attached_resident_device_bytes;
-    return weights_->load_safetensors(ctx, path, err, context, settings,
+    const bool loaded = weights_->load_safetensors(ctx, path, err, context, settings,
                                       load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
+#ifdef FUSIONRT_HAS_NVRTC
+    executor_->discard_decode_jit();
+    if (loaded) executor_->prepare_decode_jit(ctx);
+#endif
+    return loaded;
 }
 
 bool FusionModel::cuda_is_loaded() const {
@@ -264,6 +277,10 @@ const MiniGraph& FusionModel::fused_ir_graph() const { return weights_->fused_ir
 void FusionModel::rebuild_cuda_ir() {
     const std::lock_guard lock(cuda_mutex_);
     executor_->reset_decode_batch_workspace();
+#ifdef FUSIONRT_HAS_NVRTC
+    executor_->invalidate_graph();
+    executor_->discard_decode_jit();
+#endif
     weights_->rebuild_ir();
 }
 int FusionModel::prefill_batch_limit(CudaContext& ctx, bool verify) const {
@@ -292,6 +309,9 @@ void FusionModel::set_device_profile(CudaContext& ctx, const DeviceProfile& prof
     const auto device = ctx.activate();
     weights_->set_device_profile(ctx, profile);
     executor_->invalidate_capture();
+#ifdef FUSIONRT_HAS_NVRTC
+    if (sessions_->initialized()) executor_->prepare_decode_jit(ctx);
+#endif
     sessions_->clear_histories();
 }
 

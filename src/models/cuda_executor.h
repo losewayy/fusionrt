@@ -1,4 +1,5 @@
 #pragma once
+#include "cuda_decode_jit.h"
 
 #include "cuda_session.h"
 #include "cuda_weights.h"
@@ -18,6 +19,10 @@ public:
         : weights_(weights), sessions_(sessions) {}
 
     void allocate_workspace(CudaArena&, int hidden, int vocab, int context);
+#ifdef FUSIONRT_HAS_NVRTC
+    void prepare_decode_jit(CudaContext&);
+    void discard_decode_jit() { decode_jit_.clear(); }
+#endif
     void allocate_mtp_seed(CudaArena& arena, int hidden) {
         mtp_seed_ = arena.alloc_tensor({1, hidden}, DType::F32);
     }
@@ -121,6 +126,9 @@ private:
     friend struct CudaReviewTestAccess;
     CudaModelWeights& weights_;
     CudaSessionManager& sessions_;
+#ifdef FUSIONRT_HAS_NVRTC
+    CudaDecodeJitPlan decode_jit_;
+#endif
     struct Workspace {
         Tensor hidden, logits, token_ids, position, kv_length, invalid_token;
         CudaGraphExec decode_graph;

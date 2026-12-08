@@ -1136,6 +1136,9 @@ struct CudaExecutor::Decode {
 CudaExecutor::Request<CudaExecutor::Decode> CudaExecutor::begin_decode(bool fused, OpTrace* trace, bool allocate_timer,
                                                                        int rope_offset, int kv_end) {
     Request<Decode> request(new Decode(weights_.ir(fused), weights_, trace, fused, rope_offset, kv_end), [](Decode* p) { delete p; });
+#ifdef FUSIONRT_HAS_NVRTC
+    if (fused && !decode_jit_.empty()) request->ws.decode_jit = &decode_jit_;
+#endif
     if (trace && allocate_timer) request->timer = std::make_unique<CudaOpTimer>(request->ir.nodes.size());
     return request;
 }
@@ -1597,7 +1600,12 @@ CudaExecutor::Request<CudaExecutor::Bench> CudaExecutor::begin_bench(CudaContext
 
 int32_t* CudaExecutor::bench_args(Bench& b) { return b.host_args; }
 
-void CudaExecutor::prepare_bench_decode(CudaContext& ctx, Bench& b) { b.args = cuda_scratch(ctx, {3}, DType::I32); }
+void CudaExecutor::prepare_bench_decode(CudaContext& ctx, Bench& b) {
+    b.args = cuda_scratch(ctx, {3}, DType::I32);
+#ifdef FUSIONRT_HAS_NVRTC
+    if (!decode_jit_.empty()) b.ws.decode_jit = &decode_jit_;
+#endif
+}
 
 bool CudaExecutor::bench_prefill_prefers_eager(CudaContext& ctx, int pp) const {
     // Production uses the eager IR prefill. Prefer it over capture or prefix replay

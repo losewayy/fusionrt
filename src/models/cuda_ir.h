@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cuda_decode_jit.h"
+
 #include "cuda_dispatch.h"
 #include "cuda_graph_prefix.h"
 #include "cuda_prefill_rows.h"
@@ -50,6 +52,9 @@ struct CudaIRWorkspace {
     std::optional<CudaPrefillTail> prefill_tail;
     bool compact_prefill_last = false;
     bool prefill_rows_pruned = false;
+#ifdef FUSIONRT_HAS_NVRTC
+    const CudaDecodeJitPlan* decode_jit = nullptr;
+#endif
 
     bool can_split(int cut, int boundary) {
         if (cut <= 0 || static_cast<size_t>(cut) >= split_proofs.size() ||

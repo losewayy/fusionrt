@@ -291,6 +291,14 @@ void execute_ir_graph_cuda(
             if (ni != prefused_add) observed = observer->begin(ni);
         }
         auto* linear = observed ? &observed->linear : nullptr;
+        const cuda_jit::DecodeKernel* primary_jit = nullptr;
+        const cuda_jit::DecodeKernel* secondary_jit = nullptr;
+#ifdef FUSIONRT_HAS_NVRTC
+        if (ws.decode_jit && M == 1 && !verify && !decode_math && use_fused) {
+            primary_jit = &(*ws.decode_jit)[ni][0];
+            secondary_jit = &(*ws.decode_jit)[ni][1];
+        }
+#endif
         auto run_gated_mmq = [&] {
             if (!use_fused || decode_math || is_lm_head || rows <= 1 || rows < ctx.mmq_crossover_m()) return false;
             const auto* down = gated_mmq_consumer(g, last_use, ni, num_nodes, segment);
@@ -369,7 +377,7 @@ void execute_ir_graph_cuda(
                 const float* in_p = row_ptr(node.inputs[0], tail_logits);
                 auto fn = [&]() {
                     const bool packed = bufs[node.inputs[0]].dtype == DType::Q8_1;
-                    auto project = [&](const Tensor& w, float* out, int cols) {
+                    auto project = [&](const Tensor& w, float* out, int cols, const cuda_jit::DecodeKernel* jit) {
                         if (!packed) {
                             if (use_fused && !verify && !decode_math && node.ple_projection &&
                                 try_dense_ple_prefill(ctx, in_p, w, out, rows, cols, node.input_cols, linear)) return;
@@ -387,9 +395,13 @@ void execute_ir_graph_cuda(
                                         out + static_cast<size_t>(r) * cols, 1, cols, node.input_cols, use_fused, true, linear);
                             } else {
                                 dispatch_linear(ctx, in_p, w, out, rows, cols, node.input_cols, use_fused, verify, linear,
-                                                decode_math);
+                                                decode_math, jit);
                             }
                         } else if (rows == 1 || decode_math) {
+#ifdef FUSIONRT_HAS_NVRTC
+                            if (jit && jit->spec.op == cuda_jit::DecodeOp::gemv &&
+                                try_decode_jit(ctx, jit, {in_p, w.ptr(), out}, linear)) return;
+#endif
                             dispatch_q8_1_decode_rows(ctx, in_p, w, out, rows, cols, node.input_cols, linear);
                         } else {
                             if constexpr (Observe) CudaLinearObservation::record(linear, CudaLinearExecution::Int8Tensor);
@@ -402,15 +414,20 @@ void execute_ir_graph_cuda(
                         const Tensor& other = *node.secondary_weight;
                         const int cols = static_cast<int>(other.shape[0]);
                         auto* extra = get_out_buf(node.secondary_out, cols, rows).template ptr<float>();
+#ifdef FUSIONRT_HAS_NVRTC
+                        if (packed && primary_jit && primary_jit->spec.op == cuda_jit::DecodeOp::pair &&
+                            try_decode_jit(ctx, primary_jit, {in_p, w.ptr(), out_t.ptr<float>(),
+                                nullptr, nullptr, nullptr, 0, other.ptr(), extra}, linear)) return;
+#endif
                         if (packed && cuda_ops::project_q4_a_and_q8_a(in_p, w.ptr(), other.ptr(), out_t.ptr<float>(),
                                 extra, rows, node.output_cols, cols, node.input_cols, ctx.stream(),
                                 ctx.preferred_gemv_geometry())) {
                             if constexpr (Observe) CudaLinearObservation::record(linear, rows == 1 ? CudaLinearExecution::Dp4a : CudaLinearExecution::Int8Tensor);
                             return;
                         }
-                        project(other, extra, cols);
+                        project(other, extra, cols, secondary_jit);
                     }
-                    project(w, out_t.ptr<float>(), node.output_cols);
+                    project(w, out_t.ptr<float>(), node.output_cols, primary_jit);
                 };
                 if (pa.enabled && is_lm_head && M > 1) pa.lm_ms += time_cuda_fn(ctx.stream(), fn);
                 else fn();
@@ -423,7 +440,7 @@ void execute_ir_graph_cuda(
                 auto fn = [&]() {
                     dispatch_rmsnorm_linear(ctx, in_p, *node.norm_weight, *node.weight, out_t.ptr<float>(),
                                             rows, node.output_cols, node.input_cols, node.norm_eps,
-                                            use_fused, verify, linear, decode_math);
+                                            use_fused, verify, linear, decode_math, primary_jit);
                 };
                 if (pa.enabled && is_lm_head && M > 1) pa.lm_ms += time_cuda_fn(ctx.stream(), fn);
                 else fn();
@@ -464,7 +481,7 @@ void execute_ir_graph_cuda(
                 auto fn = [&]() {
                     dispatch_add_rmsnorm_linear(ctx, a_p, b_p, *node.norm_weight, *node.weight, res_upd_p,
                                                 out_t.ptr<float>(), rows, node.output_cols, node.input_cols, node.norm_eps,
-                                                use_fused, verify, linear, decode_math);
+                                                use_fused, verify, linear, decode_math, primary_jit);
                 };
                 if (pa.enabled && is_lm_head && M > 1) pa.lm_ms += time_cuda_fn(ctx.stream(), fn);
                 else fn();
@@ -845,6 +862,10 @@ void execute_ir_graph_cuda(
                 const auto& input = bufs[node.inputs[0]];
                 const float* gate_up = input.ptr<float>();
                 float* out = get_out_buf(node.out, node.output_cols, rows).template ptr<float>();
+#ifdef FUSIONRT_HAS_NVRTC
+                if (input.dtype == DType::F32 && try_decode_jit(ctx, primary_jit,
+                    {gate_up, node.weight->ptr(), out}, linear)) break;
+#endif
                 auto& arena = ctx.scratch_arena();
                 auto scratch_mark = arena.mark();
                 if (node.weight->dtype == DType::PTQ1_0) {

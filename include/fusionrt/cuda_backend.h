@@ -31,6 +31,9 @@ std::mutex& cuda_graph_submission_mutex();
 class CpuWorkers;
 class MoeRouteTrace;
 class CudaMoeWindow;
+#ifdef FUSIONRT_HAS_NVRTC
+namespace cuda_jit { class NvrtcJitCache; }
+#endif
 struct CpuMoeWorkspace;
 
 struct CudaDeviceInfo {
@@ -177,6 +180,10 @@ public:
     [[nodiscard]] CudaDeviceGuard activate() const { return CudaDeviceGuard(context_); }
     [[nodiscard]] auto lock_runtime() const { return std::unique_lock(runtime_mutex_); }
     CUcontext driver_context() const { return context_; }
+#ifdef FUSIONRT_HAS_NVRTC
+    cuda_jit::NvrtcJitCache* nvrtc_jit_cache();
+    void record_nvrtc_jit_launch(unsigned family) { ++nvrtc_jit_launches_[family]; }
+#endif
     uint64_t instance_id() const { return instance_id_; }
     cudaStream_t stream() const { return stream_.get(); }
     cublasHandle_t cublas() const { return cublas_.get(); }
@@ -307,6 +314,11 @@ private:
     bool cpu_moe_q8_ = true;
     std::unique_ptr<CpuWorkers> cpu_workers_;
     std::unique_ptr<CpuMoeWorkspace> cpu_moe_workspace_;
+#ifdef FUSIONRT_HAS_NVRTC
+    std::unique_ptr<cuda_jit::NvrtcJitCache> nvrtc_jit_cache_;
+    bool nvrtc_jit_disabled_ = false;
+    std::array<size_t, 3> nvrtc_jit_launches_{};
+#endif
 };
 
 inline constexpr int kKvPageTokens = 128;

@@ -226,6 +226,16 @@ if(FUSIONRT_ENABLE_CUDA)
     target_compile_definitions(fusionrt_ops PUBLIC
         FUSIONRT_ENABLE_CUDA=1 FUSIONRT_HAS_NVFP4=${FUSIONRT_HAS_NVFP4})
     target_link_libraries(fusionrt_ops PUBLIC CUDA::cudart CUDA::cuda_driver CUDA::cublas)
+    if(TARGET CUDA::nvrtc AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.0")
+        target_sources(fusionrt_ops PRIVATE
+            src/cuda/jit/artifact_store.cpp
+            src/cuda/jit/nvrtc_jit_cache.cpp
+            src/cuda/jit/decode_jit.cpp
+            src/cuda/jit/decode_source.cpp)
+        target_compile_definitions(fusionrt_ops PUBLIC FUSIONRT_HAS_NVRTC=1)
+        target_link_libraries(fusionrt_ops PRIVATE CUDA::nvrtc)
+        list(APPEND FUSIONRT_CUDA_JIT_SOURCES src/models/cuda_decode_jit.cpp)
+    endif()
     if(FUSIONRT_HAS_NVFP4)
         target_link_libraries(fusionrt_ops PUBLIC CUDA::cublasLt)
     endif()
@@ -273,6 +283,7 @@ set(FUSIONRT_SOURCES
 
 if(FUSIONRT_ENABLE_CUDA)
     list(APPEND FUSIONRT_SOURCES
+        ${FUSIONRT_CUDA_JIT_SOURCES}
         src/models/cuda_dispatch.cpp
         src/models/cuda_moe_pool.cpp
         src/models/cuda_moe_prefetch.cpp
@@ -626,6 +637,14 @@ if(FUSIONRT_BUILD_TESTS)
         target_link_libraries(fusionrt_fused_decode_tests PRIVATE fusionrt_core)
         add_test(NAME fusionrt_cuda_fused_decode COMMAND fusionrt_fused_decode_tests)
         set_tests_properties(fusionrt_cuda_fused_decode PROPERTIES LABELS gpu TIMEOUT 180)
+        if(FUSIONRT_CUDA_JIT_SOURCES)
+            add_executable(fusionrt_nvrtc_jit_tests tests/test_nvrtc_jit_cuda.cpp)
+            target_include_directories(fusionrt_nvrtc_jit_tests PRIVATE src)
+            target_link_libraries(fusionrt_nvrtc_jit_tests PRIVATE fusionrt_core)
+            add_test(NAME fusionrt_cuda_nvrtc_jit COMMAND fusionrt_nvrtc_jit_tests
+                "${CMAKE_CURRENT_BINARY_DIR}/v2-stage3-logs")
+            set_tests_properties(fusionrt_cuda_nvrtc_jit PROPERTIES LABELS gpu TIMEOUT 180)
+        endif()
 
         add_executable(fusionrt_attention_tests tests/test_attention_noncausal.cpp)
         target_link_libraries(fusionrt_attention_tests PRIVATE fusionrt_ops)

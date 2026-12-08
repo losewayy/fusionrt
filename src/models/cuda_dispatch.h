@@ -6,6 +6,7 @@
 #include "fusionrt/cuda_kernels.h"
 
 namespace fusionrt {
+namespace cuda_jit { struct DecodeKernel; struct DecodeArguments; }
 
 enum class CudaLinearExecution {
     Unobserved, Fp32Simt, Fp16Tensor, Bf16Tensor, CublasFp16, CublasSgemm, CublasBf16x9,
@@ -27,6 +28,9 @@ struct CudaLinearObservation {
 using DecodeGemv = decltype(&cuda_ops::gemv_q4_a_q8_1);
 using PrefillMmq = decltype(&cuda_ops::mmq_q4_a_q8_1);
 DecodeGemv decode_gemv(DType dtype);
+#ifdef FUSIONRT_HAS_NVRTC
+bool try_decode_jit(CudaContext&, const cuda_jit::DecodeKernel*, cuda_jit::DecodeArguments, CudaLinearObservation*);
+#endif
 PrefillMmq prefill_mmq(DType dtype);
 bool supports_cuda_mmq_prefill(DType dtype);
 int cuda_mmq_prefill_min_rows(const CudaContext& ctx);
@@ -54,7 +58,7 @@ bool cuda_moe_device_plan(CudaContext& ctx, CudaModelWeights& weights, int layer
                           int T, int K);
 void dispatch_linear(CudaContext& ctx, const float* x, const Tensor& w, float* y, int M, int N, int K,
                      bool use_fused, bool verify = false, CudaLinearObservation* observed = nullptr,
-                     bool independent_decode = false);
+                     bool independent_decode = false, const cuda_jit::DecodeKernel* jit = nullptr);
 struct Bf16PairGate {
     const float* input = nullptr;
     int stride = 0;
@@ -64,12 +68,13 @@ bool try_dense_ple_prefill(CudaContext& ctx, const float* x, const Tensor& w, fl
                            CudaLinearObservation* observed = nullptr, Bf16PairGate gate = {});
 void dispatch_rmsnorm_linear(CudaContext& ctx, const float* x, const Tensor& norm_w, const Tensor& w,
                              float* y, int M, int N, int K, float eps, bool use_fused, bool verify = false,
-                             CudaLinearObservation* observed = nullptr, bool independent_decode = false);
+                             CudaLinearObservation* observed = nullptr, bool independent_decode = false,
+                             const cuda_jit::DecodeKernel* jit = nullptr);
 void dispatch_add_rmsnorm_linear(CudaContext& ctx, const float* a, const float* b,
                                  const Tensor& norm_w, const Tensor& w,
                                  float* res_out, float* y, int M, int N, int K, float eps, bool use_fused,
                                  bool verify = false, CudaLinearObservation* observed = nullptr,
-                                 bool independent_decode = false);
+                                 bool independent_decode = false, const cuda_jit::DecodeKernel* jit = nullptr);
 
 inline Tensor cuda_scratch(CudaContext& ctx, std::initializer_list<int64_t> shape, DType dtype = DType::F32) {
     Tensor t = Tensor::make_contiguous(shape, dtype, Backend::CUDA);

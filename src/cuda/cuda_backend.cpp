@@ -3,6 +3,11 @@
 #include "fusionrt/nvfp4_ops.h"
 #include "fusionrt/weight_codec.h"
 #include "../core/cpu_moe.h"
+#ifdef FUSIONRT_HAS_NVRTC
+#include "jit/nvrtc_jit_cache.h"
+#include <cstdlib>
+#include <iostream>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <sstream>
@@ -686,6 +691,10 @@ std::vector<CudaDeviceInfo> CudaContext::enumerate_devices() {
 }
 
 CudaContext::CudaContext(int device_id, size_t weight_arena_mb, size_t scratch_arena_mb) {
+#ifdef FUSIONRT_HAS_NVRTC
+    if (const auto* value = std::getenv("FUSIONRT_NVRTC_JIT"))
+        nvrtc_jit_disabled_ = std::string_view(value) == "0";
+#endif
     FUSIONRT_CU_CHECK(cuInit(0));
     auto devs = enumerate_devices();
     if (device_id < 0 || device_id >= static_cast<int>(devs.size())) {
@@ -776,6 +785,13 @@ void CudaContext::release_device_resources() noexcept {
     const CudaDeviceGuard device(context_, std::nothrow);
     moe_window_.reset();  // drains its copy stream while the compute stream is alive
     if (stream_) (void)cudaStreamSynchronize(stream());
+#ifdef FUSIONRT_HAS_NVRTC
+    if (nvrtc_jit_cache_) {
+        std::clog << "NVRTC JIT host submissions (eager/capture, excludes replays): A=" << nvrtc_jit_launches_[0]
+                  << " B=" << nvrtc_jit_launches_[1] << " C=" << nvrtc_jit_launches_[2] << '\n';
+    }
+    nvrtc_jit_cache_.reset();
+#endif
     if (moe_input_ready_) cudaEventDestroy(moe_input_ready_);
     if (moe_doorbell_host_) { (void)cuda_host_free(moe_doorbell_host_); moe_doorbell_host_ = nullptr; }
     moe_doorbell_dev_ = nullptr;
@@ -788,6 +804,21 @@ void CudaContext::release_device_resources() noexcept {
     cublas_.reset();
     stream_.reset();
 }
+
+#ifdef FUSIONRT_HAS_NVRTC
+cuda_jit::NvrtcJitCache* CudaContext::nvrtc_jit_cache() {
+    if (nvrtc_jit_disabled_ || info_.sm_major < 8) return nullptr;
+    if (!nvrtc_jit_cache_) {
+        try {
+            nvrtc_jit_cache_ = std::make_unique<cuda_jit::NvrtcJitCache>(context_, info_.sm_major * 10 + info_.sm_minor);
+        } catch (const std::runtime_error& error) {
+            nvrtc_jit_disabled_ = true;
+            std::clog << "NVRTC JIT unavailable: " << error.what() << '\n';
+        }
+    }
+    return nvrtc_jit_cache_.get();
+}
+#endif
 
 float* CudaContext::moe_transfer_buffer(size_t bytes) {
     const auto device = activate();
