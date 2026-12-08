@@ -686,14 +686,17 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         });
     if (encoded_experts && !mapped_experts)
         throw std::runtime_error("A composite expert checkpoint needs immutable backing for all routed layers");
+    int trunk_experts_gpu = 0;
+    for (const int li : moe_layer_ids) trunk_experts_gpu += raw.cfg.gpu_experts[static_cast<size_t>(li)];
+    const int trunk_experts_total = static_cast<int>(moe_layer_ids.size()) * experts_per_layer;
     std::shared_ptr<GlobalExpertArena> built_arena;
     if (raw.cfg.moe.global_arena && expert_layers > 0 && !uniform_moe)
         std::clog << "MoE global arena skipped: layers do not share one expert count\n";
     // Only uniform, partially offloaded MoE can use the shared resident ID map.
-    if (raw.cfg.moe.global_arena && uniform_moe && experts_per_layer > 0 && experts_gpu > 0 &&
-        experts_gpu < experts_total) {
+    if (raw.cfg.moe.global_arena && uniform_moe && experts_per_layer > 0 && trunk_experts_gpu > 0 &&
+        trunk_experts_gpu < trunk_experts_total) {
         built_arena = build_placement_arena(raw.cfg.moe, costs, heat, moe_layer_ids, experts_per_layer,
-            raw.cfg.gpu_experts, experts_gpu, choice.ranked_experts, fprof_prior_arena.get(), persist_heat_profile,
+            raw.cfg.gpu_experts, trunk_experts_gpu, choice.ranked_experts, fprof_prior_arena.get(), persist_heat_profile,
             mapped_experts && (arena_cross_layer || encoded_experts), reclaimable_raw_heap,
             offload_tok_emb ? tok_emb_bytes : 0, report);
     }

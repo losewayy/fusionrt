@@ -1426,11 +1426,11 @@ void CudaMoePool::begin_async_step(CudaContext& ctx, cudaStream_t stream) {
     async_cpu_ws_ = &ctx.cpu_moe_workspace();
     async_cpu_q8_.store(ctx.cpu_moe_q8(), std::memory_order_release);
     if (!async_active_.load(std::memory_order_acquire)) {
-        async_active_.store(true, std::memory_order_release);
-        if (async_sleeping_.load(std::memory_order_acquire)) {
+        {
             std::lock_guard<std::mutex> lk(async_mu_);
-            async_cv_.notify_one();
+            async_active_.store(true, std::memory_order_release);
         }
+        async_cv_.notify_one();
     }
     async_step_in_flight = true;
 }
@@ -1458,7 +1458,10 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
     }
     if (!any_fired) {
         on_layer_step_begin(-1, stream);
-        async_active_.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(async_mu_);
+            async_active_.store(false, std::memory_order_release);
+        }
         return;
     }
 
@@ -1545,7 +1548,10 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
             }
         }
     }
-    async_active_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(async_mu_);
+        async_active_.store(false, std::memory_order_release);
+    }
 }
 
 void CudaMoePool::async_worker_loop() {

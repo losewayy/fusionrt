@@ -1,6 +1,7 @@
 #include "fusionrt/models.h"
 #include "cuda_executor.h"
 #include "cuda_moe_pool.h"
+#include "cuda_trunk_policy.h"
 #include "multimodal_positions.h"
 #include "cuda_profile.h"
 #include "fusionrt/cuda_kernels.h"
@@ -851,7 +852,9 @@ std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int
             trace->traced_wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         }
     }
-    for (auto& result : results) result.used_cuda_graph = prefill_graph || (tg > 0 && use_graph) || prefix_replayed;
+    const bool split_replayed = split_graph && tg > 0 && layered_trunk_graph_ready(*sessions_, 1);
+    for (auto& result : results)
+        result.used_cuda_graph = prefill_graph || (tg > 0 && use_graph) || prefix_replayed || split_replayed;
     return results;
 }
 

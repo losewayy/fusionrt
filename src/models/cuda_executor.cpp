@@ -1041,11 +1041,12 @@ void CudaExecutor::fold_verified_recurrence(CudaContext& ctx, const Verify& veri
 }
 
 bool CudaExecutor::can_use_cuda_graph() const {
-    return !CudaTrunkPolicy::from(weights_.config()).is_layered() && !weights_.streams_weights() && all_experts_resident(weights_.moe_layers());
+    return !CudaTrunkPolicy::from(weights_.config()).is_layered() && weights_.embeddings().data != nullptr &&
+        !weights_.streams_weights() && all_experts_resident(weights_.moe_layers());
 }
 
 bool CudaExecutor::has_graph_prefix(bool fused) const {
-    return !CudaTrunkPolicy::from(weights_.config()).is_layered() &&
+    return !CudaTrunkPolicy::from(weights_.config()).is_layered() && weights_.embeddings().data != nullptr &&
         resident_graph_prefix(weights_.ir(fused), weights_.moe_layers()).has_value();
 }
 
@@ -1567,7 +1568,10 @@ void CudaExecutor::bench_decode(CudaContext& ctx, Bench& b, int pos, bool graph)
     const auto device = ctx.activate();
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(b.args.ptr(), b.host_args, b.args.nbytes(), cudaMemcpyHostToDevice, ctx.stream()));
     const int H = static_cast<int>(weights_.embeddings().shape[1]);
-    embed_tokens(ctx, weights_.embeddings(), b.args, work_.hidden, 1, H, weights_.config().embed_scale);
+    auto embed_step = [&] {
+        if (!weights_.upload_token_rows(ctx, {b.host_args, 1}, work_.hidden.ptr<float>(), weights_.config().embed_scale))
+            embed_tokens(ctx, weights_.embeddings(), b.args, work_.hidden, 1, H, weights_.config().embed_scale);
+    };
     const MoeDecodeScope moe_decode(&ctx);
     if (CudaTrunkPolicy::from(weights_.config()).is_layered()) {
         auto& dp = decode_step_prof();
@@ -1577,14 +1581,16 @@ void CudaExecutor::bench_decode(CudaContext& ctx, Bench& b, int pos, bool graph)
             if (!dp.ev_step_start) FUSIONRT_CUDA_CHECK(cudaEventCreate(&dp.ev_step_start));
             if (!dp.ev_embed_done) FUSIONRT_CUDA_CHECK(cudaEventCreate(&dp.ev_embed_done));
             FUSIONRT_CUDA_CHECK(cudaEventRecord(dp.ev_step_start, ctx.stream()));
-            embed_tokens(ctx, weights_.embeddings(), b.args, work_.hidden, 1, H, weights_.config().embed_scale);
+            embed_step();
             FUSIONRT_CUDA_CHECK(cudaEventRecord(dp.ev_embed_done, ctx.stream()));
         } else {
-            embed_tokens(ctx, weights_.embeddings(), b.args, work_.hidden, 1, H, weights_.config().embed_scale);
+            embed_step();
         }
         execute_layered_trunk(ctx, weights_, sessions_,
             work_.hidden, {b.host_args, 1}, work_.logits, 1, pos, true, true, false,
-            false, nullptr, nullptr, nullptr, nullptr, graph);
+            false, nullptr, nullptr, nullptr, nullptr, graph, false,
+            graph ? b.args.ptr<int32_t>() + 1 : nullptr,
+            graph ? b.args.ptr<int32_t>() + 2 : nullptr);
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(b.host_logits.get(), work_.logits.ptr(), b.logits_bytes,
                                            cudaMemcpyDeviceToHost, ctx.stream()));
         if (dp.active) {
@@ -1594,7 +1600,7 @@ void CudaExecutor::bench_decode(CudaContext& ctx, Bench& b, int pos, bool graph)
             dp.finish_step_and_print(ctx.stream(), "bench_decode");
         }
     } else {
-        embed_tokens(ctx, weights_.embeddings(), b.args, work_.hidden, 1, H, weights_.config().embed_scale);
+        embed_step();
         execute_ir_graph_cuda(weights_.fused_ir(), b.ws, ctx, work_.hidden, b.args, work_.logits, 1, pos, pos,
             graph ? b.args.ptr<int32_t>() + 1 : nullptr, graph ? b.args.ptr<int32_t>() + 2 : nullptr,
             weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(), weights_.moe_layers(), true);
