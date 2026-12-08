@@ -163,8 +163,9 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     auto effective = model_budget_after_attachments(headroom - std::min(headroom, static_reserve));
     // Runtime growth is already covered by the local cushion with live NVML,
     // but keep charging it within an independent, explicitly lower profile cap.
+    // Recurrent GDN/PLE state bytes are already charged in `session_bytes`.
     const auto growth = memory.nvml_free && !profile_capped ? 0 : fit_offload::kRuntimeHeadroom;
-    auto runtime_reserve = fit ? fit_offload::add(growth, recurrent_bytes) : 0;
+    auto runtime_reserve = fit ? growth : 0;
     auto available = effective - std::min(effective, runtime_reserve);
     // 4-class budget split: the global expert arena keeps an explicit VRAM
     // reserve outside the expert pool so swap staging and graph growth never
