@@ -144,6 +144,10 @@ select {
   color: var(--ink-muted);
 }
 
+.micro-label.normal-case {
+  text-transform: none;
+}
+
 .hairline-b {
   border-bottom: 1px solid var(--border-hairline);
 }
@@ -880,7 +884,7 @@ textarea.field-control {
 
 .toast-bar {
   position: fixed;
-  bottom: 20px;
+  bottom: 56px;
   right: 20px;
   z-index: 50;
   max-width: min(420px, calc(100vw - 40px));

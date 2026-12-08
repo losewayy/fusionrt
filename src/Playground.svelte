@@ -173,25 +173,25 @@
           {/each}
         </div>
       {/if}
-      <div class="flex items-end gap-2.5">
+      <div class="flex items-stretch gap-2.5">
         <div class="flex-1">
           <label for="chat-input" class="sr-only">{t.composer}</label>
           <textarea id="chat-input" rows="2" bind:this={composer} bind:value={conversation.draft} onkeydown={composerKey}
             placeholder={t.composer} readonly={busy && !generating}
-            class="composer-input w-full resize-none rounded-lg px-3 py-2 text-sm focus:outline-none"></textarea>
+            class="composer-input block w-full resize-none rounded-lg px-3 py-2 text-sm focus:outline-none"></textarea>
         </div>
         {#if loaded && health?.vision}
-          <button type="button" class="btn-instrument px-2.5 py-2.5 rounded-lg" title={t.attachment} aria-label={t.attachment}
+          <button type="button" class="btn-instrument px-2.5 rounded-lg flex items-center justify-center" title={t.attachment} aria-label={t.attachment}
             disabled={busy} onclick={() => imageInput?.click()}><Paperclip size={15} /></button>
           <input class="sr-only" tabindex="-1" type="file" accept="image/jpeg,image/png,image/webp" multiple
             aria-label={t.attachment} bind:this={imageInput} onchange={attachImages} />
         {/if}
         {#if generating}
-          <button type="button" class="btn-accent px-4 py-2.5 rounded-lg text-xs font-semibold shrink-0 flex items-center gap-1.5" onclick={stop}>
+          <button type="button" class="btn-accent px-4 rounded-lg text-xs font-semibold shrink-0 flex items-center justify-center gap-1.5" onclick={stop}>
             <Square size={12} fill="currentColor" />{t.stop}
           </button>
         {:else}
-          <button type="submit" class="btn-accent px-4 py-2.5 rounded-lg text-xs font-semibold shrink-0" disabled={!canSend}>{sendLabel}</button>
+          <button type="submit" class="btn-accent px-4 rounded-lg text-xs font-semibold shrink-0 flex items-center justify-center" disabled={!canSend}>{sendLabel}</button>
         {/if}
       </div>
       <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-num" style="color: var(--ink-secondary);">
@@ -226,7 +226,7 @@
           </div>
         </div>
         <div class="recessed-well rounded-lg p-3">
-          <div class="micro-label">{t.ttft}</div>
+          <div class="micro-label normal-case">{t.ttft}</div>
           <div class="mt-1 flex items-baseline gap-1">
             <span class="font-mono-num text-xl font-semibold">{ttft === undefined ? '--' : fixed(ttft, 0)}</span>
             <span class="font-mono-num text-[10px]" style="color: var(--ink-muted);">ms</span>
@@ -234,10 +234,10 @@
         </div>
         <div class="recessed-well rounded-lg p-3" title={t.notExposed}>
           <div class="micro-label">{t.l1Hit}</div>
-          <div class="font-mono-num text-base font-semibold mt-1" style="color: var(--signal-green);">--</div>
+          <div class="font-mono-num text-base font-semibold mt-1" style="color: var(--ink-muted);">--</div>
         </div>
         <div class="recessed-well rounded-lg p-3">
-          <div class="micro-label">{t.tokensEmitted}</div>
+          <div class="micro-label normal-case">{t.tokensEmitted}</div>
           <div class="font-mono-num text-base font-semibold mt-1">{tokens === undefined ? '--' : grouped(tokens)}</div>
         </div>
       </div>
