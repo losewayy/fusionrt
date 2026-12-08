@@ -2,6 +2,7 @@
   import { ChevronDown, MessageSquare, Paperclip, Plus, Square, Trash2, X } from '@lucide/svelte'
   import * as Dropdown from '$lib/components/ui/dropdown-menu/index.js'
   import AssistantReply from './AssistantReply.svelte'
+  import ContextRing from './ContextRing.svelte'
   import { conversationTitle, type Conversation, type Picture } from './history'
   import { reasoningLabel, type Copy, type Locale } from './i18n'
   import { quickPrompts, type PresetKey } from './presets'
@@ -193,8 +194,11 @@
           <button type="submit" class="btn-accent px-4 py-2.5 rounded-lg text-xs font-semibold shrink-0" disabled={!canSend}>{sendLabel}</button>
         {/if}
       </div>
-      <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-num" style="color: var(--ink-muted);">
-        <span title={t.contextUsageHint}>{t.contextUsage} {grouped(contextUsed)} / {grouped(contextLimit)} tokens</span>
+      <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-num" style="color: var(--ink-secondary);">
+        <span class="flex items-center gap-2" title={t.contextUsageHint}>
+          <ContextRing used={contextUsed} limit={contextLimit} />
+          <span>{t.contextUsage} {grouped(contextUsed)} / {grouped(contextLimit)} tokens</span>
+        </span>
         <span title={t.cacheRateHint}>{t.cacheRate} {cacheRate}</span>
       </div>
     </form>

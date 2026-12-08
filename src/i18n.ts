@@ -106,7 +106,7 @@ const en = {
   ttft: 'TTFT', l1Hit: 'L1 Expert Hit', tokensEmitted: 'Tokens Emitted', estimated: 'est.',
   runtimeParameters: 'Runtime Parameters', showReasoning: 'Show reasoning',
   enginePanel: 'Engine Panel', launchConfig: 'Launch configuration', engineStatus: 'Engine status', closePanel: 'Close panel',
-  retry: 'Retry', storageRead: 'Storage read', goPlayground: 'Send a test prompt',
+  retry: 'Retry', storageRead: 'Storage read', goPlayground: 'Send a test prompt', follow: 'Follow',
 }
 
 export type Copy = typeof en
@@ -215,7 +215,7 @@ const zh: Copy = {
   ttft: '首 token', l1Hit: 'L1 专家命中', tokensEmitted: '已输出 token', estimated: '估算',
   runtimeParameters: '运行参数', showReasoning: '显示推理过程',
   enginePanel: '引擎面板', launchConfig: '启动配置', engineStatus: '引擎状态', closePanel: '关闭面板',
-  retry: '重试', storageRead: '存储读取', goPlayground: '发一条测试提示词',
+  retry: '重试', storageRead: '存储读取', goPlayground: '发一条测试提示词', follow: '跟随最新',
 }
 
 export const copy: Record<Locale, Copy> = { 'zh-CN': zh, en }

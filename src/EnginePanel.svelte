@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Copy as CopyIcon, FolderOpen, RotateCcw, Terminal, Wrench, X } from '@lucide/svelte'
+  import { Copy as CopyIcon, FolderOpen, RotateCcw, Wrench, X } from '@lucide/svelte'
   import PlacementCheck from './PlacementCheck.svelte'
   import PlacementSummary from './PlacementSummary.svelte'
   import { reasoningLabel, type Copy } from './i18n'
@@ -12,7 +12,7 @@
 
   let {
     t, open = $bindable(), model, config = $bindable(), sampling = $bindable(), runtime, health, usage, profile,
-    busy, active, pending, action, start, command, restore, diagnostics, logs, refreshLogs, toolResult, toolBusy, runTool,
+    busy, active, pending, action, start, command, restore, diagnostics, toolResult, toolBusy, runTool,
   }: {
     t: Copy
     open: boolean
@@ -31,8 +31,6 @@
     command: () => void
     restore: () => void
     diagnostics: () => void
-    logs: string[]
-    refreshLogs: () => void
     toolResult: string
     toolBusy: boolean
     runTool: () => void
@@ -107,7 +105,7 @@
         <button type="button" role="tab" aria-selected={tab === 'model'} class="seg-btn flex-1 px-3 py-1 text-xs font-medium" class:active={tab === 'model'}
           onclick={() => (tab = 'model')}>{t.launchConfig}</button>
         <button type="button" role="tab" aria-selected={tab === 'status'} class="seg-btn flex-1 px-3 py-1 text-xs font-medium" class:active={tab === 'status'}
-          onclick={() => { tab = 'status'; refreshLogs() }}>{t.engineStatus}</button>
+          onclick={() => (tab = 'status')}>{t.engineStatus}</button>
       </div>
     </div>
 
@@ -271,14 +269,6 @@
             <div><dt>{t.elapsed}</dt><dd>{formatTime(usage.elapsedMs)}</dd></div>
           </dl>
         {/if}
-
-        <details class="fold" ontoggle={(event) => { if (event.currentTarget.open) refreshLogs() }}>
-          <summary>{t.runtimeLogs}</summary>
-          <button type="button" class="btn-instrument px-2.5 py-1 rounded text-xs flex items-center gap-1.5" onclick={refreshLogs}>
-            <Terminal size={13} />{t.loadLogs}
-          </button>
-          <pre class="runtime-log mt-2">{logs.length ? logs.join('\n') : t.noLogs}</pre>
-        </details>
 
         <details class="fold">
           <summary>{t.toolTest}</summary>

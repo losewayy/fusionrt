@@ -92,6 +92,22 @@ export function series(samples: Sample[], channel: keyof Sample, limit = 24) {
   return samples.slice(-limit).map((sample) => sample[channel])
 }
 
+export function heat(value: number | undefined, best: number | undefined) {
+  if (value === undefined || best === undefined || best <= 0) return 0
+  return Math.min(1, Math.max(0, value / best))
+}
+
+export function residencyCells(total: number, resident: number, cap = 256) {
+  if (total <= 0) return { cells: 0, perCell: 0, resident: 0 }
+  const cells = Math.min(cap, total)
+  return { cells, perCell: total / cells, resident: Math.round((resident / total) * cells) }
+}
+
+export function heatColor(ratio: number, cap = 55) {
+  const share = Math.round(Math.min(1, Math.max(0, ratio)) ** 3 * cap)
+  return `color-mix(in oklab, var(--accent) ${share}%, var(--ink-primary))`
+}
+
 export function peak(samples: Sample[], channel: keyof Sample) {
   const values = samples.map((sample) => sample[channel]).filter((value): value is number => value !== undefined)
   return values.length ? Math.max(...values) : undefined

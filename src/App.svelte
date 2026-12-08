@@ -15,7 +15,7 @@
     errorText, formatCommand, launcher, liveHealth, sameConfig, sizeLabel,
     type Library, type LaunchConfig, type Model, type Runtime,
   } from './runtime'
-  import { cacheHit, collectTraces, devicePlan, gib, hostResidentBytes, prefillRate, pushSample, type Sample } from './telemetry'
+  import { average, cacheHit, collectTraces, devicePlan, fixed, gib, hostResidentBytes, peak, prefillRate, pushSample, type Sample } from './telemetry'
 
   type Theme = 'light' | 'dark'
   type View = 'telemetry' | 'playground' | 'settings'
@@ -32,6 +32,7 @@
   let locale = $state<Locale>(prefs.locale === 'en' ? 'en' : prefs.locale === 'zh-CN' || navigator.language.startsWith('zh') ? 'zh-CN' : 'en')
   let theme = $state<Theme>(prefs.theme === 'dark' || prefs.theme === 'light' ? prefs.theme : themeQuery.matches ? 'dark' : 'light')
   let view = $state<View>('telemetry')
+  let panel = $state<'requests' | 'engine' | 'logs'>('requests')
   let panelOpen = $state(false)
   let live = $state(true)
   let history = $state(saved.conversations)
@@ -115,12 +116,14 @@
     void poll()
     const pollTimer = setInterval(() => { if (!document.hidden && live) void poll() }, 1400)
     const sampleTimer = setInterval(sample, 500)
+    const logTimer = setInterval(() => { if (!document.hidden && live && connected) void refreshLogs() }, 4000)
     const visible = () => { if (!document.hidden && live) void poll() }
     document.addEventListener('visibilitychange', visible)
     window.addEventListener('pagehide', save)
     return () => {
       clearInterval(pollTimer)
       clearInterval(sampleTimer)
+      clearInterval(logTimer)
       document.removeEventListener('visibilitychange', visible)
       window.removeEventListener('pagehide', save)
       pendingReply?.controller.abort()
@@ -444,7 +447,7 @@
   }
 
   async function refreshLogs() {
-    try { logs = await launcher.logs() } catch (error) { notify(t.runtimeLogs, error, true) }
+    try { logs = await launcher.logs() } catch { /* the ticker stays on the last known lines */ }
   }
 
   async function runTool() {
@@ -532,7 +535,7 @@
             loading={changing || runtime.phase === 'loading'}
             start={() => startModel()} {unload} openPanel={() => (panelOpen = true)} copyApi={() => toClipboard(location.origin + '/v1')}
             retry={() => void poll()} addModel={() => browse('model')} openSettings={() => (view = 'settings')}
-            openPlayground={() => (view = 'playground')} />
+            openPlayground={() => (view = 'playground')} bind:panel {logs} {refreshLogs} />
         {:else}
           <Playground {t} {locale} conversation={current} {history} model={selected} {health} {loaded} {busy}
             generating={generatingHere} {canSend} {sendLabel} pictures={activePictures} {liveRate} {liveTtft} {liveTokens}
@@ -548,8 +551,22 @@
     <EnginePanel {t} bind:open={panelOpen} model={selected} bind:config bind:sampling={current.sampling} {runtime} {health}
       usage={latestUsage ?? current.usage} busy={busy || !connected} active={loaded} pending={pendingConfig} action={loadLabel}
       start={() => startModel()} command={copyCommand} restore={() => startModel(true)} profile={library?.profile ?? ''}
-      diagnostics={() => toClipboard(diagnosticText(runtime))} {logs} {refreshLogs} {toolResult} {toolBusy} {runTool} />
+      diagnostics={() => toClipboard(diagnosticText(runtime))} {toolResult} {toolBusy} {runTool} />
   {/if}
+
+  <footer class="footer-ticker">
+    <div class="max-w-[1440px] mx-auto px-4 sm:px-6 h-9 flex items-center justify-between gap-3 text-[11px] font-mono-num" style="color: var(--ink-secondary);">
+      <button type="button" class="flex items-center gap-2 min-w-0 text-left" onclick={() => { view = 'telemetry'; panel = 'logs' }}>
+        <span class="pulse-dot" class:idle={statusTone === 'idle'} class:busy={statusTone === 'busy'}></span>
+        <span class="truncate">{logs.length ? logs[logs.length - 1] : t.noLogs}</span>
+      </button>
+      <span class="shrink-0 flex items-center gap-3">
+        <span>{traces.length} {t.measuredTurns}</span>
+        <span>{t.scopePeak} {fixed(peak(samples, 'decode'), 1)} tok/s</span>
+        <span>{t.scopeAvg} {fixed(average(samples, 'decode'), 1)} tok/s</span>
+      </span>
+    </div>
+  </footer>
 
   {#if toast}
     <div class="toast-bar" data-tone={toast.sticky ? 'error' : 'info'} role="status" aria-live="polite">

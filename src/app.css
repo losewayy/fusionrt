@@ -410,6 +410,57 @@ textarea.field-control {
   border: 1px solid var(--border-hairline);
 }
 
+.map-grid {
+  display: grid;
+  gap: 2px;
+}
+
+.map-cell {
+  height: 8px;
+  border-radius: 1.5px;
+  transition: background-color 300ms ease;
+}
+
+.map-cell.hot {
+  background: var(--accent);
+}
+
+.map-cell.host {
+  background: var(--bg-well);
+  border: 1px solid var(--border-hairline);
+}
+
+.hero-figure {
+  font-size: 56px;
+  line-height: 1;
+  letter-spacing: -0.035em;
+  font-variant-numeric: tabular-nums;
+}
+
+.hero-figure.secondary {
+  font-size: 40px;
+}
+
+.panel-body {
+  height: 380px;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.panel-body .runtime-log {
+  max-height: none;
+  height: 100%;
+}
+
+.footer-ticker {
+  position: sticky;
+  bottom: 0;
+  z-index: 20;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border-hairline);
+}
+
 .scope-frame {
   position: relative;
   height: 256px;
