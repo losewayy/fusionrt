@@ -132,23 +132,28 @@
     <div class="chat-feed flex-1 p-4 sm:p-5 space-y-4" bind:this={feed} onscroll={follow} aria-label={t.messages}>
       {#if !conversation.messages.length}
         <div class="h-full flex flex-col items-center justify-center text-center py-14 px-4">
+          <div class="recessed-well w-11 h-11 rounded-xl flex items-center justify-center mb-3" style="color: var(--accent);">
+            <MessageSquare size={20} strokeWidth={1.6} />
+          </div>
           <div class="micro-label mb-2">{t.emptyConsole}</div>
           <p class="text-sm max-w-md" style="color: var(--ink-secondary);">{t.emptyConsoleHint}</p>
         </div>
       {/if}
       {#each conversation.messages as message (message.id)}
         {#if message.pictures?.length}
-          <div class="flex flex-wrap gap-2 justify-end">
+          <div class="flex flex-wrap gap-2 justify-end message-enter">
             {#each message.pictures as picture (picture.name)}
               <img src={picture.uri} alt={picture.name} class="max-h-40 rounded-lg" loading="lazy" />
             {/each}
           </div>
         {/if}
         {#if message.role === 'assistant'}
-          <AssistantReply {message} streaming={generating && message.id === conversation.messages[conversation.messages.length - 1]?.id}
-            {t} {locale} {showReasoning} openSampling={() => document.getElementById('rail-temperature')?.focus()} />
+          <div class="message-enter">
+            <AssistantReply {message} streaming={generating && message.id === conversation.messages[conversation.messages.length - 1]?.id}
+              {t} {locale} {showReasoning} openSampling={() => document.getElementById('rail-temperature')?.focus()} />
+          </div>
         {:else if message.text || !message.pictures?.length}
-          <div class="flex justify-end">
+          <div class="flex justify-end message-enter">
             <div class="user-bubble max-w-[85%] rounded-xl px-3.5 py-2.5 text-sm leading-relaxed">{message.text}</div>
           </div>
         {/if}

@@ -18,8 +18,8 @@
 }
 
 @theme inline {
-  --font-sans: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
-  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-sans: "Inter Variable", "Noto Sans SC Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "JetBrains Mono Variable", "Noto Sans SC Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --color-background: var(--bg-canvas);
   --color-foreground: var(--ink-primary);
   --color-card: var(--bg-surface);
@@ -171,6 +171,41 @@ select {
 .btn-instrument:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.btn-instrument:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  display: inline-block;
+  flex: none;
+  animation: spin 700ms linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+.view-enter {
+  animation: view-in 160ms cubic-bezier(.2, .75, .25, 1) both;
+}
+
+@keyframes view-in {
+  from { opacity: 0; transform: translateY(4px); }
+}
+
+.message-enter {
+  animation: message-in 170ms cubic-bezier(.2, .75, .25, 1) both;
+}
+
+@keyframes message-in {
+  from { opacity: 0; transform: translateY(6px); }
 }
 
 .btn-accent {
@@ -353,6 +388,10 @@ textarea.field-control {
 
 .trace-row.selected {
   background-color: var(--accent-soft);
+}
+
+.trace-row.selected td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
 .residency-cell {

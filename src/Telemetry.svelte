@@ -1,9 +1,10 @@
 <script lang="ts">
   import Oscilloscope from './Oscilloscope.svelte'
+  import Sparkline from './Sparkline.svelte'
   import type { Copy } from './i18n'
-  import { sizeLabel, type Health, type LaunchConfig, type Model, type Runtime } from './runtime'
+  import { bandwidthLabel, sizeLabel, type Health, type LaunchConfig, type Model, type Runtime } from './runtime'
   import {
-    average, devicePlan, expertResidency, fixed, gib, grouped, hostResidentBytes, peak, percent,
+    average, devicePlan, expertResidency, fixed, gib, grouped, hostResidentBytes, peak, percent, series,
     type Sample, type Trace,
   } from './telemetry'
 
@@ -12,7 +13,7 @@
 
   let {
     t, model, config, runtime, health, connected, traces, samples, streaming, liveRate,
-    loadLabel, canLoad, start, unload, openPanel, copyApi,
+    loadLabel, canLoad, loading, start, unload, openPanel, copyApi, retry, addModel, openSettings, openPlayground,
   }: {
     t: Copy
     model?: Model
@@ -26,10 +27,15 @@
     liveRate?: number
     loadLabel: string
     canLoad: boolean
+    loading: boolean
     start: () => void
     unload: () => void
     openPanel: () => void
     copyApi: () => void
+    retry: () => void
+    addModel: () => void
+    openSettings: () => void
+    openPlayground: () => void
   } = $props()
 
   let channels = $state<Record<Channel, boolean>>({ decode: true, prefill: true, hit: true })
@@ -51,6 +57,9 @@
   const arch = $derived(health?.arch)
   const kvLabel = $derived(health?.kv_dtype ?? config?.kv)
   const graphMode = $derived(runtime.config?.graph ?? config?.graph)
+  const moeWindow = $derived(placement?.moe_window_bytes ? sizeLabel(placement.moe_window_bytes) +
+    (placement.moe_windows ? ' ×' + placement.moe_windows : '') : '--')
+  const storageRead = $derived(placement?.storage_read_256k_gbps === undefined ? '--' : bandwidthLabel(placement.storage_read_256k_gbps))
   const residencyCells = $derived.by(() => {
     const total = 48
     const hot = residency === undefined ? 0 : Math.round(total * residency)
@@ -75,8 +84,10 @@
       <span class="font-mono-num text-[11px] px-2 py-0.5 rounded badge-neutral">KV {kvLabel && kvLabel !== 'auto' ? kvLabel.toUpperCase() : kvLabel === 'auto' ? t.auto : '--'}</span>
     </div>
     <div class="flex flex-wrap items-center gap-2">
-      {#if model && canLoad}
-        <button type="button" class="btn-accent px-3 py-1.5 rounded-md text-xs font-medium" onclick={start}>{loadLabel}</button>
+      {#if model}
+        <button type="button" class="btn-accent px-3 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5" onclick={start} disabled={!canLoad}>
+          {#if loading}<span class="spinner" aria-hidden="true"></span>{/if}{loadLabel}
+        </button>
       {/if}
       {#if runtime.phase === 'ready'}
         <button type="button" class="btn-instrument px-2.5 py-1.5 rounded-md text-xs" onclick={unload}>{t.unload}</button>
@@ -87,12 +98,18 @@
   </div>
 
   {#if !connected}
-    <div class="surface-card rounded-xl px-4 py-3 flex items-center gap-2.5 text-xs" style="color: var(--ink-secondary);">
-      <span class="pulse-dot idle"></span>
-      <span>{t.disconnected} · {t.disconnectedHint}</span>
+    <div class="surface-card rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs" style="color: var(--ink-secondary);">
+      <span class="flex items-center gap-2.5"><span class="pulse-dot idle"></span>{t.disconnected} · {t.disconnectedHint}</span>
+      <button type="button" class="btn-instrument px-2.5 py-1 rounded text-xs" onclick={retry}>{t.retry}</button>
     </div>
   {:else if !model}
-    <div class="surface-card rounded-xl px-4 py-3 text-xs" style="color: var(--ink-secondary);">{t.noModels}</div>
+    <div class="surface-card rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs" style="color: var(--ink-secondary);">
+      <span>{t.noModels}</span>
+      <span class="flex items-center gap-2">
+        <button type="button" class="btn-accent px-2.5 py-1 rounded text-xs font-medium" onclick={addModel}>{t.fromDisk}</button>
+        <button type="button" class="btn-instrument px-2.5 py-1 rounded text-xs" onclick={openSettings}>{t.modelLibrary}</button>
+      </span>
+    </div>
   {/if}
 
   <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
@@ -105,7 +122,8 @@
         <span class="font-mono-num text-3xl font-semibold tracking-tight">{fixed(decode, 1)}</span>
         <span class="font-mono-num text-xs" style="color: var(--ink-muted);">tok/s</span>
       </div>
-      <div class="mt-3 pt-2.5 hairline-t flex items-center justify-between text-[11px] font-mono-num" style="color: var(--ink-secondary);">
+      <div class="mt-2"><Sparkline values={series(samples, 'decode')} color="var(--accent)" /></div>
+      <div class="mt-2 pt-2.5 hairline-t flex items-center justify-between text-[11px] font-mono-num" style="color: var(--ink-secondary);">
         <span title={t.intervalPerToken}>{decode ? fixed(1000 / decode, 2) : '--'} ms/tok</span>
         <span>{latest ? grouped(latest.usage.completionTokens) + ' tok' : '--'}</span>
       </div>
@@ -120,7 +138,8 @@
         <span class="font-mono-num text-3xl font-semibold tracking-tight">{grouped(latest?.prefill)}</span>
         <span class="font-mono-num text-xs" style="color: var(--ink-muted);">tok/s</span>
       </div>
-      <div class="mt-3 pt-2.5 hairline-t flex items-center justify-between text-[11px] font-mono-num" style="color: var(--ink-secondary);">
+      <div class="mt-2"><Sparkline values={series(samples, 'prefill')} color="var(--signal-blue)" /></div>
+      <div class="mt-2 pt-2.5 hairline-t flex items-center justify-between text-[11px] font-mono-num" style="color: var(--ink-secondary);">
         <span>{latest ? grouped(latest.usage.cachedTokens) + ' / ' + grouped(latest.usage.inputTokens) + ' ' + t.cachedLabel : '--'}</span>
         <span>{percent(latest?.hit)}</span>
       </div>
@@ -135,16 +154,17 @@
         <span class="font-mono-num text-3xl font-semibold tracking-tight">{fixed(gib(planBytes), 2)}</span>
         <span class="font-mono-num text-xs" style="color: var(--ink-muted);">/ {fixed(gib(budgetBytes), 2)} GiB</span>
       </div>
-      <div class="mt-3">
+      <div class="mt-2">
         <div class="w-full h-1.5 rounded-full overflow-hidden flex meter-track">
           <div style="width: {share(weightBytes)}%; background: var(--ink-primary);" title={t.weightsSegment}></div>
           <div style="width: {share(visionBytes)}%; background: var(--accent);" title={t.visionReserve}></div>
           <div style="width: {share(kvBytes)}%; background: var(--signal-blue);" title={t.kv}></div>
         </div>
-        <div class="mt-1.5 flex items-center justify-between text-[11px] font-mono-num" style="color: var(--ink-secondary);">
-          <span>{!placement ? t.noPlacement : placement.total_experts > 0 ? grouped(placement.gpu_resident_experts) + ' / ' + grouped(placement.total_experts) + ' ' + t.expertsOnGpu : t.denseResident}</span>
-          <span>{placement ? sizeLabel(placement.host_streamed_weight_bytes) : '--'}</span>
-        </div>
+        <div class="mt-1.5"><Sparkline values={series(samples, 'vram')} color="var(--ink-secondary)" height={20} /></div>
+      </div>
+      <div class="mt-2 pt-2.5 hairline-t flex items-center justify-between text-[11px] font-mono-num" style="color: var(--ink-secondary);">
+        <span>{!placement ? t.noPlacement : placement.total_experts > 0 ? grouped(placement.gpu_resident_experts) + ' / ' + grouped(placement.total_experts) + ' ' + t.expertsOnGpu : t.denseResident}</span>
+        <span>{placement ? sizeLabel(placement.host_streamed_weight_bytes) : '--'}</span>
       </div>
     </div>
 
@@ -157,8 +177,9 @@
         <span class="font-mono-num text-3xl font-semibold tracking-tight">{fixed(gib(hostBytes), 2)}</span>
         <span class="font-mono-num text-xs" style="color: var(--ink-muted);">GiB</span>
       </div>
-      <div class="mt-3 pt-2.5 hairline-t flex items-center justify-between text-[11px] font-mono-num" style="color: var(--ink-secondary);">
-        <span>{t.hostMemory} {sizeLabel(health?.host_kv_bytes)}</span>
+      <div class="mt-2"><Sparkline values={series(samples, 'host')} color="var(--signal-amber)" /></div>
+      <div class="mt-2 pt-2.5 hairline-t flex items-center justify-between text-[11px] font-mono-num" style="color: var(--ink-secondary);">
+        <span>{t.hostMemory} {health?.host_kv_bytes === undefined ? '--' : sizeLabel(health.host_kv_bytes)}</span>
         <span>{placement ? sizeLabel(placement.host_streamed_weight_bytes) : '--'}</span>
       </div>
     </div>
@@ -192,7 +213,7 @@
 
       <Oscilloscope {samples} {channels} {t} />
 
-      <div class="mt-3 pt-3 hairline-t flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-num" style="color: var(--ink-muted);">
+      <div class="mt-3 pt-3 hairline-t flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-num" style="color: var(--ink-secondary);">
         <span>{t.scopeSampling}</span>
         <span>{t.scopePeak}: {fixed(peak(samples, 'decode'), 1)} tok/s · {t.scopeAvg}: {fixed(average(samples, 'decode'), 1)} tok/s · {t.channelPrefill} {t.scopePeak}: {grouped(peak(samples, 'prefill'))} tok/s</span>
       </div>
@@ -215,19 +236,21 @@
           </div>
 
           <div class="grid grid-cols-3 gap-2">
-            <div class="recessed-well rounded-lg p-2.5" title={t.notExposed}>
-              <div class="micro-label">{t.temp}</div>
-              <div class="font-mono-num text-sm font-semibold mt-1">--</div>
+            <div class="recessed-well rounded-lg p-2.5">
+              <div class="micro-label">{t.kvMemory}</div>
+              <div class="font-mono-num text-sm font-semibold mt-1">{health?.kv_bytes === undefined ? '--' : sizeLabel(health.kv_bytes)}</div>
             </div>
-            <div class="recessed-well rounded-lg p-2.5" title={t.notExposed}>
-              <div class="micro-label">{t.power}</div>
-              <div class="font-mono-num text-sm font-semibold mt-1">--</div>
+            <div class="recessed-well rounded-lg p-2.5">
+              <div class="micro-label">{t.moeWindow}</div>
+              <div class="font-mono-num text-sm font-semibold mt-1">{moeWindow}</div>
             </div>
-            <div class="recessed-well rounded-lg p-2.5" title={t.notExposed}>
-              <div class="micro-label">{t.clock}</div>
-              <div class="font-mono-num text-sm font-semibold mt-1">--</div>
+            <div class="recessed-well rounded-lg p-2.5">
+              <div class="micro-label">{t.storageRead}</div>
+              <div class="font-mono-num text-sm font-semibold mt-1">{storageRead}</div>
             </div>
           </div>
+
+          <p class="text-[10px] font-mono-num" style="color: var(--ink-secondary);">GPU {t.temp} / {t.power} / {t.clock} · {t.notExposed}</p>
         </div>
       </div>
 
@@ -240,10 +263,10 @@
         </div>
         <div class="grid gap-1" style="grid-template-columns: repeat(16, minmax(0, 1fr));">
           {#each residencyCells as hot, index (index)}
-            <div class="residency-cell" class:hot class:host={!hot}></div>
+            <div class="residency-cell" class:hot class:host={!hot} title={hot ? t.gpuResident : t.hostStreamedCell}></div>
           {/each}
         </div>
-        <div class="mt-2 flex items-center justify-between text-[10px] font-mono-num" style="color: var(--ink-muted);">
+        <div class="mt-2 flex items-center justify-between text-[10px] font-mono-num" style="color: var(--ink-secondary);">
           <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-sm inline-block" style="background: var(--accent);"></span>{t.gpuResident}</span>
           <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-sm inline-block" style="background: var(--bg-well); border: 1px solid var(--border-strong);"></span>{t.hostStreamedCell}</span>
         </div>
@@ -273,7 +296,7 @@
             <th class="py-2.5 px-4">{t.promptGen}</th>
             <th class="py-2.5 px-4 text-right">{t.tracePrefill}</th>
             <th class="py-2.5 px-4 text-right">{t.traceDecode}</th>
-            <th class="py-2.5 px-4 text-right">{t.vramPeak}</th>
+            <th class="py-2.5 px-4 text-right">{t.ttft}</th>
           </tr>
         </thead>
         <tbody class="divide-y text-xs font-mono-num" style="border-color: var(--border-hairline);">
@@ -287,11 +310,16 @@
               <td class="py-2.5 px-4" style="color: var(--ink-muted);">{grouped(trace.usage.inputTokens)} / {grouped(trace.usage.completionTokens)}</td>
               <td class="py-2.5 px-4 text-right" style="color: var(--signal-blue);">{grouped(trace.prefill)} tok/s</td>
               <td class="py-2.5 px-4 text-right font-semibold" style="color: var(--ink-primary);">{fixed(trace.decode, 2)} tok/s</td>
-              <td class="py-2.5 px-4 text-right" style="color: var(--ink-secondary);">--</td>
+              <td class="py-2.5 px-4 text-right" style="color: var(--ink-secondary);">{fixed(trace.usage.firstTokenMs, 0)} ms</td>
             </tr>
           {:else}
             <tr>
-              <td class="py-6 px-4 text-center" colspan="6" style="color: var(--ink-muted);">{t.scopeAwait}</td>
+              <td class="py-8 px-4 text-center" colspan="6" style="color: var(--ink-muted);">
+                <div class="flex flex-col items-center gap-2">
+                  <span>{t.scopeAwait}</span>
+                  <button type="button" class="btn-instrument px-2.5 py-1 rounded text-[11px]" style="color: var(--ink-primary);" onclick={openPlayground}>{t.goPlayground}</button>
+                </div>
+              </td>
             </tr>
           {/each}
         </tbody>
@@ -301,7 +329,7 @@
     <div class="px-4 sm:px-5 py-3 hairline-t flex flex-wrap items-center justify-between gap-3 text-xs font-mono-num" style="background: var(--bg-well); color: var(--ink-secondary);">
       <span>
         {#if selected}
-          [{selected.id}] {selected.modelName} · {t.ttft} {fixed(selected.usage.firstTokenMs, 0)} ms · {grouped(selected.usage.cachedTokens)} / {grouped(selected.usage.inputTokens)} {t.cachedLabel} · {fixed(selected.usage.elapsedMs / 1000, 2)} s
+          [{selected.id}] {selected.modelName} · {grouped(selected.usage.cachedTokens)} / {grouped(selected.usage.inputTokens)} {t.cachedLabel} · {fixed(selected.usage.elapsedMs / 1000, 2)} s
           {#if selected.finishReason === 'length'}· {t.truncated}{/if}
         {:else}
           {t.traceSelectHint}

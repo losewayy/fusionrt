@@ -14,7 +14,7 @@ export type Trace = {
   finishReason?: string
 }
 
-export type Sample = { decode?: number; prefill?: number; hit?: number }
+export type Sample = { decode?: number; prefill?: number; hit?: number; vram?: number; host?: number }
 
 export const sampleWindow = 40
 
@@ -86,6 +86,10 @@ export function grouped(value: number | undefined) {
 
 export function percent(value: number | undefined, digits = 1) {
   return value === undefined || !Number.isFinite(value) ? '--' : (value * 100).toFixed(digits) + '%'
+}
+
+export function series(samples: Sample[], channel: keyof Sample, limit = 24) {
+  return samples.slice(-limit).map((sample) => sample[channel])
 }
 
 export function peak(samples: Sample[], channel: keyof Sample) {

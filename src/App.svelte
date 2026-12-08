@@ -15,7 +15,7 @@
     errorText, formatCommand, launcher, liveHealth, sameConfig, sizeLabel,
     type Library, type LaunchConfig, type Model, type Runtime,
   } from './runtime'
-  import { cacheHit, collectTraces, gib, prefillRate, pushSample, type Sample } from './telemetry'
+  import { cacheHit, collectTraces, devicePlan, gib, hostResidentBytes, prefillRate, pushSample, type Sample } from './telemetry'
 
   type Theme = 'light' | 'dark'
   type View = 'telemetry' | 'playground' | 'settings'
@@ -165,12 +165,23 @@
     }
   }
 
+  function envelope(): Sample {
+    const placement = health?.placement
+    return {
+      vram: placement ? gib(devicePlan(placement), 2) : undefined,
+      host: health ? gib(hostResidentBytes(health), 2) : undefined,
+    }
+  }
+
   function appendSample(sample: Sample) {
     const previous = samples[samples.length - 1]
+    const held = envelope()
     samples = pushSample(samples, {
       decode: sample.decode ?? previous?.decode,
       prefill: sample.prefill ?? previous?.prefill,
       hit: sample.hit ?? previous?.hit,
+      vram: sample.vram ?? held.vram ?? previous?.vram,
+      host: sample.host ?? held.host ?? previous?.host,
     })
   }
 
@@ -510,20 +521,27 @@
   </header>
 
   <main class="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5">
-    {#if view === 'settings'}
-      <Settings {t} bind:locale bind:theme {library} busy={pickerBusy || busy} back={() => (view = 'telemetry')}
-        {browse} path={changePath} {scan} copy={toClipboard} quit={() => (quitOpen = true)} />
-    {:else if view === 'telemetry'}
-      <Telemetry {t} model={selected} {config} {runtime} {health} {connected} {traces} {samples}
-        streaming={!!pendingReply?.streaming} {liveRate} {loadLabel} canLoad={connected && !busy && (!loaded || pendingConfig)}
-        start={() => startModel()} {unload} openPanel={() => (panelOpen = true)} copyApi={() => toClipboard(location.origin + '/v1')} />
-    {:else}
-      <Playground {t} {locale} conversation={current} {history} model={selected} {health} {loaded} {busy}
-        generating={generatingHere} {canSend} {sendLabel} pictures={activePictures} {liveRate} {liveTtft} {liveTokens}
-        {lastTurn} {contextUsed} {contextLimit} {cacheRate} engine={library?.engine}
-        submit={() => void send()} {stop} {openConversation} {createConversation} deleteConversation={askDelete}
-        {attachImages} {removePicture} copy={toClipboard} />
-    {/if}
+    {#key view}
+      <div class="view-enter">
+        {#if view === 'settings'}
+          <Settings {t} bind:locale bind:theme {library} busy={pickerBusy || busy} back={() => (view = 'telemetry')}
+            {browse} path={changePath} {scan} copy={toClipboard} quit={() => (quitOpen = true)} />
+        {:else if view === 'telemetry'}
+          <Telemetry {t} model={selected} {config} {runtime} {health} {connected} {traces} {samples}
+            streaming={!!pendingReply?.streaming} {liveRate} {loadLabel} canLoad={connected && !busy && (!loaded || pendingConfig)}
+            loading={changing || runtime.phase === 'loading'}
+            start={() => startModel()} {unload} openPanel={() => (panelOpen = true)} copyApi={() => toClipboard(location.origin + '/v1')}
+            retry={() => void poll()} addModel={() => browse('model')} openSettings={() => (view = 'settings')}
+            openPlayground={() => (view = 'playground')} />
+        {:else}
+          <Playground {t} {locale} conversation={current} {history} model={selected} {health} {loaded} {busy}
+            generating={generatingHere} {canSend} {sendLabel} pictures={activePictures} {liveRate} {liveTtft} {liveTokens}
+            {lastTurn} {contextUsed} {contextLimit} {cacheRate} engine={library?.engine}
+            submit={() => void send()} {stop} {openConversation} {createConversation} deleteConversation={askDelete}
+            {attachImages} {removePicture} copy={toClipboard} />
+        {/if}
+      </div>
+    {/key}
   </main>
 
   {#if config}
