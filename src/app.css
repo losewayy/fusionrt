@@ -442,7 +442,8 @@ textarea.field-control {
 }
 
 .panel-body {
-  height: 380px;
+  min-height: 180px;
+  max-height: 380px;
   overflow: auto;
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
@@ -732,14 +733,16 @@ textarea.field-control {
   display: grid;
   gap: 6px;
   margin-block: 8px;
+  max-width: 420px;
   font-size: 12px;
   line-height: 1.45;
 }
 
 .metric-list > div {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
-  gap: 8px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 12px;
 }
 
 .metric-list dt {

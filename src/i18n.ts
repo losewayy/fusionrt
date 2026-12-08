@@ -75,7 +75,7 @@ const en = {
   dismiss: 'Dismiss', failedToSend: 'Message failed', failedToLoad: 'Could not load model',
   libraryCount: 'Models', modelFile: 'Model file', addPath: 'Add path', open: 'Browse',
   quit: 'Quit launcher', confirmQuit: 'This unloads the active model and stops the local API.', cancel: 'Cancel',
-  telemetry: 'Telemetry', playground: 'Playground', live: 'LIVE', paused: 'PAUSED',
+  telemetry: 'Dashboard', playground: 'Playground', live: 'LIVE', paused: 'PAUSED',
   liveHint: 'Pause or resume live telemetry', themeHint: 'Switch light / dark theme', openPanel: 'Engine panel',
   streaming: 'Streaming', notSelected: 'No model selected',
   configure: 'Configure', copyApi: 'Copy API address', backToConsole: 'Back to console',
@@ -106,7 +106,7 @@ const en = {
   ttft: 'TTFT', l1Hit: 'L1 Expert Hit', tokensEmitted: 'Tokens Emitted', estimated: 'est.',
   runtimeParameters: 'Runtime Parameters', showReasoning: 'Show reasoning',
   enginePanel: 'Engine Panel', launchConfig: 'Launch configuration', engineStatus: 'Engine status', closePanel: 'Close panel',
-  retry: 'Retry', storageRead: 'Storage read', goPlayground: 'Send a test prompt', follow: 'Follow',
+  retry: 'Retry', storageRead: 'Storage read', goPlayground: 'Send a test prompt', follow: 'Follow', placement: 'Placement',
 }
 
 export type Copy = typeof en
@@ -184,7 +184,7 @@ const zh: Copy = {
   dismiss: '关闭提示', failedToSend: '发送失败', failedToLoad: '无法加载模型',
   libraryCount: '模型数量', modelFile: '模型文件', addPath: '添加路径', open: '浏览',
   quit: '退出启动器', confirmQuit: '退出后会卸载当前模型并关闭本地 API。', cancel: '取消',
-  telemetry: '遥测', playground: 'Playground', live: '实时', paused: '已暂停',
+  telemetry: '仪表盘', playground: 'Playground', live: '实时', paused: '已暂停',
   liveHint: '暂停或恢复实时遥测', themeHint: '切换浅色 / 深色主题', openPanel: '引擎面板',
   streaming: '生成中', notSelected: '未选择模型',
   configure: '配置', copyApi: '复制 API 地址', backToConsole: '返回控制台',
@@ -215,7 +215,7 @@ const zh: Copy = {
   ttft: '首 token', l1Hit: 'L1 专家命中', tokensEmitted: '已输出 token', estimated: '估算',
   runtimeParameters: '运行参数', showReasoning: '显示推理过程',
   enginePanel: '引擎面板', launchConfig: '启动配置', engineStatus: '引擎状态', closePanel: '关闭面板',
-  retry: '重试', storageRead: '存储读取', goPlayground: '发一条测试提示词', follow: '跟随最新',
+  retry: '重试', storageRead: '存储读取', goPlayground: '发一条测试提示词', follow: '跟随最新', placement: '放置',
 }
 
 export const copy: Record<Locale, Copy> = { 'zh-CN': zh, en }

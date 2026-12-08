@@ -351,34 +351,40 @@
           </table>
         </div>
       {:else if panel === 'engine'}
-        <div class="p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-3 gap-5">
-          <div>
-            <div class="micro-label mb-1">{t.engineStatus}</div>
-            <dl class="metric-list">
-              <div><dt>{t.engineVersion}</dt><dd>{health?.engine_version ?? '--'}</dd></div>
-              <div><dt>{t.backend}</dt><dd>{backend || '--'}</dd></div>
-              <div><dt>{t.architecture}</dt><dd>{health?.arch ?? '--'}</dd></div>
-              <div><dt>{t.contextActual}</dt><dd>{health?.max_seq?.toLocaleString() ?? '--'}</dd></div>
-              <div><dt>{t.activeBudget}</dt><dd>{health?.max_active_tokens?.toLocaleString() ?? '--'}</dd></div>
-              <div><dt>{t.slots}</dt><dd>{health?.scheduler_slots ?? '--'}</dd></div>
-              <div><dt>{t.kv}</dt><dd>{kvLabel && kvLabel !== 'auto' ? kvLabel.toUpperCase() : '--'}</dd></div>
-              <div><dt>{t.vision}</dt><dd>{health ? (health.vision ? t.yes : t.no) : '--'}</dd></div>
-              <div><dt>{t.speculative}</dt><dd>{health?.speculative_mode && health.speculative_mode !== 'none' ? health.speculative_mode.toUpperCase() : t.off}</dd></div>
-              {#if health?.spec_accept_rate !== undefined}
-                <div><dt>{t.specAcceptRate}</dt><dd>{percentLabel(health.spec_accept_rate)}</dd></div>
-              {/if}
-            </dl>
-          </div>
-          <div>
-            <div class="micro-label mb-1">{t.vramPlan}</div>
+        <div class="p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
+          <section class="recessed-well rounded-lg p-3.5">
+            <div class="micro-label mb-2">{t.engineStatus}</div>
+            {#if health}
+              <dl class="metric-list">
+                <div><dt>{t.engineVersion}</dt><dd>{health.engine_version ?? '--'}</dd></div>
+                <div><dt>{t.backend}</dt><dd>{backend || '--'}</dd></div>
+                <div><dt>{t.architecture}</dt><dd>{health.arch ?? '--'}</dd></div>
+                <div><dt>{t.contextActual}</dt><dd>{health.max_seq?.toLocaleString() ?? '--'}</dd></div>
+                <div><dt>{t.activeBudget}</dt><dd>{health.max_active_tokens?.toLocaleString() ?? '--'}</dd></div>
+                <div><dt>{t.slots}</dt><dd>{health.scheduler_slots ?? '--'}</dd></div>
+                <div><dt>{t.kv}</dt><dd>{kvLabel && kvLabel !== 'auto' ? kvLabel.toUpperCase() : '--'}</dd></div>
+                <div><dt>{t.vision}</dt><dd>{health.vision ? t.yes : t.no}</dd></div>
+                <div><dt>{t.speculative}</dt><dd>{health.speculative_mode && health.speculative_mode !== 'none' ? health.speculative_mode.toUpperCase() : t.off}</dd></div>
+                {#if health.spec_accept_rate !== undefined}
+                  <div><dt>{t.specAcceptRate}</dt><dd>{percentLabel(health.spec_accept_rate)}</dd></div>
+                {/if}
+              </dl>
+            {:else}
+              <p class="text-xs" style="color: var(--ink-muted);">{t.notExposed}</p>
+            {/if}
+          </section>
+
+          <section class="recessed-well rounded-lg p-3.5">
+            <div class="micro-label mb-2">{t.placement}</div>
             {#if placement}
               <PlacementSummary {t} {placement} />
             {:else}
               <p class="text-xs" style="color: var(--ink-muted);">{t.noPlacement}</p>
             {/if}
-          </div>
-          <div>
-            <div class="micro-label mb-1">{t.lastTurn}</div>
+          </section>
+
+          <section class="recessed-well rounded-lg p-3.5">
+            <div class="micro-label mb-2">{t.lastTurn}</div>
             {#if latest}
               <dl class="metric-list">
                 <div><dt>{t.firstToken}</dt><dd>{formatTime(latest.usage.firstTokenMs)}</dd></div>
@@ -391,7 +397,7 @@
             {:else}
               <p class="text-xs" style="color: var(--ink-muted);">{t.scopeAwait}</p>
             {/if}
-          </div>
+          </section>
         </div>
       {:else}
         <pre class="runtime-log h-full rounded-none border-0" bind:this={logBox}>{logs.length ? logs.join('\n') : t.noLogs}</pre>
