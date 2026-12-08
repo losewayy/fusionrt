@@ -46,8 +46,7 @@ ctest --test-dir build --output-on-failure
 
 ![Qwen4-35B-A3B 四引擎对比柱状图](docs/benchmarks_qwen4_engines.svg)
 
-- **同一份 `UD-Q4_K_M` GGUF 对比 `llama.cpp b13070`**：三域解码达到 **1.74×–1.80×**（`88.40–90.58` vs `50.25–51.15 tok/s`），256K 长预填快 **1.72×**（`1,856.6` vs `1,079.73 tok/s`）。
-- **权重格式与精度边界**：FusionRT 直接原读 RadixArk NVFP4（配合 `Q8_0` KV，相对 BF16 有量化损失）与 GGUF，在 64K–256K 预填上超越 Strata `q4-lite`（`2,612.3` vs `2,420.95 tok/s` @ 256K）。Basalt `v0.7.1` 采用专有重排 `.basalt` 包、低精度路径并在解码启用 `--spec 8` MTP，在 256K 预填（`5,824.39 tok/s`）与 Conv/Prose 解码上仍保持领先。
+- **测试配置与权重口径**：Windows 11 单进程独占显卡、零前缀复用采集。FusionRT 直接加载上游 RadixArk NVFP4（`Q8_0` KV）与分片 `UD-Q4_K_M` GGUF（`Q8_0` KV）；`llama.cpp b13070` 使用同一分片 `UD-Q4_K_M` GGUF（`Q8_0` KV）；Basalt `v0.7.1` 使用预打包 `NVFP4.basalt`（`int8` KV，解码 `--spec 8`）；Strata `q4-lite 0.1.77` 使用 `Compact.strata` + `PLE-Q4.gguf`（`int8` KV，`--spec 0`）。不同权重格式与量化路径各自对应不同配置，不代表等价精度下的核函数对比。
 
 <details>
 <summary>展开 Qwen4 精确数值与显存 / RSS 峰值表</summary>
@@ -68,8 +67,7 @@ ctest --test-dir build --output-on-failure
 
 ![13 模型短预填吞吐柱状图](docs/benchmarks_prefill_kv.svg)
 
-- **优势区**：在双方共同支持的全部 11 套模型上，FusionRT CUDA 解码（`tg192`）全面胜出，且原生支持 `Bonsai PTQ1_0` 与原始 `NVFP4` 目录（`llama.cpp b13070` 暂不支持这两类格式）。
-- **当前短板**：短文本 `pp512` 预填上，`Qwen4 UD-Q4_K_M`（`370.42` vs `495.45`）、`Qwen3VL-4B`（`7,455.49` vs `8,014.79`）与 `CRACK IQ2_M`（`1,001.52` vs `1,033.87`）仍低于 `llama.cpp`；Vulkan 后端在小模型上明显慢于 `llama.cpp Vulkan`，`Clover` 触发 scratch 显存不足，且 `Qwen4` 与 M-RoPE 变体目前仅开放 CUDA。
+Vulkan 测试固定加载 `nv-vk64.json` 以选中 RTX 5070 Ti 独显；缺失项对应相应后端尚未支持或超出显存限制的配置。
 
 <details>
 <summary>展开 13 模型完整精确数据（pp512 / tg192 / NVML 峰值 MiB）</summary>

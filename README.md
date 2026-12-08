@@ -46,8 +46,7 @@ All benchmarks were run single-process on Windows 11 (Ryzen 9 8945HX, 32 GB DDR5
 
 ![Qwen4-35B-A3B 4-engine benchmark comparison](docs/benchmarks_qwen4_engines.svg)
 
-- **Same GGUF (`UD-Q4_K_M`) vs `llama.cpp b13070`**: **1.74×–1.80× faster Decode** (`88.40–90.58` vs `50.25–51.15 tok/s`) and **1.72× faster 256K Prefill** (`1,856.6` vs `1,079.73 tok/s`) on identical unmodified GGUF files.
-- **Format & precision boundaries**: FusionRT loads upstream RadixArk NVFP4 (`Q8_0` KV, quantized relative to BF16) and GGUF straight from disk, beating Strata `q4-lite` (`Compact` + Q4 PLE) across 64K–256K prefill (`2,612.3` vs `2,420.95 tok/s` @ 256K). Basalt (`v0.7.1`) uses an engine-specific repacked `.basalt` package with low-precision dense/HC paths and decode `--spec 8` MTP, keeping a clear lead at 256K prefill (`5,824.39 tok/s`) and Conv/Prose decode.
+- **Test conditions**: Single-process runs on Windows 11 with zero prefix cache reuse. FusionRT loads upstream RadixArk NVFP4 (`Q8_0` KV) and split `UD-Q4_K_M` GGUF (`Q8_0` KV) directly; `llama.cpp b13070` loads the same `UD-Q4_K_M` GGUF (`Q8_0` KV); Basalt `v0.7.1` runs prepacked `NVFP4.basalt` (`int8` KV, decode `--spec 8`); Strata `q4-lite 0.1.77` runs `Compact.strata` + `PLE-Q4.gguf` (`int8` KV, `--spec 0`). Each engine's format and quantization path differs, so throughput reflects its respective configuration rather than iso-precision kernels.
 
 <details>
 <summary>Exact Qwen4 numbers & peak VRAM / host RSS</summary>
@@ -68,8 +67,7 @@ All benchmarks were run single-process on Windows 11 (Ryzen 9 8945HX, 32 GB DDR5
 
 ![13-model short-prompt prefill throughput](docs/benchmarks_prefill_kv.svg)
 
-- **Strengths**: FusionRT CUDA wins Decode (`tg192`) across all 11 mutually supported models and supports `Bonsai PTQ1_0` and raw `NVFP4` directories (`llama.cpp b13070` rejects `ggml type 143` and Safetensors NVFP4).
-- **Current gaps**: Short `pp512` prefill still trails `llama.cpp` CUDA on `Qwen4 UD-Q4_K_M` (`370.42` vs `495.45`), `Qwen3VL-4B` (`7,455.49` vs `8,014.79`), and `CRACK IQ2_M` (`1,001.52` vs `1,033.87`). FusionRT Vulkan lags `llama.cpp Vulkan` on small dense models, hits scratch OOM on `Clover`, and currently leaves `Qwen4` and M-RoPE variants (`Qwen3.5`, `Qwen3VL`, `CRACK`, `Bonsai`) on CUDA.
+Vulkan runs pin `nv-vk64.json` so the discrete RTX 5070 Ti is selected over the integrated GPU. Missing bars mark unsupported formats or backend memory/architecture limits for that configuration.
 
 <details>
 <summary>Exact 13-model numbers (pp512 / tg192 / NVML peak MiB)</summary>
