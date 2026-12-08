@@ -339,12 +339,68 @@ __global__ void k_gemv_float(const float* __restrict__ x, const float* __restric
     }
 }
 
+template<class W, bool HAS_NORM>
+__global__ void k_gemv_float_coop_m1(const float* __restrict__ x, const float* __restrict__ norm_w,
+                                     const W* __restrict__ w, float* __restrict__ y, int N, int K, float eps) {
+    __shared__ float reduce[32];
+    const int n = blockIdx.x;
+    if (n >= N) return;
+    float inv = 1.0f;
+    if constexpr (HAS_NORM) {
+        inv = row_inverse_rms<true>(x, K, eps, reduce);
+    }
+    const W* wr = w + static_cast<int64_t>(n) * K;
+    float acc = 0.0f;
+    if constexpr (std::is_same_v<W, float>) {
+        const int k4 = K >> 2;
+        for (int i = threadIdx.x; i < k4; i += blockDim.x) {
+            float4 wv = __ldg(reinterpret_cast<const float4*>(wr) + i);
+            if constexpr (HAS_NORM) {
+                const float4 nw = __ldg(reinterpret_cast<const float4*>(norm_w) + i);
+                wv.x *= nw.x; wv.y *= nw.y; wv.z *= nw.z; wv.w *= nw.w;
+            }
+            const float4 xv = __ldg(reinterpret_cast<const float4*>(x) + i);
+            acc += xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w;
+        }
+    } else if constexpr (sizeof(W) == 2) {
+        const int k8 = K >> 3;
+        const uint4* wr8 = reinterpret_cast<const uint4*>(wr);
+        for (int i = threadIdx.x; i < k8; i += blockDim.x) {
+            const uint4 pack = __ldg(wr8 + i);
+            const W* wp = reinterpret_cast<const W*>(&pack);
+            float wv[8];
+            const int bk = i << 3;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) wv[j] = w_to_f32(wp[j]);
+            if constexpr (HAS_NORM) {
+                const float4 nw0 = __ldg(reinterpret_cast<const float4*>(norm_w + bk));
+                const float4 nw1 = __ldg(reinterpret_cast<const float4*>(norm_w + bk + 4));
+                wv[0] *= nw0.x; wv[1] *= nw0.y; wv[2] *= nw0.z; wv[3] *= nw0.w;
+                wv[4] *= nw1.x; wv[5] *= nw1.y; wv[6] *= nw1.z; wv[7] *= nw1.w;
+            }
+            const float4 x0 = __ldg(reinterpret_cast<const float4*>(x + bk));
+            const float4 x1 = __ldg(reinterpret_cast<const float4*>(x + bk + 4));
+            acc += x0.x * wv[0] + x0.y * wv[1] + x0.z * wv[2] + x0.w * wv[3]
+                 + x1.x * wv[4] + x1.y * wv[5] + x1.z * wv[6] + x1.w * wv[7];
+        }
+    }
+    float sum = block_reduce_sum(acc, reduce);
+    if constexpr (HAS_NORM) sum *= inv;
+    if (threadIdx.x == 0) y[n] = sum;
+}
+
 template<class W, bool Norm, bool CacheX = false>
 void launch_float_gemv(const float* x, const float* norm, const void* weight, float* y,
                        int M, int N, int K, float eps, cudaStream_t stream) {
     const auto* w = static_cast<const W*>(weight);
     const bool aligned = (sizeof(W) != 2 || K % 8 == 0) &&
                          aligned_rows(x, norm, std::is_same_v<W, float> || sizeof(W) == 2 ? w : nullptr, K);
+    if constexpr (std::is_same_v<W, float> || sizeof(W) == 2) {
+        if (M == 1 && !CacheX && aligned && N > 0 && N <= 32 && K >= 512 && (K % 8 == 0)) {
+            k_gemv_float_coop_m1<W, Norm><<<N, 256, 0, stream>>>(x, norm, w, y, N, K, eps);
+            return;
+        }
+    }
     auto launch = [&]<int Warps, int Rows, bool Aligned>(int first, int count) {
         const size_t smem = CacheX ? static_cast<size_t>(K) * sizeof(float) : 0;
         k_gemv_float<W, Rows, Warps, Norm, Aligned, CacheX><<<(N + Warps - 1) / Warps, Warps * 32, smem, stream>>>(

@@ -273,7 +273,7 @@ __global__ void k_hc_grouped_rmsnorm(const float* __restrict__ x, const float* _
     for (int h = tid; h < H; h += blockDim.x) dst[h] = src[h] * inv * wc[h];
 }
 
-template <bool Write>
+template <bool Write, bool SinglePass = false>
 __global__ void k_hc_norm_pack(float* __restrict__ residual, const float* __restrict__ norm,
                                const float* __restrict__ previous_out,
                                const float* __restrict__ previous_inject, float* __restrict__ inverse_rms,
@@ -288,7 +288,39 @@ __global__ void k_hc_norm_pack(float* __restrict__ residual, const float* __rest
     if constexpr (Write) coefficient = 2.f / (1.f + expf(-previous_inject[group]));
     const int64_t previous_row = (group / streams) * width;
 
-    // Match the separate write and 256-thread grouped RMS reduction exactly.
+    auto* out = packed + group * (width / 32);
+    auto* rows4 = reinterpret_cast<float4*>(row);
+    const auto* weights4 = reinterpret_cast<const float4*>(weight);
+
+    if constexpr (SinglePass) {
+        float4 reg_v[4];
+        float square = 0.f;
+        int k = 0;
+        for (int col = tid; col < width / 4; col += blockDim.x, ++k) {
+            float4 v = rows4[col];
+            if constexpr (Write) {
+                const float4 po = reinterpret_cast<const float4*>(previous_out + previous_row)[col];
+                v.x = fmaf(po.x, coefficient, v.x);
+                v.y = fmaf(po.y, coefficient, v.y);
+                v.z = fmaf(po.z, coefficient, v.z);
+                v.w = fmaf(po.w, coefficient, v.w);
+                rows4[col] = v;
+            }
+            reg_v[k] = v;
+            square += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+        const float inverse = rsqrtf(block_reduce_sum(square, red) / static_cast<float>(width) + eps);
+        if (tid == 0) inverse_rms[group] = inverse;
+        k = 0;
+        for (int col = tid; col < width / 4; col += blockDim.x, ++k) {
+            const float4 v = reg_v[k], w = weights4[col];
+            store_q8_1x4(make_float4(v.x * inverse * w.x, v.y * inverse * w.y,
+                                    v.z * inverse * w.z, v.w * inverse * w.w), out + col / 8);
+        }
+        return;
+    }
+
+    // Fallback for widths > 4096 or unaligned previous_out.
     float square = 0.f;
     for (int h = tid; h < width; h += blockDim.x) {
         float value = row[h];
@@ -301,9 +333,6 @@ __global__ void k_hc_norm_pack(float* __restrict__ residual, const float* __rest
     const float inverse = rsqrtf(block_reduce_sum(square, red) / static_cast<float>(width) + eps);
     if (tid == 0) inverse_rms[group] = inverse;
 
-    auto* out = packed + group * (width / 32);
-    const auto* rows4 = reinterpret_cast<const float4*>(row);
-    const auto* weights4 = reinterpret_cast<const float4*>(weight);
     for (int col = tid; col < width / 4; col += blockDim.x) {
         const float4 v = rows4[col], w = weights4[col];
         store_q8_1x4(make_float4(v.x * inverse * w.x, v.y * inverse * w.y,
@@ -494,12 +523,23 @@ void hc_norm_pack_q8_1(float* residual, const float* norm, const float* previous
         throw std::invalid_argument("Invalid HC grouped norm inputs");
     const unsigned grid = static_cast<unsigned>(groups);
     auto* out = static_cast<BlockQ8_1*>(packed);
-    if (previous_out)
-        k_hc_norm_pack<true><<<grid, kGRThreads, 0, stream>>>(
-            residual, norm, previous_out, previous_inject, inverse_rms, out, streams, width, eps);
-    else
-        k_hc_norm_pack<false><<<grid, kGRThreads, 0, stream>>>(
+    const bool single_pass = width <= 4 * 4 * kGRThreads &&
+                             (!previous_out || reinterpret_cast<uintptr_t>(previous_out) % alignof(float4) == 0);
+    if (previous_out) {
+        if (single_pass) {
+            k_hc_norm_pack<true, true><<<grid, kGRThreads, 0, stream>>>(
+                residual, norm, previous_out, previous_inject, inverse_rms, out, streams, width, eps);
+        } else {
+            k_hc_norm_pack<true, false><<<grid, kGRThreads, 0, stream>>>(
+                residual, norm, previous_out, previous_inject, inverse_rms, out, streams, width, eps);
+        }
+    } else if (single_pass) {
+        k_hc_norm_pack<false, true><<<grid, kGRThreads, 0, stream>>>(
             residual, norm, nullptr, nullptr, inverse_rms, out, streams, width, eps);
+    } else {
+        k_hc_norm_pack<false, false><<<grid, kGRThreads, 0, stream>>>(
+            residual, norm, nullptr, nullptr, inverse_rms, out, streams, width, eps);
+    }
 }
 
 void hc_scale_silu_pack_q8_1(const float* down, void* packed, float* inject,
