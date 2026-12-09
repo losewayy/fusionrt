@@ -1,12 +1,11 @@
 #include "cuda_megakernel.h"
+#include "../cuda/jit/decode_jit.h"
 #include "cuda_memory_budget.h"
 #include "cuda_session.h"
 #include "cuda_weights.h"
 
-#include <algorithm>
 #include <cstdlib>
 #include <iostream>
-#include <limits>
 
 namespace fusionrt {
 namespace {
@@ -28,27 +27,39 @@ MegakernelMatrix view(const Tensor& t, size_t offset = 0) {
     return {t.ptr<const unsigned char>() + offset, static_cast<int>(t.dtype)};
 }
 
+bool workspace_fits(CudaContext& ctx, const CudaSessionManager& sessions, size_t bytes) {
+    const auto memory = sample_cuda_memory(ctx);
+    // Includes the unallocated portion of the KV commitment, not the pages
+    // already charged against live headroom, and the session's graph reserve.
+    const size_t reserved = sessions.generation_reserve_bytes();
+    const auto headroom = memory.headroom();
+    return reserved <= headroom && bytes <= headroom - reserved &&
+        memory.has_graph_headroom(ctx.device_profile().elastic_vram, reserved + bytes);
+}
+
 } // namespace
 
-std::unique_ptr<CudaMegakernel> CudaMegakernel::prepare(CudaContext& ctx, const CudaModelWeights& weights, DType kv) {
+std::unique_ptr<CudaMegakernel> CudaMegakernel::prepare(CudaContext& ctx, const CudaModelWeights& weights,
+                                                       const CudaSessionManager& sessions) {
     // Keep the production decode path until a measured configuration beats
     // Stage 3. Explicit opt-in remains available for parity and ABBA runs.
     const auto* flag = std::getenv("FUSIONRT_MEGAKERNEL");
-    if (!flag || std::string_view(flag) != "1") return {};
+    if (!flag || std::string_view(flag) != "1" || sessions.num_slots() != 1) return {};
     const auto& c = weights.config();
     const auto& d = c.dense;
     if (c.model_architecture != "qwen3" || c.arch != "dense" || c.embed_scale != 1.f || c.final_logit_softcapping ||
         weights.streams_weights() || weights.has_native_mtp() || weights.has_per_layer_embeddings() ||
         !weights.moe_layers().empty() || !weights.gdn_layers().empty() || !d.qk_norm || !d.rope_neox ||
         d.gated_q_attn || d.mla.latent_rank || d.head_dim != mega_head_dim || d.rotary_dims() != d.head_dim ||
-        d.mrope_sections != std::array<int, 3>{} || d.num_key_value_heads <= 0 ||
-        d.num_attention_heads / d.num_key_value_heads > 2 ||
-        d.max_seq_len <= 0 || d.max_seq_len > std::numeric_limits<int>::max() / mega_head_dim ||
-        (kv != DType::F16 && kv != DType::Q8_0) ||
+        d.mrope_sections != std::array<int, 3>{} ||
         weights.dense_layers().size() != static_cast<size_t>(c.num_layers))
         return {};
     const auto& embedding = weights.embeddings();
     const auto& head = weights.lm_head();
+    MegakernelSpec spec{d.hidden_size, d.intermediate_size, d.num_attention_heads, d.num_key_value_heads,
+                       c.num_layers, c.vocab_size, embedding.dtype, head.dtype, sessions.dtype(), d.max_seq_len};
+    const auto workspace = megakernel_workspace(spec);
+    if (!workspace) return {};
     const int h = d.hidden_size, inter = d.intermediate_size, q = d.num_attention_heads * d.head_dim,
               k = d.num_key_value_heads * d.head_dim;
     if (!matrix(embedding, c.vocab_size, h) || !matrix(head, c.vocab_size, h) || !norm(weights.final_norm(), h))
@@ -69,7 +80,7 @@ std::unique_ptr<CudaMegakernel> CudaMegakernel::prepare(CudaContext& ctx, const 
         MegakernelMatrix gate{}, up{};
         if (matrix(l.gate_up_proj, 2 * inter, h)) {
             gate = view(l.gate_up_proj);
-            up = view(l.gate_up_proj, inter * row_nbytes(l.gate_up_proj.dtype, h));
+            up = view(l.gate_up_proj, static_cast<uint64_t>(inter) * row_nbytes(l.gate_up_proj.dtype, h));
         } else if (matrix(l.gate_proj, inter, h) && matrix(l.up_proj, inter, h)) {
             gate = view(l.gate_proj);
             up = view(l.up_proj);
@@ -79,50 +90,72 @@ std::unique_ptr<CudaMegakernel> CudaMegakernel::prepare(CudaContext& ctx, const 
             l.mlp_norm_w.ptr<float>(), nullptr});
     }
 
-    const size_t layer_bytes = next->layers_.size() * sizeof(MegakernelLayer);
-    const auto projection_bytes = std::max(q + 2 * k, 2 * inter) * sizeof(float);
-    const auto act_bytes = std::max({h, q, inter}) / 32 * sizeof(BlockQ8_1);
-    const auto partial_bytes = d.num_attention_heads * mega_max_splits * (mega_head_dim + 2) * sizeof(float);
-    const size_t rope_bytes = static_cast<size_t>(d.max_seq_len) * d.head_dim * sizeof(float);
-    const size_t bytes = layer_bytes + projection_bytes + act_bytes + partial_bytes + rope_bytes + 6 * 256;
-    if (!sample_cuda_memory(ctx).has_graph_headroom(ctx.device_profile().elastic_vram, bytes)) return {};
-    MegakernelSpec spec{h, inter, d.num_attention_heads, d.num_key_value_heads, c.num_layers, c.vocab_size,
-                       embedding.dtype, head.dtype, kv};
     for (const auto& l : next->layers_) {
         const std::array matrices{l.q, l.k, l.v, l.out, l.gate, l.up, l.down};
         for (size_t i = 0; i < matrices.size(); ++i) spec.matrix_types[i] |= 1u << matrices[i].type;
     }
+    if (!workspace_fits(ctx, sessions, workspace->bytes)) return {};
     next->kernel_ = prewarm_megakernel(ctx, spec);
     if (!next->kernel_.function) return {};
-    next->kv_ = kv;
-    next->arena_.init(bytes);
-    next->device_layers_ = static_cast<MegakernelLayer*>(next->arena_.alloc(layer_bytes));
-    auto& args = next->fixed_;
-    args.layers = next->device_layers_;
-    args.embedding = embedding.data;
-    args.head = head.data;
-    args.final_norm = weights.final_norm().ptr<float>();
-    args.projection = static_cast<float*>(next->arena_.alloc(projection_bytes));
-    args.activation = next->arena_.alloc(act_bytes);
-    args.partials = static_cast<float*>(next->arena_.alloc(partial_bytes));
-    args.barrier = static_cast<unsigned*>(next->arena_.alloc(sizeof(unsigned)));
-    auto* rope = static_cast<float*>(next->arena_.alloc(rope_bytes));
-    args.rope = rope;
-    args.eps = d.rms_norm_eps;
-    FUSIONRT_CUDA_CHECK(cudaMemsetAsync(args.barrier, 0, sizeof(unsigned), ctx.stream()));
-    prepare_megakernel_rope(next->kernel_, ctx.stream(), rope, d.max_seq_len, d.rope_theta);
+    next->workspace_ = *workspace;
+    next->kv_ = spec.kv;
+    next->context_ = spec.context;
+    next->rope_theta_ = d.rope_theta;
+    next->fixed_.embedding = embedding.data;
+    next->fixed_.head = head.data;
+    next->fixed_.final_norm = weights.final_norm().ptr<float>();
+    next->fixed_.eps = d.rms_norm_eps;
+    if (!next->allocate_workspace(ctx, sessions)) return {};
     return next;
 }
 
+bool CudaMegakernel::allocate_workspace(CudaContext& ctx, const CudaSessionManager& sessions) {
+    if (sessions.num_slots() != 1 || !workspace_fits(ctx, sessions, workspace_.bytes)) return false;
+    try {
+        arena_.init(workspace_.bytes);
+    } catch (const std::runtime_error& error) {
+        const auto status = cuCtxSynchronize();
+        if (status != CUDA_SUCCESS) throw JitDeviceError(status, "megakernel workspace initialization");
+        std::clog << "Megakernel workspace unavailable: " << error.what() << '\n';
+        release_workspace();
+        return false;
+    }
+    auto args = fixed_;
+    auto* layers = static_cast<MegakernelLayer*>(arena_.alloc(workspace_.layers));
+    args.layers = layers;
+    args.projection = static_cast<float*>(arena_.alloc(workspace_.projection));
+    args.activation = arena_.alloc(workspace_.activation);
+    args.partials = static_cast<float*>(arena_.alloc(workspace_.partials));
+    args.barrier = static_cast<unsigned*>(arena_.alloc(sizeof(unsigned)));
+    auto* rope = static_cast<float*>(arena_.alloc(workspace_.rope));
+    args.rope = rope;
+    const auto launched = prepare_megakernel_rope(kernel_, ctx.stream(), rope, context_, rope_theta_);
+    if (launched != CUDA_SUCCESS) {
+        if (!jit_launch_rejected(launched)) throw JitDeviceError(launched, "megakernel RoPE launch");
+        release_workspace();
+        return false;
+    }
+    const auto synced = cuStreamSynchronize(ctx.stream());
+    if (synced != CUDA_SUCCESS) throw JitDeviceError(synced, "megakernel RoPE initialization");
+    fixed_ = args;
+    device_layers_ = layers;
+    return true;
+}
+
 bool CudaMegakernel::bind(CudaContext& ctx, const CudaSessionManager& sessions) {
-    if (sessions.num_slots() != 1 || sessions.kv().size() != layers_.size()) return false;
+    if (sessions.num_slots() != 1) {
+        release_workspace();
+        return false;
+    }
+    if (disabled_ || sessions.kv().size() != layers_.size()) return false;
     if (bound_) return true;
     for (size_t i = 0; i < layers_.size(); ++i) {
         const auto& cache = sessions.kv()[i];
         if (!cache.pages || cache.latent || cache.dtype != kv_) return false;
         layers_[i].pages = cache.pages;
     }
-    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(device_layers_, layers_.data(), layers_.size() * sizeof(MegakernelLayer),
+    if (!arena_.capacity() && !allocate_workspace(ctx, sessions)) return false;
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(device_layers_, layers_.data(), workspace_.layers,
                                         cudaMemcpyHostToDevice, ctx.stream()));
     bound_ = true;
     return true;
@@ -132,6 +165,17 @@ void CudaMegakernel::invalidate() {
     graph_.reset();
     graph_mode_ = -1;
     bound_ = false;
+}
+
+void CudaMegakernel::release_workspace() {
+    invalidate();
+    arena_.release();
+    device_layers_ = nullptr;
+    fixed_.layers = nullptr;
+    fixed_.projection = fixed_.partials = nullptr;
+    fixed_.activation = nullptr;
+    fixed_.barrier = nullptr;
+    fixed_.rope = nullptr;
 }
 
 MegakernelStep CudaMegakernel::step(float* hidden, float* logits, int* token, int* pos, int* length,
@@ -148,12 +192,19 @@ MegakernelStep CudaMegakernel::step(float* hidden, float* logits, int* token, in
     return args;
 }
 
-void CudaMegakernel::launch(CudaContext& ctx, const MegakernelStep& args) const {
-    launch_megakernel(kernel_, ctx.stream(), args);
+bool CudaMegakernel::launch(CudaContext& ctx, const MegakernelStep& args) {
+    if (disabled_) return false;
+    const auto status = launch_megakernel(kernel_, ctx.stream(), args);
+    if (status == CUDA_SUCCESS) return true;
+    if (!jit_launch_rejected(status)) throw JitDeviceError(status, "cooperative megakernel launch");
+    disabled_ = true;
+    require_eager_jit_fallback(status, ctx.stream());
+    return false;
 }
 
-bool CudaMegakernel::decode(CudaContext& ctx, const CudaSessionManager& sessions, const MegakernelStep& args,
-                            int pos, int kv_end, bool graph) {
+CudaMegakernel::DecodeResult CudaMegakernel::decode(CudaContext& ctx, const CudaSessionManager& sessions,
+                                                  const MegakernelStep& args, int pos, int kv_end, bool graph) {
+    if (disabled_ || pos < 0 || pos >= context_) return DecodeResult::rejected;
     if (graph && !graph_unsupported_ && graph_mode_ != args.greedy) {
         // The headroom check may reclaim its argument. Leave the previous
         // executable intact until capture has produced its replacement.
@@ -167,7 +218,12 @@ bool CudaMegakernel::decode(CudaContext& ctx, const CudaSessionManager& sessions
             try {
                 graph_.capture(ctx.stream(), [&] { launch(ctx, args); });
                 graph_mode_ = args.greedy;
+            } catch (const JitCaptureRejected&) {
+                require_jit_stream_healthy(ctx.stream(), "cooperative megakernel capture");
+                release_workspace();
+                return DecodeResult::rejected;
             } catch (const std::runtime_error& error) {
+                require_jit_stream_healthy(ctx.stream(), "cooperative megakernel capture");
                 graph_unsupported_ = true;
                 std::clog << "Megakernel Graph capture failed, using cooperative launch: " << error.what() << '\n';
             }
@@ -175,10 +231,11 @@ bool CudaMegakernel::decode(CudaContext& ctx, const CudaSessionManager& sessions
     }
     if (graph && graph_mode_ == args.greedy && graph_.valid()) {
         graph_.launch(ctx.stream());
-        return true;
+        return DecodeResult::graph;
     }
-    launch(ctx, args);
-    return false;
+    if (launch(ctx, args)) return DecodeResult::eager;
+    release_workspace();
+    return DecodeResult::rejected;
 }
 
 } // namespace fusionrt

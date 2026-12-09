@@ -3,6 +3,8 @@
 #include "fusionrt/types.h"
 #include <cuda.h>
 #include <array>
+#include <cstddef>
+#include <optional>
 #include <string>
 
 namespace fusionrt {
@@ -16,9 +18,14 @@ inline constexpr int mega_max_splits = 128;
 struct MegakernelSpec {
     int hidden, intermediate, heads, kv_heads, layers, vocab;
     DType embedding, head, kv;
+    int context = 0;
     int threads = 128;
     int sm_count = 0;
     std::array<unsigned, 7> matrix_types{};
+};
+
+struct MegakernelWorkspace {
+    size_t layers, projection, activation, partials, rope, bytes;
 };
 
 struct MegakernelMatrix {
@@ -51,10 +58,11 @@ struct Megakernel {
 };
 
 bool megakernel_weight(DType type);
+std::optional<MegakernelWorkspace> megakernel_workspace(const MegakernelSpec&);
 std::string megakernel_source(const MegakernelSpec&);
 Megakernel prewarm_megakernel(CudaContext&, const MegakernelSpec&);
-void launch_megakernel(const Megakernel&, CUstream, MegakernelStep);
-void prepare_megakernel_rope(const Megakernel&, CUstream, float* table, int context, float theta);
+CUresult launch_megakernel(const Megakernel&, CUstream, MegakernelStep);
+CUresult prepare_megakernel_rope(const Megakernel&, CUstream, float* table, int context, float theta);
 
 } // namespace cuda_jit
 } // namespace fusionrt

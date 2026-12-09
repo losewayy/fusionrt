@@ -620,16 +620,22 @@ void CudaGraphExec::capture(cudaStream_t stream, const std::function<void()>& fn
     CudaGraphExec next;
     next.context_ = context;
     const std::lock_guard capture_guard(cuda_graph_submission_mutex());
+    const auto end_capture = [stream](cudaGraph_t* graph) {
+        const auto status = cudaStreamEndCapture(stream, graph);
+        if (status == cudaErrorStreamCaptureInvalidated && cudaPeekAtLastError() == status)
+            (void)cudaGetLastError(); // Do not carry a discarded capture's error into eager fallback.
+        return status;
+    };
     FUSIONRT_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
     try {
         fn();
     } catch (...) {
         cudaGraph_t aborted = nullptr;
-        cudaStreamEndCapture(stream, &aborted);
+        (void)end_capture(&aborted);
         if (aborted) cudaGraphDestroy(aborted);
         throw;
     }
-    FUSIONRT_CUDA_CHECK(cudaStreamEndCapture(stream, &next.graph_));
+    FUSIONRT_CUDA_CHECK(end_capture(&next.graph_));
     FUSIONRT_CUDA_CHECK(instantiate_(&next.exec_, next.graph_));
     std::swap(context_, next.context_);
     std::swap(graph_, next.graph_);
@@ -807,6 +813,8 @@ void CudaContext::release_device_resources() noexcept {
 
 #ifdef FUSIONRT_HAS_NVRTC
 cuda_jit::NvrtcJitCache* CudaContext::nvrtc_jit_cache() {
+    static std::mutex creation_mutex;
+    const std::lock_guard lock(creation_mutex);
     if (nvrtc_jit_disabled_ || info_.sm_major < 8) return nullptr;
     if (!nvrtc_jit_cache_) {
         try {

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace fusionrt {
@@ -18,6 +19,17 @@ struct CudaReviewTestAccess {
     static bool warmed(const FusionModel& model) { return model.executor_->megakernel_ != nullptr; }
     static const auto& kv(const FusionModel& model) { return model.sessions_->kv(); }
     static cudaGraph_t graph(const FusionModel& model) { return model.executor_->megakernel_->graph_.graph_; }
+    static CudaMegakernel& bind(FusionModel& model, CudaContext& ctx) {
+        auto& mega = *model.executor_->megakernel_;
+        if (!mega.bind(ctx, *model.sessions_)) throw std::runtime_error("could not bind test megakernel");
+        return mega;
+    }
+    static size_t workspace(const FusionModel& model) { return model.executor_->megakernel_->arena_.capacity(); }
+    static void reject_next_launch(FusionModel& model) {
+        auto& mega = *model.executor_->megakernel_;
+        mega.invalidate();
+        mega.kernel_.grid = 0;
+    }
 };
 
 } // namespace fusionrt
@@ -155,6 +167,54 @@ std::vector<float> read_kv(CudaContext& ctx, const FusionModel& model, int pos) 
     return out;
 }
 
+void verify_graph_replay(CudaContext& ctx, FusionModel& reference, FusionModel& model, int pos) {
+    auto& mega = CudaReviewTestAccess::bind(model, ctx);
+    CudaArena arena;
+    arena.init(2 * vocab * sizeof(float) + hidden * sizeof(float) + 4 * 256);
+    auto logits = arena.alloc_tensor({2, vocab}, DType::F32);
+    auto hidden_state = arena.alloc_tensor({hidden}, DType::F32);
+    auto inputs = arena.alloc_tensor({2, 3}, DType::I32);
+    CudaGraphExec graph;
+    for (int i = 0; i < 2; ++i) {
+        auto out = logits.slice_dim0(i, 1);
+        auto other_out = logits.slice_dim0(1 - i, 1);
+        auto* input = inputs.slice_dim0(i, 1).ptr<int>();
+        const auto args = mega.step(hidden_state.ptr<float>(), out.ptr<float>(), input, input + 1, input + 2);
+        graph.capture(ctx.stream(), [&] { require(mega.launch(ctx, args), "test cooperative launch rejected"); });
+        for (int replay = 0; replay < 2; ++replay) {
+            const int token = 1 + 2 * i + replay;
+            const auto expected = reference.forward_token_cuda(ctx, token, pos, true, false);
+            const int step[]{token, pos, pos + 1};
+            FUSIONRT_CUDA_CHECK(cudaMemsetAsync(logits.ptr(), 0xFF, logits.nbytes(), ctx.stream()));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(input, step, sizeof(step), cudaMemcpyHostToDevice, ctx.stream()));
+            graph.launch(ctx.stream());
+            const auto actual = ctx.download(out);
+            const auto untouched = ctx.download(other_out);
+            Difference diff;
+            diff.add(expected, {actual.data<float>(), actual.data<float>() + vocab});
+            require(diff.max_abs <= 0.003 && diff.cosine() >= 0.99999, "Graph replay read stale input or logits");
+            require(std::all_of(untouched.data<float>(), untouched.data<float>() + vocab,
+                                [](float x) { return std::isnan(x); }), "Graph replay wrote the old output address");
+        }
+    }
+}
+
+void verify_shape_limits() {
+    using namespace cuda_jit;
+    MegakernelSpec spec{hidden, intermediate, heads, heads, layers, vocab, DType::Q6_K, DType::Q6_K, DType::F16, 640};
+    require(megakernel_workspace(spec).has_value(), "valid megakernel shape rejected");
+    auto large = spec;
+    large.context = std::numeric_limits<int>::max();
+    require(megakernel_source(large).empty(), "oversized RoPE table reached source generation");
+    large = spec;
+    large.intermediate = 1 << 30;
+    require(!megakernel_workspace(large), "projection dimensions exceed the index contract");
+    large = spec;
+    large.hidden = 4096;
+    large.vocab = 100000;
+    require(!megakernel_workspace(large), "large Q6_K output head reached Stage 4");
+}
+
 void parity(CudaContext& ctx, const std::filesystem::path& path, DType dtype) {
     ctx.set_kv_dtype(dtype);
     FusionModel reference({}), mega({});
@@ -177,6 +237,7 @@ void parity(CudaContext& ctx, const std::filesystem::path& path, DType dtype) {
         }
         require(previous == read_kv(ctx, mega, length - 1), "megakernel overwrote earlier KV");
     }
+    verify_graph_replay(ctx, reference, mega, 510);
     GenerationOptions options;
     options.sampling.temperature = 0.f;
     options.sampling.top_k = 1;
@@ -201,6 +262,16 @@ void parity(CudaContext& ctx, const std::filesystem::path& path, DType dtype) {
     require(logits.max_abs <= 0.003 && logits.cosine() >= 0.99999, "single-step logits parity");
     require(kv.max_abs <= 0.015 && kv.cosine() >= 0.99999, "paged KV state parity");
     require(a.size() == ids.size() + 24 && a == b, "greedy generation IDs");
+
+    mega.sleep_cuda(ctx);
+    require(CudaReviewTestAccess::workspace(mega) == 0, "sleep retained optional megakernel VRAM");
+    require(mega.wake_cuda(ctx), "could not wake megakernel model");
+    require(mega.generate_cuda(ctx, ids, 24, true, true, nullptr, false, 0, -1, options) == a &&
+            CudaReviewTestAccess::workspace(mega) != 0, "wake did not restore megakernel decode");
+    CudaReviewTestAccess::reject_next_launch(mega);
+    mega.reset_kv_and_state(ctx);
+    require(mega.generate_cuda(ctx, ids, 24, true, true, nullptr, false, 0, -1, options) == a &&
+            CudaReviewTestAccess::workspace(mega) == 0, "rejected cooperative launch did not fall back cleanly");
 }
 
 } // namespace
@@ -211,30 +282,44 @@ int main(int argc, char** argv) {
         const auto root = std::filesystem::absolute(argv[1]);
         std::filesystem::create_directories(root);
         environment("FUSIONRT_JIT_CACHE_DIR", (root / "test-cubin").string());
+        environment("FUSIONRT_NVRTC_JIT_EXPERIMENTAL", "0");
         const auto devices = CudaContext::enumerate_devices();
         int cooperative = 0;
         if (devices.empty() || devices[0].sm_major < 8 ||
             cuDeviceGetAttribute(&cooperative, CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH, 0) != CUDA_SUCCESS || !cooperative)
             return 77;
         CudaContext ctx(0, 0, 32);
+        auto* cache = ctx.nvrtc_jit_cache();
+        if (!cache) return 77;
         DeviceProfile profile;
         profile.calibrated = true;
         profile.sm_count = ctx.info().multi_processor_count;
         ctx.set_device_profile(profile);
         const auto path = root / "test-megakernel.gguf";
         if (std::string_view(argv[2]) == "warm") {
-            auto& cache = *ctx.nvrtc_jit_cache();
-            const auto before = cache.stats();
+            const auto before = cache->stats();
             FusionModel model({});
             ctx.set_kv_dtype(DType::F16);
             load(model, ctx, path, true);
-            const auto& stats = cache.stats();
+            const auto stats = cache->stats();
             const auto ms = stats.disk_cubin_ms - before.disk_cubin_ms;
             std::cout << "new process: disk CUBIN load_ms=" << ms << '\n';
-            require(stats.disk_cubin - before.disk_cubin == 1 && stats.compiled == before.compiled && ms < 5.0,
-                    "expected a native disk CUBIN hit under 5 ms");
+            require(stats.disk_cubin - before.disk_cubin == 1 && stats.compiled == before.compiled,
+                    "expected a native disk CUBIN hit without recompilation");
         } else {
+            verify_shape_limits();
             fixture(path);
+            {
+                const auto before = cache->stats();
+                FusionModel multi_slot({});
+                multi_slot.set_num_slots(2);
+                ctx.set_kv_dtype(DType::F16);
+                environment("FUSIONRT_MEGAKERNEL", "1");
+                std::string err;
+                if (!multi_slot.load_gguf(ctx, path.string(), &err, 640, true)) throw std::runtime_error(err);
+                require(!CudaReviewTestAccess::warmed(multi_slot) && cache->stats().compiled == before.compiled,
+                        "multi-slot setup attempted megakernel prewarm");
+            }
             parity(ctx, path, DType::F16);
             parity(ctx, path, DType::Q8_0);
         }

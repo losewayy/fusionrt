@@ -116,20 +116,57 @@ DecodeKernel prewarm_decode(CudaContext& ctx, DecodeSpec s) {
     const auto sig = signature(fixed);
     const auto source = decode_source(fixed);
     const auto profile = profile_key(ctx);
-    const auto function = cache->prewarm({sig, source, "fusionrt_decode", profile});
+    const auto function = cache->prewarm({sig, source, "fusionrt_decode", profile}, ctx.stream());
     if (!function) return {};
     const auto device = ctx.activate();
     int active = 0;
     if (cuOccupancyMaxActiveBlocksPerMultiprocessor(&active, function, fixed.warps * 32, scratch) != CUDA_SUCCESS ||
         active <= 0) return {};
-    return {fixed, function, grid, scratch};
+    return {fixed, function, grid, scratch, std::make_shared<DecodeRejection>()};
 }
 
-void launch_decode(const DecodeKernel& kernel, CUstream stream, DecodeArguments args) {
+CUresult launch_decode(const DecodeKernel& kernel, CUstream stream, DecodeArguments args) {
     void* argv[]{&args.input, &args.weight, &args.output, &args.residual, &args.norm, &args.residual_out,
                  &args.epsilon, &args.secondary_weight, &args.secondary_out, &args.test_q8};
-    FUSIONRT_CU_CHECK(cuLaunchKernel(kernel.function, kernel.grid, 1, 1, kernel.spec.warps * 32, 1, 1,
-                                    kernel.shared, stream, argv, nullptr));
+    return cuLaunchKernel(kernel.function, kernel.grid, 1, 1, kernel.spec.warps * 32, 1, 1,
+                          kernel.shared, stream, argv, nullptr);
+}
+
+JitDeviceError::JitDeviceError(CUresult status, const char* operation) {
+    const char* name = nullptr;
+    (void)cuGetErrorName(status, &name);
+    message_ = std::string(operation) + ": " + (name ? name : std::to_string(static_cast<int>(status)));
+}
+
+bool jit_launch_rejected(CUresult status) {
+    switch (status) {
+    case CUDA_ERROR_INVALID_VALUE:
+    case CUDA_ERROR_INVALID_HANDLE:
+    case CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES:
+    case CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE:
+    case CUDA_ERROR_NOT_SUPPORTED:
+    case CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED:
+    case CUDA_ERROR_STREAM_CAPTURE_INVALIDATED:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void require_jit_stream_healthy(CUstream stream, const char* operation) {
+    const auto status = cuStreamQuery(stream);
+    if (status != CUDA_SUCCESS && status != CUDA_ERROR_NOT_READY) throw JitDeviceError(status, operation);
+}
+
+void require_eager_jit_fallback(CUresult rejected, CUstream stream) {
+    CUstreamCaptureStatus capture{};
+    const auto status = cuStreamIsCapturing(stream, &capture);
+    if (status != CUDA_SUCCESS) throw JitDeviceError(status, "query JIT stream capture");
+    if (capture != CU_STREAM_CAPTURE_STATUS_NONE) {
+        // Unwind to CudaGraphExec; nothing may be retried until it ends capture.
+        throw JitCaptureRejected(JitDeviceError(rejected, "CUDA JIT launch rejected during capture").what());
+    }
+    require_jit_stream_healthy(stream, "CUDA JIT eager fallback");
 }
 
 } // namespace fusionrt::cuda_jit

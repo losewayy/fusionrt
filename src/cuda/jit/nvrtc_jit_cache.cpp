@@ -8,6 +8,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <iostream>
 #include <stdexcept>
@@ -17,8 +18,18 @@ namespace fusionrt::cuda_jit {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-constexpr std::string_view options_signature = "--std=c++17;fmad=true;ftz=false;prec-div=true;prec-sqrt=true";
+constexpr std::array compile_options{"--std=c++17", "--fmad=true", "--ftz=false", "--prec-div=true", "--prec-sqrt=true"};
 constexpr std::string_view schema = "fusionrt-nvrtc-module-v1";
+
+const std::string options_signature = [] {
+    // Preserve the on-disk key for the existing options.
+    std::string signature(compile_options.front());
+    for (size_t i = 1; i < compile_options.size(); ++i) {
+        signature += ';';
+        signature += std::string_view(compile_options[i]).substr(2);
+    }
+    return signature;
+}();
 
 double elapsed_ms(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -41,8 +52,9 @@ Compilation compile(const Program& request, int arch, ImageKind kind) {
     } cleanup{program};
     const std::string gpu = (kind == ImageKind::cubin ? "--gpu-architecture=sm_" : "--gpu-architecture=compute_") +
                             std::to_string(arch);
-    const char* options[]{gpu.c_str(), "--std=c++17", "--fmad=true", "--ftz=false", "--prec-div=true", "--prec-sqrt=true"};
-    status = nvrtcCompileProgram(program, static_cast<int>(std::size(options)), options);
+    std::array<const char*, 1 + compile_options.size()> options{gpu.c_str()};
+    std::copy(compile_options.begin(), compile_options.end(), options.begin() + 1);
+    status = nvrtcCompileProgram(program, static_cast<int>(options.size()), options.data());
     if (status != NVRTC_SUCCESS) {
         if (status != NVRTC_ERROR_INVALID_OPTION) {
             size_t bytes = 0;
@@ -74,16 +86,19 @@ CUresult finalize(CUfunction function) {
     static const auto load = [] {
         void* address = nullptr;
         CUdriverProcAddressQueryResult query{};
-        if (cuGetProcAddress("cuFuncLoad", &address, 13000, CU_GET_PROC_ADDRESS_DEFAULT, &query) != CUDA_SUCCESS)
+        if (cuGetProcAddress("cuFuncLoad", &address, 12040, CU_GET_PROC_ADDRESS_DEFAULT, &query) != CUDA_SUCCESS ||
+            query != CU_GET_PROC_ADDRESS_SUCCESS || !address)
             return static_cast<Load>(nullptr);
         return reinterpret_cast<Load>(address);
     }();
     if (load) return load(function);
-    // Older drivers may not support separate lazy function finalization.
-    CUmoduleLoadingMode mode{};
-    if (cuModuleGetLoadingMode(&mode) == CUDA_SUCCESS && mode == CU_MODULE_EAGER_LOADING)
-        return CUDA_SUCCESS;
-    return CUDA_ERROR_NOT_SUPPORTED;
+    // On older drivers cuModuleGetFunction, called outside capture, loads the kernel.
+    return CUDA_SUCCESS;
+}
+
+bool outside_capture(CUstream stream) {
+    CUstreamCaptureStatus state{};
+    return cuStreamIsCapturing(stream, &state) == CUDA_SUCCESS && state == CU_STREAM_CAPTURE_STATUS_NONE;
 }
 
 int virtual_arch(int sm) {
@@ -114,8 +129,13 @@ NvrtcJitCache::NvrtcJitCache(CUcontext context, int sm, std::filesystem::path ro
 
 NvrtcJitCache::~NvrtcJitCache() {
     const CudaDeviceGuard guard(context_, std::nothrow);
-    for (const auto& [key, module] : entries_)
-        if (module.module) (void)cuModuleUnload(module.module);
+    for (const auto& [key, entry] : entries_)
+        if (entry.loaded.module) (void)cuModuleUnload(entry.loaded.module);
+}
+
+CacheStats NvrtcJitCache::stats() const {
+    const std::lock_guard lock(mutex_);
+    return stats_;
 }
 
 Digest NvrtcJitCache::key(const Program& program) const {
@@ -139,15 +159,24 @@ Digest NvrtcJitCache::key(const Program& program) const {
     return sha256(fields);
 }
 
-CUfunction NvrtcJitCache::prewarm(const Program& request) {
+CUfunction NvrtcJitCache::prewarm(const Program& request, CUstream stream) {
     const CudaDeviceGuard guard(context_);
-    const std::lock_guard capture_guard(cuda_graph_submission_mutex());
+    // Do not wait on a key or the submission mutex from within a capture body.
+    if (!outside_capture(stream)) return nullptr;
     const auto digest = key(request);
-    if (const auto existing = entries_.find(digest); existing != entries_.end()) return existing->second.function;
-
-    auto& slot = entries_.try_emplace(digest).first->second;
+    auto& state = [&]() -> Entry& {
+        const std::lock_guard lock(mutex_);
+        return entries_.try_emplace(digest).first->second;
+    }();
+    const std::lock_guard key_lock(state.mutex);
+    if (!outside_capture(stream)) return nullptr;
+    auto& slot = state.loaded;
+    if (slot.function) return slot.function;
     const auto entry = std::string(request.entry);
     const auto load = [&](const Image& image) {
+        if (!outside_capture(stream)) return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+        const std::lock_guard capture_guard(cuda_graph_submission_mutex());
+        if (!outside_capture(stream)) return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
         Module next;
         auto status = cuModuleLoadDataEx(&next.module, image.bytes.data(), 0, nullptr, nullptr);
         if (status == CUDA_SUCCESS) status = cuModuleGetFunction(&next.function, next.module, entry.c_str());
@@ -159,7 +188,10 @@ CUfunction NvrtcJitCache::prewarm(const Program& request) {
     const auto from_disk = [&](ImageKind kind) {
         const auto start = Clock::now();
         const auto image = read_artifact(root_, digest, kind);
-        if (!image || load(*image) != CUDA_SUCCESS) return false;
+        if (!image) return CUDA_ERROR_NOT_FOUND;
+        const auto status = load(*image);
+        if (status != CUDA_SUCCESS) return status;
+        const std::lock_guard lock(mutex_);
         if (kind == ImageKind::cubin) {
             ++stats_.disk_cubin;
             stats_.disk_cubin_ms += elapsed_ms(start);
@@ -167,16 +199,25 @@ CUfunction NvrtcJitCache::prewarm(const Program& request) {
             ++stats_.disk_ptx;
             stats_.disk_ptx_ms += elapsed_ms(start);
         }
-        return true;
+        return CUDA_SUCCESS;
     };
     const auto compile_image = [&](int arch, ImageKind kind) {
         const auto start = Clock::now();
         auto result = compile(request, arch, kind);
+        const std::lock_guard lock(mutex_);
         stats_.compile_ms += elapsed_ms(start);
         ++stats_.compiled;
         return result;
     };
-    if (from_disk(ImageKind::cubin) || (!request.native_only && from_disk(ImageKind::ptx))) return slot.function;
+    const auto stop = [](CUresult status) {
+        return status == CUDA_ERROR_OUT_OF_MEMORY || status == CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+    };
+    const auto cubin = from_disk(ImageKind::cubin);
+    if (cubin == CUDA_SUCCESS || stop(cubin)) return slot.function;
+    if (!request.native_only) {
+        const auto ptx = from_disk(ImageKind::ptx);
+        if (ptx == CUDA_SUCCESS || stop(ptx)) return slot.function;
+    }
     auto native = compile_image(sm_, ImageKind::cubin);
     auto status = CUDA_SUCCESS;
     if (!native.image.bytes.empty()) {
@@ -192,13 +233,20 @@ CUfunction NvrtcJitCache::prewarm(const Program& request) {
     if (unsupported && !request.native_only) {
         if (const int arch = virtual_arch(sm_); arch >= 80) {
             auto ptx = compile_image(arch, ImageKind::ptx);
-            if (!ptx.image.bytes.empty() && load(ptx.image) == CUDA_SUCCESS) {
-                write_artifact(root_, digest, ptx.image);
-                return slot.function;
+            if (!ptx.image.bytes.empty()) {
+                status = load(ptx.image);
+                if (status == CUDA_SUCCESS) {
+                    write_artifact(root_, digest, ptx.image);
+                    return slot.function;
+                }
             }
         }
     }
-    ++stats_.failed;
+    // Leave unsuccessful entries retryable (in particular transient Driver/NVRTC OOM).
+    {
+        const std::lock_guard lock(mutex_);
+        ++stats_.failed;
+    }
     std::clog << "NVRTC JIT fallback: " << request.signature << " nvrtc=" << nvrtcGetErrorString(native.status)
               << " driver=" << static_cast<int>(status) << '\n';
     return nullptr;

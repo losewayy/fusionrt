@@ -4,6 +4,7 @@
 
 #include <cuda.h>
 #include <map>
+#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -35,14 +36,18 @@ public:
     NvrtcJitCache(const NvrtcJitCache&) = delete;
     NvrtcJitCache& operator=(const NvrtcJitCache&) = delete;
 
-    CUfunction prewarm(const Program&);
+    CUfunction prewarm(const Program&, CUstream);
     Digest key(const Program&) const;
-    const CacheStats& stats() const { return stats_; }
+    CacheStats stats() const;
 
 private:
     struct Module {
         CUmodule module = nullptr;
         CUfunction function = nullptr;
+    };
+    struct Entry {
+        std::mutex mutex;
+        Module loaded;
     };
     CUcontext context_;
     int sm_;
@@ -51,7 +56,8 @@ private:
     int nvrtc_minor_ = 0;
     std::string driver_build_;
     std::filesystem::path root_;
-    std::map<Digest, Module> entries_;
+    mutable std::mutex mutex_;
+    std::map<Digest, Entry> entries_;
     CacheStats stats_;
 };
 

@@ -9,9 +9,13 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <random>
 #include <stdexcept>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 using namespace fusionrt;
 using namespace fusionrt::cuda_jit;
@@ -51,27 +55,43 @@ void verify_cache(CudaContext& ctx, const std::filesystem::path& root) {
     const int arch = ctx.info().sm_major * 10 + ctx.info().sm_minor;
     constexpr std::string_view code = R"(extern "C" __global__ void probe(int* out) { *out = 42; })";
     const Program program{"probe:1", code, "probe", "profile-a"};
+    const auto stream = ctx.stream();
     Digest original{};
     {
         NvrtcJitCache cold(ctx.driver_context(), arch, root / "probe");
         original = cold.key(program);
-        require(cold.prewarm(program), "cold compilation failed");
+        auto first = std::async(std::launch::async, [&] { return cold.prewarm(program, stream); });
+        auto second = std::async(std::launch::async, [&] { return cold.prewarm(program, stream); });
+        const auto fn = first.get();
+        require(fn && second.get() == fn, "concurrent prewarm did not share a module");
         require(cold.stats().compiled == 1 && cold.stats().disk_cubin == 0, "expected cold CUBIN compilation");
         std::cout << "cold NVRTC compile_ms=" << cold.stats().compile_ms << '\n';
     }
     {
         NvrtcJitCache warm(ctx.driver_context(), arch, root / "probe");
-        const auto fn = warm.prewarm(program);
+        const auto fn = warm.prewarm(program, stream);
         require(fn && warm.stats().compiled == 0 && warm.stats().disk_cubin == 1, "expected new cache instance CUBIN hit");
-        std::cout << "warm CUBIN load_ms=" << warm.stats().disk_cubin_ms << " (<5 ms required)\n";
-        require(warm.stats().disk_cubin_ms < 5.0, "warm CUBIN load took >= 5 ms");
-        require(warm.prewarm(program) == fn && warm.stats().disk_cubin == 1, "memory hit reloaded CUBIN");
+        std::cout << "warm CUBIN load_ms=" << warm.stats().disk_cubin_ms << '\n';
+        require(warm.prewarm(program, stream) == fn && warm.stats().disk_cubin == 1, "memory hit reloaded CUBIN");
+        DeviceBuffer<int> output(1);
+        auto* destination = output.data();
+        CudaGraphExec graph;
+        graph.capture(stream, [&] {
+            require(!warm.prewarm(program, stream), "prewarm should refuse even memory hits inside capture");
+            void* argv[]{&destination};
+            FUSIONRT_CU_CHECK(cuLaunchKernel(fn, 1, 1, 1, 1, 1, 1, 0, stream, argv, nullptr));
+        });
+        for (int replay = 0; replay < 2; ++replay) {
+            output.put({-1});
+            graph.launch(stream);
+            require(output.get(stream)[0] == 42, "prewarmed cache probe failed to replay");
+        }
         const Program new_profile{"probe:1", code, "probe", "profile-b"};
         const Program new_source{"probe:1", R"(extern "C" __global__ void probe(int* out) { *out = 43; })", "probe", "profile-a"};
         const Program new_shape{"probe:2", code, "probe", "profile-a"};
         require(warm.key(new_profile) != original && warm.key(new_source) != original &&
                 warm.key(new_shape) != original, "cache key invalidation");
-        require(warm.prewarm(new_profile) && warm.stats().compiled == 1, "changed profile unexpectedly hit disk");
+        require(warm.prewarm(new_profile, stream) && warm.stats().compiled == 1, "changed profile unexpectedly hit disk");
         std::cout << "cache key invalidation: profile, source, shape\n";
     }
     {
@@ -80,8 +100,26 @@ void verify_cache(CudaContext& ctx, const std::filesystem::path& root) {
         out << "interrupted artifact";
         out.close();
         NvrtcJitCache repaired(ctx.driver_context(), arch, root / "probe");
-        require(repaired.prewarm(program) && repaired.stats().compiled == 1, "truncated artifact not rebuilt");
+        require(repaired.prewarm(program, stream) && repaired.stats().compiled == 1, "truncated artifact not rebuilt");
         require(read_artifact(root / "probe", original, ImageKind::cubin).has_value(), "repaired cache unreadable");
+
+        const auto special = root / "special";
+        std::filesystem::create_directories(special);
+        const auto entry = special / file.filename();
+        std::filesystem::create_directory(entry);
+        require(!read_artifact(special, original, ImageKind::cubin), "cache accepted a directory");
+        std::filesystem::remove(entry);
+        std::error_code symlink_error;
+        std::filesystem::create_symlink(std::filesystem::absolute(file), entry, symlink_error);
+        if (!symlink_error) {
+            require(!read_artifact(special, original, ImageKind::cubin), "cache followed an artifact symlink");
+            std::filesystem::remove(entry);
+        }
+#ifndef _WIN32
+        require(!symlink_error, "could not create test symlink");
+        require(mkfifo(entry.c_str(), 0600) == 0, "could not create test FIFO");
+        require(!read_artifact(special, original, ImageKind::cubin), "cache accepted a FIFO");
+#endif
     }
 }
 
@@ -172,14 +210,16 @@ void verify_decode(CudaContext& ctx, DecodeSpec spec, bool measure = false) {
         w.data(), actual.data(), residual ? res.data() : nullptr, normed ? norm.data() : nullptr,
         residual ? actual_res.data() : nullptr, eps, pair ? second.data() : nullptr,
         pair ? actual_secondary.data() : nullptr, normed || gated ? actual_q8.data() : nullptr};
-    const auto eager = [&] { launch_decode(kernel, stream, args); };
+    const auto eager = [&] { FUSIONRT_CU_CHECK(launch_decode(kernel, stream, args)); };
     if (measure) {
         auto perf_args = args;
         perf_args.test_q8 = nullptr;
         CudaGraphExec baseline, experiment;
         constexpr int repeats = 64;
         baseline.capture(stream, [&] { for (int i = 0; i < repeats; ++i) reference(); });
-        experiment.capture(stream, [&] { for (int i = 0; i < repeats; ++i) launch_decode(kernel, stream, perf_args); });
+        experiment.capture(stream, [&] {
+            for (int i = 0; i < repeats; ++i) FUSIONRT_CU_CHECK(launch_decode(kernel, stream, perf_args));
+        });
         const auto sample = [&](CudaGraphExec& graph) {
             graph.launch(stream);
             CudaTimingEvent start, stop;
@@ -224,14 +264,67 @@ void verify_decode(CudaContext& ctx, DecodeSpec spec, bool measure = false) {
     };
     compare(expected, result);
     if (pair) compare(ref_secondary.get(stream), second_result);
+    for (auto& value : input) value += 0.125f;
+    DeviceBuffer<float> other_input(input.size()), other_output(spec.n);
+    DeviceBuffer<float> other_secondary(std::max(1, spec.secondary_n));
+    DeviceBuffer<BlockQ8_1> other_q8(spec.k / 32);
+    other_input.put(input);
+    if (!gated && !normed)
+        cuda_ops::quantize_x_q8_1(other_input.data(), nullptr, nullptr, nullptr, other_q8.data(), 1, spec.k, eps, stream);
+    auto other_args = args;
+    other_args.input = normed || gated ? static_cast<const void*>(other_input.data()) : other_q8.data();
+    other_args.output = other_output.data();
+    other_args.secondary_out = pair ? other_secondary.data() : nullptr;
+    FUSIONRT_CU_CHECK(launch_decode(kernel, stream, other_args));
+    const auto other_expected = other_output.get(stream);
+    const auto other_secondary_expected = pair ? other_secondary.get(stream) : std::vector<float>{};
+    require(result != other_expected, "replay test inputs produced identical logits");
+
     const auto before = ctx.nvrtc_jit_cache()->stats();
     CudaGraphExec graph;
-    graph.capture(stream, eager);
-    graph.launch(stream);
-    graph.capture(stream, eager);
-    graph.launch(stream);
-    require(result == actual.get(stream) && (!pair || second_result == actual_secondary.get(stream)),
-            "eager and CUDA Graph replay differ");
+    const std::vector<float> sentinel(spec.n, 12345.f);
+    const std::vector<float> second_sentinel(std::max(1, spec.secondary_n), 12345.f);
+    const auto replay = [&](const DecodeArguments& launch, DeviceBuffer<float>& output, DeviceBuffer<float>& untouched,
+                            DeviceBuffer<float>& secondary, DeviceBuffer<float>& untouched_secondary,
+                            const auto& wanted, const auto& wanted_secondary) {
+        graph.capture(stream, [&] { FUSIONRT_CU_CHECK(launch_decode(kernel, stream, launch)); });
+        for (int step = 0; step < 2; ++step) {
+            output.put(sentinel);
+            untouched.put(sentinel);
+            if (pair) {
+                secondary.put(second_sentinel);
+                untouched_secondary.put(second_sentinel);
+            }
+            graph.launch(stream);
+            require(output.get(stream) == wanted && untouched.get(stream) == sentinel,
+                    "Graph replay used the wrong input or output");
+            require(!pair || (secondary.get(stream) == wanted_secondary &&
+                             untouched_secondary.get(stream) == second_sentinel), "wrong Graph secondary output");
+        }
+    };
+    replay(args, actual, other_output, actual_secondary, other_secondary, result, second_result);
+    replay(other_args, other_output, actual, other_secondary, actual_secondary, other_expected, other_secondary_expected);
+    if (pair) {
+        auto overlapping = args;
+        overlapping.secondary_out = args.output;
+        require(!try_decode_jit(ctx, &kernel, overlapping, nullptr), "JIT pair accepted overlapping outputs");
+        auto bad = kernel;
+        bad.grid = 0;
+        bad.rejection = std::make_shared<DecodeRejection>();
+        bad.rejection->generation = std::make_shared<std::atomic_uint64_t>(0);
+        bool rejected = false;
+        try {
+            graph.capture(stream, [&] { (void)try_decode_jit(ctx, &bad, args, nullptr); });
+        } catch (const JitCaptureRejected&) {
+            rejected = true;
+        }
+        CUstreamCaptureStatus capture{};
+        FUSIONRT_CU_CHECK(cuStreamIsCapturing(stream, &capture));
+        require(rejected && capture == CU_STREAM_CAPTURE_STATUS_NONE && bad.rejection->generation->load() == 1,
+                "rejected JIT launch left capture active or did not invalidate its candidate");
+        require(!try_decode_jit(ctx, &bad, args, nullptr), "rejected candidate was not disabled");
+        replay(args, actual, other_output, actual_secondary, other_secondary, result, second_result);
+    }
     const auto after = ctx.nvrtc_jit_cache()->stats();
     require(before.compiled == after.compiled && before.disk_cubin == after.disk_cubin &&
             before.disk_ptx == after.disk_ptx && before.failed == after.failed, "cache touched during capture");

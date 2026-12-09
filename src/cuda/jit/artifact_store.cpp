@@ -18,6 +18,9 @@
 #endif
 #include <windows.h>
 #else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -42,6 +45,61 @@ constexpr size_t header_size = magic.size() + 1 + 8 + 2 * Digest{}.size();
 std::filesystem::path cache_file(const std::filesystem::path& dir, const Digest& key, ImageKind kind) {
     return dir / (hex(key) + (kind == ImageKind::cubin ? ".cubin" : ".ptx"));
 }
+
+class ArtifactReader {
+public:
+    explicit ArtifactReader(const std::filesystem::path& path) {
+#ifdef _WIN32
+        file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (file_ != INVALID_HANDLE_VALUE && GetFileType(file_) == FILE_TYPE_DISK &&
+            GetFileInformationByHandle(file_, &info) &&
+            !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))
+            size_ = (uint64_t{info.nFileSizeHigh} << 32) | info.nFileSizeLow;
+#else
+        file_ = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        struct stat info{};
+        if (file_ >= 0 && fstat(file_, &info) == 0 && S_ISREG(info.st_mode) && info.st_size > 0)
+            size_ = static_cast<uint64_t>(info.st_size);
+#endif
+    }
+
+    ~ArtifactReader() {
+#ifdef _WIN32
+        if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
+#else
+        if (file_ >= 0) close(file_);
+#endif
+    }
+    ArtifactReader(const ArtifactReader&) = delete;
+    ArtifactReader& operator=(const ArtifactReader&) = delete;
+
+    uint64_t size() const { return size_; }
+
+    bool read(std::span<unsigned char> bytes) {
+        while (!bytes.empty()) {
+#ifdef _WIN32
+            DWORD count = 0;
+            if (!ReadFile(file_, bytes.data(), static_cast<DWORD>(bytes.size()), &count, nullptr)) return false;
+#else
+            const auto count = ::read(file_, bytes.data(), bytes.size());
+            if (count < 0 && errno == EINTR) continue;
+#endif
+            if (count <= 0) return false;
+            bytes = bytes.subspan(static_cast<size_t>(count));
+        }
+        return true;
+    }
+
+private:
+#ifdef _WIN32
+    HANDLE file_ = INVALID_HANDLE_VALUE;
+#else
+    int file_ = -1;
+#endif
+    uint64_t size_ = 0;
+};
 
 std::string temporary_suffix() {
     static std::atomic<uint64_t> sequence{0};
@@ -146,21 +204,18 @@ std::filesystem::path default_cache_dir() {
 
 std::optional<Image> read_artifact(const std::filesystem::path& dir, const Digest& key, ImageKind kind) {
     if (dir.empty()) return std::nullopt;
-    std::ifstream in(cache_file(dir, key, kind), std::ios::binary);
+    ArtifactReader in(cache_file(dir, key, kind));
+    if (in.size() <= header_size || in.size() > header_size + max_image) return std::nullopt;
     std::array<unsigned char, header_size> header{};
-    if (!in.read(reinterpret_cast<char*>(header.data()), header.size()) ||
+    if (!in.read(header) ||
         !std::equal(magic.begin(), magic.end(), header.begin()) ||
         header[8] != static_cast<unsigned char>(kind) ||
         !std::equal(key.begin(), key.end(), header.begin() + 17)) return std::nullopt;
     uint64_t size = 0;
     for (int i = 0; i < 8; ++i) size |= uint64_t{header[9 + i]} << (8 * i);
-    if (size == 0 || size > max_image) return std::nullopt;
-    const auto start = in.tellg();
-    in.seekg(0, std::ios::end);
-    if (in.tellg() - start != static_cast<std::streamoff>(size)) return std::nullopt;
-    in.seekg(start);
+    if (size != in.size() - header_size) return std::nullopt;
     Image image{kind, std::vector<unsigned char>(static_cast<size_t>(size))};
-    if (!in.read(reinterpret_cast<char*>(image.bytes.data()), image.bytes.size())) return std::nullopt;
+    if (!in.read(image.bytes)) return std::nullopt;
     const auto digest = sha256(image.bytes);
     if (!std::equal(digest.begin(), digest.end(), header.begin() + 49)) return std::nullopt;
     if (kind == ImageKind::ptx && image.bytes.back() != 0) return std::nullopt;
@@ -188,7 +243,17 @@ void write_artifact(const std::filesystem::path& dir, const Digest& key, const I
     out.close();
     if (out) {
 #ifdef _WIN32
-        if (MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return;
+        for (const DWORD backoff : {0u, 1u, 2u, 4u, 8u}) {
+            if (backoff) {
+                Sleep(backoff);
+                // Another publisher may already have completed the replacement.
+                if (read_artifact(dir, key, image.kind)) break;
+            }
+            if (MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return;
+            const auto reason = GetLastError();
+            if (reason != ERROR_SHARING_VIOLATION && reason != ERROR_LOCK_VIOLATION &&
+                reason != ERROR_ACCESS_DENIED) break;
+        }
 #else
         std::filesystem::rename(temp, path, error);
         if (!error) return;

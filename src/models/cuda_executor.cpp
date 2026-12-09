@@ -136,6 +136,10 @@ static bool run_forward_token_step_cuda(
             decode_graph.capture(ctx.stream(), body);
             return true;
         } catch (const std::runtime_error& error) {
+#ifdef FUSIONRT_HAS_NVRTC
+            cuda_jit::require_jit_stream_healthy(ctx.stream(), "CUDA decode graph capture");
+            if (dynamic_cast<const cuda_jit::JitCaptureRejected*>(&error)) ws.decode_jit = nullptr;
+#endif
             decode_graph.reset();
             graph_captured = false;
             capture_failed = true;
@@ -487,7 +491,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     // When elastic PCIe streaming is active, avoid splitting the tail into 4 extra chunks that each re-stream L2.
     constexpr std::array full_page_offsets{15, 7, 3, 1, 0};
     const bool lean_checkpoints = allow_prefill_windows && !weights_.moe_pools().empty() && inputs_embeds.empty();
-    size_t next_checkpoint = lean_checkpoints ? (full_page_offsets.size() - 1) : 0;
+    size_t next_checkpoint = lean_checkpoints ? (full_page_offsets.size() - 2) : 0;
     const auto safe_boundary = [&](int pos) {
         for (const auto& span : inputs_embeds) {
             const int first = start_pos + span.start;
@@ -514,7 +518,9 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                 continue;
             }
             if (extra < boundary) return extra;
-            ++cursor;
+            // In lean mode keep just one near-tail checkpoint (offset 1 or 0) so we do not
+            // split the tail into multiple chunks while still covering history rewrites.
+            cursor = lean_checkpoints ? full_page_offsets.size() : (cursor + 1);
             return boundary;
         }
         return extra;
@@ -608,7 +614,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             execute_layered_trunk(ctx, weights_, sessions_,
                 hidden, host_tokens, work_.logits, rows, position, use_fused,
                 last && compute_logits, false, false, nextn, nullptr, nullptr, last ? layer_trace : nullptr,
-                false, /*reuse_embedding_scratch=*/true);
+                false, /*reuse_embedding_scratch=*/true, nullptr, nullptr, 0,
+                vision.positions, vision.rope_offset);
         } else if (layer_tile) {
             execute_cuda_layer_prefill(ctx, ws, sessions_, layer_plan, hidden, ids, work_.logits,
                 position, rows, layer_tile, last && compute_logits, cancel);
@@ -865,6 +872,10 @@ bool launch_cuda_spec_graph(cudaStream_t stream, CudaSpecGraphEntry& entry, Cuda
             if (prepare) prepare();
             entry.graph.capture(stream, body);
             entry.key = key;
+#ifdef FUSIONRT_HAS_NVRTC
+        } catch (const cuda_jit::JitDeviceError&) {
+            throw;
+#endif
         } catch (const std::exception& e) {
             entry.failed_key = key;
             if (fallback && dynamic_cast<const CudaGraphHeadroomError*>(&e)) fallback->headroom_denied = true;
@@ -932,8 +943,9 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
                 hidden, input, batch_logits, rows, pos, use_fused, true, true, record_prefix,
                 nextn, record_prefix && capture && capture->replay ? &*capture->replay : nullptr,
                 record_prefix && capture ? capture->layered_replay.get() : nullptr,
-                nullptr, capture && capture->enabled, false, nullptr, nullptr,
-                capture && capture->sam_target ? capture->kv_end : 0);
+                nullptr, capture && capture->enabled && !(capture && capture->rope_offset), false, nullptr, nullptr,
+                capture && capture->sam_target ? capture->kv_end : 0,
+                nullptr, capture ? capture->rope_offset : 0);
         } else {
             execute_ir_graph_cuda(ir, ws, ctx, hidden, ids, batch_logits, rows, pos, pos,
                 position, position ? position + 1 : nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(),
@@ -1017,8 +1029,6 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
     }
     ctx.synchronize();
     weights_.finish_moe_async_step(ctx, false);
-    if (greedy && std::find(argmax.begin(), argmax.end(), -1) != argmax.end())
-        throw std::runtime_error("Sampling found no selectable logits during speculative verification");
     return used_graph;
 }
 
@@ -1110,6 +1120,21 @@ void CudaExecutor::ensure_kv(CudaContext& ctx, int first_write, int tokens) {
     sessions_.ensure_cuda_kv(ctx, first_write, tokens, weights_.borrowable_experts());
 }
 
+void CudaExecutor::reset_decode_batch_workspace() {
+    decode_batch_.reset();
+#ifdef FUSIONRT_HAS_NVRTC
+    if (megakernel_) megakernel_->release_workspace();
+#endif
+}
+
+#ifdef FUSIONRT_HAS_NVRTC
+void CudaExecutor::discard_decode_jit() {
+    decode_jit_.clear();
+    if (megakernel_) megakernel_->release_workspace();
+    megakernel_.reset();
+}
+#endif
+
 void CudaExecutor::allocate_workspace(CudaArena& arena, int H, int vocab, int context) {
     reset_decode_batch_workspace();
     work_.hidden = arena.alloc_tensor({H}, DType::F32, "hidden_buf");
@@ -1167,14 +1192,25 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
         const auto args = megakernel_->step(work_.hidden.ptr<float>(), work_.logits.ptr<float>(), work_.token_ids.ptr<int>(),
             work_.position.ptr<int>(), work_.kv_length.ptr<int>(), work_.invalid_token.ptr<int>(),
             static_cast<int>(work_.token_ids.shape[0] - 1), argmax);
-        const bool used_graph = megakernel_->decode(ctx, sessions_, args, pos, r.kv_end, graph);
-        r.megakernel_next_position = argmax ? pos + 1 : -1;
-        if (wrote_history) *wrote_history = argmax;
-        return used_graph;
+        const auto result = megakernel_->decode(ctx, sessions_, args, pos, r.kv_end, graph);
+        if (result != CudaMegakernel::DecodeResult::rejected) {
+            r.megakernel_next_position = argmax ? pos + 1 : -1;
+            if (wrote_history) *wrote_history = argmax;
+            return result == CudaMegakernel::DecodeResult::graph;
+        }
+        // Nothing from the rejected step was submitted. Force the ordinary
+        // graph to initialize its position and preserve the input token.
+        r.use_megakernel = false;
+        first_step = true;
     }
     if (r.megakernel_next_position >= 0) {
         first_step = true;
         r.megakernel_next_position = -1;
+    }
+    const auto generation = decode_jit_.generation->load(std::memory_order_acquire);
+    if (work_.graph_jit_generation != generation) {
+        work_.graph_captured = false;
+        work_.graph_jit_generation = generation;
     }
 #endif
     if (work_.graph_rope_offset != r.rope_offset) {
@@ -1202,7 +1238,7 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
             embed_tokens(ctx, weights_.embeddings(), work_.token_ids, work_.hidden, 1, H,
                          weights_.config().embed_scale, work_.invalid_token.ptr<int>());
         if (dp.active) FUSIONRT_CUDA_CHECK(cudaEventRecord(dp.ev_embed_done, ctx.stream()));
-        const bool use_layered_graph = graph && r.trace == nullptr;
+        const bool use_layered_graph = graph && r.trace == nullptr && r.rope_offset == 0;
         if (use_layered_graph) {
             const int kv_len = pos + 1;
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(work_.position.ptr(), &pos, sizeof(pos), cudaMemcpyHostToDevice, ctx.stream()));
@@ -1212,7 +1248,8 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
             work_.hidden, {&host_tok, 1}, work_.logits, 1, pos, r.fused, true, false,
             false, nullptr, nullptr, nullptr, nullptr, use_layered_graph, false,
             use_layered_graph ? work_.position.ptr<int>() : nullptr,
-            use_layered_graph ? work_.kv_length.ptr<int>() : nullptr);
+            use_layered_graph ? work_.kv_length.ptr<int>() : nullptr, 0,
+            nullptr, r.rope_offset);
         if (argmax) {
             const auto arg_t0 = dp.active ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (dp.active) {
@@ -1668,11 +1705,14 @@ void CudaExecutor::bench_decode(CudaContext& ctx, Bench& b, int pos, bool graph)
 #ifdef FUSIONRT_HAS_NVRTC
     if (b.megakernel) {
         auto* input = b.args.ptr<int>();
-        megakernel_->launch(ctx, megakernel_->step(work_.hidden.ptr<float>(), work_.logits.ptr<float>(),
-                                                  input, input + 1, input + 2));
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(b.host_logits.get(), work_.logits.ptr(), b.logits_bytes,
-                                           cudaMemcpyDeviceToHost, ctx.stream()));
-        return;
+        if (megakernel_->launch(ctx, megakernel_->step(work_.hidden.ptr<float>(), work_.logits.ptr<float>(),
+                                                      input, input + 1, input + 2))) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(b.host_logits.get(), work_.logits.ptr(), b.logits_bytes,
+                                               cudaMemcpyDeviceToHost, ctx.stream()));
+            return;
+        }
+        b.megakernel = false;
+        megakernel_->release_workspace();
     }
 #endif
     const int H = static_cast<int>(weights_.embeddings().shape[1]);
@@ -1744,10 +1784,22 @@ void CudaExecutor::capture_bench(CudaContext& ctx, Bench& b, int size_or_pos, bo
     if (prof_acc().enabled) throw std::runtime_error("FUSIONRT_PROFILE uses event timing outside CUDA Graph capture");
     sessions_.require_cuda_graph_headroom(ctx, b.graph);
     if (prefill) prepare_cuda_ir_capture(weights_.fused_ir(), ctx, size_or_pos, true, false);
-    b.graph.capture(ctx.stream(), [&] {
+    const auto capture = [&] {
         if (prefill) bench_prefill(ctx, b, size_or_pos);
         else bench_decode(ctx, b, size_or_pos, true);
-    });
+    };
+#ifdef FUSIONRT_HAS_NVRTC
+    try {
+        b.graph.capture(ctx.stream(), capture);
+    } catch (const cuda_jit::JitCaptureRejected&) {
+        cuda_jit::require_jit_stream_healthy(ctx.stream(), "CUDA benchmark graph capture");
+        if (std::exchange(b.megakernel, false)) megakernel_->release_workspace();
+        b.ws.decode_jit = nullptr;
+        b.graph.capture(ctx.stream(), capture);
+    }
+#else
+    b.graph.capture(ctx.stream(), capture);
+#endif
     if (!prefill) b.decode_bucket = decode_split_bucket(ctx, weights_.config().dense, 1, size_or_pos + 1, true);
 }
 

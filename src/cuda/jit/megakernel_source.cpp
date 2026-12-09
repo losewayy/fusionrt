@@ -39,8 +39,8 @@ struct Step {
 static_assert(sizeof(Layer) == LAYER_ABI && sizeof(Step) == STEP_ABI, "megakernel ABI");
 constexpr int warps = THREADS / 32;
 constexpr int q_width = NQ * HD, kv_width = NKV * HD;
-constexpr int plane_elements = PAGE * NKV * HD;
-constexpr int plane_bytes = KV_Q8 ? plane_elements * 17 / 16 : plane_elements * 2;
+constexpr U64 plane_elements = U64(PAGE) * NKV * HD;
+constexpr U64 plane_bytes = KV_Q8 ? plane_elements * 17 / 16 : plane_elements * 2;
 constexpr int partial_stride = HD + 2;
 __device__ __forceinline__ float negative_inf() { return __int_as_float(0xff800000u); }
 
@@ -137,7 +137,7 @@ __device__ __forceinline__ void norm_pack(const float* x, const float* norm, Q8*
     __syncthreads();
     if (threadIdx.x < 32) {
         const float total = warp_sum(lane < logical_threads / 32 ? scratch[lane] : 0.f);
-        if (!lane) scratch[32] = rsqrtf(total * (1.f / H) + eps);
+        if (!lane) scratch[32] = rsqrtf(__fdiv_rn(total, float(H)) + eps);
     }
     __syncthreads();
     const float inv = scratch[32];
@@ -166,7 +166,7 @@ __device__ __forceinline__ void project_rows(const U8* w, const Q8* a, float* ou
     Q8 cached;
     if constexpr (K == 1024 && Local) cached = a[lane];
     for (int row = (warp + stride - offset % stride) % stride; row < n; row += stride) {
-        const auto* weights = w + U64(row) * (K / 256 * block_bytes<Type>);
+        const auto* weights = w + U64(row) * (U64(K / 256) * block_bytes<Type>);
         float value;
         if constexpr (K == 1024 && Local)
             value = warp_sum(dot<Type>(weights + (lane/8) * block_bytes<Type>, lane%8, cached));
@@ -202,12 +202,12 @@ __device__ __forceinline__ unsigned short half_from_float(float x) {
     return result;
 }
 
-__device__ __forceinline__ int kv_index(int pos, int head) {
-    return KV_Q8 ? head * PAGE + pos % PAGE : (pos % PAGE) * NKV + head;
+__device__ __forceinline__ U64 kv_index(int pos, int head) {
+    return KV_Q8 ? U64(head) * PAGE + pos % PAGE : U64(pos % PAGE) * NKV + head;
 }
 
 __device__ __forceinline__ void put_kv(U8* plane, int pos, int head, int col, float value) {
-    const int row = kv_index(pos, head);
+    const U64 row = kv_index(pos, head);
     if constexpr (KV_Q8) {
         const float maxabs = __int_as_float(__reduce_max_sync(mask, __float_as_int(fabsf(value))));
         const int q = __float2int_rn(value * (maxabs > 0.f ? __fdividef(127.f, maxabs) : 0.f));
@@ -225,10 +225,10 @@ __device__ __forceinline__ void rope_append(const Layer& l, float* qkv, const fl
     const int tid = threadIdx.x;
     for (int h = blockIdx.x; h < NQ + NKV; h += gridDim.x) {
         const bool query = h < NQ;
-        float* vec = qkv + h * HD;
+        float* vec = qkv + U64(h) * HD;
         const auto* norm = query ? l.q_norm : l.k_norm;
         const float x = tid < HD ? vec[tid] : 0.f;
-        const float inv = rsqrtf(sum_block(x*x, scratch + HD) * (1.f / HD) + eps);
+        const float inv = rsqrtf(__fdiv_rn(sum_block(x*x, scratch + HD), float(HD)) + eps);
         if (tid < HD) scratch[tid] = x * inv * norm[tid];
         __syncthreads();
         if (tid < HD) {
@@ -300,7 +300,7 @@ __device__ __forceinline__ void stage_kv(const U8* page, int base, int length, i
     constexpr int vector = 16 / kv_scalar_bytes, chunks = HD / vector;
     for (int i = threadIdx.x; i < attention_tile * chunks; i += THREADS) {
         const int t = i / chunks, col = i % chunks * vector;
-        const int offset = (kv_index(base+t,head) * HD + col) * kv_scalar_bytes;
+        const U64 offset = (kv_index(base+t,head) * HD + col) * kv_scalar_bytes;
         const bool valid = base+t < length;
         copy_kv16(keys + tile_key(t,col) * kv_scalar_bytes, page + offset, valid);
         copy_kv16(values + i * 16, page + plane_bytes + offset, valid);
@@ -308,7 +308,7 @@ __device__ __forceinline__ void stage_kv(const U8* page, int base, int length, i
     if constexpr (KV_Q8) {
         const int t = threadIdx.x;
         if (t < attention_tile) {
-            const int sc = plane_elements + kv_index(base+t,head) * (HD / 32) * 2;
+            const U64 sc = plane_elements + kv_index(base+t,head) * (HD / 32) * 2;
             const bool valid = base+t < length;
             reinterpret_cast<U64*>(keys + tile_payload)[t] = read_kv_scales(page + sc,valid);
             reinterpret_cast<U64*>(values + tile_payload)[t] = read_kv_scales(page + plane_bytes + sc,valid);
@@ -366,8 +366,8 @@ __device__ __forceinline__ void attention(const Layer& l, const float* qkv, floa
         // A CTA stages one KV-head tile once. Its query groups preserve the
         // static kernel's tile boundaries and score-lane permutation.
         const int kvhead = job % NKV, split = job / NKV;
-        const int begin = attention_tile * (tiles * split / splits);
-        const int end = attention_tile * (tiles * (split + 1) / splits);
+        const int begin = int(attention_tile * (U64(tiles) * split / splits));
+        const int end = int(attention_tile * (U64(tiles) * (split + 1) / splits));
         const int head = kvhead * query_group + q_index;
         float2 query[HD/key_chunk];
         float acc[channels_per_lane]{};
@@ -421,7 +421,7 @@ __device__ __forceinline__ void attention(const Layer& l, const float* qkv, floa
             }
             if (base+attention_tile < end) __syncthreads();
         }
-        auto* partial = partials + (head*splits+split)*partial_stride;
+        auto* partial = partials + (U64(head)*splits+split)*partial_stride;
         if (begin < end) {
             #pragma unroll
             for (int d = 0; d < channels_per_lane; ++d)
@@ -448,7 +448,7 @@ __device__ __forceinline__ Best vocabulary(const Step& s, const Q8* a) {
     Q8 cached;
     if constexpr (H == 1024) cached = a[lane];
     for (int row = blockIdx.x * warps + threadIdx.x / 32; row < VOCAB; row += gridDim.x * warps) {
-        const auto* weights = s.head + U64(row) * (H / 256 * block_bytes<HEAD_TYPE>);
+        const auto* weights = s.head + U64(row) * (U64(H / 256) * block_bytes<HEAD_TYPE>);
         float value;
         if constexpr (H == 1024)
             value = warp_sum(dot<HEAD_TYPE>(weights + (lane/8) * block_bytes<HEAD_TYPE>, lane%8, cached));
@@ -472,12 +472,12 @@ extern "C" __global__ __launch_bounds__(THREADS, 2) void fusionrt_megakernel(Ste
     const int pos = *s.position, length = *s.kv_length, token = *s.token;
     const int bucket = (length - 1) / SPLIT_BUCKET;
     const int splits = split_counts[bucket ? 32-__clz(bucket) : 0];
-    const float* rope = s.rope + pos * HD;
+    const float* rope = s.rope + U64(pos) * HD;
     if (blockIdx.x == 0) {
         const bool valid = unsigned(token) < unsigned(VOCAB);
         if (!valid && s.invalid && tid == 0) *s.invalid = 1;
         for (int i = tid; i < H; i += THREADS)
-            s.hidden[i] = valid ? embed_element<EMBED_TYPE>(s.embedding + U64(token) * (H / 256 * block_bytes<EMBED_TYPE>), i) : 0.f;
+            s.hidden[i] = valid ? embed_element<EMBED_TYPE>(s.embedding + U64(token) * (U64(H / 256) * block_bytes<EMBED_TYPE>), i) : 0.f;
     }
     sync_grid(s.barrier);
     #pragma unroll 1
@@ -495,7 +495,7 @@ extern "C" __global__ __launch_bounds__(THREADS, 2) void fusionrt_megakernel(Ste
         attention(l,p,s.partials,length,splits,reinterpret_cast<U8*>(scratch));
         sync_grid(s.barrier);
         for (int h = blockIdx.x; h < NQ; h += gridDim.x)
-            if (tid < HD) pack_scalar(sum_merge(s.partials + h * splits * partial_stride,splits,tid),
+            if (tid < HD) pack_scalar(sum_merge(s.partials + U64(h) * splits * partial_stride,splits,tid),
                                        a[h * (HD / 32) + tid / 32]);
         sync_grid(s.barrier);
         project<q_width,MT_O,true>(l.out,a,s.hidden,H);
@@ -549,9 +549,10 @@ extern "C" __global__ __launch_bounds__(THREADS, 2) void fusionrt_megakernel(Ste
 }
 
 extern "C" __global__ void fusionrt_megakernel_rope(float* table, int context, float theta) {
-    const int index = blockIdx.x * blockDim.x + threadIdx.x;
-    const int pos = index / (HD / 2), i = index % (HD / 2);
-    if (pos >= context) return;
+    const U64 index = U64(blockIdx.x) * blockDim.x + threadIdx.x;
+    const U64 pos = index / (HD / 2);
+    if (pos >= U64(context)) return;
+    const int i = index % (HD / 2);
     const float angle = float(pos) * powf(theta, -float(2*i) / HD);
     table[pos*HD+i] = cosf(angle);
     table[pos*HD+i+HD/2] = sinf(angle);
@@ -561,6 +562,7 @@ extern "C" __global__ void fusionrt_megakernel_rope(float* table, int context, f
 } // namespace
 
 std::string megakernel_source(const MegakernelSpec& spec) {
+    if (!megakernel_workspace(spec)) return {};
     std::ostringstream out;
     const auto define = [&](const char* name, auto value) { out << "#define " << name << ' ' << value << '\n'; };
     emit_decode_codec_defines(define);

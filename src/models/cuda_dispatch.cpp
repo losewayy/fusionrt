@@ -6,6 +6,7 @@
 #include "cuda_shared_expert_prefill.h"
 #include "cuda_moe_window.h"
 #include "expert_store.h"
+#include "../cuda/byte_interval.h"
 #include "../cuda/epilogue/elementwise_ops.h"
 #include "../cuda/sequence/block_diffusion.h"
 #include "../core/cpu_moe.h"
@@ -185,6 +186,8 @@ bool try_decode_jit(CudaContext& ctx, const cuda_jit::DecodeKernel* kernel,
                     cuda_jit::DecodeArguments args, CudaLinearObservation* observed) {
     if (!kernel || !kernel->function || !args.input || !args.weight || !args.output ||
         reinterpret_cast<uintptr_t>(args.weight) % 16 != 0) return false;
+    const auto* rejection = kernel->rejection.get();
+    if (rejection && rejection->disabled.load(std::memory_order_relaxed)) return false;
     using cuda_jit::DecodeOp;
     const auto op = kernel->spec.op;
     const bool norm = op == DecodeOp::norm || op == DecodeOp::add_norm;
@@ -209,9 +212,30 @@ bool try_decode_jit(CudaContext& ctx, const cuda_jit::DecodeKernel* kernel,
         }
     }
     if (!norm && !gated && reinterpret_cast<uintptr_t>(args.input) % alignof(BlockQ8_1) != 0) return false;
-    if (op == DecodeOp::pair && (!args.secondary_weight || !args.secondary_out ||
-        reinterpret_cast<uintptr_t>(args.secondary_weight) % 16 != 0)) return false;
-    cuda_jit::launch_decode(*kernel, ctx.stream(), args);
+    if (op == DecodeOp::pair) {
+        if (!args.secondary_weight || !args.secondary_out || reinterpret_cast<uintptr_t>(args.secondary_weight) % 16 ||
+            (reinterpret_cast<uintptr_t>(args.output) | reinterpret_cast<uintptr_t>(args.secondary_out)) % alignof(float))
+            return false;
+        // Match the static dual projection's checked buffer intervals before dispatch.
+        using cuda_ops::ByteInterval;
+        const auto& s = kernel->spec;
+        const ByteInterval out4(args.output, s.n, sizeof(float));
+        const ByteInterval out8(args.secondary_out, s.secondary_n, sizeof(float));
+        if (out4.overlaps(out8)) return false;
+        for (const auto input : {ByteInterval(args.input, 1, row_nbytes(DType::Q8_1, s.k)),
+                                 ByteInterval(args.weight, s.n, row_nbytes(DType::Q4_A, s.k)),
+                                 ByteInterval(args.secondary_weight, s.secondary_n, row_nbytes(DType::Q8_A, s.k))}) {
+            if (out4.overlaps(input) || out8.overlaps(input)) return false;
+        }
+    }
+    const auto status = cuda_jit::launch_decode(*kernel, ctx.stream(), args);
+    if (status != CUDA_SUCCESS) {
+        if (!cuda_jit::jit_launch_rejected(status)) throw cuda_jit::JitDeviceError(status, "NVRTC decode launch");
+        if (auto* state = kernel->rejection.get(); state && !state->disabled.exchange(true, std::memory_order_relaxed) &&
+            state->generation) state->generation->fetch_add(1, std::memory_order_release);
+        cuda_jit::require_eager_jit_fallback(status, ctx.stream());
+        return false;
+    }
     ctx.record_nvrtc_jit_launch(norm ? 0 : gated ? 1 : 2);
     CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
     return true;

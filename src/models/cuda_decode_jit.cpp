@@ -70,7 +70,7 @@ bool release_geometry(const CudaContext& ctx, DecodeSpec& spec) {
 void CudaExecutor::prepare_decode_jit(CudaContext& ctx) {
     decode_jit_.clear();
     try {
-        megakernel_ = CudaMegakernel::prepare(ctx, weights_, sessions_.dtype());
+        megakernel_ = CudaMegakernel::prepare(ctx, weights_, sessions_);
     } catch (const std::runtime_error& error) {
         megakernel_.reset();
         std::clog << "Megakernel prewarm failed, using static decode: " << error.what() << '\n';
@@ -94,6 +94,7 @@ void CudaExecutor::prepare_decode_jit(CudaContext& ctx) {
         if (inserted) {
             auto& kernel = entry->second;
             kernel = cuda_jit::prewarm_decode(ctx, spec);
+            if (kernel.rejection) kernel.rejection->generation = decode_jit_.generation;
             if (trace_shapes && kernel.function)
                 std::clog << "NVRTC JIT shape op=" << static_cast<int>(spec.op) << " dtype=" << dtype_name(spec.dtype)
                           << " N=" << spec.n << " K=" << spec.k << " N2=" << spec.secondary_n
@@ -101,7 +102,7 @@ void CudaExecutor::prepare_decode_jit(CudaContext& ctx) {
         }
         return entry->second;
     };
-    decode_jit_.resize(graph.nodes.size());
+    decode_jit_.nodes.resize(graph.nodes.size());
     for (size_t i = 0; i < graph.nodes.size(); ++i) {
         const auto& node = graph.nodes[i];
         const int n = node.output_cols, k = node.input_cols;
@@ -128,7 +129,7 @@ void CudaExecutor::prepare_decode_jit(CudaContext& ctx) {
         default: continue;
         }
         if (streaming_head(*node.weight, n, k)) continue;
-        auto& [primary, secondary] = decode_jit_[i];
+        auto& [primary, secondary] = decode_jit_.nodes[i];
         primary = prewarm(spec);
         if (primary.function) ++nodes[family(spec.op)];
         if (node.op == OpKind::SHARED_Q8_PROJECTIONS && spec.op == DecodeOp::gemv &&

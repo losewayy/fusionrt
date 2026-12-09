@@ -22,7 +22,7 @@ public:
     void allocate_workspace(CudaArena&, int hidden, int vocab, int context);
 #ifdef FUSIONRT_HAS_NVRTC
     void prepare_decode_jit(CudaContext&);
-    void discard_decode_jit() { decode_jit_.clear(); megakernel_.reset(); }
+    void discard_decode_jit();
 #endif
     void allocate_mtp_seed(CudaArena& arena, int hidden) {
         mtp_seed_ = arena.alloc_tensor({1, hidden}, DType::F32);
@@ -89,7 +89,7 @@ public:
     // Returns rows of logits in caller-owned scratch. Synchronize the stream
     // before invoking again or destroying the executor's host staging buffers.
     Tensor decode_batch(CudaContext&, std::span<const DecodeBatchRow>);
-    void reset_decode_batch_workspace() { decode_batch_.reset(); }
+    void reset_decode_batch_workspace();
 
     Request<Verify> begin_verify(CudaContext&, bool native_mtp, bool graph, int batch_limit,
                                  int rope_offset = 0, int kv_end = 0, bool sam_target = false);
@@ -146,6 +146,9 @@ private:
         int graph_split_bucket = 0;
         int graph_prefix_cut = 0;
         int graph_rope_offset = 0;
+#ifdef FUSIONRT_HAS_NVRTC
+        uint64_t graph_jit_generation = 0;
+#endif
     } work_;
     Tensor mtp_seed_;
     struct DecodeBatchWorkspace;
