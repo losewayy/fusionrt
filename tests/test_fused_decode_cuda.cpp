@@ -1,6 +1,7 @@
 #include "fusionrt/models.h"
 #include "fusionrt/cuda_kernels.h"
 #include "cuda_executor.h"
+#include "cuda_weights.h"
 #include "../src/cuda/sequence/flash_attention.h"
 #include <algorithm>
 #include <array>
@@ -8,13 +9,6 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
-
-namespace fusionrt {
-struct CudaReviewTestAccess {
-    static CudaExecutor& executor(FusionModel& model) { return *model.executor_; }
-    static CudaSessionManager& sessions(FusionModel& model) { return *model.sessions_; }
-};
-}  // namespace fusionrt
 
 namespace {
 using namespace fusionrt;
@@ -250,7 +244,7 @@ void test_attention_tile_parity(CudaContext& ctx, DType dtype, int hd, int nq) {
     }
 }
 
-void test_executor(CudaContext& ctx, DType weights_dtype, int width) {
+HybridModelConfig decode_config(DType weights_dtype) {
     HybridModelConfig cfg;
     cfg.num_layers = 2;
     cfg.vocab_size = 128;
@@ -261,83 +255,127 @@ void test_executor(CudaContext& ctx, DType weights_dtype, int width) {
     cfg.dense.head_dim = 64;
     cfg.dense.max_seq_len = 3 * kKvPageTokens;
     cfg.dense.weight_dtype = weights_dtype;
-    ctx.set_kv_dtype(DType::F16);
+    return cfg;
+}
+
+// The model exposes sampled IDs, not teacher-forced batch logits.
+struct DecodeFixture {
+    HybridModelConfig cfg;
+    CudaModelWeights weights{cfg};
+    CudaSessionManager sessions{weights, [this] { executor.invalidate_graph(); }};
+    CudaExecutor executor{weights, sessions};
+
+    DecodeFixture(CudaContext& ctx, DType dtype, int slots) : cfg(decode_config(dtype)) {
+        sessions.set_num_slots(slots);
+        weights.init_synthetic(ctx, 307, {
+            [&] { sessions.release_cuda_sessions(); },
+            [&](DType kv, CudaPlacementCommitment budget) { sessions.configure_placement(kv, budget); },
+            [&](CudaArena& arena, int hidden, int vocab, int context) {
+                executor.allocate_workspace(arena, hidden, vocab, context);
+            },
+            [&](DType kv, size_t slabs) { sessions.start_sessions(kv, slabs); },
+            {}
+        });
+    }
+};
+
+void test_decode_logits(CudaContext& ctx, DType dtype) {
+    auto rewind = ctx.weight_arena().scoped_rewind();
+    constexpr std::array lengths{kKvPageTokens, 2 * kKvPageTokens + 5, 37, kKvPageTokens - 2};
+    DecodeFixture fixture(ctx, dtype, static_cast<int>(lengths.size()));
+    auto& [cfg, weights, sessions, executor] = fixture;
+    std::array<CudaExecutor::DecodeBatchRow, lengths.size()> requests;
+    std::array<HostTensor, lengths.size()> reference;
+    const auto prepare = [&](int row) {
+        const int len = lengths[row];
+        std::vector<int32_t> prompt(len);
+        for (int i = 0; i < len; ++i) prompt[i] = (i * (3 + row) + 11 * row) % cfg.vocab_size;
+        const auto slot = sessions.try_lease(len + 1, {});
+        require(slot.has_value(), "Could not acquire test lease");
+        sessions.reset_kv_and_state(ctx);
+        executor.execute_prefill_chunks(ctx, prompt.data(), len, 0, true, nullptr, nullptr, false);
+        return CudaExecutor::DecodeBatchRow{*slot, len, 17 + 7 * row};
+    };
+    auto decode = executor.begin_decode(true);
+    for (int row = 0; row < lengths.size(); ++row) {
+        const auto scalar = prepare(row);
+        executor.decode(ctx, *decode, scalar.position, false, false, true, &scalar.token);
+        reference[row] = ctx.download(executor.logits());
+        sessions.release_lease(scalar.slot, false);
+    }
+    for (int row = 0; row < lengths.size(); ++row) requests[row] = prepare(row);
+    const auto actual = ctx.download(executor.decode_batch(ctx, requests));
+    for (int row = 0; row < lengths.size(); ++row) {
+        require(std::memcmp(actual.data<float>() + row * cfg.vocab_size, reference[row].data<float>(),
+                            reference[row].bytes().size()) == 0,
+                "Batch logits differ from scalar for " + std::string(dtype_name(dtype)) + ", row " + std::to_string(row));
+        sessions.release_lease(requests[row].slot, false);
+    }
+}
+
+void test_served_batch(CudaContext& ctx, DType dtype, int width) {
+    auto rewind = ctx.weight_arena().scoped_rewind();
+    const auto cfg = decode_config(dtype);
     FusionModel model(cfg);
     model.set_num_slots(width);
     model.set_kv_vram_budget_bytes(width * 3 * cfg.num_layers * 2 * kKvPageTokens * 64 * sizeof(uint16_t));
     model.init_synthetic(ctx, 307);
-    ctx.set_mmq_crossover_m(4);  // M=4 must not select prefill arithmetic.
-    auto& executor = CudaReviewTestAccess::executor(model);
-    auto& sessions = CudaReviewTestAccess::sessions(model);
-    require(executor.can_decode_batch(), "Dense synthetic graph was not eligible");
-    constexpr int steps = 5;
+    require(model.can_serve_cuda_decode_batch(), "Dense model must support fused serving");
+    constexpr int steps = 6;
     const std::array lengths{kKvPageTokens, 2 * kKvPageTokens + 5, 37, kKvPageTokens - 2};
-    std::vector<CudaExecutor::DecodeBatchRow> requests(width);
-    std::vector<std::array<HostTensor, steps>> reference(width);
-    std::vector<HostTensor> continuation(width);
-    auto prepare = [&](int row) {
-        const int len = lengths[row % lengths.size()];
-        std::vector<int32_t> prompt(len);
-        for (int i = 0; i < len; ++i) prompt[i] = (i * (3 + row) + 11 * row) % cfg.vocab_size;
-        auto slot = sessions.try_lease(len + steps, {});
-        require(slot.has_value(), "Could not acquire test lease");
-        sessions.reset_kv_and_state(ctx);
-        executor.execute_prefill_chunks(ctx, prompt.data(), len, 0, true, nullptr, nullptr, false);
-        ctx.synchronize();
-        return CudaExecutor::DecodeBatchRow{*slot, len, 17 + 7 * row};
-    };
-    auto decode = executor.begin_decode(true);
+    std::vector<std::vector<int32_t>> prompts(width), outputs(width), expected(width), followups(width), cold(width);
+    std::vector<GenerationStats> stats(width);
+    std::vector<GenerationStep> turns;
     for (int row = 0; row < width; ++row) {
-        auto scalar = prepare(row);
-        for (int step = 0; step < steps; ++step) {
-            executor.decode(ctx, *decode, scalar.position, false, false, true, &scalar.token);
-            reference[row][step] = ctx.download(executor.logits());
-            ++scalar.position;
-            ++scalar.token;  // Teacher force identical inputs even if logits differ.
-        }
-        executor.decode(ctx, *decode, scalar.position, false, false, true, &scalar.token);
-        continuation[row] = ctx.download(executor.logits());
-        sessions.release_lease(scalar.slot, false);
+        auto& prompt = prompts[row];
+        prompt.resize(lengths[row % lengths.size()]);
+        for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (i * (3 + row) + 11 * row) % cfg.vocab_size;
+        expected[row] = model.generate_cuda(ctx, prompt, steps, true, false);
+        followups[row] = expected[row];
+        followups[row].push_back((row + 59) % cfg.vocab_size);
+        cold[row] = model.generate_cuda(ctx, followups[row], 2, true, false);
+        outputs[row] = prompt;
+        GenerationOptions options;
+        options.reuse_prefix = true;
+        options.on_token = [&, row](int32_t token) {
+            outputs[row].push_back(token);
+            return true;
+        };
+        turns.push_back(model.serve_cuda_steps(ctx, prompt, steps, false, stats[row], options));
     }
-    for (int row = 0; row < width; ++row) requests[row] = prepare(row);
-    for (int step = 0; step < steps; ++step) {
-        auto rewind = ctx.scratch_arena().scoped_rewind();
-        const auto actual = ctx.download(executor.decode_batch(ctx, requests));
-        for (int row = 0; row < width; ++row) {
-            const auto label = std::string(dtype_name(weights_dtype)) + " M=" + std::to_string(width) +
-                " row=" + std::to_string(row) + " step=" + std::to_string(step);
-            require(std::memcmp(actual.data<float>() + row * cfg.vocab_size, reference[row][step].data<float>(),
-                                cfg.vocab_size * sizeof(float)) == 0, "Independent decode logits mismatch: " + label);
-            ++requests[row].position;
-            ++requests[row].token;
+    for (const auto& turn : turns)
+        for (size_t i = 0; !turn.ready_batch_item(); ++i)
+            require(i < static_cast<size_t>(cfg.dense.max_seq_len) && turn() == GenerationProgress::more,
+                    "Serving turn did not reach decode");
+
+    // Run fused rounds across a page boundary, then finish on the ordinary path.
+    for (int step = 1; step < steps; ++step) {
+        if (step < steps - 1) {
+            std::vector<GenerationBatchItem*> items;
+            for (const auto& turn : turns) items.push_back(turn.ready_batch_item());
+            std::reverse(items.begin(), items.end());
+            model.serve_cuda_decode_batch(ctx, items);
         }
+        for (const auto& turn : turns)
+            require(turn() == (step == steps - 1 ? GenerationProgress::done : GenerationProgress::more),
+                    "Serving turn did not emit exactly one token per round");
     }
     for (int row = 0; row < width; ++row) {
-        const auto& request = requests[row];
-        sessions.select_slot(request.slot);
-        executor.decode(ctx, *decode, request.position, false, false, true, &request.token);
-        require(ctx.download(executor.logits()).storage == continuation[row].storage,
-                "Batched decode left different KV for scalar continuation");
-        sessions.release_lease(request.slot, false);
+        require(outputs[row] == expected[row] && stats[row].fused_decode_steps > 0,
+                "Fused serving must preserve the scalar token IDs for every request");
+        GenerationOptions reuse;
+        reuse.reuse_prefix = true;
+        GenerationStats resume;
+        const auto warm = model.generate_cuda(ctx, followups[row], 2, true, false, &resume, false, 0, -1, reuse);
+        require(warm == cold[row] && resume.prefilled_tokens <= 2,
+                "Scalar continuation must reuse the KV written by fused serving");
     }
 }
 
 void test_sam_verify_decode_math(CudaContext& ctx) {
-    HybridModelConfig cfg;
-    cfg.num_layers = 2;
-    cfg.vocab_size = 128;
-    cfg.dense.hidden_size = 256;
-    cfg.dense.intermediate_size = 512;
-    cfg.dense.num_attention_heads = 4;
-    cfg.dense.num_key_value_heads = 1;
-    cfg.dense.head_dim = 64;
-    cfg.dense.max_seq_len = 3 * kKvPageTokens;
-    cfg.dense.weight_dtype = DType::Q4_0;
-    ctx.set_kv_dtype(DType::F16);
-    FusionModel model(cfg);
-    model.init_synthetic(ctx, 307);
-    auto& executor = CudaReviewTestAccess::executor(model);
-    auto& sessions = CudaReviewTestAccess::sessions(model);
+    auto rewind = ctx.weight_arena().scoped_rewind();
+    DecodeFixture fixture(ctx, DType::Q4_0, 1);
+    auto& [cfg, weights, sessions, executor] = fixture;
     constexpr int prefix = kKvPageTokens - 2, rows = 4, kept = 2;
     const std::vector<int32_t> proposals{17, 31, 19, 22};
     std::vector<int32_t> prompt(prefix);
@@ -400,13 +438,14 @@ int main() {
                 }
             }
         }
-        test_executor(ctx, DType::F32, 2);
-        test_executor(ctx, DType::Q4_0, 4);
+        ctx.set_kv_dtype(DType::F16);
+        ctx.set_mmq_crossover_m(4);
+        for (const auto dtype : {DType::F32, DType::Q4_0, DType::Q4_A, DType::Q8_A})
+            test_decode_logits(ctx, dtype);
         test_sam_verify_decode_math(ctx);
-        for (int width = 2; width <= 8; ++width) test_executor(ctx, DType::Q4_A, width);
-        test_executor(ctx, DType::Q8_A, 4);
-        std::cout << "[PASS] Fused CUDA decode: scalar-identical logits and F16 KV continuation (M=2..8); "
-                     "paged append/CoW; prefill and Split-K parity across six KV codecs and both layouts\n";
+        for (int width = 2; width <= 8; ++width) test_served_batch(ctx, DType::Q4_A, width);
+        std::cout << "[PASS] Fused CUDA decode through serving (M=2..8), exact component logits, "
+                     "SAM rollback, paged append/CoW and prefill/attention parity\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "[FAIL] " << e.what() << '\n';

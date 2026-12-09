@@ -19,42 +19,52 @@ void test_vk_page_pool(VkContext& vk) {
     sessions.begin_slot(vk, a, true);
     sessions.prepare_pages(vk, 0, static_cast<int>(a.size()));
     sessions.save_slot(vk, a);
-    const auto table = [&] {
-        const auto host = vk.download(sessions.page_table());
-        return std::array<uint32_t, 2>{static_cast<uint32_t>(host.data<int32_t>()[0]),
-                                      static_cast<uint32_t>(host.data<int32_t>()[1])};
+    const auto reserved = vk.weight_arena().used();
+    const auto row = [&](const Tensor& tensor, int token) {
+        const size_t stride = tensor.nbytes() / tensor.shape[0];
+        const auto region = sessions.page_regions(token, 1, stride, true).front();
+        return tensor.slice_dim0(region.dstOffset / stride, 1);
     };
-    const auto parent = table();
-    auto key = sessions.dense(0).key;
-    auto val = sessions.dense(0).value;
-    // Check both physical formats independently: K is Q8_0 and V is Q4_0.
-    auto fill = [&](const Tensor& t, std::byte pattern) {
-        const auto view = t.slice_dim0(parent[1] * page, page);
-        vk.write_buffer(view, std::vector<std::byte>(view.nbytes(), pattern));
+    const std::array planes{sessions.dense(0).key, sessions.dense(0).value};
+    const auto write = [&](int token, std::byte pattern) {
+        for (const auto& plane : planes) {
+            const auto view = row(plane, token);
+            vk.write_buffer(view, std::vector<std::byte>(view.nbytes(), pattern));
+        }
     };
-    fill(key, std::byte{0x35});
-    fill(val, std::byte{0x53});
-    if (sessions.begin_slot(vk, b, true) != page + 6 || sessions.page_refcount(parent[0]) != 2 ||
-        sessions.page_refcount(parent[1]) != 2)
-        throw std::runtime_error("Vulkan fork did not initially share both prefix pages");
+    const auto check = [&](int token, std::byte pattern) {
+        for (const auto& plane : planes) {
+            const auto bytes = vk.download(row(plane, token));
+            if (!std::ranges::all_of(bytes.storage, [&](uint8_t byte) { return std::byte(byte) == pattern; }))
+                throw std::runtime_error("Vulkan KV fork changed a prefix or overwrote its parent");
+        }
+    };
+
+    write(0, std::byte{0x12});
+    write(page + 5, std::byte{0x35});
+    write(page + 6, std::byte{0x53});
+    if (sessions.begin_slot(vk, b, true) != page + 6)
+        throw std::runtime_error("Vulkan fork missed the reusable prefix");
     sessions.prepare_pages(vk, page + 6, page + 7);
-    const auto child = table();
-    if (child[0] != parent[0] || child[1] == parent[1] || sessions.page_refcount(parent[1]) != 1)
-        throw std::runtime_error("Vulkan COW did not keep the full page shared and detach the partial page");
-    for (const auto& t : {key, val}) {
-        if (vk.download(t.slice_dim0(parent[1] * page, page)).storage !=
-            vk.download(t.slice_dim0(child[1] * page, page)).storage)
-            throw std::runtime_error("Vulkan COW did not preserve packed page data");
-    }
+    check(0, std::byte{0x12});
+    check(page + 5, std::byte{0x35});
+    write(page + 6, std::byte{0x78});
     sessions.save_slot(vk, b);
+
+    a.push_back(4);
+    if (sessions.begin_slot(vk, a, true) != page + 7)
+        throw std::runtime_error("Vulkan parent missed after a child write");
+    check(page + 6, std::byte{0x53});
+    sessions.save_slot(vk, std::span(a).first(a.size() - 1));
+
     sessions.begin_slot(vk, unrelated, true);
     sessions.prepare_pages(vk, 0, static_cast<int>(unrelated.size()));
+    write(page + 6, std::byte{0x29});
     sessions.save_slot(vk, unrelated);
-    auto continuation = b;
-    continuation.push_back(4);
-    if (sessions.begin_slot(vk, continuation, true) != static_cast<int>(b.size()) ||
-        sessions.page_refcount(parent[0]) != 1)
-        throw std::runtime_error("Vulkan page pressure failed to evict the oldest inactive slot");
+    unrelated.push_back(4);
+    if (sessions.begin_slot(vk, unrelated, true) != page + 9 || vk.weight_arena().used() != reserved)
+        throw std::runtime_error("Vulkan KV pressure prevented reuse within the original pool");
+    check(page + 6, std::byte{0x29});
 }
 
 void test_vk_slot_model(VkContext& vk, DType type, bool hybrid) {

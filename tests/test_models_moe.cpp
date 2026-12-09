@@ -1467,7 +1467,7 @@ void test_phase2_loaders_prefill_and_vulkan_e2e(CudaContext& cuda_ctx) {
         std::cout << "  [PASS/CHECK] Incomplete GGUF explicitly rejected: " << err << "\n";
     }
 
-    // 8b. Full Safetensors (F16 + config.json) load test
+    // 8b. Single-file F16 and mixed-codec sharded Safetensors loading and parity.
     {
         int H = 64, nq = 4, nkv = 2, hd = 16, inter = 128, vocab = 64;
         int q_dim = nq * hd, kv_dim = nkv * hd;
@@ -1507,22 +1507,10 @@ void test_phase2_loaders_prefill_and_vulkan_e2e(CudaContext& cuda_ctx) {
         tensors.emplace_back("model.layers.0.mlp.down_proj.weight", f16_mat(H, inter));
 
         std::string err;
-        if (!SafetensorsFile::write(st_p, {{"format", "pt"}}, tensors, &err)) throw std::runtime_error(err);
-        cuda_ctx.weight_arena().reset();
-        cuda_ctx.scratch_arena().reset();
-        FusionModel m_st(HybridModelConfig{});
-        if (!m_st.load_safetensors(cuda_ctx, st_p, &err)) throw std::runtime_error("Safetensors load failed: " + err);
-        if (m_st.dense_layers()[0].o_proj.dtype != DType::F16) {
-            throw std::runtime_error("Safetensors loader failed to preserve F16 weights on GPU!");
-        }
-        auto st_ids = m_st.generate_cuda(cuda_ctx, {1, 3, 7}, 3, true, false);
-        if (st_ids.size() != 6) throw std::runtime_error("Safetensors generation length mismatch");
-        std::cout << "  [PASS/CHECK] Full F16 Safetensors + config.json load & generation OK\n";
-
         const std::string o_proj = "model.layers.0.self_attn.o_proj.weight";
         const std::string gate = "model.layers.0.mlp.gate_proj.weight";
         const std::string up = "model.layers.0.mlp.up_proj.weight";
-        auto reference = tensors;
+        auto reference = std::move(tensors);
         std::vector<std::pair<std::string, HostTensor>> shard1, shard2;
         const auto scalar = [](float value) {
             auto t = make_ones_f32({1});
@@ -1605,11 +1593,12 @@ void test_phase2_loaders_prefill_and_vulkan_e2e(CudaContext& cuda_ctx) {
 
         const std::vector<int32_t> prompt{1, 3, 7, 5, 4};
         std::vector<float> expected;
-        const auto check_logits = [&](const char* backend, const std::vector<float>& logits) {
+        std::vector<int32_t> expected_ids;
+        const auto check_logits = [&](const char* backend, const std::vector<float>& logits, const auto& ids) {
             const auto error = codec_rel_l2(logits, expected);
             const auto top = [](const auto& row) { return std::max_element(row.begin(), row.end()) - row.begin(); };
             // Packed and expanded projections can round activations differently in FP16 epilogues.
-            if (!(error < 5e-4) || top(logits) != top(expected))
+            if (!(error < 5e-4) || top(logits) != top(expected) || ids != expected_ids)
                 throw std::runtime_error(std::string(backend) + " sharded Safetensors logits rel_l2=" + std::to_string(error));
             std::cout << "  [PASS] " << backend << " sharded BF16/FP8/NVFP4 logits rel_l2=" << error << " top-1 match\n";
         };
@@ -1620,20 +1609,21 @@ void test_phase2_loaders_prefill_and_vulkan_e2e(CudaContext& cuda_ctx) {
             if (!cuda_model.load_safetensors(cuda_ctx, packed ? tmp_dir.string() : st_p, &err, 128))
                 throw std::runtime_error(err);
             const auto logits = cuda_model.forward_prefill_cuda(cuda_ctx, prompt, 0);
-            if (packed) {
-                check_logits("CUDA", logits);
-                if (cuda_model.generate_cuda(cuda_ctx, prompt, 2, true, false).size() != prompt.size() + 2)
-                    throw std::runtime_error("Sharded CUDA generation returned too few tokens");
-            } else expected = logits;
+            const auto ids = cuda_model.generate_cuda(cuda_ctx, prompt, 2, true, false);
+            if (packed) check_logits("CUDA", logits, ids);
+            else {
+                if (cuda_model.dense_layers().front().q_proj.dtype != DType::F16 || ids.size() != prompt.size() + 2)
+                    throw std::runtime_error("Single-file Safetensors failed to preserve F16 projections or generate");
+                expected = logits;
+                expected_ids = ids;
+            }
         }
         VkContext vk(0, 64, 64);
         vk.set_kv_dtype(cuda_ctx.kv_dtype());
         FusionModel vk_model(HybridModelConfig{});
         if (!vk_model.load_safetensors_vulkan(vk, index, &err, 128)) throw std::runtime_error(err);
         const auto logits = vk_model.forward_prefill_vulkan(vk, prompt, 0);
-        check_logits("Vulkan", logits);
-        if (vk_model.generate_vulkan(vk, prompt, 2).size() != prompt.size() + 2)
-            throw std::runtime_error("Sharded Vulkan generation returned too few tokens");
+        check_logits("Vulkan", logits, vk_model.generate_vulkan(vk, prompt, 2));
         std::cout << "  [PASS] Sharded BF16/FP8/NVFP4 Safetensors matches expanded CUDA and Vulkan inference\n";
     }
 

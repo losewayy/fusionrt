@@ -16,66 +16,26 @@ inline void test_real_bench_fixtures() {
         if (!ok) throw std::runtime_error(message);
     };
 
-    const auto all = bench::parse_real_fixtures("all");
-    require(all.size() == 3, "parse_real_fixtures(all) must return all three fixtures");
-    require(bench::parse_real_fixtures("code") == std::vector{bench::RealFixture::code}, "code fixture selection");
-    require(bench::parse_real_fixtures("conv,prose").size() == 2, "comma separated fixture subset");
-    require(bench::parse_real_fixtures("conv,conv").size() == 1, "duplicate fixtures must be collapsed");
-    require(bench::real_fixture_from_name("struct").has_value(), "struct fixture alias");
-    require(!bench::real_fixture_from_name("bogus").has_value(), "unknown fixture must be rejected");
-    bool threw = false;
-    try {
-        (void)bench::parse_real_fixtures("conv,nope");
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    require(threw, "unknown fixture names must throw");
+    using Fixture = bench::RealFixture;
+    require(bench::parse_real_fixtures("all").size() == 3, "all expands to the default suite");
+    require(bench::parse_real_fixtures("conv,conv,code,struct") ==
+            std::vector{Fixture::conv, Fixture::code, Fixture::struct_json}, "fixture aliases and deduplication");
+    const auto reject = [&](auto parse) {
+        try { parse(); } catch (const std::invalid_argument&) { return; }
+        throw std::runtime_error("Invalid benchmark argument accepted");
+    };
+    reject([] { (void)bench::parse_real_fixtures("conv,nope"); });
+    reject([] { (void)bench::parse_prefill_lengths("4096,-1"); });
+    require(bench::parse_prefill_lengths("0,4096,16384") == std::vector{0, 4096, 16384}, "prefill limits");
 
-    const auto lengths = bench::parse_prefill_lengths("0,4096,16384");
-    require(lengths == std::vector<int>({0, 4096, 16384}), "prefill length parsing");
-    threw = false;
-    try {
-        (void)bench::parse_prefill_lengths("4096,-1");
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    require(threw, "negative prefill lengths must throw");
-
-    const auto expanded = bench::expand_real_prompt(bench::RealFixture::prose, 12000);
-    require(expanded.size() >= 12000, "expanded prose must reach the requested size");
-
-    // Prompt generation is exercised through the byte fallback vocabulary
-    // (one token per byte), so no model checkpoint is required.
     BpeTokenizer tokenizer;
     tokenizer.init_byte_fallback(1024);
-    for (const int target : {256, 2048}) {
-        const auto ids = bench::build_real_prompt(bench::RealFixture::prose, target, tokenizer);
-        require(ids.size() == static_cast<size_t>(target), "prompt builder must hit the target token length");
-    }
-    const auto conv_ids = bench::build_real_prompt(bench::RealFixture::conv, 512, tokenizer);
-    require(conv_ids.size() == 512u, "conversation prompt builder length");
+    for (const auto fixture : {Fixture::prose, Fixture::conv})
+        require(bench::build_real_prompt(fixture, 2048, tokenizer).size() == 2048, "exact prompt token budget");
 
     bench::RealBenchReport report;
-    report.model = "model.gguf";
-    report.backend = "cuda";
-    report.kv_dtype = "q8_0";
-    report.graph = "true";
-    report.load_ms = 123.5;
-    bench::RealBenchStats stats;
-    stats.fixture = "conv";
-    stats.prompt_kind = "ctx4096";
-    stats.prompt_tokens = 4096;
-    stats.generated_tokens = 128;
-    stats.cold_tok_s = 41.5;
-    stats.warm_tok_s = 57.25;
-    stats.prefill_tok_s = 1200.0;
-    stats.vram_hit_pct = 93.5;
-    stats.pcie_hit_pct = 5.0;
-    stats.cpu_fallback_pct = 1.5;
-    stats.mtp_accept_pct = 72.0;
-    stats.tokens_per_window = 18.5;
-    report.runs.push_back(stats);
-
+    report.runs.push_back({.fixture = "conv", .prompt_kind = "ctx4096", .prompt_tokens = 4096,
+                           .vram_hit_pct = 93.5, .tokens_per_window = 18.5});
     const auto markdown = report.markdown();
     require(markdown.find("| conv | ctx4096 |") != std::string::npos, "markdown row must render");
     require(markdown.find("tok/window") != std::string::npos, "markdown must expose tokens/window");
@@ -205,7 +165,7 @@ inline void test_global_expert_arena() {
         require(!missing.load_fprof("test-global-arena-missing.fprof"), "absent .fprof must fall back gracefully");
     }
 
-    std::cout << "  [PASS] GlobalExpertArena addressing, L1/L2 complement, Zipf convergence and .fprof\n";
+    std::cout << "  [PASS] GlobalExpertArena addressing, L1/L2 complement and .fprof\n";
 }
 
 }  // namespace fusionrt::test

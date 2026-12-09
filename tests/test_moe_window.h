@@ -277,23 +277,6 @@ void test_cuda_moe_window(CudaContext& ctx) {
     ctx.set_device_profile(profile);
     ctx.set_cpu_moe_q8(true);
     const int minimum = cuda_mmq_prefill_min_rows(ctx);
-    const auto& hw = ctx.cost_hardware();
-
-    // --- Cost-model segments (pure, also exercised by the CPU-only suite) ---
-    if (select_moe_prefill_ubatch(hw, 64 << 20, cuda_prefill_scratch_budget(4096), 8192) != 4096 ||
-        select_moe_prefill_ubatch(hw, 64 << 20, cuda_prefill_scratch_budget(8192), 8192) != 8192)
-        throw std::runtime_error("8K prefill requires its scratch budget");
-    if (select_moe_prefill_ubatch(hw, 0, 512 << 20, 4096) != 512 ||
-        select_moe_prefill_ubatch(hw, 64 << 20, 512 << 20, 4096) < 2048 ||
-        select_moe_prefill_ubatch(hw, 64 << 20, 8 << 20, 4096) != 512 ||
-        select_moe_prefill_ubatch(hw, 64 << 20, 512 << 20, 300) != 300)
-        throw std::runtime_error("select_moe_prefill_ubatch scratch/ceiling gating");
-    if (select_moe_pcie_frac(hw, 8, 1 << 20, 0.0) != 0.0 ||
-        select_moe_pcie_frac(hw, 2, 1 << 20, -1.0) != 0.0 ||
-        select_moe_pcie_frac(hw, 8, 1 << 20, 0.9) != 0.5 ||
-        !(select_moe_pcie_frac(hw, 8, 1 << 20, -1.0) > 0.0))
-        throw std::runtime_error("select_moe_pcie_frac gating");
-
     const auto& f = *std::ranges::find(codec_fixtures, DType::Q3_K, &CodecFixture::type);
     constexpr int H = 256, I = 256, E = 8, K = 2;
     const auto gate = packed_fixture(f, {E, I, H});

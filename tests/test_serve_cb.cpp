@@ -1,5 +1,6 @@
 #include "http_transport.h"
 #include "http_server.h"
+#include "inference_queue.h"
 
 #include <array>
 #include <filesystem>
@@ -475,6 +476,30 @@ void test_thinking_and_prefix_anchor() {
           "Messages HTTP usage must report cache_read_input_tokens");
 }
 
+void test_idle_deadlines() {
+    using Timers = InferenceQueue::IdleTimers;
+    using Action = Timers::Action;
+    const auto start = Timers::Clock::time_point{1s};
+    Timers timers{start};
+    InferenceQueue::IdleHooks hooks;
+    hooks.sleep_seconds = 2;
+    hooks.unload_seconds = 5;
+    hooks.sleep_idle = hooks.unload_idle = [] { return true; };
+    const auto expect = [&](bool sleeping, Action action, auto at) {
+        const auto deadline = timers.next(hooks, sleeping, false);
+        check(deadline && deadline->action == action && deadline->at == at, "Incorrect idle deadline");
+    };
+    expect(false, Action::sleep, start + 2s);
+    expect(true, Action::unload, start + 5s);
+    timers.attempted(Action::sleep, start + 4s);
+    expect(false, Action::unload, start + 5s);
+    timers.attempted(Action::unload, start + 5s);
+    expect(true, Action::unload, start + 10s);
+    check(!timers.next(hooks, false, true), "An unloaded backend has no idle actions");
+    timers.idle_since = start + 12s; // A new request woke the model and completed.
+    expect(false, Action::sleep, start + 14s);
+}
+
 void test_idle_lifecycle() {
     BpeTokenizer tok;
     tok.init_byte_fallback();
@@ -483,8 +508,10 @@ void test_idle_lifecycle() {
     cfg.vocab_size = tok.vocab_size();
 
     ServeLifecycleState state = ServeLifecycleState::Unloaded;
-    std::atomic_int load_count{0}, wake_count{0}, sleep_count{0}, unload_count{0};
-    std::atomic_bool allow_unload{false};
+    std::atomic_int load_count{0}, wake_count{0};
+    std::promise<void> slept;
+    auto asleep = slept.get_future();
+    bool reported_sleep = false;
 
     ServeBackend backend{};
     backend.backend_name = "mock";
@@ -501,13 +528,7 @@ void test_idle_lifecycle() {
     backend.sleep_idle = [&]() -> bool {
         if (state != ServeLifecycleState::Ready) return false;
         state = ServeLifecycleState::Sleeping;
-        ++sleep_count;
-        return true;
-    };
-    backend.unload_idle = [&]() -> bool {
-        if (state == ServeLifecycleState::Unloaded || !allow_unload.load()) return false;
-        state = ServeLifecycleState::Unloaded;
-        ++unload_count;
+        if (!std::exchange(reported_sleep, true)) slept.set_value();
         return true;
     };
     backend.health = [&] {
@@ -535,7 +556,7 @@ void test_idle_lifecycle() {
     std::jthread server([&](std::stop_token stop) {
         try {
             serve_backend_http(backend, cfg, tok, "mock-lazy", "127.0.0.1", 0, {}, {}, stop,
-                               [&](int port) { listening.set_value(port); }, ServeIdlePolicy{0.08, 0.25});
+                               [&](int port) { listening.set_value(port); }, ServeIdlePolicy{0.01, 0});
             exit_outcome.set_value();
         } catch (...) { exit_outcome.set_exception(std::current_exception()); }
     });
@@ -561,51 +582,16 @@ void test_idle_lifecycle() {
         check(raw.starts_with("HTTP/1.1 200"), "Expected /health 200: " + raw);
         return JsonValue::parse(raw.substr(raw.find("\r\n\r\n") + 4)).as_object();
     };
-    auto wait_lifecycle = [&](std::string_view target) {
-        const auto deadline = Clock::now() + 3s;
-        while (Clock::now() < deadline) {
-            auto h = get_health();
-            if (h.at("lifecycle").as_string() == target) return h;
-            std::this_thread::sleep_for(15ms);
-        }
-        throw std::runtime_error("Timed out waiting for lifecycle=" + std::string(target));
-    };
+    const auto initial = get_health();
+    check(initial.at("lifecycle").as_string() == "unloaded" &&
+          !std::get<bool>(initial.at("loaded").val) && load_count == 0, "Server must start unloaded");
 
-    auto get_bool = [](const JsonValue& v) {
-        check(v.is_bool(), "Expected boolean JSON field");
-        return std::get<bool>(v.val);
-    };
-
-    // 1. Lazy startup must report unloaded without touching weights.
-    const auto h0 = get_health();
-    check(h0.at("lifecycle").as_string() == "unloaded" && !get_bool(h0.at("loaded")) && load_count == 0,
-          "Lazy startup must start unloaded");
-
-    // 2. First request loads weights on demand and returns 200 OK.
-    const auto r1 = http_call("POST", text_route, text_body("hi", false));
-    check(r1.starts_with("HTTP/1.1 200") && load_count == 1 && wake_count == 0,
-          "First request must lazy-load model");
-
-    // 3. After idle sleep window, server enters sleeping without unloading.
-    const auto h_sleep = wait_lifecycle("sleeping");
-    check(get_bool(h_sleep.at("loaded")) && get_bool(h_sleep.at("sleeping")) &&
-          sleep_count == 1 && unload_count == 0, "Idle timer must transition to sleeping");
-
-    // 4. Request while sleeping wakes cleanly without full reload.
-    const auto r2 = http_call("POST", text_route, text_body("hi", false));
-    check(r2.starts_with("HTTP/1.1 200") && wake_count == 1 && load_count == 1,
-          "Wake from sleeping must not reload from scratch");
-
-    // 5. After proving wake, allow the idle policy to unload.
-    allow_unload = true;
-    const auto h_unload = wait_lifecycle("unloaded");
-    check(!get_bool(h_unload.at("loaded")) && unload_count == 1,
-          "Idle unload timer must transition from sleeping to unloaded");
-
-    // 6. Request while unloaded reloads on demand.
-    const auto r3 = http_call("POST", text_route, text_body("hi", false));
-    check(r3.starts_with("HTTP/1.1 200") && load_count == 2,
-          "Request after idle unload must reload transparently");
+    const auto first = http_call("POST", text_route, text_body("hi", false));
+    check(first.starts_with("HTTP/1.1 200") && load_count == 1, "First request must lazy-load model");
+    check(asleep.wait_for(3s) == std::future_status::ready, "Idle server never called the sleep hook");
+    const auto resumed = http_call("POST", text_route, text_body("hi", false));
+    check(resumed.starts_with("HTTP/1.1 200") && wake_count == 1 && load_count == 1,
+          "A request to the sleeping backend must wake it without reloading");
 
     server.request_stop();
     server.join();
@@ -622,6 +608,7 @@ int main() {
         test_fused_row_cap();
         test_legacy();
         test_thinking_and_prefix_anchor();
+        test_idle_deadlines();
         test_idle_lifecycle();
         std::cout << "[PASS] CPU HTTP continuous batching & idle lifecycle: fused row routing, fallback, SSE, disconnect, capacity, grammar/stop, legacy, lazy/sleep/unload\n";
         return 0;

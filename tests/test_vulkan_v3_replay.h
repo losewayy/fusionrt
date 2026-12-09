@@ -130,13 +130,9 @@ void test_vk_v3_batch(VkContext& vk) {
 }
 
 void test_vk_v3_quant_gemv(VkContext& vk) {
-    constexpr DType types[] = {
-        DType::F32, DType::F16, DType::BF16, DType::Q4_0, DType::Q8_0, DType::Q4_1,
-        DType::Q4_K, DType::Q5_K, DType::Q6_K, DType::Q2_K,
-#define VULKAN_V3_CODEC_TYPE(name, id, block, bytes) DType::name,
-        FUSIONRT_WEIGHT_CODEC_FORMATS(VULKAN_V3_CODEC_TYPE)
-#undef VULKAN_V3_CODEC_TYPE
-    };
+    // Cover the legacy unspecialized entry points. The full codec matrix
+    // goes through the production dispatcher in test_vk_native_matmul.
+    constexpr DType types[]{DType::F32, DType::F16, DType::BF16, DType::Q4_K, DType::IQ3_S};
     constexpr int n = 17, rows = 8;
     auto& arena = vk.scratch_arena();
     for (const auto type : types) {
@@ -173,7 +169,7 @@ inline void test_vulkan_v3_replay() {
         VkContext vk(device.device_index, 0, 4);
         test_vk_v3_batch(vk);
         test_vk_v3_quant_gemv(vk);
-        std::cout << "  [PASS] Vulkan V3 replay, barriers, and 23 GEMV formats on " << device.name << '\n';
+        std::cout << "  [PASS] Vulkan replay, hazards and legacy GEMV fallbacks on " << device.name << '\n';
     }
 }
 

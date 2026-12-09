@@ -86,6 +86,40 @@ public:
         std::function<bool()> is_unloaded;
     };
 
+    struct IdleTimers {
+        using Clock = std::chrono::steady_clock;
+        enum class Action { sleep, unload };
+
+        Clock::time_point idle_since;
+        Clock::time_point last_sleep_attempt = Clock::time_point::min();
+        Clock::time_point last_unload_attempt = Clock::time_point::min();
+
+        struct Deadline {
+            Clock::time_point at;
+            Action action;
+        };
+
+        std::optional<Deadline> next(const IdleHooks& hooks, bool sleeping, bool unloaded) const {
+            if (unloaded) return std::nullopt;
+            const auto after = [&](Clock::time_point last_attempt, double seconds) {
+                return std::max(idle_since, last_attempt) +
+                    std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
+            };
+            std::optional<Deadline> deadline;
+            if (hooks.unload_seconds > 0 && hooks.unload_idle)
+                deadline = Deadline{after(last_unload_attempt, hooks.unload_seconds), Action::unload};
+            if (!sleeping && hooks.sleep_seconds > 0 && hooks.sleep_idle) {
+                const auto at = after(last_sleep_attempt, hooks.sleep_seconds);
+                if (!deadline || at < deadline->at) deadline = Deadline{at, Action::sleep};
+            }
+            return deadline;
+        }
+
+        void attempted(Action action, Clock::time_point at) {
+            (action == Action::sleep ? last_sleep_attempt : last_unload_attempt) = at;
+        }
+    };
+
     void run(std::stop_token stop, size_t slots, const std::function<void()>& on_retire,
              const DecodeRound& decode_round = {}) {
         run(stop, slots, on_retire, decode_round, IdleHooks{});
@@ -96,21 +130,18 @@ public:
         using Clock = std::chrono::steady_clock;
         using Progress = GenerationProgress;
         std::vector<Job> active;
-        Clock::time_point idle_since = Clock::now();
-        auto last_sleep_attempt = Clock::time_point::min();
-        auto last_unload_attempt = Clock::time_point::min();
+        IdleTimers timers{Clock::now()};
         const auto retire = [&](Job& job) {
             job.task = {}; // GPU lease and response state are released before reusing this slot.
             on_retire();
             job.pipe->finish();
-            if (active.empty()) idle_since = Clock::now();
+            if (active.empty()) timers.idle_since = Clock::now();
         };
         const auto advance = [](Job& job) {
             const auto next = job.task.advance();
             job.batch_item = next.progress == Progress::more ? next.batch_item : nullptr;
             return next.progress;
         };
-        enum class IdleAction { none, sleep, unload };
         while (!stop.stop_requested()) {
             if (decode_round) {
                 std::array<GenerationBatchItem*, kMaxFusedDecodeRows> items{};
@@ -137,38 +168,19 @@ public:
             // If the head needs more KV than is currently available, don't let later
             // requests take capacity ahead of it. The other leases still make progress.
             if (!waiting && active.size() < slots) {
-                std::optional<Clock::time_point> deadline;
-                IdleAction action = IdleAction::none;
+                std::optional<IdleTimers::Deadline> deadline;
                 if (active.empty()) {
                     const bool unloaded = idle.is_unloaded && idle.is_unloaded();
                     const bool sleeping = !unloaded && idle.is_sleeping && idle.is_sleeping();
-                    if (!unloaded) {
-                        auto to_dur = [](double sec) {
-                            return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(sec));
-                        };
-                        if (idle.unload_seconds > 0 && idle.unload_idle) {
-                            deadline = std::max(idle_since, last_unload_attempt) + to_dur(idle.unload_seconds);
-                            action = IdleAction::unload;
-                        }
-                        if (!sleeping && idle.sleep_seconds > 0 && idle.sleep_idle) {
-                            const auto sleep_at = std::max(idle_since, last_sleep_attempt) + to_dur(idle.sleep_seconds);
-                            if (!deadline || sleep_at < *deadline) {
-                                deadline = sleep_at;
-                                action = IdleAction::sleep;
-                            }
-                        }
-                    }
+                    deadline = timers.next(idle, sleeping, unloaded);
                 }
-                if (auto job = take(stop, active.empty(), deadline)) {
+                if (auto job = take(stop, active.empty(), deadline ? std::optional{deadline->at} : std::nullopt)) {
                     if (advance(*job) == Progress::done || cancelled(*job)) retire(*job);
                     else active.push_back(std::move(*job));
-                } else if (!stop.stop_requested() && active.empty() && action != IdleAction::none &&
-                           deadline && Clock::now() >= *deadline) {
-                    const bool sleeping = action == IdleAction::sleep;
-                    const bool changed = sleeping ? idle.sleep_idle() : idle.unload_idle();
-                    // Retry each action on its own interval. A failing sleep must not
-                    // postpone unload or spin on an already expired deadline.
-                    (sleeping ? last_sleep_attempt : last_unload_attempt) = Clock::now();
+                } else if (!stop.stop_requested() && active.empty() && deadline && Clock::now() >= deadline->at) {
+                    const bool changed = deadline->action == IdleTimers::Action::sleep ? idle.sleep_idle() : idle.unload_idle();
+                    // Failed actions retry independently without postponing the other deadline.
+                    timers.attempted(deadline->action, Clock::now());
                     if (changed && idle.on_state_change) idle.on_state_change();
                 }
             }

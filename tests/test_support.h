@@ -53,7 +53,8 @@ struct CudaReviewTestAccess {
     static CheckpointAllocator& checkpoint_allocator(FusionModel& model);
     static size_t& checkpoint_reserve_override(FusionModel& model);
     static CudaGraphExec& graph(FusionModel& model);
-    static void test_qwen4_checkpoints(CudaContext& ctx);
+    static void reject_incomplete_qwen4_checkpoint(CudaContext&, FusionModel&, const std::vector<int32_t>&,
+                                                  std::span<const InputEmbedding>);
 };
 }  // namespace fusionrt
 #endif

@@ -263,6 +263,31 @@ void live_moe_and_pinned_admission() {
     require(quota.reserved() == 0, "Unload must return the pool capacity");
 }
 
+void moe_prefill_and_pcie_limits() {
+    using namespace fusionrt;
+    constexpr size_t cold_bytes = 64 * MiB, tight = 64 * MiB;
+    CostHardware hw{.hbm_bw_gbps = 256., .cpu_q4_gemv_gbps = 8., .pcie_h2d_gbps = 32., .pcie_latency_us = 0.1};
+    const auto roomy = cuda_prefill_scratch_budget(kMoePrefillUbatchMax);
+    const auto rows = [&](size_t missing, size_t scratch, int context) {
+        return select_moe_prefill_ubatch(hw, missing, scratch, context);
+    };
+    const int small = rows(cold_bytes, tight, kMoePrefillUbatchMax);
+    const int large = rows(cold_bytes, roomy, kMoePrefillUbatchMax);
+    require(small > 0 && static_cast<size_t>(small) * kMoePrefillResidentScratchPerToken <= tight,
+            "MoE prefill must fit the scratch budget");
+    require(small < large && large <= kMoePrefillUbatchMax && rows(0, roomy, kMoePrefillUbatchMax) < large &&
+            rows(cold_bytes, roomy, 300) <= 300, "MoE prefill must respect the context and use the larger budget");
+
+    const auto split = [&](int experts, double requested) {
+        return select_moe_pcie_frac(hw, experts, cold_bytes, requested);
+    };
+    require(split(8, 0.) == 0. && split(2, -1.) == 0. &&
+            split(8, -1.) > 0. && split(8, -1.) < 1. && split(8, 0.9) <= 0.9,
+            "PCIe split must honor opt-out, ignore narrow routes and keep a valid fraction");
+    hw.pcie_h2d_gbps = 0;
+    require(split(8, -1.) == 0., "Auto split must not stream without a measured link");
+}
+
 void mapped_expert_backing() {
     auto desc = fusionrt::Tensor::make_contiguous({2, 1, 256}, DType::Q4_K, fusionrt::Backend::CPU);
     auto bytes = std::make_shared<std::vector<uint8_t>>(desc.nbytes());
@@ -304,6 +329,7 @@ int main() {
         kv_types_and_rounding();
         preallocated_arena();
         live_moe_and_pinned_admission();
+        moe_prefill_and_pcie_limits();
         mapped_expert_backing();
         std::cout << "Fit planner: 8 CPU test groups passed\n";
         return 0;

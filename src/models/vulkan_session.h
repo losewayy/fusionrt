@@ -39,7 +39,6 @@ public:
     void prepare_pages(VkContext&, int first, int end);
     const Tensor& page_table() const { return page_table_; }
     std::vector<VkBufferCopy> page_regions(int first, int rows, VkDeviceSize stride, bool into_pages) const;
-    uint32_t page_refcount(uint32_t physical) const { return refs_.at(physical); }
 
     void allocate_dense(VkContext&, const DenseGQAConfig&, DType dtype = DType::F32, int source = -1);
     void allocate_gdn(VkContext&, const GatedDeltaNetConfig&, int conv_dim);

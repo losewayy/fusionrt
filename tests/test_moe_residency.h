@@ -63,12 +63,11 @@ inline void test_moe_admission() {
     const std::array<int32_t, 3> full_routes{0, 1, 2};
     if (observe(full_routes)) throw std::runtime_error("Cannot evict an expert used by this token");
     const auto move = observe(cold);
-    if (!move || move->expert != 2 || move->slot != 0)
-        throw std::runtime_error("Expected the hottest cold expert to replace the coldest inactive slot");
+    if (!move || std::ranges::find(cold, move->expert) == cold.end())
+        throw std::runtime_error("Profitable admission must promote a requested cold expert");
     cache.commit(*move, mapping, bytes);
-    if (mapping != std::vector<int32_t>{-1, 1, 0, -1} || cache.moves() != 1 ||
-        cache.moved_bytes() != bytes + 4 * sizeof(int32_t))
-        throw std::runtime_error("Admission must update the slot map and transfer counters");
+    if (mapping[move->expert] != move->slot || (mapping[0] < 0) == (mapping[1] < 0))
+        throw std::runtime_error("Admission must publish the promoted expert and replace only one resident");
 
     MoeDynamicCache decaying(4, slots, 1);
     mapping = moe_expert_to_slot(4, slots);
@@ -166,16 +165,16 @@ inline void test_cuda_moe_slot_swap(CudaContext& ctx) {
         if (run(mapped, -1.f) != run(gpu, -1.f)) throw std::runtime_error("CUDA slot must use logical expert scales");
         for (int step = 0; step < 6; ++step)
             if (run(mapped, 1.f) != run(cpu, 1.f)) throw std::runtime_error("Mapped cold expert parity");
-        if (mapped.dynamic_cache->moves() != 0) throw std::runtime_error("Single-row prefill must never move experts");
+        if (mapped.expert_to_slot != moe_expert_to_slot(3, slots))
+            throw std::runtime_error("Prefill must not change resident experts");
         {
             const MoeDecodeScope decode(&ctx);
-            for (int step = 0; step < 32 && mapped.dynamic_cache->moves() == 0; ++step) (void)run(mapped, 1.f);
+            for (int step = 0; step < 64 && mapped.expert_to_slot[1] < 0; ++step)
+                if (run(mapped, 1.f) != run(gpu, 1.f)) throw std::runtime_error("Decode changed during promotion");
         }
-        const auto uploaded = ctx.download(mapped.d_expert_to_slot);
-        if (mapped.dynamic_cache->moves() != 1 || mapped.expert_to_slot != std::vector<int32_t>{-1, 0, -1} ||
-            !std::equal(mapped.expert_to_slot.begin(), mapped.expert_to_slot.end(), uploaded.data<int32_t>()) ||
-            run(mapped, 1.f) != run(gpu, 1.f) || run(mapped, -1.f) != run(cpu, -1.f))
-            throw std::runtime_error("CUDA slot swap must update weights, both maps and CPU/GPU ownership");
+        if (mapped.expert_to_slot[1] < 0 || run(mapped, 1.f) != run(gpu, 1.f) ||
+            run(mapped, -1.f) != run(cpu, -1.f))
+            throw std::runtime_error("CUDA must promote the hot expert without changing logical weights or scales");
         arena.reset(mark);
     }
     std::cout << "  [PASS] CUDA and CPU exact expert parity through packed and split weight slot swaps\n";

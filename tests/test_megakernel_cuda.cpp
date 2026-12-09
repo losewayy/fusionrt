@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
-#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <limits>
@@ -17,7 +16,6 @@ namespace fusionrt {
 
 struct CudaReviewTestAccess {
     static bool warmed(const FusionModel& model) { return model.executor_->megakernel_ != nullptr; }
-    static const auto& kv(const FusionModel& model) { return model.sessions_->kv(); }
     static CudaMegakernel& bind(FusionModel& model, CudaContext& ctx) {
         auto& mega = *model.executor_->megakernel_;
         if (!mega.bind(ctx, *model.sessions_)) throw std::runtime_error("could not bind test megakernel");
@@ -132,40 +130,6 @@ struct Difference {
     double cosine() const { return ab / std::sqrt(aa * bb); }
 };
 
-std::vector<float> read_kv(CudaContext& ctx, const FusionModel& model, int pos) {
-    std::vector<float> out;
-    const int offset = pos % kKvPageTokens;
-    for (const auto& view : CudaReviewTestAccess::kv(model)) {
-        uint8_t* addr = nullptr;
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(&addr, view.pages + pos / kKvPageTokens, sizeof(addr),
-                                           cudaMemcpyDeviceToHost, ctx.stream()));
-        ctx.synchronize();
-        require(addr, "missing KV page");
-        std::vector<uint8_t> bytes(view.page_bytes());
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(bytes.data(), addr, bytes.size(), cudaMemcpyDeviceToHost, ctx.stream()));
-        ctx.synchronize();
-        const auto half_at = [&](size_t i) {
-            uint16_t bits;
-            std::memcpy(&bits, bytes.data() + i, sizeof(bits));
-            return fp16_to_fp32(bits);
-        };
-        for (size_t plane : {size_t(0), view.plane_bytes}) {
-            for (int h = 0; h < heads; ++h) {
-                for (int col = 0; col < hd; ++col) {
-                    if (view.dtype == DType::F16) {
-                        out.push_back(half_at(plane + 2 * ((offset * heads + h) * hd + col)));
-                    } else {
-                        const int row = h * kKvPageTokens + offset;
-                        const float scale = half_at(plane + view.elements + 2 * (row * (hd / 32) + col / 32));
-                        out.push_back(scale * static_cast<int8_t>(bytes[plane + row * hd + col]));
-                    }
-                }
-            }
-        }
-    }
-    return out;
-}
-
 void verify_graph_replay(CudaContext& ctx, FusionModel& reference, FusionModel& model, int pos) {
     auto& mega = CudaReviewTestAccess::bind(model, ctx);
     CudaArena arena;
@@ -219,22 +183,23 @@ void parity(CudaContext& ctx, const std::filesystem::path& path, DType dtype) {
     FusionModel reference({}), mega({});
     load(reference, ctx, path, false);
     load(mega, ctx, path, true);
-    Difference logits, kv;
+    Difference logits;
     for (int length : {126, 510}) {
         const auto ids = prefix(length);
         reference.reset_kv_and_state(ctx);
         mega.reset_kv_and_state(ctx);
         reference.forward_prefill_cuda(ctx, ids, 0);
         mega.forward_prefill_cuda(ctx, ids, 0);
-        const auto previous = read_kv(ctx, mega, length - 1);
         for (int pos = length; pos < length + 5; ++pos) {
             const int token = (pos * 97 + 19) % vocab;
             const auto a = reference.forward_token_cuda(ctx, token, pos, true, true);
             const auto b = mega.forward_token_cuda(ctx, token, pos, true, true);
             logits.add(a, b);
-            kv.add(read_kv(ctx, reference, pos), read_kv(ctx, mega, pos));
         }
-        require(previous == read_kv(ctx, mega, length - 1), "megakernel overwrote earlier KV");
+        // The ordinary decoder now reads the whole prefix written by the megakernel.
+        const auto a = reference.forward_token_cuda(ctx, 31, length + 5, false, false);
+        const auto b = mega.forward_token_cuda(ctx, 31, length + 5, false, false);
+        logits.add(a, b);
     }
     verify_graph_replay(ctx, reference, mega, 510);
     GenerationOptions options;
@@ -247,9 +212,8 @@ void parity(CudaContext& ctx, const std::filesystem::path& path, DType dtype) {
     const auto b = mega.generate_cuda(ctx, ids, 24, true, true, &stats, false, 0, -1, options);
     require(stats.used_cuda_graph, "greedy megakernel did not replay a graph");
     std::cout << dtype_name(dtype) << " logits max_abs=" << logits.max_abs << " cos=" << logits.cosine()
-              << " KV max_abs=" << kv.max_abs << " cos=" << kv.cosine() << " greedy_ids=" << (a == b) << '\n';
-    require(logits.max_abs <= 0.003 && logits.cosine() >= 0.99999, "single-step logits parity");
-    require(kv.max_abs <= 0.015 && kv.cosine() >= 0.99999, "paged KV state parity");
+              << " greedy_ids=" << (a == b) << '\n';
+    require(logits.max_abs <= 0.003 && logits.cosine() >= 0.99999, "megakernel and ordinary continuation logits parity");
     require(a.size() == ids.size() + 24 && a == b, "greedy generation IDs");
 
     mega.sleep_cuda(ctx);

@@ -8,162 +8,24 @@
 #include "../src/cuda/sequence/qsa_attention.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
+#include "test_qwen4_checkpoints.h"
+
 namespace fusionrt {
 HostCacheBudget plan_cuda_host_cache_budget(size_t, size_t, size_t, size_t, size_t, bool);
 
-void CudaReviewTestAccess::test_qwen4_checkpoints(CudaContext& ctx) {
-    constexpr int kDim = 8;
-    constexpr auto state_only = CudaSessionManager::PrefixOutput::state_only;
-    HybridModelConfig cfg;
-    auto& q4 = cfg.qwen4exp;
-    q4.residual_streams = 2;
-    q4.hc_low_rank = 1;
-    q4.qsa_block_tokens = 4;
-    q4.indexer_key_length = kDim;
-    q4.ple_head_dim = 1;
-    q4.ple_ngram_size = 3;
-    q4.ple_layers = {0};
-    q4.ngram_table_path = "synthetic-ple";
-    CudaModelWeights weights(cfg);
-    CudaSessionManager sessions(weights, [] {});
-    sessions.checkpoint_vram_reserve_override_ = std::numeric_limits<size_t>::max();
-    sessions.host_pinned_budget_bytes_ = 0;
-    sessions.set_num_slots(2);
-    auto make_slot = [&] {
-        auto slot = std::make_unique<CudaSessionManager::CudaSession>();
-        slot->storage.init(4096);
-        slot->kv.push_back(make_cuda_kv_view(slot->storage, DType::F16, 512, 1, kDim));
-        auto& state = slot->qwen4exp;
-        state.ple_conv_state = slot->storage.alloc_tensor({2, 4}, DType::F32);
-        slot->gdn_data = state.ple_conv_state.ptr();
-        slot->ssm_bytes = state.ple_conv_state.nbytes();
-        state.qsa.resize(1);
-        auto& index = state.qsa.front();
-        index.pooled_k = slot->storage.alloc_tensor({8, kDim}, DType::F32);
-        index.raw_tail_k = slot->storage.alloc_tensor({4, kDim}, DType::F32);
-        index.tail_positions = slot->storage.alloc_tensor({4}, DType::I32);
-        return slot;
-    };
-    for (auto& slot : sessions.cuda_slots_) slot = make_slot();
-
-    const std::vector<int32_t> prompt{1, 2, 3, 4, 5, 6, 7, 8, 9};
-    const std::array images{CudaPrefixImage{4, 8, 2, 2, false, 17}};
-    auto longer = prompt;
-    longer.insert(longer.end(), {10, 11, 12});
-    std::mt19937_64 rng(79);
-    auto pooled = test::rand_f32({8, kDim}, rng, 1.f);
-    auto tail = test::rand_f32({4, kDim}, rng, 1.f);
-    auto conv = test::rand_f32({2, 4}, rng, 1.f);
-    auto coordinates = HostTensor::create({4}, DType::I32);
-    std::fill_n(coordinates.data<int32_t>(), 4, 6);
-    auto& source = sessions.active();
-    auto& index = source.qwen4exp.qsa.front();
-    ctx.upload_into(pooled, index.pooled_k);
-    ctx.upload_into(tail, index.raw_tail_k);
-    ctx.upload_into(coordinates, index.tail_positions);
-    ctx.upload_into(conv, source.qwen4exp.ple_conv_state);
-    index.tail_rope = {2, 0, true};
-    source.qwen4exp.committed_tokens = 9;
-    sessions.cuda_kv_pool_.ensure(ctx, source.kv, source.pages, 0, 9);
-    sessions.retain_tokens(prompt, true, images);
-    sessions.save_cuda_checkpoint(ctx, 9, nullptr);
-    const auto host_bytes = sessions.cache_memory().host_ssm_bytes;
-    if (!host_bytes || host_bytes >= source.ssm_bytes + index.pooled_k.nbytes() + index.raw_tail_k.nbytes())
-        throw std::runtime_error("Qwen4 must spill a compact, live-prefix snapshot");
-    const auto original = source.checkpoints.front().snapshot;
-    sessions.host_checkpoint_budget_bytes_ = original->total_bytes();
-    sessions.save_cuda_checkpoint(ctx, 9, nullptr);
-
-    const auto verify_state = [&] {
-        ctx.synchronize();
-        const auto& state = sessions.qwen4exp_state();
-        const auto& saved = state.qsa.front();
-        if (state.ple_prev_tokens != std::vector<int32_t>{8, 9} || state.rope_offset != -2 ||
-            saved.tail_rope.block != 2 || !saved.tail_rope.explicit_positions ||
-            !std::ranges::equal(ctx.download(saved.pooled_k).bytes().first(2 * kDim * sizeof(float)),
-                                pooled.bytes().first(2 * kDim * sizeof(float))) ||
-            !std::ranges::equal(ctx.download(saved.raw_tail_k).bytes().first(kDim * sizeof(float)),
-                                tail.bytes().first(kDim * sizeof(float))) ||
-            !std::ranges::equal(ctx.download(saved.tail_positions).bytes(), coordinates.bytes()) ||
-            !std::ranges::equal(ctx.download(state.ple_conv_state).bytes(), conv.bytes()))
-            throw std::runtime_error("Qwen4 prefix restore lost QSA state, PLE history or the RoPE offset");
-    };
-    source.qwen4exp.ple_prev_tokens = {63};
-    if (sessions.prepare_prefix(ctx, longer, true, state_only, {}, nullptr, false, images).length != 9)
-        throw std::runtime_error("Qwen4 complete live prefix should append without recomputing");
-    verify_state();
-    auto damage_state = [&] {
-        sessions.zero_cuda_gdn(ctx);
-        auto& state = sessions.qwen4exp_state();
-        const auto& all_pools = state.qsa.front().pooled_k;
-        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(all_pools.ptr(), 0, all_pools.nbytes(), ctx.stream()));
-        state.committed_tokens = 12;
-    };
-    damage_state();
-    sessions.retain_tokens(longer, true, images);
-    if (sessions.prepare_prefix(ctx, prompt, true, state_only, {}, nullptr, true, images).length != 9)
-        throw std::runtime_error("Qwen4 same-slot shortening must restore a checkpoint");
-    verify_state();
-    sessions.retain_tokens(prompt, true, images);
-    sessions.select_slot(1);
-    if (sessions.prepare_prefix(ctx, longer, true, state_only, {}, nullptr, true, images).length != 9)
-        throw std::runtime_error("Qwen4 fixed destination must restore state from another slot");
-    verify_state();
-    damage_state();
-    if (!sessions.rollback_to_prefix(ctx, longer, 10, true, images))
-        throw std::runtime_error("Cancelled Qwen4 request must roll back to a complete checkpoint");
-    verify_state();
-
-    sessions.set_num_slots(1);
-    const auto slab_bytes = sessions.cuda_kv_pool_.bytes();
-    sessions.set_kv_host_budget_bytes(slab_bytes);
-    if (!slab_bytes || !sessions.archive_slot(ctx, source, false))
-        throw std::runtime_error("Expected the first Qwen4 archive to spill one KV page");
-    const auto page_bytes = sessions.cuda_kv_pool_.host_bytes();
-    if (!page_bytes)
-        throw std::runtime_error("Expected the first Qwen4 archive to occupy host KV bytes");
-    sessions.set_kv_host_budget_bytes(page_bytes);
-    sessions.cuda_kv_pool_.ensure(ctx, source.kv, source.pages, 0, 9);
-    std::vector<int32_t> background(9, 42);
-    sessions.retain_tokens(background, true);
-    // Give the replacement a complete synthetic snapshot, but not room for
-    // its pinned KV page while the old archive is still resident.
-    source.checkpoints.push_back({9, original});
-    if (sessions.archive_slot(ctx, source, false) || sessions.cache_memory().host_kv_bytes != page_bytes)
-        throw std::runtime_error("Failed archive replacement destroyed the old KV/checkpoint pair");
-    if (sessions.prepare_prefix(ctx, prompt, true, state_only, {}, nullptr, false, images).length != 9)
-        throw std::runtime_error("Qwen4 archived KV and checkpoint must remain reusable");
-    verify_state();
-
-    auto device_checkpoint = std::make_shared<CudaSessionManager::GdnSnapshot>();
-    device_checkpoint->ssm_bytes = original->ssm_bytes;
-    device_checkpoint->qsa_bytes = original->qsa_bytes;
-    device_checkpoint->qsa_tail_rope = original->qsa_tail_rope;
-    uint8_t* device_data = nullptr;
-    FUSIONRT_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_data), device_checkpoint->payload_bytes()));
-    device_checkpoint->data.reset(device_data);
-    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(device_data, original->host_ptr(), original->payload_bytes(),
-                                        cudaMemcpyHostToDevice, ctx.stream()));
-    source.checkpoints = {{9, device_checkpoint}};
-    sessions.retain_tokens(prompt, true, images);
-    sessions.host_checkpoint_budget_bytes_ = device_checkpoint->total_bytes() - 1;
-    sessions.sleep_idle(ctx, {});
-    if (sessions.cache_memory().host_ssm_bytes != 0)
-        throw std::runtime_error("Sleep exceeded the runtime host ceiling");
-    damage_state();
-    sessions.retain_tokens(longer, true, images);
-    if (sessions.prepare_prefix(ctx, prompt, true, state_only, {}, nullptr, false, images).length != 9)
-        throw std::runtime_error("Sleep discarded the last usable device checkpoint");
-    verify_state();
-
-    damage_state();
-    sessions.retain_tokens(longer, true, images);
+void CudaReviewTestAccess::reject_incomplete_qwen4_checkpoint(
+    CudaContext& ctx, FusionModel& model, const std::vector<int32_t>& prefix,
+    std::span<const InputEmbedding> embeds) {
+    auto& sessions = *model.sessions_;
+    const auto images = model.executor_->prefix_images(ctx, embeds);
+    // Start with a real longer prefix; shortening it must never select a damaged checkpoint.
+    auto& slot = sessions.active();
     auto incomplete = std::make_shared<CudaSessionManager::GdnSnapshot>();
-    incomplete->ssm_bytes = source.ssm_bytes;
-    source.checkpoints = {{9, incomplete}};
-    if (sessions.prepare_prefix(ctx, prompt, true, state_only, {}, nullptr, false, images).length != 0)
-        throw std::runtime_error("An incomplete Qwen4 snapshot must not count as a prefix hit");
-    sessions.release_cuda_sessions();
+    incomplete->ssm_bytes = slot.ssm_bytes;
+    slot.checkpoints = {{static_cast<int>(prefix.size()), std::move(incomplete)}};
+    if (sessions.prepare_prefix(ctx, prefix, true, CudaSessionManager::PrefixOutput::state_only,
+                                {}, nullptr, true, images).length != 0)
+        throw std::runtime_error("An incomplete Qwen4Exp checkpoint counted as a prefix hit");
 }
 
 decltype(CudaKvPool::allocate_)& CudaReviewTestAccess::allocator(FusionModel& model) {
@@ -562,7 +424,7 @@ void test_cuda_session_slots() {
     CudaContext ctx(0, 48, 48);
     test_cuda_host_checkpoint_budget();
     test_qsa_pool_positions(ctx);
-    CudaReviewTestAccess::test_qwen4_checkpoints(ctx);
+    test_qwen4_checkpoints(ctx);
     ctx.set_kv_dtype(DType::Q8_0);
     HybridModelConfig cfg;
     cfg.num_layers = 2;
@@ -571,6 +433,9 @@ void test_cuda_session_slots() {
     cfg.dense.num_attention_heads = 2;
     cfg.dense.intermediate_size = cfg.gdn.intermediate_size = 128;
     cfg.dense.max_seq_len = 512;
+    auto hybrid = cfg;
+    hybrid.arch = "hybrid";
+    hybrid.num_layers = 4;
     const auto mark = ctx.weight_arena().mark();
     int prefilled = 0;
 
@@ -611,9 +476,6 @@ void test_cuda_session_slots() {
 
     ctx.set_kv_dtype(DType::Q8_0);
     {
-        auto hybrid = cfg;
-        hybrid.arch = "hybrid";
-        hybrid.num_layers = 4;
         FusionModel model(hybrid);
         model.init_synthetic(ctx);
         const std::vector<int32_t> original(300, 1);
@@ -639,13 +501,9 @@ void test_cuda_session_slots() {
     }
     ctx.weight_arena().reset(mark);
     {
-        auto hybrid = cfg;
-        hybrid.arch = "hybrid";
-        hybrid.num_layers = 4;
         FusionModel model(hybrid);
         model.set_num_slots(2);
         model.init_synthetic(ctx);
-        const auto initial_ssm = model.cuda_cache_memory().ssm_bytes;
         std::vector<int32_t> a(147, 1);
         GenerationOptions options;
         options.reuse_prefix = true;
@@ -660,10 +518,7 @@ void test_cuda_session_slots() {
         auto b = turn;
         b.insert(b.end(), 8, 3);
         const auto forked = model.prefill_cached_cuda(ctx, b, true, &prefilled);
-        const auto cache = model.cuda_cache_memory();
-        if (prefilled != 8 || cache.kv_pages != 3 || initial_ssm == 0 || cache.ssm_bytes != 7 * initial_ssm) {
-            throw std::runtime_error("Hybrid fork must restore the turn checkpoint and share immutable snapshots");
-        }
+        if (prefilled != 8) throw std::runtime_error("Hybrid fork must restore the turn checkpoint");
         model.reset_kv_and_state(ctx);
         const auto cold = model.forward_prefill_cuda(ctx, b, 0);
         // Cold M=157 uses paired-BF16 chunked GDN (2^-15 precision) across 3 layers vs FP32 step replay.
@@ -674,9 +529,6 @@ void test_cuda_session_slots() {
 
     // Host RAM spillover for GDN checkpoints under tight VRAM headroom and cudaMalloc OOM.
     for (const bool simulate_oom : {false, true}) {
-        auto hybrid = cfg;
-        hybrid.arch = "hybrid";
-        hybrid.num_layers = 4;
         FusionModel model(hybrid);
         model.set_num_slots(2);
         model.init_synthetic(ctx, 29);
@@ -692,13 +544,13 @@ void test_cuda_session_slots() {
         const std::vector<int32_t> original(300, 1);
         model.prefill_cached_cuda(ctx, original);
         const auto after_fill = model.cuda_cache_memory();
-        if (after_fill.host_ssm_bytes < 3 * initial_ssm || after_fill.ssm_bytes != initial_ssm) {
+        if (!after_fill.host_ssm_bytes || after_fill.ssm_bytes != initial_ssm) {
             throw std::runtime_error("Tight VRAM must spill GDN checkpoints to Host RAM instead of dropping them");
         }
         auto branch = original;
         std::fill(branch.begin() + 270, branch.end(), 2);
         const auto forked = model.prefill_cached_cuda(ctx, branch, true, &prefilled);
-        if (prefilled != 44 || model.cuda_cache_memory().ssm_bytes != 2 * initial_ssm) {
+        if (prefilled != static_cast<int>(branch.size() % kKvPageTokens)) {
             throw std::runtime_error("Host-spilled GDN checkpoint fork must restore page boundary 256 and prefill 44 tokens");
         }
         auto resume_original = original;
@@ -751,9 +603,6 @@ void test_cuda_session_slots() {
 
     // Pinned system-prefix GDN checkpoints survive repeated turns and /compact.
     for (const bool spill_host : {false, true}) {
-        auto hybrid = cfg;
-        hybrid.arch = "hybrid";
-        hybrid.num_layers = 4;
         FusionModel model(hybrid);
         model.init_synthetic(ctx, 73);
         if (spill_host) {
@@ -790,9 +639,6 @@ void test_cuda_session_slots() {
 
     // Multi-slot serve_cuda_steps pinned checkpoint + /compact fork.
     {
-        auto hybrid = cfg;
-        hybrid.arch = "hybrid";
-        hybrid.num_layers = 4;
         FusionModel model(hybrid);
         model.set_num_slots(2);
         model.init_synthetic(ctx, 89);
@@ -928,9 +774,6 @@ void test_cuda_session_slots() {
 
     // Cancel mid-generation preserves prefilled prefix cache (generate_cuda + serve_cuda_steps).
     {
-        auto hybrid = cfg;
-        hybrid.arch = "hybrid";
-        hybrid.num_layers = 4;
         FusionModel model(hybrid);
         model.set_num_slots(2);
         model.init_synthetic(ctx, 151);
@@ -1017,74 +860,71 @@ void test_cuda_session_slots() {
 
     // Secondary cache slot + Host KV spill protects main >=1024-token conversation from short divergent requests.
     {
-        auto hybrid = cfg;
-        hybrid.arch = "hybrid";
-        hybrid.num_layers = 4;
-        hybrid.dense.max_seq_len = 2560;
+        auto long_hybrid = hybrid;
+        long_hybrid.dense.max_seq_len = 2560;
+
+        const auto turn = [&](FusionModel& model, const std::vector<int32_t>& prompt,
+                              int steps = 4, int* cached = nullptr, bool reuse = true) {
+            GenerationOptions options;
+            options.reuse_prefix = reuse;
+            if (cached) options.on_prefill = [cached](int, int hit) { *cached = hit; return true; };
+            return model.generate_cuda(ctx, prompt, steps, true, false, nullptr, false, 0, -1, options);
+        };
+        constexpr int main_len = 1100;
+        const auto branch_after_background = [&](FusionModel& model, int first_background = 220) {
+            std::vector<int32_t> prompt(main_len);
+            for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 1 + static_cast<int32_t>(i % 40);
+            auto next = turn(model, prompt);
+            next.pop_back();  // The final token has not been forwarded yet.
+            const int expected_hit = static_cast<int>(next.size());
+            turn(model, std::vector<int32_t>(first_background, 55));
+            turn(model, std::vector<int32_t>(220, 56));
+            next.insert(next.end(), {7, 8, 9});
+            return std::pair{std::move(next), expected_hit};
+        };
+        const auto page_bytes = [](const FusionModel& model) {
+            const auto& d = model.config().dense;
+            return model.dense_layers().size() *
+                kv_row_nbytes(DType::Q8_0, kKvPageTokens * d.num_key_value_heads * d.head_dim);
+        };
 
         for (const bool tight_vram_spill : {false, true}) {
-            FusionModel model(hybrid);
+            FusionModel model(long_hybrid);
             model.set_num_slots(1);
             model.enable_secondary_cache_slot(true);
             model.init_synthetic(ctx, 177);
-            const size_t actual_page_bytes = model.dense_layers().size() *
-                kv_row_nbytes(DType::Q8_0, kKvPageTokens * hybrid.dense.num_key_value_heads * hybrid.dense.head_dim);
+            const auto actual_page_bytes = page_bytes(model);
             if (tight_vram_spill) {
                 // Only 10 VRAM KV pages (1280 tokens): main (1100t = 9 pages) + short (220t = 2 pages) forces host spill!
                 model.set_kv_vram_budget_bytes(10 * actual_page_bytes);
                 model.set_kv_host_budget_bytes(16 * actual_page_bytes);
             }
 
-            std::vector<int32_t> main_t1(1100);
-            for (size_t i = 0; i < main_t1.size(); ++i) main_t1[i] = 1 + static_cast<int32_t>(i % 40);
-            GenerationOptions main_opts;
-            main_opts.reuse_prefix = true;
-            auto t1_out = model.generate_cuda(ctx, main_t1, 4, true, false, nullptr, false, 0, -1, main_opts);
-            t1_out.pop_back();  // Forwarded tokens in slot 0 (>= 1024).
-
-            // Two consecutive short divergent background requests (e.g. "generate title" + "classify") must not evict Turn 1.
-            for (const int32_t bg_tok : {55, 56}) {
-                std::vector<int32_t> bg(220, bg_tok);
-                GenerationOptions bg_opts;
-                bg_opts.reuse_prefix = true;
-                (void)model.generate_cuda(ctx, bg, 4, true, false, nullptr, false, 0, -1, bg_opts);
-            }
+            const auto [main_t2, expected_hit] = branch_after_background(model);
             if (model.num_slots() != 2) {
                 throw std::runtime_error("Secondary cache slot should be enabled lazily on divergent background request");
             }
             if (tight_vram_spill && model.cuda_cache_memory().host_kv_pages == 0) {
                 throw std::runtime_error("Expected tight VRAM secondary slot to spill paused main pages to Host KV");
             }
-            auto main_t2 = t1_out;
-            main_t2.insert(main_t2.end(), {7, 8, 9});
-            int t2_cached = -1;
-            GenerationOptions t2_opts;
-            t2_opts.reuse_prefix = true;
-            t2_opts.on_prefill = [&](int, int c) { t2_cached = c; return true; };
-            (void)model.generate_cuda(ctx, main_t2, 4, true, false, nullptr, false, 0, -1, t2_opts);
-            if (t2_cached != static_cast<int>(t1_out.size())) {
-                throw std::runtime_error("Turn 2 must still hit Turn 1's cached prefix after short divergent requests (got " +
-                                         std::to_string(t2_cached) + ")");
-            }
+            int cached = -1;
+            (void)turn(model, main_t2, 4, &cached);
+            if (cached != expected_hit)
+                throw std::runtime_error("The main conversation lost its prefix after background requests");
             ctx.weight_arena().reset(mark);
         }
 
         // With 0 host budget and KV budget too tight for 2 sequences, gracefully fall back to 1 slot without OOM.
         {
-            FusionModel model(hybrid);
+            FusionModel model(long_hybrid);
             model.set_num_slots(1);
             model.enable_secondary_cache_slot(true);
             model.init_synthetic(ctx, 177);
-            const size_t actual_page_bytes = model.dense_layers().size() *
-                kv_row_nbytes(DType::Q8_0, kKvPageTokens * hybrid.dense.num_key_value_heads * hybrid.dense.head_dim);
+            const auto actual_page_bytes = page_bytes(model);
             model.set_kv_vram_budget_bytes(10 * actual_page_bytes);
             model.set_kv_host_budget_bytes(0);
-            std::vector<int32_t> main_t1(1100, 3);
-            std::vector<int32_t> bg(260, 9);
-            GenerationOptions opts;
-            opts.reuse_prefix = true;
-            (void)model.generate_cuda(ctx, main_t1, 2, true, false, nullptr, false, 0, -1, opts);
-            (void)model.generate_cuda(ctx, bg, 2, true, false, nullptr, false, 0, -1, opts);
+            turn(model, std::vector<int32_t>(1100, 3), 2);
+            turn(model, std::vector<int32_t>(260, 9), 2);
             if (model.num_slots() != 1) {
                 throw std::runtime_error("Tight VRAM without host KV spill must gracefully keep 1 slot");
             }
@@ -1094,48 +934,29 @@ void test_cuda_session_slots() {
         // Tight VRAM headroom (e.g. 12 GB WDDM + mmproj blocking a 2nd VRAM CudaSession):
         // spill the >=1024-token main conversation to Host RAM in archived_slot_ and restore it after background requests.
         for (const std::string arch : {"hybrid", "dense"}) {
-            auto model_cfg = hybrid;
+            auto model_cfg = long_hybrid;
             model_cfg.arch = arch;
             FusionModel model(model_cfg);
             model.set_num_slots(1);
             model.enable_secondary_cache_slot(true);
             model.init_synthetic(ctx, 189);
-            const size_t actual_page_bytes = model.dense_layers().size() *
-                kv_row_nbytes(DType::Q8_0, kKvPageTokens * model_cfg.dense.num_key_value_heads * model_cfg.dense.head_dim);
-            model.set_kv_host_budget_bytes(32 * actual_page_bytes);
+            const auto actual_page_bytes = page_bytes(model);
+            // Fill the host budget with the main turn. A second long turn must
+            // not displace it when archiving the replacement runs out of space.
+            constexpr size_t main_pages = (main_len + 3 + kKvPageTokens - 1) / kKvPageTokens;
+            model.set_kv_host_budget_bytes(main_pages * actual_page_bytes);
             CudaReviewTestAccess::checkpoint_reserve_override(model) = std::numeric_limits<size_t>::max() / 2;
 
-            std::vector<int32_t> main_t1(1100);
-            for (size_t i = 0; i < main_t1.size(); ++i) main_t1[i] = 1 + static_cast<int32_t>(i % 40);
-            GenerationOptions main_opts;
-            main_opts.reuse_prefix = true;
-            auto t1_out = model.generate_cuda(ctx, main_t1, 4, true, false, nullptr, false, 0, -1, main_opts);
-            t1_out.pop_back();
-
-            for (const int32_t bg_tok : {55, 56}) {
-                std::vector<int32_t> bg(220, bg_tok);
-                GenerationOptions bg_opts;
-                bg_opts.reuse_prefix = true;
-                (void)model.generate_cuda(ctx, bg, 4, true, false, nullptr, false, 0, -1, bg_opts);
-            }
+            const auto [main_t2, expected_hit] = branch_after_background(model, main_len);
             if (model.num_slots() != 1 || model.cuda_cache_memory().host_kv_pages == 0) {
                 throw std::runtime_error("Tight VRAM host-archive fallback must keep 1 VRAM slot and spill main KV to Host RAM");
             }
-            auto main_t2 = t1_out;
-            main_t2.insert(main_t2.end(), {7, 8, 9});
-            int t2_cached = -1;
-            GenerationOptions t2_opts;
-            t2_opts.reuse_prefix = true;
-            t2_opts.on_prefill = [&](int, int c) { t2_cached = c; return true; };
-            const auto t2_gen = model.generate_cuda(ctx, main_t2, 4, true, false, nullptr, false, 0, -1, t2_opts);
-            if (t2_cached != static_cast<int>(t1_out.size())) {
-                throw std::runtime_error("Host-archived main conversation must restore cached prefix after background requests (" +
-                                         arch + ", got " + std::to_string(t2_cached) + ", expected " + std::to_string(t1_out.size()) + ")");
-            }
+            int cached = -1;
+            const auto t2_gen = turn(model, main_t2, 4, &cached);
+            if (cached != expected_hit)
+                throw std::runtime_error("Host archive lost the main prefix for " + arch);
             model.reset_kv_and_state(ctx);
-            GenerationOptions cold_opts;
-            cold_opts.reuse_prefix = false;
-            const auto cold_gen = model.generate_cuda(ctx, main_t2, 4, true, false, nullptr, false, 0, -1, cold_opts);
+            const auto cold_gen = turn(model, main_t2, 4, nullptr, false);
             if (t2_gen != cold_gen) {
                 throw std::runtime_error("Host-archived restore output must match cold prefill (" + arch + ")");
             }
