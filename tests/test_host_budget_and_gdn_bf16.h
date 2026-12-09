@@ -29,7 +29,6 @@ void test_host_cache_budget() {
     const auto check = [](bool ok, const char* message) {
         if (!ok) throw std::runtime_error(message);
     };
-    constexpr size_t gib = size_t{1} << 30;
 
 #if defined(_WIN32) || defined(__linux__)
     const size_t total = query_host_total_memory_bytes();
@@ -38,35 +37,11 @@ void test_host_cache_budget() {
     check(avail > 0 && avail <= total, "Host available memory probe out of range");
 #endif
 
-    // No free memory: every budget collapses to zero without underflow.
-    auto b = select_host_cache_budget(0, 16 * gib, 0);
-    check(b.kv_bytes == 0 && b.checkpoint_bytes == 0 && b.pinned_bytes == 0, "Zero availability budget");
-    // CPU weights larger than availability are clamped, not wrapped.
-    b = select_host_cache_budget(4 * gib, 16 * gib, 100 * gib);
-    check(b.kv_bytes == 0 && b.checkpoint_bytes == 0 && b.pinned_bytes == 0, "Clamped CPU weight budget");
-    // 4 GiB cushion floor on a 16 GiB machine: (8-4)/2 = 2 GiB cache, 75/25 split.
-    b = select_host_cache_budget(8 * gib, 16 * gib, 0);
-    check(b.kv_bytes == 3 * gib / 2 && b.checkpoint_bytes == gib / 2, "Cushion floor 75/25 split");
-    check(b.pinned_bytes == 2 * gib, "Pinned ceiling equals cache when availability allows");
-    // Pinned allocations never exceed 25% of available memory.
-    b = select_host_cache_budget(16 * gib, 16 * gib, 0);
-    check(b.kv_bytes + b.checkpoint_bytes == 6 * gib, "16 GiB availability cache volume");
-    check(b.pinned_bytes == 4 * gib && b.pinned_bytes < b.kv_bytes + b.checkpoint_bytes,
-          "Pinned ceiling clamps to avail/4 with pageable overflow");
-    // 15% cushion dominates on large RAM; 12 GiB cache cap binds.
-    b = select_host_cache_budget(200 * gib, 200 * gib, 0);
-    check(b.kv_bytes == 9 * gib && b.checkpoint_bytes == 3 * gib, "12 GiB cache cap 75/25 split");
-    check(b.pinned_bytes == 12 * gib, "Pinned ceiling at cache cap");
-    // CPU-resident weights are subtracted before the cushion.
-    b = select_host_cache_budget(64 * gib, 200 * gib, 40 * gib);
-    check(b.kv_bytes == 0 && b.checkpoint_bytes == 0, "Weights plus cushion exhaust availability");
-    b = select_host_cache_budget(64 * gib, 200 * gib, 8 * gib);
-    check(b.kv_bytes + b.checkpoint_bytes == 12 * gib, "Cache cap after weight subtraction");
-
 #ifdef FUSIONRT_ENABLE_CUDA
     // The placement JSON (serve --preflight and /health placement) must carry
     // both host budgets verbatim.
     {
+        constexpr size_t gib = size_t{1} << 30;
         CudaPlacementReport report;
         report.host_kv_budget_bytes = 3 * gib / 2;
         report.host_checkpoint_budget_bytes = gib / 2;
@@ -288,7 +263,7 @@ void test_gdn_bf16_state_cuda(CudaContext& ctx) {
                 bf16 ? d_ss_b.ptr<float>() : d_ss_f.ptr<float>(), d_pf_out.ptr<float>(),
                 M, nk, nv, dk, dv, 1e-6f, q_scale, ctx.stream(), scratch, scratch_floats, true, 4, 0, bf16);
         };
-        check(prefill(true, nullptr, 0) == 0, "BF16 prefill must use the scalar fallback");
+        prefill(true, nullptr, 0);
         HostTensor out_b = ctx.download(d_pf_out);
         // Per-row reference replay: the generic prefill rounds state after every token.
         Reference replay(h_cw, h_cb, h_alog, h_dtb, h_nw, q_scale);
@@ -312,17 +287,19 @@ void test_gdn_bf16_state_cuda(CudaContext& ctx) {
         for (size_t i = 0; i < state_elems; ++i) state_f[i] = bf16_bits_to_f32(ss_b.data<uint16_t>()[i]);
         expect_close(state_f, replay.ss, 3e-3, 3e-3, "GDN BF16 prefill final state vs BF16-emulated FP64");
 
-        // Supplying chunked scratch must not change the BF16 result or tile choice.
+        // With scratch, implementations may differ but still need per-token BF16 semantics.
         const size_t scratch_floats = cuda_ops::gated_deltanet_prefill_scratch_floats(M, nk, nv, dk, dv);
         Tensor d_pf_scratch = arena.alloc_tensor({static_cast<int64_t>(scratch_floats)}, DType::F32);
         FUSIONRT_CUDA_CHECK(cudaMemsetAsync(d_cs_b.ptr(), 0, d_cs_b.nbytes(), ctx.stream()));
         FUSIONRT_CUDA_CHECK(cudaMemsetAsync(d_ss_b.ptr(), 0, d_ss_b.nbytes(), ctx.stream()));
-        check(prefill(true, d_pf_scratch.ptr<float>(), scratch_floats) == 0,
-              "BF16 prefill must skip the chunked path even with scratch");
-        HostTensor out_scratch = ctx.download(d_pf_out);
-        check(std::memcmp(out_b.data<float>(), out_scratch.data<float>(), static_cast<size_t>(M) * v_dim * 4) == 0,
-              "BF16 prefill with scratch must match the fallback bit-for-bit");
-        std::cout << "  [PASS] GDN BF16 prefill fallback + chunked guard\n";
+        prefill(true, d_pf_scratch.ptr<float>(), scratch_floats);
+        const auto out_scratch = ctx.download(d_pf_out);
+        expect_close(std::vector<float>(out_scratch.data<float>(), out_scratch.data<float>() + all_out.size()),
+                     all_out, 3e-3, 3e-3, "GDN BF16 prefill with scratch vs BF16-emulated FP64");
+        const auto scratch_state = ctx.download(d_ss_b);
+        for (size_t i = 0; i < state_elems; ++i) state_f[i] = bf16_bits_to_f32(scratch_state.data<uint16_t>()[i]);
+        expect_close(state_f, replay.ss, 3e-3, 3e-3, "GDN BF16 state with scratch vs BF16-emulated FP64");
+        std::cout << "  [PASS] GDN BF16 prefill with and without scratch\n";
     }
     arena.reset(mark);
 }

@@ -212,12 +212,13 @@ void test_vk_v3_speculation(VkContext& vk) {
     };
     GenerationOptions options;
     options.spec_ngram = 4;
-    const ScopedSamCosts fixed_costs;
-    const std::array<int32_t, 3> continuation{baseline[prompt.size() + 1],
-        (baseline[prompt.size() + 2] + 1) % cfg.vocab_size, 0};
-    options.spec_corpus = sam_fixture(std::span(baseline).first(prompt.size() + 1), continuation);
+    // One ordinary decode establishes the gate's AR cost before the first match.
+    const auto anchor = prompt.size() + 2;
+    const std::array<int32_t, 3> continuation{baseline[anchor],
+        (baseline[anchor + 1] + 1) % cfg.vocab_size, 0};
+    options.spec_corpus = sam_fixture(std::span(baseline).first(anchor), continuation);
     const auto ngram_stats = verify(options);
-    if (ngram_stats.spec_accepted >= ngram_stats.spec_proposed)
+    if (!ngram_stats.spec_accepted || ngram_stats.spec_accepted >= ngram_stats.spec_proposed)
         throw std::runtime_error("N-gram fixture did not exercise target recurrent rollback");
     options = {};
     options.draft_model = &draft;

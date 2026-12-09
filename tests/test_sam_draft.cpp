@@ -65,75 +65,41 @@ void test_index() {
 }
 
 void test_gate() {
+    constexpr int cap = SamDraftGate::max_draft;
+    const SamDraftMatch short_match{SamDraftGate::min_match_dynamic - 1, cap};
+    const SamDraftMatch dynamic{SamDraftGate::min_match_dynamic, cap};
+    const SamDraftMatch corpus{SamDraftGate::min_match_corpus, cap, true};
     SamDraftGate gate;
-    const SamDraftMatch short_match{3, 7}, medium{6, 7}, strong{9, 7};
-    require(!gate.choose(medium, 1, 7).width, "SAM probed before measuring AR");
+    require(!gate.choose(dynamic, 1, cap).width, "SAM probed before measuring AR");
     gate.observe_ar(10);
-    require(!gate.choose(short_match, 1, 7).width, "SAM admitted a short match");
-    const auto first = gate.choose(medium, 1, 7);
-    require(first.width == 3 && first.probe, "SAM failed to probe a medium match conservatively");
-    gate.observe_verify(medium, 1, first, 0, 1, 14);
-    require(!gate.choose(medium, 2, 7).width, "SAM ignored unprofitable-probe cooldown");
-    const auto fresh = gate.choose(strong, 2, 7);
-    require(fresh.width == 7 && fresh.probe, "New strong match did not jump to full width");
-    gate.observe_verify(strong, 2, fresh, 0, 1, 25);
-    require(!gate.choose(strong, 2, 7).width, "SAM repeated a failed suffix during cooldown");
-    const auto second = gate.choose(strong, 3, 7);
-    require(second.width == 3 && second.probe, "SAM did not sample the graph-compatible width");
-    gate.observe_verify(strong, 3, second, 3, 3, 12);
-    const auto decision = gate.choose(strong, 4, 7);
-    require(decision.width == 3 && !decision.probe, "SAM did not select the best measured width directly");
+    require(!gate.choose(short_match, 1, cap).width, "SAM admitted a short match");
+    require(!gate.choose({corpus.match_len - 1, cap, true}, 1, cap).width, "SAM admitted a short corpus match");
+    const auto probe = gate.choose(dynamic, 1, 1);
+    require(probe.probe && probe.width == 1, "SAM did not probe within the request limit");
+    gate.observe_verify(dynamic, 1, probe, 0, 1, 30);
+    require(!gate.choose(dynamic, 1, cap).width && !gate.choose(dynamic, 2, cap).width,
+            "SAM kept probing after an unprofitable rejection");
+    require(gate.choose(corpus, 1, cap).probe, "Dynamic backoff muted the independent corpus source");
 
-    SamDraftGate strict;
-    strict.observe_ar(10);
-    const auto probe = strict.choose(medium, 1, 1);
-    strict.observe_verify(medium, 1, probe, 1, 1, 19.7);
-    strict.advance(127);
-    require(!strict.choose(medium, 1, 1).width && !strict.choose(medium, 2, 1).width,
-            "SAM ignored its measured 3% margin or retried before its suffix TTL");
-    strict.advance();
-    const auto retry_cold = strict.choose(medium, 1, 1);
-    require(retry_cold.probe, "SAM did not refill exploration after the failed-suffix TTL");
-    strict.observe_verify(medium, 1, retry_cold, 1, 1, 8);
-    require(strict.choose(medium, 1, 1).width == 1 && !strict.choose(medium, 1, 1).probe,
-            "A warm verification did not recover a cold bucket");
+    const auto wait_for_probe = [&] {
+        for (int generated = 0; generated < 4096; ++generated) {
+            gate.advance();
+            if (const auto decision = gate.choose(dynamic, 1, 1); decision.probe) return decision;
+        }
+        throw std::runtime_error("A failed suffix did not recover after sustained generation");
+    };
+    const auto retry = wait_for_probe();
+    gate.observe_verify(dynamic, 1, retry, 1, 1, 1);
+    require(gate.choose(dynamic, 1, 1).width == 1 && !gate.choose(dynamic, 1, 1).probe,
+            "SAM discarded profitable measured verification");
 
     SamDraftGate debt;
     debt.observe_ar(10);
-    debt.observe_lookup(250);
-    for (int i = 0; i < 64; ++i) debt.observe_lookup(0);
-    const auto debt_probe = debt.choose(medium, 1, 1);
-    debt.observe_verify(medium, 1, debt_probe, 1, 1, 18);
-    require(!debt.choose(medium, 2, 1).width, "SAM ignored request-level lookup losses");
-
-    SamDraftGate cooled;
-    cooled.observe_ar(10);
-    const SamDraftMatch short_dynamic{5, 7}, short_corpus{5, 7, true}, medium_corpus{6, 7, true};
-    require(!cooled.choose(short_corpus, 1, 7).width, "SAM admitted a corpus match below six tokens");
-    const auto low = cooled.choose(short_dynamic, 1, 7);
-    require(low.width == 3 && low.probe, "SAM did not admit its one short dynamic probe");
-    cooled.observe_verify(short_dynamic, 1, low, 0, 1, 14);
-    require(cooled.choose(medium_corpus, 1, 7).probe, "Dynamic cooldown muted the independent corpus source");
-    cooled.advance(31);
-    require(!cooled.choose(medium, 2, 7).width, "SAM first cooldown ended before 32 steps");
-    cooled.advance();
-    require(!cooled.choose(short_dynamic, 3, 7).width, "SAM refilled a short-match bucket too early");
-    const auto medium_probe = cooled.choose(medium, 2, 7);
-    require(medium_probe.probe, "SAM first cooldown did not expire at 32 steps");
-    cooled.observe_verify(medium, 2, medium_probe, 0, 1, 20);
-    cooled.advance(63);
-    require(!cooled.choose(medium, 4, 7).width, "SAM second cooldown ended before 64 steps");
-    cooled.advance();
-    const auto retry = cooled.choose(medium, 4, 7);
-    require(retry.probe, "SAM second cooldown did not expire at 64 steps");
-    cooled.observe_verify(medium, 4, retry, 1, 2, 40);
-    require(!cooled.choose(strong, 4, 7).width && cooled.choose(strong, 5, 7).probe,
-            "Only a genuinely new strong suffix can break cooldown");
-    cooled.advance(127);
-    require(!cooled.choose(medium, 4, 7).width, "SAM persistent rejection did not back off to 128 steps");
-    cooled.advance();
-    require(cooled.choose(medium, 4, 7).probe && cooled.choose(short_dynamic, 1, 7).probe,
-            "SAM did not refill the medium and short buckets after backoff");
+    for (int i = 0; i < 64; ++i) debt.observe_lookup(1000);
+    const auto debt_probe = debt.choose(dynamic, 1, 1);
+    require(debt_probe.probe, "Lookup losses stopped all exploration");
+    debt.observe_verify(dynamic, 1, debt_probe, 1, 1, 1);
+    require(!debt.choose(dynamic, 1, 1).width, "SAM exploited a probe despite request-level losses");
 }
 
 void test_corpus() {

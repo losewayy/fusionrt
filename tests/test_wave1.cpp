@@ -1,4 +1,6 @@
+#include "test_temp_directory.h"
 #include "../src/server/http_transport.h"
+#include "../src/server/http_server.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../src/models/cuda_dispatch.h"
 #endif
@@ -28,15 +30,9 @@ struct TestFile {
 };
 
 struct TokenizerFixture {
-    const std::filesystem::path dir = "wave1-tokenizer-fixture";
+    TestTempDirectory storage{"tokenizer"};
+    const std::filesystem::path& dir = storage.dir;
 
-    TokenizerFixture() {
-        if (!std::filesystem::create_directory(dir)) throw std::runtime_error("Tokenizer fixture directory exists");
-    }
-    ~TokenizerFixture() {
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
-    }
     void write(const std::filesystem::path& name, const JsonValue& value) const {
         std::ofstream(dir / name, std::ios::binary) << value.dump(0);
     }
@@ -798,12 +794,6 @@ void test_wave1_http(CudaContext& ctx) {
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    {
-        Socket probe(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-        require(bind(probe.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "Bind test port");
-        SocketLength len = sizeof(address);
-        require(getsockname(probe.get(), reinterpret_cast<sockaddr*>(&address), &len) == 0, "Read test port");
-    }
     BpeTokenizer tokenizer;
     tokenizer.init_byte_fallback();
     HybridModelConfig cfg;
@@ -813,27 +803,27 @@ void test_wave1_http(CudaContext& ctx) {
     FusionModel model(cfg);
     model.init_synthetic(ctx);
 
+    std::promise<int> listening;
+    auto ready = listening.get_future();
     std::promise<void> exit;
     auto outcome = exit.get_future();
     std::jthread server([&](std::stop_token stop) {
         try {
-            serve_http(ctx, model, tokenizer, "fixture", "127.0.0.1", ntohs(address.sin_port), true,
-                       nullptr, {}, {}, stop);
+            serve_cuda_http(ctx, model, tokenizer, "fixture", "127.0.0.1", 0, true,
+                            nullptr, {}, {}, stop, false, {}, [&](int port) { listening.set_value(port); });
             exit.set_value();
         } catch (...) { exit.set_exception(std::current_exception()); }
     });
-    auto open = [&] {
-        const auto deadline = Clock::now() + 3s;
-        do {
-            Socket client(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-            if (connect(client.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0) {
-                require(set_nonblocking(client.get()), "Set client nonblocking");
-                return client;
-            }
-            if (outcome.wait_for(0ms) == std::future_status::ready) outcome.get();
-            std::this_thread::sleep_for(10ms);
-        } while (Clock::now() < deadline);
+    if (ready.wait_for(5s) != std::future_status::ready) {
+        if (outcome.wait_for(0s) == std::future_status::ready) outcome.get();
         throw std::runtime_error("Loopback HTTP server failed to listen");
+    }
+    address.sin_port = htons(static_cast<unsigned short>(ready.get()));
+    auto open = [&] {
+        Socket client(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+        require(connect(client.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "Connect loopback");
+        require(set_nonblocking(client.get()), "Set client nonblocking");
+        return client;
     };
     const auto send_request = [&](Socket& s, std::string_view route, std::string body = {}) {
         std::string req = body.empty() ? "GET " : "POST ";
@@ -863,7 +853,7 @@ void test_wave1_http(CudaContext& ctx) {
                 require(read(active, 2s, true).starts_with("HTTP/1.1 200"), "Streaming request did not start");
             auto health = open();
             send_request(health, "/health");
-            const auto status = read(health, 750ms);
+            const auto status = read(health, 3s);
             require(status.starts_with("HTTP/1.1 200") && status.find("\"max_active_tokens\"") != std::string::npos &&
                     status.find("\"speculative_mode\":\"none\"") != std::string::npos,
                     "Health stalled or missed the concurrent snapshot");

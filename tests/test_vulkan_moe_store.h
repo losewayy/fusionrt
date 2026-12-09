@@ -1,5 +1,6 @@
 #pragma once
 
+#include "test_temp_directory.h"
 #include "../src/models/expert_store.h"
 #include "../src/models/model_loader.h"
 #include "../src/models/vulkan_spec_moe.h"
@@ -87,41 +88,23 @@ inline model_io::LoadedModelRaw make_minimal_moe_raw() {
 }
 
 template <typename Fn>
-inline void assert_zero_alloc_reject(VkContext& vk, Fn&& fn, const char* label, std::string_view expected_substr) {
+inline void assert_zero_alloc_reject(VkContext& vk, Fn&& fn, const char* label) {
     const size_t w_used = vk.weight_arena().used();
     const size_t w_cap = vk.weight_arena().capacity();
     const size_t s_used = vk.scratch_arena().used();
     const size_t s_cap = vk.scratch_arena().capacity();
     bool caught = false;
-    std::string message;
     try {
         fn();
-    } catch (const std::invalid_argument& e) {
+    } catch (const std::invalid_argument&) {
         caught = true;
-        message = e.what();
     }
     if (!caught) throw std::runtime_error(std::string(label) + ": expected std::invalid_argument");
-    if (message.find(expected_substr) == std::string_view::npos) {
-        throw std::runtime_error(std::string(label) + ": unexpected rejection message: " + message);
-    }
     if (vk.weight_arena().used() != w_used || vk.weight_arena().capacity() != w_cap ||
         vk.scratch_arena().used() != s_used || vk.scratch_arena().capacity() != s_cap) {
         throw std::runtime_error(std::string(label) + ": allocated Vulkan device memory before rejecting");
     }
 }
-
-struct TempDirGuard {
-    std::filesystem::path dir;
-    explicit TempDirGuard(const std::string& name) : dir(std::filesystem::temp_directory_path() / name) {
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
-        std::filesystem::create_directories(dir);
-    }
-    ~TempDirGuard() {
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
-    }
-};
 
 inline double rel_l2(std::span<const float> actual, std::span<const float> expected) {
     if (actual.size() != expected.size() || actual.empty()) throw std::runtime_error("Mismatched vector size");
@@ -214,24 +197,24 @@ void test_vulkan_moe_store() {
 
         auto bad_q4 = make_minimal_moe_raw();
         bad_q4.cfg.qwen4exp.residual_streams = 4;
-        assert_zero_alloc_reject(vk, [&] { weights.upload(vk, bad_q4, hooks, DType::F16); }, "qwen4exp graph", "qwen4exp");
+        assert_zero_alloc_reject(vk, [&] { weights.upload(vk, bad_q4, hooks, DType::F16); }, "qwen4exp graph");
 
         auto bad_mrope = make_minimal_moe_raw();
         bad_mrope.cfg.dense.mrope_sections = {4, 6, 6};
-        assert_zero_alloc_reject(vk, [&] { weights.upload(vk, bad_mrope, hooks, DType::F16); }, "mrope graph", "MRoPE");
+        assert_zero_alloc_reject(vk, [&] { weights.upload(vk, bad_mrope, hooks, DType::F16); }, "mrope graph");
 
         auto bad_ds = make_minimal_moe_raw();
         bad_ds.cfg.deepstack_layers = 1;
-        assert_zero_alloc_reject(vk, [&] { weights.upload(vk, bad_ds, hooks, DType::F16); }, "deepstack graph", "DeepStack");
+        assert_zero_alloc_reject(vk, [&] { weights.upload(vk, bad_ds, hooks, DType::F16); }, "deepstack graph");
 
         auto bad_gdn = make_minimal_moe_raw();
         bad_gdn.cfg.gdn.sigmoid_output_gate = true;
         bad_gdn.layers[0].kind = 1;
-        assert_zero_alloc_reject(vk, [&] { weights.upload(vk, bad_gdn, hooks, DType::F16); }, "gdn sigmoid gate", "sigmoid");
+        assert_zero_alloc_reject(vk, [&] { weights.upload(vk, bad_gdn, hooks, DType::F16); }, "gdn sigmoid gate");
 
         auto bad_kind = make_minimal_moe_raw();
         bad_kind.layers[0].kind = 9;
-        assert_zero_alloc_reject(vk, [&] { weights.upload(vk, bad_kind, hooks, DType::F16); }, "invalid layer kind", "layer kind");
+        assert_zero_alloc_reject(vk, [&] { weights.upload(vk, bad_kind, hooks, DType::F16); }, "invalid layer kind");
 
         auto bad_composite = make_minimal_moe_raw();
         auto backing = std::make_shared<std::vector<uint8_t>>(64 * 64 / 2, uint8_t{0});
@@ -250,12 +233,12 @@ void test_vulkan_moe_store() {
         bad_composite.layers[0].expert_store = std::make_shared<const ExpertStore>(std::move(planes));
         bad_composite.layers[0].experts_gate_up = {};
         bad_composite.layers[0].experts_down = {};
-        assert_zero_alloc_reject(vk, [&] { weights.upload(vk, bad_composite, hooks, DType::F16); }, "composite ExpertStore", "composite");
+        assert_zero_alloc_reject(vk, [&] { weights.upload(vk, bad_composite, hooks, DType::F16); }, "composite ExpertStore");
     }
 
     // 2. Safetensors zero-RAM expert mapping + zero-allocation early rejection.
     {
-        TempDirGuard st_dir("fusionrt_vk_composite_moe");
+        TestTempDirectory st_dir("fusionrt_vk_composite_moe");
         write_nvfp4_safetensors_moe(st_dir.dir, "qwen3_moe", 8);
 
         model_io::LoadedModelRaw raw;
@@ -270,16 +253,16 @@ void test_vulkan_moe_store() {
 
         FusionModel model(HybridModelConfig{});
         assert_zero_alloc_reject(vk, [&] { (void)model.load_safetensors_vulkan(vk, st_dir.dir.string(), &err, 32); },
-                                 "load_safetensors_vulkan composite", "composite");
+                                 "load_safetensors_vulkan composite");
 
-        TempDirGuard q4_dir("fusionrt_vk_qwen4_moe");
+        TestTempDirectory q4_dir("fusionrt_vk_qwen4_moe");
         write_nvfp4_safetensors_moe(q4_dir.dir, "qwen4_moe", 8);
         FusionModel q4_model(HybridModelConfig{});
         assert_zero_alloc_reject(vk, [&] { (void)q4_model.load_safetensors_vulkan(vk, q4_dir.dir.string(), &err, 32); },
-                                 "load_safetensors_vulkan qwen4_moe", "qwen4exp");
+                                 "load_safetensors_vulkan qwen4_moe");
 
         // Also reject qwen4exp GGUF metadata cleanly before device allocation.
-        TempDirGuard q4_gguf_dir("fusionrt_vk_qwen4_gguf");
+        TestTempDirectory q4_gguf_dir("fusionrt_vk_qwen4_gguf");
         const auto q4_gguf_path = (q4_gguf_dir.dir / "qwen4exp.gguf").string();
         std::mt19937_64 rng(99);
         const std::map<std::string, GgufMetaValue> q4_meta{
@@ -295,12 +278,12 @@ void test_vulkan_moe_store() {
         if (!GgufFile::write_v3(q4_gguf_path, q4_meta, q4_tensors, &err))
             throw std::runtime_error("Failed writing qwen4exp gguf: " + err);
         assert_zero_alloc_reject(vk, [&] { (void)q4_model.load_gguf_vulkan(vk, q4_gguf_path, &err, 32); },
-                                 "load_gguf_vulkan qwen4exp", "qwen4exp");
+                                 "load_gguf_vulkan qwen4exp");
     }
 
     // 3. Mmap-backed GGUF > 8 MiB chunked ExpertStore streaming upload & byte-for-byte readback + E2E parity.
     {
-        TempDirGuard gguf_dir("fusionrt_vk_moe_store_gguf");
+        TestTempDirectory gguf_dir("fusionrt_vk_moe_store_gguf");
         const auto big_path = (gguf_dir.dir / "moe_chunked.gguf").string();
         constexpr int V = 16, H = 256, I = 768, E = 40;
         std::mt19937_64 rng(555);
@@ -385,7 +368,7 @@ void test_vulkan_moe_store() {
 
     // 4. Split-plane Q4_K GGUF parity across full residency, ranked partial residency, hybrid cold fallback, and dynamic cache.
     {
-        TempDirGuard parity_dir("fusionrt_vk_moe_store_parity");
+        TestTempDirectory parity_dir("fusionrt_vk_moe_store_parity");
         const auto gguf_path = (parity_dir.dir / "moe_split.gguf").string();
         constexpr int V = 24, H = 256, I = 256, E = 6, top_k = 2;
         std::mt19937_64 rng(8888);

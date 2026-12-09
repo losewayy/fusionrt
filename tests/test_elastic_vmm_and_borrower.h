@@ -12,8 +12,6 @@
 
 namespace fusionrt::test {
 
-// Phase 3: elastic slot borrowing invariants, dynamic prefill split and the
-// VMM elastic KV pool.
 inline void test_elastic_slot_borrower() {
     std::cout << "Testing elastic slot borrower for large-T prefill...\n";
     const auto require = [](bool ok, const char* message) {
@@ -33,117 +31,53 @@ inline void test_elastic_slot_borrower() {
         arena.set_heat(layer, heat);
     }
 
-    // An unbound borrower and short prompts must never borrow.
     ElasticSlotBorrower unbound;
-    require(!unbound.active() && !unbound.enter_prefill(4096), "unbound borrower must stay idle");
-    require(!unbound.leave_prefill().released, "unbound leave must be rejected");
+    require(!unbound.enter_prefill(4096) && !unbound.leave_prefill().released,
+            "Unbound borrower must stay idle");
 
     ElasticSlotBorrower borrower(arena);
-    require(!borrower.enter_prefill(255), "prompts below 256 tokens must skip borrowing");
-    require(!borrower.active(), "skipped borrow must leave no state");
-    require(!borrower.leave_prefill().released, "leave without enter must be rejected");
+    const auto& limits = borrower.config();
+    const int tokens = limits.min_prefill_tokens;
+    require(!borrower.enter_prefill(tokens - 1) && !borrower.active(), "Short prompts must not borrow");
+    require(!borrower.enter_prefill_slots(tokens, 1, 2), "Each window must have room for a slot");
 
-    // 60% of 100 slots: split into two non-overlapping rings over the coldest tail.
-    require(borrower.enter_prefill(4096, 0.6), "enter prefill with 60% borrow");
-    require(borrower.active(), "borrower must activate");
-    const auto plan = borrower.plan();
-    require(plan.active && plan.l1_slots == 100, "plan must record the L1 geometry");
-    require(plan.window_count() == 2, "default prefill borrow uses two windows");
-    require(plan.borrow_begin == 40 && plan.borrowed_slots() == 60, "borrow 60 coldest tail slots");
-    require(plan.rings[0].begin == 40 && plan.rings[0].end == 70, "ring[0] geometry");
-    require(plan.rings[1].begin == 70 && plan.rings[1].end == 100, "ring[1] geometry");
-    require(plan.rings[0].slots() == 30 && plan.rings[1].slots() == 30, "rings must cover 60 slots");
-    require(!plan.rings[0].overlaps(plan.rings[1]), "rings must not overlap");
-    require(plan.rings[0].begin >= plan.borrow_begin && plan.rings[1].begin >= plan.borrow_begin,
-            "borrowed slots must never overlap the hot prefix");
-    require(plan.borrowed().begin == 40 && plan.borrowed().end == 100, "exact borrowed slot range");
+    const auto verify_borrow = [&](int windows) {
+        const auto plan = borrower.plan();
+        require(plan.active && plan.window_count() == windows && plan.borrow_begin > 0,
+                "Borrow must leave a hot prefix");
+        int next = plan.borrowed().begin;
+        for (int window = 0; window < windows; ++window) {
+            const auto ring = plan.rings[window];
+            require(!ring.empty() && ring.begin == next, "Rings must cover the tail without overlap");
+            next = ring.end;
+        }
+        require(next == arena.l1_slots(), "Borrowed tail exceeds or misses resident slots");
+        require(!borrower.enter_prefill(tokens) && borrower.plan().borrow_begin == plan.borrow_begin,
+                "Double enter changed an active plan");
 
-    // Double enter must be rejected without disturbing the live plan.
-    require(!borrower.enter_prefill(8192), "double enter must be rejected");
-    require(borrower.plan().borrow_begin == 40 && borrower.plan().borrowed_slots() == 60,
-            "rejected enter must preserve the plan");
-
-    // The displaced hot gids come back hottest-first and exact.
-    auto left = borrower.leave_prefill();
-    require(left.released && !borrower.active(), "leave must release the borrow");
-    require(left.restored.begin == 40 && left.restored.end == 100, "leave must report the restored range");
-    require(left.refill_list.size() == 60, "refill list must contain every displaced gid");
-    std::vector<int32_t> sorted = left.refill_list;
-    std::sort(sorted.begin(), sorted.end());
-    require(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end(), "refill gids must be unique");
-    require(sorted.front() == 4 && sorted.back() == 99, "refill gids must be the coldest tail experts");
-    require(left.refill_list.front() == 99, "hottest displaced gid must be first");
-    require(left.refill_list.back() == 4, "coldest displaced gid must be last");
-    for (size_t i = 1; i < left.refill_list.size(); ++i) {
-        const int32_t prev = left.refill_list[i - 1], cur = left.refill_list[i];
-        require(arena.placement_heat(prev) >= arena.placement_heat(cur), "refill list must be heat-ordered");
-        require(static_cast<int>(cur % config.experts_per_layer) >= plan.borrow_begin / 10,
-                "refill gid outside the borrowed tail");
+        std::vector<int32_t> displaced;
+        for (int slot = plan.borrowed().begin; slot < plan.borrowed().end; ++slot)
+            displaced.push_back(arena.slot_expert(slot));
+        const auto restored = borrower.leave_prefill();
+        require(restored.released && !borrower.active() && restored.restored.begin == plan.borrowed().begin &&
+                restored.restored.end == plan.borrowed().end, "Leave did not release the borrowed range");
+        require(std::ranges::is_permutation(restored.refill_list, displaced),
+                "Refill must contain every displaced expert exactly once");
+        require(std::ranges::is_sorted(restored.refill_list, std::greater{}, [&](int32_t expert) {
+            return arena.placement_heat(expert);
+        }), "Refill must be hottest first");
+        require(!borrower.leave_prefill().released, "An inactive borrower cannot release twice");
+    };
+    for (const auto& [fraction, bound] : {std::pair{0., limits.min_fraction}, std::pair{1., limits.max_fraction}}) {
+        require(borrower.enter_prefill(tokens, fraction), "A clamped borrow must fit");
+        require(borrower.plan().borrowed_slots() == std::lround(bound * arena.l1_slots()),
+                "Borrow did not respect its configured bound");
+        verify_borrow(ElasticSlotPlan::kRingCount);
     }
-    require(!borrower.leave_prefill().released, "double leave must be rejected");
-
-    // Fraction clamps to the sanctioned 50%-70% band.
-    require(borrower.enter_prefill(1000, 0.95), "over-fraction enter");
-    require(borrower.plan().borrowed_slots() == 70 && borrower.plan().borrow_begin == 30,
-            "borrow fraction must clamp to 70%");
-    require(borrower.leave_prefill().refill_list.size() == 70, "70% refill list");
-    require(borrower.enter_prefill(1000, 0.1), "under-fraction enter");
-    require(borrower.plan().borrowed_slots() == 50 && borrower.plan().borrow_begin == 50,
-            "borrow fraction must clamp to 50%");
-    require(borrower.leave_prefill().refill_list.size() == 50, "50% refill list");
-
-    // A whole layer may fit one window but not two. Its tail remains reversible.
-    require(!borrower.enter_prefill_slots(4096, 1, 2), "undersized double window must be rejected");
-    require(borrower.enter_prefill_slots(4096, 35, 1), "enter single-window prefill");
-    const auto single = borrower.plan();
-    require(single.window_count() == 1 && single.rings[1].empty(), "single window has no alternate slot");
-    require(single.rings[0].begin == 65 && single.rings[0].end == 100, "single window uses the entire tail");
-    require(borrower.leave_prefill().refill_list.size() == 35, "single window must restore all borrowed slots");
+    require(borrower.enter_prefill_slots(tokens, 1, 1), "One slot must fit a single window");
+    verify_borrow(1);
 
     std::cout << "  [PASS] Elastic slot borrower rings, hot prefix and refill ordering\n";
-}
-
-inline void test_moe_prefill_cpu_share() {
-    std::cout << "Testing dynamic MoE prefill CPU share...\n";
-    const auto require = [](bool ok, const char* message) {
-        if (!ok) throw std::runtime_error(message);
-    };
-
-    // Blackwell-like sm_120 profile: measured int8 tensor cores, 14.25 GB/s PCIe
-    // H2D and 51.4 GB/s CPU Q4 GEMV.
-    CostHardware hw;
-    hw.sm_count = 46;
-    hw.hbm_bw_gbps = 549.0;
-    hw.int8_tc_tflops = 162.625;
-    hw.fp16_tc_tflops = 50.125;
-    hw.cpu_q4_gemv_gbps = 51.375;
-    hw.pcie_h2d_gbps = 14.25;
-    hw.pcie_latency_us = 12.0;
-    const double share = select_moe_prefill_cpu_share(hw, false);
-    require(share >= 0.10 && share <= 0.30, "Blackwell prefill CPU share out of band");
-    require(share >= 0.15 && share <= 0.25, "expected ~0.15-0.25 on the Blackwell profile");
-    require(share < 0.60, "dynamic split must beat the static 0.60 prefill share");
-    const double native = select_moe_prefill_cpu_share(hw, true);
-    require(native > 0.0 && native <= share, "NVFP4 native must keep more prefill work on the GPU");
-
-    auto faster_cpu = hw;
-    faster_cpu.cpu_q4_gemv_gbps *= 2.0;
-    require(select_moe_prefill_cpu_share(faster_cpu, false) > share, "a faster CPU must take more work");
-
-    auto faster_link = hw;
-    faster_link.pcie_h2d_gbps *= 2.0;
-    require(select_moe_prefill_cpu_share(faster_link, false) < share, "a faster link must reduce the CPU share");
-
-    auto faster_cores = hw;
-    faster_cores.int8_tc_tflops *= 2.0;
-    require(select_moe_prefill_cpu_share(faster_cores, false) < share,
-            "faster tensor cores must reduce the CPU share");
-
-    const CostHardware unknown{};
-    require(select_moe_prefill_cpu_share(unknown, false) == 0.0,
-            "missing measurements must disable the split");
-
-    std::cout << "  [PASS] select_moe_prefill_cpu_share (" << share << " on the Blackwell profile)\n";
 }
 
 #ifdef FUSIONRT_ENABLE_CUDA

@@ -250,30 +250,6 @@ void test_attention_tile_parity(CudaContext& ctx, DType dtype, int hd, int nq) {
     }
 }
 
-// Compare only initialized bytes: F16 K and V have separate planes per page.
-std::vector<uint8_t> download_live_kv(CudaContext& ctx, const CudaSessionManager& sessions, int tokens) {
-    std::vector<uint8_t> result;
-    for (const auto& view : sessions.kv()) {
-        require(view.dtype == DType::F16 && view.pages, "Expected a paged F16 cache");
-        for (int begin = 0; begin < tokens; begin += kKvPageTokens) {
-            uint8_t* page = nullptr;
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(&page, view.pages + begin / kKvPageTokens, sizeof(page),
-                                               cudaMemcpyDeviceToHost, ctx.stream()));
-            ctx.synchronize();
-            require(page != nullptr, "Missing live KV page");
-            const size_t bytes = std::min(tokens - begin, kKvPageTokens) * (view.plane_bytes / kKvPageTokens);
-            const auto offset = result.size();
-            result.resize(offset + 2 * bytes);
-            for (int plane = 0; plane < 2; ++plane) {
-                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(result.data() + offset + plane * bytes, page + plane * view.plane_bytes,
-                                                   bytes, cudaMemcpyDeviceToHost, ctx.stream()));
-            }
-            ctx.synchronize();
-        }
-    }
-    return result;
-}
-
 void test_executor(CudaContext& ctx, DType weights_dtype, int width) {
     HybridModelConfig cfg;
     cfg.num_layers = 2;
@@ -298,7 +274,7 @@ void test_executor(CudaContext& ctx, DType weights_dtype, int width) {
     const std::array lengths{kKvPageTokens, 2 * kKvPageTokens + 5, 37, kKvPageTokens - 2};
     std::vector<CudaExecutor::DecodeBatchRow> requests(width);
     std::vector<std::array<HostTensor, steps>> reference(width);
-    std::vector<std::array<std::vector<uint8_t>, steps>> reference_kv(width);
+    std::vector<HostTensor> continuation(width);
     auto prepare = [&](int row) {
         const int len = lengths[row % lengths.size()];
         std::vector<int32_t> prompt(len);
@@ -316,9 +292,11 @@ void test_executor(CudaContext& ctx, DType weights_dtype, int width) {
         for (int step = 0; step < steps; ++step) {
             executor.decode(ctx, *decode, scalar.position, false, false, true, &scalar.token);
             reference[row][step] = ctx.download(executor.logits());
-            reference_kv[row][step] = download_live_kv(ctx, sessions, ++scalar.position);
+            ++scalar.position;
             ++scalar.token;  // Teacher force identical inputs even if logits differ.
         }
+        executor.decode(ctx, *decode, scalar.position, false, false, true, &scalar.token);
+        continuation[row] = ctx.download(executor.logits());
         sessions.release_lease(scalar.slot, false);
     }
     for (int row = 0; row < width; ++row) requests[row] = prepare(row);
@@ -330,14 +308,18 @@ void test_executor(CudaContext& ctx, DType weights_dtype, int width) {
                 " row=" + std::to_string(row) + " step=" + std::to_string(step);
             require(std::memcmp(actual.data<float>() + row * cfg.vocab_size, reference[row][step].data<float>(),
                                 cfg.vocab_size * sizeof(float)) == 0, "Independent decode logits mismatch: " + label);
-            sessions.select_slot(requests[row].slot);
-            require(download_live_kv(ctx, sessions, ++requests[row].position) == reference_kv[row][step],
-                    "Independent decode KV mismatch: " + label);
+            ++requests[row].position;
             ++requests[row].token;
         }
     }
-    require(ctx.mmq_crossover_m() == 4, "Independent decode changed the prefill crossover");
-    for (auto row : requests) sessions.release_lease(row.slot, false);
+    for (int row = 0; row < width; ++row) {
+        const auto& request = requests[row];
+        sessions.select_slot(request.slot);
+        executor.decode(ctx, *decode, request.position, false, false, true, &request.token);
+        require(ctx.download(executor.logits()).storage == continuation[row].storage,
+                "Batched decode left different KV for scalar continuation");
+        sessions.release_lease(request.slot, false);
+    }
 }
 
 void test_sam_verify_decode_math(CudaContext& ctx) {
@@ -371,7 +353,9 @@ void test_sam_verify_decode_math(CudaContext& ctx) {
         executor.decode(ctx, *decode, prefix + i, false, false, true, &proposals[i]);
         reference[i] = ctx.download(executor.logits());
     }
-    const auto reference_kv = download_live_kv(ctx, sessions, prefix + rows);
+    const int32_t next = 23;
+    executor.decode(ctx, *decode, prefix + rows, false, false, true, &next);
+    const auto continuation = ctx.download(executor.logits());
     for (bool graph : {false, true}) {
         prepare();
         auto scope = ctx.scratch_arena().scoped_rewind();
@@ -379,12 +363,13 @@ void test_sam_verify_decode_math(CudaContext& ctx) {
         std::vector<float> logits;
         std::vector<int32_t> argmax;
         executor.verify_cuda(ctx, proposals, prefix, true, logits, argmax, false, false, verify.get());
-        require(download_live_kv(ctx, sessions, prefix + rows) == reference_kv,
-                "SAM verification wrote different KV bytes than scalar decode");
         for (int i = 0; i < rows; ++i) {
             require(std::memcmp(logits.data() + i * cfg.vocab_size, reference[i].data<float>(),
                                 cfg.vocab_size * sizeof(float)) == 0, "SAM verification changed scalar logits");
         }
+        executor.decode(ctx, *decode, prefix + rows, graph, false, true, &next);
+        require(ctx.download(executor.logits()).storage == continuation.storage,
+                "Appending after all verified rows read different KV");
         sessions.truncate(prefix + kept);
         executor.decode(ctx, *decode, prefix + kept, graph, false, true, &proposals[kept]);
         const auto resumed = ctx.download(executor.logits());
@@ -420,7 +405,7 @@ int main() {
         test_sam_verify_decode_math(ctx);
         for (int width = 2; width <= 8; ++width) test_executor(ctx, DType::Q4_A, width);
         test_executor(ctx, DType::Q8_A, 4);
-        std::cout << "[PASS] Fused CUDA decode: scalar-identical logits and live F16 KV (M=2..8); "
+        std::cout << "[PASS] Fused CUDA decode: scalar-identical logits and F16 KV continuation (M=2..8); "
                      "paged append/CoW; prefill and Split-K parity across six KV codecs and both layouts\n";
         return 0;
     } catch (const std::exception& e) {

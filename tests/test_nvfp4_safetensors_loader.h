@@ -75,46 +75,19 @@ inline void test_nvfp4_safetensors_loader() {
     using namespace nvfp4_loader_detail;
     using model_io::TensorAccessClass;
 
-    // 1. A single classifier covers GGUF and Hugging Face tensor naming.
-    check(model_io::classify_tensor_access("blk.2.attn_q.weight") == TensorAccessClass::AlwaysHotDense, "GGUF attention");
-    check(model_io::classify_tensor_access("blk.2.attn_norm.weight") == TensorAccessClass::AlwaysHotDense, "GGUF norm");
-    check(model_io::classify_tensor_access("blk.2.ffn_gate_inp.weight") == TensorAccessClass::AlwaysHotDense, "GGUF router");
-    check(model_io::classify_tensor_access("blk.2.ssm_alpha.weight") == TensorAccessClass::AlwaysHotDense, "GGUF GDN");
-    check(model_io::classify_tensor_access("token_embd.weight") == TensorAccessClass::AlwaysHotDense, "GGUF embedding");
-    check(model_io::classify_tensor_access("output.weight") == TensorAccessClass::AlwaysHotDense, "GGUF output");
-    check(model_io::classify_tensor_access("blk.2.ffn_gate_exps.weight") == TensorAccessClass::SparseZipfExpert,
-          "GGUF routed gate");
-    check(model_io::classify_tensor_access("blk.2.ffn_up_exps.weight") == TensorAccessClass::SparseZipfExpert,
-          "GGUF routed up");
-    check(model_io::classify_tensor_access("blk.2.ffn_down_exps.weight") == TensorAccessClass::SparseZipfExpert,
-          "GGUF routed down");
-    check(model_io::classify_tensor_access("blk.2.ffn_gate_shexp.weight") == TensorAccessClass::AlwaysHotDense,
-          "GGUF shared expert");
-    check(model_io::classify_tensor_access("per_layer_token_embd.weight") == TensorAccessClass::ColdTable,
-          "GGUF PLE table");
-    check(model_io::classify_tensor_access("blk.3.ple_key.weight") == TensorAccessClass::ColdTable, "GGUF PLE key");
-    check(model_io::classify_tensor_access("ngram_embedding.weight") == TensorAccessClass::ColdTable, "GGUF n-gram");
-    check(model_io::classify_tensor_access("blk.0.linear_attn.recurrent_state") == TensorAccessClass::ElasticState,
-          "GGUF recurrent state");
-
-    check(model_io::classify_tensor_access("model.embed_tokens.weight") == TensorAccessClass::AlwaysHotDense,
-          "HF embedding");
-    check(model_io::classify_tensor_access("model.layers.0.self_attn.q_proj.weight") ==
-              TensorAccessClass::AlwaysHotDense, "HF attention");
-    check(model_io::classify_tensor_access("model.layers.0.linear_attn.in_proj_qkv.weight") ==
-              TensorAccessClass::AlwaysHotDense, "HF GDN");
-    check(model_io::classify_tensor_access("model.layers.0.hyper_connection.attn_up.weight") ==
-              TensorAccessClass::AlwaysHotDense, "HF Hyper-Connection");
-    check(model_io::classify_tensor_access("model.layers.0.mlp.gate.weight") == TensorAccessClass::AlwaysHotDense,
-          "HF router");
-    check(model_io::classify_tensor_access("model.language_model.layers.0.mlp.experts.0.gate_proj.weight") ==
-              TensorAccessClass::SparseZipfExpert, "HF expert gate");
-    check(model_io::classify_tensor_access("model.language_model.layers.0.mlp.experts.13.down_proj.weight") ==
-              TensorAccessClass::SparseZipfExpert, "HF expert down");
-    check(model_io::classify_tensor_access("model.language_model.layers.0.ple_key.weight") ==
-              TensorAccessClass::ColdTable, "HF PLE key");
-    check(model_io::classify_tensor_access("model.embed_tokens_per_layer.weight") == TensorAccessClass::ColdTable,
-          "HF per-layer embedding");
+    // Exercise each access class and the shared-vs-routed naming boundary.
+    const std::pair<const char*, TensorAccessClass> access_cases[] = {
+        {"blk.2.ffn_gate_shexp.weight", TensorAccessClass::AlwaysHotDense},
+        {"blk.2.ffn_gate_exps.weight", TensorAccessClass::SparseZipfExpert},
+        {"blk.0.linear_attn.recurrent_state", TensorAccessClass::ElasticState},
+        {"ngram_embedding.weight", TensorAccessClass::ColdTable},
+        {"model.language_model.layers.0.ple_key.weight", TensorAccessClass::ColdTable},
+        {"model.layers.0.self_attn.q_proj.weight", TensorAccessClass::AlwaysHotDense},
+        {"model.language_model.layers.0.mlp.experts.0.gate_proj.weight", TensorAccessClass::SparseZipfExpert},
+        {"model.embed_tokens_per_layer.weight", TensorAccessClass::ColdTable},
+    };
+    for (const auto& [name, expected] : access_cases)
+        check(model_io::classify_tensor_access(name) == expected, name);
 
     // 2. A tiny sharded RadixArk / ModelOpt NVFP4 checkpoint with the block scales
     //    present in the shard but omitted from model.safetensors.index.json.

@@ -717,14 +717,14 @@ void test_cuda_moe_window(CudaContext& ctx) {
         if (obs.streamed_routes != M * K || obs.cpu_routes != 0)
             throw std::runtime_error("Dispatch did not stream the full cold set through the window");
         const auto result = ctx.download(x);
-        double norm = 0;
-        for (int i = 0; i < M * H; ++i) {
-            const float v = result.data<float>()[i];
-            if (!std::isfinite(v)) throw std::runtime_error("Non-finite window dispatch output");
-            norm += double(v) * v;
-        }
-        if (!(norm > 0)) throw std::runtime_error("Window dispatch produced a zero output");
         ctx.attach_moe_window(make_cuda_moe_window(ctx, {}));
+        auto cpu = ctx.upload(input, false);
+        MoeTraceWork cpu_work;
+        layer.forward_prefill_cuda(ctx, cpu, M, true, -1, -1, false, &cpu_work);
+        const auto reference = ctx.download(cpu);
+        if (cpu_work.cpu_routes != M * K ||
+            !(codec_rel_l2({result.data<float>(), M * H}, {reference.data<float>(), M * H}) < 0.025))
+            throw std::runtime_error("Streamed MoE dispatch differs from the CPU cold path");
     }
     std::cout << "  [PASS] MoE window end-to-end dispatch full coverage\n";
 }

@@ -149,10 +149,44 @@ std::vector<unsigned char> weights(DecodeSpec spec) {
     return result;
 }
 
+// Observe packed activations through ordinary logits. Each probe reads one
+// lane and the affine correction of only one Q8 group.
+void set_q8_probe_rows(std::vector<unsigned char>& weights, DecodeSpec spec) {
+    const size_t stride = row_nbytes(spec.dtype, spec.k);
+    const size_t block_bytes = dtype_type_size(spec.dtype);
+    for (int group = 0; group < spec.k / 32; ++group) {
+        auto* row = weights.data() + group * stride;
+        std::fill_n(row, stride, 0);
+        auto* dst = row + (group / 8) * block_bytes;
+        const int sub = group % 8;
+        BlockQ4_K block{};
+        block.d = block.dmin = fp32_to_fp16(1.f);
+        if (sub < 4) {
+            block.scales[sub] = 1;
+            block.scales[sub + 4] = 1;
+        } else {
+            block.scales[sub + 4] = 0x11;
+        }
+        const int lane = (group * 7) % 32;
+        block.qs[(sub / 2) * 32 + lane] = static_cast<uint8_t>(2 << (4 * (sub % 2)));
+        if (spec.dtype == DType::Q4_K) {
+            std::memcpy(dst, &block, sizeof(block));
+        } else {
+            BlockQ4_KA repacked{};
+            repack_q4_k_to_q4_ka(&block, &repacked, 256);
+            std::memcpy(dst, &repacked, sizeof(repacked));
+        }
+    }
+}
+
 void verify_decode(CudaContext& ctx, DecodeSpec spec, bool measure = false) {
+    const bool probe_groups = !measure && spec.op != DecodeOp::gemv &&
+                              (spec.dtype == DType::Q4_K || spec.dtype == DType::Q4_KA);
+    if (probe_groups) spec.n += spec.k / 32;
     const auto kernel = prewarm_decode(ctx, spec);
     require(kernel.function, "decode prewarm failed");
     auto host_weights = weights(spec);
+    if (probe_groups) set_q8_probe_rows(host_weights, spec);
     DeviceBuffer<unsigned char> w(host_weights.size());
     w.put(host_weights);
     const auto stream = ctx.stream();
@@ -162,7 +196,7 @@ void verify_decode(CudaContext& ctx, DecodeSpec spec, bool measure = false) {
     const bool gated = spec.op == DecodeOp::swiglu || spec.op == DecodeOp::geglu;
     DeviceBuffer<float> x(spec.k * (gated ? 2 : 1)), norm(spec.k), res(spec.k);
     DeviceBuffer<float> ref_res(spec.k), actual_res(spec.k);
-    DeviceBuffer<BlockQ8_1> ref_q8(spec.k / 32), actual_q8(spec.k / 32);
+    DeviceBuffer<BlockQ8_1> ref_q8(spec.k / 32);
     DeviceBuffer<float> ref(spec.n), actual(spec.n);
     DeviceBuffer<float> ref_secondary(std::max(1, spec.secondary_n)), actual_secondary(std::max(1, spec.secondary_n));
     DeviceBuffer<unsigned char> second(pair ? row_nbytes(DType::Q8_A, spec.k) * spec.secondary_n : 1);
@@ -209,16 +243,14 @@ void verify_decode(CudaContext& ctx, DecodeSpec spec, bool measure = false) {
     const auto args = DecodeArguments{normed || gated ? static_cast<const void*>(x.data()) : ref_q8.data(),
         w.data(), actual.data(), residual ? res.data() : nullptr, normed ? norm.data() : nullptr,
         residual ? actual_res.data() : nullptr, eps, pair ? second.data() : nullptr,
-        pair ? actual_secondary.data() : nullptr, normed || gated ? actual_q8.data() : nullptr};
+        pair ? actual_secondary.data() : nullptr};
     const auto eager = [&] { FUSIONRT_CU_CHECK(launch_decode(kernel, stream, args)); };
     if (measure) {
-        auto perf_args = args;
-        perf_args.test_q8 = nullptr;
         CudaGraphExec baseline, experiment;
         constexpr int repeats = 64;
         baseline.capture(stream, [&] { for (int i = 0; i < repeats; ++i) reference(); });
         experiment.capture(stream, [&] {
-            for (int i = 0; i < repeats; ++i) FUSIONRT_CU_CHECK(launch_decode(kernel, stream, perf_args));
+            for (int i = 0; i < repeats; ++i) FUSIONRT_CU_CHECK(launch_decode(kernel, stream, args));
         });
         const auto sample = [&](CudaGraphExec& graph) {
             graph.launch(stream);
@@ -241,11 +273,10 @@ void verify_decode(CudaContext& ctx, DecodeSpec spec, bool measure = false) {
     const auto result = actual.get(stream);
     const auto second_result = pair ? actual_secondary.get(stream) : std::vector<float>{};
     if (residual) require(ref_res.get(stream) == actual_res.get(stream), "residual writeback mismatch");
-    if (normed || gated) {
-        const auto old_q8 = ref_q8.get(stream), new_q8 = actual_q8.get(stream);
-        for (size_t i = 0; i < old_q8.size(); ++i) {
-            require(std::memcmp(&old_q8[i], &new_q8[i], sizeof(BlockQ8_1)) == 0, "fused Q8_1 bytes differ");
-        }
+    if (probe_groups) {
+        require(result.front() == 0.f, "Fused decode produced a nonzero logit for the zero activation group");
+        require(std::equal(result.begin(), result.begin() + spec.k / 32, expected.begin()),
+                "Fused decode changed an isolated Q8 group or its affine correction");
     }
     const auto compare = [&](const auto& a, const auto& b) {
         double inner = 0, aa = 0, bb = 0, max_abs = 0;

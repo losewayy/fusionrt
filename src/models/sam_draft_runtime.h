@@ -8,20 +8,11 @@
 
 namespace fusionrt {
 
-#ifdef FUSIONRT_TEST_SAM_GATE
-// Integration fixtures exercise production decisions without depending on GPU clocks.
-inline thread_local bool sam_test_fixed_costs = false;
-#endif
-
 class SamDraftRuntime {
 public:
     using Clock = std::chrono::steady_clock;
 
-    explicit SamDraftRuntime(std::shared_ptr<const SamDraftIndex> corpus) : corpus_(std::move(corpus)) {
-#ifdef FUSIONRT_TEST_SAM_GATE
-        if (sam_test_fixed_costs) gate_.observe_ar(10);
-#endif
-    }
+    explicit SamDraftRuntime(std::shared_ptr<const SamDraftIndex> corpus) : corpus_(std::move(corpus)) {}
 
     template <typename Fits = std::nullptr_t>
     int propose(std::span<const int32_t> history, int limit, std::vector<int32_t>& input,
@@ -69,27 +60,17 @@ public:
             input.insert(input.end(), selected, selected + decision_.width);
             break;
         }
-#ifdef FUSIONRT_TEST_SAM_GATE
-        if (!sam_test_fixed_costs)
-#endif
-            gate_.observe_lookup(elapsed(start));
+        gate_.observe_lookup(elapsed(start));
         return decision_.width;
     }
 
     void observe_ar(Clock::time_point start, int steps = 1) {
         gate_.advance(steps - 1);
-#ifdef FUSIONRT_TEST_SAM_GATE
-        if (sam_test_fixed_costs) return;
-#endif
         gate_.observe_ar(elapsed(start) / steps);
     }
     void observe_verify(Clock::time_point start, int accepted, int checked) {
         gate_.advance(accepted);
-        double ms = elapsed(start);
-#ifdef FUSIONRT_TEST_SAM_GATE
-        if (sam_test_fixed_costs) ms = 1;
-#endif
-        gate_.observe_verify(match_, suffix_, decision_, accepted, checked, ms);
+        gate_.observe_verify(match_, suffix_, decision_, accepted, checked, elapsed(start));
     }
 
 private:

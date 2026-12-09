@@ -1,3 +1,4 @@
+#include "test_temp_directory.h"
 #include "test_support.h"
 #include "test_moe_residency.h"
 #include "../src/models/cuda_ir.h"
@@ -592,16 +593,7 @@ void test_moe_autofit() {
 
 void test_gdn_loader_shapes() {
     constexpr int H = 64, D = 16, N = 2, C = 3 * N * D;
-    struct Fixture {
-        std::filesystem::path dir = "test-review-gdn-shapes";
-        Fixture() { std::filesystem::create_directory(dir); }
-        ~Fixture() {
-            std::error_code ec;
-            for (const char* file : {"model.gguf", "model.safetensors", "config.json"})
-                std::filesystem::remove(dir / file, ec);
-            std::filesystem::remove(dir, ec);
-        }
-    } fixture;
+    const TestTempDirectory fixture("gdn-shapes");
     const auto gguf = (fixture.dir / "model.gguf").string(), st = (fixture.dir / "model.safetensors").string();
     {
         std::ofstream cfg(fixture.dir / "config.json");
@@ -668,17 +660,7 @@ void test_gdn_loader_shapes() {
 
 void test_safetensors_moe_attention() {
     constexpr int H = 64, heads = 2, hd = H / heads, vocab = 32, experts = 2;
-    struct Fixture {
-        std::filesystem::path dir = "test-safetensors-moe-attention";
-        Fixture() { std::filesystem::create_directory(dir); }
-        ~Fixture() {
-            std::error_code ec;
-            for (const char* file : {"model.safetensors", "no-attention-output.safetensors",
-                                     "packed-experts.safetensors", "config.json"})
-                std::filesystem::remove(dir / file, ec);
-            std::filesystem::remove(dir, ec);
-        }
-    } fixture;
+    const TestTempDirectory fixture("safetensors-moe");
     const auto path = (fixture.dir / "model.safetensors").string();
     const auto zero_path = (fixture.dir / "no-attention-output.safetensors").string();
     auto write_config = [&](std::string_view model_type, std::string_view extra = {}) {
@@ -1403,8 +1385,8 @@ void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
 void test_phase2_loaders_prefill_and_vulkan_e2e(CudaContext& cuda_ctx) {
     std::cout << "[8/8] Testing full GGUF/Safetensors loading, batched prefill, and Vulkan E2E parity...\n";
     std::mt19937_64 rng(909);
-    auto tmp_dir = std::filesystem::temp_directory_path() / "fusionrt_phase2_test";
-    std::filesystem::create_directories(tmp_dir);
+    const TestTempDirectory fixture("phase2");
+    const auto& tmp_dir = fixture.dir;
 
     // 8a. Full 2-layer Qwen3/Llama-style GGUF (Q4_0 weights!) + explicit missing-tensor rejection
     {
@@ -1722,7 +1704,6 @@ void test_phase2_loaders_prefill_and_vulkan_e2e(CudaContext& cuda_ctx) {
         }
     }
 
-    std::filesystem::remove_all(tmp_dir);
 }
 #endif
 

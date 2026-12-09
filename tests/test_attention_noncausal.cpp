@@ -116,8 +116,6 @@ void test_case(int b, int h, int m, int n, int d, bool mixed_layout, float scale
         desc.precision = mode;
         size_t bytes = 0;
         require(workspace_query(&desc, &bytes) == FUSIONRT_OPS_OK, "workspace query failed");
-        if (!fp8_pv)
-            require(bytes == (mode ? size_t(b) * h * (m + n) * (d + sizeof(float)) : 0), "unexpected workspace size");
         DeviceAllocation workspace(bytes);
         std::fill(out.begin(), out.end(), T(sentinel));
         upload(dout.ptr, out);

@@ -94,59 +94,28 @@ void test_perf_c_verify(VkContext& vk) {
     vk.set_device_profile(original_profile);
 }
 
-void bench_perf_c_verify(VkContext& vk) {
-    constexpr int n = 8192, k = 4096, rows = 4;
+void test_perf_c_classic_q4(VkContext& vk) {
+    constexpr int n = 8192, k = 4096;
     auto& arena = vk.scratch_arena();
-    for (const auto type : {DType::Q4_0, DType::Q8_0, DType::Q4_K, DType::Q6_K, DType::PTQ1_0}) {
-        const auto mark = arena.mark();
-        const auto w = vk.upload(native_weight_fixture(type, n, k), false);
-        auto h = HostTensor({rows, k}, DType::F32);
-        const auto values = codec_input(rows, k);
-        std::copy(values.begin(), values.end(), h.data<float>());
-        const auto x = vk.upload(h, false);
-        auto y = arena.alloc_tensor({rows, n}, DType::F32);
-        std::vector<std::vector<uint8_t>> pushes;
-        std::array<std::vector<VkBatchDispatch>, 2> eager, verify;
-        const std::array simple_pushes{vk_ops::PushGemm{1, n, k}, vk_ops::PushGemm{rows, n, k}};
-        for (const int m : {1, rows}) {
-            const auto i = m == 1 ? 0 : 1;
-            vk_ops::append_linear_dispatch(verify[i], x, w, y, m, n, k, pushes, &vk);
-            eager[i] = verify[i];
-            eager[i].front().gx = n;
-            eager[i].front().gy = m;
-            eager[i].front().specialization.reset();
-            if (type == DType::Q4_0 || type == DType::Q8_0) {
-                const char* shader = type == DType::Q4_0 ? "gemv_q4_0.comp" : "gemv_q8_0.comp";
-                eager[i].front() = {shader, n, 1, 1, {x, w, y}, &simple_pushes[i], sizeof(vk_ops::PushGemm), {}};
-            }
-            vk.dispatch_batched(eager[i], false);
-            const bool compare_classic = m == 1 && type == DType::Q4_0;
-            const auto reference = compare_classic ? vk.download(y) : HostTensor{};
-            vk.dispatch_batched(verify[i], false);
-            if (compare_classic) {
-                const auto actual = vk.download(y);
-                require_vk_close(type, "Vulkan Q4_0 decode dot", {actual.data<float>(), n},
-                                 {reference.data<float>(), n}, 2e-5);
-            }
-        }
-        const auto median = [&](const auto& ops) {
-            std::array<double, 5> times{};
-            for (auto& ms : times) {
-                vk.flush_l2();
-                ms = vk.dispatch_batched(ops, true);
-            }
-            std::sort(times.begin(), times.end());
-            return times[2];
-        };
-        const auto before1 = median(eager[0]), before4 = median(eager[1]);
-        const auto after1 = median(verify[0]), after4 = median(verify[1]);
-        if (before1 > 0 && after1 > 0)
-            std::cout << "  [BENCH] " << dtype_name(type) << " " << n << "x" << k
-                      << " M=1 " << before1 << " -> " << after1 << " ms, M=4 "
-                      << before4 << " -> " << after4 << " ms, M=4/M=1 "
-                      << before4 / before1 << " -> " << after4 / after1 << '\n';
-        arena.reset(mark);
-    }
+    const auto mark = arena.mark();
+    const auto w = vk.upload(native_weight_fixture(DType::Q4_0, n, k), false);
+    auto input = HostTensor({1, k}, DType::F32);
+    const auto values = codec_input(1, k);
+    std::copy(values.begin(), values.end(), input.data<float>());
+    const auto x = vk.upload(input, false);
+    auto y = arena.alloc_tensor({1, n}, DType::F32);
+    const vk_ops::PushGemm push{1, n, k};
+    const VkBatchDispatch classic{"gemv_q4_0.comp", n, 1, 1, {x, w, y}, &push, sizeof(push), {}};
+    vk.dispatch_batched({classic}, false);
+    const auto reference = vk.download(y);
+    std::vector<std::vector<uint8_t>> pushes;
+    std::vector<VkBatchDispatch> ops;
+    vk_ops::append_linear_dispatch(ops, x, w, y, 1, n, k, pushes, &vk);
+    vk.dispatch_batched(ops, false);
+    const auto actual = vk.download(y);
+    require_vk_close(DType::Q4_0, "Vulkan Q4_0 decode dot", {actual.data<float>(), n},
+                     {reference.data<float>(), n}, 2e-5);
+    arena.reset(mark);
 }
 
 void test_perf_c_vision(VkContext& vk) {
@@ -369,7 +338,7 @@ inline void test_vulkan_perf_c() {
         test_perf_c_tensor_overflow(vk);
         std::cout << "  [PASS] Vulkan M=1..8 verification and batched vision on " << device.name
                   << " (integer dot " << (vk.supports_int_dot() ? "available" : "unavailable") << ")\n";
-        bench_perf_c_verify(vk);
+        test_perf_c_classic_q4(vk);
     }
 }
 

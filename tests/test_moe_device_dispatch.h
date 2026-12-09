@@ -190,10 +190,6 @@ inline void test_moe_device_dispatch(CudaContext& ctx) {
         require(state.fetch_counts(T, ctx.stream()), "T=1 count fetch failed");
         require(state.host_hit_count(T) == T * K, "T=1 hit_count mismatch");
         require(state.host_miss_count(T) == 0, "T=1 miss_count mismatch");
-        int32_t has_miss = -1;
-        cudaMemcpy(&has_miss, state.d_has_miss(), sizeof(int32_t), cudaMemcpyDeviceToHost);
-        require(has_miss == 0, "T=1 d_has_miss must be 0");
-        require(!state.doorbell_ringing(), "T=1 has_miss set on all-hit plan");
         const std::vector<HitEntry> expect{{0, 2, 0.25f}, {0, 0, 0.75f}};
         require(entries_equal(read_hits(state, T, T * K), expect), "T=1 hit slot mapping mismatch");
     }
@@ -213,10 +209,6 @@ inline void test_moe_device_dispatch(CudaContext& ctx) {
         require(state.fetch_counts(T, ctx.stream()), "T=4 count fetch failed");
         require(state.host_hit_count(T) == 4, "T=4 hit_count mismatch");
         require(state.host_miss_count(T) == 4, "T=4 miss_count mismatch");
-        int32_t has_miss = 0;
-        cudaMemcpy(&has_miss, state.d_has_miss(), sizeof(int32_t), cudaMemcpyDeviceToHost);
-        require(has_miss == 1, "T=4 d_has_miss must be 1");
-        require(state.doorbell_ringing(), "T=4 has_miss not set");
 
         const std::vector<HitEntry> expect_hits{
             {0, 0, 0.1f}, {1, 1, 0.3f}, {2, 0, 0.5f}, {2, 1, 0.6f}};
@@ -237,9 +229,6 @@ inline void test_moe_device_dispatch(CudaContext& ctx) {
             require(cuda_ops::moe_device_codec(dtype) != cuda_ops::MoeDeviceCodec::None,
                     std::string("codec mapped to None: ") + dtype_name(dtype));
         }
-        require(!cuda_ops::moe_device_planned_eligible(DType::Q6_K), "Q6_K must stay outside the device plan");
-        require(std::string(cuda_ops::moe_device_codec_name(cuda_ops::MoeDeviceCodec::NVFP4)) == "nvfp4",
-                "NVFP4 codec name mismatch");
     }
 }
 

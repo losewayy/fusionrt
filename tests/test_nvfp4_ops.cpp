@@ -1,4 +1,4 @@
-#if defined(FUSIONRT_ENABLE_CUDA) || defined(FUSIONRT_NVFP4_TEST_MAIN)
+#ifdef FUSIONRT_ENABLE_CUDA
 
 #include "fusionrt/nvfp4_ops.h"
 
@@ -420,107 +420,6 @@ void test_accuracy(cudaStream_t stream) {
     }
 }
 
-#ifdef FUSIONRT_NVFP4_TEST_MAIN
-template<class Fn>
-double time_ms(cudaStream_t stream, Fn&& fn) {
-    constexpr int repeats = 10;
-    struct Events {
-        ~Events() {
-            if (start) cudaEventDestroy(start);
-            if (end) cudaEventDestroy(end);
-        }
-        cudaEvent_t start{}, end{};
-    } events;
-    check(cudaEventCreate(&events.start));
-    check(cudaEventCreate(&events.end));
-    check(cudaEventRecord(events.start, stream));
-    for (int i = 0; i < repeats; ++i) fn();
-    check(cudaEventRecord(events.end, stream));
-    check(cudaEventSynchronize(events.end));
-    float elapsed = 0.0f;
-    check(cudaEventElapsedTime(&elapsed, events.start, events.end));
-    return elapsed / repeats;
-}
-
-void benchmark(Shape s, cudaStream_t stream, const cudaDeviceProp& props, int device) {
-    const Blas blas(stream);
-    const size_t xc = static_cast<size_t>(s.m) * s.k;
-    const size_t wc = static_cast<size_t>(s.n) * s.k;
-    const size_t yc = static_cast<size_t>(s.m) * s.n;
-    const auto source_x = narrow(normal_values(xc, 341), DType::BF16);
-    std::vector<BlockQ4_K> q4(wc / 256);
-    std::mt19937 rng(459);
-    for (auto& b : q4) {
-        b.d = fp32_to_fp16(0.0078125f);
-        b.dmin = fp32_to_fp16(0.0625f);
-        for (auto& scale : b.scales) scale = 16;
-        for (auto& q : b.qs) q = static_cast<uint8_t>(rng());
-    }
-    std::vector<BlockQ4_KA> q4ka(q4.size());
-    repack_q4_k_to_q4_ka(q4.data(), q4ka.data(), static_cast<int64_t>(wc));
-    std::vector<float> q4_dense(wc);
-    dequantize_row_q4_ka(q4ka.data(), q4_dense.data(), static_cast<int64_t>(wc));
-    const auto source_w = narrow(q4_dense, DType::BF16);
-    const float w_global = tensor_scale(source_w, DType::BF16);
-
-    Buffer<uint16_t> x(xc), w(wc), y(yc);
-    Buffer<BlockQ4_KA> w_q4ka(q4ka.size());
-    Buffer<> w_fp4(wc / 2), scales(nvfp4_swizzled_scale_bytes(s.n, s.k));
-    const size_t fp4_bytes = nvfp4_linear_workspace_bytes(s.m, s.n, s.k);
-    const size_t q4_bytes = dit_linear_workspace_bytes(s.m, s.n, s.k, DType::Q4_KA, DType::BF16, DType::BF16);
-    Buffer<> fp4_work(fp4_bytes), q4_work(q4_bytes);
-    x.upload(source_x, stream);
-    w.upload(source_w, stream);
-    w_q4ka.upload(q4ka, stream);
-    nvfp4_quantize_2d(w.ptr, DType::BF16, w_global, w_fp4.ptr, scales.ptr, s.n, s.k, stream);
-
-    int sm_khz = 0, mem_khz = 0;
-    check(cudaDeviceGetAttribute(&sm_khz, cudaDevAttrClockRate, device));
-    check(cudaDeviceGetAttribute(&mem_khz, cudaDevAttrMemoryClockRate, device));
-    const CostHardware hw{
-        .sm_count = props.multiProcessorCount,
-        .hbm_bw_gbps = 2.0 * mem_khz * (props.memoryBusWidth / 8.0) / 1e6,
-        .int8_tc_tflops = 2048.0 * props.multiProcessorCount * sm_khz / 1e9,
-        .l2_bytes = static_cast<size_t>(props.l2CacheSize),
-        .sm_clock_ghz = sm_khz / 1e6,
-        .shared_bytes_per_sm = static_cast<int>(props.sharedMemPerMultiprocessor),
-        .shared_bytes_per_block = static_cast<int>(props.sharedMemPerBlockOptin),
-    };
-    auto nvfp4 = [&] {
-        nvfp4_linear(x.ptr, DType::BF16, w_fp4.ptr, scales.ptr, w_global, 0.0f, nullptr, DType::F32,
-                     y.ptr, DType::BF16, s.m, s.n, s.k, fp4_work.ptr, fp4_bytes, stream);
-    };
-    auto bf16 = [&] { dense_gemm(blas.handle, s, DType::BF16, x.ptr, w.ptr, y.ptr, CUDA_R_16BF); };
-    auto q4_ka = [&] {
-        dit_linear_quantized(x.ptr, DType::BF16, w_q4ka.ptr, DType::Q4_KA, nullptr, DType::F32,
-                             y.ptr, DType::BF16, s.m, s.n, s.k, q4_work.ptr, q4_bytes, stream, hw);
-    };
-    for (int i = 0; i < 5; ++i) {
-        nvfp4();
-        bf16();
-        q4_ka();
-    }
-    check(cudaStreamSynchronize(stream));
-
-    std::array<double, 3> fp4_ms{}, bf16_ms{}, q4_ms{};
-    for (size_t i = 0; i < fp4_ms.size(); ++i) {
-        fp4_ms[i] = time_ms(stream, nvfp4);
-        bf16_ms[i] = time_ms(stream, bf16);
-        q4_ms[i] = time_ms(stream, q4_ka);
-    }
-    const double ops = 2.0 * s.m * s.n * s.k;
-    auto report = [&](const char* name, auto samples) {
-        std::sort(samples.begin(), samples.end());
-        const double ms = samples[1];
-        std::cout << std::fixed << std::setprecision(6) << "  [BENCH] "
-                  << s.m << 'x' << s.n << 'x' << s.k << ' ' << name << ' '
-                  << ms << " ms, " << ops / ms / 1e9 << " effective TFLOP/s\n";
-    };
-    report("NVFP4 dynamic", fp4_ms);
-    report("cuBLAS BF16", bf16_ms);
-    report("DiT Q4_KA", q4_ms);
-}
-#endif
 
 }  // namespace
 
@@ -538,30 +437,5 @@ void run_nvfp4_ops_tests() {
     test_accuracy(stream.value);
 }
 
-#ifdef FUSIONRT_NVFP4_TEST_MAIN
-int main(int argc, char** argv) {
-    try {
-        const std::string_view mode = argc > 1 ? argv[1] : "";
-        require(argc <= 2 && (mode.empty() || mode == "--tests-only" || mode == "--bench-only"),
-                "Usage: test_nvfp4_ops [--tests-only | --bench-only]");
-        int device = 0;
-        cudaDeviceProp props{};
-        check(cudaGetDevice(&device));
-        check(cudaGetDeviceProperties(&props, device));
-        require(nvfp4_device_supported(device), "NVFP4 verification requires sm_120+ and FP4-capable cuBLASLt");
-        std::cout << props.name << " (sm_" << props.major << props.minor << ")\n";
-        if (mode != "--bench-only") run_nvfp4_ops_tests();
-        if (mode != "--tests-only") {
-            const Stream stream;
-            benchmark({4096, 4096, 4096}, stream.value, props, device);
-            benchmark({4096, 12288, 4096}, stream.value, props, device);
-        }
-        std::cout << "ALL NVFP4 CHECKS PASSED!\n";
-    } catch (const std::exception& e) {
-        std::cerr << e.what() << '\n';
-        return 1;
-    }
-}
-#endif
 
 #endif

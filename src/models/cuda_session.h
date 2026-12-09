@@ -129,7 +129,6 @@ public:
 
 private:
     friend struct CudaReviewTestAccess;
-    friend struct CudaSessionStateTestAccess;
     const CudaModelWeights& weights_;
     std::function<void()> invalidate_graph_;
     size_t pending_kv_commitment_bytes() const;

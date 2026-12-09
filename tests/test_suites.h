@@ -154,7 +154,7 @@ void test_long_context_kv_admission();
 void test_dense_auto_kv_fallback();
 #endif
 #ifdef FUSIONRT_ENABLE_CUDA
-void test_cpu_quantized_moe_speed();
+void test_cpu_quantized_moe_parallel();
 #endif
 
 }  // namespace fusionrt::test

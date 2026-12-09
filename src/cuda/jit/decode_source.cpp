@@ -39,7 +39,7 @@ __device__ __forceinline__ void gemv(const Q8* x, const void* weight, float* y, 
 
 constexpr auto kernel = R"JIT(extern "C" __global__ void fusionrt_decode(const void* input, const void* weight, float* output,
     const float* residual, const float* norm, float* residual_out, float eps,
-    const void* secondary_weight, float* secondary_out, Q8* test_q8) {
+    const void* secondary_weight, float* secondary_out) {
     if constexpr (MODE == PAIR) {
         constexpr unsigned first_grid = (N - 1) / (WARPS * NR) + 1;
         if (blockIdx.x < first_grid) gemv<TYPE, N, WEIGHT_BYTES>(static_cast<const Q8*>(input), weight, output, blockIdx.x);
@@ -90,9 +90,6 @@ constexpr auto kernel = R"JIT(extern "C" __global__ void fusionrt_decode(const v
             }
         }
         __syncthreads();
-        if (test_q8 && blockIdx.x == 0) {
-            for (int i = tid; i < groups; i += WARPS * 32) test_q8[i] = packed[i];
-        }
         gemv<TYPE, N, WEIGHT_BYTES>(packed, weight, output, blockIdx.x);
     }
 }

@@ -127,7 +127,7 @@ DecodeKernel prewarm_decode(CudaContext& ctx, DecodeSpec s) {
 
 CUresult launch_decode(const DecodeKernel& kernel, CUstream stream, DecodeArguments args) {
     void* argv[]{&args.input, &args.weight, &args.output, &args.residual, &args.norm, &args.residual_out,
-                 &args.epsilon, &args.secondary_weight, &args.secondary_out, &args.test_q8};
+                 &args.epsilon, &args.secondary_weight, &args.secondary_out};
     return cuLaunchKernel(kernel.function, kernel.grid, 1, 1, kernel.spec.warps * 32, 1, 1,
                           kernel.shared, stream, argv, nullptr);
 }

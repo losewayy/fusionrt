@@ -46,7 +46,6 @@ struct DecodeArguments {
     float epsilon = 0;
     const void* secondary_weight = nullptr;
     float* secondary_out = nullptr;
-    void* test_q8 = nullptr;
 };
 
 bool supported(DecodeSpec);

@@ -1,4 +1,4 @@
-#if defined(FUSIONRT_ENABLE_CUDA) || defined(FUSIONRT_DIT_TEST_MAIN)
+#ifdef FUSIONRT_ENABLE_CUDA
 
 #include "fusionrt/dit_ops.h"
 
@@ -462,77 +462,6 @@ void test_dit_tiles(cudaStream_t stream) {
               << ", workspace=" << bytes << " bytes through M=65536, wide workspace=" << wide << " bytes\n";
 }
 
-#ifdef FUSIONRT_DIT_TEST_MAIN
-template<class Fn>
-double time_ms(cudaStream_t stream, Fn&& fn) {
-    constexpr int repeats = 20;
-    struct Events {
-        cudaEvent_t start = nullptr, stop = nullptr;
-        ~Events() {
-            if (start) cudaEventDestroy(start);
-            if (stop) cudaEventDestroy(stop);
-        }
-    } events;
-    for (int i = 0; i < 5; ++i) fn();
-    FUSIONRT_CUDA_CHECK(cudaEventCreate(&events.start));
-    FUSIONRT_CUDA_CHECK(cudaEventCreate(&events.stop));
-    FUSIONRT_CUDA_CHECK(cudaEventRecord(events.start, stream));
-    for (int i = 0; i < repeats; ++i) fn();
-    FUSIONRT_CUDA_CHECK(cudaEventRecord(events.stop, stream));
-    FUSIONRT_CUDA_CHECK(cudaEventSynchronize(events.stop));
-    float ms = 0;
-    FUSIONRT_CUDA_CHECK(cudaEventElapsedTime(&ms, events.start, events.stop));
-    return ms / repeats;
-}
-
-void benchmark_dit(cudaStream_t stream, const cudaDeviceProp& props) {
-    constexpr int M = 4096, N = 4096, K = 4096;
-    const auto fixture = make_weight(DType::Q4_KA, N, K, false);
-    auto src = values(static_cast<size_t>(M) * K, 31);
-    const DeviceBuffer x(src.size() * sizeof(uint16_t)), w(fixture.packed.size());
-    const DeviceBuffer y(static_cast<size_t>(M) * N * sizeof(uint16_t));
-    const size_t bytes = dit_linear_workspace_bytes(M, N, K, DType::Q4_KA, DType::BF16, DType::BF16);
-    const DeviceBuffer workspace(bytes);
-    const DeviceBuffer q8(static_cast<size_t>(M) * (K / 32) * sizeof(BlockQ8_1));
-    const DeviceBuffer acc(static_cast<size_t>(M) * N * sizeof(float));
-    upload_floats(x, src, DType::BF16, stream);
-    w.upload(fixture.packed.data(), fixture.packed.size(), stream);
-    dit_quantize_x_q8_1(x.ptr, DType::BF16, q8.ptr, M, K, stream);
-
-    int device = 0, clock_khz = 0, mem_clock_khz = 0;
-    FUSIONRT_CUDA_CHECK(cudaGetDevice(&device));
-    FUSIONRT_CUDA_CHECK(cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, device));
-    FUSIONRT_CUDA_CHECK(cudaDeviceGetAttribute(&mem_clock_khz, cudaDevAttrMemoryClockRate, device));
-    const CostHardware hw{
-        .sm_count = props.multiProcessorCount,
-        .hbm_bw_gbps = 2.0 * mem_clock_khz * (props.memoryBusWidth / 8.0) / 1e6,
-        .int8_tc_tflops = 2048.0 * props.multiProcessorCount * clock_khz / 1e9,
-        .l2_bytes = static_cast<size_t>(props.l2CacheSize),
-        .sm_clock_ghz = clock_khz / 1e6,
-        .shared_bytes_per_sm = static_cast<int>(props.sharedMemPerMultiprocessor),
-        .shared_bytes_per_block = static_cast<int>(props.sharedMemPerBlockOptin),
-    };
-    const double direct_ms = time_ms(stream, [&] {
-        dit_linear_quantized(x.ptr, DType::BF16, w.ptr, DType::Q4_KA, nullptr, DType::F32, y.ptr, DType::BF16,
-                             M, N, K, workspace.ptr, bytes, stream, hw);
-    });
-    const double raw_ms = time_ms(stream, [&] {
-        mmq_q4_ka_q8_1(q8.ptr, w.ptr, acc.data<float>(), M, N, K, stream, hw);
-    });
-    const double ops = 2.0 * M * N * K;
-    const size_t direct_bytes = (static_cast<size_t>(M) * K + static_cast<size_t>(M) * N) * sizeof(uint16_t)
-        + fixture.packed.size();
-    const size_t raw_bytes = static_cast<size_t>(M) * (K / 32) * sizeof(BlockQ8_1)
-        + static_cast<size_t>(M) * N * sizeof(float) + fixture.packed.size();
-    std::cout << std::fixed << std::setprecision(3)
-              << "  [BENCH] BF16 -> Q4_KA -> BF16 M=N=K=4096, " << direct_ms << " ms, "
-              << ops / direct_ms / 1e9 << " effective TFLOP/s, "
-              << direct_bytes / direct_ms / 1e6 << " effective GB/s, workspace=" << bytes << " bytes\n"
-              << "  [BENCH] prequantized Q8_1 -> Q4_KA -> F32 MMQ only, " << raw_ms << " ms, "
-              << ops / raw_ms / 1e9 << " effective TFLOP/s, "
-              << raw_bytes / raw_ms / 1e6 << " effective GB/s\n";
-}
-#endif
 
 }  // namespace
 
@@ -544,23 +473,5 @@ void run_dit_ops_tests() {
     test_dit_tiles(stream.value);
 }
 
-#ifdef FUSIONRT_DIT_TEST_MAIN
-int main() {
-    try {
-        int device = 0;
-        cudaDeviceProp props{};
-        FUSIONRT_CUDA_CHECK(cudaGetDevice(&device));
-        FUSIONRT_CUDA_CHECK(cudaGetDeviceProperties(&props, device));
-        std::cout << props.name << " (sm_" << props.major << props.minor << ")\n";
-        run_dit_ops_tests();
-        const Stream stream;
-        benchmark_dit(stream.value, props);
-        std::cout << "ALL DIT OPS TESTS PASSED!\n";
-    } catch (const std::exception& e) {
-        std::cerr << e.what() << '\n';
-        return 1;
-    }
-}
-#endif
 
 #endif

@@ -1,3 +1,4 @@
+#include "test_temp_directory.h"
 #include "test_support.h"
 #include "extended_codec_fixture.h"
 #include "../src/models/cuda_moe_prefill.h"
@@ -1532,7 +1533,8 @@ void test_quant_and_io() {
     expect_close(dq8, ref, 0.03, 0.02, "Q8_0 roundtrip");
     expect_close(dq4, ref, 0.35, 0.15, "Q4_0 roundtrip");
 
-    auto tmp_dir = std::filesystem::temp_directory_path();
+    const TestTempDirectory fixture("quant-io");
+    const auto& tmp_dir = fixture.dir;
     std::string gguf_path = (tmp_dir / "fusionrt_test.gguf").string();
     std::string st_path = (tmp_dir / "fusionrt_test.safetensors").string();
 
@@ -1648,8 +1650,6 @@ void test_quant_and_io() {
     expect_close(std::vector<float>(sf_w.data<float>(), sf_w.data<float>() + 512), ref, 1e-6, 1e-6, "Safetensors roundtrip");
     gf = {};
     sf = {};
-    std::filesystem::remove(gguf_path);
-    std::filesystem::remove(st_path);
 }
 
 #ifdef FUSIONRT_ENABLE_CUDA

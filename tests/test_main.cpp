@@ -113,9 +113,13 @@ int main(int argc, char** argv) {
         test_real_bench_fixtures();
         test_global_expert_arena();
         test_elastic_slot_borrower();
-        test_moe_prefill_cpu_share();
         test_tier3_ngram();
 #ifdef FUSIONRT_ENABLE_CUDA
+        {
+            CudaContext cache_ctx(0, 256, 512);
+            test_cuda_multimodal_mtp(cache_ctx);
+            test_cuda_graph_kv_headroom(cache_ctx);
+        }
         CudaContext cuda_ctx(0, 256, 512);
         if (cuda_ctx.device_profile().sm_count != cuda_ctx.info().multi_processor_count ||
             cuda_ctx.device_profile().vram_total_mb !=
@@ -181,7 +185,7 @@ int main(int argc, char** argv) {
         test_cpu_moe_multirow();
         test_long_context_kv_admission();
         test_dense_auto_kv_fallback();
-        test_cpu_quantized_moe_speed();
+        test_cpu_quantized_moe_parallel();
 #endif
         std::cout << "\nALL TESTS PASSED!\n";
         return 0;

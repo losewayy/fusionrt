@@ -693,6 +693,15 @@ void serve_http(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tokeni
                 const std::string& model_name, const std::string& host, int port, std::optional<bool> graph,
                 const VisionEncoder* vision, std::span<const Image> preset_images, ServeSpeculation speculation,
                 std::stop_token shutdown, bool block_diffusion, CudaServeLifecycle lifecycle) {
+    http::serve_cuda_http(ctx, model, tokenizer, model_name, host, port, graph, vision, preset_images,
+                          speculation, shutdown, block_diffusion, std::move(lifecycle), {});
+}
+
+void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tokenizer,
+                           const std::string& model_name, const std::string& host, int port, std::optional<bool> graph,
+                           const VisionEncoder* vision, std::span<const Image> preset_images, ServeSpeculation speculation,
+                           std::stop_token shutdown, bool block_diffusion, CudaServeLifecycle lifecycle,
+                           const std::function<void(int)>& on_listen) {
     const auto& cfg = model.config();
     const bool vision_configured = vision != nullptr || static_cast<bool>(lifecycle.vision);
     if (block_diffusion && (!cfg.block_diffusion.block_size || vision_configured || speculation.enabled()))
@@ -810,7 +819,7 @@ void serve_http(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tokeni
         return health;
     };
     http::serve_backend_http(backend, cfg, tokenizer, model_name, host, port, preset_images, speculation, shutdown,
-                             {}, lifecycle.idle);
+                             on_listen, lifecycle.idle);
 }
 #endif
 

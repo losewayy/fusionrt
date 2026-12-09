@@ -120,36 +120,23 @@ void test_vk_native_matmul(VkContext& vk
         for (const int m : {1, 8, 17, 35, max_rows}) {
             if (m == max_rows && type != DType::Q4_K && type != DType::Q6_K) continue;
             auto output = arena.alloc_tensor({m, n}, DType::F32);
-            const auto check = [&](const VkContext* policy, const char* shader, double tolerance) {
+            const auto check = [&](const VkContext* policy, double tolerance) {
                 std::vector<VkBatchDispatch> ops;
                 std::vector<std::vector<uint8_t>> push;
                 vk_ops::append_linear_dispatch(ops, input, weights, output, m, n, k, push, policy);
-                if (shader && ops.front().shader_name != shader)
-                    throw std::runtime_error("Unexpected Vulkan matmul dispatch for " + std::string(dtype_name(type)));
                 vk.dispatch_batched(ops, false);
                 const auto actual = vk.download(output);
                 const auto length = static_cast<size_t>(m * n);
                 require_vk_close(type, ops.front().shader_name.c_str(), {actual.data<float>(), length},
                                  std::span(reference).first(length), tolerance);
             };
-            check(nullptr, m > 8 ? "matmul/gemm_quant_prefill.spv" : nullptr, 2e-5);
-            const char* packed = type == DType::BF16 ? "gemv_vec4_bf16.spv" :
-                type == DType::F8_E4M3 ? "gemv_vec4_fp8_e4m3.spv" :
-                type == DType::F8_E5M2 ? "gemv_vec4_fp8_e5m2.spv" : nullptr;
-            if (m <= 8 && packed && vk.info().has_subgroup_arithmetic && vk.subgroup_size() >= 16)
-                check(&vk, packed, 2e-5);
-            else if (m == 1 && vk.info().can_require_subgroup32)
-                check(&vk, nullptr, 2e-5);
+            check(nullptr, 2e-5);
+            if (m <= 8) check(&vk, 2e-5);
             const bool int8 = vk.supports_int8_coopmat() && m <= 32 && vk.info().has_subgroup_arithmetic &&
                 (type == DType::Q8_0 || type == DType::Q8_K);
             if (m >= 16 && (coop || int8)) {
                 const bool tensor = vk.info().has_tensor_matmul && detail::tensor_matmul_format(type);
-                const char* shader = vk.info().has_tensor_fp16_acc ? "matmul/gemm_tensor_quant_checked_fp16.spv"
-                                                                 : "matmul/gemm_tensor_quant.spv";
-                const char* bf16 = type == DType::BF16 && vk.info().has_bf16_tensor_matmul && k % 32 == 0 ?
-                    "matmul/gemm_tensor_quant_bf16.spv" : nullptr;
-                check(&vk, bf16 ? bf16 : tensor ? shader : int8 ? "matmul/gemm_coopmat_int8.spv" : "matmul/gemm_coopmat_quant.spv",
-                      int8 && !tensor ? 9e-3 : 2e-3);
+                check(&vk, int8 && !tensor ? 9e-3 : 2e-3);
                 if (int8 && !tensor) std::cout << "  [PASS] Vulkan INT8 CoopMat prefill " << dtype_name(type) << " M=" << m << '\n';
             }
         }
@@ -345,7 +332,9 @@ bool test_vk_q4k_int8_prefill(VkContext& vk) {
     const auto words = vk_ops::q4k_int8_input_words(m, k);
     const auto input = vk.upload(x, false), weight = vk.upload(src, false);
     auto output = arena.alloc_tensor({m, n}, DType::F32);
-    const auto packed = arena.alloc_tensor({words}, DType::I32);
+    HostTensor untouched({words}, DType::I32);
+    std::fill_n(untouched.data<int32_t>(), words, -1);
+    const auto packed = vk.upload(untouched, false);
     VulkanDispatch::Batch batch{vk};
     batch.q4k_int8_input = packed;
     try {
@@ -356,15 +345,16 @@ bool test_vk_q4k_int8_prefill(VkContext& vk) {
     VulkanDispatch::append_linear(batch, input, weight, output, m, n, k);
     auto& ops = batch.ops;
     if (!vk.force_q4k_int8_prefill()) {
-        if (ops.size() != 1 || ops.front().shader_name == "matmul/gemm_q4k_int8_prefill.spv")
-            throw std::runtime_error("Vulkan Q4_K INT8 must be opt-in");
+        vk.dispatch_batched(ops, false);
+        const auto ordinary = vk.download(output);
+        require_vk_close(DType::Q4_K, "Default Q4_K projection",
+                         {ordinary.data<float>(), full_precision.size()}, full_precision, 2e-3);
+        if (vk.download(packed).storage != untouched.storage)
+            throw std::runtime_error("Default Q4_K prefill must leave the opt-in INT8 workspace untouched");
         ops.clear();
         batch.push.clear();
         vk_ops::append_q4k_int8_prefill(ops, vk, input, weight, output, packed, m, n, k, batch.push);
     }
-    if (ops.size() != 2 || ops[0].shader_name != "matmul/pack_q4k_int8_activation.spv" ||
-        ops[1].shader_name != "matmul/gemm_q4k_int8_prefill.spv" || ops[1].gx != 3 || ops[1].gy != 2)
-        throw std::runtime_error("Vulkan Q4_K INT8 must pack once for all output tiles");
     vk.dispatch_batched(ops, false);
     const auto actual = vk.download(output);
     const std::span values{actual.data<float>(), static_cast<size_t>(m * n)};

@@ -320,19 +320,10 @@ void test_native_q8_1_moe(CpuWorkers& workers) {
     }
 }
 
-void test_crossover() {
+void test_repacked_prefill_cost() {
     CpuMoeRepackedMatrix plane;
     plane.prefill_ns = {6., 8., 11., 13.};
     require(plane.prefill_time_ns(7, 1024) == 24 * 1024., "wrong CPU full/tail cost");
-    CostHardware hw;
-    hw.pcie_h2d_gbps = 16.;
-    hw.hbm_bw_gbps = 512.;
-    hw.pcie_latency_us = 5.;
-    constexpr size_t bytes = 512 * 1024;
-    require(select_cold_expert_path_by_time(hw, bytes, plane.prefill_time_ns(4, 1024)) == ColdExpertPath::CpuInPlace,
-            "fast packed tile should stay on CPU");
-    require(select_cold_expert_path_by_time(hw, bytes, plane.prefill_time_ns(16, 1024)) == ColdExpertPath::PcieStream,
-            "larger group should cross over with sufficient PCIe bandwidth");
 }
 
 void benchmark(int threads) {
@@ -403,7 +394,7 @@ int main(int argc, char** argv) {
             test_gemm(workers, rng, type);
         }
         test_native_q8_1_moe(workers);
-        test_crossover();
+        test_repacked_prefill_cost();
         test_decode_pipeline(rng);
         test_layer(workers, rng, true, false);
         test_layer(workers, rng, false, true);

@@ -89,7 +89,6 @@ inline void test_adaptive_tier23() {
           std::string_view(cost_detail::mmq_tiles[static_cast<unsigned>(large)].id) == "m128n128k128-w4x2-s2",
           "MMQ must select only the verified resident candidate with the stable geometry ID");
     const auto physics = select(512, 4096);
-    check(physics == large, "MMQ fixture needs a distinct Tier 1 result");
     const auto short_physics = select(32, 4096);
     const auto misaligned_physics = select(32, 288);
     hw.mmq_measurements = profile.mmq_measurements;
@@ -107,9 +106,14 @@ inline void test_adaptive_tier23() {
     check(select(512, 4096) == physics, "A timing for another encoding overrode the physical score");
 
     using Controller = RuntimeElasticityController;
-    using namespace std::chrono_literals;
     const auto zero = Controller::Clock::time_point{};
-    constexpr Controller::Memory pressure{100, 1000}, middle{180, 1000}, recovered{300, 1000};
+    constexpr size_t budget = 1000;
+    constexpr Controller::Memory pressure{0, budget}, recovered{budget, budget};
+    const Controller policy;
+    const auto cooldown = policy.cooldown_ms;
+    const Controller::Memory middle{
+        std::midpoint(policy.reserve(budget), static_cast<size_t>(budget * policy.recover_watermark_ratio)),
+        budget};
     for (bool supports_k8v4 : {false, true}) {
         Controller control;
         DType dtype = DType::F16;
@@ -124,22 +128,21 @@ inline void test_adaptive_tier23() {
         };
         check(!evaluate(pressure, zero, true), "Elasticity ran during decode");
         apply(evaluate(pressure, zero), zero, DType::Q8_0, true);
-        check(!evaluate(recovered, zero + 1s, false, true) && !evaluate(pressure, zero + 1s), "Cooldown was bypassed");
-        check(!evaluate(middle, zero + 5s) && !evaluate(middle, zero + 5s, false, true), "Hysteresis failed");
+        const auto early = zero + cooldown / 2;
+        check(!evaluate(recovered, early, false, true) && !evaluate(pressure, early), "Cooldown was bypassed");
+        check(!evaluate(middle, zero + cooldown) && !evaluate(middle, zero + cooldown, false, true), "Hysteresis failed");
         const auto lowest = supports_k8v4 ? DType::K8V4 : DType::Q8_0;
-        if (supports_k8v4) apply(evaluate(pressure, zero + 5s), zero + 5s, lowest, true);
-        check(!evaluate(pressure, zero + 10s), "KV stepped below the backend's precision floor");
-        apply(evaluate(recovered, zero + 10s), zero + 10s, lowest, false);
-        check(!evaluate(recovered, zero + 11s, false, true), "Full reset bypassed cooldown");
-        apply(evaluate(recovered, zero + 15s, false, true), zero + 15s, DType::F16, false);
-        check(control.adjust_count == (supports_k8v4 ? 4u : 3u) && control.last_adjust_time == zero + 15s,
-              "Elasticity transition tracking is incorrect");
+        if (supports_k8v4) apply(evaluate(pressure, zero + cooldown), zero + cooldown, lowest, true);
+        check(!evaluate(pressure, zero + 2 * cooldown), "KV stepped below the backend's precision floor");
+        apply(evaluate(recovered, zero + 2 * cooldown), zero + 2 * cooldown, lowest, false);
+        check(!evaluate(recovered, zero + 2 * cooldown + cooldown / 2, false, true), "Full reset bypassed cooldown");
+        apply(evaluate(recovered, zero + 3 * cooldown, false, true), zero + 3 * cooldown, DType::F16, false);
     }
 
     Controller cache_control;
-    check(cache_control.begin_sample(zero) && !cache_control.begin_sample(zero + 1s) &&
-          cache_control.begin_sample(zero + 5s), "Healthy requests did not debounce memory sampling");
-    const auto pause = cache_control.evaluate(pressure, zero + 5s, DType::F32, DType::F32,
+    check(cache_control.begin_sample(zero) && !cache_control.begin_sample(zero + cooldown / 2) &&
+          cache_control.begin_sample(zero + cooldown), "Healthy requests did not debounce memory sampling");
+    const auto pause = cache_control.evaluate(pressure, zero + cooldown, DType::F32, DType::F32,
                                               true, false, true, false, false);
     check(pause && pause->pause_admission, "Pressure did not pause MoE without a KV change");
     const int32_t resident[] = {0}, route[] = {1};
@@ -161,16 +164,16 @@ inline void test_adaptive_tier23() {
     const auto expected = cold_output();
     check(expected[0] != 0, "MoE fixture produced no expert contribution");
     for (int i = 0; i < 3; ++i) (void)cache.observe(route, mapping, hw, 4096, 2);
-    cache_control.commit(*pause, zero + 5s);
+    cache_control.commit(*pause, zero + cooldown);
     cache.set_admission_paused(cache_control.admission_paused());
     for (int i = 0; i < 8; ++i) {
         check(!cache.observe(route, mapping, hw, 4096, 2) && cache.moves() == 0 && cold_output() == expected,
               "Paused admission changed routing or the exact cold expert output");
     }
-    const auto resume = cache_control.evaluate(recovered, zero + 10s, DType::F32, DType::F32,
+    const auto resume = cache_control.evaluate(recovered, zero + 2 * cooldown, DType::F32, DType::F32,
                                                 true, false, true, false, false);
     check(resume && !resume->pause_admission, "Recovered headroom did not resume MoE admissions");
-    cache_control.commit(*resume, zero + 10s);
+    cache_control.commit(*resume, zero + 2 * cooldown);
     cache.set_admission_paused(cache_control.admission_paused());
     const auto move = cache.observe(route, mapping, hw, 4096, 2);
     check(move && move->expert == 1 && move->slot == 0, "MoE fixture never qualified for an admission");

@@ -1,3 +1,4 @@
+#include "test_temp_directory.h"
 #include "test_support.h"
 #include "test_gdn_replay.h"
 #include "../src/cuda/sequence/flash_attention.h"
@@ -1907,14 +1908,8 @@ static void test_gqa_dispatch_trace(CudaContext& ctx) {
         prefill_trace.ops[0].working_set_bytes != base + (window + 2) * kv_bytes)
         throw std::runtime_error("CUDA GQA prefill trace must account for the dispatched window and start position");
 
-    const auto path = std::filesystem::temp_directory_path() / "fusionrt_gqa_dispatch_trace.json";
-    struct RemoveTrace {
-        std::filesystem::path path;
-        ~RemoveTrace() {
-            std::error_code ignored;
-            std::filesystem::remove(path, ignored);
-        }
-    } cleanup{path};
+    const TestTempDirectory trace_dir("gqa-trace");
+    const auto path = trace_dir.dir / "trace.json";
     const auto utf8 = path.u8string();
     prefill_trace.write(std::string(utf8.begin(), utf8.end()), "fixture");
     std::ifstream trace_file(path);

@@ -41,4 +41,11 @@ void serve_backend_http(const ServeBackend&, const HybridModelConfig&, const Bpe
                         const ServeSpeculation&, std::stop_token shutdown, const std::function<void(int)>& on_listen = {},
                         ServeIdlePolicy idle = {});
 
+#ifdef FUSIONRT_ENABLE_CUDA
+void serve_cuda_http(CudaContext&, FusionModel&, const BpeTokenizer&, const std::string& model_name,
+                     const std::string& host, int port, std::optional<bool> graph, const VisionEncoder*,
+                     std::span<const Image> preset_images, ServeSpeculation, std::stop_token shutdown,
+                     bool block_diffusion, CudaServeLifecycle, const std::function<void(int)>& on_listen);
+#endif
+
 }  // namespace fusionrt::http

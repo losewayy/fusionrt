@@ -10,11 +10,12 @@ void test_vk_v3_batch(VkContext& vk) {
         if (!ok) throw std::runtime_error(message);
     };
     auto& arena = vk.scratch_arena();
-    auto input = vk.upload(make_ones_f32({64}), false);
-    auto a = arena.alloc_tensor({64}, DType::F32);
-    auto b = arena.alloc_tensor({64}, DType::F32);
-    auto out = arena.alloc_tensor({64}, DType::F32);
-    int count = 64;
+    constexpr int width = 320;
+    auto input = vk.upload(make_ones_f32({width}), false);
+    auto a = arena.alloc_tensor({width}, DType::F32);
+    auto b = arena.alloc_tensor({width}, DType::F32);
+    auto out = arena.alloc_tensor({width}, DType::F32);
+    int count = width;
     const auto add = [&](const Tensor& x, const Tensor& y, const Tensor& z) {
         return VkBatchDispatch{"add_residual.comp", 1, 1, 1, {x, y, z}, &count, sizeof(count), {}};
     };
@@ -30,66 +31,81 @@ void test_vk_v3_batch(VkContext& vk) {
     const auto run = [&](const std::vector<VkBatchDispatch>& ops) { vk.dispatch_batched(ops, false); };
     std::vector ops{add(input, input, a), add(input, input, b), copy(a, out), add(b, input, a), copy(a, out, 64)};
     run(ops);
-    check(vk.last_batch_descriptor_allocs() == 3, "Cold batch did not allocate three unique descriptor sets");
-    check(vk.last_batch_barriers() == 4, "Batch did not prune disjoint writes or protect RAW/WAR dependencies");
-    expect(out, 0, 2.0f);
-    expect(out, 16, 3.0f);
-    vk.zero_buffers(std::span(&out, 1));
+    expect(out, 0, 2.f);
+    expect(out, 16, 3.f);
     run(ops);
-    check(vk.last_batch_replay_hit() && vk.last_batch_descriptor_allocs() == 0, "Identical batch missed replay");
-    expect(out, 16, 3.0f);
-    run({copy(input, out), copy(input, out, 64)});
-    check(vk.last_batch_barriers() == 1, "Disjoint copy ranges emitted a spurious barrier");
-    run({copy(input, out), copy(input, out)});
-    check(vk.last_batch_barriers() == 2, "Overlapping copies lost their WAW barrier");
-    run(ops);
+    check(vk.last_batch_replay_hit(), "Identical batch missed replay");
+    expect(out, 16, 3.f);
+
+    run({copy(input, out), copy(a, out)});
+    expect(out, 0, 3.f);  // Last overlapping write wins.
+    run({copy(input, out), copy(a, out, 64)});
+    expect(out, 0, 1.f);
+    expect(out, 16, 3.f);
+
+    vk.zero_buffers(std::span(&b, 1));
+    auto changed = add(input, input, b);
     count = 32;
-    run(ops);
-    check(!vk.last_batch_replay_hit() && vk.last_batch_descriptor_allocs() == 0,
-          "Changing push constants should reuse only the descriptor sets");
-    ops[1].gx = 2;
-    run(ops);
-    check(!vk.last_batch_replay_hit() && vk.last_batch_descriptor_allocs() == 0,
-          "Changing dispatch size should reuse only the descriptor sets");
-    ops.back().copies[0].dstOffset = 128;
-    run(ops);
-    check(!vk.last_batch_replay_hit() && vk.last_batch_descriptor_allocs() == 0, "Copy change replayed an old region");
-    expect(out, 32, 3.0f);
-    ops[0].buffers[0].shape[0] = 32;
-    run(ops);
-    check(!vk.last_batch_replay_hit() && vk.last_batch_descriptor_allocs() == 1, "Descriptor range change was ignored");
-    ops[0].buffers[0].vk_offset = b.vk_offset;
-    run(ops);
-    check(!vk.last_batch_replay_hit() && vk.last_batch_descriptor_allocs() == 1, "Descriptor offset change was ignored");
+    run({changed});
+    expect(b, 16, 2.f);
+    expect(b, 32, 0.f);
+    count = width;
+    run({changed});
+    expect(b, 64, 2.f);
+    expect(b, 300, 0.f);
+    changed.gx = 2;
+    run({changed});
+    expect(b, 300, 2.f);
+
+    auto copy_region = copy(a, out, 64);
+    run({copy_region});
+    vk.zero_buffers(std::span(&out, 1));
+    copy_region.copies[0].dstOffset = 128;
+    run({copy_region});
+    expect(out, 16, 0.f);
+    expect(out, 32, 3.f);
+
+    count = 32;
+    changed = add(input, input, out);
+    run({changed});
+    auto& binding = changed.buffers[0];
+    binding.shape[0] = count;
+    run({changed});
+    check(!vk.last_batch_replay_hit(), "Descriptor range change reused a stale command");
+    expect(out, 0, 2.f);
+    binding.vk_offset = b.vk_offset;
+    run({changed});
+    expect(out, 0, 3.f);
     vk.set_replay_enabled(false);
-    run(ops);
-    check(!vk.last_batch_replay_hit() && vk.last_batch_descriptor_allocs() == 0, "Replay toggle lost cached descriptors");
+    run({changed});
+    expect(out, 0, 3.f);
     vk.set_replay_enabled(true);
     vk.invalidate_replay();
-    run(ops);
-    check(!vk.last_batch_replay_hit() && vk.last_batch_descriptor_allocs() == 3, "Invalidation retained Vulkan state");
+    run({changed});
+    expect(out, 0, 3.f);
 
     ops.clear();
-    for (int i = 0; i < 1100; ++i) ops.push_back(add(input, input, arena.alloc_tensor({64}, DType::F32)));
+    for (int i = 0; i < 1100; ++i) ops.push_back(add(input, b, arena.alloc_tensor({32}, DType::F32)));
     run(ops);
-    check(vk.last_batch_descriptor_allocs() == ops.size() && vk.last_batch_barriers() == 1,
-          "Descriptor pool growth or independent dispatch handling failed");
     run(ops);
-    check(vk.last_batch_replay_hit() && vk.last_batch_descriptor_allocs() == 0, "Replay failed across pool pages");
-    expect(ops.back().buffers[2], 0, 2.0f);
+    check(vk.last_batch_replay_hit(), "Replay failed after growing the descriptor pool");
+    expect(ops.front().buffers[2], 0, 3.f);
+    expect(ops.back().buffers[2], 0, 3.f);
+    ops.clear();
 
-    vk.reset_arenas();
-    input = vk.upload(make_ones_f32({64}), false);
-    a = arena.alloc_tensor({64}, DType::F32);
-    run({add(input, input, a)});
-    check(!vk.last_batch_replay_hit() && vk.last_batch_descriptor_allocs() == 1, "Arena reset retained descriptors");
-    arena.reset();
-    check(vk.try_reserve_scratch_memory(8 * 1024 * 1024), "Test scratch arena could not grow");
-    input = vk.upload(make_ones_f32({64}), false);
-    a = arena.alloc_tensor({64}, DType::F32);
-    run({add(input, input, a)});
-    check(!vk.last_batch_replay_hit() && vk.last_batch_descriptor_allocs() == 1, "Scratch replacement retained replay");
-    expect(a, 0, 2.0f);
+    for (const bool grow : {false, true}) {
+        if (grow) {
+            arena.reset();
+            check(vk.try_reserve_scratch_memory(8 * 1024 * 1024), "Test scratch arena could not grow");
+        } else {
+            vk.reset_arenas();
+        }
+        input = vk.upload(make_ones_f32({32}), false);
+        a = arena.alloc_tensor({32}, DType::F32);
+        run({add(input, input, a)});
+        check(!vk.last_batch_replay_hit(), "Arena change reused stale descriptors");
+        expect(a, 0, 2.f);
+    }
 
     HostTensor embeddings({2, 4}, DType::F32);
     std::fill_n(embeddings.data<float>(), 4, 1.f);

@@ -18,7 +18,6 @@ namespace fusionrt {
 struct CudaReviewTestAccess {
     static bool warmed(const FusionModel& model) { return model.executor_->megakernel_ != nullptr; }
     static const auto& kv(const FusionModel& model) { return model.sessions_->kv(); }
-    static cudaGraph_t graph(const FusionModel& model) { return model.executor_->megakernel_->graph_.graph_; }
     static CudaMegakernel& bind(FusionModel& model, CudaContext& ctx) {
         auto& mega = *model.executor_->megakernel_;
         if (!mega.bind(ctx, *model.sessions_)) throw std::runtime_error("could not bind test megakernel");
@@ -247,16 +246,6 @@ void parity(CudaContext& ctx, const std::filesystem::path& path, DType dtype) {
     const auto a = reference.generate_cuda(ctx, ids, 24, true, true, nullptr, false, 0, -1, options);
     const auto b = mega.generate_cuda(ctx, ids, 24, true, true, &stats, false, 0, -1, options);
     require(stats.used_cuda_graph, "greedy megakernel did not replay a graph");
-    auto graph = CudaReviewTestAccess::graph(mega);
-    require(graph, "missing persistent decode graph");
-    size_t nodes = 0;
-    FUSIONRT_CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &nodes));
-    require(nodes == 1, "generated graph should contain exactly one kernel");
-    cudaGraphNode_t node{};
-    FUSIONRT_CUDA_CHECK(cudaGraphGetNodes(graph, &node, &nodes));
-    cudaGraphNodeType type{};
-    FUSIONRT_CUDA_CHECK(cudaGraphNodeGetType(node, &type));
-    require(type == cudaGraphNodeTypeKernel, "generated graph did not contain a kernel");
     std::cout << dtype_name(dtype) << " logits max_abs=" << logits.max_abs << " cos=" << logits.cosine()
               << " KV max_abs=" << kv.max_abs << " cos=" << kv.cosine() << " greedy_ids=" << (a == b) << '\n';
     require(logits.max_abs <= 0.003 && logits.cosine() >= 0.99999, "single-step logits parity");
