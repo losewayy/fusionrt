@@ -16,6 +16,7 @@ struct ChatMessage {
 };
 
 enum class ChatFormat { plain, chatml, llama, turn };
+enum class ChatTemplateKind { generic, qwen35, qwen4, gemma4 };
 
 class BpeTokenizer {
 public:
@@ -42,6 +43,7 @@ public:
                gpt2_byte_bpe_ == other.gpt2_byte_bpe_ && sentencepiece_ == other.sentencepiece_;
     }
     ChatFormat chat_format() const;
+    ChatTemplateKind chat_template_kind() const;
     std::string_view chat_template() const { return chat_template_; }
 
     int32_t bos_id() const { return bos_id_; }
@@ -55,10 +57,37 @@ public:
     int vocab_size() const { return static_cast<int>(id_to_token_.size()); }
 
 private:
+    struct AddedToken {
+        std::string content;
+        int32_t id;
+        bool special = false;
+        bool single_word = false;
+        bool lstrip = false;
+        bool rstrip = false;
+        bool normalized = false;
+        std::string normalized_content{};
+    };
+
+    struct HfPipeline {
+        bool enabled = false;
+        bool byte_fallback = false;
+        bool ignore_merges = false;
+        bool normalize_space = false;
+        bool normalize_nfc = false;
+        bool split_metaspace = false;
+        bool prepend_always = false;
+        bool strip_space = false;
+        bool template_bos = false;
+        std::string space_replacement;
+    };
+    std::string normalize_hf(std::string_view text) const;
+
     std::vector<std::string> id_to_token_;
     std::unordered_map<std::string, int32_t> token_to_id_;
     std::unordered_map<std::string, int> merge_ranks_;
-    std::vector<std::string> special_tokens_;
+    std::vector<AddedToken> added_tokens_;
+    std::unordered_map<int32_t, size_t> hf_added_index_;
+    HfPipeline hf_pipeline_;
     std::string chat_template_;
     std::string pretokenizer_;
     std::vector<int32_t> end_ids_;

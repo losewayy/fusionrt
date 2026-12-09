@@ -16,6 +16,7 @@
 #include <thread>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 
 namespace fusionrt {
 namespace {
@@ -76,7 +77,30 @@ void error(const Write& write, const char* status, const std::string& message,
     reply(write, status, http::error_body(status, message, protocol, code));
 }
 
+class RequestBodyReservation {
+public:
+    explicit RequestBodyReservation(size_t bytes) : bytes_(bytes) {
+        if (!bytes) return;
+        auto used = in_flight_.load(std::memory_order_relaxed);
+        do {
+            if (bytes > limit_ - used) throw RequestBodyBusy{};
+        } while (!in_flight_.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed));
+    }
+
+    RequestBodyReservation(const RequestBodyReservation&) = delete;
+    RequestBodyReservation(RequestBodyReservation&& other) noexcept : bytes_(std::exchange(other.bytes_, 0)) {}
+    ~RequestBodyReservation() {
+        if (bytes_) in_flight_.fetch_sub(bytes_, std::memory_order_relaxed);
+    }
+
+private:
+    static constexpr size_t limit_ = 256 * 1024 * 1024;
+    static inline std::atomic<size_t> in_flight_{0};
+    size_t bytes_;
+};
+
 struct Request {
+    RequestBodyReservation reservation;
     std::string method;
     std::string path;
     std::string body;
@@ -101,10 +125,16 @@ std::optional<Request> read_request(SocketHandle fd, std::optional<agent::Protoc
     }
     if (end > max_headers) throw std::invalid_argument("HTTP headers are too large");
     auto head = http::parse_request_head(std::string_view(data).substr(0, end), protocol);
-    while (data.size() - end - 4 < head.content_length) {
-        if (!receive()) throw std::invalid_argument("Incomplete HTTP request body");
+    RequestBodyReservation reservation(head.content_length);
+    data.erase(0, end + 4);
+    size_t received = std::min(data.size(), head.content_length);
+    data.resize(head.content_length);
+    while (received < data.size()) {
+        const int n = http::receive(fd, data.data() + received, static_cast<int>(data.size() - received), deadline, stop);
+        if (n <= 0) throw std::invalid_argument("Incomplete HTTP request body");
+        received += static_cast<size_t>(n);
     }
-    return Request{std::move(head.method), std::move(head.path), data.substr(end + 4, head.content_length)};
+    return Request{std::move(reservation), std::move(head.method), std::move(head.path), std::move(data)};
 }
 
 bool start_stream(const Write& write) {
@@ -454,16 +484,17 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
     };
     refresh_health();
 
-    auto post = [&](const Write& write, const Request& req, std::optional<agent::Protocol> protocol,
+    auto post = [&](const Write& write, Request& req, std::optional<agent::Protocol> protocol,
                     const std::atomic_bool& cancelled) -> InferenceTask {
         if (backend.ensure_loaded && backend.ensure_loaded()) refresh_health();
-        const JsonValue parsed = [&] {
+        JsonValue parsed = [&] {
             try {
                 return JsonValue::parse(req.body);
             } catch (const std::runtime_error& e) {
                 throw std::invalid_argument(e.what());
             }
         }();
+        std::string{}.swap(req.body);
         if (!parsed.is_object()) throw std::invalid_argument("Expected a JSON object");
         const auto& obj = parsed.as_object();
         const int context = backend.active_max_context ? backend.active_max_context() : backend.max_context;
@@ -471,6 +502,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         const auto id = ++request_id;
         if (protocol) {
             const auto input = agent::parse_request(obj, *protocol, vision);
+            parsed = JsonValue{};
             const auto rendered = agent::render_prompt(input, tokenizer, preset_images);
             ServePrompt prompt;
             if (rendered.images.empty()) prompt.tokens = http::encode_prompt(tokenizer, rendered.text, context);
@@ -510,6 +542,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                 }
                 prompt = backend.encode_vision(marked + text.as_string(), images, offsets, context);
             }
+            parsed = JsonValue{};
             auto task = complete(write, backend, tokenizer, model_name, prompt.tokens, params, context,
                                  id, prompt.inputs_embeds, active_spec, cancelled);
             for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
@@ -610,6 +643,8 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             } else error(write, "404 Not Found", "Unknown route", protocol);
         } catch (const http::PayloadTooLarge& e) {
             error(write, http::PayloadTooLarge::status, e.what(), protocol);
+        } catch (const http::RequestBodyBusy& e) {
+            error(write, http::RequestBodyBusy::status, e.what(), protocol);
         } catch (const std::invalid_argument& e) {
             error(write, "400 Bad Request", e.what(), protocol);
         } catch (const std::exception& e) {

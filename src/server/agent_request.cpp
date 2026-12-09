@@ -78,6 +78,10 @@ std::string text_content(const JsonValue& v) {
 }
 
 struct ImageBudget {
+    static constexpr size_t max_rgb = 256 * 1024 * 1024;
+    // Match the image decoder's 32 MiB compressed-byte limit, including base64 padding.
+    static constexpr size_t max_base64 = 4 * ((32 * 1024 * 1024 + 2) / 3);
+
     bool allowed;
     int count = 0;
     size_t bytes = 0;
@@ -85,14 +89,25 @@ struct ImageBudget {
     void check(Role role) const {
         if (!allowed) throw std::invalid_argument("Image input requires a loaded --mmproj");
         if (role != Role::user) throw std::invalid_argument("Image input requires a user message");
-        if (count >= 8) throw std::invalid_argument("Too many images in request");
+        if (count >= 32) throw std::invalid_argument("Too many images in request");
     }
     Image take(Image image) {
-        if (image.rgb.size() > 64 * 1024 * 1024 - bytes)
+        if (image.rgb.size() > max_rgb - bytes)
             throw std::invalid_argument("Decoded images exceed request size limit");
         bytes += image.rgb.size();
         ++count;
         return image;
+    }
+
+    Image decode(const JsonObject& obj, const char* key, bool data_uri) {
+        const auto& value = field(obj, key);
+        if (!value.is_string() || value.as_string().empty())
+            throw std::invalid_argument(std::string(key) + " must be a non-empty string");
+        const std::string_view input = value.as_string();
+        const auto comma = data_uri ? input.find(',') : input.npos;
+        const auto payload = comma != input.npos ? input.substr(comma + 1) : input;
+        if (payload.size() > max_base64) throw std::invalid_argument("Encoded image exceeds size limit");
+        return take(data_uri ? decode_image_data_uri(input) : decode_image_base64(input));
     }
 };
 
@@ -101,7 +116,7 @@ Image anthropic_image(const JsonObject& block, Role role, ImageBudget& budget) {
     const auto& source = object(field(block, "source"), "image source");
     if (identifier(source, "type") != "base64" || !identifier(source, "media_type").starts_with("image/"))
         throw std::invalid_argument("Expected an Anthropic base64 image source");
-    return budget.take(decode_image_base64(identifier(source, "data")));
+    return budget.decode(source, "data", false);
 }
 
 void openai_content(Message& msg, const JsonValue& value, Protocol protocol, ImageBudget& budget) {
@@ -120,10 +135,10 @@ void openai_content(Message& msg, const JsonValue& value, Protocol protocol, Ima
         } else if (protocol == Protocol::chat && type == "image_url") {
             budget.check(msg.role);
             const auto& image = object(field(block, "image_url"), "image_url");
-            msg.content.emplace_back(budget.take(decode_image_data_uri(identifier(image, "url"))));
+            msg.content.emplace_back(budget.decode(image, "url", true));
         } else if (protocol == Protocol::responses && type == "input_image") {
             budget.check(msg.role);
-            msg.content.emplace_back(budget.take(decode_image_data_uri(identifier(block, "image_url"))));
+            msg.content.emplace_back(budget.decode(block, "image_url", true));
         } else throw std::invalid_argument("Unsupported OpenAI content block: " + type);
     }
 }

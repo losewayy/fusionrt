@@ -142,14 +142,16 @@ inline bool disconnected(SocketHandle fd) {
 
 class ResponsePipe {
 public:
+    static constexpr size_t max_buffered = 16 * 1024 * 1024;
     std::atomic_bool cancelled{false};
 
     bool write(std::string_view bytes) {
         std::lock_guard lock(mutex_);
-        if (cancelled.load(std::memory_order_relaxed)) return false;
-        constexpr size_t max_buffered = 16 * 1024 * 1024;
+        if (done_ || cancelled.load(std::memory_order_relaxed)) return false;
+        if (bytes.empty()) return true;
         if (bytes.size() > max_buffered - buffered_) {
             cancelled.store(true, std::memory_order_relaxed);
+            ready_.notify_one();
             return false;
         }
         bytes_.emplace_back(bytes);
@@ -165,30 +167,50 @@ public:
     }
 
     void flush(SocketHandle fd, std::stop_token stop) {
-        using namespace std::chrono_literals;
-        auto deadline = Clock::time_point::max();
-        while (!stop.stop_requested() && !cancelled.load(std::memory_order_relaxed) && !disconnected(fd)) {
-            std::deque<std::string> batch;
-            bool done;
-            {
-                std::unique_lock lock(mutex_);
-                ready_.wait_for(lock, 10ms, [&] { return done_ || !bytes_.empty(); });
-                batch.swap(bytes_);
-                buffered_ = 0;
-                done = done_;
-            }
-            if (!batch.empty() && deadline == Clock::time_point::max()) deadline = Clock::now() + 5min;
-            bool sent = true;
-            for (const auto& chunk : batch) {
-                if (!(sent = send_all(fd, chunk, deadline, stop))) break;
-            }
-            if (!sent || Clock::now() >= deadline) break;
-            if (done) return;
-        }
-        cancelled.store(true, std::memory_order_relaxed);
+        drain([&](std::string_view chunk, Clock::time_point deadline) {
+            return send_all(fd, chunk, deadline, stop);
+        }, [&] { return !disconnected(fd); }, stop);
+    }
+
+    void flush(const Write& send, std::stop_token stop) {
+        drain([&](std::string_view chunk, Clock::time_point) { return send(chunk); },
+              [] { return true; }, stop);
     }
 
 private:
+    template<class Send, class Connected>
+    void drain(Send send, Connected connected, std::stop_token stop) {
+        using namespace std::chrono_literals;
+        auto deadline = Clock::time_point::max();
+        std::deque<std::string> batch;
+        while (!stop.stop_requested() && !cancelled.load(std::memory_order_relaxed) && connected()) {
+            bool done;
+            {
+                std::unique_lock lock(mutex_);
+                ready_.wait_for(lock, 10ms, [&] {
+                    return done_ || !bytes_.empty() || cancelled.load(std::memory_order_relaxed);
+                });
+                batch.swap(bytes_);
+                done = done_;
+            }
+            if (!batch.empty() && deadline == Clock::time_point::max()) deadline = Clock::now() + 5min;
+            while (!batch.empty() && !cancelled.load(std::memory_order_relaxed)) {
+                if (!send(batch.front(), deadline)) break;
+                const auto sent = batch.front().size();
+                std::lock_guard lock(mutex_);
+                batch.pop_front();
+                buffered_ -= sent;
+            }
+            if (!batch.empty() || Clock::now() >= deadline) break;
+            if (done) return;
+        }
+        std::lock_guard lock(mutex_);
+        cancelled.store(true, std::memory_order_relaxed);
+        batch.clear();
+        bytes_.clear();
+        buffered_ = 0;
+    }
+
     std::mutex mutex_;
     std::condition_variable ready_;
     std::deque<std::string> bytes_;

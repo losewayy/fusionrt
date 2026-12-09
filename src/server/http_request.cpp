@@ -9,7 +9,6 @@
 namespace fusionrt::http {
 
 RequestHead parse_request_head(std::string_view text, std::optional<agent::Protocol>& protocol) {
-    constexpr size_t max_body = 16 * 1024 * 1024;
     RequestHead request;
     std::istringstream headers{std::string(text)};
     std::string first, version;
@@ -41,7 +40,7 @@ RequestHead parse_request_head(std::string_view text, std::optional<agent::Proto
         auto [ptr, ec] = std::from_chars(line.data() + begin, end, request.content_length);
         if (ptr != end || (ec != std::errc{} && ec != std::errc::result_out_of_range))
             throw std::invalid_argument("Invalid Content-Length");
-        oversized = ec == std::errc::result_out_of_range || request.content_length > max_body;
+        oversized = ec == std::errc::result_out_of_range || request.content_length > max_request_body;
         has_length = true;
     }
     if (oversized) throw PayloadTooLarge{};

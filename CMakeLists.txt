@@ -43,6 +43,7 @@ option(FUSIONRT_BUILD_TESTS "Build C++ test suite" ON)
 option(FUSIONRT_BUILD_CLI "Build command-line executable" ON)
 option(FUSIONRT_BUILD_OPS_ONLY "Build only the standalone operator library" OFF)
 option(FUSIONRT_ENABLE_CUDA "Enable CUDA backend" ON)
+option(FUSIONRT_REQUIRE_NVRTC "Fail configuration if CUDA NVRTC JIT is unavailable" OFF)
 option(FUSIONRT_ENABLE_VULKAN "Enable Vulkan backend" ON)
 option(FUSIONRT_BUILD_ATTENTION_BENCH "Build the ctypes shim for the PyTorch attention benchmark" OFF)
 option(FUSIONRT_PORTABLE_WINDOWS "Remove local source paths from Windows release binaries" OFF)
@@ -87,6 +88,11 @@ if(FUSIONRT_ENABLE_CUDA)
         message(STATUS "CUDA compiler not found; building without CUDA backend")
         set(FUSIONRT_ENABLE_CUDA OFF)
     endif()
+endif()
+
+if(FUSIONRT_REQUIRE_NVRTC AND (NOT FUSIONRT_ENABLE_CUDA OR
+    NOT TARGET CUDA::nvrtc OR CUDAToolkit_VERSION VERSION_LESS "12.0"))
+    message(FATAL_ERROR "FUSIONRT_REQUIRE_NVRTC requires CUDA 12.0+ with NVRTC development files")
 endif()
 
 if(MSVC)
@@ -573,7 +579,7 @@ if(FUSIONRT_ENABLE_CUDA AND WIN32)
 endif()
 
 if(WIN32)
-    target_link_libraries(fusionrt_core PRIVATE ws2_32)
+    target_link_libraries(fusionrt_core PRIVATE ws2_32 windowscodecs ole32)
 endif()
 
 if(FUSIONRT_ENABLE_VULKAN)

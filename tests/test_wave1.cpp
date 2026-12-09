@@ -1,5 +1,5 @@
-#ifdef FUSIONRT_ENABLE_CUDA
 #include "../src/server/http_transport.h"
+#ifdef FUSIONRT_ENABLE_CUDA
 #include "../src/models/cuda_dispatch.h"
 #endif
 #ifdef FUSIONRT_ENABLE_VULKAN
@@ -26,6 +26,262 @@ struct TestFile {
     std::string path;
     ~TestFile() { std::filesystem::remove(path); }
 };
+
+struct TokenizerFixture {
+    const std::filesystem::path dir = "wave1-tokenizer-fixture";
+
+    TokenizerFixture() {
+        if (!std::filesystem::create_directory(dir)) throw std::runtime_error("Tokenizer fixture directory exists");
+    }
+    ~TokenizerFixture() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    void write(const std::filesystem::path& name, const JsonValue& value) const {
+        std::ofstream(dir / name, std::ios::binary) << value.dump(0);
+    }
+    BpeTokenizer load(JsonObject json, const std::filesystem::path& name = "tokenizer.json") const {
+        write(name, std::move(json));
+        BpeTokenizer result;
+        std::string error;
+        if (!result.load_from_json((dir / name).string(), &error)) throw std::runtime_error(error);
+        return result;
+    }
+};
+
+JsonObject hf_fixture(std::initializer_list<const char*> tokens, JsonArray merges, JsonValue pre, JsonArray added = {}) {
+    JsonObject vocab;
+    for (const auto* token : tokens) vocab.emplace(token, static_cast<int>(vocab.size()));
+    return {{"model", JsonObject{{"type", "BPE"}, {"vocab", std::move(vocab)}, {"merges", std::move(merges)}}},
+            {"pre_tokenizer", std::move(pre)}, {"added_tokens", std::move(added)}};
+}
+
+JsonObject added_token(int id, const char* content, bool special = false) {
+    return {{"id", id}, {"content", content}, {"special", special}, {"normalized", !special}};
+}
+
+JsonObject regex_split(const char* regex) {
+    return {{"type", "Split"}, {"pattern", JsonObject{{"Regex", regex}}}, {"behavior", "Isolated"}};
+}
+
+bool ids_are(const BpeTokenizer& tokenizer, const std::string& text,
+             std::initializer_list<const char*> tokens, bool bos = false) {
+    std::vector<int32_t> expected;
+    for (const auto* token : tokens) {
+        const auto id = tokenizer.token_id(token);
+        if (id < 0) return false;
+        expected.push_back(id);
+    }
+    return tokenizer.encode(text, bos) == expected;
+}
+
+void test_hf_qwen_tokenizer() {
+    TokenizerFixture fixture;
+    const JsonObject byte_level{{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}};
+    const auto regex = regex_split(
+        R"rx((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx");
+    auto word = added_token(9, "cat");
+    word["single_word"] = true;
+    auto strip = added_token(10, "<tool>");
+    strip["lstrip"] = strip["rstrip"] = true;
+    auto base = hf_fixture(
+        {"<unk>", "<think>", "</think>", "<|im_start|>", "<|im_end|>", "<stop>", "<tool",
+         "A", "B", "cat", "<tool>", "x", "y"},
+        {}, JsonObject{{"type", "Sequence"}, {"pretokenizers", JsonArray{regex, byte_level}}},
+        JsonArray{added_token(1, "<think>"), added_token(2, "</think>"), added_token(3, "<|im_start|>", true),
+                  added_token(4, "<|im_end|>", true), added_token(6, "<tool")});
+    auto& extra = std::get<JsonArray>(base.at("added_tokens").val);
+    extra.emplace_back(word);
+    extra.emplace_back(strip);
+    auto qwen3 = fixture.load(base);
+    require(ids_are(qwen3, "<think></think>", {"<think>", "</think>"}) &&
+            qwen3.decode(qwen3.encode("<think></think>", false)) == "<think></think>" &&
+            qwen3.decode(qwen3.encode("<|im_start|><think>", false)) == "<think>",
+            "HF must match non-special added tokens without hiding them at decode");
+    require(ids_are(qwen3, "x \xC2\xA0<tool>\n\ty", {"x", "<tool>", "y"}) &&
+            ids_are(qwen3, "cat", {"cat"}), "HF added-token stripping or longest match failed");
+    const auto not_word = qwen3.encode("\xF0\xA0\x80\x80" "cat", false);
+    require(std::find(not_word.begin(), not_word.end(), qwen3.token_id("cat")) == not_word.end(),
+            "A supplementary-plane letter must block single_word added-token matching");
+    const auto after_superscript = qwen3.encode("\xC2\xB2" "cat", false);
+    require(!after_superscript.empty() && after_superscript.back() == qwen3.token_id("cat"),
+            "A non-decimal number is not a word character for added-token matching");
+
+    fixture.write("tokenizer_config.json", JsonObject{{"tokenizer_class", "Qwen3_5Tokenizer"},
+        {"chat_template", R"({{ '<|im_start|>' }}{{ history.split('<think>') }}{{ '<think>\n' }})"}});
+    const auto qwen35 = fixture.load(base);
+    require(qwen35.chat_template_kind() == ChatTemplateKind::qwen35 &&
+            ids_are(qwen35, "<think></think>", {"<think>", "</think>"}),
+            "Qwen3.5's split('<think>') must not select Qwen4");
+    auto nfc = hf_fixture({"<unk>"}, {}, byte_level, JsonArray{
+        added_token(1, "<\xC3\xA9>"), JsonObject{{"id", 2}, {"content", "<\xC3\xB3>"}, {"normalized", false}}});
+    nfc["normalizer"] = JsonObject{{"type", "NFC"}};
+    auto normalized = fixture.load(nfc);
+    require(ids_are(normalized, "<e\xCC\x81>", {"<\xC3\xA9>"}) &&
+            ids_are(normalized, "<\xC3\xB3>", {"<\xC3\xB3>"}) &&
+            !ids_are(normalized, "<o\xCC\x81>", {"<\xC3\xB3>"}),
+            "HF normalized added-token matching must respect Qwen3.5's NFC phase");
+    const auto request = [] {
+        agent::AgentRequest result;
+        result.messages.push_back({agent::Role::user, {std::string("x")}});
+        return result;
+    }();
+    require(agent::render_prompt(request, qwen35).text.ends_with("<|im_start|>assistant\n<think>\n"),
+            "Qwen3.5 must keep the newline after its generation tag");
+
+    std::filesystem::create_directory(fixture.dir / "tokenizer-compat");
+    fixture.write("tokenizer-compat/tokenizer_config.json",
+                  JsonObject{{"tokenizer_class", "TokenizersBackend"}, {"eos_token", "<|im_end|>"}});
+    fixture.write("tokenizer_config.json", JsonObject{{"tokenizer_class", "Qwen4Tokenizer"},
+        {"add_bos_token", true}, {"chat_template", "{{ '<|im_start|>assistant\n<think>' }}"}});
+    fixture.write("tokenizer-compat/generation_config.json", JsonObject{{"bos_token_id", 0}, {"eos_token_id", 4}});
+    fixture.write("generation_config.json", JsonObject{{"eos_token_id", JsonArray{5, 13}}});
+    auto& model = std::get<JsonObject>(base.at("model").val);
+    model["ignore_merges"] = true;
+    auto& vocab = std::get<JsonObject>(model.at("vocab").val);
+    // Reduced vocabulary with the pieces returned by the Qwen4-35B TokenizersBackend.
+    int id = 14;  // 13 is deliberately unassigned.
+    for (const auto* token : {"index", ".html", "j", "e", "l", "y", "el", "ell", "elly",
+                              "-", "i", "s", "-i", "-is", "a", "n", "d", "la", "lan", "land",
+                              ".module", ".js", "three", "There", "'s",
+                              "A\xC3\xB0\xC5\x82\xC4\xA2\xC4\xA2" "B",
+                              "x\xC3\xA1\xC2\xAA\xC2\xB0" "y"}) {
+        vocab.emplace(token, id++);
+    }
+    model["merges"] = JsonArray{"e l", "el l", "ell y", "- i", "-i s", "l a", "la n", "lan d"};
+    auto qwen4 = fixture.load(base, "tokenizer-compat/tokenizer.json");
+    require(qwen4.chat_template_kind() == ChatTemplateKind::qwen4 &&
+            !qwen4.chat_template().empty() && qwen4.bos_id() == 0 && qwen4.eos_id() == 5 &&
+            !qwen4.is_end_of_generation(4) && !qwen4.is_end_of_generation(13),
+            "Tokenizer metadata must merge per field and reject unassigned EOS IDs");
+    fixture.write("tokenizer-compat/generation_config.json", JsonObject{{"bos_token_id", 13}});
+    require(fixture.load(base, "tokenizer-compat/tokenizer.json").bos_id() == -1,
+            "An unassigned BOS ID must not be accepted");
+    require(ids_are(qwen4, "index.html", {"index", ".html"}) &&
+            ids_are(qwen4, "jelly-island", {"j", "elly", "-is", "land"}) &&
+            ids_are(qwen4, "three.module.js", {"three", ".module", ".js"}) &&
+            ids_are(qwen4, "There's", {"There", "'s"}),
+            "Qwen4 filenames or contractions no longer match TokenizersBackend");
+    for (const auto* text : {"index.html", "jelly-island", "three.module.js", "There's"}) {
+        require(qwen4.decode(qwen4.encode(text, false)) == text, "Qwen4 inserted a spurious space");
+    }
+    require(ids_are(qwen4, "A\xF0\xA0\x80\x80" "B", {"A\xC3\xB0\xC5\x82\xC4\xA2\xC4\xA2" "B"}) &&
+            ids_are(qwen4, "x\xE1\xAA\xB0" "y", {"x\xC3\xA1\xC2\xAA\xC2\xB0" "y"}),
+            "Supplementary-plane letters or combining marks were split");
+    for (const auto choice : {agent::Choice::automatic, agent::Choice::required}) {
+        auto first = request;
+        first.choice = choice;
+        if (choice != agent::Choice::required) first.generation.thinking_mode = agent::ThinkingMode::disabled;
+        const auto first_prompt = agent::render_prompt(first, qwen4);
+        auto next = first;
+        auto assistant = agent::Message{agent::Role::assistant, {}};
+        if (choice == agent::Choice::required) assistant.content.emplace_back(agent::ToolCall{"", "tool", {}});
+        else assistant.content.emplace_back(std::string("y"));
+        next.messages.push_back(std::move(assistant));
+        next.messages.push_back({agent::Role::user, {std::string("x")}});
+        const auto next_prompt = agent::render_prompt(next, qwen4);
+        const auto prefix = qwen4.encode(first_prompt.text +
+            (choice == agent::Choice::required ? std::string{} : std::string("y")), false);
+        const auto next_ids = qwen4.encode(next_prompt.text, false);
+        require(!first_prompt.open_thought && first_prompt.text.find("<think></think>") != std::string::npos &&
+                next_prompt.text.starts_with(first_prompt.text) &&
+                prefix.size() <= next_ids.size() && std::equal(prefix.begin(), prefix.end(), next_ids.begin()),
+                "Qwen4 closed thinking prefill must be reproduced in the next turn");
+    }
+}
+
+void test_hf_tokenizer_pipelines() {
+    TokenizerFixture fixture;
+    constexpr auto space = "\xE2\x96\x81";
+    constexpr auto space_a = "\xE2\x96\x81" "a";
+    const JsonObject metasp{{"type", "Metaspace"}, {"prepend_scheme", "never"}};
+    auto gemma = hf_fixture({"<unk>", "a", "\xC4\x8A", space, space_a, "<0xC3>", "<0xA9>", "<|turn>", "<turn|>"},
+                           JsonArray{std::string(space) + " a"}, metasp);
+    std::get<JsonObject>(gemma.at("model").val)["byte_fallback"] = true;
+    auto gemma4 = fixture.load(gemma);
+    require(gemma4.chat_template_kind() == ChatTemplateKind::gemma4 && gemma4.chat_format() == ChatFormat::turn &&
+            ids_are(gemma4, " a\xC4\x8A\xC3\xA9", {space_a, "\xC4\x8A", "<0xC3>", "<0xA9>"}) &&
+            gemma4.decode(gemma4.encode(" a\xC4\x8A\xC3\xA9", false)) == " a\xC4\x8A\xC3\xA9",
+            "Gemma 4 uses Metaspace and byte fallback, not a ByteLevel newline token");
+    gemma["normalizer"] = JsonObject{{"type", "Replace"}, {"pattern", JsonObject{{"String", " "}}}, {"content", space}};
+    gemma["pre_tokenizer"] = JsonObject{{"type", "Split"}, {"pattern", JsonObject{{"String", " "}}},
+                                       {"behavior", "MergedWithPrevious"}};
+    const auto gemma_replace = fixture.load(gemma);
+    require(ids_are(gemma_replace, " a", {space_a}), "Gemma 4's Replace normalizer must preserve spaces as BPE pieces");
+
+    auto mistral = hf_fixture({"<unk>", "<s>", "a", space, space_a},
+                              JsonArray{std::string(space) + " a"},
+                              JsonObject{{"type", "Metaspace"}, {"prepend_scheme", "first"}, {"split", false}});
+    mistral["decoder"] = JsonObject{{"type", "Sequence"}, {"decoders", JsonArray{
+        JsonObject{{"type", "ByteFallback"}}, JsonObject{{"type", "Strip"}, {"content", " "}, {"start", 1}}}}};
+    mistral["post_processor"] = JsonValue::parse(R"({
+        "type":"TemplateProcessing", "single":[{"SpecialToken":{"id":"<s>"}},{"Sequence":{"id":"A"}}],
+        "special_tokens":{"<s>":{"ids":[1]}}
+    })");
+    auto mistral_v3 = fixture.load(mistral);
+    require(ids_are(mistral_v3, "a", {"<s>", space_a}, true) &&
+            ids_are(mistral_v3, "a", {space_a}) && mistral_v3.decode(mistral_v3.encode("a")) == "a",
+            "Mistral v0.3 must honor TemplateProcessing BOS and Metaspace prepend/strip");
+
+    const JsonObject byte_level{{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}};
+    constexpr auto han = "\xC3\xA4\xC2\xB8\xC5\x83";
+    auto deepseek = hf_fixture({"a", "b", "!", "!a", "!ab", "1", "2", "3", "4", "12", "123", "1234",
+                                "\xC3\xA4", "\xC2\xB8", "\xC5\x83", "\xC3\xA4\xC2\xB8", han,
+                                "a\xC3\xA4\xC2\xB8\xC5\x83"},
+        JsonArray{"! a", "!a b", "1 2", "12 3", "123 4", "\xC3\xA4 \xC2\xB8",
+                  "\xC3\xA4\xC2\xB8 \xC5\x83", std::string("a ") + han},
+        JsonObject{{"type", "Sequence"}, {"pretokenizers", JsonArray{
+            regex_split(R"(\p{N}{1,3})"), regex_split(R"([\u4e00-\u9fa5]+)"),
+            regex_split(R"([^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+)"), byte_level}}});
+    const auto deepseek_v3 = fixture.load(deepseek);
+    require(ids_are(deepseek_v3, "!ab1234", {"!ab", "123", "4"}) &&
+            ids_are(deepseek_v3, "a\xE4\xB8\xAD", {"a", han}),
+            "DeepSeek-V3 Split sequence was not preserved");
+
+    auto smol_byte = byte_level;
+    smol_byte["use_regex"] = true;
+    auto smol = hf_fixture({"a", ".", ".a", "1", "2", "\xC4\xA0", "\xC4\xA0" "1", "\xC4\xA0" "12"},
+        JsonArray{". a", "\xC4\xA0" " 1", "\xC4\xA0" "1 2"},
+        JsonObject{{"type", "Sequence"}, {"pretokenizers", JsonArray{
+            JsonObject{{"type", "Digits"}, {"individual_digits", true}}, smol_byte}}});
+    auto smollm = fixture.load(smol);
+    require(ids_are(smollm, ".a 12", {".", "a", "\xC4\xA0", "1", "2"}),
+            "SmolLM2 ByteLevel(use_regex=true) must run after individual digit splitting");
+
+    auto tekken = hf_fixture({"Camel", "Case", "CamelCase"}, {},
+        JsonObject{{"type", "Sequence"}, {"pretokenizers", JsonArray{
+            regex_split(R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+)"),
+            byte_level}}});
+    std::get<JsonObject>(tekken.at("model").val)["ignore_merges"] = true;
+    const auto nemo = fixture.load(tekken);
+    require(ids_are(nemo, "CamelCase", {"Camel", "Case"}) && nemo.chat_template_kind() == ChatTemplateKind::generic,
+            "Mistral Tekken case boundaries must not be treated as Qwen4");
+}
+
+void test_http_response_pipe_budget() {
+    using http::ResponsePipe;
+    const std::string half(ResponsePipe::max_buffered / 2, 'x');
+    ResponsePipe overflow;
+    require(overflow.write(half) && overflow.write(half), "Response pipe must accept exactly its buffer limit");
+    overflow.flush([&](std::string_view) {
+        require(!overflow.write("x"), "A batch being flushed must still count against the buffer limit");
+        return true;
+    }, {});
+    require(overflow.cancelled, "Exhausting the response cap must cancel the pipe");
+
+    ResponsePipe pipe;
+    require(pipe.write(half) && pipe.write(half), "Response pipe budget setup failed");
+    int sends = 0;
+    pipe.flush([&](std::string_view bytes) {
+        require(bytes.size() == half.size(), "Unexpected response chunk");
+        if (++sends == 2) {
+            require(pipe.write(half), "A fully sent chunk must release its charge");
+            pipe.finish();
+        }
+        return true;
+    }, {});
+    require(sends == 3 && !pipe.cancelled, "Response pipe did not send the admitted chunks");
+}
 
 void test_auto_mmproj_identity() {
     const auto dir = std::filesystem::path("test-auto-mmproj-identity");
@@ -136,6 +392,9 @@ void test_vulkan_q4k_int8() {
 #endif
 
 void test_wave1_inputs() {
+    test_hf_qwen_tokenizer();
+    test_hf_tokenizer_pipelines();
+    test_http_response_pipe_budget();
     test_auto_mmproj_identity();
     const CostHardware hw{.sm_count = 46, .hbm_bw_gbps = 600, .int8_tc_tflops = 30,
                           .l2_bytes = 32 * 1024 * 1024};
@@ -191,12 +450,35 @@ void test_wave1_inputs() {
         require(!tokenizer.load_from_json(tokenizer_json.path) && tokenizer.vocab_size() == vocab_count,
                 "Malformed tokenizer ID was accepted or published");
     }
+    {
+        TestFile valid_tok{"wave1-hf-tokenizer.json"};
+        std::ofstream(valid_tok.path)
+            << "{\"model\":{\"vocab\":{\"!\":0,\"\\\"\":1,\"#\":2,\"\xC4\xA0the\":3,"
+               "\"index\":6,\".\":7,\"html\":8,\".html\":9,\"There\":10,\"'\":11,\"s\":12,\"'s\":13},"
+               "\"ignore_merges\":true,\"merges\":[\"h t\"]},"
+               "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":"
+               "{\"Regex\":\"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?[\\\\p{L}\\\\p{M}]+|\\\\p{N}\"}}]},"
+               "\"added_tokens\":[{\"id\":4,\"content\":\"<|endoftext|>\",\"special\":true},"
+               "{\"id\":5,\"content\":\"<|im_end|>\",\"special\":true}]}";
+        BpeTokenizer hf_tok;
+        require(hf_tok.load_from_json(valid_tok.path), "Valid HF tokenizer.json failed to load");
+        require(hf_tok.bos_id() == -1 && hf_tok.decode_token(1) == "\"",
+                "HF GPT-2 tokenizer must not treat token 1 as BOS");
+        require(!hf_tok.is_end_of_generation(2) && hf_tok.decode_token(2) == "#",
+                "HF GPT-2 tokenizer must not treat token 2 as EOS");
+        require(hf_tok.is_end_of_generation(4) && hf_tok.is_end_of_generation(5),
+                "HF tokenizer must mark <|im_end|> and <|endoftext|> as end-of-generation");
+        const auto enc_file = hf_tok.encode("index.html", false);
+        const auto enc_apos = hf_tok.encode("There's", false);
+        require(enc_file == std::vector<int32_t>({6, 9}) && enc_apos == std::vector<int32_t>({10, 13}),
+                "HF tokenizer.json pre_tokenizer regex must keep .html and 's intact instead of splitting on punctuation");
+    }
 
     TestFile tensor_file{"wave1.safetensors"};
     SafetensorsFile tensors;
     for (const std::string_view header : {
             R"({"w":{"dtype":"F32","shape":[1.5],"data_offsets":[0,4]}})",
-            R"({"w":{"dtype":"F32","shape":[1,1,1,1,1],"data_offsets":[0,4]}})",
+            R"({"w":{"dtype":"F32","shape":[1,1,1,1,1,1,1,1,1],"data_offsets":[0,4]}})",
             R"({"w":{"dtype":"F32","shape":[-1],"data_offsets":[0,4]}})",
             R"({"w":{"dtype":"F32","shape":[2147483648,2147483648,16],"data_offsets":[0,4]}})",
             R"({"w":{"dtype":"F32","shape":[1],"data_offsets":[4,0]}})",

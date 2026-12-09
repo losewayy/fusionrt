@@ -11,6 +11,7 @@ namespace {
 
 constexpr std::string_view tool_open = "<tool_call>", tool_close = "</tool_call>";
 constexpr std::string_view think_open = "<think>", think_close = "</think>";
+constexpr std::string_view empty_thought = "<think></think>";
 constexpr std::string_view python_tag = "<|python_tag|>";
 constexpr std::string_view function_open = "<function=", function_close = "</function>";
 constexpr std::string_view parameter_open = "<parameter=", parameter_close = "</parameter>";
@@ -240,6 +241,18 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
         }
     }
     const auto tmpl = tokenizer.chat_template();
+    const auto template_kind = tokenizer.chat_template_kind();
+    const bool qwen4_think_template = format == ChatFormat::chatml && template_kind == ChatTemplateKind::qwen4 &&
+        tokenizer.token_id(think_open) >= 0 && tokenizer.token_id(think_close) >= 0;
+    const bool forced_tool = req.choice == Choice::required || req.choice == Choice::named;
+    const bool thinking_disabled = req.generation.thinking_mode == ThinkingMode::disabled;
+    const bool close_thought = thinking_disabled || req.generation.json || forced_tool;
+    const bool qwen35_think_template = format == ChatFormat::chatml && template_kind == ChatTemplateKind::qwen35 &&
+        (tmpl.find("enable_thinking is true") != tmpl.npos || tmpl.find("'<think>\\n'") != tmpl.npos ||
+         tmpl.find("\"<think>\\n\"") != tmpl.npos);
+    const std::string_view closed_qwen35 = thinking_disabled ? "<think>\n\n</think>\n" : "<think>\n\n</think>\n\n";
+    const auto history_prefill = qwen4_think_template ? empty_thought :
+        qwen35_think_template && close_thought ? closed_qwen35 : std::string_view{};
     prompt.tool_syntax = tmpl.find(function_open) != tmpl.npos && tmpl.find(parameter_close) != tmpl.npos
         ? ToolSyntax::tagged_xml : llama ? ToolSyntax::llama_json : ToolSyntax::tagged_json;
     const auto instructions = tool_instructions(req, prompt.tool_syntax);
@@ -256,6 +269,8 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
         std::string content;
         std::vector<size_t> image_offsets;
         bool pending = false;
+        const bool skip_thought = msg.role == Role::assistant && has_inline_think(msg);
+        bool rendered_thought = skip_thought;
         auto add_image = [&](const Image& image) {
             image_offsets.push_back(content.size());
             content += image_placeholder;
@@ -268,6 +283,10 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
         }
         auto flush = [&] {
             if (!pending) return;
+            if (!history_prefill.empty() && msg.role == Role::assistant && !rendered_thought) {
+                content.insert(0, history_prefill);
+                for (auto& offset : image_offsets) offset += history_prefill.size();
+            }
             messages.push_back({msg.role == Role::assistant ? "assistant" : "user", std::move(content),
                                 std::move(image_offsets)});
             content.clear();
@@ -275,7 +294,6 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
             pending = false;
             last_was_result = false;
         };
-        const bool skip_thought = msg.role == Role::assistant && has_inline_think(msg);
         for (size_t i = 0; i < msg.content.size(); ++i) {
             const auto& block = msg.content[i];
             if (const auto* thought = std::get_if<Thought>(&block)) {
@@ -295,6 +313,12 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
                 }
                 if (is_wrapped_think(combined_thought)) {
                     content += combined_thought;
+                    if (qwen4_think_template) next_starts_with_newline = true;
+                } else if (qwen4_think_template) {
+                    content += think_open;
+                    content += combined_thought;
+                    content += think_close;
+                    next_starts_with_newline = true;
                 } else {
                     content += think_open;
                     if (!combined_thought.starts_with('\n') && !combined_thought.starts_with("\r\n")) content += '\n';
@@ -304,6 +328,7 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
                 }
                 if (!next_starts_with_newline) content += '\n';
                 pending = true;
+                rendered_thought = true;
             } else if (const auto* t = std::get_if<std::string>(&block)) {
                 content += *t;
                 pending = true;
@@ -376,16 +401,28 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
             if (prompt.text.starts_with(tag)) prompt.system_prefix_chars = tag.size();
         }
     }
-    prompt.open_thought = prompt.text.ends_with("<think>\n");
-    if (prompt.open_thought && req.generation.thinking_mode == ThinkingMode::disabled) {
-        prompt.text += "\n</think>\n";
-        prompt.open_thought = false;
+    if (qwen4_think_template) {
+        if (close_thought) {
+            prompt.text += empty_thought;
+            prompt.open_thought = false;
+        } else {
+            prompt.text += "<think>";
+            prompt.open_thought = true;
+        }
+    } else if (qwen35_think_template && close_thought) {
+        prompt.text += closed_qwen35.substr(std::string_view("<think>\n").size());
+    } else {
+        prompt.open_thought = prompt.text.ends_with("<think>\n");
+        if (prompt.open_thought && req.generation.thinking_mode == ThinkingMode::disabled) {
+            prompt.text += "\n</think>\n";
+            prompt.open_thought = false;
+        }
+        if (prompt.open_thought && req.generation.json) {
+            prompt.text += "\n</think>\n\n";
+            prompt.open_thought = false;
+        }
     }
-    if (prompt.open_thought && req.generation.json) {
-        prompt.text += "\n</think>\n\n";
-        prompt.open_thought = false;
-    }
-    if (req.choice == Choice::required || req.choice == Choice::named) {
+    if (forced_tool) {
         if (prompt.open_thought) {
             prompt.text += "\n</think>\n\n";
             prompt.open_thought = false;
