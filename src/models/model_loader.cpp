@@ -779,6 +779,8 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
             q4.ple_ngram_size = dimension("ple.ngram_size", 3, 2, 8);
             q4.ple_heads_per_ngram = dimension("ple.heads_per_ngram", 8, 1, 64);
             q4.ple_conv_kernel = dimension("ple.conv_kernel", 4, 1, 16);
+            if (ple_layers.size() > 1 && q4.ple_conv_kernel > 1)
+                throw std::runtime_error("Qwen4 PLE convolution supports only one PLE layer");
             q4.ple_eos_token_id = dimension("ple.eos_token_id", 248044, 0, INT_MAX);
             q4.ple_image_token_id = dimension("ple.image_token_id", q4.ple_eos_token_id, 0, INT_MAX);
             q4.ple_layer_multipliers = gf.get_uint64_array(prefix + "ple.layer_multipliers");
@@ -1449,6 +1451,13 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                 if (qwen4exp) {
                     L.qwen4.indexer.compression_ratio = layer_int("attention.compress_ratios", i, out.cfg.qwen4exp.qsa_block_tokens);
                     if (gf.find_tensor(p + "indexer.q_proj.weight")) {
+                        const auto ratios = gf.get_int_array(prefix + "attention.compress_ratios");
+                        if (dimension("qsa.block_tokens", 4, 1, 32) != 4 ||
+                            L.qwen4.indexer.compression_ratio != 4 ||
+                            std::any_of(ratios.begin(), ratios.end(), [](int64_t ratio) {
+                                return ratio != 0 && ratio != 4;
+                            }))
+                            throw std::runtime_error("Qwen4 QSA indexers require a uniform compression_ratio of 4: " + p);
                         const int idx_h = out.cfg.qwen4exp.indexer_head_count;
                         const int idx_d = out.cfg.qwen4exp.indexer_key_length;
                         L.qwen4.indexer.q_proj = req(p + "indexer.q_proj.weight");
@@ -1677,7 +1686,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         auto& q4 = out.cfg.qwen4exp;
         q4.residual_streams = std::max(1, hf.hc_count);
         q4.hc_low_rank = hf.hc_lowrank;
-        q4.qsa_block_tokens = hf.indexer_compress_ratio > 0 ? hf.indexer_compress_ratio : 4;
+        q4.qsa_block_tokens = get_int("indexer_compress_ratio", 4);
         q4.indexer_head_count = hf.indexer_n_heads;
         q4.indexer_key_length = hf.indexer_head_dim;
         q4.indexer_top_k = hf.indexer_budget;
@@ -1822,6 +1831,14 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         out.cfg.dense.rope_theta = rope_number("rope_theta", get_flt("rope_theta", 1000000.0f));
         out.cfg.dense.partial_rotary_factor = rope_number("partial_rotary_factor", 1.0f);
         (void)out.cfg.dense.rotary_dims();
+        if (const auto it = rope_parameters->find("mrope_section"); it != rope_parameters->end() && it->second.is_array()) {
+            const auto& arr = it->second.as_array();
+            if (arr.size() >= 3 && arr[0].is_int() && arr[1].is_int() && arr[2].is_int()) {
+                out.cfg.dense.mrope_sections = {static_cast<int>(arr[0].as_int()),
+                                                static_cast<int>(arr[1].as_int()),
+                                                static_cast<int>(arr[2].as_int())};
+            }
+        }
         out.cfg.dense.rope_neox = true;
         out.cfg.dense.qk_norm = true;
         out.cfg.dense.weight_dtype = out.lm_head_w.bytes().empty() ? out.tok_embeddings.desc.dtype
@@ -1989,6 +2006,8 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                     throw std::runtime_error("Invalid Qwen4 QSA Q/K norm width: " + p);
                 L.qwen4.indexer.compression_ratio = q4.qsa_block_tokens;
                 if (const auto* qk = sf.find_tensor(p + "self_attn.indexer.index_qk_proj.weight"); qk) {
+                    if (L.qwen4.indexer.compression_ratio != 4)
+                        throw std::runtime_error("Qwen4 QSA indexers require compression_ratio = 4: " + p);
                     const bool qk_packed = qk->dtype == DType::U8 || qk->dtype == DType::I8;
                     if (qk->shape.size() != 2 || (qk_packed ? 2 * qk->shape[1] : qk->shape[1]) != H)
                         throw std::runtime_error("Invalid Qwen4 QSA indexer projection: " + p);
@@ -2170,6 +2189,8 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             out.layers.emplace_back();
             parse_qwen4_layer("mtp.layers.0.", out.layers.back(), -1);
         }
+        if (q4.ple_layers.size() > 1 && get_int("ple_conv_kernel_size", 4) > 1)
+            throw std::runtime_error("Qwen4 PLE convolution supports only one PLE layer");
         if (!saw_moe) throw std::runtime_error("Qwen4 Safetensors checkpoint has no routed experts");
         if (out.cfg.dense.intermediate_size <= 0) {
             out.cfg.dense.intermediate_size = m.intermediate_size > 0 ? m.intermediate_size

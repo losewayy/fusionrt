@@ -6,6 +6,77 @@
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace fusionrt::test {
 
+inline void test_gdn_replay_bf16(CudaContext& ctx) {
+    constexpr int W = 4, nk = 1, nv = 2, dk = 32, dv = 32;
+    constexpr int V = nv * dv, C = 2 * nk * dk + V;
+    constexpr float eps = 1e-6f;
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(dk));
+    std::mt19937_64 rng(20261209);
+    const auto rewind = ctx.scratch_arena().scoped_rewind();
+    auto initial_conv = rand_f32({C, 3}, rng, 0.2f);
+    auto initial_f32 = rand_f32({nv, dk, dv}, rng, 0.3f);
+    auto initial_state = HostTensor::create({nv, dk, dv}, DType::BF16);
+    convert_f32_to_bf16(initial_f32.data<float>(), initial_state.data<uint16_t>(), nv * dk * dv);
+    auto qkv = ctx.upload(rand_f32({W, C}, rng, 0.5f), false);
+    auto z = ctx.upload(rand_f32({W, V}, rng, 0.5f), false);
+    auto a = ctx.upload(rand_f32({W, nv}, rng, 0.4f), false);
+    auto b = ctx.upload(rand_f32({W, nv}, rng, 0.4f), false);
+
+    CudaGatedDeltaNetLayer layer;
+    layer.cfg.num_k_heads = nk;
+    layer.cfg.num_v_heads = nv;
+    layer.cfg.head_k_dim = dk;
+    layer.cfg.head_v_dim = dv;
+    layer.conv_w = ctx.upload(rand_f32({C, 4}, rng, 0.5f), false);
+    layer.A_log = ctx.upload(rand_f32({nv}, rng, 0.4f), false);
+    layer.dt_bias = ctx.upload(rand_f32({nv}, rng, 0.3f), false);
+    layer.norm_w = ctx.upload(rand_f32({dv}, rng, 0.5f), false);
+    const std::vector layers{layer};
+    auto make_state = [&] {
+        return CudaGdnState{ctx.upload(initial_conv, false), ctx.upload(initial_state, false)};
+    };
+    auto base = make_state();
+    auto verified = make_state();
+    auto expected_out = cuda_scratch(ctx, {W, V});
+    auto verified_out = cuda_scratch(ctx, {W, V});
+    auto scratch_qkv = cuda_scratch(ctx, {C}), scratch_y = cuda_scratch(ctx, {V});
+    std::array<HostTensor, W + 1> expected_state, expected_conv;
+    expected_state[0] = initial_state;
+    expected_conv[0] = initial_conv;
+    for (int t = 0; t < W; ++t) {
+        cuda_ops::unfused_gated_deltanet_step_f32(
+            qkv.ptr<float>() + t * C, z.ptr<float>() + t * V, a.ptr<float>() + t * nv, b.ptr<float>() + t * nv,
+            layer.conv_w.ptr<float>(), nullptr, layer.A_log.ptr<float>(), layer.dt_bias.ptr<float>(),
+            layer.norm_w.ptr<float>(), base.convolution.ptr<float>(), base.recurrence.ptr<float>(),
+            expected_out.ptr<float>() + t * V, scratch_qkv.ptr<float>(), scratch_y.ptr<float>(),
+            nk, nv, dk, dv, eps, q_scale, ctx.stream(), false, 4, true);
+        expected_state[t + 1] = ctx.download(base.recurrence);
+        expected_conv[t + 1] = ctx.download(base.convolution);
+    }
+
+    GdnReplay replay(ctx, layers, W);
+    replay.record(ctx, 0, layer, verified, W,
+        {qkv.ptr<float>(), z.ptr<float>(), a.ptr<float>(), b.ptr<float>()},
+        {C, V, nv, nv}, verified_out.ptr<float>(), eps);
+    const auto got = ctx.download(verified_out), expected = ctx.download(expected_out);
+    expect_close(std::vector<float>(got.data<float>(), got.data<float>() + W * V),
+        std::vector<double>(expected.data<float>(), expected.data<float>() + W * V),
+        1e-5, 1e-5, "BF16 verification readout for all four rows");
+    if (!std::ranges::equal(ctx.download(verified.recurrence).bytes(), initial_state.bytes()) ||
+        !std::ranges::equal(ctx.download(verified.convolution).bytes(), initial_conv.bytes()))
+        throw std::runtime_error("BF16 verification mutated its input state");
+
+    for (int columns = 0; columns <= W; ++columns) {
+        ctx.upload_into(initial_state, verified.recurrence);
+        ctx.upload_into(initial_conv, verified.convolution);
+        replay.fold(ctx, layers, {verified}, columns);
+        if (!std::ranges::equal(ctx.download(verified.recurrence).bytes(), expected_state[columns].bytes()) ||
+            !std::ranges::equal(ctx.download(verified.convolution).bytes(), expected_conv[columns].bytes()))
+            throw std::runtime_error("BF16 replay fold state differs from scalar decode at column " +
+                                     std::to_string(columns));
+    }
+}
+
 // ReplaySSM differential: read-only width-W verify + ordered fold of a random
 // committed prefix m in [0, W] against the production per-token decode baseline.
 void test_gdn_replay(CudaContext& ctx) {
@@ -152,7 +223,8 @@ void test_gdn_replay(CudaContext& ctx) {
             ctx.scratch_arena().reset(mark);
         }
     }
-    std::cout << "ReplaySSM fold differential passed (4 shapes x 20 rounds, m in [0,4]).\n";
+    test_gdn_replay_bf16(ctx);
+    std::cout << "ReplaySSM fold differential passed (FP32 and BF16).\n";
 }
 
 }  // namespace fusionrt::test

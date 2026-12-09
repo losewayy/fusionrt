@@ -14,16 +14,20 @@ inline constexpr bool qsa_indexer_mma_shape(int rows, int heads, int dim) {
 
 // 1. Pool complete 4-token micro-blocks of raw index keys [kv_len, index_dim] ->
 //    pooled_k[num_complete_blocks, index_dim], applying optional RMSNorm (norm_w, eps, offset_norm)
-//    and RoPE (rope_dim <= index_dim, theta) at position (block_idx * 4).
+//    and RoPE at the block index. For MRoPE use the first token's coordinates,
+//    compressed into block units. leading_tokens come from the previous chunk.
 void qsa_pool_index_keys_f32(const float* raw_index_k, float* pooled_k,
                              const float* norm_w, int num_complete_blocks,
                              int index_dim, int rope_dim, float eps, bool offset_norm,
-                             float rope_theta, int block_offset, cudaStream_t stream);
+                             float rope_theta, int block_offset, cudaStream_t stream,
+                             CudaMultimodalRope mrope = {}, int leading_tokens = 0,
+                             CudaMultimodalRope pending = {});
 
 void qsa_append_and_pool_m1_f32(const float* raw_index_k, float* pooled_k, float* raw_tail_k,
                                 const float* norm_w, const int* pos_dev, int start_pos,
                                 int block_tokens, int index_dim, int rope_dim, float eps,
-                                bool offset_norm, float rope_theta, cudaStream_t stream);
+                                bool offset_norm, float rope_theta, cudaStream_t stream,
+                                CudaMultimodalRope mrope = {}, int32_t* group_positions = nullptr);
 
 // 2. Shared QSA Indexer Top-K block selection:
 //    index_q: [M, index_heads, index_dim] (already normed/RoPE'd)
@@ -62,7 +66,8 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
 // 4. QSA Indexer Q norm + partial NeoX RoPE in-place on index_q[M, index_heads, index_dim].
 void qsa_norm_rope_q_f32(float* index_q, const float* norm_w, int M, int index_heads,
                          int index_dim, int rope_dim, float eps, float rope_theta,
-                         int start_pos, cudaStream_t stream, const int* pos_dev = nullptr);
+                         int start_pos, cudaStream_t stream, const int* pos_dev = nullptr,
+                         CudaMultimodalRope mrope = {});
 
 }  // namespace fusionrt::cuda_ops
 #endif

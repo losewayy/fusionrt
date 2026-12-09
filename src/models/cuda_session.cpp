@@ -44,33 +44,131 @@ size_t CudaSessionManager::compute_vram_reserve(size_t static_reserve) const {
         ? std::numeric_limits<size_t>::max() : base_reserve + checkpoint_vram_reserve_override_;
 }
 
+bool CudaSessionManager::needs_checkpoint(const CudaSession& slot) const {
+    return slot.ssm_bytes || !slot.qwen4exp.qsa.empty() || weights_.config().qwen4exp.has_ple();
+}
+
+size_t CudaSessionManager::qsa_checkpoint_layers(const CudaSession& slot, bool include_mtp) const {
+    const auto count = slot.qwen4exp.qsa.size();
+    if (count && !include_mtp && weights_.has_native_mtp() && weights_.qwen4exp().layers.back().qsa_index >= 0)
+        return count - 1;  // The optional NextN indexer is allocated after all trunk indexers.
+    return count;
+}
+
+size_t CudaSessionManager::qsa_checkpoint_bytes(const CudaSession& slot, int tokens, size_t layers) const {
+    if (!layers || tokens <= 0) return 0;
+    const auto& q4 = weights_.config().qwen4exp;
+    if (q4.qsa_block_tokens <= 0 || q4.indexer_key_length <= 0 || layers > slot.qwen4exp.qsa.size())
+        return 0;
+    const auto row_bytes = static_cast<size_t>(q4.indexer_key_length) * sizeof(float);
+    const auto pooled = static_cast<size_t>(tokens / q4.qsa_block_tokens) * row_bytes;
+    const auto tail = static_cast<size_t>(tokens % q4.qsa_block_tokens) * row_bytes;
+    size_t bytes = 0;
+    for (const auto& qs : std::span(slot.qwen4exp.qsa).first(layers)) {
+        if (!qs.pooled_k.data || !qs.raw_tail_k.data || !qs.tail_positions.data ||
+            pooled > qs.pooled_k.nbytes() || tail > qs.raw_tail_k.nbytes() ||
+            qs.tail_positions.nbytes() != 4 * sizeof(int32_t))
+            return 0;
+        bytes = fit_offload::add(bytes, pooled + tail + (tail ? qs.tail_positions.nbytes() : 0));
+    }
+    return bytes;
+}
+
+bool CudaSessionManager::checkpoint_complete(const CudaSession& slot, const GdnCheckpoint& entry,
+                                              bool require_mtp) const {
+    if (entry.tokens <= 0 || !entry.snapshot) return false;
+    const auto& snapshot = *entry.snapshot;
+    const auto layers = snapshot.qsa_tail_rope.size();
+    if (snapshot.ssm_bytes != slot.ssm_bytes || (slot.ssm_bytes && !slot.gdn_data) ||
+        (require_mtp && !snapshot.mtp_hidden_bytes) || layers < qsa_checkpoint_layers(slot, require_mtp))
+        return false;
+    const auto qsa_bytes = qsa_checkpoint_bytes(slot, entry.tokens, layers);
+    if (snapshot.qsa_bytes != qsa_bytes || (layers && !qsa_bytes)) return false;
+    return snapshot.payload_bytes() == 0 || snapshot.data || snapshot.pinned_host ||
+        snapshot.pageable_host.size() == snapshot.payload_bytes();
+}
+
+void CudaSessionManager::restore_checkpoint_state(CudaContext& ctx, CudaSession& slot,
+                                                  const GdnCheckpoint& entry) const {
+    const auto& snapshot = *entry.snapshot;
+    const bool host = snapshot.on_host();
+    const auto kind = host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
+    const auto* src = host ? snapshot.host_ptr() : snapshot.data.get();
+    auto copy = [&](void* dst, const uint8_t* data, size_t bytes) {
+        if (bytes) FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, data, bytes, kind, ctx.stream()));
+    };
+    copy(slot.gdn_data, src, slot.ssm_bytes);
+    if (snapshot.qsa_bytes) {
+        const auto& q4 = weights_.config().qwen4exp;
+        const auto row_bytes = static_cast<size_t>(q4.indexer_key_length) * sizeof(float);
+        const auto pooled = static_cast<size_t>(entry.tokens / q4.qsa_block_tokens) * row_bytes;
+        const auto tail = static_cast<size_t>(entry.tokens % q4.qsa_block_tokens) * row_bytes;
+        src += snapshot.qsa_offset();
+        for (size_t i = 0; i < snapshot.qsa_tail_rope.size(); ++i) {
+            auto& qs = slot.qwen4exp.qsa[i];
+            copy(qs.pooled_k.ptr(), src, pooled);
+            src += pooled;
+            copy(qs.raw_tail_k.ptr(), src, tail);
+            src += tail;
+            if (tail) {
+                copy(qs.tail_positions.ptr(), src, qs.tail_positions.nbytes());
+                src += qs.tail_positions.nbytes();
+            }
+            qs.tail_rope = snapshot.qsa_tail_rope[i];
+        }
+    }
+    if (snapshot.qsa_tail_rope.size() < slot.qwen4exp.qsa.size()) {
+        slot.qwen4exp.qsa.back().tail_rope = {};
+        slot.mtp_kv_valid_len = 0;
+    }
+    slot.qwen4exp.committed_tokens = entry.tokens;
+}
+
+void CudaSessionManager::rebuild_prefix_history(CudaSession& slot, std::span<const int32_t> tokens,
+                                                std::span<const CudaPrefixImage> images) const {
+    const auto& q4 = weights_.config().qwen4exp;
+    if (!q4.enabled()) return;
+    auto& state = slot.qwen4exp;
+    state.draft_append_positions = nullptr;
+    state.draft_last_mrope_row = -1;
+    state.first_draft_position = -1;
+    state.rope_offset = 0;
+    for (const auto& image : images) {
+        if (image.end > static_cast<int>(tokens.size())) break;
+        if (image.grid_width > 0)
+            state.rope_offset += std::max(image.grid_width, image.grid_height) - (image.end - image.start);
+    }
+    if (q4.has_ple()) {
+        const auto keep = std::min(tokens.size(), static_cast<size_t>(std::max(0, q4.ple_ngram_size - 1)));
+        const auto tail = tokens.last(keep);
+        state.ple_prev_tokens.assign(tail.begin(), tail.end());
+    }
+}
+
 bool CudaSessionManager::has_reusable_checkpoint(const CudaSession& s, bool has_mtp) const {
-    if (s.gdn.empty() && !has_mtp) return true;
+    if (s.cached_tokens.empty()) return false;
+    if (!needs_checkpoint(s) && !has_mtp) return true;
     return std::any_of(s.checkpoints.begin(), s.checkpoints.end(), [&](const auto& c) {
-        if (c.tokens <= 0 || static_cast<size_t>(c.tokens) > s.cached_tokens.size()) return false;
-        if (has_mtp) return c.tokens <= s.mtp_kv_valid_len && c.snapshot && c.snapshot->mtp_hidden_bytes > 0;
-        return true;
+        return c.tokens > 0 && static_cast<size_t>(c.tokens) <= s.cached_tokens.size() &&
+            image_prefix_boundary(s.cached_images, c.tokens) == c.tokens &&
+            (!has_mtp || c.tokens <= s.mtp_kv_valid_len) && checkpoint_complete(s, c, has_mtp);
     });
 }
 
 bool CudaSessionManager::archive_slot(CudaContext& ctx, CudaSession& s, bool has_mtp) {
     if (!has_reusable_checkpoint(s, has_mtp)) return false;
-    if (archived_slot_) {
-        const size_t page_bytes = cuda_kv_page_bytes();
-        if (page_bytes > 0 && static_cast<size_t>(cuda_kv_pool_.pages()) * page_bytes > cuda_kv_pool_.host_budget_bytes()) {
-            return false;
-        }
-        clear_archived_slot();
-    }
+    // The pool stages all pinned pages before replacing any page IDs. Keep
+    // the old archive (both KV and state) until that transaction succeeds.
     if (!cuda_kv_pool_.spill_table_to_host(ctx, s.pages)) return false;
     ArchivedSlot archived;
-    archived.pages = std::move(s.pages);
+    archived.pages = std::exchange(s.pages, {});
     archived.checkpoints = std::move(s.checkpoints);
     archived.cached_tokens = std::move(s.cached_tokens);
     archived.cached_images = std::move(s.cached_images);
     archived.mtp_kv_valid_len = s.mtp_kv_valid_len;
     archived.cached_fused = s.cached_fused;
     archived.last_used = s.last_used;
+    clear_archived_slot();
     archived_slot_ = std::move(archived);
     s.checkpoints.clear();
     s.cached_tokens.clear();
@@ -111,6 +209,7 @@ size_t CudaSessionManager::session_storage_bytes() const {
     const auto& q4 = weights_.config().qwen4exp;
     size_t qsa_bytes = 0;
     if (q4.enabled()) {
+        if (weights_.has_native_mtp()) qsa_bytes += aligned(4 * sizeof(int32_t));
         if (q4.has_ple() && q4.ple_conv_kernel > 1) {
             const size_t hist = static_cast<size_t>(q4.ple_conv_kernel - 1) * std::max(1, q4.ple_ngram_size);
             state_bytes += aligned(hist * static_cast<size_t>(q4.residual_streams) * weights_.config().dense.hidden_size * sizeof(float));
@@ -119,9 +218,13 @@ size_t CudaSessionManager::session_storage_bytes() const {
         if (qsa_n > 0 && q4.qsa_block_tokens > 0) {
             const size_t max_pools = static_cast<size_t>((weights_.config().dense.max_seq_len + q4.qsa_block_tokens - 1) / q4.qsa_block_tokens);
             const size_t idx_dim = static_cast<size_t>(q4.indexer_key_length);
-            qsa_bytes = static_cast<size_t>(qsa_n) * (
+            const size_t tail_bytes = aligned(static_cast<size_t>(q4.qsa_block_tokens) * idx_dim * sizeof(float)) +
+                aligned(4 * sizeof(int32_t));
+            qsa_bytes += static_cast<size_t>(qsa_n) * (
                 aligned(max_pools * idx_dim * sizeof(float)) +
-                aligned(static_cast<size_t>(q4.qsa_block_tokens) * idx_dim * sizeof(float)));
+                tail_bytes);
+            if (weights_.has_native_mtp() && weights_.qwen4exp().layers.back().qsa_index >= 0)
+                qsa_bytes += tail_bytes;
         }
     }
     return table_bytes + state_bytes + qsa_bytes;
@@ -147,6 +250,10 @@ std::unique_ptr<CudaSessionManager::CudaSession> CudaSessionManager::make_cuda_s
     size_t qsa_bytes = 0;
     int64_t ple_hist = 0, ple_hc_dim = 0;
     if (q4.enabled()) {
+        if (weights_.has_native_mtp()) {
+            slot->qwen4exp.draft_last_mrope = Tensor::from_shape({4}, DType::I32, Backend::CUDA);
+            qsa_bytes += aligned(slot->qwen4exp.draft_last_mrope.nbytes());
+        }
         if (q4.has_ple() && q4.ple_conv_kernel > 1) {
             ple_hist = static_cast<int64_t>(q4.ple_conv_kernel - 1) * std::max(1, q4.ple_ngram_size);
             ple_hc_dim = static_cast<int64_t>(q4.residual_streams) * weights_.config().dense.hidden_size;
@@ -161,8 +268,16 @@ std::unique_ptr<CudaSessionManager::CudaSession> CudaSessionManager::make_cuda_s
             for (int q = 0; q < qsa_n; ++q) {
                 slot->qwen4exp.qsa[q].pooled_k = Tensor::from_shape({max_pools, idx_dim}, DType::F32, Backend::CUDA);
                 slot->qwen4exp.qsa[q].raw_tail_k = Tensor::from_shape({q4.qsa_block_tokens, idx_dim}, DType::F32, Backend::CUDA);
+                slot->qwen4exp.qsa[q].tail_positions = Tensor::from_shape({4}, DType::I32, Backend::CUDA);
                 qsa_bytes += aligned(slot->qwen4exp.qsa[q].pooled_k.nbytes()) +
-                             aligned(slot->qwen4exp.qsa[q].raw_tail_k.nbytes());
+                             aligned(slot->qwen4exp.qsa[q].raw_tail_k.nbytes()) +
+                             aligned(slot->qwen4exp.qsa[q].tail_positions.nbytes());
+            }
+            if (weights_.has_native_mtp() && weights_.qwen4exp().layers.back().qsa_index >= 0) {
+                auto& draft = slot->qwen4exp.chained_draft_qsa;
+                draft.raw_tail_k = Tensor::from_shape({q4.qsa_block_tokens, idx_dim}, DType::F32, Backend::CUDA);
+                draft.tail_positions = Tensor::from_shape({4}, DType::I32, Backend::CUDA);
+                qsa_bytes += aligned(draft.raw_tail_k.nbytes()) + aligned(draft.tail_positions.nbytes());
             }
         }
     }
@@ -192,7 +307,15 @@ std::unique_ptr<CudaSessionManager::CudaSession> CudaSessionManager::make_cuda_s
     for (auto& qs : slot->qwen4exp.qsa) {
         qs.pooled_k.data = slot->storage.alloc(qs.pooled_k.nbytes());
         qs.raw_tail_k.data = slot->storage.alloc(qs.raw_tail_k.nbytes());
+        qs.tail_positions.data = slot->storage.alloc(qs.tail_positions.nbytes());
     }
+    auto& draft = slot->qwen4exp.chained_draft_qsa;
+    if (draft.raw_tail_k.ndim != 0) {
+        draft.raw_tail_k.data = slot->storage.alloc(draft.raw_tail_k.nbytes());
+        draft.tail_positions.data = slot->storage.alloc(draft.tail_positions.nbytes());
+    }
+    auto& last_mrope = slot->qwen4exp.draft_last_mrope;
+    if (last_mrope.ndim != 0) last_mrope.data = slot->storage.alloc(last_mrope.nbytes());
     return slot;
 }
 
@@ -211,6 +334,66 @@ void CudaSessionManager::release_cuda_sessions() {
     prefix_prefill_ms_per_token_ = 0;
 }
 
+uint8_t* CudaSessionManager::allocate_host_checkpoint(GdnSnapshot& snapshot, const CudaSession* saving_slot) {
+    const size_t bytes = snapshot.total_bytes();
+    if (bytes > host_checkpoint_budget_bytes_) return nullptr;
+    auto usage = [&] {
+        size_t total = 0, pinned = 0;
+        std::unordered_set<const GdnSnapshot*> seen;
+        auto account = [&](const std::vector<GdnCheckpoint>& entries) {
+            for (const auto& entry : entries) {
+                if (!entry.snapshot || !entry.snapshot->on_host() || !seen.insert(entry.snapshot.get()).second) continue;
+                total = fit_offload::add(total, entry.snapshot->total_bytes());
+                if (entry.snapshot->pinned_host)
+                    pinned = fit_offload::add(pinned, entry.snapshot->payload_bytes());
+            }
+        };
+        for (const auto& slot : cuda_slots_) if (slot) account(slot->checkpoints);
+        if (archived_slot_) account(archived_slot_->checkpoints);
+        return std::pair{total, pinned};
+    };
+    auto evict_older = [](std::vector<GdnCheckpoint>& entries) {
+        const auto newest = std::max_element(entries.begin(), entries.end(),
+            [](const auto& a, const auto& b) { return a.tokens < b.tokens; });
+        const auto victim = std::find_if(entries.begin(), entries.end(), [&](const auto& entry) {
+            return &entry != &*newest && !entry.pinned && entry.snapshot && entry.snapshot->on_host();
+        });
+        if (victim == entries.end()) return false;
+        entries.erase(victim);
+        return true;
+    };
+    auto evict_one = [&] {
+        // The latest state is protected until a replacement commits. In
+        // particular, never orphan an archive's KV by evicting its last state.
+        for (const auto& slot : cuda_slots_) {
+            if (slot && (slot.get() == saving_slot || !slot->leased_pages) && evict_older(slot->checkpoints)) return true;
+        }
+        return false;
+    };
+    auto [used, pinned] = usage();
+    while (used > host_checkpoint_budget_bytes_ - bytes) {
+        if (!saving_slot || !evict_one()) return nullptr;
+        std::tie(used, pinned) = usage();
+    }
+    const size_t payload = snapshot.payload_bytes();
+    uint8_t* dst = nullptr;
+    if (payload <= host_pinned_budget_bytes_ - std::min(pinned, host_pinned_budget_bytes_)) {
+        const auto alloc = cuda_host_alloc(&dst, payload);
+        if (alloc == cudaSuccess) {
+            snapshot.pinned_host.reset(dst);
+            return dst;
+        }
+        if (alloc != cudaErrorMemoryAllocation) FUSIONRT_CUDA_CHECK(alloc);
+        (void)cudaGetLastError();
+    }
+    try {
+        snapshot.pageable_host.resize(payload);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+    return snapshot.pageable_host.data();
+}
+
 void CudaSessionManager::sleep_idle(CudaContext& ctx, std::span<CudaSparseMoELayer> moe_layers) {
     require_no_leases();
     if (!initialized()) return;
@@ -219,70 +402,34 @@ void CudaSessionManager::sleep_idle(CudaContext& ctx, std::span<CudaSparseMoELay
     invalidate_qwen4exp_graphs();
     reclaim_cuda_expert_slabs(ctx, 0, true, moe_layers);
 
-    // Demote any device-resident GDN checkpoints to host (or evict if host budget is zero).
+    // Use the runtime host ceiling. If a checkpoint does not fit, retain the
+    // device copy rather than discarding the only reusable recurrent prefix.
     std::unordered_map<const GdnSnapshot*, std::shared_ptr<const GdnSnapshot>> demoted;
-    auto host_checkpoint_usage = [&] {
-        size_t total = 0, pinned = 0;
-        std::unordered_set<const GdnSnapshot*> seen;
-        auto add = [&](const std::vector<GdnCheckpoint>& list) {
-            for (const auto& entry : list) {
-                if (entry.snapshot && entry.snapshot->on_host() && seen.insert(entry.snapshot.get()).second) {
-                    total += entry.snapshot->total_bytes();
-                    if (entry.snapshot->pinned_host) pinned += entry.snapshot->total_bytes();
-                }
-            }
-        };
-        for (const auto& slot : cuda_slots_) if (slot) add(slot->checkpoints);
-        if (archived_slot_) add(archived_slot_->checkpoints);
-        return std::pair{total, pinned};
-    };
     auto demote_list = [&](std::vector<GdnCheckpoint>& list) {
-        std::vector<GdnCheckpoint> kept;
-        kept.reserve(list.size());
-        for (auto& entry : list) {
-            if (!entry.snapshot || entry.snapshot->on_host() || !entry.snapshot->data) {
-                kept.push_back(std::move(entry));
-                continue;
-            }
-            if (auto it = demoted.find(entry.snapshot.get()); it != demoted.end()) {
-                if (it->second) {
-                    entry.snapshot = it->second;
-                    kept.push_back(std::move(entry));
+        for (auto it = list.rbegin(); it != list.rend(); ++it) {
+            auto& entry = *it;
+            if (!entry.snapshot || !entry.snapshot->data) continue;
+            auto [cached, first] = demoted.try_emplace(entry.snapshot.get());
+            if (first) {
+                const auto& src = *entry.snapshot;
+                auto host = std::make_shared<GdnSnapshot>();
+                host->ssm_bytes = src.ssm_bytes;
+                host->logits_bytes = src.logits_bytes;
+                host->mtp_hidden_bytes = src.mtp_hidden_bytes;
+                host->qsa_bytes = src.qsa_bytes;
+                host->qsa_tail_rope = src.qsa_tail_rope;
+                if (auto* dst = allocate_host_checkpoint(*host, nullptr)) {
+                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, src.data.get(), src.payload_bytes(),
+                                                        cudaMemcpyDeviceToHost, ctx.stream()));
+                    ctx.synchronize();
+                    cached->second = std::move(host);
                 }
-                continue;
             }
-            const auto& src = *entry.snapshot;
-            const size_t bytes = src.total_bytes();
-            const auto [used, pinned] = host_checkpoint_usage();
-            if (used + bytes > host_checkpoint_budget_bytes_) {
-                demoted.emplace(entry.snapshot.get(), nullptr);
-                continue;
-            }
-            auto host = std::make_shared<GdnSnapshot>();
-            host->ssm_bytes = src.ssm_bytes;
-            host->logits_bytes = src.logits_bytes;
-            host->mtp_hidden_bytes = src.mtp_hidden_bytes;
-            uint8_t* dst = nullptr;
-            const bool pin_allowed = pinned + bytes <= host_pinned_budget_bytes_;
-            const auto alloc = pin_allowed ? cuda_host_alloc(reinterpret_cast<void**>(&dst), bytes)
-                                           : cudaErrorMemoryAllocation;
-            if (alloc == cudaErrorMemoryAllocation) {
-                (void)cudaGetLastError();
-                host->pageable_host.resize(bytes);
-                dst = host->pageable_host.data();
-            } else {
-                FUSIONRT_CUDA_CHECK(alloc);
-                host->pinned_host.reset(dst);
-            }
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, src.data.get(), bytes, cudaMemcpyDeviceToHost, ctx.stream()));
-            demoted.emplace(entry.snapshot.get(), host);
-            entry.snapshot = std::move(host);
-            kept.push_back(std::move(entry));
+            if (cached->second) entry.snapshot = cached->second;
         }
-        list = std::move(kept);
     };
-    for (auto& slot : cuda_slots_) if (slot) demote_list(slot->checkpoints);
     if (archived_slot_) demote_list(archived_slot_->checkpoints);
+    for (auto& slot : cuda_slots_) if (slot) demote_list(slot->checkpoints);
 
     std::vector<CudaKvPool::Table*> tables;
     for (const auto& slot : cuda_slots_) if (slot) tables.push_back(&slot->pages);
@@ -311,6 +458,7 @@ void CudaSessionManager::clear_cuda_history() {
     forget_tokens();
     slot.checkpoints.clear();
     slot.mtp_kv_valid_len = 0;
+    slot.qwen4exp.draft_append_positions = nullptr;
 }
 
 void CudaSessionManager::retain_tokens(std::span<const int32_t> tokens, bool fused,
@@ -321,6 +469,7 @@ void CudaSessionManager::retain_tokens(std::span<const int32_t> tokens, bool fus
         [](int n, const auto& image) { return n < image.end; });
     slot.cached_images.assign(images.begin(), end);
     slot.cached_fused = fused;
+    rebuild_prefix_history(slot, tokens, images);
 }
 
 bool CudaSessionManager::rollback_to_prefix(CudaContext& ctx, std::span<const int32_t> tokens, int limit, bool fused,
@@ -332,24 +481,21 @@ bool CudaSessionManager::rollback_to_prefix(CudaContext& ctx, std::span<const in
         return false;
     }
     auto& slot = active();
-    if (!slot.gdn.empty()) {
+    if (needs_checkpoint(slot)) {
         const GdnCheckpoint* best = nullptr;
         for (const auto& entry : slot.checkpoints) {
-            if (entry.tokens <= target && (!best || entry.tokens > best->tokens)) best = &entry;
+            if (entry.tokens <= target && (!best || entry.tokens > best->tokens) &&
+                image_prefix_boundary(images, entry.tokens) == entry.tokens &&
+                checkpoint_complete(slot, entry, false))
+                best = &entry;
         }
         if (!best) {
             clear_cuda_history();
             return false;
         }
         const int keep_tokens = best->tokens;
-        const auto snapshot = best->snapshot;
-        if (slot.ssm_bytes) {
-            const bool host = snapshot->on_host();
-            const uint8_t* src = host ? snapshot->host_ptr() : snapshot->data.get();
-            const cudaMemcpyKind kind = host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(slot.gdn_data, src, slot.ssm_bytes, kind, ctx.stream()));
-            ctx.synchronize();
-        }
+        restore_checkpoint_state(ctx, slot, *best);
+        ctx.synchronize();
         truncate(keep_tokens);
         retain_tokens(tokens.first(keep_tokens), fused, images);
         return true;
@@ -432,9 +578,15 @@ void CudaSessionManager::zero_cuda_gdn(CudaContext& ctx) {
         FUSIONRT_CUDA_CHECK(cudaMemsetAsync(slot.gdn_data, 0, slot.ssm_bytes, ctx.stream()));
     }
     slot.qwen4exp.ple_prev_tokens.clear();
+    slot.qwen4exp.committed_tokens = 0;
+    slot.qwen4exp.rope_offset = 0;
+    slot.qwen4exp.draft_append_positions = nullptr;
+    slot.qwen4exp.draft_last_mrope_row = -1;
+    slot.qwen4exp.first_draft_position = -1;
     for (auto& gc : slot.qwen4exp.graph_caches) gc.reset();
     slot.qwen4exp.mtp_graph_cache.reset();
     for (auto& qs : slot.qwen4exp.qsa) {
+        qs.tail_rope = {};
         if (qs.raw_tail_k.data) {
             FUSIONRT_CUDA_CHECK(cudaMemsetAsync(qs.raw_tail_k.ptr(), 0, qs.raw_tail_k.nbytes(), ctx.stream()));
         }
@@ -702,51 +854,39 @@ bool CudaSessionManager::pin_checkpoint(int tokens) {
 void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, const Tensor* logits,
                                               const Tensor& mtp_hidden, bool pinned) {
     auto& slot = active();
-    if (slot.gdn.empty() && !mtp_hidden.data) return;
-    const size_t logits_bytes = logits ? logits->nbytes() : 0;
-    const size_t mtp_hidden_bytes = mtp_hidden.data ? mtp_hidden.nbytes() : 0;
-    const size_t snapshot_bytes = slot.ssm_bytes + logits_bytes + mtp_hidden_bytes;
-    constexpr size_t max_checkpoints = 12;
-    constexpr size_t max_pinned_checkpoints = 2;
-    auto& checkpoints = slot.checkpoints;
-    bool keep_pinned = pinned;
-    for (const auto& entry : checkpoints) {
-        if (entry.tokens == tokens && entry.pinned) keep_pinned = true;
-    }
-    std::erase_if(checkpoints, [=](const auto& entry) { return entry.tokens == tokens; });
-    if (keep_pinned) {
-        while (static_cast<size_t>(std::count_if(checkpoints.begin(), checkpoints.end(),
-                   [](const auto& entry) { return entry.pinned; })) >= max_pinned_checkpoints) {
-            const auto oldest_pinned = std::find_if(checkpoints.begin(), checkpoints.end(),
-                [](const auto& entry) { return entry.pinned; });
-            if (oldest_pinned == checkpoints.end()) break;
-            checkpoints.erase(oldest_pinned);
-        }
-    }
-    while (checkpoints.size() >= max_checkpoints) {
-        // Never evict a pinned system-prefix anchor while any unpinned checkpoint exists.
-        auto oldest = std::find_if(checkpoints.begin(), checkpoints.end(), [&](const auto& entry) {
-            return !entry.pinned && entry.tokens != slot.mtp_kv_valid_len;
-        });
-        if (oldest == checkpoints.end()) {
-            oldest = std::find_if(checkpoints.begin(), checkpoints.end(),
-                [](const auto& entry) { return !entry.pinned; });
-        }
-        if (oldest == checkpoints.end()) oldest = checkpoints.begin();
-        checkpoints.erase(oldest);
-    }
+    if (tokens <= 0 || (!needs_checkpoint(slot) && !mtp_hidden.data)) return;
+    const auto& q4 = weights_.config().qwen4exp;
+    if (q4.enabled() && slot.qwen4exp.committed_tokens != tokens) return;
+    if (mtp_hidden.data && slot.mtp_kv_valid_len < tokens) return;
 
     auto snapshot = std::make_shared<GdnSnapshot>();
     snapshot->ssm_bytes = slot.ssm_bytes;
-    snapshot->logits_bytes = logits_bytes;
-    snapshot->mtp_hidden_bytes = mtp_hidden_bytes;
+    snapshot->logits_bytes = logits ? logits->nbytes() : 0;
+    snapshot->mtp_hidden_bytes = mtp_hidden.data ? mtp_hidden.nbytes() : 0;
+    const size_t qsa_layers = qsa_checkpoint_layers(slot, mtp_hidden.data != nullptr);
+    snapshot->qsa_bytes = qsa_checkpoint_bytes(slot, tokens, qsa_layers);
+    if (qsa_layers && !snapshot->qsa_bytes) return;
+    snapshot->qsa_tail_rope.resize(qsa_layers);
+    if (qsa_layers && tokens % q4.qsa_block_tokens != 0) {
+        for (size_t i = 0; i < qsa_layers; ++i) {
+            const auto& tail = slot.qwen4exp.qsa[i].tail_rope;
+            if (tail.block == tokens / q4.qsa_block_tokens) snapshot->qsa_tail_rope[i] = tail;
+        }
+    }
+    const size_t payload_bytes = snapshot->payload_bytes();
+    constexpr size_t max_checkpoints = 12;
+    constexpr size_t max_pinned_checkpoints = 2;
+    auto& checkpoints = slot.checkpoints;
+    checkpoints.reserve(max_checkpoints + 1);
+    const bool keep_pinned = pinned || std::any_of(checkpoints.begin(), checkpoints.end(),
+        [=](const auto& entry) { return entry.tokens == tokens && entry.pinned; });
 
     const auto memory = sample_cuda_memory(ctx);
     const size_t reserve = compute_vram_reserve(memory.static_reserve(ctx.device_profile().elastic_vram));
     const size_t free = memory.headroom();
     uint8_t* device_dst = nullptr;
-    if (free >= reserve && snapshot_bytes <= free - reserve) {
-        const auto allocated = allocate_checkpoint_(reinterpret_cast<void**>(&device_dst), snapshot_bytes);
+    if (payload_bytes && free >= reserve && payload_bytes <= free - reserve) {
+        const auto allocated = allocate_checkpoint_(reinterpret_cast<void**>(&device_dst), payload_bytes);
         if (allocated == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();
             device_dst = nullptr;
@@ -756,95 +896,51 @@ void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, cons
     }
 
     auto copy_snapshot = [&](uint8_t* dst, cudaMemcpyKind kind) {
-        if (slot.ssm_bytes) {
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, slot.gdn_data, slot.ssm_bytes, kind, ctx.stream()));
-        }
-        if (logits) {
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst + slot.ssm_bytes, logits->ptr(), snapshot->logits_bytes,
-                                                kind, ctx.stream()));
-        }
-        if (mtp_hidden.data) {
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst + slot.ssm_bytes + snapshot->logits_bytes, mtp_hidden.ptr(),
-                                                snapshot->mtp_hidden_bytes, kind, ctx.stream()));
+        auto copy = [&](const void* src, size_t bytes) {
+            if (bytes) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, kind, ctx.stream()));
+                dst += bytes;
+            }
+        };
+        copy(slot.gdn_data, slot.ssm_bytes);
+        if (logits) copy(logits->ptr(), snapshot->logits_bytes);
+        if (mtp_hidden.data) copy(mtp_hidden.ptr(), snapshot->mtp_hidden_bytes);
+        if (!qsa_layers) return;
+        const auto row_bytes = static_cast<size_t>(q4.indexer_key_length) * sizeof(float);
+        const auto pooled = static_cast<size_t>(tokens / q4.qsa_block_tokens) * row_bytes;
+        const auto tail = static_cast<size_t>(tokens % q4.qsa_block_tokens) * row_bytes;
+        for (const auto& qs : std::span(slot.qwen4exp.qsa).first(qsa_layers)) {
+            copy(qs.pooled_k.ptr(), pooled);
+            copy(qs.raw_tail_k.ptr(), tail);
+            if (tail) copy(qs.tail_positions.ptr(), qs.tail_positions.nbytes());
         }
     };
 
     if (device_dst) {
         snapshot->data.reset(device_dst);
         copy_snapshot(device_dst, cudaMemcpyDeviceToDevice);
-    } else {
-        auto host_bytes_used = [&] {
-            size_t total = 0, pinned = 0;
-            std::unordered_set<const GdnSnapshot*> seen;
-            auto add_checkpoints = [&](const std::vector<GdnCheckpoint>& list) {
-                for (const auto& entry : list) {
-                    if (entry.snapshot->on_host() && seen.insert(entry.snapshot.get()).second) {
-                        total += entry.snapshot->total_bytes();
-                        if (entry.snapshot->pinned_host) pinned += entry.snapshot->total_bytes();
-                    }
-                }
-            };
-            for (const auto& s : cuda_slots_) {
-                if (s) add_checkpoints(s->checkpoints);
-            }
-            if (archived_slot_) add_checkpoints(archived_slot_->checkpoints);
-            return std::pair{total, pinned};
-        };
-        auto evict_one_host = [&] {
-            auto find_idle_host = [&](bool allow_pinned) {
-                auto erase_from = [&](std::vector<GdnCheckpoint>& idle_checkpoints) {
-                    const auto it = std::find_if(idle_checkpoints.begin(), idle_checkpoints.end(),
-                        [=](const auto& entry) { return entry.snapshot->on_host() && (allow_pinned || !entry.pinned); });
-                    if (it == idle_checkpoints.end()) return false;
-                    idle_checkpoints.erase(it);
-                    return true;
-                };
-                for (auto& candidate : cuda_slots_) {
-                    if (!candidate || candidate.get() == &slot || candidate->leased_pages) continue;
-                    if (erase_from(candidate->checkpoints)) return true;
-                }
-                return archived_slot_ && erase_from(archived_slot_->checkpoints);
-            };
-            if (find_idle_host(false)) return true;
-            auto it = std::find_if(checkpoints.begin(), checkpoints.end(), [&](const auto& entry) {
-                return entry.snapshot->on_host() && !entry.pinned && entry.tokens != slot.mtp_kv_valid_len;
-            });
-            if (it == checkpoints.end()) {
-                it = std::find_if(checkpoints.begin(), checkpoints.end(),
-                    [](const auto& entry) { return entry.snapshot->on_host() && !entry.pinned; });
-            }
-            if (it == checkpoints.end() && find_idle_host(true)) return true;
-            if (it == checkpoints.end()) {
-                it = std::find_if(checkpoints.begin(), checkpoints.end(), [&](const auto& entry) {
-                    return entry.snapshot->on_host() && entry.tokens != slot.mtp_kv_valid_len;
-                });
-            }
-            if (it == checkpoints.end()) {
-                it = std::find_if(checkpoints.begin(), checkpoints.end(),
-                    [](const auto& entry) { return entry.snapshot->on_host(); });
-            }
-            if (it == checkpoints.end()) return false;
-            checkpoints.erase(it);
-            return true;
-        };
-        while (host_bytes_used().first + snapshot_bytes > host_checkpoint_budget_bytes_ && evict_one_host()) {}
-
-        uint8_t* host_dst = nullptr;
-        // Pinned checkpoints stay within the pinned ceiling; the overflow uses
-        // pageable memory instead of silently dropping the snapshot.
-        const bool pin_allowed = host_bytes_used().second + snapshot_bytes <= host_pinned_budget_bytes_;
-        const auto host_alloc = pin_allowed ? cuda_host_alloc(reinterpret_cast<void**>(&host_dst), snapshot_bytes)
-                                            : cudaErrorMemoryAllocation;
-        if (host_alloc == cudaErrorMemoryAllocation) {
-            (void)cudaGetLastError();
-            snapshot->pageable_host.resize(snapshot_bytes);
-            host_dst = snapshot->pageable_host.data();
-        } else {
-            FUSIONRT_CUDA_CHECK(host_alloc);
-            snapshot->pinned_host.reset(host_dst);
-        }
+    } else if (payload_bytes) {
+        auto* host_dst = allocate_host_checkpoint(*snapshot, &slot);
+        if (!host_dst) return;
         copy_snapshot(host_dst, cudaMemcpyDeviceToHost);
         ctx.synchronize();
+    }
+    std::erase_if(checkpoints, [=](const auto& entry) { return entry.tokens == tokens; });
+    if (keep_pinned &&
+        static_cast<size_t>(std::count_if(checkpoints.begin(), checkpoints.end(),
+            [](const auto& entry) { return entry.pinned; })) >= max_pinned_checkpoints) {
+        const auto oldest_pinned = std::find_if(checkpoints.begin(), checkpoints.end(),
+            [](const auto& entry) { return entry.pinned; });
+        checkpoints.erase(oldest_pinned);
+    }
+    if (checkpoints.size() >= max_checkpoints) {
+        auto oldest = std::find_if(checkpoints.begin(), checkpoints.end(), [&](const auto& entry) {
+            return !entry.pinned && entry.tokens != slot.mtp_kv_valid_len;
+        });
+        if (oldest == checkpoints.end())
+            oldest = std::find_if(checkpoints.begin(), checkpoints.end(),
+                [](const auto& entry) { return !entry.pinned; });
+        checkpoints.erase(oldest == checkpoints.end() ? checkpoints.begin() : oldest);
     }
     checkpoints.push_back({tokens, std::move(snapshot), keep_pinned});
 }
@@ -863,8 +959,8 @@ ModelMemory CudaSessionManager::cache_memory() const {
             if (checkpoint.snapshot->on_host()) {
                 result.host_ssm_bytes += checkpoint.snapshot->total_bytes();
             } else {
-                result.ssm_bytes += checkpoint.snapshot->ssm_bytes;
-                result.persistent_bytes += checkpoint.snapshot->total_bytes();
+                result.ssm_bytes += checkpoint.snapshot->ssm_bytes + checkpoint.snapshot->qsa_bytes;
+                result.persistent_bytes += checkpoint.snapshot->payload_bytes();
             }
         }
     };
@@ -906,28 +1002,38 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
                                   std::span<const CudaPrefixImage> cached_images, bool cached_fused,
                                   uint64_t last_used, const CudaKvPool::Table& pages,
                                   const std::vector<GdnCheckpoint>& checkpoints, int mtp_kv_valid_len,
-                                  size_t ssm_bytes, bool gdn_empty) {
+                                  const CudaSession& layout) {
         if (cached_fused != use_fused || cached_tokens.empty()) return;
         const int common = matching_cuda_prefix(prompt, images, cached_tokens, cached_images);
         max_common = std::max(max_common, common);
         // Live recurrent state is only usable when staying in place on the same live slot.
         const bool append = !from_archive && common == static_cast<int>(cached_tokens.size()) &&
+                            (!weights_.config().qwen4exp.enabled() || layout.qwen4exp.committed_tokens == common) &&
                             (!fixed_destination || index == active_slot_);
         Match candidate{index, from_archive, common, 0, append, last_used, {}};
+        const auto complete = [&](const GdnCheckpoint& checkpoint) {
+            return checkpoint.tokens > candidate.prefix && checkpoint.tokens <= common &&
+                image_prefix_boundary(images, checkpoint.tokens) == checkpoint.tokens &&
+                checkpoint_complete(layout, checkpoint, mtp_hidden != nullptr);
+        };
+        const auto exact_logits = [&](const GdnSnapshot& snapshot) {
+            return allow_cached_logits && logits.data && snapshot.logits_bytes == logits.nbytes();
+        };
         if (mtp_hidden) {
             const int valid = std::min(common, mtp_kv_valid_len);
             for (const auto& checkpoint : checkpoints) {
-                const auto& snapshot = *checkpoint.snapshot;
-                if (checkpoint.tokens > valid || checkpoint.tokens <= candidate.prefix || !snapshot.mtp_hidden_bytes)
+                if (checkpoint.tokens > valid || !complete(checkpoint))
                     continue;
+                const auto& snapshot = *checkpoint.snapshot;
+                if (!mtp_hidden->data || snapshot.mtp_hidden_bytes != mtp_hidden->nbytes()) continue;
                 const bool exact = checkpoint.tokens == length;
-                if (exact && (!snapshot.logits_bytes || !allow_cached_logits)) continue;
+                if (exact && !state_only && !exact_logits(snapshot)) continue;
                 const auto spills = cuda_kv_pool_.spilled_pages(pages, checkpoint.tokens);
                 const bool live_append = append && checkpoint.tokens == common;
-                const size_t state_bytes = live_append ? 0 : ssm_bytes;
+                const size_t state_bytes = live_append ? 0 : snapshot.ssm_bytes + snapshot.qsa_bytes;
                 const size_t cow_bytes = !from_archive && !append && !exact && cuda_slots_.size() > 1 &&
                     checkpoint.tokens % kKvPageTokens != 0 ? page_bytes : 0;
-                const size_t logits_bytes = exact ? snapshot.logits_bytes : 0;
+                const size_t logits_bytes = exact && !state_only ? snapshot.logits_bytes : 0;
                 const bool host_snapshot = snapshot.on_host();
                 const double snap_pcie_gbps = hw.pcie_h2d_gbps > 0 ? hw.pcie_h2d_gbps : 12.0;
                 const double snap_pcie_latency_us = hw.pcie_h2d_gbps > 0 ? hw.pcie_latency_us : 15.0;
@@ -951,15 +1057,15 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
                 candidate.prefix = common;
                 candidate.snapshot.reset();
             }
-        } else if (gdn_empty) {
+        } else if (!needs_checkpoint(layout)) {
             candidate.prefix = image_prefix_boundary(images, std::min(common, length - !state_only));
         } else if (append && (common < length || state_only)) {
             candidate.prefix = common;
         } else {
             for (const auto& checkpoint : checkpoints) {
-                if (checkpoint.tokens > common || checkpoint.tokens <= candidate.prefix) continue;
+                if (!complete(checkpoint)) continue;
                 if (checkpoint.tokens == length && !state_only &&
-                    (!checkpoint.snapshot->logits_bytes || !allow_cached_logits)) continue;
+                    !exact_logits(*checkpoint.snapshot)) continue;
                 candidate.prefix = checkpoint.tokens;
                 candidate.snapshot = checkpoint.snapshot;
             }
@@ -978,14 +1084,13 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
         const auto& slot = cuda_slots_[i];
         if (!slot) continue;
         evaluate_candidate(i, false, slot->cached_tokens, slot->cached_images, slot->cached_fused, slot->last_used,
-                           slot->pages, slot->checkpoints, slot->mtp_kv_valid_len, slot->ssm_bytes,
-                           slot->gdn.empty());
+                           slot->pages, slot->checkpoints, slot->mtp_kv_valid_len, *slot);
     }
     if (archived_slot_) {
         const auto& base = *cuda_slots_[0];
         evaluate_candidate(0, true, archived_slot_->cached_tokens, archived_slot_->cached_images, archived_slot_->cached_fused,
                            archived_slot_->last_used, archived_slot_->pages, archived_slot_->checkpoints,
-                           archived_slot_->mtp_kv_valid_len, base.ssm_bytes, base.gdn.empty());
+                           archived_slot_->mtp_kv_valid_len, base);
     }
 
     if (!fixed_destination && !best.append && !best.from_archive && cuda_slots_.size() == 1 &&
@@ -1040,9 +1145,15 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     if (best.from_archive) {
         auto incoming = std::move(*archived_slot_);
         archived_slot_.reset();
-        const bool keep_active = secondary_cache_slot_enabled_ && cuda_slots_.size() == 1 &&
-            slot.cached_tokens.size() >= kProtectedPrefixTokens &&
-            archive_slot(ctx, slot, mtp_hidden != nullptr);
+        bool keep_active = false;
+        try {
+            keep_active = secondary_cache_slot_enabled_ && cuda_slots_.size() == 1 &&
+                slot.cached_tokens.size() >= kProtectedPrefixTokens &&
+                archive_slot(ctx, slot, mtp_hidden != nullptr);
+        } catch (...) {
+            archived_slot_ = std::move(incoming);
+            throw;
+        }
         if (!keep_active) cuda_kv_pool_.truncate(slot.pages, 0);
         forget_tokens();
         slot.last_used = ++slot_clock_;
@@ -1070,9 +1181,9 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
         const uint8_t* data = host ? best.snapshot->host_ptr() : best.snapshot->data.get();
         const cudaMemcpyKind kind = host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
         bool copied_from_host = false;
-        if (slot.ssm_bytes && !(best.append && prefix == best.common)) {
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(slot.gdn_data, data, slot.ssm_bytes, kind, ctx.stream()));
-            copied_from_host |= host;
+        if (!(best.append && prefix == best.common)) {
+            restore_checkpoint_state(ctx, slot, {prefix, best.snapshot});
+            copied_from_host = host && (best.snapshot->ssm_bytes || best.snapshot->qsa_bytes);
         }
         if (prefix == length && !state_only) {
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(logits.ptr(), data + slot.ssm_bytes,
@@ -1088,7 +1199,8 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     } else if (prefix == 0) {
         zero_cuda_gdn(ctx);
     }
-    return {prefix, !slot.gdn.empty() || mtp_hidden != nullptr};
+    rebuild_prefix_history(slot, std::span(prompt).first(prefix), images);
+    return {prefix, needs_checkpoint(slot) || mtp_hidden != nullptr};
 }
 
 CudaLoadSettings CudaSessionManager::load_settings() const {

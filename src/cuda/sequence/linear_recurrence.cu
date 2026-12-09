@@ -792,8 +792,13 @@ __global__ void k_gdn_verify_record(
         float y = 0.0f;
         if (active) {
             for (int i = 0; i < k_len; ++i) {
-                s_reg[i] += kk[i] * delta;
-                y += s_reg[i] * qq[i];
+                const float updated = s_reg[i] + kk[i] * delta;
+                // The current readout uses FP32, but the next token loads BF16.
+                y += updated * qq[i];
+                if constexpr (BF16)
+                    s_reg[i] = __bfloat162float(__float2bfloat16(updated));
+                else
+                    s_reg[i] = updated;
             }
         }
         if constexpr (K_TILES > 1) {
@@ -840,6 +845,8 @@ __global__ void k_gdn_replay_fold(StateT* __restrict__ ssm_state,
             // Decode rounds the decay before the rank-one update's FMA.
             const float decayed = __fmul_rn(acc, decay[t]);
             acc = fmaf(kcol[static_cast<int64_t>(t) * nk * dk], dcol[static_cast<int64_t>(t) * nv * dv], decayed);
+            if constexpr (std::is_same_v<StateT, __nv_bfloat16>)
+                acc = __bfloat162float(__float2bfloat16(acc));
         }
         S[i * dv + j] = static_cast<StateT>(acc);
     }

@@ -221,7 +221,7 @@ inline void test_qwen4exp_ops() {
                     v[i] = v[i] * inv * w;
                 }
                 const int half = rd >> 1;
-                const int pos = b * kQsaBlockTokens;
+                const int pos = b;
                 for (int p = 0; p < half; ++p) {
                     const double freq = std::pow(rope_theta, -2.0 * p / rd);
                     const double ang = static_cast<double>(pos) * freq;

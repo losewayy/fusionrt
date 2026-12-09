@@ -26,6 +26,33 @@ using model_io::LoadedModelRaw;
 
 #include "cuda_placement_arena.inc"
 
+namespace {
+
+size_t checked_host_mul(size_t count, size_t bytes) {
+    if (bytes && count > std::numeric_limits<size_t>::max() / bytes)
+        throw std::overflow_error("CUDA host byte count overflow");
+    return count * bytes;
+}
+
+size_t remaining_host_bytes(size_t available, size_t used) {
+    return available - std::min(available, used);
+}
+
+}  // namespace
+
+HostCacheBudget plan_cuda_host_cache_budget(size_t available, size_t total, size_t resident_weights,
+                                           size_t ram_reserve, size_t pin_headroom, bool readonly_mapped) {
+    constexpr size_t gib = size_t{1} << 30;
+    const size_t reserve = std::max({4 * gib, total / 100 * 15, ram_reserve});
+    const size_t spare = remaining_host_bytes(remaining_host_bytes(available, resident_weights), reserve);
+    const size_t cache = readonly_mapped ? std::min(spare / 4, 4 * gib) : std::min(spare / 2, 12 * gib);
+    const size_t pins = std::min({cache, spare / 4, pin_headroom});
+    const size_t kv = std::min(cache / 4 * 3, pins);
+    // KV pages must be pinned; recurrent checkpoints can use the remaining
+    // physical RAM even when the process has no page-locking headroom.
+    return {kv, cache - kv, pins - kv};
+}
+
 CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, int override_count,
     const CudaLoadSettings& settings, DType& dtype, bool owns_arena, size_t reclaim_bytes,
     MoePlacement& choice, bool* pack_native, fit_offload::Plan* fit, std::span<size_t> trunk_bytes,
@@ -214,7 +241,8 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         raw.tok_embeddings.is_file_backed();
     const bool offload_tok_emb = gather_tok_emb || (can_offload_tok_emb &&
         tok_emb_bytes <= pinned_headroom - std::min(pinned_headroom, cache_pins) &&
-        (query_host_available_memory_bytes() + reclaimable_raw_heap) >= (tok_emb_bytes + (size_t{4} << 30)));
+        fit_offload::add(query_host_available_memory_bytes(), reclaimable_raw_heap) >=
+            fit_offload::add(tok_emb_bytes, size_t{4} << 30));
     if (offload_tok_emb)
         std::clog << "MoE tok_embeddings " << (gather_tok_emb ? "mmap row upload" : "mapped-host offload")
                   << " bytes=" << tok_emb_bytes << '\n';
@@ -437,13 +465,24 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             .storage_rand4k_read_us = dev_profile.storage_rand4k_read_us,
         };
     };
-    const auto apply_host_budget = [&](size_t cpu_weight_bytes) {
+    const auto apply_host_budget = [&](size_t cpu_weight_bytes, bool readonly_mapped = false,
+                                       size_t expert_pins = 0) {
         if (!settings.adaptive_host_budget) return;
-        const size_t raw_avail = query_host_available_memory_bytes() + reclaimable_raw_heap;
+        const size_t total = query_host_total_memory_bytes();
+        const size_t raw_avail = fit_offload::add(query_host_available_memory_bytes(), reclaimable_raw_heap);
+        const size_t available = total ? std::min(raw_avail, total) : raw_avail;
         const size_t emb_host = offload_tok_emb && !gather_tok_emb ? tok_emb_bytes : 0;
-        const size_t effective_avail = raw_avail - std::min(raw_avail, emb_host);
-        const auto host = select_host_cache_budget(effective_avail,
-            query_host_total_memory_bytes(), cpu_weight_bytes + emb_host);
+        if (readonly_mapped)
+            expert_pins = checked_host_mul(CudaExpertCache::slot_count, CudaExpertCache::slot_bytes);
+        const auto pins = cuda_pinned_host_usage();
+        const size_t pending_pins = fit_offload::add(expert_pins, emb_host);
+        const size_t pin_spare = remaining_host_bytes(remaining_host_bytes(pins.limit_bytes, pins.reserved_bytes),
+                                                      pending_pins);
+        const size_t resident = fit_offload::add(fit_offload::add(cpu_weight_bytes, emb_host),
+            fit_offload::add(tier3_ram_lru_bytes, readonly_mapped ? expert_pins : 0));
+        const size_t reserve = checked_host_mul(static_cast<size_t>(std::max(0, raw.cfg.moe.ram_reserve_mib)),
+                                                size_t{1} << 20);
+        const auto host = plan_cuda_host_cache_budget(available, total, resident, reserve, pin_spare, readonly_mapped);
         host_kv_budget = host.kv_bytes;
         host_checkpoint_budget = host.checkpoint_bytes;
         host_commit.host_kv_bytes = host.kv_bytes;
@@ -635,9 +674,10 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         const auto& c = costs[i];
         if (!c.experts) continue;
         const int n = raw.cfg.gpu_experts[i];
-        expert_gpu += c.gpu_bytes(n);
-        expert_cpu += static_cast<size_t>(c.experts - n) *
-            std::accumulate(c.expert_tensor_bytes.begin(), c.expert_tensor_bytes.end(), size_t{0});
+        expert_gpu = fit_offload::add(expert_gpu, c.gpu_bytes(n));
+        const size_t unit = std::accumulate(c.expert_tensor_bytes.begin(), c.expert_tensor_bytes.end(),
+                                           size_t{0}, fit_offload::add);
+        expert_cpu = fit_offload::add(expert_cpu, checked_host_mul(static_cast<size_t>(c.experts - n), unit));
         experts_total += c.experts;
         experts_gpu += n;
         if (n == c.experts) {
@@ -648,7 +688,13 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     if (expert_gpu + window_pool > expert_budget) throw std::invalid_argument("Requested GPU expert placement needs " +
         std::to_string(expert_gpu + window_pool) + " bytes, but the expert budget is " + std::to_string(expert_budget));
     consider_native_panels(expert_budget - expert_gpu - window_pool);
-    apply_host_budget(all_fixed - fixed + expert_cpu);
+    const bool encoded_experts = std::ranges::any_of(raw.layers, [](const auto& l) { return bool(l.expert_store); });
+    const bool mapped_experts = (live_expert_budget || encoded_experts) &&
+        std::ranges::all_of(raw.layers, [](const auto& layer) {
+            return layer.router_w.bytes().empty() ||
+                layer.expert_store ||
+                ExpertStore::supports_mapped(layer.experts_gate_up, layer.experts_up, layer.experts_down);
+        });
     raw.cfg.moe.gpu_resident_experts = *std::max_element(raw.cfg.gpu_experts.begin(), raw.cfg.gpu_experts.end());
     std::clog << "MoE VRAM snapshot";
     log_memory();
@@ -677,13 +723,6 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     reported_windows = window_pool ? window_count : 0;
     ctx.attach_moe_window(make_cuda_moe_window(ctx, MoeWindowPlan{window_pool, window_count, window_layers}));
     CudaPlacementReport report = make_report(expert_gpu + window_pool, experts_total, experts_gpu);
-    const bool encoded_experts = std::ranges::any_of(raw.layers, [](const auto& l) { return bool(l.expert_store); });
-    const bool mapped_experts = (live_expert_budget || encoded_experts) &&
-        std::ranges::all_of(raw.layers, [](const auto& layer) {
-            return layer.router_w.bytes().empty() ||
-                layer.expert_store ||
-                ExpertStore::supports_mapped(layer.experts_gate_up, layer.experts_up, layer.experts_down);
-        });
     if (encoded_experts && !mapped_experts)
         throw std::runtime_error("A composite expert checkpoint needs immutable backing for all routed layers");
     int trunk_experts_gpu = 0;
@@ -701,6 +740,11 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             offload_tok_emb ? tok_emb_bytes : 0, report);
     }
     const bool readonly_cache = encoded_experts || (mapped_experts && arena_cross_layer && built_arena);
+    const size_t host_experts = readonly_cache ? 0 : std::max(expert_cpu,
+        fit_offload::add(report.l2_pinned_bytes, report.l2_pageable_bytes));
+    apply_host_budget(fit_offload::add(all_fixed - fixed, host_experts), readonly_cache, report.l2_pinned_bytes);
+    report.host_kv_budget_bytes = host_kv_budget;
+    report.host_checkpoint_budget_bytes = host_checkpoint_budget;
     return {{kv_bytes, budget.graph_bytes, host_commit.host_kv_bytes, host_commit.host_checkpoint_bytes,
              host_commit.host_pinned_bytes}, std::move(report), std::move(built_arena), offload_tok_emb,
              readonly_cache, gather_tok_emb, static_cast<bool>(fprof_prior_arena)};

@@ -19,6 +19,7 @@ struct Qwen4ExpReplay {
     std::vector<Tensor> qsa_raw_k;   // per QSA layer: [max_rows, idx_dim] F32
     std::vector<int32_t> tokens;     // tokens passed to the last verify call
     int start_pos = 0;
+    cuda_ops::CudaMultimodalRope mrope{};
 
     Qwen4ExpReplay(CudaContext& ctx, const CudaModelWeights& weights, int max_rows);
 
@@ -128,14 +129,16 @@ void execute_qwen4exp_trunk_cuda(
     GdnReplay* gdn_replay = nullptr, Qwen4ExpReplay* q4_replay = nullptr,
     LayerTrace* layer_trace = nullptr, bool use_graph = false, bool reuse_embedding_scratch = false,
     const int* pos_dev = nullptr, const int* kv_len_dev = nullptr,
-    const CudaSessionManager* verify_sessions = nullptr, int verify_kv_end = 0);
+    const CudaSessionManager* verify_sessions = nullptr, int verify_kv_end = 0,
+    const int32_t* mrope_positions = nullptr, int rope_offset = 0);
 
 // Populates KV cache and QSA indexer K cache for verified Qwen4Exp MTP rows (blk.num_layers).
 // `seed` has shape [rows, hc * H] (or [rows - 1, hc * H] when zero_first is true).
 void append_qwen4exp_mtp_kv_rows_cuda(
     CudaContext& ctx, const CudaModelWeights& weights, CudaQwen4ExpState& q4_state,
     const std::vector<CudaKvView>& kv_states, const Tensor& ids, const float* seed,
-    int position, int rows, bool zero_first, bool use_fused, std::span<const int32_t> host_tokens);
+    int position, int rows, bool zero_first, bool use_fused, std::span<const int32_t> host_tokens,
+    const int32_t* mrope_positions = nullptr, int rope_offset = 0);
 
 // Runs one Qwen4Exp MTP draft step (blk.num_layers): projects (token, seed [1, hc*H]),
 // runs HC-QSA + HC-MoE, writes updated res_hc [1, hc*H] into next_hidden_out, and writes
@@ -144,7 +147,8 @@ void execute_qwen4exp_mtp_step_cuda(
     CudaContext& ctx, const CudaModelWeights& weights, CudaQwen4ExpState& q4_state,
     const std::vector<CudaKvView>& kv_states, const Tensor& tok_id_dev,
     const float* seed_hc, float* next_hidden_out, Tensor& logits_buf,
-    int position, int32_t host_token, bool use_draft_hidden, bool use_fused, bool use_graph = false);
+    int position, int32_t host_token, bool use_draft_hidden, bool use_fused, bool use_graph = false,
+    int rope_offset = 0);
 
 }  // namespace fusionrt
 #endif

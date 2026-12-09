@@ -4,9 +4,174 @@
 #include "../src/models/cuda_graph_prefix.h"
 #include "../src/models/cuda_memory_budget.h"
 #include "../src/models/cuda_session.h"
+#include "../src/models/cuda_weights.h"
+#include "../src/cuda/sequence/qsa_attention.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace fusionrt {
+HostCacheBudget plan_cuda_host_cache_budget(size_t, size_t, size_t, size_t, size_t, bool);
+
+struct CudaSessionStateTestAccess {
+    static void test_qwen4_checkpoints(CudaContext& ctx) {
+        constexpr int kDim = 8;
+        constexpr auto state_only = CudaSessionManager::PrefixOutput::state_only;
+        HybridModelConfig cfg;
+        auto& q4 = cfg.qwen4exp;
+        q4.residual_streams = 2;
+        q4.hc_low_rank = 1;
+        q4.qsa_block_tokens = 4;
+        q4.indexer_key_length = kDim;
+        q4.ple_head_dim = 1;
+        q4.ple_ngram_size = 3;
+        q4.ple_layers = {0};
+        q4.ngram_table_path = "synthetic-ple";
+        CudaModelWeights weights(cfg);
+        CudaSessionManager sessions(weights, [] {});
+        sessions.checkpoint_vram_reserve_override_ = std::numeric_limits<size_t>::max();
+        sessions.host_pinned_budget_bytes_ = 0;
+        sessions.set_num_slots(2);
+        auto make_slot = [&] {
+            auto slot = std::make_unique<CudaSessionManager::CudaSession>();
+            slot->storage.init(4096);
+            slot->kv.push_back(make_cuda_kv_view(slot->storage, DType::F16, 512, 1, kDim));
+            auto& state = slot->qwen4exp;
+            state.ple_conv_state = slot->storage.alloc_tensor({2, 4}, DType::F32);
+            slot->gdn_data = state.ple_conv_state.ptr();
+            slot->ssm_bytes = state.ple_conv_state.nbytes();
+            state.qsa.resize(1);
+            auto& index = state.qsa.front();
+            index.pooled_k = slot->storage.alloc_tensor({8, kDim}, DType::F32);
+            index.raw_tail_k = slot->storage.alloc_tensor({4, kDim}, DType::F32);
+            index.tail_positions = slot->storage.alloc_tensor({4}, DType::I32);
+            return slot;
+        };
+        for (auto& slot : sessions.cuda_slots_) slot = make_slot();
+
+        const std::vector<int32_t> prompt{1, 2, 3, 4, 5, 6, 7, 8, 9};
+        const std::array images{CudaPrefixImage{4, 8, 2, 2, false, 17}};
+        auto longer = prompt;
+        longer.insert(longer.end(), {10, 11, 12});
+        std::mt19937_64 rng(79);
+        auto pooled = test::rand_f32({8, kDim}, rng, 1.f);
+        auto tail = test::rand_f32({4, kDim}, rng, 1.f);
+        auto conv = test::rand_f32({2, 4}, rng, 1.f);
+        auto coordinates = HostTensor::create({4}, DType::I32);
+        std::fill_n(coordinates.data<int32_t>(), 4, 6);
+        auto& source = sessions.active();
+        auto& index = source.qwen4exp.qsa.front();
+        ctx.upload_into(pooled, index.pooled_k);
+        ctx.upload_into(tail, index.raw_tail_k);
+        ctx.upload_into(coordinates, index.tail_positions);
+        ctx.upload_into(conv, source.qwen4exp.ple_conv_state);
+        index.tail_rope = {2, 0, true};
+        source.qwen4exp.committed_tokens = 9;
+        sessions.cuda_kv_pool_.ensure(ctx, source.kv, source.pages, 0, 9);
+        sessions.retain_tokens(prompt, true, images);
+        sessions.save_cuda_checkpoint(ctx, 9, nullptr);
+        const size_t qsa_bytes = 3 * kDim * sizeof(float) + coordinates.bytes().size();
+        if (source.checkpoints.size() != 1 || !source.checkpoints.front().snapshot->on_host() ||
+            source.checkpoints.front().snapshot->qsa_bytes != qsa_bytes ||
+            sessions.cache_memory().host_ssm_bytes != source.ssm_bytes + qsa_bytes +
+                sizeof(CudaQsaIndexerState::TailRope))
+            throw std::runtime_error("Qwen4 snapshot must store only sealed pools, live tail and tail coordinates");
+        const auto original = source.checkpoints.front().snapshot;
+        sessions.host_checkpoint_budget_bytes_ = original->total_bytes();
+        sessions.save_cuda_checkpoint(ctx, 9, nullptr);
+        if (source.checkpoints.size() != 1 || source.checkpoints.front().snapshot != original)
+            throw std::runtime_error("Host checkpoint replacement over budget must preserve the last usable state");
+
+        const auto verify_state = [&] {
+            ctx.synchronize();
+            const auto& state = sessions.qwen4exp_state();
+            const auto& saved = state.qsa.front();
+            if (state.ple_prev_tokens != std::vector<int32_t>{8, 9} || state.rope_offset != -2 ||
+                saved.tail_rope.block != 2 || !saved.tail_rope.explicit_positions ||
+                !std::ranges::equal(ctx.download(saved.pooled_k).bytes().first(2 * kDim * sizeof(float)),
+                                    pooled.bytes().first(2 * kDim * sizeof(float))) ||
+                !std::ranges::equal(ctx.download(saved.raw_tail_k).bytes().first(kDim * sizeof(float)),
+                                    tail.bytes().first(kDim * sizeof(float))) ||
+                !std::ranges::equal(ctx.download(saved.tail_positions).bytes(), coordinates.bytes()) ||
+                !std::ranges::equal(ctx.download(state.ple_conv_state).bytes(), conv.bytes()))
+                throw std::runtime_error("Qwen4 prefix restore lost QSA state, PLE history or the RoPE offset");
+        };
+        source.qwen4exp.ple_prev_tokens = {63};
+        if (sessions.prepare_prefix(ctx, longer, true, state_only, {}, nullptr, false, images).length != 9)
+            throw std::runtime_error("Qwen4 complete live prefix should append without recomputing");
+        verify_state();
+        auto damage_state = [&] {
+            sessions.zero_cuda_gdn(ctx);
+            auto& state = sessions.qwen4exp_state();
+            const auto& all_pools = state.qsa.front().pooled_k;
+            FUSIONRT_CUDA_CHECK(cudaMemsetAsync(all_pools.ptr(), 0, all_pools.nbytes(), ctx.stream()));
+            state.committed_tokens = 12;
+        };
+        damage_state();
+        sessions.retain_tokens(longer, true, images);
+        if (sessions.prepare_prefix(ctx, prompt, true, state_only, {}, nullptr, true, images).length != 9)
+            throw std::runtime_error("Qwen4 same-slot shortening must restore a checkpoint");
+        verify_state();
+        sessions.retain_tokens(prompt, true, images);
+        sessions.select_slot(1);
+        if (sessions.prepare_prefix(ctx, longer, true, state_only, {}, nullptr, true, images).length != 9)
+            throw std::runtime_error("Qwen4 fixed destination must restore state from another slot");
+        verify_state();
+        damage_state();
+        if (!sessions.rollback_to_prefix(ctx, longer, 10, true, images))
+            throw std::runtime_error("Cancelled Qwen4 request must roll back to a complete checkpoint");
+        verify_state();
+
+        sessions.set_num_slots(1);
+        const auto slab_bytes = sessions.cuda_kv_pool_.bytes();
+        sessions.set_kv_host_budget_bytes(slab_bytes);
+        if (!slab_bytes || !sessions.archive_slot(ctx, source, false))
+            throw std::runtime_error("Expected the first Qwen4 archive to spill one KV page");
+        const auto page_bytes = sessions.cuda_kv_pool_.host_bytes();
+        if (!page_bytes)
+            throw std::runtime_error("Expected the first Qwen4 archive to occupy host KV bytes");
+        sessions.set_kv_host_budget_bytes(page_bytes);
+        sessions.cuda_kv_pool_.ensure(ctx, source.kv, source.pages, 0, 9);
+        std::vector<int32_t> background(9, 42);
+        sessions.retain_tokens(background, true);
+        // Give the replacement a complete synthetic snapshot, but not room for
+        // its pinned KV page while the old archive is still resident.
+        source.checkpoints.push_back({9, original});
+        if (sessions.archive_slot(ctx, source, false) || !sessions.archived_slot_ ||
+            sessions.archived_slot_->cached_tokens != prompt ||
+            sessions.archived_slot_->checkpoints.front().snapshot != original ||
+            sessions.cuda_kv_pool_.host_bytes() != page_bytes)
+            throw std::runtime_error("Failed archive replacement destroyed the old KV/checkpoint pair");
+        if (sessions.prepare_prefix(ctx, prompt, true, state_only, {}, nullptr, false, images).length != 9)
+            throw std::runtime_error("Qwen4 archived KV and checkpoint must remain reusable");
+        verify_state();
+
+        auto device_checkpoint = std::make_shared<CudaSessionManager::GdnSnapshot>();
+        device_checkpoint->ssm_bytes = original->ssm_bytes;
+        device_checkpoint->qsa_bytes = original->qsa_bytes;
+        device_checkpoint->qsa_tail_rope = original->qsa_tail_rope;
+        uint8_t* device_data = nullptr;
+        FUSIONRT_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_data), device_checkpoint->payload_bytes()));
+        device_checkpoint->data.reset(device_data);
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(device_data, original->host_ptr(), original->payload_bytes(),
+                                            cudaMemcpyHostToDevice, ctx.stream()));
+        source.checkpoints = {{9, device_checkpoint}};
+        sessions.retain_tokens(prompt, true, images);
+        sessions.host_checkpoint_budget_bytes_ = device_checkpoint->total_bytes() - 1;
+        sessions.sleep_idle(ctx, {});
+        if (source.checkpoints.size() != 1 || source.checkpoints.front().snapshot != device_checkpoint ||
+            sessions.cache_memory().host_ssm_bytes != 0)
+            throw std::runtime_error("Sleep must obey the runtime host ceiling without discarding the last checkpoint");
+
+        damage_state();
+        sessions.retain_tokens(longer, true, images);
+        auto incomplete = std::make_shared<CudaSessionManager::GdnSnapshot>();
+        incomplete->ssm_bytes = source.ssm_bytes;
+        source.checkpoints = {{9, incomplete}};
+        if (sessions.prepare_prefix(ctx, prompt, true, state_only, {}, nullptr, false, images).length != 0)
+            throw std::runtime_error("An incomplete Qwen4 snapshot must not count as a prefix hit");
+        sessions.release_cuda_sessions();
+    }
+};
+
 decltype(CudaKvPool::allocate_)& CudaReviewTestAccess::allocator(FusionModel& model) {
     return model.sessions_->cuda_kv_pool_.allocate_;
 }
@@ -25,6 +190,67 @@ namespace fusionrt::test {
 
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace {
+
+void test_cuda_host_checkpoint_budget() {
+    constexpr size_t gib = size_t{1} << 30, mib = size_t{1} << 20;
+    for (const bool readonly : {false, true}) {
+        for (const auto available : {6 * gib, 12 * gib}) {
+            const auto capped = plan_cuda_host_cache_budget(available, 32 * gib, 2 * gib, 8 * gib, 64 * mib, readonly);
+            const auto spare = available > 10 * gib ? available - 10 * gib : 0;
+            if (capped.kv_bytes + capped.checkpoint_bytes > spare ||
+                capped.kv_bytes + capped.pinned_bytes > 64 * mib ||
+                (spare == 0 && capped.checkpoint_bytes != 0) ||
+                (spare > 0 && (capped.kv_bytes != 64 * mib || capped.checkpoint_bytes == 0)))
+                throw std::runtime_error("CUDA host placement exceeded physical RAM, reserve or available pins");
+        }
+        const auto pageable = plan_cuda_host_cache_budget(12 * gib, 32 * gib, 2 * gib, 8 * gib, 0, readonly);
+        if (pageable.kv_bytes || pageable.pinned_bytes || !pageable.checkpoint_bytes)
+            throw std::runtime_error("Pageable CUDA checkpoints must not compete for the pinned KV budget");
+    }
+}
+
+void test_qsa_pool_positions(CudaContext& ctx) {
+    using namespace cuda_ops;
+    constexpr int dim = 8, blocks = 3, offset = 2, rows = blocks * kQsaBlockTokens;
+    constexpr float theta = 10000.f, eps = 1e-6f;
+    const auto rewind = ctx.scratch_arena().scoped_rewind();
+    std::mt19937_64 rng(80);
+    const auto raw = ctx.upload(test::rand_f32({rows, dim}, rng, 1.f), false);
+    auto coords = HostTensor::create({rows, 4}, DType::I32);
+    for (int row = 0; row < rows; ++row) {
+        const int pos = offset * kQsaBlockTokens + row;
+        auto* p = coords.data<int32_t>() + row * 4;
+        p[0] = pos + 1;
+        p[1] = pos + 8;
+        p[2] = pos + 12;
+        p[3] = pos + 16;
+    }
+    const auto positions = ctx.upload(coords, false);
+    auto& arena = ctx.scratch_arena();
+    const auto batch = arena.alloc_tensor({blocks, dim}, DType::F32);
+    const auto scalar = arena.alloc_tensor({blocks + offset, dim}, DType::F32);
+    const auto tail = arena.alloc_tensor({kQsaBlockTokens, dim}, DType::F32);
+    const auto group = arena.alloc_tensor({4}, DType::I32);
+    const auto stream = ctx.stream();
+    for (const bool multimodal : {false, true}) {
+        const auto* pos = multimodal ? positions.ptr<int32_t>() : nullptr;
+        const CudaMultimodalRope pending{pos, 0, 1, 1, 1};
+        // Batch starts two rows into the first group; use its saved first row,
+        // then take the first row of each later group from the current chunk.
+        qsa_pool_index_keys_f32(raw.ptr<float>(), batch.ptr<float>(), nullptr, blocks, dim, dim,
+            eps, false, theta, offset, stream, {pos ? pos + 8 : nullptr, 0, 1, 1, 1}, 2, pending);
+        for (int row = 0; row < rows; ++row) {
+            qsa_append_and_pool_m1_f32(raw.ptr<float>() + row * dim, scalar.ptr<float>(), tail.ptr<float>(),
+                nullptr, nullptr, offset * kQsaBlockTokens + row, kQsaBlockTokens, dim, dim, eps, false, theta,
+                stream, {pos ? pos + row * 4 : nullptr, 0, 1, 1, 1}, pos ? group.ptr<int32_t>() : nullptr);
+        }
+        const auto a = ctx.download(batch);
+        const auto b = ctx.download(scalar.slice_dim0(offset, blocks));
+        expect_close(std::vector<float>(a.data<float>(), a.data<float>() + blocks * dim),
+            std::vector<double>(b.data<float>(), b.data<float>() + blocks * dim),
+            1e-6, 1e-6, multimodal ? "QSA MRoPE cross-chunk pooling" : "QSA text block positions");
+    }
+}
 
 double fixture_profile_limit(CudaContext& ctx, size_t planned_bytes, size_t reclaimable = 0) {
     ctx.synchronize();
@@ -341,6 +567,9 @@ void test_wave3() {
 void test_cuda_session_slots() {
     std::cout << "Testing CUDA session slots, KV sharing, GDN checkpoints and LRU...\n";
     CudaContext ctx(0, 48, 48);
+    test_cuda_host_checkpoint_budget();
+    test_qsa_pool_positions(ctx);
+    CudaSessionStateTestAccess::test_qwen4_checkpoints(ctx);
     ctx.set_kv_dtype(DType::Q8_0);
     HybridModelConfig cfg;
     cfg.num_layers = 2;

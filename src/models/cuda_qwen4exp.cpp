@@ -20,6 +20,7 @@
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
+#include <utility>
 
 namespace fusionrt {
 namespace {
@@ -70,7 +71,8 @@ void advance_ple_conv_state(CudaContext& ctx, Tensor& conv_state, const float* n
 void update_qsa_indexer_cache(CudaContext& ctx, CudaQsaIndexerState& qs,
                               const float* k_raw, const Tensor& k_norm,
                               int M, int start_pos, int block_tokens, int idx_dim,
-                              int rot_dim, float eps, float rope_theta, bool update_tail) {
+                              int rot_dim, float eps, float rope_theta, bool update_tail,
+                              cuda_ops::CudaMultimodalRope mrope) {
     if (M <= 0 || block_tokens <= 0 || !qs.pooled_k.data) return;
     const auto stream = ctx.stream();
     auto rewind = ctx.scratch_arena().scoped_rewind();
@@ -95,10 +97,15 @@ void update_qsa_indexer_cache(CudaContext& ctx, CudaQsaIndexerState& qs,
         raw_src = assembled.ptr<float>();
     }
     if (new_blocks > 0) {
+        auto pending = mrope;
+        const bool has_pending_rope = tail_len && qs.tail_rope.block == block_offset;
+        pending.positions = has_pending_rope && qs.tail_rope.explicit_positions
+            ? qs.tail_positions.ptr<int32_t>() : nullptr;
+        pending.offset = has_pending_rope ? qs.tail_rope.offset : 0;
         float* dst_pool = qs.pooled_k.ptr<float>() + static_cast<size_t>(block_offset) * idx_dim;
         cuda_ops::qsa_pool_index_keys_f32(
             raw_src, dst_pool, k_norm.ptr<float>(), new_blocks, idx_dim, rot_dim,
-            eps, /*offset_norm=*/false, rope_theta, block_offset, stream);
+            eps, /*offset_norm=*/false, rope_theta, block_offset, stream, mrope, tail_len, pending);
     }
     if (update_tail && new_tail > 0) {
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
@@ -106,6 +113,19 @@ void update_qsa_indexer_cache(CudaContext& ctx, CudaQsaIndexerState& qs,
             raw_src + static_cast<size_t>(new_blocks) * block_tokens * idx_dim,
             static_cast<size_t>(new_tail) * idx_dim * sizeof(float),
             cudaMemcpyDeviceToDevice, stream));
+        if (new_blocks > 0 || tail_len == 0) {
+            qs.tail_rope = {};
+            if (mrope.positions || mrope.offset) {
+                qs.tail_rope = {block_offset + new_blocks, mrope.offset, mrope.positions != nullptr};
+                if (mrope.positions) {
+                    const int row = new_blocks * block_tokens - tail_len;
+                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(qs.tail_positions.ptr(),
+                        mrope.positions + 4 * row, qs.tail_positions.nbytes(), cudaMemcpyDeviceToDevice, stream));
+                }
+            }
+        }
+    } else if (update_tail) {
+        qs.tail_rope = {};
     }
 }
 
@@ -403,7 +423,9 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
                    const Qwen4ExpConfig& q4, const CudaKvView& kv_state, CudaQwen4ExpState& q4_state,
                    const float* attn_in, float* attn_out, int M, int start_pos,
                    bool use_fused, bool verify, Qwen4ExpReplay* q4_replay,
-                   const int* pos_dev = nullptr, const int* kv_len_dev = nullptr, int qsa_cap = 0) {
+                   const int* pos_dev = nullptr, const int* kv_len_dev = nullptr, int qsa_cap = 0,
+                   const int32_t* mrope_positions = nullptr, int rope_offset = 0,
+                   CudaQsaIndexerState* indexer_state = nullptr) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const auto& c = L.cfg;
@@ -418,6 +440,8 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
     const int block_tokens = q4l.qsa_compress_ratio > 0 ? q4l.qsa_compress_ratio : q4.qsa_block_tokens;
     const int idx_h = q4.indexer_head_count;
     const int idx_d = q4.indexer_key_length;
+    const cuda_ops::CudaMultimodalRope mrope{mrope_positions, rope_offset,
+        c.mrope_sections[0], c.mrope_sections[1], c.mrope_sections[2]};
     const bool qsa_graph = (M == 1 && pos_dev != nullptr && kv_len_dev != nullptr && !q4_replay);
     const int max_q_pos = start_pos + M - 1;
     const bool use_sparse = has_indexer && block_tokens > 0 && q4.qsa_top_k > 0 &&
@@ -478,7 +502,7 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
         }
     });
     if (has_indexer) {
-        auto& qs = q4_state.qsa[static_cast<size_t>(q4l.qsa_index)];
+        auto& qs = indexer_state ? *indexer_state : q4_state.qsa[static_cast<size_t>(q4l.qsa_index)];
         if (qsa_graph && qs.pooled_k.data && qs.raw_tail_k.data) {
             cuda_ops::qsa_append_and_pool_m1_f32(
                 k_idx_raw.ptr<float>(), qs.pooled_k.ptr<float>(), qs.raw_tail_k.ptr<float>(),
@@ -494,7 +518,7 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
             update_qsa_indexer_cache(ctx, qs,
                                      k_idx_raw.ptr<float>(), q4l.indexer_k_norm, M, start_pos,
                                      block_tokens, idx_d, rot_dim, c.rms_norm_eps, c.rope_theta,
-                                     /*update_tail=*/q4_replay == nullptr);
+                                     /*update_tail=*/q4_replay == nullptr, mrope);
         }
     }
 
@@ -510,7 +534,6 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
         q_stride = q_dim;
     }
 
-    const cuda_ops::CudaMultimodalRope mrope{nullptr, 0, c.mrope_sections[0], c.mrope_sections[1], c.mrope_sections[2]};
     cuda_ops::batched_qk_norm_rope_kv_append_f32(
         q_p, k_p, v_p, L.q_norm_w.ptr<float>(), L.k_norm_w.ptr<float>(),
         nullptr, nullptr, M, nq, nkv, hd, rot_dim, start_pos, c.max_seq_len,
@@ -527,7 +550,7 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
             }
             cuda_ops::qsa_norm_rope_q_f32(q_idx.ptr<float>(), q4l.indexer_q_norm.ptr<float>(),
                                           M, idx_h, idx_d, rot_dim, c.rms_norm_eps, c.rope_theta, start_pos, stream,
-                                          qsa_graph ? pos_dev : nullptr);
+                                          qsa_graph ? pos_dev : nullptr, mrope);
             const int total_blocks = qsa_graph && qsa_cap > 0 ? qsa_cap : ((start_pos + M) / block_tokens);
             const float idx_scale = 1.0f / std::sqrt(static_cast<float>(idx_d));
             qsa_indexer_topk_tiled(
@@ -672,8 +695,9 @@ void Qwen4ExpReplay::fold(CudaContext& ctx, const CudaModelWeights& weights,
                                  qsa_raw_k[static_cast<size_t>(q4l.qsa_index)].ptr<float>(),
                                  q4l.indexer_k_norm, columns, start_pos, block_tokens,
                                  q4.indexer_key_length, rot_dim, cfg.dense.rms_norm_eps,
-                                 cfg.dense.rope_theta, /*update_tail=*/true);
+                                 cfg.dense.rope_theta, /*update_tail=*/true, mrope);
     }
+    state.committed_tokens = start_pos + columns;
 }
 
 void execute_qwen4exp_trunk_cuda(
@@ -685,7 +709,8 @@ void execute_qwen4exp_trunk_cuda(
     GdnReplay* gdn_replay, Qwen4ExpReplay* q4_replay,
     LayerTrace* layer_trace, bool use_graph, bool reuse_embedding_scratch,
     const int* pos_dev, const int* kv_len_dev,
-    const CudaSessionManager* verify_sessions, int verify_kv_end) {
+    const CudaSessionManager* verify_sessions, int verify_kv_end,
+    const int32_t* mrope_positions, int rope_offset) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const auto& cfg = weights.config();
@@ -696,6 +721,10 @@ void execute_qwen4exp_trunk_cuda(
     const int hc_dim = hc * H;
     const int hc_lr = q4.hc_low_rank;
     const float eps = cfg.dense.rms_norm_eps;
+    if (q4_replay) {
+        q4_replay->mrope = {mrope_positions, rope_offset,
+            cfg.dense.mrope_sections[0], cfg.dense.mrope_sections[1], cfg.dense.mrope_sections[2]};
+    }
 
     // 1. Lookup PLE n-gram embeddings on CPU/SSD pager and upload [M, ple_in_dim]
     auto& dp = decode_step_prof();
@@ -824,7 +853,11 @@ void execute_qwen4exp_trunk_cuda(
 
     // Cap verify CUDA Graph caches at M <= 4 to avoid WDDM VRAM overcommitment from
     // hundreds of unused wide-batch graph instances.
-    const bool can_graph = use_graph && M >= 1 && M <= 4 && !layer_trace && !ctx.moe_route_trace && !step_prof;
+    const bool pending_mrope = !q4_state.qsa.empty() && q4_state.qsa.front().tail_rope.block >= 0 &&
+        start_pos % q4.qsa_block_tokens != 0 &&
+        q4_state.qsa.front().tail_rope.block == start_pos / q4.qsa_block_tokens;
+    const bool can_graph = use_graph && !mrope_positions && !rope_offset && !pending_mrope &&
+        M >= 1 && M <= 4 && !layer_trace && !ctx.moe_route_trace && !step_prof;
     const bool qsa_in_graph = (M == 1 && pos_dev != nullptr && kv_len_dev != nullptr &&
                                !verify && !q4_replay && !gdn_replay);
     bool qsa_sparse_any = false;
@@ -1005,7 +1038,7 @@ void execute_qwen4exp_trunk_cuda(
                     } else {
                         run_qwen4_qsa(ctx, dense_layers[q4l.sub_index], q4l, q4, kv_states[q4l.sub_index], q4_state,
                                       mixed.ptr<float>(), block_out.ptr<float>(), M, start_pos, use_fused, verify,
-                                      q4_replay, pos_dev, kv_len_dev, gc->key.qsa_cap);
+                                      q4_replay, pos_dev, kv_len_dev, gc->key.qsa_cap, mrope_positions, rope_offset);
                     }
                     emit_post_attn_moe(il);
                 }
@@ -1040,7 +1073,8 @@ void execute_qwen4exp_trunk_cuda(
             if (next_qsa < cfg.num_layers) {
                 const auto& q4l = q4w.layers[static_cast<size_t>(next_qsa)];
                 run_qwen4_qsa(ctx, dense_layers[q4l.sub_index], q4l, q4, kv_states[q4l.sub_index], q4_state,
-                              mixed.ptr<float>(), block_out.ptr<float>(), M, start_pos, use_fused, verify, q4_replay);
+                              mixed.ptr<float>(), block_out.ptr<float>(), M, start_pos, use_fused, verify, q4_replay,
+                              nullptr, nullptr, 0, mrope_positions, rope_offset);
             }
         }
         return;
@@ -1128,7 +1162,8 @@ void execute_qwen4exp_trunk_cuda(
                     FUSIONRT_CUDA_CHECK(cudaEventRecord(le->qsa_a, stream));
                 }
                 run_qwen4_qsa(ctx, dense_layers[q4l.sub_index], q4l, q4, kv_states[q4l.sub_index], q4_state,
-                              mixed.ptr<float>(), block_out.ptr<float>(), M, start_pos, use_fused, verify, q4_replay);
+                              mixed.ptr<float>(), block_out.ptr<float>(), M, start_pos, use_fused, verify, q4_replay,
+                              nullptr, nullptr, 0, mrope_positions, rope_offset);
                 if (le) {
                     FUSIONRT_CUDA_CHECK(cudaEventRecord(le->qsa_b, stream));
                     FUSIONRT_CUDA_CHECK(cudaEventRecord(le->post_a, stream));
@@ -1200,7 +1235,8 @@ void execute_qwen4exp_trunk_cuda(
                 }
                 pp_run(pp.qsa_ms, [&]() {
                     run_qwen4_qsa(ctx, dense_layers[q4l.sub_index], q4l, q4, kv_states[q4l.sub_index], q4_state,
-                                  sub_mixed, block_out.ptr<float>(), sm, start_pos + sub, use_fused, verify, q4_replay);
+                                  sub_mixed, block_out.ptr<float>(), sm, start_pos + sub, use_fused, verify, q4_replay,
+                                  nullptr, nullptr, 0, mrope_positions ? mrope_positions + 4 * sub : nullptr, rope_offset);
                 });
                 if (le) {
                     FUSIONRT_CUDA_CHECK(cudaEventRecord(le->qsa_b, stream));
@@ -1306,7 +1342,8 @@ void execute_qwen4exp_trunk_cuda(
 void append_qwen4exp_mtp_kv_rows_cuda(
     CudaContext& ctx, const CudaModelWeights& weights, CudaQwen4ExpState& q4_state,
     const std::vector<CudaKvView>& kv_states, const Tensor& ids, const float* seed,
-    int position, int rows, bool zero_first, bool use_fused, std::span<const int32_t> host_tokens) {
+    int position, int rows, bool zero_first, bool use_fused, std::span<const int32_t> host_tokens,
+    const int32_t* mrope_positions, int rope_offset) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const auto& cfg = weights.config();
@@ -1334,6 +1371,8 @@ void append_qwen4exp_mtp_kv_rows_cuda(
             : (seed + static_cast<size_t>(off) * hc_dim);
         const bool sub_zero_first = zero_first && (off == 0);
         const int sub_pos = position + off;
+        const cuda_ops::CudaMultimodalRope mrope{mrope_positions ? mrope_positions + 4 * off : nullptr,
+            rope_offset, d.mrope_sections[0], d.mrope_sections[1], d.mrope_sections[2]};
 
         auto res_hc = cuda_scratch(ctx, {cr, hc_dim});
         Tensor embedding_rows;
@@ -1357,14 +1396,13 @@ void append_qwen4exp_mtp_kv_rows_cuda(
             dispatch_linear(ctx, mixed.ptr<float>(), q4l.indexer_k_proj, k_idx_raw.ptr<float>(), cr, idx_d, H, use_fused);
             update_qsa_indexer_cache(ctx, q4_state.qsa[static_cast<size_t>(q4l.qsa_index)],
                                      k_idx_raw.ptr<float>(), q4l.indexer_k_norm, cr, sub_pos,
-                                     block_tokens, idx_d, rot_dim, eps, d.rope_theta, /*update_tail=*/true);
+                                     block_tokens, idx_d, rot_dim, eps, d.rope_theta, /*update_tail=*/true, mrope);
         }
 
         auto key = cuda_scratch(ctx, {cr, K});
         auto value = cuda_scratch(ctx, {cr, K});
         dispatch_linear(ctx, mixed.ptr<float>(), layer.k_proj, key.ptr<float>(), cr, K, H, use_fused);
         dispatch_linear(ctx, mixed.ptr<float>(), layer.v_proj, value.ptr<float>(), cr, K, H, use_fused);
-        const cuda_ops::CudaMultimodalRope mrope{nullptr, 0, d.mrope_sections[0], d.mrope_sections[1], d.mrope_sections[2]};
         cuda_ops::fused_bias_qk_norm_rope_kv_append_f32(
             nullptr, key.ptr<float>(), value.ptr<float>(),
             nullptr, layer.k_norm_w.ptr<float>(), nullptr, layer.k_bias.ptr<float>(), layer.v_bias.ptr<float>(),
@@ -1378,7 +1416,7 @@ void execute_qwen4exp_mtp_step_cuda(
     CudaContext& ctx, const CudaModelWeights& weights, CudaQwen4ExpState& q4_state,
     const std::vector<CudaKvView>& kv_states, const Tensor& tok_id_dev,
     const float* seed_hc, float* next_hidden_out, Tensor& logits_buf,
-    int position, int32_t host_token, bool use_draft_hidden, bool use_fused, bool use_graph) {
+    int position, int32_t host_token, bool use_draft_hidden, bool use_fused, bool use_graph, int rope_offset) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const auto& cfg = weights.config();
@@ -1409,7 +1447,7 @@ void execute_qwen4exp_mtp_step_cuda(
     }
 
     Qwen4ExpMtpGraphCache* gc = nullptr;
-    if (use_graph) {
+    if (use_graph && !rope_offset) {
         if (!q4_state.mtp_graph_cache) q4_state.mtp_graph_cache = std::make_shared<Qwen4ExpMtpGraphCache>();
         gc = q4_state.mtp_graph_cache.get();
         if (!gc->capture_failed) {
@@ -1457,18 +1495,29 @@ void execute_qwen4exp_mtp_step_cuda(
                    q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
                    mixed.ptr<float>(), inject.ptr<float>(), 1, hc, H, hc_lr, eps, use_fused, false);
     });
-    // Avoid clobbering blk.40 raw_tail_k during speculative chained draft steps (depth > 1).
-    CudaQwen4ExpState* qsa_state_ptr = &q4_state;
-    CudaQwen4ExpLayer q4l_eff = q4l;
-    if (use_draft_hidden && q4l_eff.qsa_index >= 0) {
-        const int max_q_pos = position;
-        const int block_tokens = q4l.qsa_compress_ratio > 0 ? q4l.qsa_compress_ratio : q4.qsa_block_tokens;
-        if (block_tokens <= 0 || q4.qsa_top_k <= 0 || (max_q_pos / block_tokens) <= q4.qsa_top_k) {
-            q4l_eff.qsa_index = -1;
+    // The first draft input is the pending token, which verification always
+    // commits. Later proposals may be discarded; don't overwrite its raw tail.
+    CudaQsaIndexerState* chained = nullptr;
+    if (q4l.qsa_index >= 0 && q4l.indexer_k_proj.data) {
+        if (!use_draft_hidden) {
+            q4_state.first_draft_position = position;
+        } else {
+            chained = &q4_state.chained_draft_qsa;
+            if (position == q4_state.first_draft_position + 1) {
+                const auto& live = q4_state.qsa[static_cast<size_t>(q4l.qsa_index)];
+                chained->pooled_k = live.pooled_k;
+                chained->tail_rope = live.tail_rope;
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(chained->raw_tail_k.ptr(), live.raw_tail_k.ptr(),
+                    live.raw_tail_k.nbytes(), cudaMemcpyDeviceToDevice, stream));
+                if (live.tail_rope.explicit_positions)
+                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(chained->tail_positions.ptr(), live.tail_positions.ptr(),
+                        live.tail_positions.nbytes(), cudaMemcpyDeviceToDevice, stream));
+            }
         }
     }
-    run_qwen4_qsa(ctx, layer, q4l_eff, q4, cache, *qsa_state_ptr,
-                  mixed.ptr<float>(), block_out.ptr<float>(), 1, position, use_fused, false, nullptr);
+    run_qwen4_qsa(ctx, layer, q4l, q4, cache, q4_state,
+                  mixed.ptr<float>(), block_out.ptr<float>(), 1, position, use_fused, false, nullptr,
+                  nullptr, nullptr, 0, nullptr, rope_offset, chained);
 
     run_seg(gc ? &gc->post_attn : nullptr, [&]() {
         cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), block_out.ptr<float>(), inject.ptr<float>(), 1, hc, H, stream);
@@ -1519,33 +1568,62 @@ bool layered_trunk_graph_ready(CudaSessionManager& sessions, int rows) {
 }
 
 bool layered_draft_graph_ready(CudaSessionManager& sessions) {
-    const auto& graph = sessions.qwen4exp_state().mtp_graph_cache;
-    return graph && graph->initialized && !graph->capture_failed;
+    const auto& state = sessions.qwen4exp_state();
+    const auto& graph = state.mtp_graph_cache;
+    return !state.rope_offset && graph && graph->initialized && !graph->capture_failed;
 }
 
 void execute_layered_trunk(CudaContext& ctx, const CudaModelWeights& weights, CudaSessionManager& sessions,
     const Tensor& embeddings, std::span<const int32_t> host_tokens, Tensor& logits,
     int rows, int start_pos, bool fused, bool compute_logits, bool all_logits,
     bool verify, float* draft_seed, GdnReplay* gdn, CudaTrunkReplay* replay, LayerTrace* trace,
-    bool use_graph, bool reuse_embedding_scratch, const int* pos_dev, const int* kv_len_dev, int sam_graph_kv_end) {
+    bool use_graph, bool reuse_embedding_scratch, const int* pos_dev, const int* kv_len_dev, int sam_graph_kv_end,
+    const int32_t* mrope_positions, int rope_offset) {
     execute_qwen4exp_trunk_cuda(ctx, weights, sessions.qwen4exp_state(), sessions.kv(), sessions.gdn(),
         embeddings, host_tokens, logits, rows, start_pos, fused, compute_logits, all_logits, verify,
         draft_seed, gdn, replay ? &replay->records : nullptr, trace, use_graph, reuse_embedding_scratch,
-        pos_dev, kv_len_dev, sam_graph_kv_end > 0 ? &sessions : nullptr, sam_graph_kv_end);
+        pos_dev, kv_len_dev, sam_graph_kv_end > 0 ? &sessions : nullptr, sam_graph_kv_end,
+        mrope_positions, rope_offset);
+    auto& state = sessions.qwen4exp_state();
+    if (!verify) state.committed_tokens = start_pos + rows;
+    state.rope_offset = rope_offset;
+    state.draft_append_positions = !verify && draft_seed ? mrope_positions : nullptr;
+    state.draft_append_start = start_pos;
+    state.draft_append_rows = rows;
 }
 
 void append_layered_draft_kv(CudaContext& ctx, const CudaModelWeights& weights, CudaSessionManager& sessions,
     const Tensor& ids, const float* seed, int position, int rows, bool zero_first,
     bool fused, std::span<const int32_t> host_tokens) {
-    append_qwen4exp_mtp_kv_rows_cuda(ctx, weights, sessions.qwen4exp_state(), sessions.kv(),
-        ids, seed, position, rows, zero_first, fused, host_tokens);
+    auto& state = sessions.qwen4exp_state();
+    const auto* positions = std::exchange(state.draft_append_positions, nullptr);
+    if (positions && (position != state.draft_append_start || rows != state.draft_append_rows))
+        throw std::logic_error("Qwen4 MTP append does not match the MRoPE prefill chunk");
+    append_qwen4exp_mtp_kv_rows_cuda(ctx, weights, state, sessions.kv(),
+        ids, seed, position, rows, zero_first, fused, host_tokens, positions, state.rope_offset);
+    state.draft_last_mrope_row = positions ? position + rows - 1 : -1;
+    if (positions) {
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(state.draft_last_mrope.ptr(), positions + 4 * (rows - 1),
+            state.draft_last_mrope.nbytes(), cudaMemcpyDeviceToDevice, ctx.stream()));
+    }
 }
 
 void execute_layered_draft(CudaContext& ctx, const CudaModelWeights& weights, CudaSessionManager& sessions,
     const Tensor& id, const float* seed, float* next_hidden, Tensor& logits,
     int position, int32_t host_token, bool use_draft_hidden, bool fused, bool use_graph) {
-    execute_qwen4exp_mtp_step_cuda(ctx, weights, sessions.qwen4exp_state(), sessions.kv(), id,
-        seed, next_hidden, logits, position, host_token, use_draft_hidden, fused, use_graph);
+    auto& state = sessions.qwen4exp_state();
+    if (state.draft_append_positions)
+        throw std::logic_error("Qwen4 MTP draft cannot run before appending the MRoPE prefill chunk");
+    if (state.draft_last_mrope_row >= 0) {
+        // Text positions are equal on the three axes; at an image's last
+        // patch the largest axis gives the position immediately before text.
+        const auto last = ctx.download(state.draft_last_mrope);
+        const auto* p = last.data<int32_t>();
+        state.rope_offset = std::max({p[0], p[1], p[2]}) - state.draft_last_mrope_row;
+        state.draft_last_mrope_row = -1;
+    }
+    execute_qwen4exp_mtp_step_cuda(ctx, weights, state, sessions.kv(), id,
+        seed, next_hidden, logits, position, host_token, use_draft_hidden, fused, use_graph, state.rope_offset);
 }
 
 }  // namespace fusionrt

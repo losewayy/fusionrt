@@ -28,10 +28,17 @@ int qsa_round_threads(int dim) {
 // -----------------------------------------------------------------------------
 // Micro-block pooling of index keys (mean -> optional RMSNorm -> RoPE)
 // -----------------------------------------------------------------------------
-template <bool HasNorm>
+__device__ __forceinline__ int qsa_mrope_axis(int pair, CudaMultimodalRope mrope) {
+    const int axis = pair % 3;
+    const int limit = axis == 0 ? mrope.temporal_pairs : axis == 1 ? mrope.height_pairs : mrope.width_pairs;
+    return pair / 3 < limit ? axis : 3;
+}
+
+template <bool HasNorm, bool HasMrope>
 __global__ void k_qsa_pool(const float* __restrict__ raw, float* __restrict__ pooled,
                            const float* __restrict__ norm_w, int index_dim, int rope_dim,
-                           float eps, bool offset_norm, float rope_theta, int block_offset) {
+                           float eps, bool offset_norm, float rope_theta, int block_offset,
+                           CudaMultimodalRope mrope, int leading_tokens, CudaMultimodalRope pending) {
     extern __shared__ float smem[];
     float* vec = smem;               // [index_dim]
     float* red = smem + index_dim;   // [32]
@@ -64,8 +71,17 @@ __global__ void k_qsa_pool(const float* __restrict__ raw, float* __restrict__ po
 
     const int half = rope_dim >> 1;
     if (half > 0) {
-        const int pos = block_offset + b * kQsaBlockTokens;
+        const int block = block_offset + b;
         for (int p = tid; p < half; p += blockDim.x) {
+            int pos = block;
+            if constexpr (HasMrope) {
+                const int row = b * kQsaBlockTokens - leading_tokens;
+                const auto rope = row < 0 ? pending : mrope;
+                const int token_pos = rope.positions
+                    ? rope.positions[4 * max(0, row) + qsa_mrope_axis(p, rope)]
+                    : block * kQsaBlockTokens + rope.offset;
+                pos = token_pos / kQsaBlockTokens;
+            }
             const float freq = powf(rope_theta, -static_cast<float>(2 * p) / static_cast<float>(rope_dim));
             const float angle = static_cast<float>(pos) * freq;
             float sn = 0.0f, cs = 0.0f;
@@ -82,12 +98,12 @@ __global__ void k_qsa_pool(const float* __restrict__ raw, float* __restrict__ po
     for (int i = tid; i < index_dim; i += blockDim.x) dst[i] = vec[i];
 }
 
-template <bool HasNorm>
+template <bool HasNorm, bool HasMrope>
 __global__ void k_qsa_append_and_pool_m1(const float* __restrict__ raw_k, float* __restrict__ pooled_k,
                                          float* __restrict__ raw_tail_k, const float* __restrict__ norm_w,
                                          const int* __restrict__ pos_dev, int start_pos, int block_tokens,
                                          int index_dim, int rope_dim, float eps, bool offset_norm,
-                                         float rope_theta) {
+                                         float rope_theta, CudaMultimodalRope mrope, int32_t* group_positions) {
     extern __shared__ float smem[];
     float* vec = smem;               // [index_dim]
     float* red = smem + index_dim;   // [32]
@@ -97,6 +113,10 @@ __global__ void k_qsa_append_and_pool_m1(const float* __restrict__ raw_k, float*
     const int tail_len = pos_cur % block_tokens;
     const int block_offset = pos_cur / block_tokens;
 
+    if constexpr (HasMrope) {
+        if (tail_len == 0 && group_positions && tid < 4)
+            group_positions[tid] = mrope.positions ? mrope.positions[tid] : pos_cur + mrope.offset;
+    }
     for (int i = tid; i < index_dim; i += blockDim.x) {
         raw_tail_k[static_cast<int64_t>(tail_len) * index_dim + i] = raw_k[i];
     }
@@ -127,8 +147,13 @@ __global__ void k_qsa_append_and_pool_m1(const float* __restrict__ raw_k, float*
 
     const int half = rope_dim >> 1;
     if (half > 0) {
-        const int pos = block_offset;
         for (int p = tid; p < half; p += blockDim.x) {
+            int pos = block_offset;
+            if constexpr (HasMrope) {
+                const int token_pos = group_positions ? group_positions[qsa_mrope_axis(p, mrope)]
+                    : block_offset * block_tokens + mrope.offset;
+                pos = token_pos / block_tokens;
+            }
             const float freq = powf(rope_theta, -static_cast<float>(2 * p) / static_cast<float>(rope_dim));
             const float angle = static_cast<float>(pos) * freq;
             float sn = 0.0f, cs = 0.0f;
@@ -450,9 +475,11 @@ k_qsa_radix_topk(float* __restrict__ score_scratch, int32_t* __restrict__ topk_b
     }
 }
 
+template <bool HasMrope>
 __global__ void k_qsa_norm_rope_q(float* __restrict__ index_q, const float* __restrict__ norm_w,
                                   int index_heads, int index_dim, int rope_dim, float eps,
-                                  float rope_theta, int start_pos, const int* __restrict__ pos_dev) {
+                                  float rope_theta, int start_pos, const int* __restrict__ pos_dev,
+                                  CudaMultimodalRope mrope) {
     __shared__ float red[32];
     const int row = blockIdx.x;  // m * index_heads + h
     const int m = row / index_heads;
@@ -466,9 +493,12 @@ __global__ void k_qsa_norm_rope_q(float* __restrict__ index_q, const float* __re
     const int half = rope_dim >> 1;
     const int pos = (pos_dev ? *pos_dev : start_pos) + m;
     for (int p = tid; p < half; p += blockDim.x) {
+        int rope_pos = pos;
+        if constexpr (HasMrope)
+            rope_pos = mrope.positions ? mrope.positions[4 * m + qsa_mrope_axis(p, mrope)] : pos + mrope.offset;
         const float freq = powf(rope_theta, -static_cast<float>(2 * p) / static_cast<float>(rope_dim));
         float sn = 0.0f, cs = 0.0f;
-        sincosf(static_cast<float>(pos) * freq, &sn, &cs);
+        sincosf(static_cast<float>(rope_pos) * freq, &sn, &cs);
         const float x0 = q[p], x1 = q[p + half];
         q[p] = x0 * cs - x1 * sn;
         q[p + half] = x0 * sn + x1 * cs;
@@ -853,7 +883,8 @@ k_qsa_sparse_gqa_merge(const float* __restrict__ part_out, const float* __restri
 void qsa_pool_index_keys_f32(const float* raw_index_k, float* pooled_k,
                              const float* norm_w, int num_complete_blocks,
                              int index_dim, int rope_dim, float eps, bool offset_norm,
-                             float rope_theta, int block_offset, cudaStream_t stream) {
+                             float rope_theta, int block_offset, cudaStream_t stream,
+                             CudaMultimodalRope mrope, int leading_tokens, CudaMultimodalRope pending) {
     if (num_complete_blocks <= 0) return;
     if (!raw_index_k || !pooled_k) throw std::invalid_argument("QSA pooling requires input and output");
     if (index_dim <= 0) throw std::invalid_argument("QSA pooling requires index_dim > 0");
@@ -862,40 +893,50 @@ void qsa_pool_index_keys_f32(const float* raw_index_k, float* pooled_k,
 
     const int threads = qsa_round_threads(index_dim);
     const size_t smem_bytes = (static_cast<size_t>(index_dim) + 32) * sizeof(float);
-    auto launch = [&]<bool HasNorm>() {
-        constexpr auto kernel = k_qsa_pool<HasNorm>;
+    auto launch = [&]<bool HasNorm, bool HasMrope>() {
+        constexpr auto kernel = k_qsa_pool<HasNorm, HasMrope>;
         if (smem_bytes > 48 * 1024)
             FUSIONRT_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
         kernel<<<num_complete_blocks, threads, smem_bytes, stream>>>(
-            raw_index_k, pooled_k, norm_w, index_dim, rope_dim, eps, offset_norm, rope_theta, block_offset);
+            raw_index_k, pooled_k, norm_w, index_dim, rope_dim, eps, offset_norm, rope_theta, block_offset,
+            mrope, leading_tokens, pending);
     };
-    if (norm_w) launch.template operator()<true>();
-    else launch.template operator()<false>();
+    if (mrope.positions || mrope.offset || pending.positions || pending.offset) {
+        if (norm_w) launch.template operator()<true, true>();
+        else launch.template operator()<false, true>();
+    } else if (norm_w) launch.template operator()<true, false>();
+    else launch.template operator()<false, false>();
 }
 
 void qsa_append_and_pool_m1_f32(const float* raw_index_k, float* pooled_k, float* raw_tail_k,
                                 const float* norm_w, const int* pos_dev, int start_pos,
                                 int block_tokens, int index_dim, int rope_dim, float eps,
-                                bool offset_norm, float rope_theta, cudaStream_t stream) {
+                                bool offset_norm, float rope_theta, cudaStream_t stream,
+                                CudaMultimodalRope mrope, int32_t* group_positions) {
     if (!raw_index_k || !pooled_k || !raw_tail_k)
         throw std::invalid_argument("QSA M=1 pool requires raw, pooled and tail buffers");
     if (block_tokens <= 0 || index_dim <= 0)
         throw std::invalid_argument("QSA M=1 pool requires positive block_tokens and index_dim");
     if (rope_dim < 0 || rope_dim > index_dim)
         throw std::invalid_argument("QSA M=1 pool requires 0 <= rope_dim <= index_dim");
+    if (mrope.positions && !group_positions)
+        throw std::invalid_argument("QSA M=1 MRoPE requires persistent group positions");
 
     const int threads = qsa_round_threads(index_dim);
     const size_t smem_bytes = (static_cast<size_t>(index_dim) + 32) * sizeof(float);
-    auto launch = [&]<bool HasNorm>() {
-        constexpr auto kernel = k_qsa_append_and_pool_m1<HasNorm>;
+    auto launch = [&]<bool HasNorm, bool HasMrope>() {
+        constexpr auto kernel = k_qsa_append_and_pool_m1<HasNorm, HasMrope>;
         if (smem_bytes > 48 * 1024)
             FUSIONRT_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
         kernel<<<1, threads, smem_bytes, stream>>>(
             raw_index_k, pooled_k, raw_tail_k, norm_w, pos_dev, start_pos, block_tokens,
-            index_dim, rope_dim, eps, offset_norm, rope_theta);
+            index_dim, rope_dim, eps, offset_norm, rope_theta, mrope, group_positions);
     };
-    if (norm_w) launch.template operator()<true>();
-    else launch.template operator()<false>();
+    if (mrope.offset || group_positions) {
+        if (norm_w) launch.template operator()<true, true>();
+        else launch.template operator()<false, true>();
+    } else if (norm_w) launch.template operator()<true, false>();
+    else launch.template operator()<false, false>();
 }
 
 void qsa_indexer_topk_f32(const float* index_q, const float* pooled_k,
@@ -955,11 +996,15 @@ void qsa_indexer_topk_f32(const float* index_q, const float* pooled_k,
 
 void qsa_norm_rope_q_f32(float* index_q, const float* norm_w, int M, int index_heads,
                          int index_dim, int rope_dim, float eps, float rope_theta,
-                         int start_pos, cudaStream_t stream, const int* pos_dev) {
+                         int start_pos, cudaStream_t stream, const int* pos_dev, CudaMultimodalRope mrope) {
     if (M <= 0) return;
     const int threads = qsa_round_threads(index_dim);
-    k_qsa_norm_rope_q<<<M * index_heads, threads, 0, stream>>>(
-        index_q, norm_w, index_heads, index_dim, rope_dim, eps, rope_theta, start_pos, pos_dev);
+    if (mrope.positions || mrope.offset)
+        k_qsa_norm_rope_q<true><<<M * index_heads, threads, 0, stream>>>(
+            index_q, norm_w, index_heads, index_dim, rope_dim, eps, rope_theta, start_pos, pos_dev, mrope);
+    else
+        k_qsa_norm_rope_q<false><<<M * index_heads, threads, 0, stream>>>(
+            index_q, norm_w, index_heads, index_dim, rope_dim, eps, rope_theta, start_pos, pos_dev, mrope);
 }
 
 template <typename Cache, int HD, int Bc, bool IsValue>

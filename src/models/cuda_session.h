@@ -12,8 +12,15 @@ struct CudaLoadSettings;
 struct CudaPlacementCommitment;
 
 struct CudaQsaIndexerState {
+    struct TailRope {
+        int block = -1;
+        int offset = 0;
+        bool explicit_positions = false;
+    };
     Tensor pooled_k;    // [max_pools, idx_dim] F32
     Tensor raw_tail_k;  // [block_tokens, idx_dim] F32
+    Tensor tail_positions;  // [4] I32, first token of the unfinished block
+    TailRope tail_rope;
 };
 
 struct Qwen4ExpGraphCache;
@@ -23,6 +30,15 @@ struct CudaQwen4ExpState {
     Tensor ple_conv_state;               // [(K-1)*D, hc*H] F32 (aliased inside gdn_data)
     std::vector<int32_t> ple_prev_tokens; // trailing (ngram_size - 1) tokens in oldest-first order
     std::vector<CudaQsaIndexerState> qsa;
+    int committed_tokens = 0;  // Trunk recurrent/QSA state, excluding unaccepted verification rows.
+    int rope_offset = 0;
+    // Borrowed only between layered prefill and the immediately following draft KV append.
+    const int32_t* draft_append_positions = nullptr;
+    int draft_append_start = 0, draft_append_rows = 0;
+    Tensor draft_last_mrope;  // [4] I32, used when an uncached image prefill goes straight to draft.
+    int draft_last_mrope_row = -1;
+    CudaQsaIndexerState chained_draft_qsa;
+    int first_draft_position = -1;
     std::array<std::shared_ptr<Qwen4ExpGraphCache>, 10> graph_caches;
     std::shared_ptr<Qwen4ExpMtpGraphCache> mtp_graph_cache;
 };
@@ -113,6 +129,7 @@ public:
 
 private:
     friend struct CudaReviewTestAccess;
+    friend struct CudaSessionStateTestAccess;
     const CudaModelWeights& weights_;
     std::function<void()> invalidate_graph_;
     size_t pending_kv_commitment_bytes() const;
@@ -123,10 +140,14 @@ private:
         size_t ssm_bytes = 0;
         size_t logits_bytes = 0;
         size_t mtp_hidden_bytes = 0;
+        size_t qsa_bytes = 0;
+        std::vector<CudaQsaIndexerState::TailRope> qsa_tail_rope;
 
         bool on_host() const { return !data && (pinned_host != nullptr || !pageable_host.empty()); }
         const uint8_t* host_ptr() const { return pinned_host ? pinned_host.get() : pageable_host.data(); }
-        size_t total_bytes() const { return ssm_bytes + logits_bytes + mtp_hidden_bytes; }
+        size_t qsa_offset() const { return ssm_bytes + logits_bytes + mtp_hidden_bytes; }
+        size_t payload_bytes() const { return qsa_offset() + qsa_bytes; }
+        size_t total_bytes() const { return payload_bytes() + qsa_tail_rope.capacity() * sizeof(qsa_tail_rope[0]); }
     };
     struct GdnCheckpoint {
         int tokens;
@@ -166,6 +187,13 @@ private:
     size_t session_storage_bytes() const;
     size_t cuda_kv_page_bytes() const;
     size_t compute_vram_reserve(size_t static_reserve) const;
+    bool needs_checkpoint(const CudaSession&) const;
+    size_t qsa_checkpoint_layers(const CudaSession&, bool include_mtp) const;
+    size_t qsa_checkpoint_bytes(const CudaSession&, int tokens, size_t layers) const;
+    bool checkpoint_complete(const CudaSession&, const GdnCheckpoint&, bool require_mtp) const;
+    void restore_checkpoint_state(CudaContext&, CudaSession&, const GdnCheckpoint&) const;
+    void rebuild_prefix_history(CudaSession&, std::span<const int32_t>, std::span<const CudaPrefixImage>) const;
+    uint8_t* allocate_host_checkpoint(GdnSnapshot&, const CudaSession* saving_slot);
     void clear_archived_slot();
     bool has_reusable_checkpoint(const CudaSession& s, bool has_mtp) const;
     bool archive_slot(CudaContext& ctx, CudaSession& s, bool has_mtp);
