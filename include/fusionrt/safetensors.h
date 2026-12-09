@@ -5,6 +5,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,8 @@ public:
     bool has_entry(const std::string& name) const;
     HostTensor read_tensor(const std::string& name) const;
     HostTensor view_tensor(const std::string& name) const;
+    // Raw payload for any exposed rank, borrowed until the mapping is replaced or destroyed.
+    std::span<const uint8_t> view_tensor_bytes(const std::string& name) const;
 
     static bool write(const std::string& path,
                       const std::map<std::string, std::string>& meta,
@@ -60,11 +63,14 @@ public:
         const SafetensorsEntry* entry = nullptr;
     };
     bool load(const std::string& path, std::string* err = nullptr);
+    // Metadata retains the complete checkpoint shape even when it exceeds Tensor's rank limit.
     const SafetensorsEntry* find_tensor(const std::string& name) const;
     std::optional<TensorLocation> find_location(const std::string& name) const;
     std::vector<int64_t> read_i64_array(const std::string& name) const;
     HostTensor read_tensor(const std::string& name) const;
     HostTensor view_tensor(const std::string& name) const;
+    // Raw payload for any exposed rank, borrowed until the checkpoint is replaced or destroyed.
+    std::span<const uint8_t> view_tensor_bytes(const std::string& name) const;
     size_t size() const { return locations_.size(); }
     std::vector<const SafetensorsEntry*> tensors() const;
 

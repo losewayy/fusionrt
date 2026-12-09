@@ -400,6 +400,17 @@ std::string model_filename(const std::string& path) {
     return std::string(name.begin(), name.end());
 }
 
+std::string discover_vision_source(const std::string& model, std::string_view backend) {
+    auto mmproj = cli::discover_auto_mmproj(model);
+    if (!mmproj.empty()) {
+        std::clog << "auto-config: attached --mmproj " << model_filename(mmproj) << " (pass --no-mmproj to disable)\n";
+    } else if (backend == "cuda" && has_embedded_safetensors_vision(model)) {
+        std::clog << "auto-config: attached embedded Safetensors vision encoder (pass --no-mmproj to disable)\n";
+        return model;
+    }
+    return mmproj;
+}
+
 std::vector<int64_t> per_layer_integers(const GgufFile& file, const std::string& key) {
     const auto it = file.metadata().find(key);
     if (it == file.metadata().end()) return {};
@@ -784,7 +795,6 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     sampling.validate();
     speculative.apply_corpus_default();
     speculative.validate(!path.empty());
-    if (!image_paths.empty() && mmproj.empty()) throw std::invalid_argument("--image requires --mmproj");
     GgufFile header;
     const bool inspect_gguf = cmd == "inspect" && is_gguf(path);
     if (inspect_gguf && !inspect_device) {
@@ -902,11 +912,8 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         if (block_diffusion && placement.gdn_state != DType::F32)
             throw std::invalid_argument("--gdn-state-dtype bf16 is not supported with --block-diffusion");
         profile.discover(argv[0]);
-        if (mmproj.empty() && !no_mmproj && !block_diffusion) {
-            mmproj = cli::discover_auto_mmproj(path);
-            if (!mmproj.empty())
-                std::clog << "auto-config: attached --mmproj " << model_filename(mmproj) << " (pass --no-mmproj to disable)\n";
-        }
+        if (mmproj.empty() && !no_mmproj && !block_diffusion) mmproj = discover_vision_source(path, backend);
+        if (!image_paths.empty() && mmproj.empty()) throw std::invalid_argument("--image requires --mmproj or supported embedded vision weights");
         if (speculative.mtp && !speculative.draft_tokens_set) {
             speculative.draft_tokens = 0;
         }
@@ -946,7 +953,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
 #else
     if (cmd != "serve" && (cmd != "inspect" || inspect_device)) profile.discover(argv[0]);
     if (cmd == "inspect" && inspect_device && mmproj.empty() && !no_mmproj)
-        mmproj = cli::discover_auto_mmproj(path);
+        mmproj = discover_vision_source(path, "cuda");
     constexpr size_t scratch_mib = 384;
     CudaContext ctx(0, 0, preflight ? 0 : scratch_mib);
     ctx.set_kv_dtype(kv_dtype);
@@ -978,7 +985,8 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     if (cmd != "inspect") load_tokenizer(tokenizer, path);
     std::unique_ptr<FusionModel> draft;
     std::unique_ptr<VisionEncoder> vision;
-    const size_t mmproj_bytes = mmproj.empty() ? 0 : VisionEncoder::planned_weight_bytes(mmproj);
+    const auto vision_plan = VisionEncoder::plan_weights(mmproj);
+    const size_t mmproj_bytes = vision_plan.bytes();
     auto load_cuda_assets = [&] {
         vision.reset();
         draft.reset();
@@ -992,7 +1000,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
                 ctx.set_prefill_batch(auto_ubatch);
         }
         if (cmd == "serve" && !mmproj.empty()) {
-            vision = std::make_unique<VisionEncoder>(ctx, mmproj, model.config().dense.hidden_size, mmproj_bytes,
+            vision = std::make_unique<VisionEncoder>(ctx, vision_plan, model.config().dense.hidden_size,
                 model.cuda_generation_reserve_bytes() + (draft ? draft->cuda_generation_reserve_bytes() : 0));
         }
     };
@@ -1638,11 +1646,8 @@ int cmd_run(int argc, char** argv) {
     if ((slots != 1 || warmup || trace_moe || !route_trace_path.empty() || cpu_moe_f32) && (backend_s != "cuda" || chat_mode))
         throw std::invalid_argument("--slots, --warmup, --trace-moe and --cpu-moe-f32 require non-interactive CUDA run");
     if (!model_path.empty()) profile.discover(argv[0]);
-    if (!image_paths.empty() && mmproj.empty() && !no_mmproj && !chat_mode && !block_diffusion) {
-        mmproj = cli::discover_auto_mmproj(model_path);
-        if (!mmproj.empty())
-            std::clog << "auto-config: attached --mmproj " << model_filename(mmproj) << " (pass --no-mmproj to disable)\n";
-    }
+    if (!image_paths.empty() && mmproj.empty() && !no_mmproj && !chat_mode && !block_diffusion)
+        mmproj = discover_vision_source(model_path, backend_s);
     if (speculative.mtp && !speculative.draft_tokens_set) {
         speculative.draft_tokens = 0;
     }
@@ -1655,7 +1660,7 @@ int cmd_run(int argc, char** argv) {
     if (block_diffusion && placement.gdn_state != DType::F32)
         throw std::invalid_argument("--gdn-state-dtype bf16 is not supported with --block-diffusion");
     if (!mmproj.empty() && no_mmproj) throw std::invalid_argument("--mmproj and --no-mmproj cannot be combined");
-    if (!image_paths.empty() && mmproj.empty()) throw std::invalid_argument("--image requires --mmproj");
+    if (!image_paths.empty() && mmproj.empty()) throw std::invalid_argument("--image requires --mmproj or supported embedded vision weights");
     if (!mmproj.empty() && chat_mode)
         throw std::invalid_argument("--mmproj requires non-interactive run");
     if (!image_paths.empty() && speculative.enabled() && !(backend_s == "cuda" && speculative.mtp))
@@ -1702,7 +1707,7 @@ int cmd_run(int argc, char** argv) {
         ctx.set_kv_dtype(kv_dtype);
         std::vector<int32_t> text_ids;
         std::unique_ptr<FusionModel> draft;
-        size_t mmproj_bytes = 0;
+        const auto vision_plan = VisionEncoder::plan_weights(model_path.empty() ? std::string{} : mmproj);
         if (!model_path.empty()) {
             load_tokenizer(tok, model_path);
             if (image_paths.empty() && !chat_mode) {
@@ -1715,8 +1720,7 @@ int cmd_run(int argc, char** argv) {
             model.set_mtp_draft_head(speculative.mtp_draft_head);
             configure_cuda_model_profile(ctx, model, profile, elastic_vram, graph_option);
             draft = load_draft_model(ctx, tok, speculative, max_seq);
-            mmproj_bytes = mmproj.empty() ? 0 : VisionEncoder::planned_weight_bytes(mmproj);
-            load_cuda_model(ctx, model, model_path, max_seq, mmproj_bytes, draft.get());
+            load_cuda_model(ctx, model, model_path, max_seq, vision_plan.bytes(), draft.get());
             if (!ubatch) {
                 if (const int auto_ubatch = cuda_moe_auto_ubatch(ctx, model, max_seq); auto_ubatch > 0)
                     ctx.set_prefill_batch(auto_ubatch);
@@ -1726,9 +1730,12 @@ int cmd_run(int argc, char** argv) {
             model.set_device_profile(ctx, profile.load(elastic_vram, ctx.device_identity()));
         }
         std::unique_ptr<VisionEncoder> vision;
-        if (!mmproj.empty())
-            vision = std::make_unique<VisionEncoder>(ctx, mmproj, model.config().dense.hidden_size, mmproj_bytes,
-                model.cuda_generation_reserve_bytes() + (draft ? draft->cuda_generation_reserve_bytes() : 0));
+        if (!mmproj.empty()) {
+            const size_t reserve = model.cuda_generation_reserve_bytes() + (draft ? draft->cuda_generation_reserve_bytes() : 0);
+            const int hidden = model.config().dense.hidden_size;
+            if (model_path.empty()) vision = std::make_unique<VisionEncoder>(ctx, mmproj, hidden, 0, reserve);
+            else vision = std::make_unique<VisionEncoder>(ctx, vision_plan, hidden, reserve);
+        }
         const bool use_graph = graph_option.value_or(model.recommended_cuda_graph());
         const bool stop_on_eos = !model_path.empty() && !ignore_eos;
         const double load_ms = std::chrono::duration<double, std::milli>(

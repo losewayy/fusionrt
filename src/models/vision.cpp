@@ -1,9 +1,15 @@
 #include "fusionrt/vision.h"
 
+#include "fusionrt/json.h"
+#include "fusionrt/safetensors.h"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -30,7 +36,76 @@ bool gemma3_projection(const VisionInfo& g, const GgufTensorInfo& t) {
            t.name == "mm.input_projection.weight" && t.shape[0] == g.hidden_size;
 }
 
+std::filesystem::path vision_source_dir(const std::string& path) {
+    const std::filesystem::path p(std::u8string(path.begin(), path.end()));
+    std::error_code ec;
+    return std::filesystem::is_directory(p, ec) ? p : p.parent_path();
+}
+
+bool is_safetensors_vision_source(const std::string& path) {
+    const std::filesystem::path p(std::u8string(path.begin(), path.end()));
+    std::error_code ec;
+    if (std::filesystem::is_directory(p, ec)) return true;
+    std::string ext = p.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return ext != ".gguf";
+}
+
+bool load_safetensors_vision_info(const std::string& path, VisionInfo& info) {
+    const auto dir = vision_source_dir(path);
+    std::ifstream cf(dir / "config.json");
+    if (!cf) return false;
+    std::ostringstream cs;
+    cs << cf.rdbuf();
+    const JsonValue root = JsonValue::parse(cs.str());
+    if (!root.is_object() || !root.as_object().contains("vision_config") ||
+        !root.as_object().at("vision_config").is_object()) return false;
+    const auto& vc = root.as_object().at("vision_config").as_object();
+    if (!vc.contains("model_type") || !vc.at("model_type").is_string()) return false;
+    const auto& mtype = vc.at("model_type").as_string();
+    if (!qwen_projector(mtype)) return false;
+    auto req_int = [&](const char* key, int def, int lo, int hi) {
+        int64_t v = def;
+        if (vc.contains(key) && vc.at(key).is_int()) v = vc.at(key).as_int();
+        if (v < lo || v > hi) throw std::invalid_argument(std::string("Invalid Safetensors vision_config: ") + key);
+        return static_cast<int>(v);
+    };
+    info = {};
+    info.architecture = mtype;
+    info.projector = "qwen3vl_merger";
+    info.patch_size = req_int("patch_size", 16, 1, 64);
+    info.spatial_merge = req_int("spatial_merge_size", 2, 1, 8);
+    info.hidden_size = req_int("hidden_size", 0, 1, 8192);
+    info.heads = req_int("num_heads", 0, 1, 128);
+    info.layers = req_int("depth", 0, 1, 128);
+    info.output_size = req_int("out_hidden_size", 0, 1, 32768);
+    info.image_size = 448;
+    if (info.hidden_size % info.heads || info.hidden_size / info.heads > 1024)
+        throw std::invalid_argument("Invalid Safetensors vision head dimensions");
+
+    return true;
+}
+
+constexpr char safetensors_patch_name[] = "model.visual.patch_embed.proj.weight";
+
+const SafetensorsEntry* find_safetensors_patch(const SafetensorsCheckpoint& checkpoint, const VisionInfo& info) {
+    const auto* patch = checkpoint.find_tensor(safetensors_patch_name);
+    const std::array<int64_t, 5> shape{info.hidden_size, 3, 2, info.patch_size, info.patch_size};
+    if (!patch || !std::ranges::equal(patch->shape, shape) ||
+        (patch->dtype != DType::F32 && patch->dtype != DType::F16 && patch->dtype != DType::BF16)) return nullptr;
+    return patch;
+}
+
 }  // namespace
+
+bool has_embedded_safetensors_vision(const std::string& path) try {
+    VisionInfo info;
+    if (path.empty() || !is_safetensors_vision_source(path) || !load_safetensors_vision_info(path, info)) return false;
+    SafetensorsCheckpoint checkpoint;
+    return checkpoint.load(path) && find_safetensors_patch(checkpoint, info);
+} catch (const std::exception&) {
+    return false;
+}
 
 VisionInfo VisionInfo::from_gguf(const GgufFile& g) {
     VisionInfo v;
@@ -176,6 +251,47 @@ GgufFile load_mmproj_header(const std::string& path) {
     return file;
 }
 
+void load_safetensors_vision_preprocessor(const std::string& path, const VisionInfo& info,
+                                          std::array<float, 3>& mean, std::array<float, 3>& stddev,
+                                          int64_t& min_pixels, int64_t& max_pixels) {
+    const auto dir = vision_source_dir(path);
+    mean = {0.5f, 0.5f, 0.5f};
+    stddev = {0.5f, 0.5f, 0.5f};
+    const int align = info.patch_size * info.spatial_merge;
+    const int64_t unit = static_cast<int64_t>(align) * align;
+    const int64_t cap = 4096 * unit / (info.spatial_merge * info.spatial_merge);
+    min_pixels = 8 * unit;
+    max_pixels = cap;
+
+    std::ifstream pf(dir / "preprocessor_config.json");
+    if (pf) {
+        std::ostringstream ps;
+        ps << pf.rdbuf();
+        try {
+            const JsonValue pr = JsonValue::parse(ps.str());
+            if (pr.is_object()) {
+                const auto& po = pr.as_object();
+                auto load_rgb = [&](const char* key, std::array<float, 3>& dst) {
+                    if (!po.contains(key) || !po.at(key).is_array()) return;
+                    const auto& arr = po.at(key).as_array();
+                    if (arr.size() != 3) return;
+                    for (size_t i = 0; i < 3; ++i) dst[i] = static_cast<float>(arr[i].as_double(dst[i]));
+                };
+                load_rgb("image_mean", mean);
+                load_rgb("image_std", stddev);
+                if (po.contains("size") && po.at("size").is_object()) {
+                    const auto& sz = po.at("size").as_object();
+                    if (sz.contains("shortest_edge") && sz.at("shortest_edge").is_int())
+                        min_pixels = std::clamp(sz.at("shortest_edge").as_int(), unit, cap);
+                    if (sz.contains("longest_edge") && sz.at("longest_edge").is_int())
+                        max_pixels = std::clamp(sz.at("longest_edge").as_int(), min_pixels, cap);
+                }
+            }
+        } catch (const std::exception&) {
+        }
+    }
+}
+
 size_t mmproj_arena_bytes(const GgufFile& file, const VisionInfo& g) {
     const bool gemma4 = gemma4_projector(g.projector);
     if (!qwen_projector(g.projector) && !gemma4 && g.projector != "gemma" && g.projector != "gemma3" &&
@@ -203,6 +319,7 @@ void require_vision_memory(CudaContext& ctx, size_t bytes, size_t generation_res
     const size_t headroom = memory.headroom();
     const size_t margin = memory.static_reserve(ctx.device_profile().elastic_vram);
     const auto profile_headroom = memory.profile_headroom(ctx.device_profile().vram_total_mb);
+    // Per-request image outputs were not budgeted by model placement.
     size_t available = planned_weights && memory.nvml_free && !profile_headroom
         ? memory.tight_eager_headroom()
         : headroom - std::min(headroom, margin);
@@ -230,18 +347,182 @@ struct VisionEncoder::Weights {
     bool qwen = false, gemma = false, gemma4 = false, rms = false, gelu = true, quick = false;
 };
 
-size_t VisionEncoder::planned_weight_bytes(const std::string& path) {
-    const auto file = load_mmproj_header(path);
-    return mmproj_arena_bytes(file, VisionInfo::from_gguf(file));
+namespace {
+
+struct SafetensorsVisionLayout {
+    struct Upload { const SafetensorsEntry* source; Tensor* target; };
+    const SafetensorsEntry* patch;
+    std::vector<Upload> uploads;
+};
+
+SafetensorsVisionLayout bind_safetensors_vision_weights(const SafetensorsCheckpoint& sf, auto& w) {
+    const auto& g = w.info;
+    const auto* patch = find_safetensors_patch(sf, g);
+    if (!patch) throw std::invalid_argument("Unsupported or missing Safetensors patch_embed.proj.weight");
+    SafetensorsVisionLayout layout{patch, {}};
+    const auto bind = [&](Tensor& target, const std::string& name, std::vector<int64_t> shape, bool required) {
+        const auto* source = sf.find_tensor(name);
+        if (!source) {
+            if (required) throw std::invalid_argument("Missing Safetensors vision tensor: " + name);
+            return false;
+        }
+        if (source->shape != shape || source->dtype == DType::I32)
+            throw std::invalid_argument("Invalid Safetensors vision tensor shape or dtype: " + name);
+        layout.uploads.push_back({source, &target});
+        return true;
+    };
+    const auto affine = [&](Affine& target, const std::string& base, int64_t rows, int64_t cols, bool required = true) {
+        if (bind(target.weight, base + ".weight", cols ? std::vector<int64_t>{rows, cols} : std::vector<int64_t>{rows}, required))
+            bind(target.bias, base + ".bias", {rows}, false);
+    };
+
+    const int H = g.hidden_size;
+    bind(w.patch.bias, "model.visual.patch_embed.proj.bias", {H}, false);
+    w.layers.resize(g.layers);  // Keep upload targets stable while binding each layer.
+    for (int i = 0; i < g.layers; ++i) {
+        auto& layer = w.layers[i];
+        const std::string b = "model.visual.blocks." + std::to_string(i) + ".";
+        affine(layer.attn_norm, b + "norm1", H, 0);
+        affine(layer.qkv, b + "attn.qkv", 3 * H, H);
+        affine(layer.o, b + "attn.proj", H, H);
+        affine(layer.ffn_norm, b + "norm2", H, 0);
+        const auto* fc1 = sf.find_tensor(b + "mlp.linear_fc1.weight");
+        if (!fc1 || fc1->shape.size() != 2 || fc1->shape[0] <= 0 || fc1->shape[0] > 32768)
+            throw std::invalid_argument("Invalid Safetensors vision FFN width");
+        const auto I = fc1->shape[0];
+        affine(layer.up, b + "mlp.linear_fc1", I, H);
+        affine(layer.down, b + "mlp.linear_fc2", H, I);
+    }
+    affine(w.post_norm, "model.visual.merger.norm", H, 0, false);
+    const auto* m2 = sf.find_tensor("model.visual.merger.linear_fc2.weight");
+    if (!m2 || m2->shape.size() != 2 || m2->shape[0] != g.output_size || m2->shape[1] <= 0 || m2->shape[1] > 32768)
+        throw std::invalid_argument("Invalid Safetensors vision merger projection");
+    const int merged = H * g.spatial_merge * g.spatial_merge;
+    const auto mid = m2->shape[1];
+    affine(w.projector, "model.visual.merger.linear_fc1", mid, merged);
+    affine(w.projector_down, "model.visual.merger.linear_fc2", g.output_size, mid);
+    return layout;
 }
+
+size_t safetensors_vision_arena_bytes(const SafetensorsVisionLayout& layout) {
+    size_t bytes = 0;
+    const auto add_tensor = [&](size_t n) {
+        bytes = fit_offload::add(detail::checked_align_up(bytes, size_t{256}), n);
+    };
+    const size_t patch_half = (layout.patch->end - layout.patch->begin) / 2;
+    add_tensor(patch_half);
+    add_tensor(patch_half);
+    for (const auto& [source, target] : layout.uploads) {
+        // Vectors are uploaded as F32; matrices keep their checkpoint dtype.
+        add_tensor(source->shape.size() == 1 ? static_cast<size_t>(source->shape[0]) * sizeof(float)
+                                              : static_cast<size_t>(source->end - source->begin));
+    }
+    return bytes;
+}
+
+}  // namespace
+
+bool VisionEncoder::has_embedded_vision(const std::string& path) {
+    return has_embedded_safetensors_vision(path);
+}
+
+VisionEncoder::WeightPlan VisionEncoder::plan_weights(const std::string& path) {
+    WeightPlan plan;
+    plan.path_ = path;
+    if (path.empty()) return plan;
+    if (is_safetensors_vision_source(path)) {
+        Weights weights;
+        if (!load_safetensors_vision_info(path, weights.info))
+            throw std::invalid_argument("Safetensors checkpoint has no supported vision_config");
+        auto checkpoint = std::make_shared<SafetensorsCheckpoint>();
+        std::string err;
+        if (!checkpoint->load(path, &err)) throw std::invalid_argument("Cannot load Safetensors vision weights: " + err);
+        plan.bytes_ = safetensors_vision_arena_bytes(bind_safetensors_vision_weights(*checkpoint, weights));
+        plan.info_ = std::move(weights.info);
+        plan.checkpoint_ = std::move(checkpoint);
+    } else {
+        plan.gguf_ = std::make_shared<GgufFile>(load_mmproj_header(path));
+        plan.info_ = VisionInfo::from_gguf(*plan.gguf_);
+        plan.bytes_ = mmproj_arena_bytes(*plan.gguf_, plan.info_);
+    }
+    return plan;
+}
+
+size_t VisionEncoder::planned_weight_bytes(const std::string& path) { return plan_weights(path).bytes(); }
 
 VisionEncoder::VisionEncoder(CudaContext& ctx, const std::string& path, int text_hidden_size,
                              size_t planned_device_bytes, size_t generation_reserve_bytes)
+    : VisionEncoder(ctx, plan_weights(path), text_hidden_size, planned_device_bytes, generation_reserve_bytes) {}
+
+VisionEncoder::VisionEncoder(CudaContext& ctx, const WeightPlan& plan, int text_hidden_size,
+                             size_t generation_reserve_bytes)
+    : VisionEncoder(ctx, plan, text_hidden_size, plan.bytes(), generation_reserve_bytes) {}
+
+VisionEncoder::VisionEncoder(CudaContext& ctx, const WeightPlan& plan, int text_hidden_size,
+                             size_t planned_device_bytes, size_t generation_reserve_bytes)
     : weights_(std::make_unique<Weights>()) {
     const auto device = ctx.activate();
-    const auto file = load_mmproj_header(path);
     auto& w = *weights_;
-    w.info = VisionInfo::from_gguf(file);
+    if (plan.checkpoint_) {
+        w.info = plan.info_;
+        load_safetensors_vision_preprocessor(plan.path_, w.info, w.mean, w.stddev, w.min_pixels, w.max_pixels);
+        const auto& g = w.info;
+        if (text_hidden_size != g.output_size)
+            throw std::invalid_argument("Embedded vision output width does not match the text model");
+        w.qwen = true;
+        w.rms = false;
+        w.gelu = true;
+        w.quick = false;
+        w.eps = 1e-6f;
+        w.theta = 10000.0f;
+
+        const auto& sf = *plan.checkpoint_;
+        const auto layout = bind_safetensors_vision_weights(sf, w);
+        const size_t bytes = safetensors_vision_arena_bytes(layout);
+        if (planned_device_bytes && planned_device_bytes != bytes)
+            throw std::runtime_error("Vision device size changed after placement planning");
+        require_vision_memory(ctx, bytes, generation_reserve_bytes, "vision", planned_device_bytes != 0);
+        w.arena.init(bytes);
+
+        const int H = g.hidden_size, P = g.patch_size;
+        const auto patch_dtype = layout.patch->dtype;
+        const auto patch_weights = sf.view_tensor_bytes(layout.patch->name);
+        {
+            const size_t elem = dtype_type_size(patch_dtype);
+            const size_t spatial = static_cast<size_t>(P) * P * elem;
+            auto t0 = HostTensor::create({H, 3 * P * P}, patch_dtype);
+            auto t1 = HostTensor::create({H, 3 * P * P}, patch_dtype);
+            const uint8_t* src_b = patch_weights.data();
+            for (int h = 0; h < H; ++h) {
+                for (int c = 0; c < 3; ++c) {
+                    const size_t dst_off = (static_cast<size_t>(h) * 3 + c) * spatial;
+                    const size_t src0 = ((static_cast<size_t>(h) * 3 + c) * 2 + 0) * spatial;
+                    const size_t src1 = ((static_cast<size_t>(h) * 3 + c) * 2 + 1) * spatial;
+                    std::memcpy(t0.storage.data() + dst_off, src_b + src0, spatial);
+                    std::memcpy(t1.storage.data() + dst_off, src_b + src1, spatial);
+                }
+            }
+            w.patch.weight = w.arena.alloc_tensor({H, 3 * P * P}, patch_dtype, "v.patch_embd.weight");
+            ctx.upload_into(t0, w.patch.weight);
+            w.temporal.weight = w.arena.alloc_tensor({H, 3 * P * P}, patch_dtype, "v.patch_embd.weight.1");
+            ctx.upload_into(t1, w.temporal.weight);
+        }
+        for (const auto& [source, target] : layout.uploads) {
+            auto host = sf.view_tensor(source->name);
+            if (source->shape.size() == 1) host = model_io::to_f32_host(host);
+            *target = w.arena.alloc_tensor(source->shape, host.desc.dtype, source->name);
+            ctx.upload_into(host, *target);
+        }
+        if (sf.find_tensor("model.visual.pos_embed.weight")) {
+            w.position = model_io::to_f32_host(sf.view_tensor("model.visual.pos_embed.weight"));
+            if (w.position.desc.ndim != 2 || w.position.desc.shape[1] != H)
+                throw std::invalid_argument("Invalid Safetensors vision pos_embed shape");
+        }
+        return;
+    }
+    if (!plan.gguf_) throw std::invalid_argument("Missing vision weight source");
+    const auto& file = *plan.gguf_;
+    w.info = plan.info_;
     const auto& g = w.info;
     w.qwen = qwen_projector(g.projector);
     if (g.projector == "qwen3vl_merger") {
@@ -281,7 +562,7 @@ VisionEncoder::VisionEncoder(CudaContext& ctx, const std::string& path, int text
     if (std::any_of(w.stddev.begin(), w.stddev.end(), [](float x) { return !(x > 0); }))
         throw std::invalid_argument("Invalid vision image standard deviation");
 
-    const size_t bytes = mmproj_arena_bytes(file, g);
+    const size_t bytes = plan.bytes();
     if (planned_device_bytes && planned_device_bytes != bytes)
         throw std::runtime_error("mmproj device size changed after placement planning");
     require_vision_memory(ctx, bytes, generation_reserve_bytes, "mmproj", planned_device_bytes != 0);

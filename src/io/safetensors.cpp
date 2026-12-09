@@ -300,6 +300,9 @@ bool SafetensorsFile::load(const std::string& path, std::string* err) {
             if (err) *err = "Safetensors header must be JSON object";
             return false;
         }
+        struct ByteRange { std::string_view name; uint64_t begin, end; };
+        std::vector<ByteRange> ranges;
+        ranges.reserve(root.as_object().size());
         for (const auto& [key, val] : root.as_object()) {
             if (key == "__metadata__") {
                 if (val.is_object()) {
@@ -315,11 +318,7 @@ bool SafetensorsFile::load(const std::string& path, std::string* err) {
             e.name = key;
             e.dtype = info.dtype;
             const auto& dims = obj.at("shape").as_array();
-            const bool is_vision_sidecar =
-                key.starts_with("model.visual.") || key.starts_with("visual.") || key.starts_with("vision_tower.");
-            const bool high_rank_sidecar = dims.size() > Tensor{}.shape.size() && is_vision_sidecar;
-            if (dims.size() > Tensor{}.shape.size() && !high_rank_sidecar)
-                throw std::runtime_error("Invalid safetensors rank for " + key);
+            if (dims.size() > 8) throw std::runtime_error("Safetensors rank exceeds limit for " + key);
             if (dims.empty()) e.shape.push_back(1); // Scalar sidecars use the runtime's one-element view.
             uint64_t elements = 1;
             bool empty = false;
@@ -329,7 +328,7 @@ bool SafetensorsFile::load(const std::string& path, std::string* err) {
                     throw std::runtime_error("Safetensors element count overflow for " + key);
                 elements *= std::max<uint64_t>(1, d);
                 empty |= d == 0;
-                if (!high_rank_sidecar) e.shape.push_back(static_cast<int64_t>(d));
+                e.shape.push_back(static_cast<int64_t>(d));
             }
             const auto& offs = obj.at("data_offsets").as_array();
             if (offs.size() != 2) throw std::runtime_error("Invalid safetensors offsets for " + key);
@@ -340,33 +339,32 @@ bool SafetensorsFile::load(const std::string& path, std::string* err) {
                 elements > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) / type_bytes ||
                 (empty ? 0 : elements * type_bytes) != e.end - e.begin)
                 throw std::runtime_error("Invalid safetensors byte range for " + key);
-            if (!info.exposed || high_rank_sidecar) {
-                if (!info.exposed && obj.at("dtype").as_string() == "I64" && !empty && elements <= 4096) {
+            ranges.push_back({key, e.begin, e.end});
+            if (!info.exposed) {
+                if (obj.at("dtype").as_string() == "I64" && !empty && elements <= 4096) {
                     std::vector<int64_t> vals(elements);
                     std::memcpy(vals.data(), loaded.mapping_.get() + loaded.data_offset_ + e.begin,
                                 static_cast<size_t>(elements * sizeof(int64_t)));
                     loaded.i64_tensors_.emplace(key, std::move(vals));
                 }
                 loaded.skipped_.insert(key);
-                continue;  // Bookkeeping and >4D vision sidecars stay out of the text tensor map.
+                continue;  // Bookkeeping sidecars stay out of the tensor map but still participate in range validation.
             }
             loaded.tensors_.push_back(std::move(e));
         }
-        std::vector<const SafetensorsEntry*> ranges;
         for (size_t i = 0; i < loaded.tensors_.size(); ++i) {
             const auto& entry = loaded.tensors_[i];
-            ranges.push_back(&entry);
             loaded.tensor_index_[entry.name] = i;
         }
-        std::sort(ranges.begin(), ranges.end(), [](const auto* a, const auto* b) {
-            return a->begin != b->begin ? a->begin < b->begin : a->end < b->end;
+        std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
+            return a.begin < b.begin;
         });
         uint64_t previous_end = 0;
-        for (const auto* e : ranges) {
-            if (e->begin == e->end) continue;
-            if (e->begin < previous_end)
-                throw std::runtime_error("Overlapping safetensors byte range for " + e->name);
-            previous_end = e->end;
+        for (const auto& range : ranges) {
+            if (range.begin == range.end) continue;
+            if (range.begin < previous_end)
+                throw std::runtime_error("Overlapping safetensors byte range for " + std::string(range.name));
+            previous_end = range.end;
         }
         *this = std::move(loaded);
         return true;
@@ -400,6 +398,8 @@ HostTensor SafetensorsFile::read_tensor(const std::string& name) const {
 HostTensor SafetensorsFile::view_tensor(const std::string& name) const {
     const SafetensorsEntry* e = find_tensor(name);
     if (!e) throw std::runtime_error("Safetensors tensor not found: " + name);
+    if (e->shape.size() > Tensor{}.shape.size())
+        throw std::invalid_argument("Safetensors tensor rank exceeds the runtime limit; use view_tensor_bytes: " + name);
     auto desc = Tensor::from_shape(e->shape, e->dtype, Backend::CPU);
     desc.name = name;
     const auto* data = mapping_.get() + data_offset_ + e->begin;
@@ -407,6 +407,12 @@ HostTensor SafetensorsFile::view_tensor(const std::string& name) const {
     // Files may pack byte-sized tensors before wider scalars without padding.
     if (reinterpret_cast<uintptr_t>(data) % dtype_type_size(e->dtype)) (void)tensor.data<uint8_t>();
     return tensor;
+}
+
+std::span<const uint8_t> SafetensorsFile::view_tensor_bytes(const std::string& name) const {
+    const auto* e = find_tensor(name);
+    if (!e) throw std::runtime_error("Safetensors tensor not found: " + name);
+    return {mapping_.get() + data_offset_ + e->begin, static_cast<size_t>(e->end - e->begin)};
 }
 
 bool SafetensorsFile::write(const std::string& path,
@@ -495,7 +501,7 @@ bool SafetensorsCheckpoint::load(const std::string& path, std::string* err) try 
             const std::filesystem::path shard(std::u8string(filename.begin(), filename.end()));
             if (shard.has_root_path() || shard.has_parent_path() || shard != shard.filename() ||
                 shard.extension() != ".safetensors" || filename.find(':') != std::string::npos ||
-                filename.find('\\') != std::string::npos)
+                filename.find('\\') != std::string::npos || filename.find('\0') != std::string::npos)
                 throw std::runtime_error("Expected a Safetensors shard filename in the checkpoint directory");
             if (!files.contains(filename)) files[filename] = load_shard(p.parent_path() / shard);
             const auto at = files.at(filename);
@@ -563,6 +569,12 @@ HostTensor SafetensorsCheckpoint::view_tensor(const std::string& name) const {
     const auto it = locations_.find(name);
     if (it == locations_.end()) throw std::runtime_error("Safetensors tensor not found: " + name);
     return shards_[it->second].view_tensor(name);
+}
+
+std::span<const uint8_t> SafetensorsCheckpoint::view_tensor_bytes(const std::string& name) const {
+    const auto it = locations_.find(name);
+    if (it == locations_.end()) throw std::runtime_error("Safetensors tensor not found: " + name);
+    return shards_[it->second].view_tensor_bytes(name);
 }
 
 }  // namespace fusionrt

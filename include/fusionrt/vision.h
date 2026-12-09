@@ -15,7 +15,11 @@ struct VisionInfo {
     static VisionInfo from_gguf(const GgufFile& file);
 };
 
+bool has_embedded_safetensors_vision(const std::string& path);
+
 #ifdef FUSIONRT_ENABLE_CUDA
+class SafetensorsCheckpoint;
+
 struct VisionEmbedding {
     std::unique_ptr<CudaArena> storage;
     Tensor rows;
@@ -25,15 +29,34 @@ struct VisionEmbedding {
 
 class VisionEncoder {
 public:
+    class WeightPlan {
+    public:
+        size_t bytes() const { return bytes_; }
+
+    private:
+        friend class VisionEncoder;
+        std::string path_;
+        std::shared_ptr<const SafetensorsCheckpoint> checkpoint_;
+        std::shared_ptr<const GgufFile> gguf_;
+        VisionInfo info_;
+        size_t bytes_ = 0;
+    };
+
+    static bool has_embedded_vision(const std::string& path);
+    static WeightPlan plan_weights(const std::string& path);
     static size_t planned_weight_bytes(const std::string& path);
     VisionEncoder(CudaContext& ctx, const std::string& path, int text_hidden_size,
                   size_t planned_device_bytes = 0, size_t generation_reserve_bytes = 0);
+    VisionEncoder(CudaContext& ctx, const WeightPlan& plan, int text_hidden_size,
+                  size_t generation_reserve_bytes = 0);
     ~VisionEncoder();
     VisionEmbedding encode(CudaContext& ctx, const Image& image, int max_tokens,
                            size_t generation_reserve_bytes = 0) const;
     const VisionInfo& info() const;
 
 private:
+    VisionEncoder(CudaContext& ctx, const WeightPlan& plan, int text_hidden_size,
+                  size_t planned_device_bytes, size_t generation_reserve_bytes);
     struct Weights;
     std::unique_ptr<Weights> weights_;
 };

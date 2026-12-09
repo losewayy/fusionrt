@@ -1150,8 +1150,110 @@ void test_vulkan_continued_turn() {
 }
 #endif  // FUSIONRT_ENABLE_VULKAN
 
+static void test_safetensors_vision_manifest() {
+    struct Fixture {
+        std::filesystem::path directory = "test-safetensors-vision-" + std::to_string(std::random_device{}());
+        Fixture() {
+            if (!std::filesystem::create_directory(directory)) throw std::runtime_error("Cannot create vision fixture directory");
+        }
+        ~Fixture() {
+            std::error_code ignored;
+            for (const auto* file : {"model.safetensors.index.json", "model.safetensors", "invalid.safetensors",
+                                     "text_only.safetensors", "config.json"})
+                std::filesystem::remove(directory / file, ignored);
+            std::filesystem::remove(directory, ignored);
+        }
+    } fixture;
+    const auto& dir = fixture.directory;
+    std::ofstream(dir / "config.json") << R"({"vision_config":{"model_type":"qwen3_vl","hidden_size":4,
+        "patch_size":4,"num_heads":1,"depth":1,"out_hidden_size":4,"spatial_merge_size":2}})";
+    const std::string patch = "model.visual.patch_embed.proj.weight";
+    const auto model = (dir / "model.safetensors").string();
+    const auto invalid = (dir / "invalid.safetensors").string();
+    const auto text_only = (dir / "text_only.safetensors").string();
+    const auto index = (dir / "model.safetensors.index.json").string();
+    const auto write_shard = [](const std::string& path, JsonObject manifest, const std::vector<uint8_t>& payload) {
+        auto header = JsonValue(std::move(manifest)).dump(0);
+        while (header.size() % 8) header.push_back(' ');
+        const uint64_t length = header.size();
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&length), sizeof(length));
+        out.write(header.data(), static_cast<std::streamsize>(header.size()));
+        out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+        if (!out) throw std::runtime_error("Cannot write Safetensors vision fixture");
+    };
+    JsonObject manifest;
+    std::vector<uint8_t> payload;
+    const auto append = [&](const std::string& name, std::vector<int64_t> shape) {
+        int64_t bytes = 2; // BF16
+        JsonArray dims;
+        for (const auto dim : shape) { dims.emplace_back(dim); bytes *= dim; }
+        const auto begin = static_cast<int64_t>(payload.size());
+        manifest[name] = JsonObject{{"dtype", "BF16"}, {"shape", std::move(dims)},
+                                    {"data_offsets", JsonArray{JsonValue(begin), JsonValue(begin + bytes)}}};
+        payload.resize(static_cast<size_t>(begin + bytes), 0x5a);
+    };
+    append("model.visual.pos_embed.weight", {4, 4});
+    write_shard(text_only, manifest, payload);
+    append(patch, {4, 3, 2, 4, 4});
+    const std::string block = "model.visual.blocks.0.";
+    append(block + "norm1.weight", {4});
+    append(block + "attn.qkv.weight", {12, 4});
+    append(block + "attn.proj.weight", {4, 4});
+    append(block + "norm2.weight", {4});
+    append(block + "mlp.linear_fc1.weight", {8, 4});
+    append(block + "mlp.linear_fc2.weight", {4, 8});
+    append("model.visual.merger.linear_fc1.weight", {8, 16});
+    append("model.visual.merger.linear_fc2.weight", {4, 8});
+    append("model.visual.unused.weight", {128, 4});
+    write_shard(model, manifest, payload);
+
+    SafetensorsCheckpoint checkpoint;
+    std::string error;
+    if (!checkpoint.load(model, &error)) throw std::runtime_error(error);
+    const auto* entry = checkpoint.find_tensor(patch);
+    if (!entry || entry->shape != std::vector<int64_t>{4, 3, 2, 4, 4} || entry->dtype != DType::BF16)
+        throw std::runtime_error("Safetensors 5D patch metadata was not preserved");
+    const auto bytes = checkpoint.view_tensor_bytes(patch);
+    if (bytes.size() != 768 || !std::ranges::all_of(bytes, [](uint8_t b) { return b == 0x5a; }))
+        throw std::runtime_error("Invalid Safetensors 5D patch payload");
+    if (!has_embedded_safetensors_vision(model) || has_embedded_safetensors_vision(text_only))
+        throw std::runtime_error("Embedded vision discovery must require the patch tensor, not just vision_config or a prefix");
+#ifdef FUSIONRT_ENABLE_CUDA
+    // Two 384-byte patch matrices, F32 norms, BF16 linears, and 256-byte alignment.
+    if (VisionEncoder::planned_weight_bytes(model) != 2880)
+        throw std::runtime_error("Safetensors vision budget must match the device upload set and dtype");
+#endif
+
+    const auto write_index = [&](const std::string& filename) {
+        std::ofstream(index) << JsonValue(JsonObject{{"weight_map", JsonObject{{patch, filename}}}}).dump(0);
+    };
+    write_index("model.safetensors");
+    if (!has_embedded_safetensors_vision(dir.string())) throw std::runtime_error("Indexed vision patch was not discovered");
+    write_index("../" + dir.filename().string() + "/model.safetensors");
+    if (checkpoint.load(index, &error) || error.find("shard filename") == std::string::npos ||
+        has_embedded_safetensors_vision(dir.string()))
+        throw std::runtime_error("Safetensors accepted a path traversal in a 5D patch shard index");
+
+    auto bad_length = manifest;
+    auto patch_entry = bad_length.at(patch).as_object();
+    patch_entry["data_offsets"] = JsonArray{JsonValue(int64_t{32}), JsonValue(int64_t{798})};
+    bad_length[patch] = std::move(patch_entry);
+    write_shard(invalid, std::move(bad_length), payload);
+    if (checkpoint.load(invalid, &error) || error.find("Invalid safetensors byte range") == std::string::npos)
+        throw std::runtime_error("Safetensors accepted a 5D patch with a mismatched offset length");
+
+    manifest["bookkeeping"] = JsonObject{{"dtype", "I64"}, {"shape", JsonArray{JsonValue(int64_t{1})}},
+        {"data_offsets", JsonArray{JsonValue(int64_t{32}), JsonValue(int64_t{40})}}};
+    write_shard(invalid, std::move(manifest), payload);
+    if (checkpoint.load(invalid, &error) || error.find("Overlapping safetensors byte range") == std::string::npos)
+        throw std::runtime_error("Safetensors accepted a bookkeeping tensor overlapping a 5D patch");
+    std::cout << "  [PASS] Validated 5D Safetensors patch metadata, payload, discovery and byte ranges\n";
+}
+
 void test_stage7b_images_and_protocols() {
     using namespace agent;
+    test_safetensors_vision_manifest();
     const std::string ppm = "UDYKMSAxCjI1NQr/AAA=";
     const std::vector<uint8_t> colors{255,0,0,0,255,0,0,0,255,255,255,255};
     for (const auto* b64 : {
@@ -1168,6 +1270,31 @@ void test_stage7b_images_and_protocols() {
         if (dynamic.rgb[y * 96 + x] != tones[((y * 97 + x + 1) / 4) % 4])
             throw std::runtime_error("Dynamic PNG pixels");
     }
+    const auto reject_png = [](std::string_view b64, std::string_view reason) {
+        try { (void)decode_image_base64(b64); }
+        catch (const std::invalid_argument& e) {
+            if (std::string_view(e.what()).find(reason) != std::string_view::npos) return;
+            throw;
+        }
+        throw std::runtime_error("Malformed PNG was accepted");
+    };
+    reject_png("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5Erg==",
+               "Truncated PNG chunk");
+    reject_png("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggw==",
+               "Incorrect PNG chunk checksum");
+    // The valid CRCs of this 16-bit PNG do not mask a corrupt zlib checksum.
+    reject_png("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABEAAAAABq7kcWAAAAC0lEQVR4nGP4/x8AAwAB/osi7McAAAAASUVORK5CYII=",
+               "Incorrect PNG zlib checksum");
+    reject_png("iVBORw0KGgoAAAANSUhEUgAAJxAAACcQCAAAAACfJT37AAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==",
+               "Image dimensions exceed the supported limit");
+    constexpr std::string_view png16 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABEAAAAABq7kcWAAAAC0lEQVR4nGP4/x8AAwAB//wl3FEAAAAASUVORK5CYII=";
+#ifdef _WIN32
+    const auto decoded16 = decode_image_base64(png16);
+    if (decoded16.width != 1 || decoded16.height != 1 || decoded16.rgb.size() != 3)
+        throw std::runtime_error("WIC did not decode a valid 16-bit PNG");
+#else
+    reject_png(png16, "Unsupported PNG bit depth or interlacing");
+#endif
     std::vector<uint8_t> bmp(58);
     bmp[0] = 'B'; bmp[1] = 'M'; bmp[2] = 58; bmp[10] = 54; bmp[14] = 40;
     bmp[18] = 1; bmp[22] = 1; bmp[26] = 1; bmp[28] = 24; bmp[56] = 255;
@@ -1668,9 +1795,9 @@ void test_review_input_validation() {
         throw std::runtime_error("JSON array mask admits a different root");
 
     std::optional<Protocol> route;
-    const auto accepted = http::parse_request_head("POST /v1/messages HTTP/1.1\r\nContent-Length: 16777216", route);
-    if (accepted.content_length != 16777216 || route != Protocol::messages) throw std::runtime_error("HTTP body limit boundary");
-    for (const auto* length : {"16777217", "18446744073709551616"}) {
+    const auto accepted = http::parse_request_head("POST /v1/messages HTTP/1.1\r\nContent-Length: 67108864", route);
+    if (accepted.content_length != 67108864 || route != Protocol::messages) throw std::runtime_error("HTTP body limit boundary");
+    for (const auto* length : {"67108865", "18446744073709551616"}) {
         for (const auto* path : {"/v1/messages", "/v1/responses"}) {
             const bool anthropic = std::string_view(path) == "/v1/messages";
             bool oversized = false;
