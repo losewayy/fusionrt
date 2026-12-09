@@ -23,6 +23,8 @@ public:
     void append(int32_t token);
     void append(std::span<const int32_t> tokens);
     void append_separator() { extend(separator); }
+    // Populate a suffix-link occurrence with an in-file successor before sharing a corpus.
+    void finalize_corpus();
     size_t size() const { return tokens_.size(); }
     size_t memory_bytes() const;
 
@@ -52,10 +54,12 @@ private:
     };
 
     void extend(int32_t token);
-    int continuation(const State&, int32_t end, std::span<int32_t> out) const;
+    int continuation(const State&, int32_t end, std::span<int32_t> out,
+                     int32_t corpus_end = -1) const;
 
     std::vector<State> states_{{}};
     std::vector<int32_t> tokens_;
+    std::vector<int32_t> corpus_ends_;
     int32_t last_state_ = 0;
     int32_t suffix_size_ = 0;
 };

@@ -421,8 +421,10 @@ std::vector<float> FusionModel::forward_token_cuda(CudaContext& ctx, int32_t tok
     sessions_->clear_cuda_history();
     executor_->ensure_kv(ctx, pos, pos + 1);
     auto request = executor_->begin_decode(use_fused);
+    const CudaMoeAsyncStepScope moe_step(ctx, *weights_);
     executor_->decode(ctx, *request, pos, use_graph, false, true, &token_id, false);
     HostTensor h_logits = ctx.download(executor_->logits());
+    weights_->finish_moe_async_step(ctx, false);
     return {h_logits.data<float>(), h_logits.data<float>() + cfg_.vocab_size};
 }
 

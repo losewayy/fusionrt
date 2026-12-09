@@ -80,6 +80,7 @@ void SamDraftIndex::reset() {
     states_.clear();
     states_.emplace_back();
     tokens_.clear();
+    corpus_ends_.clear();
     last_state_ = 0;
     suffix_size_ = 0;
 }
@@ -101,6 +102,7 @@ void SamDraftIndex::append(std::span<const int32_t> tokens) {
 
 void SamDraftIndex::extend(int32_t token) {
     if (tokens_.size() >= max_tokens) throw std::length_error("SAM token limit exceeded");
+    corpus_ends_.clear();
     const auto end = static_cast<int32_t>(tokens_.size());
     const auto current = static_cast<int32_t>(states_.size());
     tokens_.push_back(token);
@@ -132,15 +134,35 @@ void SamDraftIndex::extend(int32_t token) {
     }
 }
 
+void SamDraftIndex::finalize_corpus() {
+    corpus_ends_.assign(states_.size(), -1);
+    // Counting sort by state length; every suffix link leads to a shorter state.
+    std::vector<size_t> lengths(tokens_.size() + 1, 0);
+    std::vector<int32_t> order(states_.size());
+    for (const auto& state : states_) ++lengths[state.len];
+    for (size_t i = 1; i < lengths.size(); ++i) lengths[i] += lengths[i - 1];
+    for (size_t i = 0; i < states_.size(); ++i) order[--lengths[states_[i].len]] = static_cast<int32_t>(i);
+    for (auto it = order.rbegin(); it != order.rend() && *it != 0; ++it) {
+        const auto state = *it;
+        const auto end = states_[state].first_end;
+        if (static_cast<size_t>(end + 1) < tokens_.size() && tokens_[end + 1] != separator)
+            corpus_ends_[state] = end;
+        const auto link = states_[state].link;
+        if (corpus_ends_[state] >= 0 && corpus_ends_[link] < 0)
+            corpus_ends_[link] = corpus_ends_[state];
+    }
+}
+
 size_t SamDraftIndex::memory_bytes() const {
     size_t bytes = sizeof(*this) + tokens_.capacity() * sizeof(int32_t) + states_.capacity() * sizeof(State);
+    bytes += corpus_ends_.capacity() * sizeof(int32_t);
     for (const auto& state : states_) bytes += state.edges.extra.capacity() * sizeof(Edge);
     return bytes;
 }
 
-int SamDraftIndex::continuation(const State& state, int32_t end, std::span<int32_t> out) const {
+int SamDraftIndex::continuation(const State& state, int32_t end, std::span<int32_t> out, int32_t corpus_end) const {
     int best = 0;
-    for (const auto occurrence : {state.last_end, state.prev_end, state.first_end}) {
+    for (const auto occurrence : {state.last_end, state.prev_end, state.first_end, corpus_end}) {
         if (occurrence < 0 || occurrence + 1 >= end) continue;
         int count = 0;
         for (auto next = occurrence + 1; next < end && static_cast<size_t>(count) < out.size(); ++next) {
@@ -189,7 +211,8 @@ SamDraftMatch SamDraftIndex::lookup_query(std::span<const int32_t> tail, int max
     }
     for (; p > 0 && len >= min_match; p = states_[p].link, len = states_[p].len) {
         if (cancelled(cancel)) return {};
-        const auto draft = continuation(states_[p], static_cast<int32_t>(tokens_.size()), out);
+        const auto draft = continuation(states_[p], static_cast<int32_t>(tokens_.size()), out,
+                                        corpus_ends_.empty() ? -1 : corpus_ends_[p]);
         if (draft) return {len, draft, true};
     }
     return {};

@@ -28,6 +28,19 @@ std::filesystem::path utf8_fs_path(const std::string& path) {
     return std::filesystem::path(std::u8string(path.begin(), path.end()));
 }
 
+std::string existing_prefetch_section(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    std::string line, section;
+    if (!std::getline(input, line) || !line.starts_with("FUSIONRT-FPROF ")) return {};
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "heat") break;
+        if (line.starts_with("prefetch-v1 ") || (!section.empty() && line.starts_with("prefetch-row ")))
+            section.append(line).push_back('\n');
+    }
+    return section;
+}
+
 // Rebuilds per-layer MoeLayerHeat from a saved .fprof profile. Returns an empty
 // vector when the profile is absent, unreadable or sized for another model.
 std::vector<MoeLayerHeat> fprof_layer_heat(const std::vector<MoeLayerCost>& costs,
@@ -181,7 +194,9 @@ std::shared_ptr<GlobalExpertArena> build_placement_arena(
         report.l2_expert_slots = arena.l2_slots();
         if (persist_heat_profile && !config.heat_profile.empty() &&
             !config.route_profile.empty()) {
-            if (arena.save_fprof(utf8_fs_path(config.heat_profile)))
+            const auto path = utf8_fs_path(config.heat_profile);
+            const auto prefetch = existing_prefetch_section(path);
+            if (arena.save_fprof(path, prefetch))
                 std::clog << "MoE global arena saved fprof " << config.heat_profile << '\n';
             else
                 std::clog << "MoE global arena could not write fprof " << config.heat_profile << '\n';

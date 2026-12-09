@@ -23,6 +23,7 @@ namespace fusionrt {
 struct CpuMoeL2Slabs;
 class CudaSharedExpertPrefill;
 class CudaMoePrefetch;
+class CudaModelWeights;
 
 // Shared cross-layer L1 GPU pool for a compatibility equivalence class of MoE
 // layers (identical expert tensor geometry and quant codecs). Layers in the pool
@@ -77,8 +78,8 @@ struct CudaMoePool {
     size_t unit_up = 0;
     size_t unit_down = 0;
     int l1_slots = 0;
-    int prefetch_slots = 0;  // physical slots past the exclusive resident/borrower range
-    CudaMoePrefetch* prefetch = nullptr;
+    int prefetch_slots = 0;  // physical capacity, including reserve-only controls
+    CudaMoePrefetch* prefetch = nullptr;  // active issuer; not implied by capacity
     std::atomic<int> prefetch_l2_lease{-1};
     int E = 0;
     int device_id = -1;
@@ -188,6 +189,7 @@ struct CudaMoePool {
     void await_inflight_evict_if_needed(int pool_layer, std::span<const int32_t> routed_ids);
 
     bool ensure_async_ring(CudaContext& ctx);
+    bool prepare_async_ring(CudaContext& ctx, int num_layers, int hidden, int top_k);
     void begin_async_step(CudaContext& ctx, cudaStream_t stream);
     void finish_async_step(CudaContext& ctx, cudaStream_t stream, bool sync_stream = true);
     void stop_async_worker();
@@ -230,6 +232,20 @@ struct CudaMoePool {
     void record_prefill_layer_done(int parity, cudaStream_t stream);
     void record_prefill_routes_async(int pool_layer, const int32_t* d_topk_idx, int count_ints, cudaStream_t stream);
     void end_prefill(CudaContext& ctx);
+};
+
+// Covers exceptions and early exits after enqueueing a decode/verify step.
+class CudaMoeAsyncStepScope {
+public:
+    CudaMoeAsyncStepScope(CudaContext& ctx, const CudaModelWeights& weights) : ctx_(ctx), weights_(weights) {}
+    ~CudaMoeAsyncStepScope();
+    CudaMoeAsyncStepScope(const CudaMoeAsyncStepScope&) = delete;
+    CudaMoeAsyncStepScope& operator=(const CudaMoeAsyncStepScope&) = delete;
+    void finish(bool sync_stream) const;
+
+private:
+    CudaContext& ctx_;
+    const CudaModelWeights& weights_;
 };
 
 }  // namespace fusionrt

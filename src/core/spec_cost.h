@@ -126,27 +126,41 @@ public:
     };
 
     void advance(int steps = 1) {
-        for (auto& source : sources_) source.cooldown = std::max(0, source.cooldown - steps);
+        if (steps <= 0) return;
+        generated_ += static_cast<uint64_t>(steps);
+        for (auto& source : sources_) {
+            source.cooldown = std::max(0, source.cooldown - steps);
+            for (auto& bucket : source.buckets) {
+                if (bucket.probes && generated_ >= bucket.refill_at) bucket.probes = 0;
+            }
+        }
     }
     void observe_ar(double ms) { ar_.add(ms); }
-    void observe_lookup(double ms) { lookup_.add(ms); }
+    void observe_lookup(double ms) {
+        if (!std::isfinite(ms) || ms < 0) return;
+        lookup_.add(ms);
+        net_savings_ms_ -= ms;
+    }
 
     Decision choose(SamDraftMatch match, uint64_t suffix, int limit) const {
         if (match.match_len < (match.from_corpus ? min_match_corpus : min_match_dynamic) || ar_.mean <= 0) return {};
         const auto& source = sources_[match.from_corpus];
         if (source.cooldown && (match.match_len < 8 || suffix == source.failed_suffix)) return {};
-        const auto failed_end = source.failed_probes.begin() + source.failed_count;
-        if (std::find(source.failed_probes.begin(), failed_end, suffix) != failed_end) return {};
+        if (std::any_of(source.failed_probes.begin(), source.failed_probes.end(), [&](const auto& failed) {
+                return failed.suffix == suffix && generated_ < failed.expires;
+            })) return {};
         const auto& bucket = source.buckets[bucket_index(match)];
-        if (bucket.short_probe_failed) return {};
         const auto cap = std::min({match.draft_len, limit, max_draft});
+        // Recover request-level lookup/verify losses over a bounded horizon. A
+        // poor cold measurement can tighten admission, but not stop exploration.
+        const double debt_per_step = std::max(0.0, -net_savings_ms_) / probe_refill_tokens;
         Decision best;
         double survival = 1, accepted = 0;
         for (int k = 1; k <= cap; ++k) {
             survival *= bucket.acceptance[k - 1].mean;
             accepted += survival;
             if (verify_[k - 1].mean <= 0 || !bucket.acceptance[0].measured) continue;
-            const double rate = (1 + accepted) / (verify_[k - 1].mean + lookup_.mean);
+            const double rate = (1 + accepted) / (verify_[k - 1].mean + lookup_.mean + debt_per_step);
             if (rate > minimum_rate() && rate > best.rate) best = {k, rate, false};
         }
         const size_t probe_budget = match.match_len <= 5 ? 1 : bucket.probe_suffixes.size();
@@ -173,17 +187,24 @@ public:
         if (decision.width <= 0 || decision.width > max_draft || !(ms > 0) || !std::isfinite(ms)) return;
         auto& source = sources_[match.from_corpus];
         auto& bucket = source.buckets[bucket_index(match)];
-        verify_[decision.width - 1].add(ms);
+        auto& verify = verify_[decision.width - 1];
+        // A warm retry should not keep paying the first probe's capture/miss spike.
+        if (decision.probe && ms < verify.mean / 2) verify = {};
+        verify.add(ms);
+        net_savings_ms_ += (1 + accepted) * ar_.mean - ms;
         for (int i = 0; i < std::min(checked, decision.width); ++i)
             bucket.acceptance[i].add(i < accepted ? 1.0 : 0.0);
         if (decision.probe && bucket.probes < bucket.probe_suffixes.size()) {
+            if (!bucket.probes) bucket.refill_at = generated_ + probe_refill_tokens;
             bucket.probe_suffixes[bucket.probes++] = suffix;
             bucket.last_probe_width = decision.width;
         }
         if (!accepted || (1 + accepted) / (ms + lookup_.mean) <= minimum_rate()) {
-            if (decision.probe && source.failed_count < source.failed_probes.size())
-                source.failed_probes[source.failed_count++] = suffix;
-            if (decision.probe && match.match_len <= 5) bucket.short_probe_failed = true;
+            if (decision.probe) {
+                auto entry = std::min_element(source.failed_probes.begin(), source.failed_probes.end(),
+                    [](const auto& a, const auto& b) { return a.expires < b.expires; });
+                *entry = {suffix, generated_ + failed_probe_ttl};
+            }
             source.failed_suffix = suffix;
             source.cooldown = source.next_cooldown;
             source.next_cooldown = std::min(128, source.next_cooldown * 2);
@@ -209,12 +230,12 @@ private:
         std::array<uint64_t, 2> probe_suffixes{};
         size_t probes = 0;
         int last_probe_width = 0;
-        bool short_probe_failed = false;
+        uint64_t refill_at = 0;
     };
+    struct FailedProbe { uint64_t suffix = 0, expires = 0; };
     struct Source {
         std::array<Bucket, 3> buckets{};
-        std::array<uint64_t, 5> failed_probes{};
-        size_t failed_count = 0;
+        std::array<FailedProbe, 5> failed_probes{};
         uint64_t failed_suffix = 0;
         int cooldown = 0;
         int next_cooldown = 32;
@@ -225,6 +246,10 @@ private:
     }
     double minimum_rate() const { return 1.03 / ar_.mean; }
 
+    static constexpr uint64_t failed_probe_ttl = 128;
+    static constexpr uint64_t probe_refill_tokens = 128;
+    uint64_t generated_ = 0;
+    double net_savings_ms_ = 0;
     Average ar_, lookup_;
     std::array<Average, max_draft> verify_{};
     std::array<Source, 2> sources_{};

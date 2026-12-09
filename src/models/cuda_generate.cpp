@@ -190,6 +190,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             if (draft) draft->clear_cuda_history();
         }
     } history{ctx, *sessions_, nullptr, prompt_ids, images, use_fused, reuse};
+    const CudaMoeAsyncStepScope target_step(ctx, *weights_);
+    std::optional<CudaMoeAsyncStepScope> draft_moe_step;
+    if (draft && draft != this) draft_moe_step.emplace(ctx, *draft->weights_);
     if (keep_state) sessions_->clear_cuda_history();
     else if (!reuse) {
         sessions_->reset_kv_and_state(ctx);
@@ -370,6 +373,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             }
             decode(step == 0);
             if (should_force_think_close()) {
+                target_step.finish(true);
                 next_tok = options.think_close_id;
                 need_set_token = true;
             } else {
@@ -421,7 +425,10 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         const bool draft_greedy = options.sampling.greedy();
         const bool draft_graph = use_graph && draft && draft->executor_->can_use_cuda_graph();
         auto draft_step = [&](const int32_t* token, bool need_argmax, bool first_step = true) {
-            return draft->executor_->decode(ctx, *draft_request, draft_pos++, draft_graph, need_argmax, first_step, token);
+            const bool replayed = draft->executor_->decode(ctx, *draft_request, draft_pos++, draft_graph,
+                                                           need_argmax, first_step, token);
+            draft_moe_step->finish(true);
+            return replayed;
         };
         std::vector<int32_t> input, row_ids, draft_history;
         std::vector<float> rows;
@@ -475,8 +482,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 } else {
                     draft_history = tokens;
                     for (int i = 0; i < limit && !cancelled(); ++i) {
-                        draft_step(&input.back(), false);
+                        draft->executor_->decode(ctx, *draft_request, draft_pos++, draft_graph, false, true, &input.back());
                         auto host = ctx.download(draft->executor_->logits());
+                        draft_moe_step->finish(false);
                         auto q = Sampler::distribution(host.data<float>(), cfg_.vocab_size, draft_history, options.sampling);
                         const auto proposal = stochastic ? Sampler::draw(q, draft_rng) : q.front().second;
                         if (stochastic) {
@@ -554,6 +562,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 decode(reset_decode_position);
                 reset_decode_position = false;
                 if (should_force_think_close()) {
+                    target_step.finish(true);
                     pending_on_device = false;
                     next_tok = options.think_close_id;
                 } else {
@@ -562,7 +571,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     else if (sam && gpu_topk) next_tok = executor_->sample_topk_gpu(ctx, options.sampling, rng);
                     else {
                         auto host = ctx.download(executor_->logits());
-                        if (sam) weights_->finish_moe_async_step(ctx, false);
+                        weights_->finish_moe_async_step(ctx, false);
                         next_tok = sample_cpu(host.data<float>(), remaining);
                     }
                 }
@@ -614,6 +623,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             reset_decode_position = true;
             int accepted_count = 0, checked_count = 0;
             for (int i = 0; i <= proposed; ++i) {
+                if (cancelled()) break;
                 const bool bonus = i == proposed;
                 if (bonus && should_force_think_close()) {
                     next_tok = options.think_close_id;
@@ -630,6 +640,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                                            verify_sample(p, {{1.0, proposal}}, proposal, rng);
                     }
                 }
+                if (next_tok < 0 || next_tok >= cfg_.vocab_size)
+                    throw std::runtime_error("Sampling found no selectable logits for the consumed verification row");
                 const bool accepted = !bonus && next_tok == input[i + 1];
                 spec_accepted += accepted;
                 accepted_count += accepted;
@@ -683,6 +695,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             }
         }
         ctx.synchronize();
+        target_step.finish(false);
+        if (draft_moe_step) draft_moe_step->finish(false);
         if (profile_verify) {
             if (draft_calls) std::clog << "MTP draft calls=" << draft_calls
                 << " mean_ms=" << draft_total_ms / draft_calls << '\n';
@@ -692,6 +706,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             }
         }
     }
+    target_step.finish(true);
     if (!cancelled()) {
         // The most recently sampled token has not been forwarded into KV/SSM state.
         if (reuse) {
@@ -878,10 +893,13 @@ std::vector<GenerationStats> FusionModel::bench_model_cuda(CudaContext& ctx, int
             executor_->ensure_kv(ctx, 0, decode_prefix + tg);
             if (!prefix.empty()) executor_->execute_prefill_chunks(ctx, prefix.data(), decode_prefix, 0, true, nullptr, nullptr, false);
             auto trace_request = executor_->begin_decode(true, trace, true);
+            const CudaMoeAsyncStepScope moe_step(ctx, *weights_);
             ctx.synchronize();
             const auto start = Clock::now();
-            for (int pos = 0; pos < tg; ++pos)
+            for (int pos = 0; pos < tg; ++pos) {
                 executor_->decode(ctx, *trace_request, decode_prefix + pos, false, false, true, &steps[pos], false);
+                moe_step.finish(true);
+            }
             ctx.synchronize();
             trace->traced_wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         } else {

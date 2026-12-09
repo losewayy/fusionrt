@@ -72,6 +72,11 @@ __global__ void k_publish_prefetch_slot(uint64_t* ready, uint64_t publication) {
     cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(*ready).store(publication, cuda::memory_order_release);
 }
 
+__global__ void k_revoke_prefetch_slot(uint64_t* ready, uint64_t publication) {
+    cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(*ready)
+        .compare_exchange_strong(publication, uint64_t{0}, cuda::memory_order_release, cuda::memory_order_relaxed);
+}
+
 __global__ void k_moe_async_dispatch(int layer, int experts,
                                      const int32_t* __restrict__ d_slot_map,
                                      const int32_t* __restrict__ topk_ids,
@@ -98,7 +103,8 @@ __global__ void k_moe_async_dispatch(int layer, int experts,
                 .load(cuda::memory_order_acquire);
             const auto ready = cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(meta->prefetch_ready)
                 .load(cuda::memory_order_acquire);
-            if (static_cast<uint32_t>(ready >> 32) == generation) ready_route = static_cast<uint32_t>(ready);
+            if (generation != 0 && static_cast<uint32_t>(ready >> 32) == generation)
+                ready_route = static_cast<uint32_t>(ready);
         }
     }
     __syncthreads();
@@ -495,6 +501,11 @@ void MoeAsyncRingState::launch_dispatch(int layer, int experts, const int32_t* d
 
 void MoeAsyncRingState::publish_prefetch(int layer, uint32_t generation, uint16_t route, cudaStream_t stream) {
     k_publish_prefetch_slot<<<1, 1, 0, stream>>>(
+        &dev_meta_[layer].prefetch_ready, (static_cast<uint64_t>(generation) << 32) | route);
+}
+
+void MoeAsyncRingState::revoke_prefetch(int layer, uint32_t generation, uint16_t route, cudaStream_t stream) {
+    k_revoke_prefetch_slot<<<1, 1, 0, stream>>>(
         &dev_meta_[layer].prefetch_ready, (static_cast<uint64_t>(generation) << 32) | route);
 }
 

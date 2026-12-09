@@ -1,6 +1,7 @@
 #include "cuda_moe_pool.h"
 #include "cuda_moe_prefetch.h"
 #include "cuda_shared_expert_prefill.h"
+#include "cuda_weights.h"
 #include "expert_store.h"
 #include "cuda_profile.h"
 #include "../core/cpu_moe.h"
@@ -14,8 +15,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <iostream>
 #include <stdexcept>
+#include <system_error>
 
 namespace fusionrt {
 
@@ -281,32 +284,39 @@ bool CudaMoePool::init_disjoint_l2(int cold_slots, int spare_slots) {
     l2_down_host_ptrs.clear();
     l2_to_expert.clear();
     l2_free_slots.clear();
+    disjoint_l2 = false;
+    l2_total_slots = 0;
 
     l2_slab_slots = 256;
-    l2_total_slots = cold_slots + std::max(0, spare_slots);
+    const int total_slots = cold_slots + std::max(0, spare_slots);
     l2_init_cursor = 0;
-    const int num_slabs = (l2_total_slots + l2_slab_slots - 1) / l2_slab_slots;
-    l2_slabs.reserve(static_cast<size_t>(num_slabs));
+    const int num_slabs = (total_slots + l2_slab_slots - 1) / l2_slab_slots;
+    std::vector<L2Slab> slabs;
+    slabs.reserve(static_cast<size_t>(num_slabs));
     for (int s = 0; s < num_slabs; ++s) {
-        const int cap = std::min(l2_slab_slots, l2_total_slots - s * l2_slab_slots);
+        const int cap = std::min(l2_slab_slots, total_slots - s * l2_slab_slots);
         L2Slab sl;
         sl.cap_slots = cap;
         sl.gate_host = alloc_pinned_bytes(static_cast<size_t>(cap) * unit_gate);
-        if (!sl.gate_host) { l2_slabs.clear(); return false; }
+        if (!sl.gate_host) return false;
         sl.gate_dev = resolve_dev_ptr(sl.gate_host);
         if (unit_up > 0) {
             sl.up_host = alloc_pinned_bytes(static_cast<size_t>(cap) * unit_up);
-            if (!sl.up_host) { l2_slabs.clear(); return false; }
+            if (!sl.up_host) return false;
             sl.up_dev = resolve_dev_ptr(sl.up_host);
         }
         sl.down_host = alloc_pinned_bytes(static_cast<size_t>(cap) * unit_down);
-        if (!sl.down_host) { l2_slabs.clear(); return false; }
+        if (!sl.down_host) return false;
         sl.down_dev = resolve_dev_ptr(sl.down_host);
 
+        slabs.push_back(std::move(sl));
+    }
+    l2_slabs = std::move(slabs);
+    l2_total_slots = total_slots;
+    for (const auto& sl : l2_slabs) {
         l2_gate_host_ptrs.push_back(sl.gate_host.get());
         if (unit_up > 0) l2_up_host_ptrs.push_back(sl.up_host.get());
         l2_down_host_ptrs.push_back(sl.down_host.get());
-        l2_slabs.push_back(std::move(sl));
     }
     l2_to_expert.assign(static_cast<size_t>(l2_total_slots), -1);
     l2_free_slots.reserve(static_cast<size_t>(std::max(0, spare_slots)));
@@ -369,8 +379,7 @@ void CudaMoePool::await_inflight_evict_if_needed(int pool_layer, std::span<const
 }
 
 void CudaMoePool::init_cuda_resources(CudaContext& ctx) {
-    release_cuda_resources();
-    device_id = ctx.info().device_id;
+    if (device_id < 0) device_id = ctx.info().device_id;
     const auto guard = ctx.activate();
     FUSIONRT_CUDA_CHECK(cudaStreamCreateWithFlags(&swap_stream, cudaStreamNonBlocking));
     FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&swap_ready_ev, cudaEventDisableTiming));
@@ -1387,13 +1396,8 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
 }
 
 bool CudaMoePool::ensure_async_ring(CudaContext& ctx) {
-    if (async_ring && async_ring->ready()) {
-        async_cpu_workers_ = &ctx.cpu_workers();
-        async_cpu_ws_ = &ctx.cpu_moe_workspace();
-        async_cpu_q8_.store(ctx.cpu_moe_q8(), std::memory_order_release);
-        return true;
-    }
-    if (layers.empty() || l1_slots <= 0 || !d_slot_map.data) return false;
+    if (async_ring && async_ring->ready()) return true;
+    if (layers.empty() || !layers[0].layer || l1_slots <= 0 || !d_slot_map.data) return false;
     const int H = layers[0].layer->cfg.hidden_size;
     int max_k = layers[0].layer->cfg.top_k;
     for (const auto& lr : layers) {
@@ -1401,22 +1405,51 @@ bool CudaMoePool::ensure_async_ring(CudaContext& ctx) {
             return false;
         max_k = std::max(max_k, lr.layer->cfg.top_k);
     }
+    return prepare_async_ring(ctx, static_cast<int>(layers.size()), H, max_k);
+}
+
+bool CudaMoePool::prepare_async_ring(CudaContext& ctx, int num_layers, int hidden, int top_k) {
     auto ring = std::make_unique<cuda_ops::MoeAsyncRingState>();
-    if (!ring->init(static_cast<int>(layers.size()), H, max_k, ctx.stream())) return false;
+    if (!ring->init(num_layers, hidden, top_k, ctx.stream())) return false;
+    async_worker_seq.assign(static_cast<size_t>(num_layers), 0u);
+    async_consumed_seq.assign(static_cast<size_t>(num_layers), 0u);
     const auto* wait_profile = std::getenv("FUSIONRT_MOE_WAIT_PROFILE");
     profile_async_wait = wait_profile && std::string_view(wait_profile) == "1";
     async_ring = std::move(ring);
-    async_worker_seq.assign(layers.size(), 0u);
-    async_consumed_seq.assign(layers.size(), 0u);
     async_cpu_workers_ = &ctx.cpu_workers();
     async_cpu_ws_ = &ctx.cpu_moe_workspace();
     async_cpu_q8_.store(ctx.cpu_moe_q8(), std::memory_order_release);
     async_stop_.store(false, std::memory_order_release);
     async_active_.store(false, std::memory_order_release);
-    if (!async_worker_.joinable()) {
+    device_id = ctx.info().device_id;
+    try {
         async_worker_ = std::thread([this]() { async_worker_loop(); });
+    } catch (const std::system_error&) {
+        async_ring.reset();
+        return false;
     }
     return true;
+}
+
+void CudaMoeAsyncStepScope::finish(bool sync_stream) const {
+    std::exception_ptr failure;
+    for (const auto& pool : weights_.moe_pools()) {
+        if (!pool || !pool->async_step_in_flight) continue;
+        try {
+            pool->finish_async_step(ctx_, ctx_.stream(), sync_stream);
+        } catch (...) {
+            if (!failure) failure = std::current_exception();
+        }
+    }
+    if (failure) std::rethrow_exception(failure);
+}
+
+CudaMoeAsyncStepScope::~CudaMoeAsyncStepScope() {
+    try {
+        finish(true);
+    } catch (const std::exception& error) {
+        std::clog << "MoE async step cleanup failed: " << error.what() << '\n';
+    }
 }
 
 void CudaMoePool::stop_async_worker() {
@@ -1456,9 +1489,14 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
         on_layer_step_begin(-1, stream);
         return;
     }
-    if (sync_stream) FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto status = sync_stream ? cudaStreamSynchronize(stream) : cudaSuccess;
     if (prefetch) prefetch->finish(*this);
     async_step_in_flight = false;
+    {
+        std::lock_guard<std::mutex> lk(async_mu_);
+        async_active_.store(false, std::memory_order_release);
+    }
+    FUSIONRT_CUDA_CHECK(status);
 
     bool any_fired = false;
     const size_t L = layers.size();
@@ -1471,10 +1509,6 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
     }
     if (!any_fired) {
         on_layer_step_begin(-1, stream);
-        {
-            std::lock_guard<std::mutex> lk(async_mu_);
-            async_active_.store(false, std::memory_order_release);
-        }
         return;
     }
 
@@ -1565,10 +1599,6 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
                              counters ? static_cast<long long>(counters->total) : -1LL);
             }
         }
-    }
-    {
-        std::lock_guard<std::mutex> lk(async_mu_);
-        async_active_.store(false, std::memory_order_release);
     }
 }
 

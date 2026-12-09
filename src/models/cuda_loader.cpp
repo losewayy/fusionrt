@@ -427,6 +427,12 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
 }  // namespace
 
 void CudaModelWeights::init_synthetic(CudaContext& ctx, uint64_t seed, const CudaLoadHooks& hooks) {
+    ctx.synchronize();
+    moe_prefetch_.reset();
+    for (auto& pool : moe_pools_) pool->release_cuda_resources();
+    moe_pools_.clear();
+    global_expert_arena_.reset();
+    moe_dispatch_.release();
     mtp_ = {};
     gemma_inputs_ = {};
     qwen4exp_ = {};
@@ -435,7 +441,6 @@ void CudaModelWeights::init_synthetic(CudaContext& ctx, uint64_t seed, const Cud
     // a previous model on a shared context so its dangling layers can never be
     // streamed or re-populated for these transient synthetic tensors.
     ctx.attach_moe_window(make_cuda_moe_window(ctx, {}));
-    if (streams_weights()) ctx.synchronize();
     stage_.init(ctx, {}, 0);
     gdn_stages_.clear();
     std::mt19937_64 rng(seed);
@@ -583,6 +588,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                                      std::vector<CudaSparseMoELayer>& moe_layers,
                                      const std::vector<std::vector<int32_t>>& ranked_experts, bool pack_native,
                                      CudaWeightStaging& stage, std::span<const size_t> trunk_bytes,
+                                     std::shared_ptr<CudaMoePrefetch>& out_prefetch,
                                      std::vector<int>& gdn_stages, L2HostBudget* l2 = nullptr,
                                      std::vector<std::shared_ptr<CudaMoePool>>* out_pools = nullptr,
                                      const GlobalExpertArena* heat_prior = nullptr,
@@ -668,6 +674,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
     };
     std::vector<PoolAssign> pool_assign(raw.layers.size());
     std::vector<std::shared_ptr<CudaMoePool>> built_pools;
+    std::shared_ptr<CudaMoePrefetch> prepared_prefetch;
     if (out_pools && cfg_out.moe.global_arena && mapped_moe_slots(cfg_out.moe) &&
         cfg_out.gpu_experts.size() >= static_cast<size_t>(cfg_out.num_layers) && !stage.capacity()) {
         struct PoolKey {
@@ -714,12 +721,20 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             found->total_slots += res;
         }
         const auto prefetch_mode = moe_prefetch_mode();
-        const auto& prefetch_hw = ctx.cost_hardware();
-        const bool auto_prefetch = prefetch_mode == MoePrefetchMode::Auto && !readonly_cache &&
-            prefetch_hw.pcie_h2d_gbps > 0 &&
-            prefetch_hw.pcie_h2d_gbps >= 0.6 * std::max(1.0, prefetch_hw.cpu_q4_gemv_gbps);
-        const bool reserve_prefetch = prefetch_mode == MoePrefetchMode::Reserve || auto_prefetch ||
-            (prefetch_mode == MoePrefetchMode::Enabled && prefetch_hw.pcie_h2d_gbps > 0);
+        const int top_k = cfg_out.moe.top_k;
+        const bool reserve_prefetch = top_k > 0 && top_k <= cuda_ops::kMoeAsyncMaxK &&
+            cfg_out.moe.hidden_size > 0 && moe_prefetch_allowed(ctx, prefetch_mode, !!readonly_cache);
+        constexpr int reserve = cuda_ops::kMoePrefetchSlots;
+        const auto can_reserve = [&](const PoolBuild& b) {
+            const auto& p = *b.pool;
+            const size_t unit = p.slot_weight_bytes();
+            if (!reserve_prefetch || !unit || p.E >= UINT16_MAX / reserve ||
+                p.l1_slots < static_cast<int>(p.layers.size()) + reserve) return false;
+            if (readonly_cache) return true;
+            const int cold = static_cast<int>(p.layers.size()) * p.E - p.l1_slots;
+            return l2 && l2->enabled &&
+                std::min(l2->pinned_remaining, l2->owned_remaining) / unit >= static_cast<size_t>(cold + reserve + 1);
+        };
         for (auto& b : buckets) {
             auto& p = *b.pool;
             p.readonly_cache = readonly_cache;
@@ -737,16 +752,47 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             p.gpu_down_w = resident_arena.alloc_tensor({p.l1_slots, b.key.d1, b.key.d2}, b.key.d_dt);
             p.unit_down = p.gpu_down_w.nbytes() / static_cast<size_t>(p.l1_slots);
             p.d_slot_map = resident_arena.alloc_tensor({static_cast<int64_t>(b.raw_layers.size()) * p.E}, DType::I32);
-            const int reserve = cuda_ops::kMoePrefetchSlots;
-            const int cold = static_cast<int>(b.raw_layers.size()) * p.E - p.l1_slots;
-            const bool can_pin_l2 = l2 && l2->enabled &&
-                static_cast<size_t>(cold + reserve) * p.slot_weight_bytes() <=
-                    std::min(l2->pinned_remaining, l2->owned_remaining);
-            if (reserve_prefetch && (readonly_cache || can_pin_l2) &&
-                p.E < UINT16_MAX / reserve && p.l1_slots >= static_cast<int>(b.raw_layers.size()) + reserve) {
-                p.prefetch_slots = reserve;
-                p.l1_slots -= reserve;
+            p.layers.resize(b.raw_layers.size());
+        }
+        const bool reserve_only = prefetch_mode == MoePrefetchMode::Reserve;
+        if (!reserve_only && std::ranges::any_of(buckets, can_reserve)) {
+            size_t staging_bytes = 0;
+            if (readonly_cache) {
+                for (const auto& b : buckets)
+                    if (can_reserve(b)) staging_bytes = std::max(staging_bytes, b.pool->slot_weight_bytes());
             }
+            prepared_prefetch = CudaMoePrefetch::prepare(ctx, raw.layers.size(), staging_bytes);
+        }
+        for (auto& b : buckets) {
+            auto& p = *b.pool;
+            const int cold = static_cast<int>(p.layers.size()) * p.E - p.l1_slots;
+            const auto allocate_l2 = [&](int cold_slots, int min_spare) {
+                const size_t unit = p.slot_weight_bytes();
+                if (!l2 || !l2->enabled || cold_slots <= 0 || !unit) return false;
+                const size_t available_slots = std::min(l2->pinned_remaining, l2->owned_remaining) / unit;
+                if (available_slots < static_cast<size_t>(cold_slots + min_spare)) return false;
+                const int spare = static_cast<int>(std::min(size_t{32}, available_slots - cold_slots));
+                if (!p.init_disjoint_l2(cold_slots, spare)) return false;
+                const size_t bytes = static_cast<size_t>(cold_slots + spare) * unit;
+                l2->pinned_remaining -= bytes;
+                l2->owned_remaining -= bytes;
+                l2->pinned_bytes += bytes;
+                l2->owned_bytes += bytes;
+                return true;
+            };
+
+            // Commit the carve-out only after every optional resource succeeds.
+            // Until then, neither the resident mapping nor the L2 budget changes.
+            if ((reserve_only || prepared_prefetch) && can_reserve(b) &&
+                p.prepare_async_ring(ctx, static_cast<int>(p.layers.size()), cfg_out.moe.hidden_size, top_k)) {
+                if (readonly_cache || allocate_l2(cold + reserve, 1)) {
+                    p.prefetch_slots = reserve;
+                    p.l1_slots -= reserve;
+                } else {
+                    p.release_cuda_resources();
+                }
+            }
+            if (!p.disjoint_l2 && !readonly_cache) allocate_l2(cold, 0);
 
             GlobalExpertArena::Config ac{};
             ac.num_layers = static_cast<int>(b.raw_layers.size());
@@ -761,7 +807,6 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             ac.recent_min = 2;
             ac.swap_margin = 1.25;
             p.arena = GlobalExpertArena(ac);
-            p.layers.resize(b.raw_layers.size());
             // Interleave L1 slots across all pool layers by rank so ElasticSlotBorrower
             // borrows only the coldest ~15% from every layer instead of wiping tail layers.
             int max_res = 0;
@@ -781,29 +826,10 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                     }
                 }
             }
-            if (l2 && l2->enabled) {
-                const int cold_slots = static_cast<int>(b.raw_layers.size()) * p.E - p.l1_slots;
-                const size_t unit = p.slot_weight_bytes();
-                const size_t cold_bytes = static_cast<size_t>(std::max(0, cold_slots)) * unit;
-                const size_t avail_l2 = std::min(l2->pinned_remaining, l2->owned_remaining);
-                if (cold_slots > 0 && unit > 0 && avail_l2 >= cold_bytes) {
-                    const int spare = static_cast<int>(std::min(size_t{32}, (avail_l2 - cold_bytes) / unit));
-                    const size_t bytes = cold_bytes + static_cast<size_t>(spare) * unit;
-                    // Commit each slab cohort before materialization by any layer.
-                    // A later pageable/mapped cohort may spend only the remainder.
-                    l2->pinned_remaining -= bytes;
-                    l2->owned_remaining -= bytes;
-                    if (p.init_disjoint_l2(cold_slots, spare)) {
-                        l2->pinned_bytes += bytes;
-                        l2->owned_bytes += bytes;
-                    } else {
-                        l2->pinned_remaining += bytes;
-                        l2->owned_remaining += bytes;
-                    }
-                }
-            }
             built_pools.push_back(b.pool);
         }
+        if (std::ranges::none_of(built_pools, [](const auto& p) { return p->prefetch_slots > 0; }))
+            prepared_prefetch.reset();
         if (!built_pools.empty()) {
             std::clog << "MoE shared L1 pools: buckets=" << built_pools.size();
             for (const auto& p : built_pools)
@@ -1113,8 +1139,34 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             p->init_cuda_resources(ctx);
         }
         *out_pools = std::move(built_pools);
+        out_prefetch = std::move(prepared_prefetch);
     }
     return true;
+}
+
+static void sync_loaded_moe_placement(CudaPlacementReport& report, const CudaModelWeights& weights) {
+    if (weights.moe_pools().empty()) return;
+    int resident = 0, cold = 0, l2_spare = 0, prefetch_capacity = 0, prefetch_enabled = 0;
+    for (const auto& pool : weights.moe_pools()) {
+        resident += pool->l1_slots;
+        cold += pool->arena.l2_slots();
+        l2_spare += static_cast<int>(pool->l2_free_slots.size());
+        prefetch_capacity += pool->prefetch_slots;
+        if (pool->prefetch) prefetch_enabled += pool->prefetch_slots;
+    }
+    for (const auto& layer : weights.moe_layers()) {
+        if (layer.global_pool) continue;
+        resident += layer.cfg.gpu_resident_experts;
+        cold += layer.cfg.num_experts - layer.cfg.gpu_resident_experts;
+    }
+    report.gpu_resident_experts = resident;
+    if (report.moe_global_arena) {
+        report.l1_expert_slots = resident;
+        report.l2_expert_slots = cold;
+    }
+    std::clog << "MoE loaded placement: l1_slots=" << resident << " l2_slots=" << cold
+              << " pinned_l2_swap_slots=" << l2_spare << " prefetch_capacity=" << prefetch_capacity
+              << " prefetch_enabled_slots=" << prefetch_enabled << '\n';
 }
 
 static HostTensor quantize_3d_host(CpuWorkers& workers, const HostTensor& src, DType target_dt) {
@@ -1331,6 +1383,7 @@ void CudaModelWeights::release(CudaContext& ctx) {
     stage_.init(ctx, {}, 0);
     gdn_stages_.clear();
     moe_dispatch_.release();
+    for (auto& pool : moe_pools_) pool->release_cuda_resources();
     moe_pools_.clear();
     global_expert_arena_.reset();
     qwen4exp_ = {};
@@ -1457,7 +1510,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     if (upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     qwen4exp_, hooks,
                                     layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
-                                    placement.ranked_experts, pack_native, stage_, trunk_bytes, gdn_stages_,
+                                    placement.ranked_experts, pack_native, stage_, trunk_bytes, moe_prefetch_, gdn_stages_,
                                     &l2_host, &moe_pools_, global_expert_arena_.get(),
                                     weight_placement.offload_tok_embeddings, &mapped_tok_embeddings_, readonly_cache,
                                     weight_placement.gather_tok_embeddings)) {
@@ -1470,7 +1523,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
                            tok_embeddings_, final_norm_w_, lm_head_w_, qwen4exp_, mtp_, streams_weights());
     }
     uploads.finish();
-    moe_prefetch_ = CudaMoePrefetch::create(ctx, *this);
+    if (moe_prefetch_) moe_prefetch_->attach(*this);
     rebuild_ir();
     if (l2_host.enabled)
         std::clog << "MoE L2 host complement copied_bytes=" << l2_host.owned_bytes
@@ -1479,6 +1532,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     hooks.start_sessions(kv_dtype, borrow ? moe_layers_.size() : 0);
     if (!private_weights && resize) ctx.owned_weight_end_ = weights.used();
     placement_ = weight_placement.report;
+    sync_loaded_moe_placement(*placement_, *this);
     if (auto* w = ctx.moe_window(); w && w->enabled()) w->register_layers(ctx, moe_layers_);
     sync_moe_device_dispatch(ctx);
     return true;
@@ -1580,7 +1634,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     if (upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     qwen4exp_, hooks,
                                     layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
-                                    placement.ranked_experts, false, stage_, trunk_bytes, gdn_stages_, &l2_host,
+                                    placement.ranked_experts, false, stage_, trunk_bytes, moe_prefetch_, gdn_stages_, &l2_host,
                                     &moe_pools_, global_expert_arena_.get(),
                                     weight_placement.offload_tok_embeddings, &mapped_tok_embeddings_, readonly_cache,
                                     weight_placement.gather_tok_embeddings)) {
@@ -1593,7 +1647,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
                            tok_embeddings_, final_norm_w_, lm_head_w_, qwen4exp_, mtp_, streams_weights());
     }
     uploads.finish();
-    moe_prefetch_ = CudaMoePrefetch::create(ctx, *this);
+    if (moe_prefetch_) moe_prefetch_->attach(*this);
     rebuild_ir();
     if (l2_host.enabled)
         std::clog << "MoE L2 host complement copied_bytes=" << l2_host.owned_bytes
@@ -1602,6 +1656,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     hooks.start_sessions(kv_dtype, borrow ? moe_layers_.size() : 0);
     if (!private_weights && resize) ctx.owned_weight_end_ = weights.used();
     placement_ = weight_placement.report;
+    sync_loaded_moe_placement(*placement_, *this);
     if (auto* w = ctx.moe_window(); w && w->enabled()) w->register_layers(ctx, moe_layers_);
     sync_moe_device_dispatch(ctx);
     return true;

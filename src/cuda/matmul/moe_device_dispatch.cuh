@@ -181,6 +181,7 @@ public:
                          int M, int K, cudaStream_t stream, int32_t* resolved = nullptr,
                          int prefetch_base = 0);
     void publish_prefetch(int layer, uint32_t generation, uint16_t route, cudaStream_t stream);
+    void revoke_prefetch(int layer, uint32_t generation, uint16_t route, cudaStream_t stream);
     void launch_wait_done(int layer, cudaStream_t stream, bool profile = false);
     void launch_merge_out(int layer, const float* moe_out, float* x_in_out,
                           int total_elems, bool has_gpu_out, bool add_residual, cudaStream_t stream);

@@ -368,13 +368,6 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         const int start = pos;
         int limit = std::min(remaining() - 1, batch_limit - 1);
         if (in_thought) limit = std::min(limit, std::max(0, options.thinking_budget - thinking_tokens - 1));
-        if (sam) {
-            const auto& scratch = ctx.scratch_arena();
-            const auto alignment = std::max<VkDeviceSize>(ctx.info().min_storage_offset_align, 256);
-            const auto used = detail::checked_align_up(scratch.used(), alignment);
-            const auto available = scratch.capacity() - std::min(used, scratch.capacity());
-            while (limit > 0 && scratch_bytes(ctx, limit + 1, false, true) > available) --limit;
-        }
         if (auto_depth) limit = controller.choose_depth(limit, std::max(0, start - mtp_pos));
         std::vector<int32_t> input{tokens.back()};
         std::vector<Sampler::Distribution> draft_probs;
@@ -448,7 +441,15 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
             }
             spec_stats.mtp_rewound_kv_rows += tentative;
         } else if (sam) {
-            sam->propose(tokens, limit, input, options.cancel);
+            // Only grow scratch for an admitted proposal, not for every SAM request.
+            sam->propose(tokens, limit, input, options.cancel, [&](int width) {
+                if (width >= batch_limit) return false;
+                if (ctx.try_reserve_scratch_memory(scratch_bytes(ctx, width + 1, false, true))) return true;
+                // A failed growth can discard the previous arena. Don't retry the
+                // same allocation on each scalar step in this request.
+                batch_limit = width;
+                return false;
+            });
         }
         if (cancel()) break;
 

@@ -4,6 +4,7 @@
 #include "fusionrt/tokenizer.h"
 
 #include <array>
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -87,8 +88,23 @@ void test_gate() {
     strict.observe_ar(10);
     const auto probe = strict.choose(medium, 1, 1);
     strict.observe_verify(medium, 1, probe, 1, 1, 19.7);
-    strict.advance(128);
-    require(!strict.choose(medium, 1, 1).width, "SAM ignored its measured 3% margin or reprobed a failed suffix");
+    strict.advance(127);
+    require(!strict.choose(medium, 1, 1).width && !strict.choose(medium, 2, 1).width,
+            "SAM ignored its measured 3% margin or retried before its suffix TTL");
+    strict.advance();
+    const auto retry_cold = strict.choose(medium, 1, 1);
+    require(retry_cold.probe, "SAM did not refill exploration after the failed-suffix TTL");
+    strict.observe_verify(medium, 1, retry_cold, 1, 1, 8);
+    require(strict.choose(medium, 1, 1).width == 1 && !strict.choose(medium, 1, 1).probe,
+            "A warm verification did not recover a cold bucket");
+
+    SamDraftGate debt;
+    debt.observe_ar(10);
+    debt.observe_lookup(250);
+    for (int i = 0; i < 64; ++i) debt.observe_lookup(0);
+    const auto debt_probe = debt.choose(medium, 1, 1);
+    debt.observe_verify(medium, 1, debt_probe, 1, 1, 18);
+    require(!debt.choose(medium, 2, 1).width, "SAM ignored request-level lookup losses");
 
     SamDraftGate cooled;
     cooled.observe_ar(10);
@@ -96,12 +112,12 @@ void test_gate() {
     require(!cooled.choose(short_corpus, 1, 7).width, "SAM admitted a corpus match below six tokens");
     const auto low = cooled.choose(short_dynamic, 1, 7);
     require(low.width == 3 && low.probe, "SAM did not admit its one short dynamic probe");
-    cooled.observe_verify(short_dynamic, 1, low, 0, 1, 1);
+    cooled.observe_verify(short_dynamic, 1, low, 0, 1, 14);
     require(cooled.choose(medium_corpus, 1, 7).probe, "Dynamic cooldown muted the independent corpus source");
     cooled.advance(31);
     require(!cooled.choose(medium, 2, 7).width, "SAM first cooldown ended before 32 steps");
     cooled.advance();
-    require(!cooled.choose(short_dynamic, 3, 7).width, "SAM retried a failed short-match bucket");
+    require(!cooled.choose(short_dynamic, 3, 7).width, "SAM refilled a short-match bucket too early");
     const auto medium_probe = cooled.choose(medium, 2, 7);
     require(medium_probe.probe, "SAM first cooldown did not expire at 32 steps");
     cooled.observe_verify(medium, 2, medium_probe, 0, 1, 20);
@@ -113,11 +129,28 @@ void test_gate() {
     cooled.observe_verify(medium, 4, retry, 1, 2, 40);
     require(!cooled.choose(strong, 4, 7).width && cooled.choose(strong, 5, 7).probe,
             "Only a genuinely new strong suffix can break cooldown");
+    cooled.advance(127);
+    require(!cooled.choose(medium, 4, 7).width, "SAM persistent rejection did not back off to 128 steps");
+    cooled.advance();
+    require(cooled.choose(medium, 4, 7).probe && cooled.choose(short_dynamic, 1, 7).probe,
+            "SAM did not refill the medium and short buckets after backoff");
 }
 
 void test_corpus() {
     struct Fixture {
-        const std::filesystem::path dir = "test-spec-corpus";
+        std::filesystem::path dir;
+        Fixture() {
+            const auto parent = std::filesystem::temp_directory_path();
+            std::random_device rng;
+            for (int attempt = 0; attempt < 16; ++attempt) {
+                auto candidate = parent / ("fusionrt-spec-corpus-" + std::to_string(rng()) + "-" + std::to_string(rng()));
+                if (std::filesystem::create_directory(candidate)) {
+                    dir = std::move(candidate);
+                    return;
+                }
+            }
+            throw std::runtime_error("Could not create a unique SAM test directory");
+        }
         ~Fixture() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
     } fixture;
     const auto& dir = fixture.dir;
@@ -141,6 +174,33 @@ void test_corpus() {
         const auto ids = tokenizer.encode(invalid, false);
         require(!corpus->lookup_query(ids, 7, static_cast<int>(ids.size()), out).draft_len,
                 "SAM corpus indexed ignored, binary or cross-file text");
+    }
+    const auto repeat_root = dir / "repeat";
+    std::filesystem::create_directory(repeat_root);
+    for (int file = 0; file < 4; ++file) {
+        std::ofstream sample(repeat_root / (std::to_string(file) + ".txt"));
+        sample << (file == 1 ? "abcdefX" : "abcdef");
+    }
+    std::ofstream(repeat_root / "oversize.txt") << std::string(70 << 10, 'z');
+    const std::array repeat_roots{repeat_root};
+    const auto repeated = load_spec_corpus(repeat_roots, tokenizer, tokenizer.vocab_size());
+    const auto suffix = tokenizer.encode("abcdef", false);
+    const auto matched = repeated->lookup_query(suffix, 7, 6, out);
+    require(matched.match_len == 6 && matched.draft_len == 1 && out[0] == tokenizer.encode("X", false).front(),
+            "SAM lost the only in-file continuation behind repeated file endings");
+    require(repeated->size() == 28, "SAM indexed a file beyond the per-file token limit");
+
+    std::filesystem::create_directory(dir / "private");
+    std::ofstream(dir / "private" / "text.txt") << "outside corpus";
+    const auto scan_root = dir / "scan";
+    std::filesystem::create_directory(scan_root);
+    std::error_code link_error;
+    std::filesystem::create_directory_symlink(dir / "private", scan_root / "link", link_error);
+    if (!link_error) {
+        const std::array link_roots{scan_root, scan_root / "link" / "text.txt",
+                                    scan_root / "link" / ".." / "private" / "text.txt"};
+        require(load_spec_corpus(link_roots, tokenizer, tokenizer.vocab_size())->size() == 0,
+                "SAM traversed a symlink or normalized it away before checking ancestors");
     }
 }
 

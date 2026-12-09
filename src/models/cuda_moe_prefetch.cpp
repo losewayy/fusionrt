@@ -5,9 +5,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
+#include <system_error>
 #include <thread>
 #if defined(_MSC_VER) || defined(__x86_64__)
 #include <immintrin.h>
@@ -74,6 +77,19 @@ MoePrefetchMode moe_prefetch_mode() {
     return MoePrefetchMode::Auto;
 }
 
+bool moe_prefetch_allowed(const CudaContext& ctx, MoePrefetchMode mode, bool readonly_source) {
+    if (!ctx.cpu_moe_q8() || mode == MoePrefetchMode::Off) return false;
+    if (mode == MoePrefetchMode::Reserve) return true;
+    const auto& hw = ctx.cost_hardware();
+    const auto& profile = ctx.device_profile();
+    const auto nonnegative = [](double value) { return std::isfinite(value) && value >= 0; };
+    if (!std::isfinite(hw.pcie_h2d_gbps) || hw.pcie_h2d_gbps <= 0 ||
+        !nonnegative(hw.pcie_latency_us) || !nonnegative(profile.launch_floor_us) ||
+        !nonnegative(profile.cpu_ddr_bw_gbps) || !nonnegative(hw.cpu_q4_gemv_gbps)) return false;
+    if (mode == MoePrefetchMode::Enabled) return true;
+    return !readonly_source && hw.cpu_q4_gemv_gbps > 0 && hw.pcie_h2d_gbps >= 0.6 * hw.cpu_q4_gemv_gbps;
+}
+
 struct CudaMoePrefetch::State {
     struct Layer {
         CudaMoePool* pool = nullptr;
@@ -95,15 +111,17 @@ struct CudaMoePrefetch::State {
         bool uploaded = false, accounted = false;
     };
 
-    State(CudaContext& ctx, const CudaModelWeights& weights, std::span<const int> experts)
-        : context(ctx.driver_context()), compute(ctx.stream()), predictor(experts, model_key(weights)),
-          layers(experts.size()), history(experts.size()), prefill_samples(experts.size()),
+    explicit State(CudaContext& ctx)
+        : context(ctx.driver_context()), compute(ctx.stream()),
           pcie_gbps(ctx.cost_hardware().pcie_h2d_gbps),
           launch_us(ctx.device_profile().launch_floor_us), pcie_us(ctx.cost_hardware().pcie_latency_us),
           cpu_ddr_gbps(ctx.device_profile().cpu_ddr_bw_gbps > 0 ? ctx.device_profile().cpu_ddr_bw_gbps : 30.0) {}
 
     ~State() {
-        thread.request_stop();
+        {
+            const std::lock_guard guard(mutex);
+            thread.request_stop();
+        }
         cv.notify_all();
         if (thread.joinable()) thread.join();
         const CudaDeviceGuard guard(context, std::nothrow);
@@ -118,7 +136,7 @@ struct CudaMoePrefetch::State {
         if (copy) (void)cudaStreamDestroy(copy);
         if (staging) (void)cuda_host_free(staging);
         if (samples) (void)cuda_host_free(samples);
-        if (copy) {
+        if (started) {
             std::clog << "MoE cross-layer prefetch: issued=" << issued << " hit=" << hits
                       << " late=" << late << " unused=" << unused << " cpu_misses=" << cpu_misses
                       << " h2d_bytes=" << h2d_bytes << " hit_routes=" << hit_routes
@@ -148,7 +166,7 @@ struct CudaMoePrefetch::State {
         for (int d = 1; d <= 2 && target >= d; ++d) {
             const auto& source = routes[target - d];
             if (source.frame == batch.frame && source.rows == batch.rows && source.k)
-                predictor.observe(target, d, source.view(), batch.view(), batch.rows, source.k, batch.k);
+                predictor->observe(target, d, source.view(), batch.view(), batch.rows, source.k, batch.k);
         }
     }
 
@@ -191,16 +209,23 @@ struct CudaMoePrefetch::State {
                 }
             }
         }
+        const std::unique_lock submission(cuda_graph_submission_mutex(), std::try_to_lock);
+        if (!submission) return;
         const std::lock_guard guard(mutex);
         for (auto& slot : slots) {
             if (slot.target < 0 || !slot.uploaded) continue;
             const auto& target = layers[slot.target];
-            if ((target.retired >= slot.generation &&
-                 (slot.accounted || target.pending.generation != slot.generation || !target.pending.rows)) ||
-                (slot.accounted && current_frame == slot.frame && current_layer > slot.target)) {
-                if (!slot.accounted) ++unused;
-                slot.target = -1;
-            }
+            const bool retired = target.retired == slot.generation || target.generation != slot.generation;
+            const bool pending = target.pending.generation == slot.generation && target.pending.rows;
+            const bool passed = slot.accounted && current_frame == slot.frame && current_layer > slot.target;
+            if (!passed && !(retired && (slot.accounted || !pending))) continue;
+            // The old consumer is past this slot. Queue revocation on the
+            // same stream that will overwrite it, before returning it to the pool.
+            slot.pool->async_ring->revoke_prefetch(target.local, slot.generation,
+                cuda_ops::moe_prefetch_route(slot.expert, slot.relative), copy);
+            FUSIONRT_CUDA_CHECK(cudaPeekAtLastError());
+            if (!slot.accounted) ++unused;
+            slot.target = -1;
         }
     }
 
@@ -212,7 +237,7 @@ struct CudaMoePrefetch::State {
         const auto* meta = layer.pool->async_ring->host_meta(layer.local);
         if ((meta->doorbell >> 1) == layer.expected) return nullptr;
         MoePrefetchPredictor::Candidate candidate;
-        if (!predictor.predict(source, target - source, routes.view(), layer.resident, {&candidate, 1}) ||
+        if (!predictor->predict(source, target - source, routes.view(), layer.resident, {&candidate, 1}) ||
             candidate.confidence < confidence) return nullptr;
         auto it = std::ranges::find_if(slots, [&](const auto& slot) {
             return slot.pool == layer.pool && slot.target < 0;
@@ -320,7 +345,7 @@ struct CudaMoePrefetch::State {
                 const double pack_us = pool.readonly_cache ? bytes / (1000.0 * std::max(1.0, cpu_ddr_gbps)) : 0;
                 const double transfer_us = pack_us + bytes / (1000.0 * pcie_gbps) + planes * pcie_us;
                 const double budget = d * layer_us - 2 * launch_us;
-                if (budget < transfer_us) continue;
+                if (!std::isfinite(transfer_us) || !std::isfinite(budget) || budget < transfer_us) continue;
                 auto* slot = reserve(layer, target, batch);
                 if (!slot) continue;
                 submit(target, *slot);
@@ -354,8 +379,28 @@ struct CudaMoePrefetch::State {
         return true;
     }
 
+    // Called under the submission mutex after a successful copy-stream join.
+    void retire_failed_copy() {
+        const std::lock_guard guard(mutex);
+        for (const auto& layer : layers) {
+            if (!layer.pool) continue;
+            auto* meta = layer.pool->async_ring->host_meta(layer.local);
+            std::atomic_ref(meta->prefetch_generation).store(0, std::memory_order_release);
+        }
+        for (auto& slot : slots) {
+            if (slot.lease < 0) continue;
+            slot.pool->prefetch_l2_lease.store(-1, std::memory_order_release);
+            slot.lease = -1;
+        }
+    }
+
     void run(std::stop_token stop) noexcept {
         try {
+            {
+                std::unique_lock lock(mutex);
+                cv.wait(lock, [&] { return started || stop.stop_requested(); });
+                if (stop.stop_requested()) return;
+            }
             const CudaDeviceGuard guard(context);
             const int count = static_cast<int>(layers.size());
             int cursor = 0;
@@ -401,6 +446,10 @@ struct CudaMoePrefetch::State {
                 }
             }
         } catch (const std::exception& error) {
+            failed.store(true, std::memory_order_release);
+            const CudaDeviceGuard guard(context, std::nothrow);
+            const std::lock_guard submission(cuda_graph_submission_mutex());
+            if (cudaStreamSynchronize(copy) == cudaSuccess) retire_failed_copy();
             std::clog << "MoE cross-layer prefetch stopped: " << error.what() << '\n';
         }
     }
@@ -412,13 +461,15 @@ struct CudaMoePrefetch::State {
     int32_t* samples = nullptr;
     mutable std::mutex mutex, predictor_mutex;
     std::condition_variable cv;
-    MoePrefetchPredictor predictor;
+    std::optional<MoePrefetchPredictor> predictor;
     std::vector<Layer> layers;
     std::vector<Slot> slots;
     std::vector<Routes> history, prefill_samples;
     std::jthread thread;
     int active_layers = 0;
     uint64_t frame = 0, sample_frame = 0;
+    std::atomic_bool failed{false};
+    bool started = false;
     bool sample_open = false, sample_pending = false, copy_in_flight = false;
     double pcie_gbps, launch_us, pcie_us, cpu_ddr_gbps, layer_us = 0;
     Clock::time_point last_route;
@@ -432,37 +483,40 @@ struct CudaMoePrefetch::State {
 CudaMoePrefetch::CudaMoePrefetch(std::unique_ptr<State> state) : state_(std::move(state)) {}
 CudaMoePrefetch::~CudaMoePrefetch() = default;
 
-std::shared_ptr<CudaMoePrefetch> CudaMoePrefetch::create(CudaContext& ctx, CudaModelWeights& weights) {
-    const auto mode = moe_prefetch_mode();
-    if (mode != MoePrefetchMode::Enabled && mode != MoePrefetchMode::Auto) return {};
-    size_t staging_bytes = 0;
-    bool supported = false;
-    for (const auto& pool : weights.moe_pools()) {
-        if (!pool->prefetch_slots || (!pool->readonly_cache && !pool->disjoint_l2)) continue;
-        supported = true;
-        if (pool->readonly_cache) staging_bytes = std::max(staging_bytes, pool->slot_weight_bytes());
-    }
-    if (!supported) return {};
-    std::vector<int> experts;
-    for (const auto& layer : weights.moe_layers()) experts.push_back(layer.cfg.num_experts);
-    auto state = std::make_unique<State>(ctx, weights, experts);
-    const auto& profile = weights.config().moe.heat_profile;
-    if (!profile.empty() && state->predictor.load(std::filesystem::u8path(profile)))
-        std::clog << "MoE cross-layer prefetch loaded fprof transitions\n";
+std::shared_ptr<CudaMoePrefetch> CudaMoePrefetch::prepare(CudaContext& ctx, size_t layer_count, size_t staging_bytes) {
+    auto state = std::make_unique<State>(ctx);
     if (cudaStreamCreateWithFlags(&state->copy, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreateWithFlags(&state->copy_done, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&state->sample_event, cudaEventDisableTiming) != cudaSuccess ||
         (staging_bytes && cuda_host_alloc(reinterpret_cast<void**>(&state->staging), staging_bytes,
                                          cudaHostAllocDefault) != cudaSuccess) ||
-        cuda_host_alloc(reinterpret_cast<void**>(&state->samples), experts.size() * sample_stride * sizeof(int32_t),
+        cuda_host_alloc(reinterpret_cast<void**>(&state->samples), layer_count * sample_stride * sizeof(int32_t),
                         cudaHostAllocDefault) != cudaSuccess) {
         (void)cudaGetLastError();
         return {};
     }
-    auto prefetch = std::shared_ptr<CudaMoePrefetch>(new CudaMoePrefetch(std::move(state)));
-    auto& s = *prefetch->state_;
+    auto* const worker_state = state.get();
+    try {
+        state->thread = std::jthread([worker_state](std::stop_token stop) { worker_state->run(stop); });
+    } catch (const std::system_error&) {
+        return {};
+    }
+    return std::shared_ptr<CudaMoePrefetch>(new CudaMoePrefetch(std::move(state)));
+}
+
+void CudaMoePrefetch::attach(CudaModelWeights& weights) {
+    auto& s = *state_;
+    std::vector<int> experts;
+    for (const auto& layer : weights.moe_layers()) experts.push_back(layer.cfg.num_experts);
+    s.layers.resize(experts.size());
+    s.history.resize(experts.size());
+    s.prefill_samples.resize(experts.size());
+    s.predictor.emplace(experts, model_key(weights));
+    const auto& profile = weights.config().moe.heat_profile;
+    if (!profile.empty() && s.predictor->load(std::filesystem::u8path(profile)))
+        std::clog << "MoE cross-layer prefetch loaded fprof transitions\n";
     for (const auto& pool : weights.moe_pools()) {
-        if (!pool->prefetch_slots || (!pool->readonly_cache && !pool->disjoint_l2)) continue;
+        if (!pool->prefetch_slots) continue;
         for (size_t i = 0; i < pool->layers.size(); ++i) {
             auto& layer = s.layers[pool->layers[i].model_moe_index];
             layer.pool = pool.get();
@@ -471,16 +525,20 @@ std::shared_ptr<CudaMoePrefetch> CudaMoePrefetch::create(CudaContext& ctx, CudaM
             if (pool->disjoint_l2) layer.l2.resize(pool->E);
         }
         for (int i = 0; i < pool->prefetch_slots; ++i) s.slots.push_back({pool.get(), i});
-        pool->prefetch = prefetch.get();
+        pool->prefetch = this;
     }
-    s.thread = std::jthread([&s](std::stop_token stop) { s.run(stop); });
-    return prefetch;
+    {
+        const std::lock_guard guard(s.mutex);
+        s.started = true;
+    }
+    s.cv.notify_one();
 }
 
 void CudaMoePrefetch::begin(CudaMoePool& pool) {
     auto& s = *state_;
     {
         const std::lock_guard lock(s.mutex);
+        if (s.failed.load(std::memory_order_acquire)) return;
         if (!s.active_layers) ++s.frame;
         for (const auto& ref : pool.layers) {
             auto& layer = s.layers[ref.model_moe_index];
@@ -508,6 +566,8 @@ void CudaMoePrefetch::finish(CudaMoePool& pool) {
         auto& layer = s.layers[ref.model_moe_index];
         if (!layer.active) continue;
         s.collect(layer);
+        auto* meta = pool.async_ring->host_meta(layer.local);
+        std::atomic_ref(meta->prefetch_generation).store(0, std::memory_order_release);
         layer.retired = layer.generation;
         layer.active = false;
         --s.active_layers;
@@ -515,17 +575,20 @@ void CudaMoePrefetch::finish(CudaMoePool& pool) {
 }
 
 void CudaMoePrefetch::drain_l2_source(const CudaMoePool& pool) {
-    if (pool.prefetch_l2_lease.load(std::memory_order_acquire) < 0) return;
+    auto& s = *state_;
+    if (pool.prefetch_l2_lease.load(std::memory_order_acquire) < 0 &&
+        !s.failed.load(std::memory_order_acquire)) return;
     // After finish() no new lease can be taken for this pool. Serialize with
     // an issuer that passed its final check but has not queued all planes yet.
     const std::lock_guard submission(cuda_graph_submission_mutex());
-    FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(state_->copy));
+    FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(s.copy));
+    if (s.failed.load(std::memory_order_acquire)) s.retire_failed_copy();
 }
 
 void CudaMoePrefetch::begin_sample(cudaStream_t stream) {
     auto& s = *state_;
     const std::lock_guard lock(s.mutex);
-    if (s.sample_pending || stream != s.compute) return;
+    if (s.failed.load(std::memory_order_acquire) || s.sample_pending || stream != s.compute) return;
     s.sample_open = true;
     ++s.sample_frame;
     for (auto& batch : s.prefill_samples) batch.rows = 0;
@@ -554,7 +617,7 @@ void CudaMoePrefetch::end_sample(cudaStream_t stream) {
 
 std::string CudaMoePrefetch::fprof_section() const {
     const std::lock_guard lock(state_->predictor_mutex);
-    return state_->predictor.fprof_section();
+    return state_->predictor->fprof_section();
 }
 
 }  // namespace fusionrt

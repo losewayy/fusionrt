@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../core/spec_cost.h"
+
 #include <charconv>
 #include <cmath>
 #include <filesystem>
@@ -63,8 +65,11 @@ struct SpeculativeArgs {
 
     void validate(bool has_target) const {
         if (p_min_set && !mtp) throw std::invalid_argument("--spec-p-min requires --spec-mtp");
-        if (ngram < 0 || draft_tokens < 0 || (draft_tokens == 0 && !mtp) || (draft_tokens_set && draft_path.empty() && !mtp))
-            throw std::invalid_argument("Expected --spec-ngram >= 0 and --draft-tokens > 0 (or auto) with --draft-model or --spec-mtp");
+        if (ngram < 0 || ngram > SamDraftGate::max_draft)
+            throw std::invalid_argument("Expected --spec-ngram in [0, " +
+                                        std::to_string(SamDraftGate::max_draft) + "] (0 disables SAM)");
+        if (draft_tokens < 0 || (draft_tokens == 0 && !mtp) || (draft_tokens_set && draft_path.empty() && !mtp))
+            throw std::invalid_argument("Expected --draft-tokens > 0 with --draft-model or --spec-mtp (auto requires --spec-mtp)");
         if (mtp && (!has_target || ngram > 0 || !draft_path.empty()))
             throw std::invalid_argument("--spec-mtp requires a target GGUF and excludes --spec-ngram and --draft-model");
         if (!draft_path.empty() && (!has_target || ngram > 0 ||

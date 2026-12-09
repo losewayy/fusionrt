@@ -101,7 +101,7 @@ inline void test_moe_device_dispatch(CudaContext& ctx) {
     {
         // Replay the same graph with late/stale publication, then both ping-pong slots.
         cuda_ops::MoeAsyncRingState ring;
-        require(ring.init(1, 4, 2, ctx.stream()), "prefetch test ring");
+        require(ring.init(2, 4, 2, ctx.stream()), "prefetch test ring");
         Tensor ids, weights;
         upload_routes(2, 2, {2, 0, 2, 1}, {0.5f, 0.5f, 0.5f, 0.5f}, ids, weights);
         const auto input = ctx.upload(HostTensor::create({2, 4}, DType::F32), false);
@@ -145,6 +145,34 @@ inline void test_moe_device_dispatch(CudaContext& ctx) {
                     meta->prefetch_hit_slots == (1u << slot) && snapshot.data<int32_t>()[2] == 2 + slot,
                     "early prefetch did not claim both references to the same expert");
         }
+
+        // Ring layers 0 and 1 stand for L2 and L5 in the same pool. L5 reuses
+        // the same physical slot after L2 has consumed it in the first forward.
+        constexpr uint32_t reused_generation = 5;
+        const auto route = cuda_ops::moe_prefetch_route(2, 0);
+        auto* later = ring.host_meta(1);
+        begin(reused_generation);
+        std::atomic_ref(later->prefetch_generation).store(reused_generation, std::memory_order_release);
+        ring.publish_prefetch(0, reused_generation, route, copy);
+        FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(copy));
+        graph.launch(stream);
+        ctx.synchronize();
+        require(meta->prefetch_hit_slots == 1, "L2 did not consume the first publication");
+
+        ring.revoke_prefetch(0, reused_generation, route, copy);
+        ring.publish_prefetch(1, reused_generation, route, copy);
+        FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(copy));
+        ring.launch_dispatch(1, 4, state.d_slot_map() + 4, ids.ptr<int32_t>(), weights.ptr<float>(),
+                             input.ptr<float>(), 2, 2, stream, resolved.ptr<int32_t>(), 2);
+        ctx.synchronize();
+        require(later->prefetch_hit_slots == 1, "L5 did not reuse the physical slot");
+
+        // Even an interrupted step that left L2's generation unchanged must
+        // miss rather than consume the now-overwritten physical slot.
+        graph.launch(stream);
+        ctx.synchronize();
+        require(meta->miss_count == 2 && !meta->prefetch_hit_slots && ctx.download(resolved).data<int32_t>()[2] == -1,
+                "Second forward of L2 used a publication for a slot overwritten by L5");
     }
 
     // ------------------------------------------------------------------

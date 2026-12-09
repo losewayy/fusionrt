@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -13,11 +14,13 @@ struct CudaMoePool;
 
 enum class MoePrefetchMode { Off, Auto, Reserve, Enabled };
 MoePrefetchMode moe_prefetch_mode();
+bool moe_prefetch_allowed(const CudaContext&, MoePrefetchMode, bool readonly_source);
 
 // Owns the copy stream, CPU predictor and the lifetime of temporary L1 slots.
 class CudaMoePrefetch {
 public:
-    static std::shared_ptr<CudaMoePrefetch> create(CudaContext&, CudaModelWeights&);
+    static std::shared_ptr<CudaMoePrefetch> prepare(CudaContext&, size_t layer_count, size_t staging_bytes);
+    void attach(CudaModelWeights&);
     ~CudaMoePrefetch();
 
     void begin(CudaMoePool&);

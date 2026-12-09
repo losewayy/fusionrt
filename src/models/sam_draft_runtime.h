@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <memory>
+#include <type_traits>
 
 namespace fusionrt {
 
@@ -22,22 +23,23 @@ public:
 #endif
     }
 
+    template <typename Fits = std::nullptr_t>
     int propose(std::span<const int32_t> history, int limit, std::vector<int32_t>& input,
-                const std::atomic_bool* cancel) {
+                const std::atomic_bool* cancel, Fits fits = nullptr) {
         gate_.advance();
         decision_ = {};
         if (limit <= 0) return 0;
+        const auto start = Clock::now();
         if (!index_.size()) {
             index_.reserve(history.size());
             index_.append(history);
         }
-        const auto start = Clock::now();
         index_.append(history.subspan(index_.size()));
         const auto tail = history.last(std::min<size_t>(64, history.size()));
         const auto dynamic = index_.lookup_self(limit, SamDraftGate::min_match_dynamic, dynamic_, cancel);
         const auto corpus = corpus_ ? corpus_->lookup_query(tail, limit, SamDraftGate::min_match_corpus, external_, cancel)
                                     : SamDraftMatch{};
-        const auto take = [&](SamDraftMatch match, const auto& draft) {
+        const auto take = [&](SamDraftMatch match, const auto& draft, const int32_t*& selected) {
             if (!match.draft_len) return;
             uint64_t key = UINT64_C(0xcbf29ce484222325);
             for (const auto token : tail.last(std::min<size_t>(8, match.match_len)))
@@ -49,12 +51,28 @@ public:
             match_ = match;
             suffix_ = key;
             decision_ = decision;
-            input.resize(1);
-            input.insert(input.end(), draft.begin(), draft.begin() + decision.width);
+            selected = draft.data();
         };
-        take(dynamic, dynamic_);
-        take(corpus, external_);
-        gate_.observe_lookup(elapsed(start));
+        for (;;) {
+            const int32_t* selected = nullptr;
+            decision_ = {};
+            take(dynamic, dynamic_, selected);
+            take(corpus, external_, selected);
+            if (!selected) break;
+            if constexpr (!std::is_same_v<Fits, std::nullptr_t>) {
+                if (!fits(decision_.width)) {
+                    limit = decision_.width - 1;
+                    continue;
+                }
+            }
+            input.resize(1);
+            input.insert(input.end(), selected, selected + decision_.width);
+            break;
+        }
+#ifdef FUSIONRT_TEST_SAM_GATE
+        if (!sam_test_fixed_costs)
+#endif
+            gate_.observe_lookup(elapsed(start));
         return decision_.width;
     }
 
