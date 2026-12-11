@@ -474,7 +474,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     const int end = start_pos + count;
     const auto& pools = weights_.moe_pools();
     CudaExpertPrefillPhase prefill_pool_guard(ctx, pools);
-    const bool allow_prefill_windows = count >= 256 && !ctx.moe_route_trace &&
+    const bool allow_prefill_windows = count >= 512 && !ctx.moe_route_trace &&
         (!cancel || !cancel->load(std::memory_order_relaxed));
     std::span<const CudaSparseMoELayer> ordered_layers;
     if (allow_prefill_windows && use_fused && !prefix && !ws.prefill_tail) {
@@ -490,7 +490,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     // Keep the nearest page boundaries and space earlier ones further apart, plus any pinned prefix anchor.
     // When elastic PCIe streaming is active, avoid splitting the tail into 4 extra chunks that each re-stream L2.
     constexpr std::array full_page_offsets{15, 7, 3, 1, 0};
-    const bool lean_checkpoints = allow_prefill_windows && !weights_.moe_pools().empty() && inputs_embeds.empty();
+    const bool lean_checkpoints = !weights_.moe_pools().empty() && inputs_embeds.empty();
     size_t next_checkpoint = lean_checkpoints ? (full_page_offsets.size() - 2) : 0;
     const auto safe_boundary = [&](int pos) {
         for (const auto& span : inputs_embeds) {
@@ -513,7 +513,11 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         if (image_end > position && image_end > last_page_boundary) extra = std::min(extra, image_end);
         while (cursor < full_page_offsets.size()) {
             const int boundary = safe_boundary(last_page_boundary - full_page_offsets[cursor] * kKvPageTokens);
-            if (boundary <= position || (lean_checkpoints && (end - boundary) <= kKvPageTokens)) {
+            // In lean MoE offload mode, skip splits on short prompts (< 512 tokens), near-tail
+            // page splits (< 512 tokens from end), and redundant splits before an explicit prefix
+            // anchor so we never multiply full-table PCIe sweeps or CPU cold-expert scans.
+            if (boundary <= position ||
+                (lean_checkpoints && (count < 512 || (end - boundary) < 512 || extra < end))) {
                 ++cursor;
                 continue;
             }
@@ -537,10 +541,12 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     };
     int checkpoint = checkpoint_after(start_pos, next_checkpoint);
     const int minimum = cuda_mmq_prefill_min_rows(ctx);
+    const int tail_window_min = std::max(minimum, 256);
     const auto grouped_rows_fit = [&](int limit, int layer_tile) {
         size_t cursor = next_checkpoint;
         int boundary = checkpoint;
         for (int begin = 0; begin < count;) {
+            if (!layer_tile && begin > 0 && count - begin < tail_window_min) break;
             const int rows = rows_before(begin, boundary, limit);
             int tile = rows;
             if (layer_tile) tile = std::min(rows, layer_tile);
@@ -598,7 +604,13 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                 static_cast<size_t>(2 * rows) * sizeof(int), cudaMemcpyHostToDevice, ctx.stream()));
         }
         const bool last = begin + rows == count;
-        prefill_pool_guard.begin_chunk(!last);
+        if (!layer_tile && begin > 0 && count - begin < tail_window_min) {
+            prefill_pool_guard.finish();
+        } else {
+            const int next_begin = begin + rows;
+            const bool has_next_windowed = next_begin < count && (layer_tile || (count - next_begin) >= tail_window_min);
+            prefill_pool_guard.begin_chunk(has_next_windowed);
+        }
         const CudaMoePrefillSample sample(weights_.moe_prefetch(), ctx.stream());
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.ptr(), token_ids + begin, rows * sizeof(int32_t),
                                             cudaMemcpyHostToDevice, ctx.stream()));

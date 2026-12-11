@@ -204,10 +204,13 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
                     // A full GDN checkpoint contains the last logits, including for a forked prefix.
                     executor_->ensure_kv(ctx, turn.pos, turn.pos);
                 } else {
-                    // Preserve image span/bidirectional semantics. Text-only suffixes can yield.
+                    // Preserve image span/bidirectional semantics. Single-slot turns run all
+                    // prefill chunks inside one CudaExpertPrefillPhase to avoid repeated
+                    // MoE borrow/restore cycles; multi-slot turns yield between chunks.
                     const ImagePrefillSuffix suffix(opts.inputs_embeds, turn.pos);
-                    int rows = suffix.spans.empty() ? std::min(left, executor_->prefill_batch_limit(ctx)) : left;
-                    const bool has_anchor = suffix.spans.empty() && turn.reuse() && !sessions_->gdn().empty() &&
+                    const bool yield_chunks = suffix.spans.empty() && sessions_->num_slots() > 1;
+                    int rows = yield_chunks ? std::min(left, executor_->prefill_batch_limit(ctx)) : left;
+                    const bool has_anchor = yield_chunks && turn.reuse() && !sessions_->gdn().empty() &&
                         opts.prefix_anchor_tokens > turn.pos && opts.prefix_anchor_tokens < stats.prompt_tokens;
                     if (has_anchor) rows = std::min(rows, opts.prefix_anchor_tokens - turn.pos);
                     executor_->execute_prefill_chunks(ctx, turn.tokens.data() + turn.pos, rows, turn.pos, true,

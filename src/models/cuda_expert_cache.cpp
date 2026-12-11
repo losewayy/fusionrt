@@ -112,7 +112,7 @@ CudaExpertCache::Slot& CudaExpertCache::acquire(Transfer& transfer) {
 
 void CudaExpertCache::upload(std::span<const ExpertUpload> copies, cudaStream_t stream, ExpertUploadPhase phase) {
     const bool async_pack = phase == ExpertUploadPhase::Decode;
-    const bool parallel_pack = phase == ExpertUploadPhase::Prefill;
+    const bool parallel_pack = !async_pack;
     for (const auto& copy : copies) {
         const auto& src = copy.source;
         if (!copy.destination || !src.values || src.empty() || !src.block_bytes ||

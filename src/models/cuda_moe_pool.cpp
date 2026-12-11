@@ -723,7 +723,7 @@ void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens, CudaSharedEx
         ? std::clamp(static_cast<double>(2 * E + 16) / static_cast<double>(l1_slots), 0.15, 0.85)
         : 0.60;
     borrower = ElasticSlotBorrower(arena, ElasticSlotBorrower::Config{
-        .min_prefill_tokens = 256,
+        .min_prefill_tokens = 512,
         .min_fraction = std::min(0.5, ideal_frac),
         .max_fraction = ideal_frac,
     });

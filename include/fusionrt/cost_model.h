@@ -859,7 +859,7 @@ inline ColdExpertPath select_cold_expert_path(const CostHardware& hw, size_t exp
 
 // --- MoE large-T prefill batching and small-T dual-bus split ---
 
-inline constexpr int kMoePrefillUntiledRows = 4096;
+inline constexpr int kMoePrefillUntiledRows = 2048;
 inline constexpr int kMoePrefillUbatchMax = 8192;
 inline constexpr int kMoePrefillLayerTileRows = 1024;
 // Non-tileable per-token scratch (normalized input packet, router outputs and
@@ -869,7 +869,8 @@ inline constexpr size_t kMoePrefillResidentScratchPerToken = 32 * 1024;
 inline constexpr size_t kCudaPrefillDefaultScratchBytes = size_t{384} << 20;
 
 inline constexpr size_t cuda_prefill_scratch_budget(int rows) {
-    const size_t extra_rows = static_cast<size_t>(std::max(0, rows - kMoePrefillUntiledRows));
+    // 4096 rows runs tiled (sub_rows=1024) and fits comfortably inside the default 384 MiB arena.
+    const size_t extra_rows = static_cast<size_t>(std::max(0, rows - 4096));
     return kCudaPrefillDefaultScratchBytes + extra_rows * kMoePrefillResidentScratchPerToken;
 }
 
@@ -881,8 +882,8 @@ inline int select_moe_prefill_ubatch(const CostHardware& hw, size_t layer_missin
     const int ceiling = std::min(max_seq, kMoePrefillUbatchMax);
     if (!layer_missing_bytes || ceiling <= 512) return std::max(1, std::min(512, ceiling));
     const bool roomy = scratch_budget >= kCudaPrefillDefaultScratchBytes && hw.pcie_h2d_gbps > 0;
-    for (const int candidate : {kMoePrefillUbatchMax, kMoePrefillUntiledRows, 2048, 1024, 512}) {
-        if (candidate > ceiling || (candidate >= kMoePrefillUntiledRows &&
+    for (const int candidate : {kMoePrefillUbatchMax, 4096, 2048, 1024, 512}) {
+        if (candidate > ceiling || (candidate >= 4096 &&
             (!roomy || scratch_budget < cuda_prefill_scratch_budget(candidate)))) continue;
         if (static_cast<size_t>(candidate) * kMoePrefillResidentScratchPerToken <= scratch_budget)
             return candidate;

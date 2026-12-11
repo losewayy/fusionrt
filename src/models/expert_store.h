@@ -66,6 +66,10 @@ public:
                     int resident, const int32_t* expert_to_slot,
                     std::span<const int32_t> offloaded, CpuMoeL2Slabs&) const;
 
+    // Issue asynchronous OS read-ahead for file-backed cold experts (host_locations[e] < 0)
+    // so sequential NVMe I/O overlaps with GPU compute and PCIe DMA on cold first passes.
+    void prefetch_cold(std::span<const int32_t> host_locations) const noexcept;
+
 private:
     std::array<HostTensor, 3> planes_;
     const EncodedPlanes encoded_{};

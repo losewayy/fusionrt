@@ -582,6 +582,11 @@ int cuda_moe_auto_ubatch(CudaContext& ctx, const FusionModel& model, int max_seq
         size_t unit = 0;
         for (const auto* ht : {&layer.cpu_gate_up_w, &layer.cpu_up_w, &layer.cpu_down_w})
             if (ht->desc.ndim && ht->desc.shape[0]) unit += ht->desc.nbytes() / static_cast<size_t>(ht->desc.shape[0]);
+        if (unit == 0) {
+            for (const auto* gt : {&layer.gpu_gate_up_w, &layer.gpu_up_w, &layer.gpu_down_w})
+                if (gt->data && gt->ndim >= 1 && gt->shape[0] > 0)
+                    unit += gt->nbytes() / static_cast<size_t>(gt->shape[0]);
+        }
         max_missing = std::max(max_missing, unit * static_cast<size_t>(cold));
     }
     return select_moe_prefill_ubatch(ctx.cost_hardware(), max_missing, ctx.scratch_arena().capacity(), max_seq);

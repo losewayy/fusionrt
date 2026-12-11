@@ -258,6 +258,8 @@ void CudaSharedExpertPrefill::retire(const CudaSparseMoELayer& layer, int index,
 void CudaSharedExpertPrefill::issue_uploads() {
     try {
         const CudaDeviceGuard device(ctx_.driver_context());
+        size_t prefetched = 0;
+        constexpr size_t kMmapLookaheadLayers = 6;
         for (size_t job = 0;; ++job) {
             {
                 std::unique_lock lock(mutex_);
@@ -265,6 +267,14 @@ void CudaSharedExpertPrefill::issue_uploads() {
                     return stopping_ || (job < reserved_ && job < consumed_ + windows_.size());
                 });
                 if (stopping_) return;
+            }
+            const size_t target_prefetch = std::min(layers_.size(), job + kMmapLookaheadLayers);
+            while (prefetched < target_prefetch) {
+                const auto& entry = layers_[prefetched++];
+                if (entry.weights && entry.weights->expert_store && entry.weights->global_pool) {
+                    entry.weights->expert_store->prefetch_cold(
+                        {entry.host_locations, static_cast<size_t>(entry.weights->global_pool->E)});
+                }
             }
             upload_layer(job);
             {

@@ -1,8 +1,19 @@
 #include "expert_store.h"
 #include "../core/cpu_moe.h"
 
+#include <algorithm>
 #include <limits>
 #include <numeric>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 namespace fusionrt {
 
@@ -90,6 +101,74 @@ void ExpertStore::stage_cold(CpuWorkers* workers, CpuMoeWorkspace& ws, std::span
     else pack(0, tasks);
     out = {1, sizes_[0], sizes_[1], sizes_[2],
            stage.planes[0], stage.planes[1], stage.planes[2], stage.slots.data(), experts};
+}
+
+void ExpertStore::prefetch_cold(std::span<const int32_t> host_locations) const noexcept {
+    struct Span {
+        uintptr_t begin;
+        uintptr_t end;
+    };
+    const int experts = static_cast<int>(planes_[0].desc.shape[0]);
+    const int limit = std::min(experts, static_cast<int>(host_locations.size()));
+    std::vector<Span> spans;
+    spans.reserve(static_cast<size_t>(limit) * 4);
+    auto push = [&](std::span<const uint8_t> bytes) {
+        if (bytes.empty()) return;
+        const auto b = reinterpret_cast<uintptr_t>(bytes.data());
+        spans.push_back({b, b + bytes.size()});
+    };
+    if (has_encoded_planes()) {
+        for (size_t p = 0; p < encoded_.size(); ++p) {
+            if (encoded_[p].empty()) continue;
+            for (int e = 0; e < limit; ++e) {
+                if (host_locations[static_cast<size_t>(e)] >= 0) continue;
+                const auto& m = encoded_[p][static_cast<size_t>(e)];
+                if (m.values.is_file_backed()) push(m.values.bytes());
+                if (m.block_scales.is_file_backed()) push(m.block_scales.bytes());
+            }
+        }
+    } else {
+        for (size_t p = 0; p < planes_.size(); ++p) {
+            if (!sizes_[p] || !planes_[p].is_file_backed()) continue;
+            const auto all = planes_[p].bytes();
+            for (int e = 0; e < limit; ++e) {
+                if (host_locations[static_cast<size_t>(e)] >= 0) continue;
+                push(all.subspan(static_cast<size_t>(e) * sizes_[p], sizes_[p]));
+            }
+        }
+    }
+    if (spans.empty()) return;
+    std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) { return a.begin < b.begin; });
+    constexpr uintptr_t kCoalesceGap = 128 * 1024;
+    size_t merged = 0;
+    for (size_t i = 1; i < spans.size(); ++i) {
+        if (spans[i].begin <= spans[merged].end + kCoalesceGap) {
+            spans[merged].end = std::max(spans[merged].end, spans[i].end);
+        } else {
+            spans[++merged] = spans[i];
+        }
+    }
+    spans.resize(merged + 1);
+#ifdef _WIN32
+    using PrefetchFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+    static const PrefetchFn fn = []() -> PrefetchFn {
+        if (HMODULE k32 = GetModuleHandleW(L"kernel32.dll")) {
+            return reinterpret_cast<PrefetchFn>(GetProcAddress(k32, "PrefetchVirtualMemory"));
+        }
+        return nullptr;
+    }();
+    if (!fn) return;
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> entries(spans.size());
+    for (size_t i = 0; i < spans.size(); ++i) {
+        entries[i].VirtualAddress = reinterpret_cast<void*>(spans[i].begin);
+        entries[i].NumberOfBytes = static_cast<SIZE_T>(spans[i].end - spans[i].begin);
+    }
+    (void)fn(GetCurrentProcess(), static_cast<ULONG_PTR>(entries.size()), entries.data(), 0);
+#else
+    for (const auto& s : spans) {
+        (void)posix_madvise(reinterpret_cast<void*>(s.begin), static_cast<size_t>(s.end - s.begin), POSIX_MADV_WILLNEED);
+    }
+#endif
 }
 
 }  // namespace fusionrt
