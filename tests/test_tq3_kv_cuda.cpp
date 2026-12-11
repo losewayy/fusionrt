@@ -2,6 +2,7 @@
 #include "fusionrt/cuda_kernels.h"
 #include "fusionrt/types.h"
 #include "core/spec_cost.h"
+#include "cuda/sequence/qsa_attention.h"
 
 #include <cmath>
 #include <cstdint>
@@ -115,7 +116,8 @@ void test_tq3_attention_accuracy(CudaContext& ctx, int hd) {
     std::vector<float> h_q_dec(nq * hd);
     for (auto& x : h_q_dec) x = dist(rng);
 
-    auto run_dtype = [&](DType dt, std::vector<float>& prefill_out, std::vector<float>& decode_out) {
+    auto run_dtype = [&](DType dt, std::vector<float>& prefill_out, std::vector<float>& decode_out,
+                         std::vector<float>& qsa_out) {
         auto rewind = ctx.scratch_arena().scoped_rewind();
         CudaArena kv_arena;
         const size_t page_bytes = kv_row_nbytes(dt, kKvPageTokens * nkv * hd);
@@ -163,29 +165,60 @@ void test_tq3_attention_accuracy(CudaContext& ctx, int hd) {
             nq, nkv, hd, nullptr, seq_len, seq_len, scale, max_splits, ctx.stream(), false, dt,
             nullptr, nullptr, view);
 
+        // QSA sparse attention over 32 selected 4-token blocks + current tail block (splits > 1).
+        constexpr int top_k = 32;
+        std::vector<int32_t> h_topk(top_k);
+        for (int i = 0; i < top_k; ++i) h_topk[i] = i * 2;  // blocks 0, 2, ..., 62
+        auto ht_topk = HostTensor::create({1, top_k}, DType::I32);
+        std::memcpy(ht_topk.data<int32_t>(), h_topk.data(), top_k * sizeof(int32_t));
+        auto d_topk = ctx.upload(ht_topk);
+        auto d_qsa_out = Tensor::make_contiguous({nq, hd}, DType::F32, Backend::CUDA,
+            ctx.scratch_arena().alloc(static_cast<size_t>(nq) * hd * sizeof(float)));
+        const size_t split_floats = cuda_ops::qsa_sparse_gqa_split_floats(1, nq, nkv, hd, top_k);
+        float* split_scratch = split_floats > 0
+            ? static_cast<float*>(ctx.scratch_arena().alloc(split_floats * sizeof(float)))
+            : nullptr;
+        cuda_ops::qsa_sparse_gqa_f32(
+            d_q_dec.ptr<float>(), nullptr, nullptr, view, d_topk.ptr<int32_t>(),
+            d_qsa_out.ptr<float>(), 1, nq, nkv, hd, top_k, seq_len - 1, scale, ctx.stream(),
+            split_scratch, split_floats);
+
         FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
         auto hp = ctx.download(d_out);
         auto hd_out = ctx.download(d_dec_out);
+        auto hqsa_out = ctx.download(d_qsa_out);
         prefill_out.assign(hp.data<float>(), hp.data<float>() + seq_len * nq * hd);
         decode_out.assign(hd_out.data<float>(), hd_out.data<float>() + nq * hd);
+        qsa_out.assign(hqsa_out.data<float>(), hqsa_out.data<float>() + nq * hd);
     };
 
-    std::vector<float> ref_p, ref_d, k4_p, k4_d, tq3_p, tq3_d;
-    run_dtype(DType::F32, ref_p, ref_d);
-    run_dtype(DType::K4V4, k4_p, k4_d);
-    run_dtype(DType::TQ3, tq3_p, tq3_d);
+    std::vector<float> ref_p, ref_d, ref_qsa;
+    std::vector<float> k8v4_p, k8v4_d, k8v4_qsa;
+    std::vector<float> k4_p, k4_d, k4_qsa;
+    std::vector<float> tq3_p, tq3_d, tq3_qsa;
+    run_dtype(DType::F32, ref_p, ref_d, ref_qsa);
+    run_dtype(DType::K8V4, k8v4_p, k8v4_d, k8v4_qsa);
+    run_dtype(DType::K4V4, k4_p, k4_d, k4_qsa);
+    run_dtype(DType::TQ3, tq3_p, tq3_d, tq3_qsa);
 
+    const double cos_k8v4_qsa = cosine_sim(ref_qsa, k8v4_qsa);
     const double cos_k4_p = cosine_sim(ref_p, k4_p);
     const double cos_k4_d = cosine_sim(ref_d, k4_d);
+    const double cos_k4_qsa = cosine_sim(ref_qsa, k4_qsa);
     const double cos_tq3_p = cosine_sim(ref_p, tq3_p);
     const double cos_tq3_d = cosine_sim(ref_d, tq3_d);
+    const double cos_tq3_qsa = cosine_sim(ref_qsa, tq3_qsa);
 
     std::cout << "[INFO] HD=" << hd << " outlier KV attention cosine vs F32:"
-              << " TQ3(3.5b) prefill=" << cos_tq3_p << " decode=" << cos_tq3_d
-              << " | K4V4(4.5b) prefill=" << cos_k4_p << " decode=" << cos_k4_d << "\n";
+              << " TQ3(3.5b) prefill=" << cos_tq3_p << " decode=" << cos_tq3_d << " qsa_mma=" << cos_tq3_qsa
+              << " | K4V4(4.5b) prefill=" << cos_k4_p << " decode=" << cos_k4_d << " qsa_mma=" << cos_k4_qsa
+              << " | K8V4 qsa_mma=" << cos_k8v4_qsa << "\n";
     // Theoretical 3-bit Gaussian Lloyd-Max optimum is sqrt(1 - 0.03454) ~= 0.9826.
     require(cos_tq3_p >= 0.975, "TQ3 prefill cosine similarity too low");
     require(cos_tq3_d >= 0.955, "TQ3 decode cosine similarity too low");
+    require(cos_tq3_qsa >= 0.955, "TQ3 QSA MMA cosine similarity too low");
+    require(cos_k4_qsa >= 0.955, "K4V4 QSA MMA cosine similarity too low");
+    require(cos_k8v4_qsa >= 0.985, "K8V4 QSA MMA cosine similarity too low");
 }
 
 }  // namespace

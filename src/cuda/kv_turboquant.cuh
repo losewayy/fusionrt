@@ -114,6 +114,26 @@ __device__ __forceinline__ void kv_dequantize_tq3_block(const uint8_t* blk12, ha
     tq3_detail::dequantize_block32(w0, w1, w2, __half2float(scale_h), out);
 }
 
+// Warp-level 32-element inverse FWHT + 3-bit Lloyd-Max dequantization.
+// All 32 lanes of the warp must participate on a contiguous 32-element block (d = blk * 32 + lane).
+__device__ __forceinline__ float kv_dequantize_tq3_warp(const uint8_t* row_bytes, half scale_h, int d) {
+    constexpr unsigned mask = 0xffffffffu;
+    const int blk = d >> 5;
+    const int lane = d & 31;
+    const auto* src = reinterpret_cast<const uint32_t*>(row_bytes + blk * 12);
+    const uint32_t w0 = __ldg(src);
+    const uint32_t w1 = __ldg(src + 1);
+    const uint32_t w2 = __ldg(src + 2);
+    const int q = static_cast<int>(((w0 >> lane) & 1u) | (((w1 >> lane) & 1u) << 1) | (((w2 >> lane) & 1u) << 2));
+    float y = tq3_detail::centroid(q) * __half2float(scale_h) * tq3_detail::kInvSqrt32;
+    #pragma unroll
+    for (int step = 1; step < 32; step <<= 1) {
+        const float other = __shfl_xor_sync(mask, y, step);
+        y = (lane & step) ? (other - y) : (y + other);
+    }
+    return y * tq3_detail::lane_sign(lane);
+}
+
 // Scalar fallback (used only by non-tiled kernels): exact single-coordinate inverse FWHT.
 __device__ __forceinline__ float kv_dequantize_tq3_elem(const uint8_t* row_bytes, half scale_h, int d) {
     const int blk = d >> 5;

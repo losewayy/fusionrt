@@ -767,8 +767,10 @@ k_qsa_sparse_gqa_grouped(const float* __restrict__ q, const Cache* __restrict__ 
             const auto* keys = kv_row<false>(k_src, cache, tok, kvh, kv_heads, head_dim);
             float k_reg[8];
             int nr = 0;
+            const bool warp_tq3 = (head_dim & 31) == 0;
             for (int d = lane; d < head_dim; d += 32, ++nr) {
-                k_reg[nr] = kv_value<false>(keys, cache, tok, kvh, head_dim, d);
+                k_reg[nr] = warp_tq3 ? kv_value_warp<false>(keys, cache, tok, kvh, head_dim, d)
+                                     : kv_value<false>(keys, cache, tok, kvh, head_dim, d);
             }
             for (int h = 0; h < group; ++h) {
                 const float* qh = sq + h * head_dim;
@@ -811,11 +813,13 @@ k_qsa_sparse_gqa_grouped(const float* __restrict__ q, const Cache* __restrict__ 
 
         if (tid < head_dim) {
             for (int h = 0; h < group; ++h) acc[h] *= s_keep[h];
+            const bool warp_tq3 = (head_dim & 31) == 0;
             for (int c = 0; c < n_here; ++c) {
                 const int tok = s_t[c];
                 if (tok < 0) continue;
                 const auto* values = kv_row<true>(v_src, cache, tok, kvh, kv_heads, head_dim);
-                const float v = kv_value<true>(values, cache, tok, kvh, head_dim, tid);
+                const float v = warp_tq3 ? kv_value_warp<true>(values, cache, tok, kvh, head_dim, tid)
+                                         : kv_value<true>(values, cache, tok, kvh, head_dim, tid);
                 for (int h = 0; h < group; ++h) {
                     acc[h] = fmaf(sp[h * kQsaSparseChunkCells + c], v, acc[h]);
                 }
@@ -1011,6 +1015,25 @@ template <typename Cache, int HD, int Bc, bool IsValue>
 __device__ __forceinline__ void qsa_load_kv_half_tile(
     const Cache* __restrict__ src, CudaKvView cache, const int* __restrict__ s_t,
     half* __restrict__ dst, int kvh, int kv_heads) {
+    if constexpr (std::is_same_v<Cache, KvTq3>) {
+        constexpr int kBlocksPerRow = HD / 32;
+        constexpr int kTotalBlocks = Bc * kBlocksPerRow;
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        for (int bi = warp; bi < kTotalBlocks; bi += 4) {
+            const int c = bi / kBlocksPerRow;
+            const int blk = bi % kBlocksPerRow;
+            const int tok = s_t[c];
+            float v = 0.0f;
+            if (tok >= 0) {
+                const auto* row_ptr = kv_row<IsValue>(src, cache, tok, kvh, kv_heads, HD);
+                const half scale = __ldg(kv_scales<IsValue, false, true>(cache, tok, kvh, HD) + blk);
+                v = kv_dequantize_tq3_warp(reinterpret_cast<const uint8_t*>(row_ptr), scale, blk * 32 + lane);
+            }
+            dst[attention_offset<HD>(c, blk * 32 + lane)] = __float2half_rn(v);
+        }
+        return;
+    }
     constexpr int kRowThreads = HD / 8;
     constexpr int kRowsPerPass = 128 / kRowThreads;
     const int tid = threadIdx.x;
@@ -1044,7 +1067,8 @@ __device__ __forceinline__ void qsa_load_kv_half_tile(
                 };
                 val = make_uint4(pack2(f0.x, f0.y), pack2(f0.z, f0.w),
                                  pack2(f1.x, f1.y), pack2(f1.z, f1.w));
-            } else if constexpr (std::is_same_v<Cache, int8_t>) {
+            } else if constexpr (std::is_same_v<Cache, int8_t> ||
+                                 (std::is_same_v<Cache, uint8_t> && !IsValue)) {
                 const half scale = __ldg(kv_scales<IsValue, false>(cache, tok, kvh, HD) + (col8 >> 5));
                 const uint2 q8 = *reinterpret_cast<const uint2*>(row_ptr + col8);
                 const auto pack = [scale](unsigned bytes, unsigned selector) -> unsigned {
@@ -1060,6 +1084,27 @@ __device__ __forceinline__ void qsa_load_kv_half_tile(
                 };
                 val = make_uint4(pack(q8.x, 0x5150u), pack(q8.x, 0x5352u),
                                  pack(q8.y, 0x5150u), pack(q8.y, 0x5352u));
+            } else if constexpr (kv_q4_plane<IsValue, Cache>) {
+                const half scale = __ldg(kv_scales<IsValue, true>(cache, tok, kvh, HD) + (col8 >> 5));
+                const int byte_off = (col8 >> 5) * 16 + (col8 & 15);
+                const int shift = (col8 & 16) ? 4 : 0;
+                const uint2 raw = *reinterpret_cast<const uint2*>(
+                    reinterpret_cast<const uint8_t*>(row_ptr) + byte_off);
+                const unsigned q0 = (raw.x >> shift) & 0x0f0f0f0fu;
+                const unsigned q1 = (raw.y >> shift) & 0x0f0f0f0fu;
+                const auto pack = [scale](unsigned nibs, unsigned selector) -> unsigned {
+                    // Combine two 4-bit unsigned nibbles [0..15] with FP16 exponent 1024,
+                    // then subtract 1032 (0x6408) to recover signed [-8..7] in half2.
+                    const unsigned word = __byte_perm(nibs, 0x64646464u, selector);
+                    __half2_raw biased;
+                    biased.x = static_cast<unsigned short>(word);
+                    biased.y = static_cast<unsigned short>(word >> 16);
+                    const half2 bias = __half2half2(__ushort_as_half(0x6408u));
+                    const __half2_raw value = __hmul2(__hsub2(half2(biased), bias), __half2half2(scale));
+                    return static_cast<unsigned>(value.x) | (static_cast<unsigned>(value.y) << 16);
+                };
+                val = make_uint4(pack(q0, 0x5150u), pack(q0, 0x5352u),
+                                 pack(q1, 0x5150u), pack(q1, 0x5352u));
             }
         }
         *reinterpret_cast<uint4*>(dst + attention_offset<HD>(c, col8)) = val;
@@ -1323,7 +1368,8 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
 
         const bool use_mma = (head_dim == 128 || head_dim == 256) && kv_view.pages != nullptr &&
                              (kv_view.dtype == DType::F16 || kv_view.dtype == DType::BF16 ||
-                              kv_view.dtype == DType::Q8_0);
+                              kv_view.dtype == DType::Q8_0 || kv_view.dtype == DType::K8V4 ||
+                              kv_view.dtype == DType::K4V4 || kv_view.dtype == DType::TQ3);
         if (use_mma) {
             auto launch_mma = [&]<typename Cache>() {
                 if (head_dim == 128) {
@@ -1338,7 +1384,10 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
             };
             if (kv_view.dtype == DType::F16) launch_mma.template operator()<half>();
             else if (kv_view.dtype == DType::BF16) launch_mma.template operator()<__nv_bfloat16>();
-            else launch_mma.template operator()<int8_t>();
+            else if (kv_view.dtype == DType::Q8_0) launch_mma.template operator()<int8_t>();
+            else if (kv_view.dtype == DType::K8V4) launch_mma.template operator()<uint8_t>();
+            else if (kv_view.dtype == DType::K4V4) launch_mma.template operator()<KvQ4>();
+            else launch_mma.template operator()<KvTq3>();
 
             if (splits > 1) {
                 const dim3 merge_grid(static_cast<unsigned>(q_heads), static_cast<unsigned>(M));

@@ -397,6 +397,65 @@ void SsdPager::fetch_rows(std::span<const uint64_t> row_ids, uint8_t* dst) {
     // Sort cache misses by disk order and enqueue under a single lock batch.
     std::sort(misses.begin(), misses.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
+#ifdef _WIN32
+    // Fast path for memory-mapped segments (e.g. 20 GB Qwen4 PLE table on NVMe):
+    // batch all missed ranges into a single PrefetchVirtualMemory syscall so Windows
+    // submits concurrent 4 KiB NVMe reads instead of 12 worker threads colliding on
+    // 64 KiB sequential page-fault read-ahead clusters and section locks.
+    if (!config_.segments.empty()) {
+        bool inflight_empty = false;
+        {
+            std::lock_guard lk(inflight_mutex_);
+            inflight_empty = inflight_.empty();
+        }
+        if (inflight_empty) {
+            struct MappedHit {
+                uint64_t row_id;
+                size_t index;
+                const uint8_t* src;
+            };
+            std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+            std::vector<MappedHit> mapped_hits;
+            ranges.reserve(misses.size());
+            mapped_hits.reserve(misses.size());
+            bool all_mapped = true;
+            for (const auto& [row_id, index] : misses) {
+                auto it = std::upper_bound(config_.segments.begin(), config_.segments.end(), row_id,
+                                           [](uint64_t id, const SsdPagerConfig::FileSegment& s) {
+                                               return id < s.row_start;
+                                           });
+                if (it == config_.segments.begin()) {
+                    all_mapped = false;
+                    break;
+                }
+                --it;
+                const auto local_row = row_id - it->row_start;
+                if (!it->mapped_rows || local_row >= it->row_count) {
+                    all_mapped = false;
+                    break;
+                }
+                const auto* src = it->mapped_rows.get() + local_row * static_cast<uint64_t>(stride);
+                mapped_hits.push_back(MappedHit{row_id, index, src});
+                ranges.push_back(WIN32_MEMORY_RANGE_ENTRY{const_cast<uint8_t*>(src), stride});
+            }
+            if (all_mapped && !ranges.empty()) {
+                PrefetchVirtualMemory(GetCurrentProcess(), ranges.size(), ranges.data(), 0);
+                for (const auto& hit : mapped_hits) {
+                    std::memcpy(dst + hit.index * stride, hit.src, stride);
+                }
+                std::lock_guard lk(cache_mutex_);
+                uint64_t prev_row = std::numeric_limits<uint64_t>::max();
+                for (const auto& hit : mapped_hits) {
+                    if (hit.row_id == prev_row) continue;
+                    prev_row = hit.row_id;
+                    bytes_read_ += static_cast<uint64_t>(stride);
+                    cache_insert_locked(hit.row_id, dst + hit.index * stride);
+                }
+                return;
+            }
+        }
+    }
+#endif
     pending.reserve(misses.size());
     std::vector<uint64_t> to_enqueue;
     to_enqueue.reserve(misses.size());

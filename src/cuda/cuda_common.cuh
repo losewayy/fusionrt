@@ -117,6 +117,17 @@ __device__ __forceinline__ float kv_value(const Cache* row, CudaKvView cache,
     }
 }
 
+template <bool Value, typename Cache>
+__device__ __forceinline__ float kv_value_warp(const Cache* row, CudaKvView cache,
+                                               int token, int head, int dim, int d) {
+    if constexpr (kv_tq3_plane<Cache>) {
+        return kv_dequantize_tq3_warp(reinterpret_cast<const uint8_t*>(row),
+                                      __ldg(kv_scales<Value, false, true>(cache, token, head, dim) + (d >> 5)), d);
+    } else {
+        return kv_value<Value>(row, cache, token, head, dim, d);
+    }
+}
+
 __device__ __forceinline__ void kv_quantize(float value, int8_t* bytes, half* scales, int i) {
     const float amax = __int_as_float(__reduce_max_sync(0xffffffffu, __float_as_int(fabsf(value))));
     const float d = amax * (1.0f / 127.0f);
