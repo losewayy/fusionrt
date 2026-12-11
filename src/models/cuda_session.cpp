@@ -1,4 +1,5 @@
 #include "cuda_session.h"
+#include "cuda_moe_pool.h"
 #include "fusionrt/elastic_host_memory.h"
 #include "cuda_memory_budget.h"
 #include "cuda_weights.h"
@@ -699,14 +700,29 @@ void CudaSessionManager::validate_cuda_kv_capacity(int tokens) const {
 
 void CudaSessionManager::promote_cuda_expert_slabs(CudaContext& ctx, int budgeted_tokens,
                                                    std::span<CudaSparseMoELayer> moe_layers) {
-    if (expert_slabs_.empty() || elasticity_.admission_paused()) return;
+    if (elasticity_.admission_paused()) return;
     if (cuda_kv_pool_.bytes() < cuda_kv_pool_.reserved_bytes()) {
         ctx.synchronize();
         cuda_kv_pool_.release_unused_tail();
     }
     const auto per_page = cuda_kv_page_bytes();
-    const auto pages = std::max(leased_pages_, static_cast<size_t>(1 + (budgeted_tokens - 1) / kKvPageTokens));
+    const auto pages = std::max(leased_pages_, static_cast<size_t>(1 + std::max(0, budgeted_tokens - 1) / kKvPageTokens));
     const auto required = std::max(cuda_kv_pool_.reserved_bytes(), per_page * pages);
+    {
+        size_t regrown = 0;
+        std::vector<CudaMoePool*> seen;
+        for (const auto& layer : moe_layers) {
+            auto* pool = layer.global_pool.get();
+            if (!pool || !pool->has_elastic_vmm() || std::ranges::find(seen, pool) != seen.end()) continue;
+            seen.push_back(pool);
+            regrown += pool->regrow_elastic_vram(ctx, required);
+        }
+        if (regrown) {
+            invalidate_graph_();
+            ++expert_residency_gen_;
+        }
+    }
+    if (expert_slabs_.empty()) return;
     const auto commitment = cuda_kv_pool_.vram_budget_bytes();
     if (required >= commitment || expert_slab_bytes_ >= commitment - required) return;
     size_t available = commitment - required - expert_slab_bytes_;
@@ -799,8 +815,29 @@ void CudaSessionManager::reclaim_cuda_expert_slabs(CudaContext& ctx, size_t targ
 void CudaSessionManager::ensure_cuda_kv(CudaContext& ctx, int first_write, int tokens,
                                        std::span<CudaSparseMoELayer> moe_layers) {
     auto& slot = active();
+    const bool has_elastic_moe = std::ranges::any_of(moe_layers, [](const auto& layer) {
+        return layer.global_pool && layer.global_pool->has_elastic_vmm();
+    });
     std::function<void(size_t, bool)> reclaim;
-    if (expert_slab_bytes_) reclaim = [&](size_t target, bool failed) { reclaim_cuda_expert_slabs(ctx, target, failed, moe_layers); };
+    if (expert_slab_bytes_ || has_elastic_moe) {
+        reclaim = [&](size_t target, bool failed) {
+            if (expert_slab_bytes_) reclaim_cuda_expert_slabs(ctx, target, failed, moe_layers);
+            if (has_elastic_moe) {
+                size_t freed = 0;
+                std::vector<CudaMoePool*> seen;
+                for (const auto& layer : moe_layers) {
+                    auto* pool = layer.global_pool.get();
+                    if (!pool || !pool->has_elastic_vmm() || std::ranges::find(seen, pool) != seen.end()) continue;
+                    seen.push_back(pool);
+                    freed += pool->reclaim_elastic_vram(ctx, target, failed);
+                }
+                if (freed) {
+                    invalidate_graph_();
+                    ++expert_residency_gen_;
+                }
+            }
+        };
+    }
     const bool evict_idle = may_evict_paused_cuda_slots_ || num_leases_ != 0;
     if (cuda_slots_.size() == 1 || (!evict_idle && cuda_kv_pool_.host_budget_bytes() == 0)) {
         cuda_kv_pool_.ensure(ctx, slot.kv, slot.pages, first_write, tokens, {}, reclaim);

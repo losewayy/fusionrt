@@ -419,6 +419,52 @@ bool GlobalExpertArena::seed_from_heat() {
     return assign_residents(gids);
 }
 
+bool GlobalExpertArena::shrink_l1_slots(int new_l1_slots) {
+    if (!initialized_ || new_l1_slots < 0 || new_l1_slots > config_.l1_slots) return false;
+    if (new_l1_slots == config_.l1_slots) return true;
+    for (int slot = new_l1_slots; slot < config_.l1_slots; ++slot) {
+        const int32_t gid = slot_to_expert_[static_cast<size_t>(slot)];
+        if (valid_gid(gid) && slot_map_[gid] == slot) slot_map_[gid] = -1;
+    }
+    slot_to_expert_.resize(static_cast<size_t>(new_l1_slots));
+    config_.l1_slots = new_l1_slots;
+    rebuild_l2_indices();
+    return true;
+}
+
+std::vector<std::pair<int32_t, int32_t>> GlobalExpertArena::grow_l1_slots(int new_l1_slots) {
+    std::vector<std::pair<int32_t, int32_t>> added;
+    if (!initialized_ || new_l1_slots <= config_.l1_slots || new_l1_slots > total_) return added;
+    const int need = new_l1_slots - config_.l1_slots;
+    std::vector<int32_t> cold;
+    cold.reserve(static_cast<size_t>(total_ - config_.l1_slots));
+    for (int32_t gid = 0; gid < total_; ++gid) {
+        if (slot_map_[gid] < 0) cold.push_back(gid);
+    }
+    const size_t take = std::min(cold.size(), static_cast<size_t>(need));
+    if (take < static_cast<size_t>(need)) return added;
+    std::partial_sort(cold.begin(), cold.begin() + static_cast<std::ptrdiff_t>(take), cold.end(),
+                      [&](int32_t lhs, int32_t rhs) {
+                          if (placement_heat_[lhs] != placement_heat_[rhs])
+                              return placement_heat_[lhs] > placement_heat_[rhs];
+                          if (heat_[lhs] != heat_[rhs]) return heat_[lhs] > heat_[rhs];
+                          return lhs < rhs;
+                      });
+    const int old_slots = config_.l1_slots;
+    slot_to_expert_.resize(static_cast<size_t>(new_l1_slots), -1);
+    added.reserve(take);
+    for (size_t i = 0; i < take; ++i) {
+        const int32_t slot = old_slots + static_cast<int32_t>(i);
+        const int32_t gid = cold[i];
+        slot_to_expert_[static_cast<size_t>(slot)] = gid;
+        slot_map_[gid] = slot;
+        added.emplace_back(slot, gid);
+    }
+    config_.l1_slots = new_l1_slots;
+    rebuild_l2_indices();
+    return added;
+}
+
 bool GlobalExpertArena::assign_residents(std::span<const int32_t> gids) {
     std::vector<int32_t> next(total_, -1);
     std::vector<uint8_t> seen(static_cast<size_t>(total_), 0);

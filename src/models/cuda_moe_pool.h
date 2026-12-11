@@ -6,6 +6,7 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "cuda_expert_cache.h"
+#include "../cuda/vmm_elastic_kv.h"
 #include <cuda_runtime.h>
 
 #include <array>
@@ -79,6 +80,13 @@ struct CudaMoePool {
     size_t unit_down = 0;
     int l1_slots = 0;
     int prefetch_slots = 0;  // physical capacity, including reserve-only controls
+    // Optional 2 MiB CUDA Driver VMM elastic banks shared dynamically with CudaKvPool.
+    std::unique_ptr<VmmElasticKv> vmm_gate;
+    std::unique_ptr<VmmElasticKv> vmm_up;
+    std::unique_ptr<VmmElasticKv> vmm_down;
+    int max_l1_slots = 0;
+    int min_l1_slots = 0;
+    size_t elastic_kv_floor_bytes = 0;
     CudaMoePrefetch* prefetch = nullptr;  // active issuer; not implied by capacity
     std::atomic<int> prefetch_l2_lease{-1};
     int E = 0;
@@ -132,6 +140,15 @@ struct CudaMoePool {
 
     void init_cuda_resources(CudaContext& ctx);
     void release_cuda_resources();
+    bool init_vmm_banks(CudaContext& ctx, int max_slots, int min_slots, size_t kv_floor_bytes,
+                        int64_t gu1, int64_t gu2, DType gu_dt,
+                        int64_t up1, int64_t up2, DType up_dt,
+                        int64_t d1, int64_t d2, DType d_dt);
+    void release_vmm_banks();
+    bool has_elastic_vmm() const { return vmm_gate != nullptr && max_l1_slots > min_l1_slots; }
+    size_t elastic_vram_bytes() const;
+    size_t reclaim_elastic_vram(CudaContext& ctx, size_t target_kv_bytes, bool allocation_failed);
+    size_t regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_bytes);
     size_t slot_weight_bytes() const { return unit_gate + unit_up + unit_down; }
     std::shared_ptr<CudaExpertCache> readonly_cache;
     void append_readonly_upload(std::vector<ExpertUpload>&, const CudaSparseMoELayer&, int expert, int slot) const;

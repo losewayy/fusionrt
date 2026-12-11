@@ -22,7 +22,8 @@ public:
         size_t cell_bytes = 64 * 1024;  // one KV cell (e.g. one page)
         int max_cells = 131072;         // virtual capacity (e.g. 131072 / 262144)
         int initial_cells = 4096;       // physically backed at startup
-        size_t chunk_bytes = 2u << 20;  // minimum physical allocation step
+        int fixed_cells = 0;            // optional non-shrinkable base backed as one single handle
+        size_t chunk_bytes = 2u << 20;  // minimum physical allocation step for elastic tail
         int device = 0;
     };
 
@@ -37,6 +38,7 @@ public:
     // geometry or reservation failure; the object remains safely inert.
     bool init(const Config& config);
     void release();
+    static bool is_supported(int device = 0);
 
     bool vmm_supported() const { return supported_; }
     bool initialized() const { return base_ptr_ != nullptr; }
@@ -104,6 +106,7 @@ inline void VmmElasticKv::release() {
     supported_ = false;
     status_ = "CUDA backend disabled";
 }
+inline bool VmmElasticKv::is_supported(int) { return false; }
 inline int VmmElasticKv::backed_cells() const { return 0; }
 inline size_t VmmElasticKv::device_free_bytes() const { return 0; }
 inline bool VmmElasticKv::ensure_cells(int, size_t) { return false; }

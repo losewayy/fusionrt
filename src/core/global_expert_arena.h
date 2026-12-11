@@ -113,6 +113,13 @@ public:
     bool set_resident(std::span<const int32_t> gids);
     bool seed_from_heat();
 
+    // Dynamic L1 capacity resizing for unified VMM elastic VRAM sharing with KV cache.
+    // Shrinking evicts trailing slots [new_l1_slots .. old_l1_slots) back to L2.
+    // Growing fills [old_l1_slots .. new_l1_slots) with the hottest cold experts and
+    // returns the (slot, gid) pairs for the caller to upload into VRAM.
+    bool shrink_l1_slots(int new_l1_slots);
+    std::vector<std::pair<int32_t, int32_t>> grow_l1_slots(int new_l1_slots);
+
     // Initial heat (e.g. from a route trace or a saved .fprof profile).
     void set_heat(int layer, std::span<const double> per_expert);
 

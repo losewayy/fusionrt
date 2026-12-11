@@ -1,0 +1,225 @@
+#include "cuda_moe_pool.h"
+
+#ifdef FUSIONRT_ENABLE_CUDA
+#include <algorithm>
+#include <cstring>
+#include <iostream>
+
+namespace fusionrt {
+
+namespace {
+
+size_t tensor_slice_bytes(int64_t d1, int64_t d2, DType dt) {
+    if (d1 <= 0 || d2 <= 0) return 0;
+    return Tensor::make_contiguous({1, d1, d2}, dt, Backend::CUDA, nullptr).nbytes();
+}
+
+void sync_pool_slot_maps(CudaMoePool& pool, CudaContext& ctx, int new_slots) {
+    pool.l1_slots = new_slots;
+    if (pool.gpu_gate_up_w.data) pool.gpu_gate_up_w.shape[0] = new_slots;
+    if (pool.gpu_up_w.data) pool.gpu_up_w.shape[0] = new_slots;
+    if (pool.gpu_down_w.data) pool.gpu_down_w.shape[0] = new_slots;
+
+    const auto slot_map = pool.arena.slot_map();
+    const size_t n_layers = pool.layers.size();
+    for (size_t pl = 0; pl < n_layers; ++pl) {
+        auto* layer = pool.layers[pl].layer;
+        if (!layer) continue;
+        if (layer->gpu_gate_up_w.data) layer->gpu_gate_up_w.shape[0] = new_slots;
+        if (layer->gpu_up_w.data) layer->gpu_up_w.shape[0] = new_slots;
+        if (layer->gpu_down_w.data) layer->gpu_down_w.shape[0] = new_slots;
+        const size_t base = pl * static_cast<size_t>(pool.E);
+        int count = 0;
+        layer->expert_to_slot.resize(static_cast<size_t>(pool.E));
+        for (int e = 0; e < pool.E; ++e) {
+            const int32_t s = slot_map[base + static_cast<size_t>(e)];
+            layer->expert_to_slot[static_cast<size_t>(e)] = s;
+            if (s >= 0) ++count;
+        }
+        layer->cfg.gpu_resident_experts = count;
+    }
+    if (pool.pinned_slot_maps && !slot_map.empty()) {
+        std::memcpy(pool.pinned_slot_maps.get(), slot_map.data(), slot_map.size() * sizeof(int32_t));
+    }
+    if (pool.d_slot_map.data && !slot_map.empty()) {
+        const void* src = pool.pinned_slot_maps ? static_cast<const void*>(pool.pinned_slot_maps.get())
+                                                : static_cast<const void*>(slot_map.data());
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(pool.d_slot_map.ptr(), src, slot_map.size() * sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, ctx.stream()));
+    }
+}
+
+}  // namespace
+
+bool CudaMoePool::init_vmm_banks(CudaContext& ctx, int max_slots, int min_slots, size_t kv_floor_bytes,
+                                 int64_t gu1, int64_t gu2, DType gu_dt,
+                                 int64_t up1, int64_t up2, DType up_dt,
+                                 int64_t d1, int64_t d2, DType d_dt) {
+    release_vmm_banks();
+    if (max_slots <= 0 || min_slots <= 0 || min_slots >= max_slots) return false;
+    const size_t g_unit = tensor_slice_bytes(gu1, gu2, gu_dt);
+    const size_t u_unit = up1 > 0 ? tensor_slice_bytes(up1, up2, up_dt) : 0;
+    const size_t d_unit = tensor_slice_bytes(d1, d2, d_dt);
+    if (!g_unit || !d_unit) return false;
+
+    const int dev = ctx.info().device_id;
+    auto make_bank = [&](size_t cell_bytes) -> std::unique_ptr<VmmElasticKv> {
+        VmmElasticKv::Config cfg{};
+        cfg.cell_bytes = cell_bytes;
+        cfg.max_cells = max_slots;
+        cfg.initial_cells = max_slots;
+        // Back the non-shrinkable [0..min_slots) base as ONE single WDDM handle and
+        // chunk only the elastic tail in 32 MiB segments (~15 handles instead of 3000)
+        // to eliminate WDDM per-submission residency-list overhead.
+        cfg.fixed_cells = min_slots;
+        cfg.chunk_bytes = size_t{32} << 20;
+        cfg.device = dev;
+        auto bank = std::make_unique<VmmElasticKv>();
+        if (!bank->init(cfg) || bank->backed_cells() < max_slots) return nullptr;
+        return bank;
+    };
+
+    auto bg = make_bank(g_unit);
+    std::unique_ptr<VmmElasticKv> bu;
+    if (u_unit > 0) bu = make_bank(u_unit);
+    auto bd = make_bank(d_unit);
+    if (!bg || (u_unit > 0 && !bu) || !bd) return false;
+
+    vmm_gate = std::move(bg);
+    vmm_up = std::move(bu);
+    vmm_down = std::move(bd);
+    max_l1_slots = max_slots;
+    min_l1_slots = min_slots;
+    elastic_kv_floor_bytes = kv_floor_bytes;
+    l1_slots = max_slots;
+    unit_gate = g_unit;
+    unit_up = u_unit;
+    unit_down = d_unit;
+    gpu_gate_up_w = Tensor::make_contiguous({max_slots, gu1, gu2}, gu_dt, Backend::CUDA, vmm_gate->base());
+    if (vmm_up) gpu_up_w = Tensor::make_contiguous({max_slots, up1, up2}, up_dt, Backend::CUDA, vmm_up->base());
+    gpu_down_w = Tensor::make_contiguous({max_slots, d1, d2}, d_dt, Backend::CUDA, vmm_down->base());
+
+    std::clog << "MoE VMM elastic banks: max_l1_slots=" << max_l1_slots
+              << " min_l1_slots=" << min_l1_slots
+              << " backed_bytes=" << elastic_vram_bytes()
+              << " kv_floor_bytes=" << elastic_kv_floor_bytes << '\n';
+    return true;
+}
+
+void CudaMoePool::release_vmm_banks() {
+    vmm_gate.reset();
+    vmm_up.reset();
+    vmm_down.reset();
+    max_l1_slots = 0;
+    min_l1_slots = 0;
+    elastic_kv_floor_bytes = 0;
+}
+
+size_t CudaMoePool::elastic_vram_bytes() const {
+    size_t total = 0;
+    if (vmm_gate) total += vmm_gate->backed_bytes();
+    if (vmm_up) total += vmm_up->backed_bytes();
+    if (vmm_down) total += vmm_down->backed_bytes();
+    return total;
+}
+
+size_t CudaMoePool::reclaim_elastic_vram(CudaContext& ctx, size_t target_kv_bytes, bool allocation_failed) {
+    if (!has_elastic_vmm() || !readonly_cache || prefill_active || prefetch_slots > 0) return 0;
+    const size_t unit = slot_weight_bytes();
+    if (!unit) return 0;
+    const int min_safe = std::max(min_l1_slots, static_cast<int>(layers.size()) + 16);
+    if (l1_slots <= min_safe) return 0;
+
+    const size_t kv_over = target_kv_bytes > elastic_kv_floor_bytes ? (target_kv_bytes - elastic_kv_floor_bytes) : 0;
+    const size_t already_yielded = static_cast<size_t>(max_l1_slots - l1_slots) * unit;
+    if (!allocation_failed && kv_over <= already_yielded) return 0;
+
+    size_t need = kv_over > already_yielded ? (kv_over - already_yielded) : 0;
+    if (allocation_failed) need = std::max(need, size_t{64} << 20);
+    // Add 32 MiB rounding slack per VMM plane so cuMemRelease frees at least `need` bytes.
+    const size_t plane_slack = (vmm_up ? 3u : 2u) * (size_t{32} << 20);
+    const int drop = static_cast<int>((need + plane_slack + unit - 1) / unit);
+    const int new_slots = std::max(min_safe, l1_slots - std::max(1, drop));
+    if (new_slots >= l1_slots) return 0;
+
+    const auto device = ctx.activate();
+    finish_async_step(ctx, ctx.stream(), true);
+    drain_swaps(ctx.stream());
+    FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+
+    const int old_slots = l1_slots;
+    const size_t before_bytes = elastic_vram_bytes();
+    if (!arena.shrink_l1_slots(new_slots)) return 0;
+    sync_pool_slot_maps(*this, ctx, new_slots);
+    FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+
+    (void)vmm_gate->shrink_to_cells(new_slots);
+    if (vmm_up) (void)vmm_up->shrink_to_cells(new_slots);
+    (void)vmm_down->shrink_to_cells(new_slots);
+
+    const size_t after_bytes = elastic_vram_bytes();
+    const size_t freed = before_bytes > after_bytes ? (before_bytes - after_bytes) : 0;
+    std::clog << "MoE VMM elastic shrink: l1_slots=" << old_slots << "->" << new_slots
+              << " freed_bytes=" << freed << " target_kv_bytes=" << target_kv_bytes
+              << (allocation_failed ? " (oom_retry)" : "") << '\n';
+    return freed;
+}
+
+size_t CudaMoePool::regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_bytes) {
+    if (!has_elastic_vmm() || !readonly_cache || prefill_active || prefetch_slots > 0) return 0;
+    if (l1_slots >= max_l1_slots) return 0;
+    const size_t unit = slot_weight_bytes();
+    if (!unit) return 0;
+
+    const size_t kv_over = kv_reserved_bytes > elastic_kv_floor_bytes ? (kv_reserved_bytes - elastic_kv_floor_bytes) : 0;
+    const size_t plane_slack = (vmm_up ? 3u : 2u) * (size_t{32} << 20);
+    const int reserved_slots = kv_over > 0 ? static_cast<int>((kv_over + plane_slack + unit - 1) / unit) : 0;
+    const int target_slots = std::clamp(max_l1_slots - reserved_slots, l1_slots, max_l1_slots);
+    if (target_slots <= l1_slots + 8) return 0;
+
+    const auto device = ctx.activate();
+    finish_async_step(ctx, ctx.stream(), true);
+    drain_swaps(ctx.stream());
+
+    constexpr size_t kKeepFreeBytes = size_t{544} << 20;
+    (void)vmm_gate->ensure_cells(target_slots, kKeepFreeBytes);
+    if (vmm_up) (void)vmm_up->ensure_cells(target_slots, kKeepFreeBytes);
+    (void)vmm_down->ensure_cells(target_slots, kKeepFreeBytes);
+
+    int backed = std::min(vmm_gate->backed_cells(), vmm_down->backed_cells());
+    if (vmm_up) backed = std::min(backed, vmm_up->backed_cells());
+    const int actual_slots = std::clamp(backed, l1_slots, target_slots);
+    if (actual_slots <= l1_slots) {
+        (void)vmm_gate->shrink_to_cells(l1_slots);
+        if (vmm_up) (void)vmm_up->shrink_to_cells(l1_slots);
+        (void)vmm_down->shrink_to_cells(l1_slots);
+        return 0;
+    }
+
+    const int old_slots = l1_slots;
+    const size_t before_bytes = elastic_vram_bytes();
+    const auto added = arena.grow_l1_slots(actual_slots);
+    if (added.empty()) return 0;
+
+    std::vector<ExpertUpload> uploads;
+    uploads.reserve(added.size() * (vmm_up ? 3u : 2u));
+    for (const auto& [slot, gid] : added) {
+        const int pl = gid / E;
+        const int e = gid % E;
+        if (pl >= 0 && static_cast<size_t>(pl) < layers.size() && layers[static_cast<size_t>(pl)].layer) {
+            append_readonly_upload(uploads, *layers[static_cast<size_t>(pl)].layer, e, slot);
+        }
+    }
+    if (!uploads.empty()) readonly_cache->upload(uploads, ctx.stream(), ExpertUploadPhase::Restore);
+    sync_pool_slot_maps(*this, ctx, actual_slots);
+    FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+
+    const size_t after_bytes = elastic_vram_bytes();
+    const size_t added_bytes = after_bytes > before_bytes ? (after_bytes - before_bytes) : 0;
+    std::clog << "MoE VMM elastic regrow: l1_slots=" << old_slots << "->" << actual_slots
+              << " added_bytes=" << added_bytes << " kv_reserved_bytes=" << kv_reserved_bytes << '\n';
+    return added_bytes;
+}
+
+}  // namespace fusionrt
+#endif

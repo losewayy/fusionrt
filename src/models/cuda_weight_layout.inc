@@ -71,7 +71,7 @@ DType mla_weight_dtype(DType source) {
 size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
                                      std::span<const int> placements, bool pack_native,
                              const fit_offload::Plan* fit, std::span<size_t> trunk_bytes,
-                             bool offload_tok_embeddings) {
+                             bool offload_tok_embeddings, bool vmm_pooled_experts) {
     size_t bytes = 0;
     auto reserve = [&](size_t n) { bytes += (n + 255) & ~size_t{255}; };
     auto weight = [&](const HostTensor& t, bool is_vocab_head = false) {
@@ -151,13 +151,18 @@ size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
         if (i < trunk_bytes.size()) trunk_bytes[i] = bytes - before;
         if (fit && i >= fit->resident_layers && i < static_cast<size_t>(raw.cfg.num_layers)) bytes = before;
         const int resident = placements.empty() ? 0 : placements[i];
-        if (l.expert_store) {
-            for (size_t p = 0; p < 3; ++p) reserve(l.expert_store->expert_bytes(p) * resident);
-        } else {
-            for (const auto* t : {&l.experts_gate_up, &l.experts_up, &l.experts_down}) {
-                if (t->bytes().empty()) continue;
-                const auto experts = static_cast<size_t>(t->desc.shape[0]);
-                reserve(t->bytes().size() / experts * resident);
+        const int total_experts = l.router_w.bytes().empty() ? 0 : static_cast<int>(l.router_w.desc.shape[0]);
+        const bool pooled_in_vmm = vmm_pooled_experts && i < static_cast<size_t>(raw.cfg.num_layers) &&
+            resident > 0 && resident < total_experts && mapped_moe_slots(raw.cfg.moe);
+        if (!pooled_in_vmm) {
+            if (l.expert_store) {
+                for (size_t p = 0; p < 3; ++p) reserve(l.expert_store->expert_bytes(p) * resident);
+            } else {
+                for (const auto* t : {&l.experts_gate_up, &l.experts_up, &l.experts_down}) {
+                    if (t->bytes().empty()) continue;
+                    const auto experts = static_cast<size_t>(t->desc.shape[0]);
+                    reserve(t->bytes().size() / experts * resident);
+                }
             }
         }
         if (!placements.empty() && placements[i] > 0 && mapped_moe_slots(raw.cfg.moe))

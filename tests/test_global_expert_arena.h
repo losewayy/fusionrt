@@ -165,7 +165,32 @@ inline void test_global_expert_arena() {
         require(!missing.load_fprof("test-global-arena-missing.fprof"), "absent .fprof must fall back gracefully");
     }
 
-    std::cout << "  [PASS] GlobalExpertArena addressing, L1/L2 complement and .fprof\n";
+    // Dynamic L1 shrink & regrow for VMM elastic KV<->MoE frame sharing.
+    {
+        GlobalExpertArena::Config config{};
+        config.num_layers = 2;
+        config.experts_per_layer = 6;
+        config.l1_slots = 6;
+        config.recent_window = 16;
+        GlobalExpertArena arena(config);
+        const std::array<double, 6> h0{10.0, 8.0, 6.0, 5.0, 2.0, 1.0};
+        const std::array<double, 6> h1{9.0, 7.0, 4.0, 3.0, 1.5, 0.5};
+        arena.set_heat(0, h0);
+        arena.set_heat(1, h1);
+        require(arena.seed_from_heat(), "seed_from_heat before shrink");
+        require(arena.check_invariants(), "invariants before shrink");
+        const int32_t evicted_tail = arena.slot_expert(5);
+        require(arena.shrink_l1_slots(4), "shrink L1 from 6 to 4");
+        require(arena.l1_slots() == 4 && arena.resident_count() == 4, "shrunk L1 slot count");
+        require(arena.l1_slot(evicted_tail) < 0 && arena.l2_index(evicted_tail) >= 0, "tail expert moved to L2");
+        require(arena.check_invariants(), "invariants after shrink");
+        const auto added = arena.grow_l1_slots(6);
+        require(added.size() == 2 && arena.l1_slots() == 6 && arena.resident_count() == 6, "regrown L1 slot count");
+        require(arena.check_invariants(), "invariants after regrow");
+        require(!arena.shrink_l1_slots(7) && !arena.shrink_l1_slots(-1), "invalid shrink bounds rejected");
+    }
+
+    std::cout << "  [PASS] GlobalExpertArena addressing, L1/L2 complement, resize and .fprof\n";
 }
 
 }  // namespace fusionrt::test

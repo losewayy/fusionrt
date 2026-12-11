@@ -434,6 +434,7 @@ void CudaMoePool::release_cuda_resources() {
     stop_prefill_issuer();
     stop_async_worker();
     async_ring.reset();
+    release_vmm_banks();
     if (profile_async_wait) {
         std::clog << "MoE async wait: ar_ns=" << profiled_wait_ns[0] << " verify_ns=" << profiled_wait_ns[1]
                   << " ar_cpu_misses=" << profiled_cpu_misses[0] << " verify_cpu_misses=" << profiled_cpu_misses[1] << '\n';

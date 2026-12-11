@@ -70,6 +70,15 @@ void VmmElasticKv::release() {
     status_ = "released";
 }
 
+bool VmmElasticKv::is_supported(int device_ordinal) {
+    if (cuInit(0) != CUDA_SUCCESS) return false;
+    CUdevice device = 0;
+    if (cuDeviceGet(&device, device_ordinal) != CUDA_SUCCESS) return false;
+    int vmm = 0;
+    return cuDeviceGetAttribute(&vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, device) == CUDA_SUCCESS &&
+           vmm != 0;
+}
+
 bool VmmElasticKv::init(const Config& config) {
     teardown();
     config_ = config;
@@ -136,6 +145,38 @@ bool VmmElasticKv::init(const Config& config) {
     supported_ = true;
     status_ = "reserved";
     const int initial = std::min(config_.initial_cells, config_.max_cells);
+    const int fixed = std::clamp(config_.fixed_cells, 0, initial);
+    if (fixed > 0) {
+        const size_t fixed_bytes = std::min(
+            align_up(static_cast<size_t>(fixed) * config_.cell_bytes, granularity_), reserve_bytes_);
+        if (fixed_bytes > 0) {
+            CUmemGenericAllocationHandle handle = 0;
+            if (cuMemCreate(&handle, fixed_bytes, &prop_, 0) != CUDA_SUCCESS) {
+                status_ = "cuMemCreate failed for fixed base";
+                teardown();
+                return false;
+            }
+            if (cuMemMap(va_, fixed_bytes, 0, handle, 0) != CUDA_SUCCESS) {
+                (void)cuMemRelease(handle);
+                status_ = "cuMemMap failed for fixed base";
+                teardown();
+                return false;
+            }
+            CUmemAccessDesc access{};
+            access.location = prop_.location;
+            access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+            if (cuMemSetAccess(va_, fixed_bytes, &access, 1) != CUDA_SUCCESS) {
+                (void)cuMemUnmap(va_, fixed_bytes);
+                (void)cuMemRelease(handle);
+                status_ = "cuMemSetAccess failed for fixed base";
+                teardown();
+                return false;
+            }
+            handles_.push_back(handle);
+            chunks_.push_back({0, fixed_bytes});
+            backed_bytes_ = fixed_bytes;
+        }
+    }
     if (initial > 0 && !ensure_cells(initial, 0)) {
         // Partial backing is legal; the pool stays usable at whatever grew.
         status_ = "initial backing partially mapped";

@@ -295,6 +295,7 @@ if(FUSIONRT_ENABLE_CUDA)
         ${FUSIONRT_CUDA_JIT_SOURCES}
         src/models/cuda_dispatch.cpp
         src/models/cuda_moe_pool.cpp
+        src/models/cuda_moe_elastic.cpp
         src/models/cuda_moe_prefetch.cpp
         src/models/cuda_expert_cache.cpp
         src/models/cuda_shared_expert_prefill.cpp

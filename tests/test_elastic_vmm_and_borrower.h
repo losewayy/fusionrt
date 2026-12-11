@@ -104,6 +104,7 @@ inline void test_vmm_elastic_kv(CudaContext& ctx) {
         throw std::runtime_error(std::string("VMM init failed: ") + pool.status());
     }
     require(pool.vmm_supported() && pool.initialized(), "VMM reservation must be active");
+    require(VmmElasticKv::is_supported(ctx.info().device_id), "static VMM probe must agree with init");
     require(pool.base() != nullptr, "VMM base pointer");
     require(pool.reserved_bytes() >= 32 * mib, "virtual reservation must cover the full context");
     if (pool.backed_bytes() < 2 * mib) {

@@ -20,6 +20,9 @@ struct CudaWeightPlacement {
     bool readonly_expert_cache = false;
     bool gather_tok_embeddings = false;
     bool fprof_seeded = false;
+    int elastic_vmm_min_slots = 0;
+    size_t elastic_kv_floor_bytes = 0;
+    size_t elastic_kv_share_bytes = 0;
 };
 
 CudaWeightPlacement plan_cuda_placement(CudaContext&, model_io::LoadedModelRaw&, int override_count,

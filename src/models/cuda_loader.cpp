@@ -596,7 +596,9 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                                      bool offload_tok_embeddings = false,
                                      std::shared_ptr<void>* out_mapped_tok_emb = nullptr,
                                      const std::shared_ptr<CudaExpertCache>& readonly_cache = {},
-                                     bool gather_tok_embeddings = false) {
+                                     bool gather_tok_embeddings = false,
+                                     int vmm_elastic_min_slots = 0,
+                                     size_t vmm_elastic_kv_floor_bytes = 0) {
     cfg_out = raw.cfg;
     qwen4exp = {};
     if (cfg_out.qwen4exp.has_ple()) {
@@ -723,7 +725,10 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         }
         const auto prefetch_mode = moe_prefetch_mode();
         const int top_k = cfg_out.moe.top_k;
-        const bool reserve_prefetch = top_k > 0 && top_k <= cuda_ops::kMoeAsyncMaxK &&
+        const bool use_vmm_banks = vmm_elastic_min_slots > 0 && readonly_cache && !buckets.empty();
+        int total_pooled_slots = 0;
+        for (const auto& b : buckets) total_pooled_slots += b.total_slots;
+        const bool reserve_prefetch = !use_vmm_banks && top_k > 0 && top_k <= cuda_ops::kMoeAsyncMaxK &&
             cfg_out.moe.hidden_size > 0 && moe_prefetch_allowed(ctx, prefetch_mode, !!readonly_cache);
         constexpr int reserve = cuda_ops::kMoePrefetchSlots;
         const auto can_reserve = [&](const PoolBuild& b) {
@@ -744,14 +749,27 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             p.dtype_gate = b.key.gu_dt;
             p.dtype_up = b.key.up_dt;
             p.dtype_down = b.key.d_dt;
-            p.gpu_gate_up_w = resident_arena.alloc_tensor({p.l1_slots, b.key.gu1, b.key.gu2}, b.key.gu_dt);
-            p.unit_gate = p.gpu_gate_up_w.nbytes() / static_cast<size_t>(p.l1_slots);
-            if (b.key.up1 > 0) {
-                p.gpu_up_w = resident_arena.alloc_tensor({p.l1_slots, b.key.up1, b.key.up2}, b.key.up_dt);
-                p.unit_up = p.gpu_up_w.nbytes() / static_cast<size_t>(p.l1_slots);
+            const int bucket_min_slots = use_vmm_banks && total_pooled_slots > 0
+                ? std::clamp(static_cast<int>(static_cast<int64_t>(b.total_slots) * vmm_elastic_min_slots / total_pooled_slots),
+                             static_cast<int>(b.raw_layers.size()), std::max(1, b.total_slots - 1))
+                : 0;
+            if (use_vmm_banks && b.total_slots > bucket_min_slots) {
+                if (!p.init_vmm_banks(ctx, b.total_slots, bucket_min_slots, vmm_elastic_kv_floor_bytes,
+                                      b.key.gu1, b.key.gu2, b.key.gu_dt,
+                                      b.key.up1, b.key.up2, b.key.up_dt,
+                                      b.key.d1, b.key.d2, b.key.d_dt)) {
+                    throw std::runtime_error("Failed to initialize VMM elastic MoE banks");
+                }
+            } else {
+                p.gpu_gate_up_w = resident_arena.alloc_tensor({p.l1_slots, b.key.gu1, b.key.gu2}, b.key.gu_dt);
+                p.unit_gate = p.gpu_gate_up_w.nbytes() / static_cast<size_t>(p.l1_slots);
+                if (b.key.up1 > 0) {
+                    p.gpu_up_w = resident_arena.alloc_tensor({p.l1_slots, b.key.up1, b.key.up2}, b.key.up_dt);
+                    p.unit_up = p.gpu_up_w.nbytes() / static_cast<size_t>(p.l1_slots);
+                }
+                p.gpu_down_w = resident_arena.alloc_tensor({p.l1_slots, b.key.d1, b.key.d2}, b.key.d_dt);
+                p.unit_down = p.gpu_down_w.nbytes() / static_cast<size_t>(p.l1_slots);
             }
-            p.gpu_down_w = resident_arena.alloc_tensor({p.l1_slots, b.key.d1, b.key.d2}, b.key.d_dt);
-            p.unit_down = p.gpu_down_w.nbytes() / static_cast<size_t>(p.l1_slots);
             p.d_slot_map = resident_arena.alloc_tensor({static_cast<int64_t>(b.raw_layers.size()) * p.E}, DType::I32);
             p.layers.resize(b.raw_layers.size());
         }
@@ -1494,9 +1512,11 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     auto* plan = auto_fit_ ? &fit : nullptr;
     std::vector<size_t> trunk_bytes(plan ? raw.cfg.num_layers : 0);
     settings.mapped_expert_source = true;
+    size_t prev_vmm_bytes = 0;
+    for (const auto& p : moe_pools_) if (p) prev_vmm_bytes += p->elastic_vram_bytes();
     const auto weight_placement = plan_cuda_placement(ctx, raw, moe_gpu_experts_override_, settings, kv_dtype, resize,
-        settings.releasable_session_bytes + stage_.capacity() + (resize ? weights.capacity() : 0), placement,
-        &pack_native, plan, trunk_bytes, preflight == nullptr);
+        settings.releasable_session_bytes + stage_.capacity() + prev_vmm_bytes + (resize ? weights.capacity() : 0),
+        placement, &pack_native, plan, trunk_bytes, preflight == nullptr);
     if (preflight) {
         *preflight = weight_placement.report;
         return true;
@@ -1520,8 +1540,9 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
                       << " pinned_bytes=" << l2_host.pinned_remaining << '\n';
         }
     }
+    const bool use_vmm_moe = weight_placement.elastic_vmm_min_slots > 0 && weight_placement.readonly_expert_cache;
     const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, pack_native, plan, {},
-        weight_placement.offload_tok_embeddings) : 0;
+        weight_placement.offload_tok_embeddings, use_vmm_moe) : 0;
     ctx.synchronize();
     hooks.release_sessions();
     stage_.init(ctx, {}, 0);
@@ -1552,7 +1573,9 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
                                     placement.ranked_experts, pack_native, stage_, trunk_bytes, moe_prefetch_, gdn_stages_,
                                     &l2_host, &moe_pools_, global_expert_arena_.get(),
                                     weight_placement.offload_tok_embeddings, &mapped_tok_embeddings_, readonly_cache,
-                                    weight_placement.gather_tok_embeddings)) {
+                                    weight_placement.gather_tok_embeddings,
+                                    use_vmm_moe ? weight_placement.elastic_vmm_min_slots : 0,
+                                    use_vmm_moe ? weight_placement.elastic_kv_floor_bytes : 0)) {
         for (auto& pool : moe_pools_) pool->fprof_seeded = weight_placement.fprof_seeded;
     } else {
         return false;
@@ -1629,9 +1652,11 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     fit_offload::Plan fit;
     auto* plan = auto_fit_ ? &fit : nullptr;
     std::vector<size_t> trunk_bytes(plan ? raw.cfg.num_layers : 0);
+    size_t prev_vmm_bytes = 0;
+    for (const auto& p : moe_pools_) if (p) prev_vmm_bytes += p->elastic_vram_bytes();
     const auto weight_placement = plan_cuda_placement(ctx, raw, moe_gpu_experts_override_, settings, kv_dtype, resize,
-        settings.releasable_session_bytes + stage_.capacity() + (resize ? weights.capacity() : 0), placement,
-        nullptr, plan, trunk_bytes, true);
+        settings.releasable_session_bytes + stage_.capacity() + prev_vmm_bytes + (resize ? weights.capacity() : 0),
+        placement, nullptr, plan, trunk_bytes, true);
     global_expert_arena_ = weight_placement.global_arena;
     const auto budget = weight_placement.commitment;
     L2HostBudget l2_host;
@@ -1649,8 +1674,9 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
                       << " pinned_bytes=" << l2_host.pinned_remaining << '\n';
         }
     }
+    const bool use_vmm_moe = weight_placement.elastic_vmm_min_slots > 0 && weight_placement.readonly_expert_cache;
     const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, false, plan, {},
-        weight_placement.offload_tok_embeddings) : 0;
+        weight_placement.offload_tok_embeddings, use_vmm_moe) : 0;
     ctx.synchronize();
     hooks.release_sessions();
     stage_.init(ctx, {}, 0);
@@ -1681,7 +1707,9 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
                                     placement.ranked_experts, false, stage_, trunk_bytes, moe_prefetch_, gdn_stages_, &l2_host,
                                     &moe_pools_, global_expert_arena_.get(),
                                     weight_placement.offload_tok_embeddings, &mapped_tok_embeddings_, readonly_cache,
-                                    weight_placement.gather_tok_embeddings)) {
+                                    weight_placement.gather_tok_embeddings,
+                                    use_vmm_moe ? weight_placement.elastic_vmm_min_slots : 0,
+                                    use_vmm_moe ? weight_placement.elastic_kv_floor_bytes : 0)) {
         for (auto& pool : moe_pools_) pool->fprof_seeded = weight_placement.fprof_seeded;
     } else {
         return false;

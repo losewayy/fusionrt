@@ -1,6 +1,7 @@
 #include "cuda_placement.h"
 #include "cuda_weight_layout.h"
 #include "cuda_expert_cache.h"
+#include "../cuda/vmm_elastic_kv.h"
 #include "expert_store.h"
 #include "cuda_memory_budget.h"
 #include "cuda_moe_window.h"
@@ -199,15 +200,26 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     // fight resident experts. Only partial offload pays it, and the reserve is
     // capped at 5% of the budget so a tiny device cannot be starved by the
     // default 400 MiB.
+    const char* disable_vmm_env = std::getenv("FUSIONRT_DISABLE_VMM_MOE");
+    const bool vmm_supported = (!disable_vmm_env || disable_vmm_env[0] != '1') &&
+        VmmElasticKv::is_supported(ctx.info().device_id);
     if (raw.cfg.moe.global_arena && expert_layers > 0 && all_expert_bytes > available / 2 &&
         available >= (size_t{256} << 20) && raw.cfg.moe.vram_reserve_mib > 0) {
         const size_t base_reserve = static_cast<size_t>(raw.cfg.moe.vram_reserve_mib) << 20;
-        // On Windows WDDM, saving prefix checkpoints (GDN/QSA), KV page growth, and CUDA Graph
-        // capture after initial load can silently evict KV pages to system RAM unless enough
-        // driver headroom stays unallocated outside the MoE arena.
-        const size_t wddm_base = memory.uses_wddm && raw.cfg.moe.vram_reserve_mib >= 400
-            ? std::max(base_reserve, size_t{640} << 20)
-            : base_reserve;
+        // On Windows WDDM, nvml_free is relative to physical total VRAM, while WDDM begins
+        // paging allocations to system RAM once usage crosses wddm->budget (~1 GiB below total).
+        // Keep static_reserve + wddm_base >= (total - wddm->budget) + 128 MiB runtime cushion
+        // so physically backed VMM elastic pools never trigger WDDM thrashing.
+        const bool default_reserve = raw.cfg.moe.vram_reserve_mib == 400;
+        size_t wddm_base = base_reserve;
+        if (memory.uses_wddm && default_reserve) {
+            const size_t wddm_gap = (memory.wddm && memory.total > memory.wddm->budget)
+                ? (memory.total - memory.wddm->budget) : (size_t{640} << 20);
+            const size_t need_above_static = (wddm_gap > static_reserve ? (wddm_gap - static_reserve) : 0) +
+                                             (size_t{128} << 20);
+            wddm_base = std::max(base_reserve, vmm_supported && settings.mapped_expert_source
+                ? need_above_static : (size_t{640} << 20));
+        }
         // Reserve extra CUDA Graph & workspace headroom when native MTP verify is active.
         const size_t mtp_extra = raw.layers.size() > static_cast<size_t>(raw.cfg.num_layers)
             ? (memory.uses_wddm ? (size_t{192} << 20) : (size_t{128} << 20))
@@ -445,10 +457,14 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     }
     const auto& dev_profile = ctx.device_profile();
     CudaPlacementCommitment host_commit{};
+    size_t elastic_kv_floor_bytes = 0;
+    size_t elastic_kv_share_bytes = 0;
+    int elastic_vmm_min_slots = 0;
     const auto make_report = [&](size_t expert_bytes, int expert_count, int resident_experts) {
         const auto state_bytes = fit_offload::add(kv_bytes, fit_offload::add(budget.graph_bytes, budget.graph_growth_bytes));
         const auto weight_bytes = fit_offload::add(owns_arena ? expert_bytes : 0, native_panel_bytes);
-        const auto required_bytes = fit_offload::add(overhead, fit_offload::add(state_bytes, weight_bytes));
+        const auto shared_overlap = std::min(elastic_kv_share_bytes, weight_bytes);
+        const auto required_bytes = fit_offload::add(overhead, fit_offload::add(state_bytes, weight_bytes - shared_overlap));
         return CudaPlacementReport{
             .device_budget_bytes = fit_offload::add(available, attached_device_bytes),
             .required_device_bytes = fit_offload::add(required_bytes, attached_device_bytes),
@@ -530,6 +546,34 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         }
         return res;
     };
+    // Unified 2 MiB VMM elastic sharing: lend uncommitted KV commitment above a 4K-token
+    // floor to CudaMoePool's tail slots so hot experts occupy VRAM while context is short,
+    // yielding 2 MiB physical frames back to CudaKvPool on demand with zero pointer relocation.
+    if (owns_arena && override_count < 0 && arena_cross_layer && settings.mapped_expert_source &&
+        vmm_supported && kv_page_bytes > 0 && kv_bytes > kv_page_bytes * 32 &&
+        all_expert_bytes > expert_budget) {
+        const size_t kv_floor = std::min(kv_bytes, kv_page_bytes * 32);
+        const size_t max_share = kv_bytes - kv_floor;
+        const size_t safe_share = max_share > (size_t{16} << 20) ? (max_share - (size_t{16} << 20)) : 0;
+        const size_t share = std::min(safe_share, all_expert_bytes - expert_budget);
+        if (share >= (size_t{64} << 20)) {
+            const auto base_choice = plan_experts(expert_budget);
+            int base_trunk_slots = 0;
+            for (const int li : moe_layer_ids)
+                if (static_cast<size_t>(li) < base_choice.gpu_experts.size())
+                    base_trunk_slots += base_choice.gpu_experts[static_cast<size_t>(li)];
+            if (base_trunk_slots >= static_cast<int>(moe_layer_ids.size()) + 16) {
+                elastic_kv_floor_bytes = kv_floor;
+                elastic_kv_share_bytes = share;
+                elastic_vmm_min_slots = base_trunk_slots;
+                expert_budget += share;
+                choice = {};
+                std::clog << "MoE VMM elastic KV share: share_bytes=" << share
+                          << " kv_floor_bytes=" << elastic_kv_floor_bytes
+                          << " min_l1_slots=" << elastic_vmm_min_slots << '\n';
+            }
+        }
+    }
     std::shared_ptr<GlobalExpertArena> fprof_prior_arena;
     if (override_count < 0) {
         if (choice.gpu_experts.empty() || pin_mtp_moe)
@@ -754,7 +798,10 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     report.host_checkpoint_budget_bytes = host_checkpoint_budget;
     return {{kv_bytes, budget.graph_bytes, host_commit.host_kv_bytes, host_commit.host_checkpoint_bytes,
              host_commit.host_pinned_bytes}, std::move(report), std::move(built_arena), offload_tok_emb,
-             readonly_cache, gather_tok_emb, static_cast<bool>(fprof_prior_arena)};
+             readonly_cache, gather_tok_emb, static_cast<bool>(fprof_prior_arena),
+             readonly_cache ? elastic_vmm_min_slots : 0,
+             readonly_cache ? elastic_kv_floor_bytes : 0,
+             readonly_cache ? elastic_kv_share_bytes : 0};
 }
 
 }  // namespace fusionrt

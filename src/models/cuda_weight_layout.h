@@ -24,7 +24,7 @@ DType mla_weight_dtype(DType);
 size_t cuda_model_arena_bytes(const model_io::LoadedModelRaw&, const CostHardware&,
                              std::span<const int> placements = {}, bool pack_native = false,
                              const fit_offload::Plan* fit = nullptr, std::span<size_t> trunk_bytes = {},
-                             bool offload_tok_embeddings = false);
+                             bool offload_tok_embeddings = false, bool vmm_pooled_experts = false);
 
 }  // namespace fusionrt
 #endif
