@@ -1,5 +1,6 @@
 #include "moe_device_dispatch.cuh"
 #include "fusionrt/cuda_host_memory.h"
+#include "fusionrt/cuda_pdl.cuh"
 
 #include <cuda_runtime.h>
 #include <cuda/atomic>
@@ -183,6 +184,8 @@ __global__ void k_moe_async_wait_done(int layer,
                                       const int32_t* __restrict__ d_layer_miss,
                                       MoeAsyncSlotMeta* __restrict__ meta,
                                       const uint32_t* __restrict__ dev_abort) {
+    // Allow dependent merge kernel to launch and pre-load resident/shared outputs while waiting.
+    pdl_launch_dependents();
     if (d_layer_miss[layer] == 0) {
         if constexpr (Profile) meta->wait_ns = 0;
         return;
@@ -202,25 +205,53 @@ __global__ void k_moe_async_wait_done(int layer,
 __global__ void k_moe_async_merge_out(int layer,
                                       const int32_t* __restrict__ d_layer_miss,
                                       const float* __restrict__ moe_out,
+                                      const float* __restrict__ shared_out,
                                       const float* __restrict__ dev_cpu_out,
                                       float* __restrict__ x_in_out,
                                       int total_elems,
                                       bool has_gpu_out,
                                       bool add_residual) {
-    const bool has_miss = d_layer_miss[layer] > 0;
+    pdl_launch_dependents();
     const int idx0 = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
     if ((total_elems & 3) == 0 &&
         (!has_gpu_out || (reinterpret_cast<uintptr_t>(moe_out) & 15) == 0) &&
-        (!has_miss || (reinterpret_cast<uintptr_t>(dev_cpu_out) & 15) == 0) &&
+        (!shared_out || (reinterpret_cast<uintptr_t>(shared_out) & 15) == 0) &&
+        (reinterpret_cast<uintptr_t>(dev_cpu_out) & 15) == 0 &&
         (reinterpret_cast<uintptr_t>(x_in_out) & 15) == 0) {
         const int vecs = total_elems >> 2;
         const auto* g4 = has_gpu_out ? reinterpret_cast<const float4*>(moe_out) : nullptr;
-        const auto* c4 = has_miss ? reinterpret_cast<const float4*>(dev_cpu_out) : nullptr;
+        const auto* s4 = shared_out ? reinterpret_cast<const float4*>(shared_out) : nullptr;
+        const auto* c4 = reinterpret_cast<const float4*>(dev_cpu_out);
         auto* out4 = reinterpret_cast<float4*>(x_in_out);
+        if (idx0 < vecs && idx0 + stride >= vecs) {
+            // Fast single-iteration decode path: pre-load GPU/shared/residual before pdl_wait().
+            float4 v = g4 ? g4[idx0] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (s4) {
+                const float4 sv = s4[idx0];
+                v.x += sv.x; v.y += sv.y; v.z += sv.z; v.w += sv.w;
+            }
+            if (add_residual) {
+                const float4 prev = out4[idx0];
+                v.x += prev.x; v.y += prev.y; v.z += prev.z; v.w += prev.w;
+            }
+            pdl_wait();
+            if (d_layer_miss[layer] > 0) {
+                const float4 cv = c4[idx0];
+                v.x += cv.x; v.y += cv.y; v.z += cv.z; v.w += cv.w;
+            }
+            out4[idx0] = v;
+            return;
+        }
+        pdl_wait();
+        const bool has_miss = d_layer_miss[layer] > 0;
         for (int i = idx0; i < vecs; i += stride) {
             float4 v = g4 ? g4[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (c4) {
+            if (s4) {
+                const float4 sv = s4[i];
+                v.x += sv.x; v.y += sv.y; v.z += sv.z; v.w += sv.w;
+            }
+            if (has_miss) {
                 const float4 cv = c4[i];
                 v.x += cv.x; v.y += cv.y; v.z += cv.z; v.w += cv.w;
             }
@@ -232,8 +263,11 @@ __global__ void k_moe_async_merge_out(int layer,
         }
         return;
     }
+    pdl_wait();
+    const bool has_miss = d_layer_miss[layer] > 0;
     for (int i = idx0; i < total_elems; i += stride) {
         float v = has_gpu_out ? moe_out[i] : 0.0f;
+        if (shared_out) v += shared_out[i];
         if (has_miss) v += dev_cpu_out[i];
         if (add_residual) x_in_out[i] += v;
         else x_in_out[i] = v;
@@ -519,12 +553,15 @@ void MoeAsyncRingState::launch_wait_done(int layer, cudaStream_t stream, bool pr
 }
 
 void MoeAsyncRingState::launch_merge_out(int layer, const float* moe_out, float* x_in_out,
-                                       int total_elems, bool has_gpu_out, bool add_residual, cudaStream_t stream) {
+                                       int total_elems, bool has_gpu_out, bool add_residual, cudaStream_t stream,
+                                       const float* shared_out, bool pdl_dependent) {
     const size_t x_off = static_cast<size_t>(layer) * kMoeAsyncMaxM * static_cast<size_t>(hidden_);
     const int threads = 256;
     const int blocks = std::min(128, std::max(1, (total_elems + threads * 4 - 1) / (threads * 4)));
-    k_moe_async_merge_out<<<blocks, threads, 0, stream>>>(
-        layer, d_layer_miss_, moe_out, dev_cpu_out_ + x_off, x_in_out, total_elems, has_gpu_out, add_residual);
+    PdlScope pdl(pdl_dependent, /*first_plain=*/false);
+    launch_pdl(k_moe_async_merge_out, dim3(static_cast<unsigned>(blocks)), dim3(threads), 0, stream,
+               layer, d_layer_miss_, moe_out, shared_out, dev_cpu_out_ + x_off, x_in_out,
+               total_elems, has_gpu_out, add_residual);
 }
 
 }  // namespace fusionrt::cuda_ops

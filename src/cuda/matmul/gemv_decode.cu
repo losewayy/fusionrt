@@ -1206,6 +1206,40 @@ __global__ void k_hc_up_pre_gated_mean_q8_a(const float* __restrict__ lo_silu, c
     if (lane == 0) out[static_cast<int64_t>(m) * H + h] = term * 0.25f;
 }
 
+template <int WARPS>
+__global__ void k_hc_up_pre_gated_mean_q8_a_packed_multi(
+    const BlockQ8_A* __restrict__ w_up, float* __restrict__ out,
+    int M, int H, const BlockQ8_1* __restrict__ packed, HcReadRows input) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int h = blockIdx.x * WARPS + warp;
+    if (h >= H) return;
+    const int c = lane >> 3;
+    const int g = lane & 7;
+    const auto basis = load_dot_weight(w_up[static_cast<int64_t>(c) * H + h], g);
+#pragma unroll 1
+    for (int m = 0; m < M; ++m) {
+        const auto& activation = packed[m * 8 + g];
+        const auto* words = reinterpret_cast<const uint4*>(activation.qs);
+        const uint4 lo_q = __ldg(words);
+        const uint4 hi_q = __ldg(words + 1);
+        const float dx = __ldg(&activation.d);
+        float acc = basis.d * dx * static_cast<float>(dot_q8_words(basis.lo, lo_q) + dot_q8_words(basis.hi, hi_q));
+        acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+        acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+        acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+        float term = 0.0f;
+        if (g == 0) {
+            const float sig = 1.0f / (1.0f + expf(-acc));
+            term = sig * hc_normalized_value(input, m, c, h, 4, H);
+        }
+        term += __shfl_xor_sync(0xffffffffu, term, 8);
+        term += __shfl_xor_sync(0xffffffffu, term, 16);
+        if (lane == 0) out[static_cast<int64_t>(m) * H + h] = term * 0.25f;
+    }
+}
+
 void gemv_q8_a_q8_1(const void* x, const void* w, float* y, int N, int K, cudaStream_t stream,
                     GemvGeometry geometry) {
     if (K == 256 && N >= 64) {
@@ -1411,13 +1445,20 @@ void hc_up_pre_gated_mean_q8_a(const float* lo_silu, const float* xn, const void
 }
 
 void hc_up_gemv_q8_a(const void* packed, const void* up, HcReadRows input, float* mixed,
-                     int width, cudaStream_t stream) {
-    if (width <= 0 || !packed || !up || !input.residual || !input.norm || !input.inverse_rms || !mixed)
+                     int width, cudaStream_t stream, int rows) {
+    if (width <= 0 || rows <= 0 || !packed || !up || !input.residual || !input.norm || !input.inverse_rms || !mixed)
         throw std::invalid_argument("Invalid HC packed decode inputs");
     constexpr int warps = 8;
-    const unsigned blocks = (width - 1) / warps + 1;
-    k_hc_up_pre_gated_mean_q8_a<warps, true><<<blocks, warps * 32, 0, stream>>>(
-        nullptr, nullptr, static_cast<const BlockQ8_A*>(up), mixed, 1, width, 4,
+    const unsigned blocks = static_cast<unsigned>((width - 1) / warps + 1);
+    if (rows > 1 && rows <= 8) {
+        k_hc_up_pre_gated_mean_q8_a_packed_multi<warps><<<blocks, warps * 32, 0, stream>>>(
+            static_cast<const BlockQ8_A*>(up), mixed, rows, width,
+            static_cast<const BlockQ8_1*>(packed), input);
+        return;
+    }
+    const dim3 grid(blocks, static_cast<unsigned>(rows));
+    k_hc_up_pre_gated_mean_q8_a<warps, true><<<grid, warps * 32, 0, stream>>>(
+        nullptr, nullptr, static_cast<const BlockQ8_A*>(up), mixed, rows, width, 4,
         static_cast<const BlockQ8_1*>(packed), input);
 }
 

@@ -82,7 +82,7 @@ void hc_scale_silu_pack_q8_1(const float* down, void* packed, float* inject,
 void hc_up_mmq_q8_a(const void* packed, const void* up, HcReadRows input, float* mixed,
                      int rows, int width, cudaStream_t stream);
 void hc_up_gemv_q8_a(const void* packed, const void* up, HcReadRows input, float* mixed,
-                     int width, cudaStream_t stream);
+                     int width, cudaStream_t stream, int rows = 1);
 
 #ifdef __CUDACC__
 __device__ __forceinline__ float hc_normalized_value(HcReadRows input, int row, int stream, int h,

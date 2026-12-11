@@ -1573,12 +1573,13 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
     FUSIONRT_CUDA_CHECK(status);
 
     bool any_fired = false;
+    int max_step_m = 1;
     const size_t L = layers.size();
     for (size_t l = 0; l < L; ++l) {
         const auto* m = async_ring->host_meta(static_cast<int>(l));
         if (m && m->seq > async_consumed_seq[l]) {
             any_fired = true;
-            break;
+            if (m->M > max_step_m) max_step_m = m->M;
         }
     }
     if (!any_fired) {
@@ -1587,7 +1588,8 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
     }
 
     arena.observe_step_decay();
-    ++decode_ticks;
+    const int64_t prev_ticks = decode_ticks;
+    decode_ticks += max_step_m;
     has_decoded_ = true;
     on_layer_step_begin(-1, stream);
 
@@ -1638,8 +1640,10 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
     ++lifetime_observations;
 
     const int adapt_every = std::max(1, arena.config().adapt_every);
-    const bool early_fast_tick = decode_ticks <= 32 && (decode_ticks % std::min(adapt_every, 4) == 0);
-    const bool regular_tick = (decode_ticks % adapt_every == 0);
+    const int fast_cadence = std::min(adapt_every, 4);
+    const bool early_fast_tick = decode_ticks <= 32 &&
+        (prev_ticks / fast_cadence != decode_ticks / fast_cadence);
+    const bool regular_tick = (prev_ticks / adapt_every != decode_ticks / adapt_every);
     if (swap_in_flight && !missed_layers.empty()) {
         static const bool pprof = []() {
             const char* e = std::getenv("FUSIONRT_PREFILL_PROFILE");

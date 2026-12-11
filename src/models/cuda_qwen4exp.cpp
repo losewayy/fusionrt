@@ -166,10 +166,10 @@ void run_hc_mix(CudaContext& ctx, float* res_hc,
     const int hc_dim = hc * H;
     const auto& down = w_down_inject.data ? w_down_inject : w_down;
     const bool combined = w_down_inject.data && inject_out;
-    const bool decode = M == 1;
+    const bool decode_small = M >= 1 && M <= 8;
     const bool prefill = !verify && M >= std::max(16, ctx.mmq_crossover_m());
     if (path == HcMixPath::Trunk && use_fused && ctx.info().sm_major >= 8 &&
-        (decode || prefill) && hc == 4 && H % 64 == 0 && hc_lr == 256 &&
+        (decode_small || prefill) && hc == 4 && H % 64 == 0 && hc_lr == 256 &&
         down.dtype == DType::Q8_A && w_up.dtype == DType::Q8_A &&
         !down.hadamard_block && !w_up.hadamard_block &&
         (combined || (!w_down_inject.data && !w_inject.data && !inject_out))) {
@@ -186,21 +186,23 @@ void run_hc_mix(CudaContext& ctx, float* res_hc,
             });
             pp_inner_time(g_pp_inner.hc_down, stream, [&]() {
                 const int channels = hc_lr + (combined ? hc : 0);
-                if (decode) {
+                if (M == 1) {
                     cuda_ops::gemv_q8_a_q8_1(input, down.ptr(), raw_down.ptr<float>(), channels, hc_dim,
                                              stream, ctx.preferred_gemv_geometry());
+                } else if (decode_small) {
+                    dispatch_q8_1_decode_rows(ctx, input, down, raw_down.ptr<float>(), M, channels, hc_dim, nullptr);
                 } else {
                     cuda_ops::mmq_tuned_q8_1(input, down.ptr(), down.dtype, raw_down.ptr<float>(),
                                             M, channels, hc_dim, stream, ctx.cost_hardware(), &arena);
                 }
                 cuda_ops::hc_scale_silu_pack_q8_1(raw_down.ptr<float>(), low, inject_out, M, hc, hc_lr,
-                                                   decode, stream);
+                                                   decode_small, stream);
             });
         }
         const cuda_ops::HcReadRows rows{res_hc, w_norm.ptr<float>(), inverse.ptr<float>()};
         pp_inner_time(g_pp_inner.hc_up, stream, [&]() {
-            if (decode) {
-                cuda_ops::hc_up_gemv_q8_a(low, w_up.ptr(), rows, mixed_out, H, stream);
+            if (decode_small) {
+                cuda_ops::hc_up_gemv_q8_a(low, w_up.ptr(), rows, mixed_out, H, stream, M);
             } else {
                 cuda_ops::hc_up_mmq_q8_a(low, w_up.ptr(), rows, mixed_out, M, H, stream);
             }

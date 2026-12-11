@@ -184,7 +184,8 @@ public:
     void revoke_prefetch(int layer, uint32_t generation, uint16_t route, cudaStream_t stream);
     void launch_wait_done(int layer, cudaStream_t stream, bool profile = false);
     void launch_merge_out(int layer, const float* moe_out, float* x_in_out,
-                          int total_elems, bool has_gpu_out, bool add_residual, cudaStream_t stream);
+                          int total_elems, bool has_gpu_out, bool add_residual, cudaStream_t stream,
+                          const float* shared_out = nullptr, bool pdl_dependent = false);
 
     MoeAsyncSlotMeta* host_meta(int layer) const {
         return (ready_ && layer >= 0 && layer < num_layers_) ? host_meta_ + layer : nullptr;

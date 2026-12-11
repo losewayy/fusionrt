@@ -187,6 +187,9 @@ public:
 #endif
     uint64_t instance_id() const { return instance_id_; }
     cudaStream_t stream() const { return stream_.get(); }
+    cudaStream_t aux_stream() const { return aux_stream_.get(); }
+    cudaEvent_t aux_fork_event() const { return aux_fork_event_; }
+    cudaEvent_t aux_join_event() const { return aux_join_event_; }
     cublasHandle_t cublas() const { return cublas_.get(); }
     int prefill_batch() const { return prefill_batch_; }
     void set_prefill_batch(int rows) { prefill_batch_ = rows; }
@@ -290,6 +293,9 @@ private:
     DeviceProfile device_profile_;
     CostHardware cost_hardware_;
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, decltype(&cudaStreamDestroy)> stream_{nullptr, cudaStreamDestroy};
+    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, decltype(&cudaStreamDestroy)> aux_stream_{nullptr, cudaStreamDestroy};
+    cudaEvent_t aux_fork_event_ = nullptr;
+    cudaEvent_t aux_join_event_ = nullptr;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, decltype(&cublasDestroy)> cublas_{nullptr, cublasDestroy};
     friend class CudaModelWeights;
     friend class CudaWeightStaging;

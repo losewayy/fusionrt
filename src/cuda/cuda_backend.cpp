@@ -892,6 +892,16 @@ CudaContext::CudaContext(int device_id, size_t weight_arena_mb, size_t scratch_a
         cudaStream_t stream_handle = nullptr;
         FUSIONRT_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_handle, cudaStreamNonBlocking));
         stream_.reset(stream_handle);
+        cudaStream_t aux_handle = nullptr;
+        if (cudaStreamCreateWithFlags(&aux_handle, cudaStreamNonBlocking) == cudaSuccess) {
+            aux_stream_.reset(aux_handle);
+        } else {
+            (void)cudaGetLastError();
+        }
+        if (aux_stream_) {
+            FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&aux_fork_event_, cudaEventDisableTiming));
+            FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&aux_join_event_, cudaEventDisableTiming));
+        }
         cublasHandle_t cublas_handle = nullptr;
         FUSIONRT_CUBLAS_CHECK(cublasCreate(&cublas_handle));
         cublas_.reset(cublas_handle);
@@ -971,6 +981,10 @@ void CudaContext::release_device_resources() noexcept {
     }
     nvrtc_jit_cache_.reset();
 #endif
+    if (aux_stream_) (void)cudaStreamSynchronize(aux_stream_.get());
+    if (aux_fork_event_) { cudaEventDestroy(aux_fork_event_); aux_fork_event_ = nullptr; }
+    if (aux_join_event_) { cudaEventDestroy(aux_join_event_); aux_join_event_ = nullptr; }
+    aux_stream_.reset();
     if (moe_input_ready_) cudaEventDestroy(moe_input_ready_);
     if (moe_doorbell_host_) { (void)cuda_host_free(moe_doorbell_host_); moe_doorbell_host_ = nullptr; }
     moe_doorbell_dev_ = nullptr;

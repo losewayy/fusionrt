@@ -3,7 +3,13 @@
 #include "fusionrt/nvfp4_ops.h"
 
 #include "fusionrt/dit_ops.h"
+#include "fusionrt/cuda_backend.h"
+#include "fusionrt/cuda_kernels.h"
 #include "fusionrt/tensor.h"
+#include "../src/cuda/matmul/moe_router_fast.cuh"
+#ifdef FUSIONRT_NVFP4_SM120
+#include "../src/cuda/matmul/nvfp4_moe_tile.cuh"
+#endif
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -421,6 +427,149 @@ void test_accuracy(cudaStream_t stream) {
 }
 
 
+void test_nvfp4_moe_tile_and_router(cudaStream_t stream) {
+    // 1. Fast router (BF16 + F32) parity against reference linear + moe_topk_router_f32.
+    {
+        constexpr int H = 2048, E = 256, K = 8;
+        std::mt19937 rng(42);
+        std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+        std::vector<float> h_w_f32(static_cast<size_t>(E) * H);
+        std::vector<uint16_t> h_w_bf16(static_cast<size_t>(E) * H);
+        for (size_t i = 0; i < h_w_f32.size(); ++i) h_w_f32[i] = dist(rng);
+        convert_f32_to_bf16(h_w_f32.data(), h_w_bf16.data(), static_cast<int64_t>(h_w_f32.size()));
+        std::vector<float> h_down_scale(E);
+        for (int e = 0; e < E; ++e) h_down_scale[e] = 0.5f + 0.004f * static_cast<float>(e);
+
+        Buffer<uint16_t> d_w_bf16(h_w_bf16.size());
+        Buffer<float> d_down_scale(E);
+        d_w_bf16.upload(h_w_bf16, stream);
+        d_down_scale.upload(h_down_scale, stream);
+
+        for (int M : {1, 8}) {
+            std::vector<float> h_x(static_cast<size_t>(M) * H);
+            for (auto& v : h_x) v = dist(rng);
+            Buffer<float> d_x(h_x.size()), d_log_ref(static_cast<size_t>(M) * E), d_log_fast(static_cast<size_t>(M) * E);
+            Buffer<int32_t> d_id_ref(static_cast<size_t>(M) * K), d_id_fast(static_cast<size_t>(M) * K);
+            Buffer<float> d_pr_ref(static_cast<size_t>(M) * K), d_pr_fast(static_cast<size_t>(M) * K);
+            d_x.upload(h_x, stream);
+
+            linear_w_bf16_f32(d_x.ptr, d_w_bf16.ptr, d_log_ref.ptr, M, E, H, stream);
+            moe_topk_router_f32(d_log_ref.ptr, d_id_ref.ptr, d_pr_ref.ptr, E, K, true, stream, nullptr, false, 1.0f, 1, 1, M);
+            scale_moe_routes_f32(d_pr_ref.ptr, d_id_ref.ptr, d_down_scale.ptr, M * K, stream);
+
+            const bool ok = try_fast_moe_router_f32(
+                d_x.ptr, d_w_bf16.ptr, DType::BF16, d_log_fast.ptr, d_id_fast.ptr, d_pr_fast.ptr,
+                M, E, H, K, true, nullptr, false, 1.0f, d_down_scale.ptr, stream);
+            require(ok, "try_fast_moe_router_f32 declined valid BF16 geometry");
+
+            const auto id_ref = d_id_ref.download(static_cast<size_t>(M) * K, stream);
+            const auto id_fast = d_id_fast.download(static_cast<size_t>(M) * K, stream);
+            const auto pr_ref = d_pr_ref.download(static_cast<size_t>(M) * K, stream);
+            const auto pr_fast = d_pr_fast.download(static_cast<size_t>(M) * K, stream);
+            require(id_ref == id_fast, "Fast BF16 router top-k IDs mismatch");
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < pr_ref.size(); ++i) max_diff = std::max(max_diff, std::fabs(pr_ref[i] - pr_fast[i]));
+            require(max_diff < 1e-5f, "Fast BF16 router weights mismatch");
+        }
+        std::cout << "  [PASS] Fast BF16 router GEMV + warp top-k parity (M=1, M=8)\n";
+    }
+
+#ifdef FUSIONRT_NVFP4_SM120
+    if (nvfp4_moe_tile_supported()) {
+        constexpr int H = 2048, I = 512, E = 256, K = 8, RES = 16;
+        constexpr size_t gu_rowb = (H / 64) * 36;
+        constexpr size_t d_rowb = (I / 64) * 36;
+        constexpr size_t gu_slot_bytes = static_cast<size_t>(2 * I) * gu_rowb;
+        constexpr size_t d_slot_bytes = static_cast<size_t>(H) * d_rowb;
+
+        std::mt19937 rng(123);
+        std::vector<uint8_t> h_gu(static_cast<size_t>(RES) * gu_slot_bytes);
+        std::vector<uint8_t> h_dn(static_cast<size_t>(RES) * d_slot_bytes);
+        auto fill_nvfp4 = [&](std::vector<uint8_t>& buf) {
+            for (size_t blk = 0; blk < buf.size(); blk += 36) {
+                for (int s = 0; s < 4; ++s) {
+                    buf[blk + s] = static_cast<uint8_t>(0x24 + (rng() % 20));
+                }
+                for (int j = 4; j < 36; ++j) buf[blk + j] = static_cast<uint8_t>(rng() & 0xffu);
+            }
+        };
+        fill_nvfp4(h_gu);
+        fill_nvfp4(h_dn);
+
+        std::vector<int32_t> h_slot_map(E, -1);
+        for (int s = 0; s < RES; ++s) h_slot_map[s * 13 % E] = s;
+
+        std::vector<float> h_gscale(E, 1.0f), h_uscale(E, 1.0f);
+        for (int e = 0; e < E; ++e) {
+            h_gscale[e] = 0.08f + 0.0005f * static_cast<float>(e);
+            h_uscale[e] = 0.09f + 0.0004f * static_cast<float>(e);
+        }
+
+        Buffer<uint8_t> d_gu(h_gu.size()), d_dn(h_dn.size());
+        Buffer<int32_t> d_slot_map(E);
+        Buffer<float> d_gscale(E), d_uscale(E);
+        d_gu.upload(h_gu, stream);
+        d_dn.upload(h_dn, stream);
+        d_slot_map.upload(h_slot_map, stream);
+        d_gscale.upload(h_gscale, stream);
+        d_uscale.upload(h_uscale, stream);
+
+        CudaArena arena;
+        arena.init(16ULL << 20);
+
+        std::uniform_real_distribution<float> xdist(-0.5f, 0.5f);
+        for (int M : {1, 8}) {
+            std::vector<float> h_x(static_cast<size_t>(M) * H);
+            for (auto& v : h_x) v = xdist(rng);
+            std::vector<int32_t> h_ids(static_cast<size_t>(M) * K);
+            std::vector<float> h_w(static_cast<size_t>(M) * K);
+            for (int m = 0; m < M; ++m) {
+                for (int k = 0; k < K; ++k) {
+                    if (k < 6) h_ids[static_cast<size_t>(m) * K + k] = ((m + k) % 8) * 13 % E;
+                    else h_ids[static_cast<size_t>(m) * K + k] = (k == 6) ? 1 : 2;
+                    h_w[static_cast<size_t>(m) * K + k] = 1.0f / static_cast<float>(K);
+                }
+            }
+            Buffer<float> d_x(h_x.size()), d_w(h_w.size());
+            Buffer<int32_t> d_ids(h_ids.size());
+            Buffer<float> d_out_ref(static_cast<size_t>(M) * H), d_out_tile(static_cast<size_t>(M) * H);
+            Buffer<float> d_inter(static_cast<size_t>(M) * K * I);
+            d_x.upload(h_x, stream);
+            d_ids.upload(h_ids, stream);
+            d_w.upload(h_w, stream);
+
+            moe_indexed_swiglu_gemv(
+                d_x.ptr, d_ids.ptr, d_gu.ptr, DType::NVFP4, nullptr, DType::NVFP4,
+                d_dn.ptr, DType::NVFP4, d_w.ptr, d_out_ref.ptr, d_inter.ptr,
+                H, I, K, RES, stream, 0, false, d_gscale.ptr, d_uscale.ptr, d_slot_map.ptr, M, nullptr);
+
+            const bool ok = try_nvfp4_moe_tile_decode(
+                d_x.ptr, d_ids.ptr, d_gu.ptr, DType::NVFP4, nullptr, DType::NVFP4,
+                d_dn.ptr, DType::NVFP4, d_w.ptr, d_out_tile.ptr,
+                H, I, K, E, RES, 0, false, d_gscale.ptr, d_uscale.ptr, d_slot_map.ptr, M, arena, stream);
+            require(ok, "try_nvfp4_moe_tile_decode declined valid SM120 NVFP4 MoE geometry");
+
+            const auto ref = d_out_ref.download(static_cast<size_t>(M) * H, stream);
+            const auto got = d_out_tile.download(static_cast<size_t>(M) * H, stream);
+            double dot = 0.0, aa = 0.0, rr = 0.0, err = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                dot += static_cast<double>(got[i]) * static_cast<double>(ref[i]);
+                aa += static_cast<double>(got[i]) * static_cast<double>(got[i]);
+                rr += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+                const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+                err += d * d;
+            }
+            const double rel_l2 = std::sqrt(err / std::max(rr, 1e-12));
+            const double cos_sim = dot / std::sqrt(std::max(aa * rr, 1e-12));
+            std::cout << "  [PASS] SM120 NVFP4 MoE tile M=" << M
+                      << " rel_l2=" << rel_l2 << " cos=" << cos_sim << '\n';
+            require(rel_l2 < 0.005 && cos_sim > 0.9999, "SM120 NVFP4 MoE tile parity mismatch");
+        }
+        arena.release();
+    }
+#endif
+}
+
 }  // namespace
 
 void run_nvfp4_ops_tests() {
@@ -435,6 +584,7 @@ void run_nvfp4_ops_tests() {
     test_small_linear(stream.value);
     test_output_tile_tail(stream.value);
     test_accuracy(stream.value);
+    test_nvfp4_moe_tile_and_router(stream.value);
 }
 
 

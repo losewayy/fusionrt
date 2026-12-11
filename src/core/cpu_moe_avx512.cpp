@@ -1,5 +1,7 @@
 #include "cpu_moe_x86_repack.h"
 
+#include <bit>
+
 namespace fusionrt {
 namespace {
 
@@ -86,80 +88,78 @@ CpuMoeQ8Rows cpu_moe_avx512_q8_rows(DType dtype) {
     return nullptr;
 }
 
-CpuMoeMappedNvfp4::Dot cpu_moe_avx512_mapped_nvfp4_dot() {
-    return [](const uint8_t* weight, const uint8_t* scales, float global,
-              const CpuQ8Small* input, int cols) {
-        const auto grid = _mm512_broadcast_i32x4(
-            _mm_loadu_si128(reinterpret_cast<const __m128i*>(codec_detail::kvalues_fp4)));
-        const auto zero = _mm512_setzero_si512();
-        float sum = 0.f;
-        for (int block = 0; block < cols / 64; ++block, weight += 32, scales += 4, input += 2) {
-            const auto packed = _mm512_cvtepu8_epi16(load_bytes(weight));
-            const auto even = _mm512_and_si512(packed, _mm512_set1_epi16(15));
-            const auto odd = _mm512_and_si512(_mm512_slli_epi16(packed, 4), _mm512_set1_epi16(0x0f00));
-            const auto codes = _mm512_shuffle_epi8(grid, _mm512_or_si512(even, odd));
-            const auto x = join(load_bytes(input[0].values), load_bytes(input[1].values));
-            const auto signed_x = _mm512_mask_sub_epi8(x, _mm512_movepi8_mask(codes), zero, x);
-            const auto products = _mm512_dpbusd_epi32(zero, _mm512_abs_epi8(codes), signed_x);
-            const auto halves = _mm256_hadd_epi32(
-                _mm512_castsi512_si256(products), _mm512_maskz_extracti64x4_epi64(0xf, products, 1));
-            const auto groups = _mm256_hadd_epi32(halves, halves);
-            const auto dots = _mm_cvtepi32_ps(_mm_unpacklo_epi32(
-                _mm256_castsi256_si128(groups), _mm256_extracti128_si256(groups, 1)));
-            const auto w_scale = _mm_setr_ps(codec_detail::nvfp4_scale(scales[0]), codec_detail::nvfp4_scale(scales[1]),
-                                             codec_detail::nvfp4_scale(scales[2]), codec_detail::nvfp4_scale(scales[3]));
-            const auto a_scale = _mm_setr_ps(input[0].scale, input[0].scale, input[1].scale, input[1].scale);
-            const auto terms = _mm_mul_ps(_mm_mul_ps(_mm_mul_ps(w_scale, _mm_set1_ps(global)), a_scale), dots);
-            // Match the packed dot's accumulation order: one pair per Q8 group.
-            const auto pairs = _mm_hadd_ps(terms, terms);
-            sum += _mm_cvtss_f32(pairs);
-            sum += _mm_cvtss_f32(_mm_shuffle_ps(pairs, pairs, _MM_SHUFFLE(1, 1, 1, 1)));
-        }
-        return sum;
-    };
-}
-
 namespace {
+
+// 256-entry UE4M3 LUT matching codec_detail::nvfp4_scale(uint8_t) bit-for-bit.
+// Adapted from Basalt (MIT License, Copyright (c) 2026 Jesús Gulfo) nvfp4_avx512.cpp.
+struct Nvfp4ScaleLut {
+    float v[256];
+    constexpr Nvfp4ScaleLut() : v{} {
+        for (unsigned enc = 0; enc < 256u; ++enc) {
+            if (enc == 127u) {
+                v[enc] = 0.0f;
+            } else {
+                const unsigned u = enc & 127u;
+                const unsigned exp = u >> 3;
+                const unsigned mant = u & 7u;
+                if (exp == 0u) {
+                    v[enc] = static_cast<float>(mant) * (1.0f / 1024.0f);
+                } else {
+                    v[enc] = std::bit_cast<float>(((exp + 119u) << 23) | (mant << 20));
+                }
+            }
+        }
+    }
+};
+constexpr Nvfp4ScaleLut kNvfp4ScaleLut{};
+
 template<int Rows>
 void avx512_mapped_nvfp4_rows_impl(const uint8_t* weight, const uint8_t* scales, float global,
                                    const CpuQ8Small* const* inputs, int cols, float* out) {
     const auto grid = _mm512_broadcast_i32x4(
         _mm_loadu_si128(reinterpret_cast<const __m128i*>(codec_detail::kvalues_fp4)));
     const auto zero = _mm512_setzero_si512();
+    const auto mask_lo = _mm512_set1_epi16(15);
+    const auto mask_hi = _mm512_set1_epi16(0x0f00);
+    const auto lane_idx = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
     const auto g_vec = _mm_set1_ps(global);
-    float sums[Rows]{};
+    __m512 acc[Rows];
+    for (int m = 0; m < Rows; ++m) acc[m] = _mm512_setzero_ps();
     for (int block = 0; block < cols / 64; ++block, weight += 32, scales += 4) {
         const auto packed = _mm512_cvtepu8_epi16(load_bytes(weight));
-        const auto even = _mm512_and_si512(packed, _mm512_set1_epi16(15));
-        const auto odd = _mm512_and_si512(_mm512_slli_epi16(packed, 4), _mm512_set1_epi16(0x0f00));
+        const auto even = _mm512_and_si512(packed, mask_lo);
+        const auto odd = _mm512_and_si512(_mm512_slli_epi16(packed, 4), mask_hi);
         const auto codes = _mm512_shuffle_epi8(grid, _mm512_or_si512(even, odd));
         const auto sign_mask = _mm512_movepi8_mask(codes);
         const auto abs_codes = _mm512_abs_epi8(codes);
-        const auto w_scale = _mm_mul_ps(
-            _mm_setr_ps(codec_detail::nvfp4_scale(scales[0]), codec_detail::nvfp4_scale(scales[1]),
-                        codec_detail::nvfp4_scale(scales[2]), codec_detail::nvfp4_scale(scales[3])),
+        const auto ws4 = _mm_mul_ps(
+            _mm_setr_ps(kNvfp4ScaleLut.v[scales[0]], kNvfp4ScaleLut.v[scales[1]],
+                        kNvfp4ScaleLut.v[scales[2]], kNvfp4ScaleLut.v[scales[3]]),
             g_vec);
+        const auto ws16 = _mm512_permutexvar_ps(lane_idx, _mm512_castps128_ps512(ws4));
         const int base = block * 2;
         for (int m = 0; m < Rows; ++m) {
             const CpuQ8Small* in = inputs[m] + base;
             const auto x = join(load_bytes(in[0].values), load_bytes(in[1].values));
             const auto signed_x = _mm512_mask_sub_epi8(x, sign_mask, zero, x);
             const auto products = _mm512_dpbusd_epi32(zero, abs_codes, signed_x);
-            const auto halves = _mm256_hadd_epi32(
-                _mm512_castsi512_si256(products), _mm512_maskz_extracti64x4_epi64(0xf, products, 1));
-            const auto groups = _mm256_hadd_epi32(halves, halves);
-            const auto dots = _mm_cvtepi32_ps(_mm_unpacklo_epi32(
-                _mm256_castsi256_si128(groups), _mm256_extracti128_si256(groups, 1)));
-            const auto a_scale = _mm_setr_ps(in[0].scale, in[0].scale, in[1].scale, in[1].scale);
-            const auto terms = _mm_mul_ps(_mm_mul_ps(w_scale, a_scale), dots);
-            const auto pairs = _mm_hadd_ps(terms, terms);
-            sums[m] += _mm_cvtss_f32(pairs);
-            sums[m] += _mm_cvtss_f32(_mm_shuffle_ps(pairs, pairs, _MM_SHUFFLE(1, 1, 1, 1)));
+            const auto ds16 = _mm512_mask_blend_ps(
+                0xff00u, _mm512_set1_ps(in[0].scale), _mm512_set1_ps(in[1].scale));
+            acc[m] = _mm512_fmadd_ps(_mm512_mul_ps(ws16, ds16), _mm512_cvtepi32_ps(products), acc[m]);
         }
     }
-    for (int m = 0; m < Rows; ++m) out[m] = sums[m];
+    for (int m = 0; m < Rows; ++m) out[m] = _mm512_reduce_add_ps(acc[m]);
 }
 }  // namespace
+
+CpuMoeMappedNvfp4::Dot cpu_moe_avx512_mapped_nvfp4_dot() {
+    return [](const uint8_t* weight, const uint8_t* scales, float global,
+              const CpuQ8Small* input, int cols) {
+        float out = 0.f;
+        avx512_mapped_nvfp4_rows_impl<1>(weight, scales, global, &input, cols, &out);
+        return out;
+    };
+}
 
 CpuMoeMappedNvfp4::Rows cpu_moe_avx512_mapped_nvfp4_rows() {
     return [](const uint8_t* weight, const uint8_t* scales, float global,
@@ -169,14 +169,22 @@ CpuMoeMappedNvfp4::Rows cpu_moe_avx512_mapped_nvfp4_rows() {
             case 2: return avx512_mapped_nvfp4_rows_impl<2>(weight, scales, global, inputs, cols, out);
             case 3: return avx512_mapped_nvfp4_rows_impl<3>(weight, scales, global, inputs, cols, out);
             case 4: return avx512_mapped_nvfp4_rows_impl<4>(weight, scales, global, inputs, cols, out);
+            case 5: return avx512_mapped_nvfp4_rows_impl<5>(weight, scales, global, inputs, cols, out);
+            case 6: return avx512_mapped_nvfp4_rows_impl<6>(weight, scales, global, inputs, cols, out);
+            case 7: return avx512_mapped_nvfp4_rows_impl<7>(weight, scales, global, inputs, cols, out);
+            case 8: return avx512_mapped_nvfp4_rows_impl<8>(weight, scales, global, inputs, cols, out);
             default:
                 for (int i = 0; i < count;) {
-                    const int n = std::min(4, count - i);
+                    const int n = std::min(8, count - i);
                     switch (n) {
                         case 1: avx512_mapped_nvfp4_rows_impl<1>(weight, scales, global, inputs + i, cols, out + i); break;
                         case 2: avx512_mapped_nvfp4_rows_impl<2>(weight, scales, global, inputs + i, cols, out + i); break;
                         case 3: avx512_mapped_nvfp4_rows_impl<3>(weight, scales, global, inputs + i, cols, out + i); break;
-                        default: avx512_mapped_nvfp4_rows_impl<4>(weight, scales, global, inputs + i, cols, out + i); break;
+                        case 4: avx512_mapped_nvfp4_rows_impl<4>(weight, scales, global, inputs + i, cols, out + i); break;
+                        case 5: avx512_mapped_nvfp4_rows_impl<5>(weight, scales, global, inputs + i, cols, out + i); break;
+                        case 6: avx512_mapped_nvfp4_rows_impl<6>(weight, scales, global, inputs + i, cols, out + i); break;
+                        case 7: avx512_mapped_nvfp4_rows_impl<7>(weight, scales, global, inputs + i, cols, out + i); break;
+                        default: avx512_mapped_nvfp4_rows_impl<8>(weight, scales, global, inputs + i, cols, out + i); break;
                     }
                     i += n;
                 }
