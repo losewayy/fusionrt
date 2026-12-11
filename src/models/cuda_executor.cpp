@@ -625,13 +625,18 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         if (pa.enabled) pa.reset();
         auto* nextn = nextn_rows.data ? nextn_rows.ptr<float>() + nextn_cols : nullptr;
         if (layered) {
-            const auto observation = draft ? std::optional(draft->observe(ctx, position, rows)) : std::nullopt;
+            const int draft_window = draft ? draft->window_size() : 0;
+            const bool need_draft_chunk = draft && (draft_window <= 0 || position + rows > end - draft_window);
+            const auto observation = need_draft_chunk ? std::optional(draft->observe(ctx, position, rows)) : std::nullopt;
             execute_layered_trunk(ctx, weights_, sessions_,
                 hidden, host_tokens, work_.logits, rows, position, use_fused,
                 last && compute_logits, false, false, nextn, nullptr, nullptr, last ? layer_trace : nullptr,
                 false, /*reuse_embedding_scratch=*/true, nullptr, nullptr, 0,
                 vision.positions, vision.rope_offset, observation ? &*observation : nullptr);
-            if (draft) draft->commit(ctx, position, rows, host_tokens);
+            if (draft) {
+                if (need_draft_chunk) draft->commit(ctx, position, rows, host_tokens);
+                else draft->skip_prefill(position, rows, host_tokens);
+            }
         } else if (layer_tile) {
             execute_cuda_layer_prefill(ctx, ws, sessions_, layer_plan, hidden, ids, work_.logits,
                 position, rows, layer_tile, last && compute_logits, cancel);

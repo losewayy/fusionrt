@@ -279,7 +279,8 @@ __global__ void k_gqa_prefill_tiled(
         if constexpr (AsyncHalf) {
             if (base + BKV < tile_end) load(stage ^ 1, base + BKV);
         } else {
-            constexpr int V = Mixed || std::is_same_v<Cache, KvQ4> || std::is_same_v<Cache, KvTq3> ? 8 :
+            constexpr int V = Mixed || std::is_same_v<Cache, KvQ4> || std::is_same_v<Cache, KvTq3> ||
+                std::is_same_v<Cache, __nv_bfloat16> ? 8 :
                 (FirstPage || std::is_same_v<Cache, int8_t>) ? 16 / sizeof(Cache) : 1;
             for (int i = threadIdx.x; i < BKV * HD / V; i += Warps * 32) {
                 const int t = (V * i) / HD, d = (V * i) % HD;
@@ -303,6 +304,14 @@ __global__ void k_gqa_prefill_tiled(
                     for (int j = 0; j < V; ++j) {
                         keys[t][d+j] = float(reinterpret_cast<const int8_t*>(&k)[j]) * dk;
                         values[t][d+j] = float(reinterpret_cast<const int8_t*>(&v)[j]) * dv;
+                    }
+                } else if constexpr (std::is_same_v<Cache, __nv_bfloat16>) {
+                    const uint4 k = *reinterpret_cast<const uint4*>(kr + d);
+                    const uint4 v = *reinterpret_cast<const uint4*>(vr + d);
+                    #pragma unroll
+                    for (int j = 0; j < V / 2; ++j) {
+                        reinterpret_cast<float2*>(keys[t] + d)[j] = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(&k)[j]);
+                        reinterpret_cast<float2*>(values[t] + d)[j] = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(&v)[j]);
                     }
                 } else if constexpr (FirstPage && std::is_same_v<Cache, half>) {
                     const uint4 k = *reinterpret_cast<const uint4*>(kr + d);

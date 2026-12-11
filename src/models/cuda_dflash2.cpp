@@ -44,7 +44,9 @@ size_t device_storage_bytes(const DFlash2Weights& weights) {
     const auto& g = weights.geometry;
     const auto reserve = [](size_t bytes) { return (bytes + 255) & ~size_t{255}; };
     const auto ring_shape = std::vector<int64_t>{g.window, static_cast<int64_t>(g.kv_heads) * g.head_dim};
-    const auto feature_shape = std::vector<int64_t>{g.window, static_cast<int64_t>(g.target_layers.size()) * g.hidden};
+    // Keep only the fixed verify-width observation frame permanently resident
+    // (required for CUDA Graph capture); larger prefill frames are transient.
+    const auto feature_shape = std::vector<int64_t>{g.width, static_cast<int64_t>(g.target_layers.size()) * g.hidden};
     size_t bytes = reserve(Tensor::from_shape(feature_shape, DType::F32, Backend::CUDA).nbytes());
     const auto count = [&](const HostTensor& host, DType dtype, bool compact_q4 = false) {
         const DType dt = draft_linear_dtype(host, dtype, compact_q4);
@@ -72,15 +74,25 @@ size_t device_storage_bytes(const DFlash2Weights& weights) {
 class CudaDFlash2 final : public DraftProvider {
 public:
     CudaDFlash2(CudaContext& ctx, DFlash2Weights weights, const CudaModelWeights& target);
+    ~CudaDFlash2() override { release_prefill_observed(); }
 
     int proposal_capacity() const override { return g().width - 1; }
+    int window_size() const override { return g().window; }
     bool rewind_to(std::span<const int32_t> prefix_tokens) override;
+    void skip_prefill(int position, int rows, std::span<const int32_t> tokens = {}) override;
     DraftObservation observe(CudaContext&, int position, int rows) override;
     void commit(CudaContext&, int position, int rows, std::span<const int32_t> tokens = {}) override;
     std::vector<DraftToken> propose(CudaContext&, int32_t anchor, int position,
                                   int limit, float temperature, std::mt19937_64&) override;
 
 private:
+    void release_prefill_observed() noexcept {
+        if (prefill_observed_ptr_) {
+            (void)cudaFree(prefill_observed_ptr_);
+            prefill_observed_ptr_ = nullptr;
+            prefill_observed_ = {};
+        }
+    }
     const DFlash2Geometry& g() const { return weights_.geometry; }
     int kv_width() const { return g().kv_heads * g().head_dim; }
     int feature_width() const { return static_cast<int>(g().target_layers.size()) * g().hidden; }
@@ -97,6 +109,8 @@ private:
     const CudaModelWeights& target_;
     CudaArena arena_;
     Tensor context_projection_, context_norm_, output_norm_, selector_projection_, observed_;
+    Tensor prefill_observed_;
+    void* prefill_observed_ptr_ = nullptr;
     std::vector<DraftLayer> layers_;
     int frontier_ = 0;
     int ring_start_ = 0;
@@ -115,7 +129,7 @@ CudaDFlash2::CudaDFlash2(CudaContext& ctx, DFlash2Weights weights, const CudaMod
         throw std::invalid_argument("DFlash 2 checkpoint geometry is incompatible with the target");
 
     const std::vector<int64_t> ring_shape{g().window, kv_width()};
-    const std::vector<int64_t> feature_shape{g().window, feature_width()};
+    const std::vector<int64_t> feature_shape{g().width, feature_width()};
     arena_.init(device_storage_bytes(weights_));
     observed_ = arena_.alloc_tensor(feature_shape, DType::F32);
     context_projection_ = upload(ctx, weights_.context_projection, DType::BF16);
@@ -192,6 +206,7 @@ Tensor CudaDFlash2::upload(CudaContext& ctx, const HostTensor& host, DType dtype
 }
 
 bool CudaDFlash2::rewind_to(std::span<const int32_t> prefix_tokens) {
+    release_prefill_observed();
     observed_rows_ = 0;
     skipped_rows_ = 0;
     const int p = static_cast<int>(prefix_tokens.size());
@@ -216,12 +231,36 @@ bool CudaDFlash2::rewind_to(std::span<const int32_t> prefix_tokens) {
     return false;
 }
 
+void CudaDFlash2::skip_prefill(int position, int rows, std::span<const int32_t> tokens) {
+    if (position != frontier_ || rows <= 0)
+        throw std::logic_error("DFlash 2 skip_prefill is not at the draft frontier");
+    release_prefill_observed();
+    frontier_ += rows;
+    ring_start_ = frontier_;
+    observed_rows_ = 0;
+    skipped_rows_ = 0;
+    if (!tokens.empty() && static_cast<int>(tokens.size()) == rows &&
+        static_cast<int>(committed_tokens_.size()) == position) {
+        committed_tokens_.insert(committed_tokens_.end(), tokens.begin(), tokens.end());
+    } else {
+        committed_tokens_.clear();
+    }
+}
+
 DraftObservation CudaDFlash2::observe(CudaContext&, int position, int rows) {
     if (position != frontier_ || rows <= 0) throw std::logic_error("DFlash 2 observation is not at the draft frontier");
+    release_prefill_observed();
     skipped_rows_ = std::max(0, rows - g().window);
     observed_rows_ = rows;
     observed_position_ = position;
-    return {g().target_layers, observed_.slice_dim0(0, rows - skipped_rows_), skipped_rows_};
+    const int kept_rows = rows - skipped_rows_;
+    if (kept_rows <= g().width) {
+        return {g().target_layers, observed_.slice_dim0(0, kept_rows), skipped_rows_};
+    }
+    prefill_observed_ = Tensor::make_contiguous({kept_rows, feature_width()}, DType::F32, Backend::CUDA);
+    FUSIONRT_CUDA_CHECK(cudaMalloc(&prefill_observed_ptr_, prefill_observed_.nbytes()));
+    prefill_observed_.data = prefill_observed_ptr_;
+    return {g().target_layers, prefill_observed_, skipped_rows_};
 }
 
 void CudaDFlash2::append_kv(CudaContext& ctx, const DraftLayer& layer, float* q, float* k, const float* v,
@@ -246,7 +285,8 @@ void CudaDFlash2::commit(CudaContext& ctx, int position, int rows, std::span<con
     auto norm = cuda_scratch(ctx, {count, hidden});
     auto key = cuda_scratch(ctx, {count, kv});
     auto value = cuda_scratch(ctx, {count, kv});
-    dispatch_linear(ctx, observed_.ptr<float>(), context_projection_, cond.ptr<float>(), count, hidden, feature_width(), true);
+    const float* obs_ptr = prefill_observed_ptr_ ? prefill_observed_.ptr<float>() : observed_.ptr<float>();
+    dispatch_linear(ctx, obs_ptr, context_projection_, cond.ptr<float>(), count, hidden, feature_width(), true);
     cuda_ops::rmsnorm_f32(cond.ptr<float>(), context_norm_.ptr<float>(), norm.ptr<float>(), count, hidden, g().rms_eps, ctx.stream());
     for (const auto& layer : layers_) {
         const SharedLinearTarget kv_targets[] = {
@@ -265,6 +305,10 @@ void CudaDFlash2::commit(CudaContext& ctx, int position, int rows, std::span<con
                       layer.key_ring, layer.value_ring, n, index, first + done);
             done += n;
         }
+    }
+    if (prefill_observed_ptr_) {
+        FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        release_prefill_observed();
     }
     frontier_ += rows;
     ring_start_ = std::max(ring_start_, frontier_ - g().window);

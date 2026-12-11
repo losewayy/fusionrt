@@ -24,9 +24,16 @@ class DraftProvider {
 public:
     virtual ~DraftProvider() = default;
     virtual int proposal_capacity() const = 0;
+    virtual int window_size() const { return 0; }
     // Align draft frontier with a cached target prefix; returns true if exact
     // sliding-window conditioning KV was preserved, false if soft-reanchored.
     virtual bool rewind_to(std::span<const int32_t> prefix_tokens) = 0;
+    // Advance frontier past prefill tokens that lie strictly outside window_size().
+    virtual void skip_prefill(int position, int rows, std::span<const int32_t> tokens = {}) {
+        (void)position;
+        (void)rows;
+        (void)tokens;
+    }
     virtual DraftObservation observe(CudaContext&, int position, int rows) = 0;
     virtual void commit(CudaContext&, int position, int rows, std::span<const int32_t> tokens = {}) = 0;
     virtual std::vector<DraftToken> propose(CudaContext&, int32_t anchor, int position,
