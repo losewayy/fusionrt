@@ -129,18 +129,68 @@ Tensor upload_cuda_weight(CudaContext& ctx, CudaArena& arena, const HostTensor& 
     return dst;
 }
 
+HostTensor quantize_matrix_for_cuda(CpuWorkers& workers, const HostTensor& src, DType dtype) {
+    const int64_t rows = src.desc.shape[0];
+    const int64_t cols = src.desc.shape[1];
+    auto dst = HostTensor::create({rows, cols}, dtype);
+    dst.desc.name = src.desc.name;
+    const size_t dst_row_bytes = row_nbytes(dtype, cols);
+    const size_t src_row_bytes = row_nbytes(src.desc.dtype, cols);
+    const auto* src_bytes = src.bytes().data();
+    auto* dst_bytes = dst.storage.data();
+    const DType src_dt = src.desc.dtype;
+    workers.run(rows, [&](int64_t first, int64_t last) {
+        std::vector<float> f32_buf(src_dt == DType::F32 ? 0 : static_cast<size_t>(cols));
+        std::vector<BlockQ8_0> q8_tmp(dtype == DType::Q8_A ? static_cast<size_t>(cols / 32) : 0);
+        std::vector<BlockQ4_0> q4_tmp(dtype == DType::Q4_A ? static_cast<size_t>(cols / 32) : 0);
+        for (int64_t r = first; r < last; ++r) {
+            const float* row = nullptr;
+            if (src_dt == DType::F32) {
+                row = reinterpret_cast<const float*>(src_bytes + static_cast<size_t>(r) * src_row_bytes);
+            } else if (src_dt == DType::BF16) {
+                convert_bf16_to_f32(
+                    reinterpret_cast<const uint16_t*>(src_bytes + static_cast<size_t>(r) * src_row_bytes),
+                    f32_buf.data(), cols);
+                row = f32_buf.data();
+            } else if (src_dt == DType::F16) {
+                convert_f16_to_f32(
+                    reinterpret_cast<const uint16_t*>(src_bytes + static_cast<size_t>(r) * src_row_bytes),
+                    f32_buf.data(), cols);
+                row = f32_buf.data();
+            }
+            uint8_t* out = dst_bytes + static_cast<size_t>(r) * dst_row_bytes;
+            if (dtype == DType::Q6_A) {
+                quantize_row_q6_a(row, reinterpret_cast<BlockQ6_A*>(out), cols);
+            } else if (dtype == DType::Q8_A) {
+                quantize_row_q8_0(row, q8_tmp.data(), cols);
+                repack_q8_0_to_q8_a(q8_tmp.data(), reinterpret_cast<BlockQ8_A*>(out), cols);
+            } else if (dtype == DType::Q8_0) {
+                quantize_row_q8_0(row, reinterpret_cast<BlockQ8_0*>(out), cols);
+            } else if (dtype == DType::Q4_A) {
+                quantize_row_q4_0(row, q4_tmp.data(), cols);
+                repack_q4_0_to_q4_a(q4_tmp.data(), reinterpret_cast<BlockQ4_A*>(out), cols);
+            } else if (dtype == DType::Q4_0) {
+                quantize_row_q4_0(row, reinterpret_cast<BlockQ4_0*>(out), cols);
+            } else if (dtype == DType::Q2_K) {
+                quantize_row_q2_k(row, reinterpret_cast<BlockQ2_K*>(out), cols);
+            }
+        }
+    });
+    return dst;
+}
+
 Tensor upload_cuda_matrix(CudaContext& ctx, CudaArena& arena, const HostTensor& src,
-                          bool is_vocab_head = false, bool pack_native = false) {
-    const auto dtype = cuda_matrix_dtype(ctx.cost_hardware(), src, is_vocab_head);
+                          bool is_vocab_head = false, bool pack_native = false, bool keep_q8 = false) {
+    const auto dtype = cuda_matrix_dtype(ctx.cost_hardware(), src, is_vocab_head, keep_q8);
     Tensor dst;
     if (dtype == src.desc.dtype) {
         dst = upload_cuda_weight(ctx, arena, src);
     } else if ((src.desc.dtype == DType::BF16 || src.desc.dtype == DType::F16 || src.desc.dtype == DType::F32) &&
-               (dtype == DType::Q8_A || dtype == DType::Q8_0 || dtype == DType::Q4_A ||
+               (dtype == DType::Q8_A || dtype == DType::Q6_A || dtype == DType::Q8_0 || dtype == DType::Q4_A ||
                 dtype == DType::Q4_0 || dtype == DType::Q2_K)) {
-        // Dense-compression path: quantize from the dequantized host copy rather
-        // than the block repack, which only understands already-quantized input.
-        dst = upload_cuda_weight(ctx, arena, quantize_host_matrix(to_f32_host(src), dtype));
+        // Dense-compression path: quantize row-by-row in parallel directly from BF16/F16/F32
+        // without allocating a multi-GiB temporary F32 copy of the full matrix.
+        dst = upload_cuda_weight(ctx, arena, quantize_matrix_for_cuda(ctx.cpu_workers(), src, dtype));
     } else {
         dst = upload_cuda_weight(ctx, arena, repack_matrix_for_cuda(ctx.cpu_workers(), src, dtype));
     }
@@ -642,9 +692,9 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
     auto upload_hc_matrix = [&](CudaArena& target_arena, const HostTensor& src) {
         if (cfg_out.qwen4exp.hc8 && src.desc.ndim == 2 && (src.desc.shape[1] % 32 == 0) &&
             (src.desc.dtype == DType::F32 || src.desc.dtype == DType::F16 || src.desc.dtype == DType::BF16)) {
-            return upload_cuda_weight(ctx, target_arena, quantize_host_matrix(to_f32_host(src), DType::Q8_A));
+            return upload_cuda_weight(ctx, target_arena, quantize_matrix_for_cuda(ctx.cpu_workers(), src, DType::Q8_A));
         }
-        return upload_cuda_matrix(ctx, target_arena, src, false, pack_native);
+        return upload_cuda_matrix(ctx, target_arena, src, false, pack_native, /*keep_q8=*/true);
     };
     if (cfg_out.qwen4exp.enabled()) {
         qwen4exp.output_hc_norm = upload_cuda_weight(ctx, resident_arena, raw.qwen4.output.norm);
@@ -1322,8 +1372,8 @@ static void upload_mtp_weights(CudaContext& ctx, CudaArena& weights, const Loade
         final_norm_w : upload_cuda_weight(ctx, weights, raw.mtp_head_norm);
     if (cfg.qwen4exp.enabled()) {
         qwen4exp.mtp_hc_head_norm = upload_cuda_weight(ctx, weights, raw.qwen4.draft_output.norm);
-        qwen4exp.mtp_hc_head_down = upload_cuda_matrix(ctx, weights, raw.qwen4.draft_output.down, false, pack_native);
-        qwen4exp.mtp_hc_head_up = upload_cuda_matrix(ctx, weights, raw.qwen4.draft_output.up, false, pack_native);
+        qwen4exp.mtp_hc_head_down = upload_cuda_matrix(ctx, weights, raw.qwen4.draft_output.down, false, pack_native, /*keep_q8=*/true);
+        qwen4exp.mtp_hc_head_up = upload_cuda_matrix(ctx, weights, raw.qwen4.draft_output.up, false, pack_native, /*keep_q8=*/true);
     }
     hooks.allocate_mtp_seed(weights, cfg.qwen4exp.enabled()
         ? cfg.qwen4exp.residual_streams * cfg.dense.hidden_size

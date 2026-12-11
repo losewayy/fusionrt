@@ -888,8 +888,13 @@ void route_moe(CudaContext& ctx, const CudaSparseMoELayer& layer, const Tensor& 
     const int E = cfg.num_experts, K = cfg.top_k;
     auto* ids = indices.ptr<int32_t>();
     auto* probs = weights.ptr<float>();
-    cuda_ops::linear_f32(input.ptr<float>(), layer.router_w.ptr<float>(), logits.ptr<float>(),
-                         rows, E, cfg.hidden_size, stream);
+    if (layer.router_w.dtype == DType::BF16) {
+        cuda_ops::linear_w_bf16_f32(input.ptr<float>(), layer.router_w.ptr<uint16_t>(), logits.ptr<float>(),
+                                    rows, E, cfg.hidden_size, stream);
+    } else {
+        cuda_ops::linear_f32(input.ptr<float>(), layer.router_w.ptr<float>(), logits.ptr<float>(),
+                             rows, E, cfg.hidden_size, stream);
+    }
     if (coreset_top_p > 0.0f) {
         cuda_ops::moe_topk_router_f32(logits.ptr<float>(), ids, probs, E, K, false, stream,
                                      nullptr, false, 1.0f, 1, 1, rows);

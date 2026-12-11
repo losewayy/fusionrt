@@ -1803,6 +1803,34 @@ void test_repacked_quants(CudaContext& ctx) {
     std::cout << "  [PASS] TileQ4_144 Q4_A and Q4_KA GEMV/MMQ parity\n";
     check(DType::Q6_K, DType::Q6_A, repack_q6_k_to_q6_a, dequantize_row_q6_k, dequantize_row_q6_a,
           cuda_ops::gemv_q6_a_q8_1, cuda_ops::mmq_q6_a_q8_1);
+    {
+        // Direct F32 -> Q6_A quantization round-trip and zero-padding check.
+        constexpr int64_t cols = 512;
+        std::vector<float> src(cols), dec(cols);
+        for (int64_t i = 0; i < cols; ++i) {
+            src[static_cast<size_t>(i)] = (i >= 16 && i < 32) ? 0.0f
+                : std::sin(static_cast<float>(i) * 0.137f) * 2.5f + std::cos(static_cast<float>(i) * 0.041f) * 0.7f;
+        }
+        std::vector<BlockQ6_A> blocks(cols / 256);
+        quantize_row_q6_a(src.data(), blocks.data(), cols);
+        for (const auto& blk : blocks) {
+            for (uint8_t pad : blk.padding) {
+                if (pad != 0) throw std::runtime_error("quantize_row_q6_a left non-zero padding bytes");
+            }
+        }
+        dequantize_row_q6_a(blocks.data(), dec.data(), cols);
+        double sq_err = 0.0, sq_ref = 0.0;
+        for (int64_t i = 0; i < cols; ++i) {
+            const double d = static_cast<double>(dec[static_cast<size_t>(i)]) - static_cast<double>(src[static_cast<size_t>(i)]);
+            sq_err += d * d;
+            sq_ref += static_cast<double>(src[static_cast<size_t>(i)]) * static_cast<double>(src[static_cast<size_t>(i)]);
+        }
+        const double rel_l2 = std::sqrt(sq_err / sq_ref);
+        if (!(rel_l2 < 0.015)) {
+            throw std::runtime_error("quantize_row_q6_a rel_l2 too high: " + std::to_string(rel_l2));
+        }
+        std::cout << "  [PASS] quantize_row_q6_a round-trip (rel_l2=" << rel_l2 << ")\n";
+    }
     arena.reset(mark);
 }
 #endif

@@ -106,7 +106,10 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             if (layer.kind == 0 && !layer.qwen4.indexer.k_proj.bytes().empty() && q4.qsa_block_tokens > 0) {
                 const size_t max_pools = static_cast<size_t>((d.max_seq_len + q4.qsa_block_tokens - 1) / q4.qsa_block_tokens);
                 const size_t idx_dim = static_cast<size_t>(q4.indexer_key_length);
-                session_bytes += align(max_pools * idx_dim * sizeof(float)) +
+                const size_t full_pool_bytes = align(max_pools * idx_dim * sizeof(float));
+                const bool elastic_pooled = full_pool_bytes > (size_t{2} << 20) &&
+                    VmmElasticKv::is_supported(ctx.info().device_id);
+                session_bytes += (elastic_pooled ? (size_t{2} << 20) : full_pool_bytes) +
                                  align(static_cast<size_t>(q4.qsa_block_tokens) * idx_dim * sizeof(float));
             }
         }

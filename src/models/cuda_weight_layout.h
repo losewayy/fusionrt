@@ -8,7 +8,7 @@
 namespace fusionrt {
 namespace model_io { struct LoadedModelRaw; }
 
-DType cuda_matrix_dtype(const CostHardware&, const HostTensor&, bool is_vocab_head);
+DType cuda_matrix_dtype(const CostHardware&, const HostTensor&, bool is_vocab_head, bool keep_q8 = false);
 
 // Dense-weight compression for large, partially-offloaded Safetensors MoE models
 // (e.g. NVFP4 expert weights). When enabled, cuda_matrix_dtype() routes eligible

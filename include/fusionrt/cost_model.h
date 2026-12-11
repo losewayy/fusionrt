@@ -866,7 +866,7 @@ inline constexpr int kMoePrefillLayerTileRows = 1024;
 // the MoE output tile) at hidden sizes up to 4096. The grouped route workspace
 // and attention/GDN tiles shrink themselves to the remaining arena.
 inline constexpr size_t kMoePrefillResidentScratchPerToken = 32 * 1024;
-inline constexpr size_t kCudaPrefillDefaultScratchBytes = size_t{384} << 20;
+inline constexpr size_t kCudaPrefillDefaultScratchBytes = size_t{320} << 20;
 
 inline constexpr size_t cuda_prefill_scratch_budget(int rows) {
     // 4096 rows runs tiled (sub_rows=1024) and fits comfortably inside the default 384 MiB arena.

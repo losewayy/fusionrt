@@ -977,7 +977,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     if (cmd != "serve" && (cmd != "inspect" || inspect_device)) profile.discover(argv[0]);
     if (cmd == "inspect" && inspect_device && mmproj.empty() && !no_mmproj)
         mmproj = discover_vision_source(path, "cuda");
-    constexpr size_t scratch_mib = 384;
+    constexpr size_t scratch_mib = 320;
     CudaContext ctx(0, 0, preflight ? 0 : scratch_mib);
     ctx.set_kv_dtype(kv_dtype);
     HybridModelConfig initial_cfg = placement.configure();

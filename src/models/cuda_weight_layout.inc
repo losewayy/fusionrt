@@ -36,7 +36,7 @@ size_t raw_heap_storage_bytes(const LoadedModelRaw& raw) {
     return total;
 }
 
-DType cuda_matrix_dtype(const CostHardware& hw, const HostTensor& t, bool is_vocab_head) {
+DType cuda_matrix_dtype(const CostHardware& hw, const HostTensor& t, bool is_vocab_head, bool keep_q8) {
     const auto& desc = t.desc;
     if (desc.ndim != 2 || !std::in_range<int>(desc.shape[0]) || !std::in_range<int>(desc.shape[1])) {
         return desc.dtype;
@@ -44,14 +44,14 @@ DType cuda_matrix_dtype(const CostHardware& hw, const HostTensor& t, bool is_voc
     const int rows = static_cast<int>(desc.shape[0]), cols = static_cast<int>(desc.shape[1]);
     // Q5 token lookups still consume the original GGUF layout.
     if (is_vocab_head && desc.dtype == DType::Q5_K) return desc.dtype;
-    // Compress large BF16 dense linears to 8-bit to free VRAM for L1 experts.
-    // Target Q8_A (the block-repacked Q8_0 the tuned decode/prefill kernels
-    // consume); the 256-column guard keeps small conv/kernel tensors (GDN conv,
-    // etc.) in their original layout, and only matrices that route through
-    // upload_cuda_matrix() reach here, so budget and upload stay in sync.
+    // Compress large BF16 dense linears to free VRAM for L1 experts.
+    // HC matrices keep Q8_A so the fused trunk HC path stays active; other
+    // large dense linears (lm_head, GDN, QSA, shared_expert, PLE) use Q6_A
+    // (7.0 bpw vs 8.5 bpw) to recover ~340 MiB (+200 L1 slots) and speed up
+    // bandwidth-bound dense decode.
     if (g_cuda_dense_q8 && desc.dtype == DType::BF16 && cols >= 256 && cols % 256 == 0 &&
         !desc.hadamard_block && !t.hadamard_signs) {
-        return DType::Q8_A;
+        return keep_q8 ? DType::Q8_A : DType::Q6_A;
     }
     const bool allow_q6_a = desc.dtype == DType::Q6_K && should_repack_q6_a(hw, rows, cols, is_vocab_head);
     return repack::repacked_dtype_for(desc.dtype, rows, cols, allow_q6_a);
@@ -74,11 +74,16 @@ size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
                              bool offload_tok_embeddings, bool vmm_pooled_experts) {
     size_t bytes = 0;
     auto reserve = [&](size_t n) { bytes += (n + 255) & ~size_t{255}; };
-    auto weight = [&](const HostTensor& t, bool is_vocab_head = false) {
+    auto weight = [&](const HostTensor& t, bool is_vocab_head = false, bool keep_q8 = false) {
         if (t.bytes().empty()) return;
-        const auto dtype = cuda_matrix_dtype(hw, t, is_vocab_head);
+        const auto dtype = cuda_matrix_dtype(hw, t, is_vocab_head, keep_q8);
         reserve(t.desc.numel() / dtype_block_size(dtype) * dtype_type_size(dtype));
         if (pack_native && !is_vocab_head) reserve(cuda_mxfp4_panel_bytes(t));
+        if (t.hadamard_signs) reserve(t.hadamard_signs->size());
+    };
+    auto raw_weight = [&](const HostTensor& t) {
+        if (t.bytes().empty()) return;
+        reserve(t.bytes().size());
         if (t.hadamard_signs) reserve(t.hadamard_signs->size());
     };
     if (raw.lm_head_w.bytes().empty()) weight(raw.tok_embeddings, true);
@@ -88,7 +93,8 @@ size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
     }
     reserve(raw.gemma_inputs.token_embeddings.bytes().size());
     for (const auto* t : {&raw.final_norm_w, &raw.rope_factors, &raw.gemma_inputs.projection, &raw.gemma_inputs.norm,
-                          &raw.qwen4.output.norm, &raw.qwen4.output.down, &raw.qwen4.output.up}) weight(*t);
+                          &raw.qwen4.output.norm}) weight(*t);
+    for (const auto* t : {&raw.qwen4.output.down, &raw.qwen4.output.up}) weight(*t, false, true);
     weight(raw.lm_head_w, true);
     const auto& d = raw.cfg.dense;
     reserve(sizeof(float) * static_cast<size_t>(d.hidden_size));
@@ -99,8 +105,8 @@ size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
     reserve(sizeof(int32_t));
     if (raw.layers.size() > static_cast<size_t>(raw.cfg.num_layers)) {
         for (const auto* tensor : {&raw.mtp_projection, &raw.mtp_embedding, &raw.mtp_enorm, &raw.mtp_hnorm,
-                                   &raw.mtp_head_norm, &raw.qwen4.draft_output.norm, &raw.qwen4.draft_output.down,
-                                   &raw.qwen4.draft_output.up}) weight(*tensor);
+                                   &raw.mtp_head_norm, &raw.qwen4.draft_output.norm}) weight(*tensor);
+        for (const auto* tensor : {&raw.qwen4.draft_output.down, &raw.qwen4.draft_output.up}) weight(*tensor, false, true);
         weight(raw.mtp_head, true);
         const size_t seed_cols = raw.cfg.qwen4exp.enabled()
             ? static_cast<size_t>(raw.cfg.qwen4exp.residual_streams) * d.hidden_size
@@ -118,15 +124,19 @@ size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
                              &l.gate, &l.up, &l.down, &l.z_proj, &l.a_proj, &l.b_proj,
                              &l.conv_w, &l.conv_bias, &l.A_log, &l.dt_bias, &l.gdn_norm_w,
                              &l.preview.right_conv, &l.preview.logit_scale, &l.preview.history_bias, &l.preview.history_length,
-                             &l.router_w, &l.router_bias, &l.shared_gate_up, &l.shared_down, &l.shared_gate,
+                             &l.router_bias, &l.shared_gate_up, &l.shared_down, &l.shared_gate,
                              &l.router_scale, &l.routed_norm, &l.dense_post_norm, &l.routed_post_norm,
                              &l.expert_gate_scale, &l.expert_up_scale, &l.expert_down_scale,
-                             &l.qwen4.attention.norm, &l.qwen4.attention.down_inject, &l.qwen4.attention.down, &l.qwen4.attention.up, &l.qwen4.attention.inject,
-                             &l.qwen4.feed_forward.norm, &l.qwen4.feed_forward.down_inject, &l.qwen4.feed_forward.down, &l.qwen4.feed_forward.up, &l.qwen4.feed_forward.inject,
+                             &l.qwen4.attention.norm, &l.qwen4.feed_forward.norm,
                              &l.qwen4.indexer.q_proj, &l.qwen4.indexer.q_norm, &l.qwen4.indexer.k_proj, &l.qwen4.indexer.k_norm,
                              &l.qwen4.ple.key, &l.qwen4.ple.value, &l.qwen4.ple.norm_key, &l.qwen4.ple.norm_query,
                              &l.qwen4.ple.norm_conv, &l.qwen4.ple.conv1d}) {
             weight(*t);
+        }
+        raw_weight(l.router_w);
+        for (const auto* t : {&l.qwen4.attention.down_inject, &l.qwen4.attention.down, &l.qwen4.attention.up, &l.qwen4.attention.inject,
+                              &l.qwen4.feed_forward.down_inject, &l.qwen4.feed_forward.down, &l.qwen4.feed_forward.up, &l.qwen4.feed_forward.inject}) {
+            weight(*t, false, true);
         }
         if (d.mla.latent_rank > 0) {
             const auto split_bytes = [](const HostTensor& t) {

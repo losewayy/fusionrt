@@ -1,8 +1,10 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include "fusionrt/model_types.h"
 #include "cuda_prefix.h"
+#include "../cuda/vmm_elastic_kv.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace fusionrt {
@@ -18,6 +20,7 @@ struct CudaQsaIndexerState {
         bool explicit_positions = false;
     };
     Tensor pooled_k;    // [max_pools, idx_dim] F32
+    std::shared_ptr<VmmElasticKv> pooled_k_vmm;
     Tensor raw_tail_k;  // [block_tokens, idx_dim] F32
     Tensor tail_positions;  // [4] I32, first token of the unfinished block
     TailRope tail_rope;

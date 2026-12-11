@@ -342,6 +342,68 @@ void dequantize_row_q4_ka(const BlockQ4_KA* src, float* dst, int64_t cols) {
     }
 }
 
+void quantize_row_q6_a(const float* src, BlockQ6_A* dst, int64_t cols) {
+    for (int64_t b = 0; b < cols / 256; ++b) {
+        auto& out = dst[b];
+        std::memset(&out, 0, sizeof(out));
+        const float* block_src = src + b * 256;
+
+        float group_scales[16];
+        float max_scale = 0.0f;
+        for (int g = 0; g < 16; ++g) {
+            const float* x = block_src + g * 16;
+            float max_abs = 0.0f;
+            float signed_max = 0.0f;
+            for (int i = 0; i < 16; ++i) {
+                const float ax = std::fabs(x[i]);
+                if (ax > max_abs) {
+                    max_abs = ax;
+                    signed_max = x[i];
+                }
+            }
+            // Symmetric 6-bit range is [-32, 31]; match signed peak to -32 for best range.
+            const float sc = (max_abs > 0.0f) ? (-signed_max / 32.0f) : 0.0f;
+            group_scales[g] = sc;
+            max_scale = std::max(max_scale, std::fabs(sc));
+        }
+
+        if (max_scale == 0.0f) continue;
+
+        const float d_f32 = max_scale / 127.0f;
+        out.d = fp32_to_fp16(d_f32);
+        const float d = fp16_to_fp32(out.d);
+        if (d == 0.0f) continue;
+        const float inv_d = 1.0f / d;
+
+        for (int g = 0; g < 16; ++g) {
+            const int qsc = std::clamp(static_cast<int>(std::lround(group_scales[g] * inv_d)), -127, 127);
+            out.scale[g] = static_cast<int8_t>(qsc);
+            const float eff = d * static_cast<float>(qsc);
+            if (eff == 0.0f) {
+                // Zero group: store q = 32 (low = 0, high = 2) so ((low | (high << 4)) - 32) == 0.
+                const int sub = g >> 1;
+                const int half = g & 1;
+                const int hi_shift = (sub & 1) * 4 + half * 2;
+                for (int i = 0; i < 16; ++i) {
+                    out.qh[sub >> 1][i] |= static_cast<uint8_t>(2u << hi_shift);
+                }
+                continue;
+            }
+            const float inv_eff = 1.0f / eff;
+            const float* x = block_src + g * 16;
+            const int sub = g >> 1;
+            const int half = g & 1;
+            const int lo_shift = half * 4;
+            const int hi_shift = (sub & 1) * 4 + half * 2;
+            for (int i = 0; i < 16; ++i) {
+                const int q = std::clamp(static_cast<int>(std::lround(x[i] * inv_eff)), -32, 31) + 32;
+                out.ql[sub][i] |= static_cast<uint8_t>((q & 15) << lo_shift);
+                out.qh[sub >> 1][i] |= static_cast<uint8_t>(((q >> 4) & 3) << hi_shift);
+            }
+        }
+    }
+}
+
 void dequantize_row_q6_a(const BlockQ6_A* src, float* dst, int64_t cols) {
     for (int64_t b = 0; b < cols / 256; ++b) {
         const auto& block = src[b];

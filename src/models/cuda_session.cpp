@@ -114,8 +114,13 @@ void CudaSessionManager::restore_checkpoint_state(CudaContext& ctx, CudaSession&
         const auto pooled = static_cast<size_t>(entry.tokens / q4.qsa_block_tokens) * row_bytes;
         const auto tail = static_cast<size_t>(entry.tokens % q4.qsa_block_tokens) * row_bytes;
         src += snapshot.qsa_offset();
+        const int need_pools = entry.tokens / q4.qsa_block_tokens;
         for (size_t i = 0; i < snapshot.qsa_tail_rope.size(); ++i) {
             auto& qs = slot.qwen4exp.qsa[i];
+            if (qs.pooled_k_vmm && qs.pooled_k_vmm->initialized() && need_pools > qs.pooled_k_vmm->backed_cells()) {
+                if (!qs.pooled_k_vmm->ensure_cells(need_pools))
+                    throw std::runtime_error("Failed to grow QSA pooled_k VMM backing during checkpoint restore");
+            }
             copy(qs.pooled_k.ptr(), src, pooled);
             src += pooled;
             copy(qs.raw_tail_k.ptr(), src, tail);
@@ -232,11 +237,14 @@ size_t CudaSessionManager::session_storage_bytes() const {
         if (qsa_n > 0 && q4.qsa_block_tokens > 0) {
             const size_t max_pools = static_cast<size_t>((weights_.config().dense.max_seq_len + q4.qsa_block_tokens - 1) / q4.qsa_block_tokens);
             const size_t idx_dim = static_cast<size_t>(q4.indexer_key_length);
+            const size_t full_pool_bytes = aligned(max_pools * idx_dim * sizeof(float));
+            int dev = 0;
+            (void)cudaGetDevice(&dev);
+            const bool elastic_pooled = full_pool_bytes > (size_t{2} << 20) && VmmElasticKv::is_supported(dev);
+            const size_t pooled_budget = elastic_pooled ? (size_t{2} << 20) : full_pool_bytes;
             const size_t tail_bytes = aligned(static_cast<size_t>(q4.qsa_block_tokens) * idx_dim * sizeof(float)) +
                 aligned(4 * sizeof(int32_t));
-            qsa_bytes += static_cast<size_t>(qsa_n) * (
-                aligned(max_pools * idx_dim * sizeof(float)) +
-                tail_bytes);
+            qsa_bytes += static_cast<size_t>(qsa_n) * (pooled_budget + tail_bytes);
             if (weights_.has_native_mtp() && weights_.qwen4exp().layers.back().qsa_index >= 0)
                 qsa_bytes += tail_bytes;
         }
@@ -278,13 +286,36 @@ std::unique_ptr<CudaSessionManager::CudaSession> CudaSessionManager::make_cuda_s
         if (qsa_n > 0 && q4.qsa_block_tokens > 0) {
             const int64_t max_pools = (weights_.config().dense.max_seq_len + q4.qsa_block_tokens - 1) / q4.qsa_block_tokens;
             const int64_t idx_dim = q4.indexer_key_length;
+            const size_t cell_bytes = static_cast<size_t>(idx_dim) * sizeof(float);
+            const size_t full_pool_bytes = static_cast<size_t>(max_pools) * cell_bytes;
+            int dev = 0;
+            (void)cudaGetDevice(&dev);
+            const bool try_elastic = full_pool_bytes > (size_t{2} << 20) && VmmElasticKv::is_supported(dev);
             slot->qwen4exp.qsa.resize(static_cast<size_t>(qsa_n));
             for (int q = 0; q < qsa_n; ++q) {
                 slot->qwen4exp.qsa[q].pooled_k = Tensor::from_shape({max_pools, idx_dim}, DType::F32, Backend::CUDA);
                 slot->qwen4exp.qsa[q].raw_tail_k = Tensor::from_shape({q4.qsa_block_tokens, idx_dim}, DType::F32, Backend::CUDA);
                 slot->qwen4exp.qsa[q].tail_positions = Tensor::from_shape({4}, DType::I32, Backend::CUDA);
-                qsa_bytes += aligned(slot->qwen4exp.qsa[q].pooled_k.nbytes()) +
-                             aligned(slot->qwen4exp.qsa[q].raw_tail_k.nbytes()) +
+                if (try_elastic) {
+                    auto vmm = std::make_shared<VmmElasticKv>();
+                    VmmElasticKv::Config vcfg;
+                    vcfg.cell_bytes = cell_bytes;
+                    vcfg.max_cells = static_cast<int>(max_pools);
+                    const int init_cells = std::max(1, static_cast<int>(std::min<size_t>(
+                        static_cast<size_t>(max_pools), (size_t{2} << 20) / cell_bytes)));
+                    vcfg.initial_cells = init_cells;
+                    vcfg.fixed_cells = init_cells;
+                    vcfg.chunk_bytes = size_t{2} << 20;
+                    vcfg.device = dev;
+                    if (vmm->init(vcfg)) {
+                        slot->qwen4exp.qsa[q].pooled_k_vmm = std::move(vmm);
+                        slot->qwen4exp.qsa[q].pooled_k.data = slot->qwen4exp.qsa[q].pooled_k_vmm->base();
+                    }
+                }
+                if (!slot->qwen4exp.qsa[q].pooled_k_vmm) {
+                    qsa_bytes += aligned(slot->qwen4exp.qsa[q].pooled_k.nbytes());
+                }
+                qsa_bytes += aligned(slot->qwen4exp.qsa[q].raw_tail_k.nbytes()) +
                              aligned(slot->qwen4exp.qsa[q].tail_positions.nbytes());
             }
             if (weights_.has_native_mtp() && weights_.qwen4exp().layers.back().qsa_index >= 0) {
@@ -319,7 +350,7 @@ std::unique_ptr<CudaSessionManager::CudaSession> CudaSessionManager::make_cuda_s
         }
     }
     for (auto& qs : slot->qwen4exp.qsa) {
-        qs.pooled_k.data = slot->storage.alloc(qs.pooled_k.nbytes());
+        if (!qs.pooled_k_vmm) qs.pooled_k.data = slot->storage.alloc(qs.pooled_k.nbytes());
         qs.raw_tail_k.data = slot->storage.alloc(qs.raw_tail_k.nbytes());
         qs.tail_positions.data = slot->storage.alloc(qs.tail_positions.nbytes());
     }
@@ -815,6 +846,16 @@ void CudaSessionManager::reclaim_cuda_expert_slabs(CudaContext& ctx, size_t targ
 void CudaSessionManager::ensure_cuda_kv(CudaContext& ctx, int first_write, int tokens,
                                        std::span<CudaSparseMoELayer> moe_layers) {
     auto& slot = active();
+    const int qsa_bt = weights_.config().qwen4exp.qsa_block_tokens;
+    if (qsa_bt > 0 && !slot.qwen4exp.qsa.empty()) {
+        const int need_pools = (first_write + tokens + qsa_bt - 1) / qsa_bt;
+        for (auto& qs : slot.qwen4exp.qsa) {
+            if (qs.pooled_k_vmm && qs.pooled_k_vmm->initialized() && need_pools > qs.pooled_k_vmm->backed_cells()) {
+                if (!qs.pooled_k_vmm->ensure_cells(need_pools))
+                    throw std::runtime_error("Failed to grow QSA pooled_k VMM backing");
+            }
+        }
+    }
     const bool has_elastic_moe = std::ranges::any_of(moe_layers, [](const auto& layer) {
         return layer.global_pool && layer.global_pool->has_elastic_vmm();
     });
@@ -1020,6 +1061,11 @@ ModelMemory CudaSessionManager::cache_memory() const {
         if (!slot) continue;
         result.ssm_bytes += slot->ssm_bytes;
         result.persistent_bytes += slot->storage.capacity();
+        for (const auto& qs : slot->qwen4exp.qsa) {
+            if (qs.pooled_k_vmm && qs.pooled_k_vmm->initialized()) {
+                result.persistent_bytes += qs.pooled_k_vmm->backed_bytes();
+            }
+        }
         account_checkpoints(slot->checkpoints);
     }
     if (archived_slot_) account_checkpoints(archived_slot_->checkpoints);

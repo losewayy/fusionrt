@@ -140,6 +140,12 @@ HostTensor quantize_host_matrix(const HostTensor& f32_ht, DType dt) {
         }
         return out;
     }
+    if (dt == DType::Q6_A) {
+        auto* dst = reinterpret_cast<BlockQ6_A*>(out.storage.data());
+        int64_t nsa = cols / 256;
+        for (int64_t r = 0; r < rows; ++r) quantize_row_q6_a(src + r * cols, dst + r * nsa, cols);
+        return out;
+    }
     if (dt == DType::Q8_A) {
         std::vector<BlockQ8_0> tmp(static_cast<size_t>(cols / 32));
         auto* dst = reinterpret_cast<BlockQ8_A*>(out.storage.data());
@@ -2038,7 +2044,8 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             if (experts > INT_MAX || (m.num_experts > 0 && m.num_experts != experts) ||
                 m.top_k <= 0 || m.top_k > experts)
                 throw std::runtime_error("Invalid Qwen4 MoE router geometry: " + p);
-            L.router_w = to_f32_host(req(p + "mlp.gate.weight", {experts, H}));
+            auto router_t = req(p + "mlp.gate.weight", {experts, H});
+            L.router_w = router_t.desc.dtype == DType::BF16 ? std::move(router_t) : to_f32_host(router_t);
             saw_moe = true;
             m.num_experts = static_cast<int>(experts);
             m.gpu_resident_experts = static_cast<int>(experts);
@@ -2325,7 +2332,8 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                 out.cfg.moe.top_k <= 0 || out.cfg.moe.top_k > experts)
                 throw std::runtime_error("Invalid Safetensors MoE router geometry: " + pfx);
             const int E = static_cast<int>(experts);
-            L.router_w = to_f32_host(req(pfx + "mlp.gate.weight", {E, H}));
+            auto router_t = req(pfx + "mlp.gate.weight", {E, H});
+            L.router_w = router_t.desc.dtype == DType::BF16 ? std::move(router_t) : to_f32_host(router_t);
             const auto packed_gate_name = pfx + "mlp.experts.gate_up_proj";
             const auto packed_down_name = pfx + "mlp.experts.down_proj";
             const auto* packed_gate = sf.find_tensor(packed_gate_name);
