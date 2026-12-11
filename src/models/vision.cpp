@@ -17,6 +17,7 @@
 #include "cuda_memory_budget.h"
 #include "model_loader.h"
 #include "fusionrt/cuda_kernels.h"
+#include "fusionrt/elastic_host_memory.h"
 #endif
 
 namespace fusionrt {
@@ -142,8 +143,19 @@ VisionInfo VisionInfo::from_gguf(const GgufFile& g) {
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace {
 
+struct VisionTensor {
+    Tensor dev;
+    HostTensor host;
+
+    bool present() const { return dev.data != nullptr || !host.bytes().empty(); }
+    int64_t dim(size_t i) const { return dev.data ? dev.shape[i] : host.desc.shape[i]; }
+    Tensor resolve(CudaContext& ctx) const {
+        return dev.data ? dev : ctx.upload(host, false);
+    }
+};
+
 struct Affine {
-    Tensor weight, bias;
+    VisionTensor weight, bias;
     std::array<float, 2> input_range{-INFINITY, INFINITY}, output_range{-INFINITY, INFINITY};
     bool clamp_input = false, clamp_output = false;
 };
@@ -336,21 +348,24 @@ void require_vision_memory(CudaContext& ctx, size_t bytes, size_t generation_res
 struct VisionEncoder::Weights {
     VisionInfo info;
     CudaArena arena;
+    std::shared_ptr<const SafetensorsCheckpoint> checkpoint;
+    std::shared_ptr<const GgufFile> gguf;
     Affine patch, temporal, pre_norm, post_norm, projector, projector_down, projector_norm;
-    Tensor cls, v_norm, std_bias, std_scale, soft_norm;
+    VisionTensor cls, v_norm, std_bias, std_scale, soft_norm;
     HostTensor position;
     std::vector<VisionBlock> layers;
     std::array<float, 3> mean{}, stddev{1,1,1};
     float eps = 1e-6f, theta = 0;
     int window = 0, window_pattern = 0, deepstack_layers = 0;
     int64_t min_pixels = 0, max_pixels = 0;
+    bool streamed = false;
     bool qwen = false, gemma = false, gemma4 = false, rms = false, gelu = true, quick = false;
 };
 
 namespace {
 
 struct SafetensorsVisionLayout {
-    struct Upload { const SafetensorsEntry* source; Tensor* target; };
+    struct Upload { const SafetensorsEntry* source; VisionTensor* target; };
     const SafetensorsEntry* patch;
     std::vector<Upload> uploads;
 };
@@ -360,7 +375,7 @@ SafetensorsVisionLayout bind_safetensors_vision_weights(const SafetensorsCheckpo
     const auto* patch = find_safetensors_patch(sf, g);
     if (!patch) throw std::invalid_argument("Unsupported or missing Safetensors patch_embed.proj.weight");
     SafetensorsVisionLayout layout{patch, {}};
-    const auto bind = [&](Tensor& target, const std::string& name, std::vector<int64_t> shape, bool required) {
+    const auto bind = [&](VisionTensor& target, const std::string& name, std::vector<int64_t> shape, bool required) {
         const auto* source = sf.find_tensor(name);
         if (!source) {
             if (required) throw std::invalid_argument("Missing Safetensors vision tensor: " + name);
@@ -452,17 +467,34 @@ size_t VisionEncoder::planned_weight_bytes(const std::string& path) { return pla
 
 VisionEncoder::VisionEncoder(CudaContext& ctx, const std::string& path, int text_hidden_size,
                              size_t planned_device_bytes, size_t generation_reserve_bytes)
-    : VisionEncoder(ctx, plan_weights(path), text_hidden_size, planned_device_bytes, generation_reserve_bytes) {}
+    : VisionEncoder(ctx, plan_weights(path), text_hidden_size, planned_device_bytes, generation_reserve_bytes, false) {}
 
 VisionEncoder::VisionEncoder(CudaContext& ctx, const WeightPlan& plan, int text_hidden_size,
                              size_t generation_reserve_bytes)
-    : VisionEncoder(ctx, plan, text_hidden_size, plan.bytes(), generation_reserve_bytes) {}
+    : VisionEncoder(ctx, plan, text_hidden_size, plan.bytes(), generation_reserve_bytes, false) {}
+
+std::unique_ptr<VisionEncoder> VisionEncoder::create_streamed(CudaContext& ctx, const WeightPlan& plan,
+                                                              int text_hidden_size) {
+    return std::unique_ptr<VisionEncoder>(new VisionEncoder(ctx, plan, text_hidden_size, 0, 0, true));
+}
 
 VisionEncoder::VisionEncoder(CudaContext& ctx, const WeightPlan& plan, int text_hidden_size,
-                             size_t planned_device_bytes, size_t generation_reserve_bytes)
+                             size_t planned_device_bytes, size_t generation_reserve_bytes, bool streamed)
     : weights_(std::make_unique<Weights>()) {
     const auto device = ctx.activate();
     auto& w = *weights_;
+    w.streamed = streamed;
+    auto store = [&](VisionTensor& dst, HostTensor src, std::vector<int64_t> shape, const std::string& name) {
+        if (streamed) {
+            src.desc.name = name;
+            src.desc.ndim = static_cast<int>(shape.size());
+            for (int i = 0; i < 4; ++i) src.desc.shape[i] = i < src.desc.ndim ? shape[static_cast<size_t>(i)] : 1;
+            dst.host = std::move(src);
+        } else {
+            dst.dev = w.arena.alloc_tensor(std::move(shape), src.desc.dtype, name);
+            ctx.upload_into(src, dst.dev);
+        }
+    };
     if (plan.checkpoint_) {
         w.info = plan.info_;
         load_safetensors_vision_preprocessor(plan.path_, w.info, w.mean, w.stddev, w.min_pixels, w.max_pixels);
@@ -479,10 +511,14 @@ VisionEncoder::VisionEncoder(CudaContext& ctx, const WeightPlan& plan, int text_
         const auto& sf = *plan.checkpoint_;
         const auto layout = bind_safetensors_vision_weights(sf, w);
         const size_t bytes = safetensors_vision_arena_bytes(layout);
-        if (planned_device_bytes && planned_device_bytes != bytes)
-            throw std::runtime_error("Vision device size changed after placement planning");
-        require_vision_memory(ctx, bytes, generation_reserve_bytes, "vision", planned_device_bytes != 0);
-        w.arena.init(bytes);
+        if (!streamed) {
+            if (planned_device_bytes && planned_device_bytes != bytes)
+                throw std::runtime_error("Vision device size changed after placement planning");
+            require_vision_memory(ctx, bytes, generation_reserve_bytes, "vision", planned_device_bytes != 0);
+            w.arena.init(bytes);
+        } else {
+            w.checkpoint = plan.checkpoint_;
+        }
 
         const int H = g.hidden_size, P = g.patch_size;
         const auto patch_dtype = layout.patch->dtype;
@@ -502,16 +538,13 @@ VisionEncoder::VisionEncoder(CudaContext& ctx, const WeightPlan& plan, int text_
                     std::memcpy(t1.storage.data() + dst_off, src_b + src1, spatial);
                 }
             }
-            w.patch.weight = w.arena.alloc_tensor({H, 3 * P * P}, patch_dtype, "v.patch_embd.weight");
-            ctx.upload_into(t0, w.patch.weight);
-            w.temporal.weight = w.arena.alloc_tensor({H, 3 * P * P}, patch_dtype, "v.patch_embd.weight.1");
-            ctx.upload_into(t1, w.temporal.weight);
+            store(w.patch.weight, std::move(t0), {H, 3 * P * P}, "v.patch_embd.weight");
+            store(w.temporal.weight, std::move(t1), {H, 3 * P * P}, "v.patch_embd.weight.1");
         }
         for (const auto& [source, target] : layout.uploads) {
             auto host = sf.view_tensor(source->name);
             if (source->shape.size() == 1) host = model_io::to_f32_host(host);
-            *target = w.arena.alloc_tensor(source->shape, host.desc.dtype, source->name);
-            ctx.upload_into(host, *target);
+            store(*target, std::move(host), source->shape, source->name);
         }
         if (sf.find_tensor("model.visual.pos_embed.weight")) {
             w.position = model_io::to_f32_host(sf.view_tensor("model.visual.pos_embed.weight"));
@@ -563,14 +596,19 @@ VisionEncoder::VisionEncoder(CudaContext& ctx, const WeightPlan& plan, int text_
         throw std::invalid_argument("Invalid vision image standard deviation");
 
     const size_t bytes = plan.bytes();
-    if (planned_device_bytes && planned_device_bytes != bytes)
-        throw std::runtime_error("mmproj device size changed after placement planning");
-    require_vision_memory(ctx, bytes, generation_reserve_bytes, "mmproj", planned_device_bytes != 0);
-    w.arena.init(bytes);
+    if (!streamed) {
+        if (planned_device_bytes && planned_device_bytes != bytes)
+            throw std::runtime_error("mmproj device size changed after placement planning");
+        require_vision_memory(ctx, bytes, generation_reserve_bytes, "mmproj", planned_device_bytes != 0);
+        w.arena.init(bytes);
+    } else {
+        w.gguf = plan.gguf_;
+    }
     auto load = [&](const std::string& name, int64_t rows, int64_t cols, bool required) {
+        VisionTensor vt;
         if (!file.find_tensor(name)) {
             if (required) throw std::invalid_argument("Missing mmproj tensor: " + name);
-            return Tensor{};
+            return vt;
         }
         auto src = file.view_tensor(name);
         if ((cols == 0 && (src.desc.ndim != 1 || src.desc.shape[0] != rows)) ||
@@ -580,16 +618,14 @@ VisionEncoder::VisionEncoder(CudaContext& ctx, const WeightPlan& plan, int text_
             throw std::invalid_argument("Invalid mmproj tensor shape or dtype: " + name);
         }
         if (cols == 0) src = model_io::to_f32_host(src);
-        auto t = w.arena.alloc_tensor(cols ? std::vector<int64_t>{rows, cols} : std::vector<int64_t>{rows},
-                                      src.desc.dtype, name);
-        ctx.upload_into(src, t);
-        return t;
+        store(vt, std::move(src), cols ? std::vector<int64_t>{rows, cols} : std::vector<int64_t>{rows}, name);
+        return vt;
     };
     auto affine = [&](const std::string& base, int64_t rows, int64_t cols, bool required = true) {
         Affine result;
         result.weight = load(base + ".weight", rows, cols, required);
-        if (result.weight.data) result.bias = load(base + ".bias", rows, 0, false);
-        if (result.weight.data && cols && w.gemma4) {
+        if (result.weight.present()) result.bias = load(base + ".bias", rows, 0, false);
+        if (result.weight.present() && cols && w.gemma4) {
             auto range = [&](const std::string& tag, std::array<float, 2>& bounds) {
                 bool have = false;
                 for (int i = 0; i < 2; ++i) {
@@ -612,7 +648,7 @@ VisionEncoder::VisionEncoder(CudaContext& ctx, const WeightPlan& plan, int text_
     w.patch = affine("v.patch_embd", H, 3 * P * P);
     w.temporal.weight = load("v.patch_embd.weight.1", H, 3 * P * P, false);
     w.cls = load("v.class_embd", H, 0, false);
-    if (w.cls.data && w.theta) throw std::invalid_argument("Vision class token with 2D RoPE is unsupported");
+    if (w.cls.present() && w.theta) throw std::invalid_argument("Vision class token with 2D RoPE is unsupported");
     w.pre_norm = affine("v.pre_ln", H, 0, false);
     w.post_norm = affine("v.post_ln", H, 0, false);
     if (file.find_tensor("v.position_embd.weight")) {
@@ -627,13 +663,13 @@ VisionEncoder::VisionEncoder(CudaContext& ctx, const WeightPlan& plan, int text_
     if (!features.empty()) {
         layers = features.front() < 0 ? g.layers + features.front() + 1 : features.front();
         if (layers < 0 || layers > g.layers) throw std::invalid_argument("Invalid CLIP vision feature layer");
-    } else if (w.cls.data && layers > 0) --layers;
+    } else if (w.cls.present() && layers > 0) --layers;
     for (int i = 0; i < layers; ++i) {
         const std::string b = "v.blk." + std::to_string(i) + ".";
         VisionBlock layer;
         layer.attn_norm = affine(b + "ln1", H, 0);
         layer.qkv = affine(b + "attn_qkv", 3 * H, H, false);
-        if (!layer.qkv.weight.data) {
+        if (!layer.qkv.weight.present()) {
             layer.q = affine(b + "attn_q", H, H);
             layer.k = affine(b + "attn_k", H, H);
             layer.v = affine(b + "attn_v", H, H);
@@ -665,11 +701,10 @@ VisionEncoder::VisionEncoder(CudaContext& ctx, const WeightPlan& plan, int text_
         w.layers.push_back(std::move(layer));
     }
     if (w.gemma4) {
-        w.v_norm = w.arena.alloc_tensor({hd}, DType::F32);
-        ctx.upload_into(model_io::make_ones_f32({hd}), w.v_norm);
+        store(w.v_norm, model_io::make_ones_f32({hd}), {hd}, "v.v_norm");
         w.std_bias = load("v.std_bias", H, 0, false);
         w.std_scale = load("v.std_scale", H, 0, false);
-        if (static_cast<bool>(w.std_bias.data) != static_cast<bool>(w.std_scale.data))
+        if (w.std_bias.present() != w.std_scale.present())
             throw std::invalid_argument("Expected both Gemma vision standardization vectors");
     }
     if (w.gemma && !w.gemma4) w.soft_norm = load("mm.soft_emb_norm.weight", H, 0, false);
@@ -689,8 +724,7 @@ VisionEncoder::VisionEncoder(CudaContext& ctx, const WeightPlan& plan, int text_
             const auto write = (static_cast<size_t>(j) * H + i) * stride;
             std::memcpy(transposed.storage.data() + write, src.bytes().data() + read, stride);
         }
-        w.projector.weight = w.arena.alloc_tensor({text_hidden_size, H}, last->dtype, last->name);
-        ctx.upload_into(transposed, w.projector.weight);
+        store(w.projector.weight, std::move(transposed), {text_hidden_size, H}, last->name);
     } else if (name == "mm.2") {
         const auto mid = last->shape[1];
         if (mid <= 0 || mid > 32768) throw std::invalid_argument("Invalid vision MLP width");
@@ -703,6 +737,7 @@ VisionEncoder::VisionEncoder(CudaContext& ctx, const WeightPlan& plan, int text_
 
 VisionEncoder::~VisionEncoder() = default;
 const VisionInfo& VisionEncoder::info() const { return weights_->info; }
+bool VisionEncoder::is_streamed() const { return weights_->streamed; }
 
 VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int max_tokens,
                                       size_t generation_reserve_bytes) const {
@@ -751,29 +786,35 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
     if (patch_count > patch_limit || patch_count / (merge * merge) >= max_tokens)
         throw std::invalid_argument("Image patches exceed the vision or text context");
     const int patches = static_cast<int>(patch_count), count = patches / (merge * merge);
-    const int cls = w.cls.data ? 1 : 0, rows = patches + cls;
+    const int cls = w.cls.present() ? 1 : 0, rows = patches + cls;
     auto& scratch = ctx.scratch_arena();
     auto restore = scratch.scoped_rewind();
     auto alloc = [&](int n, int d) { return scratch.alloc_tensor({n, d}, DType::F32); };
     auto linear = [&](const Tensor& in, const Affine& a, Tensor& out, int n) {
         auto temporary = scratch.scoped_rewind();
-        const int cols = static_cast<int>(a.weight.shape[0]);
+        const Tensor w_dev = a.weight.resolve(ctx);
+        const int cols = static_cast<int>(w_dev.shape[0]);
         if (a.clamp_input) {
-            const int input = static_cast<int>(a.weight.shape[1]);
+            const int input = static_cast<int>(w_dev.shape[1]);
             auto clipped = alloc(n, input);
             cuda_ops::clamp_f32(in.ptr<float>(), clipped.ptr<float>(), n * input, a.input_range[0], a.input_range[1], ctx.stream());
-            model_io::vision_linear_cuda(ctx, clipped, a.weight, out, n);
-        } else model_io::vision_linear_cuda(ctx, in, a.weight, out, n);
+            model_io::vision_linear_cuda(ctx, clipped, w_dev, out, n);
+        } else model_io::vision_linear_cuda(ctx, in, w_dev, out, n);
         if (a.clamp_output)
             cuda_ops::clamp_f32(out.ptr<float>(), out.ptr<float>(), n * cols, a.output_range[0], a.output_range[1], ctx.stream());
-        if (a.bias.data) cuda_ops::add_bias_f32(out.ptr<float>(), a.bias.ptr<float>(), n,
-            cols, cols, ctx.stream());
+        if (a.bias.present()) {
+            const Tensor b_dev = a.bias.resolve(ctx);
+            cuda_ops::add_bias_f32(out.ptr<float>(), b_dev.ptr<float>(), n, cols, cols, ctx.stream());
+        }
     };
     auto norm = [&](const Tensor& in, const Affine& a, Tensor& out, int n, int d) {
+        auto temporary = scratch.scoped_rewind();
+        const Tensor w_dev = a.weight.resolve(ctx);
+        const Tensor b_dev = a.bias.present() ? a.bias.resolve(ctx) : Tensor{};
         if (w.rms) {
-            cuda_ops::rmsnorm_f32(in.ptr<float>(), a.weight.ptr<float>(), out.ptr<float>(), n, d, w.eps, ctx.stream());
-            if (a.bias.data) cuda_ops::add_bias_f32(out.ptr<float>(), a.bias.ptr<float>(), n, d, d, ctx.stream());
-        } else cuda_ops::layernorm_f32(in.ptr<float>(), a.weight.ptr<float>(), a.bias.data ? a.bias.ptr<float>() : nullptr,
+            cuda_ops::rmsnorm_f32(in.ptr<float>(), w_dev.ptr<float>(), out.ptr<float>(), n, d, w.eps, ctx.stream());
+            if (b_dev.data) cuda_ops::add_bias_f32(out.ptr<float>(), b_dev.ptr<float>(), n, d, d, ctx.stream());
+        } else cuda_ops::layernorm_f32(in.ptr<float>(), w_dev.ptr<float>(), b_dev.data ? b_dev.ptr<float>() : nullptr,
                                        out.ptr<float>(), n, d, w.eps, ctx.stream());
     };
     VisionEmbedding output;
@@ -794,11 +835,11 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
     output.storage->init(output_bytes);
     output.rows = output.storage->alloc_tensor({count, g.output_size}, DType::F32);
     auto project = [&](const Tensor& features, const Affine& up, const Affine& down, Tensor& target) {
-        if (!down.weight.data) {
+        if (!down.weight.present()) {
             linear(features, up, target, count);
             return;
         }
-        const int mid = static_cast<int>(up.weight.shape[0]);
+        const int mid = static_cast<int>(up.weight.dim(0));
         auto projected = alloc(count, mid);
         linear(features, up, projected, count);
         cuda_ops::vision_activation_f32(projected.ptr<float>(), count * mid, true, false, ctx.stream());
@@ -833,12 +874,16 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
         const auto d_pixels = ctx.upload(pixels, false);
         auto patches_out = hidden.slice_dim0(cls, patches);
         linear(d_pixels, w.patch, patches_out, patches);
-        if (w.temporal.weight.data) {
+        if (w.temporal.weight.present()) {
             auto other = alloc(patches, H);
             linear(d_pixels, w.temporal, other, patches);
             cuda_ops::add_residual_f32(other.ptr<float>(), patches_out.ptr<float>(), patches_out.ptr<float>(), patches * H, ctx.stream());
         }
-        if (cls) copy_rows(ctx, hidden.ptr<float>(), w.cls.ptr<float>(), H);
+        if (cls) {
+            auto c_tmp = scratch.scoped_rewind();
+            const Tensor c_dev = w.cls.resolve(ctx);
+            copy_rows(ctx, hidden.ptr<float>(), c_dev.ptr<float>(), H);
+        }
     }
     if (!w.position.bytes().empty()) {
         auto temporary = scratch.scoped_rewind();
@@ -864,7 +909,7 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
         auto dev = ctx.upload(pos, false);
         cuda_ops::add_residual_f32(dev.ptr<float>(), hidden.ptr<float>(), hidden.ptr<float>(), rows * H, ctx.stream());
     }
-    if (w.pre_norm.weight.data) {
+    if (w.pre_norm.weight.present()) {
         auto tmp = alloc(rows, H);
         norm(hidden, w.pre_norm, tmp, rows, H);
         hidden = tmp;
@@ -874,7 +919,7 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
         const auto& l = w.layers[i];
         auto x = alloc(rows, H), q = alloc(rows, H), k = alloc(rows, H), v = alloc(rows, H), a = alloc(rows, H);
         norm(hidden, l.attn_norm, x, rows, H);
-        if (l.qkv.weight.data) {
+        if (l.qkv.weight.present()) {
             auto packed = alloc(rows, 3 * H);
             linear(x, l.qkv, packed, rows);
             const std::array<Tensor*, 3> projections{&q, &k, &v};
@@ -885,10 +930,12 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
         } else {
             linear(x, l.q, q, rows); linear(x, l.k, k, rows); linear(x, l.v, v, rows);
         }
-        if (l.q_norm.weight.data) { norm(q, l.q_norm, a, rows * g.heads, hd); std::swap(q, a); }
-        if (l.k_norm.weight.data) { norm(k, l.k_norm, a, rows * g.heads, hd); std::swap(k, a); }
-        if (w.v_norm.data) {
-            cuda_ops::rmsnorm_f32(v.ptr<float>(), w.v_norm.ptr<float>(), a.ptr<float>(), rows * g.heads, hd, w.eps, ctx.stream());
+        if (l.q_norm.weight.present()) { norm(q, l.q_norm, a, rows * g.heads, hd); std::swap(q, a); }
+        if (l.k_norm.weight.present()) { norm(k, l.k_norm, a, rows * g.heads, hd); std::swap(k, a); }
+        if (w.v_norm.present()) {
+            auto vn_tmp = scratch.scoped_rewind();
+            const Tensor vn_dev = w.v_norm.resolve(ctx);
+            cuda_ops::rmsnorm_f32(v.ptr<float>(), vn_dev.ptr<float>(), a.ptr<float>(), rows * g.heads, hd, w.eps, ctx.stream());
             std::swap(v, a);
         }
         if (w.theta) {
@@ -920,12 +967,12 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
             }
         } else attention(q, k, v, a, rows);
         linear(a, l.o, x, rows);
-        if (l.attn_post.weight.data) { norm(x, l.attn_post, a, rows, H); std::swap(x, a); }
+        if (l.attn_post.weight.present()) { norm(x, l.attn_post, a, rows, H); std::swap(x, a); }
         cuda_ops::add_residual_f32(x.ptr<float>(), hidden.ptr<float>(), hidden.ptr<float>(), rows * H, ctx.stream());
         temporary.rewind();
-        const int I = static_cast<int>(l.up.weight.shape[0]);
+        const int I = static_cast<int>(l.up.weight.dim(0));
         // The ViT MLP is independent across patches, so tile it to bound scratch at high resolutions.
-        const int batch = w.gemma4 ? std::min(rows, 1024) : rows;
+        const int batch = (w.gemma4 || w.streamed) ? std::min(rows, 1024) : rows;
         for (int first = 0; first < rows; first += batch) {
             auto tile = scratch.scoped_rewind();
             const int n = std::min(batch, rows - first);
@@ -933,7 +980,7 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
             auto ffn_in = alloc(n, H), up = alloc(n, I);
             norm(h, l.ffn_norm, ffn_in, n, H);
             linear(ffn_in, l.up, up, n);
-            if (l.gate.weight.data) {
+            if (l.gate.weight.present()) {
                 auto gate = alloc(n, I);
                 linear(ffn_in, l.gate, gate, n);
                 (w.gelu ? cuda_ops::geglu_f32 : cuda_ops::swiglu_f32)(gate.ptr<float>(), up.ptr<float>(), up.ptr<float>(),
@@ -941,10 +988,10 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
             } else cuda_ops::vision_activation_f32(up.ptr<float>(), n * I, w.gelu, w.quick, ctx.stream());
             auto ffn_out = alloc(n, H);
             linear(up, l.down, ffn_out, n);
-            if (l.ffn_post.weight.data) { norm(ffn_out, l.ffn_post, ffn_in, n, H); std::swap(ffn_in, ffn_out); }
+            if (l.ffn_post.weight.present()) { norm(ffn_out, l.ffn_post, ffn_in, n, H); std::swap(ffn_in, ffn_out); }
             cuda_ops::add_residual_f32(ffn_out.ptr<float>(), h.ptr<float>(), h.ptr<float>(), n * H, ctx.stream());
         }
-        if (l.deepstack_norm.weight.data) {
+        if (l.deepstack_norm.weight.present()) {
             auto merge_scratch = scratch.scoped_rewind();
             const int width = H * merge * merge;
             auto merged = alloc(count, width);
@@ -956,8 +1003,8 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
         }
     }
     Tensor features = hidden.slice_dim0(cls, patches);
-    if (w.post_norm.weight.data) { auto t = alloc(patches, H); norm(features, w.post_norm, t, patches, H); features = t; }
-    if (w.projector_norm.weight.data) { auto t = alloc(patches, H); norm(features, w.projector_norm, t, patches, H); features = t; }
+    if (w.post_norm.weight.present()) { auto t = alloc(patches, H); norm(features, w.post_norm, t, patches, H); features = t; }
+    if (w.projector_norm.weight.present()) { auto t = alloc(patches, H); norm(features, w.projector_norm, t, patches, H); features = t; }
     if (merge > 1) {
         auto merged = alloc(count, H * (w.gemma ? 1 : merge * merge));
         cuda_ops::vision_merge_f32(features.ptr<float>(), merged.ptr<float>(), gy, gx, H, merge, w.gemma, ctx.stream());
@@ -965,20 +1012,27 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
     }
     if (w.gemma4) {
         cuda_ops::scale_f32(features.ptr<float>(), count * H, std::sqrt(static_cast<float>(H)), ctx.stream());
-        if (w.std_bias.data)
-            cuda_ops::vision_standardize_f32(features.ptr<float>(), w.std_bias.ptr<float>(), w.std_scale.ptr<float>(),
+        if (w.std_bias.present()) {
+            auto std_tmp = scratch.scoped_rewind();
+            const Tensor sb = w.std_bias.resolve(ctx);
+            const Tensor ss = w.std_scale.resolve(ctx);
+            cuda_ops::vision_standardize_f32(features.ptr<float>(), sb.ptr<float>(), ss.ptr<float>(),
                                               count, H, ctx.stream());
+        }
         auto t = alloc(count, H);
         const auto ones = ctx.upload(model_io::make_ones_f32({H}), false);
         cuda_ops::rmsnorm_f32(features.ptr<float>(), ones.ptr<float>(), t.ptr<float>(), count, H, w.eps, ctx.stream());
         features = t;
-    } else if (w.soft_norm.data) {
+    } else if (w.soft_norm.present()) {
         auto t = alloc(count, H);
-        cuda_ops::rmsnorm_f32(features.ptr<float>(), w.soft_norm.ptr<float>(), t.ptr<float>(), count, H, w.eps, ctx.stream());
+        auto sn_tmp = scratch.scoped_rewind();
+        const Tensor sn = w.soft_norm.resolve(ctx);
+        cuda_ops::rmsnorm_f32(features.ptr<float>(), sn.ptr<float>(), t.ptr<float>(), count, H, w.eps, ctx.stream());
         features = t;
     }
     project(features, w.projector, w.projector_down, output.rows);
     ctx.synchronize();
+    if (w.streamed) elastic_host::reclaim_if_pressured(/*force=*/false);
     return output;
 }
 

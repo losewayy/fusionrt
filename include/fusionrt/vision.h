@@ -49,14 +49,19 @@ public:
                   size_t planned_device_bytes = 0, size_t generation_reserve_bytes = 0);
     VisionEncoder(CudaContext& ctx, const WeightPlan& plan, int text_hidden_size,
                   size_t generation_reserve_bytes = 0);
+    // Stream vision weights layer-by-layer through CudaContext::scratch_arena() on demand
+    // (0 bytes permanent VRAM, zero model reload and zero prefix-cache eviction on image input).
+    static std::unique_ptr<VisionEncoder> create_streamed(CudaContext& ctx, const WeightPlan& plan,
+                                                          int text_hidden_size);
     ~VisionEncoder();
     VisionEmbedding encode(CudaContext& ctx, const Image& image, int max_tokens,
                            size_t generation_reserve_bytes = 0) const;
     const VisionInfo& info() const;
+    bool is_streamed() const;
 
 private:
     VisionEncoder(CudaContext& ctx, const WeightPlan& plan, int text_hidden_size,
-                  size_t planned_device_bytes, size_t generation_reserve_bytes);
+                  size_t planned_device_bytes, size_t generation_reserve_bytes, bool streamed = false);
     struct Weights;
     std::unique_ptr<Weights> weights_;
 };
