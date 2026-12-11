@@ -7,6 +7,7 @@
 #include "fusionrt/cost_model.h"
 #include "fusionrt/cuda_host_memory.h"
 #include "fusionrt/device_profile.h"
+#include "fusionrt/nvme_page_store.h"
 #include "fusionrt/tensor.h"
 #include <cuda_runtime.h>
 #include <cuda.h>
@@ -382,13 +383,18 @@ public:
     void release();
     void set_kv_vram_budget_bytes(size_t bytes);
     void set_kv_host_budget_bytes(size_t bytes);
+    void set_kv_nvme_budget_bytes(size_t bytes);
     size_t vram_budget_bytes() const { return vram_budget_bytes_; }
     size_t host_budget_bytes() const { return host_budget_bytes_; }
+    size_t nvme_budget_bytes() const { return nvme_budget_bytes_; }
     size_t bytes() const { return pages_ * page_bytes_; }
     int pages() const { return pages_; }
     size_t reserved_bytes() const { return physical_.size() * page_bytes_; }
     size_t host_bytes() const { return host_pages_ * page_bytes_; }
     int host_pages() const { return host_pages_; }
+    size_t nvme_bytes() const { return nvme_pages_ * page_bytes_; }
+    int nvme_pages() const { return nvme_pages_; }
+    size_t demote_host_pages_to_nvme(size_t max_pages = ~size_t{0});
     int spilled_pages(const Table&, int tokens) const;
     size_t pending_growth_bytes(const Table&, int first_write, int tokens) const;
 
@@ -405,7 +411,11 @@ private:
         PinnedPage data{nullptr, cuda_host_free};
         size_t refs = 0;
         int next_free = -1;
+        int64_t nvme_slot = -1;
     };
+    bool ensure_nvme_tier();
+    size_t nvme_free_pages() const;
+    size_t total_spill_free_pages() const;
     int missing_pages(const Table&, int first_page, int requested) const;
     int growable_pages(int missing) const;
     bool grow(int count);
@@ -431,9 +441,13 @@ private:
     int free_ = -1;
     size_t vram_budget_bytes_ = 0;
     size_t host_budget_bytes_ = 0;
+    size_t nvme_budget_bytes_ = 0;
     std::vector<HostPage> host_;
     int host_pages_ = 0;
+    int nvme_pages_ = 0;
     int host_free_ = -1;
+    std::unique_ptr<NvmePageStore> nvme_store_;
+    PinnedPage nvme_staging_{nullptr, cuda_host_free};
 };
 
 void check_cuda(cudaError_t err, const char* expr, const char* file, int line);

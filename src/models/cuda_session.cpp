@@ -1,4 +1,5 @@
 #include "cuda_session.h"
+#include "fusionrt/elastic_host_memory.h"
 #include "cuda_memory_budget.h"
 #include "cuda_weights.h"
 #include "../core/moe_residency.h"
@@ -160,6 +161,10 @@ bool CudaSessionManager::archive_slot(CudaContext& ctx, CudaSession& s, bool has
     // The pool stages all pinned pages before replacing any page IDs. Keep
     // the old archive (both KV and state) until that transaction succeeds.
     if (!cuda_kv_pool_.spill_table_to_host(ctx, s.pages)) return false;
+    if (elastic_host::under_pressure()) {
+        cuda_kv_pool_.demote_host_pages_to_nvme();
+        elastic_host::reclaim_if_pressured();
+    }
     ArchivedSlot archived;
     archived.pages = std::exchange(s.pages, {});
     archived.checkpoints = std::move(s.checkpoints);
@@ -952,6 +957,8 @@ ModelMemory CudaSessionManager::cache_memory() const {
     result.kv_reserved_bytes = cuda_kv_pool_.reserved_bytes();
     result.host_kv_bytes = cuda_kv_pool_.host_bytes();
     result.host_kv_pages = cuda_kv_pool_.host_pages();
+    result.nvme_kv_bytes = cuda_kv_pool_.nvme_bytes();
+    result.nvme_kv_pages = cuda_kv_pool_.nvme_pages();
     std::unordered_set<const GdnSnapshot*> counted;
     auto account_checkpoints = [&](const std::vector<GdnCheckpoint>& checkpoints) {
         for (const auto& checkpoint : checkpoints) {
@@ -1217,7 +1224,14 @@ CudaLoadSettings CudaSessionManager::load_settings() const {
 void CudaSessionManager::configure_placement(DType dtype, CudaPlacementCommitment budget) {
     cuda_kv_dtype_ = dtype;
     cuda_kv_pool_.set_kv_vram_budget_bytes(budget.kv_bytes);
-    if (budget.host_kv_bytes) cuda_kv_pool_.set_kv_host_budget_bytes(*budget.host_kv_bytes);
+    if (budget.host_kv_bytes) {
+        cuda_kv_pool_.set_kv_host_budget_bytes(*budget.host_kv_bytes);
+        const char* disable_nvme = std::getenv("FUSIONRT_DISABLE_NVME_KV");
+        const bool allow_nvme = !disable_nvme || disable_nvme[0] != '1';
+        if (allow_nvme && *budget.host_kv_bytes > 0) {
+            cuda_kv_pool_.set_kv_nvme_budget_bytes(size_t{8} << 30);
+        }
+    }
     if (budget.host_checkpoint_bytes) host_checkpoint_budget_bytes_ = *budget.host_checkpoint_bytes;
     if (budget.host_pinned_bytes) host_pinned_budget_bytes_ = *budget.host_pinned_bytes;
     graph_reserve_bytes_ = budget.graph_bytes;

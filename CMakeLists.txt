@@ -135,6 +135,7 @@ add_library(fusionrt_ops STATIC
     src/core/ngram_table.cpp
     src/core/sam_draft.cpp
     src/core/global_expert_arena.cpp
+    src/core/nvme_page_store.cpp
     src/io/ssd_pager.cpp
 )
 set_target_properties(fusionrt_ops PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -674,6 +675,16 @@ if(FUSIONRT_BUILD_TESTS)
         target_link_libraries(fusionrt_tq3_kv_tests PRIVATE fusionrt_core)
         add_test(NAME fusionrt_cuda_tq3_kv COMMAND fusionrt_tq3_kv_tests)
         set_tests_properties(fusionrt_cuda_tq3_kv PROPERTIES LABELS gpu TIMEOUT 180)
+    endif()
+
+    add_executable(fusionrt_elastic_nvme_tests tests/test_elastic_nvme_tier.cpp)
+    target_include_directories(fusionrt_elastic_nvme_tests PRIVATE src)
+    target_link_libraries(fusionrt_elastic_nvme_tests PRIVATE fusionrt_core)
+    add_test(NAME fusionrt_elastic_nvme_tier COMMAND fusionrt_elastic_nvme_tests)
+    if(FUSIONRT_ENABLE_CUDA)
+        set_tests_properties(fusionrt_elastic_nvme_tier PROPERTIES LABELS gpu TIMEOUT 180)
+    else()
+        set_tests_properties(fusionrt_elastic_nvme_tier PROPERTIES LABELS cpu TIMEOUT 180)
     endif()
 
     add_executable(fusionrt_tests

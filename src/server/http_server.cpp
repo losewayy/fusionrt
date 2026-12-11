@@ -1,5 +1,6 @@
 #include "http_transport.h"
 #include "http_server.h"
+#include "fusionrt/elastic_host_memory.h"
 #include "inference_queue.h"
 #include "agent.h"
 #include "http_request.h"
@@ -816,6 +817,15 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
         health["full_gpu_expert_layers"] = full_gpu;
         health["gpu_resident_experts"] = resident;
         health["borrowed_expert_slabs"] = slabs;
+        if (loaded) {
+            const auto mem = model.cuda_cache_memory();
+            health["nvme_kv_bytes"] = static_cast<int64_t>(mem.nvme_kv_bytes);
+            health["nvme_kv_pages"] = mem.nvme_kv_pages;
+        } else {
+            health["nvme_kv_bytes"] = static_cast<int64_t>(0);
+            health["nvme_kv_pages"] = 0;
+        }
+        health["process_ram_bytes"] = static_cast<int64_t>(elastic_host::process_working_set_bytes());
         return health;
     };
     http::serve_backend_http(backend, cfg, tokenizer, model_name, host, port, preset_images, speculation, shutdown,
