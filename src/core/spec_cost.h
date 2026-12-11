@@ -26,15 +26,15 @@ public:
     static constexpr int max_depth = 7;
 
     // Acceptance at depth d is conditional on reaching that proposal.
-    void observe_acceptance(int depth, double probability) { acceptance_[depth - 1].add(probability); }
-    void observe_verify(int width, double ms) { verify_[width - 1].add(ms); }
-    void observe_draft(double ms) { draft_.add(ms); }
-    void observe_draft_state(double ms) { draft_state_.add(ms); }
-    void observe_catchup(int rows, double ms) { if (rows > 0) catchup_.add(ms / rows); }
+    void observe_acceptance(int depth, double probability) { acceptance_[depth - 1].add(probability, false); }
+    void observe_verify(int width, double ms) { verify_[width - 1].add(ms, true); }
+    void observe_draft(double ms) { draft_.add(ms, true); }
+    void observe_draft_state(double ms) { draft_state_.add(ms, true); }
+    void observe_catchup(int rows, double ms) { if (rows > 0) catchup_.add(ms / rows, true); }
     void observe_rewind(int kept_rows, double ms) {
         if (kept_rows >= 0 && kept_rows <= max_depth) {
-            rewind_[kept_rows].add(ms);
-            typical_rewind_.add(ms);
+            rewind_[kept_rows].add(ms, true);
+            typical_rewind_.add(ms, true);
         }
     }
 
@@ -87,16 +87,31 @@ public:
                 return k;
             }
         }
-        return std::clamp(best + ((round / exploration_interval) % 2 ? 1 : -1), 0, cap);
+        // Re-probe across all candidate widths (not just best +/- 1) so a cold-start
+        // spike on depth k=2..cap cannot permanently starve wider warm verify batches.
+        if (cap == 0) return 0;
+        for (int offset = 0; offset <= cap; ++offset) {
+            const int k = (next_probe_ + offset) % (cap + 1);
+            if (k != best) {
+                next_probe_ = (k + 1) % (cap + 1);
+                return k;
+            }
+        }
+        return best;
     }
 
 private:
     struct Average {
         double mean = 0;
         bool measured = false;
-        void add(double value) {
+        void add(double value, bool fast_warm_drop = false) {
             if (!std::isfinite(value) || value < 0) return;
-            // Damp isolated cold-miss latency spikes so early L1 cache misses do not starve speculation.
+            // Fast-recover when warm steady-state latency drops far below an earlier cold sample,
+            // while damping isolated cold-miss spikes so they do not starve speculation.
+            if (fast_warm_drop && measured && value < 0.65 * mean) {
+                mean = value < 0.50 * mean ? value : std::lerp(mean, value, 0.70);
+                return;
+            }
             const double alpha = (measured && value > 2.2 * mean) ? 0.04 : 0.22;
             mean = measured ? std::lerp(mean, value, alpha) : value;
             measured = true;
