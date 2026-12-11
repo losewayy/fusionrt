@@ -387,6 +387,63 @@ CpuMoeMappedNvfp4::Dot cpu_moe_avx2_mapped_nvfp4_dot() {
 #endif
 }
 
+#ifdef __AVX2__
+namespace {
+template<int Rows>
+void avx2_mapped_nvfp4_rows_impl(const uint8_t* weight, const uint8_t* scales, float global,
+                                 const CpuQ8Small* const* inputs, int cols, float* out) {
+    using namespace cpu_moe_x86;
+    const auto grid = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(codec_detail::kvalues_fp4)));
+    float sums[Rows]{};
+    for (int group = 0; group < cols / 32; ++group, weight += 16, scales += 2) {
+        const auto packed = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(weight)));
+        const auto even = _mm256_and_si256(packed, _mm256_set1_epi16(15));
+        const auto odd = _mm256_and_si256(_mm256_slli_epi16(packed, 4), _mm256_set1_epi16(0x0f00));
+        const auto codes = _mm256_shuffle_epi8(grid, _mm256_or_si256(even, odd));
+        const auto abs_codes = _mm256_abs_epi8(codes);
+        const float lo = codec_detail::nvfp4_scale(scales[0]) * global;
+        const float hi = codec_detail::nvfp4_scale(scales[1]) * global;
+        for (int m = 0; m < Rows; ++m) {
+            const auto& x = inputs[m][group];
+            const auto dots = dot_unsigned_halves<false>(
+                abs_codes, _mm256_sign_epi8(load_bytes(x.values), codes));
+            sums[m] += (lo * x.scale) * static_cast<float>(dots[0]) +
+                       (hi * x.scale) * static_cast<float>(dots[1]);
+        }
+    }
+    for (int m = 0; m < Rows; ++m) out[m] = sums[m];
+}
+}  // namespace
+#endif
+
+CpuMoeMappedNvfp4::Rows cpu_moe_avx2_mapped_nvfp4_rows() {
+#ifdef __AVX2__
+    return [](const uint8_t* weight, const uint8_t* scales, float global,
+              const CpuQ8Small* const* inputs, int cols, int count, float* out) {
+        switch (count) {
+            case 1: return avx2_mapped_nvfp4_rows_impl<1>(weight, scales, global, inputs, cols, out);
+            case 2: return avx2_mapped_nvfp4_rows_impl<2>(weight, scales, global, inputs, cols, out);
+            case 3: return avx2_mapped_nvfp4_rows_impl<3>(weight, scales, global, inputs, cols, out);
+            case 4: return avx2_mapped_nvfp4_rows_impl<4>(weight, scales, global, inputs, cols, out);
+            default:
+                for (int i = 0; i < count;) {
+                    const int n = std::min(4, count - i);
+                    switch (n) {
+                        case 1: avx2_mapped_nvfp4_rows_impl<1>(weight, scales, global, inputs + i, cols, out + i); break;
+                        case 2: avx2_mapped_nvfp4_rows_impl<2>(weight, scales, global, inputs + i, cols, out + i); break;
+                        case 3: avx2_mapped_nvfp4_rows_impl<3>(weight, scales, global, inputs + i, cols, out + i); break;
+                        default: avx2_mapped_nvfp4_rows_impl<4>(weight, scales, global, inputs + i, cols, out + i); break;
+                    }
+                    i += n;
+                }
+        }
+    };
+#else
+    return nullptr;
+#endif
+}
+
 CpuMoeQ8SmallDot cpu_moe_avx2_basis_q8_dot(DType dtype) {
 #ifdef __AVX2__
     const auto visit = []<DType Type> { return cpu_moe_x86::basis_q8_dot<Type, false>; };

@@ -287,6 +287,31 @@ inline void test_nvfp4_safetensors_loader() {
             check(std::fabs(actual - legacy) < 1e-5f, "mapped GEMV matches the packed Q8 dot");
             check(std::fabs(actual - reference) < 1e-5f, "mapped GEMV matches the FP32 reference");
         }
+        if (const auto batched = cpu_moe_mapped_nvfp4_rows(CpuMoeMode::ParallelQ8_1)) {
+            std::array<std::array<CpuQ8Small, cols / 32>, 4> q8_rows{};
+            std::array<const CpuQ8Small*, 4> ptrs{};
+            for (int m = 0; m < 4; ++m) {
+                std::array<float, cols> row_in{};
+                for (int64_t i = 0; i < cols; ++i)
+                    row_in[i] = input[(static_cast<size_t>(m) * 19 + static_cast<size_t>(i)) % input.size()] * (1.f + 0.1f * m);
+                cpu_moe_quantize_q8_small(row_in.data(), q8_rows[m].data(), cols);
+                ptrs[m] = q8_rows[m].data();
+            }
+            for (int count = 1; count <= 4; ++count) {
+                for (int64_t row = 0; row < rows; ++row) {
+                    std::array<float, 4> got{};
+                    batched(mapped.values.bytes().data() + row * (cols / 2),
+                            mapped.block_scales.bytes().data() + row * (cols / 16),
+                            mapped.global, ptrs.data(), cols, count, got.data());
+                    for (int m = 0; m < count; ++m) {
+                        const float want = dot(mapped.values.bytes().data() + row * (cols / 2),
+                            mapped.block_scales.bytes().data() + row * (cols / 16),
+                            mapped.global, ptrs[m], cols);
+                        check(std::fabs(got[m] - want) < 1e-5f, "batched mapped NVFP4 rows match scalar dot");
+                    }
+                }
+            }
+        }
 
         constexpr int64_t hidden = cols, intermediate = cols / 2;
         const auto slice_projection = [](MappedQuantizedMatrix m, int64_t start, int64_t count,

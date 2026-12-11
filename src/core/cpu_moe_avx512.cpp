@@ -119,6 +119,71 @@ CpuMoeMappedNvfp4::Dot cpu_moe_avx512_mapped_nvfp4_dot() {
     };
 }
 
+namespace {
+template<int Rows>
+void avx512_mapped_nvfp4_rows_impl(const uint8_t* weight, const uint8_t* scales, float global,
+                                   const CpuQ8Small* const* inputs, int cols, float* out) {
+    const auto grid = _mm512_broadcast_i32x4(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(codec_detail::kvalues_fp4)));
+    const auto zero = _mm512_setzero_si512();
+    const auto g_vec = _mm_set1_ps(global);
+    float sums[Rows]{};
+    for (int block = 0; block < cols / 64; ++block, weight += 32, scales += 4) {
+        const auto packed = _mm512_cvtepu8_epi16(load_bytes(weight));
+        const auto even = _mm512_and_si512(packed, _mm512_set1_epi16(15));
+        const auto odd = _mm512_and_si512(_mm512_slli_epi16(packed, 4), _mm512_set1_epi16(0x0f00));
+        const auto codes = _mm512_shuffle_epi8(grid, _mm512_or_si512(even, odd));
+        const auto sign_mask = _mm512_movepi8_mask(codes);
+        const auto abs_codes = _mm512_abs_epi8(codes);
+        const auto w_scale = _mm_mul_ps(
+            _mm_setr_ps(codec_detail::nvfp4_scale(scales[0]), codec_detail::nvfp4_scale(scales[1]),
+                        codec_detail::nvfp4_scale(scales[2]), codec_detail::nvfp4_scale(scales[3])),
+            g_vec);
+        const int base = block * 2;
+        for (int m = 0; m < Rows; ++m) {
+            const CpuQ8Small* in = inputs[m] + base;
+            const auto x = join(load_bytes(in[0].values), load_bytes(in[1].values));
+            const auto signed_x = _mm512_mask_sub_epi8(x, sign_mask, zero, x);
+            const auto products = _mm512_dpbusd_epi32(zero, abs_codes, signed_x);
+            const auto halves = _mm256_hadd_epi32(
+                _mm512_castsi512_si256(products), _mm512_maskz_extracti64x4_epi64(0xf, products, 1));
+            const auto groups = _mm256_hadd_epi32(halves, halves);
+            const auto dots = _mm_cvtepi32_ps(_mm_unpacklo_epi32(
+                _mm256_castsi256_si128(groups), _mm256_extracti128_si256(groups, 1)));
+            const auto a_scale = _mm_setr_ps(in[0].scale, in[0].scale, in[1].scale, in[1].scale);
+            const auto terms = _mm_mul_ps(_mm_mul_ps(w_scale, a_scale), dots);
+            const auto pairs = _mm_hadd_ps(terms, terms);
+            sums[m] += _mm_cvtss_f32(pairs);
+            sums[m] += _mm_cvtss_f32(_mm_shuffle_ps(pairs, pairs, _MM_SHUFFLE(1, 1, 1, 1)));
+        }
+    }
+    for (int m = 0; m < Rows; ++m) out[m] = sums[m];
+}
+}  // namespace
+
+CpuMoeMappedNvfp4::Rows cpu_moe_avx512_mapped_nvfp4_rows() {
+    return [](const uint8_t* weight, const uint8_t* scales, float global,
+              const CpuQ8Small* const* inputs, int cols, int count, float* out) {
+        switch (count) {
+            case 1: return avx512_mapped_nvfp4_rows_impl<1>(weight, scales, global, inputs, cols, out);
+            case 2: return avx512_mapped_nvfp4_rows_impl<2>(weight, scales, global, inputs, cols, out);
+            case 3: return avx512_mapped_nvfp4_rows_impl<3>(weight, scales, global, inputs, cols, out);
+            case 4: return avx512_mapped_nvfp4_rows_impl<4>(weight, scales, global, inputs, cols, out);
+            default:
+                for (int i = 0; i < count;) {
+                    const int n = std::min(4, count - i);
+                    switch (n) {
+                        case 1: avx512_mapped_nvfp4_rows_impl<1>(weight, scales, global, inputs + i, cols, out + i); break;
+                        case 2: avx512_mapped_nvfp4_rows_impl<2>(weight, scales, global, inputs + i, cols, out + i); break;
+                        case 3: avx512_mapped_nvfp4_rows_impl<3>(weight, scales, global, inputs + i, cols, out + i); break;
+                        default: avx512_mapped_nvfp4_rows_impl<4>(weight, scales, global, inputs + i, cols, out + i); break;
+                    }
+                    i += n;
+                }
+        }
+    };
+}
+
 CpuMoeQ8SmallDot cpu_moe_avx512_small_dot(DType dtype) {
     if (dtype == DType::Q4_0) return dot_small<BlockQ4_0>;
     if (dtype == DType::Q8_0) return dot_small<BlockQ8_0>;
