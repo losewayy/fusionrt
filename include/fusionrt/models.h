@@ -91,6 +91,7 @@ public:
     bool has_native_mtp() const;
     void validate_cuda_kv_capacity(int tokens) const;
     size_t cuda_generation_reserve_bytes() const;
+    size_t cuda_transient_vision_reserve_bytes() const;
     size_t cuda_private_allocation_bytes() const;
     void set_kv_host_budget_bytes(size_t bytes);
     void enable_adaptive_host_cache(bool enabled);

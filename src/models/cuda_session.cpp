@@ -35,6 +35,14 @@ size_t CudaSessionManager::generation_reserve_bytes() const {
     return fit_offload::add(graph_reserve_bytes_, pending_kv_commitment_bytes());
 }
 
+size_t CudaSessionManager::transient_vision_reserve_bytes() const {
+    // Transient per-request image embeddings are freed once the turn finishes.
+    // When elastic host KV spillover is configured, do not block a few MiB of
+    // image embeddings by reserving the entire uncommitted max_seq KV ceiling.
+    if (cuda_kv_pool_.host_budget_bytes() > 0) return graph_reserve_bytes_;
+    return generation_reserve_bytes();
+}
+
 size_t CudaSessionManager::compute_vram_reserve(size_t static_reserve) const {
     // Optional device snapshots and secondary slots must not spend the same
     // graph bytes that placement left available for capture (or recapture).

@@ -299,6 +299,12 @@ size_t FusionModel::cuda_generation_reserve_bytes() const {
     return sessions_->generation_reserve_bytes();
 }
 
+size_t FusionModel::cuda_transient_vision_reserve_bytes() const {
+    const std::lock_guard lock(cuda_mutex_);
+    sessions_->require_loaded();
+    return sessions_->transient_vision_reserve_bytes();
+}
+
 size_t FusionModel::cuda_private_allocation_bytes() const {
     const std::lock_guard lock(cuda_mutex_);
     sessions_->require_loaded();

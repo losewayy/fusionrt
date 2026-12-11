@@ -773,7 +773,7 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
             const VisionEncoder* active_vision = lifecycle.vision ? lifecycle.vision() : vision;
             if (!active_vision) throw std::runtime_error("Vision encoder is not loaded");
             auto prompt = encode_vision_prompt(ctx, *active_vision, tokenizer, text, images, offsets, context,
-                                               model.cuda_generation_reserve_bytes());
+                                               model.cuda_transient_vision_reserve_bytes());
             return ServePrompt{std::move(prompt.tokens), std::move(prompt.inputs_embeds), std::move(prompt.images)};
         };
     }

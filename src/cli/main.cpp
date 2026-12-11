@@ -1774,7 +1774,8 @@ int cmd_run(int argc, char** argv) {
             const auto image_start = std::chrono::steady_clock::now();
             const auto images = load_images(image_paths);
             prepared = encode_vision_prompt(ctx, *vision, tok, final_prompt, image_refs(images),
-                                            model.config().dense.max_seq_len, model.cuda_generation_reserve_bytes());
+                                            model.config().dense.max_seq_len,
+                                            model.cuda_transient_vision_reserve_bytes());
             vision_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - image_start).count();
         }
         auto& prompt_ids = prepared.tokens;

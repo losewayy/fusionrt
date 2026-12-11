@@ -326,13 +326,15 @@ size_t mmproj_arena_bytes(const GgufFile& file, const VisionInfo& g) {
 }
 
 void require_vision_memory(CudaContext& ctx, size_t bytes, size_t generation_reserve_bytes,
-                           const char* allocation, bool planned_weights = false) {
+                           const char* allocation, bool tight_budget = false) {
     const auto memory = sample_cuda_memory(ctx, true);
     const size_t headroom = memory.headroom();
     const size_t margin = memory.static_reserve(ctx.device_profile().elastic_vram);
     const auto profile_headroom = memory.profile_headroom(ctx.device_profile().vram_total_mb);
-    // Per-request image outputs were not budgeted by model placement.
-    size_t available = planned_weights && memory.nvml_free && !profile_headroom
+    // Planned vision weights and transient per-request image embeddings use live
+    // physical headroom minus the runtime cushion rather than permanent WDDM
+    // placement margin, while still honoring profile caps and generation reserve.
+    size_t available = tight_budget && memory.nvml_free && !profile_headroom
         ? memory.tight_eager_headroom()
         : headroom - std::min(headroom, margin);
     if (profile_headroom) available = std::min(available, *profile_headroom);
@@ -831,7 +833,7 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
     if (feature_bytes > std::numeric_limits<size_t>::max() / outputs)
         throw std::overflow_error("DeepStack embedding size overflow");
     const auto output_bytes = feature_bytes * outputs;
-    require_vision_memory(ctx, output_bytes, generation_reserve_bytes, "Image embeddings");
+    require_vision_memory(ctx, output_bytes, generation_reserve_bytes, "Image embeddings", true);
     output.storage->init(output_bytes);
     output.rows = output.storage->alloc_tensor({count, g.output_size}, DType::F32);
     auto project = [&](const Tensor& features, const Affine& up, const Affine& down, Tensor& target) {
