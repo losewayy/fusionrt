@@ -680,6 +680,46 @@ __global__ void k_gemv_batched_q8_1(const uint4* __restrict__ x, const W* __rest
     }
 }
 
+template<class W, int Rows, bool Cache>
+__global__ void k_gemv_batched_q8_1_indexed(const uint4* __restrict__ x, const W* __restrict__ w,
+                                            const int32_t* __restrict__ row_ids,
+                                            float* __restrict__ y, int M, int N, int K) {
+    constexpr int groups_per_block = short_quant<W> ? 1 : 8;
+    const int groups = K / 32;
+    const int kblocks = groups / groups_per_block;
+    extern __shared__ uint4 cache[];
+    if constexpr (Cache) {
+        for (int i = threadIdx.x; i < 3 * M * groups; i += blockDim.x) cache[i] = __ldg(x + i);
+        __syncthreads();
+    }
+    const int n = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (n >= N) return;
+    const int32_t wrow = __ldg(row_ids + n);
+    const int lane = threadIdx.x % 32;
+    float acc[Rows] = {};
+    if (wrow >= 0) {
+        for (int b = lane; b < groups; b += 32) {
+            const auto& weight = w[static_cast<int64_t>(wrow) * kblocks + b / groups_per_block];
+            const auto basis = load_dot_weight(weight, b % groups_per_block);
+            #pragma unroll
+            for (int m = 0; m < Rows; ++m) if (m < M) {
+                const int i = 3 * (m * groups + b);
+                const uint4 lo = Cache ? cache[i] : __ldg(x + i);
+                const uint4 hi = Cache ? cache[i + 1] : __ldg(x + i + 1);
+                const uint4 v = Cache ? cache[i + 2] : __ldg(x + i + 2);
+                const float4 stats = make_float4(__uint_as_float(v.x), __uint_as_float(v.y),
+                                                  __uint_as_float(v.z), __uint_as_float(v.w));
+                acc[m] += dot_prepared<W>(basis, lo, hi, stats);
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < Rows; ++m) if (m < M) {
+        const float sum = wrow >= 0 ? warp_reduce_sum(acc[m]) : -INFINITY;
+        if (lane == 0) y[static_cast<int64_t>(m) * N + n] = sum;
+    }
+}
+
 template<class W>
 void launch_batched_q8_1(const void* x, const void* w, float* y, int M, int N, int K,
                          cudaStream_t stream, GemvGeometry geometry, bool cache) {
@@ -1115,6 +1155,43 @@ bool gemv_batched_q8_1(const void* x, const void* w, DType dtype, float* y, int 
         case DType::Q8_A: return launch.template operator()<BlockQ8_A>();
         case DType::Q4_KA: return launch.template operator()<BlockQ4_KA>();
         case DType::Q6_A: return launch.template operator()<BlockQ6_A>();
+        default: return false;
+    }
+}
+
+bool gemv_batched_q8_1_indexed(const void* x, const void* w, DType dtype, const int32_t* row_ids,
+                               float* y, int M, int N, int K, cudaStream_t stream) {
+    if (!x || !w || !row_ids || !y || M <= 0 || M > 8 || N <= 0 || K <= 0 || K % 32 != 0 ||
+        ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15) != 0) return false;
+    if (K % 256 != 0 && dtype != DType::Q4_0 && dtype != DType::Q8_0) return false;
+    const size_t bytes = static_cast<size_t>(M) * (K / 32) * sizeof(BlockQ8_1);
+    const bool cache = bytes <= 48 * 1024;
+    constexpr int warps = 4;
+    const int blocks = (N - 1) / warps + 1;
+    auto launch = [&]<class W>() {
+        auto run = [&]<int Rows>() {
+            if (cache) {
+                k_gemv_batched_q8_1_indexed<W, Rows, true><<<blocks, warps * 32, bytes, stream>>>(
+                    static_cast<const uint4*>(x), static_cast<const W*>(w), row_ids, y, M, N, K);
+            } else {
+                k_gemv_batched_q8_1_indexed<W, Rows, false><<<blocks, warps * 32, 0, stream>>>(
+                    static_cast<const uint4*>(x), static_cast<const W*>(w), row_ids, y, M, N, K);
+            }
+        };
+        if (M == 1) run.template operator()<1>();
+        else if (M <= 2) run.template operator()<2>();
+        else if (M <= 4) run.template operator()<4>();
+        else run.template operator()<8>();
+        return true;
+    };
+    switch (dtype) {
+        case DType::Q6_A: return launch.template operator()<BlockQ6_A>();
+        case DType::Q8_A: return launch.template operator()<BlockQ8_A>();
+        case DType::Q4_A: return launch.template operator()<BlockQ4_A>();
+        case DType::Q6_K: return launch.template operator()<BlockQ6_K>();
+        case DType::Q4_K: return launch.template operator()<BlockQ4_K>();
+        case DType::Q8_0: return launch.template operator()<BlockQ8_0>();
+        case DType::Q4_0: return launch.template operator()<BlockQ4_0>();
         default: return false;
     }
 }

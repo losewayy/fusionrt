@@ -860,9 +860,11 @@ void execute_qwen4exp_trunk_cuda(
     const bool pending_mrope = !q4_state.qsa.empty() && q4_state.qsa.front().tail_rope.block >= 0 &&
         start_pos % q4.qsa_block_tokens != 0 &&
         q4_state.qsa.front().tail_rope.block == start_pos / q4.qsa_block_tokens;
-    // Allow verify CUDA Graph caches up to M <= 8 so DFlash 2 block_size=8 verifies via graph replay.
+    // Allow verify CUDA Graph caches for M == 1, M == 8 (DFlash 2 full block), and non-DFlash M <= 4.
+    // Avoid capturing 1-shot tail graphs for M = 2..7 during DFlash 2 (~250-350 MiB WDDM VRAM saved).
+    const bool graph_m_ok = (M == 1) || (M == 8) || (!draft_observation && M >= 2 && M <= 4);
     const bool can_graph = use_graph && !mrope_positions && !rope_offset && !pending_mrope &&
-        M >= 1 && M <= 8 && !layer_trace && !ctx.moe_route_trace && !step_prof &&
+        graph_m_ok && !layer_trace && !ctx.moe_route_trace && !step_prof &&
         (!draft_observation || draft_observation->skip_rows == 0);
     const bool qsa_in_graph = (M == 1 && pos_dev != nullptr && kv_len_dev != nullptr &&
                                !verify && !q4_replay && !gdn_replay);

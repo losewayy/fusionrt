@@ -189,6 +189,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/cuda/sequence/linear_recurrence.cu
         src/cuda/sequence/block_diffusion.cu
         src/cuda/sequence/dynamic_grouped_conv.cu
+        src/cuda/sequence/dflash2_kernels.cu
         src/cuda/sequence/qsa_attention.cu
         src/cuda/epilogue/elementwise_ops.cu
         src/cuda/epilogue/hadamard_ops.cu

@@ -3,6 +3,9 @@
 #include "cuda_weights.h"
 #include "dflash2_selector.h"
 #include "model_loader.h"
+#include "fusionrt/cuda_host_memory.h"
+#include "fusionrt/cuda_pdl.cuh"
+#include "../cuda/sequence/dflash2_kernels.cuh"
 #include "../cuda/sequence/dynamic_grouped_conv.h"
 
 #include <algorithm>
@@ -13,6 +16,11 @@
 
 namespace fusionrt {
 namespace {
+
+constexpr int kDFlash2RingSlack = 64;
+constexpr int kDFlash2ShortlistBase = 16384;
+constexpr int kDFlash2ShortlistDyn = 8192;
+constexpr int kDFlash2ShortlistCap = kDFlash2ShortlistBase + kDFlash2ShortlistDyn;
 
 struct DraftProjection {
     Tensor norm, out, conv_projection, conv_kernel;
@@ -40,10 +48,17 @@ DType draft_linear_dtype(const HostTensor& host, DType requested, bool compact_q
     return requested;
 }
 
+int ring_capacity_for(const DFlash2Geometry& g) {
+    return g.window + kDFlash2RingSlack;
+}
+
 size_t device_storage_bytes(const DFlash2Weights& weights) {
     const auto& g = weights.geometry;
     const auto reserve = [](size_t bytes) { return (bytes + 255) & ~size_t{255}; };
-    const auto ring_shape = std::vector<int64_t>{g.window, static_cast<int64_t>(g.kv_heads) * g.head_dim};
+    const int cap = ring_capacity_for(g);
+    const int64_t kv = static_cast<int64_t>(g.kv_heads) * g.head_dim;
+    const int64_t conv_w = 2LL * g.convolution_taps * (g.hidden / g.convolution_group);
+    const auto ring_shape = std::vector<int64_t>{cap, kv};
     // Keep only the fixed verify-width observation frame permanently resident
     // (required for CUDA Graph capture); larger prefill frames are transient.
     const auto feature_shape = std::vector<int64_t>{g.width, static_cast<int64_t>(g.target_layers.size()) * g.hidden};
@@ -68,13 +83,33 @@ size_t device_storage_bytes(const DFlash2Weights& weights) {
         count(layer.k_norm, DType::F32);
         bytes += 2 * reserve(Tensor::from_shape(ring_shape, DType::BF16, Backend::CUDA).nbytes());
     }
+    // Persistent graph-safe propose() work buffers (~3.2 MiB total; logits stay in ctx.scratch_arena()).
+    const int rows = g.width;
+    const int d1 = std::max(1, g.width - 1);
+    bytes += reserve(static_cast<size_t>(g.hidden) * sizeof(float));                        // mask_embed_
+    bytes += reserve(4 * sizeof(int32_t));                                                  // d_meta_
+    bytes += reserve(static_cast<size_t>(d1) * sizeof(int32_t));                            // d_out_ids_
+    bytes += 4 * reserve(static_cast<size_t>(rows) * g.hidden * sizeof(float));             // x, norm, conv, out
+    bytes += reserve(static_cast<size_t>(rows) * conv_w * sizeof(float));                   // delta
+    bytes += reserve(static_cast<size_t>(rows) * g.hidden * sizeof(float));                 // q
+    bytes += 2 * reserve(static_cast<size_t>(rows) * kv * sizeof(float));                   // k, v
+    bytes += 2 * reserve(static_cast<size_t>(rows) * g.intermediate * sizeof(float));       // gate, up
+    bytes += reserve(cuda_ops::dflash2_ring_attn_scratch_floats(rows, g.query_heads, g.head_dim) * sizeof(float));
+    bytes += reserve(static_cast<size_t>(d1) * g.selector_rank * sizeof(float));            // projected
+    bytes += reserve(static_cast<size_t>(d1) * g.selector_top_k * sizeof(int32_t));         // top_ids
+    bytes += reserve(static_cast<size_t>(d1) * g.selector_top_k * sizeof(float));           // top_vals
+    bytes += reserve(static_cast<size_t>(d1) * cuda_ops::kDFlash2TopKParts * g.selector_top_k * sizeof(float));
+    bytes += reserve(static_cast<size_t>(d1) * cuda_ops::kDFlash2TopKParts * g.selector_top_k * sizeof(int32_t));
+    if (g.vocab > kDFlash2ShortlistCap) {
+        bytes += reserve(static_cast<size_t>(kDFlash2ShortlistCap) * sizeof(int32_t));      // d_shortlist_ids_
+    }
     return bytes;
 }
 
 class CudaDFlash2 final : public DraftProvider {
 public:
     CudaDFlash2(CudaContext& ctx, DFlash2Weights weights, const CudaModelWeights& target);
-    ~CudaDFlash2() override { release_prefill_observed(); }
+    ~CudaDFlash2() override;
 
     int proposal_capacity() const override { return g().width - 1; }
     int window_size() const override { return g().window; }
@@ -98,12 +133,14 @@ private:
     int feature_width() const { return static_cast<int>(g().target_layers.size()) * g().hidden; }
     int conv_width() const { return 2 * g().convolution_taps * (g().hidden / g().convolution_group); }
     Tensor upload(CudaContext&, const HostTensor&, DType, bool compact_q4 = false);
-    void append_kv(CudaContext&, const DraftLayer&, float* q, float* k, const float* v,
-                   const Tensor& key, const Tensor& value, int rows, int cache_pos, int rope_pos) const;
     void prepare_proposal_conv(CudaContext&, const DraftProjection&, Tensor& x, Tensor& normalized,
                                Tensor& conv, Tensor& delta) const;
     void finish_proposal_conv(CudaContext&, const DraftProjection&, const Tensor& source,
                               const Tensor& delta, Tensor& residual) const;
+    void emit_propose_body(CudaContext& ctx, int limit, bool embed_anchor_on_gpu,
+                           bool gpu_select, bool use_shortlist, Tensor& logits) const;
+    void note_shortlist_tokens(std::span<const int32_t> tokens);
+    void flush_shortlist_updates(cudaStream_t stream);
 
     DFlash2Weights weights_;
     const CudaModelWeights& target_;
@@ -112,6 +149,33 @@ private:
     Tensor prefill_observed_;
     void* prefill_observed_ptr_ = nullptr;
     std::vector<DraftLayer> layers_;
+
+    // Ring-native + CUDA Graph persistent state
+    int ring_cap_ = 0;
+    Tensor mask_embed_, d_meta_, d_out_ids_;
+    Tensor d_x_, d_norm_, d_conv_, d_delta_, d_q_, d_k_, d_v_, d_out_, d_gate_, d_up_;
+    Tensor d_attn_part_, d_projected_, d_top_ids_, d_top_vals_, d_topk_part_vals_, d_topk_part_ids_;
+    int32_t* h_meta_ = nullptr;
+    int32_t* h_out_ids_ = nullptr;
+    Tensor d_shortlist_ids_;
+    int32_t* h_shortlist_ = nullptr;
+    std::vector<uint8_t> shortlist_in_set_;
+    int shortlist_len_ = 0;
+    size_t shortlist_dyn_cursor_ = 0;
+    int shortlist_dirty_lo_ = 0;
+    int shortlist_dirty_hi_ = 0;
+    void* pred_mapped_host_ = nullptr;
+    void* succ_mapped_host_ = nullptr;
+    const uint16_t* pred_dev_ = nullptr;
+    const uint16_t* succ_dev_ = nullptr;
+    bool mask_cached_ = false;
+    bool graph_failed_ = false;
+    CudaGraphExec propose_graph_;
+    size_t graph_scratch_offset_ = 0;
+    int graph_limit_ = 0;
+    bool graph_embed_on_gpu_ = false;
+    bool graph_shortlist_ = false;
+
     int frontier_ = 0;
     int ring_start_ = 0;
     int observed_position_ = 0;
@@ -119,6 +183,16 @@ private:
     int skipped_rows_ = 0;
     std::vector<int32_t> committed_tokens_;
 };
+
+CudaDFlash2::~CudaDFlash2() {
+    propose_graph_.reset();
+    release_prefill_observed();
+    if (h_meta_) { (void)cuda_host_free(h_meta_); h_meta_ = nullptr; }
+    if (h_out_ids_) { (void)cuda_host_free(h_out_ids_); h_out_ids_ = nullptr; }
+    if (h_shortlist_) { (void)cuda_host_free(h_shortlist_); h_shortlist_ = nullptr; }
+    if (pred_mapped_host_) { (void)cuda_host_free(pred_mapped_host_); pred_mapped_host_ = nullptr; }
+    if (succ_mapped_host_) { (void)cuda_host_free(succ_mapped_host_); succ_mapped_host_ = nullptr; }
+}
 
 CudaDFlash2::CudaDFlash2(CudaContext& ctx, DFlash2Weights weights, const CudaModelWeights& target)
     : weights_(std::move(weights)), target_(target) {
@@ -128,7 +202,8 @@ CudaDFlash2::CudaDFlash2(CudaContext& ctx, DFlash2Weights weights, const CudaMod
         *std::max_element(g().target_layers.begin(), g().target_layers.end()) >= config.num_layers - 1)
         throw std::invalid_argument("DFlash 2 checkpoint geometry is incompatible with the target");
 
-    const std::vector<int64_t> ring_shape{g().window, kv_width()};
+    ring_cap_ = ring_capacity_for(g());
+    const std::vector<int64_t> ring_shape{ring_cap_, kv_width()};
     const std::vector<int64_t> feature_shape{g().width, feature_width()};
     arena_.init(device_storage_bytes(weights_));
     observed_ = arena_.alloc_tensor(feature_shape, DType::F32);
@@ -146,6 +221,92 @@ CudaDFlash2::CudaDFlash2(CudaContext& ctx, DFlash2Weights weights, const CudaMod
             upload(ctx, layer.k, DType::BF16, false), upload(ctx, layer.v, DType::BF16, false), upload(ctx, layer.q_norm, DType::F32),
             upload(ctx, layer.k_norm, DType::F32), upload(ctx, layer.gate, DType::BF16, true), upload(ctx, layer.up, DType::BF16, true),
             arena_.alloc_tensor(ring_shape, DType::BF16), arena_.alloc_tensor(ring_shape, DType::BF16)});
+    }
+
+    const int rows = g().width;
+    const int d1 = std::max(1, g().width - 1);
+    mask_embed_ = arena_.alloc_tensor({g().hidden}, DType::F32);
+    d_meta_ = arena_.alloc_tensor({4}, DType::I32);
+    d_out_ids_ = arena_.alloc_tensor({d1}, DType::I32);
+    d_x_ = arena_.alloc_tensor({rows, g().hidden}, DType::F32);
+    d_norm_ = arena_.alloc_tensor({rows, g().hidden}, DType::F32);
+    d_conv_ = arena_.alloc_tensor({rows, g().hidden}, DType::F32);
+    d_out_ = arena_.alloc_tensor({rows, g().hidden}, DType::F32);
+    d_delta_ = arena_.alloc_tensor({rows, conv_width()}, DType::F32);
+    d_q_ = arena_.alloc_tensor({rows, g().hidden}, DType::F32);
+    d_k_ = arena_.alloc_tensor({rows, kv_width()}, DType::F32);
+    d_v_ = arena_.alloc_tensor({rows, kv_width()}, DType::F32);
+    d_gate_ = arena_.alloc_tensor({rows, g().intermediate}, DType::F32);
+    d_up_ = arena_.alloc_tensor({rows, g().intermediate}, DType::F32);
+    d_attn_part_ = arena_.alloc_tensor(
+        {static_cast<int64_t>(cuda_ops::dflash2_ring_attn_scratch_floats(rows, g().query_heads, g().head_dim))},
+        DType::F32);
+    d_projected_ = arena_.alloc_tensor({d1, g().selector_rank}, DType::F32);
+    d_top_ids_ = arena_.alloc_tensor({d1, g().selector_top_k}, DType::I32);
+    d_top_vals_ = arena_.alloc_tensor({d1, g().selector_top_k}, DType::F32);
+    d_topk_part_vals_ = arena_.alloc_tensor({d1, cuda_ops::kDFlash2TopKParts, g().selector_top_k}, DType::F32);
+    d_topk_part_ids_ = arena_.alloc_tensor({d1, cuda_ops::kDFlash2TopKParts, g().selector_top_k}, DType::I32);
+
+    const auto& head_w = target_.lm_head();
+    const bool head_indexed_ok = !head_w.hadamard_block && g().hidden % 256 == 0 &&
+        (head_w.dtype == DType::Q6_A || head_w.dtype == DType::Q8_A || head_w.dtype == DType::Q4_A ||
+         head_w.dtype == DType::Q6_K || head_w.dtype == DType::Q4_K || head_w.dtype == DType::Q8_0 ||
+         head_w.dtype == DType::Q4_0);
+    if (g().vocab > kDFlash2ShortlistCap && head_indexed_ok) {
+        d_shortlist_ids_ = arena_.alloc_tensor({kDFlash2ShortlistCap}, DType::I32);
+        void* hs = nullptr;
+        if (cuda_host_alloc(&hs, static_cast<size_t>(kDFlash2ShortlistCap) * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess) {
+            h_shortlist_ = static_cast<int32_t*>(hs);
+            shortlist_len_ = kDFlash2ShortlistCap;
+            shortlist_in_set_.assign(static_cast<size_t>(g().vocab), 0);
+            for (int i = 0; i < shortlist_len_; ++i) {
+                h_shortlist_[i] = i;
+                shortlist_in_set_[static_cast<size_t>(i)] = 1;
+            }
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                d_shortlist_ids_.ptr(), h_shortlist_,
+                static_cast<size_t>(shortlist_len_) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, ctx.stream()));
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+
+    void* hm = nullptr;
+    void* ho = nullptr;
+    if (cuda_host_alloc(&hm, 4 * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess) {
+        h_meta_ = static_cast<int32_t*>(hm);
+    } else {
+        (void)cudaGetLastError();
+    }
+    if (cuda_host_alloc(&ho, static_cast<size_t>(d1) * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess) {
+        h_out_ids_ = static_cast<int32_t*>(ho);
+    } else {
+        (void)cudaGetLastError();
+    }
+
+    // Zero-VRAM mapped host memory for BF16 selector codebooks (only ~15 KB read per draft step).
+    const size_t cb_bytes = weights_.predecessor_codebook.bytes().size();
+    if (cb_bytes > 0 && cb_bytes == weights_.successor_codebook.bytes().size()) {
+        void* pm = nullptr;
+        void* sm = nullptr;
+        void* pd = nullptr;
+        void* sd = nullptr;
+        if (cuda_host_alloc(&pm, cb_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+            cuda_host_alloc(&sm, cb_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+            cudaHostGetDevicePointer(&pd, pm, 0) == cudaSuccess &&
+            cudaHostGetDevicePointer(&sd, sm, 0) == cudaSuccess) {
+            std::memcpy(pm, weights_.predecessor_codebook.bytes().data(), cb_bytes);
+            std::memcpy(sm, weights_.successor_codebook.bytes().data(), cb_bytes);
+            pred_mapped_host_ = pm;
+            succ_mapped_host_ = sm;
+            pred_dev_ = static_cast<const uint16_t*>(pd);
+            succ_dev_ = static_cast<const uint16_t*>(sd);
+        } else {
+            (void)cudaGetLastError();
+            if (pm) (void)cuda_host_free(pm);
+            if (sm) (void)cuda_host_free(sm);
+        }
     }
 }
 
@@ -223,18 +384,51 @@ bool CudaDFlash2::rewind_to(std::span<const int32_t> prefix_tokens) {
         committed_tokens_.resize(static_cast<size_t>(p));
         return true;
     }
-    // Soft-reanchor at the target prefix without invalidating target KV cache:
-    // new suffix + generated tokens will refill the 2048-token sliding window.
     frontier_ = p;
     ring_start_ = p;
     committed_tokens_.assign(prefix_tokens.begin(), prefix_tokens.end());
     return false;
 }
 
+void CudaDFlash2::note_shortlist_tokens(std::span<const int32_t> tokens) {
+    if (!h_shortlist_ || shortlist_len_ <= kDFlash2ShortlistBase) return;
+    const int vocab = g().vocab;
+    for (const int32_t tok : tokens) {
+        if (tok < kDFlash2ShortlistBase || tok >= vocab) continue;
+        if (shortlist_in_set_[static_cast<size_t>(tok)]) continue;
+        const int slot = kDFlash2ShortlistBase + static_cast<int>(shortlist_dyn_cursor_ % kDFlash2ShortlistDyn);
+        ++shortlist_dyn_cursor_;
+        const int32_t prev = h_shortlist_[slot];
+        if (prev >= 0 && prev < vocab) shortlist_in_set_[static_cast<size_t>(prev)] = 0;
+        h_shortlist_[slot] = tok;
+        shortlist_in_set_[static_cast<size_t>(tok)] = 1;
+        if (shortlist_dirty_lo_ >= shortlist_dirty_hi_) {
+            shortlist_dirty_lo_ = slot;
+            shortlist_dirty_hi_ = slot + 1;
+        } else {
+            shortlist_dirty_lo_ = std::min(shortlist_dirty_lo_, slot);
+            shortlist_dirty_hi_ = std::max(shortlist_dirty_hi_, slot + 1);
+        }
+    }
+}
+
+void CudaDFlash2::flush_shortlist_updates(cudaStream_t stream) {
+    if (!h_shortlist_ || shortlist_dirty_lo_ >= shortlist_dirty_hi_) return;
+    const int count = shortlist_dirty_hi_ - shortlist_dirty_lo_;
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+        d_shortlist_ids_.ptr<int32_t>() + shortlist_dirty_lo_,
+        h_shortlist_ + shortlist_dirty_lo_,
+        static_cast<size_t>(count) * sizeof(int32_t),
+        cudaMemcpyHostToDevice, stream));
+    shortlist_dirty_lo_ = 0;
+    shortlist_dirty_hi_ = 0;
+}
+
 void CudaDFlash2::skip_prefill(int position, int rows, std::span<const int32_t> tokens) {
     if (position != frontier_ || rows <= 0)
         throw std::logic_error("DFlash 2 skip_prefill is not at the draft frontier");
     release_prefill_observed();
+    note_shortlist_tokens(tokens);
     frontier_ += rows;
     ring_start_ = frontier_;
     observed_rows_ = 0;
@@ -263,16 +457,6 @@ DraftObservation CudaDFlash2::observe(CudaContext&, int position, int rows) {
     return {g().target_layers, prefill_observed_, skipped_rows_};
 }
 
-void CudaDFlash2::append_kv(CudaContext& ctx, const DraftLayer& layer, float* q, float* k, const float* v,
-                           const Tensor& key, const Tensor& value, int rows, int cache_pos, int rope_pos) const {
-    cuda_ops::CudaMultimodalRope rope{};
-    rope.offset = rope_pos - cache_pos;
-    cuda_ops::batched_qk_norm_rope_kv_append_f32(q, k, v, q ? layer.q_norm.ptr<float>() : nullptr,
-        layer.k_norm.ptr<float>(), key.ptr(), value.ptr(), rows, q ? g().query_heads : 0, g().kv_heads, g().head_dim,
-        g().head_dim, cache_pos, static_cast<int>(key.shape[0]), g().rope_theta, g().rms_eps, true, ctx.stream(),
-        0, 0, 0, nullptr, DType::BF16, {}, false, nullptr, rope);
-}
-
 void CudaDFlash2::commit(CudaContext& ctx, int position, int rows, std::span<const int32_t> tokens) {
     if (position != frontier_ || position != observed_position_ || rows <= skipped_rows_ || rows > observed_rows_)
         throw std::logic_error("DFlash 2 commit is outside the observed target prefix");
@@ -297,14 +481,12 @@ void CudaDFlash2::commit(CudaContext& ctx, int position, int rows, std::span<con
             dispatch_linear(ctx, norm.ptr<float>(), layer.k, key.ptr<float>(), count, kv, hidden, true);
             dispatch_linear(ctx, norm.ptr<float>(), layer.v, value.ptr<float>(), count, kv, hidden, true);
         }
-        for (int done = 0; done < count;) {
-            const int index = (first + done) % g().window;
-            const int n = std::min(g().window - index, count - done);
-            const size_t offset = static_cast<size_t>(done) * kv;
-            append_kv(ctx, layer, nullptr, key.ptr<float>() + offset, value.ptr<float>() + offset,
-                      layer.key_ring, layer.value_ring, n, index, first + done);
-            done += n;
-        }
+        cuda_ops::dflash2_ring_qk_append_f32(
+            nullptr, key.ptr<float>(), value.ptr<float>(),
+            nullptr, layer.k_norm.ptr<float>(),
+            layer.key_ring.ptr(), layer.value_ring.ptr(),
+            count, g().query_heads, g().kv_heads, g().head_dim, ring_cap_,
+            nullptr, first, g().rope_theta, g().rms_eps, ctx.stream());
     }
     if (prefill_observed_ptr_) {
         FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
@@ -312,6 +494,7 @@ void CudaDFlash2::commit(CudaContext& ctx, int position, int rows, std::span<con
     }
     frontier_ += rows;
     ring_start_ = std::max(ring_start_, frontier_ - g().window);
+    note_shortlist_tokens(tokens);
     if (!tokens.empty() && static_cast<int>(tokens.size()) == rows &&
         static_cast<int>(committed_tokens_.size()) == position) {
         committed_tokens_.insert(committed_tokens_.end(), tokens.begin(), tokens.end());
@@ -339,47 +522,20 @@ void CudaDFlash2::finish_proposal_conv(CudaContext& ctx, const DraftProjection& 
         g().convolution_taps, conv_width(), ctx.stream());
 }
 
-std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, int position, int limit,
-                                           float temperature, std::mt19937_64& rng) {
-    if (position != frontier_ || limit < 1 || limit >= g().width || anchor < 0 || anchor >= g().vocab)
-        throw std::invalid_argument("Invalid DFlash 2 proposal frontier, width, or anchor");
-    auto rewind = ctx.scratch_arena().scoped_rewind();
+void CudaDFlash2::emit_propose_body(CudaContext& ctx, int limit, bool embed_anchor_on_gpu,
+                                    bool gpu_select, bool use_shortlist, Tensor& logits) const {
     const auto stream = ctx.stream();
     const int rows = g().width, hidden = g().hidden, kv = kv_width();
-    const int visible = std::max(0, std::min(position - ring_start_, g().window));
-    const int first = position - visible;
-    std::vector<int32_t> ids(rows, g().mask_id);
-    ids[0] = anchor;
-    auto x = cuda_scratch(ctx, {rows, hidden});
-    if (!target_.upload_token_rows(ctx, ids, x.ptr<float>(), 1.0f)) {
-        auto device_ids = cuda_scratch(ctx, {rows}, DType::I32);
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(device_ids.ptr(), ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        cuda_ops::embed_lookup_f32(target_.embeddings().ptr(), target_.embeddings().dtype,
-            device_ids.ptr<int32_t>(), x.ptr<float>(), rows, hidden, g().vocab, stream);
-    }
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(g().head_dim));
+    Tensor x = d_x_, normalized = d_norm_, conv = d_conv_, delta = d_delta_;
+    Tensor q = d_q_, k = d_k_, v = d_v_, out = d_out_, gate = d_gate_, up = d_up_;
 
-    auto normalized = cuda_scratch(ctx, {rows, hidden});
-    auto conv = cuda_scratch(ctx, {rows, hidden});
-    auto delta = cuda_scratch(ctx, {rows, conv_width()});
-    auto q = cuda_scratch(ctx, {rows, hidden});
-    auto k = cuda_scratch(ctx, {rows, kv});
-    auto v = cuda_scratch(ctx, {rows, kv});
-    auto keys = cuda_scratch(ctx, {visible + rows, kv}, DType::BF16);
-    auto values = cuda_scratch(ctx, {visible + rows, kv}, DType::BF16);
-    auto out = cuda_scratch(ctx, {rows, hidden});
-    auto gate = cuda_scratch(ctx, {rows, g().intermediate});
-    auto up = cuda_scratch(ctx, {rows, g().intermediate});
-    const auto copy_ring = [&](const Tensor& ring, Tensor& dst) {
-        for (int done = 0; done < visible;) {
-            const int src = (first + done) % g().window;
-            const int n = std::min(g().window - src, visible - done);
-            const size_t row_bytes = static_cast<size_t>(kv) * sizeof(uint16_t);
-            const auto* from = ring.ptr<uint8_t>() + static_cast<size_t>(src) * row_bytes;
-            auto* to = dst.ptr<uint8_t>() + static_cast<size_t>(done) * row_bytes;
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(to, from, static_cast<size_t>(n) * row_bytes, cudaMemcpyDeviceToDevice, stream));
-            done += n;
-        }
-    };
+    cuda_ops::PdlScope pdl(true, /*first_plain=*/true);
+    if (embed_anchor_on_gpu) {
+        cuda_ops::embed_lookup_f32(target_.embeddings().ptr(), target_.embeddings().dtype,
+            d_meta_.ptr<int32_t>(), x.ptr<float>(), 1, hidden, g().vocab, stream);
+    }
+    cuda_ops::dflash2_fill_mask_rows_f32(mask_embed_.ptr<float>(), x.ptr<float>(), rows, hidden, stream);
 
     for (const auto& layer : layers_) {
         prepare_proposal_conv(ctx, layer.attention, x, normalized, conv, delta);
@@ -393,12 +549,17 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
             dispatch_linear(ctx, conv.ptr<float>(), layer.k, k.ptr<float>(), rows, kv, hidden, true);
             dispatch_linear(ctx, conv.ptr<float>(), layer.v, v.ptr<float>(), rows, kv, hidden, true);
         }
-        copy_ring(layer.key_ring, keys);
-        copy_ring(layer.value_ring, values);
-        append_kv(ctx, layer, q.ptr<float>(), k.ptr<float>(), v.ptr<float>(), keys, values, rows, visible, position);
-        cuda_ops::gqa_prefill_causal_f32(q.ptr<float>(), keys.ptr(), values.ptr(), conv.ptr<float>(), rows,
-            g().query_heads, g().kv_heads, g().head_dim, visible, visible + rows, 1.0f / std::sqrt(static_cast<float>(g().head_dim)),
-            stream, 0, DType::BF16, {}, g().window, g().causal);
+        cuda_ops::dflash2_ring_qk_append_f32(
+            q.ptr<float>(), k.ptr<float>(), v.ptr<float>(),
+            layer.q_norm.ptr<float>(), layer.k_norm.ptr<float>(),
+            layer.key_ring.ptr(), layer.value_ring.ptr(),
+            rows, g().query_heads, g().kv_heads, g().head_dim, ring_cap_,
+            d_meta_.ptr<int32_t>() + 1, 0, g().rope_theta, g().rms_eps, stream);
+        cuda_ops::dflash2_ring_attn_splitk_f32(
+            q.ptr<float>(), layer.key_ring.ptr(), layer.value_ring.ptr(),
+            conv.ptr<float>(), d_attn_part_.ptr<float>(),
+            rows, g().query_heads, g().kv_heads, g().head_dim,
+            ring_cap_, g().window, g().causal, attn_scale, d_meta_.ptr<int32_t>(), stream);
         dispatch_linear(ctx, conv.ptr<float>(), layer.attention.out, out.ptr<float>(), rows, hidden, hidden, true);
         finish_proposal_conv(ctx, layer.attention, out, delta, x);
 
@@ -411,18 +572,229 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
             dispatch_linear(ctx, conv.ptr<float>(), layer.gate, gate.ptr<float>(), rows, g().intermediate, hidden, true);
             dispatch_linear(ctx, conv.ptr<float>(), layer.up, up.ptr<float>(), rows, g().intermediate, hidden, true);
         }
-        cuda_ops::swiglu_f32(gate.ptr<float>(), up.ptr<float>(), gate.ptr<float>(), static_cast<int64_t>(rows) * g().intermediate, stream);
+        cuda_ops::swiglu_f32(gate.ptr<float>(), up.ptr<float>(), gate.ptr<float>(),
+                             static_cast<int64_t>(rows) * g().intermediate, stream);
         dispatch_linear(ctx, gate.ptr<float>(), layer.mlp.out, out.ptr<float>(), rows, hidden, g().intermediate, true);
         finish_proposal_conv(ctx, layer.mlp, out, delta, x);
     }
 
+    cuda_ops::rmsnorm_f32(x.ptr<float>() + hidden, output_norm_.ptr<float>(), normalized.ptr<float>(),
+                         limit, hidden, g().rms_eps, stream);
+    dispatch_linear(ctx, normalized.ptr<float>(), selector_projection_, d_projected_.ptr<float>(),
+                    limit, g().selector_rank, hidden, true);
+    if (use_shortlist) {
+        auto head_rewind = ctx.scratch_arena().scoped_rewind();
+        void* norm_q8 = ctx.scratch_arena().alloc(static_cast<size_t>(limit) * row_nbytes(DType::Q8_1, hidden));
+        cuda_ops::quantize_x_q8_1(normalized.ptr<float>(), nullptr, nullptr, nullptr, norm_q8, limit, hidden, 0.0f, stream);
+        if (!cuda_ops::gemv_batched_q8_1_indexed(norm_q8, target_.lm_head().ptr(), target_.lm_head().dtype,
+                                                 d_shortlist_ids_.ptr<int32_t>(), logits.ptr<float>(),
+                                                 limit, shortlist_len_, hidden, stream)) {
+            throw std::logic_error("gemv_batched_q8_1_indexed declined shortlisted draft LM head");
+        }
+        cuda_ops::dflash2_topk_batch_f32(
+            logits.ptr<float>(), limit, shortlist_len_, g().selector_top_k,
+            d_top_vals_.ptr<float>(), d_top_ids_.ptr<int32_t>(),
+            d_topk_part_vals_.ptr<float>(), d_topk_part_ids_.ptr<int32_t>(),
+            stream, d_shortlist_ids_.ptr<int32_t>());
+    } else {
+        dispatch_linear(ctx, normalized.ptr<float>(), target_.lm_head(), logits.ptr<float>(), limit, g().vocab, hidden, true);
+        cuda_ops::dflash2_topk_batch_f32(
+            logits.ptr<float>(), limit, g().vocab, g().selector_top_k,
+            d_top_vals_.ptr<float>(), d_top_ids_.ptr<int32_t>(),
+            d_topk_part_vals_.ptr<float>(), d_topk_part_ids_.ptr<int32_t>(), stream);
+    }
+    if (gpu_select) {
+        cuda_ops::dflash2_candidate_path_greedy_f32(
+            d_top_ids_.ptr<int32_t>(), d_top_vals_.ptr<float>(), d_projected_.ptr<float>(),
+            pred_dev_, succ_dev_, d_meta_.ptr<int32_t>(), limit, g().selector_top_k, g().selector_rank,
+            d_out_ids_.ptr<int32_t>(), stream);
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+            h_out_ids_, d_out_ids_.ptr(), static_cast<size_t>(limit) * sizeof(int32_t),
+            cudaMemcpyDeviceToHost, stream));
+    }
+}
+
+std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, int position, int limit,
+                                           float temperature, std::mt19937_64& rng) {
+    if (position != frontier_ || limit < 1 || limit >= g().width || anchor < 0 || anchor >= g().vocab)
+        throw std::invalid_argument("Invalid DFlash 2 proposal frontier, width, or anchor");
+    auto rewind = ctx.scratch_arena().scoped_rewind();
+    const auto stream = ctx.stream();
+    const int hidden = g().hidden;
+
+    // Cache the constant mask_id embedding row on GPU once.
+    if (!mask_cached_) {
+        const int32_t mask_id = g().mask_id;
+        if (!target_.upload_token_rows(ctx, std::span<const int32_t>(&mask_id, 1), mask_embed_.ptr<float>(), 1.0f)) {
+            auto dev_mask = cuda_scratch(ctx, {1}, DType::I32);
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev_mask.ptr(), &mask_id, sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, stream));
+            cuda_ops::embed_lookup_f32(target_.embeddings().ptr(), target_.embeddings().dtype,
+                dev_mask.ptr<int32_t>(), mask_embed_.ptr<float>(), 1, hidden, g().vocab, stream);
+        }
+        mask_cached_ = true;
+    }
+
+    const bool fast_ring_ok = (g().head_dim == 128 && g().selector_top_k <= 32);
+    const bool gpu_select = fast_ring_ok && (temperature == 0.0f) && pred_dev_ && succ_dev_ && h_meta_ && h_out_ids_;
+    const bool use_shortlist = fast_ring_ok && (shortlist_len_ > 0) && d_shortlist_ids_.data;
+
+    if (fast_ring_ok) {
+        if (use_shortlist) {
+            note_shortlist_tokens(std::span<const int32_t>(&anchor, 1));
+            flush_shortlist_updates(stream);
+        }
+        const int32_t meta_vals[3] = {anchor, position, ring_start_};
+        if (h_meta_) {
+            h_meta_[0] = meta_vals[0];
+            h_meta_[1] = meta_vals[1];
+            h_meta_[2] = meta_vals[2];
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_meta_.ptr(), h_meta_, 3 * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, stream));
+        } else {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_meta_.ptr(), meta_vals, 3 * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, stream));
+        }
+        const bool uploaded_anchor = target_.upload_token_rows(
+            ctx, std::span<const int32_t>(&anchor, 1), d_x_.ptr<float>(), 1.0f);
+        const bool embed_anchor_on_gpu = !uploaded_anchor;
+
+        const size_t scratch_off = ctx.scratch_arena().used();
+        auto logits = cuda_scratch(ctx, {limit, use_shortlist ? shortlist_len_ : g().vocab});
+
+        if (gpu_select && !graph_failed_) {
+            const bool key_match = propose_graph_.valid() &&
+                graph_scratch_offset_ == scratch_off &&
+                graph_limit_ == limit &&
+                graph_embed_on_gpu_ == embed_anchor_on_gpu &&
+                graph_shortlist_ == use_shortlist;
+            if (!key_match) {
+                propose_graph_.reset();
+                try {
+                    propose_graph_.capture(stream, [&]() {
+                        emit_propose_body(ctx, limit, embed_anchor_on_gpu, /*gpu_select=*/true, use_shortlist, logits);
+                    });
+                    graph_scratch_offset_ = scratch_off;
+                    graph_limit_ = limit;
+                    graph_embed_on_gpu_ = embed_anchor_on_gpu;
+                    graph_shortlist_ = use_shortlist;
+                } catch (...) {
+                    propose_graph_.reset();
+                    graph_failed_ = true;
+                }
+            }
+            if (propose_graph_.valid()) {
+                propose_graph_.launch(stream);
+                FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<DraftToken> result;
+                result.reserve(static_cast<size_t>(limit));
+                for (int i = 0; i < limit; ++i) {
+                    const int32_t id = h_out_ids_[i];
+                    if (id < 0 || id >= g().vocab)
+                        throw std::runtime_error("DFlash 2 GPU path produced an invalid candidate ID");
+                    result.push_back({id, {{1.0, id}}});
+                }
+                return result;
+            }
+        }
+
+        emit_propose_body(ctx, limit, embed_anchor_on_gpu, gpu_select, use_shortlist, logits);
+        if (gpu_select) {
+            FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<DraftToken> result;
+            result.reserve(static_cast<size_t>(limit));
+            for (int i = 0; i < limit; ++i) {
+                const int32_t id = h_out_ids_[i];
+                if (id < 0 || id >= g().vocab)
+                    throw std::runtime_error("DFlash 2 GPU path produced an invalid candidate ID");
+                result.push_back({id, {{1.0, id}}});
+            }
+            return result;
+        }
+        const auto ids_view = d_top_ids_.slice_dim0(0, limit);
+        const auto vals_view = d_top_vals_.slice_dim0(0, limit);
+        const auto proj_view = d_projected_.slice_dim0(0, limit);
+        const auto host_ids = ctx.download(ids_view);
+        const auto host_values = ctx.download(vals_view);
+        const auto host_projected = ctx.download(proj_view);
+        return select_dflash2_path(weights_, {{host_ids.data<int32_t>(), static_cast<size_t>(ids_view.numel())},
+            {host_values.data<float>(), static_cast<size_t>(vals_view.numel())},
+            {host_projected.data<float>(), static_cast<size_t>(proj_view.numel())}}, anchor, temperature, rng);
+    }
+
+    // Fallback for non-128 head_dim or selector_top_k > 32.
+    const int rows = g().width, kv = kv_width();
+    const int visible = std::max(0, std::min(position - ring_start_, g().window));
+    const int first = position - visible;
+    std::vector<int32_t> ids(rows, g().mask_id);
+    ids[0] = anchor;
+    auto x = cuda_scratch(ctx, {rows, hidden});
+    if (!target_.upload_token_rows(ctx, ids, x.ptr<float>(), 1.0f)) {
+        auto device_ids = cuda_scratch(ctx, {rows}, DType::I32);
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(device_ids.ptr(), ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        cuda_ops::embed_lookup_f32(target_.embeddings().ptr(), target_.embeddings().dtype,
+            device_ids.ptr<int32_t>(), x.ptr<float>(), rows, hidden, g().vocab, stream);
+    }
+    auto normalized = cuda_scratch(ctx, {rows, hidden});
+    auto conv = cuda_scratch(ctx, {rows, hidden});
+    auto delta = cuda_scratch(ctx, {rows, conv_width()});
+    auto q = cuda_scratch(ctx, {rows, hidden});
+    auto k = cuda_scratch(ctx, {rows, kv});
+    auto v = cuda_scratch(ctx, {rows, kv});
+    auto keys = cuda_scratch(ctx, {visible + rows, kv}, DType::BF16);
+    auto values = cuda_scratch(ctx, {visible + rows, kv}, DType::BF16);
+    auto out = cuda_scratch(ctx, {rows, hidden});
+    auto gate = cuda_scratch(ctx, {rows, g().intermediate});
+    auto up = cuda_scratch(ctx, {rows, g().intermediate});
+    const auto copy_ring = [&](const Tensor& ring, Tensor& dst) {
+        for (int done = 0; done < visible;) {
+            const int src = (first + done) % ring_cap_;
+            const int n = std::min(ring_cap_ - src, visible - done);
+            const size_t row_bytes = static_cast<size_t>(kv) * sizeof(uint16_t);
+            const auto* from = ring.ptr<uint8_t>() + static_cast<size_t>(src) * row_bytes;
+            auto* to = dst.ptr<uint8_t>() + static_cast<size_t>(done) * row_bytes;
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(to, from, static_cast<size_t>(n) * row_bytes, cudaMemcpyDeviceToDevice, stream));
+            done += n;
+        }
+    };
+    for (const auto& layer : layers_) {
+        prepare_proposal_conv(ctx, layer.attention, x, normalized, conv, delta);
+        const SharedLinearTarget qkv_targets[] = {{&layer.q, q.ptr<float>()}, {&layer.k, k.ptr<float>()}, {&layer.v, v.ptr<float>()}};
+        if (!dispatch_shared_q8_1_linears(ctx, conv.ptr<float>(), rows, hidden, qkv_targets, true, true)) {
+            dispatch_linear(ctx, conv.ptr<float>(), layer.q, q.ptr<float>(), rows, hidden, hidden, true);
+            dispatch_linear(ctx, conv.ptr<float>(), layer.k, k.ptr<float>(), rows, kv, hidden, true);
+            dispatch_linear(ctx, conv.ptr<float>(), layer.v, v.ptr<float>(), rows, kv, hidden, true);
+        }
+        copy_ring(layer.key_ring, keys);
+        copy_ring(layer.value_ring, values);
+        cuda_ops::CudaMultimodalRope rope{};
+        rope.offset = position - visible;
+        cuda_ops::batched_qk_norm_rope_kv_append_f32(q.ptr<float>(), k.ptr<float>(), v.ptr<float>(),
+            layer.q_norm.ptr<float>(), layer.k_norm.ptr<float>(), keys.ptr(), values.ptr(), rows,
+            g().query_heads, g().kv_heads, g().head_dim, g().head_dim, visible, static_cast<int>(keys.shape[0]),
+            g().rope_theta, g().rms_eps, true, stream, 0, 0, 0, nullptr, DType::BF16, {}, false, nullptr, rope);
+        cuda_ops::gqa_prefill_causal_f32(q.ptr<float>(), keys.ptr(), values.ptr(), conv.ptr<float>(), rows,
+            g().query_heads, g().kv_heads, g().head_dim, visible, visible + rows,
+            1.0f / std::sqrt(static_cast<float>(g().head_dim)), stream, 0, DType::BF16, {}, g().window, g().causal);
+        dispatch_linear(ctx, conv.ptr<float>(), layer.attention.out, out.ptr<float>(), rows, hidden, hidden, true);
+        finish_proposal_conv(ctx, layer.attention, out, delta, x);
+
+        prepare_proposal_conv(ctx, layer.mlp, x, normalized, conv, delta);
+        const SharedLinearTarget gate_up_targets[] = {{&layer.gate, gate.ptr<float>()}, {&layer.up, up.ptr<float>()}};
+        if (!dispatch_shared_q8_1_linears(ctx, conv.ptr<float>(), rows, hidden, gate_up_targets, true, true)) {
+            dispatch_linear(ctx, conv.ptr<float>(), layer.gate, gate.ptr<float>(), rows, g().intermediate, hidden, true);
+            dispatch_linear(ctx, conv.ptr<float>(), layer.up, up.ptr<float>(), rows, g().intermediate, hidden, true);
+        }
+        cuda_ops::swiglu_f32(gate.ptr<float>(), up.ptr<float>(), gate.ptr<float>(), static_cast<int64_t>(rows) * g().intermediate, stream);
+        dispatch_linear(ctx, gate.ptr<float>(), layer.mlp.out, out.ptr<float>(), rows, hidden, g().intermediate, true);
+        finish_proposal_conv(ctx, layer.mlp, out, delta, x);
+    }
     auto logits = cuda_scratch(ctx, {limit, g().vocab});
     auto projected = cuda_scratch(ctx, {limit, g().selector_rank});
     auto top_ids = cuda_scratch(ctx, {limit, g().selector_top_k}, DType::I32);
     auto top_values = cuda_scratch(ctx, {limit, g().selector_top_k});
     void* top_scratch = ctx.scratch_arena().alloc(cuda_ops::kTopKScratchBytes);
-    cuda_ops::rmsnorm_f32(x.ptr<float>() + hidden, output_norm_.ptr<float>(), normalized.ptr<float>(),
-                         limit, hidden, g().rms_eps, stream);
+    cuda_ops::rmsnorm_f32(x.ptr<float>() + hidden, output_norm_.ptr<float>(), normalized.ptr<float>(), limit, hidden, g().rms_eps, stream);
     dispatch_linear(ctx, normalized.ptr<float>(), target_.lm_head(), logits.ptr<float>(), limit, g().vocab, hidden, true);
     dispatch_linear(ctx, normalized.ptr<float>(), selector_projection_, projected.ptr<float>(), limit, g().selector_rank, hidden, true);
     for (int row = 0; row < limit; ++row) {
@@ -430,7 +802,6 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
         cuda_ops::topk_f32(logits.ptr<float>() + static_cast<size_t>(row) * g().vocab, g().vocab,
             g().selector_top_k, top_values.ptr<float>() + offset, top_ids.ptr<int32_t>() + offset, stream, top_scratch);
     }
-
     const auto host_ids = ctx.download(top_ids);
     const auto host_values = ctx.download(top_values);
     const auto host_projected = ctx.download(projected);

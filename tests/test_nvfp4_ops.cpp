@@ -7,6 +7,7 @@
 #include "fusionrt/cuda_kernels.h"
 #include "fusionrt/tensor.h"
 #include "../src/cuda/matmul/moe_router_fast.cuh"
+#include "../src/cuda/sequence/dflash2_kernels.cuh"
 #ifdef FUSIONRT_NVFP4_SM120
 #include "../src/cuda/matmul/nvfp4_moe_tile.cuh"
 #endif
@@ -570,6 +571,154 @@ void test_nvfp4_moe_tile_and_router(cudaStream_t stream) {
 #endif
 }
 
+void test_dflash2_gpu_kernels(cudaStream_t stream) {
+    // 1. Ring-native Split-K BF16 attention parity (wrapped around cap, both causal & non-causal).
+    {
+        constexpr int B = 8, nq = 16, nkv = 4, hd = 128, window = 64, cap = 128;
+        constexpr int pos = 124;  // wraps across ring boundary [124..131] -> slots 124..127, 0..3
+        constexpr int min_pos = 70;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        std::mt19937 rng(777);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+        std::vector<float> h_q(static_cast<size_t>(B) * nq * hd);
+        std::vector<float> h_k_ring_f32(static_cast<size_t>(cap) * nkv * hd);
+        std::vector<float> h_v_ring_f32(static_cast<size_t>(cap) * nkv * hd);
+        for (auto& v : h_q) v = dist(rng);
+        for (auto& v : h_k_ring_f32) v = dist(rng);
+        for (auto& v : h_v_ring_f32) v = dist(rng);
+        std::vector<uint16_t> h_k_ring_bf16(h_k_ring_f32.size()), h_v_ring_bf16(h_v_ring_f32.size());
+        convert_f32_to_bf16(h_k_ring_f32.data(), h_k_ring_bf16.data(), static_cast<int64_t>(h_k_ring_f32.size()));
+        convert_f32_to_bf16(h_v_ring_f32.data(), h_v_ring_bf16.data(), static_cast<int64_t>(h_v_ring_f32.size()));
+        convert_bf16_to_f32(h_k_ring_bf16.data(), h_k_ring_f32.data(), static_cast<int64_t>(h_k_ring_f32.size()));
+        convert_bf16_to_f32(h_v_ring_bf16.data(), h_v_ring_f32.data(), static_cast<int64_t>(h_v_ring_f32.size()));
+
+        Buffer<float> d_q(h_q.size()), d_out(h_q.size());
+        Buffer<uint16_t> d_kr(h_k_ring_bf16.size()), d_vr(h_v_ring_bf16.size());
+        Buffer<float> d_part(dflash2_ring_attn_scratch_floats(B, nq, hd));
+        Buffer<int32_t> d_meta(3);
+        d_q.upload(h_q, stream);
+        d_kr.upload(h_k_ring_bf16, stream);
+        d_vr.upload(h_v_ring_bf16, stream);
+        d_meta.upload(std::vector<int32_t>{0, pos, min_pos}, stream);
+
+        for (bool causal : {false, true}) {
+            dflash2_ring_attn_splitk_f32(d_q.ptr, d_kr.ptr, d_vr.ptr, d_out.ptr, d_part.ptr,
+                                         B, nq, nkv, hd, cap, window, causal, scale, d_meta.ptr, stream);
+            const auto got = d_out.download(h_q.size(), stream);
+            const int lo = std::max(min_pos, std::max(0, pos - window));
+            const int hi = pos + B;
+            const int G = nq / nkv;
+            double max_err = 0.0;
+            for (int r = 0; r < B; ++r) {
+                for (int qh = 0; qh < nq; ++qh) {
+                    const int kvh = qh / G;
+                    const float* qp = h_q.data() + (static_cast<size_t>(r) * nq + qh) * hd;
+                    const int p_hi = causal ? (pos + r + 1) : hi;
+                    std::vector<float> scores;
+                    scores.reserve(static_cast<size_t>(p_hi - lo));
+                    float mmax = -std::numeric_limits<float>::infinity();
+                    for (int p = lo; p < p_hi; ++p) {
+                        const float* kp = h_k_ring_f32.data() + (static_cast<size_t>(p % cap) * nkv + kvh) * hd;
+                        float dot = 0.0f;
+                        for (int d = 0; d < hd; ++d) dot += qp[d] * kp[d];
+                        dot *= scale;
+                        mmax = std::max(mmax, dot);
+                        scores.push_back(dot);
+                    }
+                    float lsum = 0.0f;
+                    for (auto& s : scores) { s = std::exp(s - mmax); lsum += s; }
+                    for (int d = 0; d < hd; ++d) {
+                        float acc = 0.0f;
+                        for (int p = lo; p < p_hi; ++p) {
+                            const float* vp = h_v_ring_f32.data() + (static_cast<size_t>(p % cap) * nkv + kvh) * hd;
+                            acc += scores[static_cast<size_t>(p - lo)] * vp[d];
+                        }
+                        const float ref = acc / lsum;
+                        const float actual = got[(static_cast<size_t>(r) * nq + qh) * hd + d];
+                        max_err = std::max(max_err, static_cast<double>(std::fabs(ref - actual)));
+                    }
+                }
+            }
+            require(max_err < 1e-4, "dflash2_ring_attn_splitk_f32 parity mismatch");
+        }
+        std::cout << "  [PASS] DFlash 2 ring-native Split-K attention parity (wrapped causal & non-causal)\n";
+    }
+
+    // 2. Batched top-K with row_map + GPU greedy candidate path parity.
+    {
+        constexpr int limit = 7, vocab = 8192, top_k = 16, rank = 64, full_vocab = 20000;
+        std::mt19937 rng(99);
+        std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+        std::vector<float> h_logits(static_cast<size_t>(limit) * vocab);
+        for (auto& v : h_logits) v = dist(rng);
+        std::vector<int32_t> h_map(vocab);
+        for (int i = 0; i < vocab; ++i) h_map[i] = i * 2 + 1;
+
+        Buffer<float> d_logits(h_logits.size()), d_top_v(limit * top_k), d_part_v(limit * kDFlash2TopKParts * top_k);
+        Buffer<int32_t> d_map(vocab), d_top_i(limit * top_k), d_part_i(limit * kDFlash2TopKParts * top_k);
+        d_logits.upload(h_logits, stream);
+        d_map.upload(h_map, stream);
+        dflash2_topk_batch_f32(d_logits.ptr, limit, vocab, top_k, d_top_v.ptr, d_top_i.ptr,
+                               d_part_v.ptr, d_part_i.ptr, stream, d_map.ptr);
+        const auto got_v = d_top_v.download(limit * top_k, stream);
+        const auto got_i = d_top_i.download(limit * top_k, stream);
+        for (int r = 0; r < limit; ++r) {
+            std::vector<std::pair<float, int32_t>> pairs(vocab);
+            for (int c = 0; c < vocab; ++c) pairs[c] = {h_logits[static_cast<size_t>(r) * vocab + c], h_map[c]};
+            std::partial_sort(pairs.begin(), pairs.begin() + top_k, pairs.end(), [](const auto& a, const auto& b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            });
+            for (int k = 0; k < top_k; ++k) {
+                require(got_i[r * top_k + k] == pairs[k].second, "dflash2_topk_batch_f32 mapped ID mismatch");
+                require(std::fabs(got_v[r * top_k + k] - pairs[k].first) < 1e-6f, "dflash2_topk_batch_f32 value mismatch");
+            }
+        }
+
+        // Candidate path parity vs CPU exact formula.
+        std::vector<float> h_proj(limit * rank), h_pred_f(full_vocab * rank), h_succ_f(full_vocab * rank);
+        for (auto& v : h_proj) v = dist(rng) * 0.2f;
+        for (auto& v : h_pred_f) v = dist(rng) * 0.2f;
+        for (auto& v : h_succ_f) v = dist(rng) * 0.2f;
+        std::vector<uint16_t> h_pred(h_pred_f.size()), h_succ(h_succ_f.size());
+        convert_f32_to_bf16(h_pred_f.data(), h_pred.data(), static_cast<int64_t>(h_pred_f.size()));
+        convert_f32_to_bf16(h_succ_f.data(), h_succ.data(), static_cast<int64_t>(h_succ_f.size()));
+        convert_bf16_to_f32(h_pred.data(), h_pred_f.data(), static_cast<int64_t>(h_pred_f.size()));
+        convert_bf16_to_f32(h_succ.data(), h_succ_f.data(), static_cast<int64_t>(h_succ_f.size()));
+
+        const int32_t anchor = 17;
+        Buffer<float> d_proj(h_proj.size());
+        Buffer<uint16_t> d_pred(h_pred.size()), d_succ(h_succ.size());
+        Buffer<int32_t> d_meta(3), d_out_ids(limit);
+        d_proj.upload(h_proj, stream);
+        d_pred.upload(h_pred, stream);
+        d_succ.upload(h_succ, stream);
+        d_meta.upload(std::vector<int32_t>{anchor, 0, 0}, stream);
+        dflash2_candidate_path_greedy_f32(d_top_i.ptr, d_top_v.ptr, d_proj.ptr, d_pred.ptr, d_succ.ptr,
+                                          d_meta.ptr, limit, top_k, rank, d_out_ids.ptr, stream);
+        const auto gpu_path = d_out_ids.download(limit, stream);
+        int32_t prev = anchor;
+        for (int p = 0; p < limit; ++p) {
+            int best = 0;
+            float best_s = -std::numeric_limits<float>::infinity();
+            for (int k = 0; k < top_k; ++k) {
+                const int32_t cand = got_i[p * top_k + k];
+                float dot = 0.0f;
+                for (int i = 0; i < rank; ++i) {
+                    dot += (h_pred_f[static_cast<size_t>(prev) * rank + i] * h_proj[p * rank + i]) *
+                           h_succ_f[static_cast<size_t>(cand) * rank + i];
+                }
+                const float s = dot + got_v[p * top_k + k];
+                if (s > best_s) { best_s = s; best = k; }
+            }
+            const int32_t ref_id = got_i[p * top_k + best];
+            require(gpu_path[p] == ref_id, "dflash2_candidate_path_greedy_f32 token mismatch");
+            prev = ref_id;
+        }
+        std::cout << "  [PASS] DFlash 2 batched mapped top-K + GPU greedy candidate path parity\n";
+    }
+}
+
 }  // namespace
 
 void run_nvfp4_ops_tests() {
@@ -585,6 +734,7 @@ void run_nvfp4_ops_tests() {
     test_output_tile_tail(stream.value);
     test_accuracy(stream.value);
     test_nvfp4_moe_tile_and_router(stream.value);
+    test_dflash2_gpu_kernels(stream.value);
 }
 
 
