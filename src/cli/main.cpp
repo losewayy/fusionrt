@@ -987,21 +987,50 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     std::unique_ptr<VisionEncoder> vision;
     const auto vision_plan = VisionEncoder::plan_weights(mmproj);
     const size_t mmproj_bytes = vision_plan.bytes();
+    const bool can_defer_vision = cmd == "serve" && !mmproj.empty() && image_paths.empty() &&
+                                  (slots == 1 || speculative.enabled());
+    bool vision_reserved = !can_defer_vision;
     auto load_cuda_assets = [&] {
         vision.reset();
         draft.reset();
         if (ctx.scratch_arena().capacity() == 0) ctx.scratch_arena().init(scratch_mib << 20);
         serve_placement.apply(ctx, model);
         draft = load_draft_model(ctx, tokenizer, speculative, max_seq);
-        load_cuda_model(ctx, model, path, max_seq, mmproj_bytes, draft.get());
+        load_cuda_model(ctx, model, path, max_seq, vision_reserved ? mmproj_bytes : 0, draft.get());
         // Serve/chat benefit from the same cold-MoE large-T ubatch as bench/run.
         if (cmd != "inspect") {
             if (const int auto_ubatch = cuda_moe_auto_ubatch(ctx, model, max_seq); auto_ubatch > 0)
                 ctx.set_prefill_batch(auto_ubatch);
         }
         if (cmd == "serve" && !mmproj.empty()) {
-            vision = std::make_unique<VisionEncoder>(ctx, vision_plan, model.config().dense.hidden_size,
-                model.cuda_generation_reserve_bytes() + (draft ? draft->cuda_generation_reserve_bytes() : 0));
+            const auto placed = model.cuda_placement();
+            const bool partial_moe = placed && placed->moe_global_arena &&
+                                     placed->gpu_resident_experts < placed->total_experts;
+            if (!vision_reserved && partial_moe) {
+                std::clog << "auto-config: deferring vision encoder (" << (mmproj_bytes >> 20)
+                          << " MiB) on-demand to preserve MoE L1 expert slots\n";
+            } else {
+                const size_t reserve = model.cuda_generation_reserve_bytes() +
+                                       (draft ? draft->cuda_generation_reserve_bytes() : 0);
+                try {
+                    vision = std::make_unique<VisionEncoder>(ctx, vision_plan, model.config().dense.hidden_size, reserve);
+                } catch (const std::exception&) {
+                    if (vision_reserved) throw;
+                    vision.reset();
+                    vision_reserved = true;
+                    model.unload_cuda(ctx);
+                    draft.reset();
+                    serve_placement.apply(ctx, model);
+                    draft = load_draft_model(ctx, tokenizer, speculative, max_seq);
+                    load_cuda_model(ctx, model, path, max_seq, mmproj_bytes, draft.get());
+                    if (const int auto_ubatch = cuda_moe_auto_ubatch(ctx, model, max_seq); auto_ubatch > 0)
+                        ctx.set_prefill_batch(auto_ubatch);
+                    const size_t reloaded_reserve = model.cuda_generation_reserve_bytes() +
+                                                    (draft ? draft->cuda_generation_reserve_bytes() : 0);
+                    vision = std::make_unique<VisionEncoder>(ctx, vision_plan, model.config().dense.hidden_size,
+                                                             reloaded_reserve);
+                }
+            }
         }
     };
     if (cmd != "serve" || !lazy) load_cuda_assets();
@@ -1059,8 +1088,26 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     lifecycle.on_unload = [&] {
         vision.reset();
         draft.reset();
+        vision_reserved = !can_defer_vision;
     };
-    if (!mmproj.empty()) lifecycle.vision = [&] { return vision.get(); };
+    if (!mmproj.empty()) {
+        lifecycle.has_vision = [&] { return true; };
+        lifecycle.vision = [&]() -> const VisionEncoder* {
+            if (vision) return vision.get();
+            const size_t reserve = model.cuda_generation_reserve_bytes() +
+                                   (draft ? draft->cuda_generation_reserve_bytes() : 0);
+            try {
+                vision = std::make_unique<VisionEncoder>(ctx, vision_plan, model.config().dense.hidden_size, reserve);
+                return vision.get();
+            } catch (const std::exception&) {
+                vision.reset();
+                vision_reserved = true;
+                model.unload_cuda(ctx);
+                load_cuda_assets();
+                return vision.get();
+            }
+        };
+    }
     if (!speculative.draft_path.empty()) lifecycle.draft = [&] { return draft.get(); };
     serve_http(ctx, model, tokenizer, model_filename(path), host, port, graph, vision.get(), preset_images,
                {speculative.ngram, draft.get(), speculative.draft_tokens, speculative.mtp, speculative.p_min,
