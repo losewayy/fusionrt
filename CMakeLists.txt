@@ -187,6 +187,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/cuda/sequence/mla.cu
         src/cuda/sequence/linear_recurrence.cu
         src/cuda/sequence/block_diffusion.cu
+        src/cuda/sequence/dynamic_grouped_conv.cu
         src/cuda/sequence/qsa_attention.cu
         src/cuda/epilogue/elementwise_ops.cu
         src/cuda/epilogue/hadamard_ops.cu
@@ -279,6 +280,8 @@ set(FUSIONRT_SOURCES
     src/io/tokenizer.cpp
     src/io/spec_corpus.cpp
     src/models/model_loader.cpp
+    src/models/dflash2_weights.cpp
+    src/models/dflash2_selector.cpp
     src/models/expert_store.cpp
     src/models/clover_loader.cpp
     src/core/block_diffusion.cpp
@@ -309,6 +312,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/models/cuda_trace.cpp
         src/models/cuda_executor.cpp
         src/models/cuda_eval_ppl.cpp
+        src/models/cuda_dflash2.cpp
         src/models/cuda_generate.cpp
         src/models/cuda_serve.cpp
         src/models/cuda_block_diffusion.cpp

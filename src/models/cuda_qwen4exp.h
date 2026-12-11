@@ -11,6 +11,8 @@
 
 namespace fusionrt {
 
+struct DraftObservation;
+
 // Read-only verify records for Qwen4Exp PLE conv state and QSA indexer tails.
 // Mirrors GdnReplay so speculative verification never mutates live state and
 // folds the accepted prefix in O(1) without recomputation.
@@ -45,6 +47,8 @@ struct Qwen4ExpGraphCache {
         const void* q4_replay = nullptr;
         const void* pos_dev = nullptr;
         const void* kv_len_dev = nullptr;
+        const void* draft_features = nullptr;
+        std::vector<int> draft_layers;
         size_t scratch_offset = 0;
         bool use_fused = true;
         bool compute_logits = true;
@@ -130,7 +134,8 @@ void execute_qwen4exp_trunk_cuda(
     LayerTrace* layer_trace = nullptr, bool use_graph = false, bool reuse_embedding_scratch = false,
     const int* pos_dev = nullptr, const int* kv_len_dev = nullptr,
     const CudaSessionManager* verify_sessions = nullptr, int verify_kv_end = 0,
-    const int32_t* mrope_positions = nullptr, int rope_offset = 0);
+    const int32_t* mrope_positions = nullptr, int rope_offset = 0,
+    const DraftObservation* draft_observation = nullptr);
 
 // Populates KV cache and QSA indexer K cache for verified Qwen4Exp MTP rows (blk.num_layers).
 // `seed` has shape [rows, hc * H] (or [rows - 1, hc * H] when zero_first is true).

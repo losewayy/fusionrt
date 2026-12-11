@@ -241,6 +241,7 @@ struct GenerationStats {
     // Decode tokens that needed a host-tier MoE expert (arena/window spill).
     int decode_windows = 0;
     int sam_verify_graph_steps = 0;
+    int speculative_verifications = 0;
 };
 
 struct MoeTraceWork {

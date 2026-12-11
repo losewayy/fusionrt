@@ -72,8 +72,8 @@ struct ServeTurn : GenerationBatchItem {
 GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector<int32_t>& prompt, int max_new_tokens,
                                              bool graph, GenerationStats& stats, GenerationOptions options) {
     options.sampling.validate();
-    if (options.spec_mtp || options.spec_ngram || options.draft_model || options.block_diffusion ||
-        options.layer_trace || options.op_trace)
+    if (options.spec_mtp || options.spec_ngram || options.draft_model || !options.dflash2_checkpoint.empty() ||
+        options.block_diffusion || options.layer_trace || options.op_trace)
         throw std::logic_error("This CUDA generation mode requires an exclusive turn");
     if (max_new_tokens < 0 || prompt.empty()) throw std::invalid_argument("Invalid generation length or empty prompt");
     if (prompt.size() > static_cast<size_t>(cfg_.dense.max_seq_len))

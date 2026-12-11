@@ -13,6 +13,7 @@ namespace fusionrt {
 
 struct CudaPrefillCancelled {};
 struct CudaIRVision;
+class DraftProvider;
 
 class CudaExecutor {
 public:
@@ -43,7 +44,7 @@ public:
     std::vector<float> prefill_cached(CudaContext&, const std::vector<int32_t>&, bool fused, int* prefilled_tokens,
                                       LayerTrace*, OpTrace*, const std::atomic_bool* cancel,
                                       int prefix_anchor_tokens = 0, std::span<const InputEmbedding> = {},
-                                      std::span<const CudaPrefixImage> = {});
+                                      std::span<const CudaPrefixImage> = {}, DraftProvider* draft = nullptr);
     int prefill_draft_cached(CudaContext&, const std::vector<int32_t>&, bool fused, const std::atomic_bool* cancel);
     void save_prefix_checkpoint(CudaContext&, int tokens, const Tensor* logits, bool pinned = false);
     int prefill_batch_limit(CudaContext&, bool verify = false) const;
@@ -57,11 +58,13 @@ public:
                                 LayerTrace*, OpTrace*, bool compute_logits = true, bool checkpoint_pages = false,
                                 std::span<const InputEmbedding> = {}, const std::atomic_bool* cancel = nullptr,
                                 PrefillReplay* = nullptr, bool allow_row_prune = false,
-                                int prefix_anchor_tokens = 0, bool* rows_pruned = nullptr, int rope_offset = 0);
+                                int prefix_anchor_tokens = 0, bool* rows_pruned = nullptr, int rope_offset = 0,
+                                DraftProvider* draft = nullptr);
     std::vector<float> prefill_cuda_impl(CudaContext&, const int32_t*, int count, int start_pos, bool fused,
                                        LayerTrace* = nullptr, OpTrace* = nullptr, bool checkpoint_pages = false,
                                        std::span<const InputEmbedding> = {}, const std::atomic_bool* cancel = nullptr,
-                                       bool allow_row_prune = true, int prefix_anchor_tokens = 0, int rope_offset = 0);
+                                       bool allow_row_prune = true, int prefix_anchor_tokens = 0, int rope_offset = 0,
+                                       DraftProvider* draft = nullptr);
     size_t inspect_scratch(CudaContext&);
     int32_t download_argmax(CudaContext&);
     int32_t sample_gpu(CudaContext&);
@@ -92,13 +95,14 @@ public:
     void reset_decode_batch_workspace();
 
     Request<Verify> begin_verify(CudaContext&, bool native_mtp, bool graph, int batch_limit,
-                                 int rope_offset = 0, int kv_end = 0, bool sam_target = false);
+                                 int rope_offset = 0, int kv_end = 0, bool sam_target = false,
+                                 bool record_draft_features = false);
     int sam_verify_batch_limit(CudaContext&, int cap) const;
     Tensor allocate_verify_logits(CudaContext&, int rows) const;
     void retain_verified_logits(CudaContext&, const Tensor&, int kept_rows);
     bool verify_cuda(CudaContext&, const std::vector<int32_t>&, int pos, bool fused,
                      std::vector<float>&, std::vector<int32_t>&, bool greedy, bool retain_last_logits,
-                     Verify* = nullptr, const Tensor* caller_logits = nullptr);
+                     Verify* = nullptr, const Tensor* caller_logits = nullptr, DraftProvider* draft = nullptr);
     // ReplaySSM: verify left the recurrent state untouched; fold the accepted prefix.
     bool replay_records_active(const Verify&) const;
     void fold_verified_recurrence(CudaContext&, const Verify&, int columns);

@@ -33,9 +33,12 @@ struct ServeSpeculation {
     float p_min = 0.1f;
     bool auto_draft_tokens = false;
     std::shared_ptr<const SamDraftIndex> spec_corpus;
+    std::string dflash2_checkpoint;
 
-    const char* mode() const { return mtp ? "mtp" : draft ? "draft" : ngram > 0 ? "ngram" : "none"; }
-    bool enabled() const { return mtp || draft || ngram > 0; }
+    const char* mode() const {
+        return !dflash2_checkpoint.empty() ? "dflash2" : mtp ? "mtp" : draft ? "draft" : ngram > 0 ? "ngram" : "none";
+    }
+    bool enabled() const { return !dflash2_checkpoint.empty() || mtp || draft || ngram > 0; }
 
     GenerationOptions for_inputs(std::span<const InputEmbedding> embeds) const {
         GenerationOptions options;
@@ -50,6 +53,7 @@ struct ServeSpeculation {
             options.spec_ngram = ngram;
             if (ngram > 0) options.spec_corpus = spec_corpus;
             options.draft_model = draft;
+            options.dflash2_checkpoint = dflash2_checkpoint;
         }
         return options;
     }

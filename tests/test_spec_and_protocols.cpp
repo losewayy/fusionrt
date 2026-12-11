@@ -6,6 +6,7 @@
 #include "../src/core/ngram_draft.h"
 #include "../src/models/cuda_ir.h"
 #include "../src/models/cuda_memory_budget.h"
+#include "../src/models/dflash2_selector.h"
 #include <sstream>
 #include "../src/models/multimodal_positions.h"
 #ifdef FUSIONRT_ENABLE_VULKAN
@@ -14,7 +15,38 @@
 
 namespace fusionrt::test {
 
+static void test_dflash2_candidate_conditioning() {
+    DFlash2Weights weights{};
+    weights.geometry.vocab = 3;
+    weights.geometry.width = 3;
+    weights.geometry.selector_top_k = 2;
+    weights.geometry.selector_rank = 1;
+    weights.predecessor_codebook = HostTensor({3, 1}, DType::BF16);
+    weights.successor_codebook = HostTensor({3, 1}, DType::BF16);
+    auto* pred = weights.predecessor_codebook.data<uint16_t>();
+    auto* succ = weights.successor_codebook.data<uint16_t>();
+    pred[0] = fp32_to_bf16(1.f);
+    pred[1] = fp32_to_bf16(-1.f);
+    pred[2] = fp32_to_bf16(1.f);
+    succ[1] = fp32_to_bf16(1.f);
+    succ[2] = fp32_to_bf16(-1.f);
+    const std::array<int32_t, 4> ids{1, 2, 1, 2};
+    const std::array<float, 4> unary{};
+    const std::array<float, 2> projected{1.f, 1.f};
+    std::mt19937_64 rng(1);
+    const auto greedy = select_dflash2_path(weights, {ids, unary, projected}, 0, 0.f, rng);
+    if (greedy[0].id != 1 || greedy[1].id != 2 || greedy[1].probabilities[0].first != 1.0)
+        throw std::runtime_error("DFlash 2 next row must use the proposal selected on the previous row");
+    const auto sample = select_dflash2_path(weights, {ids, unary, projected}, 0, 1.f, rng);
+    const double p = 1.0 / (1.0 + std::exp(-2.0));
+    const double conditioned = sample[0].id == 1 ? 1.0 - p : p;
+    if (std::abs(sample[0].probabilities[0].first - p) > 1e-12 ||
+        std::abs(sample[1].probabilities[0].first - conditioned) > 1e-12)
+        throw std::runtime_error("DFlash 2 verification needs the sampled path's conditional probability");
+}
+
 void test_sampling_and_benchmark_gates() {
+    test_dflash2_candidate_conditioning();
     auto rejected = [](auto&& fn) {
         try { fn(); }
         catch (const std::invalid_argument&) { return true; }
@@ -1839,6 +1871,15 @@ void test_review_input_validation() {
     if (draft_text.draft_model != &draft || draft_text.draft_tokens != 6 ||
         draft_image.draft_model || draft_image.inputs_embeds.data() != &image)
         throw std::runtime_error("Serve draft model must bypass image embeddings");
+    ServeSpeculation dflash2;
+    dflash2.dflash2_checkpoint = "dflash2-dir";
+    dflash2.draft_tokens = 7;
+    const auto dflash2_text = dflash2.for_inputs({});
+    const auto dflash2_image = dflash2.for_inputs({&image, 1});
+    if (!dflash2.enabled() || std::string_view(dflash2.mode()) != "dflash2" ||
+        dflash2_text.dflash2_checkpoint != "dflash2-dir" || dflash2_text.draft_tokens != 7 ||
+        !dflash2_image.dflash2_checkpoint.empty() || dflash2_image.inputs_embeds.data() != &image)
+        throw std::runtime_error("Serve DFlash 2 must report mode and bypass image embeddings");
     speculative.draft_path.clear();
     reject([&] { speculative.validate(true); });
     std::cout << "  [PASS] JSON nesting, schema/root and tool choice, JSON output budget, HTTP 413, and strict CLI integers\n";

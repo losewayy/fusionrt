@@ -16,6 +16,7 @@
 #include "../core/moe_route_trace.h"
 #include "../core/moe_residency.h"
 #include "../models/cuda_placement.h"
+#include "../models/cuda_dflash2.h"
 #include "../models/cuda_moe_window.h"
 #include "../models/model_loader.h"
 #endif
@@ -81,6 +82,7 @@ void print_usage(std::string_view command = {}) {
         << "  [--block-diffusion] (Clover preview weights, CUDA)\n"
         << "  [--json|--json-grammar] [--mmproj GGUF|--no-mmproj] [--image PATH]...\n"
         << "  CUDA: [--slots N] [--warmup N]\n"
+        << "  CUDA: [--dflash2 HF_DIR] [--draft-tokens N] (fresh text prompt only)\n"
         << "  CUDA: [--profile-ops FILE] [--trace-layers FILE] [--trace-moe] [--trace-moe-routes FILE] [--cpu-moe-f32]\n"
         << sampling << placement << vulkan << elastic << speculative << "  --steps defaults to 512 for real models and 16 for synthetic models.\n";
     if (show("chat")) std::cout << "fusionrt chat --model PATH [--system TEXT] [--max-tokens N] [--max-seq N] [--graph|--no-graph]\n"
@@ -99,6 +101,7 @@ void print_usage(std::string_view command = {}) {
     if (show("bench")) std::cout << "fusionrt bench [--suite all|fusions|blocks|vulkan|mmq] [--output FILE] [--vk-device N]\n";
     if (show("bench-real")) std::cout << "fusionrt bench-real --model PATH [-t conv,struct,prose,code|all] [-p 0,4096,16384] [-r N]\n"
         << "  [--decode-tokens N] [--output FILE] [--json] [--token-ids] [--graph|--no-graph] [--max-seq N]\n"
+        << "  [--dflash2 HF_DIR] [--draft-tokens N]\n"
         << "  Default/all: conv,struct,prose. Select code explicitly.\n" << speculative
         << placement << "  Real-prompt cold/warm decode, prefill, expert hit and MTP acceptance report (CUDA).\n";
     if (show("eval-ppl")) std::cout << "fusionrt eval-ppl --model PATH [--prompt TEXT] [--tokens N] [--max-seq N]\n"
@@ -197,8 +200,14 @@ struct SpeculativeArgs : cli::SpeculativeArgs {
     bool no_mtp = false;
     bool no_ngram = false;
     int mtp_draft_head = 1;  // 0=native, 1=auto, 2=q4
+    std::string dflash2_checkpoint;
 
     bool parse(std::string_view option, std::string_view value) {
+        if (option == "--dflash2") {
+            if (value.empty()) throw std::invalid_argument("--dflash2 requires a checkpoint directory");
+            dflash2_checkpoint = value;
+            return true;
+        }
         if (option == "--mtp-draft-head") {
             if (value == "native") mtp_draft_head = 0;
             else if (value == "auto") mtp_draft_head = 1;
@@ -210,6 +219,8 @@ struct SpeculativeArgs : cli::SpeculativeArgs {
     }
 
     bool auto_draft_tokens() const { return draft_tokens == 0; }
+    bool enabled() const { return cli::SpeculativeArgs::enabled() || !dflash2_checkpoint.empty(); }
+    int proposal_limit() const { return !dflash2_checkpoint.empty() && !draft_tokens_set ? 7 : draft_tokens; }
 
     void apply_corpus_default() {
         if (!ngram_set && !no_ngram && !corpus_paths.empty()) ngram = 7;
@@ -225,9 +236,15 @@ struct SpeculativeArgs : cli::SpeculativeArgs {
     }
 #endif
 
-    void validate(bool has_target) const {
+    void validate(bool has_target, bool allow_dflash2 = false) const {
         if (mtp && no_mtp) throw std::invalid_argument("Cannot combine --spec-mtp and --no-spec-mtp");
         if (ngram > 0 && no_ngram) throw std::invalid_argument("Cannot combine --spec-ngram and --no-spec-ngram");
+        if (!dflash2_checkpoint.empty()) {
+            if (!has_target || !allow_dflash2 || cli::SpeculativeArgs::enabled() || ngram < 0 || p_min_set ||
+                draft_tokens <= 0)
+                throw std::invalid_argument("--dflash2 requires CUDA run, serve or bench-real and excludes other draft modes");
+            return;
+        }
         if (!auto_draft_tokens()) {
             cli::SpeculativeArgs::validate(has_target);
             return;
@@ -800,7 +817,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     if (!mmproj.empty() && no_mmproj) throw std::invalid_argument("--mmproj and --no-mmproj cannot be combined");
     sampling.validate();
     speculative.apply_corpus_default();
-    speculative.validate(!path.empty());
+    speculative.validate(!path.empty(), cmd == "serve" && backend == "cuda");
     GgufFile header;
     const bool inspect_gguf = cmd == "inspect" && is_gguf(path);
     if (inspect_gguf && !inspect_device) {
@@ -993,6 +1010,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     std::unique_ptr<VisionEncoder> vision;
     const auto vision_plan = VisionEncoder::plan_weights(mmproj);
     const size_t mmproj_bytes = vision_plan.bytes();
+    const size_t dflash2_bytes = cmd == "serve" ? dflash2_attachment_bytes(speculative.dflash2_checkpoint) : 0;
     const bool can_stream_vision = cmd == "serve" && !mmproj.empty();
     auto load_cuda_assets = [&] {
         vision.reset();
@@ -1000,7 +1018,10 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         if (ctx.scratch_arena().capacity() == 0) ctx.scratch_arena().init(scratch_mib << 20);
         serve_placement.apply(ctx, model);
         draft = load_draft_model(ctx, tokenizer, speculative, max_seq);
-        load_cuda_model(ctx, model, path, max_seq, can_stream_vision ? 0 : mmproj_bytes, draft.get());
+        const size_t attached_bytes = (can_stream_vision ? 0 : mmproj_bytes) + dflash2_bytes;
+        load_cuda_model(ctx, model, path, max_seq, attached_bytes, draft.get());
+        if (cmd == "serve" && !speculative.dflash2_checkpoint.empty())
+            model.load_dflash2_cuda(ctx, speculative.dflash2_checkpoint);
         // Serve/chat benefit from the same cold-MoE large-T ubatch as bench/run.
         if (cmd != "inspect") {
             if (const int auto_ubatch = cuda_moe_auto_ubatch(ctx, model, max_seq); auto_ubatch > 0)
@@ -1089,8 +1110,9 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     }
     if (!speculative.draft_path.empty()) lifecycle.draft = [&] { return draft.get(); };
     serve_http(ctx, model, tokenizer, model_filename(path), host, port, graph, vision.get(), preset_images,
-               {speculative.ngram, draft.get(), speculative.draft_tokens, speculative.mtp, speculative.p_min,
-                speculative.auto_draft_tokens(), speculative.load_corpus(tokenizer, model.config().vocab_size)},
+               {speculative.ngram, draft.get(), speculative.proposal_limit(), speculative.mtp, speculative.p_min,
+                speculative.auto_draft_tokens(), speculative.load_corpus(tokenizer, model.config().vocab_size),
+                speculative.dflash2_checkpoint},
                {}, block_diffusion, std::move(lifecycle));
     return 0;
 #endif
@@ -1372,7 +1394,7 @@ int cmd_bench_real(int argc, char** argv) {
         speculative.draft_tokens = 0;
     }
     speculative.apply_corpus_default();
-    speculative.validate(true);
+    speculative.validate(true, /*allow_dflash2=*/true);
 
     std::string fixture_list;
     for (const auto& name : fixture_args) fixture_list += (fixture_list.empty() ? "" : ",") + name;
@@ -1408,7 +1430,9 @@ int cmd_bench_real(int argc, char** argv) {
     configure_cuda_model_profile(ctx, model, profile, true, graph_option);
     const auto load_start = std::chrono::steady_clock::now();
     auto draft = load_draft_model(ctx, tokenizer, speculative, context);
-    load_cuda_model(ctx, model, path, context, 0, draft.get());
+    load_cuda_model(ctx, model, path, context, dflash2_attachment_bytes(speculative.dflash2_checkpoint), draft.get());
+    if (!speculative.dflash2_checkpoint.empty())
+        model.load_dflash2_cuda(ctx, speculative.dflash2_checkpoint);
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_start).count();
     if (!ubatch_explicit) {
         const int auto_ubatch = cuda_moe_auto_ubatch(ctx, model, context);
@@ -1433,7 +1457,8 @@ int cmd_bench_real(int argc, char** argv) {
     measure.spec_corpus = speculative.load_corpus(tokenizer, model.config().vocab_size);
     measure.report_token_ids = report_token_ids;
     measure.draft_model = draft.get();
-    measure.draft_tokens = speculative.draft_tokens;
+    measure.dflash2_checkpoint = speculative.dflash2_checkpoint;
+    measure.draft_tokens = speculative.proposal_limit();
     measure.spec_p_min = speculative.p_min;
     measure.auto_draft_tokens = speculative.auto_draft_tokens();
 
@@ -1691,7 +1716,7 @@ int cmd_run(int argc, char** argv) {
         throw std::invalid_argument("--mmproj requires non-interactive run");
     if (!image_paths.empty() && speculative.enabled() && !(backend_s == "cuda" && speculative.mtp))
         throw std::invalid_argument("Image input requires standard decoding or CUDA native MTP");
-    speculative.validate(!model_path.empty());
+    speculative.validate(!model_path.empty(), backend_s == "cuda" && !chat_mode);
     if (json_grammar && chat_mode) throw std::invalid_argument("JSON grammar requires non-interactive run");
     if (speculative.enabled() && chat_mode)
         throw std::invalid_argument("Speculative decoding requires non-interactive run");
@@ -1746,7 +1771,13 @@ int cmd_run(int argc, char** argv) {
             model.set_mtp_draft_head(speculative.mtp_draft_head);
             configure_cuda_model_profile(ctx, model, profile, elastic_vram, graph_option);
             draft = load_draft_model(ctx, tok, speculative, max_seq);
-            load_cuda_model(ctx, model, model_path, max_seq, vision_plan.bytes(), draft.get());
+            const size_t mmproj_bytes = vision_plan.bytes();
+            const auto draft_bytes = dflash2_attachment_bytes(speculative.dflash2_checkpoint);
+            if (draft_bytes > std::numeric_limits<size_t>::max() - mmproj_bytes)
+                throw std::overflow_error("CUDA attachment budget overflow");
+            load_cuda_model(ctx, model, model_path, max_seq, mmproj_bytes + draft_bytes, draft.get());
+            if (!speculative.dflash2_checkpoint.empty())
+                model.load_dflash2_cuda(ctx, speculative.dflash2_checkpoint);
             if (!ubatch) {
                 if (const int auto_ubatch = cuda_moe_auto_ubatch(ctx, model, max_seq); auto_ubatch > 0)
                     ctx.set_prefill_batch(auto_ubatch);
@@ -1798,7 +1829,8 @@ int cmd_run(int argc, char** argv) {
         options.spec_mtp = speculative.mtp;
         options.spec_p_min = speculative.p_min;
         options.draft_model = draft.get();
-        options.draft_tokens = speculative.draft_tokens;
+        options.dflash2_checkpoint = speculative.dflash2_checkpoint;
+        options.draft_tokens = speculative.proposal_limit();
         options.auto_draft_tokens = speculative.auto_draft_tokens();
         options.inputs_embeds = prepared.inputs_embeds;
         options.op_trace = profile_ops.empty() ? nullptr : &op_trace;

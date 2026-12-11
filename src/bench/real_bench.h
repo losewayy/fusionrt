@@ -54,6 +54,7 @@ struct RealBenchStats {
     double pcie_hit_pct = 0.0;   // cold routes streamed over PCIe
     double cpu_fallback_pct = 0.0;
     double mtp_accept_pct = 0.0;
+    double speculative_acceptance_length = 0.0;
     double tokens_per_window = 0.0;  // decode tokens between MoE window spills
     bool graph = false;
     int64_t cold_spec_proposed = 0, cold_spec_accepted = 0;
@@ -90,6 +91,7 @@ struct RealBenchMeasureOptions {
     FusionModel* draft_model = nullptr;
     std::shared_ptr<const SamDraftIndex> spec_corpus;
     bool report_token_ids = false;
+    std::string dflash2_checkpoint;
 };
 
 // Runs cold and warm passes for one fixture prompt. `base` carries the

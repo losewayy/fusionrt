@@ -1,11 +1,13 @@
 #include "fusionrt/models.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
+#include "cuda_dflash2.h"
 #include "cuda_executor.h"
 #include "cuda_moe_pool.h"
 #include "cuda_moe_prefetch.h"
 #include "cuda_session.h"
 #include "cuda_weights.h"
+#include "draft_provider.h"
 #endif
 
 namespace fusionrt {
@@ -21,6 +23,8 @@ FusionModel::FusionModel(HybridModelConfig cfg) : cfg_(std::move(cfg))
 #ifdef FUSIONRT_ENABLE_CUDA
 FusionModel::~FusionModel() {
     const CudaDeviceGuard device(cuda_driver_context_, std::nothrow);
+    dflash2_.reset();
+    dflash2_path_.clear();
     executor_.reset();
     sessions_.reset();
     weights_.reset();
@@ -61,6 +65,8 @@ void FusionModel::init_synthetic(CudaContext& ctx, uint64_t seed) {
     }
     cuda_sleeping_ = false;
     sleep_scratch_bytes_ = 0;
+    dflash2_.reset();
+    dflash2_path_.clear();
     weights_->init_synthetic(ctx, seed, load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
 #ifdef FUSIONRT_HAS_NVRTC
     executor_->prepare_decode_jit(ctx);
@@ -82,6 +88,8 @@ bool FusionModel::load_gguf(CudaContext& ctx, const std::string& path, std::stri
     }
     cuda_sleeping_ = false;
     sleep_scratch_bytes_ = 0;
+    dflash2_.reset();
+    dflash2_path_.clear();
     auto settings = sessions_->load_settings();
     settings.attached_device_bytes = attached_device_bytes;
     settings.attached_resident_device_bytes = attached_resident_device_bytes;
@@ -109,6 +117,8 @@ bool FusionModel::load_safetensors(CudaContext& ctx, const std::string& path, st
     }
     cuda_sleeping_ = false;
     sleep_scratch_bytes_ = 0;
+    dflash2_.reset();
+    dflash2_path_.clear();
     auto settings = sessions_->load_settings();
     settings.attached_device_bytes = attached_device_bytes;
     settings.attached_resident_device_bytes = attached_resident_device_bytes;
@@ -180,6 +190,8 @@ void FusionModel::unload_cuda(CudaContext& ctx) {
 #ifdef FUSIONRT_HAS_NVRTC
     executor_->discard_decode_jit();
 #endif
+    dflash2_.reset();
+    dflash2_path_.clear();
     sessions_->release_cuda_sessions();
     weights_->release(ctx);
     if (ctx.scratch_arena().capacity() > 0 && sleep_scratch_bytes_ == 0) {
@@ -189,6 +201,30 @@ void FusionModel::unload_cuda(CudaContext& ctx) {
     cuda_context_id_ = 0;
     cuda_driver_context_ = nullptr;
     cuda_sleeping_ = false;
+}
+
+void FusionModel::load_dflash2_cuda(CudaContext& ctx, const std::string& checkpoint) {
+    const std::lock_guard lock(cuda_mutex_);
+    if (checkpoint.empty()) {
+        unload_dflash2_cuda();
+        return;
+    }
+    require_cuda_context(ctx);
+    sessions_->require_loaded();
+    const auto runtime = ctx.lock_runtime();
+    const auto device = ctx.activate();
+    if (dflash2_ && dflash2_path_ == checkpoint) return;
+    dflash2_.reset();
+    dflash2_path_.clear();
+    dflash2_ = create_dflash2_provider(ctx, DFlash2Weights::load(std::u8string(checkpoint.begin(), checkpoint.end())), *weights_);
+    dflash2_path_ = checkpoint;
+}
+
+void FusionModel::unload_dflash2_cuda() {
+    const std::lock_guard lock(cuda_mutex_);
+    const CudaDeviceGuard device(cuda_driver_context_, std::nothrow);
+    dflash2_.reset();
+    dflash2_path_.clear();
 }
 
 void FusionModel::set_num_slots(int n) {
@@ -255,6 +291,7 @@ void FusionModel::reset_kv_and_state(CudaContext& ctx) {
     require_cuda_context(ctx);
     const auto device = ctx.activate();
     sessions_->reset_kv_and_state(ctx);
+    if (dflash2_) (void)dflash2_->rewind_to({});
 }
 int FusionModel::cuda_max_active_tokens() const {
     const std::lock_guard lock(cuda_mutex_);

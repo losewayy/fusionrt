@@ -1,4 +1,5 @@
 #include "cuda_executor.h"
+#include "draft_provider.h"
 #include "cuda_moe_pool.h"
 #include "cuda_moe_prefetch.h"
 #include "cuda_shared_expert_prefill.h"
@@ -414,7 +415,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                                          OpTrace* op_trace, bool compute_logits, bool save_prefix_checkpoints,
                                          std::span<const InputEmbedding> inputs_embeds,
                                          const std::atomic_bool* cancel, PrefillReplay* replay, bool allow_row_prune,
-                                         int prefix_anchor_tokens, bool* rows_pruned, int rope_offset) {
+                                         int prefix_anchor_tokens, bool* rows_pruned, int rope_offset,
+                                         DraftProvider* draft) {
     const auto device = ctx.activate();
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
     apply_device_tuning(ctx);
@@ -623,11 +625,13 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         if (pa.enabled) pa.reset();
         auto* nextn = nextn_rows.data ? nextn_rows.ptr<float>() + nextn_cols : nullptr;
         if (layered) {
+            const auto observation = draft ? std::optional(draft->observe(ctx, position, rows)) : std::nullopt;
             execute_layered_trunk(ctx, weights_, sessions_,
                 hidden, host_tokens, work_.logits, rows, position, use_fused,
                 last && compute_logits, false, false, nextn, nullptr, nullptr, last ? layer_trace : nullptr,
                 false, /*reuse_embedding_scratch=*/true, nullptr, nullptr, 0,
-                vision.positions, vision.rope_offset);
+                vision.positions, vision.rope_offset, observation ? &*observation : nullptr);
+            if (draft) draft->commit(ctx, position, rows, host_tokens);
         } else if (layer_tile) {
             execute_cuda_layer_prefill(ctx, ws, sessions_, layer_plan, hidden, ids, work_.logits,
                 position, rows, layer_tile, last && compute_logits, cancel);
@@ -767,11 +771,11 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
                                                  OpTrace* op_trace, bool save_prefix_checkpoints,
                                                  std::span<const InputEmbedding> inputs_embeds,
                                                  const std::atomic_bool* cancel, bool allow_row_prune,
-                                                 int prefix_anchor_tokens, int rope_offset) {
+                                                 int prefix_anchor_tokens, int rope_offset, DraftProvider* draft) {
     validate_token_ids({token_ids, static_cast<size_t>(count)}, start_pos, weights_.config().vocab_size);
     execute_prefill_chunks(ctx, token_ids, count, start_pos, use_fused, layer_trace, op_trace, true,
                            save_prefix_checkpoints, inputs_embeds, cancel, nullptr, allow_row_prune,
-                           prefix_anchor_tokens, nullptr, rope_offset);
+                           prefix_anchor_tokens, nullptr, rope_offset, draft);
     HostTensor logits = ctx.download(work_.logits);
     return {logits.data<float>(), logits.data<float>() + weights_.config().vocab_size};
 }
@@ -785,7 +789,7 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
                                                bool fused, int* prefilled_tokens, LayerTrace* trace,
                                                OpTrace* op_trace, const std::atomic_bool* cancel,
                                                int prefix_anchor_tokens, std::span<const InputEmbedding> embeds,
-                                               std::span<const CudaPrefixImage> images) {
+                                               std::span<const CudaPrefixImage> images, DraftProvider* draft) {
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
     const int length = static_cast<int>(prompt.size());
     int safe_prefix = 0;
@@ -804,6 +808,7 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
                 safe_prefix = 0;
             }
         }
+        if (draft) (void)draft->rewind_to(std::span<const int32_t>(prompt).first(static_cast<size_t>(prefix)));
         if (checkpoint_pages && prefix_anchor_tokens > 0 && prefix_anchor_tokens < length &&
             prefix == prefix_anchor_tokens && !sessions_.pin_checkpoint(prefix_anchor_tokens)) {
             save_prefix_checkpoint(ctx, prefix_anchor_tokens, nullptr, true);
@@ -818,8 +823,8 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
             const auto start = measure_prefill ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const ImagePrefillSuffix suffix(embeds, prefix);
             logits = prefill_cuda_impl(ctx, prompt.data() + prefix, length - prefix, prefix, fused,
-                                       trace, op_trace, checkpoint_pages, suffix.spans, cancel, true,
-                                       prefix_anchor_tokens, suffix.rope_offset);
+                                       trace, op_trace, checkpoint_pages, suffix.spans, cancel, !draft,
+                                       prefix_anchor_tokens, suffix.rope_offset, draft);
             if (measure_prefill) sessions_.observe_prefix_prefill(length, std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - start).count());
             save_prefix_checkpoint(ctx, length, &work_.logits);
@@ -902,7 +907,7 @@ bool launch_cuda_spec_graph(cudaStream_t stream, CudaSpecGraphEntry& entry, Cuda
 
 bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& input, int pos, bool use_fused,
                                std::vector<float>& logits, std::vector<int32_t>& argmax, bool greedy,
-                                bool retain_last_logits, Verify* capture, const Tensor* caller_logits) {
+                                bool retain_last_logits, Verify* capture, const Tensor* caller_logits, DraftProvider* draft) {
     const int rows = static_cast<int>(input.size());
     if (input.empty() || (capture && (input.size() > static_cast<size_t>(capture->batch_limit) ||
         capture->batch_limit > MtpDepthController::max_depth + 1 || (capture->sam_target && rows < 2))))
@@ -925,6 +930,7 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
     std::array<int, 9> base{};
     if (capture && (capture->native_mtp || capture->enabled || verify_decode_math)) {
         positions = cuda_scratch(ctx, {rows + 1}, DType::I32);
+        if (capture->mtp_rows.data) nextn = capture->mtp_rows.slice_dim0(1, rows).ptr<float>();
         std::iota(base.begin(), base.begin() + rows + 1, pos);
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(positions.ptr(), base.data(), positions.nbytes(),
                                             cudaMemcpyHostToDevice, ctx.stream()));
@@ -951,13 +957,14 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
             // An anchor-only round always commits its one input. Advance the
             // live state as in Decode; there is no verification prefix to fold.
             const bool record_prefix = rows > 1;
+            const auto observation = draft ? std::optional(draft->observe(ctx, pos, rows)) : std::nullopt;
             execute_layered_trunk(ctx, weights_, sessions_,
                 hidden, input, batch_logits, rows, pos, use_fused, true, true, record_prefix,
                 nextn, record_prefix && capture && capture->replay ? &*capture->replay : nullptr,
                 record_prefix && capture ? capture->layered_replay.get() : nullptr,
                 nullptr, capture && capture->enabled && !(capture && capture->rope_offset), false, nullptr, nullptr,
                 capture && capture->sam_target ? capture->kv_end : 0,
-                nullptr, capture ? capture->rope_offset : 0);
+                nullptr, capture ? capture->rope_offset : 0, observation ? &*observation : nullptr);
         } else {
             execute_ir_graph_cuda(ir, ws, ctx, hidden, ids, batch_logits, rows, pos, pos,
                 position, position ? position + 1 : nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(),
@@ -973,7 +980,7 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
     bool used_graph = false;
     if (layered) {
         body();
-        if (capture && capture->enabled && rows <= 4) {
+        if (capture && capture->enabled && rows <= 8) {
             used_graph = layered_trunk_graph_ready(sessions_, rows);
         }
     } else if (capture && capture->enabled) {
@@ -1079,8 +1086,10 @@ void CudaExecutor::retain_verified_logits(CudaContext& ctx, const Tensor& rows, 
 }
 
 CudaExecutor::Request<CudaExecutor::Verify> CudaExecutor::begin_verify(
-    CudaContext& ctx, bool native_mtp, bool use_graph, int batch_limit, int rope_offset, int kv_end, bool sam_target) {
-    if ((native_mtp || sam_target) && (batch_limit < 1 || batch_limit > MtpDepthController::max_depth + 1))
+    CudaContext& ctx, bool native_mtp, bool use_graph, int batch_limit, int rope_offset, int kv_end,
+    bool sam_target, bool record_draft_features) {
+    if ((native_mtp || sam_target || record_draft_features) &&
+        (batch_limit < 1 || batch_limit > MtpDepthController::max_depth + 1))
         throw std::invalid_argument("Invalid CUDA speculative batch limit");
     Request<Verify> verify(new Verify, [](Verify* p) { delete p; });
     const auto trunk = CudaTrunkPolicy::from(weights_.config());
@@ -1090,7 +1099,7 @@ CudaExecutor::Request<CudaExecutor::Verify> CudaExecutor::begin_verify(
     verify->native_mtp = native_mtp;
     verify->sam_target = sam_target;
     verify->batch_limit = batch_limit;
-    verify->enabled = (native_mtp || sam_target) && use_graph && !prof_acc().enabled &&
+    verify->enabled = (native_mtp || sam_target || (layered && record_draft_features)) && use_graph && !prof_acc().enabled &&
         (layered || can_use_cuda_graph() || has_graph_prefix(true) || has_graph_prefix(false));
     // The MTP draft layer is never weight-staged, so its graph is independent of trunk streaming.
     verify->draft_graph_enabled = native_mtp && use_graph && !prof_acc().enabled;
@@ -1098,7 +1107,7 @@ CudaExecutor::Request<CudaExecutor::Verify> CudaExecutor::begin_verify(
         const int seed_cols = trunk.draft_seed_columns(weights_.config().dense.hidden_size);
         verify->mtp_rows = cuda_scratch(ctx, {batch_limit + 1, seed_cols});
     }
-    if (native_mtp || sam_target) {
+    if (native_mtp || sam_target || (record_draft_features && batch_limit > 1)) {
         if (!weights_.gdn_layers().empty()) verify->replay.emplace(ctx, weights_.gdn_layers(), batch_limit);
         if (layered) verify->layered_replay = make_layered_trunk_replay(ctx, weights_, batch_limit);
     }

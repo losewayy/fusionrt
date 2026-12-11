@@ -290,6 +290,7 @@ JsonObject RealBenchReport::json() const {
             {"cpu_fallback_pct", run.cpu_fallback_pct},
             {"mtp_accept_pct", run.mtp_accept_pct},
             {"tokens_per_window", run.tokens_per_window},
+            {"speculative_acceptance_length", run.speculative_acceptance_length},
             {"cuda_graph", run.graph},
             {"cold_spec_proposed", run.cold_spec_proposed}, {"cold_spec_accepted", run.cold_spec_accepted},
             {"warm_spec_proposed", run.warm_spec_proposed}, {"warm_spec_accepted", run.warm_spec_accepted},
@@ -340,6 +341,7 @@ RealBenchStats measure_real_fixture(CudaContext& ctx, FusionModel& model, const 
     gen.spec_corpus = options.spec_corpus;
     gen.spec_mtp = options.spec_mtp;
     gen.draft_model = options.draft_model;
+    gen.dflash2_checkpoint = options.dflash2_checkpoint;
     gen.draft_tokens = options.draft_tokens;
     gen.spec_p_min = options.spec_p_min;
     gen.auto_draft_tokens = options.auto_draft_tokens;
@@ -392,6 +394,9 @@ RealBenchStats measure_real_fixture(CudaContext& ctx, FusionModel& model, const 
         stats.mtp_accept_pct = 100.0 * cold_stats.mtp_accepted / cold_stats.mtp_drafted;
     else if (cold_stats.spec_proposed > 0)
         stats.mtp_accept_pct = 100.0 * cold_stats.spec_accepted / cold_stats.spec_proposed;
+    if (warm_stats.speculative_verifications > 0)
+        stats.speculative_acceptance_length = static_cast<double>(std::max(0, warm_stats.generated_tokens - 1)) /
+            warm_stats.speculative_verifications;
 
     // Routing percentages come from the per-request counters the MoE dispatch
     // updates, so no extra traced pass (and no extra generation) is needed.

@@ -12,6 +12,7 @@ namespace fusionrt {
 class CudaModelWeights;
 class CudaSessionManager;
 class CudaExecutor;
+class DraftProvider;
 #endif
 
 #ifdef FUSIONRT_ENABLE_VULKAN
@@ -54,6 +55,7 @@ struct GenerationOptions {
     bool open_thought = false;       // Prompt already ended inside an open <think> block.
     int prefix_anchor_tokens = 0;    // Pin a GDN checkpoint at this token offset if >0.
     std::shared_ptr<const SamDraftIndex> spec_corpus;
+    std::string dflash2_checkpoint;   // Optional HF draft using this target's embedding and head.
 };
 
 // Cooperative inference: one prefill chunk or one decode step per call.
@@ -158,6 +160,8 @@ public:
     void sleep_cuda(CudaContext& ctx);
     bool wake_cuda(CudaContext& ctx);
     void unload_cuda(CudaContext& ctx);
+    void load_dflash2_cuda(CudaContext& ctx, const std::string& checkpoint);
+    void unload_dflash2_cuda();
 #endif
 
 #ifdef FUSIONRT_ENABLE_VULKAN
@@ -198,6 +202,8 @@ private:
     std::unique_ptr<CudaModelWeights> weights_;
     std::unique_ptr<CudaSessionManager> sessions_;
     std::unique_ptr<CudaExecutor> executor_;
+    std::unique_ptr<DraftProvider> dflash2_;
+    std::string dflash2_path_;
     friend struct CudaReviewTestAccess;
 #endif
 

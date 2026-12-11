@@ -1,5 +1,6 @@
 #include "cuda_qwen4exp.h"
 #include "cuda_trunk_policy.h"
+#include "draft_provider.h"
 #include "cuda_dispatch.h"
 #include "cuda_moe_pool.h"
 #include "cuda_ple_upload.h"
@@ -710,7 +711,8 @@ void execute_qwen4exp_trunk_cuda(
     LayerTrace* layer_trace, bool use_graph, bool reuse_embedding_scratch,
     const int* pos_dev, const int* kv_len_dev,
     const CudaSessionManager* verify_sessions, int verify_kv_end,
-    const int32_t* mrope_positions, int rope_offset) {
+    const int32_t* mrope_positions, int rope_offset,
+    const DraftObservation* draft_observation) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const auto& cfg = weights.config();
@@ -856,8 +858,10 @@ void execute_qwen4exp_trunk_cuda(
     const bool pending_mrope = !q4_state.qsa.empty() && q4_state.qsa.front().tail_rope.block >= 0 &&
         start_pos % q4.qsa_block_tokens != 0 &&
         q4_state.qsa.front().tail_rope.block == start_pos / q4.qsa_block_tokens;
+    // Allow verify CUDA Graph caches up to M <= 8 so DFlash 2 block_size=8 verifies via graph replay.
     const bool can_graph = use_graph && !mrope_positions && !rope_offset && !pending_mrope &&
-        M >= 1 && M <= 4 && !layer_trace && !ctx.moe_route_trace && !step_prof;
+        M >= 1 && M <= 8 && !layer_trace && !ctx.moe_route_trace && !step_prof &&
+        (!draft_observation || draft_observation->skip_rows == 0);
     const bool qsa_in_graph = (M == 1 && pos_dev != nullptr && kv_len_dev != nullptr &&
                                !verify && !q4_replay && !gdn_replay);
     bool qsa_sparse_any = false;
@@ -910,6 +914,10 @@ void execute_qwen4exp_trunk_cuda(
             key.q4_replay = q4_replay;
             key.pos_dev = qsa_in_graph ? pos_dev : nullptr;
             key.kv_len_dev = qsa_in_graph ? kv_len_dev : nullptr;
+            if (draft_observation) {
+                key.draft_features = draft_observation->features.ptr();
+                key.draft_layers.assign(draft_observation->after_layers.begin(), draft_observation->after_layers.end());
+            }
             key.scratch_offset = ctx.scratch_arena().used();
             key.use_fused = use_fused;
             key.compute_logits = compute_logits;
@@ -997,6 +1005,22 @@ void execute_qwen4exp_trunk_cuda(
         }
     };
 
+    const auto record_draft_tap = [&](int layer, const float* mixed_rows, int offset, int rows) {
+        if (!draft_observation || offset + rows <= draft_observation->skip_rows) return;
+        const auto layers = draft_observation->after_layers;
+        const auto match = std::find(layers.begin(), layers.end(), layer - 1);
+        if (match == layers.end()) return;
+        const auto tap = static_cast<size_t>(match - layers.begin());
+        const int first = std::max(offset, draft_observation->skip_rows);
+        const size_t row_bytes = static_cast<size_t>(H) * sizeof(float);
+        const size_t stride = row_bytes * layers.size();
+        auto* dst = draft_observation->features.ptr<uint8_t>() +
+            static_cast<size_t>(first - draft_observation->skip_rows) * stride + tap * row_bytes;
+        const auto* src = mixed_rows + static_cast<size_t>(first - offset) * H;
+        FUSIONRT_CUDA_CHECK(cudaMemcpy2DAsync(dst, stride, src, row_bytes, row_bytes, offset + rows - first,
+                                            cudaMemcpyDeviceToDevice, stream));
+    };
+
     if (defer_post_moe && gc->key.moe_fused) {
         auto emit_pre_attn = [&](int il) {
             const auto& q4l = q4w.layers[static_cast<size_t>(il)];
@@ -1012,6 +1036,7 @@ void execute_qwen4exp_trunk_cuda(
             run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
                        q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
                        mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify, HcMixPath::Trunk);
+            record_draft_tap(il, mixed.ptr<float>(), 0, M);
         };
         auto emit_post_attn_moe = [&](int il) {
             const auto& q4l = q4w.layers[static_cast<size_t>(il)];
@@ -1091,7 +1116,6 @@ void execute_qwen4exp_trunk_cuda(
         const auto t_layer0 = pp.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const double h0 = pp.hc_ms, g0 = pp.gdn_ms, q0 = pp.qsa_ms, m0 = pp.moe_ms, p0 = pp.ple_proj_ms;
         const auto& q4l = q4w.layers[static_cast<size_t>(il)];
-
         if (defer_post_moe) {
             auto* le = step_prof ? &dp.layer(il) : nullptr;
             if (q4l.kind == 1) {
@@ -1118,6 +1142,7 @@ void execute_qwen4exp_trunk_cuda(
                     run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
                                q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
                                mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify, HcMixPath::Trunk);
+                    record_draft_tap(il, mixed.ptr<float>(), 0, M);
                     run_qwen4_gdn(ctx, gdn_layers[q4l.sub_index], gdn_states[q4l.sub_index], q4l.sub_index,
                                   mixed.ptr<float>(), block_out.ptr<float>(), M, use_fused, verify, gdn_replay);
                     run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
@@ -1156,6 +1181,7 @@ void execute_qwen4exp_trunk_cuda(
                     run_hc_mix(ctx, res_hc.ptr<float>(), q4l.hc_attn_norm, q4l.hc_attn_down_inject,
                                q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
                                mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, hc_lr, eps, use_fused, verify, HcMixPath::Trunk);
+                    record_draft_tap(il, mixed.ptr<float>(), 0, M);
                 });
                 if (le) {
                     FUSIONRT_CUDA_CHECK(cudaEventRecord(le->pre_b, stream));
@@ -1220,6 +1246,7 @@ void execute_qwen4exp_trunk_cuda(
                            q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
                            sub_mixed, sub_inject, sm, hc, H, hc_lr, eps, use_fused, verify, HcMixPath::Trunk);
             });
+            record_draft_tap(il, sub_mixed, sub, sm);
             if (q4l.kind == 1) {
                 pp_run(pp.gdn_ms, [&]() {
                     run_qwen4_gdn(ctx, gdn_layers[q4l.sub_index], gdn_states[q4l.sub_index], q4l.sub_index,
@@ -1578,12 +1605,12 @@ void execute_layered_trunk(CudaContext& ctx, const CudaModelWeights& weights, Cu
     int rows, int start_pos, bool fused, bool compute_logits, bool all_logits,
     bool verify, float* draft_seed, GdnReplay* gdn, CudaTrunkReplay* replay, LayerTrace* trace,
     bool use_graph, bool reuse_embedding_scratch, const int* pos_dev, const int* kv_len_dev, int sam_graph_kv_end,
-    const int32_t* mrope_positions, int rope_offset) {
+    const int32_t* mrope_positions, int rope_offset, const DraftObservation* observation) {
     execute_qwen4exp_trunk_cuda(ctx, weights, sessions.qwen4exp_state(), sessions.kv(), sessions.gdn(),
         embeddings, host_tokens, logits, rows, start_pos, fused, compute_logits, all_logits, verify,
         draft_seed, gdn, replay ? &replay->records : nullptr, trace, use_graph, reuse_embedding_scratch,
         pos_dev, kv_len_dev, sam_graph_kv_end > 0 ? &sessions : nullptr, sam_graph_kv_end,
-        mrope_positions, rope_offset);
+        mrope_positions, rope_offset, observation);
     auto& state = sessions.qwen4exp_state();
     if (!verify) state.committed_tokens = start_pos + rows;
     state.rope_offset = rope_offset;
