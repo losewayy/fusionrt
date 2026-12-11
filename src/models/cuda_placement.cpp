@@ -202,14 +202,18 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     if (raw.cfg.moe.global_arena && expert_layers > 0 && all_expert_bytes > available / 2 &&
         available >= (size_t{256} << 20) && raw.cfg.moe.vram_reserve_mib > 0) {
         const size_t base_reserve = static_cast<size_t>(raw.cfg.moe.vram_reserve_mib) << 20;
+        // On Windows WDDM, saving prefix checkpoints (GDN/QSA), KV page growth, and CUDA Graph
+        // capture after initial load can silently evict KV pages to system RAM unless enough
+        // driver headroom stays unallocated outside the MoE arena.
+        const size_t wddm_base = memory.uses_wddm && raw.cfg.moe.vram_reserve_mib >= 400
+            ? std::max(base_reserve, size_t{640} << 20)
+            : base_reserve;
         // Reserve extra CUDA Graph & workspace headroom when native MTP verify is active.
-        // On Windows WDDM, multi-width M=1..4 verify graphs + draft graph can tip desktop-shared
-        // 12 GB GPUs over the WDDM silent paging cliff unless extra driver headroom is kept free.
         const size_t mtp_extra = raw.layers.size() > static_cast<size_t>(raw.cfg.num_layers)
-            ? (memory.uses_wddm ? (size_t{384} << 20) : (size_t{128} << 20))
+            ? (memory.uses_wddm ? (size_t{192} << 20) : (size_t{128} << 20))
             : 0;
-        const size_t cap_div = mtp_extra > 0 && memory.uses_wddm ? 6 : 8;
-        const size_t reserve = std::min(base_reserve + mtp_extra, available / cap_div);
+        const size_t cap_div = memory.uses_wddm ? 6 : 8;
+        const size_t reserve = std::min(wddm_base + mtp_extra, available / cap_div);
         effective -= reserve;
         available -= reserve;
         std::clog << "MoE global arena vram_reserve_bytes=" << reserve << '\n';
