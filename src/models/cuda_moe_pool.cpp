@@ -547,12 +547,13 @@ void CudaMoePool::launch_swaps_for_layer(int pool_layer, std::span<const int32_t
 
 void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<const int32_t>>> layer_routes,
                                      cudaStream_t stream, bool force, int total_budget, int per_layer_cap,
-                                     double* out_host_ms, size_t* out_bytes, int* out_moves) {
+                                     double* out_host_ms, size_t* out_bytes, int* out_moves,
+                                     bool cadence_checked) {
     if (prefill_active || layer_routes.empty() || total_budget <= 0 || per_layer_cap <= 0) return;
     // An eager layer can fall back inside an otherwise asynchronous traversal.
     // Defer its swap: the issuer can still take leases until the step closes.
     if (swap_in_flight || (prefetch && async_step_in_flight)) return;
-    if (!force && (decode_ticks % arena.config().adapt_every != 0)) return;
+    if (!force && !cadence_checked && (decode_ticks % arena.config().adapt_every != 0)) return;
 
     const auto t0 = out_host_ms ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const size_t per_slot = slot_weight_bytes();
@@ -810,7 +811,7 @@ void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens, CudaSharedEx
     }
 
     const size_t n = layers.size();
-    if (!has_decoded_ && readonly_cache) {
+    if (readonly_cache) {
         const size_t counts = n * static_cast<size_t>(E);
         if (!prefill_route_counts_host) prefill_route_counts_host = alloc_pinned_ints(counts);
         if (prefill_route_counts_host) {
@@ -1046,7 +1047,7 @@ void CudaMoePool::record_prefill_layer_done(int parity, cudaStream_t stream) {
 
 void CudaMoePool::record_prefill_routes_async(int pool_layer, const int32_t* d_topk_idx, int count_ints,
                                               cudaStream_t stream) {
-    if (!prefill_active || has_decoded_ || count_ints <= 0 || !d_topk_idx) return;
+    if (!prefill_active || (!readonly_cache && has_decoded_) || count_ints <= 0 || !d_topk_idx) return;
     if (readonly_cache) {
         if (prefill_route_counts_device) {
             cuda_ops::accumulate_moe_route_counts(d_topk_idx, count_ints,
@@ -1130,8 +1131,37 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
     const int borrow_begin = leave.restored.begin;
     const size_t n = layers.size();
 
-    // Seed L1 with prompt top-K only before first decode on cold starts; when a
-    // calibrated .fprof initialized L1 or decode already ran, preserve L1 cleanly.
+    const bool prompt_tail_refill = prefill_warmed && readonly_cache && prefill_route_counts_device &&
+                                    borrow_begin < l1_slots && (fprof_seeded || has_decoded_);
+    if (prompt_tail_refill) {
+        int32_t peak_count = 0;
+        const size_t total_gids = layer_count * static_cast<size_t>(E);
+        for (size_t gid = 0; gid < total_gids; ++gid) {
+            peak_count = std::max(peak_count, prefill_route_counts_host.get()[gid]);
+        }
+        if (peak_count > 0) {
+            // Gently fold this prompt's routing histogram into arena heat (capped at 24 per expert)
+            // so prompt-hot experts promoted into the already-dirty borrowed tail survive early decode
+            // without overwhelming calibrated .fprof core residents.
+            std::vector<int32_t> scaled(static_cast<size_t>(E), 0);
+            for (size_t layer = 0; layer < layer_count; ++layer) {
+                const int32_t* row = prefill_route_counts_host.get() + layer * static_cast<size_t>(E);
+                for (int e = 0; e < E; ++e) {
+                    if (row[e] > 0) {
+                        scaled[static_cast<size_t>(e)] = std::max<int32_t>(
+                            1, static_cast<int32_t>((int64_t{row[e]} * 24 + peak_count - 1) / peak_count));
+                    } else {
+                        scaled[static_cast<size_t>(e)] = 0;
+                    }
+                }
+                arena.warm_prefill_counts(static_cast<int>(layer), scaled);
+            }
+        }
+    }
+
+    // Seed L1 with prompt top-K on cold starts; when .fprof or prior decode owns the hot core,
+    // keep [0..borrow_begin) untouched and refill the already-dirty borrowed tail with this prompt's
+    // hottest non-core experts at zero extra PCIe cost.
     std::vector<int32_t> target_resident(static_cast<size_t>(l1_slots), -1);
     std::vector<uint8_t> keep_slot(static_cast<size_t>(l1_slots), 0);
     if (prefill_warmed && !has_decoded_ && !fprof_seeded) {
@@ -1146,6 +1176,47 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
             const int32_t cur_slot = arena.l1_slot(gid);
             if (cur_slot >= 0 && cur_slot < borrow_begin) continue;
             target_resident[static_cast<size_t>(dst_s++)] = gid;
+        }
+    } else if (prompt_tail_refill) {
+        const size_t total_gids = layer_count * static_cast<size_t>(E);
+        std::vector<uint8_t> chosen(total_gids, 0);
+        for (int s = 0; s < borrow_begin; ++s) {
+            const int32_t gid = arena.slot_expert(s);
+            target_resident[static_cast<size_t>(s)] = gid;
+            keep_slot[static_cast<size_t>(s)] = 1;
+            if (gid >= 0 && static_cast<size_t>(gid) < total_gids) chosen[static_cast<size_t>(gid)] = 1;
+        }
+        std::vector<int32_t> prompt_cands;
+        prompt_cands.reserve(static_cast<size_t>(l1_slots - borrow_begin) * 2);
+        const int32_t* counts = prefill_route_counts_host.get();
+        for (size_t gid = 0; gid < total_gids; ++gid) {
+            if (chosen[gid] || counts[gid] <= 0) continue;
+            prompt_cands.push_back(static_cast<int32_t>(gid));
+        }
+        const size_t tail_need = static_cast<size_t>(l1_slots - borrow_begin);
+        const size_t take = std::min(prompt_cands.size(), tail_need);
+        if (take > 0) {
+            std::partial_sort(prompt_cands.begin(), prompt_cands.begin() + static_cast<std::ptrdiff_t>(take),
+                              prompt_cands.end(), [&](int32_t lhs, int32_t rhs) {
+                                  if (counts[lhs] != counts[rhs]) return counts[lhs] > counts[rhs];
+                                  const double hl = arena.placement_heat(lhs);
+                                  const double hr = arena.placement_heat(rhs);
+                                  if (hl != hr) return hl > hr;
+                                  return lhs < rhs;
+                              });
+        }
+        int dst_s = borrow_begin;
+        for (size_t i = 0; i < take; ++i) {
+            const int32_t gid = prompt_cands[i];
+            target_resident[static_cast<size_t>(dst_s++)] = gid;
+            chosen[static_cast<size_t>(gid)] = 1;
+        }
+        for (int s = borrow_begin; s < l1_slots && dst_s < l1_slots; ++s) {
+            const int32_t gid = arena.slot_expert(s);
+            if (gid >= 0 && static_cast<size_t>(gid) < total_gids && !chosen[static_cast<size_t>(gid)]) {
+                target_resident[static_cast<size_t>(dst_s++)] = gid;
+                chosen[static_cast<size_t>(gid)] = 1;
+            }
         }
     } else {
         for (int s = 0; s < l1_slots; ++s) {
@@ -1564,6 +1635,8 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
     ++lifetime_observations;
 
     const int adapt_every = std::max(1, arena.config().adapt_every);
+    const bool early_fast_tick = decode_ticks <= 32 && (decode_ticks % std::min(adapt_every, 4) == 0);
+    const bool regular_tick = (decode_ticks % adapt_every == 0);
     if (swap_in_flight && !missed_layers.empty()) {
         static const bool pprof = []() {
             const char* e = std::getenv("FUSIONRT_PREFILL_PROFILE");
@@ -1573,20 +1646,25 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
             std::fprintf(stderr, "[SWAP_SKIP tick=%lld] swap_in_flight still busy!\n", static_cast<long long>(decode_ticks));
         }
     }
-    if (!swap_in_flight && (decode_ticks % adapt_every == 0)) {
+    if (!swap_in_flight && (regular_tick || early_fast_tick)) {
         const double miss_rate = window_routes > 0
             ? static_cast<double>(window_misses) / static_cast<double>(window_routes)
             : 0.0;
-        window_routes = 0;
-        window_misses = 0;
-        if (!missed_layers.empty()) {
-            const int total_budget = miss_rate > 0.20 ? 64 : (miss_rate > 0.12 ? 32 : (miss_rate > 0.07 ? 12 : 4));
-            const int per_layer = miss_rate > 0.20 ? 8 : (miss_rate > 0.12 ? 4 : (miss_rate > 0.07 ? 2 : 1));
+        const bool should_adapt = regular_tick || miss_rate > 0.20;
+        if (should_adapt) {
+            window_routes = 0;
+            window_misses = 0;
+        }
+        if (should_adapt && !missed_layers.empty()) {
+            const int total_budget = !regular_tick ? 48
+                : (miss_rate > 0.20 ? 64 : (miss_rate > 0.12 ? 32 : (miss_rate > 0.07 ? 12 : 4)));
+            const int per_layer = !regular_tick ? 4
+                : (miss_rate > 0.20 ? 8 : (miss_rate > 0.12 ? 4 : (miss_rate > 0.07 ? 2 : 1)));
             int dbg_moves = 0;
             launch_swaps_batch(missed_layers, stream, false, total_budget, per_layer,
                                dp.active ? &dp.moe_admit_host_ms : nullptr,
                                dp.active ? &dp.moe_admit_bytes : nullptr,
-                               &dbg_moves);
+                               &dbg_moves, /*cadence_checked=*/true);
             if (dp.active) dp.moe_admit_moves += dbg_moves;
             static const bool pprof = []() {
                 const char* e = std::getenv("FUSIONRT_PREFILL_PROFILE");

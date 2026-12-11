@@ -199,7 +199,8 @@ struct CudaMoePool {
                                 double* out_host_ms = nullptr, size_t* out_bytes = nullptr, int* out_moves = nullptr);
     void launch_swaps_batch(std::span<const std::pair<int, std::span<const int32_t>>> layer_routes,
                             cudaStream_t stream, bool force, int total_budget, int per_layer_cap,
-                            double* out_host_ms = nullptr, size_t* out_bytes = nullptr, int* out_moves = nullptr);
+                            double* out_host_ms = nullptr, size_t* out_bytes = nullptr, int* out_moves = nullptr,
+                            bool cadence_checked = false);
 
     // Elastic prefill lifecycle
     bool prefill_has_more_chunks = true;
