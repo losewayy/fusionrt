@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fusionrt/cuda_kernels.h"
+#include "kv_turboquant.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -56,31 +57,42 @@ __device__ __forceinline__ int kv_packed_row(int token, int head) {
 struct KvQ4 { uint8_t packed; };
 
 template<class T>
+inline constexpr bool kv_tq3_plane = std::is_same_v<std::remove_cv_t<T>, KvTq3>;
+
+template<class T>
 inline constexpr bool kv_block_packed = std::is_same_v<std::remove_cv_t<T>, int8_t> ||
-    std::is_same_v<std::remove_cv_t<T>, uint8_t> || std::is_same_v<std::remove_cv_t<T>, KvQ4>;
+    std::is_same_v<std::remove_cv_t<T>, uint8_t> || std::is_same_v<std::remove_cv_t<T>, KvQ4> ||
+    kv_tq3_plane<T>;
 
 template<bool Value, class T>
 inline constexpr bool kv_q4_plane = std::is_same_v<std::remove_cv_t<T>, KvQ4> ||
     (Value && std::is_same_v<std::remove_cv_t<T>, uint8_t>);
 
 template <bool Value, typename T>
+__device__ __forceinline__ int64_t kv_payload_bytes(int64_t elements) {
+    if constexpr (kv_tq3_plane<T>) return (elements / 32) * 12;
+    else if constexpr (kv_q4_plane<Value, T>) return elements / 2;
+    else return elements;
+}
+
+template <bool Value, typename T>
 __device__ __forceinline__ T* kv_row(T* contiguous, CudaKvView cache, int token, int head, int heads, int dim) {
     if (!cache.pages) return contiguous + (static_cast<int64_t>(token) * heads + head) * dim;
     auto* page = cache.pages[token / kKvPageTokens];
     if constexpr (kv_block_packed<T>) {
-        constexpr int packing = kv_q4_plane<Value, T> ? 2 : 1;
         return reinterpret_cast<T*>(page + (Value ? cache.plane_bytes : 0)) +
-               kv_packed_row(token, head) * (dim / packing);
+               kv_packed_row(token, head) * kv_payload_bytes<Value, T>(dim);
     } else {
         return reinterpret_cast<T*>(page + (Value ? cache.plane_bytes : 0)) +
                ((token % kKvPageTokens) * heads + head) * dim;
     }
 }
 
-template <bool Value, bool Q4 = false>
+template <bool Value, bool Q4 = false, bool TQ3 = false>
 __device__ __forceinline__ half* kv_scales(CudaKvView cache, int token, int head, int dim) {
     auto* page = cache.pages[token / kKvPageTokens];
-    return reinterpret_cast<half*>(page + (Value ? cache.plane_bytes : 0) + cache.elements / (Q4 ? 2 : 1)) +
+    const int64_t payload = TQ3 ? (cache.elements / 32) * 12 : cache.elements / (Q4 ? 2 : 1);
+    return reinterpret_cast<half*>(page + (Value ? cache.plane_bytes : 0) + payload) +
            kv_packed_row(token, head) * (dim / 32);
 }
 
@@ -91,7 +103,10 @@ __device__ __forceinline__ int kv_q4_nibble(const uint8_t* row, int d) {
 template <bool Value, typename Cache>
 __device__ __forceinline__ float kv_value(const Cache* row, CudaKvView cache,
                                          int token, int head, int dim, int d) {
-    if constexpr (kv_block_packed<Cache>) {
+    if constexpr (kv_tq3_plane<Cache>) {
+        return kv_dequantize_tq3_elem(reinterpret_cast<const uint8_t*>(row),
+                                      kv_scales<Value, false, true>(cache, token, head, dim)[d / 32], d);
+    } else if constexpr (kv_block_packed<Cache>) {
         constexpr bool q4 = kv_q4_plane<Value, Cache>;
         int q;
         if constexpr (q4) q = kv_q4_nibble(reinterpret_cast<const uint8_t*>(row), d);

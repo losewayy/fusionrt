@@ -561,7 +561,7 @@ VkContext::VkContext(uint32_t device_index, size_t weight_arena_mb, size_t scrat
 }
 
 void VkContext::set_kv_dtype(std::optional<DType> dtype) {
-    if (dtype && !is_kv_dtype(*dtype))
+    if (dtype && (!is_kv_dtype(*dtype) || *dtype == DType::TQ3))
         throw std::invalid_argument("Vulkan KV cache supports F32, F16, BF16, F8_E4M3, Q8_0, K8V4 and K4V4");
     kv_dtype_ = dtype;
 }

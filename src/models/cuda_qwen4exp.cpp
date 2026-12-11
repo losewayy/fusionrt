@@ -589,7 +589,7 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
         }
     } else if ((hd == 64 || hd == 128 || hd == 256 || hd == 512) &&
                (kv_state.dtype == DType::F16 || kv_state.dtype == DType::Q8_0 ||
-                kv_state.dtype == DType::K8V4 || kv_state.dtype == DType::K4V4 ||
+                kv_state.dtype == DType::K8V4 || kv_state.dtype == DType::K4V4 || kv_state.dtype == DType::TQ3 ||
                 kv_state.dtype == DType::BF16 || kv_state.dtype == DType::F8_E4M3 ||
                 (hd != 512 && kv_state.dtype == DType::F32 && start_pos + M >= 512))) {
         cuda_ops::gqa_prefill_online_f32(

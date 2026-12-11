@@ -85,6 +85,7 @@ enum class DType : uint8_t {
     I8,
 #undef FUSIONRT_CODEC_ENUM
     Q5_KA,     // CUDA: 256 Q5_K weights with aligned K32 quants
+    TQ3,       // CUDA KV policy: 3-bit Hadamard-rotated Lloyd-Max (14 B / 32 elems = 3.5 bpw)
 };
 
 static_assert(static_cast<unsigned>(DType::PTQ1_0) == 29);
@@ -239,7 +240,8 @@ inline constexpr bool is_weight_codec_dtype(DType dt) {
 
 inline constexpr size_t dtype_block_size(DType dt) {
     switch (dt) {
-        case DType::Q8_1: return 32;
+        case DType::Q8_1:
+        case DType::TQ3: return 32;
         case DType::Q4_KA:
         case DType::Q5_KA:
         case DType::Q6_A:
@@ -272,6 +274,7 @@ inline constexpr size_t dtype_type_size(DType dt) {
         case DType::Q4_A: return sizeof(BlockQ4_A);
         case DType::Q8_A: return sizeof(BlockQ8_A);
         case DType::Q8_1: return sizeof(BlockQ8_1);
+        case DType::TQ3: return 14;
 #define FUSIONRT_GGML_BYTES(name, id, block, bytes) case DType::name: return bytes;
         FUSIONRT_GGML_FORMATS(FUSIONRT_GGML_BYTES)
         FUSIONRT_EXTRA_WEIGHT_CODECS(FUSIONRT_GGML_BYTES)
@@ -298,7 +301,7 @@ inline constexpr DType kv_value_dtype(DType dtype) {
 }
 
 inline constexpr bool kv_is_block_quantized(DType dtype) {
-    return dtype == DType::Q8_0 || dtype == DType::K8V4 || dtype == DType::K4V4;
+    return dtype == DType::Q8_0 || dtype == DType::K8V4 || dtype == DType::K4V4 || dtype == DType::TQ3;
 }
 
 inline constexpr bool is_kv_dtype(DType dtype) {
@@ -318,6 +321,7 @@ inline const char* dtype_name(DType dt) {
         case DType::Q8_0: return "Q8_0";
         case DType::K8V4: return "K8V4";
         case DType::K4V4: return "K4V4";
+        case DType::TQ3:  return "TQ3";
         case DType::Q4_0: return "Q4_0";
         case DType::I32:  return "I32";
         case DType::U8:   return "U8";

@@ -70,11 +70,48 @@ struct KvTileLoader {
     template <class Out>
     static constexpr bool Async = std::is_same_v<Out, Cache> && sizeof(Cache) == 2;
 
-    // One lane per quant block. Q4 reads both nibbles from the *same* 128-bit
-    // payload; Q8 uses two adjacent 128-bit loads. Each block reads one scale.
-    template <bool Q4, bool Residual, bool FromShared, class Out, class Address>
+    // One lane per quant block. TQ3 reads 12 B bit-planes + 1 scale and applies inverse 32-FWHT;
+    // Q4 reads both nibbles from the same 128-bit payload; Q8 uses two adjacent 128-bit loads.
+    template <bool Q4, bool TQ3, bool Residual, bool FromShared, class Out, class Address>
     __device__ static __forceinline__ void quant_block(const uint8_t* src, int64_t count,
         int64_t block, int r, int d, bool valid, Address addr) {
+        if constexpr (TQ3) {
+            float v[32];
+            if (valid) {
+                const half scale = reinterpret_cast<const half*>(src + (count / 32) * 12)[block];
+                kv_dequantize_tq3_block(src + block * 12, scale, v, FromShared);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 32; ++j) v[j] = 0.0f;
+            }
+            if constexpr (std::is_same_v<Out, float>) {
+                #pragma unroll
+                for (int off = 0; off < 32; off += 4) {
+                    *reinterpret_cast<float4*>(addr(r, d + off)) = {v[off], v[off + 1], v[off + 2], v[off + 3]};
+                }
+            } else {
+                static_assert(std::is_same_v<Out, half>);
+                #pragma unroll
+                for (int off = 0; off < 32; off += 8) {
+                    auto pack2 = [&](float a, float b) {
+                        const half2 h = __floats2half2_rn(a, b);
+                        if constexpr (Residual) {
+                            const float2 hf = __half22float2(h);
+                            return __floats2half2_rn(a - hf.x, b - hf.y);
+                        }
+                        return h;
+                    };
+                    const half2 h0 = pack2(v[off], v[off + 1]);
+                    const half2 h1 = pack2(v[off + 2], v[off + 3]);
+                    const half2 h2 = pack2(v[off + 4], v[off + 5]);
+                    const half2 h3 = pack2(v[off + 6], v[off + 7]);
+                    *reinterpret_cast<uint4*>(addr(r, d + off)) = {
+                        reinterpret_cast<const unsigned&>(h0), reinterpret_cast<const unsigned&>(h1),
+                        reinterpret_cast<const unsigned&>(h2), reinterpret_cast<const unsigned&>(h3)};
+                }
+            }
+            return;
+        }
         uint4 lo{}, hi{};
         half scale = __float2half_rn(0.f);
         if (valid) {
@@ -141,7 +178,8 @@ struct KvTileLoader {
         if constexpr (Quantized) {
             for (int i = threadIdx.x; i < Rows * Groups; i += Threads) {
                 const int r = i / Groups, g = i % Groups;
-                quant_block<kv_q4_plane<Value, Cache>, Residual, FromShared, Out>(src, elements(), (row + r * stride) * Groups + g,
+                quant_block<kv_q4_plane<Value, Cache>, kv_tq3_plane<Cache>, Residual, FromShared, Out>(
+                    src, elements(), (row + r * stride) * Groups + g,
                     r, g * 32, base + r >= first && base + r < end, addr);
             }
         } else {
@@ -187,8 +225,8 @@ struct KvTileLoader {
 template <int HD, typename Cache, int Rows, int Threads>
 struct KvPackedStage {
     using Loader = KvTileLoader<HD, Cache, Rows, Threads>;
-    static constexpr int KWidth = kv_q4_plane<false, Cache> ? HD / 2 : HD;
-    static constexpr int VWidth = kv_q4_plane<true, Cache> ? HD / 2 : HD;
+    static constexpr int KWidth = kv_tq3_plane<Cache> ? (HD * 3 / 8) : (kv_q4_plane<false, Cache> ? HD / 2 : HD);
+    static constexpr int VWidth = kv_tq3_plane<Cache> ? (HD * 3 / 8) : (kv_q4_plane<true, Cache> ? HD / 2 : HD);
     static constexpr int ScaleWidth = HD / 16;
     static constexpr int KeyBytes = Rows * (KWidth + ScaleWidth);
     static constexpr int Bytes = KeyBytes + Rows * (VWidth + ScaleWidth);
@@ -197,7 +235,7 @@ struct KvPackedStage {
     __device__ static void copy_plane(uint8_t* dst, const uint8_t* src, const Loader& in) {
         static_assert(ScaleWidth == 8 || ScaleWidth == 16);
         const int64_t row = in.first_row();
-        const auto* scales = src + in.elements() / (HD / Width) + row * ScaleWidth;
+        const auto* scales = src + (in.elements() * Width) / HD + row * ScaleWidth;
         src += row * Width;
         auto* out_scales = dst + Rows * Width;
         if (in.source.cache.pages && in.base >= in.first && in.base + Rows <= in.end) {

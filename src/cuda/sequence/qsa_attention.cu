@@ -1372,6 +1372,7 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
         else if (kv_view.dtype == DType::Q8_0) dispatch_group.template operator()<int8_t>();
         else if (kv_view.dtype == DType::K8V4) dispatch_group.template operator()<uint8_t>();
         else if (kv_view.dtype == DType::K4V4) dispatch_group.template operator()<KvQ4>();
+        else if (kv_view.dtype == DType::TQ3) dispatch_group.template operator()<KvTq3>();
         else throw std::invalid_argument("QSA paged GQA unsupported KV dtype");
 
         if (splits > 1) {
@@ -1399,6 +1400,7 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
     else if (kv_view.dtype == DType::Q8_0) launch.template operator()<int8_t>();
     else if (kv_view.dtype == DType::K8V4) launch.template operator()<uint8_t>();
     else if (kv_view.dtype == DType::K4V4) launch.template operator()<KvQ4>();
+    else if (kv_view.dtype == DType::TQ3) launch.template operator()<KvTq3>();
     else throw std::invalid_argument("QSA paged GQA unsupported KV dtype");
 }
 

@@ -668,6 +668,12 @@ if(FUSIONRT_BUILD_TESTS)
         target_link_libraries(fusionrt_attention_tests PRIVATE fusionrt_ops)
         add_test(NAME fusionrt_cuda_attention_noncausal COMMAND fusionrt_attention_tests)
         set_tests_properties(fusionrt_cuda_attention_noncausal PROPERTIES LABELS gpu TIMEOUT 180 SKIP_RETURN_CODE 77)
+
+        add_executable(fusionrt_tq3_kv_tests tests/test_tq3_kv_cuda.cpp)
+        target_include_directories(fusionrt_tq3_kv_tests PRIVATE src)
+        target_link_libraries(fusionrt_tq3_kv_tests PRIVATE fusionrt_core)
+        add_test(NAME fusionrt_cuda_tq3_kv COMMAND fusionrt_tq3_kv_tests)
+        set_tests_properties(fusionrt_cuda_tq3_kv PROPERTIES LABELS gpu TIMEOUT 180)
     endif()
 
     add_executable(fusionrt_tests
