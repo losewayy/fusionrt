@@ -53,7 +53,8 @@ ExpertStore::ExpertStore(EncodedPlanes encoded) : encoded_(std::move(encoded)) {
 CpuMoeMappedNvfp4 ExpertStore::cpu_mapped_nvfp4(CpuMoeMode mode) const {
     if (modelopt_nvfp4_) {
         if (const auto dot = cpu_moe_mapped_nvfp4_dot(mode))
-            return {encoded_[0], encoded_[1], encoded_[2], dot, cpu_moe_mapped_nvfp4_rows(mode)};
+            return {encoded_[0], encoded_[1], encoded_[2], dot, cpu_moe_mapped_nvfp4_rows(mode),
+                    cpu_moe_mapped_nvfp4_gate_up_chunk(mode), cpu_moe_mapped_nvfp4_down_chunk(mode)};
     }
     return {};
 }

@@ -615,6 +615,117 @@ inline void test_qwen4exp_ops() {
             expect_close(got_vec, gqa_expected, 0.0, 1e-2,
                          "QSA MMA paged Q8_0 GQA hd=" + std::to_string(hd_case));
         }
+        // Verify Stage 4 qsa_pool_verify_dev_f32 matches qsa_pool_index_keys_f32 bit-accurately
+        // across all tail_len = 0..3 without mutating raw_tail_k.
+        for (int tail_len = 0; tail_len < kQsaBlockTokens; ++tail_len) {
+            auto rewind = ctx.scratch_arena().scoped_rewind();
+            auto& arena = ctx.scratch_arena();
+            constexpr int M_ver = 8;
+            constexpr int idx_d = 128;
+            constexpr int rot_d = 64;
+            constexpr int base_blk = 1024;
+            const int start_pos = base_blk * kQsaBlockTokens + tail_len;
+            const int total_raw = tail_len + M_ver;
+            const int new_blocks = total_raw / kQsaBlockTokens;
+            HostTensor h_tail = rand_f32({kQsaBlockTokens, idx_d}, rng, 0.4f);
+            HostTensor h_raw = rand_f32({M_ver, idx_d}, rng, 0.4f);
+            HostTensor h_norm = rand_f32({idx_d}, rng, 0.5f);
+            for (int i = 0; i < idx_d; ++i) h_norm.data<float>()[i] += 1.0f;
+            HostTensor h_assembled({total_raw, idx_d}, DType::F32);
+            if (tail_len > 0) {
+                std::memcpy(h_assembled.data<float>(), h_tail.data<float>(),
+                            static_cast<size_t>(tail_len) * idx_d * sizeof(float));
+            }
+            std::memcpy(h_assembled.data<float>() + static_cast<size_t>(tail_len) * idx_d,
+                        h_raw.data<float>(), static_cast<size_t>(M_ver) * idx_d * sizeof(float));
+            HostTensor h_pos({1}, DType::I32);
+            h_pos.data<int32_t>()[0] = start_pos;
+
+            Tensor d_tail = ctx.upload(h_tail, false);
+            Tensor d_raw = ctx.upload(h_raw, false);
+            Tensor d_norm = ctx.upload(h_norm, false);
+            Tensor d_assembled = ctx.upload(h_assembled, false);
+            Tensor d_pos = ctx.upload(h_pos, false);
+            Tensor d_pooled_ref = arena.alloc_tensor({new_blocks, idx_d}, DType::F32);
+            Tensor d_pooled_dev = arena.alloc_tensor({base_blk + new_blocks + 2, idx_d}, DType::F32);
+            FUSIONRT_CUDA_CHECK(cudaMemsetAsync(d_pooled_dev.ptr(), 0, d_pooled_dev.nbytes(), ctx.stream()));
+
+            cuda_ops::qsa_pool_index_keys_f32(
+                d_assembled.ptr<float>(), d_pooled_ref.ptr<float>(), d_norm.ptr<float>(),
+                new_blocks, idx_d, rot_d, 1e-6f, false, 1000000.0f, base_blk, ctx.stream());
+            cuda_ops::qsa_pool_verify_dev_f32(
+                d_raw.ptr<float>(), d_pooled_dev.ptr<float>(), d_tail.ptr<float>(), d_norm.ptr<float>(),
+                d_pos.ptr<int32_t>(), M_ver, kQsaBlockTokens, idx_d, rot_d, 1e-6f, false, 1000000.0f, ctx.stream());
+            ctx.synchronize();
+
+            HostTensor got_ref = ctx.download(d_pooled_ref);
+            HostTensor got_dev = ctx.download(d_pooled_dev.slice_dim0(base_blk, new_blocks));
+            HostTensor got_tail = ctx.download(d_tail);
+            std::vector<float> ref_vec(got_ref.data<float>(), got_ref.data<float>() + new_blocks * idx_d);
+            std::vector<double> ref_d(ref_vec.begin(), ref_vec.end());
+            std::vector<float> dev_vec(got_dev.data<float>(), got_dev.data<float>() + new_blocks * idx_d);
+            expect_close(dev_vec, ref_d, 0.0, 1e-5,
+                         "qsa_pool_verify_dev_f32 tail_len=" + std::to_string(tail_len));
+            std::vector<float> tail_got(got_tail.data<float>(), got_tail.data<float>() + kQsaBlockTokens * idx_d);
+            std::vector<double> tail_exp(h_tail.data<float>(), h_tail.data<float>() + kQsaBlockTokens * idx_d);
+            expect_close(tail_got, tail_exp, 0.0, 0.0,
+                         "qsa_pool_verify_dev_f32 preserves raw_tail_k");
+        }
+        // Verify Stage 4 qsa_dequant_kv_to_f16 (K4V4 and TQ3) matches paged qsa_sparse_gqa_f32.
+        for (DType kv_dt : {DType::K4V4, DType::TQ3}) {
+            auto rewind = ctx.scratch_arena().scoped_rewind();
+            auto& arena = ctx.scratch_arena();
+            constexpr int M4 = 16, qh4 = 16, kvh4 = 2, hd4 = 128, tk4 = 64, sp4 = 320;
+            constexpr int kvl4 = sp4 + M4;
+            HostTensor h_q = rand_f32({M4, qh4, hd4}, rng, 0.25f);
+            HostTensor h_K = rand_f32({kvl4, kvh4, hd4}, rng, 0.25f);
+            HostTensor h_V = rand_f32({kvl4, kvh4, hd4}, rng, 0.25f);
+            HostTensor h_topk({M4, tk4}, DType::I32);
+            for (int m = 0; m < M4; ++m) {
+                const int elig = (sp4 + m) / kQsaBlockTokens;
+                for (int k = 0; k < tk4; ++k) {
+                    h_topk.data<int32_t>()[static_cast<size_t>(m) * tk4 + k] =
+                        (k < elig) ? static_cast<int32_t>((k * 5 + m) % elig) : -1;
+                }
+            }
+            auto cache = make_cuda_kv_view(arena, kv_dt, kvl4, kvh4, hd4);
+            CudaKvPool pool;
+            CudaKvPool::Table table;
+            pool.ensure(ctx, std::span(&cache, 1), table, 0, kvl4);
+            Tensor d_K = ctx.upload(h_K, false);
+            Tensor d_V = ctx.upload(h_V, false);
+            Tensor d_q = ctx.upload(h_q, false);
+            Tensor d_topk = ctx.upload(h_topk, false);
+            Tensor d_out_paged = arena.alloc_tensor({M4, qh4, hd4}, DType::F32);
+            Tensor d_out_flat = arena.alloc_tensor({M4, qh4, hd4}, DType::F32);
+            Tensor d_k_f16 = arena.alloc_tensor({kvl4, kvh4, hd4}, DType::F16);
+            Tensor d_v_f16 = arena.alloc_tensor({kvl4, kvh4, hd4}, DType::F16);
+            const size_t split_floats4 = cuda_ops::qsa_sparse_gqa_split_floats(M4, qh4, kvh4, hd4, tk4);
+            Tensor d_split4 = split_floats4 ? arena.alloc_tensor({static_cast<int64_t>(split_floats4)}, DType::F32) : Tensor{};
+            cuda_ops::batched_qk_norm_rope_kv_append_f32(
+                nullptr, d_K.ptr<float>(), d_V.ptr<float>(), nullptr, nullptr, nullptr, nullptr,
+                kvl4, 0, kvh4, hd4, 0, 0, kvl4, 1000000.0f, 1e-6f, true,
+                ctx.stream(), 0, kvh4 * hd4, kvh4 * hd4, nullptr, kv_dt, cache, false);
+            cuda_ops::qsa_sparse_gqa_f32(d_q.ptr<float>(), nullptr, nullptr, cache, d_topk.ptr<int32_t>(),
+                                         d_out_paged.ptr<float>(), M4, qh4, kvh4, hd4, tk4, sp4,
+                                         1.0f / std::sqrt(static_cast<float>(hd4)), ctx.stream(),
+                                         d_split4.data ? d_split4.ptr<float>() : nullptr, split_floats4);
+            cuda_ops::qsa_dequant_kv_to_f16(cache, d_k_f16.ptr(), d_v_f16.ptr(), kvl4, kvh4, hd4, ctx.stream());
+            CudaKvView flat_f16{};
+            flat_f16.dtype = DType::F16;
+            cuda_ops::qsa_sparse_gqa_f32(d_q.ptr<float>(), reinterpret_cast<const float*>(d_k_f16.ptr()),
+                                         reinterpret_cast<const float*>(d_v_f16.ptr()), flat_f16, d_topk.ptr<int32_t>(),
+                                         d_out_flat.ptr<float>(), M4, qh4, kvh4, hd4, tk4, sp4,
+                                         1.0f / std::sqrt(static_cast<float>(hd4)), ctx.stream(),
+                                         d_split4.data ? d_split4.ptr<float>() : nullptr, split_floats4);
+            ctx.synchronize();
+            HostTensor got_paged = ctx.download(d_out_paged);
+            HostTensor got_flat = ctx.download(d_out_flat);
+            std::vector<double> exp_d(got_paged.data<float>(), got_paged.data<float>() + M4 * qh4 * hd4);
+            std::vector<float> got_f(got_flat.data<float>(), got_flat.data<float>() + M4 * qh4 * hd4);
+            expect_close(got_f, exp_d, 0.0, 3e-3,
+                         std::string("qsa_dequant_kv_to_f16 ") + dtype_name(kv_dt));
+        }
     }
     std::cout << "  [PASS] QSA pooling + shared indexer Top-K + sparse GQA (contiguous F32 and paged F16)\n";
     std::cout << "Qwen4Exp ops differential tests passed.\n";

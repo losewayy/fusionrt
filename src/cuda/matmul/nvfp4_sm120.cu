@@ -81,7 +81,7 @@ __device__ __forceinline__ float gelu_tanh_fn(float x) {
     return (0.5f * x) * (1.0f + tanhf(0.7978845608028654f * x * (1.0f + 0.044715f * x * x)));
 }
 
-template <bool HasSwiglu, bool Geglu, bool HasNorm>
+template <bool HasSwiglu, bool Geglu, bool HasNorm, int Terms = 2>
 __global__ void k_quantize_nvfp4_act2(const float* __restrict__ src, const float* __restrict__ norm_w,
                                       float eps, Nvfp4Act2 dst, int rows, int K) {
     const int warp = threadIdx.x >> 5;
@@ -189,42 +189,42 @@ __global__ void k_quantize_nvfp4_act2(const float* __restrict__ src, const float
             const unsigned raw = static_cast<unsigned>(pair.__x);
             if (j < 4) w1_0 |= raw << (8 * j);
             else w1_1 |= raw << (8 * (j - 4));
-            const float r0 = x0 - d1 * fp4_val_f32(raw & 15u);
-            const float r1 = x1 - d1 * fp4_val_f32((raw >> 4) & 15u);
-            v[2 * j] = r0;
-            v[2 * j + 1] = r1;
-            rm = fmaxf(rm, fmaxf(fabsf(r0), fabsf(r1)));
-        }
-
-        const uint8_t s2 = f32_to_ue4m3(rm * inv_ga * (1.0f / 6.0f));
-        const float d2 = ue4m3_to_f32(s2) * g_a;
-        const float raw_inv2 = (d2 > 0.0f) ? (1.0f / d2) : 0.0f;
-        const float inv2 = isfinite(raw_inv2) ? raw_inv2 : 0.0f;
-
-        uint32_t w2_0 = 0, w2_1 = 0;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const __nv_fp4x2_e2m1 pair(make_float2(v[2 * j] * inv2, v[2 * j + 1] * inv2));
-            const unsigned raw = static_cast<unsigned>(pair.__x);
-            if (j < 4) w2_0 |= raw << (8 * j);
-            else w2_1 |= raw << (8 * (j - 4));
+            if constexpr (Terms > 1) {
+                const float r0 = x0 - d1 * fp4_val_f32(raw & 15u);
+                const float r1 = x1 - d1 * fp4_val_f32((raw >> 4) & 15u);
+                v[2 * j] = r0;
+                v[2 * j + 1] = r1;
+                rm = fmaxf(rm, fmaxf(fabsf(r0), fabsf(r1)));
+            }
         }
 
         reinterpret_cast<uint2*>(row_hw + b * 2)[0] = make_uint2(w1_0, w1_1);
-        reinterpret_cast<uint2*>(row_lw + b * 2)[0] = make_uint2(w2_0, w2_1);
-
         const unsigned sh1 = static_cast<unsigned>(s1) << (8 * (lane & 3));
-        const unsigned sh2 = static_cast<unsigned>(s2) << (8 * (lane & 3));
-        // Each 64-element block uses four lanes, even on the last partial warp.
-        // Combine pairs first so the second shuffle also brings in lane ^ 3.
         const unsigned group_mask = 0xfu << (lane & ~3);
         const unsigned pair1 = sh1 | __shfl_xor_sync(group_mask, sh1, 1);
-        const unsigned pair2 = sh2 | __shfl_xor_sync(group_mask, sh2, 1);
         const unsigned p1 = pair1 | __shfl_xor_sync(group_mask, pair1, 2);
-        const unsigned p2 = pair2 | __shfl_xor_sync(group_mask, pair2, 2);
-        if ((lane & 3) == 0) {
-            row_hs[b >> 2] = p1;
-            row_ls[b >> 2] = p2;
+        if ((lane & 3) == 0) row_hs[b >> 2] = p1;
+
+        if constexpr (Terms > 1) {
+            const uint8_t s2 = f32_to_ue4m3(rm * inv_ga * (1.0f / 6.0f));
+            const float d2 = ue4m3_to_f32(s2) * g_a;
+            const float raw_inv2 = (d2 > 0.0f) ? (1.0f / d2) : 0.0f;
+            const float inv2 = isfinite(raw_inv2) ? raw_inv2 : 0.0f;
+
+            uint32_t w2_0 = 0, w2_1 = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const __nv_fp4x2_e2m1 pair(make_float2(v[2 * j] * inv2, v[2 * j + 1] * inv2));
+                const unsigned raw = static_cast<unsigned>(pair.__x);
+                if (j < 4) w2_0 |= raw << (8 * j);
+                else w2_1 |= raw << (8 * (j - 4));
+            }
+            reinterpret_cast<uint2*>(row_lw + b * 2)[0] = make_uint2(w2_0, w2_1);
+
+            const unsigned sh2 = static_cast<unsigned>(s2) << (8 * (lane & 3));
+            const unsigned pair2 = sh2 | __shfl_xor_sync(group_mask, sh2, 1);
+            const unsigned p2 = pair2 | __shfl_xor_sync(group_mask, pair2, 2);
+            if ((lane & 3) == 0) row_ls[b >> 2] = p2;
         }
     }
 }
@@ -261,10 +261,10 @@ __device__ __forceinline__ void mma_nvfp4(float4& c, uint4 a, uint2 b, unsigned 
                    "r"(sfa), "h"(kId), "h"(kId), "r"(sfb), "h"(kId), "h"(kId));
 }
 
-template <int BM, int BN, int BK>
+template <int BM, int BN, int BK, int Terms = 2>
 struct Nvfp4Smem {
-    alignas(16) unsigned a_words[2][BM][BK * 8 + 4];
-    unsigned a_scale[2][BK][BM];
+    alignas(16) unsigned a_words[Terms][BM][BK * 8 + 4];
+    unsigned a_scale[Terms][BK][BM];
     alignas(16) unsigned b_words[BN][BK * 8 + 4];
     unsigned b_scale[BK][BN];
     float b_global[BK][BN];
@@ -327,16 +327,16 @@ __device__ __forceinline__ RegBBlock load_b_global(const uint8_t* w_base, int n_
     return out;
 }
 
-template <int BM, int BN, bool Scaled, int BK>
-__device__ __forceinline__ void store_a_smem(Nvfp4Smem<BM, BN, BK>& sm, const RegABlock& r, int term, int m, int part) {
+template <int BM, int BN, bool Scaled, int BK, int Terms>
+__device__ __forceinline__ void store_a_smem(Nvfp4Smem<BM, BN, BK, Terms>& sm, const RegABlock& r, int term, int m, int part) {
     unsigned* dst = sm.a_words[term][m] + part * 8;
     reinterpret_cast<uint4*>(dst)[0] = r.w0;
     reinterpret_cast<uint4*>(dst)[1] = r.w1;
     sm.a_scale[term][part][m] = r.sc;
 }
 
-template <int BM, int BN, bool Scaled, int BK>
-__device__ __forceinline__ void store_b_smem(Nvfp4Smem<BM, BN, BK>& sm, const RegBBlock& r, int n, int part) {
+template <int BM, int BN, bool Scaled, int BK, int Terms>
+__device__ __forceinline__ void store_b_smem(Nvfp4Smem<BM, BN, BK, Terms>& sm, const RegBBlock& r, int n, int part) {
     unsigned* dst = sm.b_words[n] + part * 8;
     reinterpret_cast<uint4*>(dst)[0] = r.w0;
     reinterpret_cast<uint4*>(dst)[1] = r.w1;
@@ -344,14 +344,14 @@ __device__ __forceinline__ void store_b_smem(Nvfp4Smem<BM, BN, BK>& sm, const Re
     if constexpr (Scaled) sm.b_global[part][n] = r.wg;
 }
 
-template <int BM, int BN, int WM, int Threads, bool Scaled, bool Grouped, int BK = kDefaultKBlocks>
+template <int BM, int BN, int WM, int Threads, bool Scaled, bool Grouped, int BK = kDefaultKBlocks, int Terms = 2>
 __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
     Nvfp4Act2 act, const uint8_t* __restrict__ w, float* __restrict__ y,
     int M, int N, int K,
     const MoeExpertTile* __restrict__ tiles, const int* __restrict__ tile_count,
     const int32_t* __restrict__ order, int input_divisor, int output_stride, int expert_rows,
     GroupedProjection projection = {}) {
-    __shared__ Nvfp4Smem<BM, BN, BK> sm;
+    __shared__ Nvfp4Smem<BM, BN, BK, Terms> sm;
     const int tid = threadIdx.x;
     const int groups = K / kBlockElems;
     constexpr size_t blk_bytes = Scaled ? 40 : 36;
@@ -410,7 +410,7 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
     __syncthreads();
 
     const int n_valid = min(BN, N - n0);
-    constexpr int ATotal = 2 * BM * BK;
+    constexpr int ATotal = Terms * BM * BK;
     constexpr int BTotal = BN * BK;
     constexpr int ASteps = (ATotal + Threads - 1) / Threads;
     constexpr int BSteps = (BTotal + Threads - 1) / Threads;
@@ -490,7 +490,7 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
             if constexpr (Scaled) {
                 float4 p[WM][kWN]{};
                 #pragma unroll
-                for (int term = 0; term < 2; ++term) {
+                for (int term = 0; term < Terms; ++term) {
                     #pragma unroll
                     for (int mi = 0; mi < WM; ++mi) {
                         const int m = wm + mi * 16;
@@ -517,7 +517,7 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
                 }
             } else {
                 #pragma unroll
-                for (int term = 0; term < 2; ++term) {
+                for (int term = 0; term < Terms; ++term) {
                     #pragma unroll
                     for (int mi = 0; mi < WM; ++mi) {
                         const int m = wm + mi * 16;
@@ -608,31 +608,45 @@ size_t act_bytes(int rows, int K) {
 }
 
 void quantize_f32(const float* x, const float* norm_w, float eps, void* act_buf,
-                  int rows, int K, cudaStream_t stream) {
+                  int rows, int K, cudaStream_t stream, bool single_term) {
     if (rows <= 0) return;
     if (K <= 0 || K % kBlockElems != 0)
         throw std::invalid_argument("nvfp4_sm120::quantize_f32 requires K divisible by 64");
     const auto dst = make_act_layout(act_buf, rows, K);
     constexpr int warps = 4;
     const int grid = (rows + warps - 1) / warps;
+    if (single_term) {
+        if (norm_w)
+            k_quantize_nvfp4_act2<false, false, true, 1><<<grid, warps * 32, 0, stream>>>(x, norm_w, eps, dst, rows, K);
+        else
+            k_quantize_nvfp4_act2<false, false, false, 1><<<grid, warps * 32, 0, stream>>>(x, nullptr, eps, dst, rows, K);
+        return;
+    }
     if (norm_w)
-        k_quantize_nvfp4_act2<false, false, true><<<grid, warps * 32, 0, stream>>>(x, norm_w, eps, dst, rows, K);
+        k_quantize_nvfp4_act2<false, false, true, 2><<<grid, warps * 32, 0, stream>>>(x, norm_w, eps, dst, rows, K);
     else
-        k_quantize_nvfp4_act2<false, false, false><<<grid, warps * 32, 0, stream>>>(x, nullptr, eps, dst, rows, K);
+        k_quantize_nvfp4_act2<false, false, false, 2><<<grid, warps * 32, 0, stream>>>(x, nullptr, eps, dst, rows, K);
 }
 
 void swiglu_quantize_f32(const float* gate_up, void* act_buf, int rows, int inter,
-                         bool geglu, cudaStream_t stream) {
+                         bool geglu, cudaStream_t stream, bool single_term) {
     if (rows <= 0) return;
     if (inter <= 0 || inter % kBlockElems != 0)
         throw std::invalid_argument("nvfp4_sm120::swiglu_quantize_f32 requires inter divisible by 64");
     const auto dst = make_act_layout(act_buf, rows, inter);
     constexpr int warps = 4;
     const int grid = (rows + warps - 1) / warps;
+    if (single_term) {
+        if (geglu)
+            k_quantize_nvfp4_act2<true, true, false, 1><<<grid, warps * 32, 0, stream>>>(gate_up, nullptr, 0.0f, dst, rows, inter);
+        else
+            k_quantize_nvfp4_act2<true, false, false, 1><<<grid, warps * 32, 0, stream>>>(gate_up, nullptr, 0.0f, dst, rows, inter);
+        return;
+    }
     if (geglu)
-        k_quantize_nvfp4_act2<true, true, false><<<grid, warps * 32, 0, stream>>>(gate_up, nullptr, 0.0f, dst, rows, inter);
+        k_quantize_nvfp4_act2<true, true, false, 2><<<grid, warps * 32, 0, stream>>>(gate_up, nullptr, 0.0f, dst, rows, inter);
     else
-        k_quantize_nvfp4_act2<true, false, false><<<grid, warps * 32, 0, stream>>>(gate_up, nullptr, 0.0f, dst, rows, inter);
+        k_quantize_nvfp4_act2<true, false, false, 2><<<grid, warps * 32, 0, stream>>>(gate_up, nullptr, 0.0f, dst, rows, inter);
 }
 
 void gemm_dense(const void* act_buf, const void* w, DType w_dtype, float* y,
@@ -672,7 +686,7 @@ void gemm_grouped_moe(const void* act_buf, int act_rows, const Tensor& w, float*
                       const MoeExpertTile* tiles, const int* tile_count, const int32_t* order,
                       int tile_rows, int tile_capacity, int N, int K,
                       int input_divisor, int output_stride, cudaStream_t stream,
-                      GroupedProjection projection) {
+                      GroupedProjection projection, bool single_term) {
     if (tile_capacity <= 0 || N <= 0 || act_rows <= 0) return;
     const int expert_rows = static_cast<int>(w.shape[1]);
     if (projection.first_column < 0 || projection.first_column > expert_rows - N)
@@ -681,14 +695,24 @@ void gemm_grouped_moe(const void* act_buf, int act_rows, const Tensor& w, float*
     const auto* wb = w.ptr<uint8_t>();
     const bool scaled = w.dtype == DType::NVFP4_SCALED;
     const dim3 grid(static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>(tile_capacity));
-    auto launch = [&]<int BM, int Threads, int KBlocks = kDefaultKBlocks>() {
+    auto launch = [&]<int BM, int Threads, int KBlocks = kDefaultKBlocks, int Terms = 2>() {
         if (scaled)
-            k_nvfp4_sm120_gemm<BM, 128, 1, Threads, true, true><<<grid, Threads, 0, stream>>>(
+            k_nvfp4_sm120_gemm<BM, 128, 1, Threads, true, true, kDefaultKBlocks, Terms><<<grid, Threads, 0, stream>>>(
                 act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride, expert_rows, projection);
         else
-            k_nvfp4_sm120_gemm<BM, 128, 1, Threads, false, true, KBlocks><<<grid, Threads, 0, stream>>>(
+            k_nvfp4_sm120_gemm<BM, 128, 1, Threads, false, true, KBlocks, Terms><<<grid, Threads, 0, stream>>>(
                 act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride, expert_rows, projection);
     };
+    if (single_term) {
+        if (tile_rows != 32) {
+            launch.template operator()<16, 128, kDefaultKBlocks, 1>();
+        } else if (!scaled && K % (kBlockElems * kWideKBlocks) == 0) {
+            launch.template operator()<32, 256, kWideKBlocks, 1>();
+        } else {
+            launch.template operator()<32, 256, kDefaultKBlocks, 1>();
+        }
+        return;
+    }
     if (tile_rows != 32) {
         launch.template operator()<16, 128>();
     } else if (!scaled && K % (kBlockElems * kWideKBlocks) == 0) {

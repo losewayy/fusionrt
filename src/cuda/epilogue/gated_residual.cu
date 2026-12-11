@@ -580,4 +580,90 @@ void mtp_hc_concat_f32(const float* e_norm, const float* h_norm, float* out,
     k_mtp_hc_concat<<<gr_grid_blocks(total), kGRThreads, 0, stream>>>(e_norm, h_norm, out, M, hc, H);
 }
 
+namespace {
+template <bool HasNorm>
+__global__ void k_qsa_pool_verify_dev(const float* __restrict__ raw_k, float* __restrict__ pooled_k,
+                                      const float* __restrict__ raw_tail_k, const float* __restrict__ norm_w,
+                                      const int* __restrict__ pos_dev, int M, int block_tokens,
+                                      int index_dim, int rope_dim, float eps, bool offset_norm,
+                                      float rope_theta) {
+    extern __shared__ float smem[];
+    float* vec = smem;               // [index_dim]
+    float* red = smem + index_dim;   // [32]
+
+    const int pos_cur = *pos_dev;
+    const int tail_len = pos_cur % block_tokens;
+    const int block_offset = pos_cur / block_tokens;
+    const int new_blocks = (tail_len + M) / block_tokens;
+    const int b = static_cast<int>(blockIdx.x);
+    if (b >= new_blocks) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const float inv_bt = 1.0f / static_cast<float>(block_tokens);
+    for (int i = tid; i < index_dim; i += static_cast<int>(blockDim.x)) {
+        float s = 0.0f;
+        for (int t = 0; t < block_tokens; ++t) {
+            const int row = b * block_tokens + t;
+            const float v = (row < tail_len)
+                ? raw_tail_k[static_cast<int64_t>(row) * index_dim + i]
+                : raw_k[static_cast<int64_t>(row - tail_len) * index_dim + i];
+            s += v;
+        }
+        vec[i] = s * inv_bt;
+    }
+    __syncthreads();
+
+    if constexpr (HasNorm) {
+        float sq = 0.0f;
+        for (int i = tid; i < index_dim; i += static_cast<int>(blockDim.x)) {
+            const float v = vec[i];
+            sq += v * v;
+        }
+        const float inv = rsqrtf(block_reduce_sum(sq, red) / static_cast<float>(index_dim) + eps);
+        for (int i = tid; i < index_dim; i += static_cast<int>(blockDim.x)) {
+            const float w = offset_norm ? 1.0f + norm_w[i] : norm_w[i];
+            vec[i] = vec[i] * inv * w;
+        }
+        __syncthreads();
+    }
+
+    const int half = rope_dim >> 1;
+    if (half > 0) {
+        const int pos = block_offset + b;
+        for (int p = tid; p < half; p += static_cast<int>(blockDim.x)) {
+            const float freq = powf(rope_theta, -static_cast<float>(2 * p) / static_cast<float>(rope_dim));
+            const float angle = static_cast<float>(pos) * freq;
+            float sn = 0.0f, cs = 0.0f;
+            sincosf(angle, &sn, &cs);
+            const float x0 = vec[p];
+            const float x1 = vec[p + half];
+            vec[p] = x0 * cs - x1 * sn;
+            vec[p + half] = x0 * sn + x1 * cs;
+        }
+        __syncthreads();
+    }
+
+    float* dst = pooled_k + static_cast<int64_t>(block_offset + b) * index_dim;
+    for (int i = tid; i < index_dim; i += static_cast<int>(blockDim.x)) dst[i] = vec[i];
+}
+}  // namespace
+
+void qsa_pool_verify_dev_f32(const float* raw_k, float* pooled_k, const float* raw_tail_k,
+                             const float* norm_w, const int* pos_dev, int M, int block_tokens,
+                             int index_dim, int rope_dim, float eps, bool offset_norm,
+                             float rope_theta, cudaStream_t stream) {
+    if (M <= 0 || block_tokens <= 0 || !pos_dev || !raw_k || !pooled_k || !raw_tail_k) return;
+    const int max_new_blocks = (block_tokens - 1 + M) / block_tokens;
+    if (max_new_blocks <= 0) return;
+    const int threads = std::min(256, std::max(32, ((index_dim + 31) / 32) * 32));
+    const size_t smem = static_cast<size_t>(index_dim + 32) * sizeof(float);
+    if (norm_w) {
+        k_qsa_pool_verify_dev<true><<<max_new_blocks, threads, smem, stream>>>(
+            raw_k, pooled_k, raw_tail_k, norm_w, pos_dev, M, block_tokens, index_dim, rope_dim, eps, offset_norm, rope_theta);
+    } else {
+        k_qsa_pool_verify_dev<false><<<max_new_blocks, threads, smem, stream>>>(
+            raw_k, pooled_k, raw_tail_k, nullptr, pos_dev, M, block_tokens, index_dim, rope_dim, eps, offset_norm, rope_theta);
+    }
+}
+
 }  // namespace fusionrt::cuda_ops

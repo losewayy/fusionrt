@@ -3,6 +3,7 @@
 #include "../cuda/matmul/moe_window_mmq.h"
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <exception>
 #include <memory>
@@ -23,7 +24,8 @@ class CudaSharedExpertPrefill {
 public:
     static std::unique_ptr<CudaSharedExpertPrefill> plan(
         CudaContext&, std::span<const std::shared_ptr<CudaMoePool>>,
-        std::span<const CudaSparseMoELayer> ordered_layers, size_t grouped_workspace);
+        std::span<const CudaSparseMoELayer> ordered_layers, size_t grouped_workspace,
+        size_t extra_scratch_bytes = 0, size_t extra_aux_scratch_bytes = 0);
     ~CudaSharedExpertPrefill();
 
     void start();
@@ -34,6 +36,10 @@ public:
     void finish();
 
     int retained_slots(const CudaMoePool&) const;
+    void* borrowed_scratch() const { return scratch_base_; }
+    size_t borrowed_scratch_bytes() const { return scratch_bytes_; }
+    void* borrowed_aux_scratch() const { return aux_scratch_base_; }
+    size_t borrowed_aux_scratch_bytes() const { return aux_scratch_bytes_; }
     // Restore the same target the per-pool planner chose, but move weights
     // that are still live on the device without uploading them again.
     void reuse_resident(CudaMoePool&, std::span<const int32_t> target,
@@ -53,23 +59,31 @@ private:
             ready{nullptr, cudaEventDestroy}, used{nullptr, cudaEventDestroy};
     };
 
-    bool choose_donor(std::span<const std::shared_ptr<CudaMoePool>>);
+    bool choose_donor(std::span<const std::shared_ptr<CudaMoePool>>, size_t extra_scratch_bytes,
+                      size_t extra_aux_scratch_bytes);
     std::array<size_t, 3> cold_bytes(const CudaMoePool&, size_t borrowed) const;
     const Layer& current_layer(const CudaSparseMoELayer&) const;
     void open_stream();
     void issue_uploads();
+    void prefetch_mmap_loop();
     void upload_layer(size_t job);
     void stop_issuer();
 
     CudaContext& ctx_;
     CudaMoePool* donor_ = nullptr;
     int donor_cutoff_ = 0;
+    void* scratch_base_ = nullptr;
+    size_t scratch_bytes_ = 0;
+    void* aux_scratch_base_ = nullptr;
+    size_t aux_scratch_bytes_ = 0;
     std::array<size_t, 3> plane_bytes_{};
     std::vector<Layer> layers_;
     std::array<Window, 2> windows_;
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, decltype(&cudaStreamDestroy)>
         copy_{nullptr, cudaStreamDestroy};
     std::thread issuer_;
+    std::thread prefetcher_;
+    std::atomic<size_t> upload_job_{0};
     std::mutex mutex_;
     std::condition_variable cv_;
     size_t consumed_ = 0;
@@ -92,9 +106,14 @@ public:
     CudaExpertPrefillPhase& operator=(const CudaExpertPrefillPhase&) = delete;
 
     bool enter(int tokens, bool enable, std::span<const CudaSparseMoELayer> ordered_layers,
-               size_t grouped_workspace, bool require_shared = false);
+               size_t grouped_workspace, bool require_shared = false, size_t extra_scratch_bytes = 0,
+               size_t extra_aux_scratch_bytes = 0);
     void begin_chunk(bool has_next);
     void finish();
+    void* borrowed_scratch() const { return shared_ ? shared_->borrowed_scratch() : nullptr; }
+    size_t borrowed_scratch_bytes() const { return shared_ ? shared_->borrowed_scratch_bytes() : 0; }
+    void* borrowed_aux_scratch() const { return shared_ ? shared_->borrowed_aux_scratch() : nullptr; }
+    size_t borrowed_aux_scratch_bytes() const { return shared_ ? shared_->borrowed_aux_scratch_bytes() : 0; }
 
 private:
     CudaContext& ctx_;

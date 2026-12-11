@@ -1589,7 +1589,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         auto& workspace = ctx.cpu_moe_workspace();
         CpuMoeMappedNvfp4 mapped;
         if (expert_store && expert_store->has_encoded_planes()) {
-            if (M <= cuda_ops::kMoeAsyncMaxM) mapped = expert_store->cpu_mapped_nvfp4(cpu_mode);
+            mapped = expert_store->cpu_mapped_nvfp4(cpu_mode);
             if (!mapped) {
                 expert_store->stage_cold(&ctx.cpu_workers(), workspace,
                     {host_indices, static_cast<size_t>(M) * K}, gpu_E, mapping, offloaded, l2s);

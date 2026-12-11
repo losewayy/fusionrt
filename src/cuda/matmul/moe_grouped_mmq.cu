@@ -302,7 +302,8 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
                     static_cast<int32_t*>(p_order), routes, experts, first_slot, slots);
                 if (log_sub) FUSIONRT_CUDA_CHECK(cudaEventRecord(ev[1], stream));
                 // Lifetime 1: quantize x -> p_act, gate/up -> p_work
-                nvfp4_sm120::quantize_f32(x, nullptr, 0.0f, p_act, rows, hidden, stream);
+                const bool single_term = (rows >= 1024);
+                nvfp4_sm120::quantize_f32(x, nullptr, 0.0f, p_act, rows, hidden, stream, single_term);
                 if (log_sub) FUSIONRT_CUDA_CHECK(cudaEventRecord(ev[2], stream));
                 const auto* indices = static_cast<const int32_t*>(p_order);
                 const auto* sizes = static_cast<const int*>(p_total);
@@ -312,19 +313,19 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
                 if (!up.data) {
                     nvfp4_sm120::gemm_grouped_moe(p_act, rows, gate, p_work, tasks, sizes, indices,
                                                   tile_rows, capacity, 2 * inter, hidden, top_k, 2 * inter, stream,
-                                                  gate_source);
+                                                  gate_source, single_term);
                 } else {
                     nvfp4_sm120::gemm_grouped_moe(p_act, rows, gate, p_work, tasks, sizes, indices,
                                                   tile_rows, capacity, inter, hidden, top_k, 2 * inter, stream,
-                                                  gate_source);
+                                                  gate_source, single_term);
                     nvfp4_sm120::gemm_grouped_moe(p_act, rows, up, p_work + inter, tasks, sizes, indices,
                                                   tile_rows, capacity, inter, hidden, top_k, 2 * inter, stream,
-                                                  up_source);
+                                                  up_source, single_term);
                 }
                 if (log_sub) FUSIONRT_CUDA_CHECK(cudaEventRecord(ev[3], stream));
                 // SwiGLU/GeGLU consumes gate/up before the same workspace is
                 // reused for preweighted down panels. Sum in route order.
-                nvfp4_sm120::swiglu_quantize_f32(p_work, p_act, routes, inter, geglu, stream);
+                nvfp4_sm120::swiglu_quantize_f32(p_work, p_act, routes, inter, geglu, stream, single_term);
                 if (log_sub) FUSIONRT_CUDA_CHECK(cudaEventRecord(ev[4], stream));
                 nvfp4_sm120::GroupedProjection down_source{ids, nullptr, locations, window ? window->down : nullptr, route_weights};
                 const int panel = std::min(hidden, 2 * inter);
@@ -332,7 +333,8 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
                     const int width = std::min(panel, hidden - column);
                     down_source.first_column = column;
                     nvfp4_sm120::gemm_grouped_moe(p_act, routes, down, p_work, tasks, sizes, indices,
-                                                  tile_rows, capacity, width, inter, 1, width, stream, down_source);
+                                                  tile_rows, capacity, width, inter, 1, width, stream, down_source,
+                                                  single_term);
                     k_sum_moe_routes<true><<<(rows * width + 255) / 256, 256, 0, stream>>>(
                         p_work, nullptr, ids, expert_to_slot, output, rows, hidden, top_k, experts,
                         first_slot, slots, column, width, false);

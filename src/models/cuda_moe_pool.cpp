@@ -724,7 +724,7 @@ void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens, CudaSharedEx
         ? std::clamp(static_cast<double>(2 * E + 16) / static_cast<double>(l1_slots), 0.15, 0.85)
         : 0.60;
     borrower = ElasticSlotBorrower(arena, ElasticSlotBorrower::Config{
-        .min_prefill_tokens = 512,
+        .min_prefill_tokens = 1024,
         .min_fraction = std::min(0.5, ideal_frac),
         .max_fraction = ideal_frac,
     });
@@ -1128,13 +1128,16 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
     }
     prefill_recorded_batches.clear();
 
+    const bool had_route_counts = prefill_route_counts_device != nullptr && prefill_route_counts_host != nullptr;
     prefill_route_counts_device = nullptr;
     const auto leave = borrower.leave_prefill();
-    const int borrow_begin = leave.restored.begin;
+    const int borrow_begin = shared
+        ? std::min(leave.restored.begin, shared->retained_slots(*this))
+        : leave.restored.begin;
     const size_t n = layers.size();
 
-    const bool prompt_tail_refill = prefill_warmed && readonly_cache && prefill_route_counts_device &&
-                                    borrow_begin < l1_slots && (fprof_seeded || has_decoded_);
+    const bool prompt_tail_refill = prefill_warmed && readonly_cache && had_route_counts &&
+                                    borrow_begin < l1_slots && !fprof_seeded && has_decoded_;
     if (prompt_tail_refill) {
         int32_t peak_count = 0;
         const size_t total_gids = layer_count * static_cast<size_t>(E);
@@ -1426,6 +1429,7 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
         borrow_backup_begin = l1_slots;
     } else {
         std::vector<ExpertUpload> copies;
+        std::array<std::vector<ExpertUpload>, 3> by_plane;
         uint8_t* staging_cursor = nullptr;
         for (int s = 0; s < l1_slots; ++s) {
             if (keep_slot[static_cast<size_t>(s)]) continue;
@@ -1435,10 +1439,28 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
             GlobalExpertArena::split_id(gid, E, &l, &e);
             if (l < 0 || e < 0) continue;
             const auto& layer = *layers[static_cast<size_t>(l)].layer;
-            if (readonly_cache) append_readonly_upload(copies, layer, e, s);
-            else copy_single_expert_to_slot(layer, *this, e, s, staging_cursor, swap_stream);
+            if (readonly_cache) {
+                if (!layer.expert_store) continue;
+                if (unit_gate)
+                    by_plane[0].push_back({gpu_gate_up_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_gate,
+                                           layer.expert_store->expert(0, e)});
+                if (unit_up)
+                    by_plane[1].push_back({gpu_up_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_up,
+                                           layer.expert_store->expert(1, e)});
+                if (unit_down)
+                    by_plane[2].push_back({gpu_down_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_down,
+                                           layer.expert_store->expert(2, e)});
+            } else {
+                copy_single_expert_to_slot(layer, *this, e, s, staging_cursor, swap_stream);
+            }
         }
-        if (readonly_cache) readonly_cache->upload(copies, swap_stream, ExpertUploadPhase::Restore);
+        if (readonly_cache) {
+            copies.reserve(by_plane[0].size() + by_plane[1].size() + by_plane[2].size());
+            for (auto& plane : by_plane) {
+                copies.insert(copies.end(), plane.begin(), plane.end());
+            }
+            readonly_cache->upload(copies, swap_stream, ExpertUploadPhase::Restore);
+        }
     }
     arena.set_resident(target_resident);
     for (size_t i = 0; i < n; ++i) {
@@ -1463,7 +1485,7 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
     prefill_restore_failed = false;
     prefill_active = false;
     prefill_warmed = false;
-    decode_ticks = 0;
+    if (!has_decoded_ && !fprof_seeded) decode_ticks = 0;
     ring_queued_layer = -1;
     ring_queued_parity = -1;
     elastic_host::reclaim_if_pressured(/*force=*/false);
@@ -1640,10 +1662,14 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
     ++lifetime_observations;
 
     const int adapt_every = std::max(1, arena.config().adapt_every);
-    const int fast_cadence = std::min(adapt_every, 4);
-    const bool early_fast_tick = decode_ticks <= 32 &&
+    // When .fprof already seeded the hot expert core, avoid early-decode swap
+    // storms (which previously fired every M=8 verify round, uploading >1 GB
+    // through single-threaded pack_decode and evicting .fprof core residents).
+    const int effective_adapt = fprof_seeded ? std::max(adapt_every * 4, 64) : adapt_every;
+    const int fast_cadence = std::max(std::min(adapt_every, 4), max_step_m * 2);
+    const bool early_fast_tick = !fprof_seeded && decode_ticks <= 32 &&
         (prev_ticks / fast_cadence != decode_ticks / fast_cadence);
-    const bool regular_tick = (prev_ticks / adapt_every != decode_ticks / adapt_every);
+    const bool regular_tick = (prev_ticks / effective_adapt != decode_ticks / effective_adapt);
     if (swap_in_flight && !missed_layers.empty()) {
         static const bool pprof = []() {
             const char* e = std::getenv("FUSIONRT_PREFILL_PROFILE");
@@ -1663,10 +1689,14 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
             window_misses = 0;
         }
         if (should_adapt && !missed_layers.empty()) {
-            const int total_budget = !regular_tick ? 48
-                : (miss_rate > 0.20 ? 64 : (miss_rate > 0.12 ? 32 : (miss_rate > 0.07 ? 12 : 4)));
-            const int per_layer = !regular_tick ? 4
-                : (miss_rate > 0.20 ? 8 : (miss_rate > 0.12 ? 4 : (miss_rate > 0.07 ? 2 : 1)));
+            const int total_budget = fprof_seeded
+                ? (miss_rate > 0.25 ? 12 : (miss_rate > 0.16 ? 8 : 4))
+                : (!regular_tick ? 48
+                   : (miss_rate > 0.20 ? 64 : (miss_rate > 0.12 ? 32 : (miss_rate > 0.07 ? 12 : 4))));
+            const int per_layer = fprof_seeded
+                ? (miss_rate > 0.25 ? 2 : 1)
+                : (!regular_tick ? 4
+                   : (miss_rate > 0.20 ? 8 : (miss_rate > 0.12 ? 4 : (miss_rate > 0.07 ? 2 : 1))));
             int dbg_moves = 0;
             launch_swaps_batch(missed_layers, stream, false, total_budget, per_layer,
                                dp.active ? &dp.moe_admit_host_ms : nullptr,

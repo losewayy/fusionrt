@@ -45,7 +45,8 @@ bool has_matching_source(const CudaSparseMoELayer& layer, const CudaMoePool& poo
 
 std::unique_ptr<CudaSharedExpertPrefill> CudaSharedExpertPrefill::plan(
     CudaContext& ctx, std::span<const std::shared_ptr<CudaMoePool>> pools,
-    std::span<const CudaSparseMoELayer> ordered_layers, size_t grouped_workspace) {
+    std::span<const CudaSparseMoELayer> ordered_layers, size_t grouped_workspace,
+    size_t extra_scratch_bytes, size_t extra_aux_scratch_bytes) {
     if (pools.empty() || ordered_layers.empty()) return {};
     auto prefill = std::unique_ptr<CudaSharedExpertPrefill>(new CudaSharedExpertPrefill(ctx));
     size_t covered = 0;
@@ -77,13 +78,17 @@ std::unique_ptr<CudaSharedExpertPrefill> CudaSharedExpertPrefill::plan(
     const auto offset = detail::checked_align_up(scratch.used(), kWindowAlignment);
     // Pool entry may allocate a histogram per pool before the shared map.
     const size_t metadata = histogram_bytes + detail::checked_align_up(table_bytes, kWindowAlignment);
-    if (offset > scratch.capacity() || metadata > scratch.capacity() - offset || metadata >= grouped_workspace) return {};
+    if (offset > scratch.capacity() || metadata > scratch.capacity() - offset) return {};
+    const size_t workspace_for_moe = extra_scratch_bytes > 0
+        ? grouped_workspace
+        : (metadata < grouped_workspace ? grouped_workspace - metadata : 0);
+    if (!workspace_for_moe) return {};
     const int min_rows = cuda_mmq_prefill_min_rows(ctx);
     for (const auto& layer : ordered_layers) {
         const auto& cfg = layer.cfg;
         if (!cuda_ops::moe_grouped_window_fits(layer.gpu_gate_up_w, layer.gpu_up_w, layer.gpu_down_w,
                 min_rows, cfg.hidden_size, cfg.intermediate_size, cfg.top_k, cfg.num_experts,
-                {layer.gate_scale.ptr<float>(), layer.up_scale.ptr<float>()}, grouped_workspace - metadata)) return {};
+                {layer.gate_scale.ptr<float>(), layer.up_scale.ptr<float>()}, workspace_for_moe)) return {};
     }
     // A previously queued Decode promotion may have changed the hot tail.
     // Pick window sizes only after its device bytes and slot map agree.
@@ -91,7 +96,7 @@ std::unique_ptr<CudaSharedExpertPrefill> CudaSharedExpertPrefill::plan(
         pool->finish_async_step(ctx, ctx.stream(), true);
         pool->drain_swaps(ctx.stream());
     }
-    if (!prefill->choose_donor(pools)) return {};
+    if (!prefill->choose_donor(pools, extra_scratch_bytes, extra_aux_scratch_bytes)) return {};
     return prefill;
 }
 
@@ -112,27 +117,50 @@ std::array<size_t, 3> CudaSharedExpertPrefill::cold_bytes(const CudaMoePool& don
     return bytes;
 }
 
-bool CudaSharedExpertPrefill::choose_donor(std::span<const std::shared_ptr<CudaMoePool>> pools) {
+bool CudaSharedExpertPrefill::choose_donor(std::span<const std::shared_ptr<CudaMoePool>> pools,
+                                           size_t extra_scratch_bytes, size_t extra_aux_scratch_bytes) {
     size_t least_bytes = std::numeric_limits<size_t>::max();
+    size_t chosen_scratch_slots = 0;
+    size_t chosen_aux_slots = 0;
+    int chosen_aux_plane = -1;
     for (const auto& pool : pools) {
         const auto stride = strides(*pool);
         const auto resident = banks(*pool);
         const auto slots = static_cast<size_t>(pool->l1_slots);
+        size_t scratch_slots = 0;
+        size_t aux_slots = 0;
+        int aux_plane = -1;
+        if (extra_scratch_bytes > 0) {
+            if (!stride[0]) continue;
+            if (extra_aux_scratch_bytes > 0) {
+                if (stride[1] > 0) aux_plane = 1;
+                else if (stride[2] > 0) aux_plane = 2;
+            }
+            const size_t primary_bytes = (aux_plane >= 0) ? extra_scratch_bytes : (extra_scratch_bytes + extra_aux_scratch_bytes);
+            scratch_slots = 1 + (primary_bytes - 1) / stride[0];
+            if (aux_plane >= 0) {
+                aux_slots = 1 + (extra_aux_scratch_bytes - 1) / stride[static_cast<size_t>(aux_plane)];
+            }
+            if (std::max(scratch_slots, aux_slots) >= slots) continue;
+        }
+        const size_t max_scratch_slots = std::max(scratch_slots, aux_slots);
         // Borrowing a slot makes its owner cold. Find the smallest tail that
-        // still fits two complements even after accounting for its evictions.
-        size_t borrow = 0;
+        // fits both the optional transient scratch slice(s) and two complements.
+        size_t borrow = max_scratch_slots;
         std::array<size_t, 3> need{};
         while (borrow < slots) {
             need = cold_bytes(*pool, borrow);
-            size_t next = 0;
+            size_t window_slots = 0;
             for (size_t p = 0; p < need.size(); ++p) {
                 if (!need[p]) continue;
-                if (!stride[p] || need[p] > (slots * stride[p]) / windows_.size()) {
-                    next = slots;
+                const size_t reserved_p = (p == 0) ? scratch_slots : (static_cast<int>(p) == aux_plane ? aux_slots : 0);
+                if (!stride[p] || reserved_p >= slots || need[p] > ((slots - reserved_p) * stride[p]) / windows_.size()) {
+                    window_slots = slots;
                     break;
                 }
-                next = std::max(next, 1 + (windows_.size() * need[p] - 1) / stride[p]);
+                window_slots = std::max(window_slots, 1 + (windows_.size() * need[p] - 1) / stride[p]);
             }
+            const size_t next = window_slots >= slots ? slots : (max_scratch_slots + window_slots);
             if (next <= borrow) break;
             borrow = next;
         }
@@ -143,10 +171,22 @@ bool CudaSharedExpertPrefill::choose_donor(std::span<const std::shared_ptr<CudaM
             const auto* tail = resident[p]->ptr<uint8_t>() + (slots - borrow) * stride[p];
             aligned &= reinterpret_cast<uintptr_t>(tail) % kWindowAlignment == 0;
         }
+        if (scratch_slots > 0) {
+            const auto* sptr = resident[0]->ptr<uint8_t>() + (slots - scratch_slots) * stride[0];
+            aligned &= reinterpret_cast<uintptr_t>(sptr) % kWindowAlignment == 0;
+        }
+        if (aux_slots > 0 && aux_plane >= 0) {
+            const auto* aptr = resident[static_cast<size_t>(aux_plane)]->ptr<uint8_t>() +
+                               (slots - aux_slots) * stride[static_cast<size_t>(aux_plane)];
+            aligned &= reinterpret_cast<uintptr_t>(aptr) % kWindowAlignment == 0;
+        }
         if (!aligned) continue;
         least_bytes = borrow * pool->slot_weight_bytes();
         donor_ = pool.get();
         donor_cutoff_ = static_cast<int>(slots - borrow);
+        chosen_scratch_slots = scratch_slots;
+        chosen_aux_slots = aux_slots;
+        chosen_aux_plane = aux_plane;
         plane_bytes_ = need;
     }
     if (!donor_) return false;
@@ -157,6 +197,16 @@ bool CudaSharedExpertPrefill::choose_donor(std::span<const std::shared_ptr<CudaM
         auto* tail = resident[p]->ptr<uint8_t>() + static_cast<size_t>(donor_cutoff_) * stride[p];
         for (size_t i = 0; i < windows_.size(); ++i)
             windows_[i].planes[p] = tail + i * plane_bytes_[p];
+    }
+    if (chosen_scratch_slots > 0) {
+        const size_t slots = static_cast<size_t>(donor_->l1_slots);
+        scratch_base_ = resident[0]->ptr<uint8_t>() + (slots - chosen_scratch_slots) * stride[0];
+        scratch_bytes_ = chosen_scratch_slots * stride[0];
+        if (chosen_aux_slots > 0 && chosen_aux_plane >= 0) {
+            const auto ap = static_cast<size_t>(chosen_aux_plane);
+            aux_scratch_base_ = resident[ap]->ptr<uint8_t>() + (slots - chosen_aux_slots) * stride[ap];
+            aux_scratch_bytes_ = chosen_aux_slots * stride[ap];
+        }
     }
     return true;
 }
@@ -203,7 +253,9 @@ void CudaSharedExpertPrefill::start() {
             static_cast<size_t>(pool.E) * sizeof(int32_t), cudaMemcpyHostToDevice, copy_.get()));
     }
     reserved_ = layers_.size();
+    upload_job_.store(0, std::memory_order_release);
     issuer_ = std::thread([this] { issue_uploads(); });
+    prefetcher_ = std::thread([this] { prefetch_mmap_loop(); });
     started_ = true;
     std::clog << "MoE readonly prefill: shared double window layers=" << layers_.size()
               << " borrowed_slots=" << donor_->l1_slots - donor_cutoff_
@@ -255,11 +307,36 @@ void CudaSharedExpertPrefill::retire(const CudaSparseMoELayer& layer, int index,
     cv_.notify_all();
 }
 
+void CudaSharedExpertPrefill::prefetch_mmap_loop() {
+    // Run Windows PrefetchVirtualMemory on a dedicated background thread so
+    // cold NVMe I/O never blocks upload_layer(0) or stalls issue_uploads().
+    // Start at layer 1 because layer 0 is packed immediately across all CPU
+    // workers at full queue depth, keeping a sliding 8-layer lookahead window.
+    constexpr size_t kMmapLookaheadLayers = 8;
+    size_t prefetched = layers_.size() > 1 ? 1 : layers_.size();
+    while (prefetched < layers_.size()) {
+        size_t job = upload_job_.load(std::memory_order_acquire);
+        size_t target = std::min(layers_.size(), job + kMmapLookaheadLayers);
+        if (prefetched >= target) {
+            std::unique_lock lock(mutex_);
+            cv_.wait(lock, [this, prefetched] {
+                return stopping_ ||
+                    std::min(layers_.size(), upload_job_.load(std::memory_order_acquire) + kMmapLookaheadLayers) > prefetched;
+            });
+            if (stopping_) return;
+            continue;
+        }
+        const auto& entry = layers_[prefetched++];
+        if (entry.weights && entry.weights->expert_store && entry.weights->global_pool) {
+            entry.weights->expert_store->prefetch_cold(
+                {entry.host_locations, static_cast<size_t>(entry.weights->global_pool->E)});
+        }
+    }
+}
+
 void CudaSharedExpertPrefill::issue_uploads() {
     try {
         const CudaDeviceGuard device(ctx_.driver_context());
-        size_t prefetched = 0;
-        constexpr size_t kMmapLookaheadLayers = 6;
         for (size_t job = 0;; ++job) {
             {
                 std::unique_lock lock(mutex_);
@@ -268,14 +345,8 @@ void CudaSharedExpertPrefill::issue_uploads() {
                 });
                 if (stopping_) return;
             }
-            const size_t target_prefetch = std::min(layers_.size(), job + kMmapLookaheadLayers);
-            while (prefetched < target_prefetch) {
-                const auto& entry = layers_[prefetched++];
-                if (entry.weights && entry.weights->expert_store && entry.weights->global_pool) {
-                    entry.weights->expert_store->prefetch_cold(
-                        {entry.host_locations, static_cast<size_t>(entry.weights->global_pool->E)});
-                }
-            }
+            upload_job_.store(job, std::memory_order_release);
+            cv_.notify_all();
             upload_layer(job);
             {
                 std::lock_guard lock(mutex_);
@@ -361,13 +432,14 @@ void CudaSharedExpertPrefill::reuse_resident(CudaMoePool& pool, std::span<const 
 }
 
 void CudaSharedExpertPrefill::stop_issuer() {
-    if (!issuer_.joinable()) return;
+    if (!issuer_.joinable() && !prefetcher_.joinable()) return;
     {
         std::lock_guard lock(mutex_);
         stopping_ = true;
     }
     cv_.notify_all();
-    issuer_.join();
+    if (issuer_.joinable()) issuer_.join();
+    if (prefetcher_.joinable()) prefetcher_.join();
 }
 
 void CudaSharedExpertPrefill::finish() {
@@ -389,7 +461,8 @@ CudaSharedExpertPrefill::~CudaSharedExpertPrefill() {
 }
 
 bool CudaExpertPrefillPhase::enter(int tokens, bool enable, std::span<const CudaSparseMoELayer> ordered_layers,
-                                  size_t grouped_workspace, bool require_shared) {
+                                  size_t grouped_workspace, bool require_shared, size_t extra_scratch_bytes,
+                                  size_t extra_aux_scratch_bytes) {
     if (!enable || pools_.empty()) return false;
     for (const auto& pool : pools_) {
         if (pool->prefill_restore_failed)
@@ -399,7 +472,8 @@ bool CudaExpertPrefillPhase::enter(int tokens, bool enable, std::span<const Cuda
     const char* profile = std::getenv("FUSIONRT_PREFILL_PROFILE");
     const bool measure = profile && profile[0] == '1';
     const auto start = measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    shared_ = CudaSharedExpertPrefill::plan(ctx_, pools_, ordered_layers, grouped_workspace);
+    shared_ = CudaSharedExpertPrefill::plan(ctx_, pools_, ordered_layers, grouped_workspace,
+                                            extra_scratch_bytes, extra_aux_scratch_bytes);
     if (require_shared && !shared_) return false;
     for (const auto& pool : pools_) {
         ++opened_;  // Setup itself may throw after changing a pool's state.

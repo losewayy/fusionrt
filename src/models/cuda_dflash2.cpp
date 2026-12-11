@@ -125,8 +125,9 @@ private:
         if (prefill_observed_ptr_) {
             (void)cudaFree(prefill_observed_ptr_);
             prefill_observed_ptr_ = nullptr;
-            prefill_observed_ = {};
         }
+        prefill_observed_in_scratch_ = false;
+        prefill_observed_ = {};
     }
     const DFlash2Geometry& g() const { return weights_.geometry; }
     int kv_width() const { return g().kv_heads * g().head_dim; }
@@ -148,6 +149,7 @@ private:
     Tensor context_projection_, context_norm_, output_norm_, selector_projection_, observed_;
     Tensor prefill_observed_;
     void* prefill_observed_ptr_ = nullptr;
+    bool prefill_observed_in_scratch_ = false;
     std::vector<DraftLayer> layers_;
 
     // Ring-native + CUDA Graph persistent state
@@ -441,7 +443,7 @@ void CudaDFlash2::skip_prefill(int position, int rows, std::span<const int32_t> 
     }
 }
 
-DraftObservation CudaDFlash2::observe(CudaContext&, int position, int rows) {
+DraftObservation CudaDFlash2::observe(CudaContext& ctx, int position, int rows) {
     if (position != frontier_ || rows <= 0) throw std::logic_error("DFlash 2 observation is not at the draft frontier");
     release_prefill_observed();
     skipped_rows_ = std::max(0, rows - g().window);
@@ -450,6 +452,16 @@ DraftObservation CudaDFlash2::observe(CudaContext&, int position, int rows) {
     const int kept_rows = rows - skipped_rows_;
     if (kept_rows <= g().width) {
         return {g().target_layers, observed_.slice_dim0(0, kept_rows), skipped_rows_};
+    }
+    const size_t need = static_cast<size_t>(kept_rows) * static_cast<size_t>(feature_width()) * sizeof(float);
+    const size_t trunk_reserve = std::max<size_t>(
+        48ULL << 20, static_cast<size_t>(std::min(rows, 4096)) * 72ULL * 1024ULL);
+    auto& arena = ctx.scratch_arena();
+    const size_t avail = arena.capacity() > arena.used() ? (arena.capacity() - arena.used()) : 0;
+    if (need + trunk_reserve <= avail) {
+        prefill_observed_ = cuda_scratch(ctx, {kept_rows, feature_width()});
+        prefill_observed_in_scratch_ = true;
+        return {g().target_layers, prefill_observed_, skipped_rows_};
     }
     prefill_observed_ = Tensor::make_contiguous({kept_rows, feature_width()}, DType::F32, Backend::CUDA);
     FUSIONRT_CUDA_CHECK(cudaMalloc(&prefill_observed_ptr_, prefill_observed_.nbytes()));
@@ -469,7 +481,8 @@ void CudaDFlash2::commit(CudaContext& ctx, int position, int rows, std::span<con
     auto norm = cuda_scratch(ctx, {count, hidden});
     auto key = cuda_scratch(ctx, {count, kv});
     auto value = cuda_scratch(ctx, {count, kv});
-    const float* obs_ptr = prefill_observed_ptr_ ? prefill_observed_.ptr<float>() : observed_.ptr<float>();
+    const float* obs_ptr = (prefill_observed_ptr_ || prefill_observed_in_scratch_)
+        ? prefill_observed_.ptr<float>() : observed_.ptr<float>();
     dispatch_linear(ctx, obs_ptr, context_projection_, cond.ptr<float>(), count, hidden, feature_width(), true);
     cuda_ops::rmsnorm_f32(cond.ptr<float>(), context_norm_.ptr<float>(), norm.ptr<float>(), count, hidden, g().rms_eps, ctx.stream());
     for (const auto& layer : layers_) {
@@ -490,6 +503,8 @@ void CudaDFlash2::commit(CudaContext& ctx, int position, int rows, std::span<con
     }
     if (prefill_observed_ptr_) {
         FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        release_prefill_observed();
+    } else if (prefill_observed_in_scratch_) {
         release_prefill_observed();
     }
     frontier_ += rows;

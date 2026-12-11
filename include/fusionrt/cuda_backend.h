@@ -123,15 +123,77 @@ public:
     Tensor alloc_tensor(const std::vector<int64_t>& shape, DType dt, const std::string& name = "");
 
     using Mark = detail::ArenaMarks<size_t>::Mark;
-    [[nodiscard]] Mark mark() const { return marks_.save(offset_); }
-    [[nodiscard]] auto scoped_rewind() { return marks_.scoped_rewind(offset_); }
-    void reset(const Mark& mark) { offset_ = marks_.rewind(mark, offset_, capacity()); }
-    void reset() { marks_.clear(); offset_ = 0; }
+    [[nodiscard]] Mark mark() const { return active_marks_->save(offset_); }
+    [[nodiscard]] auto scoped_rewind() { return active_marks_->scoped_rewind(offset_); }
+    void reset(const Mark& mark) { offset_ = active_marks_->rewind(mark, offset_, capacity()); }
+    void reset() { active_marks_->clear(); offset_ = 0; }
     size_t used() const { return offset_; }
     size_t capacity() const { return capacity_; }
     void track_peak(bool enabled) { track_peak_ = enabled; peak_ = offset_; }
     size_t peak() const { return peak_; }
     void* base() const { return base_; }
+
+    // Temporarily redirects scratch allocations onto a non-owning device slice
+    // (e.g. borrowed MoE L1 tail during large single-sweep prefill).
+    class BorrowedScope {
+    public:
+        BorrowedScope() = default;
+        BorrowedScope(CudaArena& arena, void* base, size_t capacity_bytes)
+            : arena_(&arena), prev_base_(arena.base_), prev_capacity_(arena.capacity_),
+              prev_offset_(arena.offset_), prev_marks_(arena.active_marks_),
+              prev_track_peak_(arena.track_peak_), prev_peak_(arena.peak_) {
+            arena.base_ = base;
+            arena.capacity_ = capacity_bytes;
+            arena.offset_ = 0;
+            arena.active_marks_ = &local_marks_;
+            arena.track_peak_ = false;
+            arena.peak_ = 0;
+        }
+        ~BorrowedScope() { release(); }
+        BorrowedScope(const BorrowedScope&) = delete;
+        BorrowedScope& operator=(const BorrowedScope&) = delete;
+
+        void attach(CudaArena& arena, void* base, size_t capacity_bytes) {
+            release();
+            arena_ = &arena;
+            prev_base_ = arena.base_;
+            prev_capacity_ = arena.capacity_;
+            prev_offset_ = arena.offset_;
+            prev_marks_ = arena.active_marks_;
+            prev_track_peak_ = arena.track_peak_;
+            prev_peak_ = arena.peak_;
+            arena.base_ = base;
+            arena.capacity_ = capacity_bytes;
+            arena.offset_ = 0;
+            arena.active_marks_ = &local_marks_;
+            arena.track_peak_ = false;
+            arena.peak_ = 0;
+        }
+
+        void release() noexcept {
+            if (!arena_) return;
+            local_marks_.clear();
+            arena_->base_ = prev_base_;
+            arena_->capacity_ = prev_capacity_;
+            arena_->offset_ = prev_offset_;
+            arena_->active_marks_ = prev_marks_;
+            arena_->track_peak_ = prev_track_peak_;
+            arena_->peak_ = prev_peak_;
+            arena_ = nullptr;
+        }
+
+        explicit operator bool() const noexcept { return arena_ != nullptr; }
+
+    private:
+        CudaArena* arena_ = nullptr;
+        void* prev_base_ = nullptr;
+        size_t prev_capacity_ = 0;
+        size_t prev_offset_ = 0;
+        detail::ArenaMarks<size_t> local_marks_;
+        detail::ArenaMarks<size_t>* prev_marks_ = nullptr;
+        bool prev_track_peak_ = false;
+        size_t prev_peak_ = 0;
+    };
 
 private:
     CUcontext context_ = nullptr;
@@ -139,6 +201,7 @@ private:
     size_t capacity_ = 0;
     size_t offset_ = 0;
     detail::ArenaMarks<size_t> marks_;
+    detail::ArenaMarks<size_t>* active_marks_ = &marks_;
     bool track_peak_ = false;
     size_t peak_ = 0;
 };

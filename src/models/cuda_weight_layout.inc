@@ -45,13 +45,14 @@ DType cuda_matrix_dtype(const CostHardware& hw, const HostTensor& t, bool is_voc
     // Q5 token lookups still consume the original GGUF layout.
     if (is_vocab_head && desc.dtype == DType::Q5_K) return desc.dtype;
     // Compress large BF16 dense linears to free VRAM for L1 experts.
-    // HC matrices keep Q8_A so the fused trunk HC path stays active; other
-    // large dense linears (lm_head, GDN, QSA, shared_expert, PLE) use Q6_A
-    // (7.0 bpw vs 8.5 bpw) to recover ~340 MiB (+200 L1 slots) and speed up
-    // bandwidth-bound dense decode.
+    // HC matrices keep Q8_A so the fused trunk HC path stays active; lm_head keeps
+    // Q6_A for output logit fidelity and DFlash 2 draft acceptance parity; other
+    // large dense linears (GDN, QSA, shared_expert, PLE) use Q4_A (4.5 bpw vs
+    // 7.0 bpw) to recover ~445 MiB (+260 L1 slots) and cut dense decode bandwidth by ~36%.
     if (g_cuda_dense_q8 && desc.dtype == DType::BF16 && cols >= 256 && cols % 256 == 0 &&
         !desc.hadamard_block && !t.hadamard_signs) {
-        return keep_q8 ? DType::Q8_A : DType::Q6_A;
+        if (keep_q8) return DType::Q8_A;
+        return is_vocab_head ? DType::Q6_A : DType::Q4_A;
     }
     const bool allow_q6_a = desc.dtype == DType::Q6_K && should_repack_q6_a(hw, rows, cols, is_vocab_head);
     return repack::repacked_dtype_for(desc.dtype, rows, cols, allow_q6_a);

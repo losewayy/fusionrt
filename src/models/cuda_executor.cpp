@@ -476,7 +476,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     const int end = start_pos + count;
     const auto& pools = weights_.moe_pools();
     CudaExpertPrefillPhase prefill_pool_guard(ctx, pools);
-    const bool allow_prefill_windows = count >= 512 && !ctx.moe_route_trace &&
+    CudaArena::BorrowedScope borrowed_scratch_scope;
+    const bool allow_prefill_windows = count >= 1024 && !ctx.moe_route_trace &&
         (!cancel || !cancel->load(std::memory_order_relaxed));
     std::span<const CudaSparseMoELayer> ordered_layers;
     if (allow_prefill_windows && use_fused && !prefix && !ws.prefill_tail) {
@@ -543,7 +544,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     };
     int checkpoint = checkpoint_after(start_pos, next_checkpoint);
     const int minimum = cuda_mmq_prefill_min_rows(ctx);
-    const int tail_window_min = std::max(minimum, 256);
+    const int tail_window_min = std::max(minimum, 512);
     const auto grouped_rows_fit = [&](int limit, int layer_tile) {
         size_t cursor = next_checkpoint;
         int boundary = checkpoint;
@@ -562,8 +563,77 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
 
     std::vector<CudaIRSegment> layer_plan;
     int layer_tile = 0;
+    bool pool_entered = false;
     const int logical_rows = std::min({count, ctx.prefill_batch(), weights_.config().dense.max_seq_len});
-    if (!layered && !ordered_layers.empty() && logical_rows > capacity && !capture_mtp_hidden_ &&
+    if (layered && !ordered_layers.empty() && count > capacity && !capture_mtp_hidden_ &&
+        !layer_trace && !op_trace && inputs_embeds.empty() && !rope_offset && !replay) {
+        // Borrow a contiguous slice of the MoE L1 tail as transient prefill scratch so long prompts
+        // execute in a single cold-expert sweep instead of streaming cold weights once per 4K chunk.
+        const int max_single_rows = std::min({count, weights_.config().dense.max_seq_len, 24576});
+        const int target_rows = (count <= max_single_rows) ? count : ((count + 1) / 2 <= max_single_rows ? (count + 1) / 2 : max_single_rows);
+        const auto& d = weights_.config().dense;
+        const auto& g = weights_.config().gdn;
+        const size_t sub_rows = static_cast<size_t>(std::min(target_rows, kMoePrefillLayerTileRows));
+        const size_t residual_streams = static_cast<size_t>(trunk.layered_residual_streams);
+        const size_t ple_w = weights_.has_per_layer_embeddings()
+            ? static_cast<size_t>(weights_.per_layer_embedding_width())
+            : static_cast<size_t>(weights_.layered_ple_width());
+        const size_t res_hc_bytes = detail::checked_align_up(
+            residual_streams * static_cast<size_t>(d.hidden_size) * static_cast<size_t>(target_rows) * sizeof(float),
+            size_t{256});
+        const size_t carry_bytes =
+            (static_cast<size_t>(d.hidden_size) + ple_w + residual_streams + 1) *
+            static_cast<size_t>(target_rows) * sizeof(float);
+        const size_t draft_rows = draft
+            ? static_cast<size_t>(std::min(target_rows, draft->window_size() > 0 ? draft->window_size() : target_rows))
+            : 0;
+        const size_t draft_bytes = draft_rows * 6 * static_cast<size_t>(d.hidden_size) * sizeof(float);
+        const int64_t q_w = int64_t{d.num_attention_heads} * d.head_dim;
+        const int64_t kv_w = int64_t{d.num_key_value_heads} * d.head_dim;
+        const size_t dense_sub = static_cast<size_t>(std::max<int64_t>(3LL * d.intermediate_size, 4LL * q_w + 2LL * kv_w)) * sub_rows;
+        size_t rec_sub = 0;
+        if (!weights_.gdn_layers().empty()) {
+            const int rec_cols = 2 * g.num_k_heads * g.head_k_dim + 3 * g.num_v_heads * g.head_v_dim + 2 * g.num_v_heads;
+            rec_sub = std::max(3 * static_cast<size_t>(g.intermediate_size) * sub_rows,
+                static_cast<size_t>(rec_cols) * sub_rows +
+                cuda_ops::gated_deltanet_prefill_scratch_floats(static_cast<int>(sub_rows), g.num_k_heads, g.num_v_heads,
+                                                              g.head_k_dim, g.head_v_dim));
+        }
+        constexpr size_t kBorrowedGroupedFloor = size_t{88} << 20;
+        const size_t moe_sub = (2 * static_cast<size_t>(d.hidden_size) + weights_.config().moe.num_experts +
+            3 * weights_.config().moe.top_k + 3 * weights_.config().moe.shared_intermediate_size) * sub_rows;
+        const size_t qsa_f16_headroom =
+            static_cast<size_t>(start_pos + count) * d.num_key_value_heads * d.head_dim * 2 * sizeof(uint16_t) +
+            (16ULL << 20);
+        const size_t sub_bytes =
+            static_cast<size_t>(d.hidden_size) * sub_rows * sizeof(float) +
+            std::max({dense_sub * sizeof(float) + qsa_f16_headroom,
+                      rec_sub * sizeof(float),
+                      moe_sub * sizeof(float) + kBorrowedGroupedFloor});
+        const size_t need_scratch = detail::checked_align_up(carry_bytes + draft_bytes + sub_bytes + (16ULL << 20), size_t{256});
+        const int saved_checkpoint = checkpoint;
+        const size_t saved_next_cp = next_checkpoint;
+        if (lean_checkpoints && count <= target_rows) {
+            checkpoint = end;
+            next_checkpoint = full_page_offsets.size();
+        }
+        const bool rows_ok = grouped_rows_fit(target_rows, 0);
+        if (rows_ok && prefill_pool_guard.enter(count, true, ordered_layers, kBorrowedGroupedFloor, true,
+                                                need_scratch, res_hc_bytes) &&
+            prefill_pool_guard.borrowed_scratch() != nullptr) {
+            borrowed_scratch_scope.attach(ctx.scratch_arena(), prefill_pool_guard.borrowed_scratch(),
+                                          prefill_pool_guard.borrowed_scratch_bytes());
+            capacity = target_rows;
+            pool_entered = true;
+            std::clog << "MoE single-sweep prefill: logical_rows=" << capacity
+                      << " borrowed_scratch_mib=" << (prefill_pool_guard.borrowed_scratch_bytes() >> 20)
+                      << " borrowed_aux_mib=" << (prefill_pool_guard.borrowed_aux_scratch_bytes() >> 20) << '\n';
+        } else {
+            checkpoint = saved_checkpoint;
+            next_checkpoint = saved_next_cp;
+        }
+    }
+    if (!pool_entered && !layered && !ordered_layers.empty() && logical_rows > capacity && !capture_mtp_hidden_ &&
         !layer_trace && !op_trace && inputs_embeds.empty() && !rope_offset) {
         layer_plan = plan_cuda_layer_prefill(ws);
         // Hold one logical residual and its IDs; the ordinary IR work buffers
@@ -574,13 +644,14 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             prefill_pool_guard.enter(count, true, ordered_layers, tiled.grouped_bytes, true)) {
             capacity = logical_rows;
             layer_tile = tiled.rows;
+            pool_entered = true;
             std::clog << "MoE layer-major prefill: logical_rows=" << capacity << " tile_rows=" << layer_tile << '\n';
         }
     }
     Tensor ids = cuda_scratch(ctx, {capacity}, DType::I32);
     Tensor hidden = cuda_scratch(ctx, {capacity, H});
     const auto nextn_rows = capture_mtp_hidden_ ? cuda_scratch(ctx, {capacity + 1, nextn_cols}) : Tensor{};
-    if (!layer_tile) {
+    if (!pool_entered) {
         // A borrowed tail cannot use the original resident map for a short
         // GEMV tile; preserve the ordinary per-pool path for such requests.
         if (!ordered_layers.empty() && !grouped_rows_fit(capacity, 0)) ordered_layers = {};
@@ -606,11 +677,12 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                 static_cast<size_t>(2 * rows) * sizeof(int), cudaMemcpyHostToDevice, ctx.stream()));
         }
         const bool last = begin + rows == count;
-        if (!layer_tile && begin > 0 && count - begin < tail_window_min) {
+        if (!layer_tile && !borrowed_scratch_scope && begin > 0 && count - begin < tail_window_min) {
             prefill_pool_guard.finish();
         } else {
             const int next_begin = begin + rows;
-            const bool has_next_windowed = next_begin < count && (layer_tile || (count - next_begin) >= tail_window_min);
+            const bool has_next_windowed = next_begin < count &&
+                (layer_tile || static_cast<bool>(borrowed_scratch_scope) || (count - next_begin) >= tail_window_min);
             prefill_pool_guard.begin_chunk(has_next_windowed);
         }
         const CudaMoePrefillSample sample(weights_.moe_prefetch(), ctx.stream());
@@ -625,12 +697,14 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         if (pa.enabled) pa.reset();
         auto* nextn = nextn_rows.data ? nextn_rows.ptr<float>() + nextn_cols : nullptr;
         if (layered) {
+            auto draft_obs_rewind = ctx.scratch_arena().scoped_rewind();
             const int draft_window = draft ? draft->window_size() : 0;
             const bool need_draft_chunk = draft && (draft_window <= 0 || position + rows > end - draft_window);
             const auto observation = need_draft_chunk ? std::optional(draft->observe(ctx, position, rows)) : std::nullopt;
+            float* trunk_res_hc = nextn ? nextn : static_cast<float*>(prefill_pool_guard.borrowed_aux_scratch());
             execute_layered_trunk(ctx, weights_, sessions_,
                 hidden, host_tokens, work_.logits, rows, position, use_fused,
-                last && compute_logits, false, false, nextn, nullptr, nullptr, last ? layer_trace : nullptr,
+                last && compute_logits, false, false, trunk_res_hc, nullptr, nullptr, last ? layer_trace : nullptr,
                 false, /*reuse_embedding_scratch=*/true, nullptr, nullptr, 0,
                 vision.positions, vision.rope_offset, observation ? &*observation : nullptr);
             if (draft) {
@@ -710,6 +784,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                       << "ms lm=" << pa.lm_ms << "ms\n";
         }
     }
+    borrowed_scratch_scope.release();
     prefill_pool_guard.finish();
     if (rows_pruned) *rows_pruned = ws.prefill_rows_pruned;
 }
@@ -962,12 +1037,15 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
             // An anchor-only round always commits its one input. Advance the
             // live state as in Decode; there is no verification prefix to fold.
             const bool record_prefix = rows > 1;
+            const bool verify_graph_pos = (rows == 8) && capture && capture->enabled && !capture->rope_offset && position != nullptr;
             const auto observation = draft ? std::optional(draft->observe(ctx, pos, rows)) : std::nullopt;
             execute_layered_trunk(ctx, weights_, sessions_,
                 hidden, input, batch_logits, rows, pos, use_fused, true, true, record_prefix,
                 nextn, record_prefix && capture && capture->replay ? &*capture->replay : nullptr,
                 record_prefix && capture ? capture->layered_replay.get() : nullptr,
-                nullptr, capture && capture->enabled && !(capture && capture->rope_offset), false, nullptr, nullptr,
+                nullptr, capture && capture->enabled && !(capture && capture->rope_offset), false,
+                verify_graph_pos ? position : nullptr,
+                verify_graph_pos ? (position + rows) : nullptr,
                 capture && capture->sam_target ? capture->kv_end : 0,
                 nullptr, capture ? capture->rope_offset : 0, observation ? &*observation : nullptr);
         } else {

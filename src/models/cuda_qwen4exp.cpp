@@ -445,7 +445,8 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
     const int idx_d = q4.indexer_key_length;
     const cuda_ops::CudaMultimodalRope mrope{mrope_positions, rope_offset,
         c.mrope_sections[0], c.mrope_sections[1], c.mrope_sections[2]};
-    const bool qsa_graph = (M == 1 && pos_dev != nullptr && kv_len_dev != nullptr && !q4_replay);
+    const bool qsa_graph = (pos_dev != nullptr && kv_len_dev != nullptr &&
+                            (M == 1 ? !q4_replay : (verify && q4_replay != nullptr)));
     const int max_q_pos = start_pos + M - 1;
     const bool use_sparse = has_indexer && block_tokens > 0 && q4.qsa_top_k > 0 &&
                             (max_q_pos / block_tokens) > q4.qsa_top_k;
@@ -506,7 +507,7 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
     });
     if (has_indexer) {
         auto& qs = indexer_state ? *indexer_state : q4_state.qsa[static_cast<size_t>(q4l.qsa_index)];
-        if (qsa_graph && qs.pooled_k.data && qs.raw_tail_k.data) {
+        if (qsa_graph && M == 1 && qs.pooled_k.data && qs.raw_tail_k.data) {
             cuda_ops::qsa_append_and_pool_m1_f32(
                 k_idx_raw.ptr<float>(), qs.pooled_k.ptr<float>(), qs.raw_tail_k.ptr<float>(),
                 q4l.indexer_k_norm.ptr<float>(), pos_dev, start_pos, block_tokens, idx_d, rot_dim,
@@ -518,10 +519,17 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
                     k_idx_raw.ptr(), static_cast<size_t>(M) * idx_d * sizeof(float),
                     cudaMemcpyDeviceToDevice, stream));
             }
-            update_qsa_indexer_cache(ctx, qs,
-                                     k_idx_raw.ptr<float>(), q4l.indexer_k_norm, M, start_pos,
-                                     block_tokens, idx_d, rot_dim, c.rms_norm_eps, c.rope_theta,
-                                     /*update_tail=*/q4_replay == nullptr, mrope);
+            if (qsa_graph && q4_replay && qs.pooled_k.data && qs.raw_tail_k.data) {
+                cuda_ops::qsa_pool_verify_dev_f32(
+                    k_idx_raw.ptr<float>(), qs.pooled_k.ptr<float>(), qs.raw_tail_k.ptr<float>(),
+                    q4l.indexer_k_norm.ptr<float>(), pos_dev, M, block_tokens, idx_d, rot_dim,
+                    c.rms_norm_eps, /*offset_norm=*/false, c.rope_theta, stream);
+            } else {
+                update_qsa_indexer_cache(ctx, qs,
+                                         k_idx_raw.ptr<float>(), q4l.indexer_k_norm, M, start_pos,
+                                         block_tokens, idx_d, rot_dim, c.rms_norm_eps, c.rope_theta,
+                                         /*update_tail=*/q4_replay == nullptr, mrope);
+            }
         }
     }
 
@@ -568,11 +576,33 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
             if (split_floats > 0) {
                 split_scratch = cuda_scratch(ctx, {static_cast<int64_t>(split_floats)});
             }
-            cuda_ops::qsa_sparse_gqa_f32(
-                q_p, nullptr, nullptr, kv_state, topk_blocks.ptr<int32_t>(),
-                attn_raw.ptr<float>(), M, nq, nkv, hd, q4.qsa_top_k, start_pos, scale, stream,
-                split_floats > 0 ? split_scratch.ptr<float>() : nullptr, split_floats,
-                qsa_graph ? pos_dev : nullptr);
+            const bool dequant_f16 = !qsa_graph && M >= 64 && kv_state.pages != nullptr &&
+                (hd == 128 || hd == 256) &&
+                (kv_state.dtype == DType::TQ3 || kv_state.dtype == DType::K8V4 ||
+                 kv_state.dtype == DType::K4V4 || kv_state.dtype == DType::Q8_0);
+            const int total_kv_toks = start_pos + M;
+            const size_t f16_plane_bytes = static_cast<size_t>(total_kv_toks) * nkv * hd * sizeof(uint16_t);
+            const size_t avail_scratch = ctx.scratch_arena().capacity() > ctx.scratch_arena().used()
+                ? (ctx.scratch_arena().capacity() - ctx.scratch_arena().used()) : 0;
+            if (dequant_f16 && f16_plane_bytes * 2 + (8ULL << 20) <= avail_scratch) {
+                auto k_f16 = cuda_scratch(ctx, {total_kv_toks, nkv, hd}, DType::F16);
+                auto v_f16 = cuda_scratch(ctx, {total_kv_toks, nkv, hd}, DType::F16);
+                cuda_ops::qsa_dequant_kv_to_f16(kv_state, k_f16.ptr(), v_f16.ptr(), total_kv_toks, nkv, hd, stream);
+                CudaKvView flat_f16{};
+                flat_f16.dtype = DType::F16;
+                cuda_ops::qsa_sparse_gqa_f32(
+                    q_p, reinterpret_cast<const float*>(k_f16.ptr()), reinterpret_cast<const float*>(v_f16.ptr()),
+                    flat_f16, topk_blocks.ptr<int32_t>(),
+                    attn_raw.ptr<float>(), M, nq, nkv, hd, q4.qsa_top_k, start_pos, scale, stream,
+                    split_floats > 0 ? split_scratch.ptr<float>() : nullptr, split_floats,
+                    nullptr);
+            } else {
+                cuda_ops::qsa_sparse_gqa_f32(
+                    q_p, nullptr, nullptr, kv_state, topk_blocks.ptr<int32_t>(),
+                    attn_raw.ptr<float>(), M, nq, nkv, hd, q4.qsa_top_k, start_pos, scale, stream,
+                    split_floats > 0 ? split_scratch.ptr<float>() : nullptr, split_floats,
+                    qsa_graph ? pos_dev : nullptr);
+            }
             if (c.gated_q_attn) {
                 cuda_ops::apply_sigmoid_gate_f32(attn_raw.ptr<float>(), gate_p, M * q_dim, stream);
             }
@@ -866,8 +896,24 @@ void execute_qwen4exp_trunk_cuda(
     const bool can_graph = use_graph && !mrope_positions && !rope_offset && !pending_mrope &&
         graph_m_ok && !layer_trace && !ctx.moe_route_trace && !step_prof &&
         (!draft_observation || draft_observation->skip_rows == 0);
+    const bool m8_qsa_sparse_all = [&]() {
+        if (!(M == 8 && verify && q4_replay != nullptr && pos_dev != nullptr && kv_len_dev != nullptr &&
+              q4.qsa_top_k > 0 && !q4w.layers.empty())) return false;
+        int qsa_seen = 0;
+        for (const auto& q4l : q4w.layers) {
+            if (q4l.kind == 1) continue;
+            ++qsa_seen;
+            if (q4l.qsa_index < 0 || !q4l.indexer_k_proj.data) return false;
+            const int bt = q4l.qsa_compress_ratio > 0 ? q4l.qsa_compress_ratio : q4.qsa_block_tokens;
+            if (bt <= 0 || (start_pos / bt) <= q4.qsa_top_k) return false;
+            const auto qs_idx = static_cast<size_t>(q4l.qsa_index);
+            if (qs_idx >= q4_state.qsa.size() || !q4_state.qsa[qs_idx].pooled_k.data ||
+                !q4_state.qsa[qs_idx].raw_tail_k.data) return false;
+        }
+        return qsa_seen > 0;
+    }();
     const bool qsa_in_graph = (M == 1 && pos_dev != nullptr && kv_len_dev != nullptr &&
-                               !verify && !q4_replay && !gdn_replay);
+                               !verify && !q4_replay && !gdn_replay) || m8_qsa_sparse_all;
     bool qsa_sparse_any = false;
     int qsa_cap = 0;
     if (can_graph && qsa_in_graph && !q4w.layers.empty()) {
@@ -884,7 +930,7 @@ void execute_qwen4exp_trunk_cuda(
             }
         }
         if (qsa_sparse_any) {
-            const int needed = std::max(q4.qsa_top_k + 1, (start_pos + 1) / bt + 1);
+            const int needed = std::max(q4.qsa_top_k + 1, (start_pos + M) / bt + 1);
             int cap = 1024;
             while (cap < needed) cap *= 2;
             qsa_cap = max_pooled > 0 ? std::min(cap, max_pooled) : cap;

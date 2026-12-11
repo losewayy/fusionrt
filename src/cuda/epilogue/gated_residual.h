@@ -113,6 +113,15 @@ void ple_dilated_conv1d_silu_add_f32(const float* x_norm, const float* conv_w, f
 void mtp_hc_concat_f32(const float* e_norm, const float* h_norm, float* out,
                        int M, int hc, int H, cudaStream_t stream);
 
+// 8. Graph-safe speculative verify QSA indexer block pooling (update_tail=false):
+//    reads *pos_dev, combines raw_tail_k[0..tail_len-1] with raw_k[0..M-1],
+//    mean-pools complete block_tokens groups, applies optional RMSNorm and RoPE
+//    at block_offset + b, and writes pooled_k[block_offset + b] without modifying raw_tail_k.
+void qsa_pool_verify_dev_f32(const float* raw_k, float* pooled_k, const float* raw_tail_k,
+                             const float* norm_w, const int* pos_dev, int M, int block_tokens,
+                             int index_dim, int rope_dim, float eps, bool offset_norm,
+                             float rope_theta, cudaStream_t stream);
+
 // hc8: symmetric int8 Hyper-Connection weights with one fp16 scale per row.
 // The layout is interchangeable with the FP32 gated-residual inputs, so the
 // compact path never changes the surrounding residual-stream math.

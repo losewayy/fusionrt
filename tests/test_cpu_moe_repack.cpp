@@ -326,6 +326,79 @@ void test_repacked_prefill_cost() {
     require(plane.prefill_time_ns(7, 1024) == 24 * 1024., "wrong CPU full/tail cost");
 }
 
+void test_mapped_nvfp4_chunks(std::mt19937& rng) {
+    const auto dot = cpu_moe_mapped_nvfp4_dot(CpuMoeMode::ParallelQ8_1);
+    const auto gate_up = cpu_moe_mapped_nvfp4_gate_up_chunk(CpuMoeMode::ParallelQ8_1);
+    const auto down = cpu_moe_mapped_nvfp4_down_chunk(CpuMoeMode::ParallelQ8_1);
+    if (!dot || !gate_up || !down) return;
+
+    constexpr int rows = 16;
+    constexpr int cols = 256;
+    constexpr int small_blocks = cols / 32;
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_int_distribution<int> scale_dist(0x28, 0x48);
+    std::uniform_real_distribution<float> act_dist(-1.5f, 1.5f);
+
+    std::vector<uint8_t> g_val(rows * (cols / 2)), u_val(rows * (cols / 2)), d_val(rows * (cols / 2));
+    std::vector<uint8_t> g_scl(rows * (cols / 16)), u_scl(rows * (cols / 16)), d_scl(rows * (cols / 16));
+    for (auto& b : g_val) b = static_cast<uint8_t>(byte_dist(rng));
+    for (auto& b : u_val) b = static_cast<uint8_t>(byte_dist(rng));
+    for (auto& b : d_val) b = static_cast<uint8_t>(byte_dist(rng));
+    for (auto& b : g_scl) b = static_cast<uint8_t>(scale_dist(rng));
+    for (auto& b : u_scl) b = static_cast<uint8_t>(scale_dist(rng));
+    for (auto& b : d_scl) b = static_cast<uint8_t>(scale_dist(rng));
+
+    std::vector<CpuQ8Small> q_in(8 * small_blocks);
+    std::vector<float> f_in(cols);
+    for (int t = 0; t < 8; ++t) {
+        for (float& v : f_in) v = act_dist(rng);
+        cpu_moe_quantize_q8_small(f_in.data(), q_in.data() + static_cast<size_t>(t) * small_blocks, cols);
+    }
+
+    const float g_glob = 0.75f, u_glob = 1.25f, d_glob = 0.9f;
+    for (int nt : {1, 2, 4, 5, 8}) {
+        std::vector<const CpuQ8Small*> in_ptrs(static_cast<size_t>(nt));
+        std::vector<std::vector<float>> got_gu(static_cast<size_t>(nt), std::vector<float>(rows, 0.f));
+        std::vector<std::vector<float>> got_dn(static_cast<size_t>(nt), std::vector<float>(rows, 0.f));
+        std::vector<float*> gu_ptrs(static_cast<size_t>(nt)), dn_ptrs(static_cast<size_t>(nt));
+        for (int t = 0; t < nt; ++t) {
+            in_ptrs[static_cast<size_t>(t)] = q_in.data() + static_cast<size_t>(t) * small_blocks;
+            gu_ptrs[static_cast<size_t>(t)] = got_gu[static_cast<size_t>(t)].data();
+            dn_ptrs[static_cast<size_t>(t)] = got_dn[static_cast<size_t>(t)].data();
+        }
+        for (bool geglu : {false, true}) {
+            gate_up(g_val.data(), g_scl.data(), g_glob, u_val.data(), u_scl.data(), u_glob,
+                    in_ptrs.data(), cols, nt, 0, rows, 0, geglu, 1.0f, 1.0f, gu_ptrs.data());
+            for (int r = 0; r < rows; ++r) {
+                for (int t = 0; t < nt; ++t) {
+                    const float gv = dot(g_val.data() + static_cast<size_t>(r) * (cols / 2),
+                                         g_scl.data() + static_cast<size_t>(r) * (cols / 16), g_glob, in_ptrs[t], cols);
+                    const float uv = dot(u_val.data() + static_cast<size_t>(r) * (cols / 2),
+                                         u_scl.data() + static_cast<size_t>(r) * (cols / 16), u_glob, in_ptrs[t], cols);
+                    const float exp = geglu
+                        ? (0.5f * gv) * (1.0f + std::tanh(0.7978845608f * gv * (1.0f + 0.044715f * gv * gv))) * uv
+                        : (gv / (1.0f + std::exp(-gv))) * uv;
+                    const float diff = std::abs(got_gu[t][r] - exp);
+                    if (diff > 1e-3f * (1.0f + std::abs(exp))) {
+                        throw std::runtime_error("mapped_nvfp4_gate_up_chunk mismatch vs scalar dot");
+                    }
+                }
+            }
+        }
+        down(d_val.data(), d_scl.data(), d_glob, in_ptrs.data(), cols, nt, 0, rows, dn_ptrs.data());
+        for (int r = 0; r < rows; ++r) {
+            for (int t = 0; t < nt; ++t) {
+                const float exp = dot(d_val.data() + static_cast<size_t>(r) * (cols / 2),
+                                      d_scl.data() + static_cast<size_t>(r) * (cols / 16), d_glob, in_ptrs[t], cols);
+                const float diff = std::abs(got_dn[t][r] - exp);
+                if (diff > 1e-3f * (1.0f + std::abs(exp))) {
+                    throw std::runtime_error("mapped_nvfp4_down_chunk mismatch vs scalar dot");
+                }
+            }
+        }
+    }
+}
+
 void benchmark(int threads) {
     CpuWorkers workers(threads, true);
     constexpr int n = 8192, k = 4096, max_m = 32;
@@ -395,6 +468,7 @@ int main(int argc, char** argv) {
         }
         test_native_q8_1_moe(workers);
         test_repacked_prefill_cost();
+        test_mapped_nvfp4_chunks(rng);
         test_decode_pipeline(rng);
         test_layer(workers, rng, true, false);
         test_layer(workers, rng, false, true);

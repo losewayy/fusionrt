@@ -104,16 +104,32 @@ struct CpuMoeL2Slabs {
 struct CpuMoeMappedNvfp4 {
     using Dot = float (*)(const uint8_t*, const uint8_t*, float, const CpuQ8Small*, int);
     using Rows = void (*)(const uint8_t*, const uint8_t*, float, const CpuQ8Small* const*, int, int, float*);
+    using GateUpChunk = void (*)(
+        const uint8_t* g_val, const uint8_t* g_scl, float g_glob,
+        const uint8_t* u_val, const uint8_t* u_scl, float u_glob,
+        const CpuQ8Small* const* inputs, int cols, int count,
+        int row_begin, int row_end, int up_row_offset,
+        bool geglu, float g_proj_scale, float u_proj_scale,
+        float* const* acts);
+    using DownChunk = void (*)(
+        const uint8_t* d_val, const uint8_t* d_scl, float d_glob,
+        const CpuQ8Small* const* inputs, int cols, int count,
+        int row_begin, int row_end,
+        float* const* outs);
 
     std::span<const MappedQuantizedMatrix> gate, up, down;
     Dot dot = nullptr;
     Rows rows = nullptr;
+    GateUpChunk gate_up_chunk = nullptr;
+    DownChunk down_chunk = nullptr;
 
     explicit operator bool() const { return dot != nullptr; }
 };
 
 CpuMoeMappedNvfp4::Dot cpu_moe_mapped_nvfp4_dot(CpuMoeMode mode);
 CpuMoeMappedNvfp4::Rows cpu_moe_mapped_nvfp4_rows(CpuMoeMode mode);
+CpuMoeMappedNvfp4::GateUpChunk cpu_moe_mapped_nvfp4_gate_up_chunk(CpuMoeMode mode);
+CpuMoeMappedNvfp4::DownChunk cpu_moe_mapped_nvfp4_down_chunk(CpuMoeMode mode);
 
 // Routes are token-major and ordered by the router within each token.
 // Nonnegative slots in offloaded_slots identify cold experts handled by another device.
@@ -162,6 +178,8 @@ void cpu_moe_avx2_quantize_q8_small(const float* input, CpuQ8Small* output, int 
 #ifdef FUSIONRT_CPU_MOE_AVX512
 CpuMoeMappedNvfp4::Dot cpu_moe_avx512_mapped_nvfp4_dot();
 CpuMoeMappedNvfp4::Rows cpu_moe_avx512_mapped_nvfp4_rows();
+CpuMoeMappedNvfp4::GateUpChunk cpu_moe_avx512_mapped_nvfp4_gate_up_chunk();
+CpuMoeMappedNvfp4::DownChunk cpu_moe_avx512_mapped_nvfp4_down_chunk();
 CpuMoeQ8Dot cpu_moe_avx512_q8_dot(DType dtype, bool wide);
 CpuMoeQ8Rows cpu_moe_avx512_q8_rows(DType dtype);
 CpuMoeQ8SmallDot cpu_moe_avx512_small_dot(DType dtype);

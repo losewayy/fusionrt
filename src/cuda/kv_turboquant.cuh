@@ -18,12 +18,14 @@ inline constexpr uint32_t kSignMask = 0x96A5C35Au;
 inline constexpr float kInvSqrt32 = 0.17677669529663688f;
 
 // Exact 3-bit (8-level) Lloyd-Max optimal centroids for N(0, 1).
+// Branchless register-only selection avoids constant/local memory serialization.
 __device__ __forceinline__ float centroid(int q) {
-    static constexpr float kCentroids[8] = {
-        -2.151946f, -1.343909f, -0.756005f, -0.245094f,
-         0.245094f,  0.756005f,  1.343909f,  2.151946f,
-    };
-    return kCentroids[q & 7];
+    const int pos = q & 4;
+    const int idx = pos ? (q & 3) : (3 - (q & 3));
+    const float mag = (idx == 0) ? 0.245094f :
+                      (idx == 1) ? 0.756005f :
+                      (idx == 2) ? 1.343909f : 2.151946f;
+    return pos ? mag : -mag;
 }
 
 __device__ __forceinline__ float lane_sign(int lane) {
@@ -116,14 +118,15 @@ __device__ __forceinline__ void kv_dequantize_tq3_block(const uint8_t* blk12, ha
 
 // Warp-level 32-element inverse FWHT + 3-bit Lloyd-Max dequantization.
 // All 32 lanes of the warp must participate on a contiguous 32-element block (d = blk * 32 + lane).
+template <bool FromShared = false>
 __device__ __forceinline__ float kv_dequantize_tq3_warp(const uint8_t* row_bytes, half scale_h, int d) {
     constexpr unsigned mask = 0xffffffffu;
     const int blk = d >> 5;
     const int lane = d & 31;
     const auto* src = reinterpret_cast<const uint32_t*>(row_bytes + blk * 12);
-    const uint32_t w0 = __ldg(src);
-    const uint32_t w1 = __ldg(src + 1);
-    const uint32_t w2 = __ldg(src + 2);
+    const uint32_t w0 = FromShared ? src[0] : __ldg(src);
+    const uint32_t w1 = FromShared ? src[1] : __ldg(src + 1);
+    const uint32_t w2 = FromShared ? src[2] : __ldg(src + 2);
     const int q = static_cast<int>(((w0 >> lane) & 1u) | (((w1 >> lane) & 1u) << 1) | (((w2 >> lane) & 1u) << 2));
     float y = tq3_detail::centroid(q) * __half2float(scale_h) * tq3_detail::kInvSqrt32;
     #pragma unroll

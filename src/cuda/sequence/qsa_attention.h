@@ -56,6 +56,11 @@ void qsa_indexer_topk_f32(const float* index_q, const float* pooled_k,
 int qsa_sparse_gqa_splits(int M, int kv_heads, int top_k, int head_dim, int q_heads);
 size_t qsa_sparse_gqa_split_floats(int M, int q_heads, int kv_heads, int head_dim, int top_k);
 
+// 3b. Dequantize paged quantized KV [0 .. num_tokens) once into contiguous FP16 [num_tokens, kv_heads, head_dim]
+//     so multi-query sparse QSA prefill attends over flat FP16 without repeating per-query dequantization.
+void qsa_dequant_kv_to_f16(CudaKvView kv_view, void* k_f16, void* v_f16,
+                           int num_tokens, int kv_heads, int head_dim, cudaStream_t stream);
+
 void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_contig,
                         CudaKvView kv_view, const int32_t* topk_blocks, float* out,
                         int M, int q_heads, int kv_heads, int head_dim,

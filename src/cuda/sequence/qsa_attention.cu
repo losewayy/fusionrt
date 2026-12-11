@@ -1030,7 +1030,11 @@ __device__ __forceinline__ void qsa_load_kv_half_tile(
                 const half scale = __ldg(kv_scales<IsValue, false, true>(cache, tok, kvh, HD) + blk);
                 v = kv_dequantize_tq3_warp(reinterpret_cast<const uint8_t*>(row_ptr), scale, blk * 32 + lane);
             }
-            dst[attention_offset<HD>(c, blk * 32 + lane)] = __float2half_rn(v);
+            const float v_next = __shfl_down_sync(0xffffffffu, v, 1);
+            if ((lane & 1) == 0) {
+                *reinterpret_cast<half2*>(dst + attention_offset<HD>(c, blk * 32 + lane)) =
+                    __floats2half2_rn(v, v_next);
+            }
         }
         return;
     }
@@ -1327,7 +1331,7 @@ int qsa_sparse_gqa_splits(int M, int kv_heads, int top_k, int head_dim, int q_he
     const int max_slots = top_k * kQsaBlockTokens + kQsaBlockTokens;
     const int n_tiles = (max_slots + kQsaSparseChunkCells - 1) / kQsaSparseChunkCells;
     if (n_tiles <= 1) return 1;
-    const int target_ctas = 64;
+    const int target_ctas = (M == 1) ? 96 : (M <= 8 ? 192 : 64);
     const int max_splits = std::max(1, target_ctas / std::max(1, M * kv_heads));
     return std::clamp(n_tiles, 1, max_splits);
 }
@@ -1336,6 +1340,57 @@ size_t qsa_sparse_gqa_split_floats(int M, int q_heads, int kv_heads, int head_di
     const int splits = qsa_sparse_gqa_splits(M, kv_heads, top_k, head_dim, q_heads);
     if (splits <= 1) return 0;
     return static_cast<size_t>(M) * q_heads * splits * (static_cast<size_t>(head_dim) + 2);
+}
+
+template <typename Cache>
+__global__ void __launch_bounds__(128)
+k_qsa_dequant_kv_to_f16(CudaKvView cache, half* __restrict__ k_out, half* __restrict__ v_out,
+                        int num_tokens, int kv_heads, int head_dim) {
+    const int blocks_per_row = head_dim >> 5;
+    const int total_rows = num_tokens * kv_heads;
+    const int total_blocks = total_rows * blocks_per_row;
+    const int warp_global = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (warp_global >= total_blocks) return;
+    const int lane = threadIdx.x & 31;
+    const int row = warp_global / blocks_per_row;
+    const int blk = warp_global % blocks_per_row;
+    const int tok = row / kv_heads;
+    const int kvh = row % kv_heads;
+    const int d = blk * 32 + lane;
+    const auto* kr = kv_row<false>(static_cast<const Cache*>(nullptr), cache, tok, kvh, kv_heads, head_dim);
+    const auto* vr = kv_row<true>(static_cast<const Cache*>(nullptr), cache, tok, kvh, kv_heads, head_dim);
+    const float kv = kv_value_warp<false>(kr, cache, tok, kvh, head_dim, d);
+    const float vv = kv_value_warp<true>(vr, cache, tok, kvh, head_dim, d);
+    const float kv_next = __shfl_down_sync(0xffffffffu, kv, 1);
+    const float vv_next = __shfl_down_sync(0xffffffffu, vv, 1);
+    if ((lane & 1) == 0) {
+        const int64_t out_off = static_cast<int64_t>(row) * head_dim + d;
+        *reinterpret_cast<half2*>(k_out + out_off) = __floats2half2_rn(kv, kv_next);
+        *reinterpret_cast<half2*>(v_out + out_off) = __floats2half2_rn(vv, vv_next);
+    }
+}
+
+void qsa_dequant_kv_to_f16(CudaKvView kv_view, void* k_f16, void* v_f16,
+                           int num_tokens, int kv_heads, int head_dim, cudaStream_t stream) {
+    if (num_tokens <= 0 || kv_heads <= 0 || head_dim <= 0) return;
+    if (!kv_view.pages || !k_f16 || !v_f16 || (head_dim % 32) != 0)
+        throw std::invalid_argument("qsa_dequant_kv_to_f16 requires paged KV and head_dim % 32 == 0");
+    const int total_blocks = num_tokens * kv_heads * (head_dim / 32);
+    const int grid = (total_blocks + 3) / 4;
+    auto* ko = static_cast<half*>(k_f16);
+    auto* vo = static_cast<half*>(v_f16);
+    if (kv_view.dtype == DType::TQ3)
+        k_qsa_dequant_kv_to_f16<KvTq3><<<grid, 128, 0, stream>>>(kv_view, ko, vo, num_tokens, kv_heads, head_dim);
+    else if (kv_view.dtype == DType::K8V4)
+        k_qsa_dequant_kv_to_f16<uint8_t><<<grid, 128, 0, stream>>>(kv_view, ko, vo, num_tokens, kv_heads, head_dim);
+    else if (kv_view.dtype == DType::K4V4)
+        k_qsa_dequant_kv_to_f16<KvQ4><<<grid, 128, 0, stream>>>(kv_view, ko, vo, num_tokens, kv_heads, head_dim);
+    else if (kv_view.dtype == DType::Q8_0)
+        k_qsa_dequant_kv_to_f16<int8_t><<<grid, 128, 0, stream>>>(kv_view, ko, vo, num_tokens, kv_heads, head_dim);
+    else if (kv_view.dtype == DType::BF16)
+        k_qsa_dequant_kv_to_f16<__nv_bfloat16><<<grid, 128, 0, stream>>>(kv_view, ko, vo, num_tokens, kv_heads, head_dim);
+    else
+        throw std::invalid_argument("qsa_dequant_kv_to_f16 unsupported KV dtype");
 }
 
 void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_contig,
@@ -1366,19 +1421,24 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
         float* part_m = splits > 1 ? (part_out + static_cast<size_t>(M) * q_heads * splits * head_dim) : nullptr;
         float* part_l = splits > 1 ? (part_m + static_cast<size_t>(M) * q_heads * splits) : nullptr;
 
-        const bool use_mma = (head_dim == 128 || head_dim == 256) && kv_view.pages != nullptr &&
-                             (kv_view.dtype == DType::F16 || kv_view.dtype == DType::BF16 ||
-                              kv_view.dtype == DType::Q8_0 || kv_view.dtype == DType::K8V4 ||
-                              kv_view.dtype == DType::K4V4 || kv_view.dtype == DType::TQ3);
+        const bool contig_f16 = !kv_view.pages && kv_view.dtype == DType::F16 && k_contig != nullptr && v_contig != nullptr;
+        const bool use_mma = (head_dim == 128 || head_dim == 256) &&
+                             (contig_f16 ||
+                              (kv_view.pages != nullptr &&
+                               (kv_view.dtype == DType::F16 || kv_view.dtype == DType::BF16 ||
+                                kv_view.dtype == DType::Q8_0 || kv_view.dtype == DType::K8V4 ||
+                                kv_view.dtype == DType::K4V4 || kv_view.dtype == DType::TQ3)));
         if (use_mma) {
             auto launch_mma = [&]<typename Cache>() {
+                const Cache* kc = contig_f16 ? reinterpret_cast<const Cache*>(k_contig) : nullptr;
+                const Cache* vc = contig_f16 ? reinterpret_cast<const Cache*>(v_contig) : nullptr;
                 if (head_dim == 128) {
                     k_qsa_sparse_gqa_mma<Cache, 128><<<grid, 128, 0, stream>>>(
-                        q, nullptr, nullptr, kv_view, topk_blocks, out, part_out, part_m, part_l,
+                        q, kc, vc, kv_view, topk_blocks, out, part_out, part_m, part_l,
                         q_heads, kv_heads, top_k, start_pos, attn_scale, splits, pos_dev);
                 } else {
                     k_qsa_sparse_gqa_mma<Cache, 256><<<grid, 128, 0, stream>>>(
-                        q, nullptr, nullptr, kv_view, topk_blocks, out, part_out, part_m, part_l,
+                        q, kc, vc, kv_view, topk_blocks, out, part_out, part_m, part_l,
                         q_heads, kv_heads, top_k, start_pos, attn_scale, splits, pos_dev);
                 }
             };

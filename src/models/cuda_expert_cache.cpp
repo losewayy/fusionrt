@@ -176,22 +176,23 @@ void CudaExpertCache::upload(std::span<const ExpertUpload> copies, cudaStream_t 
                 FUSIONRT_CUDA_CHECK(cudaEventRecord(slot.packed.get(), pack_stream_.get()));
                 FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(stream, slot.packed.get(), 0));
             }
-            bool batched = false;
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
-            if (count > 1 && slot.device_alias) {
-                cudaMemcpyAttributes attr{};
-                attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-                size_t index = 0;
-                batched = cudaMemcpyBatchAsync(destinations.data(), aliases.data(), sizes.data(),
-                                               count, &attr, &index, 1, stream) == cudaSuccess;
-                if (!batched) (void)cudaGetLastError();
-            }
-#endif
-            if (!batched) {
-                for (size_t i = 0; i < count; ++i) {
-                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(destinations[i], sources[i], sizes[i],
-                                                       cudaMemcpyHostToDevice, stream));
+            // Coalesce adjacent host+device spans and transfer via pinned H2D DMA.
+            // On Windows WDDM CUDA 13, cudaMemcpyBatchAsync with UVA device aliases
+            // falls back to a ~2 GB/s copy kernel instead of the hardware PCIe DMA engine.
+            size_t i = 0;
+            while (i < count) {
+                auto* dst = static_cast<uint8_t*>(destinations[i]);
+                auto* src = static_cast<uint8_t*>(sources[i]);
+                size_t total_len = sizes[i];
+                ++i;
+                while (i < count &&
+                       static_cast<uint8_t*>(destinations[i]) == dst + total_len &&
+                       static_cast<uint8_t*>(sources[i]) == src + total_len) {
+                    total_len += sizes[i];
+                    ++i;
                 }
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, src, total_len,
+                                                    cudaMemcpyHostToDevice, stream));
             }
             FUSIONRT_CUDA_CHECK(cudaEventRecord(slot.ready.get(), stream));
             slot.busy = true;

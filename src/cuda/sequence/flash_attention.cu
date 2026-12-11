@@ -278,6 +278,22 @@ __global__ void k_gqa_prefill_tiled(
     for (int base = tile_start; base < tile_end; base += BKV) {
         if constexpr (AsyncHalf) {
             if (base + BKV < tile_end) load(stage ^ 1, base + BKV);
+        } else if constexpr (std::is_same_v<Cache, KvTq3>) {
+            constexpr int BlocksPerRow = HD / 32;
+            const int warp = threadIdx.x >> 5;
+            for (int bi = warp; bi < BKV * BlocksPerRow; bi += Warps) {
+                const int t = bi / BlocksPerRow;
+                const int blk = bi % BlocksPerRow;
+                const int pos = min(base + t, tile_end - 1);
+                const auto* kr = kv_row<false>(k_cache, cache, pos, kvh, num_kv_heads, HD);
+                const auto* vr = kv_row<true>(v_cache, cache, pos, kvh, num_kv_heads, HD);
+                const int d = blk * 32 + lane;
+                keys[t][d] = kv_dequantize_tq3_warp(reinterpret_cast<const uint8_t*>(kr),
+                    __ldg(kv_scales<false, false, true>(cache, pos, kvh, HD) + blk), d);
+                values[t][d] = kv_dequantize_tq3_warp(reinterpret_cast<const uint8_t*>(vr),
+                    __ldg(kv_scales<true, false, true>(cache, pos, kvh, HD) + blk), d);
+            }
+            __syncthreads();
         } else {
             constexpr int V = Mixed || std::is_same_v<Cache, KvQ4> || std::is_same_v<Cache, KvTq3> ||
                 std::is_same_v<Cache, __nv_bfloat16> ? 8 :

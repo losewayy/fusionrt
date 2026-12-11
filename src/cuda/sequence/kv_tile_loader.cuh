@@ -176,11 +176,39 @@ struct KvTileLoader {
         const int64_t row = first_row();
         const int stride = row_step();
         if constexpr (Quantized) {
-            for (int i = threadIdx.x; i < Rows * Groups; i += Threads) {
-                const int r = i / Groups, g = i % Groups;
-                quant_block<kv_q4_plane<Value, Cache>, kv_tq3_plane<Cache>, Residual, FromShared, Out>(
-                    src, elements(), (row + r * stride) * Groups + g,
-                    r, g * 32, base + r >= first && base + r < end, addr);
+            if constexpr (kv_tq3_plane<Cache> && !Residual && (Threads % 32 == 0)) {
+                constexpr int Warps = Threads / 32;
+                const int warp = threadIdx.x >> 5;
+                const int lane = threadIdx.x & 31;
+                const int64_t scale_off = (elements() / 32) * 12;
+                const auto* scales_base = reinterpret_cast<const half*>(src + scale_off);
+                for (int bi = warp; bi < Rows * Groups; bi += Warps) {
+                    const int r = bi / Groups;
+                    const int g = bi % Groups;
+                    const bool valid = base + r >= first && base + r < end;
+                    float val = 0.0f;
+                    if (valid) {
+                        const int64_t blk = (row + r * stride) * Groups + g;
+                        const half scale = FromShared ? scales_base[blk] : __ldg(scales_base + blk);
+                        val = kv_dequantize_tq3_warp<FromShared>(src + blk * 12, scale, lane);
+                    }
+                    if constexpr (std::is_same_v<Out, float>) {
+                        *addr(r, g * 32 + lane) = val;
+                    } else {
+                        static_assert(std::is_same_v<Out, half>);
+                        const float next_val = __shfl_down_sync(0xffffffffu, val, 1);
+                        if ((lane & 1) == 0) {
+                            *reinterpret_cast<half2*>(addr(r, g * 32 + lane)) = __floats2half2_rn(val, next_val);
+                        }
+                    }
+                }
+            } else {
+                for (int i = threadIdx.x; i < Rows * Groups; i += Threads) {
+                    const int r = i / Groups, g = i % Groups;
+                    quant_block<kv_q4_plane<Value, Cache>, kv_tq3_plane<Cache>, Residual, FromShared, Out>(
+                        src, elements(), (row + r * stride) * Groups + g,
+                        r, g * 32, base + r >= first && base + r < end, addr);
+                }
             }
         } else {
             constexpr int Vec = 16 / sizeof(Cache), Cols = HD / Vec;
