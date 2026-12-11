@@ -1,4 +1,5 @@
 #include "cuda_moe_pool.h"
+#include "fusionrt/elastic_host_memory.h"
 #include "cuda_moe_prefetch.h"
 #include "cuda_shared_expert_prefill.h"
 #include "cuda_weights.h"
@@ -1464,6 +1465,7 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
     decode_ticks = 0;
     ring_queued_layer = -1;
     ring_queued_parity = -1;
+    elastic_host::reclaim_if_pressured(/*force=*/false);
 }
 
 bool CudaMoePool::ensure_async_ring(CudaContext& ctx) {

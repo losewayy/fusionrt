@@ -1,6 +1,7 @@
 #include "cuda_ple_upload.h"
 #include "expert_store.h"
 #include "cuda_weights.h"
+#include "fusionrt/elastic_host_memory.h"
 #include "cuda_ir.h"
 #include "cuda_placement.h"
 #include "cuda_weight_layout.h"
@@ -1573,6 +1574,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     sync_loaded_moe_placement(*placement_, *this);
     if (auto* w = ctx.moe_window(); w && w->enabled()) w->register_layers(ctx, moe_layers_);
     sync_moe_device_dispatch(ctx);
+    elastic_host::reclaim_if_pressured(/*force=*/true);
     return true;
 }
 
@@ -1701,6 +1703,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     sync_loaded_moe_placement(*placement_, *this);
     if (auto* w = ctx.moe_window(); w && w->enabled()) w->register_layers(ctx, moe_layers_);
     sync_moe_device_dispatch(ctx);
+    elastic_host::reclaim_if_pressured(/*force=*/true);
     return true;
 }
 

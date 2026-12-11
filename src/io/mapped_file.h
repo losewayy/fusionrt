@@ -1,5 +1,7 @@
 #pragma once
 
+#include "fusionrt/elastic_host_memory.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -37,7 +39,9 @@ inline std::shared_ptr<const uint8_t> map_readonly_file(const std::filesystem::p
     CloseHandle(mapping);
     if (!data) throw std::runtime_error("Cannot map file");
     size = static_cast<size_t>(length.QuadPart);
-    return {data, [](const uint8_t* ptr) { UnmapViewOfFile(ptr); }};
+    std::shared_ptr<const uint8_t> view(data, [](const uint8_t* ptr) { UnmapViewOfFile(ptr); });
+    elastic_host::register_readonly_mapping(view, size);
+    return view;
 #else
     const int file = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (file < 0) throw std::runtime_error("Cannot open file");
@@ -50,9 +54,11 @@ inline std::shared_ptr<const uint8_t> map_readonly_file(const std::filesystem::p
     close(file);
     if (data == MAP_FAILED) throw std::runtime_error("Cannot map file");
     size = static_cast<size_t>(statbuf.st_size);
-    return {static_cast<const uint8_t*>(data), [size](const uint8_t* ptr) {
+    std::shared_ptr<const uint8_t> view(static_cast<const uint8_t*>(data), [size](const uint8_t* ptr) {
         munmap(const_cast<uint8_t*>(ptr), size);
-    }};
+    });
+    elastic_host::register_readonly_mapping(view, size);
+    return view;
 #endif
 }
 
