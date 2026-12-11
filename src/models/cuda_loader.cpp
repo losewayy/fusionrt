@@ -1173,9 +1173,10 @@ static HostTensor quantize_3d_host(CpuWorkers& workers, const HostTensor& src, D
     if (src.bytes().empty() || src.desc.ndim != 3) return src;
     const DType dt = src.desc.dtype;
     if (dt != DType::BF16 && dt != DType::F16 && dt != DType::F32) return src;
-    if (target_dt != DType::Q8_0 && target_dt != DType::Q4_0) return src;
+    if (target_dt != DType::Q8_0 && target_dt != DType::Q4_0 && target_dt != DType::Q2_0) return src;
     const int64_t d0 = src.desc.shape[0], d1 = src.desc.shape[1], cols = src.desc.shape[2];
-    if (cols <= 0 || cols % 32 != 0) return src;
+    const int64_t block = static_cast<int64_t>(dtype_block_size(target_dt));
+    if (cols <= 0 || cols % block != 0) return src;
     auto dst = HostTensor::create({d0, d1, cols}, target_dt);
     dst.desc.name = src.desc.name;
     const int64_t total_rows = d0 * d1;
@@ -1191,13 +1192,44 @@ static HostTensor quantize_3d_host(CpuWorkers& workers, const HostTensor& src, D
             else if (dt == DType::F16) convert_f16_to_f32(reinterpret_cast<const uint16_t*>(s), buf.data(), cols);
             else convert_bf16_to_f32(reinterpret_cast<const uint16_t*>(s), buf.data(), cols);
             uint8_t* out = dst_base + static_cast<size_t>(r) * dst_row_bytes;
-            if (target_dt == DType::Q4_0)
+            if (target_dt == DType::Q2_0)
+                quantize_row_q2_0_host(buf.data(), out, cols);
+            else if (target_dt == DType::Q4_0)
                 quantize_row_q4_0(buf.data(), reinterpret_cast<BlockQ4_0*>(out), cols);
             else
                 quantize_row_q8_0(buf.data(), reinterpret_cast<BlockQ8_0*>(out), cols);
         }
     });
     return dst;
+}
+
+static void encode_bf16_q4_0(const uint8_t* values, const uint8_t*, float, uint8_t* output,
+                             size_t first, size_t count) noexcept {
+    constexpr size_t elements = dtype_block_size(DType::Q4_0);
+    constexpr size_t bf16_bytes = elements * sizeof(uint16_t);
+    std::array<uint16_t, elements> bf16;
+    std::array<float, elements> f32;
+    BlockQ4_0 block;
+    for (size_t b = first; b < first + count; ++b, output += sizeof(block)) {
+        std::memcpy(bf16.data(), values + b * bf16_bytes, bf16_bytes);
+        convert_bf16_to_f32(bf16.data(), f32.data(), elements);
+        quantize_row_q4_0(f32.data(), &block, elements);
+        std::memcpy(output, &block, sizeof(block));
+    }
+}
+
+static void encode_bf16_q2_0(const uint8_t* values, const uint8_t*, float, uint8_t* output,
+                             size_t first, size_t count) noexcept {
+    constexpr size_t elements = dtype_block_size(DType::Q2_0);
+    constexpr size_t bf16_bytes = elements * sizeof(uint16_t);
+    constexpr size_t block_bytes = dtype_type_size(DType::Q2_0);
+    std::array<uint16_t, elements> bf16;
+    std::array<float, elements> f32;
+    for (size_t b = first; b < first + count; ++b, output += block_bytes) {
+        std::memcpy(bf16.data(), values + b * bf16_bytes, bf16_bytes);
+        convert_bf16_to_f32(bf16.data(), f32.data(), elements);
+        quantize_row_q2_0_host(f32.data(), output, elements);
+    }
 }
 
 static void encode_bf16_q8_a(const uint8_t* values, const uint8_t*, float, uint8_t* output,
@@ -1217,11 +1249,17 @@ static void encode_bf16_q8_a(const uint8_t* values, const uint8_t*, float, uint8
     }
 }
 
-static void map_bf16_experts_q8_a(model_io::LoadedMoeWeights& layer) {
+static void map_bf16_experts_quant(model_io::LoadedMoeWeights& layer, DType target_dt) {
     if (layer.expert_store) return;
     const std::array sources{&layer.experts_gate_up, &layer.experts_up, &layer.experts_down};
     if (!ExpertStore::supports_mapped(*sources[0], *sources[1], *sources[2])) return;
-    constexpr auto block = static_cast<int64_t>(dtype_block_size(DType::Q8_A));
+    const auto block = static_cast<int64_t>(dtype_block_size(target_dt));
+    using EncodeFn = decltype(&encode_bf16_q8_a);
+    EncodeFn encoder = nullptr;
+    if (target_dt == DType::Q2_0) encoder = encode_bf16_q2_0;
+    else if (target_dt == DType::Q4_0) encoder = encode_bf16_q4_0;
+    else if (target_dt == DType::Q8_A) encoder = encode_bf16_q8_a;
+    else return;
     const auto experts = sources[0]->desc.shape[0];
     for (const auto* source : sources) {
         if (source->bytes().empty()) continue;
@@ -1235,10 +1273,10 @@ static void map_bf16_experts_q8_a(model_io::LoadedMoeWeights& layer) {
         const auto& source = *sources[p];
         if (source.bytes().empty()) continue;
         const auto rows = source.desc.shape[1], cols = source.desc.shape[2];
-        const auto desc = Tensor::make_contiguous({rows, cols}, DType::Q8_A, Backend::CPU);
+        const auto desc = Tensor::make_contiguous({rows, cols}, target_dt, Backend::CPU);
         planes[p].reserve(static_cast<size_t>(experts));
         for (int64_t e = 0; e < experts; ++e)
-            planes[p].push_back({desc, source.slice_dim0(e, 1), {}, 1.f, encode_bf16_q8_a});
+            planes[p].push_back({desc, source.slice_dim0(e, 1), {}, 1.f, encoder});
     }
     layer.expert_store = std::make_shared<const ExpertStore>(std::move(planes));
     for (size_t p = 0; p < sources.size(); ++p) {
@@ -1553,16 +1591,20 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     // Placement and upload must see the same runtime weight layouts.
     const DenseQ8Guard dense_guard(raw);
     if (load_mtp_ && cuda_dense_q8_compression()) {
+        const DType mtp_expert_dt = cfg_.moe.mtp_draft_q2 ? DType::Q2_0 : DType::Q4_0;
         for (size_t li = static_cast<size_t>(raw.cfg.num_layers); li < raw.layers.size(); ++li) {
             auto& ml = raw.layers[li];
             if (settings.mapped_expert_source) {
-                // Encode only the slices that enter the bounded upload slots.
-                map_bf16_experts_q8_a(ml);
+                // Encode mapped BF16 draft experts compactly (Q4_0 default, Q2_0 with --mtp-draft-q2)
+                // instead of Q8_A so pinning layer 40 does not starve trunk L1 MoE slots on 12 GB GPUs.
+                map_bf16_experts_quant(ml, mtp_expert_dt);
+                if (!ml.expert_store && mtp_expert_dt != DType::Q4_0) map_bf16_experts_quant(ml, DType::Q4_0);
+                if (!ml.expert_store) map_bf16_experts_quant(ml, DType::Q8_A);
             } else {
                 // Preserve the existing policy for non-mapped draft experts.
-                ml.experts_gate_up = quantize_3d_host(ctx.cpu_workers(), ml.experts_gate_up, DType::Q4_0);
-                ml.experts_up = quantize_3d_host(ctx.cpu_workers(), ml.experts_up, DType::Q4_0);
-                ml.experts_down = quantize_3d_host(ctx.cpu_workers(), ml.experts_down, DType::Q4_0);
+                ml.experts_gate_up = quantize_3d_host(ctx.cpu_workers(), ml.experts_gate_up, mtp_expert_dt);
+                ml.experts_up = quantize_3d_host(ctx.cpu_workers(), ml.experts_up, mtp_expert_dt);
+                ml.experts_down = quantize_3d_host(ctx.cpu_workers(), ml.experts_down, mtp_expert_dt);
             }
         }
     }
