@@ -7,8 +7,10 @@
 //   src/kernels/cuda/moe_tile.cu
 
 #include "nvfp4_moe_tile.cuh"
+#include "moe_device_dispatch.cuh"
 #include "fusionrt/cuda_backend.h"
 #include "fusionrt/cuda_pdl.cuh"
+#include "fusionrt/weight_codec.h"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -544,7 +546,7 @@ k_nvfp4_down_tma(TilePlan P, SlabWeights SW, const uint16_t* __restrict__ H, flo
 __global__ void __launch_bounds__(256)
 k_nvfp4_moe_combine(const float* __restrict__ parts, const float* __restrict__ topk_weight,
                     const uint8_t* __restrict__ is_hot, float* __restrict__ out,
-                    int hidden, int top_k) {
+                    int hidden, int top_k, bool accumulate_out) {
     pdl_launch_dependents();
     pdl_wait();
     const int tok = blockIdx.y;
@@ -553,7 +555,9 @@ k_nvfp4_moe_combine(const float* __restrict__ parts, const float* __restrict__ t
     if (col4 >= n4) return;
 
     const int route_base = tok * top_k;
-    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 acc = accumulate_out
+        ? reinterpret_cast<const float4*>(out + static_cast<size_t>(tok) * hidden)[col4]
+        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     for (int k = 0; k < top_k; ++k) {
         const int r = route_base + k;
         if (!is_hot[r]) continue;
@@ -614,7 +618,8 @@ bool try_nvfp4_moe_tile_decode(
     int resident, int first_expert, bool geglu,
     const float* gate_scale, const float* up_scale,
     const int32_t* expert_to_slot, int rows,
-    CudaArena& arena, cudaStream_t stream)
+    CudaArena& arena, cudaStream_t stream,
+    bool accumulate_out)
 {
     if (!nvfp4_moe_tile_supported()) return false;
     if (rows < 1 || rows > 8 || top_k < 1 || top_k > 8 || rows * top_k > kMaxPairs) return false;
@@ -684,8 +689,299 @@ bool try_nvfp4_moe_tile_decode(
 
     const dim3 comb_grid(static_cast<unsigned>(((kHidden / 4) + 255) / 256), static_cast<unsigned>(rows));
     launch_pdl(k_nvfp4_moe_combine, comb_grid, dim3(256), 0, stream,
-               parts, topk_weight, P.is_hot, out, kHidden, top_k);
+               parts, topk_weight, P.is_hot, out, kHidden, top_k, accumulate_out);
 
+    return true;
+}
+
+namespace {
+
+__constant__ float kZcFp4[16] = {
+    0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
+    0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f
+};
+
+__device__ __forceinline__ float zc_dot_block64_regs(const uint32_t b[9], const float* xt) {
+    const uint32_t s_word = b[0];
+    float acc = 0.0f;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const float s = codec_detail::nvfp4_scale(static_cast<uint8_t>((s_word >> (g * 8)) & 0xffu));
+        const uint32_t p0 = b[1 + g * 2];
+        const uint32_t p1 = b[2 + g * 2];
+        const float4 x0 = reinterpret_cast<const float4*>(xt + g * 16)[0];
+        const float4 x1 = reinterpret_cast<const float4*>(xt + g * 16)[1];
+        const float4 x2 = reinterpret_cast<const float4*>(xt + g * 16)[2];
+        const float4 x3 = reinterpret_cast<const float4*>(xt + g * 16)[3];
+        float sum = 0.0f;
+        sum = fmaf(kZcFp4[(p0 >> 0) & 15], x0.x, sum);
+        sum = fmaf(kZcFp4[(p0 >> 8) & 15], x0.y, sum);
+        sum = fmaf(kZcFp4[(p0 >> 16) & 15], x0.z, sum);
+        sum = fmaf(kZcFp4[(p0 >> 24) & 15], x0.w, sum);
+        sum = fmaf(kZcFp4[(p1 >> 0) & 15], x1.x, sum);
+        sum = fmaf(kZcFp4[(p1 >> 8) & 15], x1.y, sum);
+        sum = fmaf(kZcFp4[(p1 >> 16) & 15], x1.z, sum);
+        sum = fmaf(kZcFp4[(p1 >> 24) & 15], x1.w, sum);
+        sum = fmaf(kZcFp4[(p0 >> 4) & 15], x2.x, sum);
+        sum = fmaf(kZcFp4[(p0 >> 12) & 15], x2.y, sum);
+        sum = fmaf(kZcFp4[(p0 >> 20) & 15], x2.z, sum);
+        sum = fmaf(kZcFp4[(p0 >> 28) & 15], x2.w, sum);
+        sum = fmaf(kZcFp4[(p1 >> 4) & 15], x3.x, sum);
+        sum = fmaf(kZcFp4[(p1 >> 12) & 15], x3.y, sum);
+        sum = fmaf(kZcFp4[(p1 >> 20) & 15], x3.z, sum);
+        sum = fmaf(kZcFp4[(p1 >> 28) & 15], x3.w, sum);
+        acc = fmaf(s, sum, acc);
+    }
+    return acc;
+}
+
+__device__ __forceinline__ float zc_activate(float g, float u, bool geglu, float gs, float us) {
+    g *= gs;
+    u *= us;
+    if (geglu) {
+        return (0.5f * g) * (1.0f + tanhf(0.7978845608f * g * (1.0f + 0.044715f * g * g))) * u;
+    }
+    return (g / (1.0f + __expf(-g))) * u;
+}
+
+// Each warp processes 1 output row (1152 bytes = 72 uint4s = 32 BlockNvfp4 blocks)
+// of gate and up for all tokens routed to that cold expert, overlapping the Up
+// PCIe vector loads with Gate register dot-product computation.
+__global__ void __launch_bounds__(256)
+k_nvfp4_zc_gate_up(const MoeZcPlan* __restrict__ P,
+                   const uint8_t* const* __restrict__ d_pin_gate_ptrs,
+                   const uint8_t* const* __restrict__ d_pin_up_ptrs,
+                   size_t up_off_bytes,
+                   const float* __restrict__ x,
+                   const float* __restrict__ gate_scale,
+                   const float* __restrict__ up_scale,
+                   bool geglu,
+                   float* __restrict__ H_out) {
+    const int n_groups = P->n_groups;
+    if (n_groups <= 0) return;
+
+    __shared__ uint4 s_row[8][72];
+    const int warp_in_cta = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int total_warps = gridDim.x * 8;
+    const int warp_id = blockIdx.x * 8 + warp_in_cta;
+    const int total_items = n_groups * kFf;
+    uint4* my_smem = s_row[warp_in_cta];
+    const uint32_t* my_blk_u32 = reinterpret_cast<const uint32_t*>(my_smem) + lane * 9;
+
+    for (int item = warp_id; item < total_items; item += total_warps) {
+        const int g = item / kFf;
+        const int row = item % kFf;
+        const int e = P->group_expert[g];
+        const int beg = P->group_start[g];
+        const int end = P->group_start[g + 1];
+        const int cnt = end - beg;
+        const int n_t = cnt < 8 ? cnt : 8;
+        const uint8_t* g_base = d_pin_gate_ptrs[e];
+        const uint8_t* u_base = d_pin_up_ptrs ? d_pin_up_ptrs[e] : (g_base + up_off_bytes);
+        const uint4* g_row = reinterpret_cast<const uint4*>(g_base + static_cast<size_t>(row) * 1152);
+        const uint4* u_row = reinterpret_cast<const uint4*>(u_base + static_cast<size_t>(row) * 1152);
+        const float gs = gate_scale ? gate_scale[e] : 1.0f;
+        const float us = up_scale ? up_scale[e] : 1.0f;
+
+        // 1. Coalesced PCIe read of Gate row (72 uint4s = 1152 B).
+        my_smem[lane] = __ldg(g_row + lane);
+        my_smem[lane + 32] = __ldg(g_row + lane + 32);
+        if (lane < 8) my_smem[lane + 64] = __ldg(g_row + lane + 64);
+        __syncwarp();
+
+        uint32_t gb[9];
+#pragma unroll
+        for (int k = 0; k < 9; ++k) gb[k] = my_blk_u32[k];
+        __syncwarp();
+
+        // 2. Issue Up row PCIe reads now so they fly in parallel with Gate compute.
+        const uint4 u0 = __ldg(u_row + lane);
+        const uint4 u1 = __ldg(u_row + lane + 32);
+        uint4 u2{};
+        if (lane < 8) u2 = __ldg(u_row + lane + 64);
+
+        float g_vals[8];
+        for (int t = 0; t < n_t; ++t) {
+            const int tok = P->tok[beg + t];
+            float v = zc_dot_block64_regs(gb, x + static_cast<size_t>(tok) * kHidden + lane * 64);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+            g_vals[t] = v;
+        }
+
+        // 3. Land Up row into smem and compute Up + GLU activation.
+        my_smem[lane] = u0;
+        my_smem[lane + 32] = u1;
+        if (lane < 8) my_smem[lane + 64] = u2;
+        __syncwarp();
+
+        uint32_t ub[9];
+#pragma unroll
+        for (int k = 0; k < 9; ++k) ub[k] = my_blk_u32[k];
+        __syncwarp();
+
+        for (int t = 0; t < n_t; ++t) {
+            const int tok = P->tok[beg + t];
+            float v = zc_dot_block64_regs(ub, x + static_cast<size_t>(tok) * kHidden + lane * 64);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+            if (lane == 0) {
+                const int r_idx = P->dst[beg + t];
+                H_out[static_cast<size_t>(r_idx) * kFf + row] = zc_activate(g_vals[t], v, geglu, gs, us);
+            }
+        }
+    }
+}
+
+// Each warp processes 4 consecutive down rows (4 * 288 B = 1152 B = 72 uint4s = 32 BlockNvfp4 blocks)
+// with software-pipelined PCIe prefetch of the next quad overlapped with current compute.
+__global__ void __launch_bounds__(256)
+k_nvfp4_zc_down(const MoeZcPlan* __restrict__ P,
+                const uint8_t* const* __restrict__ d_pin_down_ptrs,
+                const float* __restrict__ H_in,
+                float* __restrict__ parts_out) {
+    const int n_groups = P->n_groups;
+    if (n_groups <= 0) return;
+
+    __shared__ uint4 s_quad[8][72];
+    const int warp_in_cta = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int sub_row = lane >> 3;   // 0..3
+    const int blk_in_row = lane & 7; // 0..7
+    const int total_warps = gridDim.x * 8;
+    const int warp_id = blockIdx.x * 8 + warp_in_cta;
+    constexpr int kRowQuads = kHidden / 4; // 512
+    const int total_items = n_groups * kRowQuads;
+    if (warp_id >= total_items) return;
+    uint4* my_smem = s_quad[warp_in_cta];
+    const uint32_t* my_blk_u32 = reinterpret_cast<const uint32_t*>(my_smem) + lane * 9;
+
+    auto load_quad = [&](int item, uint4& q0, uint4& q1, uint4& q2) {
+        const int g = item / kRowQuads;
+        const int quad = item % kRowQuads;
+        const int e = P->group_expert[g];
+        const uint4* d_quad = reinterpret_cast<const uint4*>(
+            d_pin_down_ptrs[e] + static_cast<size_t>(quad) * 1152);
+        q0 = __ldg(d_quad + lane);
+        q1 = __ldg(d_quad + lane + 32);
+        if (lane < 8) q2 = __ldg(d_quad + lane + 64);
+    };
+
+    uint4 q0{}, q1{}, q2{};
+    load_quad(warp_id, q0, q1, q2);
+
+    for (int item = warp_id; item < total_items; item += total_warps) {
+        my_smem[lane] = q0;
+        my_smem[lane + 32] = q1;
+        if (lane < 8) my_smem[lane + 64] = q2;
+        __syncwarp();
+
+        uint32_t db[9];
+#pragma unroll
+        for (int k = 0; k < 9; ++k) db[k] = my_blk_u32[k];
+        __syncwarp();
+
+        const int next_item = item + total_warps;
+        if (next_item < total_items) load_quad(next_item, q0, q1, q2);
+
+        const int g = item / kRowQuads;
+        const int row_base = (item % kRowQuads) * 4;
+        const int beg = P->group_start[g];
+        const int end = P->group_start[g + 1];
+        const int cnt = end - beg;
+        const int n_t = cnt < 8 ? cnt : 8;
+
+        for (int t = 0; t < n_t; ++t) {
+            const int r_idx = P->dst[beg + t];
+            float v = zc_dot_block64_regs(db, H_in + static_cast<size_t>(r_idx) * kFf + blk_in_row * 64);
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 2);
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            if (blk_in_row == 0) {
+                parts_out[static_cast<size_t>(r_idx) * kHidden + row_base + sub_row] = v;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+k_nvfp4_zc_combine(const MoeZcPlan* __restrict__ P,
+                   const float* __restrict__ parts,
+                   const float* __restrict__ topk_weight,
+                   float* __restrict__ out,
+                   int top_k, bool accumulate_out) {
+    if (P->n_groups <= 0) return;
+    const int tok = blockIdx.y;
+    const int col4 = blockIdx.x * blockDim.x + threadIdx.x;
+    constexpr int n4 = kHidden >> 2;
+    if (col4 >= n4) return;
+
+    const int route_base = tok * top_k;
+    float4 acc = accumulate_out
+        ? reinterpret_cast<const float4*>(out + static_cast<size_t>(tok) * kHidden)[col4]
+        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int k = 0; k < top_k; ++k) {
+        const int r = route_base + k;
+        if (!P->is_zc[r]) continue;
+        const float w = topk_weight[r];
+        const float4 v = reinterpret_cast<const float4*>(parts + static_cast<size_t>(r) * kHidden)[col4];
+        acc.x = fmaf(v.x, w, acc.x);
+        acc.y = fmaf(v.y, w, acc.y);
+        acc.z = fmaf(v.z, w, acc.z);
+        acc.w = fmaf(v.w, w, acc.w);
+    }
+    reinterpret_cast<float4*>(out + static_cast<size_t>(tok) * kHidden)[col4] = acc;
+}
+
+}  // namespace
+
+bool launch_nvfp4_moe_zerocopy(
+    const float* x, const float* topk_weight,
+    const uint8_t* const* d_pin_gate_ptrs,
+    const uint8_t* const* d_pin_up_ptrs,
+    const uint8_t* const* d_pin_down_ptrs,
+    size_t up_off_bytes,
+    float* out,
+    int hidden, int inter, int top_k, int rows, bool geglu,
+    const float* gate_scale, const float* up_scale,
+    const MoeZcPlan* d_plan,
+    CudaArena& arena, cudaStream_t stream,
+    bool accumulate_out)
+{
+    if (!x || !topk_weight || !d_pin_gate_ptrs || !d_pin_down_ptrs || !out || !d_plan) return false;
+    if (hidden != kHidden || inter != kFf || rows < 1 || rows > 8 || top_k < 1 || top_k > 8) return false;
+    const int n_routes = rows * top_k;
+    if (n_routes > kMoeZcMaxRoutes) return false;
+    if ((reinterpret_cast<uintptr_t>(x) & 15u) != 0 || (reinterpret_cast<uintptr_t>(out) & 15u) != 0) return false;
+
+    auto align256 = [](size_t v) { return (v + size_t{255}) & ~size_t{255}; };
+    const size_t h_bytes = align256(static_cast<size_t>(n_routes) * kFf * sizeof(float));
+    const size_t parts_bytes = align256(static_cast<size_t>(n_routes) * kHidden * sizeof(float));
+    if (align256(arena.used()) + h_bytes + parts_bytes > arena.capacity()) return false;
+
+    auto rewind = arena.scoped_rewind();
+    auto* H_buf = static_cast<float*>(arena.alloc(static_cast<size_t>(n_routes) * kFf * sizeof(float)));
+    auto* parts = static_cast<float*>(arena.alloc(static_cast<size_t>(n_routes) * kHidden * sizeof(float)));
+
+    static thread_local int cached_dev = -1;
+    static thread_local int cached_blocks = 184;
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev != cached_dev) {
+        int sms = 46;
+        (void)cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cached_blocks = std::max(64, sms * 4);
+        cached_dev = dev;
+    }
+
+    k_nvfp4_zc_gate_up<<<static_cast<unsigned>(cached_blocks), 256, 0, stream>>>(
+        d_plan, d_pin_gate_ptrs, d_pin_up_ptrs, up_off_bytes,
+        x, gate_scale, up_scale, geglu, H_buf);
+    k_nvfp4_zc_down<<<static_cast<unsigned>(cached_blocks), 256, 0, stream>>>(
+        d_plan, d_pin_down_ptrs, H_buf, parts);
+    const dim3 comb_grid(static_cast<unsigned>(((kHidden / 4) + 255) / 256), static_cast<unsigned>(rows));
+    k_nvfp4_zc_combine<<<comb_grid, 256, 0, stream>>>(
+        d_plan, parts, topk_weight, out, top_k, accumulate_out);
     return true;
 }
 

@@ -181,7 +181,7 @@ inline void pack_mapped_activations(const CpuQ8Small* const* inputs, int nb, Map
     }
 }
 
-template <int R, int NT>
+template <int R, int NT, bool BlockLayout = false>
 inline void mapped_rows_dot_packed(const uint8_t* const* w_ptrs, const uint8_t* const* s_ptrs,
                                    const float* globs, int nb, const MappedActScratch& sc,
                                    float (*res)[kMappedMaxT]) {
@@ -190,7 +190,15 @@ inline void mapped_rows_dot_packed(const uint8_t* const* w_ptrs, const uint8_t* 
     const auto zero = _mm512_setzero_si512();
     const auto mask_lo = _mm512_set1_epi16(15);
     const auto mask_hi = _mm512_set1_epi16(0x0f00);
+    const auto perm_dup = _mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3);
+    const auto mask_0f = _mm512_set1_epi8(15);
     const auto lane_idx = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    (void)mask_lo;
+    (void)mask_hi;
+    (void)perm_dup;
+    (void)mask_0f;
+    (void)s_ptrs;
+    (void)globs;
 
     __m512 acc[R][NT];
     for (int k = 0; k < R; ++k)
@@ -201,17 +209,36 @@ inline void mapped_rows_dot_packed(const uint8_t* const* w_ptrs, const uint8_t* 
         __mmask64 sign_k[R];
         __m512 ws[R];
         for (int k = 0; k < R; ++k) {
-            const auto packed = _mm512_cvtepu8_epi16(load_bytes(w_ptrs[k] + b * 32));
-            const auto even = _mm512_and_si512(packed, mask_lo);
-            const auto odd = _mm512_and_si512(_mm512_slli_epi16(packed, 4), mask_hi);
-            const auto codes = _mm512_shuffle_epi8(grid, _mm512_or_si512(even, odd));
-            sign_k[k] = _mm512_movepi8_mask(codes);
-            aw[k] = _mm512_abs_epi8(codes);
-            const uint8_t* sc4 = s_ptrs[k] + b * 4;
-            const auto ws4 = _mm_setr_ps(
-                kNvfp4ScaleLut.v[sc4[0]], kNvfp4ScaleLut.v[sc4[1]],
-                kNvfp4ScaleLut.v[sc4[2]], kNvfp4ScaleLut.v[sc4[3]]);
-            ws[k] = _mm512_permutexvar_ps(lane_idx, _mm512_castps128_ps512(ws4));
+            if constexpr (BlockLayout) {
+                const uint8_t* blk = w_ptrs[k] + static_cast<size_t>(b) * 36;
+                const auto q0 = _mm_castpd_si128(_mm_loaddup_pd(reinterpret_cast<const double*>(blk + 4)));
+                const auto q1 = _mm_castpd_si128(_mm_loaddup_pd(reinterpret_cast<const double*>(blk + 12)));
+                const auto q2 = _mm_castpd_si128(_mm_loaddup_pd(reinterpret_cast<const double*>(blk + 20)));
+                const auto q3 = _mm_castpd_si128(_mm_loaddup_pd(reinterpret_cast<const double*>(blk + 28)));
+                const auto lo256 = _mm256_inserti128_si256(_mm256_castsi128_si256(q0), q1, 1);
+                const auto hi256 = _mm256_inserti128_si256(_mm256_castsi128_si256(q2), q3, 1);
+                const auto dup = join(lo256, hi256);
+                const auto nibs = _mm512_and_si512(_mm512_mask_srli_epi16(dup, 0xF0F0F0F0u, dup, 4), mask_0f);
+                const auto codes = _mm512_shuffle_epi8(grid, nibs);
+                sign_k[k] = _mm512_movepi8_mask(codes);
+                aw[k] = _mm512_abs_epi8(codes);
+                const auto ws4 = _mm_setr_ps(
+                    kNvfp4ScaleLut.v[blk[0]], kNvfp4ScaleLut.v[blk[1]],
+                    kNvfp4ScaleLut.v[blk[2]], kNvfp4ScaleLut.v[blk[3]]);
+                ws[k] = _mm512_permutexvar_ps(lane_idx, _mm512_castps128_ps512(ws4));
+            } else {
+                const auto packed = _mm512_cvtepu8_epi16(load_bytes(w_ptrs[k] + b * 32));
+                const auto even = _mm512_and_si512(packed, mask_lo);
+                const auto odd = _mm512_and_si512(_mm512_slli_epi16(packed, 4), mask_hi);
+                const auto codes = _mm512_shuffle_epi8(grid, _mm512_or_si512(even, odd));
+                sign_k[k] = _mm512_movepi8_mask(codes);
+                aw[k] = _mm512_abs_epi8(codes);
+                const uint8_t* sc4 = s_ptrs[k] + b * 4;
+                const auto ws4 = _mm_setr_ps(
+                    kNvfp4ScaleLut.v[sc4[0]], kNvfp4ScaleLut.v[sc4[1]],
+                    kNvfp4ScaleLut.v[sc4[2]], kNvfp4ScaleLut.v[sc4[3]]);
+                ws[k] = _mm512_permutexvar_ps(lane_idx, _mm512_castps128_ps512(ws4));
+            }
         }
         for (int t = 0; t < NT; ++t) {
             const auto x = _mm512_load_si512(sc.qx + (static_cast<size_t>(t) * nb + b) * 64);
@@ -223,8 +250,12 @@ inline void mapped_rows_dot_packed(const uint8_t* const* w_ptrs, const uint8_t* 
             }
         }
     }
-    for (int k = 0; k < R; ++k)
-        for (int t = 0; t < NT; ++t) res[k][t] = _mm512_reduce_add_ps(acc[k][t]) * globs[k];
+    for (int k = 0; k < R; ++k) {
+        for (int t = 0; t < NT; ++t) {
+            if constexpr (BlockLayout) res[k][t] = _mm512_reduce_add_ps(acc[k][t]);
+            else res[k][t] = _mm512_reduce_add_ps(acc[k][t]) * globs[k];
+        }
+    }
 }
 
 inline float activate_glu(float g, float u, bool geglu, float gs, float us) {
@@ -375,7 +406,169 @@ void avx512_down_chunk_impl(
         for (int t = 0; t < NT; ++t) outs[t][o] = res1[0][t];
     }
 }
+
+template <int NT>
+void avx512_block_nvfp4_gate_up_chunk_impl(
+    const uint8_t* g_blk, const uint8_t* u_blk,
+    const CpuQ8Small* const* inputs, int cols,
+    int row_begin, int row_end,
+    bool geglu, float g_proj_scale, float u_proj_scale,
+    float* const* acts) {
+    const int nb = cols / 64;
+    const size_t v_stride = static_cast<size_t>(nb) * 36;
+    auto& sc = mapped_act_scratch();
+    pack_mapped_activations<NT>(inputs, nb, sc);
+    int r = row_begin;
+    if constexpr (NT == 1) {
+        float res[4][kMappedMaxT];
+        for (; r + 2 <= row_end; r += 2) {
+            const size_t rr = static_cast<size_t>(r);
+            if (r + 4 <= row_end) {
+                _mm_prefetch(reinterpret_cast<const char*>(g_blk + (rr + 2) * v_stride), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(u_blk + (rr + 2) * v_stride), _MM_HINT_T0);
+            }
+            const uint8_t* wp[4] = {
+                g_blk + rr * v_stride, g_blk + (rr + 1) * v_stride,
+                u_blk + rr * v_stride, u_blk + (rr + 1) * v_stride
+            };
+            mapped_rows_dot_packed<4, NT, true>(wp, nullptr, nullptr, nb, sc, res);
+            acts[0][r] = activate_glu(res[0][0], res[2][0], geglu, g_proj_scale, u_proj_scale);
+            acts[0][r + 1] = activate_glu(res[1][0], res[3][0], geglu, g_proj_scale, u_proj_scale);
+        }
+    }
+    if constexpr (NT <= 4) {
+        float res2[2][kMappedMaxT];
+        for (; r < row_end; ++r) {
+            const size_t rr = static_cast<size_t>(r);
+            if (r + 2 < row_end) {
+                _mm_prefetch(reinterpret_cast<const char*>(g_blk + (rr + 2) * v_stride), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(u_blk + (rr + 2) * v_stride), _MM_HINT_T0);
+            }
+            const uint8_t* wp[2] = {g_blk + rr * v_stride, u_blk + rr * v_stride};
+            mapped_rows_dot_packed<2, NT, true>(wp, nullptr, nullptr, nb, sc, res2);
+            for (int t = 0; t < NT; ++t) {
+                acts[t][r] = activate_glu(res2[0][t], res2[1][t], geglu, g_proj_scale, u_proj_scale);
+            }
+        }
+    } else {
+        float resg[1][kMappedMaxT];
+        float resu[1][kMappedMaxT];
+        for (; r < row_end; ++r) {
+            const size_t rr = static_cast<size_t>(r);
+            const uint8_t* wpg[1] = {g_blk + rr * v_stride};
+            const uint8_t* wpu[1] = {u_blk + rr * v_stride};
+            mapped_rows_dot_packed<1, NT, true>(wpg, nullptr, nullptr, nb, sc, resg);
+            mapped_rows_dot_packed<1, NT, true>(wpu, nullptr, nullptr, nb, sc, resu);
+            for (int t = 0; t < NT; ++t) {
+                acts[t][r] = activate_glu(resg[0][t], resu[0][t], geglu, g_proj_scale, u_proj_scale);
+            }
+        }
+    }
+}
+
+template <int NT>
+void avx512_block_nvfp4_down_chunk_impl(
+    const uint8_t* d_blk,
+    const CpuQ8Small* const* inputs, int cols,
+    int row_begin, int row_end,
+    float* const* outs) {
+    const int nb = cols / 64;
+    const size_t v_stride = static_cast<size_t>(nb) * 36;
+    auto& sc = mapped_act_scratch();
+    pack_mapped_activations<NT>(inputs, nb, sc);
+    int r = row_begin;
+    if constexpr (NT == 1) {
+        float res4[4][kMappedMaxT];
+        for (; r + 4 <= row_end; r += 4) {
+            const size_t rr = static_cast<size_t>(r);
+            if (r + 8 <= row_end) {
+                _mm_prefetch(reinterpret_cast<const char*>(d_blk + (rr + 4) * v_stride), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(d_blk + (rr + 6) * v_stride), _MM_HINT_T0);
+            }
+            const uint8_t* wp[4] = {
+                d_blk + rr * v_stride, d_blk + (rr + 1) * v_stride,
+                d_blk + (rr + 2) * v_stride, d_blk + (rr + 3) * v_stride
+            };
+            mapped_rows_dot_packed<4, NT, true>(wp, nullptr, nullptr, nb, sc, res4);
+            const int o = r - row_begin;
+            outs[0][o + 0] = res4[0][0];
+            outs[0][o + 1] = res4[1][0];
+            outs[0][o + 2] = res4[2][0];
+            outs[0][o + 3] = res4[3][0];
+        }
+    }
+    if constexpr (NT <= 4) {
+        float res2[2][kMappedMaxT];
+        for (; r + 2 <= row_end; r += 2) {
+            const size_t rr = static_cast<size_t>(r);
+            if (r + 4 <= row_end) {
+                _mm_prefetch(reinterpret_cast<const char*>(d_blk + (rr + 2) * v_stride), _MM_HINT_T0);
+            }
+            const uint8_t* wp[2] = {d_blk + rr * v_stride, d_blk + (rr + 1) * v_stride};
+            mapped_rows_dot_packed<2, NT, true>(wp, nullptr, nullptr, nb, sc, res2);
+            const int o = r - row_begin;
+            for (int t = 0; t < NT; ++t) {
+                outs[t][o] = res2[0][t];
+                outs[t][o + 1] = res2[1][t];
+            }
+        }
+    }
+    float res1[1][kMappedMaxT];
+    for (; r < row_end; ++r) {
+        const size_t rr = static_cast<size_t>(r);
+        const uint8_t* wp[1] = {d_blk + rr * v_stride};
+        mapped_rows_dot_packed<1, NT, true>(wp, nullptr, nullptr, nb, sc, res1);
+        const int o = r - row_begin;
+        for (int t = 0; t < NT; ++t) outs[t][o] = res1[0][t];
+    }
+}
 }  // namespace
+
+CpuMoeBlockNvfp4GateUpChunk cpu_moe_avx512_block_nvfp4_gate_up_chunk() {
+    return [](const uint8_t* g_blk, const uint8_t* u_blk,
+              const CpuQ8Small* const* inputs, int cols, int count,
+              int row_begin, int row_end,
+              bool geglu, float g_proj_scale, float u_proj_scale,
+              float* const* acts) {
+        if (cols / 64 > kMappedMaxNb) return;
+        for (int i = 0; i < count;) {
+            const int n = std::min(kMappedMaxT, count - i);
+            switch (n) {
+                case 1: avx512_block_nvfp4_gate_up_chunk_impl<1>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 2: avx512_block_nvfp4_gate_up_chunk_impl<2>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 3: avx512_block_nvfp4_gate_up_chunk_impl<3>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 4: avx512_block_nvfp4_gate_up_chunk_impl<4>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 5: avx512_block_nvfp4_gate_up_chunk_impl<5>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 6: avx512_block_nvfp4_gate_up_chunk_impl<6>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 7: avx512_block_nvfp4_gate_up_chunk_impl<7>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                default: avx512_block_nvfp4_gate_up_chunk_impl<8>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+            }
+            i += n;
+        }
+    };
+}
+
+CpuMoeBlockNvfp4DownChunk cpu_moe_avx512_block_nvfp4_down_chunk() {
+    return [](const uint8_t* d_blk,
+              const CpuQ8Small* const* inputs, int cols, int count,
+              int row_begin, int row_end, float* const* outs) {
+        if (cols / 64 > kMappedMaxNb) return;
+        for (int i = 0; i < count;) {
+            const int n = std::min(kMappedMaxT, count - i);
+            switch (n) {
+                case 1: avx512_block_nvfp4_down_chunk_impl<1>(d_blk, inputs + i, cols, row_begin, row_end, outs + i); break;
+                case 2: avx512_block_nvfp4_down_chunk_impl<2>(d_blk, inputs + i, cols, row_begin, row_end, outs + i); break;
+                case 3: avx512_block_nvfp4_down_chunk_impl<3>(d_blk, inputs + i, cols, row_begin, row_end, outs + i); break;
+                case 4: avx512_block_nvfp4_down_chunk_impl<4>(d_blk, inputs + i, cols, row_begin, row_end, outs + i); break;
+                case 5: avx512_block_nvfp4_down_chunk_impl<5>(d_blk, inputs + i, cols, row_begin, row_end, outs + i); break;
+                case 6: avx512_block_nvfp4_down_chunk_impl<6>(d_blk, inputs + i, cols, row_begin, row_end, outs + i); break;
+                case 7: avx512_block_nvfp4_down_chunk_impl<7>(d_blk, inputs + i, cols, row_begin, row_end, outs + i); break;
+                default: avx512_block_nvfp4_down_chunk_impl<8>(d_blk, inputs + i, cols, row_begin, row_end, outs + i); break;
+            }
+            i += n;
+        }
+    };
+}
 
 CpuMoeMappedNvfp4::GateUpChunk cpu_moe_avx512_mapped_nvfp4_gate_up_chunk() {
     return [](const uint8_t* g_val, const uint8_t* g_scl, float g_glob,

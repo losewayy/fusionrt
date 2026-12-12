@@ -633,6 +633,22 @@ CpuMoeMappedNvfp4::DownChunk cpu_moe_mapped_nvfp4_down_chunk(CpuMoeMode mode) {
     return nullptr;
 }
 
+CpuMoeBlockNvfp4GateUpChunk cpu_moe_block_nvfp4_gate_up_chunk(CpuMoeMode mode) {
+    if (mode != CpuMoeMode::ParallelQ8_1) return nullptr;
+#ifdef FUSIONRT_CPU_MOE_AVX512
+    if (use_avx512_vnni()) return cpu_moe_avx512_block_nvfp4_gate_up_chunk();
+#endif
+    return nullptr;
+}
+
+CpuMoeBlockNvfp4DownChunk cpu_moe_block_nvfp4_down_chunk(CpuMoeMode mode) {
+    if (mode != CpuMoeMode::ParallelQ8_1) return nullptr;
+#ifdef FUSIONRT_CPU_MOE_AVX512
+    if (use_avx512_vnni()) return cpu_moe_avx512_block_nvfp4_down_chunk();
+#endif
+    return nullptr;
+}
+
 CpuMoeQ8SmallDot cpu_moe_basis_q8_dot(DType dtype) {
     if (const auto vnni = cpu_moe_vnni_small_dot(dtype)) return vnni;
 #ifdef FUSIONRT_CPU_MOE_AVX2
@@ -836,21 +852,24 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
             if constexpr (MappedSlots) {
                 if (expert_to_slot[id] >= 0) continue;
             } else if (id < first_cold) continue;
+            if (use_l2) {
+                if (id >= 0 && id < l2_slabs->num_experts) {
+                    const int32_t l2s = l2_slabs->expert_to_l2_slot[id];
+                    if (l2s >= 0) {
+                        const size_t slab = static_cast<size_t>(l2s / l2_slabs->slab_slots);
+                        const size_t off = static_cast<size_t>(l2s % l2_slabs->slab_slots);
+                        const auto* g = l2_slabs->gate_slabs[slab] + off * l2_slabs->unit_gate;
+                        const auto* u = packed ? (g + static_cast<size_t>(inter) * gate_stride)
+                                               : (l2_slabs->up_slabs[slab] + off * l2_slabs->unit_up);
+                        const auto* d = l2_slabs->down_slabs[slab] + off * l2_slabs->unit_down;
+                        jobs.push_back({route, g, u, d});
+                        continue;
+                    }
+                }
+                if (!mapped) continue;
+            }
             if (mapped) {
                 jobs.push_back({route, nullptr, nullptr, nullptr});
-                continue;
-            }
-            if (use_l2) {
-                if (id < 0 || id >= l2_slabs->num_experts) continue;
-                const int32_t l2s = l2_slabs->expert_to_l2_slot[id];
-                if (l2s < 0) continue;
-                const size_t slab = static_cast<size_t>(l2s / l2_slabs->slab_slots);
-                const size_t off = static_cast<size_t>(l2s % l2_slabs->slab_slots);
-                const auto* g = l2_slabs->gate_slabs[slab] + off * l2_slabs->unit_gate;
-                const auto* u = packed ? (g + static_cast<size_t>(inter) * gate_stride)
-                                       : (l2_slabs->up_slabs[slab] + off * l2_slabs->unit_up);
-                const auto* d = l2_slabs->down_slabs[slab] + off * l2_slabs->unit_down;
-                jobs.push_back({route, g, u, d});
                 continue;
             }
             const size_t expert = static_cast<size_t>(id - host_first);
@@ -957,12 +976,21 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const auto gate_codec = mapped || gate_q8 || gate_small ? nullptr : f32_rows(gate.desc.dtype, rows, mode);
     const auto up_codec = packed ? gate_codec : mapped || up_q8 || up_small ? nullptr : f32_rows(up.desc.dtype, rows, mode);
     const auto down_codec = mapped || down_q8 || down_small ? nullptr : f32_rows(down.desc.dtype, rows, mode);
+    const auto block_gu_chunk = ((!mapped || use_l2) && !repacked_gate && !repacked_up &&
+        gate.desc.dtype == DType::NVFP4 && (packed || up.desc.dtype == DType::NVFP4) &&
+        hidden <= 16384 && (hidden % 64 == 0))
+        ? cpu_moe_block_nvfp4_gate_up_chunk(mode) : nullptr;
+    const auto block_dn_chunk = ((!mapped || use_l2) && !repacked_down &&
+        down.desc.dtype == DType::NVFP4 &&
+        inter <= 16384 && (inter % 64 == 0))
+        ? cpu_moe_block_nvfp4_down_chunk(mode) : nullptr;
+    const bool block_nvfp4_batched = block_gu_chunk && block_dn_chunk && rows > 1;
     const bool mapped_batched = mapped && mapped.rows != nullptr && rows > 1;
-    const bool batched_gate = gate_rows_q8 || up_rows_q8 || gate_rows_small || up_rows_small || gate_codec || up_codec || mapped_batched;
-    const bool batched_down = down_rows_q8 || down_rows_small || down_codec || mapped_batched;
+    const bool batched_gate = gate_rows_q8 || up_rows_q8 || gate_rows_small || up_rows_small || gate_codec || up_codec || mapped_batched || block_nvfp4_batched;
+    const bool batched_down = down_rows_q8 || down_rows_small || down_codec || mapped_batched || block_nvfp4_batched;
     constexpr int tile_rows = cpu_moe_repack::kTileRows;
     constexpr int kMaxMappedTile = 8;
-    const int active_tile_rows = mapped_batched ? kMaxMappedTile : tile_rows;
+    const int active_tile_rows = (mapped_batched || block_nvfp4_batched) ? kMaxMappedTile : tile_rows;
     if (batched_gate || batched_down) {
         auto& tiles = scratch.tiles;
         tiles.clear();
@@ -998,6 +1026,18 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                 xs[m] = input + token * hidden;
                 if (gate_q8 || up_q8) qx[m] = scratch.input_q8.data() + token * hidden_blocks;
                 if (quantize_input_small) sx[m] = scratch.input_q8_small.data() + token * hidden_small_blocks;
+            }
+            if (block_nvfp4_batched && job.gate != nullptr) {
+                const int expert = indices[job.row];
+                float* act_ptrs[kMaxMappedTile];
+                for (int m = 0; m < count; ++m) act_ptrs[m] = act.data() + static_cast<size_t>(ids[m]) * inter;
+                const float gs = (ExpertOps && gate_scale) ? gate_scale[expert] : 1.0f;
+                const float us = (ExpertOps && up_scale) ? up_scale[expert] : 1.0f;
+                block_gu_chunk(job.gate, job.up, sx.data(), hidden, count,
+                               static_cast<int>(first), static_cast<int>(limit),
+                               ExpertOps && geglu, gs, us, act_ptrs);
+                idx += limit - first;
+                continue;
             }
             if (mapped_batched) {
                 const int expert = indices[job.row];
@@ -1086,6 +1126,18 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
             const auto* qx = (gate_q8 || up_q8) ? scratch.input_q8.data() + token * hidden_blocks : nullptr;
             const auto* sx = quantize_input_small ? scratch.input_q8_small.data() + token * hidden_small_blocks : nullptr;
             auto* dst = act.data() + static_cast<size_t>(job_id) * inter;
+            if (block_gu_chunk && job.gate != nullptr) {
+                const int expert = indices[job.row];
+                const float gs = (ExpertOps && gate_scale) ? gate_scale[expert] : 1.0f;
+                const float us = (ExpertOps && up_scale) ? up_scale[expert] : 1.0f;
+                const CpuQ8Small* in_ptr = sx;
+                float* act_ptr = dst;
+                block_gu_chunk(job.gate, job.up, &in_ptr, hidden, 1,
+                               static_cast<int>(first), static_cast<int>(limit),
+                               ExpertOps && geglu, gs, us, &act_ptr);
+                idx += limit - first;
+                continue;
+            }
             if (mapped) {
                 const int expert = indices[job.row];
                 const auto& gm = mapped.gate[expert];
@@ -1222,7 +1274,17 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                     const auto* w = jobs[j].down;
                     project_rows([&](auto row) { return dot(w + row * down_stride, x, inter); });
                 };
-                if (mapped && mapped.down_chunk && inter <= 16384) {
+                if (block_dn_chunk && jobs[j].down != nullptr) {
+                    const CpuQ8Small* x_ptr = scratch.activation_q8_small.data() + static_cast<size_t>(j) * inter_small_blocks;
+                    float* dst_ptr = dots.data() + static_cast<size_t>(j) * hidden;
+                    while (cursor.load(std::memory_order_relaxed) < hidden) {
+                        const auto begin = cursor.fetch_add(down_grain, std::memory_order_relaxed);
+                        const auto end = std::min<int64_t>(int64_t{begin} + down_grain, hidden);
+                        if (begin >= end) break;
+                        float* dst_slice = dst_ptr + begin;
+                        block_dn_chunk(jobs[j].down, &x_ptr, inter, 1, static_cast<int>(begin), static_cast<int>(end), &dst_slice);
+                    }
+                } else if (mapped && mapped.down_chunk && inter <= 16384) {
                     const int expert = indices[jobs[j].row];
                     const auto& dm = mapped.down[expert];
                     const float d_glob = dm.desc.dtype == DType::NVFP4_SCALED ? dm.global : 1.f;
@@ -1268,7 +1330,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
         });
         auto& dots = scratch.down_dots;
         dots.resize(static_cast<size_t>(cold) * hidden);
-        if (mapped_batched && mapped.down_chunk && inter <= 16384 && num_tiles >= nw) {
+        if (((mapped_batched && mapped.down_chunk && inter <= 16384) || block_nvfp4_batched) && num_tiles >= nw) {
             // Whole-expert lock-free path: each worker owns a full expert
             // (gate_up -> quantize -> down) in L1/L2 cache with zero spin-waits
             // and zero cross-CCD atomic contention on down_cursor.
@@ -1283,17 +1345,21 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                     for (int p = start; p < end_t; ++p)
                         quantize_down_rows(scratch.grouped[p], scratch.grouped[p] + 1);
                     const auto* ids = scratch.grouped.data() + start;
-                    const int expert = indices[jobs[ids[0]].row];
-                    const auto& dm = mapped.down[expert];
-                    const float d_glob = dm.desc.dtype == DType::NVFP4_SCALED ? dm.global : 1.f;
                     const CpuQ8Small* xs[kMaxMappedTile];
                     float* out_ptrs[kMaxMappedTile];
                     for (int m = 0; m < count; ++m) {
                         xs[m] = scratch.activation_q8_small.data() + static_cast<size_t>(ids[m]) * inter_small_blocks;
                         out_ptrs[m] = dots.data() + static_cast<size_t>(ids[m]) * hidden;
                     }
-                    mapped.down_chunk(dm.values.bytes().data(), dm.block_scales.bytes().data(), d_glob,
-                                      xs, inter, count, 0, hidden, out_ptrs);
+                    if (block_nvfp4_batched && jobs[ids[0]].down != nullptr) {
+                        block_dn_chunk(jobs[ids[0]].down, xs, inter, count, 0, hidden, out_ptrs);
+                    } else {
+                        const int expert = indices[jobs[ids[0]].row];
+                        const auto& dm = mapped.down[expert];
+                        const float d_glob = dm.desc.dtype == DType::NVFP4_SCALED ? dm.global : 1.f;
+                        mapped.down_chunk(dm.values.bytes().data(), dm.block_scales.bytes().data(), d_glob,
+                                          xs, inter, count, 0, hidden, out_ptrs);
+                    }
                 }
             });
             for (int token = 0; token < rows; ++token) {
@@ -1343,7 +1409,24 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                 const int start = scratch.tiles[tile], count = scratch.tiles[tile + 1] - start;
                 const auto* ids = scratch.grouped.data() + start;
                 std::atomic_ref cursor(state[tile].down_cursor);
-                if (mapped_batched) {
+                if (block_nvfp4_batched && jobs[ids[0]].down != nullptr) {
+                    const CpuQ8Small* xs[kMaxMappedTile];
+                    float* out_ptrs[kMaxMappedTile];
+                    for (int m = 0; m < count; ++m) {
+                        xs[m] = scratch.activation_q8_small.data() + static_cast<size_t>(ids[m]) * inter_small_blocks;
+                        out_ptrs[m] = dots.data() + static_cast<size_t>(ids[m]) * hidden;
+                    }
+                    const auto* d_blk = jobs[ids[0]].down;
+                    while (cursor.load(std::memory_order_relaxed) < hidden) {
+                        const auto begin = cursor.fetch_add(down_grain, std::memory_order_relaxed);
+                        const auto end = std::min<int64_t>(int64_t{begin} + down_grain, hidden);
+                        if (begin >= end) break;
+                        float* slice_ptrs[kMaxMappedTile];
+                        for (int m = 0; m < count; ++m) slice_ptrs[m] = out_ptrs[m] + begin;
+                        block_dn_chunk(d_blk, xs, inter, count,
+                                       static_cast<int>(begin), static_cast<int>(end), slice_ptrs);
+                    }
+                } else if (mapped_batched) {
                     const int expert = indices[jobs[ids[0]].row];
                     const auto& dm = mapped.down[expert];
                     const auto* d_val = dm.values.bytes().data();
@@ -1447,6 +1530,17 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                     for (size_t tile = 1; tile < scratch.tiles.size(); ++tile) {
                         const int start = scratch.tiles[tile - 1], count = scratch.tiles[tile] - start;
                         const auto* ids = scratch.grouped.data() + start;
+                        if (block_nvfp4_batched && jobs[ids[0]].down != nullptr) {
+                            const CpuQ8Small* xs[kMaxMappedTile];
+                            float* out_ptrs[kMaxMappedTile];
+                            for (int m = 0; m < count; ++m) {
+                                xs[m] = scratch.activation_q8_small.data() + static_cast<size_t>(ids[m]) * inter_small_blocks;
+                                out_ptrs[m] = dots + static_cast<size_t>(ids[m]) * width;
+                            }
+                            block_dn_chunk(jobs[ids[0]].down, xs, inter, count,
+                                           static_cast<int>(row), static_cast<int>(row + channels), out_ptrs);
+                            continue;
+                        }
                         if (mapped_batched) {
                             const int expert = indices[jobs[ids[0]].row];
                             const auto& dm = mapped.down[expert];

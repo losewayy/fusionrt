@@ -1206,6 +1206,9 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                 }
             }
             p->init_cuda_resources(ctx);
+            if (cfg_out.moe.pin_l2_gib != 0) {
+                p->init_pinned_l2(ctx, cfg_out.moe.pin_l2_gib, cfg_out.moe.ram_reserve_mib);
+            }
         }
         *out_pools = std::move(built_pools);
         out_prefetch = std::move(prepared_prefetch);
@@ -1551,6 +1554,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     raw.cfg.moe.heat_profile = cfg_.moe.heat_profile;
     raw.cfg.moe.vram_reserve_mib = cfg_.moe.vram_reserve_mib;
     raw.cfg.moe.ram_reserve_mib = cfg_.moe.ram_reserve_mib;
+    raw.cfg.moe.pin_l2_gib = cfg_.moe.pin_l2_gib;
     raw.cfg.moe.mtp_draft_q2 = cfg_.moe.mtp_draft_q2;
     raw.cfg.qwen4exp.hc8 = cfg_.qwen4exp.hc8;
     if (raw.cfg.qwen4exp.ngram_table_path.empty())
@@ -1693,6 +1697,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     raw.cfg.moe.heat_profile = cfg_.moe.heat_profile;
     raw.cfg.moe.vram_reserve_mib = cfg_.moe.vram_reserve_mib;
     raw.cfg.moe.ram_reserve_mib = cfg_.moe.ram_reserve_mib;
+    raw.cfg.moe.pin_l2_gib = cfg_.moe.pin_l2_gib;
     raw.cfg.moe.mtp_draft_q2 = cfg_.moe.mtp_draft_q2;
     raw.cfg.qwen4exp.hc8 = cfg_.qwen4exp.hc8;
     if (raw.cfg.qwen4exp.ngram_table_path.empty())

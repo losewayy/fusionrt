@@ -1290,9 +1290,31 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     auto* resolved = async_ring_eligible && pool->prefetch_slots
         ? static_cast<int32_t*>(logits.data) : nullptr;
     const auto* hot_map = resolved ? resolved : d_expert_to_slot.ptr<int32_t>();
+    cuda_ops::MoeZcPlan* d_zc_plan = nullptr;
     if (async_ring_eligible) {
+#ifdef FUSIONRT_NVFP4_SM120
+        static const int zc_max_cfg = []() {
+            if (const char* e = std::getenv("FUSIONRT_PIN_L2_ZC_MAX")) {
+                return std::clamp(std::atoi(e), 0, cuda_ops::kMoeZcMaxExperts);
+            }
+            return 2;
+        }();
+        const bool use_pin_l2_zc = zc_max_cfg > 0 && has_gpu_output && use_fused && pool->pin_l2_zc_ready() &&
+            gpu_gate_up_w.dtype == DType::NVFP4 && gpu_down_w.dtype == DType::NVFP4 &&
+            (!gpu_up_w.data || gpu_up_w.dtype == DType::NVFP4) &&
+            H == 2048 && I == 512 && M >= 2 && M <= 8 && M * K <= cuda_ops::kMoeZcMaxRoutes;
+        if (use_pin_l2_zc) {
+            d_zc_plan = static_cast<cuda_ops::MoeZcPlan*>(arena.alloc(sizeof(cuda_ops::MoeZcPlan)));
+        }
+#else
+        constexpr int zc_max_cfg = 0;
+#endif
+        const uint8_t* const* pin_gate_layer = d_zc_plan
+            ? (pool->d_pin_l2_gate_ptrs + static_cast<size_t>(pool_layer_index) * static_cast<size_t>(E))
+            : nullptr;
         pool->async_ring->launch_dispatch(pool_layer_index, E, d_expert_to_slot.ptr<int32_t>(),
-            topk_idx.ptr<int32_t>(), topk_w.ptr<float>(), x_norm.ptr<float>(), M, K, stream, resolved, slot_count);
+            topk_idx.ptr<int32_t>(), topk_w.ptr<float>(), x_norm.ptr<float>(), M, K, stream, resolved, slot_count,
+            pin_gate_layer, d_zc_plan, d_zc_plan ? zc_max_cfg : 0);
     } else if (cold_experts && !full_window && !elastic_prefill) {
         const auto input_bytes = x_norm.nbytes() + topk_w.nbytes() + topk_idx.nbytes();
         const auto packet_bytes = input_bytes + x_norm.nbytes();
@@ -1481,6 +1503,22 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     const auto t_moe_post = moe_subprof ? Clock::now() : Clock::time_point{};
     if (dp_layer) FUSIONRT_CUDA_CHECK(cudaEventRecord(dp_layer->moe_hot, stream));
     if (async_ring_eligible) {
+#ifdef FUSIONRT_NVFP4_SM120
+        if (d_zc_plan) {
+            const size_t l_off = static_cast<size_t>(pool_layer_index) * static_cast<size_t>(E);
+            const size_t up_off = gpu_up_w.data ? 0 : (static_cast<size_t>(I) * static_cast<size_t>(H / 64) * 36);
+            const bool zc_ok = cuda_ops::launch_nvfp4_moe_zerocopy(
+                x_norm.ptr<float>(), topk_w.ptr<float>(),
+                pool->d_pin_l2_gate_ptrs + l_off,
+                pool->d_pin_l2_up_ptrs ? (pool->d_pin_l2_up_ptrs + l_off) : nullptr,
+                pool->d_pin_l2_down_ptrs + l_off,
+                up_off, moe_out.ptr<float>(),
+                H, I, K, M, geglu,
+                gate_scale.ptr<float>(), up_scale.ptr<float>(),
+                d_zc_plan, arena, stream, /*accumulate_out=*/has_gpu_output);
+            if (!zc_ok) throw std::logic_error("Pinned L2 zero-copy NVFP4 MoE kernel declined");
+        }
+#endif
         if (shared_async) {
             FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(stream, ctx.aux_join_event(), 0));
         }
@@ -1590,11 +1628,15 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         CpuMoeMappedNvfp4 mapped;
         if (expert_store && expert_store->has_encoded_planes()) {
             mapped = expert_store->cpu_mapped_nvfp4(cpu_mode);
-            if (!mapped) {
-                expert_store->stage_cold(&ctx.cpu_workers(), workspace,
-                    {host_indices, static_cast<size_t>(M) * K}, gpu_E, mapping, offloaded, l2s);
-                l2_ptr = &l2s;
-            }
+        }
+        if (pool && pool_layer_index >= 0 &&
+            pool->fill_cpu_pinned_l2_slabs(pool_layer_index, {host_indices, static_cast<size_t>(M) * K},
+                                           mapping, offloaded, l2s)) {
+            l2_ptr = &l2s;
+        } else if (expert_store && expert_store->has_encoded_planes() && !mapped) {
+            expert_store->stage_cold(&ctx.cpu_workers(), workspace,
+                {host_indices, static_cast<size_t>(M) * K}, gpu_E, mapping, offloaded, l2s);
+            l2_ptr = &l2s;
         } else if (pool && pool->disjoint_l2 && pool_layer_index >= 0) {
             pool->await_inflight_evict_if_needed(pool_layer_index, {host_indices, static_cast<size_t>(M) * K});
             if (pool->fill_cpu_l2_slabs(pool_layer_index, l2s)) l2_ptr = &l2s;

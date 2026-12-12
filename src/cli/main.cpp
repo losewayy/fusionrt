@@ -66,7 +66,7 @@ void print_usage(std::string_view command = {}) {
                            "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB] [--gdn-state-dtype fp32|bf16]\n"
                            "  [--moe-gpu-experts N] [--moe-route-profile FILE] [--moe-dynamic-cache]\n"
                            "  [--moe-global-arena|--no-moe-global-arena] [--moe-fprof FILE] [--save-moe-fprof FILE] [--vram-reserve-mib N] [--ram-reserve-mib N]\n"
-                           "  [--hc8|--no-hc8] [--mtp-draft-q2]\n";
+                           "  [--pin-l2 auto|GiB] [--hc8|--no-hc8] [--mtp-draft-q2]\n";
     const auto vulkan = "  Vulkan: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE|--no-profile]\n";
     const auto elastic = "  [--elastic-vram|--no-elastic-vram] (enabled by default)\n";
     const auto speculative = "  [--spec-ngram K | --no-spec-ngram | --draft-model GGUF | --spec-mtp | --no-spec-mtp] [--draft-tokens N|auto] [--spec-p-min N]\n"
@@ -269,7 +269,7 @@ struct CudaPlacementOptions {
     bool global_arena = true;
     std::string heat_profile;
     std::string save_heat_profile;
-    int vram_reserve_mib = 400, ram_reserve_mib = 2048;
+    int vram_reserve_mib = 400, ram_reserve_mib = 2048, pin_l2_gib = 0;
     bool hc8 = false, mtp_draft_q2 = false;
 
     bool parse_flag(std::string_view option) {
@@ -304,6 +304,7 @@ struct CudaPlacementOptions {
         config.moe.heat_profile = heat_profile;
         config.moe.vram_reserve_mib = vram_reserve_mib;
         config.moe.ram_reserve_mib = ram_reserve_mib;
+        config.moe.pin_l2_gib = pin_l2_gib;
         config.moe.mtp_draft_q2 = mtp_draft_q2;
         config.qwen4exp.ngram_table_path = ngram_table;
         config.qwen4exp.hc8 = hc8;
@@ -328,6 +329,17 @@ struct CudaPlacementOptions {
             if (mb < 0 || mb > (1 << 20)) throw std::invalid_argument("Expected 0..1048576 MiB for " + std::string(option));
             if (option == "--vram-reserve-mib") vram_reserve_mib = mb;
             else ram_reserve_mib = mb;
+            specified = cuda_only = true;
+            return true;
+        }
+        if (option == "--pin-l2") {
+            if (value == "auto") {
+                pin_l2_gib = -1;
+            } else {
+                const int gib = parse_integer(option, value);
+                if (gib < 0 || gib > 1024) throw std::invalid_argument("Expected auto or 0..1024 GiB for --pin-l2");
+                pin_l2_gib = gib;
+            }
             specified = cuda_only = true;
             return true;
         }

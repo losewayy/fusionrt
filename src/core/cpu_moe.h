@@ -131,6 +131,20 @@ CpuMoeMappedNvfp4::Rows cpu_moe_mapped_nvfp4_rows(CpuMoeMode mode);
 CpuMoeMappedNvfp4::GateUpChunk cpu_moe_mapped_nvfp4_gate_up_chunk(CpuMoeMode mode);
 CpuMoeMappedNvfp4::DownChunk cpu_moe_mapped_nvfp4_down_chunk(CpuMoeMode mode);
 
+using CpuMoeBlockNvfp4GateUpChunk = void (*)(
+    const uint8_t* g_blk, const uint8_t* u_blk,
+    const CpuQ8Small* const* inputs, int cols, int count,
+    int row_begin, int row_end,
+    bool geglu, float g_proj_scale, float u_proj_scale,
+    float* const* acts);
+using CpuMoeBlockNvfp4DownChunk = void (*)(
+    const uint8_t* d_blk,
+    const CpuQ8Small* const* inputs, int cols, int count,
+    int row_begin, int row_end,
+    float* const* outs);
+CpuMoeBlockNvfp4GateUpChunk cpu_moe_block_nvfp4_gate_up_chunk(CpuMoeMode mode);
+CpuMoeBlockNvfp4DownChunk cpu_moe_block_nvfp4_down_chunk(CpuMoeMode mode);
+
 // Routes are token-major and ordered by the router within each token.
 // Nonnegative slots in offloaded_slots identify cold experts handled by another device.
 int cpu_moe_accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
@@ -180,6 +194,8 @@ CpuMoeMappedNvfp4::Dot cpu_moe_avx512_mapped_nvfp4_dot();
 CpuMoeMappedNvfp4::Rows cpu_moe_avx512_mapped_nvfp4_rows();
 CpuMoeMappedNvfp4::GateUpChunk cpu_moe_avx512_mapped_nvfp4_gate_up_chunk();
 CpuMoeMappedNvfp4::DownChunk cpu_moe_avx512_mapped_nvfp4_down_chunk();
+CpuMoeBlockNvfp4GateUpChunk cpu_moe_avx512_block_nvfp4_gate_up_chunk();
+CpuMoeBlockNvfp4DownChunk cpu_moe_avx512_block_nvfp4_down_chunk();
 CpuMoeQ8Dot cpu_moe_avx512_q8_dot(DType dtype, bool wide);
 CpuMoeQ8Rows cpu_moe_avx512_q8_rows(DType dtype);
 CpuMoeQ8SmallDot cpu_moe_avx512_small_dot(DType dtype);

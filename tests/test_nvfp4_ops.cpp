@@ -9,6 +9,7 @@
 #include "../src/cuda/matmul/moe_router_fast.cuh"
 #include "../src/cuda/sequence/dflash2_kernels.cuh"
 #ifdef FUSIONRT_NVFP4_SM120
+#include "../src/cuda/matmul/moe_device_dispatch.cuh"
 #include "../src/cuda/matmul/nvfp4_moe_tile.cuh"
 #endif
 
@@ -565,6 +566,86 @@ void test_nvfp4_moe_tile_and_router(cudaStream_t stream) {
             std::cout << "  [PASS] SM120 NVFP4 MoE tile M=" << M
                       << " rel_l2=" << rel_l2 << " cos=" << cos_sim << '\n';
             require(rel_l2 < 0.005 && cos_sim > 0.9999, "SM120 NVFP4 MoE tile parity mismatch");
+
+            // Verify accumulate_out=true adds onto existing out without overwriting.
+            std::vector<float> h_bias(static_cast<size_t>(M) * H, 0.25f);
+            d_out_tile.upload(h_bias, stream);
+            const bool acc_ok = try_nvfp4_moe_tile_decode(
+                d_x.ptr, d_ids.ptr, d_gu.ptr, DType::NVFP4, nullptr, DType::NVFP4,
+                d_dn.ptr, DType::NVFP4, d_w.ptr, d_out_tile.ptr,
+                H, I, K, E, RES, 0, false, d_gscale.ptr, d_uscale.ptr, d_slot_map.ptr, M, arena, stream,
+                /*accumulate_out=*/true);
+            require(acc_ok, "try_nvfp4_moe_tile_decode(accumulate_out=true) declined");
+            const auto got_acc = d_out_tile.download(static_cast<size_t>(M) * H, stream);
+            double acc_err = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const double d = static_cast<double>(got_acc[i]) - (0.25 + static_cast<double>(got[i]));
+                acc_err += d * d;
+            }
+            require(std::sqrt(acc_err / std::max(rr, 1e-12)) < 1e-5,
+                    "SM120 NVFP4 MoE tile accumulate_out=true mismatch");
+
+            // Verify zero-copy PCIe NVFP4 MoE kernel matches exact reference via cudaHostAllocMapped.
+            void *h_gu_pin = nullptr, *h_dn_pin = nullptr, *d_gu_map = nullptr, *d_dn_map = nullptr;
+            check(cudaHostAlloc(&h_gu_pin, h_gu.size(), cudaHostAllocPortable | cudaHostAllocMapped));
+            check(cudaHostAlloc(&h_dn_pin, h_dn.size(), cudaHostAllocPortable | cudaHostAllocMapped));
+            check(cudaHostGetDevicePointer(&d_gu_map, h_gu_pin, 0));
+            check(cudaHostGetDevicePointer(&d_dn_map, h_dn_pin, 0));
+            std::memcpy(h_gu_pin, h_gu.data(), h_gu.size());
+            std::memcpy(h_dn_pin, h_dn.data(), h_dn.size());
+            const size_t gu_unit = h_gu.size() / static_cast<size_t>(RES);
+            const size_t dn_unit = h_dn.size() / static_cast<size_t>(RES);
+            std::vector<const uint8_t*> h_gu_ptrs(E, nullptr), h_dn_ptrs(E, nullptr);
+            for (int e = 0; e < E; ++e) {
+                if (h_slot_map[e] >= 0) {
+                    h_gu_ptrs[e] = static_cast<const uint8_t*>(d_gu_map) + static_cast<size_t>(h_slot_map[e]) * gu_unit;
+                    h_dn_ptrs[e] = static_cast<const uint8_t*>(d_dn_map) + static_cast<size_t>(h_slot_map[e]) * dn_unit;
+                }
+            }
+            Buffer<const uint8_t*> d_gu_ptrs(E), d_dn_ptrs(E);
+            d_gu_ptrs.upload(h_gu_ptrs, stream);
+            d_dn_ptrs.upload(h_dn_ptrs, stream);
+            MoeZcPlan h_plan{};
+            for (int r = 0; r < M * K; ++r) h_plan.is_zc[r] = 0;
+            int n_grp = 0, pos = 0;
+            for (int e = 0; e < E && n_grp < kMoeZcMaxExperts; ++e) {
+                if (h_slot_map[e] < 0) continue;
+                int start = pos;
+                for (int r = 0; r < M * K; ++r) {
+                    if (h_ids[r] == e) {
+                        h_plan.dst[pos] = r;
+                        h_plan.tok[pos] = r / K;
+                        h_plan.is_zc[r] = 1;
+                        ++pos;
+                    }
+                }
+                if (pos > start) {
+                    h_plan.group_expert[n_grp] = e;
+                    h_plan.group_start[n_grp] = start;
+                    ++n_grp;
+                }
+            }
+            h_plan.group_start[n_grp] = pos;
+            h_plan.n_groups = n_grp;
+            Buffer<MoeZcPlan> d_plan(1);
+            d_plan.upload(std::vector<MoeZcPlan>{h_plan}, stream);
+            d_out_tile.upload(h_bias, stream);
+            const size_t up_off = static_cast<size_t>(I) * static_cast<size_t>(H / 64) * 36;
+            const bool zc_ok = launch_nvfp4_moe_zerocopy(
+                d_x.ptr, d_w.ptr, d_gu_ptrs.ptr, nullptr, d_dn_ptrs.ptr, up_off, d_out_tile.ptr,
+                H, I, K, M, false, d_gscale.ptr, d_uscale.ptr, d_plan.ptr, arena, stream, /*accumulate_out=*/true);
+            require(zc_ok, "launch_nvfp4_moe_zerocopy declined");
+            const auto got_zc = d_out_tile.download(static_cast<size_t>(M) * H, stream);
+            check(cudaFreeHost(h_gu_pin));
+            check(cudaFreeHost(h_dn_pin));
+            double zc_err = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const double d = static_cast<double>(got_zc[i]) - (0.25 + static_cast<double>(ref[i]));
+                zc_err += d * d;
+            }
+            const double zc_rel = std::sqrt(zc_err / std::max(rr, 1e-12));
+            std::cout << "  [PASS] SM120 NVFP4 MoE zero-copy M=" << M << " rel_l2=" << zc_rel << '\n';
+            require(zc_rel < 0.005, "SM120 NVFP4 MoE zero-copy parity mismatch");
         }
         arena.release();
     }

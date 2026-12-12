@@ -100,6 +100,9 @@ struct MoEConfig {
     std::string heat_profile;      // .fprof heat profile loaded/saved by placement
     int vram_reserve_mib = 400;    // explicit VRAM reserve kept outside the expert pool
     int ram_reserve_mib = 2048;    // host RAM reserve kept outside the L2 complement
+    // Opt-in pinned L2 cold expert tier (0 = off [default], -1 = auto, >0 = GiB cap).
+    // Always preserves a >= 5 GiB Windows/OS safety floor.
+    int pin_l2_gib = 0;
     // Compact Q2_0 MTP draft head instead of the default Q4_0 retarget.
     bool mtp_draft_q2 = false;
 };

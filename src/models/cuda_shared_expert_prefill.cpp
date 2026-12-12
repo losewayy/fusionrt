@@ -328,8 +328,21 @@ void CudaSharedExpertPrefill::prefetch_mmap_loop() {
         }
         const auto& entry = layers_[prefetched++];
         if (entry.weights && entry.weights->expert_store && entry.weights->global_pool) {
-            entry.weights->expert_store->prefetch_cold(
-                {entry.host_locations, static_cast<size_t>(entry.weights->global_pool->E)});
+            const auto& pool = *entry.weights->global_pool;
+            const int pl = entry.weights->pool_layer_index;
+            bool need_mmap = !pool.pinned_l2_active;
+            if (!need_mmap && pl >= 0) {
+                for (int e = 0; e < pool.E; ++e) {
+                    if (entry.host_locations[e] < 0 && !pool.pin_l2_has(pl, e)) {
+                        need_mmap = true;
+                        break;
+                    }
+                }
+            }
+            if (need_mmap) {
+                entry.weights->expert_store->prefetch_cold(
+                    {entry.host_locations, static_cast<size_t>(pool.E)});
+            }
         }
     }
 }
@@ -372,6 +385,7 @@ void CudaSharedExpertPrefill::upload_layer(size_t job) {
     const auto stream = copy_.get();
     if (job >= windows_.size()) FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(stream, window.used.get(), 0));
 
+    const int pl = layer.pool_layer_index;
     std::vector<ExpertUpload> uploads;
     uploads.reserve(static_cast<size_t>(pool.E) * stride.size());
     for (size_t p = 0; p < stride.size(); ++p) {
@@ -379,11 +393,19 @@ void CudaSharedExpertPrefill::upload_layer(size_t job) {
         for (int e = 0; e < pool.E; ++e) {
             const int slot = entry.host_locations[e];
             if (slot >= 0) continue;
-            uploads.push_back({window.planes[p] + static_cast<size_t>(~slot) * stride[p],
-                               layer.expert_store->expert(p, e)});
+            uint8_t* dst = window.planes[p] + static_cast<size_t>(~slot) * stride[p];
+            if (pool.pinned_l2_active && pl >= 0) {
+                if (const uint8_t* src = pool.pin_l2_ptr(pl, e, p)) {
+                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, src, stride[p], cudaMemcpyHostToDevice, stream));
+                    continue;
+                }
+            }
+            uploads.push_back({dst, layer.expert_store->expert(p, e)});
         }
     }
-    pool.readonly_cache->upload(uploads, stream, ExpertUploadPhase::Prefill);
+    if (!uploads.empty()) {
+        pool.readonly_cache->upload(uploads, stream, ExpertUploadPhase::Prefill);
+    }
     FUSIONRT_CUDA_CHECK(cudaEventRecord(window.ready.get(), stream));
     // Query flushes pending WDDM submissions without waiting for the copy.
     const auto status = cudaEventQuery(window.ready.get());

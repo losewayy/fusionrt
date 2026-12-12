@@ -88,14 +88,21 @@ __global__ void k_moe_async_dispatch(int layer, int experts,
                                      int32_t* __restrict__ d_layer_miss,
                                      MoeAsyncSlotMeta* __restrict__ meta,
                                      float* __restrict__ dev_x_in,
-                                     int32_t* __restrict__ resolved, int prefetch_base) {
+                                     int32_t* __restrict__ resolved, int prefetch_base,
+                                     const uint8_t* const* __restrict__ d_pin_gate_ptrs,
+                                     MoeZcPlan* __restrict__ d_zc_plan,
+                                     int zc_max_experts) {
     __shared__ int s_miss;
+    __shared__ int s_zc_routes;
     __shared__ uint32_t ready_route;
     __shared__ uint32_t hit_slots;
     __shared__ uint32_t seq;
+    __shared__ int32_t s_ids[kMoeZcMaxRoutes];
+    __shared__ uint8_t s_cold[kMoeZcMaxRoutes];
     const int tid = threadIdx.x;
     if (tid == 0) {
         s_miss = 0;
+        s_zc_routes = 0;
         hit_slots = 0;
         seq = d_layer_seq[layer] + 1u;
         ready_route = 0;
@@ -125,23 +132,112 @@ __global__ void k_moe_async_dispatch(int layer, int experts,
         const float w = topk_w[r];
         meta->routed_ids[r] = id;
         meta->routed_weights[r] = w;
+        meta->zc_mask[r] = 0;
         const int32_t slot = (id >= 0 && id < experts) ? (resolved ? resolved[id] : d_slot_map[id]) : -1;
         if (resolved) {
             meta->miss_mask[r] = slot < 0;
             if (slot >= prefetch_base) atomicOr(&hit_slots, 1u << (slot - prefetch_base));
         }
+        if (r < kMoeZcMaxRoutes) {
+            s_ids[r] = id;
+            s_cold[r] = (slot < 0) ? 1u : 0u;
+        }
         if (slot < 0) atomicAdd(&s_miss, 1);
     }
     __syncthreads();
 
-    const int miss = s_miss;
     if (tid == 0) {
-        d_layer_miss[layer] = miss;
+        int cpu_miss = s_miss;
+        int zc_routes = 0;
+        if (d_zc_plan != nullptr) {
+            d_zc_plan->n_groups = 0;
+            if (d_pin_gate_ptrs != nullptr && zc_max_experts > 0 && cpu_miss > 0 && routes <= kMoeZcMaxRoutes) {
+                int32_t cold_e[kMoeZcMaxRoutes];
+                int32_t cold_cnt[kMoeZcMaxRoutes];
+                uint8_t cold_pin[kMoeZcMaxRoutes];
+                int nd = 0;
+                for (int r = 0; r < routes; ++r) {
+                    if (!s_cold[r]) continue;
+                    const int32_t e = s_ids[r];
+                    if (e < 0 || e >= experts) continue;
+                    int found = -1;
+                    for (int j = 0; j < nd; ++j) {
+                        if (cold_e[j] == e) { found = j; break; }
+                    }
+                    if (found >= 0) {
+                        ++cold_cnt[found];
+                    } else {
+                        cold_e[nd] = e;
+                        cold_cnt[nd] = 1;
+                        cold_pin[nd] = (d_pin_gate_ptrs[e] != nullptr) ? 1u : 0u;
+                        ++nd;
+                    }
+                }
+                for (int i = 0; i < nd; ++i) {
+                    int best = i;
+                    for (int j = i + 1; j < nd; ++j) {
+                        const bool better = (cold_pin[j] != cold_pin[best])
+                            ? (cold_pin[j] > cold_pin[best])
+                            : ((cold_cnt[j] != cold_cnt[best])
+                                   ? (cold_cnt[j] > cold_cnt[best])
+                                   : (cold_e[j] < cold_e[best]));
+                        if (better) best = j;
+                    }
+                    if (best != i) {
+                        const int32_t te = cold_e[i]; cold_e[i] = cold_e[best]; cold_e[best] = te;
+                        const int32_t tc = cold_cnt[i]; cold_cnt[i] = cold_cnt[best]; cold_cnt[best] = tc;
+                        const uint8_t tp = cold_pin[i]; cold_pin[i] = cold_pin[best]; cold_pin[best] = tp;
+                    }
+                }
+                float cpu_us = 0.0f;
+                for (int j = 0; j < nd; ++j) {
+                    cpu_us += 50.0f + 18.0f * static_cast<float>(cold_cnt[j] - 1);
+                }
+                float gpu_us = 65.0f;
+                int p_cnt = 0;
+                const int max_p = zc_max_experts < kMoeZcMaxExperts ? zc_max_experts : kMoeZcMaxExperts;
+                while (p_cnt < nd && p_cnt < max_p && cold_pin[p_cnt] &&
+                       cold_cnt[p_cnt] >= 2 && (gpu_us + 200.0f) < cpu_us) {
+                    cpu_us -= 50.0f + 18.0f * static_cast<float>(cold_cnt[p_cnt] - 1);
+                    gpu_us += 200.0f;
+                    ++p_cnt;
+                }
+                if (p_cnt > 0) {
+                    for (int r = 0; r < routes; ++r) d_zc_plan->is_zc[r] = 0;
+                    int pos = 0;
+                    for (int g = 0; g < p_cnt; ++g) {
+                        const int32_t e = cold_e[g];
+                        d_zc_plan->group_expert[g] = e;
+                        d_zc_plan->group_start[g] = pos;
+                        for (int r = 0; r < routes; ++r) {
+                            if (s_cold[r] && s_ids[r] == e) {
+                                d_zc_plan->dst[pos] = r;
+                                d_zc_plan->tok[pos] = r / K;
+                                d_zc_plan->is_zc[r] = 1;
+                                meta->zc_mask[r] = 1;
+                                ++pos;
+                            }
+                        }
+                    }
+                    d_zc_plan->group_start[p_cnt] = pos;
+                    d_zc_plan->n_groups = p_cnt;
+                    zc_routes = pos;
+                    cpu_miss -= pos;
+                }
+            }
+        }
+        s_miss = cpu_miss;
+        s_zc_routes = zc_routes;
+        d_layer_miss[layer] = cpu_miss;
         meta->M = M;
         meta->K = K;
-        meta->miss_count = miss;
+        meta->miss_count = cpu_miss;
+        meta->zc_count = zc_routes;
         if (resolved) meta->prefetch_hit_slots = hit_slots;
     }
+    __syncthreads();
+
+    const int miss = s_miss;
     if (miss > 0) {
         const int total = M * H;
         if ((total & 3) == 0 &&
@@ -162,7 +258,7 @@ __global__ void k_moe_async_dispatch(int layer, int experts,
     if (tid == 0) {
         d_layer_seq[layer] = seq;
         meta->seq = seq;
-        if (miss > 0 || resolved) {
+        if (miss > 0 || resolved || s_zc_routes > 0) {
             __threadfence_system();
             meta->doorbell = (seq << 1) | (miss > 0 ? 1u : 0u);
             __threadfence_system();
@@ -526,11 +622,14 @@ bool MoeAsyncRingState::init(int num_layers, int hidden, int max_k, cudaStream_t
 
 void MoeAsyncRingState::launch_dispatch(int layer, int experts, const int32_t* d_slot_map,
                                       const int32_t* topk_ids, const float* topk_w, const float* x_norm,
-                                      int M, int K, cudaStream_t stream, int32_t* resolved, int prefetch_base) {
+                                      int M, int K, cudaStream_t stream, int32_t* resolved, int prefetch_base,
+                                      const uint8_t* const* d_pin_gate_ptrs,
+                                      MoeZcPlan* d_zc_plan, int zc_max_experts) {
     const size_t x_off = static_cast<size_t>(layer) * kMoeAsyncMaxM * static_cast<size_t>(hidden_);
     k_moe_async_dispatch<<<1, 256, 0, stream>>>(
         layer, experts, d_slot_map, topk_ids, topk_w, x_norm, M, K, hidden_,
-        d_layer_seq_, d_layer_miss_, dev_meta_ + layer, dev_x_in_ + x_off, resolved, prefetch_base);
+        d_layer_seq_, d_layer_miss_, dev_meta_ + layer, dev_x_in_ + x_off, resolved, prefetch_base,
+        d_pin_gate_ptrs, d_zc_plan, zc_max_experts);
 }
 
 void MoeAsyncRingState::publish_prefetch(int layer, uint32_t generation, uint16_t route, cudaStream_t stream) {

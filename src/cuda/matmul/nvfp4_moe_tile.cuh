@@ -12,6 +12,8 @@ class CudaArena;
 
 namespace fusionrt::cuda_ops {
 
+struct MoeZcPlan;
+
 // SM120 Blackwell Tensor-Core NVFP4 grouped MoE decode/verify kernels (M = 1..8).
 // Adapted from Basalt (MIT License, Copyright (c) 2026 Jesús Gulfo).
 bool nvfp4_moe_tile_supported();
@@ -29,7 +31,25 @@ bool try_nvfp4_moe_tile_decode(
     int resident, int first_expert, bool geglu,
     const float* gate_scale, const float* up_scale,
     const int32_t* expert_to_slot, int rows,
-    CudaArena& arena, cudaStream_t stream);
+    CudaArena& arena, cudaStream_t stream,
+    bool accumulate_out = false);
+
+// In-graph zero-copy PCIe NVFP4 MoE for pinned-L2 cold experts (M = 1..8).
+// Reads BlockNvfp4 rows directly from cudaHostAllocMapped device pointers on
+// the compute stream so it runs inside the single 40-layer CUDA Graph with
+// zero second stream, zero WDDM flushes, and zero extra VRAM staging.
+bool launch_nvfp4_moe_zerocopy(
+    const float* x, const float* topk_weight,
+    const uint8_t* const* d_pin_gate_ptrs,
+    const uint8_t* const* d_pin_up_ptrs,
+    const uint8_t* const* d_pin_down_ptrs,
+    size_t up_off_bytes,
+    float* out,
+    int hidden, int inter, int top_k, int rows, bool geglu,
+    const float* gate_scale, const float* up_scale,
+    const MoeZcPlan* d_plan,
+    CudaArena& arena, cudaStream_t stream,
+    bool accumulate_out = true);
 
 }  // namespace fusionrt::cuda_ops
 #endif

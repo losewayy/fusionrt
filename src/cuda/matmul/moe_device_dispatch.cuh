@@ -137,6 +137,19 @@ private:
 inline constexpr int kMoeAsyncMaxM = 9;
 inline constexpr int kMoeAsyncMaxK = 16;
 inline constexpr int kMoePrefetchSlots = 2;
+inline constexpr int kMoeZcMaxExperts = 12;
+inline constexpr int kMoeZcMaxRoutes = 64;
+
+// Device-built plan for zero-copy PCIe cold experts evaluated on the compute
+// stream inside the single-graph async MoE ring (zero second stream, zero WDDM flush).
+struct MoeZcPlan {
+    int32_t n_groups;
+    int32_t group_expert[kMoeZcMaxExperts];
+    int32_t group_start[kMoeZcMaxExperts + 1];
+    int32_t dst[kMoeZcMaxRoutes];
+    int32_t tok[kMoeZcMaxRoutes];
+    uint8_t is_zc[kMoeZcMaxRoutes];
+};
 
 // One optional (expert + 1, relative slot) pair plus the target dispatch generation.
 constexpr uint16_t moe_prefetch_route(int expert, int slot) {
@@ -144,6 +157,10 @@ constexpr uint16_t moe_prefetch_route(int expert, int slot) {
 }
 
 // Coherent mapped host slot metadata per MoE layer for zero-doorbell graph-safe dispatch.
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
 struct alignas(64) MoeAsyncSlotMeta {
     volatile uint32_t doorbell;   // (seq << 1) | (miss_count > 0 ? 1u : 0u)
     volatile uint32_t done_seq;   // set to seq by CPU worker after miss outputs are written
@@ -151,6 +168,7 @@ struct alignas(64) MoeAsyncSlotMeta {
     int32_t M;
     int32_t K;
     int32_t miss_count;
+    int32_t zc_count;
     uint32_t prefetch_hit_slots;
     alignas(4) uint32_t prefetch_generation; // host publishes between traversals
     alignas(8) uint64_t prefetch_ready; // device-only; producer release, dispatch acquire
@@ -158,7 +176,11 @@ struct alignas(64) MoeAsyncSlotMeta {
     int32_t routed_ids[kMoeAsyncMaxM * kMoeAsyncMaxK];
     float routed_weights[kMoeAsyncMaxM * kMoeAsyncMaxK];
     uint8_t miss_mask[kMoeAsyncMaxM * kMoeAsyncMaxK];
+    uint8_t zc_mask[kMoeAsyncMaxM * kMoeAsyncMaxK];
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 // Graph-capturable GPU->CPU mapped ring for all MoE layers in a pool.
 class MoeAsyncRingState {
@@ -179,7 +201,9 @@ public:
     void launch_dispatch(int layer, int experts, const int32_t* d_slot_map,
                          const int32_t* topk_ids, const float* topk_w, const float* x_norm,
                          int M, int K, cudaStream_t stream, int32_t* resolved = nullptr,
-                         int prefetch_base = 0);
+                         int prefetch_base = 0,
+                         const uint8_t* const* d_pin_gate_ptrs = nullptr,
+                         MoeZcPlan* d_zc_plan = nullptr, int zc_max_experts = 0);
     void publish_prefetch(int layer, uint32_t generation, uint16_t route, cudaStream_t stream);
     void revoke_prefetch(int layer, uint32_t generation, uint16_t route, cudaStream_t stream);
     void launch_wait_done(int layer, cudaStream_t stream, bool profile = false);
