@@ -448,6 +448,11 @@ public:
     void fork(Table& dst, const Table& src, int tokens);
     void truncate(Table& table, int tokens);
     bool spill_table_to_host(CudaContext& ctx, Table& table);
+    bool spill_table_suffix_to_host(CudaContext&, Table&, int keep_prefix_tokens);
+    bool spill_orphaned_vram_pages(CudaContext&, std::span<Table* const>);
+private:
+    bool spill_owned_pages(CudaContext&, std::span<Table* const>, bool require_all);
+public:
     bool spill_tables_to_host(CudaContext& ctx, std::span<Table* const> tables);
     void release();
     void set_kv_vram_budget_bytes(size_t bytes);

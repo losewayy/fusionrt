@@ -654,11 +654,33 @@ void CudaKvPool::truncate(Table& table, int tokens) {
 }
 
 bool CudaKvPool::spill_table_to_host(CudaContext& ctx, Table& table) {
-    Table* target = &table;
-    return spill_tables_to_host(ctx, {&target, 1});
+    return spill_table_suffix_to_host(ctx, table, 0);
+}
+
+bool CudaKvPool::spill_table_suffix_to_host(CudaContext& ctx, Table& table, int keep_prefix_tokens) {
+    std::vector<SpillPage> victims;
+    for (int p = kv_pages_for(keep_prefix_tokens); p < static_cast<int>(table.pages_.size()); ++p) {
+        const int id = table.pages_[p];
+        if (id >= 0 && physical_[id].refs == 1) victims.push_back({id, {{&table, p}}});
+    }
+    if (victims.size() > total_spill_free_pages()) return false;
+    try {
+        spill_pages_to_host(ctx, victims);
+        return true;
+    } catch (const KvVramExhausted&) {
+        return false;
+    }
 }
 
 bool CudaKvPool::spill_tables_to_host(CudaContext& ctx, std::span<Table* const> tables) {
+    return spill_owned_pages(ctx, tables, true);
+}
+
+bool CudaKvPool::spill_orphaned_vram_pages(CudaContext& ctx, std::span<Table* const> tables) {
+    return spill_owned_pages(ctx, tables, false);
+}
+
+bool CudaKvPool::spill_owned_pages(CudaContext& ctx, std::span<Table* const> tables, bool require_all) {
     std::unordered_map<int, std::vector<SlotPage>> grouped;
     for (Table* table : tables) {
         if (!table) continue;
@@ -673,7 +695,10 @@ bool CudaKvPool::spill_tables_to_host(CudaContext& ctx, std::span<Table* const> 
     std::vector<SpillPage> victims;
     victims.reserve(grouped.size());
     for (auto& [id, owners] : grouped) {
-        if (owners.size() != physical_[id].refs) return false;
+        if (owners.size() != physical_[id].refs) {
+            if (require_all) return false;
+            continue;
+        }
         victims.push_back({id, std::move(owners)});
     }
     std::sort(victims.begin(), victims.end(), [](const SpillPage& a, const SpillPage& b) {

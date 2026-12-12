@@ -122,6 +122,7 @@ public:
     void save_cuda_checkpoint(CudaContext&, int tokens, const Tensor* logits, const Tensor& mtp_hidden = {},
                               bool pinned = false);
     bool pin_checkpoint(int tokens);
+    bool needs_checkpoint() const { return needs_checkpoint(active()); }
     void observe_prefix_prefill(int tokens, double ms);
     ModelMemory cache_memory() const;
     int cuda_max_active_tokens() const;
@@ -154,7 +155,7 @@ private:
     };
     struct GdnCheckpoint {
         int tokens;
-        std::shared_ptr<const GdnSnapshot> snapshot;
+        std::shared_ptr<GdnSnapshot> snapshot;
         bool pinned = false;
     };
     struct CudaSession {
@@ -198,13 +199,20 @@ private:
     void rebuild_prefix_history(CudaSession&, std::span<const int32_t>, std::span<const CudaPrefixImage>) const;
     uint8_t* allocate_host_checkpoint(GdnSnapshot&, const CudaSession* saving_slot);
     void clear_archived_slot();
+    bool evict_archive();
+    void spill_orphaned_archive_pages(CudaContext&);
+    bool prune_and_demote_archive_checkpoints(CudaContext&, const CudaSession&, bool, bool,
+                                               std::vector<GdnCheckpoint>&);
+    size_t host_checkpoint_usage(size_t* pinned = nullptr) const;
     bool has_reusable_checkpoint(const CudaSession& s, bool has_mtp) const;
-    bool archive_slot(CudaContext& ctx, CudaSession& s, bool has_mtp);
+    bool archive_slot(CudaContext&, CudaSession&, bool has_mtp, int keep_prefix, bool allow_eviction = true);
     void reclaim_cuda_expert_slabs(CudaContext&, size_t, bool, std::span<CudaSparseMoELayer>);
 
     CudaKvPool cuda_kv_pool_;
     std::vector<std::unique_ptr<CudaSession>> cuda_slots_{1};
-    std::optional<ArchivedSlot> archived_slot_;
+    static constexpr size_t kMaxArchivedSlots = 16;
+    std::vector<ArchivedSlot> archived_slots_;
+    bool pending_archive_cow_ = false;
     DType cuda_kv_dtype_ = DType::F32;
     RuntimeElasticityController elasticity_;
     size_t active_slot_ = 0;

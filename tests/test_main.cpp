@@ -48,6 +48,11 @@ int main(int argc, char** argv) {
             }
 #endif
 #ifdef FUSIONRT_ENABLE_CUDA
+            if (argc == 2 && std::string_view(argv[1]) == "--cuda-session-slots") {
+                test_cuda_session_slots();
+                std::cout << "CUDA SESSION SLOT TESTS PASSED!\n";
+                return 0;
+            }
             if (argc == 2 && std::string_view(argv[1]) == "--gdn-replay") {
                 CudaContext cuda_ctx(0, 256, 512);
                 test_gdn_replay(cuda_ctx);

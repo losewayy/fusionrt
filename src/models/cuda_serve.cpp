@@ -182,7 +182,7 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
             if (turn.reuse()) {
                 turn.pos = sessions_->prepare_prefix(ctx, turn.tokens, true, CudaSessionManager::PrefixOutput::cached_logits,
                                                     executor_->logits(), nullptr, true, *turn.images).length;
-                if (!sessions_->gdn().empty() && opts.prefix_anchor_tokens > 0 &&
+                if (sessions_->needs_checkpoint() && opts.prefix_anchor_tokens > 0 &&
                     opts.prefix_anchor_tokens < stats.prompt_tokens &&
                     turn.pos == opts.prefix_anchor_tokens && !sessions_->pin_checkpoint(opts.prefix_anchor_tokens)) {
                     executor_->save_prefix_checkpoint(ctx, turn.pos, nullptr, true);
@@ -210,15 +210,15 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
                     const ImagePrefillSuffix suffix(opts.inputs_embeds, turn.pos);
                     const bool yield_chunks = suffix.spans.empty() && sessions_->num_slots() > 1;
                     int rows = yield_chunks ? std::min(left, executor_->prefill_batch_limit(ctx)) : left;
-                    const bool has_anchor = yield_chunks && turn.reuse() && !sessions_->gdn().empty() &&
+                    const bool has_anchor = yield_chunks && turn.reuse() && sessions_->needs_checkpoint() &&
                         opts.prefix_anchor_tokens > turn.pos && opts.prefix_anchor_tokens < stats.prompt_tokens;
                     if (has_anchor) rows = std::min(rows, opts.prefix_anchor_tokens - turn.pos);
                     executor_->execute_prefill_chunks(ctx, turn.tokens.data() + turn.pos, rows, turn.pos, true,
-                        nullptr, nullptr, rows == left, turn.reuse() && !sessions_->gdn().empty(), suffix.spans,
+                        nullptr, nullptr, rows == left, turn.reuse() && sessions_->needs_checkpoint(), suffix.spans,
                         opts.cancel, nullptr, false, opts.prefix_anchor_tokens, nullptr, suffix.rope_offset);
                     turn.pos += rows;
                     if (turn.reuse()) {
-                        const bool at_anchor = !sessions_->gdn().empty() && opts.prefix_anchor_tokens > 0 &&
+                        const bool at_anchor = sessions_->needs_checkpoint() && opts.prefix_anchor_tokens > 0 &&
                             opts.prefix_anchor_tokens < stats.prompt_tokens && turn.pos == opts.prefix_anchor_tokens;
                         executor_->save_prefix_checkpoint(ctx, turn.pos, rows == left ? &executor_->logits() : nullptr, at_anchor);
                         sessions_->retain_tokens(std::span(turn.tokens).first(turn.pos), true, *turn.images);

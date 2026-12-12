@@ -13,6 +13,30 @@
 namespace fusionrt {
 HostCacheBudget plan_cuda_host_cache_budget(size_t, size_t, size_t, size_t, size_t, bool);
 
+void CudaReviewTestAccess::verify_archives(FusionModel& model, size_t count, int shared_tokens) {
+    const auto& manager = *model.sessions_;
+    if (manager.archived_slots_.size() != count) throw std::runtime_error("Unexpected CUDA archive count");
+    for (const auto& entry : manager.archived_slots_) {
+        if (entry.checkpoints.size() > 2) throw std::runtime_error("Archive retained historical checkpoints");
+        for (const auto& checkpoint : entry.checkpoints)
+            if (checkpoint.snapshot->data || checkpoint.snapshot->pinned_host)
+                throw std::runtime_error("Archive checkpoint retained device or pinned memory");
+        if (shared_tokens && manager.cuda_kv_pool_.spilled_pages(entry.pages, shared_tokens))
+            throw std::runtime_error("Shared CUDA prefix was spilled");
+        if (!shared_tokens && manager.cuda_kv_pool_.spilled_pages(entry.pages,
+                static_cast<int>(entry.cached_tokens.size())) !=
+                (static_cast<int>(entry.cached_tokens.size()) + kKvPageTokens - 1) / kKvPageTokens)
+            throw std::runtime_error("Orphaned archive pages stayed in VRAM");
+    }
+}
+
+bool CudaReviewTestAccess::has_archive(FusionModel& model, const std::vector<int32_t>& expected) {
+    return std::ranges::any_of(model.sessions_->archived_slots_, [&](const auto& entry) {
+        return entry.cached_tokens.size() >= expected.size() &&
+            std::equal(expected.begin(), expected.end(), entry.cached_tokens.begin());
+    });
+}
+
 void CudaReviewTestAccess::reject_incomplete_qwen4_checkpoint(
     CudaContext& ctx, FusionModel& model, const std::vector<int32_t>& prefix,
     std::span<const InputEmbedding> embeds) {
@@ -961,6 +985,64 @@ void test_cuda_session_slots() {
                 throw std::runtime_error("Host-archived restore output must match cold prefill (" + arch + ")");
             }
             ctx.weight_arena().reset(mark);
+        }
+        {
+            // Force the single-device-slot path (no second session can fit).
+            auto archive_cfg = long_hybrid;
+            archive_cfg.dense.max_seq_len = 4608;
+            FusionModel model(archive_cfg);
+            model.enable_secondary_cache_slot(true);
+            model.init_synthetic(ctx, 210);
+            model.set_kv_host_budget_bytes(512 * page_bytes(model));
+            CudaReviewTestAccess::checkpoint_reserve_override(model) = std::numeric_limits<size_t>::max() / 2;
+            constexpr int common = 2048;
+            std::vector<int32_t> a(common + 2048, 3), b = a;
+            std::fill(b.begin() + common, b.end(), 4);
+            const auto anchored_turn = [&](const std::vector<int32_t>& prompt, int& cached, bool reuse = true) {
+                GenerationOptions opts;
+                opts.reuse_prefix = reuse;
+                opts.prefix_anchor_tokens = common;
+                opts.on_prefill = [&](int, int hit) { cached = hit; return true; };
+                return model.generate_cuda(ctx, prompt, 2, true, false, nullptr, false, 0, -1, opts);
+            };
+            int cached = -1;
+            auto a_again = anchored_turn(a, cached);
+            auto b_again = anchored_turn(b, cached);
+            if (cached != common) throw std::runtime_error("Branch lost the shared checkpoint anchor");
+            CudaReviewTestAccess::verify_archives(model, 1, common);
+            a_again.pop_back();  // Final emitted token was not forwarded.
+            const auto expected_a = static_cast<int>(a_again.size());
+            a_again.push_back(11);
+            const auto warm = anchored_turn(a_again, cached);
+            if (cached != expected_a) throw std::runtime_error("Archive A lost its complete prompt");
+            CudaReviewTestAccess::verify_archives(model, 1, common);
+            b_again.pop_back();
+            const auto expected_b = static_cast<int>(b_again.size());
+            b_again.push_back(12);
+            anchored_turn(b_again, cached);
+            if (cached != expected_b) throw std::runtime_error("Archive B lost its complete prompt");
+            anchored_turn(std::vector<int32_t>(200, 9), cached);
+            CudaReviewTestAccess::verify_archives(model, 2);
+            anchored_turn(a_again, cached);
+            if (model.num_slots() != 1 || !CudaReviewTestAccess::has_archive(model, b))
+                throw std::runtime_error("Short title request displaced a long conversation");
+            model.reset_kv_and_state(ctx);
+            if (warm != anchored_turn(a_again, cached, false))
+                throw std::runtime_error("COW archive output differs from cold prefill");
+        }
+        {
+            auto archive_cfg = long_hybrid;
+            archive_cfg.arch = "dense";
+            FusionModel model(archive_cfg);
+            model.enable_secondary_cache_slot(true);
+            model.init_synthetic(ctx, 211);
+            model.set_kv_host_budget_bytes(600 * page_bytes(model));
+            CudaReviewTestAccess::checkpoint_reserve_override(model) = std::numeric_limits<size_t>::max() / 2;
+            for (int32_t i = 3; i < 21; ++i) turn(model, std::vector<int32_t>(1100, i), 1);
+            CudaReviewTestAccess::verify_archives(model, 16);
+            if (CudaReviewTestAccess::has_archive(model, std::vector<int32_t>(1100, 3)) ||
+                !CudaReviewTestAccess::has_archive(model, std::vector<int32_t>(1100, 4)))
+                throw std::runtime_error("CUDA archive did not evict the least recently used entry");
         }
         std::cout << "  [PASS] Secondary cache slot + Host KV spill protects main >=1024-token cache across divergent requests\n";
     }
