@@ -1,4 +1,5 @@
 #include "cuda_executor.h"
+#include "../cuda/qwen4_prefill_policy.h"
 #include "draft_provider.h"
 #include "cuda_moe_pool.h"
 #include "cuda_moe_prefetch.h"
@@ -286,13 +287,13 @@ CudaExecutor::PrefillWorkspace CudaExecutor::prefill_workspace(CudaContext& ctx,
         if (layered) {
             const auto residual_streams = static_cast<size_t>(trunk.layered_residual_streams);
             const size_t hidden_copies = tiled_moe ? 1 : 2;
-            const size_t trunk = ((hidden_copies + residual_streams) * d.hidden_size +
+            const size_t trunk_scratch = ((hidden_copies + residual_streams) * d.hidden_size +
                 ple_w + residual_streams) * layer_rows + static_cast<size_t>(d.hidden_size) * sub_rows;
             const size_t moe_layer = (2 * static_cast<size_t>(d.hidden_size) + weights_.config().moe.num_experts +
                 3 * weights_.config().moe.top_k + 3 * weights_.config().moe.shared_intermediate_size) *
                 (tiled_moe ? sub_rows : layer_rows);
             const size_t sub_layer = std::max(dense, recurrent);
-            live = (trunk + std::max(sub_layer, moe_layer + moe_grouped_floor / sizeof(float))) * sizeof(float);
+            live = (trunk_scratch + std::max(sub_layer, moe_layer + moe_grouped_floor / sizeof(float))) * sizeof(float);
         } else {
             const size_t moe = weights_.moe_layers().empty() ? 0 :
                 (4 * static_cast<size_t>(d.hidden_size) + weights_.config().moe.num_experts + 2 * weights_.config().moe.top_k +
@@ -860,9 +861,10 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
     return {logits.data<float>(), logits.data<float>() + weights_.config().vocab_size};
 }
 
-void CudaExecutor::save_prefix_checkpoint(CudaContext& ctx, int tokens, const Tensor* logits, bool pinned) {
+void CudaExecutor::save_prefix_checkpoint(CudaContext& ctx, int tokens, const Tensor* logits, bool pinned,
+                                          bool canonical_prompt) {
     const auto hidden = capture_mtp_hidden_ ? mtp_seed_ : Tensor{};
-    sessions_.save_cuda_checkpoint(ctx, tokens, logits, hidden, pinned);
+    sessions_.save_cuda_checkpoint(ctx, tokens, logits, hidden, pinned, canonical_prompt);
 }
 
 std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vector<int32_t>& prompt,
@@ -907,7 +909,11 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
                                        prefix_anchor_tokens, suffix.rope_offset, draft);
             if (measure_prefill) sessions_.observe_prefix_prefill(length, std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - start).count());
-            save_prefix_checkpoint(ctx, length, &work_.logits);
+            const bool canonical = weights_.config().qwen4exp.enabled() &&
+                qwen4_prefill::enabled() && embeds.empty() && fused && length - prefix >= 2 &&
+                qwen4_prefill::aligned_checkpoint(length) &&
+                (prefix == 0 || sessions_.is_canonical_prompt_checkpoint(prefix));
+            save_prefix_checkpoint(ctx, length, &work_.logits, false, canonical);
         }
         sessions_.retain_tokens(prompt, fused, images);
         if (prefilled_tokens) *prefilled_tokens = length - prefix;

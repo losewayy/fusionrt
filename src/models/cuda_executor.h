@@ -46,7 +46,8 @@ public:
                                       int prefix_anchor_tokens = 0, std::span<const InputEmbedding> = {},
                                       std::span<const CudaPrefixImage> = {}, DraftProvider* draft = nullptr);
     int prefill_draft_cached(CudaContext&, const std::vector<int32_t>&, bool fused, const std::atomic_bool* cancel);
-    void save_prefix_checkpoint(CudaContext&, int tokens, const Tensor* logits, bool pinned = false);
+    void save_prefix_checkpoint(CudaContext&, int tokens, const Tensor* logits, bool pinned = false,
+                                bool canonical_prompt = false);
     int prefill_batch_limit(CudaContext&, bool verify = false) const;
     void validate_input_embeddings(std::span<const InputEmbedding>, size_t tokens) const;
     std::vector<CudaPrefixImage> prefix_images(CudaContext&, std::span<const InputEmbedding>) const;

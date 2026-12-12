@@ -232,7 +232,6 @@ void kv_types_and_rounding() {
 }
 
 void live_moe_and_pinned_admission() {
-    constexpr size_t MiB = size_t{1} << 20;
     fusionrt::CudaMemoryBudget memory;
     memory.free = 10578 * MiB;
     memory.total = 12200 * MiB;
@@ -247,6 +246,19 @@ void live_moe_and_pinned_admission() {
             "MoE must use live NVML/DXGI headroom and still pay its residency reserve");
     const auto attached = fusionrt::plan_cuda_resources(memory, true, 8014.29, 0, memory.total, 0, true);
     require(attached.live_headroom == 0, "Known resident attachments must bound live free space");
+
+    using fusionrt::cuda_moe_arena_reserve;
+    constexpr size_t arena = 8400 * MiB;
+    require(cuda_moe_arena_reserve(arena, 2048 * MiB, 0, true, false) == 2048 * MiB &&
+            cuda_moe_arena_reserve(arena, 2048 * MiB, 0, false, false) == 2048 * MiB,
+            "Honor an explicit reserve larger than the automatic cap");
+    require(cuda_moe_arena_reserve(arena, 400 * MiB, 192 * MiB, true, true) == 592 * MiB &&
+            cuda_moe_arena_reserve(384 * MiB, 400 * MiB, 192 * MiB, true, true) == 64 * MiB &&
+            cuda_moe_arena_reserve(384 * MiB, 400 * MiB, 192 * MiB, false, true) == 48 * MiB,
+            "Preserve automatic reserve and graph headroom limits on both backends");
+    require(cuda_moe_arena_reserve(arena, arena, arena, true, false) == arena / 2 &&
+            cuda_moe_arena_reserve(0, arena, arena, true, false) == 0,
+            "Explicit reserves and graph headroom must leave room for model placement");
 
     fusionrt::HostPinBudget quota(11706 * MiB);
     auto pool = quota.reserve(9000 * MiB);

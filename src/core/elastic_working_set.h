@@ -1,0 +1,146 @@
+#pragma once
+
+#include "fusionrt/elastic_host_memory.h"
+
+#include <charconv>
+#include <cstdlib>
+#include <iostream>
+#include <limits>
+#include <new>
+#include <string_view>
+#include <utility>
+
+namespace fusionrt::elastic_host {
+
+inline size_t working_set_limit_bytes(std::string_view mib) noexcept {
+    size_t parsed = 0;
+    if (mib.empty()) return 0;
+    const auto result = std::from_chars(mib.data(), mib.data() + mib.size(), parsed);
+    constexpr size_t unit = size_t{1} << 20;
+    return result.ec == std::errc{} && result.ptr == mib.data() + mib.size() &&
+           parsed <= std::numeric_limits<size_t>::max() / unit ? parsed * unit : 0;
+}
+
+struct WorkingSetTrim {
+    size_t estimated_resident_bytes = 0;
+    size_t advised_address_bytes = 0;
+    size_t sampled_windows = 0;
+};
+
+// A soft limit for an opt-in adaptive CUDA session. Only registered read-only
+// file views are eligible; the owner is held throughout sampling and trimming.
+inline WorkingSetTrim trim_registered_working_set(size_t soft_limit,
+                                                 size_t max_resident = size_t{256} << 20) {
+#ifdef _WIN32
+    constexpr size_t window = size_t{2} << 20;
+    constexpr size_t batch = 128, samples_per_window = 32, max_windows = 8192;
+    constexpr auto time_budget = std::chrono::milliseconds(45);
+    if (!soft_limit || !max_resident || process_working_set_bytes() <= soft_limit) return {};
+    static std::mutex trim_mu;
+    static size_t cursor = 0;
+    std::unique_lock trim_lock(trim_mu, std::try_to_lock);
+    if (!trim_lock.owns_lock()) return {};
+    const auto started = std::chrono::steady_clock::now();
+    std::vector<std::pair<std::shared_ptr<const uint8_t>, size_t>> views;
+    {
+        auto& st = registry();
+        std::lock_guard lock(st.mu);
+        views.reserve(st.mappings.size());
+        for (const auto& entry : st.mappings)
+            if (auto owner = entry.owner.lock()) views.emplace_back(std::move(owner), entry.size);
+    }
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const size_t page = info.dwPageSize;
+    if (!page || window % page) return {};
+    struct Window { uintptr_t base; size_t bytes; };
+    std::vector<Window> windows;
+    for (const auto& [owner, size] : views) {
+        const auto base = reinterpret_cast<uintptr_t>(owner.get());
+        if (base % page || size > std::numeric_limits<uintptr_t>::max() - base) continue;
+        // Registry entries come from map_readonly_file; the strong lease
+        // keeps that complete read-only view mapped until this pass ends.
+        const size_t complete_pages = size - size % page;
+        for (size_t offset = 0; offset < complete_pages;) {
+            const auto bytes = std::min(window, complete_pages-offset);
+            windows.push_back({base+offset, bytes});
+            offset += bytes;
+        }
+    }
+    if (windows.empty()) return {};
+    cursor %= windows.size();
+    // Reuse heap storage, not a large request-thread stack frame.
+    static std::vector<PSAPI_WORKING_SET_EX_INFORMATION> sample(batch * samples_per_window);
+    WorkingSetTrim result;
+    const auto scan_limit = std::min(max_windows, windows.size());
+    const size_t address_limit = size_t{1} << 30;
+    const auto expired = [&] { return std::chrono::steady_clock::now() - started >= time_budget; };
+    while (result.sampled_windows < scan_limit && result.estimated_resident_bytes < max_resident &&
+           result.advised_address_bytes < address_limit && !expired()) {
+        const size_t count = std::min(batch, scan_limit - result.sampled_windows);
+        for (size_t i = 0; i < count; ++i) {
+            const auto [base, bytes] = windows[(cursor+i) % windows.size()];
+            for (size_t j = 0; j < samples_per_window; ++j)
+                sample[i*samples_per_window+j].VirtualAddress =
+                    reinterpret_cast<void*>(base + (bytes*j)/samples_per_window);
+        }
+        if (!K32QueryWorkingSetEx(GetCurrentProcess(), sample.data(),
+                                   static_cast<DWORD>(count*samples_per_window*sizeof(sample[0])))) break;
+        size_t visited = 0;
+        for (; visited < count && !expired(); ++visited) {
+            if (result.estimated_resident_bytes >= max_resident || result.advised_address_bytes >= address_limit) break;
+            const auto [base, bytes] = windows[(cursor+visited) % windows.size()];
+            size_t present = 0;
+            for (size_t j = 0; j < samples_per_window; ++j)
+                if (sample[visited*samples_per_window+j].VirtualAttributes.Valid) ++present;
+            if (present < samples_per_window/4) continue;
+            const size_t estimate = bytes*present/samples_per_window;
+            if (estimate > max_resident - result.estimated_resident_bytes ||
+                bytes > address_limit - result.advised_address_bytes) continue;
+            const bool unlocked = VirtualUnlock(reinterpret_cast<void*>(base), bytes) != 0;
+            // Windows returns ERROR_NOT_LOCKED after evicting unlocked pages.
+            if (unlocked || GetLastError() == ERROR_NOT_LOCKED)
+                result.estimated_resident_bytes += estimate;
+            result.advised_address_bytes += bytes;
+        }
+        cursor = (cursor + visited) % windows.size();
+        result.sampled_windows += visited;
+        if (!visited) break;
+    }
+    return result;
+#else
+    (void)soft_limit;
+    (void)max_resident;
+    return {};
+#endif
+}
+
+inline void trim_adaptive_working_set() noexcept {
+#ifdef _WIN32
+    static const size_t limit = [] {
+        const char* env = std::getenv("FUSIONRT_HOST_WORKING_SET_MIB");
+        return env ? working_set_limit_bytes(env) : size_t{0};
+    }();
+    if (limit) {
+        try {
+            const auto start = std::chrono::steady_clock::now();
+            const auto result = trim_registered_working_set(limit);
+            static const bool trace = [] {
+                const char* raw = std::getenv("FUSIONRT_HOST_WORKING_SET_TRACE");
+                return raw && std::string_view(raw) == "1";
+            }();
+            if (trace && (result.sampled_windows || std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(45))) {
+                const auto elapsed = std::chrono::duration<double,std::milli>(
+                    std::chrono::steady_clock::now() - start).count();
+                std::clog << "Mapped working-set trim: estimate_mib=" << (result.estimated_resident_bytes >> 20)
+                          << " span_mib=" << (result.advised_address_bytes >> 20)
+                          << " scanned=" << result.sampled_windows << " elapsed_ms=" << elapsed << '\n';
+            }
+        } catch (const std::bad_alloc&) {
+            // Reclamation is best effort; don't fail inference under pressure.
+        }
+    }
+#endif
+}
+
+}  // namespace fusionrt::elastic_host

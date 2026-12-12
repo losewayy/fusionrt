@@ -1,6 +1,7 @@
 #include "cuda_session.h"
 #include "cuda_moe_pool.h"
 #include "fusionrt/elastic_host_memory.h"
+#include "../core/elastic_working_set.h"
 #include "cuda_memory_budget.h"
 #include "cuda_weights.h"
 #include "../core/moe_residency.h"
@@ -260,6 +261,9 @@ bool CudaSessionManager::prune_and_demote_archive_checkpoints(CudaContext& ctx, 
 bool CudaSessionManager::archive_slot(CudaContext& ctx, CudaSession& slot, bool has_mtp, int keep_prefix, bool allow_eviction) {
     if (!has_reusable_checkpoint(slot, has_mtp)) return false;
     if (!allow_eviction && archived_slots_.size() == kMaxArchivedSlots) return false;
+    std::optional<GdnCheckpoint> disk_prompt;
+    if (const auto* checkpoint = canonical_disk_checkpoint(slot.checkpoints, slot.cached_tokens.size()))
+        disk_prompt = *checkpoint;
     ArchivedSlot archived;
     if (!prune_and_demote_archive_checkpoints(ctx, slot, has_mtp, allow_eviction, archived.checkpoints)) return false;
     std::vector<GdnCheckpoint> retained;
@@ -291,8 +295,10 @@ bool CudaSessionManager::archive_slot(CudaContext& ctx, CudaSession& slot, bool 
     archived.cached_fused = slot.cached_fused;
     archived.last_used = slot.last_used;
     slot.checkpoints = std::move(retained);
+    const auto disk_checkpoints = disk_prompt ? std::span<const GdnCheckpoint>(&*disk_prompt, 1) :
+                                                std::span<const GdnCheckpoint>(archived.checkpoints);
     persist_archive(ctx, archived.pages, archived.cached_tokens, archived.cached_images,
-                    archived.checkpoints, archived.mtp_kv_valid_len, archived.cached_fused);
+                    disk_checkpoints, archived.mtp_kv_valid_len, archived.cached_fused);
     if (archived_slots_.size() == kMaxArchivedSlots) evict_archive();
     archived_slots_.push_back(std::move(archived));
     if (elastic_host::under_pressure() ||
@@ -795,6 +801,8 @@ void CudaSessionManager::require_cuda_graph_headroom(CudaContext& ctx, CudaGraph
 }
 
 void CudaSessionManager::adjust_elasticity(CudaContext& ctx) {
+    if (adaptive_host_budget_ && !num_leases_)
+        elastic_host::trim_adaptive_working_set();
     if (!ctx.device_profile().elastic_vram) return;
     // In-place L1 slot swaps in the pre-allocated global expert arena consume 0 new VRAM;
     // pausing admission under normal WDDM free-memory headroom freezes VRAM hit rate at ~27%.
@@ -1073,8 +1081,14 @@ bool CudaSessionManager::pin_checkpoint(int tokens) {
     return true;
 }
 
+bool CudaSessionManager::is_canonical_prompt_checkpoint(int tokens) const {
+    return std::ranges::any_of(active().checkpoints, [tokens](const auto& entry) {
+        return entry.tokens == tokens && entry.snapshot && entry.canonical_prompt;
+    });
+}
+
 void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, const Tensor* logits,
-                                              const Tensor& mtp_hidden, bool pinned) {
+                                              const Tensor& mtp_hidden, bool pinned, bool canonical_prompt) {
     auto& slot = active();
     if (tokens <= 0 || (!needs_checkpoint(slot) && !mtp_hidden.data)) return;
     const auto& q4 = weights_.config().qwen4exp;
@@ -1164,7 +1178,7 @@ void CudaSessionManager::save_cuda_checkpoint(CudaContext& ctx, int tokens, cons
                 [](const auto& entry) { return !entry.pinned; });
         checkpoints.erase(oldest == checkpoints.end() ? checkpoints.begin() : oldest);
     }
-    checkpoints.push_back({tokens, std::move(snapshot), keep_pinned});
+    checkpoints.push_back({tokens, std::move(snapshot), keep_pinned, canonical_prompt});
 }
 
 ModelMemory CudaSessionManager::cache_memory() const {

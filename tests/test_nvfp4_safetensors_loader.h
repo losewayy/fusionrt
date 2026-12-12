@@ -362,6 +362,37 @@ inline void test_nvfp4_safetensors_loader() {
                     check(std::fabs(after[i] - before[i]) <= 1e-5f * std::max(1.f, std::fabs(before[i])),
                           "mapped MoE matches packed gate/up/down and route reduction");
             }
+            if (direct.gate_up_chunk && direct.down_chunk) {
+                constexpr int tail_rows = 40, top_k = 3, cold_routes = tail_rows * 2;
+                std::vector<int32_t> tail_routes(tail_rows * top_k);
+                std::vector<float> tail_weights(tail_rows * top_k);
+                std::vector<float> tail_input(tail_rows * hidden);
+                for (int i = 0; i < tail_rows; ++i) {
+                    tail_routes[top_k * i] = 1 + i % 2;
+                    tail_routes[top_k * i + 1] = 2 - i % 2;
+                    tail_routes[top_k * i + 2] = 0;
+                    tail_weights[top_k * i] = weight;
+                    tail_weights[top_k * i + 1] = weight * (0.5f + 0.125f * static_cast<float>(i % 5));
+                    tail_weights[top_k * i + 2] = weight * 0.25f;
+                    for (int j = 0; j < hidden; ++j)
+                        tail_input[static_cast<size_t>(i) * hidden + j] = input[(static_cast<size_t>(i) * 13 + j) % input.size()];
+                }
+                std::vector<float> striped(tail_input.size()), pipelined(tail_input.size());
+                const auto run_tail = [&](CpuWorkers* pool, CpuMoeWorkspace& work, std::vector<float>& out) {
+                    return cpu_moe_accumulate_layer(pool, work, bank.plane(0), bank.plane(1), bank.plane(2),
+                        tail_routes.data(), tail_weights.data(), 1, 0, tail_rows, top_k, tail_input.data(),
+                        out.data(), CpuMoeMode::ParallelQ8_1, true, scale, scale, residents, nullptr, nullptr,
+                        {}, nullptr, direct);
+                };
+                CpuMoeWorkspace striped_work, pipelined_work;
+                check(run_tail(nullptr, striped_work, striped) == cold_routes &&
+                      run_tail(&workers, pipelined_work, pipelined) == cold_routes,
+                      "40-row mapped prefill keeps all 80 cold routes");
+                check(pipelined_work.down_dots.size() == static_cast<size_t>(cold_routes * hidden),
+                      "short mapped prefill pipelines whole expert tiles");
+                check(std::memcmp(striped.data(), pipelined.data(), striped.size() * sizeof(float)) == 0,
+                      "pipelined mapped prefill preserves the striped reference bit for bit");
+            }
         }
     }
     {

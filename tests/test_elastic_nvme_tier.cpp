@@ -1,4 +1,6 @@
 #include "fusionrt/elastic_host_memory.h"
+#include "core/elastic_working_set.h"
+#include "cuda/qwen4_prefill_policy.h"
 #include "fusionrt/nvme_page_store.h"
 #include "fusionrt/nvme_blob_store.h"
 #include "../src/models/kv_disk_cache.h"
@@ -30,6 +32,23 @@ using namespace fusionrt;
             std::exit(1);                                                                             \
         }                                                                                             \
     } while (0)
+
+static void test_canonical_prompt_scope() {
+    using namespace qwen4_prefill;
+    CHECK(aligned_checkpoint(17600) && !aligned_checkpoint(17603) && !aligned_checkpoint(0));
+    CHECK(!active && !short_rows(4));
+    {
+        const ScopedPromptMath prompt(true);
+        CHECK(active && short_rows(2) && short_rows(4) && short_rows(15));
+        CHECK(!short_rows(1) && !short_rows(16));
+        {
+            const ScopedPromptMath verify(false);
+            CHECK(!active && !short_rows(4));
+        }
+        CHECK(active);
+    }
+    CHECK(!active);
+}
 
 static void test_nvme_page_store_roundtrip() {
     const size_t page_bytes = 10000;
@@ -92,6 +111,22 @@ static void test_elastic_host_memory_reclaim() {
     auto view = io_detail::map_readonly_file(tmp, mapped_sz);
     CHECK(mapped_sz == 256 * 1024);
     CHECK(view.get()[0] == 0x5Au && view.get()[mapped_sz - 1] == 0x5Au);
+
+    CHECK(elastic_host::working_set_limit_bytes("256") == (size_t{256} << 20));
+    for (const auto* bad : {"", "0", " -2", "1 GiB", "18446744073709551616"})
+        CHECK(elastic_host::working_set_limit_bytes(bad) == 0);
+    CHECK(elastic_host::trim_registered_working_set(0).sampled_windows == 0);
+#ifdef _WIN32
+    // Touch the file-backed pages before testing a narrow, lossless trim.
+    const size_t page = 4096;
+    for (size_t i = 0; i < mapped_sz; i += page) CHECK(view.get()[i] == 0x5Au);
+    const auto narrow = elastic_host::trim_registered_working_set(1, mapped_sz);
+    CHECK(narrow.sampled_windows > 0);
+    CHECK(narrow.estimated_resident_bytes <= mapped_sz);
+    for (size_t i = 0; i < mapped_sz; i += page) CHECK(view.get()[i] == 0x5Au);
+#else
+    CHECK(elastic_host::trim_registered_working_set(1, mapped_sz).sampled_windows == 0);
+#endif
 
     const uint64_t before = elastic_host::reclaim_count();
     elastic_host::reclaim_if_pressured(/*force=*/true);
@@ -228,6 +263,25 @@ static void test_kv_disk_cache_integrity() {
     CHECK(reader.entries().size() == 1);
     const auto entry = reader.entries().front();
     CHECK(entry.tokens == tokens && entry.key == key);
+    {
+        // Use the slow bitwise IEEE reference on the actual serialized bytes.
+        // A reader/writer round trip alone could miss a format-incompatible CRC.
+        std::vector<uint8_t> bytes_on_disk(static_cast<size_t>(entry.bytes));
+        std::ifstream raw(entry.path, std::ios::binary);
+        CHECK(raw.read(reinterpret_cast<char*>(bytes_on_disk.data()), static_cast<std::streamsize>(bytes_on_disk.size())));
+        CHECK(bytes_on_disk.size() > 4);
+        const size_t payload_end = bytes_on_disk.size() - 4;
+        uint32_t crc = 0xffffffffU;
+        for (size_t i = 0; i < payload_end; ++i) {
+            crc ^= bytes_on_disk[i];
+            for (unsigned bit = 0; bit < 8; ++bit)
+                crc = (crc >> 1) ^ ((crc & 1U) ? 0xedb88320U : 0U);
+        }
+        uint32_t footer_crc = 0;
+        for (unsigned i = 0; i < 4; ++i)
+            footer_crc |= uint32_t{bytes_on_disk[payload_end + i]} << (8 * i);
+        CHECK(footer_crc == ~crc);
+    }
     std::vector<KvDiskCache::Checkpoint> decoded;
     size_t read = 0;
     CHECK(reader.read(entry, decoded, [&](auto page) {
@@ -235,6 +289,17 @@ static void test_kv_disk_cache_integrity() {
     }));
     CHECK(read == 2 && decoded.size() == 1 && decoded.front().payload == checkpoint.payload);
     CHECK(decoded.front().tail_rope.front().offset == 7);
+    {
+        std::ofstream file(entry.path, std::ios::binary | std::ios::app);
+        CHECK(file);
+        file.put(static_cast<char>(0x11));
+        CHECK(file);
+    }
+    CHECK(!reader.read(entry, decoded, [](auto) { return true; }));
+    std::filesystem::resize_file(entry.path, entry.bytes - 1);
+    CHECK(!reader.read(entry, decoded, [](auto) { return true; }));
+    CHECK(writer.write(key, tokens, bytes, 2, 8, {&checkpoint, 1}, pages));
+    CHECK(reader.read(entry, decoded, [](auto) { return true; }));
     auto wrong = entry;
     wrong.key.runtime = 43;
     CHECK(!reader.read(wrong, decoded, [](auto) { return true; }));
@@ -397,6 +462,7 @@ int main() {
         test_kv_disk_cache_integrity();
         measure_nvme_aligned_io();
         test_elastic_host_memory_reclaim();
+        test_canonical_prompt_scope();
 #ifdef FUSIONRT_ENABLE_CUDA
         test_cuda_kv_pool_nvme_tier();
         test_cuda_kv_pool_nvme_multi_batch();

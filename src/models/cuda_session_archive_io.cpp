@@ -1,4 +1,5 @@
 #include "cuda_session.h"
+#include "../cuda/qwen4_prefill_policy.h"
 #include "cuda_weights.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -121,12 +122,32 @@ KvDiskCache::Key CudaSessionManager::disk_key(bool fused) const {
     mix(static_cast<uint32_t>(c.dense.max_seq_len));
     mix(kKvPageTokens);
     mix(fused);
+    if (uses_canonical_disk_math()) mix(qwen4_prefill::kCacheRecipe);
     mix(weights_.has_native_mtp());
     mix(static_cast<uint32_t>(c.qwen4exp.qsa_block_tokens));
     mix(static_cast<uint32_t>(c.qwen4exp.indexer_key_length));
     mix(cuda_kv_page_bytes());
     if (initialized()) mix(active().ssm_bytes);
     return {model, runtime};
+}
+
+bool CudaSessionManager::uses_canonical_disk_math() const {
+    return weights_.config().qwen4exp.enabled() && qwen4_prefill::enabled();
+}
+
+const CudaSessionManager::GdnCheckpoint* CudaSessionManager::canonical_disk_checkpoint(
+    std::span<const GdnCheckpoint> entries, size_t tokens) const {
+    if (!uses_canonical_disk_math() || !kv_disk_cache_) return nullptr;
+    const GdnCheckpoint* best = nullptr;
+    for (const auto& entry : entries) {
+        if (!entry.snapshot || !entry.canonical_prompt || !qwen4_prefill::aligned_checkpoint(entry.tokens))
+            continue;
+        const auto length = static_cast<size_t>(entry.tokens);
+        if (length < kv_disk_cache_->min_tokens() || length > tokens ||
+            tokens - length >= qwen4_prefill::kCheckpointRows) continue;
+        if (!best || entry.tokens > best->tokens) best = &entry;
+    }
+    return best;
 }
 
 bool CudaSessionManager::persist_archive(CudaContext& ctx, const CudaKvPool::Table& pages,
@@ -141,6 +162,15 @@ bool CudaSessionManager::persist_archive(CudaContext& ctx, const CudaKvPool::Tab
             if (!entry.snapshot || entry.tokens <= 0 || static_cast<size_t>(entry.tokens) > tokens.size()) continue;
             if (!latest || latest->tokens < entry.tokens) latest = &entry;
             if (entry.pinned && (!anchor || anchor->tokens < entry.tokens)) anchor = &entry;
+        }
+        if (uses_canonical_disk_math()) {
+            // Only persist provably aligned prompt state. In-memory decode
+            // checkpoints are still kept independently for fast live resumes.
+            latest = canonical_disk_checkpoint(entries, tokens.size());
+            if (!latest) return false;
+            tokens = tokens.first(static_cast<size_t>(latest->tokens));
+            mtp_valid = std::min(mtp_valid, latest->tokens);
+            if (anchor && (!anchor->canonical_prompt || anchor->tokens > latest->tokens)) anchor = nullptr;
         }
         if (anchor == latest) anchor = nullptr;
         if ((needs_checkpoint() || weights_.has_native_mtp()) && !latest) return false;
@@ -221,7 +251,9 @@ std::optional<CudaSessionManager::ArchivedSlot> CudaSessionManager::load_disk_ar
             gdn->pageable_host = std::move(state.payload);
             for (const auto& tail : state.tail_rope)
                 gdn->qsa_tail_rope.push_back({tail.block, tail.offset, tail.explicit_positions != 0});
-            GdnCheckpoint checkpoint{static_cast<int>(state.tokens), std::move(gdn), state.pinned};
+            GdnCheckpoint checkpoint{static_cast<int>(state.tokens), std::move(gdn), state.pinned,
+                                     uses_canonical_disk_math() &&
+                                         qwen4_prefill::aligned_checkpoint(static_cast<int>(state.tokens))};
             if (checkpoint_complete(slot, checkpoint, false)) loaded.checkpoints.push_back(std::move(checkpoint));
         }
         if (needs_checkpoint(slot) && loaded.checkpoints.empty()) {

@@ -127,8 +127,9 @@ public:
     size_t transient_vision_reserve_bytes() const;
     void promote_cuda_expert_slabs(CudaContext&, int budgeted_tokens, std::span<CudaSparseMoELayer>);
     void save_cuda_checkpoint(CudaContext&, int tokens, const Tensor* logits, const Tensor& mtp_hidden = {},
-                              bool pinned = false);
+                              bool pinned = false, bool canonical_prompt = false);
     bool pin_checkpoint(int tokens);
+    bool is_canonical_prompt_checkpoint(int tokens) const;
     bool needs_checkpoint() const { return needs_checkpoint(active()); }
     void observe_prefix_prefill(int tokens, double ms);
     ModelMemory cache_memory() const;
@@ -167,6 +168,7 @@ private:
         int tokens;
         std::shared_ptr<GdnSnapshot> snapshot;
         bool pinned = false;
+        bool canonical_prompt = false;
     };
     struct CudaSession {
         CudaArena storage;
@@ -215,6 +217,8 @@ private:
     bool demote_archive_snapshot();
     void refresh_nvme_footprint();
     KvDiskCache::Key disk_key(bool fused) const;
+    bool uses_canonical_disk_math() const;
+    const GdnCheckpoint* canonical_disk_checkpoint(std::span<const GdnCheckpoint>, size_t tokens) const;
     bool persist_archive(CudaContext&, const CudaKvPool::Table&, std::span<const int32_t>,
                          std::span<const CudaPrefixImage>, std::span<const GdnCheckpoint>, int, bool, bool wait = false);
     std::optional<ArchivedSlot> load_disk_archive(CudaContext&, CudaSession&, const KvDiskCache::Entry&, int);

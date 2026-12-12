@@ -6,6 +6,7 @@
 #include <bit>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <fstream>
@@ -43,7 +44,7 @@ constexpr std::array<uint32_t, 256> make_crc_table() {
     return t;
 }
 constexpr auto make_crc_slices() {
-    std::array<std::array<uint32_t, 256>, 8> t{};
+    std::array<std::array<uint32_t, 256>, 16> t{};
     t[0] = make_crc_table();
     for (size_t i = 1; i < t.size(); ++i)
         for (size_t j = 0; j < t[i].size(); ++j) {
@@ -57,12 +58,22 @@ struct Checksum {
     uint32_t state = 0xffffffffU;
     void add(std::span<const uint8_t> bytes) noexcept {
         size_t i = 0;
-        for (; bytes.size() - i >= 8; i += 8) {
-            const uint32_t x = state ^ uint32_t{bytes[i]} ^ (uint32_t{bytes[i+1]} << 8) ^
-                (uint32_t{bytes[i+2]} << 16) ^ (uint32_t{bytes[i+3]} << 24);
-            state = kCrc[7][x & 255U] ^ kCrc[6][(x >> 8) & 255U] ^ kCrc[5][(x >> 16) & 255U] ^
-                kCrc[4][x >> 24] ^ kCrc[3][bytes[i+4]] ^ kCrc[2][bytes[i+5]] ^
-                kCrc[1][bytes[i+6]] ^ kCrc[0][bytes[i+7]];
+        // Slice-by-16 keeps the stored IEEE CRC identical while halving
+        // the dependency chain on large persisted checkpoint payloads.
+        constexpr auto width = kCrc.size();
+        for (; bytes.size() - i >= width; i += width) {
+            uint32_t word;
+            if constexpr (std::endian::native == std::endian::little) {
+                std::memcpy(&word, bytes.data() + i, sizeof(word));
+            } else {
+                word = uint32_t{bytes[i]} | (uint32_t{bytes[i+1]} << 8) |
+                    (uint32_t{bytes[i+2]} << 16) | (uint32_t{bytes[i+3]} << 24);
+            }
+            const uint32_t x = state ^ word;
+            state = kCrc[15][x & 255U] ^ kCrc[14][(x >> 8) & 255U] ^
+                kCrc[13][(x >> 16) & 255U] ^ kCrc[12][x >> 24];
+            for (size_t byte = 4; byte < width; ++byte)
+                state ^= kCrc[width - 1 - byte][bytes[i + byte]];
         }
         for (; i < bytes.size(); ++i) state = kCrc[0][(state ^ bytes[i]) & 255U] ^ (state >> 8);
     }
@@ -408,10 +419,37 @@ bool KvDiskCache::write(Key key, std::span<const int32_t> tokens, uint64_t page_
 }
 
 bool KvDiskCache::read(const Entry& entry, std::vector<Checkpoint>& checkpoints, const ConsumePage& consume) const {
+#ifdef _WIN32
+    // Windows reads the packed checkpoints and pages in order. Hint at
+    // sequential access while allowing an atomic cache replacement or eviction.
+    struct SequentialRead {
+        HANDLE file;
+        ~SequentialRead() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
+    } f{CreateFileW(entry.path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
+    if (f.file == INVALID_HANDLE_VALUE) return false;
+    const auto read_raw = [&](std::span<uint8_t> b) {
+        while (!b.empty()) {
+            const auto count = static_cast<DWORD>(std::min<size_t>(b.size(), 16ULL << 20));
+            DWORD got = 0;
+            if (!ReadFile(f.file, b.data(), count, &got, nullptr) || !got) return false;
+            b = b.subspan(got);
+        }
+        return true;
+    };
+    const auto eof = [&] {
+        uint8_t extra;
+        DWORD got = 0;
+        return ReadFile(f.file, &extra, 1, &got, nullptr) && got == 0;
+    };
+#else
     std::ifstream f(entry.path, std::ios::binary);
+    const auto read_raw = [&](std::span<uint8_t> b) { return read_exact(f, b); };
+    const auto eof = [&] { return f.peek() == std::char_traits<char>::eof(); };
+#endif
     Checksum sum;
     auto read = [&](std::span<uint8_t> b) {
-        if (!read_exact(f, b)) return false;
+        if (!read_raw(b)) return false;
         sum.add(b);
         return true;
     };
@@ -462,7 +500,7 @@ bool KvDiskCache::read(const Entry& entry, std::vector<Checkpoint>& checkpoints,
     for (uint32_t i = 0; i < h.pages; ++i) if (!read(page) || !consume(page)) return false;
     std::array<uint8_t, kFooter.size()> footer{};
     std::array<uint8_t, 4> crc{};
-    if (!read(footer) || footer != kFooter || !read_exact(f, crc) || f.peek() != std::char_traits<char>::eof()) return false;
+    if (!read(footer) || footer != kFooter || !read_raw(crc) || !eof()) return false;
     std::span<const uint8_t> c(crc);
     if (sum.value() != take<uint32_t>(c)) return false;
     checkpoints = std::move(candidate);

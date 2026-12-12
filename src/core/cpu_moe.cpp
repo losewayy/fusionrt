@@ -1312,16 +1312,25 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
         }
         return cold;
     }
-    if (rows > 1 && batched_gate && batched_down && cold <= 64 && workers && workers->count() > 1) {
-        // Single pool wakeup for small verify batches (M=2..8): pipeline each
-        // expert tile directly from gate/up -> activation quantize -> contiguous
-        // down rows so workers stream one expert matrix at a time instead of
-        // bouncing across every expert every 8 output channels.
+    constexpr int kPipelinedMappedMaxRows = 64;
+    constexpr int kPipelinedMappedMaxRoutes = 512;
+    constexpr size_t kPipelinedMappedDotLimit = size_t{8} << 20;
+    // Short resumed prompts can have hundreds of CPU routes. If each worker
+    // can own a whole mapped expert tile, keep that tile's weights local through
+    // gate/up, activation quantization, and down projection. Keep the striped
+    // path for large buffers, and preserve the original router-order reduction.
+    const bool pipeline_mapped_tail = workers && mapped_batched && mapped.down_chunk &&
+        hidden > 0 && inter > 0 && inter <= 16384 && rows <= kPipelinedMappedMaxRows &&
+        cold <= kPipelinedMappedMaxRoutes &&
+        static_cast<size_t>(cold) <= kPipelinedMappedDotLimit / sizeof(float) / static_cast<size_t>(hidden) &&
+        scratch.tiles.size() > static_cast<size_t>(workers->count());
+    if (rows > 1 && batched_gate && batched_down && workers && workers->count() > 1 &&
+        (cold <= 64 || pipeline_mapped_tail)) {
         const int num_tiles = static_cast<int>(scratch.tiles.size()) - 1;
         const int nw = workers->count();
         // Schedule heaviest multi-token cold experts first (longest-processing-time-first)
         // to eliminate tail stragglers on both the whole-expert and coarse-split paths.
-        std::array<int, 64> tile_order{};
+        std::array<int, kPipelinedMappedMaxRoutes> tile_order{};
         for (int ti = 0; ti < num_tiles; ++ti) tile_order[static_cast<size_t>(ti)] = ti;
         std::sort(tile_order.begin(), tile_order.begin() + num_tiles, [&](int a, int b) {
             const int ca = scratch.tiles[a + 1] - scratch.tiles[a];

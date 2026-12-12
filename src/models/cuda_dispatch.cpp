@@ -1,4 +1,5 @@
 #include "cuda_ir.h"
+#include "../cuda/qwen4_prefill_policy.h"
 #include "cuda_profile.h"
 #include "cuda_moe_pool.h"
 #include "cuda_moe_prefetch.h"
@@ -890,6 +891,24 @@ void route_moe(CudaContext& ctx, const CudaSparseMoELayer& layer, const Tensor& 
     const auto stream = ctx.stream();
     const auto& cfg = layer.cfg;
     const int E = cfg.num_experts, K = cfg.top_k;
+    if (qwen4_prefill::short_rows(rows)) {
+        // Short prompt rows use the same tensor router as wider prefill batches.
+        constexpr int padded_rows = 16;
+        const int H = cfg.hidden_size;
+        auto rewind = ctx.scratch_arena().scoped_rewind();
+        const auto pin = cuda_scratch(ctx, {padded_rows, H});
+        auto plog = cuda_scratch(ctx, {padded_rows, E});
+        auto pidx = cuda_scratch(ctx, {padded_rows, K}, DType::I32);
+        auto pw = cuda_scratch(ctx, {padded_rows, K});
+        const size_t row_bytes = static_cast<size_t>(H)*sizeof(float);
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(pin.ptr(), input.ptr(), rows*row_bytes, cudaMemcpyDeviceToDevice, stream));
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(pin.ptr<float>() + rows*H, 0, (padded_rows-rows)*row_bytes, stream));
+        route_moe(ctx, layer, pin, plog, pidx, pw, padded_rows, coreset_top_p);
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(logits.ptr(), plog.ptr(), logits.nbytes(), cudaMemcpyDeviceToDevice, stream));
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(indices.ptr(), pidx.ptr(), indices.nbytes(), cudaMemcpyDeviceToDevice, stream));
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(weights.ptr(), pw.ptr(), weights.nbytes(), cudaMemcpyDeviceToDevice, stream));
+        return;
+    }
     auto* ids = indices.ptr<int32_t>();
     auto* probs = weights.ptr<float>();
     if (coreset_top_p == 0.0f && cfg.expert_groups_used >= cfg.expert_groups &&
@@ -926,6 +945,21 @@ void run_shared_expert(CudaContext& ctx, const CudaSparseMoELayer& layer, const 
     auto scratch = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const int H = layer.cfg.hidden_size, width = layer.cfg.shared_intermediate_size;
+    if (qwen4_prefill::short_rows(rows) && !staging) {
+        constexpr int padded_rows = 16;
+        const auto pin = cuda_scratch(ctx, {padded_rows, H});
+        auto pout = cuda_scratch(ctx, {padded_rows, H});
+        const size_t bytes = static_cast<size_t>(rows) * H * sizeof(float);
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(pin.ptr(), 0, pin.nbytes(), stream));
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(pin.ptr(), input.ptr(), bytes, cudaMemcpyDeviceToDevice, stream));
+        if (accumulate) {
+            FUSIONRT_CUDA_CHECK(cudaMemsetAsync(pout.ptr(), 0, pout.nbytes(), stream));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(pout.ptr(), output.ptr(), bytes, cudaMemcpyDeviceToDevice, stream));
+        }
+        run_shared_expert(ctx, layer, pin, pout, padded_rows, use_fused, accumulate, nullptr);
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(output.ptr(), pout.ptr(), bytes, cudaMemcpyDeviceToDevice, stream));
+        return;
+    }
     const size_t gate_bytes = static_cast<size_t>(rows) * 2 * width * sizeof(float);
     Tensor sh_gu = staging && staging->data && gate_bytes <= staging->nbytes()
         ? Tensor::make_contiguous({rows, 2 * width}, DType::F32, Backend::CUDA, staging->data)
@@ -1185,7 +1219,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     const cuda_ops::MoeProjectionScales projection_scales{gate_scale.ptr<float>(), up_scale.ptr<float>()};
     auto* shared_prefill = pool ? pool->shared_prefill : nullptr;
     const bool native_fp4 = cuda_ops::native_fp4_moe(gpu_gate_up_w.dtype);
-    const bool group_hot = allow_grouped && use_fused && (M >= batch_min || (shared_prefill && native_fp4)) &&
+    const bool group_hot = allow_grouped && use_fused && (M >= batch_min || qwen4_prefill::short_rows(M) || (shared_prefill && native_fp4)) &&
         H % 32 == 0 && I % 32 == 0 && ((!projection_scales.gate && !projection_scales.up) ||
             (gpu_gate_up_w.dtype == DType::NVFP4 && native_fp4));
     bool allow_device_grouping = group_hot && (!capturing || device_routing);
@@ -1349,7 +1383,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     if (dp_layer) FUSIONRT_CUDA_CHECK(cudaEventRecord(dp_layer->moe_router, stream));
     // Fork shared_expert AFTER route_moe + async_ring doorbell so CPU workers wake immediately.
     Tensor sh_async_out;
-    const bool shared_async = cfg.has_shared_expert && gpu_E > 0 && use_fused && !moe_subprof &&
+    const bool shared_async = !qwen4_prefill::short_rows(M) && cfg.has_shared_expert && gpu_E > 0 && use_fused && !moe_subprof &&
         M >= 1 && M <= 8 && !observed && !timing &&
         launch_shared_expert_async(ctx, *this, x_norm, sh_async_out, M, stream, ctx.aux_stream());
     if (moe_subprof) {

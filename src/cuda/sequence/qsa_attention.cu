@@ -1,4 +1,5 @@
 #include "qsa_attention.h"
+#include "../qwen4_prefill_policy.h"
 #include "../cuda_common.cuh"
 #include "attention_common.cuh"
 #include "attention_mma.cuh"
@@ -1331,6 +1332,7 @@ int qsa_sparse_gqa_splits(int M, int kv_heads, int top_k, int head_dim, int q_he
     const int max_slots = top_k * kQsaBlockTokens + kQsaBlockTokens;
     const int n_tiles = (max_slots + kQsaSparseChunkCells - 1) / kQsaSparseChunkCells;
     if (n_tiles <= 1) return 1;
+    if (qwen4_prefill::active) return 1;
     const int target_ctas = (M == 1) ? 96 : (M <= 8 ? 192 : 64);
     const int max_splits = std::max(1, target_ctas / std::max(1, M * kv_heads));
     return std::clamp(n_tiles, 1, max_splits);

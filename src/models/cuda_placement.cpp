@@ -200,9 +200,8 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     auto available = effective - std::min(effective, runtime_reserve);
     // 4-class budget split: the global expert arena keeps an explicit VRAM
     // reserve outside the expert pool so swap staging and graph growth never
-    // fight resident experts. Only partial offload pays it, and the reserve is
-    // capped at 5% of the budget so a tiny device cannot be starved by the
-    // default 400 MiB.
+    // fight resident experts. Only partial offload pays it. Keep the automatic
+    // cap on small devices while allowing an explicit reserve to leave more headroom.
     const char* disable_vmm_env = std::getenv("FUSIONRT_DISABLE_VMM_MOE");
     const bool vmm_supported = (!disable_vmm_env || disable_vmm_env[0] != '1') &&
         VmmElasticKv::is_supported(ctx.info().device_id);
@@ -227,8 +226,8 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         const size_t mtp_extra = raw.layers.size() > static_cast<size_t>(raw.cfg.num_layers)
             ? (memory.uses_wddm ? (size_t{192} << 20) : (size_t{128} << 20))
             : 0;
-        const size_t cap_div = memory.uses_wddm ? 6 : 8;
-        const size_t reserve = std::min(wddm_base + mtp_extra, available / cap_div);
+        const size_t reserve = cuda_moe_arena_reserve(available, wddm_base, mtp_extra,
+                                                       memory.uses_wddm, default_reserve);
         effective -= reserve;
         available -= reserve;
         std::clog << "MoE global arena vram_reserve_bytes=" << reserve << '\n';

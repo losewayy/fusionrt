@@ -16,6 +16,16 @@
 
 namespace fusionrt {
 
+// Keep the historical automatic limit on small devices. An explicit reserve
+// can leave more headroom than automatic placement, but cannot consume over half.
+constexpr size_t cuda_moe_arena_reserve(size_t available, size_t requested, size_t mtp_extra,
+                                         bool uses_wddm, bool automatic) noexcept {
+    const size_t divisor = automatic ? (uses_wddm ? 6 : 8) : 2;
+    const size_t limit = available / divisor;
+    const size_t base = std::min(requested, limit);
+    return base + std::min(mtp_extra, limit - base);
+}
+
 struct CudaMoeDeviceBudget {
     bool fits = false;
     size_t expert_bytes = 0;

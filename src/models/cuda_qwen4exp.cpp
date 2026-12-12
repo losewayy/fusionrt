@@ -1,4 +1,5 @@
 #include "cuda_qwen4exp.h"
+#include "../cuda/qwen4_prefill_policy.h"
 #include "cuda_trunk_policy.h"
 #include "draft_provider.h"
 #include "cuda_dispatch.h"
@@ -166,8 +167,9 @@ void run_hc_mix(CudaContext& ctx, float* res_hc,
     const int hc_dim = hc * H;
     const auto& down = w_down_inject.data ? w_down_inject : w_down;
     const bool combined = w_down_inject.data && inject_out;
-    const bool decode_small = M >= 1 && M <= 8;
-    const bool prefill = !verify && M >= std::max(16, ctx.mmq_crossover_m());
+    const bool canonical_small = !verify && qwen4_prefill::short_rows(M);
+    const bool decode_small = M >= 1 && M <= 8 && !canonical_small;
+    const bool prefill = canonical_small || (!verify && M >= std::max(16, ctx.mmq_crossover_m()));
     if (path == HcMixPath::Trunk && use_fused && ctx.info().sm_major >= 8 &&
         (decode_small || prefill) && hc == 4 && H % 64 == 0 && hc_lr == 256 &&
         down.dtype == DType::Q8_A && w_up.dtype == DType::Q8_A &&
@@ -271,7 +273,25 @@ void run_qwen4_ple(CudaContext& ctx, const CudaQwen4ExpLayer& q4l, const Qwen4Ex
         {&q4l.ple_key, key_raw.ptr<float>()},
         {&q4l.ple_value, val.ptr<float>()},
     }};
-    if (!dispatch_shared_q8_1_linears(ctx, ple_emb.ptr<float>(), M, ple_in_dim, ple_targets, use_fused, verify)) {
+    if (!verify && qwen4_prefill::short_rows(M)) {
+        // Padding stateless dense projections only; live recurrence sees exactly M.
+        constexpr int padded = 16;
+        auto p_ple = cuda_scratch(ctx, {padded, ple_in_dim});
+        auto p_key = cuda_scratch(ctx, {padded, hc_dim});
+        auto p_val = cuda_scratch(ctx, {padded, H});
+        const auto bytes = static_cast<size_t>(M) * ple_in_dim * sizeof(float);
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(p_ple.ptr(), 0, p_ple.nbytes(), stream));
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(p_ple.ptr(), ple_emb.ptr(), bytes, cudaMemcpyDeviceToDevice, stream));
+        const std::array<SharedLinearTarget,2> padded_targets{{
+            {&q4l.ple_key, p_key.ptr<float>()}, {&q4l.ple_value, p_val.ptr<float>()}
+        }};
+        if (!dispatch_shared_q8_1_linears(ctx, p_ple.ptr<float>(), padded, ple_in_dim, padded_targets, use_fused, verify)) {
+            dispatch_linear(ctx, p_ple.ptr<float>(), q4l.ple_key, p_key.ptr<float>(), padded, hc_dim, ple_in_dim, use_fused, verify);
+            dispatch_linear(ctx, p_ple.ptr<float>(), q4l.ple_value, p_val.ptr<float>(), padded, H, ple_in_dim, use_fused, verify);
+        }
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(key_raw.ptr(), p_key.ptr(), key_raw.nbytes(), cudaMemcpyDeviceToDevice, stream));
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(val.ptr(), p_val.ptr(), val.nbytes(), cudaMemcpyDeviceToDevice, stream));
+    } else if (!dispatch_shared_q8_1_linears(ctx, ple_emb.ptr<float>(), M, ple_in_dim, ple_targets, use_fused, verify)) {
         dispatch_linear(ctx, ple_emb.ptr<float>(), q4l.ple_key, key_raw.ptr<float>(), M, hc_dim, ple_in_dim, use_fused, verify);
         dispatch_linear(ctx, ple_emb.ptr<float>(), q4l.ple_value, val.ptr<float>(), M, H, ple_in_dim, use_fused, verify);
     }
@@ -450,6 +470,16 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
     const int max_q_pos = start_pos + M - 1;
     const bool use_sparse = has_indexer && block_tokens > 0 && q4.qsa_top_k > 0 &&
                             (max_q_pos / block_tokens) > q4.qsa_top_k;
+    const bool pad_qsa = !verify && qwen4_prefill::short_rows(M);
+    const int proj_rows = pad_qsa ? 16 : M;
+    const float* proj_in = attn_in;
+    if (pad_qsa) {
+        const auto in = cuda_scratch(ctx, {proj_rows, H});
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(in.ptr(), 0, in.nbytes(), stream));
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(in.ptr(), attn_in, static_cast<size_t>(M)*H*sizeof(float),
+                                            cudaMemcpyDeviceToDevice, stream));
+        proj_in = in.ptr<float>();
+    }
     const int q_proj_rows = c.gated_q_attn ? 2 * q_dim : q_dim;
     const int total_qkv = q_proj_rows + 2 * kv_dim;
     const bool packed_qkv_ok = L.projection_packs[0].data && L.projection_packs[0].shape[0] == total_qkv;
@@ -460,21 +490,21 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
     int q_stride = q_proj_rows, k_stride = kv_dim, v_stride = kv_dim;
 
     if (packed_qkv_ok) {
-        packed_qkv = cuda_scratch(ctx, {M, total_qkv});
+        packed_qkv = cuda_scratch(ctx, {proj_rows, total_qkv});
         q_full_p = packed_qkv.ptr<float>();
         k_p = q_full_p + q_proj_rows;
         v_p = k_p + kv_dim;
         q_stride = k_stride = v_stride = total_qkv;
     } else {
-        q_full_t = cuda_scratch(ctx, {M, q_proj_rows});
-        k_t = cuda_scratch(ctx, {M, kv_dim});
-        v_t = cuda_scratch(ctx, {M, kv_dim});
+        q_full_t = cuda_scratch(ctx, {proj_rows, q_proj_rows});
+        k_t = cuda_scratch(ctx, {proj_rows, kv_dim});
+        v_t = cuda_scratch(ctx, {proj_rows, kv_dim});
         q_full_p = q_full_t.ptr<float>();
         k_p = k_t.ptr<float>();
         v_p = v_t.ptr<float>();
     }
-    if (has_indexer) k_idx_raw = cuda_scratch(ctx, {M, idx_d});
-    if (use_sparse) q_idx = cuda_scratch(ctx, {M, idx_h * idx_d});
+    if (has_indexer) k_idx_raw = cuda_scratch(ctx, {proj_rows, idx_d});
+    if (use_sparse) q_idx = cuda_scratch(ctx, {proj_rows, idx_h * idx_d});
 
     std::array<SharedLinearTarget, 5> qsa_targets{};
     size_t qsa_target_count = 0;
@@ -490,18 +520,18 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
     bool shared_qsa_ok = false;
     pp_inner_time(g_pp_inner.qsa_proj, stream, [&]() {
         shared_qsa_ok = dispatch_shared_q8_1_linears(
-            ctx, attn_in, M, H, std::span<const SharedLinearTarget>(qsa_targets.data(), qsa_target_count),
+            ctx, proj_in, proj_rows, H, std::span<const SharedLinearTarget>(qsa_targets.data(), qsa_target_count),
             use_fused, verify);
         if (!shared_qsa_ok) {
             if (has_indexer) {
-                dispatch_linear(ctx, attn_in, q4l.indexer_k_proj, k_idx_raw.ptr<float>(), M, idx_d, H, use_fused, verify);
+                dispatch_linear(ctx, proj_in, q4l.indexer_k_proj, k_idx_raw.ptr<float>(), proj_rows, idx_d, H, use_fused, verify);
             }
             if (packed_qkv_ok) {
-                dispatch_linear(ctx, attn_in, L.projection_packs[0], packed_qkv.ptr<float>(), M, total_qkv, H, use_fused, verify);
+                dispatch_linear(ctx, proj_in, L.projection_packs[0], packed_qkv.ptr<float>(), proj_rows, total_qkv, H, use_fused, verify);
             } else {
-                dispatch_linear(ctx, attn_in, L.q_proj, q_full_p, M, q_proj_rows, H, use_fused, verify);
-                dispatch_linear(ctx, attn_in, L.k_proj, k_p, M, kv_dim, H, use_fused, verify);
-                dispatch_linear(ctx, attn_in, L.v_proj, v_p, M, kv_dim, H, use_fused, verify);
+                dispatch_linear(ctx, proj_in, L.q_proj, q_full_p, proj_rows, q_proj_rows, H, use_fused, verify);
+                dispatch_linear(ctx, proj_in, L.k_proj, k_p, proj_rows, kv_dim, H, use_fused, verify);
+                dispatch_linear(ctx, proj_in, L.v_proj, v_p, proj_rows, kv_dim, H, use_fused, verify);
             }
         }
     });
@@ -557,7 +587,7 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
         auto topk_blocks = cuda_scratch(ctx, {M, q4.qsa_top_k}, DType::I32);
         pp_inner_time(g_pp_inner.qsa_idx, stream, [&]() {
             if (!shared_qsa_ok) {
-                dispatch_linear(ctx, attn_in, q4l.indexer_q_proj, q_idx.ptr<float>(), M, idx_h * idx_d, H, use_fused, verify);
+                dispatch_linear(ctx, proj_in, q4l.indexer_q_proj, q_idx.ptr<float>(), proj_rows, idx_h * idx_d, H, use_fused, verify);
             }
             cuda_ops::qsa_norm_rope_q_f32(q_idx.ptr<float>(), q4l.indexer_q_norm.ptr<float>(),
                                           M, idx_h, idx_d, rot_dim, c.rms_norm_eps, c.rope_theta, start_pos, stream,
@@ -576,7 +606,7 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
             if (split_floats > 0) {
                 split_scratch = cuda_scratch(ctx, {static_cast<int64_t>(split_floats)});
             }
-            const bool dequant_f16 = !qsa_graph && M >= 64 && kv_state.pages != nullptr &&
+            const bool dequant_f16 = !qwen4_prefill::active && !qsa_graph && M >= 64 && kv_state.pages != nullptr &&
                 (hd == 128 || hd == 256) &&
                 (kv_state.dtype == DType::TQ3 || kv_state.dtype == DType::K8V4 ||
                  kv_state.dtype == DType::K4V4 || kv_state.dtype == DType::Q8_0);
@@ -640,7 +670,18 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
     }
 
     pp_inner_time(g_pp_inner.qsa_out, stream, [&]() {
-        dispatch_linear(ctx, attn_raw.ptr<float>(), L.o_proj, attn_out, M, H, q_dim, use_fused, verify);
+        if (pad_qsa) {
+            auto p_input = cuda_scratch(ctx, {proj_rows, q_dim});
+            auto p_output = cuda_scratch(ctx, {proj_rows, H});
+            FUSIONRT_CUDA_CHECK(cudaMemsetAsync(p_input.ptr(), 0, p_input.nbytes(), stream));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(p_input.ptr(), attn_raw.ptr(), attn_raw.nbytes(),
+                                                cudaMemcpyDeviceToDevice, stream));
+            dispatch_linear(ctx, p_input.ptr<float>(), L.o_proj, p_output.ptr<float>(), proj_rows, H, q_dim, use_fused, verify);
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(attn_out, p_output.ptr(), static_cast<size_t>(M)*H*sizeof(float),
+                                                cudaMemcpyDeviceToDevice, stream));
+        } else {
+            dispatch_linear(ctx, attn_raw.ptr<float>(), L.o_proj, attn_out, M, H, q_dim, use_fused, verify);
+        }
     });
 }
 
@@ -745,6 +786,7 @@ void execute_qwen4exp_trunk_cuda(
     const CudaSessionManager* verify_sessions, int verify_kv_end,
     const int32_t* mrope_positions, int rope_offset,
     const DraftObservation* draft_observation) {
+    const qwen4_prefill::ScopedPromptMath canonical(!verify && !q4_replay && M >= 2 && qwen4_prefill::enabled());
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const auto& cfg = weights.config();
