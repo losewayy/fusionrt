@@ -37,6 +37,14 @@ bool CudaReviewTestAccess::has_archive(FusionModel& model, const std::vector<int
     });
 }
 
+bool CudaReviewTestAccess::demote_archive(FusionModel& model) {
+    const auto& manager = *model.sessions_;
+    return model.sessions_->demote_archive_snapshot() &&
+        std::ranges::any_of(manager.archived_slots_, [](const auto& archive) {
+            return std::ranges::any_of(archive.checkpoints, [](const auto& c) { return c.snapshot->on_nvme(); });
+        });
+}
+
 void CudaReviewTestAccess::reject_incomplete_qwen4_checkpoint(
     CudaContext& ctx, FusionModel& model, const std::vector<int32_t>& prefix,
     std::span<const InputEmbedding> embeds) {
@@ -1043,6 +1051,76 @@ void test_cuda_session_slots() {
             if (CudaReviewTestAccess::has_archive(model, std::vector<int32_t>(1100, 3)) ||
                 !CudaReviewTestAccess::has_archive(model, std::vector<int32_t>(1100, 4)))
                 throw std::runtime_error("CUDA archive did not evict the least recently used entry");
+        }
+        {
+            const auto root = std::filesystem::temp_directory_path() /
+                ("fusionrt-session-cache-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+            const auto persistent = root / "persistent";
+            const auto temporary = root / "temporary";
+            auto archive_cfg = long_hybrid;
+            constexpr auto seed = 215;
+            ctx.set_kv_dtype(DType::F32);
+            constexpr size_t mib = 1 << 20;
+            std::vector<int32_t> a(1100, 3), short_turn(200, 9), again, reference;
+            int cached = 0, expected = 0;
+            {
+                auto weights = ctx.weight_arena().scoped_rewind();
+                FusionModel model(archive_cfg);
+                model.configure_kv_disk_cache(persistent, 64 * mib, 1024);
+                model.configure_nvme_kv(32 * mib, temporary);
+                model.enable_secondary_cache_slot(true);
+                model.init_synthetic(ctx, seed);
+                model.set_kv_host_budget_bytes(16 * mib);
+                CudaReviewTestAccess::checkpoint_reserve_override(model) = std::numeric_limits<size_t>::max() / 2;
+                again = turn(model, a, 2);
+                again.pop_back();
+                expected = static_cast<int>(again.size());
+                again.push_back(11);
+                turn(model, short_turn, 1);
+                if (!CudaReviewTestAccess::demote_archive(model))
+                    throw std::runtime_error("Archive recurrent checkpoint did not reach NVMe");
+                reference = turn(model, again, 2, &cached);
+                if (cached != expected) throw std::runtime_error("NVMe recurrent checkpoint did not restore");
+                model.reset_kv_and_state(ctx);
+                if (reference != turn(model, again, 2, nullptr, false))
+                    throw std::runtime_error("NVMe recurrent checkpoint changed greedy tokens");
+            }
+            const auto replay = [&](const HybridModelConfig& config, uint64_t new_seed, DType dtype) {
+                auto weights = ctx.weight_arena().scoped_rewind();
+                ctx.set_kv_dtype(dtype);
+                FusionModel model(config);
+                model.configure_kv_disk_cache(persistent, 64 * mib, 1024);
+                model.init_synthetic(ctx, new_seed);
+                return turn(model, again, 2, &cached);
+            };
+            const auto dtype = DType::F32;
+            const auto resumed = replay(archive_cfg, seed, dtype);
+            if (cached != expected || resumed != reference)
+                throw std::runtime_error("Restarted disk-cache tokens differ from cold generation");
+            auto modified = archive_cfg;
+            modified.dense.max_seq_len += 128;
+            replay(modified, seed, dtype);
+            if (cached) throw std::runtime_error("Disk cache accepted changed runtime context");
+            replay(archive_cfg, seed + 1, dtype);
+            if (cached) throw std::runtime_error("Disk cache accepted changed model fingerprint");
+            const auto alternate = dtype == DType::F16 ? DType::F32 : DType::F16;
+            replay(archive_cfg, seed, alternate);
+            if (cached) throw std::runtime_error("Disk cache accepted changed KV dtype");
+            for (const auto& item : std::filesystem::directory_iterator(persistent)) {
+                if (item.path().extension() != ".frtkv") continue;
+                std::fstream corrupt(item.path(), std::ios::binary | std::ios::in | std::ios::out);
+                corrupt.seekg(-5, std::ios::end);
+                char b = 0;
+                corrupt.get(b);
+                corrupt.seekp(-5, std::ios::end);
+                corrupt.put(static_cast<char>(static_cast<unsigned char>(b) ^ 1U));
+            }
+            const auto fallback = replay(archive_cfg, seed, dtype);
+            if (cached || fallback != reference) throw std::runtime_error("Corrupted disk cache did not recompute");
+            for (const auto& item : std::filesystem::directory_iterator(persistent)) std::filesystem::remove(item.path());
+            std::filesystem::remove(persistent);
+            std::filesystem::remove(temporary);
+            std::filesystem::remove(root);
         }
         std::cout << "  [PASS] Secondary cache slot + Host KV spill protects main >=1024-token cache across divergent requests\n";
     }

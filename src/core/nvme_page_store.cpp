@@ -99,6 +99,11 @@ size_t NvmePageStore::active_bytes() const noexcept {
     return active_pages_ * page_bytes_;
 }
 
+size_t NvmePageStore::extent_bytes() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return static_cast<size_t>(next_slot_) * aligned_page_bytes_;
+}
+
 bool NvmePageStore::has_capacity_for(size_t extra_pages) const noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     return capacity_locked(extra_pages);

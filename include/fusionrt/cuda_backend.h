@@ -472,6 +472,12 @@ public:
     size_t demote_host_pages_to_nvme(size_t max_pages = ~size_t{0});
     int spilled_pages(const Table&, int tokens) const;
     int nvme_spilled_pages(const Table&, int tokens) const;
+    size_t nvme_auxiliary_capacity() const;
+    void set_nvme_auxiliary_bytes(size_t);
+    bool export_pages(CudaContext&, const Table&, int tokens,
+                      const std::function<bool(std::span<const uint8_t>)>&);
+    bool import_pages(CudaContext&, std::span<const CudaKvView>, Table&, int tokens,
+                      const std::function<bool(const std::function<bool(std::span<const uint8_t>)>&)>&);
     size_t pending_growth_bytes(const Table&, int first_write, int tokens) const;
 
 private:
@@ -524,6 +530,7 @@ private:
     int host_free_ = -1;
     std::unique_ptr<NvmePageStore> nvme_store_;
     std::filesystem::path nvme_dir_;
+    size_t nvme_auxiliary_bytes_ = 0;
     std::array<PinnedPage, 2> nvme_staging_{
         PinnedPage{nullptr, cuda_host_free}, PinnedPage{nullptr, cuda_host_free}};
     size_t nvme_batch_pages_ = 0;

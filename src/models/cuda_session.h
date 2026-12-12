@@ -4,6 +4,8 @@
 #include <memory>
 #include "fusionrt/model_types.h"
 #include "cuda_prefix.h"
+#include "kv_disk_cache.h"
+#include "fusionrt/nvme_blob_store.h"
 #include "../cuda/vmm_elastic_kv.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -66,6 +68,10 @@ public:
         requested_kv_budget_ = bytes;
     }
     void configure_nvme_kv(std::optional<size_t>, std::filesystem::path);
+    void configure_kv_disk_cache(std::filesystem::path, uint64_t budget, unsigned min_tokens);
+    void identify_kv_model(const std::filesystem::path& path);
+    void identify_kv_synthetic(uint64_t seed);
+    void flush_kv_disk_cache(CudaContext&);
     void set_kv_host_budget_bytes(size_t bytes) { cuda_kv_pool_.set_kv_host_budget_bytes(bytes); }
     void enable_adaptive_host_budget(bool enabled) { adaptive_host_budget_ = enabled; }
     void set_gdn_state_dtype(DType dtype) {
@@ -142,6 +148,9 @@ private:
         std::unique_ptr<uint8_t, decltype(&cudaFree)> data{nullptr, cudaFree};
         std::unique_ptr<uint8_t, decltype(&cuda_host_free)> pinned_host{nullptr, cuda_host_free};
         std::vector<uint8_t> pageable_host;
+        std::shared_ptr<const NvmeBlobStore::Blob> nvme_blob;
+        int64_t nvme_blob_id = -1;
+        bool on_nvme() const { return nvme_blob != nullptr && nvme_blob_id >= 0; }
         size_t ssm_bytes = 0;
         size_t logits_bytes = 0;
         size_t mtp_hidden_bytes = 0;
@@ -196,7 +205,19 @@ private:
     size_t qsa_checkpoint_layers(const CudaSession&, bool include_mtp) const;
     size_t qsa_checkpoint_bytes(const CudaSession&, int tokens, size_t layers) const;
     bool checkpoint_complete(const CudaSession&, const GdnCheckpoint&, bool require_mtp) const;
-    void restore_checkpoint_state(CudaContext&, CudaSession&, const GdnCheckpoint&) const;
+    void restore_checkpoint_state(CudaContext&, CudaSession&, const GdnCheckpoint&, const uint8_t* host_override = nullptr) const;
+    struct SnapshotStage {
+        std::unique_ptr<uint8_t, decltype(&cuda_host_free)> pinned{nullptr, cuda_host_free};
+        std::vector<uint8_t> pageable;
+        bool read(const GdnSnapshot&);
+        const uint8_t* bytes() const { return pinned ? pinned.get() : pageable.empty() ? nullptr : pageable.data(); }
+    };
+    bool demote_archive_snapshot();
+    void refresh_nvme_footprint();
+    KvDiskCache::Key disk_key(bool fused) const;
+    bool persist_archive(CudaContext&, const CudaKvPool::Table&, std::span<const int32_t>,
+                         std::span<const CudaPrefixImage>, std::span<const GdnCheckpoint>, int, bool, bool wait = false);
+    std::optional<ArchivedSlot> load_disk_archive(CudaContext&, CudaSession&, const KvDiskCache::Entry&, int);
     void rebuild_prefix_history(CudaSession&, std::span<const int32_t>, std::span<const CudaPrefixImage>) const;
     uint8_t* allocate_host_checkpoint(GdnSnapshot&, const CudaSession* saving_slot);
     void clear_archived_slot();
@@ -222,6 +243,9 @@ private:
     double prefix_prefill_ms_per_token_ = 0;
     size_t requested_kv_budget_ = 0;
     std::optional<size_t> nvme_kv_override_;
+    std::unique_ptr<NvmeBlobStore> nvme_blobs_;
+    std::unique_ptr<KvDiskCache> kv_disk_cache_;
+    uint64_t model_disk_identity_ = 0;
     size_t host_checkpoint_budget_bytes_ = size_t{2} << 30;
     size_t host_pinned_budget_bytes_ = std::numeric_limits<size_t>::max();
     bool adaptive_host_budget_ = false;

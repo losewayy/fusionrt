@@ -1,5 +1,7 @@
 #include "fusionrt/elastic_host_memory.h"
 #include "fusionrt/nvme_page_store.h"
+#include "fusionrt/nvme_blob_store.h"
+#include "../src/models/kv_disk_cache.h"
 #include "io/mapped_file.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -181,6 +183,88 @@ static void measure_nvme_aligned_io() {
               << Ms(batch_end - batch_read).count() << " ms\n";
 }
 
+static void test_nvme_blob_roundtrip() {
+    const auto root = std::filesystem::temp_directory_path() /
+        ("fusionrt-blob-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    constexpr size_t mib = 1 << 20;
+    NvmeBlobStore store(root);
+    std::vector<uint8_t> data(5 * mib + 37), actual(data.size());
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>((i * 23 + i / 257) & 255);
+    CHECK(!store.write(data, 5 * mib));
+    auto blob = store.write(data, 6 * mib);
+    CHECK(blob && blob->size() == data.size() && blob->id() >= 0);
+    CHECK(store.used_bytes() == 6 * mib);
+    CHECK(blob->read(actual) && actual == data);
+    auto lease = blob;
+    blob.reset();
+    CHECK(store.used_bytes() == 6 * mib);
+    lease.reset();
+    CHECK(store.used_bytes() == 0 && std::filesystem::is_empty(root));
+    std::filesystem::remove(root);
+}
+
+static void test_kv_disk_cache_integrity() {
+    const auto root = std::filesystem::temp_directory_path() /
+        ("fusionrt-kv-disk-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    constexpr KvDiskCache::Key key{32, 42};
+    constexpr size_t bytes = 8192;
+    KvDiskCache writer(root, 56000, 4);
+    const std::vector<int32_t> tokens{1, 3, 5, 7, 9, 11, 13, 15};
+    KvDiskCache::Checkpoint checkpoint;
+    checkpoint.tokens = 8;
+    checkpoint.pinned = true;
+    checkpoint.ssm = 95;
+    checkpoint.mtp = 17;
+    checkpoint.qsa = 83;
+    checkpoint.tail_rope = {{1, 7, 1}};
+    checkpoint.payload.resize(195);
+    std::iota(checkpoint.payload.begin(), checkpoint.payload.end(), uint8_t{2});
+    std::vector<uint8_t> even(bytes, 0x65), odd(bytes, 0x23);
+    const auto pages = [&](const auto& send) { return send(even) && send(odd); };
+    CHECK(writer.write_deferred(key, tokens, bytes, 2, 8, {checkpoint}, pages));
+    writer.update_index_after_write(true);
+    KvDiskCache reader(root, 56000, 4);
+    reader.scan();
+    CHECK(reader.entries().size() == 1);
+    const auto entry = reader.entries().front();
+    CHECK(entry.tokens == tokens && entry.key == key);
+    std::vector<KvDiskCache::Checkpoint> decoded;
+    size_t read = 0;
+    CHECK(reader.read(entry, decoded, [&](auto page) {
+        return std::ranges::equal(page, read++ == 0 ? even : odd);
+    }));
+    CHECK(read == 2 && decoded.size() == 1 && decoded.front().payload == checkpoint.payload);
+    CHECK(decoded.front().tail_rope.front().offset == 7);
+    auto wrong = entry;
+    wrong.key.runtime = 43;
+    CHECK(!reader.read(wrong, decoded, [](auto) { return true; }));
+    {
+        std::fstream file(entry.path, std::ios::in | std::ios::out | std::ios::binary);
+        CHECK(file);
+        file.seekg(-16, std::ios::end);
+        char original = 0;
+        file.get(original);
+        file.seekp(-16, std::ios::end);
+        file.put(static_cast<char>(static_cast<unsigned char>(original) ^ 1U));
+    }
+    CHECK(!reader.read(entry, decoded, [](auto) { return true; }));
+    CHECK(writer.write(key, tokens, bytes, 2, 8, {&checkpoint, 1}, pages));
+    reader.scan();
+    CHECK(reader.entries().size() == 1 && reader.read(reader.entries().front(), decoded, [](auto) { return true; }));
+    const auto keep = reader.entries().front().path;
+    std::filesystem::last_write_time(keep, std::filesystem::file_time_type::clock::now() - std::chrono::hours(4));
+    for (int32_t i = 2; i < 5; ++i) {
+        auto other = tokens;
+        other.front() = i;
+        CHECK(writer.write(key, other, bytes, 2, 8, {&checkpoint, 1}, pages));
+    }
+    reader.scan();
+    CHECK(reader.entries().size() == 3 && !std::filesystem::exists(keep));
+    for (const auto& e : reader.entries()) std::filesystem::remove(e.path);
+    CHECK(std::filesystem::is_empty(root));
+    std::filesystem::remove(root);
+}
+
 #ifdef FUSIONRT_ENABLE_CUDA
 static void test_cuda_kv_pool_nvme_multi_batch() {
     CudaContext ctx(0, 64, 64);
@@ -309,6 +393,8 @@ int main() {
     try {
         test_nvme_page_store_roundtrip();
         test_nvme_aligned_batches();
+        test_nvme_blob_roundtrip();
+        test_kv_disk_cache_integrity();
         measure_nvme_aligned_io();
         test_elastic_host_memory_reclaim();
 #ifdef FUSIONRT_ENABLE_CUDA

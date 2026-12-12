@@ -1,0 +1,518 @@
+#include "kv_disk_cache.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <memory>
+#include <utility>
+#include <sstream>
+#include <system_error>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+namespace fusionrt {
+namespace {
+constexpr std::array<uint8_t, 8> kMagic{'F','R','T','K','V','0','0','1'};
+constexpr std::array<uint8_t, 8> kFooter{'F','R','T','K','V','E','N','D'};
+constexpr size_t kHeaderBytes = 84;
+constexpr uint32_t kMaxTokens = 2'000'000;
+constexpr uint64_t kMaxPayload = uint64_t{1} << 30;
+constexpr uint64_t kMaxPageBytes = 128ULL << 20;
+std::atomic<uint64_t> temp_id{0};
+
+constexpr std::array<uint32_t, 256> make_crc_table() {
+    std::array<uint32_t, 256> t{};
+    for (uint32_t j = 0; j < t.size(); ++j) {
+        uint32_t x = j;
+        for (int k = 0; k < 8; ++k) x = (x >> 1) ^ ((x & 1) ? 0xedb88320U : 0U);
+        t[j] = x;
+    }
+    return t;
+}
+constexpr auto make_crc_slices() {
+    std::array<std::array<uint32_t, 256>, 8> t{};
+    t[0] = make_crc_table();
+    for (size_t i = 1; i < t.size(); ++i)
+        for (size_t j = 0; j < t[i].size(); ++j) {
+            const auto n = t[i - 1][j];
+            t[i][j] = t[0][n & 255U] ^ (n >> 8);
+        }
+    return t;
+}
+constexpr auto kCrc = make_crc_slices();
+struct Checksum {
+    uint32_t state = 0xffffffffU;
+    void add(std::span<const uint8_t> bytes) noexcept {
+        size_t i = 0;
+        for (; bytes.size() - i >= 8; i += 8) {
+            const uint32_t x = state ^ uint32_t{bytes[i]} ^ (uint32_t{bytes[i+1]} << 8) ^
+                (uint32_t{bytes[i+2]} << 16) ^ (uint32_t{bytes[i+3]} << 24);
+            state = kCrc[7][x & 255U] ^ kCrc[6][(x >> 8) & 255U] ^ kCrc[5][(x >> 16) & 255U] ^
+                kCrc[4][x >> 24] ^ kCrc[3][bytes[i+4]] ^ kCrc[2][bytes[i+5]] ^
+                kCrc[1][bytes[i+6]] ^ kCrc[0][bytes[i+7]];
+        }
+        for (; i < bytes.size(); ++i) state = kCrc[0][(state ^ bytes[i]) & 255U] ^ (state >> 8);
+    }
+    uint32_t value() const noexcept { return ~state; }
+};
+
+bool read_exact(std::istream& input, std::span<uint8_t> bytes) {
+    return bool(input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())));
+}
+
+template<class U>
+void append(std::vector<uint8_t>& out, U unsigned_word) {
+    for (size_t i = 0; i < sizeof(U); ++i)
+        out.push_back(static_cast<uint8_t>(unsigned_word >> (8 * i)));
+}
+
+template<class U>
+U take(std::span<const uint8_t>& input) {
+    U value = 0;
+    for (size_t i = 0; i < sizeof(U); ++i) value |= static_cast<U>(input[i]) << (8 * i);
+    input = input.subspan(sizeof(U));
+    return value;
+}
+
+struct Header {
+    KvDiskCache::Key key;
+    uint32_t tokens = 0, pages = 0, checkpoints = 0, mtp_valid = 0;
+    uint64_t page_bytes = 0, checkpoint_bytes = 0, created = 0, last_used = 0;
+};
+
+std::vector<uint8_t> encode(const Header& h) {
+    std::vector<uint8_t> bytes(kMagic.begin(), kMagic.end());
+    append(bytes, uint32_t{1});
+    append(bytes, h.key.model);
+    append(bytes, h.key.runtime);
+    append(bytes, h.tokens);
+    append(bytes, h.pages);
+    append(bytes, h.checkpoints);
+    append(bytes, h.mtp_valid);
+    append(bytes, h.page_bytes);
+    append(bytes, h.checkpoint_bytes);
+    append(bytes, h.created);
+    append(bytes, h.last_used);
+    append(bytes, uint32_t{0});
+    Checksum sum;
+    sum.add(bytes);
+    append(bytes, sum.value());
+    return bytes;
+}
+
+bool decode(std::span<const uint8_t> data, Header& h) {
+    if (data.size() != kHeaderBytes || !std::ranges::equal(data.first(8), kMagic)) return false;
+    Checksum sum;
+    sum.add(data.first(data.size()-4));
+    auto footer = data.last(4);
+    if (take<uint32_t>(footer) != sum.value()) return false;
+    data = data.subspan(8);
+    if (take<uint32_t>(data) != 1) return false;
+    h.key.model = take<uint64_t>(data);
+    h.key.runtime = take<uint64_t>(data);
+    h.tokens = take<uint32_t>(data);
+    h.pages = take<uint32_t>(data);
+    h.checkpoints = take<uint32_t>(data);
+    h.mtp_valid = take<uint32_t>(data);
+    h.page_bytes = take<uint64_t>(data);
+    h.checkpoint_bytes = take<uint64_t>(data);
+    h.created = take<uint64_t>(data);
+    h.last_used = take<uint64_t>(data);
+    return h.key.model && h.key.runtime && h.tokens && h.tokens <= kMaxTokens &&
+        h.pages <= h.tokens && (h.pages != 0) == (h.page_bytes != 0) && h.page_bytes <= kMaxPageBytes &&
+        h.checkpoints <= 2 && h.checkpoint_bytes <= 2*kMaxPayload + 8192 && h.mtp_valid <= h.tokens;
+}
+
+uint64_t expected_size(const Header& h) {
+    return kHeaderBytes + uint64_t{h.tokens} * sizeof(int32_t) + h.checkpoint_bytes +
+        h.page_bytes * h.pages + kFooter.size() + sizeof(uint32_t);
+}
+
+std::vector<uint8_t> checkpoint_meta(const KvDiskCache::Checkpoint& c) {
+    std::vector<uint8_t> bytes;
+    append(bytes, c.tokens);
+    append(bytes, static_cast<uint32_t>(c.pinned));
+    append(bytes, c.ssm);
+    append(bytes, c.logits);
+    append(bytes, c.mtp);
+    append(bytes, c.qsa);
+    append(bytes, static_cast<uint32_t>(c.tail_rope.size()));
+    for (const auto& tail : c.tail_rope) {
+        append(bytes, std::bit_cast<uint32_t>(tail.block));
+        append(bytes, std::bit_cast<uint32_t>(tail.offset));
+        append(bytes, tail.explicit_positions);
+    }
+    return bytes;
+}
+
+bool valid_checkpoint(const KvDiskCache::Checkpoint& c, uint32_t tokens) {
+    return c.tokens > 0 && c.tokens <= tokens && c.tail_rope.size() <= 256 &&
+        c.ssm <= kMaxPayload && c.logits <= kMaxPayload && c.mtp <= kMaxPayload && c.qsa <= kMaxPayload &&
+        c.ssm + c.logits + c.mtp + c.qsa <= kMaxPayload;
+}
+
+bool sync_file(const std::filesystem::path& file) {
+#ifdef _WIN32
+    HANDLE handle = CreateFileW(file.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    const bool ok = FlushFileBuffers(handle) != 0;
+    CloseHandle(handle);
+    return ok;
+#else
+    const auto fd = open(file.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const bool ok = fsync(fd) == 0;
+    close(fd);
+    return ok;
+#endif
+}
+
+bool replace_file(const std::filesystem::path& src, const std::filesystem::path& dst) {
+#ifdef _WIN32
+    return MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    std::error_code ec;
+    std::filesystem::rename(src, dst, ec);
+    if (ec) return false;
+    const auto dir = open(dst.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir >= 0) {
+        (void)fsync(dir);
+        close(dir);
+    }
+    return true;
+#endif
+}
+uint64_t epoch_seconds() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+}  // namespace
+
+KvDiskCache::KvDiskCache(std::filesystem::path dir, uint64_t budget, unsigned min_tokens)
+    : directory_(std::move(dir)), budget_(budget), min_tokens_(min_tokens) {}
+
+uint64_t KvDiskCache::mix(uint64_t hash, uint64_t value) noexcept {
+    for (int i = 0; i < 8; ++i) {
+        hash ^= value & 0xffU;
+        hash *= 1099511628211ULL;
+        value >>= 8;
+    }
+    return hash;
+}
+
+uint64_t KvDiskCache::fingerprint(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) return 0;
+    const auto n = std::filesystem::file_size(path, ec);
+    if (ec || !n || n > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())) return 0;
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return 0;
+    std::vector<uint8_t> bytes(static_cast<size_t>(std::min<uint64_t>(n, 64 * 1024)));
+    if (!read_exact(f, bytes)) return 0;
+    uint64_t h = mix(14695981039346656037ULL, n);
+    for (auto b : bytes) h = (h ^ b) * 1099511628211ULL;
+    f.seekg(static_cast<std::streamoff>(n - bytes.size()));
+    if (!read_exact(f, bytes)) return 0;
+    for (auto b : bytes) h = (h ^ b) * 1099511628211ULL;
+    return h;
+}
+
+void KvDiskCache::scan() {
+    entries_.clear();
+    if (!enabled()) return;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(directory_, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code skip;
+        if (!it->is_regular_file(skip) || it->is_symlink(skip) ||
+            it->path().extension() != ".frtkv" || !it->path().filename().string().starts_with("conv_")) continue;
+        const auto size = it->file_size(skip);
+        if (skip || size > budget_) continue;
+        std::ifstream f(it->path(), std::ios::binary);
+        Header h;
+        std::array<uint8_t, kHeaderBytes> header{};
+        if (!read_exact(f, header) || !decode(header, h) || expected_size(h) != size) continue;
+        std::vector<uint8_t> ids(size_t{h.tokens} * sizeof(int32_t));
+        if (!read_exact(f, ids)) continue;
+        Entry entry{it->path(), h.key, {}, h.page_bytes, h.pages, h.mtp_valid, h.checkpoints, size};
+        entry.tokens.reserve(h.tokens);
+        std::span<const uint8_t> encoded(ids);
+        while (!encoded.empty()) entry.tokens.push_back(std::bit_cast<int32_t>(take<uint32_t>(encoded)));
+        entries_.push_back(std::move(entry));
+    }
+}
+
+void KvDiskCache::update_index_after_write(bool wait) {
+    if (!pending_.valid() || (!wait && pending_.wait_for(std::chrono::seconds(0)) != std::future_status::ready))
+        return;
+    if (pending_.get()) scan();
+}
+
+bool KvDiskCache::write_deferred(Key key, std::span<const int32_t> tokens, uint64_t page_bytes,
+    uint32_t page_count, uint32_t mtp_valid, std::vector<Checkpoint> checkpoints, const Pages& source) {
+    update_index_after_write(false);
+    if (pending_.valid() || !enabled() || tokens.size() < min_tokens_) return false;
+    struct Transfer {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::deque<std::vector<uint8_t>> queue;
+        size_t bytes = 0;
+        bool done = false, cancelled = false, consumer_done = false;
+    };
+    auto transfer = std::make_shared<Transfer>();
+    auto pending = std::async(std::launch::async,
+        [transfer, dir = directory_, budget = budget_, threshold = min_tokens_, key, page_bytes, page_count,
+         mtp_valid, ids = std::vector<int32_t>(tokens.begin(), tokens.end()), cp = std::move(checkpoints)]() {
+            bool result = false;
+            try {
+                KvDiskCache writer(dir, budget, threshold);
+                result = writer.write(key, ids, page_bytes, page_count, mtp_valid, cp, [&](const auto& sink) {
+                    for (;;) {
+                        std::vector<uint8_t> page;
+                        {
+                            std::unique_lock lock(transfer->mutex);
+                            transfer->changed.wait(lock, [&] {
+                                return transfer->cancelled || transfer->done || !transfer->queue.empty();
+                            });
+                            if (transfer->cancelled) return false;
+                            if (transfer->queue.empty()) return transfer->done;
+                            page = std::move(transfer->queue.front());
+                            transfer->queue.pop_front();
+                            transfer->bytes -= page.size();
+                        }
+                        transfer->changed.notify_all();
+                        if (!sink(page)) return false;
+                    }
+                });
+            } catch (const std::exception&) {
+                result = false;
+            }
+            {
+                const std::lock_guard lock(transfer->mutex);
+                transfer->consumer_done = true;
+            }
+            transfer->changed.notify_all();
+            return result;
+        });
+    bool ok = false;
+    const auto finish = [&] {
+        {
+            const std::lock_guard lock(transfer->mutex);
+            transfer->done = true;
+            transfer->cancelled = !ok;
+        }
+        transfer->changed.notify_all();
+    };
+    try {
+        constexpr size_t limit = size_t{8} << 20;
+        ok = !page_count || source([&](std::span<const uint8_t> bytes) {
+            std::unique_lock lock(transfer->mutex);
+            transfer->changed.wait(lock, [&] {
+                return transfer->consumer_done || transfer->bytes == 0 ||
+                    (bytes.size() <= limit && transfer->bytes <= limit - bytes.size());
+            });
+            if (transfer->consumer_done) return false;
+            transfer->queue.emplace_back(bytes.begin(), bytes.end());
+            transfer->bytes += bytes.size();
+            lock.unlock();
+            transfer->changed.notify_all();
+            return true;
+        });
+    } catch (...) {
+        finish();
+        throw;
+    }
+    finish();
+    pending_ = std::move(pending);
+    return ok;
+}
+
+bool KvDiskCache::write(Key key, std::span<const int32_t> tokens, uint64_t page_bytes, uint32_t page_count,
+    uint32_t mtp_valid, std::span<const Checkpoint> checkpoints, const Pages& pages) {
+    if (!enabled() || tokens.size() < min_tokens_ || tokens.size() > kMaxTokens || checkpoints.size() > 2) return false;
+    const auto now = epoch_seconds();
+    Header h{key, static_cast<uint32_t>(tokens.size()), page_count, static_cast<uint32_t>(checkpoints.size()),
+             mtp_valid, page_bytes, 0, now, now};
+    std::vector<std::vector<uint8_t>> meta;
+    for (const auto& c : checkpoints) {
+        if (!valid_checkpoint(c, h.tokens) || c.ssm + c.logits + c.mtp + c.qsa != c.payload.size()) return false;
+        meta.push_back(checkpoint_meta(c));
+        h.checkpoint_bytes += meta.back().size() + c.payload.size();
+    }
+    auto header = encode(h);
+    Header checked;
+    const auto bytes = expected_size(h);
+    if (!decode(header, checked) || bytes > budget_) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(directory_, ec);
+    if (ec) return false;
+    uint64_t id = mix(key.model, key.runtime);
+    std::vector<uint8_t> ids;
+    ids.reserve(tokens.size() * sizeof(int32_t));
+    for (int32_t t : tokens) {
+        const auto word = std::bit_cast<uint32_t>(t);
+        id = mix(id, word);
+        append(ids, word);
+    }
+    std::ostringstream name;
+    name << "conv_" << std::hex << std::setw(16) << std::setfill('0') << id;
+    const auto path = directory_ / (name.str() + ".frtkv");
+#ifdef _WIN32
+    const auto pid = GetCurrentProcessId();
+#else
+    const auto pid = getpid();
+#endif
+    const auto tmp = directory_ / (name.str() + "_" + std::to_string(pid) + "_" + std::to_string(temp_id++) + ".tmp");
+    struct RemoveTemp {
+        std::filesystem::path path;
+        ~RemoveTemp() { std::error_code ec; std::filesystem::remove(path, ec); }
+    } cleanup{tmp};
+    Checksum sum;
+    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+    const auto write = [&](std::span<const uint8_t> buffer) {
+        sum.add(buffer);
+        return bool(f.write(reinterpret_cast<const char*>(buffer.data()), static_cast<std::streamsize>(buffer.size())));
+    };
+    if (!write(header) || !write(ids)) return false;
+    for (size_t i = 0; i < meta.size(); ++i)
+        if (!write(meta[i]) || !write(checkpoints[i].payload)) return false;
+    uint32_t written = 0;
+    if (page_count && (!pages([&](std::span<const uint8_t> buffer) {
+        if (buffer.size() != h.page_bytes || written >= page_count || !write(buffer)) return false;
+        ++written;
+        return true;
+    }) || written != page_count)) return false;
+    if (!write(kFooter)) return false;
+    std::vector<uint8_t> crc;
+    append(crc, sum.value());
+    if (!write(crc)) return false;
+    f.close();
+    if (f.fail() || !sync_file(tmp) || !replace_file(tmp, path)) return false;
+    scan();
+    trim();
+    return true;
+}
+
+bool KvDiskCache::read(const Entry& entry, std::vector<Checkpoint>& checkpoints, const ConsumePage& consume) const {
+    std::ifstream f(entry.path, std::ios::binary);
+    Checksum sum;
+    auto read = [&](std::span<uint8_t> b) {
+        if (!read_exact(f, b)) return false;
+        sum.add(b);
+        return true;
+    };
+    std::array<uint8_t, kHeaderBytes> header{};
+    Header h;
+    if (!read(header) || !decode(header, h) || h.key != entry.key || h.page_bytes != entry.kv_page_bytes ||
+        h.tokens != entry.tokens.size() || h.pages != entry.page_count || h.mtp_valid != entry.mtp_valid ||
+        h.checkpoints != entry.checkpoint_count || expected_size(h) != entry.bytes) return false;
+    std::vector<uint8_t> ids(size_t{h.tokens} * sizeof(int32_t));
+    if (!read(ids)) return false;
+    std::span<const uint8_t> encoded(ids);
+    for (auto t : entry.tokens) if (std::bit_cast<int32_t>(take<uint32_t>(encoded)) != t) return false;
+    uint64_t consumed = 0;
+    std::vector<Checkpoint> candidate;
+    for (uint32_t i = 0; i < h.checkpoints; ++i) {
+        std::array<uint8_t, 44> meta{};
+        if (!read(meta)) return false;
+        std::span<const uint8_t> m(meta);
+        Checkpoint c;
+        c.tokens = take<uint32_t>(m);
+        const auto pinned = take<uint32_t>(m);
+        c.pinned = pinned != 0;
+        c.ssm = take<uint64_t>(m);
+        c.logits = take<uint64_t>(m);
+        c.mtp = take<uint64_t>(m);
+        c.qsa = take<uint64_t>(m);
+        const auto tails = take<uint32_t>(m);
+        if (pinned > 1 || tails > 256 || !valid_checkpoint(c, h.tokens)) return false;
+        const auto payload = c.ssm + c.logits + c.mtp + c.qsa;
+        consumed += meta.size() + tails * 12ULL + payload;
+        if (consumed > h.checkpoint_bytes) return false;
+        for (uint32_t j = 0; j < tails; ++j) {
+            std::array<uint8_t, 12> bytes{};
+            if (!read(bytes)) return false;
+            std::span<const uint8_t> b(bytes);
+            const auto block = std::bit_cast<int32_t>(take<uint32_t>(b));
+            const auto offset = std::bit_cast<int32_t>(take<uint32_t>(b));
+            const auto explicit_positions = take<uint32_t>(b);
+            if (block < -1 || explicit_positions > 1) return false;
+            c.tail_rope.push_back({block, offset, explicit_positions});
+        }
+        c.payload.resize(static_cast<size_t>(payload));
+        if (!read(c.payload)) return false;
+        candidate.push_back(std::move(c));
+    }
+    if (consumed != h.checkpoint_bytes) return false;
+    std::vector<uint8_t> page(static_cast<size_t>(h.page_bytes));
+    for (uint32_t i = 0; i < h.pages; ++i) if (!read(page) || !consume(page)) return false;
+    std::array<uint8_t, kFooter.size()> footer{};
+    std::array<uint8_t, 4> crc{};
+    if (!read(footer) || footer != kFooter || !read_exact(f, crc) || f.peek() != std::char_traits<char>::eof()) return false;
+    std::span<const uint8_t> c(crc);
+    if (sum.value() != take<uint32_t>(c)) return false;
+    checkpoints = std::move(candidate);
+    return true;
+}
+
+void KvDiskCache::mark_used(const std::filesystem::path& file) {
+    std::error_code ec;
+    std::filesystem::last_write_time(file, std::filesystem::file_time_type::clock::now(), ec);
+}
+
+void KvDiskCache::forget(const std::filesystem::path& file) {
+    std::erase_if(entries_, [&](const auto& e) { return e.path == file; });
+}
+
+void KvDiskCache::trim() {
+    struct File {
+        std::filesystem::file_time_type modified;
+        std::filesystem::path path;
+        uint64_t bytes;
+    };
+    std::vector<File> files;
+    uint64_t total = 0;
+    std::error_code scan_error;
+    for (std::filesystem::directory_iterator it(directory_, scan_error), end; !scan_error && it != end;
+         it.increment(scan_error)) {
+        std::error_code ec;
+        if (!it->is_regular_file(ec) || it->is_symlink(ec) || ec) continue;
+        const auto name = it->path().filename().string();
+        if (name.size() != 27 || !name.starts_with("conv_") || !name.ends_with(".frtkv") ||
+            !std::ranges::all_of(std::string_view(name).substr(5, 16), [](char c) {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            })) continue;
+        const auto bytes = it->file_size(ec);
+        if (ec) continue;
+        const auto modified = it->last_write_time(ec);
+        if (ec) continue;
+        files.push_back({modified, it->path(), bytes});
+        total = bytes > std::numeric_limits<uint64_t>::max() - total ? std::numeric_limits<uint64_t>::max()
+                                                                     : total + bytes;
+    }
+    std::ranges::sort(files, {}, &File::modified);
+    for (const auto& file : files) {
+        if (total <= budget_) break;
+        std::error_code ec;
+        if (std::filesystem::remove(file.path, ec)) {
+            total -= file.bytes;
+            forget(file.path);
+        }
+    }
+}
+
+}  // namespace fusionrt

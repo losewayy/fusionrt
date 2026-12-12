@@ -133,7 +133,7 @@ void CudaKvPool::set_kv_nvme_budget_bytes(size_t bytes) {
     if (nvme_pages_ && (!bytes || static_cast<size_t>(nvme_pages_) > bytes / nvme_store_->aligned_page_bytes()))
         throw std::invalid_argument("NVMe KV budget is below existing allocation");
     nvme_budget_bytes_ = bytes;
-    if (nvme_store_) nvme_store_->set_budget_bytes(bytes);
+    if (nvme_store_) nvme_store_->set_budget_bytes(std::max(size_t{1}, bytes - std::min(bytes, nvme_auxiliary_bytes_)));
 }
 
 void CudaKvPool::set_kv_nvme_dir(std::filesystem::path dir) {
@@ -152,7 +152,9 @@ uint8_t* CudaKvPool::aligned_nvme_staging(size_t index) const {
 bool CudaKvPool::ensure_nvme_tier() {
     if (nvme_budget_bytes_ == 0 || page_bytes_ == 0) return false;
     if (!nvme_store_) {
-        auto store = std::make_unique<NvmePageStore>(page_bytes_, nvme_budget_bytes_, nvme_dir_);
+        const auto available = nvme_budget_bytes_ - std::min(nvme_budget_bytes_, nvme_auxiliary_bytes_);
+        if (available < page_bytes_) return false;
+        auto store = std::make_unique<NvmePageStore>(page_bytes_, available, nvme_dir_);
         if (!store->valid()) return false;
         nvme_store_ = std::move(store);
     }
@@ -181,7 +183,7 @@ size_t CudaKvPool::nvme_free_pages() const {
     if (nvme_budget_bytes_ == 0 || page_bytes_ == 0) return 0;
     const size_t stride = ((page_bytes_ + NvmePageStore::kSectorBytes - 1) / NvmePageStore::kSectorBytes) *
                           NvmePageStore::kSectorBytes;
-    const size_t cap = nvme_budget_bytes_ / stride;
+    const size_t cap = (nvme_budget_bytes_ - std::min(nvme_budget_bytes_, nvme_auxiliary_bytes_)) / stride;
     return cap > static_cast<size_t>(nvme_pages_) ? cap - static_cast<size_t>(nvme_pages_) : 0;
 }
 
@@ -488,6 +490,110 @@ int CudaKvPool::spilled_pages(const Table& table, int tokens) const {
     if (!table.spilled_) return 0;
     const auto end = table.pages_.begin() + std::min(kv_pages_for(tokens), static_cast<int>(table.pages_.size()));
     return static_cast<int>(std::count_if(table.pages_.begin(), end, [](int id) { return id < 0; }));
+}
+
+size_t CudaKvPool::nvme_auxiliary_capacity() const {
+    const size_t pages = nvme_store_ ? nvme_store_->extent_bytes() : 0;
+    const size_t page_room = nvme_budget_bytes_ - std::min(nvme_budget_bytes_, pages);
+    return page_room - std::min(page_room, nvme_auxiliary_bytes_);
+}
+
+void CudaKvPool::set_nvme_auxiliary_bytes(size_t bytes) {
+    if (bytes == nvme_auxiliary_bytes_) return;
+    nvme_auxiliary_bytes_ = bytes;
+    if (nvme_store_) {
+        const auto remaining = nvme_budget_bytes_ - std::min(nvme_budget_bytes_, nvme_auxiliary_bytes_);
+        // NvmePageStore's public zero ceiling means unlimited; use a sub-sector ceiling to disable writes.
+        nvme_store_->set_budget_bytes(std::max(size_t{1}, remaining));
+    }
+}
+
+bool CudaKvPool::export_pages(CudaContext& ctx, const Table& table, int tokens,
+                              const std::function<bool(std::span<const uint8_t>)>& consume) {
+    if (!page_bytes_) return true;
+    const int count = kv_pages_for(tokens);
+    if (count > static_cast<int>(table.pages_.size())) return false;
+    std::vector<uint8_t> scratch(page_bytes_);
+    for (int p = 0; p < count; ++p) {
+        const int id = table.pages_[p];
+        if (id >= 0) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(scratch.data(), physical_[id].data, page_bytes_,
+                                                cudaMemcpyDeviceToHost, ctx.stream()));
+            ctx.synchronize();
+            if (!consume(scratch)) return false;
+        } else {
+            const auto& h = host_[-id - 1];
+            if (h.nvme_slot >= 0) {
+                if (!nvme_store_ || !nvme_store_->read_page(h.nvme_slot, scratch.data(), page_bytes_) ||
+                    !consume(scratch)) return false;
+            } else if (!consume({h.data.get(), page_bytes_})) return false;
+        }
+    }
+    return true;
+}
+
+bool CudaKvPool::import_pages(CudaContext& ctx, std::span<const CudaKvView> layers, Table& table,
+    int tokens, const std::function<bool(const std::function<bool(std::span<const uint8_t>)>&)>& read) {
+    try {
+        if (!layers.empty()) ensure(ctx, layers, table, 0, tokens);
+        const auto count = table.pages_.size();
+        size_t page = 0;
+        std::array<PinnedPage, 2> staging{PinnedPage{nullptr, cuda_host_free}, PinnedPage{nullptr, cuda_host_free}};
+        const size_t batch = count ? std::clamp((size_t{8} << 20) / page_bytes_, size_t{1}, size_t{32}) : 1;
+        if (count) for (auto& buffer : staging) {
+            uint8_t* p = nullptr;
+            if (cuda_host_alloc(&p, batch * page_bytes_) == cudaSuccess) buffer.reset(p);
+            else (void)cudaGetLastError();
+        }
+        const bool pipelined = staging[0] && staging[1];
+        std::array<CudaTimingEvent, 2> done;
+        size_t staged = 0, buffer = 0;
+        std::array<bool, 2> busy{};
+        const auto flush = [&] {
+            if (!staged) return;
+            const size_t first = page - staged;
+            for (size_t i = 0; i < staged; ++i)
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(physical_[table.pages_[first + i]].data,
+                    staging[buffer].get() + i * page_bytes_, page_bytes_, cudaMemcpyHostToDevice, ctx.stream()));
+            done[buffer].record(ctx.stream());
+            busy[buffer] = true;
+            buffer ^= 1;
+            staged = 0;
+        };
+        bool ok = false;
+        try {
+            ok = read([&](std::span<const uint8_t> bytes) {
+                if (bytes.size() != page_bytes_) return false;
+                if (page >= count) return true;  // still consume outer checksum for unneeded suffix
+                if (pipelined) {
+                    if (!staged && busy[buffer]) {
+                        done[buffer].synchronize();
+                        busy[buffer] = false;
+                    }
+                    std::memcpy(staging[buffer].get() + staged * page_bytes_, bytes.data(), page_bytes_);
+                    ++staged;
+                    ++page;
+                    if (staged == batch) flush();
+                } else {
+                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(physical_[table.pages_[page++]].data,
+                        bytes.data(), page_bytes_, cudaMemcpyHostToDevice, ctx.stream()));
+                    ctx.synchronize();
+                }
+                return true;
+            });
+            if (ok) flush();
+            ctx.synchronize();
+        } catch (...) {
+            (void)cudaStreamSynchronize(ctx.stream());  // wait before RAII staging is released
+            throw;
+        }
+        if (ok && page == count) return true;
+    } catch (...) {
+        truncate(table, 0);
+        throw;
+    }
+    truncate(table, 0);
+    return false;
 }
 
 int CudaKvPool::nvme_spilled_pages(const Table& table, int tokens) const {

@@ -32,6 +32,7 @@ public:
 
     size_t active_pages() const noexcept;
     size_t active_bytes() const noexcept;
+    size_t extent_bytes() const noexcept;
     bool has_capacity_for(size_t extra_pages = 1) const noexcept;
 
     // Writes `bytes` (must equal page_bytes()) into a 4 KiB-aligned NVMe slot.

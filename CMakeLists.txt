@@ -136,6 +136,7 @@ add_library(fusionrt_ops STATIC
     src/core/sam_draft.cpp
     src/core/global_expert_arena.cpp
     src/core/nvme_page_store.cpp
+    src/core/nvme_blob_store.cpp
     src/io/ssd_pager.cpp
 )
 set_target_properties(fusionrt_ops PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -290,6 +291,7 @@ set(FUSIONRT_SOURCES
     src/models/clover_loader.cpp
     src/core/block_diffusion.cpp
     src/models/model_graph.cpp
+    src/models/kv_disk_cache.cpp
     src/models/cuda_model.cpp
     src/models/vulkan_model.cpp
     src/bench/bench_runner.cpp
@@ -310,6 +312,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/models/cuda_loader.cpp
         src/models/cuda_placement.cpp
         src/models/cuda_session.cpp
+        src/models/cuda_session_archive_io.cpp
         src/models/cuda_ir.cpp
         src/models/cuda_layer_prefill.cpp
         src/models/cuda_qwen4exp.cpp

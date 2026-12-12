@@ -34,10 +34,12 @@ bool CudaSessionManager::evict_archive() {
     });
     cuda_kv_pool_.truncate(victim->pages, 0);
     archived_slots_.erase(victim);
+    refresh_nvme_footprint();
     return true;
 }
 
 void CudaSessionManager::spill_orphaned_archive_pages(CudaContext& ctx) {
+    refresh_nvme_footprint();
     while (!archived_slots_.empty()) {
         std::vector<CudaKvPool::Table*> tables;
         tables.reserve(archived_slots_.size());
@@ -115,15 +117,16 @@ bool CudaSessionManager::checkpoint_complete(const CudaSession& slot, const GdnC
     const auto qsa_bytes = qsa_checkpoint_bytes(slot, entry.tokens, layers);
     if (snapshot.qsa_bytes != qsa_bytes || (layers && !qsa_bytes)) return false;
     return snapshot.payload_bytes() == 0 || snapshot.data || snapshot.pinned_host ||
-        snapshot.pageable_host.size() == snapshot.payload_bytes();
+        snapshot.pageable_host.size() == snapshot.payload_bytes() ||
+        (snapshot.on_nvme() && snapshot.nvme_blob->size() == snapshot.payload_bytes());
 }
 
 void CudaSessionManager::restore_checkpoint_state(CudaContext& ctx, CudaSession& slot,
-                                                  const GdnCheckpoint& entry) const {
+                                                  const GdnCheckpoint& entry, const uint8_t* host_override) const {
     const auto& snapshot = *entry.snapshot;
-    const bool host = snapshot.on_host();
+    const bool host = host_override || snapshot.on_host();
     const auto kind = host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
-    const auto* src = host ? snapshot.host_ptr() : snapshot.data.get();
+    const auto* src = host_override ? host_override : host ? snapshot.host_ptr() : snapshot.data.get();
     auto copy = [&](void* dst, const uint8_t* data, size_t bytes) {
         if (bytes) FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, data, bytes, kind, ctx.stream()));
     };
@@ -229,7 +232,7 @@ bool CudaSessionManager::prune_and_demote_archive_checkpoints(CudaContext& ctx, 
             const auto bytes = snapshot.total_bytes();
             if (bytes > host_checkpoint_budget_bytes_) return false;
             while (host_checkpoint_usage() > host_checkpoint_budget_bytes_ - bytes) {
-                if (!allow_eviction || !evict_archive()) return false;
+                if (!demote_archive_snapshot() && (!allow_eviction || !evict_archive())) return false;
             }
         }
         std::vector<uint8_t> pageable;
@@ -288,8 +291,14 @@ bool CudaSessionManager::archive_slot(CudaContext& ctx, CudaSession& slot, bool 
     archived.cached_fused = slot.cached_fused;
     archived.last_used = slot.last_used;
     slot.checkpoints = std::move(retained);
+    persist_archive(ctx, archived.pages, archived.cached_tokens, archived.cached_images,
+                    archived.checkpoints, archived.mtp_kv_valid_len, archived.cached_fused);
     if (archived_slots_.size() == kMaxArchivedSlots) evict_archive();
     archived_slots_.push_back(std::move(archived));
+    if (elastic_host::under_pressure() ||
+        host_checkpoint_usage() >= host_checkpoint_budget_bytes_ - host_checkpoint_budget_bytes_ / 8) {
+        while (demote_archive_snapshot() && elastic_host::under_pressure()) {}
+    }
     return true;
 }
 
@@ -466,6 +475,7 @@ void CudaSessionManager::release_cuda_sessions() {
     clear_archived_slot();
     for (auto& slot : cuda_slots_) slot.reset();
     cuda_kv_pool_.release();
+    refresh_nvme_footprint();
     if (expert_slab_bytes_) ++expert_residency_gen_;
     expert_slabs_.clear();
     expert_slab_bytes_ = 0;
@@ -500,7 +510,7 @@ uint8_t* CudaSessionManager::allocate_host_checkpoint(GdnSnapshot& snapshot, con
         for (const auto& slot : cuda_slots_) {
             if (slot && (slot.get() == saving_slot || !slot->leased_pages) && evict_older(slot->checkpoints)) return true;
         }
-        return evict_archive();
+        return demote_archive_snapshot() || evict_archive();
     };
     auto [used, pinned] = usage();
     while (used > host_checkpoint_budget_bytes_ - bytes) {
@@ -530,6 +540,8 @@ void CudaSessionManager::sleep_idle(CudaContext& ctx, std::span<CudaSparseMoELay
     require_no_leases();
     if (!initialized()) return;
     ctx.synchronize();
+    flush_kv_disk_cache(ctx);
+    refresh_nvme_footprint();
     invalidate_graph_();
     invalidate_qwen4exp_graphs();
     reclaim_cuda_expert_slabs(ctx, 0, true, moe_layers);
@@ -634,7 +646,12 @@ bool CudaSessionManager::rollback_to_prefix(CudaContext& ctx, std::span<const in
             return false;
         }
         const int keep_tokens = best->tokens;
-        restore_checkpoint_state(ctx, slot, *best);
+        SnapshotStage staged;
+        if (best->snapshot->on_nvme() && !staged.read(*best->snapshot)) {
+            clear_cuda_history();
+            return false;
+        }
+        restore_checkpoint_state(ctx, slot, *best, staged.bytes());
         ctx.synchronize();
         truncate(keep_tokens);
         retain_tokens(tokens.first(keep_tokens), fused, images);
@@ -940,6 +957,7 @@ void CudaSessionManager::reclaim_cuda_expert_slabs(CudaContext& ctx, size_t targ
 
 void CudaSessionManager::ensure_cuda_kv(CudaContext& ctx, int first_write, int tokens,
                                        std::span<CudaSparseMoELayer> moe_layers) {
+    if (nvme_blobs_) refresh_nvme_footprint();
     auto& slot = active();
     const int qsa_bt = weights_.config().qwen4exp.qsa_block_tokens;
     if (qsa_bt > 0 && !slot.qwen4exp.qsa.empty()) {
@@ -1164,6 +1182,7 @@ ModelMemory CudaSessionManager::cache_memory() const {
     auto account_checkpoints = [&](const std::vector<GdnCheckpoint>& checkpoints) {
         for (const auto& checkpoint : checkpoints) {
             if (!counted.insert(checkpoint.snapshot.get()).second) continue;
+            if (checkpoint.snapshot->on_nvme()) continue;
             if (checkpoint.snapshot->on_host()) {
                 result.host_ssm_bytes += checkpoint.snapshot->total_bytes();
             } else {
@@ -1247,7 +1266,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
                 const size_t cow_bytes = !from_archive && !append && !exact && cuda_slots_.size() > 1 &&
                     checkpoint.tokens % kKvPageTokens != 0 ? page_bytes : 0;
                 const size_t logits_bytes = exact && !state_only ? snapshot.logits_bytes : 0;
-                const bool host_snapshot = snapshot.on_host();
+                const bool host_snapshot = snapshot.on_host() || snapshot.on_nvme();
                 const double snap_pcie_gbps = hw.pcie_h2d_gbps > 0 ? hw.pcie_h2d_gbps : 12.0;
                 const double snap_pcie_latency_us = hw.pcie_h2d_gbps > 0 ? hw.pcie_latency_us : 15.0;
                 const size_t h2d_bytes = host_snapshot ? state_bytes + logits_bytes + snapshot.mtp_hidden_bytes : 0;
@@ -1259,6 +1278,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
                     std::max(prefix_copy_ms(static_cast<size_t>(disk) * page_bytes, disk, snap_pcie_gbps, snap_pcie_latency_us),
                              prefix_copy_ms(static_cast<size_t>(disk) * page_bytes,
                                             static_cast<size_t>((disk + 15) / 16), 2.0, 50.0)) +
+                    (snapshot.on_nvme() ? prefix_copy_ms(snapshot.payload_bytes(), 1, 2.0, 50.0) : 0) +
                     prefix_copy_ms(h2d_bytes, h2d_copies, snap_pcie_gbps, snap_pcie_latency_us) +
                     prefix_copy_ms(d2d_bytes, d2d_copies, hw.hbm_bw_gbps, ctx.device_profile().launch_floor_us);
                 if (prefix_prefill_ms_per_token_ > 0
@@ -1310,6 +1330,45 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
                            archived.mtp_kv_valid_len, base);
     }
 
+    if (kv_disk_cache_ && model_disk_identity_ && images.empty() && length > best.prefix) {
+        kv_disk_cache_->update_index_after_write(false);
+        const auto key = disk_key(use_fused);
+        std::optional<KvDiskCache::Entry> disk_hit;
+        int disk_common = best.prefix;
+        for (const auto& entry : kv_disk_cache_->entries()) {
+            if (entry.key != key || entry.tokens.size() < kv_disk_cache_->min_tokens()) continue;
+            const auto matched = std::mismatch(prompt.begin(), prompt.end(), entry.tokens.begin(), entry.tokens.end());
+            const int common = static_cast<int>(matched.first - prompt.begin());
+            if (common > disk_common) {
+                disk_common = common;
+                disk_hit = entry;
+            }
+        }
+        if (disk_hit) {
+            // Import uses the destination's layer tables. Unpublished or corrupt page data
+            // is dropped before inference sees it; the normal cold path follows on failure.
+            auto& destination = active();
+            if (cuda_slots_.size() == 1 && secondary_cache_slot_enabled_ &&
+                destination.cached_tokens.size() >= kProtectedPrefixTokens)
+                archive_slot(ctx, destination, mtp_hidden != nullptr, 0);
+            cuda_kv_pool_.truncate(destination.pages, 0);
+            clear_cuda_history();
+            spill_orphaned_archive_pages(ctx);
+            best = {};
+            if (auto restored = load_disk_archive(ctx, destination, *disk_hit, disk_common)) {
+                const auto index = archived_slots_.size();
+                restored->cached_fused = use_fused;
+                evaluate_candidate(index, true, restored->cached_tokens, restored->cached_images,
+                    use_fused, restored->last_used, restored->pages, restored->checkpoints,
+                    restored->mtp_kv_valid_len, destination);
+                if (best.prefix) archived_slots_.push_back(std::move(*restored));
+                else cuda_kv_pool_.truncate(restored->pages, 0);
+            } else {
+                kv_disk_cache_->forget(disk_hit->path);
+            }
+        }
+    }
+
     if (!fixed_destination && !best.append && !best.from_archive && cuda_slots_.size() == 1 &&
         secondary_cache_slot_enabled_ && cuda_slots_[0] &&
         cuda_slots_[0]->cached_tokens.size() >= kProtectedPrefixTokens) {
@@ -1352,7 +1411,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     }
     select_slot(target);
     auto& slot = active();
-    const int prefix = best.prefix;
+    int prefix = best.prefix;
     const auto archive_if_needed = [&](int keep_prefix) {
         const auto kept = static_cast<size_t>(keep_prefix);
         return secondary_cache_slot_enabled_ && cuda_slots_.size() == 1 && !best.append &&
@@ -1399,13 +1458,20 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     }
     spill_orphaned_archive_pages(ctx);
     pending_archive_cow_ = prefix % kKvPageTokens != 0 && !archived_slots_.empty();
+    SnapshotStage staged;
+    if (best.snapshot && best.snapshot->on_nvme() && !staged.read(*best.snapshot)) {
+        prefix = 0;
+        truncate(0);
+        best.snapshot.reset();
+    }
     if (best.snapshot) {
-        const bool host = best.snapshot->on_host();
-        const uint8_t* data = host ? best.snapshot->host_ptr() : best.snapshot->data.get();
+        const bool disk = best.snapshot->on_nvme();
+        const bool host = disk || best.snapshot->on_host();
+        const uint8_t* data = disk ? staged.bytes() : host ? best.snapshot->host_ptr() : best.snapshot->data.get();
         const cudaMemcpyKind kind = host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
         bool copied_from_host = false;
         if (!(best.append && prefix == best.common)) {
-            restore_checkpoint_state(ctx, slot, {prefix, best.snapshot});
+            restore_checkpoint_state(ctx, slot, {prefix, best.snapshot}, staged.bytes());
             copied_from_host = host && (best.snapshot->ssm_bytes || best.snapshot->qsa_bytes);
         }
         if (prefix == length && !state_only) {
@@ -1439,7 +1505,13 @@ CudaLoadSettings CudaSessionManager::load_settings() const {
 
 void CudaSessionManager::configure_nvme_kv(std::optional<size_t> budget, std::filesystem::path dir) {
     if (budget) cuda_kv_pool_.set_kv_nvme_budget_bytes(*budget);
-    cuda_kv_pool_.set_kv_nvme_dir(std::move(dir));
+    cuda_kv_pool_.set_kv_nvme_dir(dir);
+    if (nvme_blobs_ && nvme_blobs_->used_bytes()) {
+        refresh_nvme_footprint();
+    } else {
+        nvme_blobs_ = std::make_unique<NvmeBlobStore>(std::move(dir));
+        refresh_nvme_footprint();
+    }
     nvme_kv_override_ = budget;
 }
 

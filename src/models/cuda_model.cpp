@@ -68,6 +68,7 @@ void FusionModel::init_synthetic(CudaContext& ctx, uint64_t seed) {
     dflash2_.reset();
     dflash2_path_.clear();
     weights_->init_synthetic(ctx, seed, load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
+    sessions_->identify_kv_synthetic(seed);
 #ifdef FUSIONRT_HAS_NVRTC
     executor_->prepare_decode_jit(ctx);
 #endif
@@ -95,6 +96,8 @@ bool FusionModel::load_gguf(CudaContext& ctx, const std::string& path, std::stri
     settings.attached_resident_device_bytes = attached_resident_device_bytes;
     const bool loaded = weights_->load_gguf(ctx, path, err, context, own_weights, settings,
                                load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
+    if (loaded) sessions_->identify_kv_model(std::filesystem::path(
+        std::u8string_view(reinterpret_cast<const char8_t*>(path.data()), path.size())));
 #ifdef FUSIONRT_HAS_NVRTC
     executor_->discard_decode_jit();
     if (loaded) executor_->prepare_decode_jit(ctx);
@@ -124,6 +127,8 @@ bool FusionModel::load_safetensors(CudaContext& ctx, const std::string& path, st
     settings.attached_resident_device_bytes = attached_resident_device_bytes;
     const bool loaded = weights_->load_safetensors(ctx, path, err, context, settings,
                                       load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
+    if (loaded) sessions_->identify_kv_model(std::filesystem::path(
+        std::u8string_view(reinterpret_cast<const char8_t*>(path.data()), path.size())));
 #ifdef FUSIONRT_HAS_NVRTC
     executor_->discard_decode_jit();
     if (loaded) executor_->prepare_decode_jit(ctx);
@@ -192,6 +197,7 @@ void FusionModel::unload_cuda(CudaContext& ctx) {
 #endif
     dflash2_.reset();
     dflash2_path_.clear();
+    sessions_->flush_kv_disk_cache(ctx);
     sessions_->release_cuda_sessions();
     weights_->release(ctx);
     if (ctx.scratch_arena().capacity() > 0 && sleep_scratch_bytes_ == 0) {
@@ -252,6 +258,18 @@ void FusionModel::set_kv_host_budget_bytes(size_t bytes) {
 void FusionModel::configure_nvme_kv(std::optional<size_t> budget, std::filesystem::path directory) {
     const std::lock_guard lock(cuda_mutex_);
     sessions_->configure_nvme_kv(budget, std::move(directory));
+}
+void FusionModel::configure_kv_disk_cache(std::filesystem::path directory, uint64_t budget, unsigned min_tokens) {
+    const std::lock_guard lock(cuda_mutex_);
+    sessions_->configure_kv_disk_cache(std::move(directory), budget, min_tokens);
+}
+void FusionModel::flush_kv_disk_cache(CudaContext& ctx) {
+    const std::lock_guard lock(cuda_mutex_);
+    if (!cuda_context_id_ || sessions_->num_leases()) return;
+    require_cuda_context(ctx);
+    const auto runtime = ctx.lock_runtime();
+    const auto device = ctx.activate();
+    sessions_->flush_kv_disk_cache(ctx);
 }
 void FusionModel::enable_adaptive_host_cache(bool enabled) {
     const std::lock_guard lock(cuda_mutex_);

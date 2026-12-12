@@ -1,0 +1,245 @@
+#include "cuda_session.h"
+#include "cuda_weights.h"
+
+#ifdef FUSIONRT_ENABLE_CUDA
+#include "fusionrt/elastic_host_memory.h"
+
+#include <algorithm>
+#include <bit>
+#include <iostream>
+
+namespace fusionrt {
+
+bool CudaSessionManager::SnapshotStage::read(const GdnSnapshot& snapshot) {
+    if (!snapshot.on_nvme()) return false;
+    const auto size = snapshot.payload_bytes();
+    uint8_t* raw = nullptr;
+    const auto status = cuda_host_alloc(&raw, size);
+    if (status == cudaSuccess) pinned.reset(raw);
+    else {
+        (void)cudaGetLastError();
+        pageable.resize(size);
+        raw = pageable.data();
+    }
+    return snapshot.nvme_blob->read({raw, size});
+}
+
+void CudaSessionManager::refresh_nvme_footprint() {
+    cuda_kv_pool_.set_nvme_auxiliary_bytes(nvme_blobs_ ? nvme_blobs_->used_bytes() : 0);
+}
+
+bool CudaSessionManager::demote_archive_snapshot() {
+    if (!nvme_blobs_ || !cuda_kv_pool_.nvme_auxiliary_capacity()) return false;
+    std::vector<ArchivedSlot*> oldest;
+    for (auto& archived : archived_slots_) oldest.push_back(&archived);
+    std::ranges::sort(oldest, {}, [](const ArchivedSlot* a) { return a->last_used; });
+    for (auto* archived : oldest) {
+        for (auto& checkpoint : archived->checkpoints) {
+            auto& s = *checkpoint.snapshot;
+            if (s.pageable_host.empty()) continue;
+            // Leave a live slot's shared anchor in RAM whenever it is still in active use.
+            if (std::ranges::any_of(cuda_slots_, [&](const auto& slot) {
+                return slot && std::ranges::any_of(slot->checkpoints, [&](const auto& current) {
+                    return current.snapshot == checkpoint.snapshot;
+                });
+            })) continue;
+            try {
+                auto blob = nvme_blobs_->write(s.pageable_host, cuda_kv_pool_.nvme_auxiliary_capacity());
+                if (!blob) continue;
+                s.nvme_blob_id = blob->id();
+                s.nvme_blob = std::move(blob);
+                std::vector<uint8_t>().swap(s.pageable_host);
+                refresh_nvme_footprint();
+                return true;
+            } catch (const std::bad_alloc&) {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+void CudaSessionManager::configure_kv_disk_cache(std::filesystem::path directory, uint64_t budget, unsigned min_tokens) {
+    if (directory.empty() || !budget) {
+        kv_disk_cache_.reset();
+        return;
+    }
+    auto cache = std::make_unique<KvDiskCache>(std::move(directory), budget, min_tokens);
+    cache->scan();
+    kv_disk_cache_ = std::move(cache);
+}
+
+void CudaSessionManager::identify_kv_model(const std::filesystem::path& file) {
+    model_disk_identity_ = 0;
+    if (!kv_disk_cache_) return;
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(file, ec) && file.extension() == ".gguf") {
+        model_disk_identity_ = KvDiskCache::fingerprint(file);
+        return;
+    }
+    ec.clear();
+    const auto dir = std::filesystem::is_directory(file, ec) ? file : file.parent_path();
+    if (ec || dir.empty()) return;
+    std::vector<std::filesystem::path> components;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code file_error;
+        if (!it->is_regular_file(file_error)) continue;
+        const auto name = it->path().filename();
+        if (it->path().extension() == ".safetensors" || name == "config.json" ||
+            name == "tokenizer.json" || name == "model.safetensors.index.json")
+            components.push_back(it->path());
+    }
+    if (ec || components.empty()) return;
+    std::ranges::sort(components);
+    uint64_t hash = 14695981039346656037ULL;
+    for (const auto& part : components) {
+        const auto digest = KvDiskCache::fingerprint(part);
+        if (!digest) return;
+        for (const auto ch : part.filename().u8string()) hash = KvDiskCache::mix(hash, static_cast<uint8_t>(ch));
+        hash = KvDiskCache::mix(hash, digest);
+    }
+    model_disk_identity_ = hash;
+}
+
+void CudaSessionManager::identify_kv_synthetic(uint64_t seed) {
+    model_disk_identity_ = kv_disk_cache_ ? KvDiskCache::mix(0x46525453594e5448ULL, seed) : 0;
+}
+
+KvDiskCache::Key CudaSessionManager::disk_key(bool fused) const {
+    const auto& c = weights_.config();
+    uint64_t model = model_disk_identity_;
+    if (!model) return {};
+    for (char ch : c.arch) model = KvDiskCache::mix(model, static_cast<uint8_t>(ch));
+    for (char ch : c.model_architecture) model = KvDiskCache::mix(model, static_cast<uint8_t>(ch));
+    for (const int shape : {c.num_layers, c.vocab_size, c.dense.hidden_size, c.dense.num_attention_heads,
+                            c.dense.num_key_value_heads, c.dense.head_dim, c.gdn.num_k_heads, c.gdn.num_v_heads, c.gdn.conv_kernel_size})
+        model = KvDiskCache::mix(model, static_cast<uint32_t>(shape));
+    uint64_t runtime = 0x4652544b56303031ULL;
+    const auto mix = [&](uint64_t v) { runtime = KvDiskCache::mix(runtime, v); };
+    mix(static_cast<uint32_t>(cuda_kv_dtype_));
+    mix(static_cast<uint32_t>(gdn_state_dtype_));
+    mix(static_cast<uint32_t>(c.dense.max_seq_len));
+    mix(kKvPageTokens);
+    mix(fused);
+    mix(weights_.has_native_mtp());
+    mix(static_cast<uint32_t>(c.qwen4exp.qsa_block_tokens));
+    mix(static_cast<uint32_t>(c.qwen4exp.indexer_key_length));
+    mix(cuda_kv_page_bytes());
+    if (initialized()) mix(active().ssm_bytes);
+    return {model, runtime};
+}
+
+bool CudaSessionManager::persist_archive(CudaContext& ctx, const CudaKvPool::Table& pages,
+    std::span<const int32_t> tokens, std::span<const CudaPrefixImage> images,
+    std::span<const GdnCheckpoint> entries, int mtp_valid, bool fused, bool wait) {
+    if (!kv_disk_cache_ || !model_disk_identity_ || !images.empty() || tokens.size() < kv_disk_cache_->min_tokens())
+        return false;
+    try {
+        const GdnCheckpoint* latest = nullptr;
+        const GdnCheckpoint* anchor = nullptr;
+        for (const auto& entry : entries) {
+            if (!entry.snapshot || entry.tokens <= 0 || static_cast<size_t>(entry.tokens) > tokens.size()) continue;
+            if (!latest || latest->tokens < entry.tokens) latest = &entry;
+            if (entry.pinned && (!anchor || anchor->tokens < entry.tokens)) anchor = &entry;
+        }
+        if (anchor == latest) anchor = nullptr;
+        if ((needs_checkpoint() || weights_.has_native_mtp()) && !latest) return false;
+        std::vector<KvDiskCache::Checkpoint> checkpoints;
+        for (const auto* entry : {anchor, latest}) {
+            if (!entry) continue;
+            const auto& s = *entry->snapshot;
+            KvDiskCache::Checkpoint c;
+            c.tokens = static_cast<uint32_t>(entry->tokens);
+            c.pinned = entry->pinned;
+            c.ssm = s.ssm_bytes;
+            c.logits = s.logits_bytes;
+            c.mtp = s.mtp_hidden_bytes;
+            c.qsa = s.qsa_bytes;
+            c.payload.resize(s.payload_bytes());
+            if (s.on_nvme()) {
+                if (!s.nvme_blob->read(c.payload)) return false;
+            } else if (s.data) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(c.payload.data(), s.data.get(), c.payload.size(),
+                                                    cudaMemcpyDeviceToHost, ctx.stream()));
+                ctx.synchronize();
+            } else if (!c.payload.empty()) {
+                if (!s.on_host()) return false;
+                std::copy_n(s.host_ptr(), c.payload.size(), c.payload.data());
+            }
+            for (const auto& tail : s.qsa_tail_rope)
+                c.tail_rope.push_back({tail.block, tail.offset, static_cast<uint32_t>(tail.explicit_positions)});
+            checkpoints.push_back(std::move(c));
+        }
+        const auto bytes = cuda_kv_page_bytes();
+        const auto count = bytes ? static_cast<uint32_t>(1 + (tokens.size() - 1) / kKvPageTokens) : 0;
+        if (wait) kv_disk_cache_->update_index_after_write(true);
+        const auto export_data = [&](const auto& write) {
+            return cuda_kv_pool_.export_pages(ctx, pages, static_cast<int>(tokens.size()), write);
+        };
+        if (wait)
+            return kv_disk_cache_->write(disk_key(fused), tokens, bytes, count, static_cast<uint32_t>(mtp_valid),
+                checkpoints, export_data);
+        return kv_disk_cache_->write_deferred(disk_key(fused), tokens, bytes, count, static_cast<uint32_t>(mtp_valid),
+            std::move(checkpoints), export_data);
+    } catch (const std::exception& e) {
+        std::clog << "KV disk cache write: " << e.what() << '\n';
+        return false;
+    }
+}
+
+void CudaSessionManager::flush_kv_disk_cache(CudaContext& ctx) {
+    if (!kv_disk_cache_ || !initialized()) return;
+    kv_disk_cache_->update_index_after_write(true);
+    for (const auto& slot : cuda_slots_) {
+        if (slot) persist_archive(ctx, slot->pages, slot->cached_tokens, slot->cached_images,
+                                   slot->checkpoints, slot->mtp_kv_valid_len, slot->cached_fused, true);
+    }
+}
+
+std::optional<CudaSessionManager::ArchivedSlot> CudaSessionManager::load_disk_archive(
+    CudaContext& ctx, CudaSession& slot, const KvDiskCache::Entry& entry, int common) {
+    ArchivedSlot loaded;
+    if (entry.kv_page_bytes != cuda_kv_page_bytes() || common <= 0 ||
+        entry.tokens.size() > static_cast<size_t>(weights_.config().dense.max_seq_len) ||
+        entry.page_count != (entry.kv_page_bytes ? 1 + (entry.tokens.size() - 1) / kKvPageTokens : 0))
+        return {};
+    if (std::ranges::any_of(entry.tokens, [&](int32_t token) {
+        return token < 0 || token >= weights_.config().vocab_size;
+    })) return {};
+    try {
+        std::vector<KvDiskCache::Checkpoint> states;
+        if (!cuda_kv_pool_.import_pages(ctx, slot.kv, loaded.pages, common, [&](const auto& accept) {
+            return kv_disk_cache_->read(entry, states, accept);
+        })) return {};
+        for (auto& state : states) {
+            if (state.tokens > static_cast<uint32_t>(common)) continue;
+            auto gdn = std::make_shared<GdnSnapshot>();
+            gdn->ssm_bytes = static_cast<size_t>(state.ssm);
+            gdn->logits_bytes = static_cast<size_t>(state.logits);
+            gdn->mtp_hidden_bytes = static_cast<size_t>(state.mtp);
+            gdn->qsa_bytes = static_cast<size_t>(state.qsa);
+            gdn->pageable_host = std::move(state.payload);
+            for (const auto& tail : state.tail_rope)
+                gdn->qsa_tail_rope.push_back({tail.block, tail.offset, tail.explicit_positions != 0});
+            GdnCheckpoint checkpoint{static_cast<int>(state.tokens), std::move(gdn), state.pinned};
+            if (checkpoint_complete(slot, checkpoint, false)) loaded.checkpoints.push_back(std::move(checkpoint));
+        }
+        if (needs_checkpoint(slot) && loaded.checkpoints.empty()) {
+            cuda_kv_pool_.truncate(loaded.pages, 0);
+            return {};
+        }
+        std::ranges::sort(loaded.checkpoints, {}, &GdnCheckpoint::tokens);
+        loaded.cached_tokens.assign(entry.tokens.begin(), entry.tokens.begin() + common);
+        loaded.mtp_kv_valid_len = std::min(static_cast<int>(entry.mtp_valid), common);
+        loaded.last_used = ++slot_clock_;
+        kv_disk_cache_->mark_used(entry.path);
+        return loaded;
+    } catch (const std::exception& e) {
+        cuda_kv_pool_.truncate(loaded.pages, 0);
+        std::clog << "KV disk cache restore: " << e.what() << '\n';
+        return {};
+    }
+}
+
+}  // namespace fusionrt
+#endif

@@ -63,7 +63,8 @@ void print_usage(std::string_view command = {}) {
     const auto show = [&](std::string_view name) { return command.empty() || command == name; };
     const auto sampling = "  [--temp N] [--top-k N] [--top-p N] [--min-p N] [--repeat-penalty N] [--seed N]\n";
     const auto placement = "  CUDA: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4|tq3] [--profile FILE|--no-profile] [--threads N] [--cpu-affinity auto|spread|none]\n"
-                           "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB] [--nvme-kv-gb GiB] [--nvme-kv-dir PATH] [--gdn-state-dtype fp32|bf16]\n"
+                           "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB] [--nvme-kv-gb GiB] [--nvme-kv-dir PATH] [--kv-cache-dir PATH] [--kv-cache-gb GiB]\n"
+                           "        [--kv-cache-min-tokens N] [--gdn-state-dtype fp32|bf16]\n"
                            "  [--moe-gpu-experts N] [--moe-route-profile FILE] [--moe-dynamic-cache]\n"
                            "  [--moe-global-arena|--no-moe-global-arena] [--moe-fprof FILE] [--save-moe-fprof FILE] [--vram-reserve-mib N] [--ram-reserve-mib N]\n"
                            "  [--pin-l2 auto|GiB] [--hc8|--no-hc8] [--mtp-draft-q2]\n";
@@ -260,7 +261,9 @@ struct CudaPlacementOptions {
     static constexpr size_t mib = 1024 * 1024;
     size_t vram = 0, host = 0;
     std::optional<size_t> nvme_bytes;
-    std::filesystem::path nvme_dir;
+    std::filesystem::path nvme_dir, cache_dir;
+    uint64_t cache_budget = uint64_t{16} << 30;
+    unsigned cache_min_tokens = 4096;
     int experts = -1, threads = 0;
     bool specified = false, cuda_only = false, spread_affinity = true, dynamic_cache = false;
     bool fit = true, fit_explicit = false, host_explicit = false, host_adaptive = false;
@@ -383,6 +386,26 @@ struct CudaPlacementOptions {
             specified = cuda_only = true;
             return true;
         }
+        if (option == "--kv-cache-dir") {
+            if (value.empty() || value.starts_with("--")) throw std::invalid_argument("Expected a directory for --kv-cache-dir");
+            cache_dir = utf8_path(std::string(value));
+            specified = cuda_only = true;
+            return true;
+        }
+        if (option == "--kv-cache-gb") {
+            constexpr uint64_t gib = uint64_t{1} << 30;
+            const auto n = parse_integer<uint64_t>(option, value);
+            if (n > std::numeric_limits<uint64_t>::max() / gib) throw std::invalid_argument("Disk KV cache budget is too large");
+            cache_budget = n * gib;
+            specified = cuda_only = true;
+            return true;
+        }
+        if (option == "--kv-cache-min-tokens") {
+            cache_min_tokens = parse_integer<unsigned>(option, value);
+            if (cache_min_tokens == 0) throw std::invalid_argument("Expected positive --kv-cache-min-tokens");
+            specified = cuda_only = true;
+            return true;
+        }
         if (option == "--nvme-kv-dir") {
             if (value.empty() || value.starts_with("--")) throw std::invalid_argument("Expected a directory for --nvme-kv-dir");
             nvme_dir = utf8_path(std::string(value));
@@ -429,6 +452,7 @@ struct CudaPlacementOptions {
         model.set_kv_vram_budget_bytes(vram);
         model.set_kv_host_budget_bytes(host);
         model.configure_nvme_kv(nvme_bytes, nvme_dir);
+        model.configure_kv_disk_cache(cache_dir, cache_budget, cache_min_tokens);
         model.enable_adaptive_host_cache(host_adaptive);
         model.set_gdn_state_dtype(gdn_state);
         model.set_moe_gpu_experts(experts);
@@ -436,6 +460,22 @@ struct CudaPlacementOptions {
     }
 #endif
 };
+
+#ifdef FUSIONRT_ENABLE_CUDA
+struct FlushDiskKvOnExit {
+    CudaContext& ctx;
+    FusionModel& model;
+    bool enabled;
+    ~FlushDiskKvOnExit() noexcept {
+        if (!enabled) return;
+        try {
+            model.flush_kv_disk_cache(ctx);
+        } catch (const std::exception& e) {
+            std::clog << "KV disk cache shutdown: " << e.what() << '\n';
+        }
+    }
+};
+#endif
 
 bool is_gguf(const std::string& path) {
     return utf8_path(path).extension() == ".gguf";
@@ -1016,6 +1056,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             throw std::runtime_error("Error reading model metadata for --lazy: " + cfg_err);
     }
     FusionModel model(std::move(initial_cfg));
+    const FlushDiskKvOnExit flush_disk_kv{ctx, model, !placement.cache_dir.empty() && placement.cache_budget != 0};
     model.set_num_slots(slots);
     auto serve_placement = placement;
     if (cmd == "serve" && !serve_placement.host_explicit) {
@@ -1779,6 +1820,7 @@ int cmd_run(int argc, char** argv) {
             ? std::min<size_t>(cuda_prefill_scratch_mib(0), 144)
             : cuda_prefill_scratch_mib(ubatch.value_or(0));
         CudaContext ctx(0, model_path.empty() ? 512 : 0, run_scratch_mib);
+        const FlushDiskKvOnExit flush_disk_kv{ctx, model, !placement.cache_dir.empty() && placement.cache_budget != 0};
         if (ubatch) ctx.set_prefill_batch(*ubatch);
         const auto load_start = std::chrono::steady_clock::now();
         placement.apply(ctx, model);
@@ -1866,8 +1908,10 @@ int cmd_run(int argc, char** argv) {
         options.layer_trace = layer_trace.empty() ? nullptr : &trace;
         options.warn_on_graph_fallback = graph_option.value_or(false);
         options.block_diffusion = block_diffusion;
+        options.reuse_prefix = !block_diffusion && !placement.cache_dir.empty() && placement.cache_budget != 0;
         if (warmup > 0) {
             auto warm_options = options;
+            warm_options.reuse_prefix = false;
             warm_options.op_trace = nullptr;
             warm_options.layer_trace = nullptr;
             model.generate_cuda(ctx, prompt_ids, warmup, use_fused, use_graph, nullptr, false, 0, -1, warm_options);

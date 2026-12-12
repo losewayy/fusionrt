@@ -98,6 +98,8 @@ public:
     size_t cuda_private_allocation_bytes() const;
     void set_kv_host_budget_bytes(size_t bytes);
     void configure_nvme_kv(std::optional<size_t> budget, std::filesystem::path directory);
+    void configure_kv_disk_cache(std::filesystem::path, uint64_t budget, unsigned min_tokens);
+    void flush_kv_disk_cache(CudaContext&);
     void enable_adaptive_host_cache(bool enabled);
     void set_gdn_state_dtype(DType dtype);
     void set_moe_gpu_experts(int count);
