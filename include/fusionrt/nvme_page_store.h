@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
+#include <span>
 #include <vector>
 
 namespace fusionrt {
@@ -40,12 +41,18 @@ public:
     // Reads exact `bytes` (must equal page_bytes()) back from `slot` into `dst`.
     bool read_page(int64_t slot, void* dst, size_t bytes);
 
-    // Releases `slot` for immediate reuse.
+    // Batches use one sector-aligned buffer with aligned_page_bytes() stride.
+    bool write_pages_aligned(const void*, size_t count, std::vector<int64_t>& out_slots);
+    bool read_pages_aligned(std::span<const int64_t>, void*);
+
+    // Releases the slot for immediate reuse.
     void free_page(int64_t slot) noexcept;
 
 private:
     bool open_backing_file(const std::filesystem::path& dir);
     void close_backing_file() noexcept;
+    bool transfer(bool write, void* buffer, uint64_t offset, size_t bytes) noexcept;
+    bool capacity_locked(size_t count) const noexcept;
 
     mutable std::mutex mu_;
     size_t page_bytes_ = 0;
@@ -55,6 +62,7 @@ private:
 
     void* bounce_ = nullptr;
     int64_t next_slot_ = 0;
+    std::vector<uint8_t> live_;
     std::vector<int64_t> free_slots_;
     size_t active_pages_ = 0;
 

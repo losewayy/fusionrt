@@ -3,6 +3,7 @@
 #include "fusionrt/model_types.h"
 #include "fusionrt/sampler.h"
 #include <atomic>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 
@@ -96,6 +97,7 @@ public:
     size_t cuda_transient_vision_reserve_bytes() const;
     size_t cuda_private_allocation_bytes() const;
     void set_kv_host_budget_bytes(size_t bytes);
+    void configure_nvme_kv(std::optional<size_t> budget, std::filesystem::path directory);
     void enable_adaptive_host_cache(bool enabled);
     void set_gdn_state_dtype(DType dtype);
     void set_moe_gpu_experts(int count);

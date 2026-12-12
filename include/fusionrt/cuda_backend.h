@@ -458,6 +458,7 @@ public:
     void set_kv_vram_budget_bytes(size_t bytes);
     void set_kv_host_budget_bytes(size_t bytes);
     void set_kv_nvme_budget_bytes(size_t bytes);
+    void set_kv_nvme_dir(std::filesystem::path);
     size_t vram_budget_bytes() const { return vram_budget_bytes_; }
     size_t host_budget_bytes() const { return host_budget_bytes_; }
     size_t nvme_budget_bytes() const { return nvme_budget_bytes_; }
@@ -470,6 +471,7 @@ public:
     int nvme_pages() const { return nvme_pages_; }
     size_t demote_host_pages_to_nvme(size_t max_pages = ~size_t{0});
     int spilled_pages(const Table&, int tokens) const;
+    int nvme_spilled_pages(const Table&, int tokens) const;
     size_t pending_growth_bytes(const Table&, int first_write, int tokens) const;
 
 private:
@@ -521,7 +523,11 @@ private:
     int nvme_pages_ = 0;
     int host_free_ = -1;
     std::unique_ptr<NvmePageStore> nvme_store_;
-    PinnedPage nvme_staging_{nullptr, cuda_host_free};
+    std::filesystem::path nvme_dir_;
+    std::array<PinnedPage, 2> nvme_staging_{
+        PinnedPage{nullptr, cuda_host_free}, PinnedPage{nullptr, cuda_host_free}};
+    size_t nvme_batch_pages_ = 0;
+    uint8_t* aligned_nvme_staging(size_t index) const;
 };
 
 void check_cuda(cudaError_t err, const char* expr, const char* file, int line);

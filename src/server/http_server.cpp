@@ -821,9 +821,13 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
             const auto mem = model.cuda_cache_memory();
             health["nvme_kv_bytes"] = static_cast<int64_t>(mem.nvme_kv_bytes);
             health["nvme_kv_pages"] = mem.nvme_kv_pages;
+            health["nvme_kv_budget_bytes"] = static_cast<int64_t>(mem.nvme_kv_budget_bytes);
+            health["archived_slots"] = static_cast<int64_t>(mem.archived_slots);
         } else {
             health["nvme_kv_bytes"] = static_cast<int64_t>(0);
             health["nvme_kv_pages"] = 0;
+            health["nvme_kv_budget_bytes"] = static_cast<int64_t>(0);
+            health["archived_slots"] = 0;
         }
         health["process_ram_bytes"] = static_cast<int64_t>(elastic_host::process_working_set_bytes());
         return health;

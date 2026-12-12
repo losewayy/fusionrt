@@ -130,26 +130,49 @@ void CudaKvPool::set_kv_host_budget_bytes(size_t bytes) {
 }
 
 void CudaKvPool::set_kv_nvme_budget_bytes(size_t bytes) {
-    if (bytes != 0 && bytes < nvme_bytes()) throw std::invalid_argument("NVMe KV budget is below existing allocation");
+    if (nvme_pages_ && (!bytes || static_cast<size_t>(nvme_pages_) > bytes / nvme_store_->aligned_page_bytes()))
+        throw std::invalid_argument("NVMe KV budget is below existing allocation");
     nvme_budget_bytes_ = bytes;
     if (nvme_store_) nvme_store_->set_budget_bytes(bytes);
+}
+
+void CudaKvPool::set_kv_nvme_dir(std::filesystem::path dir) {
+    if (dir == nvme_dir_) return;
+    if (nvme_pages_) throw std::logic_error("Cannot change the NVMe KV directory while pages are stored");
+    nvme_store_.reset();
+    nvme_dir_ = std::move(dir);
+}
+
+uint8_t* CudaKvPool::aligned_nvme_staging(size_t index) const {
+    const auto address = reinterpret_cast<uintptr_t>(nvme_staging_[index].get());
+    const auto sector = NvmePageStore::kSectorBytes;
+    return reinterpret_cast<uint8_t*>((address + sector - 1) & ~(sector - 1));
 }
 
 bool CudaKvPool::ensure_nvme_tier() {
     if (nvme_budget_bytes_ == 0 || page_bytes_ == 0) return false;
     if (!nvme_store_) {
-        auto store = std::make_unique<NvmePageStore>(page_bytes_, nvme_budget_bytes_);
+        auto store = std::make_unique<NvmePageStore>(page_bytes_, nvme_budget_bytes_, nvme_dir_);
         if (!store->valid()) return false;
         nvme_store_ = std::move(store);
     }
-    if (!nvme_staging_) {
-        uint8_t* ptr = nullptr;
-        const auto status = cuda_host_alloc(&ptr, page_bytes_);
-        if (status != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
+    if (!nvme_staging_[0]) {
+        constexpr size_t batch_bytes = size_t{8} << 20;
+        const auto stride = nvme_store_->aligned_page_bytes();
+        const auto count = std::clamp(batch_bytes / stride, size_t{1}, size_t{64});
+        const auto bytes = count * stride + NvmePageStore::kSectorBytes - 1;
+        std::array<PinnedPage, 2> buffers{PinnedPage{nullptr, cuda_host_free}, PinnedPage{nullptr, cuda_host_free}};
+        for (auto& buffer : buffers) {
+            uint8_t* ptr = nullptr;
+            const auto status = cuda_host_alloc(&ptr, bytes);
+            if (status != cudaSuccess) {
+                (void)cudaGetLastError();
+                return false;
+            }
+            buffer.reset(ptr);
         }
-        nvme_staging_.reset(ptr);
+        nvme_staging_ = std::move(buffers);
+        nvme_batch_pages_ = count;
     }
     return true;
 }
@@ -358,14 +381,29 @@ void CudaKvPool::spill_pages_to_host(CudaContext& ctx, std::span<const SpillPage
     if (!nvme_indices.empty()) {
         nvme_slots.reserve(nvme_indices.size());
         try {
-            for (const size_t idx : nvme_indices) {
-                const auto& page = physical_[victims[idx].device_id];
-                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(nvme_staging_.get(), page.data, page_bytes_,
-                                                    cudaMemcpyDeviceToHost, ctx.stream()));
-                ctx.synchronize();
-                const int64_t slot = nvme_store_->write_page(nvme_staging_.get(), page_bytes_);
-                if (slot < 0) throw KvVramExhausted("Failed to write KV page to NVMe tier");
-                nvme_slots.push_back(slot);
+            std::array<CudaTimingEvent, 2> ready;
+            const size_t stride = nvme_store_->aligned_page_bytes();
+            const auto stage = [&](size_t begin, size_t buffer) {
+                const auto count = std::min(nvme_batch_pages_, nvme_indices.size() - begin);
+                auto* dst = aligned_nvme_staging(buffer);
+                for (size_t k = 0; k < count; ++k) {
+                    const auto& page = physical_[victims[nvme_indices[begin + k]].device_id];
+                    std::memset(dst + k * stride + page_bytes_, 0, stride - page_bytes_);
+                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst + k * stride, page.data, page_bytes_,
+                                                        cudaMemcpyDeviceToHost, ctx.stream()));
+                }
+                ready[buffer].record(ctx.stream());
+            };
+            stage(0, 0);
+            for (size_t begin = 0, buffer = 0; begin < nvme_indices.size(); begin += nvme_batch_pages_, buffer ^= 1) {
+                const size_t next = begin + nvme_batch_pages_;
+                if (next < nvme_indices.size()) stage(next, buffer ^ 1);
+                ready[buffer].synchronize();
+                std::vector<int64_t> slots;
+                if (!nvme_store_->write_pages_aligned(aligned_nvme_staging(buffer),
+                        std::min(nvme_batch_pages_, nvme_indices.size() - begin), slots))
+                    throw KvVramExhausted("Failed to write KV pages to NVMe tier");
+                nvme_slots.insert(nvme_slots.end(), slots.begin(), slots.end());
             }
         } catch (...) {
             (void)cudaStreamSynchronize(ctx.stream());
@@ -399,7 +437,7 @@ void CudaKvPool::exchange_spilled_pages(CudaContext& ctx, Table& table, int requ
     const int kept = std::min(requested, static_cast<int>(table.pages_.size()));
     for (int p = 0; p < kept && incoming.size() < victims.size(); ++p) {
         const int id = table.pages_[p];
-        if (id < 0 && host_[-id - 1].refs == 1) incoming.push_back(p);
+        if (id < 0 && host_[-id - 1].refs == 1 && host_[-id - 1].nvme_slot < 0) incoming.push_back(p);
     }
     if (incoming.size() != victims.size()) {
         throw KvVramExhausted("KV VRAM exhausted and host KV budget cannot hold the spill");
@@ -411,33 +449,13 @@ void CudaKvPool::exchange_spilled_pages(CudaContext& ctx, Table& table, int requ
     const size_t chunk = std::min(page_bytes_, arena.capacity() - std::min(arena.capacity(), aligned));
     if (chunk == 0) throw KvVramExhausted("No CUDA scratch available for a full-tier KV exchange");
     auto* scratch = arena.alloc(chunk);
-    std::vector<std::pair<int, int64_t>> swapped_nvme;  // (host_id, new_nvme_slot)
     try {
         const auto stream = ctx.stream();
         for (size_t i = 0; i < victims.size(); ++i) {
             auto* gpu = physical_[victims[i].device_id].data;
             const int host_id = -table.pages_[incoming[i]] - 1;
             auto& hpage = host_[host_id];
-            if (hpage.nvme_slot >= 0) {
-                if (!nvme_store_ || !nvme_staging_ ||
-                    !nvme_store_->read_page(hpage.nvme_slot, nvme_staging_.get(), page_bytes_)) {
-                    throw KvVramExhausted("Failed to read KV page from NVMe tier during exchange");
-                }
-                std::vector<uint8_t> outgoing(page_bytes_);
-                for (size_t offset = 0; offset < page_bytes_; offset += chunk) {
-                    const size_t bytes = std::min(chunk, page_bytes_ - offset);
-                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(scratch, gpu + offset, bytes, cudaMemcpyDeviceToDevice, stream));
-                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(gpu + offset, nvme_staging_.get() + offset, bytes,
-                                                        cudaMemcpyHostToDevice, stream));
-                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(nvme_staging_.get() + offset, scratch, bytes,
-                                                        cudaMemcpyDeviceToHost, stream));
-                }
-                ctx.synchronize();
-                std::memcpy(outgoing.data(), nvme_staging_.get(), page_bytes_);
-                const int64_t new_slot = nvme_store_->write_page(outgoing.data(), page_bytes_);
-                if (new_slot < 0) throw KvVramExhausted("Failed to write KV page to NVMe tier during exchange");
-                swapped_nvme.emplace_back(host_id, new_slot);
-            } else {
+            {
                 auto* host = hpage.data.get();
                 for (size_t offset = 0; offset < page_bytes_; offset += chunk) {
                     const size_t bytes = std::min(chunk, page_bytes_ - offset);
@@ -450,18 +468,10 @@ void CudaKvPool::exchange_spilled_pages(CudaContext& ctx, Table& table, int requ
         ctx.synchronize();
     } catch (...) {
         (void)cudaStreamSynchronize(ctx.stream());
-        for (const auto& [hid, nslot] : swapped_nvme) {
-            if (nvme_store_) nvme_store_->free_page(nslot);
-        }
         arena.reset(mark);
         throw;
     }
     arena.reset(mark);
-    for (const auto& [hid, nslot] : swapped_nvme) {
-        const int64_t old_slot = host_[hid].nvme_slot;
-        host_[hid].nvme_slot = nslot;
-        if (nvme_store_ && old_slot >= 0) nvme_store_->free_page(old_slot);
-    }
     for (size_t i = 0; i < victims.size(); ++i) {
         const auto& victim = victims[i];
         const int host_id = -table.pages_[incoming[i]] - 1;
@@ -480,6 +490,13 @@ int CudaKvPool::spilled_pages(const Table& table, int tokens) const {
     return static_cast<int>(std::count_if(table.pages_.begin(), end, [](int id) { return id < 0; }));
 }
 
+int CudaKvPool::nvme_spilled_pages(const Table& table, int tokens) const {
+    if (!table.spilled_) return 0;
+    const auto end = table.pages_.begin() + std::min(kv_pages_for(tokens), static_cast<int>(table.pages_.size()));
+    return static_cast<int>(std::count_if(table.pages_.begin(), end,
+        [&](int id) { return id < 0 && host_[-id - 1].nvme_slot >= 0; }));
+}
+
 void CudaKvPool::restore_pages_from_host(CudaContext& ctx, Table& table, int requested) {
     std::vector<std::pair<int, int>> batch;
     const int kept = std::min(requested, static_cast<int>(table.pages_.size()));
@@ -488,26 +505,37 @@ void CudaKvPool::restore_pages_from_host(CudaContext& ctx, Table& table, int req
     }
     if (batch.empty()) return;
     try {
-        bool has_ram_async = false;
+        std::vector<std::pair<int64_t, int>> disk;
         for (auto& [index, id] : batch) {
             id = acquire();
             const auto& hpage = host_[-table.pages_[index] - 1];
-            if (hpage.nvme_slot >= 0) {
-                if (!nvme_store_ || !nvme_staging_ ||
-                    !nvme_store_->read_page(hpage.nvme_slot, nvme_staging_.get(), page_bytes_)) {
-                    throw KvVramExhausted("Failed to restore KV page from NVMe tier");
+            if (hpage.nvme_slot >= 0) disk.emplace_back(hpage.nvme_slot, id);
+            else FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(physical_[id].data, hpage.data.get(),
+                                                    page_bytes_, cudaMemcpyHostToDevice, ctx.stream()));
+        }
+        if (!disk.empty()) {
+            if (!nvme_store_ || !nvme_staging_[0])
+                throw KvVramExhausted("NVMe KV staging is unavailable");
+            std::array<CudaTimingEvent, 2> done;
+            std::vector<int64_t> slots;
+            slots.reserve(nvme_batch_pages_);
+            const auto stride = nvme_store_->aligned_page_bytes();
+            for (size_t begin = 0, buffer = 0; begin < disk.size(); begin += nvme_batch_pages_, buffer ^= 1) {
+                if (begin >= 2 * nvme_batch_pages_) done[buffer].synchronize();
+                const size_t count = std::min(nvme_batch_pages_, disk.size() - begin);
+                slots.clear();
+                for (size_t k = 0; k < count; ++k) slots.push_back(disk[begin + k].first);
+                auto* src = aligned_nvme_staging(buffer);
+                if (!nvme_store_->read_pages_aligned(slots, src))
+                    throw KvVramExhausted("Failed to restore KV pages from NVMe tier");
+                for (size_t k = 0; k < count; ++k) {
+                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(physical_[disk[begin + k].second].data,
+                        src + k * stride, page_bytes_, cudaMemcpyHostToDevice, ctx.stream()));
                 }
-                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(physical_[id].data, nvme_staging_.get(),
-                                                    page_bytes_, cudaMemcpyHostToDevice, ctx.stream()));
-                ctx.synchronize();
-                has_ram_async = false;
-            } else {
-                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(physical_[id].data, hpage.data.get(),
-                                                    page_bytes_, cudaMemcpyHostToDevice, ctx.stream()));
-                has_ram_async = true;
+                done[buffer].record(ctx.stream());
             }
         }
-        if (has_ram_async) ctx.synchronize();
+        ctx.synchronize();
     } catch (...) {
         (void)cudaStreamSynchronize(ctx.stream());
         for (const auto& entry : batch) {
@@ -743,7 +771,8 @@ void CudaKvPool::release() {
     nvme_pages_ = 0;
     host_free_ = -1;
     nvme_store_.reset();
-    nvme_staging_.reset();
+    for (auto& buffer : nvme_staging_) buffer.reset();
+    nvme_batch_pages_ = 0;
 }
 
 CudaArena::~CudaArena() {

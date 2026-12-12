@@ -63,7 +63,7 @@ void print_usage(std::string_view command = {}) {
     const auto show = [&](std::string_view name) { return command.empty() || command == name; };
     const auto sampling = "  [--temp N] [--top-k N] [--top-p N] [--min-p N] [--repeat-penalty N] [--seed N]\n";
     const auto placement = "  CUDA: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4|tq3] [--profile FILE|--no-profile] [--threads N] [--cpu-affinity auto|spread|none]\n"
-                           "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB] [--gdn-state-dtype fp32|bf16]\n"
+                           "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB] [--nvme-kv-gb GiB] [--nvme-kv-dir PATH] [--gdn-state-dtype fp32|bf16]\n"
                            "  [--moe-gpu-experts N] [--moe-route-profile FILE] [--moe-dynamic-cache]\n"
                            "  [--moe-global-arena|--no-moe-global-arena] [--moe-fprof FILE] [--save-moe-fprof FILE] [--vram-reserve-mib N] [--ram-reserve-mib N]\n"
                            "  [--pin-l2 auto|GiB] [--hc8|--no-hc8] [--mtp-draft-q2]\n";
@@ -259,6 +259,8 @@ struct SpeculativeArgs : cli::SpeculativeArgs {
 struct CudaPlacementOptions {
     static constexpr size_t mib = 1024 * 1024;
     size_t vram = 0, host = 0;
+    std::optional<size_t> nvme_bytes;
+    std::filesystem::path nvme_dir;
     int experts = -1, threads = 0;
     bool specified = false, cuda_only = false, spread_affinity = true, dynamic_cache = false;
     bool fit = true, fit_explicit = false, host_explicit = false, host_adaptive = false;
@@ -381,6 +383,20 @@ struct CudaPlacementOptions {
             specified = cuda_only = true;
             return true;
         }
+        if (option == "--nvme-kv-dir") {
+            if (value.empty() || value.starts_with("--")) throw std::invalid_argument("Expected a directory for --nvme-kv-dir");
+            nvme_dir = utf8_path(std::string(value));
+            specified = cuda_only = true;
+            return true;
+        }
+        if (option == "--nvme-kv-gb") {
+            constexpr size_t gib = size_t{1} << 30;
+            const auto n = parse_integer<size_t>(option, value);
+            if (n > std::numeric_limits<size_t>::max() / gib) throw std::invalid_argument("NVMe KV budget is too large");
+            nvme_bytes = n * gib;
+            specified = cuda_only = true;
+            return true;
+        }
         if (option != "--kv-vram-mb" && option != "--host-kv-mb" && option != "--moe-gpu-experts" && option != "--threads")
             return false;
         if (option == "--threads") {
@@ -412,6 +428,7 @@ struct CudaPlacementOptions {
         ctx.set_moe_pcie_frac(moe_pcie_frac);
         model.set_kv_vram_budget_bytes(vram);
         model.set_kv_host_budget_bytes(host);
+        model.configure_nvme_kv(nvme_bytes, nvme_dir);
         model.enable_adaptive_host_cache(host_adaptive);
         model.set_gdn_state_dtype(gdn_state);
         model.set_moe_gpu_experts(experts);

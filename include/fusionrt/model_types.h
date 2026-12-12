@@ -302,6 +302,8 @@ struct ModelMemory {
     int host_kv_pages = 0;
     size_t nvme_kv_bytes = 0;
     int nvme_kv_pages = 0;
+    size_t nvme_kv_budget_bytes = 0;
+    size_t archived_slots = 0;
     size_t ssm_bytes = 0;
     size_t host_ssm_bytes = 0;
     size_t persistent_bytes = 0;

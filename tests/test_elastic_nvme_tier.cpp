@@ -6,7 +6,10 @@
 #include "fusionrt/cuda_backend.h"
 #endif
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <memory>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -99,7 +102,131 @@ static void test_elastic_host_memory_reclaim() {
               << (elastic_host::process_working_set_bytes() >> 20) << ")\n";
 }
 
+static void test_nvme_aligned_batches() {
+    const auto root = std::filesystem::temp_directory_path() /
+        ("fusionrt-batch-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    constexpr size_t stride = 4096, n = 8;
+    std::vector<uint8_t> input((n + 1) * stride), output((n + 1) * stride);
+    const auto aligned = [](auto& bytes) {
+        const auto addr = reinterpret_cast<uintptr_t>(bytes.data());
+        return reinterpret_cast<uint8_t*>((addr + stride - 1) & ~(stride - 1));
+    };
+    auto* in = aligned(input);
+    auto* out = aligned(output);
+    for (size_t i = 0; i < n * stride; ++i) in[i] = static_cast<uint8_t>((i * 13 + i / stride * 37) & 255);
+    {
+        NvmePageStore store(stride - 57, n * stride, root);
+        CHECK(store.valid());
+        CHECK(std::filesystem::is_directory(root));
+        std::vector<int64_t> ids;
+        CHECK(!store.write_pages_aligned(in + 1, n, ids));
+        CHECK(store.write_pages_aligned(in, n, ids));
+        CHECK(ids.size() == n && ids.back() - ids.front() == n - 1);
+        auto invalid = ids;
+        CHECK(!store.write_pages_aligned(in, 1, invalid) && invalid == ids);
+        CHECK(store.read_pages_aligned(ids, out));
+        CHECK(std::equal(in, in + n * stride, out));
+        store.free_page(ids[0]);
+        store.free_page(ids[0]);  // repeated release must not add a duplicate slot
+        store.free_page(ids[2]);
+        store.free_page(ids[5]);
+        CHECK(store.active_pages() == 5);
+        CHECK(!store.read_pages_aligned({ids.data(), 1}, out));
+        std::vector<int64_t> holes;
+        CHECK(store.write_pages_aligned(in, 3, holes));
+        CHECK(holes == std::vector<int64_t>({ids[0], ids[2], ids[5]}));
+        std::reverse(holes.begin(), holes.end());
+        CHECK(store.read_pages_aligned(holes, out));
+        CHECK(std::equal(in + 2 * stride, in + 3 * stride, out));
+        CHECK(std::equal(in, in + stride, out + 2 * stride));
+    }
+    CHECK(std::filesystem::is_empty(root));
+    std::filesystem::remove(root);
+}
+
+static void measure_nvme_aligned_io() {
+    constexpr size_t sector = NvmePageStore::kSectorBytes, bytes = 8 * sector, count = 128, total = count * bytes;
+    NvmePageStore store(bytes, total);
+    CHECK(store.valid());
+    std::vector<uint8_t> source(total + sector), destination(total + sector);
+    const auto aligned = [](auto& buffer) {
+        const auto addr = reinterpret_cast<uintptr_t>(buffer.data());
+        return reinterpret_cast<uint8_t*>((addr + sector - 1) & ~(sector - 1));
+    };
+    auto* input = aligned(source);
+    auto* output = aligned(destination);
+    for (size_t i = 0; i < total; ++i) input[i] = static_cast<uint8_t>((i * 71 + i / bytes) & 255);
+    const auto now = std::chrono::steady_clock::now;
+    using Ms = std::chrono::duration<double, std::milli>;
+    std::vector<int64_t> pages(count);
+    const auto single_start = now();
+    for (size_t i = 0; i < count; ++i) {
+        pages[i] = store.write_page(input + i * bytes, bytes);
+        CHECK(pages[i] >= 0);
+    }
+    const auto single_read = now();
+    for (size_t i = 0; i < count; ++i) CHECK(store.read_page(pages[i], output + i * bytes, bytes));
+    const auto single_end = now();
+    CHECK(std::equal(input, input + total, output));
+    for (const auto page : pages) store.free_page(page);
+    const auto batch_start = now();
+    CHECK(store.write_pages_aligned(input, count, pages));
+    const auto batch_read = now();
+    CHECK(store.read_pages_aligned(pages, output));
+    const auto batch_end = now();
+    CHECK(std::equal(input, input + total, output));
+    std::cout << "[CHECK] NVMe 128-page single vs. batch: write "
+              << Ms(single_read - single_start).count() << " / " << Ms(batch_read - batch_start).count()
+              << " ms, read " << Ms(single_end - single_read).count() << " / "
+              << Ms(batch_end - batch_read).count() << " ms\n";
+}
+
 #ifdef FUSIONRT_ENABLE_CUDA
+static void test_cuda_kv_pool_nvme_multi_batch() {
+    CudaContext ctx(0, 64, 64);
+    const auto device = ctx.activate();
+    constexpr int n = 128, heads = 2, hd = 64;
+    const auto elements = int64_t{kKvPageTokens} * heads * hd;
+    const auto plane_bytes = row_nbytes(DType::F16, elements);
+    const auto bytes = 2 * plane_bytes;
+    uint8_t** device_table = nullptr;
+    FUSIONRT_CUDA_CHECK(cudaMalloc(&device_table, n * sizeof(uint8_t*)));
+    const std::unique_ptr<void, decltype(&cudaFree)> table_guard(device_table, cudaFree);
+    const std::array views{CudaKvView{device_table, plane_bytes, static_cast<int>(elements), n, DType::F16, false}};
+    CudaKvPool pool;
+    pool.set_kv_vram_budget_bytes(n * bytes);
+    pool.set_kv_nvme_budget_bytes(n * bytes);
+    CudaKvPool::Table table;
+    pool.ensure(ctx, views, table, 0, n * kKvPageTokens);
+    std::vector<uint8_t*> pointers(n);
+    std::vector<uint8_t> expected(bytes), actual(bytes);
+    const auto pattern = [&](int page) {
+        for (size_t i = 0; i < bytes; ++i) expected[i] = static_cast<uint8_t>((i * 13 + page * 37) & 255);
+    };
+    FUSIONRT_CUDA_CHECK(cudaMemcpy(pointers.data(), device_table, n * sizeof(uint8_t*), cudaMemcpyDeviceToHost));
+    for (int page = 0; page < n; ++page) {
+        pattern(page);
+        FUSIONRT_CUDA_CHECK(cudaMemcpy(pointers[page], expected.data(), bytes, cudaMemcpyHostToDevice));
+    }
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(pool.spill_table_to_host(ctx, table));
+    CHECK(pool.nvme_spilled_pages(table, n * kKvPageTokens) == n && pool.pages() == 0);
+    const auto spilled = std::chrono::steady_clock::now();
+    pool.ensure(ctx, views, table, n * kKvPageTokens, n * kKvPageTokens);
+    const auto restored = std::chrono::steady_clock::now();
+    CHECK(pool.nvme_pages() == 0);
+    FUSIONRT_CUDA_CHECK(cudaMemcpy(pointers.data(), device_table, n * sizeof(uint8_t*), cudaMemcpyDeviceToHost));
+    for (int page = 0; page < n; ++page) {
+        pattern(page);
+        FUSIONRT_CUDA_CHECK(cudaMemcpy(actual.data(), pointers[page], bytes, cudaMemcpyDeviceToHost));
+        CHECK(actual == expected);
+    }
+    pool.truncate(table, 0);
+    using Milliseconds = std::chrono::duration<double, std::milli>;
+    std::cout << "[PASS] 128-page aligned NVMe pipeline: spill " << Milliseconds(spilled-start).count()
+              << " ms, restore " << Milliseconds(restored-spilled).count() << " ms\n";
+}
+
 static void test_cuda_kv_pool_nvme_tier() {
     CudaContext ctx(0, 64, 64);
     const auto device = ctx.activate();
@@ -181,9 +308,12 @@ static void test_cuda_kv_pool_nvme_tier() {
 int main() {
     try {
         test_nvme_page_store_roundtrip();
+        test_nvme_aligned_batches();
+        measure_nvme_aligned_io();
         test_elastic_host_memory_reclaim();
 #ifdef FUSIONRT_ENABLE_CUDA
         test_cuda_kv_pool_nvme_tier();
+        test_cuda_kv_pool_nvme_multi_batch();
 #endif
         std::cout << "ALL ELASTIC HOST & NVME TIER TESTS PASSED!\n";
         return 0;

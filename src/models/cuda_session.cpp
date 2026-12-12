@@ -1158,6 +1158,8 @@ ModelMemory CudaSessionManager::cache_memory() const {
     result.host_kv_pages = cuda_kv_pool_.host_pages();
     result.nvme_kv_bytes = cuda_kv_pool_.nvme_bytes();
     result.nvme_kv_pages = cuda_kv_pool_.nvme_pages();
+    result.nvme_kv_budget_bytes = cuda_kv_pool_.nvme_budget_bytes();
+    result.archived_slots = archived_slots_.size();
     std::unordered_set<const GdnSnapshot*> counted;
     auto account_checkpoints = [&](const std::vector<GdnCheckpoint>& checkpoints) {
         for (const auto& checkpoint : checkpoints) {
@@ -1238,6 +1240,8 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
                 const bool exact = checkpoint.tokens == length;
                 if (exact && !state_only && !exact_logits(snapshot)) continue;
                 const auto spills = cuda_kv_pool_.spilled_pages(pages, checkpoint.tokens);
+                const auto disk = cuda_kv_pool_.nvme_spilled_pages(pages, checkpoint.tokens);
+                const auto ram = spills - disk;
                 const bool live_append = append && checkpoint.tokens == common;
                 const size_t state_bytes = live_append ? 0 : snapshot.ssm_bytes + snapshot.qsa_bytes;
                 const size_t cow_bytes = !from_archive && !append && !exact && cuda_slots_.size() > 1 &&
@@ -1251,7 +1255,10 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
                 const size_t d2d_bytes = cow_bytes + (host_snapshot ? 0 : state_bytes + logits_bytes + snapshot.mtp_hidden_bytes);
                 const size_t d2d_copies = (cow_bytes != 0) + (host_snapshot ? 0 : (state_bytes != 0) + (logits_bytes != 0) + 1);
                 const double restore_ms =
-                    prefix_copy_ms(static_cast<size_t>(spills) * page_bytes, spills, snap_pcie_gbps, snap_pcie_latency_us) +
+                    prefix_copy_ms(static_cast<size_t>(ram) * page_bytes, ram, snap_pcie_gbps, snap_pcie_latency_us) +
+                    std::max(prefix_copy_ms(static_cast<size_t>(disk) * page_bytes, disk, snap_pcie_gbps, snap_pcie_latency_us),
+                             prefix_copy_ms(static_cast<size_t>(disk) * page_bytes,
+                                            static_cast<size_t>((disk + 15) / 16), 2.0, 50.0)) +
                     prefix_copy_ms(h2d_bytes, h2d_copies, snap_pcie_gbps, snap_pcie_latency_us) +
                     prefix_copy_ms(d2d_bytes, d2d_copies, hw.hbm_bw_gbps, ctx.device_profile().launch_floor_us);
                 if (prefix_prefill_ms_per_token_ > 0
@@ -1430,6 +1437,12 @@ CudaLoadSettings CudaSessionManager::load_settings() const {
             .gdn_state_dtype = gdn_state_dtype_};
 }
 
+void CudaSessionManager::configure_nvme_kv(std::optional<size_t> budget, std::filesystem::path dir) {
+    if (budget) cuda_kv_pool_.set_kv_nvme_budget_bytes(*budget);
+    cuda_kv_pool_.set_kv_nvme_dir(std::move(dir));
+    nvme_kv_override_ = budget;
+}
+
 void CudaSessionManager::configure_placement(DType dtype, CudaPlacementCommitment budget) {
     cuda_kv_dtype_ = dtype;
     cuda_kv_pool_.set_kv_vram_budget_bytes(budget.kv_bytes);
@@ -1437,9 +1450,8 @@ void CudaSessionManager::configure_placement(DType dtype, CudaPlacementCommitmen
         cuda_kv_pool_.set_kv_host_budget_bytes(*budget.host_kv_bytes);
         const char* disable_nvme = std::getenv("FUSIONRT_DISABLE_NVME_KV");
         const bool allow_nvme = !disable_nvme || disable_nvme[0] != '1';
-        if (allow_nvme && *budget.host_kv_bytes > 0) {
-            cuda_kv_pool_.set_kv_nvme_budget_bytes(size_t{8} << 30);
-        }
+        if (!nvme_kv_override_)
+            cuda_kv_pool_.set_kv_nvme_budget_bytes(allow_nvme && *budget.host_kv_bytes > 0 ? size_t{8} << 30 : 0);
     }
     if (budget.host_checkpoint_bytes) host_checkpoint_budget_bytes_ = *budget.host_checkpoint_bytes;
     if (budget.host_pinned_bytes) host_pinned_budget_bytes_ = *budget.host_pinned_bytes;
