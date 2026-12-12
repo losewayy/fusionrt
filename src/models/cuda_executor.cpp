@@ -614,7 +614,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         const int saved_checkpoint = checkpoint;
         const size_t saved_next_cp = next_checkpoint;
         if (lean_checkpoints && count <= target_rows) {
-            checkpoint = end;
+            checkpoint = single_sweep_checkpoint(start_pos, end, prefix_anchor_tokens, save_prefix_checkpoints);
             next_checkpoint = full_page_offsets.size();
         }
         const bool rows_ok = grouped_rows_fit(target_rows, 0);

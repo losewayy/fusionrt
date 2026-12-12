@@ -1122,6 +1122,35 @@ void test_cuda_session_slots() {
             std::filesystem::remove(temporary);
             std::filesystem::remove(root);
         }
+        {
+            static_assert(single_sweep_checkpoint(0, 11264, 4096, true) == 4096);
+            static_assert(single_sweep_checkpoint(4096, 11264, 4096, true) == 11264);
+            static_assert(single_sweep_checkpoint(0, 11264, 4096, false) == 11264);
+            auto archive_cfg = long_hybrid;
+            archive_cfg.arch = "dense";
+            FusionModel model(archive_cfg);
+            model.enable_secondary_cache_slot(true);
+            model.set_num_slots(2);  // exercise two live slots under the adaptive single-slot policy
+            model.init_synthetic(ctx, 212);
+            model.set_kv_host_budget_bytes(160 * page_bytes(model));
+            std::vector<int32_t> a(1100, 15), b(1100, 16);
+            auto a_next = turn(model, a, 4);
+            auto b_next = turn(model, b, 4);
+            a_next.pop_back();
+            b_next.pop_back();
+            const auto a_cached = static_cast<int>(a_next.size());
+            const auto b_cached = static_cast<int>(b_next.size());
+            a_next.push_back(27);
+            b_next.push_back(28);
+            turn(model, std::vector<int32_t>(200, 18), 2);
+            if (!CudaReviewTestAccess::has_archive(model, a))
+                throw std::runtime_error("Title generation evicted a long turn from an adaptive CUDA slot");
+            int cached = -1;
+            turn(model, a_next, 2, &cached);
+            if (cached != a_cached) throw std::runtime_error("Adaptive CUDA archive A prefix was lost");
+            turn(model, b_next, 2, &cached);
+            if (cached != b_cached) throw std::runtime_error("Adaptive CUDA archive B prefix was lost");
+        }
         std::cout << "  [PASS] Secondary cache slot + Host KV spill protects main >=1024-token cache across divergent requests\n";
     }
 }

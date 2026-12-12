@@ -1412,13 +1412,16 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
     select_slot(target);
     auto& slot = active();
     int prefix = best.prefix;
+    // An automatically added second device slot is still part of the single-slot
+    // user's cache policy. A short request may not discard both long histories.
+    const bool short_turn = static_cast<size_t>(length) < kProtectedPrefixTokens;
     const auto archive_if_needed = [&](int keep_prefix) {
         const auto kept = static_cast<size_t>(keep_prefix);
-        return secondary_cache_slot_enabled_ && cuda_slots_.size() == 1 && !best.append &&
+        return secondary_cache_slot_enabled_ && (cuda_slots_.size() == 1 || short_turn) && !best.append &&
             slot.cached_tokens.size() >= kept && slot.cached_tokens.size() - kept >= kProtectedPrefixTokens &&
             // A short unrelated turn may use free capacity, but must not evict a long archive.
             archive_slot(ctx, slot, mtp_hidden != nullptr, keep_prefix,
-                         static_cast<size_t>(length) >= kProtectedPrefixTokens);
+                         !short_turn);
     };
     if (best.from_archive) {
         auto incoming = std::move(archived_slots_[best.index]);
@@ -1427,7 +1430,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
             const int shared = slot.cached_fused == use_fused
                 ? std::min(prefix, matching_cuda_prefix(prompt, images, slot.cached_tokens, slot.cached_images)) : 0;
             const bool preserve = slot.cached_tokens.size() >= kProtectedPrefixTokens &&
-                secondary_cache_slot_enabled_ && cuda_slots_.size() == 1;
+                secondary_cache_slot_enabled_;
             if (preserve) archive_slot(ctx, slot, mtp_hidden != nullptr, shared);
         } catch (...) {
             archived_slots_.push_back(std::move(incoming));
@@ -1441,7 +1444,7 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
         slot.mtp_kv_valid_len = incoming.mtp_kv_valid_len;
         truncate(prefix);
     } else {
-        if (target == best.index) archive_if_needed(prefix);
+        if (target == best.index || short_turn) archive_if_needed(target == best.index ? prefix : 0);
         forget_tokens();
         slot.last_used = ++slot_clock_;
         if (target != best.index && prefix > 0) {

@@ -16,6 +16,11 @@ struct CudaPrefixImage {
     bool operator==(const CudaPrefixImage&) const = default;
 };
 
+// Single-sweep prefill may discard opportunistic page checkpoints, never an explicit shared prefix.
+constexpr int single_sweep_checkpoint(int first, int end, int anchor, bool save) {
+    return save && anchor > first && anchor < end ? anchor : end;
+}
+
 inline int image_prefix_boundary(std::span<const CudaPrefixImage> images, int n) {
     const auto next = std::lower_bound(images.begin(), images.end(), n,
         [](const auto& image, int pos) { return image.start < pos; });
