@@ -136,6 +136,23 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             costs.begin(), costs.begin() + static_cast<std::ptrdiff_t>(trunk_cost_count),
             [](const MoeLayerCost& cost) { return cost.experts > 0; });
 
+    std::vector<MoeLayerHeat> heat;
+    bool heat_from_fprof = false;
+    if (raw.cfg.moe.route_profile.empty() && raw.cfg.moe.global_arena && uniform_moe) {
+        heat = fprof_layer_heat(costs, moe_layer_ids, experts_per_layer, raw.cfg.moe.heat_profile);
+        heat_from_fprof = !heat.empty();
+        if (heat_from_fprof) std::clog << "MoE global arena loaded fprof heat " << raw.cfg.moe.heat_profile << '\n';
+        else if (!raw.cfg.moe.heat_profile.empty())
+            std::clog << "MoE global arena ignoring unusable fprof " << raw.cfg.moe.heat_profile
+                      << " (falling back to the route prior)\n";
+    }
+
+    // A valid heat prior ranks experts even for static placements. The upload
+    // then allocates a local slot map, independent of dynamic cache ownership.
+    if (heat_from_fprof)
+        for (size_t i = 0; i < costs.size(); ++i)
+            if (!heat[i].ranked_experts.empty()) costs[i].mapped_slots = true;
+
     if (active_tokens <= 0) active_tokens = d.max_seq_len;
     active_tokens = std::min(active_tokens, d.max_seq_len);
     const auto desired_pages = static_cast<size_t>(1 + (active_tokens - 1) / kKvPageTokens);
@@ -371,16 +388,6 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     if (arena_cross_layer)
         for (auto& cost : costs)
             if (cost.experts) cost.mapped_slots = true;
-    std::vector<MoeLayerHeat> heat;
-    bool heat_from_fprof = false;
-    if (raw.cfg.moe.route_profile.empty() && raw.cfg.moe.global_arena && uniform_moe) {
-        heat = fprof_layer_heat(costs, moe_layer_ids, experts_per_layer, raw.cfg.moe.heat_profile);
-        heat_from_fprof = !heat.empty();
-        if (heat_from_fprof) std::clog << "MoE global arena loaded fprof heat " << raw.cfg.moe.heat_profile << '\n';
-        else if (!raw.cfg.moe.heat_profile.empty())
-            std::clog << "MoE global arena ignoring unusable fprof " << raw.cfg.moe.heat_profile
-                      << " (falling back to the route prior)\n";
-    }
     if (heat.empty()) heat = load_moe_heat(costs, raw.cfg.moe);
     const bool balanced = raw.cfg.moe.route_profile.empty() && !heat_from_fprof;
     // Reserve capture separately from the WDDM cushion: the live guard needs

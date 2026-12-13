@@ -5,10 +5,11 @@
 
 namespace fusionrt::test {
 
-inline void test_qwen4_checkpoints(CudaContext& ctx) {
+template<int head>
+inline void test_qwen4_checkpoint_layout(CudaContext& ctx) {
     const TestTempDirectory fixture("qwen4-checkpoints");
     const auto path = (fixture.dir / "qwen4.gguf").string();
-    constexpr int H = 64, head = 32, E = 2, I = 64, ple_dim = 8;
+    constexpr int H = 2 * head, E = 2, I = 64, ple_dim = 8;
     constexpr int streams = 2, rank = 4, conv = 3, vocab = 64;
     const std::map<std::string, GgufMetaValue> meta{
         {"general.architecture", std::string("qwen4exp")},
@@ -19,7 +20,7 @@ inline void test_qwen4_checkpoints(CudaContext& ctx) {
         {"qwen4exp.hyper_connection.count", int32_t{streams}}, {"qwen4exp.hyper_connection.low_rank", int32_t{rank}},
         {"qwen4exp.attention.indexer.head_count", int32_t{2}}, {"qwen4exp.attention.indexer.key_length", int32_t{head}},
         {"qwen4exp.attention.indexer.top_k", int32_t{4}},
-        {"qwen4exp.rope.dimension_sections", std::vector<int32_t>{8, 4, 4, 0}},
+        {"qwen4exp.rope.dimension_sections", std::vector<int32_t>{head / 4, head / 8, head / 8, 0}},
         {"qwen4exp.ple.layers", std::vector<int32_t>{0}},
         {"qwen4exp.embedding_length_per_layer_input", int32_t{ple_dim}},
         {"qwen4exp.ple.heads_per_ngram", int32_t{1}}, {"qwen4exp.ple.conv_kernel", int32_t{conv}},
@@ -55,6 +56,114 @@ inline void test_qwen4_checkpoints(CudaContext& ctx) {
         tensors.emplace_back(tag + "_down_inject.weight", weight({rank + streams, streams * H}));
     }
     std::string error;
+    if constexpr (head == 128) {
+        // Force distinct layers through the same staging addresses. The
+        // layered executor, unlike the IR path, owns the copy events itself.
+        auto multi = meta;
+        constexpr int count = 6;
+        multi["qwen4exp.block_count"] = int32_t{count};
+        auto layers = tensors;
+        for (int i = 1; i < count; ++i) {
+            for (const auto& [name, tensor] : tensors) {
+                if (!name.starts_with("blk.0.") || name.starts_with("blk.0.ple_")) continue;
+                const auto key = "blk." + std::to_string(i) + "." + name.substr(6);
+                if (name == "blk.0.attn_q.weight") layers.emplace_back(key, weight({H, H}));
+                else if (name == "blk.0.indexer.k_norm.weight") layers.emplace_back(key, weight({head}));
+                else layers.emplace_back(key, tensor);
+            }
+        }
+        const auto multi_path = (fixture.dir / "streamed.gguf").string();
+        if (!GgufFile::write_v3(multi_path, multi, layers, &error)) throw std::runtime_error(error);
+        FusionModel resident({}), streamed({});
+        const auto load = [&](FusionModel& model, CudaContext& device) {
+            model.set_moe_gpu_experts(E);
+            model.enable_auto_fit(true);
+            if (!model.load_gguf(device, multi_path, &error)) throw std::runtime_error(error);
+        };
+        load(resident, ctx);
+        FusionModel clone({});
+        load(clone, ctx);
+        HybridModelConfig config;
+        config.num_layers = 2;
+        config.vocab_size = vocab;
+        config.dense.hidden_size = config.gdn.hidden_size = 128;
+        config.dense.num_attention_heads = 2;
+        config.dense.intermediate_size = config.gdn.intermediate_size = 128;
+        config.dense.max_seq_len = 1024;
+        FusionModel proposer(config);
+        proposer.init_synthetic(ctx, 504);
+        // All models must live in the same CUDA context for speculative
+        // verification. Leave only 5 MiB of the preallocated test arena.
+        auto& weights = ctx.weight_arena();
+        constexpr size_t remaining = 5u << 20;
+        if (weights.capacity() - weights.used() < remaining + 256)
+            throw std::runtime_error("Qwen4 test arena is too small");
+        weights.alloc(weights.capacity() - weights.used() - remaining - 255);
+        load(streamed, ctx);
+        const auto placement = streamed.cuda_placement();
+        if (!placement || placement->gpu_resident_layers > count - 3 ||
+            resident.cuda_placement().value().gpu_resident_layers != count || streamed.recommended_cuda_graph())
+            throw std::runtime_error("Qwen4 staging fixture did not exercise slot reuse");
+        const std::vector<int32_t> prompt{1, 2, 3, 4, 5, 6, 7, 8};
+        const auto ref = resident.forward_prefill_cuda(ctx, prompt, 0);
+        const auto actual = streamed.forward_prefill_cuda(ctx, prompt, 0);
+        expect_close(actual, {ref.begin(), ref.end()}, 1e-5, 1e-5, "Qwen4 staged QSA logits");
+        GenerationStats staged;
+        if (resident.generate_cuda(ctx, prompt, 8, true, false) !=
+                streamed.generate_cuda(ctx, prompt, 8, true, true, &staged) || staged.used_cuda_graph)
+            throw std::runtime_error("Qwen4 staged eager fallback diverged");
+        const std::vector<int32_t> prefix{1, 2, 3, 4, 5, 6, 7};
+        const auto expected = resident.generate_cuda(ctx, prefix, 18, true, false);
+        const auto same = [&](FusionModel& target, FusionModel& proposal, int width, bool graph) {
+            GenerationOptions spec;
+            spec.draft_model = &proposal;
+            spec.draft_tokens = width;
+            GenerationStats info;
+            const auto tokens = target.generate_cuda(ctx, prefix, 18, true, graph, &info, false, 0, -1, spec);
+            if (info.spec_proposed < width || info.spec_proposed != info.spec_accepted || tokens != expected ||
+                (&target == &streamed && info.used_cuda_graph))
+                throw std::runtime_error("Identical Qwen4 draft lost a row at width " + std::to_string(width));
+        };
+        for (int width : {1, 2, 3, 4, 7}) {
+            same(clone, resident, width, false);
+            same(streamed, resident, width, true);
+            same(resident, streamed, width, false);
+        }
+
+        // Force mispredictions on both sides of a QSA block boundary.
+        // A discarded row must not affect the next request on either model.
+        for (bool reuse : {false, true}) {
+            for (int length : {7, 8, 11, 12}) {
+                auto input = prefix;
+                input.resize(length, 12);
+                for (bool reverse : {false, true}) {
+                    auto& target = reverse ? proposer : streamed;
+                    auto& draft = reverse ? streamed : proposer;
+                    target.reset_kv_and_state(ctx);
+                    draft.reset_kv_and_state(ctx);
+                    const auto plain = target.generate_cuda(ctx, input, 12, true, false);
+                    GenerationOptions check;
+                    check.reuse_prefix = reuse;
+                    check.draft_model = &draft;
+                    check.draft_tokens = 4;
+                    GenerationStats info;
+                    const auto tokens = target.generate_cuda(ctx, input, 12, true, true, &info, false, 0, -1, check);
+                    if (info.spec_proposed <= info.spec_accepted || tokens != plain)
+                        throw std::runtime_error("Rejected Qwen4 proposal changed the greedy answer");
+                    if (!reuse) continue;
+                    int loaded = 0;
+                    const auto cached = streamed.prefill_cached_cuda(ctx, tokens, true, &loaded);
+                    resident.reset_kv_and_state(ctx);
+                    const auto direct = resident.forward_prefill_cuda(ctx, tokens, 0);
+                    if (loaded < 1 || loaded > 2)
+                        throw std::runtime_error("Qwen4 rollback did not preserve the committed prefix");
+                    expect_close(cached, {direct.begin(), direct.end()}, 1e-4, 1e-4, "Qwen4 draft rollback");
+                }
+            }
+        }
+        std::cout << "  [PASS] Qwen4 streamed layers, graph fallback and verification\n";
+        return;
+    }
     if (!GgufFile::write_v3(path, meta, tensors, &error)) throw std::runtime_error(error);
     auto arena = ctx.weight_arena().scoped_rewind();
     HybridModelConfig keep_checkpoint_on_device;
@@ -136,6 +245,14 @@ inline void test_qwen4_checkpoints(CudaContext& ctx) {
     // Isolate the malformed checkpoint from valid shorter prefixes in the other model.
     CudaReviewTestAccess::reject_incomplete_qwen4_checkpoint(ctx, cold, left, embeds);
     std::cout << "  [PASS] Loaded Qwen4Exp QSA/PLE append, cross-slot fork, cancellation, sleep and resume\n";
+}
+
+inline void test_qwen4_checkpoints(CudaContext& ctx) {
+    test_qwen4_checkpoint_layout<32>(ctx);
+    CudaContext verify_ctx(ctx.info().device_id, 48, 64);
+    verify_ctx.set_kv_dtype(DType::K4V4);
+    verify_ctx.set_prefill_batch(8);
+    test_qwen4_checkpoint_layout<128>(verify_ctx);
 }
 
 }  // namespace fusionrt::test

@@ -1,6 +1,7 @@
 #include "test_temp_directory.h"
 #include "test_support.h"
 #include "test_moe_residency.h"
+#include "test_cuda_static_moe_heat.h"
 #include "../src/models/cuda_ir.h"
 
 namespace fusionrt::test {
@@ -342,6 +343,7 @@ void test_cuda_frontier(CudaContext& ctx) {
                 if (ids != expected) throw std::runtime_error("Frontier MoE greedy ID parity");
             }
         }
+        test_static_moe_heat(ctx, f.path, f.trunk, f.experts, prompt, expected);
         const MoeProfileFixture profile;
         {
             std::ofstream out(profile.path);

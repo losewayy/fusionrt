@@ -181,6 +181,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/cuda/matmul/mmq_prefill.cu
         src/cuda/matmul/moe_grouped_mmq.cu
         src/cuda/matmul/moe_device_dispatch.cu
+        src/cuda/matmul/ranked_moe.cu
         src/cuda/matmul/moe_router_fast.cu
         src/cuda/matmul/dit_linear_ops.cu
         src/cuda/matmul/nvfp4_gemm.cu
@@ -192,6 +193,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/cuda/sequence/dynamic_grouped_conv.cu
         src/cuda/sequence/dflash2_kernels.cu
         src/cuda/sequence/qsa_attention.cu
+        src/cuda/sequence/qsa_verify.cu
         src/cuda/epilogue/elementwise_ops.cu
         src/cuda/epilogue/hadamard_ops.cu
         src/cuda/epilogue/codec_moe_ops.cu

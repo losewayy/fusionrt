@@ -13,6 +13,8 @@
 #include <vector>
 
 #ifdef FUSIONRT_ENABLE_CUDA
+#include "test_qsa_verify.h"
+
 namespace fusionrt::test {
 
 // Differential coverage for the Qwen4Exp primitives:
@@ -22,6 +24,7 @@ namespace fusionrt::test {
 inline void test_qwen4exp_ops() {
     CudaContext ctx(0, 16, 96);
     [[maybe_unused]] const auto context_guard = ctx.activate();
+    test_qsa_verify_widths(ctx);
     std::cout << "Testing Qwen4Exp gated residual HC and QSA sparse attention...\n";
 
     const auto check = [](bool ok, const std::string& message) {

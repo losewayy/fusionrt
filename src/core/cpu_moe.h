@@ -129,6 +129,7 @@ struct CpuMoeMappedNvfp4 {
 CpuMoeMappedNvfp4::Dot cpu_moe_mapped_nvfp4_dot(CpuMoeMode mode);
 CpuMoeMappedNvfp4::Rows cpu_moe_mapped_nvfp4_rows(CpuMoeMode mode);
 CpuMoeMappedNvfp4::GateUpChunk cpu_moe_mapped_nvfp4_gate_up_chunk(CpuMoeMode mode);
+CpuMoeMappedNvfp4::GateUpChunk cpu_moe_ranked_gate_up(CpuMoeMode mode);
 CpuMoeMappedNvfp4::DownChunk cpu_moe_mapped_nvfp4_down_chunk(CpuMoeMode mode);
 
 using CpuMoeBlockNvfp4GateUpChunk = void (*)(
@@ -193,6 +194,7 @@ void cpu_moe_avx2_quantize_q8_small(const float* input, CpuQ8Small* output, int 
 CpuMoeMappedNvfp4::Dot cpu_moe_avx512_mapped_nvfp4_dot();
 CpuMoeMappedNvfp4::Rows cpu_moe_avx512_mapped_nvfp4_rows();
 CpuMoeMappedNvfp4::GateUpChunk cpu_moe_avx512_mapped_nvfp4_gate_up_chunk();
+CpuMoeMappedNvfp4::GateUpChunk cpu_moe_avx512_ranked_gate_up();
 CpuMoeMappedNvfp4::DownChunk cpu_moe_avx512_mapped_nvfp4_down_chunk();
 CpuMoeBlockNvfp4GateUpChunk cpu_moe_avx512_block_nvfp4_gate_up_chunk();
 CpuMoeBlockNvfp4DownChunk cpu_moe_avx512_block_nvfp4_down_chunk();

@@ -61,12 +61,14 @@ size_t qsa_sparse_gqa_split_floats(int M, int q_heads, int kv_heads, int head_di
 void qsa_dequant_kv_to_f16(CudaKvView kv_view, void* k_f16, void* v_f16,
                            int num_tokens, int kv_heads, int head_dim, cudaStream_t stream);
 
+// q_stride is the distance between Q rows in floats. Zero means
+// contiguous. A packed projection stores K and V after each Q row.
 void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_contig,
                         CudaKvView kv_view, const int32_t* topk_blocks, float* out,
                         int M, int q_heads, int kv_heads, int head_dim,
                         int top_k, int start_pos, float attn_scale, cudaStream_t stream,
                         float* split_scratch = nullptr, size_t split_scratch_floats = 0,
-                        const int* pos_dev = nullptr);
+                        const int* pos_dev = nullptr, int q_stride = 0);
 
 // 4. QSA Indexer Q norm + partial NeoX RoPE in-place on index_q[M, index_heads, index_dim].
 void qsa_norm_rope_q_f32(float* index_q, const float* norm_w, int M, int index_heads,

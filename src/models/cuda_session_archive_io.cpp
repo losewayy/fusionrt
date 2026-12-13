@@ -1,6 +1,7 @@
 #include "cuda_session.h"
 #include "../cuda/qwen4_prefill_policy.h"
 #include "cuda_weights.h"
+#include "cuda_moe_pool.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "fusionrt/elastic_host_memory.h"
@@ -123,6 +124,13 @@ KvDiskCache::Key CudaSessionManager::disk_key(bool fused) const {
     mix(kKvPageTokens);
     mix(fused);
     if (uses_canonical_disk_math()) mix(qwen4_prefill::kCacheRecipe);
+    if (c.qwen4exp.enabled() && fused) {
+        // A different recurrence or expert reduction must not inherit old
+        // prompt state. Leave the file format and all other models unchanged.
+        mix(qwen4_prefill::kRankedRecipe);
+        for (const auto& pool : weights_.moe_pools())
+            mix(pool && pool->async_ring && pool->async_ring->device_ranks());
+    }
     mix(weights_.has_native_mtp());
     mix(static_cast<uint32_t>(c.qwen4exp.qsa_block_tokens));
     mix(static_cast<uint32_t>(c.qwen4exp.indexer_key_length));

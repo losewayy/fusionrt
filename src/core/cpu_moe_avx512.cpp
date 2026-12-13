@@ -1,4 +1,5 @@
 #include "cpu_moe_x86_repack.h"
+#include "moe_silu.h"
 
 #include <bit>
 
@@ -265,7 +266,15 @@ inline float activate_glu(float g, float u, bool geglu, float gs, float us) {
     return (g / (1.0f + std::exp(-g))) * u;
 }
 
-template <int NT>
+template <bool Ranked>
+inline float activate_mapped_glu(float gate, float up, bool geglu, float gs, float us) {
+    if constexpr (Ranked) {
+        if (!geglu) return moe_math::silu_up(gate * gs, up * us);
+    }
+    return activate_glu(gate, up, geglu, gs, us);
+}
+
+template <int NT, bool Ranked>
 void avx512_gate_up_chunk_impl(
     const uint8_t* g_val, const uint8_t* g_scl, float g_glob,
     const uint8_t* u_val, const uint8_t* u_scl, float u_glob,
@@ -298,8 +307,8 @@ void avx512_gate_up_chunk_impl(
                 u_scl + ur0 * s_stride, u_scl + (ur0 + 1) * s_stride
             };
             mapped_rows_dot_packed<4, NT>(wp, sp, globs4, nb, sc, res);
-            acts[0][r] = activate_glu(res[0][0], res[2][0], geglu, g_proj_scale, u_proj_scale);
-            acts[0][r + 1] = activate_glu(res[1][0], res[3][0], geglu, g_proj_scale, u_proj_scale);
+            acts[0][r] = activate_mapped_glu<Ranked>(res[0][0], res[2][0], geglu, g_proj_scale, u_proj_scale);
+            acts[0][r + 1] = activate_mapped_glu<Ranked>(res[1][0], res[3][0], geglu, g_proj_scale, u_proj_scale);
         }
     }
     if constexpr (NT <= 4) {
@@ -316,7 +325,7 @@ void avx512_gate_up_chunk_impl(
             const uint8_t* sp[2] = {g_scl + gr * s_stride, u_scl + ur * s_stride};
             mapped_rows_dot_packed<2, NT>(wp, sp, globs2, nb, sc, res2);
             for (int t = 0; t < NT; ++t) {
-                acts[t][r] = activate_glu(res2[0][t], res2[1][t], geglu, g_proj_scale, u_proj_scale);
+                acts[t][r] = activate_mapped_glu<Ranked>(res2[0][t], res2[1][t], geglu, g_proj_scale, u_proj_scale);
             }
         }
     } else {
@@ -334,7 +343,7 @@ void avx512_gate_up_chunk_impl(
             mapped_rows_dot_packed<1, NT>(wpg, spg, gg, nb, sc, resg);
             mapped_rows_dot_packed<1, NT>(wpu, spu, ug, nb, sc, resu);
             for (int t = 0; t < NT; ++t) {
-                acts[t][r] = activate_glu(resg[0][t], resu[0][t], geglu, g_proj_scale, u_proj_scale);
+                acts[t][r] = activate_mapped_glu<Ranked>(resg[0][t], resu[0][t], geglu, g_proj_scale, u_proj_scale);
             }
         }
     }
@@ -570,7 +579,8 @@ CpuMoeBlockNvfp4DownChunk cpu_moe_avx512_block_nvfp4_down_chunk() {
     };
 }
 
-CpuMoeMappedNvfp4::GateUpChunk cpu_moe_avx512_mapped_nvfp4_gate_up_chunk() {
+template <bool Ranked>
+static CpuMoeMappedNvfp4::GateUpChunk mapped_gate_up() {
     return [](const uint8_t* g_val, const uint8_t* g_scl, float g_glob,
               const uint8_t* u_val, const uint8_t* u_scl, float u_glob,
               const CpuQ8Small* const* inputs, int cols, int count,
@@ -581,18 +591,26 @@ CpuMoeMappedNvfp4::GateUpChunk cpu_moe_avx512_mapped_nvfp4_gate_up_chunk() {
         for (int i = 0; i < count;) {
             const int n = std::min(kMappedMaxT, count - i);
             switch (n) {
-                case 1: avx512_gate_up_chunk_impl<1>(g_val, g_scl, g_glob, u_val, u_scl, u_glob, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
-                case 2: avx512_gate_up_chunk_impl<2>(g_val, g_scl, g_glob, u_val, u_scl, u_glob, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
-                case 3: avx512_gate_up_chunk_impl<3>(g_val, g_scl, g_glob, u_val, u_scl, u_glob, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
-                case 4: avx512_gate_up_chunk_impl<4>(g_val, g_scl, g_glob, u_val, u_scl, u_glob, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
-                case 5: avx512_gate_up_chunk_impl<5>(g_val, g_scl, g_glob, u_val, u_scl, u_glob, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
-                case 6: avx512_gate_up_chunk_impl<6>(g_val, g_scl, g_glob, u_val, u_scl, u_glob, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
-                case 7: avx512_gate_up_chunk_impl<7>(g_val, g_scl, g_glob, u_val, u_scl, u_glob, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
-                default: avx512_gate_up_chunk_impl<8>(g_val, g_scl, g_glob, u_val, u_scl, u_glob, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 1: avx512_gate_up_chunk_impl<1, Ranked>(g_val, g_scl, g_glob, u_val, u_scl, u_glob, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 2: avx512_gate_up_chunk_impl<2, Ranked>(g_val, g_scl, g_glob, u_val, u_scl, u_glob, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 3: avx512_gate_up_chunk_impl<3, Ranked>(g_val, g_scl, g_glob, u_val, u_scl, u_glob, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 4: avx512_gate_up_chunk_impl<4, Ranked>(g_val, g_scl, g_glob, u_val, u_scl, u_glob, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 5: avx512_gate_up_chunk_impl<5, Ranked>(g_val, g_scl, g_glob, u_val, u_scl, u_glob, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 6: avx512_gate_up_chunk_impl<6, Ranked>(g_val, g_scl, g_glob, u_val, u_scl, u_glob, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 7: avx512_gate_up_chunk_impl<7, Ranked>(g_val, g_scl, g_glob, u_val, u_scl, u_glob, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                default: avx512_gate_up_chunk_impl<8, Ranked>(g_val, g_scl, g_glob, u_val, u_scl, u_glob, inputs + i, cols, row_begin, row_end, up_row_offset, geglu, g_proj_scale, u_proj_scale, acts + i); break;
             }
             i += n;
         }
     };
+}
+
+CpuMoeMappedNvfp4::GateUpChunk cpu_moe_avx512_mapped_nvfp4_gate_up_chunk() {
+    return mapped_gate_up<false>();
+}
+
+CpuMoeMappedNvfp4::GateUpChunk cpu_moe_avx512_ranked_gate_up() {
+    return mapped_gate_up<true>();
 }
 
 CpuMoeMappedNvfp4::DownChunk cpu_moe_avx512_mapped_nvfp4_down_chunk() {

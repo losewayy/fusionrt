@@ -625,6 +625,14 @@ CpuMoeMappedNvfp4::GateUpChunk cpu_moe_mapped_nvfp4_gate_up_chunk(CpuMoeMode mod
     return nullptr;
 }
 
+CpuMoeMappedNvfp4::GateUpChunk cpu_moe_ranked_gate_up(CpuMoeMode mode) {
+    if (mode != CpuMoeMode::ParallelQ8_1) return nullptr;
+#ifdef FUSIONRT_CPU_MOE_AVX512
+    if (use_avx512_vnni()) return cpu_moe_avx512_ranked_gate_up();
+#endif
+    return nullptr;
+}
+
 CpuMoeMappedNvfp4::DownChunk cpu_moe_mapped_nvfp4_down_chunk(CpuMoeMode mode) {
     if (mode != CpuMoeMode::ParallelQ8_1) return nullptr;
 #ifdef FUSIONRT_CPU_MOE_AVX512

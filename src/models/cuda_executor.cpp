@@ -83,8 +83,8 @@ static auto resident_graph_prefix(const MiniGraph& graph, const std::vector<Cuda
 }
 
 bool CudaModelWeights::recommended_cuda_graph() const {
-    return recommend_cuda_graph_ &&
-        (CudaTrunkPolicy::from(config()).is_layered() || !streams_weights() || resident_graph_prefix(fused_ir(), moe_layers()).has_value());
+    if (CudaTrunkPolicy::from(config()).is_layered()) return recommend_cuda_graph_ && !streams_weights();
+    return recommend_cuda_graph_ && (!streams_weights() || resident_graph_prefix(fused_ir(), moe_layers()).has_value());
 }
 
 static void embed_tokens(CudaContext& ctx, const Tensor& table, const Tensor& ids, Tensor& hidden,
@@ -411,6 +411,17 @@ void replace_image_embeddings(CudaContext& ctx, const Tensor& dest, int begin, i
 
 }  // namespace
 
+namespace {
+constexpr int kWindowPrefillRows = 1024;
+
+bool ranked_prompt_ready(const CudaModelWeights& weights) {
+    const auto& pools = weights.moe_pools();
+    return !pools.empty() && std::ranges::all_of(pools, [](const auto& pool) {
+        return pool && pool->preserve_ranks && pool->async_ring && pool->async_ring->device_ranks();
+    });
+}
+}  // namespace
+
 void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token_ids, int count,
                                          int start_pos, bool use_fused, LayerTrace* layer_trace,
                                          OpTrace* op_trace, bool compute_logits, bool save_prefix_checkpoints,
@@ -478,8 +489,12 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     const auto& pools = weights_.moe_pools();
     CudaExpertPrefillPhase prefill_pool_guard(ctx, pools);
     CudaArena::BorrowedScope borrowed_scratch_scope;
-    const bool allow_prefill_windows = count >= 1024 && !ctx.moe_route_trace &&
+    const bool allow_prefill_windows = count >= kWindowPrefillRows && !ctx.moe_route_trace &&
         (!cancel || !cancel->load(std::memory_order_relaxed));
+    const bool ranked_chunks = layered && use_fused && !allow_prefill_windows && !sizing_workspace_ &&
+        !ctx.moe_route_trace && !replay && inputs_embeds.empty() && !rope_offset && !layer_trace && !op_trace &&
+        ranked_prompt_ready(weights_);
+    if (ranked_chunks) capacity = std::min(capacity, qwen4_prefill::kMixedRows);
     std::span<const CudaSparseMoELayer> ordered_layers;
     if (allow_prefill_windows && use_fused && !prefix && !ws.prefill_tail) {
         // The eager graph must visit the complete routed layer sequence once
@@ -773,6 +788,9 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             ctx.synchronize();
             if (cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
         }
+        // Consume the routed rows and publish completed slot changes before
+        // reusing the same ring for another short chunk.
+        if (ranked_chunks && !last) weights_.finish_moe_async_step(ctx, !cancel);
         begin += rows;
         if (position + rows == checkpoint && checkpoint < end) {
             save_prefix_checkpoint(ctx, checkpoint, nullptr, checkpoint == prefix_anchor_tokens);
@@ -854,9 +872,26 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
                                                  const std::atomic_bool* cancel, bool allow_row_prune,
                                                  int prefix_anchor_tokens, int rope_offset, DraftProvider* draft) {
     validate_token_ids({token_ids, static_cast<size_t>(count)}, start_pos, weights_.config().vocab_size);
-    execute_prefill_chunks(ctx, token_ids, count, start_pos, use_fused, layer_trace, op_trace, true,
-                           save_prefix_checkpoints, inputs_embeds, cancel, nullptr, allow_row_prune,
-                           prefix_anchor_tokens, nullptr, rope_offset, draft);
+    // Once a windowed prompt reaches a checkpoint, replay its unaligned
+    // tail like live decode, including when no disk archive is configured.
+    const bool canonical = weights_.config().qwen4exp.enabled() && ctx.kv_dtype() == DType::K4V4 &&
+        use_fused && !layer_trace && !op_trace && inputs_embeds.empty() && !rope_offset &&
+        (qwen4_prefill::enabled() || (!ctx.moe_route_trace &&
+         static_cast<int64_t>(start_pos) + count >= kWindowPrefillRows && ranked_prompt_ready(weights_)));
+    const int bulk = canonical ? qwen4_prefill::aligned_prefix(start_pos, count) : count;
+    for (int done = 0; done < count; ) {
+        const int rows = done < bulk ? bulk : 1;
+        const bool last = done + rows == count;
+        execute_prefill_chunks(ctx, token_ids + done, rows, start_pos + done, use_fused, layer_trace, op_trace, last,
+                               save_prefix_checkpoints, inputs_embeds, cancel, nullptr, allow_row_prune,
+                               prefix_anchor_tokens, nullptr, rope_offset, draft);
+        done += rows;
+        if (!last) {
+            weights_.finish_moe_async_step(ctx, true);
+            if (save_prefix_checkpoints && start_pos + done == prefix_anchor_tokens)
+                save_prefix_checkpoint(ctx, prefix_anchor_tokens, nullptr, true);
+        }
+    }
     HostTensor logits = ctx.download(work_.logits);
     return {logits.data<float>(), logits.data<float>() + weights_.config().vocab_size};
 }
@@ -1032,7 +1067,10 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
         int rows;
         ~RestoreCrossover() { ctx.set_mmq_crossover_m(rows); }
     } crossover{ctx, ctx.mmq_crossover_m()};
-    ctx.set_mmq_crossover_m(std::min(ctx.mmq_crossover_m(), 9));
+    // A tuned crossover below nine would otherwise send the same GDN
+    // projection through different arithmetic for decode and verification.
+    const bool short_verify = layered && rows >= 2 && rows <= 8;
+    ctx.set_mmq_crossover_m(short_verify ? 9 : std::min(ctx.mmq_crossover_m(), 9));
     const auto body_mark = arena.mark();
     const auto body = [&] {
         if (!weights_.upload_token_rows(ctx, input, hidden.ptr<float>(), weights_.config().embed_scale))
@@ -1223,7 +1261,7 @@ bool CudaExecutor::has_graph_prefix(bool fused) const {
 }
 
 bool CudaExecutor::supports_split_cuda_graph() const {
-    return CudaTrunkPolicy::from(weights_.config()).is_layered();
+    return CudaTrunkPolicy::from(weights_.config()).is_layered() && !weights_.streams_weights();
 }
 
 void CudaExecutor::ensure_kv(CudaContext& ctx, int first_write, int tokens) {
@@ -1338,7 +1376,7 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
             FUSIONRT_CUDA_CHECK(cudaEventRecord(dp.ev_step_start, ctx.stream()));
         }
         int32_t host_tok = token ? *token : last_host_token_;
-        if (host_tok < 0) {
+        if (host_tok < 0 && (weights_.config().qwen4exp.has_ple() || !weights_.embeddings().data)) {
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(&host_tok, work_.token_ids.ptr(), sizeof(int32_t),
                                                 cudaMemcpyDeviceToHost, ctx.stream()));
             ctx.synchronize();
@@ -1369,6 +1407,9 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
                 FUSIONRT_CUDA_CHECK(cudaEventRecord(dp.ev_argmax_a, ctx.stream()));
             }
             decode_argmax(ctx, work_.logits, work_.token_ids, weights_.config().vocab_size);
+            // A greedy proposer can feed this device token straight into
+            // another step. PLE and mmap embeddings need its new ID.
+            last_host_token_ = -1;
             if (dp.active) {
                 FUSIONRT_CUDA_CHECK(cudaEventRecord(dp.ev_argmax_b, ctx.stream()));
                 FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
@@ -1555,6 +1596,9 @@ size_t CudaExecutor::inspect_scratch(CudaContext& ctx) {
     CudaSessionManager probe_session(weights_, [] {});
     probe_session.start_sessions(sessions_.dtype(), 0);
     CudaExecutor probe(weights_, probe_session);
+    // A short synthetic prompt must still size the full prefill tile used
+    // by long inputs. Splitting it also trains the live expert cache on zeros.
+    probe.sizing_workspace_ = true;
     probe.work_.logits = cuda_scratch(ctx, {weights_.config().vocab_size});
     probe.work_.token_ids = cuda_scratch(ctx, {1}, DType::I32);
     const int rows = probe.prefill_batch_limit(ctx);

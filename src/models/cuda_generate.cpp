@@ -18,6 +18,48 @@
 #include <iostream>
 
 namespace fusionrt {
+namespace {
+// An external proposer writes its own live state on each decode. Rolling
+// back recurrent tensors alone loses the unfinished sparse block and PLE IDs.
+// Completed pool rows before the speculative span are immutable.
+struct DraftTail {
+    std::vector<int32_t> previous;
+    std::vector<CudaQsaIndexerState::TailRope> rope;
+    int committed = 0;
+
+    size_t bytes(const CudaQwen4ExpState& state) const {
+        size_t n = 0;
+        for (const auto& q : state.qsa) n += q.raw_tail_k.nbytes() + q.tail_positions.nbytes();
+        return n;
+    }
+
+    void capture(CudaContext& ctx, const CudaQwen4ExpState& state, uint8_t* data) {
+        previous = state.ple_prev_tokens;
+        committed = state.committed_tokens;
+        rope.clear();
+        for (const auto& q : state.qsa) {
+            rope.push_back(q.tail_rope);
+            for (const Tensor* t : {&q.raw_tail_k, &q.tail_positions}) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(data, t->ptr(), t->nbytes(), cudaMemcpyDeviceToDevice, ctx.stream()));
+                data += t->nbytes();
+            }
+        }
+    }
+
+    void restore(CudaContext& ctx, CudaQwen4ExpState& state, const uint8_t* data) const {
+        state.ple_prev_tokens = previous;
+        state.committed_tokens = committed;
+        size_t index = 0;
+        for (auto& q : state.qsa) {
+            q.tail_rope = rope.at(index++);
+            for (Tensor* t : {&q.raw_tail_k, &q.tail_positions}) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(t->ptr(), data, t->nbytes(), cudaMemcpyDeviceToDevice, ctx.stream()));
+                data += t->nbytes();
+            }
+        }
+    }
+};
+}  // namespace
 
 std::vector<float> FusionModel::prefill_cached_cuda(CudaContext& ctx, const std::vector<int32_t>& prompt,
                                                     bool use_fused, int* prefilled_tokens, LayerTrace* trace,
@@ -143,7 +185,11 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     // width, not the target's potentially much larger prefill tile.
     const int verify_width = provider ? options.draft_tokens + 1 :
         (native_mtp ? MtpDepthController::max_depth + 1 : cfg_.dense.max_seq_len);
-    const int batch_limit = sam_enabled && max_new_tokens > 1
+    // Keep speculative target rows out of the live QSA tail and PLE history.
+    const bool external_replay = draft && draft_eligible && cfg_.qwen4exp.enabled();
+    const int batch_limit = external_replay
+        ? executor_->sam_verify_batch_limit(ctx, std::min(options.draft_tokens, max_new_tokens - 1) + 1)
+        : sam_enabled && max_new_tokens > 1
         ? executor_->sam_verify_batch_limit(ctx, std::min({options.spec_ngram, SamDraftGate::max_draft, max_new_tokens - 1}) + 1)
         : modes > 0 && draft_eligible && max_new_tokens > 1
         ? std::min(prefill_batch_limit(ctx, true), verify_width) : 1;
@@ -432,10 +478,13 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         int draft_calls = 0;
         double draft_total_ms = 0.0;
         auto* draft_sessions = history.draft;
-        const size_t draft_ssm = draft_sessions ? draft_sessions->recurrent_bytes() : 0;
+        DraftTail draft_tail;
+        const bool snapshot_tail = draft_sessions && draft->cfg_.qwen4exp.enabled();
+        const size_t draft_state = draft_sessions ? draft_sessions->recurrent_bytes() : 0;
+        const size_t draft_ssm = draft_state + (snapshot_tail ? draft_tail.bytes(draft_sessions->qwen4exp_state()) : 0);
         // ReplaySSM verify never mutates the target state, so no snapshot is needed.
         const bool replay_records = (native_mtp || provider) && verify && executor_->replay_records_active(*verify);
-        const size_t target_ssm = replay_records || sam ? 0 : sessions_->recurrent_bytes();
+        const size_t target_ssm = replay_records || sam || external_replay ? 0 : sessions_->recurrent_bytes();
         CudaArena snapshots;
         void* target_snapshot = nullptr;
         void* draft_snapshot = nullptr;
@@ -444,6 +493,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             if (target_ssm) target_snapshot = snapshots.alloc(target_ssm);
             if (draft_ssm) draft_snapshot = snapshots.alloc(draft_ssm);
         }
+        auto* tail_data = draft_snapshot ? static_cast<uint8_t*>(draft_snapshot) + draft_state : nullptr;
         auto draft_request = (draft ? draft->executor_ : executor_)->begin_decode(use_fused, nullptr, false, 0,
                                                                                   std::min(kv_end, draft_end), false);
         const bool draft_greedy = options.sampling.greedy();
@@ -493,6 +543,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 while (draft_pos < start && !cancelled()) draft_step(&tokens[draft_pos], false);
                 if (cancelled()) break;
                 draft_sessions->save_recurrent(ctx, draft_snapshot);
+                if (snapshot_tail) draft_tail.capture(ctx, draft_sessions->qwen4exp_state(), tail_data);
                 if (draft_greedy) {
                     for (int i = 0; i < limit; ++i) {
                         if (cancelled()) break;
@@ -622,7 +673,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             if (proposed > 0 && target_snapshot) sessions_->save_recurrent(ctx, target_snapshot);
             const auto verify_start = time_verify || sam ? std::chrono::steady_clock::now() :
                                                    std::chrono::steady_clock::time_point{};
-            if (sam && !verify) {
+            if ((sam || external_replay) && !verify) {
                 // Replay records are overwritten on every verify, so leave their
                 // addresses available to ordinary decode between verify rounds.
                 // This preserves the AR graph's scratch layout after rejection.
@@ -633,7 +684,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             }
             auto round_scratch = spec_arena.scoped_rewind();
             if (sam_replay_bytes) spec_arena.alloc(sam_replay_bytes, 1);
-            const auto retained_rows = sam && reuse ? executor_->allocate_verify_logits(ctx, proposed + 1) : Tensor{};
+            const auto retained_rows = (sam || external_replay) && reuse ? executor_->allocate_verify_logits(ctx, proposed + 1) : Tensor{};
             const bool verify_used_graph = executor_->verify_cuda(ctx, input, start, use_fused, rows, row_ids, greedy,
                             reuse && !native_mtp && target_snapshot,
                              verify.get(), retained_rows.data ? &retained_rows : nullptr, provider);
@@ -695,7 +746,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             // The last emitted token is pending. Only earlier tokens belong to the live KV/SSM prefix.
             const int kept = start_pos + static_cast<int>(tokens.size()) - 1;
             if (retained_rows.data) executor_->retain_verified_logits(ctx, retained_rows, kept - start);
-            if ((replay_records || sam) && proposed > 0)
+            if ((replay_records || sam || external_replay) && proposed > 0)
                 executor_->fold_verified_recurrence(ctx, *verify, kept - start);
             if (cancelled()) break;
             pos = start + proposed + 1;
@@ -725,8 +776,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             }
             if (draft_sessions && draft_pos > kept) {
                 draft_sessions->truncate(kept);
-                if (draft_snapshot) {
+                if (draft_snapshot || snapshot_tail) {
                     draft_sessions->restore_recurrent(ctx, draft_snapshot);
+                    if (snapshot_tail) draft_tail.restore(ctx, draft_sessions->qwen4exp_state(), tail_data);
                     draft_pos = start;
                     while (draft_pos < kept && !cancelled()) draft_step(&tokens[draft_pos], false);
                 } else draft_pos = kept;

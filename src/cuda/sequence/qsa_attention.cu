@@ -612,7 +612,7 @@ __global__ void k_qsa_sparse_gqa(const float* __restrict__ q, const Cache* __res
                                  const Cache* __restrict__ v_src, CudaKvView cache,
                                  const int32_t* __restrict__ topk_blocks, float* __restrict__ out,
                                  int q_heads, int kv_heads, int head_dim,
-                                 int top_k, int start_pos, float attn_scale, const int* __restrict__ pos_dev) {
+                                 int top_k, int start_pos, float attn_scale, const int* __restrict__ pos_dev, int q_stride) {
     extern __shared__ float smem[];
     float* red = smem;             // [32]
     float* q_sh = red + 32;        // [head_dim]
@@ -626,7 +626,8 @@ __global__ void k_qsa_sparse_gqa(const float* __restrict__ q, const Cache* __res
     const int kvh = qh / group;
     const int64_t row_base = (static_cast<int64_t>(m) * q_heads + qh) * head_dim;
 
-    for (int d = tid; d < head_dim; d += blockDim.x) q_sh[d] = q[row_base + d];
+    const int64_t query = static_cast<int64_t>(m) * q_stride + qh * head_dim;
+    for (int d = tid; d < head_dim; d += blockDim.x) q_sh[d] = q[query + d];
     __syncthreads();
 
     const int q_pos = (pos_dev ? *pos_dev : start_pos) + m;
@@ -698,7 +699,7 @@ k_qsa_sparse_gqa_grouped(const float* __restrict__ q, const Cache* __restrict__ 
                          const int32_t* __restrict__ topk_blocks, float* __restrict__ out,
                          float* __restrict__ part_out, float* __restrict__ part_m, float* __restrict__ part_l,
                          int q_heads, int kv_heads, int head_dim, int top_k, int start_pos,
-                         float attn_scale, int n_splits, const int* __restrict__ pos_dev) {
+                         float attn_scale, int n_splits, const int* __restrict__ pos_dev, int q_stride) {
     extern __shared__ float smem[];
     const int group = q_heads / kv_heads;
     float* sq = smem;                                       // [group * head_dim]
@@ -724,7 +725,7 @@ k_qsa_sparse_gqa_grouped(const float* __restrict__ q, const Cache* __restrict__ 
     for (int i = tid; i < group * head_dim; i += 256) {
         const int h = i / head_dim;
         const int d = i - h * head_dim;
-        sq[i] = q[(static_cast<int64_t>(m) * q_heads + q_base_head + h) * head_dim + d];
+        sq[i] = q[static_cast<int64_t>(m) * q_stride + (q_base_head + h) * head_dim + d];
     }
 
     float acc[MAX_GROUP] = {};
@@ -1124,7 +1125,7 @@ k_qsa_sparse_gqa_mma(const float* __restrict__ q,
                      float* __restrict__ out,
                      float* __restrict__ part_out, float* __restrict__ part_m, float* __restrict__ part_l,
                      int q_heads, int kv_heads, int top_k, int start_pos,
-                     float attn_scale, int n_splits, const int* __restrict__ pos_dev) {
+                     float attn_scale, int n_splits, const int* __restrict__ pos_dev, int q_stride) {
     static_assert(HD == 128 || HD == 256);
     constexpr int kRows = 16;
     constexpr int kBc = 32;
@@ -1158,7 +1159,7 @@ k_qsa_sparse_gqa_mma(const float* __restrict__ q,
     }
 
     const int q_base_head = kvh * group;
-    const float* q_ptr = q + (static_cast<int64_t>(m) * q_heads + q_base_head) * HD;
+    const float* q_ptr = q + static_cast<int64_t>(m) * q_stride + q_base_head * HD;
     {
         constexpr int kRowThreads = HD / 8;
         constexpr int kRowsPerPass = 128 / kRowThreads;
@@ -1333,8 +1334,10 @@ int qsa_sparse_gqa_splits(int M, int kv_heads, int top_k, int head_dim, int q_he
     const int n_tiles = (max_slots + kQsaSparseChunkCells - 1) / kQsaSparseChunkCells;
     if (n_tiles <= 1) return 1;
     if (qwen4_prefill::active) return 1;
-    const int target_ctas = (M == 1) ? 96 : (M <= 8 ? 192 : 64);
-    const int max_splits = std::max(1, target_ctas / std::max(1, M * kv_heads));
+    // A draft window must use the same partition per head as single-row
+    // decode. Otherwise the softmax reduction order depends on draft length.
+    const int max_splits = M <= 8 ? std::max(1, 96 / kv_heads)
+                                  : std::max(1, 64 / M / kv_heads);
     return std::clamp(n_tiles, 1, max_splits);
 }
 
@@ -1400,13 +1403,16 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
                         int M, int q_heads, int kv_heads, int head_dim,
                         int top_k, int start_pos, float attn_scale, cudaStream_t stream,
                         float* split_scratch, size_t split_scratch_floats,
-                        const int* pos_dev) {
+                        const int* pos_dev, int q_stride) {
     if (M == 0) return;
     if (M < 0 || start_pos < 0) throw std::invalid_argument("QSA GQA requires M >= 0 and start_pos >= 0");
     if (q_heads <= 0 || kv_heads <= 0 || q_heads % kv_heads != 0)
         throw std::invalid_argument("QSA GQA requires positive q_heads divisible by kv_heads");
     if (head_dim <= 0 || head_dim > 1024) throw std::invalid_argument("QSA GQA requires 1 <= head_dim <= 1024");
     if (top_k < 1 || top_k > kQsaLargeTopKMax) throw std::invalid_argument("QSA GQA requires 1 <= top_k <= 512");
+    if (q_heads > INT32_MAX / head_dim || (q_stride && q_stride < q_heads * head_dim))
+        throw std::invalid_argument("QSA GQA query stride is smaller than a complete row");
+    if (!q_stride) q_stride = q_heads * head_dim;
     if (!q || !out || !topk_blocks) throw std::invalid_argument("QSA GQA requires q, out and topk_blocks");
     if (!kv_view.pages && (!k_contig || !v_contig))
         throw std::invalid_argument("QSA GQA requires contiguous K/V without a paged cache");
@@ -1424,7 +1430,8 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
         float* part_l = splits > 1 ? (part_m + static_cast<size_t>(M) * q_heads * splits) : nullptr;
 
         const bool contig_f16 = !kv_view.pages && kv_view.dtype == DType::F16 && k_contig != nullptr && v_contig != nullptr;
-        const bool use_mma = (head_dim == 128 || head_dim == 256) &&
+        const bool use_mma = (head_dim == 128 || head_dim == 256) && q_stride % 4 == 0 &&
+                             reinterpret_cast<uintptr_t>(q) % alignof(float4) == 0 &&
                              (contig_f16 ||
                               (kv_view.pages != nullptr &&
                                (kv_view.dtype == DType::F16 || kv_view.dtype == DType::BF16 ||
@@ -1437,11 +1444,11 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
                 if (head_dim == 128) {
                     k_qsa_sparse_gqa_mma<Cache, 128><<<grid, 128, 0, stream>>>(
                         q, kc, vc, kv_view, topk_blocks, out, part_out, part_m, part_l,
-                        q_heads, kv_heads, top_k, start_pos, attn_scale, splits, pos_dev);
+                        q_heads, kv_heads, top_k, start_pos, attn_scale, splits, pos_dev, q_stride);
                 } else {
                     k_qsa_sparse_gqa_mma<Cache, 256><<<grid, 128, 0, stream>>>(
                         q, kc, vc, kv_view, topk_blocks, out, part_out, part_m, part_l,
-                        q_heads, kv_heads, top_k, start_pos, attn_scale, splits, pos_dev);
+                        q_heads, kv_heads, top_k, start_pos, attn_scale, splits, pos_dev, q_stride);
                 }
             };
             if (kv_view.dtype == DType::F16) launch_mma.template operator()<half>();
@@ -1467,7 +1474,7 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
             const Cache* vc = kv_view.pages ? nullptr : reinterpret_cast<const Cache*>(v_contig);
             k_qsa_sparse_gqa_grouped<Cache, MAX_G><<<grid, 256, smem_bytes, stream>>>(
                 q, kc, vc, kv_view, topk_blocks, out, part_out, part_m, part_l,
-                q_heads, kv_heads, head_dim, top_k, start_pos, attn_scale, splits, pos_dev);
+                q_heads, kv_heads, head_dim, top_k, start_pos, attn_scale, splits, pos_dev, q_stride);
         };
         auto dispatch_group = [&]<typename Cache>() {
             if (group <= 1) launch_group.template operator()<Cache, 1>();
@@ -1502,7 +1509,7 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
         const Cache* kc = kv_view.pages ? nullptr : reinterpret_cast<const Cache*>(k_contig);
         const Cache* vc = kv_view.pages ? nullptr : reinterpret_cast<const Cache*>(v_contig);
         k_qsa_sparse_gqa<Cache><<<grid, threads, smem_bytes, stream>>>(
-            q, kc, vc, kv_view, topk_blocks, out, q_heads, kv_heads, head_dim, top_k, start_pos, attn_scale, pos_dev);
+            q, kc, vc, kv_view, topk_blocks, out, q_heads, kv_heads, head_dim, top_k, start_pos, attn_scale, pos_dev, q_stride);
     };
     if (!kv_view.pages) launch.template operator()<float>();
     else if (kv_view.dtype == DType::F16) launch.template operator()<half>();

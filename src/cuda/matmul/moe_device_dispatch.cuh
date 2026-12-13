@@ -5,6 +5,7 @@
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
+#include <atomic>
 
 namespace fusionrt::cuda_ops {
 
@@ -171,6 +172,7 @@ struct alignas(64) MoeAsyncSlotMeta {
     int32_t zc_count;
     uint32_t prefetch_hit_slots;
     alignas(4) uint32_t prefetch_generation; // host publishes between traversals
+    uint32_t keep_ranks; // CPU publishes per-route projections instead of a pre-reduced sum.
     alignas(8) uint64_t prefetch_ready; // device-only; producer release, dispatch acquire
     uint64_t wait_ns;
     int32_t routed_ids[kMoeAsyncMaxM * kMoeAsyncMaxK];
@@ -190,7 +192,7 @@ public:
     MoeAsyncRingState(const MoeAsyncRingState&) = delete;
     MoeAsyncRingState& operator=(const MoeAsyncRingState&) = delete;
 
-    bool init(int num_layers, int hidden, int max_k, cudaStream_t stream);
+    bool init(int num_layers, int hidden, int max_k, cudaStream_t stream, bool keep_ranks = false);
     void release();
     bool ready() const { return ready_; }
     int num_layers() const { return num_layers_; }
@@ -198,12 +200,28 @@ public:
     int max_k() const { return max_k_; }
     void set_abort();
 
+    void abort_worker() {
+        failed_.store(true, std::memory_order_release);
+        set_abort();
+    }
+    void check_worker() const;
+
+    // Ranked projections never alias the per-layer CPU sums. Each dispatch,
+    // wait, and merge is ordered on the pool's single inference stream, so the
+    // next doorbell cannot expose the buffer until the last merge has read it.
+    float* host_ranks() const {
+        return ready_ && ranked_ ? host_cpu_out_ + static_cast<size_t>(num_layers_) * kMoeAsyncMaxM * hidden_ : nullptr;
+    }
+    const float* device_ranks() const {
+        return ready_ && ranked_ ? dev_cpu_out_ + static_cast<size_t>(num_layers_) * kMoeAsyncMaxM * hidden_ : nullptr;
+    }
+
     void launch_dispatch(int layer, int experts, const int32_t* d_slot_map,
                          const int32_t* topk_ids, const float* topk_w, const float* x_norm,
                          int M, int K, cudaStream_t stream, int32_t* resolved = nullptr,
                          int prefetch_base = 0,
                          const uint8_t* const* d_pin_gate_ptrs = nullptr,
-                         MoeZcPlan* d_zc_plan = nullptr, int zc_max_experts = 0);
+                         MoeZcPlan* d_zc_plan = nullptr, int zc_max_experts = 0, bool keep_ranks = false);
     void publish_prefetch(int layer, uint32_t generation, uint16_t route, cudaStream_t stream);
     void revoke_prefetch(int layer, uint32_t generation, uint16_t route, cudaStream_t stream);
     void launch_wait_done(int layer, cudaStream_t stream, bool profile = false);
@@ -227,6 +245,8 @@ public:
 
 private:
     bool ready_ = false;
+    bool ranked_ = false;
+    std::atomic<bool> failed_{false};
     int num_layers_ = 0;
     int hidden_ = 0;
     int max_k_ = 0;

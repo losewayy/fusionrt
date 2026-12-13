@@ -2,6 +2,7 @@
 #include "../cuda/qwen4_prefill_policy.h"
 #include "cuda_profile.h"
 #include "cuda_moe_pool.h"
+#include "cuda_ranked_moe.h"
 #include "cuda_moe_prefetch.h"
 #include "cuda_moe_prefill.h"
 #include "cuda_shared_expert_prefill.h"
@@ -1325,6 +1326,9 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         ? static_cast<int32_t*>(logits.data) : nullptr;
     const auto* hot_map = resolved ? resolved : d_expert_to_slot.ptr<int32_t>();
     cuda_ops::MoeZcPlan* d_zc_plan = nullptr;
+    const auto ranked = async_ring_eligible && use_fused && !resolved && coreset_top_p == 0.0f &&
+                        ctx.cpu_workers().count() > 1
+        ? ranked_moe::plan(*this, *pool, M, topk_idx.ptr<int32_t>(), topk_w.ptr<float>()) : std::nullopt;
     if (async_ring_eligible) {
 #ifdef FUSIONRT_NVFP4_SM120
         static const int zc_max_cfg = []() {
@@ -1348,7 +1352,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             : nullptr;
         pool->async_ring->launch_dispatch(pool_layer_index, E, d_expert_to_slot.ptr<int32_t>(),
             topk_idx.ptr<int32_t>(), topk_w.ptr<float>(), x_norm.ptr<float>(), M, K, stream, resolved, slot_count,
-            pin_gate_layer, d_zc_plan, d_zc_plan ? zc_max_cfg : 0);
+            pin_gate_layer, d_zc_plan, d_zc_plan ? zc_max_cfg : 0, ranked.has_value());
     } else if (cold_experts && !full_window && !elastic_prefill) {
         const auto input_bytes = x_norm.nbytes() + topk_w.nbytes() + topk_idx.nbytes();
         const auto packet_bytes = input_bytes + x_norm.nbytes();
@@ -1422,7 +1426,10 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             }
         });
     }
-    if (gpu_E > 0 || elastic_ring_prepared) {
+    float* resident_ranks = nullptr;
+    if (ranked) {
+        resident_ranks = ranked->project(arena, x_norm.ptr<float>(), stream);
+    } else if (gpu_E > 0 || elastic_ring_prepared) {
         auto run_hot = [&](const Tensor& gate, const Tensor& up, const Tensor& down, Tensor& out,
                            int first, int count, const int32_t* indices) {
 #ifdef FUSIONRT_NVFP4_SM120
@@ -1531,7 +1538,7 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
 
     if (cfg.has_shared_expert && !shared_async) {
         wall_call(l_sh_w, s_msp.sh_ms, [&]() {
-            run_shared_expert(ctx, *this, x_norm, moe_out, M, use_fused, gpu_E > 0);
+            run_shared_expert(ctx, *this, x_norm, moe_out, M, use_fused, gpu_E > 0 && !ranked);
         });
     }
     const auto t_moe_post = moe_subprof ? Clock::now() : Clock::time_point{};
@@ -1559,10 +1566,17 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         if (dp_layer) FUSIONRT_CUDA_CHECK(cudaEventRecord(dp_layer->moe_pcie, stream));
         pool->async_ring->launch_wait_done(pool_layer_index, stream, pool->profile_async_wait);
         const bool add_residual = !router_scale.data && !prenormalized;
-        pool->async_ring->launch_merge_out(pool_layer_index, moe_out.ptr<float>(), x_in_out.ptr<float>(),
-                                           M * H, has_gpu_output, add_residual, stream,
-                                           shared_async ? sh_async_out.ptr<float>() : nullptr,
-                                           /*pdl_dependent=*/true);
+        if (ranked) {
+            const auto* shared = shared_async ? sh_async_out.ptr<float>()
+                                              : (cfg.has_shared_expert ? moe_out.ptr<float>() : nullptr);
+            ranked->merge(resident_ranks, pool->async_ring->device_ranks(), shared,
+                          add_residual, x_in_out.ptr<float>(), stream);
+        } else {
+            pool->async_ring->launch_merge_out(pool_layer_index, moe_out.ptr<float>(), x_in_out.ptr<float>(),
+                                               M * H, has_gpu_output, add_residual, stream,
+                                               shared_async ? sh_async_out.ptr<float>() : nullptr,
+                                               /*pdl_dependent=*/true);
+        }
         if (dp_layer) {
             FUSIONRT_CUDA_CHECK(cudaEventRecord(dp_layer->moe_merge, stream));
             FUSIONRT_CUDA_CHECK(cudaEventRecord(dp_layer->moe_end, stream));

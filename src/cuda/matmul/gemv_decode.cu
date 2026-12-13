@@ -340,11 +340,13 @@ __global__ void k_gemv_float(const float* __restrict__ x, const float* __restric
 }
 
 template<class W, bool HAS_NORM>
-__global__ void k_gemv_float_coop_m1(const float* __restrict__ x, const float* __restrict__ norm_w,
+__global__ void k_gemv_float_coop(const float* __restrict__ x, const float* __restrict__ norm_w,
                                      const W* __restrict__ w, float* __restrict__ y, int N, int K, float eps) {
     __shared__ float reduce[32];
     const int n = blockIdx.x;
     if (n >= N) return;
+    x += static_cast<int64_t>(blockIdx.y) * K;
+    y += static_cast<int64_t>(blockIdx.y) * N;
     float inv = 1.0f;
     if constexpr (HAS_NORM) {
         inv = row_inverse_rms<true>(x, K, eps, reduce);
@@ -396,8 +398,12 @@ void launch_float_gemv(const float* x, const float* norm, const void* weight, fl
     const bool aligned = (sizeof(W) != 2 || K % 8 == 0) &&
                          aligned_rows(x, norm, std::is_same_v<W, float> || sizeof(W) == 2 ? w : nullptr, K);
     if constexpr (std::is_same_v<W, float> || sizeof(W) == 2) {
-        if (M == 1 && !CacheX && aligned && N > 0 && N <= 32 && K >= 512 && (K % 8 == 0)) {
-            k_gemv_float_coop_m1<W, Norm><<<N, 256, 0, stream>>>(x, norm, w, y, N, K, eps);
+        // Match decode reduction order for both the scalar shared expert
+        // gate and the small multi-output hyperconnection projections.
+        const bool verify_gate = std::is_same_v<W, float> && !Norm && M > 1 && M <= 8;
+        if ((M == 1 || verify_gate) && !CacheX && aligned && N > 0 && N <= 32 && K >= 512 && K % 8 == 0) {
+            const dim3 grid(static_cast<unsigned>(N), static_cast<unsigned>(M));
+            k_gemv_float_coop<W, Norm><<<grid, 256, 0, stream>>>(x, norm, w, y, N, K, eps);
             return;
         }
     }

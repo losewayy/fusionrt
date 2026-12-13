@@ -72,7 +72,10 @@ DType mla_weight_dtype(DType source) {
 size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
                                      std::span<const int> placements, bool pack_native,
                              const fit_offload::Plan* fit, std::span<size_t> trunk_bytes,
-                             bool offload_tok_embeddings, bool vmm_pooled_experts) {
+                             bool offload_tok_embeddings, bool vmm_pooled_experts,
+                             std::span<const std::vector<int32_t>> ranked_experts) {
+    if (!ranked_experts.empty() && ranked_experts.size() != raw.layers.size())
+        throw std::invalid_argument("MoE ranking must have one entry per model layer");
     size_t bytes = 0;
     auto reserve = [&](size_t n) { bytes += (n + 255) & ~size_t{255}; };
     auto weight = [&](const HostTensor& t, bool is_vocab_head = false, bool keep_q8 = false) {
@@ -176,7 +179,8 @@ size_t cuda_model_arena_bytes(const LoadedModelRaw& raw, const CostHardware& hw,
                 }
             }
         }
-        if (!placements.empty() && placements[i] > 0 && mapped_moe_slots(raw.cfg.moe))
+        const bool ranked = !ranked_experts.empty() && !ranked_experts[i].empty();
+        if (resident > 0 && (ranked || mapped_moe_slots(raw.cfg.moe)))
             reserve(l.router_w.desc.shape[0] * sizeof(int32_t));
     }
     return bytes;

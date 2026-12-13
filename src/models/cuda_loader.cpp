@@ -6,6 +6,7 @@
 #include "cuda_placement.h"
 #include "cuda_weight_layout.h"
 #include "cuda_moe_pool.h"
+#include "cuda_ranked_moe.h"
 #include "cuda_moe_prefetch.h"
 #include "cuda_expert_cache.h"
 #include "cuda_moe_window.h"
@@ -794,6 +795,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         for (auto& b : buckets) {
             auto& p = *b.pool;
             p.readonly_cache = readonly_cache;
+            p.preserve_ranks = cfg_out.qwen4exp.enabled();
             p.E = b.key.E;
             p.l1_slots = b.total_slots;
             p.dtype_gate = b.key.gu_dt;
@@ -1209,6 +1211,13 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             if (cfg_out.moe.pin_l2_gib != 0) {
                 p->init_pinned_l2(ctx, cfg_out.moe.pin_l2_gib, cfg_out.moe.ram_reserve_mib);
             }
+            // Chunk selection and archive keys consult this storage before the
+            // first dispatch. Commit the arithmetic choice once, including fallback.
+            if (p->preserve_ranks) {
+                p->preserve_ranks = !p->pinned_l2_active && !p->disjoint_l2 &&
+                    ranked_moe::can_allocate(*p, ctx) && p->ensure_async_ring(ctx) &&
+                    p->async_ring->device_ranks() != nullptr;
+            }
         }
         *out_pools = std::move(built_pools);
         out_prefetch = std::move(prepared_prefetch);
@@ -1596,7 +1605,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     }
     const bool use_vmm_moe = weight_placement.elastic_vmm_min_slots > 0 && weight_placement.readonly_expert_cache;
     const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, pack_native, plan, {},
-        weight_placement.offload_tok_embeddings, use_vmm_moe) : 0;
+        weight_placement.offload_tok_embeddings, use_vmm_moe, placement.ranked_experts) : 0;
     ctx.synchronize();
     hooks.release_sessions();
     stage_.init(ctx, {}, 0);
@@ -1731,7 +1740,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     }
     const bool use_vmm_moe = weight_placement.elastic_vmm_min_slots > 0 && weight_placement.readonly_expert_cache;
     const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, false, plan, {},
-        weight_placement.offload_tok_embeddings, use_vmm_moe) : 0;
+        weight_placement.offload_tok_embeddings, use_vmm_moe, placement.ranked_experts) : 0;
     ctx.synchronize();
     hooks.release_sessions();
     stage_.init(ctx, {}, 0);

@@ -1,4 +1,5 @@
 #include "moe_device_dispatch.cuh"
+#include <stdexcept>
 #include "fusionrt/cuda_host_memory.h"
 #include "fusionrt/cuda_pdl.cuh"
 
@@ -91,7 +92,7 @@ __global__ void k_moe_async_dispatch(int layer, int experts,
                                      int32_t* __restrict__ resolved, int prefetch_base,
                                      const uint8_t* const* __restrict__ d_pin_gate_ptrs,
                                      MoeZcPlan* __restrict__ d_zc_plan,
-                                     int zc_max_experts) {
+                                     int zc_max_experts, bool keep_ranks) {
     __shared__ int s_miss;
     __shared__ int s_zc_routes;
     __shared__ uint32_t ready_route;
@@ -134,8 +135,8 @@ __global__ void k_moe_async_dispatch(int layer, int experts,
         meta->routed_weights[r] = w;
         meta->zc_mask[r] = 0;
         const int32_t slot = (id >= 0 && id < experts) ? (resolved ? resolved[id] : d_slot_map[id]) : -1;
+        if (resolved || keep_ranks) meta->miss_mask[r] = slot < 0;
         if (resolved) {
-            meta->miss_mask[r] = slot < 0;
             if (slot >= prefetch_base) atomicOr(&hit_slots, 1u << (slot - prefetch_base));
         }
         if (r < kMoeZcMaxRoutes) {
@@ -231,6 +232,7 @@ __global__ void k_moe_async_dispatch(int layer, int experts,
         d_layer_miss[layer] = cpu_miss;
         meta->M = M;
         meta->K = K;
+        meta->keep_ranks = keep_ranks;
         meta->miss_count = cpu_miss;
         meta->zc_count = zc_routes;
         if (resolved) meta->prefetch_hit_slots = hit_slots;
@@ -553,6 +555,11 @@ void MoeAsyncRingState::set_abort() {
     if (host_abort_) *(volatile uint32_t*)host_abort_ = 1u;
 }
 
+void MoeAsyncRingState::check_worker() const {
+    if (failed_.load(std::memory_order_acquire))
+        throw std::runtime_error("MoE CPU worker failed; rebuild the inference session");
+}
+
 void MoeAsyncRingState::release() {
     set_abort();
     if (host_meta_) cuda_host_free(host_meta_);
@@ -568,18 +575,24 @@ void MoeAsyncRingState::release() {
     d_layer_seq_ = nullptr;
     d_layer_miss_ = nullptr;
     ready_ = false;
+    ranked_ = false;
+    failed_.store(false, std::memory_order_relaxed);
 }
 
-bool MoeAsyncRingState::init(int num_layers, int hidden, int max_k, cudaStream_t stream) {
+bool MoeAsyncRingState::init(int num_layers, int hidden, int max_k, cudaStream_t stream, bool keep_ranks) {
     if (num_layers <= 0 || hidden <= 0 || max_k <= 0 || max_k > kMoeAsyncMaxK) return false;
-    if (ready_ && num_layers_ == num_layers && hidden_ == hidden && max_k_ == max_k) return true;
+    if (ready_ && num_layers_ == num_layers && hidden_ == hidden && max_k_ == max_k && ranked_ == keep_ranks) return true;
     release();
     num_layers_ = num_layers;
     hidden_ = hidden;
     max_k_ = max_k;
 
     const size_t meta_bytes = static_cast<size_t>(num_layers_) * sizeof(MoeAsyncSlotMeta);
-    const size_t vec_bytes = static_cast<size_t>(num_layers_) * kMoeAsyncMaxM * static_cast<size_t>(hidden_) * sizeof(float);
+    const size_t stride = static_cast<size_t>(hidden_) * kMoeAsyncMaxM * sizeof(float);
+    const size_t output_slots = static_cast<size_t>(num_layers_) + (keep_ranks ? max_k_ : 0);
+    if (output_slots > SIZE_MAX / stride) return false;
+    const size_t vec_bytes = static_cast<size_t>(num_layers_) * stride;
+    const size_t output_bytes = output_slots * stride;
     auto alloc_mapped = [](void** h, void** d, size_t bytes) {
         return cuda_ok(cuda_host_alloc(h, bytes, cudaHostAllocMapped | cudaHostAllocPortable)) &&
                cuda_ok(cudaHostGetDevicePointer(d, *h, 0));
@@ -587,7 +600,7 @@ bool MoeAsyncRingState::init(int num_layers, int hidden, int max_k, cudaStream_t
     void *hm = nullptr, *dm = nullptr, *hx = nullptr, *dx = nullptr, *ho = nullptr, *d_o = nullptr, *ha = nullptr, *da = nullptr;
     if (!alloc_mapped(&hm, &dm, meta_bytes) ||
         !alloc_mapped(&hx, &dx, vec_bytes) ||
-        !alloc_mapped(&ho, &d_o, vec_bytes) ||
+        !alloc_mapped(&ho, &d_o, output_bytes) ||
         !alloc_mapped(&ha, &da, sizeof(uint32_t)) ||
         !cuda_ok(cudaMalloc(&d_layer_seq_, static_cast<size_t>(num_layers_) * sizeof(uint32_t))) ||
         !cuda_ok(cudaMalloc(&d_layer_miss_, static_cast<size_t>(num_layers_) * sizeof(int32_t)))) {
@@ -609,7 +622,8 @@ bool MoeAsyncRingState::init(int num_layers, int hidden, int max_k, cudaStream_t
 
     std::fill_n(reinterpret_cast<uint8_t*>(host_meta_), meta_bytes, uint8_t{0});
     std::fill_n(host_x_in_, vec_bytes / sizeof(float), 0.0f);
-    std::fill_n(host_cpu_out_, vec_bytes / sizeof(float), 0.0f);
+    std::fill_n(host_cpu_out_, output_bytes / sizeof(float), 0.0f);
+    ranked_ = keep_ranks;
     *host_abort_ = 0u;
     if (!cuda_ok(cudaMemsetAsync(d_layer_seq_, 0, static_cast<size_t>(num_layers_) * sizeof(uint32_t), stream)) ||
         !cuda_ok(cudaMemsetAsync(d_layer_miss_, 0, static_cast<size_t>(num_layers_) * sizeof(int32_t), stream))) {
@@ -624,12 +638,12 @@ void MoeAsyncRingState::launch_dispatch(int layer, int experts, const int32_t* d
                                       const int32_t* topk_ids, const float* topk_w, const float* x_norm,
                                       int M, int K, cudaStream_t stream, int32_t* resolved, int prefetch_base,
                                       const uint8_t* const* d_pin_gate_ptrs,
-                                      MoeZcPlan* d_zc_plan, int zc_max_experts) {
+                                      MoeZcPlan* d_zc_plan, int zc_max_experts, bool keep_ranks) {
     const size_t x_off = static_cast<size_t>(layer) * kMoeAsyncMaxM * static_cast<size_t>(hidden_);
     k_moe_async_dispatch<<<1, 256, 0, stream>>>(
         layer, experts, d_slot_map, topk_ids, topk_w, x_norm, M, K, hidden_,
         d_layer_seq_, d_layer_miss_, dev_meta_ + layer, dev_x_in_ + x_off, resolved, prefetch_base,
-        d_pin_gate_ptrs, d_zc_plan, zc_max_experts);
+        d_pin_gate_ptrs, d_zc_plan, zc_max_experts, keep_ranks && ranked_);
 }
 
 void MoeAsyncRingState::publish_prefetch(int layer, uint32_t generation, uint16_t route, cudaStream_t stream) {

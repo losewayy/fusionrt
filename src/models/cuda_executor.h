@@ -160,6 +160,7 @@ private:
     std::shared_ptr<DecodeBatchWorkspace> decode_batch_;
     int32_t last_host_token_ = -1;
     bool capture_mtp_hidden_ = false;
+    bool sizing_workspace_ = false;
 };
 
 }  // namespace fusionrt

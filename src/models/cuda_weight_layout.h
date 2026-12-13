@@ -3,6 +3,7 @@
 #include "fit_offload.h"
 #include "fusionrt/model_types.h"
 #include <span>
+#include <vector>
 
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace fusionrt {
@@ -24,7 +25,8 @@ DType mla_weight_dtype(DType);
 size_t cuda_model_arena_bytes(const model_io::LoadedModelRaw&, const CostHardware&,
                              std::span<const int> placements = {}, bool pack_native = false,
                              const fit_offload::Plan* fit = nullptr, std::span<size_t> trunk_bytes = {},
-                             bool offload_tok_embeddings = false, bool vmm_pooled_experts = false);
+                             bool offload_tok_embeddings = false, bool vmm_pooled_experts = false,
+                             std::span<const std::vector<int32_t>> ranked_experts = {});
 
 }  // namespace fusionrt
 #endif

@@ -1,4 +1,5 @@
 #include "cuda_moe_pool.h"
+#include "cuda_ranked_moe.h"
 #include "fusionrt/elastic_host_memory.h"
 #include "cuda_moe_prefetch.h"
 #include "cuda_shared_expert_prefill.h"
@@ -1773,7 +1774,8 @@ bool CudaMoePool::ensure_async_ring(CudaContext& ctx) {
 
 bool CudaMoePool::prepare_async_ring(CudaContext& ctx, int num_layers, int hidden, int top_k) {
     auto ring = std::make_unique<cuda_ops::MoeAsyncRingState>();
-    if (!ring->init(num_layers, hidden, top_k, ctx.stream())) return false;
+    const bool ranked = ranked_moe::can_allocate(*this, ctx);
+    if (!ring->init(num_layers, hidden, top_k, ctx.stream(), ranked)) return false;
     async_worker_seq.assign(static_cast<size_t>(num_layers), 0u);
     async_consumed_seq.assign(static_cast<size_t>(num_layers), 0u);
     const auto* wait_profile = std::getenv("FUSIONRT_MOE_WAIT_PROFILE");
@@ -1786,7 +1788,14 @@ bool CudaMoePool::prepare_async_ring(CudaContext& ctx, int num_layers, int hidde
     async_active_.store(false, std::memory_order_release);
     device_id = ctx.info().device_id;
     try {
-        async_worker_ = std::thread([this]() { async_worker_loop(); });
+        async_worker_ = std::thread([this]() {
+            try {
+                async_worker_loop();
+            } catch (...) {
+                // Release any in-flight GPU wait and fail the request on the caller.
+                async_ring->abort_worker();
+            }
+        });
     } catch (const std::system_error&) {
         async_ring.reset();
         return false;
@@ -1828,6 +1837,7 @@ void CudaMoePool::stop_async_worker() {
 
 void CudaMoePool::begin_async_step(CudaContext& ctx, cudaStream_t stream) {
     if (prefill_active || !async_ring || !async_ring->ready()) return;
+    async_ring->check_worker();
     if (async_step_in_flight) finish_async_step(ctx, stream, true);
     async_cpu_workers_ = &ctx.cpu_workers();
     async_cpu_ws_ = &ctx.cpu_moe_workspace();
@@ -1860,6 +1870,7 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
         async_active_.store(false, std::memory_order_release);
     }
     FUSIONRT_CUDA_CHECK(status);
+    async_ring->check_worker();
 
     bool any_fired = false;
     int max_step_m = 1;
@@ -2057,6 +2068,12 @@ void CudaMoePool::async_worker_loop() {
                         await_inflight_evict_if_needed(l, routes);
                         if (fill_cpu_l2_slabs(l, l2s)) l2_ptr = &l2s;
                     }
+                    if (m->keep_ranks) {
+                        mapped.gate_up_chunk = cpu_moe_ranked_gate_up(cpu_mode);
+                        if (!mapped || !mapped.gate_up_chunk || !mapped.down_chunk || l2_ptr ||
+                            !async_cpu_workers_ || async_cpu_workers_->count() < 2)
+                            throw std::logic_error("Mapped expert execution changed during inference");
+                    }
                     (void)cpu_moe_accumulate_layer(
                         async_cpu_workers_, *async_cpu_ws_,
                         layer->cpu_gate_up_w, layer->cpu_up_w, layer->cpu_down_w,
@@ -2066,6 +2083,7 @@ void CudaMoePool::async_worker_loop() {
                         layer->cpu_gate_scale.bytes().empty() ? nullptr : layer->cpu_gate_scale.data<float>(),
                         layer->cpu_up_scale.bytes().empty() ? nullptr : layer->cpu_up_scale.data<float>(),
                         mapping, layer->cpu_prepared_w.get(), nullptr, {}, l2_ptr, mapped);
+                    if (m->keep_ranks) ranked_moe::publish(*async_cpu_ws_, *m, *async_ring);
                     std::atomic_thread_fence(std::memory_order_release);
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
                     _mm_sfence();

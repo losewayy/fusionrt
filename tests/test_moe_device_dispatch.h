@@ -4,6 +4,7 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../src/cuda/matmul/moe_device_dispatch.cuh"
+#include "test_ranked_moe.h"
 #include "../src/cuda/epilogue/gated_residual.h"
 
 #include <algorithm>
@@ -75,6 +76,7 @@ inline bool entries_equal(std::vector<Entry> a, std::vector<Entry> b) {
 inline void test_moe_device_dispatch(CudaContext& ctx) {
     using namespace moe_dispatch_test_detail;
     [[maybe_unused]] const auto guard = ctx.activate();
+    ranked_detail::run(ctx);
     std::cout << "Testing device-planned zero-doorbell MoE dispatch...\n";
 
     constexpr int layers = 2, experts_per_layer = 4;

@@ -1,0 +1,36 @@
+#pragma once
+
+#include <cuda_runtime_api.h>
+#include <cstddef>
+#include <cstdint>
+
+namespace fusionrt {
+class CudaArena;
+
+namespace cuda_ops {
+
+// For short mixed CPU/GPU calls, preserve each router rank until reduction.
+// Weight planes use the ordinary slot layout, with scales indexed by expert.
+struct RankedMoe {
+    int hidden;
+    int intermediate;
+    int experts;
+    int top_k;
+    int rows;
+    const int32_t* slots;
+    const int32_t* ids;
+    const float* weights;
+    const uint8_t* gate;
+    const uint8_t* up;
+    const uint8_t* down;
+    const float* gate_scale;
+    const float* up_scale;
+
+    bool supported(size_t gate_bytes, size_t up_bytes, size_t down_bytes) const;
+    float* project(CudaArena& scratch, const float* input, cudaStream_t stream) const;
+    void merge(const float* resident, const float* host, const float* shared, bool residual,
+               float* output, cudaStream_t stream) const;
+};
+
+}  // namespace cuda_ops
+}  // namespace fusionrt

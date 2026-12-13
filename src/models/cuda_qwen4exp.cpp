@@ -14,6 +14,7 @@
 #include "../cuda/sequence/flash_attention.h"
 #include "../cuda/sequence/gdn_output.h"
 #include "../cuda/sequence/qsa_attention.h"
+#include "../cuda/sequence/qsa_verify.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include <algorithm>
@@ -74,7 +75,7 @@ void update_qsa_indexer_cache(CudaContext& ctx, CudaQsaIndexerState& qs,
                               const float* k_raw, const Tensor& k_norm,
                               int M, int start_pos, int block_tokens, int idx_dim,
                               int rot_dim, float eps, float rope_theta, bool update_tail,
-                              cuda_ops::CudaMultimodalRope mrope) {
+                              cuda_ops::CudaMultimodalRope mrope, bool already_pooled = false) {
     if (M <= 0 || block_tokens <= 0 || !qs.pooled_k.data) return;
     const auto stream = ctx.stream();
     auto rewind = ctx.scratch_arena().scoped_rewind();
@@ -98,7 +99,7 @@ void update_qsa_indexer_cache(CudaContext& ctx, CudaQsaIndexerState& qs,
             cudaMemcpyDeviceToDevice, stream));
         raw_src = assembled.ptr<float>();
     }
-    if (new_blocks > 0) {
+    if (!already_pooled && new_blocks > 0) {
         auto pending = mrope;
         const bool has_pending_rope = tail_len && qs.tail_rope.block == block_offset;
         pending.positions = has_pending_rope && qs.tail_rope.explicit_positions
@@ -583,6 +584,18 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
 
     // 3. Attention: sparse QSA when eligible blocks exceed top_k, otherwise exact dense GQA
     auto attn_raw = cuda_scratch(ctx, {M, q_dim});
+    // A verify batch can straddle the sparse cutoff. Use the decode
+    // reduction for its dense prefix and for short ungated prompt tails.
+    // Gated prompts must retain their original prefill reduction order.
+    const bool match_decode = verify || !c.gated_q_attn;
+    const int dense_rows = match_decode && !qsa_graph && has_indexer && kv_state.pages && !kv_state.latent &&
+                           M > 1 && M <= cuda_ops::kQsaVerifyMaxRows
+        ? cuda_ops::qsa_dense_prefix(start_pos, M, block_tokens, q4.qsa_top_k) : 0;
+    if (dense_rows) {
+        const int capacity = cuda_ops::qsa_dense_capacity(c.max_seq_len, block_tokens, q4.qsa_top_k);
+        cuda_ops::qsa_verify_dense_f32(ctx, q_p, q_stride, kv_state, attn_raw.ptr<float>(), dense_rows,
+                                       nq, nkv, hd, start_pos, capacity, c.max_seq_len, scale, kMaxDecodeSplits);
+    }
     if (use_sparse) {
         auto topk_blocks = cuda_scratch(ctx, {M, q4.qsa_top_k}, DType::I32);
         pp_inner_time(g_pp_inner.qsa_idx, stream, [&]() {
@@ -601,7 +614,9 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
         });
         pp_inner_time(g_pp_inner.qsa_attn, stream, [&]() {
             const auto rewind_split = ctx.scratch_arena().scoped_rewind();
-            const size_t split_floats = cuda_ops::qsa_sparse_gqa_split_floats(M, nq, nkv, hd, q4.qsa_top_k);
+            const int sparse_rows = M - dense_rows;
+            const size_t split_floats =
+                cuda_ops::qsa_sparse_gqa_split_floats(sparse_rows, nq, nkv, hd, q4.qsa_top_k);
             Tensor split_scratch;
             if (split_floats > 0) {
                 split_scratch = cuda_scratch(ctx, {static_cast<int64_t>(split_floats)});
@@ -625,18 +640,23 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
                     flat_f16, topk_blocks.ptr<int32_t>(),
                     attn_raw.ptr<float>(), M, nq, nkv, hd, q4.qsa_top_k, start_pos, scale, stream,
                     split_floats > 0 ? split_scratch.ptr<float>() : nullptr, split_floats,
-                    nullptr);
+                    nullptr, q_stride);
             } else {
                 cuda_ops::qsa_sparse_gqa_f32(
-                    q_p, nullptr, nullptr, kv_state, topk_blocks.ptr<int32_t>(),
-                    attn_raw.ptr<float>(), M, nq, nkv, hd, q4.qsa_top_k, start_pos, scale, stream,
+                    q_p + static_cast<size_t>(dense_rows) * q_stride, nullptr, nullptr, kv_state,
+                    topk_blocks.ptr<int32_t>() + dense_rows * q4.qsa_top_k,
+                    attn_raw.ptr<float>() + dense_rows * q_dim, sparse_rows, nq, nkv, hd, q4.qsa_top_k,
+                    start_pos + dense_rows, scale, stream,
                     split_floats > 0 ? split_scratch.ptr<float>() : nullptr, split_floats,
-                    qsa_graph ? pos_dev : nullptr);
+                    qsa_graph ? pos_dev : nullptr, q_stride);
             }
             if (c.gated_q_attn) {
                 cuda_ops::apply_sigmoid_gate_f32(attn_raw.ptr<float>(), gate_p, M * q_dim, stream);
             }
         });
+    } else if (dense_rows) {
+        if (c.gated_q_attn)
+            cuda_ops::apply_sigmoid_gate_f32(attn_raw.ptr<float>(), gate_p, M * q_dim, stream);
     } else if (M == 1) {
         const int visible = qsa_graph && qsa_cap > 0 ? qsa_cap : (start_pos + 1);
         const int splits = cuda_ops::gqa_decode_split_capacity(ctx.cost_hardware(), visible,
@@ -765,11 +785,14 @@ void Qwen4ExpReplay::fold(CudaContext& ctx, const CudaModelWeights& weights,
         const auto& q4l = q4w.layers[static_cast<size_t>(il)];
         if (q4l.qsa_index < 0 || static_cast<size_t>(q4l.qsa_index) >= qsa_raw_k.size()) continue;
         const int block_tokens = q4l.qsa_compress_ratio > 0 ? q4l.qsa_compress_ratio : q4.qsa_block_tokens;
+        // Verify already pooled every complete block while this layer
+        // was resident. Its staged norm may now belong to a later layer.
         update_qsa_indexer_cache(ctx, state.qsa[static_cast<size_t>(q4l.qsa_index)],
                                  qsa_raw_k[static_cast<size_t>(q4l.qsa_index)].ptr<float>(),
                                  q4l.indexer_k_norm, columns, start_pos, block_tokens,
                                  q4.indexer_key_length, rot_dim, cfg.dense.rms_norm_eps,
-                                 cfg.dense.rope_theta, /*update_tail=*/true, mrope);
+                                 cfg.dense.rope_theta, /*update_tail=*/true, mrope,
+                                 /*already_pooled=*/weights.weight_staging().streams_layer(il));
     }
     state.committed_tokens = start_pos + columns;
 }
@@ -935,7 +958,7 @@ void execute_qwen4exp_trunk_cuda(
     // Allow verify CUDA Graph caches for M == 1, M == 8 (DFlash 2 full block), and non-DFlash M <= 4.
     // Avoid capturing 1-shot tail graphs for M = 2..7 during DFlash 2 (~250-350 MiB WDDM VRAM saved).
     const bool graph_m_ok = (M == 1) || (M == 8) || (!draft_observation && M >= 2 && M <= 4);
-    const bool can_graph = use_graph && !mrope_positions && !rope_offset && !pending_mrope &&
+    const bool can_graph = use_graph && !weights.streams_weights() && !mrope_positions && !rope_offset && !pending_mrope &&
         graph_m_ok && !layer_trace && !ctx.moe_route_trace && !step_prof &&
         (!draft_observation || draft_observation->skip_rows == 0);
     const bool m8_qsa_sparse_all = [&]() {
@@ -1204,7 +1227,16 @@ void execute_qwen4exp_trunk_cuda(
         ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pp.t_wall0).count()
         : 0.0;
 
+    // A streamed layer's tensors point into reusable staging slots. The
+    // layered trunk bypasses the IR executor, so it must bind each image
+    // itself and keep the slot live through the last FFN read.
+    const auto& staging = weights.weight_staging();
+    CudaWeightStaging::Pass pass(&staging, stream);
     for (int il = 0; il < cfg.num_layers; ++il) {
+        if (staging.streams_layer(il)) {
+            pass.enter(il);
+            if (il + 1 < cfg.num_layers) pass.prefetch(il + 1);
+        }
         const auto t_layer0 = pp.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const double h0 = pp.hc_ms, g0 = pp.gdn_ms, q0 = pp.qsa_ms, m0 = pp.moe_ms, p0 = pp.ple_proj_ms;
         const auto& q4l = q4w.layers[static_cast<size_t>(il)];
@@ -1421,6 +1453,7 @@ void execute_qwen4exp_trunk_cuda(
         }
     }
 
+    pass.finish();
     if (step_prof) {
         ensure_ev(dp.ev_tail_a);
         ensure_ev(dp.ev_tail_b);

@@ -1,0 +1,178 @@
+#pragma once
+
+#include "fusionrt/cuda_backend.h"
+#include "../src/core/cpu_moe.h"
+#include "../src/core/moe_silu.h"
+#include "../src/cuda/matmul/moe_device_dispatch.cuh"
+#include "../src/cuda/matmul/ranked_moe.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
+
+namespace fusionrt::test::ranked_detail {
+
+inline void check(bool ok, const char* what) {
+    if (!ok) throw std::runtime_error(what);
+}
+
+inline void quantize(const float* x, int width, CpuQ8Small* q) {
+    for (int i = 0; i < width; i += 32, ++q) {
+        float peak = 0.0f;
+        for (int j = 0; j < 32; ++j) peak = std::max(peak, std::abs(x[i + j]));
+        const float mul = peak > 0 ? 127.0f / peak : 0.0f;
+        q->scale = peak * (1.0f / 127.0f);
+        int sum = 0;
+        for (int j = 0; j < 32; ++j) {
+            const float scaled = std::isfinite(mul) ? x[i + j] * mul : (x[i + j] / peak) * 127.0f;
+            q->values[j] = static_cast<int8_t>(std::nearbyint(scaled));
+            sum += q->values[j];
+        }
+        q->sum = static_cast<int16_t>(sum);
+    }
+}
+
+// Independent views of the same coefficients, one with adjacent nibbles for
+// mapped host execution and the other with the resident half-block pairing.
+struct Plane {
+    std::vector<uint8_t> values, scales;
+    Tensor gpu;
+    int blocks;
+    Plane(CudaContext& ctx, int n, int rows, int cols, uint32_t seed) : blocks(rows * cols / 64) {
+        HostTensor data({n, rows, cols}, DType::NVFP4);
+        auto* runtime = data.storage.data();
+        values.resize(static_cast<size_t>(n) * blocks * 32);
+        scales.resize(static_cast<size_t>(n) * blocks * 4);
+        const auto next = [&seed]() {
+            seed = 1664525u * seed + 1013904223u;
+            return seed >> 24;
+        };
+        for (int b = 0; b < n * blocks; ++b) {
+            auto* block = runtime + b * 36;
+            for (int g = 0; g < 4; ++g) {
+                block[g] = scales[b * 4 + g] = static_cast<uint8_t>(0x18 + next() % 24);
+                std::array<uint8_t, 16> v{};
+                for (auto& e : v) e = static_cast<uint8_t>(next() & 15);
+                for (int i = 0; i < 8; ++i) {
+                    values[b * 32 + 8 * g + i] = static_cast<uint8_t>(v[2 * i] | (v[2 * i + 1] << 4));
+                    block[4 + 8 * g + i] = static_cast<uint8_t>(v[i] | (v[i + 8] << 4));
+                }
+            }
+        }
+        gpu = ctx.upload(data, false);
+    }
+    const uint8_t* val(int slot) const { return values.data() + slot * blocks * 32; }
+    const uint8_t* scl(int slot) const { return scales.data() + slot * blocks * 4; }
+};
+
+inline void geometry(CudaContext& ctx, int h, int mid, int k, int count) {
+    auto& arena = ctx.scratch_arena();
+    auto workspace = arena.scoped_rewind();
+    const int experts = k + 2;
+    Plane g(ctx, experts, mid, h, 316), u(ctx, experts, mid, h, 51), w(ctx, experts, h, mid, 997);
+    HostTensor x({count, h}, DType::F32), gs({experts}, DType::F32), us({experts}, DType::F32);
+    HostTensor ids({count, k}, DType::I32), weights({count, k}, DType::F32), slots({experts}, DType::I32);
+    for (int i = 0; i < experts; ++i) {
+        gs.data<float>()[i] = (i + 3) * 0.0625f;
+        us.data<float>()[i] = (i + 1) * 0.125f;
+        slots.data<int32_t>()[i] = experts - 1 - i;
+    }
+    for (int i = 0; i < count * h; ++i) x.data<float>()[i] = ((i * 17 + 19) % 113 - 55) / 128.0f;
+    for (int i = 0; i < count * k; ++i) {
+        ids.data<int32_t>()[i] = (i + i / k) % experts;
+        weights.data<float>()[i] = (i % k + 1) / 19.0f;
+    }
+    const auto dx = ctx.upload(x, false);
+    const auto dg = ctx.upload(gs, false), du = ctx.upload(us, false);
+    const auto di = ctx.upload(ids, false), dw = ctx.upload(weights, false);
+    auto map = ctx.upload(slots, false);
+    cuda_ops::RankedMoe op{h, mid, experts, k, count, map.ptr<int32_t>(), di.ptr<int32_t>(), dw.ptr<float>(),
+        g.gpu.ptr<uint8_t>(), u.gpu.ptr<uint8_t>(), w.gpu.ptr<uint8_t>(), dg.ptr<float>(), du.ptr<float>()};
+    const size_t bytes = static_cast<size_t>(g.blocks) * 36;
+    check(op.supported(bytes, bytes, bytes), "Ranked shape rejected");
+    check(!op.supported(bytes - 1, bytes, bytes), "Bad weight stride accepted");
+    auto invalid = op;
+    invalid.rows = 9;
+    check(!invalid.supported(bytes, bytes, bytes), "Unsupported verification window accepted");
+    auto* all = op.project(arena, dx.ptr<float>(), ctx.stream());
+    std::vector<float> reference(static_cast<size_t>(count) * k * h);
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(reference.data(), all, reference.size() * sizeof(float),
+                                        cudaMemcpyDeviceToHost, ctx.stream()));
+    ctx.synchronize();
+    check(std::all_of(reference.begin(), reference.end(), [](float v){ return std::isfinite(v); }) &&
+          std::any_of(reference.begin(), reference.end(), [](float v){ return v != 0.0f; }), "Invalid expert output");
+
+    const auto gate = cpu_moe_ranked_gate_up(CpuMoeMode::ParallelQ8_1);
+    const auto down = cpu_moe_mapped_nvfp4_down_chunk(CpuMoeMode::ParallelQ8_1);
+    if (gate && down) {
+        std::vector<CpuQ8Small> packed_x(h / 32), packed_y(mid / 32);
+        std::vector<float> y(mid), z(h);
+        for (int r = 0; r < k * count; ++r) {
+            const int expert = ids.data<int32_t>()[r];
+            const int slot = slots.data<int32_t>()[expert];
+            quantize(x.data<float>() + r / k * h, h, packed_x.data());
+            const auto* px = packed_x.data();
+            auto* py = y.data();
+            gate(g.val(slot), g.scl(slot), 1.0f, u.val(slot), u.scl(slot), 1.0f,
+                 &px, h, 1, 0, mid, 0, false, gs.data<float>()[expert], us.data<float>()[expert], &py);
+            quantize(y.data(), mid, packed_y.data());
+            const auto* pa = packed_y.data();
+            auto* pz = z.data();
+            down(w.val(slot), w.scl(slot), 1.0f, &pa, mid, 1, 0, h, &pz);
+            check(std::memcmp(z.data(), reference.data() + r * h, h * sizeof(float)) == 0,
+                  "CPU and GPU disagree on a ranked projection");
+        }
+    }
+
+    cuda_ops::MoeAsyncRingState ring;
+    check(ring.init(3, h, k, ctx.stream(), true), "Ranked ring allocation");
+    check(ring.host_ranks() && ring.device_ranks() &&
+          ring.host_ranks() >= ring.host_cpu_out(2) + cuda_ops::kMoeAsyncMaxM * h, "Aliased rank storage");
+    std::copy(reference.begin(), reference.end(), ring.host_ranks());
+    auto dst = ctx.upload(x, false);
+    op.merge(all, ring.device_ranks(), dx.ptr<float>(), true, dst.ptr<float>(), ctx.stream());
+    const auto expected = ctx.download(dst);
+    for (int parity : {0, 1, 2}) {
+        for (int j = 0; j < experts; ++j)
+            slots.data<int32_t>()[j] = (parity == 2 || j % 2 == parity) ? -1 : experts - 1 - j;
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(map.ptr(), slots.storage.data(), map.nbytes(),
+                                            cudaMemcpyHostToDevice, ctx.stream()));
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst.ptr(), dx.ptr(), dx.nbytes(), cudaMemcpyDeviceToDevice, ctx.stream()));
+        auto* resident = op.project(arena, dx.ptr<float>(), ctx.stream());
+        op.merge(resident, ring.device_ranks(), dx.ptr<float>(), true, dst.ptr<float>(), ctx.stream());
+        const auto got = ctx.download(dst);
+        check(std::memcmp(expected.data<float>(), got.data<float>(), dx.nbytes()) == 0,
+              "Expert placement changed the ranked sum");
+    }
+    ring.abort_worker();
+    bool failed = false;
+    try { ring.check_worker(); } catch (const std::runtime_error&) { failed = true; }
+    check(failed, "Aborted CPU worker not reported");
+    check(ring.init(3, h, k, ctx.stream()) && !ring.device_ranks() && !ring.host_ranks(), "Rank storage retained");
+    ctx.synchronize();
+    ring.check_worker();
+}
+
+inline void run(CudaContext& ctx) {
+    check(cpu_moe_ranked_gate_up(CpuMoeMode::ParallelF32) == nullptr, "Incompatible CPU arithmetic");
+    for (float v : {-100.f, -90.f, -88.75f, -80.f, -78.f, -9.f, -2.f, -0.125f, 0.f, 1.f, 7.f, 23.f}) {
+        const double expected = 0.75 * v / (1.0 + std::exp(-static_cast<double>(v)));
+        check(std::abs(moe_math::silu_up(v, 0.75f) - expected) <= 2.e-7 * std::abs(expected) + 1.e-42,
+              "Mixed-device SiLU reference");
+    }
+    for (float v : {-205.f, -181.f, -165.f, -158.f, -113.f, -84.f}) {
+        constexpr float scale = 0x1p+119f;
+        const double expected = static_cast<double>(v) * scale / (1.0 + std::exp(-static_cast<double>(v)));
+        check(std::abs(moe_math::silu_up(v, scale) - expected) <= 2.e-7 * std::abs(expected) + 1.e-44,
+              "Scaled SiLU reference");
+    }
+    geometry(ctx, 192, 64, 3, 1);
+    geometry(ctx, 256, 192, 3, 5);
+    geometry(ctx, 512, 256, 8, 8);
+}
+
+}  // namespace fusionrt::test::ranked_detail
