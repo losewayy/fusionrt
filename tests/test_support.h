@@ -56,6 +56,7 @@ struct CudaReviewTestAccess {
     static void verify_archives(FusionModel&, size_t count, int shared_tokens = 0);
     static bool has_archive(FusionModel&, const std::vector<int32_t>&);
     static bool demote_archive(FusionModel&);
+    static void verify_archive_budget(CudaContext&, FusionModel&, int);
     static void reject_incomplete_qwen4_checkpoint(CudaContext&, FusionModel&, const std::vector<int32_t>&,
                                                   std::span<const InputEmbedding>);
 };

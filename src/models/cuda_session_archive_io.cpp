@@ -181,12 +181,22 @@ bool CudaSessionManager::persist_archive(CudaContext& ctx, const CudaKvPool::Tab
             if (anchor && (!anchor->canonical_prompt || anchor->tokens > latest->tokens)) anchor = nullptr;
         }
         if (anchor == latest) anchor = nullptr;
+        // With no explicit anchor, preserve a retry of the question as well
+        // as a continuation of the answer. Keep canonical archives unchanged.
+        if (!anchor && latest && !uses_canonical_disk_math()) {
+            for (const auto& entry : entries) {
+                if (entry.snapshot && entry.snapshot->logits_bytes && entry.tokens > 0 &&
+                    entry.tokens < latest->tokens && (!anchor || entry.tokens > anchor->tokens))
+                    anchor = &entry;
+            }
+        }
         if ((needs_checkpoint() || weights_.has_native_mtp()) && !latest) return false;
         std::vector<KvDiskCache::Checkpoint> checkpoints;
         for (const auto* entry : {anchor, latest}) {
             if (!entry) continue;
             const auto& s = *entry->snapshot;
             KvDiskCache::Checkpoint c;
+            c.optional = entry == anchor && !entry->pinned;
             c.tokens = static_cast<uint32_t>(entry->tokens);
             c.pinned = entry->pinned;
             c.ssm = s.ssm_bytes;
@@ -248,7 +258,7 @@ std::optional<CudaSessionManager::ArchivedSlot> CudaSessionManager::load_disk_ar
         std::vector<KvDiskCache::Checkpoint> states;
         if (!cuda_kv_pool_.import_pages(ctx, slot.kv, loaded.pages, common, [&](const auto& accept) {
             return kv_disk_cache_->read(entry, states, accept);
-        })) return {};
+        }, kv_reclaimer(ctx))) return {};
         for (auto& state : states) {
             if (state.tokens > static_cast<uint32_t>(common)) continue;
             auto gdn = std::make_shared<GdnSnapshot>();

@@ -358,6 +358,28 @@ inline void test_nvfp4_safetensors_loader() {
                 check(run(staging, before, &slabs, {}) == expected && run(zero_copy, after, nullptr, direct) == expected,
                       "mapped MoE skips resident and offloaded routes");
                 check(zero_copy.expert_staging.data.empty(), "mapped MoE never materializes a weight slab");
+                if (n == 3 && direct.rows && direct.down_chunk) {
+                    std::array<float, 6 * hidden> ranks;
+                    ranks.fill(-123.f);
+                    CpuMoeWorkspace ordered;
+                    const auto emit_ranks = [&](std::span<float> dst) {
+                        return cpu_moe_accumulate_layer(&workers, ordered, bank.plane(0), bank.plane(1), bank.plane(2),
+                            routes, weights, 1, 0, n, 2, input.data(), nullptr, CpuMoeMode::ParallelQ8_1, true,
+                            scale, scale, residents, nullptr, nullptr, streamed, nullptr, direct, dst);
+                    };
+                    bool rejected = false;
+                    try { emit_ranks(std::span<float>(ranks).first(ranks.size() - 1)); }
+                    catch (const std::invalid_argument&) { rejected = true; }
+                    check(rejected, "reject undersized rank output before dispatch");
+                    check(emit_ranks(ranks) == expected && ordered.down_dots.empty(), "emit ranks without staging");
+                    auto reference = ranks;
+                    reference.fill(-123.f);
+                    for (size_t j = 0; j < zero_copy.jobs.size(); ++j)
+                        std::copy_n(zero_copy.down_dots.data() + j * hidden, hidden,
+                                    reference.data() + zero_copy.jobs[j].row * hidden);
+                    check(std::memcmp(ranks.data(), reference.data(), ranks.size() * sizeof(float)) == 0,
+                          "direct ranks preserve projection bits and leave skipped positions intact");
+                }
                 for (int i = 0; i < n * hidden; ++i)
                     check(std::fabs(after[i] - before[i]) <= 1e-5f * std::max(1.f, std::fabs(before[i])),
                           "mapped MoE matches packed gate/up/down and route reduction");

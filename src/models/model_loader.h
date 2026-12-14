@@ -6,6 +6,8 @@
 #include <string_view>
 #include <vector>
 
+namespace fusionrt { class CpuWorkers; }
+
 namespace fusionrt::model_io {
 
 // Uniform residency class for any checkpoint tensor name (GGUF or Hugging Face).
@@ -62,7 +64,7 @@ HostTensor stack_expert_matrices(std::vector<HostTensor> mats, int64_t rows, int
 HostTensor to_f32_host(const HostTensor&);
 bool parse_gguf_model_raw(const std::string&, int max_seq_override, LoadedModelRaw&, std::string* err);
 bool parse_safetensors_model_raw(const std::string&, int max_seq_override, LoadedModelRaw&, std::string* err,
-                                bool map_experts = false);
+                                bool map_experts = false, CpuWorkers* workers = nullptr);
 bool inspect_model_config(const std::string& path, int max_seq_override, HybridModelConfig& out, std::string* err = nullptr);
 
 }  // namespace fusionrt::model_io

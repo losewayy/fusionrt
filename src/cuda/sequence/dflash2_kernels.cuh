@@ -46,11 +46,15 @@ void dflash2_topk_batch_f32(
 
 // GPU greedy candidate path selector (adapted from Basalt MIT dense_ops.cu).
 // Reads anchor from meta_dev[0], top_ids/top_vals [limit, top_k], projected [limit, rank],
-// BF16 predecessor/successor codebooks (device or mapped host), writes out_ids [limit].
+// BF16 predecessor/successor codebooks (device or mapped host).
+struct DFlash2Pick {
+    int32_t id;
+    float confidence;
+};
 void dflash2_candidate_path_greedy_f32(
     const int32_t* top_ids, const float* top_vals, const float* projected,
     const uint16_t* pred_bf16, const uint16_t* succ_bf16,
     const int32_t* meta_dev, int limit, int top_k, int rank,
-    int32_t* out_ids, cudaStream_t stream);
+    DFlash2Pick* picks, cudaStream_t stream);
 
 }  // namespace fusionrt::cuda_ops

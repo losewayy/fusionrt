@@ -155,7 +155,10 @@ int cpu_moe_accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     bool geglu = false, const float* gate_scale = nullptr, const float* up_scale = nullptr,
     const int32_t* expert_to_slot = nullptr, const CpuMoePreparedWeights* prepared = nullptr,
     CpuMoeTraffic* traffic = nullptr, std::span<const int32_t> offloaded_slots = {},
-    const CpuMoeL2Slabs* l2_slabs = nullptr, const CpuMoeMappedNvfp4& mapped = {});
+    const CpuMoeL2Slabs* l2_slabs = nullptr, const CpuMoeMappedNvfp4& mapped = {},
+    // For short mapped batches, emit unweighted [row, rank, hidden] instead
+    // of a CPU reduction. Resident ranks are left for the device to fill.
+    std::span<float> rank_output = {});
 
 // The gate tensor also holds up when the separate up tensor is empty.
 void cpu_moe_accumulate(const HostTensor& gate, const HostTensor& up, const HostTensor& down,

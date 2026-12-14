@@ -34,6 +34,7 @@ struct ServeSpeculation {
     bool auto_draft_tokens = false;
     std::shared_ptr<const SamDraftIndex> spec_corpus;
     std::string dflash2_checkpoint;
+    std::optional<bool> adaptive_draft = std::nullopt;
 
     const char* mode() const {
         return !dflash2_checkpoint.empty() ? "dflash2" : mtp ? "mtp" : draft ? "draft" : ngram > 0 ? "ngram" : "none";
@@ -54,6 +55,7 @@ struct ServeSpeculation {
             if (ngram > 0) options.spec_corpus = spec_corpus;
             options.draft_model = draft;
             options.dflash2_checkpoint = dflash2_checkpoint;
+            options.adaptive_draft = adaptive_draft;
         }
         return options;
     }

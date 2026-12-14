@@ -392,7 +392,8 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     const bool balanced = raw.cfg.moe.route_profile.empty() && !heat_from_fprof;
     // Reserve capture separately from the WDDM cushion: the live guard needs
     // that cushion to remain even after lazy runtime allocations and KV growth.
-    const size_t graph_target = !raw.cfg.qwen4exp.enabled() && expert_layers && ctx.device_profile().recommend_cuda_graph
+    const bool graph_capable = !raw.cfg.qwen4exp.enabled() || settings.speculative_graph;
+    const size_t graph_target = graph_capable && expert_layers && ctx.device_profile().recommend_cuda_graph
         ? memory.graph_reserve() : 0;
     const size_t graph_growth = graph_target ? (fit_offload::kRuntimeHeadroom - (fit ? growth : 0)) : 0;
     const auto budget_for = [&](size_t kv) {

@@ -1,3 +1,4 @@
+#include "adaptive_draft.h"
 #include "cuda_executor.h"
 #include "../cuda/qwen4_prefill_policy.h"
 #include "draft_provider.h"
@@ -673,6 +674,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         if (!ordered_layers.empty() && !grouped_rows_fit(capacity, 0)) ordered_layers = {};
         prefill_pool_guard.enter(count, allow_prefill_windows, ordered_layers, eager.grouped_bytes);
     }
+    bool route_tail = false;
     for (int begin = 0; begin < count;) {
         if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
         const int position = start_pos + begin;
@@ -699,7 +701,12 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             const int next_begin = begin + rows;
             const bool has_next_windowed = next_begin < count &&
                 (layer_tile || static_cast<bool>(borrowed_scratch_scope) || (count - next_begin) >= tail_window_min);
-            prefill_pool_guard.begin_chunk(has_next_windowed);
+            // An explicit prefix checkpoint can leave a few rows in the borrowed
+            // arena. Keep the grouped kernels, but do not stream every expert again.
+            const bool next_route_tail = borrowed_scratch_scope && has_next_windowed &&
+                position + rows == prefix_anchor_tokens && count - next_begin <= 64;
+            if (!route_tail || !last) prefill_pool_guard.begin_chunk(has_next_windowed && !next_route_tail);
+            route_tail = next_route_tail;
         }
         const CudaMoePrefillSample sample(weights_.moe_prefetch(), ctx.stream());
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.ptr(), token_ids + begin, rows * sizeof(int32_t),
@@ -1028,7 +1035,8 @@ bool launch_cuda_spec_graph(cudaStream_t stream, CudaSpecGraphEntry& entry, Cuda
 
 bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& input, int pos, bool use_fused,
                                std::vector<float>& logits, std::vector<int32_t>& argmax, bool greedy,
-                                bool retain_last_logits, Verify* capture, const Tensor* caller_logits, DraftProvider* draft) {
+                                bool retain_last_logits, Verify* capture, const Tensor* caller_logits, DraftProvider* draft,
+                                bool adaptive_draft) {
     const int rows = static_cast<int>(input.size());
     if (input.empty() || (capture && (input.size() > static_cast<size_t>(capture->batch_limit) ||
         capture->batch_limit > MtpDepthController::max_depth + 1 || (capture->sam_target && rows < 2))))
@@ -1081,7 +1089,8 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
             // An anchor-only round always commits its one input. Advance the
             // live state as in Decode; there is no verification prefix to fold.
             const bool record_prefix = rows > 1;
-            const bool verify_graph_pos = (rows == 8) && capture && capture->enabled && !capture->rope_offset && position != nullptr;
+            const bool verify_graph_pos = (rows == 8 || (adaptive_draft && AdaptiveDraft::bucket(rows))) &&
+                                          capture && capture->enabled && !capture->rope_offset && position != nullptr;
             const auto observation = draft ? std::optional(draft->observe(ctx, pos, rows)) : std::nullopt;
             execute_layered_trunk(ctx, weights_, sessions_,
                 hidden, input, batch_logits, rows, pos, use_fused, true, true, record_prefix,
@@ -1090,7 +1099,7 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
                 nullptr, capture && capture->enabled && !(capture && capture->rope_offset), false,
                 verify_graph_pos ? position : nullptr,
                 verify_graph_pos ? (position + rows) : nullptr,
-                capture && capture->sam_target ? capture->kv_end : 0,
+                capture && (capture->sam_target || draft) ? capture->kv_end : 0,
                 nullptr, capture ? capture->rope_offset : 0, observation ? &*observation : nullptr);
         } else {
             execute_ir_graph_cuda(ir, ws, ctx, hidden, ids, batch_logits, rows, pos, pos,
@@ -1265,7 +1274,7 @@ bool CudaExecutor::supports_split_cuda_graph() const {
 }
 
 void CudaExecutor::ensure_kv(CudaContext& ctx, int first_write, int tokens) {
-    sessions_.ensure_cuda_kv(ctx, first_write, tokens, weights_.borrowable_experts());
+    sessions_.ensure_cuda_kv(ctx, first_write, tokens);
 }
 
 void CudaExecutor::reset_decode_batch_workspace() {

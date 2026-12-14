@@ -175,6 +175,20 @@ bool valid_checkpoint(const KvDiskCache::Checkpoint& c, uint32_t tokens) {
         c.ssm + c.logits + c.mtp + c.qsa <= kMaxPayload;
 }
 
+using CheckpointHeader = std::array<uint8_t, 44>;
+bool decode_checkpoint(const CheckpointHeader& meta, uint32_t tokens, KvDiskCache::Checkpoint& c, uint32_t& tails) {
+    std::span<const uint8_t> m(meta);
+    c.tokens = take<uint32_t>(m);
+    const auto pinned = take<uint32_t>(m);
+    c.pinned = pinned != 0;
+    c.ssm = take<uint64_t>(m);
+    c.logits = take<uint64_t>(m);
+    c.mtp = take<uint64_t>(m);
+    c.qsa = take<uint64_t>(m);
+    tails = take<uint32_t>(m);
+    return pinned <= 1 && tails <= 256 && valid_checkpoint(c, tokens);
+}
+
 bool sync_file(const std::filesystem::path& file) {
 #ifdef _WIN32
     HANDLE handle = CreateFileW(file.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
@@ -263,6 +277,22 @@ void KvDiskCache::scan() {
         entry.tokens.reserve(h.tokens);
         std::span<const uint8_t> encoded(ids);
         while (!encoded.empty()) entry.tokens.push_back(std::bit_cast<int32_t>(take<uint32_t>(encoded)));
+        // Index only the available resume points. The full read still checks
+        // the payload and CRC before any cached state can be used.
+        uint64_t remaining = h.checkpoint_bytes;
+        uint32_t i = 0;
+        for (; i < h.checkpoints; ++i) {
+            CheckpointHeader meta{};
+            Checkpoint c;
+            uint32_t tails = 0;
+            if (!read_exact(f, meta) || !decode_checkpoint(meta, h.tokens, c, tails)) break;
+            const auto skip_bytes = tails * 12ULL + c.ssm + c.logits + c.mtp + c.qsa;
+            if (meta.size() + skip_bytes > remaining ||
+                !f.seekg(static_cast<std::streamoff>(skip_bytes), std::ios::cur)) break;
+            remaining -= meta.size() + skip_bytes;
+            entry.endpoints[i] = {c.tokens, c.logits};
+        }
+        if (i != h.checkpoints || remaining) continue;
         entries_.push_back(std::move(entry));
     }
 }
@@ -367,6 +397,9 @@ bool KvDiskCache::write(Key key, std::span<const int32_t> tokens, uint64_t page_
     auto header = encode(h);
     Header checked;
     const auto bytes = expected_size(h);
+    if (bytes > budget_ && checkpoints.size() == 2 && checkpoints.front().optional &&
+        !checkpoints.front().pinned)
+        return write(key, tokens, page_bytes, page_count, mtp_valid, checkpoints.subspan(1), pages);
     if (!decode(header, checked) || bytes > budget_) return false;
     std::error_code ec;
     std::filesystem::create_directories(directory_, ec);
@@ -465,19 +498,11 @@ bool KvDiskCache::read(const Entry& entry, std::vector<Checkpoint>& checkpoints,
     uint64_t consumed = 0;
     std::vector<Checkpoint> candidate;
     for (uint32_t i = 0; i < h.checkpoints; ++i) {
-        std::array<uint8_t, 44> meta{};
+        CheckpointHeader meta{};
         if (!read(meta)) return false;
-        std::span<const uint8_t> m(meta);
         Checkpoint c;
-        c.tokens = take<uint32_t>(m);
-        const auto pinned = take<uint32_t>(m);
-        c.pinned = pinned != 0;
-        c.ssm = take<uint64_t>(m);
-        c.logits = take<uint64_t>(m);
-        c.mtp = take<uint64_t>(m);
-        c.qsa = take<uint64_t>(m);
-        const auto tails = take<uint32_t>(m);
-        if (pinned > 1 || tails > 256 || !valid_checkpoint(c, h.tokens)) return false;
+        uint32_t tails = 0;
+        if (!decode_checkpoint(meta, h.tokens, c, tails)) return false;
         const auto payload = c.ssm + c.logits + c.mtp + c.qsa;
         consumed += meta.size() + tails * 12ULL + payload;
         if (consumed > h.checkpoint_bytes) return false;

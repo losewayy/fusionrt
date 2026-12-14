@@ -411,7 +411,7 @@ k_dflash2_candidate_path_greedy(
     const uint16_t* __restrict__ succ_bf16,
     const int32_t* __restrict__ meta_dev,
     int limit, int top_k, int rank,
-    int32_t* __restrict__ out_ids) {
+    DFlash2Pick* __restrict__ picks) {
     pdl_wait();
     __shared__ float s_scores[64];
     __shared__ int32_t s_prev;
@@ -457,7 +457,9 @@ k_dflash2_candidate_path_greedy(
                 }
             }
             const int32_t picked = row_ids[best];
-            out_ids[p] = picked;
+            float mass = 0.f;
+            for (int k = 0; k < top_k; ++k) mass += expf(s_scores[k] - best_s);
+            picks[p] = {picked, 1.f / mass};
             s_prev = picked;
         }
         __syncthreads();
@@ -547,12 +549,12 @@ void dflash2_candidate_path_greedy_f32(
     const int32_t* top_ids, const float* top_vals, const float* projected,
     const uint16_t* pred_bf16, const uint16_t* succ_bf16,
     const int32_t* meta_dev, int limit, int top_k, int rank,
-    int32_t* out_ids, cudaStream_t stream) {
+    DFlash2Pick* picks, cudaStream_t stream) {
     if (limit <= 0 || top_k <= 0 || top_k > 64 || rank <= 0)
         throw std::invalid_argument("Invalid dflash2_candidate_path_greedy_f32 dimensions");
     launch_pdl(k_dflash2_candidate_path_greedy, dim3(1), dim3(256), 0, stream,
                top_ids, top_vals, projected, pred_bf16, succ_bf16, meta_dev,
-               limit, top_k, rank, out_ids);
+               limit, top_k, rank, picks);
     FUSIONRT_CUDA_CHECK(cudaGetLastError());
 }
 

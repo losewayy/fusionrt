@@ -83,7 +83,7 @@ void print_usage(std::string_view command = {}) {
         << "  [--block-diffusion] (Clover preview weights, CUDA)\n"
         << "  [--json|--json-grammar] [--mmproj GGUF|--no-mmproj] [--image PATH]...\n"
         << "  CUDA: [--slots N] [--warmup N]\n"
-        << "  CUDA: [--dflash2 HF_DIR] [--draft-tokens N] (fresh text prompt only)\n"
+        << "  CUDA: [--dflash2 HF_DIR] [--draft-tokens N] [--adaptive-draft|--no-adaptive-draft] (fresh text prompt only)\n"
         << "  CUDA: [--profile-ops FILE] [--trace-layers FILE] [--trace-moe] [--trace-moe-routes FILE] [--cpu-moe-f32]\n"
         << sampling << placement << vulkan << elastic << speculative << "  --steps defaults to 512 for real models and 16 for synthetic models.\n";
     if (show("chat")) std::cout << "fusionrt chat --model PATH [--system TEXT] [--max-tokens N] [--max-seq N] [--graph|--no-graph]\n"
@@ -102,7 +102,7 @@ void print_usage(std::string_view command = {}) {
     if (show("bench")) std::cout << "fusionrt bench [--suite all|fusions|blocks|vulkan|mmq] [--output FILE] [--vk-device N]\n";
     if (show("bench-real")) std::cout << "fusionrt bench-real --model PATH [-t conv,struct,prose,code|all] [-p 0,4096,16384] [-r N]\n"
         << "  [--decode-tokens N] [--output FILE] [--json] [--token-ids] [--graph|--no-graph] [--max-seq N]\n"
-        << "  [--dflash2 HF_DIR] [--draft-tokens N]\n"
+        << "  [--dflash2 HF_DIR] [--draft-tokens N] [--adaptive-draft|--no-adaptive-draft]\n"
         << "  Default/all: conv,struct,prose. Select code explicitly.\n" << speculative
         << placement << "  Real-prompt cold/warm decode, prefill, expert hit and MTP acceptance report (CUDA).\n";
     if (show("eval-ppl")) std::cout << "fusionrt eval-ppl --model PATH [--prompt TEXT] [--tokens N] [--max-seq N]\n"
@@ -202,6 +202,16 @@ struct SpeculativeArgs : cli::SpeculativeArgs {
     bool no_ngram = false;
     int mtp_draft_head = 1;  // 0=native, 1=auto, 2=q4
     std::string dflash2_checkpoint;
+    std::optional<bool> adaptive_draft;
+
+    bool parse_adaptive(std::string_view option) {
+        if (option != "--adaptive-draft" && option != "--no-adaptive-draft") return false;
+        const bool enabled = option == "--adaptive-draft";
+        if (adaptive_draft && *adaptive_draft != enabled)
+            throw std::invalid_argument("Conflicting adaptive draft flags");
+        adaptive_draft = enabled;
+        return true;
+    }
 
     bool parse(std::string_view option, std::string_view value) {
         if (option == "--dflash2") {
@@ -240,6 +250,8 @@ struct SpeculativeArgs : cli::SpeculativeArgs {
     void validate(bool has_target, bool allow_dflash2 = false) const {
         if (mtp && no_mtp) throw std::invalid_argument("Cannot combine --spec-mtp and --no-spec-mtp");
         if (ngram > 0 && no_ngram) throw std::invalid_argument("Cannot combine --spec-ngram and --no-spec-ngram");
+        if (adaptive_draft.has_value() && dflash2_checkpoint.empty())
+            throw std::invalid_argument("Adaptive draft flags require --dflash2");
         if (!dflash2_checkpoint.empty()) {
             if (!has_target || !allow_dflash2 || cli::SpeculativeArgs::enabled() || ngram < 0 || p_min_set ||
                 draft_tokens <= 0)
@@ -625,7 +637,8 @@ void configure_cuda_model_profile(CudaContext& ctx, FusionModel& model, const Pr
 }
 
 void load_cuda_model(CudaContext& ctx, FusionModel& model, const std::string& path, int max_seq,
-                     size_t attached_device_bytes = 0, const FusionModel* draft = nullptr) {
+                     size_t attached_device_bytes = 0, const FusionModel* draft = nullptr,
+                     bool speculative_graph = false) {
     // The live headroom sample already includes the draft's allocations.
     const auto draft_reserve = draft ? draft->cuda_generation_reserve_bytes() : 0;
     if (draft_reserve > std::numeric_limits<size_t>::max() - attached_device_bytes)
@@ -634,8 +647,8 @@ void load_cuda_model(CudaContext& ctx, FusionModel& model, const std::string& pa
     const auto attached_resident_device_bytes = draft ? draft->cuda_private_allocation_bytes() : 0;
     std::string err;
     const bool ok = is_gguf(path)
-        ? model.load_gguf(ctx, path, &err, max_seq, false, attached_device_bytes, attached_resident_device_bytes)
-        : model.load_safetensors(ctx, path, &err, max_seq, attached_device_bytes, attached_resident_device_bytes);
+        ? model.load_gguf(ctx, path, &err, max_seq, false, attached_device_bytes, attached_resident_device_bytes, speculative_graph)
+        : model.load_safetensors(ctx, path, &err, max_seq, attached_device_bytes, attached_resident_device_bytes, speculative_graph);
     if (!ok) throw std::runtime_error("Error loading model: " + err);
 }
 
@@ -830,6 +843,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             lazy = true;
             continue;
         }
+        if (cmd == "serve" && speculative.parse_adaptive(arg)) continue;
         if (cmd == "serve" && arg == "--spec-mtp") {
             speculative.mtp = true;
             continue;
@@ -1068,9 +1082,15 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     model.enable_native_mtp(speculative.mtp);
     model.set_mtp_draft_head(speculative.mtp_draft_head);
     configure_cuda_model_profile(ctx, model, profile, elastic_vram, graph);
+    const size_t dflash2_bytes = cmd == "serve" ? dflash2_attachment_bytes(speculative.dflash2_checkpoint) : 0;
+    const auto with_draft = [dflash2_bytes](size_t bytes) {
+        if (bytes > std::numeric_limits<size_t>::max() - dflash2_bytes)
+            throw std::overflow_error("CUDA attachment budget overflow");
+        return bytes + dflash2_bytes;
+    };
     if (preflight) {
-        const size_t attached_bytes = mmproj.empty() ? 0 : VisionEncoder::planned_weight_bytes(mmproj);
-        const auto report = model.preflight_cuda_gguf(ctx, path, max_seq, attached_bytes, scratch_mib << 20);
+        const size_t attached_bytes = with_draft(mmproj.empty() ? 0 : VisionEncoder::planned_weight_bytes(mmproj));
+        const auto report = model.preflight_cuda_gguf(ctx, path, max_seq, attached_bytes, scratch_mib << 20, dflash2_bytes != 0);
         std::cout << JsonValue(cuda_placement_json(report)).dump(0) << '\n';
         return 0;
     }
@@ -1080,7 +1100,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     std::unique_ptr<VisionEncoder> vision;
     const auto vision_plan = VisionEncoder::plan_weights(mmproj);
     const size_t mmproj_bytes = vision_plan.bytes();
-    const size_t dflash2_bytes = cmd == "serve" ? dflash2_attachment_bytes(speculative.dflash2_checkpoint) : 0;
+
     const bool can_stream_vision = cmd == "serve" && !mmproj.empty();
     auto load_cuda_assets = [&] {
         vision.reset();
@@ -1088,8 +1108,8 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         if (ctx.scratch_arena().capacity() == 0) ctx.scratch_arena().init(scratch_mib << 20);
         serve_placement.apply(ctx, model);
         draft = load_draft_model(ctx, tokenizer, speculative, max_seq);
-        const size_t attached_bytes = (can_stream_vision ? 0 : mmproj_bytes) + dflash2_bytes;
-        load_cuda_model(ctx, model, path, max_seq, attached_bytes, draft.get());
+        const size_t attached_bytes = with_draft(can_stream_vision ? 0 : mmproj_bytes);
+        load_cuda_model(ctx, model, path, max_seq, attached_bytes, draft.get(), dflash2_bytes != 0);
         if (cmd == "serve" && !speculative.dflash2_checkpoint.empty())
             model.load_dflash2_cuda(ctx, speculative.dflash2_checkpoint);
         // Serve/chat benefit from the same cold-MoE large-T ubatch as bench/run.
@@ -1182,7 +1202,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     serve_http(ctx, model, tokenizer, model_filename(path), host, port, graph, vision.get(), preset_images,
                {speculative.ngram, draft.get(), speculative.proposal_limit(), speculative.mtp, speculative.p_min,
                 speculative.auto_draft_tokens(), speculative.load_corpus(tokenizer, model.config().vocab_size),
-                speculative.dflash2_checkpoint},
+                speculative.dflash2_checkpoint, speculative.adaptive_draft},
                {}, block_diffusion, std::move(lifecycle));
     return 0;
 #endif
@@ -1448,6 +1468,7 @@ int cmd_bench_real(int argc, char** argv) {
         }
         else if (a == "--output" && i + 1 < argc) output = argv[++i];
         else if (a == "--profile" && i + 1 < argc) profile.path = argv[++i];
+        else if (speculative.parse_adaptive(a)) continue;
         else if ((a == "--kv-type" || a == "--kv-dtype") && i + 1 < argc) kv_dtype = parse_kv_type(argv[++i]);
         else if (a == "--spec-mtp") speculative.mtp = true;
         else if (a == "--no-spec-mtp") speculative.no_mtp = true;
@@ -1500,7 +1521,8 @@ int cmd_bench_real(int argc, char** argv) {
     configure_cuda_model_profile(ctx, model, profile, true, graph_option);
     const auto load_start = std::chrono::steady_clock::now();
     auto draft = load_draft_model(ctx, tokenizer, speculative, context);
-    load_cuda_model(ctx, model, path, context, dflash2_attachment_bytes(speculative.dflash2_checkpoint), draft.get());
+    load_cuda_model(ctx, model, path, context, dflash2_attachment_bytes(speculative.dflash2_checkpoint),
+                    draft.get(), !speculative.dflash2_checkpoint.empty());
     if (!speculative.dflash2_checkpoint.empty())
         model.load_dflash2_cuda(ctx, speculative.dflash2_checkpoint);
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_start).count();
@@ -1528,6 +1550,7 @@ int cmd_bench_real(int argc, char** argv) {
     measure.report_token_ids = report_token_ids;
     measure.draft_model = draft.get();
     measure.dflash2_checkpoint = speculative.dflash2_checkpoint;
+    measure.adaptive_draft = speculative.adaptive_draft;
     measure.draft_tokens = speculative.proposal_limit();
     measure.spec_p_min = speculative.p_min;
     measure.auto_draft_tokens = speculative.auto_draft_tokens();
@@ -1721,6 +1744,7 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--vk-device" && i + 1 < argc) vk_dev = parse_integer(a, argv[++i]);
         else if (a == "--model" && i + 1 < argc) model_path = argv[++i];
         else if (a == "--json" || a == "--json-grammar") json_grammar = true;
+        else if (speculative.parse_adaptive(a)) continue;
         else if (a == "--spec-mtp") speculative.mtp = true;
         else if (a == "--no-spec-mtp") speculative.no_mtp = true;
         else if (a == "--no-spec-ngram") speculative.no_ngram = true;
@@ -1846,7 +1870,7 @@ int cmd_run(int argc, char** argv) {
             const auto draft_bytes = dflash2_attachment_bytes(speculative.dflash2_checkpoint);
             if (draft_bytes > std::numeric_limits<size_t>::max() - mmproj_bytes)
                 throw std::overflow_error("CUDA attachment budget overflow");
-            load_cuda_model(ctx, model, model_path, max_seq, mmproj_bytes + draft_bytes, draft.get());
+            load_cuda_model(ctx, model, model_path, max_seq, mmproj_bytes + draft_bytes, draft.get(), draft_bytes != 0);
             if (!speculative.dflash2_checkpoint.empty())
                 model.load_dflash2_cuda(ctx, speculative.dflash2_checkpoint);
             if (!ubatch) {
@@ -1901,6 +1925,7 @@ int cmd_run(int argc, char** argv) {
         options.spec_p_min = speculative.p_min;
         options.draft_model = draft.get();
         options.dflash2_checkpoint = speculative.dflash2_checkpoint;
+        options.adaptive_draft = speculative.adaptive_draft;
         options.draft_tokens = speculative.proposal_limit();
         options.auto_draft_tokens = speculative.auto_draft_tokens();
         options.inputs_embeds = prepared.inputs_embeds;

@@ -130,15 +130,12 @@ Tensor upload_cuda_weight(CudaContext& ctx, CudaArena& arena, const HostTensor& 
     return dst;
 }
 
-HostTensor quantize_matrix_for_cuda(CpuWorkers& workers, const HostTensor& src, DType dtype) {
+void quantize_cuda_rows(CpuWorkers& workers, const HostTensor& src, DType dtype, uint8_t* dst_bytes) {
     const int64_t rows = src.desc.shape[0];
     const int64_t cols = src.desc.shape[1];
-    auto dst = HostTensor::create({rows, cols}, dtype);
-    dst.desc.name = src.desc.name;
     const size_t dst_row_bytes = row_nbytes(dtype, cols);
     const size_t src_row_bytes = row_nbytes(src.desc.dtype, cols);
     const auto* src_bytes = src.bytes().data();
-    auto* dst_bytes = dst.storage.data();
     const DType src_dt = src.desc.dtype;
     workers.run(rows, [&](int64_t first, int64_t last) {
         std::vector<float> f32_buf(src_dt == DType::F32 ? 0 : static_cast<size_t>(cols));
@@ -177,6 +174,14 @@ HostTensor quantize_matrix_for_cuda(CpuWorkers& workers, const HostTensor& src, 
             }
         }
     });
+}
+
+HostTensor quantize_matrix_for_cuda(CpuWorkers& workers, const HostTensor& src, DType dtype) {
+    const int64_t rows = src.desc.shape[0];
+    const int64_t cols = src.desc.shape[1];
+    auto dst = HostTensor::create({rows, cols}, dtype);
+    dst.desc.name = src.desc.name;
+    quantize_cuda_rows(workers, src, dtype, dst.storage.data());
     return dst;
 }
 
@@ -267,7 +272,26 @@ void upload_projections(CudaContext& ctx, CudaArena& arena, const std::array<con
         } else {
             std::vector<HostTensor> parts;
             for (size_t i = begin; i < end; ++i) parts.push_back(*sources[i]);
-            packs[begin] = upload_cuda_matrix(ctx, arena, concat_rows_same_dtype(parts), false, pack_native);
+            // Quantization is row-local. Write compressed projection rows in their final
+            // order without first copying the full uncompressed group into a temporary.
+            const auto cols = parts.front().desc.shape[1];
+            const bool compress = std::ranges::all_of(parts, [&](const HostTensor& p) {
+                return p.desc.ndim == 2 && p.desc.shape[1] == cols && p.desc.dtype == DType::BF16 &&
+                       cuda_matrix_dtype(ctx.cost_hardware(), p, false) == DType::Q4_A;
+            });
+            if (compress) {
+                int64_t total = 0;
+                for (const auto& p : parts) total += p.desc.shape[0];
+                auto packed = HostTensor::create({total, cols}, DType::Q4_A);
+                auto* out = packed.storage.data();
+                for (const auto& p : parts) {
+                    quantize_cuda_rows(ctx.cpu_workers(), p, DType::Q4_A, out);
+                    out += p.desc.shape[0] * row_nbytes(DType::Q4_A, cols);
+                }
+                packs[begin] = upload_cuda_weight(ctx, arena, packed);
+            } else {
+                packs[begin] = upload_cuda_matrix(ctx, arena, concat_rows_same_dtype(parts), false, pack_native);
+            }
             int64_t offset = 0;
             for (size_t i = begin; i < end; ++i) {
                 const int64_t rows = sources[i]->desc.shape[0];
@@ -414,7 +438,10 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
             }
             uploaded += gpu.nbytes();
         }
-        ctx.synchronize();
+        // Read-only uploads use event-guarded staging slots. The enclosing
+        // WeightUploadBatch drains the stream before the model is published.
+        // Direct host sources and transfer calibration still need this fence.
+        if (!readonly_cache || calibrate) ctx.synchronize();
         if (!disjoint) {
             if (encoded || resident < experts) {
                 if (slots.empty() && !pooled && !encoded) cpu = weights.slice_dim0(resident, experts - resident);
@@ -1667,7 +1694,7 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
 bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& path, std::string* err, int max_seq_override,
                                     CudaLoadSettings settings, const CudaLoadHooks& hooks) {
     LoadedModelRaw raw;
-    if (!parse_safetensors_model_raw(path, max_seq_override, raw, err, true)) return false;
+    if (!parse_safetensors_model_raw(path, max_seq_override, raw, err, true, &ctx.cpu_workers())) return false;
     if (load_mtp_ && raw.mtp_projection.bytes().empty()) {
         if (err) *err = "--spec-mtp requires a Safetensors model with MTP weights";
         return false;

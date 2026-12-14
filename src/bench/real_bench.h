@@ -92,6 +92,7 @@ struct RealBenchMeasureOptions {
     std::shared_ptr<const SamDraftIndex> spec_corpus;
     bool report_token_ids = false;
     std::string dflash2_checkpoint;
+    std::optional<bool> adaptive_draft = std::nullopt;
 };
 
 // Runs cold and warm passes for one fixture prompt. `base` carries the

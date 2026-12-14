@@ -277,10 +277,24 @@ const CudaSharedExpertPrefill::Layer& CudaSharedExpertPrefill::current_layer(con
     return entry;
 }
 
-int CudaSharedExpertPrefill::prepare(const CudaSparseMoELayer& layer, cudaStream_t stream) {
+int CudaSharedExpertPrefill::prepare(const CudaSparseMoELayer& layer, cudaStream_t stream,
+                                     std::span<const int32_t> device_routes) {
     current_layer(layer);
     const auto i = consumed_ % windows_.size();
-    {
+    if (consumed_ >= reserved_) {
+        // Only the final unreserved chunk runs here. The issuer has submitted
+        // every prior layer and cannot reuse this window until shutdown.
+        std::vector<uint8_t> selected;
+        if (!device_routes.empty()) {
+            std::vector<int32_t> ids(device_routes.size());
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.data(), device_routes.data(), device_routes.size_bytes(),
+                                                cudaMemcpyDeviceToHost, stream));
+            FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
+            selected.resize(static_cast<size_t>(layer.global_pool->E));
+            for (int id : ids) selected.at(static_cast<size_t>(id)) = 1;
+        }
+        upload_layer(consumed_, selected);
+    } else {
         std::unique_lock lock(mutex_);
         cv_.wait(lock, [this] { return failure_ || submitted_ > consumed_; });
         if (failure_) std::rethrow_exception(failure_);
@@ -311,8 +325,14 @@ void CudaSharedExpertPrefill::prefetch_mmap_loop() {
     // Run Windows PrefetchVirtualMemory on a dedicated background thread so
     // cold NVMe I/O never blocks upload_layer(0) or stalls issue_uploads().
     // Start at layer 1 because layer 0 is packed immediately across all CPU
-    // workers at full queue depth, keeping a sliding 8-layer lookahead window.
+    // workers at full queue depth.
+#ifdef _WIN32
+    // Include the current upload and the next two layers. Reading farther
+    // ahead can compete with packing the active double buffer on Windows.
+    constexpr size_t kMmapLookaheadLayers = 3;
+#else
     constexpr size_t kMmapLookaheadLayers = 8;
+#endif
     size_t prefetched = layers_.size() > 1 ? 1 : layers_.size();
     while (prefetched < layers_.size()) {
         size_t job = upload_job_.load(std::memory_order_acquire);
@@ -376,7 +396,7 @@ void CudaSharedExpertPrefill::issue_uploads() {
     }
 }
 
-void CudaSharedExpertPrefill::upload_layer(size_t job) {
+void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> selected) {
     const auto& entry = layers_[job % layers_.size()];
     const auto& layer = *entry.weights;
     const auto& pool = *layer.global_pool;
@@ -391,6 +411,7 @@ void CudaSharedExpertPrefill::upload_layer(size_t job) {
     for (size_t p = 0; p < stride.size(); ++p) {
         if (!stride[p]) continue;
         for (int e = 0; e < pool.E; ++e) {
+            if (!selected.empty() && !selected[e]) continue;
             const int slot = entry.host_locations[e];
             if (slot >= 0) continue;
             uint8_t* dst = window.planes[p] + static_cast<size_t>(~slot) * stride[p];

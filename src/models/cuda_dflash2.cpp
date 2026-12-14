@@ -88,7 +88,7 @@ size_t device_storage_bytes(const DFlash2Weights& weights) {
     const int d1 = std::max(1, g.width - 1);
     bytes += reserve(static_cast<size_t>(g.hidden) * sizeof(float));                        // mask_embed_
     bytes += reserve(4 * sizeof(int32_t));                                                  // d_meta_
-    bytes += reserve(static_cast<size_t>(d1) * sizeof(int32_t));                            // d_out_ids_
+    bytes += reserve(static_cast<size_t>(d1) * sizeof(cuda_ops::DFlash2Pick));               // d_picks_
     bytes += 4 * reserve(static_cast<size_t>(rows) * g.hidden * sizeof(float));             // x, norm, conv, out
     bytes += reserve(static_cast<size_t>(rows) * conv_w * sizeof(float));                   // delta
     bytes += reserve(static_cast<size_t>(rows) * g.hidden * sizeof(float));                 // q
@@ -154,11 +154,11 @@ private:
 
     // Ring-native + CUDA Graph persistent state
     int ring_cap_ = 0;
-    Tensor mask_embed_, d_meta_, d_out_ids_;
+    Tensor mask_embed_, d_meta_, d_picks_;
     Tensor d_x_, d_norm_, d_conv_, d_delta_, d_q_, d_k_, d_v_, d_out_, d_gate_, d_up_;
     Tensor d_attn_part_, d_projected_, d_top_ids_, d_top_vals_, d_topk_part_vals_, d_topk_part_ids_;
     int32_t* h_meta_ = nullptr;
-    int32_t* h_out_ids_ = nullptr;
+    cuda_ops::DFlash2Pick* h_picks_ = nullptr;
     Tensor d_shortlist_ids_;
     int32_t* h_shortlist_ = nullptr;
     std::vector<uint8_t> shortlist_in_set_;
@@ -174,7 +174,6 @@ private:
     bool graph_failed_ = false;
     CudaGraphExec propose_graph_;
     size_t graph_scratch_offset_ = 0;
-    int graph_limit_ = 0;
     bool graph_embed_on_gpu_ = false;
     bool graph_shortlist_ = false;
 
@@ -190,7 +189,6 @@ CudaDFlash2::~CudaDFlash2() {
     propose_graph_.reset();
     release_prefill_observed();
     if (h_meta_) { (void)cuda_host_free(h_meta_); h_meta_ = nullptr; }
-    if (h_out_ids_) { (void)cuda_host_free(h_out_ids_); h_out_ids_ = nullptr; }
     if (h_shortlist_) { (void)cuda_host_free(h_shortlist_); h_shortlist_ = nullptr; }
     if (pred_mapped_host_) { (void)cuda_host_free(pred_mapped_host_); pred_mapped_host_ = nullptr; }
     if (succ_mapped_host_) { (void)cuda_host_free(succ_mapped_host_); succ_mapped_host_ = nullptr; }
@@ -229,7 +227,8 @@ CudaDFlash2::CudaDFlash2(CudaContext& ctx, DFlash2Weights weights, const CudaMod
     const int d1 = std::max(1, g().width - 1);
     mask_embed_ = arena_.alloc_tensor({g().hidden}, DType::F32);
     d_meta_ = arena_.alloc_tensor({4}, DType::I32);
-    d_out_ids_ = arena_.alloc_tensor({d1}, DType::I32);
+    static_assert(sizeof(cuda_ops::DFlash2Pick) == 2 * sizeof(int32_t));
+    d_picks_ = arena_.alloc_tensor({d1, 2}, DType::I32);
     d_x_ = arena_.alloc_tensor({rows, g().hidden}, DType::F32);
     d_norm_ = arena_.alloc_tensor({rows, g().hidden}, DType::F32);
     d_conv_ = arena_.alloc_tensor({rows, g().hidden}, DType::F32);
@@ -274,15 +273,12 @@ CudaDFlash2::CudaDFlash2(CudaContext& ctx, DFlash2Weights weights, const CudaMod
         }
     }
 
-    void* hm = nullptr;
-    void* ho = nullptr;
-    if (cuda_host_alloc(&hm, 4 * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess) {
-        h_meta_ = static_cast<int32_t*>(hm);
-    } else {
-        (void)cudaGetLastError();
-    }
-    if (cuda_host_alloc(&ho, static_cast<size_t>(d1) * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess) {
-        h_out_ids_ = static_cast<int32_t*>(ho);
+    // One pinned page for both directions instead of two small allocations.
+    void* staging = nullptr;
+    constexpr size_t meta_bytes = 4 * sizeof(int32_t);
+    if (cuda_host_alloc(&staging, meta_bytes + d_picks_.nbytes(), cudaHostAllocDefault) == cudaSuccess) {
+        h_meta_ = static_cast<int32_t*>(staging);
+        h_picks_ = reinterpret_cast<cuda_ops::DFlash2Pick*>(h_meta_ + 4);
     } else {
         (void)cudaGetLastError();
     }
@@ -622,9 +618,9 @@ void CudaDFlash2::emit_propose_body(CudaContext& ctx, int limit, bool embed_anch
         cuda_ops::dflash2_candidate_path_greedy_f32(
             d_top_ids_.ptr<int32_t>(), d_top_vals_.ptr<float>(), d_projected_.ptr<float>(),
             pred_dev_, succ_dev_, d_meta_.ptr<int32_t>(), limit, g().selector_top_k, g().selector_rank,
-            d_out_ids_.ptr<int32_t>(), stream);
+            d_picks_.ptr<cuda_ops::DFlash2Pick>(), stream);
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
-            h_out_ids_, d_out_ids_.ptr(), static_cast<size_t>(limit) * sizeof(int32_t),
+            h_picks_, d_picks_.ptr(), static_cast<size_t>(limit) * sizeof(cuda_ops::DFlash2Pick),
             cudaMemcpyDeviceToHost, stream));
     }
 }
@@ -651,7 +647,7 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
     }
 
     const bool fast_ring_ok = (g().head_dim == 128 && g().selector_top_k <= 32);
-    const bool gpu_select = fast_ring_ok && (temperature == 0.0f) && pred_dev_ && succ_dev_ && h_meta_ && h_out_ids_;
+    const bool gpu_select = fast_ring_ok && (temperature == 0.0f) && pred_dev_ && succ_dev_ && h_picks_;
     const bool use_shortlist = fast_ring_ok && (shortlist_len_ > 0) && d_shortlist_ids_.data;
 
     if (fast_ring_ok) {
@@ -675,22 +671,22 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
         const bool embed_anchor_on_gpu = !uploaded_anchor;
 
         const size_t scratch_off = ctx.scratch_arena().used();
-        auto logits = cuda_scratch(ctx, {limit, use_shortlist ? shortlist_len_ : g().vocab});
-
+        // The graph and its scratch addresses do not depend on the target's
+        // remaining output budget or adaptive verification bucket.
+        const int capacity = proposal_capacity();
+        auto logits = cuda_scratch(ctx, {capacity, use_shortlist ? shortlist_len_ : g().vocab});
         if (gpu_select && !graph_failed_) {
             const bool key_match = propose_graph_.valid() &&
                 graph_scratch_offset_ == scratch_off &&
-                graph_limit_ == limit &&
                 graph_embed_on_gpu_ == embed_anchor_on_gpu &&
                 graph_shortlist_ == use_shortlist;
             if (!key_match) {
                 propose_graph_.reset();
                 try {
                     propose_graph_.capture(stream, [&]() {
-                        emit_propose_body(ctx, limit, embed_anchor_on_gpu, /*gpu_select=*/true, use_shortlist, logits);
+                        emit_propose_body(ctx, capacity, embed_anchor_on_gpu, true, use_shortlist, logits);
                     });
                     graph_scratch_offset_ = scratch_off;
-                    graph_limit_ = limit;
                     graph_embed_on_gpu_ = embed_anchor_on_gpu;
                     graph_shortlist_ = use_shortlist;
                 } catch (...) {
@@ -698,31 +694,20 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
                     graph_failed_ = true;
                 }
             }
-            if (propose_graph_.valid()) {
-                propose_graph_.launch(stream);
-                FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
-                std::vector<DraftToken> result;
-                result.reserve(static_cast<size_t>(limit));
-                for (int i = 0; i < limit; ++i) {
-                    const int32_t id = h_out_ids_[i];
-                    if (id < 0 || id >= g().vocab)
-                        throw std::runtime_error("DFlash 2 GPU path produced an invalid candidate ID");
-                    result.push_back({id, {{1.0, id}}});
-                }
-                return result;
-            }
         }
-
-        emit_propose_body(ctx, limit, embed_anchor_on_gpu, gpu_select, use_shortlist, logits);
+        if (gpu_select && propose_graph_.valid())
+            propose_graph_.launch(stream);
+        else
+            emit_propose_body(ctx, capacity, embed_anchor_on_gpu, gpu_select, use_shortlist, logits);
         if (gpu_select) {
             FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
             std::vector<DraftToken> result;
             result.reserve(static_cast<size_t>(limit));
             for (int i = 0; i < limit; ++i) {
-                const int32_t id = h_out_ids_[i];
+                const auto [id, confidence] = h_picks_[i];
                 if (id < 0 || id >= g().vocab)
                     throw std::runtime_error("DFlash 2 GPU path produced an invalid candidate ID");
-                result.push_back({id, {{1.0, id}}});
+                result.push_back({id, {{1.0, id}}, confidence});
             }
             return result;
         }

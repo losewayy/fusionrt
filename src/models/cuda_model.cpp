@@ -75,7 +75,7 @@ void FusionModel::init_synthetic(CudaContext& ctx, uint64_t seed) {
 }
 
 bool FusionModel::load_gguf(CudaContext& ctx, const std::string& path, std::string* err, int context, bool own_weights,
-                           size_t attached_device_bytes, size_t attached_resident_device_bytes) {
+                           size_t attached_device_bytes, size_t attached_resident_device_bytes, bool speculative_graph) {
     const std::lock_guard lock(cuda_mutex_);
     sessions_->require_no_leases();
     const auto runtime = ctx.lock_runtime();
@@ -92,6 +92,7 @@ bool FusionModel::load_gguf(CudaContext& ctx, const std::string& path, std::stri
     dflash2_.reset();
     dflash2_path_.clear();
     auto settings = sessions_->load_settings();
+    settings.speculative_graph = speculative_graph;
     settings.attached_device_bytes = attached_device_bytes;
     settings.attached_resident_device_bytes = attached_resident_device_bytes;
     const bool loaded = weights_->load_gguf(ctx, path, err, context, own_weights, settings,
@@ -106,7 +107,7 @@ bool FusionModel::load_gguf(CudaContext& ctx, const std::string& path, std::stri
 }
 
 bool FusionModel::load_safetensors(CudaContext& ctx, const std::string& path, std::string* err, int context,
-                                  size_t attached_device_bytes, size_t attached_resident_device_bytes) {
+                                  size_t attached_device_bytes, size_t attached_resident_device_bytes, bool speculative_graph) {
     const std::lock_guard lock(cuda_mutex_);
     sessions_->require_no_leases();
     const auto runtime = ctx.lock_runtime();
@@ -123,6 +124,7 @@ bool FusionModel::load_safetensors(CudaContext& ctx, const std::string& path, st
     dflash2_.reset();
     dflash2_path_.clear();
     auto settings = sessions_->load_settings();
+    settings.speculative_graph = speculative_graph;
     settings.attached_device_bytes = attached_device_bytes;
     settings.attached_resident_device_bytes = attached_resident_device_bytes;
     const bool loaded = weights_->load_safetensors(ctx, path, err, context, settings,
@@ -390,12 +392,13 @@ ModelMemory FusionModel::cuda_cache_memory() const {
 }
 
 CudaPlacementReport FusionModel::preflight_cuda_gguf(CudaContext& ctx, const std::string& path, int context,
-    size_t attached_device_bytes, size_t pending_scratch_bytes) {
+    size_t attached_device_bytes, size_t pending_scratch_bytes, bool speculative_graph) {
     const std::lock_guard lock(cuda_mutex_);
     const auto runtime = ctx.lock_runtime();
     if (cuda_context_id_) require_cuda_context(ctx);
     const auto device = ctx.activate();
     auto settings = sessions_->load_settings();
+    settings.speculative_graph = speculative_graph;
     settings.attached_device_bytes = attached_device_bytes;
     settings.pending_scratch_bytes = pending_scratch_bytes;
     CudaPlacementReport report;

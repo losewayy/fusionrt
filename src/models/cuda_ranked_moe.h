@@ -42,21 +42,21 @@ inline std::optional<cuda_ops::RankedMoe> plan(const CudaSparseMoELayer& layer, 
     return route;
 }
 
-// Short mapped jobs store every down projection before the weighted sum.
-// Publish them in router order. No writes are needed for GPU ranks.
+// Validate the completed routes. Only staged projections still need copying.
 inline void publish(const CpuMoeWorkspace& work, const cuda_ops::MoeAsyncSlotMeta& meta,
-                    cuda_ops::MoeAsyncRingState& ring) {
+                    cuda_ops::MoeAsyncRingState& ring, bool direct) {
     const auto& jobs = work.jobs;
     const auto hidden = static_cast<size_t>(ring.hidden());
     auto* out = ring.host_ranks();
     if (!out || meta.K > ring.max_k() || meta.M > cuda_ops::kMoeAsyncMaxM ||
-        jobs.size() != static_cast<size_t>(meta.miss_count) || work.down_dots.size() != jobs.size() * hidden)
+        jobs.size() != static_cast<size_t>(meta.miss_count) ||
+        (!direct && work.down_dots.size() != jobs.size() * hidden))
         throw std::logic_error("Invalid mapped expert workspace");
     for (size_t j = 0; j < jobs.size(); ++j) {
         const auto rank = static_cast<size_t>(jobs[j].row);
         if (rank >= static_cast<size_t>(meta.M) * meta.K || !meta.miss_mask[rank])
             throw std::logic_error("Invalid cold expert rank");
-        std::memcpy(out + rank * hidden, work.down_dots.data() + j * hidden, hidden * sizeof(float));
+        if (!direct) std::memcpy(out + rank * hidden, work.down_dots.data() + j * hidden, hidden * sizeof(float));
     }
 }
 

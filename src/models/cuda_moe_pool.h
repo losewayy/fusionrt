@@ -295,6 +295,10 @@ struct CudaMoePool {
     void record_prefill_layer_done(int parity, cudaStream_t stream);
     void record_prefill_routes_async(int pool_layer, const int32_t* d_topk_idx, int count_ints, cudaStream_t stream);
     void end_prefill(CudaContext& ctx);
+
+private:
+    void stage_readonly_upload(std::vector<ExpertUpload>&, const CudaSparseMoELayer&,
+                               int expert, int slot, int capacity) const;
 };
 
 // Covers exceptions and early exits after enqueueing a decode/verify step.

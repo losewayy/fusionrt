@@ -770,18 +770,20 @@ void test_dflash2_gpu_kernels(cudaStream_t stream) {
         const int32_t anchor = 17;
         Buffer<float> d_proj(h_proj.size());
         Buffer<uint16_t> d_pred(h_pred.size()), d_succ(h_succ.size());
-        Buffer<int32_t> d_meta(3), d_out_ids(limit);
+        Buffer<int32_t> d_meta(3);
+        Buffer<DFlash2Pick> d_picks(limit);
         d_proj.upload(h_proj, stream);
         d_pred.upload(h_pred, stream);
         d_succ.upload(h_succ, stream);
         d_meta.upload(std::vector<int32_t>{anchor, 0, 0}, stream);
         dflash2_candidate_path_greedy_f32(d_top_i.ptr, d_top_v.ptr, d_proj.ptr, d_pred.ptr, d_succ.ptr,
-                                          d_meta.ptr, limit, top_k, rank, d_out_ids.ptr, stream);
-        const auto gpu_path = d_out_ids.download(limit, stream);
+                                          d_meta.ptr, limit, top_k, rank, d_picks.ptr, stream);
+        const auto gpu_path = d_picks.download(limit, stream);
         int32_t prev = anchor;
         for (int p = 0; p < limit; ++p) {
             int best = 0;
             float best_s = -std::numeric_limits<float>::infinity();
+            std::vector<float> scores;
             for (int k = 0; k < top_k; ++k) {
                 const int32_t cand = got_i[p * top_k + k];
                 float dot = 0.0f;
@@ -790,10 +792,14 @@ void test_dflash2_gpu_kernels(cudaStream_t stream) {
                            h_succ_f[static_cast<size_t>(cand) * rank + i];
                 }
                 const float s = dot + got_v[p * top_k + k];
+                scores.push_back(s);
                 if (s > best_s) { best_s = s; best = k; }
             }
             const int32_t ref_id = got_i[p * top_k + best];
-            require(gpu_path[p] == ref_id, "dflash2_candidate_path_greedy_f32 token mismatch");
+            require(gpu_path[p].id == ref_id, "dflash2_candidate_path_greedy_f32 token mismatch");
+            double mass = 0.0;
+            for (float score : scores) mass += std::exp(score - best_s);
+            require(std::abs(gpu_path[p].confidence - 1.0 / mass) < 1e-5, "DFlash 2 shortlist posterior mismatch");
             prev = ref_id;
         }
         std::cout << "  [PASS] DFlash 2 batched mapped top-K + GPU greedy candidate path parity\n";

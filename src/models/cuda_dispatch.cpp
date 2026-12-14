@@ -1413,7 +1413,11 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                 elastic_ring_prepared = true;
             } else {
                 if (shared_prefill) {
-                    elastic_ring_parity = shared_prefill->prepare(*this, stream);
+                    // A multi-tile window must cover routes not computed yet.
+                    const auto routes = (!tile || tile->last)
+                        ? std::span<const int32_t>(topk_idx.ptr<int32_t>(), static_cast<size_t>(M) * K)
+                        : std::span<const int32_t>{};
+                    elastic_ring_parity = shared_prefill->prepare(*this, stream, routes);
                     elastic_ring_prepared = true;
                 } else {
                     elastic_ring_prepared = pool->prepare_prefill_layer(pool_layer_index, stream, elastic_ring_parity,

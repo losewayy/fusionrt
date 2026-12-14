@@ -70,9 +70,21 @@ size_t CudaSessionManager::transient_vision_reserve_bytes() const {
 size_t CudaSessionManager::compute_vram_reserve(size_t static_reserve) const {
     // Optional device snapshots and secondary slots must not spend the same
     // graph bytes that placement left available for capture (or recapture).
+    // KV pages can replace resident experts without reducing live headroom.
+    // That exchange does not create room for optional snapshots or sessions:
+    // those allocations outlive the turn and compete with expert regrowth.
+    size_t exchanged = 0;
+    if (graph_reserve_bytes_) {
+        for (const auto& pool : weights_.moe_pools()) {
+            if (!pool || !pool->has_elastic_vmm() || pool->l1_slots >= pool->max_l1_slots) continue;
+            const auto slots = static_cast<size_t>(pool->max_l1_slots - pool->l1_slots);
+            exchanged = fit_offload::add(exchanged, slots * pool->slot_weight_bytes());
+        }
+    }
+    const auto shared = std::min(exchanged, cuda_kv_pool_.reserved_bytes());
     const size_t base_reserve = fit_offload::add(
         fit_offload::add(static_reserve, fit_offload::kRuntimeHeadroom),
-        generation_reserve_bytes());
+        fit_offload::add(generation_reserve_bytes(), shared));
     return checkpoint_vram_reserve_override_ > std::numeric_limits<size_t>::max() - base_reserve
         ? std::numeric_limits<size_t>::max() : base_reserve + checkpoint_vram_reserve_override_;
 }
@@ -215,24 +227,30 @@ bool CudaSessionManager::prune_and_demote_archive_checkpoints(CudaContext& ctx, 
     bool has_mtp, bool allow_eviction, std::vector<GdnCheckpoint>& selected) {
     const GdnCheckpoint* latest = nullptr;
     const GdnCheckpoint* anchor = nullptr;
+    const GdnCheckpoint* prompt = nullptr;
     for (const auto& entry : slot.checkpoints) {
         if (!checkpoint_complete(slot, entry, has_mtp) ||
             static_cast<size_t>(entry.tokens) > slot.cached_tokens.size() ||
             image_prefix_boundary(slot.cached_images, entry.tokens) != entry.tokens ||
             (has_mtp && entry.tokens > slot.mtp_kv_valid_len)) continue;
-        if (!latest || latest->tokens < entry.tokens) latest = &entry;
+        if (!latest || latest->tokens < entry.tokens) {
+            if (latest && latest->snapshot->logits_bytes &&
+                (!prompt || latest->tokens > prompt->tokens)) prompt = latest;
+            latest = &entry;
+        } else if (entry.snapshot->logits_bytes && (!prompt || entry.tokens > prompt->tokens)) {
+            prompt = &entry;
+        }
         if (entry.pinned && (!anchor || anchor->tokens < entry.tokens)) anchor = &entry;
     }
     if (!latest) return !needs_checkpoint(slot) && !has_mtp;
-    selected.push_back(*latest);
-    if (anchor && latest != anchor) selected.push_back(*anchor);
-    for (const auto& entry : selected) {
+    const auto demote = [&](const GdnCheckpoint& entry, bool optional) {
         auto& snapshot = *entry.snapshot;
-        if (!snapshot.data && !snapshot.pinned_host) continue;
+        if (!snapshot.data && !snapshot.pinned_host) return true;
         if (snapshot.data) {
             const auto bytes = snapshot.total_bytes();
             if (bytes > host_checkpoint_budget_bytes_) return false;
             while (host_checkpoint_usage() > host_checkpoint_budget_bytes_ - bytes) {
+                if (optional) return false;
                 if (!demote_archive_snapshot() && (!allow_eviction || !evict_archive())) return false;
             }
         }
@@ -253,6 +271,18 @@ bool CudaSessionManager::prune_and_demote_archive_checkpoints(CudaContext& ctx, 
         snapshot.pageable_host = std::move(pageable);
         snapshot.data.reset();
         snapshot.pinned_host.reset();
+        return true;
+    };
+    selected.reserve(2);
+    if (!demote(*latest, false)) return false;
+    selected.push_back(*latest);
+    if (anchor && latest != anchor) {
+        if (!demote(*anchor, false)) return false;
+        selected.push_back(*anchor);
+    } else if (prompt && !elastic_host::under_pressure() && demote(*prompt, true)) {
+        // A retry ends before the generated continuation. Reuse the spare
+        // anchor position without displacing any mandatory history.
+        selected.push_back(*prompt);
     }
     std::ranges::sort(selected, {}, &GdnCheckpoint::tokens);
     return true;
@@ -854,19 +884,25 @@ void CudaSessionManager::promote_cuda_expert_slabs(CudaContext& ctx, int budgete
     if (elasticity_.admission_paused()) return;
     if (cuda_kv_pool_.bytes() < cuda_kv_pool_.reserved_bytes()) {
         ctx.synchronize();
-        cuda_kv_pool_.release_unused_tail();
+        std::vector<CudaKvPool::Table*> owners;
+        for (const auto& slot : cuda_slots_) if (slot) owners.push_back(&slot->pages);
+        for (auto& archived : archived_slots_) owners.push_back(&archived.pages);
+        cuda_kv_pool_.release_empty_slabs(owners);
     }
     const auto per_page = cuda_kv_page_bytes();
     const auto pages = std::max(leased_pages_, static_cast<size_t>(1 + std::max(0, budgeted_tokens - 1) / kKvPageTokens));
     const auto required = std::max(cuda_kv_pool_.reserved_bytes(), per_page * pages);
     {
-        size_t regrown = 0;
+        bool regrown = false;
         std::vector<CudaMoePool*> seen;
         for (const auto& layer : moe_layers) {
             auto* pool = layer.global_pool.get();
             if (!pool || !pool->has_elastic_vmm() || std::ranges::find(seen, pool) != seen.end()) continue;
             seen.push_back(pool);
-            regrown += pool->regrow_elastic_vram(ctx, required);
+            const int old_slots = pool->l1_slots;
+            pool->regrow_elastic_vram(ctx, required);
+            // A partially backed VMM segment can hold more slots without mapping new bytes.
+            regrown |= pool->l1_slots > old_slots;
         }
         if (regrown) {
             invalidate_graph_();
@@ -963,13 +999,34 @@ void CudaSessionManager::reclaim_cuda_expert_slabs(CudaContext& ctx, size_t targ
               << " target_kv_bytes=" << target_kv_bytes << '\n';
 }
 
-void CudaSessionManager::ensure_cuda_kv(CudaContext& ctx, int first_write, int tokens,
-                                       std::span<CudaSparseMoELayer> moe_layers) {
+// Both disk import and live growth must return borrowed expert storage before
+// allocating KV, including the first request when page size is not known yet.
+std::function<void(size_t, bool)> CudaSessionManager::kv_reclaimer(CudaContext& ctx) {
+    if (!expert_slab_bytes_ && weights_.moe_pools().empty()) return {};
+    return [this, &ctx](size_t target, bool failed) {
+        if (expert_slab_bytes_)
+            reclaim_cuda_expert_slabs(ctx, target, failed, weights_.borrowable_experts());
+        bool changed = false;
+        for (const auto& pool : weights_.moe_pools()) {
+            if (!pool || !pool->has_elastic_vmm()) continue;
+            const int old_slots = pool->l1_slots;
+            pool->reclaim_elastic_vram(ctx, target, failed);
+            changed |= pool->l1_slots != old_slots;
+        }
+        if (changed) {
+            invalidate_graph_();
+            ++expert_residency_gen_;
+        }
+    };
+}
+
+void CudaSessionManager::ensure_cuda_kv(CudaContext& ctx, int first_write, int tokens) {
     if (nvme_blobs_) refresh_nvme_footprint();
     auto& slot = active();
     const int qsa_bt = weights_.config().qwen4exp.qsa_block_tokens;
     if (qsa_bt > 0 && !slot.qwen4exp.qsa.empty()) {
-        const int need_pools = (first_write + tokens + qsa_bt - 1) / qsa_bt;
+        // tokens is the exclusive end, including any cached prefix.
+        const int need_pools = tokens > 0 ? 1 + (tokens - 1) / qsa_bt : 0;
         for (auto& qs : slot.qwen4exp.qsa) {
             if (qs.pooled_k_vmm && qs.pooled_k_vmm->initialized() && need_pools > qs.pooled_k_vmm->backed_cells()) {
                 if (!qs.pooled_k_vmm->ensure_cells(need_pools))
@@ -977,29 +1034,7 @@ void CudaSessionManager::ensure_cuda_kv(CudaContext& ctx, int first_write, int t
             }
         }
     }
-    const bool has_elastic_moe = std::ranges::any_of(moe_layers, [](const auto& layer) {
-        return layer.global_pool && layer.global_pool->has_elastic_vmm();
-    });
-    std::function<void(size_t, bool)> reclaim;
-    if (expert_slab_bytes_ || has_elastic_moe) {
-        reclaim = [&](size_t target, bool failed) {
-            if (expert_slab_bytes_) reclaim_cuda_expert_slabs(ctx, target, failed, moe_layers);
-            if (has_elastic_moe) {
-                size_t freed = 0;
-                std::vector<CudaMoePool*> seen;
-                for (const auto& layer : moe_layers) {
-                    auto* pool = layer.global_pool.get();
-                    if (!pool || !pool->has_elastic_vmm() || std::ranges::find(seen, pool) != seen.end()) continue;
-                    seen.push_back(pool);
-                    freed += pool->reclaim_elastic_vram(ctx, target, failed);
-                }
-                if (freed) {
-                    invalidate_graph_();
-                    ++expert_residency_gen_;
-                }
-            }
-        };
-    }
+    const auto reclaim = kv_reclaimer(ctx);
     const bool evict_idle = may_evict_paused_cuda_slots_ || num_leases_ != 0;
     if (cuda_slots_.size() == 1) {
         for (;;) {
@@ -1352,7 +1387,21 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
         for (const auto& entry : kv_disk_cache_->entries()) {
             if (entry.key != key || entry.tokens.size() < kv_disk_cache_->min_tokens()) continue;
             const auto matched = std::mismatch(prompt.begin(), prompt.end(), entry.tokens.begin(), entry.tokens.end());
-            const int common = static_cast<int>(matched.first - prompt.begin());
+            int common = static_cast<int>(matched.first - prompt.begin());
+            if (needs_checkpoint(active()) || mtp_hidden) {
+                // A shared chat template alone cannot restore recurrent state.
+                // Rank by a usable checkpoint before discarding the live slot.
+                int usable = 0;
+                for (const auto& endpoint : entry.endpoints) {
+                    const int at = static_cast<int>(endpoint.tokens);
+                    if (at <= usable || at > common ||
+                        (mtp_hidden && endpoint.tokens > entry.mtp_valid)) continue;
+                    if (at == length && !state_only &&
+                        (!allow_cached_logits || !logits.data || endpoint.logits != logits.nbytes())) continue;
+                    usable = at;
+                }
+                common = usable;
+            }
             if (common > disk_common) {
                 disk_common = common;
                 disk_hit = entry;
@@ -1398,7 +1447,11 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
             static_cast<size_t>(cuda_kv_pool_.pages()) + req_pages <= budget / slot_page_bytes;
         const bool headroom_fits = free >= reserve && free - reserve >= kv_margin &&
             session_bytes <= free - reserve - kv_margin;
-        if (kv_fits && headroom_fits) {
+        // A second history is optional. On WDDM its state must leave room to
+        // capture a graph for the incoming turn, even with host KV spill enabled.
+        const bool graph_fits = memory.has_graph_headroom(ctx.device_profile().elastic_vram,
+            fit_offload::add(session_bytes, kv_margin));
+        if (kv_fits && headroom_fits && graph_fits) {
             try {
                 cuda_slots_.push_back(make_cuda_session());
             } catch (...) {

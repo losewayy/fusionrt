@@ -37,6 +37,30 @@ bool CudaReviewTestAccess::has_archive(FusionModel& model, const std::vector<int
     });
 }
 
+void CudaReviewTestAccess::verify_archive_budget(CudaContext& ctx, FusionModel& model, int prompt_tokens) {
+    auto& manager = *model.sessions_;
+    auto& slot = manager.active();
+    const auto latest = static_cast<int>(slot.cached_tokens.size());
+    if (latest <= prompt_tokens) throw std::runtime_error("Expected a generated continuation");
+    const auto saved_budget = manager.host_checkpoint_budget_bytes_;
+    const auto find = [&](int tokens) -> auto& {
+        for (auto& c : slot.checkpoints) if (c.tokens == tokens) return c;
+        throw std::runtime_error("Missing prompt or continuation checkpoint");
+    };
+    auto& prompt = find(prompt_tokens);
+    if (!prompt.snapshot->logits_bytes || !prompt.snapshot->data)
+        throw std::runtime_error("Expected device prompt logits");
+    const auto& last = *find(latest).snapshot;
+    manager.host_checkpoint_budget_bytes_ = manager.host_checkpoint_usage() +
+        (last.data ? last.total_bytes() : 0);
+    std::vector<CudaSessionManager::GdnCheckpoint> selected;
+    if (!manager.prune_and_demote_archive_checkpoints(ctx, slot, false, false, selected) ||
+        selected.size() != 1 || selected.front().tokens != latest || !prompt.snapshot->data ||
+        manager.host_checkpoint_usage() > manager.host_checkpoint_budget_bytes_)
+        throw std::runtime_error("Optional prompt displaced a required continuation");
+    manager.host_checkpoint_budget_bytes_ = saved_budget;
+}
+
 bool CudaReviewTestAccess::demote_archive(FusionModel& model) {
     const auto& manager = *model.sessions_;
     return model.sessions_->demote_archive_snapshot() &&
@@ -993,6 +1017,21 @@ void test_cuda_session_slots() {
                 throw std::runtime_error("Host-archived restore output must match cold prefill (" + arch + ")");
             }
             ctx.weight_arena().reset(mark);
+        }
+        {
+            FusionModel model(long_hybrid);
+            model.enable_secondary_cache_slot(true);
+            model.init_synthetic(ctx, 209);
+            model.set_kv_host_budget_bytes(160 * page_bytes(model));
+            const std::vector<int32_t> prompt(main_len, 7);
+            const auto expected = turn(model, prompt);
+            CudaReviewTestAccess::verify_archive_budget(ctx, model, main_len);
+            CudaReviewTestAccess::checkpoint_reserve_override(model) = std::numeric_limits<size_t>::max() / 2;
+            turn(model, std::vector<int32_t>(200, 9));
+            CudaReviewTestAccess::verify_archives(model, 1);
+            int cached = -1;
+            if (turn(model, prompt, 4, &cached) != expected || cached != main_len)
+                throw std::runtime_error("Prompt retry did not restore the archived logits");
         }
         {
             // Force the single-device-slot path (no second session can fit).

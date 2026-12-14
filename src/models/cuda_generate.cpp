@@ -1,3 +1,4 @@
+#include "adaptive_draft.h"
 #include "fusionrt/models.h"
 #include "cuda_dflash2.h"
 #include "cuda_executor.h"
@@ -511,6 +512,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             CudaExecutor::Request<CudaExecutor::MtpDraft>{nullptr, nullptr};
         const bool partial_offload = std::any_of(weights_->moe_layers().begin(), weights_->moe_layers().end(),
             [](const auto& ml) { return ml.cfg.gpu_resident_experts < ml.cfg.num_experts; });
+        AdaptiveDraft window(options.adaptive_draft.value_or(false) && greedy && use_graph &&
+                             !weights_->streams_weights(), partial_offload, provider ? batch_limit - 1 : 0);
+        const bool started_adaptive = window.enabled();
         const int auto_cap = (native_mtp && partial_offload) ? 3 : MtpDepthController::max_depth;
         const int draft_cap = options.draft_tokens > 0 ? options.draft_tokens : auto_cap;
         bool pending_on_device = greedy, reset_decode_position = true;
@@ -608,8 +612,11 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             } else if (provider && limit > 0) {
                 const auto draft_start = profile_verify ? std::chrono::steady_clock::now() :
                     std::chrono::steady_clock::time_point{};
-                for (auto& token : provider->propose(ctx, input.front(), start, limit,
-                                                     options.sampling.temperature, draft_rng)) {
+                auto path = provider->propose(ctx, input.front(), start, limit, options.sampling.temperature, draft_rng);
+                const auto& hits = route_counters.counters;
+                const float hot = hits.total ? static_cast<float>(hits.vram) / static_cast<float>(hits.total) : 0.f;
+                path.resize(window.proposals(path, hot, stochastic));
+                for (auto& token : path) {
                     input.push_back(token.id);
                     if (stochastic) draft_probs.push_back(std::move(token.probabilities));
                 }
@@ -687,7 +694,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             const auto retained_rows = (sam || external_replay) && reuse ? executor_->allocate_verify_logits(ctx, proposed + 1) : Tensor{};
             const bool verify_used_graph = executor_->verify_cuda(ctx, input, start, use_fused, rows, row_ids, greedy,
                             reuse && !native_mtp && target_snapshot,
-                             verify.get(), retained_rows.data ? &retained_rows : nullptr, provider);
+                             verify.get(), retained_rows.data ? &retained_rows : nullptr, provider, window.enabled());
+            if (window.enabled() && AdaptiveDraft::bucket(proposed + 1) && !verify_used_graph) window.fallback();
             if (verify_used_graph) {
                 used_cuda_graph = true;
                 if (native_mtp || provider) ++mtp_stats.mtp_verify_graph_steps;
@@ -743,6 +751,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 running = emit(next_tok);
                 if (!accepted || !running) break;
             }
+            if (window.enabled()) window.observe(accepted_count);
             // The last emitted token is pending. Only earlier tokens belong to the live KV/SSM prefix.
             const int kept = start_pos + static_cast<int>(tokens.size()) - 1;
             if (retained_rows.data) executor_->retain_verified_logits(ctx, retained_rows, kept - start);
@@ -800,7 +809,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     << " mean_ms=" << verify_ms[m] / verify_calls[m] << '\n';
             }
             if (provider) std::clog << tag << " rounds=" << speculative_verifications
-                << " graph_rounds=" << mtp_stats.mtp_verify_graph_steps << '\n';
+                << " graph_rounds=" << mtp_stats.mtp_verify_graph_steps << " adaptive=" << started_adaptive << " fallback=" << (started_adaptive && !window.enabled()) << '\n';
         }
     }
     target_step.finish(true);

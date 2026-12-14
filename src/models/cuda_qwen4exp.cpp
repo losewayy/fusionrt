@@ -955,14 +955,14 @@ void execute_qwen4exp_trunk_cuda(
     const bool pending_mrope = !q4_state.qsa.empty() && q4_state.qsa.front().tail_rope.block >= 0 &&
         start_pos % q4.qsa_block_tokens != 0 &&
         q4_state.qsa.front().tail_rope.block == start_pos / q4.qsa_block_tokens;
-    // Allow verify CUDA Graph caches for M == 1, M == 8 (DFlash 2 full block), and non-DFlash M <= 4.
-    // Avoid capturing 1-shot tail graphs for M = 2..7 during DFlash 2 (~250-350 MiB WDDM VRAM saved).
-    const bool graph_m_ok = (M == 1) || (M == 8) || (!draft_observation && M >= 2 && M <= 4);
+    // DFlash receives device positions only for reusable verification widths.
+    // Avoid capturing one-off tail graphs on memory-constrained devices.
+    const bool graph_m_ok = draft_observation ? (verify && pos_dev && kv_len_dev) : (M == 1 || M == 8 || (M >= 2 && M <= 4));
     const bool can_graph = use_graph && !weights.streams_weights() && !mrope_positions && !rope_offset && !pending_mrope &&
         graph_m_ok && !layer_trace && !ctx.moe_route_trace && !step_prof &&
         (!draft_observation || draft_observation->skip_rows == 0);
     const bool m8_qsa_sparse_all = [&]() {
-        if (!(M == 8 && verify && q4_replay != nullptr && pos_dev != nullptr && kv_len_dev != nullptr &&
+        if (!(M > 1 && verify && q4_replay != nullptr && pos_dev != nullptr && kv_len_dev != nullptr &&
               q4.qsa_top_k > 0 && !q4w.layers.empty())) return false;
         int qsa_seen = 0;
         for (const auto& q4l : q4w.layers) {

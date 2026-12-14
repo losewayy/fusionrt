@@ -430,6 +430,8 @@ void CudaKvPool::spill_pages_to_host(CudaContext& ctx, std::span<const SpillPage
         for (size_t j = 0; j < victim.owners.size(); ++j) drop(victim.device_id);
         publish_spilled_page(victim, id);
     }
+    // Keep new sessions out of newly freed high pages after bulk archival.
+    if (slabs_.size() > 1 && free_ > 0) rebuild_free_list();
 }
 
 void CudaKvPool::exchange_spilled_pages(CudaContext& ctx, Table& table, int requested,
@@ -533,9 +535,10 @@ bool CudaKvPool::export_pages(CudaContext& ctx, const Table& table, int tokens,
 }
 
 bool CudaKvPool::import_pages(CudaContext& ctx, std::span<const CudaKvView> layers, Table& table,
-    int tokens, const std::function<bool(const std::function<bool(std::span<const uint8_t>)>&)>& read) {
+    int tokens, const std::function<bool(const std::function<bool(std::span<const uint8_t>)>&)>& read,
+    const std::function<void(size_t, bool)>& reclaim) {
     try {
-        if (!layers.empty()) ensure(ctx, layers, table, 0, tokens);
+        if (!layers.empty()) ensure(ctx, layers, table, 0, tokens, {}, reclaim);
         const auto count = table.pages_.size();
         size_t page = 0;
         std::array<PinnedPage, 2> staging{PinnedPage{nullptr, cuda_host_free}, PinnedPage{nullptr, cuda_host_free}};
@@ -858,6 +861,48 @@ void CudaKvPool::release_unused_tail() {
         slabs_.pop_back();
     }
     if (prior == physical_.size()) return;
+    rebuild_free_list();
+}
+
+// The GPU uses stable addresses. Only the CPU tables need new indices
+// when an unused slab sits between two live allocations.
+void CudaKvPool::release_empty_slabs(std::span<Table* const> owners) {
+    release_unused_tail();
+    if (slabs_.size() < 2 || physical_.size() == static_cast<size_t>(pages_)) return;
+    std::vector<int> ids(physical_.size(), -1);
+    int first = 0, kept = 0;
+    for (const auto& slab : slabs_) {
+        const auto start = physical_.begin() + first;
+        if (std::any_of(start, start + slab.pages, [](const auto& p) { return p.refs != 0; })) {
+            for (int i = 0; i < slab.pages; ++i) ids[first + i] = kept++;
+        }
+        first += slab.pages;
+    }
+    if (first == kept) return;
+    // Do not renumber a shared page if any owner is missing.
+    std::vector<size_t> refs(physical_.size());
+    for (size_t i = 0; i < owners.size(); ++i) {
+        auto* table = owners[i];
+        if (!table || std::ranges::find(owners.first(i), table) != owners.first(i).end()) return;
+        for (int id : table->pages_) if (id >= 0) ++refs[id];
+    }
+    for (int i = 0; i < first; ++i) if (refs[i] != physical_[i].refs) return;
+
+    for (auto* table : owners)
+        for (int& id : table->pages_) if (id >= 0) id = ids[id];
+    for (int i = 0; i < first; ++i)
+        if (ids[i] >= 0) physical_[ids[i]] = physical_[i];
+    physical_.resize(kept);
+    int index = 0;
+    for (auto& slab : slabs_) {
+        if (ids[index] < 0) slab.data.reset();
+        index += slab.pages;
+    }
+    std::erase_if(slabs_, [](const auto& slab) { return !slab.data; });
+    rebuild_free_list();
+}
+
+void CudaKvPool::rebuild_free_list() {
     free_ = -1;
     for (int i = static_cast<int>(physical_.size()) - 1; i >= 0; --i) {
         if (physical_[i].refs != 0) continue;

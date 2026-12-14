@@ -116,6 +116,15 @@ static void test_elastic_host_memory_reclaim() {
     for (const auto* bad : {"", "0", " -2", "1 GiB", "18446744073709551616"})
         CHECK(elastic_host::working_set_limit_bytes(bad) == 0);
     CHECK(elastic_host::trim_registered_working_set(0).sampled_windows == 0);
+    // Zero means no targeted scan: either no pressure, or defer to full recovery.
+    CHECK(elastic_host::prefill_trim_target(0, 50, 100) == 0);
+    CHECK(elastic_host::prefill_trim_target(50, 50, 100) == 0);
+    CHECK(elastic_host::prefill_trim_target(60, 50, 100) == 0);
+    CHECK(elastic_host::prefill_trim_target(40, 50, 0) == 0);
+    CHECK(elastic_host::prefill_trim_target(25, 50, 100) == 0);
+    CHECK(elastic_host::prefill_trim_target(1, 50, 10) == 0);
+    CHECK(elastic_host::prefill_trim_target(26, 50, 100) == 76);
+    CHECK(elastic_host::prefill_trim_target(49, 50, 100) == 99);
 #ifdef _WIN32
     // Touch the file-backed pages before testing a narrow, lossless trim.
     const size_t page = 4096;
@@ -289,6 +298,25 @@ static void test_kv_disk_cache_integrity() {
     }));
     CHECK(read == 2 && decoded.size() == 1 && decoded.front().payload == checkpoint.payload);
     CHECK(decoded.front().tail_rope.front().offset == 7);
+    {
+        auto retry = checkpoint;
+        retry.tokens = 5;
+        retry.pinned = false;
+        retry.optional = true;
+        retry.logits = 16;
+        retry.payload.resize(retry.payload.size() + retry.logits);
+        const std::array records{retry, checkpoint};
+        KvDiskCache exact(root, entry.bytes, 4);
+        CHECK(exact.write(key, tokens, bytes, 2, 8, records, pages));
+        CHECK(exact.entries().size() == 1 && exact.entries().front().checkpoint_count == 1);
+        CHECK(exact.entries().front().endpoints[0].tokens == 8);
+        CHECK(writer.write(key, tokens, bytes, 2, 8, records, pages));
+        reader.scan();
+        CHECK(reader.entries().size() == 1);
+        const auto& points = reader.entries().front().endpoints;
+        CHECK(points[0].tokens == 5 && points[0].logits == 16 && points[1].tokens == 8);
+        CHECK(writer.write(key, tokens, bytes, 2, 8, {&checkpoint, 1}, pages));
+    }
     {
         std::ofstream file(entry.path, std::ios::binary | std::ios::app);
         CHECK(file);

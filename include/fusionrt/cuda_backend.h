@@ -445,6 +445,8 @@ public:
     void ensure(CudaContext& ctx, std::span<const CudaKvView> layers, Table& table, int first_write, int tokens,
                 std::span<Table* const> paused = {}, const std::function<void(size_t, bool)>& reclaim = {});
     void release_unused_tail();
+    // Synchronize first. Supply each live table once; device addresses stay stable.
+    void release_empty_slabs(std::span<Table* const> owners);
     void fork(Table& dst, const Table& src, int tokens);
     void truncate(Table& table, int tokens);
     bool spill_table_to_host(CudaContext& ctx, Table& table);
@@ -477,7 +479,8 @@ public:
     bool export_pages(CudaContext&, const Table&, int tokens,
                       const std::function<bool(std::span<const uint8_t>)>&);
     bool import_pages(CudaContext&, std::span<const CudaKvView>, Table&, int tokens,
-                      const std::function<bool(const std::function<bool(std::span<const uint8_t>)>&)>&);
+                      const std::function<bool(const std::function<bool(std::span<const uint8_t>)>&)>&,
+                      const std::function<void(size_t, bool)>& reclaim = {});
     size_t pending_growth_bytes(const Table&, int first_write, int tokens) const;
 
 private:
@@ -501,6 +504,7 @@ private:
     int missing_pages(const Table&, int first_page, int requested) const;
     int growable_pages(int missing) const;
     bool grow(int count);
+    void rebuild_free_list();
     int acquire();
     void drop(int id);
     using SlotPage = std::pair<Table*, int>;

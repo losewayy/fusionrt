@@ -50,7 +50,7 @@ struct CudaQwen4ExpState {
 
 class CudaSessionManager {
 public:
-    CudaSessionManager(const CudaModelWeights& weights, std::function<void()> invalidate_graph)
+    CudaSessionManager(CudaModelWeights& weights, std::function<void()> invalidate_graph)
         : weights_(weights), invalidate_graph_(std::move(invalidate_graph)) {}
     void set_num_slots(int n);
     int num_slots() const { return static_cast<int>(cuda_slots_.size()); }
@@ -121,7 +121,7 @@ public:
     void adjust_elasticity(CudaContext&);
     void require_cuda_graph_headroom(CudaContext&, CudaGraphExec& replacing,
                                      int first_write = 0, int end = 0) const;
-    void ensure_cuda_kv(CudaContext&, int first_write, int tokens, std::span<CudaSparseMoELayer>);
+    void ensure_cuda_kv(CudaContext&, int first_write, int tokens);
     void validate_cuda_kv_capacity(int tokens) const;
     size_t generation_reserve_bytes() const;
     size_t transient_vision_reserve_bytes() const;
@@ -142,7 +142,7 @@ public:
 
 private:
     friend struct CudaReviewTestAccess;
-    const CudaModelWeights& weights_;
+    CudaModelWeights& weights_;
     std::function<void()> invalidate_graph_;
     size_t pending_kv_commitment_bytes() const;
     struct GdnSnapshot {
@@ -233,6 +233,7 @@ private:
     bool has_reusable_checkpoint(const CudaSession& s, bool has_mtp) const;
     bool archive_slot(CudaContext&, CudaSession&, bool has_mtp, int keep_prefix, bool allow_eviction = true);
     void reclaim_cuda_expert_slabs(CudaContext&, size_t, bool, std::span<CudaSparseMoELayer>);
+    std::function<void(size_t, bool)> kv_reclaimer(CudaContext&);
 
     CudaKvPool cuda_kv_pool_;
     std::vector<std::unique_ptr<CudaSession>> cuda_slots_{1};

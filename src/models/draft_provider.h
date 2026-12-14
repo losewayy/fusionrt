@@ -11,6 +11,7 @@ struct DraftToken {
     int32_t id;
     // Actual conditional proposal probabilities, sorted by token ID for verification.
     Sampler::Distribution probabilities;
+    float confidence = 1.f;  // Shortlist posterior, not the greedy sampling probability.
 };
 
 struct DraftObservation {

@@ -1,4 +1,6 @@
 #include "model_loader.h"
+#include "../core/cpu_moe.h"
+#include <exception>
 #include "expert_store.h"
 #include "clover_loader.h"
 #include "fusionrt/weight_codec.h"
@@ -515,7 +517,8 @@ HostTensor pack_safetensors_nvfp4(const SafetensorsCheckpoint& checkpoint, const
 // Both Safetensors layer parsers use this bank adapter. Only the checkpoint
 // layout selects it; expert scheduling never depends on the architecture name.
 bool map_safetensors_experts(const SafetensorsCheckpoint& checkpoint, const std::string& prefix,
-                            int64_t experts, int64_t hidden, int64_t intermediate, LoadedLayerRaw& layer) {
+                            int64_t experts, int64_t hidden, int64_t intermediate, LoadedLayerRaw& layer,
+                            CpuWorkers* workers) {
     const auto packed_entry = [&](const std::string& name) {
         const auto* entry = checkpoint.find_tensor(name);
         if (!entry) entry = checkpoint.find_tensor(name + "_packed");
@@ -535,19 +538,38 @@ bool map_safetensors_experts(const SafetensorsCheckpoint& checkpoint, const std:
     }
     ExpertStore::EncodedPlanes planes;
     const std::array projection_scales{&layer.expert_gate_scale, &layer.expert_up_scale, &layer.expert_down_scale};
+    std::array<float*, 3> scales{};
     for (size_t p = 0; p < planes.size(); ++p) {
-        planes[p].reserve(static_cast<size_t>(experts));
-        auto& scalars = *projection_scales[p];
-        scalars = HostTensor({experts}, DType::F32);
-        float* const values = scalars.data<float>();
-        for (int64_t e = 0; e < experts; ++e) {
+        planes[p].resize(static_cast<size_t>(experts));
+        *projection_scales[p] = HostTensor({experts}, DType::F32);
+        scales[p] = projection_scales[p]->data<float>();
+    }
+    // Mapping also validates every scale block. Keep projection order and
+    // assign disjoint output slots so overlapping reads cannot reorder experts.
+    const auto fill = [&](int64_t begin, int64_t end) {
+        for (int64_t i = begin; i < end; ++i) {
+            const auto p = static_cast<size_t>(i / experts);
+            const auto e = static_cast<size_t>(i % experts);
             const auto name = prefix + std::to_string(e) + "." + projections[p];
             const auto triplet = safetensors_nvfp4_triplet(checkpoint, name,
-                entries[static_cast<size_t>(e)][p]->name, p == 2 ? hidden : intermediate,
+                entries[e][p]->name, p == 2 ? hidden : intermediate,
                 p == 2 ? intermediate : hidden);
-            planes[p].push_back(map_nvfp4_triplet(checkpoint, triplet, Nvfp4ScaleStorage::PerProjection));
-            values[e] = planes[p].back().global;
+            planes[p][e] = map_nvfp4_triplet(checkpoint, triplet, Nvfp4ScaleStorage::PerProjection);
+            scales[p][e] = planes[p][e].global;
         }
+    };
+    const auto tasks = experts * static_cast<int64_t>(planes.size());
+    if (workers && workers->count() > 1 && experts > 1) {
+        // Exceptions must not escape a worker. Report the first failing
+        // range in checkpoint order, just like serial validation.
+        std::vector<std::exception_ptr> failures(static_cast<size_t>(tasks));
+        workers->run(tasks, [&](int64_t begin, int64_t end) {
+            try { fill(begin, end); }
+            catch (...) { failures[static_cast<size_t>(begin)] = std::current_exception(); }
+        });
+        for (const auto& failure : failures) if (failure) std::rethrow_exception(failure);
+    } else {
+        fill(0, tasks);
     }
     layer.expert_store = std::make_shared<const ExpertStore>(std::move(planes));
     layer.experts_gate_up.desc = layer.expert_store->plane(0).desc;
@@ -1578,7 +1600,7 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
 }
 
 bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, LoadedModelRaw& out,
-                                std::string* err, bool map_experts) try {
+                                std::string* err, bool map_experts, CpuWorkers* workers) try {
     SafetensorsCheckpoint sf;
     if (!sf.load(path, err)) return false;
 
@@ -2082,7 +2104,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                     throw std::runtime_error("Inconsistent Qwen4 expert intermediate size: " + p);
                 }
 
-                if (!map_experts || !map_safetensors_experts(sf, ep, experts, H, expert_width, L)) {
+                if (!map_experts || !map_safetensors_experts(sf, ep, experts, H, expert_width, L, workers)) {
                     L.experts_gate_up = stack_experts(experts, expert_width, H, [&](int64_t e) {
                         return req(ep + std::to_string(e) + ".gate_proj.weight", {expert_width, H});
                     });
@@ -2363,7 +2385,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             if (packed_gate) {
                 L.experts_gate_up = req(packed_gate_name, {E, 2 * inter_e, H});
                 L.experts_down = req(packed_down_name, {E, H, inter_e});
-            } else if (!map_experts || !map_safetensors_experts(sf, pfx + "mlp.experts.", E, H, inter_e, L)) {
+            } else if (!map_experts || !map_safetensors_experts(sf, pfx + "mlp.experts.", E, H, inter_e, L, workers)) {
                 std::vector<HostTensor> gates, ups, downs;
                 for (int e = 0; e < E; ++e) {
                     const auto ep = pfx + "mlp.experts." + std::to_string(e) + ".";

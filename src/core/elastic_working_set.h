@@ -115,6 +115,35 @@ inline WorkingSetTrim trim_registered_working_set(size_t soft_limit,
 #endif
 }
 
+// A large deficit needs the existing process-wide recovery immediately.
+// For smaller deficits, keep recently used weights available for decode.
+inline constexpr size_t prefill_trim_target(size_t available, size_t watermark, size_t resident) noexcept {
+    if (!available || available >= watermark) return 0;
+    const size_t deficit = watermark - available;
+    return deficit < resident / 4 ? resident - deficit : 0;
+}
+
+inline void reclaim_after_prefill() {
+#ifdef _WIN32
+    if (!under_pressure()) return;
+    const size_t target = prefill_trim_target(query_host_available_memory_bytes(),
+                                              free_watermark_bytes(), process_working_set_bytes());
+    if (target) {
+        // Limit time spent scanning sparse mappings. Estimates are not proof of
+        // relief: always recheck actual host pressure before returning.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+        try {
+            while (under_pressure() && std::chrono::steady_clock::now() < deadline) {
+                if (!trim_registered_working_set(target).estimated_resident_bytes) break;
+            }
+        } catch (const std::bad_alloc&) {
+            // Fall through to the regular pressure handler.
+        }
+    }
+#endif
+    reclaim_if_pressured();
+}
+
 inline void trim_adaptive_working_set() noexcept {
 #ifdef _WIN32
     static const size_t limit = [] {

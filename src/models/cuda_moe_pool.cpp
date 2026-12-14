@@ -1,6 +1,7 @@
 #include "cuda_moe_pool.h"
 #include "cuda_ranked_moe.h"
 #include "fusionrt/elastic_host_memory.h"
+#include "../core/elastic_working_set.h"
 #include "cuda_moe_prefetch.h"
 #include "cuda_shared_expert_prefill.h"
 #include "cuda_weights.h"
@@ -263,7 +264,12 @@ CudaMoePool::~CudaMoePool() {
 
 void CudaMoePool::append_readonly_upload(std::vector<ExpertUpload>& copies, const CudaSparseMoELayer& layer,
                                           int expert, int slot) const {
-    if (!layer.expert_store || slot < 0 || slot >= l1_slots + prefetch_slots)
+    stage_readonly_upload(copies, layer, expert, slot, l1_slots + prefetch_slots);
+}
+
+void CudaMoePool::stage_readonly_upload(std::vector<ExpertUpload>& copies, const CudaSparseMoELayer& layer,
+                                       int expert, int slot, int capacity) const {
+    if (!layer.expert_store || slot < 0 || slot >= capacity)
         throw std::logic_error("Invalid readonly expert placement");
     const std::array<const Tensor*, 3> planes{&gpu_gate_up_w, &gpu_up_w, &gpu_down_w};
     const std::array strides{unit_gate, unit_up, unit_down};
@@ -1756,7 +1762,7 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
     if (!has_decoded_ && !fprof_seeded) decode_ticks = 0;
     ring_queued_layer = -1;
     ring_queued_parity = -1;
-    elastic_host::reclaim_if_pressured(/*force=*/false);
+    elastic_host::reclaim_after_prefill();
 }
 
 bool CudaMoePool::ensure_async_ring(CudaContext& ctx) {
@@ -2074,6 +2080,14 @@ void CudaMoePool::async_worker_loop() {
                             !async_cpu_workers_ || async_cpu_workers_->count() < 2)
                             throw std::logic_error("Mapped expert execution changed during inference");
                     }
+                    std::span<float> rank_output;
+                    if (m->keep_ranks && m->M > 1 && m->M <= 8 && m->K <= 8 && mapped.rows &&
+                        layer->cpu_down_w.desc.shape[2] <= 16384) {
+                        if (!async_ring->host_ranks() || m->K > async_ring->max_k() ||
+                            m->M > cuda_ops::kMoeAsyncMaxM)
+                            throw std::logic_error("Invalid mapped MoE ring");
+                        rank_output = {async_ring->host_ranks(), static_cast<size_t>(m->M * m->K) * async_ring->hidden()};
+                    }
                     (void)cpu_moe_accumulate_layer(
                         async_cpu_workers_, *async_cpu_ws_,
                         layer->cpu_gate_up_w, layer->cpu_up_w, layer->cpu_down_w,
@@ -2082,8 +2096,9 @@ void CudaMoePool::async_worker_loop() {
                         cpu_mode, layer->geglu,
                         layer->cpu_gate_scale.bytes().empty() ? nullptr : layer->cpu_gate_scale.data<float>(),
                         layer->cpu_up_scale.bytes().empty() ? nullptr : layer->cpu_up_scale.data<float>(),
-                        mapping, layer->cpu_prepared_w.get(), nullptr, {}, l2_ptr, mapped);
-                    if (m->keep_ranks) ranked_moe::publish(*async_cpu_ws_, *m, *async_ring);
+                        mapping, layer->cpu_prepared_w.get(), nullptr, {}, l2_ptr, mapped, rank_output);
+                    if (m->keep_ranks)
+                        ranked_moe::publish(*async_cpu_ws_, *m, *async_ring, !rank_output.empty());
                     std::atomic_thread_fence(std::memory_order_release);
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
                     _mm_sfence();

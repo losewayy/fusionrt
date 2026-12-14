@@ -1,6 +1,7 @@
 #pragma once
 
 #include "test_temp_directory.h"
+#include "../src/core/cpu_moe.h"
 #include "../src/models/expert_store.h"
 #include "../src/models/model_loader.h"
 #include "../src/models/vulkan_spec_moe.h"
@@ -117,7 +118,8 @@ inline double rel_l2(std::span<const float> actual, std::span<const float> expec
     return std::sqrt(diff_sq / std::max(ref_sq, 1e-12));
 }
 
-inline void write_nvfp4_safetensors_moe(const std::filesystem::path& dir, const char* model_type, int experts) {
+inline void write_nvfp4_safetensors_moe(const std::filesystem::path& dir, const char* model_type, int experts,
+                                        bool corrupt_last = false) {
     constexpr int V = 16, H = 64, I = 64;
     std::mt19937_64 rng(7331);
     std::vector<std::pair<std::string, HostTensor>> tensors;
@@ -163,6 +165,8 @@ inline void write_nvfp4_safetensors_moe(const std::filesystem::path& dir, const 
             std::fill(packed.storage.begin(), packed.storage.end(), uint8_t{0x21});
             HostTensor scale({rows, cols / 16}, DType::F8_E4M3);
             std::fill(scale.storage.begin(), scale.storage.end(), uint8_t{0x38});
+            if (corrupt_last && e == experts - 1 && std::string_view(proj) == "down_proj")
+                scale.storage.back() = uint8_t{0x7f};
             HostTensor global({1}, DType::F32);
             global.data<float>()[0] = 0.5f;
             tensors.emplace_back(p + proj + ".weight_packed", std::move(packed));
@@ -245,6 +249,18 @@ void test_vulkan_moe_store() {
         std::string err;
         if (!model_io::parse_safetensors_model_raw(st_dir.dir.string(), 32, raw, &err, true))
             throw std::runtime_error("Composite safetensors map parse failed: " + err);
+        CpuWorkers workers(3);
+        TestTempDirectory bad_dir("fusionrt_bad_expert_scale");
+        write_nvfp4_safetensors_moe(bad_dir.dir, "qwen3_moe", 8, true);
+        std::string serial_error, parallel_error;
+        model_io::LoadedModelRaw bad_serial, bad_parallel, parallel;
+        if (model_io::parse_safetensors_model_raw(bad_dir.dir.string(), 32, bad_serial, &serial_error, true) ||
+            model_io::parse_safetensors_model_raw(bad_dir.dir.string(), 32, bad_parallel, &parallel_error, true, &workers) ||
+            serial_error != parallel_error || serial_error.find("Invalid unsigned E4M3") == std::string::npos)
+            throw std::runtime_error("Worker validation lost the invalid scale error: " + parallel_error);
+        if (!model_io::parse_safetensors_model_raw(st_dir.dir.string(), 32, parallel, &err, true, &workers) ||
+            !parallel.layers.at(0).expert_store)
+            throw std::runtime_error("Worker pool failed to load valid experts after rejection: " + err);
         const auto& l0 = raw.layers.at(0);
         if (!l0.expert_store || !l0.expert_store->has_encoded_planes() ||
             !l0.experts_gate_up.bytes().empty() || !l0.experts_up.bytes().empty() || !l0.experts_down.bytes().empty()) {

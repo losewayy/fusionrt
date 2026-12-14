@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -25,6 +26,7 @@ public:
         uint64_t ssm = 0, logits = 0, mtp = 0, qsa = 0;
         std::vector<TailRope> tail_rope;
         std::vector<uint8_t> payload;
+        bool optional = false;  // Writer hint only. Never serialized.
     };
     struct Entry {
         std::filesystem::path path;
@@ -33,6 +35,8 @@ public:
         uint64_t kv_page_bytes = 0;
         uint32_t page_count = 0, mtp_valid = 0, checkpoint_count = 0;
         uint64_t bytes = 0;
+        struct Endpoint { uint32_t tokens; uint64_t logits; };
+        std::array<Endpoint, 2> endpoints{};
     };
     using Pages = std::function<bool(const std::function<bool(std::span<const uint8_t>)>&)>;
     using ConsumePage = std::function<bool(std::span<const uint8_t>)>;

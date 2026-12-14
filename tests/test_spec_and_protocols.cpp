@@ -7,6 +7,7 @@
 #include "../src/models/cuda_ir.h"
 #include "../src/models/cuda_memory_budget.h"
 #include "../src/models/dflash2_selector.h"
+#include "../src/models/adaptive_draft.h"
 #include <sstream>
 #include "../src/models/multimodal_positions.h"
 #ifdef FUSIONRT_ENABLE_VULKAN
@@ -40,13 +41,60 @@ static void test_dflash2_candidate_conditioning() {
     const auto sample = select_dflash2_path(weights, {ids, unary, projected}, 0, 1.f, rng);
     const double p = 1.0 / (1.0 + std::exp(-2.0));
     const double conditioned = sample[0].id == 1 ? 1.0 - p : p;
+    if (std::abs(greedy[0].confidence - p) > 1e-6 || std::abs(greedy[1].confidence - p) > 1e-6 ||
+        std::abs(sample[0].confidence - p) > 1e-6)
+        throw std::runtime_error("DFlash 2 confidence must use the conditioned shortlist posterior");
     if (std::abs(sample[0].probabilities[0].first - p) > 1e-12 ||
         std::abs(sample[1].probabilities[0].first - conditioned) > 1e-12)
         throw std::runtime_error("DFlash 2 verification needs the sampled path's conditional probability");
 }
 
+static void test_adaptive_draft() {
+    std::array<DraftToken, 7> path{};
+    AdaptiveDraft auto_window(std::nullopt, true, 7);
+    for (int n = 0; n <= 7; ++n) {
+        for (auto& token : path) token.confidence = 1.f;
+        if (n < 7) path[n].confidence = 0.f;
+        const auto chosen = auto_window.proposals(path, 0.25f);
+        if (!AdaptiveDraft::bucket(chosen + 1) || (n % 2 == 1 && chosen != n))
+            throw std::runtime_error("Verify bucket did not follow cumulative prefix confidence");
+    }
+    for (int n = 0; n <= 7; ++n) {
+        const auto tail = std::span(path).first(static_cast<size_t>(n));
+        const int count = auto_window.proposals(tail, 0.f);
+        if (count > n || (n && !AdaptiveDraft::bucket(count + 1)) || (!n && count))
+            throw std::runtime_error("Verification exceeded the available draft tail");
+    }
+    for (auto& token : path) token.confidence = 0.77f;
+    const int cold = auto_window.proposals(path, 0.f);
+    if (auto_window.proposals(path, 0.95f) <= cold)
+        throw std::runtime_error("L1 hit rate did not affect the verification budget");
+    auto_window.observe(0);
+    if (std::abs(auto_window.mean_accepted() - 7.f / 3.f) > 1e-5f)
+        throw std::runtime_error("Expected an eight-round acceptance EWMA");
+    for (int i = 0; i < 8; ++i) auto_window.observe(7);
+    if (auto_window.proposals(path, 0.f) <= cold)
+        throw std::runtime_error("Sustained acceptance did not extend the window");
+    path[0].confidence = 0.f;
+    if (auto_window.proposals(path, 1.f) != 7 || auto_window.proposals(path, 0.f) != 1)
+        throw std::runtime_error("All-hot or cold-expert boundary failed");
+    AdaptiveDraft sampled(true, true, 7);
+    if (sampled.proposals(path, 0.f, true) != 7)
+        throw std::runtime_error("Sampled window must not depend on its own draws");
+    for (auto& token : path) token.confidence = 1.f;
+    if (sampled.proposals(path, 0.f, true) != 1 || sampled.proposals(path, 0.f, true) != 7)
+        throw std::runtime_error("Sampled window must use the preceding round");
+    auto_window.fallback();
+    for (auto fixed : {auto_window, AdaptiveDraft(false, true, 7), AdaptiveDraft(true, false, 7),
+                       AdaptiveDraft(std::nullopt, false, 7), AdaptiveDraft(true, true, 3)}) {
+        if (fixed.enabled() || fixed.proposals(path, 0.f) != 7)
+            throw std::runtime_error("Fixed or resident verification must keep all proposals");
+    }
+}
+
 void test_sampling_and_benchmark_gates() {
     test_dflash2_candidate_conditioning();
+    test_adaptive_draft();
     auto rejected = [](auto&& fn) {
         try { fn(); }
         catch (const std::invalid_argument&) { return true; }
@@ -1874,10 +1922,12 @@ void test_review_input_validation() {
     ServeSpeculation dflash2;
     dflash2.dflash2_checkpoint = "dflash2-dir";
     dflash2.draft_tokens = 7;
+    dflash2.adaptive_draft = false;
     const auto dflash2_text = dflash2.for_inputs({});
     const auto dflash2_image = dflash2.for_inputs({&image, 1});
     if (!dflash2.enabled() || std::string_view(dflash2.mode()) != "dflash2" ||
         dflash2_text.dflash2_checkpoint != "dflash2-dir" || dflash2_text.draft_tokens != 7 ||
+        dflash2_text.adaptive_draft != false || dflash2_image.adaptive_draft.has_value() ||
         !dflash2_image.dflash2_checkpoint.empty() || dflash2_image.inputs_embeds.data() != &image)
         throw std::runtime_error("Serve DFlash 2 must report mode and bypass image embeddings");
     speculative.draft_path.clear();
@@ -1940,6 +1990,86 @@ void test_cuda_graph_kv_headroom(CudaContext& ctx) {
     if (attempts != 2 || std::count(warnings.begin(), warnings.end(), '\n') != 2 ||
         warnings.find("intentional WDDM limit") == std::string::npos)
         throw std::runtime_error("WDDM capture denial must warn and retry at most once per turn");
+
+    // A long session spills in logical order. The following short session must
+    // not pin its last, large slab, and the archived bytes must still restore.
+    constexpr int n = 6;
+    pool.set_kv_host_budget_bytes((n + 1) * page);
+    pool.ensure(ctx, layers, table, kKvPageTokens + 1, n * kKvPageTokens);
+    std::array<uint8_t*, n> pointers{};
+    const auto fetch = [&] {
+        ctx.synchronize();
+        FUSIONRT_CUDA_CHECK(cudaMemcpy(pointers.data(), layers.front().pages, sizeof(pointers), cudaMemcpyDeviceToHost));
+    };
+    fetch();
+    for (int i = 0; i < n; ++i)
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(pointers[i], i + 1, page, ctx.stream()));
+    if (!pool.spill_table_to_host(ctx, table) || pool.pages() || pool.host_pages() != n)
+        throw std::runtime_error("Expected a fully archived KV session");
+    CudaKvPool::Table short_turn;
+    pool.ensure(ctx, layers, short_turn, 0, kKvPageTokens);
+    ctx.synchronize();
+    pool.release_unused_tail();
+    if (pool.reserved_bytes() != 2 * page || pool.pages() != 1)
+        throw std::runtime_error("Short turn pinned a released long-context slab");
+    pool.truncate(short_turn, 0);
+    pool.ensure(ctx, layers, table, n * kKvPageTokens, n * kKvPageTokens);
+    fetch();
+    std::vector<uint8_t> restored(page);
+    for (int i = 0; i < n; ++i) {
+        FUSIONRT_CUDA_CHECK(cudaMemcpy(restored.data(), pointers[i], page, cudaMemcpyDeviceToHost));
+        if (!std::ranges::all_of(restored, [i](uint8_t value) { return value == i + 1; }))
+            throw std::runtime_error("KV changed across tail release and restore");
+    }
+    // A shared short session beyond the long allocation keeps its address.
+    CudaKvPool::Table peer, branch;
+    pool.ensure(ctx, layers, peer, 0, kKvPageTokens);
+    uint8_t* peer_data = nullptr;
+    ctx.synchronize();
+    FUSIONRT_CUDA_CHECK(cudaMemcpy(&peer_data, layers.front().pages, sizeof(peer_data), cudaMemcpyDeviceToHost));
+    FUSIONRT_CUDA_CHECK(cudaMemsetAsync(peer_data, 42, page, ctx.stream()));
+    pool.fork(branch, peer, kKvPageTokens);
+    if (!pool.spill_table_to_host(ctx, table)) throw std::runtime_error("Cannot archive middle slab");
+    pool.ensure(ctx, layers, short_turn, 0, kKvPageTokens);
+    ctx.synchronize();
+    std::array owners{&table, &short_turn, &peer, &branch};
+    pool.release_empty_slabs(std::span(owners).first(3));
+    if (pool.reserved_bytes() != 7 * page) throw std::runtime_error("Renumbered without all KV owners");
+    pool.release_empty_slabs(owners);
+    if (pool.reserved_bytes() != 3 * page || pool.pages() != 2)
+        throw std::runtime_error("Idle interior KV slab was not released");
+    pool.truncate(peer, 0);
+    if (!pool.spill_table_to_host(ctx, branch)) throw std::runtime_error("Lost shared KV owner");
+    pool.ensure(ctx, layers, branch, kKvPageTokens, kKvPageTokens);
+    ctx.synchronize();
+    uint8_t* data = nullptr;
+    FUSIONRT_CUDA_CHECK(cudaMemcpy(&data, layers.front().pages, sizeof(data), cudaMemcpyDeviceToHost));
+    FUSIONRT_CUDA_CHECK(cudaMemcpy(restored.data(), data, page, cudaMemcpyDeviceToHost));
+    if (!std::ranges::all_of(restored, [](uint8_t value) { return value == 42; }))
+        throw std::runtime_error("Shared KV changed across interior release");
+    pool.truncate(branch, 0);
+    pool.truncate(short_turn, 0);
+    pool.truncate(table, 0);
+
+    CudaKvPool fresh;
+    CudaKvPool::Table imported;
+    int calls = 0;
+    const auto reclaim = [&](size_t target, bool failed) {
+        if (failed || target != 2 * page || fresh.reserved_bytes() != 0)
+            throw std::runtime_error("Disk import reclaimed KV space after allocation");
+        ++calls;
+    };
+    const auto read_pages = [&](const auto& accept) {
+        return calls == 1 && accept(restored) && accept(restored);
+    };
+    if (fresh.import_pages(ctx, layers, imported, 2 * kKvPageTokens,
+                           [&](const auto& accept) { (void)read_pages(accept); return false; }, reclaim) ||
+        fresh.pages() || calls != 1)
+        throw std::runtime_error("Failed disk import leaked KV pages");
+    if (!fresh.import_pages(ctx, layers, imported, 2 * kKvPageTokens, read_pages, reclaim) ||
+        calls != 1 || fresh.pages() != 2)
+        throw std::runtime_error("Disk retry reclaimed already available KV space");
+    fresh.truncate(imported, 0);
 }
 
 void test_cuda_failed_graph_recapture(CudaContext& ctx) {

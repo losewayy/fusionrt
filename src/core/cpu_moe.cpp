@@ -13,6 +13,7 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <mutex>
 #include <thread>
 #include <type_traits>
@@ -809,7 +810,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const float* input, float* output, CpuMoeMode mode, bool geglu, const float* gate_scale,
     const float* up_scale, const int32_t* expert_to_slot, const CpuMoePreparedWeights* prepared,
     CpuMoeTraffic* traffic, std::span<const int32_t> offloaded_slots,
-    const CpuMoeL2Slabs* l2_slabs, const CpuMoeMappedNvfp4& mapped) {
+    const CpuMoeL2Slabs* l2_slabs, const CpuMoeMappedNvfp4& mapped, std::span<float> rank_output) {
     auto activate = [&](float g, float u, [[maybe_unused]] int route) {
         if constexpr (ExpertOps) {
             const int expert = indices[route];
@@ -825,6 +826,11 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     scratch.offsets.resize(static_cast<size_t>(rows) + 1);
     const int hidden = static_cast<int>(down.desc.shape[1]);
     const int inter = static_cast<int>(down.desc.shape[2]);
+    if (!rank_output.empty() &&
+        (!mapped || !mapped.rows || !mapped.down_chunk || l2_slabs || !workers || workers->count() < 2 ||
+         rows < 2 || rows > 8 || top_k < 1 || top_k > 8 || hidden <= 0 || inter <= 0 || inter > 16384 ||
+         rank_output.size() != static_cast<size_t>(rows * top_k) * hidden))
+        throw std::invalid_argument("Invalid mapped MoE rank output");
     const bool use_l2 = l2_slabs && l2_slabs->slab_slots > 0 && l2_slabs->expert_to_l2_slot != nullptr;
     const bool packed = mapped ? mapped.up.empty() :
         use_l2 ? l2_slabs->up_slabs.empty() : up.bytes().empty();
@@ -1346,7 +1352,12 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
             return ca != cb ? ca > cb : a < b;
         });
         auto& dots = scratch.down_dots;
-        dots.resize(static_cast<size_t>(cold) * hidden);
+        if (rank_output.empty()) dots.resize(static_cast<size_t>(cold) * hidden);
+        // Each job owns a unique router position, even for repeated experts.
+        const auto projection = [&](int id) {
+            return rank_output.empty() ? dots.data() + static_cast<size_t>(id) * hidden
+                                       : rank_output.data() + static_cast<size_t>(jobs[id].row) * hidden;
+        };
         if (((mapped_batched && mapped.down_chunk && inter <= 16384) || block_nvfp4_batched) && num_tiles >= nw) {
             // Whole-expert lock-free path: each worker owns a full expert
             // (gate_up -> quantize -> down) in L1/L2 cache with zero spin-waits
@@ -1366,7 +1377,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                     float* out_ptrs[kMaxMappedTile];
                     for (int m = 0; m < count; ++m) {
                         xs[m] = scratch.activation_q8_small.data() + static_cast<size_t>(ids[m]) * inter_small_blocks;
-                        out_ptrs[m] = dots.data() + static_cast<size_t>(ids[m]) * hidden;
+                        out_ptrs[m] = projection(ids[m]);
                     }
                     if (block_nvfp4_batched && jobs[ids[0]].down != nullptr) {
                         block_dn_chunk(jobs[ids[0]].down, xs, inter, count, 0, hidden, out_ptrs);
@@ -1379,6 +1390,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                     }
                 }
             });
+            if (!rank_output.empty()) return cold;
             for (int token = 0; token < rows; ++token) {
                 auto* dst = output + static_cast<size_t>(token) * hidden;
                 std::fill_n(dst, hidden, 0.f);
@@ -1431,7 +1443,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                     float* out_ptrs[kMaxMappedTile];
                     for (int m = 0; m < count; ++m) {
                         xs[m] = scratch.activation_q8_small.data() + static_cast<size_t>(ids[m]) * inter_small_blocks;
-                        out_ptrs[m] = dots.data() + static_cast<size_t>(ids[m]) * hidden;
+                        out_ptrs[m] = projection(ids[m]);
                     }
                     const auto* d_blk = jobs[ids[0]].down;
                     while (cursor.load(std::memory_order_relaxed) < hidden) {
@@ -1455,7 +1467,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                     float* out_ptrs[kMaxMappedTile];
                     for (int m = 0; m < count; ++m) {
                         xs[m] = scratch.activation_q8_small.data() + static_cast<size_t>(ids[m]) * inter_small_blocks;
-                        out_ptrs[m] = dots.data() + static_cast<size_t>(ids[m]) * hidden;
+                        out_ptrs[m] = projection(ids[m]);
                     }
                     while (cursor.load(std::memory_order_relaxed) < hidden) {
                         const auto begin = cursor.fetch_add(down_grain, std::memory_order_relaxed);
@@ -1504,6 +1516,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                 }
             }
         });
+        if (!rank_output.empty()) return cold;
         for (int token = 0; token < rows; ++token) {
             auto* dst = output + static_cast<size_t>(token) * hidden;
             std::fill_n(dst, hidden, 0.f);
@@ -1634,15 +1647,15 @@ int cpu_moe_accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const float* input, float* output, CpuMoeMode mode, bool geglu, const float* gate_scale, const float* up_scale,
     const int32_t* expert_to_slot, const CpuMoePreparedWeights* prepared, CpuMoeTraffic* traffic,
     std::span<const int32_t> offloaded_slots, const CpuMoeL2Slabs* l2_slabs,
-    const CpuMoeMappedNvfp4& mapped) {
+    const CpuMoeMappedNvfp4& mapped, std::span<float> rank_output) {
     auto run = [&]<bool MappedSlots>() {
         if (geglu || gate_scale || up_scale)
             return accumulate_layer<true, MappedSlots>(workers, scratch, gate, up, down, indices, weights, first_cold,
                 host_first, rows, top_k, input, output, mode, geglu, gate_scale, up_scale, expert_to_slot, prepared,
-                traffic, offloaded_slots, l2_slabs, mapped);
+                traffic, offloaded_slots, l2_slabs, mapped, rank_output);
         return accumulate_layer<false, MappedSlots>(workers, scratch, gate, up, down, indices, weights, first_cold,
             host_first, rows, top_k, input, output, mode, false, nullptr, nullptr, expert_to_slot, prepared,
-            traffic, offloaded_slots, l2_slabs, mapped);
+            traffic, offloaded_slots, l2_slabs, mapped, rank_output);
     };
     return expert_to_slot ? run.template operator()<true>() : run.template operator()<false>();
 }

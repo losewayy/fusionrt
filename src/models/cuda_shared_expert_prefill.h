@@ -30,7 +30,7 @@ public:
 
     void start();
     void begin_chunk(bool has_next);
-    int prepare(const CudaSparseMoELayer&, cudaStream_t);
+    int prepare(const CudaSparseMoELayer&, cudaStream_t, std::span<const int32_t> device_routes = {});
     cuda_ops::MoeWindowBank bank(const CudaSparseMoELayer&, int index) const;
     void retire(const CudaSparseMoELayer&, int index, cudaStream_t);
     void finish();
@@ -66,7 +66,7 @@ private:
     void open_stream();
     void issue_uploads();
     void prefetch_mmap_loop();
-    void upload_layer(size_t job);
+    void upload_layer(size_t job, std::span<const uint8_t> selected = {});
     void stop_issuer();
 
     CudaContext& ctx_;

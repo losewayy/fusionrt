@@ -181,6 +181,7 @@ size_t CudaMoePool::regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_byt
     finish_async_step(ctx, ctx.stream(), true);
     drain_swaps(ctx.stream());
 
+    const size_t before_bytes = elastic_vram_bytes();
     constexpr size_t kKeepFreeBytes = size_t{544} << 20;
     (void)vmm_gate->ensure_cells(target_slots, kKeepFreeBytes);
     if (vmm_up) (void)vmm_up->ensure_cells(target_slots, kKeepFreeBytes);
@@ -197,8 +198,10 @@ size_t CudaMoePool::regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_byt
     }
 
     const int old_slots = l1_slots;
-    const size_t before_bytes = elastic_vram_bytes();
-    const auto added = arena.grow_l1_slots(actual_slots);
+    // Prepare against backed capacity. Keep the live map intact until the new
+    // weights are resident, including when packing or submitting an upload fails.
+    auto next = arena;
+    const auto added = next.grow_l1_slots(actual_slots);
     if (added.empty()) return 0;
 
     std::vector<ExpertUpload> uploads;
@@ -206,11 +209,13 @@ size_t CudaMoePool::regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_byt
     for (const auto& [slot, gid] : added) {
         const int pl = gid / E;
         const int e = gid % E;
-        if (pl >= 0 && static_cast<size_t>(pl) < layers.size() && layers[static_cast<size_t>(pl)].layer) {
-            append_readonly_upload(uploads, *layers[static_cast<size_t>(pl)].layer, e, slot);
-        }
+        if (pl < 0 || static_cast<size_t>(pl) >= layers.size() || !layers[pl].layer)
+            throw std::logic_error("Unknown layer during expert regrowth");
+        stage_readonly_upload(uploads, *layers[pl].layer, e, slot, actual_slots);
     }
     if (!uploads.empty()) readonly_cache->upload(uploads, ctx.stream(), ExpertUploadPhase::Restore);
+    FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    arena = std::move(next);
     sync_pool_slot_maps(*this, ctx, actual_slots);
     FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
 

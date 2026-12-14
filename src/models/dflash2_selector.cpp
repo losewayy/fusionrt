@@ -47,8 +47,10 @@ std::vector<DraftToken> select_dflash2_path(const DFlash2Weights& weights, DFlas
             return a.first < b.first;
         });
         if (temperature == 0) {
+            double mass = 0.0;
+            for (const auto& candidate : distribution) mass += std::exp(candidate.first - best->first);
             anchor = best->second;
-            result.push_back({anchor, {{1.0, anchor}}});
+            result.push_back({anchor, {{1.0, anchor}}, static_cast<float>(1.0 / mass)});
             continue;
         }
 
@@ -61,7 +63,7 @@ std::vector<DraftToken> select_dflash2_path(const DFlash2Weights& weights, DFlas
         for (auto& [probability, id] : distribution) probability /= total;
         anchor = Sampler::draw(distribution, rng);
         std::sort(distribution.begin(), distribution.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
-        result.push_back({anchor, std::move(distribution)});
+        result.push_back({anchor, std::move(distribution), static_cast<float>(1.0 / total)});
     }
     return result;
 }

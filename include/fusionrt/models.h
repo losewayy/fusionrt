@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 namespace fusionrt {
 
@@ -57,6 +58,7 @@ struct GenerationOptions {
     int prefix_anchor_tokens = 0;    // Pin a GDN checkpoint at this token offset if >0.
     std::shared_ptr<const SamDraftIndex> spec_corpus;
     std::string dflash2_checkpoint;   // Optional HF draft using this target's embedding and head.
+    std::optional<bool> adaptive_draft = std::nullopt;  // Opt in for greedy DFlash 2 on partially offloaded MoE.
 };
 
 // Cooperative inference: one prefill chunk or one decode step per call.
@@ -107,10 +109,10 @@ public:
     void init_synthetic(CudaContext& ctx, uint64_t seed = 42);
     bool load_gguf(CudaContext& ctx, const std::string& path, std::string* err = nullptr,
                    int max_seq_override = 0, bool own_weights = false, size_t attached_device_bytes = 0,
-                   size_t attached_resident_device_bytes = 0);
+                   size_t attached_resident_device_bytes = 0, bool speculative_graph = false);
     bool load_safetensors(CudaContext& ctx, const std::string& path, std::string* err = nullptr,
                           int max_seq_override = 0, size_t attached_device_bytes = 0,
-                          size_t attached_resident_device_bytes = 0);
+                          size_t attached_resident_device_bytes = 0, bool speculative_graph = false);
 
     void reset_kv_and_state(CudaContext& ctx);
     std::vector<float> forward_token_cuda(CudaContext& ctx, int32_t token_id, int pos,
@@ -143,7 +145,7 @@ public:
     DType cuda_kv_dtype() const;
     ModelMemory inspect_cuda(CudaContext& ctx);
     CudaPlacementReport preflight_cuda_gguf(CudaContext& ctx, const std::string& path, int context,
-                                           size_t attached_device_bytes, size_t pending_scratch_bytes);
+                                           size_t attached_device_bytes, size_t pending_scratch_bytes, bool speculative_graph = false);
     std::optional<CudaPlacementReport> cuda_placement() const;
     bool save_moe_fprof_cuda(const std::string& path) const;
     EvalPplResult eval_ppl_cuda(CudaContext& ctx, std::span<const int32_t> tokens,
