@@ -8,6 +8,43 @@
 #include "cuda_session.h"
 #include "cuda_weights.h"
 #include "draft_provider.h"
+
+#include <thread>
+
+namespace fusionrt::cuda_ops {
+cudaError_t load_qsa_module();
+cudaError_t load_gqa_module();
+cudaError_t load_gemv_module();
+cudaError_t load_q8_module();
+}
+
+namespace fusionrt {
+namespace {
+// Resolve the lazy CUDA modules while the loader is parsing weights.
+// No model data or work stream is shared. If the worker cannot run, CUDA
+// will resolve the same modules on first use as usual.
+std::jthread preload_prompt_modules(CudaContext& ctx) {
+    try {
+        return std::jthread([context = ctx.driver_context()](std::stop_token stop) {
+            try {
+                const CudaDeviceGuard device(context);
+                for (auto load : {cuda_ops::load_qsa_module, cuda_ops::load_gqa_module,
+                                  cuda_ops::load_gemv_module, cuda_ops::load_q8_module}) {
+                    if (stop.stop_requested()) break;
+                    if (load() != cudaSuccess) (void)cudaGetLastError();
+                }
+            } catch (...) {
+                // The calling thread still owns all mandatory CUDA operations.
+            }
+        });
+    } catch (const std::system_error&) {
+        return {};
+    } catch (const std::bad_alloc&) {
+        return {};
+    }
+}
+}  // namespace
+}  // namespace fusionrt
 #endif
 
 namespace fusionrt {
@@ -127,6 +164,7 @@ bool FusionModel::load_safetensors(CudaContext& ctx, const std::string& path, st
     settings.speculative_graph = speculative_graph;
     settings.attached_device_bytes = attached_device_bytes;
     settings.attached_resident_device_bytes = attached_resident_device_bytes;
+    const auto modules = preload_prompt_modules(ctx);
     const bool loaded = weights_->load_safetensors(ctx, path, err, context, settings,
                                       load_hooks(*sessions_, *executor_, [&] { bind_cuda_context(ctx); }));
     if (loaded) sessions_->identify_kv_model(std::filesystem::path(

@@ -1545,4 +1545,9 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
     else throw std::invalid_argument("QSA paged GQA unsupported KV dtype");
 }
 
+cudaError_t load_qsa_module() {
+    cudaFuncAttributes attr{};
+    return cudaFuncGetAttributes(&attr, k_qsa_pool<true, false>);
+}
+
 }  // namespace fusionrt::cuda_ops

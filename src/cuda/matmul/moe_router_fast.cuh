@@ -18,5 +18,8 @@ bool try_fast_moe_router_f32(
     bool norm_topk, const float* selection_bias, bool sigmoid_router,
     float scale, const float* down_scale, cudaStream_t stream);
 
+// Also accepts consecutive full tiles whose router choices are independent.
+decltype(try_fast_moe_router_f32) try_grouped_moe_router_f32;
+
 }  // namespace fusionrt::cuda_ops
 #endif

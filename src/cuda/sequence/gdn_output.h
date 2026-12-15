@@ -24,6 +24,10 @@ void fused_gated_deltanet_step(
     float eps, float q_scale, cudaStream_t stream, float* scratch, bool tiled_value_heads,
     int conv_kernel, bool bf16_state, bool sigmoid_output_gate);
 
+// A grouped prompt keeps the same recurrence boundary as a series of
+// short calls. Zero workspace indicates that the caller must stay tiled.
+size_t gdn_grouped_scratch_floats(int rows, int step, int nk, int nv, int dk, int dv);
+
 int fused_gated_deltanet_prefill(
     const float* qkv_proj, int qkv_stride, const float* z, int z_stride,
     const float* a, int a_stride, const float* b, int b_stride,
@@ -31,6 +35,7 @@ int fused_gated_deltanet_prefill(
     const float* norm_w, float* conv_state, float* ssm_state, GdnOutput out,
     int M, int num_k_heads, int num_v_heads, int dk, int dv,
     float eps, float q_scale, cudaStream_t stream, float* scratch, size_t scratch_floats,
-    bool tiled_value_heads, int conv_kernel, int sm_count, bool bf16_state, bool sigmoid_output_gate);
+    bool tiled_value_heads, int conv_kernel, int sm_count, bool bf16_state, bool sigmoid_output_gate,
+    int recurrence_rows = 0);
 
 }  // namespace fusionrt::cuda_ops

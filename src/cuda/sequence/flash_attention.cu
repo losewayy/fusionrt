@@ -1230,4 +1230,9 @@ int try_gqa_prefill_hd512_f16_split(CudaContext& ctx, const float* q, int q_stri
     return kWideF16Splits;
 }
 
+cudaError_t load_gqa_module() {
+    cudaFuncAttributes attr{};
+    return cudaFuncGetAttributes(&attr, k_gqa_prefill_online<256, 4, KvQ4, false, false>);
+}
+
 }  // namespace fusionrt::cuda_ops

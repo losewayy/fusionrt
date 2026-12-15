@@ -1,4 +1,5 @@
 constexpr int kGdnChunk = 16;
+constexpr int kGdnPromptStep = kGdnChunk / 2;
 constexpr int kGdnTriangle = kGdnChunk * (kGdnChunk + 1) / 2;
 constexpr int kGdnCoeffStride = 2 * kGdnTriangle + 2 * kGdnChunk;
 constexpr int kGdnStateTile = 16;
@@ -226,7 +227,7 @@ __device__ __forceinline__ int gdn_key_head(int vh, int nk, int nv, bool tiled) 
 
 // S[t] = D[t] S_prev + sum_j exp(logD[t] - logD[j]) k[j]^T delta[j].
 // Substitution into the delta rule yields a unit lower-triangular system.
-template <int DK>
+template <int DK, int Step = kGdnChunk>
 __global__ void k_gdn_chunk_coefficients(
     const uint2* __restrict__ qk,
     const float* __restrict__ a, int a_stride, const float* __restrict__ b, int b_stride,
@@ -242,8 +243,8 @@ __global__ void k_gdn_chunk_coefficients(
     __shared__ GdnBf16Matrix<C, DK> keys;
     __shared__ float lower[C][C + 1], decay[C], rate[C];
     __shared__ bool direct_decays;
-    const int vh = blockIdx.x, kh = gdn_key_head(vh, nk, nv, tiled_value_heads), base = blockIdx.y * C;
-    const int count = min(C, M - base);
+    const int vh = blockIdx.x, kh = gdn_key_head(vh, nk, nv, tiled_value_heads), base = blockIdx.y * Step;
+    const int count = min(Step, M - base);
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const int key_base = warp * 8;
     const int row = lane / 4, word = lane % 4;
@@ -290,8 +291,9 @@ __global__ void k_gdn_chunk_coefficients(
     float4 kk = {}, qk_dot = {};
     for (int i = tid; i < C * (DK / 2); i += blockDim.x) {
         const int t = i / (DK / 2), col = 2 * (i % (DK / 2));
-        keys.store(t, col, k[i]);
-        scratch.queries.store(t, col, q[i]);
+        // Each short group still sees a zero-padded 16-row MMA tile.
+        keys.store(t, col, t < Step ? k[i] : uint2{});
+        scratch.queries.store(t, col, t < Step ? q[i] : uint2{});
     }
     __syncthreads();
     if (active) {
@@ -343,7 +345,7 @@ __global__ void k_gdn_chunk_coefficients(
     }
 }
 
-template <int DK, int V, int Threads = kGdnStateThreads>
+template <int DK, int V, int Threads = kGdnStateThreads, int Step = kGdnChunk>
 __global__
 #if __CUDACC_VER_MAJOR__ >= 13 && __CUDA_ARCH__ == 1200
 __maxnreg__(DK == 128 && V == 32 ? 96 : 80)
@@ -392,9 +394,9 @@ void k_gdn_chunkwise_ssm(
     }
     bool has_state = __syncthreads_or(nonzero);
 
-    for (int base = 0; base < M; base += C) {
-        const int count = min(C, M - base);
-        const unsigned* coeff = coefficients + (static_cast<int64_t>(base / C) * nv + vh) * kGdnCoeffStride;
+    for (int base = 0; base < M; base += Step) {
+        const int count = min(Step, M - base);
+        const unsigned* coeff = coefficients + (static_cast<int64_t>(base / Step) * nv + vh) * kGdnCoeffStride;
         const unsigned* attention = coeff + kGdnTriangle;
         const uint2* q = queries + static_cast<int64_t>(base) * (DK / 2);
         const uint2* k = packed_keys + static_cast<int64_t>(base) * (DK / 2);
@@ -407,9 +409,9 @@ void k_gdn_chunkwise_ssm(
         }
         for (int i = tid; i < C * (DK / 2); i += Threads) {
             const int r = i / (DK / 2), c = 2 * (i % (DK / 2));
-            keys.store(r, c, k[i]);
+            keys.store(r, c, r < Step ? k[i] : uint2{});
             // Each projection warp reads the same Q tile for its own V columns.
-            if (has_state) queries_shared.store(r, c, q[i]);
+            if (has_state) queries_shared.store(r, c, r < Step ? q[i] : uint2{});
         }
         if (has_state) {
             #pragma unroll
@@ -509,8 +511,20 @@ void k_gdn_chunkwise_ssm(
                     gdn_shared_b(weighted, 0, v_tile, lane), carry);
             state[tile] = carry;
         }
-        if (base + C < M) __syncthreads();
-        has_state = true;
+        if constexpr (Step == kGdnChunk) {
+            if (base + Step < M) __syncthreads();
+            has_state = true;
+        } else if (base + Step < M) {
+            // Match the previous per-tile prologue even for a state that
+            // completely decayed to zero. This also fences shared storage.
+            bool active = false;
+            #pragma unroll
+            for (int tile = 0; tile < DK / StateRows; ++tile) {
+                const auto v = state[tile];
+                active |= v.x != 0.f || v.y != 0.f || v.z != 0.f || v.w != 0.f;
+            }
+            has_state = __syncthreads_or(active);
+        }
     }
     #pragma unroll
     for (int tile = 0; tile < DK / StateRows; ++tile) {

@@ -12,6 +12,57 @@
 namespace fusionrt::test {
 
 #ifdef FUSIONRT_ENABLE_CUDA
+// Compare complete prompt groups against successive calls with the original
+// recurrence boundaries. Check the stored state as well as the packed sink.
+static void test_gdn_prompt_chunks(CudaContext& ctx) {
+    auto& arena = ctx.scratch_arena();
+    auto frame = arena.scoped_rewind();
+    constexpr int nk = 2, nv = 4, dim = 128, rows = 256;
+    constexpr int channels = (2 * nk + nv) * dim, width = nv * dim;
+    std::mt19937_64 rng(731);
+    auto qkv = ctx.upload(rand_f32({rows, channels}, rng, 0.25f), false);
+    auto z = ctx.upload(rand_f32({rows, width}, rng, 0.25f), false);
+    auto a = ctx.upload(rand_f32({rows, nv}, rng, 0.1f), false);
+    auto b = ctx.upload(rand_f32({rows, nv}, rng, 0.1f), false);
+    auto conv = ctx.upload(rand_f32({channels, 4}, rng, 0.2f), false);
+    auto log_a = ctx.upload(rand_f32({nv}, rng, 0.15f), false);
+    auto bias = ctx.upload(rand_f32({nv}, rng, 0.1f), false);
+    auto norm = ctx.upload(rand_f32({dim}, rng, 0.5f), false);
+    const auto history = rand_f32({channels, 3}, rng, 0.15f);
+    const auto state = rand_f32({nv, dim, dim}, rng, 0.1f);
+    const auto run = [&](int length, int batch, int recurrence) {
+        auto release = arena.scoped_rewind();
+        auto h = ctx.upload(history, false);
+        auto s = ctx.upload(state, false);
+        auto y = arena.alloc_tensor({length, width}, DType::Q8_1);
+        const size_t size = recurrence
+            ? cuda_ops::gdn_grouped_scratch_floats(batch, recurrence, nk, nv, dim, dim)
+            : cuda_ops::gated_deltanet_prefill_scratch_floats(batch, nk, nv, dim, dim);
+        auto work = arena.alloc_tensor({static_cast<int64_t>(size)}, DType::F32);
+        for (int r = 0; r < length; r += batch) {
+            cuda_ops::fused_gated_deltanet_prefill(
+                qkv.ptr<float>() + r * channels, channels, z.ptr<float>() + r * width, width,
+                a.ptr<float>() + r * nv, nv, b.ptr<float>() + r * nv, nv,
+                conv.ptr<float>(), nullptr, log_a.ptr<float>(), bias.ptr<float>(), norm.ptr<float>(),
+                h.ptr<float>(), s.ptr<float>(), {.q8_1 = y.ptr<BlockQ8_1>() + r * (width / 32)},
+                batch, nk, nv, dim, dim, 1e-6f, 1.f / std::sqrt(float(dim)), ctx.stream(),
+                work.ptr<float>(), size, true, 4, 0, false, false, recurrence);
+        }
+        return std::array{ctx.download(y), ctx.download(h), ctx.download(s)};
+    };
+    for (const auto& [length, batch, recurrence] : {std::array{128, 8, 8}, std::array{256, 128, 0}}) {
+        const auto reference = run(length, batch, 0);
+        const auto actual = run(length, length, recurrence);
+        for (size_t i = 0; i < actual.size(); ++i) {
+            const auto& x = reference[i].storage;
+            const auto& y = actual[i].storage;
+            if (x.size() != y.size() || std::memcmp(x.data(), y.data(), x.size()) != 0)
+                throw std::runtime_error("GDN prompt output/history/state differs for rows=" +
+                                         std::to_string(length) + ", buffer=" + std::to_string(i));
+        }
+    }
+}
+
 void test_cuda_fused_rmsnorm_linear(CudaContext& ctx) {
     std::cout << "[2/7] Testing CUDA Fused Pre-Norm + Linear (F32, Q8_0, Q4_0)...\n";
     std::mt19937_64 rng(202);
@@ -172,6 +223,8 @@ void test_cuda_step1_fast_paths(CudaContext& ctx) {
         HostTensor hycb = ctx.download(dycb);
         expect_close(std::vector<float>(hycb.data<float>(), hycb.data<float>() + MP * N), refp, 0.15, 0.02, "CUDA cuBLAS prefill M=32 Q8_A");
     }
+
+    test_gdn_prompt_chunks(ctx);
 
     // Cover both short prefill fallbacks and the chunked path under racecheck.
     for (const auto& [M, nk, nv, dk, dv] : {std::array{2, 4, 4, 128, 128},

@@ -268,6 +268,7 @@ inline void run(CudaContext& ctx) {
     geometry(ctx, 256, 192, 3, 5);
     geometry(ctx, 512, 256, 8, 8);
     geometry(ctx, 320, 192, 8, 8, true);
+    geometry(ctx, 2048, 512, 8, 8, true);
     prompt_groups(ctx);
 }
 

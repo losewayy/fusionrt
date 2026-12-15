@@ -3,6 +3,8 @@
 #include "cuda_executor.h"
 #include "cuda_ranked_moe.h"
 #include "expert_store.h"
+#include "../cuda/epilogue/gated_residual.h"
+#include "../cuda/matmul/moe_router_fast.cuh"
 #include "../cuda/matmul/moe_window_mmq.h"
 
 #include <algorithm>
@@ -11,6 +13,47 @@
 #include <system_error>
 
 namespace fusionrt {
+namespace {
+bool try_grouped_shared_expert(CudaContext& ctx, const CudaSparseMoELayer& layer,
+                               const Tensor& input, Tensor& output, int rows) {
+    const int h = layer.cfg.hidden_size, width = layer.cfg.shared_intermediate_size;
+    const auto& gu = layer.shared_gate_up_w;
+    const auto& dn = layer.shared_down_w;
+    const auto& gate = layer.shared_gate_w;
+    if (!ctx.aux_stream() || CudaPromptGroup::tile != 8 || rows % 8 || qwen4_prefill::short_rows(8) ||
+        h != 2048 || width != 512 || !gu.data || !dn.data || gu.hadamard_block || dn.hadamard_block ||
+        gu.dtype != DType::Q4_A || dn.dtype != DType::Q4_A || (gate.data && gate.dtype != DType::F32) ||
+        ((reinterpret_cast<uintptr_t>(gu.data) | reinterpret_cast<uintptr_t>(dn.data) |
+          reinterpret_cast<uintptr_t>(gate.data) | reinterpret_cast<uintptr_t>(input.data)) & 15u)) return false;
+
+    auto& arena = ctx.scratch_arena();
+    const auto stream = ctx.stream();
+    const size_t quant_bytes = static_cast<size_t>(rows) * row_nbytes(DType::Q8_1, h);
+    const size_t work_bytes = static_cast<size_t>(rows) * (h + 3 * width + 1) * sizeof(float);
+    if (arena.capacity() - arena.used() < quant_bytes + work_bytes + 5 * 256) return false;
+    output = cuda_scratch(ctx, {rows, h});
+    auto release = arena.scoped_rewind();
+    auto* q = arena.alloc(quant_bytes);
+    auto values = cuda_scratch(ctx, {rows, 2 * width});
+    auto act = cuda_scratch(ctx, {rows, width});
+    // A grouped projection already precedes the auxiliary fork. Keep that
+    // order on one stream and reuse the Q8_1 workspace for both GEMVs.
+    cuda_ops::quantize_x_q8_1(input.ptr<float>(), nullptr, nullptr, nullptr, q, rows, h, 0.f, stream);
+    cuda_ops::shared_q4a_groups8(q, gu.ptr(), values.ptr<float>(), rows, 2 * width, h, stream);
+    cuda_ops::swiglu_interleaved_f32(values.ptr<float>(), act.ptr<float>(), rows, width, stream);
+    Tensor gates;
+    if (gate.data) {
+        gates = cuda_scratch(ctx, {rows});
+        cuda_ops::shared_gate_groups8(input.ptr<float>(), gate.ptr<float>(), gates.ptr<float>(), rows, h, stream);
+    }
+    cuda_ops::quantize_x_q8_1(act.ptr<float>(), nullptr, nullptr, nullptr, q, rows, width, 0.f, stream);
+    cuda_ops::shared_q4a_groups8(q, dn.ptr(), output.ptr<float>(), rows, h, width, stream);
+    if (gate.data)
+        cuda_ops::apply_row_sigmoid_gate_f32(output.ptr<float>(), gates.ptr<float>(), rows, h, stream);
+    FUSIONRT_CUDA_CHECK(cudaPeekAtLastError());
+    return true;
+}
+}  // namespace
 
 // Adjacent full tiles use the same single-term activation encoding. Pair
 // their expert projections, leaving the router, shared path and partial
@@ -174,13 +217,26 @@ void CudaPromptGroup::forward(CudaContext& ctx, const CudaSparseMoELayer& layer,
     };
     const auto input = layer.norm_w.data ? normalized(layer.norm_w) : x;
     const auto router = layer.router_scale.data ? normalized(layer.router_scale) : input;
-    auto logits = cuda_scratch(ctx, {tile, cfg.num_experts});
     auto ids = cuda_scratch(ctx, {rows_, k}, DType::I32);
     auto weights = cuda_scratch(ctx, {rows_, k});
-    for (int row = 0; row < rows_; row += tile) {
-        auto id = ids.slice_dim0(row, tile);
-        auto w = weights.slice_dim0(row, tile);
-        moe_detail::route_moe(ctx, layer, router.slice_dim0(row, tile), logits, id, w, tile, 0.f);
+    {
+        auto release = arena.scoped_rewind();
+        const bool pack = tile == 8 && !qwen4_prefill::short_rows(tile) &&
+            (cfg.expert_groups <= 1 || cfg.expert_groups_used >= cfg.expert_groups) &&
+            arena.capacity() - arena.used() >= static_cast<size_t>(rows_) * cfg.num_experts * sizeof(float) + 256;
+        auto logits = cuda_scratch(ctx, {pack ? rows_ : tile, cfg.num_experts});
+        const bool done = pack && cuda_ops::try_grouped_moe_router_f32(
+            router.ptr<float>(), layer.router_w.ptr(), layer.router_w.dtype, logits.ptr<float>(),
+            ids.ptr<int32_t>(), weights.ptr<float>(), rows_, cfg.num_experts, h, k, cfg.norm_topk_prob,
+            layer.router_bias.ptr<float>(), cfg.sigmoid_router, cfg.expert_weights_scale, layer.down_scale.ptr<float>(), stream);
+        if (!done) {
+            auto slice = logits.slice_dim0(0, tile);
+            for (int row = 0; row < rows_; row += tile) {
+                auto id = ids.slice_dim0(row, tile);
+                auto w = weights.slice_dim0(row, tile);
+                moe_detail::route_moe(ctx, layer, router.slice_dim0(row, tile), slice, id, w, tile, 0.f);
+            }
+        }
     }
 
     // All transfers use the context stream. Its next input-ready event comes
@@ -213,7 +269,15 @@ void CudaPromptGroup::forward(CudaContext& ctx, const CudaSparseMoELayer& layer,
         part.plan = *plan;
         // The first plan addresses the full contiguous router packet. A
         // packed pair reuses one weight read without changing either dot.
-        if (!row) grouped = plan->project_group(arena, input.ptr<float>(), rows_, stream);
+        if (!row) {
+            grouped = plan->project_group(arena, input.ptr<float>(), rows_, stream);
+            if (grouped && (!cfg.has_shared_expert ||
+                            try_grouped_shared_expert(ctx, layer, input, part.shared, rows_))) {
+                part.plan.rows = rows_;
+                part.resident = grouped;
+                break;
+            }
+        }
         const bool aux = cfg.has_shared_expert && !qwen4_prefill::short_rows(tile) &&
             moe_detail::launch_shared_expert_async(ctx, layer, in, part.shared, tile, stream, ctx.aux_stream());
         part.resident = grouped ? grouped + row * k * h : plan->project(arena, in.ptr<float>(), stream);
@@ -247,10 +311,11 @@ void CudaPromptGroup::forward(CudaContext& ctx, const CudaSparseMoELayer& layer,
         cold = static_cast<float*>(arena.alloc(bytes));
         if (misses) FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(cold, ranks, bytes, cudaMemcpyHostToDevice, stream));
     }
-    for (int row = 0; row < rows_; row += tile) {
+    for (int row = 0; row < rows_;) {
         const auto& part = parts[row / tile];
         part.plan.merge(part.resident, cold + row * k * h, part.shared.data ? part.shared.ptr<float>() : nullptr,
                         !layer.router_scale.data && layer.norm_w.data, x.ptr<float>() + row * h, stream);
+        row += part.plan.rows;
     }
     std::copy_n(indices, routes, routes_.data() + layers_done_ * routes);
     ++layers_done_;

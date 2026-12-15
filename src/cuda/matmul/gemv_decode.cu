@@ -731,35 +731,39 @@ __global__ void k_gemv_batched_q8_1_indexed(const uint4* __restrict__ x, const W
     }
 }
 
-// Exact DP4A lane chains for K=2048, using the tensor cores only for
-// the 32-element integer dots. One CTA covers 16 outputs and up to 8 tokens.
-__global__ void k_q4a_verify_2048(const BlockQ8_1* __restrict__ x,
-                                  const uint4* __restrict__ weights,
-                                  float* __restrict__ y, int M, int N) {
-    constexpr int groups = 2 * 32; // Two K groups per original DP4A lane.
+// Match the original DP4A lane chains. Tensor cores only compute the
+// integer dots; the order of all FP32 additions stays unchanged.
+template<int K>
+__global__ void k_q4a_verify(const BlockQ8_1* __restrict__ x,
+                             const uint4* __restrict__ weights,
+                             float* __restrict__ y, int M, int N) {
+    static_assert(K == 2048 || K == 4096);
+    constexpr int groups = K / 32;
+    constexpr int warps = K / 256;
+    constexpr int chains = 32 / warps;
     constexpr int chunks = (groups / 8) * sizeof(BlockQ4_A) / sizeof(uint4);
     __shared__ uint4 tile[16][chunks + 1];
-    __shared__ float partial[8][128];
+    __shared__ float partial[warps][128];
     const int tid = threadIdx.x, lane = tid & 31, sub = tid >> 5;
     const int base = blockIdx.x * 16;
-    for (int i = tid; i < 16 * chunks; i += 256)
+    for (int i = tid; i < 16 * chunks; i += 32 * warps)
         mmq_copy_async<16>(&tile[i / chunks][i % chunks], weights + static_cast<int64_t>(base) * chunks + i);
     asm volatile("cp.async.commit_group;" ::: "memory");
     const int g = lane >> 2, word = lane & 3;
     const int token = min(g, M - 1);
     const int t0 = min(2 * word, M - 1), t1 = min(2 * word + 1, M - 1);
-    float4 v[4] = {};
+    float4 v[chains] = {};
     asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
 
-    // Warp sub owns original lanes sub + {0,8,16,24}. Each such lane
-    // adds groups b, b+32 in that order, with the original affine correction.
+    // Each warp covers eight blocks of 32 coefficients. Group b and b+32
+    // always belong to the same original lane and hence the same chain.
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const int b = i * 8 + sub;
-        const auto& a = reinterpret_cast<const BlockQ4_A*>(tile[g])[i];
-        const auto& c = reinterpret_cast<const BlockQ4_A*>(tile[g + 8])[i];
-        const unsigned q0 = a.qs[sub * 4 + word], q1 = c.qs[sub * 4 + word];
+        const int b = i * warps + sub;
+        const auto& a = reinterpret_cast<const BlockQ4_A*>(tile[g])[b / 8];
+        const auto& c = reinterpret_cast<const BlockQ4_A*>(tile[g + 8])[b / 8];
+        const unsigned q0 = a.qs[(sub & 7) * 4 + word], q1 = c.qs[(sub & 7) * 4 + word];
         const auto& act = x[token * groups + b];
         int4 dot;
         constexpr unsigned mask = 0x0f0f0f0fu;
@@ -768,30 +772,91 @@ __global__ void k_q4a_verify_2048(const BlockQ8_1* __restrict__ x,
             : "=r"(dot.x), "=r"(dot.y), "=r"(dot.z), "=r"(dot.w)
             : "r"(q0 & mask), "r"(q1 & mask), "r"((q0 >> 4) & mask), "r"((q1 >> 4) & mask),
               "r"(act.qs[word]), "r"(act.qs[word + 4]), "r"(0));
-        const float d0 = half_bits_to_f32(a.d[sub]), d1 = half_bits_to_f32(c.d[sub]);
+        const float d0 = half_bits_to_f32(a.d[sub & 7]), d1 = half_bits_to_f32(c.d[sub & 7]);
         const auto& x0 = x[t0 * groups + b];
         const auto& x1 = x[t1 * groups + b];
-        auto& acc = v[i & 3];
+        auto& acc = v[i % chains];
         acc.x += d0 * (x0.d * dot.x - 8.f * x0.s_all);
         acc.y += d0 * (x1.d * dot.y - 8.f * x1.s_all);
         acc.z += d1 * (x0.d * dot.z - 8.f * x0.s_all);
         acc.w += d1 * (x1.d * dot.w - 8.f * x1.s_all);
     }
-    // Recreate shfl_down 16,8 within one lane; 4,2,1 across warps.
-    auto first = [](float a, float b, float c, float d) {
-        return __fadd_rn(__fadd_rn(a, c), __fadd_rn(b, d));
-    };
-    partial[sub][lane]      = first(v[0].x, v[1].x, v[2].x, v[3].x);
-    partial[sub][lane + 32] = first(v[0].y, v[1].y, v[2].y, v[3].y);
-    partial[sub][lane + 64] = first(v[0].z, v[1].z, v[2].z, v[3].z);
-    partial[sub][lane + 96] = first(v[0].w, v[1].w, v[2].w, v[3].w);
+    // Fold the high offsets locally and the remaining offsets across warps.
+    #pragma unroll
+    for (int step = chains / 2; step; step /= 2) {
+        #pragma unroll
+        for (int j = 0; j < step; ++j) {
+            v[j].x = __fadd_rn(v[j].x, v[j + step].x);
+            v[j].y = __fadd_rn(v[j].y, v[j + step].y);
+            v[j].z = __fadd_rn(v[j].z, v[j + step].z);
+            v[j].w = __fadd_rn(v[j].w, v[j + step].w);
+        }
+    }
+    partial[sub][lane]      = v[0].x;
+    partial[sub][lane + 32] = v[0].y;
+    partial[sub][lane + 64] = v[0].z;
+    partial[sub][lane + 96] = v[0].w;
     __syncthreads();
     if (tid >= 128) return;
     const int m = word * 2 + (sub & 1);
     if (m >= M) return;
-    const float even = first(partial[0][tid], partial[2][tid], partial[4][tid], partial[6][tid]);
-    const float odd  = first(partial[1][tid], partial[3][tid], partial[5][tid], partial[7][tid]);
-    y[static_cast<int64_t>(m) * N + base + g + (sub >> 1) * 8] = __fadd_rn(even, odd);
+    float sums[warps / 2];
+    #pragma unroll
+    for (int j = 0; j < warps / 2; ++j)
+        sums[j] = __fadd_rn(partial[j][tid], partial[j + warps / 2][tid]);
+    #pragma unroll
+    for (int step = warps / 4; step; step /= 2) {
+        #pragma unroll
+        for (int j = 0; j < step; ++j) sums[j] = __fadd_rn(sums[j], sums[j + step]);
+    }
+    y[static_cast<int64_t>(m) * N + base + g + (sub >> 1) * 8] = sums[0];
+}
+
+// Each four-lane team owns one original K lane. Distribute its integer
+// products for four tokens, then reduce-scatter before FP scaling.
+template<int Tiles>
+__global__ void k_hc_verify_q8(const BlockQ8_1* __restrict__ x, const BlockQ8_A* __restrict__ w,
+                        float* __restrict__ y, int M, int N) {
+    __shared__ float partial[4 * Tiles][32];
+    const int col = blockIdx.x;
+    const int lane = threadIdx.x >> 2, part = threadIdx.x & 3;
+    const int m = min(part, M - 1);
+    float sums[Tiles] = {};
+    #pragma unroll 2
+    for (int i = 0; i < 8; ++i) {
+        const int g = lane + 32 * i;
+        const auto& block = w[col * 32 + g / 8];
+        const int2 q = __ldg(reinterpret_cast<const int2*>(block.qs) + (g & 7) * 4 + part);
+        const float scale = half_bits_to_f32(block.d[g & 7]);
+        #pragma unroll
+        for (int t = 0; t < Tiles; ++t) {
+            int d[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int row = min(t * 4 + j, M - 1);
+                const auto& a = x[row * 256 + g];
+                const int2 p = __ldg(reinterpret_cast<const int2*>(a.qs) + part);
+                d[j] = __dp4a(q.y, p.y, __dp4a(q.x, p.x, 0));
+            }
+            // Keep the token whose low bit equals ours, exchange the other.
+            const int lo = (part & 1) ? d[1] : d[0];
+            const int hi = (part & 1) ? d[3] : d[2];
+            const int al = lo + __shfl_xor_sync(0xffffffffu, (part & 1) ? d[0] : d[1], 1);
+            const int ah = hi + __shfl_xor_sync(0xffffffffu, (part & 1) ? d[2] : d[3], 1);
+            const int dot = ((part & 2) ? ah : al) +
+                __shfl_xor_sync(0xffffffffu, (part & 2) ? al : ah, 2);
+            sums[t] += scale * x[min(t * 4 + m, M - 1) * 256 + g].d * dot;
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < Tiles; ++t) partial[4 * t + part][lane] = sums[t];
+    __syncthreads();
+    #pragma unroll
+    for (int t = 0; t < Tiles; ++t) {
+        const int row = 4 * t + threadIdx.x / 32;
+        const float value = warp_reduce_sum(partial[row][threadIdx.x % 32]);
+        if (threadIdx.x % 32 == 0 && row < M) y[row * N + col] = value;
+    }
 }
 
 template<class W>
@@ -1222,15 +1287,28 @@ bool gemv_batched_q8_1(const void* x, const void* w, DType dtype, float* y, int 
     if (!x || !w || !y || M <= 0 || M > 8 || N <= 0 || K <= 0 || K % 32 != 0 ||
         ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15) != 0) return false;
     if (K % 256 != 0 && dtype != DType::Q4_0 && dtype != DType::Q8_0) return false;
-    // Only two complete groups per DP4A lane, at least half of an MMA
-    // token tile, and enough output tiles to amortize the shared staging.
-    constexpr int min_tiles = 256;
-    if (dtype == DType::Q4_A && K == 2048 && M >= 4 && N >= 16 * min_tiles && N % 16 == 0 &&
-        !cache_activations && geometry.rows_per_warp == 1) {
-        used_mma = true;
-        k_q4a_verify_2048<<<N / 16, 256, 0, stream>>>(
-            static_cast<const BlockQ8_1*>(x), static_cast<const uint4*>(w), y, M, N);
-        return true;
+    if (!cache_activations && geometry.rows_per_warp == 1 && M >= 4) {
+        const auto* in = static_cast<const BlockQ8_1*>(x);
+        // Enough output tiles to amortize staging the weights in shared memory.
+        if (dtype == DType::Q4_A && N % 16 == 0) {
+            const auto* weights = static_cast<const uint4*>(w);
+            if (K == 2048 && N >= 16 * 256) {
+                k_q4a_verify<2048><<<N / 16, 256, 0, stream>>>(in, weights, y, M, N);
+                used_mma = true;
+                return true;
+            }
+            if (K == 4096 && N == 2048) {
+                k_q4a_verify<4096><<<N / 16, 512, 0, stream>>>(in, weights, y, M, N);
+                used_mma = true;
+                return true;
+            }
+        }
+        if (dtype == DType::Q8_A && K == 8192 && N == 260) {
+            const auto* weights = static_cast<const BlockQ8_A*>(w);
+            if (M == 4) k_hc_verify_q8<1><<<N, 128, 0, stream>>>(in, weights, y, M, N);
+            else k_hc_verify_q8<2><<<N, 128, 0, stream>>>(in, weights, y, M, N);
+            return true;
+        }
     }
     auto launch = [&]<class W>() {
         launch_batched_q8_1<W>(x, w, y, M, N, K, stream, geometry, cache_activations);
@@ -1619,6 +1697,15 @@ void hc_up_pre_gated_mean_q8_a(const float* lo_silu, const float* xn, const void
         lo_silu, xn, static_cast<const BlockQ8_A*>(w_up), out, M, H, hc, nullptr, {});
 }
 
+// Each Y index is an ordinary eight-token, one-output-per-warp GEMV.
+void shared_q4a_groups8(const void* x, const void* w, float* y, int rows, int n, int k, cudaStream_t stream) {
+    k_gemv_batched_q8_1<BlockQ4_A, 8, 1, false, true><<<dim3((n + 3) / 4, rows / 8), 128, 0, stream>>>(
+        static_cast<const uint4*>(x), static_cast<const BlockQ4_A*>(w), y, 8, n, k);
+}
+void shared_gate_groups8(const float* x, const float* w, float* y, int rows, int k, cudaStream_t stream) {
+    k_gemv_float_coop<float, false><<<dim3(1, rows), 256, 0, stream>>>(x, nullptr, w, y, 1, k, 0.f);
+}
+
 // Each grid row is one original eight-row HC dispatch. Keep its warp
 // assignment and K reduction intact, including the multi-row gate/mean.
 void hc_down_groups8(const void* x, const void* w, float* y, int rows, int n, int k, cudaStream_t stream) {
@@ -1657,6 +1744,11 @@ void linear_q2_k_f32(const float* x, const void* w, float* y,
     if (M > 0 && M <= 8 && N > 0 && K > 0 && K % 256 == 0)
         return launch_packed_gemv_f32<IntegerWeightBasis<DType::Q2_K>, true>(x, w, y, M, N, K, stream);
     launch_repacked_k<10>(x, w, y, M, N, K, stream, allow_wmma);
+}
+
+cudaError_t load_gemv_module() {
+    cudaFuncAttributes attr{};
+    return cudaFuncGetAttributes(&attr, k_gemv_batched_q8_1<BlockQ8_A, 8, 1, false, false>);
 }
 
 }  // namespace fusionrt::cuda_ops

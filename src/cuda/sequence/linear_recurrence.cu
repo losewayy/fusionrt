@@ -890,6 +890,7 @@ __global__ void k_gdn_replay_conv_tail(float* __restrict__ conv_state, const flo
 }
 
 #include "linear_recurrence_chunked.cuh"
+#include "linear_recurrence_resident.cuh"
 
 }  // namespace
 
@@ -1094,6 +1095,15 @@ size_t gated_deltanet_prefill_scratch_floats(int M, int nk, int nv, int dk, int 
     return 1 + qk_floats + value_floats + chunks * nv * kGdnCoeffStride;
 }
 
+size_t gdn_grouped_scratch_floats(int rows, int step, int nk, int nv, int dk, int dv) {
+    if (step != kGdnPromptStep || rows <= step || rows % step || dk != 128 || dv != 128 ||
+        nk <= 0 || nv <= 0 || nv % nk || rows / step > 65535) return 0;
+    // The two Q/K operands are zero-padded in shared memory. Values are
+    // contiguous, but each eight-row solve still needs a full coefficient tile.
+    return 1 + static_cast<size_t>(rows) * (size_t{2} * nk * dk + static_cast<size_t>(nv) * dv) +
+           static_cast<size_t>(rows / step) * nv * kGdnCoeffStride;
+}
+
 int fused_gated_deltanet_prefill(
     const float* qkv_proj, int qkv_stride,
     const float* z, int z_stride,
@@ -1103,17 +1113,24 @@ int fused_gated_deltanet_prefill(
     const float* norm_w, float* conv_state, float* ssm_state, GdnOutput out,
     int M, int num_k_heads, int num_v_heads, int dk, int dv,
     float eps, float q_scale, cudaStream_t stream, float* scratch, size_t scratch_floats, bool tiled_value_heads, int conv_kernel, int sm_count,
-    bool bf16_state, bool sigmoid_output_gate)
+    bool bf16_state, bool sigmoid_output_gate, int recurrence_rows)
 {
     validate_gdn_shape(conv_kernel, dk, dv, num_k_heads, num_v_heads);
     if (M <= 0) return 0;
-    const int64_t chunk_count = (static_cast<int64_t>(M) + kGdnChunk - 1) / kGdnChunk;
+    const bool grouped = recurrence_rows != 0;
+    const size_t required = grouped
+        ? gdn_grouped_scratch_floats(M, recurrence_rows, num_k_heads, num_v_heads, dk, dv)
+        : gated_deltanet_prefill_scratch_floats(M, num_k_heads, num_v_heads, dk, dv);
+    if (grouped && (!required || !out.q8_1 || bf16_state || !scratch || scratch_floats < required))
+        throw std::invalid_argument("Grouped GDN prefill requires a compatible packed output and workspace");
+    const int step = grouped ? kGdnPromptStep : kGdnChunk;
+    const int64_t chunk_count = (static_cast<int64_t>(M) + step - 1) / step;
     const int64_t preprocessing_rows = (static_cast<int64_t>(M) + kGdnConvTile - 1) / kGdnConvTile;
     // BF16 state rounds after every token, which the chunkwise and r1 register
     // paths cannot express; both stay disabled and the generic path is used.
     const bool chunked = !bf16_state && scratch && M >= 4 && dv % kGdnStateTile == 0 &&
         (dk == 64 || dk == 128) &&
-        scratch_floats >= gated_deltanet_prefill_scratch_floats(M, num_k_heads, num_v_heads, dk, dv);
+        scratch_floats >= required;
     if (out.q8_1 && (!chunked || out.f32 || !gdn_can_pack_output(M, dk, dv, bf16_state) ||
                      reinterpret_cast<uintptr_t>(out.q8_1) % alignof(BlockQ8_1) != 0)) {
         throw std::invalid_argument("GDN prefill Q8_1 output requires aligned blocks and chunkwise scratch");
@@ -1125,7 +1142,7 @@ int fused_gated_deltanet_prefill(
             throw std::invalid_argument("GDN prefill exceeds CUDA grid limits");
         const int v_dim = num_v_heads * dv;
         const int nk = num_k_heads, nv = num_v_heads;
-        const int packed_rows = static_cast<int>(chunk_count * kGdnChunk);
+        const int packed_rows = static_cast<int>(chunk_count * step);
         const size_t value_count = static_cast<size_t>(M) * v_dim;
         // The caller only needs to provide float alignment for scratch.
         auto* packed = reinterpret_cast<uint2*>(scratch + (reinterpret_cast<uintptr_t>(scratch) % alignof(uint2) != 0));
@@ -1141,13 +1158,32 @@ int fused_gated_deltanet_prefill(
         // and all per-column MMA accumulation order.
         const int64_t wide_ctas = static_cast<int64_t>(nv) * (dv / kGdnWideStateTile);
         const auto waves = [sm_count](int64_t ctas) { return (ctas + sm_count - 1) / sm_count; };
-        const bool compact = wide && chunk_count >= kGdnChunk && sm_count > 1 &&
+        const bool compact = !grouped && wide && chunk_count >= kGdnChunk && sm_count > 1 &&
             waves(2 * wide_ctas) < 2 * waves(wide_ctas);
         auto launch_chunks = [&]<int DK>() {
             k_gdn_prefill_prepare<DK><<<preprocessing, 128, 0, stream>>>(
                 qkv_proj, qkv_stride, conv_w, conv_bias, conv_state, packed, values, M, packed_rows, nk, v_dim, q_scale);
-            k_gdn_chunk_coefficients<DK><<<chunks, 128, 0, stream>>>(
-                packed, a, a_stride, b, b_stride, A_log, dt_bias, coefficients, M, packed_rows, nk, nv, tiled_value_heads);
+            auto solve = [&]<int Step>() {
+                k_gdn_chunk_coefficients<DK, Step><<<chunks, 128, 0, stream>>>(
+                    packed, a, a_stride, b, b_stride, A_log, dt_bias, coefficients, M, packed_rows, nk, nv, tiled_value_heads);
+            };
+            if constexpr (DK == 128) {
+                if (grouped) {
+                    solve.template operator()<kGdnPromptStep>();
+                    k_gdn_chunkwise_ssm<DK, kGdnWideStateTile, kGdnStateThreads, kGdnPromptStep>
+                        <<<dim3(nv, dv / kGdnWideStateTile), kGdnStateThreads, 0, stream>>>(
+                            packed, values, coefficients, ssm_state, M, packed_rows, nk, nv, dv, tiled_value_heads);
+                    return;
+                }
+            }
+            solve.template operator()<kGdnChunk>();
+            // Amortize the warp-local state across long runs of complete
+            // chunks. Preserve the compact launch when it saves a tail wave.
+            if (DK == 128 && wide && !compact && M == packed_rows && chunk_count >= kGdnChunk) {
+                k_gdn_resident_state<<<dim3(nv, dv / kGdnWideStateTile), 128, 0, stream>>>(
+                    packed, values, coefficients, ssm_state, M, nk, nv, dv, tiled_value_heads);
+                return;
+            }
             auto launch_state = [&]<int V, int Threads>() {
                 k_gdn_chunkwise_ssm<DK, V, Threads><<<dim3(nv, dv / V), Threads, 0, stream>>>(
                     packed, values, coefficients, ssm_state, M, packed_rows, nk, nv, dv, tiled_value_heads);

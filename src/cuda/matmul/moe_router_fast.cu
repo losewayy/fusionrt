@@ -197,14 +197,14 @@ k_router_topk_warp(const float* __restrict__ logits, const float* __restrict__ b
 
 }  // namespace
 
-bool try_fast_moe_router_f32(
+bool try_grouped_moe_router_f32(
     const float* x, const void* router_w, DType router_dtype,
     float* logits, int32_t* topk_idx, float* topk_weight,
     int rows, int num_experts, int hidden, int top_k,
     bool norm_topk, const float* selection_bias, bool sigmoid_router,
     float scale, const float* down_scale, cudaStream_t stream)
 {
-    if (rows < 1 || rows > 8 || top_k < 1 || top_k > 32) return false;
+    if (rows < 1 || (rows > kMaxTok && rows % kMaxTok) || top_k < 1 || top_k > 32) return false;
     if (num_experts != 128 && num_experts != 256) return false;
     if (hidden <= 0 || (hidden & 3) != 0 || hidden > 4 * kMaxVec * kLogitThreads) return false;
     if (router_dtype != DType::BF16 && router_dtype != DType::F32) return false;
@@ -237,6 +237,17 @@ bool try_fast_moe_router_f32(
                    topk_idx, topk_weight);
     }
     return true;
+}
+
+bool try_fast_moe_router_f32(
+    const float* x, const void* router_w, DType router_dtype,
+    float* logits, int32_t* topk_idx, float* topk_weight,
+    int rows, int num_experts, int hidden, int top_k,
+    bool norm_topk, const float* selection_bias, bool sigmoid_router,
+    float scale, const float* down_scale, cudaStream_t stream)
+{
+    return rows <= kMaxTok && try_grouped_moe_router_f32(x, router_w, router_dtype, logits, topk_idx, topk_weight,
+        rows, num_experts, hidden, top_k, norm_topk, selection_bias, sigmoid_router, scale, down_scale, stream);
 }
 
 }  // namespace fusionrt::cuda_ops

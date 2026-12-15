@@ -152,35 +152,42 @@ void check_gated_ir(CudaContext& ctx, std::mt19937_64& rng, const Tensor& gate, 
     arena.reset(mark);
 }
 
-void check_verify_q4a(CudaContext& ctx) {
+template<class Block>
+void check_verify_projection(CudaContext& ctx, DType dtype, int K, int N) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
-    constexpr int K = 2048, N = 4096;
     std::mt19937_64 rng(178);
-    HostTensor host({N, K}, DType::Q4_A);
-    for (auto& b : std::span(host.data<BlockQ4_A>(), N * K / 256)) {
-        for (auto& q : b.qs) q = static_cast<uint32_t>(rng());
+    HostTensor host({N, K}, dtype);
+    for (auto& b : std::span(host.data<Block>(), N * K / 256)) {
+        for (auto& q : b.qs) {
+            const auto bits = static_cast<uint32_t>(rng());
+            std::memcpy(&q, &bits, sizeof(bits));
+        }
         for (auto& d : b.d) d = fp32_to_fp16((int(rng() % 1025) - 512) * 0.00013f);
     }
     const auto w = ctx.upload(host, false);
     const auto x = ctx.upload(rand_f32({8, K}, rng), false);
     auto q8 = ctx.scratch_arena().alloc_tensor({8, K}, DType::Q8_1);
-    auto ref = ctx.scratch_arena().alloc_tensor({8, N}, DType::F32);
-    auto out = ctx.scratch_arena().alloc_tensor({8, N}, DType::F32);
+    auto ref = ctx.scratch_arena().alloc_tensor({9, N}, DType::F32);
+    auto out = ctx.scratch_arena().alloc_tensor({9, N}, DType::F32);
     const auto s = ctx.stream();
     cuda_ops::quantize_x_q8_1(x.ptr<float>(), nullptr, nullptr, nullptr, q8.ptr(), 8, K, 0.f, s);
     for (int m = 3; m <= 8; ++m) {
+        // Request the generic DP4A path even when the Q8_A cache exceeds 48 KiB
+        // and the launcher falls back to uncached reads. Poison one extra row.
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(ref.ptr(), 0xff, ref.nbytes(), s));
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(out.ptr(), 0xff, out.nbytes(), s));
         bool used_mma = true;
-        if (!cuda_ops::gemv_batched_q8_1(q8.ptr(), w.ptr(), DType::Q4_A, ref.ptr<float>(), m, N, K,
+        if (!cuda_ops::gemv_batched_q8_1(q8.ptr(), w.ptr(), dtype, ref.ptr<float>(), m, N, K,
                                          s, {4, 1}, true, used_mma) || used_mma)
-            throw std::runtime_error("Q4_A reference must run cached DP4A");
+            throw std::runtime_error("Verify projection needs a DP4A reference");
         CudaLinearObservation observed;
         dispatch_q8_1_decode_rows(ctx, q8.ptr(), w, out.ptr<float>(), m, N, K, &observed);
-        const auto path = m >= 4 ? CudaLinearExecution::Int8Tensor : CudaLinearExecution::Dp4a;
+        const auto path = dtype == DType::Q4_A && m >= 4 ? CudaLinearExecution::Int8Tensor : CudaLinearExecution::Dp4a;
         if (!observed.batched || observed.execution != path)
-            throw std::runtime_error("Q4_A verify selected the wrong path");
+            throw std::runtime_error("Verify projection selected the wrong path");
         const auto expected = ctx.download(ref), actual = ctx.download(out);
-        if (std::memcmp(expected.data<float>(), actual.data<float>(), m * N * sizeof(float)))
-            throw std::runtime_error("Q4_A verify differs bitwise from DP4A");
+        if (std::memcmp(expected.data<float>(), actual.data<float>(), ref.nbytes()))
+            throw std::runtime_error("Verify projection differs bitwise from DP4A or overwrote a tail row");
     }
 }
 
@@ -241,7 +248,9 @@ void test_wave_d_gated_mmq(CudaContext& ctx) {
     ctx.set_mmq_crossover_m(4);
     std::mt19937_64 rng(502);
     check_repacked_q5(ctx, rng);
-    check_verify_q4a(ctx);
+    check_verify_projection<BlockQ4_A>(ctx, DType::Q4_A, 2048, 4096);
+    check_verify_projection<BlockQ4_A>(ctx, DType::Q4_A, 4096, 2048);
+    check_verify_projection<BlockQ8_A>(ctx, DType::Q8_A, 8192, 260);
     const auto down = make_gated_weight<BlockQ5_K>(ctx, rng, DType::Q5_K, kInput, kInter);
     auto check = [&]<class Block>(DType dtype) {
         const auto dtype_mark = arena.mark();

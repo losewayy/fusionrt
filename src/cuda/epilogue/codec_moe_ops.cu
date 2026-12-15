@@ -1438,4 +1438,9 @@ void scale_moe_routes_f32(float* weights, const int* indices, const float* scale
     k_scale_moe_routes<<<(n + 255) / 256, 256, 0, stream>>>(weights, indices, scales, n);
 }
 
+cudaError_t load_q8_module() {
+    cudaFuncAttributes attr{};
+    return cudaFuncGetAttributes(&attr, k_quantize_x_q8_1_pointwise<true, false>);
+}
+
 }  // namespace fusionrt::cuda_ops

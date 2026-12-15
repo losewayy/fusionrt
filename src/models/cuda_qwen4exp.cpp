@@ -430,9 +430,19 @@ void run_qwen4_gdn(CudaContext& ctx, const CudaGatedDeltaNetLayer& L, const Cuda
                     bf16_state, c.sigmoid_output_gate);
             }
         } else {
-            const int step = recurrence_rows > 0 && M % recurrence_rows == 0 ? recurrence_rows : M;
-            auto gdn_ws = cuda_scratch(ctx, {static_cast<int64_t>(
-                cuda_ops::gated_deltanet_prefill_scratch_floats(step, nk, nv, dk, dv))});
+            const int tile = recurrence_rows > 0 && M % recurrence_rows == 0 ? recurrence_rows : M;
+            // Group independent projections without changing the recurrent
+            // boundary. If workspace is tight, keep issuing one tile at a time.
+            const auto grouped_floats = gdn_y.q8_1 && tile < M
+                ? cuda_ops::gdn_grouped_scratch_floats(M, tile, nk, nv, dk, dv) : 0;
+            const auto& arena = ctx.scratch_arena();
+            const size_t start = detail::checked_align_up(arena.used(), size_t{256});
+            const bool group_tiles = grouped_floats && start <= arena.capacity() &&
+                grouped_floats <= (arena.capacity() - start) / sizeof(float);
+            const int step = group_tiles ? M : tile;
+            const size_t workspace = group_tiles ? grouped_floats
+                : cuda_ops::gated_deltanet_prefill_scratch_floats(step, nk, nv, dk, dv);
+            auto gdn_ws = cuda_scratch(ctx, {static_cast<int64_t>(workspace)});
             for (int row = 0; row < M; row += step) {
                 const size_t r = static_cast<size_t>(row);
                 auto dst = gdn_y;
@@ -444,7 +454,7 @@ void run_qwen4_gdn(CudaContext& ctx, const CudaGatedDeltaNetLayer& L, const Cuda
                     L.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
                     dst, step, nk, nv, dk, dv, c.rms_norm_eps, q_scale, stream,
                     gdn_ws.ptr<float>(), gdn_ws.numel(), c.tiled_value_heads, c.conv_kernel_size,
-                    ctx.cost_hardware().sm_count, bf16_state, c.sigmoid_output_gate);
+                    ctx.cost_hardware().sm_count, bf16_state, c.sigmoid_output_gate, group_tiles ? tile : 0);
             }
         }
     });

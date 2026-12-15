@@ -80,6 +80,10 @@ void hc_scale_silu_pack_q8_1(const float* down, void* packed, float* inject,
                              int rows, int streams, int rank, bool decode, cudaStream_t stream);
 
 // Full groups of eight rows. Preserve the per-tile GEMV reduction order.
+void shared_q4a_groups8(const void* packed, const void* weights, float* output,
+                        int rows, int n, int k, cudaStream_t stream);
+void shared_gate_groups8(const float* input, const float* weights, float* output,
+                         int rows, int k, cudaStream_t stream);
 void hc_down_groups8(const void* packed, const void* down, float* low, int rows, int channels,
                      int width, cudaStream_t stream);
 void hc_up_groups8(const void* packed, const void* up, HcReadRows input, float* mixed,
