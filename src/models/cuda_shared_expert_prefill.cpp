@@ -1,5 +1,6 @@
 #include "cuda_shared_expert_prefill.h"
 
+#include "../core/moe_window_layout.h"
 #include "cuda_dispatch.h"
 #include "cuda_moe_pool.h"
 #include "expert_store.h"
@@ -192,11 +193,25 @@ bool CudaSharedExpertPrefill::choose_donor(std::span<const std::shared_ptr<CudaM
     if (!donor_) return false;
     const auto stride = strides(*donor_);
     const auto resident = banks(*donor_);
-    for (size_t p = 0; p < plane_bytes_.size(); ++p) {
-        if (!plane_bytes_[p]) continue;
-        auto* tail = resident[p]->ptr<uint8_t>() + static_cast<size_t>(donor_cutoff_) * stride[p];
-        for (size_t i = 0; i < windows_.size(); ++i)
-            windows_[i].planes[p] = tail + i * plane_bytes_[p];
+    const auto layout = chosen_aux_plane == 1
+        ? detail::plan_moe_windows(static_cast<size_t>(donor_->l1_slots), static_cast<size_t>(donor_cutoff_),
+                                   chosen_scratch_slots, chosen_aux_slots, stride, plane_bytes_, kWindowAlignment)
+        : std::nullopt;
+    if (layout) {
+        for (size_t i = 0; i < windows_.size(); ++i) {
+            for (size_t p = 0; p < plane_bytes_.size(); ++p) {
+                const auto [bank, first] = layout->windows.at(i).at(p);
+                windows_[i].planes[p] = resident[bank]->ptr<uint8_t>() + first * stride[bank];
+            }
+        }
+        donor_cutoff_ = static_cast<int>(layout->retained);
+    } else {
+        for (size_t p = 0; p < plane_bytes_.size(); ++p) {
+            if (!plane_bytes_[p]) continue;
+            auto* tail = resident[p]->ptr<uint8_t>() + static_cast<size_t>(donor_cutoff_) * stride[p];
+            for (size_t i = 0; i < windows_.size(); ++i)
+                windows_[i].planes[p] = tail + i * plane_bytes_[p];
+        }
     }
     if (chosen_scratch_slots > 0) {
         const size_t slots = static_cast<size_t>(donor_->l1_slots);

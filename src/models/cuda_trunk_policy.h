@@ -39,6 +39,8 @@ size_t layered_fold_workspace(const CudaModelWeights&, const CudaSessionManager&
 void fold_layered_trunk_replay(CudaContext&, const CudaModelWeights&, CudaSessionManager&,
                                const CudaTrunkReplay&, int columns);
 bool layered_trunk_graph_ready(CudaSessionManager&, int rows);
+void prepare_layered_verification(CudaContext&, CudaSessionManager&, int rows, int first, int end);
+bool layered_verification_deferred(CudaSessionManager&, int rows);
 bool layered_draft_graph_ready(CudaSessionManager&);
 
 void execute_layered_trunk(CudaContext&, const CudaModelWeights&, CudaSessionManager&,

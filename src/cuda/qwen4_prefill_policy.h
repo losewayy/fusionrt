@@ -14,6 +14,16 @@ inline constexpr int kCheckpointRows = 16;
 inline constexpr int kMixedRows = 8;
 inline constexpr uint64_t kRankedRecipe = 0x46525443524b3032ULL;
 
+// Do not cross an explicit checkpoint or consume the final logit row.
+// If possible, split a width+1 remainder into two non-scalar groups.
+inline constexpr int replay_rows(int remaining, int width, int to_anchor) noexcept {
+    if (remaining <= 2 || width < 2) return 0;
+    const int available = to_anchor > 0 && to_anchor < remaining ? to_anchor : remaining - 1;
+    if (available < 2) return 0;
+    if (available == width + 1 && width > 2) return width - 1;
+    return available < width ? available : width;
+}
+
 // The final incomplete checkpoint must follow the same recurrence as resuming
 // the aligned state and appending the remaining generated tokens one by one.
 inline constexpr int aligned_prefix(int start, int count) noexcept {

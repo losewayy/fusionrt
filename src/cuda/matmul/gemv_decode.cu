@@ -641,9 +641,14 @@ void launch_gemv_q8_1(const void* x, const void* w, float* y, int N, int K, cuda
     });
 }
 
-template<class W, int Rows, int OutputRows, bool Cache>
+template<class W, int Rows, int OutputRows, bool Cache, bool Grouped = false>
 __global__ void k_gemv_batched_q8_1(const uint4* __restrict__ x, const W* __restrict__ w,
                                     float* __restrict__ y, int M, int N, int K) {
+    if constexpr (Grouped) {
+        const int first = blockIdx.y * Rows;
+        x += static_cast<int64_t>(first) * (K / 32) * 3;
+        y += static_cast<int64_t>(first) * N;
+    }
     constexpr int groups_per_block = short_quant<W> ? 1 : 8;
     const int groups = K / 32;
     const int kblocks = groups / groups_per_block;
@@ -1369,10 +1374,17 @@ __global__ void k_hc_up_pre_gated_mean_q8_a(const float* __restrict__ lo_silu, c
     if (lane == 0) out[static_cast<int64_t>(m) * H + h] = term * 0.25f;
 }
 
-template <int WARPS>
+template <int WARPS, bool Grouped = false>
 __global__ void k_hc_up_pre_gated_mean_q8_a_packed_multi(
     const BlockQ8_A* __restrict__ w_up, float* __restrict__ out,
     int M, int H, const BlockQ8_1* __restrict__ packed, HcReadRows input) {
+    if constexpr (Grouped) {
+        const int first = blockIdx.y * M;
+        packed += first * 8;
+        out += first * H;
+        input.residual += first * 4 * H;
+        input.inverse_rms += first * 4;
+    }
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -1605,6 +1617,21 @@ void hc_up_pre_gated_mean_q8_a(const float* lo_silu, const float* xn, const void
     const dim3 grid((H + warps - 1) / warps, M);
     k_hc_up_pre_gated_mean_q8_a<warps><<<grid, warps * 32, 0, stream>>>(
         lo_silu, xn, static_cast<const BlockQ8_A*>(w_up), out, M, H, hc, nullptr, {});
+}
+
+// Each grid row is one original eight-row HC dispatch. Keep its warp
+// assignment and K reduction intact, including the multi-row gate/mean.
+void hc_down_groups8(const void* x, const void* w, float* y, int rows, int n, int k, cudaStream_t stream) {
+    const dim3 grid((n + 1) / 2, rows / 8);
+    k_gemv_batched_q8_1<BlockQ8_A, 8, 1, false, true><<<grid, 64, 0, stream>>>(
+        static_cast<const uint4*>(x), static_cast<const BlockQ8_A*>(w), y, 8, n, k);
+}
+
+void hc_up_groups8(const void* x, const void* w, HcReadRows input, float* y, int rows, int h,
+                   cudaStream_t stream) {
+    const dim3 grid((h + 7) / 8, rows / 8);
+    k_hc_up_pre_gated_mean_q8_a_packed_multi<8, true><<<grid, 256, 0, stream>>>(
+        static_cast<const BlockQ8_A*>(w), y, 8, h, static_cast<const BlockQ8_1*>(x), input);
 }
 
 void hc_up_gemv_q8_a(const void* packed, const void* up, HcReadRows input, float* mixed,

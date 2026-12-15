@@ -44,8 +44,8 @@ size_t remaining_host_bytes(size_t available, size_t used) {
 HostCacheBudget plan_cuda_host_cache_budget(size_t available, size_t total, size_t resident_weights,
                                            size_t ram_reserve, size_t pin_headroom, bool readonly_mapped) {
     constexpr size_t gib = size_t{1} << 30;
-    const size_t reserve = std::max({4 * gib, total / 100 * 15, ram_reserve});
-    const size_t spare = remaining_host_bytes(remaining_host_bytes(available, resident_weights), reserve);
+    if (total) available = std::min(available, total);
+    const size_t spare = remaining_host_bytes(remaining_host_bytes(available, resident_weights), ram_reserve);
     const size_t cache = readonly_mapped ? std::min(spare / 4, 4 * gib) : std::min(spare / 2, 12 * gib);
     const size_t pins = std::min({cache, spare / 4, pin_headroom});
     const size_t kv = std::min(cache / 4 * 3, pins);
@@ -215,36 +215,13 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     const auto growth = memory.nvml_free && !profile_capped ? 0 : fit_offload::kRuntimeHeadroom;
     auto runtime_reserve = fit ? growth : 0;
     auto available = effective - std::min(effective, runtime_reserve);
-    // 4-class budget split: the global expert arena keeps an explicit VRAM
-    // reserve outside the expert pool so swap staging and graph growth never
-    // fight resident experts. Only partial offload pays it. Keep the automatic
-    // cap on small devices while allowing an explicit reserve to leave more headroom.
     const char* disable_vmm_env = std::getenv("FUSIONRT_DISABLE_VMM_MOE");
     const bool vmm_supported = (!disable_vmm_env || disable_vmm_env[0] != '1') &&
         VmmElasticKv::is_supported(ctx.info().device_id);
-    if (raw.cfg.moe.global_arena && expert_layers > 0 && all_expert_bytes > available / 2 &&
-        available >= (size_t{256} << 20) && raw.cfg.moe.vram_reserve_mib > 0) {
-        const size_t base_reserve = static_cast<size_t>(raw.cfg.moe.vram_reserve_mib) << 20;
-        // On Windows WDDM, nvml_free is relative to physical total VRAM, while WDDM begins
-        // paging allocations to system RAM once usage crosses wddm->budget (~1 GiB below total).
-        // Keep static_reserve + wddm_base >= (total - wddm->budget) + 128 MiB runtime cushion
-        // so physically backed VMM elastic pools never trigger WDDM thrashing.
-        const bool default_reserve = raw.cfg.moe.vram_reserve_mib == 400;
-        size_t wddm_base = base_reserve;
-        if (memory.uses_wddm && default_reserve) {
-            const size_t wddm_gap = (memory.wddm && memory.total > memory.wddm->budget)
-                ? (memory.total - memory.wddm->budget) : (size_t{640} << 20);
-            const size_t need_above_static = (wddm_gap > static_reserve ? (wddm_gap - static_reserve) : 0) +
-                                             (size_t{128} << 20);
-            wddm_base = std::max(base_reserve, vmm_supported && settings.mapped_expert_source
-                ? need_above_static : (size_t{640} << 20));
-        }
-        // Reserve extra CUDA Graph & workspace headroom when native MTP verify is active.
-        const size_t mtp_extra = raw.layers.size() > static_cast<size_t>(raw.cfg.num_layers)
-            ? (memory.uses_wddm ? (size_t{192} << 20) : (size_t{128} << 20))
-            : 0;
-        const size_t reserve = cuda_moe_arena_reserve(available, wddm_base, mtp_extra,
-                                                       memory.uses_wddm, default_reserve);
+    // headroom already intersects DXGI and NVML. Capture and lazy runtime
+    // growth have their own budget below, including for speculative graphs.
+    if (expert_layers > 0 && raw.cfg.moe.global_arena && raw.cfg.moe.vram_reserve_mib > 0) {
+        const size_t reserve = cuda_moe_arena_reserve(available, raw.cfg.moe.vram_reserve_mib);
         effective -= reserve;
         available -= reserve;
         std::clog << "MoE global arena vram_reserve_bytes=" << reserve << '\n';
@@ -392,7 +369,11 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     const bool balanced = raw.cfg.moe.route_profile.empty() && !heat_from_fprof;
     // Reserve capture separately from the WDDM cushion: the live guard needs
     // that cushion to remain even after lazy runtime allocations and KV growth.
-    const bool graph_capable = !raw.cfg.qwen4exp.enabled() || settings.speculative_graph;
+    // The mapped cross-layer arena also replays split graphs for ordinary
+    // single-token decode. Do not give their working space to expert slots
+    // before the first request can sample the live WDDM budget.
+    const bool graph_capable = !raw.cfg.qwen4exp.enabled() || settings.speculative_graph ||
+        (arena_cross_layer && settings.mapped_expert_source && owns_arena && vmm_supported);
     const size_t graph_target = graph_capable && expert_layers && ctx.device_profile().recommend_cuda_graph
         ? memory.graph_reserve() : 0;
     const size_t graph_growth = graph_target ? (fit_offload::kRuntimeHeadroom - (fit ? growth : 0)) : 0;
@@ -502,8 +483,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
                                        size_t expert_pins = 0) {
         if (!settings.adaptive_host_budget) return;
         const size_t total = query_host_total_memory_bytes();
-        const size_t raw_avail = fit_offload::add(query_host_available_memory_bytes(), reclaimable_raw_heap);
-        const size_t available = total ? std::min(raw_avail, total) : raw_avail;
+        const size_t available = fit_offload::add(query_host_available_memory_bytes(), reclaimable_raw_heap);
         const size_t emb_host = offload_tok_emb && !gather_tok_emb ? tok_emb_bytes : 0;
         if (readonly_mapped)
             expert_pins = checked_host_mul(CudaExpertCache::slot_count, CudaExpertCache::slot_bytes);

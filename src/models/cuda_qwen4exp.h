@@ -69,6 +69,7 @@ struct Qwen4ExpGraphCache {
     Key key{};
     bool initialized = false;
     bool capture_failed = false;
+    bool headroom_denied = false;
     std::vector<std::unique_ptr<CudaGraphExec>> pre_attn;
     std::vector<std::unique_ptr<CudaGraphExec>> qsa_post_attn;
     std::vector<std::unique_ptr<CudaGraphExec>> fused_segments;

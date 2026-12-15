@@ -1,4 +1,5 @@
 #include "../src/core/cpu_moe_repack.h"
+#include "test_moe_window_layout.h"
 #include "fusionrt/cost_model.h"
 #include "fusionrt/weight_codec.h"
 
@@ -537,6 +538,7 @@ int main(int argc, char** argv) {
             benchmark(argc > 2 ? std::stoi(argv[2]) : 0);
             return 0;
         }
+        fusionrt::test::check_moe_window_layout();
         CpuWorkers workers(3);
         std::mt19937 rng(601);
         for (auto type : formats) {

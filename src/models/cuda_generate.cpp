@@ -265,7 +265,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             if (p) p->has_decoded_ = false;
         }
     }
-    sessions_->promote_cuda_expert_slabs(ctx, requested_tokens, weights_->borrowable_experts());
+    sessions_->promote_cuda_expert_slabs(ctx, requested_tokens, weights_->borrowable_experts(),
+                                         use_graph && max_new_tokens > 1);
     auto* route_trace = ctx.moe_route_trace;
     if (route_trace) {
         route_trace->begin(&weights_->moe_layers());
@@ -515,6 +516,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         AdaptiveDraft window(options.adaptive_draft.value_or(false) && greedy && use_graph &&
                              !weights_->streams_weights(), partial_offload, provider ? batch_limit - 1 : 0);
         const bool started_adaptive = window.enabled();
+        bool prepared_width[9]{};
         const int auto_cap = (native_mtp && partial_offload) ? 3 : MtpDepthController::max_depth;
         const int draft_cap = options.draft_tokens > 0 ? options.draft_tokens : auto_cap;
         bool pending_on_device = greedy, reset_decode_position = true;
@@ -709,10 +711,21 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             auto round_scratch = spec_arena.scoped_rewind();
             if (sam_replay_bytes) spec_arena.alloc(sam_replay_bytes, 1);
             const auto retained_rows = (sam || external_replay) && reuse ? executor_->allocate_verify_logits(ctx, proposed + 1) : Tensor{};
+            const int width = proposed + 1;
+            const bool layered_verify = provider && use_graph && executor_->supports_split_cuda_graph() &&
+                                        AdaptiveDraft::bucket(width) && (window.enabled() || width == 8);
+            if (layered_verify && !prepared_width[width]) {
+                prepare_layered_verification(ctx, *sessions_, width, start, kv_end);
+                prepared_width[width] = true;
+            }
             const bool verify_used_graph = executor_->verify_cuda(ctx, input, start, use_fused, rows, row_ids, greedy,
                             reuse && !native_mtp && target_snapshot,
                              verify.get(), retained_rows.data ? &retained_rows : nullptr, provider, window.enabled());
-            if (window.enabled() && AdaptiveDraft::bucket(proposed + 1) && !verify_used_graph) window.fallback();
+            // Losing one graph to temporary pressure does not make the other
+            // widths unusable, nor does it make longer guesses cheaper.
+            if (window.enabled() && AdaptiveDraft::bucket(width) && !verify_used_graph &&
+                !(layered_verify && layered_verification_deferred(*sessions_, width)))
+                window.fallback();
             if (verify_used_graph) {
                 used_cuda_graph = true;
                 if (native_mtp || provider) ++mtp_stats.mtp_verify_graph_steps;

@@ -105,6 +105,13 @@ inline void test_qsa_verify_widths(CudaContext& ctx) {
     static_assert(cuda_ops::qsa_dense_capacity(context, 4, selected) == start);
     static_assert(cuda_ops::qsa_dense_capacity(1024, 4, selected) == 1024);
     static_assert(cuda_ops::qsa_dense_capacity(context, 4, INT32_MAX) == context);
+    static_assert(qwen4_prefill::replay_rows(2, 8, 0) == 0);
+    static_assert(qwen4_prefill::replay_rows(3, 8, 0) == 2);
+    static_assert(qwen4_prefill::replay_rows(10, 8, 0) == 7);
+    static_assert(qwen4_prefill::replay_rows(15, 8, 0) == 8);
+    static_assert(qwen4_prefill::replay_rows(15, 8, 1) == 0);
+    static_assert(qwen4_prefill::replay_rows(15, 8, 5) == 5);
+    static_assert(qwen4_prefill::replay_rows(5, 3, 0) == 2);
     static_assert(qwen4_prefill::aligned_prefix(0, 16) == 16);
     static_assert(qwen4_prefill::aligned_prefix(0, 17604) == 17600);
     static_assert(qwen4_prefill::aligned_prefix(17600, 4) == 0);

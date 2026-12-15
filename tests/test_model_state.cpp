@@ -105,6 +105,13 @@ namespace {
 void test_cuda_host_checkpoint_budget() {
     constexpr size_t gib = size_t{1} << 30, mib = size_t{1} << 20;
     for (const bool readonly : {false, true}) {
+        // Exercise the range formerly excluded by the extra 4 GiB / 15% floor.
+        const auto automatic = plan_cuda_host_cache_budget(3 * gib, 32 * gib, gib, 0, 0, readonly);
+        const auto reserved = plan_cuda_host_cache_budget(3 * gib, 32 * gib, gib, 400 * mib, 0, readonly);
+        const size_t divisor = readonly ? 4 : 2;
+        if (automatic.checkpoint_bytes != 2 * gib / divisor ||
+            reserved.checkpoint_bytes != (2 * gib - 400 * mib) / divisor)
+            throw std::runtime_error("CUDA host placement must apply the requested reserve exactly once");
         for (const auto available : {6 * gib, 12 * gib}) {
             const auto capped = plan_cuda_host_cache_budget(available, 32 * gib, 2 * gib, 8 * gib, 64 * mib, readonly);
             const auto spare = available > 10 * gib ? available - 10 * gib : 0;

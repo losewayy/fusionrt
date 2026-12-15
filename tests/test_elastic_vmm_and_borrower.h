@@ -120,7 +120,10 @@ inline void test_vmm_elastic_kv(CudaContext& ctx) {
     // allocation granularity is coarser than the startup window.
     const int grown_cells = std::max(
         96, static_cast<int>((initial + 4 * mib + config.cell_bytes - 1) / config.cell_bytes));
+    const auto projected = pool.backing_for_cells(grown_cells);
+    require(pool.backed_bytes() == initial, "Predicting expert capacity must not change physical residency");
     require(pool.ensure_cells(grown_cells), "ensure_cells must grow the physical backing");
+    require(pool.backed_bytes() == projected, "Physical growth includes VMM alignment for every plane");
     require(pool.backed_cells() >= grown_cells, "grown backing must cover the requested cells");
     const size_t grown = pool.backed_bytes();
     require(grown >= initial, "growth must not reduce the backing");
@@ -144,7 +147,11 @@ inline void test_vmm_elastic_kv(CudaContext& ctx) {
     require(pool.backed_bytes() == grown, "ensure below capacity must not remap pages");
 
     // Shrink back to the startup window; whole chunks only.
+    const auto retained = pool.backing_for_cells(config.initial_cells);
+    require(pool.backing_for_cells(0) == 0 && retained == initial,
+            "Only complete chunks may be released from an elastic bank");
     require(pool.shrink_to_cells(config.initial_cells), "shrink_to_cells must reclaim tail chunks");
+    require(pool.backed_bytes() == retained, "VMM release must match the predicted commitment");
     require(pool.backed_bytes() <= initial, "shrink must not grow the backing");
     require(pool.backed_bytes() + pool.chunk_allocation_bytes() > 2 * mib,
             "shrink must retain the 2 MiB window");

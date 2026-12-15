@@ -194,6 +194,17 @@ size_t VmmElasticKv::device_free_bytes() const {
     return free_bytes;
 }
 
+size_t VmmElasticKv::backing_for_cells(int cells) const {
+    if (!supported_ || !va_) return 0;
+    cells = std::clamp(cells, 0, config_.max_cells);
+    const auto target = std::min(
+        align_up(static_cast<size_t>(cells) * config_.cell_bytes, granularity_), reserve_bytes_);
+    if (target >= backed_bytes_) return target;
+    for (auto it = chunks_.rbegin(); it != chunks_.rend(); ++it)
+        if (it->offset < target) return it->offset + it->bytes;
+    return 0;
+}
+
 bool VmmElasticKv::ensure_cells(int target_cells, size_t keep_free_bytes) {
     if (!supported_ || !va_) return false;
     target_cells = std::clamp(target_cells, 0, config_.max_cells);

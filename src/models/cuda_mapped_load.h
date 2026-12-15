@@ -110,7 +110,7 @@ public:
 #endif
     }
 
-    void finish(CudaMoePool& pool) {
+    void finish(CudaMoePool& pool, size_t ram_reserve) {
 #ifdef _WIN32
         if (!release_.joinable()) return;
         ready_.store(dense_.size(), std::memory_order_release);
@@ -118,7 +118,9 @@ public:
         if (!elastic_host::host_memory_healthy()) return;
         const auto available = query_host_available_memory_bytes();
         if (!available) return;
-        const auto count = elastic_host::retired_value_slots(available, elastic_host::free_watermark_bytes(),
+        // The complement can displace clean duplicates. Account for the
+        // configured reserve once, without imposing a second desktop target.
+        const auto count = elastic_host::retired_value_slots(available, ram_reserve,
             cold_count_, value_bytes_, static_cast<size_t>(pool.min_l1_slots));
         for (size_t i = 0; i < count; ++i)
             for (const auto* tensor : bank_[i]) if (tensor) retire(*tensor);
@@ -126,6 +128,7 @@ public:
         pool.host_copy_begin = static_cast<int>(count);
 #else
         (void)pool;
+        (void)ram_reserve;
 #endif
     }
 };

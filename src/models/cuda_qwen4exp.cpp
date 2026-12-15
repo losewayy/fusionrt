@@ -1,4 +1,5 @@
 #include "cuda_qwen4exp.h"
+#include "cuda_memory_budget.h"
 #include "../cuda/qwen4_prefill_policy.h"
 #include "cuda_trunk_policy.h"
 #include "draft_provider.h"
@@ -23,6 +24,7 @@
 #include <cmath>
 #include <cstring>
 #include <future>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <utility>
@@ -157,7 +159,7 @@ void pp_inner_time(double& acc, cudaStream_t stream, Fn&& fn) {
     acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-enum class HcMixPath { Reference, Trunk };
+enum class HcMixPath { Reference, Trunk, Groups8 };
 
 void run_hc_mix(CudaContext& ctx, float* res_hc,
                 const Tensor& w_norm, const Tensor& w_down_inject,
@@ -171,9 +173,10 @@ void run_hc_mix(CudaContext& ctx, float* res_hc,
     const auto& down = w_down_inject.data ? w_down_inject : w_down;
     const bool combined = w_down_inject.data && inject_out;
     const bool canonical_small = !verify && qwen4_prefill::short_rows(M);
-    const bool decode_small = M >= 1 && M <= 8 && !canonical_small;
+    const bool groups8 = path == HcMixPath::Groups8;
+    const bool decode_small = groups8 || (M >= 1 && M <= 8 && !canonical_small);
     const bool prefill = canonical_small || (!verify && M >= std::max(16, ctx.mmq_crossover_m()));
-    if (path == HcMixPath::Trunk && use_fused && ctx.info().sm_major >= 8 &&
+    if ((groups8 || path == HcMixPath::Trunk) && use_fused && ctx.info().sm_major >= 8 &&
         (decode_small || prefill) && hc == 4 && H % 64 == 0 && hc_lr == 256 &&
         down.dtype == DType::Q8_A && w_up.dtype == DType::Q8_A &&
         !down.hadamard_block && !w_up.hadamard_block &&
@@ -194,6 +197,8 @@ void run_hc_mix(CudaContext& ctx, float* res_hc,
                 if (M == 1) {
                     cuda_ops::gemv_q8_a_q8_1(input, down.ptr(), raw_down.ptr<float>(), channels, hc_dim,
                                              stream, ctx.preferred_gemv_geometry());
+                } else if (groups8) {
+                    cuda_ops::hc_down_groups8(input, down.ptr(), raw_down.ptr<float>(), M, channels, hc_dim, stream);
                 } else if (decode_small) {
                     dispatch_q8_1_decode_rows(ctx, input, down, raw_down.ptr<float>(), M, channels, hc_dim, nullptr);
                 } else {
@@ -206,7 +211,9 @@ void run_hc_mix(CudaContext& ctx, float* res_hc,
         }
         const cuda_ops::HcReadRows rows{res_hc, w_norm.ptr<float>(), inverse.ptr<float>()};
         pp_inner_time(g_pp_inner.hc_up, stream, [&]() {
-            if (decode_small) {
+            if (groups8) {
+                cuda_ops::hc_up_groups8(low, w_up.ptr(), rows, mixed_out, M, H, stream);
+            } else if (decode_small) {
                 cuda_ops::hc_up_gemv_q8_a(low, w_up.ptr(), rows, mixed_out, H, stream, M);
             } else {
                 cuda_ops::hc_up_mmq_q8_a(low, w_up.ptr(), rows, mixed_out, M, H, stream);
@@ -326,7 +333,7 @@ void run_qwen4_ple(CudaContext& ctx, const CudaQwen4ExpLayer& q4l, const Qwen4Ex
 
 void run_qwen4_gdn(CudaContext& ctx, const CudaGatedDeltaNetLayer& L, const CudaGdnState& state,
                    size_t gdn_index, const float* attn_in, float* attn_out,
-                   int M, bool use_fused, bool verify, GdnReplay* replay) {
+                   int M, bool use_fused, bool verify, GdnReplay* replay, int recurrence_rows = 0) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const auto& c = L.cfg;
@@ -422,15 +429,22 @@ void run_qwen4_gdn(CudaContext& ctx, const CudaGatedDeltaNetLayer& L, const Cuda
                     bf16_state, c.sigmoid_output_gate);
             }
         } else {
+            const int step = recurrence_rows > 0 && M % recurrence_rows == 0 ? recurrence_rows : M;
             auto gdn_ws = cuda_scratch(ctx, {static_cast<int64_t>(
-                cuda_ops::gated_deltanet_prefill_scratch_floats(M, nk, nv, dk, dv))});
-            cuda_ops::fused_gated_deltanet_prefill(
-                qkv_p, s_qkv, z_p, s_z, a_p, s_a, b_p, s_b,
-                L.conv_w.ptr<float>(), L.conv_bias.ptr<float>(), L.A_log.ptr<float>(), L.dt_bias.ptr<float>(),
-                L.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
-                gdn_y, M, nk, nv, dk, dv, c.rms_norm_eps, q_scale, stream,
-                gdn_ws.ptr<float>(), gdn_ws.numel(), c.tiled_value_heads, c.conv_kernel_size,
-                ctx.cost_hardware().sm_count, bf16_state, c.sigmoid_output_gate);
+                cuda_ops::gated_deltanet_prefill_scratch_floats(step, nk, nv, dk, dv))});
+            for (int row = 0; row < M; row += step) {
+                const size_t r = static_cast<size_t>(row);
+                auto dst = gdn_y;
+                if (dst.q8_1) dst.q8_1 += r * static_cast<size_t>(v_dim / 32);
+                if (dst.f32) dst.f32 += r * static_cast<size_t>(v_dim);
+                cuda_ops::fused_gated_deltanet_prefill(
+                    qkv_p + r * s_qkv, s_qkv, z_p + r * s_z, s_z, a_p + r * s_a, s_a, b_p + r * s_b, s_b,
+                    L.conv_w.ptr<float>(), L.conv_bias.ptr<float>(), L.A_log.ptr<float>(), L.dt_bias.ptr<float>(),
+                    L.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
+                    dst, step, nk, nv, dk, dv, c.rms_norm_eps, q_scale, stream,
+                    gdn_ws.ptr<float>(), gdn_ws.numel(), c.tiled_value_heads, c.conv_kernel_size,
+                    ctx.cost_hardware().sm_count, bf16_state, c.sigmoid_output_gate);
+            }
         }
     });
     pp_inner_time(g_pp_inner.gdn_out, stream, [&]() {
@@ -943,6 +957,14 @@ void execute_qwen4exp_trunk_cuda(
     // 2. Expand input embeddings [M, H] -> res_hc [M, hc, H]
     // Alias res_hc directly to nextn_out during prefill so M=4096 fits inside 384 MiB Arena
     // without duplicating the 128 MiB [M, hc*H] residual buffer.
+    // Group only independent projections. Each recurrent update and sparse
+    // attention step keeps the same row count as an ungrouped prompt.
+    const bool grouped_prompt = group && start_pos > 0 && M > CudaPromptGroup::tile &&
+        M % CudaPromptGroup::tile == 0 && M <= CudaPromptGroup::max_rows &&
+        !verify && use_fused && !qwen4_prefill::active && !q4_replay && !gdn_replay &&
+        !mrope_positions && !rope_offset && ctx.mmq_crossover_m() <= CudaPromptGroup::tile;
+    const bool group_hc = grouped_prompt && CudaPromptGroup::tile == 8 &&
+        ctx.info().sm_major >= 8 && hc == 4 && hc_lr == 256 && H == 2048;
     const int sub_cap = group ? CudaPromptGroup::tile :
         (!verify && !q4_replay && !gdn_replay) ? std::min(M, kMoePrefillLayerTileRows) : M;
     const bool tiled_moe = reuse_embedding_scratch && M > kMoePrefillUntiledRows;
@@ -953,7 +975,7 @@ void execute_qwen4exp_trunk_cuda(
     // The prefill executor owns this scratch tensor and the stream consumes it
     // in the residual expand before any layer writes to its storage.
     auto mixed = tiled_moe ? tok_embd_in.slice_dim0(0, M) : cuda_scratch(ctx, {M, H});
-    auto block_out = cuda_scratch(ctx, {sub_cap, H});
+    auto block_out = cuda_scratch(ctx, {grouped_prompt ? M : sub_cap, H});
     auto inject = cuda_scratch(ctx, {M, hc});
 
     const auto& dense_layers = weights.dense_layers();
@@ -1111,7 +1133,14 @@ void execute_qwen4exp_trunk_cuda(
         if (!slot) slot = std::make_unique<CudaGraphExec>();
         if (!slot->valid()) {
             try {
-                if (verify_sessions) verify_sessions->require_cuda_graph_headroom(ctx, *slot, start_pos, verify_kv_end);
+                if (verify_sessions) {
+                    try {
+                        verify_sessions->require_cuda_graph_headroom(ctx, *slot, start_pos, verify_kv_end);
+                    } catch (const CudaGraphHeadroomError&) {
+                        gc->headroom_denied = true;
+                        throw;
+                    }
+                }
                 slot->capture(stream, fn);
             } catch (...) {
                 gc->capture_failed = true;
@@ -1405,8 +1434,23 @@ void execute_qwen4exp_trunk_cuda(
 
         // Prepare causal tiles in order. The routed FFN below keeps its expert
         // window for the complete logical chunk, independent of those tiles.
-        for (int sub = 0; sub < M; sub += sub_cap) {
-            const int sm = std::min(sub_cap, M - sub);
+        // Independent linear work spans a full group. The recurrent state
+        // and sparse attention still advance by exactly one old tile.
+        // Only the two combined Q8_A HC projections may use grouped decode math.
+        const auto grouped_weights = [](const Tensor& down, const Tensor& up) {
+            return down.data && up.data && down.dtype == DType::Q8_A && up.dtype == DType::Q8_A &&
+                !down.hadamard_block && !up.hadamard_block &&
+                (reinterpret_cast<uintptr_t>(down.data) & 15) == 0;
+        };
+        const bool wide_hc = group_hc && !q4l.has_ple &&
+            grouped_weights(q4l.hc_attn_down_inject, q4l.hc_attn_up) &&
+            grouped_weights(q4l.hc_ffn_down_inject, q4l.hc_ffn_up);
+        const auto mix_path = wide_hc ? HcMixPath::Groups8 : HcMixPath::Trunk;
+        const bool wide_gdn = grouped_prompt && !q4l.has_ple && q4l.kind == 1;
+        const int span = wide_hc || wide_gdn ? M : sub_cap;
+        const int hc_rows = wide_hc ? M : sub_cap;
+        for (int sub = 0; sub < M; sub += span) {
+            const int sm = std::min(span, M - sub);
             float* sub_res_hc = res_hc.ptr<float>() + static_cast<size_t>(sub) * hc_dim;
             float* sub_mixed = mixed.ptr<float>() + static_cast<size_t>(sub) * H;
             float* sub_inject = inject.ptr<float>() + static_cast<size_t>(sub) * hc;
@@ -1423,15 +1467,19 @@ void execute_qwen4exp_trunk_cuda(
 
             // Attention / GDN sublayer
             pp_run(pp.hc_ms, [&]() {
-                run_hc_mix(ctx, sub_res_hc, q4l.hc_attn_norm, q4l.hc_attn_down_inject,
-                           q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
-                           sub_mixed, sub_inject, sm, hc, H, hc_lr, eps, use_fused, verify, HcMixPath::Trunk);
+                for (int r = 0; r < sm; r += hc_rows) {
+                    run_hc_mix(ctx, sub_res_hc + r * hc_dim, q4l.hc_attn_norm, q4l.hc_attn_down_inject,
+                               q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
+                               sub_mixed + r * H, sub_inject + r * hc, std::min(hc_rows, sm - r),
+                               hc, H, hc_lr, eps, use_fused, verify, mix_path);
+                }
             });
             record_draft_tap(il, sub_mixed, sub, sm);
             if (q4l.kind == 1) {
                 pp_run(pp.gdn_ms, [&]() {
                     run_qwen4_gdn(ctx, gdn_layers[q4l.sub_index], gdn_states[q4l.sub_index], q4l.sub_index,
-                                  sub_mixed, block_out.ptr<float>(), sm, use_fused, verify, gdn_replay);
+                                  sub_mixed, block_out.ptr<float>(), sm, use_fused, verify, gdn_replay,
+                                  wide_gdn ? sub_cap : 0);
                 });
             } else {
                 if (le) {
@@ -1442,9 +1490,12 @@ void execute_qwen4exp_trunk_cuda(
                     FUSIONRT_CUDA_CHECK(cudaEventRecord(le->qsa_a, stream));
                 }
                 pp_run(pp.qsa_ms, [&]() {
-                    run_qwen4_qsa(ctx, dense_layers[q4l.sub_index], q4l, q4, kv_states[q4l.sub_index], q4_state,
-                                  sub_mixed, block_out.ptr<float>(), sm, start_pos + sub, use_fused, verify, q4_replay,
-                                  nullptr, nullptr, 0, mrope_positions ? mrope_positions + 4 * sub : nullptr, rope_offset);
+                    for (int r = 0; r < sm; r += sub_cap) {
+                        run_qwen4_qsa(ctx, dense_layers[q4l.sub_index], q4l, q4, kv_states[q4l.sub_index], q4_state,
+                                      sub_mixed + r * H, block_out.ptr<float>() + r * H, std::min(sub_cap, sm - r),
+                                      start_pos + sub + r, use_fused, verify, q4_replay, nullptr, nullptr, 0,
+                                      mrope_positions ? mrope_positions + 4 * (sub + r) : nullptr, rope_offset);
+                    }
                 });
                 if (le) {
                     FUSIONRT_CUDA_CHECK(cudaEventRecord(le->qsa_b, stream));
@@ -1456,10 +1507,12 @@ void execute_qwen4exp_trunk_cuda(
             }
             pp_run(pp.hc_ms, [&]() {
                 // MoE FFN sublayer
-                run_hc_mix(ctx, sub_res_hc, q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
-                           q4l.hc_ffn_down, q4l.hc_ffn_up, q4l.hc_ffn_inject,
-                           sub_mixed, sub_inject, sm, hc, H, hc_lr, eps, use_fused, verify,
-                           HcMixPath::Trunk, block_out.ptr<float>());
+                for (int r = 0; r < sm; r += hc_rows) {
+                    run_hc_mix(ctx, sub_res_hc + r * hc_dim, q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
+                               q4l.hc_ffn_down, q4l.hc_ffn_up, q4l.hc_ffn_inject,
+                               sub_mixed + r * H, sub_inject + r * hc, std::min(hc_rows, sm - r),
+                               hc, H, hc_lr, eps, use_fused, verify, mix_path, block_out.ptr<float>() + r * H);
+                }
             });
         }
         if (le) {
@@ -1785,6 +1838,20 @@ size_t layered_fold_workspace(const CudaModelWeights& weights, const CudaSession
 void fold_layered_trunk_replay(CudaContext& ctx, const CudaModelWeights& weights, CudaSessionManager& sessions,
                                const CudaTrunkReplay& replay, int columns) {
     replay.records.fold(ctx, weights, sessions.qwen4exp_state(), columns);
+}
+
+bool layered_verification_deferred(CudaSessionManager& sessions, int rows) {
+    const auto& cache = sessions.qwen4exp_state().graph_caches[static_cast<size_t>(rows)];
+    return cache && cache->headroom_denied;
+}
+
+void prepare_layered_verification(CudaContext& ctx, CudaSessionManager& sessions,
+                                  int rows, int first, int end) {
+    auto& cache = sessions.qwen4exp_state().graph_caches[static_cast<size_t>(rows)];
+    // Retry only a memory refusal on a later request. Never recapture
+    // inside a traversal that still references this cache's segment arrays.
+    if (cache && cache->headroom_denied) cache.reset();
+    if (!cache) sessions.prepare_cuda_graph_memory(ctx, first, end);
 }
 
 bool layered_trunk_graph_ready(CudaSessionManager& sessions, int rows) {

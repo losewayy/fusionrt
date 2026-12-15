@@ -879,8 +879,32 @@ void CudaSessionManager::validate_cuda_kv_capacity(int tokens) const {
             std::to_string(needed) + " bytes, exceeding the " + std::to_string(budget) + "-byte KV budget");
 }
 
+// Only called outside capture. A draft may create its own executable after
+// prefill, so check live residency again at the first use of each verifier.
+void CudaSessionManager::prepare_cuda_graph_memory(CudaContext& ctx, int first_write, int end) {
+#ifdef _WIN32
+    const auto pending = cuda_kv_pool_.pending_growth_bytes(active().pages, first_write, end);
+    for (const auto& pool : weights_.moe_pools()) {
+        if (!pool || !pool->has_elastic_vmm()) continue;
+        const auto memory = sample_cuda_memory(ctx);
+        const auto room = memory.expert_room(ctx.device_profile().elastic_vram, true, pending);
+        if (!room.yield_bytes) break;
+        const int old_slots = pool->l1_slots;
+        pool->yield_elastic_vram(ctx, room.yield_bytes);
+        if (pool->l1_slots != old_slots) {
+            invalidate_graph_();
+            ++expert_residency_gen_;
+        }
+    }
+#else
+    (void)ctx;
+    (void)first_write;
+    (void)end;
+#endif
+}
+
 void CudaSessionManager::promote_cuda_expert_slabs(CudaContext& ctx, int budgeted_tokens,
-                                                   std::span<CudaSparseMoELayer> moe_layers) {
+                                                   std::span<CudaSparseMoELayer> moe_layers, bool graph) {
     if (elasticity_.admission_paused()) return;
     if (cuda_kv_pool_.bytes() < cuda_kv_pool_.reserved_bytes()) {
         ctx.synchronize();
@@ -893,18 +917,26 @@ void CudaSessionManager::promote_cuda_expert_slabs(CudaContext& ctx, int budgete
     const auto pages = std::max(leased_pages_, static_cast<size_t>(1 + std::max(0, budgeted_tokens - 1) / kKvPageTokens));
     const auto required = std::max(cuda_kv_pool_.reserved_bytes(), per_page * pages);
     {
-        bool regrown = false;
+        bool resized = false;
+        // The first page has no pool metadata yet. Use the actual request
+        // extent, accounting only for pages not backed by the current pool.
+        const auto pending = required - cuda_kv_pool_.reserved_bytes();
         std::vector<CudaMoePool*> seen;
         for (const auto& layer : moe_layers) {
             auto* pool = layer.global_pool.get();
             if (!pool || !pool->has_elastic_vmm() || std::ranges::find(seen, pool) != seen.end()) continue;
             seen.push_back(pool);
             const int old_slots = pool->l1_slots;
-            pool->regrow_elastic_vram(ctx, required);
-            // A partially backed VMM segment can hold more slots without mapping new bytes.
-            regrown |= pool->l1_slots > old_slots;
+            const auto memory = sample_cuda_memory(ctx);
+            const auto room = memory.expert_room(ctx.device_profile().elastic_vram, graph, pending);
+            if (room.yield_bytes)
+                pool->yield_elastic_vram(ctx, room.yield_bytes);
+            else
+                pool->regrow_elastic_vram(ctx, required, room.grow_bytes);
+            // A partly backed segment can change capacity without mapping bytes.
+            resized |= pool->l1_slots != old_slots;
         }
-        if (regrown) {
+        if (resized) {
             invalidate_graph_();
             ++expert_residency_gen_;
         }

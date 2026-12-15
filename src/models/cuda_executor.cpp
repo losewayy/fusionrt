@@ -4,6 +4,7 @@
 #include "draft_provider.h"
 #include "cuda_moe_pool.h"
 #include "cuda_prompt_group.h"
+#include "cuda_prompt_tail.h"
 #include "cuda_moe_prefetch.h"
 #include "cuda_shared_expert_prefill.h"
 #include "multimodal_positions.h"
@@ -917,15 +918,53 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
         (qwen4_prefill::enabled() || (!ctx.moe_route_trace &&
          static_cast<int64_t>(start_pos) + count >= kWindowPrefillRows && ranked_prompt_ready(weights_)));
     const int bulk = canonical ? qwen4_prefill::aligned_prefix(start_pos, count) : count;
+    // Known inputs are an all-accepted verification prefix. Keep the final
+    // prompt row on the original live step (including logits and draft anchor).
+    // Aligned DFlash2 context and K/V projections are uploaded as Q8_A.
+    // On other shapes, avoid the four-row BF16 -> FP16 cuBLAS crossover.
+    const int width = weights_.config().dense.hidden_size % 256 == 0 ? qwen4_prefill::kMixedRows : 3;
+    const bool try_tail = canonical &&
+        start_pos > 0 && count < kWindowPrefillRows && count - bulk >= 3 &&
+        !qwen4_prefill::enabled() && !sizing_workspace_ && !capture_mtp_hidden_ &&
+        !prof_acc().enabled && ctx.cpu_moe_q8() && ctx.prefill_batch() >= width &&
+        draft && draft->window_size() >= width && draft->proposal_capacity() >= qwen4_prefill::kMixedRows - 1;
+    auto known_prefix = [&](int pos, std::span<const int32_t> input) {
+        const auto device = ctx.activate();
+        if (!CudaPromptGroup::supported(ctx, weights_)) return false;
+        if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
+        apply_device_tuning(ctx);
+        const int n = static_cast<int>(input.size());
+        if (sam_verify_batch_limit(ctx, n) < n) return false;
+        const int H = static_cast<int>(weights_.embeddings().shape[1]);
+        ensure_kv(ctx, pos, pos + n);
+        append_verified_prompt(ctx, weights_, sessions_, *draft, work_.logits, pos, input, [&](Tensor& hidden) {
+            if (weights_.upload_token_rows(ctx, input, hidden.ptr<float>(), weights_.config().embed_scale)) return;
+            Tensor ids = cuda_scratch(ctx, {n}, DType::I32);
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.ptr(), input.data(), input.size_bytes(),
+                                                cudaMemcpyHostToDevice, ctx.stream()));
+            embed_tokens(ctx, weights_.embeddings(), ids, hidden, n, H, weights_.config().embed_scale);
+        });
+        if (cancel) {
+            ctx.synchronize();
+            if (cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
+        }
+        return true;
+    };
     for (int done = 0; done < count; ) {
-        const int rows = done < bulk ? bulk : 1;
+        const int pos = start_pos + done;
+        const int n = qwen4_prefill::replay_rows(count - done, width,
+            save_prefix_checkpoints ? prefix_anchor_tokens - pos : 0);
+        const bool folded = try_tail && done >= bulk && n >= 2 &&
+            known_prefix(pos, {token_ids + done, static_cast<size_t>(n)});
+        const int rows = done < bulk ? bulk : folded ? n : 1;
         const bool last = done + rows == count;
-        execute_prefill_chunks(ctx, token_ids + done, rows, start_pos + done, use_fused, layer_trace, op_trace, last,
-                               save_prefix_checkpoints, inputs_embeds, cancel, nullptr, allow_row_prune,
-                               prefix_anchor_tokens, nullptr, rope_offset, draft);
+        if (!folded)
+            execute_prefill_chunks(ctx, token_ids + done, rows, pos, use_fused, layer_trace, op_trace, last,
+                                   save_prefix_checkpoints, inputs_embeds, cancel, nullptr, allow_row_prune,
+                                   prefix_anchor_tokens, nullptr, rope_offset, draft);
         done += rows;
         if (!last) {
-            weights_.finish_moe_async_step(ctx, true);
+            if (!folded) weights_.finish_moe_async_step(ctx, true);
             if (save_prefix_checkpoints && start_pos + done == prefix_anchor_tokens)
                 save_prefix_checkpoint(ctx, prefix_anchor_tokens, nullptr, true);
         }

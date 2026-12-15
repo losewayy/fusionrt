@@ -50,6 +50,9 @@ public:
     size_t reserved_bytes() const { return reserve_bytes_; }
     size_t backed_bytes() const { return backed_bytes_; }
     int backed_cells() const;
+    // Predict physical commitment without changing mappings. Shrink can only
+    // release complete trailing chunks, while growth is granularity-aligned.
+    size_t backing_for_cells(int cells) const;
     int max_cells() const { return config_.max_cells; }
     size_t granularity_bytes() const { return granularity_; }
     size_t chunk_allocation_bytes() const { return chunk_bytes_; }
@@ -108,6 +111,7 @@ inline void VmmElasticKv::release() {
 }
 inline bool VmmElasticKv::is_supported(int) { return false; }
 inline int VmmElasticKv::backed_cells() const { return 0; }
+inline size_t VmmElasticKv::backing_for_cells(int) const { return 0; }
 inline size_t VmmElasticKv::device_free_bytes() const { return 0; }
 inline bool VmmElasticKv::ensure_cells(int, size_t) { return false; }
 inline bool VmmElasticKv::shrink_to_cells(int) { return false; }

@@ -115,6 +115,20 @@ void live_residency_headroom() {
     require(physical.headroom() == 0, "Zero physical free is not an unavailable sample");
 
     constexpr size_t pending_kv = 100 * MiB;
+    auto scoped = physical;
+    scoped.nvml_free = 3 * GiB;
+    const auto needed = scoped.static_reserve(true) + scoped.graph_reserve() + pending_kv;
+    scoped.wddm->usage = scoped.wddm->budget + 35 * MiB;
+    auto room = scoped.expert_room(true, true, pending_kv);
+    require(room.yield_bytes == needed + 35 * MiB && !room.grow_bytes,
+            "Return the live budget overage as well as the upcoming graph and KV bytes");
+    scoped.wddm->usage = scoped.wddm->budget - needed - 7 * MiB;
+    room = scoped.expert_room(true, true, pending_kv);
+    require(!room.yield_bytes && room.grow_bytes == 7 * MiB,
+            "Only grow complete expert slots from available space");
+    room = scoped.expert_room(true, false, pending_kv);
+    require(!room.yield_bytes && room.grow_bytes == 7 * MiB + scoped.graph_reserve(),
+            "Eager requests need no graph workspace");
     physical.nvml_free = physical.static_reserve(true) + physical.graph_reserve() + pending_kv;
     require(physical.has_graph_headroom(true, pending_kv), "Allow capture at the exact reserve boundary");
     --*physical.nvml_free;
@@ -272,16 +286,14 @@ void live_moe_and_pinned_admission() {
 
     using fusionrt::cuda_moe_arena_reserve;
     constexpr size_t arena = 8400 * MiB;
-    require(cuda_moe_arena_reserve(arena, 2048 * MiB, 0, true, false) == 2048 * MiB &&
-            cuda_moe_arena_reserve(arena, 2048 * MiB, 0, false, false) == 2048 * MiB,
-            "Honor an explicit reserve larger than the automatic cap");
-    require(cuda_moe_arena_reserve(arena, 400 * MiB, 192 * MiB, true, true) == 592 * MiB &&
-            cuda_moe_arena_reserve(384 * MiB, 400 * MiB, 192 * MiB, true, true) == 64 * MiB &&
-            cuda_moe_arena_reserve(384 * MiB, 400 * MiB, 192 * MiB, false, true) == 48 * MiB,
-            "Preserve automatic reserve and graph headroom limits on both backends");
-    require(cuda_moe_arena_reserve(arena, arena, arena, true, false) == arena / 2 &&
-            cuda_moe_arena_reserve(0, arena, arena, true, false) == 0,
-            "Explicit reserves and graph headroom must leave room for model placement");
+    require(cuda_moe_arena_reserve(arena, 0) == 0 &&
+            cuda_moe_arena_reserve(arena, 400) == 400 * MiB &&
+            cuda_moe_arena_reserve(arena, 2048) == 2048 * MiB &&
+            cuda_moe_arena_reserve(arena, 6000) == 6000 * MiB,
+            "Only explicit extra reserves reduce the MoE budget, including the old default");
+    require(cuda_moe_arena_reserve(400 * MiB - 1, 400) == 400 * MiB - 1 &&
+            cuda_moe_arena_reserve(0, 400) == 0,
+            "A request larger than the remaining budget must not wrap or silently shrink to half");
 
     fusionrt::HostPinBudget quota(11706 * MiB);
     auto pool = quota.reserve(9000 * MiB);

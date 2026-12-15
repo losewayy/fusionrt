@@ -98,8 +98,10 @@ struct MoEConfig {
     // models never use the arena path.
     bool global_arena = true;
     std::string heat_profile;      // .fprof heat profile loaded/saved by placement
-    int vram_reserve_mib = 400;    // explicit VRAM reserve kept outside the expert pool
-    int ram_reserve_mib = 2048;    // host RAM reserve kept outside the L2 complement
+    // Optional extra space outside automatic placement, in MiB. Zero adds no
+    // margin to the device commitments or host allocations already accounted for.
+    int vram_reserve_mib = 0;
+    int ram_reserve_mib = 0;
     // Opt-in pinned L2 cold expert tier (0 = off [default], -1 = auto, >0 = GiB cap).
     // Always preserves a >= 5 GiB Windows/OS safety floor.
     int pin_l2_gib = 0;

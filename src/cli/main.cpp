@@ -66,7 +66,8 @@ void print_usage(std::string_view command = {}) {
                            "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB] [--nvme-kv-gb GiB] [--nvme-kv-dir PATH] [--kv-cache-dir PATH] [--kv-cache-gb GiB]\n"
                            "        [--kv-cache-min-tokens N] [--gdn-state-dtype fp32|bf16]\n"
                            "  [--moe-gpu-experts N] [--moe-route-profile FILE] [--moe-dynamic-cache]\n"
-                           "  [--moe-global-arena|--no-moe-global-arena] [--moe-fprof FILE] [--save-moe-fprof FILE] [--vram-reserve-mib N] [--ram-reserve-mib N]\n"
+                           "  [--moe-global-arena|--no-moe-global-arena] [--moe-fprof FILE] [--save-moe-fprof FILE]\n"
+                           "  [--vram-reserve-mib N] [--ram-reserve-mib N] (extra placement reserves; default 0)\n"
                            "  [--pin-l2 auto|GiB] [--hc8|--no-hc8] [--mtp-draft-q2]\n";
     const auto vulkan = "  Vulkan: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4] [--profile FILE|--no-profile]\n";
     const auto elastic = "  [--elastic-vram|--no-elastic-vram] (enabled by default)\n";
@@ -286,7 +287,8 @@ struct CudaPlacementOptions {
     bool global_arena = true;
     std::string heat_profile;
     std::string save_heat_profile;
-    int vram_reserve_mib = 400, ram_reserve_mib = 2048, pin_l2_gib = 0;
+    std::optional<int> vram_reserve_mib, ram_reserve_mib;
+    int pin_l2_gib = 0;
     bool hc8 = false, mtp_draft_q2 = false;
 
     bool parse_flag(std::string_view option) {
@@ -319,8 +321,8 @@ struct CudaPlacementOptions {
         config.moe.dynamic_cache = dynamic_cache;
         config.moe.global_arena = global_arena;
         config.moe.heat_profile = heat_profile;
-        config.moe.vram_reserve_mib = vram_reserve_mib;
-        config.moe.ram_reserve_mib = ram_reserve_mib;
+        if (vram_reserve_mib) config.moe.vram_reserve_mib = *vram_reserve_mib;
+        if (ram_reserve_mib) config.moe.ram_reserve_mib = *ram_reserve_mib;
         config.moe.pin_l2_gib = pin_l2_gib;
         config.moe.mtp_draft_q2 = mtp_draft_q2;
         config.qwen4exp.ngram_table_path = ngram_table;

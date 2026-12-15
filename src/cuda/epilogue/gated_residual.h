@@ -79,6 +79,11 @@ void hc_norm_pack_q8_1(float* residual, const float* norm, const float* previous
 void hc_scale_silu_pack_q8_1(const float* down, void* packed, float* inject,
                              int rows, int streams, int rank, bool decode, cudaStream_t stream);
 
+// Full groups of eight rows. Preserve the per-tile GEMV reduction order.
+void hc_down_groups8(const void* packed, const void* down, float* low, int rows, int channels,
+                     int width, cudaStream_t stream);
+void hc_up_groups8(const void* packed, const void* up, HcReadRows input, float* mixed,
+                   int rows, int width, cudaStream_t stream);
 void hc_up_mmq_q8_a(const void* packed, const void* up, HcReadRows input, float* mixed,
                      int rows, int width, cudaStream_t stream);
 void hc_up_gemv_q8_a(const void* packed, const void* up, HcReadRows input, float* mixed,

@@ -16,14 +16,13 @@
 
 namespace fusionrt {
 
-// Keep the historical automatic limit on small devices. An explicit reserve
-// can leave more headroom than automatic placement, but cannot consume over half.
-constexpr size_t cuda_moe_arena_reserve(size_t available, size_t requested, size_t mtp_extra,
-                                         bool uses_wddm, bool automatic) noexcept {
-    const size_t divisor = automatic ? (uses_wddm ? 6 : 8) : 2;
-    const size_t limit = available / divisor;
-    const size_t base = std::min(requested, limit);
-    return base + std::min(mtp_extra, limit - base);
+// Charge the requested margin once. An oversized request exhausts the
+// budget so the usual placement failure path reports the unmet commitments.
+constexpr size_t cuda_moe_arena_reserve(size_t available, int requested_mib) noexcept {
+    if (requested_mib <= 0) return 0;
+    constexpr size_t mib = 1024 * 1024;
+    const auto count = static_cast<size_t>(requested_mib);
+    return count > available / mib ? available : count * mib;
 }
 
 struct CudaMoeDeviceBudget {
@@ -82,6 +81,21 @@ struct CudaMemoryBudget {
     }
 
     size_t budget() const { return wddm ? std::min(wddm->budget, total) : total; }
+    struct ExpertRoom {
+        size_t yield_bytes;
+        size_t grow_bytes;
+    };
+
+    // CUDA reports zero free bytes even when the WDDM budget has shrunk
+    // below current usage. Repay that debt before recapturing a graph.
+    ExpertRoom expert_room(bool elastic, bool graph, size_t pending_kv) const {
+        const auto reserve = fit_offload::add(static_reserve(elastic), graph ? graph_reserve() : 0);
+        const auto needed = fit_offload::add(reserve, pending_kv);
+        const auto live = headroom();
+        if (live >= needed) return {0, live - needed};
+        const auto debt = wddm && wddm->usage > wddm->budget ? wddm->usage - wddm->budget : 0;
+        return {fit_offload::add(needed - live, debt), 0};
+    }
 
     std::optional<size_t> profile_headroom(double vram_total_mb, size_t reclaimable = 0,
                                            size_t known_resident = 0) const {

@@ -1158,7 +1158,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
     if (uploads.queued()) {
         uploads.finish();
         auto& pool = *built_pools.front();
-        mapped_load.finish(pool);
+        mapped_load.finish(pool, static_cast<size_t>(std::max(0, cfg_out.moe.ram_reserve_mib)) << 20);
         std::clog << "MoE parallel upload: gpu_slots=" << pool.l1_slots
                   << " host_copy_begin=" << pool.host_copy_begin << '\n';
     }
@@ -1846,8 +1846,9 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     sync_moe_device_dispatch(ctx);
 #ifdef _WIN32
     if (moe_pools_.size() == 1 && moe_pools_.front()->host_copy_begin >= 0) {
-        if (elastic_host::host_memory_healthy() && query_host_available_memory_bytes() &&
-            !elastic_host::under_pressure()) return true;
+        // A valid page plan already retired surplus duplicate values.
+        // Trimming the entire process here would undo that selection.
+        if (elastic_host::host_memory_healthy() && query_host_available_memory_bytes()) return true;
         moe_pools_.front()->host_copy_begin = -1;
     }
 #endif

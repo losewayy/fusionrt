@@ -30,6 +30,10 @@ void test_host_cache_budget() {
         if (!ok) throw std::runtime_error(message);
     };
 
+    const MoEConfig defaults;
+    check(defaults.vram_reserve_mib == 0 && defaults.ram_reserve_mib == 0,
+          "Automatic MoE placement must not request additional reserves");
+
 #if defined(_WIN32) || defined(__linux__)
     const size_t total = query_host_total_memory_bytes();
     const size_t avail = query_host_available_memory_bytes();

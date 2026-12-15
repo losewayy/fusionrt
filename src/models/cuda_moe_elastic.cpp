@@ -123,6 +123,20 @@ size_t CudaMoePool::elastic_vram_bytes() const {
     return total;
 }
 
+// The three planes have independent VMM chunk boundaries. Maximize usable
+// slots under a single byte budget instead of growing the first plane until
+// it consumes the space needed by the other two.
+static int backed_slot_target(const CudaMoePool& pool, int low, int high, size_t budget) {
+    while (low < high) {
+        const int mid = low + (high - low + 1) / 2;
+        const auto total = pool.vmm_gate->backing_for_cells(mid) +
+            pool.vmm_down->backing_for_cells(mid) + (pool.vmm_up ? pool.vmm_up->backing_for_cells(mid) : 0);
+        if (total <= budget) low = mid;
+        else high = mid - 1;
+    }
+    return low;
+}
+
 size_t CudaMoePool::reclaim_elastic_vram(CudaContext& ctx, size_t target_kv_bytes, bool allocation_failed) {
     if (!has_elastic_vmm() || !readonly_cache || prefill_active || prefetch_slots > 0) return 0;
     const size_t unit = slot_weight_bytes();
@@ -136,10 +150,15 @@ size_t CudaMoePool::reclaim_elastic_vram(CudaContext& ctx, size_t target_kv_byte
 
     size_t need = kv_over > already_yielded ? (kv_over - already_yielded) : 0;
     if (allocation_failed) need = std::max(need, size_t{64} << 20);
-    // Add 32 MiB rounding slack per VMM plane so cuMemRelease frees at least `need` bytes.
-    const size_t plane_slack = (vmm_up ? 3u : 2u) * (size_t{32} << 20);
-    const int drop = static_cast<int>((need + plane_slack + unit - 1) / unit);
-    const int new_slots = std::max(min_safe, l1_slots - std::max(1, drop));
+    return yield_elastic_vram(ctx, need);
+}
+
+size_t CudaMoePool::yield_elastic_vram(CudaContext& ctx, size_t bytes) {
+    if (!bytes || !has_elastic_vmm() || !readonly_cache || prefill_active || prefetch_slots > 0) return 0;
+    const int min_safe = std::max(min_l1_slots, static_cast<int>(layers.size()) + 16);
+    if (l1_slots <= min_safe) return 0;
+    const auto before_bytes = elastic_vram_bytes();
+    const int new_slots = backed_slot_target(*this, min_safe, l1_slots, before_bytes - std::min(before_bytes, bytes));
     if (new_slots >= l1_slots) return 0;
 
     const auto device = ctx.activate();
@@ -148,7 +167,6 @@ size_t CudaMoePool::reclaim_elastic_vram(CudaContext& ctx, size_t target_kv_byte
     FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
 
     const int old_slots = l1_slots;
-    const size_t before_bytes = elastic_vram_bytes();
     if (!arena.shrink_l1_slots(new_slots)) return 0;
     sync_pool_slot_maps(*this, ctx, new_slots);
     FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
@@ -160,41 +178,41 @@ size_t CudaMoePool::reclaim_elastic_vram(CudaContext& ctx, size_t target_kv_byte
     const size_t after_bytes = elastic_vram_bytes();
     const size_t freed = before_bytes > after_bytes ? (before_bytes - after_bytes) : 0;
     std::clog << "MoE VMM elastic shrink: l1_slots=" << old_slots << "->" << new_slots
-              << " freed_bytes=" << freed << " target_kv_bytes=" << target_kv_bytes
-              << (allocation_failed ? " (oom_retry)" : "") << '\n';
+              << " freed_bytes=" << freed << " requested_bytes=" << bytes << '\n';
     return freed;
 }
 
-size_t CudaMoePool::regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_bytes) {
+size_t CudaMoePool::regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_bytes, size_t grow_bytes) {
     if (!has_elastic_vmm() || !readonly_cache || prefill_active || prefetch_slots > 0) return 0;
     if (l1_slots >= max_l1_slots) return 0;
     const size_t unit = slot_weight_bytes();
     if (!unit) return 0;
 
     const size_t kv_over = kv_reserved_bytes > elastic_kv_floor_bytes ? (kv_reserved_bytes - elastic_kv_floor_bytes) : 0;
-    const size_t plane_slack = (vmm_up ? 3u : 2u) * (size_t{32} << 20);
-    const int reserved_slots = kv_over > 0 ? static_cast<int>((kv_over + plane_slack + unit - 1) / unit) : 0;
-    const int target_slots = std::clamp(max_l1_slots - reserved_slots, l1_slots, max_l1_slots);
-    if (target_slots <= l1_slots + 8) return 0;
+    const auto reserved = std::min(static_cast<size_t>(max_l1_slots), (kv_over + unit - 1) / unit);
+    const auto before_bytes = elastic_vram_bytes();
+    const int ceiling = max_l1_slots - static_cast<int>(reserved);
+    const int target_slots = backed_slot_target(*this, l1_slots, ceiling,
+        before_bytes + std::min(grow_bytes, static_cast<size_t>(max_l1_slots) * unit));
+    if (target_slots <= l1_slots) return 0;
 
     const auto device = ctx.activate();
     finish_async_step(ctx, ctx.stream(), true);
     drain_swaps(ctx.stream());
-
-    const size_t before_bytes = elastic_vram_bytes();
-    constexpr size_t kKeepFreeBytes = size_t{544} << 20;
-    (void)vmm_gate->ensure_cells(target_slots, kKeepFreeBytes);
-    if (vmm_up) (void)vmm_up->ensure_cells(target_slots, kKeepFreeBytes);
-    (void)vmm_down->ensure_cells(target_slots, kKeepFreeBytes);
+    const size_t live = vmm_gate->device_free_bytes();
+    const size_t stay_free = live - std::min(live, grow_bytes);
+    (void)vmm_gate->ensure_cells(target_slots, stay_free);
+    if (vmm_up) (void)vmm_up->ensure_cells(target_slots, stay_free);
+    (void)vmm_down->ensure_cells(target_slots, stay_free);
 
     int backed = std::min(vmm_gate->backed_cells(), vmm_down->backed_cells());
     if (vmm_up) backed = std::min(backed, vmm_up->backed_cells());
     const int actual_slots = std::clamp(backed, l1_slots, target_slots);
-    if (actual_slots <= l1_slots) {
-        (void)vmm_gate->shrink_to_cells(l1_slots);
-        if (vmm_up) (void)vmm_up->shrink_to_cells(l1_slots);
-        (void)vmm_down->shrink_to_cells(l1_slots);
-        return 0;
+    if (actual_slots < target_slots) {
+        (void)vmm_gate->shrink_to_cells(actual_slots);
+        if (vmm_up) (void)vmm_up->shrink_to_cells(actual_slots);
+        (void)vmm_down->shrink_to_cells(actual_slots);
+        if (actual_slots <= l1_slots) return 0;
     }
 
     const int old_slots = l1_slots;
