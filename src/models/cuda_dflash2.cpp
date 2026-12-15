@@ -1,6 +1,7 @@
 #include "cuda_dflash2.h"
 #include "cuda_draft_commit.h"
 #include "cuda_dispatch.h"
+#include "cuda_memory_budget.h"
 #include "cuda_weights.h"
 #include "dflash2_selector.h"
 #include "model_loader.h"
@@ -112,6 +113,7 @@ public:
     CudaDFlash2(CudaContext& ctx, DFlash2Weights weights, const CudaModelWeights& target);
     ~CudaDFlash2() override;
 
+    void prepare_shortlist_cache(CudaContext& ctx);
     int proposal_capacity() const override { return g().width - 1; }
     int window_size() const override { return g().window; }
     bool rewind_to(std::span<const int32_t> prefix_tokens) override;
@@ -171,6 +173,7 @@ private:
     void* succ_mapped_host_ = nullptr;
     const uint16_t* pred_dev_ = nullptr;
     const uint16_t* succ_dev_ = nullptr;
+    cuda_ops::DFlash2ShortlistCache shortlist_cache_{};
     bool mask_cached_ = false;
     bool graph_failed_ = false;
     CudaGraphExec propose_graph_;
@@ -189,6 +192,7 @@ private:
 CudaDFlash2::~CudaDFlash2() {
     propose_graph_.reset();
     release_prefill_observed();
+    if (shortlist_cache_.pred) (void)cudaFree(shortlist_cache_.pred);
     if (h_meta_) { (void)cuda_host_free(h_meta_); h_meta_ = nullptr; }
     if (h_shortlist_) { (void)cuda_host_free(h_shortlist_); h_shortlist_ = nullptr; }
     if (pred_mapped_host_) { (void)cuda_host_free(pred_mapped_host_); pred_mapped_host_ = nullptr; }
@@ -284,7 +288,7 @@ CudaDFlash2::CudaDFlash2(CudaContext& ctx, DFlash2Weights weights, const CudaMod
         (void)cudaGetLastError();
     }
 
-    // Zero-VRAM mapped host memory for BF16 selector codebooks (only ~15 KB read per draft step).
+    // Full BF16 codebooks back both the mapped selector and the optional device shortlist.
     const size_t cb_bytes = weights_.predecessor_codebook.bytes().size();
     if (cb_bytes > 0 && cb_bytes == weights_.successor_codebook.bytes().size()) {
         void* pm = nullptr;
@@ -411,6 +415,30 @@ void CudaDFlash2::note_shortlist_tokens(std::span<const int32_t> tokens) {
     }
 }
 
+void CudaDFlash2::prepare_shortlist_cache(CudaContext& ctx) {
+    if (!shortlist_len_ || !h_picks_ || !pred_dev_ || !succ_dev_ || g().head_dim != 128 ||
+        g().selector_top_k > 32 || g().selector_rank % 8 != 0) return;
+    // This optional allocation follows the mandatory draft weights. It already
+    // counts in subsequent live samples; do not reserve it in the load plan.
+    const size_t elements = static_cast<size_t>(shortlist_len_) * g().selector_rank;
+    const size_t bytes = 2 * elements * sizeof(uint16_t) + static_cast<size_t>(g().vocab) * sizeof(int32_t);
+    const auto memory = sample_cuda_memory(ctx);
+    if (memory.expert_room(ctx.device_profile().elastic_vram, true, 0).grow_bytes < bytes) return;
+
+    void* storage = nullptr;
+    const auto status = cudaMalloc(&storage, bytes);
+    if (status == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        return; // The existing mapped selector needs no device cache.
+    }
+    FUSIONRT_CUDA_CHECK(status);
+    auto* pred = static_cast<uint16_t*>(storage);
+    shortlist_cache_ = {pred, pred + elements, reinterpret_cast<int32_t*>(pred + 2 * elements)};
+    cuda_ops::dflash2_refresh_shortlist(shortlist_cache_, d_shortlist_ids_.ptr<int32_t>(),
+        0, shortlist_len_, g().selector_rank, pred_dev_, succ_dev_, ctx.stream());
+    FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+}
+
 void CudaDFlash2::flush_shortlist_updates(cudaStream_t stream) {
     if (!h_shortlist_ || shortlist_dirty_lo_ >= shortlist_dirty_hi_) return;
     const int count = shortlist_dirty_hi_ - shortlist_dirty_lo_;
@@ -419,6 +447,10 @@ void CudaDFlash2::flush_shortlist_updates(cudaStream_t stream) {
         h_shortlist_ + shortlist_dirty_lo_,
         static_cast<size_t>(count) * sizeof(int32_t),
         cudaMemcpyHostToDevice, stream));
+    if (shortlist_cache_.pred) {
+        cuda_ops::dflash2_refresh_shortlist(shortlist_cache_, d_shortlist_ids_.ptr<int32_t>(),
+            shortlist_dirty_lo_, count, g().selector_rank, pred_dev_, succ_dev_, stream);
+    }
     shortlist_dirty_lo_ = 0;
     shortlist_dirty_hi_ = 0;
 }
@@ -619,7 +651,7 @@ void CudaDFlash2::emit_propose_body(CudaContext& ctx, int limit, bool embed_anch
         cuda_ops::dflash2_candidate_path_greedy_f32(
             d_top_ids_.ptr<int32_t>(), d_top_vals_.ptr<float>(), d_projected_.ptr<float>(),
             pred_dev_, succ_dev_, d_meta_.ptr<int32_t>(), limit, g().selector_top_k, g().selector_rank,
-            d_picks_.ptr<cuda_ops::DFlash2Pick>(), stream);
+            d_picks_.ptr<cuda_ops::DFlash2Pick>(), stream, use_shortlist ? shortlist_cache_ : cuda_ops::DFlash2ShortlistCache{});
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
             h_picks_, d_picks_.ptr(), static_cast<size_t>(limit) * sizeof(cuda_ops::DFlash2Pick),
             cudaMemcpyDeviceToHost, stream));
@@ -820,7 +852,9 @@ size_t dflash2_attachment_bytes(const std::string& checkpoint) {
 
 std::unique_ptr<DraftProvider> create_dflash2_provider(CudaContext& ctx, DFlash2Weights weights,
                                                        const CudaModelWeights& target) {
-    return std::make_unique<CudaDFlash2>(ctx, std::move(weights), target);
+    auto draft = std::make_unique<CudaDFlash2>(ctx, std::move(weights), target);
+    draft->prepare_shortlist_cache(ctx);
+    return draft;
 }
 
 }  // namespace fusionrt

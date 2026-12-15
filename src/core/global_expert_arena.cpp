@@ -179,19 +179,30 @@ std::vector<GlobalExpertArena::SwapOp> GlobalExpertArena::plan_layer_swaps(
 std::vector<GlobalExpertArena::SwapOp> GlobalExpertArena::plan_batch_swaps(
     std::span<const std::pair<int, std::span<const int32_t>>> layer_routes,
     int total_budget, int per_layer_cap, size_t& round_robin_cursor,
-    bool force, int active_l1_limit, int first_slot) {
+    bool force, int active_l1_limit, int first_slot, bool staged_copy) {
     std::vector<SwapOp> plan;
     const size_t n_routes = layer_routes.size();
     if (!initialized_ || n_routes == 0 || total_budget <= 0 || per_layer_cap <= 0) return plan;
     const int min_sightings = (!force && config_.recent_window > 0) ? std::max(1, config_.recent_min) : 0;
 
     std::vector<uint8_t> protected_gid(static_cast<size_t>(total_), 0);
+    size_t ranks = 0, groups = 0;
     for (const auto& [layer, ids] : layer_routes) {
         if (layer < 0 || layer >= config_.num_layers) continue;
         const int base = layer * config_.experts_per_layer;
-        for (const int32_t expert : ids)
-            if (expert >= 0 && expert < config_.experts_per_layer) protected_gid[base + expert] = 1;
+        for (const int32_t expert : ids) {
+            if (expert < 0 || expert >= config_.experts_per_layer) continue;
+            auto& seen = protected_gid[base + expert];
+            ++ranks;
+            if (!seen) ++groups;
+            seen = 1;
+        }
     }
+    // The CPU reads a grouped expert once, but heat counts each rank. A staged
+    // promotion needs a host read, a staging write and a DMA read. Express
+    // that traffic in the same units as the heat difference.
+    const double transfer = staged_copy && !force && groups
+        ? 3.0 * static_cast<double>(ranks) / static_cast<double>(groups) : 0.0;
 
     const size_t limit = active_l1_limit >= 0
         ? std::min(slot_to_expert_.size(), static_cast<size_t>(active_l1_limit))
@@ -222,7 +233,7 @@ std::vector<GlobalExpertArena::SwapOp> GlobalExpertArena::plan_batch_swaps(
         return lhs < rhs;
     };
     const size_t cap = std::min(need_victims, static_cast<size_t>(per_layer_cap));
-    const double min_bar = force ? 0.0 : config_.swap_margin * min_victim_heat;
+    const double min_bar = force ? 0.0 : config_.swap_margin * min_victim_heat + transfer;
     std::vector<int32_t> global_cands;
     global_cands.reserve(std::min(static_cast<size_t>(total_),
         cap * static_cast<size_t>(config_.num_layers) + static_cast<size_t>(config_.experts_per_layer)));
@@ -248,7 +259,7 @@ std::vector<GlobalExpertArena::SwapOp> GlobalExpertArena::plan_batch_swaps(
     plan.reserve(take);
     size_t next_victim = 0;
     for (const int32_t cand : global_cands) {
-        if (!force && !(placement_heat_[cand] > config_.swap_margin * victims[next_victim].first)) {
+        if (!force && !(placement_heat_[cand] > config_.swap_margin * victims[next_victim].first + transfer)) {
             break;  // Candidates sorted descending, victims ascending: remaining pairs cannot pass margin.
         }
         SwapOp op;

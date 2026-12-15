@@ -38,6 +38,7 @@ class CudaModelWeights;
 struct CudaMoePrefillTile {
     int window = -1;
     bool last = false;
+    int source_rows = 0;  // Original router/shared tile if expert projections are paired.
 };
 
 struct CudaMoePool {
@@ -259,6 +260,9 @@ struct CudaMoePool {
     void begin_async_step(CudaContext& ctx, cudaStream_t stream);
     void finish_async_step(CudaContext& ctx, cudaStream_t stream, bool sync_stream = true);
     void stop_async_worker();
+    bool mapped_rotations() const {
+        return restored_tail_begin_ == 1 && readonly_cache && !disjoint_l2 && !prefetch;
+    }
     void async_worker_loop();
     void launch_swaps_for_layer(int pool_layer, std::span<const int32_t> recent_experts,
                                 cudaStream_t stream, bool force, int max_moves,

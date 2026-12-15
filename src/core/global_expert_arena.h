@@ -99,7 +99,7 @@ public:
     std::vector<SwapOp> plan_batch_swaps(
         std::span<const std::pair<int, std::span<const int32_t>>> layer_routes,
         int total_budget, int per_layer_cap, size_t& round_robin_cursor,
-        bool force = false, int active_l1_limit = -1, int first_slot = 0);
+        bool force = false, int active_l1_limit = -1, int first_slot = 0, bool staged_copy = false);
     bool release_slot_for_swap(int32_t slot, int32_t expected_expert);
     bool complete_swap(int32_t slot, int32_t promote_expert);
     // Publish (released slot, incoming gid) pairs after the copy event.

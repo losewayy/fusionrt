@@ -1318,6 +1318,12 @@ void execute_qwen4exp_trunk_cuda(
     // itself and keep the slot live through the last FFN read.
     const auto& staging = weights.weight_staging();
     CudaWeightStaging::Pass pass(&staging, stream);
+    // Let the next attention norm consume the MoE output while reading the
+    // residual. PLE, trace and final outputs require the update immediately.
+    const bool fuse_residual = tiled_moe && M >= 1024 && !defer_post_moe && !verify &&
+        !q4_replay && !gdn_replay && !layer_trace && !ctx.moe_route_trace && !weights.streams_weights() &&
+        !group && use_fused && hc == 4 && H == 2048 && hc_lr == 256 && ctx.info().sm_major >= 8;
+    bool pending_residual = false;
     for (int il = 0; il < cfg.num_layers; ++il) {
         if (staging.streams_layer(il)) {
             pass.enter(il);
@@ -1471,7 +1477,8 @@ void execute_qwen4exp_trunk_cuda(
                     run_hc_mix(ctx, sub_res_hc + r * hc_dim, q4l.hc_attn_norm, q4l.hc_attn_down_inject,
                                q4l.hc_attn_down, q4l.hc_attn_up, q4l.hc_attn_inject,
                                sub_mixed + r * H, sub_inject + r * hc, std::min(hc_rows, sm - r),
-                               hc, H, hc_lr, eps, use_fused, verify, mix_path);
+                               hc, H, hc_lr, eps, use_fused, verify, mix_path,
+                               pending_residual ? sub_mixed + r * H : nullptr);
                 }
             });
             record_draft_tap(il, sub_mixed, sub, sm);
@@ -1532,16 +1539,21 @@ void execute_qwen4exp_trunk_cuda(
             // Attention no longer uses block_out; both paths use the same stream.
             if (moe.try_prefill_expert_chunk(ctx, mixed, block_out, M, sub_cap, use_fused, route_pos)) return;
             CudaMoePrefillTile tile;
-            for (int row = 0; row < M; row += sub_cap) {
-                const int rows = std::min(sub_cap, M - row);
+            const int projection = moe_detail::expert_projection_rows(ctx, moe, M, sub_cap, use_fused, route_pos);
+            for (int row = 0; row < M;) {
+                const int rows = M - row >= projection ? projection : std::min(sub_cap, M - row);
+                tile.source_rows = rows > sub_cap ? sub_cap : 0;
                 auto activations = mixed.slice_dim0(row, rows);
                 tile.last = row + rows == M;
                 moe.forward_prefill_cuda(ctx, activations, rows, use_fused, q4l.moe_index,
                                          route_pos < 0 ? route_pos : route_pos + row, true,
                                          nullptr, false, 0.0f, &tile);
+                row += rows;
             }
         });
-        pp_run(pp.hc_ms, [&]() {
+        pending_residual = fuse_residual && il + 1 < cfg.num_layers &&
+            !q4w.layers[static_cast<size_t>(il + 1)].has_ple;
+        if (!pending_residual) pp_run(pp.hc_ms, [&]() {
             cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
         });
 

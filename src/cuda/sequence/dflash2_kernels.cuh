@@ -44,6 +44,17 @@ void dflash2_topk_batch_f32(
     float* part_vals, int32_t* part_ids,
     cudaStream_t stream, const int32_t* row_map = nullptr);
 
+// A non-owning view. Columns mirror the current unique token list. Refresh
+// changed columns on the proposal stream before using the cached selector.
+struct DFlash2ShortlistCache {
+    uint16_t* pred;
+    uint16_t* succ;
+    int32_t* column;
+};
+
+void dflash2_refresh_shortlist(DFlash2ShortlistCache cache, const int32_t* ids,
+    int first, int count, int rank, const uint16_t* pred, const uint16_t* succ, cudaStream_t stream);
+
 // GPU greedy candidate path selector (adapted from Basalt MIT dense_ops.cu).
 // Reads anchor from meta_dev[0], top_ids/top_vals [limit, top_k], projected [limit, rank],
 // BF16 predecessor/successor codebooks (device or mapped host).
@@ -55,6 +66,6 @@ void dflash2_candidate_path_greedy_f32(
     const int32_t* top_ids, const float* top_vals, const float* projected,
     const uint16_t* pred_bf16, const uint16_t* succ_bf16,
     const int32_t* meta_dev, int limit, int top_k, int rank,
-    DFlash2Pick* picks, cudaStream_t stream);
+    DFlash2Pick* picks, cudaStream_t stream, DFlash2ShortlistCache cache = {});
 
 }  // namespace fusionrt::cuda_ops

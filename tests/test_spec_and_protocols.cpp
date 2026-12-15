@@ -78,6 +78,26 @@ static void test_adaptive_draft() {
     path[0].confidence = 0.f;
     if (auto_window.proposals(path, 1.f) != 7 || auto_window.proposals(path, 0.f) != 1)
         throw std::runtime_error("All-hot or cold-expert boundary failed");
+    {
+        auto likely = path;
+        for (auto& token : likely) token.confidence = 0.87f;
+        AdaptiveDraft timed(true, true, 7);
+        timed.observe_window(8, 80.0);
+        timed.observe_window(4, 70.0);
+        if (timed.proposals(likely, 0.99f) != 7)
+            throw std::runtime_error("First-use graph capture must not price a window");
+        timed.observe_window(4, 10.0);
+        timed.observe_window(8, 23.0);
+        if (timed.proposals(likely, 0.99f) != 3 || timed.proposals(likely, 0.99f, true) != 7)
+            throw std::runtime_error("Measured throughput should shorten only greedy windows");
+        timed.observe_window(4, 500.0);
+        timed.observe_window(4, 10.0);
+        if (timed.proposals(likely, 0.99f) != 3)
+            throw std::runtime_error("One slow window must not dominate adaptive pricing");
+        timed.fallback();
+        if (timed.proposals(likely, 0.99f) != 7)
+            throw std::runtime_error("Fallback must disable timing decisions");
+    }
     AdaptiveDraft sampled(true, true, 7);
     if (sampled.proposals(path, 0.f, true) != 7)
         throw std::runtime_error("Sampled window must not depend on its own draws");

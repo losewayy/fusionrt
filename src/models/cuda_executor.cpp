@@ -501,10 +501,10 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         capacity >= 2 * CudaPromptGroup::tile && (!draft || draft->window_size() >= count) &&
         CudaPromptGroup::supported(ctx, weights_);
     PromptReadAhead read_ahead;
-    if (group_prompt && start_pos == 0 && count >= CudaPromptGroup::max_rows)
+    if (group_prompt && start_pos == 0 && count >= CudaPromptGroup::base_rows)
         read_ahead.start(weights_);
     if (ranked_chunks)
-        capacity = std::min(capacity, group_prompt ? CudaPromptGroup::max_rows : qwen4_prefill::kMixedRows);
+        capacity = std::min(capacity, group_prompt ? CudaPromptGroup::width(H) : qwen4_prefill::kMixedRows);
     std::span<const CudaSparseMoELayer> ordered_layers;
     if (allow_prefill_windows && use_fused && !prefix && !ws.prefill_tail) {
         // The eager graph must visit the complete routed layer sequence once

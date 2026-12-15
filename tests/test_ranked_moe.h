@@ -194,6 +194,63 @@ inline void geometry(CudaContext& ctx, int h, int mid, int k, int count, bool sp
     ring.check_worker();
 }
 
+inline void prompt_groups(CudaContext& ctx) {
+    constexpr int h = 2048, mid = 512, experts = 256, k = 8, tile = 8, limit = 320;
+    auto& arena = ctx.scratch_arena();
+    auto workspace = arena.scoped_rewind();
+    Plane gate(ctx, 2, mid, h, 316), up(ctx, 2, mid, h, 51), down(ctx, 2, h, mid, 997);
+    HostTensor x({limit, h}, DType::F32), scales({experts}, DType::F32), slots({experts}, DType::I32);
+    HostTensor ids({limit, k}, DType::I32), weights({limit, k}, DType::F32);
+    std::fill_n(slots.data<int32_t>(), experts, -1);
+    std::fill_n(scales.data<float>(), experts, 0.125f);
+    for (int i = 0; i < limit * h; ++i) x.data<float>()[i] = ((i * 17 + 19) % 113 - 55) / 128.0f;
+    for (int i = 0; i < limit * k; ++i) {
+        ids.data<int32_t>()[i] = i % k;
+        weights.data<float>()[i] = (i % k + 1) / 19.0f;
+    }
+    // The final expert occurs across the 7/8 tile boundary and has an odd
+    // tail at row 319. Exercise both invalid ID directions and repeated IDs.
+    auto* id = ids.data<int32_t>();
+    id[1] = 0;
+    id[2] = -1;
+    id[3] = experts;
+    for (int r : {7, 8, 319}) id[r * k + 7] = experts - 1;
+    const auto dx = ctx.upload(x, false), ds = ctx.upload(scales, false);
+    const auto di = ctx.upload(ids, false), dw = ctx.upload(weights, false);
+    const auto cold = arena.alloc_tensor({tile * k, h}, DType::F32);
+    FUSIONRT_CUDA_CHECK(cudaMemsetAsync(cold.ptr(), 0x3c, cold.nbytes(), ctx.stream()));
+    for (int count : {tile, 16, 40, limit}) {
+        auto group = arena.scoped_rewind();
+        const bool all_cold = count == 40;
+        slots.data<int32_t>()[0] = all_cold ? -1 : 1;
+        slots.data<int32_t>()[experts - 1] = all_cold ? -1 : 0;
+        const auto map = ctx.upload(slots, false);
+        cuda_ops::RankedMoe plan{h, mid, experts, k, tile, map.ptr<int32_t>(), di.ptr<int32_t>(), dw.ptr<float>(),
+            gate.gpu.ptr<uint8_t>(), up.gpu.ptr<uint8_t>(), down.gpu.ptr<uint8_t>(), ds.ptr<float>(), ds.ptr<float>()};
+        const auto mark = arena.used();
+        for (int invalid : {0, tile - 1, tile + 1, limit + tile})
+            check(!plan.project_group(arena, dx.ptr<float>(), invalid, ctx.stream()) && arena.used() == mark,
+                  "Invalid prompt group changed the arena");
+        CudaArena empty;
+        check(!plan.project_group(empty, dx.ptr<float>(), count, ctx.stream()), "Group ignored workspace capacity");
+        const auto* hot = plan.project_group(arena, dx.ptr<float>(), count, ctx.stream());
+        check(hot != nullptr, "Supported prompt group rejected");
+        auto expected = arena.alloc_tensor({count, h}, DType::F32);
+        auto actual = arena.alloc_tensor({count, h}, DType::F32);
+        for (int row = 0; row < count; row += tile) {
+            auto block = arena.scoped_rewind();
+            auto part = plan;
+            part.ids += row * k;
+            part.weights += row * k;
+            const auto* ref = part.project(arena, dx.ptr<float>() + row * h, ctx.stream());
+            part.merge(ref, cold.ptr<float>(), nullptr, false, expected.ptr<float>() + row * h, ctx.stream());
+            part.merge(hot + row * k * h, cold.ptr<float>(), nullptr, false, actual.ptr<float>() + row * h, ctx.stream());
+        }
+        const auto a = ctx.download(expected), b = ctx.download(actual);
+        check(std::memcmp(a.data<float>(), b.data<float>(), expected.nbytes()) == 0, "Grouped ranks changed the sum");
+    }
+}
+
 inline void run(CudaContext& ctx) {
     check(cpu_moe_ranked_gate_up(CpuMoeMode::ParallelF32) == nullptr, "Incompatible CPU arithmetic");
     for (float v : {-100.f, -90.f, -88.75f, -80.f, -78.f, -9.f, -2.f, -0.125f, 0.f, 1.f, 7.f, 23.f}) {
@@ -211,6 +268,7 @@ inline void run(CudaContext& ctx) {
     geometry(ctx, 256, 192, 3, 5);
     geometry(ctx, 512, 256, 8, 8);
     geometry(ctx, 320, 192, 8, 8, true);
+    prompt_groups(ctx);
 }
 
 }  // namespace fusionrt::test::ranked_detail

@@ -17,7 +17,7 @@ FusionRT 会按硬件与权重自动把能开的最优能力全部打开，只�
 | **弹性显存（`--elastic-vram`）** | 默认开启，空闲显存自动借给热专家，KV 增长时自动归还 | `--no-elastic-vram` |
 | **KV Cache 精度（`--kv-dtype`）** | 默认 `auto`，**加载模型时一次性定死**，整个运行期绝不中途切换或清空前缀缓存 | `--kv-dtype f16\|bf16\|fp8\|q8_0\|k8v4\|k4v4\|f32` |
 | **超显存自动分层（`--fit`）** | 默认开启（仅 CUDA）；显存装得下时零开销且保持 CUDA Graph，装不下时自动把溢出层流式卸载到内存 | `--no-fit`（超显存时直接拒载） |
-| **混合 MoE 物理核亲和性** | 默认 `auto`（存在 CPU 冷专家时自动分散绑到物理核，避免超线程争抢；全 GPU 模型不启动 CPU 线程池） | `--cpu-affinity none` 或 `--threads N` |
+| **混合 MoE 物理核亲和性** | 默认 `auto`（存在 CPU 冷专家时优先分散到不同物理核，减少超线程争抢；全 GPU 模型不启动 CPU 线程池） | `--cpu-affinity none` 或 `--threads N` |
 | **原生 MTP 投机解码** | 默认关闭。模型含原生 MTP / NextN 权重且未开启互斥模式时，可用 `--spec-mtp` 启用 | `--draft-tokens N` 固定深度，或用 `--draft-tokens auto` 自适应 |
 | **多模态视觉投影（`--mmproj`）** | `serve`（非块扩散）、`run --image` 和 `inspect --device-memory` 扫描同目录的 `mmproj*.gguf`，按模型身份和输出宽度匹配。CUDA 将投影权重计入显存预算 | `--mmproj FILE` 指定文件，或 `--no-mmproj` 禁用 |
 | **IR 融合与共享 KV 尾部裁剪** | 默认全部开启（`row-prune=last`） | `--unfused` / `FUSIONRT_PREFILL_ROW_PRUNE=off` |
@@ -56,7 +56,7 @@ FusionRT 会按硬件与权重自动把能开的最优能力全部打开，只�
 | 参数 | 默认值 | 作用说明 | 边界与注意 |
 |---|---|---|---|
 | `--threads N` | `0`（自动物理核数） | CPU 冷专家计算线程数 | 仅 CUDA 混合 MoE |
-| `--cpu-affinity auto\|spread\|none` | `auto`（物理核分散） | 控制 CPU 线程是否分散绑定到物理核 | `auto` 与 `spread` 等价，日常保持默认即可 |
+| `--cpu-affinity auto\|spread\|none` | `auto`（物理核分散） | Windows 为线程指定首选物理核，繁忙时允许系统调度到其他核；Linux 分散绑定物理核 | `auto` 与 `spread` 等价，日常保持默认即可 |
 | `--moe-gpu-experts N` | `-1`（自动规划） | 手动指定每层驻留 GPU 的热专家数量 | 日常交给规划器即可 |
 | `--moe-dynamic-cache` | 关闭 | 运行期按热度动态把冷专家换入 GPU | 未配 `--moe-route-profile` 时会改为各层均衡分配而非前缀全 GPU，按实测决定是否开启 |
 | `--moe-route-profile FILE` | 空 | 加载离线采集的路由热度表优化专家排布 | 配合 `--trace-moe-routes` 生成 |

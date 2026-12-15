@@ -5,6 +5,7 @@
 #include "attention_common.cuh"
 #include "attention_mma.cuh"
 #include "qsa_indexer_mma.cuh"
+#include "qsa_verify_select.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -16,6 +17,7 @@ namespace {
 
 constexpr int kQsaTopKMax = 64;
 constexpr int kQsaLargeTopKMax = 512;
+static_assert(kQsaLargeTopKMax <= kQsaVerifyThreads);
 constexpr int kQsaIndexerThreads = 256;
 constexpr int kQsaScoreWarps = 8;
 constexpr int kQsaSparseChunkCells = 64;
@@ -181,13 +183,6 @@ __device__ __forceinline__ bool qsa_better(float av, int ab, float bv, int bb) {
     return av > bv || (av == bv && ab < bb);
 }
 
-__device__ __forceinline__ uint32_t qsa_order_key(float s) {
-    if (!(s == s)) return 0u;
-    const float v = s + 0.0f;
-    const uint32_t b = __float_as_uint(v);
-    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
-}
-
 __device__ __forceinline__ float qsa_score_reference(
     const float* qrow, const float* krow, int index_heads, int index_dim, int lane, bool relu_scores) {
     float acc = 0.0f;
@@ -218,6 +213,7 @@ __device__ __forceinline__ float qsa_score_reference(
     return acc;
 }
 
+template<bool Fixed>
 __global__ void __launch_bounds__(kQsaScoreWarps * 32)
 k_qsa_score_blocks(const float* __restrict__ index_q, const float* __restrict__ pooled_k,
                    float* __restrict__ score_scratch, int index_heads, int index_dim,
@@ -235,7 +231,8 @@ k_qsa_score_blocks(const float* __restrict__ index_q, const float* __restrict__ 
 
     const float* qrow = index_q + static_cast<int64_t>(m) * index_heads * index_dim;
     const float* krow = pooled_k + static_cast<int64_t>(b) * index_dim;
-    const float score = qsa_score_reference(qrow, krow, index_heads, index_dim, lane, relu_scores) * score_scale;
+    const float score = qsa_score_reference(qrow, krow, Fixed ? 4 : index_heads,
+                                            Fixed ? 128 : index_dim, lane, relu_scores) * score_scale;
     if (lane == 0) {
         score_scratch[static_cast<int64_t>(m) * total_blocks + b] = score;
     }
@@ -962,7 +959,8 @@ void qsa_indexer_topk_f32(const float* index_q, const float* pooled_k,
         if (!score_scratch) throw std::invalid_argument("QSA indexer with top_k > 64 or pos_dev requires score_scratch");
         const int max_q_pos = start_pos + M - 1;
         const int max_eligible = pos_dev ? total_blocks : std::min(max_q_pos / kQsaBlockTokens, total_blocks);
-        if (pos_dev || max_eligible > top_k) {
+        const bool verify = pos_dev && M >= 2 && M <= 8;
+        if (max_eligible > top_k) {
             int device = 0;
             int major = 0;
             if (!pos_dev && magnitude_scratch && qsa_indexer_mma_shape(M, index_heads, index_dim) &&
@@ -988,9 +986,20 @@ void qsa_indexer_topk_f32(const float* index_q, const float* pooled_k,
             }
             const dim3 score_grid(static_cast<unsigned>((max_eligible + kQsaScoreWarps - 1) / kQsaScoreWarps),
                                   static_cast<unsigned>(M));
-            k_qsa_score_blocks<<<score_grid, kQsaScoreWarps * 32, 0, stream>>>(
-                index_q, pooled_k, score_scratch, index_heads, index_dim, total_blocks,
-                start_pos, top_k, score_scale, relu_scores, pos_dev);
+            if (verify && index_heads == 4 && index_dim == 128) {
+                k_qsa_score_blocks<true><<<score_grid, kQsaScoreWarps * 32, 0, stream>>>(
+                    index_q, pooled_k, score_scratch, index_heads, index_dim, total_blocks,
+                    start_pos, top_k, score_scale, relu_scores, pos_dev);
+            } else {
+                k_qsa_score_blocks<false><<<score_grid, kQsaScoreWarps * 32, 0, stream>>>(
+                    index_q, pooled_k, score_scratch, index_heads, index_dim, total_blocks,
+                    start_pos, top_k, score_scale, relu_scores, pos_dev);
+            }
+        }
+        if (verify && total_blocks <= kQsaVerifyCapacity) {
+            k_qsa_verify_select<<<M, kQsaVerifyThreads, 0, stream>>>(
+                score_scratch, topk_blocks, total_blocks, top_k, pos_dev);
+            return;
         }
         k_qsa_radix_topk<false><<<M, kQsaIndexerThreads, 0, stream>>>(
             score_scratch, topk_blocks, total_blocks, start_pos, top_k, {}, pos_dev);

@@ -279,8 +279,47 @@ __device__ __forceinline__ void store_hc_mmq(const float4 (&acc)[WM][Fragments],
     }
 }
 
+// Convert the final 128x128 MMA fragment from four gates per column to a
+// warp of contiguous residual columns. Two 64-row passes reuse the space
+// occupied by matrix operands. The XOR only permutes pairs within a row.
+__device__ __forceinline__ void store_hc_rows(const float4 (&acc)[8][2], HcReadRows input,
+                                               float* out, int rows, int width, int m0, int n0,
+                                               float2* scratch) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    #pragma unroll
+    for (int first = 0; first < 8; first += 4) {
+        // No warp may reuse storage before all preceding reads finish.
+        __syncthreads();
+        #pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            const int r = 16 * mi + lane / 4;
+            #pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                const float4 dot = acc[first + mi][ni];
+                const int pair = (warp * 8 + ni * 4 + (lane & 3)) ^ ((r & 3) * 4);
+                scratch[r * 64 + pair] = make_float2(dot.x, dot.y);
+                scratch[(r + 8) * 64 + pair] = make_float2(dot.z, dot.w);
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = warp + 8 * i;
+            const int row = m0 + 16 * first + r;
+            const int col = n0 / 4 + lane;
+            if (row < rows && col < width) {
+                const int pair = 64 * r + ((2 * lane) ^ ((r & 3) * 4));
+                const float2 a = scratch[pair], b = scratch[pair + 1];
+                store_hc_mmq_row(1.f / (1.f + expf(-a.x)), 1.f / (1.f + expf(-a.y)),
+                                 1.f / (1.f + expf(-b.x)), 1.f / (1.f + expf(-b.y)),
+                                 input, out, row, col, width);
+            }
+        }
+    }
+}
+
 template <typename W, int BM, int BN, int WN, int BK, int WM = BM / 16, bool Gated = false,
-          int Stages = 2, bool ExpandQ4 = false, bool HcMix = false>
+          int Stages = 2, bool ExpandQ4 = false, bool HcMix = false, bool HcRows = false>
 __device__ __forceinline__ void mmq_q8_1_tile(const BlockQ8_1* __restrict__ x, const W* __restrict__ w,
     std::conditional_t<Gated, BlockQ8_1, float>* __restrict__ y, int M, int N, int K, int m0, int n0,
     MmqBuffers<W, BM, BN, BK, Stages, Gated, ExpandQ4>& storage, bool geglu = false,
@@ -446,7 +485,11 @@ __device__ __forceinline__ void mmq_q8_1_tile(const BlockQ8_1* __restrict__ x, c
             __syncthreads();
         }
     }
-    if constexpr (HcMix) {
+    if constexpr (HcRows) {
+        static_assert(HcMix && BM == 128 && BN == 128 && WM == 8 && WN == 2 && threads == 256);
+        static_assert(sizeof(storage) >= 64 * 64 * sizeof(float2));
+        store_hc_rows(acc, hc_input, y, M, N / 4, m0, n0, reinterpret_cast<float2*>(&storage));
+    } else if constexpr (HcMix) {
         store_hc_mmq(acc, hc_input, y, M, N / 4, m0 + warp_m, n0 + warp_n, lane);
     } else if constexpr (Gated) {
         if (geglu) store_mmq_gated<true>(acc, y, M, N, m0 + warp_m, n0 + warp_n / 2, lane);
@@ -569,12 +612,13 @@ __global__ void k_mmq_q8_1(const BlockQ8_1* x, const W* w, float* y, int M, int 
 
 constexpr int kHcUpTile = 128;
 
+template <bool HcRows>
 __global__ __maxnreg__(128) void k_hc_up_mmq(const BlockQ8_1* x, const BlockQ8_A* w, HcReadRows input,
                                            float* mixed, int rows, int width) {
     // Keep the wide Q8_A prefill tile so fusion does not give up weight reuse.
     using Storage = MmqBuffers<BlockQ8_A, kHcUpTile, kHcUpTile, 4, 1>;
-    __shared__ Storage storage;
-    mmq_q8_1_tile<BlockQ8_A, kHcUpTile, kHcUpTile, 2, 4, 8, false, 1, false, true>(
+    alignas(16) __shared__ Storage storage;
+    mmq_q8_1_tile<BlockQ8_A, kHcUpTile, kHcUpTile, 2, 4, 8, false, 1, false, true, HcRows>(
         x, w, mixed, rows, 4 * width, 256, blockIdx.y * kHcUpTile, blockIdx.x * kHcUpTile,
         storage, false, nullptr, 0, 0, nullptr, 1, 0, input);
 }
@@ -851,7 +895,7 @@ constexpr auto mmq_candidate_table() {
     add.template operator()<M64N128Single, wide>();
     add.template operator()<M128N64Single, wide>();
     add.template operator()<M128N96Single, wide>();
-    add.template operator()<M128N128Single, wide>();
+    add.template operator()<M128N128Single, wide || std::is_same_v<W, BlockQ4_A>>();
     add.template operator()<M128N128SingleW2, wide>();
     add.template operator()<M128N128Expanded, std::is_same_v<W, BlockQ4_KA> || WeightTileCodec<W>::q5>();
     return candidates;
@@ -927,7 +971,21 @@ void launch_mmq(const void* x, const void* w, float* y, int M, int N, int K, cud
     constexpr auto dtype = TunedMmqFormat<W>::type;
     constexpr bool wide = TunedMmqFormat<W>::wide_menu || std::is_same_v<W, BlockQ4_A>;
     const auto& residency = mmq_residency<W>();
-    const auto tile = select_mmq_tile(hw, M, N, K, sizeof(W), wide, true, menu.mask, menu.shared.data(),
+    unsigned mask = menu.mask;
+    if constexpr (std::is_same_v<W, BlockQ4_A>) {
+        // Full input/output projections can keep the wide tile occupied.
+        // Do not change the tile menu for incremental or boundary shapes.
+        constexpr auto wide_id = static_cast<unsigned>(MmqTileConfig::M128N128Single);
+        const bool projection = (K == 2048 && N >= 8192) || (K == 4096 && N == 2048);
+        if (projection && M >= 1024 && M % 128 == 0 && N % 64 == 0 &&
+            (mask & (1u << wide_id)) && residency.active_ctas && (*residency.active_ctas)[wide_id] > 0 &&
+            menu.shared[wide_id] <= hw.shared_bytes_per_block) {
+            candidates[wide_id].launch(qx, qw, y, M, N, K, stream);
+            return;
+        }
+        mask &= ~(1u << wide_id);
+    }
+    const auto tile = select_mmq_tile(hw, M, N, K, sizeof(W), wide, true, mask, menu.shared.data(),
                                       dtype, &residency);
     if (tile == MmqTileConfig::Invalid)
         throw std::runtime_error("No eligible CUDA MMQ tile for the requested shape and shared memory limit");
@@ -1228,9 +1286,13 @@ void hc_up_mmq_q8_a(const void* packed, const void* up, HcReadRows input, float*
     if (rows <= 0 || width <= 0 || width > std::numeric_limits<int>::max() / 4 ||
         !packed || !up || !input.residual || !input.norm || !input.inverse_rms || !mixed)
         throw std::invalid_argument("Invalid HC packed prefill inputs");
-    k_hc_up_mmq<<<matrix_grid(rows, 4 * width, kHcUpTile, kHcUpTile), 256, 0, stream>>>(
-        static_cast<const BlockQ8_1*>(packed), static_cast<const BlockQ8_A*>(up),
-        input, mixed, rows, width);
+    const auto grid = matrix_grid(rows, 4 * width, kHcUpTile, kHcUpTile);
+    const auto* x = static_cast<const BlockQ8_1*>(packed);
+    const auto* w = static_cast<const BlockQ8_A*>(up);
+    if (rows >= 128 && width == 2048)
+        k_hc_up_mmq<true><<<grid, 256, 0, stream>>>(x, w, input, mixed, rows, width);
+    else
+        k_hc_up_mmq<false><<<grid, 256, 0, stream>>>(x, w, input, mixed, rows, width);
 }
 
 void mmq_gated_q8_1(const void* x_q8, const void* w, DType weight_dtype, void* out_q8,

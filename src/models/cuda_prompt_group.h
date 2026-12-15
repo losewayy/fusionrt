@@ -2,6 +2,7 @@
 
 #include "cuda_dispatch.h"
 #include "draft_provider.h"
+#include "../core/cpu_moe.h"
 #include "../cuda/qwen4_prefill_policy.h"
 
 #include <atomic>
@@ -34,6 +35,8 @@ struct CudaMoePool;
 // Shared by ordinary and grouped MoE. Keep the router and shared projection
 // on the exact same dispatch (including short-row padding and stream joins).
 namespace moe_detail {
+int expert_projection_rows(CudaContext&, const CudaSparseMoELayer&, int rows, int tile,
+                           bool use_fused, int route_pos);
 void route_moe(CudaContext&, const CudaSparseMoELayer&, const Tensor&, Tensor&, Tensor&, Tensor&, int, float);
 void run_shared_expert(CudaContext&, const CudaSparseMoELayer&, const Tensor&, Tensor&, int, bool, bool,
                        const Tensor* staging = nullptr);
@@ -42,11 +45,14 @@ bool launch_shared_expert_async(CudaContext&, const CudaSparseMoELayer&, const T
 }  // namespace moe_detail
 
 // One layer-major group, with a frozen expert map. Only the CPU expert jobs
-// cross tile boundaries. Causal layers, router, GPU ranks and draft KV stay tiled.
+// and same-expert GPU projections cross tile boundaries. Causal layers,
+// the router, reduction and draft KV stay tiled.
 class CudaPromptGroup {
 public:
     static constexpr int tile = qwen4_prefill::kMixedRows;
-    static constexpr int max_rows = 64;
+    static constexpr int base_rows = 64;
+    static constexpr int max_rows = MappedRankWorkspace::rows;
+    static constexpr int width(int hidden) { return hidden == 2048 ? max_rows : base_rows; }
     static bool supported(CudaContext&, const CudaModelWeights&);
     static int chunk_rows(int available);
 

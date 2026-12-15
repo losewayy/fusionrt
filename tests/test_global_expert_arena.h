@@ -122,6 +122,27 @@ inline void test_global_expert_arena() {
 
     {
         GlobalExpertArena::Config cfg;
+        cfg.num_layers = 1;
+        cfg.experts_per_layer = 4;
+        cfg.l1_slots = 1;
+        cfg.recent_min = 1;
+        GlobalExpertArena arena(cfg);
+        const std::array<int32_t, 4> repeated{3, 3, 3, 3};
+        const std::array<std::pair<int, std::span<const int32_t>>, 1> routes{{{0, repeated}}};
+        size_t cursor = 0;
+        arena.observe_layer_routes(0, repeated);
+        require(!arena.plan_batch_swaps(routes, 1, 1, cursor).empty(), "Ordinary placement follows heat");
+        require(arena.plan_batch_swaps(routes, 1, 1, cursor, false, -1, 0, true).empty(),
+                "Repeated ranks do not pay for a staged expert copy in one window");
+        require(!arena.plan_batch_swaps(routes, 1, 1, cursor, true, -1, 0, true).empty(),
+                "Forced placement must ignore the transfer estimate");
+        for (int i = 0; i < 4; ++i) arena.observe_layer_routes(0, repeated);
+        require(!arena.plan_batch_swaps(routes, 1, 1, cursor, false, -1, 0, true).empty(),
+                "Sustained demand pays for the copy");
+    }
+
+    {
+        GlobalExpertArena::Config cfg;
         cfg.num_layers = 2;
         cfg.experts_per_layer = 8;
         cfg.l1_slots = 6;

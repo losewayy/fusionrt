@@ -2,6 +2,7 @@
 
 #include "draft_provider.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <optional>
 #include <span>
@@ -27,8 +28,45 @@ public:
         accepted_ += (2.f / 9.f) * (static_cast<float>(accepted) - accepted_);
     }
 
+    // Time from proposing through the target result, including any overlap.
+    // Ignore first use of each shape (capture), then use the median of up to
+    // three recent observations so an isolated stall does not price a shape.
+    void observe_window(int width, double ms) {
+        if (!enabled_ || !bucket(width) || width < 4 || !std::isfinite(ms) || ms <= 0) return;
+        auto& cost = costs_[width / 2];
+        if (!cost.warm) {
+            cost.warm = true;
+            return;
+        }
+        cost.samples[2] = cost.samples[1];
+        cost.samples[1] = cost.samples[0];
+        cost.samples[0] = ms;
+    }
+
     int proposals(std::span<const DraftToken> path, float l1_hit, bool sampling = false) {
         const int count = choose(path, l1_hit);
+        if (!sampling && enabled_ && l1_hit < 1.f && count >= 5 && bucket(count + 1)) {
+            // A high hit rate makes extra CPU transfers cheap, but does not
+            // eliminate the work on GPU. Compare only observed graph shapes.
+            const double full = costs_[(count + 1) / 2].median();
+            if (full > 0) {
+                double prefix = 1, useful = 1, best = 0;
+                int selected = count;
+                for (int i = 1; i <= count; ++i) {
+                    const float p = path[i - 1].confidence;
+                    if (!(p >= 0.f && p <= 1.f)) return count;
+                    prefix *= p;
+                    useful += prefix;
+                    if (i < 3 || !bucket(i + 1)) continue;
+                    const double ms = costs_[(i + 1) / 2].median();
+                    if (ms > 0 && useful / ms >= best) {
+                        best = useful / ms;
+                        selected = i;
+                    }
+                }
+                return selected;
+            }
+        }
         // A sampled path conditions later rows on earlier random draws. Using
         // its confidence to truncate that same path would bias rejection sampling.
         if (!sampling || !enabled_ || !(l1_hit < 1.f)) return count;
@@ -64,6 +102,17 @@ private:
         return count;
     }
 
+    struct WindowCost {
+        bool warm = false;
+        std::array<double, 3> samples{};
+        double median() const {
+            const auto [a, b, c] = samples;
+            if (!b) return a;
+            if (!c) return (a + b) * 0.5;
+            return std::clamp(a, std::min(b, c), std::max(b, c));
+        }
+    };
+    std::array<WindowCost, 5> costs_{};
     bool enabled_;
     int next_sample_count_ = 7;
     float accepted_ = 3.f;

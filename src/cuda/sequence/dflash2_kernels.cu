@@ -260,6 +260,89 @@ k_dflash2_ring_attn_splitk_hd128(
     }
 }
 
+// The query heads in each GQA group have identical visibility. Give one
+// block to each (split, KV head, query token); a warp serves two heads.
+// Keep the exact chunk itinerary, per-lane dot, reduction and online update.
+__device__ __forceinline__ float4 ring_four(const __nv_bfloat16* data) {
+    const uint2 x = *reinterpret_cast<const uint2*>(data);
+    return make_float4(__uint_as_float(x.x << 16), __uint_as_float(x.x & 0xffff0000u),
+                       __uint_as_float(x.y << 16), __uint_as_float(x.y & 0xffff0000u));
+}
+
+__global__ void __launch_bounds__(128)
+k_dflash2_ring_attn_pair(
+    const float* __restrict__ q,
+    const __nv_bfloat16* __restrict__ key_ring,
+    const __nv_bfloat16* __restrict__ value_ring,
+    float* __restrict__ part_buf,
+    int num_kv_heads, int ring_cap, int window, float scale,
+    const int32_t* __restrict__ meta_dev) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int split = static_cast<int>(blockIdx.x);
+    const int group = static_cast<int>(blockIdx.y);
+    const int row = static_cast<int>(blockIdx.z);
+    const int lane = threadIdx.x & 31;
+    const int pair = (threadIdx.x >> 5) * 2;
+    const size_t head = (static_cast<size_t>(row) * num_kv_heads + group) * 8 + pair;
+    const int pos = meta_dev[1];
+    const int lo = max(meta_dev[2], max(0, pos - window));
+    const int end = pos + row + 1;
+    const int stride = num_kv_heads * 128;
+    const int col = group * 128 + lane * 4;
+
+    float4 query[2], acc[2];
+    float peak[2], norm[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        query[j] = reinterpret_cast<const float4*>(q + (head + j) * 128)[lane];
+        acc[j] = make_float4(0.f, 0.f, 0.f, 0.f);
+        peak[j] = -INFINITY;
+        norm[j] = 0.f;
+    }
+    // Ring capacity is at least one chunk. One division per chunk; no
+    // shared-memory staging or block barriers between independent warps.
+    const int visible = end - lo;
+    for (int offset = split * kAttnChunk; offset < visible;
+         offset += kDFlash2AttnSplits * kAttnChunk) {
+        const int base = (lo + offset) % ring_cap;
+        const int limit = min(visible - offset, kAttnChunk);
+#pragma unroll 4
+        for (int c = 0; c < limit; ++c) {
+            int slot = base + c;
+            if (slot >= ring_cap) slot -= ring_cap;
+            const size_t addr = static_cast<size_t>(slot) * stride + col;
+            const float4 kv = ring_four(key_ring + addr);
+            const float4 vv = ring_four(value_ring + addr);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const float4 qv = query[j];
+                const float dot = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w)));
+                const float score = warp_sum(dot) * scale;
+                const float old = peak[j];
+                const float next = fmaxf(old, score);
+                const float a = (old == -INFINITY) ? 0.f : expf(old - next);
+                const float b = expf(score - next);
+                norm[j] = norm[j] * a + b;
+                peak[j] = next;
+                acc[j].x = fmaf(acc[j].x, a, vv.x * b);
+                acc[j].y = fmaf(acc[j].y, a, vv.y * b);
+                acc[j].z = fmaf(acc[j].z, a, vv.z * b);
+                acc[j].w = fmaf(acc[j].w, a, vv.w * b);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        float* dst = part_buf + ((head + j) * kDFlash2AttnSplits + split) * 132;
+        if (lane == 0) {
+            dst[0] = peak[j];
+            dst[1] = norm[j];
+        }
+        reinterpret_cast<float4*>(dst + 4)[lane] = acc[j];
+    }
+}
+
 __global__ void __launch_bounds__(128)
 k_dflash2_ring_attn_merge_hd128(
     const float* __restrict__ part_buf, float* __restrict__ out,
@@ -401,6 +484,26 @@ k_dflash2_topk_batch(const float* __restrict__ in_vals, const int32_t* __restric
     }
 }
 
+// One warp copies both code rows for one changed column. Old reverse
+// entries need no invalidation: only the current shortlist can reach the
+// selector, and the anchor is inserted before the same flush.
+__global__ void k_dflash2_refresh_shortlist(
+    DFlash2ShortlistCache cache, const int32_t* ids, int first, int count,
+    int vectors, const uint16_t* pred, const uint16_t* succ) {
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= count) return;
+    const int col = first + row;
+    const int id = ids[col];
+    const int lane = threadIdx.x & 31;
+    for (int i = lane; i < vectors; i += 32) {
+        const size_t src = static_cast<size_t>(id) * vectors + i;
+        const size_t dst = static_cast<size_t>(col) * vectors + i;
+        reinterpret_cast<uint4*>(cache.pred)[dst] = reinterpret_cast<const uint4*>(pred)[src];
+        reinterpret_cast<uint4*>(cache.succ)[dst] = reinterpret_cast<const uint4*>(succ)[src];
+    }
+    if (lane == 0) cache.column[id] = col;
+}
+
 // GPU greedy candidate path selector (adapted from Basalt MIT dense_ops.cu).
 __global__ void __launch_bounds__(256)
 k_dflash2_candidate_path_greedy(
@@ -411,7 +514,7 @@ k_dflash2_candidate_path_greedy(
     const uint16_t* __restrict__ succ_bf16,
     const int32_t* __restrict__ meta_dev,
     int limit, int top_k, int rank,
-    DFlash2Pick* __restrict__ picks) {
+    DFlash2Pick* __restrict__ picks, const int32_t* __restrict__ column) {
     pdl_wait();
     __shared__ float s_scores[64];
     __shared__ int32_t s_prev;
@@ -425,7 +528,8 @@ k_dflash2_candidate_path_greedy(
 
     for (int p = 0; p < limit; ++p) {
         const int32_t prev = s_prev;
-        const uint16_t* pr = pred_bf16 + static_cast<size_t>(prev) * rank;
+        const int source = prev < 0 ? 0 : (column ? column[prev] : prev);
+        const uint16_t* pr = pred_bf16 + static_cast<size_t>(source) * rank;
         const float* hp = projected + static_cast<size_t>(p) * rank;
         const int32_t* row_ids = top_ids + static_cast<size_t>(p) * top_k;
         const float* row_vals = top_vals + static_cast<size_t>(p) * top_k;
@@ -434,7 +538,8 @@ k_dflash2_candidate_path_greedy(
             const int32_t cand = row_ids[k];
             float dot = 0.0f;
             if (cand >= 0 && prev >= 0) {
-                const uint16_t* sr = succ_bf16 + static_cast<size_t>(cand) * rank;
+                const int target = column ? column[cand] : cand;
+                const uint16_t* sr = succ_bf16 + static_cast<size_t>(target) * rank;
                 for (int i = lane; i < rank; i += 32) {
                     const float ph = __fmul_rn(bf16_to_f32(pr[i]), hp[i]);
                     dot = __fmaf_rn(ph, bf16_to_f32(sr[i]), dot);
@@ -509,14 +614,23 @@ void dflash2_ring_attn_splitk_f32(
     const int32_t* meta_dev, cudaStream_t stream) {
     if (head_dim != 128) throw std::invalid_argument("dflash2_ring_attn_splitk_f32 requires head_dim == 128");
     const int G = num_q_heads / num_kv_heads;
-    const int total_r = rows * G;
-    const int n_tiles = (total_r + 4 * kMaxWarpRows - 1) / (4 * kMaxWarpRows);
-    const dim3 grid(static_cast<unsigned>(kDFlash2AttnSplits), static_cast<unsigned>(num_kv_heads),
-                    static_cast<unsigned>(n_tiles));
-    launch_pdl(k_dflash2_ring_attn_splitk_hd128, grid, dim3(128), 0, stream,
-               q, static_cast<const __nv_bfloat16*>(key_ring_bf16),
-               static_cast<const __nv_bfloat16*>(value_ring_bf16),
-               part_buf, rows, num_q_heads, num_kv_heads, ring_cap, window, causal, scale, meta_dev);
+    if (causal && G == 8 && num_q_heads % num_kv_heads == 0 && ring_cap >= kAttnChunk) {
+        const dim3 grid(static_cast<unsigned>(kDFlash2AttnSplits), static_cast<unsigned>(num_kv_heads),
+                        static_cast<unsigned>(rows));
+        launch_pdl(k_dflash2_ring_attn_pair, grid, dim3(128), 0, stream,
+                   q, static_cast<const __nv_bfloat16*>(key_ring_bf16),
+                   static_cast<const __nv_bfloat16*>(value_ring_bf16),
+                   part_buf, num_kv_heads, ring_cap, window, scale, meta_dev);
+    } else {
+        const int total_r = rows * G;
+        const int n_tiles = (total_r + 4 * kMaxWarpRows - 1) / (4 * kMaxWarpRows);
+        const dim3 grid(static_cast<unsigned>(kDFlash2AttnSplits), static_cast<unsigned>(num_kv_heads),
+                        static_cast<unsigned>(n_tiles));
+        launch_pdl(k_dflash2_ring_attn_splitk_hd128, grid, dim3(128), 0, stream,
+                   q, static_cast<const __nv_bfloat16*>(key_ring_bf16),
+                   static_cast<const __nv_bfloat16*>(value_ring_bf16),
+                   part_buf, rows, num_q_heads, num_kv_heads, ring_cap, window, causal, scale, meta_dev);
+    }
     const dim3 mgrid(static_cast<unsigned>(num_q_heads), static_cast<unsigned>(rows));
     launch_pdl(k_dflash2_ring_attn_merge_hd128, mgrid, dim3(128), 0, stream,
                part_buf, out, num_q_heads, kDFlash2AttnSplits);
@@ -545,16 +659,28 @@ void dflash2_topk_batch_f32(
     FUSIONRT_CUDA_CHECK(cudaGetLastError());
 }
 
+void dflash2_refresh_shortlist(DFlash2ShortlistCache cache, const int32_t* ids,
+    int first, int count, int rank, const uint16_t* pred, const uint16_t* succ, cudaStream_t stream) {
+    if (count <= 0) return;
+    if (first < 0 || rank <= 0 || rank % 8)
+        throw std::invalid_argument("Invalid DFlash 2 shortlist range or vector width");
+    k_dflash2_refresh_shortlist<<<(count + 3) / 4, 128, 0, stream>>>(
+        cache, ids, first, count, rank / 8, pred, succ);
+    FUSIONRT_CUDA_CHECK(cudaGetLastError());
+}
+
 void dflash2_candidate_path_greedy_f32(
     const int32_t* top_ids, const float* top_vals, const float* projected,
     const uint16_t* pred_bf16, const uint16_t* succ_bf16,
     const int32_t* meta_dev, int limit, int top_k, int rank,
-    DFlash2Pick* picks, cudaStream_t stream) {
+    DFlash2Pick* picks, cudaStream_t stream, DFlash2ShortlistCache cache) {
     if (limit <= 0 || top_k <= 0 || top_k > 64 || rank <= 0)
         throw std::invalid_argument("Invalid dflash2_candidate_path_greedy_f32 dimensions");
     launch_pdl(k_dflash2_candidate_path_greedy, dim3(1), dim3(256), 0, stream,
-               top_ids, top_vals, projected, pred_bf16, succ_bf16, meta_dev,
-               limit, top_k, rank, picks);
+               top_ids, top_vals, projected,
+               cache.column ? static_cast<const uint16_t*>(cache.pred) : pred_bf16,
+               cache.column ? static_cast<const uint16_t*>(cache.succ) : succ_bf16,
+               meta_dev, limit, top_k, rank, picks, static_cast<const int32_t*>(cache.column));
     FUSIONRT_CUDA_CHECK(cudaGetLastError());
 }
 

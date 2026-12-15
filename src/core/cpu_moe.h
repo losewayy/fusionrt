@@ -10,6 +10,14 @@ namespace fusionrt {
 
 enum class CpuMoeMode { Parallel, Scalar, ParallelF32, ParallelQ8, ParallelQ8_1 };
 
+// A prompt group shares weights across tokens but keeps one FP32 projection
+// per rank. This is the storage bound for the compact, eight-way schedule.
+struct MappedRankWorkspace {
+    static constexpr int rows = 320;
+    static constexpr int routes = rows * 8;
+    static constexpr size_t bytes = static_cast<size_t>(routes) * 2048 * sizeof(float);
+};
+
 // CUDA's indexed integer MoE uses one activation scale per 32 values even
 // when these native weight formats store their codes in 256-value blocks.
 template<class Visitor>

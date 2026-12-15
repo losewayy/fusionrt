@@ -128,10 +128,12 @@ std::vector<PhysicalCore> visible_physical_cores() {
 
 void pin_worker(PhysicalCore core) {
 #ifdef _WIN32
-    GROUP_AFFINITY affinity{};
-    affinity.Group = static_cast<WORD>(core.group);
-    affinity.Mask = DWORD_PTR{1} << core.number;
-    SetThreadGroupAffinity(GetCurrentThread(), &affinity, nullptr);
+    // Give each worker a physical core, without stranding the whole
+    // projection behind one ready thread after a file-backed page fault.
+    PROCESSOR_NUMBER preferred{};
+    preferred.Group = static_cast<WORD>(core.group);
+    preferred.Number = static_cast<BYTE>(core.number);
+    (void)SetThreadIdealProcessorEx(GetCurrentThread(), &preferred, nullptr);
 #elif defined(__linux__)
     cpu_set_t affinity;
     CPU_ZERO(&affinity);
@@ -827,9 +829,9 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const int hidden = static_cast<int>(down.desc.shape[1]);
     const int inter = static_cast<int>(down.desc.shape[2]);
     // Ranked output and the pipelined tile scheduler share these bounds.
-    constexpr int kPipelinedMappedMaxRows = 64;
-    constexpr int kPipelinedMappedMaxRoutes = 512;
-    constexpr size_t kPipelinedMappedDotLimit = size_t{8} << 20;
+    constexpr int kPipelinedMappedMaxRows = MappedRankWorkspace::rows;
+    constexpr int kPipelinedMappedMaxRoutes = MappedRankWorkspace::routes;
+    constexpr size_t kPipelinedMappedDotLimit = MappedRankWorkspace::bytes;
     if (!rank_output.empty() &&
         (!mapped || !mapped.rows || !mapped.down_chunk || l2_slabs || !workers || workers->count() < 2 ||
          rows < 2 || rows > kPipelinedMappedMaxRows || top_k < 1 || top_k > 8 ||
@@ -1347,7 +1349,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
         const int nw = workers->count();
         // Schedule heaviest multi-token cold experts first (longest-processing-time-first)
         // to eliminate tail stragglers on both the whole-expert and coarse-split paths.
-        std::array<int, kPipelinedMappedMaxRoutes> tile_order{};
+        std::array<int, kPipelinedMappedMaxRoutes> tile_order;
         for (int ti = 0; ti < num_tiles; ++ti) tile_order[static_cast<size_t>(ti)] = ti;
         std::sort(tile_order.begin(), tile_order.begin() + num_tiles, [&](int a, int b) {
             const int ca = scratch.tiles[a + 1] - scratch.tiles[a];

@@ -16,6 +16,72 @@
 
 namespace fusionrt::test {
 
+// Reuse one captured graph across dense/sparse transitions and shrinking positions.
+// Host positions take the original FP32 score + generic radix path.
+inline void test_qsa_graph_selection(CudaContext& ctx) {
+    constexpr int heads = 4, dim = 128, cells = 8192, tokens = cuda_ops::kQsaBlockTokens;
+    const auto run = [&](int rows, int cap, int k, bool ties) {
+        auto& arena = ctx.scratch_arena();
+        const auto rewind = arena.scoped_rewind();
+        HostTensor query({rows, heads, dim}, DType::F32), keys({cells + 1, dim}, DType::F32);
+        uint32_t seed = 713;
+        const auto sample = [&] {
+            seed = seed * 1664525u + 1013904223u;
+            return static_cast<float>(static_cast<int>(seed >> 8) - 8388608) / 8388608.f;
+        };
+        for (int i = 0; i < rows * heads * dim; ++i)
+            query.data<float>()[i] = ties ? 1.f : sample();
+        for (int b = 0; b <= cells; ++b) {
+            for (int d = 0; d < dim; ++d)
+                keys.data<float>()[b * dim + d] = ties ? (d == 0 && b % 31 == 0 ? 1.f : 0.f) : sample();
+        }
+        const auto q = ctx.upload(query, false);
+        const auto p = ctx.upload(keys, false);
+        auto ref = arena.alloc_tensor({rows, k}, DType::I32);
+        auto out = arena.alloc_tensor({rows, k}, DType::I32);
+        auto scratch = arena.alloc_tensor({rows, std::max(1, cap)}, DType::F32);
+        auto scores = arena.alloc_tensor({rows, std::max(1, cap)}, DType::F32);
+        auto* position = static_cast<int*>(arena.alloc(sizeof(int)));
+        const auto select = [&](int pos, const int* device, Tensor& dst, Tensor& tmp) {
+            cuda_ops::qsa_indexer_topk_f32(q.ptr<float>(), p.ptr<float>(), dst.ptr<int32_t>(),
+                rows, heads, dim, cap, pos, k, 0.088388f, ctx.stream(), ties, tmp.ptr<float>(), nullptr, device);
+        };
+        struct Graph {
+            cudaGraph_t graph{};
+            cudaGraphExec_t exec{};
+            ~Graph() {
+                if (exec) cudaGraphExecDestroy(exec);
+                if (graph) cudaGraphDestroy(graph);
+            }
+        } graph;
+        ctx.synchronize();
+        FUSIONRT_CUDA_CHECK(cudaStreamBeginCapture(ctx.stream(), cudaStreamCaptureModeThreadLocal));
+        select(0, position, out, scores);
+        FUSIONRT_CUDA_CHECK(cudaStreamEndCapture(ctx.stream(), &graph.graph));
+        FUSIONRT_CUDA_CHECK(cudaGraphInstantiate(&graph.exec, graph.graph, 0));
+        for (const int pos : {0, k * tokens - 1, cap * tokens, 17624, 3}) {
+            select(pos, nullptr, ref, scratch);
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(position, &pos, sizeof(pos), cudaMemcpyHostToDevice, ctx.stream()));
+            FUSIONRT_CUDA_CHECK(cudaGraphLaunch(graph.exec, ctx.stream()));
+            const auto actual = ctx.download(out);
+            const auto expected = ctx.download(ref);
+            if (std::memcmp(actual.data<int32_t>(), expected.data<int32_t>(), rows * k * sizeof(int32_t)))
+                throw std::runtime_error("QSA graph selection differs at position " + std::to_string(pos));
+            if (cap > k && pos == cap * tokens) {
+                const auto computed = ctx.download(scores);
+                const auto original = ctx.download(scratch);
+                if (std::memcmp(computed.data<float>(), original.data<float>(), rows * cap * sizeof(float)))
+                    throw std::runtime_error("QSA graph scores differ from generic FP32 scores");
+            }
+        }
+    };
+    run(8, cells, 512, true);   // late winners interleaved with more ties than the quota
+    run(4, cells, 512, false);
+    run(2, 513, 1, false);
+    run(2, cells + 1, 37, false);  // generic selector above the graph bucket
+    run(2, 0, 512, true);
+}
+
 // Attention for a prefix must not depend on how many draft rows follow it.
 // Compare raw results before low-precision output projection can hide drift.
 inline void test_qsa_verify_widths(CudaContext& ctx) {

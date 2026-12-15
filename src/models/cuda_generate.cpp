@@ -545,6 +545,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             if (auto_mtp_depth) limit = depth_controller.choose_depth(limit);
             input.assign(1, tokens.back());
             draft_probs.clear();
+            std::chrono::steady_clock::time_point proposal_start{};
             bool pending_mtp_kv_written = false;
             if (draft_sessions && !draft_cutoff && limit > 0) {
                 if (start >= draft_end) {
@@ -627,8 +628,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     ++mtp_stats.mtp_proposed_by_depth[i];
                 }
             } else if (provider && limit > 0) {
-                const auto draft_start = profile_verify ? std::chrono::steady_clock::now() :
-                    std::chrono::steady_clock::time_point{};
+                if (profile_verify || window.enabled()) proposal_start = std::chrono::steady_clock::now();
                 auto path = provider->propose(ctx, input.front(), start, limit, options.sampling.temperature,
                                               draft_rng, pending_fold ? &commit : nullptr);
                 const auto& hits = route_counters.counters;
@@ -641,7 +641,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 if (profile_verify) {
                     ++draft_calls;
                     draft_total_ms += std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - draft_start).count();
+                        std::chrono::steady_clock::now() - proposal_start).count();
                 }
             } else if (sam) {
                 sam->propose(tokens, limit, input, options.cancel);
@@ -721,6 +721,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             const bool verify_used_graph = executor_->verify_cuda(ctx, input, start, use_fused, rows, row_ids, greedy,
                             reuse && !native_mtp && target_snapshot,
                              verify.get(), retained_rows.data ? &retained_rows : nullptr, provider, window.enabled());
+            if (window.enabled() && verify_used_graph && proposal_start != std::chrono::steady_clock::time_point{})
+                window.observe_window(width, std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - proposal_start).count());
             // Losing one graph to temporary pressure does not make the other
             // widths unusable, nor does it make longer guesses cheaper.
             if (window.enabled() && AdaptiveDraft::bucket(width) && !verify_used_graph &&

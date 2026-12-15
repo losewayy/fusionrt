@@ -1297,7 +1297,18 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         topk_idx = cuda_scratch(ctx, {M, K}, DType::I32);
         topk_w = cuda_scratch(ctx, {M, K});
     }
-    route_moe(ctx, *this, router_input, logits, topk_idx, topk_w, M, coreset_top_p);
+    const int source_rows = tile && tile->source_rows > 0 ? tile->source_rows : M;
+    if (source_rows < M) {
+        for (int offset = 0; offset < M; offset += source_rows) {
+            auto out = logits.slice_dim0(offset, source_rows);
+            auto ids = topk_idx.slice_dim0(offset, source_rows);
+            auto weights = topk_w.slice_dim0(offset, source_rows);
+            route_moe(ctx, *this, router_input.slice_dim0(offset, source_rows), out, ids, weights,
+                      source_rows, coreset_top_p);
+        }
+    } else {
+        route_moe(ctx, *this, router_input, logits, topk_idx, topk_w, M, coreset_top_p);
+    }
     if (!capturing && pool && pool->prefetch)
         pool->prefetch->record_sample(pool->layers[pool_layer_index].model_moe_index,
                                      topk_idx.ptr<int32_t>(), M, K, stream);
@@ -1553,7 +1564,15 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
 
     if (cfg.has_shared_expert && !shared_async) {
         wall_call(l_sh_w, s_msp.sh_ms, [&]() {
-            run_shared_expert(ctx, *this, x_norm, moe_out, M, use_fused, gpu_E > 0 && !ranked);
+            if (source_rows < M) {
+                for (int offset = 0; offset < M; offset += source_rows) {
+                    auto out = moe_out.slice_dim0(offset, source_rows);
+                    run_shared_expert(ctx, *this, x_norm.slice_dim0(offset, source_rows), out,
+                                      source_rows, use_fused, gpu_E > 0 && !ranked);
+                }
+            } else {
+                run_shared_expert(ctx, *this, x_norm, moe_out, M, use_fused, gpu_E > 0 && !ranked);
+            }
         });
     }
     const auto t_moe_post = moe_subprof ? Clock::now() : Clock::time_point{};

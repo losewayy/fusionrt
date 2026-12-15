@@ -654,8 +654,8 @@ void test_nvfp4_moe_tile_and_router(cudaStream_t stream) {
 
 void test_dflash2_gpu_kernels(cudaStream_t stream) {
     // 1. Ring-native Split-K BF16 attention parity (wrapped around cap, both causal & non-causal).
-    {
-        constexpr int B = 8, nq = 16, nkv = 4, hd = 128, window = 64, cap = 128;
+    for (int nkv : {4, 2}) {
+        constexpr int B = 8, nq = 16, hd = 128, window = 64, cap = 128;
         constexpr int pos = 124;  // wraps across ring boundary [124..131] -> slots 124..127, 0..3
         constexpr int min_pos = 70;
         const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
@@ -723,8 +723,8 @@ void test_dflash2_gpu_kernels(cudaStream_t stream) {
             }
             require(max_err < 1e-4, "dflash2_ring_attn_splitk_f32 parity mismatch");
         }
-        std::cout << "  [PASS] DFlash 2 ring-native Split-K attention parity (wrapped causal & non-causal)\n";
     }
+    std::cout << "  [PASS] DFlash 2 ring-native Split-K attention parity (wrapped causal & non-causal)\n";
 
     // 2. Batched top-K with row_map + GPU greedy candidate path parity.
     {
@@ -779,6 +779,28 @@ void test_dflash2_gpu_kernels(cudaStream_t stream) {
         dflash2_candidate_path_greedy_f32(d_top_i.ptr, d_top_v.ptr, d_proj.ptr, d_pred.ptr, d_succ.ptr,
                                           d_meta.ptr, limit, top_k, rank, d_picks.ptr, stream);
         const auto gpu_path = d_picks.download(limit, stream);
+
+        Buffer<uint16_t> cached_pred(vocab * rank), cached_succ(vocab * rank);
+        Buffer<int32_t> column(full_vocab);
+        DFlash2ShortlistCache cache{cached_pred.ptr, cached_succ.ptr, column.ptr};
+        // Start with the anchor and one candidate in each other's column.
+        // Restore both through separate dirty spans; IDs and confidence must
+        // match direct lookups even when a stale reverse entry was replaced.
+        const int a = (anchor - 1) / 2;
+        const int b = (got_i[0] - 1) / 2;
+        std::swap(h_map[a], h_map[b]);
+        d_map.upload(h_map, stream);
+        dflash2_refresh_shortlist(cache, d_map.ptr, 0, vocab, rank, d_pred.ptr, d_succ.ptr, stream);
+        std::swap(h_map[a], h_map[b]);
+        d_map.upload(h_map, stream);
+        for (int col : {a, b})
+            dflash2_refresh_shortlist(cache, d_map.ptr, col, 1, rank, d_pred.ptr, d_succ.ptr, stream);
+        dflash2_candidate_path_greedy_f32(d_top_i.ptr, d_top_v.ptr, d_proj.ptr, d_pred.ptr, d_succ.ptr,
+                                         d_meta.ptr, limit, top_k, rank, d_picks.ptr, stream, cache);
+        const auto cached = d_picks.download(limit, stream);
+        for (int p = 0; p < limit; ++p)
+            require(cached[p].id == gpu_path[p].id && cached[p].confidence == gpu_path[p].confidence,
+                    "DFlash 2 cached selector diverged from direct lookup");
         int32_t prev = anchor;
         for (int p = 0; p < limit; ++p) {
             int best = 0;

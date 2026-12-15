@@ -840,8 +840,10 @@ void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<co
     std::vector<bool> dirty(layers.size(), false);
     pending_commits.clear();
     swap_inflight_evicts_.clear();
+    const bool staged = !force && cadence_checked && mapped_rotations() && !layers.empty() &&
+        layer_routes.front().second.size() > static_cast<size_t>(layers.front().layer->cfg.top_k);
     const auto ops = arena.plan_batch_swaps(layer_routes, total_budget, per_layer_cap, async_swap_cursor,
-                                            force, -1, restored_tail_begin_);
+                                            force, -1, restored_tail_begin_, staged);
     for (const auto& op : ops) {
         if (disjoint_l2 && l2_free_slots.empty()) break;
         int n_layer = -1, n_exp = -1;
@@ -1895,6 +1897,9 @@ void CudaMoePool::begin_async_step(CudaContext& ctx, cudaStream_t stream) {
     if (prefill_active || !async_ring || !async_ring->ready()) return;
     async_ring->check_worker();
     if (async_step_in_flight) finish_async_step(ctx, stream, true);
+    // A transfer can finish while proposing a draft. Publish it before graph
+    // replay only if both the issuer and the copy event have already completed.
+    if (swap_in_flight && mapped_rotations() && pinned_slot_maps) on_layer_step_begin(-1, stream);
     async_cpu_workers_ = &ctx.cpu_workers();
     async_cpu_ws_ = &ctx.cpu_moe_workspace();
     async_cpu_q8_.store(ctx.cpu_moe_q8(), std::memory_order_release);
@@ -2010,10 +2015,11 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
     const int rotations = restored_tail_begin_ > 0
         ? moe_rotation_budget(ctx.cost_hardware(), CudaExpertCache::slot_bytes, slot_weight_bytes(),
                               l1_slots - restored_tail_begin_) : 0;
-    // Observe a full minimum-sightings interval between batches. A slower
-    // issuer naturally limits admission: there is never a second queued batch.
+    // Staged multi-row windows pay for the copy in the heat comparison.
+    // Reconsider them each window without queuing behind a busy issuer.
+    const bool grouped = max_step_m > 1 && mapped_rotations();
     const bool regular_tick = rotations > 0
-        ? lifetime_observations % std::max(1, arena.config().recent_min) == 0
+        ? grouped || lifetime_observations % std::max(1, arena.config().recent_min) == 0
         : prev_ticks / effective_adapt != decode_ticks / effective_adapt;
     if (swap_in_flight && !missed_layers.empty()) {
         static const bool pprof = []() {

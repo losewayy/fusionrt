@@ -111,14 +111,52 @@ __device__ __forceinline__ Projections project_word(const uint8_t* w, const uint
     return sums;
 }
 
-template<bool Multi>
-__global__ void project_gate(RankedMoe p, const BlockQ8_1* x, BlockQ8_1* activation) {
-    const int rank = blockIdx.y;
+constexpr int kPromptExperts = 256;
+
+// Pair all occurrences across this prompt group without moving any rank.
+// A bucket owns ceil(hits/2) consecutive jobs. Each component has one writer.
+// The host enqueues a bounded grid; jobs[0].x is the actual device count.
+__global__ void pair_prompt_routes(RankedMoe p, int2* jobs) {
+    __shared__ int count[kPromptExperts], base[kPromptExperts], size;
+    const int e = threadIdx.x;
+    const int n = p.rows * p.top_k;
+    if (e == 0) size = 0;
+    count[e] = 0;
+    __syncthreads();
+    for (int r = e; r < n; r += kPromptExperts) {
+        const int id = p.ids[r];
+        if (id >= 0 && id < kPromptExperts && p.slots[id] >= 0) atomicAdd(count + id, 1);
+    }
+    __syncthreads();
+    const int hits = count[e];
+    if (hits) {
+        const int start = 1 + atomicAdd(&size, (hits + 1) / 2);
+        base[e] = start;
+        if (hits & 1) jobs[start + hits / 2].y = kSingle;
+    }
+    __syncthreads();
+    if (e == 0) jobs[0] = make_int2(size, 0);
+    for (int r = e; r < n; r += kPromptExperts) {
+        const int id = p.ids[r];
+        if (id < 0 || id >= kPromptExperts || p.slots[id] < 0) continue;
+        const int pos = atomicSub(count + id, 1) - 1;
+        int2& job = jobs[base[id] + pos / 2];
+        if (pos & 1) job.y = r;
+        else job.x = r;
+    }
+}
+
+template<bool Multi, bool Group = false>
+__global__ void project_gate(RankedMoe p, const BlockQ8_1* x, BlockQ8_1* activation, const int2* jobs) {
+    if constexpr (Group) {
+        if (static_cast<int>(blockIdx.y) >= jobs[0].x) return;
+    }
+    const int rank = Group ? jobs[blockIdx.y + 1].x : static_cast<int>(blockIdx.y);
     const int id = p.ids[rank];
     if (id < 0 || id >= p.experts) return;
     const int slot = p.slots[id];
     if (slot < 0) return;
-    const int peer = Multi ? paired_rank(p, rank, id) : kSingle;
+    const int peer = Group ? jobs[blockIdx.y + 1].y : (Multi ? paired_rank(p, rank, id) : kSingle);
     if (peer == kFollower) return;
     const int blocks = p.hidden / Codec::kBlockSize;
     const int local = threadIdx.x / kOwners;
@@ -150,14 +188,17 @@ __global__ void project_gate(RankedMoe p, const BlockQ8_1* x, BlockQ8_1* activat
     }
 }
 
-template<bool Multi>
-__global__ void project_down(RankedMoe p, const BlockQ8_1* act, float* partials) {
-    const int rank = blockIdx.y;
+template<bool Multi, bool Group = false>
+__global__ void project_down(RankedMoe p, const BlockQ8_1* act, float* partials, const int2* jobs) {
+    if constexpr (Group) {
+        if (static_cast<int>(blockIdx.y) >= jobs[0].x) return;
+    }
+    const int rank = Group ? jobs[blockIdx.y + 1].x : static_cast<int>(blockIdx.y);
     const int id = p.ids[rank];
     if (id < 0 || id >= p.experts) return;
     const int slot = p.slots[id];
     if (slot < 0) return;
-    const int peer = Multi ? paired_rank(p, rank, id) : kSingle;
+    const int peer = Group ? jobs[blockIdx.y + 1].y : (Multi ? paired_rank(p, rank, id) : kSingle);
     if (peer == kFollower) return;
     const int blocks = p.intermediate / Codec::kBlockSize;
     const int row = blockIdx.x * kDownRows + threadIdx.x / kOwners;
@@ -217,13 +258,55 @@ float* RankedMoe::project(CudaArena& scratch, const float* input, cudaStream_t s
     FUSIONRT_CUDA_CHECK(cudaPeekAtLastError());
     const dim3 gate_grid(intermediate / kGroup, ranks), down_grid(hidden / kDownRows, ranks);
     const bool multi = rows > 1 && ranks <= 64;
-    if (multi) project_gate<true><<<gate_grid, kGroup * kOwners, 0, stream>>>(*this, x, act);
-    else project_gate<false><<<gate_grid, kGroup * kOwners, 0, stream>>>(*this, x, act);
+    if (multi) project_gate<true><<<gate_grid, kGroup * kOwners, 0, stream>>>(*this, x, act, nullptr);
+    else project_gate<false><<<gate_grid, kGroup * kOwners, 0, stream>>>(*this, x, act, nullptr);
     FUSIONRT_CUDA_CHECK(cudaPeekAtLastError());
-    if (multi) project_down<true><<<down_grid, kThreads, 0, stream>>>(*this, act, partials);
-    else project_down<false><<<down_grid, kThreads, 0, stream>>>(*this, act, partials);
+    if (multi) project_down<true><<<down_grid, kThreads, 0, stream>>>(*this, act, partials, nullptr);
+    else project_down<false><<<down_grid, kThreads, 0, stream>>>(*this, act, partials, nullptr);
     FUSIONRT_CUDA_CHECK(cudaPeekAtLastError());
     return partials;
+}
+
+float* RankedMoe::project_group(CudaArena& scratch, const float* input, int count, cudaStream_t stream) const {
+    // Bound both the device rank workspace and the caller's mapped host workspace.
+    constexpr int max_rows = 320;
+    if (hidden != 2048 || intermediate != 512 || top_k != 8 || experts != kPromptExperts ||
+        rows != 8 || count < rows || count > max_rows || count % rows || !input ||
+        reinterpret_cast<uintptr_t>(input) % alignof(float4) != 0 ||
+        !slots || !ids || !weights || !gate || !up || !down || !gate_scale || !up_scale) return nullptr;
+
+    const int ranks = count * top_k;
+    const int total = count * hidden;
+    // Each expert contributes at most one unpaired rank, even in an all-hot group.
+    const int capacity = ranks < experts ? ranks : (ranks + experts) / 2;
+    const size_t output_bytes = static_cast<size_t>(ranks) * hidden * sizeof(float);
+    const size_t job_bytes = static_cast<size_t>(capacity + 1) * sizeof(int2);
+    const size_t packed_bytes = static_cast<size_t>(total + ranks * intermediate) / kGroup * sizeof(BlockQ8_1);
+    // The output already occupies a whole number of arena alignment units.
+    constexpr size_t alignment = 256;
+    const auto start = fusionrt::detail::checked_align_up(scratch.used(), alignment);
+    const auto needed = output_bytes + fusionrt::detail::checked_align_up(job_bytes, alignment) + packed_bytes;
+    if (start > scratch.capacity() || needed > scratch.capacity() - start) return nullptr;
+
+    auto* out = static_cast<float*>(scratch.alloc(output_bytes));
+    auto work = scratch.scoped_rewind();
+    auto* jobs = static_cast<int2*>(scratch.alloc(job_bytes));
+    auto* x = static_cast<BlockQ8_1*>(scratch.alloc(packed_bytes));
+    auto* act = x + total / kGroup;
+    auto group = *this;
+    group.rows = count;
+    pair_prompt_routes<<<1, kPromptExperts, 0, stream>>>(group, jobs);
+    FUSIONRT_CUDA_CHECK(cudaPeekAtLastError());
+    pack_rows<<<(total / 4 + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+        reinterpret_cast<const float4*>(input), x, total);
+    FUSIONRT_CUDA_CHECK(cudaPeekAtLastError());
+    project_gate<true, true><<<dim3(intermediate / kGroup, capacity), kGroup * kOwners, 0, stream>>>(
+        group, x, act, jobs);
+    FUSIONRT_CUDA_CHECK(cudaPeekAtLastError());
+    project_down<true, true><<<dim3(hidden / kDownRows, capacity), kThreads, 0, stream>>>(
+        group, act, out, jobs);
+    FUSIONRT_CUDA_CHECK(cudaPeekAtLastError());
+    return out;
 }
 
 void RankedMoe::merge(const float* resident, const float* host, const float* shared, bool residual,

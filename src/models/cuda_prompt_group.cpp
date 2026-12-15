@@ -3,6 +3,7 @@
 #include "cuda_executor.h"
 #include "cuda_ranked_moe.h"
 #include "expert_store.h"
+#include "../cuda/matmul/moe_window_mmq.h"
 
 #include <algorithm>
 #include <array>
@@ -10,6 +11,38 @@
 #include <system_error>
 
 namespace fusionrt {
+
+// Adjacent full tiles use the same single-term activation encoding. Pair
+// their expert projections, leaving the router, shared path and partial
+// tail at the original width. In particular, never promote a two-term tail.
+int moe_detail::expert_projection_rows(CudaContext& ctx, const CudaSparseMoELayer& layer,
+                                       int rows, int tile, bool use_fused, int route_pos) {
+    constexpr int full = cuda_ops::nvfp4_sm120::kSingleTermRows;
+    constexpr int wide = 2 * full;
+    const auto& cfg = layer.cfg;
+    const auto* pool = layer.global_pool.get();
+    if (!use_fused || tile != full || rows <= wide || route_pos >= 0 || ctx.moe_timing ||
+        !pool || !pool->shared_prefill || pool->prefetch || !pool->readonly_cache ||
+        layer.pool_layer_index < 0 || !pool->prefill_covers_layer(layer.pool_layer_index) ||
+        pool->prefill_restore_failed || cfg.gpu_resident_experts <= 0 || cfg.hidden_size != 2048 ||
+        cfg.intermediate_size != 512 || cfg.top_k != 8 || cfg.num_experts != 256 ||
+        layer.router_scale.data || layer.borrowed_gate_up_w.data ||
+        layer.gpu_gate_up_w.dtype != DType::NVFP4 || layer.gpu_down_w.dtype != DType::NVFP4 ||
+        (layer.gpu_up_w.data && layer.gpu_up_w.dtype != DType::NVFP4) ||
+        !cuda_ops::native_fp4_moe(layer.gpu_gate_up_w.dtype)) return tile;
+    const auto& arena = ctx.scratch_arena();
+    const size_t room = arena.capacity() - arena.used();
+    // Normalized input, projection, route ids/weights, logits and alignment.
+    const size_t fixed = size_t{wide} * (2 * cfg.hidden_size + 2 * cfg.top_k + cfg.num_experts) *
+                         sizeof(float) + 8 * 256;
+    if (room <= fixed || !cuda_ops::moe_grouped_window_fits(
+            layer.gpu_gate_up_w, layer.gpu_up_w, layer.gpu_down_w, wide, cfg.hidden_size,
+            cfg.intermediate_size, cfg.top_k, cfg.num_experts,
+            {layer.gate_scale.ptr<float>(), layer.up_scale.ptr<float>()}, room - fixed)) return tile;
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &status));
+    return status == cudaStreamCaptureStatusNone ? wide : tile;
+}
 
 void PromptReadAhead::start(const CudaModelWeights& weights) {
     const auto& layers = weights.moe_layers();
@@ -62,7 +95,8 @@ bool CudaPromptGroup::supported(CudaContext& ctx, const CudaModelWeights& weight
             layer.cpu_down_w.desc.shape[1] != cfg.hidden_size ||
             layer.cpu_down_w.desc.shape[2] != cfg.intermediate_size) return false;
         // Match the CPU rank-workspace bound, including a fully cold group.
-        if (static_cast<size_t>(cfg.hidden_size) * max_rows * cfg.top_k * sizeof(float) > (size_t{8} << 20))
+        const size_t capacity = cfg.hidden_size == 2048 ? MappedRankWorkspace::bytes : (size_t{8} << 20);
+        if (static_cast<size_t>(cfg.hidden_size) * width(cfg.hidden_size) * cfg.top_k * sizeof(float) > capacity)
             return false;
         // The plan checks pointers and geometry only; the real router tensors
         // are bound after this layer's logits have been computed.
@@ -169,6 +203,7 @@ void CudaPromptGroup::forward(CudaContext& ctx, const CudaSparseMoELayer& layer,
         Tensor shared;
     };
     std::array<Part, max_rows / tile> parts{};
+    float* grouped = nullptr;
     for (int row = 0; row < rows_; row += tile) {
         const auto in = input.slice_dim0(row, tile);
         const auto plan = ranked_moe::plan(layer, pool_, tile, ids.ptr<int32_t>() + row * k,
@@ -176,9 +211,12 @@ void CudaPromptGroup::forward(CudaContext& ctx, const CudaSparseMoELayer& layer,
         if (!plan) throw std::logic_error("Grouped prompt lost ranked MoE layout");
         auto& part = parts[row / tile];
         part.plan = *plan;
+        // The first plan addresses the full contiguous router packet. A
+        // packed pair reuses one weight read without changing either dot.
+        if (!row) grouped = plan->project_group(arena, input.ptr<float>(), rows_, stream);
         const bool aux = cfg.has_shared_expert && !qwen4_prefill::short_rows(tile) &&
             moe_detail::launch_shared_expert_async(ctx, layer, in, part.shared, tile, stream, ctx.aux_stream());
-        part.resident = plan->project(arena, in.ptr<float>(), stream);
+        part.resident = grouped ? grouped + row * k * h : plan->project(arena, in.ptr<float>(), stream);
         if (aux) {
             FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(stream, ctx.aux_join_event(), 0));
         } else if (cfg.has_shared_expert) {
@@ -197,8 +235,18 @@ void CudaPromptGroup::forward(CudaContext& ctx, const CudaSparseMoELayer& layer,
         cfg.gpu_resident_experts, 0, rows_, k, features, ranks, mode, layer.geglu,
         layer.cpu_gate_scale.data<float>(), layer.cpu_up_scale.data<float>(), layer.expert_to_slot.data(),
         layer.cpu_prepared_w.get(), nullptr, {}, nullptr, mapped, std::span<float>(ranks, elements));
-    auto* cold = static_cast<float*>(arena.alloc(bytes));
-    if (misses) FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(cold, ranks, bytes, cudaMemcpyHostToDevice, stream));
+    // The reduction reads only nonresident ranks. With a mapped transfer
+    // buffer it can skip a full H2D packet. The next layer cannot overwrite
+    // these ranks until its input event on this same stream has completed.
+    float* cold = nullptr;
+    void* alias = nullptr;
+    if (cudaHostGetDevicePointer(&alias, features, 0) == cudaSuccess) {
+        cold = static_cast<float*>(alias) + (ranks - features);
+    } else {
+        (void)cudaGetLastError();
+        cold = static_cast<float*>(arena.alloc(bytes));
+        if (misses) FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(cold, ranks, bytes, cudaMemcpyHostToDevice, stream));
+    }
     for (int row = 0; row < rows_; row += tile) {
         const auto& part = parts[row / tile];
         part.plan.merge(part.resident, cold + row * k * h, part.shared.data ? part.shared.ptr<float>() : nullptr,
