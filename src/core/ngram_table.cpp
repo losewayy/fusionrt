@@ -402,6 +402,18 @@ void Qwen4PleTable::lookup_tokens(std::span<const int32_t> tokens, std::span<con
     pager_.fetch_rows(row_ids_, row_scratch_.data());
     const int head_dim = config_.head_dim;
     const float scale = config_.scale;
+    // Batch-only: same conversion and scaling for all heads of this table.
+    if (config_.format == NgramRowFormat::FP8_E4M3 && tokens.size() >= 128 &&
+        stride == static_cast<size_t>(head_dim)) {
+        float values[256];
+        for (int code = 0; code < 256; ++code) {
+            float value = codec_detail::fp8_value<DType::F8_E4M3>(static_cast<uint8_t>(code));
+            if (scale != 1.0f) value *= scale;
+            values[code] = value;
+        }
+        for (size_t i = 0; i < row_scratch_.size(); ++i) out_f32[i] = values[row_scratch_[i]];
+        return;
+    }
     for (size_t r = 0; r < row_ids_.size(); ++r) {
         float* const dst = out_f32 + r * static_cast<size_t>(head_dim);
         decode_ngram_row(config_.format, row_scratch_.data() + r * stride, dst, head_dim);

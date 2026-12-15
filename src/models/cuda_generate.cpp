@@ -517,6 +517,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                              !weights_->streams_weights(), partial_offload, provider ? batch_limit - 1 : 0);
         const bool started_adaptive = window.enabled();
         bool prepared_width[9]{};
+        bool retried_width[9]{};
         const int auto_cap = (native_mtp && partial_offload) ? 3 : MtpDepthController::max_depth;
         const int draft_cap = options.draft_tokens > 0 ? options.draft_tokens : auto_cap;
         bool pending_on_device = greedy, reset_decode_position = true;
@@ -726,9 +727,18 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     std::chrono::steady_clock::now() - proposal_start).count());
             // Losing one graph to temporary pressure does not make the other
             // widths unusable, nor does it make longer guesses cheaper.
-            if (window.enabled() && AdaptiveDraft::bucket(width) && !verify_used_graph &&
-                !(layered_verify && layered_verification_deferred(*sessions_, width)))
-                window.fallback();
+            if (!verify_used_graph && AdaptiveDraft::bucket(width)) {
+                if (layered_verify && layered_verification_deferred(*sessions_, width)) {
+                    // Recheck once on a new traversal. No cache destruction or
+                    // backing changes while the current window is committing.
+                    if (!retried_width[width]) {
+                        retried_width[width] = true;
+                        prepared_width[width] = false;
+                    }
+                } else if (window.enabled()) {
+                    window.fallback();
+                }
+            }
             if (verify_used_graph) {
                 used_cuda_graph = true;
                 if (native_mtp || provider) ++mtp_stats.mtp_verify_graph_steps;

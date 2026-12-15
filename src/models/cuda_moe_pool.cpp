@@ -1757,13 +1757,14 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
                 }
             } else if (readonly_cache) {
                 if (!layer.expert_store) continue;
-                if (unit_gate)
+                const auto ready = shared ? shared->restored_planes(*this, s, gid) : std::array<bool, 3>{};
+                if (unit_gate && !ready[0])
                     by_plane[0].push_back({gpu_gate_up_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_gate,
                                            layer.expert_store->expert(0, e)});
-                if (unit_up)
+                if (unit_up && !ready[1])
                     by_plane[1].push_back({gpu_up_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_up,
                                            layer.expert_store->expert(1, e)});
-                if (unit_down)
+                if (unit_down && !ready[2])
                     by_plane[2].push_back({gpu_down_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_down,
                                            layer.expert_store->expert(2, e)});
             } else {

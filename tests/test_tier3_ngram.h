@@ -213,6 +213,37 @@ inline void run_ssd_pager_test() {
           "Temporary file could not be deleted after SsdPager close");
 }
 
+inline void run_ple_fp8_test() {
+    TempFile file{unique_temp_path("ple_fp8")};
+    std::vector<uint8_t> bytes(256);
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<uint8_t>(i);
+    write_bytes(file.path, bytes);
+    Qwen4PleConfig cfg;
+    cfg.path = as_utf8(file.path);
+    cfg.format = NgramRowFormat::FP8_E4M3;
+    cfg.row_count = 2;
+    cfg.head_dim = 128;
+    cfg.ngram_size = 2;
+    cfg.heads_per_ngram = 1;
+    cfg.head_vocab_sizes = {2};
+    cfg.head_offsets = {0};
+    cfg.layer_multipliers = {1, 0};
+    cfg.ram_budget_bytes = 4096;
+    cfg.io_threads = 1;
+    std::vector<int32_t> tokens(129);
+    for (size_t i = 0; i < tokens.size(); ++i) tokens[i] = static_cast<int32_t>(i % 2);
+    for (float scale : {1.f, 0.375f}) {
+        cfg.scale = scale;
+        Qwen4PleTable table(cfg);
+        std::vector<float> ref(256), out(tokens.size() * 128);
+        table.lookup_tokens(std::span(tokens).first(2), {}, ref.data());
+        table.lookup_tokens(tokens, {}, out.data());
+        for (size_t i = 0; i < tokens.size(); ++i)
+            check(std::memcmp(ref.data() + (i % 2) * 128, out.data() + i * 128, 128 * sizeof(float)) == 0,
+                  "Batched PLE FP8 conversion changed an embedding");
+    }
+}
+
 inline void run_ngram_table_test() {
     std::cout << "  [tier3] n-gram PLE table + hashing\n";
     constexpr int kBuckets = 128;
@@ -447,6 +478,7 @@ inline void test_tier3_ngram() {
     std::cout << "Testing Tier 3 SSD pager, n-gram PLE, and storage profile...\n";
     tier3_detail::run_ssd_pager_test();
     tier3_detail::run_ngram_table_test();
+    tier3_detail::run_ple_fp8_test();
     tier3_detail::run_conv_test();
     tier3_detail::run_sidecar_discovery_test();
     tier3_detail::run_storage_profile_test();

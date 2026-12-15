@@ -1,6 +1,7 @@
 #include "cuda_moe_pool.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
+#include "cuda_memory_budget.h"
 #include <algorithm>
 #include <cstring>
 #include <iostream>
@@ -63,19 +64,32 @@ bool CudaMoePool::init_vmm_banks(CudaContext& ctx, int max_slots, int min_slots,
     if (!g_unit || !d_unit) return false;
 
     const int dev = ctx.info().device_id;
+    int physical_floor = min_slots;
+#ifdef _WIN32
+    const auto live = sample_cuda_memory(ctx);
+    if (live.uses_wddm && live.total) {
+        // Back the full placement. Segment the tail to let a tighter
+        // process budget borrow from it after KV has used its own share.
+        const size_t need = live.static_reserve(ctx.device_profile().elastic_vram) + live.graph_reserve();
+        const size_t stride = g_unit + u_unit + d_unit;
+        physical_floor -= static_cast<int>(std::min(static_cast<size_t>(min_slots - 1),
+            need / stride + static_cast<size_t>(need % stride != 0)));
+    }
+#endif
     auto make_bank = [&](size_t cell_bytes) -> std::unique_ptr<VmmElasticKv> {
         VmmElasticKv::Config cfg{};
         cfg.cell_bytes = cell_bytes;
         cfg.max_cells = max_slots;
-        cfg.initial_cells = max_slots;
-        // Back the non-shrinkable [0..min_slots) base as ONE single WDDM handle and
-        // chunk only the elastic tail in 32 MiB segments (~15 handles instead of 3000)
-        // to eliminate WDDM per-submission residency-list overhead.
-        cfg.fixed_cells = min_slots;
+        // Finish the pressure-only portion at the old KV boundary so the
+        // ordinary tail has the same chunk boundaries as before.
+        cfg.initial_cells = physical_floor < min_slots ? min_slots : max_slots;
+        cfg.fixed_cells = physical_floor;
         cfg.chunk_bytes = size_t{32} << 20;
         cfg.device = dev;
         auto bank = std::make_unique<VmmElasticKv>();
-        if (!bank->init(cfg) || bank->backed_cells() < max_slots) return nullptr;
+        if (!bank->init(cfg) || bank->backed_cells() < cfg.initial_cells) return nullptr;
+        if (cfg.initial_cells < max_slots && !bank->ensure_cells(max_slots)) return nullptr;
+        if (bank->backed_cells() < max_slots) return nullptr;
         return bank;
     };
 
@@ -101,6 +115,7 @@ bool CudaMoePool::init_vmm_banks(CudaContext& ctx, int max_slots, int min_slots,
 
     std::clog << "MoE VMM elastic banks: max_l1_slots=" << max_l1_slots
               << " min_l1_slots=" << min_l1_slots
+              << " physical_floor=" << physical_floor
               << " backed_bytes=" << elastic_vram_bytes()
               << " kv_floor_bytes=" << elastic_kv_floor_bytes << '\n';
     return true;
@@ -150,12 +165,25 @@ size_t CudaMoePool::reclaim_elastic_vram(CudaContext& ctx, size_t target_kv_byte
 
     size_t need = kv_over > already_yielded ? (kv_over - already_yielded) : 0;
     if (allocation_failed) need = std::max(need, size_t{64} << 20);
+    // KV borrowing alone cannot request the extra pressure-only band.
+    if (vmm_gate->config().fixed_cells < min_l1_slots) {
+        const auto floor_bytes = vmm_gate->backing_for_cells(min_safe) + vmm_down->backing_for_cells(min_safe)
+            + (vmm_up ? vmm_up->backing_for_cells(min_safe) : 0);
+        const auto now = elastic_vram_bytes();
+        if (now <= floor_bytes) return 0;
+        need = std::min(need, now - floor_bytes);
+    }
     return yield_elastic_vram(ctx, need);
 }
 
 size_t CudaMoePool::yield_elastic_vram(CudaContext& ctx, size_t bytes) {
     if (!bytes || !has_elastic_vmm() || !readonly_cache || prefill_active || prefetch_slots > 0) return 0;
-    const int min_safe = std::max(min_l1_slots, static_cast<int>(layers.size()) + 16);
+    // Only use the extra band when the mapped loader retained a host copy.
+    // The prefix may have been retired after upload; do not evict that prefix.
+    int floor = min_l1_slots;
+    if (host_copy_begin >= 0 && !pinned_l2_active && !disjoint_l2 && !prefetch)
+        floor = std::max(vmm_gate->config().fixed_cells, host_copy_begin);
+    const int min_safe = std::max(floor, static_cast<int>(layers.size()) + 16);
     if (l1_slots <= min_safe) return 0;
     const auto before_bytes = elastic_vram_bytes();
     const int new_slots = backed_slot_target(*this, min_safe, l1_slots, before_bytes - std::min(before_bytes, bytes));

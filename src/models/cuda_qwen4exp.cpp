@@ -19,6 +19,7 @@
 #include "../cuda/sequence/qsa_verify.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
+#include "cuda_prompt_suffix.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -829,7 +830,7 @@ void execute_qwen4exp_trunk_cuda(
     const int* pos_dev, const int* kv_len_dev,
     const CudaSessionManager* verify_sessions, int verify_kv_end,
     const int32_t* mrope_positions, int rope_offset,
-    const DraftObservation* draft_observation, CudaPromptGroup* group) {
+    const DraftObservation* draft_observation, CudaPromptGroup* group, CudaPromptSuffix* suffix) {
     const qwen4_prefill::ScopedPromptMath canonical(!verify && !q4_replay && M >= 2 && qwen4_prefill::enabled());
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
@@ -1309,6 +1310,16 @@ void execute_qwen4exp_trunk_cuda(
     if (!defer_post_moe) {
         cuda_ops::gated_residual_expand_f32(tok_embd_in.ptr<float>(), res_hc.ptr<float>(), nullptr, M, hc, H, stream);
     }
+    if (suffix) {
+        auto& a = *suffix;
+        const int n = static_cast<int>(a.tokens.size());
+        a.state.ple_prev_tokens = q4_state.ple_prev_tokens;
+        auto& upload = *q4w.ple_upload;
+        q4w.ple_table->lookup_tokens(a.tokens, a.state.ple_prev_tokens, upload.acquire());
+        upload.upload(a.ple.ptr<float>(), a.ple.numel(), stream);
+        update_ple_prev_tokens(a.state.ple_prev_tokens, a.tokens, q4.ple_ngram_size - 1);
+        cuda_ops::gated_residual_expand_f32(a.hidden.ptr<float>(), a.residual.ptr<float>(), nullptr, n, hc, H, stream);
+    }
     const double pp_pre_loop_ms = pp.on
         ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pp.t_wall0).count()
         : 0.0;
@@ -1537,18 +1548,54 @@ void execute_qwen4exp_trunk_cuda(
                 return;
             }
             // Attention no longer uses block_out; both paths use the same stream.
-            if (moe.try_prefill_expert_chunk(ctx, mixed, block_out, M, sub_cap, use_fused, route_pos)) return;
+            if (!suffix && moe.try_prefill_expert_chunk(ctx, mixed, block_out, M, sub_cap, use_fused, route_pos))
+                return;
             CudaMoePrefillTile tile;
             const int projection = moe_detail::expert_projection_rows(ctx, moe, M, sub_cap, use_fused, route_pos);
             for (int row = 0; row < M;) {
                 const int rows = M - row >= projection ? projection : std::min(sub_cap, M - row);
                 tile.source_rows = rows > sub_cap ? sub_cap : 0;
                 auto activations = mixed.slice_dim0(row, rows);
-                tile.last = row + rows == M;
+                tile.last = !suffix && row + rows == M;
                 moe.forward_prefill_cuda(ctx, activations, rows, use_fused, q4l.moe_index,
                                          route_pos < 0 ? route_pos : route_pos + row, true,
                                          nullptr, false, 0.0f, &tile);
                 row += rows;
+            }
+            if (suffix) {
+                if (tile.window < 0) throw std::logic_error("Lost shared expert window before suffix");
+                // Save the work of a second expert transfer. Finish this
+                // layer for the suffix before releasing the same window.
+                auto& a = *suffix;
+                const int n = static_cast<int>(a.tokens.size());
+                auto* res = a.residual.ptr<float>();
+                auto* x = a.mixed.ptr<float>();
+                auto* inj = a.inject.ptr<float>();
+                auto* y = a.block.ptr<float>();
+                if (q4l.has_ple) {
+                    CudaPromptSuffix::copy(a.state.ple_conv_state, q4_state.ple_conv_state, stream);
+                    run_qwen4_ple(ctx, q4l, q4, a.state, a.ple, res, n, hc, H, eps, use_fused, false, nullptr);
+                }
+                run_hc_mix(ctx, res, q4l.hc_attn_norm, q4l.hc_attn_down_inject, q4l.hc_attn_down,
+                    q4l.hc_attn_up, q4l.hc_attn_inject, x, inj, n, hc, H, hc_lr, eps, use_fused, false, HcMixPath::Trunk);
+                a.record_tap(il, x, stream);
+                const auto idx = q4l.sub_index;
+                if (q4l.kind == 1) {
+                    CudaPromptSuffix::copy(a.gdn[idx], gdn_states[idx], stream);
+                    run_qwen4_gdn(ctx, gdn_layers[idx], a.gdn[idx], idx, x, y, n, use_fused, false, nullptr);
+                } else {
+                    CudaPromptSuffix::copy(a.state.qsa[idx], q4_state.qsa[idx], stream);
+                    run_qwen4_qsa(ctx, dense_layers[idx], q4l, q4, kv_states[idx], a.state, x, y, n,
+                        start_pos + M, use_fused, false, nullptr);
+                }
+                run_hc_mix(ctx, res, q4l.hc_ffn_norm, q4l.hc_ffn_down_inject, q4l.hc_ffn_down,
+                    q4l.hc_ffn_up, q4l.hc_ffn_inject, x, inj, n, hc, H, hc_lr, eps, use_fused, false,
+                    HcMixPath::Trunk, y);
+                tile.last = true;
+                tile.source_rows = 0;
+                moe.forward_prefill_cuda(ctx, a.mixed, n, use_fused, q4l.moe_index,
+                                         -1, true, nullptr, false, 0.0f, &tile);
+                cuda_ops::hc_post_inject_f32(res, x, inj, n, hc, H, stream);
             }
         });
         pending_residual = fuse_residual && il + 1 < cfg.num_layers &&
@@ -1882,12 +1929,13 @@ void execute_layered_trunk(CudaContext& ctx, const CudaModelWeights& weights, Cu
     int rows, int start_pos, bool fused, bool compute_logits, bool all_logits,
     bool verify, float* draft_seed, GdnReplay* gdn, CudaTrunkReplay* replay, LayerTrace* trace,
     bool use_graph, bool reuse_embedding_scratch, const int* pos_dev, const int* kv_len_dev, int sam_graph_kv_end,
-    const int32_t* mrope_positions, int rope_offset, const DraftObservation* observation, CudaPromptGroup* group) {
+    const int32_t* mrope_positions, int rope_offset, const DraftObservation* observation, CudaPromptGroup* group,
+    CudaPromptSuffix* suffix) {
     execute_qwen4exp_trunk_cuda(ctx, weights, sessions.qwen4exp_state(), sessions.kv(), sessions.gdn(),
         embeddings, host_tokens, logits, rows, start_pos, fused, compute_logits, all_logits, verify,
         draft_seed, gdn, replay ? &replay->records : nullptr, trace, use_graph, reuse_embedding_scratch,
         pos_dev, kv_len_dev, sam_graph_kv_end > 0 ? &sessions : nullptr, sam_graph_kv_end,
-        mrope_positions, rope_offset, observation, group);
+        mrope_positions, rope_offset, observation, group, suffix);
     auto& state = sessions.qwen4exp_state();
     if (!verify) state.committed_tokens = start_pos + rows;
     state.rope_offset = rope_offset;

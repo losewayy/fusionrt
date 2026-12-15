@@ -36,6 +36,7 @@ public:
     void finish();
 
     int retained_slots(const CudaMoePool&) const;
+    std::array<bool, 3> restored_planes(const CudaMoePool&, int slot, int32_t gid) const;
     void* borrowed_scratch() const { return scratch_base_; }
     size_t borrowed_scratch_bytes() const { return scratch_bytes_; }
     void* borrowed_aux_scratch() const { return aux_scratch_base_; }
@@ -54,6 +55,10 @@ private:
         int32_t* device_locations = nullptr;
         MappedWeightLayout streamed_layout = MappedWeightLayout::Other;
     };
+    struct RestoredSlot {
+        int32_t gid = -1;
+        std::array<bool, 3> ready{};
+    };
     struct Window {
         std::array<uint8_t*, 3> planes{};
         std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, decltype(&cudaEventDestroy)>
@@ -66,6 +71,7 @@ private:
     const Layer& current_layer(const CudaSparseMoELayer&) const;
     void open_stream();
     void issue_uploads();
+    void restore_retired_window(size_t last_job);
     void prefetch_mmap_loop();
     void upload_layer(size_t job, std::span<const uint8_t> selected = {});
     void stop_issuer();
@@ -80,6 +86,7 @@ private:
     std::array<size_t, 3> plane_bytes_{};
     std::vector<Layer> layers_;
     std::array<Window, 2> windows_;
+    std::vector<RestoredSlot> restored_;
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, decltype(&cudaStreamDestroy)>
         copy_{nullptr, cudaStreamDestroy};
     std::thread issuer_;
@@ -91,6 +98,7 @@ private:
     size_t submitted_ = 0;
     size_t reserved_ = 0;
     std::exception_ptr failure_;
+    bool restoring_ = false;
     bool stopping_ = false;
     bool started_ = false;
     bool drained_ = false;

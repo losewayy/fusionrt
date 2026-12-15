@@ -98,6 +98,25 @@ static void test_adaptive_draft() {
         if (timed.proposals(likely, 0.99f) != 7)
             throw std::runtime_error("Fallback must disable timing decisions");
     }
+    {
+        AdaptiveDraft priced(true, true, 7);
+        auto uncertain = path;
+        for (auto& token : uncertain) token.confidence = 0.6f;
+        for (int i = 0; i < 2; ++i) {
+            priced.observe_window(4, 15.0);
+            priced.observe_window(6, 21.0);
+        }
+        if (priced.proposals(uncertain, 0.99f) != 7)
+            throw std::runtime_error("An unmeasured full window should run before it can be priced");
+        priced.observe_window(8, 30.0);
+        priced.observe_window(8, 27.0);
+        if (priced.proposals(uncertain, 0.99f) != 1)
+            throw std::runtime_error("A cheap short verification should trim a low-confidence path");
+        priced.observe_window(2, 1.0);
+        priced.observe_window(2, 15.0);
+        if (priced.proposals(uncertain, 0.99f) != 3)
+            throw std::runtime_error("A replay measurement should replace the short-window estimate");
+    }
     AdaptiveDraft sampled(true, true, 7);
     if (sampled.proposals(path, 0.f, true) != 7)
         throw std::runtime_error("Sampled window must not depend on its own draws");

@@ -32,7 +32,7 @@ public:
     // Ignore first use of each shape (capture), then use the median of up to
     // three recent observations so an isolated stall does not price a shape.
     void observe_window(int width, double ms) {
-        if (!enabled_ || !bucket(width) || width < 4 || !std::isfinite(ms) || ms <= 0) return;
+        if (!enabled_ || !bucket(width) || !std::isfinite(ms) || ms <= 0) return;
         auto& cost = costs_[width / 2];
         if (!cost.warm) {
             cost.warm = true;
@@ -45,9 +45,9 @@ public:
 
     int proposals(std::span<const DraftToken> path, float l1_hit, bool sampling = false) {
         const int count = choose(path, l1_hit);
-        if (!sampling && enabled_ && l1_hit < 1.f && count >= 5 && bucket(count + 1)) {
+        if (!sampling && enabled_ && l1_hit < 1.f && count >= 3 && bucket(count + 1)) {
             // A high hit rate makes extra CPU transfers cheap, but does not
-            // eliminate the work on GPU. Compare only observed graph shapes.
+            // eliminate the work on GPU. Compare measured costs after the first replay.
             const double full = costs_[(count + 1) / 2].median();
             if (full > 0) {
                 double prefix = 1, useful = 1, best = 0;
@@ -57,8 +57,8 @@ public:
                     if (!(p >= 0.f && p <= 1.f)) return count;
                     prefix *= p;
                     useful += prefix;
-                    if (i < 3 || !bucket(i + 1)) continue;
-                    const double ms = costs_[(i + 1) / 2].median();
+                    if (!bucket(i + 1)) continue;
+                    const double ms = i == 1 ? pair_ms() : costs_[(i + 1) / 2].median();
                     if (ms > 0 && useful / ms >= best) {
                         best = useful / ms;
                         selected = i;
@@ -113,6 +113,23 @@ private:
         }
     };
     std::array<WindowCost, 5> costs_{};
+    // A two-row graph normally runs just at the tail and may never see
+    // a second use. Bootstrap it from the nearest measured slope, bounding
+    // the initial estimate by proportional work. Once replayed, only actual
+    // two-row times count. Do not issue any extra window just to probe.
+    double pair_ms() const {
+        if (const auto ms = costs_[1].median(); ms > 0) return ms;
+        const double four = costs_[2].median();
+        if (four <= 0) return 0;
+        for (int shape = 3; shape <= 4; ++shape) {
+            const double high = costs_[shape].median();
+            // Ignore startup stalls that imply a negative fixed cost.
+            if (high > four && high < four * shape / 2)
+                return four - (high - four) / (shape - 2);
+        }
+        return 0;
+    }
+
     bool enabled_;
     int next_sample_count_ = 7;
     float accepted_ = 3.f;

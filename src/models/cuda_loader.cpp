@@ -1507,6 +1507,29 @@ int CudaModelWeights::layered_ple_width() const {
     return qwen4exp_.ple_table ? qwen4exp_.ple_table->config().output_dim() : 0;
 }
 
+#ifdef _WIN32
+// Hint only the pages this prompt will actually read. Repeated tokens
+// share one range and lookups still run in the original token order.
+static void prefetch_embedding_rows(const HostTensor& table, std::span<const int32_t> tokens, size_t width) {
+    if (table.desc.dtype != DType::F16 && table.desc.dtype != DType::BF16) return;
+    const size_t stride = width * sizeof(uint16_t);
+    const auto data = table.bytes();
+    if (!stride || data.size() / stride != static_cast<size_t>(table.desc.shape[0])) return;
+    std::vector<int32_t> ids(tokens.begin(), tokens.end());
+    std::sort(ids.begin(), ids.end());
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+    for (auto it = ids.begin(), end = std::unique(ids.begin(), ids.end()); it != end; ++it) {
+        if (*it < 0 || *it >= table.desc.shape[0]) return;
+        auto* ptr = const_cast<uint8_t*>(data.data()) + static_cast<size_t>(*it) * stride;
+        if (it != ids.begin() && *it - *(it - 1) == 1)
+            ranges.back().NumberOfBytes += stride;
+        else
+            ranges.push_back({ptr, stride});
+    }
+    if (!ranges.empty()) (void)PrefetchVirtualMemory(GetCurrentProcess(), ranges.size(), ranges.data(), 0);
+}
+#endif
+
 bool CudaModelWeights::upload_token_rows(CudaContext& ctx, std::span<const int32_t> tokens,
                                          float* dest, float scale) const {
     const auto& table = qwen4exp_.host_token_embeddings;
@@ -1514,6 +1537,9 @@ bool CudaModelWeights::upload_token_rows(CudaContext& ctx, std::span<const int32
     const int width = static_cast<int>(table.desc.shape[1]);
     auto& staging = *qwen4exp_.ple_upload;
     const size_t limit = static_cast<size_t>(staging.chunk_rows(width));
+#ifdef _WIN32
+    if (tokens.size() > limit) prefetch_embedding_rows(table, tokens, static_cast<size_t>(width));
+#endif
     for (size_t begin = 0; begin < tokens.size(); begin += limit) {
         const auto batch = tokens.subspan(begin, std::min(limit, tokens.size() - begin));
         float* const output = staging.acquire();

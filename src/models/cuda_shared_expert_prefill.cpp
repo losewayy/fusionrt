@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <utility>
 
 namespace fusionrt {
 namespace {
@@ -307,8 +308,13 @@ int CudaSharedExpertPrefill::prepare(const CudaSparseMoELayer& layer, cudaStream
     current_layer(layer);
     const auto i = consumed_ % windows_.size();
     if (consumed_ >= reserved_) {
-        // Only the final unreserved chunk runs here. The issuer has submitted
-        // every prior layer and cannot reuse this window until shutdown.
+        // The unreserved tail takes over the copy stream. The issuer can
+        // still be packing the retired window, even after publishing the last job.
+        {
+            std::unique_lock lock(mutex_);
+            cv_.wait(lock, [this] { return !restoring_ || failure_; });
+            if (failure_) std::rethrow_exception(failure_);
+        }
         std::vector<uint8_t> selected;
         if (!device_routes.empty()) {
             std::vector<int32_t> ids(device_routes.size());
@@ -392,6 +398,67 @@ void CudaSharedExpertPrefill::prefetch_mmap_loop() {
     }
 }
 
+std::array<bool, 3> CudaSharedExpertPrefill::restored_planes(
+    const CudaMoePool& pool, int slot, int32_t gid) const {
+    if (!drained_ || &pool != donor_ || slot < donor_cutoff_) return {};
+    const auto index = static_cast<size_t>(slot - donor_cutoff_);
+    if (index >= restored_.size() || restored_[index].gid != gid) return {};
+    return restored_[index].ready;
+}
+
+void CudaSharedExpertPrefill::restore_retired_window(size_t last_job) {
+    // The last layer may consume its own window as soon as it is submitted.
+    // Wait only for the preceding layer to *record* the other window's event.
+    {
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock, [&] { return stopping_ || consumed_ >= last_job; });
+        if (stopping_ || reserved_ != last_job + 1) return;
+    }
+    const auto& retired = windows_[(last_job - 1) % windows_.size()];
+    const auto& active = windows_[last_job % windows_.size()];
+    auto& pool = *donor_;
+    const auto resident = banks(pool);
+    const auto stride = strides(pool);
+    std::vector<RestoredSlot> slots(static_cast<size_t>(pool.l1_slots - donor_cutoff_));
+    for (size_t i = 0; i < slots.size(); ++i)
+        slots[i].gid = pool.arena.slot_expert(donor_cutoff_ + static_cast<int>(i));
+
+    // Logical windows may occupy different physical banks. Keep clean planes
+    // in place and rebuild only planes exclusively released by the retired window.
+    std::vector<ExpertUpload> copies;
+    for (size_t p = 0; p < stride.size(); ++p) {
+        if (!stride[p]) continue;
+        auto* base = resident[p]->ptr<uint8_t>() + static_cast<size_t>(donor_cutoff_) * stride[p];
+        for (size_t i = 0; i < slots.size(); ++i) {
+            auto& slot = slots[i];
+            if (slot.gid < 0) continue;
+            auto* dst = base + i * stride[p];
+            const auto begin = reinterpret_cast<uintptr_t>(dst);
+            const auto overlaps = [begin, size = stride[p]](const void* ptr, size_t bytes) {
+                const auto addr = reinterpret_cast<uintptr_t>(ptr);
+                return bytes && begin < addr + bytes && addr < begin + size;
+            };
+            const auto touches = [&](const Window& window) {
+                for (size_t q = 0; q < plane_bytes_.size(); ++q)
+                    if (overlaps(window.planes[q], plane_bytes_[q])) return true;
+                return false;
+            };
+            if (overlaps(scratch_base_, scratch_bytes_) || overlaps(aux_scratch_base_, aux_scratch_bytes_) ||
+                touches(active)) continue;
+            if (touches(retired)) {
+                int l = -1, e = -1;
+                GlobalExpertArena::split_id(slot.gid, pool.E, &l, &e);
+                const auto& layer = *pool.layers.at(static_cast<size_t>(l)).layer;
+                copies.push_back({dst, layer.expert_store->expert(p, e)});
+            }
+            slot.ready[p] = true;
+        }
+    }
+    FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(copy_.get(), retired.used.get(), 0));
+    pool.readonly_cache->upload(copies, copy_.get(), ExpertUploadPhase::Restore);
+    restored_ = std::move(slots);
+}
+
 void CudaSharedExpertPrefill::issue_uploads() {
     try {
         const CudaDeviceGuard device(ctx_.driver_context());
@@ -406,11 +473,24 @@ void CudaSharedExpertPrefill::issue_uploads() {
             upload_job_.store(job, std::memory_order_release);
             cv_.notify_all();
             upload_layer(job);
+            bool restore = false;
             {
                 std::lock_guard lock(mutex_);
                 ++submitted_;
+                // A fixed heat profile keeps the borrowed tail's original owners.
+                restore = job > 0 && submitted_ == reserved_ && scratch_base_ &&
+                          donor_->fprof_seeded && !donor_->pinned_l2_active;
+                restoring_ = restore;
             }
             cv_.notify_all();
+            if (restore) {
+                restore_retired_window(job);
+                {
+                    std::lock_guard lock(mutex_);
+                    restoring_ = false;
+                }
+                cv_.notify_all();
+            }
         }
     } catch (...) {
         {
@@ -422,6 +502,8 @@ void CudaSharedExpertPrefill::issue_uploads() {
 }
 
 void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> selected) {
+    // Any additional upload (even a partial route tail) can overwrite restored bytes.
+    restored_.clear();
     const auto& entry = layers_[job % layers_.size()];
     const auto& layer = *entry.weights;
     const auto& pool = *layer.global_pool;
@@ -527,8 +609,10 @@ void CudaSharedExpertPrefill::finish() {
     const auto upload = copy_ ? cudaStreamSynchronize(copy_.get()) : cudaSuccess;
     const auto compute = started_ ? cudaStreamSynchronize(ctx_.stream()) : cudaSuccess;
     drained_ = true;
+    if (upload != cudaSuccess || compute != cudaSuccess || failure_) restored_.clear();
     FUSIONRT_CUDA_CHECK(upload);
     FUSIONRT_CUDA_CHECK(compute);
+    if (failure_) std::rethrow_exception(failure_);
 }
 
 CudaSharedExpertPrefill::~CudaSharedExpertPrefill() {
