@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fusionrt/cuda_kernels.h"
+#include "fusionrt/packed_weight_source.h"
 
 namespace fusionrt::cuda_ops {
 
@@ -8,13 +9,28 @@ inline bool native_fp4_moe(DType type) {
     return (type == DType::NVFP4 || type == DType::NVFP4_SCALED) && nvfp4_native_supported();
 }
 
+namespace nvfp4_sm120 {
+inline constexpr int kSingleTermRows = 1024;
+inline constexpr int kWideK = 4 * 64;
+
+// A paired tile reuses each weight fragment across two groups of 32 rows.
+// Estimate occupancy from logical routes; sparse tails can skip inactive warps.
+constexpr int grouped_tile_rows(int rows, int routes, int slots, int hidden, int inter, DType type) {
+    if (rows >= kSingleTermRows && slots > 0 && routes / slots >= 32 && type == DType::NVFP4 &&
+        hidden % kWideK == 0 && inter % kWideK == 0) return 64;
+    return rows >= 512 ? 32 : 16;
+}
+}  // namespace nvfp4_sm120
+
 // Per-logical-expert location: a nonnegative resident slot, or the bitwise
-// complement of a slot in the streamed bank. Both banks use the same codecs.
+// complement of a slot in the streamed bank. Both banks use the same codec;
+// only the temporary bank can retain the original mapped byte layout.
 struct MoeWindowBank {
     const int32_t* locations;
     const void* gate;
     const void* up;
     const void* down;
+    MappedWeightLayout streamed_layout = MappedWeightLayout::Other;
 };
 
 struct MoeProjectionScales {

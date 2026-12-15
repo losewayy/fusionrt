@@ -646,7 +646,9 @@ void CudaMoePool::init_cuda_resources(CudaContext& ctx) {
         FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&ring_compute_done[i], cudaEventDisableTiming));
     }
     const size_t total_slots_map = layers.size() * static_cast<size_t>(E);
-    pinned_slot_maps = alloc_pinned_ints(total_slots_map);
+    // Evictions can be queued directly after a promotion. The preceding
+    // promotion copy may still be reading the first half on the same stream.
+    pinned_slot_maps = alloc_pinned_ints(2 * total_slots_map);
     if (pinned_slot_maps) {
         for (size_t i = 0; i < layers.size(); ++i) {
             std::memcpy(pinned_slot_maps.get() + i * static_cast<size_t>(E),
@@ -690,14 +692,16 @@ void CudaMoePool::release_cuda_resources() {
     stop_prefill_issuer();
     stop_async_worker();
     async_ring.reset();
-    release_vmm_banks();
     if (profile_async_wait) {
         std::clog << "MoE async wait: ar_ns=" << profiled_wait_ns[0] << " verify_ns=" << profiled_wait_ns[1]
                   << " ar_cpu_misses=" << profiled_cpu_misses[0] << " verify_cpu_misses=" << profiled_cpu_misses[1]
                   << " ar_pcie_hits=" << profiled_pcie_hits[0] << " verify_pcie_hits=" << profiled_pcie_hits[1] << '\n';
         profile_async_wait = false;
     }
-    if (device_id < 0) return;
+    if (device_id < 0) {
+        release_vmm_banks();
+        return;
+    }
     int prev = -1;
     (void)cudaGetDevice(&prev);
     (void)cudaSetDevice(device_id);
@@ -706,6 +710,7 @@ void CudaMoePool::release_cuda_resources() {
         (void)cudaStreamDestroy(swap_stream);
         swap_stream = nullptr;
     }
+    release_vmm_banks();
     auto drop_ev = [](cudaEvent_t& ev) {
         if (ev) {
             (void)cudaEventDestroy(ev);
@@ -743,6 +748,7 @@ void CudaMoePool::on_layer_step_begin(int pool_layer, cudaStream_t stream) {
         has_decoded_ = true;
     }
     if (!swap_in_flight) return;
+    if (!decode_upload_submitted(false)) return;
     const cudaError_t q = cudaEventQuery(swap_done_ev);
     if (q == cudaErrorNotReady) {
         (void)cudaGetLastError();
@@ -754,9 +760,12 @@ void CudaMoePool::on_layer_step_begin(int pool_layer, cudaStream_t stream) {
     swap_inflight_evicts_.clear();
 
     std::vector<bool> dirty(layers.size(), false);
+    std::vector<std::pair<int32_t, int32_t>> promotions;
+    promotions.reserve(pending_commits.size());
+    for (const auto& c : pending_commits)
+        promotions.emplace_back(c.slot, GlobalExpertArena::global_id(c.pool_layer, c.expert, E));
+    if (!arena.complete_swaps(promotions)) throw std::logic_error("Invalid MoE swap completion batch");
     for (const auto& c : pending_commits) {
-        const int32_t gid = GlobalExpertArena::global_id(c.pool_layer, c.expert, E);
-        arena.complete_swap(c.slot, gid);
         layers[static_cast<size_t>(c.pool_layer)].layer->expert_to_slot[c.expert] = c.slot;
         if (disjoint_l2 && c.src_l2_slot >= 0) {
             layers[static_cast<size_t>(c.pool_layer)].expert_to_l2_slot[c.expert] = -1;
@@ -785,6 +794,7 @@ void CudaMoePool::on_layer_step_begin(int pool_layer, cudaStream_t stream) {
 
 void CudaMoePool::drain_swaps(cudaStream_t stream) {
     if (!swap_in_flight) return;
+    decode_upload_submitted(true);
     if (swap_stream) FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(swap_stream));
     on_layer_step_begin(-1, stream);
 }
@@ -830,7 +840,8 @@ void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<co
     std::vector<bool> dirty(layers.size(), false);
     pending_commits.clear();
     swap_inflight_evicts_.clear();
-    const auto ops = arena.plan_batch_swaps(layer_routes, total_budget, per_layer_cap, async_swap_cursor, force);
+    const auto ops = arena.plan_batch_swaps(layer_routes, total_budget, per_layer_cap, async_swap_cursor,
+                                            force, -1, restored_tail_begin_);
     for (const auto& op : ops) {
         if (disjoint_l2 && l2_free_slots.empty()) break;
         int n_layer = -1, n_exp = -1;
@@ -867,7 +878,7 @@ void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<co
         if (!dirty[i]) continue;
         auto* layer = layers[i].layer;
         if (pinned_slot_maps) {
-            int32_t* dst_h = pinned_slot_maps.get() + i * static_cast<size_t>(E);
+            int32_t* dst_h = pinned_slot_maps.get() + (layers.size() + i) * static_cast<size_t>(E);
             std::memcpy(dst_h, layer->expert_to_slot.data(), static_cast<size_t>(E) * sizeof(int32_t));
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(layer->d_expert_to_slot.ptr(), dst_h,
                                                 static_cast<size_t>(E) * sizeof(int32_t),
@@ -923,11 +934,12 @@ void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<co
         for (const auto& c : pending_commits) copy_l2_to_l1(c.src_l2_slot, c.slot);
         swap_d2h_inflight_.store(true, std::memory_order_release);
     } else if (readonly_cache) {
-        std::vector<ExpertUpload> copies;
-        copies.reserve(pending_commits.size() * 3);
-        for (const auto& c : pending_commits)
-            append_readonly_upload(copies, *layers[static_cast<size_t>(c.pool_layer)].layer, c.expert, c.slot);
-        readonly_cache->upload(copies, swap_stream, ExpertUploadPhase::Decode);
+        ensure_prefill_issuer();
+        {
+            std::lock_guard lock(prefill_mu_);
+            decode_upload_queued_ = true;
+        }
+        prefill_cv_.notify_all();
     } else {
         uint8_t* staging_cursor = pinned_swap_staging.get();
         for (const auto& c : pending_commits) {
@@ -935,7 +947,8 @@ void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<co
                                        c.expert, c.slot, staging_cursor, swap_stream);
         }
     }
-    FUSIONRT_CUDA_CHECK(cudaEventRecord(swap_done_ev, swap_stream));
+    if (!readonly_cache || disjoint_l2)
+        FUSIONRT_CUDA_CHECK(cudaEventRecord(swap_done_ev, swap_stream));
     swap_in_flight = true;
 
     if (out_host_ms)
@@ -1162,33 +1175,60 @@ void CudaMoePool::stop_prefill_issuer() {
     if (prefill_issuer_.joinable()) prefill_issuer_.join();
 }
 
+bool CudaMoePool::decode_upload_submitted(bool wait) {
+    if (!readonly_cache || disjoint_l2) return true;
+    std::unique_lock lock(prefill_mu_);
+    auto submitted = [&] { return !decode_upload_queued_ && !prefill_issuer_busy_; };
+    if (wait) prefill_cv_.wait(lock, submitted);
+    else if (!submitted()) return false;
+    if (!prefill_issuer_err_.empty()) throw std::runtime_error(prefill_issuer_err_);
+    return true;
+}
+
+void CudaMoePool::issue_decode_upload() {
+    std::vector<ExpertUpload> copies;
+    copies.reserve(pending_commits.size() * 3);
+    for (const auto& c : pending_commits)
+        append_readonly_upload(copies, *layers[static_cast<size_t>(c.pool_layer)].layer, c.expert, c.slot);
+    // The issuer runs independently of verification. A global graph capture
+    // forbids even querying our staging-slot events from this thread.
+    const std::lock_guard submission(cuda_graph_submission_mutex());
+    readonly_cache->upload(copies, swap_stream, ExpertUploadPhase::Decode);
+    FUSIONRT_CUDA_CHECK(cudaEventRecord(swap_done_ev, swap_stream));
+}
+
 void CudaMoePool::prefill_issuer_loop() {
     if (device_id >= 0) (void)cudaSetDevice(device_id);
     while (true) {
         std::array<int, 3> job{};
+        bool decode = false;
         {
             std::unique_lock<std::mutex> lk(prefill_mu_);
             prefill_cv_.wait(lk, [&]() {
-                return prefill_issuer_stop_ || prefill_job_head_ < prefill_jobs_.size();
+                return prefill_issuer_stop_ || decode_upload_queued_ || prefill_job_head_ < prefill_jobs_.size();
             });
-            if (prefill_issuer_stop_ && prefill_job_head_ >= prefill_jobs_.size()) return;
-            job = prefill_jobs_[prefill_job_head_++];
-            if (prefill_job_head_ >= prefill_jobs_.size()) {
-                prefill_jobs_.clear();
-                prefill_job_head_ = 0;
+            decode = std::exchange(decode_upload_queued_, false);
+            if (!decode) {
+                if (prefill_issuer_stop_ && prefill_job_head_ >= prefill_jobs_.size()) return;
+                job = prefill_jobs_[prefill_job_head_++];
+                if (prefill_job_head_ >= prefill_jobs_.size()) {
+                    prefill_jobs_.clear();
+                    prefill_job_head_ = 0;
+                }
             }
             prefill_issuer_busy_ = true;
         }
         std::string err;
         try {
-            enqueue_prefill_ring(job[1], job[2]);
+            if (decode) issue_decode_upload();
+            else enqueue_prefill_ring(job[1], job[2]);
         } catch (const std::exception& ex) {
             err = ex.what();
         }
         {
             std::lock_guard<std::mutex> lk(prefill_mu_);
             if (!err.empty() && prefill_issuer_err_.empty()) prefill_issuer_err_ = std::move(err);
-            prefill_step_submitted_ = std::max(prefill_step_submitted_, job[0]);
+            if (!decode) prefill_step_submitted_ = std::max(prefill_step_submitted_, job[0]);
             prefill_issuer_busy_ = false;
         }
         prefill_cv_.notify_all();
@@ -1756,6 +1796,10 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
         }
     }
     FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(swap_stream));
+    // During a full sweep the borrowed range is rebuilt from host weights.
+    // Evicting the untouched head can make a later CPU miss fault on disk.
+    restored_tail_begin_ = (readonly_cache && !disjoint_l2 && preserve_ranks && fprof_seeded &&
+                            borrow_begin > 0 && borrow_begin < l1_slots) ? borrow_begin : 0;
     prefill_restore_failed = false;
     prefill_active = false;
     prefill_warmed = false;
@@ -1763,6 +1807,12 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
     ring_queued_layer = -1;
     ring_queued_parity = -1;
     elastic_host::reclaim_after_prefill();
+#ifdef _WIN32
+    if (restored_tail_begin_ > 0 && host_copy_begin >= 0 && has_elastic_vmm() &&
+        !pinned_l2_active && !prefetch && elastic_host::host_memory_healthy()) {
+        restored_tail_begin_ = std::min(restored_tail_begin_, std::max(1, host_copy_begin));
+    }
+#endif
 }
 
 bool CudaMoePool::ensure_async_ring(CudaContext& ctx) {
@@ -1957,7 +2007,14 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
     const int fast_cadence = std::max(std::min(adapt_every, 4), max_step_m * 2);
     const bool early_fast_tick = !fprof_seeded && decode_ticks <= 32 &&
         (prev_ticks / fast_cadence != decode_ticks / fast_cadence);
-    const bool regular_tick = (prev_ticks / effective_adapt != decode_ticks / effective_adapt);
+    const int rotations = restored_tail_begin_ > 0
+        ? moe_rotation_budget(ctx.cost_hardware(), CudaExpertCache::slot_bytes, slot_weight_bytes(),
+                              l1_slots - restored_tail_begin_) : 0;
+    // Observe a full minimum-sightings interval between batches. A slower
+    // issuer naturally limits admission: there is never a second queued batch.
+    const bool regular_tick = rotations > 0
+        ? lifetime_observations % std::max(1, arena.config().recent_min) == 0
+        : prev_ticks / effective_adapt != decode_ticks / effective_adapt;
     if (swap_in_flight && !missed_layers.empty()) {
         static const bool pprof = []() {
             const char* e = std::getenv("FUSIONRT_PREFILL_PROFILE");
@@ -1977,11 +2034,11 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
             window_misses = 0;
         }
         if (should_adapt && !missed_layers.empty()) {
-            const int total_budget = fprof_seeded
+            const int total_budget = rotations > 0 ? rotations : fprof_seeded
                 ? (miss_rate > 0.25 ? 12 : (miss_rate > 0.16 ? 8 : 4))
                 : (!regular_tick ? 48
                    : (miss_rate > 0.20 ? 64 : (miss_rate > 0.12 ? 32 : (miss_rate > 0.07 ? 12 : 4))));
-            const int per_layer = fprof_seeded
+            const int per_layer = rotations > 0 ? std::max(1, layers.front().layer->cfg.top_k / 2) : fprof_seeded
                 ? (miss_rate > 0.25 ? 2 : 1)
                 : (!regular_tick ? 4
                    : (miss_rate > 0.20 ? 8 : (miss_rate > 0.12 ? 4 : (miss_rate > 0.07 ? 2 : 1))));

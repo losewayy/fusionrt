@@ -1,3 +1,4 @@
+#include <climits>
 #include "qsa_attention.h"
 #include "../qwen4_prefill_policy.h"
 #include "../cuda_common.cuh"
@@ -1117,6 +1118,8 @@ __device__ __forceinline__ void qsa_load_kv_half_tile(
     }
 }
 
+#include "qsa_prompt.cuh"
+
 template <typename Cache, int HD>
 __global__ void __launch_bounds__(128)
 k_qsa_sparse_gqa_mma(const float* __restrict__ q,
@@ -1398,6 +1401,9 @@ void qsa_dequant_kv_to_f16(CudaKvView kv_view, void* k_f16, void* v_f16,
         throw std::invalid_argument("qsa_dequant_kv_to_f16 unsupported KV dtype");
 }
 
+#include "qsa_cells.cuh"
+
+
 void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_contig,
                         CudaKvView kv_view, const int32_t* topk_blocks, float* out,
                         int M, int q_heads, int kv_heads, int head_dim,
@@ -1438,6 +1444,14 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
                                 kv_view.dtype == DType::Q8_0 || kv_view.dtype == DType::K8V4 ||
                                 kv_view.dtype == DType::K4V4 || kv_view.dtype == DType::TQ3)));
         if (use_mma) {
+            if (contig_f16 && head_dim == 256 && q_heads == 16 && kv_heads == 2 &&
+                M >= 64 && splits == 1 && !pos_dev && top_k % 8 == 0 &&
+                ((reinterpret_cast<uintptr_t>(k_contig) | reinterpret_cast<uintptr_t>(v_contig)) & 15u) == 0) {
+                k_qsa_prompt_async_256<<<dim3(M, 2), 128, 0, stream>>>(
+                    q, reinterpret_cast<const half*>(k_contig), reinterpret_cast<const half*>(v_contig),
+                    topk_blocks, out, q_stride, start_pos, top_k, attn_scale);
+                return;
+            }
             auto launch_mma = [&]<typename Cache>() {
                 const Cache* kc = contig_f16 ? reinterpret_cast<const Cache*>(k_contig) : nullptr;
                 const Cache* vc = contig_f16 ? reinterpret_cast<const Cache*>(v_contig) : nullptr;

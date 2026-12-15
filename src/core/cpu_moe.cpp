@@ -826,9 +826,15 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     scratch.offsets.resize(static_cast<size_t>(rows) + 1);
     const int hidden = static_cast<int>(down.desc.shape[1]);
     const int inter = static_cast<int>(down.desc.shape[2]);
+    // Ranked output and the pipelined tile scheduler share these bounds.
+    constexpr int kPipelinedMappedMaxRows = 64;
+    constexpr int kPipelinedMappedMaxRoutes = 512;
+    constexpr size_t kPipelinedMappedDotLimit = size_t{8} << 20;
     if (!rank_output.empty() &&
         (!mapped || !mapped.rows || !mapped.down_chunk || l2_slabs || !workers || workers->count() < 2 ||
-         rows < 2 || rows > 8 || top_k < 1 || top_k > 8 || hidden <= 0 || inter <= 0 || inter > 16384 ||
+         rows < 2 || rows > kPipelinedMappedMaxRows || top_k < 1 || top_k > 8 ||
+         rows * top_k > kPipelinedMappedMaxRoutes || hidden <= 0 || inter <= 0 || inter > 16384 ||
+         (rows > 8 && rank_output.size_bytes() > kPipelinedMappedDotLimit) ||
          rank_output.size() != static_cast<size_t>(rows * top_k) * hidden))
         throw std::invalid_argument("Invalid mapped MoE rank output");
     const bool use_l2 = l2_slabs && l2_slabs->slab_slots > 0 && l2_slabs->expert_to_l2_slot != nullptr;
@@ -1326,9 +1332,6 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
         }
         return cold;
     }
-    constexpr int kPipelinedMappedMaxRows = 64;
-    constexpr int kPipelinedMappedMaxRoutes = 512;
-    constexpr size_t kPipelinedMappedDotLimit = size_t{8} << 20;
     // Short resumed prompts can have hundreds of CPU routes. If each worker
     // can own a whole mapped expert tile, keep that tile's weights local through
     // gate/up, activation quantization, and down projection. Keep the striped
@@ -1339,7 +1342,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
         static_cast<size_t>(cold) <= kPipelinedMappedDotLimit / sizeof(float) / static_cast<size_t>(hidden) &&
         scratch.tiles.size() > static_cast<size_t>(workers->count());
     if (rows > 1 && batched_gate && batched_down && workers && workers->count() > 1 &&
-        (cold <= 64 || pipeline_mapped_tail)) {
+        (cold <= 64 || pipeline_mapped_tail || !rank_output.empty())) {
         const int num_tiles = static_cast<int>(scratch.tiles.size()) - 1;
         const int nw = workers->count();
         // Schedule heaviest multi-token cold experts first (longest-processing-time-first)

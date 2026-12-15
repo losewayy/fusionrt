@@ -2,6 +2,7 @@
 
 #include "../cuda_common.cuh"
 #include "moe_grouped_mmq.cuh"
+#include "fusionrt/packed_weight_source.h"
 
 namespace fusionrt::cuda_ops::nvfp4_sm120 {
 
@@ -23,6 +24,7 @@ struct GroupedProjection {
     const void* streamed = nullptr;
     const float* route_weights = nullptr;
     int first_column = 0;
+    MappedWeightLayout streamed_layout = MappedWeightLayout::Other;
 };
 
 void gemm_grouped_moe(const void* act_buf, int act_rows, const Tensor& w, float* y,

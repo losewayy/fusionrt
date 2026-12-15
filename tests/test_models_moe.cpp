@@ -4,6 +4,12 @@
 #include "test_cuda_static_moe_heat.h"
 #include "../src/models/cuda_ir.h"
 
+#ifdef FUSIONRT_ENABLE_CUDA
+#include "../src/models/cuda_moe_pool.h"
+#include "../src/models/expert_store.h"
+#include <chrono>
+#endif
+
 namespace fusionrt::test {
 
 struct FrontierFixture {
@@ -1080,7 +1086,80 @@ static void test_wave_d_gqa_bias(CudaContext& ctx) {
               << max_relative << '\n';
 }
 
+static void test_cuda_decode_upload_during_capture(CudaContext& ctx) {
+    using Clock = std::chrono::steady_clock;
+    const auto device = ctx.activate();
+    const auto mark = ctx.scratch_arena().scoped_rewind();
+    HostTensor weights({2, 1, 1}, DType::F32);
+    weights.data<float>()[0] = 1.f;
+    weights.data<float>()[1] = 2.f;
+    CudaSparseMoELayer layer;
+    layer.expert_store = std::make_shared<ExpertStore>(weights, HostTensor{}, weights);
+    CudaMoePool pool;
+    FUSIONRT_CUDA_CHECK(cudaGetDevice(&pool.device_id));
+    FUSIONRT_CUDA_CHECK(cudaStreamCreateWithFlags(&pool.swap_stream, cudaStreamNonBlocking));
+    FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&pool.swap_done_ev, cudaEventDisableTiming));
+    pool.readonly_cache = std::make_shared<CudaExpertCache>(ctx);
+    pool.l1_slots = 1;
+    pool.unit_gate = sizeof(float);
+    pool.gpu_gate_up_w = ctx.upload(weights, false);
+    pool.layers.resize(1);
+    pool.layers.front().layer = &layer;
+    pool.pending_commits.resize(1);
+    auto& commit = pool.pending_commits.front();
+    commit.pool_layer = commit.slot = commit.expert = 0;
+    FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+
+    pool.ensure_prefill_issuer();
+    auto submit = [&] {
+        {
+            std::lock_guard lock(pool.prefill_mu_);
+            pool.decode_upload_queued_ = true;
+        }
+        pool.prefill_cv_.notify_all();
+    };
+    auto complete = [&] {
+        if (!pool.decode_upload_submitted(true)) throw std::runtime_error("Missing decode upload");
+        FUSIONRT_CUDA_CHECK(cudaEventSynchronize(pool.swap_done_ev));
+    };
+    // Fill every staging slot. Even completed transfers leave busy=true until
+    // acquire queries the slot's event. This forces the original failing call.
+    for (size_t i = 0; i < CudaExpertCache::slot_count; ++i) {
+        submit();
+        complete();
+    }
+    commit.expert = 1;
+    CudaGraphExec graph;
+    graph.capture(ctx.stream(), [&] {
+        auto* marker = pool.gpu_gate_up_w.ptr<float>() + 1;
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(marker, 0, sizeof(float), ctx.stream()));
+        submit();
+        // First observe dequeue: a delayed thread must not count as a pass.
+        const auto deadline = Clock::now() + std::chrono::seconds(3);
+        for (;;) {
+            {
+                std::lock_guard lock(pool.prefill_mu_);
+                if (!pool.decode_upload_queued_) break;
+            }
+            if (Clock::now() >= deadline) throw std::runtime_error("Decode issuer did not dequeue");
+            std::this_thread::yield();
+        }
+        // Never join the issuer inside the capture. A completed or failed
+        // submission here means it entered CUDA without the submission guard.
+        std::unique_lock lock(pool.prefill_mu_);
+        if (pool.prefill_cv_.wait_for(lock, std::chrono::milliseconds(50),
+                                      [&] { return !pool.prefill_issuer_busy_; }))
+            throw std::runtime_error("Decode issuer crossed active graph capture: " + pool.prefill_issuer_err_);
+    });
+    complete();
+    graph.launch(ctx.stream());
+    const auto output = ctx.download(pool.gpu_gate_up_w);
+    if (output.data<float>()[0] != 2.f || output.data<float>()[1] != 0.f)
+        throw std::runtime_error("Decode DMA or graph replay lost its write");
+}
+
 void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
+    test_cuda_decode_upload_during_capture(ctx);
     test_wave_d_gqa_bias(ctx);
     std::cout << "[5/7] Testing CUDA Graph full-decode parity & Sparse MoE CPU-offload parity...\n";
     test_cuda_moe_slot_swap(ctx);

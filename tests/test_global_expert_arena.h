@@ -121,6 +121,40 @@ inline void test_global_expert_arena() {
     }
 
     {
+        GlobalExpertArena::Config cfg;
+        cfg.num_layers = 2;
+        cfg.experts_per_layer = 8;
+        cfg.l1_slots = 6;
+        cfg.recent_min = 1;
+        GlobalExpertArena arena(cfg);
+        const std::array<int32_t, 2> ids{6, 7};
+        const std::array<std::pair<int, std::span<const int32_t>>, 2> routes{{{0, ids}, {1, ids}}};
+        size_t cursor = 0;
+        require(arena.plan_batch_swaps(routes, 4, 1, cursor, true, 4, 4).empty(),
+                "an empty rotation range cannot evict core slots");
+        const auto plan = arena.plan_batch_swaps(routes, 4, 1, cursor, true, 5, 3);
+        require(plan.size() == 2 && plan[0].evict_slot == 3 && plan[1].evict_slot == 4 &&
+                plan[0].promote_expert == 6 && plan[1].promote_expert == 14,
+                "bounded victims and independent per-layer ranking");
+        std::vector<std::pair<int32_t, int32_t>> batch;
+        for (const auto& op : plan) {
+            require(arena.release_slot_for_swap(op.evict_slot, op.evict_expert), "reserve a victim");
+            batch.emplace_back(op.evict_slot, op.promote_expert);
+        }
+        auto invalid = batch;
+        invalid.back().second = invalid.front().second;
+        require(!arena.complete_swaps(invalid) && arena.swap_count() == 0,
+                "duplicate donors cannot be published");
+        invalid = batch;
+        invalid.back().first = invalid.front().first;
+        require(!arena.complete_swaps(invalid) && arena.l1_slot(batch[0].second) < 0,
+                "invalid batch must restore every reservation");
+        require(arena.complete_swaps(batch) && arena.check_invariants() && arena.swap_count() == batch.size(),
+                "publish the valid batch exactly once");
+        require(!arena.complete_swaps(batch) && arena.check_invariants(), "reject a stale publication");
+    }
+
+    {
         struct FprofFixture {
             std::string path = "test-global-arena.fprof";
             ~FprofFixture() {

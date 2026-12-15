@@ -1,5 +1,6 @@
 #include "nvfp4_quantize.cuh"
 #include "nvfp4_sm120.cuh"
+#include "moe_window_mmq.h"
 
 #include <cmath>
 #include <stdexcept>
@@ -19,7 +20,7 @@ namespace {
 constexpr int kBlockElems = 64;
 constexpr int kSubElems = 16;
 constexpr int kDefaultKBlocks = 2;
-constexpr int kWideKBlocks = 4;
+constexpr int kWideKBlocks = kWideK / kBlockElems;
 constexpr int kWN = 4;
 
 struct Nvfp4Act2 {
@@ -296,9 +297,23 @@ __device__ __forceinline__ RegABlock load_a_global(const Nvfp4Act2& act, int ter
 }
 
 template <bool Scaled, bool PackPairs>
-__device__ __forceinline__ RegBBlock load_b_global(const uint8_t* w_base, int n_local, int n_valid, int kb, int groups, bool k_valid) {
+__device__ __forceinline__ RegBBlock load_b_global(const uint8_t* w_base, int n_local, int n_valid, int kb, int groups, bool k_valid,
+                                                    const unsigned* modelopt_scales = nullptr) {
     RegBBlock out{};
     if (!k_valid || n_local >= n_valid) return out;
+    if constexpr (!Scaled) {
+        if (modelopt_scales) {
+            // One unmodified ModelOpt projection: 32-byte code vectors
+            // followed by uint32 scale groups. Same fragment as unpacking.
+            const int64_t b = static_cast<int64_t>(n_local) * groups + kb;
+            const auto* q = reinterpret_cast<const uint4*>(w_base) + b * 2;
+            out.w0 = __ldg(q);
+            out.w1 = __ldg(q + 1);
+            out.sc = clean_ue4m3_x4(__ldg(modelopt_scales + b));
+            out.wg = 1.0f;
+            return out;
+        }
+    }
     constexpr size_t blk_bytes = Scaled ? 40 : 36;
     const uint8_t* blk = w_base + (static_cast<int64_t>(n_local) * groups + kb) * blk_bytes;
     out.sc = clean_ue4m3_x4(__ldg(reinterpret_cast<const unsigned*>(blk)));
@@ -360,6 +375,7 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
     int n0 = 0;
     int64_t m_stride_y = N;
     const uint8_t* w_tile = w;
+    const unsigned* modelopt_scales = nullptr;
 
     if constexpr (Grouped) {
         const int task = blockIdx.y;
@@ -372,6 +388,15 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
         const auto* bank = location < 0 ? static_cast<const uint8_t*>(projection.streamed) : w;
         const int slot = location < 0 ? ~location : location;
         w_tile = bank + (static_cast<int64_t>(slot) * expert_rows + projection.first_column + n0) * groups * blk_bytes;
+        if constexpr (!Scaled) {
+            if (location < 0 && projection.streamed_layout == MappedWeightLayout::ModelOptNvfp4) {
+                const int64_t plane_blocks = static_cast<int64_t>(expert_rows) * groups;
+                const int64_t offset = static_cast<int64_t>(projection.first_column + n0) * groups;
+                const auto* base = bank + slot * plane_blocks * blk_bytes;
+                w_tile = base + offset * 32;
+                modelopt_scales = reinterpret_cast<const unsigned*>(base + plane_blocks * 32) + offset;
+            }
+        }
         const int32_t* tile_order = order + tile.first;
         if (tid < BM) {
             if (tid < tile_m_count) {
@@ -434,7 +459,7 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
         if (idx < BTotal) {
             const int part = idx % BK;
             const int n = idx / BK;
-            const auto r = load_b_global<Scaled, BK == kWideKBlocks>(w_tile, n, n_valid, part, groups, part < groups);
+            const auto r = load_b_global<Scaled, BK == kWideKBlocks>(w_tile, n, n_valid, part, groups, part < groups, modelopt_scales);
             store_b_smem<BM, BN, Scaled>(sm, r, n, part);
         }
     }
@@ -442,7 +467,12 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
 
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int wm = (warp / (BN / (kWN * 8))) * (WM * 16);
+    // In the wide grouped tile, distribute the first 32 rows over all
+    // warps before assigning each warp another 16. No second B load.
+    constexpr bool paired = Grouped && WM == 2;
+    static_assert(!paired || (BM == 64 && !Scaled && Terms == 1 && BK == kWideKBlocks));
+    constexpr int m_step = paired ? BM / WM : 16;
+    const int wm = (warp / (BN / (kWN * 8))) * (paired ? 16 : WM * 16);
     const int wn = (warp % (BN / (kWN * 8))) * (kWN * 8);
     const int group = lane >> 2;
     const int word = lane & 3;
@@ -472,13 +502,16 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
                 if (idx < BTotal) {
                     const int part = idx % BK;
                     const int n = idx / BK;
-                    reg_b[s] = load_b_global<Scaled, BK == kWideKBlocks>(w_tile, n, n_valid, nk + part, groups, nk + part < groups);
+                    reg_b[s] = load_b_global<Scaled, BK == kWideKBlocks>(w_tile, n, n_valid, nk + part, groups, nk + part < groups, modelopt_scales);
                 }
             }
         }
 
         #pragma unroll
         for (int part = 0; part < BK; ++part) {
+            if constexpr (paired) {
+                if (wm >= tile_m_count) continue; // warp-uniform, both CTA barriers remain outside
+            }
             uint2 bv[kWN];
             unsigned bs[kWN];
             #pragma unroll
@@ -520,7 +553,10 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
                 for (int term = 0; term < Terms; ++term) {
                     #pragma unroll
                     for (int mi = 0; mi < WM; ++mi) {
-                        const int m = wm + mi * 16;
+                        const int m = wm + mi * m_step;
+                        if constexpr (paired) {
+                            if (m >= tile_m_count) continue;
+                        }
                         const uint4 av = load_a_frag(sm.a_words[term][m + (lane & 15)] + part * 8 + (lane >> 4) * 4);
                         const unsigned as = sm.a_scale[term][part][m + group + (lane & 1) * 8];
                         #pragma unroll
@@ -560,7 +596,7 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
 
     #pragma unroll
     for (int mi = 0; mi < WM; ++mi) {
-        const int r0 = wm + 16 * mi + group;
+        const int r0 = wm + m_step * mi + group;
         const int r1 = r0 + 8;
         const int32_t out0 = sm.out_rows[r0];
         const int32_t out1 = sm.out_rows[r1];
@@ -703,6 +739,13 @@ void gemm_grouped_moe(const void* act_buf, int act_rows, const Tensor& w, float*
             k_nvfp4_sm120_gemm<BM, 128, 1, Threads, false, true, KBlocks, Terms><<<grid, Threads, 0, stream>>>(
                 act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride, expert_rows, projection);
     };
+    if (tile_rows == 64) {
+        if (!single_term || w.dtype != DType::NVFP4 || K % kWideK)
+            throw std::invalid_argument("Invalid paired NVFP4 tile");
+        k_nvfp4_sm120_gemm<64, 128, 2, 256, false, true, kWideKBlocks, 1><<<grid, 256, 0, stream>>>(
+            act, wb, y, 0, N, K, tiles, tile_count, order, input_divisor, output_stride, expert_rows, projection);
+        return;
+    }
     if (single_term) {
         if (tile_rows != 32) {
             launch.template operator()<16, 128, kDefaultKBlocks, 1>();

@@ -105,7 +105,7 @@ void print_usage(std::string_view command = {}) {
         << "  [--dflash2 HF_DIR] [--draft-tokens N] [--adaptive-draft|--no-adaptive-draft]\n"
         << "  Default/all: conv,struct,prose. Select code explicitly.\n" << speculative
         << placement << "  Real-prompt cold/warm decode, prefill, expert hit and MTP acceptance report (CUDA).\n";
-    if (show("eval-ppl")) std::cout << "fusionrt eval-ppl --model PATH [--prompt TEXT] [--tokens N] [--max-seq N]\n"
+    if (show("eval-ppl")) std::cout << "fusionrt eval-ppl --model PATH [--prompt TEXT|--prompt-file PATH] [--tokens N] [--max-seq N]\n"
         << "  [--graph|--no-graph] [--unfused]\n"
         << "  [--spec-mtp [--draft-tokens N|auto] [--spec-p-min N]]\n"
         << placement << "  Evaluate teacher-forced token perplexity over up to N tokens (CUDA).\n";
@@ -1597,6 +1597,7 @@ int cmd_bench_real(int argc, char** argv) {
 
 int cmd_eval_ppl(int argc, char** argv) {
     std::string path, prompt;
+    bool prompt_set = false;
     int eval_tokens = 128, max_seq = 0;
     bool use_fused = true;
     std::optional<DType> kv_dtype;
@@ -1616,7 +1617,20 @@ int cmd_eval_ppl(int argc, char** argv) {
         else if (a == "--graph" || a == "--no-graph") graph_option = a == "--graph";
         else if (a == "--unfused") use_fused = false;
         else if (a == "--model" && i + 1 < argc) path = argv[++i];
-        else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
+        else if ((a == "--prompt" || a == "--prompt-file") && i + 1 < argc) {
+            if (prompt_set) throw std::invalid_argument("Specify only one eval-ppl prompt");
+            prompt_set = true;
+            prompt = argv[++i];
+            if (a == "--prompt-file") {
+                std::ifstream input(utf8_path(prompt), std::ios::binary | std::ios::ate);
+                const auto bytes = input.tellg();
+                if (bytes <= 0 || bytes > (64 << 20))
+                    throw std::invalid_argument("Expected a readable, nonempty prompt file up to 64 MiB");
+                prompt.resize(static_cast<size_t>(bytes));
+                if (!input.seekg(0).read(prompt.data(), static_cast<std::streamsize>(bytes)))
+                    throw std::runtime_error("Could not read eval-ppl prompt file");
+            }
+        }
         else if (a == "--tokens" && i + 1 < argc) eval_tokens = parse_pos_int(a, argv[++i]);
         else if (a == "--max-seq" && i + 1 < argc) max_seq = parse_pos_int(a, argv[++i]);
         else if (a == "--profile" && i + 1 < argc) profile.path = argv[++i];

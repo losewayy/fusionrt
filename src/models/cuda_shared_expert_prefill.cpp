@@ -245,6 +245,16 @@ void CudaSharedExpertPrefill::start() {
             if (static_cast<size_t>(cold) * stride[p] > plane_bytes_[p])
                 throw std::logic_error("Expert residency changed after sizing shared windows");
         }
+        // The SM120 matrix instruction consumes the original adjacent
+        // nibbles. Keep mapped codes and scales contiguous in each cold
+        // slot; resident and pinned experts keep their canonical codec.
+        if (!pool.pinned_l2_active && layer.expert_store->mapped_layout() == MappedWeightLayout::ModelOptNvfp4 &&
+            layer.gpu_gate_up_w.dtype == DType::NVFP4 && layer.gpu_up_w.data &&
+            layer.gpu_up_w.dtype == DType::NVFP4 && layer.gpu_down_w.dtype == DType::NVFP4 &&
+            layer.gate_scale.data && layer.up_scale.data && cuda_ops::native_fp4_moe(DType::NVFP4) &&
+            std::all_of(stride.begin(), stride.end(), [](size_t bytes) { return bytes && bytes % 16 == 0; })) {
+            entry.streamed_layout = MappedWeightLayout::ModelOptNvfp4;
+        }
         entry.host_locations = loc;
         entry.device_locations = device_map;
         device_map += pool.E;
@@ -306,7 +316,7 @@ int CudaSharedExpertPrefill::prepare(const CudaSparseMoELayer& layer, cudaStream
 cuda_ops::MoeWindowBank CudaSharedExpertPrefill::bank(const CudaSparseMoELayer& layer, int index) const {
     const auto& entry = current_layer(layer);
     const auto& p = windows_.at(static_cast<size_t>(index)).planes;
-    return {entry.device_locations, p[0], p[1], p[2]};
+    return {entry.device_locations, p[0], p[1], p[2], entry.streamed_layout};
 }
 
 void CudaSharedExpertPrefill::retire(const CudaSparseMoELayer& layer, int index, cudaStream_t stream) {
@@ -407,7 +417,8 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
 
     const int pl = layer.pool_layer_index;
     std::vector<ExpertUpload> uploads;
-    uploads.reserve(static_cast<size_t>(pool.E) * stride.size());
+    const bool native = entry.streamed_layout == MappedWeightLayout::ModelOptNvfp4;
+    uploads.reserve(static_cast<size_t>(pool.E) * stride.size() * (native ? 2 : 1));
     for (size_t p = 0; p < stride.size(); ++p) {
         if (!stride[p]) continue;
         for (int e = 0; e < pool.E; ++e) {
@@ -415,13 +426,23 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
             const int slot = entry.host_locations[e];
             if (slot >= 0) continue;
             uint8_t* dst = window.planes[p] + static_cast<size_t>(~slot) * stride[p];
-            if (pool.pinned_l2_active && pl >= 0) {
+            if (!native && pool.pinned_l2_active && pl >= 0) {
                 if (const uint8_t* src = pool.pin_l2_ptr(pl, e, p)) {
                     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, src, stride[p], cudaMemcpyHostToDevice, stream));
                     continue;
                 }
             }
-            uploads.push_back({dst, layer.expert_store->expert(p, e)});
+            if (native) {
+                const auto& matrix = layer.expert_store->mapped_expert(p, static_cast<size_t>(e));
+                const auto codes = matrix.values.bytes();
+                const auto scales = matrix.block_scales.bytes();
+                if (codes.size() + scales.size() != stride[p])
+                    throw std::logic_error("Invalid mapped expert plane size");
+                uploads.push_back({dst, PackedWeightSource{codes}});
+                uploads.push_back({dst + codes.size(), PackedWeightSource{scales}});
+            } else {
+                uploads.push_back({dst, layer.expert_store->expert(p, e)});
+            }
         }
     }
     if (!uploads.empty()) {

@@ -89,6 +89,8 @@ void gemv_q5_k_q8_1(const void* x_q8, const void* w_q5_k, float* y, int N, int K
 
 bool gemv_batched_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,
                        cudaStream_t stream, GemvGeometry geometry, bool cache_activations);
+bool gemv_batched_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,
+                       cudaStream_t stream, GemvGeometry geometry, bool cache_activations, bool& used_mma);
 bool gemv_batched_q8_1_indexed(const void* x, const void* w, DType dtype, const int32_t* row_ids,
                                float* y, int M, int N, int K, cudaStream_t stream);
 

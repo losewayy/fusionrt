@@ -518,6 +518,21 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         const int auto_cap = (native_mtp && partial_offload) ? 3 : MtpDepthController::max_depth;
         const int draft_cap = options.draft_tokens > 0 ? options.draft_tokens : auto_cap;
         bool pending_on_device = greedy, reset_decode_position = true;
+        // Draft conditioning is committed immediately. Target recurrence
+        // consumes the same live replay records only before the next verify.
+        int pending_fold = 0;
+        const auto finish_fold = [&] {
+            if (!pending_fold) return;
+            auto temporary = spec_arena.scoped_rewind();
+            executor_->fold_verified_recurrence(ctx, *verify, pending_fold);
+            pending_fold = 0;
+        };
+        DraftCommit commit;
+        if (provider && greedy && !stochastic && use_graph && ctx.aux_stream() && replay_records &&
+            cfg_.qwen4exp.enabled() && !weights_->streams_weights() && !target_snapshot) {
+            commit.scratch_bytes = layered_fold_workspace(*weights_, *sessions_, batch_limit);
+            commit.submit = finish_fold;
+        }
         bool running = max_new_tokens > 0 && emit(next_tok);
         while (running && !cancelled()) {
             const int remaining = max_new_tokens - gen_count;
@@ -612,7 +627,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             } else if (provider && limit > 0) {
                 const auto draft_start = profile_verify ? std::chrono::steady_clock::now() :
                     std::chrono::steady_clock::time_point{};
-                auto path = provider->propose(ctx, input.front(), start, limit, options.sampling.temperature, draft_rng);
+                auto path = provider->propose(ctx, input.front(), start, limit, options.sampling.temperature,
+                                              draft_rng, pending_fold ? &commit : nullptr);
                 const auto& hits = route_counters.counters;
                 const float hot = hits.total ? static_cast<float>(hits.vram) / static_cast<float>(hits.total) : 0.f;
                 path.resize(window.proposals(path, hot, stochastic));
@@ -628,6 +644,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             } else if (sam) {
                 sam->propose(tokens, limit, input, options.cancel);
             }
+            finish_fold();  // Anchor-only step, eager draft or insufficient private scratch.
             if (cancelled()) break;
             const int proposed = static_cast<int>(input.size()) - 1;
             if (proposed == 0 && !native_mtp && !provider) {
@@ -755,8 +772,12 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             // The last emitted token is pending. Only earlier tokens belong to the live KV/SSM prefix.
             const int kept = start_pos + static_cast<int>(tokens.size()) - 1;
             if (retained_rows.data) executor_->retain_verified_logits(ctx, retained_rows, kept - start);
-            if ((replay_records || sam || external_replay) && proposed > 0)
-                executor_->fold_verified_recurrence(ctx, *verify, kept - start);
+            if ((replay_records || sam || external_replay) && proposed > 0) {
+                if (commit.submit && running && kept > start && !cancelled())
+                    pending_fold = kept - start;
+                else
+                    executor_->fold_verified_recurrence(ctx, *verify, kept - start);
+            }
             if (cancelled()) break;
             pos = start + proposed + 1;
             if (kept < pos) {
@@ -797,6 +818,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 sam->observe_verify(verify_start, accepted_count, checked_count);
             }
         }
+        finish_fold();  // Cancellation between windows.
         ctx.synchronize();
         target_step.finish(false);
         if (draft_moe_step) draft_moe_step->finish(false);

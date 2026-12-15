@@ -123,9 +123,38 @@ inline constexpr size_t prefill_trim_target(size_t available, size_t watermark, 
     return deficit < resident / 4 ? resident - deficit : 0;
 }
 
+// Count full GPU-resident value copies which can make room for an upcoming
+// pass over the CPU complement. Reserve elastic slots for immediate KV loans.
+// Scale sidecars were validated at parse time and remain common to both tiers.
+inline constexpr size_t retired_value_slots(size_t available, size_t watermark, size_t cold_count,
+                                            size_t bytes, size_t stable_slots) noexcept {
+    if (!bytes || !cold_count || !stable_slots) return 0;
+    const size_t room = available > watermark ? available - watermark : 0;
+    const size_t fit = room / bytes;
+    if (fit >= cold_count) return 0;
+    return std::min(stable_slots, cold_count - fit);
+}
+
+#ifdef _WIN32
+inline bool host_memory_healthy() noexcept {
+    const HANDLE signal = CreateMemoryResourceNotification(LowMemoryResourceNotification);
+    if (!signal) return false;
+    BOOL low = TRUE;
+    const bool ok = QueryMemoryResourceNotification(signal, &low) != 0 && !low;
+    CloseHandle(signal);
+    return ok;
+}
+#endif
+
 inline void reclaim_after_prefill() {
 #ifdef _WIN32
     if (!under_pressure()) return;
+    // A completed sweep has just touched the CPU expert working set. Normal
+    // file-backed residency is already reclaimable. Evicting it here can stop
+    // the first reply, then fault the same weights back in during decode.
+    // Keep the existing recovery path when Windows signals pressure or when
+    // the notification cannot be queried.
+    if (host_memory_healthy()) return;
     const size_t target = prefill_trim_target(query_host_available_memory_bytes(),
                                               free_watermark_bytes(), process_working_set_bytes());
     if (target) {

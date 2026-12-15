@@ -11,6 +11,7 @@
 #include "cuda_expert_cache.h"
 #include "cuda_moe_window.h"
 #include "model_loader.h"
+#include "cuda_mapped_load.h"
 #include "../core/cpu_moe_repack.h"
 #include "../core/moe_residency.h"
 #include "../core/ngram_table.h"
@@ -361,7 +362,8 @@ void materialize_cold_expert(HostTensor& tensor, L2HostBudget& budget) {
 void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELayer& layer,
     HostTensor& gate, HostTensor& up, HostTensor& down, std::span<const int32_t> ranking,
     L2HostBudget* l2 = nullptr, CudaMoePool* pool = nullptr, int pool_layer = -1, int pool_slot_offset = 0,
-    std::span<const int32_t> slot_assignment = {}, CudaExpertCache* readonly_cache = nullptr) {
+    std::span<const int32_t> slot_assignment = {}, CudaExpertCache* readonly_cache = nullptr,
+    bool resident_queued = false) {
     const int resident = layer.cfg.gpu_resident_experts, experts = layer.cfg.num_experts;
     if (!layer.expert_store) layer.expert_store = ExpertStore::from_mapped(gate, up, down);
     const bool encoded = layer.expert_store && layer.expert_store->has_encoded_planes();
@@ -410,21 +412,23 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
         if (pooled || readonly_cache) {
             gpu = pooled ? pool_gpu.slice_dim0(0, pool->l1_slots)
                          : arena.alloc_tensor({resident, shape[1], shape[2]}, weights.desc.dtype);
-            std::vector<ExpertUpload> copies;
-            if (readonly_cache) copies.reserve(static_cast<size_t>(resident));
-            for (int slot = 0; slot < resident; ++slot) {
-                const int eid = slots.empty() ? slot : slots[slot];
-                const int dst_s = slot_assignment.empty() ? (pool_slot_offset + slot)
-                                                          : slot_assignment[static_cast<size_t>(slot)];
-                auto* destination = gpu.ptr<uint8_t>() + unit * dst_s;
-                if (readonly_cache) {
-                    copies.push_back({destination, layer.expert_store->expert(plane, eid)});
-                } else {
-                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(destination, bytes.data() + unit * eid, unit,
-                                                       cudaMemcpyHostToDevice, ctx.stream()));
+            if (!resident_queued) {
+                std::vector<ExpertUpload> copies;
+                if (readonly_cache) copies.reserve(static_cast<size_t>(resident));
+                for (int slot = 0; slot < resident; ++slot) {
+                    const int eid = slots.empty() ? slot : slots[slot];
+                    const int dst_s = slot_assignment.empty() ? (pool_slot_offset + slot)
+                                                              : slot_assignment[static_cast<size_t>(slot)];
+                    auto* destination = gpu.ptr<uint8_t>() + unit * dst_s;
+                    if (readonly_cache) {
+                        copies.push_back({destination, layer.expert_store->expert(plane, eid)});
+                    } else {
+                        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(destination, bytes.data() + unit * eid, unit,
+                                                           cudaMemcpyHostToDevice, ctx.stream()));
+                    }
                 }
+                if (readonly_cache) readonly_cache->upload(copies, ctx.stream(), ExpertUploadPhase::Load);
             }
-            if (readonly_cache) readonly_cache->upload(copies, ctx.stream(), ExpertUploadPhase::Load);
             uploaded += unit * static_cast<size_t>(resident);
         } else {
             gpu = arena.alloc_tensor({resident, shape[1], shape[2]}, weights.desc.dtype);
@@ -746,14 +750,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
 
     // Build shared cross-layer L1 GPU pools partitioned by expert codec+geometry
     // equivalence class (one pool on homogeneous NVFP4; one per quant class on UD-Q4_K_M).
-    struct PoolAssign {
-        std::shared_ptr<CudaMoePool> pool;
-        int pool_layer = -1;
-        int slot_offset = 0;
-        int moe_index = -1;
-        std::vector<int32_t> slot_assignment;
-    };
-    std::vector<PoolAssign> pool_assign(raw.layers.size());
+    std::vector<resident_upload::PoolAssign> pool_assign(raw.layers.size());
     std::vector<std::shared_ptr<CudaMoePool>> built_pools;
     std::shared_ptr<CudaMoePrefetch> prepared_prefetch;
     if (out_pools && cfg_out.moe.global_arena && mapped_moe_slots(cfg_out.moe) &&
@@ -938,6 +935,14 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         }
     }
 
+    resident_upload::ResidentUpload uploads;
+    if (built_pools.size() == 1 && readonly_cache && !stage.capacity())
+        uploads.start(ctx, raw, *built_pools.front(), pool_assign, ranked_experts);
+    resident_upload::MappedLoad mapped_load;
+    if (uploads.queued() && cfg_out.moe.pin_l2_gib == 0)
+        mapped_load.start(raw, *built_pools.front(), pool_assign, ranked_experts,
+                          !gather_tok_embeddings && !offload_tok_embeddings);
+
     auto upload_moe = [&](LoadedLayerRaw& lr, CudaArena& arena) {
         CudaSparseMoELayer L;
         L.cfg = cfg_out.moe;
@@ -966,7 +971,8 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         L.expert_store = std::move(lr.expert_store);
         upload_expert_weights(ctx, resident_arena, L, lr.experts_gate_up, lr.experts_up, lr.experts_down,
             ranked_experts.empty() ? std::span<const int32_t>{} : std::span<const int32_t>(ranked_experts[layer_index]),
-            l2, pa.pool.get(), pa.pool_layer, pa.slot_offset, pa.slot_assignment, readonly_cache.get());
+            l2, pa.pool.get(), pa.pool_layer, pa.slot_offset, pa.slot_assignment, readonly_cache.get(),
+            uploads.queued());
         L.global_pool = pa.pool;
         if (lr.has_shared) {
             L.cfg.shared_intermediate_size = static_cast<int>(lr.shared_down.desc.shape[1]);
@@ -1146,6 +1152,15 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         // Bind device addresses once and populate their identical host layout
         // directly. Only execution copies the completed image into the window.
         if (streamed) stage.end_load_layer(ctx, i);
+        mapped_load.complete_layer(i);
+    }
+    // Propagate device or transfer errors before the model can be used.
+    if (uploads.queued()) {
+        uploads.finish();
+        auto& pool = *built_pools.front();
+        mapped_load.finish(pool);
+        std::clog << "MoE parallel upload: gpu_slots=" << pool.l1_slots
+                  << " host_copy_begin=" << pool.host_copy_begin << '\n';
     }
     if (cfg_out.qwen4exp.enabled() && cfg_out.qwen4exp.has_ple()) {
         const auto& q4 = cfg_out.qwen4exp;
@@ -1522,6 +1537,13 @@ bool CudaModelWeights::upload_token_rows(CudaContext& ctx, std::span<const int32
     return true;
 }
 
+CudaModelWeights::~CudaModelWeights() {
+    // Each layer shares its pool. Drain pending copies while all layer views
+    // and their backing stores are still alive, including on direct teardown.
+    moe_prefetch_.reset();
+    for (auto& pool : moe_pools_) if (pool) pool->release_cuda_resources();
+}
+
 void CudaModelWeights::release(CudaContext& ctx) {
     ctx.synchronize();
     moe_prefetch_.reset();
@@ -1822,6 +1844,13 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     sync_loaded_moe_placement(*placement_, *this);
     if (auto* w = ctx.moe_window(); w && w->enabled()) w->register_layers(ctx, moe_layers_);
     sync_moe_device_dispatch(ctx);
+#ifdef _WIN32
+    if (moe_pools_.size() == 1 && moe_pools_.front()->host_copy_begin >= 0) {
+        if (elastic_host::host_memory_healthy() && query_host_available_memory_bytes() &&
+            !elastic_host::under_pressure()) return true;
+        moe_pools_.front()->host_copy_begin = -1;
+    }
+#endif
     elastic_host::reclaim_if_pressured(/*force=*/true);
     return true;
 }

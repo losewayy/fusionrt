@@ -86,6 +86,9 @@ struct CudaMoePool {
     std::unique_ptr<VmmElasticKv> vmm_down;
     int max_l1_slots = 0;
     int min_l1_slots = 0;
+    // Lowest slot whose mapped value pages were left available for rotation.
+    // Negative means that only the range restored by a sweep may rotate.
+    int host_copy_begin = -1;
     size_t elastic_kv_floor_bytes = 0;
     CudaMoePrefetch* prefetch = nullptr;  // active issuer; not implied by capacity
     std::atomic<int> prefetch_l2_lease{-1};
@@ -99,7 +102,7 @@ struct CudaMoePool {
     cudaStream_t swap_stream = nullptr;
     cudaEvent_t swap_ready_ev = nullptr;
     cudaEvent_t swap_done_ev = nullptr;
-    std::shared_ptr<int32_t> pinned_slot_maps;   // [layers.size() * E] pinned host shadow
+    std::shared_ptr<int32_t> pinned_slot_maps;   // [promotion/eviction][layers.size()][E]
     std::shared_ptr<uint8_t> pinned_swap_staging;
     size_t pinned_swap_capacity = 0;
     bool swap_in_flight = false;
@@ -278,6 +281,12 @@ struct CudaMoePool {
     int prefill_chunk_end_step_ = 0;
     bool prefill_issuer_stop_ = false;
     bool prefill_issuer_busy_ = false;
+    // Prefill and decode never share an upload phase. A decode job owns the
+    // pending commit list until its DMA completion event has been recorded.
+    bool decode_upload_queued_ = false;
+    int restored_tail_begin_ = 0;
+    bool decode_upload_submitted(bool wait);
+    void issue_decode_upload();
     std::string prefill_issuer_err_;
 
     void ensure_prefill_issuer();

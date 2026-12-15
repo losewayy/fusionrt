@@ -77,6 +77,8 @@ class CudaModelWeights {
 public:
     explicit CudaModelWeights(HybridModelConfig& config) : cfg_(config) {}
 
+    ~CudaModelWeights();
+
     void init_synthetic(CudaContext&, uint64_t seed, const CudaLoadHooks&);
     bool load_gguf(CudaContext&, const std::string&, std::string*, int, bool,
                    CudaLoadSettings, const CudaLoadHooks&, CudaPlacementReport* preflight = nullptr);

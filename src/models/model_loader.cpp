@@ -1,4 +1,5 @@
 #include "model_loader.h"
+#include "mapped_expert_batch.h"
 #include "../core/cpu_moe.h"
 #include <exception>
 #include "expert_store.h"
@@ -1915,6 +1916,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
 
         bool saw_gdn = false, saw_moe = false, gdn_dims_set = false, expert_width_set = false;
         bool dense_heads_set = false, indexer_dims_set = false;
+        MappedExpertBatch expert_batch(workers);
         auto parse_qwen4_layer = [&](const std::string& p, LoadedLayerRaw& L, int layer_idx) {
             const bool gdn_layer = sf.find_tensor(p + "linear_attn.in_proj_qkv.weight") != nullptr;
             const bool qsa_layer = sf.find_tensor(p + "self_attn.q_proj.weight") != nullptr;
@@ -2104,17 +2106,21 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                     throw std::runtime_error("Inconsistent Qwen4 expert intermediate size: " + p);
                 }
 
-                if (!map_experts || !map_safetensors_experts(sf, ep, experts, H, expert_width, L, workers)) {
-                    L.experts_gate_up = stack_experts(experts, expert_width, H, [&](int64_t e) {
-                        return req(ep + std::to_string(e) + ".gate_proj.weight", {expert_width, H});
+                expert_batch.load(map_experts && packed_gate && layer_idx >= 0,
+                    [&, ep, experts, expert_width, dst = &L](CpuWorkers* team) {
+                        return map_experts && map_safetensors_experts(sf, ep, experts, H, expert_width, *dst, team);
+                    },
+                    [&, ep, experts, expert_width, dst = &L] {
+                        dst->experts_gate_up = stack_experts(experts, expert_width, H, [&](int64_t e) {
+                            return req(ep + std::to_string(e) + ".gate_proj.weight", {expert_width, H});
+                        });
+                        dst->experts_up = stack_experts(experts, expert_width, H, [&](int64_t e) {
+                            return req(ep + std::to_string(e) + ".up_proj.weight", {expert_width, H});
+                        });
+                        dst->experts_down = stack_experts(experts, H, expert_width, [&](int64_t e) {
+                            return req(ep + std::to_string(e) + ".down_proj.weight", {H, expert_width});
+                        });
                     });
-                    L.experts_up = stack_experts(experts, expert_width, H, [&](int64_t e) {
-                        return req(ep + std::to_string(e) + ".up_proj.weight", {expert_width, H});
-                    });
-                    L.experts_down = stack_experts(experts, H, expert_width, [&](int64_t e) {
-                        return req(ep + std::to_string(e) + ".down_proj.weight", {H, expert_width});
-                    });
-                }
             }
 
             const std::string shared = p + "mlp.shared_expert.";
@@ -2193,6 +2199,8 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         for (int i = 0; i < num_layers; ++i) {
             parse_qwen4_layer(qbase + "layers." + std::to_string(i) + ".", out.layers[static_cast<size_t>(i)], i);
         }
+        // A subsequent MTP layer may relocate out.layers.
+        expert_batch.finish();
         if (sf.find_tensor("mtp.layers.0.mlp.gate.weight") &&
             sf.find_tensor("mtp.fc_embedding.weight") && sf.find_tensor("mtp.fc_hidden.weight")) {
             out.mtp_enorm = unit_offset_norm(req("mtp.pre_fc_norm_embedding.weight", {H}));

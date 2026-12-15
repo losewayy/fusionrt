@@ -4,7 +4,6 @@
 #include "fusionrt/packed_weight_source.h"
 
 #include <array>
-#include <atomic>
 #include <vector>
 #include <mutex>
 #include <span>
@@ -33,8 +32,10 @@ public:
 
     void retain_source(std::shared_ptr<const ExpertStore>);
     void upload(std::span<const ExpertUpload>, cudaStream_t, ExpertUploadPhase);
+    void upload_resident(std::span<const ExpertUpload>, cudaStream_t, CpuWorkers&);
 
 private:
+    void upload_impl(std::span<const ExpertUpload>, cudaStream_t, ExpertUploadPhase, CpuWorkers*);
     static constexpr size_t max_copies = 128;
     struct PackTask {
         PackedWeightSource source;
@@ -44,12 +45,10 @@ private:
     };
     struct Slot {
         std::unique_ptr<uint8_t, decltype(&cuda_host_free)> host{nullptr, cuda_host_free};
-        uint8_t* device_alias = nullptr;
         std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, decltype(&cudaEventDestroy)>
-            ready{nullptr, cudaEventDestroy}, packed{nullptr, cudaEventDestroy};
+            ready{nullptr, cudaEventDestroy};
         std::array<PackTask, max_copies> tasks{};
         size_t task_count = 0;
-        std::atomic<uint64_t>* decode_pack_ns = nullptr;
         bool busy = false;
     };
     struct Transfer {
@@ -61,14 +60,10 @@ private:
 
     Slot& acquire(Transfer&);
     static void pack(std::span<const PackTask>) noexcept;
-    static void CUDART_CB pack_decode(void*) noexcept;
 
     CudaContext& ctx_;
     CUcontext context_;
-    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, decltype(&cudaStreamDestroy)>
-        pack_stream_{nullptr, cudaStreamDestroy};
     std::vector<std::shared_ptr<const ExpertStore>> sources_;
-    std::atomic<uint64_t> decode_pack_ns_{0};
     std::mutex mutex_;
     std::array<Slot, slot_count> slots_;
     std::array<Transfer, 4> stats_{};

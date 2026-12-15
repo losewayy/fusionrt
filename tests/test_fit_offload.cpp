@@ -1,6 +1,7 @@
 #include "../src/models/cuda_memory_budget.h"
 #include "../src/core/host_pin_budget.h"
 #include "../src/models/expert_store.h"
+#include "../src/cuda/qwen4_prefill_policy.h"
 
 #include <array>
 #include <iostream>
@@ -16,6 +17,28 @@ constexpr auto unlimited = std::numeric_limits<size_t>::max();
 
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+void cold_expert_sweeps() {
+    const auto choose = [](int rows, int suffix, int room, int baseline = 24576) {
+        int selected = baseline;
+        fusionrt::qwen4_prefill::try_wider_sweep(rows, baseline, 8192, 1024, 2048, suffix,
+            [&](int width) {
+                if (width > room) return false;
+                selected = width;
+                return true;
+            });
+        return selected;
+    };
+    require(choose(65536, 0, 32768) == 32768 && choose(130048, 4096, 32768) == 32768,
+            "Avoid extra cold-bank scans for long prompts");
+    require(choose(130048, 4096, 30000) == 26624,
+            "On a smaller pool retry only a frame that saves a full pass");
+    require(choose(65536, 0, 32767) == 24576 && choose(65536, 0, 65536, 24575) == 24575,
+            "Insufficient headroom or a partial baseline tile must preserve the old schedule");
+    require(choose(50176, 0, 32768) == 24576 && choose(65536, 16385, 32768) == 24576 &&
+            choose(65536, -1, 32768) == 24576 && choose(49152, 0, 32768) == 24576,
+            "Preserve untiled tails, draft observations and existing two-pass plans");
 }
 
 void fully_resident_and_boundaries() {
@@ -279,6 +302,15 @@ void moe_prefill_and_pcie_limits() {
     using namespace fusionrt;
     constexpr size_t cold_bytes = 64 * MiB, tight = 64 * MiB;
     CostHardware hw{.hbm_bw_gbps = 256., .cpu_q4_gemv_gbps = 8., .pcie_h2d_gbps = 32., .pcie_latency_us = 0.1};
+    auto measured = hw;
+    measured.int8_tc_tflops = 64.;
+    const int moves = moe_rotation_budget(measured, cold_bytes, MiB, 256);
+    require(moves > 0 && moves < 64 && moe_rotation_budget(measured, cold_bytes, MiB, 1) == 1 &&
+            moe_rotation_budget(measured, cold_bytes, MiB, 0) == 0,
+            "rotation must share the upload slot with host packing and respect the restored range");
+    measured.pcie_h2d_gbps = 0.;
+    require(moe_rotation_budget(measured, cold_bytes, MiB, 256) == 0,
+            "a missing link measurement must retain sparse admission");
     const auto roomy = cuda_prefill_scratch_budget(kMoePrefillUbatchMax);
     const auto rows = [&](size_t missing, size_t scratch, int context) {
         return select_moe_prefill_ubatch(hw, missing, scratch, context);
@@ -342,6 +374,7 @@ int main() {
         preallocated_arena();
         live_moe_and_pinned_admission();
         moe_prefill_and_pcie_limits();
+        cold_expert_sweeps();
         mapped_expert_backing();
         std::cout << "Fit planner: 8 CPU test groups passed\n";
         return 0;

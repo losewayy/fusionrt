@@ -15,70 +15,162 @@ namespace {
 using Codec = WeightCodec<DType::NVFP4>;
 constexpr int kLanes = 16;
 constexpr int kThreads = 128;
-constexpr int kRowsPerBlock = kThreads / kLanes;
 constexpr int kGroup = 32;
-static_assert(Codec::kBlockSize == kLanes * 4 && kRowsPerBlock == kGroup / 4);
+static_assert(Codec::kBlockSize == kLanes * 4);
 
 __global__ void pack_rows(const float4* x, BlockQ8_1* packed, int size) {
     const int v = blockIdx.x * blockDim.x + threadIdx.x;
     if (v < size / 4) store_q8_1x4<true, false, true>(x[v], packed + v / 8);
 }
 
-// Same 16 lanes, FMA order, and pairwise reduction as the mapped CPU dot.
-// Use the existing packed basis and Q8_1 scale convention on both projections.
-__device__ __forceinline__ float ranked_dot(const uint8_t* w, const BlockQ8_1* x, int row, int blocks) {
-    const int lane = threadIdx.x % kLanes;
-    w += static_cast<size_t>(row) * blocks * Codec::kBlockBytes;
-    float total = 0.0f;
-    #pragma unroll 4
-    for (int i = 0; i < blocks; ++i) {
-        const auto* a = x + i * 2 + lane / 8;
-        const auto b = packed_gemv_basis<DType::NVFP4, 4>(w + i * Codec::kBlockBytes, lane / 8, lane & 6);
-        const int v = __dp4a((lane & 1) ? b.q.y : b.q.x, a->qs[lane & 7], 0);
-        total = __fmaf_rn(__fmul_rn(b.p.scale, a->d), static_cast<float>(v), total);
-    }
-    #pragma unroll
-    for (int shift = kLanes / 2; shift; shift /= 2)
-        total = __fadd_rn(total, __shfl_down_sync(0xffffffffu, total, shift, kLanes));
-    return total;
+// A thread owns both nibbles of each byte of one physical word. Their
+// logical 16-lane indices are (4*g+t, 4*g+t+2), g=lane/2, t=lane%2.
+// Keep both chains until after the original shifts 8 and 4.
+constexpr int kOwners = 8;
+constexpr int kDownRows = kThreads / kOwners;
+static_assert(Codec::kBlockBytes == 9 * sizeof(unsigned));
+
+// Pair consecutive occurrences of the same expert in rank order. Every warp
+// sees the same immutable route list, hence the decision is block-uniform.
+// supported() bounds the list at 64 ranks, including invalid and host routes.
+constexpr int kFollower = -2;
+constexpr int kSingle = -1;
+
+__device__ __forceinline__ int paired_rank(const RankedMoe& p, int rank, int id) {
+    const int n = p.rows * p.top_k;
+    const int lane = threadIdx.x & 31;
+    const unsigned low = __ballot_sync(0xffffffffu, lane < n && p.ids[lane] == id);
+    unsigned high = 0;
+    if (n > 32) high = __ballot_sync(0xffffffffu, lane + 32 < n && p.ids[lane + 32] == id);
+    const auto matches = (static_cast<unsigned long long>(high) << 32) | low;
+    const auto bit = 1ull << rank;
+    if (__popcll(matches & (bit - 1)) & 1) return kFollower;
+    const auto later = matches & ~(bit | (bit - 1));
+    return __ffsll(static_cast<long long>(later)) - 1;  // zero mask gives kSingle
 }
 
+struct Projections {
+    float2 first, second;
+};
+
+__device__ __forceinline__ void accumulate_word(float scale, int lo, int hi,
+                                                const BlockQ8_1& x, int word, float2& acc) {
+    const float d = __fmul_rn(scale, x.d);
+    acc.x = __fmaf_rn(d, static_cast<float>(__dp4a(lo, x.qs[word], 0)), acc.x);
+    acc.y = __fmaf_rn(d, static_cast<float>(__dp4a(hi, x.qs[word + 2], 0)), acc.y);
+}
+
+template<bool Pair>
+__device__ __forceinline__ void consume_word(const unsigned* w, int lane, int word,
+                                             const BlockQ8_1* x, const BlockQ8_1* peer,
+                                             int index, Projections& acc) {
+    const unsigned packed = __ldg(w + 1 + lane);
+    const auto code = static_cast<uint8_t>(__ldg(w) >> ((lane / 2) * 8));
+    const float scale = codec_detail::nvfp4_scale(code);
+    const int lo = static_cast<int>(nvfp4_decode_word(packed, 0));
+    const int hi = static_cast<int>(nvfp4_decode_word(packed, 4));
+    accumulate_word(scale, lo, hi, x[index], word, acc.first);
+    if constexpr (Pair) accumulate_word(scale, lo, hi, peer[index], word, acc.second);
+}
+
+__device__ __forceinline__ float fold_word(float2 v) {
+    #pragma unroll
+    for (int shift = 4; shift >= 2; shift /= 2) {
+        v.x = __fadd_rn(v.x, __shfl_down_sync(0xffffffffu, v.x, shift, kOwners));
+        v.y = __fadd_rn(v.y, __shfl_down_sync(0xffffffffu, v.y, shift, kOwners));
+    }
+    const float sum = __fadd_rn(v.x, v.y);
+    return __fadd_rn(sum, __shfl_down_sync(0xffffffffu, sum, 1, kOwners));
+}
+
+// Share coefficient loads and decoding, never sums. Two independent rows
+// need twice the live accumulators, so halve the K unroll for that case.
+template<bool Gate, bool Pair>
+__device__ __forceinline__ Projections project_word(const uint8_t* w, const uint8_t* up,
+                                                    const BlockQ8_1* x, const BlockQ8_1* peer,
+                                                    size_t offset, int blocks) {
+    const int lane = threadIdx.x % kOwners;
+    const int word = (lane & 2) * 2 + (lane & 1);
+    Projections g = {}, u = {};
+    constexpr int unroll_k = Pair ? 2 : 4;
+    #pragma unroll unroll_k
+    for (int i = 0; i < blocks; ++i) {
+        const int index = 2 * i + lane / 4;
+        const size_t pos = offset + i * Codec::kBlockBytes;
+        consume_word<Pair>(reinterpret_cast<const unsigned*>(w + pos), lane, word, x, peer, index, g);
+        if constexpr (Gate)
+            consume_word<Pair>(reinterpret_cast<const unsigned*>(up + pos), lane, word, x, peer, index, u);
+    }
+    Projections sums = {};
+    sums.first.x = fold_word(g.first);
+    if constexpr (Pair) sums.second.x = fold_word(g.second);
+    if constexpr (Gate) {
+        sums.first.y = fold_word(u.first);
+        if constexpr (Pair) sums.second.y = fold_word(u.second);
+    }
+    return sums;
+}
+
+template<bool Multi>
 __global__ void project_gate(RankedMoe p, const BlockQ8_1* x, BlockQ8_1* activation) {
     const int rank = blockIdx.y;
     const int id = p.ids[rank];
     if (id < 0 || id >= p.experts) return;
     const int slot = p.slots[id];
     if (slot < 0) return;
+    const int peer = Multi ? paired_rank(p, rank, id) : kSingle;
+    if (peer == kFollower) return;
     const int blocks = p.hidden / Codec::kBlockSize;
-    const size_t offset = static_cast<size_t>(slot) * blocks * Codec::kBlockBytes * p.intermediate;
-    const int tile = blockIdx.x * kGroup;
-    x += (rank / p.top_k) * (p.hidden / kGroup);
-    __shared__ float4 act[kGroup / 4];
-    #pragma unroll 1
-    for (int i = 0; i < kGroup; i += kRowsPerBlock) {
-        const int local = i + threadIdx.x / kLanes;
-        const float g = ranked_dot(p.gate + offset, x, tile + local, blocks);
-        const float u = ranked_dot(p.up + offset, x, tile + local, blocks);
-        if (threadIdx.x % kLanes == 0)
-            reinterpret_cast<float*>(act)[local] = moe_math::silu_up(
-                __fmul_rn(g, p.gate_scale[id]), __fmul_rn(u, p.up_scale[id]));
+    const int local = threadIdx.x / kOwners;
+    const int row = blockIdx.x * kGroup + local;
+    const size_t offset = (static_cast<size_t>(slot) * p.intermediate + row) * blocks * Codec::kBlockBytes;
+    const int stride = p.hidden / kGroup;
+    const auto* first = x + (rank / p.top_k) * stride;
+    const auto v = peer < 0
+        ? project_word<true, false>(p.gate, p.up, first, nullptr, offset, blocks)
+        : project_word<true, true>(p.gate, p.up, first, x + (peer / p.top_k) * stride, offset, blocks);
+    __shared__ float4 act[Multi ? 2 : 1][kGroup / 4];
+    if (threadIdx.x % kOwners == 0) {
+        const float gs = p.gate_scale[id], us = p.up_scale[id];
+        reinterpret_cast<float*>(act[0])[local] = moe_math::silu_up(
+            __fmul_rn(v.first.x, gs), __fmul_rn(v.first.y, us));
+        if constexpr (Multi) {
+            if (peer >= 0) reinterpret_cast<float*>(act[1])[local] = moe_math::silu_up(
+                __fmul_rn(v.second.x, gs), __fmul_rn(v.second.y, us));
+        }
     }
     __syncthreads();
-    if (threadIdx.x < kGroup / 4)
-        store_q8_1x4<true, false, true>(act[threadIdx.x], activation + rank * (p.intermediate / kGroup) + blockIdx.x);
+    if (threadIdx.x < kGroup / 4) {
+        const int pitch = p.intermediate / kGroup;
+        store_q8_1x4<true, false, true>(act[0][threadIdx.x], activation + rank * pitch + blockIdx.x);
+        if constexpr (Multi) {
+            if (peer >= 0)
+                store_q8_1x4<true, false, true>(act[1][threadIdx.x], activation + peer * pitch + blockIdx.x);
+        }
+    }
 }
 
+template<bool Multi>
 __global__ void project_down(RankedMoe p, const BlockQ8_1* act, float* partials) {
     const int rank = blockIdx.y;
     const int id = p.ids[rank];
     if (id < 0 || id >= p.experts) return;
     const int slot = p.slots[id];
     if (slot < 0) return;
+    const int peer = Multi ? paired_rank(p, rank, id) : kSingle;
+    if (peer == kFollower) return;
     const int blocks = p.intermediate / Codec::kBlockSize;
-    const size_t offset = static_cast<size_t>(slot) * blocks * Codec::kBlockBytes * p.hidden;
-    const int row = blockIdx.x * kRowsPerBlock + threadIdx.x / kLanes;
-    const float v = ranked_dot(p.down + offset, act + rank * (p.intermediate / kGroup), row, blocks);
-    if (threadIdx.x % kLanes == 0) partials[rank * p.hidden + row] = v;
+    const int row = blockIdx.x * kDownRows + threadIdx.x / kOwners;
+    const size_t offset = (static_cast<size_t>(slot) * p.hidden + row) * blocks * Codec::kBlockBytes;
+    const int stride = p.intermediate / kGroup;
+    const auto* first = act + rank * stride;
+    const auto v = peer < 0
+        ? project_word<false, false>(p.down, nullptr, first, nullptr, offset, blocks)
+        : project_word<false, true>(p.down, nullptr, first, act + peer * stride, offset, blocks);
+    if (threadIdx.x % kOwners == 0) {
+        partials[rank * p.hidden + row] = v.first.x;
+        if (peer >= 0) partials[peer * p.hidden + row] = v.second.x;
+    }
 }
 
 __global__ void reduce_routes(RankedMoe p, const float* hot, const float* cold, const float* shared,
@@ -123,9 +215,13 @@ float* RankedMoe::project(CudaArena& scratch, const float* input, cudaStream_t s
     pack_rows<<<(total / 4 + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
         reinterpret_cast<const float4*>(input), x, total);
     FUSIONRT_CUDA_CHECK(cudaPeekAtLastError());
-    project_gate<<<dim3(intermediate / kGroup, ranks), kThreads, 0, stream>>>(*this, x, act);
+    const dim3 gate_grid(intermediate / kGroup, ranks), down_grid(hidden / kDownRows, ranks);
+    const bool multi = rows > 1 && ranks <= 64;
+    if (multi) project_gate<true><<<gate_grid, kGroup * kOwners, 0, stream>>>(*this, x, act);
+    else project_gate<false><<<gate_grid, kGroup * kOwners, 0, stream>>>(*this, x, act);
     FUSIONRT_CUDA_CHECK(cudaPeekAtLastError());
-    project_down<<<dim3(hidden / kRowsPerBlock, ranks), kThreads, 0, stream>>>(*this, act, partials);
+    if (multi) project_down<true><<<down_grid, kThreads, 0, stream>>>(*this, act, partials);
+    else project_down<false><<<down_grid, kThreads, 0, stream>>>(*this, act, partials);
     FUSIONRT_CUDA_CHECK(cudaPeekAtLastError());
     return partials;
 }

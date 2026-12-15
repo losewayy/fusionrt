@@ -234,7 +234,8 @@ bool moe_grouped_window_fits(const Tensor& gate, const Tensor& up, const Tensor&
 #ifdef FUSIONRT_NVFP4_SM120
     if (supports_native_grouped(gate, up, down, hidden, inter, scales) && int64_t{rows} * hidden <= INT_MAX - 255) {
         const int routes = rows * top_k;
-        const int capacity = tile_capacity(routes, experts, rows >= 512 ? 32 : 16);
+        const int capacity = tile_capacity(routes, experts,
+            nvfp4_sm120::grouped_tile_rows(rows, routes, experts, hidden, inter, gate.dtype));
         if (capacity <= 65535 && workspace_end(0, workspace_bytes,
             native_grouped_workspace(rows, hidden, inter, routes, experts, capacity))) return true;
     }
@@ -256,7 +257,7 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
         rows > 0 && top_k > 0 && slots > 0 && rows <= 65535 / top_k && int64_t{rows} * hidden <= INT_MAX - 255 &&
         reinterpret_cast<uintptr_t>(x) % 16 == 0) {
         const int routes = rows * top_k;
-        const int tile_rows = rows >= 512 ? 32 : 16;
+        const int tile_rows = nvfp4_sm120::grouped_tile_rows(rows, routes, slots, hidden, inter, gate.dtype);
         const int capacity = tile_capacity(routes, slots, tile_rows);
         if (capacity <= 65535) {
             const auto workspace = native_grouped_workspace(rows, hidden, inter, routes, slots, capacity);
@@ -290,26 +291,27 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
                 FUSIONRT_CUDA_CHECK(cudaMemsetAsync(p_counts, 0, counts_bytes, stream));
                 k_bin_moe_routes<false><<<blocks, 256, 0, stream>>>(
                     ids, expert_to_slot, static_cast<int*>(p_counts), nullptr, nullptr, routes, experts, first_slot, slots);
-                if (tile_rows == 32) {
-                    k_plan_moe_tiles<32><<<1, plan_warps * 32, 0, stream>>>(
+                auto plan = [&]<int TileRows>() {
+                    k_plan_moe_tiles<TileRows><<<1, plan_warps * 32, 0, stream>>>(
                         static_cast<int*>(p_counts), static_cast<int*>(p_offsets), tasks, static_cast<int*>(p_total), slots);
-                } else {
-                    k_plan_moe_tiles<16><<<1, plan_warps * 32, 0, stream>>>(
-                        static_cast<int*>(p_counts), static_cast<int*>(p_offsets), tasks, static_cast<int*>(p_total), slots);
-                }
+                };
+                if (tile_rows == 64) plan.template operator()<64>();
+                else if (tile_rows == 32) plan.template operator()<32>();
+                else plan.template operator()<16>();
                 k_bin_moe_routes<true><<<blocks, 256, 0, stream>>>(
                     ids, expert_to_slot, static_cast<int*>(p_counts), static_cast<int*>(p_offsets),
                     static_cast<int32_t*>(p_order), routes, experts, first_slot, slots);
                 if (log_sub) FUSIONRT_CUDA_CHECK(cudaEventRecord(ev[1], stream));
                 // Lifetime 1: quantize x -> p_act, gate/up -> p_work
-                const bool single_term = (rows >= 1024);
+                const bool single_term = rows >= nvfp4_sm120::kSingleTermRows;
                 nvfp4_sm120::quantize_f32(x, nullptr, 0.0f, p_act, rows, hidden, stream, single_term);
                 if (log_sub) FUSIONRT_CUDA_CHECK(cudaEventRecord(ev[2], stream));
                 const auto* indices = static_cast<const int32_t*>(p_order);
                 const auto* sizes = static_cast<const int*>(p_total);
                 const auto* locations = window ? window->locations : nullptr;
-                const nvfp4_sm120::GroupedProjection gate_source{ids, scales.gate, locations, window ? window->gate : nullptr};
-                const nvfp4_sm120::GroupedProjection up_source{ids, scales.up, locations, window ? window->up : nullptr};
+                nvfp4_sm120::GroupedProjection gate_source{ids, scales.gate, locations, window ? window->gate : nullptr};
+                nvfp4_sm120::GroupedProjection up_source{ids, scales.up, locations, window ? window->up : nullptr};
+                if (window) gate_source.streamed_layout = up_source.streamed_layout = window->streamed_layout;
                 if (!up.data) {
                     nvfp4_sm120::gemm_grouped_moe(p_act, rows, gate, p_work, tasks, sizes, indices,
                                                   tile_rows, capacity, 2 * inter, hidden, top_k, 2 * inter, stream,
@@ -328,6 +330,7 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
                 nvfp4_sm120::swiglu_quantize_f32(p_work, p_act, routes, inter, geglu, stream, single_term);
                 if (log_sub) FUSIONRT_CUDA_CHECK(cudaEventRecord(ev[4], stream));
                 nvfp4_sm120::GroupedProjection down_source{ids, nullptr, locations, window ? window->down : nullptr, route_weights};
+                if (window) down_source.streamed_layout = window->streamed_layout;
                 const int panel = std::min(hidden, 2 * inter);
                 for (int column = 0; column < hidden; column += panel) {
                     const int width = std::min(panel, hidden - column);
@@ -355,6 +358,7 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
         }
     }
 #endif
+    if (window && window->streamed_layout != MappedWeightLayout::Other) return false;
     if (scales.gate || scales.up) return false;
     if (!moe_grouped_mmq_fits(arena, rows, hidden, inter, top_k, slots)) return false;
     const int routes = rows * top_k;

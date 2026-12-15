@@ -52,6 +52,7 @@ private:
         const CudaSparseMoELayer* weights;
         int32_t* host_locations = nullptr;
         int32_t* device_locations = nullptr;
+        MappedWeightLayout streamed_layout = MappedWeightLayout::Other;
     };
     struct Window {
         std::array<uint8_t*, 3> planes{};

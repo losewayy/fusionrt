@@ -2,10 +2,18 @@
 
 #include "fusionrt/sampler.h"
 #include "fusionrt/tensor.h"
+#include <functional>
 
 namespace fusionrt {
 
 class CudaContext;
+
+// Optional independent work on the target stream. A provider may submit it
+// once on the calling thread during propose(); the caller drains any remainder.
+struct DraftCommit {
+    size_t scratch_bytes = 0;
+    std::function<void()> submit;
+};
 
 struct DraftToken {
     int32_t id;
@@ -38,7 +46,8 @@ public:
     virtual DraftObservation observe(CudaContext&, int position, int rows) = 0;
     virtual void commit(CudaContext&, int position, int rows, std::span<const int32_t> tokens = {}) = 0;
     virtual std::vector<DraftToken> propose(CudaContext&, int32_t anchor, int position,
-                                           int limit, float temperature, std::mt19937_64&) = 0;
+                                           int limit, float temperature, std::mt19937_64&,
+                                           const DraftCommit* pending = nullptr) = 0;
 };
 
 }  // namespace fusionrt

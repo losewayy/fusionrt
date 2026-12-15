@@ -23,6 +23,33 @@ inline constexpr int aligned_prefix(int start, int count) noexcept {
     const auto remainder = end % kCheckpointRows;
     return remainder >= count ? 0 : count - static_cast<int>(remainder);
 }
+
+// A wider layer sweep may save complete passes over the cold weight bank.
+// Increase storage by at most one microbatch. For each possible pass count,
+// borrow only the smallest frame that preserves the original compute tiles.
+// The caller admits the frame against current scratch and expert residency.
+template<class TryFrame>
+inline void try_wider_sweep(int rows, int baseline, int extra, int tile, int untiled,
+                            int draft_suffix, TryFrame&& admit) {
+    if (baseline <= 0 || rows <= baseline || tile <= 0 || extra <= 0 ||
+        baseline % tile || draft_suffix < 0) return;
+    const auto same_tail = [&](int width) {
+        const int tail = (rows - 1) % width + 1;
+        return tail > untiled && tail >= draft_suffix;
+    };
+    if (!same_tail(baseline)) return;
+    const int old_passes = (rows - 1) / baseline + 1;
+    const int limit = rows - baseline > extra ? baseline + extra : rows;
+    const int minimum = (rows - 1) / limit + 1;
+    // Do not combine checkpoint-bearing frames into a single sequence.
+    for (int passes = minimum < 2 ? 2 : minimum; passes < old_passes; ++passes) {
+        const auto size = (static_cast<int64_t>(rows - 1) / passes / tile + 1) * tile;
+        if (size <= baseline || size > limit || size >= rows) continue;
+        const int width = static_cast<int>(size);
+        if (same_tail(width) && (rows - 1) / width + 1 == passes && admit(width)) return;
+    }
+}
+
 inline constexpr uint64_t kCacheRecipe = 0x4652544350463031ULL;
 inline bool enabled() noexcept {
     static const bool value = [] {

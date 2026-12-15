@@ -726,6 +726,69 @@ __global__ void k_gemv_batched_q8_1_indexed(const uint4* __restrict__ x, const W
     }
 }
 
+// Exact DP4A lane chains for K=2048, using the tensor cores only for
+// the 32-element integer dots. One CTA covers 16 outputs and up to 8 tokens.
+__global__ void k_q4a_verify_2048(const BlockQ8_1* __restrict__ x,
+                                  const uint4* __restrict__ weights,
+                                  float* __restrict__ y, int M, int N) {
+    constexpr int groups = 2 * 32; // Two K groups per original DP4A lane.
+    constexpr int chunks = (groups / 8) * sizeof(BlockQ4_A) / sizeof(uint4);
+    __shared__ uint4 tile[16][chunks + 1];
+    __shared__ float partial[8][128];
+    const int tid = threadIdx.x, lane = tid & 31, sub = tid >> 5;
+    const int base = blockIdx.x * 16;
+    for (int i = tid; i < 16 * chunks; i += 256)
+        mmq_copy_async<16>(&tile[i / chunks][i % chunks], weights + static_cast<int64_t>(base) * chunks + i);
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    const int g = lane >> 2, word = lane & 3;
+    const int token = min(g, M - 1);
+    const int t0 = min(2 * word, M - 1), t1 = min(2 * word + 1, M - 1);
+    float4 v[4] = {};
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+
+    // Warp sub owns original lanes sub + {0,8,16,24}. Each such lane
+    // adds groups b, b+32 in that order, with the original affine correction.
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int b = i * 8 + sub;
+        const auto& a = reinterpret_cast<const BlockQ4_A*>(tile[g])[i];
+        const auto& c = reinterpret_cast<const BlockQ4_A*>(tile[g + 8])[i];
+        const unsigned q0 = a.qs[sub * 4 + word], q1 = c.qs[sub * 4 + word];
+        const auto& act = x[token * groups + b];
+        int4 dot;
+        constexpr unsigned mask = 0x0f0f0f0fu;
+        asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+            : "=r"(dot.x), "=r"(dot.y), "=r"(dot.z), "=r"(dot.w)
+            : "r"(q0 & mask), "r"(q1 & mask), "r"((q0 >> 4) & mask), "r"((q1 >> 4) & mask),
+              "r"(act.qs[word]), "r"(act.qs[word + 4]), "r"(0));
+        const float d0 = half_bits_to_f32(a.d[sub]), d1 = half_bits_to_f32(c.d[sub]);
+        const auto& x0 = x[t0 * groups + b];
+        const auto& x1 = x[t1 * groups + b];
+        auto& acc = v[i & 3];
+        acc.x += d0 * (x0.d * dot.x - 8.f * x0.s_all);
+        acc.y += d0 * (x1.d * dot.y - 8.f * x1.s_all);
+        acc.z += d1 * (x0.d * dot.z - 8.f * x0.s_all);
+        acc.w += d1 * (x1.d * dot.w - 8.f * x1.s_all);
+    }
+    // Recreate shfl_down 16,8 within one lane; 4,2,1 across warps.
+    auto first = [](float a, float b, float c, float d) {
+        return __fadd_rn(__fadd_rn(a, c), __fadd_rn(b, d));
+    };
+    partial[sub][lane]      = first(v[0].x, v[1].x, v[2].x, v[3].x);
+    partial[sub][lane + 32] = first(v[0].y, v[1].y, v[2].y, v[3].y);
+    partial[sub][lane + 64] = first(v[0].z, v[1].z, v[2].z, v[3].z);
+    partial[sub][lane + 96] = first(v[0].w, v[1].w, v[2].w, v[3].w);
+    __syncthreads();
+    if (tid >= 128) return;
+    const int m = word * 2 + (sub & 1);
+    if (m >= M) return;
+    const float even = first(partial[0][tid], partial[2][tid], partial[4][tid], partial[6][tid]);
+    const float odd  = first(partial[1][tid], partial[3][tid], partial[5][tid], partial[7][tid]);
+    y[static_cast<int64_t>(m) * N + base + g + (sub >> 1) * 8] = __fadd_rn(even, odd);
+}
+
 template<class W>
 void launch_batched_q8_1(const void* x, const void* w, float* y, int M, int N, int K,
                          cudaStream_t stream, GemvGeometry geometry, bool cache) {
@@ -1144,9 +1207,26 @@ void linear_q4_0_unfused(const float* x, const void* w, float* y,
 
 bool gemv_batched_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,
                        cudaStream_t stream, GemvGeometry geometry, bool cache_activations) {
+    bool used_mma;
+    return gemv_batched_q8_1(x, w, dtype, y, M, N, K, stream, geometry, cache_activations, used_mma);
+}
+
+bool gemv_batched_q8_1(const void* x, const void* w, DType dtype, float* y, int M, int N, int K,
+                       cudaStream_t stream, GemvGeometry geometry, bool cache_activations, bool& used_mma) {
+    used_mma = false;
     if (!x || !w || !y || M <= 0 || M > 8 || N <= 0 || K <= 0 || K % 32 != 0 ||
         ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15) != 0) return false;
     if (K % 256 != 0 && dtype != DType::Q4_0 && dtype != DType::Q8_0) return false;
+    // Only two complete groups per DP4A lane, at least half of an MMA
+    // token tile, and enough output tiles to amortize the shared staging.
+    constexpr int min_tiles = 256;
+    if (dtype == DType::Q4_A && K == 2048 && M >= 4 && N >= 16 * min_tiles && N % 16 == 0 &&
+        !cache_activations && geometry.rows_per_warp == 1) {
+        used_mma = true;
+        k_q4a_verify_2048<<<N / 16, 256, 0, stream>>>(
+            static_cast<const BlockQ8_1*>(x), static_cast<const uint4*>(w), y, M, N);
+        return true;
+    }
     auto launch = [&]<class W>() {
         launch_batched_q8_1<W>(x, w, y, M, N, K, stream, geometry, cache_activations);
         return true;

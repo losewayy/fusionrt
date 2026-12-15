@@ -1,4 +1,5 @@
 #include "cuda_dflash2.h"
+#include "cuda_draft_commit.h"
 #include "cuda_dispatch.h"
 #include "cuda_weights.h"
 #include "dflash2_selector.h"
@@ -118,7 +119,7 @@ public:
     DraftObservation observe(CudaContext&, int position, int rows) override;
     void commit(CudaContext&, int position, int rows, std::span<const int32_t> tokens = {}) override;
     std::vector<DraftToken> propose(CudaContext&, int32_t anchor, int position,
-                                  int limit, float temperature, std::mt19937_64&) override;
+                                  int limit, float temperature, std::mt19937_64&, const DraftCommit*) override;
 
 private:
     void release_prefill_observed() noexcept {
@@ -173,7 +174,7 @@ private:
     bool mask_cached_ = false;
     bool graph_failed_ = false;
     CudaGraphExec propose_graph_;
-    size_t graph_scratch_offset_ = 0;
+    const void* graph_logits_ = nullptr;
     bool graph_embed_on_gpu_ = false;
     bool graph_shortlist_ = false;
 
@@ -626,7 +627,7 @@ void CudaDFlash2::emit_propose_body(CudaContext& ctx, int limit, bool embed_anch
 }
 
 std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, int position, int limit,
-                                           float temperature, std::mt19937_64& rng) {
+                                           float temperature, std::mt19937_64& rng, const DraftCommit* pending) {
     if (position != frontier_ || limit < 1 || limit >= g().width || anchor < 0 || anchor >= g().vocab)
         throw std::invalid_argument("Invalid DFlash 2 proposal frontier, width, or anchor");
     auto rewind = ctx.scratch_arena().scoped_rewind();
@@ -670,14 +671,13 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
             ctx, std::span<const int32_t>(&anchor, 1), d_x_.ptr<float>(), 1.0f);
         const bool embed_anchor_on_gpu = !uploaded_anchor;
 
-        const size_t scratch_off = ctx.scratch_arena().used();
         // The graph and its scratch addresses do not depend on the target's
         // remaining output budget or adaptive verification bucket.
         const int capacity = proposal_capacity();
         auto logits = cuda_scratch(ctx, {capacity, use_shortlist ? shortlist_len_ : g().vocab});
         if (gpu_select && !graph_failed_) {
             const bool key_match = propose_graph_.valid() &&
-                graph_scratch_offset_ == scratch_off &&
+                graph_logits_ == logits.ptr() &&
                 graph_embed_on_gpu_ == embed_anchor_on_gpu &&
                 graph_shortlist_ == use_shortlist;
             if (!key_match) {
@@ -686,7 +686,7 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
                     propose_graph_.capture(stream, [&]() {
                         emit_propose_body(ctx, capacity, embed_anchor_on_gpu, true, use_shortlist, logits);
                     });
-                    graph_scratch_offset_ = scratch_off;
+                    graph_logits_ = logits.ptr();
                     graph_embed_on_gpu_ = embed_anchor_on_gpu;
                     graph_shortlist_ = use_shortlist;
                 } catch (...) {
@@ -695,12 +695,13 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
                 }
             }
         }
-        if (gpu_select && propose_graph_.valid())
-            propose_graph_.launch(stream);
-        else
+        if (gpu_select && propose_graph_.valid()) {
+            run_draft_graph(ctx, propose_graph_, observed_, observed_rows_ == 0 ? pending : nullptr);
+        } else {
             emit_propose_body(ctx, capacity, embed_anchor_on_gpu, gpu_select, use_shortlist, logits);
+            if (gpu_select) FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
         if (gpu_select) {
-            FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
             std::vector<DraftToken> result;
             result.reserve(static_cast<size_t>(limit));
             for (int i = 0; i < limit; ++i) {

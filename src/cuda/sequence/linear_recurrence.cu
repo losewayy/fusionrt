@@ -669,7 +669,8 @@ __global__ void k_fused_gated_deltanet_step_tile(
 // ReplaySSM verify forward: one CTA per k-head group, read-only S0. Phase A stages the
 // W normalized q/k, convolved v and per-head decay/rate; phase B keeps each value column
 // in registers across the W columns and emits the gated readout plus compact records.
-template <int MAX_DK, int K_TILES, bool BF16 = false>
+// A known key width lets the compiler keep a full tile's state in registers.
+template <int MAX_DK, int K_TILES, bool BF16 = false, bool Fixed128 = false>
 __global__ void k_gdn_verify_record(
     const float* __restrict__ qkv_proj, int qkv_stride,
     const float* __restrict__ z, int z_stride,
@@ -680,8 +681,10 @@ __global__ void k_gdn_verify_record(
     const float* __restrict__ norm_w,
     const float* __restrict__ conv_state, const float* __restrict__ ssm_state,
     float* __restrict__ out, GdnReplayLayerView rec,
-    int W, int nk, int nv, int dk, int dv, float eps, float q_scale, bool tiled_value_heads, bool sigmoid_gate)
+    int W, int nk, int nv, int dk_arg, int dv_arg, float eps, float q_scale, bool tiled_value_heads, bool sigmoid_gate)
 {
+    const int dk = Fixed128 ? 128 : dk_arg;
+    const int dv = Fixed128 ? 128 : dv_arg;
     extern __shared__ float smem[];
     float* red = smem;
     float* q_sh = red + 32;                 // [W * dk]
@@ -755,7 +758,7 @@ __global__ void k_gdn_verify_record(
     const int k_stride_t = (dk + K_TILES - 1) / K_TILES;
     const int k0 = kt * k_stride_t;
     const int k1 = min(dk, k0 + k_stride_t);
-    const int k_len = max(0, k1 - k0);
+    const int k_len = Fixed128 ? REG_CAP : max(0, k1 - k0);
     const bool active = (kt < K_TILES) && (d < dv);
 
     float s_reg[REG_CAP];
@@ -822,6 +825,8 @@ __global__ void k_gdn_verify_record(
     }
 }
 
+constexpr int kReplayRows = 4;
+
 // Apply the recorded columns in decode order. StateT controls the write-back precision.
 template <class StateT>
 __global__ void k_gdn_replay_fold(StateT* __restrict__ ssm_state,
@@ -834,22 +839,31 @@ __global__ void k_gdn_replay_fold(StateT* __restrict__ ssm_state,
     const int m = *commit;
     if (m <= 0) return;
     const int kh = tiled_value_heads ? vh % nk : vh / (nv / nk);
-    float decay[8];
-    for (int t = 0; t < m; ++t) decay[t] = alpha[t * nv + vh];
+    // Each state matrix entry depends only on itself and the recorded columns.
+    // Spread independent key rows over CTAs; keep each entry's time order intact.
+    constexpr int Rows = kReplayRows;
+    const int first = static_cast<int>(blockIdx.y) * Rows;
     StateT* S = ssm_state + static_cast<int64_t>(vh) * dk * dv;
-    const float* dcol = delta + vh * dv + j;
-    for (int i = 0; i < dk; ++i) {
-        float acc = static_cast<float>(S[i * dv + j]);
-        const float* kcol = khat + kh * dk + i;
-        for (int t = 0; t < m; ++t) {
-            // Decode rounds the decay before the rank-one update's FMA.
-            const float decayed = __fmul_rn(acc, decay[t]);
-            acc = fmaf(kcol[static_cast<int64_t>(t) * nk * dk], dcol[static_cast<int64_t>(t) * nv * dv], decayed);
+    float state[Rows];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r)
+        state[r] = first + r < dk ? static_cast<float>(S[(first + r) * dv + j]) : 0.0f;
+    for (int t = 0; t < m; ++t) {
+        const float decay = alpha[t * nv + vh];
+        const float d = delta[(t * nv + vh) * dv + j];
+        const float* keys = khat + (static_cast<int64_t>(t) * nk + kh) * dk + first;
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            if (first + r >= dk) continue;
+            const float decayed = __fmul_rn(state[r], decay);
+            state[r] = fmaf(keys[r], d, decayed);
             if constexpr (std::is_same_v<StateT, __nv_bfloat16>)
-                acc = __bfloat162float(__float2bfloat16(acc));
+                state[r] = __bfloat162float(__float2bfloat16(state[r]));
         }
-        S[i * dv + j] = static_cast<StateT>(acc);
     }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r)
+        if (first + r < dk) S[(first + r) * dv + j] = static_cast<StateT>(state[r]);
 }
 
 __global__ void k_gdn_replay_conv_tail(float* __restrict__ conv_state, const float* __restrict__ rec,
@@ -859,7 +873,7 @@ __global__ void k_gdn_replay_conv_tail(float* __restrict__ conv_state, const flo
     if (ch >= conv_dim) return;
     const int m = *commit;
     if (m <= 0) return;
-    const float c0 = conv_state[ch * 3], c1 = conv_state[ch * 3 + 1], c2 = conv_state[ch * 3 + 2];
+    const float c1 = conv_state[ch * 3 + 1], c2 = conv_state[ch * 3 + 2];
     float h0, h1, h2;
     if (m >= 3) {
         h0 = rec[(m - 3) * conv_dim + ch];
@@ -1022,6 +1036,11 @@ void gdn_verify_record_f32(
                 qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
                 A_log, dt_bias, norm_w, conv_state, ssm_state, out, records,
                 W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads, sigmoid_output_gate);
+    } else if (split_k4 && dk == 128 && dv == 128 && !bf16) {
+        k_gdn_verify_record<128, 4, false, true><<<num_v_heads, threads, smem, stream>>>(
+            qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride, conv_w, conv_bias,
+            A_log, dt_bias, norm_w, conv_state, ssm_state, out, records,
+            W, num_k_heads, num_v_heads, dk, dv, eps, q_scale, tiled_value_heads, sigmoid_output_gate);
     } else if (split_k4) {
         if (bf16)
             k_gdn_verify_record<128, 4, true><<<num_v_heads, threads, smem, stream>>>(
@@ -1053,12 +1072,13 @@ void gdn_replay_fold_f32(
     bool tiled_value_heads, int conv_kernel, cudaStream_t stream, bool bf16)
 {
     validate_gdn_shape(conv_kernel, dk, dv, num_k_heads, num_v_heads);
+    const dim3 grid(num_v_heads, (dk + kReplayRows - 1) / kReplayRows);
     if (bf16)
-        k_gdn_replay_fold<__nv_bfloat16><<<num_v_heads, dv, 0, stream>>>(
+        k_gdn_replay_fold<__nv_bfloat16><<<grid, dv, 0, stream>>>(
             reinterpret_cast<__nv_bfloat16*>(ssm_state), records.khat, records.delta, records.alpha,
             commit_columns, num_k_heads, num_v_heads, dk, dv, tiled_value_heads);
     else
-        k_gdn_replay_fold<float><<<num_v_heads, dv, 0, stream>>>(
+        k_gdn_replay_fold<float><<<grid, dv, 0, stream>>>(
             ssm_state, records.khat, records.delta, records.alpha, commit_columns,
             num_k_heads, num_v_heads, dk, dv, tiled_value_heads);
     const int conv_dim = 2 * num_k_heads * dk + num_v_heads * dv;

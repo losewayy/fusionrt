@@ -2,9 +2,9 @@
 // codec fixtures. Exercises the elastic MoE window: dual-stream prefill parity,
 // single-window degradation, partial coverage with CPU complement, large/small-T
 // switching with lazy rebuild, cancel/retire safety and the decode PCIe split.
-static void test_cuda_nvfp4_route_order(CudaContext& ctx) {
+static void test_cuda_nvfp4_route_order(CudaContext& ctx, int tokens, int hidden, int experts) {
     // The down projection must cross a panel boundary and handle a short tail.
-    constexpr int tokens = 512, hidden = 576, intermediate = 256, experts = 5, top_k = 4;
+    constexpr int intermediate = 256, top_k = 4;
     const auto& fixture = *std::ranges::find(codec_fixtures, DType::NVFP4, &CodecFixture::type);
     const auto make_plane = [&](int n, int k, int salt) {
         auto plane = packed_fixture(fixture, {experts, n, k});
@@ -33,6 +33,21 @@ static void test_cuda_nvfp4_route_order(CudaContext& ctx) {
         for (int route = 0; route < top_k; ++route) {
             ids.data<int32_t>()[row * top_k + route] = (row + route) % 11 == 0
                 ? -1 : (row + row / 7 + 2 * route) % experts;
+            if (tokens == 1024) {
+                // A single route averages 25.6 rows/expert (BM32); all routes
+                // use BM64. Keep the same single-term quantization on both.
+                constexpr std::array edges{1, 16, 17, 31, 32, 33, 48, 49, 63, 64, 65};
+                constexpr int count = static_cast<int>(edges.size());
+                int id = count + (row + 3 * route) % (experts - count);
+                if (route == 0) {
+                    int n = row;
+                    for (int j = 0; j < count; ++j) {
+                        if (n < edges[j]) { id = j; break; }
+                        n -= edges[j];
+                    }
+                } else if (!(row % 17)) id = -1;
+                ids.data<int32_t>()[row * top_k + route] = id;
+            }
             weights.data<float>()[row * top_k + route] = route_weights[route];
         }
     }
@@ -55,15 +70,17 @@ static void test_cuda_nvfp4_route_order(CudaContext& ctx) {
             one_weight.data<float>()[row] = weights.data<float>()[row * top_k + route];
         }
         const auto d_id = ctx.upload(one_id, false), d_weight = ctx.upload(one_weight, false);
-        // One contribution per output, using the small-row (two K blocks) path.
-        launch(d_id, d_weight, 1, 0, tokens / 2);
-        launch(d_id, d_weight, 1, tokens / 2, tokens / 2);
-        const auto term = ctx.download(y);
         launch(d_id, d_weight, 1, 0, tokens);
         const auto wide = ctx.download(y);
-        const auto* part = term.data<float>();
-        if (std::memcmp(part, wide.data<float>(), elements * sizeof(float)) != 0)
-            throw std::runtime_error("SM120 NVFP4 wide tile changed a fixed route contribution");
+        const auto* part = wide.data<float>();
+        if (tokens == 512) {
+            // One contribution per output, using the small-row (two K blocks) path.
+            launch(d_id, d_weight, 1, 0, tokens / 2);
+            launch(d_id, d_weight, 1, tokens / 2, tokens / 2);
+            const auto term = ctx.download(y);
+            if (std::memcmp(part, term.data<float>(), elements * sizeof(float)) != 0)
+                throw std::runtime_error("SM120 NVFP4 wide tile changed a fixed route contribution");
+        }
         for (size_t i = 0; i < elements; ++i) reference[i] += part[i];
     }
 
@@ -223,7 +240,13 @@ static void test_cuda_native_nvfp4(CudaContext& ctx) {
         if (!(window_error < 2e-6)) throw std::runtime_error("SM120 NVFP4 signed expert window changed output");
         std::cout << "  [PASS] SM120 NVFP4 permuted hot/cold windows and projection scales, rel-L2=" << window_error << '\n';
     }
-    test_cuda_nvfp4_route_order(ctx);
+    test_cuda_nvfp4_route_order(ctx, 512, 576, 5);
+    using cuda_ops::nvfp4_sm120::grouped_tile_rows;
+    static_assert(grouped_tile_rows(1024, 1024, 40, 768, 256, DType::NVFP4) == 32);
+    static_assert(grouped_tile_rows(1024, 4096, 40, 768, 256, DType::NVFP4) == 64);
+    static_assert(grouped_tile_rows(1024, 4096, 40, 576, 256, DType::NVFP4) == 32);
+    static_assert(grouped_tile_rows(1024, 4096, 40, 768, 256, DType::NVFP4_SCALED) == 32);
+    test_cuda_nvfp4_route_order(ctx, 1024, 768, 40);
 }
 
 static void test_cuda_layer_prefill_plan() {

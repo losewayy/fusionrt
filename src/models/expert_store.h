@@ -58,6 +58,15 @@ public:
         return planes_[index].bytes().subspan(static_cast<size_t>(id) * stride, stride);
     }
 
+    // Matrix and scale spans stay owned by the store, including while
+    // resident experts are temporarily borrowed for prompt scratch.
+    MappedWeightLayout mapped_layout() const noexcept {
+        return modelopt_nvfp4_ ? MappedWeightLayout::ModelOptNvfp4 : MappedWeightLayout::Other;
+    }
+    const MappedQuantizedMatrix& mapped_expert(size_t plane, size_t id) const {
+        return encoded_.at(plane).at(id);
+    }
+
     CpuMoeMappedNvfp4 cpu_mapped_nvfp4(CpuMoeMode mode) const;
 
     // Only the unique experts used by this CPU call are packed into ordinary

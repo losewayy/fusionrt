@@ -675,11 +675,11 @@ inline void test_qwen4exp_ops() {
                          "qsa_pool_verify_dev_f32 preserves raw_tail_k");
         }
         // Verify Stage 4 qsa_dequant_kv_to_f16 (K4V4 and TQ3) matches paged qsa_sparse_gqa_f32.
-        for (DType kv_dt : {DType::K4V4, DType::TQ3}) {
+        const auto check_dequant = [&](DType kv_dt, int M4, int hd4) {
             auto rewind = ctx.scratch_arena().scoped_rewind();
             auto& arena = ctx.scratch_arena();
-            constexpr int M4 = 16, qh4 = 16, kvh4 = 2, hd4 = 128, tk4 = 64, sp4 = 320;
-            constexpr int kvl4 = sp4 + M4;
+            constexpr int qh4 = 16, kvh4 = 2, tk4 = 64, sp4 = 320;
+            const int kvl4 = sp4 + M4;
             HostTensor h_q = rand_f32({M4, qh4, hd4}, rng, 0.25f);
             HostTensor h_K = rand_f32({kvl4, kvh4, hd4}, rng, 0.25f);
             HostTensor h_V = rand_f32({kvl4, kvh4, hd4}, rng, 0.25f);
@@ -690,6 +690,12 @@ inline void test_qwen4exp_ops() {
                     h_topk.data<int32_t>()[static_cast<size_t>(m) * tk4 + k] =
                         (k < elig) ? static_cast<int32_t>((k * 5 + m) % elig) : -1;
                 }
+            }
+            if (hd4 == 256) {
+                // Empty tile, holes and a future block; all four causal tail lengths.
+                for (int i = 0; i < 8; ++i) h_topk.data<int32_t>()[i] = -1;
+                h_topk.data<int32_t>()[tk4 + 9] = -1;
+                h_topk.data<int32_t>()[2 * tk4 + 17] = kvl4 / 4;
             }
             auto cache = make_cuda_kv_view(arena, kv_dt, kvl4, kvh4, hd4);
             CudaKvPool pool;
@@ -728,7 +734,18 @@ inline void test_qwen4exp_ops() {
             std::vector<float> got_f(got_flat.data<float>(), got_flat.data<float>() + M4 * qh4 * hd4);
             expect_close(got_f, exp_d, 0.0, 3e-3,
                          std::string("qsa_dequant_kv_to_f16 ") + dtype_name(kv_dt));
-        }
+            if (hd4 == 256) {
+                check(cuda_ops::qsa_try_cells(cache, d_k_f16.ptr(), d_v_f16.ptr(), d_q.ptr<float>(),
+                    d_topk.ptr<int32_t>(), d_out_paged.ptr<float>(), M4, qh4, kvh4, hd4, tk4, sp4,
+                    0.0625f, qh4 * hd4, ctx.stream()), "Packed QSA path rejected");
+                const auto packed = ctx.download(d_out_paged);
+                check(std::memcmp(packed.data<float>(), got_flat.data<float>(), got_f.size() * sizeof(float)) == 0,
+                      "QSA transposed MMA differs from flat FP16");
+            }
+        };
+        check_dequant(DType::K4V4, 16, 128);
+        check_dequant(DType::TQ3, 16, 128);
+        check_dequant(DType::K4V4, 64, 256);
     }
     std::cout << "  [PASS] QSA pooling + shared indexer Top-K + sparse GQA (contiguous F32 and paged F16)\n";
     std::cout << "Qwen4Exp ops differential tests passed.\n";

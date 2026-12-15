@@ -2,9 +2,55 @@
 
 #include "test_support.h"
 #include "../src/models/gdn_replay_records.h"
+#include "../src/models/cuda_draft_commit.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace fusionrt::test {
+
+inline void test_draft_commit_order(CudaContext& ctx) {
+    if (!ctx.aux_stream()) return;
+    auto& arena = ctx.scratch_arena();
+    auto rewind = arena.scoped_rewind();
+    auto src = cuda_scratch(ctx, {16384}, DType::I32);
+    auto dst = cuda_scratch(ctx, {16384}, DType::I32);
+    auto frame = cuda_scratch(ctx, {1024}, DType::I32);
+    const auto used = arena.used();
+    const auto base = arena.base();
+    CudaGraphExec graph;
+    graph.capture(ctx.stream(), [&] {
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst.ptr(), src.ptr(), src.nbytes(),
+                                           cudaMemcpyDeviceToDevice, ctx.stream()));
+    });
+    int calls = 0;
+    DraftCommit commit{frame.nbytes(), [&] {
+        ++calls;
+        auto* scratch = arena.alloc(frame.nbytes());
+        if (scratch != frame.ptr()) throw std::runtime_error("Draft replay scratch aliased graph storage");
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(scratch, 0, frame.nbytes(), ctx.stream()));
+    }};
+    for (int i = 1; i <= 8; ++i) {
+        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(src.ptr(), i, src.nbytes(), ctx.stream()));
+        run_draft_graph(ctx, graph, frame, &commit);
+        if (calls != i || arena.used() != used || arena.base() != base ||
+            cudaStreamQuery(ctx.aux_stream()) != cudaSuccess)
+            throw std::runtime_error("Draft replay did not join or restore scratch");
+        const auto copy = ctx.download(dst);
+        for (auto byte : copy.bytes())
+            if (static_cast<int>(byte) != i) throw std::runtime_error("Stale draft graph input");
+    }
+    ++commit.scratch_bytes;
+    run_draft_graph(ctx, graph, frame, &commit);
+    if (calls != 8) throw std::runtime_error("Draft overlap exceeded retired frame");
+    struct ReplayError {};
+    commit = {frame.nbytes(), [] { throw ReplayError{}; }};
+    try {
+        run_draft_graph(ctx, graph, frame, &commit);
+        throw std::runtime_error("Draft replay failure lost");
+    } catch (const ReplayError&) {
+        if (arena.used() != used || arena.base() != base || cudaStreamQuery(ctx.aux_stream()) != cudaSuccess)
+            throw std::runtime_error("Draft replay failure left live work");
+    }
+}
 
 inline void test_gdn_replay_bf16(CudaContext& ctx) {
     constexpr int W = 4, nk = 1, nv = 2, dk = 32, dv = 32;
@@ -80,6 +126,7 @@ inline void test_gdn_replay_bf16(CudaContext& ctx) {
 // ReplaySSM differential: read-only width-W verify + ordered fold of a random
 // committed prefix m in [0, W] against the production per-token decode baseline.
 void test_gdn_replay(CudaContext& ctx) {
+    test_draft_commit_order(ctx);
     std::cout << "Testing ReplaySSM verify records and ordered fold...\n";
     std::mt19937_64 rng(20260207);
     struct Cfg { int nk, nv, dk, dv; bool tiled; };

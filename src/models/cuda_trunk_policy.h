@@ -12,6 +12,7 @@ class CudaModelWeights;
 class CudaSessionManager;
 struct GdnReplay;
 struct DraftObservation;
+class CudaPromptGroup;
 struct CudaTrunkReplay;
 
 // Layered trunks own their graph segments and expose the width of the residual
@@ -34,6 +35,7 @@ struct CudaTrunkReplayDeleter {
 using CudaTrunkReplayPtr = std::unique_ptr<CudaTrunkReplay, CudaTrunkReplayDeleter>;
 
 CudaTrunkReplayPtr make_layered_trunk_replay(CudaContext&, const CudaModelWeights&, int rows);
+size_t layered_fold_workspace(const CudaModelWeights&, const CudaSessionManager&, int rows);
 void fold_layered_trunk_replay(CudaContext&, const CudaModelWeights&, CudaSessionManager&,
                                const CudaTrunkReplay&, int columns);
 bool layered_trunk_graph_ready(CudaSessionManager&, int rows);
@@ -46,7 +48,7 @@ void execute_layered_trunk(CudaContext&, const CudaModelWeights&, CudaSessionMan
     bool use_graph, bool reuse_embedding_scratch = false,
     const int* pos_dev = nullptr, const int* kv_len_dev = nullptr, int sam_graph_kv_end = 0,
     const int32_t* mrope_positions = nullptr, int rope_offset = 0,
-    const DraftObservation* observation = nullptr);
+    const DraftObservation* observation = nullptr, CudaPromptGroup* group = nullptr);
 
 void append_layered_draft_kv(CudaContext&, const CudaModelWeights&, CudaSessionManager&,
     const Tensor& ids, const float* seed, int position, int rows, bool zero_first,

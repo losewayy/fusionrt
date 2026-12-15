@@ -844,6 +844,19 @@ inline double cold_expert_staging_ns(const CostHardware& hw, size_t expert_bytes
            bytes / hw.hbm_bw_gbps + gpu_flops / (1000 * hw.int8_tc_tflops);
 }
 
+// Bound an admission batch by the time to transfer one pinned slot. Reading
+// and packing the mapped source also costs host bandwidth. Missing calibration
+// leaves the original sparse admission cadence in control.
+inline int moe_rotation_budget(const CostHardware& hw, size_t slot_bytes, size_t expert_bytes,
+                               int eligible_slots) noexcept {
+    if (eligible_slots <= 0 || !expert_bytes || expert_bytes > slot_bytes ||
+        !(hw.pcie_h2d_gbps > 0.0) || !(hw.cpu_q4_gemv_gbps > 0.0)) return 0;
+    const double cost = cold_expert_staging_ns(hw, expert_bytes, 0.0);
+    const double interval = static_cast<double>(slot_bytes) / hw.pcie_h2d_gbps;
+    if (!(cost > 0.0) || !std::isfinite(cost) || !std::isfinite(interval)) return 0;
+    return static_cast<int>(std::min<double>(eligible_slots, interval / cost));
+}
+
 inline ColdExpertPath select_cold_expert_path_by_time(const CostHardware& hw, size_t expert_bytes, double cpu_ns) {
     if (!expert_bytes || !(cpu_ns > 0) || hw.pcie_h2d_gbps <= 0 || hw.hbm_bw_gbps <= 0)
         return ColdExpertPath::CpuInPlace;

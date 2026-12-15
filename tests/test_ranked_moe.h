@@ -69,7 +69,7 @@ struct Plane {
     const uint8_t* scl(int slot) const { return scales.data() + slot * blocks * 4; }
 };
 
-inline void geometry(CudaContext& ctx, int h, int mid, int k, int count) {
+inline void geometry(CudaContext& ctx, int h, int mid, int k, int count, bool sparse = false) {
     auto& arena = ctx.scratch_arena();
     auto workspace = arena.scoped_rewind();
     const int experts = k + 2;
@@ -86,6 +86,18 @@ inline void geometry(CudaContext& ctx, int h, int mid, int k, int count) {
         ids.data<int32_t>()[i] = (i + i / k) % experts;
         weights.data<float>()[i] = (i % k + 1) / 19.0f;
     }
+    if (sparse) {
+        // Expert j occurs j+1 times. Expert 1 straddles ranks 31/32,
+        // and the last pair of expert 7 includes rank 63.
+        check(k == 8 && count == 8, "Invalid sparse fixture");
+        constexpr int order[] = {2, 3, 4, 0, 1, 5, 6, 7};
+        for (int t = 0; t < count; ++t) {
+            const int rotation = t == 7 ? 0 : t + 3;
+            for (int j = 0; j < k; ++j)
+                ids.data<int32_t>()[t * k + (j + rotation) % k] =
+                    j >= order[t] ? j : (j % 2 ? -1 : experts);
+        }
+    }
     const auto dx = ctx.upload(x, false);
     const auto dg = ctx.upload(gs, false), du = ctx.upload(us, false);
     const auto di = ctx.upload(ids, false), dw = ctx.upload(weights, false);
@@ -98,13 +110,37 @@ inline void geometry(CudaContext& ctx, int h, int mid, int k, int count) {
     auto invalid = op;
     invalid.rows = 9;
     check(!invalid.supported(bytes, bytes, bytes), "Unsupported verification window accepted");
-    auto* all = op.project(arena, dx.ptr<float>(), ctx.stream());
+    // A separate launch per token never uses pairing. Compare each rank
+    // directly, even on machines without the mapped CPU kernels.
     std::vector<float> reference(static_cast<size_t>(count) * k * h);
-    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(reference.data(), all, reference.size() * sizeof(float),
-                                        cudaMemcpyDeviceToHost, ctx.stream()));
+    auto single = op;
+    single.rows = 1;
+    for (int t = 0; t < count; ++t) {
+        auto token = arena.scoped_rewind();
+        single.ids = op.ids + t * k;
+        single.weights = op.weights + t * k;
+        auto* row = single.project(arena, dx.ptr<float>() + t * h, ctx.stream());
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(reference.data() + t * k * h, row, k * h * sizeof(float),
+                                            cudaMemcpyDeviceToHost, ctx.stream()));
+    }
     ctx.synchronize();
+    const auto valid = [&](int r) {
+        const int id = ids.data<int32_t>()[r];
+        return id >= 0 && id < experts;
+    };
+    for (int r = 0; r < count * k; ++r)
+        if (!valid(r)) std::fill_n(reference.data() + r * h, h, 0.0f);
     check(std::all_of(reference.begin(), reference.end(), [](float v){ return std::isfinite(v); }) &&
           std::any_of(reference.begin(), reference.end(), [](float v){ return v != 0.0f; }), "Invalid expert output");
+
+    auto* all = op.project(arena, dx.ptr<float>(), ctx.stream());
+    std::vector<float> actual(reference.size());
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(actual.data(), all, actual.size() * sizeof(float),
+                                        cudaMemcpyDeviceToHost, ctx.stream()));
+    ctx.synchronize();
+    for (int r = 0; r < count * k; ++r)
+        if (valid(r)) check(std::memcmp(reference.data() + r * h, actual.data() + r * h, h * sizeof(float)) == 0,
+                            "Batched expert projection differs from single row");
 
     const auto gate = cpu_moe_ranked_gate_up(CpuMoeMode::ParallelQ8_1);
     const auto down = cpu_moe_mapped_nvfp4_down_chunk(CpuMoeMode::ParallelQ8_1);
@@ -112,6 +148,7 @@ inline void geometry(CudaContext& ctx, int h, int mid, int k, int count) {
         std::vector<CpuQ8Small> packed_x(h / 32), packed_y(mid / 32);
         std::vector<float> y(mid), z(h);
         for (int r = 0; r < k * count; ++r) {
+            if (!valid(r)) continue;
             const int expert = ids.data<int32_t>()[r];
             const int slot = slots.data<int32_t>()[expert];
             quantize(x.data<float>() + r / k * h, h, packed_x.data());
@@ -173,6 +210,7 @@ inline void run(CudaContext& ctx) {
     geometry(ctx, 192, 64, 3, 1);
     geometry(ctx, 256, 192, 3, 5);
     geometry(ctx, 512, 256, 8, 8);
+    geometry(ctx, 320, 192, 8, 8, true);
 }
 
 }  // namespace fusionrt::test::ranked_detail

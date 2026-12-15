@@ -4,6 +4,7 @@
 #include "../src/io/ssd_pager.h"
 #include "../src/models/expert_store.h"
 #include "../src/models/model_loader.h"
+#include "../src/models/mapped_expert_batch.h"
 #include "fusionrt/safetensors.h"
 #include "fusionrt/weight_codec.h"
 
@@ -72,6 +73,32 @@ inline float e4m3(uint8_t encoded) {
 }  // namespace nvfp4_loader_detail
 
 inline void test_nvfp4_safetensors_loader() {
+    {
+        using nvfp4_loader_detail::check;
+        CpuWorkers team(2);
+        model_io::MappedExpertBatch batch(&team);
+        int visits[4]{};
+        std::vector<int> fallback;
+        for (int i = 0; i < 4; ++i) {
+            batch.load(true, [&, i](CpuWorkers* inner) {
+                check(inner == nullptr, "bank mapping must not reenter its worker team");
+                ++visits[i];
+                return i % 2 == 0;
+            }, [&, i] { fallback.push_back(i); });
+        }
+        batch.finish();
+        for (int n : visits) check(n == 1, "each mapped bank should be visited once");
+        check(fallback == std::vector<int>({1, 3}), "materialize only missing banks in layer order");
+        batch.load(false, [&](CpuWorkers* inner) { return inner == &team; }, [&] { fallback.push_back(4); });
+        check(fallback.size() == 2, "unbatched layer must retain its worker team");
+        for (int i = 0; i < 2; ++i)
+            batch.load(true, [i](CpuWorkers*) -> bool { throw std::runtime_error(std::to_string(i)); },
+                       [&] { fallback.push_back(5); });
+        bool rejected = false;
+        try { batch.finish(); }
+        catch (const std::runtime_error& e) { rejected = std::string(e.what()) == "0"; }
+        check(rejected && fallback.size() == 2, "invalid scale must report the first failing layer");
+    }
     using namespace nvfp4_loader_detail;
     using model_io::TensorAccessClass;
 
@@ -414,6 +441,27 @@ inline void test_nvfp4_safetensors_loader() {
                       "short mapped prefill pipelines whole expert tiles");
                 check(std::memcmp(striped.data(), pipelined.data(), striped.size() * sizeof(float)) == 0,
                       "pipelined mapped prefill preserves the striped reference bit for bit");
+                if (direct.rows) {
+                    constexpr int tile_rows = 8;
+                    static_assert(tail_rows % tile_rows == 0);
+                    std::vector<float> wide(tail_rows * top_k * hidden, -123.f);
+                    auto tiled = wide;
+                    CpuMoeWorkspace work;
+                    const auto project = [&](int first, int count, std::vector<float>& out) {
+                        const auto offset = static_cast<size_t>(first) * top_k;
+                        auto ranks = std::span<float>(out).subspan(offset * hidden,
+                            static_cast<size_t>(count) * top_k * hidden);
+                        return cpu_moe_accumulate_layer(&workers, work, bank.plane(0), bank.plane(1), bank.plane(2),
+                            tail_routes.data() + offset, tail_weights.data() + offset, 1, 0, count, top_k,
+                            tail_input.data() + static_cast<size_t>(first) * hidden, nullptr, CpuMoeMode::ParallelQ8_1,
+                            true, scale, scale, residents, nullptr, nullptr, {}, nullptr, direct, ranks);
+                    };
+                    check(project(0, tail_rows, wide) == cold_routes, "grouped ranks preserve all cold routes");
+                    for (int first = 0; first < tail_rows; first += tile_rows)
+                        check(project(first, tile_rows, tiled) == tile_rows * 2, "unexpected per-tile cold count");
+                    check(std::memcmp(wide.data(), tiled.data(), wide.size() * sizeof(float)) == 0,
+                          "grouped mapped rank projections differ from independent short tiles");
+                }
             }
         }
     }

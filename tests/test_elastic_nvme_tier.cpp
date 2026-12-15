@@ -117,6 +117,12 @@ static void test_elastic_host_memory_reclaim() {
         CHECK(elastic_host::working_set_limit_bytes(bad) == 0);
     CHECK(elastic_host::trim_registered_working_set(0).sampled_windows == 0);
     // Zero means no targeted scan: either no pressure, or defer to full recovery.
+    CHECK(elastic_host::retired_value_slots(120, 20, 10, 10, 4) == 0);
+    CHECK(elastic_host::retired_value_slots(119, 20, 10, 10, 4) == 1);
+    CHECK(elastic_host::retired_value_slots(91, 20, 10, 10, 4) == 3);
+    CHECK(elastic_host::retired_value_slots(9, 20, 10, 10, 4) == 4);
+    CHECK(elastic_host::retired_value_slots(9, 20, 10, 0, 4) == 0);
+    CHECK(elastic_host::retired_value_slots(9, 20, 10, 10, 0) == 0);
     CHECK(elastic_host::prefill_trim_target(0, 50, 100) == 0);
     CHECK(elastic_host::prefill_trim_target(50, 50, 100) == 0);
     CHECK(elastic_host::prefill_trim_target(60, 50, 100) == 0);

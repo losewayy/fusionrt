@@ -4,6 +4,7 @@
 #include "draft_provider.h"
 #include "cuda_dispatch.h"
 #include "cuda_moe_pool.h"
+#include "cuda_prompt_group.h"
 #include "cuda_ple_upload.h"
 #include "cuda_ir.h"
 #include "cuda_profile.h"
@@ -21,6 +22,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <utility>
@@ -632,15 +634,19 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
             if (dequant_f16 && f16_plane_bytes * 2 + (8ULL << 20) <= avail_scratch) {
                 auto k_f16 = cuda_scratch(ctx, {total_kv_toks, nkv, hd}, DType::F16);
                 auto v_f16 = cuda_scratch(ctx, {total_kv_toks, nkv, hd}, DType::F16);
-                cuda_ops::qsa_dequant_kv_to_f16(kv_state, k_f16.ptr(), v_f16.ptr(), total_kv_toks, nkv, hd, stream);
-                CudaKvView flat_f16{};
-                flat_f16.dtype = DType::F16;
-                cuda_ops::qsa_sparse_gqa_f32(
-                    q_p, reinterpret_cast<const float*>(k_f16.ptr()), reinterpret_cast<const float*>(v_f16.ptr()),
-                    flat_f16, topk_blocks.ptr<int32_t>(),
-                    attn_raw.ptr<float>(), M, nq, nkv, hd, q4.qsa_top_k, start_pos, scale, stream,
-                    split_floats > 0 ? split_scratch.ptr<float>() : nullptr, split_floats,
-                    nullptr, q_stride);
+                if (!cuda_ops::qsa_try_cells(kv_state, k_f16.ptr(), v_f16.ptr(), q_p,
+                                             topk_blocks.ptr<int32_t>(), attn_raw.ptr<float>(),
+                                             M, nq, nkv, hd, q4.qsa_top_k, start_pos, scale, q_stride, stream)) {
+                    cuda_ops::qsa_dequant_kv_to_f16(kv_state, k_f16.ptr(), v_f16.ptr(), total_kv_toks, nkv, hd, stream);
+                    CudaKvView flat_f16{};
+                    flat_f16.dtype = DType::F16;
+                    cuda_ops::qsa_sparse_gqa_f32(
+                        q_p, reinterpret_cast<const float*>(k_f16.ptr()), reinterpret_cast<const float*>(v_f16.ptr()),
+                        flat_f16, topk_blocks.ptr<int32_t>(),
+                        attn_raw.ptr<float>(), M, nq, nkv, hd, q4.qsa_top_k, start_pos, scale, stream,
+                        split_floats > 0 ? split_scratch.ptr<float>() : nullptr, split_floats,
+                        nullptr, q_stride);
+                }
             } else {
                 cuda_ops::qsa_sparse_gqa_f32(
                     q_p + static_cast<size_t>(dense_rows) * q_stride, nullptr, nullptr, kv_state,
@@ -772,6 +778,7 @@ void Qwen4ExpReplay::fold(CudaContext& ctx, const CudaModelWeights& weights,
     const auto& q4w = weights.qwen4exp();
     const int hc_dim = q4.residual_streams * cfg.dense.hidden_size;
     if (ple_norm_record.data && state.ple_conv_state.data) {
+        auto rewind = ctx.scratch_arena().scoped_rewind();
         const int hist = (q4.ple_conv_kernel - 1) * q4.ple_ngram_size;
         advance_ple_conv_state(ctx, state.ple_conv_state, ple_norm_record.ptr<float>(), columns, hc_dim, hist);
     }
@@ -808,7 +815,7 @@ void execute_qwen4exp_trunk_cuda(
     const int* pos_dev, const int* kv_len_dev,
     const CudaSessionManager* verify_sessions, int verify_kv_end,
     const int32_t* mrope_positions, int rope_offset,
-    const DraftObservation* draft_observation) {
+    const DraftObservation* draft_observation, CudaPromptGroup* group) {
     const qwen4_prefill::ScopedPromptMath canonical(!verify && !q4_replay && M >= 2 && qwen4_prefill::enabled());
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
@@ -851,7 +858,19 @@ void execute_qwen4exp_trunk_cuda(
     auto ensure_ev = [](cudaEvent_t& ev) {
         if (!ev) FUSIONRT_CUDA_CHECK(cudaEventCreate(&ev));
     };
+    // Speculative rows are immutable until verify returns. Keep the same
+    // n-gram arithmetic and the same pinned slot, but allow independent
+    // layers to run before the first PLE consumer. A std::async future
+    // joins on unwind; only the host thread ever calls CUDA APIs.
+    std::future<void> lookup;
+    float* ple_src = nullptr;
+    size_t ple_count = 0;
+    int first_ple = 0;
     Tensor ple_emb;
+    auto finish_lookup = [&]() {
+        if (lookup.valid()) lookup.get();
+        q4w.ple_upload->upload(ple_emb.ptr<float>(), ple_count, stream);
+    };
     if (q4.has_ple() && q4w.ple_table) {
         if (static_cast<int>(host_tokens.size()) < M) {
             throw std::invalid_argument("Qwen4Exp PLE lookup requires host token IDs");
@@ -863,7 +882,21 @@ void execute_qwen4exp_trunk_cuda(
         std::vector<int32_t> chunk_history;
         auto history = std::span<const int32_t>(q4_state.ple_prev_tokens);
         ple_emb = cuda_scratch(ctx, {M, ple_in_dim});
-        for (int row = 0; row < M;) {
+        if (draft_observation && verify && q4_replay && M > 1 && M <= chunk_limit && use_graph &&
+            pos_dev && kv_len_dev && !group && !pp.on && !layer_trace && !ctx.moe_route_trace &&
+            !mrope_positions && !rope_offset && !weights.streams_weights()) {
+            while (first_ple < cfg.num_layers && !q4w.layers[static_cast<size_t>(first_ple)].has_ple)
+                ++first_ple;
+        }
+        if (first_ple > 0 && first_ple < cfg.num_layers) {
+            ple_src = upload.acquire();
+            ple_count = static_cast<size_t>(M) * ple_in_dim;
+            lookup = upload.start_lookup(ple_count,
+                [table = q4w.ple_table, tokens, history](float* dst) {
+                    table->lookup_tokens(tokens, history, dst);
+                });
+        }
+        for (int row = 0; !ple_src && row < M;) {
             const int count = std::min(chunk_limit, M - row);
             const auto chunk = tokens.subspan(static_cast<size_t>(row), static_cast<size_t>(count));
             const auto t_ple0 = (step_prof || pp.on) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -910,7 +943,8 @@ void execute_qwen4exp_trunk_cuda(
     // 2. Expand input embeddings [M, H] -> res_hc [M, hc, H]
     // Alias res_hc directly to nextn_out during prefill so M=4096 fits inside 384 MiB Arena
     // without duplicating the 128 MiB [M, hc*H] residual buffer.
-    const int sub_cap = (!verify && !q4_replay && !gdn_replay) ? std::min(M, kMoePrefillLayerTileRows) : M;
+    const int sub_cap = group ? CudaPromptGroup::tile :
+        (!verify && !q4_replay && !gdn_replay) ? std::min(M, kMoePrefillLayerTileRows) : M;
     const bool tiled_moe = reuse_embedding_scratch && M > kMoePrefillUntiledRows;
     const bool alias_nextn = nextn_out != nullptr && !verify;
     auto res_hc = alias_nextn
@@ -927,7 +961,7 @@ void execute_qwen4exp_trunk_cuda(
     const auto& moe_layers = weights.moe_layers();
     const int route_pos = ctx.moe_route_trace && ctx.moe_route_trace->enabled_for(&moe_layers) ? start_pos : -1;
 
-    const bool async_moe_ready = (M >= 1 && M <= cuda_ops::kMoeAsyncMaxM && !layer_trace && !ctx.moe_route_trace) && [&]() {
+    const bool async_moe_ready = !group && (M >= 1 && M <= cuda_ops::kMoeAsyncMaxM && !layer_trace && !ctx.moe_route_trace) && [&]() {
         if (!ctx.cpu_moe_q8()) return false;
         for (const auto& ml : moe_layers) {
             if (ml.cfg.gpu_resident_experts >= ml.cfg.num_experts) continue;
@@ -958,7 +992,7 @@ void execute_qwen4exp_trunk_cuda(
     // DFlash receives device positions only for reusable verification widths.
     // Avoid capturing one-off tail graphs on memory-constrained devices.
     const bool graph_m_ok = draft_observation ? (verify && pos_dev && kv_len_dev) : (M == 1 || M == 8 || (M >= 2 && M <= 4));
-    const bool can_graph = use_graph && !weights.streams_weights() && !mrope_positions && !rope_offset && !pending_mrope &&
+    const bool can_graph = !group && use_graph && !weights.streams_weights() && !mrope_positions && !rope_offset && !pending_mrope &&
         graph_m_ok && !layer_trace && !ctx.moe_route_trace && !step_prof &&
         (!draft_observation || draft_observation->skip_rows == 0);
     const bool m8_qsa_sparse_all = [&]() {
@@ -1008,6 +1042,7 @@ void execute_qwen4exp_trunk_cuda(
         }
     }
     Qwen4ExpGraphCache* gc = nullptr;
+    const bool defer_lookup = ple_src && can_graph && qsa_in_graph && async_moe_ready && cfg.num_layers > 0;
     if (can_graph) {
         auto& slot = q4_state.graph_caches[static_cast<size_t>(M)];
         if (!slot) slot = std::make_shared<Qwen4ExpGraphCache>();
@@ -1016,6 +1051,7 @@ void execute_qwen4exp_trunk_cuda(
             Qwen4ExpGraphCache::Key key;
             key.tok_embd = tok_embd_in.ptr();
             key.ple_emb = ple_emb.data ? ple_emb.ptr() : nullptr;
+            key.ple_source = defer_lookup ? ple_src : nullptr;
             key.res_hc = res_hc.ptr();
             key.mixed = mixed.ptr();
             key.block_out = block_out.ptr();
@@ -1136,6 +1172,7 @@ void execute_qwen4exp_trunk_cuda(
                                             cudaMemcpyDeviceToDevice, stream));
     };
 
+    if (ple_src && (!defer_lookup || !defer_post_moe)) finish_lookup();
     if (defer_post_moe && gc->key.moe_fused) {
         auto emit_pre_attn = [&](int il) {
             const auto& q4l = q4w.layers[static_cast<size_t>(il)];
@@ -1168,8 +1205,18 @@ void execute_qwen4exp_trunk_cuda(
         if (gc->key.qsa_in_graph) {
             auto& seg_slot = (!gc->capture_failed && !gc->fused_segments.empty())
                 ? gc->fused_segments[0] : fallback_slot;
-            run_segment(seg_slot, [&]() {
+            const auto emit_verify = [&]() {
+                bool loaded = false;
                 for (int il = 0; il < cfg.num_layers; ++il) {
+                    if (defer_lookup && !loaded && q4w.layers[static_cast<size_t>(il)].has_ple) {
+                        if (gc->capture_failed) {
+                            // Capture was discarded, no host node will run.
+                            finish_lookup();
+                        } else {
+                            q4w.ple_upload->enqueue_lookup(ple_emb.ptr<float>(), ple_count, stream);
+                        }
+                        loaded = true;
+                    }
                     emit_pre_attn(il);
                     const auto& q4l = q4w.layers[static_cast<size_t>(il)];
                     if (q4l.kind == 1) {
@@ -1183,8 +1230,18 @@ void execute_qwen4exp_trunk_cuda(
                     emit_post_attn_moe(il);
                 }
                 run_tail();
-            });
-            ctx.submit_moe_gpu_work();
+            };
+            try {
+                run_segment(seg_slot, emit_verify);
+                if (defer_lookup && !gc->capture_failed) q4w.ple_upload->record_upload(stream);
+                ctx.submit_moe_gpu_work();
+                if (lookup.valid()) lookup.get();
+            } catch (...) {
+                // A partially enqueued graph may retain the slot even if the
+                // post-launch fence failed. Drain before transfers resume.
+                if (defer_lookup) (void)cudaStreamSynchronize(stream);
+                throw;
+            }
             return;
         }
         std::vector<int> qsa_layers;
@@ -1410,6 +1467,10 @@ void execute_qwen4exp_trunk_cuda(
         }
         pp_run(pp.moe_ms, [&]() {
             const auto& moe = moe_layers[static_cast<size_t>(q4l.moe_index)];
+            if (group) {
+                group->forward(ctx, moe, mixed);
+                return;
+            }
             if (!tiled_moe) {
                 Tensor moe_io = (M == 1) ? mixed.view({H}) : mixed;
                 moe.forward_prefill_cuda(ctx, moe_io, M, use_fused, q4l.moe_index, route_pos, true);
@@ -1709,6 +1770,18 @@ CudaTrunkReplayPtr make_layered_trunk_replay(CudaContext& ctx, const CudaModelWe
     return CudaTrunkReplayPtr(new CudaTrunkReplay{{ctx, weights, rows}});
 }
 
+size_t layered_fold_workspace(const CudaModelWeights& weights, const CudaSessionManager& sessions, int rows) {
+    // One temporary at a time: PLE history shift or a QSA tail plus new keys.
+    const auto& history = sessions.qwen4exp_state().ple_conv_state;
+    const auto& q = weights.config().qwen4exp;
+    int block = q.qsa_block_tokens;
+    for (const auto& layer : weights.qwen4exp().layers)
+        block = std::max(block, layer.qsa_compress_ratio);
+    const size_t keys = (static_cast<size_t>(std::max(0, block)) + static_cast<size_t>(rows)) *
+                        static_cast<size_t>(std::max(0, q.indexer_key_length)) * sizeof(float);
+    return std::max(keys, history.data ? history.nbytes() : size_t{0});
+}
+
 void fold_layered_trunk_replay(CudaContext& ctx, const CudaModelWeights& weights, CudaSessionManager& sessions,
                                const CudaTrunkReplay& replay, int columns) {
     replay.records.fold(ctx, weights, sessions.qwen4exp_state(), columns);
@@ -1730,12 +1803,12 @@ void execute_layered_trunk(CudaContext& ctx, const CudaModelWeights& weights, Cu
     int rows, int start_pos, bool fused, bool compute_logits, bool all_logits,
     bool verify, float* draft_seed, GdnReplay* gdn, CudaTrunkReplay* replay, LayerTrace* trace,
     bool use_graph, bool reuse_embedding_scratch, const int* pos_dev, const int* kv_len_dev, int sam_graph_kv_end,
-    const int32_t* mrope_positions, int rope_offset, const DraftObservation* observation) {
+    const int32_t* mrope_positions, int rope_offset, const DraftObservation* observation, CudaPromptGroup* group) {
     execute_qwen4exp_trunk_cuda(ctx, weights, sessions.qwen4exp_state(), sessions.kv(), sessions.gdn(),
         embeddings, host_tokens, logits, rows, start_pos, fused, compute_logits, all_logits, verify,
         draft_seed, gdn, replay ? &replay->records : nullptr, trace, use_graph, reuse_embedding_scratch,
         pos_dev, kv_len_dev, sam_graph_kv_end > 0 ? &sessions : nullptr, sam_graph_kv_end,
-        mrope_positions, rope_offset, observation);
+        mrope_positions, rope_offset, observation, group);
     auto& state = sessions.qwen4exp_state();
     if (!verify) state.committed_tokens = start_pos + rows;
     state.rope_offset = rope_offset;

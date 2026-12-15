@@ -2,6 +2,7 @@
 #include "../cuda/qwen4_prefill_policy.h"
 #include "cuda_profile.h"
 #include "cuda_moe_pool.h"
+#include "cuda_prompt_group.h"
 #include "cuda_ranked_moe.h"
 #include "cuda_moe_prefetch.h"
 #include "cuda_moe_prefill.h"
@@ -284,7 +285,7 @@ void dispatch_q8_1_decode_rows(CudaContext& ctx, const void* q8, const Tensor& w
     const auto gemv = decode_gemv(w.dtype);
     if (!gemv) throw std::invalid_argument("Weight does not support Q8_1 decode");
     const auto geometry = ctx.preferred_gemv_geometry();
-    bool batched = false;
+    bool batched = false, used_mma = false;
     if (M > 1) {
         if (w.dtype == DType::Q5_KA) {
             cuda_ops::gemv_batched_q5_ka_q8_1(q8, w.ptr(), y, M, N, K, ctx.stream(), geometry);
@@ -292,7 +293,7 @@ void dispatch_q8_1_decode_rows(CudaContext& ctx, const void* q8, const Tensor& w
         } else if (!(w.dtype == DType::Q6_K && N >= 100000 && K >= 4096)) {
             // Large Q6_K heads can use a different scalar streaming reduction.
             batched = cuda_ops::gemv_batched_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(),
-                                                  {geometry.warps, 1}, false);
+                                                  {geometry.warps, 1}, false, used_mma);
         }
     }
     if (!batched) {
@@ -302,7 +303,7 @@ void dispatch_q8_1_decode_rows(CudaContext& ctx, const void* q8, const Tensor& w
                  N, K, ctx.stream(), geometry);
     }
     if (observed && batched) observed->batched = true;
-    CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
+    CudaLinearObservation::record(observed, used_mma ? CudaLinearExecution::Int8Tensor : CudaLinearExecution::Dp4a);
 }
 
 bool dispatch_shared_q8_1_linears(CudaContext& ctx, const float* x, int M, int K,
@@ -375,7 +376,7 @@ static bool try_q8_1_linear(CudaContext& ctx, const float* x, const float* res_b
     auto mark = arena.mark();
     void* q8 = arena.alloc(static_cast<size_t>(M) * row_nbytes(DType::Q8_1, K));
     cuda_ops::quantize_x_q8_1(x, res_b, norm_w, res_out, q8, M, K, eps, ctx.stream());
-    bool launched = true;
+    bool launched = true, used_mma = false;
     if (gemv) {
 #ifdef FUSIONRT_HAS_NVRTC
         if (!jit || !jit->function || jit->spec.op != cuda_jit::DecodeOp::gemv ||
@@ -389,13 +390,15 @@ static bool try_q8_1_linear(CudaContext& ctx, const float* x, const float* res_b
         if (w.dtype == DType::Q5_KA)
             cuda_ops::gemv_batched_q5_ka_q8_1(q8, w.ptr(), y, M, N, K, ctx.stream(), ctx.preferred_gemv_geometry());
         else launched = cuda_ops::gemv_batched_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(),
-                                                    {ctx.preferred_gemv_geometry().warps, 1}, false);
+                                                    {ctx.preferred_gemv_geometry().warps, 1}, false, used_mma);
     } else {
         dispatch_q8_1_decode_rows(ctx, q8, w, y, M, N, K, observed);
+        arena.reset(mark);
+        return true;
     }
     if (launched && observed) {
         observed->batched = batched;
-        CudaLinearObservation::record(observed, mmq ? CudaLinearExecution::Int8Tensor : CudaLinearExecution::Dp4a);
+        CudaLinearObservation::record(observed, mmq || used_mma ? CudaLinearExecution::Int8Tensor : CudaLinearExecution::Dp4a);
     }
     arena.reset(mark);
     return launched;
@@ -887,6 +890,10 @@ bool supports_grouped_moe(const Tensor& w) {
     return !w.hadamard_block && supports_cuda_mmq_prefill(w.dtype);
 }
 
+}  // namespace
+
+namespace moe_detail {
+
 void route_moe(CudaContext& ctx, const CudaSparseMoELayer& layer, const Tensor& input, Tensor& logits,
                Tensor& indices, Tensor& weights, int rows, float coreset_top_p) {
     const auto stream = ctx.stream();
@@ -942,7 +949,7 @@ void route_moe(CudaContext& ctx, const CudaSparseMoELayer& layer, const Tensor& 
 }
 
 void run_shared_expert(CudaContext& ctx, const CudaSparseMoELayer& layer, const Tensor& input,
-                       Tensor& output, int rows, bool use_fused, bool accumulate, const Tensor* staging = nullptr) {
+                       Tensor& output, int rows, bool use_fused, bool accumulate, const Tensor* staging) {
     auto scratch = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const int H = layer.cfg.hidden_size, width = layer.cfg.shared_intermediate_size;
@@ -1056,7 +1063,11 @@ bool launch_shared_expert_async(CudaContext& ctx, const CudaSparseMoELayer& laye
     return true;
 }
 
-}  // namespace
+}  // namespace moe_detail
+
+using moe_detail::launch_shared_expert_async;
+using moe_detail::route_moe;
+using moe_detail::run_shared_expert;
 
 bool CudaSparseMoELayer::try_prefill_expert_chunk(CudaContext& ctx, Tensor& activations, const Tensor& staging,
                                                  int rows, int row_tile, bool use_fused, int route_pos) const {
