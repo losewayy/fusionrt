@@ -1,7 +1,9 @@
 #include "test_support.h"
+#include "test_agent_reasoning.h"
 #include "test_sam_draft_support.h"
 #include "test_host_budget_and_gdn_bf16.h"
 #include "test_moe_route_heat.h"
+#include "test_vision_workspace.h"
 #include "../src/core/spec_cost.h"
 #include "../src/core/ngram_draft.h"
 #include "../src/models/cuda_ir.h"
@@ -465,6 +467,7 @@ void test_agent_protocols() {
 
 void test_agent_reasoning() {
     using namespace agent;
+    test_native_reasoning();
     auto check = [](bool ok, const char* label) {
         if (!ok) throw std::runtime_error(std::string("Agent reasoning: ") + label);
     };
@@ -624,32 +627,30 @@ void test_agent_reasoning() {
     vocab.push_back("\xC4\xA0");
     vocab.push_back("\xC4\x8A");
     vocab.push_back("\xC4\x8A\xC4\x8A");
-    for (const char* tmpl : {
-        "{{ '<|im_start|><|im_end|>' }}{% if enable_thinking is true %}{{- '<think>\\n' }}{% endif %}",
-        "{{ '<|im_start|><|im_end|>' }}{% if enable_thinking is false %}{{- '<think>\\n\\n</think>\\n\\n' }}{% else %}{{- '<think>\\n' }}{% endif %}"
-    }) {
-        const std::map<std::string, GgufMetaValue> meta{
-            {"general.architecture", std::string("qwen35")},
-            {"tokenizer.ggml.model", std::string("gpt2")},
-            {"tokenizer.ggml.pre", std::string("qwen35")},
-            {"tokenizer.ggml.tokens", vocab},
-            {"tokenizer.ggml.bos_token_id", uint32_t{1}},
-            {"tokenizer.ggml.eos_token_id", uint32_t{2}},
-            {"tokenizer.chat_template", std::string(tmpl)}
-        };
-        std::string err;
-        GgufFile gguf;
-        BpeTokenizer qwen_tok;
-        if (!GgufFile::write_v3(tok_fixture.path, meta, {}, &err) ||
-            !gguf.load(tok_fixture.path, &err) || !qwen_tok.load_from_gguf(gguf))
-            throw std::runtime_error("Qwen3.5 reasoning replay tokenizer fixture failed: " + err);
+    struct ReplayCase {
+        const char *pre, *tmpl, *suffix, *output;
+        bool open;
+    };
+    for (const auto& sample : std::array<ReplayCase, 5>{{
+        {"qwen35", "{% if enable_thinking is true %}{{- '<think>\\n' }}{% endif %}",
+         "<|im_start|>assistant\n<think>\n", "Let me add.\n</think>\n\n4", true},
+        {"qwen35", "{% if enable_thinking is false %}{{- '<think>\\n\\n</think>\\n\\n' }}{% else %}{{- '<think>\\n' }}{% endif %}",
+         "<|im_start|>assistant\n<think>\n", "Let me add.\n</think>\n\n4", true},
+        {"qwen2", "{% if enable_thinking is false %}{{- '<think>\\n\\n</think>\\n\\n' }}{% endif %}",
+         "<|im_start|>assistant\n", "<think>\nLet me add.\n</think>\n\n4", false},
+        {"qwen4", "<|im_start|>assistant\n<think>", "<|im_start|>assistant\n<think>", "Let me add.</think>4", true},
+        {"gemma4", "<|turn>model\n", "<|turn>model\n", "<|channel>thought\nLet me add.\n<channel|>4", false}
+    }}) {
+        const auto tokenizer = reasoning_tokenizer(sample.pre, sample.tmpl);
         const auto turn1_req = parse_request(JsonValue::parse(
-            R"({"messages":[{"role":"user","content":"2+2?"}]})").as_object(), Protocol::chat);
-        const auto turn1_prompt = render_prompt(turn1_req, qwen_tok);
-        check(turn1_prompt.open_thought && turn1_prompt.text.ends_with("<|im_start|>assistant\n<think>\n"),
-              "Qwen3.5/Qwen3.6 templates open <think>\\n on generation");
-        const std::string generated_raw = "Let me add.\n</think>\n\n4";
-        const auto turn1_tokens = qwen_tok.encode(turn1_prompt.text + generated_raw, false);
+            R"({"messages":[{"role":"user","content":"2+2?"}],"enable_thinking":true})").as_object(), Protocol::chat);
+        const auto turn1_prompt = render_prompt(turn1_req, tokenizer);
+        check(turn1_prompt.open_thought == sample.open && turn1_prompt.text.ends_with(sample.suffix),
+              "Template-specific thought prefill");
+        const std::string generated_raw = sample.output;
+        auto turn1_tokens = tokenizer.encode(turn1_prompt.text, false);
+        const auto output_tokens = tokenizer.encode(generated_raw, false);
+        turn1_tokens.insert(turn1_tokens.end(), output_tokens.begin(), output_tokens.end());
 
         for (const auto protocol : {Protocol::chat, Protocol::responses, Protocol::messages}) {
             AgentResponse resp(protocol, "r1", "model", 0, false);
@@ -658,7 +659,7 @@ void test_agent_reasoning() {
                 [&](std::string_view t) { resp.text(t); },
                 [&](ToolCall c) { resp.call(std::move(c)); },
                 [&](std::string_view t) { resp.thought(t); });
-            parser.push(generated_raw);
+            for (const auto c : generated_raw) parser.push(std::string_view(&c, 1));
             parser.finish();
             resp.finish(Finish::stop, 8);
             const auto body = resp.body().as_object();
@@ -683,10 +684,12 @@ void test_agent_reasoning() {
                     JsonObject{{"role", "user"}, {"content", "+3?"}}
                 }}};
             }
+            turn2_obj["enable_thinking"] = true;
             const auto turn2_req = parse_request(turn2_obj, protocol);
-            const auto turn2_prompt = render_prompt(turn2_req, qwen_tok);
-            const auto turn2_tokens = qwen_tok.encode(turn2_prompt.text, false);
-            check(turn2_tokens.size() > turn1_tokens.size() &&
+            const auto turn2_prompt = render_prompt(turn2_req, tokenizer);
+            const auto turn2_tokens = tokenizer.encode(turn2_prompt.text, false);
+            check(turn2_prompt.text.starts_with(turn1_prompt.text + generated_raw) &&
+                  turn2_tokens.size() > turn1_tokens.size() &&
                   std::equal(turn1_tokens.begin(), turn1_tokens.end(), turn2_tokens.begin()),
                   "Turn 2 replayed prompt must match Turn 1 token sequence prefix identically");
         }
@@ -719,17 +722,17 @@ void test_agent_reasoning() {
                    Protocol::chat, ThinkingMode::auto_default, 0, "chat null fields ignored");
         check_mode(chat_json(R"("reasoning_effort":"none")").c_str(), Protocol::chat, ThinkingMode::disabled, 0, "chat effort none");
         check_mode(chat_json(R"("reasoning_effort":"off")").c_str(), Protocol::chat, ThinkingMode::disabled, 0, "chat effort off");
-        check_mode(chat_json(R"("reasoning_effort":"minimal")").c_str(), Protocol::chat, ThinkingMode::enabled, 256, "chat effort minimal");
-        check_mode(chat_json(R"("reasoning_effort":"low")").c_str(), Protocol::chat, ThinkingMode::enabled, 1024, "chat effort low");
-        check_mode(chat_json(R"("reasoning_effort":"medium")").c_str(), Protocol::chat, ThinkingMode::enabled, 4096, "chat effort medium");
-        check_mode(chat_json(R"("reasoning_effort":"high")").c_str(), Protocol::chat, ThinkingMode::enabled, 12288, "chat effort high");
+        check_mode(chat_json(R"("reasoning_effort":"minimal")").c_str(), Protocol::chat, ThinkingMode::enabled, 0, "chat effort minimal");
+        check_mode(chat_json(R"("reasoning_effort":"low")").c_str(), Protocol::chat, ThinkingMode::enabled, 0, "chat effort low");
+        check_mode(chat_json(R"("reasoning_effort":"medium")").c_str(), Protocol::chat, ThinkingMode::enabled, 0, "chat effort medium");
+        check_mode(chat_json(R"("reasoning_effort":"high")").c_str(), Protocol::chat, ThinkingMode::enabled, 0, "chat effort high");
         check_mode(chat_json(R"("reasoning_effort":"xhigh")").c_str(), Protocol::chat, ThinkingMode::enabled, 0, "chat effort xhigh");
         check_mode(chat_json(R"("reasoning_effort":"max")").c_str(), Protocol::chat, ThinkingMode::enabled, 0, "chat effort max");
         check_mode(chat_json(R"("enable_thinking":false)").c_str(), Protocol::chat, ThinkingMode::disabled, 0, "chat enable_thinking false");
         check_mode(chat_json(R"("enable_thinking":true)").c_str(), Protocol::chat, ThinkingMode::enabled, 0, "chat enable_thinking true");
         check_mode(chat_json(R"("chat_template_kwargs":{"enable_thinking":false})").c_str(), Protocol::chat, ThinkingMode::disabled, 0, "chat kwargs false");
         check_mode(chat_json(R"("chat_template_kwargs":{"enable_thinking":true})").c_str(), Protocol::chat, ThinkingMode::enabled, 0, "chat kwargs true");
-        check_mode(chat_json(R"("reasoning":{"effort":"low"})").c_str(), Protocol::chat, ThinkingMode::enabled, 1024, "chat reasoning.effort low");
+        check_mode(chat_json(R"("reasoning":{"effort":"low"})").c_str(), Protocol::chat, ThinkingMode::enabled, 0, "chat reasoning.effort low");
         check_mode(chat_json(R"("reasoning":{"enabled":false})").c_str(), Protocol::chat, ThinkingMode::disabled, 0, "chat reasoning.enabled false");
         check_mode(chat_json(R"("reasoning":{"effort":"high","enabled":false})").c_str(), Protocol::chat, ThinkingMode::disabled, 0, "chat reasoning disable overrides effort");
         check_mode(chat_json(R"("thinking_budget":512)").c_str(), Protocol::chat, ThinkingMode::enabled, 512, "chat thinking_budget");
@@ -742,7 +745,7 @@ void test_agent_reasoning() {
         check_rejected(chat_json(R"("thinking_budget":-1)").c_str(), Protocol::chat, "chat negative budget");
 
         check_mode(R"({"input":"hi","reasoning":{"effort":"medium","summary":"auto"}})",
-                   Protocol::responses, ThinkingMode::enabled, 4096, "responses reasoning effort medium");
+                   Protocol::responses, ThinkingMode::enabled, 0, "responses reasoning effort medium");
         check_mode(R"({"input":"hi","reasoning":{"effort":"none"}})",
                    Protocol::responses, ThinkingMode::disabled, 0, "responses reasoning effort none");
         check_mode(R"({"input":"hi","reasoning":{"budget_tokens":900}})",
@@ -806,8 +809,8 @@ void test_agent_reasoning() {
                 "reasoning_effort":"none"})",
             Protocol::chat);
         const auto qwen_disabled = render_prompt(disabled_req, qwen_tok);
-        check(!qwen_disabled.open_thought && qwen_disabled.text.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n"),
-              "Disabled thinking must close <think>\\n with \\n</think>\\n");
+        check(!qwen_disabled.open_thought && qwen_disabled.text.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+              "Disabled thinking must match the template's empty thought and two newlines");
         AgentResponse disabled_resp(Protocol::chat, "d1", "model", 0, false);
         disabled_resp.start(10);
         ToolParser disabled_parser(disabled_req, qwen_disabled,
@@ -1461,6 +1464,7 @@ void test_stage7b_images_and_protocols() {
 #ifdef FUSIONRT_ENABLE_CUDA
 void test_stage7b_cuda_vision() {
     CudaContext ctx(0, 24, 32);
+    test_vision_workspace(ctx);
     auto& scratch = ctx.scratch_arena();
     std::mt19937_64 rng(712);
     auto compare = [&](const Tensor& result, const std::vector<double>& reference, const char* name) {

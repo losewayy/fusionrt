@@ -38,6 +38,8 @@ ctest --test-dir build --output-on-failure
 
 See [docs/CLI_GUIDE.md](docs/CLI_GUIDE.md) for all flags (`inspect`, `--block-diffusion`, `FUSIONRT_MXFP4_NATIVE=1`).
 
+With the [dashboard assets](webui/README.md#dashboard-without-the-launcher) beside the engine, open `/dashboard` on the serving port to watch requests as they run. `GET /health` advertises the loaded model’s reasoning controls. `GET /v1/telemetry/stream` streams progress for all clients.
+
 ## Benchmarks (RTX 5070 Ti Laptop, 12 GB)
 
 All benchmarks were run single-process on Windows 11 (Ryzen 9 8945HX, 32 GB DDR5-5600, driver 621.47) with **zero prefix cache reuse**.

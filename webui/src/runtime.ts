@@ -14,9 +14,36 @@ export type LaunchConfig = {
   vulkanDevice: number
 }
 
-export const reasoningModes = ['auto', 'none', 'minimal', 'low', 'medium', 'high'] as const
+const reasoningModes = ['auto', 'none', 'minimal', 'off', 'on', 'low', 'medium', 'high', 'xhigh'] as const
 export type Reasoning = (typeof reasoningModes)[number]
 export type Sampling = { temperature?: number; topP?: number; reasoning?: Reasoning }
+
+export type ReasoningCapabilities = {
+  template: string
+  mode: 'effort' | 'toggle' | 'none'
+  efforts: string[]
+  default_effort: string
+  supports_budget: boolean
+}
+
+export function reasoningChoices(health?: Health): Reasoning[] {
+  const profile = health?.reasoning
+  if (!profile || profile.mode === 'none') return []
+  return ['auto', ...reasoningModes.filter((mode) => profile.efforts.includes(mode))]
+}
+
+// Conversations may have saved an older API spelling or a setting from
+// another model. Present the same effective choice the server would use.
+export function reasoningChoice(sampling: Sampling, health?: Health): Reasoning {
+  const value = sampling.reasoning
+  const profile = health?.reasoning
+  if (!value || value === 'auto' || !profile || profile.mode === 'none') return 'auto'
+  if (value === 'off' || value === 'none') return 'off'
+  if (profile.mode === 'toggle') return 'on'
+  if (value === 'minimal') return 'low'
+  if (profile.efforts.includes(value)) return value
+  return reasoningModes.find((mode) => mode === profile.default_effort) ?? 'auto'
+}
 
 export function setReasoning(sampling: Sampling, value: string) {
   const choice = reasoningModes.find((mode) => mode === value)
@@ -50,6 +77,10 @@ export type Placement = {
 export type Health = {
   model: string
   backend: string
+  api_port?: number
+  graph_enabled?: boolean
+  gpu_resident_experts?: number
+  reasoning?: ReasoningCapabilities
   arch?: string
   device?: string
   engine_version?: string

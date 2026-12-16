@@ -200,8 +200,9 @@ __global__ void k_gqa_prefill_tiled(
     const int* image_bounds = nullptr)
 {
     constexpr bool Mixed = std::is_same_v<Cache, uint8_t>;
-    constexpr int BKV = HD == 512 || std::is_same_v<Cache, float> ? 8 : 16, DP = HD / 32;
-    alignas(16) __shared__ float keys[BKV][HD], values[BKV][HD];
+    constexpr int BKV = HD == 512 || std::is_same_v<Cache, float> ? 8 : 16;
+    constexpr int DP = (HD + 31) / 32, Width = DP * 32;
+    alignas(16) __shared__ float keys[BKV][Width], values[BKV][Width];
     extern __shared__ __align__(16) half packed[];
     constexpr int Plane = BKV * HD;
     int stage = 0;
@@ -249,9 +250,20 @@ __global__ void k_gqa_prefill_tiled(
     const bool valid = m < M;
     const float* qr = q + static_cast<int64_t>(min(m, M - 1)) * q_stride + qh * HD;
 
+    // Keep the physical row stride. Only the final partial warp needs
+    // padding; its shared lanes stay zero through every K/V tile.
+    if constexpr (Width != HD) {
+        static_assert(std::is_same_v<Cache, float>);
+        const int col = (DP - 1) * 32 + lane;
+        if (col >= HD) {
+            for (int t = threadIdx.x / 32; t < BKV; t += Warps)
+                keys[t][col] = values[t][col] = 0.f;
+        }
+    }
     float q_reg[DP], o_reg[DP] = {};
     #pragma unroll
-    for (int d = 0; d < DP; ++d) q_reg[d] = qr[d * 32 + lane] * scale;
+    for (int d = 0; d < DP; ++d)
+        q_reg[d] = Width == HD || d * 32 + lane < HD ? qr[d * 32 + lane] * scale : 0.f;
 
     auto load = [&](int bank, int base) {
         auto* sk = packed + bank * 2 * Plane;
@@ -399,7 +411,8 @@ __global__ void k_gqa_prefill_tiled(
         float* dst = out + row * HD;
         const float inv = 1.f / sum;
         #pragma unroll
-        for (int d = 0; d < DP; ++d) dst[d * 32 + lane] = o_reg[d] * inv;
+        for (int d = 0; d < DP; ++d)
+            if (Width == HD || d * 32 + lane < HD) dst[d * 32 + lane] = o_reg[d] * inv;
     }
 }
 
@@ -1032,6 +1045,15 @@ void gqa_prefill_causal_f32(
     auto launch = [&]<typename Cache>() {
         const auto* keys = static_cast<const Cache*>(k_cache);
         const auto* values = static_cast<const Cache*>(v_cache);
+        if constexpr (std::is_same_v<Cache, float>) {
+            if (head_dim == 72 && !causal && !image_bounds && !cache.pages) {
+                const int group = num_q_heads / num_kv_heads;
+                const dim3 grid(static_cast<unsigned>((int64_t{M} * group + 7) / 8), num_kv_heads);
+                k_gqa_prefill_tiled<72, Cache, 8, false, false, false><<<grid, 256, 0, stream>>>(
+                    q, qs, keys, values, out, M, num_q_heads, num_kv_heads, start_pos, scale, cache);
+                return;
+            }
+        }
         if (head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512) {
             const int group = num_q_heads / num_kv_heads;
             const dim3 grid(static_cast<unsigned>((int64_t{M} * group + 7) / 8), num_kv_heads);

@@ -376,7 +376,8 @@ func routes(r *Runner, assets fs.FS, host, origin string, quit func()) http.Hand
 
 	transport := &http.Transport{DisableCompression: true, DialContext: (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
 		IdleConnTimeout: 30 * time.Second, MaxIdleConnsPerHost: 2}
-	for _, path := range []string{"GET /health", "GET /v1/models", "POST /v1/chat/completions", "POST /v1/completions", "POST /v1/responses", "POST /v1/messages"} {
+	for _, path := range []string{"GET /health", "GET /v1/models", "GET /v1/telemetry", "GET /v1/telemetry/stream",
+		"POST /v1/chat/completions", "POST /v1/completions", "POST /v1/responses", "POST /v1/messages"} {
 		mux.HandleFunc(path, func(w http.ResponseWriter, req *http.Request) {
 			upstream := r.upstream()
 			if upstream == "" {

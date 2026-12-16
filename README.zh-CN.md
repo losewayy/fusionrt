@@ -38,6 +38,8 @@ ctest --test-dir build --output-on-failure
 
 完整参数默认值与调度选项见 [命令行与自动调度指南](docs/CLI_GUIDE.md)。
 
+将[仪表盘资源](webui/README.md#dashboard-without-the-launcher)放到引擎程序旁边后，打开服务端口下的 `/dashboard` 即可实时查看各客户端的请求。`GET /health` 返回当前模型的思考档位，`GET /v1/telemetry/stream` 持续推送进度。
+
 ## 实测表现（RTX 5070 Ti Laptop，12 GB）
 
 以下全部数据在 Windows 11（Ryzen 9 8945HX、32 GB DDR5-5600、驱动 621.47）单进程独占显卡、零前缀复用条件下采集。

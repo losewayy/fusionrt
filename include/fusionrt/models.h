@@ -59,6 +59,9 @@ struct GenerationOptions {
     std::shared_ptr<const SamDraftIndex> spec_corpus;
     std::string dflash2_checkpoint;   // Optional HF draft using this target's embedding and head.
     std::optional<bool> adaptive_draft = std::nullopt;  // Opt in for greedy DFlash 2 on partially offloaded MoE.
+    // New prompt rows only. Layer-major execution can report equivalent
+    // rows in the unfinished chunk separately from fully committed rows.
+    std::function<void(int cached, int completed, double partial)> on_prefill_progress;
 };
 
 // Cooperative inference: one prefill chunk or one decode step per call.

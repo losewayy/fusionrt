@@ -1,4 +1,5 @@
 #include "agent.h"
+#include "agent_reasoning.h"
 
 #include <algorithm>
 #include <array>
@@ -11,7 +12,7 @@ namespace {
 
 constexpr std::string_view tool_open = "<tool_call>", tool_close = "</tool_call>";
 constexpr std::string_view think_open = "<think>", think_close = "</think>";
-constexpr std::string_view empty_thought = "<think></think>";
+constexpr std::string_view channel_open = "<|channel>thought\n", channel_close = "<channel|>";
 constexpr std::string_view python_tag = "<|python_tag|>";
 constexpr std::string_view function_open = "<function=", function_close = "</function>";
 constexpr std::string_view parameter_open = "<parameter=", parameter_close = "</parameter>";
@@ -36,11 +37,12 @@ std::string xml_escape(std::string_view value) {
     return result;
 }
 
-std::string xml_value(std::string_view value) {
+std::string xml_value(std::string_view value, bool literal) {
     if (value.starts_with("\r\n")) value.remove_prefix(2);
     else if (value.starts_with('\n')) value.remove_prefix(1);
     if (value.ends_with("\r\n")) value.remove_suffix(2);
     else if (value.ends_with('\n')) value.remove_suffix(1);
+    if (literal) return std::string(value);
     std::string result;
     while (!value.empty()) {
         if (value.front() == '&') {
@@ -142,19 +144,25 @@ void skip_space(std::string_view& raw) {
     raw.remove_prefix(std::min(raw.size(), raw.find_first_not_of(whitespace)));
 }
 
-bool has_inline_think(const Message& msg) {
+std::string_view trim(std::string_view text) {
+    skip_space(text);
+    while (!text.empty() && whitespace.find(text.back()) != whitespace.npos) text.remove_suffix(1);
+    return text;
+}
+
+bool has_inline_think(const Message& msg, bool gemma) {
     std::string combined;
     for (const auto& block : msg.content) {
         if (const auto* text = std::get_if<std::string>(&block)) combined += *text;
     }
     std::string_view sv(combined);
     skip_space(sv);
-    return sv.starts_with(think_open) && sv.find(think_close, think_open.size()) != sv.npos;
+    return (sv.starts_with(think_open) && sv.find(think_close, think_open.size()) != sv.npos) ||
+           (gemma && sv.starts_with(channel_open) && sv.find(channel_close, channel_open.size()) != sv.npos);
 }
 
 bool is_wrapped_think(std::string_view text) {
-    skip_space(text);
-    while (!text.empty() && whitespace.find(text.back()) != whitespace.npos) text.remove_suffix(1);
+    text = trim(text);
     return text.starts_with(think_open) && text.ends_with(think_close) &&
            text.find(think_close, think_open.size()) == text.size() - think_close.size();
 }
@@ -176,15 +184,15 @@ size_t partial_suffix(std::string_view s, std::string_view marker) {
     return 0;
 }
 
-std::string dump_call(const ToolCall& call, ToolSyntax syntax) {
+std::string dump_call(const ToolCall& call, ToolSyntax syntax, bool literal = false) {
     const bool llama = syntax == ToolSyntax::llama_json;
     if (syntax == ToolSyntax::tagged_xml) {
         if (!valid_tag_name(call.name)) throw std::invalid_argument("Invalid XML tool name");
         std::string out = "<tool_call>\n<function=" + call.name + ">\n";
         for (const auto& [key, value] : call.arguments) {
             if (!valid_tag_name(key)) throw std::invalid_argument("Invalid XML tool parameter name");
-            out += "<parameter=" + key + ">\n" + xml_escape(value.is_string() ? value.as_string() : value.dump(0)) +
-                   "\n</parameter>\n";
+            const auto raw = value.is_string() ? value.as_string() : value.dump(0);
+            out += "<parameter=" + key + ">\n" + (literal ? raw : xml_escape(raw)) + "\n</parameter>\n";
         }
         return out + "</function>\n</tool_call>";
     }
@@ -193,7 +201,7 @@ std::string dump_call(const ToolCall& call, ToolSyntax syntax) {
     return llama ? json : "<tool_call>\n" + json + "\n</tool_call>";
 }
 
-std::string tool_instructions(const AgentRequest& req, ToolSyntax syntax) {
+std::string tool_instructions(const AgentRequest& req, ToolSyntax syntax, bool qwen4) {
     const bool llama = syntax == ToolSyntax::llama_json;
     if (req.tools.empty() || req.choice == Choice::none) return {};
     std::string tools;
@@ -211,6 +219,11 @@ std::string tool_instructions(const AgentRequest& req, ToolSyntax syntax) {
     const auto header = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
                         "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n" +
                         tools + "</tools>\n\n";
+    if (qwen4) {
+        return header + "If you choose to call a function, use exactly this format:\n"
+                        "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+                        "{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+    }
     if (syntax == ToolSyntax::tagged_xml) {
         return header + "For each function call, use the following format. Use one parameter tag per argument. "
                         "Write objects and arrays as JSON, and escape literal closing tags in values with &lt;.\n"
@@ -222,6 +235,57 @@ std::string tool_instructions(const AgentRequest& req, ToolSyntax syntax) {
                     "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
 }
 
+std::string qwen4_assistant(const Message& msg) {
+    std::string thought, content, calls;
+    for (const auto& block : msg.content) {
+        if (const auto* t = std::get_if<Thought>(&block)) thought += t->text;
+        else if (const auto* text = std::get_if<std::string>(&block)) content += *text;
+        else if (const auto* call = std::get_if<ToolCall>(&block))
+            calls += dump_call(*call, ToolSyntax::tagged_xml, true);
+        else throw std::invalid_argument("Invalid Qwen4 assistant block");
+    }
+    const auto answer = trim(content);
+    if (answer.starts_with(think_open) && answer.find(think_close) != answer.npos)
+        return std::string(answer) + calls;
+    std::string body(trim(thought));
+    if (!is_wrapped_think(body)) body = "<think>" + body + "</think>";
+    body += answer;
+    return body + calls;
+}
+
+// Qwen4 restores consecutive tool results to the order of the preceding
+// calls. Reorder references before rendering to keep images with their text.
+std::vector<const ToolResult*> qwen4_results(const AgentRequest& req) {
+    std::vector<const ToolResult*> results;
+    std::map<std::string_view, size_t> order;
+    size_t first = 0;
+    auto flush = [&] {
+        if (first == results.size()) return;
+        const auto begin = results.begin() + first;
+        if (std::all_of(begin, results.end(), [&](const auto* r) { return order.contains(r->call_id); })) {
+            std::stable_sort(begin, results.end(), [&](const auto* a, const auto* b) {
+                return order.at(a->call_id) < order.at(b->call_id);
+            });
+        }
+        first = results.size();
+    };
+    for (const auto& msg : req.messages) {
+        if (msg.role == Role::assistant) {
+            flush();
+            order.clear();
+        }
+        for (const auto& block : msg.content) {
+            if (const auto* result = std::get_if<ToolResult>(&block)) results.push_back(result);
+            else {
+                flush();
+                if (const auto* call = std::get_if<ToolCall>(&block)) order.emplace(call->id, order.size());
+            }
+        }
+    }
+    flush();
+    return results;
+}
+
 }  // namespace
 
 AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer,
@@ -230,46 +294,53 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
     const bool llama = format == ChatFormat::llama;
     std::vector<ChatMessage> messages;
     AgentPrompt prompt;
-    std::string system;
-    bool has_system = false;
-    for (const auto& msg : req.messages) {
-        if (msg.role != Role::system) continue;
-        for (const auto& block : msg.content) {
-            if (has_system) system += "\n\n";
-            system += std::get<std::string>(block);
-            has_system = true;
+    const auto reasoning = prepare_reasoning(req, tokenizer, prompt);
+    const bool qwen4 = prompt.reasoning_template == ReasoningTemplate::qwen4;
+    const bool qwen38 = prompt.reasoning_template == ReasoningTemplate::qwen38;
+    const bool gemma = prompt.reasoning_template == ReasoningTemplate::gemma4;
+    const auto tmpl = tokenizer.chat_template();
+    const bool forced_tool = req.choice == Choice::required || req.choice == Choice::named;
+    prompt.tool_syntax = qwen4 || (tmpl.find(function_open) != tmpl.npos && tmpl.find(parameter_close) != tmpl.npos)
+        ? ToolSyntax::tagged_xml : llama ? ToolSyntax::llama_json : ToolSyntax::tagged_json;
+    const auto instructions = tool_instructions(req, prompt.tool_syntax, qwen4);
+    const bool llama_tools_in_user = llama && tmpl.find("tools_in_user_message") != std::string_view::npos;
+    bool has_system = !reasoning.system_instruction.empty();
+    std::string system = gemma ? "" : reasoning.system_instruction;
+    auto append_system = [&](const std::string& text) {
+        if (!system.empty()) system += "\n\n";
+        system += text;
+        has_system = true;
+    };
+    if ((qwen4 || qwen38) && !instructions.empty()) append_system(instructions);
+    if (!qwen4) {
+        for (const auto& msg : req.messages) {
+            if (msg.role != Role::system) continue;
+            for (const auto& block : msg.content) append_system(std::get<std::string>(block));
         }
     }
-    const auto tmpl = tokenizer.chat_template();
-    const auto template_kind = tokenizer.chat_template_kind();
-    const bool qwen4_think_template = format == ChatFormat::chatml && template_kind == ChatTemplateKind::qwen4 &&
-        tokenizer.token_id(think_open) >= 0 && tokenizer.token_id(think_close) >= 0;
-    const bool forced_tool = req.choice == Choice::required || req.choice == Choice::named;
-    const bool thinking_disabled = req.generation.thinking_mode == ThinkingMode::disabled;
-    const bool close_thought = thinking_disabled || req.generation.json || forced_tool;
-    const bool qwen35_think_template = format == ChatFormat::chatml && template_kind == ChatTemplateKind::qwen35 &&
-        (tmpl.find("enable_thinking is true") != tmpl.npos || tmpl.find("'<think>\\n'") != tmpl.npos ||
-         tmpl.find("\"<think>\\n\"") != tmpl.npos);
-    const std::string_view closed_qwen35 = thinking_disabled ? "<think>\n\n</think>\n" : "<think>\n\n</think>\n\n";
-    const auto history_prefill = qwen4_think_template ? empty_thought :
-        qwen35_think_template && close_thought ? closed_qwen35 : std::string_view{};
-    prompt.tool_syntax = tmpl.find(function_open) != tmpl.npos && tmpl.find(parameter_close) != tmpl.npos
-        ? ToolSyntax::tagged_xml : llama ? ToolSyntax::llama_json : ToolSyntax::tagged_json;
-    const auto instructions = tool_instructions(req, prompt.tool_syntax);
-    const bool llama_tools_in_user = llama && tmpl.find("tools_in_user_message") != std::string_view::npos;
-    if (!instructions.empty() && !llama_tools_in_user) {
-        if (!system.empty()) system += "\n\n";
-        system += instructions;
-        has_system = true;
-    }
+    if (!qwen4 && !qwen38 && !instructions.empty() && !llama_tools_in_user) append_system(instructions);
     if (has_system) messages.push_back({"system", std::move(system)});
+    const auto ordered_results = qwen4 ? qwen4_results(req) : std::vector<const ToolResult*>{};
+    size_t result_index = 0;
     bool last_was_result = false;
     for (const auto& msg : req.messages) {
-        if (msg.role == Role::system) continue;
+        if (msg.role == Role::system) {
+            // Qwen4's native effort/tools turn precedes the caller's system turns.
+            if (qwen4) {
+                std::string text;
+                for (const auto& block : msg.content) text += std::get<std::string>(block);
+                messages.push_back({"system", std::move(text)});
+            }
+            continue;
+        }
+        if (qwen4 && msg.role == Role::assistant) {
+            messages.push_back({"assistant", qwen4_assistant(msg)});
+            continue;
+        }
         std::string content;
         std::vector<size_t> image_offsets;
         bool pending = false;
-        const bool skip_thought = msg.role == Role::assistant && has_inline_think(msg);
+        const bool skip_thought = msg.role == Role::assistant && has_inline_think(msg, gemma);
         bool rendered_thought = skip_thought;
         auto add_image = [&](const Image& image) {
             image_offsets.push_back(content.size());
@@ -283,9 +354,9 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
         }
         auto flush = [&] {
             if (!pending) return;
-            if (!history_prefill.empty() && msg.role == Role::assistant && !rendered_thought) {
-                content.insert(0, history_prefill);
-                for (auto& offset : image_offsets) offset += history_prefill.size();
+            if (!reasoning.history_prefix.empty() && msg.role == Role::assistant && !rendered_thought) {
+                content.insert(0, reasoning.history_prefix);
+                for (auto& offset : image_offsets) offset += reasoning.history_prefix.size();
             }
             messages.push_back({msg.role == Role::assistant ? "assistant" : "user", std::move(content),
                                 std::move(image_offsets)});
@@ -311,14 +382,23 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
                     }
                     break;
                 }
-                if (is_wrapped_think(combined_thought)) {
-                    content += combined_thought;
-                    if (qwen4_think_template) next_starts_with_newline = true;
-                } else if (qwen4_think_template) {
-                    content += think_open;
-                    content += combined_thought;
-                    content += think_close;
+                if (gemma) {
+                    std::string_view value = combined_thought;
+                    if (is_wrapped_think(value)) {
+                        value = trim(value);
+                        value.remove_prefix(think_open.size());
+                        value.remove_suffix(think_close.size());
+                    }
+                    if (value.starts_with(channel_open) && value.ends_with(channel_close)) content += value;
+                    else {
+                        content += channel_open;
+                        content += value;
+                        if (!value.ends_with('\n')) content += '\n';
+                        content += channel_close;
+                    }
                     next_starts_with_newline = true;
+                } else if (is_wrapped_think(combined_thought)) {
+                    content += combined_thought;
                 } else {
                     content += think_open;
                     if (!combined_thought.starts_with('\n') && !combined_thought.starts_with("\r\n")) content += '\n';
@@ -340,7 +420,9 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
                 pending = true;
             } else if (const auto* result = std::get_if<ToolResult>(&block)) {
                 flush();
-                ChatMessage reply{llama ? "ipython" : "user", llama ? "\"" : "<tool_response>\n"};
+                if (qwen4) result = ordered_results.at(result_index++);
+                ChatMessage reply{qwen4 ? "tool" : llama ? "ipython" : "user",
+                                  qwen4 ? "" : llama ? "\"" : "<tool_response>\n"};
                 auto append_text = [&](std::string_view text) {
                     if (llama) {
                         const auto quoted = JsonValue(std::string(text)).dump(0);
@@ -358,8 +440,8 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
                     pos = attachment.offset;
                 }
                 append_text(value.substr(pos));
-                reply.content += llama ? "\"" : "\n</tool_response>";
-                if (!llama && last_was_result) {
+                reply.content += qwen4 ? "\n" : llama ? "\"" : "\n</tool_response>";
+                if (!llama && !qwen4 && last_was_result) {
                     auto& previous = messages.back();
                     previous.content += '\n';
                     for (const auto offset : reply.image_offsets) previous.image_offsets.push_back(previous.content.size() + offset);
@@ -379,21 +461,29 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
             for (auto& offset : user->image_offsets) offset += instructions.size();
         }
     }
-    prompt.text = tokenizer.format_chat_messages(messages, true, &prompt.image_offsets);
-    if (llama_tools_in_user && !instructions.empty()) {
-        const auto date = prompt.text.find("Cutting Knowledge Date: December 2023");
-        if (date != std::string::npos) {
-            constexpr std::string_view environment = "Environment: ipython\n";
-            prompt.text.insert(date, environment);
-            for (auto& offset : prompt.image_offsets) if (offset >= date) offset += environment.size();
+    auto format_messages = [&](const std::vector<ChatMessage>& turns, bool generate,
+                               std::vector<size_t>* offsets = nullptr) {
+        auto text = tokenizer.format_chat_messages(turns, generate, offsets);
+        auto insert = [&](size_t pos, std::string_view value) {
+            if (pos == std::string::npos) return;
+            text.insert(pos, value);
+            if (offsets) for (auto& offset : *offsets) if (offset >= pos) offset += value.size();
+        };
+        if (gemma && !reasoning.system_instruction.empty()) {
+            // Insert after Gemma's trim so a synthetic system turn retains the final newline.
+            insert(std::string_view("<|turn>system\n").size(), reasoning.system_instruction);
         }
-    }
-    if (has_system && !messages.front().content.empty()) {
-        std::string sys_prefix = tokenizer.format_chat_messages({messages.front()}, false);
         if (llama_tools_in_user && !instructions.empty()) {
-            const auto date = sys_prefix.find("Cutting Knowledge Date: December 2023");
-            if (date != std::string::npos) sys_prefix.insert(date, "Environment: ipython\n");
+            insert(text.find("Cutting Knowledge Date: December 2023"), "Environment: ipython\n");
         }
+        return text;
+    };
+    prompt.text = format_messages(messages, true, &prompt.image_offsets);
+    if (has_system && (!messages.front().content.empty() || !reasoning.system_instruction.empty())) {
+        const auto end = std::find_if(messages.begin(), messages.end(), [](const auto& msg) {
+            return msg.role != "system";
+        });
+        const auto sys_prefix = format_messages({messages.begin(), end}, false);
         if (!sys_prefix.empty() && prompt.text.starts_with(sys_prefix)) {
             prompt.system_prefix_chars = sys_prefix.size();
         } else if (format == ChatFormat::turn) {
@@ -401,38 +491,21 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
             if (prompt.text.starts_with(tag)) prompt.system_prefix_chars = tag.size();
         }
     }
-    if (qwen4_think_template) {
-        if (close_thought) {
-            prompt.text += empty_thought;
-            prompt.open_thought = false;
-        } else {
-            prompt.text += "<think>";
-            prompt.open_thought = true;
-        }
-    } else if (qwen35_think_template && close_thought) {
-        prompt.text += closed_qwen35.substr(std::string_view("<think>\n").size());
-    } else {
-        prompt.open_thought = prompt.text.ends_with("<think>\n");
-        if (prompt.open_thought && req.generation.thinking_mode == ThinkingMode::disabled) {
-            prompt.text += "\n</think>\n";
-            prompt.open_thought = false;
-        }
-        if (prompt.open_thought && req.generation.json) {
-            prompt.text += "\n</think>\n\n";
-            prompt.open_thought = false;
-        }
-    }
+    // The generic tokenizer appends Qwen3.5's opening tag for CLI generation.
+    // Replace it with the actual request-specific prefill, including opt-out.
+    constexpr std::string_view opening = "<think>\n";
+    if (format == ChatFormat::chatml && prompt.text.ends_with(opening))
+        prompt.text.resize(prompt.text.size() - opening.size());
+    prompt.text += reasoning.generation_prefix;
     if (forced_tool) {
-        if (prompt.open_thought) {
-            prompt.text += "\n</think>\n\n";
-            prompt.open_thought = false;
-        }
         const bool bare_json = prompt.tool_syntax == ToolSyntax::llama_json;
         if (!bare_json) prompt.call_prefix = "<tool_call>\n";
         if (prompt.tool_syntax == ToolSyntax::tagged_xml) {
-            prompt.call_prefix += function_open;
+            // '=' can merge with the first letters of the name. With an
+            // unknown tool, stop at the same boundary used by history replay.
             if (req.choice == Choice::named) {
                 if (!valid_tag_name(req.tool_name)) throw std::invalid_argument("Invalid XML tool name");
+                prompt.call_prefix += function_open;
                 prompt.call_prefix += req.tool_name + ">\n";
             }
         } else if (req.choice == Choice::named) {
@@ -446,7 +519,8 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
 
 ToolParser::ToolParser(const AgentRequest& request, const AgentPrompt& prompt, TextSink text, CallSink call, TextSink thought)
     : request_(request), text_(std::move(text)), call_(std::move(call)), thought_(std::move(thought)),
-      mode_(prompt.open_thought ? Mode::thought : Mode::text), injected_(prompt.call_prefix.size()), syntax_(prompt.tool_syntax) {
+      mode_(prompt.open_thought ? Mode::thought : Mode::text), injected_(prompt.call_prefix.size()), syntax_(prompt.tool_syntax),
+      reasoning_template_(prompt.reasoning_template) {
     push(prompt.call_prefix);
 }
 
@@ -497,7 +571,7 @@ bool ToolParser::emit_call(std::string_view raw) {
                 const auto it = properties.as_object().find(std::string(*key));
                 if (it != properties.as_object().end()) schema = &it->second;
             }
-            auto value = coerce(xml_value(raw.substr(0, end)), *schema);
+            auto value = coerce(xml_value(raw.substr(0, end), reasoning_template_ == ReasoningTemplate::qwen4), *schema);
             if (!value || !call.arguments.emplace(*key, std::move(*value)).second) return false;
             raw.remove_prefix(end + parameter_close.size());
             skip_space(raw);
@@ -528,18 +602,21 @@ bool ToolParser::emit_call(std::string_view raw) {
 }
 
 void ToolParser::drain(bool final) {
-    const std::array markers{think_open, think_close, tool_open, tool_close, python_tag};
+    const bool gemma = reasoning_template_ == ReasoningTemplate::gemma4;
+    const auto open = gemma ? channel_open : think_open;
+    const auto close = gemma ? channel_close : think_close;
+    const std::array markers{open, close, tool_open, tool_close, python_tag};
     while (!pending_.empty()) {
         const std::string_view view(pending_);
         if (mode_ == Mode::thought) {
-            const auto end = view.find(think_close);
-            const auto length = end != view.npos ? end : view.size() - (final ? 0 : partial_suffix(view, think_close));
+            const auto end = view.find(close);
+            const auto length = end != view.npos ? end : view.size() - (final ? 0 : partial_suffix(view, close));
             if (thought_ && length != 0) thought_(view.substr(0, length));
             if (end == view.npos) {
                 pending_.erase(0, length);
                 return;
             }
-            pending_.erase(0, end + think_close.size());
+            pending_.erase(0, end + close.size());
             mode_ = Mode::text;
             continue;
         }
@@ -644,7 +721,7 @@ void ToolParser::drain(bool final) {
         } else {
             if (marker == tool_close || marker == tool_open || marker == python_tag) emit_text(marker);
             consume(offset + marker.size());
-            if (marker == think_open) mode_ = Mode::thought;
+            if (marker == open) mode_ = Mode::thought;
         }
     }
 }

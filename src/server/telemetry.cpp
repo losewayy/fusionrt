@@ -1,0 +1,233 @@
+#include "telemetry.h"
+
+#include <algorithm>
+#include <chrono>
+#include <utility>
+#include <vector>
+
+namespace fusionrt::http {
+using namespace std::chrono_literals;
+
+namespace {
+double ms(Clock::duration duration) {
+    return std::chrono::duration<double, std::milli>(duration).count();
+}
+}
+
+std::unique_ptr<Telemetry::Turn> Telemetry::enqueue() {
+    std::lock_guard lock(mutex_);
+    auto row = active_.emplace(active_.end());
+    row->id = ++last_id_;
+    ++epoch_;
+    changed_.notify_all();
+    return std::unique_ptr<Turn>(new Turn(*this, row));
+}
+
+Telemetry::Turn::~Turn() {
+    // The queue can discard a disconnected coroutine before its first step.
+    if (!finished_) finish("cancelled");
+}
+
+uint64_t Telemetry::Turn::id() const { return row_->id; }
+
+void Telemetry::Turn::prepare() {
+    std::lock_guard lock(owner_.mutex_);
+    row_->started = Clock::now();
+    row_->phase = "preparing";
+}
+
+void Telemetry::Turn::vision() {
+    std::lock_guard lock(owner_.mutex_);
+    row_->phase = "vision";
+}
+
+void Telemetry::Turn::configure(const char* mode, const JsonObject& reasoning) {
+    std::lock_guard lock(owner_.mutex_);
+    row_->mode = mode;
+    if (!reasoning.empty()) row_->reasoning = std::make_shared<const JsonObject>(reasoning);
+}
+
+void Telemetry::Turn::prefill(int prompt) {
+    std::lock_guard lock(owner_.mutex_);
+    row_->prompt = prompt;
+    row_->phase = "prefill";
+    row_->prefill = Clock::now();
+}
+
+void Telemetry::Turn::progress(int cached, int done, double partial) {
+    std::lock_guard lock(owner_.mutex_);
+    row_->cached = cached;
+    row_->done = done;
+    row_->partial = partial;
+}
+
+void Telemetry::Turn::prefilled(int prompt, int cached, int resident) {
+    std::lock_guard lock(owner_.mutex_);
+    row_->prompt = prompt;
+    row_->cached = cached;
+    row_->done = prompt - cached;
+    row_->resident = resident;
+    row_->partial = 0;
+    row_->decoded = Clock::now();
+    row_->phase = "decode";
+}
+
+void Telemetry::Turn::token(const GenerationStats& live) {
+    const auto now = Clock::now();
+    std::lock_guard lock(owner_.mutex_);
+    auto& r = *row_;
+    if (!r.generated) {
+        r.first = now;
+        r.phase = "decode";
+    }
+    r.graph = live.used_cuda_graph;
+    r.proposed = live.spec_proposed;
+    r.accepted = live.spec_accepted;
+    ++r.generated;
+    if (r.generated == 1 || now - r.anchors[r.cursor].at >= 50ms) {
+        r.cursor = (r.cursor + 1) % r.anchors.size();
+        r.anchors[r.cursor] = {now, r.generated};
+    }
+}
+
+void Telemetry::Turn::result(const GenerationStats& stats, int reasoning_tokens) {
+    std::lock_guard lock(owner_.mutex_);
+    row_->stats = std::make_shared<const GenerationStats>(stats);
+    row_->reasoning_tokens = reasoning_tokens;
+}
+
+void Telemetry::Turn::finish(const char* phase) {
+    if (finished_) return;
+    std::lock_guard lock(owner_.mutex_);
+    row_->end = Clock::now();
+    row_->phase = phase;
+    owner_.recent_.splice(owner_.recent_.begin(), owner_.active_, row_);
+    if (owner_.recent_.size() > 50) owner_.recent_.pop_back();
+    finished_ = true;
+    ++owner_.revision_;
+    ++owner_.epoch_;
+    owner_.changed_.notify_all();
+}
+
+JsonObject Telemetry::Row::json(Time now) const {
+    const auto at = end == Time{} ? now : end;
+    JsonObject out{{"id", static_cast<int64_t>(id)}, {"phase", phase}, {"elapsed_ms", ms(at - admitted)},
+                   {"queue_ms", ms((started == Time{} ? at : started) - admitted)}, {"generated_tokens", generated},
+                   {"speculative_mode", mode}};
+    if (reasoning) out["reasoning"] = *reasoning;
+    if (resident >= 0) out["gpu_resident_experts"] = resident;
+    if (first != Time{}) out["first_token_ms"] = ms(first - admitted);
+    if (prefill != Time{}) {
+        out["prompt_tokens"] = prompt;
+        out["prepare_ms"] = ms(prefill - started);
+        const double duration = ms((decoded == Time{} ? at : decoded) - prefill);
+        out["prefill_ms"] = duration;
+        if (cached >= 0) {
+            out["cached_tokens"] = cached;
+            out["prefilled_tokens"] = done;
+            const auto fresh = prompt - cached;
+            const auto rows = done + partial;
+            if (fresh > 0) out["prefill_progress"] = std::clamp(rows / fresh, 0., 1.);
+            if (partial > 0) out["prefill_partial"] = true;
+            if (rows > 0 && duration > 0) out["prefill_tok_s"] = 1000. * rows / duration;
+        }
+    }
+    if (first != Time{}) {
+        out["decode_ms"] = ms(at - first);
+        if (graph) out["cuda_graph"] = true;
+        if (proposed > 0) {
+            out["speculative_active"] = true;
+            out["spec_proposed"] = proposed;
+            out["spec_accepted"] = accepted;
+        }
+        // Use confirmed output tokens, not draft guesses, UTF-8 fragments or
+        // SSE packets. Average across bursts from a single verification step.
+        const Sample* base = &anchors[cursor];
+        for (const auto& sample : anchors)
+            if (sample.tokens && at - sample.at <= 550ms && sample.at < base->at) base = &sample;
+        if (generated > 1 && at - base->at >= 20ms)
+            out["decode_tok_s"] = 1000. * (generated - base->tokens) / ms(at - base->at);
+    }
+    if (stats) {
+        const auto& s = *stats;
+        out["reasoning_tokens"] = reasoning_tokens;
+        out["generated_tokens"] = s.generated_tokens;
+        out["speculative_active"] = s.speculative_active;
+        out["spec_proposed"] = s.spec_proposed;
+        out["spec_accepted"] = s.spec_accepted;
+        out["cuda_graph"] = s.used_cuda_graph;
+        if (s.total_expert_routes) {
+            out["total_expert_routes"] = s.total_expert_routes;
+            out["vram_hit_routes"] = s.vram_hit_routes;
+            out["pcie_hit_routes"] = s.pcie_hit_routes;
+            out["cpu_fallback_routes"] = s.cpu_fallback_routes;
+        }
+        if (s.prefill_ms > 0) {
+            out["prefill_ms"] = s.prefill_ms;
+            out["prefilled_tokens"] = s.prefilled_tokens;
+            if (s.prefilled_tokens > 0) out["prefill_tok_s"] = s.prefill_tok_per_s;
+        }
+        out.erase("decode_tok_s");
+        if (s.decode_ms > 0) {
+            out["decode_ms"] = s.decode_ms;
+            if (s.generated_tokens > 1) out["decode_tok_s"] = s.decode_tok_per_s;
+        }
+    }
+    return out;
+}
+
+JsonObject Telemetry::snapshot(std::optional<uint64_t>& seen, bool& busy, uint64_t& epoch) const {
+    std::vector<Row> live, history;
+    bool include;
+    Time now;
+    {
+        std::lock_guard lock(mutex_);
+        now = Clock::now();
+        busy = !active_.empty();
+        live.assign(active_.begin(), active_.end());
+        include = seen != revision_;
+        if (include) history.assign(recent_.begin(), recent_.end());
+        seen = revision_;
+        epoch = epoch_;
+    }
+    JsonArray active;
+    for (const auto& row : live) active.emplace_back(row.json(now));
+    JsonObject data{{"instance", instance_}, {"active", std::move(active)}};
+    if (include) {
+        JsonArray recent;
+        for (const auto& row : history) recent.emplace_back(row.json(now));
+        data["recent"] = std::move(recent);
+    }
+    return data;
+}
+
+JsonObject Telemetry::snapshot() const {
+    bool busy = false;
+    uint64_t epoch = 0;
+    std::optional<uint64_t> seen;
+    return snapshot(seen, busy, epoch);
+}
+
+void Telemetry::stream(SocketHandle fd, std::stop_token stop) const {
+    auto send = [&](std::string_view bytes) { return send_all(fd, bytes, Clock::now() + 2s, stop); };
+    if (!send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
+              "X-Accel-Buffering: no\r\nConnection: close\r\n\r\nretry: 1000\n\n")) return;
+    std::optional<uint64_t> seen;
+    uint64_t epoch = 0;
+    bool busy = true;
+    auto sent = Clock::now();
+    while (!stop.stop_requested() && !disconnected(fd)) {
+        const auto data = snapshot(seen, busy, epoch);
+        if (busy || data.contains("recent")) {
+            if (!send("data: " + JsonValue(data).dump(0) + "\n\n")) return;
+            sent = Clock::now();
+        } else if (Clock::now() - sent >= 10s) {
+            if (!send(": heartbeat\n\n")) return;
+            sent = Clock::now();
+        }
+        std::unique_lock lock(mutex_);
+        changed_.wait_for(lock, stop, busy ? 100ms : 1s, [&] { return epoch_ != epoch; });
+    }
+}
+
+} // namespace fusionrt::http

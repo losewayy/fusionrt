@@ -6,16 +6,17 @@
   import Playground from './Playground.svelte'
   import Settings from './Settings.svelte'
   import Telemetry from './Telemetry.svelte'
+  import LauncherLog from './LauncherLog.svelte'
   import { preparePicture, streamReply, verifyToolCall } from './chat'
   import { diagnosticText } from './diagnostics'
-  import { conversationTitle, loadHistory, newConversation, saveHistory, type Conversation, type Message, type Picture, type TurnUsage } from './history'
+  import { loadHistory, newConversation, saveHistory, type Conversation, type Message, type Picture } from './history'
   import { copy, type Locale } from './i18n'
   import { effectiveContext, streamRate, summarizeTurns } from './metrics'
   import {
     errorText, formatCommand, launcher, liveHealth, sameConfig, sizeLabel,
     type Library, type LaunchConfig, type Model, type Runtime,
   } from './runtime'
-  import { average, cacheHit, collectTraces, devicePlan, fixed, gib, hostResidentBytes, peak, prefillRate, pushSample, type Sample } from './telemetry'
+  import { cacheHit, currentRequest, emptyFeed, phaseLabel, speed, subscribeTelemetry } from './telemetry'
 
   type Theme = 'light' | 'dark'
   type View = 'telemetry' | 'playground' | 'settings'
@@ -45,6 +46,7 @@
   let changing = $state(false)
   let pickerBusy = $state(false)
   let pendingReply = $state<{ conversationId: string; controller: AbortController; streaming: boolean } | null>(null)
+  let requestLink = $state<{ replyId: string; id: number; revision: number; instance: string }>()
   let pictures = $state<Record<string, Picture[]>>({})
   let deleteId = $state<string | null>(null)
   let deleteOpen = $state(false)
@@ -53,14 +55,7 @@
   let logs = $state<string[]>([])
   let toolBusy = $state(false)
   let toolResult = $state('')
-  let samples = $state<Sample[]>([])
-  let calibration = $state<number | undefined>(undefined)
-  let liveRate = $state<number | undefined>(undefined)
-  let liveTtft = $state<number | undefined>(undefined)
-  let liveTokens = $state<number | undefined>(undefined)
-  let activeReply: Message | undefined
-  let streamStarted = 0
-  let firstDeltaAt: number | undefined
+  let feed = $state.raw(emptyFeed('offline'))
   let toastTimer: ReturnType<typeof setTimeout> | undefined
 
   const t = $derived(copy[locale])
@@ -84,25 +79,33 @@
   const sendLabel = $derived(loaded ? t.send : runtime.phase === 'ready' ? t.switchSend : t.startSend)
   const activePictures = $derived(pictures[current.id] ?? [])
   const canSend = $derived(connected && !!selected && !busy && !!(current.draft.trim() || activePictures.length))
-  const traces = $derived(collectTraces(history))
+  const engineRevision = $derived(connected && runtime.phase === 'ready' ? runtime.revision : null)
+  const active = $derived(currentRequest(feed.active))
+  // Match the Playground response by its server-issued ID, never by the
+  // selected dashboard row. Other clients may be generating at the same time.
+  const measuredReply = $derived.by(() => {
+    const link = requestLink
+    if (!link || link.revision !== engineRevision || current.messages.at(-1)?.id !== link.replyId ||
+        (link.instance && link.instance !== feed.instance)) return undefined
+    return feed.active.find((row) => row.id === link.id) ?? feed.recent.find((row) => row.id === link.id)
+  })
+  const liveReply = $derived(generatingHere ? measuredReply : undefined)
   const lastTurn = $derived(latestUsage ? {
-    decode: streamRate(latestUsage), firstTokenMs: latestUsage.firstTokenMs,
-    completionTokens: latestUsage.completionTokens, hit: cacheHit(latestUsage),
+    decode: measuredReply ? measuredReply.decode_tok_s : streamRate(latestUsage),
+    firstTokenMs: measuredReply ? measuredReply.first_token_ms : latestUsage.firstTokenMs,
+    completionTokens: measuredReply?.generated_tokens ?? latestUsage.completionTokens, hit: cacheHit(latestUsage),
   } : undefined)
-  const deviceBudget = $derived(gib(health?.placement?.device_budget_bytes, 1))
   const statusLabel = $derived.by(() => {
     if (!connected) return t.disconnected
     if (runtime.phase === 'loading') return t.loading
+    if (active) return phaseLabel(t, active.phase)
     if (pendingReply?.streaming) return t.streaming
     if (runtime.phase === 'error') return t.failed
-    if (runtime.phase === 'ready') {
-      const device = health?.device
-      return device ? device + (deviceBudget ? ' · ' + deviceBudget.toFixed(0) + 'G' : '') : t.ready
-    }
+    if (runtime.phase === 'ready') return feed.status === 'reconnecting' ? t.reconnecting : t.ready
     return t.idle
   })
   const statusTone = $derived(!connected || runtime.phase === 'idle' || runtime.phase === 'error' ? 'idle'
-    : runtime.phase === 'loading' || pendingReply?.streaming ? 'busy' : 'live')
+    : runtime.phase === 'loading' || active || pendingReply?.streaming ? 'busy' : 'live')
 
   $effect(() => {
     document.documentElement.dataset.theme = theme
@@ -111,18 +114,26 @@
     try { localStorage.setItem(prefsKey, JSON.stringify({ locale, theme })) } catch { /* optional preferences */ }
   })
 
+  // A health refresh replaces the runtime object. Only an actual engine
+  // change should restart the event stream and discard the request curves.
+  $effect(() => {
+    if (engineRevision === null || !live) {
+      feed = emptyFeed(live ? 'offline' : 'paused')
+      return
+    }
+    return subscribeTelemetry((next) => { feed = next })
+  })
+
   onMount(() => {
     void launcher.library().then(applyLibrary).catch(() => notify(t.disconnected))
     void poll()
     const pollTimer = setInterval(() => { if (!document.hidden && live) void poll() }, 1400)
-    const sampleTimer = setInterval(sample, 500)
     const logTimer = setInterval(() => { if (!document.hidden && live && connected) void refreshLogs() }, 4000)
     const visible = () => { if (!document.hidden && live) void poll() }
     document.addEventListener('visibilitychange', visible)
     window.addEventListener('pagehide', save)
     return () => {
       clearInterval(pollTimer)
-      clearInterval(sampleTimer)
       clearInterval(logTimer)
       document.removeEventListener('visibilitychange', visible)
       window.removeEventListener('pagehide', save)
@@ -166,42 +177,6 @@
     } finally {
       polling = false
     }
-  }
-
-  function envelope(): Sample {
-    const placement = health?.placement
-    return {
-      vram: placement ? gib(devicePlan(placement), 2) : undefined,
-      host: health ? gib(hostResidentBytes(health), 2) : undefined,
-    }
-  }
-
-  function appendSample(sample: Sample) {
-    const previous = samples[samples.length - 1]
-    const held = envelope()
-    samples = pushSample(samples, {
-      decode: sample.decode ?? previous?.decode,
-      prefill: sample.prefill ?? previous?.prefill,
-      hit: sample.hit ?? previous?.hit,
-      vram: sample.vram ?? held.vram ?? previous?.vram,
-      host: sample.host ?? held.host ?? previous?.host,
-    })
-  }
-
-  function sample() {
-    if (!live || !pendingReply?.streaming || !activeReply || firstDeltaAt === undefined || calibration === undefined) return
-    const seconds = (performance.now() - firstDeltaAt) / 1000
-    if (seconds < 0.25) return
-    const tokens = (activeReply.text.length + (activeReply.reasoning?.length ?? 0)) * calibration
-    liveTokens = tokens
-    liveRate = tokens / seconds
-    appendSample({ decode: liveRate })
-  }
-
-  function recordTurn(reply: Message, usage: TurnUsage) {
-    const chars = reply.text.length + (reply.reasoning?.length ?? 0)
-    if (usage.completionTokens && chars > 0) calibration = usage.completionTokens / chars
-    if (live) appendSample({ decode: streamRate(usage), prefill: prefillRate(usage), hit: cacheHit(usage) })
   }
 
   function resetConfig() {
@@ -396,11 +371,6 @@
     }
     pendingReply = { conversationId: target.id, controller, streaming: false }
     toast = null
-    liveRate = undefined
-    liveTokens = undefined
-    liveTtft = undefined
-    firstDeltaAt = undefined
-    streamStarted = performance.now()
     let reply: Message | undefined
     try {
       const ready = loaded && health ? health : await awaitReady(await launcher.load(model.id, requested), signal)
@@ -411,7 +381,6 @@
       const context = [...target.messages.filter((message) => message.role === 'user' || message.text || message.reasoning), promptMessage]
       target.messages.push(promptMessage, { id: crypto.randomUUID(), role: 'assistant', text: '', modelName: model.name, modelId: model.id })
       reply = target.messages[target.messages.length - 1]
-      activeReply = reply
       target.draft = ''
       pendingReply.streaming = true
       pictures[target.id] = []
@@ -419,24 +388,20 @@
       save()
       const { finishReason, ...usage } = await streamReply(ready.model, context, sampling, signal, (content, reasoning) => {
         if (!reply) return
-        if (firstDeltaAt === undefined) {
-          firstDeltaAt = performance.now()
-          liveTtft = firstDeltaAt - streamStarted
-        }
         reply.text += content
         if (reasoning) reply.reasoning = (reply.reasoning ?? '') + reasoning
+      }, (id) => {
+        if (reply && pendingReply?.controller === controller) {
+          requestLink = { replyId: reply.id, id, revision: runtime.revision, instance: feed.instance }
+        }
       })
       reply.finishReason = finishReason
       reply.usage = { ...usage, contextLimit: effectiveContext(ready) }
-      recordTurn(reply, usage)
     } catch (error) {
       if (reply) reply.unfinished = true
       if (!signal.aborted) notify(t.failedToSend, error, true)
     } finally {
       pendingReply = null
-      activeReply = undefined
-      liveRate = undefined
-      liveTokens = undefined
       save()
       void poll()
     }
@@ -467,8 +432,8 @@
 
 <div class="min-h-screen flex flex-col">
   <header class="instrument-bar">
-    <div class="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
-      <div class="flex items-center gap-3 min-w-0">
+    <div class="max-w-[1440px] mx-auto px-4 sm:px-6 min-h-14 flex flex-wrap items-center justify-between gap-2 py-2">
+      <div class="flex basis-full sm:flex-1 items-center gap-3 min-w-0">
         <div class="flex items-center gap-2 shrink-0">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <rect x="2" y="2" width="20" height="20" rx="4" stroke="currentColor" stroke-width="1.8" />
@@ -477,15 +442,14 @@
             <rect x="13" y="13" width="5" height="5" rx="1" fill="currentColor" fill-opacity="0.35" />
           </svg>
           <span class="font-semibold tracking-tight text-sm">FusionRT</span>
-          <span class="hidden sm:inline-block font-mono-num text-[11px] px-1.5 py-0.5 rounded badge-neutral">{health?.engine_version ?? '--'}</span>
         </div>
 
         <div class="h-4 w-px hidden sm:block" style="background: var(--border-hairline);"></div>
 
         <div class="relative min-w-0">
           <label for="model-select" class="sr-only">{t.pickModel}</label>
-          <select id="model-select" class="model-select font-mono-num text-xs font-medium py-1.5 pl-2.5 pr-7 rounded-md max-w-[190px] sm:max-w-[270px] truncate"
-            value={current.modelId} disabled={changing || runtime.phase === 'loading' || !library?.models.length}
+          <select id="model-select" class="model-select font-mono-num text-xs font-medium py-1.5 pl-2.5 pr-7 rounded-md w-full max-w-[270px] truncate"
+            value={current.modelId} title={selected?.name} disabled={changing || runtime.phase === 'loading' || !library?.models.length}
             onchange={(event) => choose(event.currentTarget.value)}>
             {#if library?.models.length}
               {#each library.models as model (model.id)}
@@ -499,12 +463,12 @@
       </div>
 
       <nav class="seg-control flex items-center shrink-0" aria-label="Views">
-        <button type="button" class="seg-btn px-3 py-1 text-xs font-medium" class:active={view === 'telemetry'} onclick={() => (view = 'telemetry')}>{t.telemetry}</button>
-        <button type="button" class="seg-btn px-3 py-1 text-xs font-medium" class:active={view === 'playground'} onclick={() => (view = 'playground')}>{t.playground}</button>
+        <button type="button" class="seg-btn px-2 sm:px-3 py-1 text-xs font-medium" class:active={view === 'telemetry'} onclick={() => (view = 'telemetry')}>{t.telemetry}</button>
+        <button type="button" class="seg-btn px-2 sm:px-3 py-1 text-xs font-medium" class:active={view === 'playground'} onclick={() => (view = 'playground')}>{t.playground}</button>
       </nav>
 
       <div class="flex items-center gap-2 shrink-0">
-        <div class="hidden md:flex items-center gap-2 px-2.5 py-1 rounded-md text-[11px] font-mono-num status-pill" aria-live="polite">
+        <div class="hidden lg:flex items-center gap-2 px-2.5 py-1 rounded-md text-[11px] font-mono-num status-pill" aria-live="polite">
           <span class="pulse-dot" class:idle={statusTone === 'idle'} class:busy={statusTone === 'busy'}></span>
           <span>{statusLabel}</span>
         </div>
@@ -530,16 +494,56 @@
           <Settings {t} bind:locale bind:theme {library} busy={pickerBusy || busy} back={() => (view = 'telemetry')}
             {browse} path={changePath} {scan} copy={toClipboard} quit={() => (quitOpen = true)} />
         {:else if view === 'telemetry'}
-          <Telemetry {t} model={selected} {config} {runtime} {health} {connected} {traces} {samples}
-            streaming={!!pendingReply?.streaming} {liveRate} {loadLabel} canLoad={connected && !busy && (!loaded || pendingConfig)}
-            loading={changing || runtime.phase === 'loading'}
-            start={() => startModel()} {unload} openPanel={() => (panelOpen = true)} copyApi={() => toClipboard(location.origin + '/v1')}
-            retry={() => void poll()} addModel={() => browse('model')} openSettings={() => (view = 'settings')}
-            openPlayground={() => (view = 'playground')} bind:panel {logs} {refreshLogs} copy={toClipboard} />
+          <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2 font-mono-num text-xs" style="color: var(--ink-secondary);">
+              {#if health}
+                {#if !loaded}<span>{health.model}</span>{/if}
+                <span>{health.backend.toUpperCase()}</span>
+                {#if health.device}<span>{health.device}</span>{/if}
+                {#if health.kv_dtype}<span>KV {health.kv_dtype.toUpperCase()}</span>{/if}
+              {:else}
+                <span>{statusLabel}</span>
+              {/if}
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              {#if selected}
+                <button type="button" class="btn-accent px-3 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5"
+                  onclick={() => startModel()} disabled={!connected || busy || (loaded && !pendingConfig)}>
+                  {#if changing || runtime.phase === 'loading'}<span class="spinner" aria-hidden="true"></span>{/if}{loadLabel}
+                </button>
+              {/if}
+              {#if runtime.phase === 'ready'}
+                <button type="button" class="btn-instrument px-2.5 py-1.5 rounded-md text-xs" onclick={unload}>{t.unload}</button>
+              {/if}
+              <button type="button" class="btn-instrument px-2.5 py-1.5 rounded-md text-xs" onclick={() => (panelOpen = true)} disabled={!config}>{t.configure}</button>
+              <button type="button" class="btn-instrument px-2.5 py-1.5 rounded-md text-xs font-mono-num" title={t.copyApi}
+                onclick={() => toClipboard(location.origin + '/v1')}>API {location.host}</button>
+            </div>
+          </div>
+          {#if !connected}
+            <div class="mb-4 surface-card rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <span>{t.disconnectedHint}</span>
+              <button type="button" class="btn-instrument px-2.5 py-1 rounded" onclick={() => void poll()}>{t.retry}</button>
+            </div>
+          {:else if !selected}
+            <div class="mb-4 surface-card rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <span>{t.noModels}</span>
+              <span class="flex items-center gap-2">
+                <button type="button" class="btn-accent px-2.5 py-1 rounded font-medium" onclick={() => browse('model')}>{t.fromDisk}</button>
+                <button type="button" class="btn-instrument px-2.5 py-1 rounded" onclick={() => (view = 'settings')}>{t.modelLibrary}</button>
+              </span>
+            </div>
+          {/if}
+          <Telemetry {t} {health} {feed} bind:panel copy={toClipboard} openPlayground={() => (view = 'playground')}>
+            {#snippet logPanel()}
+              <LauncherLog {t} {logs} {refreshLogs} copy={toClipboard} />
+            {/snippet}
+          </Telemetry>
         {:else}
           <Playground {t} {locale} conversation={current} {history} model={selected} {health} {loaded} {busy}
-            generating={generatingHere} {canSend} {sendLabel} pictures={activePictures} {liveRate} {liveTtft} {liveTokens}
-            {lastTurn} {contextUsed} {contextLimit} {cacheRate} engine={library?.engine}
+            generating={generatingHere} {canSend} {sendLabel} pictures={activePictures}
+            liveRate={liveReply?.decode_tok_s} liveTtft={liveReply?.first_token_ms} liveTokens={liveReply?.generated_tokens}
+            lastTurn={generatingHere ? undefined : lastTurn} {contextUsed} {contextLimit} {cacheRate} engine={library?.engine}
             submit={() => void send()} {stop} {openConversation} {createConversation} deleteConversation={askDelete}
             {attachImages} {removePicture} copy={toClipboard} />
         {/if}
@@ -561,9 +565,13 @@
         <span class="truncate">{logs.length ? logs[logs.length - 1] : t.noLogs}</span>
       </button>
       <span class="shrink-0 flex items-center gap-3">
-        <span>{traces.length} {t.measuredTurns}</span>
-        <span>{t.scopePeak} {fixed(peak(samples, 'decode'), 1)} tok/s</span>
-        <span>{t.scopeAvg} {fixed(average(samples, 'decode'), 1)} tok/s</span>
+        <span>{t.requestCount} {feed.recent.length}</span>
+        {#if active}
+          <span>#{active.id} {phaseLabel(t, active.phase)}</span>
+          {#if active.phase === 'decode' || active.phase === 'prefill'}
+            <span>{active.phase === 'decode' ? speed(active.decode_tok_s) : speed(active.prefill_tok_s, active.prefill_partial)} tok/s</span>
+          {/if}
+        {/if}
       </span>
     </div>
   </footer>

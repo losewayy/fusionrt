@@ -70,6 +70,7 @@ struct CudaServeLifecycle {
     std::function<const VisionEncoder*()> vision;
     std::function<FusionModel*()> draft;
     std::function<bool()> has_vision;
+    int dashboard_port = 0;
 };
 void serve_http(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tokenizer,
                 const std::string& model_name, const std::string& host, int port, std::optional<bool> graph,
@@ -84,7 +85,7 @@ class VulkanVisionEncoder;
 void serve_http(VkContext& ctx, FusionModel& model, const BpeTokenizer& tokenizer,
                 const std::string& model_name, const std::string& host, int port,
                 const VulkanVisionEncoder* vision = nullptr, std::span<const Image> preset_images = {},
-                ServeSpeculation speculation = {}, std::stop_token shutdown = {});
+                ServeSpeculation speculation = {}, std::stop_token shutdown = {}, int dashboard_port = 0);
 #endif
 
 }  // namespace fusionrt

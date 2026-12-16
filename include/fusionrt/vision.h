@@ -19,12 +19,14 @@ bool has_embedded_safetensors_vision(const std::string& path);
 
 #ifdef FUSIONRT_ENABLE_CUDA
 class SafetensorsCheckpoint;
+class CachedVisionImage;
 
 struct VisionEmbedding {
     std::unique_ptr<CudaArena> storage;
     Tensor rows;
     int grid_width = 0, grid_height = 0;
     std::vector<Tensor> deepstack;
+    bool reused = false;
 };
 
 class VisionEncoder {
@@ -55,7 +57,7 @@ public:
                                                           int text_hidden_size);
     ~VisionEncoder();
     VisionEmbedding encode(CudaContext& ctx, const Image& image, int max_tokens,
-                           size_t generation_reserve_bytes = 0) const;
+                           size_t generation_reserve_bytes = 0, CachedVisionImage* cache = nullptr) const;
     const VisionInfo& info() const;
     bool is_streamed() const;
 
@@ -77,7 +79,8 @@ VisionPrompt encode_vision_prompt(CudaContext& ctx, const VisionEncoder& encoder
                                    size_t generation_reserve_bytes = 0);
 VisionPrompt encode_vision_prompt(CudaContext& ctx, const VisionEncoder& encoder, const BpeTokenizer& tokenizer,
                                    std::string_view text, std::span<const Image* const> images,
-                                   std::span<const size_t> offsets, int context, size_t generation_reserve_bytes = 0);
+                                   std::span<const size_t> offsets, int context, size_t generation_reserve_bytes = 0,
+                                   std::span<CachedVisionImage> cache = {});
 #endif
 
 #ifdef FUSIONRT_ENABLE_VULKAN

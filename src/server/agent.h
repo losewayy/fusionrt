@@ -48,6 +48,7 @@ struct Message {
 
 enum class Choice { automatic, none, required, named };
 enum class ThinkingMode { auto_default, disabled, enabled };
+enum class ReasoningTemplate { generic, qwen3, qwen35, qwen38, qwen4, gemma4 };
 
 struct GenerationParams {
     int max_tokens = std::numeric_limits<int>::max();
@@ -56,7 +57,8 @@ struct GenerationParams {
     bool stream = false;
     std::optional<JsonRoot> json;
     ThinkingMode thinking_mode = ThinkingMode::auto_default;
-    int thinking_budget = 0;  // 0 = unlimited when thinking is enabled/auto
+    int thinking_budget = 0;  // Explicit token cap only. An effort never implies a token count.
+    std::string reasoning_effort;  // Original spelling; resolved after selecting the chat template.
 };
 
 struct AgentRequest {
@@ -78,12 +80,17 @@ struct AgentPrompt {
     ToolSyntax tool_syntax = ToolSyntax::tagged_json;
     std::vector<const Image*> images;
     std::vector<size_t> image_offsets;
+    ReasoningTemplate reasoning_template = ReasoningTemplate::generic;
+    int thinking_budget = 0;
+    int32_t think_close_id = -1;
+    JsonObject reasoning;
 };
 
 const JsonValue& field(const JsonObject& obj, const char* key);
 GenerationParams parse_generation(const JsonObject& obj, const char* limit_key);
 int generation_limit(const GenerationParams& params, int context, size_t prompt_len);
 AgentRequest parse_request(const JsonObject& obj, Protocol protocol, bool allow_images = false);
+JsonObject reasoning_capabilities(const BpeTokenizer& tokenizer);
 AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer,
                            std::span<const Image> preset_images = {});
 
@@ -116,6 +123,7 @@ private:
     enum class Tagged { undecided, json, xml, parameter };
     Tagged tagged_ = Tagged::undecided;
     ToolSyntax syntax_;
+    ReasoningTemplate reasoning_template_;
     bool quoted_ = false, escape_ = false;
     bool saw_text_ = false, truncated_call_ = false;
 };

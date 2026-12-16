@@ -6,7 +6,7 @@
   import { conversationTitle, type Conversation, type Picture } from './history'
   import { reasoningLabel, type Copy, type Locale } from './i18n'
   import { quickPrompts, type PresetKey } from './presets'
-  import { reasoningModes, setReasoning, type Health, type Model } from './runtime'
+  import { reasoningChoice, reasoningChoices, setReasoning, type Health, type Model } from './runtime'
   import { fixed, grouped, percent } from './telemetry'
 
   let {
@@ -49,7 +49,8 @@
   let composer = $state<HTMLTextAreaElement>()
   let stick = $state(true)
   let showReasoning = $state(true)
-  let reasoning = $derived(conversation.sampling.reasoning ?? 'auto')
+  const choices = $derived(reasoningChoices(loaded ? health : undefined))
+  const reasoning = $derived(reasoningChoice(conversation.sampling, loaded ? health : undefined))
   const presets = $derived(quickPrompts(locale))
   const apiBase = $derived(location.origin + '/v1')
   const speed = $derived(generating ? liveRate : lastTurn?.decode)
@@ -209,7 +210,7 @@
       <div class="flex items-center justify-between">
         <div>
           <div class="micro-label">{t.livePulse}</div>
-          <h3 class="text-sm font-semibold mt-0.5">{t.activeGeneration}</h3>
+          <h3 class="text-sm font-semibold mt-0.5">{generating ? t.activeGeneration : t.lastTurn}</h3>
         </div>
         <span class="font-mono-num text-[11px] px-2 py-0.5 rounded" class:badge-accent={generating} class:badge-neutral={!generating}>
           {generating ? t.scopeStateLive : t.scopeStateIdle}
@@ -218,11 +219,10 @@
 
       <div class="grid grid-cols-2 gap-2.5">
         <div class="recessed-well rounded-lg p-3">
-          <div class="micro-label">{t.currentSpeed}</div>
+          <div class="micro-label">{generating ? t.currentSpeed : t.meanDecode}</div>
           <div class="mt-1 flex items-baseline gap-1">
             <span class="font-mono-num text-xl font-semibold">{fixed(speed, 1)}</span>
             <span class="font-mono-num text-[10px]" style="color: var(--ink-muted);">tok/s</span>
-            {#if generating && speed !== undefined}<span class="font-mono-num text-[10px]" style="color: var(--ink-muted);">{t.estimated}</span>{/if}
           </div>
         </div>
         <div class="recessed-well rounded-lg p-3">
@@ -232,11 +232,7 @@
             <span class="font-mono-num text-[10px]" style="color: var(--ink-muted);">ms</span>
           </div>
         </div>
-        <div class="recessed-well rounded-lg p-3" title={t.notExposed}>
-          <div class="micro-label">{t.l1Hit}</div>
-          <div class="font-mono-num text-base font-semibold mt-1" style="color: var(--ink-muted);">--</div>
-        </div>
-        <div class="recessed-well rounded-lg p-3">
+        <div class="recessed-well rounded-lg p-3 col-span-2">
           <div class="micro-label normal-case">{t.tokensEmitted}</div>
           <div class="font-mono-num text-base font-semibold mt-1">{tokens === undefined ? '--' : grouped(tokens)}</div>
         </div>
@@ -274,15 +270,17 @@
             onclick={() => (showReasoning = !showReasoning)}>{showReasoning ? t.on : t.off}</button>
         </div>
 
-        <div class="flex items-center justify-between gap-2">
-          <label for="rail-reasoning" class="text-xs shrink-0" style="color: var(--ink-secondary);">{t.reasoningEffort}</label>
-          <select id="rail-reasoning" class="field-control w-auto min-w-[140px]" value={reasoning}
-            onchange={(event) => setReasoning(conversation.sampling, event.currentTarget.value)}>
-            {#each reasoningModes as mode (mode)}
-              <option value={mode}>{reasoningLabel(t, mode)}</option>
-            {/each}
-          </select>
-        </div>
+        {#if choices.length}
+          <div class="flex items-center justify-between gap-2">
+            <label for="rail-reasoning" class="text-xs shrink-0" style="color: var(--ink-secondary);">{t.reasoningEffort}</label>
+            <select id="rail-reasoning" class="field-control w-auto min-w-[140px]" value={reasoning}
+              onchange={(event) => setReasoning(conversation.sampling, event.currentTarget.value)}>
+              {#each choices as mode (mode)}
+                <option value={mode}>{reasoningLabel(t, mode)}</option>
+              {/each}
+            </select>
+          </div>
+        {/if}
       </div>
     </div>
 

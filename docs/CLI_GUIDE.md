@@ -36,6 +36,7 @@ FusionRT 会按硬件与权重自动把能开的最优能力全部打开，只�
 | `--backend cuda\|vulkan` | `cuda`（编译了 CUDA 时） | 选择计算后端 | Vulkan 不支持 `--fit`、`--cpu-affinity`、`--threads`、KV 字节预算和 `--block-diffusion` |
 | `--vk-device N` | `0` | 选择 Vulkan 设备编号 | 仅 `--backend vulkan` |
 | `--host` / `--port` | `127.0.0.1` / `8080` | `serve` 监听地址与端口 | — |
+| `--dashboard-port` | 不额外监听 | 让 `serve` 在单独的本机端口提供只读仪表盘 | 需安装 `dashboard/`，选择与 API 不同的空闲端口 |
 | `--max-seq N` | `4096` | 单条上下文最大长度上限 | 决定 KV 规划上限；跑 32K 长上下文时按需调大并搭配压缩 KV |
 | `--slots N` | `1` | 并发槽位数 | `N > 1` 时：CUDA 开启连续合批与多请求融合解码；Vulkan 开启多缓存槽 CoW/LRU。开启多槽时不会自动启用单槽 `--spec-mtp` |
 
@@ -92,6 +93,15 @@ CUDA 下运行 `fusionrt bench --suite mmq --output mmq.json` 可测量 Q5_KA �
   - `FUSIONRT_DISABLE_FUSED_CB=1`：关闭多请求融合解码但保留连续调度。
 
 ---
+
+### 6. 服务监控与思考档位
+
+在 `webui/` 运行 `npm ci` 和 `npm run dashboard`，将生成的 `build/dashboard/` 目录放在引擎可执行文件旁。启动 `serve` 后，访问 API 端口的 `/dashboard`。加上 `--dashboard-port 5190` 可用 `http://127.0.0.1:5190/` 单独查看面板。
+
+- `GET /v1/telemetry` 返回活动请求和最近 50 条记录；`GET /v1/telemetry/stream` 通过 SSE 更新，忙时约每 100 毫秒一帧。统计覆盖流式和非流式请求，按响应头 `X-FusionRT-Request-ID` 对应，不包含输入输出正文。
+- 预填充只计新增输入。分批处理时，已完成的层折算为带 **≈** 的进度，完整处理的词元单独计数。生成速度按最近约半秒已确认的词元计算，包含思考，排除未采纳的草稿。完成后显示后端整轮均速。
+- `GET /health` 的 `reasoning` 给出模板、可选档位和默认档。Chat 请求使用 `reasoning_effort`，Responses 用 `reasoning.effort`，Messages 用 `output_config.effort`。Qwen4 可选 `off / low / high / xhigh`，Qwen3.8 可选 `off / low / medium / xhigh`。只支持开关的模型显示开关。显式思考预算另行处理，档位不会规定最低思考长度。可在请求详情中核对实际生效的设置。
+- CUDA 服务在主机内存允许时复用上次带图请求中相同位置、尺寸和像素完全一致的图像特征。缓存随编码器休眠或卸载释放。带图请求会自动停用不兼容的草稿解码。
 
 ## 三、常用场景示例
 

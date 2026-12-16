@@ -4,8 +4,11 @@
 #include "inference_queue.h"
 #include "agent.h"
 #include "http_request.h"
+#include "telemetry.h"
+#include "dashboard.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../models/cuda_placement.h"
+#include "../models/vision_cache.h"
 #endif
 
 #include <algorithm>
@@ -66,10 +69,17 @@ constexpr const char* cors =
     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
     "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n";
 
-void reply(const Write& write, const char* status, const JsonValue& body) {
+std::string request_headers(uint64_t id) {
+    if (!id) return {};
+    return "X-FusionRT-Request-ID: " + std::to_string(id) + "\r\n"
+           "Access-Control-Expose-Headers: X-FusionRT-Request-ID\r\n";
+}
+
+void reply(const Write& write, const char* status, const JsonValue& body, uint64_t request_id = 0) {
     std::string text = body.dump(0);
     write(std::string("HTTP/1.1 ") + status + "\r\nConnection: close\r\n" + cors +
-                 "Content-Type: application/json\r\nContent-Length: " + std::to_string(text.size()) +
+                 request_headers(request_id) + "Content-Type: application/json\r\nContent-Length: " +
+                 std::to_string(text.size()) +
                  "\r\n\r\n" + text);
 }
 
@@ -138,8 +148,9 @@ std::optional<Request> read_request(SocketHandle fd, std::optional<agent::Protoc
     return Request{std::move(reservation), std::move(head.method), std::move(head.path), std::move(data)};
 }
 
-bool start_stream(const Write& write) {
+bool start_stream(const Write& write, uint64_t request_id) {
     return write(std::string("HTTP/1.1 200 OK\r\nConnection: close\r\n") + cors +
+                    request_headers(request_id) +
                     "Cache-Control: no-cache\r\nContent-Type: text/event-stream\r\n\r\n");
 }
 
@@ -251,7 +262,7 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
                        const std::vector<int32_t>& prompt, const agent::GenerationParams& params,
                        int limit, Emit emit, const JsonConstraint* constraint, std::span<const InputEmbedding> embeds,
                        const ServeSpeculation& speculation, const std::atomic_bool& cancelled, Completion& completion,
-                       std::function<bool(int, int)> on_prefill = {},
+                       Telemetry::Turn& turn, std::function<bool(int, int)> on_prefill = {},
                        int prefix_anchor_tokens = 0, bool open_thought = false, int32_t think_close_id = -1,
                        std::function<bool()> in_thought = {}) {
     StopBuffer stop{params.stops, {}, nullptr};
@@ -266,12 +277,16 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
     opts.think_close_id = think_close_id;
     opts.open_thought = open_thought;
     opts.prefix_anchor_tokens = prefix_anchor_tokens;
+    turn.prefill(static_cast<int>(prompt.size()));
+    opts.on_prefill_progress = [&](int cached, int done, double partial) { turn.progress(cached, done, partial); };
     opts.on_prefill = [&](int input_tokens, int cached_tokens) {
+        turn.prefilled(input_tokens, cached_tokens, backend.resident_experts ? backend.resident_experts() : -1);
         completion.cached_tokens = cached_tokens;
         connected = !on_prefill || on_prefill(input_tokens, cached_tokens);
         return connected && !cancelled.load(std::memory_order_relaxed);
     };
     opts.on_token = [&](int32_t id) {
+        turn.token(completion.stats);
         if (tokenizer.is_end_of_generation(id)) {
             completion.finish = agent::Finish::stop;
             return false;
@@ -289,6 +304,7 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
             co_yield InferenceYield{progress, backend.decode_round ? step.ready_batch_item() : nullptr};
     } else backend.generate(prompt, limit, completion.stats, opts);
     const auto& stats = completion.stats;
+    turn.result(stats, completion.reasoning_tokens);
     std::clog << "prompt_tokens=" << stats.prompt_tokens << " prefilled_tokens=" << stats.prefilled_tokens
               << " cached_tokens=" << completion.cached_tokens
               << " prefill_ms=" << stats.prefill_ms << " decode_ms=" << stats.decode_ms
@@ -318,10 +334,10 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
 
 InferenceTask complete(const Write& write, const ServeBackend& backend, const BpeTokenizer& tokenizer,
               const std::string& name, const std::vector<int32_t>& prompt, const agent::GenerationParams& params,
-              int context, uint64_t request_id, std::span<const InputEmbedding> embeds,
+              int context, Telemetry::Turn& turn, std::span<const InputEmbedding> embeds,
               const ServeSpeculation& speculation, const std::atomic_bool& cancelled) {
     const int64_t created = std::time(nullptr);
-    const std::string id = "cmpl-" + std::to_string(created) + "-" + std::to_string(request_id);
+    const std::string id = "cmpl-" + std::to_string(created) + "-" + std::to_string(turn.id());
     auto response = [&](JsonObject choice) {
         choice["index"] = 0;
         return JsonObject{{"id", id}, {"object", "text_completion"}, {"created", created}, {"model", name},
@@ -329,7 +345,7 @@ InferenceTask complete(const Write& write, const ServeBackend& backend, const Bp
     };
     auto event = [&](const JsonValue& v) { return send_event(write, "", v.dump(0)); };
     const int limit = validate_output_budget(backend, params, context, prompt.size());
-    if (params.stream && !start_stream(write)) co_return;
+    if (params.stream && !start_stream(write, turn.id())) co_return;
     std::string result;
     bool connected = true;
     auto emit = [&](const std::string& text) {
@@ -340,10 +356,11 @@ InferenceTask complete(const Write& write, const ServeBackend& backend, const Bp
     };
     Completion completion;
     try {
-        auto task = generate(backend, tokenizer, prompt, params, limit, emit, nullptr, embeds, speculation, cancelled, completion);
+        auto task = generate(backend, tokenizer, prompt, params, limit, emit, nullptr, embeds, speculation, cancelled, completion, turn);
         for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
     } catch (const std::exception& e) {
         if (!params.stream) throw;
+        turn.finish("failed");
         if (connected && event(JsonObject{{"error", JsonObject{{"message", e.what()}, {"type", "server_error"}}}})) {
             send_event(write, "", "[DONE]");
         }
@@ -360,23 +377,23 @@ InferenceTask complete(const Write& write, const ServeBackend& backend, const Bp
         const auto& stats = completion.stats;
         payload["usage"] = JsonObject{{"prompt_tokens", stats.prompt_tokens}, {"completion_tokens", stats.generated_tokens},
                                       {"total_tokens", stats.prompt_tokens + stats.generated_tokens}};
-        reply(write, "200 OK", payload);
+        reply(write, "200 OK", payload, turn.id());
     }
 }
 
 InferenceTask complete_agent(const Write& write, const ServeBackend& backend, const BpeTokenizer& tokenizer,
                     const std::string& name, agent::Protocol protocol, const agent::AgentRequest& request,
                     const agent::AgentPrompt& rendered, const std::vector<int32_t>& prompt,
-                    int system_prefix_tokens, int context, uint64_t request_id, const JsonConstraint* constraint,
+                    int system_prefix_tokens, int context, Telemetry::Turn& turn, const JsonConstraint* constraint,
                     std::span<const InputEmbedding> embeds, const ServeSpeculation& speculation, const std::atomic_bool& cancelled) {
     const int64_t created = std::time(nullptr);
     const char* prefix = protocol == agent::Protocol::chat ? "chatcmpl-" :
                          protocol == agent::Protocol::responses ? "resp_" : "msg_";
-    const auto id = prefix + std::to_string(created) + "-" + std::to_string(request_id);
+    const auto id = prefix + std::to_string(created) + "-" + std::to_string(turn.id());
     const int limit = validate_output_budget(backend, request.generation, context, prompt.size());
     agent::EventSink event;
     if (request.generation.stream) {
-        if (!start_stream(write)) co_return;
+        if (!start_stream(write, turn.id())) co_return;
         event = [&write](std::string_view type, std::string_view data) { return send_event(write, type, data); };
     }
     agent::AgentResponse response(protocol, id, name, created, request.stream_usage, std::move(event));
@@ -387,16 +404,18 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
                              [&](std::string_view thought) { response.thought(thought); });
     try {
         Completion completion;
-        auto task = generate(backend, tokenizer, prompt, request.generation, limit,
+        auto generation = request.generation;
+        generation.thinking_budget = rendered.thinking_budget;
+        auto task = generate(backend, tokenizer, prompt, generation, limit,
             [&](const std::string& text) {
                 if (constraint) response.text(text);
                 else parser.push(text);
                 return response.connected();
-            }, constraint, embeds, speculation, cancelled, completion, [&](int input_tokens, int cached_tokens) {
+            }, constraint, embeds, speculation, cancelled, completion, turn, [&](int input_tokens, int cached_tokens) {
                 if (protocol == agent::Protocol::messages) response.start(input_tokens, cached_tokens);
                 else response.set_input_usage(input_tokens, cached_tokens);
                 return response.connected();
-            }, system_prefix_tokens, rendered.open_thought, tokenizer.token_id("</think>"),
+            }, system_prefix_tokens, rendered.open_thought, rendered.think_close_id,
             [&] { return !constraint && parser.in_thought(); });
         for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
         if (!response.connected() || completion.finish == agent::Finish::cancelled) co_return;
@@ -407,11 +426,14 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
         }
         const auto reason = completion.finish == agent::Finish::length && parser.truncated_call()
             ? agent::Finish::truncated_tool_call : completion.finish;
+        auto details = diagnostics(completion, speculation, !embeds.empty());
+        details["reasoning"] = rendered.reasoning;
         response.finish(reason, completion.stats.generated_tokens, completion.stop_sequence,
-                        diagnostics(completion, speculation, !embeds.empty()), completion.reasoning_tokens);
-        if (!request.generation.stream) reply(write, "200 OK", response.body());
+                        std::move(details), completion.reasoning_tokens);
+        if (!request.generation.stream) reply(write, "200 OK", response.body(), turn.id());
     } catch (const std::exception& e) {
         if (!request.generation.stream) throw;
+        turn.finish("failed");
         response.error(e.what());
     }
 }
@@ -462,8 +484,15 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         port = ntohs(addr.ss_family == AF_INET6 ? reinterpret_cast<sockaddr_in6*>(&addr)->sin6_port
                                                : reinterpret_cast<sockaddr_in*>(&addr)->sin_port);
     }
+    const Dashboard dashboard;
+    if (backend.dashboard_port && !dashboard.available())
+        throw std::invalid_argument("--dashboard-port requires the built dashboard/ beside the executable");
+    Socket monitor(backend.dashboard_port && backend.dashboard_port != port
+        ? listen_on("127.0.0.1", backend.dashboard_port) : invalid_socket);
     StopHandler stop_handler;
-    uint64_t request_id = 0;
+    Telemetry telemetry;
+    auto reasoning = agent::reasoning_capabilities(tokenizer);
+    if (backend.diffusion_block) reasoning["supports_budget"] = false;
     std::map<JsonRoot, JsonConstraint> json_constraints;
     std::mutex health_mutex;
     JsonObject snapshot;
@@ -471,6 +500,8 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         auto health = backend.health();
         health["backend"] = backend.backend_name;
         health["engine_version"] = FUSIONRT_VERSION;
+        health["api_port"] = port;
+        health["reasoning"] = reasoning;
         health["device"] = backend.device_name;
         health["vision"] = vision;
         health["block_diffusion"] = backend.diffusion_block != 0;
@@ -486,7 +517,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
     refresh_health();
 
     auto post = [&](const Write& write, Request& req, std::optional<agent::Protocol> protocol,
-                    const std::atomic_bool& cancelled) -> InferenceTask {
+                    const std::atomic_bool& cancelled, Telemetry::Turn& turn) -> InferenceTask {
         if (backend.ensure_loaded && backend.ensure_loaded()) refresh_health();
         JsonValue parsed = [&] {
             try {
@@ -500,11 +531,14 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         const auto& obj = parsed.as_object();
         const int context = backend.active_max_context ? backend.active_max_context() : backend.max_context;
         const auto active_spec = backend.active_speculation ? backend.active_speculation() : speculation;
-        const auto id = ++request_id;
         if (protocol) {
             const auto input = agent::parse_request(obj, *protocol, vision);
             parsed = JsonValue{};
             const auto rendered = agent::render_prompt(input, tokenizer, preset_images);
+            if (backend.diffusion_block && rendered.thinking_budget > 0)
+                throw std::invalid_argument("Explicit thinking budgets are unavailable with block diffusion");
+            turn.configure(rendered.images.empty() || active_spec.mtp ? active_spec.mode() : "none", rendered.reasoning);
+            if (!rendered.images.empty()) turn.vision();
             ServePrompt prompt;
             if (rendered.images.empty()) prompt.tokens = http::encode_prompt(tokenizer, rendered.text, context);
             else prompt = backend.encode_vision(rendered.text, rendered.images, rendered.image_offsets, context);
@@ -524,12 +558,14 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                 constraint = &json_constraints.try_emplace(root, tokenizer, cfg.vocab_size, root).first->second;
             }
             auto task = complete_agent(write, backend, tokenizer, model_name, *protocol, input, rendered, prompt.tokens,
-                                       system_prefix_tokens, context, id, constraint, prompt.inputs_embeds, active_spec, cancelled);
+                                       system_prefix_tokens, context, turn, constraint, prompt.inputs_embeds, active_spec, cancelled);
             for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
         } else {
             const auto& text = agent::field(obj, "prompt");
             if (!text.is_string()) throw std::invalid_argument("prompt must be a string");
             const auto params = agent::parse_generation(obj, "max_tokens");
+            turn.configure(preset_images.empty() || active_spec.mtp ? active_spec.mode() : "none");
+            if (!preset_images.empty()) turn.vision();
             ServePrompt prompt;
             if (preset_images.empty()) prompt.tokens = http::encode_prompt(tokenizer, text.as_string(), context);
             else {
@@ -545,15 +581,19 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             }
             parsed = JsonValue{};
             auto task = complete(write, backend, tokenizer, model_name, prompt.tokens, params, context,
-                                 id, prompt.inputs_embeds, active_spec, cancelled);
+                                 turn, prompt.inputs_embeds, active_spec, cancelled);
             for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
         }
     };
-    auto execute = [&](std::shared_ptr<ResponsePipe> pipe, Request req, std::optional<agent::Protocol> protocol) -> InferenceTask {
+    auto execute = [&](std::shared_ptr<ResponsePipe> pipe, Request req, std::optional<agent::Protocol> protocol,
+                       std::unique_ptr<Telemetry::Turn> turn) -> InferenceTask {
         const Write enqueue = [&](std::string_view bytes) { return pipe->write(bytes); };
         try {
-            auto task = post(enqueue, req, protocol, pipe->cancelled);
+            turn->prepare();
+            auto task = post(enqueue, req, protocol, pipe->cancelled, *turn);
             for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
+            turn->finish(pipe->cancelled.load(std::memory_order_relaxed) ? "cancelled" : "completed");
+            co_return;
         } catch (const PromptContextError& e) {
             error(enqueue, "400 Bad Request", e.what(), protocol, "context_length_exceeded");
         } catch (const std::invalid_argument& e) {
@@ -561,6 +601,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         } catch (const std::exception& e) {
             error(enqueue, "500 Internal Server Error", e.what(), protocol);
         }
+        turn->finish("failed");
     };
     const auto refresh_health_safely = [&] {
         try {
@@ -616,7 +657,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
     });
     startup.get();
 
-    auto handle = [&](SocketHandle fd, std::stop_token stop) {
+    auto handle = [&](SocketHandle fd, std::stop_token stop, bool monitor_only) {
         if (!set_nonblocking(fd)) return;
         const auto deadline = Clock::now() + 6s;
         const Write write = [&](std::string_view bytes) { return send_all(fd, bytes, deadline, stop); };
@@ -624,7 +665,11 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         try {
             auto req = read_request(fd, protocol, stop);
             if (!req) return;
-            if (req->method == "OPTIONS") {
+            if (req->method == "GET" && dashboard.respond(req->path, write)) return;
+            if (monitor_only && (req->method != "GET" || (req->path != "/health" &&
+                req->path != "/v1/telemetry" && req->path != "/v1/telemetry/stream"))) {
+                error(write, "404 Not Found", "Unknown dashboard route");
+            } else if (req->method == "OPTIONS") {
                 write(std::string("HTTP/1.1 204 No Content\r\nConnection: close\r\n") + cors + "\r\n");
             } else if (req->method == "GET" && req->path == "/health") {
                 JsonObject health;
@@ -633,12 +678,17 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                     health = snapshot;
                 }
                 reply(write, "200 OK", health);
+            } else if (req->method == "GET" && req->path == "/v1/telemetry") {
+                reply(write, "200 OK", telemetry.snapshot());
+            } else if (req->method == "GET" && req->path == "/v1/telemetry/stream") {
+                telemetry.stream(fd, stop);
             } else if (req->method == "GET" && req->path == "/v1/models") {
                 reply(write, "200 OK", JsonObject{{"object", "list"}, {"data", JsonArray{JsonObject{
-                      {"id", model_name}, {"object", "model"}, {"created", int64_t{0}}, {"owned_by", "fusionrt"}}}}});
+                      {"id", model_name}, {"object", "model"}, {"created", int64_t{0}}, {"owned_by", "fusionrt"},
+                      {"reasoning", reasoning}}}}});
             } else if (req->method == "POST" && (protocol || req->path == "/v1/completions")) {
                 auto pipe = std::make_shared<ResponsePipe>();
-                const bool queued = queue.try_push({pipe, execute(pipe, std::move(*req), protocol)});
+                const bool queued = queue.try_push({pipe, execute(pipe, std::move(*req), protocol, telemetry.enqueue())});
                 if (queued) pipe->flush(fd, stop);
                 else error(write, "503 Service Unavailable", "Inference queue is full", protocol);
             } else error(write, "404 Not Found", "Unknown route", protocol);
@@ -660,13 +710,17 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
     std::vector<Connection> connections;
     std::cout << "fusionrt listening on " << host << ':' << port << " max_seq=" << cfg.dense.max_seq_len
               << " backend=" << backend.backend_name << " kv_type=" << snapshot.at("kv_dtype").as_string() << '\n' << std::flush;
+    if (dashboard.available()) std::cout << "FusionRT dashboard: http://"
+        << (monitor.get() == invalid_socket ? host : "127.0.0.1") << ':'
+        << (backend.dashboard_port ? backend.dashboard_port : port) << "/dashboard\n" << std::flush;
     if (on_listen) on_listen(port);
     while (!StopHandler::stopping.load(std::memory_order_relaxed) && !shutdown.stop_requested()) {
         std::erase_if(connections, [](const auto& connection) { return connection.done->load(std::memory_order_acquire); });
-        const int incoming = socket_ready(listener.get(), false, 100);
+        const int incoming = incoming_listener(listener.get(), monitor.get(), 100);
         if (incoming < 0 && !would_block()) throw std::runtime_error("HTTP listener wait failed");
         if (incoming <= 0) continue;
-        Socket client(accept(listener.get(), nullptr, nullptr));
+        const bool monitor_only = incoming == 2;
+        Socket client(accept(monitor_only ? monitor.get() : listener.get(), nullptr, nullptr));
         if (client.get() == invalid_socket) continue;
         constexpr size_t max_connections = 32;
         if (connections.size() >= max_connections) {
@@ -679,8 +733,8 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             continue;
         }
         auto done = std::make_shared<std::atomic_bool>(false);
-        connections.push_back({done, std::jthread([&, done, client = std::move(client)](std::stop_token stop) {
-            handle(client.get(), stop);
+        connections.push_back({done, std::jthread([&, done, monitor_only, client = std::move(client)](std::stop_token stop) {
+            handle(client.get(), stop, monitor_only);
             done->store(true, std::memory_order_release);
         })});
     }
@@ -705,11 +759,13 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
                            const std::function<void(int)>& on_listen) {
     const auto& cfg = model.config();
     const bool vision_configured = vision != nullptr || static_cast<bool>(lifecycle.vision);
+    std::vector<CachedVisionImage> image_cache;
     if (block_diffusion && (!cfg.block_diffusion.block_size || vision_configured || speculation.enabled()))
         throw std::invalid_argument("Block diffusion serving requires Clover preview weights without images or speculation");
     if (!block_diffusion && model.num_slots() == 1) model.enable_secondary_cache_slot(true);
     ServeBackend backend{};
     backend.backend_name = "cuda";
+    backend.dashboard_port = lifecycle.dashboard_port;
     backend.device_name = ctx.info().name;
     backend.max_context = model.cuda_is_loaded() ? std::min(cfg.dense.max_seq_len, model.cuda_max_active_tokens())
                                                  : cfg.dense.max_seq_len;
@@ -736,11 +792,13 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
     };
     backend.sleep_idle = [&]() -> bool {
         if (!model.cuda_is_loaded() || model.cuda_is_sleeping()) return false;
+        image_cache.clear();
         model.sleep_cuda(ctx);
         return model.cuda_is_sleeping();
     };
     backend.unload_idle = [&]() -> bool {
         if (!model.cuda_is_loaded()) return false;
+        image_cache.clear();
         model.unload_cuda(ctx);
         if (lifecycle.on_unload) lifecycle.on_unload();
         return !model.cuda_is_loaded();
@@ -772,8 +830,9 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
         backend.encode_vision = [&, vision](auto text, auto images, auto offsets, int context) {
             const VisionEncoder* active_vision = lifecycle.vision ? lifecycle.vision() : vision;
             if (!active_vision) throw std::runtime_error("Vision encoder is not loaded");
+            image_cache.resize(images.size());
             auto prompt = encode_vision_prompt(ctx, *active_vision, tokenizer, text, images, offsets, context,
-                                               model.cuda_transient_vision_reserve_bytes());
+                                               model.cuda_transient_vision_reserve_bytes(), image_cache);
             return ServePrompt{std::move(prompt.tokens), std::move(prompt.inputs_embeds), std::move(prompt.images)};
         };
     }
@@ -785,6 +844,11 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
         };
     }
     backend.validate_capacity = [&](int tokens) { model.validate_cuda_kv_capacity(tokens); };
+    backend.resident_experts = [&] {
+        int total = 0;
+        for (const auto& layer : model.moe_layers()) total += layer.cfg.gpu_resident_experts;
+        return total;
+    };
     backend.reset_state = [&] { FUSIONRT_CUDA_CHECK(cudaSetDevice(ctx.info().device_id)); };
     backend.health = [&] {
         const bool loaded = model.cuda_is_loaded();
@@ -793,6 +857,7 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
                                         loaded ? model.cuda_cache_memory() : ModelMemory{});
         health["loaded"] = loaded;
         health["sleeping"] = loaded && model.cuda_is_sleeping();
+        if (loaded) health["graph_enabled"] = graph.value_or(model.recommended_cuda_graph());
         health["kv_dtype_requested"] = ctx.requested_kv_dtype() ? dtype_name(*ctx.requested_kv_dtype()) : "auto";
         health["kv_dtype"] = dtype_name(loaded ? model.cuda_kv_dtype() : ctx.kv_dtype());
         if (const auto placement = model.cuda_placement()) {
@@ -841,11 +906,12 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
 void serve_http(VkContext& ctx, FusionModel& model, const BpeTokenizer& tokenizer,
                 const std::string& model_name, const std::string& host, int port,
                 const VulkanVisionEncoder* vision, std::span<const Image> preset_images,
-                ServeSpeculation speculation, std::stop_token shutdown) {
+                ServeSpeculation speculation, std::stop_token shutdown, int dashboard_port) {
     if (speculation.enabled()) throw std::invalid_argument("Speculative decoding requires CUDA");
     const auto& cfg = model.config();
     ServeBackend backend{};
     backend.backend_name = "vulkan";
+    backend.dashboard_port = dashboard_port;
     backend.device_name = ctx.info().name;
     backend.max_context = cfg.dense.max_seq_len;
     backend.generate = [&](const auto& prompt, int limit, auto& stats, const GenerationOptions& options) {

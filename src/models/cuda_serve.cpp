@@ -1,5 +1,6 @@
 #include "fusionrt/models.h"
 #include "cuda_executor.h"
+#include "cuda_prefill_progress.h"
 #include "multimodal_positions.h"
 #include "fusionrt/cuda_kernels.h"
 
@@ -31,6 +32,7 @@ struct ServeTurn : GenerationBatchItem {
     bool graph;
     GenerationStats& stats;
     GenerationOptions options;
+    CudaPrefillProgress progress{options};
     std::mt19937_64 rng;
     JsonGrammarState grammar;
     CudaExecutor::Request<CudaExecutor::Decode> decode{nullptr, nullptr};
@@ -189,6 +191,7 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
                 }
             } else sessions_->reset_kv_and_state(ctx);
             stats.prefilled_tokens = stats.prompt_tokens - turn.pos;
+            if (turn.progress.enabled()) turn.progress.start(turn.pos);
             if (turn.graph && (json || opts.sampling.temperature > 0.f || opts.sampling.repeat_penalty != 1.f ||
                                (!executor_->can_use_cuda_graph() && !executor_->supports_split_cuda_graph() &&
                                 !executor_->has_graph_prefix(true)))) {
@@ -215,7 +218,8 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
                     if (has_anchor) rows = std::min(rows, opts.prefix_anchor_tokens - turn.pos);
                     executor_->execute_prefill_chunks(ctx, turn.tokens.data() + turn.pos, rows, turn.pos, true,
                         nullptr, nullptr, rows == left, turn.reuse() && sessions_->needs_checkpoint(), suffix.spans,
-                        opts.cancel, nullptr, false, opts.prefix_anchor_tokens, nullptr, suffix.rope_offset);
+                        opts.cancel, nullptr, false, opts.prefix_anchor_tokens, nullptr, suffix.rope_offset,
+                        nullptr, turn.progress.enabled());
                     turn.pos += rows;
                     if (turn.reuse()) {
                         const bool at_anchor = sessions_->needs_checkpoint() && opts.prefix_anchor_tokens > 0 &&

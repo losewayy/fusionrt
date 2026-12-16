@@ -1,0 +1,166 @@
+#pragma once
+
+#include "agent.h"
+#include "test_temp_directory.h"
+
+#include <algorithm>
+#include <array>
+
+namespace fusionrt::test {
+
+inline BpeTokenizer reasoning_tokenizer(std::string pre, std::string tmpl) {
+    TestTempDirectory tmp{"reasoning"};
+    const auto path = (tmp.dir / "model.gguf").string();
+    std::vector<std::string> tokens{"<pad>", "<bos>", "<|im_end|>", "<|im_start|>", "<think>", "</think>",
+        "<|turn>", "<turn|>", "<|think|>", "<|channel>", "<channel|>", "\xC4\xA0", "\xC4\x8A"};
+    for (int b = 33; b <= 126; ++b) tokens.emplace_back(1, static_cast<char>(b));
+    const std::map<std::string, GgufMetaValue> meta{
+        {"tokenizer.ggml.model", std::string(pre == "gemma4" ? "gemma4" : "gpt2")},
+        {"tokenizer.ggml.pre", pre}, {"tokenizer.ggml.tokens", tokens},
+        {"tokenizer.ggml.bos_token_id", uint32_t{1}}, {"tokenizer.ggml.eos_token_id", uint32_t{2}},
+        {"tokenizer.chat_template", tmpl}};
+    GgufFile gguf;
+    BpeTokenizer tokenizer;
+    std::string error;
+    if (!GgufFile::write_v3(path, meta, {}, &error) || !gguf.load(path, &error) || !tokenizer.load_from_gguf(gguf))
+        throw std::runtime_error("Reasoning tokenizer: " + error);
+    return tokenizer;
+}
+
+inline void test_native_reasoning() {
+    using namespace agent;
+    const auto check = [](bool ok, const char* label) {
+        if (!ok) throw std::runtime_error(std::string("Native reasoning: ") + label);
+    };
+    const auto parse = [](const char* json, Protocol protocol = Protocol::chat) {
+        return parse_request(JsonValue::parse(json).as_object(), protocol);
+    };
+    const auto chat = [](std::string effort = "") {
+        JsonObject body{{"messages", JsonArray{JsonObject{{"role", "user"}, {"content", "Q"}}}}};
+        if (!effort.empty()) body["reasoning_effort"] = effort;
+        return parse_request(body, Protocol::chat);
+    };
+    const auto qwen4 = reasoning_tokenizer("qwen4", "<|im_start|>assistant\n<think>");
+    const auto capabilities = reasoning_capabilities(qwen4);
+    check(capabilities.at("mode").as_string() == "effort" &&
+          capabilities.at("efforts").dump(0) == R"(["off","low","high","xhigh"])" &&
+          capabilities.at("default_effort").as_string() == "high" && std::get<bool>(capabilities.at("supports_budget").val),
+          "Qwen4 advertises its own levels and default");
+    for (const auto& [input, actual] : std::array<std::pair<const char*, const char*>, 9>{{
+             {"", "high"}, {"none", "off"}, {"off", "off"}, {"minimal", "low"}, {"low", "low"},
+             {"medium", "high"}, {"high", "high"}, {"xhigh", "xhigh"}, {"max", "xhigh"}}}) {
+        const auto req = chat(input);
+        const auto prompt = render_prompt(req, qwen4);
+        const auto system = std::string("<|im_start|>system\nReasoning effort is set to ") + actual + ".<|im_end|>\n";
+        const bool enabled = std::string_view(actual) != "off";
+        check(req.generation.reasoning_effort == input && prompt.reasoning.at("effective_effort").as_string() == actual &&
+              prompt.open_thought == enabled && prompt.thinking_budget == 0 && prompt.system_prefix_chars == system.size() &&
+              prompt.text == system + "<|im_start|>user\nQ<|im_end|>\n<|im_start|>assistant\n<think>" +
+                             (enabled ? "" : "</think>"), "Qwen4 native system, aliases and tight prefill");
+    }
+    // All protocols carry the original effort and a separate hard cap.
+    for (const auto& req : {
+        parse(R"({"messages":[{"role":"user","content":"Q"}],"chat_template_kwargs":{"reasoning_effort":"low"},"thinking_budget":33})"),
+        parse(R"({"input":"Q","reasoning":{"effort":"low","budget_tokens":33}})", Protocol::responses),
+        parse(R"({"messages":[{"role":"user","content":"Q"}],"thinking":{"type":"adaptive","budget_tokens":33},"output_config":{"effort":"low"}})", Protocol::messages)
+    }) {
+        const auto first = render_prompt(req, qwen4);
+        check(req.generation.reasoning_effort == "low" && first.thinking_budget == 33 && first.open_thought &&
+              first.text.starts_with("<|im_start|>system\nReasoning effort is set to low."), "independent cap and effort");
+    }
+    const auto tool = parse(R"({
+        "messages":[{"role":"system","content":"sys"},{"role":"user","content":"Q"},
+          {"role":"assistant","reasoning_content":" why ","content":null,"tool_calls":[
+            {"type":"function","id":"a","function":{"name":"f","arguments":"{}"}},
+            {"type":"function","id":"b","function":{"name":"f","arguments":"{}"}}]},
+          {"role":"tool","tool_call_id":"b","content":"second"},
+          {"role":"tool","tool_call_id":"a","content":"first"}],
+        "tools":[{"type":"function","function":{"name":"f"}}],"reasoning_effort":"xhigh"})");
+    const auto tool_prompt = render_prompt(tool, qwen4);
+    check(tool_prompt.text.starts_with("<|im_start|>system\nReasoning effort is set to xhigh.\n\n# Tools") &&
+          tool_prompt.text.substr(0, tool_prompt.system_prefix_chars).ends_with("<|im_start|>system\nsys<|im_end|>\n") &&
+          tool_prompt.text.find("<think>why</think><tool_call>\n<function=f>\n") != std::string::npos &&
+          tool_prompt.text.find("<|im_start|>tool\nfirst\n<|im_end|>\n<|im_start|>tool\nsecond\n<|im_end|>") != std::string::npos,
+          "Qwen4 tools, system boundary, call order and native tool turns");
+    auto forced = tool;
+    forced.choice = Choice::required;
+    const auto required = render_prompt(forced, qwen4);
+    check(required.call_prefix == "<tool_call>\n" && required.text.ends_with("<think></think><tool_call>\n"),
+          "required tool prefill must not split the BPE token at the start of a function name");
+    forced.choice = Choice::named;
+    forced.tool_name = "f";
+    const auto named = render_prompt(forced, qwen4);
+    check(!named.open_thought && named.text.ends_with("<think></think><tool_call>\n<function=f>\n") &&
+          named.reasoning.at("effective_effort").as_string() == "off", "forced tool closes the thought");
+    std::string argument;
+    ToolParser tool_parser(forced, named, [](std::string_view) {}, [&](ToolCall call) {
+        argument = call.arguments.at("key").as_string();
+    });
+    tool_parser.push("<parameter=key>\n 75001 &amp; \n</parameter>\n</function>\n</tool_call>");
+    tool_parser.finish();
+    check(argument == " 75001 &amp; ", "Qwen4 tool parameters preserve literal text");
+    const auto json = render_prompt(parse(R"({"input":"Q","reasoning":{"effort":"high","budget_tokens":123},
+        "text":{"format":{"type":"json_object"}}})", Protocol::responses), qwen4);
+    check(!json.open_thought && json.thinking_budget == 0 && json.text.ends_with("<think></think>") &&
+          json.reasoning.at("source").as_string() == "json", "JSON mode overrides thought and cap");
+    for (const auto& req : {
+        parse(R"({"messages":[{"role":"user","content":"Q"}],"reasoning_effort":"off","thinking_budget":55})"),
+        parse(R"({"input":"Q","reasoning":{"effort":"low","enabled":false,"budget_tokens":55}})", Protocol::responses),
+        parse(R"({"messages":[{"role":"user","content":"Q"}],"thinking":{"type":"adaptive","budget_tokens":55},"output_config":{"effort":"off"}})", Protocol::messages)
+    }) {
+        const auto prompt = render_prompt(req, qwen4);
+        check(prompt.reasoning.at("requested_budget_tokens").as_int() == 55 && prompt.thinking_budget == 0 &&
+              !prompt.open_thought && prompt.text.starts_with("<|im_start|>system\nReasoning effort is set to off."),
+              "explicit opt-out takes priority over a cap");
+    }
+
+    const auto qwen38 = reasoning_tokenizer("qwen35",
+        "enable_thinking reasoning_effort ('xhigh', 'medium', 'low') "
+        "'Reasoning effort is set to low. Short.' 'Reasoning effort is set to xhigh. Long.' "
+        "add_generation_prompt '<think>\\n'");
+    check(reasoning_capabilities(qwen38).at("efforts").dump(0) == R"(["off","low","medium","xhigh"])" &&
+          render_prompt(chat(), qwen38).text.starts_with("<|im_start|>system\nReasoning effort is set to xhigh. Long.") &&
+          render_prompt(chat("low"), qwen38).text.starts_with("<|im_start|>system\nReasoning effort is set to low. Short.") &&
+          render_prompt(chat("medium"), qwen38).text.starts_with("<|im_start|>user\nQ") &&
+          render_prompt(chat("off"), qwen38).text.ends_with("<think>\n\n</think>\n\n"),
+          "Qwen3.8/Bonsai use the template's native instruction literals and neutral medium");
+    const auto qwen35 = reasoning_tokenizer("qwen35",
+        "add_generation_prompt enable_thinking is defined and enable_thinking is true '<think>\\n' else '<think>\\n\\n</think>\\n\\n'");
+    const auto qwen3 = reasoning_tokenizer("qwen2",
+        "add_generation_prompt enable_thinking is false '<think>\\n\\n</think>\\n\\n'");
+    check(!render_prompt(chat(), qwen35).open_thought && render_prompt(chat("on"), qwen35).open_thought &&
+          render_prompt(chat("low"), qwen35).thinking_budget == 0 &&
+          reasoning_capabilities(qwen35).at("mode").as_string() == "toggle" &&
+          render_prompt(chat("on"), qwen3).text.ends_with("<|im_start|>assistant\n") &&
+          render_prompt(chat("off"), qwen3).text.ends_with("<think>\n\n</think>\n\n"),
+          "Qwen3 and Qwen3.5 generation branches differ");
+    const auto capped = parse(R"({"input":"Q","reasoning":{"budget_tokens":50}})", Protocol::responses);
+    check(render_prompt(capped, qwen3).open_thought && render_prompt(capped, qwen3).thinking_budget == 50,
+          "explicit Qwen3 cap prefills the thought");
+    const auto plain = reasoning_tokenizer("qwen2", "<|im_start|>assistant\n");
+    check(reasoning_capabilities(plain).at("mode").as_string() == "none" &&
+          render_prompt(capped, plain).thinking_budget == 0 && render_prompt(chat("high"), plain).text == render_prompt(chat(), plain).text,
+          "plain ChatML does not inherit controls from its vocabulary");
+
+    const auto gemma = reasoning_tokenizer("gemma4", "<|turn>model\n");
+    const auto enabled = chat("on");
+    const auto first = render_prompt(enabled, gemma);
+    check(first.text == "<|turn>system\n<|think|>\n<turn|>\n<|turn>user\nQ<turn|>\n<|turn>model\n" &&
+          !first.open_thought && first.think_close_id == gemma.token_id("<channel|>") &&
+          render_prompt(chat(), gemma).text.starts_with("<|turn>user\n") &&
+          render_prompt(capped, gemma).text.ends_with("<|turn>model\n<|channel>thought\n"),
+          "Gemma4 switch, default and decoder cap");
+    std::string text, thought;
+    const std::string output = "<|channel>thought\nwhy\n<channel|>yes";
+    ToolParser parser(enabled, first, [&](std::string_view s) { text += s; }, [](ToolCall) {},
+                      [&](std::string_view s) { thought += s; });
+    for (const auto c : output) parser.push(std::string_view(&c, 1));
+    parser.finish();
+    auto second = enabled;
+    second.messages.push_back({Role::assistant, {Thought{thought}, text}});
+    second.messages.push_back({Role::user, {std::string("Q2")}});
+    check(text == "yes" && thought == "why\n" && render_prompt(second, gemma).text.starts_with(first.text + output),
+          "Gemma4 split channel markers, parsing and replay");
+}
+
+}  // namespace fusionrt::test

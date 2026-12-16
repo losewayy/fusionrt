@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $EngineBuild,
-    [string] $EngineSource = (Join-Path $PSScriptRoot '../../fusionrt'),
+    [string] $EngineSource = (Join-Path $PSScriptRoot '../..'),
     [string] $Launcher = (Join-Path $PSScriptRoot '../build/fusionrt-launcher.exe'),
     [string] $OutputDirectory = (Join-Path $PSScriptRoot '../build/releases'),
     [string] $CudaRoot = $env:CUDA_PATH,
@@ -102,6 +102,11 @@ try {
     [void] (New-Item -ItemType Directory -Path $bundle)
     Copy-Item -LiteralPath $engine -Destination (Join-Path $bundle 'fusionrt.exe')
     Copy-Item -LiteralPath $launcherFile -Destination (Join-Path $bundle 'fusionrt-launcher.exe')
+    $dashboardDirectory = Join-Path $PSScriptRoot '../build/dashboard'
+    $dashboard = New-Item -ItemType Directory -Path (Join-Path $bundle 'dashboard')
+    foreach ($asset in 'dashboard.html', 'dashboard.js', 'dashboard.css', 'THIRD_PARTY_LICENSES.txt') {
+        Copy-Item -LiteralPath (Join-Path $dashboardDirectory $asset) -Destination $dashboard.FullName
+    }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'windows-quickstart.md') -Destination (Join-Path $bundle 'START-HERE.md')
     if ($UseInstalledCuda) {
         Add-Content -LiteralPath (Join-Path $bundle 'START-HERE.md') -Encoding UTF8 -Value @(

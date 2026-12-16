@@ -1,69 +1,178 @@
-import type { Conversation, Message, TurnUsage } from './history'
-import { streamRate } from './metrics'
-import type { Health, Placement } from './runtime'
+import type { TurnUsage } from './history'
+import type { Copy } from './i18n'
+import type { Placement } from './runtime'
 
-export type Trace = {
-  id: string
-  conversationId: string
-  modelName: string
-  usage: TurnUsage
-  decode?: number
-  prefill?: number
-  hit?: number
-  kind: 'decode' | 'prefill'
-  finishReason?: string
+export type RequestRow = {
+  id: number
+  phase: 'queued' | 'preparing' | 'vision' | 'prefill' | 'decode' | 'completed' | 'cancelled' | 'failed'
+  prompt_tokens?: number
+  cached_tokens?: number
+  prefilled_tokens?: number
+  prefill_partial?: boolean
+  prefill_progress?: number
+  generated_tokens: number
+  reasoning_tokens?: number
+  prefill_ms?: number
+  decode_ms?: number
+  elapsed_ms: number
+  queue_ms?: number
+  prepare_ms?: number
+  first_token_ms?: number
+  prefill_tok_s?: number
+  decode_tok_s?: number
+  reasoning?: { requested_effort: string; effective_effort: string; budget_tokens: number }
+  speculative_mode?: string
+  speculative_active?: boolean
+  spec_proposed?: number
+  spec_accepted?: number
+  cuda_graph?: boolean
+  gpu_resident_experts?: number
+  total_expert_routes?: number
+  vram_hit_routes?: number
 }
 
-export type Sample = { decode?: number; prefill?: number; hit?: number; vram?: number; host?: number }
+type Frame = { instance: string; active: RequestRow[]; recent?: RequestRow[] }
+const sampleLimit = 120
+export type Point = { ms: number; rate: number; partial?: boolean }
+export type Curves = { prefill: Point[]; decode: Point[] }
+export type Feed = Required<Frame> & {
+  status: 'connecting' | 'online' | 'reconnecting' | 'offline' | 'paused'
+  curves: Map<number, Curves>
+}
 
-export const sampleWindow = 40
+export function emptyFeed(status: Feed['status'] = 'connecting'): Feed {
+  return { status, instance: '', active: [], recent: [], curves: new Map() }
+}
 
-export function prefillRate(usage: TurnUsage) {
-  const tokens = usage.inputTokens
-  const seconds = (usage.firstTokenMs ?? 0) / 1000
-  return tokens && seconds > 0 ? tokens / seconds : undefined
+// Keep separate time axes: prefill can be over before a single decode sample arrives.
+// An end-of-request average is a summary, not another observation of the live rate.
+function record(points: Point[], ms?: number, rate?: number, partial?: boolean) {
+  if (ms == null || rate == null || !Number.isFinite(ms) || !Number.isFinite(rate)) return points
+  const last = points.at(-1)
+  if (last && last.ms === ms && last.rate === rate && last.partial === partial) return points
+  const retained = last && last.ms === ms ? points.slice(0, -1) : points.slice(1 - sampleLimit)
+  return [...retained, { ms, rate, partial }]
+}
+
+export function updateFeed(previous: Feed, frame: Frame): Feed {
+  const same = previous.instance === frame.instance
+  const recent = frame.recent?.slice(0, 50) ?? (same ? previous.recent : [])
+  const curves = new Map<number, Curves>()
+  for (const row of frame.active) {
+    const prior = same ? previous.curves.get(row.id) : undefined
+    const prefill = prior?.prefill ?? []
+    const decode = prior?.decode ?? []
+    curves.set(row.id, {
+      prefill: record(prefill, row.prefill_ms, row.prefill_tok_s, row.prefill_partial),
+      decode: row.phase === 'decode' ? record(decode, row.decode_ms, row.decode_tok_s) : decode,
+    })
+  }
+  if (same) {
+    for (const row of recent) {
+      const prior = previous.curves.get(row.id)
+      if (prior) curves.set(row.id, prior)
+    }
+  }
+  return { status: 'online', instance: frame.instance, active: frame.active, recent, curves }
+}
+
+export function subscribeTelemetry(receive: (feed: Feed) => void) {
+  let feed = emptyFeed()
+  let source: EventSource
+  let retry: ReturnType<typeof setTimeout> | undefined
+  receive(feed)
+
+  function reconnect() {
+    // Network drops reconnect natively. A closed source (e.g. HTTP 503 during
+    // engine restart) needs a new EventSource instead.
+    clearTimeout(retry)
+    const curves = new Map(feed.curves)
+    // Keep finished traces, but don't join two live samples across a lost connection.
+    for (const row of feed.active) curves.delete(row.id)
+    feed = { ...feed, status: 'reconnecting', active: [], curves }
+    receive(feed)
+    if (source.readyState === EventSource.CLOSED) retry = setTimeout(connect, 2000)
+  }
+
+  function connect() {
+    source = new EventSource('/v1/telemetry/stream')
+    source.onerror = reconnect
+    source.onmessage = (event) => {
+      let frame: Frame
+      try {
+        frame = JSON.parse(event.data)
+        if (typeof frame.instance !== 'string' || !Array.isArray(frame.active) ||
+            (frame.recent !== undefined && !Array.isArray(frame.recent))) throw new Error('Invalid snapshot')
+        feed = updateFeed(feed, frame)
+      } catch {
+        source.close()
+        reconnect()
+        return
+      }
+      receive(feed)
+    }
+  }
+
+  connect()
+  return () => {
+    clearTimeout(retry)
+    source.close()
+  }
+}
+
+export function currentRequest(active: RequestRow[]) {
+  return active.find((row) => row.phase === 'prefill' || row.phase === 'decode' || row.phase === 'vision')
+    ?? active.find((row) => row.phase !== 'queued') ?? active[0]
+}
+
+export function phaseLabel(t: Copy, phase: RequestRow['phase']) {
+  return {
+    queued: t.queued, preparing: t.preparing, vision: t.visionEncoding, prefill: t.prefilling,
+    decode: t.generating, completed: t.requestComplete, cancelled: t.requestCancelled, failed: t.requestFailed,
+  }[phase]
+}
+
+export function effortLabel(t: Copy, value?: string) {
+  switch (value) {
+    case 'minimal': case 'low': case 'medium': case 'high': case 'xhigh': return t[value]
+    case 'none': case 'off': return t.off
+    case 'on': return t.on
+    case 'auto': case 'default': return t.thinkingDefault
+    default: return value || '--'
+  }
+}
+
+export function freshTokens(row?: RequestRow) {
+  return row?.prompt_tokens == null || row.cached_tokens == null
+    ? undefined : Math.max(0, row.prompt_tokens - row.cached_tokens)
+}
+
+export function prefillProgress(row?: RequestRow) {
+  if (!row) return undefined
+  if (row.prefill_progress != null) return Math.min(1, Math.max(0, row.prefill_progress))
+  const fresh = freshTokens(row)
+  if (fresh === 0 && row.prompt_tokens) return 1
+  return fresh && row.prefilled_tokens != null ? Math.min(1, row.prefilled_tokens / fresh) : undefined
+}
+
+// Limit exported JSON to timing and counters, even if a future server adds
+// client metadata or text to the event.
+export function requestReport(row: RequestRow) {
+  return JSON.stringify(row, [
+    'id', 'phase', 'prompt_tokens', 'cached_tokens', 'prefilled_tokens', 'prefill_progress', 'prefill_partial',
+    'generated_tokens', 'reasoning_tokens', 'queue_ms', 'prepare_ms', 'prefill_ms', 'first_token_ms', 'decode_ms',
+    'elapsed_ms', 'prefill_tok_s', 'decode_tok_s', 'reasoning', 'requested_effort', 'effective_effort', 'budget_tokens',
+    'speculative_mode', 'speculative_active', 'spec_proposed', 'spec_accepted', 'cuda_graph',
+    'gpu_resident_experts', 'total_expert_routes', 'vram_hit_routes', 'pcie_hit_routes', 'cpu_fallback_routes',
+  ], 2)
 }
 
 export function cacheHit(usage: TurnUsage) {
-  const input = usage.inputTokens
-  return input && input > 0 && usage.cachedTokens !== undefined ? usage.cachedTokens / input : undefined
+  return ratio(usage.cachedTokens, usage.inputTokens)
 }
 
-export function dominantPhase(usage: TurnUsage): Trace['kind'] {
-  const prefill = usage.firstTokenMs ?? 0
-  return prefill > usage.elapsedMs - prefill ? 'prefill' : 'decode'
-}
-
-export function toTrace(message: Message, conversation: Conversation): Trace | undefined {
-  if (message.role !== 'assistant' || !message.usage) return undefined
-  const usage = message.usage
-  return {
-    id: 'TR-' + message.id.slice(0, 4).toUpperCase(),
-    conversationId: conversation.id,
-    modelName: message.modelName ?? conversation.modelId,
-    usage,
-    decode: streamRate(usage),
-    prefill: prefillRate(usage),
-    hit: cacheHit(usage),
-    kind: dominantPhase(usage),
-    finishReason: message.finishReason,
-  }
-}
-
-export function traceReport(trace: Trace) {
-  return {
-    id: trace.id,
-    model: trace.modelName,
-    phase: trace.kind,
-    finish_reason: trace.finishReason ?? null,
-    input_tokens: trace.usage.inputTokens ?? null,
-    output_tokens: trace.usage.completionTokens ?? null,
-    cached_tokens: trace.usage.cachedTokens ?? null,
-    ttft_ms: trace.usage.firstTokenMs ?? null,
-    decode_tok_s: trace.decode ?? null,
-    prefill_tok_s: trace.prefill ?? null,
-    elapsed_ms: Math.round(trace.usage.elapsedMs),
-  }
+export function ratio(count?: number, total?: number) {
+  return count != null && total && total > 0 ? count / total : undefined
 }
 
 export function logLevel(line: string): 'error' | 'warn' | 'info' {
@@ -71,26 +180,9 @@ export function logLevel(line: string): 'error' | 'warn' | 'info' {
   if (/\b(warn|warning)\b/i.test(line)) return 'warn'
   return 'info'
 }
-export function collectTraces(conversations: Conversation[]) {
-  return conversations.flatMap((conversation) =>
-    [...conversation.messages].reverse().flatMap((message) => toTrace(message, conversation) ?? []))
-}
-
-export function pushSample(samples: Sample[], sample: Sample) {
-  return [...samples.slice(-(sampleWindow - 1)), sample]
-}
 
 export function devicePlan(placement: Placement) {
   return placement.required_device_bytes + placement.attached_device_bytes
-}
-
-export function expertResidency(placement: Placement) {
-  return placement.total_experts > 0 ? placement.gpu_resident_experts / placement.total_experts : undefined
-}
-
-export function hostResidentBytes(health: Health) {
-  const placement = health.placement
-  return (health.host_kv_bytes ?? 0) + (placement?.host_streamed_weight_bytes ?? 0) + (placement?.tier3_ram_lru_bytes ?? 0)
 }
 
 export function gib(bytes: number | undefined, digits = 2) {
@@ -109,32 +201,16 @@ export function percent(value: number | undefined, digits = 1) {
   return value === undefined || !Number.isFinite(value) ? '--' : (value * 100).toFixed(digits) + '%'
 }
 
-export function series(samples: Sample[], channel: keyof Sample, limit = 24) {
-  return samples.slice(-limit).map((sample) => sample[channel])
+export function duration(ms?: number) {
+  return ms == null || !Number.isFinite(ms) ? '--' : ms < 1000 ? fixed(ms, 0) + ' ms' : fixed(ms / 1000, 2) + ' s'
 }
 
-export function heat(value: number | undefined, best: number | undefined) {
-  if (value === undefined || best === undefined || best <= 0) return 0
-  return Math.min(1, Math.max(0, value / best))
+export function speed(rate?: number, partial?: boolean) {
+  return rate == null ? '--' : (partial ? '≈' : '') + fixed(rate, rate >= 1000 ? 0 : 1)
 }
 
 export function residencyCells(total: number, resident: number, cap = 256) {
   if (total <= 0) return { cells: 0, perCell: 0, resident: 0 }
   const cells = Math.min(cap, total)
   return { cells, perCell: total / cells, resident: Math.round((resident / total) * cells) }
-}
-
-export function heatColor(ratio: number, cap = 55) {
-  const share = Math.round(Math.min(1, Math.max(0, ratio)) ** 3 * cap)
-  return `color-mix(in oklab, var(--accent) ${share}%, var(--ink-primary))`
-}
-
-export function peak(samples: Sample[], channel: keyof Sample) {
-  const values = samples.map((sample) => sample[channel]).filter((value): value is number => value !== undefined)
-  return values.length ? Math.max(...values) : undefined
-}
-
-export function average(samples: Sample[], channel: keyof Sample) {
-  const values = samples.map((sample) => sample[channel]).filter((value): value is number => value !== undefined)
-  return values.length ? values.reduce((total, value) => total + value, 0) / values.length : undefined
 }

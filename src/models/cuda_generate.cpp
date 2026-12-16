@@ -2,6 +2,7 @@
 #include "fusionrt/models.h"
 #include "cuda_dflash2.h"
 #include "cuda_executor.h"
+#include "cuda_prefill_progress.h"
 #include "cuda_moe_pool.h"
 #include "cuda_trunk_policy.h"
 #include "multimodal_positions.h"
@@ -313,13 +314,15 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     std::vector<float> logits;
     int draft_pos = 0, draft_cached = 0, draft_prefilled = 0, draft_cutoff = 0;
     double draft_prefill_ms = 0.0;
+    CudaPrefillProgress progress(options);
     try {
+        if (progress.enabled() && !reuse) progress.start(0);
         logits = reuse ? executor_->prefill_cached(ctx, tokens, use_fused, &prefilled, options.layer_trace, prefill_trace,
                                                    options.cancel, options.prefix_anchor_tokens, embeds, images,
-                                                   speculative ? provider : nullptr)
+                                                   speculative ? provider : nullptr, progress.enabled())
                        : executor_->prefill_cuda_impl(ctx, tokens.data(), prompt_len, start_pos, use_fused,
                                              options.layer_trace, prefill_trace, false, embeds, options.cancel,
-                                             !provider, 0, 0, speculative ? provider : nullptr);
+                                             !provider, 0, 0, speculative ? provider : nullptr, progress.enabled());
         // A failing callback or CUDA operation must not leave a reusable recurrent state.
         history.prefill_done = true;
         sessions_->forget_tokens();
@@ -399,7 +402,15 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         }
         if (json && !json->accept(grammar, token)) throw std::logic_error("Sampled a token outside the JSON grammar");
         if (stop_eos_id >= 0 && token == stop_eos_id) return false;
-        if (options.on_token && !options.on_token(token)) return false;
+        if (options.on_token) {
+            if (stats) {
+                // Publish only work the verifier has actually performed.
+                stats->spec_proposed = spec_proposed;
+                stats->spec_accepted = spec_accepted;
+                stats->used_cuda_graph = used_cuda_graph;
+            }
+            if (!options.on_token(token)) return false;
+        }
         return gen_count < max_new_tokens && !(json && (grammar.sealed() || json->is_end(token)));
     };
     auto td0 = std::chrono::high_resolution_clock::now();

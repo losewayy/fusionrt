@@ -1,128 +1,115 @@
 <script lang="ts">
-  import type { Copy } from './i18n'
-  import { grouped, type Sample } from './telemetry'
+  import { duration, fixed, grouped, speed, type Point } from './telemetry'
 
-  type Channel = 'decode' | 'prefill' | 'hit'
-
-  let { samples, channels, t }: {
-    samples: Sample[]
-    channels: Record<Channel, boolean>
-    t: Copy
-  } = $props()
-
+  let { points, label, empty }: { points: Point[]; label: string; empty: string } = $props()
+  const id = $props.id()
   let width = $state(0)
   let height = $state(0)
+  let cursor = $state<number>()
+  const left = $derived(points.some((p) => p.rate >= 10000) ? 52 : 40)
+  const right = $derived(Math.max(left, width - 10))
+  const top = 10
+  const bottom = $derived(Math.max(top, height - 24))
+  const first = $derived(points.length > 1 ? points[0].ms : 0)
+  const last = $derived(points.at(-1)?.ms ?? 0)
+  const span = $derived(Math.max(1, last - first))
+  const ticks = $derived(width >= 420 ? 4 : 2)
+  const ceiling = $derived.by(() => {
+    const max = Math.max(1, ...points.map((point) => point.rate)) * 1.05
+    const step = 10 ** (Math.floor(Math.log10(max)) - 1)
+    return Math.ceil(max / step) * step
+  })
+  const plot = $derived(points.map((point) => ({
+    ...point,
+    x: left + (point.ms - first) * (right - left) / span,
+    y: bottom - point.rate * (bottom - top) / ceiling,
+  })))
 
-  const pad = { left: 46, right: 40, top: 10, bottom: 20 }
-  const plotWidth = $derived(Math.max(0, width - pad.left - pad.right))
-  const plotHeight = $derived(Math.max(0, height - pad.top - pad.bottom))
-  const baseline = $derived(pad.top + plotHeight)
-  const scaleMax = (values: (number | undefined)[]) => {
-    const known = values.filter((value): value is number => value !== undefined)
-    return known.length ? Math.max(1, Math.max(...known) * 1.15) : 1
+  // Horizontal tangents pass through the measured samples without overshoot.
+  const line = $derived(plot.map(({ x, y }, i) => {
+    if (!i) return 'M' + x + ',' + y
+    const prev = plot[i - 1]
+    const bend = (x - prev.x) / 3
+    return 'C' + (prev.x + bend) + ',' + prev.y + ' ' + (x - bend) + ',' + y + ' ' + x + ',' + y
+  }).join(''))
+  const nearest = $derived.by(() => {
+    const x = cursor
+    if (x === undefined || !plot.length) return plot.at(-1)
+    return plot.reduce((best, point) => Math.abs(point.x - x) < Math.abs(best.x - x) ? point : best)
+  })
+
+  function timeLabel(ms: number) {
+    return last < 1000 ? fixed(ms, 0) + ' ms' : fixed(ms / 1000, span < 1000 ? 2 : 1) + ' s'
   }
-  const leftMax = $derived(scaleMax(samples.map((sample) => sample.decode)))
-  const prefillMax = $derived(scaleMax(samples.map((sample) => sample.prefill)))
-  const rows = [0, 1, 2, 3]
-  const columns = [0, 1, 2, 3, 4, 5, 6, 7]
-
-  function tickLabel(value: number) {
-    return leftMax >= 100 ? grouped(value) : leftMax >= 10 ? String(Math.round(value)) : value.toFixed(1)
-  }
-
-  function xAt(index: number) {
-    return pad.left + (index / Math.max(1, samples.length - 1)) * plotWidth
-  }
-
-  function yLeft(value: number) {
-    return baseline - (value / leftMax) * plotHeight
-  }
-
-  function yPrefill(value: number) {
-    return baseline - (value / prefillMax) * plotHeight
-  }
-
-  function yRight(ratio: number) {
-    return baseline - Math.min(1, Math.max(0, ratio)) * plotHeight
-  }
-
-  function points(values: (number | undefined)[], scale: (value: number) => number) {
-    const runs: { x: number; y: number }[][] = [[]]
-    values.forEach((value, index) => {
-      if (value === undefined) {
-        if (runs[runs.length - 1].length) runs.push([])
-        return
-      }
-      runs[runs.length - 1].push({ x: xAt(index), y: scale(value) })
-    })
-    return runs.filter((run) => run.length > 0)
-  }
-
-  function linePath(values: (number | undefined)[], scale: (value: number) => number) {
-    return points(values, scale)
-      .map((run) => run.map((point, index) => `${index ? 'L' : 'M'}${point.x.toFixed(1)},${point.y.toFixed(1)}`).join(''))
-      .join('')
-  }
-
-  function areaPath(values: (number | undefined)[], scale: (value: number) => number) {
-    return points(values, scale)
-      .filter((run) => run.length > 1)
-      .map((run) => `M${run[0].x.toFixed(1)},${baseline.toFixed(1)}` +
-        run.map((point) => `L${point.x.toFixed(1)},${point.y.toFixed(1)}`).join('') +
-        `L${run[run.length - 1].x.toFixed(1)},${baseline.toFixed(1)}Z`)
-      .join('')
-  }
-
-  const decodeValues = $derived(samples.map((sample) => sample.decode))
-  const prefillValues = $derived(samples.map((sample) => sample.prefill))
-  const hitValues = $derived(samples.map((sample) => sample.hit))
 </script>
 
 <div class="scope-frame" bind:clientWidth={width} bind:clientHeight={height}>
   {#if width > 0 && height > 0}
-    <svg {width} {height} role="img" aria-label={t.scopeTitle}>
-      {#each rows as row (row)}
-        {@const y = pad.top + (plotHeight * row) / 3}
-        <line x1={pad.left} x2={pad.left + plotWidth} y1={y} y2={y} stroke="var(--grid-line)" stroke-width="1" />
-        <text x={pad.left - 8} y={y + 3} text-anchor="end" class="scope-tick">{tickLabel((leftMax * (3 - row)) / 3)}</text>
-        <text x={pad.left + plotWidth + 8} y={y + 3} text-anchor="start" class="scope-tick">{Math.round(((3 - row) / 3) * 100)}%</text>
+    <svg {width} {height} role="img" aria-label={label}
+      onpointermove={(event) => (cursor = event.clientX - event.currentTarget.getBoundingClientRect().left)}
+      onpointerleave={() => (cursor = undefined)} onpointercancel={() => (cursor = undefined)}>
+      <defs>
+        <linearGradient id={id} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--trace-color)" stop-opacity="0.15" />
+          <stop offset="100%" stop-color="var(--trace-color)" stop-opacity="0" />
+        </linearGradient>
+      </defs>
+      {#each [0, 1, 2] as i}
+        {@const y = top + (bottom - top) * i / 2}
+        {@const value = ceiling * (2 - i) / 2}
+        <line x1={left} x2={right} y1={y} y2={y} stroke="var(--grid-line)" stroke-dasharray={i === 2 ? 'none' : '4 3'} />
+        {#if points.length}
+          <text x={left - 8} y={y + 3} text-anchor="end">{value < 10 && value ? fixed(value) : grouped(value)}</text>
+        {/if}
       {/each}
-      {#each columns as column (column)}
-        {@const x = pad.left + (plotWidth * column) / 7}
-        <line x1={x} x2={x} y1={pad.top} y2={baseline} stroke="var(--grid-line)" stroke-width="1" />
-      {/each}
-
-      {#if channels.decode}
-        <path d={areaPath(decodeValues, yLeft)} fill="var(--accent)" fill-opacity="0.10" />
-        <path d={linePath(decodeValues, yLeft)} fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round" />
-      {/if}
-      {#if channels.prefill}
-        <path d={linePath(prefillValues, yPrefill)} fill="none" stroke="var(--signal-blue)" stroke-width="1.5" stroke-linejoin="round" />
-      {/if}
-      {#if channels.hit}
-        <path d={linePath(hitValues, yRight)} fill="none" stroke="var(--signal-green)" stroke-width="1.6" stroke-dasharray="4 3" />
-      {/if}
-
-      {#if !samples.length}
-        <text x={pad.left + plotWidth / 2} y={pad.top + plotHeight / 2} text-anchor="middle" class="scope-empty">{t.scopeAwait}</text>
+      {#if points.length}
+        {#each Array.from({ length: ticks + 1 }, (_, i) => i) as i}
+          {@const x = left + (right - left) * i / ticks}
+          <text x={x} y={bottom + 18} text-anchor={i === 0 ? 'start' : i === ticks ? 'end' : 'middle'}>
+            {timeLabel(first + (last - first) * i / ticks)}
+          </text>
+        {/each}
+        {#if plot.length > 1}
+          <path d={line + 'L' + right + ',' + bottom + 'L' + left + ',' + bottom + 'Z'} fill={'url(#' + id + ')'} />
+          <path d={line} fill="none" stroke="var(--trace-color)" stroke-width="1.8" />
+        {/if}
+        {#if nearest}
+          {#if cursor !== undefined}
+            <line x1={nearest.x} x2={nearest.x} y1={top} y2={bottom} stroke="var(--border-strong)" />
+          {/if}
+          <circle cx={nearest.x} cy={nearest.y} r="3.5" fill="var(--trace-color)" stroke="var(--bg-surface)" stroke-width="1.5" />
+        {/if}
+      {:else}
+        <text x={width / 2} y={(top + bottom) / 2 + 4} text-anchor="middle" class="empty">{empty}</text>
       {/if}
     </svg>
+    {#if nearest && cursor !== undefined}
+      <div class="readout" style:left={Math.min(Math.max(0, nearest.x - 58), width - 118) + 'px'}>
+        {duration(nearest.ms)}<br /><b>{speed(nearest.rate, nearest.partial)} tok/s</b>
+      </div>
+    {/if}
   {/if}
 </div>
 
 <style>
-  .scope-tick {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    fill: var(--ink-muted);
-    font-variant-numeric: tabular-nums;
+  .scope-frame { height: clamp(132px, 19vh, 194px); }
+  text { font: 10px var(--font-mono); fill: var(--ink-secondary); font-variant-numeric: tabular-nums; }
+  .empty { font: 12px var(--font-sans); }
+  .readout {
+    position: absolute;
+    top: 0;
+    width: 116px;
+    pointer-events: none;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-hairline);
+    box-shadow: var(--shadow-subtle);
+    font: 11px/1.5 var(--font-mono);
+    color: var(--ink-secondary);
   }
-
-  .scope-empty {
-    font-size: 10px;
-    font-weight: 600;
-    letter-spacing: 0.09em;
-    text-transform: uppercase;
-    fill: var(--ink-muted);
+  b { color: var(--ink-primary); }
+  @media (max-width: 639px) {
+    .scope-frame { height: 98px; }
   }
 </style>

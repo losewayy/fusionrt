@@ -22,6 +22,7 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "cuda_prompt_suffix.h"
+#include "cuda_prefill_progress.h"
 #include "cuda_shared_expert_prefill.h"
 #include <algorithm>
 #include <chrono>
@@ -940,7 +941,7 @@ void execute_qwen4exp_trunk_cuda(
     const int* pos_dev, const int* kv_len_dev,
     const CudaSessionManager* verify_sessions, int verify_kv_end,
     const int32_t* mrope_positions, int rope_offset,
-    const DraftObservation* draft_observation, CudaPromptGroup* group, CudaPromptSuffix* suffix) {
+    const DraftObservation* draft_observation, CudaPromptGroup* group, CudaPromptSuffix* suffix, CudaPrefillProgress* progress) {
     const qwen4_prefill::ScopedPromptMath canonical(!verify && !q4_replay && M >= 2 && qwen4_prefill::enabled());
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
@@ -1796,6 +1797,7 @@ void execute_qwen4exp_trunk_cuda(
                 static_cast<size_t>(H) * sizeof(float), cudaMemcpyDeviceToHost, stream));
         }
 
+        if (progress) progress->layer(stream, M, il + 1, cfg.num_layers);
         if (pp.on && M >= 3968) {
             const double lw = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_layer0).count();
             if (lw > 75.0 || il == 0 || il == cfg.num_layers - 1) {
@@ -2113,12 +2115,12 @@ void execute_layered_trunk(CudaContext& ctx, const CudaModelWeights& weights, Cu
     bool verify, float* draft_seed, GdnReplay* gdn, CudaTrunkReplay* replay, LayerTrace* trace,
     bool use_graph, bool reuse_embedding_scratch, const int* pos_dev, const int* kv_len_dev, int sam_graph_kv_end,
     const int32_t* mrope_positions, int rope_offset, const DraftObservation* observation, CudaPromptGroup* group,
-    CudaPromptSuffix* suffix) {
+    CudaPromptSuffix* suffix, CudaPrefillProgress* progress) {
     execute_qwen4exp_trunk_cuda(ctx, weights, sessions.qwen4exp_state(), sessions.kv(), sessions.gdn(),
         embeddings, host_tokens, logits, rows, start_pos, fused, compute_logits, all_logits, verify,
         draft_seed, gdn, replay ? &replay->records : nullptr, trace, use_graph, reuse_embedding_scratch,
         pos_dev, kv_len_dev, sam_graph_kv_end > 0 ? &sessions : nullptr, sam_graph_kv_end,
-        mrope_positions, rope_offset, observation, group, suffix);
+        mrope_positions, rope_offset, observation, group, suffix, progress);
     auto& state = sessions.qwen4exp_state();
     if (!verify) state.committed_tokens = start_pos + rows;
     state.rope_offset = rope_offset;

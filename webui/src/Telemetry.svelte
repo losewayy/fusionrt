@@ -1,112 +1,54 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte'
   import Oscilloscope from './Oscilloscope.svelte'
-  import PlacementSummary from './PlacementSummary.svelte'
-  import ResidencyMap from './ResidencyMap.svelte'
-  import Sparkline from './Sparkline.svelte'
+  import EngineMetrics from './EngineMetrics.svelte'
+  import RequestHistory from './RequestHistory.svelte'
   import type { Copy } from './i18n'
-  import { formatTime, streamRate } from './metrics'
-  import { bandwidthLabel, percentLabel, sizeLabel, type Health, type LaunchConfig, type Model, type Runtime } from './runtime'
+  import type { Health } from './runtime'
   import {
-    average, devicePlan, expertResidency, fixed, gib, grouped, heat, heatColor, logLevel, peak, percent, series, traceReport,
-    type Sample, type Trace,
+    currentRequest, duration, effortLabel, freshTokens, grouped, percent, phaseLabel, prefillProgress,
+    ratio, speed, type Feed, type Point,
   } from './telemetry'
 
-  type Channel = 'decode' | 'prefill' | 'hit'
-  type Filter = 'all' | 'decode' | 'prefill'
   type Panel = 'requests' | 'engine' | 'logs'
-
   let {
-    t, model, config, runtime, health, connected, traces, samples, streaming, liveRate,
-    loadLabel, canLoad, loading, start, unload, openPanel, copyApi, retry, addModel, openSettings, openPlayground,
-    panel = $bindable(), logs, refreshLogs, copy,
+    t, health, feed, panel = $bindable('requests'), logPanel, openPlayground, copy,
   }: {
     t: Copy
-    model?: Model
-    config?: LaunchConfig
-    runtime: Runtime
     health?: Health
-    connected: boolean
-    traces: Trace[]
-    samples: Sample[]
-    streaming: boolean
-    liveRate?: number
-    loadLabel: string
-    canLoad: boolean
-    loading: boolean
-    start: () => void
-    unload: () => void
-    openPanel: () => void
-    copyApi: () => void
-    retry: () => void
-    addModel: () => void
-    openSettings: () => void
-    openPlayground: () => void
-    panel: Panel
-    logs: string[]
-    refreshLogs: () => void
+    feed: Feed
+    panel?: Panel
+    logPanel?: Snippet
+    openPlayground?: () => void
     copy: (value: string) => void
   } = $props()
 
-  let channels = $state<Record<Channel, boolean>>({ decode: true, prefill: true, hit: true })
-  let filter = $state<Filter>('all')
-  let selectedId = $state('')
-  let follow = $state(true)
-  let warningsOnly = $state(false)
-  let logBox = $state<HTMLDivElement>()
+  let selection = $state<{ instance: string; id: number }>()
+  const active = $derived((selection?.instance === feed.instance && feed.active.find((item) => item.id === selection?.id))
+    || currentRequest(feed.active))
+  const online = $derived(feed.status === 'online')
+  // An active request always owns the entire instrument, including missing values.
+  // Only the explicitly labelled idle summary can display the previous request.
+  const row = $derived(online ? active ?? feed.recent[0] : undefined)
+  const queued = $derived(feed.active.filter((item) => item.phase === 'queued').length)
+  const progress = $derived(prefillProgress(row))
+  const fresh = $derived(freshTokens(row))
+  const trace = $derived(row && feed.curves.get(row.id))
+  const prefill = $derived(points(trace?.prefill, row?.prefill_ms, row?.prefill_tok_s, row?.prefill_partial))
+  const decode = $derived(points(trace?.decode, row?.decode_ms, row?.decode_tok_s))
+  const cache = $derived(ratio(row?.cached_tokens, row?.prompt_tokens))
+  const routeHit = $derived(ratio(row?.vram_hit_routes, row?.total_expert_routes))
+  const accepted = $derived(ratio(row?.spec_accepted, row?.spec_proposed))
+  const notice = $derived({
+    connecting: t.connecting, reconnecting: t.reconnecting, offline: t.notLoaded,
+    paused: t.paused, online: t.waiting,
+  }[feed.status])
 
-  const placement = $derived(health?.placement)
-  const latest = $derived(traces[0])
-  const decode = $derived(streaming && liveRate !== undefined ? liveRate : latest?.decode)
-  const planBytes = $derived(placement ? devicePlan(placement) : undefined)
-  const budgetBytes = $derived(placement?.device_budget_bytes)
-  const kvBytes = $derived(health?.kv_bytes ?? health?.kv_reserved_bytes ?? 0)
-  const visionBytes = $derived(placement?.attached_device_bytes ?? 0)
-  const weightBytes = $derived(Math.max(0, (planBytes ?? 0) - kvBytes - visionBytes))
-  const residency = $derived(placement ? expertResidency(placement) : undefined)
-  const share = (bytes: number) => budgetBytes ? Math.min(100, (bytes / budgetBytes) * 100) : 0
-  const backend = $derived((health?.backend ?? config?.backend ?? '').toUpperCase())
-  const arch = $derived(health?.arch)
-  const kvLabel = $derived(health?.kv_dtype ?? config?.kv)
-  const graphMode = $derived(runtime.config?.graph ?? config?.graph)
-  const moeWindow = $derived(placement?.moe_window_bytes ? sizeLabel(placement.moe_window_bytes) +
-    (placement.moe_windows ? ' ×' + placement.moe_windows : '') : '--')
-  const storageRead = $derived(placement?.storage_read_256k_gbps === undefined ? '--' : bandwidthLabel(placement.storage_read_256k_gbps))
-  const tier3 = $derived(placement?.tier3_ssd_bytes ? 'Tier 3 ' + sizeLabel(placement.tier3_ssd_bytes) : undefined)
-  const filtered = $derived(traces.filter((trace) => filter === 'all' || trace.kind === filter).slice(0, 50))
-  const latestSample = $derived(samples[samples.length - 1])
-  const selected = $derived(filtered.find((trace) => trace.id === selectedId) ?? filtered[0])
-  const apiLabel = $derived('API ' + location.host)
-  const heatReady = $derived(samples.length >= 3)
-  const decodeHeat = $derived(heatReady ? heatColor(heat(decode, peak(samples, 'decode')), 40) : 'var(--ink-primary)')
-  const prefillHeat = $derived(heatReady ? heatColor(heat(latest?.prefill, peak(samples, 'prefill')), 28) : 'var(--ink-primary)')
-  const rate = $derived(latest?.usage ? streamRate(latest.usage) : undefined)
-  const bytes = (value?: number) => value === undefined ? '--' : sizeLabel(value)
-  const traceSamples = $derived(traces.map((trace) => ({ decode: trace.decode, prefill: trace.prefill, hit: trace.hit })))
-  const bestDecode = $derived(peak(traceSamples, 'decode'))
-  const sessionHit = $derived.by(() => {
-    const input = traces.reduce((total, trace) => total + (trace.usage.inputTokens ?? 0), 0)
-    const cached = traces.reduce((total, trace) => total + (trace.usage.cachedTokens ?? 0), 0)
-    return input > 0 ? cached / input : undefined
-  })
-  const logLines = $derived(logs.map((text, index) => ({ number: index + 1, text, level: logLevel(text) })))
-  const visibleLogs = $derived(warningsOnly ? logLines.filter((line) => line.level !== 'info') : logLines)
-  const warningCount = $derived(logLines.filter((line) => line.level !== 'info').length)
-
-  function toggle(channel: Channel) {
-    channels[channel] = !channels[channel]
+  function points(samples?: Point[], ms?: number, rate?: number, partial?: boolean): Point[] {
+    if (samples?.length) return samples
+    // A request can finish in one event. Such a request has a point, not a curve.
+    return ms != null && rate != null ? [{ ms, rate, partial }] : []
   }
-
-  $effect(() => {
-    if (panel !== 'logs') return
-    refreshLogs()
-    const timer = setInterval(refreshLogs, 3000)
-    return () => clearInterval(timer)
-  })
-
-  $effect(() => {
-    const count = logs.length
-    if (follow && logBox && count) logBox.scrollTop = logBox.scrollHeight
-  })
 </script>
 
 <svelte:window onkeydown={(event) => {
@@ -115,362 +57,166 @@
   if (target && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))) return
   if (event.key === '1') panel = 'requests'
   else if (event.key === '2') panel = 'engine'
-  else if (event.key === '3') panel = 'logs'
+  else if (event.key === '3' && logPanel) panel = 'logs'
 }} />
 
-<section class="space-y-4">
-  <div class="flex flex-wrap items-center justify-between gap-3">
-    <div class="flex flex-wrap items-center gap-2">
-      <span class="font-mono-num text-[11px] font-medium px-2 py-0.5 rounded badge-live">{backend || '--'}{arch ? ' · ' + arch : ''}</span>
-      <span class="font-mono-num text-[11px] px-2 py-0.5 rounded badge-neutral">{model ? model.format.toUpperCase() : '--'}</span>
-      <span class="font-mono-num text-[11px] px-2 py-0.5 rounded badge-neutral">{t.graph} {graphMode ? t[graphMode] : '--'}</span>
-      <span class="font-mono-num text-[11px] px-2 py-0.5 rounded badge-neutral">KV {kvLabel && kvLabel !== 'auto' ? kvLabel.toUpperCase() : kvLabel === 'auto' ? t.auto : '--'}</span>
-    </div>
-    <div class="flex flex-wrap items-center gap-2">
-      {#if model}
-        <button type="button" class="btn-accent px-3 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5" onclick={start} disabled={!canLoad}>
-          {#if loading}<span class="spinner" aria-hidden="true"></span>{/if}{loadLabel}
-        </button>
-      {/if}
-      {#if runtime.phase === 'ready'}
-        <button type="button" class="btn-instrument px-2.5 py-1.5 rounded-md text-xs" onclick={unload}>{t.unload}</button>
-      {/if}
-      <button type="button" class="btn-instrument px-2.5 py-1.5 rounded-md text-xs" onclick={openPanel} disabled={!config}>{t.configure}</button>
-      <button type="button" class="btn-instrument px-2.5 py-1.5 rounded-md text-xs font-mono-num" title={t.copyApi} onclick={copyApi}>{apiLabel}</button>
-    </div>
-  </div>
-
-  {#if !connected}
-    <div class="surface-card rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs" style="color: var(--ink-secondary);">
-      <span class="flex items-center gap-2.5"><span class="pulse-dot idle"></span>{t.disconnected} · {t.disconnectedHint}</span>
-      <button type="button" class="btn-instrument px-2.5 py-1 rounded text-xs" onclick={retry}>{t.retry}</button>
-    </div>
-  {:else if !model}
-    <div class="surface-card rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs" style="color: var(--ink-secondary);">
-      <span>{t.noModels}</span>
-      <span class="flex items-center gap-2">
-        <button type="button" class="btn-accent px-2.5 py-1 rounded text-xs font-medium" onclick={addModel}>{t.fromDisk}</button>
-        <button type="button" class="btn-instrument px-2.5 py-1 rounded text-xs" onclick={openSettings}>{t.modelLibrary}</button>
-      </span>
-    </div>
-  {/if}
-
-  <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
-    <div class="lg:col-span-4 surface-card rounded-xl p-4 sm:p-5 flex flex-col justify-between">
-      <div class="flex items-center justify-between">
-        <span class="micro-label">{t.kpiDecode}</span>
-        <span class="font-mono-num text-[11px]" style="color: {streaming ? 'var(--accent)' : 'var(--ink-muted)'};">{streaming ? t.scopeStateLive : t.lastMeasured}</span>
+<section class="monitor space-y-4" aria-label={t.telemetry}>
+  <div class="surface-card rounded-xl">
+    <div class="request-bar flex flex-wrap items-center justify-between gap-2 hairline-b px-4 sm:px-6">
+      <div class="flex flex-wrap items-center gap-3">
+        <h2 class="text-sm font-semibold">{row ? active ? t.currentRequest : t.lastRequest : notice}</h2>
+        {#if row}
+          {#if feed.active.length > 1}
+            <select class="model-select font-mono-num rounded-md px-2 py-1 text-xs" value={row.id} aria-label={t.currentRequest}
+              onchange={(event) => (selection = { instance: feed.instance, id: Number(event.currentTarget.value) })}>
+              {#each feed.active as item (item.id)}
+                <option value={item.id}>#{item.id} {phaseLabel(t, item.phase)}</option>
+              {/each}
+            </select>
+            {#if queued}<span class="muted">{t.queued} {queued}</span>{/if}
+          {:else}
+            <span class="font-mono-num muted">#{row.id}</span>
+            <span class="phase" data-phase={row.phase} role="status">
+              {#if active}<span class="pulse-dot busy"></span>{/if}
+              {phaseLabel(t, row.phase)}
+            </span>
+          {/if}
+        {/if}
       </div>
-      <div class="mt-3 flex items-baseline gap-2">
-        <span class="font-mono-num hero-figure font-semibold" style="color: {decode === undefined ? 'var(--ink-muted)' : decodeHeat};">{fixed(decode, 1)}</span>
-        <span class="font-mono-num text-xs" style="color: var(--ink-muted);">tok/s</span>
-      </div>
-      <div class="mt-3"><Sparkline values={series(samples, 'decode')} color="var(--accent)" height={34} /></div>
-      <div class="mt-3 pt-2.5 hairline-t flex items-center justify-between text-[11px] font-mono-num" style="color: var(--ink-secondary);">
-        <span title={t.intervalPerToken}>{decode ? fixed(1000 / decode, 2) : '--'} ms/tok</span>
-        <span>{latest ? grouped(latest.usage.completionTokens) + ' tok' : '--'}</span>
-        <span>{t.scopePeak} {fixed(peak(samples, 'decode'), 1)}</span>
-      </div>
+      <span class="muted">{t.requestTime} <b class="font-mono-num">{duration(row?.elapsed_ms)}</b></span>
     </div>
 
-    <div class="lg:col-span-4 surface-card rounded-xl p-4 sm:p-5 flex flex-col justify-between">
-      <div class="flex items-center justify-between">
-        <span class="micro-label">{t.kpiPrefill}</span>
-        <span class="font-mono-num text-[11px]" style="color: var(--signal-blue);">{health?.max_seq ? 'CTX ' + grouped(health.max_seq) : '--'}</span>
-      </div>
-      <div class="mt-3 flex items-baseline gap-2">
-        <span class="font-mono-num hero-figure secondary font-semibold" style="color: {latest?.prefill === undefined ? 'var(--ink-muted)' : prefillHeat};">{grouped(latest?.prefill)}</span>
-        <span class="font-mono-num text-xs" style="color: var(--ink-muted);">tok/s</span>
-      </div>
-      <div class="mt-3"><Sparkline values={series(samples, 'prefill')} color="var(--signal-blue)" height={34} /></div>
-      <div class="mt-3 pt-2.5 hairline-t flex items-center justify-between text-[11px] font-mono-num" style="color: var(--ink-secondary);">
-        <span>{latest ? grouped(latest.usage.cachedTokens) + ' / ' + grouped(latest.usage.inputTokens) + ' ' + t.cachedLabel : '--'}</span>
-        <span>{t.channelHit} {percent(latest?.hit)}</span>
-      </div>
-    </div>
-
-    <div class="lg:col-span-4 surface-card rounded-xl p-4 sm:p-5 flex flex-col justify-between">
-      <div class="flex items-center justify-between">
-        <span class="micro-label">{t.expertResidency}</span>
-        <span class="font-mono-num text-[11px] font-medium" style="color: var(--signal-green);">{residency === undefined ? '--' : percent(residency)}</span>
-      </div>
-      <div class="mt-3">
-        <ResidencyMap {t} known={!!placement} total={placement?.total_experts ?? 0} resident={placement?.gpu_resident_experts ?? 0} {tier3} />
-      </div>
-      <div class="mt-3 pt-2.5 hairline-t">
-        <div class="flex items-center justify-between text-[11px] font-mono-num mb-1.5" style="color: var(--ink-secondary);">
-          <span>{t.vramPlan}</span>
-          <span>{fixed(gib(planBytes), 2)} / {fixed(gib(budgetBytes), 2)} GiB</span>
+    <div class="grid grid-cols-1 sm:grid-cols-2">
+      <section class="channel prefill" aria-label={t.kpiPrefill}>
+        <div class="channel-head">
+          <h3>{row?.phase === 'completed' ? t.meanPrefill : t.kpiPrefill}</h3>
+          <span class="font-mono-num">{duration(row?.prefill_ms)}</span>
         </div>
-        <div class="w-full h-1.5 rounded-full overflow-hidden flex meter-track">
-          <div style="width: {share(weightBytes)}%; background: var(--ink-primary);" title={t.weightsSegment}></div>
-          <div style="width: {share(visionBytes)}%; background: var(--accent);" title={t.visionReserve}></div>
-          <div style="width: {share(kvBytes)}%; background: var(--signal-blue);" title={t.kv}></div>
+        <div class="rate font-mono-num" class:pending={row?.prefill_tok_s == null}>
+          <strong>{speed(row?.prefill_tok_s, row?.prefill_partial)}</strong><span>tok/s</span>
         </div>
-      </div>
+        <div class="progress-line" title={row?.prefill_partial ? t.partialProgress : undefined}>
+          <span>{t.freshInput}</span>
+          <b class="font-mono-num">
+            {#if row?.prefill_partial && progress !== undefined && fresh !== undefined}
+              ≈{grouped(Math.floor(progress * fresh))}
+            {:else}
+              {grouped(row?.prefilled_tokens)}
+            {/if}
+            / {grouped(fresh)} tok
+          </b>
+          {#if progress !== undefined}
+            <progress max="1" value={progress} aria-label={t.kpiPrefill}></progress>
+            <span class="font-mono-num">{row?.prefill_partial ? '≈' : ''}{Math.floor(progress * 100)}%</span>
+          {/if}
+        </div>
+        <Oscilloscope points={prefill} label={t.kpiPrefill}
+          empty={fresh === 0 ? t.cacheOnly : active ? t.waitingSample : row ? t.noSamples : ''} />
+      </section>
+
+      <section class="channel decode" aria-label={t.kpiDecode}>
+        <div class="channel-head">
+          <h3>{row?.phase === 'completed' ? t.meanDecode : t.kpiDecode}</h3>
+          <span class="font-mono-num">{duration(row?.decode_ms)}</span>
+        </div>
+        <div class="rate font-mono-num" class:pending={row?.decode_tok_s == null}>
+          <strong>{speed(row?.decode_tok_s)}</strong><span>tok/s</span>
+        </div>
+        <div class="progress-line">
+          <span>{t.outputCount}</span>
+          <b class="font-mono-num">{grouped(row?.generated_tokens)} tok</b>
+          {#if row?.reasoning_tokens}
+            <span class="ml-auto">{t.reasoningTokens} <b class="font-mono-num">{grouped(row.reasoning_tokens)}</b></span>
+          {:else if row?.decode_tok_s}
+            <span class="ml-auto font-mono-num">{(1000 / row.decode_tok_s).toFixed(1)} ms/tok</span>
+          {/if}
+        </div>
+        <Oscilloscope points={decode} label={t.kpiDecode} empty={active ? t.waitingSample : row ? t.noSamples : ''} />
+      </section>
     </div>
-  </div>
 
-  <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
-    <div class="lg:col-span-8 surface-card rounded-xl p-4 sm:p-5 flex flex-col">
-      <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
-        <div>
-          <div class="micro-label">{t.oscilloscope}</div>
-          <h2 class="text-sm font-semibold mt-0.5">{t.scopeTitle}</h2>
-        </div>
-        <div class="flex items-center gap-1.5">
-          <button type="button" class="chan-btn btn-instrument px-2.5 py-1 rounded text-[11px] font-mono-num flex items-center gap-1.5"
-            data-on={channels.decode} aria-pressed={channels.decode} onclick={() => toggle('decode')}>
-            <span class="w-2 h-2 rounded-full" style="background: var(--accent);"></span>
-            <span>{t.channelDecode} {fixed(latestSample?.decode, 1)} tok/s</span>
-          </button>
-          <button type="button" class="chan-btn btn-instrument px-2.5 py-1 rounded text-[11px] font-mono-num flex items-center gap-1.5"
-            data-on={channels.prefill} aria-pressed={channels.prefill} onclick={() => toggle('prefill')}>
-            <span class="w-2 h-2 rounded-full" style="background: var(--signal-blue);"></span>
-            <span>{t.channelPrefill} {grouped(latestSample?.prefill)} tok/s</span>
-          </button>
-          <button type="button" class="chan-btn btn-instrument px-2.5 py-1 rounded text-[11px] font-mono-num flex items-center gap-1.5"
-            data-on={channels.hit} aria-pressed={channels.hit} onclick={() => toggle('hit')}>
-            <span class="w-2 h-2 rounded-full" style="background: var(--signal-green);"></span>
-            <span>{t.channelHit} {percent(latestSample?.hit)}</span>
-          </button>
-        </div>
-      </div>
-
-      <Oscilloscope {samples} {channels} {t} />
-
-      <div class="mt-3 pt-3 hairline-t flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-num" style="color: var(--ink-secondary);">
-        <span>{t.scopeSampling}</span>
-        <span>{t.scopePeak}: {fixed(peak(samples, 'decode'), 1)} tok/s · {t.scopeAvg}: {fixed(average(samples, 'decode'), 1)} tok/s · {t.channelPrefill} {t.scopePeak}: {grouped(peak(samples, 'prefill'))} tok/s</span>
-      </div>
-    </div>
-
-    <div class="lg:col-span-4 surface-card rounded-xl p-4 sm:p-5 flex flex-col justify-between space-y-4">
+    <dl class="summary hairline-t">
+      <div><dt>{t.queueTime}</dt><dd>{duration(row?.queue_ms)}</dd></div>
+      <div><dt>{t.firstToken}</dt><dd>{duration(row?.first_token_ms)}</dd></div>
+      <div><dt>{t.inputTokens}</dt><dd>{grouped(row?.prompt_tokens)}</dd></div>
       <div>
-        <div class="micro-label">{t.hardwareEnvelope}</div>
-        <h2 class="text-sm font-semibold mt-0.5">{health?.device ?? t.deviceUnknown}{arch ? ' · ' + arch : ''}</h2>
-
-        <div class="mt-3.5 space-y-3">
-          <div>
-            <div class="flex justify-between text-xs font-mono-num mb-1">
-              <span style="color: var(--ink-secondary);">{t.vramPlan}</span>
-              <span class="font-medium">{fixed(gib(planBytes), 2)} / {fixed(gib(budgetBytes), 2)} GiB</span>
-            </div>
-            <div class="w-full h-2 rounded-full overflow-hidden meter-track">
-              <div class="h-full rounded-full transition-all duration-300" style="width: {budgetBytes && planBytes ? Math.min(100, (planBytes / budgetBytes) * 100) : 0}%; background: var(--accent);"></div>
-            </div>
-          </div>
-
-          <div class="grid grid-cols-3 gap-2">
-            <div class="recessed-well rounded-lg p-2.5">
-              <div class="micro-label">{t.kvMemory}</div>
-              <div class="font-mono-num text-sm font-semibold mt-1">{bytes(health?.kv_bytes)}</div>
-            </div>
-            <div class="recessed-well rounded-lg p-2.5">
-              <div class="micro-label">{t.moeWindow}</div>
-              <div class="font-mono-num text-sm font-semibold mt-1">{moeWindow}</div>
-            </div>
-            <div class="recessed-well rounded-lg p-2.5">
-              <div class="micro-label">{t.storageRead}</div>
-              <div class="font-mono-num text-sm font-semibold mt-1">{storageRead}</div>
-            </div>
-          </div>
-
-          <div class="grid grid-cols-3 gap-2">
-            <div class="recessed-well rounded-lg p-2.5">
-              <div class="micro-label">{t.hostMemory}</div>
-              <div class="font-mono-num text-sm font-semibold mt-1">{bytes(health?.host_kv_bytes)}</div>
-            </div>
-            <div class="recessed-well rounded-lg p-2.5">
-              <div class="micro-label">{t.streamedWeights}</div>
-              <div class="font-mono-num text-sm font-semibold mt-1">{bytes(placement?.host_streamed_weight_bytes)}</div>
-            </div>
-            <div class="recessed-well rounded-lg p-2.5">
-              <div class="micro-label">{t.tier3RamLru}</div>
-              <div class="font-mono-num text-sm font-semibold mt-1">{bytes(placement?.tier3_ram_lru_bytes)}</div>
-            </div>
-          </div>
-
-          <p class="text-[10px] font-mono-num" style="color: var(--ink-secondary);">GPU {t.temp} / {t.power} / {t.clock} · {t.notExposed}</p>
-        </div>
+        <dt>{t.channelHit}</dt>
+        <dd>{grouped(row?.cached_tokens)}{#if cache !== undefined}<span>({percent(cache)})</span>{/if}</dd>
       </div>
-    </div>
+      {#if row?.reasoning?.effective_effort}
+        <div><dt>{t.reasoningEffort}</dt><dd>{effortLabel(t, row.reasoning.effective_effort)}</dd></div>
+      {/if}
+      {#if accepted !== undefined}<div><dt>{t.specAcceptRate}</dt><dd>{percent(accepted)}</dd></div>{/if}
+      {#if routeHit !== undefined}<div><dt>{t.routeHit}</dt><dd>{percent(routeHit)}</dd></div>{/if}
+    </dl>
   </div>
 
   <div class="surface-card rounded-xl overflow-hidden">
-    <div class="px-4 sm:px-5 py-3 hairline-b flex flex-wrap items-center justify-between gap-2">
-      <div class="seg-control flex items-center" role="tablist" aria-label={t.traceLedger}>
-        <button type="button" role="tab" aria-selected={panel === 'requests'} class="seg-btn px-3 py-1 text-xs font-medium" class:active={panel === 'requests'}
+    <div class="px-4 sm:px-6 py-3 hairline-b flex flex-wrap items-center justify-between gap-2">
+      <div class="seg-control flex items-center">
+        <button type="button" aria-pressed={panel === 'requests'} class="seg-btn px-3 py-1 font-medium" class:active={panel === 'requests'}
           onclick={() => (panel = 'requests')}>{t.traceLedger}</button>
-        <button type="button" role="tab" aria-selected={panel === 'engine'} class="seg-btn px-3 py-1 text-xs font-medium" class:active={panel === 'engine'}
+        <button type="button" aria-pressed={panel === 'engine'} class="seg-btn px-3 py-1 font-medium" class:active={panel === 'engine'}
           onclick={() => (panel = 'engine')}>{t.engineStatus}</button>
-        <button type="button" role="tab" aria-selected={panel === 'logs'} class="seg-btn px-3 py-1 text-xs font-medium" class:active={panel === 'logs'}
-          onclick={() => (panel = 'logs')}>{t.runtimeLogs}</button>
-      </div>
-
-      {#if panel === 'requests'}
-        <div class="flex items-center gap-1.5">
-          <button type="button" class="filter-btn btn-instrument px-2.5 py-1 rounded text-[11px] font-mono-num" data-active={filter === 'all'} onclick={() => (filter = 'all')}>{t.filterAll}</button>
-          <button type="button" class="filter-btn btn-instrument px-2.5 py-1 rounded text-[11px] font-mono-num" data-active={filter === 'decode'} onclick={() => (filter = 'decode')}>{t.filterDecode}</button>
-          <button type="button" class="filter-btn btn-instrument px-2.5 py-1 rounded text-[11px] font-mono-num" data-active={filter === 'prefill'} onclick={() => (filter = 'prefill')}>{t.filterPrefill}</button>
-        </div>
-      {:else if panel === 'logs'}
-        <div class="flex items-center gap-1.5">
-          <button type="button" class="filter-btn btn-instrument px-2.5 py-1 rounded text-[11px] font-mono-num" data-active={!warningsOnly}
-            onclick={() => (warningsOnly = false)}>{t.filterAll}</button>
-          <button type="button" class="filter-btn btn-instrument px-2.5 py-1 rounded text-[11px] font-mono-num" data-active={warningsOnly}
-            onclick={() => (warningsOnly = true)}>{t.filterWarnings} {warningCount}</button>
-          <button type="button" class="filter-btn btn-instrument px-2.5 py-1 rounded text-[11px] font-mono-num" data-active={follow}
-            aria-pressed={follow} onclick={() => (follow = !follow)}>{t.follow}</button>
-          <button type="button" class="btn-instrument px-2.5 py-1 rounded text-[11px] font-mono-num" onclick={() => copy(logs.join('\n'))}>{t.copy}</button>
-          <button type="button" class="btn-instrument px-2.5 py-1 rounded text-[11px] font-mono-num" onclick={refreshLogs}>{t.loadLogs}</button>
-        </div>
-      {/if}
-    </div>
-
-    <div class="panel-body">
-      {#if panel === 'requests'}
-        <div class="px-4 sm:px-5 py-3 hairline-b grid grid-cols-2 sm:grid-cols-4 gap-3 font-mono-num">
-          <div>
-            <div class="micro-label">{t.measuredTurns}</div>
-            <div class="mt-1 text-sm font-semibold">{traces.length}</div>
-          </div>
-          <div>
-            <div class="micro-label">{t.scopeAvg} · {t.traceDecode}</div>
-            <div class="mt-1 text-sm font-semibold">{fixed(average(traceSamples, 'decode'), 1)} <span class="text-[10px]" style="color: var(--ink-muted);">tok/s</span></div>
-          </div>
-          <div>
-            <div class="micro-label">{t.scopePeak} · {t.traceDecode}</div>
-            <div class="mt-1 text-sm font-semibold">{fixed(bestDecode, 1)} <span class="text-[10px]" style="color: var(--ink-muted);">tok/s</span></div>
-          </div>
-          <div>
-            <div class="micro-label">{t.cacheRate}</div>
-            <div class="mt-1 text-sm font-semibold">{percent(sessionHit)}</div>
-          </div>
-        </div>
-        <div class="overflow-x-auto">
-          <table class="w-full text-left border-collapse">
-            <thead>
-              <tr class="hairline-b text-[10px] font-mono-num uppercase tracking-wider" style="color: var(--ink-muted); background: var(--bg-well);">
-                <th class="py-2.5 px-4">{t.traceId}</th>
-                <th class="py-2.5 px-4">{t.workload}</th>
-                <th class="py-2.5 px-4">{t.promptGen}</th>
-                <th class="py-2.5 px-4 text-right">{t.tracePrefill}</th>
-                <th class="py-2.5 px-4 text-right">{t.traceDecode}</th>
-                <th class="py-2.5 px-4 text-right normal-case">{t.ttft}</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y text-xs font-mono-num" style="border-color: var(--border-hairline);">
-              {#each filtered as trace (trace.id)}
-                <!-- svelte-ignore a11y_no_noninteractive_element_interactions (A trace row selects its breakdown.) -->
-                <tr class="trace-row" class:selected={selected?.id === trace.id} tabindex="0"
-                  onclick={() => (selectedId = trace.id)}
-                  onkeydown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectedId = trace.id } }}>
-                  <td class="py-2.5 px-4 font-medium" style="color: var(--ink-primary);">{trace.id}</td>
-                  <td class="py-2.5 px-4" style="color: var(--ink-secondary);">{trace.modelName} · {trace.kind === 'prefill' ? t.dominantPrefill : t.dominantDecode}</td>
-                  <td class="py-2.5 px-4" style="color: var(--ink-muted);">{grouped(trace.usage.inputTokens)} / {grouped(trace.usage.completionTokens)}</td>
-                  <td class="py-2.5 px-4 text-right" style="color: var(--signal-blue);">{grouped(trace.prefill)} tok/s</td>
-                  <td class="py-2.5 px-4 text-right">
-                    <div class="font-semibold" style="color: var(--ink-primary);">{fixed(trace.decode, 2)} tok/s</div>
-                    <div class="mt-1 h-1 rounded-full meter-track overflow-hidden flex justify-end">
-                      <div style="width: {bestDecode && trace.decode ? Math.min(100, (trace.decode / bestDecode) * 100) : 0}%; background: var(--accent);"></div>
-                    </div>
-                  </td>
-                  <td class="py-2.5 px-4 text-right" style="color: var(--ink-secondary);">{fixed(trace.usage.firstTokenMs, 0)} ms</td>
-                </tr>
-              {:else}
-                <tr>
-                  <td class="py-10 px-4 text-center" colspan="6" style="color: var(--ink-muted);">
-                    <div class="flex flex-col items-center gap-2">
-                      <span>{t.scopeAwait}</span>
-                      <button type="button" class="btn-instrument px-2.5 py-1 rounded text-[11px]" style="color: var(--ink-primary);" onclick={openPlayground}>{t.goPlayground}</button>
-                    </div>
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-      {:else if panel === 'engine'}
-        <div class="p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
-          <section class="recessed-well rounded-lg p-3.5">
-            <div class="micro-label mb-2">{t.engineStatus}</div>
-            {#if health}
-              <dl class="metric-list">
-                <div><dt>{t.engineVersion}</dt><dd>{health.engine_version ?? '--'}</dd></div>
-                <div><dt>{t.backend}</dt><dd>{backend || '--'}</dd></div>
-                <div><dt>{t.architecture}</dt><dd>{health.arch ?? '--'}</dd></div>
-                <div><dt>{t.contextActual}</dt><dd>{health.max_seq?.toLocaleString() ?? '--'}</dd></div>
-                <div><dt>{t.activeBudget}</dt><dd>{health.max_active_tokens?.toLocaleString() ?? '--'}</dd></div>
-                <div><dt>{t.slots}</dt><dd>{health.scheduler_slots ?? '--'}</dd></div>
-                <div><dt>{t.kv}</dt><dd>{kvLabel && kvLabel !== 'auto' ? kvLabel.toUpperCase() : '--'}</dd></div>
-                <div><dt>{t.vision}</dt><dd>{health.vision ? t.yes : t.no}</dd></div>
-                <div><dt>{t.speculative}</dt><dd>{health.speculative_mode && health.speculative_mode !== 'none' ? health.speculative_mode.toUpperCase() : t.off}</dd></div>
-                {#if health.spec_accept_rate !== undefined}
-                  <div><dt>{t.specAcceptRate}</dt><dd>{percentLabel(health.spec_accept_rate)}</dd></div>
-                {/if}
-              </dl>
-            {:else}
-              <p class="text-xs" style="color: var(--ink-muted);">{t.notExposed}</p>
-            {/if}
-          </section>
-
-          <section class="recessed-well rounded-lg p-3.5">
-            <div class="micro-label mb-2">{t.placement}</div>
-            {#if placement}
-              <PlacementSummary {t} {placement} />
-            {:else}
-              <p class="text-xs" style="color: var(--ink-muted);">{t.noPlacement}</p>
-            {/if}
-          </section>
-
-          <section class="recessed-well rounded-lg p-3.5">
-            <div class="micro-label mb-2">{t.lastTurn}</div>
-            {#if latest}
-              <dl class="metric-list">
-                <div><dt>{t.firstToken}</dt><dd>{formatTime(latest.usage.firstTokenMs)}</dd></div>
-                <div><dt>{t.inputTokens}</dt><dd>{latest.usage.inputTokens ?? '--'}</dd></div>
-                <div><dt>{t.cached}</dt><dd>{latest.usage.cachedTokens ?? '--'}</dd></div>
-                <div><dt>{t.completion}</dt><dd>{latest.usage.completionTokens ?? '--'}</dd></div>
-                <div title={t.rateHint}><dt>{t.rate}</dt><dd>{rate === undefined ? '--' : rate.toFixed(1) + ' tok/s'}</dd></div>
-                <div><dt>{t.elapsed}</dt><dd>{formatTime(latest.usage.elapsedMs)}</dd></div>
-              </dl>
-            {:else}
-              <p class="text-xs" style="color: var(--ink-muted);">{t.scopeAwait}</p>
-            {/if}
-          </section>
-        </div>
-      {:else}
-        <div class="log-view" bind:this={logBox}>
-          {#each visibleLogs as line (line.number)}
-            <div class="log-line" data-level={line.level}>
-              <span class="log-no">{line.number}</span>
-              <span class="log-text">{line.text}</span>
-            </div>
-          {:else}
-            <p class="p-4 text-xs" style="color: var(--ink-muted);">{warningsOnly ? t.noWarnings : t.noLogs}</p>
-          {/each}
-        </div>
-      {/if}
-    </div>
-
-    {#if panel === 'requests'}
-      <div class="px-4 sm:px-5 py-3 hairline-t flex flex-wrap items-center justify-between gap-3 text-[11px] font-mono-num" style="background: var(--bg-well); color: var(--ink-secondary);">
-        {#if selected}
-          <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
-            <span class="font-medium" style="color: var(--ink-primary);">{selected.id}</span>
-            <span>{selected.modelName}</span>
-            <span>{t.firstToken} {fixed(selected.usage.firstTokenMs, 0)} ms</span>
-            <span>{t.tracePrefill} {grouped(selected.prefill)} tok/s</span>
-            <span>{t.cached} {grouped(selected.usage.cachedTokens)} / {grouped(selected.usage.inputTokens)}</span>
-            <span>{t.elapsed} {fixed(selected.usage.elapsedMs / 1000, 2)} s</span>
-            {#if selected.finishReason === 'length'}<span style="color: var(--signal-amber);">{t.truncated}</span>{/if}
-          </div>
-          <button type="button" class="btn-instrument px-2 py-1 rounded text-[11px]" onclick={() => copy(JSON.stringify(traceReport(selected), null, 2))}>{t.copy}</button>
-        {:else}
-          <span>{t.traceSelectHint}</span>
+        {#if logPanel}
+          <button type="button" aria-pressed={panel === 'logs'} class="seg-btn px-3 py-1 font-medium" class:active={panel === 'logs'}
+            onclick={() => (panel = 'logs')}>{t.runtimeLogs}</button>
         {/if}
       </div>
+      {#if panel === 'requests'}
+        <span class="muted">{t.requestCount} <b class="font-mono-num">{feed.recent.length}</b></span>
+      {/if}
+    </div>
+    {#if panel === 'requests'}
+      {#key feed.instance}
+        <RequestHistory {t} rows={feed.recent} curves={feed.curves} {openPlayground} {copy} />
+      {/key}
+    {:else if panel === 'engine'}
+      <EngineMetrics {t} {health} {row} />
+    {:else if logPanel}
+      {@render logPanel()}
     {/if}
   </div>
 </section>
+
+<style>
+  .monitor { font-size: 12px; font-variant-numeric: tabular-nums; }
+  .muted, .channel-head, .summary dt, .progress-line, .rate span, .summary dd span { color: var(--ink-secondary); }
+  b { font-weight: 550; color: var(--ink-primary); }
+  .request-bar { min-height: 56px; padding-block: 8px; }
+  .phase { display: flex; align-items: center; gap: 8px; color: var(--ink-secondary); }
+  .phase[data-phase="completed"] { color: var(--signal-green); }
+  .phase[data-phase="failed"] { color: var(--danger); }
+  .prefill { --trace-color: var(--signal-blue); }
+  .decode { --trace-color: var(--accent); border-left: 1px solid var(--border-hairline); }
+  .channel { min-width: 0; padding: 24px; }
+  .channel-head, .channel h3, .rate, .progress-line { display: flex; align-items: center; gap: 8px; }
+  .channel-head { justify-content: space-between; }
+  .channel h3 { font-size: 14px; font-weight: 550; color: var(--ink-primary); }
+  .channel h3::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--trace-color); }
+  .rate { margin-block: 12px; align-items: baseline; }
+  .rate strong { font-size: clamp(40px, 4.3vw, 60px); font-weight: 550; line-height: 1.1; letter-spacing: -.04em; }
+  .rate.pending { color: var(--ink-muted); }
+  .progress-line { margin-bottom: 16px; flex-wrap: wrap; }
+  progress { appearance: none; flex: 1; min-width: 24px; width: 0; height: 5px; border: 0; background: var(--bg-well); border-radius: 4px; overflow: hidden; }
+  progress::-webkit-progress-bar { background: var(--bg-well); }
+  progress::-webkit-progress-value { background: var(--trace-color); }
+  progress::-moz-progress-bar { background: var(--trace-color); }
+  .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 16px; padding: 16px 24px; }
+  .summary dd { font: 550 14px/1.5 var(--font-mono); margin-top: 4px; }
+  .summary dd span { margin-inline-start: 8px; font-size: 12px; font-weight: 400; }
+  @media (min-width: 640px) and (max-width: 799px) {
+    .channel { padding: 16px; }
+    .progress-line { font-size: 11px; gap: 6px; }
+  }
+  @media (max-width: 639px) {
+    .channel { padding: 16px; }
+    .decode { border: 0; border-top: 1px solid var(--border-hairline); }
+    .rate { margin-block: 8px; }
+    .rate strong { font-size: 32px; }
+    .progress-line { margin-bottom: 8px; }
+    .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 16px; gap: 12px; }
+    .summary dd { margin: 0; font-size: 13px; }
+    .seg-control { flex-wrap: wrap; }
+  }
+</style>

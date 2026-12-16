@@ -23,6 +23,7 @@
 #ifdef FUSIONRT_ENABLE_CUDA
 
 #include "cuda_prompt_suffix.h"
+#include "cuda_prefill_progress.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -273,8 +274,10 @@ CudaExecutor::PrefillWorkspace CudaExecutor::prefill_workspace(CudaContext& ctx,
     for (; rows > 1; rows /= 2) {
         const size_t layer_rows = static_cast<size_t>(rows);
         const bool tiled_moe = layered && !verify && rows > kMoePrefillUntiledRows;
+        // GDN and attention use the same physical tile even when the expert
+        // pass isn't tiled. Splitting only MoE does not bound their workspace.
         const size_t sub_rows = layered && !verify
-            ? std::min(layer_rows, tiled_moe ? size_t{kMoePrefillLayerTileRows} : size_t{512}) : layer_rows;
+            ? std::min(layer_rows, size_t{kMoePrefillLayerTileRows}) : layer_rows;
         const size_t dense = dense_extra * sub_rows;
         size_t recurrent = 0;
         if (!weights_.gdn_layers().empty()) {
@@ -297,7 +300,9 @@ CudaExecutor::PrefillWorkspace CudaExecutor::prefill_workspace(CudaContext& ctx,
             const size_t moe_layer = (2 * static_cast<size_t>(d.hidden_size) + weights_.config().moe.num_experts +
                 3 * weights_.config().moe.top_k + 3 * weights_.config().moe.shared_intermediate_size) *
                 (tiled_moe ? sub_rows : layer_rows);
-            const size_t sub_layer = std::max(dense, recurrent);
+            // Layer embeddings keep key_raw, key, query and value together.
+            const size_t ple = ple_w ? (3 * residual_streams + 1) * d.hidden_size * sub_rows : 0;
+            const size_t sub_layer = std::max({dense, recurrent, ple});
             live = (trunk_scratch + std::max(sub_layer, moe_layer + moe_grouped_floor / sizeof(float))) * sizeof(float);
         } else {
             const size_t moe = weights_.moe_layers().empty() ? 0 :
@@ -433,7 +438,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                                          std::span<const InputEmbedding> inputs_embeds,
                                          const std::atomic_bool* cancel, PrefillReplay* replay, bool allow_row_prune,
                                          int prefix_anchor_tokens, bool* rows_pruned, int rope_offset,
-                                         DraftProvider* draft) {
+                                         DraftProvider* draft, CudaPrefillProgress* progress) {
     const auto device = ctx.activate();
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
     apply_device_tuning(ctx);
@@ -442,7 +447,10 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     auto restore = arena.scoped_rewind();
 
     ensure_kv(ctx, start_pos, start_pos + count);
-    const auto eager = prefill_workspace(ctx, false, ctx.prefill_batch());
+    // Multimodal positions live for the entire sweep, even if individual
+    // image rows are processed in several physical batches.
+    const auto positions = image_rope_positions(start_pos, count, inputs_embeds, rope_offset);
+    const auto eager = prefill_workspace(ctx, false, ctx.prefill_batch(), positions.size() * sizeof(int32_t));
     int capacity = std::min(count, eager.rows);
     const bool gemma_images = !inputs_embeds.empty() && weights_.config().model_architecture == "gemma4";
     if (gemma_images) for (const auto& span : inputs_embeds) {
@@ -457,7 +465,6 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         bounds = cuda_scratch(ctx, {capacity, 2}, DType::I32);
         image_bounds.resize(static_cast<size_t>(capacity) * 2);
     }
-    const auto positions = image_rope_positions(start_pos, count, inputs_embeds, rope_offset);
     Tensor rope_positions;
     if (!positions.empty()) {
         rope_positions = cuda_scratch(ctx, {count, 4}, DType::I32);
@@ -778,7 +785,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                 last && compute_logits, false, false, trunk_res_hc, nullptr, nullptr, last ? layer_trace : nullptr,
                 false, /*reuse_embedding_scratch=*/true, nullptr, nullptr, 0,
                 vision.positions, vision.rope_offset, observation ? &*observation : nullptr, group ? &*group : nullptr,
-                prompt_suffix.get());
+                prompt_suffix.get(), rows >= kWindowPrefillRows || !inputs_embeds.empty() ? progress : nullptr);
             if (draft) {
                 if (group && observation) group->commit(ctx, *draft, position, *observation, host_tokens);
                 else if (need_draft_chunk) draft->commit(ctx, position, rows, host_tokens);
@@ -787,7 +794,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             if (group) group->publish();
         } else if (layer_tile) {
             execute_cuda_layer_prefill(ctx, ws, sessions_, layer_plan, hidden, ids, work_.logits,
-                position, rows, layer_tile, last && compute_logits, cancel);
+                position, rows, layer_tile, last && compute_logits, cancel, progress);
         } else if (layer_trace || op_trace) {
             execute_ir_graph_cuda<true>(ir, ws, ctx, hidden, ids, work_.logits, rows, position, position,
                 nullptr, nullptr, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(), sessions_.gdn(),
@@ -864,6 +871,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             }
             checkpoint = checkpoint_after(checkpoint, next_checkpoint);
         }
+        if (progress) progress->complete(start_pos + begin - position);
         if (pa.enabled) {
             std::cerr << "[PROF prefill M=" << rows << " ubatch=" << rows << " pos=" << position << "] x16=" << pa.x16_ms << "ms w16=" << pa.w16_ms
                       << "ms cublas=" << pa.cublas_ms << "ms (calls=" << pa.calls_cublas
@@ -938,7 +946,7 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
                                                  OpTrace* op_trace, bool save_prefix_checkpoints,
                                                  std::span<const InputEmbedding> inputs_embeds,
                                                  const std::atomic_bool* cancel, bool allow_row_prune,
-                                                 int prefix_anchor_tokens, int rope_offset, DraftProvider* draft) {
+                                                 int prefix_anchor_tokens, int rope_offset, DraftProvider* draft, CudaPrefillProgress* progress) {
     validate_token_ids({token_ids, static_cast<size_t>(count)}, start_pos, weights_.config().vocab_size);
     // Once a windowed prompt reaches a checkpoint, replay its unaligned
     // tail like live decode, including when no disk archive is configured.
@@ -1007,7 +1015,8 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
         if (!folded)
             execute_prefill_chunks(ctx, token_ids + done, rows, pos, use_fused, layer_trace, op_trace, last,
                                    save_prefix_checkpoints, inputs_embeds, cancel, nullptr, allow_row_prune,
-                                   prefix_anchor_tokens, nullptr, rope_offset, draft);
+                                   prefix_anchor_tokens, nullptr, rope_offset, draft, progress);
+        else if (progress) progress->complete(rows);
         done += rows;
         if (!last) {
             if (!folded) weights_.finish_moe_async_step(ctx, true);
@@ -1029,7 +1038,7 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
                                                bool fused, int* prefilled_tokens, LayerTrace* trace,
                                                OpTrace* op_trace, const std::atomic_bool* cancel,
                                                int prefix_anchor_tokens, std::span<const InputEmbedding> embeds,
-                                               std::span<const CudaPrefixImage> images, DraftProvider* draft) {
+                                               std::span<const CudaPrefixImage> images, DraftProvider* draft, CudaPrefillProgress* progress) {
     if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
     const int length = static_cast<int>(prompt.size());
     int safe_prefix = 0;
@@ -1048,6 +1057,7 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
                 safe_prefix = 0;
             }
         }
+        if (progress) progress->start(prefix);
         if (draft) (void)draft->rewind_to(std::span<const int32_t>(prompt).first(static_cast<size_t>(prefix)));
         if (checkpoint_pages && prefix_anchor_tokens > 0 && prefix_anchor_tokens < length &&
             prefix == prefix_anchor_tokens && !sessions_.pin_checkpoint(prefix_anchor_tokens)) {
@@ -1064,7 +1074,7 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
             const ImagePrefillSuffix suffix(embeds, prefix);
             logits = prefill_cuda_impl(ctx, prompt.data() + prefix, length - prefix, prefix, fused,
                                        trace, op_trace, checkpoint_pages, suffix.spans, cancel, !draft,
-                                       prefix_anchor_tokens, suffix.rope_offset, draft);
+                                       prefix_anchor_tokens, suffix.rope_offset, draft, progress);
             if (measure_prefill) sessions_.observe_prefix_prefill(length, std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - start).count());
             const bool canonical = weights_.config().qwen4exp.enabled() &&

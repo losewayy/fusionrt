@@ -14,6 +14,7 @@ namespace fusionrt {
 struct DraftObservation;
 class CudaPromptGroup;
 struct CudaPromptSuffix;
+class CudaPrefillProgress;
 
 // Read-only verify records for Qwen4Exp PLE conv state and QSA indexer tails.
 // Mirrors GdnReplay so speculative verification never mutates live state and
@@ -140,7 +141,7 @@ void execute_qwen4exp_trunk_cuda(
     const CudaSessionManager* verify_sessions = nullptr, int verify_kv_end = 0,
     const int32_t* mrope_positions = nullptr, int rope_offset = 0,
     const DraftObservation* draft_observation = nullptr, CudaPromptGroup* group = nullptr,
-    CudaPromptSuffix* suffix = nullptr);
+    CudaPromptSuffix* suffix = nullptr, CudaPrefillProgress* progress = nullptr);
 
 // Populates KV cache and QSA indexer K cache for verified Qwen4Exp MTP rows (blk.num_layers).
 // `seed` has shape [rows, hc * H] (or [rows - 1, hc * H] when zero_first is true).

@@ -92,6 +92,7 @@ void print_usage(std::string_view command = {}) {
     if (show("chat")) std::cout << "fusionrt chat --model PATH [--system TEXT] [--max-tokens N] [--max-seq N] [--graph|--no-graph]\n"
         << sampling << placement;
     if (show("serve")) std::cout << "fusionrt serve --model PATH [--host HOST] [--port N] [--max-seq N] [--slots N]\n"
+        << "  [--dashboard-port N] (extra read-only loopback port for the bundled dashboard)\n"
         << "  [--backend cuda|vulkan] [--vk-device N] [--mmproj GGUF|--no-mmproj] [--image PATH]...\n"
         << "  CUDA: [--graph|--no-graph] [--block-diffusion] [--trace-moe-routes FILE]\n"
         << "        [--lazy] [--idle-sleep SEC] [--idle-unload SEC]\n"
@@ -802,6 +803,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     std::string mmproj, route_trace_path;
     std::vector<std::string> image_paths;
     int max_seq = 4096, steps = 512, port = 8080, slots = 1;
+    int dashboard_port = 0;
     std::optional<int> vk_device;
     std::optional<bool> graph;
     bool inspect_device = false, kv_dtype_specified = false, block_diffusion = false;
@@ -878,6 +880,11 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         else if (cmd == "serve" && arg == "--vk-device") vk_device = parse_integer(arg, value);
         else if (cmd == "serve" && arg == "--host") host = value;
         else if (cmd == "serve" && arg == "--port") port = parse_integer(arg, value);
+        else if (cmd == "serve" && arg == "--dashboard-port") {
+            dashboard_port = parse_integer(arg, value);
+            if (dashboard_port < 1 || dashboard_port > 65535)
+                throw std::invalid_argument("Expected --dashboard-port in [1, 65535]");
+        }
         else if ((cmd == "serve" || cmd == "inspect") && arg == "--mmproj") mmproj = value;
         else if (cmd == "serve" && arg == "--trace-moe-routes") route_trace_path = value;
         else if (cmd == "serve" && arg == "--image") image_paths.push_back(value);
@@ -1052,7 +1059,8 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             if (!mmproj.empty())
                 vision = std::make_unique<VulkanVisionEncoder>(ctx, mmproj, model.config().dense.hidden_size);
             const auto preset_images = load_images(image_paths);
-            serve_http(ctx, model, tokenizer, model_filename(path), host, port, vision.get(), preset_images);
+            serve_http(ctx, model, tokenizer, model_filename(path), host, port, vision.get(), preset_images,
+                       {}, {}, dashboard_port);
             return 0;
 #endif
         }
@@ -1205,6 +1213,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     ctx.moe_route_trace = route_trace.get();
     CudaServeLifecycle lifecycle;
     lifecycle.idle = {idle_sleep, idle_unload};
+    lifecycle.dashboard_port = dashboard_port;
     lifecycle.on_load = load_cuda_assets;
     lifecycle.on_unload = [&] {
         vision.reset();

@@ -348,100 +348,65 @@ void parse_tools(AgentRequest& req, const JsonObject& obj, Protocol protocol) {
     })) throw std::invalid_argument("tool_choice names an unknown tool");
 }
 
-void apply_reasoning_effort(std::string_view effort, GenerationParams& params) {
-    if (effort == "none" || effort == "off") {
-        params.thinking_mode = ThinkingMode::disabled;
-        params.thinking_budget = 0;
-    } else if (effort == "minimal") {
-        params.thinking_mode = ThinkingMode::enabled;
-        params.thinking_budget = 256;
-    } else if (effort == "low") {
-        params.thinking_mode = ThinkingMode::enabled;
-        params.thinking_budget = 1024;
-    } else if (effort == "medium") {
-        params.thinking_mode = ThinkingMode::enabled;
-        params.thinking_budget = 4096;
-    } else if (effort == "high") {
-        params.thinking_mode = ThinkingMode::enabled;
-        params.thinking_budget = 12288;
-    } else if (effort == "xhigh" || effort == "max") {
-        params.thinking_mode = ThinkingMode::enabled;
-        params.thinking_budget = 0;
-    } else {
-        throw std::invalid_argument("Unsupported reasoning effort: " + std::string(effort));
-    }
-}
-
-void apply_thinking_budget(int budget, GenerationParams& params) {
-    if (budget == 0) {
-        params.thinking_mode = ThinkingMode::disabled;
-        params.thinking_budget = 0;
-    } else {
-        params.thinking_mode = ThinkingMode::enabled;
-        params.thinking_budget = budget;
-    }
-}
-
-void apply_thinking_toggle(bool enable, GenerationParams& params) {
-    if (enable) {
-        params.thinking_mode = ThinkingMode::enabled;
-    } else {
-        params.thinking_mode = ThinkingMode::disabled;
-        params.thinking_budget = 0;
-    }
-}
-
-void parse_reasoning_object(const JsonObject& reasoning, GenerationParams& params) {
-    const auto& effort = field(reasoning, "effort");
-    if (!effort.is_null()) apply_reasoning_effort(string(effort, "effort"), params);
-    const auto& budget = field(reasoning, "budget_tokens");
-    if (!budget.is_null()) {
-        apply_thinking_budget(static_cast<int>(integer(reasoning, "budget_tokens", 0, std::numeric_limits<int>::max())),
-                              params);
-    }
-    const auto& enabled = field(reasoning, "enabled");
-    if (!enabled.is_null()) apply_thinking_toggle(boolean(reasoning, "enabled"), params);
-}
-
 void parse_thinking_controls(const JsonObject& obj, Protocol protocol, GenerationParams& params) {
-    if (protocol == Protocol::chat) {
-        const auto& effort = field(obj, "reasoning_effort");
-        if (!effort.is_null()) apply_reasoning_effort(string(effort, "reasoning_effort"), params);
-        const auto& reasoning = field(obj, "reasoning");
-        if (!reasoning.is_null()) parse_reasoning_object(object(reasoning, "reasoning"), params);
-        for (const char* key : {"thinking_budget", "thinking_token_budget", "thinking_budget_tokens"}) {
-            const auto& v = field(obj, key);
-            if (!v.is_null()) {
-                apply_thinking_budget(static_cast<int>(integer(obj, key, 0, std::numeric_limits<int>::max())), params);
-            }
-        }
-        const auto& kwargs = field(obj, "chat_template_kwargs");
-        if (!kwargs.is_null()) {
-            const auto& kw = object(kwargs, "chat_template_kwargs");
-            if (!field(kw, "enable_thinking").is_null()) apply_thinking_toggle(boolean(kw, "enable_thinking"), params);
-        }
-        if (!field(obj, "enable_thinking").is_null()) apply_thinking_toggle(boolean(obj, "enable_thinking"), params);
-    } else if (protocol == Protocol::responses) {
-        const auto& reasoning = field(obj, "reasoning");
-        if (!reasoning.is_null()) parse_reasoning_object(object(reasoning, "reasoning"), params);
-    } else {
+    std::optional<bool> enabled;
+    bool has_budget = false;
+    const auto effort = [&](const JsonObject& options, const char* key) {
+        if (field(options, key).is_null()) return;
+        auto value = string(field(options, key), key);
+        const bool off = value == "none" || value == "off";
+        if (!off && value != "on" && value != "minimal" && value != "low" && value != "medium" &&
+            value != "high" && value != "xhigh" && value != "max")
+            throw std::invalid_argument("Unsupported reasoning effort: " + value);
+        params.reasoning_effort = std::move(value);
+    };
+    const auto budget = [&](const JsonObject& options, const char* key) {
+        if (field(options, key).is_null()) return;
+        params.thinking_budget = static_cast<int>(integer(options, key, 0, std::numeric_limits<int>::max()));
+        has_budget = true;
+    };
+    const auto toggle = [&](const JsonObject& options, const char* key) {
+        if (!field(options, key).is_null()) enabled = boolean(options, key);
+    };
+
+    // The protocol's own effort spelling takes precedence over compatibility fields.
+    const auto& kwargs = field(obj, "chat_template_kwargs");
+    if (!kwargs.is_null()) {
+        const auto& kw = object(kwargs, "chat_template_kwargs");
+        effort(kw, "reasoning_effort");
+        toggle(kw, "enable_thinking");
+    }
+    effort(obj, "reasoning_effort");
+    for (const char* key : {"thinking_budget", "thinking_token_budget", "thinking_budget_tokens"})
+        budget(obj, key);
+    if (protocol == Protocol::messages) {
         const auto& thinking = field(obj, "thinking");
         if (!thinking.is_null()) {
             const auto& t = object(thinking, "thinking");
+            effort(t, "effort");
             const auto type = identifier(t, "type");
-            if (type == "disabled") {
-                params.thinking_mode = ThinkingMode::disabled;
-                params.thinking_budget = 0;
-            } else if (type == "enabled" || type == "adaptive") {
-                params.thinking_mode = ThinkingMode::enabled;
-                if (!field(t, "budget_tokens").is_null()) {
-                    params.thinking_budget =
-                        static_cast<int>(integer(t, "budget_tokens", 0, std::numeric_limits<int>::max()));
-                }
-            } else {
-                throw std::invalid_argument("Unsupported thinking type: " + type);
-            }
+            if (type == "disabled") enabled = false;
+            else if (type == "enabled" || type == "adaptive") {
+                enabled = true;
+                budget(t, "budget_tokens");
+            } else throw std::invalid_argument("Unsupported thinking type: " + type);
         }
+        const auto& output = field(obj, "output_config");
+        if (!output.is_null()) effort(object(output, "output_config"), "effort");
+    } else if (!field(obj, "reasoning").is_null()) {
+        const auto& reasoning = object(field(obj, "reasoning"), "reasoning");
+        effort(reasoning, "effort");
+        budget(reasoning, "budget_tokens");
+        toggle(reasoning, "enabled");
+    }
+    toggle(obj, "enable_thinking");
+    // A positive cap alone enables the thought. It must never silently turn
+    // thinking back on after the caller explicitly selected off.
+    if (enabled == false || params.reasoning_effort == "off" || params.reasoning_effort == "none" ||
+        (has_budget && params.thinking_budget == 0)) {
+        params.thinking_mode = ThinkingMode::disabled;
+    } else if (enabled == true || !params.reasoning_effort.empty() || has_budget) {
+        params.thinking_mode = ThinkingMode::enabled;
     }
 }
 

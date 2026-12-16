@@ -40,7 +40,8 @@ async function completion(body: object, signal: AbortSignal) {
 }
 
 export async function streamReply(model: Health['model'], messages: Message[], sampling: Sampling,
-  signal: AbortSignal, delta: (content: string, reasoning: string) => void): Promise<StreamResult> {
+  signal: AbortSignal, delta: (content: string, reasoning: string) => void,
+  onRequest?: (id: number) => void): Promise<StreamResult> {
   const start = performance.now()
   const response = await completion({
     model, messages: messages.map(wireMessage), stream: true, stream_options: { include_usage: true },
@@ -48,6 +49,8 @@ export async function streamReply(model: Health['model'], messages: Message[], s
     ...(sampling.reasoning && sampling.reasoning !== 'auto' ? { reasoning_effort: sampling.reasoning } : {}),
   }, signal)
   if (!response.body) throw new Error('Empty inference stream')
+  const requestID = Number(response.headers.get('X-FusionRT-Request-ID'))
+  if (Number.isSafeInteger(requestID) && requestID > 0) onRequest?.(requestID)
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
   let buffer = ''
   let done = false

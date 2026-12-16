@@ -6,7 +6,7 @@
   import type { TurnUsage } from './history'
   import { formatTime, streamRate } from './metrics'
   import {
-    forBackend, kvTypes, percentLabel, reasoningModes, setReasoning, sizeLabel,
+    forBackend, kvTypes, percentLabel, reasoningChoice, reasoningChoices, setReasoning, sizeLabel,
     type DiagnoseFinding, type DiagnoseReport, type Health, type LaunchConfig, type Model, type Runtime, type Sampling,
   } from './runtime'
 
@@ -47,7 +47,8 @@
   const phase = $derived(runtime.phase === 'ready' ? t.ready : runtime.phase === 'loading' ? t.loading : runtime.phase === 'error' ? t.failed : t.idle)
   const displayKV = (value?: string) => value && value !== 'auto' ? value.toUpperCase() : '--'
   const rate = $derived(usage ? streamRate(usage) : undefined)
-  const reasoning = $derived(sampling.reasoning ?? 'auto')
+  const choices = $derived(reasoningChoices(active ? health : undefined))
+  const reasoning = $derived(reasoningChoice(sampling, active ? health : undefined))
   const overridden = $derived(sampling.temperature !== undefined || sampling.topP !== undefined ||
     (sampling.reasoning !== undefined && sampling.reasoning !== 'auto'))
 
@@ -174,12 +175,14 @@
             <div class="form-stack">
               <label>{t.temperature}<input class="field-control" type="number" min="0" max="2" step="0.05" placeholder={t.engineDefault} bind:value={sampling.temperature} /></label>
               <label>{t.topP}<input class="field-control" type="number" min="0" max="1" step="0.05" placeholder={t.engineDefault} bind:value={sampling.topP} /></label>
-              <label>{t.reasoningEffort}
-                <select class="field-control" aria-label={t.reasoningEffort} value={reasoning}
-                  onchange={(event) => setReasoning(sampling, event.currentTarget.value)}>
-                  {#each reasoningModes as mode}<option value={mode}>{reasoningLabel(t, mode)}</option>{/each}
-                </select>
-              </label>
+              {#if choices.length}
+                <label>{t.reasoningEffort}
+                  <select class="field-control" aria-label={t.reasoningEffort} value={reasoning}
+                    onchange={(event) => setReasoning(sampling, event.currentTarget.value)}>
+                    {#each choices as mode}<option value={mode}>{reasoningLabel(t, mode)}</option>{/each}
+                  </select>
+                </label>
+              {/if}
             </div>
             {#if overridden}
               <button type="button" class="btn-instrument mt-2 px-2.5 py-1 rounded text-xs flex items-center gap-1.5" onclick={() => (sampling = {})}>

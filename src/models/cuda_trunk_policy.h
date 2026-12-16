@@ -14,6 +14,7 @@ struct GdnReplay;
 struct DraftObservation;
 class CudaPromptGroup;
 struct CudaPromptSuffix;
+class CudaPrefillProgress;
 struct CudaTrunkReplay;
 
 // Layered trunks own their graph segments and expose the width of the residual
@@ -52,7 +53,7 @@ void execute_layered_trunk(CudaContext&, const CudaModelWeights&, CudaSessionMan
     const int* pos_dev = nullptr, const int* kv_len_dev = nullptr, int sam_graph_kv_end = 0,
     const int32_t* mrope_positions = nullptr, int rope_offset = 0,
     const DraftObservation* observation = nullptr, CudaPromptGroup* group = nullptr,
-    CudaPromptSuffix* suffix = nullptr);
+    CudaPromptSuffix* suffix = nullptr, CudaPrefillProgress* progress = nullptr);
 
 void append_layered_draft_kv(CudaContext&, const CudaModelWeights&, CudaSessionManager&,
     const Tensor& ids, const float* seed, int position, int rows, bool zero_first,

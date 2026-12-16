@@ -1,5 +1,6 @@
 #include "fusionrt/models.h"
 #include "cuda_executor.h"
+#include "cuda_prefill_progress.h"
 #include "../core/block_diffusion.h"
 #include <algorithm>
 #include <chrono>
@@ -72,8 +73,11 @@ std::vector<int32_t> FusionModel::generate_block_diffusion_cuda(CudaContext& ctx
 
     const auto begin = Clock::now();
     try {
+        CudaPrefillProgress progress(options);
+        if (progress.enabled()) progress.start(0);
         executor_->execute_prefill_chunks(ctx, tokens.data(), prompt_len, 0, fused, nullptr, nullptr,
-                                          false, false, {}, options.cancel);
+                                          false, false, {}, options.cancel, nullptr, false, 0, nullptr, 0,
+                                          nullptr, progress.enabled());
         ctx.synchronize();
         tail.committed = prompt_len;
         result.prefilled_tokens = prompt_len;

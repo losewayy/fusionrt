@@ -1,6 +1,7 @@
 #include "http_transport.h"
 #include "http_server.h"
 #include "inference_queue.h"
+#include "telemetry.h"
 
 #include <array>
 #include <filesystem>
@@ -231,6 +232,74 @@ std::string text_body(std::string_view name, bool stream) {
     return JsonValue(JsonObject{{"prompt", std::string(name)}, {"stream", stream}, {"max_tokens", 64}}).dump(0);
 }
 
+void test_telemetry() {
+    Telemetry counters;
+    auto turn = counters.enqueue();
+    turn->prepare();
+    turn->prefill(150);
+    turn->progress(100, 10, 15);
+    auto frame = counters.snapshot();
+    const auto& partial = frame.at("active").as_array().front().as_object();
+    check(partial.at("prefilled_tokens").as_int() == 10 &&
+          partial.at("prefill_progress").as_double() == 0.5 &&
+          std::get<bool>(partial.at("prefill_partial").val), "Partial sweep inflated completed rows or counted cached tokens");
+    turn->prefilled(150, 100, 12);
+    GenerationStats stats;
+    turn->token(stats);
+    stats.spec_proposed = 7;
+    stats.spec_accepted = 1;
+    stats.speculative_active = true;
+    stats.used_cuda_graph = true;
+    turn->token(stats);
+    frame = counters.snapshot();
+    const auto& decoding = frame.at("active").as_array().front().as_object();
+    check(decoding.at("generated_tokens").as_int() == 2 && decoding.at("spec_proposed").as_int() == 7 &&
+          decoding.at("spec_accepted").as_int() == 1 && std::get<bool>(decoding.at("cuda_graph").val),
+          "Live telemetry counted unverified tokens or dropped acceleration state");
+    stats.prompt_tokens = 150;
+    stats.prefilled_tokens = 50;
+    stats.generated_tokens = 2;
+    stats.decode_ms = 10;
+    stats.decode_tok_per_s = 100;
+    stats.prefill_ms = 20;
+    stats.prefill_tok_per_s = 2500;
+    turn->result(stats, 1);
+    turn->finish("completed");
+    frame = counters.snapshot();
+    const auto& ended = frame.at("recent").as_array().front().as_object();
+    check(frame.at("active").as_array().empty() && ended.at("prefill_tok_s").as_double() == 2500 &&
+          ended.at("decode_tok_s").as_double() == 100 && ended.at("gpu_resident_experts").as_int() == 12 &&
+          !ended.contains("prefill_partial"), "Final telemetry must use measured backend timings");
+    for (int i = 0; i < 55; ++i) counters.enqueue().reset();
+    frame = counters.snapshot();
+    check(frame.at("active").as_array().empty() && frame.at("recent").as_array().size() == 50 &&
+          frame.at("recent").as_array().front().as_object().at("phase").as_string() == "cancelled",
+          "Telemetry retained unbounded history or a discarded queue item");
+
+    Fixture fixture(1, {{"private-test-content", {"xyz", true}}});
+    auto feed = fixture.send_request("/v1/telemetry/stream", {});
+    const auto initial = read(feed, "\"recent\":[]");
+    check(initial.find("text/event-stream") != std::string::npos, "Telemetry stream did not open");
+    auto a = fixture.send_request(text_route, text_body("private-test-content", false));
+    const auto live = read(feed, "\"generated_tokens\":1");
+    check(live.find("private-test-content") == std::string::npos && live.find("\"phase\":\"decode\"") != std::string::npos,
+          "Telemetry must update before a nonstreaming request finishes, without prompt data");
+    auto snap = fixture.send_request("/v1/telemetry", {});
+    const auto current = read(snap);
+    check(current.find("\"generated_tokens\":1") != std::string::npos && current.find("\"recent\":[]") != std::string::npos,
+          "Snapshot blocked on active generation");
+    fixture.release("private-test-content");
+    check(read(a).find("\"text\":\"xyz\"") != std::string::npos, "Observer disturbed output");
+    const auto done = read(feed, "\"phase\":\"completed\"");
+    check(done.find("\"generated_tokens\":3") != std::string::npos && done.find("xyz") == std::string::npos,
+          "Missing telemetry completion or leaked response");
+    auto bad = fixture.send_request(text_route, "{}");
+    check(read(bad).starts_with("HTTP/1.1 400"), "Expected rejected prompt");
+    check(read(feed, "\"phase\":\"failed\"").find("\"phase\":\"failed\"") != std::string::npos,
+          "Failure not reflected in telemetry");
+    fixture.finish(1); // Shutdown must interrupt the still-connected SSE client.
+}
+
 void test_interleaving() {
     Fixture fixture(2, {{"LONG-A", {"aaaa", true}}, {"LONG-B", {"bbbb", true}},
                         {"SHORT-C", {"cc", false, false, 0, false}},
@@ -378,7 +447,7 @@ void test_thinking_and_prefix_anchor() {
                 if (!opts.on_token(id)) return;
             }
         };
-        if (opts.open_thought && opts.thinking_budget > 0) {
+        if (opts.open_thought) {
             emit_seq(think_tokens);
             emit_seq({opts.think_close_id});
         }
@@ -428,9 +497,9 @@ void test_thinking_and_prefix_anchor() {
     check(captured.size() == 4, "Expected one call per exercised HTTP request");
     check(!captured[0].open_thought && captured[0].thinking_budget == 0 && captured[0].prefix_anchor_tokens > 0 &&
           captured[0].think_close_id == close_id, "Chat reasoning_effort=none options mismatch");
-    check(captured[1].open_thought && captured[1].thinking_budget == 256 && captured[1].prefix_anchor_tokens == captured[0].prefix_anchor_tokens,
+    check(captured[1].open_thought && captured[1].thinking_budget == 0 && captured[1].prefix_anchor_tokens == captured[0].prefix_anchor_tokens,
           "Chat reasoning_effort=minimal options mismatch");
-    check(captured[2].open_thought && captured[2].thinking_budget == 1024 && captured[2].prefix_anchor_tokens == captured[0].prefix_anchor_tokens,
+    check(captured[2].open_thought && captured[2].thinking_budget == 0 && captured[2].prefix_anchor_tokens == captured[0].prefix_anchor_tokens,
           "Responses reasoning.effort=low options mismatch");
     check(captured[3].open_thought && captured[3].thinking_budget == 333 && captured[3].prefix_anchor_tokens == captured[0].prefix_anchor_tokens,
           "Messages thinking budget options mismatch");
@@ -602,6 +671,7 @@ void test_idle_lifecycle() {
 int main() {
     try {
         [[maybe_unused]] SocketRuntime sockets;
+        test_telemetry();
         test_interleaving();
         test_grammar_stop();
         test_capacity_wait();

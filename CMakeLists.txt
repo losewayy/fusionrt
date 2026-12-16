@@ -274,9 +274,12 @@ endif()
 
 set(FUSIONRT_SOURCES
     src/server/agent_request.cpp
+    src/server/agent_reasoning.cpp
     src/server/agent_template.cpp
     src/server/agent_response.cpp
     src/server/http_request.cpp
+    src/server/dashboard.cpp
+    src/server/telemetry.cpp
     src/server/http_server.cpp
     src/core/sampler.cpp
     src/core/model_trace.cpp

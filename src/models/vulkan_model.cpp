@@ -184,6 +184,7 @@ std::vector<float> VulkanExecutor::prefill_vulkan(VkContext& ctx, std::span<cons
             throw std::invalid_argument("Vulkan bidirectional span exceeds the available prefill batch");
 
     std::vector<float> logits;
+    if (options.on_prefill_progress) options.on_prefill_progress(start_pos, 0, 0);
     if (checkpoint_at > 0 && checkpoint_at == start_pos) sessions_.checkpoint_slot(ctx, checkpoint_at);
     while (prefilled < static_cast<int>(tokens.size()) && !cancel()) {
         int rows = std::min(capacity, static_cast<int>(tokens.size()) - prefilled);
@@ -199,6 +200,7 @@ std::vector<float> VulkanExecutor::prefill_vulkan(VkContext& ctx, std::span<cons
                               options.inputs_embeds, prefilled, ForwardMode::Trunk,
                               predict ? greedy_id : std::span<int32_t>{});
         prefilled += rows;
+        if (options.on_prefill_progress) options.on_prefill_progress(start_pos, prefilled, 0);
         if (checkpoint_at > 0 && start_pos + prefilled == checkpoint_at)
             sessions_.checkpoint_slot(ctx, checkpoint_at);
     }
