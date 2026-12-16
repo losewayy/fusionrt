@@ -1869,6 +1869,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
         ? std::make_shared<CudaExpertCache>(ctx) : nullptr;
 #ifdef _WIN32
     if (!readonly_cache || stage_.capacity()) reads.disable();
+    io_detail::PackedWeights packed(reads);
 #endif
     CudaContext::WeightUploadBatch uploads(ctx);
     if (upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
@@ -1885,6 +1886,7 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
         return false;
     }
 #ifdef _WIN32
+    packed.finish();
     reads.disable();
 #endif
     if (load_mtp_) {

@@ -5,6 +5,7 @@
 #include "fusionrt/nvme_blob_store.h"
 #include "../src/models/kv_disk_cache.h"
 #include "io/mapped_file.h"
+#include "io/packed_weights.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "fusionrt/cuda_backend.h"
@@ -495,8 +496,87 @@ static void test_cuda_kv_pool_nvme_tier() {
 }
 #endif
 
+#if defined(_WIN32) && defined(_M_X64)
+static void test_compiled_weight_cache() {
+    namespace fs = std::filesystem;
+    using io_detail::MappedReads;
+    using io_detail::PackedWeights;
+    int features[4]{};
+    __cpuid(features, 1);
+    if (!(features[2] & (1 << 20))) return;
+
+    const auto root = fs::temp_directory_path() /
+        ("fusionrt-weight-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    CHECK(fs::create_directory(root));
+    const auto source = root / "model.bin", path = root / "cache.bin";
+    {
+        std::ofstream src(source, std::ios::binary);
+        src << std::string(16384, 'a');
+    }
+    {
+        MappedReads reads;
+        size_t size = 0;
+        auto mapping = io_detail::map_readonly_file(source, size);
+        const std::span<const uint8_t> row(mapping.get(), size);
+        constexpr size_t bytes = 4376;
+        auto write = [&](bool publish) {
+            PackedWeights cache(reads, path.c_str());
+            CHECK(PackedWeights::current == &cache);
+            CHECK(!cache.find(row, 1, 8192, 3, bytes));
+            CHECK(cache.capture());
+            for (size_t i = 0; i < bytes; ++i) cache.capture()[i] = static_cast<uint8_t>(i);
+            cache.append();
+            CHECK(!cache.capture());
+            if (publish) cache.finish();
+        };
+        write(false);
+        CHECK(!fs::exists(path));
+        write(true);
+        CHECK(fs::file_size(path) == 2 * MappedReads::alignment);
+        {
+            PackedWeights cache(reads, path.c_str());
+            const auto data = cache.find(row, 1, 8192, 3, bytes);
+            CHECK(data);
+            for (size_t i = 0; i < bytes; ++i) CHECK(data.get()[i] == static_cast<uint8_t>(i));
+        }
+        {
+            PackedWeights cache(reads, path.c_str());
+            CHECK(!cache.find(row.subspan(1), 1, 8192, 3, bytes));
+            CHECK(!cache.capture());
+        }
+        {
+            PackedWeights cache(reads, path.c_str());
+            CHECK(!cache.find(row, 1, 8192, 4, bytes));
+        }
+        {
+            std::fstream out(path, std::ios::binary | std::ios::in | std::ios::out);
+            out.seekp(4096);
+            out.put('x');
+            CHECK(out.good());
+        }
+        {
+            PackedWeights cache(reads, path.c_str());
+            CHECK(!cache.find(row, 1, 8192, 3, bytes));
+        }
+        fs::resize_file(path, 4);
+        {
+            PackedWeights cache(reads, path.c_str());
+            CHECK(!cache.find(row, 1, 8192, 3, bytes));
+            CHECK(reads.available());
+        }
+        CHECK(fs::file_size(path) == 4);
+    }
+    CHECK(fs::remove(source));
+    CHECK(fs::remove(path));
+    CHECK(fs::remove(root));
+}
+#endif
+
 int main() {
     try {
+#if defined(_WIN32) && defined(_M_X64)
+        test_compiled_weight_cache();
+#endif
         test_nvme_page_store_roundtrip();
         test_nvme_aligned_batches();
         test_nvme_blob_roundtrip();

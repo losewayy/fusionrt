@@ -15,7 +15,7 @@
 
 namespace fusionrt::io_detail {
 
-// File identities live only during a load. A borrowed tensor must still be
+// Source handles live only during a load. A borrowed tensor must still be
 // backed by the same live mapping when a direct read is issued.
 class MappedReads {
     using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
@@ -24,8 +24,10 @@ class MappedReads {
         size_t size;
         Handle file;
     };
-    static constexpr size_t piece = 1u << 20;
-    static constexpr size_t pieces = 8;
+    // Keep the original staging size. Fewer, longer sequential requests
+    // avoid paying the Windows I/O submission cost for every MiB.
+    static constexpr size_t piece = 4u << 20;
+    static constexpr size_t pieces = 2;
     std::vector<Source> sources_;
     std::array<HANDLE, pieces> events_{};
     MappedReads* previous_ = current;
@@ -100,6 +102,35 @@ public:
                                      FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING);
         if (file != INVALID_HANDLE_VALUE)
             sources_.push_back({mapping, size, Handle(file, &CloseHandle)});
+    }
+
+    // File-backed dense projections can be reused only for the same slice
+    // of the same immutable source. The open handle excludes concurrent writers.
+    using Slice = std::array<uint64_t, 6>;
+    bool identify(std::span<const uint8_t> view, Slice& id) const noexcept {
+        const auto address = reinterpret_cast<uintptr_t>(view.data());
+        for (const auto& source : sources_) {
+            const auto mapping = source.mapping.lock();
+            if (!mapping) continue;
+            const auto base = reinterpret_cast<uintptr_t>(mapping.get());
+            if (address < base || address - base >= source.size ||
+                view.size() > source.size - (address - base)) continue;
+            FILE_BASIC_INFO times{};
+            BY_HANDLE_FILE_INFORMATION file{};
+            if (!GetFileInformationByHandle(source.file.get(), &file) ||
+                !GetFileInformationByHandleEx(source.file.get(), FileBasicInfo, &times, sizeof(times))) return false;
+            id = {file.dwVolumeSerialNumber, (uint64_t(file.nFileIndexHigh) << 32) | file.nFileIndexLow,
+                  source.size, uint64_t(times.ChangeTime.QuadPart), uint64_t(times.LastWriteTime.QuadPart),
+                  address - base};
+            return id[1] && id[3];
+        }
+        return false;
+    }
+
+    bool read_aligned(HANDLE file, uint64_t offset, std::span<uint8_t> block) noexcept {
+        if (offset % alignment || block.size() % alignment ||
+            reinterpret_cast<uintptr_t>(block.data()) % alignment) return false;
+        return read(file, offset, block.data(), block.size());
     }
 
     // Always return a pointer into the caller's slab or nullptr for fallback.
