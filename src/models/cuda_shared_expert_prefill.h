@@ -33,6 +33,8 @@ public:
     int prepare(const CudaSparseMoELayer&, cudaStream_t, std::span<const int32_t> device_routes = {});
     cuda_ops::MoeWindowBank bank(const CudaSparseMoELayer&, int index) const;
     void retire(const CudaSparseMoELayer&, int index, cudaStream_t);
+    // Caller relinquishes this prefix of the last layer's private HC buffer.
+    void restore_aux_prefix(const CudaSparseMoELayer&, const void*, size_t, cudaStream_t);
     void finish();
 
     int retained_slots(const CudaMoePool&) const;

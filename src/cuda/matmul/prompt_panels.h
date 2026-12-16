@@ -4,13 +4,13 @@
 
 namespace fusionrt::cuda_ops {
 
-// A 128-row x 128-column code panel plus 4 FP32 scales per row.
+// Round output rows to 128. Each row stores 2048 signed codes and 64 FP32 scales.
 constexpr size_t q4_panel_bytes(int rows) {
-    return (static_cast<size_t>(rows) + 127) / 128 * 16 * 128 * 144;
+    return (static_cast<size_t>(rows) + 127) / 128 * 128 * (2048 + 64 * sizeof(float));
 }
 
 cudaError_t prepare_q4_panel(const BlockQ4_A* weight, void* panel, int n, cudaStream_t stream);
-cudaError_t project_q4_panel(const BlockQ8_1* q8, void* activation, const void* panel,
+cudaError_t project_q4_panel(const float* raw, void* activation, const void* panel,
                              float* out, int n, cudaStream_t stream);
 
 // 1024-row combined HC down/inject, four 2048-element streams and 256 low-rank channels.

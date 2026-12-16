@@ -22,6 +22,7 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "cuda_prompt_suffix.h"
+#include "cuda_shared_expert_prefill.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -365,14 +366,10 @@ struct PromptPanel {
         auto& arena = ctx.scratch_arena();
         auto frame = arena.scoped_rewind();
         const size_t first = detail::checked_align_up(arena.used(), size_t{256});
-        const auto q8_bytes = static_cast<size_t>(rows) * row_nbytes(DType::Q8_1, k);
         const auto bytes = cuda_ops::q4_panel_bytes(rows);
-        if (first > arena.capacity() || q8_bytes + bytes > arena.capacity() - first) return false;
-        auto* q8 = static_cast<BlockQ8_1*>(arena.alloc(q8_bytes));
-        auto* activation = arena.alloc(bytes);
-        cuda_ops::quantize_x_q8_1(x, nullptr, nullptr, nullptr, q8, rows, k, 0.f, ctx.stream());
-        FUSIONRT_CUDA_CHECK(cudaGetLastError());
-        FUSIONRT_CUDA_CHECK(cuda_ops::project_q4_panel(q8, activation, packed, y, n, ctx.stream()));
+        if ((reinterpret_cast<uintptr_t>(x) & 15u) || first > arena.capacity() ||
+            bytes > arena.capacity() - first) return false;
+        FUSIONRT_CUDA_CHECK(cuda_ops::project_q4_panel(x, arena.alloc(bytes), packed, y, n, ctx.stream()));
         return true;
 #else
         (void)ctx; (void)x; (void)w; (void)y; (void)rows; (void)n; (void)k;
@@ -394,7 +391,7 @@ PromptPanel prepare_prompt_panel(CudaContext& ctx, const Tensor& w, bool ple, bo
     const size_t q8 = rows * row_nbytes(DType::Q8_1, v);
     const size_t post = cuda_ops::gdn_can_pack_output(rows, 128, 128, bf16)
         ? q8 + rec : rows * v * sizeof(float) + detail::checked_align_up(rec, size_t{256}) + q8;
-    const size_t pre = rows * row_nbytes(DType::Q8_1, h) + cuda_ops::q4_panel_bytes(rows);
+    const size_t pre = cuda_ops::q4_panel_bytes(rows);
     const size_t gdn = rows * n * sizeof(float) + std::max(pre, post);
     // PLE materializes key_raw, key, query and value using the same scratch.
     const size_t reserve = std::max(gdn, ple ? (3 * hc + 1) * h * rows * sizeof(float) : 0);
@@ -580,7 +577,7 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
     const bool qsa_graph = (pos_dev != nullptr && kv_len_dev != nullptr &&
                             (M == 1 ? !q4_replay : (verify && q4_replay != nullptr)));
     const int max_q_pos = start_pos + M - 1;
-    const bool use_sparse = has_indexer && block_tokens > 0 && q4.qsa_top_k > 0 &&
+    const bool use_sparse = attn_out && has_indexer && block_tokens > 0 && q4.qsa_top_k > 0 &&
                             (max_q_pos / block_tokens) > q4.qsa_top_k;
     const bool pad_qsa = !verify && qwen4_prefill::short_rows(M);
     const int proj_rows = pad_qsa ? 16 : M;
@@ -595,6 +592,13 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
     const int q_proj_rows = c.gated_q_attn ? 2 * q_dim : q_dim;
     const int total_qkv = q_proj_rows + 2 * kv_dim;
     const bool packed_qkv_ok = L.projection_packs[0].data && L.projection_packs[0].shape[0] == total_qkv;
+    // A state-only pass can address just K and V in a row-packed matrix.
+    // A transformed or separate projection retains its usual layout.
+    const bool kv_only = !attn_out && packed_qkv_ok && L.projection_packs[0].dtype == DType::Q4_A &&
+        !L.projection_packs[0].hadamard_block && L.projection_packs[0].ndim == 2 && L.projection_packs[0].is_contiguous();
+    const auto kv_projection = kv_only ? L.projection_packs[0].slice_dim0(q_proj_rows, 2 * kv_dim) : Tensor{};
+    const Tensor& qkv_projection = kv_only ? kv_projection : L.projection_packs[0];
+    const int projection_width = kv_only ? 2 * kv_dim : total_qkv;
     Tensor k_idx_raw, q_idx, packed_qkv, q_full_t, k_t, v_t;
     float* q_full_p = nullptr;
     float* k_p = nullptr;
@@ -602,11 +606,11 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
     int q_stride = q_proj_rows, k_stride = kv_dim, v_stride = kv_dim;
 
     if (packed_qkv_ok) {
-        packed_qkv = cuda_scratch(ctx, {proj_rows, total_qkv});
+        packed_qkv = cuda_scratch(ctx, {proj_rows, projection_width});
         q_full_p = packed_qkv.ptr<float>();
-        k_p = q_full_p + q_proj_rows;
+        k_p = q_full_p + (kv_only ? 0 : q_proj_rows);
         v_p = k_p + kv_dim;
-        q_stride = k_stride = v_stride = total_qkv;
+        q_stride = k_stride = v_stride = projection_width;
     } else {
         q_full_t = cuda_scratch(ctx, {proj_rows, q_proj_rows});
         k_t = cuda_scratch(ctx, {proj_rows, kv_dim});
@@ -623,7 +627,7 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
     if (has_indexer) qsa_targets[qsa_target_count++] = {&q4l.indexer_k_proj, k_idx_raw.ptr<float>()};
     if (use_sparse) qsa_targets[qsa_target_count++] = {&q4l.indexer_q_proj, q_idx.ptr<float>()};
     if (packed_qkv_ok) {
-        qsa_targets[qsa_target_count++] = {&L.projection_packs[0], packed_qkv.ptr<float>()};
+        qsa_targets[qsa_target_count++] = {&qkv_projection, packed_qkv.ptr<float>()};
     } else {
         qsa_targets[qsa_target_count++] = {&L.q_proj, q_full_p};
         qsa_targets[qsa_target_count++] = {&L.k_proj, k_p};
@@ -639,7 +643,7 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
                 dispatch_linear(ctx, proj_in, q4l.indexer_k_proj, k_idx_raw.ptr<float>(), proj_rows, idx_d, H, use_fused, verify);
             }
             if (packed_qkv_ok) {
-                dispatch_linear(ctx, proj_in, L.projection_packs[0], packed_qkv.ptr<float>(), proj_rows, total_qkv, H, use_fused, verify);
+                dispatch_linear(ctx, proj_in, qkv_projection, packed_qkv.ptr<float>(), proj_rows, projection_width, H, use_fused, verify);
             } else {
                 dispatch_linear(ctx, proj_in, L.q_proj, q_full_p, proj_rows, q_proj_rows, H, use_fused, verify);
                 dispatch_linear(ctx, proj_in, L.k_proj, k_p, proj_rows, kv_dim, H, use_fused, verify);
@@ -678,7 +682,7 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
     float* q_p = q_full_p;
     float* gate_p = nullptr;
     Tensor q_split, gate_split;
-    if (c.gated_q_attn) {
+    if (attn_out && c.gated_q_attn) {
         q_split = cuda_scratch(ctx, {M, q_dim});
         gate_split = cuda_scratch(ctx, {M, q_dim});
         cuda_ops::split_q_gate_f32(q_full_p, q_split.ptr<float>(), gate_split.ptr<float>(), M, nq, hd, stream, q_stride);
@@ -689,10 +693,13 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
 
     cuda_ops::batched_qk_norm_rope_kv_append_f32(
         q_p, k_p, v_p, L.q_norm_w.ptr<float>(), L.k_norm_w.ptr<float>(),
-        nullptr, nullptr, M, nq, nkv, hd, rot_dim, start_pos, c.max_seq_len,
+        nullptr, nullptr, M, attn_out ? nq : 0, nkv, hd, rot_dim, start_pos, c.max_seq_len,
         c.rope_theta, c.rms_norm_eps, c.rope_neox, stream, q_stride, k_stride, v_stride,
         L.rope_factors.ptr<float>(), kv_state.dtype, kv_state, L.v_norm, qsa_graph ? pos_dev : nullptr, mrope, nullptr);
 
+    // State-only prompt: normalized keys and values and the indexer's rolling
+    // state are complete. No caller observes the gated attention output.
+    if (!attn_out) return;
     // 3. Attention: sparse QSA when eligible blocks exceed top_k, otherwise exact dense GQA
     auto attn_raw = cuda_scratch(ctx, {M, q_dim});
     // A verify batch can straddle the sparse cutoff. Use the decode
@@ -1441,7 +1448,7 @@ void execute_qwen4exp_trunk_cuda(
     bool use_panels = false;
     if (fuse_residual && !qwen4_prefill::active && !pos_dev && !kv_len_dev &&
         !mrope_positions && !rope_offset && M >= 2048 && start_pos >= 0 && start_pos <= INT_MAX - M &&
-        ctx.info().sm_major == 12 && ctx.info().shared_mem_per_block_optin >= 73744 &&
+        ctx.info().sm_major == 12 &&
         ctx.mmq_crossover_m() <= 1024 && prefill_mmq(DType::Q4_A)) {
         cudaStreamCaptureStatus capture{};
         FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
@@ -1602,6 +1609,17 @@ void execute_qwen4exp_trunk_cuda(
                                              gdn_states[q4l.sub_index].recurrence.dtype == DType::BF16);
         }
 #endif
+        // A borrowed residual has no external consumer. For a final QSA
+        // layer with no logits, just advance KV, the indexer and draft taps.
+        CudaSharedExpertPrefill* state_only = nullptr;
+        if (il + 1 == cfg.num_layers && q4l.kind != 1 && tiled_moe && alias_nextn && !group &&
+            !compute_logits && !all_logits && !verify && !layer_trace && !use_graph &&
+            !q4_replay && !gdn_replay && !ctx.moe_route_trace && !mrope_positions && !rope_offset && !le) {
+            const auto& pool = moe_layers[static_cast<size_t>(q4l.moe_index)].global_pool;
+            if (pool && pool->shared_prefill && pool->shared_prefill->borrowed_aux_scratch() == res_hc.ptr())
+                state_only = pool->shared_prefill;
+        }
+        size_t last_release = 0;
         for (int sub = 0; sub < M; sub += span) {
             const int sm = std::min(span, M - sub);
             if (panel.packed && sm != 1024) {
@@ -1650,7 +1668,7 @@ void execute_qwen4exp_trunk_cuda(
                 pp_run(pp.qsa_ms, [&]() {
                     for (int r = 0; r < sm; r += sub_cap) {
                         run_qwen4_qsa(ctx, dense_layers[q4l.sub_index], q4l, q4, kv_states[q4l.sub_index], q4_state,
-                                      sub_mixed + r * H, block_out.ptr<float>() + r * H, std::min(sub_cap, sm - r),
+                                      sub_mixed + r * H, state_only ? nullptr : block_out.ptr<float>() + r * H, std::min(sub_cap, sm - r),
                                       start_pos + sub + r, use_fused, verify, q4_replay, nullptr, nullptr, 0,
                                       mrope_positions ? mrope_positions + 4 * (sub + r) : nullptr, rope_offset);
                     }
@@ -1663,7 +1681,7 @@ void execute_qwen4exp_trunk_cuda(
                     FUSIONRT_CUDA_CHECK(cudaEventRecord(le->post_a, stream));
                 }
             }
-            pp_run(pp.hc_ms, [&]() {
+            if (!state_only) pp_run(pp.hc_ms, [&]() {
                 // MoE FFN sublayer
                 for (int r = 0; r < sm; r += hc_rows) {
                     run_hc_mix(ctx, sub_res_hc + r * hc_dim, q4l.hc_ffn_norm, q4l.hc_ffn_down_inject,
@@ -1672,6 +1690,14 @@ void execute_qwen4exp_trunk_cuda(
                                hc, H, hc_lr, eps, use_fused, verify, mix_path, block_out.ptr<float>() + r * H);
                 }
             });
+            if (state_only && suffix) {
+                const size_t bytes = static_cast<size_t>(sub + sm) * hc_dim * sizeof(float);
+                if (bytes - last_release >= CudaExpertCache::slot_bytes || sub + sm == M) {
+                    const auto& moe = moe_layers[static_cast<size_t>(q4l.moe_index)];
+                    state_only->restore_aux_prefix(moe, res_hc.ptr(), bytes, stream);
+                    last_release = bytes;
+                }
+            }
         }
         panel_frame.rewind();
         panel_frame.commit();
@@ -1690,22 +1716,29 @@ void execute_qwen4exp_trunk_cuda(
                 return;
             }
             // Attention no longer uses block_out; both paths use the same stream.
-            if (!suffix && moe.try_prefill_expert_chunk(ctx, mixed, block_out, M, sub_cap, use_fused, route_pos))
+            if (!state_only && !suffix && moe.try_prefill_expert_chunk(ctx, mixed, block_out, M, sub_cap, use_fused, route_pos))
                 return;
             CudaMoePrefillTile tile;
-            const int projection = moe_detail::expert_projection_rows(ctx, moe, M, sub_cap, use_fused, route_pos);
-            for (int row = 0; row < M;) {
-                const int rows = M - row >= projection ? projection : std::min(sub_cap, M - row);
-                tile.source_rows = rows > sub_cap ? sub_cap : 0;
-                auto activations = mixed.slice_dim0(row, rows);
-                tile.last = !suffix && row + rows == M;
-                moe.forward_prefill_cuda(ctx, activations, rows, use_fused, q4l.moe_index,
-                                         route_pos < 0 ? route_pos : route_pos + row, true,
-                                         nullptr, false, 0.0f, &tile);
-                row += rows;
+            if (state_only) {
+                // The last window is already in flight. Close it in the same
+                // stream order even though this FFN has no output to produce.
+                const int window = state_only->prepare(moe, stream);
+                state_only->retire(moe, window, stream);
+            } else {
+                const int projection = moe_detail::expert_projection_rows(ctx, moe, M, sub_cap, use_fused, route_pos);
+                for (int row = 0; row < M;) {
+                    const int rows = M - row >= projection ? projection : std::min(sub_cap, M - row);
+                    tile.source_rows = rows > sub_cap ? sub_cap : 0;
+                    auto activations = mixed.slice_dim0(row, rows);
+                    tile.last = !suffix && row + rows == M;
+                    moe.forward_prefill_cuda(ctx, activations, rows, use_fused, q4l.moe_index,
+                                             route_pos < 0 ? route_pos : route_pos + row, true,
+                                             nullptr, false, 0.0f, &tile);
+                    row += rows;
+                }
             }
             if (suffix) {
-                if (tile.window < 0) throw std::logic_error("Lost shared expert window before suffix");
+                if (!state_only && tile.window < 0) throw std::logic_error("Lost shared expert window before suffix");
                 // Save the work of a second expert transfer. Finish this
                 // layer for the suffix before releasing the same window.
                 auto& a = *suffix;
@@ -1727,8 +1760,9 @@ void execute_qwen4exp_trunk_cuda(
                     run_qwen4_gdn(ctx, gdn_layers[idx], a.gdn[idx], idx, x, y, n, use_fused, false, nullptr);
                 } else {
                     CudaPromptSuffix::copy(a.state.qsa[idx], q4_state.qsa[idx], stream);
-                    run_qwen4_qsa(ctx, dense_layers[idx], q4l, q4, kv_states[idx], a.state, x, y, n,
-                        start_pos + M, use_fused, false, nullptr);
+                    run_qwen4_qsa(ctx, dense_layers[idx], q4l, q4, kv_states[idx], a.state, x,
+                        state_only ? nullptr : y, n, start_pos + M, use_fused, false, nullptr);
+                    if (state_only) return;
                 }
                 run_hc_mix(ctx, res, q4l.hc_ffn_norm, q4l.hc_ffn_down_inject, q4l.hc_ffn_down,
                     q4l.hc_ffn_up, q4l.hc_ffn_inject, x, inj, n, hc, H, hc_lr, eps, use_fused, false,
@@ -1742,7 +1776,7 @@ void execute_qwen4exp_trunk_cuda(
         });
         pending_residual = fuse_residual && il + 1 < cfg.num_layers &&
             !q4w.layers[static_cast<size_t>(il + 1)].has_ple;
-        if (!pending_residual) pp_run(pp.hc_ms, [&]() {
+        if (!pending_residual && !state_only) pp_run(pp.hc_ms, [&]() {
             cuda_ops::hc_post_inject_f32(res_hc.ptr<float>(), mixed.ptr<float>(), inject.ptr<float>(), M, hc, H, stream);
         });
 

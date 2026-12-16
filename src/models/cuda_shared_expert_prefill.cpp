@@ -504,6 +504,63 @@ void CudaSharedExpertPrefill::restore_retired_window(size_t last_job) {
     restored_ = std::move(slots);
 }
 
+void CudaSharedExpertPrefill::restore_aux_prefix(const CudaSparseMoELayer& layer, const void* residual,
+                                                 size_t bytes, cudaStream_t stream) {
+    if (!aux_scratch_base_ || residual != aux_scratch_base_ || bytes > aux_scratch_bytes_ ||
+        !started_ || drained_ || !donor_ || !donor_->fprof_seeded || donor_->pinned_l2_active ||
+        !donor_->readonly_cache || layers_.empty() || layers_.back().weights != &layer ||
+        stream != ctx_.stream()) return;
+    auto& pool = *donor_;
+    constexpr size_t p = 1;  // auxiliary HC occupies the tail of the up projection
+    const auto step = strides(pool)[p];
+    if (!step || aux_scratch_bytes_ % step || bytes < step) return;
+    const auto count = aux_scratch_bytes_ / step;
+    const auto tail = static_cast<size_t>(pool.l1_slots - donor_cutoff_);
+    if (count > tail) return;
+    auto* base = pool.gpu_up_w.ptr<uint8_t>() + (static_cast<size_t>(pool.l1_slots) - count) * step;
+    if (base != aux_scratch_base_) return;
+    const auto overlaps = [begin = reinterpret_cast<uintptr_t>(base), size = aux_scratch_bytes_]
+                          (const void* ptr, size_t n) {
+        const auto offset = reinterpret_cast<uintptr_t>(ptr);
+        return n && begin < offset + n && offset < begin + size;
+    };
+    if (overlaps(scratch_base_, scratch_bytes_)) return;
+    for (const auto& win : windows_)
+        for (size_t q = 0; q < plane_bytes_.size(); ++q)
+            if (overlaps(win.planes[q], plane_bytes_[q])) return;
+
+    // No further reservation is made for the fused suffix. The issuer
+    // only waits for the preceding window's retirement, already recorded
+    // by this thread. Hand off copy_ and restored_ before using either.
+    {
+        std::unique_lock lock(mutex_);
+        if (consumed_ + 1 != reserved_ || consumed_ % layers_.size() != layers_.size() - 1) return;
+        cv_.wait(lock, [&] { return stopping_ || failure_ || (submitted_ == reserved_ && !restoring_); });
+        if (failure_) std::rethrow_exception(failure_);
+        if (stopping_ || restored_.size() != tail) return;
+    }
+    const size_t complete = bytes / step;
+    std::vector<ExpertUpload> batch;
+    for (size_t i = 0; i < complete; ++i) {
+        const auto& slot = restored_[tail - count + i];
+        if (slot.gid < 0 || slot.ready[p]) continue;
+        int l = -1, e = -1;
+        GlobalExpertArena::split_id(slot.gid, pool.E, &l, &e);
+        const auto& weights = *pool.layers.at(static_cast<size_t>(l)).layer;
+        batch.push_back({base + i * step, weights.expert_store->expert(p, e)});
+    }
+    if (batch.empty()) return;
+    cudaEvent_t raw{};
+    FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&raw, cudaEventDisableTiming));
+    decltype(windows_[0].used) done(raw, cudaEventDestroy);
+    FUSIONRT_CUDA_CHECK(cudaEventRecord(done.get(), stream));
+    FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(copy_.get(), done.get(), 0));
+    pool.readonly_cache->upload(batch, copy_.get(), ExpertUploadPhase::Restore);
+    // end_prefill still checks the original owner and a clean stream drain.
+    for (size_t i = 0; i < complete; ++i)
+        restored_[tail - count + i].ready[p] = true;
+}
+
 void CudaSharedExpertPrefill::issue_uploads() {
     try {
         const CudaDeviceGuard device(ctx_.driver_context());
