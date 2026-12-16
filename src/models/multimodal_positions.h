@@ -53,7 +53,9 @@ inline ImagePrefillPlan image_prefill_plan(std::span<const InputEmbedding> image
     const int text = head >= window ? head : 0;
     const int end = images.back().start + static_cast<int>(images.back().rows.shape[0]);
     const int media = end - text;
-    const bool whole = media >= window / 2 && media <= window &&
+    // The workspace planner can tile a single logical pass. A tile boundary
+    // inside an image does not require another transfer of the expert bank.
+    const bool whole = media >= window / 2 &&
         count > end && count - end < page && (anchor <= text || anchor >= end);
     return {text, whole ? media : 0};
 }

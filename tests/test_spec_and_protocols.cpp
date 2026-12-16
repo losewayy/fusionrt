@@ -1551,6 +1551,19 @@ void test_stage7b_cuda_vision() {
             image_prefill_plan(shifted, 31, 25, 16, 8).media ||
             image_prefill_plan(shifted, 38, 18, 16, 8).media)
             throw std::runtime_error("Image sweep dropped an anchor or a text tail");
+        constexpr size_t tile = kMoePrefillLayerTileRows;
+        constexpr size_t wide = kMoePrefillUntiledRows;
+        static_assert(cuda_prefill_rows(tile + 1, true).attention == tile);
+        static_assert(cuda_prefill_rows(tile + 1, true).experts == tile + 1);
+        static_assert(cuda_prefill_rows(wide, true).hidden_copies == 2);
+        static_assert(cuda_prefill_rows(wide + 1, true).experts == tile);
+        static_assert(cuda_prefill_rows(wide + 1, true).hidden_copies == 1);
+        static_assert(cuda_prefill_rows(wide + 1, false).attention == wide + 1);
+        auto larger = shifted;
+        larger.back().rows = Tensor::from_shape({20, 8}, DType::F32, Backend::CPU);
+        larger.back().grid_height = 10;
+        if (image_prefill_plan(larger, 50, 18, 16, 8).media != 28)
+            throw std::runtime_error("A tile boundary split the image sweep");
         const ImagePrefillSuffix split(shifted, plan.text);
         const auto whole = image_rope_positions(0, 31, shifted);
         const auto partial = image_rope_positions(plan.text, plan.media, split.spans);

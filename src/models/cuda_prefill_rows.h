@@ -4,10 +4,26 @@
 #include "fusionrt/model_types.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
+#include "fusionrt/cost_model.h"
 #include <optional>
 #include <span>
 
 namespace fusionrt {
+
+// The layered trunk tiles attention and recurrence first. MoE keeps the
+// full matrix for longer, and can reuse the embedding only when it tiles.
+// Eager and borrowed scratch must describe the same live tensors.
+struct CudaPrefillRows {
+    size_t attention;
+    size_t experts;
+    size_t hidden_copies;
+};
+
+inline constexpr CudaPrefillRows cuda_prefill_rows(size_t rows, bool layered_prefill) {
+    const auto tile = layered_prefill ? std::min(rows, size_t{kMoePrefillLayerTileRows}) : rows;
+    if (layered_prefill && rows > kMoePrefillUntiledRows) return {tile, tile, 1};
+    return {tile, rows, 2};
+}
 
 struct CudaPrefillTail {
     int first_node;

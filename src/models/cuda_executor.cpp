@@ -273,11 +273,8 @@ CudaExecutor::PrefillWorkspace CudaExecutor::prefill_workspace(CudaContext& ctx,
     const bool layered = trunk.is_layered();
     for (; rows > 1; rows /= 2) {
         const size_t layer_rows = static_cast<size_t>(rows);
-        const bool tiled_moe = layered && !verify && rows > kMoePrefillUntiledRows;
-        // GDN and attention use the same physical tile even when the expert
-        // pass isn't tiled. Splitting only MoE does not bound their workspace.
-        const size_t sub_rows = layered && !verify
-            ? std::min(layer_rows, size_t{kMoePrefillLayerTileRows}) : layer_rows;
+        const auto physical = cuda_prefill_rows(layer_rows, layered && !verify);
+        const size_t sub_rows = physical.attention;
         const size_t dense = dense_extra * sub_rows;
         size_t recurrent = 0;
         if (!weights_.gdn_layers().empty()) {
@@ -294,12 +291,11 @@ CudaExecutor::PrefillWorkspace CudaExecutor::prefill_workspace(CudaContext& ctx,
         constexpr size_t moe_grouped_floor = size_t{56} << 20;
         if (layered) {
             const auto residual_streams = static_cast<size_t>(trunk.layered_residual_streams);
-            const size_t hidden_copies = tiled_moe ? 1 : 2;
-            const size_t trunk_scratch = ((hidden_copies + residual_streams) * d.hidden_size +
+            const size_t trunk_scratch = ((physical.hidden_copies + residual_streams) * d.hidden_size +
                 ple_w + residual_streams) * layer_rows + static_cast<size_t>(d.hidden_size) * sub_rows;
             const size_t moe_layer = (2 * static_cast<size_t>(d.hidden_size) + weights_.config().moe.num_experts +
                 3 * weights_.config().moe.top_k + 3 * weights_.config().moe.shared_intermediate_size) *
-                (tiled_moe ? sub_rows : layer_rows);
+                physical.experts;
             // Layer embeddings keep key_raw, key, query and value together.
             const size_t ple = ple_w ? (3 * residual_streams + 1) * d.hidden_size * sub_rows : 0;
             const size_t sub_layer = std::max({dense, recurrent, ple});
@@ -609,8 +605,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     if (layered && !ordered_layers.empty() &&
         (count > capacity || (ranked_prompt_ready(weights_) && !sizing_workspace_)) && !capture_mtp_hidden_ &&
         !layer_trace && !op_trace && !rope_offset && !replay &&
-        (inputs_embeds.empty() || (image_window && !gemma_images &&
-                                   image_end == end && count <= kMoePrefillLayerTileRows))) {
+        (inputs_embeds.empty() || (image_window && !gemma_images && image_end == end))) {
         // Borrow a contiguous slice of the MoE L1 tail as transient prefill scratch so long prompts
         // execute in a single cold-expert sweep instead of streaming cold weights once per 4K chunk.
         const int max_single_rows = std::min({count, weights_.config().dense.max_seq_len, 24576});
@@ -621,7 +616,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         const auto try_sweep = [&](int target_rows) {
             const auto& d = weights_.config().dense;
             const auto& g = weights_.config().gdn;
-            const size_t sub_rows = static_cast<size_t>(std::min(target_rows, kMoePrefillLayerTileRows));
+            const auto physical = cuda_prefill_rows(static_cast<size_t>(target_rows), true);
+            const size_t sub_rows = physical.attention;
             const size_t residual_streams = static_cast<size_t>(trunk.layered_residual_streams);
             const size_t ple_w = weights_.has_per_layer_embeddings()
                 ? static_cast<size_t>(weights_.per_layer_embedding_width())
@@ -630,7 +626,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                 residual_streams * static_cast<size_t>(d.hidden_size) * static_cast<size_t>(target_rows) * sizeof(float),
                 size_t{256});
             const size_t carry_bytes =
-                (static_cast<size_t>(d.hidden_size) + ple_w + residual_streams + 1) *
+                (physical.hidden_copies * d.hidden_size + ple_w + residual_streams + 1) *
                 static_cast<size_t>(target_rows) * sizeof(float);
             const size_t draft_rows = draft
                 ? static_cast<size_t>(std::min(target_rows, draft->window_size() > 0 ? draft->window_size() : target_rows))
@@ -649,7 +645,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             }
             constexpr size_t kBorrowedGroupedFloor = size_t{88} << 20;
             const size_t moe_sub = (2 * static_cast<size_t>(d.hidden_size) + weights_.config().moe.num_experts +
-                3 * weights_.config().moe.top_k + 3 * weights_.config().moe.shared_intermediate_size) * sub_rows;
+                3 * weights_.config().moe.top_k + 3 * weights_.config().moe.shared_intermediate_size) * physical.experts;
             const size_t qsa_f16_headroom =
                 static_cast<size_t>(start_pos + count) * d.num_key_value_heads * d.head_dim * 2 * sizeof(uint16_t) +
                 (16ULL << 20);
