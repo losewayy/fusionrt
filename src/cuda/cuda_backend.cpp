@@ -4,6 +4,9 @@
 #include "fusionrt/nvfp4_ops.h"
 #include "fusionrt/weight_codec.h"
 #include "../core/cpu_moe.h"
+#ifdef _WIN32
+#include "../io/mapped_reads.h"
+#endif
 #ifdef FUSIONRT_HAS_NVRTC
 #include "jit/nvrtc_jit_cache.h"
 #include <cstdlib>
@@ -1378,6 +1381,13 @@ void CudaContext::WeightUploadBatch::enqueue(void* dst, std::span<const uint8_t>
         return;
     }
 
+#ifdef _WIN32
+    auto* reads = io_detail::MappedReads::requested(bytes.data());
+    const bool direct = reads && bytes.size() <= slab_bytes_;
+    // A sector-aligned read may touch padding on both sides. Never start one
+    // in a slab whose previous contents are still in flight.
+    if (direct && used_) used_ = slab_bytes_;
+#endif
     auto* output = static_cast<uint8_t*>(dst);
     while (!bytes.empty()) {
         if (used_ == slab_bytes_) {
@@ -1388,6 +1398,15 @@ void CudaContext::WeightUploadBatch::enqueue(void* dst, std::span<const uint8_t>
         }
         const size_t chunk = std::min(bytes.size(), slab_bytes_ - used_);
         auto* pinned = staging_.get() + slot_ * slab_bytes_ + used_;
+#ifdef _WIN32
+        if (direct) {
+            if (const auto* data = reads->fill(bytes, {pinned, slab_bytes_})) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(output, data, chunk, cudaMemcpyHostToDevice, ctx_.stream()));
+                used_ = slab_bytes_;
+                return;
+            }
+        }
+#endif
         std::memcpy(pinned, bytes.data(), chunk);
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(output, pinned, chunk, cudaMemcpyHostToDevice, ctx_.stream()));
         used_ += chunk;

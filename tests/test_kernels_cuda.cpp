@@ -1988,7 +1988,10 @@ static void test_gqa_dispatch_trace(CudaContext& ctx) {
     arena.reset(mark);
 }
 
+void test_dense_upload(CudaContext& ctx);
+
 void test_review_cuda_kernels(CudaContext& ctx) {
+    test_dense_upload(ctx);
     test_wave_d_fused_projection(ctx);
     test_wave_d_mla(ctx);
     test_gqa_dispatch_trace(ctx);

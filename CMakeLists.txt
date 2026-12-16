@@ -184,6 +184,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/cuda/matmul/ranked_moe.cu
         src/cuda/matmul/moe_router_fast.cu
         src/cuda/matmul/dit_linear_ops.cu
+        src/cuda/matmul/quantize_upload.cu
         src/cuda/matmul/nvfp4_gemm.cu
         src/cuda/sequence/flash_attention.cu
         src/cuda/sequence/attention_noncausal.cu
@@ -706,6 +707,7 @@ if(FUSIONRT_BUILD_TESTS)
         tests/test_main.cpp
         tests/test_quant_codecs.cpp
         tests/test_kernels_cuda.cpp
+        tests/test_dense_upload_cuda.cpp
         tests/test_mmq_gated_cuda.cpp
         tests/test_models_moe.cpp
         tests/test_model_state.cpp

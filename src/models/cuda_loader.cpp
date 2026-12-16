@@ -12,6 +12,7 @@
 #include "cuda_moe_window.h"
 #include "model_loader.h"
 #include "cuda_mapped_load.h"
+#include "cuda_dense_upload.h"
 #include "../core/cpu_moe_repack.h"
 #include "../core/moe_residency.h"
 #include "../core/ngram_table.h"
@@ -186,6 +187,17 @@ HostTensor quantize_matrix_for_cuda(CpuWorkers& workers, const HostTensor& src, 
     return dst;
 }
 
+Tensor upload_dense_weight(CudaContext& ctx, CudaArena& arena, const HostTensor& src, DType type) {
+#ifdef _WIN32
+    if (resident_upload::use_device_quantization(ctx, src, type)) {
+        auto dst = arena.alloc_tensor({src.desc.shape[0], src.desc.shape[1]}, type, src.desc.name);
+        resident_upload::upload_dense_rows(ctx, src, type, dst.ptr<uint8_t>());
+        return dst;
+    }
+#endif
+    return upload_cuda_weight(ctx, arena, quantize_matrix_for_cuda(ctx.cpu_workers(), src, type));
+}
+
 Tensor upload_cuda_matrix(CudaContext& ctx, CudaArena& arena, const HostTensor& src,
                           bool is_vocab_head = false, bool pack_native = false, bool keep_q8 = false) {
     const auto dtype = cuda_matrix_dtype(ctx.cost_hardware(), src, is_vocab_head, keep_q8);
@@ -195,9 +207,8 @@ Tensor upload_cuda_matrix(CudaContext& ctx, CudaArena& arena, const HostTensor& 
     } else if ((src.desc.dtype == DType::BF16 || src.desc.dtype == DType::F16 || src.desc.dtype == DType::F32) &&
                (dtype == DType::Q8_A || dtype == DType::Q6_A || dtype == DType::Q8_0 || dtype == DType::Q4_A ||
                 dtype == DType::Q4_0 || dtype == DType::Q2_K)) {
-        // Dense-compression path: quantize row-by-row in parallel directly from BF16/F16/F32
-        // without allocating a multi-GiB temporary F32 copy of the full matrix.
-        dst = upload_cuda_weight(ctx, arena, quantize_matrix_for_cuda(ctx.cpu_workers(), src, dtype));
+        // Compress streamed BF16 tiles on device when possible, or use the CPU row encoder.
+        dst = upload_dense_weight(ctx, arena, src, dtype);
     } else {
         dst = upload_cuda_weight(ctx, arena, repack_matrix_for_cuda(ctx.cpu_workers(), src, dtype));
     }
@@ -283,13 +294,27 @@ void upload_projections(CudaContext& ctx, CudaArena& arena, const std::array<con
             if (compress) {
                 int64_t total = 0;
                 for (const auto& p : parts) total += p.desc.shape[0];
-                auto packed = HostTensor::create({total, cols}, DType::Q4_A);
-                auto* out = packed.storage.data();
-                for (const auto& p : parts) {
-                    quantize_cuda_rows(ctx.cpu_workers(), p, DType::Q4_A, out);
-                    out += p.desc.shape[0] * row_nbytes(DType::Q4_A, cols);
+#ifdef _WIN32
+                if (std::ranges::all_of(parts, [&](const auto& p) {
+                        return resident_upload::use_device_quantization(ctx, p, DType::Q4_A);
+                    })) {
+                    packs[begin] = arena.alloc_tensor({total, cols}, DType::Q4_A);
+                    auto* out = packs[begin].template ptr<uint8_t>();
+                    for (const auto& p : parts) {
+                        resident_upload::upload_dense_rows(ctx, p, DType::Q4_A, out);
+                        out += p.desc.shape[0] * row_nbytes(DType::Q4_A, cols);
+                    }
+                } else
+#endif
+                {
+                    auto packed = HostTensor::create({total, cols}, DType::Q4_A);
+                    auto* out = packed.storage.data();
+                    for (const auto& p : parts) {
+                        quantize_cuda_rows(ctx.cpu_workers(), p, DType::Q4_A, out);
+                        out += p.desc.shape[0] * row_nbytes(DType::Q4_A, cols);
+                    }
+                    packs[begin] = upload_cuda_weight(ctx, arena, packed);
                 }
-                packs[begin] = upload_cuda_weight(ctx, arena, packed);
             } else {
                 packs[begin] = upload_cuda_matrix(ctx, arena, concat_rows_same_dtype(parts), false, pack_native);
             }
@@ -724,7 +749,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
     auto upload_hc_matrix = [&](CudaArena& target_arena, const HostTensor& src) {
         if (cfg_out.qwen4exp.hc8 && src.desc.ndim == 2 && (src.desc.shape[1] % 32 == 0) &&
             (src.desc.dtype == DType::F32 || src.desc.dtype == DType::F16 || src.desc.dtype == DType::BF16)) {
-            return upload_cuda_weight(ctx, target_arena, quantize_matrix_for_cuda(ctx.cpu_workers(), src, DType::Q8_A));
+            return upload_dense_weight(ctx, target_arena, src, DType::Q8_A);
         }
         return upload_cuda_matrix(ctx, target_arena, src, false, pack_native, /*keep_q8=*/true);
     };
@@ -1742,6 +1767,9 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
 bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& path, std::string* err, int max_seq_override,
                                     CudaLoadSettings settings, const CudaLoadHooks& hooks) {
     LoadedModelRaw raw;
+#ifdef _WIN32
+    io_detail::MappedReads reads;
+#endif
     if (!parse_safetensors_model_raw(path, max_seq_override, raw, err, true, &ctx.cpu_workers())) return false;
     if (load_mtp_ && raw.mtp_projection.bytes().empty()) {
         if (err) *err = "--spec-mtp requires a Safetensors model with MTP weights";
@@ -1839,6 +1867,9 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     if (stage_.capacity()) std::clog << "Fit streaming async_h2d=" << stage_.overlaps() << '\n';
     auto readonly_cache = weight_placement.readonly_expert_cache
         ? std::make_shared<CudaExpertCache>(ctx) : nullptr;
+#ifdef _WIN32
+    if (!readonly_cache || stage_.capacity()) reads.disable();
+#endif
     CudaContext::WeightUploadBatch uploads(ctx);
     if (upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     qwen4exp_, hooks,
@@ -1853,6 +1884,9 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
     } else {
         return false;
     }
+#ifdef _WIN32
+    reads.disable();
+#endif
     if (load_mtp_) {
         upload_mtp_weights(ctx, weights, raw, cfg_, false, mtp_draft_head_mode_, hooks,
                            tok_embeddings_, final_norm_w_, lm_head_w_, qwen4exp_, mtp_, streams_weights());

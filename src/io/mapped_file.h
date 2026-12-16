@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fusionrt/elastic_host_memory.h"
+#include "mapped_reads.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -27,13 +28,13 @@ inline std::shared_ptr<const uint8_t> map_readonly_file(const std::filesystem::p
     const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot open file");
+    const std::unique_ptr<void, decltype(&CloseHandle)> source(file, &CloseHandle);
     LARGE_INTEGER length{};
     HANDLE mapping = nullptr;
     if (GetFileSizeEx(file, &length) && length.QuadPart > 0 &&
         static_cast<uint64_t>(length.QuadPart) <= std::numeric_limits<size_t>::max()) {
         mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
     }
-    CloseHandle(file);
     if (!mapping) throw std::runtime_error("Cannot create file mapping");
     const auto* data = static_cast<const uint8_t*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
     CloseHandle(mapping);
@@ -41,6 +42,7 @@ inline std::shared_ptr<const uint8_t> map_readonly_file(const std::filesystem::p
     size = static_cast<size_t>(length.QuadPart);
     std::shared_ptr<const uint8_t> view(data, [](const uint8_t* ptr) { UnmapViewOfFile(ptr); });
     elastic_host::register_readonly_mapping(view, size);
+    if (MappedReads::current) MappedReads::current->attach(file, view, size);
     return view;
 #else
     const int file = open(path.c_str(), O_RDONLY | O_CLOEXEC);
