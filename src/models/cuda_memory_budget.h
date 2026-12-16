@@ -90,7 +90,10 @@ struct CudaMemoryBudget {
     // below current usage. Repay that debt before recapturing a graph.
     ExpertRoom expert_room(bool elastic, bool graph, size_t pending_kv) const {
         const auto reserve = fit_offload::add(static_reserve(elastic), graph ? graph_reserve() : 0);
-        const auto needed = fit_offload::add(reserve, pending_kv);
+        return room_for(fit_offload::add(reserve, pending_kv));
+    }
+
+    ExpertRoom room_for(size_t needed) const {
         const auto live = headroom();
         if (live >= needed) return {0, live - needed};
         const auto debt = wddm && wddm->usage > wddm->budget ? wddm->usage - wddm->budget : 0;

@@ -404,6 +404,14 @@ size_t FusionModel::cuda_transient_vision_reserve_bytes() const {
     return sessions_->transient_vision_reserve_bytes();
 }
 
+size_t FusionModel::yield_cuda_expert_memory(CudaContext& ctx, size_t bytes) {
+    const std::lock_guard lock(cuda_mutex_);
+    require_cuda_context(ctx);
+    const auto runtime = ctx.lock_runtime();
+    sessions_->require_loaded();
+    return sessions_->yield_expert_memory(ctx, bytes);
+}
+
 size_t FusionModel::cuda_private_allocation_bytes() const {
     const std::lock_guard lock(cuda_mutex_);
     sessions_->require_loaded();

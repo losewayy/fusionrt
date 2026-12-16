@@ -240,7 +240,7 @@ JsonObject diagnostics(const Completion& result, const ServeSpeculation& specula
     JsonObject data{{"speculative_mode", speculation.mode()}, {"speculative_active", active},
                     {"spec_proposed", stats.spec_proposed}, {"spec_accepted", stats.spec_accepted},
                     {"speculative_disabled_reason", active ? "" : *reason ? reason :
-                        image && speculation.enabled() && !speculation.mtp ? "vision" : "disabled"}};
+                        image && speculation.enabled() && !speculation.supports_images() ? "vision" : "disabled"}};
     if (stats.diffusion_blocks > 0) {
         data["diffusion_rounds"] = stats.diffusion_rounds;
         data["cuda_graph"] = stats.used_cuda_graph;
@@ -537,14 +537,15 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             const auto rendered = agent::render_prompt(input, tokenizer, preset_images);
             if (backend.diffusion_block && rendered.thinking_budget > 0)
                 throw std::invalid_argument("Explicit thinking budgets are unavailable with block diffusion");
-            turn.configure(rendered.images.empty() || active_spec.mtp ? active_spec.mode() : "none", rendered.reasoning);
+            turn.configure(rendered.images.empty() || active_spec.supports_images() ? active_spec.mode() : "none", rendered.reasoning);
             if (!rendered.images.empty()) turn.vision();
             ServePrompt prompt;
             if (rendered.images.empty()) prompt.tokens = http::encode_prompt(tokenizer, rendered.text, context);
             else prompt = backend.encode_vision(rendered.text, rendered.images, rendered.image_offsets, context);
             int system_prefix_tokens = 0;
             if (rendered.system_prefix_chars > 0 && rendered.system_prefix_chars <= rendered.text.size() &&
-                rendered.images.empty()) {
+                (rendered.images.empty() || (!rendered.image_offsets.empty() &&
+                                             rendered.system_prefix_chars <= rendered.image_offsets.front()))) {
                 const auto prefix_ids = tokenizer.encode(rendered.text.substr(0, rendered.system_prefix_chars));
                 if (!prefix_ids.empty() && prefix_ids.size() < prompt.tokens.size() &&
                     std::equal(prefix_ids.begin(), prefix_ids.end(), prompt.tokens.begin())) {
@@ -564,7 +565,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             const auto& text = agent::field(obj, "prompt");
             if (!text.is_string()) throw std::invalid_argument("prompt must be a string");
             const auto params = agent::parse_generation(obj, "max_tokens");
-            turn.configure(preset_images.empty() || active_spec.mtp ? active_spec.mode() : "none");
+            turn.configure(preset_images.empty() || active_spec.supports_images() ? active_spec.mode() : "none");
             if (!preset_images.empty()) turn.vision();
             ServePrompt prompt;
             if (preset_images.empty()) prompt.tokens = http::encode_prompt(tokenizer, text.as_string(), context);
@@ -832,7 +833,7 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
             if (!active_vision) throw std::runtime_error("Vision encoder is not loaded");
             image_cache.resize(images.size());
             auto prompt = encode_vision_prompt(ctx, *active_vision, tokenizer, text, images, offsets, context,
-                                               model.cuda_transient_vision_reserve_bytes(), image_cache);
+                                               model.cuda_transient_vision_reserve_bytes(), image_cache, &model);
             return ServePrompt{std::move(prompt.tokens), std::move(prompt.inputs_embeds), std::move(prompt.images)};
         };
     }

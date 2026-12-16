@@ -311,7 +311,7 @@ bool CudaSessionManager::archive_slot(CudaContext& ctx, CudaSession& slot, bool 
         }
         if (elastic_host::under_pressure()) {
             cuda_kv_pool_.demote_host_pages_to_nvme();
-            elastic_host::reclaim_if_pressured();
+            elastic_host::reclaim_after_inference_phase();
         }
     } catch (...) {
         cuda_kv_pool_.truncate(shared, 0);
@@ -877,6 +877,23 @@ void CudaSessionManager::validate_cuda_kv_capacity(int tokens) const {
     if (needed > budget)
         throw std::invalid_argument("Active KV for " + std::to_string(tokens) + " tokens needs " +
             std::to_string(needed) + " bytes, exceeding the " + std::to_string(budget) + "-byte KV budget");
+}
+
+// An external temporary allocation can arrive before KV admission (e.g. a
+// vision encoder). Only back off remappable weights with retained host copies.
+size_t CudaSessionManager::yield_expert_memory(CudaContext& ctx, size_t bytes) {
+    size_t freed = 0;
+    for (const auto& pool : weights_.moe_pools()) {
+        if (freed >= bytes) break;
+        if (!pool || !pool->has_elastic_vmm()) continue;
+        const int old_slots = pool->l1_slots;
+        freed += pool->yield_elastic_vram(ctx, bytes - freed);
+        if (pool->l1_slots != old_slots) {
+            invalidate_graph_();
+            ++expert_residency_gen_;
+        }
+    }
+    return freed;
 }
 
 // Only called outside capture. A draft may create its own executable after

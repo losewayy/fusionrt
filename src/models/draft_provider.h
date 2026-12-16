@@ -7,6 +7,7 @@
 namespace fusionrt {
 
 class CudaContext;
+struct CudaPrefixImage;
 
 // Optional independent work on the target stream. A provider may submit it
 // once on the calling thread during propose(); the caller drains any remainder.
@@ -36,7 +37,8 @@ public:
     virtual int window_size() const { return 0; }
     // Align draft frontier with a cached target prefix; returns true if exact
     // sliding-window conditioning KV was preserved, false if soft-reanchored.
-    virtual bool rewind_to(std::span<const int32_t> prefix_tokens) = 0;
+    virtual bool rewind_to(std::span<const int32_t> prefix_tokens,
+                           std::span<const CudaPrefixImage> images = {}) = 0;
     // Advance frontier past prefill tokens that lie strictly outside window_size().
     virtual void skip_prefill(int position, int rows, std::span<const int32_t> tokens = {}) {
         (void)position;

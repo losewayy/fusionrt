@@ -1541,6 +1541,23 @@ void test_stage7b_cuda_vision() {
             positions[12] != std::array<int32_t, 4>{7, 7, 7, 7} || image_rope_offset(spans) != -5)
             throw std::runtime_error("M-RoPE must use separate positions and KV offsets for multiple images");
 
+        // A single sweep must never split an image or consume the final
+        // logits row, including after a saved prefix and with two images.
+        auto shifted = spans;
+        for (auto& s : shifted) s.start += 18;
+        const auto plan = image_prefill_plan(shifted, 31, 18, 16, 8);
+        if (plan.text != 18 || plan.media != 12 ||
+            image_prefill_plan(shifted, 30, 18, 16, 8).media ||
+            image_prefill_plan(shifted, 31, 25, 16, 8).media ||
+            image_prefill_plan(shifted, 38, 18, 16, 8).media)
+            throw std::runtime_error("Image sweep dropped an anchor or a text tail");
+        const ImagePrefillSuffix split(shifted, plan.text);
+        const auto whole = image_rope_positions(0, 31, shifted);
+        const auto partial = image_rope_positions(plan.text, plan.media, split.spans);
+        if (!std::equal(partial.begin(), partial.end(), whole.begin() + plan.text) ||
+            whole.back()[0] != plan.text + plan.media + image_rope_offset(split.spans))
+            throw std::runtime_error("Image sweep changed rotary positions");
+
         constexpr int dim = 8, rows = 2, first = 5;
         HostTensor pos({rows, 4}, DType::I32);
         std::copy_n(positions[first].data(), 4, pos.data<int32_t>());
@@ -1970,13 +1987,15 @@ void test_review_input_validation() {
     const auto dflash2_image = dflash2.for_inputs({&image, 1});
     if (!dflash2.enabled() || std::string_view(dflash2.mode()) != "dflash2" ||
         dflash2_text.dflash2_checkpoint != "dflash2-dir" || dflash2_text.draft_tokens != 7 ||
-        dflash2_text.adaptive_draft != false || dflash2_image.adaptive_draft.has_value() ||
-        !dflash2_image.dflash2_checkpoint.empty() || dflash2_image.inputs_embeds.data() != &image)
-        throw std::runtime_error("Serve DFlash 2 must report mode and bypass image embeddings");
+        dflash2_text.adaptive_draft != false || dflash2_image.adaptive_draft != false ||
+        dflash2_image.dflash2_checkpoint != "dflash2-dir" || dflash2_image.draft_tokens != 7 ||
+        dflash2_image.inputs_embeds.data() != &image || !dflash2.supports_images() ||
+        lookup.supports_images() || companion.supports_images())
+        throw std::runtime_error("Serve DFlash 2 must use features from the image-conditioned target");
     speculative.draft_path.clear();
     reject([&] { speculative.validate(true); });
     std::cout << "  [PASS] JSON nesting, schema/root and tool choice, JSON output budget, HTTP 413, and strict CLI integers\n";
-    std::cout << "  [PASS] Serve speculative flags, mode validation and multimodal bypass\n";
+    std::cout << "  [PASS] Serve speculative flags, mode validation and image-compatible drafts\n";
 }
 
 #ifdef FUSIONRT_ENABLE_CUDA

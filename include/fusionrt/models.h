@@ -100,6 +100,7 @@ public:
     void validate_cuda_kv_capacity(int tokens) const;
     size_t cuda_generation_reserve_bytes() const;
     size_t cuda_transient_vision_reserve_bytes() const;
+    size_t yield_cuda_expert_memory(CudaContext& ctx, size_t bytes);
     size_t cuda_private_allocation_bytes() const;
     void set_kv_host_budget_bytes(size_t bytes);
     void configure_nvme_kv(std::optional<size_t> budget, std::filesystem::path directory);

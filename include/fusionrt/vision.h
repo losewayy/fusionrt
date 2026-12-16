@@ -76,11 +76,11 @@ struct VisionPrompt {
 
 VisionPrompt encode_vision_prompt(CudaContext& ctx, const VisionEncoder& encoder, const BpeTokenizer& tokenizer,
                                    std::string_view text, std::span<const Image* const> images, int context,
-                                   size_t generation_reserve_bytes = 0);
+                                   size_t generation_reserve_bytes = 0, FusionModel* owner = nullptr);
 VisionPrompt encode_vision_prompt(CudaContext& ctx, const VisionEncoder& encoder, const BpeTokenizer& tokenizer,
                                    std::string_view text, std::span<const Image* const> images,
                                    std::span<const size_t> offsets, int context, size_t generation_reserve_bytes = 0,
-                                   std::span<CachedVisionImage> cache = {});
+                                   std::span<CachedVisionImage> cache = {}, FusionModel* owner = nullptr);
 #endif
 
 #ifdef FUSIONRT_ENABLE_VULKAN

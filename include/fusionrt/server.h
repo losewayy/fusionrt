@@ -41,21 +41,25 @@ struct ServeSpeculation {
     }
     bool enabled() const { return !dflash2_checkpoint.empty() || mtp || draft || ngram > 0; }
 
+    // Feature drafts see the image-conditioned target activations. A separate
+    // text model and token lookup only see placeholders.
+    bool supports_images() const { return mtp || !dflash2_checkpoint.empty(); }
+
     GenerationOptions for_inputs(std::span<const InputEmbedding> embeds) const {
         GenerationOptions options;
         options.inputs_embeds = embeds;
         options.spec_mtp = mtp;
-        if (embeds.empty() || mtp) {
+        if (embeds.empty() || supports_images()) {
             options.draft_tokens = draft_tokens;
             options.auto_draft_tokens = auto_draft_tokens;
             options.spec_p_min = p_min;
+            options.dflash2_checkpoint = dflash2_checkpoint;
+            options.adaptive_draft = adaptive_draft;
         }
         if (embeds.empty()) {
             options.spec_ngram = ngram;
             if (ngram > 0) options.spec_corpus = spec_corpus;
             options.draft_model = draft;
-            options.dflash2_checkpoint = dflash2_checkpoint;
-            options.adaptive_draft = adaptive_draft;
         }
         return options;
     }

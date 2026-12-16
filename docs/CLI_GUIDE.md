@@ -71,13 +71,13 @@ FusionRT 会按硬件与权重自动把能开的最优能力全部打开，只�
 | `--image PATH` | 空 | 传入图片路径（可重复） | 支持非交错 8-bit PNG、24/32-bit 未压缩 BMP、PPM、PGM |
 | `--spec-mtp` / `--no-spec-mtp` | 默认关闭 | 启用原生 MTP / NextN 投机解码 | 与 `--spec-ngram`、`--draft-model`、`--block-diffusion` 互斥；`serve` 下开启会退出 `--slots > 1` 连续合批 |
 | `--draft-tokens N\|auto` | 显式启用 MTP 时默认为 `auto`；其他投机模式默认 `4` | 投机草稿长度，`auto`为动态深度 | `auto` 仅支持 `--spec-mtp` |
-| `--dflash2 HF_DIR` | 关闭 | 为 CUDA 文本推理加载匹配的 DFlash 2 草稿模型 | 支持 `run`、`serve`、`bench-real`；与其他投机模式互斥 |
+| `--dflash2 HF_DIR` | 关闭 | 为支持导出草稿特征的 CUDA 主模型加载匹配的 DFlash 2 权重 | 支持 `run`、`serve`、`bench-real`；与其他投机模式互斥 |
 | `--adaptive-draft` / `--no-adaptive-draft` | 关闭 | 根据草稿置信度和近期接受情况调整每轮验证的候选数 | 必须配合 `--dflash2`。使用 `--draft-tokens 7`、贪心解码和 CUDA Graph；适用于部分专家在 CPU 上且模型层不分批加载的配置。不满足条件时保留固定宽度。 |
 | `--spec-p-min F` | `0.1` | MTP 草稿概率截断阈值（0–1） | 仅配合 `--spec-mtp` |
 | `--draft-model GGUF` / `--spec-ngram K` | 关闭 | 外挂小模型草稿投机 / N-gram 投机 | 适用于无原生 MTP 的模型，三类投机互斥 |
 | `--block-diffusion` | 关闭 | 启用 Clover 预览版 GGUF 块扩散解码 | 仅 CUDA + Clover；与 `--mmproj`、投机解码、路由跟踪、连续合批全互斥 |
 
-CUDA 服务可复用包含相同图片的提示前缀；更换图片后，不会复用该图片及其后续 token 的缓存。原生 MTP 可在图片预填充后继续投机解码；带图片的请求仍不启用外挂草稿模型或 N-gram 投机。
+CUDA 服务可复用包含相同图片的提示前缀；更换图片后，不会复用该图片及其后续 token 的缓存。`serve` 可在图片预填充后继续使用原生 MTP 或匹配的 DFlash 2。`run --image` 不支持 DFlash 2。DFlash 2 使用主模型读图后的特征，每个候选均由主模型验证。带图片位置偏移的验证直接执行，无需为每种图片尺寸捕获 CUDA Graph。独立文本草稿模型（`--draft-model`）和 N-gram 在带图请求中仍会停用。
 
 ### 5. 采样与纯调试开关
 

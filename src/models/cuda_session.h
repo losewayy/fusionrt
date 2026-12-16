@@ -127,6 +127,7 @@ public:
     size_t transient_vision_reserve_bytes() const;
     void promote_cuda_expert_slabs(CudaContext&, int budgeted_tokens, std::span<CudaSparseMoELayer>, bool graph = false);
     void prepare_cuda_graph_memory(CudaContext&, int first_write, int end);
+    size_t yield_expert_memory(CudaContext&, size_t bytes);
     void save_cuda_checkpoint(CudaContext&, int tokens, const Tensor* logits, const Tensor& mtp_hidden = {},
                               bool pinned = false, bool canonical_prompt = false);
     bool pin_checkpoint(int tokens);

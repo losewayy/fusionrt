@@ -187,6 +187,7 @@ if(FUSIONRT_ENABLE_CUDA)
         src/cuda/matmul/quantize_upload.cu
         src/cuda/matmul/nvfp4_gemm.cu
         src/cuda/sequence/flash_attention.cu
+        src/cuda/sequence/dense_attention.cu
         src/cuda/sequence/attention_noncausal.cu
         src/cuda/sequence/mla.cu
         src/cuda/sequence/linear_recurrence.cu

@@ -14,12 +14,13 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "cuda_dispatch.h"
+#include "../cuda/sequence/dense_attention.h"
 #include "cuda_memory_budget.h"
 #include "model_loader.h"
 #include "vision_workspace.h"
 #include "vision_cache.h"
 #include "fusionrt/cuda_kernels.h"
-#include "fusionrt/elastic_host_memory.h"
+#include "../core/elastic_working_set.h"
 #endif
 
 namespace fusionrt {
@@ -327,6 +328,12 @@ size_t mmproj_arena_bytes(const GgufFile& file, const VisionInfo& g) {
     return bytes;
 }
 
+struct VisionMemoryShortfall : std::runtime_error {
+    VisionMemoryShortfall(std::string message, size_t bytes)
+        : std::runtime_error(std::move(message)), deficit(bytes) {}
+    size_t deficit;
+};
+
 void require_vision_memory(CudaContext& ctx, size_t bytes, size_t generation_reserve_bytes,
                            const char* allocation, bool tight_budget = false) {
     const auto memory = sample_cuda_memory(ctx, true);
@@ -341,10 +348,16 @@ void require_vision_memory(CudaContext& ctx, size_t bytes, size_t generation_res
         : headroom - std::min(headroom, margin);
     if (profile_headroom) available = std::min(available, *profile_headroom);
     const size_t usable = available - std::min(available, generation_reserve_bytes);
-    if (bytes > usable)
-        throw std::runtime_error(std::string(allocation) + " needs " + std::to_string(bytes) +
-                                 " device bytes, but the live budget after reserving generation memory is " +
-                                 std::to_string(usable));
+    if (bytes <= usable) return;
+    // When usable is saturated at zero, the shortage also includes any
+    // outstanding reserve and WDDM debt. Return that space before retrying.
+    const size_t cushion = tight_budget && memory.nvml_free && !profile_headroom
+        ? fit_offload::kRuntimeHeadroom : margin;
+    const auto need = fit_offload::add(bytes, generation_reserve_bytes);
+    const auto room = memory.room_for(fit_offload::add(need, cushion));
+    throw VisionMemoryShortfall(std::string(allocation) + " needs " + std::to_string(bytes) +
+                                " device bytes, but the live budget after reserving generation memory is " +
+                                std::to_string(usable), std::max(room.yield_bytes, need - available));
 }
 
 }  // namespace
@@ -362,6 +375,11 @@ struct VisionEncoder::Weights {
     float eps = 1e-6f, theta = 0;
     int window = 0, window_pattern = 0, deepstack_layers = 0;
     int64_t min_pixels = 0, max_pixels = 0;
+#ifdef _WIN32
+    // Non-owning views of streamed file-backed weights. The checkpoint or
+    // GGUF above and the host tensors retain their mappings for this lifetime.
+    std::vector<std::span<const uint8_t>> streamed_views;
+#endif
     bool streamed = false;
     bool qwen = false, gemma = false, gemma4 = false, rms = false, gelu = true, quick = false;
 };
@@ -494,6 +512,9 @@ VisionEncoder::VisionEncoder(CudaContext& ctx, const WeightPlan& plan, int text_
             src.desc.ndim = static_cast<int>(shape.size());
             for (int i = 0; i < 4; ++i) src.desc.shape[i] = i < src.desc.ndim ? shape[static_cast<size_t>(i)] : 1;
             src.desc.recompute_contiguous_strides();
+#ifdef _WIN32
+            if (src.is_file_backed() && !src.is_pinned()) w.streamed_views.push_back(src.bytes());
+#endif
             dst.host = std::move(src);
         } else {
             dst.dev = w.arena.alloc_tensor(std::move(shape), src.desc.dtype, name);
@@ -1004,6 +1025,8 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
         }
         const float scale = w.gemma4 ? 1.f : 1.f / std::sqrt(static_cast<float>(hd));
         auto attention = [&](const Tensor& tq, const Tensor& tk, const Tensor& tv, Tensor& to, int n) {
+            if (cuda_ops::try_dense_attention_f32(ctx, tq.ptr<float>(), tk.ptr<float>(), tv.ptr<float>(),
+                                                   to.ptr<float>(), n, g.heads, hd, scale)) return;
             cuda_ops::gqa_prefill_causal_f32(tq.ptr<float>(), tk.ptr<float>(), tv.ptr<float>(), to.ptr<float>(),
                 n, g.heads, g.heads, hd, 0, n, scale, ctx.stream(), 0, DType::F32, {}, 0, false);
         };
@@ -1102,26 +1125,38 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
     }
     project(features, other, w.projector, w.projector_down, output.rows);
     ctx.synchronize();
-    if (w.streamed) elastic_host::reclaim_if_pressured(/*force=*/false);
+    if (w.streamed) {
+#ifdef _WIN32
+        // The last DMA is complete. These are the only weights that won't be
+        // needed for text generation, so give them back before trimming experts.
+        if (elastic_host::under_pressure() && !elastic_host::host_memory_healthy()) {
+            SYSTEM_INFO info{};
+            GetSystemInfo(&info);
+            for (auto view : w.streamed_views)
+                elastic_host::retire_mapped_pages(view.data(), view.size(), info.dwPageSize);
+        }
+#endif
+        elastic_host::reclaim_after_inference_phase();
+    }
     if (cache) cache->remember(ctx, *this, image, output);
     return output;
 }
 
 VisionPrompt encode_vision_prompt(CudaContext& ctx, const VisionEncoder& encoder, const BpeTokenizer& tokenizer,
                                    std::string_view text, std::span<const Image* const> images, int context,
-                                   size_t generation_reserve_bytes) {
+                                   size_t generation_reserve_bytes, FusionModel* owner) {
     std::vector<size_t> offsets;
     for (size_t pos = text.find(image_placeholder); pos != text.npos;
          pos = text.find(image_placeholder, pos + image_placeholder.size())) {
         offsets.push_back(pos);
     }
-    return encode_vision_prompt(ctx, encoder, tokenizer, text, images, offsets, context, generation_reserve_bytes);
+    return encode_vision_prompt(ctx, encoder, tokenizer, text, images, offsets, context, generation_reserve_bytes, {}, owner);
 }
 
 VisionPrompt encode_vision_prompt(CudaContext& ctx, const VisionEncoder& encoder, const BpeTokenizer& tokenizer,
                                    std::string_view text, std::span<const Image* const> images,
                                    std::span<const size_t> offsets, int context, size_t generation_reserve_bytes,
-                                   std::span<CachedVisionImage> cache) {
+                                   std::span<CachedVisionImage> cache, FusionModel* owner) {
     if (offsets.size() != images.size()) throw std::invalid_argument("Image placeholder count does not match images");
     VisionPrompt prompt;
     const bool qwen = qwen_projector(encoder.info().projector);
@@ -1146,8 +1181,18 @@ VisionPrompt encode_vision_prompt(CudaContext& ctx, const VisionEncoder& encoder
         append(text.substr(consumed, place - consumed), i == 0);
         if (start >= 0) prompt.tokens.push_back(start);
         const int image_context = context - static_cast<int>(prompt.tokens.size()) - (end >= 0);
-        prompt.images.push_back(encoder.encode(ctx, *images[i], image_context, generation_reserve_bytes,
-                                               i < cache.size() ? &cache[i] : nullptr));
+        const auto encode = [&] {
+            return encoder.encode(ctx, *images[i], image_context, generation_reserve_bytes,
+                                  i < cache.size() ? &cache[i] : nullptr);
+        };
+        try {
+            prompt.images.push_back(encode());
+        } catch (const VisionMemoryShortfall& pressure) {
+            // Release the encoder's runtime lock before taking the model lock.
+            // Re-sample the original budget; never assume freed pages were resident.
+            if (!owner || !owner->yield_cuda_expert_memory(ctx, pressure.deficit)) throw;
+            prompt.images.push_back(encode());
+        }
         const auto& image = prompt.images.back();
         const auto& info = encoder.info();
         const bool bidirectional = gemma4_projector(info.projector) && info.output_size != 1536 && info.output_size != 2560;

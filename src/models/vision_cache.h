@@ -1,7 +1,7 @@
 #pragma once
 
 #include "fusionrt/vision.h"
-#include "fusionrt/elastic_host_memory.h"
+#include "../core/elastic_working_set.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 namespace fusionrt {
@@ -19,7 +19,7 @@ public:
     void remember(CudaContext& ctx, const VisionEncoder& encoder, const Image& image,
                   const VisionEmbedding& result) {
         *this = {};
-        if (elastic_host::under_pressure(image.rgb.size() + result.storage->used())) return;
+        if (!elastic_host::can_cache_transient(image.rgb.size() + result.storage->used())) return;
         try {
             CachedVisionImage slot;
             slot.source_ = image;

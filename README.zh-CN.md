@@ -18,7 +18,7 @@ flowchart LR
 
 - **原权重直读，零转换**：支持 21+ 种 GGUF 量化（`Q4_K`、`Q6_K`、`Q8_0`、`IQ*`、`MXFP4`、`PTQ1_0`、`NVFP4` 等）和 Hugging Face 目录直读。
 - **突破单卡显存容量**：结合按需分页 KV（`F16`、`Q8_0`、`K8V4`、`K4V4`、`FP8`）、热 GPU / 冷 CPU MoE 分层驻留与 WDDM 感知 `--fit` 自动流式卸载，在 12 GB 显存内稳定装下 35B MoE 与 256K 上下文。
-- **完整推理与服务特性**：支持融合连续合批（`serve --slots N`）、前缀复用、投机解码（`--spec-ngram`、`--draft-model`、`--spec-mtp`）、视觉输入（`--mmproj`）、Clover 块扩散及 JSON 文法约束。
+- **完整推理与服务特性**：支持融合连续合批（`serve --slots N`）、前缀复用、投机解码（`--spec-ngram`、`--draft-model`、`--spec-mtp`、`--dflash2`）、视觉输入（`--mmproj`）、Clover 块扩散及 JSON 文法约束。
 - **可独立复用算子库（`fusionrt_ops`）**：`src/cuda/` 作为独立静态库导出量化矩阵乘、`NVFP4` 与 [非因果注意力](docs/NONCAUSAL_ATTENTION.md)，直接供 [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT) 调用。
 
 ## 快速上手
@@ -37,6 +37,8 @@ ctest --test-dir build --output-on-failure
 ```
 
 完整参数默认值与调度选项见 [命令行与自动调度指南](docs/CLI_GUIDE.md)。
+
+在支持的 CUDA 模型上，`serve` 接收图片后仍可使用原生 MTP 或 DFlash 2。DFlash 2 需要与主模型匹配的草稿权重，候选词元均由主模型验证。配置方式见[命令行指南](docs/CLI_GUIDE.md)。
 
 将[仪表盘资源](webui/README.md#dashboard-without-the-launcher)放到引擎程序旁边后，打开服务端口下的 `/dashboard` 即可实时查看各客户端的请求。`GET /health` 返回当前模型的思考档位，`GET /v1/telemetry/stream` 持续推送进度。
 

@@ -2,6 +2,7 @@
 #include "cuda_draft_commit.h"
 #include "cuda_dispatch.h"
 #include "cuda_memory_budget.h"
+#include "cuda_prefix.h"
 #include "cuda_weights.h"
 #include "dflash2_selector.h"
 #include "model_loader.h"
@@ -121,7 +122,7 @@ public:
     void prepare_shortlist_cache(CudaContext& ctx);
     int proposal_capacity() const override { return g().width - 1; }
     int window_size() const override { return g().window; }
-    bool rewind_to(std::span<const int32_t> prefix_tokens) override;
+    bool rewind_to(std::span<const int32_t> prefix_tokens, std::span<const CudaPrefixImage> images) override;
     void skip_prefill(int position, int rows, std::span<const int32_t> tokens = {}) override;
     DraftObservation observe(CudaContext&, int position, int rows) override;
     void commit(CudaContext&, int position, int rows, std::span<const int32_t> tokens = {}) override;
@@ -192,6 +193,7 @@ private:
     int observed_rows_ = 0;
     int skipped_rows_ = 0;
     std::vector<int32_t> committed_tokens_;
+    std::vector<CudaPrefixImage> prompt_images_;
 };
 
 CudaDFlash2::~CudaDFlash2() {
@@ -377,20 +379,23 @@ Tensor CudaDFlash2::upload(CudaContext& ctx, const HostTensor& host, DType dtype
     return tensor;
 }
 
-bool CudaDFlash2::rewind_to(std::span<const int32_t> prefix_tokens) {
+bool CudaDFlash2::rewind_to(std::span<const int32_t> prefix_tokens, std::span<const CudaPrefixImage> images) {
     release_prefill_observed();
     observed_rows_ = 0;
     skipped_rows_ = 0;
     const int p = static_cast<int>(prefix_tokens.size());
+    // Cached target checkpoints can outlive the draft ring. Repeated image
+    // placeholder IDs are insufficient to identify the observed features.
+    const bool match = p > 0 && p <= frontier_ && p >= ring_start_ &&
+        matching_cuda_prefix(prefix_tokens, images, committed_tokens_, prompt_images_) == p;
+    prompt_images_.assign(images.begin(), images.end());
     if (p == 0) {
         frontier_ = 0;
         ring_start_ = 0;
         committed_tokens_.clear();
         return true;
     }
-    const bool token_match = static_cast<int>(committed_tokens_.size()) >= p &&
-        std::equal(prefix_tokens.begin(), prefix_tokens.end(), committed_tokens_.begin());
-    if (token_match && p <= frontier_ && p >= ring_start_) {
+    if (match) {
         frontier_ = p;
         committed_tokens_.resize(static_cast<size_t>(p));
         return true;

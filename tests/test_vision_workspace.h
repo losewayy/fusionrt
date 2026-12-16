@@ -4,16 +4,17 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../src/models/vision_cache.h"
+#include "../src/cuda/sequence/dense_attention.h"
 namespace fusionrt::test {
 
 inline void test_vision_attention_fp32(CudaContext& ctx) {
     constexpr int dim = 72;
     const float scale = 1.f / std::sqrt(float(dim));
     std::mt19937_64 rng(1305);
-    for (const int rows : {19, 3944}) {
+    for (const int rows : {19, 513, 3944}) {
         auto restore = ctx.scratch_arena().scoped_rewind();
-        const int heads = rows == 19 ? 3 : 1;
-        const int cols = heads * dim, stride = cols + (heads > 1 ? 5 : 0);
+        const int heads = rows == 3944 ? 1 : 3;
+        const int cols = heads * dim, stride = cols + (rows == 19 ? 5 : 0);
         const auto q = rand_f32({rows, stride}, rng, 0.8f);
         const auto k = rand_f32({rows, cols}, rng, 0.8f), v = rand_f32({rows, cols}, rng);
         const auto dq = ctx.upload(q, false), dk = ctx.upload(k, false), dv = ctx.upload(v, false);
@@ -39,7 +40,33 @@ inline void test_vision_attention_fp32(CudaContext& ctx) {
         const auto scalar = run(true, scalar_ms);
         const auto tiled = run(false, tiled_ms);
         require_codec_close(DType::F32, "72-wide vision attention vs masked FP32", tiled, scalar);
-        if (rows == 19) {
+        std::vector<float> dense;
+        if (stride == cols) {
+            auto& arena = ctx.scratch_arena();
+            const auto out = arena.alloc_tensor({rows, cols}, DType::F32);
+            const auto run_dense = [&] {
+                return cuda_ops::try_dense_attention_f32(ctx, dq.ptr<float>(), dk.ptr<float>(), dv.ptr<float>(),
+                                                          out.ptr<float>(), rows, heads, dim, scale);
+            };
+            {
+                auto small = arena.scoped_rewind();
+                arena.alloc(arena.capacity() - arena.used() - 1024, 1);
+                if (run_dense()) throw std::runtime_error("Dense attention must respect live scratch");
+            }
+            const auto before = arena.used();
+            CudaTimingEvent begin, end;
+            begin.record(ctx.stream());
+            if (!run_dense() || arena.used() != before)
+                throw std::runtime_error("Dense attention did not return its scratch");
+            end.record(ctx.stream());
+            end.synchronize();
+            const auto host = ctx.download(out);
+            dense.assign(host.data<float>(), host.data<float>() + rows * cols);
+            require_codec_close(DType::F32, "Dense noncausal attention vs masked FP32", dense, scalar);
+            std::cout << "  [PASS] Dense FP32 attention rows=" << rows << " heads=" << heads
+                      << " ms=" << end.elapsed_since(begin) << " rel_l2=" << codec_rel_l2(dense, scalar) << '\n';
+        }
+        if (rows != 3944) {
             std::vector<double> ref(rows * cols);
             for (int i = 0; i < rows; ++i) for (int h = 0; h < heads; ++h) {
                 const auto* query = q.data<float>() + i * stride + h * dim;
@@ -53,7 +80,8 @@ inline void test_vision_attention_fp32(CudaContext& ctx) {
                 }
                 for (int d = 0; d < dim; ++d) out[d] /= sum;
             }
-            expect_close(tiled, ref, 1e-5, 1e-5, "72-wide FP32 vision attention with strided queries vs FP64");
+            expect_close(tiled, ref, 1e-5, 1e-5, "72-wide FP32 vision attention vs FP64");
+            if (!dense.empty()) expect_close(dense, ref, 1e-5, 1e-5, "Dense FP32 vision attention vs FP64");
         } else {
             std::cout << "  [PASS] 3944-patch FP32 attention, one 72-wide head: masked_ms=" << scalar_ms
                       << " tiled_ms=" << tiled_ms << " rel_l2=" << codec_rel_l2(tiled, scalar) << '\n';

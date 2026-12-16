@@ -166,7 +166,18 @@ inline bool host_memory_healthy() noexcept {
 }
 #endif
 
-inline void reclaim_after_prefill() {
+// A low free-memory watermark includes clean, readily reclaimable mappings.
+// Do not evict useful inference state just to repopulate it on the next turn.
+inline bool can_cache_transient(size_t bytes) {
+    if (!under_pressure(bytes)) return true;
+#ifdef _WIN32
+    return host_memory_healthy() && query_host_available_memory_bytes() >= bytes;
+#else
+    return false;
+#endif
+}
+
+inline void reclaim_after_inference_phase() {
 #ifdef _WIN32
     if (!under_pressure()) return;
     // A completed sweep has just touched the CPU expert working set. Normal

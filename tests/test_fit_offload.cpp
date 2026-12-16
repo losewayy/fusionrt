@@ -119,6 +119,9 @@ void live_residency_headroom() {
     scoped.nvml_free = 3 * GiB;
     const auto needed = scoped.static_reserve(true) + scoped.graph_reserve() + pending_kv;
     scoped.wddm->usage = scoped.wddm->budget + 35 * MiB;
+    const auto transient = scoped.room_for(8 * MiB + scoped.graph_reserve() + kRuntimeHeadroom);
+    require(transient.yield_bytes == 43 * MiB + scoped.graph_reserve() + kRuntimeHeadroom &&
+            !transient.grow_bytes, "An image must also make room for outstanding WDDM debt and live reservations");
     auto room = scoped.expert_room(true, true, pending_kv);
     require(room.yield_bytes == needed + 35 * MiB && !room.grow_bytes,
             "Return the live budget overage as well as the upcoming graph and KV bytes");

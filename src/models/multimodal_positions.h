@@ -36,6 +36,28 @@ inline std::vector<std::array<int32_t, 4>> image_rope_positions(
     return positions;
 }
 
+// Coordinates are relative to the uncached suffix. Only split at a causal
+// boundary. An explicit cache anchor inside the image pass stays on the
+// ordinary checkpoint path. The two optional passes never include the last
+// text row, which must still produce logits.
+struct ImagePrefillPlan {
+    int text = 0;
+    int media = 0;
+};
+
+inline ImagePrefillPlan image_prefill_plan(std::span<const InputEmbedding> images, int count,
+                                          int anchor, int window, int page) {
+    if (images.empty()) return {};
+    const int first = images.front().start;
+    const int head = anchor >= window && anchor <= first ? anchor : first;
+    const int text = head >= window ? head : 0;
+    const int end = images.back().start + static_cast<int>(images.back().rows.shape[0]);
+    const int media = end - text;
+    const bool whole = media >= window / 2 && media <= window &&
+        count > end && count - end < page && (anchor <= text || anchor >= end);
+    return {text, whole ? media : 0};
+}
+
 struct ImagePrefillSuffix {
     std::vector<InputEmbedding> spans;
     int rope_offset = 0;

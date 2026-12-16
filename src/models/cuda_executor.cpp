@@ -422,7 +422,7 @@ void replace_image_embeddings(CudaContext& ctx, const Tensor& dest, int begin, i
 }  // namespace
 
 namespace {
-constexpr int kWindowPrefillRows = 1024;
+constexpr int kWindowPrefillRows = kMoePrefillLayerTileRows;
 
 bool ranked_prompt_ready(const CudaModelWeights& weights) {
     const auto& pools = weights.moe_pools();
@@ -450,7 +450,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     // Multimodal positions live for the entire sweep, even if individual
     // image rows are processed in several physical batches.
     const auto positions = image_rope_positions(start_pos, count, inputs_embeds, rope_offset);
-    const auto eager = prefill_workspace(ctx, false, ctx.prefill_batch(), positions.size() * sizeof(int32_t));
+    const auto eager = prefill_workspace(ctx, false, ctx.prefill_batch(), positions.size() * sizeof(positions.front()));
     int capacity = std::min(count, eager.rows);
     const bool gemma_images = !inputs_embeds.empty() && weights_.config().model_architecture == "gemma4";
     if (gemma_images) for (const auto& span : inputs_embeds) {
@@ -502,7 +502,12 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     CudaExpertPrefillPhase prefill_pool_guard(ctx, pools);
     std::unique_ptr<CudaPromptSuffix> prompt_suffix;
     CudaArena::BorrowedScope borrowed_scratch_scope;
-    const bool allow_prefill_windows = count >= kWindowPrefillRows && !ctx.moe_route_trace &&
+    // A cached system prompt can leave one dense image sweep. Unlike a short
+    // text suffix, these rows cannot use the ranked text-only replay path.
+    const int minimum = cuda_mmq_prefill_min_rows(ctx);
+    const int tail_window_min = std::max(minimum, kWindowPrefillRows / 2);
+    const bool image_window = layered && !inputs_embeds.empty() && count >= tail_window_min;
+    const bool allow_prefill_windows = (count >= kWindowPrefillRows || image_window) && !ctx.moe_route_trace &&
         (!cancel || !cancel->load(std::memory_order_relaxed));
     const bool ranked_chunks = layered && use_fused && !allow_prefill_windows && !sizing_workspace_ &&
         !ctx.moe_route_trace && !replay && inputs_embeds.empty() && !rope_offset && !layer_trace && !op_trace &&
@@ -529,7 +534,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     // Keep the nearest page boundaries and space earlier ones further apart, plus any pinned prefix anchor.
     // When elastic PCIe streaming is active, avoid splitting the tail into 4 extra chunks that each re-stream L2.
     constexpr std::array full_page_offsets{15, 7, 3, 1, 0};
-    const bool lean_checkpoints = !weights_.moe_pools().empty() && inputs_embeds.empty();
+    const bool lean_checkpoints = !weights_.moe_pools().empty() && (inputs_embeds.empty() || image_window);
     size_t next_checkpoint = lean_checkpoints ? (full_page_offsets.size() - 2) : 0;
     const auto safe_boundary = [&](int pos) {
         for (const auto& span : inputs_embeds) {
@@ -579,8 +584,6 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         return rows;
     };
     int checkpoint = checkpoint_after(start_pos, next_checkpoint);
-    const int minimum = cuda_mmq_prefill_min_rows(ctx);
-    const int tail_window_min = std::max(minimum, 512);
     const auto grouped_rows_fit = [&](int limit, int layer_tile) {
         size_t cursor = next_checkpoint;
         int boundary = checkpoint;
@@ -605,7 +608,9 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     // eager row limit alone can fit the input while the live tensors overflow.
     if (layered && !ordered_layers.empty() &&
         (count > capacity || (ranked_prompt_ready(weights_) && !sizing_workspace_)) && !capture_mtp_hidden_ &&
-        !layer_trace && !op_trace && inputs_embeds.empty() && !rope_offset && !replay) {
+        !layer_trace && !op_trace && !rope_offset && !replay &&
+        (inputs_embeds.empty() || (image_window && !gemma_images &&
+                                   image_end == end && count <= kMoePrefillLayerTileRows))) {
         // Borrow a contiguous slice of the MoE L1 tail as transient prefill scratch so long prompts
         // execute in a single cold-expert sweep instead of streaming cold weights once per 4K chunk.
         const int max_single_rows = std::min({count, weights_.config().dense.max_seq_len, 24576});
@@ -719,7 +724,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         // A borrowed tail cannot use the original resident map for a short
         // GEMV tile; preserve the ordinary per-pool path for such requests.
         if (!ordered_layers.empty() && !grouped_rows_fit(capacity, 0)) ordered_layers = {};
-        prefill_pool_guard.enter(count, allow_prefill_windows, ordered_layers, eager.grouped_bytes);
+        prefill_pool_guard.enter(count, allow_prefill_windows, ordered_layers, eager.grouped_bytes,
+                                 /*require_shared=*/count < kWindowPrefillRows);
     }
     bool route_tail = false;
     for (int begin = 0; begin < count;) {
@@ -948,6 +954,41 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
                                                  const std::atomic_bool* cancel, bool allow_row_prune,
                                                  int prefix_anchor_tokens, int rope_offset, DraftProvider* draft, CudaPrefillProgress* progress) {
     validate_token_ids({token_ids, static_cast<size_t>(count)}, start_pos, weights_.config().vocab_size);
+    // A later image cannot affect a causal text prefix. Keep that prefix on
+    // the same layer-major sweep as text-only prompts, then rebase every image
+    // onto the suffix. This also keeps the reusable system checkpoint exact.
+    std::optional<ImagePrefillSuffix> media;
+    if (!inputs_embeds.empty() && !rope_offset && !layer_trace && !op_trace && use_fused &&
+        !capture_mtp_hidden_ && !ctx.moe_route_trace && !weights_.moe_pools().empty() &&
+        CudaTrunkPolicy::from(weights_.config()).is_layered()) {
+        const int anchor = save_prefix_checkpoints && prefix_anchor_tokens > start_pos
+            ? prefix_anchor_tokens - start_pos : 0;
+        const auto plan = image_prefill_plan(inputs_embeds, count, anchor, kWindowPrefillRows, kKvPageTokens);
+        const auto consume = [&](int rows, std::span<const InputEmbedding> images) {
+            execute_prefill_chunks(ctx, token_ids, rows, start_pos, use_fused, nullptr, nullptr, false,
+                                   save_prefix_checkpoints, images, cancel, nullptr, false, prefix_anchor_tokens,
+                                   nullptr, rope_offset, draft, progress);
+            weights_.finish_moe_async_step(ctx, true);
+            token_ids += rows;
+            start_pos += rows;
+            count -= rows;
+            rope_offset += image_rope_offset(images);
+            if (save_prefix_checkpoints)
+                save_prefix_checkpoint(ctx, start_pos, nullptr, start_pos == prefix_anchor_tokens);
+        };
+        if (plan.text) {
+            consume(plan.text, {});
+            media.emplace(inputs_embeds, plan.text);
+            inputs_embeds = media->spans;
+        }
+        // The final text tokens need logits, but do not justify another
+        // complete sweep of the expert bank. Retain a checkpoint after the
+        // image and return the borrowed scratch before handling the tail.
+        if (plan.media) {
+            consume(plan.media, inputs_embeds);
+            inputs_embeds = {};
+        }
+    }
     // Once a windowed prompt reaches a checkpoint, replay its unaligned
     // tail like live decode, including when no disk archive is configured.
     const bool canonical = weights_.config().qwen4exp.enabled() && ctx.kv_dtype() == DType::K4V4 &&
@@ -1058,7 +1099,7 @@ std::vector<float> CudaExecutor::prefill_cached(CudaContext& ctx, const std::vec
             }
         }
         if (progress) progress->start(prefix);
-        if (draft) (void)draft->rewind_to(std::span<const int32_t>(prompt).first(static_cast<size_t>(prefix)));
+        if (draft) (void)draft->rewind_to(std::span<const int32_t>(prompt).first(static_cast<size_t>(prefix)), images);
         if (checkpoint_pages && prefix_anchor_tokens > 0 && prefix_anchor_tokens < length &&
             prefix == prefix_anchor_tokens && !sessions_.pin_checkpoint(prefix_anchor_tokens)) {
             save_prefix_checkpoint(ctx, prefix_anchor_tokens, nullptr, true);
@@ -1242,7 +1283,7 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
     bool used_graph = false;
     if (layered) {
         body();
-        if (capture && capture->enabled && rows <= 8) {
+        if (capture && capture->enabled && !capture->rope_offset && rows <= 8) {
             used_graph = layered_trunk_graph_ready(sessions_, rows);
         }
     } else if (capture && capture->enabled) {

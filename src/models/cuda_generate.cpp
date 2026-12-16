@@ -141,8 +141,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     const bool native_mtp = options.spec_mtp;
     const bool sam_enabled = options.spec_ngram > 0;
     const bool feature_draft = !options.dflash2_checkpoint.empty();
-    if (feature_draft && (keep_state || !cfg_.qwen4exp.enabled() || !options.inputs_embeds.empty()))
-        throw std::invalid_argument("DFlash 2 needs a fresh text prompt on a target that exports draft features");
+    if (feature_draft && (keep_state || !cfg_.qwen4exp.enabled()))
+        throw std::invalid_argument("DFlash 2 needs a fresh prompt on a target that exports draft features");
     const bool auto_mtp_depth = native_mtp && (options.auto_draft_tokens || options.draft_tokens == 0);
     if (native_mtp && (!std::isfinite(options.spec_p_min) || options.spec_p_min < 0.f || options.spec_p_min > 1.f))
         throw std::invalid_argument("MTP draft probability cutoff must be in [0, 1]");
@@ -162,7 +162,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     const auto embeds = options.inputs_embeds;
     executor_->validate_input_embeddings(embeds, prompt_ids.size());
     if (!embeds.empty() && (keep_state || draft || options.spec_ngram))
-        throw std::invalid_argument("Image input requires a fresh prompt and standard or native MTP decoding");
+        throw std::invalid_argument("Image input requires a fresh prompt with standard, native MTP or DFlash 2 decoding");
     const auto total_tokens = static_cast<size_t>(start_pos) + tokens.size();
     if (total_tokens > static_cast<size_t>(cfg_.dense.max_seq_len)) {
         throw prompt_context_error(total_tokens, cfg_.dense.max_seq_len);
@@ -724,7 +724,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             if (sam_replay_bytes) spec_arena.alloc(sam_replay_bytes, 1);
             const auto retained_rows = (sam || external_replay) && reuse ? executor_->allocate_verify_logits(ctx, proposed + 1) : Tensor{};
             const int width = proposed + 1;
-            const bool layered_verify = provider && use_graph && executor_->supports_split_cuda_graph() &&
+            const bool layered_verify = provider && use_graph && !rope_offset && executor_->supports_split_cuda_graph() &&
                                         AdaptiveDraft::bucket(width) && (window.enabled() || width == 8);
             if (layered_verify && !prepared_width[width]) {
                 prepare_layered_verification(ctx, *sessions_, width, start, kv_end);
@@ -733,12 +733,16 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             const bool verify_used_graph = executor_->verify_cuda(ctx, input, start, use_fused, rows, row_ids, greedy,
                             reuse && !native_mtp && target_snapshot,
                              verify.get(), retained_rows.data ? &retained_rows : nullptr, provider, window.enabled());
-            if (window.enabled() && verify_used_graph && proposal_start != std::chrono::steady_clock::time_point{})
+            // Image-relative positions deliberately use eager verification.
+            // Keep adapting to the measured window cost on this path.
+            const bool eager_positions = provider && rope_offset != 0;
+            if (window.enabled() && (verify_used_graph || eager_positions) &&
+                proposal_start != std::chrono::steady_clock::time_point{})
                 window.observe_window(width, std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - proposal_start).count());
             // Losing one graph to temporary pressure does not make the other
             // widths unusable, nor does it make longer guesses cheaper.
-            if (!verify_used_graph && AdaptiveDraft::bucket(width)) {
+            if (!verify_used_graph && !eager_positions && AdaptiveDraft::bucket(width)) {
                 if (layered_verify && layered_verification_deferred(*sessions_, width)) {
                     // Recheck once on a new traversal. No cache destruction or
                     // backing changes while the current window is committing.

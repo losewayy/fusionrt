@@ -18,7 +18,7 @@ flowchart LR
 
 - **Zero conversion**: Load upstream GGUF (`Q4_K`/`Q6_K`/`Q8_0`/`IQ*`/`MXFP4`/`PTQ1_0`/`NVFP4`) or Hugging Face `config.json` + Safetensors directories straight from disk.
 - **Fits beyond VRAM**: Combines demand-grown paged KV (`F16`, `Q8_0`, `K8V4`, `K4V4`, `FP8`), hot-GPU / cold-CPU tiered MoE arenas, and WDDM-aware `--fit` streaming without hitting OS paging cliffs.
-- **Full serving stack**: Continuous batching (`serve --slots N`) with fused decode, prefix caching, speculative decoding (`--spec-ngram`, `--draft-model`, `--spec-mtp`), vision (`--mmproj`), Clover block diffusion (`--block-diffusion`), and JSON grammar constraints.
+- **Full serving stack**: Continuous batching (`serve --slots N`) with fused decode, prefix caching, speculative decoding (`--spec-ngram`, `--draft-model`, `--spec-mtp`, `--dflash2`), vision (`--mmproj`), Clover block diffusion (`--block-diffusion`), and JSON grammar constraints.
 - **Reusable kernel library**: `src/cuda/` builds as standalone `fusionrt_ops` (linear, `NVFP4`, and [non-causal attention](docs/NONCAUSAL_ATTENTION.md)), reused directly by [ComfyUI-FusionRT](https://github.com/losewayy/ComfyUI-FusionRT).
 
 ## Quick start
@@ -37,6 +37,8 @@ ctest --test-dir build --output-on-failure
 ```
 
 See [docs/CLI_GUIDE.md](docs/CLI_GUIDE.md) for all flags (`inspect`, `--block-diffusion`, `FUSIONRT_MXFP4_NATIVE=1`).
+
+On compatible CUDA targets, the server can use native MTP or DFlash 2 after image input. DFlash 2 requires a matching checkpoint. The target verifies every proposed token. See the [CLI guide](docs/CLI_GUIDE.md) for setup.
 
 With the [dashboard assets](webui/README.md#dashboard-without-the-launcher) beside the engine, open `/dashboard` on the serving port to watch requests as they run. `GET /health` advertises the loaded model’s reasoning controls. `GET /v1/telemetry/stream` streams progress for all clients.
 

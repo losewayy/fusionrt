@@ -1020,7 +1020,9 @@ void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens, CudaSharedEx
         ? std::clamp(static_cast<double>(2 * E + 16) / static_cast<double>(l1_slots), 0.15, 0.85)
         : 0.60;
     borrower = ElasticSlotBorrower(arena, ElasticSlotBorrower::Config{
-        .min_prefill_tokens = 1024,
+        // For a shared plan the executor has already admitted all grouped
+        // tiles. The per-pool fallback still requires a full long prompt.
+        .min_prefill_tokens = shared ? 1 : kMoePrefillLayerTileRows,
         .min_fraction = std::min(0.5, ideal_frac),
         .max_fraction = ideal_frac,
     });
@@ -1832,7 +1834,7 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
     if (!has_decoded_ && !fprof_seeded) decode_ticks = 0;
     ring_queued_layer = -1;
     ring_queued_parity = -1;
-    elastic_host::reclaim_after_prefill();
+    elastic_host::reclaim_after_inference_phase();
 #ifdef _WIN32
     if (restored_tail_begin_ > 0 && host_copy_begin >= 0 && has_elastic_vmm() &&
         !pinned_l2_active && !prefetch && elastic_host::host_memory_healthy()) {
