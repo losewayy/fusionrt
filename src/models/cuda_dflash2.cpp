@@ -34,10 +34,15 @@ struct DraftLayer {
     Tensor key_ring, value_ring;
 };
 
+// Use Q8 for attention (including Q and the output) to improve draft
+// proposals. Retain the compact Q4 layout for the larger MLP matrices.
+constexpr bool kCompactAttention = false;
+constexpr bool kCompactMlp = true;
+
 template<class F>
-void projection_tensors(const DFlash2Projection& p, F visit) {
+void projection_tensors(const DFlash2Projection& p, bool compact, F visit) {
     visit(p.norm, DType::F32, false);
-    visit(p.out, DType::BF16, true);
+    visit(p.out, DType::BF16, compact);
     visit(p.conv_projection, DType::BF16, false);
     visit(p.conv_kernel, DType::F32, false);
 }
@@ -74,13 +79,13 @@ size_t device_storage_bytes(const DFlash2Weights& weights) {
     count(weights.output_norm, DType::F32);
     count(weights.selector_projection, DType::BF16, false);
     for (const auto& layer : weights.layers) {
-        projection_tensors(layer.attention, count);
-        projection_tensors(layer.mlp, count);
-        count(layer.q, DType::BF16, true);
-        count(layer.k, DType::BF16, false);
-        count(layer.v, DType::BF16, false);
-        count(layer.gate, DType::BF16, true);
-        count(layer.up, DType::BF16, true);
+        projection_tensors(layer.attention, kCompactAttention, count);
+        projection_tensors(layer.mlp, kCompactMlp, count);
+        count(layer.q, DType::BF16, kCompactAttention);
+        count(layer.k, DType::BF16, kCompactAttention);
+        count(layer.v, DType::BF16, kCompactAttention);
+        count(layer.gate, DType::BF16, kCompactMlp);
+        count(layer.up, DType::BF16, kCompactMlp);
         count(layer.q_norm, DType::F32);
         count(layer.k_norm, DType::F32);
         bytes += 2 * reserve(Tensor::from_shape(ring_shape, DType::BF16, Backend::CUDA).nbytes());
@@ -216,15 +221,18 @@ CudaDFlash2::CudaDFlash2(CudaContext& ctx, DFlash2Weights weights, const CudaMod
     context_norm_ = upload(ctx, weights_.context_norm, DType::F32);
     output_norm_ = upload(ctx, weights_.output_norm, DType::F32);
     selector_projection_ = upload(ctx, weights_.selector_projection, DType::BF16);
-    const auto projection = [&](const DFlash2Projection& p) {
-        return DraftProjection{upload(ctx, p.norm, DType::F32), upload(ctx, p.out, DType::BF16, true),
+    const auto projection = [&](const DFlash2Projection& p, bool compact) {
+        return DraftProjection{upload(ctx, p.norm, DType::F32), upload(ctx, p.out, DType::BF16, compact),
             upload(ctx, p.conv_projection, DType::BF16, false), upload(ctx, p.conv_kernel, DType::F32)};
     };
     layers_.reserve(weights_.layers.size());
     for (const auto& layer : weights_.layers) {
-        layers_.push_back({projection(layer.attention), projection(layer.mlp), upload(ctx, layer.q, DType::BF16, true),
-            upload(ctx, layer.k, DType::BF16, false), upload(ctx, layer.v, DType::BF16, false), upload(ctx, layer.q_norm, DType::F32),
-            upload(ctx, layer.k_norm, DType::F32), upload(ctx, layer.gate, DType::BF16, true), upload(ctx, layer.up, DType::BF16, true),
+        layers_.push_back({projection(layer.attention, kCompactAttention), projection(layer.mlp, kCompactMlp),
+            upload(ctx, layer.q, DType::BF16, kCompactAttention),
+            upload(ctx, layer.k, DType::BF16, kCompactAttention),
+            upload(ctx, layer.v, DType::BF16, kCompactAttention), upload(ctx, layer.q_norm, DType::F32),
+            upload(ctx, layer.k_norm, DType::F32),
+            upload(ctx, layer.gate, DType::BF16, kCompactMlp), upload(ctx, layer.up, DType::BF16, kCompactMlp),
             arena_.alloc_tensor(ring_shape, DType::BF16), arena_.alloc_tensor(ring_shape, DType::BF16)});
     }
 

@@ -1455,6 +1455,23 @@ void execute_qwen4exp_trunk_cuda(
         use_panels = capture == cudaStreamCaptureStatusNone;
     }
 #endif
+    // With no consumer for the final residual, the last QSA layer
+    // advances only KV, the indexer and draft taps. Use the same proof
+    // for the scheduler and the compute path.
+    CudaSharedExpertPrefill* state_only_tail = nullptr;
+    if (cfg.num_layers > 0 && tiled_moe && alias_nextn && !group && !compute_logits &&
+        !all_logits && !verify && !layer_trace && !use_graph && !q4_replay && !gdn_replay &&
+        !ctx.moe_route_trace && !mrope_positions && !rope_offset && !step_prof) {
+        const auto& last = q4w.layers[static_cast<size_t>(cfg.num_layers - 1)];
+        if (last.kind != 1 && static_cast<size_t>(last.moe_index) < moe_layers.size()) {
+            const auto& moe = moe_layers[static_cast<size_t>(last.moe_index)];
+            const auto& pool = moe.global_pool;
+            if (pool && pool->shared_prefill && pool->shared_prefill->borrowed_aux_scratch() == res_hc.ptr()) {
+                state_only_tail = pool->shared_prefill;
+                if (suffix) state_only_tail->mark_state_only_tail(moe);
+            }
+        }
+    }
     bool pending_residual = false;
     for (int il = 0; il < cfg.num_layers; ++il) {
         if (staging.streams_layer(il)) {
@@ -1609,16 +1626,7 @@ void execute_qwen4exp_trunk_cuda(
                                              gdn_states[q4l.sub_index].recurrence.dtype == DType::BF16);
         }
 #endif
-        // A borrowed residual has no external consumer. For a final QSA
-        // layer with no logits, just advance KV, the indexer and draft taps.
-        CudaSharedExpertPrefill* state_only = nullptr;
-        if (il + 1 == cfg.num_layers && q4l.kind != 1 && tiled_moe && alias_nextn && !group &&
-            !compute_logits && !all_logits && !verify && !layer_trace && !use_graph &&
-            !q4_replay && !gdn_replay && !ctx.moe_route_trace && !mrope_positions && !rope_offset && !le) {
-            const auto& pool = moe_layers[static_cast<size_t>(q4l.moe_index)].global_pool;
-            if (pool && pool->shared_prefill && pool->shared_prefill->borrowed_aux_scratch() == res_hc.ptr())
-                state_only = pool->shared_prefill;
-        }
+        auto* state_only = il + 1 == cfg.num_layers ? state_only_tail : nullptr;
         size_t last_release = 0;
         for (int sub = 0; sub < M; sub += span) {
             const int sm = std::min(span, M - sub);
@@ -1694,7 +1702,7 @@ void execute_qwen4exp_trunk_cuda(
                 const size_t bytes = static_cast<size_t>(sub + sm) * hc_dim * sizeof(float);
                 if (bytes - last_release >= CudaExpertCache::slot_bytes || sub + sm == M) {
                     const auto& moe = moe_layers[static_cast<size_t>(q4l.moe_index)];
-                    state_only->restore_aux_prefix(moe, res_hc.ptr(), bytes, stream);
+                    state_only->restore_aux_prefix(moe, res_hc.ptr(), bytes, stream, sub + sm == M);
                     last_release = bytes;
                 }
             }
@@ -1720,8 +1728,7 @@ void execute_qwen4exp_trunk_cuda(
                 return;
             CudaMoePrefillTile tile;
             if (state_only) {
-                // The last window is already in flight. Close it in the same
-                // stream order even though this FFN has no output to produce.
+                // Retire the window in order, including a skipped upload.
                 const int window = state_only->prepare(moe, stream);
                 state_only->retire(moe, window, stream);
             } else {

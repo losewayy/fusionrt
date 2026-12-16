@@ -63,6 +63,19 @@ __device__ __forceinline__ void accumulate_word(float scale, int lo, int hi,
     acc.y = __fmaf_rn(d, static_cast<float>(__dp4a(hi, x.qs[word + 2], 0)), acc.y);
 }
 
+// A packed word has interleaved low and high nibbles. Convert both
+// groups together, then restore the original dot-product lane order.
+__device__ __forceinline__ unsigned decode_nvfp4_half(unsigned code) {
+    unsigned positive;
+    // Generic PRMT sign-extends bytes selected by a negative FP4 code.
+    // The table is nonnegative, so those selectors return zero.
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(positive)
+        : "r"(0x03020100u), "r"(0x0c080604u), "r"(code));
+    const unsigned base = __byte_perm(0x7d7e7f80u, 0x74787a7cu, code & 0x7777u);
+    // Each unsigned byte is 128 - abs(x) + 2*positive in [116,140].
+    return (base + 2u * positive) ^ 0x80808080u;
+}
+
 // A decoded weight is shared; each token still has its own scale, running
 // sums and final reduction. No two ranks accumulate into the same output.
 template<int Count>
@@ -71,8 +84,10 @@ __device__ __forceinline__ void consume_word(const unsigned* w, int lane, int wo
     const unsigned packed = __ldg(w + 1 + lane);
     const auto code = static_cast<uint8_t>(__ldg(w) >> ((lane / 2) * 8));
     const float scale = codec_detail::nvfp4_scale(code);
-    const int lo = static_cast<int>(nvfp4_decode_word(packed, 0));
-    const int hi = static_cast<int>(nvfp4_decode_word(packed, 4));
+    const unsigned ab = decode_nvfp4_half(packed);
+    const unsigned cd = decode_nvfp4_half(packed >> 16);
+    const int lo = static_cast<int>(__byte_perm(ab, cd, 0x6420u));
+    const int hi = static_cast<int>(__byte_perm(ab, cd, 0x7531u));
     #pragma unroll
     for (int i = 0; i < Count; ++i) accumulate_word(scale, lo, hi, x[i][index], word, sum[i]);
 }

@@ -33,8 +33,9 @@ public:
     int prepare(const CudaSparseMoELayer&, cudaStream_t, std::span<const int32_t> device_routes = {});
     cuda_ops::MoeWindowBank bank(const CudaSparseMoELayer&, int index) const;
     void retire(const CudaSparseMoELayer&, int index, cudaStream_t);
+    void mark_state_only_tail(const CudaSparseMoELayer&);
     // Caller relinquishes this prefix of the last layer's private HC buffer.
-    void restore_aux_prefix(const CudaSparseMoELayer&, const void*, size_t, cudaStream_t);
+    void restore_aux_prefix(const CudaSparseMoELayer&, const void*, size_t, cudaStream_t, bool final_release);
     void finish();
 
     int retained_slots(const CudaMoePool&) const;
@@ -104,6 +105,7 @@ private:
     bool stopping_ = false;
     bool started_ = false;
     bool drained_ = false;
+    std::atomic<bool> state_only_tail_{false};
 };
 
 // Owns the pool transition and drains the shared issuer before any pool

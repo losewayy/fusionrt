@@ -319,6 +319,17 @@ void CudaSharedExpertPrefill::start() {
               << '\n';
 }
 
+// Only the bound checkpoint suffix guarantees a single sweep with no
+// unreserved continuation. Decide before any window has been consumed.
+void CudaSharedExpertPrefill::mark_state_only_tail(const CudaSparseMoELayer& layer) {
+    std::lock_guard lock(mutex_);
+    if (started_ && !stopping_ && !failure_ && !drained_ && donor_ && donor_->fprof_seeded &&
+        !donor_->pinned_l2_active && scratch_base_ && aux_scratch_base_ &&
+        consumed_ == 0 && reserved_ == layers_.size() && layers_.size() > windows_.size() &&
+        layers_.back().weights == &layer)
+        state_only_tail_.store(true, std::memory_order_release);
+}
+
 void CudaSharedExpertPrefill::begin_chunk(bool has_next) {
     {
         std::lock_guard lock(mutex_);
@@ -399,6 +410,13 @@ void CudaSharedExpertPrefill::prefetch_mmap_loop() {
         !resident.pinned_l2_active && !resident.prefetch && !resident.disjoint_l2 && resident.E > 0 &&
         resident.layers.size() == layers_.size()) GetSystemInfo(&info);
     const size_t window = plane_bytes_[0] + plane_bytes_[1] + plane_bytes_[2];
+    // As mapped layers enter the working set, the OS may start trimming
+    // pages needed by the packer. Offer it redundant pages from the stable
+    // GPU prefix first. Only replace observed growth, at most one transfer
+    // per prefetch. This neither reserves memory nor blocks an allocation.
+    const bool recycle = info.dwPageSize && scratch_base_ && aux_scratch_base_ && resident.fprof_seeded;
+    const size_t watermark = recycle ? elastic_host::free_watermark_bytes() : 0;
+    size_t previous = recycle ? elastic_host::process_working_set_bytes() : 0;
 #else
     constexpr size_t kMmapLookaheadLayers = 8;
 #endif
@@ -415,11 +433,18 @@ void CudaSharedExpertPrefill::prefetch_mmap_loop() {
             if (stopping_) return;
             continue;
         }
+        if (prefetched + 1 == layers_.size() && state_only_tail_.load(std::memory_order_acquire)) return;
 #ifdef _WIN32
         if (info.dwPageSize && resident.host_copy_begin < stop) {
-            const auto need = elastic_host::prefetch_deficit(query_host_available_memory_bytes(), window,
-                                                            kMmapLookaheadLayers + windows_.size());
+            const size_t available = query_host_available_memory_bytes();
+            size_t need = elastic_host::prefetch_deficit(available, window,
+                                                          kMmapLookaheadLayers + windows_.size());
+            const size_t current = recycle ? elastic_host::process_working_set_bytes() : 0;
+            if (available && available < watermark && previous && current > previous) {
+                need = std::max(need, std::min({window, current - previous, watermark - available}));
+            }
             if (need) make_prefetch_room(resident, stop, info.dwPageSize, need);
+            previous = recycle && need ? elastic_host::process_working_set_bytes() : current;
         }
 #endif
         const auto& entry = layers_[prefetched++];
@@ -452,13 +477,15 @@ std::array<bool, 3> CudaSharedExpertPrefill::restored_planes(
 }
 
 void CudaSharedExpertPrefill::restore_retired_window(size_t last_job) {
-    // The last layer may consume its own window as soon as it is submitted.
-    // Wait only for the preceding layer to *record* the other window's event.
-    {
+    // An upload skipped for the state-only tail leaves its window free.
+    // Rebuild it while the preceding FFN is still reading the other window.
+    const bool idle = last_job + 1 == layers_.size() && state_only_tail_.load(std::memory_order_acquire);
+    auto wait_previous = [&] {
         std::unique_lock lock(mutex_);
         cv_.wait(lock, [&] { return stopping_ || consumed_ >= last_job; });
-        if (stopping_ || reserved_ != last_job + 1) return;
-    }
+        return !stopping_ && reserved_ == last_job + 1;
+    };
+    if (!idle && !wait_previous()) return;
     const auto& retired = windows_[(last_job - 1) % windows_.size()];
     const auto& active = windows_[last_job % windows_.size()];
     auto& pool = *donor_;
@@ -469,8 +496,8 @@ void CudaSharedExpertPrefill::restore_retired_window(size_t last_job) {
         slots[i].gid = pool.arena.slot_expert(donor_cutoff_ + static_cast<int>(i));
 
     // Logical windows may occupy different physical banks. Keep clean planes
-    // in place and rebuild only planes exclusively released by the retired window.
-    std::vector<ExpertUpload> copies;
+    // in place. A straddling plane always waits for the later reader.
+    std::vector<ExpertUpload> early, copies;
     for (size_t p = 0; p < stride.size(); ++p) {
         if (!stride[p]) continue;
         auto* base = resident[p]->ptr<uint8_t>() + static_cast<size_t>(donor_cutoff_) * stride[p];
@@ -488,16 +515,24 @@ void CudaSharedExpertPrefill::restore_retired_window(size_t last_job) {
                     if (overlaps(window.planes[q], plane_bytes_[q])) return true;
                 return false;
             };
-            if (overlaps(scratch_base_, scratch_bytes_) || overlaps(aux_scratch_base_, aux_scratch_bytes_) ||
-                touches(active)) continue;
-            if (touches(retired)) {
+            if (overlaps(scratch_base_, scratch_bytes_) || overlaps(aux_scratch_base_, aux_scratch_bytes_)) continue;
+            const bool in_active = touches(active);
+            if (in_active && !idle) continue;
+            const bool in_retired = touches(retired);
+            if (in_retired || in_active) {
                 int l = -1, e = -1;
                 GlobalExpertArena::split_id(slot.gid, pool.E, &l, &e);
                 const auto& layer = *pool.layers.at(static_cast<size_t>(l)).layer;
-                copies.push_back({dst, layer.expert_store->expert(p, e)});
+                (in_retired ? copies : early).push_back({dst, layer.expert_store->expert(p, e)});
             }
             slot.ready[p] = true;
         }
+    }
+    if (idle) {
+        // The previous use of the idle window was fenced before publishing
+        // its ready event. Reuse those bytes during the penultimate FFN.
+        pool.readonly_cache->upload(early, copy_.get(), ExpertUploadPhase::Restore);
+        if (!wait_previous()) return;
     }
     FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(copy_.get(), retired.used.get(), 0));
     pool.readonly_cache->upload(copies, copy_.get(), ExpertUploadPhase::Restore);
@@ -505,7 +540,7 @@ void CudaSharedExpertPrefill::restore_retired_window(size_t last_job) {
 }
 
 void CudaSharedExpertPrefill::restore_aux_prefix(const CudaSparseMoELayer& layer, const void* residual,
-                                                 size_t bytes, cudaStream_t stream) {
+                                                 size_t bytes, cudaStream_t stream, bool final_release) {
     if (!aux_scratch_base_ || residual != aux_scratch_base_ || bytes > aux_scratch_bytes_ ||
         !started_ || drained_ || !donor_ || !donor_->fprof_seeded || donor_->pinned_l2_active ||
         !donor_->readonly_cache || layers_.empty() || layers_.back().weights != &layer ||
@@ -535,6 +570,10 @@ void CudaSharedExpertPrefill::restore_aux_prefix(const CudaSparseMoELayer& layer
     {
         std::unique_lock lock(mutex_);
         if (consumed_ + 1 != reserved_ || consumed_ % layers_.size() != layers_.size() - 1) return;
+        // Releases are cumulative. When the copy stream is still busy
+        // rebuilding the windows, defer the handoff until a later tile.
+        if (!final_release && state_only_tail_.load(std::memory_order_relaxed) &&
+            !failure_ && (submitted_ != reserved_ || restoring_)) return;
         cv_.wait(lock, [&] { return stopping_ || failure_ || (submitted_ == reserved_ && !restoring_); });
         if (failure_) std::rethrow_exception(failure_);
         if (stopping_ || restored_.size() != tail) return;
@@ -574,7 +613,16 @@ void CudaSharedExpertPrefill::issue_uploads() {
             }
             upload_job_.store(job, std::memory_order_release);
             cv_.notify_all();
-            upload_layer(job);
+            if (job + 1 == layers_.size() && state_only_tail_.load(std::memory_order_acquire)) {
+                // Keep prepare/retire and both event generations intact.
+                // The issuer may only reach this job after retire(job-2).
+                restored_.clear();
+                auto& window = windows_[job % windows_.size()];
+                FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(copy_.get(), window.used.get(), 0));
+                FUSIONRT_CUDA_CHECK(cudaEventRecord(window.ready.get(), copy_.get()));
+            } else {
+                upload_layer(job);
+            }
             bool restore = false;
             {
                 std::lock_guard lock(mutex_);
