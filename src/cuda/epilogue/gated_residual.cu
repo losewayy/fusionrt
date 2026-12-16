@@ -667,3 +667,7 @@ void qsa_pool_verify_dev_f32(const float* raw_k, float* pooled_k, const float* r
 }
 
 }  // namespace fusionrt::cuda_ops
+
+#if defined(FUSIONRT_NVFP4_SM120) && CUDART_VERSION >= 12080
+#include "../matmul/prompt_panels.cuh"
+#endif

@@ -210,11 +210,57 @@ __global__ void project(RankedMoe p, const BlockQ8_1* x, BlockQ8_1* act, float* 
     }
 }
 
+// With just one row, serial gate and up dot products leave very few
+// active warps per SM. Let two teams consume the same input at once.
+// Both use the original lane ownership and reduction order.
+__global__ __launch_bounds__(512)
+void project_single_gate(RankedMoe p, const BlockQ8_1* input, BlockQ8_1* act) {
+    constexpr int columns = 512, blocks = 2048 / Codec::kBlockSize;
+    constexpr int stride = Codec::kBlockBytes / sizeof(unsigned);
+    constexpr int team_size = kGroup * kOwners;
+    static_assert(team_size == 256);
+    const int rank = blockIdx.y;
+    const int id = p.ids[rank];
+    if (id < 0 || id >= p.experts) return;
+    const int slot = p.slots[id];
+    if (slot < 0) return;
+    const int team = threadIdx.x / team_size;
+    const int col = (threadIdx.x % team_size) / kOwners;
+    const int lane = threadIdx.x % kOwners;
+    const int word = (lane & 2) * 2 + (lane & 1);
+    const size_t row = static_cast<size_t>(slot) * columns + blockIdx.x * kGroup + col;
+    const auto* w = reinterpret_cast<const unsigned*>(team ? p.up : p.gate) + row * blocks * stride;
+    const BlockQ8_1* x[] = {input + lane / 4};
+    float2 dot[1]{};
+    #pragma unroll 4
+    for (int i = 0; i < blocks; ++i)
+        consume_word(w + i * stride, lane, word, x, i * 2, dot);
+
+    __shared__ float4 plane[2][kGroup / 4];
+    const float scale = (team ? p.up_scale : p.gate_scale)[id];
+    const float value = fold_word(dot[0]);
+    if (!lane) reinterpret_cast<float*>(plane[team])[col] = __fmul_rn(value, scale);
+    __syncthreads();
+    // One warp combines a complete activation group and packs its eight float4s.
+    if (threadIdx.x < kGroup) {
+        const int i = threadIdx.x;
+        auto* gate = reinterpret_cast<float*>(plane[0]);
+        const auto* up = reinterpret_cast<const float*>(plane[1]);
+        gate[i] = moe_math::silu_up(gate[i], up[i]);
+        __syncwarp();
+        if (i < kGroup / 4)
+            store_q8_1x4<true, false, true>(plane[0][i], act + rank * (columns / kGroup) + blockIdx.x);
+    }
+}
+
 template<int Width, bool Group = false>
 void launch_projections(const RankedMoe& p, int ranks, BlockQ8_1* x, BlockQ8_1* act, float* out,
                   const int2* jobs, cudaStream_t stream) {
-    project<true, Width, Group><<<dim3(p.intermediate / kGroup, ranks), kGroup * kOwners, 0, stream>>>(
-        p, x, act, nullptr, jobs);
+    const dim3 grid(p.intermediate / kGroup, ranks);
+    if (Width == 1 && !Group && p.rows == 1 && p.hidden == 2048 && p.intermediate == 512 && p.top_k == 8)
+        project_single_gate<<<grid, 512, 0, stream>>>(p, x, act);
+    else
+        project<true, Width, Group><<<grid, kGroup * kOwners, 0, stream>>>(p, x, act, nullptr, jobs);
     FUSIONRT_CUDA_CHECK(cudaPeekAtLastError());
     project<false, Width, Group><<<dim3(p.hidden / kDownRows, ranks), kThreads, 0, stream>>>(
         p, act, nullptr, out, jobs);

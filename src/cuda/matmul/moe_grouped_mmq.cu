@@ -312,7 +312,12 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
                 nvfp4_sm120::GroupedProjection gate_source{ids, scales.gate, locations, window ? window->gate : nullptr};
                 nvfp4_sm120::GroupedProjection up_source{ids, scales.up, locations, window ? window->up : nullptr};
                 if (window) gate_source.streamed_layout = up_source.streamed_layout = window->streamed_layout;
-                if (!up.data) {
+                const bool paired_gate_up = !geglu && tile_rows == 64 && single_term &&
+                    hidden == 2048 && inter == 512 && top_k == 8 && up.data && gate.dtype == DType::NVFP4;
+                if (paired_gate_up) {
+                    nvfp4_sm120::gemm_grouped_swiglu(p_act, rows, gate, up, p_work, tasks, sizes, indices,
+                                                  capacity, gate_source, up_source, stream);
+                } else if (!up.data) {
                     nvfp4_sm120::gemm_grouped_moe(p_act, rows, gate, p_work, tasks, sizes, indices,
                                                   tile_rows, capacity, 2 * inter, hidden, top_k, 2 * inter, stream,
                                                   gate_source, single_term);
@@ -327,7 +332,10 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
                 if (log_sub) FUSIONRT_CUDA_CHECK(cudaEventRecord(ev[3], stream));
                 // SwiGLU/GeGLU consumes gate/up before the same workspace is
                 // reused for preweighted down panels. Sum in route order.
-                nvfp4_sm120::swiglu_quantize_f32(p_work, p_act, routes, inter, geglu, stream, single_term);
+                if (paired_gate_up)
+                    nvfp4_sm120::quantize_swiglu(p_work, p_act, routes, stream);
+                else
+                    nvfp4_sm120::swiglu_quantize_f32(p_work, p_act, routes, inter, geglu, stream, single_term);
                 if (log_sub) FUSIONRT_CUDA_CHECK(cudaEventRecord(ev[4], stream));
                 nvfp4_sm120::GroupedProjection down_source{ids, nullptr, locations, window ? window->down : nullptr, route_weights};
                 if (window) down_source.streamed_layout = window->streamed_layout;

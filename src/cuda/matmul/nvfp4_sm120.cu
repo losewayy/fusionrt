@@ -359,13 +359,63 @@ __device__ __forceinline__ void store_b_smem(Nvfp4Smem<BM, BN, BK, Terms>& sm, c
     if constexpr (Scaled) sm.b_global[part][n] = r.wg;
 }
 
-template <int BM, int BN, int WM, int Threads, bool Scaled, bool Grouped, int BK = kDefaultKBlocks, int Terms = 2>
+// Exactly one warp per 512-wide row: retain all sixteen values while reducing the row maximum.
+__global__ void k_quantize_swiglu(const float* src, Nvfp4Act2 dst, int rows) {
+    const int row = blockIdx.x * 4 + threadIdx.x / 32;
+    if (row >= rows) return;
+    const int lane = threadIdx.x % 32;
+    float v[16];
+    float bm = 0.0f;
+    const auto* values = reinterpret_cast<const float4*>(src) + row * 128 + lane * 4;
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const float4 a = __ldg(values + q);
+        v[4*q] = a.x; v[4*q+1] = a.y; v[4*q+2] = a.z; v[4*q+3] = a.w;
+        bm = fmaxf(bm, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w))));
+    }
+    const float row_amax = __int_as_float(__reduce_max_sync(0xffffffffu, __float_as_int(bm)));
+    const float g_a = (row_amax > 0.0f) ? (row_amax * (1.0f / (6.0f * 256.0f))) : 0.0f;
+    const float raw_inv_ga = (g_a > 0.0f) ? (1.0f / g_a) : 0.0f;
+    const float inv_ga = isfinite(raw_inv_ga) ? raw_inv_ga : 0.0f;
+    if (lane == 0) dst.globals[row] = g_a;
+    auto* row_hw = dst.hi_words + row * 64;
+    auto* row_hs = dst.hi_scales + row * 8;
+    const int b = lane;
+        const uint8_t s1 = f32_to_ue4m3(bm * inv_ga * (1.0f / 6.0f));
+        const float d1 = ue4m3_to_f32(s1) * g_a;
+        const float raw_inv1 = (d1 > 0.0f) ? (1.0f / d1) : 0.0f;
+        const float inv1 = isfinite(raw_inv1) ? raw_inv1 : 0.0f;
+
+        uint32_t w1_0 = 0, w1_1 = 0;
+
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float x0 = v[2 * j], x1 = v[2 * j + 1];
+            const __nv_fp4x2_e2m1 pair(make_float2(x0 * inv1, x1 * inv1));
+            const unsigned raw = static_cast<unsigned>(pair.__x);
+            if (j < 4) w1_0 |= raw << (8 * j);
+            else w1_1 |= raw << (8 * (j - 4));
+        }
+        reinterpret_cast<uint2*>(row_hw + b * 2)[0] = make_uint2(w1_0, w1_1);
+        const unsigned sh1 = static_cast<unsigned>(s1) << (8 * (lane & 3));
+        const unsigned group_mask = 0xfu << (lane & ~3);
+        const unsigned pair1 = sh1 | __shfl_xor_sync(group_mask, sh1, 1);
+        const unsigned p1 = pair1 | __shfl_xor_sync(group_mask, pair1, 2);
+        if ((lane & 3) == 0) row_hs[b >> 2] = p1;
+
+}
+
+template <int BM, int BN, int WM, int Threads, bool Scaled, bool Grouped, int BK = kDefaultKBlocks, int Terms = 2, bool Paired = false>
 __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
     Nvfp4Act2 act, const uint8_t* __restrict__ w, float* __restrict__ y,
     int M, int N, int K,
     const MoeExpertTile* __restrict__ tiles, const int* __restrict__ tile_count,
     const int32_t* __restrict__ order, int input_divisor, int output_stride, int expert_rows,
-    GroupedProjection projection = {}) {
+    GroupedProjection projection = {}, const uint8_t* up = nullptr, GroupedProjection u = {}) {
+    static_assert(!Paired || (Grouped && BM == 64 && BN == 128 && WM == 2 && !Scaled && BK == 4 && Terms == 1));
+    __shared__ float up_g[Paired ? BM : 1];
+    const uint8_t* up_tile = nullptr;
+    const unsigned* up_scales = nullptr;
     __shared__ Nvfp4Smem<BM, BN, BK, Terms> sm;
     const int tid = threadIdx.x;
     const int groups = K / kBlockElems;
@@ -382,7 +432,7 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
         if (task >= *tile_count) return;
         const MoeExpertTile tile = tiles[task];
         tile_m_count = tile.count;
-        n0 = blockIdx.x * BN;
+        n0 = blockIdx.x * (Paired ? BN / 2 : BN);
         m_stride_y = output_stride;
         const int location = projection.locations ? projection.locations[tile.slot] : tile.slot;
         const auto* bank = location < 0 ? static_cast<const uint8_t*>(projection.streamed) : w;
@@ -397,6 +447,16 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
                 modelopt_scales = reinterpret_cast<const unsigned*>(base + plane_blocks * 32) + offset;
             }
         }
+        if constexpr (Paired) {
+            const auto* up_bank = location < 0 ? static_cast<const uint8_t*>(u.streamed) : up;
+            const auto* base = up_bank + static_cast<int64_t>(slot) * expert_rows * groups * blk_bytes;
+            if (modelopt_scales) {
+                up_tile = base + n0 * groups * 32;
+                up_scales = reinterpret_cast<const unsigned*>(base + expert_rows * groups * 32) + n0 * groups;
+            } else {
+                up_tile = base + n0 * groups * blk_bytes;
+            }
+        }
         const int32_t* tile_order = order + tile.first;
         if (tid < BM) {
             if (tid < tile_m_count) {
@@ -405,6 +465,10 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
                 sm.in_rows[tid] = in_r;
                 sm.out_rows[tid] = route;
                 sm.act_g[tid] = __ldg(&act.globals[in_r]);
+                if constexpr (Paired) {
+                    up_g[tid] = sm.act_g[tid];
+                    if (u.scales) up_g[tid] *= __ldg(u.scales + u.expert_ids[route]);
+                }
                 if (projection.scales) sm.act_g[tid] *= __ldg(projection.scales + projection.expert_ids[route]);
                 if (projection.route_weights) sm.act_g[tid] *= __ldg(projection.route_weights + route);
             } else {
@@ -459,7 +523,9 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
         if (idx < BTotal) {
             const int part = idx % BK;
             const int n = idx / BK;
-            const auto r = load_b_global<Scaled, BK == kWideKBlocks>(w_tile, n, n_valid, part, groups, part < groups, modelopt_scales);
+            const auto r = (Paired && n >= 64)
+                    ? load_b_global<false, true>(up_tile, n - 64, 64, part, groups, true, up_scales)
+                    : load_b_global<Scaled, BK == kWideKBlocks>(w_tile, n, n_valid, part, groups, part < groups, modelopt_scales);
             store_b_smem<BM, BN, Scaled>(sm, r, n, part);
         }
     }
@@ -502,7 +568,9 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
                 if (idx < BTotal) {
                     const int part = idx % BK;
                     const int n = idx / BK;
-                    reg_b[s] = load_b_global<Scaled, BK == kWideKBlocks>(w_tile, n, n_valid, nk + part, groups, nk + part < groups, modelopt_scales);
+                    reg_b[s] = (Paired && n >= 64)
+                    ? load_b_global<false, true>(up_tile, n - 64, 64, nk + part, groups, true, up_scales)
+                    : load_b_global<Scaled, BK == kWideKBlocks>(w_tile, n, n_valid, nk + part, groups, nk + part < groups, modelopt_scales);
                 }
             }
         }
@@ -516,7 +584,7 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
             unsigned bs[kWN];
             #pragma unroll
             for (int ni = 0; ni < kWN; ++ni) {
-                const int n = wn + ni * 8;
+                const int n = Paired ? (wn / 2 + (ni & 1) * 8 + (ni / 2) * 64) : wn + ni * 8;
                 bv[ni] = load_b_frag(sm.b_words[n + (lane & 7)] + part * 8 + ((lane >> 3) & 1) * 4);
                 bs[ni] = sm.b_scale[part][n + group];
             }
@@ -602,29 +670,48 @@ __global__ __maxnreg__(128) void k_nvfp4_sm120_gemm(
         const int32_t out1 = sm.out_rows[r1];
         const float ag0 = sm.act_g[r0];
         const float ag1 = sm.act_g[r1];
-        #pragma unroll
-        for (int ni = 0; ni < kWN; ++ni) {
-            const int n_rel = wn + 8 * ni + 2 * word;
-            const int col = n0 + n_rel;
-            const float4 v = c[mi][ni];
-            if (out0 >= 0) {
-                float* yp0 = y + static_cast<int64_t>(out0) * m_stride_y + col;
-                if (col + 1 < N) {
-                    if (reinterpret_cast<uintptr_t>(yp0) % alignof(float2) == 0)
-                        *reinterpret_cast<float2*>(yp0) = make_float2(v.x * ag0, v.y * ag0);
-                    else { yp0[0] = v.x * ag0; yp0[1] = v.y * ag0; }
-                } else if (col < N) {
-                    yp0[0] = v.x * ag0;
+        if constexpr (Paired) {
+            // Four original 8-column MMA accumulators per warp: two gate and two corresponding up.
+            #pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                const int col = n0 + wn / 2 + 8 * ni + 2 * word;
+                const float4 g = c[mi][ni], v = c[mi][ni + 2];
+                if (out0 >= 0) {
+                    const float au = up_g[r0];
+                    *reinterpret_cast<float2*>(y + static_cast<int64_t>(out0) * m_stride_y + col) =
+                        make_float2(silu_fn(g.x * ag0) * (v.x * au), silu_fn(g.y * ag0) * (v.y * au));
+                }
+                if (out1 >= 0) {
+                    const float au = up_g[r1];
+                    *reinterpret_cast<float2*>(y + static_cast<int64_t>(out1) * m_stride_y + col) =
+                        make_float2(silu_fn(g.z * ag1) * (v.z * au), silu_fn(g.w * ag1) * (v.w * au));
                 }
             }
-            if (out1 >= 0) {
-                float* yp1 = y + static_cast<int64_t>(out1) * m_stride_y + col;
-                if (col + 1 < N) {
-                    if (reinterpret_cast<uintptr_t>(yp1) % alignof(float2) == 0)
-                        *reinterpret_cast<float2*>(yp1) = make_float2(v.z * ag1, v.w * ag1);
-                    else { yp1[0] = v.z * ag1; yp1[1] = v.w * ag1; }
-                } else if (col < N) {
-                    yp1[0] = v.z * ag1;
+        } else {
+            #pragma unroll
+            for (int ni = 0; ni < kWN; ++ni) {
+                const int n_rel = wn + 8 * ni + 2 * word;
+                const int col = n0 + n_rel;
+                const float4 v = c[mi][ni];
+                if (out0 >= 0) {
+                    float* yp0 = y + static_cast<int64_t>(out0) * m_stride_y + col;
+                    if (col + 1 < N) {
+                        if (reinterpret_cast<uintptr_t>(yp0) % alignof(float2) == 0)
+                            *reinterpret_cast<float2*>(yp0) = make_float2(v.x * ag0, v.y * ag0);
+                        else { yp0[0] = v.x * ag0; yp0[1] = v.y * ag0; }
+                    } else if (col < N) {
+                        yp0[0] = v.x * ag0;
+                    }
+                }
+                if (out1 >= 0) {
+                    float* yp1 = y + static_cast<int64_t>(out1) * m_stride_y + col;
+                    if (col + 1 < N) {
+                        if (reinterpret_cast<uintptr_t>(yp1) % alignof(float2) == 0)
+                            *reinterpret_cast<float2*>(yp1) = make_float2(v.z * ag1, v.w * ag1);
+                        else { yp1[0] = v.z * ag1; yp1[1] = v.w * ag1; }
+                    } else if (col < N) {
+                        yp1[0] = v.z * ag1;
+                    }
                 }
             }
         }
@@ -716,6 +803,19 @@ void gemm_dense(const void* act_buf, const void* w, DType w_dtype, float* y,
             k_nvfp4_sm120_gemm<16, 128, 1, 128, false, false><<<grid, 128, 0, stream>>>(
                 act, wb, y, M, N, K, nullptr, nullptr, nullptr, 1, N, N);
     }
+}
+
+void quantize_swiglu(const float* x, void* dst, int rows, cudaStream_t stream) {
+    k_quantize_swiglu<<<(rows + 3) / 4, 128, 0, stream>>>(x, make_act_layout(dst, rows, 512), rows);
+}
+
+void gemm_grouped_swiglu(const void* act_buf, int rows, const Tensor& gate, const Tensor& up, float* y,
+                       const MoeExpertTile* tiles, const int* tile_count, const int32_t* order,
+                       int capacity, GroupedProjection g, GroupedProjection u, cudaStream_t stream) {
+    const auto act = make_act_layout(const_cast<void*>(act_buf), rows, 2048);
+    const dim3 grid(8, capacity);
+    k_nvfp4_sm120_gemm<64, 128, 2, 256, false, true, kWideKBlocks, 1, true><<<grid, 256, 0, stream>>>(
+        act, gate.ptr<uint8_t>(), y, 0, 512, 2048, tiles, tile_count, order, 8, 512, 512, g, up.ptr<uint8_t>(), u);
 }
 
 void gemm_grouped_moe(const void* act_buf, int act_rows, const Tensor& w, float* y,

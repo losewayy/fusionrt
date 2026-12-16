@@ -140,6 +140,122 @@ qsa_cell_attention(const float* __restrict__ q, const uint4* __restrict__ k,
     }
 }
 
+// Each warp owns all eight grouped-query heads. Its four scores per head
+// already sit at the first two levels of the existing reduction tree.
+template<int Warps>
+__global__ void __launch_bounds__(Warps * 32)
+qsa_register_attention(const float* __restrict__ q, const uint4* __restrict__ k,
+                       const uint4* __restrict__ v, const int32_t* __restrict__ ids,
+                       float* __restrict__ out, int stride, int start, int blocks, float scale, int rows) {
+    __shared__ __align__(16) unsigned prob[Warps][32][4];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int m = blockIdx.x * Warps + warp, kvh = blockIdx.y;
+    if (m >= rows) return;
+    const int pos = start + m, h = lane >> 2, pair = 2 * (lane & 3);
+    const auto* selected = ids + static_cast<int64_t>(m) * blocks;
+    const auto* qr = q + static_cast<int64_t>(m) * stride + (kvh * 8 + h) * 256 + pair;
+    uint2 query[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i)
+        query[i] = make_uint2(qsa_prompt_pair(qr + i * 16), qsa_prompt_pair(qr + i * 16 + 8));
+    float4 output[16] = {};
+    float peak[2] = {-1e30f, -1e30f}, mass[2] = {};
+    for (int tile = 0; tile <= blocks / 8; ++tile) {
+        const int token = qsa_prompt_token(selected, tile, lane, pos, blocks);
+        const unsigned mask = __ballot_sync(0xffffffffu, token >= 0);
+        if (!mask) continue;
+        const int cell = token >= 0 ? (token >> 2) * 2 + kvh : 0;
+        float4 s[2] = {};
+        #pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const int a = __shfl_sync(0xffffffffu, cell, part * 16 + h);
+            const int b = __shfl_sync(0xffffffffu, cell, part * 16 + h + 8);
+            const int offset = lane & 15;
+            const auto* k0 = k + static_cast<size_t>(a) * 128 + offset;
+            const auto* k1 = k + static_cast<size_t>(b) * 128 + offset;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint4 l = k0[16 * i], r = k1[16 * i];
+                attention_mma(s[part], make_uint4(l.x, r.x, l.y, r.y), query[2 * i]);
+                attention_mma(s[part], make_uint4(l.z, r.z, l.w, r.w), query[2 * i + 1]);
+            }
+        }
+        float e[4][2], keep[2];
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float x[4] = {j ? s[0].y : s[0].x, j ? s[0].w : s[0].z,
+                          j ? s[1].y : s[1].x, j ? s[1].w : s[1].z};
+            int top = INT_MIN;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                x[i] = (mask >> (h + 8 * i)) & 1u ? x[i] * scale : -1e30f;
+                const int bits = __float_as_int(x[i]);
+                top = max(top, bits < 0 ? bits ^ 0x7fffffff : bits);
+            }
+            #pragma unroll
+            for (int d = 16; d >= 4; d >>= 1)
+                top = max(top, __shfl_xor_sync(0xffffffffu, top, d));
+            const float mx = __int_as_float(top < 0 ? top ^ 0x7fffffff : top);
+            const float old = peak[j], prev = mass[j];
+            peak[j] = prev > 0.f ? fmaxf(old, mx) : mx;
+            const float factor = prev > 0.f ? expf(old - peak[j]) : 1.f;
+            keep[j] = prev > 0.f ? factor : 0.f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                e[i][j] = (mask >> (h + 8 * i)) & 1u ? expf(x[i] - peak[j]) : 0.f;
+            // Tokens h + {0,16} and h + {8,24}, then offsets 4,2,1.
+            float total = __fadd_rn(__fadd_rn(e[0][j], e[2][j]), __fadd_rn(e[1][j], e[3][j]));
+            #pragma unroll
+            for (int d = 16; d >= 4; d >>= 1)
+                total = __fadd_rn(total, __shfl_xor_sync(0xffffffffu, total, d));
+            mass[j] = __fmaf_rn(prev, factor, total);
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const half2 p = __floats2half2_rn(e[i][0], e[i][1]);
+            unsigned bits;
+            std::memcpy(&bits, &p, sizeof(bits));
+            prob[warp][h + 8 * i][pair / 2] = bits;
+        }
+        __syncwarp();
+        const auto p = attention_load_x4<true>(prob[warp][lane]);
+        __syncwarp();
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            output[i].x *= keep[0]; output[i].y *= keep[1];
+            output[i].z *= keep[0]; output[i].w *= keep[1];
+        }
+        #pragma unroll
+        for (int t = 0; t < 32; t += 16) {
+            const int index = t + pair;
+            const int c = __shfl_sync(0xffffffffu, cell, index);
+            const int d = __shfl_sync(0xffffffffu, cell, index + 8);
+            const int vcol = (pair & 2) * 4 + h;
+            const auto* v0 = v + static_cast<size_t>(c) * 128 + vcol;
+            const auto* v1 = v + static_cast<size_t>(d) * 128 + vcol;
+            const uint2 b = t ? make_uint2(p.z, p.w) : make_uint2(p.x, p.y);
+            const unsigned lm = ((mask >> index) & 1u) * 0xffffu | ((mask >> (index + 1)) & 1u) * 0xffff0000u;
+            const unsigned rm = ((mask >> (index + 8)) & 1u) * 0xffffu | ((mask >> (index + 9)) & 1u) * 0xffff0000u;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint4 l = v0[16 * i], r = v1[16 * i];
+                attention_mma(output[2 * i], make_uint4(l.x & lm, l.y & lm, r.x & rm, r.y & rm), b);
+                attention_mma(output[2 * i + 1], make_uint4(l.z & lm, l.w & lm, r.z & rm, r.w & rm), b);
+            }
+        }
+    }
+    const float inv0 = mass[0] > 0.f ? 1.f / mass[0] : 0.f;
+    const float inv1 = mass[1] > 0.f ? 1.f / mass[1] : 0.f;
+    auto* dst = out + (static_cast<int64_t>(m) * 16 + kvh * 8 + pair) * 256 + h;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        dst[i * 16] = output[i].x * inv0;
+        dst[i * 16 + 256] = output[i].y * inv1;
+        dst[i * 16 + 8] = output[i].z * inv0;
+        dst[i * 16 + 264] = output[i].w * inv1;
+    }
+}
+
 }  // namespace
 
 bool qsa_try_cells(CudaKvView cache, void* keys, void* values, const float* q, const int32_t* ids,
@@ -153,6 +269,11 @@ bool qsa_try_cells(CudaKvView cache, void* keys, void* values, const float* q, c
     auto* k = static_cast<uint4*>(keys);
     auto* v = static_cast<uint4*>(values);
     qsa_pack_cells<<<(pos + m) * 4, 128, 0, stream>>>(cache, k, v);
-    qsa_cell_attention<<<dim3(m, 2), 64, 0, stream>>>(q, k, v, ids, out, stride, pos, blocks, scale);
+    if (m >= 512) {
+        qsa_register_attention<2><<<dim3((m + 1) / 2, 2), 64, 0, stream>>>(
+            q, k, v, ids, out, stride, pos, blocks, scale, m);
+    } else {
+        qsa_cell_attention<<<dim3(m, 2), 64, 0, stream>>>(q, k, v, ids, out, stride, pos, blocks, scale);
+    }
     return true;
 }

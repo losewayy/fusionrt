@@ -1,4 +1,6 @@
 #include "cuda_qwen4exp.h"
+#include "../cuda/matmul/prompt_panels.h"
+#include <climits>
 #include "cuda_memory_budget.h"
 #include "../cuda/qwen4_prefill_policy.h"
 #include "cuda_trunk_policy.h"
@@ -189,6 +191,26 @@ void run_hc_mix(CudaContext& ctx, float* res_hc,
         {
             auto down_rewind = arena.scoped_rewind();
             auto* input = arena.alloc(static_cast<size_t>(M) * row_nbytes(DType::Q8_1, hc_dim));
+#if defined(FUSIONRT_NVFP4_SM120) && CUDART_VERSION >= 12080
+            if (M == 1024 && H == 2048 && combined && !groups8 && !verify && prefill &&
+                ctx.info().sm_major == 12 && w_norm.data && down.is_contiguous() && w_up.is_contiguous() &&
+                down.nbytes() == 260 * 32 * sizeof(BlockQ8_A) &&
+                w_up.nbytes() == 8192 * sizeof(BlockQ8_A) &&
+                !down.hadamard_signs && !w_up.hadamard_signs &&
+                ((reinterpret_cast<uintptr_t>(res_hc) | reinterpret_cast<uintptr_t>(w_norm.ptr()) |
+                  reinterpret_cast<uintptr_t>(previous_out) | reinterpret_cast<uintptr_t>(down.ptr()) |
+                  reinterpret_cast<uintptr_t>(w_up.ptr()) | reinterpret_cast<uintptr_t>(input)) & 15u) == 0) {
+                cudaStreamCaptureStatus capture{};
+                FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+                if (capture == cudaStreamCaptureStatusNone) {
+                    cuda_ops::hc_prompt_bulk(res_hc, w_norm.ptr<float>(), previous_out,
+                        down.ptr(), w_up.ptr(), mixed_out, inject_out, eps, inverse.ptr<float>(),
+                        raw_down.ptr<float>(), low, input, stream);
+                    FUSIONRT_CUDA_CHECK(cudaGetLastError());
+                    return;
+                }
+            }
+#endif
             pp_inner_time(g_pp_inner.hc_norm, stream, [&]() {
                 cuda_ops::hc_norm_pack_q8_1(res_hc, w_norm.ptr<float>(), previous_out,
                     previous_out ? inject_out : nullptr, inverse.ptr<float>(), input, M, hc, H, eps, stream);
@@ -332,9 +354,70 @@ void run_qwen4_ple(CudaContext& ctx, const CudaQwen4ExpLayer& q4l, const Qwen4Ex
         /*update_state=*/!read_only, stream);
 }
 
+struct PromptPanel {
+    const Tensor* weight = nullptr;
+    const void* packed = nullptr;
+
+    bool project(CudaContext& ctx, const float* x, const Tensor& w, float* y, int rows, int n, int k) const {
+#if defined(FUSIONRT_NVFP4_SM120) && CUDART_VERSION >= 12080
+        if (!packed || &w != weight || rows != 1024 || k != 2048 || w.shape[0] != n ||
+            !x || !y || (reinterpret_cast<uintptr_t>(y) & 7u)) return false;
+        auto& arena = ctx.scratch_arena();
+        auto frame = arena.scoped_rewind();
+        const size_t first = detail::checked_align_up(arena.used(), size_t{256});
+        const auto q8_bytes = static_cast<size_t>(rows) * row_nbytes(DType::Q8_1, k);
+        const auto bytes = cuda_ops::q4_panel_bytes(rows);
+        if (first > arena.capacity() || q8_bytes + bytes > arena.capacity() - first) return false;
+        auto* q8 = static_cast<BlockQ8_1*>(arena.alloc(q8_bytes));
+        auto* activation = arena.alloc(bytes);
+        cuda_ops::quantize_x_q8_1(x, nullptr, nullptr, nullptr, q8, rows, k, 0.f, ctx.stream());
+        FUSIONRT_CUDA_CHECK(cudaGetLastError());
+        FUSIONRT_CUDA_CHECK(cuda_ops::project_q4_panel(q8, activation, packed, y, n, ctx.stream()));
+        return true;
+#else
+        (void)ctx; (void)x; (void)w; (void)y; (void)rows; (void)n; (void)k;
+        return false;
+#endif
+    }
+};
+
+#if defined(FUSIONRT_NVFP4_SM120) && CUDART_VERSION >= 12080
+PromptPanel prepare_prompt_panel(CudaContext& ctx, const Tensor& w, bool ple, bool bf16) {
+    constexpr int n = 2 * 16 * 128 + 2 * 32 * 128 + 2 * 32;
+    if (!w.data || w.dtype != DType::Q4_A || w.hadamard_block || w.ndim != 2 ||
+        w.shape[0] != n || w.shape[1] != 2048 || !w.is_contiguous() ||
+        (reinterpret_cast<uintptr_t>(w.ptr()) & 15u)) return {};
+    // All allocations are carved out of existing scratch. Keep the packed
+    // projection, its 4096-wide output and the recurrent workspace usable.
+    constexpr size_t rows = 1024, h = 2048, hc = 4, v = 32 * 128;
+    const size_t rec = cuda_ops::gated_deltanet_prefill_scratch_floats(rows, 16, 32, 128, 128) * sizeof(float);
+    const size_t q8 = rows * row_nbytes(DType::Q8_1, v);
+    const size_t post = cuda_ops::gdn_can_pack_output(rows, 128, 128, bf16)
+        ? q8 + rec : rows * v * sizeof(float) + detail::checked_align_up(rec, size_t{256}) + q8;
+    const size_t pre = rows * row_nbytes(DType::Q8_1, h) + cuda_ops::q4_panel_bytes(rows);
+    const size_t gdn = rows * n * sizeof(float) + std::max(pre, post);
+    // PLE materializes key_raw, key, query and value using the same scratch.
+    const size_t reserve = std::max(gdn, ple ? (3 * hc + 1) * h * rows * sizeof(float) : 0);
+    auto& arena = ctx.scratch_arena();
+    const size_t first = detail::checked_align_up(arena.used(), size_t{256});
+    const auto bytes = cuda_ops::q4_panel_bytes(n);
+    const auto room = arena.capacity() - std::min(arena.capacity(), first);
+    if (bytes + reserve > room) return {};
+    auto rewind = arena.scoped_rewind();
+    auto* panel = arena.alloc(bytes);
+    const auto status = cuda_ops::prepare_q4_panel(w.ptr<BlockQ4_A>(), panel, n, ctx.stream());
+    if (status == cudaErrorNotSupported) return {};
+    FUSIONRT_CUDA_CHECK(status);
+    rewind.commit();
+    return {&w, panel};
+}
+#endif
+
+
 void run_qwen4_gdn(CudaContext& ctx, const CudaGatedDeltaNetLayer& L, const CudaGdnState& state,
                    size_t gdn_index, const float* attn_in, float* attn_out,
-                   int M, bool use_fused, bool verify, GdnReplay* replay, int recurrence_rows = 0) {
+                   int M, bool use_fused, bool verify, GdnReplay* replay, int recurrence_rows = 0,
+                   PromptPanel panel = {}) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const auto& c = L.cfg;
@@ -356,7 +439,8 @@ void run_qwen4_gdn(CudaContext& ctx, const CudaGatedDeltaNetLayer& L, const Cuda
     pp_inner_time(g_pp_inner.gdn_proj, stream, [&]() {
         if (L.projection_packs[0].data && L.projection_packs[0].shape[0] == total_proj) {
             packed_out = cuda_scratch(ctx, {M, total_proj});
-            dispatch_linear(ctx, attn_in, L.projection_packs[0], packed_out.ptr<float>(), M, total_proj, H, use_fused, verify);
+            if (!panel.project(ctx, attn_in, L.projection_packs[0], packed_out.ptr<float>(), M, total_proj, H))
+                dispatch_linear(ctx, attn_in, L.projection_packs[0], packed_out.ptr<float>(), M, total_proj, H, use_fused, verify);
             qkv_p = packed_out.ptr<float>();
             z_p = qkv_p + conv_dim;
             a_p = z_p + v_dim;
@@ -1344,6 +1428,17 @@ void execute_qwen4exp_trunk_cuda(
     const bool fuse_residual = tiled_moe && M >= 1024 && !defer_post_moe && !verify &&
         !q4_replay && !gdn_replay && !layer_trace && !ctx.moe_route_trace && !weights.streams_weights() &&
         !group && use_fused && hc == 4 && H == 2048 && hc_lr == 256 && ctx.info().sm_major >= 8;
+#if defined(FUSIONRT_NVFP4_SM120) && CUDART_VERSION >= 12080
+    bool use_panels = false;
+    if (fuse_residual && !qwen4_prefill::active && !pos_dev && !kv_len_dev &&
+        !mrope_positions && !rope_offset && M >= 2048 && start_pos >= 0 && start_pos <= INT_MAX - M &&
+        ctx.info().sm_major == 12 && ctx.info().shared_mem_per_block_optin >= 73744 &&
+        ctx.mmq_crossover_m() <= 1024 && prefill_mmq(DType::Q4_A)) {
+        cudaStreamCaptureStatus capture{};
+        FUSIONRT_CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+        use_panels = capture == cudaStreamCaptureStatusNone;
+    }
+#endif
     bool pending_residual = false;
     for (int il = 0; il < cfg.num_layers; ++il) {
         if (staging.streams_layer(il)) {
@@ -1467,7 +1562,7 @@ void execute_qwen4exp_trunk_cuda(
         const auto grouped_weights = [](const Tensor& down, const Tensor& up) {
             return down.data && up.data && down.dtype == DType::Q8_A && up.dtype == DType::Q8_A &&
                 !down.hadamard_block && !up.hadamard_block &&
-                (reinterpret_cast<uintptr_t>(down.data) & 15) == 0;
+                (reinterpret_cast<uintptr_t>(down.ptr()) & 15) == 0;
         };
         const bool wide_hc = group_hc && !q4l.has_ple &&
             grouped_weights(q4l.hc_attn_down_inject, q4l.hc_attn_up) &&
@@ -1476,8 +1571,34 @@ void execute_qwen4exp_trunk_cuda(
         const bool wide_gdn = grouped_prompt && !q4l.has_ple && q4l.kind == 1;
         const int span = wide_hc || wide_gdn ? M : sub_cap;
         const int hc_rows = wide_hc ? M : sub_cap;
+        // The panel is immutable over a layer. Release it before the partial
+        // tile and before the routed FFN, preserving their full scratch budget.
+        auto panel_frame = ctx.scratch_arena().scoped_rewind();
+        PromptPanel panel;
+#if defined(FUSIONRT_NVFP4_SM120) && CUDART_VERSION >= 12080
+        const auto tile_weight = [](const Tensor& t) {
+            return t.data && !t.hadamard_block && (t.dtype == DType::Q4_A || t.dtype == DType::Q8_A);
+        };
+        if (use_panels && span == 1024 && q4l.kind == 1 && hc == 4 && H == 2048 &&
+            tile_weight(q4l.hc_attn_down_inject) && tile_weight(q4l.hc_attn_up) &&
+            tile_weight(q4l.hc_ffn_down_inject) && tile_weight(q4l.hc_ffn_up) &&
+            (!q4l.has_ple || (ple_emb.data && ple_emb.shape[1] <= H &&
+                              tile_weight(q4l.ple_key) && tile_weight(q4l.ple_value)))) {
+            const auto& layer = gdn_layers[q4l.sub_index];
+            const auto& g = layer.cfg;
+            if (g.hidden_size == 2048 && g.num_k_heads == 16 && g.num_v_heads == 32 &&
+                g.head_k_dim == 128 && g.head_v_dim == 128 && layer.o_proj.dtype == DType::Q4_A &&
+                !layer.o_proj.hadamard_block)
+                panel = prepare_prompt_panel(ctx, layer.projection_packs[0], q4l.has_ple,
+                                             gdn_states[q4l.sub_index].recurrence.dtype == DType::BF16);
+        }
+#endif
         for (int sub = 0; sub < M; sub += span) {
             const int sm = std::min(span, M - sub);
+            if (panel.packed && sm != 1024) {
+                panel_frame.rewind();
+                panel = {};
+            }
             float* sub_res_hc = res_hc.ptr<float>() + static_cast<size_t>(sub) * hc_dim;
             float* sub_mixed = mixed.ptr<float>() + static_cast<size_t>(sub) * H;
             float* sub_inject = inject.ptr<float>() + static_cast<size_t>(sub) * hc;
@@ -1507,7 +1628,7 @@ void execute_qwen4exp_trunk_cuda(
                 pp_run(pp.gdn_ms, [&]() {
                     run_qwen4_gdn(ctx, gdn_layers[q4l.sub_index], gdn_states[q4l.sub_index], q4l.sub_index,
                                   sub_mixed, block_out.ptr<float>(), sm, use_fused, verify, gdn_replay,
-                                  wide_gdn ? sub_cap : 0);
+                                  wide_gdn ? sub_cap : 0, panel);
                 });
             } else {
                 if (le) {
@@ -1543,6 +1664,8 @@ void execute_qwen4exp_trunk_cuda(
                 }
             });
         }
+        panel_frame.rewind();
+        panel_frame.commit();
         if (le) {
             FUSIONRT_CUDA_CHECK(cudaEventRecord(le->is_qsa ? le->post_b : le->pre_b, stream));
         }

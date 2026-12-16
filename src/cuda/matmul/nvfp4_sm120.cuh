@@ -27,6 +27,11 @@ struct GroupedProjection {
     MappedWeightLayout streamed_layout = MappedWeightLayout::Other;
 };
 
+void quantize_swiglu(const float* x, void* dst, int rows, cudaStream_t stream);
+void gemm_grouped_swiglu(const void* act_buf, int rows, const Tensor& gate, const Tensor& up, float* y,
+                       const MoeExpertTile* tiles, const int* tile_count, const int32_t* order,
+                       int capacity, GroupedProjection g, GroupedProjection u, cudaStream_t stream);
+
 void gemm_grouped_moe(const void* act_buf, int act_rows, const Tensor& w, float* y,
                       const MoeExpertTile* tiles, const int* tile_count, const int32_t* order,
                       int tile_rows, int tile_capacity, int N, int K,
