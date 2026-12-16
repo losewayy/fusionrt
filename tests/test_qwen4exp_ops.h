@@ -736,7 +736,9 @@ inline void test_qwen4exp_ops() {
             expect_close(got_f, exp_d, 0.0, 3e-3,
                          std::string("qsa_dequant_kv_to_f16 ") + dtype_name(kv_dt));
             if (hd4 == 256) {
-                check(cuda_ops::qsa_try_cells(cache, d_k_f16.ptr(), d_v_f16.ptr(), d_q.ptr<float>(),
+                auto* cells = d_k_f16.ptr<uint8_t>();
+                const size_t plane_bytes = static_cast<size_t>(kvl4) * kvh4 * hd4;
+                check(cuda_ops::qsa_try_cells(cache, cells, cells + plane_bytes, d_q.ptr<float>(),
                     d_topk.ptr<int32_t>(), d_out_paged.ptr<float>(), M4, qh4, kvh4, hd4, tk4, sp4,
                     0.0625f, qh4 * hd4, ctx.stream()), "Packed QSA path rejected");
                 const auto packed = ctx.download(d_out_paged);
@@ -747,6 +749,7 @@ inline void test_qwen4exp_ops() {
         check_dequant(DType::K4V4, 16, 128);
         check_dequant(DType::TQ3, 16, 128);
         check_dequant(DType::K4V4, 64, 256);
+        check_dequant(DType::K4V4, 512, 256);
     }
     std::cout << "  [PASS] QSA pooling + shared indexer Top-K + sparse GQA (contiguous F32 and paged F16)\n";
     std::cout << "Qwen4Exp ops differential tests passed.\n";

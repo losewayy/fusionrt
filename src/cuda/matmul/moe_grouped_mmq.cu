@@ -94,6 +94,33 @@ __global__ void k_sum_moe_routes(const float* projected, const float* weights, c
     value = add_output ? sum + value : sum;
 }
 
+#ifdef FUSIONRT_NVFP4_SM120
+// Consume a preweighted stripe while it is still hot. Load independent
+// routes in parallel, then add them in the same order as k_sum_moe_routes.
+__global__ void k_sum_eight_routes(const float4* __restrict__ projected,
+                                   const int32_t* __restrict__ ids, float4* __restrict__ out,
+                                   int columns, int hidden, int first, int experts) {
+    const int token = blockIdx.y, offset = blockIdx.x * blockDim.x + threadIdx.x;
+    if (offset >= columns) return;
+    float4 values[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int rank = token * 8 + i;
+        values[i] = static_cast<unsigned>(ids[rank]) < static_cast<unsigned>(experts)
+                  ? projected[rank * columns + offset] : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    float4 sum{};
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        sum.x += values[i].x;
+        sum.y += values[i].y;
+        sum.z += values[i].z;
+        sum.w += values[i].w;
+    }
+    out[token * hidden + first + offset] = sum;
+}
+#endif
+
 __device__ int task_route(int row, int first_task, const MoeExpertTile* tiles, const int* total,
                            const int32_t* order) {
     const int task = first_task + row / kMoeChunkTileRows;
@@ -339,13 +366,24 @@ static bool moe_grouped_mmq(const float* x, const int32_t* ids, const float* rou
                 if (log_sub) FUSIONRT_CUDA_CHECK(cudaEventRecord(ev[4], stream));
                 nvfp4_sm120::GroupedProjection down_source{ids, nullptr, locations, window ? window->down : nullptr, route_weights};
                 if (window) down_source.streamed_layout = window->streamed_layout;
-                const int panel = std::min(hidden, 2 * inter);
+                // Keep each 2048 x 8 x 256 stripe at 16 MiB rather than writing
+                // and rereading a 64 MiB intermediate between projection and reduction.
+                const bool striped = paired_gate_up && window && rows == 2048 &&
+                    !expert_to_slot && first_slot == 0 && slots == experts &&
+                    ((reinterpret_cast<uintptr_t>(output) | reinterpret_cast<uintptr_t>(p_work)) & 15u) == 0;
+                const int panel = striped ? 256 : std::min(hidden, 2 * inter);
                 for (int column = 0; column < hidden; column += panel) {
                     const int width = std::min(panel, hidden - column);
                     down_source.first_column = column;
                     nvfp4_sm120::gemm_grouped_moe(p_act, routes, down, p_work, tasks, sizes, indices,
                                                   tile_rows, capacity, width, inter, 1, width, stream, down_source,
                                                   single_term);
+                    if (striped) {
+                        k_sum_eight_routes<<<dim3((width + 511) / 512, rows), 128, 0, stream>>>(
+                            reinterpret_cast<const float4*>(p_work), ids, reinterpret_cast<float4*>(output),
+                            width / 4, hidden / 4, column / 4, experts);
+                        continue;
+                    }
                     k_sum_moe_routes<true><<<(rows * width + 255) / 256, 256, 0, stream>>>(
                         p_work, nullptr, ids, expert_to_slot, output, rows, hidden, top_k, experts,
                         first_slot, slots, column, width, false);

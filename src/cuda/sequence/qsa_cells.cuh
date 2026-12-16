@@ -2,42 +2,54 @@
 
 namespace {
 
-// Store every four-token cell as register-ready FP16 fragments. K: one
-// vector per token and K lane for two consecutive MMA steps. V: one vector
-// per token pair and column lane for 32 output columns of the transposed PV.
-__global__ void qsa_pack_cells(CudaKvView cache, uint4* keys, uint4* values) {
-    const int cell = blockIdx.x / 16, kvh = (blockIdx.x / 8) & 1;
-    const int chunk = blockIdx.x & 7;
-    const int row = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int tok = cell * 4 + row, d = chunk * 32 + lane;
-    const auto* kr = kv_row<false>(static_cast<const KvQ4*>(nullptr), cache, tok, kvh, 2, 256);
-    const auto* vr = kv_row<true>(static_cast<const KvQ4*>(nullptr), cache, tok, kvh, 2, 256);
-    __shared__ unsigned short kt[4][32], vt[4][32];
-    kt[row][lane] = __half_as_ushort(__float2half(kv_value_warp<false>(kr, cache, tok, kvh, 256, d)));
-    vt[row][lane] = __half_as_ushort(__float2half(kv_value_warp<true>(vr, cache, tok, kvh, 256, d)));
-    __syncthreads();
-    if (threadIdx.x < 16) {
-        const int t = lane / 4, col = (lane & 3) * 2;
-        const int p = (lane / 8) * 2, dim = lane & 7;
-        unsigned k[4], v[4];
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            k[j] = kt[t][col + 8 * j] |
-                (static_cast<unsigned>(kt[t][col + 8 * j + 1]) << 16);
-            v[j] = vt[p][dim + 8 * j] |
-                (static_cast<unsigned>(vt[p + 1][dim + 8 * j]) << 16);
-        }
-        const size_t base = static_cast<size_t>(blockIdx.x) * 16;
-        keys[base + lane] = make_uint4(k[0], k[1], k[2], k[3]);
-        values[base + lane] = make_uint4(v[0], v[1], v[2], v[3]);
+// One warp transposes a 4-token x 32-channel tile. K pairs channels, V
+// pairs tokens. A fragment keeps 8 Q4 codes and the two FP16 scales in
+// 8 bytes. Expand it only in registers, in the original MMA operand order.
+__global__ void qsa_pack_cells(CudaKvView cache, uint2* keys, uint2* values) {
+    const int b = blockIdx.x * 4 + threadIdx.x / 32;
+    const int cell = b / 16, kvh = (b / 8) & 1, chunk = b & 7;
+    const int l = threadIdx.x & 15;
+    const bool is_value = (threadIdx.x & 16) != 0;
+    const int token = 4 * cell + (is_value ? (l / 8) * 2 : l / 4);
+    const int dim = 32 * chunk + (is_value ? (l & 7) : (l & 3) * 2);
+    const int next = token + int(is_value), other = dim + int(!is_value);
+    const KvQ4* paged = nullptr;
+    const auto* a = is_value ? kv_row<true>(paged, cache, token, kvh, 2, 256)
+                             : kv_row<false>(paged, cache, token, kvh, 2, 256);
+    const auto* c = is_value ? kv_row<true>(paged, cache, next, kvh, 2, 256) : a;
+    const half d0 = is_value ? kv_scales<true, true>(cache, token, kvh, 256)[chunk]
+                             : kv_scales<false, true>(cache, token, kvh, 256)[chunk];
+    const half d1 = is_value ? kv_scales<true, true>(cache, next, kvh, 256)[chunk] : d0;
+    unsigned bits = 0;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        bits |= unsigned(kv_q4_nibble(reinterpret_cast<const uint8_t*>(a), dim + 8 * j) + 8) << (4 * j);
+        bits |= unsigned(kv_q4_nibble(reinterpret_cast<const uint8_t*>(c), other + 8 * j) + 8) << (16 + 4 * j);
     }
+    const unsigned scale = unsigned(__half_as_ushort(d0)) | (unsigned(__half_as_ushort(d1)) << 16);
+    (is_value ? values : keys)[static_cast<size_t>(b) * 16 + l] = make_uint2(bits, scale);
+}
+
+__device__ __forceinline__ uint4 expand_cell(uint2 x) {
+    // Each half-word holds four unsigned nibbles in output order.
+    // FP16(1024 + nibble) - FP16(1032) is the exact signed integer.
+    // The integer times the original half scale is rounded once to FP16.
+    unsigned result[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned h = ((x.x >> (j * 4)) & 0x000f000fu) | 0x64006400u;
+        unsigned d;
+        asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(d) : "r"(h), "r"(0x64086408u));
+        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(result[j]) : "r"(d), "r"(x.y));
+    }
+    return make_uint4(result[0], result[1], result[2], result[3]);
 }
 
 // One CTA per query and KV head. K Q^T and V^T P^T use all 16x8 MMA slots.
 // Only 32 scores per head and the resulting probabilities cross warps.
 __global__ void __launch_bounds__(64)
-qsa_cell_attention(const float* __restrict__ q, const uint4* __restrict__ k,
-                   const uint4* __restrict__ v, const int32_t* __restrict__ ids,
+qsa_cell_attention(const float* __restrict__ q, const uint2* __restrict__ k,
+                   const uint2* __restrict__ v, const int32_t* __restrict__ ids,
                    float* __restrict__ out, int stride, int start, int blocks, float scale) {
     __shared__ float scores[32][9];
     __shared__ unsigned prob[8][16];
@@ -68,7 +80,7 @@ qsa_cell_attention(const float* __restrict__ q, const uint4* __restrict__ k,
         float4 score = {};
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const uint4 l = k0[16 * i], r = k1[16 * i];
+            const uint4 l = expand_cell(k0[16 * i]), r = expand_cell(k1[16 * i]);
             attention_mma(score, make_uint4(l.x, r.x, l.y, r.y), query[2 * i]);
             attention_mma(score, make_uint4(l.z, r.z, l.w, r.w), query[2 * i + 1]);
         }
@@ -122,7 +134,7 @@ qsa_cell_attention(const float* __restrict__ q, const uint4* __restrict__ k,
             const unsigned rmask = ((mask >> (index + 8)) & 1u) * 0xffffu | ((mask >> (index + 9)) & 1u) * 0xffff0000u;
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const uint4 l = v0[16 * i], r = v1[16 * i];
+                const uint4 l = expand_cell(v0[16 * i]), r = expand_cell(v1[16 * i]);
                 attention_mma(output[2 * i], make_uint4(l.x & lmask, l.y & lmask, r.x & rmask, r.y & rmask), p);
                 attention_mma(output[2 * i + 1], make_uint4(l.z & lmask, l.w & lmask, r.z & rmask, r.w & rmask), p);
             }
@@ -144,8 +156,8 @@ qsa_cell_attention(const float* __restrict__ q, const uint4* __restrict__ k,
 // already sit at the first two levels of the existing reduction tree.
 template<int Warps>
 __global__ void __launch_bounds__(Warps * 32)
-qsa_register_attention(const float* __restrict__ q, const uint4* __restrict__ k,
-                       const uint4* __restrict__ v, const int32_t* __restrict__ ids,
+qsa_register_attention(const float* __restrict__ q, const uint2* __restrict__ k,
+                       const uint2* __restrict__ v, const int32_t* __restrict__ ids,
                        float* __restrict__ out, int stride, int start, int blocks, float scale, int rows) {
     __shared__ __align__(16) unsigned prob[Warps][32][4];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -175,7 +187,7 @@ qsa_register_attention(const float* __restrict__ q, const uint4* __restrict__ k,
             const auto* k1 = k + static_cast<size_t>(b) * 128 + offset;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const uint4 l = k0[16 * i], r = k1[16 * i];
+                const uint4 l = expand_cell(k0[16 * i]), r = expand_cell(k1[16 * i]);
                 attention_mma(s[part], make_uint4(l.x, r.x, l.y, r.y), query[2 * i]);
                 attention_mma(s[part], make_uint4(l.z, r.z, l.w, r.w), query[2 * i + 1]);
             }
@@ -238,7 +250,7 @@ qsa_register_attention(const float* __restrict__ q, const uint4* __restrict__ k,
             const unsigned rm = ((mask >> (index + 8)) & 1u) * 0xffffu | ((mask >> (index + 9)) & 1u) * 0xffff0000u;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const uint4 l = v0[16 * i], r = v1[16 * i];
+                const uint4 l = expand_cell(v0[16 * i]), r = expand_cell(v1[16 * i]);
                 attention_mma(output[2 * i], make_uint4(l.x & lm, l.y & lm, r.x & rm, r.y & rm), b);
                 attention_mma(output[2 * i + 1], make_uint4(l.z & lm, l.w & lm, r.z & rm, r.w & rm), b);
             }
@@ -266,9 +278,9 @@ bool qsa_try_cells(CudaKvView cache, void* keys, void* values, const float* q, c
         stride < 4096 || stride % 4 || !keys || !values || !q || !ids || !out ||
         ((reinterpret_cast<uintptr_t>(keys) | reinterpret_cast<uintptr_t>(values) |
           reinterpret_cast<uintptr_t>(q)) & 15u)) return false;
-    auto* k = static_cast<uint4*>(keys);
-    auto* v = static_cast<uint4*>(values);
-    qsa_pack_cells<<<(pos + m) * 4, 128, 0, stream>>>(cache, k, v);
+    auto* k = static_cast<uint2*>(keys);
+    auto* v = static_cast<uint2*>(values);
+    qsa_pack_cells<<<pos + m, 128, 0, stream>>>(cache, k, v);
     if (m >= 512) {
         qsa_register_attention<2><<<dim3((m + 1) / 2, 2), 64, 0, stream>>>(
             q, k, v, ids, out, stride, pos, blocks, scale, m);

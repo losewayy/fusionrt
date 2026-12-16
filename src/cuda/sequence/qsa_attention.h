@@ -61,7 +61,7 @@ size_t qsa_sparse_gqa_split_floats(int M, int q_heads, int kv_heads, int head_di
 void qsa_dequant_kv_to_f16(CudaKvView kv_view, void* k_f16, void* v_f16,
                            int num_tokens, int kv_heads, int head_dim, cudaStream_t stream);
 
-// Packed transient FP16 planes, same scratch size as qsa_dequant_kv_to_f16.
+// Compact K4V4 cells: one byte per element per plane, with the same FP16 MMA operands.
 bool qsa_try_cells(CudaKvView cache, void* keys, void* values, const float* q, const int32_t* ids,
                    float* out, int m, int nq, int nkv, int hd, int blocks, int pos,
                    float scale, int stride, cudaStream_t stream);

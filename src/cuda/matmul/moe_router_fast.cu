@@ -87,7 +87,7 @@ k_router_logits_fast(const float* __restrict__ x, const W* __restrict__ gate,
 }
 
 // Warp-register Top-K router for NE in {128, 256}: 4 warps = 4 tokens per CTA, 0 shared memory.
-template <int NE>
+template <int NE, bool WarpReduce = false>
 __global__ void __launch_bounds__(128)
 k_router_topk_warp(const float* __restrict__ logits, const float* __restrict__ bias,
                    const float* __restrict__ down_scale, int n_tokens, int k,
@@ -146,38 +146,77 @@ k_router_topk_warp(const float* __restrict__ logits, const float* __restrict__ b
         }
     }
 
-    unsigned used = 0u;
     int sel_id = 0;
     float sel_s = 0.0f;
-    for (int r = 0; r < k; ++r) {
-        float bv = -INFINITY, bs = 0.0f;
-        int bi = NE;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (WarpReduce) {
+        // Preserve exactly the float ordering after the original NaN handling.
+        // Both zeros compare equal. The key for -inf is 0x007fffff, so zero
+        // can safely represent a lane entry already selected.
+        unsigned key[EP];
 #pragma unroll
         for (int j = 0; j < EP; ++j) {
-            if (used & (1u << j)) continue;
-            const int idx = lane + 32 * j;
-            if (b[j] > bv || (b[j] == bv && idx < bi)) {
-                bv = b[j];
-                bi = idx;
-                bs = s[j];
-            }
+            const unsigned raw = b[j] == 0.f ? 0u : __float_as_uint(b[j]);
+            key[j] = raw & 0x80000000u ? ~raw : raw ^ 0x80000000u;
         }
+        for (int r = 0; r < k; ++r) {
+            unsigned best = 0;
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-            const float os = __shfl_xor_sync(0xffffffffu, bs, o);
-            if (ov > bv || (ov == bv && oi < bi)) {
-                bv = ov;
-                bi = oi;
-                bs = os;
+            for (int j = 0; j < EP; ++j) best = max(best, key[j]);
+            const unsigned winner = __reduce_max_sync(0xffffffffu, best);
+            int local = NE;
+#pragma unroll
+            for (int j = 0; j < EP; ++j)
+                local = min(local, key[j] == winner ? lane + 32 * j : NE);
+            const int id = __reduce_min_sync(0xffffffffu, local);
+            float value = 0.f;
+#pragma unroll
+            for (int j = 0; j < EP; ++j) {
+                if (id == lane + 32 * j) {
+                    key[j] = 0;
+                    value = s[j];
+                }
+            }
+            const float score = __shfl_sync(0xffffffffu, value, id & 31);
+            if (lane == r) {
+                sel_id = id;
+                sel_s = score;
             }
         }
-        if (lane == r) {
-            sel_id = bi;
-            sel_s = bs;
+    } else
+#endif
+    {
+        unsigned used = 0u;
+        for (int r = 0; r < k; ++r) {
+            float bv = -INFINITY, bs = 0.0f;
+            int bi = NE;
+#pragma unroll
+            for (int j = 0; j < EP; ++j) {
+                if (used & (1u << j)) continue;
+                const int idx = lane + 32 * j;
+                if (b[j] > bv || (b[j] == bv && idx < bi)) {
+                    bv = b[j];
+                    bi = idx;
+                    bs = s[j];
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                const float os = __shfl_xor_sync(0xffffffffu, bs, o);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                    bs = os;
+                }
+            }
+            if (lane == r) {
+                sel_id = bi;
+                sel_s = bs;
+            }
+            if ((bi & 31) == lane) used |= (1u << (bi >> 5));
         }
-        if ((bi & 31) == lane) used |= (1u << (bi >> 5));
     }
 
     float wsum = 0.0f;
@@ -227,7 +266,11 @@ bool try_grouped_moe_router_f32(
     else launch_logits(static_cast<const float*>(router_w));
 
     const unsigned tk_blocks = static_cast<unsigned>((rows + 3) / 4);
-    if (num_experts == 256) {
+    if (rows <= kMaxTok && num_experts == 256) {
+        launch_pdl(k_router_topk_warp<256, true>, dim3(tk_blocks), dim3(128), 0, stream,
+                   logits, selection_bias, down_scale, rows, top_k, norm_topk, sigmoid_router, scale,
+                   topk_idx, topk_weight);
+    } else if (num_experts == 256) {
         launch_pdl(k_router_topk_warp<256>, dim3(tk_blocks), dim3(128), 0, stream,
                    logits, selection_bias, down_scale, rows, top_k, norm_topk, sigmoid_router, scale,
                    topk_idx, topk_weight);
