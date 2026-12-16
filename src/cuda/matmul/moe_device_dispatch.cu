@@ -79,6 +79,60 @@ __global__ void k_revoke_prefetch_slot(uint64_t* ready, uint64_t publication) {
         .compare_exchange_strong(publication, uint64_t{0}, cuda::memory_order_release, cuda::memory_order_relaxed);
 }
 
+// The CPU only reads token rows with missing experts. Preserve row
+// offsets so the host can consume its ranks directly from mapped memory.
+__global__ void dispatch_rank_rows(int layer, int experts, const int32_t* slots,
+                                   const int32_t* ids, const float* weights,
+                                   const float4* input, int rows, uint32_t* sequence,
+                                   int32_t* misses, MoeAsyncSlotMeta* meta, float4* host_input) {
+    __shared__ unsigned ballots[2];
+    const int t = threadIdx.x;
+    if (t < 64) {
+        bool cold = false;
+        if (t < rows * 8) {
+            const int id = ids[t];
+            cold = id < 0 || id >= experts || slots[id] < 0;
+            meta->routed_ids[t] = id;
+            meta->routed_weights[t] = weights[t];
+            meta->miss_mask[t] = cold;
+            meta->zc_mask[t] = 0;
+        }
+        const unsigned bits = __ballot_sync(0xffffffffu, cold);
+        if ((t & 31) == 0) ballots[t / 32] = bits;
+    }
+    __syncthreads();
+    const unsigned lo = ballots[0], hi = ballots[1];
+    const auto mask = (static_cast<unsigned long long>(hi) << 32) | lo;
+    const int count = __popc(lo) + __popc(hi);
+    uint32_t seq = 0;
+    if (t == 0) {
+        seq = sequence[layer] + 1u;
+        sequence[layer] = seq;
+        misses[layer] = count;
+        meta->seq = seq;
+        meta->M = rows;
+        meta->K = 8;
+        meta->keep_ranks = 1;
+        meta->miss_count = count;
+        meta->zc_count = 0;
+    }
+    // 512 lanes, one vector per lane, each active row written once.
+    #pragma unroll
+    for (int row = 0; row < 8; ++row) {
+        if (mask & (0xffull << (8 * row))) {
+            const int v = 512 * row + t;
+            host_input[v] = input[v];
+        }
+    }
+    // Publish all writing lanes before the host observes the new generation.
+    __threadfence_system();
+    __syncthreads();
+    if (!t) {
+        meta->doorbell = (seq << 1) | (count ? 1u : 0u);
+        __threadfence_system();
+    }
+}
+
 __global__ void k_moe_async_dispatch(int layer, int experts,
                                      const int32_t* __restrict__ d_slot_map,
                                      const int32_t* __restrict__ topk_ids,
@@ -640,6 +694,15 @@ void MoeAsyncRingState::launch_dispatch(int layer, int experts, const int32_t* d
                                       const uint8_t* const* d_pin_gate_ptrs,
                                       MoeZcPlan* d_zc_plan, int zc_max_experts, bool keep_ranks) {
     const size_t x_off = static_cast<size_t>(layer) * kMoeAsyncMaxM * static_cast<size_t>(hidden_);
+    if (keep_ranks && ranked_ && !resolved && !d_zc_plan &&
+        M >= 2 && M <= 8 && K == 8 && hidden_ == 2048 &&
+        ((reinterpret_cast<uintptr_t>(x_norm) | reinterpret_cast<uintptr_t>(dev_x_in_ + x_off)) & 15u) == 0) {
+        dispatch_rank_rows<<<1, 512, 0, stream>>>(
+            layer, experts, d_slot_map, topk_ids, topk_w,
+            reinterpret_cast<const float4*>(x_norm), M, d_layer_seq_, d_layer_miss_,
+            dev_meta_ + layer, reinterpret_cast<float4*>(dev_x_in_ + x_off));
+        return;
+    }
     k_moe_async_dispatch<<<1, 256, 0, stream>>>(
         layer, experts, d_slot_map, topk_ids, topk_w, x_norm, M, K, hidden_,
         d_layer_seq_, d_layer_miss_, dev_meta_ + layer, dev_x_in_ + x_off, resolved, prefetch_base,

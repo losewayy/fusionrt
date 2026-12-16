@@ -33,6 +33,7 @@
 #include <string_view>
 
 namespace fusionrt {
+
 namespace {
 
 void apply_device_tuning(CudaContext& ctx) {
@@ -664,9 +665,10 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                     checkpoint == prefix_anchor_tokens && checkpoint > kMoePrefillUntiledRows &&
                     suffix_rows >= std::max(qwen4_prefill::kCheckpointRows, minimum) &&
                     suffix_rows <= CudaPromptSuffix::max_rows &&
-                    prefill_pool_guard.borrowed_aux_scratch() && draft && draft->window_size() > suffix_rows)
+                    prefill_pool_guard.borrowed_aux_scratch() &&
+                    (draft ? draft->window_size() > suffix_rows : !capture_mtp_hidden_))
                     prompt_suffix = CudaPromptSuffix::prepare(ctx, weights_, sessions_,
-                        {token_ids + checkpoint, static_cast<size_t>(suffix_rows)});
+                        {token_ids + checkpoint, static_cast<size_t>(suffix_rows)}, draft != nullptr);
                 borrowed_scratch_scope.attach(ctx.scratch_arena(), prefill_pool_guard.borrowed_scratch(),
                                               prefill_pool_guard.borrowed_scratch_bytes());
                 capacity = target_rows;
@@ -768,8 +770,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             if (need_draft_chunk)
                 observation = group ? group->observe(ctx, *draft, position) : draft->observe(ctx, position, rows);
             float* trunk_res_hc = nextn ? nextn : static_cast<float*>(prefill_pool_guard.borrowed_aux_scratch());
-            if (prompt_suffix && (!observation || group || position != 0 || rows != checkpoint ||
-                                  !prompt_suffix->bind(ctx, weights_, *observation)))
+            if (prompt_suffix && ((draft && !observation) || group || position != 0 || rows != checkpoint ||
+                                  !prompt_suffix->bind(ctx, weights_, observation ? &*observation : nullptr)))
                 prompt_suffix.reset();
             execute_layered_trunk(ctx, weights_, sessions_,
                 hidden, host_tokens, work_.logits, rows, position, use_fused,
@@ -853,7 +855,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             if (prompt_suffix) {
                 // The anchor snapshot owns the original state. Advance live
                 // tensors only now; never swap their addresses under a graph.
-                prompt_suffix->publish(ctx, sessions_, *draft, checkpoint);
+                prompt_suffix->publish(ctx, sessions_, draft, checkpoint);
                 begin += static_cast<int>(prompt_suffix->tokens.size());
                 if (cancel) {
                     ctx.synchronize();
@@ -945,20 +947,20 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
         (qwen4_prefill::enabled() || (!ctx.moe_route_trace &&
          static_cast<int64_t>(start_pos) + count >= kWindowPrefillRows && ranked_prompt_ready(weights_)));
     const int bulk = canonical ? qwen4_prefill::aligned_prefix(start_pos, count) : count;
-    // Known inputs are an all-accepted verification prefix. Keep the final
-    // prompt row on the original live step (including logits and draft anchor).
+    // Every prompt row is already known. The same batched replay can
+    // advance the target with or without an attached draft model.
     // Aligned DFlash2 context and K/V projections are uploaded as Q8_A.
     // On other shapes, avoid the four-row BF16 -> FP16 cuBLAS crossover.
     const int width = weights_.config().dense.hidden_size % 256 == 0 ? qwen4_prefill::kMixedRows : 3;
-    // The aligned part of a first prompt leaves the same known suffix
-    // as a continuation. Preserve the logits-bearing final row in both cases.
+    // Keep the initial prompt's last row on the original live path.
     const bool first_tail = start_pos == 0 && bulk >= kWindowPrefillRows && width == qwen4_prefill::kMixedRows;
     const bool try_tail = canonical && count - bulk >= 3 &&
         (first_tail || (start_pos > 0 && count < kWindowPrefillRows)) &&
         !qwen4_prefill::enabled() && !sizing_workspace_ && !capture_mtp_hidden_ &&
         !prof_acc().enabled && ctx.cpu_moe_q8() && ctx.prefill_batch() >= width &&
-        draft && draft->window_size() >= width && draft->proposal_capacity() >= qwen4_prefill::kMixedRows - 1;
-    auto known_prefix = [&](int pos, std::span<const int32_t> input) {
+        (draft ? (draft->window_size() >= width && draft->proposal_capacity() >= qwen4_prefill::kMixedRows - 1) :
+            width == qwen4_prefill::kMixedRows);
+    auto known_prefix = [&](int pos, std::span<const int32_t> input, bool terminal) {
         const auto device = ctx.activate();
         if (!CudaPromptGroup::supported(ctx, weights_)) return false;
         if (cancel && cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
@@ -967,13 +969,13 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
         if (sam_verify_batch_limit(ctx, n) < n) return false;
         const int H = static_cast<int>(weights_.embeddings().shape[1]);
         ensure_kv(ctx, pos, pos + n);
-        append_verified_prompt(ctx, weights_, sessions_, *draft, work_.logits, pos, input, [&](Tensor& hidden) {
+        append_verified_prompt(ctx, weights_, sessions_, draft, work_.logits, pos, input, [&](Tensor& hidden) {
             if (weights_.upload_token_rows(ctx, input, hidden.ptr<float>(), weights_.config().embed_scale)) return;
             Tensor ids = cuda_scratch(ctx, {n}, DType::I32);
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.ptr(), input.data(), input.size_bytes(),
                                                 cudaMemcpyHostToDevice, ctx.stream()));
             embed_tokens(ctx, weights_.embeddings(), ids, hidden, n, H, weights_.config().embed_scale);
-        });
+        }, terminal);
         if (cancel) {
             ctx.synchronize();
             if (cancel->load(std::memory_order_relaxed)) throw CudaPrefillCancelled{};
@@ -984,9 +986,23 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
         const int pos = start_pos + done;
         const int n = qwen4_prefill::replay_rows(count - done, width,
             save_prefix_checkpoints ? prefix_anchor_tokens - pos : 0);
-        const bool folded = try_tail && done >= bulk && n >= 2 &&
-            known_prefix(pos, {token_ids + done, static_cast<size_t>(n)});
-        const int rows = done < bulk ? bulk : folded ? n : 1;
+        // Fold the last known token into a continuation only if there
+        // is space in this replay and no checkpoint separates the two.
+        int rows = done < bulk ? bulk : 1;
+        bool folded = false;
+        if (try_tail && done >= bulk && n >= 2) {
+            const bool terminal = start_pos > 0 && width == qwen4_prefill::kMixedRows &&
+                n < width && n + 1 == count - done &&
+                !(save_prefix_checkpoints && prefix_anchor_tokens == pos + n);
+            const auto* input = token_ids + done;
+            if (terminal && known_prefix(pos, {input, static_cast<size_t>(n + 1)}, true)) {
+                rows = n + 1;
+                folded = true;
+            } else if (known_prefix(pos, {input, static_cast<size_t>(n)}, false)) {
+                rows = n;
+                folded = true;
+            }
+        }
         const bool last = done + rows == count;
         if (!folded)
             execute_prefill_chunks(ctx, token_ids + done, rows, pos, use_fused, layer_trace, op_trace, last,

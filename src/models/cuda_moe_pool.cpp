@@ -740,6 +740,55 @@ void CudaMoePool::release_cuda_resources() {
     device_id = -1;
 }
 
+namespace {
+
+// The eviction map may follow a promotion whose DMA is still in flight.
+// Stage them in separate halves. Most pools allocate a single device map;
+// publish the affected span in one transfer, including unchanged rows.
+void publish_rotations(CudaMoePool& pool, const std::vector<bool>& dirty, bool eviction, cudaStream_t stream) {
+    const size_t width = static_cast<size_t>(pool.E);
+    const size_t stride = width * sizeof(int32_t);
+    const size_t count = pool.layers.size();
+    size_t first = 0, end = count;
+    while (first < end && !dirty[first]) ++first;
+    if (first == end) return;
+    while (!dirty[end - 1]) --end;
+    auto* staging = pool.pinned_slot_maps.get();
+    if (staging && eviction) staging += count * width;
+
+    if (staging && pool.d_slot_map.data && pool.readonly_cache && !pool.disjoint_l2 &&
+        !pool.prefetch && pool.d_slot_map.nbytes() == stride * count) {
+        auto* device = pool.d_slot_map.ptr<int32_t>();
+        size_t i = first;
+        for (; i < end; ++i) {
+            const auto* layer = pool.layers[i].layer;
+            if (!layer || layer->d_expert_to_slot.ptr() != device + i * width ||
+                layer->expert_to_slot.size() != width) break;
+            std::memcpy(staging + i * width, layer->expert_to_slot.data(), stride);
+        }
+        if (i == end) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(device + first * width, staging + first * width,
+                                                (end - first) * stride, cudaMemcpyHostToDevice, stream));
+            return;
+        }
+    }
+    for (size_t i = first; i < end; ++i) {
+        if (!dirty[i]) continue;
+        auto* layer = pool.layers[i].layer;
+        if (staging) {
+            auto* row = staging + i * width;
+            std::memcpy(row, layer->expert_to_slot.data(), stride);
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(layer->d_expert_to_slot.ptr(), row, stride,
+                                                cudaMemcpyHostToDevice, stream));
+        } else {
+            FUSIONRT_CUDA_CHECK(cudaMemcpy(layer->d_expert_to_slot.ptr(), layer->expert_to_slot.data(),
+                                           stride, cudaMemcpyHostToDevice));
+        }
+    }
+}
+
+}  // namespace
+
 void CudaMoePool::on_layer_step_begin(int pool_layer, cudaStream_t stream) {
     if (prefill_active) return;
     if (pool_layer == 0) {
@@ -774,20 +823,7 @@ void CudaMoePool::on_layer_step_begin(int pool_layer, cudaStream_t stream) {
         }
         dirty[static_cast<size_t>(c.pool_layer)] = true;
     }
-    for (size_t i = 0; i < layers.size(); ++i) {
-        if (!dirty[i]) continue;
-        auto* layer = layers[i].layer;
-        if (pinned_slot_maps) {
-            int32_t* dst_h = pinned_slot_maps.get() + i * static_cast<size_t>(E);
-            std::memcpy(dst_h, layer->expert_to_slot.data(), static_cast<size_t>(E) * sizeof(int32_t));
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(layer->d_expert_to_slot.ptr(), dst_h,
-                                                static_cast<size_t>(E) * sizeof(int32_t),
-                                                cudaMemcpyHostToDevice, stream));
-        } else {
-            FUSIONRT_CUDA_CHECK(cudaMemcpy(layer->d_expert_to_slot.ptr(), layer->expert_to_slot.data(),
-                                           static_cast<size_t>(E) * sizeof(int32_t), cudaMemcpyHostToDevice));
-        }
-    }
+    publish_rotations(*this, dirty, false, stream);
     pending_commits.clear();
     swap_in_flight = false;
 }
@@ -876,20 +912,7 @@ void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<co
 
     // Phase 1: push victim invalidations (-1) onto compute stream BEFORE recording swap_ready_ev.
     // This ensures no subsequent layer in the same or next step reads a slot while DMA overwrites it.
-    for (size_t i = 0; i < layers.size(); ++i) {
-        if (!dirty[i]) continue;
-        auto* layer = layers[i].layer;
-        if (pinned_slot_maps) {
-            int32_t* dst_h = pinned_slot_maps.get() + (layers.size() + i) * static_cast<size_t>(E);
-            std::memcpy(dst_h, layer->expert_to_slot.data(), static_cast<size_t>(E) * sizeof(int32_t));
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(layer->d_expert_to_slot.ptr(), dst_h,
-                                                static_cast<size_t>(E) * sizeof(int32_t),
-                                                cudaMemcpyHostToDevice, stream));
-        } else {
-            FUSIONRT_CUDA_CHECK(cudaMemcpy(layer->d_expert_to_slot.ptr(), layer->expert_to_slot.data(),
-                                           static_cast<size_t>(E) * sizeof(int32_t), cudaMemcpyHostToDevice));
-        }
-    }
+    publish_rotations(*this, dirty, true, stream);
     FUSIONRT_CUDA_CHECK(cudaEventRecord(swap_ready_ev, stream));
     FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(swap_stream, swap_ready_ev, 0));
 

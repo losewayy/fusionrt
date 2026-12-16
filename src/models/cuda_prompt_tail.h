@@ -9,12 +9,12 @@
 namespace fusionrt {
 
 // Append known prompt tokens on the verifier path. There is no acceptance
-// decision and no need to project logits: every row contributes to the next
-// recurrent state. The caller keeps the last row for the live decode step.
+// decision: all rows contribute to recurrent state. A terminal span projects
+// just its last row; intermediate spans never project the language head.
 template<class Embed>
 void append_verified_prompt(CudaContext& ctx, CudaModelWeights& weights, CudaSessionManager& sessions,
-                            DraftProvider& draft, Tensor& logits, int pos, std::span<const int32_t> input,
-                            Embed&& embed) {
+                            DraftProvider* draft, Tensor& logits, int pos, std::span<const int32_t> input,
+                            Embed&& embed, bool terminal) {
     auto& arena = ctx.scratch_arena();
     auto restore = arena.scoped_rewind();
     const int n = static_cast<int>(input.size());
@@ -31,16 +31,16 @@ void append_verified_prompt(CudaContext& ctx, CudaModelWeights& weights, CudaSes
         auto release_body = arena.scoped_rewind();
         Tensor hidden = cuda_scratch(ctx, {n, H});
         embed(hidden);
-        const auto observation = draft.observe(ctx, pos, n);
+        const auto observation = draft ? draft->observe(ctx, pos, n) : DraftObservation{};
         execute_layered_trunk(ctx, weights, sessions, hidden, input, logits, n, pos,
-            true, /*compute_logits=*/false, false, /*verify=*/true, nullptr, &gdn, replay.get(),
-            nullptr, false, false, nullptr, nullptr, 0, nullptr, 0, &observation);
+            true, terminal, /*all_logits=*/false, /*verify=*/true, nullptr, &gdn, replay.get(),
+            nullptr, false, false, nullptr, nullptr, 0, nullptr, 0, draft ? &observation : nullptr);
         ctx.synchronize();
         weights.finish_moe_async_step(ctx, false);
     }
     gdn.fold(ctx, weights.gdn_layers(), sessions.gdn(), n);
     fold_layered_trunk_replay(ctx, weights, sessions, *replay, n);
-    draft.commit(ctx, pos, n, input);
+    if (draft) draft->commit(ctx, pos, n, input);
 }
 
 }  // namespace fusionrt

@@ -39,7 +39,7 @@ struct CudaPromptSuffix {
     // Called while the original arena is still active, before the executor
     // redirects scratch to the borrowed frame. Never shrink a projection tile.
     static std::unique_ptr<CudaPromptSuffix> prepare(CudaContext& ctx, const CudaModelWeights& weights,
-            CudaSessionManager& sessions, std::span<const int32_t> suffix) {
+            CudaSessionManager& sessions, std::span<const int32_t> suffix, bool need_features) {
         const auto& config = weights.config();
         const auto& q4 = config.qwen4exp;
         const auto& trunk = weights.qwen4exp();
@@ -101,14 +101,16 @@ struct CudaPromptSuffix {
             a.inject = arena.alloc_tensor({n, q4.residual_streams}, DType::F32);
             a.block = arena.alloc_tensor({n, h}, DType::F32);
             a.ple = arena.alloc_tensor({n, ple_cols}, DType::F32);
-            // observe() supplies the actual taps only after scratch is redirected.
-            // Reserve at most one tap per layer; a smaller arena can still fit the
-            // real observation. Only the compact observed prefix is ever accessed.
-            const size_t per_tap = static_cast<size_t>(n) * h * sizeof(float);
-            const size_t available = arena.capacity() - arena.used();
-            const size_t capacity = std::min(trunk.layers.size(), available / per_tap);
-            if (!capacity) return {};
-            a.features = arena.alloc_tensor({n, static_cast<int64_t>(h) * static_cast<int64_t>(capacity)}, DType::F32);
+            if (need_features) {
+                // observe() supplies the actual taps only after scratch is redirected.
+                // Reserve at most one tap per layer; a smaller arena can still fit the
+                // real observation. Only the compact observed prefix is ever accessed.
+                const size_t per_tap = static_cast<size_t>(n) * h * sizeof(float);
+                const size_t available = arena.capacity() - arena.used();
+                const size_t capacity = std::min(trunk.layers.size(), available / per_tap);
+                if (!capacity) return {};
+                a.features = arena.alloc_tensor({n, static_cast<int64_t>(h) * static_cast<int64_t>(capacity)}, DType::F32);
+            }
         } catch (const CudaArenaExhausted&) {
             return {};
         }
@@ -116,17 +118,19 @@ struct CudaPromptSuffix {
         return result;
     }
 
-    bool bind(CudaContext& ctx, const CudaModelWeights& weights, const DraftObservation& observation) {
-        const auto layers = observation.after_layers;
-        const auto h = hidden.shape[1];
-        if (!observation.features.data || observation.features.ndim != 2 || layers.empty() ||
-            layers.size() > static_cast<size_t>(features.shape[1] / h) ||
-            observation.features.dtype != DType::F32 ||
-            observation.features.shape[1] != static_cast<int64_t>(layers.size()) * h) return false;
-        for (int tap : layers) {
-            if (tap < -1 || tap >= weights.config().num_layers - 1 ||
-                std::find(taps.begin(), taps.end(), tap) != taps.end()) return false;
-            taps.push_back(tap);
+    bool bind(CudaContext& ctx, const CudaModelWeights& weights, const DraftObservation* observation) {
+        if (observation) {
+            const auto layers = observation->after_layers;
+            const auto h = hidden.shape[1];
+            if (!observation->features.data || observation->features.ndim != 2 || layers.empty() ||
+                layers.size() > static_cast<size_t>(features.shape[1] / h) ||
+                observation->features.dtype != DType::F32 ||
+                observation->features.shape[1] != static_cast<int64_t>(layers.size()) * h) return false;
+            for (int tap : layers) {
+                if (tap < -1 || tap >= weights.config().num_layers - 1 ||
+                    std::find(taps.begin(), taps.end(), tap) != taps.end()) return false;
+                taps.push_back(tap);
+            }
         }
         return weights.upload_token_rows(ctx, tokens, hidden.ptr<float>(), weights.config().embed_scale);
     }
@@ -140,15 +144,15 @@ struct CudaPromptSuffix {
                                              tokens.size(), cudaMemcpyDeviceToDevice, stream));
     }
 
-    void publish(CudaContext& ctx, CudaSessionManager& sessions, DraftProvider& draft, int pos) {
+    void publish(CudaContext& ctx, CudaSessionManager& sessions, DraftProvider* draft, int pos) {
         const int n = static_cast<int>(tokens.size());
         const auto stream = ctx.stream();
-        const auto obs = draft.observe(ctx, pos, n);
-        if (obs.skip_rows || !obs.features.data || obs.features.ndim != 2 ||
+        const auto obs = draft ? draft->observe(ctx, pos, n) : DraftObservation{};
+        if (draft && (obs.skip_rows || !obs.features.data || obs.features.ndim != 2 ||
             obs.features.dtype != DType::F32 || !obs.features.is_contiguous() ||
             obs.features.shape[0] != n ||
             obs.features.nbytes() != static_cast<size_t>(n) * taps.size() * hidden.shape[1] * sizeof(float) ||
-            !std::ranges::equal(obs.after_layers, taps))
+            !std::ranges::equal(obs.after_layers, taps)))
             throw std::logic_error("DFlash observation layout changed at the anchor");
         auto& live = sessions.qwen4exp_state();
         for (size_t i = 0; i < gdn.size(); ++i) copy(sessions.gdn()[i], gdn[i], stream);
@@ -158,9 +162,11 @@ struct CudaPromptSuffix {
         live.committed_tokens = pos + n;
         live.draft_append_start = pos;
         live.draft_append_rows = n;
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(obs.features.ptr(), features.ptr(), obs.features.nbytes(),
-                                           cudaMemcpyDeviceToDevice, stream));
-        draft.commit(ctx, pos, n, tokens);
+        if (draft) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(obs.features.ptr(), features.ptr(), obs.features.nbytes(),
+                                               cudaMemcpyDeviceToDevice, stream));
+            draft->commit(ctx, pos, n, tokens);
+        }
     }
 };
 
