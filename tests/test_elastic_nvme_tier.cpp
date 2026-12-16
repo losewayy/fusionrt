@@ -123,6 +123,13 @@ static void test_elastic_host_memory_reclaim() {
     CHECK(elastic_host::retired_value_slots(9, 20, 10, 10, 4) == 4);
     CHECK(elastic_host::retired_value_slots(9, 20, 10, 0, 4) == 0);
     CHECK(elastic_host::retired_value_slots(9, 20, 10, 10, 0) == 0);
+    CHECK(elastic_host::prefetch_deficit(0, 20, 5) == 0);
+    CHECK(elastic_host::prefetch_deficit(17, 0, 5) == 0);
+    CHECK(elastic_host::prefetch_deficit(17, 20, 0) == 0);
+    CHECK(elastic_host::prefetch_deficit(100, 20, 5) == 0);
+    CHECK(elastic_host::prefetch_deficit(99, 20, 5) == 1);
+    CHECK(elastic_host::prefetch_deficit(79, 20, 5) == 20);
+    CHECK(elastic_host::prefetch_deficit(1, ~size_t{0}, 2) == ~size_t{0});
     CHECK(elastic_host::prefill_trim_target(0, 50, 100) == 0);
     CHECK(elastic_host::prefill_trim_target(50, 50, 100) == 0);
     CHECK(elastic_host::prefill_trim_target(60, 50, 100) == 0);

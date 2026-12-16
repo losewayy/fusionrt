@@ -1,6 +1,7 @@
 #include "cuda_shared_expert_prefill.h"
 
 #include "../core/moe_window_layout.h"
+#include "../core/elastic_working_set.h"
 #include "cuda_dispatch.h"
 #include "cuda_moe_pool.h"
 #include "expert_store.h"
@@ -14,6 +15,35 @@
 
 namespace fusionrt {
 namespace {
+
+#ifdef _WIN32
+// During a sweep the pool cannot shrink or admit other experts. Advise
+// only the stable, unborrowed prefix: CPU-only experts and the window
+// being restored still need their mapped bytes. The prefetcher is joined
+// before residency can change again.
+void make_prefetch_room(CudaMoePool& pool, int stop, size_t page, size_t budget) {
+    size_t advised = 0;
+    while (pool.host_copy_begin < stop && advised < budget) {
+        const int slot = pool.host_copy_begin;
+        const int gid = pool.arena.slot_expert(slot);
+        if (gid < 0 || static_cast<size_t>(gid / pool.E) >= pool.layers.size()) return;
+        const auto* layer = pool.layers[static_cast<size_t>(gid / pool.E)].layer;
+        const auto expert = static_cast<size_t>(gid % pool.E);
+        if (!layer || expert >= layer->expert_to_slot.size() || layer->expert_to_slot[expert] != slot ||
+            !layer->expert_store || !layer->expert_store->has_encoded_planes() ||
+            layer->expert_store->mapped_layout() != MappedWeightLayout::ModelOptNvfp4) return;
+        const auto& store = *layer->expert_store;
+        for (size_t p = 0; p < 3; ++p) {
+            if (!store.expert_bytes(p)) continue;
+            const auto& src = store.mapped_expert(p, expert).values;
+            if (!src.is_file_backed() || src.is_pinned()) continue;
+            const auto view = src.bytes();
+            advised += elastic_host::retire_mapped_pages(view.data(), view.size(), page);
+        }
+        ++pool.host_copy_begin;
+    }
+}
+#endif
 
 constexpr size_t kWindowAlignment = 256;
 
@@ -361,6 +391,14 @@ void CudaSharedExpertPrefill::prefetch_mmap_loop() {
     // Include the current upload and the next two layers. Reading farther
     // ahead can compete with packing the active double buffer on Windows.
     constexpr size_t kMmapLookaheadLayers = 3;
+    auto& resident = *donor_;
+    const int stop = resident.has_elastic_vmm()
+        ? std::min({donor_cutoff_, resident.min_l1_slots, resident.vmm_gate->config().fixed_cells}) : 0;
+    SYSTEM_INFO info{};
+    if (resident.host_copy_begin >= 0 && resident.host_copy_begin < stop &&
+        !resident.pinned_l2_active && !resident.prefetch && !resident.disjoint_l2 && resident.E > 0 &&
+        resident.layers.size() == layers_.size()) GetSystemInfo(&info);
+    const size_t window = plane_bytes_[0] + plane_bytes_[1] + plane_bytes_[2];
 #else
     constexpr size_t kMmapLookaheadLayers = 8;
 #endif
@@ -377,6 +415,13 @@ void CudaSharedExpertPrefill::prefetch_mmap_loop() {
             if (stopping_) return;
             continue;
         }
+#ifdef _WIN32
+        if (info.dwPageSize && resident.host_copy_begin < stop) {
+            const auto need = elastic_host::prefetch_deficit(query_host_available_memory_bytes(), window,
+                                                            kMmapLookaheadLayers + windows_.size());
+            if (need) make_prefetch_room(resident, stop, info.dwPageSize, need);
+        }
+#endif
         const auto& entry = layers_[prefetched++];
         if (entry.weights && entry.weights->expert_store && entry.weights->global_pool) {
             const auto& pool = *entry.weights->global_pool;

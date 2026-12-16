@@ -26,13 +26,7 @@ class MappedLoad {
 
     void retire(const HostTensor& src) const noexcept {
         const auto view = src.bytes();
-        if (view.size() < page_bytes_) return;
-        const auto begin = reinterpret_cast<uintptr_t>(view.data());
-        const auto skip = (page_bytes_ - begin % page_bytes_) % page_bytes_;
-        const auto bytes = (view.size() - skip) / page_bytes_ * page_bytes_;
-        // Windows also removes unlocked pages when reporting ERROR_NOT_LOCKED.
-        // All ranges are whole clean pages, inside a live file mapping.
-        if (bytes) (void)VirtualUnlock(reinterpret_cast<void*>(begin + skip), bytes);
+        elastic_host::retire_mapped_pages(view.data(), view.size(), page_bytes_);
     }
 #endif
 public:

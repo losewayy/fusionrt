@@ -135,7 +135,27 @@ inline constexpr size_t retired_value_slots(size_t available, size_t watermark, 
     return std::min(stable_slots, cold_count - fit);
 }
 
+// Project the bytes touched by the pending transfer windows, without
+// budgeting extra desktop space. Return at most one transfer per pass.
+inline constexpr size_t prefetch_deficit(size_t available, size_t window, size_t depth) noexcept {
+    if (!available || !window || !depth || available / window >= depth) return 0;
+    return available / window == depth - 1 ? window - available % window : window;
+}
+
 #ifdef _WIN32
+// Only whole pages strictly inside a live file-backed, unpinned view are
+// eligible. The OS may retain them or fault them back on a future read.
+inline size_t retire_mapped_pages(const void* ptr, size_t bytes, size_t page) noexcept {
+    if (!ptr || !page || bytes < page) return 0;
+    const auto first = reinterpret_cast<uintptr_t>(ptr);
+    const auto skip = (page - first % page) % page;
+    const size_t span = (bytes - skip) / page * page;
+    if (!span) return 0;
+    // Windows also removes unlocked pages when reporting ERROR_NOT_LOCKED.
+    const bool ok = VirtualUnlock(reinterpret_cast<void*>(first + skip), span) != 0;
+    return ok || GetLastError() == ERROR_NOT_LOCKED ? span : 0;
+}
+
 inline bool host_memory_healthy() noexcept {
     const HANDLE signal = CreateMemoryResourceNotification(LowMemoryResourceNotification);
     if (!signal) return false;
@@ -164,11 +184,15 @@ inline void reclaim_after_prefill() {
         try {
             while (under_pressure() && std::chrono::steady_clock::now() < deadline) {
                 if (!trim_registered_working_set(target).estimated_resident_bytes) break;
+                if (host_memory_healthy()) return;
             }
         } catch (const std::bad_alloc&) {
             // Fall through to the regular pressure handler.
         }
     }
+    // The OS signal can clear before the broader working-set watermark.
+    // Recheck before evicting the entire process, including active experts.
+    if (host_memory_healthy()) return;
 #endif
     reclaim_if_pressured();
 }

@@ -1,5 +1,6 @@
 #include "weight_tiles.cuh"
 #include "packed_gemv.cuh"
+#include "router_panel.cuh"
 #include "../byte_interval.h"
 #include "../epilogue/gated_residual.h"
 
@@ -1662,6 +1663,7 @@ void linear_w_f16_f32(const float* x, const uint16_t* w, float* y,
 }
 void linear_w_bf16_f32(const float* x, const uint16_t* w, float* y,
                        int M, int N, int K, cudaStream_t stream) {
+    if (launch_router_panel(x, w, y, M, N, K, stream)) return;
     linear_decode<__nv_bfloat16, false, 1>(x, nullptr, w, y, M, N, K, 0.0f, stream);
 }
 

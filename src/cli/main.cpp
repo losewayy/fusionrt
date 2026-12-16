@@ -28,6 +28,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <system_error>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -1063,6 +1065,18 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     if (cmd == "inspect" && inspect_device && mmproj.empty() && !no_mmproj)
         mmproj = discover_vision_source(path, "cuda");
     constexpr size_t scratch_mib = 144;
+    // The eager server can parse the independent tokenizer JSON in parallel
+    // with CUDA initialization. An external draft needs the vocabulary first.
+    BpeTokenizer tokenizer;
+    std::future<void> vocabulary;
+    if (cmd == "serve" && !lazy && !preflight && speculative.draft_path.empty() && !is_gguf(path)) {
+        try {
+            vocabulary = std::async(std::launch::async, [&tokenizer, &path] { load_tokenizer(tokenizer, path); });
+        } catch (const std::system_error&) {
+            // Fall back to the normal synchronous load if no thread is available.
+        } catch (const std::bad_alloc&) {
+        }
+    }
     CudaContext ctx(0, 0, preflight ? 0 : scratch_mib);
     ctx.set_kv_dtype(kv_dtype);
     HybridModelConfig initial_cfg = placement.configure();
@@ -1096,8 +1110,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         std::cout << JsonValue(cuda_placement_json(report)).dump(0) << '\n';
         return 0;
     }
-    BpeTokenizer tokenizer;
-    if (cmd != "inspect") load_tokenizer(tokenizer, path);
+    if (cmd != "inspect" && !vocabulary.valid()) load_tokenizer(tokenizer, path);
     std::unique_ptr<FusionModel> draft;
     std::unique_ptr<VisionEncoder> vision;
     const auto vision_plan = VisionEncoder::plan_weights(mmproj);
@@ -1109,7 +1122,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         draft.reset();
         if (ctx.scratch_arena().capacity() == 0) ctx.scratch_arena().init(scratch_mib << 20);
         serve_placement.apply(ctx, model);
-        draft = load_draft_model(ctx, tokenizer, speculative, max_seq);
+        if (!speculative.draft_path.empty()) draft = load_draft_model(ctx, tokenizer, speculative, max_seq);
         const size_t attached_bytes = with_draft(can_stream_vision ? 0 : mmproj_bytes);
         load_cuda_model(ctx, model, path, max_seq, attached_bytes, draft.get(), dflash2_bytes != 0);
         if (cmd == "serve" && !speculative.dflash2_checkpoint.empty())
@@ -1141,6 +1154,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         }
     };
     if (cmd != "serve" || !lazy) load_cuda_assets();
+    if (vocabulary.valid()) vocabulary.get();
     if (cmd == "inspect") {
         WeightSummary sizes;
         std::string err;

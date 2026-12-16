@@ -447,6 +447,20 @@ void test_nvfp4_moe_tile_and_router(cudaStream_t stream) {
         d_w_bf16.upload(h_w_bf16, stream);
         d_down_scale.upload(h_down_scale, stream);
 
+        // One extra row takes the generic WMMA path. All complete rows
+        // must produce the identical router logits, before top-k reduction.
+        for (int rows : {128, 1024}) {
+            auto panel_rng = rng;
+            std::vector<float> x(static_cast<size_t>(rows + 1) * H);
+            for (auto& v : x) v = dist(panel_rng);
+            const size_t count = static_cast<size_t>(rows) * E;
+            Buffer<float> input(x.size()), ref(count + E), out(count);
+            input.upload(x, stream);
+            linear_w_bf16_f32(input.ptr, d_w_bf16.ptr, ref.ptr, rows + 1, E, H, stream);
+            linear_w_bf16_f32(input.ptr, d_w_bf16.ptr, out.ptr, rows, E, H, stream);
+            require(ref.download(count, stream) == out.download(count, stream), "BF16 router panel logits differ");
+        }
+
         for (int M : {1, 8}) {
             std::vector<float> h_x(static_cast<size_t>(M) * H);
             for (auto& v : h_x) v = dist(rng);
