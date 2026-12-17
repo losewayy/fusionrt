@@ -512,7 +512,9 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         capacity >= 2 * CudaPromptGroup::tile && (!draft || draft->window_size() >= count) &&
         CudaPromptGroup::supported(ctx, weights_);
     PromptReadAhead read_ahead;
-    if (group_prompt && start_pos == 0 && count >= CudaPromptGroup::base_rows)
+    const bool prefetch_short_prompt = group_prompt ||
+        (!allow_prefill_windows && !sizing_workspace_ && !ctx.moe_route_trace && !replay && !weights_.moe_pools().empty());
+    if (prefetch_short_prompt && start_pos == 0 && count >= CudaPromptGroup::base_rows)
         read_ahead.start(weights_);
     if (ranked_chunks)
         capacity = std::min(capacity, group_prompt ? CudaPromptGroup::width(H) : qwen4_prefill::kMixedRows);
