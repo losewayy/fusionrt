@@ -925,7 +925,8 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             ac.adapt_every = 16;
             // Ring covers multiple full decode steps across all layers so hot decode
             // sightings are not flushed out by downstream layers before the next step.
-            ac.recent_window = std::max(64, ac.num_layers * 8 * 32);
+            const int moe_top_k = std::max(1, cfg_out.moe.top_k);
+            ac.recent_window = std::max(64, ac.num_layers * moe_top_k * 32);
             ac.recent_min = 2;
             ac.swap_margin = 1.25;
             p.arena = GlobalExpertArena(ac);

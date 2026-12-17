@@ -95,7 +95,6 @@ std::vector<ChatMessage> fixture_messages(RealFixture fixture, size_t approx_cha
             messages.push_back({"user", std::string(turn.first)});
             messages.push_back({"assistant", std::string(turn.second)});
             chars += turn.first.size() + turn.second.size();
-            if (i > 4096) break;
         }
         messages.push_back({"user",
             "Summarize the tradeoffs and give the exact flags I should pass to keep the global expert arena enabled."});
@@ -218,7 +217,10 @@ std::vector<int32_t> build_real_prompt(RealFixture fixture, int target_tokens, c
         }
         ids = tokenizer.encode(rendered);
         if (target_tokens <= 0 || static_cast<int>(ids.size()) >= target_tokens) break;
-        chars *= 2;
+        const size_t got = std::max<size_t>(1, ids.size());
+        const size_t scaled = static_cast<size_t>(
+            static_cast<double>(chars) * (static_cast<double>(target_tokens) / static_cast<double>(got)) * 1.15);
+        chars = std::max(chars * 2, scaled);
     }
     if (fixture == RealFixture::code && target_tokens > 0 && static_cast<int>(ids.size()) > target_tokens) {
         // Keep the user terminator and assistant prefix when trimming a padded ChatML fixture.

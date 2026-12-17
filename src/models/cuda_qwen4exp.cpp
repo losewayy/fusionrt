@@ -1130,7 +1130,7 @@ void execute_qwen4exp_trunk_cuda(
         q4_state.qsa.front().tail_rope.block == start_pos / q4.qsa_block_tokens;
     // DFlash receives device positions only for reusable verification widths.
     // Avoid capturing one-off tail graphs on memory-constrained devices.
-    const bool graph_m_ok = draft_observation ? (verify && pos_dev && kv_len_dev) : (M == 1 || M == 8 || (M >= 2 && M <= 4));
+    const bool graph_m_ok = draft_observation ? (verify && pos_dev && kv_len_dev) : (M >= 1 && M <= 8);
     const bool can_graph = !group && use_graph && !weights.streams_weights() && !mrope_positions && !rope_offset && !pending_mrope &&
         graph_m_ok && !layer_trace && !ctx.moe_route_trace && !step_prof &&
         (!draft_observation || draft_observation->skip_rows == 0);
@@ -1259,8 +1259,10 @@ void execute_qwen4exp_trunk_cuda(
                     }
                 }
                 slot->capture(stream, fn);
-            } catch (...) {
+            } catch (const std::exception& e) {
                 gc->capture_failed = true;
+                std::clog << "qwen4exp: CUDA Graph capture failed (M=" << M << "), falling back to eager: "
+                          << e.what() << '\n';
                 // Continue this traversal eagerly with the same segment boundaries.
                 // Later layers still index the slot vectors for this invocation.
                 for (auto& graph : gc->pre_attn) graph.reset();
@@ -1993,8 +1995,10 @@ void execute_qwen4exp_mtp_step_cuda(
         if (!(*slot)->valid()) {
             try {
                 (*slot)->capture(stream, fn);
-            } catch (...) {
+            } catch (const std::exception& e) {
                 gc->capture_failed = true;
+                std::clog << "qwen4exp MTP: CUDA Graph capture failed, falling back to eager: "
+                          << e.what() << '\n';
                 gc->reset();
                 fn();
                 return;

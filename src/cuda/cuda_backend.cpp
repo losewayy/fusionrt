@@ -14,6 +14,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -1227,7 +1228,7 @@ void CudaContext::set_device_profile(const DeviceProfile& profile) {
     // Dense FP16 FMA throughput per SM cycle. INT8 issues twice as many MACs.
     const int cc = 10 * info_.sm_major + info_.sm_minor;
     int fp16_fmas = 512;
-    if (cc == 80) fp16_fmas = 1024;
+    if (cc == 80 || cc == 89 || cc == 120) fp16_fmas = 1024;
     if (cc == 90 || cc == 100 || cc == 103) fp16_fmas = 2048;
     const double peak_fp16 = 2.0 * fp16_fmas * p.sm_count * info_.sm_clock_khz / 1e9;
     cost_hardware_ = {
@@ -1374,12 +1375,13 @@ void CudaContext::await_moe_input_ready(uint32_t seq) {
         return;
     }
     volatile unsigned int* word = moe_doorbell_host_;
+    const auto spin_start = std::chrono::steady_clock::now();
     uint64_t spins = 0;
     while (*word < seq) {
         cpu_relax_pause();
         if ((++spins & 0x3FFu) == 0) {
             (void)cudaStreamQuery(stream());
-            if (spins > (uint64_t{1} << 22)) {  // safety timeout ~ a few ms
+            if (std::chrono::steady_clock::now() - spin_start > std::chrono::milliseconds(10)) {
                 FUSIONRT_CUDA_CHECK(cudaEventSynchronize(moe_input_ready_));
                 return;
             }

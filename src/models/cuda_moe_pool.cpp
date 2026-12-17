@@ -156,7 +156,7 @@ void copy_experts_to_pool_slots(const CudaSparseMoELayer& layer, int pool_layer,
             if (!unit || !dst.data || src.bytes().empty()) return;
             const uint8_t* sbase = src.bytes().data();
             const uint8_t* sbase_dev = nullptr;
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000 && !defined(_WIN32)
             if (src.is_pinned()) {
                 void* alias = nullptr;
                 if (cudaHostGetDevicePointer(&alias, const_cast<uint8_t*>(sbase), 0) == cudaSuccess) {
@@ -186,7 +186,9 @@ void copy_experts_to_pool_slots(const CudaSparseMoELayer& layer, int pool_layer,
         collect_plane(layer.cpu_down_w, pool.gpu_down_w, pool.unit_down);
     }
 
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+// On Windows WDDM CUDA 13, cudaMemcpyBatchAsync with UVA aliases falls back
+// to a slow copy kernel instead of hardware PCIe DMA; keep coalesced cudaMemcpyAsync there.
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000 && !defined(_WIN32)
     constexpr size_t kBatchCap = 128;
     std::array<void*, kBatchCap> b_dst{};
     std::array<const void*, kBatchCap> b_src{};

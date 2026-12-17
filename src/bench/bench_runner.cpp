@@ -999,10 +999,18 @@ int run_benchmark_suite(const std::string& suite, const std::string& output_json
     if (GlobalMemoryStatusEx(&ms)) {
         host["ram_mb"] = JsonValue(static_cast<double>(ms.ullTotalPhys) / (1024.0 * 1024.0));
     }
+#elif defined(__APPLE__)
+    host["os"] = JsonValue("macOS");
 #else
     host["os"] = JsonValue("Linux");
 #endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+    host["arch"] = JsonValue("arm64");
+#elif defined(__x86_64__) || defined(_M_X64)
     host["arch"] = JsonValue("x86_64");
+#else
+    host["arch"] = JsonValue("unknown");
+#endif
     host["cpu_cores"] = JsonValue(static_cast<int64_t>(std::thread::hardware_concurrency()));
 
     JsonArray devs;

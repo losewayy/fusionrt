@@ -1367,7 +1367,7 @@ int cmd_bench_model(int argc, char** argv) {
     }
     if (ubatch_auto) {
         if (backend != "cuda") throw std::invalid_argument("--ubatch auto requires the CUDA backend");
-    } else if (const int limit = backend == "cuda" ? kExplicitCudaUbatchMax : 512;
+    } else if (const int limit = backend == "cuda" ? kExplicitCudaUbatchMax : 8192;
                ubatch <= 0 || ubatch > limit) {
         throw std::invalid_argument("--ubatch must be between 1 and " + std::to_string(limit));
     }
@@ -1385,7 +1385,7 @@ int cmd_bench_model(int argc, char** argv) {
     double load_ms = 0.0;
     bool graph_used = false;
     OpTrace trace;
-    auto* op_trace = profile_ops.empty() ? nullptr : &trace;
+    [[maybe_unused]] auto* op_trace = profile_ops.empty() ? nullptr : &trace;
     if (backend == "cuda") {
 #ifdef FUSIONRT_ENABLE_CUDA
         CudaContext ctx(0, 0, cuda_prefill_scratch_mib(ubatch_auto ? 0 : ubatch));

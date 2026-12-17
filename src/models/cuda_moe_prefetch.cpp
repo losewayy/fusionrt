@@ -324,7 +324,9 @@ struct CudaMoePrefetch::State {
         const auto now = Clock::now();
         if (live && batch.frame == timed_frame && layer == timed_layer + 1) {
             const double interval = std::chrono::duration<double, std::micro>(now - last_route).count();
-            if (interval > launch_us && interval < 2000) layer_us = layer_us ? 0.9 * layer_us + 0.1 * interval : interval;
+            // Accept layer times up to 50 ms so large offloaded MoE layers (2-15 ms/layer)
+            // still calibrate and enable cross-layer prefetch instead of staying at 0 forever.
+            if (interval > launch_us && interval < 50000.0) layer_us = layer_us ? 0.9 * layer_us + 0.1 * interval : interval;
         }
         if (live) {
             last_route = now;
@@ -433,9 +435,16 @@ struct CudaMoePrefetch::State {
                 if (copy_in_flight) recycle(0, -1);
                 std::unique_lock lock(mutex);
                 if (!active_layers) {
-                    cv.wait_for(lock, std::chrono::microseconds(100), [&] {
-                        return stop.stop_requested() || active_layers;
-                    });
+                    if (copy_in_flight || sample_pending) {
+                        cv.wait_for(lock, std::chrono::microseconds(200), [&] {
+                            return stop.stop_requested() || active_layers;
+                        });
+                    } else {
+                        // Sleep cleanly when completely idle instead of waking at 10 kHz.
+                        cv.wait(lock, [&] {
+                            return stop.stop_requested() || active_layers || sample_pending;
+                        });
+                    }
                 } else {
                     lock.unlock();
 #if defined(_MSC_VER) || defined(__x86_64__)
@@ -513,7 +522,7 @@ void CudaMoePrefetch::attach(CudaModelWeights& weights) {
     s.prefill_samples.resize(experts.size());
     s.predictor.emplace(experts, model_key(weights));
     const auto& profile = weights.config().moe.heat_profile;
-    if (!profile.empty() && s.predictor->load(std::filesystem::u8path(profile)))
+    if (!profile.empty() && s.predictor->load(std::filesystem::path(std::u8string(profile.begin(), profile.end()))))
         std::clog << "MoE cross-layer prefetch loaded fprof transitions\n";
     for (const auto& pool : weights.moe_pools()) {
         if (!pool->prefetch_slots) continue;
@@ -610,9 +619,16 @@ void CudaMoePrefetch::record_sample(int layer, const int32_t* ids, int rows, int
 void CudaMoePrefetch::end_sample(cudaStream_t stream) {
     auto& s = *state_;
     if (!s.sample_open) return;
-    const std::lock_guard lock(s.mutex);
-    s.sample_open = false;
-    if (cudaEventRecord(s.sample_event, stream) == cudaSuccess) s.sample_pending = true;
+    bool notify = false;
+    {
+        const std::lock_guard lock(s.mutex);
+        s.sample_open = false;
+        if (cudaEventRecord(s.sample_event, stream) == cudaSuccess) {
+            s.sample_pending = true;
+            notify = true;
+        }
+    }
+    if (notify) s.cv.notify_one();
 }
 
 std::string CudaMoePrefetch::fprof_section() const {

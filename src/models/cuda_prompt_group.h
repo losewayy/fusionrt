@@ -52,7 +52,11 @@ public:
     static constexpr int tile = qwen4_prefill::kMixedRows;
     static constexpr int base_rows = 64;
     static constexpr int max_rows = MappedRankWorkspace::rows;
-    static constexpr int width(int hidden) { return hidden == 2048 ? max_rows : base_rows; }
+    static constexpr int width(int hidden) {
+        if (hidden <= 2048) return max_rows;
+        const int scaled = (max_rows * 2048 / hidden) / base_rows * base_rows;
+        return scaled > base_rows ? scaled : base_rows;
+    }
     static bool supported(CudaContext&, const CudaModelWeights&);
     static int chunk_rows(int available);
 

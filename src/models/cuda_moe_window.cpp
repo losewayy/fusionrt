@@ -1,4 +1,5 @@
 #include "cuda_moe_window.h"
+#include "fusionrt/cuda_host_memory.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include <algorithm>
@@ -231,9 +232,13 @@ bool CudaMoeWindow::register_host(LayerState& state, const CudaSparseMoELayer& l
     const std::array<const HostTensor*, 3> host{&layer.cpu_gate_up_w, &layer.cpu_up_w, &layer.cpu_down_w};
     if (!max_register_bytes_) {
         const size_t avail = query_host_available_memory_bytes();
-        // Keep read-only host pinning well within Windows WDDM pinned quotas so
-        // driver staging and fallback bounce rings never hit out-of-memory.
-        max_register_bytes_ = avail ? std::min<size_t>(avail / 4, size_t{3} << 30) : (size_t{2} << 30);
+        const auto pin_usage = cuda_pinned_host_usage();
+        const size_t pin_headroom = pin_usage.limit_bytes > pin_usage.reserved_bytes
+            ? (pin_usage.limit_bytes - pin_usage.reserved_bytes) : 0;
+        constexpr size_t kStagingReserve = size_t{512} << 20;
+        const size_t usable_pins = pin_headroom > kStagingReserve ? (pin_headroom - kStagingReserve) : 0;
+        const size_t ram_cap = avail ? (avail / 2) : (size_t{2} << 30);
+        max_register_bytes_ = std::min(ram_cap, usable_pins);
     }
     size_t layer_bytes = 0;
     for (const auto* ht : host) layer_bytes += ht->bytes().size();

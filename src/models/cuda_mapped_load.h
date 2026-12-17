@@ -5,6 +5,7 @@
 #include "../core/elastic_working_set.h"
 
 #include <atomic>
+#include <stop_token>
 #include <thread>
 
 namespace fusionrt::resident_upload {
@@ -79,9 +80,16 @@ public:
             }
             if (!value_bytes_ || !cold_count_) return;
             release_ = std::jthread([this](std::stop_token stop) {
+                std::stop_callback wake(stop, [this] {
+                    ready_.store(dense_.size() + 1, std::memory_order_release);
+                    ready_.notify_all();
+                });
                 for (size_t i = 0; i < dense_.size(); ++i) {
-                    while (!stop.stop_requested() && ready_.load(std::memory_order_acquire) <= i)
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    size_t cur = ready_.load(std::memory_order_acquire);
+                    while (!stop.stop_requested() && cur <= i) {
+                        ready_.wait(cur, std::memory_order_acquire);
+                        cur = ready_.load(std::memory_order_acquire);
+                    }
                     if (stop.stop_requested()) return;
                     for (const auto& tensor : dense_[i]) retire(tensor);
                 }
@@ -98,7 +106,10 @@ public:
 
     void complete_layer(size_t i) noexcept {
 #ifdef _WIN32
-        if (release_.joinable()) ready_.store(i + 1, std::memory_order_release);
+        if (release_.joinable()) {
+            ready_.store(i + 1, std::memory_order_release);
+            ready_.notify_one();
+        }
 #else
         (void)i;
 #endif
@@ -108,6 +119,7 @@ public:
 #ifdef _WIN32
         if (!release_.joinable()) return;
         ready_.store(dense_.size(), std::memory_order_release);
+        ready_.notify_one();
         release_.join();
         if (!elastic_host::host_memory_healthy()) return;
         const auto available = query_host_available_memory_bytes();

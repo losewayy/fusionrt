@@ -567,7 +567,7 @@ void VkContext::set_kv_dtype(std::optional<DType> dtype) {
 }
 
 void VkContext::set_prefill_batch(int rows) {
-    if (rows < 1 || rows > 512) throw std::invalid_argument("--ubatch must be between 1 and 512");
+    if (rows < 1 || rows > 8192) throw std::invalid_argument("--ubatch must be between 1 and 8192");
     prefill_batch_ = rows;
 }
 
@@ -1065,7 +1065,7 @@ const VkPipelineEntry& VkContext::get_pipeline_with_specialization(const std::st
 
 void VkContext::flush_l2() {
     if (!l2_flush_buf_.buffer) {
-        l2_flush_bytes_ = 64ULL * 1024ULL * 1024ULL;
+        l2_flush_bytes_ = std::max<size_t>(64ULL << 20, static_cast<size_t>(device_profile().reported_l2_bytes) * 2);
         l2_flush_buf_ = create_vk_buffer(device_, phys_, l2_flush_bytes_,
                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);

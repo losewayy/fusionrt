@@ -84,9 +84,10 @@ std::shared_ptr<GlobalExpertArena> build_placement_arena(
     arena_config.num_layers = static_cast<int>(moe_layer_ids.size());
     arena_config.experts_per_layer = experts_per_layer;
     arena_config.l1_slots = experts_gpu;
-    // push_recent() records every routed expert per layer (~8 per layer * num_layers per token),
+    // push_recent() records every routed expert per layer (top_k * num_layers per token),
     // so size the window in token-steps (32 tokens) rather than raw pushes.
-    arena_config.recent_window = std::max(64, arena_config.num_layers * 8 * 32);
+    const int top_k = std::max(1, config.top_k);
+    arena_config.recent_window = std::max(64, arena_config.num_layers * top_k * 32);
     arena_config.swap_margin = 1.25;
     GlobalExpertArena arena(arena_config);
     std::vector<int32_t> resident;

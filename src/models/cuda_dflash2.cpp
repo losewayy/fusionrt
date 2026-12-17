@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iostream>
 #include <stdexcept>
 #include <thread>
 
@@ -765,9 +766,11 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
                     graph_embed_on_gpu_ = embed_anchor_on_gpu;
                     graph_shortlist_ = use_shortlist;
                     graph_stochastic_ = stochastic_gpu;
-                } catch (...) {
+                } catch (const std::exception& e) {
                     propose_graph_.reset();
                     graph_failed_ = true;
+                    std::clog << "DFlash2: CUDA Graph capture failed, falling back to eager: "
+                              << e.what() << '\n';
                 }
             }
         }

@@ -47,7 +47,7 @@ bool can_use_q4k_int8_prefill(const VkContext& ctx, const Tensor& w, int rows, i
 }
 
 int q4k_int8_input_width(const VkContext& ctx, int loaded_width, int rows) {
-    if (loaded_width <= 0 || rows < 16 || rows > 512 || !ctx.supports_int8_coopmat() ||
+    if (loaded_width <= 0 || rows < 16 || rows > 8192 || !ctx.supports_int8_coopmat() ||
         !ctx.info().has_subgroup_arithmetic) return 0;
     const auto range = ctx.info().max_storage_buffer_range;
     const auto bytes = std::min<uint64_t>(range, q4k_int8_max_workspace);

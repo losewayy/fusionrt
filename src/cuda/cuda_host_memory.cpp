@@ -25,20 +25,31 @@ constexpr size_t MiB = size_t{1} << 20;
 
 size_t host_pin_limit() {
 #ifdef _WIN32
-    // FusionRT safety ceiling, not a Windows limit. In particular, do not
-    // assume all physical RAM or the currently free RAM can be page-locked.
-    constexpr size_t platform_limit = 14315 * MiB;
+    // Derive Windows pinned-RAM safety ceiling dynamically from installed
+    // physical memory so 16 GiB laptops stay safe (~10 GiB) while 32-256 GiB
+    // workstations scale naturally instead of clipping at a hardcoded MiB cap.
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    size_t total_phys = 0;
+    if (GlobalMemoryStatusEx(&status) && status.ullTotalPhys > 0) {
+        total_phys = static_cast<size_t>(status.ullTotalPhys);
+    }
+    const size_t default_limit = total_phys > 0
+        ? (total_phys - std::min(total_phys, std::max<size_t>(size_t{6} << 30, (total_phys / 8) * 3)))
+        : (size_t{12} << 30);
+    const size_t max_override = total_phys > 0 ? (total_phys / 100) * 85 : (size_t{14} << 30);
 #else
-    constexpr size_t platform_limit = std::numeric_limits<size_t>::max();
+    constexpr size_t default_limit = std::numeric_limits<size_t>::max();
+    constexpr size_t max_override = std::numeric_limits<size_t>::max();
 #endif
     if (const char* env = std::getenv("FUSIONRT_HOST_PIN_LIMIT_MIB")) {
         const std::string_view input(env);
         size_t limit = 0;
         const auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), limit);
-        if (error == std::errc{} && end == input.data() + input.size() && limit <= platform_limit / MiB)
+        if (error == std::errc{} && end == input.data() + input.size() && limit <= max_override / MiB)
             return limit * MiB;
     }
-    return platform_limit;
+    return default_limit;
 }
 
 size_t host_page_size() {
