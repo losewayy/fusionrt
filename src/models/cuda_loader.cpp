@@ -6,6 +6,7 @@
 #include "cuda_placement.h"
 #include "cuda_weight_layout.h"
 #include "cuda_moe_pool.h"
+#include "cuda_moe_async_dispatcher.h"
 #include "cuda_ranked_moe.h"
 #include "cuda_moe_prefetch.h"
 #include "cuda_expert_cache.h"
@@ -1245,7 +1246,9 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             lr_slot.model_moe_index = pa.moe_index;
             lr_slot.E = pa.pool->E;
         }
+        auto shared_dispatcher = std::make_shared<CudaMoeAsyncDispatcher>();
         for (auto& p : built_pools) {
+            p->async_dispatcher = shared_dispatcher;
             std::vector<int32_t> initial_gids(static_cast<size_t>(p->l1_slots), -1);
             for (size_t pl = 0; pl < p->layers.size(); ++pl) {
                 const auto* ml = p->layers[pl].layer;

@@ -24,6 +24,7 @@ namespace fusionrt {
 struct CpuMoeL2Slabs;
 class CudaSharedExpertPrefill;
 class CudaMoePrefetch;
+class CudaMoeAsyncDispatcher;
 class CudaModelWeights;
 
 // Shared cross-layer L1 GPU pool for a compatibility equivalence class of MoE
@@ -172,14 +173,10 @@ struct CudaMoePool {
 
     // Zero-doorbell graph-safe async MoE ring (decode / verify M=1..9)
     std::unique_ptr<cuda_ops::MoeAsyncRingState> async_ring;
+    std::shared_ptr<CudaMoeAsyncDispatcher> async_dispatcher;
     std::vector<uint32_t> async_worker_seq;
     std::vector<uint32_t> async_consumed_seq;
-    std::thread async_worker_;
-    std::mutex async_mu_;
-    std::condition_variable async_cv_;
-    std::atomic<bool> async_stop_{false};
-    std::atomic<bool> async_active_{false};
-    std::atomic<bool> async_sleeping_{true};
+    bool async_active_ = false;
     CpuWorkers* async_cpu_workers_ = nullptr;
     CpuMoeWorkspace* async_cpu_ws_ = nullptr;
     std::atomic<bool> async_cpu_q8_{true};
@@ -269,7 +266,7 @@ struct CudaMoePool {
     bool mapped_rotations() const {
         return restored_tail_begin_ == 1 && readonly_cache && !disjoint_l2 && !prefetch;
     }
-    void async_worker_loop();
+    bool poll_async_layer(int pool_layer);
     void launch_swaps_for_layer(int pool_layer, std::span<const int32_t> recent_experts,
                                 cudaStream_t stream, bool force, int max_moves,
                                 double* out_host_ms = nullptr, size_t* out_bytes = nullptr, int* out_moves = nullptr);

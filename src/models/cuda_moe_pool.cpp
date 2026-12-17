@@ -1,4 +1,5 @@
 #include "cuda_moe_pool.h"
+#include "cuda_moe_async_dispatcher.h"
 #include "cuda_ranked_moe.h"
 #include "fusionrt/elastic_host_memory.h"
 #include "../core/elastic_working_set.h"
@@ -1011,7 +1012,10 @@ void CudaMoePool::begin_prefill(CudaContext& ctx, int total_tokens, CudaSharedEx
         return;
     finish_async_step(ctx, ctx.stream(), true);
     if (prefetch) prefetch->drain_l2_source(*this);
-    async_active_.store(false, std::memory_order_release);
+    if (async_active_) {
+        async_active_ = false;
+        if (async_dispatcher) async_dispatcher->set_pool_active(this, false);
+    }
     drain_swaps(ctx.stream());
     // Target ~2 full layers + 16 slots so both double-buffered rings hold 100% of any
     // layer's missing experts. Small buckets (e.g. 8 layers in mixed-quant GGUFs)
@@ -1868,19 +1872,10 @@ bool CudaMoePool::prepare_async_ring(CudaContext& ctx, int num_layers, int hidde
     async_cpu_workers_ = &ctx.cpu_workers();
     async_cpu_ws_ = &ctx.cpu_moe_workspace();
     async_cpu_q8_.store(ctx.cpu_moe_q8(), std::memory_order_release);
-    async_stop_.store(false, std::memory_order_release);
-    async_active_.store(false, std::memory_order_release);
+    async_active_ = false;
     device_id = ctx.info().device_id;
-    try {
-        async_worker_ = std::thread([this]() {
-            try {
-                async_worker_loop();
-            } catch (...) {
-                // Release any in-flight GPU wait and fail the request on the caller.
-                async_ring->abort_worker();
-            }
-        });
-    } catch (const std::system_error&) {
+    if (!async_dispatcher) async_dispatcher = std::make_shared<CudaMoeAsyncDispatcher>();
+    if (!async_dispatcher->attach(this, device_id)) {
         async_ring.reset();
         return false;
     }
@@ -1889,10 +1884,13 @@ bool CudaMoePool::prepare_async_ring(CudaContext& ctx, int num_layers, int hidde
 
 void CudaMoeAsyncStepScope::finish(bool sync_stream) const {
     std::exception_ptr failure;
+    bool synced = false;
     for (const auto& pool : weights_.moe_pools()) {
         if (!pool || !pool->async_step_in_flight) continue;
         try {
-            pool->finish_async_step(ctx_, ctx_.stream(), sync_stream);
+            const bool need_sync = sync_stream && !synced;
+            pool->finish_async_step(ctx_, ctx_.stream(), need_sync);
+            if (need_sync) synced = true;
         } catch (...) {
             if (!failure) failure = std::current_exception();
         }
@@ -1910,13 +1908,8 @@ CudaMoeAsyncStepScope::~CudaMoeAsyncStepScope() {
 
 void CudaMoePool::stop_async_worker() {
     if (async_ring) async_ring->set_abort();
-    {
-        std::lock_guard<std::mutex> lk(async_mu_);
-        async_stop_.store(true, std::memory_order_release);
-        async_active_.store(false, std::memory_order_release);
-    }
-    async_cv_.notify_all();
-    if (async_worker_.joinable()) async_worker_.join();
+    async_active_ = false;
+    if (async_dispatcher) async_dispatcher->detach(this);
 }
 
 void CudaMoePool::begin_async_step(CudaContext& ctx, cudaStream_t stream) {
@@ -1929,12 +1922,9 @@ void CudaMoePool::begin_async_step(CudaContext& ctx, cudaStream_t stream) {
     async_cpu_workers_ = &ctx.cpu_workers();
     async_cpu_ws_ = &ctx.cpu_moe_workspace();
     async_cpu_q8_.store(ctx.cpu_moe_q8(), std::memory_order_release);
-    if (!async_active_.load(std::memory_order_acquire)) {
-        {
-            std::lock_guard<std::mutex> lk(async_mu_);
-            async_active_.store(true, std::memory_order_release);
-        }
-        async_cv_.notify_one();
+    if (!async_active_) {
+        async_active_ = true;
+        if (async_dispatcher) async_dispatcher->set_pool_active(this, true);
     }
     async_step_in_flight = true;
     if (prefetch) prefetch->begin(*this);
@@ -1952,9 +1942,9 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
     const auto status = sync_stream ? cudaStreamSynchronize(stream) : cudaSuccess;
     if (prefetch) prefetch->finish(*this);
     async_step_in_flight = false;
-    {
-        std::lock_guard<std::mutex> lk(async_mu_);
-        async_active_.store(false, std::memory_order_release);
+    if (async_active_) {
+        async_active_ = false;
+        if (async_dispatcher) async_dispatcher->set_pool_active(this, false);
     }
     FUSIONRT_CUDA_CHECK(status);
     async_ring->check_worker();
@@ -2094,122 +2084,89 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
     }
 }
 
-void CudaMoePool::async_worker_loop() {
-    if (device_id >= 0) (void)cudaSetDevice(device_id);
-    const int L = static_cast<int>(layers.size());
-    if (L <= 0) return;
-    int cursor = 0;
-    auto last_work = std::chrono::steady_clock::now();
-    while (!async_stop_.load(std::memory_order_acquire)) {
-        if (!async_active_.load(std::memory_order_acquire)) {
-            const auto now = std::chrono::steady_clock::now();
-            if (now - last_work > std::chrono::milliseconds(2)) {
-                std::unique_lock<std::mutex> lk(async_mu_);
-                async_sleeping_.store(true, std::memory_order_release);
-                async_cv_.wait(lk, [&]() {
-                    return async_stop_.load(std::memory_order_acquire) ||
-                           async_active_.load(std::memory_order_acquire);
-                });
-                async_sleeping_.store(false, std::memory_order_release);
-                if (async_stop_.load(std::memory_order_acquire)) break;
-                last_work = std::chrono::steady_clock::now();
-            }
+bool CudaMoePool::poll_async_layer(int l) {
+    if (l < 0 || static_cast<size_t>(l) >= layers.size() || !async_ring) return false;
+    auto* m = async_ring->host_meta(l);
+    const uint32_t w = *reinterpret_cast<const volatile uint32_t*>(&m->doorbell);
+    const uint32_t next_seq = async_worker_seq[static_cast<size_t>(l)] + 1u;
+    if ((w >> 1) < next_seq) return false;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint32_t seq = (w >> 1);
+    const bool has_miss = (w & 1u) != 0u;
+    if (has_miss) {
+        const auto* layer = layers[static_cast<size_t>(l)].layer;
+        const int gpu_E = layer->cfg.gpu_resident_experts;
+        const int borrowed = layer->borrowed_gate_up_w.data
+            ? static_cast<int>(layer->borrowed_gate_up_w.shape[0]) : 0;
+        const int base = gpu_E - borrowed;
+        const auto* mapping = layer->expert_to_slot.empty() ? nullptr : layer->expert_to_slot.data();
+        std::array<int32_t, cuda_ops::kMoeAsyncMaxM * cuda_ops::kMoeAsyncMaxK> cold_ids;
+        std::span<const int32_t> routes(m->routed_ids, static_cast<size_t>(m->M) * m->K);
+        if (prefetch_slots) {
+            for (size_t r = 0; r < routes.size(); ++r)
+                cold_ids[r] = (m->miss_mask[r] && !m->zc_mask[r]) ? routes[r] : -1;
+            routes = std::span(cold_ids).first(routes.size());
+            mapping = nullptr;
+        } else if (m->zc_count > 0) {
+            for (size_t r = 0; r < routes.size(); ++r)
+                cold_ids[r] = m->zc_mask[r] ? -1 : routes[r];
+            routes = std::span(cold_ids).first(routes.size());
         }
-        bool did_work = false;
-        for (int off = 0; off < L; ++off) {
-            const int l = (cursor + off) % L;
-            auto* m = async_ring->host_meta(l);
-            const uint32_t w = *reinterpret_cast<const volatile uint32_t*>(&m->doorbell);
-            const uint32_t next_seq = async_worker_seq[static_cast<size_t>(l)] + 1u;
-            if ((w >> 1) >= next_seq) {
-                std::atomic_thread_fence(std::memory_order_acquire);
-                const uint32_t seq = (w >> 1);
-                const bool has_miss = (w & 1u) != 0u;
-                if (has_miss) {
-                    const auto* layer = layers[static_cast<size_t>(l)].layer;
-                    const int gpu_E = layer->cfg.gpu_resident_experts;
-                    const int borrowed = layer->borrowed_gate_up_w.data
-                        ? static_cast<int>(layer->borrowed_gate_up_w.shape[0]) : 0;
-                    const int base = gpu_E - borrowed;
-                    const auto* mapping = layer->expert_to_slot.empty() ? nullptr : layer->expert_to_slot.data();
-                    std::array<int32_t, cuda_ops::kMoeAsyncMaxM * cuda_ops::kMoeAsyncMaxK> cold_ids;
-                    std::span<const int32_t> routes(m->routed_ids, static_cast<size_t>(m->M) * m->K);
-                    if (prefetch_slots) {
-                        for (size_t r = 0; r < routes.size(); ++r)
-                            cold_ids[r] = (m->miss_mask[r] && !m->zc_mask[r]) ? routes[r] : -1;
-                        routes = std::span(cold_ids).first(routes.size());
-                        mapping = nullptr;
-                    } else if (m->zc_count > 0) {
-                        for (size_t r = 0; r < routes.size(); ++r)
-                            cold_ids[r] = m->zc_mask[r] ? -1 : routes[r];
-                        routes = std::span(cold_ids).first(routes.size());
-                    }
-                    const int first_cold = prefetch_slots ? 0 : gpu_E;
-                    const auto cpu_mode = async_cpu_q8_.load(std::memory_order_acquire)
-                        ? CpuMoeMode::ParallelQ8_1 : CpuMoeMode::ParallelF32;
-                    CpuMoeL2Slabs l2s{};
-                    const CpuMoeL2Slabs* l2_ptr = nullptr;
-                    CpuMoeMappedNvfp4 mapped;
-                    if (layer->expert_store && layer->expert_store->has_encoded_planes()) {
-                        mapped = layer->expert_store->cpu_mapped_nvfp4(cpu_mode);
-                    }
-                    if (fill_cpu_pinned_l2_slabs(l, routes, mapping, {}, l2s)) {
-                        l2_ptr = &l2s;
-                    } else if (layer->expert_store && layer->expert_store->has_encoded_planes() && !mapped) {
-                        layer->expert_store->stage_cold(async_cpu_workers_, *async_cpu_ws_,
-                            routes, first_cold, mapping, {}, l2s);
-                        l2_ptr = &l2s;
-                    } else if (disjoint_l2) {
-                        await_inflight_evict_if_needed(l, routes);
-                        if (fill_cpu_l2_slabs(l, l2s)) l2_ptr = &l2s;
-                    }
-                    if (m->keep_ranks) {
-                        mapped.gate_up_chunk = cpu_moe_ranked_gate_up(cpu_mode);
-                        if (!mapped || !mapped.gate_up_chunk || !mapped.down_chunk || l2_ptr ||
-                            !async_cpu_workers_ || async_cpu_workers_->count() < 2)
-                            throw std::logic_error("Mapped expert execution changed during inference");
-                    }
-                    std::span<float> rank_output;
-                    if (m->keep_ranks && m->M > 1 && m->M <= 8 && m->K <= 8 && mapped.rows &&
-                        layer->cpu_down_w.desc.shape[2] <= 16384) {
-                        if (!async_ring->host_ranks() || m->K > async_ring->max_k() ||
-                            m->M > cuda_ops::kMoeAsyncMaxM)
-                            throw std::logic_error("Invalid mapped MoE ring");
-                        rank_output = {async_ring->host_ranks(), static_cast<size_t>(m->M * m->K) * async_ring->hidden()};
-                    }
-                    (void)cpu_moe_accumulate_layer(
-                        async_cpu_workers_, *async_cpu_ws_,
-                        layer->cpu_gate_up_w, layer->cpu_up_w, layer->cpu_down_w,
-                        routes.data(), m->routed_weights, first_cold, (prefetch_slots || mapping) ? 0 : base,
-                        m->M, m->K, async_ring->host_x_in(l), async_ring->host_cpu_out(l),
-                        cpu_mode, layer->geglu,
-                        layer->cpu_gate_scale.bytes().empty() ? nullptr : layer->cpu_gate_scale.data<float>(),
-                        layer->cpu_up_scale.bytes().empty() ? nullptr : layer->cpu_up_scale.data<float>(),
-                        mapping, layer->cpu_prepared_w.get(), nullptr, {}, l2_ptr, mapped, rank_output);
-                    if (m->keep_ranks)
-                        ranked_moe::publish(*async_cpu_ws_, *m, *async_ring, !rank_output.empty());
-                    std::atomic_thread_fence(std::memory_order_release);
-#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
-                    _mm_sfence();
-#endif
-                    *reinterpret_cast<volatile uint32_t*>(&m->done_seq) = seq;
-#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
-                    _mm_sfence();
-#endif
-                }
-                async_worker_seq[static_cast<size_t>(l)] = seq;
-                cursor = (l + 1) % L;
-                did_work = true;
-                last_work = std::chrono::steady_clock::now();
-                break;
-            }
+        const int first_cold = prefetch_slots ? 0 : gpu_E;
+        const auto cpu_mode = async_cpu_q8_.load(std::memory_order_acquire)
+            ? CpuMoeMode::ParallelQ8_1 : CpuMoeMode::ParallelF32;
+        CpuMoeL2Slabs l2s{};
+        const CpuMoeL2Slabs* l2_ptr = nullptr;
+        CpuMoeMappedNvfp4 mapped;
+        if (layer->expert_store && layer->expert_store->has_encoded_planes()) {
+            mapped = layer->expert_store->cpu_mapped_nvfp4(cpu_mode);
         }
-        if (!did_work) {
-#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
-            _mm_pause();
-#endif
+        if (fill_cpu_pinned_l2_slabs(l, routes, mapping, {}, l2s)) {
+            l2_ptr = &l2s;
+        } else if (layer->expert_store && layer->expert_store->has_encoded_planes() && !mapped) {
+            layer->expert_store->stage_cold(async_cpu_workers_, *async_cpu_ws_,
+                routes, first_cold, mapping, {}, l2s);
+            l2_ptr = &l2s;
+        } else if (disjoint_l2) {
+            await_inflight_evict_if_needed(l, routes);
+            if (fill_cpu_l2_slabs(l, l2s)) l2_ptr = &l2s;
         }
+        if (m->keep_ranks) {
+            mapped.gate_up_chunk = cpu_moe_ranked_gate_up(cpu_mode);
+            if (!mapped || !mapped.gate_up_chunk || !mapped.down_chunk || l2_ptr ||
+                !async_cpu_workers_ || async_cpu_workers_->count() < 2)
+                throw std::logic_error("Mapped expert execution changed during inference");
+        }
+        std::span<float> rank_output;
+        if (m->keep_ranks && m->M > 1 && m->M <= 8 && m->K <= 8 && mapped.rows &&
+            layer->cpu_down_w.desc.shape[2] <= 16384) {
+            if (!async_ring->host_ranks() || m->K > async_ring->max_k() ||
+                m->M > cuda_ops::kMoeAsyncMaxM)
+                throw std::logic_error("Invalid mapped MoE ring");
+            rank_output = {async_ring->host_ranks(), static_cast<size_t>(m->M * m->K) * async_ring->hidden()};
+        }
+        (void)cpu_moe_accumulate_layer(
+            async_cpu_workers_, *async_cpu_ws_,
+            layer->cpu_gate_up_w, layer->cpu_up_w, layer->cpu_down_w,
+            routes.data(), m->routed_weights, first_cold, (prefetch_slots || mapping) ? 0 : base,
+            m->M, m->K, async_ring->host_x_in(l), async_ring->host_cpu_out(l),
+            cpu_mode, layer->geglu,
+            layer->cpu_gate_scale.bytes().empty() ? nullptr : layer->cpu_gate_scale.data<float>(),
+            layer->cpu_up_scale.bytes().empty() ? nullptr : layer->cpu_up_scale.data<float>(),
+            mapping, layer->cpu_prepared_w.get(), nullptr, {}, l2_ptr, mapped, rank_output);
+        if (m->keep_ranks)
+            ranked_moe::publish(*async_cpu_ws_, *m, *async_ring, !rank_output.empty());
+        std::atomic_thread_fence(std::memory_order_release);
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+        _mm_sfence();
+#endif
+        *reinterpret_cast<volatile uint32_t*>(&m->done_seq) = seq;
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+        _mm_sfence();
+#endif
     }
+    async_worker_seq[static_cast<size_t>(l)] = seq;
+    return true;
 }
 
 }  // namespace fusionrt

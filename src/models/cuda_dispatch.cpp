@@ -1991,8 +1991,12 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
 
 void CudaModelWeights::finish_moe_async_step(CudaContext& ctx, bool sync_stream) const {
     const auto stream = ctx.stream();
+    bool synced = false;
     for (const auto& p : moe_pools_) {
-        if (p) p->finish_async_step(ctx, stream, sync_stream);
+        if (!p) continue;
+        const bool need_sync = sync_stream && !synced && p->async_step_in_flight;
+        p->finish_async_step(ctx, stream, need_sync);
+        if (need_sync) synced = true;
     }
 }
 
