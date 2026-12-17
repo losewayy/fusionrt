@@ -74,6 +74,20 @@ export function saveHistory(history: History) {
     localStorage.setItem(storageKey, JSON.stringify({ ...history, version: storageVersion }))
     return true
   } catch {
-    return false
+    // If large inline image data URIs overflow localStorage quota, retry saving
+    // text history without embedded image payloads so conversations are preserved.
+    try {
+      const compact: History = {
+        currentId: history.currentId,
+        conversations: history.conversations.map((conv) => ({
+          ...conv,
+          messages: conv.messages.map(({ pictures: _pictures, ...rest }) => rest),
+        })),
+      }
+      localStorage.setItem(storageKey, JSON.stringify({ ...compact, version: storageVersion }))
+      return true
+    } catch {
+      return false
+    }
   }
 }

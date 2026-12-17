@@ -32,7 +32,7 @@ export type RequestRow = {
 }
 
 type Frame = { instance: string; active: RequestRow[]; recent?: RequestRow[] }
-const sampleLimit = 120
+const sampleLimit = 600
 export type Point = { ms: number; rate: number; partial?: boolean }
 export type Curves = { prefill: Point[]; decode: Point[] }
 export type Feed = Required<Frame> & {
@@ -56,7 +56,7 @@ function record(points: Point[], ms?: number, rate?: number, partial?: boolean) 
 
 export function updateFeed(previous: Feed, frame: Frame): Feed {
   const same = previous.instance === frame.instance
-  const recent = frame.recent?.slice(0, 50) ?? (same ? previous.recent : [])
+  const recent = frame.recent ?? (same ? previous.recent : [])
   const curves = new Map<number, Curves>()
   for (const row of frame.active) {
     const prior = same ? previous.curves.get(row.id) : undefined
@@ -80,6 +80,7 @@ export function subscribeTelemetry(receive: (feed: Feed) => void) {
   let feed = emptyFeed()
   let source: EventSource
   let retry: ReturnType<typeof setTimeout> | undefined
+  let retryDelayMs = 1000
   receive(feed)
 
   function reconnect() {
@@ -91,13 +92,17 @@ export function subscribeTelemetry(receive: (feed: Feed) => void) {
     for (const row of feed.active) curves.delete(row.id)
     feed = { ...feed, status: 'reconnecting', active: [], curves }
     receive(feed)
-    if (source.readyState === EventSource.CLOSED) retry = setTimeout(connect, 2000)
+    if (source.readyState === EventSource.CLOSED) {
+      retry = setTimeout(connect, retryDelayMs)
+      retryDelayMs = Math.min(15000, retryDelayMs * 2)
+    }
   }
 
   function connect() {
     source = new EventSource('/v1/telemetry/stream')
     source.onerror = reconnect
     source.onmessage = (event) => {
+      retryDelayMs = 1000
       let frame: Frame
       try {
         frame = JSON.parse(event.data)

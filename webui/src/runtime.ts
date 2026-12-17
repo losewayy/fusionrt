@@ -148,7 +148,12 @@ export type Library = {
   defaults: LaunchConfig
 }
 
-export const kvTypes = ['auto', 'f32', 'f16', 'bf16', 'fp8', 'q8_0', 'k8v4', 'k4v4']
+export const kvTypes = ['auto', 'f32', 'f16', 'bf16', 'fp8', 'q8_0', 'k8v4', 'k4v4', 'nvfp4', 'tq3']
+const cudaOnlyKvTypes = new Set(['nvfp4', 'tq3'])
+
+export function kvTypesForBackend(backend: LaunchConfig['backend']) {
+  return backend === 'vulkan' ? kvTypes.filter((kv) => !cudaOnlyKvTypes.has(kv)) : kvTypes
+}
 
 export function sizeLabel(size: number | undefined) {
   if (size == null || size < 0) return '—'
@@ -171,7 +176,11 @@ export function sameConfig(a: LaunchConfig, b: LaunchConfig) {
 }
 
 export function forBackend(config: LaunchConfig, backend: LaunchConfig['backend']): LaunchConfig {
-  return backend === 'vulkan' ? { ...config, backend, fit: 'auto', graph: 'auto', kvVram: 0, hostKV: 0 } : { ...config, backend }
+  if (backend === 'vulkan') {
+    const kv = cudaOnlyKvTypes.has(config.kv) ? 'auto' : config.kv
+    return { ...config, backend, kv, fit: 'auto', graph: 'auto', kvVram: 0, hostKV: 0 }
+  }
+  return { ...config, backend }
 }
 
 async function control<T>(route: string, body?: object, signal?: AbortSignal): Promise<T> {
@@ -205,7 +214,7 @@ export const launcher = {
 }
 
 export async function liveHealth() {
-  const response = await fetch('/health', { signal: AbortSignal.timeout(1500) })
+  const response = await fetch('/health', { signal: AbortSignal.timeout(5000) })
   return response.ok ? await response.json() as Health : undefined
 }
 

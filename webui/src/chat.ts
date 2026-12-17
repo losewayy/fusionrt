@@ -115,7 +115,7 @@ export async function streamReply(model: Health['model'], messages: Message[], s
 export async function preparePicture(file: File): Promise<Picture> {
   const bitmap = await createImageBitmap(file)
   try {
-    let scale = Math.min(1, 896 / Math.max(bitmap.width, bitmap.height))
+    let scale = Math.min(1, 1536 / Math.max(bitmap.width, bitmap.height))
     const canvas = document.createElement('canvas')
     const ctx = canvas.getContext('2d')
     if (!ctx) throw new Error('Canvas unavailable')
@@ -125,9 +125,9 @@ export async function preparePicture(file: File): Promise<Picture> {
       ctx.fillStyle = '#ffffff'
       ctx.fillRect(0, 0, canvas.width, canvas.height)
       ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
-      const uri = canvas.toDataURL('image/png')
-      if (uri.length <= 1100000) return { name: file.name, uri }
-      scale *= 0.75
+      const uri = canvas.toDataURL('image/jpeg', 0.92)
+      if (uri.length <= 2500000 || scale <= 0.15) return { name: file.name, uri }
+      scale *= 0.8
     }
   } finally {
     bitmap.close()

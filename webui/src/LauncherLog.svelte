@@ -20,8 +20,6 @@
 
   onMount(() => {
     refreshLogs()
-    const timer = setInterval(refreshLogs, 3000)
-    return () => clearInterval(timer)
   })
 
   $effect(() => {

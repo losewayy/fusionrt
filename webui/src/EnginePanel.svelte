@@ -6,7 +6,7 @@
   import type { TurnUsage } from './history'
   import { formatTime, streamRate } from './metrics'
   import {
-    forBackend, kvTypes, percentLabel, reasoningChoice, reasoningChoices, setReasoning, sizeLabel,
+    forBackend, kvTypesForBackend, percentLabel, reasoningChoice, reasoningChoices, setReasoning, sizeLabel,
     type DiagnoseFinding, type DiagnoseReport, type Health, type LaunchConfig, type Model, type Runtime, type Sampling,
   } from './runtime'
 
@@ -136,7 +136,7 @@
             </div>
             <label>{t.kv}
               <select class="field-control" aria-label={t.kv} bind:value={config.kv}>
-                {#each kvTypes as kv}<option value={kv}>{kv === 'auto' ? t.auto : kv.toUpperCase()}</option>{/each}
+                {#each kvTypesForBackend(config.backend) as kv}<option value={kv}>{kv === 'auto' ? t.auto : kv.toUpperCase()}</option>{/each}
               </select>
             </label>
             {#if active}<p class="text-[11px]" style="color: var(--ink-muted);">{t.actualKv} · {displayKV(health?.kv_dtype)}</p>{/if}
@@ -151,7 +151,7 @@
           <details class="fold">
             <summary>{t.advanced}</summary>
             <div class="form-stack">
-              <label>{t.slots}<input class="field-control" type="number" min="1" max="32" step="1" bind:value={config.slots} /></label>
+              <label>{t.slots}<input class="field-control" type="number" min="1" max="256" step="1" bind:value={config.slots} /></label>
               <label>{t.mtp}
                 <select class="field-control" aria-label={t.mtp} bind:value={config.mtp}>{#each modes as mode}<option value={mode}>{t[mode]}</option>{/each}</select>
               </label>

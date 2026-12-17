@@ -161,11 +161,14 @@
     runtime = next
   }
 
+  let pollFailures = 0
+
   async function poll() {
     if (polling) return
     polling = true
     try {
-      const snapshot = await launcher.state(AbortSignal.timeout(2000))
+      const snapshot = await launcher.state(AbortSignal.timeout(5000))
+      pollFailures = 0
       if (!connected) runtime = snapshot
       connected = true
       updateRuntime(snapshot)
@@ -176,7 +179,7 @@
         if (metrics && runtime.phase === 'ready' && runtime.revision === snapshot.revision) runtime.health = metrics
       }
     } catch {
-      connected = false
+      if (++pollFailures >= 2) connected = false
     } finally {
       polling = false
     }
@@ -345,7 +348,7 @@
     const target = current.id
     const previous = pictures[target] ?? []
     picker.value = ''
-    if (previous.length + files.length > 2 || files.some((file) => file.size > 16 * 2 ** 20)) {
+    if (previous.length + files.length > 8 || files.some((file) => file.size > 32 * 2 ** 20)) {
       notify(t.imageLimit, undefined, true)
       return
     }
@@ -423,7 +426,7 @@
     toolBusy = true
     toolResult = ''
     try {
-      const result = await verifyToolCall(health.model, AbortSignal.timeout(60000))
+      const result = await verifyToolCall(health.model, AbortSignal.timeout(180000))
       toolResult = t.toolPassed + ' · ' + result.result + '\n' + result.reply
     } catch (error) {
       toolResult = errorText(error)
