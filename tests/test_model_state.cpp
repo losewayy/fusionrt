@@ -5,13 +5,13 @@
 #include "../src/models/cuda_memory_budget.h"
 #include "../src/models/cuda_session.h"
 #include "../src/models/cuda_weights.h"
+#include "../src/core/unified_cost_planner.h"
 #include "../src/cuda/sequence/qsa_attention.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "test_qwen4_checkpoints.h"
 
 namespace fusionrt {
-HostCacheBudget plan_cuda_host_cache_budget(size_t, size_t, size_t, size_t, size_t, bool);
 
 void CudaReviewTestAccess::verify_archives(FusionModel& model, size_t count, int shared_tokens) {
     const auto& manager = *model.sessions_;
@@ -105,15 +105,15 @@ namespace {
 void test_cuda_host_checkpoint_budget() {
     constexpr size_t gib = size_t{1} << 30, mib = size_t{1} << 20;
     for (const bool readonly : {false, true}) {
-        // Exercise the range formerly excluded by the extra 4 GiB / 15% floor.
-        const auto automatic = plan_cuda_host_cache_budget(3 * gib, 32 * gib, gib, 0, 0, readonly);
-        const auto reserved = plan_cuda_host_cache_budget(3 * gib, 32 * gib, gib, 400 * mib, 0, readonly);
-        const size_t divisor = readonly ? 4 : 2;
-        if (automatic.checkpoint_bytes != 2 * gib / divisor ||
-            reserved.checkpoint_bytes != (2 * gib - 400 * mib) / divisor)
-            throw std::runtime_error("CUDA host placement must apply the requested reserve exactly once");
+        // Pure-GQA model (recurrent_snapshot_bytes == 0) must reserve 0 bytes for checkpoints.
+        const auto pure_gqa = plan_workload_host_cache_budget(
+            64 * gib, 64 * gib, 2 * gib, 4 * gib, 24 * gib, readonly, 0, 20 * gib);
+        if (pure_gqa.checkpoint_bytes != 0 || pure_gqa.kv_bytes <= 12 * gib)
+            throw std::runtime_error("Workload host planner must allocate >12 GiB KV without wasting checkpoint budget on pure GQA");
+        // Recurrent model with snapshots must respect physical RAM, reserve, and pin headroom.
         for (const auto available : {6 * gib, 12 * gib}) {
-            const auto capped = plan_cuda_host_cache_budget(available, 32 * gib, 2 * gib, 8 * gib, 64 * mib, readonly);
+            const auto capped = plan_workload_host_cache_budget(
+                available, 32 * gib, 2 * gib, 8 * gib, 64 * mib, readonly, 32 * mib, 4 * gib);
             const auto spare = available > 10 * gib ? available - 10 * gib : 0;
             if (capped.kv_bytes + capped.checkpoint_bytes > spare ||
                 capped.kv_bytes + capped.pinned_bytes > 64 * mib ||
@@ -121,7 +121,8 @@ void test_cuda_host_checkpoint_budget() {
                 (spare > 0 && (capped.kv_bytes != 64 * mib || capped.checkpoint_bytes == 0)))
                 throw std::runtime_error("CUDA host placement exceeded physical RAM, reserve or available pins");
         }
-        const auto pageable = plan_cuda_host_cache_budget(12 * gib, 32 * gib, 2 * gib, 8 * gib, 0, readonly);
+        const auto pageable = plan_workload_host_cache_budget(
+            12 * gib, 32 * gib, 2 * gib, 8 * gib, 0, readonly, 32 * mib, 4 * gib);
         if (pageable.kv_bytes || pageable.pinned_bytes || !pageable.checkpoint_bytes)
             throw std::runtime_error("Pageable CUDA checkpoints must not compete for the pinned KV budget");
     }

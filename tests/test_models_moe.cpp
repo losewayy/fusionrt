@@ -2,6 +2,8 @@
 #include "test_support.h"
 #include "test_moe_residency.h"
 #include "test_cuda_static_moe_heat.h"
+#include "../src/core/unified_cost_planner.h"
+#include "../src/models/adaptive_draft.h"
 #include "../src/models/cuda_ir.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -603,11 +605,40 @@ void test_moe_autofit() {
     if (select_moe_placement(costs, unit - 1, hw, 50).gpu_experts != std::vector<int>{0, 0, 0} ||
         select_moe_placement(costs, 12 * unit, hw, 50).gpu_experts != std::vector<int>{4, 4, 4})
         throw std::runtime_error("MoE placement mishandled unfittable or full residency");
-    const auto precision = select_moe_kv_precision(costs, 10 * unit, 12 * unit, 5 * unit, 3 * unit, hw, 50);
-    if (precision.dtype != DType::Q8_0 || precision.experts.gpu_experts != std::vector<int>{4, 3, 0} ||
-        select_moe_kv_precision(costs, 20 * unit, 12 * unit, 5 * unit, 3 * unit, hw, 50).dtype != DType::F16 ||
-        select_moe_kv_precision(costs, 20 * unit, 7 * unit, 5 * unit, 3 * unit, hw, 50).dtype != DType::F16)
-        throw std::runtime_error("Auto KV precision requires spill and strictly improved expert placement");
+    {
+        // Verify unified KV precision selector chooses Q8_0 when shrinking KV frees
+        // MoE VRAM for materially better expert residency, and keeps F16 when all fit.
+        auto make_cand = [&](DType dt, size_t avail, size_t arena_limit, size_t kv) {
+            UnifiedKvCandidate c;
+            c.dtype = dt;
+            c.kv_bytes = kv;
+            c.fits = kv <= avail;
+            c.reaches_desired_pages = c.fits;
+            if (c.fits) {
+                const auto p = select_moe_placement(costs, std::min(avail - kv, arena_limit), hw, 50);
+                c.moe_step_us = p.candidate_us[p.choice];
+                for (int n : p.gpu_experts) c.moe_resident_experts += n;
+            }
+            c.moe_total_experts = 12;
+            return c;
+        };
+        const std::array<UnifiedKvCandidate, 2> tight = {
+            make_cand(DType::F16, 10 * unit, 12 * unit, 5 * unit),
+            make_cand(DType::Q8_0, 10 * unit, 12 * unit, 3 * unit),
+        };
+        const std::array<UnifiedKvCandidate, 2> roomy = {
+            make_cand(DType::F16, 20 * unit, 12 * unit, 5 * unit),
+            make_cand(DType::Q8_0, 20 * unit, 12 * unit, 3 * unit),
+        };
+        if (tight[select_unified_kv_candidate(tight, hw)].dtype != DType::Q8_0 ||
+            roomy[select_unified_kv_candidate(roomy, hw)].dtype != DType::F16)
+            throw std::runtime_error("Unified KV precision selector must trade KV bits for MoE residency when faster");
+        // Verify AdaptiveDraft works for arbitrary capacity in [2, 7], not only capacity == 7.
+        AdaptiveDraft draft4(std::nullopt, true, 4);
+        AdaptiveDraft draft7(std::nullopt, true, 7);
+        if (!draft4.enabled() || !draft7.enabled())
+            throw std::runtime_error("AdaptiveDraft must enable for capacities in [2, 7]");
+    }
     std::cout << "  [PASS] Per-layer MoE auto-fit budget and candidate scores\n";
     test_decode_heat_placement(hw);
     test_moe_admission();

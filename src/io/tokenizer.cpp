@@ -1455,9 +1455,10 @@ bool BpeTokenizer::load_from_json(const std::string& path, std::string* err) {
         const JsonArray empty_added;
         const auto& added = robj.contains("added_tokens") ? robj.at("added_tokens").as_array() : empty_added;
         const size_t entries = vocab.size() + added.size();
+        const uint64_t max_allowed_id = std::max<uint64_t>(static_cast<uint64_t>(entries) * 2, 1'000'000ULL);
         const auto checked_id = [&](const JsonValue& value) {
             if (!value.is_int() || value.as_int() < 0 || value.as_int() >= INT32_MAX ||
-                static_cast<uint64_t>(value.as_int()) >= entries)
+                static_cast<uint64_t>(value.as_int()) >= max_allowed_id)
                 throw std::runtime_error("Invalid tokenizer token ID");
             return static_cast<int32_t>(value.as_int());
         };
@@ -1796,9 +1797,10 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool add_bos)
             } else if (hf_pipeline_.enabled) {
                 if (unk_id_ >= 0) ids.push_back(unk_id_);
             } else {
+                const int32_t fallback_unk = unk_id_ >= 0 ? unk_id_ : 0;
                 for (const auto& ch : split_utf8_chars(s)) {
                     auto bit = token_to_id_.find(ch);
-                    ids.push_back(bit != token_to_id_.end() ? bit->second : 3);
+                    ids.push_back(bit != token_to_id_.end() ? bit->second : fallback_unk);
                 }
             }
         }

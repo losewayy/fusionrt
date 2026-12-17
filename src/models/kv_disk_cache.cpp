@@ -142,9 +142,12 @@ bool decode(std::span<const uint8_t> data, Header& h) {
     h.checkpoint_bytes = take<uint64_t>(data);
     h.created = take<uint64_t>(data);
     h.last_used = take<uint64_t>(data);
+    constexpr uint32_t kMaxCheckpoints = 64;
     return h.key.model && h.key.runtime && h.tokens && h.tokens <= kMaxTokens &&
         h.pages <= h.tokens && (h.pages != 0) == (h.page_bytes != 0) && h.page_bytes <= kMaxPageBytes &&
-        h.checkpoints <= 2 && h.checkpoint_bytes <= 2*kMaxPayload + 8192 && h.mtp_valid <= h.tokens;
+        h.checkpoints <= kMaxCheckpoints &&
+        h.checkpoint_bytes <= uint64_t{h.checkpoints} * (kMaxPayload + 4096) + 8192 &&
+        h.mtp_valid <= h.tokens;
 }
 
 uint64_t expected_size(const Header& h) {
@@ -170,7 +173,7 @@ std::vector<uint8_t> checkpoint_meta(const KvDiskCache::Checkpoint& c) {
 }
 
 bool valid_checkpoint(const KvDiskCache::Checkpoint& c, uint32_t tokens) {
-    return c.tokens > 0 && c.tokens <= tokens && c.tail_rope.size() <= 256 &&
+    return c.tokens > 0 && c.tokens <= tokens && c.tail_rope.size() <= 4096 &&
         c.ssm <= kMaxPayload && c.logits <= kMaxPayload && c.mtp <= kMaxPayload && c.qsa <= kMaxPayload &&
         c.ssm + c.logits + c.mtp + c.qsa <= kMaxPayload;
 }
@@ -186,7 +189,7 @@ bool decode_checkpoint(const CheckpointHeader& meta, uint32_t tokens, KvDiskCach
     c.mtp = take<uint64_t>(m);
     c.qsa = take<uint64_t>(m);
     tails = take<uint32_t>(m);
-    return pinned <= 1 && tails <= 256 && valid_checkpoint(c, tokens);
+    return pinned <= 1 && tails <= 4096 && valid_checkpoint(c, tokens);
 }
 
 bool sync_file(const std::filesystem::path& file) {
@@ -280,6 +283,7 @@ void KvDiskCache::scan() {
         // Index only the available resume points. The full read still checks
         // the payload and CRC before any cached state can be used.
         uint64_t remaining = h.checkpoint_bytes;
+        entry.endpoints.reserve(h.checkpoints);
         uint32_t i = 0;
         for (; i < h.checkpoints; ++i) {
             CheckpointHeader meta{};
@@ -290,7 +294,7 @@ void KvDiskCache::scan() {
             if (meta.size() + skip_bytes > remaining ||
                 !f.seekg(static_cast<std::streamoff>(skip_bytes), std::ios::cur)) break;
             remaining -= meta.size() + skip_bytes;
-            entry.endpoints[i] = {c.tokens, c.logits};
+            entry.endpoints.push_back({c.tokens, c.logits});
         }
         if (i != h.checkpoints || remaining) continue;
         entries_.push_back(std::move(entry));
@@ -359,7 +363,7 @@ bool KvDiskCache::write_deferred(Key key, std::span<const int32_t> tokens, uint6
         transfer->changed.notify_all();
     };
     try {
-        constexpr size_t limit = size_t{8} << 20;
+        const size_t limit = std::max<size_t>(size_t{16} << 20, static_cast<size_t>(page_bytes) * 4);
         ok = !page_count || source([&](std::span<const uint8_t> bytes) {
             std::unique_lock lock(transfer->mutex);
             transfer->changed.wait(lock, [&] {
@@ -384,7 +388,7 @@ bool KvDiskCache::write_deferred(Key key, std::span<const int32_t> tokens, uint6
 
 bool KvDiskCache::write(Key key, std::span<const int32_t> tokens, uint64_t page_bytes, uint32_t page_count,
     uint32_t mtp_valid, std::span<const Checkpoint> checkpoints, const Pages& pages) {
-    if (!enabled() || tokens.size() < min_tokens_ || tokens.size() > kMaxTokens || checkpoints.size() > 2) return false;
+    if (!enabled() || tokens.size() < min_tokens_ || tokens.size() > kMaxTokens || checkpoints.size() > 64) return false;
     const auto now = epoch_seconds();
     Header h{key, static_cast<uint32_t>(tokens.size()), page_count, static_cast<uint32_t>(checkpoints.size()),
              mtp_valid, page_bytes, 0, now, now};

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <string>
 #include <limits>
 #include <memory>
@@ -139,6 +140,8 @@ bool NvmePageStore::open_backing_file(const std::filesystem::path& dir) {
     if (h != INVALID_HANDLE_VALUE) {
         handle_ = h;
         direct_io_ = false;
+        std::clog << "NvmePageStore: direct I/O unavailable for " << full.string()
+                  << "; falling back to OS-buffered I/O\n";
         return true;
     }
     return false;
@@ -156,6 +159,10 @@ bool NvmePageStore::open_backing_file(const std::filesystem::path& dir) {
     if (fd < 0) {
         fd = open(full.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         direct_io_ = false;
+        if (fd >= 0) {
+            std::clog << "NvmePageStore: O_DIRECT unavailable for " << full.string()
+                      << "; falling back to OS-buffered I/O\n";
+        }
     }
     if (fd < 0) return false;
     (void)unlink(full.c_str());
@@ -294,21 +301,37 @@ bool NvmePageStore::read_pages_aligned(std::span<const int64_t> slots, void* buf
 
 int64_t NvmePageStore::write_page(const void* src, size_t bytes) {
     if (!src || bytes != page_bytes_ || !valid()) return -1;
-    std::unique_ptr<void, decltype(&free_aligned_sector)> bounce(alloc_aligned_sector(aligned_page_bytes_),
-                                                              free_aligned_sector);
-    if (!bounce) return -1;
-    std::memcpy(bounce.get(), src, bytes);
-    std::memset(static_cast<uint8_t*>(bounce.get()) + bytes, 0, aligned_page_bytes_ - bytes);
-    std::vector<int64_t> slots;
-    return write_pages_aligned(bounce.get(), 1, slots) ? slots.front() : -1;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!capacity_locked(1)) return -1;
+    if (!bounce_) bounce_ = alloc_aligned_sector(aligned_page_bytes_);
+    if (!bounce_) return -1;
+    std::memcpy(bounce_, src, bytes);
+    std::memset(static_cast<uint8_t*>(bounce_) + bytes, 0, aligned_page_bytes_ - bytes);
+    int64_t slot = -1;
+    if (!free_slots_.empty()) {
+        slot = free_slots_.back();
+        free_slots_.pop_back();
+    } else {
+        slot = next_slot_++;
+        live_.push_back(0);
+    }
+    if (!transfer(true, bounce_, static_cast<uint64_t>(slot) * aligned_page_bytes_, aligned_page_bytes_)) {
+        free_slots_.push_back(slot);
+        return -1;
+    }
+    live_[static_cast<size_t>(slot)] = 1;
+    ++active_pages_;
+    return slot;
 }
 
 bool NvmePageStore::read_page(int64_t slot, void* dst, size_t bytes) {
     if (!dst || bytes != page_bytes_ || !valid()) return false;
-    std::unique_ptr<void, decltype(&free_aligned_sector)> bounce(alloc_aligned_sector(aligned_page_bytes_),
-                                                              free_aligned_sector);
-    if (!bounce || !read_pages_aligned({&slot, 1}, bounce.get())) return false;
-    std::memcpy(dst, bounce.get(), bytes);
+    std::lock_guard<std::mutex> lk(mu_);
+    if (slot < 0 || slot >= next_slot_ || !live_[static_cast<size_t>(slot)]) return false;
+    if (!bounce_) bounce_ = alloc_aligned_sector(aligned_page_bytes_);
+    if (!bounce_) return false;
+    if (!transfer(false, bounce_, static_cast<uint64_t>(slot) * aligned_page_bytes_, aligned_page_bytes_)) return false;
+    std::memcpy(dst, bounce_, bytes);
     return true;
 }
 

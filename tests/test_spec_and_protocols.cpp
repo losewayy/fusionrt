@@ -127,10 +127,13 @@ static void test_adaptive_draft() {
         throw std::runtime_error("Sampled window must use the preceding round");
     auto_window.fallback();
     for (auto fixed : {auto_window, AdaptiveDraft(false, true, 7), AdaptiveDraft(true, false, 7),
-                       AdaptiveDraft(std::nullopt, false, 7), AdaptiveDraft(true, true, 3)}) {
+                       AdaptiveDraft(std::nullopt, false, 7), AdaptiveDraft(true, true, 1)}) {
         if (fixed.enabled() || fixed.proposals(path, 0.f) != 7)
             throw std::runtime_error("Fixed or resident verification must keep all proposals");
     }
+    AdaptiveDraft smaller_cap(true, true, 3);
+    if (!smaller_cap.enabled())
+        throw std::runtime_error("AdaptiveDraft must enable for capacities in [2, 7]");
 }
 
 void test_sampling_and_benchmark_gates() {

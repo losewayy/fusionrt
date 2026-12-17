@@ -342,9 +342,9 @@ void moe_prefill_and_pcie_limits() {
     const auto split = [&](int experts, double requested) {
         return select_moe_pcie_frac(hw, experts, cold_bytes, requested);
     };
-    require(split(8, 0.) == 0. && split(2, -1.) == 0. &&
+    require(split(8, 0.) == 0. && split(1, -1.) == 0. && split(2, -1.) > 0. &&
             split(8, -1.) > 0. && split(8, -1.) < 1. && split(8, 0.9) <= 0.9,
-            "PCIe split must honor opt-out, ignore narrow routes and keep a valid fraction");
+            "PCIe split must honor opt-out, ignore single-expert routes and keep a valid fraction");
     hw.pcie_h2d_gbps = 0;
     require(split(8, -1.) == 0., "Auto split must not stream without a measured link");
 }
@@ -447,8 +447,8 @@ void unified_cost_planner_tests() {
         pcie5.pcie_h2d_gbps = 56.0;
         pcie5.cpu_q4_gemv_gbps = 40.0;
         const double frac = select_moe_pcie_frac(pcie5, 8, 16 * mib, -1.0);
-        require(frac > 0.30 && frac <= 0.50,
-                "PCIe 5.0 host must exceed legacy 0.15 decode split cap");
+        require(frac > 0.50 && frac <= 0.85,
+                "PCIe 5.0 host must exceed legacy 0.15/0.50 decode split caps");
     }
 
     // 5. Dimensionally-consistent prefill CPU share lowers monotonically on faster PCIe links.
@@ -457,7 +457,7 @@ void unified_cost_planner_tests() {
         CostHardware fast_pcie = hw;
         fast_pcie.pcie_h2d_gbps = 56.0;
         const double s5 = select_moe_prefill_cpu_share(fast_pcie, true, 32);
-        require(s4 > 0.0 && s4 <= 0.5 && s5 > 0.0 && s5 < s4,
+        require(s4 > 0.0 && s4 <= 0.85 && s5 > 0.0 && s5 < s4,
                 "Faster PCIe link must lower CPU prefill share monotonically");
     }
 

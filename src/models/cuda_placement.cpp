@@ -42,19 +42,6 @@ size_t remaining_host_bytes(size_t available, size_t used) {
 
 }  // namespace
 
-HostCacheBudget plan_cuda_host_cache_budget(size_t available, size_t total, size_t resident_weights,
-                                           size_t ram_reserve, size_t pin_headroom, bool readonly_mapped) {
-    constexpr size_t gib = size_t{1} << 30;
-    if (total) available = std::min(available, total);
-    const size_t spare = remaining_host_bytes(remaining_host_bytes(available, resident_weights), ram_reserve);
-    const size_t cache = readonly_mapped ? std::min(spare / 4, 4 * gib) : std::min(spare / 2, 12 * gib);
-    const size_t pins = std::min({cache, spare / 4, pin_headroom});
-    const size_t kv = std::min(cache / 4 * 3, pins);
-    // KV pages must be pinned; recurrent checkpoints can use the remaining
-    // physical RAM even when the process has no page-locking headroom.
-    return {kv, cache - kv, pins - kv};
-}
-
 CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, int override_count,
     const CudaLoadSettings& settings, DType& dtype, bool owns_arena, size_t reclaim_bytes,
     MoePlacement& choice, bool* pack_native, fit_offload::Plan* fit, std::span<size_t> trunk_bytes,
@@ -571,7 +558,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         const size_t row_bytes = static_cast<size_t>(raw.cfg.qwen4exp.ple_head_dim) *
                                  dtype_type_size(raw.cfg.qwen4exp.ple_table_dtype);
         tier3_ssd_bytes = static_cast<size_t>(raw.cfg.qwen4exp.ple_table_rows) * row_bytes;
-        tier3_ram_lru_bytes = std::min<size_t>(raw.cfg.qwen4exp.ngram_ram_budget_bytes, size_t{512} << 20);
+        tier3_ram_lru_bytes = std::min<size_t>(raw.cfg.qwen4exp.ngram_ram_budget_bytes, tier3_ssd_bytes);
     } else if (!raw.cfg.qwen4exp.ngram_table_path.empty()) {
         std::error_code ec;
         const auto sz = std::filesystem::file_size(
@@ -579,7 +566,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
                                                 raw.cfg.qwen4exp.ngram_table_path.end())), ec);
         if (!ec && sz > 0) {
             tier3_ssd_bytes = static_cast<size_t>(sz);
-            tier3_ram_lru_bytes = std::min<size_t>(raw.cfg.qwen4exp.ngram_ram_budget_bytes, size_t{512} << 20);
+            tier3_ram_lru_bytes = std::min<size_t>(raw.cfg.qwen4exp.ngram_ram_budget_bytes, tier3_ssd_bytes);
         }
     }
     const auto& dev_profile = ctx.device_profile();

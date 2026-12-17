@@ -245,17 +245,35 @@ static void test_nvme_blob_roundtrip() {
     const auto root = std::filesystem::temp_directory_path() /
         ("fusionrt-blob-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     constexpr size_t mib = 1 << 20;
+    constexpr size_t page = 64 << 10;
     NvmeBlobStore store(root);
     std::vector<uint8_t> data(5 * mib + 37), actual(data.size());
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>((i * 23 + i / 257) & 255);
     CHECK(!store.write(data, 5 * mib));
     auto blob = store.write(data, 6 * mib);
+    const size_t expected_charge = ((data.size() + page - 1) / page) * page;
     CHECK(blob && blob->size() == data.size() && blob->id() >= 0);
-    CHECK(store.used_bytes() == 6 * mib);
+    CHECK(store.used_bytes() == expected_charge);
     CHECK(blob->read(actual) && actual == data);
+    // Second concurrent blob must share the same backing file (no per-blob handle leak).
+    std::vector<uint8_t> small(12000, 0x7Bu), small_got(small.size());
+    auto blob2 = store.write(small, mib);
+    CHECK(blob2 && blob2->read(small_got) && small_got == small);
+    CHECK(store.used_bytes() == expected_charge + page);
+    size_t backing_files = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(root)) {
+        (void)entry;
+        ++backing_files;
+    }
+#ifdef _WIN32
+    CHECK(backing_files == 1);
+#else
+    CHECK(backing_files == 0);  // POSIX unlinks backing file immediately after open()
+#endif
+    blob2.reset();
     auto lease = blob;
     blob.reset();
-    CHECK(store.used_bytes() == 6 * mib);
+    CHECK(store.used_bytes() == expected_charge);
     lease.reset();
     CHECK(store.used_bytes() == 0 && std::filesystem::is_empty(root));
     std::filesystem::remove(root);

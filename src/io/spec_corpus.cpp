@@ -123,8 +123,8 @@ std::shared_ptr<const SamDraftIndex> load_spec_corpus(std::span<const std::files
         if (error || bytes == 0 || bytes > file_limit || bytes > remaining) continue;
         std::ifstream in(path, std::ios::binary);
         std::string text(static_cast<size_t>(bytes), '\0');
-        remaining -= text.size();
         if (!in.read(text.data(), text.size()) || !plain_text(text)) continue;
+        remaining -= text.size();
         if (text.starts_with("\xef\xbb\xbf")) text.erase(0, 3);
         const auto tokens = tokenizer.encode(text, false);
         const size_t separator_count = result->size() ? 1 : 0;

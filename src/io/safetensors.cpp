@@ -341,7 +341,7 @@ bool SafetensorsFile::load(const std::string& path, std::string* err) {
                 throw std::runtime_error("Invalid safetensors byte range for " + key);
             ranges.push_back({key, e.begin, e.end});
             if (!info.exposed) {
-                if (obj.at("dtype").as_string() == "I64" && !empty && elements <= 4096) {
+                if (obj.at("dtype").as_string() == "I64" && !empty && elements <= (uint64_t{1} << 20)) {
                     std::vector<int64_t> vals(elements);
                     std::memcpy(vals.data(), loaded.mapping_.get() + loaded.data_offset_ + e.begin,
                                 static_cast<size_t>(elements * sizeof(int64_t)));

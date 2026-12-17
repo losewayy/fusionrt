@@ -41,8 +41,8 @@ struct NgramPleConfig {
     uint64_t bucket_count = 0;
     int embed_dim = 0;
     NgramRowFormat format = NgramRowFormat::NF4;
-    size_t ram_budget_bytes = 256ull * 1024 * 1024;  // LRU ceiling, clamped below
-    size_t max_ram_budget_bytes = 512ull * 1024 * 1024;
+    size_t ram_budget_bytes = 256ull * 1024 * 1024;
+    size_t max_ram_budget_bytes = 0;  // 0 = honor caller/placement ram_budget_bytes without artificial cap
     int io_threads = 12;
     float combine_scale = 0.5f;
 };

@@ -36,7 +36,7 @@ public:
         uint32_t page_count = 0, mtp_valid = 0, checkpoint_count = 0;
         uint64_t bytes = 0;
         struct Endpoint { uint32_t tokens; uint64_t logits; };
-        std::array<Endpoint, 2> endpoints{};
+        std::vector<Endpoint> endpoints;
     };
     using Pages = std::function<bool(const std::function<bool(std::span<const uint8_t>)>&)>;
     using ConsumePage = std::function<bool(std::span<const uint8_t>)>;

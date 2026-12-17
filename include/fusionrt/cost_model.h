@@ -81,25 +81,6 @@ struct HostCacheBudget {
     size_t pinned_bytes = 0;  // Pinned ceiling; the remainder falls back to pageable memory.
 };
 
-// Reserve CPU-resident weights plus a system safety cushion of max(4 GiB, 15%
-// total RAM), then spend half of the remainder (capped at 12 GiB) on host cache,
-// split 75/25 between spilled KV and recurrent-state checkpoints. Pinned
-// allocations never exceed 25% of available memory. An explicit --host-kv-mb
-// bypasses this selection entirely. Unknown platforms report zero and disable
-// the adaptive cache.
-inline HostCacheBudget select_host_cache_budget(size_t host_avail, size_t host_total, size_t cpu_weight_bytes) {
-    constexpr size_t gib = size_t{1} << 30;
-    const size_t cushion = std::max(4 * gib, host_total / 100 * 15);
-    const size_t after_weights = host_avail - std::min(host_avail, cpu_weight_bytes);
-    const size_t spare = after_weights - std::min(after_weights, cushion);
-    const size_t cache = std::min(spare / 2, 12 * gib);
-    HostCacheBudget budget;
-    budget.kv_bytes = cache / 4 * 3;
-    budget.checkpoint_bytes = cache - budget.kv_bytes;
-    budget.pinned_bytes = std::min(cache, host_avail / 4);
-    return budget;
-}
-
 struct CostHardware {
     int sm_count = 0;
     double hbm_bw_gbps = 0;
@@ -409,40 +390,6 @@ inline bool moe_cache_move_pays(const CostHardware& hw, size_t expert_bytes, siz
         copies * hw.pcie_latency_us;
     const double miss_us = static_cast<double>(expert_bytes) / (hw.cpu_q4_gemv_gbps * 1000);
     return move_us < expected_future_hits * miss_us;
-}
-
-struct MoeKvPlacement {
-    DType dtype;
-    MoePlacement experts;
-};
-
-inline MoeKvPlacement select_moe_kv_precision(std::span<const MoeLayerCost> layers, size_t available,
-    size_t arena_limit, size_t f16_bytes, size_t q8_bytes, const CostHardware& hw, double dispatch_us,
-    std::span<const MoeLayerHeat> heat, bool balanced) {
-    auto placement = [&](size_t kv) {
-        return select_moe_placement(layers, std::min(available - kv, arena_limit), hw, dispatch_us, heat, balanced);
-    };
-    if (f16_bytes > available) {
-        if (q8_bytes <= available) return {DType::Q8_0, placement(q8_bytes)};
-        return {DType::F16, {}};
-    }
-    auto half = placement(f16_bytes);
-    const auto resident = [](const MoePlacement& p) {
-        return std::accumulate(p.gpu_experts.begin(), p.gpu_experts.end(), 0);
-    };
-    const int total = std::accumulate(layers.begin(), layers.end(), 0,
-        [](int n, const MoeLayerCost& l) { return n + l.experts; });
-    if (resident(half) < total && q8_bytes < f16_bytes) {
-        auto quant = placement(q8_bytes);
-        if (resident(quant) > resident(half) && quant.candidate_us[quant.choice] < half.candidate_us[half.choice])
-            return {DType::Q8_0, std::move(quant)};
-    }
-    return {DType::F16, std::move(half)};
-}
-
-inline MoeKvPlacement select_moe_kv_precision(std::span<const MoeLayerCost> layers, size_t available,
-    size_t arena_limit, size_t f16_bytes, size_t q8_bytes, const CostHardware& hw, double dispatch_us) {
-    return select_moe_kv_precision(layers, available, arena_limit, f16_bytes, q8_bytes, hw, dispatch_us, {}, false);
 }
 
 inline bool use_wide_codec_mmq(DType dtype, int m, int n, const CostHardware& hw) {
@@ -793,9 +740,15 @@ inline int select_decode_splits(const CostHardware& hw, int kv_len, int blocks_p
                                 bool long_paged_f16 = false) {
     using cost_detail::ceil_div;
     if (kv_len <= 0 || blocks_per_split <= 0 || max_splits <= 1) return 1;
-    // T32 can keep more tokens per CTA and needs fewer partials in the merge.
-    // Keep the launch size fixed across the long decode window, bounded by scratch capacity.
-    if (long_paged_f16 && kv_len >= 4096) return std::min(max_splits, 17);
+    // T32 keeps more tokens per CTA and needs fewer partials in the merge.
+    // Scale the fixed split target with SM count (17 splits at 46 SMs) so wider
+    // GPUs saturate long paged-F16 contexts without hurting smaller cards.
+    if (long_paged_f16 && kv_len >= 4096) {
+        const int target = hw.sm_count > 0
+            ? std::max(17, static_cast<int>(ceil_div(int64_t{hw.sm_count} * 3, 8)))
+            : 17;
+        return std::min(max_splits, target);
+    }
     constexpr int page_tokens = 128;
     if (hw.sm_count <= 0) return static_cast<int>(std::min<int64_t>(max_splits, ceil_div(kv_len, page_tokens)));
 
@@ -912,15 +865,15 @@ inline int select_moe_prefill_ubatch(const CostHardware& hw, size_t layer_missin
 // without a hardcoded 15% cap, so PCIe 5.0 hosts utilize their link proportionally.
 inline double select_moe_pcie_frac(const CostHardware& hw, int cold_experts, size_t cold_bytes, double requested) {
     if (requested == 0.0 || !cold_bytes || cold_experts <= 0) return 0.0;
-    if (requested > 0.0) return std::min(requested, 0.5);
-    if (cold_experts < 4 || !(hw.pcie_h2d_gbps > 0) || !(hw.cpu_q4_gemv_gbps > 0)) return 0.0;
+    if (requested > 0.0) return std::min(requested, 1.0);
+    if (cold_experts < 2 || !(hw.pcie_h2d_gbps > 0) || !(hw.cpu_q4_gemv_gbps > 0)) return 0.0;
     const double bytes = static_cast<double>(cold_bytes);
     const double cpu_ns = bytes / hw.cpu_q4_gemv_gbps;
     const double hbm_gbps = hw.hbm_bw_gbps > 0.0 ? hw.hbm_bw_gbps : hw.pcie_h2d_gbps;
     const double gpu_ns_full = bytes / hw.pcie_h2d_gbps + bytes / hbm_gbps;
     const double lat_ns = 2.0 * hw.pcie_latency_us * 1000.0;
     if (cpu_ns <= lat_ns) return 0.0;
-    const double frac = std::clamp((cpu_ns - lat_ns) / (cpu_ns + gpu_ns_full), 0.0, 0.5);
+    const double frac = std::clamp((cpu_ns - lat_ns) / (cpu_ns + gpu_ns_full), 0.0, 0.85);
     const double split_ns = std::max(frac * gpu_ns_full + lat_ns, (1.0 - frac) * cpu_ns);
     return split_ns < cpu_ns ? frac : 0.0;
 }
@@ -946,7 +899,7 @@ inline double select_moe_prefill_cpu_share(const CostHardware& hw, bool nvfp4_na
     // CPU tiles ~8 rows per pass over an expert's weights during prefill.
     const double cpu_passes = std::max(1.0, std::ceil(static_cast<double>(batch) / 8.0));
     const double cpu_eff_gbps = cpu_gbps / cpu_passes;
-    return std::clamp(cpu_eff_gbps / (cpu_eff_gbps + gpu_eff_gbps), 0.0, 0.5);
+    return std::clamp(cpu_eff_gbps / (cpu_eff_gbps + gpu_eff_gbps), 0.0, 0.85);
 }
 
 }  // namespace fusionrt

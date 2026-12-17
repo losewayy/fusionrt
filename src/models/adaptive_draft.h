@@ -13,7 +13,8 @@ namespace fusionrt {
 class AdaptiveDraft {
 public:
     AdaptiveDraft(std::optional<bool> requested, bool partial_offload, int capacity)
-        : enabled_(requested.value_or(partial_offload) && partial_offload && capacity == 7) {}
+        : enabled_(requested.value_or(partial_offload) && partial_offload && capacity >= 2 && capacity <= 7),
+          next_sample_count_(std::clamp(capacity, 1, 7)) {}
 
     static constexpr bool bucket(int width) {
         return width >= 2 && width <= 8 && width % 2 == 0;

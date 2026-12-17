@@ -8,10 +8,11 @@ namespace fusionrt {
 
 MoePrefetchPredictor::MoePrefetchPredictor(std::span<const int> experts, uint64_t model_key)
     : experts_(experts.begin(), experts.end()), edges_(experts.size()), model_key_(model_key) {
-    // Bound memory even for a checkpoint with an unusually large expert count.
-    size_t available_rows = (4u << 20) / sizeof(Row);
-    for (size_t layer = 0; layer < experts.size(); ++layer) {
-        for (size_t edge = 0; edge < 2 && layer + edge + 1 < experts.size(); ++edge) {
+    // Allocate distance-1 edges across all layers before distance-2 edges so
+    // deep layers on large-expert models are never starved of prefetch tables.
+    size_t available_rows = (16u << 20) / sizeof(Row);
+    for (size_t edge = 0; edge < 2; ++edge) {
+        for (size_t layer = 0; layer + edge + 1 < experts.size(); ++layer) {
             const int count = experts[layer];
             const int target = experts[layer + edge + 1];
             if (count <= 0 || target <= 0 || target >= UINT16_MAX ||

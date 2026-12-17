@@ -23,6 +23,7 @@ class MappedReads {
         std::weak_ptr<const uint8_t> mapping;
         size_t size;
         Handle file;
+        bool failed = false;
     };
     // Keep the original staging size. Fewer, longer sequential requests
     // avoid paying the Windows I/O submission cost for every MiB.
@@ -136,7 +137,8 @@ public:
     // Always return a pointer into the caller's slab or nullptr for fallback.
     const uint8_t* fill(std::span<const uint8_t> data, std::span<uint8_t> slab) {
         const auto address = reinterpret_cast<uintptr_t>(data.data());
-        for (const auto& src : sources_) {
+        for (auto& src : sources_) {
+            if (src.failed) continue;
             const auto owner = src.mapping.lock();
             if (!owner) continue;
             const auto base = reinterpret_cast<uintptr_t>(owner.get());
@@ -149,7 +151,7 @@ public:
                 data.size() > (slab.size() - skip) / alignment * alignment - prefix) return nullptr;
             auto* dst = slab.data() + skip;
             if (!read(src.file.get(), offset - prefix, dst, prefix + data.size())) {
-                failed_ = true;
+                src.failed = true;
                 return nullptr;
             }
             return dst + prefix;

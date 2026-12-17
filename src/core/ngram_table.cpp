@@ -229,7 +229,9 @@ NgramPleTable::NgramPleTable(const NgramPleConfig& config) : config_(config) {
     if (config_.embed_dim <= 0) throw std::invalid_argument("NgramPleTable: embed_dim must be > 0");
     if (config_.bucket_count == 0) throw std::invalid_argument("NgramPleTable: bucket_count must be > 0");
     if (!std::isfinite(config_.combine_scale)) throw std::invalid_argument("NgramPleTable: combine_scale is not finite");
-    config_.ram_budget_bytes = std::min(config_.ram_budget_bytes, config_.max_ram_budget_bytes);
+    if (config_.max_ram_budget_bytes > 0) {
+        config_.ram_budget_bytes = std::min(config_.ram_budget_bytes, config_.max_ram_budget_bytes);
+    }
 
     io::SsdPagerConfig pager_config;
     pager_config.path = config_.path;
@@ -339,7 +341,7 @@ Qwen4PleTable::Qwen4PleTable(const Qwen4PleConfig& config) : config_(config) {
     pager_config.data_offset = config_.data_offset;
     pager_config.row_count = config_.row_count;
     pager_config.row_bytes = ngram_row_bytes(config_.format, config_.head_dim);
-    pager_config.ram_budget_bytes = std::min(config_.ram_budget_bytes, size_t{512} << 20);
+    pager_config.ram_budget_bytes = config_.ram_budget_bytes;
     pager_config.io_threads = config_.io_threads;
     pager_config.segments = config_.segments;
     pager_.open(pager_config);
