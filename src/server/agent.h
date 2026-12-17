@@ -81,6 +81,8 @@ struct AgentPrompt {
     std::vector<const Image*> images;
     std::vector<size_t> image_offsets;
     ReasoningTemplate reasoning_template = ReasoningTemplate::generic;
+    bool thinking_enabled = false;
+    bool thinking_opt_in = false;
     int thinking_budget = 0;
     int32_t think_close_id = -1;
     JsonObject reasoning;
@@ -88,6 +90,8 @@ struct AgentPrompt {
 
 const JsonValue& field(const JsonObject& obj, const char* key);
 GenerationParams parse_generation(const JsonObject& obj, const char* limit_key);
+void apply_sampling_defaults(SamplingParams& sampling, const JsonObject& body, const AgentPrompt& prompt,
+                             const ModelSamplingDefaults& model = {});
 int generation_limit(const GenerationParams& params, int context, size_t prompt_len);
 AgentRequest parse_request(const JsonObject& obj, Protocol protocol, bool allow_images = false);
 JsonObject reasoning_capabilities(const BpeTokenizer& tokenizer);

@@ -446,11 +446,9 @@ GenerationParams parse_generation(const JsonObject& obj, const char* limit_key) 
         throw std::invalid_argument("Only n=1 is supported");
     if (boolean(obj, "logprobs")) throw std::invalid_argument("logprobs is unsupported");
     if (!field(obj, "top_logprobs").is_null()) throw std::invalid_argument("top_logprobs is unsupported");
-    for (const char* key : {"presence_penalty", "frequency_penalty"}) {
-        const auto& value = field(obj, key);
-        if (!value.is_null() && (!value.is_number() || value.as_double() != 0.0))
-            throw std::invalid_argument(std::string(key) + " is unsupported");
-    }
+    const auto& frequency = field(obj, "frequency_penalty");
+    if (!frequency.is_null() && (!frequency.is_number() || frequency.as_double() != 0.0))
+        throw std::invalid_argument("frequency_penalty is unsupported");
     const auto& bias = field(obj, "logit_bias");
     if (!bias.is_null() && !object(bias, "logit_bias").empty())
         throw std::invalid_argument("logit_bias is unsupported");
@@ -464,7 +462,11 @@ GenerationParams parse_generation(const JsonObject& obj, const char* limit_key) 
     number("temperature", params.sampling.temperature);
     number("top_p", params.sampling.top_p);
     number("min_p", params.sampling.min_p);
-    number("repeat_penalty", params.sampling.repeat_penalty);
+    number("presence_penalty", params.sampling.presence_penalty);
+    if (params.sampling.presence_penalty < -2 || params.sampling.presence_penalty > 2)
+        throw std::invalid_argument("presence_penalty must be between -2 and 2");
+    number(field(obj, "repeat_penalty").is_null() ? "repetition_penalty" : "repeat_penalty",
+           params.sampling.repeat_penalty);
     if (params.sampling.repeat_penalty < 1.0f) throw std::invalid_argument("repeat_penalty must be at least 1");
     params.sampling.top_k = static_cast<int>(integer(obj, "top_k", params.sampling.top_k, std::numeric_limits<int>::max()));
     params.sampling.seed = static_cast<uint64_t>(integer(obj, "seed", params.sampling.seed, INT64_MAX));

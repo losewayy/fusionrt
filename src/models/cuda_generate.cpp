@@ -278,7 +278,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     const bool stochastic = options.sampling.temperature > 0;
     const bool gpu_topk = !greedy && !json &&
         options.sampling.temperature > 0.0f &&
-        options.sampling.repeat_penalty == 1.0f &&
+        options.sampling.repeat_penalty == 1.0f && options.sampling.presence_penalty == 0.0f &&
         options.sampling.top_k > 0 &&
         options.sampling.top_k <= cuda_ops::kTopKMax;
     if (use_graph) {

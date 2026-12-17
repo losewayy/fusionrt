@@ -1885,7 +1885,7 @@ void test_review_input_validation() {
     const auto request = JsonValue::parse(R"({"model":"gpt-4o","n":1,"logprobs":false,"top_logprobs":null,"presence_penalty":0,"frequency_penalty":0,"logit_bias":{},"messages":[{"role":"user","content":"test"}]})").as_object();
     (void)agent::parse_request(request, Protocol::chat);
     for (const auto& [key, value] : JsonObject{{"n", 2}, {"logprobs", true}, {"top_logprobs", 0},
-                                              {"presence_penalty", 0.5}, {"frequency_penalty", -0.5},
+                                              {"presence_penalty", 2.5}, {"frequency_penalty", -0.5},
                                               {"logit_bias", JsonObject{{"42", 1}}}}) {
         auto unsupported = request;
         unsupported[key] = value;

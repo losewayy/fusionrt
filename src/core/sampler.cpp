@@ -14,6 +14,7 @@ namespace fusionrt {
 
 void SamplingParams::validate() const {
     if (!std::isfinite(temperature) || top_k < 0 ||
+        !std::isfinite(presence_penalty) || presence_penalty < -2 || presence_penalty > 2 ||
         !std::isfinite(top_p) || top_p <= 0 || top_p > 1 ||
         !std::isfinite(min_p) || min_p < 0 || min_p > 1 ||
         !std::isfinite(repeat_penalty) || repeat_penalty <= 0 || repeat_last_n < 0) {
@@ -62,11 +63,20 @@ static Sampler::Distribution sampling_weights(const float* logits, int vocab_siz
         repeats.insert(recent_tokens.end() - count, recent_tokens.end());
     }
 
+    std::vector<unsigned char> seen;
+    if (params.presence_penalty != 0 && recent_tokens.size() > params.prompt_tokens) {
+        seen.resize(vocab_size);
+        for (size_t i = params.prompt_tokens; i < recent_tokens.size(); ++i) {
+            const int id = recent_tokens[i];
+            if (id >= 0 && id < vocab_size) seen[id] = 1;
+        }
+    }
     Sampler::Distribution candidates;
     candidates.reserve(vocab_size);
     for (int32_t id = 0; id < vocab_size; ++id) {
         double score = logits[id];
         if (std::isnan(score) || score == -std::numeric_limits<double>::infinity()) continue;
+        if (!seen.empty() && seen[id]) score -= params.presence_penalty;
         if (repeats.contains(id)) {
             score = score < 0 ? score * params.repeat_penalty : score / params.repeat_penalty;
         }

@@ -2,6 +2,7 @@
 
 #include "fusionrt/gguf.h"
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -17,6 +18,13 @@ struct ChatMessage {
 
 enum class ChatFormat { plain, chatml, llama, turn };
 enum class ChatTemplateKind { generic, qwen35, qwen4, gemma4 };
+
+// Only explicitly supplied metadata; missing fields must not override engine defaults.
+struct ModelSamplingDefaults {
+    std::optional<float> temperature, top_p, min_p, repeat_penalty, presence_penalty;
+    std::optional<int> top_k, repeat_last_n;
+    std::string architecture, name;
+};
 
 class BpeTokenizer {
 public:
@@ -42,6 +50,7 @@ public:
         return eos_id_ == other.eos_id_ && id_to_token_ == other.id_to_token_ &&
                gpt2_byte_bpe_ == other.gpt2_byte_bpe_ && sentencepiece_ == other.sentencepiece_;
     }
+    const ModelSamplingDefaults& sampling_defaults() const { return sampling_defaults_; }
     ChatFormat chat_format() const;
     ChatTemplateKind chat_template_kind() const;
     std::string_view chat_template() const { return chat_template_; }
@@ -87,6 +96,7 @@ private:
     std::unordered_map<std::string, int> merge_ranks_;
     std::vector<AddedToken> added_tokens_;
     std::unordered_map<int32_t, size_t> hf_added_index_;
+    ModelSamplingDefaults sampling_defaults_;
     HfPipeline hf_pipeline_;
     std::string chat_template_;
     std::string pretokenizer_;

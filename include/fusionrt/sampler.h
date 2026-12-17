@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <array>
 #include <random>
@@ -22,7 +23,10 @@ struct SamplingParams {
     int repeat_last_n = 64;
     uint64_t seed = 42;
 
-    bool greedy() const { return temperature <= 0.0f && repeat_penalty <= 1.0f; }
+    float presence_penalty = 0.0f;
+    std::size_t prompt_tokens = 0;  // Presence counts only tokens from this completion.
+
+    bool greedy() const { return temperature <= 0.0f && repeat_penalty <= 1.0f && presence_penalty == 0.0f; }
     void validate() const;
 };
 

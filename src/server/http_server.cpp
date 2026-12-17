@@ -270,6 +270,7 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
     bool connected = true;
     auto opts = speculation.for_inputs(embeds);
     opts.sampling = params.sampling;
+    opts.sampling.prompt_tokens = prompt.size();
     opts.reuse_prefix = true;
     opts.json_constraint = constraint;
     opts.cancel = &cancelled;
@@ -532,9 +533,10 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         const int context = backend.active_max_context ? backend.active_max_context() : backend.max_context;
         const auto active_spec = backend.active_speculation ? backend.active_speculation() : speculation;
         if (protocol) {
-            const auto input = agent::parse_request(obj, *protocol, vision);
-            parsed = JsonValue{};
+            auto input = agent::parse_request(obj, *protocol, vision);
             const auto rendered = agent::render_prompt(input, tokenizer, preset_images);
+            agent::apply_sampling_defaults(input.generation.sampling, obj, rendered, tokenizer.sampling_defaults());
+            parsed = JsonValue{};
             if (backend.diffusion_block && rendered.thinking_budget > 0)
                 throw std::invalid_argument("Explicit thinking budgets are unavailable with block diffusion");
             turn.configure(rendered.images.empty() || active_spec.supports_images() ? active_spec.mode() : "none", rendered.reasoning);
@@ -564,7 +566,8 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         } else {
             const auto& text = agent::field(obj, "prompt");
             if (!text.is_string()) throw std::invalid_argument("prompt must be a string");
-            const auto params = agent::parse_generation(obj, "max_tokens");
+            auto params = agent::parse_generation(obj, "max_tokens");
+            agent::apply_sampling_defaults(params.sampling, obj, {}, tokenizer.sampling_defaults());
             turn.configure(preset_images.empty() || active_spec.supports_images() ? active_spec.mode() : "none");
             if (!preset_images.empty()) turn.vision();
             ServePrompt prompt;

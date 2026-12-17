@@ -2,6 +2,7 @@
 #include "fusionrt/json.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
@@ -1150,6 +1151,30 @@ std::string read_sibling_text(const std::filesystem::path& file) {
     return buffer.str();
 }
 
+// Normalize the two formats at load time. Reject invalid optional fields individually.
+template<class Read>
+ModelSamplingDefaults read_sampling_defaults(Read read) {
+    ModelSamplingDefaults d;
+    const auto temperature = read("temperature", "temp");
+    if (temperature >= 0 && temperature <= std::numeric_limits<float>::max())
+        d.temperature = static_cast<float>(temperature);
+    const auto top_p = read("top_p", "top_p");
+    if (top_p > 0 && top_p <= 1 && static_cast<float>(top_p) > 0) d.top_p = static_cast<float>(top_p);
+    const auto min_p = read("min_p", "min_p");
+    if (min_p >= 0 && min_p <= 1) d.min_p = static_cast<float>(min_p);
+    const auto repeat = read("repetition_penalty", "penalty_repeat");
+    if (repeat >= 1 && repeat <= std::numeric_limits<float>::max()) d.repeat_penalty = static_cast<float>(repeat);
+    const auto presence = read("presence_penalty", "penalty_present");
+    if (presence >= -2 && presence <= 2) d.presence_penalty = static_cast<float>(presence);
+    const auto integer = [](double v) -> std::optional<int> {
+        if (v >= 0 && v <= std::numeric_limits<int>::max() && v == std::floor(v)) return static_cast<int>(v);
+        return std::nullopt;
+    };
+    d.top_k = integer(read("top_k", "top_k"));
+    d.repeat_last_n = integer(read("repeat_last_n", "penalty_last_n"));
+    return d;
+}
+
 JsonObject read_metadata(const std::filesystem::path& file) {
     try {
         const auto text = read_sibling_text(file);
@@ -1313,6 +1338,7 @@ std::string chat_date() {
 }  // namespace
 
 void BpeTokenizer::init_byte_fallback(int vocab_size) {
+    sampling_defaults_ = {};
     id_to_token_.clear();
     token_to_id_.clear();
     merge_ranks_.clear();
@@ -1360,6 +1386,13 @@ bool BpeTokenizer::load_from_gguf(const GgufFile& gguf) {
     hf_pipeline_ = {};
     chat_template_ = gguf.get_string("tokenizer.chat_template", gguf.get_string("tokenizer.chat_template.default"));
     pretokenizer_ = gguf.get_string("tokenizer.ggml.pre");
+    sampling_defaults_ = read_sampling_defaults([&](const char*, const char* suffix) {
+        const auto key = std::string("general.sampling.") + suffix;
+        const auto real = gguf.get_float(key, std::numeric_limits<double>::quiet_NaN());
+        return std::isnan(real) ? static_cast<double>(gguf.get_int(key, INT64_MIN)) : real;
+    });
+    sampling_defaults_.architecture = gguf.get_string("general.architecture");
+    sampling_defaults_.name = gguf.get_string("general.name");
     token_types_ = gguf.get_int_array("tokenizer.ggml.token_type");
     token_scores_ = gguf.get_float_array("tokenizer.ggml.scores");
     for (size_t i = 0; i < id_to_token_.size(); ++i) {
@@ -1469,6 +1502,19 @@ bool BpeTokenizer::load_from_json(const std::string& path, std::string* err) {
         const auto root_gc = read_metadata(model_dir / "generation_config.json");
         const auto local_gc = compat ? read_metadata(dir / "generation_config.json") : JsonObject{};
         const auto model_config = read_metadata(model_dir / "config.json");
+        const auto generation = [&](const char* key) -> const JsonValue& {
+            const auto& root = field(root_gc, key);
+            return root.is_null() ? field(local_gc, key) : root;
+        };
+        loaded.sampling_defaults_ = read_sampling_defaults([&](const char* key, const char*) {
+            return generation(key).as_double(std::numeric_limits<double>::quiet_NaN());
+        });
+        auto& defaults = loaded.sampling_defaults_;
+        defaults.architecture = json_text(field(model_config, "model_type"));
+        if (const auto* sample = std::get_if<bool>(&generation("do_sample").val)) {
+            if (!*sample) defaults.temperature = 0.f;
+            else if (!defaults.temperature) defaults.temperature = 1.f;
+        }
         const auto tc = [&](const char* key) -> const JsonValue& {
             const auto it = local_tc.find(key);
             return it != local_tc.end() ? it->second : field(root_tc, key);

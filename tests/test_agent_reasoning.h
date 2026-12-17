@@ -41,6 +41,39 @@ inline void test_native_reasoning() {
         return parse_request(body, Protocol::chat);
     };
     const auto qwen4 = reasoning_tokenizer("qwen4", "<|im_start|>assistant\n<think>");
+    {
+        const auto off = render_prompt(chat("off"), qwen4);
+        const auto explicit_body = JsonValue::parse(R"({"temperature":0,"top_k":7,"presence_penalty":0})").as_object();
+        auto overrides = parse_generation(explicit_body, "max_tokens").sampling;
+        apply_sampling_defaults(overrides, explicit_body, off);
+        check(overrides.greedy() && overrides.top_k == 7 && overrides.top_p == 0.8f,
+              "explicit zero and partial sampling overrides survive");
+        SamplingParams penalty;
+        apply_sampling_defaults(penalty, {}, off);
+        penalty.temperature = 0;
+        penalty.prompt_tokens = 1;
+        const float scores[] = {1.f, 2.f};
+        std::mt19937_64 rng(42);
+        check(Sampler::sample(scores, 2, {0, 1}, penalty, rng) == 0,
+              "presence penalty applies to generated tokens only");
+    }
+    {
+        ModelSamplingDefaults metadata;
+        metadata.temperature = 0.8f;
+        metadata.top_k = 64;
+        metadata.min_p = 0.f;
+        SamplingParams params;
+        apply_sampling_defaults(params, {}, {}, metadata);
+        check(params.top_k == 64 && params.temperature == 0.8f && params.min_p == 0.f,
+              "model sampling metadata is independent of the chat template");
+        metadata.architecture = "qwen3";
+        metadata.temperature.reset();
+        AgentPrompt q3;
+        q3.reasoning_template = ReasoningTemplate::qwen3;
+        q3.thinking_enabled = true;
+        apply_sampling_defaults(params, {}, q3, metadata);
+        check(params.temperature == 0.6f, "Qwen3 can generate its own opening tag");
+    }
     const auto capabilities = reasoning_capabilities(qwen4);
     check(capabilities.at("mode").as_string() == "effort" &&
           capabilities.at("efforts").dump(0) == R"(["off","low","high","xhigh"])" &&
@@ -53,6 +86,12 @@ inline void test_native_reasoning() {
         const auto prompt = render_prompt(req, qwen4);
         const auto system = std::string("<|im_start|>system\nReasoning effort is set to ") + actual + ".<|im_end|>\n";
         const bool enabled = std::string_view(actual) != "off";
+        auto sampling = req.generation.sampling;
+        apply_sampling_defaults(sampling, {}, prompt);
+        check(sampling.temperature == (enabled ? 1.f : 0.7f) && sampling.top_k == 20 &&
+              sampling.top_p == (enabled ? 0.95f : 0.8f) && sampling.min_p == 0.f &&
+              sampling.presence_penalty == (enabled ? 0.f : 1.5f) && sampling.repeat_penalty == 1.f,
+              "Qwen4 sampling follows effective thinking mode");
         check(req.generation.reasoning_effort == input && prompt.reasoning.at("effective_effort").as_string() == actual &&
               prompt.open_thought == enabled && prompt.thinking_budget == 0 && prompt.system_prefix_chars == system.size() &&
               prompt.text == system + "<|im_start|>user\nQ<|im_end|>\n<|im_start|>assistant\n<think>" +

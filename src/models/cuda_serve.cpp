@@ -61,6 +61,7 @@ struct ServeTurn : GenerationBatchItem {
     bool gpu_topk() const {
         const auto& p = options.sampling;
         return !greedy() && !options.json_constraint && p.temperature > 0.0f && p.repeat_penalty == 1.0f &&
+               p.presence_penalty == 0.0f &&
                p.top_k > 0 && p.top_k <= cuda_ops::kTopKMax;
     }
     int32_t sample_cpu(float* row, int vocab) {
@@ -193,6 +194,7 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
             stats.prefilled_tokens = stats.prompt_tokens - turn.pos;
             if (turn.progress.enabled()) turn.progress.start(turn.pos);
             if (turn.graph && (json || opts.sampling.temperature > 0.f || opts.sampling.repeat_penalty != 1.f ||
+                               opts.sampling.presence_penalty != 0.f ||
                                (!executor_->can_use_cuda_graph() && !executor_->supports_split_cuda_graph() &&
                                 !executor_->has_graph_prefix(true)))) {
                 if (opts.warn_on_graph_fallback) std::clog << "--graph requested, using eager decoding for this request\n";
