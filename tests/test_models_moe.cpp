@@ -1337,10 +1337,63 @@ void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
         }
         GenerationOptions sampling_options;
         sampling_options.sampling.temperature = 0.7f;
-        sampling_options.warn_on_graph_fallback = true;
-        (void)m.generate_cuda(ctx, {1, 10, 20}, 4, true, true, &graph_stats, false, 0, -1, sampling_options);
-        if (graph_stats.used_cuda_graph) throw std::runtime_error("Stochastic decoding must fall back to eager");
-        std::cout << "  [PASS/CHECK] CUDA Graph 4-layer Hybrid 3:1 token parity exact match\n";
+        sampling_options.sampling.top_k = 20;
+        sampling_options.sampling.presence_penalty = 1.5f;
+        sampling_options.sampling.seed = 123;
+        auto stoch_eager = m.generate_cuda(ctx, {1, 10, 20}, 6, true, false, nullptr, false, 0, -1, sampling_options);
+        auto stoch_graph = m.generate_cuda(ctx, {1, 10, 20}, 6, true, true, &graph_stats, false, 0, -1, sampling_options);
+        if (stoch_eager != stoch_graph || !graph_stats.used_cuda_graph) {
+            throw std::runtime_error("Stochastic CUDA Graph decoding diverged from eager or failed to replay graph");
+        }
+        // Verify batched GPU Top-K with presence_mask + per-row extra_seen_ids matches CPU Sampler::distribution.
+        {
+            constexpr int kRows = 4, kVocab = 5000, kK = 20;
+            std::vector<float> h_logits(static_cast<size_t>(kRows) * kVocab);
+            for (int r = 0; r < kRows; ++r) {
+                for (int v = 0; v < kVocab; ++v) {
+                    h_logits[static_cast<size_t>(r) * kVocab + v] =
+                        std::sin(0.13f * (v + 1) + 1.7f * r) * 4.0f + ((v % 97 == r) ? 3.5f : 0.0f);
+                }
+            }
+            std::vector<uint8_t> h_mask(kVocab, 0);
+            h_mask[0] = 1; h_mask[97] = 1; h_mask[194] = 1;
+            const std::vector<int32_t> h_extra = {1, 98, 195};
+            auto& arena = ctx.scratch_arena();
+            auto rw = arena.scoped_rewind();
+            auto* d_logits = static_cast<float*>(arena.alloc(h_logits.size() * sizeof(float)));
+            auto* d_mask = static_cast<uint8_t*>(arena.alloc(h_mask.size()));
+            auto* d_extra = static_cast<int32_t*>(arena.alloc(h_extra.size() * sizeof(int32_t)));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice, ctx.stream()));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_mask, h_mask.data(), h_mask.size(), cudaMemcpyHostToDevice, ctx.stream()));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_extra, h_extra.data(), h_extra.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ctx.stream()));
+            auto* d_vals = static_cast<float*>(arena.alloc(static_cast<size_t>(kRows) * kK * sizeof(float)));
+            auto* d_ids = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(kRows) * kK * sizeof(int32_t)));
+            void* scratch = arena.alloc(cuda_ops::topk_batch_scratch_bytes(kRows, kK));
+            cuda_ops::topk_batch_f32(d_logits, kRows, kVocab, kK, d_vals, d_ids,
+                                     ctx.stream(), scratch, d_mask, 1.5f, d_extra);
+            std::vector<float> got_vals(static_cast<size_t>(kRows) * kK);
+            std::vector<int32_t> got_ids(static_cast<size_t>(kRows) * kK);
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(got_vals.data(), d_vals, got_vals.size() * sizeof(float), cudaMemcpyDeviceToHost, ctx.stream()));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(got_ids.data(), d_ids, got_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, ctx.stream()));
+            ctx.synchronize();
+            SamplingParams sp;
+            sp.temperature = 0.8f; sp.top_k = kK; sp.top_p = 0.95f; sp.min_p = 0.0f;
+            sp.presence_penalty = 1.5f; sp.prompt_tokens = 1;
+            std::vector<int32_t> recent = {999, 0, 97, 194};
+            for (int r = 0; r < kRows; ++r) {
+                if (r > 0) recent.push_back(h_extra[static_cast<size_t>(r - 1)]);
+                const auto ref = Sampler::distribution(h_logits.data() + static_cast<size_t>(r) * kVocab, kVocab, recent, sp);
+                const auto got = Sampler::distribution_topk(
+                    std::span<const float>(got_vals).subspan(static_cast<size_t>(r) * kK, kK),
+                    std::span<const int32_t>(got_ids).subspan(static_cast<size_t>(r) * kK, kK), sp);
+                if (ref.size() != got.size()) throw std::runtime_error("Batched GPU Top-K presence_penalty size mismatch");
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    if (ref[i].second != got[i].second || std::abs(ref[i].first - got[i].first) > 1e-5)
+                        throw std::runtime_error("Batched GPU Top-K presence_penalty distribution mismatch");
+                }
+            }
+        }
+        std::cout << "  [PASS/CHECK] CUDA Graph 4-layer Hybrid 3:1 + stochastic Top-K/presence_penalty parity exact match\n";
     }
 
     // 5a-2. Sparse MoE CUDA Graph vs Eager parity

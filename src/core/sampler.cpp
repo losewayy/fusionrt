@@ -130,6 +130,27 @@ int32_t Sampler::sample(const float* logits, int vocab_size, const std::vector<i
     return draw_required ? draw(weights, rng) : weights.front().second;
 }
 
+Sampler::Distribution Sampler::distribution_topk(std::span<const float> scores, std::span<const int32_t> ids,
+                                                 const SamplingParams& params) {
+    if (scores.size() != ids.size() || scores.empty()) {
+        throw std::invalid_argument("Sampling requires matching nonempty candidate scores and ids");
+    }
+    Distribution candidates;
+    candidates.reserve(scores.size());
+    for (size_t i = 0; i < scores.size(); ++i) {
+        if (ids[i] < 0) continue;
+        double score = scores[i];
+        if (std::isnan(score) || score == -std::numeric_limits<double>::infinity()) continue;
+        candidates.emplace_back(score, ids[i]);
+    }
+    bool draw_required = false;
+    auto weights = finalize_candidates(std::move(candidates), params, draw_required);
+    const double mass = std::accumulate(weights.begin(), weights.end(), 0.0,
+        [](double sum, const auto& candidate) { return sum + candidate.first; });
+    for (auto& candidate : weights) candidate.first /= mass;
+    return weights;
+}
+
 int32_t Sampler::sample_topk(std::span<const float> scores, std::span<const int32_t> ids,
                              const SamplingParams& params, std::mt19937_64& rng) {
     if (scores.size() != ids.size() || scores.empty()) {

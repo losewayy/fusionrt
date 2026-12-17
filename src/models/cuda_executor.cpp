@@ -1288,7 +1288,7 @@ bool launch_cuda_spec_graph(cudaStream_t stream, CudaSpecGraphEntry& entry, Cuda
 bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& input, int pos, bool use_fused,
                                std::vector<float>& logits, std::vector<int32_t>& argmax, bool greedy,
                                 bool retain_last_logits, Verify* capture, const Tensor* caller_logits, DraftProvider* draft,
-                                bool adaptive_draft) {
+                                bool adaptive_draft, const VerifyTopK* topk) {
     const int rows = static_cast<int>(input.size());
     if (input.empty() || (capture && (input.size() > static_cast<size_t>(capture->batch_limit) ||
         capture->batch_limit > MtpDepthController::max_depth + 1 || (capture->sam_target && rows < 2))))
@@ -1428,6 +1428,22 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
     if (greedy) {
         argmax.resize(rows);
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(argmax.data(), ids.ptr(), rows * sizeof(int32_t),
+                                            cudaMemcpyDeviceToHost, ctx.stream()));
+    } else if (topk && topk->k > 0 && topk->k <= cuda_ops::kTopKMax && topk->values && topk->indices) {
+        const int k = std::min(vocab, topk->k);
+        const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(k);
+        auto topk_rewind = arena.scoped_rewind();
+        auto* out_vals = static_cast<float*>(arena.alloc(total * sizeof(float)));
+        auto* out_ids = static_cast<int32_t*>(arena.alloc(total * sizeof(int32_t)));
+        void* scratch = vocab > 4096 ? arena.alloc(cuda_ops::topk_batch_scratch_bytes(rows, k)) : nullptr;
+        const int32_t* extra_seen = (rows > 1 && topk->presence_penalty != 0.0f) ? (ids.ptr<int32_t>() + 1) : nullptr;
+        cuda_ops::topk_batch_f32(batch_logits.ptr<float>(), rows, vocab, k, out_vals, out_ids,
+                                 ctx.stream(), scratch, topk->presence_mask, topk->presence_penalty, extra_seen);
+        topk->values->resize(total);
+        topk->indices->resize(total);
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(topk->values->data(), out_vals, total * sizeof(float),
+                                            cudaMemcpyDeviceToHost, ctx.stream()));
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(topk->indices->data(), out_ids, total * sizeof(int32_t),
                                             cudaMemcpyDeviceToHost, ctx.stream()));
     } else {
         logits.resize(static_cast<size_t>(rows) * vocab);
@@ -1826,15 +1842,16 @@ void CudaExecutor::enqueue_argmax(CudaContext& ctx, const Tensor& row, Tensor& i
 }
 
 int32_t CudaExecutor::sample_topk_gpu(CudaContext& ctx, const SamplingParams& params, std::mt19937_64& rng,
-                                    const Tensor* row) {
+                                    const Tensor* row, const uint8_t* presence_mask) {
     const int vocab_size = weights_.config().vocab_size;
     const int k = std::min(vocab_size, params.top_k);
     auto& arena = ctx.scratch_arena();
     auto rewind = arena.scoped_rewind();
     auto* out_values = static_cast<float*>(arena.alloc(static_cast<size_t>(k) * sizeof(float)));
     auto* out_indices = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(k) * sizeof(int32_t)));
-    void* scratch = vocab_size > 4096 ? arena.alloc(cuda_ops::kTopKScratchBytes) : nullptr;
-    cuda_ops::topk_f32((row ? *row : work_.logits).ptr<float>(), vocab_size, k, out_values, out_indices, ctx.stream(), scratch);
+    void* scratch = vocab_size > 4096 ? arena.alloc(cuda_ops::topk_batch_scratch_bytes(1, k)) : nullptr;
+    cuda_ops::topk_batch_f32((row ? *row : work_.logits).ptr<float>(), 1, vocab_size, k, out_values, out_indices,
+                             ctx.stream(), scratch, presence_mask, params.presence_penalty, nullptr);
     std::array<float, cuda_ops::kTopKMax> scores{};
     std::array<int32_t, cuda_ops::kTopKMax> ids{};
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(scores.data(), out_values, static_cast<size_t>(k) * sizeof(float),

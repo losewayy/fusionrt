@@ -70,7 +70,8 @@ public:
     size_t inspect_scratch(CudaContext&);
     int32_t download_argmax(CudaContext&);
     int32_t sample_gpu(CudaContext&);
-    int32_t sample_topk_gpu(CudaContext&, const SamplingParams&, std::mt19937_64&, const Tensor* row = nullptr);
+    int32_t sample_topk_gpu(CudaContext&, const SamplingParams&, std::mt19937_64&, const Tensor* row = nullptr,
+                            const uint8_t* presence_mask = nullptr);
     void enqueue_argmax(CudaContext&, const Tensor& row, Tensor& id);
     void set_token(CudaContext&, const int32_t*);
     int64_t token_history_capacity() const { return work_.token_ids.shape[0]; }
@@ -102,10 +103,17 @@ public:
     int sam_verify_batch_limit(CudaContext&, int cap) const;
     Tensor allocate_verify_logits(CudaContext&, int rows) const;
     void retain_verified_logits(CudaContext&, const Tensor&, int kept_rows);
+    struct VerifyTopK {
+        int k = 0;
+        float presence_penalty = 0.0f;
+        const uint8_t* presence_mask = nullptr;
+        std::vector<float>* values = nullptr;
+        std::vector<int32_t>* indices = nullptr;
+    };
     bool verify_cuda(CudaContext&, const std::vector<int32_t>&, int pos, bool fused,
                      std::vector<float>&, std::vector<int32_t>&, bool greedy, bool retain_last_logits,
                      Verify* = nullptr, const Tensor* caller_logits = nullptr, DraftProvider* draft = nullptr,
-                     bool adaptive_draft = false);
+                     bool adaptive_draft = false, const VerifyTopK* topk = nullptr);
     // ReplaySSM: verify left the recurrent state untouched; fold the accepted prefix.
     bool replay_records_active(const Verify&) const;
     void fold_verified_recurrence(CudaContext&, const Verify&, int columns);

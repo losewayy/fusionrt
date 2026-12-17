@@ -1,5 +1,6 @@
 #include "fusionrt/models.h"
 #include "cuda_executor.h"
+#include "cuda_presence_mask.h"
 #include "cuda_prefill_progress.h"
 #include "multimodal_positions.h"
 #include "fusionrt/cuda_kernels.h"
@@ -36,6 +37,7 @@ struct ServeTurn : GenerationBatchItem {
     std::mt19937_64 rng;
     JsonGrammarState grammar;
     CudaExecutor::Request<CudaExecutor::Decode> decode{nullptr, nullptr};
+    CudaPresenceMask presence_mask;
     std::optional<size_t> slot;
     std::optional<std::vector<CudaPrefixImage>> images;
     int pos = 0;
@@ -61,7 +63,6 @@ struct ServeTurn : GenerationBatchItem {
     bool gpu_topk() const {
         const auto& p = options.sampling;
         return !greedy() && !options.json_constraint && p.temperature > 0.0f && p.repeat_penalty == 1.0f &&
-               p.presence_penalty == 0.0f &&
                p.top_k > 0 && p.top_k <= cuda_ops::kTopKMax;
     }
     int32_t sample_cpu(float* row, int vocab) {
@@ -110,6 +111,7 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
                     }
                 }
                 sessions_->release_lease(*turn->slot, keep);
+                turn->presence_mask.release();
             }
             delete turn;
         });
@@ -147,6 +149,7 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
                 }
                 ctx.synchronize();
                 sessions_->release_lease(*turn.slot, keep);
+                turn.presence_mask.release();
                 turn.slot.reset();
             }
             turn.done = true;
@@ -159,6 +162,7 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
         const auto emit = [&](int32_t token) {
             if (turn.cancelled()) return finish(true);
             turn.tokens.push_back(token);
+            turn.presence_mask.mark(ctx, token);
             ++stats.generated_tokens;
             if (turn.in_thought) {
                 if (token == opts.think_close_id) turn.in_thought = false;
@@ -180,6 +184,9 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
             turn.slot = sessions_->try_lease(stats.prompt_tokens + turn.max_new_tokens,
                 turn.reuse() ? std::span<const int32_t>(turn.tokens) : std::span<const int32_t>{}, *turn.images);
             if (!turn.slot) return Progress::waiting;
+            if (turn.gpu_topk() && opts.sampling.presence_penalty != 0.0f) {
+                turn.presence_mask.init(ctx, cfg_.vocab_size, true);
+            }
             sessions_->adjust_elasticity(ctx);
             sessions_->promote_cuda_expert_slabs(ctx, stats.prompt_tokens + turn.max_new_tokens, weights_->borrowable_experts());
             if (turn.reuse()) {
@@ -193,8 +200,7 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
             } else sessions_->reset_kv_and_state(ctx);
             stats.prefilled_tokens = stats.prompt_tokens - turn.pos;
             if (turn.progress.enabled()) turn.progress.start(turn.pos);
-            if (turn.graph && (json || opts.sampling.temperature > 0.f || opts.sampling.repeat_penalty != 1.f ||
-                               opts.sampling.presence_penalty != 0.f ||
+            if (turn.graph && (json ||
                                (!executor_->can_use_cuda_graph() && !executor_->supports_split_cuda_graph() &&
                                 !executor_->has_graph_prefix(true)))) {
                 if (opts.warn_on_graph_fallback) std::clog << "--graph requested, using eager decoding for this request\n";
@@ -274,7 +280,7 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
         ++turn.pos;
         const auto next = turn.should_force_think_close() ? opts.think_close_id
             : greedy ? executor_->download_argmax(ctx) : turn.gpu_topk()
-            ? executor_->sample_topk_gpu(ctx, opts.sampling, turn.rng) : [&] {
+            ? executor_->sample_topk_gpu(ctx, opts.sampling, turn.rng, nullptr, turn.presence_mask.device_ptr()) : [&] {
                 auto row = ctx.download(executor_->logits());
                 return turn.sample_cpu(row.data<float>(), cfg_.vocab_size);
             }();
@@ -349,7 +355,7 @@ void FusionModel::serve_cuda_decode_batch(CudaContext& ctx, std::span<Generation
                 const int32_t greedy_tok = turn.greedy() ? greedy_ids[next++] : -1;
                 const auto token = turn.should_force_think_close() ? turn.options.think_close_id
                     : turn.greedy() ? greedy_tok : turn.gpu_topk()
-                    ? executor_->sample_topk_gpu(ctx, turn.options.sampling, turn.rng, &row) : [&] {
+                    ? executor_->sample_topk_gpu(ctx, turn.options.sampling, turn.rng, &row, turn.presence_mask.device_ptr()) : [&] {
                         auto host = ctx.download(row);
                         return turn.sample_cpu(host.data<float>(), cfg_.vocab_size);
                     }();

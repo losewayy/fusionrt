@@ -163,8 +163,19 @@ void argmax_probability_f32(const float* x, int n, const int32_t* idx, float* pr
 inline constexpr int kTopKMax = 256;
 inline constexpr int kTopKParts = 64;
 inline constexpr size_t kTopKScratchBytes = kTopKParts * kTopKMax * (sizeof(float) + sizeof(int32_t));
+inline constexpr size_t topk_batch_scratch_bytes(int rows, int k) {
+    return static_cast<size_t>(rows) * static_cast<size_t>(kTopKParts) * static_cast<size_t>(k) *
+           (sizeof(float) + sizeof(int32_t));
+}
 void topk_f32(const float* x, int n, int k, float* out_values, int32_t* out_indices,
               cudaStream_t stream, void* scratch = nullptr);
+// Batched GPU Top-K across `rows` rows of length `n` with optional fused
+// completion presence_penalty mask (`presence_mask[id] != 0`) and up to
+// `rows - 1` speculative prefix tokens (`extra_seen_ids[0..row-1]`).
+void topk_batch_f32(const float* x, int rows, int n, int k, float* out_values, int32_t* out_indices,
+                    cudaStream_t stream, void* scratch = nullptr,
+                    const uint8_t* presence_mask = nullptr, float presence_penalty = 0.0f,
+                    const int32_t* extra_seen_ids = nullptr);
 
 // GPU embedding lookup supporting F32, F16, BF16, Q8_0, Q4_0 tables -> F32 [M, hidden]
 void blockwise_hadamard_f32(const float* x, const int8_t* signs, float* out, int rows, int cols,
