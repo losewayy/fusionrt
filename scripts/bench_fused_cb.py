@@ -82,9 +82,10 @@ def run_arm(args, arm, repetition, bodies):
         cmd.extend(["--kv-vram-mb", str(args.kv_vram_mb)])
     if args.graph != "auto":
         cmd.append("--graph" if args.graph == "on" else "--no-graph")
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     with log_path.open("wb") as log:
         runner = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                  creationflags=subprocess.CREATE_NO_WINDOW)
+                                  creationflags=creationflags)
         try:
             health = await_server(port, runner, args.timeout)
             if (health.get("scheduler_slots") != slots or health.get("continuous_batching") != (slots > 1) or
@@ -97,7 +98,11 @@ def run_arm(args, arm, repetition, bodies):
         finally:
             if runner.poll() is None:
                 runner.terminate()
-            runner.wait(timeout=20)
+                try:
+                    runner.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    runner.kill()
+                    runner.wait(timeout=10)
     log_text = log_path.read_text(encoding="utf-8", errors="replace")
     fused_rows = sum(map(int, re.findall(r"\bfused_decode_steps=(\d+)", log_text)))
     tokens = sum(row["completion_tokens"] for row in rows)
@@ -117,9 +122,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--confirm-gpu-lease", action="store_true")
     parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--exe", type=Path, default=ROOT / "build-fused-cb/fusionrt.exe")
+    exe_ext = ".exe" if os.name == "nt" else ""
+    parser.add_argument("--exe", type=Path, default=ROOT / f"build-fused-cb/fusionrt{exe_ext}")
     parser.add_argument("--out", type=Path, default=ROOT / "build-fused-cb/ab")
-    parser.add_argument("--kv-dtype", choices=("f16", "q8_0", "k8v4", "bf16", "fp8", "k4v4", "f32"), default="f16")
+    parser.add_argument("--kv-dtype", choices=("auto", "f16", "q8_0", "k8v4", "bf16", "fp8", "k4v4", "nvfp4", "tq3", "f32"), default="f16")
     parser.add_argument("--max-seq", type=int, default=4096)
     parser.add_argument("--kv-vram-mb", type=int)
     parser.add_argument("--max-tokens", type=int, default=256)
@@ -132,8 +138,6 @@ def main():
     args = parser.parse_args()
     if not args.confirm_gpu_lease:
         parser.error("do not run until the GPU lease is granted; then pass --confirm-gpu-lease")
-    if os.name != "nt":
-        parser.error("this script requires Windows CREATE_NO_WINDOW")
     if min(args.max_tokens, args.repetitions, args.max_seq, args.timeout) <= 0:
         parser.error("token, context, repeat and timeout limits must be positive")
     if not args.model.exists() or not args.exe.is_file():
@@ -149,9 +153,10 @@ def main():
     bodies = [{"messages": [{"role": "user", "content": prompt}], "temperature": 0,
                "max_tokens": args.max_tokens, "stream": False} for prompt in prompts]
     if args.check_kernels:
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         with (args.out / "cuda-correctness.log").open("wb") as log:
-            subprocess.run([str(args.exe.with_name("fusionrt_fused_decode_tests.exe"))], check=True,
-                           creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL,
+            subprocess.run([str(args.exe.with_name(f"fusionrt_fused_decode_tests{exe_ext}"))], check=True,
+                           creationflags=creationflags, stdin=subprocess.DEVNULL,
                            stdout=log, stderr=subprocess.STDOUT, timeout=args.timeout)
     all_runs = []
     mismatches = []

@@ -374,8 +374,9 @@ def bench_pytorch_4layer_decode(arch: str, hidden: int = 512, n_layers: int = 4,
     return times[len(times) // 2]
 
 
-def run_cmd(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+def run_cmd(cmd: list[str], cwd: Path | None = None, timeout: int = 600) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          check=False, timeout=timeout)
 
 
 def parse_output_ids(stdout: str) -> list[int]:
@@ -453,8 +454,9 @@ def main() -> int:
             print(f"   [{label}] GGUF token parity vs PyTorch FP64: EXACT MATCH ({got_ids})")
 
         # llama.cpp side-by-side parity & timing when llama-completion / llama-bench are available
-        llama_comp = (args.llama_bin / "llama-completion.exe") if args.llama_bin else shutil.which("llama-completion")
-        llama_bench = (args.llama_bin / "llama-bench.exe") if args.llama_bin else shutil.which("llama-bench")
+        exe_ext = ".exe" if os.name == "nt" else ""
+        llama_comp = (args.llama_bin / f"llama-completion{exe_ext}") if args.llama_bin else shutil.which("llama-completion")
+        llama_bench = (args.llama_bin / f"llama-bench{exe_ext}") if args.llama_bin else shutil.which("llama-bench")
         if llama_comp and Path(llama_comp).exists():
             lr = run_cmd([str(llama_comp), "-m", str(gguf_path), "-p", prompt, "-n", "6",
                           "--temp", "0", "--top-k", "1", "--repeat-penalty", "1.0", "--no-display-prompt"])

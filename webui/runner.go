@@ -225,7 +225,7 @@ func workerPort() (int, error) {
 }
 
 func (r *Runner) watch(worker *child, record launchRecord, model Model) {
-	client := &http.Client{Timeout: 750 * time.Millisecond, Transport: &http.Transport{DisableKeepAlives: true}}
+	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
 	ticker := time.NewTicker(350 * time.Millisecond)
 	defer ticker.Stop()
 	timer := time.NewTimer(15 * time.Minute)
@@ -347,8 +347,8 @@ func (b *logBuffer) Write(p []byte) (int, error) {
 			b.lines = append(b.lines, strings.ToValidUTF8(line, "�"))
 		}
 	}
-	if len(b.lines) > 100 {
-		b.lines = slices.Clone(b.lines[len(b.lines)-100:])
+	if len(b.lines) > 2000 {
+		b.lines = slices.Clone(b.lines[len(b.lines)-2000:])
 	}
 	return len(p), nil
 }

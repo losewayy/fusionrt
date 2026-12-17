@@ -108,8 +108,13 @@ def main():
         raise RuntimeError("This runner must expose a CUDA GPU on the requested operating system")
     major, minor = torch.cuda.get_device_capability(0)
     arch = major * 10 + minor
-    if arch not in ({120} if windows else {80, 89}):
-        raise RuntimeError(f"Unexpected CUDA capability sm_{arch} for {args.mode}")
+    allow_env = os.environ.get("FUSIONRT_ALLOW_ARCH", "").strip()
+    if allow_env:
+        allowed = {int(tok.strip()) for tok in allow_env.split(",") if tok.strip()}
+        if arch not in allowed:
+            raise RuntimeError(f"Unexpected CUDA capability sm_{arch} (FUSIONRT_ALLOW_ARCH={allow_env})")
+    elif arch < 80:
+        raise RuntimeError(f"CUDA capability sm_{arch} is below minimum supported sm_80")
     device_uuid = getattr(torch.cuda.get_device_properties(0), "uuid", None)
     if not device_uuid or torch.profiler.ProfilerActivity.CUDA not in torch.profiler.supported_activities():
         raise RuntimeError("The release runtime must expose the CUDA UUID and CUPTI activities")

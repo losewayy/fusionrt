@@ -25,7 +25,7 @@ func (r *Runner) preflight(parent context.Context, record launchRecord) (json.Ra
 		return nil, err
 	}
 
-	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 120*time.Second)
 	defer cancel()
 	var output bytes.Buffer
 	var log logBuffer

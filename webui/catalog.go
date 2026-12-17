@@ -41,11 +41,14 @@ func (c LaunchConfig) validate() error {
 	if c.Backend != "cuda" && c.Backend != "vulkan" {
 		return errors.New("unknown inference backend")
 	}
-	if c.Context < 128 || c.Context > 1048576 || c.Slots < 1 || c.Slots > 32 {
+	if c.Context < 128 || c.Context > 1048576 || c.Slots < 1 || c.Slots > 256 {
 		return errors.New("context or slot count is outside the supported launcher range")
 	}
-	if !slices.Contains([]string{"auto", "f32", "f16", "bf16", "fp8", "q8_0", "k8v4", "k4v4"}, c.KV) {
+	if !slices.Contains([]string{"auto", "f32", "f16", "bf16", "fp8", "q8_0", "k8v4", "k4v4", "nvfp4", "tq3"}, c.KV) {
 		return errors.New("unknown KV cache format")
+	}
+	if c.Backend == "vulkan" && (c.KV == "nvfp4" || c.KV == "tq3") {
+		return errors.New("nvfp4 and tq3 KV cache formats require CUDA")
 	}
 	for _, setting := range []string{c.Fit, c.Graph, c.MTP} {
 		if !slices.Contains([]string{"auto", "on", "off"}, setting) {
@@ -57,9 +60,6 @@ func (c LaunchConfig) validate() error {
 	}
 	if c.Backend == "vulkan" && (c.Fit != "auto" || c.Graph != "auto" || c.KVVRAM != 0 || c.HostKV != 0) {
 		return errors.New("weight streaming, CUDA Graph and KV memory limits require CUDA")
-	}
-	if c.Fit == "on" && c.Graph == "on" {
-		return errors.New("forced CUDA Graph and weight streaming cannot be combined")
 	}
 	if c.MTP == "on" && c.Slots > 1 {
 		return errors.New("forced native MTP requires one slot")

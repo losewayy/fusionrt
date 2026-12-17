@@ -391,7 +391,7 @@ func routes(r *Runner, assets fs.FS, host, origin string, quit func()) http.Hand
 			proxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, err error) {
 				fail(w, http.StatusBadGateway, errors.New("the inference worker disconnected"))
 			}
-			req.Body = http.MaxBytesReader(w, req.Body, 16<<20)
+			req.Body = http.MaxBytesReader(w, req.Body, 64<<20)
 			proxy.ServeHTTP(w, req)
 		})
 	}

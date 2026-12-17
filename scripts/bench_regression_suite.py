@@ -43,7 +43,7 @@ def discover_models(root: Path) -> dict[str, str | None]:
     }
 
 
-def run_cmd(cmd: list[str], timeout: int = 600) -> tuple[int, str, str, float]:
+def run_cmd(cmd: list[str], timeout: int | None = 600) -> tuple[int, str, str, float]:
     t0 = time.perf_counter()
     proc = subprocess.run(
         cmd,
@@ -52,7 +52,7 @@ def run_cmd(cmd: list[str], timeout: int = 600) -> tuple[int, str, str, float]:
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
+        timeout=timeout if (timeout and timeout > 0) else None,
     )
     return proc.returncode, proc.stdout, proc.stderr, time.perf_counter() - t0
 
@@ -208,10 +208,11 @@ def summarize_bench_real(payload: dict) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True, help="Path to fusionrt executable")
-    ap.add_argument("--models-root", default=r"D:\Models")
-    ap.add_argument("--dflash2", default=None, help="Explicit path to DFlash2 checkpoint")
+    ap.add_argument("--models-root", default=os.environ.get("FUSIONRT_MODELS_DIR", r"D:\Models"))
+    ap.add_argument("--dflash2", default=os.environ.get("FUSIONRT_DFLASH2_DIR"), help="Explicit path to DFlash2 checkpoint")
     ap.add_argument("--filter", default=None, help="Regex filter on case names")
     ap.add_argument("--quick", action="store_true", help="Short smoke matrix (skip 28K/64K long prefill)")
+    ap.add_argument("--timeout", type=int, default=600, help="Per-case subprocess timeout in seconds (0 = none)")
     ap.add_argument("--output", default=None, help="Write JSON results to path")
     ap.add_argument("--compare", default=None, help="Compare against baseline JSON and fail on >max-drop regression")
     ap.add_argument("--max-drop-pct", type=float, default=5.0)
@@ -231,7 +232,7 @@ def main() -> int:
     for case in cases:
         cmd = [args.bin] + case["args"]
         print(f"==> {case['name']}", flush=True)
-        rc, out, err, wall = run_cmd(cmd)
+        rc, out, err, wall = run_cmd(cmd, timeout=args.timeout)
         if rc != 0:
             print(f"  [FAIL] rc={rc} wall={wall:.1f}s\n{err[-800:]}", file=sys.stderr)
             results["cases"][case["name"]] = {"error": err[-800:], "rc": rc, "wall_s": round(wall, 2)}
