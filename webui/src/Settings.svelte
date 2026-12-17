@@ -1,16 +1,18 @@
 <script lang="ts">
   import { ArrowLeft, Copy as CopyIcon, FolderOpen, Plus, RefreshCw } from '@lucide/svelte'
-  import type { Copy, Locale } from './i18n'
+  import Appearance from './Appearance.svelte'
+  import type { Language } from './language.svelte'
+  import type { Copy } from './i18n'
   import type { Library } from './runtime'
 
   type PathKind = 'model' | 'directory' | 'profile'
   type Theme = 'light' | 'dark'
 
   let {
-    t, locale = $bindable(), theme = $bindable(), library, busy, back, browse, path, scan, copy, quit,
+    t, language = $bindable(), theme = $bindable(), library, busy, back, browse, path, scan, copy, quit,
   }: {
     t: Copy
-    locale: Locale
+    language: Language
     theme: Theme
     library?: Library
     busy: boolean
@@ -46,18 +48,7 @@
         <ArrowLeft size={14} />{t.backToConsole}
       </button>
     </div>
-    <div class="settings-grid grid grid-cols-1 sm:grid-cols-2 gap-3">
-      <label>{t.language}
-        <select class="field-control" aria-label={t.language} bind:value={locale}>
-          <option value="zh-CN">简体中文</option><option value="en">English</option>
-        </select>
-      </label>
-      <label>{t.theme}
-        <select class="field-control" aria-label={t.theme} bind:value={theme}>
-          <option value="light">{t.light}</option><option value="dark">{t.dark}</option>
-        </select>
-      </label>
-    </div>
+    <Appearance {t} bind:language bind:theme />
   </div>
 
   <div class="surface-card rounded-xl p-4 sm:p-5 space-y-3">

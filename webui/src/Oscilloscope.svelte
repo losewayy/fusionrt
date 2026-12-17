@@ -1,7 +1,7 @@
 <script lang="ts">
   import { duration, fixed, grouped, speed, type Point } from './telemetry'
 
-  let { points, label, empty }: { points: Point[]; label: string; empty: string } = $props()
+  let { points, label, empty, average }: { average?: number; points: Point[]; label: string; empty: string } = $props()
   const id = $props.id()
   let width = $state(0)
   let height = $state(0)
@@ -15,7 +15,7 @@
   const span = $derived(Math.max(1, last - first))
   const ticks = $derived(width >= 420 ? 4 : 2)
   const ceiling = $derived.by(() => {
-    const max = Math.max(1, ...points.map((point) => point.rate)) * 1.05
+    const max = Math.max(1, average ?? 0, ...points.map((point) => point.rate)) * 1.05
     const step = 10 ** (Math.floor(Math.log10(max)) - 1)
     return Math.ceil(max / step) * step
   })
@@ -72,6 +72,10 @@
         {#if plot.length > 1}
           <path d={line + 'L' + right + ',' + bottom + 'L' + left + ',' + bottom + 'Z'} fill={'url(#' + id + ')'} />
           <path d={line} fill="none" stroke="var(--trace-color)" stroke-width="1.8" />
+        {/if}
+        {#if average != null && plot.length > 1}
+          {@const baseline = bottom - average * (bottom - top) / ceiling}
+          <line x1={left} x2={right} y1={baseline} y2={baseline} stroke="var(--trace-color)" stroke-opacity=".55" stroke-dasharray="5 4" />
         {/if}
         {#if nearest}
           {#if cursor !== undefined}

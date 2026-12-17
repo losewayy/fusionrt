@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte'
   import { ChevronDown } from '@lucide/svelte'
   import Oscilloscope from './Oscilloscope.svelte'
   import type { Copy } from './i18n'
@@ -14,6 +15,15 @@
     copy: (value: string) => void
   } = $props()
 
+  let table: HTMLTableElement
+  export async function reveal(id: number) {
+    if (!visible.some(row => row.id === id)) filter = 'all'
+    expanded = id
+    await tick()
+    const trigger = table?.querySelector<HTMLButtonElement>('button[aria-expanded="true"]')
+    trigger?.focus({ preventScroll: true })
+    trigger?.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })
+  }
   let expanded = $state<number>()
   let filter = $state<'all' | 'prefill' | 'decode'>('all')
   const visible = $derived(rows.filter((row) => {
@@ -22,16 +32,14 @@
     const decode = row.decode_ms ?? 0
     return prefill + decode > 0 && (prefill > decode ? filter === 'prefill' : filter === 'decode')
   }))
-  const rates = $derived(rows.filter((row) => row.phase === 'completed').flatMap((row) => row.decode_tok_s ?? []))
-  const average = $derived(rates.length ? rates.reduce((a, b) => a + b, 0) / rates.length : undefined)
+  const rates = $derived(visible.filter((row) => row.phase === 'completed').flatMap((row) => row.decode_tok_s ?? []))
   const peak = $derived(rates.length ? Math.max(...rates) : undefined)
 </script>
 
 {#if rows.length}
   <div class="report px-4 sm:px-6 py-2 flex items-center flex-wrap justify-between gap-2">
     <div class="flex items-center flex-wrap gap-4">
-      <span>{t.meanDecode} <b>{speed(average)}</b> tok/s</span>
-      <span>{t.scopePeak} <b>{speed(peak)}</b> tok/s</span>
+      <span>{t.bestGeneration} <b>{speed(peak)}</b> tok/s</span>
     </div>
     <select class="btn-instrument px-2 py-1 rounded-md" aria-label={t.workload} bind:value={filter}>
       <option value="all">{t.filterAll}</option>
@@ -41,7 +49,7 @@
   </div>
 {/if}
 <div class="ledger">
-  <table aria-label={t.traceLedger}>
+  <table bind:this={table} aria-label={t.traceLedger}>
     <thead>
       <tr>
         <th>{t.traceId}</th>
@@ -164,6 +172,7 @@
   b, dd, .trace-row button { color: var(--ink-primary); font-weight: 550; }
   .trace-row { position: relative; }
   .trace-row button::after { position: absolute; content: ''; inset: 0; }
+  .trace-row td:nth-child(6) b { color:var(--accent); }
   .prefill { color: var(--signal-blue); }
   .phase { font-family: var(--font-sans); }
   tr[data-phase="completed"] .phase { color: var(--signal-green); }

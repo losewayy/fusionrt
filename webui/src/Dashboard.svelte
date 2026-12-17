@@ -1,12 +1,22 @@
 <script lang="ts">
+  import { applyTheme } from './theme'
   import { onMount } from 'svelte'
-  import { Copy, Moon, Sun } from '@lucide/svelte'
+  import { Copy, Moon, Sun, Settings, X } from '@lucide/svelte'
   import Telemetry from './Telemetry.svelte'
   import { copy } from './i18n'
   import { liveHealth, type Health } from './runtime'
   import { currentRequest, emptyFeed, subscribeTelemetry } from './telemetry'
 
-  const t = copy['zh-CN']
+  import { createLanguage } from './language.svelte'
+  import Appearance from './Appearance.svelte'
+
+  const languageKey = 'fusionrt-dashboard-language'
+  function savedLanguage() {
+    try { return localStorage.getItem(languageKey) } catch { return null }
+  }
+  const language = createLanguage(savedLanguage())
+  const t = $derived(copy[language.locale])
+  let settings: HTMLDialogElement
   const themeKey = 'fusionrt-dashboard-theme'
   function initialTheme() {
     try {
@@ -16,7 +26,7 @@
     return matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
   }
 
-  let theme = $state(initialTheme())
+  let theme = $state<'dark' | 'light'>(initialTheme())
   let health = $state.raw<Health>()
   let feed = $state.raw(emptyFeed())
   let notice = $state('')
@@ -32,8 +42,9 @@
   })
 
   $effect(() => {
-    document.documentElement.dataset.theme = theme
-    document.documentElement.lang = 'zh-CN'
+    applyTheme(theme)
+    document.documentElement.lang = language.locale
+    try { localStorage.setItem(languageKey, language.preference) } catch { /* optional */ }
     document.title = 'FusionRT'
     try { localStorage.setItem(themeKey, theme) } catch { /* optional */ }
   })
@@ -108,14 +119,27 @@
     </div>
     <div class="flex items-center gap-2">
       <button type="button" class="btn-instrument h-8 px-3 rounded-md flex items-center gap-2 text-xs" title={api}
-        aria-label={t.copyApi} onclick={() => copyValue(api)}><Copy size={14} strokeWidth={1.5} />复制 API</button>
+        aria-label={t.copyApi} onclick={() => copyValue(api)}><Copy size={14} strokeWidth={1.5} /><span class="hidden sm:inline">{t.copy} API</span></button>
       <button type="button" class="btn-instrument w-8 h-8 rounded-md flex items-center justify-center"
+        aria-haspopup="dialog" title={t.settings} aria-label={t.settings} onclick={() => settings.showModal()}>
+        <Settings size={16} strokeWidth={1.5} />
+      </button>
+      <button type="button" class="theme-toggle btn-instrument w-8 h-8 rounded-md flex items-center justify-center"
         title={t.themeHint} aria-label={t.themeHint} onclick={() => (theme = theme === 'dark' ? 'light' : 'dark')}>
         {#if theme === 'dark'}<Sun size={16} strokeWidth={1.5} />{:else}<Moon size={16} strokeWidth={1.5} />{/if}
       </button>
     </div>
   </div>
 </header>
+
+<dialog bind:this={settings} aria-labelledby="appearance-title" class="surface-card rounded-xl p-5">
+  <div class="flex items-center justify-between gap-3 mb-5">
+    <h2 id="appearance-title" class="font-semibold">{t.appearance}</h2>
+    <button type="button" class="btn-instrument w-8 h-8 rounded-md flex items-center justify-center"
+      aria-label={t.closeSettings} onclick={() => settings.close()}><X size={16} /></button>
+  </div>
+  <Appearance {t} bind:language={language.preference} bind:theme />
+</dialog>
 
 <main class="max-w-[1440px] mx-auto px-4 sm:px-6 py-4 sm:py-6">
   <Telemetry {t} {feed} {health} copy={copyValue} />
@@ -139,6 +163,8 @@
     --font-mono: "JetBrains Mono Variable", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", monospace;
     font-family: var(--font-sans);
   }
+  dialog { margin:auto; width:min(480px, 94vw); color:var(--ink-primary); background:var(--bg-surface); }
+  dialog::backdrop { background:rgb(0 0 0 / .42); }
   .instrument-line {
     display: grid;
     grid-template-columns: auto auto minmax(0, 1fr) auto;

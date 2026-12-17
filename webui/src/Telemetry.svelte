@@ -1,5 +1,6 @@
 <script lang="ts">
-  import type { Snippet } from 'svelte'
+  import { tick, type Snippet } from 'svelte'
+  import Overview from './Overview.svelte'
   import Oscilloscope from './Oscilloscope.svelte'
   import EngineMetrics from './EngineMetrics.svelte'
   import RequestHistory from './RequestHistory.svelte'
@@ -23,6 +24,13 @@
     copy: (value: string) => void
   } = $props()
 
+  let ledger = $state<ReturnType<typeof RequestHistory>>()
+  async function inspect(id: number) {
+    panel = 'requests'
+    await tick()
+    await ledger?.reveal(id)
+  }
+
   let selection = $state<{ instance: string; id: number }>()
   const active = $derived((selection?.instance === feed.instance && feed.active.find((item) => item.id === selection?.id))
     || currentRequest(feed.active))
@@ -36,6 +44,9 @@
   const trace = $derived(row && feed.curves.get(row.id))
   const prefill = $derived(points(trace?.prefill, row?.prefill_ms, row?.prefill_tok_s, row?.prefill_partial))
   const decode = $derived(points(trace?.decode, row?.decode_ms, row?.decode_tok_s))
+  const previous = $derived(active && feed.recent[0] ? feed.curves.get(feed.recent[0].id) : undefined)
+  const runningMean = $derived(active && active.decode_ms && active.generated_tokens > 1
+    ? (active.generated_tokens - 1) * 1000 / active.decode_ms : undefined)
   const cache = $derived(ratio(row?.cached_tokens, row?.prompt_tokens))
   const routeHit = $derived(ratio(row?.vram_hit_routes, row?.total_expert_routes))
   const accepted = $derived(ratio(row?.spec_accepted, row?.spec_proposed))
@@ -61,6 +72,7 @@
 }} />
 
 <section class="monitor space-y-4" aria-label={t.telemetry}>
+  <Overview {t} {inspect} rows={feed.recent} />
   <div class="surface-card rounded-xl">
     <div class="request-bar flex flex-wrap items-center justify-between gap-2 hairline-b px-4 sm:px-6">
       <div class="flex flex-wrap items-center gap-3">
@@ -110,8 +122,27 @@
             <span class="font-mono-num">{row?.prefill_partial ? '≈' : ''}{Math.floor(progress * 100)}%</span>
           {/if}
         </div>
-        <Oscilloscope points={prefill} label={t.kpiPrefill}
-          empty={fresh === 0 ? t.cacheOnly : active ? t.waitingSample : row ? t.noSamples : ''} />
+        <div class="trace">
+          {#if prefill.length < 2 && cache != null && fresh != null && (row?.phase === 'decode' || row?.phase === 'completed')}
+            <div class="breakdown">
+              <div class="split">
+                <span>{t.channelHit}<b>{percent(cache)}</b></span>
+                <span>{t.freshInput}<b>{percent(1 - cache)}</b></span>
+              </div>
+              <div class="meter"><div style:width={percent(cache)}></div></div>
+              <div class="split font-mono-num">
+                <span>{grouped(row.cached_tokens)} tok</span>
+                <span>{grouped(fresh)} tok</span>
+              </div>
+            </div>
+          {:else if !prefill.length && previous?.prefill.length && fresh !== 0}
+            <div class="prior" inert><Oscilloscope points={previous.prefill} label={t.priorTrace} empty="" /></div>
+            <span class="caption">{t.priorTrace} #{feed.recent[0].id}</span>
+          {:else}
+            <Oscilloscope points={prefill} label={t.kpiPrefill}
+              empty={fresh === 0 ? t.cacheOnly : active ? t.waitingSample : row ? t.noSamples : ''} />
+          {/if}
+        </div>
       </section>
 
       <section class="channel decode" aria-label={t.kpiDecode}>
@@ -121,6 +152,9 @@
         </div>
         <div class="rate font-mono-num" class:pending={row?.decode_tok_s == null}>
           <strong>{speed(row?.decode_tok_s)}</strong><span>tok/s</span>
+          {#if active}
+            <span class="running">{t.currentMean}<b>{speed(runningMean)}</b></span>
+          {/if}
         </div>
         <div class="progress-line">
           <span>{t.outputCount}</span>
@@ -131,7 +165,14 @@
             <span class="ml-auto font-mono-num">{(1000 / row.decode_tok_s).toFixed(1)} ms/tok</span>
           {/if}
         </div>
-        <Oscilloscope points={decode} label={t.kpiDecode} empty={active ? t.waitingSample : row ? t.noSamples : ''} />
+        <div class="trace">
+          {#if !decode.length && previous?.decode.length }
+            <div class="prior" inert><Oscilloscope points={previous.decode} label={t.priorTrace} empty="" /></div>
+            <span class="caption">{t.priorTrace} #{feed.recent[0].id}</span>
+          {:else}
+            <Oscilloscope points={decode} average={runningMean ?? (row?.phase === 'completed' ? row.decode_tok_s : undefined)} label={t.kpiDecode} empty={active ? t.waitingSample : row ? t.noSamples : ''} />
+          {/if}
+        </div>
       </section>
     </div>
 
@@ -139,15 +180,11 @@
       <div><dt>{t.queueTime}</dt><dd>{duration(row?.queue_ms)}</dd></div>
       <div><dt>{t.firstToken}</dt><dd>{duration(row?.first_token_ms)}</dd></div>
       <div><dt>{t.inputTokens}</dt><dd>{grouped(row?.prompt_tokens)}</dd></div>
-      <div>
-        <dt>{t.channelHit}</dt>
-        <dd>{grouped(row?.cached_tokens)}{#if cache !== undefined}<span>({percent(cache)})</span>{/if}</dd>
-      </div>
-      {#if row?.reasoning?.effective_effort}
-        <div><dt>{t.reasoningEffort}</dt><dd>{effortLabel(t, row.reasoning.effective_effort)}</dd></div>
-      {/if}
-      {#if accepted !== undefined}<div><dt>{t.specAcceptRate}</dt><dd>{percent(accepted)}</dd></div>{/if}
-      {#if routeHit !== undefined}<div><dt>{t.routeHit}</dt><dd>{percent(routeHit)}</dd></div>{/if}
+      <div><dt>{t.cached}</dt><dd>{grouped(row?.cached_tokens)}</dd></div>
+      <div><dt>{t.channelHit}</dt><dd>{percent(cache)}</dd></div>
+      <div><dt>{t.reasoningEffort}</dt><dd>{row?.reasoning?.effective_effort ? effortLabel(t, row.reasoning.effective_effort) : '--'}</dd></div>
+      <div><dt>{t.specAcceptRate}</dt><dd>{percent(accepted)}</dd></div>
+      <div><dt>{t.routeHit}</dt><dd>{percent(routeHit)}</dd></div>
     </dl>
   </div>
 
@@ -169,7 +206,7 @@
     </div>
     {#if panel === 'requests'}
       {#key feed.instance}
-        <RequestHistory {t} rows={feed.recent} curves={feed.curves} {openPlayground} {copy} />
+        <RequestHistory bind:this={ledger} {t} rows={feed.recent} curves={feed.curves} {openPlayground} {copy} />
       {/key}
     {:else if panel === 'engine'}
       <EngineMetrics {t} {health} {row} />
@@ -180,31 +217,58 @@
 </section>
 
 <style>
-  .monitor { font-size: 12px; font-variant-numeric: tabular-nums; }
-  .muted, .channel-head, .summary dt, .progress-line, .rate span, .summary dd span { color: var(--ink-secondary); }
+  .monitor { container-type:inline-size; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .muted, .channel-head, .summary dt, .progress-line, .rate span { color: var(--ink-secondary); }
   b { font-weight: 550; color: var(--ink-primary); }
   .request-bar { min-height: 56px; padding-block: 8px; }
   .phase { display: flex; align-items: center; gap: 8px; color: var(--ink-secondary); }
+  .phase[data-phase="decode"], .phase[data-phase="prefill"] {
+    background:var(--accent-soft); color:var(--accent); padding:3px 10px; border-radius:20px;
+  }
+  .phase[data-phase="prefill"] { background:color-mix(in srgb,var(--signal-blue) 12%,transparent); color:var(--signal-blue); }
+  .phase .pulse-dot { background:currentColor; box-shadow:none; }
   .phase[data-phase="completed"] { color: var(--signal-green); }
   .phase[data-phase="failed"] { color: var(--danger); }
   .prefill { --trace-color: var(--signal-blue); }
   .decode { --trace-color: var(--accent); border-left: 1px solid var(--border-hairline); }
-  .channel { min-width: 0; padding: 24px; }
+  .channel { min-width: 0; padding: 20px 24px; container-type:inline-size; }
   .channel-head, .channel h3, .rate, .progress-line { display: flex; align-items: center; gap: 8px; }
   .channel-head { justify-content: space-between; }
   .channel h3 { font-size: 14px; font-weight: 550; color: var(--ink-primary); }
   .channel h3::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--trace-color); }
   .rate { margin-block: 12px; align-items: baseline; }
   .rate strong { font-size: clamp(40px, 4.3vw, 60px); font-weight: 550; line-height: 1.1; letter-spacing: -.04em; }
+  .trace { position:relative; }
+  .breakdown { height:clamp(132px,19vh,194px); display:flex; flex-direction:column; justify-content:center; gap:10px; color:var(--ink-secondary); }
+  .split { display:flex; justify-content:space-between; font-size:11px; }
+  .split b { display:block; font:550 20px/1.5 var(--font-mono); color:var(--signal-green); }
+  .split span:last-child { text-align:right; }
+  .split span:last-child b { color:var(--signal-blue); }
+  .meter { height:12px; background:var(--signal-blue); border-radius:4px; overflow:hidden; }
+  .meter div { height:100%; background:var(--signal-green); }
+  @media(max-width:639px) { .breakdown { height:98px; gap:6px; } }
+  .prior { opacity:.32; }
+  .caption { position:absolute; inset:0; display:grid; place-items:center; color:var(--ink-secondary); }
+  .running { margin-left:auto; display:grid; justify-items:end; gap:2px; font:11px var(--font-sans); align-self:center; }
+  .running b { display:flex; align-items:center; gap:6px; color:var(--accent); font:550 16px var(--font-mono); }
+  .running b::before { content:''; width:16px; border-top:1px dashed currentColor; }
+  @container (max-width:315px) {
+    .rate strong { font-size:32px; }
+    .progress-line { font-size:11px; gap:4px; }
+    .running b { font-size:14px; }
+  }
   .rate.pending { color: var(--ink-muted); }
-  .progress-line { margin-bottom: 16px; flex-wrap: wrap; }
+  .progress-line { margin-bottom: 16px; min-height:20px; flex-wrap: wrap; }
   progress { appearance: none; flex: 1; min-width: 24px; width: 0; height: 5px; border: 0; background: var(--bg-well); border-radius: 4px; overflow: hidden; }
   progress::-webkit-progress-bar { background: var(--bg-well); }
   progress::-webkit-progress-value { background: var(--trace-color); }
   progress::-moz-progress-bar { background: var(--trace-color); }
-  .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 16px; padding: 16px 24px; }
+  .summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; padding: 16px 24px; }
   .summary dd { font: 550 14px/1.5 var(--font-mono); margin-top: 4px; }
-  .summary dd span { margin-inline-start: 8px; font-size: 12px; font-weight: 400; }
+  .summary dt { font-size:11px; }
+  @container (min-width:1080px) {
+    .summary { grid-template-columns:repeat(8,minmax(0,1fr)); }
+  }
   @media (min-width: 640px) and (max-width: 799px) {
     .channel { padding: 16px; }
     .progress-line { font-size: 11px; gap: 6px; }

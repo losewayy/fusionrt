@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { applyTheme } from './theme'
   import { onMount } from 'svelte'
   import { Moon, SlidersHorizontal, Settings as Gear, Sun } from '@lucide/svelte'
   import { Dialog } from 'bits-ui'
@@ -10,7 +11,8 @@
   import { preparePicture, streamReply, verifyToolCall } from './chat'
   import { diagnosticText } from './diagnostics'
   import { loadHistory, newConversation, saveHistory, type Conversation, type Message, type Picture } from './history'
-  import { copy, type Locale } from './i18n'
+  import { createLanguage } from './language.svelte'
+  import { copy } from './i18n'
   import { effectiveContext, streamRate, summarizeTurns } from './metrics'
   import {
     errorText, formatCommand, launcher, liveHealth, sameConfig, sizeLabel,
@@ -30,7 +32,8 @@
   const saved = loadHistory()
   const themeQuery = matchMedia('(prefers-color-scheme: dark)')
 
-  let locale = $state<Locale>(prefs.locale === 'en' ? 'en' : prefs.locale === 'zh-CN' || navigator.language.startsWith('zh') ? 'zh-CN' : 'en')
+  const language = createLanguage(prefs.locale)
+  const locale = $derived(language.locale)
   let theme = $state<Theme>(prefs.theme === 'dark' || prefs.theme === 'light' ? prefs.theme : themeQuery.matches ? 'dark' : 'light')
   let view = $state<View>('telemetry')
   let panel = $state<'requests' | 'engine' | 'logs'>('requests')
@@ -108,10 +111,10 @@
     : runtime.phase === 'loading' || active || pendingReply?.streaming ? 'busy' : 'live')
 
   $effect(() => {
-    document.documentElement.dataset.theme = theme
+    applyTheme(theme)
     document.documentElement.lang = locale
     document.title = 'FusionRT'
-    try { localStorage.setItem(prefsKey, JSON.stringify({ locale, theme })) } catch { /* optional preferences */ }
+    try { localStorage.setItem(prefsKey, JSON.stringify({ locale: language.preference, theme })) } catch { /* optional preferences */ }
   })
 
   // A health refresh replaces the runtime object. Only an actual engine
@@ -479,7 +482,7 @@
           disabled={!config} onclick={() => (panelOpen = true)}><SlidersHorizontal size={14} /></button>
         <button type="button" class="btn-instrument w-8 h-8 rounded-md flex items-center justify-center" title={t.settings} aria-label={t.settings}
           onclick={() => (view = 'settings')}><Gear size={14} /></button>
-        <button type="button" class="btn-instrument w-8 h-8 rounded-md flex items-center justify-center" title={t.themeHint} aria-label={t.themeHint}
+        <button type="button" class="theme-toggle btn-instrument w-8 h-8 rounded-md flex items-center justify-center" title={t.themeHint} aria-label={t.themeHint}
           onclick={() => (theme = theme === 'dark' ? 'light' : 'dark')}>
           {#if theme === 'dark'}<Sun size={14} />{:else}<Moon size={14} />{/if}
         </button>
@@ -491,7 +494,7 @@
     {#key view}
       <div class="view-enter">
         {#if view === 'settings'}
-          <Settings {t} bind:locale bind:theme {library} busy={pickerBusy || busy} back={() => (view = 'telemetry')}
+          <Settings {t} bind:language={language.preference} bind:theme {library} busy={pickerBusy || busy} back={() => (view = 'telemetry')}
             {browse} path={changePath} {scan} copy={toClipboard} quit={() => (quitOpen = true)} />
         {:else if view === 'telemetry'}
           <div class="mb-4 flex flex-wrap items-center justify-between gap-2">

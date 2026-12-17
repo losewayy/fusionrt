@@ -913,6 +913,106 @@ textarea.field-control {
   box-shadow: var(--shadow-subtle);
 }
 
+/* Shared pickers keep native focus, touch, type-ahead and form behavior. */
+select:is(.btn-instrument, .model-select, .field-control) {
+  appearance: none;
+  padding-inline: 11px 30px;
+  min-height: 32px;
+  border-radius: 8px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 16 16'%3E%3Cpath d='m4 6 4 4 4-4' fill='none' stroke='%23898279' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  transition: border-color 150ms, background-color 150ms, box-shadow 150ms;
+}
+select:not(:disabled):hover { border-color: var(--border-strong); }
+select:disabled { cursor: not-allowed; opacity: .6; }
+
+@supports (appearance: base-select) and selector(select::picker(select)) {
+  select:is(.btn-instrument, .model-select, .field-control), select::picker(select) {
+    appearance: base-select;
+  }
+  select:is(.btn-instrument, .model-select, .field-control) {
+    padding-inline-end: 11px;
+    background-image: none;
+    align-items: center;
+    gap: 12px;
+  }
+  select::picker-icon {
+    content: "";
+    flex: none;
+    width: 7px;
+    height: 7px;
+    margin: -3px 2px 0 auto;
+    border: solid var(--ink-secondary);
+    border-width: 0 1.5px 1.5px 0;
+    transform: rotate(45deg);
+    transition: transform 180ms ease;
+  }
+  select:open::picker-icon { transform: translateY(3px) rotate(225deg); border-color: var(--accent); }
+  select:open {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+    outline: none;
+  }
+  select::picker(select) {
+    margin-block: 5px;
+    min-inline-size: min(max(168px, anchor-size(width)), 94vw);
+    max-inline-size: 94vw;
+    max-block-size: min(340px, 50dvh);
+    padding: 5px;
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    background: var(--bg-elevated);
+    color: var(--ink-primary);
+    box-shadow: 0 12px 32px rgb(0 0 0 / .16), 0 2px 6px rgb(0 0 0 / .08);
+    font: 500 13px/1.4 var(--font-sans);
+    scrollbar-width: thin;
+  }
+  select option {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 8px 10px;
+    min-height: 36px;
+    border-radius: 7px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+    color: var(--ink-primary);
+    background: transparent;
+  }
+  select option + option { margin-top: 2px; }
+  select option:hover, select option:focus-visible { background: var(--bg-well); }
+  select option:checked { background: var(--accent-soft); }
+  select option:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+  select option::checkmark {
+    content: "";
+    order: 1;
+    flex: none;
+    margin-inline-start: auto;
+    width: 6px;
+    height: 11px;
+    border: solid var(--accent);
+    border-width: 0 2px 2px 0;
+    transform: translate(-3px, -1px) rotate(45deg);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    select:open::picker(select) { animation: picker-in 150ms ease-out; }
+    @keyframes picker-in { from { opacity: 0; transform: translateY(-3px); } }
+  }
+}
+
+/* Animate palette changes without freezing the live charts or tweening data. */
+@media (prefers-reduced-motion: no-preference) {
+  html.theme-changing body, html.theme-changing body * {
+    transition-property: color, background-color, border-color, box-shadow, fill, stroke, stop-color;
+    transition-duration: 320ms;
+    transition-timing-function: ease-in-out;
+  }
+  .theme-changing .theme-toggle svg { animation: turn-light 340ms ease-out; }
+  @keyframes turn-light { from { opacity: .35; transform: rotate(-75deg) scale(.65); } }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation: none !important;
