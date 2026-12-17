@@ -745,7 +745,7 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
             // Try packed cells before allocating split_scratch (which qsa_try_cells never uses).
             constexpr size_t headroom = 8ULL << 20;
             bool packed = false;
-            if (dequant_f16 && kv_state.dtype == DType::K4V4 && hd == 256 &&
+            if (dequant_f16 && (kv_state.dtype == DType::K4V4 || kv_state.dtype == DType::NVFP4) && hd == 256 &&
                 f16_plane_bytes + headroom <= avail_scratch) {
                 auto rewind_cells = ctx.scratch_arena().scoped_rewind();
                 auto cells = cuda_scratch(ctx, {total_kv_toks, nkv, hd}, DType::F16);

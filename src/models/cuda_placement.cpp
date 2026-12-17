@@ -296,6 +296,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             sum += fit_offload::kv_page_bytes(dt, kKvPageTokens, heads, dim, mla);
         return sum;
     };
+    const bool prefer_nvfp4_kv = ctx.info().sm_major >= 12;
     std::vector<DType> auto_kv_dtypes{dtype};
     if (!requested_dtype && !kv_layer_geom.empty()) {
         auto add_dt = [&](DType dt) {
@@ -359,7 +360,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
                 plans.push_back(p);
             }
             if (!cands.empty()) {
-                const size_t best_idx = select_unified_kv_candidate(cands, ctx.cost_hardware());
+                const size_t best_idx = select_unified_kv_candidate(cands, ctx.cost_hardware(), 0.5, prefer_nvfp4_kv);
                 if (plans[best_idx].fits || plans[best_idx].minimum_device_bytes < fit->minimum_device_bytes) {
                     *fit = plans[best_idx];
                     select_kv_dtype(cands[best_idx].dtype);
@@ -527,7 +528,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
                 placements.push_back(std::move(mp));
             }
             if (!cands.empty()) {
-                const size_t best_idx = select_unified_kv_candidate(cands, ctx.cost_hardware());
+                const size_t best_idx = select_unified_kv_candidate(cands, ctx.cost_hardware(), 0.5, prefer_nvfp4_kv);
                 if (cands[best_idx].fits) {
                     select_kv_dtype(cands[best_idx].dtype);
                     choice = std::move(placements[best_idx]);

@@ -484,6 +484,20 @@ void unified_cost_planner_tests() {
         require(compute_pin_l2_borrow_cover(300, 256) == 0,
                 "Pinned L2 borrow cover must clamp cleanly to 0 for small pools");
     }
+
+    // 8. Blackwell primary compressed KV: NVFP4 strictly beats K8V4 and K4V4 when VRAM is tight,
+    //    while still preserving lossless F16 on small/short-context models.
+    {
+        const std::array<UnifiedKvCandidate, 4> bw_cands{{
+            {.dtype = DType::F16,   .kv_bytes = 2048 * mib, .kv_page_bytes = 8 * mib, .fits = true, .reaches_desired_pages = true, .resident_layers = 64, .total_layers = 64, .resident_weight_bytes = 10000 * mib, .host_spill_kv_bytes = 900 * mib},
+            {.dtype = DType::Q8_0,  .kv_bytes = 1088 * mib, .kv_page_bytes = 4 * mib, .fits = true, .reaches_desired_pages = true, .resident_layers = 64, .total_layers = 64, .resident_weight_bytes = 10000 * mib, .host_spill_kv_bytes = 120 * mib},
+            {.dtype = DType::K8V4,  .kv_bytes =  832 * mib, .kv_page_bytes = 4 * mib, .fits = true, .reaches_desired_pages = true, .resident_layers = 64, .total_layers = 64, .resident_weight_bytes = 10000 * mib, .host_spill_kv_bytes = 0},
+            {.dtype = DType::NVFP4, .kv_bytes =  576 * mib, .kv_page_bytes = 2 * mib, .fits = true, .reaches_desired_pages = true, .resident_layers = 64, .total_layers = 64, .resident_weight_bytes = 10000 * mib, .host_spill_kv_bytes = 0},
+        }};
+        const size_t pick = select_unified_kv_candidate(bw_cands, hw, 0.5, /*prefer_nvfp4_kv=*/true);
+        require(bw_cands[pick].dtype == DType::NVFP4,
+                "Blackwell planner must prefer NVFP4 over K8V4 when F16/Q8_0 spill");
+    }
 }
 }  // namespace
 

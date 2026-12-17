@@ -78,7 +78,8 @@ inline constexpr size_t qsa_dequant_scratch_bytes(
     const bool quant_kv = kv_dtype == DType::TQ3 || kv_dtype == DType::NVFP4 ||
                           kv_dtype == DType::K8V4 || kv_dtype == DType::K4V4 || kv_dtype == DType::Q8_0;
     if (!quant_kv) return 0;
-    const bool packed_cells = kv_dtype == DType::K4V4 && nq == 16 && nkv == 2 &&
+    const bool packed_cells = (kv_dtype == DType::K4V4 || kv_dtype == DType::NVFP4) &&
+                              nq == 16 && nkv == 2 &&
                               head_dim == 256 && qsa_top_k >= 8 && qsa_top_k <= 512 &&
                               (qsa_top_k % 8 == 0);
     const size_t plane_bytes = static_cast<size_t>(total_kv_tokens) *

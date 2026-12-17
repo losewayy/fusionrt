@@ -179,10 +179,13 @@ inline void check_moe_window_layout() {
             throw std::runtime_error("Non-QSA model must request 0 QSA dequant headroom");
         if (qwen4_prefill::qsa_dequant_scratch_bytes(true, 32, DType::F16, 262144, 16, 2, 256) != 0)
             throw std::runtime_error("Unquantized F16 KV must request 0 QSA dequant headroom");
-        const size_t k4v4_256k = qwen4_prefill::qsa_dequant_scratch_bytes(true, 32, DType::K4V4, 262144, 16, 2, 256);
-        const size_t tq3_256k  = qwen4_prefill::qsa_dequant_scratch_bytes(true, 32, DType::TQ3,  262144, 16, 2, 256);
+        const size_t k4v4_256k  = qwen4_prefill::qsa_dequant_scratch_bytes(true, 32, DType::K4V4,  262144, 16, 2, 256);
+        const size_t nvfp4_256k = qwen4_prefill::qsa_dequant_scratch_bytes(true, 32, DType::NVFP4, 262144, 16, 2, 256);
+        const size_t tq3_256k   = qwen4_prefill::qsa_dequant_scratch_bytes(true, 32, DType::TQ3,   262144, 16, 2, 256);
         if (k4v4_256k != (size_t{272} << 20))
             throw std::runtime_error("K4V4 packed-cell QSA headroom at 256K must be 272 MiB");
+        if (nvfp4_256k != (size_t{272} << 20))
+            throw std::runtime_error("NVFP4 packed-cell QSA headroom at 256K must be 272 MiB");
         if (tq3_256k != (size_t{528} << 20))
             throw std::runtime_error("TQ3 2-plane QSA headroom at 256K must be 528 MiB");
     }

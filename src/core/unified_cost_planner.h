@@ -36,16 +36,16 @@ struct UnifiedKvCandidate {
 
 // Relative attention-scan overhead factor for quantized KV codecs (dequant/rotation
 // overhead vs raw F16 HBM read). Smaller byte footprint still dominates at long context.
-inline constexpr double kv_scan_overhead_factor(DType dtype) noexcept {
+inline constexpr double kv_scan_overhead_factor(DType dtype, bool prefer_nvfp4_kv = false) noexcept {
     switch (dtype) {
         case DType::F32:
         case DType::F16:
         case DType::BF16:     return 1.00;
         case DType::F8_E4M3:
         case DType::F8_E5M2:  return 1.04;
-        case DType::Q8_0:     return 1.08;
         case DType::NVFP4:
-        case DType::NVFP4_SCALED: return 1.08;
+        case DType::NVFP4_SCALED: return prefer_nvfp4_kv ? 1.04 : 1.08;
+        case DType::Q8_0:     return 1.08;
         case DType::K8V4:     return 1.12;
         case DType::K4V4:     return 1.15;
         case DType::TQ3:      return 1.28;
@@ -55,17 +55,19 @@ inline constexpr double kv_scan_overhead_factor(DType dtype) noexcept {
 
 // Quality rank (higher = less quantization distortion) used as tie-breaker and to
 // require larger measured latency wins before stepping down to lower-bit KV codecs.
+// Empirically, 16-element micro-scaled NVFP4 (4.5 bpw) beats 32-element K8V4 (6.5 bpw)
+// and K4V4 (4.5 bpw) on outlier KV channels, making it the primary compressed tier.
 inline constexpr int kv_quality_rank(DType dtype) noexcept {
     switch (dtype) {
-        case DType::F32:      return 8;
+        case DType::F32:      return 9;
         case DType::F16:
-        case DType::BF16:     return 7;
-        case DType::Q8_0:     return 6;
+        case DType::BF16:     return 8;
+        case DType::Q8_0:     return 7;
         case DType::F8_E4M3:
-        case DType::F8_E5M2:  return 5;
-        case DType::K8V4:     return 4;
+        case DType::F8_E5M2:  return 6;
         case DType::NVFP4:
-        case DType::NVFP4_SCALED: return 3;
+        case DType::NVFP4_SCALED: return 5;
+        case DType::K8V4:     return 4;
         case DType::K4V4:     return 2;
         case DType::TQ3:      return 1;
         default:              return 0;
@@ -75,13 +77,13 @@ inline constexpr int kv_quality_rank(DType dtype) noexcept {
 // Minimum relative end-to-end step-time reduction required to justify stepping down
 // from a higher-quality feasible KV precision to `dtype` when both already fit the
 // requested context and same layer residency.
-inline constexpr double kv_stepdown_min_gain(DType dtype) noexcept {
+inline constexpr double kv_stepdown_min_gain(DType dtype, bool prefer_nvfp4_kv = false) noexcept {
     switch (dtype) {
         case DType::Q8_0:
         case DType::F8_E4M3:  return 0.03;
-        case DType::K8V4:     return 0.08;
         case DType::NVFP4:
-        case DType::NVFP4_SCALED: return 0.10;
+        case DType::NVFP4_SCALED: return prefer_nvfp4_kv ? 0.05 : 0.10;
+        case DType::K8V4:     return 0.10;
         case DType::K4V4:     return 0.14;
         case DType::TQ3:      return 0.22;
         default:              return 0.05;
@@ -93,7 +95,8 @@ inline constexpr double kv_stepdown_min_gain(DType dtype) noexcept {
 //   2. Offloaded dense trunk weight streaming over PCIe (--fit)
 //   3. MoE cold-expert decode penalty (from select_moe_placement)
 inline double estimate_unified_step_us(const UnifiedKvCandidate& c, const CostHardware& hw,
-                                       double active_fill_fraction = 0.5) noexcept {
+                                       double active_fill_fraction = 0.5,
+                                       bool prefer_nvfp4_kv = false) noexcept {
     if (!c.fits) return std::numeric_limits<double>::infinity();
     const double hbm_gbps = hw.hbm_bw_gbps > 0.0 ? hw.hbm_bw_gbps : 300.0;
     const double pcie_gbps = hw.pcie_h2d_gbps > 0.0 ? hw.pcie_h2d_gbps : 12.0;
@@ -106,7 +109,7 @@ inline double estimate_unified_step_us(const UnifiedKvCandidate& c, const CostHa
     const double resident_us = static_cast<double>(c.resident_weight_bytes) / (hbm_gbps * 1000.0);
     const double active_kv = static_cast<double>(c.kv_bytes) * fill;
     const double spill_kv = std::min(active_kv, static_cast<double>(c.host_spill_kv_bytes) * fill);
-    const double vram_kv_us = ((active_kv - spill_kv) * kv_scan_overhead_factor(c.dtype)) /
+    const double vram_kv_us = ((active_kv - spill_kv) * kv_scan_overhead_factor(c.dtype, prefer_nvfp4_kv)) /
                               (hbm_gbps * 1000.0);
     const double spill_kv_us = spill_kv > 0.0
         ? spill_kv / (pcie_gbps * 1000.0) + pcie_lat_us
@@ -127,7 +130,8 @@ inline double estimate_unified_step_us(const UnifiedKvCandidate& c, const CostHa
 // step-time reduction exceeding `kv_stepdown_min_gain(dtype)`.
 inline size_t select_unified_kv_candidate(std::span<const UnifiedKvCandidate> candidates,
                                           const CostHardware& hw,
-                                          double active_fill_fraction = 0.5) noexcept {
+                                          double active_fill_fraction = 0.5,
+                                          bool prefer_nvfp4_kv = false) noexcept {
     if (candidates.empty()) return 0;
 
     // Rank indices from highest quality to lowest quality.
@@ -139,13 +143,13 @@ inline size_t select_unified_kv_candidate(std::span<const UnifiedKvCandidate> ca
     });
 
     size_t best = order_buf[0];
-    double best_us = estimate_unified_step_us(candidates[best], hw, active_fill_fraction);
+    double best_us = estimate_unified_step_us(candidates[best], hw, active_fill_fraction, prefer_nvfp4_kv);
 
     for (size_t idx = 1; idx < n; ++idx) {
         const size_t ci = order_buf[idx];
         const auto& cur = candidates[ci];
         const auto& prev = candidates[best];
-        const double cur_us = estimate_unified_step_us(cur, hw, active_fill_fraction);
+        const double cur_us = estimate_unified_step_us(cur, hw, active_fill_fraction, prefer_nvfp4_kv);
 
         // Feasibility and requested context commitment strictly dominate.
         if (!prev.fits && cur.fits) {
@@ -173,7 +177,7 @@ inline size_t select_unified_kv_candidate(std::span<const UnifiedKvCandidate> ca
         }
 
         // Otherwise require a material net step-time reduction before stepping down KV bits.
-        const double min_gain = kv_stepdown_min_gain(cur.dtype);
+        const double min_gain = kv_stepdown_min_gain(cur.dtype, prefer_nvfp4_kv);
         if (best_us > 0.0 && cur_us < best_us * (1.0 - min_gain)) {
             best = ci;
             best_us = cur_us;
