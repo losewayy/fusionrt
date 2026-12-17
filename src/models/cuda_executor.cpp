@@ -615,7 +615,10 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         // A wider sweep changes only the storage lifetime across layers. Keep
         // the exact 1024-row trunk tiles and all checkpoint boundaries. If the
         // GPU pool cannot lend enough consecutive slots, retry the original plan.
-        const auto try_sweep = [&](int target_rows) {
+        const bool has_mmq_moe = std::ranges::any_of(weights_.moe_layers(), [](const auto& ml) {
+            return ml.gpu_gate_up_w.data != nullptr && !cuda_ops::native_fp4_moe(ml.gpu_gate_up_w.dtype);
+        });
+        const auto try_sweep_impl = [&](int target_rows, bool include_qsa_dequant, bool include_moe_chunk) {
             const auto& d = weights_.config().dense;
             const auto& g = weights_.config().gdn;
             const auto physical = cuda_prefill_rows(static_cast<size_t>(target_rows), true);
@@ -636,7 +639,11 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             const size_t draft_bytes = draft_rows * 6 * static_cast<size_t>(d.hidden_size) * sizeof(float);
             const int64_t q_w = int64_t{d.num_attention_heads} * d.head_dim;
             const int64_t kv_w = int64_t{d.num_key_value_heads} * d.head_dim;
-            const size_t dense_sub = static_cast<size_t>(std::max<int64_t>(3LL * d.intermediate_size, 4LL * q_w + 2LL * kv_w)) * sub_rows;
+            // Gated QSA attention keeps q_full (2*q_w), q_split, gate_split, attn_raw,
+            // k/v and indexer Q live simultaneously during packed-cell QSA execution.
+            const int64_t attn_live = weights_.config().qwen4exp.enabled()
+                ? 6LL * q_w + 2LL * kv_w : 4LL * q_w + 2LL * kv_w;
+            const size_t dense_sub = static_cast<size_t>(std::max<int64_t>(3LL * d.intermediate_size, attn_live)) * sub_rows;
             size_t rec_sub = 0;
             if (!weights_.gdn_layers().empty()) {
                 const int rec_cols = 2 * g.num_k_heads * g.head_k_dim + 3 * g.num_v_heads * g.head_v_dim + 2 * g.num_v_heads;
@@ -648,14 +655,32 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             constexpr size_t kBorrowedGroupedFloor = size_t{88} << 20;
             const size_t moe_sub = (2 * static_cast<size_t>(d.hidden_size) + weights_.config().moe.num_experts +
                 3 * weights_.config().moe.top_k + 3 * weights_.config().moe.shared_intermediate_size) * physical.experts;
-            const size_t qsa_f16_headroom =
-                static_cast<size_t>(start_pos + count) * d.num_key_value_heads * d.head_dim * 2 * sizeof(uint16_t) +
-                (16ULL << 20);
+            // Non-FP4 grouped MMQ (reserve_moe_window_chunk) achieves peak throughput
+            // with full down_columns (128) and wave-tiled full-width gate/up passes.
+            size_t moe_chunk_bytes = 0;
+            if (include_moe_chunk && has_mmq_moe && target_rows > static_cast<int>(sub_rows) &&
+                weights_.config().moe.top_k > 0 && weights_.config().moe.intermediate_size > 0 &&
+                (d.hidden_size % 32 == 0) && (weights_.config().moe.intermediate_size % 32 == 0)) {
+                const size_t routes = static_cast<size_t>(target_rows) * static_cast<size_t>(weights_.config().moe.top_k);
+                const size_t act_q8 = routes * row_nbytes(DType::Q8_1, weights_.config().moe.intermediate_size);
+                const size_t meta = routes * (sizeof(int32_t) * 2 + sizeof(float)) + (4ULL << 20);
+                const size_t keep = sub_rows * static_cast<size_t>(d.hidden_size) * 2 * sizeof(float) + 512;
+                const size_t down_ws = std::min(static_cast<size_t>(d.hidden_size), size_t{128}) *
+                                       routes * sizeof(float);
+                moe_chunk_bytes = act_q8 + meta + keep + down_ws;
+            }
+            const size_t qsa_f16_headroom = include_qsa_dequant
+                ? qwen4_prefill::qsa_dequant_scratch_bytes(
+                      weights_.config().qwen4exp.enabled(), weights_.config().qwen4exp.qsa_top_k,
+                      ctx.kv_dtype(), start_pos + count,
+                      d.num_attention_heads, d.num_key_value_heads, d.head_dim)
+                : 0;
             const size_t sub_bytes =
                 static_cast<size_t>(d.hidden_size) * sub_rows * sizeof(float) +
                 std::max({dense_sub * sizeof(float) + qsa_f16_headroom,
                           rec_sub * sizeof(float),
-                          moe_sub * sizeof(float) + kBorrowedGroupedFloor});
+                          moe_sub * sizeof(float) + kBorrowedGroupedFloor,
+                          moe_chunk_bytes});
             const size_t need_scratch = detail::checked_align_up(carry_bytes + draft_bytes + sub_bytes + (16ULL << 20), size_t{256});
             const int saved_checkpoint = checkpoint;
             const size_t saved_next_cp = next_checkpoint;
@@ -692,6 +717,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             }
             return pool_entered;
         };
+        const auto try_sweep = [&](int target_rows) { return try_sweep_impl(target_rows, true, true); };
         if (weights_.config().qwen4exp.enabled() && ctx.kv_dtype() == DType::K4V4 &&
             checkpoint == end && (prefix_anchor_tokens <= start_pos || prefix_anchor_tokens >= end)) {
             const int suffix = !draft ? 0 : draft->window_size() > 0 ? draft->window_size() : -1;
@@ -699,11 +725,16 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                 kMoePrefillLayerTileRows, kMoePrefillUntiledRows, suffix, try_sweep);
         }
         if (!pool_entered) try_sweep(baseline_rows);
+        // At extreme context lengths (512K-1M) or tight VRAM, drop optional flat QSA
+        // dequant headroom and single-pass MMQ chunk workspace before shrinking sweep rows.
+        if (!pool_entered) try_sweep_impl(baseline_rows, false, true);
+        if (!pool_entered) try_sweep_impl(baseline_rows, false, false);
         if (!pool_entered && baseline_rows > capacity) {
             constexpr int tile = kMoePrefillLayerTileRows;
             int target = ((baseline_rows - 1) / tile) * tile;
             while (target > capacity && !pool_entered) {
-                if (try_sweep(target)) break;
+                if (try_sweep(target) || try_sweep_impl(target, false, true) ||
+                    try_sweep_impl(target, false, false)) break;
                 const int step = std::max(tile, ((target / 4) / tile) * tile);
                 target -= step;
             }

@@ -476,20 +476,17 @@ MoeWindowChunk reserve_moe_window_chunk(CudaArena& arena, const Tensor& staging,
     int gate_columns = std::min(inter, kMoeMmqColumns);
     int wave_tiles = 0;
     if (qx_bytes + 2 * fp32_column * gate_columns > workspace) {
-        gate_columns = 32;
-        if (qx_bytes + 2 * fp32_column * gate_columns > workspace) {
-            // Process consecutive tiles from the chunk-wide expert plan, not
-            // input row slices. No expert plan or weight window is recreated.
-            const size_t wave_tile_bytes = static_cast<size_t>(kMoeChunkTileRows) *
-                (qx_stride + 64 * sizeof(float));
-            wave_tiles = static_cast<int>(std::min<size_t>(row_tile / kMoeChunkTileRows, workspace / wave_tile_bytes));
-            gate_columns = 0;
-            if (wave_tiles != 0) {
-                const size_t wave_rows = static_cast<size_t>(wave_tiles) * kMoeChunkTileRows;
-                const auto product_row_bytes = std::max(workspace - wave_rows * qx_stride, reusable) / wave_rows;
-                const auto columns = std::min<size_t>(inter, product_row_bytes / (2 * sizeof(float)));
-                gate_columns = static_cast<int>(columns / 32 * 32);
-            }
+        // Process consecutive tiles from the chunk-wide expert plan instead of
+        // narrowing to 32-column full-chunk passes (which multiply HBM reads of qx).
+        const size_t wave_tile_bytes = static_cast<size_t>(kMoeChunkTileRows) *
+            (qx_stride + 64 * sizeof(float));
+        wave_tiles = static_cast<int>(std::min<size_t>(row_tile / kMoeChunkTileRows, workspace / wave_tile_bytes));
+        gate_columns = 0;
+        if (wave_tiles != 0) {
+            const size_t wave_rows = static_cast<size_t>(wave_tiles) * kMoeChunkTileRows;
+            const auto product_row_bytes = std::max(workspace - wave_rows * qx_stride, reusable) / wave_rows;
+            const auto columns = std::min<size_t>(inter, product_row_bytes / (2 * sizeof(float)));
+            gate_columns = static_cast<int>(columns / 32 * 32);
         }
     }
     // The plan's counters and offsets are transient and obey the same budget.

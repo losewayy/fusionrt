@@ -733,13 +733,6 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
         });
         pp_inner_time(g_pp_inner.qsa_attn, stream, [&]() {
             const auto rewind_split = ctx.scratch_arena().scoped_rewind();
-            const int sparse_rows = M - dense_rows;
-            const size_t split_floats =
-                cuda_ops::qsa_sparse_gqa_split_floats(sparse_rows, nq, nkv, hd, q4.qsa_top_k);
-            Tensor split_scratch;
-            if (split_floats > 0) {
-                split_scratch = cuda_scratch(ctx, {static_cast<int64_t>(split_floats)});
-            }
             const bool dequant_f16 = !qwen4_prefill::active && !qsa_graph && M >= 64 && kv_state.pages != nullptr &&
                 (hd == 128 || hd == 256) &&
                 (kv_state.dtype == DType::TQ3 || kv_state.dtype == DType::K8V4 ||
@@ -749,7 +742,7 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
             const size_t avail_scratch = ctx.scratch_arena().capacity() > ctx.scratch_arena().used()
                 ? (ctx.scratch_arena().capacity() - ctx.scratch_arena().used()) : 0;
             // Both compact Q4 planes fit in the space of one FP16 plane.
-            // Release the trial workspace before falling back on other shapes.
+            // Try packed cells before allocating split_scratch (which qsa_try_cells never uses).
             constexpr size_t headroom = 8ULL << 20;
             bool packed = false;
             if (dequant_f16 && kv_state.dtype == DType::K4V4 && hd == 256 &&
@@ -761,26 +754,37 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
                                                   topk_blocks.ptr<int32_t>(), attn_raw.ptr<float>(),
                                                   M, nq, nkv, hd, q4.qsa_top_k, start_pos, scale, q_stride, stream);
             }
-            if (!packed && dequant_f16 && f16_plane_bytes * 2 + headroom <= avail_scratch) {
-                auto k_f16 = cuda_scratch(ctx, {total_kv_toks, nkv, hd}, DType::F16);
-                auto v_f16 = cuda_scratch(ctx, {total_kv_toks, nkv, hd}, DType::F16);
-                cuda_ops::qsa_dequant_kv_to_f16(kv_state, k_f16.ptr(), v_f16.ptr(), total_kv_toks, nkv, hd, stream);
-                CudaKvView flat_f16{};
-                flat_f16.dtype = DType::F16;
-                cuda_ops::qsa_sparse_gqa_f32(
-                    q_p, reinterpret_cast<const float*>(k_f16.ptr()), reinterpret_cast<const float*>(v_f16.ptr()),
-                    flat_f16, topk_blocks.ptr<int32_t>(),
-                    attn_raw.ptr<float>(), M, nq, nkv, hd, q4.qsa_top_k, start_pos, scale, stream,
-                    split_floats > 0 ? split_scratch.ptr<float>() : nullptr, split_floats,
-                    nullptr, q_stride);
-            } else if (!packed) {
-                cuda_ops::qsa_sparse_gqa_f32(
-                    q_p + static_cast<size_t>(dense_rows) * q_stride, nullptr, nullptr, kv_state,
-                    topk_blocks.ptr<int32_t>() + dense_rows * q4.qsa_top_k,
-                    attn_raw.ptr<float>() + dense_rows * q_dim, sparse_rows, nq, nkv, hd, q4.qsa_top_k,
-                    start_pos + dense_rows, scale, stream,
-                    split_floats > 0 ? split_scratch.ptr<float>() : nullptr, split_floats,
-                    qsa_graph ? pos_dev : nullptr, q_stride);
+            if (!packed) {
+                const int sparse_rows = M - dense_rows;
+                const size_t split_floats =
+                    cuda_ops::qsa_sparse_gqa_split_floats(sparse_rows, nq, nkv, hd, q4.qsa_top_k);
+                Tensor split_scratch;
+                if (split_floats > 0) {
+                    split_scratch = cuda_scratch(ctx, {static_cast<int64_t>(split_floats)});
+                }
+                const size_t avail_after_split = ctx.scratch_arena().capacity() > ctx.scratch_arena().used()
+                    ? (ctx.scratch_arena().capacity() - ctx.scratch_arena().used()) : 0;
+                if (dequant_f16 && f16_plane_bytes * 2 + headroom <= avail_after_split) {
+                    auto k_f16 = cuda_scratch(ctx, {total_kv_toks, nkv, hd}, DType::F16);
+                    auto v_f16 = cuda_scratch(ctx, {total_kv_toks, nkv, hd}, DType::F16);
+                    cuda_ops::qsa_dequant_kv_to_f16(kv_state, k_f16.ptr(), v_f16.ptr(), total_kv_toks, nkv, hd, stream);
+                    CudaKvView flat_f16{};
+                    flat_f16.dtype = DType::F16;
+                    cuda_ops::qsa_sparse_gqa_f32(
+                        q_p, reinterpret_cast<const float*>(k_f16.ptr()), reinterpret_cast<const float*>(v_f16.ptr()),
+                        flat_f16, topk_blocks.ptr<int32_t>(),
+                        attn_raw.ptr<float>(), M, nq, nkv, hd, q4.qsa_top_k, start_pos, scale, stream,
+                        split_floats > 0 ? split_scratch.ptr<float>() : nullptr, split_floats,
+                        nullptr, q_stride);
+                } else {
+                    cuda_ops::qsa_sparse_gqa_f32(
+                        q_p + static_cast<size_t>(dense_rows) * q_stride, nullptr, nullptr, kv_state,
+                        topk_blocks.ptr<int32_t>() + dense_rows * q4.qsa_top_k,
+                        attn_raw.ptr<float>() + dense_rows * q_dim, sparse_rows, nq, nkv, hd, q4.qsa_top_k,
+                        start_pos + dense_rows, scale, stream,
+                        split_floats > 0 ? split_scratch.ptr<float>() : nullptr, split_floats,
+                        qsa_graph ? pos_dev : nullptr, q_stride);
+                }
             }
             if (c.gated_q_attn) {
                 cuda_ops::apply_sigmoid_gate_f32(attn_raw.ptr<float>(), gate_p, M * q_dim, stream);

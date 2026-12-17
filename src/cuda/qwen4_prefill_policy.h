@@ -1,5 +1,8 @@
 #pragma once
 
+#include "fusionrt/types.h"
+
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <string_view>
@@ -58,6 +61,30 @@ inline void try_wider_sweep(int rows, int baseline, int extra, int tile, int unt
         const int width = static_cast<int>(size);
         if (same_tail(width) && (rows - 1) / width + 1 == passes && admit(width)) return;
     }
+}
+
+// Transient dequantized KV headroom needed by QSA sparse prefill (`cuda_qwen4exp.cpp`):
+// - Non-QSA models or unquantized KV (F16/BF16/FP8/F32) need 0 bytes.
+// - K4V4 with QSA packed-cell geometry (nq=16, nkv=2, hd=256, blocks in [8..512] % 8)
+//   uses qsa_try_cells(), which packs both K and V into 1x FP16 plane.
+// - Other quantized KV dtypes (TQ3/K8V4/Q8_0/general K4V4) dequantize to 2x FP16 planes.
+// Callers may drop this optional headroom at extreme context lengths (512K-1M) and
+// fall back to zero-scratch paged qsa_sparse_gqa_f32 rather than collapsing wide sweeps.
+inline constexpr size_t qsa_dequant_scratch_bytes(
+    bool qsa_enabled, int qsa_top_k, DType kv_dtype,
+    int total_kv_tokens, int nq, int nkv, int head_dim) noexcept {
+    if (!qsa_enabled || qsa_top_k <= 0 || total_kv_tokens <= 0 || nkv <= 0 ||
+        (head_dim != 128 && head_dim != 256)) return 0;
+    const bool quant_kv = kv_dtype == DType::TQ3 || kv_dtype == DType::K8V4 ||
+                          kv_dtype == DType::K4V4 || kv_dtype == DType::Q8_0;
+    if (!quant_kv) return 0;
+    const bool packed_cells = kv_dtype == DType::K4V4 && nq == 16 && nkv == 2 &&
+                              head_dim == 256 && qsa_top_k >= 8 && qsa_top_k <= 512 &&
+                              (qsa_top_k % 8 == 0);
+    const size_t plane_bytes = static_cast<size_t>(total_kv_tokens) *
+                               static_cast<size_t>(nkv) * static_cast<size_t>(head_dim) *
+                               sizeof(uint16_t);
+    return (packed_cells ? plane_bytes : plane_bytes * 2) + (16ULL << 20);
 }
 
 inline constexpr uint64_t kCacheRecipe = 0x4652544350463031ULL;

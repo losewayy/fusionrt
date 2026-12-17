@@ -2,6 +2,7 @@
 
 #include "../src/core/moe_elastic_budget.h"
 #include "../src/core/moe_window_layout.h"
+#include "../src/cuda/qwen4_prefill_policy.h"
 
 #include <stdexcept>
 #include <vector>
@@ -170,6 +171,20 @@ inline void check_moe_window_layout() {
         const size_t total_grow = regrow.pool_grow_bytes[0] + regrow.pool_grow_bytes[1] + regrow.pool_grow_bytes[2];
         if (total_grow < (size_t{195} << 20) || total_grow > (size_t{210} << 20))
             throw std::runtime_error("Multi-pool regrow total budget out of expected range");
+    }
+
+    // 5. QSA transient dequant headroom: 0 for non-QSA or F16 KV, 1x plane for K4V4 cells, 2x for TQ3/Q8_0.
+    {
+        if (qwen4_prefill::qsa_dequant_scratch_bytes(false, 32, DType::K4V4, 262144, 16, 2, 256) != 0)
+            throw std::runtime_error("Non-QSA model must request 0 QSA dequant headroom");
+        if (qwen4_prefill::qsa_dequant_scratch_bytes(true, 32, DType::F16, 262144, 16, 2, 256) != 0)
+            throw std::runtime_error("Unquantized F16 KV must request 0 QSA dequant headroom");
+        const size_t k4v4_256k = qwen4_prefill::qsa_dequant_scratch_bytes(true, 32, DType::K4V4, 262144, 16, 2, 256);
+        const size_t tq3_256k  = qwen4_prefill::qsa_dequant_scratch_bytes(true, 32, DType::TQ3,  262144, 16, 2, 256);
+        if (k4v4_256k != (size_t{272} << 20))
+            throw std::runtime_error("K4V4 packed-cell QSA headroom at 256K must be 272 MiB");
+        if (tq3_256k != (size_t{528} << 20))
+            throw std::runtime_error("TQ3 2-plane QSA headroom at 256K must be 528 MiB");
     }
 }
 
