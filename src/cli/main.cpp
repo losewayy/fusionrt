@@ -390,8 +390,8 @@ struct CudaPlacementOptions {
             else {
                 size_t end = 0;
                 const double frac = std::stod(std::string(value), &end);
-                if (end != value.size() || !(frac >= 0.0 && frac <= 0.5))
-                    throw std::invalid_argument("Expected auto or 0..0.5 for --moe-pcie-frac");
+                if (end != value.size() || !(frac >= 0.0 && frac <= 1.0))
+                    throw std::invalid_argument("Expected auto or 0..1 for --moe-pcie-frac");
                 moe_pcie_frac = frac;
             }
             specified = cuda_only = true;
@@ -496,7 +496,7 @@ struct FlushDiskKvOnExit {
 #endif
 
 bool is_gguf(const std::string& path) {
-    return utf8_path(path).extension() == ".gguf";
+    return cli::to_lower_ascii(cli::fs_path_to_utf8(utf8_path(path).extension())) == ".gguf";
 }
 
 std::string model_filename(const std::string& path) {
@@ -904,8 +904,8 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             throw std::invalid_argument("Unknown " + cmd + " option: " + arg);
         }
     }
-    if (path.empty() || max_seq <= 0 || steps <= 0 || port < 1 || port > 65535) {
-        throw std::invalid_argument("Expected --model and positive context, generation length and port");
+    if (path.empty() || max_seq <= 0 || steps <= 0 || port < 0 || port > 65535 || (cmd != "serve" && port < 1)) {
+        throw std::invalid_argument("Expected --model and positive context, generation length and valid port");
     }
     if (cmd == "inspect" && !inspect_device && (kv_dtype_specified || !profile.path.empty() || placement.specified ||
                                                 !mmproj.empty() || no_mmproj))
@@ -1056,13 +1056,23 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             load_tokenizer(tokenizer, path);
             const auto draft = load_vulkan_draft(ctx, tokenizer, speculative, max_seq);
             load_vulkan_model(ctx, model, path, max_seq);
-            speculative.apply(model, draft.model.get(), speculative.load_corpus(tokenizer, model.config().vocab_size));
+            const auto corpus = speculative.load_corpus(tokenizer, model.config().vocab_size);
+            speculative.apply(model, draft.model.get(), corpus);
             std::unique_ptr<VulkanVisionEncoder> vision;
             if (!mmproj.empty())
                 vision = std::make_unique<VulkanVisionEncoder>(ctx, mmproj, model.config().dense.hidden_size);
             const auto preset_images = load_images(image_paths);
+            ServeSpeculation vk_spec;
+            vk_spec.mtp = speculative.mtp;
+            vk_spec.ngram = speculative.ngram;
+            vk_spec.draft = draft.model.get();
+            vk_spec.spec_corpus = corpus;
+            vk_spec.draft_tokens = speculative.proposal_limit();
+            vk_spec.auto_draft_tokens = speculative.auto_draft_tokens();
+            vk_spec.adaptive_draft = speculative.adaptive_draft;
+            vk_spec.p_min = speculative.p_min;
             serve_http(ctx, model, tokenizer, model_filename(path), host, port, vision.get(), preset_images,
-                       {}, {}, dashboard_port);
+                       vk_spec, {}, dashboard_port);
             return 0;
 #endif
         }
@@ -1155,10 +1165,10 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
                                        (draft ? draft->cuda_generation_reserve_bytes() : 0);
                 try {
                     vision = std::make_unique<VisionEncoder>(ctx, vision_plan, model.config().dense.hidden_size, reserve);
-                } catch (const std::exception&) {
+                } catch (const std::exception& e) {
                     vision = VisionEncoder::create_streamed(ctx, vision_plan, model.config().dense.hidden_size);
                     std::clog << "auto-config: streaming vision encoder (" << (mmproj_bytes >> 20)
-                              << " MiB) layer-by-layer via scratch arena (tight VRAM; zero reload)\n";
+                              << " MiB) layer-by-layer via scratch arena (" << e.what() << ")\n";
                 }
             }
         }
@@ -1319,10 +1329,6 @@ int cmd_bench_model(int argc, char** argv) {
     ProfileSelection profile;
     CudaPlacementOptions placement;
     SpeculativeArgs speculative;
-    SamplingParams bench_sampling;
-    bench_sampling.temperature = 0.0f;
-    bench_sampling.top_k = 1;
-    bench_sampling.repeat_penalty = 1.0f;
     auto parse_int = [](std::string_view option, std::string_view arg) {
         const int value = parse_integer(option, arg);
         if (value < 0) throw std::invalid_argument("Expected a nonnegative integer for " + std::string(option));
@@ -1353,7 +1359,6 @@ int cmd_bench_model(int argc, char** argv) {
         else if (a == "--no-spec-mtp") speculative.no_mtp = true;
         else if (a == "--no-spec-ngram") speculative.no_ngram = true;
         else if (i + 1 < argc && speculative.parse(a, argv[i + 1])) ++i;
-        else if (i + 1 < argc && parse_sampling(a, argv[i + 1], bench_sampling)) ++i;
         else if (i + 1 < argc && placement.parse(a, argv[i + 1])) ++i;
         else throw std::invalid_argument("Unknown or incomplete bench-model option: " + a);
     }
@@ -1591,6 +1596,7 @@ int cmd_bench_real(int argc, char** argv) {
     measure.draft_tokens = speculative.proposal_limit();
     measure.spec_p_min = speculative.p_min;
     measure.auto_draft_tokens = speculative.auto_draft_tokens();
+    bench_sampling.validate();
     measure.sampling = bench_sampling;
 
     for (const auto fixture : fixtures) {
@@ -1643,10 +1649,6 @@ int cmd_eval_ppl(int argc, char** argv) {
     ProfileSelection profile;
     CudaPlacementOptions placement;
     SpeculativeArgs speculative;
-    SamplingParams bench_sampling;
-    bench_sampling.temperature = 0.0f;
-    bench_sampling.top_k = 1;
-    bench_sampling.repeat_penalty = 1.0f;
     auto parse_pos_int = [](std::string_view option, std::string_view arg) {
         const int value = parse_integer(option, arg);
         if (value <= 0) throw std::invalid_argument("Expected a positive integer for " + std::string(option));
@@ -1680,7 +1682,6 @@ int cmd_eval_ppl(int argc, char** argv) {
         else if (a == "--spec-mtp") speculative.mtp = true;
         else if (a == "--no-spec-mtp") speculative.no_mtp = true;
         else if (i + 1 < argc && speculative.parse(a, argv[i + 1])) ++i;
-        else if (i + 1 < argc && parse_sampling(a, argv[i + 1], bench_sampling)) ++i;
         else if (i + 1 < argc && placement.parse(a, argv[i + 1])) ++i;
         else throw std::invalid_argument("Unknown or incomplete eval-ppl option: " + a);
     }
@@ -1967,7 +1968,9 @@ int cmd_run(int argc, char** argv) {
             vision_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - image_start).count();
         }
         auto& prompt_ids = prepared.tokens;
-        if (prompt_ids.empty()) prompt_ids.push_back(1);
+        if (prompt_ids.empty()) {
+            prompt_ids.push_back(tok.bos_id() >= 0 ? tok.bos_id() : (tok.eos_id() >= 0 ? tok.eos_id() : 0));
+        }
         OpTrace op_trace;
         LayerTrace trace;
         Utf8StreamDecoder utf8;
@@ -2188,7 +2191,10 @@ int cmd_run(int argc, char** argv) {
                 std::chrono::steady_clock::now() - image_start).count();
         }
         options.inputs_embeds = prepared.inputs_embeds;
-        const auto& prompt_ids = prepared.tokens;
+        auto& prompt_ids = prepared.tokens;
+        if (prompt_ids.empty()) {
+            prompt_ids.push_back(tok.bos_id() >= 0 ? tok.bos_id() : (tok.eos_id() >= 0 ? tok.eos_id() : 0));
+        }
         GenerationStats st;
         auto out_ids = model.generate_vulkan(ctx, prompt_ids, steps, &st, false, 0, eos_stop, options);
         finish_stream();
@@ -2285,6 +2291,7 @@ int main(int argc, char** argv) {
                 if (a == "--suite" && i + 1 < argc) suite = argv[++i];
                 else if (a == "--output" && i + 1 < argc) output = argv[++i];
                 else if (a == "--vk-device" && i + 1 < argc) vk_dev = parse_integer(a, argv[++i]);
+                else throw std::invalid_argument("Unknown or incomplete bench option: " + a);
             }
             return bench::run_benchmark_suite(suite, output, vk_dev);
         }

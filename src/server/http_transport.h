@@ -158,7 +158,7 @@ inline bool disconnected(SocketHandle fd) {
 
 class ResponsePipe {
 public:
-    static constexpr size_t max_buffered = 16 * 1024 * 1024;
+    static constexpr size_t max_buffered = 64 * 1024 * 1024;
     // Maximum time a single socket write may stall with zero bytes sent before
     // treating the peer as hung. Healthy streams that keep making progress or
     // waiting on normal generation are never capped by total duration.
@@ -169,7 +169,11 @@ public:
         std::lock_guard lock(mutex_);
         if (done_ || cancelled.load(std::memory_order_relaxed)) return false;
         if (bytes.empty()) return true;
-        if (bytes.size() > max_buffered - buffered_) {
+        // Allow a single complete finalized HTTP reply even if it exceeds the
+        // streaming backpressure buffer, so large non-streaming generations are
+        // never silently discarded with 0 bytes sent.
+        const bool single_http_reply = buffered_ == 0 && bytes_.empty() && bytes.starts_with("HTTP/1.1 ");
+        if (!single_http_reply && (buffered_ >= max_buffered || bytes.size() > max_buffered - buffered_)) {
             cancelled.store(true, std::memory_order_relaxed);
             ready_.notify_one();
             return false;

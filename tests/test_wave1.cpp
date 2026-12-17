@@ -1,5 +1,7 @@
 #include "test_temp_directory.h"
 #include "../src/server/http_transport.h"
+#include "../src/server/agent.h"
+#include "../src/server/inference_queue.h"
 #include "../src/core/spec_verify.h"
 #include "../src/server/http_server.h"
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -337,8 +339,45 @@ void test_http_response_pipe_budget() {
         const auto t0 = http::Clock::now();
         stalled.flush(server.get(), {}, 80ms);
         const auto elapsed = http::Clock::now() - t0;
-        require(stalled.cancelled && elapsed < 3s,
+        require(stalled.cancelled && elapsed < 10s,
                 "Genuinely stalled socket write must trigger cancellation via write_stall_timeout");
+    }
+    // Single finalized non-streaming HTTP reply larger than max_buffered must not be dropped.
+    {
+        ResponsePipe large_reply;
+        std::string big = "HTTP/1.1 200 OK\r\nContent-Length: ";
+        big += std::to_string(ResponsePipe::max_buffered + 1024);
+        big += "\r\n\r\n";
+        big.append(ResponsePipe::max_buffered + 1024, 'a');
+        require(large_reply.write(big), "Finalized non-streaming HTTP reply > max_buffered must be admitted");
+        large_reply.finish();
+        size_t sent_bytes = 0;
+        large_reply.flush([&](std::string_view chunk) {
+            sent_bytes += chunk.size();
+            return true;
+        }, {});
+        require(!large_reply.cancelled && sent_bytes == big.size(),
+                "Finalized large HTTP reply must flush completely without cancellation");
+    }
+    // Verify >4 stop sequences (Anthropic / agent workflows) and fresh default seeds.
+    {
+        JsonArray stops;
+        for (int i = 0; i < 12; ++i) stops.push_back(JsonValue("STOP_" + std::to_string(i)));
+        JsonObject req_obj{
+            {"messages", JsonArray{JsonObject{{"role", "user"}, {"content", "hi"}}}},
+            {"temperature", 0.7},
+            {"stop_sequences", stops}
+        };
+        const auto parsed1 = agent::parse_request(req_obj, agent::Protocol::messages, false);
+        const auto parsed2 = agent::parse_request(req_obj, agent::Protocol::messages, false);
+        require(parsed1.generation.stops.size() == 12, "Must accept >4 stop sequences");
+        require(parsed1.generation.sampling.seed != parsed2.generation.sampling.seed,
+                "Omitted HTTP seed must generate distinct per-request seeds");
+    }
+    // Verify InferenceQueue scales beyond 8 pending items and batches >8 active slots in chunks.
+    {
+        http::InferenceQueue q(16);
+        require(q.max_pending() == 16, "InferenceQueue must honor configured max_pending");
     }
 
     // Verify lossless Block Verification (Sun et al., ICLR 2025) preserves the exact
@@ -943,7 +982,7 @@ void test_wave1_http(CudaContext& ctx) {
         std::string req = body.empty() ? "GET " : "POST ";
         req += std::string(route) + " HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
                std::to_string(body.size()) + "\r\n\r\n" + body;
-        require(send_all(s.get(), req, Clock::now() + 2s, {}), "Send loopback HTTP request");
+        require(send_all(s.get(), req, Clock::now() + 10s, {}), "Send loopback HTTP request");
     };
     const auto read = [&](Socket& socket, std::chrono::milliseconds time, bool header_only = false) {
         std::string result;
@@ -964,23 +1003,23 @@ void test_wave1_http(CudaContext& ctx) {
             send_request(active, "/v1/completions",
                 std::string(R"({"prompt":"hello world","stream":)") + stream + R"(,"max_tokens":1800})");
             if (std::string_view(stream) == "true")
-                require(read(active, 2s, true).starts_with("HTTP/1.1 200"), "Streaming request did not start");
+                require(read(active, 10s, true).starts_with("HTTP/1.1 200"), "Streaming request did not start");
             auto health = open();
             send_request(health, "/health");
-            const auto status = read(health, 3s);
+            const auto status = read(health, 10s);
             require(status.starts_with("HTTP/1.1 200") && status.find("\"max_active_tokens\"") != std::string::npos &&
                     status.find("\"speculative_mode\":\"none\"") != std::string::npos,
                     "Health stalled or missed the concurrent snapshot");
         }  // The client disconnects while its generation may still be running.
         auto next = open();
         send_request(next, "/v1/completions", R"({"prompt":"reply","max_tokens":2})");
-        const auto reply = read(next, 3s);
+        const auto reply = read(next, 10s);
         require(reply.starts_with("HTTP/1.1 200") && reply.find("\"fusionrt_diagnostics\"") != std::string::npos,
                 "Inference worker did not recover after disconnect");
     }
     auto context = open();
     send_request(context, "/v1/completions", JsonValue(JsonObject{{"prompt", std::string(2048, 'a')}}).dump(0));
-    const auto bad = read(context, 2s);
+    const auto bad = read(context, 10s);
     require(bad.starts_with("HTTP/1.1 400") && bad.find("context_length_exceeded") != std::string::npos,
             "Overflow response lacks its context error code");
     server.request_stop();

@@ -60,6 +60,11 @@ private:
 
 class InferenceQueue {
 public:
+    explicit InferenceQueue(size_t max_pending = 64)
+        : max_pending_(std::max<size_t>(1, max_pending)) {}
+
+    size_t max_pending() const noexcept { return max_pending_; }
+
     struct Job {
         std::shared_ptr<ResponsePipe> pipe;
         InferenceTask task;
@@ -69,8 +74,7 @@ public:
     bool try_push(Job job) {
         std::lock_guard lock(mutex_);
         std::erase_if(pending_, [](const Job& pending) { return cancelled(pending); });
-        constexpr size_t max_pending = 8;
-        if (pending_.size() >= max_pending) return false;
+        if (pending_.size() >= max_pending_) return false;
         pending_.push_back(std::move(job));
         ready_.notify_one();
         return true;
@@ -147,8 +151,13 @@ public:
                 std::array<GenerationBatchItem*, kMaxFusedDecodeRows> items{};
                 size_t count = 0;
                 for (const auto& job : active) {
-                    if (job.batch_item && !cancelled(job)) items[count++] = job.batch_item;
-                    if (count == items.size()) break; // Extra rows still advance on the scalar path.
+                    if (job.batch_item && !cancelled(job)) {
+                        items[count++] = job.batch_item;
+                        if (count == items.size()) {
+                            if (!stop.stop_requested()) decode_round(std::span(items).first(count));
+                            count = 0;
+                        }
+                    }
                 }
                 if (count >= 2 && !stop.stop_requested()) decode_round(std::span(items).first(count));
             }
@@ -211,6 +220,7 @@ private:
     std::mutex mutex_;
     std::condition_variable_any ready_;
     std::deque<Job> pending_;
+    size_t max_pending_ = 64;
 };
 
 }  // namespace fusionrt::http

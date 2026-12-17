@@ -100,9 +100,11 @@ public:
 
     RequestBodyReservation(const RequestBodyReservation&) = delete;
     RequestBodyReservation(RequestBodyReservation&& other) noexcept : bytes_(std::exchange(other.bytes_, 0)) {}
-    ~RequestBodyReservation() {
-        if (bytes_) in_flight_.fetch_sub(bytes_, std::memory_order_relaxed);
+    void release() noexcept {
+        if (const size_t b = std::exchange(bytes_, 0))
+            in_flight_.fetch_sub(b, std::memory_order_relaxed);
     }
+    ~RequestBodyReservation() { release(); }
 
 private:
     static constexpr size_t limit_ = 256 * 1024 * 1024;
@@ -123,7 +125,7 @@ std::optional<Request> read_request(SocketHandle fd, std::optional<agent::Protoc
     // per-read stall timeout for the body so large multi-turn/multimodal
     // payloads never fail while bytes are actively arriving.
     const auto header_deadline = Clock::now() + 5s;
-    constexpr auto body_stall_timeout = 5s;
+    constexpr auto body_stall_timeout = 30s;
     constexpr size_t max_headers = 16 * 1024;
     std::string data;
     auto receive_head = [&] {
@@ -533,6 +535,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             }
         }();
         std::string{}.swap(req.body);
+        req.reservation.release();
         if (!parsed.is_object()) throw std::invalid_argument("Expected a JSON object");
         const auto& obj = parsed.as_object();
         const int context = backend.active_max_context ? backend.active_max_context() : backend.max_context;
@@ -651,7 +654,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             return backend.lifecycle_state() == ServeLifecycleState::Unloaded;
         }, true);
     }
-    InferenceQueue queue;
+    InferenceQueue queue(std::max<size_t>(64, static_cast<size_t>(std::max(1, backend.slots)) * 4));
     std::promise<void> ready;
     auto startup = ready.get_future();
     std::jthread worker([&](std::stop_token stop) {
@@ -730,11 +733,12 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         const bool monitor_only = incoming == 2;
         Socket client(accept(monitor_only ? monitor.get() : listener.get(), nullptr, nullptr));
         if (client.get() == invalid_socket) continue;
-        constexpr size_t max_connections = 32;
+        const size_t max_connections = std::max<size_t>(
+            128, (static_cast<size_t>(std::max(1, backend.slots)) + queue.max_pending()) * 2);
         if (connections.size() >= max_connections) {
             if (set_nonblocking(client.get())) {
                 const Write write = [&](std::string_view bytes) {
-                    return send_all(client.get(), bytes, Clock::now() + 100ms, shutdown);
+                    return send_all(client.get(), bytes, Clock::now() + 10ms, shutdown);
                 };
                 error(write, "503 Service Unavailable", "Too many connections");
             }
@@ -833,6 +837,12 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
                 if (model.can_serve_cuda_decode_batch()) model.serve_cuda_decode_batch(ctx, items);
             };
         }
+    } else if (model.num_slots() > 1) {
+        std::clog << "serve: --slots " << model.num_slots()
+                  << " requested, but continuous batching is disabled while "
+                  << (block_diffusion ? "block diffusion" :
+                      speculation.enabled() ? "speculative decoding" : "MoE route tracing")
+                  << " is active; serializing requests on 1 scheduler slot\n";
     }
     if (vision_configured) {
         backend.encode_vision = [&, vision](auto text, auto images, auto offsets, int context) {
@@ -915,7 +925,12 @@ void serve_http(VkContext& ctx, FusionModel& model, const BpeTokenizer& tokenize
                 const std::string& model_name, const std::string& host, int port,
                 const VulkanVisionEncoder* vision, std::span<const Image> preset_images,
                 ServeSpeculation speculation, std::stop_token shutdown, int dashboard_port) {
-    if (speculation.enabled()) throw std::invalid_argument("Speculative decoding requires CUDA");
+    if (!speculation.dflash2_checkpoint.empty())
+        throw std::invalid_argument("DFlash2 speculative decoding requires CUDA");
+    if (model.num_slots() > 1) {
+        std::clog << "serve: --slots " << model.num_slots()
+                  << " requested on Vulkan; continuous batching requires CUDA, serializing requests on 1 scheduler slot\n";
+    }
     const auto& cfg = model.config();
     ServeBackend backend{};
     backend.backend_name = "vulkan";

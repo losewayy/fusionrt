@@ -1,7 +1,10 @@
 #include "agent.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <limits>
+#include <random>
 #include <stdexcept>
 
 namespace fusionrt::agent {
@@ -78,7 +81,8 @@ std::string text_content(const JsonValue& v) {
 }
 
 struct ImageBudget {
-    static constexpr size_t max_rgb = 256 * 1024 * 1024;
+    static constexpr size_t max_rgb = 512 * 1024 * 1024;
+    static constexpr int max_images = 128;
     // Match the image decoder's 32 MiB compressed-byte limit, including base64 padding.
     static constexpr size_t max_base64 = 4 * ((32 * 1024 * 1024 + 2) / 3);
 
@@ -89,7 +93,7 @@ struct ImageBudget {
     void check(Role role) const {
         if (!allowed) throw std::invalid_argument("Image input requires a loaded --mmproj");
         if (role != Role::user) throw std::invalid_argument("Image input requires a user message");
-        if (count >= 32) throw std::invalid_argument("Too many images in request");
+        if (count >= max_images) throw std::invalid_argument("Too many images in request");
     }
     Image take(Image image) {
         if (image.rgb.size() > max_rgb - bytes)
@@ -469,7 +473,24 @@ GenerationParams parse_generation(const JsonObject& obj, const char* limit_key) 
            params.sampling.repeat_penalty);
     if (params.sampling.repeat_penalty < 1.0f) throw std::invalid_argument("repeat_penalty must be at least 1");
     params.sampling.top_k = static_cast<int>(integer(obj, "top_k", params.sampling.top_k, std::numeric_limits<int>::max()));
-    params.sampling.seed = static_cast<uint64_t>(integer(obj, "seed", params.sampling.seed, INT64_MAX));
+    if (field(obj, "seed").is_null()) {
+        // Draw a fresh per-request seed when omitted so stochastic HTTP requests
+        // do not repeat identical trajectories across retries or parallel calls.
+        static std::atomic<uint64_t> seed_counter{1};
+        static const uint64_t seed_base = [] {
+            std::random_device rd;
+            const uint64_t hi = static_cast<uint64_t>(rd());
+            const uint64_t lo = static_cast<uint64_t>(rd());
+            return (hi << 32) ^ lo ^ static_cast<uint64_t>(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+        }();
+        uint64_t x = seed_base + seed_counter.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        params.sampling.seed = x ^ (x >> 31);
+    } else {
+        params.sampling.seed = static_cast<uint64_t>(integer(obj, "seed", params.sampling.seed, INT64_MAX));
+    }
     params.sampling.validate();
     params.stream = boolean(obj, "stream");
     const auto& configured_stops = field(obj, "stop_sequences");
@@ -478,9 +499,10 @@ GenerationParams parse_generation(const JsonObject& obj, const char* limit_key) 
     else if (!stop.is_null()) {
         for (const auto& v : array(stop, "stop sequences")) params.stops.push_back(string(v, "stop sequence"));
     }
-    if (params.stops.size() > 4 || std::any_of(params.stops.begin(), params.stops.end(), [](const auto& s) {
+    constexpr size_t kMaxStopSequences = 64;
+    if (params.stops.size() > kMaxStopSequences || std::any_of(params.stops.begin(), params.stops.end(), [](const auto& s) {
         return s.empty();
-    })) throw std::invalid_argument("Expected up to four nonempty stop strings");
+    })) throw std::invalid_argument("Expected up to 64 nonempty stop strings");
     return params;
 }
 

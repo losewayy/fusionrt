@@ -82,7 +82,7 @@ inline std::string normalized_model_name(std::string_view name) {
 inline std::string discover_auto_mmproj(const std::string& model_path) {
     if (model_path.empty()) return {};
     const auto model_fs = utf8_fs_path(model_path);
-    if (model_fs.extension() != ".gguf") return {};
+    if (to_lower_ascii(fs_path_to_utf8(model_fs.extension())) != ".gguf") return {};
     const auto dir = model_fs.has_parent_path() ? model_fs.parent_path() : std::filesystem::path(".");
     std::error_code ec;
     if (!std::filesystem::is_directory(dir, ec) || ec) return {};

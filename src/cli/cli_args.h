@@ -72,9 +72,13 @@ struct SpeculativeArgs {
             throw std::invalid_argument("Expected --draft-tokens > 0 with --draft-model or --spec-mtp (auto requires --spec-mtp)");
         if (mtp && (!has_target || ngram > 0 || !draft_path.empty()))
             throw std::invalid_argument("--spec-mtp requires a target GGUF and excludes --spec-ngram and --draft-model");
-        if (!draft_path.empty() && (!has_target || ngram > 0 ||
-            std::filesystem::path(std::u8string(draft_path.begin(), draft_path.end())).extension() != ".gguf"))
-            throw std::invalid_argument("--draft-model requires a GGUF draft, a target model, and no --spec-ngram");
+        if (!draft_path.empty()) {
+            auto ext = std::filesystem::path(std::u8string(draft_path.begin(), draft_path.end())).extension().u8string();
+            std::string ext_lower(ext.begin(), ext.end());
+            for (char& c : ext_lower) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (!has_target || ngram > 0 || ext_lower != ".gguf")
+                throw std::invalid_argument("--draft-model requires a GGUF draft, a target model, and no --spec-ngram");
+        }
     }
 };
 
