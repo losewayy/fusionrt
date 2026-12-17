@@ -28,7 +28,7 @@ inline std::optional<cuda_ops::RankedMoe> plan(const CudaSparseMoELayer& layer, 
         layer.gpu_gate_up_w.dtype != DType::NVFP4 || layer.gpu_up_w.dtype != DType::NVFP4 ||
         layer.gpu_down_w.dtype != DType::NVFP4 || !layer.gpu_up_w.data || !layer.expert_store ||
         layer.expert_to_slot.size() != static_cast<size_t>(c.num_experts) ||
-        !pool.readonly_cache || pool.disjoint_l2 || pool.pinned_l2_active || pool.prefetch_slots ||
+        !pool.readonly_cache || pool.disjoint_l2 || pool.prefetch_slots ||
         !pool.async_ring || !pool.async_ring->device_ranks() ||
         c.top_k > pool.async_ring->max_k() || c.top_k > 8 || c.hidden_size != pool.async_ring->hidden() ||
         layer.cpu_gate_scale.bytes().empty() || layer.cpu_up_scale.bytes().empty()) return {};

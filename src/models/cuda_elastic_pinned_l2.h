@@ -1,0 +1,418 @@
+#pragma once
+
+#include "fusionrt/cost_model.h"
+#include "fusionrt/elastic_host_memory.h"
+
+#ifdef FUSIONRT_ENABLE_CUDA
+#include "fusionrt/cuda_backend.h"
+#include "expert_store.h"
+#include "../core/cpu_moe.h"
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace fusionrt {
+
+// Physical RAM floor for the elastic pinned L2 tier: respect both the OS-scaled
+// elastic host comfort watermark and any user-configured --ram-reserve-mib.
+inline size_t compute_pin_l2_floor_bytes(int ram_reserve_mib,
+                                         size_t os_watermark_bytes = elastic_host::free_watermark_bytes()) noexcept {
+    const size_t reserve = static_cast<size_t>(std::max(0, ram_reserve_mib)) << 20;
+    return std::max(os_watermark_bytes, reserve);
+}
+
+// Physical prefill-borrow tail width: double-buffered prefill borrows up to ~2*E
+// slots from the tail of L1, replacing the legacy hardcoded 1500-slot constant.
+inline int compute_pin_l2_borrow_cover(int l1_slots, int num_experts) noexcept {
+    if (l1_slots <= 0) return 0;
+    const int cover_width = std::max(0, num_experts) * 2;
+    return std::max(0, l1_slots - cover_width);
+}
+
+#ifdef FUSIONRT_ENABLE_CUDA
+
+struct PinL2Candidate {
+    int pl = 0;
+    int e = 0;
+    int tier = 0;   // 0 = cold, 1 = elastic tail, 2 = prefill-borrow tail
+    int l1_slot = -1;
+    double heat = 0.0;
+};
+
+// Non-blocking, OS-pressure-elastic pinned L2 expert slab cache.
+//
+// Populates pinned host slabs asynchronously on a single background thread so
+// model load and cold TTFT pay zero startup stall, preserves all GPU/CPU fast
+// paths (ranked_moe, native ModelOptNvfp4 prefill, mapped_rotations, window
+// restore), and releases tail slabs back to the OS whenever free RAM dips
+// below the comfort floor.
+class ElasticPinnedL2 {
+public:
+    static constexpr int kSlabSlots = 64;
+
+    struct Slab {
+        int slot_begin = 0;
+        int count = 0;
+        std::shared_ptr<uint8_t> gate_host;
+        std::shared_ptr<uint8_t> up_host;
+        std::shared_ptr<uint8_t> down_host;
+    };
+
+    ~ElasticPinnedL2() { release(); }
+
+    void start(int device_id,
+               int num_layers,
+               int num_experts,
+               size_t unit_gate,
+               size_t unit_up,
+               size_t unit_down,
+               int pin_l2_gib,
+               int ram_reserve_mib,
+               std::vector<std::shared_ptr<const ExpertStore>> stores,
+               std::vector<PinL2Candidate> candidates) {
+        release();
+        const size_t unit = unit_gate + unit_up + unit_down;
+        if (pin_l2_gib == 0 || num_layers <= 0 || num_experts <= 0 || unit == 0 || candidates.empty()) return;
+
+        // Release clean read-only mmap weight-upload pages back to standby so
+        // available RAM reflects real headroom rather than just-uploaded L1 pages.
+        (void)elastic_host::reclaim_if_pressured(/*force=*/true);
+        const size_t avail = query_host_available_memory_bytes();
+        floor_bytes_ = compute_pin_l2_floor_bytes(ram_reserve_mib);
+        size_t budget = (avail > floor_bytes_) ? (avail - floor_bytes_) : 0;
+        if (pin_l2_gib > 0) {
+            const size_t cap = static_cast<size_t>(pin_l2_gib) << 30;
+            budget = std::min(budget, cap);
+        }
+        if (budget < unit) {
+            std::clog << "MoE elastic pinned L2: skipped (avail_mib=" << (avail >> 20)
+                      << " floor_mib=" << (floor_bytes_ >> 20) << ")\n";
+            return;
+        }
+
+        // Priority order: cold experts (hottest first), then elastic tail,
+        // then prefill-borrow tail (highest L1 slot first, matching borrow order).
+        std::sort(candidates.begin(), candidates.end(), [](const PinL2Candidate& a, const PinL2Candidate& b) {
+            if (a.tier != b.tier) return a.tier < b.tier;
+            if (a.tier > 0 && a.l1_slot != b.l1_slot) return a.l1_slot > b.l1_slot;
+            if (a.heat != b.heat) return a.heat > b.heat;
+            return a.pl != b.pl ? a.pl < b.pl : a.e < b.e;
+        });
+
+        const size_t target = std::min(candidates.size(), budget / unit);
+        if (target == 0) return;
+        candidates.resize(target);
+
+        device_id_ = device_id;
+        num_layers_ = num_layers;
+        E_ = num_experts;
+        unit_gate_ = unit_gate;
+        unit_up_ = unit_up;
+        unit_down_ = unit_down;
+        target_slots_ = static_cast<int>(target);
+
+        const size_t total_gids = static_cast<size_t>(num_layers) * static_cast<size_t>(num_experts);
+        map_size_ = total_gids;
+        map_ = std::make_unique<std::atomic<int32_t>[]>(total_gids);
+        for (size_t i = 0; i < total_gids; ++i) map_[i].store(-1, std::memory_order_relaxed);
+
+        gate_ptrs_.assign(target, nullptr);
+        if (unit_up_ > 0) up_ptrs_.assign(target, nullptr);
+        down_ptrs_.assign(target, nullptr);
+        slot_to_gid_.assign(target, -1);
+        ready_slots_.store(0, std::memory_order_relaxed);
+        active_.store(true, std::memory_order_release);
+
+        std::clog << "MoE elastic pinned L2: async target_slots=" << target
+                  << " target_mib=" << ((target * unit) >> 20)
+                  << " avail_mib=" << (avail >> 20)
+                  << " floor_mib=" << (floor_bytes_ >> 20) << '\n';
+
+        // Populate slabs asynchronously on a dedicated low-contention background
+        // thread so model load / cold TTFT pay zero stall and inference CPU workers
+        // remain 100% uncontended.
+        worker_ = std::jthread([this, stores = std::move(stores), cands = std::move(candidates)](std::stop_token stop) {
+            populate_loop(stop, stores, cands);
+        });
+    }
+
+    void release() {
+        stop_worker();
+        active_.store(false, std::memory_order_release);
+        if (map_) {
+            for (size_t i = 0; i < map_size_; ++i) map_[i].store(-1, std::memory_order_relaxed);
+        }
+        std::lock_guard lock(mu_);
+        slabs_.clear();
+        gate_ptrs_.clear();
+        up_ptrs_.clear();
+        down_ptrs_.clear();
+        slot_to_gid_.clear();
+        map_.reset();
+        map_size_ = 0;
+        ready_slots_.store(0, std::memory_order_relaxed);
+        target_slots_ = 0;
+    }
+
+    bool active() const noexcept {
+        return active_.load(std::memory_order_acquire) && ready_slots_.load(std::memory_order_acquire) > 0;
+    }
+
+    bool enabled() const noexcept { return active_.load(std::memory_order_acquire); }
+    int ready_slots() const noexcept { return ready_slots_.load(std::memory_order_acquire); }
+    int target_slots() const noexcept { return target_slots_; }
+    size_t ready_bytes() const noexcept {
+        return static_cast<size_t>(std::max(0, ready_slots())) * (unit_gate_ + unit_up_ + unit_down_);
+    }
+
+    bool has(int pool_layer, int expert) const noexcept {
+        if (!active_.load(std::memory_order_acquire) || !map_ || pool_layer < 0 || expert < 0 || expert >= E_)
+            return false;
+        const size_t idx = static_cast<size_t>(pool_layer) * static_cast<size_t>(E_) + static_cast<size_t>(expert);
+        return idx < map_size_ && map_[idx].load(std::memory_order_acquire) >= 0;
+    }
+
+    const uint8_t* ptr(int pool_layer, int expert, size_t plane) const noexcept {
+        if (!active_.load(std::memory_order_acquire) || !map_ || pool_layer < 0 || expert < 0 || expert >= E_)
+            return nullptr;
+        const size_t idx = static_cast<size_t>(pool_layer) * static_cast<size_t>(E_) + static_cast<size_t>(expert);
+        if (idx >= map_size_) return nullptr;
+        const int32_t slot = map_[idx].load(std::memory_order_acquire);
+        if (slot < 0) return nullptr;
+        const size_t s = static_cast<size_t>(slot);
+        if (plane == 0) return s < gate_ptrs_.size() ? gate_ptrs_[s] : nullptr;
+        if (plane == 1) return s < up_ptrs_.size() ? up_ptrs_[s] : nullptr;
+        if (plane == 2) return s < down_ptrs_.size() ? down_ptrs_[s] : nullptr;
+        return nullptr;
+    }
+
+    // Populates `out` only when EVERY cold routed expert in `routes` is already
+    // resident in pinned L2. Returns false otherwise so callers seamlessly fall
+    // back to on-demand staging while background slabs populate or after trim.
+    bool fill_cpu_slabs(int pool_layer, std::span<const int32_t> routes,
+                        const int32_t* mapping, std::span<const int32_t> offloaded,
+                        std::vector<int32_t>& scratch_map, CpuMoeL2Slabs& out) const {
+        if (!active() || pool_layer < 0 || pool_layer >= num_layers_ || routes.empty()) return false;
+        const size_t base = static_cast<size_t>(pool_layer) * static_cast<size_t>(E_);
+        if (base + static_cast<size_t>(E_) > map_size_) return false;
+        scratch_map.assign(static_cast<size_t>(E_), -1);
+        bool any_cold = false;
+        for (const int32_t e : routes) {
+            if (e < 0 || e >= E_) continue;
+            const bool is_resident = mapping
+                ? (mapping[e] >= 0 && (offloaded.empty() || offloaded[static_cast<size_t>(e)] >= 0))
+                : false;
+            if (is_resident) continue;
+            any_cold = true;
+            const int32_t s = map_[base + static_cast<size_t>(e)].load(std::memory_order_acquire);
+            if (s < 0) return false;
+            scratch_map[static_cast<size_t>(e)] = s;
+        }
+        if (!any_cold) return false;
+        out.slab_slots = 1;
+        out.unit_gate = unit_gate_;
+        out.unit_up = unit_up_;
+        out.unit_down = unit_down_;
+        out.gate_slabs = gate_ptrs_;
+        out.up_slabs = up_ptrs_;
+        out.down_slabs = down_ptrs_;
+        out.expert_to_l2_slot = scratch_map.data();
+        out.num_experts = E_;
+        return true;
+    }
+
+    // Must be called ONLY at quiescent boundaries (after GPU copy streams and
+    // CPU MoE workers are synchronized/idle) so no consumer holds slab pointers.
+    // Releases lowest-priority tail slabs back to the OS until free RAM recovers
+    // above floor_bytes_ (or all slabs are freed).
+    size_t trim_if_pressured(size_t simulated_avail_bytes = 0, bool force_simulated = false) {
+        if (!enabled()) return 0;
+        const size_t avail = force_simulated ? simulated_avail_bytes : query_host_available_memory_bytes();
+        if (avail == 0 || avail >= floor_bytes_) return 0;
+
+        // Stop background population before mutating slabs_ so no new slabs are pushed.
+        stop_worker();
+
+        std::lock_guard lock(mu_);
+        if (slabs_.empty()) return 0;
+        const size_t unit = unit_gate_ + unit_up_ + unit_down_;
+        const size_t deficit = floor_bytes_ - avail;
+        size_t freed_bytes = 0;
+        int freed_slabs = 0;
+        while (!slabs_.empty() && freed_bytes < deficit) {
+            const Slab& tail = slabs_.back();
+            for (int i = 0; i < tail.count; ++i) {
+                const size_t s = static_cast<size_t>(tail.slot_begin + i);
+                if (s < slot_to_gid_.size() && slot_to_gid_[s] >= 0) {
+                    const size_t idx = static_cast<size_t>(slot_to_gid_[s]);
+                    if (idx < map_size_) map_[idx].store(-1, std::memory_order_release);
+                    slot_to_gid_[s] = -1;
+                }
+                if (s < gate_ptrs_.size()) gate_ptrs_[s] = nullptr;
+                if (s < up_ptrs_.size()) up_ptrs_[s] = nullptr;
+                if (s < down_ptrs_.size()) down_ptrs_[s] = nullptr;
+            }
+            const size_t slab_bytes = static_cast<size_t>(tail.count) * unit;
+            ready_slots_.fetch_sub(tail.count, std::memory_order_release);
+            slabs_.pop_back();
+            freed_bytes += slab_bytes;
+            ++freed_slabs;
+        }
+        if (freed_slabs > 0) {
+            std::clog << "MoE elastic pinned L2 trim: freed_slabs=" << freed_slabs
+                      << " freed_mib=" << (freed_bytes >> 20)
+                      << " remaining_slots=" << ready_slots_.load(std::memory_order_relaxed)
+                      << " avail_mib=" << (avail >> 20)
+                      << " floor_mib=" << (floor_bytes_ >> 20) << '\n';
+        }
+        return freed_bytes;
+    }
+
+private:
+    void stop_worker() {
+        if (worker_.joinable()) {
+            worker_.request_stop();
+            worker_.join();
+        }
+    }
+
+    static std::shared_ptr<uint8_t> alloc_pinned(size_t bytes) {
+        if (bytes == 0) return {};
+        void* p = nullptr;
+        if (cuda_host_alloc(&p, bytes, cudaHostAllocPortable) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return {};
+        }
+        return std::shared_ptr<uint8_t>(static_cast<uint8_t*>(p), [](uint8_t* ptr) {
+            if (ptr) (void)cuda_host_free(ptr);
+        });
+    }
+
+    void populate_loop(std::stop_token stop,
+                       const std::vector<std::shared_ptr<const ExpertStore>>& stores,
+                       const std::vector<PinL2Candidate>& cands) {
+        const auto t0 = std::chrono::steady_clock::now();
+        int prev = -1;
+        (void)cudaGetDevice(&prev);
+        if (device_id_ >= 0) (void)cudaSetDevice(device_id_);
+
+        const size_t unit = unit_gate_ + unit_up_ + unit_down_;
+        size_t cursor = 0;
+        while (cursor < cands.size() && !stop.stop_requested()) {
+            const int cap = static_cast<int>(std::min<size_t>(kSlabSlots, cands.size() - cursor));
+            const size_t slab_bytes = static_cast<size_t>(cap) * unit;
+            size_t avail = query_host_available_memory_bytes();
+            if (avail > 0 && (avail <= floor_bytes_ || avail - floor_bytes_ < slab_bytes)) {
+                // Reclaim clean read-only mmap pages first so file cache does not
+                // masquerade as private desktop RAM pressure.
+                (void)elastic_host::reclaim_if_pressured(/*force=*/true);
+                avail = query_host_available_memory_bytes();
+                if (avail > 0 && (avail <= floor_bytes_ || avail - floor_bytes_ < slab_bytes)) {
+                    // Genuine desktop RAM headroom limit: pause growth cleanly.
+                    break;
+                }
+            }
+
+            Slab slab;
+            slab.slot_begin = static_cast<int>(cursor);
+            slab.count = cap;
+            slab.gate_host = alloc_pinned(static_cast<size_t>(cap) * unit_gate_);
+            if (unit_gate_ > 0 && !slab.gate_host) break;
+            if (unit_up_ > 0) {
+                slab.up_host = alloc_pinned(static_cast<size_t>(cap) * unit_up_);
+                if (!slab.up_host) break;
+            }
+            slab.down_host = alloc_pinned(static_cast<size_t>(cap) * unit_down_);
+            if (unit_down_ > 0 && !slab.down_host) break;
+
+            bool aborted = false;
+            for (int i = 0; i < cap; ++i) {
+                if (stop.stop_requested()) {
+                    aborted = true;
+                    break;
+                }
+                const auto& c = cands[cursor + static_cast<size_t>(i)];
+                if (c.pl < 0 || static_cast<size_t>(c.pl) >= stores.size() || !stores[static_cast<size_t>(c.pl)])
+                    continue;
+                const auto& store = *stores[static_cast<size_t>(c.pl)];
+                if (unit_gate_ > 0)
+                    store.expert(0, c.e).pack(slab.gate_host.get() + static_cast<size_t>(i) * unit_gate_, 0, unit_gate_);
+                if (unit_up_ > 0)
+                    store.expert(1, c.e).pack(slab.up_host.get() + static_cast<size_t>(i) * unit_up_, 0, unit_up_);
+                if (unit_down_ > 0)
+                    store.expert(2, c.e).pack(slab.down_host.get() + static_cast<size_t>(i) * unit_down_, 0, unit_down_);
+            }
+            if (aborted) break;
+
+            // Publish slot pointers BEFORE setting atomic map_ entries with release semantics.
+            {
+                std::lock_guard lock(mu_);
+                for (int i = 0; i < cap; ++i) {
+                    const size_t s = cursor + static_cast<size_t>(i);
+                    const auto& c = cands[s];
+                    if (unit_gate_ > 0) gate_ptrs_[s] = slab.gate_host.get() + static_cast<size_t>(i) * unit_gate_;
+                    if (unit_up_ > 0) up_ptrs_[s] = slab.up_host.get() + static_cast<size_t>(i) * unit_up_;
+                    if (unit_down_ > 0) down_ptrs_[s] = slab.down_host.get() + static_cast<size_t>(i) * unit_down_;
+                    const size_t idx = static_cast<size_t>(c.pl) * static_cast<size_t>(E_) + static_cast<size_t>(c.e);
+                    slot_to_gid_[s] = static_cast<int32_t>(idx);
+                    map_[idx].store(static_cast<int32_t>(s), std::memory_order_release);
+                }
+                slabs_.push_back(std::move(slab));
+            }
+            ready_slots_.fetch_add(cap, std::memory_order_release);
+            cursor += static_cast<size_t>(cap);
+
+            // Periodically trim clean mmap source pages read during packing so
+            // they do not double-count against our newly pinned slabs.
+            if ((cursor / kSlabSlots) % 8 == 0) {
+                (void)elastic_host::reclaim_if_pressured(/*force=*/false);
+            }
+        }
+        (void)elastic_host::reclaim_if_pressured(/*force=*/false);
+        if (prev >= 0 && prev != device_id_) (void)cudaSetDevice(prev);
+
+        if (!stop.stop_requested() && cursor > 0) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::clog << "MoE elastic pinned L2 ready: slots=" << cursor << "/" << cands.size()
+                      << " pinned_mib=" << ((cursor * unit) >> 20)
+                      << " bg_pack_ms=" << ms << '\n';
+        }
+    }
+
+    int device_id_ = -1;
+    int num_layers_ = 0;
+    int E_ = 0;
+    size_t unit_gate_ = 0;
+    size_t unit_up_ = 0;
+    size_t unit_down_ = 0;
+    size_t floor_bytes_ = 0;
+    int target_slots_ = 0;
+
+    std::atomic<bool> active_{false};
+    std::atomic<int> ready_slots_{0};
+    std::unique_ptr<std::atomic<int32_t>[]> map_;
+    size_t map_size_ = 0;
+
+    mutable std::mutex mu_;
+    std::vector<Slab> slabs_;
+    std::vector<const uint8_t*> gate_ptrs_;
+    std::vector<const uint8_t*> up_ptrs_;
+    std::vector<const uint8_t*> down_ptrs_;
+    std::vector<int32_t> slot_to_gid_;
+    std::jthread worker_;
+};
+
+#endif  // FUSIONRT_ENABLE_CUDA
+
+}  // namespace fusionrt

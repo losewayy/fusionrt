@@ -1,6 +1,7 @@
 #include "../src/models/cuda_memory_budget.h"
 #include "../src/core/host_pin_budget.h"
 #include "../src/core/unified_cost_planner.h"
+#include "../src/models/cuda_elastic_pinned_l2.h"
 #include "../src/models/expert_store.h"
 #include "../src/cuda/qwen4_prefill_policy.h"
 
@@ -470,6 +471,18 @@ void unified_cost_planner_tests() {
             24 * gib, 32 * gib, 4 * gib, 4 * gib, 8 * gib, true, 64 * mib, 4 * gib);
         require(rec.checkpoint_bytes == 512 * mib && rec.kv_bytes == 4 * gib,
                 "Recurrent host cache must size checkpoints from snapshot size and honor max_kv_bytes");
+    }
+
+    // 7. Elastic pinned L2 physical floor and borrow-cover width (no hardcoded 5632 MiB or 1500 slots).
+    {
+        require(compute_pin_l2_floor_bytes(0, 4 * gib) == 4 * gib,
+                "Pinned L2 floor must track OS comfort watermark when ram_reserve_mib is 0");
+        require(compute_pin_l2_floor_bytes(8192, 4 * gib) == 8 * gib,
+                "Pinned L2 floor must honor larger explicit --ram-reserve-mib");
+        require(compute_pin_l2_borrow_cover(5000, 256) == 5000 - 512,
+                "Pinned L2 borrow cover must derive from 2*E rather than hardcoded 1500");
+        require(compute_pin_l2_borrow_cover(300, 256) == 0,
+                "Pinned L2 borrow cover must clamp cleanly to 0 for small pools");
     }
 }
 }  // namespace

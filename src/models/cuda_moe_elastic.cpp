@@ -183,7 +183,7 @@ size_t CudaMoePool::yield_elastic_vram(CudaContext& ctx, size_t bytes) {
     // Only use the extra band when the mapped loader retained a host copy.
     // The prefix may have been retired after upload; do not evict that prefix.
     int floor = min_l1_slots;
-    if (host_copy_begin >= 0 && !pinned_l2_active && !disjoint_l2 && !prefetch)
+    if (host_copy_begin >= 0 && !disjoint_l2 && !prefetch)
         floor = std::max(vmm_gate->config().fixed_cells, host_copy_begin);
     const int min_safe = std::max(floor, static_cast<int>(layers.size()) + 16);
     if (l1_slots <= min_safe) return 0;
@@ -277,7 +277,7 @@ size_t CudaMoePool::regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_byt
 size_t CudaMoePool::elastic_shrinkable_bytes(bool allocation_failed) const {
     if (!has_elastic_vmm() || !readonly_cache || prefill_active || prefetch_slots > 0) return 0;
     int floor = min_l1_slots;
-    if (allocation_failed && host_copy_begin >= 0 && !pinned_l2_active && !disjoint_l2 && !prefetch) {
+    if (allocation_failed && host_copy_begin >= 0 && !disjoint_l2 && !prefetch) {
         floor = std::max(vmm_gate->config().fixed_cells, host_copy_begin);
     }
     const int min_safe = std::max(floor, static_cast<int>(layers.size()) + 16);

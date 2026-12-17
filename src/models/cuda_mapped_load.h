@@ -34,7 +34,7 @@ public:
                std::span<const PoolAssign> assignments,
                const std::vector<std::vector<int32_t>>& ranks, bool uploaded_embeddings) {
 #ifdef _WIN32
-        if (!pool.has_elastic_vmm() || pool.pinned_l2_active || raw.layers.empty() ||
+        if (!pool.has_elastic_vmm() || raw.layers.empty() ||
             pool.E <= 0 || pool.min_l1_slots <= 0 || pool.min_l1_slots > pool.l1_slots) return;
         SYSTEM_INFO info{};
         GetSystemInfo(&info);

@@ -966,7 +966,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
     if (built_pools.size() == 1 && readonly_cache && !stage.capacity())
         uploads.start(ctx, raw, *built_pools.front(), pool_assign, ranked_experts);
     resident_upload::MappedLoad mapped_load;
-    if (uploads.queued() && cfg_out.moe.pin_l2_gib == 0)
+    if (uploads.queued())
         mapped_load.start(raw, *built_pools.front(), pool_assign, ranked_experts,
                           !gather_tok_embeddings && !offload_tok_embeddings);
 
@@ -1287,7 +1287,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             // Chunk selection and archive keys consult this storage before the
             // first dispatch. Commit the arithmetic choice once, including fallback.
             if (p->preserve_ranks) {
-                p->preserve_ranks = !p->pinned_l2_active && !p->disjoint_l2 &&
+                p->preserve_ranks = !p->disjoint_l2 &&
                     ranked_moe::can_allocate(*p, ctx) && p->ensure_async_ring(ctx) &&
                     p->async_ring->device_ranks() != nullptr;
             }

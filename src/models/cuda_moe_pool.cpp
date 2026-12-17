@@ -286,23 +286,8 @@ void CudaMoePool::stage_readonly_upload(std::vector<ExpertUpload>& copies, const
 }
 
 void CudaMoePool::release_pinned_l2() {
-    if (device_id >= 0) {
-        int prev = -1;
-        (void)cudaGetDevice(&prev);
-        (void)cudaSetDevice(device_id);
-        if (d_pin_l2_gate_ptrs) { (void)cudaFree(d_pin_l2_gate_ptrs); d_pin_l2_gate_ptrs = nullptr; }
-        if (d_pin_l2_up_ptrs) { (void)cudaFree(d_pin_l2_up_ptrs); d_pin_l2_up_ptrs = nullptr; }
-        if (d_pin_l2_down_ptrs) { (void)cudaFree(d_pin_l2_down_ptrs); d_pin_l2_down_ptrs = nullptr; }
-        if (prev >= 0 && prev != device_id) (void)cudaSetDevice(prev);
-    }
-    pinned_l2_gate_ptrs.clear();
-    pinned_l2_up_ptrs.clear();
-    pinned_l2_down_ptrs.clear();
-    pinned_l2_map.clear();
-    pinned_l2_slabs.clear();
-    pinned_l2_active = false;
-    pinned_l2_slots = 0;
-    pinned_l2_bytes = 0;
+    pinned_l2.release();
+    pin_l2_cpu_scratch_map_.clear();
 }
 
 void CudaMoePool::init_pinned_l2(CudaContext& ctx, int pin_l2_gib, int ram_reserve_mib) {
@@ -310,45 +295,20 @@ void CudaMoePool::init_pinned_l2(CudaContext& ctx, int pin_l2_gib, int ram_reser
     const size_t unit = slot_weight_bytes();
     if (pin_l2_gib == 0 || !readonly_cache || layers.empty() || E <= 0 || unit == 0) return;
 
-    const auto t0 = std::chrono::steady_clock::now();
-    // Release clean read-only mmap weight-upload pages from our working set back
-    // to Windows standby first so query_host_available_memory_bytes() reflects
-    // true available RAM (not our own just-loaded L1 weight pages).
-    (void)elastic_host::reclaim_if_pressured(/*force=*/true);
-    const size_t avail = query_host_available_memory_bytes();
-    const size_t floor_bytes = std::max<size_t>(
-        size_t{5632} << 20, static_cast<size_t>(std::max(0, ram_reserve_mib)) << 20);
-    size_t budget = (avail > floor_bytes) ? (avail - floor_bytes) : 0;
-    if (pin_l2_gib > 0) {
-        const size_t cap = static_cast<size_t>(pin_l2_gib) << 30;
-        budget = std::min(budget, cap);
-    }
-    if (budget < unit) {
-        std::clog << "MoE pinned L2 tier: skipped (avail_mib=" << (avail >> 20)
-                  << " floor_mib=" << (floor_bytes >> 20) << ")\n";
-        return;
-    }
-
-    struct Cand {
-        int pl;
-        int e;
-        int tier;   // 0 = cold, 1 = elastic tail, 2 = prefill-borrow tail
-        int l1_slot;
-        double heat;
-    };
-    std::vector<Cand> cands;
+    device_id = ctx.info().device_id;
+    std::vector<std::shared_ptr<const ExpertStore>> stores(layers.size());
+    std::vector<PinL2Candidate> cands;
     cands.reserve(layers.size() * static_cast<size_t>(E));
-    int total_cold = 0;
-    const int borrow_cover = std::max(0, l1_slots - 1500);
+    const int borrow_cover = compute_pin_l2_borrow_cover(l1_slots, E);
     for (size_t pl = 0; pl < layers.size(); ++pl) {
         const auto* ml = layers[pl].layer;
         if (!ml || !ml->expert_store) continue;
+        stores[pl] = ml->expert_store;
         for (int e = 0; e < E; ++e) {
             const int l1_s = ml->expert_to_slot[static_cast<size_t>(e)];
             int tier = -1;
             if (l1_s < 0) {
                 tier = 0;
-                ++total_cold;
             } else if (min_l1_slots > 0 && l1_s >= min_l1_slots && l1_s < l1_slots) {
                 tier = 1;
             } else if (l1_s >= borrow_cover && l1_s < l1_slots) {
@@ -359,179 +319,15 @@ void CudaMoePool::init_pinned_l2(CudaContext& ctx, int pin_l2_gib, int ram_reser
             cands.push_back({static_cast<int>(pl), e, tier, l1_s, arena.placement_heat(gid)});
         }
     }
-    // Pin cold experts first (hottest first by .fprof heat), then elastic tail,
-    // then prefill-borrowable tail (highest L1 slot first, matching borrow order).
-    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
-        if (a.tier != b.tier) return a.tier < b.tier;
-        if (a.tier > 0 && a.l1_slot != b.l1_slot) return a.l1_slot > b.l1_slot;
-        if (a.heat != b.heat) return a.heat > b.heat;
-        return a.pl != b.pl ? a.pl < b.pl : a.e < b.e;
-    });
-
-    const size_t max_by_budget = budget / unit;
-    const size_t target_slots = std::min(cands.size(), max_by_budget);
-    if (target_slots == 0) return;
-
-    const int dev = ctx.info().device_id;
-    device_id = dev;
-    int prev = -1;
-    (void)cudaGetDevice(&prev);
-    (void)cudaSetDevice(dev);
-
-    auto alloc_pinned = [](size_t bytes) -> std::shared_ptr<uint8_t> {
-        if (bytes == 0) return {};
-        void* p = nullptr;
-        if (cuda_host_alloc(&p, bytes, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return {};
-        }
-        return std::shared_ptr<uint8_t>(static_cast<uint8_t*>(p), [](uint8_t* ptr) {
-            if (ptr) (void)cuda_host_free(ptr);
-        });
-    };
-    auto get_dev_ptr = [](const std::shared_ptr<uint8_t>& h) -> const uint8_t* {
-        if (!h) return nullptr;
-        void* dp = nullptr;
-        if (cudaHostGetDevicePointer(&dp, h.get(), 0) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return nullptr;
-        }
-        return static_cast<const uint8_t*>(dp);
-    };
-
-    pinned_l2_gate_ptrs.reserve(target_slots);
-    if (unit_up > 0) pinned_l2_up_ptrs.reserve(target_slots);
-    pinned_l2_down_ptrs.reserve(target_slots);
-    std::vector<const uint8_t*> dev_gate_slots;
-    std::vector<const uint8_t*> dev_up_slots;
-    std::vector<const uint8_t*> dev_down_slots;
-    dev_gate_slots.reserve(target_slots);
-    if (unit_up > 0) dev_up_slots.reserve(target_slots);
-    dev_down_slots.reserve(target_slots);
-
-    bool mapped_ok = true;
-    size_t allocated = 0;
-    while (allocated < target_slots) {
-        const int cap = static_cast<int>(std::min<size_t>(kPinL2SlabSlots, target_slots - allocated));
-        L2Slab slab;
-        slab.cap_slots = cap;
-        slab.gate_host = alloc_pinned(static_cast<size_t>(cap) * unit_gate);
-        if (!slab.gate_host) break;
-        slab.gate_dev = get_dev_ptr(slab.gate_host);
-        if (unit_up > 0) {
-            slab.up_host = alloc_pinned(static_cast<size_t>(cap) * unit_up);
-            if (!slab.up_host) break;
-            slab.up_dev = get_dev_ptr(slab.up_host);
-        }
-        slab.down_host = alloc_pinned(static_cast<size_t>(cap) * unit_down);
-        if (!slab.down_host) break;
-        slab.down_dev = get_dev_ptr(slab.down_host);
-        if (!slab.gate_dev || !slab.down_dev || (unit_up > 0 && !slab.up_dev)) mapped_ok = false;
-        for (int i = 0; i < cap; ++i) {
-            pinned_l2_gate_ptrs.push_back(slab.gate_host.get() + static_cast<size_t>(i) * unit_gate);
-            dev_gate_slots.push_back(slab.gate_dev ? slab.gate_dev + static_cast<size_t>(i) * unit_gate : nullptr);
-            if (unit_up > 0) {
-                pinned_l2_up_ptrs.push_back(slab.up_host.get() + static_cast<size_t>(i) * unit_up);
-                dev_up_slots.push_back(slab.up_dev ? slab.up_dev + static_cast<size_t>(i) * unit_up : nullptr);
-            }
-            pinned_l2_down_ptrs.push_back(slab.down_host.get() + static_cast<size_t>(i) * unit_down);
-            dev_down_slots.push_back(slab.down_dev ? slab.down_dev + static_cast<size_t>(i) * unit_down : nullptr);
-        }
-        pinned_l2_slabs.push_back(std::move(slab));
-        allocated += static_cast<size_t>(cap);
-    }
-    if (allocated == 0) {
-        if (prev >= 0 && prev != dev) (void)cudaSetDevice(prev);
-        release_pinned_l2();
-        return;
-    }
-
-    const size_t total_gids = layers.size() * static_cast<size_t>(E);
-    pinned_l2_map.assign(total_gids, -1);
-    std::vector<const uint8_t*> h_dev_gate(total_gids, nullptr);
-    std::vector<const uint8_t*> h_dev_up;
-    if (unit_up > 0) h_dev_up.assign(total_gids, nullptr);
-    std::vector<const uint8_t*> h_dev_down(total_gids, nullptr);
-    for (size_t s = 0; s < allocated; ++s) {
-        const auto& c = cands[s];
-        const size_t idx = static_cast<size_t>(c.pl) * static_cast<size_t>(E) + static_cast<size_t>(c.e);
-        pinned_l2_map[idx] = static_cast<int32_t>(s);
-        h_dev_gate[idx] = dev_gate_slots[s];
-        if (unit_up > 0) h_dev_up[idx] = dev_up_slots[s];
-        h_dev_down[idx] = dev_down_slots[s];
-    }
-
-    // Parallel pre-encode all pinned experts into GPU-ready BlockNvfp4 slabs.
-    auto& workers = ctx.cpu_workers();
-    const auto pack_range = [&](int64_t begin, int64_t end) {
-        for (int64_t s = begin; s < end; ++s) {
-            const auto& c = cands[static_cast<size_t>(s)];
-            const auto* ml = layers[static_cast<size_t>(c.pl)].layer;
-            auto* dst_g = const_cast<uint8_t*>(pinned_l2_gate_ptrs[static_cast<size_t>(s)]);
-            if (unit_gate > 0) ml->expert_store->expert(0, c.e).pack(dst_g, 0, unit_gate);
-            if (unit_up > 0) {
-                auto* dst_u = const_cast<uint8_t*>(pinned_l2_up_ptrs[static_cast<size_t>(s)]);
-                ml->expert_store->expert(1, c.e).pack(dst_u, 0, unit_up);
-            }
-            auto* dst_d = const_cast<uint8_t*>(pinned_l2_down_ptrs[static_cast<size_t>(s)]);
-            if (unit_down > 0) ml->expert_store->expert(2, c.e).pack(dst_d, 0, unit_down);
-        }
-    };
-    if (workers.count() > 1 && allocated >= 16) {
-        workers.run(static_cast<int64_t>(allocated), pack_range);
-    } else {
-        pack_range(0, static_cast<int64_t>(allocated));
-    }
-    // Trim source mmap pages read during packing back to OS standby so clean
-    // mmap pages do not double-count against the pinned L2 slabs.
-    (void)elastic_host::reclaim_if_pressured(/*force=*/true);
-
-    if (mapped_ok) {
-        const size_t tbl_bytes = total_gids * sizeof(const uint8_t*);
-        bool ok = (cudaMalloc(reinterpret_cast<void**>(&d_pin_l2_gate_ptrs), tbl_bytes) == cudaSuccess) &&
-                  (cudaMalloc(reinterpret_cast<void**>(&d_pin_l2_down_ptrs), tbl_bytes) == cudaSuccess) &&
-                  (cudaMemcpy(d_pin_l2_gate_ptrs, h_dev_gate.data(), tbl_bytes, cudaMemcpyHostToDevice) == cudaSuccess) &&
-                  (cudaMemcpy(d_pin_l2_down_ptrs, h_dev_down.data(), tbl_bytes, cudaMemcpyHostToDevice) == cudaSuccess);
-        if (ok && unit_up > 0) {
-            ok = (cudaMalloc(reinterpret_cast<void**>(&d_pin_l2_up_ptrs), tbl_bytes) == cudaSuccess) &&
-                 (cudaMemcpy(d_pin_l2_up_ptrs, h_dev_up.data(), tbl_bytes, cudaMemcpyHostToDevice) == cudaSuccess);
-        }
-        if (!ok) {
-            (void)cudaGetLastError();
-            if (d_pin_l2_gate_ptrs) { (void)cudaFree(d_pin_l2_gate_ptrs); d_pin_l2_gate_ptrs = nullptr; }
-            if (d_pin_l2_up_ptrs) { (void)cudaFree(d_pin_l2_up_ptrs); d_pin_l2_up_ptrs = nullptr; }
-            if (d_pin_l2_down_ptrs) { (void)cudaFree(d_pin_l2_down_ptrs); d_pin_l2_down_ptrs = nullptr; }
-        }
-    }
-    if (prev >= 0 && prev != dev) (void)cudaSetDevice(prev);
-
-    pinned_l2_slots = static_cast<int>(allocated);
-    pinned_l2_bytes = allocated * unit;
-    pinned_l2_active = true;
-    const double pack_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::clog << "MoE pinned L2 tier: slots=" << pinned_l2_slots << "/" << total_cold
-              << " pinned_mib=" << (pinned_l2_bytes >> 20)
-              << " avail_before_mib=" << (avail >> 20)
-              << " ram_floor_mib=" << (floor_bytes >> 20)
-              << " zc_mapped=" << (pin_l2_zc_ready() ? 1 : 0)
-              << " pack_ms=" << pack_ms << '\n';
+    pinned_l2.start(device_id, static_cast<int>(layers.size()), E,
+                    unit_gate, unit_up, unit_down, pin_l2_gib, ram_reserve_mib,
+                    std::move(stores), std::move(cands));
 }
 
-bool CudaMoePool::fill_cpu_pinned_l2_slabs(int pool_layer, std::span<const int32_t> /*routes*/,
-                                           const int32_t* /*mapping*/, std::span<const int32_t> /*offloaded*/,
+bool CudaMoePool::fill_cpu_pinned_l2_slabs(int pool_layer, std::span<const int32_t> routes,
+                                           const int32_t* mapping, std::span<const int32_t> offloaded,
                                            CpuMoeL2Slabs& out) const {
-    if (!pinned_l2_active || pool_layer < 0 || static_cast<size_t>(pool_layer) >= layers.size()) return false;
-    const int32_t* lmap = pinned_l2_map.data() + static_cast<size_t>(pool_layer) * static_cast<size_t>(E);
-    out.slab_slots = 1;
-    out.unit_gate = unit_gate;
-    out.unit_up = unit_up;
-    out.unit_down = unit_down;
-    out.gate_slabs = pinned_l2_gate_ptrs;
-    out.up_slabs = pinned_l2_up_ptrs;
-    out.down_slabs = pinned_l2_down_ptrs;
-    out.expert_to_l2_slot = lmap;
-    out.num_experts = E;
-    return true;
+    return pinned_l2.fill_cpu_slabs(pool_layer, routes, mapping, offloaded, pin_l2_cpu_scratch_map_, out);
 }
 
 bool CudaMoePool::init_disjoint_l2(int cold_slots, int spare_slots) {
@@ -1222,12 +1018,31 @@ bool CudaMoePool::decode_upload_submitted(bool wait) {
 void CudaMoePool::issue_decode_upload() {
     std::vector<ExpertUpload> copies;
     copies.reserve(pending_commits.size() * 3);
-    for (const auto& c : pending_commits)
-        append_readonly_upload(copies, *layers[static_cast<size_t>(c.pool_layer)].layer, c.expert, c.slot);
     // The issuer runs independently of verification. A global graph capture
     // forbids even querying our staging-slot events from this thread.
     const std::lock_guard submission(cuda_graph_submission_mutex());
-    readonly_cache->upload(copies, swap_stream, ExpertUploadPhase::Decode);
+    for (const auto& c : pending_commits) {
+        if (pin_l2_has(c.pool_layer, c.expert)) {
+            if (unit_gate > 0) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                    gpu_gate_up_w.ptr<uint8_t>() + static_cast<size_t>(c.slot) * unit_gate,
+                    pin_l2_ptr(c.pool_layer, c.expert, 0), unit_gate, cudaMemcpyHostToDevice, swap_stream));
+            }
+            if (unit_up > 0) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                    gpu_up_w.ptr<uint8_t>() + static_cast<size_t>(c.slot) * unit_up,
+                    pin_l2_ptr(c.pool_layer, c.expert, 1), unit_up, cudaMemcpyHostToDevice, swap_stream));
+            }
+            if (unit_down > 0) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                    gpu_down_w.ptr<uint8_t>() + static_cast<size_t>(c.slot) * unit_down,
+                    pin_l2_ptr(c.pool_layer, c.expert, 2), unit_down, cudaMemcpyHostToDevice, swap_stream));
+            }
+        } else {
+            append_readonly_upload(copies, *layers[static_cast<size_t>(c.pool_layer)].layer, c.expert, c.slot);
+        }
+    }
+    if (!copies.empty()) readonly_cache->upload(copies, swap_stream, ExpertUploadPhase::Decode);
     FUSIONRT_CUDA_CHECK(cudaEventRecord(swap_done_ev, swap_stream));
 }
 
@@ -1771,25 +1586,25 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
             GlobalExpertArena::split_id(gid, E, &l, &e);
             if (l < 0 || e < 0) continue;
             const auto& layer = *layers[static_cast<size_t>(l)].layer;
+            const auto ready = shared ? shared->restored_planes(*this, s, gid) : std::array<bool, 3>{};
             if (pin_l2_has(l, e)) {
-                if (unit_gate > 0) {
+                if (unit_gate > 0 && !ready[0]) {
                     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
                         gpu_gate_up_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_gate,
                         pin_l2_ptr(l, e, 0), unit_gate, cudaMemcpyHostToDevice, swap_stream));
                 }
-                if (unit_up > 0) {
+                if (unit_up > 0 && !ready[1]) {
                     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
                         gpu_up_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_up,
                         pin_l2_ptr(l, e, 1), unit_up, cudaMemcpyHostToDevice, swap_stream));
                 }
-                if (unit_down > 0) {
+                if (unit_down > 0 && !ready[2]) {
                     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
                         gpu_down_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_down,
                         pin_l2_ptr(l, e, 2), unit_down, cudaMemcpyHostToDevice, swap_stream));
                 }
             } else if (readonly_cache) {
                 if (!layer.expert_store) continue;
-                const auto ready = shared ? shared->restored_planes(*this, s, gid) : std::array<bool, 3>{};
                 if (unit_gate && !ready[0])
                     by_plane[0].push_back({gpu_gate_up_w.ptr<uint8_t>() + static_cast<size_t>(s) * unit_gate,
                                            layer.expert_store->expert(0, e)});
@@ -1842,9 +1657,10 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
     ring_queued_layer = -1;
     ring_queued_parity = -1;
     elastic_host::reclaim_after_inference_phase();
+    (void)pinned_l2.trim_if_pressured();
 #ifdef _WIN32
     if (restored_tail_begin_ > 0 && host_copy_begin >= 0 && has_elastic_vmm() &&
-        !pinned_l2_active && !prefetch && elastic_host::host_memory_healthy()) {
+        !prefetch && elastic_host::host_memory_healthy()) {
         restored_tail_begin_ = std::min(restored_tail_begin_, std::max(1, host_copy_begin));
     }
 #endif
@@ -2094,6 +1910,11 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
             }
         }
     }
+    if (sync_stream && !swap_in_flight && pinned_l2.enabled() &&
+        (decode_ticks % 32 == 0) && elastic_host::under_pressure()) {
+        FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(swap_stream));
+        (void)pinned_l2.trim_if_pressured();
+    }
 }
 
 bool CudaMoePool::poll_async_layer(int l) {
@@ -2133,7 +1954,7 @@ bool CudaMoePool::poll_async_layer(int l) {
         if (layer->expert_store && layer->expert_store->has_encoded_planes()) {
             mapped = layer->expert_store->cpu_mapped_nvfp4(cpu_mode);
         }
-        if (fill_cpu_pinned_l2_slabs(l, routes, mapping, {}, l2s)) {
+        if (!m->keep_ranks && fill_cpu_pinned_l2_slabs(l, routes, mapping, {}, l2s)) {
             l2_ptr = &l2s;
         } else if (layer->expert_store && layer->expert_store->has_encoded_planes() && !mapped) {
             layer->expert_store->stage_cold(async_cpu_workers_, *async_cpu_ws_,

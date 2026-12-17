@@ -6,6 +6,7 @@
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "cuda_expert_cache.h"
+#include "cuda_elastic_pinned_l2.h"
 #include "../cuda/vmm_elastic_kv.h"
 #include <cuda_runtime.h>
 
@@ -187,49 +188,27 @@ struct CudaMoePool {
     std::array<uint64_t, 2> profiled_wait_ns{}, profiled_cpu_misses{}, profiled_pcie_hits{};
     size_t async_swap_cursor = 0;
 
-    // Opt-in pinned L2 cold expert tier (--pin-l2 auto|GiB, default off).
-    // Pre-packs cold experts and prefill-borrowable tail slots in GPU-ready
-    // BlockNvfp4 format into chunked mapped pinned host slabs for zero-NVMe
-    // prefill DMA and in-graph zero-copy PCIe + CPU AVX-512 hybrid decode/verify.
-    static constexpr int kPinL2SlabSlots = 128;
-    bool pinned_l2_active = false;
-    int pinned_l2_slots = 0;
-    size_t pinned_l2_bytes = 0;
-    std::vector<L2Slab> pinned_l2_slabs;
-    std::vector<int32_t> pinned_l2_map;  // [layers.size() * E] -> pinned slot or -1
-    std::vector<const uint8_t*> pinned_l2_gate_ptrs;
-    std::vector<const uint8_t*> pinned_l2_up_ptrs;
-    std::vector<const uint8_t*> pinned_l2_down_ptrs;
-    // Device pointer tables [layers.size() * E] holding mapped device pointers
-    // (or nullptr if unpinned) for direct in-graph zero-copy PCIe reads.
+    // Opt-in elastic pinned L2 cold expert tier (--pin-l2 auto|GiB, default off).
+    // Populates pinned host slabs asynchronously in the background (zero load
+    // stall), preserves all fast paths (ranked_moe, native prefill, rotations),
+    // and trims tail slabs under OS RAM pressure.
+    ElasticPinnedL2 pinned_l2;
+    mutable std::vector<int32_t> pin_l2_cpu_scratch_map_;
     const uint8_t** d_pin_l2_gate_ptrs = nullptr;
     const uint8_t** d_pin_l2_up_ptrs = nullptr;
     const uint8_t** d_pin_l2_down_ptrs = nullptr;
 
     void init_pinned_l2(CudaContext& ctx, int pin_l2_gib, int ram_reserve_mib);
     void release_pinned_l2();
-    bool pin_l2_has(int pool_layer, int expert) const {
-        if (!pinned_l2_active || pool_layer < 0 || expert < 0 || expert >= E) return false;
-        const size_t idx = static_cast<size_t>(pool_layer) * static_cast<size_t>(E) + static_cast<size_t>(expert);
-        return idx < pinned_l2_map.size() && pinned_l2_map[idx] >= 0;
-    }
-    const uint8_t* pin_l2_ptr(int pool_layer, int expert, size_t plane) const {
-        const size_t idx = static_cast<size_t>(pool_layer) * static_cast<size_t>(E) + static_cast<size_t>(expert);
-        if (!pinned_l2_active || idx >= pinned_l2_map.size()) return nullptr;
-        const int slot = pinned_l2_map[idx];
-        if (slot < 0) return nullptr;
-        const size_t s = static_cast<size_t>(slot);
-        if (plane == 0) return pinned_l2_gate_ptrs[s];
-        if (plane == 1) return pinned_l2_up_ptrs.empty() ? nullptr : pinned_l2_up_ptrs[s];
-        if (plane == 2) return pinned_l2_down_ptrs[s];
-        return nullptr;
+    bool pin_l2_active() const noexcept { return pinned_l2.active(); }
+    bool pin_l2_has(int pool_layer, int expert) const noexcept { return pinned_l2.has(pool_layer, expert); }
+    const uint8_t* pin_l2_ptr(int pool_layer, int expert, size_t plane) const noexcept {
+        return pinned_l2.ptr(pool_layer, expert, plane);
     }
     bool fill_cpu_pinned_l2_slabs(int pool_layer, std::span<const int32_t> routes,
                                   const int32_t* mapping, std::span<const int32_t> offloaded,
                                   CpuMoeL2Slabs& out) const;
-    bool pin_l2_zc_ready() const {
-        return pinned_l2_active && d_pin_l2_gate_ptrs != nullptr && d_pin_l2_down_ptrs != nullptr;
-    }
+    bool pin_l2_zc_ready() const noexcept { return false; }
 
     // Disjoint pinned L2 host tier (L1 U L2 bijection across all pool layers)
     bool disjoint_l2 = false;
@@ -270,7 +249,7 @@ struct CudaMoePool {
         return 0;
     }
     bool mapped_rotations() const {
-        return readonly_cache && !disjoint_l2 && !prefetch && !pinned_l2_active &&
+        return readonly_cache && !disjoint_l2 && !prefetch &&
                rotation_first_slot() < l1_slots;
     }
     bool poll_async_layer(int pool_layer);

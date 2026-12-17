@@ -287,7 +287,7 @@ void CudaSharedExpertPrefill::start() {
         // The SM120 matrix instruction consumes the original adjacent
         // nibbles. Keep mapped codes and scales contiguous in each cold
         // slot; resident and pinned experts keep their canonical codec.
-        if (!pool.pinned_l2_active && layer.expert_store->mapped_layout() == MappedWeightLayout::ModelOptNvfp4 &&
+        if (layer.expert_store->mapped_layout() == MappedWeightLayout::ModelOptNvfp4 &&
             layer.gpu_gate_up_w.dtype == DType::NVFP4 && layer.gpu_up_w.data &&
             layer.gpu_up_w.dtype == DType::NVFP4 && layer.gpu_down_w.dtype == DType::NVFP4 &&
             layer.gate_scale.data && layer.up_scale.data && cuda_ops::native_fp4_moe(DType::NVFP4) &&
@@ -325,7 +325,7 @@ void CudaSharedExpertPrefill::start() {
 void CudaSharedExpertPrefill::mark_state_only_tail(const CudaSparseMoELayer& layer) {
     std::lock_guard lock(mutex_);
     const bool fprof_ready = !donors_.empty() && std::ranges::all_of(donors_, [](const DonorPool& d) {
-        return d.pool->fprof_seeded && !d.pool->pinned_l2_active;
+        return d.pool->fprof_seeded;
     });
     if (started_ && !stopping_ && !failure_ && !drained_ && fprof_ready &&
         scratch_base_ && aux_scratch_base_ &&
@@ -411,7 +411,7 @@ void CudaSharedExpertPrefill::prefetch_mmap_loop() {
         ? std::min({donors_.front().cutoff, resident.min_l1_slots, resident.vmm_gate->config().fixed_cells}) : 0;
     SYSTEM_INFO info{};
     if (resident.host_copy_begin >= 0 && resident.host_copy_begin < stop &&
-        !resident.pinned_l2_active && !resident.prefetch && !resident.disjoint_l2 && resident.E > 0 &&
+        !resident.prefetch && !resident.disjoint_l2 && resident.E > 0 &&
         resident.layers.size() == layers_.size()) GetSystemInfo(&info);
     const size_t window = plane_bytes_[0] + plane_bytes_[1] + plane_bytes_[2];
     // As mapped layers enter the working set, the OS may start trimming
@@ -455,7 +455,7 @@ void CudaSharedExpertPrefill::prefetch_mmap_loop() {
         if (entry.weights && entry.weights->expert_store && entry.weights->global_pool) {
             const auto& pool = *entry.weights->global_pool;
             const int pl = entry.weights->pool_layer_index;
-            bool need_mmap = !pool.pinned_l2_active;
+            bool need_mmap = (entry.streamed_layout == MappedWeightLayout::ModelOptNvfp4) || !pool.pin_l2_active();
             if (!need_mmap && pl >= 0) {
                 for (int e = 0; e < pool.E; ++e) {
                     if (entry.host_locations[e] < 0 && !pool.pin_l2_has(pl, e)) {
@@ -556,7 +556,7 @@ void CudaSharedExpertPrefill::restore_retired_window(size_t last_job) {
 void CudaSharedExpertPrefill::restore_aux_prefix(const CudaSparseMoELayer& layer, const void* residual,
                                                  size_t bytes, cudaStream_t stream, bool final_release) {
     if (!aux_scratch_base_ || residual != aux_scratch_base_ || bytes > aux_scratch_bytes_ ||
-        !started_ || drained_ || !aux_pool_ || !aux_pool_->fprof_seeded || aux_pool_->pinned_l2_active ||
+        !started_ || drained_ || !aux_pool_ || !aux_pool_->fprof_seeded ||
         !aux_pool_->readonly_cache || layers_.empty() || layers_.back().weights != &layer ||
         stream != ctx_.stream()) return;
     auto* donor = find_donor(*aux_pool_);
@@ -646,7 +646,7 @@ void CudaSharedExpertPrefill::issue_uploads() {
                 ++submitted_;
                 // A fixed heat profile keeps the borrowed tail's original owners.
                 const bool fprof_ready = !donors_.empty() && std::ranges::all_of(donors_, [](const DonorPool& d) {
-                    return d.pool->fprof_seeded && !d.pool->pinned_l2_active;
+                    return d.pool->fprof_seeded;
                 });
                 restore = job > 0 && submitted_ == reserved_ && scratch_base_ && fprof_ready;
                 restoring_ = restore;
@@ -692,7 +692,7 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
             const int slot = entry.host_locations[e];
             if (slot >= 0) continue;
             uint8_t* dst = window.planes[p] + static_cast<size_t>(~slot) * stride[p];
-            if (!native && pool.pinned_l2_active && pl >= 0) {
+            if (!native && pl >= 0) {
                 if (const uint8_t* src = pool.pin_l2_ptr(pl, e, p)) {
                     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, src, stride[p], cudaMemcpyHostToDevice, stream));
                     continue;
