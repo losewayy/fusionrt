@@ -93,6 +93,13 @@ struct RealBenchMeasureOptions {
     bool report_token_ids = false;
     std::string dflash2_checkpoint;
     std::optional<bool> adaptive_draft = std::nullopt;
+    SamplingParams sampling = [] {
+        SamplingParams p;
+        p.temperature = 0.0f;
+        p.top_k = 1;
+        p.repeat_penalty = 1.0f;
+        return p;
+    }();
 };
 
 // Runs cold and warm passes for one fixture prompt. `base` carries the

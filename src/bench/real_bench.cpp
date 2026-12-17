@@ -334,9 +334,9 @@ RealBenchStats measure_real_fixture(CudaContext& ctx, FusionModel& model, const 
     const int decode_tokens = std::max(1, options.decode_tokens);
 
     GenerationOptions gen;
-    gen.sampling.temperature = 0.0f;
-    gen.sampling.top_k = 1;
-    gen.sampling.repeat_penalty = 1.0f;
+    gen.sampling = options.sampling;
+    gen.sampling.prompt_tokens = prompt.size();
+    gen.sampling.validate();
     gen.spec_ngram = options.spec_ngram;
     gen.spec_corpus = options.spec_corpus;
     gen.spec_mtp = options.spec_mtp;

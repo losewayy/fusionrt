@@ -63,7 +63,7 @@ double parse_nonnegative_seconds(std::string_view option, std::string_view value
 
 void print_usage(std::string_view command = {}) {
     const auto show = [&](std::string_view name) { return command.empty() || command == name; };
-    const auto sampling = "  [--temp N] [--top-k N] [--top-p N] [--min-p N] [--repeat-penalty N] [--seed N]\n";
+    const auto sampling = "  [--temp N] [--top-k N] [--top-p N] [--min-p N] [--repeat-penalty N] [--presence-penalty N] [--seed N]\n";
     const auto placement = "  CUDA: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4|nvfp4|tq3] [--profile FILE|--no-profile] [--threads N] [--cpu-affinity auto|spread|none]\n"
                            "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB] [--nvme-kv-gb GiB] [--nvme-kv-dir PATH] [--kv-cache-dir PATH] [--kv-cache-gb GiB]\n"
                            "        [--kv-cache-min-tokens N] [--gdn-state-dtype fp32|bf16]\n"
@@ -539,6 +539,7 @@ bool parse_sampling(std::string_view option, const std::string& value, SamplingP
     else if (option == "--top-p") params.top_p = std::stof(value, &end);
     else if (option == "--min-p") params.min_p = std::stof(value, &end);
     else if (option == "--repeat-penalty") params.repeat_penalty = std::stof(value, &end);
+    else if (option == "--presence-penalty") params.presence_penalty = std::stof(value, &end);
     else return false;
     if (end != value.size()) throw std::invalid_argument("Invalid value for " + std::string(option));
     return true;
@@ -1318,6 +1319,10 @@ int cmd_bench_model(int argc, char** argv) {
     ProfileSelection profile;
     CudaPlacementOptions placement;
     SpeculativeArgs speculative;
+    SamplingParams bench_sampling;
+    bench_sampling.temperature = 0.0f;
+    bench_sampling.top_k = 1;
+    bench_sampling.repeat_penalty = 1.0f;
     auto parse_int = [](std::string_view option, std::string_view arg) {
         const int value = parse_integer(option, arg);
         if (value < 0) throw std::invalid_argument("Expected a nonnegative integer for " + std::string(option));
@@ -1348,6 +1353,7 @@ int cmd_bench_model(int argc, char** argv) {
         else if (a == "--no-spec-mtp") speculative.no_mtp = true;
         else if (a == "--no-spec-ngram") speculative.no_ngram = true;
         else if (i + 1 < argc && speculative.parse(a, argv[i + 1])) ++i;
+        else if (i + 1 < argc && parse_sampling(a, argv[i + 1], bench_sampling)) ++i;
         else if (i + 1 < argc && placement.parse(a, argv[i + 1])) ++i;
         else throw std::invalid_argument("Unknown or incomplete bench-model option: " + a);
     }
@@ -1468,6 +1474,10 @@ int cmd_bench_real(int argc, char** argv) {
     ProfileSelection profile;
     CudaPlacementOptions placement;
     SpeculativeArgs speculative;
+    SamplingParams bench_sampling;
+    bench_sampling.temperature = 0.0f;
+    bench_sampling.top_k = 1;
+    bench_sampling.repeat_penalty = 1.0f;
     auto parse_int = [](std::string_view option, std::string_view arg) {
         const int value = parse_integer(option, arg);
         if (value < 0) throw std::invalid_argument("Expected a nonnegative integer for " + std::string(option));
@@ -1500,6 +1510,7 @@ int cmd_bench_real(int argc, char** argv) {
         else if (a == "--no-spec-mtp") speculative.no_mtp = true;
         else if (a == "--no-spec-ngram") speculative.no_ngram = true;
         else if (i + 1 < argc && speculative.parse(a, argv[i + 1])) ++i;
+        else if (i + 1 < argc && parse_sampling(a, argv[i + 1], bench_sampling)) ++i;
         else if (i + 1 < argc && placement.parse(a, argv[i + 1])) ++i;
         else throw std::invalid_argument("Unknown or incomplete bench-real option: " + a);
     }
@@ -1580,6 +1591,7 @@ int cmd_bench_real(int argc, char** argv) {
     measure.draft_tokens = speculative.proposal_limit();
     measure.spec_p_min = speculative.p_min;
     measure.auto_draft_tokens = speculative.auto_draft_tokens();
+    measure.sampling = bench_sampling;
 
     for (const auto fixture : fixtures) {
         for (const int length : lengths) {
@@ -1631,6 +1643,10 @@ int cmd_eval_ppl(int argc, char** argv) {
     ProfileSelection profile;
     CudaPlacementOptions placement;
     SpeculativeArgs speculative;
+    SamplingParams bench_sampling;
+    bench_sampling.temperature = 0.0f;
+    bench_sampling.top_k = 1;
+    bench_sampling.repeat_penalty = 1.0f;
     auto parse_pos_int = [](std::string_view option, std::string_view arg) {
         const int value = parse_integer(option, arg);
         if (value <= 0) throw std::invalid_argument("Expected a positive integer for " + std::string(option));
@@ -1664,6 +1680,7 @@ int cmd_eval_ppl(int argc, char** argv) {
         else if (a == "--spec-mtp") speculative.mtp = true;
         else if (a == "--no-spec-mtp") speculative.no_mtp = true;
         else if (i + 1 < argc && speculative.parse(a, argv[i + 1])) ++i;
+        else if (i + 1 < argc && parse_sampling(a, argv[i + 1], bench_sampling)) ++i;
         else if (i + 1 < argc && placement.parse(a, argv[i + 1])) ++i;
         else throw std::invalid_argument("Unknown or incomplete eval-ppl option: " + a);
     }
