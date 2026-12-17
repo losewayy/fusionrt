@@ -49,7 +49,8 @@ public:
     virtual void commit(CudaContext&, int position, int rows, std::span<const int32_t> tokens = {}) = 0;
     virtual std::vector<DraftToken> propose(CudaContext&, int32_t anchor, int position,
                                            int limit, float temperature, std::mt19937_64&,
-                                           const DraftCommit* pending = nullptr) = 0;
+                                           const DraftCommit* pending = nullptr,
+                                           int top_k = 0, float top_p = 1.0f) = 0;
 };
 
 }  // namespace fusionrt

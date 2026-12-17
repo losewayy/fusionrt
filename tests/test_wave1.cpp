@@ -1,5 +1,6 @@
 #include "test_temp_directory.h"
 #include "../src/server/http_transport.h"
+#include "../src/core/spec_verify.h"
 #include "../src/server/http_server.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../src/models/cuda_dispatch.h"
@@ -338,6 +339,57 @@ void test_http_response_pipe_budget() {
         const auto elapsed = http::Clock::now() - t0;
         require(stalled.cancelled && elapsed < 3s,
                 "Genuinely stalled socket write must trigger cancellation via write_stall_timeout");
+    }
+
+    // Verify lossless Block Verification (Sun et al., ICLR 2025) preserves the exact
+    // target joint distribution and strictly improves expected acceptance length.
+    {
+        const Sampler::Distribution p0 = {{0.35, 0}, {0.40, 1}, {0.20, 2}, {0.05, 3}};
+        const Sampler::Distribution p1 = {{0.25, 0}, {0.20, 1}, {0.45, 2}, {0.10, 3}};
+        const Sampler::Distribution p2 = {{0.50, 0}, {0.30, 1}, {0.15, 2}, {0.05, 3}};
+        // Asymmetric draft distribution that under-weights some tokens and over-weights others.
+        Sampler::Distribution q0 = {{0.60, 0}, {0.20, 1}, {0.15, 2}, {0.05, 3}};
+        Sampler::Distribution q1 = {{0.10, 0}, {0.50, 1}, {0.20, 2}, {0.20, 3}};
+        std::sort(q0.begin(), q0.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+        std::sort(q1.begin(), q1.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+        const std::array<Sampler::Distribution, 3> targets = {p0, p1, p2};
+        const std::array<Sampler::Distribution, 2> drafts_q = {q0, q1};
+
+        std::mt19937_64 rng(20261218ULL);
+        constexpr int kTrials = 120000;
+        std::array<int64_t, 4> tok0_counts{};
+        std::array<std::array<int64_t, 4>, 4> pair_counts{};
+        int64_t block_acc = 0, token_acc = 0;
+        for (int t = 0; t < kTrials; ++t) {
+            const int32_t d0 = Sampler::draw(q0, rng);
+            const int32_t d1 = Sampler::draw(q1, rng);
+            const std::array<int32_t, 2> d = {d0, d1};
+            const auto bv = verify_block_sample(targets, drafts_q, d, rng);
+            block_acc += bv.accepted;
+            const int32_t out0 = bv.accepted >= 1 ? d0 : bv.next_token;
+            const int32_t out1 = bv.accepted >= 2 ? d1 : (bv.accepted == 1 ? bv.next_token : Sampler::draw(p1, rng));
+            ++tok0_counts[out0];
+            ++pair_counts[out0][out1];
+
+            // Compare acceptance against token-level verify on same draft draw.
+            const int32_t tv0 = verify_sample(p0, q0, d0, rng);
+            if (tv0 == d0) {
+                ++token_acc;
+                if (verify_sample(p1, q1, d1, rng) == d1) ++token_acc;
+            }
+        }
+        const double p0_arr[4] = {0.35, 0.40, 0.20, 0.05};
+        const double p1_arr[4] = {0.25, 0.20, 0.45, 0.10};
+        for (int a = 0; a < 4; ++a) {
+            const double emp = static_cast<double>(tok0_counts[a]) / kTrials;
+            require(std::abs(emp - p0_arr[a]) < 0.008, "Block verification biased marginal token-0 distribution");
+            for (int b = 0; b < 4; ++b) {
+                const double emp2 = static_cast<double>(pair_counts[a][b]) / kTrials;
+                require(std::abs(emp2 - p0_arr[a] * p1_arr[b]) < 0.008,
+                        "Block verification biased joint (token-0, token-1) distribution");
+            }
+        }
+        require(block_acc > token_acc, "Block verification must improve expected acceptance over token verification");
     }
 }
 

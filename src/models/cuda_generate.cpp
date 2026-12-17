@@ -11,6 +11,7 @@
 #include "fusionrt/cuda_kernels.h"
 #include "../core/moe_route_trace.h"
 #include "../core/spec_cost.h"
+#include "../core/spec_verify.h"
 #include "sam_draft_runtime.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -85,28 +86,7 @@ std::vector<float> FusionModel::prefill_cached_cuda(CudaContext& ctx, const std:
                                      prefix_anchor_tokens, embeds, images);
 }
 
-static int32_t verify_sample(const Sampler::Distribution& target, const Sampler::Distribution& draft,
-                             int32_t proposal, std::mt19937_64& rng) {
-    const auto probability = [](const Sampler::Distribution& distribution, int32_t id) {
-        const auto it = std::lower_bound(distribution.begin(), distribution.end(), id,
-                                         [](const auto& entry, int32_t token) { return entry.second < token; });
-        return it == distribution.end() || it->second != id ? 0.0 : it->first;
-    };
-    const auto candidate = std::find_if(target.begin(), target.end(),
-                                        [proposal](const auto& entry) { return entry.second == proposal; });
-    if (candidate != target.end() &&
-        std::generate_canonical<double, 53>(rng) * probability(draft, proposal) < candidate->first)
-        return proposal;
-
-    // A point-mass lookup proposal uses the same residual rule as a draft model.
-    Sampler::Distribution residual;
-    residual.reserve(target.size());
-    for (const auto& [weight, id] : target) {
-        const double difference = weight - probability(draft, id);
-        if (difference > 0) residual.emplace_back(difference, id);
-    }
-    return Sampler::draw(residual, rng);
-}
+// verify_sample / verify_block_sample live in ../core/spec_verify.h.
 
 std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vector<int32_t>& prompt_ids,
                                                 int max_new_tokens, bool use_fused, bool use_graph,
@@ -528,7 +508,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             CudaExecutor::Request<CudaExecutor::MtpDraft>{nullptr, nullptr};
         const bool partial_offload = std::any_of(weights_->moe_layers().begin(), weights_->moe_layers().end(),
             [](const auto& ml) { return ml.cfg.gpu_resident_experts < ml.cfg.num_experts; });
-        AdaptiveDraft window(options.adaptive_draft.value_or(false) && greedy && use_graph &&
+        AdaptiveDraft window(options.adaptive_draft.value_or(false) && !json && use_graph &&
                              !weights_->streams_weights(), partial_offload, provider ? batch_limit - 1 : 0);
         const bool started_adaptive = window.enabled();
         bool prepared_width[9]{};
@@ -546,7 +526,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             pending_fold = 0;
         };
         DraftCommit commit;
-        if (provider && greedy && !stochastic && use_graph && ctx.aux_stream() && replay_records &&
+        if (provider && !json && use_graph && ctx.aux_stream() && replay_records &&
             cfg_.qwen4exp.enabled() && !weights_->streams_weights() && !target_snapshot) {
             commit.scratch_bytes = layered_fold_workspace(*weights_, *sessions_, batch_limit);
             commit.submit = finish_fold;
@@ -645,8 +625,13 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 }
             } else if (provider && limit > 0) {
                 if (profile_verify || window.enabled()) proposal_start = std::chrono::steady_clock::now();
+                // Align draft top_k/top_p truncation with target whenever no completion
+                // presence_penalty shifts target logits away from the unpenalized draft.
+                const bool align_draft_trunc = (options.sampling.presence_penalty == 0.0f);
                 auto path = provider->propose(ctx, input.front(), start, limit, options.sampling.temperature,
-                                              draft_rng, pending_fold ? &commit : nullptr);
+                                              draft_rng, pending_fold ? &commit : nullptr,
+                                              align_draft_trunc ? options.sampling.top_k : 0,
+                                              align_draft_trunc ? options.sampling.top_p : 1.0f);
                 const auto& hits = route_counters.counters;
                 const float hot = hits.total ? static_cast<float>(hits.vram) / static_cast<float>(hits.total) : 0.f;
                 path.resize(window.proposals(path, hot, stochastic));
@@ -787,7 +772,48 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             pending_on_device = false;
             reset_decode_position = true;
             int accepted_count = 0, checked_count = 0;
-            for (int i = 0; i <= proposed; ++i) {
+            const bool use_block_verify = !greedy && stochastic && !json && (draft || provider) && proposed > 0;
+            if (use_block_verify && !cancelled()) {
+                std::vector<Sampler::Distribution> target_dists;
+                target_dists.reserve(static_cast<size_t>(proposed) + 1);
+                std::vector<int32_t> row_history;
+                if (!gpu_topk) row_history = tokens;
+                for (int i = 0; i <= proposed; ++i) {
+                    const bool bonus = i == proposed;
+                    if (bonus && in_thought && (thinking_tokens + proposed) >= options.thinking_budget) {
+                        target_dists.push_back({{1.0, options.think_close_id}});
+                    } else if (gpu_topk) {
+                        const auto scores = std::span<const float>(verify_topk_vals).subspan(
+                            static_cast<size_t>(i) * static_cast<size_t>(verify_k), static_cast<size_t>(verify_k));
+                        const auto cand_ids = std::span<const int32_t>(verify_topk_ids).subspan(
+                            static_cast<size_t>(i) * static_cast<size_t>(verify_k), static_cast<size_t>(verify_k));
+                        target_dists.push_back(Sampler::distribution_topk(scores, cand_ids, options.sampling));
+                    } else {
+                        auto* row = rows.data() + static_cast<size_t>(i) * cfg_.vocab_size;
+                        target_dists.push_back(Sampler::distribution(row, cfg_.vocab_size, row_history, options.sampling));
+                        if (!bonus) row_history.push_back(input[static_cast<size_t>(i) + 1]);
+                    }
+                }
+                const auto bv = verify_block_sample(
+                    target_dists, draft_probs,
+                    std::span<const int32_t>(input).subspan(1, static_cast<size_t>(proposed)), rng);
+                for (int i = 0; i < bv.accepted; ++i) {
+                    if (cancelled()) break;
+                    const int32_t tok = input[static_cast<size_t>(i) + 1];
+                    ++spec_accepted;
+                    ++accepted_count;
+                    ++checked_count;
+                    running = emit(tok);
+                    if (!running) break;
+                }
+                if (running && !cancelled()) {
+                    if (bv.accepted < proposed) ++checked_count;
+                    next_tok = bv.next_token;
+                    if (next_tok < 0 || next_tok >= cfg_.vocab_size)
+                        throw std::runtime_error("Block verification produced an invalid token ID");
+                    running = emit(next_tok);
+                }
+            } else for (int i = 0; i <= proposed; ++i) {
                 if (cancelled()) break;
                 const bool bonus = i == proposed;
                 if (bonus && should_force_think_close()) {

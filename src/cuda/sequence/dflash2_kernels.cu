@@ -504,9 +504,19 @@ __global__ void k_dflash2_refresh_shortlist(
     if (lane == 0) cache.column[id] = col;
 }
 
-// GPU greedy candidate path selector (adapted from Basalt MIT dense_ops.cu).
+__device__ __forceinline__ double splitmix64_uniform(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    x = x ^ (x >> 31);
+    return static_cast<double>(x >> 11) * (1.0 / 9007199254740992.0);
+}
+
+// GPU candidate path selector (greedy when out_probs == nullptr or temp <= 0,
+// calibrated stochastic with top_k / top_p truncation when temp > 0).
+template <bool Stochastic>
 __global__ void __launch_bounds__(256)
-k_dflash2_candidate_path_greedy(
+k_dflash2_candidate_path(
     const int32_t* __restrict__ top_ids,
     const float* __restrict__ top_vals,
     const float* __restrict__ projected,
@@ -514,7 +524,9 @@ k_dflash2_candidate_path_greedy(
     const uint16_t* __restrict__ succ_bf16,
     const int32_t* __restrict__ meta_dev,
     int limit, int top_k, int rank,
-    DFlash2Pick* __restrict__ picks, const int32_t* __restrict__ column) {
+    DFlash2Pick* __restrict__ picks,
+    float* __restrict__ out_probs,
+    const int32_t* __restrict__ column) {
     pdl_wait();
     __shared__ float s_scores[64];
     __shared__ int32_t s_prev;
@@ -525,6 +537,18 @@ k_dflash2_candidate_path_greedy(
 
     if (tid == 0) s_prev = meta_dev[0];
     __syncthreads();
+
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    int draft_top_k = 0;
+    uint64_t seed = 0;
+    if constexpr (Stochastic) {
+        temperature = __uint_as_float(static_cast<unsigned>(meta_dev[3]));
+        top_p = __uint_as_float(static_cast<unsigned>(meta_dev[4]));
+        draft_top_k = meta_dev[5];
+        seed = (static_cast<uint64_t>(static_cast<uint32_t>(meta_dev[7])) << 32) |
+               static_cast<uint64_t>(static_cast<uint32_t>(meta_dev[6]));
+    }
 
     for (int p = 0; p < limit; ++p) {
         const int32_t prev = s_prev;
@@ -553,19 +577,76 @@ k_dflash2_candidate_path_greedy(
         __syncthreads();
 
         if (tid == 0) {
-            int best = 0;
-            float best_s = s_scores[0];
-            for (int k = 1; k < top_k; ++k) {
-                if (s_scores[k] > best_s) {
-                    best_s = s_scores[k];
-                    best = k;
+            if constexpr (!Stochastic) {
+                int best = 0;
+                float best_s = s_scores[0];
+                for (int k = 1; k < top_k; ++k) {
+                    if (s_scores[k] > best_s) {
+                        best_s = s_scores[k];
+                        best = k;
+                    }
                 }
+                const int32_t picked = row_ids[best];
+                float mass = 0.f;
+                for (int k = 0; k < top_k; ++k) mass += expf(s_scores[k] - best_s);
+                picks[p] = {picked, 1.f / mass};
+                s_prev = picked;
+            } else {
+                int ord[64];
+                for (int k = 0; k < top_k; ++k) ord[k] = k;
+                for (int i = 1; i < top_k; ++i) {
+                    const int key = ord[i];
+                    const float ks = s_scores[key];
+                    const int32_t ki = row_ids[key];
+                    int j = i - 1;
+                    while (j >= 0 && (s_scores[ord[j]] < ks || (s_scores[ord[j]] == ks && row_ids[ord[j]] > ki))) {
+                        ord[j + 1] = ord[j];
+                        --j;
+                    }
+                    ord[j + 1] = key;
+                }
+                const int active = (draft_top_k > 0 && draft_top_k < top_k) ? draft_top_k : top_k;
+                const float best_s = s_scores[ord[0]];
+                const float inv_t = temperature > 0.0f ? (1.0f / temperature) : 1.0f;
+                float w[64];
+                double total = 0.0;
+                for (int i = 0; i < active; ++i) {
+                    const int idx = ord[i];
+                    const float sc = s_scores[idx];
+                    const float val = (row_ids[idx] >= 0 && isfinite(sc)) ? expf((sc - best_s) * inv_t) : 0.0f;
+                    w[i] = val;
+                    total += static_cast<double>(val);
+                }
+                int kept = active;
+                double retained = total;
+                if (top_p > 0.0f && top_p < 1.0f && total > 0.0) {
+                    const double cutoff = total * static_cast<double>(top_p);
+                    kept = 0;
+                    retained = 0.0;
+                    do {
+                        retained += static_cast<double>(w[kept++]);
+                    } while (kept < active && retained < cutoff);
+                }
+                float* row_probs = out_probs + static_cast<size_t>(p) * top_k;
+                for (int k = 0; k < top_k; ++k) row_probs[k] = 0.0f;
+                const double inv_mass = retained > 0.0 ? (1.0 / retained) : 0.0;
+                for (int i = 0; i < kept; ++i) {
+                    row_probs[ord[i]] = static_cast<float>(static_cast<double>(w[i]) * inv_mass);
+                }
+                double draw = splitmix64_uniform(seed ^ (static_cast<uint64_t>(p + 1) * 0x9e3779b97f4a7c15ULL)) * retained;
+                int chosen_i = kept > 0 ? kept - 1 : 0;
+                for (int i = 0; i < kept; ++i) {
+                    draw -= static_cast<double>(w[i]);
+                    if (draw < 0.0) {
+                        chosen_i = i;
+                        break;
+                    }
+                }
+                const int32_t picked = row_ids[ord[chosen_i]];
+                const float top1_conf = kept > 0 ? row_probs[ord[0]] : 1.0f;
+                picks[p] = {picked, top1_conf};
+                s_prev = picked;
             }
-            const int32_t picked = row_ids[best];
-            float mass = 0.f;
-            for (int k = 0; k < top_k; ++k) mass += expf(s_scores[k] - best_s);
-            picks[p] = {picked, 1.f / mass};
-            s_prev = picked;
         }
         __syncthreads();
     }
@@ -669,19 +750,35 @@ void dflash2_refresh_shortlist(DFlash2ShortlistCache cache, const int32_t* ids,
     FUSIONRT_CUDA_CHECK(cudaGetLastError());
 }
 
+void dflash2_candidate_path_f32(
+    const int32_t* top_ids, const float* top_vals, const float* projected,
+    const uint16_t* pred_bf16, const uint16_t* succ_bf16,
+    const int32_t* meta_dev, int limit, int top_k, int rank,
+    DFlash2Pick* picks, float* out_probs, cudaStream_t stream, DFlash2ShortlistCache cache) {
+    if (limit <= 0 || top_k <= 0 || top_k > 64 || rank <= 0)
+        throw std::invalid_argument("Invalid dflash2_candidate_path_f32 dimensions");
+    const uint16_t* pred_ptr = cache.column ? static_cast<const uint16_t*>(cache.pred) : pred_bf16;
+    const uint16_t* succ_ptr = cache.column ? static_cast<const uint16_t*>(cache.succ) : succ_bf16;
+    const int32_t* col_ptr = static_cast<const int32_t*>(cache.column);
+    if (out_probs) {
+        launch_pdl(k_dflash2_candidate_path<true>, dim3(1), dim3(256), 0, stream,
+                   top_ids, top_vals, projected, pred_ptr, succ_ptr,
+                   meta_dev, limit, top_k, rank, picks, out_probs, col_ptr);
+    } else {
+        launch_pdl(k_dflash2_candidate_path<false>, dim3(1), dim3(256), 0, stream,
+                   top_ids, top_vals, projected, pred_ptr, succ_ptr,
+                   meta_dev, limit, top_k, rank, picks, nullptr, col_ptr);
+    }
+    FUSIONRT_CUDA_CHECK(cudaGetLastError());
+}
+
 void dflash2_candidate_path_greedy_f32(
     const int32_t* top_ids, const float* top_vals, const float* projected,
     const uint16_t* pred_bf16, const uint16_t* succ_bf16,
     const int32_t* meta_dev, int limit, int top_k, int rank,
     DFlash2Pick* picks, cudaStream_t stream, DFlash2ShortlistCache cache) {
-    if (limit <= 0 || top_k <= 0 || top_k > 64 || rank <= 0)
-        throw std::invalid_argument("Invalid dflash2_candidate_path_greedy_f32 dimensions");
-    launch_pdl(k_dflash2_candidate_path_greedy, dim3(1), dim3(256), 0, stream,
-               top_ids, top_vals, projected,
-               cache.column ? static_cast<const uint16_t*>(cache.pred) : pred_bf16,
-               cache.column ? static_cast<const uint16_t*>(cache.succ) : succ_bf16,
-               meta_dev, limit, top_k, rank, picks, static_cast<const int32_t*>(cache.column));
-    FUSIONRT_CUDA_CHECK(cudaGetLastError());
+    dflash2_candidate_path_f32(top_ids, top_vals, projected, pred_bf16, succ_bf16,
+                               meta_dev, limit, top_k, rank, picks, nullptr, stream, cache);
 }
 
 }  // namespace fusionrt::cuda_ops
