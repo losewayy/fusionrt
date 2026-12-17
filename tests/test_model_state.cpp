@@ -1163,6 +1163,38 @@ void test_cuda_session_slots() {
             }
             const auto fallback = replay(archive_cfg, seed, dtype);
             if (cached || fallback != reference) throw std::runtime_error("Corrupted disk cache did not recompute");
+            // Verify NVFP4 KV + GDN recurrent snapshot round-trips bit-exactly via persistent disk cache.
+            {
+                const auto nvfp4_dir = root / "nvfp4_persistent";
+                std::vector<int32_t> nv_ref, nv_again;
+                int nv_cached = 0, nv_expected = 0;
+                {
+                    auto weights = ctx.weight_arena().scoped_rewind();
+                    ctx.set_kv_dtype(DType::NVFP4);
+                    FusionModel model(archive_cfg);
+                    model.configure_kv_disk_cache(nvfp4_dir, 64 * mib, 1024);
+                    model.init_synthetic(ctx, seed);
+                    nv_again = turn(model, a, 2);
+                    model.flush_kv_disk_cache(ctx);
+                    nv_again.pop_back();
+                    nv_expected = static_cast<int>(nv_again.size());
+                    nv_again.push_back(11);
+                    nv_ref = turn(model, nv_again, 2, &nv_cached);
+                    if (nv_cached != nv_expected) throw std::runtime_error("NVFP4 in-memory prefix cache missed");
+                }
+                {
+                    auto weights = ctx.weight_arena().scoped_rewind();
+                    ctx.set_kv_dtype(DType::NVFP4);
+                    FusionModel model(archive_cfg);
+                    model.configure_kv_disk_cache(nvfp4_dir, 64 * mib, 1024);
+                    model.init_synthetic(ctx, seed);
+                    const auto nv_resumed = turn(model, nv_again, 2, &nv_cached);
+                    if (nv_cached != nv_expected || nv_resumed != nv_ref)
+                        throw std::runtime_error("NVFP4 persistent disk cache tokens differed from cold generation");
+                }
+                std::filesystem::remove_all(nvfp4_dir);
+                ctx.set_kv_dtype(DType::F32);
+            }
             for (const auto& item : std::filesystem::directory_iterator(persistent)) std::filesystem::remove(item.path());
             std::filesystem::remove(persistent);
             std::filesystem::remove(temporary);

@@ -473,6 +473,33 @@ void JsonConstraint::mask(std::span<float> logits, const JsonGrammarState& state
     }
 }
 
+bool JsonConstraint::filter_topk(std::span<const float> scores, std::span<const int32_t> ids,
+                                 const JsonGrammarState& state, int remaining_tokens, int needed,
+                                 std::vector<float>& out_scores, std::vector<int32_t>& out_ids) const {
+    if (scores.size() != ids.size() || remaining_tokens <= 0 || needed <= 0) return false;
+    out_scores.clear();
+    out_ids.clear();
+    out_scores.reserve(static_cast<size_t>(needed));
+    out_ids.reserve(static_cast<size_t>(needed));
+    auto next = state;
+    const bool same_state_fits = can_finish(state.closing_suffix(), remaining_tokens - 1);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const int32_t id = ids[i];
+        if (id < 0 || static_cast<size_t>(id) >= pieces_.size()) continue;
+        const float sc = scores[i];
+        if (std::isnan(sc) || sc == -std::numeric_limits<float>::infinity()) continue;
+        next = state;
+        const bool valid = end_[static_cast<size_t>(id)] ? state.complete() :
+            !pieces_[static_cast<size_t>(id)].empty() && next.advance(pieces_[static_cast<size_t>(id)]) &&
+            (next == state ? same_state_fits : can_finish(next.closing_suffix(), remaining_tokens - 1));
+        if (!valid) continue;
+        out_scores.push_back(sc);
+        out_ids.push_back(id);
+        if (static_cast<int>(out_ids.size()) >= needed) return true;
+    }
+    return ids.size() >= pieces_.size() && !out_ids.empty();
+}
+
 bool JsonConstraint::accept(JsonGrammarState& state, int32_t id) const {
     if (id < 0 || static_cast<size_t>(id) >= pieces_.size()) return false;
     if (end_[id]) return state.complete();

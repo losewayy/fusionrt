@@ -65,6 +65,11 @@ struct ServeTurn : GenerationBatchItem {
         return !greedy() && !options.json_constraint && p.temperature > 0.0f && p.repeat_penalty == 1.0f &&
                p.top_k > 0 && p.top_k <= cuda_ops::kTopKMax;
     }
+    bool json_gpu_topk() const {
+        const auto& p = options.sampling;
+        return options.json_constraint != nullptr && p.repeat_penalty == 1.0f &&
+               (p.temperature <= 0.0f || (p.top_k > 0 && p.top_k <= cuda_ops::kTopKMax));
+    }
     int32_t sample_cpu(float* row, int vocab) {
         if (auto* json = options.json_constraint)
             json->mask({row, static_cast<size_t>(vocab)}, grammar, max_new_tokens - stats.generated_tokens);
@@ -184,7 +189,7 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
             turn.slot = sessions_->try_lease(stats.prompt_tokens + turn.max_new_tokens,
                 turn.reuse() ? std::span<const int32_t>(turn.tokens) : std::span<const int32_t>{}, *turn.images);
             if (!turn.slot) return Progress::waiting;
-            if (turn.gpu_topk() && opts.sampling.presence_penalty != 0.0f) {
+            if ((turn.gpu_topk() || turn.json_gpu_topk()) && opts.sampling.presence_penalty != 0.0f) {
                 turn.presence_mask.init(ctx, cfg_.vocab_size, true);
             }
             sessions_->adjust_elasticity(ctx);
@@ -200,9 +205,8 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
             } else sessions_->reset_kv_and_state(ctx);
             stats.prefilled_tokens = stats.prompt_tokens - turn.pos;
             if (turn.progress.enabled()) turn.progress.start(turn.pos);
-            if (turn.graph && (json ||
-                               (!executor_->can_use_cuda_graph() && !executor_->supports_split_cuda_graph() &&
-                                !executor_->has_graph_prefix(true)))) {
+            if (turn.graph && (!executor_->can_use_cuda_graph() && !executor_->supports_split_cuda_graph() &&
+                               !executor_->has_graph_prefix(true))) {
                 if (opts.warn_on_graph_fallback) std::clog << "--graph requested, using eager decoding for this request\n";
                 turn.graph = false;
             }
@@ -278,12 +282,19 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
         stats.used_cuda_graph = executor_->decode(ctx, *turn.decode, turn.pos, turn.graph && sessions_->num_leases() == 1,
                                                   greedy, true, &turn.tokens.back()) || stats.used_cuda_graph;
         ++turn.pos;
-        const auto next = turn.should_force_think_close() ? opts.think_close_id
-            : greedy ? executor_->download_argmax(ctx) : turn.gpu_topk()
-            ? executor_->sample_topk_gpu(ctx, opts.sampling, turn.rng, nullptr, turn.presence_mask.device_ptr()) : [&] {
-                auto row = ctx.download(executor_->logits());
-                return turn.sample_cpu(row.data<float>(), cfg_.vocab_size);
-            }();
+        int32_t next = -1;
+        if (turn.should_force_think_close()) next = opts.think_close_id;
+        else if (greedy) next = executor_->download_argmax(ctx);
+        else if (turn.gpu_topk()) next = executor_->sample_topk_gpu(ctx, opts.sampling, turn.rng, nullptr, turn.presence_mask.device_ptr());
+        else if (turn.json_gpu_topk() &&
+                 executor_->try_sample_json_topk_gpu(ctx, opts.sampling, turn.rng, *opts.json_constraint, turn.grammar,
+                                                     turn.max_new_tokens - stats.generated_tokens, next, nullptr,
+                                                     turn.presence_mask.device_ptr())) {
+            // Fast JSON Top-K probe hit.
+        } else {
+            auto row = ctx.download(executor_->logits());
+            next = turn.sample_cpu(row.data<float>(), cfg_.vocab_size);
+        }
         stats.decode_ms += elapsed_ms(start);
         return emit(next);
     };
@@ -329,9 +340,12 @@ void FusionModel::serve_cuda_decode_batch(CudaContext& ctx, std::span<Generation
             return;
         }
 
-        // Gather greedy IDs in one readback; do not move B full vocabularies
-        // to the CPU when these rows only need argmax.
+        // Gather greedy IDs AND stochastic Top-K candidates in one single GPU-CPU sync
+        // instead of synchronizing once per turn in the continuous-batching loop.
         std::array<int32_t, kMaxFusedDecodeRows> greedy_ids{};
+        std::array<std::array<float, cuda_ops::kTopKMax>, kMaxFusedDecodeRows> topk_scores{};
+        std::array<std::array<int32_t, cuda_ops::kTopKMax>, kMaxFusedDecodeRows> topk_ids{};
+        std::array<int, kMaxFusedDecodeRows> topk_k{};
         const auto greedy_count = static_cast<int>(std::count_if(batch.begin(), batch.end(),
             [](const auto* turn) { return turn->greedy(); }));
         if (greedy_count) {
@@ -345,6 +359,34 @@ void FusionModel::serve_cuda_decode_batch(CudaContext& ctx, std::span<Generation
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(greedy_ids.data(), ids.ptr(), greedy_count * sizeof(int32_t),
                                                cudaMemcpyDeviceToHost, ctx.stream()));
         }
+        int max_batch_k = 0;
+        for (int i = 0; i < count; ++i) {
+            auto& turn = *turns[i];
+            if (turn.should_force_think_close() || turn.greedy()) continue;
+            if (turn.gpu_topk()) {
+                topk_k[i] = std::min(cfg_.vocab_size, turn.options.sampling.top_k);
+                max_batch_k = std::max(max_batch_k, topk_k[i]);
+            }
+        }
+        if (max_batch_k > 0) {
+            auto& arena = ctx.scratch_arena();
+            void* scratch = cfg_.vocab_size > 4096 ? arena.alloc(cuda_ops::topk_batch_scratch_bytes(1, max_batch_k)) : nullptr;
+            auto* d_vals_all = static_cast<float*>(arena.alloc(static_cast<size_t>(count) * max_batch_k * sizeof(float)));
+            auto* d_ids_all = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(count) * max_batch_k * sizeof(int32_t)));
+            for (int i = 0; i < count; ++i) {
+                if (topk_k[i] <= 0) continue;
+                auto& turn = *turns[i];
+                const int k = topk_k[i];
+                float* dv = d_vals_all + static_cast<size_t>(i) * max_batch_k;
+                int32_t* di = d_ids_all + static_cast<size_t>(i) * max_batch_k;
+                executor_->enqueue_topk_row(ctx, logits.slice_dim0(i, 1), k, dv, di, scratch,
+                                            turn.presence_mask.device_ptr(), turn.options.sampling.presence_penalty);
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(topk_scores[i].data(), dv, static_cast<size_t>(k) * sizeof(float),
+                                                   cudaMemcpyDeviceToHost, ctx.stream()));
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(topk_ids[i].data(), di, static_cast<size_t>(k) * sizeof(int32_t),
+                                                   cudaMemcpyDeviceToHost, ctx.stream()));
+            }
+        }
         ctx.synchronize();
         const double forward_ms = elapsed_ms(start);
         for (int i = 0, next = 0; i < count; ++i) {
@@ -353,12 +395,23 @@ void FusionModel::serve_cuda_decode_batch(CudaContext& ctx, std::span<Generation
             try {
                 const auto row = logits.slice_dim0(i, 1);
                 const int32_t greedy_tok = turn.greedy() ? greedy_ids[next++] : -1;
-                const auto token = turn.should_force_think_close() ? turn.options.think_close_id
-                    : turn.greedy() ? greedy_tok : turn.gpu_topk()
-                    ? executor_->sample_topk_gpu(ctx, turn.options.sampling, turn.rng, &row, turn.presence_mask.device_ptr()) : [&] {
-                        auto host = ctx.download(row);
-                        return turn.sample_cpu(host.data<float>(), cfg_.vocab_size);
-                    }();
+                int32_t token = -1;
+                if (turn.should_force_think_close()) token = turn.options.think_close_id;
+                else if (turn.greedy()) token = greedy_tok;
+                else if (topk_k[i] > 0) {
+                    token = Sampler::sample_topk({topk_scores[i].data(), static_cast<size_t>(topk_k[i])},
+                                                 {topk_ids[i].data(), static_cast<size_t>(topk_k[i])},
+                                                 turn.options.sampling, turn.rng);
+                } else if (turn.json_gpu_topk() &&
+                           executor_->try_sample_json_topk_gpu(ctx, turn.options.sampling, turn.rng,
+                                                               *turn.options.json_constraint, turn.grammar,
+                                                               turn.max_new_tokens - turn.stats.generated_tokens,
+                                                               token, &row, turn.presence_mask.device_ptr())) {
+                    // Fast JSON Top-K probe hit.
+                } else {
+                    auto host = ctx.download(row);
+                    token = turn.sample_cpu(host.data<float>(), cfg_.vocab_size);
+                }
                 if (token < 0) throw std::runtime_error("Sampling found no selectable logits");
                 turn.fused_token = token;
                 turn.stats.decode_ms += forward_ms + elapsed_ms(sample);

@@ -72,7 +72,13 @@ public:
     int32_t sample_gpu(CudaContext&);
     int32_t sample_topk_gpu(CudaContext&, const SamplingParams&, std::mt19937_64&, const Tensor* row = nullptr,
                             const uint8_t* presence_mask = nullptr);
+    bool try_sample_json_topk_gpu(CudaContext&, const SamplingParams&, std::mt19937_64&,
+                                  const JsonConstraint&, const JsonGrammarState&, int remaining_tokens,
+                                  int32_t& out_token, const Tensor* row = nullptr,
+                                  const uint8_t* presence_mask = nullptr);
     void enqueue_argmax(CudaContext&, const Tensor& row, Tensor& id);
+    void enqueue_topk_row(CudaContext&, const Tensor& row, int k, float* d_vals, int32_t* d_ids,
+                          void* scratch, const uint8_t* presence_mask = nullptr, float presence_penalty = 0.0f);
     void set_token(CudaContext&, const int32_t*);
     int64_t token_history_capacity() const { return work_.token_ids.shape[0]; }
     void clear_invalid_token(CudaContext&);

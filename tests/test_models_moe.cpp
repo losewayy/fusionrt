@@ -1409,6 +1409,27 @@ void test_cuda_graph_and_moe_offload(CudaContext& ctx) {
             }
         }
         std::cout << "  [PASS/CHECK] CUDA Graph 4-layer Hybrid 3:1 + stochastic Top-K/presence_penalty parity exact match\n";
+        // Verify JSON grammar GPU Top-K fast-path + CUDA Graph matches eager full-vocab json.mask bit-for-bit.
+        {
+            BpeTokenizer byte_tok;
+            byte_tok.init_byte_fallback(cfg.vocab_size);
+            JsonConstraint jc(byte_tok, cfg.vocab_size, true);
+            for (const bool is_stoch : {false, true}) {
+                GenerationOptions jopt;
+                jopt.json_constraint = &jc;
+                jopt.sampling.temperature = is_stoch ? 0.8f : 0.0f;
+                jopt.sampling.top_k = is_stoch ? 20 : 1;
+                jopt.sampling.presence_penalty = is_stoch ? 1.5f : 0.0f;
+                jopt.sampling.seed = 77;
+                GenerationStats jg_stats{};
+                auto j_eager = m.generate_cuda(ctx, {1, 10, 20}, 8, true, false, nullptr, false, 0, -1, jopt);
+                auto j_graph = m.generate_cuda(ctx, {1, 10, 20}, 8, true, true, &jg_stats, false, 0, -1, jopt);
+                if (j_eager != j_graph || !jg_stats.used_cuda_graph) {
+                    throw std::runtime_error("JSON grammar CUDA Graph + GPU Top-K diverged from eager");
+                }
+            }
+            std::cout << "  [PASS/CHECK] JSON grammar CUDA Graph + GPU Top-K fast-path exact parity\n";
+        }
     }
 
     // 5a-2. Sparse MoE CUDA Graph vs Eager parity

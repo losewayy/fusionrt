@@ -262,15 +262,18 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         options.sampling.repeat_penalty == 1.0f &&
         options.sampling.top_k > 0 &&
         options.sampling.top_k <= cuda_ops::kTopKMax;
+    const bool json_gpu_topk = (json != nullptr) &&
+        options.sampling.repeat_penalty == 1.0f &&
+        (options.sampling.temperature <= 0.0f ||
+         (options.sampling.top_k > 0 && options.sampling.top_k <= cuda_ops::kTopKMax));
     CudaPresenceMask presence_mask;
-    if (gpu_topk && options.sampling.presence_penalty != 0.0f) {
+    if ((gpu_topk || json_gpu_topk) && options.sampling.presence_penalty != 0.0f) {
         presence_mask.init(ctx, cfg_.vocab_size, true);
     }
     if (use_graph) {
         const char* fallback = nullptr;
         if (options.op_trace) fallback = "operation tracing is enabled";
         else if (route_trace) fallback = "MoE route tracing is enabled";
-        else if (json) fallback = "JSON grammar is enabled";
         else if (!executor_->can_use_cuda_graph() && !executor_->supports_split_cuda_graph() &&
                  ((!weights_->streams_weights() && !options.warn_on_graph_fallback) ||
                   !executor_->has_graph_prefix(use_fused)))
@@ -445,6 +448,11 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     next_tok = executor_->download_argmax(ctx);
                 } else if (gpu_topk) {
                     next_tok = executor_->sample_topk_gpu(ctx, options.sampling, rng, nullptr, presence_mask.device_ptr());
+                } else if (json_gpu_topk &&
+                           executor_->try_sample_json_topk_gpu(ctx, options.sampling, rng, *json, grammar,
+                                                               max_new_tokens - gen_count, next_tok, nullptr,
+                                                               presence_mask.device_ptr())) {
+                    // Fast path satisfied by GPU Top-K probe without full-vocab D2H or CPU DFA scan.
                 } else {
                     HostTensor host_logits = ctx.download(executor_->logits());
                     weights_->finish_moe_async_step(ctx, false);
@@ -508,7 +516,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             CudaExecutor::Request<CudaExecutor::MtpDraft>{nullptr, nullptr};
         const bool partial_offload = std::any_of(weights_->moe_layers().begin(), weights_->moe_layers().end(),
             [](const auto& ml) { return ml.cfg.gpu_resident_experts < ml.cfg.num_experts; });
-        AdaptiveDraft window(options.adaptive_draft.value_or(false) && !json && use_graph &&
+        AdaptiveDraft window(options.adaptive_draft.value_or(false) && use_graph &&
                              !weights_->streams_weights(), partial_offload, provider ? batch_limit - 1 : 0);
         const bool started_adaptive = window.enabled();
         bool prepared_width[9]{};
@@ -526,7 +534,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             pending_fold = 0;
         };
         DraftCommit commit;
-        if (provider && !json && use_graph && ctx.aux_stream() && replay_records &&
+        if (provider && use_graph && ctx.aux_stream() && replay_records &&
             cfg_.qwen4exp.enabled() && !weights_->streams_weights() && !target_snapshot) {
             commit.scratch_bytes = layered_fold_workspace(*weights_, *sessions_, batch_limit);
             commit.submit = finish_fold;
@@ -724,7 +732,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             }
             auto round_scratch = spec_arena.scoped_rewind();
             if (sam_replay_bytes) spec_arena.alloc(sam_replay_bytes, 1);
-            const auto retained_rows = (sam || external_replay) && reuse ? executor_->allocate_verify_logits(ctx, proposed + 1) : Tensor{};
+            const bool retain_rows = (sam || external_replay) && reuse;
+            const auto retained_rows = (retain_rows || json_gpu_topk)
+                ? executor_->allocate_verify_logits(ctx, proposed + 1) : Tensor{};
             const int width = proposed + 1;
             const bool layered_verify = provider && use_graph && !rope_offset && executor_->supports_split_cuda_graph() &&
                                         AdaptiveDraft::bucket(width) && (window.enabled() || width == 8);
@@ -732,14 +742,16 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 prepare_layered_verification(ctx, *sessions_, width, start, kv_end);
                 prepared_width[width] = true;
             }
-            const int verify_k = gpu_topk ? std::min(cfg_.vocab_size, options.sampling.top_k) : 0;
+            const int json_needed = options.sampling.temperature <= 0.0f ? 1 : std::min(cfg_.vocab_size, options.sampling.top_k);
+            const int verify_k = gpu_topk ? std::min(cfg_.vocab_size, options.sampling.top_k)
+                : (json_gpu_topk ? std::min({cfg_.vocab_size, cuda_ops::kTopKMax, std::max(64, json_needed * 2)}) : 0);
             const CudaExecutor::VerifyTopK verify_topk_req{
                 verify_k, options.sampling.presence_penalty, presence_mask.device_ptr(),
                 &verify_topk_vals, &verify_topk_ids};
             const bool verify_used_graph = executor_->verify_cuda(ctx, input, start, use_fused, rows, row_ids, greedy,
                             reuse && !native_mtp && target_snapshot,
                              verify.get(), retained_rows.data ? &retained_rows : nullptr, provider, window.enabled(),
-                             gpu_topk ? &verify_topk_req : nullptr);
+                             (gpu_topk || json_gpu_topk) ? &verify_topk_req : nullptr);
             // Image-relative positions deliberately use eager verification.
             // Keep adapting to the measured window cost on this path.
             const bool eager_positions = provider && rope_offset != 0;
@@ -854,8 +866,42 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     } else {
                         const auto p = Sampler::distribution_topk(scores, cand_ids, options.sampling);
                         const auto proposal = input[i + 1];
-                        next_tok = (draft || provider) ? verify_sample(p, draft_probs[i], proposal, rng) :
+                        next_tok = (i < static_cast<int>(draft_probs.size())) ? verify_sample(p, draft_probs[i], proposal, rng) :
                                            verify_sample(p, {{1.0, proposal}}, proposal, rng);
+                    }
+                } else if (json_gpu_topk) {
+                    const auto scores = std::span<const float>(verify_topk_vals).subspan(
+                        static_cast<size_t>(i) * static_cast<size_t>(verify_k), static_cast<size_t>(verify_k));
+                    const auto cand_ids = std::span<const int32_t>(verify_topk_ids).subspan(
+                        static_cast<size_t>(i) * static_cast<size_t>(verify_k), static_cast<size_t>(verify_k));
+                    std::vector<float> valid_scores;
+                    std::vector<int32_t> valid_ids;
+                    if (json->filter_topk(scores, cand_ids, grammar, max_new_tokens - gen_count, json_needed,
+                                          valid_scores, valid_ids)) {
+                        if (!stochastic) {
+                            next_tok = valid_ids.front();
+                        } else if (bonus) {
+                            next_tok = Sampler::sample_topk(valid_scores, valid_ids, options.sampling, rng);
+                        } else {
+                            const auto p = Sampler::distribution_topk(valid_scores, valid_ids, options.sampling);
+                            const auto proposal = input[i + 1];
+                            next_tok = (i < static_cast<int>(draft_probs.size()))
+                                ? verify_sample(p, draft_probs[i], proposal, rng)
+                                : verify_sample(p, {{1.0, proposal}}, proposal, rng);
+                        }
+                    } else {
+                        HostTensor host_row = ctx.download(retained_rows.slice_dim0(i, 1));
+                        auto* row = host_row.data<float>();
+                        if (!stochastic || bonus) {
+                            next_tok = sample_cpu(row, max_new_tokens - gen_count);
+                        } else {
+                            json->mask({row, static_cast<size_t>(cfg_.vocab_size)}, grammar, max_new_tokens - gen_count);
+                            const auto p = Sampler::distribution(row, cfg_.vocab_size, tokens, options.sampling);
+                            const auto proposal = input[i + 1];
+                            next_tok = (i < static_cast<int>(draft_probs.size()))
+                                ? verify_sample(p, draft_probs[i], proposal, rng)
+                                : verify_sample(p, {{1.0, proposal}}, proposal, rng);
+                        }
                     }
                 } else {
                     auto* row = rows.data() + static_cast<size_t>(i) * cfg_.vocab_size;
@@ -885,7 +931,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             if (window.enabled()) window.observe(accepted_count);
             // The last emitted token is pending. Only earlier tokens belong to the live KV/SSM prefix.
             const int kept = start_pos + static_cast<int>(tokens.size()) - 1;
-            if (retained_rows.data) executor_->retain_verified_logits(ctx, retained_rows, kept - start);
+            if (retain_rows && retained_rows.data) executor_->retain_verified_logits(ctx, retained_rows, kept - start);
             if ((replay_records || sam || external_replay) && proposed > 0) {
                 if (commit.submit && running && kept > start && !cancelled())
                     pending_fold = kept - start;

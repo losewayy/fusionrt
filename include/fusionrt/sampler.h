@@ -85,6 +85,12 @@ public:
     size_t vocab_size() const { return pieces_.size(); }
     JsonGrammarState initial_state() const { return JsonGrammarState(root_); }
     void mask(std::span<float> logits, const JsonGrammarState& state, int remaining_tokens) const;
+    // Filters descending unmasked GPU Top-K candidates against the JSON grammar.
+    // Returns true iff at least `needed` valid candidates were found (or the
+    // full vocabulary was inspected), guaranteeing exact equivalence with full mask().
+    bool filter_topk(std::span<const float> scores, std::span<const int32_t> ids,
+                     const JsonGrammarState& state, int remaining_tokens, int needed,
+                     std::vector<float>& out_scores, std::vector<int32_t>& out_ids) const;
     bool accept(JsonGrammarState& state, int32_t id) const;
     bool is_end(int32_t id) const { return end_[id]; }
 

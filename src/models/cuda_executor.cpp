@@ -1841,6 +1841,51 @@ void CudaExecutor::enqueue_argmax(CudaContext& ctx, const Tensor& row, Tensor& i
     decode_argmax(ctx, row, id, weights_.config().vocab_size);
 }
 
+void CudaExecutor::enqueue_topk_row(CudaContext& ctx, const Tensor& row, int k, float* d_vals, int32_t* d_ids,
+                                    void* scratch, const uint8_t* presence_mask, float presence_penalty) {
+    const int vocab_size = weights_.config().vocab_size;
+    cuda_ops::topk_batch_f32(row.ptr<float>(), 1, vocab_size, std::min(vocab_size, k), d_vals, d_ids,
+                             ctx.stream(), scratch, presence_mask, presence_penalty, nullptr);
+}
+
+bool CudaExecutor::try_sample_json_topk_gpu(CudaContext& ctx, const SamplingParams& params, std::mt19937_64& rng,
+                                            const JsonConstraint& json, const JsonGrammarState& grammar,
+                                            int remaining_tokens, int32_t& out_token, const Tensor* row,
+                                            const uint8_t* presence_mask) {
+    const int vocab_size = weights_.config().vocab_size;
+    const bool is_greedy = params.temperature <= 0.0f;
+    if (params.repeat_penalty != 1.0f) return false;
+    if (!is_greedy && (params.top_k <= 0 || params.top_k > cuda_ops::kTopKMax)) return false;
+    const int needed = is_greedy ? 1 : std::min(vocab_size, params.top_k);
+    const int probe_k = std::min({vocab_size, cuda_ops::kTopKMax, std::max(64, needed * 2)});
+    auto& arena = ctx.scratch_arena();
+    auto rewind = arena.scoped_rewind();
+    auto* out_values = static_cast<float*>(arena.alloc(static_cast<size_t>(probe_k) * sizeof(float)));
+    auto* out_indices = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(probe_k) * sizeof(int32_t)));
+    void* scratch = vocab_size > 4096 ? arena.alloc(cuda_ops::topk_batch_scratch_bytes(1, probe_k)) : nullptr;
+    cuda_ops::topk_batch_f32((row ? *row : work_.logits).ptr<float>(), 1, vocab_size, probe_k,
+                             out_values, out_indices, ctx.stream(), scratch,
+                             presence_mask, params.presence_penalty, nullptr);
+    std::array<float, cuda_ops::kTopKMax> scores{};
+    std::array<int32_t, cuda_ops::kTopKMax> ids{};
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(scores.data(), out_values, static_cast<size_t>(probe_k) * sizeof(float),
+                                       cudaMemcpyDeviceToHost, ctx.stream()));
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.data(), out_indices, static_cast<size_t>(probe_k) * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, ctx.stream()));
+    ctx.synchronize();
+    weights_.finish_moe_async_step(ctx, false);
+    std::vector<float> valid_scores;
+    std::vector<int32_t> valid_ids;
+    if (!json.filter_topk({scores.data(), static_cast<size_t>(probe_k)},
+                          {ids.data(), static_cast<size_t>(probe_k)},
+                          grammar, remaining_tokens, needed, valid_scores, valid_ids)) {
+        return false;
+    }
+    out_token = is_greedy ? valid_ids.front()
+                          : Sampler::sample_topk(valid_scores, valid_ids, params, rng);
+    return true;
+}
+
 int32_t CudaExecutor::sample_topk_gpu(CudaContext& ctx, const SamplingParams& params, std::mt19937_64& rng,
                                     const Tensor* row, const uint8_t* presence_mask) {
     const int vocab_size = weights_.config().vocab_size;
