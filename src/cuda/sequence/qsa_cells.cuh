@@ -76,18 +76,19 @@ __device__ __forceinline__ uint4 expand_cell(uint2 x) {
             asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(result[j]) : "r"(f16_pair), "r"(s));
         }
         return make_uint4(result[0], result[1], result[2], result[3]);
+    } else {
+        // Each half-word holds four unsigned nibbles in output order.
+        // FP16(1024 + nibble) - FP16(1032) is the exact signed integer.
+        // The integer times the original half scale is rounded once to FP16.
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned h = ((x.x >> (j * 4)) & 0x000f000fu) | 0x64006400u;
+            unsigned d;
+            asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(d) : "r"(h), "r"(0x64086408u));
+            asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(result[j]) : "r"(d), "r"(x.y));
+        }
+        return make_uint4(result[0], result[1], result[2], result[3]);
     }
-    // Each half-word holds four unsigned nibbles in output order.
-    // FP16(1024 + nibble) - FP16(1032) is the exact signed integer.
-    // The integer times the original half scale is rounded once to FP16.
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const unsigned h = ((x.x >> (j * 4)) & 0x000f000fu) | 0x64006400u;
-        unsigned d;
-        asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(d) : "r"(h), "r"(0x64086408u));
-        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(result[j]) : "r"(d), "r"(x.y));
-    }
-    return make_uint4(result[0], result[1], result[2], result[3]);
 }
 
 // One CTA per query and KV head. K Q^T and V^T P^T use all 16x8 MMA slots.

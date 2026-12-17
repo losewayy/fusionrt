@@ -187,6 +187,10 @@ if(FUSIONRT_ENABLE_CUDA)
         src/cuda/matmul/quantize_upload.cu
         src/cuda/matmul/nvfp4_gemm.cu
         src/cuda/sequence/flash_attention.cu
+        src/cuda/sequence/flash_attention_decode_quant.cu
+        src/cuda/sequence/flash_attention_online_fp.cu
+        src/cuda/sequence/flash_attention_online_quant8.cu
+        src/cuda/sequence/flash_attention_online_quant4.cu
         src/cuda/sequence/dense_attention.cu
         src/cuda/sequence/attention_noncausal.cu
         src/cuda/sequence/mla.cu
@@ -194,7 +198,12 @@ if(FUSIONRT_ENABLE_CUDA)
         src/cuda/sequence/block_diffusion.cu
         src/cuda/sequence/dynamic_grouped_conv.cu
         src/cuda/sequence/dflash2_kernels.cu
+        src/cuda/sequence/qsa_indexer.cu
+        src/cuda/sequence/qsa_cells.cu
         src/cuda/sequence/qsa_attention.cu
+        src/cuda/sequence/qsa_attention_quant8.cu
+        src/cuda/sequence/qsa_attention_quant4.cu
+        src/cuda/sequence/qsa_attention_tq3.cu
         src/cuda/sequence/qsa_verify.cu
         src/cuda/epilogue/elementwise_ops.cu
         src/cuda/epilogue/hadamard_ops.cu
