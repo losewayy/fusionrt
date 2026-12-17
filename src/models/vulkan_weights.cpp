@@ -2,6 +2,7 @@
 #include "vulkan_weights.h"
 #include "vulkan_session.h"
 #include "vulkan_spec_moe.h"
+#include "../core/unified_cost_planner.h"
 #include "fusionrt/vulkan_kernels.h"
 
 #include <algorithm>
@@ -385,6 +386,22 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
             throw std::runtime_error("Vulkan MoE scratch cannot fit the device budget");
     }
     bool repack_ptq = !has_experts && ctx.supports_packed_dot() && ctx.info().has_tensor_matmul;
+    const auto vulkan_kv_bytes = [&](DType type) -> size_t {
+        size_t total = 0;
+        const auto cache_tokens = [&](int logical) { return VulkanSessionManager::storage_tokens(logical, hooks.slots); };
+        for (const auto& l : raw.layers) {
+            if (l.kind != 0 || l.kv_source_layer >= 0) continue;
+            const auto d = dense_config(cfg, l);
+            if (d.mla.latent_rank > 0) {
+                total += static_cast<size_t>(cache_tokens(d.max_seq_len)) * d.mla.latent_width() * dtype_type_size(type);
+            } else {
+                const auto rows = static_cast<size_t>(cache_tokens(d.max_seq_len)) * d.num_key_value_heads;
+                total += rows * (row_nbytes(kv_key_dtype(type), d.head_dim) + row_nbytes(kv_value_dtype(type), d.head_dim));
+            }
+        }
+        return total;
+    };
+
     const auto reserve = [&](DType type, bool use_planes) {
         std::fill(resident.begin(), resident.end(), 0);
         const auto [fixed, state] = vulkan_model_bytes(ctx, raw, type, resident, use_planes, hooks.slots);
@@ -419,11 +436,61 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
         }
         reserve(type, false);
     };
-    try {
-        reserve_layout(kv_type);
-    } catch (const std::runtime_error&) {
-        if (!can_fallback || ctx.kv_dtype() || kv_type != DType::F16) throw;
-        kv_type = DType::Q8_0;
+    if (!ctx.kv_dtype() && !mla && can_fallback && kv_type == DType::F16) {
+        constexpr std::array<DType, 4> kVulkanKvOrder = {DType::F16, DType::Q8_0, DType::K8V4, DType::K4V4};
+        const auto hw = vulkan_detail::moe_hardware(ctx);
+        const auto available = vulkan_detail::model_budget(ctx);
+        const std::vector<int> zero_resident(costs.size(), 0);
+        int total_experts = 0;
+        for (const auto& c : costs) total_experts += c.experts;
+
+        std::array<UnifiedKvCandidate, 4> candidates{};
+        for (size_t i = 0; i < kVulkanKvOrder.size(); ++i) {
+            const DType type = kVulkanKvOrder[i];
+            auto& cand = candidates[i];
+            cand.dtype = type;
+            cand.kv_bytes = vulkan_kv_bytes(type);
+            cand.resident_layers = raw.layers.size();
+            cand.total_layers = raw.layers.size();
+            cand.moe_total_experts = total_experts;
+            const auto [fixed, state] = vulkan_model_bytes(ctx, raw, type, zero_resident, repack_ptq, hooks.slots);
+            if (fixed + state > available) {
+                cand.fits = false;
+                continue;
+            }
+            const size_t budget = available - (fixed + state);
+            std::vector<int> plan_res(costs.size(), 0);
+            if (has_experts) {
+                if (gpu_experts_ < 0) {
+                    const auto placement = select_moe_placement(costs, budget, hw,
+                        ctx.device_profile().launch_floor_us, heat, cfg.moe.dynamic_cache && route_profile.empty());
+                    plan_res = placement.gpu_experts;
+                    cand.moe_step_us = placement.candidate_us[placement.choice];
+                } else {
+                    for (size_t l = 0; l < costs.size(); ++l) plan_res[l] = std::min(costs[l].experts, gpu_experts_);
+                }
+                for (int n : plan_res) cand.moe_resident_experts += n;
+            }
+            const auto [weights, context] = vulkan_model_bytes(ctx, raw, type, plan_res, repack_ptq, hooks.slots);
+            cand.fits = (weights + context <= available);
+            cand.reaches_desired_pages = cand.fits;
+            cand.resident_weight_bytes = weights;
+        }
+
+        const size_t start_idx = select_unified_kv_candidate(candidates, hw, 0.5, false);
+        bool reserved = false;
+        for (size_t i = start_idx; i < kVulkanKvOrder.size(); ++i) {
+            kv_type = kVulkanKvOrder[i];
+            try {
+                reserve_layout(kv_type);
+                reserved = true;
+                break;
+            } catch (const std::runtime_error&) {
+                if (i + 1 == kVulkanKvOrder.size()) throw;
+            }
+        }
+        if (!reserved) reserve_layout(kv_type);
+    } else {
         reserve_layout(kv_type);
     }
 

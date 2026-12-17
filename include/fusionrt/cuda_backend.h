@@ -456,6 +456,8 @@ private:
     bool spill_owned_pages(CudaContext&, std::span<Table* const>, bool require_all);
 public:
     bool spill_tables_to_host(CudaContext& ctx, std::span<Table* const> tables);
+    int restore_selected_pages(CudaContext& ctx, Table& table, std::span<const int> page_indices,
+                               std::span<const CudaKvView> layers = {});
     void release();
     void set_kv_vram_budget_bytes(size_t bytes);
     void set_kv_host_budget_bytes(size_t bytes);
@@ -514,6 +516,7 @@ private:
     static void publish_spilled_page(const SpillPage& page, int host_id);
     void spill_pages_to_host(CudaContext& ctx, std::span<const SpillPage> victims);
     void exchange_spilled_pages(CudaContext& ctx, Table& table, int requested, std::span<const SpillPage> victims);
+    void restore_page_batch(CudaContext& ctx, Table& table, std::vector<std::pair<int, int>>& batch);
     void restore_pages_from_host(CudaContext& ctx, Table& table, int requested);
 
     struct Slab {

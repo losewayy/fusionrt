@@ -609,21 +609,34 @@ int CudaKvPool::nvme_spilled_pages(const Table& table, int tokens) const {
         [&](int id) { return id < 0 && host_[-id - 1].nvme_slot >= 0; }));
 }
 
-void CudaKvPool::restore_pages_from_host(CudaContext& ctx, Table& table, int requested) {
-    std::vector<std::pair<int, int>> batch;
-    const int kept = std::min(requested, static_cast<int>(table.pages_.size()));
-    for (int p = 0; p < kept; ++p) {
-        if (table.pages_[p] < 0) batch.emplace_back(p, -1);
-    }
+void CudaKvPool::restore_page_batch(CudaContext& ctx, Table& table, std::vector<std::pair<int, int>>& batch) {
     if (batch.empty()) return;
+    bool aux_used = false;
     try {
         std::vector<std::pair<int64_t, int>> disk;
+        std::vector<std::pair<const uint8_t*, int>> ram;
         for (auto& [index, id] : batch) {
             id = acquire();
             const auto& hpage = host_[-table.pages_[index] - 1];
             if (hpage.nvme_slot >= 0) disk.emplace_back(hpage.nvme_slot, id);
-            else FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(physical_[id].data, hpage.data.get(),
-                                                    page_bytes_, cudaMemcpyHostToDevice, ctx.stream()));
+            else ram.emplace_back(hpage.data.get(), id);
+        }
+        // When both Host RAM and NVMe pages are being restored and an auxiliary
+        // stream is available, overlap pinned-RAM H2D on aux_stream with NVMe
+        // disk reads + double-buffered H2D staging on the main stream.
+        const bool overlap_ram_nvme = !ram.empty() && !disk.empty() && ctx.aux_stream() != nullptr;
+        const auto ram_stream = overlap_ram_nvme ? ctx.aux_stream() : ctx.stream();
+        if (overlap_ram_nvme) {
+            FUSIONRT_CUDA_CHECK(cudaEventRecord(ctx.aux_fork_event(), ctx.stream()));
+            FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(ram_stream, ctx.aux_fork_event(), 0));
+            aux_used = true;
+        }
+        for (const auto& [src, id] : ram) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(physical_[id].data, src, page_bytes_,
+                                                cudaMemcpyHostToDevice, ram_stream));
+        }
+        if (aux_used) {
+            FUSIONRT_CUDA_CHECK(cudaEventRecord(ctx.aux_join_event(), ram_stream));
         }
         if (!disk.empty()) {
             if (!nvme_store_ || !nvme_staging_[0])
@@ -647,20 +660,81 @@ void CudaKvPool::restore_pages_from_host(CudaContext& ctx, Table& table, int req
                 done[buffer].record(ctx.stream());
             }
         }
+        if (aux_used) {
+            FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), ctx.aux_join_event(), 0));
+        }
         ctx.synchronize();
     } catch (...) {
+        if (aux_used && ctx.aux_stream()) (void)cudaStreamSynchronize(ctx.aux_stream());
         (void)cudaStreamSynchronize(ctx.stream());
         for (const auto& entry : batch) {
             if (entry.second >= 0) drop(entry.second);
         }
         throw;
     }
+    int first_changed = batch.front().first;
     for (const auto& [index, id] : batch) {
+        first_changed = std::min(first_changed, index);
         drop(table.pages_[index]);
         table.pages_[index] = id;
     }
     table.spilled_ -= static_cast<int>(batch.size());
-    table.published_ = std::min(table.published_, batch.front().first);
+    table.published_ = std::min(table.published_, first_changed);
+}
+
+void CudaKvPool::restore_pages_from_host(CudaContext& ctx, Table& table, int requested) {
+    std::vector<std::pair<int, int>> batch;
+    const int kept = std::min(requested, static_cast<int>(table.pages_.size()));
+    for (int p = 0; p < kept; ++p) {
+        if (table.pages_[p] < 0) batch.emplace_back(p, -1);
+    }
+    restore_page_batch(ctx, table, batch);
+}
+
+int CudaKvPool::restore_selected_pages(CudaContext& ctx, Table& table, std::span<const int> page_indices,
+                                       std::span<const CudaKvView> layers) {
+    if (!table.spilled_ || page_indices.empty()) return 0;
+    std::vector<int> unique(page_indices.begin(), page_indices.end());
+    std::sort(unique.begin(), unique.end());
+    unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
+    std::vector<std::pair<int, int>> batch;
+    batch.reserve(unique.size());
+    const int total = static_cast<int>(table.pages_.size());
+    for (const int p : unique) {
+        if (p >= 0 && p < total && table.pages_[p] < 0) batch.emplace_back(p, -1);
+    }
+    if (batch.empty()) return 0;
+    const int free_now = static_cast<int>(physical_.size()) - pages_;
+    if (static_cast<int>(batch.size()) > free_now) {
+        const int need = static_cast<int>(batch.size()) - free_now;
+        if (!grow(need)) {
+            throw KvVramExhausted("Insufficient VRAM pages for selective sparse KV restore");
+        }
+    }
+    restore_page_batch(ctx, table, batch);
+    if (!layers.empty()) {
+        // Publish each restored sparse page pointer directly into the device page
+        // tables without forcing untouched spilled pages to be restored.
+        std::vector<uint8_t*> host_ptrs(batch.size());
+        size_t offset = 0;
+        bool pushed = false;
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (!layers[i].pages) continue;
+            for (size_t k = 0; k < batch.size(); ++k) {
+                const int p = batch[k].first;
+                if (p < layers[i].max_pages) {
+                    host_ptrs[k] = physical_[table.pages_[p]].data + offset;
+                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                        layers[i].pages + p, &host_ptrs[k], sizeof(uint8_t*),
+                        cudaMemcpyHostToDevice, ctx.stream()));
+                    pushed = true;
+                }
+            }
+            offset += layers[i].page_bytes();
+        }
+        if (pushed) ctx.synchronize();
+    }
+    return static_cast<int>(batch.size());
 }
 
 int CudaKvPool::missing_pages(const Table& table, int first, int requested) const {

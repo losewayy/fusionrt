@@ -5,6 +5,7 @@
 #include "vulkan_session.h"
 #include "vulkan_weights.h"
 #include "vulkan_spec_moe.h"
+#include "../core/spec_verify.h"
 #include "sam_draft_runtime.h"
 
 #include <algorithm>
@@ -328,7 +329,7 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         if (!stochastic && options.sampling.presence_penalty == 0.f) return Sampler::argmax(row.data(), cfg.vocab_size);
         if (!q) return Sampler::sample(row.data(), cfg.vocab_size, tokens, options.sampling, rng);
         const auto p = Sampler::distribution(row.data(), cfg.vocab_size, tokens, options.sampling);
-        return vulkan_detail::verify_sample(p, *q, proposal, rng);
+        return verify_sample(p, *q, proposal, rng);
     };
     const auto decode = [&](int32_t token, bool predict = true) {
         const MoeDecodeScope scope(&ctx);
@@ -411,6 +412,8 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
             const auto end_gdn = sessions_.gdn_count();
             int tentative = 0;
             double state_ms = 0;
+            std::vector<int32_t> mtp_history;
+            if (!greedy && stochastic && !json) mtp_history = tokens;
             for (int i = 0; i < limit && !cancel(); ++i) {
                 if (i == 1) {
                     const auto snapshot = Clock::now();
@@ -421,7 +424,18 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
                 int32_t proposal = -1;
                 const auto row = forward_mtp_step_vulkan(ctx, input.back(), start + i, i != 0, true,
                     greedy_mtp ? std::span(&proposal, 1) : std::span<int32_t>{});
-                proposal = greedy_mtp ? selectable_id(proposal) : Sampler::argmax(row.data(), cfg.vocab_size);
+                double conf = 1.0;
+                Sampler::Distribution mtp_q;
+                if (!greedy && stochastic && !json) {
+                    mtp_q = Sampler::distribution(row.data(), cfg.vocab_size, mtp_history, options.sampling);
+                    conf = mtp_q.empty() ? 0.0 : mtp_q.front().first;
+                    proposal = Sampler::draw(mtp_q, draft_rng);
+                    std::sort(mtp_q.begin(), mtp_q.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+                    mtp_history.push_back(proposal);
+                } else {
+                    proposal = greedy_mtp ? selectable_id(proposal) : Sampler::argmax(row.data(), cfg.vocab_size);
+                    if (options.spec_p_min > 0.f) conf = vulkan_detail::draft_confidence(row, proposal);
+                }
                 if (auto_depth) controller.observe_draft(elapsed_ms(draft_begin));
                 if (i == 0) {
                     mtp_pos = start + 1;
@@ -429,11 +443,12 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
                 } else {
                     ++tentative;
                 }
-                if (options.spec_p_min > 0.f && vulkan_detail::draft_confidence(row, proposal) < options.spec_p_min) {
+                if (options.spec_p_min > 0.f && conf < options.spec_p_min) {
                     ++spec_stats.mtp_cutoffs;
                     break;
                 }
                 input.push_back(proposal);
+                if (!mtp_q.empty()) draft_probs.push_back(std::move(mtp_q));
                 ++spec_stats.mtp_proposed_by_depth[i];
             }
             if (tentative) {
@@ -485,11 +500,51 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         if (auto_depth) controller.observe_verify(proposed + 1, elapsed_ms(begin));
         pos += proposed + 1;
         int accepted_count = 0, checked_count = 0;
-        for (int i = 0; i <= proposed; ++i) {
+        const bool use_block_verify = !greedy && stochastic && !json &&
+            static_cast<int>(draft_probs.size()) == proposed && proposed > 0;
+        if (use_block_verify) {
+            std::vector<Sampler::Distribution> target_dists;
+            target_dists.reserve(static_cast<size_t>(proposed) + 1);
+            auto row_history = tokens;
+            for (int i = 0; i <= proposed; ++i) {
+                const bool bonus = i == proposed;
+                if (bonus && in_thought && (thinking_tokens + proposed) >= options.thinking_budget) {
+                    target_dists.push_back({{1.0, options.think_close_id}});
+                } else {
+                    const auto row_span = std::span(logits).subspan(static_cast<size_t>(i) * cfg.vocab_size, cfg.vocab_size);
+                    target_dists.push_back(Sampler::distribution(row_span.data(), cfg.vocab_size, row_history, options.sampling));
+                    if (!bonus) row_history.push_back(input[static_cast<size_t>(i) + 1]);
+                }
+            }
+            const auto bv = verify_block_sample(
+                target_dists, draft_probs,
+                std::span<const int32_t>(input).subspan(1, static_cast<size_t>(proposed)), rng);
+            for (int i = 0; i < bv.accepted; ++i) {
+                const auto before = gen_count;
+                running = emit(input[static_cast<size_t>(i) + 1]);
+                if (gen_count == before) break;
+                ++spec_stats.spec_accepted;
+                ++accepted_count;
+                ++checked_count;
+                if (native_mtp) {
+                    ++spec_stats.mtp_checked_by_depth[i];
+                    ++spec_stats.mtp_accepted_by_depth[i];
+                }
+                if (!running) break;
+            }
+            if (running && !cancel()) {
+                const auto before = gen_count;
+                running = emit(bv.next_token);
+                if (gen_count != before && bv.accepted < proposed) {
+                    ++checked_count;
+                    if (native_mtp) ++spec_stats.mtp_checked_by_depth[bv.accepted];
+                }
+            }
+        } else for (int i = 0; i <= proposed; ++i) {
             const bool bonus = i == proposed;
             const auto proposal = bonus ? -1 : input[i + 1];
             const Sampler::Distribution point_mass{{1.0, proposal}};
-            const auto* q = !bonus && stochastic ? (draft ? &draft_probs[i] : &point_mass) : nullptr;
+            const auto* q = !bonus && stochastic ? (i < static_cast<int>(draft_probs.size()) ? &draft_probs[i] : &point_mass) : nullptr;
             const auto id = (bonus && should_force_think_close()) ? options.think_close_id :
                 greedy ? selectable_id(verified_ids[i]) :
                 choose(std::span(logits).subspan(static_cast<size_t>(i) * cfg.vocab_size, cfg.vocab_size), q, proposal);

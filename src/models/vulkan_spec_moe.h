@@ -209,29 +209,7 @@ inline void update_expert_cache(VkContext& ctx, const VulkanMoeWeights& layer, s
     layer.cache->commit(*move, layer.expert_to_slot, bytes);
 }
 
-inline int32_t verify_sample(const Sampler::Distribution& target, const Sampler::Distribution& draft,
-                             int32_t proposal, std::mt19937_64& rng) {
-    // Draft entries are sorted by token ID for residual probability lookups.
-    const auto probability = [&](int32_t id) {
-        const auto it = std::lower_bound(draft.begin(), draft.end(), id,
-                                         [](const auto& entry, int32_t token) { return entry.second < token; });
-        return it == draft.end() || it->second != id ? 0.0 : it->first;
-    };
-    const auto candidate = std::find_if(target.begin(), target.end(),
-        [proposal](const auto& entry) { return entry.second == proposal; });
-    if (candidate != target.end() &&
-        std::generate_canonical<double, 53>(rng) * probability(proposal) < candidate->first)
-        return proposal;
-
-    Sampler::Distribution residual;
-    residual.reserve(target.size());
-    for (const auto& [weight, id] : target) {
-        const double difference = weight - probability(id);
-        if (difference > 0) residual.emplace_back(difference, id);
-    }
-    return Sampler::draw(residual, rng);
-}
-
+// verify_sample / verify_block_sample are shared via ../core/spec_verify.h.
 inline double draft_confidence(std::span<const float> logits, int32_t best) {
     double mass = 0;
     for (const float value : logits) mass += std::exp(static_cast<double>(value) - logits[best]);

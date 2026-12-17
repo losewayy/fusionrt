@@ -494,6 +494,76 @@ static void test_cuda_kv_pool_nvme_tier() {
     cudaFree(d_pt_b);
     std::cout << "[PASS] CudaKvPool 3-tier VRAM <-> RAM <-> 4KiB NVMe bit-exact spill/demote/restore\n";
 }
+
+static void test_cuda_kv_pool_selective_sparse_restore() {
+    CudaContext ctx(0, 64, 64);
+    const auto device = ctx.activate();
+
+    const int heads = 2, hd = 64, max_pages = 8;
+    const int64_t page_elems = int64_t{kKvPageTokens} * heads * hd;
+    const size_t plane_bytes = row_nbytes(DType::F16, page_elems);
+    const size_t page_bytes = 2 * plane_bytes;
+
+    uint8_t** d_pt = nullptr;
+    FUSIONRT_CUDA_CHECK(cudaMalloc(&d_pt, max_pages * sizeof(uint8_t*)));
+    CudaKvView view{d_pt, plane_bytes, static_cast<int>(page_elems), max_pages, DType::F16, false};
+    std::array<CudaKvView, 1> layers{view};
+
+    CudaKvPool pool;
+    pool.set_kv_vram_budget_bytes(4 * page_bytes);
+    pool.set_kv_host_budget_bytes(2 * page_bytes);
+    pool.set_kv_nvme_budget_bytes(4 * page_bytes);
+
+    CudaKvPool::Table tab;
+    pool.ensure(ctx, layers, tab, 0, 4 * kKvPageTokens);
+    CHECK(pool.pages() == 4);
+
+    std::vector<uint8_t*> ptrs(4, nullptr);
+    FUSIONRT_CUDA_CHECK(cudaMemcpy(ptrs.data(), d_pt, 4 * sizeof(uint8_t*), cudaMemcpyDeviceToHost));
+    std::array<std::vector<uint8_t>, 4> pats;
+    for (int p = 0; p < 4; ++p) {
+        pats[p].resize(page_bytes);
+        for (size_t i = 0; i < page_bytes; ++i)
+            pats[p][i] = static_cast<uint8_t>((i * (11 + 6 * p) + 17 * p + 3) & 0xFF);
+        FUSIONRT_CUDA_CHECK(cudaMemcpy(ptrs[p], pats[p].data(), page_bytes, cudaMemcpyHostToDevice));
+    }
+
+    // Spill all 4 pages: 2 land in pinned Host RAM, 2 overflow onto Tier-3 NVMe.
+    CHECK(pool.spill_table_to_host(ctx, tab));
+    CHECK(pool.pages() == 0);
+    CHECK(pool.host_pages() == 2 && pool.nvme_pages() == 2);
+    CHECK(pool.spilled_pages(tab, 4 * kKvPageTokens) == 4);
+
+    // Selectively restore pages 0 (RAM) and 3 (NVMe) with overlapped aux_stream transfer.
+    const std::array<int, 3> subset1{3, 0, 3};  // unsorted + duplicate must deduplicate cleanly
+    CHECK(pool.restore_selected_pages(ctx, tab, subset1, layers) == 2);
+    CHECK(pool.pages() == 2);
+    CHECK(pool.spilled_pages(tab, 4 * kKvPageTokens) == 2);
+    // Restoring already-resident pages is a no-op.
+    CHECK(pool.restore_selected_pages(ctx, tab, subset1, layers) == 0);
+
+    FUSIONRT_CUDA_CHECK(cudaMemcpy(ptrs.data(), d_pt, 4 * sizeof(uint8_t*), cudaMemcpyDeviceToHost));
+    std::vector<uint8_t> got(page_bytes);
+    for (int p : {0, 3}) {
+        FUSIONRT_CUDA_CHECK(cudaMemcpy(got.data(), ptrs[p], page_bytes, cudaMemcpyDeviceToHost));
+        CHECK(got == pats[p]);
+    }
+
+    // Restore the remaining 2 pages (1 from RAM, 2 from NVMe) and verify bit-exactness.
+    const std::array<int, 2> subset2{1, 2};
+    CHECK(pool.restore_selected_pages(ctx, tab, subset2, layers) == 2);
+    CHECK(pool.pages() == 4 && pool.spilled_pages(tab, 4 * kKvPageTokens) == 0);
+    FUSIONRT_CUDA_CHECK(cudaMemcpy(ptrs.data(), d_pt, 4 * sizeof(uint8_t*), cudaMemcpyDeviceToHost));
+    for (int p : {1, 2}) {
+        FUSIONRT_CUDA_CHECK(cudaMemcpy(got.data(), ptrs[p], page_bytes, cudaMemcpyDeviceToHost));
+        CHECK(got == pats[p]);
+    }
+
+    pool.truncate(tab, 0);
+    CHECK(pool.pages() == 0 && pool.host_pages() == 0 && pool.nvme_pages() == 0);
+    cudaFree(d_pt);
+    std::cout << "[PASS] CudaKvPool selective sparse page restore with overlapped RAM + NVMe transfer\n";
+}
 #endif
 
 #if defined(_WIN32) && defined(_M_X64)
@@ -586,6 +656,7 @@ int main() {
         test_canonical_prompt_scope();
 #ifdef FUSIONRT_ENABLE_CUDA
         test_cuda_kv_pool_nvme_tier();
+        test_cuda_kv_pool_selective_sparse_restore();
         test_cuda_kv_pool_nvme_multi_batch();
 #endif
         std::cout << "ALL ELASTIC HOST & NVME TIER TESTS PASSED!\n";
