@@ -934,24 +934,24 @@ void CudaSessionManager::promote_cuda_expert_slabs(CudaContext& ctx, int budgete
     const auto pages = std::max(leased_pages_, static_cast<size_t>(1 + std::max(0, budgeted_tokens - 1) / kKvPageTokens));
     const auto required = std::max(cuda_kv_pool_.reserved_bytes(), per_page * pages);
     {
-        bool resized = false;
-        // The first page has no pool metadata yet. Use the actual request
-        // extent, accounting only for pages not backed by the current pool.
-        const auto pending = required - cuda_kv_pool_.reserved_bytes();
-        std::vector<CudaMoePool*> seen;
+        std::vector<CudaMoePool*> elastic_pools;
         for (const auto& layer : moe_layers) {
             auto* pool = layer.global_pool.get();
-            if (!pool || !pool->has_elastic_vmm() || std::ranges::find(seen, pool) != seen.end()) continue;
-            seen.push_back(pool);
-            const int old_slots = pool->l1_slots;
+            if (!pool || !pool->has_elastic_vmm() ||
+                std::ranges::find(elastic_pools, pool) != elastic_pools.end()) continue;
+            elastic_pools.push_back(pool);
+        }
+        bool resized = false;
+        if (!elastic_pools.empty()) {
+            // The first page has no pool metadata yet. Use the actual request
+            // extent, accounting only for pages not backed by the current pool.
+            const auto pending = required - cuda_kv_pool_.reserved_bytes();
             const auto memory = sample_cuda_memory(ctx);
             const auto room = memory.expert_room(ctx.device_profile().elastic_vram, graph, pending);
             if (room.yield_bytes)
-                pool->yield_elastic_vram(ctx, room.yield_bytes);
+                resized = CudaMoePool::yield_elastic_pools(ctx, elastic_pools, room.yield_bytes);
             else
-                pool->regrow_elastic_vram(ctx, required, room.grow_bytes);
-            // A partly backed segment can change capacity without mapping bytes.
-            resized |= pool->l1_slots != old_slots;
+                resized = CudaMoePool::regrow_elastic_pools(ctx, elastic_pools, required, room.grow_bytes);
         }
         if (resized) {
             invalidate_graph_();
@@ -1055,13 +1055,11 @@ std::function<void(size_t, bool)> CudaSessionManager::kv_reclaimer(CudaContext& 
     return [this, &ctx](size_t target, bool failed) {
         if (expert_slab_bytes_)
             reclaim_cuda_expert_slabs(ctx, target, failed, weights_.borrowable_experts());
-        bool changed = false;
+        std::vector<CudaMoePool*> elastic_pools;
         for (const auto& pool : weights_.moe_pools()) {
-            if (!pool || !pool->has_elastic_vmm()) continue;
-            const int old_slots = pool->l1_slots;
-            pool->reclaim_elastic_vram(ctx, target, failed);
-            changed |= pool->l1_slots != old_slots;
+            if (pool && pool->has_elastic_vmm()) elastic_pools.push_back(pool.get());
         }
+        const bool changed = CudaMoePool::reclaim_elastic_pools(ctx, elastic_pools, target, failed);
         if (changed) {
             invalidate_graph_();
             ++expert_residency_gen_;

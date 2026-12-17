@@ -62,6 +62,11 @@ private:
         int32_t gid = -1;
         std::array<bool, 3> ready{};
     };
+    struct DonorPool {
+        CudaMoePool* pool = nullptr;
+        int cutoff = 0;
+        std::vector<RestoredSlot> restored;
+    };
     struct Window {
         std::array<uint8_t*, 3> planes{};
         std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, decltype(&cudaEventDestroy)>
@@ -70,7 +75,11 @@ private:
 
     bool choose_donor(std::span<const std::shared_ptr<CudaMoePool>>, size_t extra_scratch_bytes,
                       size_t extra_aux_scratch_bytes);
-    std::array<size_t, 3> cold_bytes(const CudaMoePool&, size_t borrowed) const;
+    std::array<size_t, 3> cold_bytes(std::span<const CudaMoePool* const> candidate_pools,
+                                     std::span<const size_t> candidate_retained) const;
+    DonorPool* find_donor(const CudaMoePool&);
+    const DonorPool* find_donor(const CudaMoePool&) const;
+    void clear_restored();
     const Layer& current_layer(const CudaSparseMoELayer&) const;
     void open_stream();
     void issue_uploads();
@@ -80,16 +89,16 @@ private:
     void stop_issuer();
 
     CudaContext& ctx_;
-    CudaMoePool* donor_ = nullptr;
-    int donor_cutoff_ = 0;
+    std::vector<DonorPool> donors_;
     void* scratch_base_ = nullptr;
     size_t scratch_bytes_ = 0;
     void* aux_scratch_base_ = nullptr;
     size_t aux_scratch_bytes_ = 0;
+    CudaMoePool* aux_pool_ = nullptr;
+    size_t aux_bank_ = 0;
     std::array<size_t, 3> plane_bytes_{};
     std::vector<Layer> layers_;
     std::array<Window, 2> windows_;
-    std::vector<RestoredSlot> restored_;
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, decltype(&cudaStreamDestroy)>
         copy_{nullptr, cudaStreamDestroy};
     std::thread issuer_;

@@ -1,8 +1,10 @@
 #pragma once
 
+#include "../src/core/moe_elastic_budget.h"
 #include "../src/core/moe_window_layout.h"
 
 #include <stdexcept>
+#include <vector>
 
 namespace fusionrt::test {
 
@@ -46,6 +48,129 @@ inline void check_moe_window_layout() {
         detail::plan_moe_windows(10, 1, 5, 5, stride, {unit + 1, unit + 1, unit + 1}, 256) ||
         detail::plan_moe_windows(2, 0, 1, 1, stride, bytes, 256))
         throw std::runtime_error("Invalid MoE window plan accepted");
+
+    auto verify_borrow_layout = [](std::span<const detail::MoeBorrowPool> pools,
+                                   const detail::MoeBorrowLayout& layout,
+                                   size_t alignment, const std::array<size_t, 3>& expected_min_need) {
+        if (layout.retained.size() != pools.size())
+            throw std::runtime_error("Borrow layout retained size mismatch");
+        std::vector<detail::MoeBorrowSlice> all;
+        if (layout.scratch.valid()) all.push_back(layout.scratch);
+        if (layout.aux.valid()) all.push_back(layout.aux);
+        for (size_t w = 0; w < 2; ++w)
+            for (size_t p = 0; p < 3; ++p) {
+                if (expected_min_need[p] && (!layout.windows[w][p].valid() ||
+                    layout.windows[w][p].bytes < expected_min_need[p]))
+                    throw std::runtime_error("Borrow layout missing window plane");
+                if (layout.windows[w][p].valid()) all.push_back(layout.windows[w][p]);
+            }
+        for (size_t i = 0; i < all.size(); ++i) {
+            const auto& s = all[i];
+            if (s.pool >= pools.size() || s.bank >= 3 || !pools[s.pool].stride[s.bank])
+                throw std::runtime_error("Borrow slice references invalid bank");
+            const size_t cap = pools[s.pool].slots * pools[s.pool].stride[s.bank];
+            if (s.offset % alignment != 0 || s.offset + s.bytes > cap ||
+                s.offset < layout.retained[s.pool] * pools[s.pool].stride[s.bank] ||
+                layout.retained[s.pool] == 0)
+                throw std::runtime_error("Borrow slice violates alignment, bounds, or retention");
+            for (size_t j = i + 1; j < all.size(); ++j) {
+                const auto& t = all[j];
+                if (s.pool == t.pool && s.bank == t.bank &&
+                    s.offset < t.offset + t.bytes && t.offset < s.offset + s.bytes)
+                    throw std::runtime_error("Borrow slices overlap");
+            }
+        }
+    };
+
+    // 1. Single-pool equal-stride (NVFP4 shape): scratch in bank 0, aux in bank 1, matches optimal retention.
+    {
+        const std::array<detail::MoeBorrowPool, 1> nv{{{3779, 3 * unit, {unit, unit, unit}}}};
+        const size_t sc = size_t{1132} << 20;
+        const size_t ax = size_t{1024} << 20;
+        const auto cold = [&](std::span<const size_t> ret) -> Triple {
+            const size_t c = ret[0] < 2000 ? 220 : 190;
+            return {c * unit, c * unit, c * unit};
+        };
+        const auto layout = detail::plan_moe_borrow_layout(nv, sc, ax, 256, cold);
+        if (!layout || layout->scratch.bank != 0 || layout->aux.bank != 1)
+            throw std::runtime_error("NVFP4 borrow layout did not preserve bank 0/1 preference");
+        verify_borrow_layout(nv, *layout, 256, cold(layout->retained));
+    }
+
+    // 2. Single-pool unequal-stride (Clover IQ3_XXS/IQ3_XXS/IQ3_S): succeeds where plan_moe_windows rejects.
+    {
+        constexpr size_t g = 401408, u = 401408, d = 450560;
+        const std::array<detail::MoeBorrowPool, 1> clover{{{6229, g + u + d, {g, u, d}}}};
+        const auto cold = [&](std::span<const size_t> ret) -> Triple {
+            const size_t c = ret[0] < 3000 ? 220 : 160;
+            return {c * g, c * u, c * d};
+        };
+        const auto layout = detail::plan_moe_borrow_layout(clover, size_t{512} << 20, 0, 256, cold);
+        if (!layout) throw std::runtime_error("Unequal-stride Clover borrow layout failed");
+        verify_borrow_layout(clover, *layout, 256, cold(layout->retained));
+    }
+
+    // 3. Multi-pool mixed-quant (Qwen4 UD-Q4_K_M at 128K/256K): 3 pools together fit 24K and 32K sweeps.
+    {
+        const std::array<detail::MoeBorrowPool, 3> gguf{{
+            {609, 557056 + 557056 + 720896, {557056, 557056, 720896}},
+            {1665, 589824 + 589824 + 720896, {589824, 589824, 720896}},
+            {668, 720896 + 720896 + 860160, {720896, 720896, 860160}},
+        }};
+        const auto cold = [&](std::span<const size_t> ret) -> Triple {
+            const size_t c0 = ret[0] < 400 ? 256 : 200;
+            const size_t c1 = ret[1] < 400 ? 256 : 200;
+            const size_t c2 = ret[2] < 400 ? 256 : 200;
+            return {
+                std::max({c0 * 557056, c1 * 589824, c2 * 720896}),
+                std::max({c0 * 557056, c1 * 589824, c2 * 720896}),
+                std::max({c0 * 720896, c1 * 720896, c2 * 860160}),
+            };
+        };
+        // 24K sweep at 256K: scratch ~880 MiB, aux 768 MiB. Single pool 1 alone cannot fit all 8 buffers cleanly,
+        // while 3 pools together succeed with high retention.
+        const auto layout = detail::plan_moe_borrow_layout(gguf, size_t{880} << 20, size_t{768} << 20, 256, cold);
+        if (!layout) throw std::runtime_error("Multi-pool Qwen4 GGUF 24K borrow layout failed");
+        verify_borrow_layout(gguf, *layout, 256, cold(layout->retained));
+    }
+
+    // 4. Multi-pool elastic shrink/regrow budget symmetry: 3 pools yield 1x kv_over, not 3x.
+    {
+        constexpr size_t floor = size_t{24} << 20;
+        const std::array<detail::ElasticPoolState, 3> initial{{
+            {764, 609, 764, 1835008, floor, size_t{280} << 20},
+            {2088, 1665, 2088, 1900544, floor, size_t{800} << 20},
+            {838, 668, 838, 2301952, floor, size_t{380} << 20},
+        }};
+        const size_t target_kv = size_t{324} << 20;  // 300 MiB above floor
+        const size_t need = detail::aggregate_elastic_reclaim_need(initial, target_kv, false);
+        if (need != (size_t{300} << 20))
+            throw std::runtime_error("Aggregate elastic reclaim need mismatch");
+        const std::array<size_t, 3> weights{initial[0].shrinkable_bytes, initial[1].shrinkable_bytes,
+                                            initial[2].shrinkable_bytes};
+        const auto shares = detail::distribute_weighted_bytes(need, weights);
+        if (shares[0] + shares[1] + shares[2] != need)
+            throw std::runtime_error("Weighted elastic shrink shares do not sum to target");
+
+        // After shrinking ~300 MiB total across 3 pools, asking for the same 324 MiB must need 0 more.
+        std::array<detail::ElasticPoolState, 3> shrunk = initial;
+        for (size_t i = 0; i < 3; ++i) {
+            const int drop = static_cast<int>((shares[i] + shrunk[i].unit_bytes - 1) / shrunk[i].unit_bytes);
+            shrunk[i].l1_slots -= drop;
+        }
+        if (detail::aggregate_elastic_reclaim_need(shrunk, target_kv, false) != 0)
+            throw std::runtime_error("Shrunk multi-pool elastic state still requests extra reclaim");
+
+        // When KV shrinks back to 124 MiB (100 MiB above floor), pools regrow ~200 MiB total (holding 1x 100 MiB).
+        const auto regrow = detail::plan_elastic_regrow(shrunk, size_t{124} << 20, size_t{512} << 20);
+        const size_t held = (regrow.pool_kv_reserved[0] - floor) + (regrow.pool_kv_reserved[1] - floor) +
+                            (regrow.pool_kv_reserved[2] - floor);
+        if (held != (size_t{100} << 20))
+            throw std::runtime_error("Multi-pool regrow KV holdback does not equal 1x kv_over");
+        const size_t total_grow = regrow.pool_grow_bytes[0] + regrow.pool_grow_bytes[1] + regrow.pool_grow_bytes[2];
+        if (total_grow < (size_t{195} << 20) || total_grow > (size_t{210} << 20))
+            throw std::runtime_error("Multi-pool regrow total budget out of expected range");
+    }
 }
 
 }  // namespace fusionrt::test

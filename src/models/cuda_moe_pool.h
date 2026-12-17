@@ -151,9 +151,15 @@ struct CudaMoePool {
     void release_vmm_banks();
     bool has_elastic_vmm() const { return vmm_gate != nullptr && max_l1_slots > min_l1_slots; }
     size_t elastic_vram_bytes() const;
+    size_t elastic_shrinkable_bytes(bool allocation_failed) const;
     size_t reclaim_elastic_vram(CudaContext& ctx, size_t target_kv_bytes, bool allocation_failed);
     size_t yield_elastic_vram(CudaContext& ctx, size_t bytes);
     size_t regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_bytes, size_t grow_bytes);
+    static bool reclaim_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* const> pools,
+                                      size_t target_kv_bytes, bool allocation_failed);
+    static bool yield_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* const> pools, size_t bytes);
+    static bool regrow_elastic_pools(CudaContext& ctx, std::span<CudaMoePool* const> pools,
+                                     size_t kv_reserved_bytes, size_t grow_bytes);
     size_t slot_weight_bytes() const { return unit_gate + unit_up + unit_down; }
     std::shared_ptr<CudaExpertCache> readonly_cache;
     void append_readonly_upload(std::vector<ExpertUpload>&, const CudaSparseMoELayer&, int expert, int slot) const;

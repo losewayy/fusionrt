@@ -697,6 +697,15 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                 kMoePrefillLayerTileRows, kMoePrefillUntiledRows, suffix, try_sweep);
         }
         if (!pool_entered) try_sweep(baseline_rows);
+        if (!pool_entered && baseline_rows > capacity) {
+            constexpr int tile = kMoePrefillLayerTileRows;
+            int target = ((baseline_rows - 1) / tile) * tile;
+            while (target > capacity && !pool_entered) {
+                if (try_sweep(target)) break;
+                const int step = std::max(tile, ((target / 4) / tile) * tile);
+                target -= step;
+            }
+        }
     }
     if (!pool_entered && !layered && !ordered_layers.empty() && logical_rows > capacity && !capture_mtp_hidden_ &&
         !layer_trace && !op_trace && inputs_embeds.empty() && !rope_offset) {

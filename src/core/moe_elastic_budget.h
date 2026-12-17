@@ -1,0 +1,128 @@
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <numeric>
+#include <span>
+#include <vector>
+
+namespace fusionrt::detail {
+
+struct ElasticPoolState {
+    int max_slots = 0;
+    int min_slots = 0;
+    int l1_slots = 0;
+    size_t unit_bytes = 0;
+    size_t kv_floor_bytes = 0;
+    size_t shrinkable_bytes = 0;
+};
+
+// Distribute a byte target proportionally across positive weights, capping
+// each entry at its weight so no pool is asked for more than it can provide.
+inline std::vector<size_t> distribute_weighted_bytes(size_t total_target, std::span<const size_t> weights) {
+    std::vector<size_t> shares(weights.size(), 0);
+    if (!total_target || weights.empty()) return shares;
+    size_t weight_sum = 0;
+    for (size_t w : weights) weight_sum += w;
+    if (!weight_sum) return shares;
+    if (total_target >= weight_sum) {
+        shares.assign(weights.begin(), weights.end());
+        return shares;
+    }
+
+    size_t assigned = 0;
+    for (size_t i = 0; i < weights.size(); ++i) {
+        if (!weights[i]) continue;
+        const double ratio = static_cast<double>(weights[i]) / static_cast<double>(weight_sum);
+        const size_t s = std::min(weights[i], static_cast<size_t>(ratio * static_cast<double>(total_target)));
+        shares[i] = s;
+        assigned += s;
+    }
+    // Assign rounding remainder to pools that still have headroom, largest first.
+    size_t remainder = total_target > assigned ? (total_target - assigned) : 0;
+    if (remainder) {
+        std::vector<size_t> order(weights.size());
+        std::iota(order.begin(), order.end(), 0);
+        std::ranges::stable_sort(order, [&](size_t a, size_t b) {
+            return (weights[a] - shares[a]) > (weights[b] - shares[b]);
+        });
+        for (size_t idx : order) {
+            if (!remainder) break;
+            const size_t room = weights[idx] - shares[idx];
+            const size_t add = std::min(room, remainder);
+            shares[idx] += add;
+            remainder -= add;
+        }
+    }
+    return shares;
+}
+
+// Compute the total additional bytes needed across all elastic pools to cover
+// target_kv_bytes above the shared KV floor (or a 64 MiB emergency reclaim on
+// allocation failure), accounting for slots already yielded across every pool.
+inline size_t aggregate_elastic_reclaim_need(std::span<const ElasticPoolState> pools,
+                                             size_t target_kv_bytes, bool allocation_failed) {
+    if (pools.empty()) return 0;
+    size_t kv_floor = pools.front().kv_floor_bytes;
+    size_t total_yielded = 0;
+    for (const auto& p : pools) {
+        kv_floor = std::min(kv_floor, p.kv_floor_bytes);
+        if (p.max_slots > p.l1_slots && p.unit_bytes) {
+            total_yielded += static_cast<size_t>(p.max_slots - p.l1_slots) * p.unit_bytes;
+        }
+    }
+    const size_t kv_over = target_kv_bytes > kv_floor ? (target_kv_bytes - kv_floor) : 0;
+    if (!allocation_failed && kv_over <= total_yielded) return 0;
+    size_t need = kv_over > total_yielded ? (kv_over - total_yielded) : 0;
+    if (allocation_failed) need = std::max(need, size_t{64} << 20);
+    return need;
+}
+
+struct ElasticRegrowPlan {
+    // Per-pool effective kv_reserved_bytes (kv_floor + this pool's fair share of kv_over).
+    std::vector<size_t> pool_kv_reserved;
+    // Per-pool growth budget bounded by both global grow_bytes and global KV holdback.
+    std::vector<size_t> pool_grow_bytes;
+};
+
+// Plan symmetric elastic regrowth across multiple pools so that the sum of
+// KV holdbacks equals 1x kv_over (instead of N x kv_over) and total growth
+// respects grow_bytes.
+inline ElasticRegrowPlan plan_elastic_regrow(std::span<const ElasticPoolState> pools,
+                                             size_t kv_reserved_bytes, size_t grow_bytes) {
+    ElasticRegrowPlan plan;
+    plan.pool_kv_reserved.assign(pools.size(), 0);
+    plan.pool_grow_bytes.assign(pools.size(), 0);
+    if (pools.empty() || !grow_bytes) return plan;
+
+    size_t kv_floor = pools.front().kv_floor_bytes;
+    size_t total_yielded = 0;
+    std::vector<size_t> elastic_cap(pools.size(), 0);
+    std::vector<size_t> yielded(pools.size(), 0);
+    for (size_t i = 0; i < pools.size(); ++i) {
+        const auto& p = pools[i];
+        kv_floor = std::min(kv_floor, p.kv_floor_bytes);
+        if (p.max_slots > p.min_slots && p.unit_bytes) {
+            elastic_cap[i] = static_cast<size_t>(p.max_slots - p.min_slots) * p.unit_bytes;
+        }
+        if (p.max_slots > p.l1_slots && p.unit_bytes) {
+            yielded[i] = static_cast<size_t>(p.max_slots - p.l1_slots) * p.unit_bytes;
+            total_yielded += yielded[i];
+        }
+    }
+
+    const size_t kv_over = kv_reserved_bytes > kv_floor ? (kv_reserved_bytes - kv_floor) : 0;
+    const auto kv_shares = distribute_weighted_bytes(kv_over, elastic_cap);
+    std::vector<size_t> deficits(pools.size(), 0);
+    for (size_t i = 0; i < pools.size(); ++i) {
+        plan.pool_kv_reserved[i] = pools[i].kv_floor_bytes + kv_shares[i];
+        // A pool can only regrow the excess it yielded beyond its fair share of kv_over.
+        if (yielded[i] > kv_shares[i]) deficits[i] = yielded[i] - kv_shares[i];
+    }
+    if (total_yielded <= kv_over) return plan;
+    const size_t total_grow = std::min(grow_bytes, total_yielded - kv_over);
+    plan.pool_grow_bytes = distribute_weighted_bytes(total_grow, deficits);
+    return plan;
+}
+
+}  // namespace fusionrt::detail

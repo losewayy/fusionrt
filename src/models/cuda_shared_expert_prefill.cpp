@@ -132,12 +132,38 @@ std::unique_ptr<CudaSharedExpertPrefill> CudaSharedExpertPrefill::plan(
     return prefill;
 }
 
-std::array<size_t, 3> CudaSharedExpertPrefill::cold_bytes(const CudaMoePool& donor, size_t borrowed) const {
+CudaSharedExpertPrefill::DonorPool* CudaSharedExpertPrefill::find_donor(const CudaMoePool& pool) {
+    for (auto& d : donors_) {
+        if (d.pool == &pool) return &d;
+    }
+    return nullptr;
+}
+
+const CudaSharedExpertPrefill::DonorPool* CudaSharedExpertPrefill::find_donor(const CudaMoePool& pool) const {
+    for (const auto& d : donors_) {
+        if (d.pool == &pool) return &d;
+    }
+    return nullptr;
+}
+
+void CudaSharedExpertPrefill::clear_restored() {
+    for (auto& d : donors_) d.restored.clear();
+}
+
+std::array<size_t, 3> CudaSharedExpertPrefill::cold_bytes(
+    std::span<const CudaMoePool* const> candidate_pools,
+    std::span<const size_t> candidate_retained) const {
     std::array<size_t, 3> bytes{};
     for (const auto& entry : layers_) {
         const auto& layer = *entry.weights;
         const auto& pool = *layer.global_pool;
-        const int cutoff = pool.l1_slots - (&pool == &donor ? static_cast<int>(borrowed) : 0);
+        int cutoff = pool.l1_slots;
+        for (size_t i = 0; i < candidate_pools.size(); ++i) {
+            if (candidate_pools[i] == &pool) {
+                cutoff = static_cast<int>(candidate_retained[i]);
+                break;
+            }
+        }
         const auto count = std::ranges::count_if(layer.expert_to_slot,
             [cutoff](int slot) { return slot < 0 || slot >= cutoff; });
         const auto stride = strides(pool);
@@ -151,109 +177,75 @@ std::array<size_t, 3> CudaSharedExpertPrefill::cold_bytes(const CudaMoePool& don
 
 bool CudaSharedExpertPrefill::choose_donor(std::span<const std::shared_ptr<CudaMoePool>> pools,
                                            size_t extra_scratch_bytes, size_t extra_aux_scratch_bytes) {
-    size_t least_bytes = std::numeric_limits<size_t>::max();
-    size_t chosen_scratch_slots = 0;
-    size_t chosen_aux_slots = 0;
-    int chosen_aux_plane = -1;
+    auto try_candidates = [&](std::span<CudaMoePool* const> cand) -> std::optional<detail::MoeBorrowLayout> {
+        std::vector<detail::MoeBorrowPool> desc;
+        desc.reserve(cand.size());
+        for (auto* pool : cand) {
+            const auto stride = strides(*pool);
+            const auto resident = banks(*pool);
+            for (size_t b = 0; b < stride.size(); ++b) {
+                if (!stride[b]) continue;
+                if (!resident[b] || !resident[b]->data ||
+                    reinterpret_cast<uintptr_t>(resident[b]->ptr<uint8_t>()) % kWindowAlignment != 0)
+                    return std::nullopt;
+            }
+            desc.push_back({static_cast<size_t>(pool->l1_slots), pool->slot_weight_bytes(), stride});
+        }
+        return detail::plan_moe_borrow_layout(
+            desc, extra_scratch_bytes, extra_aux_scratch_bytes, kWindowAlignment,
+            [&](std::span<const size_t> ret) { return cold_bytes(cand, ret); });
+    };
+
+    std::vector<CudaMoePool*> best_cand;
+    std::optional<detail::MoeBorrowLayout> best_plan;
+
     for (const auto& pool : pools) {
-        const auto stride = strides(*pool);
-        const auto resident = banks(*pool);
-        const auto slots = static_cast<size_t>(pool->l1_slots);
-        size_t scratch_slots = 0;
-        size_t aux_slots = 0;
-        int aux_plane = -1;
-        if (extra_scratch_bytes > 0) {
-            if (!stride[0]) continue;
-            if (extra_aux_scratch_bytes > 0) {
-                if (stride[1] > 0) aux_plane = 1;
-                else if (stride[2] > 0) aux_plane = 2;
-            }
-            const size_t primary_bytes = (aux_plane >= 0) ? extra_scratch_bytes : (extra_scratch_bytes + extra_aux_scratch_bytes);
-            scratch_slots = 1 + (primary_bytes - 1) / stride[0];
-            if (aux_plane >= 0) {
-                aux_slots = 1 + (extra_aux_scratch_bytes - 1) / stride[static_cast<size_t>(aux_plane)];
-            }
-            if (std::max(scratch_slots, aux_slots) >= slots) continue;
+        std::array<CudaMoePool*, 1> single{pool.get()};
+        auto plan = try_candidates(single);
+        if (plan && (!best_plan || plan->total_borrowed_bytes < best_plan->total_borrowed_bytes)) {
+            best_plan = std::move(plan);
+            best_cand.assign(single.begin(), single.end());
         }
-        const size_t max_scratch_slots = std::max(scratch_slots, aux_slots);
-        // Borrowing a slot makes its owner cold. Find the smallest tail that
-        // fits both the optional transient scratch slice(s) and two complements.
-        size_t borrow = max_scratch_slots;
-        std::array<size_t, 3> need{};
-        while (borrow < slots) {
-            need = cold_bytes(*pool, borrow);
-            size_t window_slots = 0;
-            for (size_t p = 0; p < need.size(); ++p) {
-                if (!need[p]) continue;
-                const size_t reserved_p = (p == 0) ? scratch_slots : (static_cast<int>(p) == aux_plane ? aux_slots : 0);
-                if (!stride[p] || reserved_p >= slots || need[p] > ((slots - reserved_p) * stride[p]) / windows_.size()) {
-                    window_slots = slots;
-                    break;
-                }
-                window_slots = std::max(window_slots, 1 + (windows_.size() * need[p] - 1) / stride[p]);
-            }
-            const size_t next = window_slots >= slots ? slots : (max_scratch_slots + window_slots);
-            if (next <= borrow) break;
-            borrow = next;
-        }
-        if (!borrow || borrow >= slots || borrow * pool->slot_weight_bytes() >= least_bytes) continue;
-        bool aligned = true;
-        for (size_t p = 0; p < need.size(); ++p) {
-            if (!need[p]) continue;
-            const auto* tail = resident[p]->ptr<uint8_t>() + (slots - borrow) * stride[p];
-            aligned &= reinterpret_cast<uintptr_t>(tail) % kWindowAlignment == 0;
-        }
-        if (scratch_slots > 0) {
-            const auto* sptr = resident[0]->ptr<uint8_t>() + (slots - scratch_slots) * stride[0];
-            aligned &= reinterpret_cast<uintptr_t>(sptr) % kWindowAlignment == 0;
-        }
-        if (aux_slots > 0 && aux_plane >= 0) {
-            const auto* aptr = resident[static_cast<size_t>(aux_plane)]->ptr<uint8_t>() +
-                               (slots - aux_slots) * stride[static_cast<size_t>(aux_plane)];
-            aligned &= reinterpret_cast<uintptr_t>(aptr) % kWindowAlignment == 0;
-        }
-        if (!aligned) continue;
-        least_bytes = borrow * pool->slot_weight_bytes();
-        donor_ = pool.get();
-        donor_cutoff_ = static_cast<int>(slots - borrow);
-        chosen_scratch_slots = scratch_slots;
-        chosen_aux_slots = aux_slots;
-        chosen_aux_plane = aux_plane;
-        plane_bytes_ = need;
     }
-    if (!donor_) return false;
-    const auto stride = strides(*donor_);
-    const auto resident = banks(*donor_);
-    const auto layout = chosen_aux_plane == 1
-        ? detail::plan_moe_windows(static_cast<size_t>(donor_->l1_slots), static_cast<size_t>(donor_cutoff_),
-                                   chosen_scratch_slots, chosen_aux_slots, stride, plane_bytes_, kWindowAlignment)
-        : std::nullopt;
-    if (layout) {
-        for (size_t i = 0; i < windows_.size(); ++i) {
-            for (size_t p = 0; p < plane_bytes_.size(); ++p) {
-                const auto [bank, first] = layout->windows.at(i).at(p);
-                windows_[i].planes[p] = resident[bank]->ptr<uint8_t>() + first * stride[bank];
-            }
+    if (pools.size() > 1) {
+        std::vector<CudaMoePool*> all;
+        all.reserve(pools.size());
+        for (const auto& pool : pools) all.push_back(pool.get());
+        auto plan = try_candidates(all);
+        if (plan && (!best_plan || plan->total_borrowed_bytes < best_plan->total_borrowed_bytes)) {
+            best_plan = std::move(plan);
+            best_cand = std::move(all);
         }
-        donor_cutoff_ = static_cast<int>(layout->retained);
-    } else {
+    }
+    if (!best_plan) return false;
+
+    donors_.clear();
+    for (size_t i = 0; i < best_cand.size(); ++i) {
+        const int ret = static_cast<int>(best_plan->retained[i]);
+        if (ret < best_cand[i]->l1_slots) {
+            donors_.push_back({best_cand[i], ret, {}});
+        }
+    }
+    if (donors_.empty()) return false;
+
+    auto resolve_ptr = [&](const detail::MoeBorrowSlice& slice) -> uint8_t* {
+        if (!slice.valid()) return nullptr;
+        const auto resident = banks(*best_cand.at(slice.pool));
+        return resident.at(slice.bank)->ptr<uint8_t>() + slice.offset;
+    };
+
+    plane_bytes_ = best_plan->plane_bytes;
+    for (size_t w = 0; w < windows_.size(); ++w) {
         for (size_t p = 0; p < plane_bytes_.size(); ++p) {
-            if (!plane_bytes_[p]) continue;
-            auto* tail = resident[p]->ptr<uint8_t>() + static_cast<size_t>(donor_cutoff_) * stride[p];
-            for (size_t i = 0; i < windows_.size(); ++i)
-                windows_[i].planes[p] = tail + i * plane_bytes_[p];
+            windows_[w].planes[p] = resolve_ptr(best_plan->windows[w][p]);
         }
     }
-    if (chosen_scratch_slots > 0) {
-        const size_t slots = static_cast<size_t>(donor_->l1_slots);
-        scratch_base_ = resident[0]->ptr<uint8_t>() + (slots - chosen_scratch_slots) * stride[0];
-        scratch_bytes_ = chosen_scratch_slots * stride[0];
-        if (chosen_aux_slots > 0 && chosen_aux_plane >= 0) {
-            const auto ap = static_cast<size_t>(chosen_aux_plane);
-            aux_scratch_base_ = resident[ap]->ptr<uint8_t>() + (slots - chosen_aux_slots) * stride[ap];
-            aux_scratch_bytes_ = chosen_aux_slots * stride[ap];
-        }
-    }
+    scratch_base_ = resolve_ptr(best_plan->scratch);
+    scratch_bytes_ = best_plan->scratch.bytes;
+    aux_scratch_base_ = resolve_ptr(best_plan->aux);
+    aux_scratch_bytes_ = best_plan->aux.bytes;
+    aux_pool_ = best_plan->aux.valid() ? best_cand.at(best_plan->aux.pool) : nullptr;
+    aux_bank_ = best_plan->aux.valid() ? best_plan->aux.bank : 0;
     return true;
 }
 
@@ -279,7 +271,8 @@ void CudaSharedExpertPrefill::start() {
         const auto& layer = *entry.weights;
         const auto& pool = *layer.global_pool;
         if (!pool.prefill_active) throw std::logic_error("Shared MoE pool did not enter prefill");
-        const int cutoff = &pool == donor_ ? donor_cutoff_ : pool.l1_slots;
+        const auto* donor = find_donor(pool);
+        const int cutoff = donor ? donor->cutoff : pool.l1_slots;
         const auto stride = strides(pool);
         auto* loc = pool.prefill_pinned_maps[0].get() + static_cast<size_t>(layer.pool_layer_index) * pool.E;
         int cold = 0;
@@ -313,18 +306,29 @@ void CudaSharedExpertPrefill::start() {
     issuer_ = std::thread([this] { issue_uploads(); });
     prefetcher_ = std::thread([this] { prefetch_mmap_loop(); });
     started_ = true;
+    size_t borrowed_slots = 0;
+    size_t borrowed_bytes = 0;
+    for (const auto& d : donors_) {
+        const size_t n = static_cast<size_t>(d.pool->l1_slots - d.cutoff);
+        borrowed_slots += n;
+        borrowed_bytes += n * d.pool->slot_weight_bytes();
+    }
     std::clog << "MoE readonly prefill: shared double window layers=" << layers_.size()
-              << " borrowed_slots=" << donor_->l1_slots - donor_cutoff_
-              << " borrowed_bytes=" << static_cast<size_t>(donor_->l1_slots - donor_cutoff_) * donor_->slot_weight_bytes()
-              << '\n';
+              << " borrowed_slots=" << borrowed_slots
+              << " borrowed_bytes=" << borrowed_bytes;
+    if (donors_.size() > 1) std::clog << " donor_pools=" << donors_.size();
+    std::clog << '\n';
 }
 
 // Only the bound checkpoint suffix guarantees a single sweep with no
 // unreserved continuation. Decide before any window has been consumed.
 void CudaSharedExpertPrefill::mark_state_only_tail(const CudaSparseMoELayer& layer) {
     std::lock_guard lock(mutex_);
-    if (started_ && !stopping_ && !failure_ && !drained_ && donor_ && donor_->fprof_seeded &&
-        !donor_->pinned_l2_active && scratch_base_ && aux_scratch_base_ &&
+    const bool fprof_ready = !donors_.empty() && std::ranges::all_of(donors_, [](const DonorPool& d) {
+        return d.pool->fprof_seeded && !d.pool->pinned_l2_active;
+    });
+    if (started_ && !stopping_ && !failure_ && !drained_ && fprof_ready &&
+        scratch_base_ && aux_scratch_base_ &&
         consumed_ == 0 && reserved_ == layers_.size() && layers_.size() > windows_.size() &&
         layers_.back().weights == &layer)
         state_only_tail_.store(true, std::memory_order_release);
@@ -402,9 +406,9 @@ void CudaSharedExpertPrefill::prefetch_mmap_loop() {
     // Include the current upload and the next two layers. Reading farther
     // ahead can compete with packing the active double buffer on Windows.
     constexpr size_t kMmapLookaheadLayers = 3;
-    auto& resident = *donor_;
-    const int stop = resident.has_elastic_vmm()
-        ? std::min({donor_cutoff_, resident.min_l1_slots, resident.vmm_gate->config().fixed_cells}) : 0;
+    auto& resident = *donors_.front().pool;
+    const int stop = (donors_.size() == 1 && resident.has_elastic_vmm())
+        ? std::min({donors_.front().cutoff, resident.min_l1_slots, resident.vmm_gate->config().fixed_cells}) : 0;
     SYSTEM_INFO info{};
     if (resident.host_copy_begin >= 0 && resident.host_copy_begin < stop &&
         !resident.pinned_l2_active && !resident.prefetch && !resident.disjoint_l2 && resident.E > 0 &&
@@ -470,10 +474,11 @@ void CudaSharedExpertPrefill::prefetch_mmap_loop() {
 
 std::array<bool, 3> CudaSharedExpertPrefill::restored_planes(
     const CudaMoePool& pool, int slot, int32_t gid) const {
-    if (!drained_ || &pool != donor_ || slot < donor_cutoff_) return {};
-    const auto index = static_cast<size_t>(slot - donor_cutoff_);
-    if (index >= restored_.size() || restored_[index].gid != gid) return {};
-    return restored_[index].ready;
+    const auto* donor = find_donor(pool);
+    if (!drained_ || !donor || slot < donor->cutoff) return {};
+    const auto index = static_cast<size_t>(slot - donor->cutoff);
+    if (index >= donor->restored.size() || donor->restored[index].gid != gid) return {};
+    return donor->restored[index].ready;
 }
 
 void CudaSharedExpertPrefill::restore_retired_window(size_t last_job) {
@@ -488,71 +493,83 @@ void CudaSharedExpertPrefill::restore_retired_window(size_t last_job) {
     if (!idle && !wait_previous()) return;
     const auto& retired = windows_[(last_job - 1) % windows_.size()];
     const auto& active = windows_[last_job % windows_.size()];
-    auto& pool = *donor_;
-    const auto resident = banks(pool);
-    const auto stride = strides(pool);
-    std::vector<RestoredSlot> slots(static_cast<size_t>(pool.l1_slots - donor_cutoff_));
-    for (size_t i = 0; i < slots.size(); ++i)
-        slots[i].gid = pool.arena.slot_expert(donor_cutoff_ + static_cast<int>(i));
 
-    // Logical windows may occupy different physical banks. Keep clean planes
-    // in place. A straddling plane always waits for the later reader.
+    // Logical windows may occupy different physical banks or pools. Keep clean
+    // planes in place. A straddling plane always waits for the later reader.
     std::vector<ExpertUpload> early, copies;
-    for (size_t p = 0; p < stride.size(); ++p) {
-        if (!stride[p]) continue;
-        auto* base = resident[p]->ptr<uint8_t>() + static_cast<size_t>(donor_cutoff_) * stride[p];
-        for (size_t i = 0; i < slots.size(); ++i) {
-            auto& slot = slots[i];
-            if (slot.gid < 0) continue;
-            auto* dst = base + i * stride[p];
-            const auto begin = reinterpret_cast<uintptr_t>(dst);
-            const auto overlaps = [begin, size = stride[p]](const void* ptr, size_t bytes) {
-                const auto addr = reinterpret_cast<uintptr_t>(ptr);
-                return bytes && begin < addr + bytes && addr < begin + size;
-            };
-            const auto touches = [&](const Window& window) {
-                for (size_t q = 0; q < plane_bytes_.size(); ++q)
-                    if (overlaps(window.planes[q], plane_bytes_[q])) return true;
-                return false;
-            };
-            if (overlaps(scratch_base_, scratch_bytes_) || overlaps(aux_scratch_base_, aux_scratch_bytes_)) continue;
-            const bool in_active = touches(active);
-            if (in_active && !idle) continue;
-            const bool in_retired = touches(retired);
-            if (in_retired || in_active) {
-                int l = -1, e = -1;
-                GlobalExpertArena::split_id(slot.gid, pool.E, &l, &e);
-                const auto& layer = *pool.layers.at(static_cast<size_t>(l)).layer;
-                (in_retired ? copies : early).push_back({dst, layer.expert_store->expert(p, e)});
+    std::vector<std::vector<RestoredSlot>> per_donor(donors_.size());
+    for (size_t di = 0; di < donors_.size(); ++di) {
+        auto& pool = *donors_[di].pool;
+        const int cutoff = donors_[di].cutoff;
+        const auto resident = banks(pool);
+        const auto stride = strides(pool);
+        auto& slots = per_donor[di];
+        slots.resize(static_cast<size_t>(pool.l1_slots - cutoff));
+        for (size_t i = 0; i < slots.size(); ++i)
+            slots[i].gid = pool.arena.slot_expert(cutoff + static_cast<int>(i));
+
+        for (size_t p = 0; p < stride.size(); ++p) {
+            if (!stride[p]) continue;
+            auto* base = resident[p]->ptr<uint8_t>() + static_cast<size_t>(cutoff) * stride[p];
+            for (size_t i = 0; i < slots.size(); ++i) {
+                auto& slot = slots[i];
+                if (slot.gid < 0) continue;
+                auto* dst = base + i * stride[p];
+                const auto begin = reinterpret_cast<uintptr_t>(dst);
+                const auto overlaps = [begin, size = stride[p]](const void* ptr, size_t bytes) {
+                    const auto addr = reinterpret_cast<uintptr_t>(ptr);
+                    return bytes && begin < addr + bytes && addr < begin + size;
+                };
+                const auto touches = [&](const Window& window) {
+                    for (size_t q = 0; q < plane_bytes_.size(); ++q)
+                        if (overlaps(window.planes[q], plane_bytes_[q])) return true;
+                    return false;
+                };
+                if (overlaps(scratch_base_, scratch_bytes_) || overlaps(aux_scratch_base_, aux_scratch_bytes_)) continue;
+                const bool in_active = touches(active);
+                if (in_active && !idle) continue;
+                const bool in_retired = touches(retired);
+                if (in_retired || in_active) {
+                    int l = -1, e = -1;
+                    GlobalExpertArena::split_id(slot.gid, pool.E, &l, &e);
+                    const auto& layer = *pool.layers.at(static_cast<size_t>(l)).layer;
+                    (in_retired ? copies : early).push_back({dst, layer.expert_store->expert(p, e)});
+                }
+                slot.ready[p] = true;
             }
-            slot.ready[p] = true;
         }
     }
+    auto* cache = donors_.front().pool->readonly_cache.get();
     if (idle) {
         // The previous use of the idle window was fenced before publishing
         // its ready event. Reuse those bytes during the penultimate FFN.
-        pool.readonly_cache->upload(early, copy_.get(), ExpertUploadPhase::Restore);
+        if (!early.empty()) cache->upload(early, copy_.get(), ExpertUploadPhase::Restore);
         if (!wait_previous()) return;
     }
     FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(copy_.get(), retired.used.get(), 0));
-    pool.readonly_cache->upload(copies, copy_.get(), ExpertUploadPhase::Restore);
-    restored_ = std::move(slots);
+    if (!copies.empty()) cache->upload(copies, copy_.get(), ExpertUploadPhase::Restore);
+    for (size_t di = 0; di < donors_.size(); ++di) {
+        donors_[di].restored = std::move(per_donor[di]);
+    }
 }
 
 void CudaSharedExpertPrefill::restore_aux_prefix(const CudaSparseMoELayer& layer, const void* residual,
                                                  size_t bytes, cudaStream_t stream, bool final_release) {
     if (!aux_scratch_base_ || residual != aux_scratch_base_ || bytes > aux_scratch_bytes_ ||
-        !started_ || drained_ || !donor_ || !donor_->fprof_seeded || donor_->pinned_l2_active ||
-        !donor_->readonly_cache || layers_.empty() || layers_.back().weights != &layer ||
+        !started_ || drained_ || !aux_pool_ || !aux_pool_->fprof_seeded || aux_pool_->pinned_l2_active ||
+        !aux_pool_->readonly_cache || layers_.empty() || layers_.back().weights != &layer ||
         stream != ctx_.stream()) return;
-    auto& pool = *donor_;
-    constexpr size_t p = 1;  // auxiliary HC occupies the tail of the up projection
-    const auto step = strides(pool)[p];
-    if (!step || aux_scratch_bytes_ % step || bytes < step) return;
+    auto* donor = find_donor(*aux_pool_);
+    if (!donor) return;
+    auto& pool = *aux_pool_;
+    const size_t p = aux_bank_;
+    const auto resident = banks(pool);
+    const auto step = strides(pool).at(p);
+    if (!step || !resident.at(p) || aux_scratch_bytes_ % step || bytes < step) return;
     const auto count = aux_scratch_bytes_ / step;
-    const auto tail = static_cast<size_t>(pool.l1_slots - donor_cutoff_);
+    const auto tail = static_cast<size_t>(pool.l1_slots - donor->cutoff);
     if (count > tail) return;
-    auto* base = pool.gpu_up_w.ptr<uint8_t>() + (static_cast<size_t>(pool.l1_slots) - count) * step;
+    auto* base = resident[p]->ptr<uint8_t>() + (static_cast<size_t>(pool.l1_slots) - count) * step;
     if (base != aux_scratch_base_) return;
     const auto overlaps = [begin = reinterpret_cast<uintptr_t>(base), size = aux_scratch_bytes_]
                           (const void* ptr, size_t n) {
@@ -566,7 +583,7 @@ void CudaSharedExpertPrefill::restore_aux_prefix(const CudaSparseMoELayer& layer
 
     // No further reservation is made for the fused suffix. The issuer
     // only waits for the preceding window's retirement, already recorded
-    // by this thread. Hand off copy_ and restored_ before using either.
+    // by this thread. Hand off copy_ and restored before using either.
     {
         std::unique_lock lock(mutex_);
         if (consumed_ + 1 != reserved_ || consumed_ % layers_.size() != layers_.size() - 1) return;
@@ -576,12 +593,12 @@ void CudaSharedExpertPrefill::restore_aux_prefix(const CudaSparseMoELayer& layer
             !failure_ && (submitted_ != reserved_ || restoring_)) return;
         cv_.wait(lock, [&] { return stopping_ || failure_ || (submitted_ == reserved_ && !restoring_); });
         if (failure_) std::rethrow_exception(failure_);
-        if (stopping_ || restored_.size() != tail) return;
+        if (stopping_ || donor->restored.size() != tail) return;
     }
     const size_t complete = bytes / step;
     std::vector<ExpertUpload> batch;
     for (size_t i = 0; i < complete; ++i) {
-        const auto& slot = restored_[tail - count + i];
+        const auto& slot = donor->restored[tail - count + i];
         if (slot.gid < 0 || slot.ready[p]) continue;
         int l = -1, e = -1;
         GlobalExpertArena::split_id(slot.gid, pool.E, &l, &e);
@@ -597,7 +614,7 @@ void CudaSharedExpertPrefill::restore_aux_prefix(const CudaSparseMoELayer& layer
     pool.readonly_cache->upload(batch, copy_.get(), ExpertUploadPhase::Restore);
     // end_prefill still checks the original owner and a clean stream drain.
     for (size_t i = 0; i < complete; ++i)
-        restored_[tail - count + i].ready[p] = true;
+        donor->restored[tail - count + i].ready[p] = true;
 }
 
 void CudaSharedExpertPrefill::issue_uploads() {
@@ -616,7 +633,7 @@ void CudaSharedExpertPrefill::issue_uploads() {
             if (job + 1 == layers_.size() && state_only_tail_.load(std::memory_order_acquire)) {
                 // Keep prepare/retire and both event generations intact.
                 // The issuer may only reach this job after retire(job-2).
-                restored_.clear();
+                clear_restored();
                 auto& window = windows_[job % windows_.size()];
                 FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(copy_.get(), window.used.get(), 0));
                 FUSIONRT_CUDA_CHECK(cudaEventRecord(window.ready.get(), copy_.get()));
@@ -628,8 +645,10 @@ void CudaSharedExpertPrefill::issue_uploads() {
                 std::lock_guard lock(mutex_);
                 ++submitted_;
                 // A fixed heat profile keeps the borrowed tail's original owners.
-                restore = job > 0 && submitted_ == reserved_ && scratch_base_ &&
-                          donor_->fprof_seeded && !donor_->pinned_l2_active;
+                const bool fprof_ready = !donors_.empty() && std::ranges::all_of(donors_, [](const DonorPool& d) {
+                    return d.pool->fprof_seeded && !d.pool->pinned_l2_active;
+                });
+                restore = job > 0 && submitted_ == reserved_ && scratch_base_ && fprof_ready;
                 restoring_ = restore;
             }
             cv_.notify_all();
@@ -653,7 +672,7 @@ void CudaSharedExpertPrefill::issue_uploads() {
 
 void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> selected) {
     // Any additional upload (even a partial route tail) can overwrite restored bytes.
-    restored_.clear();
+    clear_restored();
     const auto& entry = layers_[job % layers_.size()];
     const auto& layer = *entry.weights;
     const auto& pool = *layer.global_pool;
@@ -703,7 +722,9 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
 }
 
 int CudaSharedExpertPrefill::retained_slots(const CudaMoePool& pool) const {
-    return started_ && &pool == donor_ ? donor_cutoff_ : pool.l1_slots;
+    if (!started_) return pool.l1_slots;
+    const auto* donor = find_donor(pool);
+    return donor ? donor->cutoff : pool.l1_slots;
 }
 
 void CudaSharedExpertPrefill::reuse_resident(CudaMoePool& pool, std::span<const int32_t> target,
@@ -759,7 +780,7 @@ void CudaSharedExpertPrefill::finish() {
     const auto upload = copy_ ? cudaStreamSynchronize(copy_.get()) : cudaSuccess;
     const auto compute = started_ ? cudaStreamSynchronize(ctx_.stream()) : cudaSuccess;
     drained_ = true;
-    if (upload != cudaSuccess || compute != cudaSuccess || failure_) restored_.clear();
+    if (upload != cudaSuccess || compute != cudaSuccess || failure_) clear_restored();
     FUSIONRT_CUDA_CHECK(upload);
     FUSIONRT_CUDA_CHECK(compute);
     if (failure_) std::rethrow_exception(failure_);
