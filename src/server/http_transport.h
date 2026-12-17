@@ -132,6 +132,22 @@ inline bool send_all(SocketHandle fd, std::string_view bytes, Clock::time_point 
     return true;
 }
 
+// Stall-based write guard: resets the timeout on every forward byte sent so
+// long-running healthy streams never expire while genuinely stalled peers abort.
+inline bool send_all(SocketHandle fd, std::string_view bytes, Clock::duration stall_timeout, std::stop_token stop) {
+    auto deadline = Clock::now() + stall_timeout;
+    while (!bytes.empty()) {
+        if (!await_socket(fd, true, deadline, stop)) return false;
+        const int size = static_cast<int>(std::min<size_t>(bytes.size(), 64 * 1024));
+        const auto n = send(fd, bytes.data(), size, 0);
+        if (n < 0 && would_block()) continue;
+        if (n <= 0) return false;
+        bytes.remove_prefix(static_cast<size_t>(n));
+        deadline = Clock::now() + stall_timeout;
+    }
+    return true;
+}
+
 inline bool disconnected(SocketHandle fd) {
     const int ready = socket_ready(fd, false, 0);
     if (ready <= 0) return ready < 0 && !would_block();
@@ -143,6 +159,10 @@ inline bool disconnected(SocketHandle fd) {
 class ResponsePipe {
 public:
     static constexpr size_t max_buffered = 16 * 1024 * 1024;
+    // Maximum time a single socket write may stall with zero bytes sent before
+    // treating the peer as hung. Healthy streams that keep making progress or
+    // waiting on normal generation are never capped by total duration.
+    static constexpr Clock::duration default_write_stall_timeout = std::chrono::seconds(60);
     std::atomic_bool cancelled{false};
 
     bool write(std::string_view bytes) {
@@ -166,14 +186,15 @@ public:
         ready_.notify_one();
     }
 
-    void flush(SocketHandle fd, std::stop_token stop) {
-        drain([&](std::string_view chunk, Clock::time_point deadline) {
-            return send_all(fd, chunk, deadline, stop);
+    void flush(SocketHandle fd, std::stop_token stop,
+               Clock::duration write_stall_timeout = default_write_stall_timeout) {
+        drain([&](std::string_view chunk) {
+            return send_all(fd, chunk, write_stall_timeout, stop);
         }, [&] { return !disconnected(fd); }, stop);
     }
 
     void flush(const Write& send, std::stop_token stop) {
-        drain([&](std::string_view chunk, Clock::time_point) { return send(chunk); },
+        drain([&](std::string_view chunk) { return send(chunk); },
               [] { return true; }, stop);
     }
 
@@ -181,7 +202,6 @@ private:
     template<class Send, class Connected>
     void drain(Send send, Connected connected, std::stop_token stop) {
         using namespace std::chrono_literals;
-        auto deadline = Clock::time_point::max();
         std::deque<std::string> batch;
         while (!stop.stop_requested() && !cancelled.load(std::memory_order_relaxed) && connected()) {
             bool done;
@@ -193,15 +213,14 @@ private:
                 batch.swap(bytes_);
                 done = done_;
             }
-            if (!batch.empty() && deadline == Clock::time_point::max()) deadline = Clock::now() + 5min;
             while (!batch.empty() && !cancelled.load(std::memory_order_relaxed)) {
-                if (!send(batch.front(), deadline)) break;
+                if (!send(batch.front())) break;
                 const auto sent = batch.front().size();
                 std::lock_guard lock(mutex_);
                 batch.pop_front();
                 buffered_ -= sent;
             }
-            if (!batch.empty() || Clock::now() >= deadline) break;
+            if (!batch.empty()) break;
             if (done) return;
         }
         std::lock_guard lock(mutex_);

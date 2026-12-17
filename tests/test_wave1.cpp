@@ -277,6 +277,68 @@ void test_http_response_pipe_budget() {
         return true;
     }, {});
     require(sends == 3 && !pipe.cancelled, "Response pipe did not send the admitted chunks");
+
+    // Loopback stream test: healthy streaming past the write-stall window must
+    // keep running, while a genuinely stalled peer must cancel promptly.
+    using namespace std::chrono_literals;
+    [[maybe_unused]] http::SocketRuntime sockets;
+    auto make_pair = []() -> std::pair<http::Socket, http::Socket> {
+        http::Socket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        require(bind(listener.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "Bind loopback test socket");
+        require(listen(listener.get(), 1) == 0, "Listen loopback test socket");
+        socklen_t len = sizeof(addr);
+        require(getsockname(listener.get(), reinterpret_cast<sockaddr*>(&addr), &len) == 0, "Getsockname loopback");
+        http::Socket client(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+        require(connect(client.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "Connect loopback pair");
+        http::Socket server(accept(listener.get(), nullptr, nullptr));
+        require(server.get() != http::invalid_socket, "Accept loopback pair");
+        require(http::set_nonblocking(client.get()) && http::set_nonblocking(server.get()), "Nonblocking loopback pair");
+        return {std::move(server), std::move(client)};
+    };
+    {
+        auto [server, client] = make_pair();
+        ResponsePipe stream_pipe;
+        constexpr auto stall_window = 60ms;
+        std::jthread producer([&] {
+            for (int i = 0; i < 4; ++i) {
+                if (i > 0) std::this_thread::sleep_for(45ms);  // Total ~135ms > 2x stall_window
+                require(stream_pipe.write("chunk\n"), "Healthy long stream write must succeed");
+            }
+            stream_pipe.finish();
+        });
+        std::string received;
+        std::jthread reader([&] {
+            char buf[256];
+            while (received.size() < 24) {
+                const int n = http::receive(client.get(), buf, sizeof(buf), http::Clock::now() + 2s, {});
+                if (n <= 0) break;
+                received.append(buf, static_cast<size_t>(n));
+            }
+        });
+        stream_pipe.flush(server.get(), {}, stall_window);
+        producer.join();
+        reader.join();
+        require(!stream_pipe.cancelled && received == "chunk\nchunk\nchunk\nchunk\n",
+                "Healthy long stream must not be terminated after stall_window total elapsed time");
+    }
+    {
+        auto [server, client] = make_pair();
+        int small_buf = 4096;
+        (void)setsockopt(server.get(), SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&small_buf), sizeof(small_buf));
+        (void)setsockopt(client.get(), SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&small_buf), sizeof(small_buf));
+        ResponsePipe stalled;
+        const std::string payload(2 * 1024 * 1024, 'z');
+        require(stalled.write(payload), "Queue payload for write-stall test");
+        stalled.finish();
+        const auto t0 = http::Clock::now();
+        stalled.flush(server.get(), {}, 80ms);
+        const auto elapsed = http::Clock::now() - t0;
+        require(stalled.cancelled && elapsed < 3s,
+                "Genuinely stalled socket write must trigger cancellation via write_stall_timeout");
+    }
 }
 
 void test_auto_mmproj_identity() {

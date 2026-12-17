@@ -119,12 +119,16 @@ struct Request {
 
 std::optional<Request> read_request(SocketHandle fd, std::optional<agent::Protocol>& protocol,
                                     std::stop_token stop) {
-    const auto deadline = Clock::now() + 5s;
+    // Cap total header arrival at 5s (anti-slowloris), then switch to a
+    // per-read stall timeout for the body so large multi-turn/multimodal
+    // payloads never fail while bytes are actively arriving.
+    const auto header_deadline = Clock::now() + 5s;
+    constexpr auto body_stall_timeout = 5s;
     constexpr size_t max_headers = 16 * 1024;
     std::string data;
-    auto receive = [&] {
+    auto receive_head = [&] {
         char buf[4096];
-        const int n = http::receive(fd, buf, sizeof(buf), deadline, stop);
+        const int n = http::receive(fd, buf, sizeof(buf), header_deadline, stop);
         if (n <= 0) return false;
         data.append(buf, n);
         return true;
@@ -132,7 +136,7 @@ std::optional<Request> read_request(SocketHandle fd, std::optional<agent::Protoc
     size_t end;
     while ((end = data.find("\r\n\r\n")) == std::string::npos) {
         if (data.size() >= max_headers) throw std::invalid_argument("HTTP headers are too large");
-        if (!receive()) return std::nullopt;
+        if (!receive_head()) return std::nullopt;
     }
     if (end > max_headers) throw std::invalid_argument("HTTP headers are too large");
     auto head = http::parse_request_head(std::string_view(data).substr(0, end), protocol);
@@ -141,7 +145,8 @@ std::optional<Request> read_request(SocketHandle fd, std::optional<agent::Protoc
     size_t received = std::min(data.size(), head.content_length);
     data.resize(head.content_length);
     while (received < data.size()) {
-        const int n = http::receive(fd, data.data() + received, static_cast<int>(data.size() - received), deadline, stop);
+        const int n = http::receive(fd, data.data() + received, static_cast<int>(data.size() - received),
+                                    Clock::now() + body_stall_timeout, stop);
         if (n <= 0) throw std::invalid_argument("Incomplete HTTP request body");
         received += static_cast<size_t>(n);
     }
@@ -663,8 +668,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
 
     auto handle = [&](SocketHandle fd, std::stop_token stop, bool monitor_only) {
         if (!set_nonblocking(fd)) return;
-        const auto deadline = Clock::now() + 6s;
-        const Write write = [&](std::string_view bytes) { return send_all(fd, bytes, deadline, stop); };
+        const Write write = [&](std::string_view bytes) { return send_all(fd, bytes, 6s, stop); };
         std::optional<agent::Protocol> protocol;
         try {
             auto req = read_request(fd, protocol, stop);
