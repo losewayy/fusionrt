@@ -122,6 +122,14 @@ public:
     Request<MtpDraft> begin_mtp(CudaContext&, bool cutoff);
     bool mtp_step(CudaContext&, MtpDraft&, int position, int32_t token, bool use_draft_hidden, bool fused, Verify&);
     std::pair<int32_t, float> read_mtp(CudaContext&, const MtpDraft&);
+    struct MtpSample {
+        int32_t token = -1;
+        float confidence = 1.0f;
+        Sampler::Distribution distribution;
+    };
+    MtpSample read_mtp_stochastic(CudaContext&, const SamplingParams&, std::mt19937_64&,
+                                  const std::vector<int32_t>& recent_tokens,
+                                  const uint8_t* presence_mask = nullptr);
 
     Request<Bench> begin_bench(CudaContext&, int pp);
     int32_t* bench_args(Bench&);

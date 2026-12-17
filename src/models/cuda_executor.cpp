@@ -2070,6 +2070,39 @@ std::pair<int32_t, float> CudaExecutor::read_mtp(CudaContext& ctx, const MtpDraf
     return {proposal, confidence};
 }
 
+CudaExecutor::MtpSample CudaExecutor::read_mtp_stochastic(CudaContext& ctx, const SamplingParams& params,
+                                                          std::mt19937_64& rng,
+                                                          const std::vector<int32_t>& recent_tokens,
+                                                          const uint8_t* presence_mask) {
+    const int vocab = weights_.config().vocab_size;
+    Sampler::Distribution q;
+    if (params.top_k > 0 && params.top_k <= cuda_ops::kTopKMax && params.repeat_penalty == 1.0f) {
+        const int k = std::min(vocab, params.top_k);
+        auto& arena = ctx.scratch_arena();
+        auto rewind = arena.scoped_rewind();
+        auto* out_vals = static_cast<float*>(arena.alloc(static_cast<size_t>(k) * sizeof(float)));
+        auto* out_ids = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(k) * sizeof(int32_t)));
+        void* scratch = vocab > 4096 ? arena.alloc(cuda_ops::topk_batch_scratch_bytes(1, k)) : nullptr;
+        cuda_ops::topk_batch_f32(work_.logits.ptr<float>(), 1, vocab, k, out_vals, out_ids,
+                                 ctx.stream(), scratch, presence_mask, params.presence_penalty, nullptr);
+        std::array<float, cuda_ops::kTopKMax> scores{};
+        std::array<int32_t, cuda_ops::kTopKMax> ids{};
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(scores.data(), out_vals, static_cast<size_t>(k) * sizeof(float),
+                                           cudaMemcpyDeviceToHost, ctx.stream()));
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.data(), out_ids, static_cast<size_t>(k) * sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, ctx.stream()));
+        ctx.synchronize();
+        q = Sampler::distribution_topk({scores.data(), static_cast<size_t>(k)}, {ids.data(), static_cast<size_t>(k)}, params);
+    } else {
+        auto host = ctx.download(work_.logits);
+        q = Sampler::distribution(host.data<float>(), vocab, recent_tokens, params);
+    }
+    const float confidence = q.empty() ? 0.0f : static_cast<float>(q.front().first);
+    const int32_t proposal = Sampler::draw(q, rng);
+    std::sort(q.begin(), q.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+    return {proposal, confidence, std::move(q)};
+}
+
 struct CudaExecutor::Bench {
     CudaIRWorkspace ws;
     std::unique_ptr<void, decltype(&cuda_host_free)> host_logits{nullptr, cuda_host_free};

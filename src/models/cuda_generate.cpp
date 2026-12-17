@@ -603,7 +603,18 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                         // Later rows used draft hidden states. Refresh them from verified seeds before reuse.
                         ++mtp_stats.mtp_rewound_kv_rows;
                     }
-                    const auto [proposal, confidence] = executor_->read_mtp(ctx, *mtp);
+                    int32_t proposal = -1;
+                    float confidence = 1.0f;
+                    Sampler::Distribution mtp_q;
+                    if (!greedy && stochastic && !json) {
+                        auto sample = executor_->read_mtp_stochastic(ctx, options.sampling, draft_rng, tokens,
+                                                                     presence_mask.device_ptr());
+                        proposal = sample.token;
+                        confidence = sample.confidence;
+                        mtp_q = std::move(sample.distribution);
+                    } else {
+                        std::tie(proposal, confidence) = executor_->read_mtp(ctx, *mtp);
+                    }
                     if (auto_mtp_depth || profile_verify) {
                         const double draft_ms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - draft_start).count();
@@ -621,6 +632,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                         break;
                     }
                     input.push_back(proposal);
+                    if (!mtp_q.empty()) draft_probs.push_back(std::move(mtp_q));
                     ++mtp_stats.mtp_proposed_by_depth[i];
                 }
             } else if (provider && limit > 0) {
@@ -772,7 +784,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             pending_on_device = false;
             reset_decode_position = true;
             int accepted_count = 0, checked_count = 0;
-            const bool use_block_verify = !greedy && stochastic && !json && (draft || provider) && proposed > 0;
+            const bool use_block_verify = !greedy && stochastic && !json &&
+                static_cast<int>(draft_probs.size()) == proposed && proposed > 0;
             if (use_block_verify && !cancelled()) {
                 std::vector<Sampler::Distribution> target_dists;
                 target_dists.reserve(static_cast<size_t>(proposed) + 1);
@@ -803,11 +816,22 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     ++spec_accepted;
                     ++accepted_count;
                     ++checked_count;
+                    if (native_mtp) {
+                        ++mtp_stats.mtp_checked_by_depth[i];
+                        ++mtp_stats.mtp_accepted_by_depth[i];
+                        if (auto_mtp_depth) depth_controller.observe_acceptance(i + 1, true);
+                    }
                     running = emit(tok);
                     if (!running) break;
                 }
                 if (running && !cancelled()) {
-                    if (bv.accepted < proposed) ++checked_count;
+                    if (bv.accepted < proposed) {
+                        ++checked_count;
+                        if (native_mtp) {
+                            ++mtp_stats.mtp_checked_by_depth[bv.accepted];
+                            if (auto_mtp_depth) depth_controller.observe_acceptance(bv.accepted + 1, false);
+                        }
+                    }
                     next_tok = bv.next_token;
                     if (next_tok < 0 || next_tok >= cfg_.vocab_size)
                         throw std::runtime_error("Block verification produced an invalid token ID");

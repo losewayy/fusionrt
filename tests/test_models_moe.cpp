@@ -414,6 +414,21 @@ void test_cuda_frontier(CudaContext& ctx) {
     if (model.generate_cuda(ctx, prompt, 16, true, true, &stats, false, 0, -1, adaptive) != normal ||
         stats.spec_proposed == 0)
         throw std::runtime_error("Adaptive native MTP must preserve exact greedy IDs and explore a draft");
+    {
+        auto stoch_mtp = mtp;
+        stoch_mtp.sampling.temperature = 1.0f;
+        stoch_mtp.sampling.top_k = 20;
+        stoch_mtp.sampling.top_p = 0.95f;
+        stoch_mtp.sampling.presence_penalty = 1.5f;
+        stoch_mtp.sampling.seed = 42;
+        GenerationStats st1{}, st2{};
+        const auto s1 = model.generate_cuda(ctx, prompt, 16, true, true, &st1, false, 0, -1, stoch_mtp);
+        const auto s2 = model.generate_cuda(ctx, prompt, 16, true, true, &st2, false, 0, -1, stoch_mtp);
+        if (s1 != s2 || s1.size() != prompt.size() + 16 || st1.spec_proposed == 0 || !st1.used_cuda_graph)
+            throw std::runtime_error("Stochastic native MTP block verification must be deterministic and graph-backed");
+        std::cout << "  [PASS] Native MTP stochastic Top-K + block verification accepted "
+                  << st1.spec_accepted << '/' << st1.spec_proposed << '\n';
+    }
 
     const auto bare_score = model.eval_ppl_cuda(ctx, normal);
     const auto mtp_score = model.eval_ppl_cuda(ctx, normal, true, true, true, 3, 0.0f);
