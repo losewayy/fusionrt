@@ -8,6 +8,7 @@
 #include "../core/cpu_moe.h"
 #include "../core/global_expert_arena.h"
 #include "../core/moe_residency.h"
+#include "../core/unified_cost_planner.h"
 #include "fusionrt/cuda_kernels.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
@@ -70,9 +71,11 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         throw std::invalid_argument("CUDA MLA latent KV supports F32, F16 and Q8_0");
     dtype = mla ? requested_dtype.value_or(DType::F32) : ctx.kv_dtype();
     bool q8_compatible = true;
-    size_t kv_page_bytes = 0, q8_page_bytes = 0, session_bytes = 0, recurrent_bytes = 0;
+    bool tq3_compatible = !mla;
+    size_t kv_page_bytes = 0, session_bytes = 0, recurrent_bytes = 0;
     const auto align = [](size_t bytes) { return (bytes + 255) & ~size_t{255}; };
     const size_t max_pages = 1 + (d.max_seq_len - 1) / kKvPageTokens;
+    std::vector<std::pair<int, int>> kv_layer_geom;
     std::vector<MoeLayerCost> costs(raw.layers.size());
     int expert_layers = 0;
     for (size_t i = 0; i < raw.layers.size(); ++i) {
@@ -81,11 +84,11 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             const int heads = layer.kv_heads > 0 ? layer.kv_heads : d.num_key_value_heads;
             const int dim = mla ? d.mla.latent_width() : layer.head_dim > 0 ? layer.head_dim : d.head_dim;
             q8_compatible &= dim % 32 == 0;
+            tq3_compatible &= (dim == 64 || dim == 128 || dim == 256 || dim == 512);
             if (kv_key_dtype(dtype) == DType::Q8_0 && dim % 32)
                 throw std::invalid_argument("Q8_0 KV requires an aligned head dimension or MLA latent width");
+            kv_layer_geom.emplace_back(heads, dim);
             kv_page_bytes += fit_offload::kv_page_bytes(dtype, kKvPageTokens, heads, dim, mla);
-            if (q8_compatible)
-                q8_page_bytes += fit_offload::kv_page_bytes(DType::Q8_0, kKvPageTokens, heads, dim, mla);
             session_bytes += align(max_pages * sizeof(uint8_t*));
         } else if (layer.kind == 1) {
             const auto& g = raw.cfg.gdn;
@@ -157,6 +160,19 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     active_tokens = std::min(active_tokens, d.max_seq_len);
     const auto desired_pages = static_cast<size_t>(1 + (active_tokens - 1) / kKvPageTokens);
     auto bytes_for = [&](size_t page) { return fit_offload::kv_commitment(page, requested_kv_bytes, desired_pages); };
+    // Planned working-context KV footprint for auto-precision selection:
+    // lazy initial KV allocation may commit only a few pages at load time, while
+    // the session intends to grow up to max_pages (capped by explicit kv_vram_budget).
+    auto working_kv_for = [&](size_t page) {
+        if (!page) return size_t{0};
+        size_t pages = std::max(desired_pages, max_pages);
+        if (requested_kv_bytes > 0) {
+            const size_t cap_pages = requested_kv_bytes / page;
+            if (cap_pages == 0) return size_t{0};
+            pages = std::min(pages, cap_pages);
+        }
+        return checked_host_mul(pages, page);
+    };
     if (kv_is_block_quantized(dtype) && !q8_compatible)
         throw std::invalid_argument(std::string(dtype_name(dtype)) + " KV requires head dimensions divisible by 32");
     size_t kv_bytes = bytes_for(kv_page_bytes);
@@ -274,11 +290,29 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             explicit_expert_bytes += costs[i].gpu_bytes(raw.cfg.gpu_experts[i]);
         }
     }
-    const auto q8_bytes = bytes_for(q8_page_bytes);
-    auto select_q8 = [&] {
-        dtype = DType::Q8_0;
-        kv_bytes = q8_bytes;
-        kv_page_bytes = q8_page_bytes;
+    const auto page_bytes_for = [&](DType dt) {
+        size_t sum = 0;
+        for (const auto& [heads, dim] : kv_layer_geom)
+            sum += fit_offload::kv_page_bytes(dt, kKvPageTokens, heads, dim, mla);
+        return sum;
+    };
+    std::vector<DType> auto_kv_dtypes{dtype};
+    if (!requested_dtype && !kv_layer_geom.empty()) {
+        auto add_dt = [&](DType dt) {
+            if (std::find(auto_kv_dtypes.begin(), auto_kv_dtypes.end(), dt) == auto_kv_dtypes.end())
+                auto_kv_dtypes.push_back(dt);
+        };
+        if (q8_compatible) add_dt(DType::Q8_0);
+        if (!mla && q8_compatible) {
+            add_dt(DType::K8V4);
+            add_dt(DType::K4V4);
+            if (tq3_compatible) add_dt(DType::TQ3);
+        }
+    }
+    auto select_kv_dtype = [&](DType dt) {
+        dtype = dt;
+        kv_page_bytes = page_bytes_for(dt);
+        kv_bytes = bytes_for(kv_page_bytes);
     };
     if (fit) {
         int copy_engines = 0;
@@ -287,19 +321,48 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         fit_offload::Budget budget{available, arena_remaining, fit_offload::add(shared, explicit_expert_bytes),
                                    session_bytes, kv_bytes, owns_arena};
         *fit = fit_offload::plan(budget, trunk_bytes, copy_engines > 0);
-        // Do not override an explicit dtype (or shrink context). In auto mode try Q8_0
-        // if it can keep more layers resident or reach the requested page count.
-        const bool recovers_pages = kv_page_bytes && (!kv_bytes ||
-            (q8_bytes && kv_bytes / kv_page_bytes < desired_pages && q8_bytes / q8_page_bytes >= desired_pages));
-        if (!requested_dtype && q8_compatible && q8_bytes &&
-            (!fit->fits || fit->resident_layers < trunk_bytes.size() || recovers_pages)) {
-            budget.kv_bytes = q8_bytes;
-            const auto q8 = fit_offload::plan(budget, trunk_bytes, copy_engines > 0);
-            const bool gains_overlap = q8.resident_layers == fit->resident_layers && q8.slots[1] && !fit->slots[1];
-            if ((!fit->fits && q8.minimum_device_bytes < fit->minimum_device_bytes) ||
-                (q8.fits && (!fit->fits || q8.resident_layers > fit->resident_layers || gains_overlap || recovers_pages))) {
-                *fit = q8;
-                select_q8();
+        // Unified end-to-end auto KV selection across all compatible KV dtypes:
+        // minimizes predicted decode step latency (KV scan + PCIe trunk streaming)
+        // while preserving quality when VRAM is unconstrained.
+        if (!requested_dtype && auto_kv_dtypes.size() > 1) {
+            std::vector<UnifiedKvCandidate> cands;
+            std::vector<fit_offload::Plan> plans;
+            cands.reserve(auto_kv_dtypes.size());
+            plans.reserve(auto_kv_dtypes.size());
+            for (const DType dt : auto_kv_dtypes) {
+                const size_t pb = page_bytes_for(dt);
+                const size_t kb = bytes_for(pb);
+                if (pb && !kb) continue;
+                const size_t wkb = working_kv_for(pb);
+                auto b = budget;
+                b.kv_bytes = kb;
+                const auto p = fit_offload::plan(b, trunk_bytes, copy_engines > 0);
+                UnifiedKvCandidate c{};
+                c.dtype = dt;
+                c.kv_bytes = expert_layers ? kb : wkb;
+                c.kv_page_bytes = pb;
+                c.fits = p.fits;
+                c.reaches_desired_pages = !pb || (kb / pb >= desired_pages);
+                c.resident_layers = p.resident_layers;
+                c.total_layers = trunk_bytes.size();
+                c.resident_weight_bytes = p.resident_weights;
+                c.offloaded_trunk_bytes = all_fixed > p.resident_weights ? (all_fixed - p.resident_weights) : 0;
+                if (!expert_layers && p.fits && wkb > kb) {
+                    const size_t free_after_commit = available > p.device_bytes
+                        ? (available - p.device_bytes) : 0;
+                    const size_t kv_vram_cap = fit_offload::add(kb, free_after_commit);
+                    c.host_spill_kv_bytes = wkb > kv_vram_cap ? (wkb - kv_vram_cap) : 0;
+                }
+                c.has_double_buffer = p.slots[1] != 0;
+                cands.push_back(c);
+                plans.push_back(p);
+            }
+            if (!cands.empty()) {
+                const size_t best_idx = select_unified_kv_candidate(cands, ctx.cost_hardware());
+                if (plans[best_idx].fits || plans[best_idx].minimum_device_bytes < fit->minimum_device_bytes) {
+                    *fit = plans[best_idx];
+                    select_kv_dtype(cands[best_idx].dtype);
+                }
             }
         }
         bool tight_eager = false;
@@ -315,10 +378,19 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
                     return p.fits && p.resident_layers == trunk_bytes.size();
                 };
                 auto eager = fit_offload::plan(eager_budget, trunk_bytes, copy_engines > 0);
-                if (!full(eager) && !requested_dtype && q8_compatible && q8_bytes && q8_bytes < kv_bytes) {
-                    eager_budget.kv_bytes = q8_bytes;
-                    eager = fit_offload::plan(eager_budget, trunk_bytes, copy_engines > 0);
-                    if (full(eager)) select_q8();
+                if (!full(eager) && !requested_dtype) {
+                    for (const DType dt : auto_kv_dtypes) {
+                        const size_t pb = page_bytes_for(dt);
+                        const size_t kb = bytes_for(pb);
+                        if (!kb || kb >= kv_bytes) continue;
+                        eager_budget.kv_bytes = kb;
+                        auto trial = fit_offload::plan(eager_budget, trunk_bytes, copy_engines > 0);
+                        if (full(trial)) {
+                            eager = trial;
+                            select_kv_dtype(dt);
+                            break;
+                        }
+                    }
                 }
                 if (full(eager)) {
                     *fit = eager;
@@ -344,10 +416,29 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
     const auto arena_limit = owns_arena ? arena_remaining : arena_remaining - fixed;
     const size_t fixed_budget = fit_offload::add(overhead, owns_arena ? explicit_expert_bytes : 0);
     auto fits = [&](size_t bytes) { return fixed_budget <= available && bytes <= available - fixed_budget; };
-    if (!fit && !requested_dtype && q8_compatible && q8_bytes && fits(q8_bytes) &&
-        (!fits(kv_bytes) || !kv_bytes ||
-         (kv_bytes / kv_page_bytes < desired_pages && q8_bytes / q8_page_bytes >= desired_pages))) {
-        select_q8();
+    if (!fit && !requested_dtype && (!expert_layers || override_count >= 0) && auto_kv_dtypes.size() > 1) {
+        std::vector<UnifiedKvCandidate> cands;
+        cands.reserve(auto_kv_dtypes.size());
+        const size_t kv_vram_cap = available > fixed_budget ? (available - fixed_budget) : 0;
+        for (const DType dt : auto_kv_dtypes) {
+            const size_t pb = page_bytes_for(dt);
+            const size_t kb = bytes_for(pb);
+            if (pb && !kb) continue;
+            const size_t wkb = working_kv_for(pb);
+            UnifiedKvCandidate c{};
+            c.dtype = dt;
+            c.kv_bytes = wkb;
+            c.kv_page_bytes = pb;
+            c.fits = fits(kb);
+            c.reaches_desired_pages = !pb || (kb / pb >= desired_pages);
+            c.resident_weight_bytes = fit_offload::add(all_fixed, explicit_expert_bytes);
+            c.host_spill_kv_bytes = (c.fits && wkb > kv_vram_cap) ? (wkb - kv_vram_cap) : 0;
+            cands.push_back(c);
+        }
+        if (!cands.empty()) {
+            const size_t best_idx = select_unified_kv_candidate(cands, ctx.cost_hardware());
+            if (cands[best_idx].fits) select_kv_dtype(cands[best_idx].dtype);
+        }
     }
     double dispatch_us = 0;
     // Cross-layer L1 placement. For a uniform, partially offloaded model backed
@@ -388,15 +479,58 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         constexpr int trials = 32;
         for (int i = 0; i < trials; ++i) pool.run(pool.count(), empty);
         dispatch_us = 2.0 * std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / trials;
-        if (owns_arena && (!fit || !fit->window_bytes) && !requested_dtype && dtype == DType::F16 &&
-            q8_compatible && q8_bytes && kv_bytes) {
-            const auto min_kv = std::min(kv_bytes, q8_bytes);
-            const auto budget = budget_for(min_kv);
-            if (budget.fits) {
-                auto moe_fit = select_moe_kv_precision(costs, budget.expert_bytes + min_kv, arena_limit,
-                    kv_bytes, q8_bytes, ctx.cost_hardware(), dispatch_us, heat, balanced);
-                if (moe_fit.dtype == DType::Q8_0) select_q8();
-                choice = std::move(moe_fit.experts);
+        if (owns_arena && (!fit || !fit->window_bytes) && !requested_dtype && auto_kv_dtypes.size() > 1 && kv_page_bytes) {
+            const int total_experts = std::accumulate(costs.begin(), costs.end(), 0,
+                [](int n, const MoeLayerCost& l) { return n + l.experts; });
+            std::vector<UnifiedKvCandidate> cands;
+            std::vector<MoePlacement> placements;
+            cands.reserve(auto_kv_dtypes.size());
+            placements.reserve(auto_kv_dtypes.size());
+            for (const DType dt : auto_kv_dtypes) {
+                const size_t pb = page_bytes_for(dt);
+                const size_t kb = bytes_for(pb);
+                if (pb && !kb) continue;
+                const size_t wkb = working_kv_for(pb);
+                const auto b = budget_for(kb);
+                // Elastic VMM trades MoE L1 expert slots for growing KV at working context.
+                // Evaluate steady-state latency at 50% of max_seq while retaining load-time `mp`.
+                const size_t active_wkb = std::max(kb, wkb / 2);
+                const auto bw = budget_for(active_wkb);
+                UnifiedKvCandidate c{};
+                c.dtype = dt;
+                c.kv_bytes = wkb;
+                c.kv_page_bytes = pb;
+                c.fits = b.fits;
+                c.reaches_desired_pages = !pb || (kb / pb >= desired_pages);
+                c.resident_weight_bytes = fixed;
+                c.moe_total_experts = total_experts;
+                MoePlacement mp{};
+                if (b.fits) {
+                    mp = select_moe_placement(costs, std::min(b.expert_bytes, arena_limit),
+                                              ctx.cost_hardware(), dispatch_us, heat, balanced);
+                    if (bw.fits) {
+                        const auto mw = (active_wkb == kb)
+                            ? mp
+                            : select_moe_placement(costs, std::min(bw.expert_bytes, arena_limit),
+                                                   ctx.cost_hardware(), dispatch_us, heat, balanced);
+                        c.moe_step_us = mw.candidate_us[mw.choice];
+                        c.moe_resident_experts = std::accumulate(mw.gpu_experts.begin(), mw.gpu_experts.end(), 0);
+                    } else {
+                        c.moe_step_us = mp.candidate_us[mp.choice];
+                        c.moe_resident_experts = std::accumulate(mp.gpu_experts.begin(), mp.gpu_experts.end(), 0);
+                        const size_t cap = available > fixed_budget ? (available - fixed_budget) : 0;
+                        c.host_spill_kv_bytes = wkb > cap ? (wkb - cap) : 0;
+                    }
+                }
+                cands.push_back(c);
+                placements.push_back(std::move(mp));
+            }
+            if (!cands.empty()) {
+                const size_t best_idx = select_unified_kv_candidate(cands, ctx.cost_hardware());
+                if (cands[best_idx].fits) {
+                    select_kv_dtype(cands[best_idx].dtype);
+                    choice = std::move(placements[best_idx]);
+                }
             }
         }
     }
@@ -495,7 +629,9 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             fit_offload::add(tier3_ram_lru_bytes, readonly_mapped ? expert_pins : 0));
         const size_t reserve = checked_host_mul(static_cast<size_t>(std::max(0, raw.cfg.moe.ram_reserve_mib)),
                                                 size_t{1} << 20);
-        const auto host = plan_cuda_host_cache_budget(available, total, resident, reserve, pin_spare, readonly_mapped);
+        const size_t max_kv_bytes = kv_page_bytes > 0 ? checked_host_mul(max_pages, kv_page_bytes) : 0;
+        const auto host = plan_workload_host_cache_budget(
+            available, total, resident, reserve, pin_spare, readonly_mapped, recurrent_bytes, max_kv_bytes);
         host_kv_budget = host.kv_bytes;
         host_checkpoint_budget = host.checkpoint_bytes;
         host_commit.host_kv_bytes = host.kv_bytes;

@@ -1,5 +1,6 @@
 #include "../src/models/cuda_memory_budget.h"
 #include "../src/core/host_pin_budget.h"
+#include "../src/core/unified_cost_planner.h"
 #include "../src/models/expert_store.h"
 #include "../src/cuda/qwen4_prefill_policy.h"
 
@@ -377,6 +378,100 @@ void preallocated_arena() {
     b = {10, 95, 20, 5, 5, false};
     require(plan(b, layers).resident_layers == 3, "Full external arena can fit without a new window");
 }
+
+void unified_cost_planner_tests() {
+    using namespace fusionrt;
+    constexpr size_t mib = size_t{1} << 20;
+    constexpr size_t gib = size_t{1} << 30;
+    CostHardware hw{};
+    hw.hbm_bw_gbps = 550.0;
+    hw.pcie_h2d_gbps = 14.0;
+    hw.pcie_latency_us = 10.0;
+    hw.cpu_q4_gemv_gbps = 50.0;
+    hw.int8_tc_tflops = 200.0;
+
+    // 1. Small full-resident dense model (2B at 4K): F16 fits all layers and KV scan is tiny -> stays F16.
+    {
+        const std::array<UnifiedKvCandidate, 4> small_2b{{
+            {.dtype = DType::F16,  .kv_bytes = 64 * mib, .kv_page_bytes = 2 * mib, .fits = true, .reaches_desired_pages = true, .resident_layers = 24, .total_layers = 24, .resident_weight_bytes = 1500 * mib},
+            {.dtype = DType::Q8_0, .kv_bytes = 34 * mib, .kv_page_bytes = 1 * mib, .fits = true, .reaches_desired_pages = true, .resident_layers = 24, .total_layers = 24, .resident_weight_bytes = 1500 * mib},
+            {.dtype = DType::K4V4, .kv_bytes = 18 * mib, .kv_page_bytes = 1 * mib, .fits = true, .reaches_desired_pages = true, .resident_layers = 24, .total_layers = 24, .resident_weight_bytes = 1500 * mib},
+            {.dtype = DType::TQ3,  .kv_bytes = 14 * mib, .kv_page_bytes = 1 * mib, .fits = true, .reaches_desired_pages = true, .resident_layers = 24, .total_layers = 24, .resident_weight_bytes = 1500 * mib},
+        }};
+        const size_t pick = select_unified_kv_candidate(small_2b, hw);
+        require(small_2b[pick].dtype == DType::F16,
+                "Small resident dense model at short context must stay F16");
+    }
+
+    // 2. Tight 27B dense model: F16/Q8/K8V4 spill layers to PCIe while K4V4 keeps all 64 layers resident.
+    {
+        const std::array<UnifiedKvCandidate, 4> tight_27b{{
+            {.dtype = DType::F16,  .kv_bytes = 1024 * mib, .kv_page_bytes = 4 * mib, .fits = true, .reaches_desired_pages = true, .resident_layers = 60, .total_layers = 64, .resident_weight_bytes = 9600 * mib,  .offloaded_trunk_bytes = 640 * mib, .has_double_buffer = true},
+            {.dtype = DType::Q8_0, .kv_bytes =  544 * mib, .kv_page_bytes = 2 * mib, .fits = true, .reaches_desired_pages = true, .resident_layers = 62, .total_layers = 64, .resident_weight_bytes = 9920 * mib,  .offloaded_trunk_bytes = 320 * mib, .has_double_buffer = true},
+            {.dtype = DType::K8V4, .kv_bytes =  416 * mib, .kv_page_bytes = 2 * mib, .fits = true, .reaches_desired_pages = true, .resident_layers = 63, .total_layers = 64, .resident_weight_bytes = 10080 * mib, .offloaded_trunk_bytes = 160 * mib, .has_double_buffer = true},
+            {.dtype = DType::K4V4, .kv_bytes =  288 * mib, .kv_page_bytes = 1 * mib, .fits = true, .reaches_desired_pages = true, .resident_layers = 64, .total_layers = 64, .resident_weight_bytes = 10240 * mib},
+        }};
+        const size_t pick = select_unified_kv_candidate(tight_27b, hw);
+        require(tight_27b[pick].dtype == DType::K4V4,
+                "Unified planner must choose K4V4 when it eliminates PCIe trunk layer offloading");
+    }
+
+    // 2b. Working-context VRAM spill avoidance: F16 fits lazy load but spills at 32K; Q8_0 fits cleanly in VRAM.
+    {
+        const std::array<UnifiedKvCandidate, 3> spill_27b{{
+            {.dtype = DType::F16,  .kv_bytes = 2048 * mib, .kv_page_bytes = 8 * mib, .fits = true, .reaches_desired_pages = true, .resident_layers = 64, .total_layers = 64, .resident_weight_bytes = 10000 * mib, .host_spill_kv_bytes = 800 * mib},
+            {.dtype = DType::Q8_0, .kv_bytes = 1088 * mib, .kv_page_bytes = 4 * mib, .fits = true, .reaches_desired_pages = true, .resident_layers = 64, .total_layers = 64, .resident_weight_bytes = 10000 * mib, .host_spill_kv_bytes = 0},
+            {.dtype = DType::K4V4, .kv_bytes =  576 * mib, .kv_page_bytes = 2 * mib, .fits = true, .reaches_desired_pages = true, .resident_layers = 64, .total_layers = 64, .resident_weight_bytes = 10000 * mib, .host_spill_kv_bytes = 0},
+        }};
+        const size_t pick = select_unified_kv_candidate(spill_27b, hw);
+        require(spill_27b[pick].dtype == DType::Q8_0,
+                "Unified planner must choose Q8_0 to eliminate working-context host KV spill without over-quantizing");
+    }
+
+    // 3. MoE model where tighter KV frees VRAM for L1 slots and cuts end-to-end step latency >14%.
+    {
+        const std::array<UnifiedKvCandidate, 3> moe_cands{{
+            {.dtype = DType::F16,  .kv_bytes = 2048 * mib, .kv_page_bytes = 8 * mib, .fits = true, .reaches_desired_pages = true, .resident_layers = 40, .total_layers = 40, .resident_weight_bytes = 2000 * mib, .moe_step_us = 7000.0, .moe_resident_experts = 3500, .moe_total_experts = 10240},
+            {.dtype = DType::Q8_0, .kv_bytes = 1088 * mib, .kv_page_bytes = 4 * mib, .fits = true, .reaches_desired_pages = true, .resident_layers = 40, .total_layers = 40, .resident_weight_bytes = 2000 * mib, .moe_step_us = 6000.0, .moe_resident_experts = 4000, .moe_total_experts = 10240},
+            {.dtype = DType::K4V4, .kv_bytes =  576 * mib, .kv_page_bytes = 2 * mib, .fits = true, .reaches_desired_pages = true, .resident_layers = 40, .total_layers = 40, .resident_weight_bytes = 2000 * mib, .moe_step_us = 4200.0, .moe_resident_experts = 4400, .moe_total_experts = 10240},
+        }};
+        const size_t pick = select_unified_kv_candidate(moe_cands, hw);
+        require(moe_cands[pick].dtype == DType::K4V4,
+                "Unified planner must select K4V4 for MoE when freed VRAM cuts step latency materially");
+    }
+
+    // 4. PCIe 5.0 x16 host must exceed the legacy hardcoded 0.15 decode split cap.
+    {
+        CostHardware pcie5 = hw;
+        pcie5.pcie_h2d_gbps = 56.0;
+        pcie5.cpu_q4_gemv_gbps = 40.0;
+        const double frac = select_moe_pcie_frac(pcie5, 8, 16 * mib, -1.0);
+        require(frac > 0.30 && frac <= 0.50,
+                "PCIe 5.0 host must exceed legacy 0.15 decode split cap");
+    }
+
+    // 5. Dimensionally-consistent prefill CPU share lowers monotonically on faster PCIe links.
+    {
+        const double s4 = select_moe_prefill_cpu_share(hw, true, 32);
+        CostHardware fast_pcie = hw;
+        fast_pcie.pcie_h2d_gbps = 56.0;
+        const double s5 = select_moe_prefill_cpu_share(fast_pcie, true, 32);
+        require(s4 > 0.0 && s4 <= 0.5 && s5 > 0.0 && s5 < s4,
+                "Faster PCIe link must lower CPU prefill share monotonically");
+    }
+
+    // 6. Workload-aware host cache: pure GQA allocates 0 checkpoint bytes; large RAM not clipped at 12 GiB.
+    {
+        const auto gqa = plan_workload_host_cache_budget(
+            64 * gib, 128 * gib, 4 * gib, 4 * gib, 32 * gib, false, 0, 20 * gib);
+        require(gqa.checkpoint_bytes == 0 && gqa.kv_bytes > 12 * gib && gqa.kv_bytes <= 20 * gib,
+                "Pure GQA host cache must not waste RAM on checkpoints or clip at 12 GiB");
+        const auto rec = plan_workload_host_cache_budget(
+            24 * gib, 32 * gib, 4 * gib, 4 * gib, 8 * gib, true, 64 * mib, 4 * gib);
+        require(rec.checkpoint_bytes == 512 * mib && rec.kv_bytes == 4 * gib,
+                "Recurrent host cache must size checkpoints from snapshot size and honor max_kv_bytes");
+    }
+}
 }  // namespace
 
 int main() {
@@ -391,7 +486,8 @@ int main() {
         moe_prefill_and_pcie_limits();
         cold_expert_sweeps();
         mapped_expert_backing();
-        std::cout << "Fit planner: 8 CPU test groups passed\n";
+        unified_cost_planner_tests();
+        std::cout << "Fit planner: 9 CPU test groups passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Fit planner test failed: " << e.what() << '\n';

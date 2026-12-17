@@ -171,13 +171,15 @@ public:
 
     std::optional<Decision> evaluate(Memory memory, Clock::time_point now, DType current, DType initial,
                                      bool supports_k8v4, bool can_change_kv, bool dynamic_cache,
-                                     bool in_decode, bool full_session_reset) const {
+                                     bool in_decode, bool full_session_reset,
+                                     bool supports_k4v4 = false) const {
         if (in_decode || !memory.budget || !cooled_down(now)) return {};
         Decision decision{current, admission_paused_};
         if (memory.free < reserve(memory.budget)) {
             decision.pause_admission = dynamic_cache;
             if (can_change_kv && current == DType::F16) decision.kv_dtype = DType::Q8_0;
-            if (can_change_kv && current == DType::Q8_0 && supports_k8v4) decision.kv_dtype = DType::K8V4;
+            else if (can_change_kv && current == DType::Q8_0 && supports_k8v4) decision.kv_dtype = DType::K8V4;
+            else if (can_change_kv && current == DType::K8V4 && supports_k4v4) decision.kv_dtype = DType::K4V4;
         } else if (memory.free > memory.budget * recover_watermark_ratio) {
             decision.pause_admission = false;
             if (can_change_kv && full_session_reset) decision.kv_dtype = initial;
@@ -905,40 +907,46 @@ inline int select_moe_prefill_ubatch(const CostHardware& hw, size_t layer_missin
 }
 
 // Fraction of a decode layer's cold-expert bytes moved over PCIe while the CPU
-// thread pool computes the rest. requested < 0 selects the conservative auto
-// policy; 0 disables the split; positive values are explicit ABBA overrides.
+// thread pool computes the rest. Solves the exact min-max latency balance
+//   frac * (bytes/pcie + bytes/hbm) + 2*lat = (1 - frac) * (bytes/cpu)
+// without a hardcoded 15% cap, so PCIe 5.0 hosts utilize their link proportionally.
 inline double select_moe_pcie_frac(const CostHardware& hw, int cold_experts, size_t cold_bytes, double requested) {
     if (requested == 0.0 || !cold_bytes || cold_experts <= 0) return 0.0;
     if (requested > 0.0) return std::min(requested, 0.5);
     if (cold_experts < 4 || !(hw.pcie_h2d_gbps > 0) || !(hw.cpu_q4_gemv_gbps > 0)) return 0.0;
     const double bytes = static_cast<double>(cold_bytes);
-    const double frac = std::min(0.15, hw.pcie_h2d_gbps / (hw.pcie_h2d_gbps + hw.cpu_q4_gemv_gbps));
     const double cpu_ns = bytes / hw.cpu_q4_gemv_gbps;
-    const double gpu_ns = frac * bytes / hw.pcie_h2d_gbps +
-        (frac * bytes) / std::max(1.0, hw.hbm_bw_gbps) + 2 * hw.pcie_latency_us * 1000;
-    const double split_ns = std::max(gpu_ns, (1.0 - frac) * cpu_ns);
+    const double hbm_gbps = hw.hbm_bw_gbps > 0.0 ? hw.hbm_bw_gbps : hw.pcie_h2d_gbps;
+    const double gpu_ns_full = bytes / hw.pcie_h2d_gbps + bytes / hbm_gbps;
+    const double lat_ns = 2.0 * hw.pcie_latency_us * 1000.0;
+    if (cpu_ns <= lat_ns) return 0.0;
+    const double frac = std::clamp((cpu_ns - lat_ns) / (cpu_ns + gpu_ns_full), 0.0, 0.5);
+    const double split_ns = std::max(frac * gpu_ns_full + lat_ns, (1.0 - frac) * cpu_ns);
     return split_ns < cpu_ns ? frac : 0.0;
 }
 
 // Fraction of large-T cold-expert prefill handed to the CPU so the GPU tensor
-// cores stay fed by the elastic streaming ring. The GPU path sustains roughly
-// `bytes_per_tflop` GB/s of quantized weights per measured TFLOP/s plus the
-// measured PCIe H2D feed; the CPU path sustains cpu_q4_gemv_gbps. Balancing the
-// two pipelines and clamping keeps the GPU in the dominant role. Unknown
-// measurements return 0 (no basis to offload, keep prefill on the GPU).
-inline double select_moe_prefill_cpu_share(const CostHardware& hw, bool nvfp4_native) {
+// cores stay fed by the elastic streaming ring. Expresses both CPU and GPU pipelines
+// in identical physical units (effective model weight bytes/s for a prefill batch)
+// via Roofline analysis rather than mixing TFLOP/s and GB/s directly.
+inline double select_moe_prefill_cpu_share(const CostHardware& hw, bool nvfp4_native,
+                                           int tokens_per_expert = 32) {
     const double cpu_gbps = hw.cpu_q4_gemv_gbps;
     const double pcie_gbps = hw.pcie_h2d_gbps;
     const double tflops = hw.int8_tc_tflops > 0 ? hw.int8_tc_tflops
                                                : (hw.fp16_tc_tflops > 0 ? hw.fp16_tc_tflops : 0.0);
     if (!(cpu_gbps > 0.0) || !(pcie_gbps > 0.0) || !(tflops > 0.0)) return 0.0;
-    // NVFP4 packs two weights per byte, so the same tensor-core throughput
-    // moves fewer weight bytes over the link; Q4/Q8 codecs move one byte per
-    // weight. Treating TFLOP/s as a byte-rate equivalent keeps GPU, PCIe and
-    // CPU terms in the same units the planner already uses.
-    const double bytes_per_tflop = nvfp4_native ? 1.5 : 1.0;
-    const double gpu_gbps = tflops * bytes_per_tflop + pcie_gbps;
-    return std::clamp(cpu_gbps / (cpu_gbps + gpu_gbps), 0.0, 0.5);
+    const int batch = std::max(1, tokens_per_expert);
+    // Arithmetic intensity in FLOPs per weight byte: ~2 FLOPs/weight * batch / bytes_per_weight.
+    const double bytes_per_weight = nvfp4_native ? 0.5625 : 0.625;
+    const double flops_per_byte = (2.0 * static_cast<double>(batch)) / bytes_per_weight;
+    const double tc_gbps = (tflops * 1000.0) / flops_per_byte;
+    const double hbm_gbps = hw.hbm_bw_gbps > 0.0 ? hw.hbm_bw_gbps : tc_gbps;
+    const double gpu_eff_gbps = std::min({pcie_gbps, hbm_gbps, tc_gbps});
+    // CPU tiles ~8 rows per pass over an expert's weights during prefill.
+    const double cpu_passes = std::max(1.0, std::ceil(static_cast<double>(batch) / 8.0));
+    const double cpu_eff_gbps = cpu_gbps / cpu_passes;
+    return std::clamp(cpu_eff_gbps / (cpu_eff_gbps + gpu_eff_gbps), 0.0, 0.5);
 }
 
 }  // namespace fusionrt

@@ -1365,6 +1365,10 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
                 const bool host_snapshot = snapshot.on_host() || snapshot.on_nvme();
                 const double snap_pcie_gbps = hw.pcie_h2d_gbps > 0 ? hw.pcie_h2d_gbps : 12.0;
                 const double snap_pcie_latency_us = hw.pcie_h2d_gbps > 0 ? hw.pcie_latency_us : 15.0;
+                const double nvme_gbps = ctx.device_profile().storage_read_256k_gbps > 0.0
+                    ? ctx.device_profile().storage_read_256k_gbps : 2.0;
+                const double nvme_lat_us = ctx.device_profile().storage_rand4k_read_us > 0.0
+                    ? ctx.device_profile().storage_rand4k_read_us : 50.0;
                 const size_t h2d_bytes = host_snapshot ? state_bytes + logits_bytes + snapshot.mtp_hidden_bytes : 0;
                 const size_t h2d_copies = host_snapshot ? (state_bytes != 0) + (logits_bytes != 0) + 1 : 0;
                 const size_t d2d_bytes = cow_bytes + (host_snapshot ? 0 : state_bytes + logits_bytes + snapshot.mtp_hidden_bytes);
@@ -1373,8 +1377,8 @@ CudaSessionManager::Prefix CudaSessionManager::prepare_prefix(CudaContext& ctx,
                     prefix_copy_ms(static_cast<size_t>(ram) * page_bytes, ram, snap_pcie_gbps, snap_pcie_latency_us) +
                     std::max(prefix_copy_ms(static_cast<size_t>(disk) * page_bytes, disk, snap_pcie_gbps, snap_pcie_latency_us),
                              prefix_copy_ms(static_cast<size_t>(disk) * page_bytes,
-                                            static_cast<size_t>((disk + 15) / 16), 2.0, 50.0)) +
-                    (snapshot.on_nvme() ? prefix_copy_ms(snapshot.payload_bytes(), 1, 2.0, 50.0) : 0) +
+                                            static_cast<size_t>((disk + 15) / 16), nvme_gbps, nvme_lat_us)) +
+                    (snapshot.on_nvme() ? prefix_copy_ms(snapshot.payload_bytes(), 1, nvme_gbps, nvme_lat_us) : 0) +
                     prefix_copy_ms(h2d_bytes, h2d_copies, snap_pcie_gbps, snap_pcie_latency_us) +
                     prefix_copy_ms(d2d_bytes, d2d_copies, hw.hbm_bw_gbps, ctx.device_profile().launch_floor_us);
                 if (prefix_prefill_ms_per_token_ > 0
