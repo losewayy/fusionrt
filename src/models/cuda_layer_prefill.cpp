@@ -9,6 +9,51 @@
 
 namespace fusionrt {
 
+size_t cuda_layer_prefill_scratch_bytes(const CudaModelWeights& weights, int logical_rows, int tile_rows,
+                                        size_t grouped_floor) {
+    const auto& d = weights.config().dense;
+    const auto& g = weights.config().gdn;
+    const size_t H = static_cast<size_t>(weights.embeddings().shape[1]);
+    const size_t t_rows = static_cast<size_t>(tile_rows);
+    const int64_t q_w = int64_t{d.num_attention_heads} * d.head_dim;
+    const int64_t kv_w = int64_t{d.num_key_value_heads} * d.head_dim;
+    int64_t dense_extra = std::max<int64_t>(3LL * d.intermediate_size, 4LL * q_w + 2LL * kv_w);
+    if (d.mla.latent_rank > 0) {
+        const int64_t heads = d.num_attention_heads;
+        dense_extra = std::max(dense_extra, q_w + d.mla.latent_width() + 2LL * d.mla.query_rank +
+            heads * (d.mla.latent_width() + d.mla.latent_rank + d.mla.value_dim));
+    }
+    if (weights.config().model_architecture == "gemma4") {
+        for (const auto& layer : weights.dense_layers()) {
+            const auto& a = layer.cfg;
+            dense_extra = std::max({dense_extra, int64_t{3} * a.intermediate_size,
+                (int64_t{4} * a.num_attention_heads + int64_t{2} * a.num_key_value_heads) * a.head_dim});
+        }
+    }
+    size_t rec_sub = 0;
+    if (!weights.gdn_layers().empty()) {
+        const int rec_cols = 2 * g.num_k_heads * g.head_k_dim + 3 * g.num_v_heads * g.head_v_dim + 2 * g.num_v_heads;
+        rec_sub = std::max(3 * static_cast<size_t>(g.intermediate_size) * t_rows,
+            static_cast<size_t>(rec_cols) * t_rows +
+            cuda_ops::gated_deltanet_prefill_scratch_floats(tile_rows, g.num_k_heads, g.num_v_heads,
+                                                          g.head_k_dim, g.head_v_dim));
+    }
+    const size_t moe_sub = weights.moe_layers().empty() ? 0 :
+        (4 * static_cast<size_t>(d.hidden_size) + weights.config().moe.num_experts +
+         2 * weights.config().moe.top_k + 3 * weights.config().moe.shared_intermediate_size) * t_rows +
+        static_cast<size_t>(weights.config().moe.top_k) * weights.config().moe.intermediate_size;
+    const size_t ple_w = weights.has_per_layer_embeddings()
+        ? static_cast<size_t>(weights.per_layer_embedding_width()) : 0;
+    const size_t layer_live = std::max({static_cast<size_t>(dense_extra) * t_rows, rec_sub, moe_sub});
+    constexpr size_t kCarrySlots = 8;
+    const size_t tile_live = std::max(
+        (kCarrySlots + 2) * static_cast<size_t>(d.hidden_size) * t_rows + layer_live + ple_w * t_rows,
+        static_cast<size_t>(d.hidden_size) * t_rows + 3 * ple_w * t_rows) * sizeof(float);
+    const size_t frame_bytes = detail::checked_align_up(
+        static_cast<size_t>(logical_rows) * (H * sizeof(float) + sizeof(int32_t)) + 4096, size_t{256});
+    return detail::checked_align_up(frame_bytes + tile_live + grouped_floor + (size_t{16} << 20), size_t{256});
+}
+
 std::vector<CudaIRSegment> plan_cuda_layer_prefill(CudaIRWorkspace& workspace) {
     const auto& graph = *workspace.plan_graph;
     if (graph.block_preview || graph.gemma_inputs.token_embeddings) return {};

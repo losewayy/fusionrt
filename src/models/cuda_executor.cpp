@@ -707,19 +707,66 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             }
         }
     }
-    if (!pool_entered && !layered && !ordered_layers.empty() && logical_rows > capacity && !capture_mtp_hidden_ &&
-        !layer_trace && !op_trace && inputs_embeds.empty() && !rope_offset) {
+    if (!pool_entered && !layered && !ordered_layers.empty() && std::max(count, logical_rows) > capacity &&
+        !capture_mtp_hidden_ && !layer_trace && !op_trace && inputs_embeds.empty() && !rope_offset) {
         layer_plan = plan_cuda_layer_prefill(ws);
-        // Hold one logical residual and its IDs; the ordinary IR work buffers
-        // are budgeted for a physical tile and reused across the whole graph.
-        const size_t frame_bytes = static_cast<size_t>(logical_rows) * (H * sizeof(float) + sizeof(int32_t)) + 512;
-        const auto tiled = prefill_workspace(ctx, false, std::min(eager.rows, kMoePrefillLayerTileRows), frame_bytes);
-        if (!layer_plan.empty() && grouped_rows_fit(logical_rows, tiled.rows) &&
-            prefill_pool_guard.enter(count, true, ordered_layers, tiled.grouped_bytes, true)) {
-            capacity = logical_rows;
-            layer_tile = tiled.rows;
-            pool_entered = true;
-            std::clog << "MoE layer-major prefill: logical_rows=" << capacity << " tile_rows=" << layer_tile << '\n';
+        if (!layer_plan.empty()) {
+            const int target_tile = std::min(eager.rows, kMoePrefillLayerTileRows);
+            const int wide_cap = std::min({count, weights_.config().dense.max_seq_len, 32768});
+            if (wide_cap > logical_rows && target_tile >= minimum) {
+                constexpr size_t kBorrowedGroupedFloor = size_t{88} << 20;
+                const auto try_layer_sweep = [&](int target_rows) {
+                    const size_t need_scratch = cuda_layer_prefill_scratch_bytes(
+                        weights_, target_rows, target_tile, kBorrowedGroupedFloor);
+                    const int saved_cp = checkpoint;
+                    const size_t saved_next_cp = next_checkpoint;
+                    if (lean_checkpoints && count <= target_rows) {
+                        checkpoint = single_sweep_checkpoint(start_pos, end, prefix_anchor_tokens, save_prefix_checkpoints);
+                        next_checkpoint = full_page_offsets.size();
+                    }
+                    if (grouped_rows_fit(target_rows, target_tile) &&
+                        prefill_pool_guard.enter(count, true, ordered_layers, kBorrowedGroupedFloor, true,
+                                                 need_scratch, 0) &&
+                        prefill_pool_guard.borrowed_scratch() != nullptr) {
+                        borrowed_scratch_scope.attach(ctx.scratch_arena(), prefill_pool_guard.borrowed_scratch(),
+                                                      prefill_pool_guard.borrowed_scratch_bytes());
+                        capacity = target_rows;
+                        layer_tile = target_tile;
+                        pool_entered = true;
+                        std::clog << "MoE layer-major single-sweep prefill: logical_rows=" << capacity
+                                  << " tile_rows=" << layer_tile
+                                  << " borrowed_scratch_mib=" << (prefill_pool_guard.borrowed_scratch_bytes() >> 20)
+                                  << '\n';
+                        return true;
+                    }
+                    checkpoint = saved_cp;
+                    next_checkpoint = saved_next_cp;
+                    return false;
+                };
+                const int passes = (count + wide_cap - 1) / wide_cap;
+                const int balanced = static_cast<int>(
+                    ((static_cast<int64_t>(count) + passes - 1) / passes + target_tile - 1) /
+                    target_tile * target_tile);
+                int target = count <= wide_cap ? count : std::min(wide_cap, balanced);
+                while (target > logical_rows && !pool_entered) {
+                    if (try_layer_sweep(target)) break;
+                    const int step = std::max(target_tile, ((target / 4) / target_tile) * target_tile);
+                    target = ((target - step) / target_tile) * target_tile;
+                }
+            }
+            if (!pool_entered && logical_rows > capacity) {
+                // Hold one logical residual and its IDs; the ordinary IR work buffers
+                // are budgeted for a physical tile and reused across the whole graph.
+                const size_t frame_bytes = static_cast<size_t>(logical_rows) * (H * sizeof(float) + sizeof(int32_t)) + 512;
+                const auto tiled = prefill_workspace(ctx, false, target_tile, frame_bytes);
+                if (grouped_rows_fit(logical_rows, tiled.rows) &&
+                    prefill_pool_guard.enter(count, true, ordered_layers, tiled.grouped_bytes, true)) {
+                    capacity = logical_rows;
+                    layer_tile = tiled.rows;
+                    pool_entered = true;
+                    std::clog << "MoE layer-major prefill: logical_rows=" << capacity << " tile_rows=" << layer_tile << '\n';
+                }
+            }
         }
     }
     Tensor ids = cuda_scratch(ctx, {capacity}, DType::I32);
