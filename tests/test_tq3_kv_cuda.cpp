@@ -36,14 +36,17 @@ void test_tq3_byte_layout() {
     require(dtype_type_size(DType::TQ3) == 14, "TQ3 block bytes must be 14 (12B payload + 2B scale)");
     require(kv_is_block_quantized(DType::TQ3), "TQ3 must be block quantized");
     require(is_kv_dtype(DType::TQ3), "TQ3 must be a valid KV dtype");
+    require(kv_is_block_quantized(DType::NVFP4), "NVFP4 must be block quantized");
+    require(is_kv_dtype(DType::NVFP4), "NVFP4 must be a valid KV dtype");
     const size_t q8 = kv_row_nbytes(DType::Q8_0, 512);
     const size_t k8v4 = kv_row_nbytes(DType::K8V4, 512);
     const size_t k4v4 = kv_row_nbytes(DType::K4V4, 512);
+    const size_t nvfp4 = kv_row_nbytes(DType::NVFP4, 512);
     const size_t tq3 = kv_row_nbytes(DType::TQ3, 512);
-    require(q8 == 1088 && k8v4 == 832 && k4v4 == 576 && tq3 == 448,
+    require(q8 == 1088 && k8v4 == 832 && k4v4 == 576 && nvfp4 == 576 && tq3 == 448,
             "Unexpected KV bytes per token for Qwen4-like 2x256 KV");
-    std::cout << "[PASS] TQ3 byte layout: " << tq3 << " B/tok vs Q8_0=" << q8
-              << " (-58.8%), K8V4=" << k8v4 << " (-46.2%), K4V4=" << k4v4 << " (-22.2%)\n";
+    std::cout << "[PASS] TQ3/NVFP4 byte layout: TQ3=" << tq3 << " NVFP4=" << nvfp4
+              << " K4V4=" << k4v4 << " K8V4=" << k8v4 << " Q8_0=" << q8 << " B/tok\n";
 }
 
 void test_mtp_depth_warm_recovery() {
@@ -195,24 +198,35 @@ void test_tq3_attention_accuracy(CudaContext& ctx, int hd) {
     std::vector<float> ref_p, ref_d, ref_qsa;
     std::vector<float> k8v4_p, k8v4_d, k8v4_qsa;
     std::vector<float> k4_p, k4_d, k4_qsa;
+    std::vector<float> nvfp4_p, nvfp4_d, nvfp4_qsa;
     std::vector<float> tq3_p, tq3_d, tq3_qsa;
     run_dtype(DType::F32, ref_p, ref_d, ref_qsa);
     run_dtype(DType::K8V4, k8v4_p, k8v4_d, k8v4_qsa);
     run_dtype(DType::K4V4, k4_p, k4_d, k4_qsa);
+    run_dtype(DType::NVFP4, nvfp4_p, nvfp4_d, nvfp4_qsa);
     run_dtype(DType::TQ3, tq3_p, tq3_d, tq3_qsa);
 
     const double cos_k8v4_qsa = cosine_sim(ref_qsa, k8v4_qsa);
     const double cos_k4_p = cosine_sim(ref_p, k4_p);
     const double cos_k4_d = cosine_sim(ref_d, k4_d);
     const double cos_k4_qsa = cosine_sim(ref_qsa, k4_qsa);
+    const double cos_nvfp4_p = cosine_sim(ref_p, nvfp4_p);
+    const double cos_nvfp4_d = cosine_sim(ref_d, nvfp4_d);
+    const double cos_nvfp4_qsa = cosine_sim(ref_qsa, nvfp4_qsa);
     const double cos_tq3_p = cosine_sim(ref_p, tq3_p);
     const double cos_tq3_d = cosine_sim(ref_d, tq3_d);
     const double cos_tq3_qsa = cosine_sim(ref_qsa, tq3_qsa);
 
     std::cout << "[INFO] HD=" << hd << " outlier KV attention cosine vs F32:"
-              << " TQ3(3.5b) prefill=" << cos_tq3_p << " decode=" << cos_tq3_d << " qsa_mma=" << cos_tq3_qsa
+              << " NVFP4(4.5b) prefill=" << cos_nvfp4_p << " decode=" << cos_nvfp4_d << " qsa_mma=" << cos_nvfp4_qsa
+              << " | TQ3(3.5b) prefill=" << cos_tq3_p << " decode=" << cos_tq3_d << " qsa_mma=" << cos_tq3_qsa
               << " | K4V4(4.5b) prefill=" << cos_k4_p << " decode=" << cos_k4_d << " qsa_mma=" << cos_k4_qsa
               << " | K8V4 qsa_mma=" << cos_k8v4_qsa << "\n";
+    // NVFP4 (16-elem FP8 E4M3 micro-scales + E2M1) must beat uniform 32-elem K4V4 on outlier channels.
+    require(cos_nvfp4_p >= 0.985, "NVFP4 prefill cosine similarity too low");
+    require(cos_nvfp4_d >= 0.970, "NVFP4 decode cosine similarity too low");
+    require(cos_nvfp4_qsa >= 0.970, "NVFP4 QSA MMA cosine similarity too low");
+    require(cos_nvfp4_p > cos_k4_p, "NVFP4 prefill must exceed K4V4 accuracy on outlier channels");
     // Theoretical 3-bit Gaussian Lloyd-Max optimum is sqrt(1 - 0.03454) ~= 0.9826.
     require(cos_tq3_p >= 0.975, "TQ3 prefill cosine similarity too low");
     require(cos_tq3_d >= 0.955, "TQ3 decode cosine similarity too low");

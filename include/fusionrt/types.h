@@ -301,7 +301,8 @@ inline constexpr DType kv_value_dtype(DType dtype) {
 }
 
 inline constexpr bool kv_is_block_quantized(DType dtype) {
-    return dtype == DType::Q8_0 || dtype == DType::K8V4 || dtype == DType::K4V4 || dtype == DType::TQ3;
+    return dtype == DType::Q8_0 || dtype == DType::K8V4 || dtype == DType::K4V4 ||
+           dtype == DType::NVFP4 || dtype == DType::TQ3;
 }
 
 inline constexpr bool is_kv_dtype(DType dtype) {

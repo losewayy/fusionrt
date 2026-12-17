@@ -1100,6 +1100,15 @@ __device__ __forceinline__ void qsa_load_kv_half_tile(
                 };
                 val = make_uint4(pack(q8.x, 0x5150u), pack(q8.x, 0x5352u),
                                  pack(q8.y, 0x5150u), pack(q8.y, 0x5352u));
+            } else if constexpr (kv_nvfp4_plane<Cache>) {
+                const half raw_scale = __ldg(kv_scales<IsValue, true>(cache, tok, kvh, HD) + (col8 >> 5));
+                const half2 sc = kv_nvfp4_unpack_scales(raw_scale);
+                const half2 s2 = (col8 & 16) ? __high2half2(sc) : __low2half2(sc);
+                const uint32_t raw_w = *reinterpret_cast<const uint32_t*>(
+                    reinterpret_cast<const uint8_t*>(row_ptr) + (col8 >> 1));
+                uint32_t out4[4];
+                kv_nvfp4_unpack8_half2(raw_w, s2, out4);
+                val = make_uint4(out4[0], out4[1], out4[2], out4[3]);
             } else if constexpr (kv_q4_plane<IsValue, Cache>) {
                 const half scale = __ldg(kv_scales<IsValue, true>(cache, tok, kvh, HD) + (col8 >> 5));
                 const int byte_off = (col8 >> 5) * 16 + (col8 & 15);
@@ -1402,6 +1411,8 @@ void qsa_dequant_kv_to_f16(CudaKvView kv_view, void* k_f16, void* v_f16,
         k_qsa_dequant_kv_to_f16<uint8_t><<<grid, 128, 0, stream>>>(kv_view, ko, vo, num_tokens, kv_heads, head_dim);
     else if (kv_view.dtype == DType::K4V4)
         k_qsa_dequant_kv_to_f16<KvQ4><<<grid, 128, 0, stream>>>(kv_view, ko, vo, num_tokens, kv_heads, head_dim);
+    else if (kv_view.dtype == DType::NVFP4)
+        k_qsa_dequant_kv_to_f16<KvNvfp4><<<grid, 128, 0, stream>>>(kv_view, ko, vo, num_tokens, kv_heads, head_dim);
     else if (kv_view.dtype == DType::Q8_0)
         k_qsa_dequant_kv_to_f16<int8_t><<<grid, 128, 0, stream>>>(kv_view, ko, vo, num_tokens, kv_heads, head_dim);
     else if (kv_view.dtype == DType::BF16)
@@ -1451,7 +1462,8 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
                               (kv_view.pages != nullptr &&
                                (kv_view.dtype == DType::F16 || kv_view.dtype == DType::BF16 ||
                                 kv_view.dtype == DType::Q8_0 || kv_view.dtype == DType::K8V4 ||
-                                kv_view.dtype == DType::K4V4 || kv_view.dtype == DType::TQ3)));
+                                kv_view.dtype == DType::K4V4 || kv_view.dtype == DType::NVFP4 ||
+                                kv_view.dtype == DType::TQ3)));
         if (use_mma) {
             if (contig_f16 && head_dim == 256 && q_heads == 16 && kv_heads == 2 &&
                 M >= 64 && splits == 1 && !pos_dev && top_k % 8 == 0 &&
@@ -1479,6 +1491,7 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
             else if (kv_view.dtype == DType::Q8_0) launch_mma.template operator()<int8_t>();
             else if (kv_view.dtype == DType::K8V4) launch_mma.template operator()<uint8_t>();
             else if (kv_view.dtype == DType::K4V4) launch_mma.template operator()<KvQ4>();
+            else if (kv_view.dtype == DType::NVFP4) launch_mma.template operator()<KvNvfp4>();
             else launch_mma.template operator()<KvTq3>();
 
             if (splits > 1) {
@@ -1513,6 +1526,7 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
         else if (kv_view.dtype == DType::Q8_0) dispatch_group.template operator()<int8_t>();
         else if (kv_view.dtype == DType::K8V4) dispatch_group.template operator()<uint8_t>();
         else if (kv_view.dtype == DType::K4V4) dispatch_group.template operator()<KvQ4>();
+        else if (kv_view.dtype == DType::NVFP4) dispatch_group.template operator()<KvNvfp4>();
         else if (kv_view.dtype == DType::TQ3) dispatch_group.template operator()<KvTq3>();
         else throw std::invalid_argument("QSA paged GQA unsupported KV dtype");
 
@@ -1541,6 +1555,7 @@ void qsa_sparse_gqa_f32(const float* q, const float* k_contig, const float* v_co
     else if (kv_view.dtype == DType::Q8_0) launch.template operator()<int8_t>();
     else if (kv_view.dtype == DType::K8V4) launch.template operator()<uint8_t>();
     else if (kv_view.dtype == DType::K4V4) launch.template operator()<KvQ4>();
+    else if (kv_view.dtype == DType::NVFP4) launch.template operator()<KvNvfp4>();
     else if (kv_view.dtype == DType::TQ3) launch.template operator()<KvTq3>();
     else throw std::invalid_argument("QSA paged GQA unsupported KV dtype");
 }

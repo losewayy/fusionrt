@@ -305,6 +305,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
         if (q8_compatible) add_dt(DType::Q8_0);
         if (!mla && q8_compatible) {
             add_dt(DType::K8V4);
+            add_dt(DType::NVFP4);
             add_dt(DType::K4V4);
             if (tq3_compatible) add_dt(DType::TQ3);
         }

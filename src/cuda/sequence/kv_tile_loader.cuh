@@ -71,10 +71,45 @@ struct KvTileLoader {
     static constexpr bool Async = std::is_same_v<Out, Cache> && sizeof(Cache) == 2;
 
     // One lane per quant block. TQ3 reads 12 B bit-planes + 1 scale and applies inverse 32-FWHT;
+    // NVFP4 reads 16 B adjacent E2M1 nibbles + 2 FP8 E4M3 sub-block scales (sm_120 hardware decode);
     // Q4 reads both nibbles from the same 128-bit payload; Q8 uses two adjacent 128-bit loads.
-    template <bool Q4, bool TQ3, bool Residual, bool FromShared, class Out, class Address>
+    template <bool Q4, bool TQ3, bool Nvfp4, bool Residual, bool FromShared, class Out, class Address>
     __device__ static __forceinline__ void quant_block(const uint8_t* src, int64_t count,
         int64_t block, int r, int d, bool valid, Address addr) {
+        if constexpr (Nvfp4) {
+            uint4 lo{};
+            half raw_scale = __float2half_rn(0.f);
+            if (valid) {
+                if constexpr (FromShared) lo = *reinterpret_cast<const uint4*>(src + block * 16);
+                else lo = load_kv16(src + block * 16);
+                raw_scale = reinterpret_cast<const half*>(src + count / 2)[block];
+            }
+            const half2 sc = kv_nvfp4_unpack_scales(raw_scale);
+            const half2 s0 = __low2half2(sc);
+            const half2 s1 = __high2half2(sc);
+            auto emit8 = [&](uint32_t w, half2 scale2, int offset) {
+                uint32_t h[4];
+                if constexpr (std::is_same_v<Out, float>) {
+                    kv_nvfp4_unpack8_half2(w, scale2, h);
+                    const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&h[0]));
+                    const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&h[1]));
+                    const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&h[2]));
+                    const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&h[3]));
+                    *reinterpret_cast<float4*>(addr(r, d + offset))     = {f0.x, f0.y, f1.x, f1.y};
+                    *reinterpret_cast<float4*>(addr(r, d + offset + 4)) = {f2.x, f2.y, f3.x, f3.y};
+                } else {
+                    static_assert(std::is_same_v<Out, half>);
+                    if constexpr (Residual) kv_nvfp4_unpack8_half2_residual(w, scale2, h);
+                    else kv_nvfp4_unpack8_half2(w, scale2, h);
+                    *reinterpret_cast<uint4*>(addr(r, d + offset)) = {h[0], h[1], h[2], h[3]};
+                }
+            };
+            emit8(lo.x, s0, 0);
+            emit8(lo.y, s0, 8);
+            emit8(lo.z, s1, 16);
+            emit8(lo.w, s1, 24);
+            return;
+        }
         if constexpr (TQ3) {
             float v[32];
             if (valid) {
@@ -205,7 +240,7 @@ struct KvTileLoader {
             } else {
                 for (int i = threadIdx.x; i < Rows * Groups; i += Threads) {
                     const int r = i / Groups, g = i % Groups;
-                    quant_block<kv_q4_plane<Value, Cache>, kv_tq3_plane<Cache>, Residual, FromShared, Out>(
+                    quant_block<kv_q4_plane<Value, Cache>, kv_tq3_plane<Cache>, kv_nvfp4_plane<Cache>, Residual, FromShared, Out>(
                         src, elements(), (row + r * stride) * Groups + g,
                         r, g * 32, base + r >= first && base + r < end, addr);
                 }
@@ -253,8 +288,10 @@ struct KvTileLoader {
 template <int HD, typename Cache, int Rows, int Threads>
 struct KvPackedStage {
     using Loader = KvTileLoader<HD, Cache, Rows, Threads>;
-    static constexpr int KWidth = kv_tq3_plane<Cache> ? (HD * 3 / 8) : (kv_q4_plane<false, Cache> ? HD / 2 : HD);
-    static constexpr int VWidth = kv_tq3_plane<Cache> ? (HD * 3 / 8) : (kv_q4_plane<true, Cache> ? HD / 2 : HD);
+    static constexpr int KWidth = kv_tq3_plane<Cache> ? (HD * 3 / 8)
+        : ((kv_q4_plane<false, Cache> || kv_nvfp4_plane<Cache>) ? HD / 2 : HD);
+    static constexpr int VWidth = kv_tq3_plane<Cache> ? (HD * 3 / 8)
+        : ((kv_q4_plane<true, Cache> || kv_nvfp4_plane<Cache>) ? HD / 2 : HD);
     static constexpr int ScaleWidth = HD / 16;
     static constexpr int KeyBytes = Rows * (KWidth + ScaleWidth);
     static constexpr int Bytes = KeyBytes + Rows * (VWidth + ScaleWidth);

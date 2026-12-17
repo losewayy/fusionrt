@@ -2,6 +2,7 @@
 
 #include "fusionrt/cuda_kernels.h"
 #include "kv_turboquant.cuh"
+#include "kv_nvfp4.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -60,9 +61,12 @@ template<class T>
 inline constexpr bool kv_tq3_plane = std::is_same_v<std::remove_cv_t<T>, KvTq3>;
 
 template<class T>
+inline constexpr bool kv_nvfp4_plane = std::is_same_v<std::remove_cv_t<T>, KvNvfp4>;
+
+template<class T>
 inline constexpr bool kv_block_packed = std::is_same_v<std::remove_cv_t<T>, int8_t> ||
     std::is_same_v<std::remove_cv_t<T>, uint8_t> || std::is_same_v<std::remove_cv_t<T>, KvQ4> ||
-    kv_tq3_plane<T>;
+    kv_nvfp4_plane<T> || kv_tq3_plane<T>;
 
 template<bool Value, class T>
 inline constexpr bool kv_q4_plane = std::is_same_v<std::remove_cv_t<T>, KvQ4> ||
@@ -71,7 +75,7 @@ inline constexpr bool kv_q4_plane = std::is_same_v<std::remove_cv_t<T>, KvQ4> ||
 template <bool Value, typename T>
 __device__ __forceinline__ int64_t kv_payload_bytes(int64_t elements) {
     if constexpr (kv_tq3_plane<T>) return (elements / 32) * 12;
-    else if constexpr (kv_q4_plane<Value, T>) return elements / 2;
+    else if constexpr (kv_q4_plane<Value, T> || kv_nvfp4_plane<T>) return elements / 2;
     else return elements;
 }
 
@@ -106,6 +110,9 @@ __device__ __forceinline__ float kv_value(const Cache* row, CudaKvView cache,
     if constexpr (kv_tq3_plane<Cache>) {
         return kv_dequantize_tq3_elem(reinterpret_cast<const uint8_t*>(row),
                                       kv_scales<Value, false, true>(cache, token, head, dim)[d / 32], d);
+    } else if constexpr (kv_nvfp4_plane<Cache>) {
+        return kv_dequantize_nvfp4_elem(reinterpret_cast<const uint8_t*>(row),
+                                        kv_scales<Value, true>(cache, token, head, dim)[d / 32], d);
     } else if constexpr (kv_block_packed<Cache>) {
         constexpr bool q4 = kv_q4_plane<Value, Cache>;
         int q;

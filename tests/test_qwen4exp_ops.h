@@ -735,7 +735,7 @@ inline void test_qwen4exp_ops() {
             std::vector<float> got_f(got_flat.data<float>(), got_flat.data<float>() + M4 * qh4 * hd4);
             expect_close(got_f, exp_d, 0.0, 3e-3,
                          std::string("qsa_dequant_kv_to_f16 ") + dtype_name(kv_dt));
-            if (hd4 == 256) {
+            if (hd4 == 256 && kv_dt == DType::K4V4) {
                 auto* cells = d_k_f16.ptr<uint8_t>();
                 const size_t plane_bytes = static_cast<size_t>(kvl4) * kvh4 * hd4;
                 check(cuda_ops::qsa_try_cells(cache, cells, cells + plane_bytes, d_q.ptr<float>(),
@@ -747,8 +747,10 @@ inline void test_qwen4exp_ops() {
             }
         };
         check_dequant(DType::K4V4, 16, 128);
+        check_dequant(DType::NVFP4, 16, 128);
         check_dequant(DType::TQ3, 16, 128);
         check_dequant(DType::K4V4, 64, 256);
+        check_dequant(DType::NVFP4, 64, 256);
         check_dequant(DType::K4V4, 512, 256);
     }
     std::cout << "  [PASS] QSA pooling + shared indexer Top-K + sparse GQA (contiguous F32 and paged F16)\n";

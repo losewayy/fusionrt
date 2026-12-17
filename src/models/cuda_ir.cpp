@@ -673,7 +673,8 @@ void execute_ir_graph_cuda(
                             }
                         } else if ((hd == 64 || hd == 128 || hd == 256 || hd == 512) &&
                                    (state.dtype == DType::F16 || state.dtype == DType::Q8_0 ||
-                                    state.dtype == DType::K8V4 || state.dtype == DType::K4V4 || state.dtype == DType::TQ3 ||
+                                    state.dtype == DType::K8V4 || state.dtype == DType::K4V4 ||
+                                    state.dtype == DType::NVFP4 || state.dtype == DType::TQ3 ||
                                     state.dtype == DType::BF16 || state.dtype == DType::F8_E4M3 ||
                                     (hd != 512 && !image_bounds && state.dtype == DType::F32 && start_pos + rows >= 512))) {
                             const int splits = hd == 512 && state.dtype == DType::F16

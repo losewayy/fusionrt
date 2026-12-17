@@ -307,7 +307,7 @@ __global__ void k_gqa_prefill_tiled(
             }
             __syncthreads();
         } else {
-            constexpr int V = Mixed || std::is_same_v<Cache, KvQ4> || std::is_same_v<Cache, KvTq3> ||
+            constexpr int V = Mixed || std::is_same_v<Cache, KvQ4> || std::is_same_v<Cache, KvNvfp4> || std::is_same_v<Cache, KvTq3> ||
                 std::is_same_v<Cache, __nv_bfloat16> ? 8 :
                 (FirstPage || std::is_same_v<Cache, int8_t>) ? 16 / sizeof(Cache) : 1;
             for (int i = threadIdx.x; i < BKV * HD / V; i += Warps * 32) {
@@ -885,7 +885,8 @@ bool gqa_tile_shape(int hd) {
 
 bool gqa_tile_dtype(DType dtype) {
     return dtype == DType::F16 || dtype == DType::BF16 || dtype == DType::F8_E4M3 ||
-           dtype == DType::Q8_0 || dtype == DType::K8V4 || dtype == DType::K4V4 || dtype == DType::TQ3;
+           dtype == DType::Q8_0 || dtype == DType::K8V4 || dtype == DType::K4V4 ||
+           dtype == DType::NVFP4 || dtype == DType::TQ3;
 }
 
 int gqa_decode_warps(int group, int hd) {
@@ -997,6 +998,7 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
         else if (kv_dtype == DType::Q8_0) launch.template operator()<Batched, int8_t>();
         else if (kv_dtype == DType::F16) launch.template operator()<Batched, half>();
         else if (kv_dtype == DType::K4V4) launch.template operator()<Batched, KvQ4>();
+        else if (kv_dtype == DType::NVFP4) launch.template operator()<Batched, KvNvfp4>();
         else if (kv_dtype == DType::TQ3) launch.template operator()<Batched, KvTq3>();
         else if (kv_dtype == DType::BF16) launch.template operator()<Batched, __nv_bfloat16>();
         else if (kv_dtype == DType::F8_E4M3) launch.template operator()<Batched, __nv_fp8_e4m3>();
@@ -1110,6 +1112,7 @@ void gqa_prefill_causal_f32(
     else if (kv_dtype == DType::Q8_0) launch.template operator()<int8_t>();
     else if (kv_dtype == DType::F16) launch.template operator()<half>();
     else if (kv_dtype == DType::K4V4) launch.template operator()<KvQ4>();
+    else if (kv_dtype == DType::NVFP4) launch.template operator()<KvNvfp4>();
     else if (kv_dtype == DType::TQ3) launch.template operator()<KvTq3>();
     else if (kv_dtype == DType::BF16) launch.template operator()<__nv_bfloat16>();
     else if (kv_dtype == DType::F8_E4M3) launch.template operator()<__nv_fp8_e4m3>();
@@ -1190,6 +1193,7 @@ void gqa_prefill_online_f32(const float* q, int q_stride, CudaKvView cache, floa
         else if (cache.dtype == DType::Q8_0) launch.template operator()<HD, Warps, int8_t>();
         else if (cache.dtype == DType::F16) launch.template operator()<HD, Warps, half>();
         else if (cache.dtype == DType::K4V4) launch.template operator()<HD, Warps, KvQ4>();
+        else if (cache.dtype == DType::NVFP4) launch.template operator()<HD, Warps, KvNvfp4>();
         else if (cache.dtype == DType::TQ3) launch.template operator()<HD, Warps, KvTq3>();
         else if (cache.dtype == DType::BF16) launch.template operator()<HD, Warps, __nv_bfloat16>();
         else if (cache.dtype == DType::F8_E4M3) launch.template operator()<HD, Warps, __nv_fp8_e4m3>();

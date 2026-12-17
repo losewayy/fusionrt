@@ -64,7 +64,7 @@ double parse_nonnegative_seconds(std::string_view option, std::string_view value
 void print_usage(std::string_view command = {}) {
     const auto show = [&](std::string_view name) { return command.empty() || command == name; };
     const auto sampling = "  [--temp N] [--top-k N] [--top-p N] [--min-p N] [--repeat-penalty N] [--seed N]\n";
-    const auto placement = "  CUDA: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4|tq3] [--profile FILE|--no-profile] [--threads N] [--cpu-affinity auto|spread|none]\n"
+    const auto placement = "  CUDA: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4|nvfp4|tq3] [--profile FILE|--no-profile] [--threads N] [--cpu-affinity auto|spread|none]\n"
                            "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB] [--nvme-kv-gb GiB] [--nvme-kv-dir PATH] [--kv-cache-dir PATH] [--kv-cache-gb GiB]\n"
                            "        [--kv-cache-min-tokens N] [--gdn-state-dtype fp32|bf16]\n"
                            "  [--moe-gpu-experts N] [--moe-route-profile FILE] [--moe-dynamic-cache]\n"
@@ -195,10 +195,11 @@ std::optional<DType> parse_kv_type(const std::string& value) {
     if (value == "q8_0") return DType::Q8_0;
     if (value == "k8v4") return DType::K8V4;
     if (value == "k4v4") return DType::K4V4;
+    if (value == "nvfp4") return DType::NVFP4;
     if (value == "tq3") return DType::TQ3;
     if (value == "bf16") return DType::BF16;
     if (value == "fp8" || value == "f8_e4m3") return DType::F8_E4M3;
-    throw std::invalid_argument("Expected auto, f32, f16, bf16, fp8, q8_0, k8v4, k4v4 or tq3 for --kv-dtype");
+    throw std::invalid_argument("Expected auto, f32, f16, bf16, fp8, q8_0, k8v4, k4v4, nvfp4 or tq3 for --kv-dtype");
 }
 
 struct SpeculativeArgs : cli::SpeculativeArgs {

@@ -103,7 +103,7 @@ static CUcontext stream_context(cudaStream_t stream) {
 
 void CudaContext::set_kv_dtype(std::optional<DType> dtype) {
     if (dtype && !is_kv_dtype(*dtype)) {
-        throw std::invalid_argument("CUDA KV cache supports F32, F16, BF16, F8_E4M3, Q8_0, K8V4, K4V4 and TQ3");
+        throw std::invalid_argument("CUDA KV cache supports F32, F16, BF16, F8_E4M3, Q8_0, K8V4, K4V4, NVFP4 and TQ3");
     }
     kv_request_ = dtype;
 }

@@ -735,8 +735,8 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
             const auto rewind_split = ctx.scratch_arena().scoped_rewind();
             const bool dequant_f16 = !qwen4_prefill::active && !qsa_graph && M >= 64 && kv_state.pages != nullptr &&
                 (hd == 128 || hd == 256) &&
-                (kv_state.dtype == DType::TQ3 || kv_state.dtype == DType::K8V4 ||
-                 kv_state.dtype == DType::K4V4 || kv_state.dtype == DType::Q8_0);
+                (kv_state.dtype == DType::TQ3 || kv_state.dtype == DType::NVFP4 ||
+                 kv_state.dtype == DType::K8V4 || kv_state.dtype == DType::K4V4 || kv_state.dtype == DType::Q8_0);
             const int total_kv_toks = start_pos + M;
             const size_t f16_plane_bytes = static_cast<size_t>(total_kv_toks) * nkv * hd * sizeof(uint16_t);
             const size_t avail_scratch = ctx.scratch_arena().capacity() > ctx.scratch_arena().used()
@@ -808,7 +808,8 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
         }
     } else if ((hd == 64 || hd == 128 || hd == 256 || hd == 512) &&
                (kv_state.dtype == DType::F16 || kv_state.dtype == DType::Q8_0 ||
-                kv_state.dtype == DType::K8V4 || kv_state.dtype == DType::K4V4 || kv_state.dtype == DType::TQ3 ||
+                kv_state.dtype == DType::K8V4 || kv_state.dtype == DType::K4V4 ||
+                kv_state.dtype == DType::NVFP4 || kv_state.dtype == DType::TQ3 ||
                 kv_state.dtype == DType::BF16 || kv_state.dtype == DType::F8_E4M3 ||
                 (hd != 512 && kv_state.dtype == DType::F32 && start_pos + M >= 512))) {
         cuda_ops::gqa_prefill_online_f32(

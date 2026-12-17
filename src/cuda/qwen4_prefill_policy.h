@@ -75,8 +75,8 @@ inline constexpr size_t qsa_dequant_scratch_bytes(
     int total_kv_tokens, int nq, int nkv, int head_dim) noexcept {
     if (!qsa_enabled || qsa_top_k <= 0 || total_kv_tokens <= 0 || nkv <= 0 ||
         (head_dim != 128 && head_dim != 256)) return 0;
-    const bool quant_kv = kv_dtype == DType::TQ3 || kv_dtype == DType::K8V4 ||
-                          kv_dtype == DType::K4V4 || kv_dtype == DType::Q8_0;
+    const bool quant_kv = kv_dtype == DType::TQ3 || kv_dtype == DType::NVFP4 ||
+                          kv_dtype == DType::K8V4 || kv_dtype == DType::K4V4 || kv_dtype == DType::Q8_0;
     if (!quant_kv) return 0;
     const bool packed_cells = kv_dtype == DType::K4V4 && nq == 16 && nkv == 2 &&
                               head_dim == 256 && qsa_top_k >= 8 && qsa_top_k <= 512 &&
