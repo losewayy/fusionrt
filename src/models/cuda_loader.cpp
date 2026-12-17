@@ -1247,8 +1247,10 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             lr_slot.E = pa.pool->E;
         }
         auto shared_dispatcher = std::make_shared<CudaMoeAsyncDispatcher>();
+        const int total_moe_layers = static_cast<int>(moe_layers.size());
         for (auto& p : built_pools) {
             p->async_dispatcher = shared_dispatcher;
+            p->model_moe_layers = total_moe_layers;
             std::vector<int32_t> initial_gids(static_cast<size_t>(p->l1_slots), -1);
             for (size_t pl = 0; pl < p->layers.size(); ++pl) {
                 const auto* ml = p->layers[pl].layer;

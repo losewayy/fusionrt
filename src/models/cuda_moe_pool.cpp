@@ -877,10 +877,13 @@ void CudaMoePool::launch_swaps_batch(std::span<const std::pair<int, std::span<co
     std::vector<bool> dirty(layers.size(), false);
     pending_commits.clear();
     swap_inflight_evicts_.clear();
-    const bool staged = !force && cadence_checked && mapped_rotations() && !layers.empty() &&
-        layer_routes.front().second.size() > static_cast<size_t>(layers.front().layer->cfg.top_k);
+    // Any staged readonly_cache promotion pays host read + stage write + DMA read.
+    // Charge that transfer cost in plan_batch_swaps for both AR and grouped verify
+    // so high-hit-rate pools do not churn one-off cold experts.
+    const bool staged = !force && cadence_checked && mapped_rotations();
+    const int first_slot = mapped_rotations() ? rotation_first_slot() : restored_tail_begin_;
     const auto ops = arena.plan_batch_swaps(layer_routes, total_budget, per_layer_cap, async_swap_cursor,
-                                            force, -1, restored_tail_begin_, staged);
+                                            force, -1, first_slot, staged);
     for (const auto& op : ops) {
         if (disjoint_l2 && l2_free_slots.empty()) break;
         int n_layer = -1, n_exp = -1;
@@ -2028,12 +2031,21 @@ void CudaMoePool::finish_async_step(CudaContext& ctx, cudaStream_t stream, bool 
     const int fast_cadence = std::max(std::min(adapt_every, 4), max_step_m * 2);
     const bool early_fast_tick = !fprof_seeded && decode_ticks <= 32 &&
         (prev_ticks / fast_cadence != decode_ticks / fast_cadence);
-    const int rotations = restored_tail_begin_ > 0
+    const bool can_rotate = mapped_rotations() &&
+        (restored_tail_begin_ > 0 || elastic_host::host_memory_healthy());
+    const int first_slot = rotation_first_slot();
+    const int raw_rotations = can_rotate
         ? moe_rotation_budget(ctx.cost_hardware(), CudaExpertCache::slot_bytes, slot_weight_bytes(),
-                              l1_slots - restored_tail_begin_) : 0;
+                              l1_slots - first_slot) : 0;
+    // All pools share one PCIe link and one CudaExpertCache staging ring; split
+    // the hardware rotation budget across multi-pool models by layer proportion.
+    const int rotations = (raw_rotations > 0 && model_moe_layers > static_cast<int>(L) && L > 0)
+        ? std::max(1, static_cast<int>((static_cast<int64_t>(raw_rotations) * static_cast<int64_t>(L) +
+                                        model_moe_layers / 2) / model_moe_layers))
+        : raw_rotations;
     // Staged multi-row windows pay for the copy in the heat comparison.
     // Reconsider them each window without queuing behind a busy issuer.
-    const bool grouped = max_step_m > 1 && mapped_rotations();
+    const bool grouped = max_step_m > 1 && can_rotate;
     const bool regular_tick = rotations > 0
         ? grouped || lifetime_observations % std::max(1, arena.config().recent_min) == 0
         : prev_ticks / effective_adapt != decode_ticks / effective_adapt;

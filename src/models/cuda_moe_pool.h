@@ -174,6 +174,7 @@ struct CudaMoePool {
     // Zero-doorbell graph-safe async MoE ring (decode / verify M=1..9)
     std::unique_ptr<cuda_ops::MoeAsyncRingState> async_ring;
     std::shared_ptr<CudaMoeAsyncDispatcher> async_dispatcher;
+    int model_moe_layers = 0;
     std::vector<uint32_t> async_worker_seq;
     std::vector<uint32_t> async_consumed_seq;
     bool async_active_ = false;
@@ -263,8 +264,14 @@ struct CudaMoePool {
     void begin_async_step(CudaContext& ctx, cudaStream_t stream);
     void finish_async_step(CudaContext& ctx, cudaStream_t stream, bool sync_stream = true);
     void stop_async_worker();
+    int rotation_first_slot() const {
+        if (restored_tail_begin_ > 0) return restored_tail_begin_;
+        if (host_copy_begin > 0) return std::min(l1_slots, host_copy_begin);
+        return 0;
+    }
     bool mapped_rotations() const {
-        return restored_tail_begin_ == 1 && readonly_cache && !disjoint_l2 && !prefetch;
+        return readonly_cache && !disjoint_l2 && !prefetch && !pinned_l2_active &&
+               rotation_first_slot() < l1_slots;
     }
     bool poll_async_layer(int pool_layer);
     void launch_swaps_for_layer(int pool_layer, std::span<const int32_t> recent_experts,
