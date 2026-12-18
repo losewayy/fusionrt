@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 
 namespace fusionrt::agent {
@@ -127,12 +128,17 @@ std::string_view enabled_effort(const Profile& model, std::string_view requested
 }  // namespace
 
 JsonObject SamplingResolution::to_json(const SamplingParams& s) const {
-    return {{"temperature", static_cast<double>(s.temperature)},
-            {"top_p", static_cast<double>(s.top_p)},
+    auto clean = [](float v) -> double {
+        const double d = static_cast<double>(v);
+        const double r = std::round(d * 10000.0) / 10000.0;
+        return std::abs(d - r) <= 1e-5 ? r : d;
+    };
+    return {{"temperature", clean(s.temperature)},
+            {"top_p", clean(s.top_p)},
             {"top_k", s.top_k},
-            {"min_p", static_cast<double>(s.min_p)},
-            {"presence_penalty", static_cast<double>(s.presence_penalty)},
-            {"repeat_penalty", static_cast<double>(s.repeat_penalty)},
+            {"min_p", clean(s.min_p)},
+            {"presence_penalty", clean(s.presence_penalty)},
+            {"repeat_penalty", clean(s.repeat_penalty)},
             {"source", source}};
 }
 
@@ -172,6 +178,8 @@ SamplingResolution apply_sampling_defaults(SamplingParams& s, const JsonObject& 
             set_preset(0.7f, 0.8f, 20, 0.0f, 1.5f, 1.0f);
             mode_switched = true;
         }
+    } else if (arch == "clover_moe") {
+        set_preset(1.0f, 1.0f, 0, 0.0f, 0.9f, 1.05f);
     } else if (arch == "qwen35" || arch == "qwen35moe" || prompt.reasoning_template == ReasoningTemplate::qwen35) {
         if (thinking) {
             set_preset(vision ? 0.6f : 1.0f, 0.95f, 20, 0.0f, vision ? 0.0f : 1.5f, 1.0f);
@@ -212,8 +220,6 @@ SamplingResolution apply_sampling_defaults(SamplingParams& s, const JsonObject& 
         set_preset(0.7f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
     } else if (arch == "glm4") {
         set_preset(thinking ? 1.0f : 0.7f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
-    } else if (arch == "clover_moe") {
-        set_preset(1.0f, 1.0f, 0, 0.0f, 0.9f, 1.05f);
     }
 
     ModelSamplingDefaults resolved;
