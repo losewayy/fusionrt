@@ -372,6 +372,16 @@ struct CudaPlacementReport {
     size_t expert_ssd_spill_bytes = 0;
 };
 
+struct CudaWarmupStatus {
+    bool complete = true;
+    bool pinned_l2_enabled = false;
+    bool pinned_l2_active = false;
+    int pinned_l2_slots = 0;
+    int pinned_l2_target_slots = 0;
+    size_t pinned_l2_bytes = 0;
+    size_t pinned_l2_target_bytes = 0;
+};
+
 struct CudaDenseGQALayer {
     DenseGQAConfig cfg;
     int moe_index = -1;

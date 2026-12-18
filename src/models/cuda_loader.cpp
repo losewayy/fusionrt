@@ -538,6 +538,7 @@ void upload_expert_weights(CudaContext& ctx, CudaArena& arena, CudaSparseMoELaye
 void CudaModelWeights::init_synthetic(CudaContext& ctx, uint64_t seed, const CudaLoadHooks& hooks) {
     ctx.synchronize();
     moe_prefetch_.reset();
+    clear_warmup_pools();
     for (auto& pool : moe_pools_) pool->release_cuda_resources();
     moe_pools_.clear();
     global_expert_arena_.reset();
@@ -1702,10 +1703,37 @@ bool CudaModelWeights::upload_token_rows(CudaContext& ctx, std::span<const int32
     return true;
 }
 
+CudaWarmupStatus CudaModelWeights::warmup_status() const {
+    CudaWarmupStatus status;
+    std::lock_guard lock(warmup_mu_);
+    for (const auto& p : warmup_pools_) {
+        if (!p || !p->pinned_l2.enabled()) continue;
+        status.pinned_l2_enabled = true;
+        status.pinned_l2_active = status.pinned_l2_active || p->pinned_l2.packing();
+        status.pinned_l2_slots += p->pinned_l2.ready_slots();
+        status.pinned_l2_target_slots += p->pinned_l2.target_slots();
+        status.pinned_l2_bytes += p->pinned_l2.ready_bytes();
+        status.pinned_l2_target_bytes += p->pinned_l2.target_bytes();
+    }
+    status.complete = !status.pinned_l2_active;
+    return status;
+}
+
+void CudaModelWeights::sync_warmup_pools() {
+    std::lock_guard lock(warmup_mu_);
+    warmup_pools_ = moe_pools_;
+}
+
+void CudaModelWeights::clear_warmup_pools() {
+    std::lock_guard lock(warmup_mu_);
+    warmup_pools_.clear();
+}
+
 CudaModelWeights::~CudaModelWeights() {
     // Each layer shares its pool. Drain pending copies while all layer views
     // and their backing stores are still alive, including on direct teardown.
     moe_prefetch_.reset();
+    clear_warmup_pools();
     for (auto& pool : moe_pools_) if (pool) pool->release_cuda_resources();
 }
 
@@ -1716,6 +1744,7 @@ void CudaModelWeights::release(CudaContext& ctx) {
     stage_.init(ctx, {}, 0);
     gdn_stages_.clear();
     moe_dispatch_.release();
+    clear_warmup_pools();
     for (auto& pool : moe_pools_) pool->release_cuda_resources();
     moe_pools_.clear();
     global_expert_arena_.reset();
@@ -1817,6 +1846,7 @@ bool CudaModelWeights::finalize_load(CudaContext& ctx, LoadedModelRaw& raw, bool
     gdn_stages_.clear();
     mtp_ = {};
     moe_prefetch_.reset();
+    clear_warmup_pools();
     for (auto& pool : moe_pools_) pool->release_cuda_resources();
     moe_pools_.clear();
     mapped_tok_embeddings_.reset();
@@ -1853,6 +1883,7 @@ bool CudaModelWeights::finalize_load(CudaContext& ctx, LoadedModelRaw& raw, bool
                                     use_vmm_moe ? weight_placement.elastic_vmm_min_slots : 0,
                                     use_vmm_moe ? weight_placement.elastic_kv_floor_bytes : 0)) {
         for (auto& pool : moe_pools_) pool->fprof_seeded = weight_placement.fprof_seeded;
+        sync_warmup_pools();
     } else {
         return false;
     }

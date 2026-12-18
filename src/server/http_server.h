@@ -29,6 +29,7 @@ struct ServeBackend {
     std::function<void(int)> validate_capacity;
     std::function<void()> reset_state;
     std::function<JsonObject()> health;
+    std::function<void(JsonObject&)> live_health_overlay;
     std::function<bool()> ensure_loaded;
     std::function<bool()> sleep_idle;
     std::function<bool()> unload_idle;

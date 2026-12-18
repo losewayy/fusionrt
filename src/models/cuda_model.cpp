@@ -463,6 +463,10 @@ std::optional<CudaPlacementReport> FusionModel::cuda_placement() const {
     return weights_->placement();
 }
 
+CudaWarmupStatus FusionModel::cuda_warmup_status() const {
+    return weights_ ? weights_->warmup_status() : CudaWarmupStatus{};
+}
+
 bool FusionModel::save_moe_fprof_cuda(const std::string& path) const {
     if (path.empty()) return false;
     const std::lock_guard lock(cuda_mutex_);

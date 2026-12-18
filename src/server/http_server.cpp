@@ -863,6 +863,20 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                         health["fatal_error"] = fatal_gpu_message;
                     }
                 }
+                if (backend.live_health_overlay) {
+                    backend.live_health_overlay(health);
+                    if (fatal) {
+                        health["service_ready"] = false;
+                        health["warmup_state"] = "error";
+                    }
+                } else {
+                    const bool loaded = !health.count("loaded") ||
+                        (health["loaded"].is_bool() && std::get<bool>(health["loaded"].val));
+                    const bool sleeping = health.count("sleeping") &&
+                        health["sleeping"].is_bool() && std::get<bool>(health["sleeping"].val);
+                    health["service_ready"] = !fatal && loaded && !sleeping;
+                    health["warmup_state"] = fatal ? "error" : (loaded && !sleeping ? "complete" : "idle");
+                }
                 const auto ws = watchdog.status();
                 health["stalled"] = ws.stalled;
                 if (ws.stalled) {
@@ -1105,6 +1119,42 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
         }
         health["process_ram_bytes"] = static_cast<int64_t>(elastic_host::process_working_set_bytes());
         return health;
+    };
+    backend.live_health_overlay = [&model](JsonObject& health) {
+        const auto w = model.cuda_warmup_status();
+        const bool loaded = health.count("loaded") && health["loaded"].is_bool() && std::get<bool>(health["loaded"].val);
+        const bool sleeping = health.count("sleeping") && health["sleeping"].is_bool() && std::get<bool>(health["sleeping"].val);
+        const bool service_ready = loaded && !sleeping;
+        health["service_ready"] = service_ready;
+        const char* warmup_state = !service_ready ? "idle" : (w.pinned_l2_active ? "warming" : "complete");
+        health["warmup_state"] = warmup_state;
+        const double progress = (w.pinned_l2_target_slots > 0)
+            ? std::clamp(static_cast<double>(w.pinned_l2_slots) / static_cast<double>(w.pinned_l2_target_slots), 0.0, 1.0)
+            : (w.complete ? 1.0 : 0.0);
+        health["warmup"] = JsonObject{
+            {"complete", w.complete},
+            {"pinned_l2_enabled", w.pinned_l2_enabled},
+            {"pinned_l2_active", w.pinned_l2_active},
+            {"pinned_l2_slots", w.pinned_l2_slots},
+            {"pinned_l2_target_slots", w.pinned_l2_target_slots},
+            {"pinned_l2_bytes", static_cast<int64_t>(w.pinned_l2_bytes)},
+            {"pinned_l2_target_bytes", static_cast<int64_t>(w.pinned_l2_target_bytes)},
+            {"progress", progress},
+        };
+        health["process_ram_bytes"] = static_cast<int64_t>(elastic_host::process_working_set_bytes());
+        if (auto it = health.find("placement"); it != health.end() && it->second.is_object()) {
+            auto& placement = std::get<JsonObject>(it->second.val);
+            if (placement.count("moe_global_arena")) {
+                const int64_t base_pinned = placement.count("l2_pinned_bytes") ? placement["l2_pinned_bytes"].as_int() : 0;
+                const int64_t base_spill = placement.count("expert_ssd_spill_bytes") ? placement["expert_ssd_spill_bytes"].as_int() : 0;
+                const int64_t live_pinned = static_cast<int64_t>(w.pinned_l2_bytes);
+                placement["l2_pinned_bytes"] = base_pinned + live_pinned;
+                placement["l2_pinned_slots"] = w.pinned_l2_slots;
+                placement["l2_pinned_target_slots"] = w.pinned_l2_target_slots;
+                placement["l2_pinned_target_bytes"] = static_cast<int64_t>(w.pinned_l2_target_bytes);
+                placement["expert_ssd_spill_bytes"] = std::max<int64_t>(0, base_spill - live_pinned);
+            }
+        }
     };
     http::serve_backend_http(backend, cfg, tokenizer, model_name, host, port, preset_images, speculation, shutdown,
                              on_listen, lifecycle.idle);

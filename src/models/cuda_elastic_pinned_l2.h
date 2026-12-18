@@ -132,6 +132,7 @@ public:
         down_ptrs_.assign(target, nullptr);
         slot_to_gid_.assign(target, -1);
         ready_slots_.store(0, std::memory_order_relaxed);
+        packing_.store(true, std::memory_order_release);
         active_.store(true, std::memory_order_release);
 
         std::clog << "MoE elastic pinned L2: async target_slots=" << target
@@ -149,6 +150,7 @@ public:
 
     void release() {
         stop_worker();
+        packing_.store(false, std::memory_order_release);
         active_.store(false, std::memory_order_release);
         if (map_) {
             for (size_t i = 0; i < map_size_; ++i) map_[i].store(-1, std::memory_order_relaxed);
@@ -170,10 +172,14 @@ public:
     }
 
     bool enabled() const noexcept { return active_.load(std::memory_order_acquire); }
+    bool packing() const noexcept { return packing_.load(std::memory_order_acquire); }
     int ready_slots() const noexcept { return ready_slots_.load(std::memory_order_acquire); }
     int target_slots() const noexcept { return target_slots_; }
     size_t ready_bytes() const noexcept {
         return static_cast<size_t>(std::max(0, ready_slots())) * (unit_gate_ + unit_up_ + unit_down_);
+    }
+    size_t target_bytes() const noexcept {
+        return static_cast<size_t>(std::max(0, target_slots_)) * (unit_gate_ + unit_up_ + unit_down_);
     }
 
     bool has(int pool_layer, int expert) const noexcept {
@@ -243,6 +249,7 @@ public:
 
         // Stop background population before mutating slabs_ so no new slabs are pushed.
         stop_worker();
+        packing_.store(false, std::memory_order_release);
 
         std::lock_guard lock(mu_);
         if (slabs_.empty()) return 0;
@@ -381,6 +388,7 @@ private:
         }
         (void)elastic_host::reclaim_if_pressured(/*force=*/false);
         if (prev >= 0 && prev != device_id_) (void)cudaSetDevice(prev);
+        packing_.store(false, std::memory_order_release);
 
         if (!stop.stop_requested() && cursor > 0) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -400,6 +408,7 @@ private:
     int target_slots_ = 0;
 
     std::atomic<bool> active_{false};
+    std::atomic<bool> packing_{false};
     std::atomic<int> ready_slots_{0};
     std::unique_ptr<std::atomic<int32_t>[]> map_;
     size_t map_size_ = 0;

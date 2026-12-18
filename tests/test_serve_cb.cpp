@@ -534,6 +534,9 @@ void test_thinking_and_prefix_anchor() {
 
     {
         const auto h_json = JsonValue::parse(health_raw.substr(health_raw.find("\r\n\r\n") + 4)).as_object();
+        check(h_json.at("service_ready").is_bool() && std::get<bool>(h_json.at("service_ready").val) &&
+              h_json.at("warmup_state").as_string() == "complete",
+              "/health distinguishes service_ready from warmup_state");
         const auto& hb = h_json.at("behavior").as_object();
         check(hb.at("chat_format").as_string() == "chatml" && hb.contains("sampling_defaults") &&
               hb.contains("tool_syntax") && hb.contains("template_source"),
