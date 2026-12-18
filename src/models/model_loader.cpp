@@ -451,10 +451,99 @@ struct GgufHadamard {
 };
 
 constexpr GgufArchitecture supported_architectures[] = {
-    {"llama", false}, {"qwen2", true}, {"qwen3", true}, {"qwen3vl", true}, {"qwen35", true, true}, {"qwen35moe", true, true},
-    {"qwen4exp", true, true}, {"clover_moe", true, true}, {"qwen3moe", true}, {"deepseek2", false}, {"mistral", true}, {"phi3", true},
-    {"gemma", true}, {"gemma4", true}, {"dense", true}, {"hybrid", true, true}, {"moe", true},
+    {"llama", false}, {"qwen2", true}, {"qwen2moe", true}, {"qwen3", true}, {"qwen3vl", true}, {"qwen3vlmoe", true},
+    {"qwen35", true, true}, {"qwen35moe", true, true}, {"qwen4exp", true, true}, {"clover_moe", true, true},
+    {"qwen3moe", true}, {"deepseek2", false}, {"mistral", true}, {"mistral3", true}, {"phi3", true},
+    {"gemma", true}, {"gemma3", true}, {"gemma4", true}, {"glm4", false},
+    {"dense", true}, {"hybrid", true, true}, {"moe", true},
 };
+
+HostTensor unit_offset_norm_host(HostTensor t) {
+    t = to_f32_host(std::move(t));
+    float* ptr = t.data<float>();
+    for (int64_t k = 0; k < t.desc.numel(); ++k) ptr[k] += 1.0f;
+    return t;
+}
+
+std::string normalize_hf_model_arch(std::string_view model_type, std::string_view architecture) {
+    if (model_type == "qwen4_moe" || architecture == "Qwen4MoeForConditionalGeneration") return "qwen4exp";
+    if (model_type == "qwen2_moe") return "qwen2moe";
+    if (model_type == "qwen3_moe") return "qwen3moe";
+    if (model_type == "qwen3_vl") return "qwen3vl";
+    if (model_type == "qwen3_vl_moe") return "qwen3vlmoe";
+    if (model_type == "qwen3_5" || model_type == "qwen3_5_text") return "qwen35";
+    if (model_type == "qwen3_5_moe" || model_type == "qwen3_5_moe_text") return "qwen35moe";
+    if (model_type == "gemma3_text" || model_type == "gemma3") return "gemma3";
+    if (model_type == "gemma4_text" || model_type == "gemma4") return "gemma4";
+    if (model_type == "deepseek_v2" || model_type == "deepseek_v3") return "deepseek2";
+    if (model_type == "llama_interleaved") return "llama";
+    return model_type.empty() ? std::string("llama") : std::string(model_type);
+}
+
+// Builds per-pair divisor factors (angle = pos * theta^(-2i/d) / factor[i]) for GQA RoPE scaling.
+HostTensor compute_gqa_rope_factors(std::string_view rope_type, double rope_theta, int rot_dim,
+                                    double factor, double low_freq_factor, double high_freq_factor,
+                                    double original_max_pos, double beta_fast, double beta_slow,
+                                    double partial_rotary_factor = 1.0) {
+    if (rope_type.empty() || rope_type == "default" || rope_type == "none") return {};
+    if (rot_dim < 2 || rot_dim % 2 != 0) throw std::runtime_error("Invalid RoPE rotary dimension for scaling");
+    const int pairs = rot_dim / 2;
+    auto out = HostTensor::create({pairs}, DType::F32);
+    float* dst = out.data<float>();
+    if (rope_type == "proportional") {
+        const int rot_pairs = static_cast<int>(std::floor(pairs * std::clamp(partial_rotary_factor, 0.0, 1.0)));
+        for (int i = 0; i < pairs; ++i)
+            dst[i] = i < rot_pairs ? 1.0f : std::numeric_limits<float>::infinity();
+        return out;
+    }
+    if (!(factor > 0.0) || !std::isfinite(factor))
+        throw std::runtime_error("Invalid RoPE scaling factor");
+    if (rope_type == "linear") {
+        for (int i = 0; i < pairs; ++i) dst[i] = static_cast<float>(factor);
+        return out;
+    }
+    if (rope_type == "llama3") {
+        if (!(original_max_pos > 0.0) || !(low_freq_factor > 0.0) || !(high_freq_factor > low_freq_factor) ||
+            !std::isfinite(low_freq_factor) || !std::isfinite(high_freq_factor))
+            throw std::runtime_error("Invalid Llama3 RoPE scaling parameters");
+        const double low_wavelen = original_max_pos / low_freq_factor;
+        const double high_wavelen = original_max_pos / high_freq_factor;
+        for (int i = 0; i < pairs; ++i) {
+            const double inv_freq = std::pow(rope_theta, -2.0 * i / rot_dim);
+            const double wavelen = 2.0 * std::numbers::pi / inv_freq;
+            if (wavelen < high_wavelen) {
+                dst[i] = 1.0f;
+            } else if (wavelen > low_wavelen) {
+                dst[i] = static_cast<float>(factor);
+            } else {
+                const double smooth = (original_max_pos / wavelen - low_freq_factor) /
+                                      (high_freq_factor - low_freq_factor);
+                const double new_freq = (1.0 - smooth) * inv_freq / factor + smooth * inv_freq;
+                dst[i] = static_cast<float>(inv_freq / new_freq);
+            }
+        }
+        return out;
+    }
+    if (rope_type == "yarn") {
+        if (!(original_max_pos > 0.0) || !(rope_theta > 1.0) || !(beta_slow > 0.0) ||
+            !(beta_fast > beta_slow) || !std::isfinite(beta_fast))
+            throw std::runtime_error("Invalid YaRN RoPE scaling parameters");
+        auto correction = [&](double beta) {
+            return rot_dim * std::log(original_max_pos / (2.0 * std::numbers::pi * beta)) /
+                   (2.0 * std::log(rope_theta));
+        };
+        const double low = std::max(0.0, std::floor(correction(beta_fast)));
+        const double high = std::min(static_cast<double>(pairs - 1), std::ceil(correction(beta_slow)));
+        for (int i = 0; i < pairs; ++i) {
+            const double ramp = std::clamp((i - low) / std::max(high - low, 0.001), 0.0, 1.0);
+            const double extrap = 1.0 - ramp;
+            const double scale = extrap + (1.0 - extrap) / factor;
+            dst[i] = static_cast<float>(1.0 / scale);
+        }
+        return out;
+    }
+    throw std::runtime_error("Unsupported RoPE scaling type: " + std::string(rope_type));
+}
 
 }  // namespace
 
@@ -593,6 +682,7 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
         return false;
     }
     out.cfg.model_architecture = arch;
+    const bool gemma3 = arch == "gemma3";
     const bool gemma4 = arch == "gemma4";
     const bool clover = arch == "clover_moe";
     const bool qwen4exp = arch == "qwen4exp";
@@ -731,17 +821,14 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
     int rot_dim = dimension("rope.dimension_count", hd, 2, hd);
     float partial_rot = (hd > 0) ? (static_cast<float>(rot_dim) / static_cast<float>(hd)) : 1.0f;
 
-    if (!gemma4 && get_arch_int("attention.sliding_window", 0) > 0) {
-        if (err) *err = "GGUF architecture " + arch + " requires sliding-window attention";
-        return false;
-    }
     if (!deepseek2 && get_arch_int("attention.value_length", hd) != hd) {
         if (err) *err = "Distinct GGUF attention key and value lengths are unsupported";
         return false;
     }
     const auto scaling = gf.get_string(prefix + "rope.scaling.type", "none");
     const bool mla_scaled_rope = deepseek2 && (scaling == "linear" || scaling == "yarn");
-    if (scaling != "none" && !mla_scaled_rope && !gf.find_tensor("rope_freqs.weight")) {
+    const bool gqa_scaled_rope = !deepseek2 && (scaling == "linear" || scaling == "yarn" || scaling == "llama3");
+    if (scaling != "none" && !mla_scaled_rope && !gqa_scaled_rope && !gf.find_tensor("rope_freqs.weight")) {
         if (err) *err = "Unsupported GGUF RoPE scaling: " + scaling;
         return false;
     }
@@ -759,10 +846,10 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
         return false;
     }
     out.cfg.num_layers = num_layers - static_cast<int>(mtp_layers);
-    if (arch == "gemma" || gemma4) {
+    if (arch == "gemma" || gemma3 || gemma4) {
         out.cfg.embed_scale = std::sqrt(static_cast<float>(H));
     }
-    if (gemma4) {
+    if (gemma4 || gemma3) {
         out.cfg.final_logit_softcapping = static_cast<float>(get_arch_float("final_logit_softcapping", 0.0));
     }
     out.cfg.dense.hidden_size = H;
@@ -887,7 +974,7 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
     out.cfg.moe.num_experts = dimension("expert_count", 0, 0);
     out.cfg.moe.top_k = dimension("expert_used_count", 2);
     out.cfg.moe.norm_topk_prob = gf.get_bool(prefix + "expert_weights_norm",
-        gf.get_bool(prefix + "norm_topk_prob", !deepseek2));
+        gf.get_bool(prefix + "norm_topk_prob", !deepseek2 && arch != "qwen2moe"));
     const int mla_experts = out.cfg.moe.num_experts;
     if (gated_shared_moe) {
         const auto scale = static_cast<float>(get_arch_float("expert_weights_scale", 1.0));
@@ -978,11 +1065,15 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                 weights.norm.desc.ndim != 1 || weights.norm.desc.shape[0] != ple)
                 throw std::runtime_error("Invalid Gemma 4 per-layer input weights");
         }
-        const int window = gemma4 ? dimension("attention.sliding_window", 0, 0) : 0;
+        const int window = dimension("attention.sliding_window", 0, 0);
         const int shared_kv = gemma4 ? dimension("attention.shared_kv_layers", 0, 0, num_layers - 1) : 0;
         const int swa_hd = gemma4 ? dimension("attention.key_length_swa", hd, 2, 1024) : hd;
         const int swa_rot = gemma4 ? dimension("rope.dimension_count_swa", swa_hd, 2, swa_hd) : rot_dim;
-        const float swa_theta = gemma4 ? static_cast<float>(get_arch_float("rope.freq_base_swa", rope_theta)) : rope_theta;
+        const float swa_theta = (gemma4 || gemma3)
+            ? static_cast<float>(get_arch_float("rope.freq_base_swa", gemma3 ? 10000.0 : rope_theta)) : rope_theta;
+        const float gemma3_attn_scale = gemma3 && gf.metadata().contains(prefix + "attention.query_pre_attn_scalar")
+            ? 1.0f / std::sqrt(static_cast<float>(get_arch_float("attention.query_pre_attn_scalar", static_cast<double>(hd))))
+            : 0.0f;
         if (gemma4 && (window < 0 || shared_kv < 0 || shared_kv >= num_layers || swa_hd < 2 ||
                        get_arch_int("attention.value_length_swa", swa_hd) != swa_hd ||
                        swa_rot < 2 || swa_rot > swa_hd || swa_rot % 2 != 0 ||
@@ -1002,6 +1093,15 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                             [&](float factor) { return !(factor > 0) || (!gemma4 && !std::isfinite(factor)); })) {
                 throw std::runtime_error("Invalid GGUF RoPE frequency factors");
             }
+        } else if (gqa_scaled_rope) {
+            out.rope_factors = compute_gqa_rope_factors(
+                scaling, rope_theta, rot_dim,
+                get_arch_float("rope.scaling.factor", 1.0),
+                get_arch_float("rope.scaling.low_freq_factor", 1.0),
+                get_arch_float("rope.scaling.high_freq_factor", 4.0),
+                static_cast<double>(get_arch_int("rope.scaling.original_context_length", get_arch_int("context_length", 4096))),
+                get_arch_float("rope.scaling.yarn_beta_fast", 32.0),
+                get_arch_float("rope.scaling.yarn_beta_slow", 1.0));
         }
         if (deepseek2) {
             const bool yarn = scaling == "yarn";
@@ -1086,8 +1186,18 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                 L.v_norm = true;
                 L.attention_scale = 1.0f;
                 if (i == 0) out.cfg.dense.num_key_value_heads = layer_nkv;
+            } else if (gemma3) {
+                const bool has_pat = gf.metadata().contains(prefix + "attention.sliding_window_pattern");
+                const int swa = has_pat ? layer_int("attention.sliding_window_pattern", i, 0) : ((i + 1) % 6 != 0 ? 1 : 0);
+                L.sliding_window = (swa && window > 0) ? window : 0;
+                L.rope_theta = swa ? swa_theta : rope_theta;
+                L.geglu = true;
+                L.attention_scale = gemma3_attn_scale;
             } else if (arch == "gemma") {
                 L.geglu = true;
+                L.sliding_window = window;
+            } else if (window > 0) {
+                L.sliding_window = window;
             }
 
             if (qwen4exp) {
@@ -1143,10 +1253,8 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
             if (!deepseek2 && gf.find_tensor(p + "attn_kv_a_mqa.weight")) {
                 throw std::runtime_error("GGUF architecture " + arch + " requires multi-head latent attention");
             }
-            if (!gemma4 && arch.starts_with("gemma") && (gf.find_tensor(p + "post_ffw_norm.weight") ||
-                                               gf.find_tensor(p + "post_attention_norm.weight"))) {
-                throw std::runtime_error("GGUF architecture " + arch + " requires Gemma attention and FFN blocks");
-            }
+            const bool has_four_norms = gemma4 ||
+                (gf.find_tensor(p + "post_attention_norm.weight") && gf.find_tensor(p + "ffn_norm.weight"));
             const bool has_moe = gf.find_tensor(p + "ffn_gate_inp.weight") != nullptr;
             if (deepseek2 && has_moe != (i >= mla.leading_dense_layers)) {
                 throw std::runtime_error("DeepSeek MLA layer disagrees with leading_dense_block_count: " + p);
@@ -1275,7 +1383,7 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                     auto up = req(p + "ffn_up_shexp.weight");
                     L.shared_down = req(p + "ffn_down_shexp.weight");
                     const int64_t width = deepseek2 ? int64_t{I} * shared_experts :
-                        gated_shared_moe ? get_arch_int("expert_shared_feed_forward_length", layer_inter) :
+                        (gated_shared_moe || arch == "qwen2moe") ? get_arch_int("expert_shared_feed_forward_length", L.shared_down.desc.shape[1]) :
                                     L.shared_down.desc.shape[1];
                     if (width <= 0 || width > std::numeric_limits<int>::max() / 2 ||
                         !matrix(gate, width, H) || !matrix(up, width, H) || !matrix(L.shared_down, H, width)) {
@@ -1411,11 +1519,15 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                 if (!qwen4exp && (L.attn_norm.desc.ndim != 1 || L.attn_norm.desc.shape[0] != H)) {
                     throw std::runtime_error("Invalid GGUF attention norm shape: " + p);
                 }
-                if (gemma4) {
+                if (has_four_norms) {
                     L.attn_post_norm = norm(gf.find_tensor(p + "post_attention_norm.weight")
                         ? "post_attention_norm.weight" : "attn_post_norm.weight", H);
-                    L.ffn_post_norm = norm(gf.find_tensor(p + "post_ffw_norm.weight")
-                        ? "post_ffw_norm.weight" : "ffn_post_norm.weight", H);
+                    if (gemma4 || gf.find_tensor(p + "post_ffw_norm.weight") || gf.find_tensor(p + "ffn_post_norm.weight")) {
+                        L.ffn_post_norm = norm(gf.find_tensor(p + "post_ffw_norm.weight")
+                            ? "post_ffw_norm.weight" : "ffn_post_norm.weight", H);
+                    }
+                }
+                if (gemma4) {
                     if (gf.find_tensor(p + "layer_output_scale.weight")) {
                         L.output_scale = norm("layer_output_scale.weight", 1).data<float>()[0];
                         if (!std::isfinite(L.output_scale)) throw std::runtime_error("Invalid Gemma 4 output scale: " + p);
@@ -1516,7 +1628,8 @@ bool parse_gguf_model_raw(const std::string& path, int max_seq_override, LoadedM
                 if (L.kind == 1) validate_gdn_layer(L, get_arch_int("ssm.conv_kernel", 4), out.cfg.gdn, p, qwen4exp);
                 continue;
             }
-            L.mlp_norm = to_f32_host(!gemma4 && gf.find_tensor(p + "post_attention_norm.weight") ? gf.view_tensor(p + "post_attention_norm.weight") : req(p + "ffn_norm.weight"));
+            L.mlp_norm = to_f32_host(!has_four_norms && gf.find_tensor(p + "post_attention_norm.weight")
+                ? gf.view_tensor(p + "post_attention_norm.weight") : req(p + "ffn_norm.weight"));
             if (L.kind != 1 && (L.mlp_norm.desc.ndim != 1 || L.mlp_norm.desc.shape[0] != H)) {
                 throw std::runtime_error("Invalid GGUF FFN norm shape: " + p);
             }
@@ -1834,42 +1947,84 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     if (const auto* value = lookup_value("architectures"); value && value->is_array() &&
         !value->as_array().empty() && value->as_array().front().is_string())
         architecture = value->as_array().front().as_string();
-    const bool qwen4_moe = model_type == "qwen4_moe" || architecture == "Qwen4MoeForConditionalGeneration";
+    const std::string norm_arch = normalize_hf_model_arch(model_type, architecture);
+    const bool qwen4_moe = norm_arch == "qwen4exp";
+    bool geglu_act = false;
     if (!qwen4_moe) {
-        if (const auto* value = lookup_value("hidden_act"); value && value->as_string() != "silu")
-            throw std::runtime_error("Safetensors requires SiLU FFN activation");
-        if (lookup_value("rope_scaling"))
-            throw std::runtime_error("Safetensors does not support RoPE scaling");
+        const JsonValue* act_val = lookup_value("hidden_activation");
+        if (!act_val) act_val = lookup_value("hidden_act");
+        if (act_val && act_val->is_string()) {
+            const auto& act = act_val->as_string();
+            if (act == "silu") geglu_act = false;
+            else if (act == "gelu_pytorch_tanh" || act == "gelu" || act == "gelu_new") geglu_act = true;
+            else throw std::runtime_error("Unsupported Safetensors FFN activation: " + act);
+        }
     }
     const JsonObject* rope_parameters = &cobj;
+    const JsonObject* swa_rope_parameters = nullptr;
     if (const auto* value = lookup_value("rope_parameters"); value) {
         if (!value->is_object()) {
             if (!qwen4_moe) throw std::runtime_error("Invalid Safetensors rope_parameters");
         } else {
-            rope_parameters = &value->as_object();
-            const auto type = rope_parameters->find("rope_type");
-            if (!qwen4_moe && (type == rope_parameters->end() || type->second.as_string() != "default"))
-                throw std::runtime_error("Safetensors does not support non-default rope_parameters");
+            const auto& obj = value->as_object();
+            const auto full_it = obj.find("full_attention");
+            if (full_it != obj.end() && full_it->second.is_object()) {
+                rope_parameters = &full_it->second.as_object();
+                if (const auto swa_it = obj.find("sliding_attention");
+                    swa_it != obj.end() && swa_it->second.is_object()) {
+                    swa_rope_parameters = &swa_it->second.as_object();
+                }
+            } else {
+                rope_parameters = &obj;
+            }
         }
     }
-    const auto rope_number = [&](const char* key, float fallback) {
-        const auto it = rope_parameters->find(key);
-        if (it == rope_parameters->end()) return fallback;
+    const JsonObject* rope_scaling_obj = nullptr;
+    if (const auto* value = lookup_value("rope_scaling"); value && value->is_object()) {
+        rope_scaling_obj = &value->as_object();
+    }
+    const auto obj_number = [](const JsonObject* obj, const char* key, float fallback) -> float {
+        if (!obj) return fallback;
+        const auto it = obj->find(key);
+        if (it == obj->end() || it->second.is_null()) return fallback;
         if (!it->second.is_number()) throw std::runtime_error(std::string("Invalid Safetensors ") + key);
         return static_cast<float>(it->second.as_double());
     };
+    const auto obj_string = [](const JsonObject* obj, const char* key, std::string_view fallback) -> std::string {
+        if (!obj) return std::string(fallback);
+        const auto it = obj->find(key);
+        if (it == obj->end() || it->second.is_null()) return std::string(fallback);
+        return it->second.is_string() ? it->second.as_string() : std::string(fallback);
+    };
+    const auto rope_number = [&](const char* key, float fallback) {
+        return obj_number(rope_parameters, key, fallback);
+    };
+    int global_sliding_window = 0;
     if (!qwen4_moe) {
-        if (const auto it = cobj.find("sliding_window"); it != cobj.end() && !it->second.is_null() &&
-            (!cobj.contains("use_sliding_window") || get_bool("use_sliding_window", true)) &&
-            (!it->second.is_int() || it->second.as_int() != 0))
-            throw std::runtime_error("Safetensors does not support sliding-window attention");
+        if (const auto* sw_val = lookup_value("sliding_window"); sw_val && !sw_val->is_null()) {
+            const bool use_swa = !lookup_value("use_sliding_window") || get_bool("use_sliding_window", true);
+            if (!sw_val->is_int() || sw_val->as_int() < 0 || sw_val->as_int() > INT_MAX)
+                throw std::runtime_error("Invalid Safetensors sliding_window");
+            if (use_swa) global_sliding_window = static_cast<int>(sw_val->as_int());
+        }
+    }
+    std::vector<std::string> layer_types;
+    if (const auto* lt_val = lookup_value("layer_types"); lt_val && lt_val->is_array()) {
+        for (const auto& elem : lt_val->as_array())
+            if (elem.is_string()) layer_types.push_back(elem.as_string());
     }
     int H = get_int("hidden_size", 0);
     int num_layers = get_int("num_hidden_layers", 0);
     int nq = get_int("num_attention_heads", 0);
     int nkv = get_int("num_key_value_heads", nq);
     int hd = get_int("head_dim", (nq > 0) ? (H / nq) : 0);
-    int inter = get_int("intermediate_size", qwen4_moe ? get_int("moe_intermediate_size", 0) : 0);
+    const bool is_mla = lookup_value("kv_lora_rank") != nullptr && get_int("kv_lora_rank", 0) > 0;
+    if (is_mla) {
+        const int nope_d = get_int("qk_nope_head_dim", 0);
+        const int rope_d = get_int("qk_rope_head_dim", 0);
+        if (nope_d > 0 && rope_d > 0) hd = nope_d + rope_d;
+    }
+    int inter = get_int("intermediate_size", get_int("moe_intermediate_size", 0));
     int vocab = get_int("vocab_size", 0);
     if (H <= 0 || num_layers <= 0 || static_cast<size_t>(num_layers) > sf.size() ||
         nq <= 0 || nkv <= 0 || nq % nkv != 0 || hd <= 0 || nq > INT_MAX / hd ||
@@ -1996,12 +2151,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             throw std::runtime_error("Qwen4 Safetensors missing lm_head.weight");
 
         const std::string mixer = qbase + "hyper_connection_mixer.";
-        auto unit_offset_norm = [&](HostTensor t) {
-            t = to_f32_host(std::move(t));
-            float* ptr = t.data<float>();
-            for (int64_t k = 0; k < t.desc.numel(); ++k) ptr[k] += 1.0f;
-            return t;
-        };
+        auto unit_offset_norm = [](HostTensor t) { return unit_offset_norm_host(std::move(t)); };
         out.qwen4.output.norm = unit_offset_norm(req(mixer + "hc_norm.weight"));
         out.qwen4.output.down = req(mixer + "input_mix_weight_down.weight");
         out.qwen4.output.up = req(mixer + "input_mix_weight_up.weight");
@@ -2411,20 +2561,40 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         out.cfg.arch = saw_gdn ? "hybrid" : "moe";
         return true;
     }
-    // Multimodal Qwen4 checkpoints wrap the decoder as model.language_model.
+    // Multimodal checkpoints may wrap the decoder as model.language_model.
     const std::string base = (sf.find_tensor("model.layers.0.input_layernorm.weight") ||
                               sf.find_tensor("model.layers.0.linear_attn.conv1d.weight") ||
-                              sf.find_tensor("model.layers.0.self_attn.q_proj.weight"))
+                              sf.find_tensor("model.layers.0.self_attn.q_proj.weight") ||
+                              sf.find_tensor("model.layers.0.self_attn.qkv_proj.weight") ||
+                              sf.find_tensor("model.layers.0.self_attn.kv_a_proj_with_mqa.weight"))
         ? "model."
         : (sf.find_tensor("model.language_model.layers.0.input_layernorm.weight") ||
            sf.find_tensor("model.language_model.layers.0.linear_attn.conv1d.weight") ||
-           sf.find_tensor("model.language_model.layers.0.self_attn.q_proj.weight"))
+           sf.find_tensor("model.language_model.layers.0.self_attn.q_proj.weight") ||
+           sf.find_tensor("model.language_model.layers.0.self_attn.qkv_proj.weight") ||
+           sf.find_tensor("model.language_model.layers.0.self_attn.kv_a_proj_with_mqa.weight"))
             ? "model.language_model."
             : "model.";
+    const bool unit_offset_norms = norm_arch == "gemma" || norm_arch == "gemma2" || norm_arch == "gemma3" ||
+                                   norm_arch == "qwen35" || norm_arch == "qwen35moe";
+    const auto load_st_norm = [&](const std::string& key, int width, bool apply_offset) {
+        auto t = width > 0 ? req(key, {width}) : req(key);
+        return apply_offset ? unit_offset_norm_host(std::move(t)) : to_f32_host(std::move(t));
+    };
+    out.cfg.model_architecture = norm_arch;
+    if (norm_arch == "gemma" || norm_arch == "gemma2" || norm_arch == "gemma3" || norm_arch == "gemma4") {
+        out.cfg.embed_scale = std::sqrt(static_cast<float>(H));
+    }
+    if (const auto* cap_val = lookup_value("final_logit_softcapping"); cap_val && cap_val->is_number()) {
+        const float cap = static_cast<float>(cap_val->as_double());
+        if (cap > 0.0f && std::isfinite(cap)) out.cfg.final_logit_softcapping = cap;
+    }
     out.tok_embeddings = req(base + "embed_tokens.weight", {vocab, H});
-    out.final_norm_w = to_f32_host(req(base + "norm.weight", {H}));
+    out.final_norm_w = load_st_norm(base + "norm.weight", H, unit_offset_norms);
     if (has_weight("lm_head.weight")) {
         out.lm_head_w = req("lm_head.weight", {vocab, H});
+    } else if (has_weight(base + "lm_head.weight")) {
+        out.lm_head_w = req(base + "lm_head.weight", {vocab, H});
     } else if (!get_bool("tie_word_embeddings", true)) {
         if (err) *err = "Safetensors missing lm_head.weight (and tie_word_embeddings=false)";
         return false;
@@ -2439,33 +2609,113 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     out.cfg.num_layers = num_layers;
     out.cfg.dense.hidden_size = H;
     out.cfg.dense.num_attention_heads = nq;
-    out.cfg.dense.num_key_value_heads = nkv;
+    out.cfg.dense.num_key_value_heads = is_mla ? 1 : nkv;
     out.cfg.dense.head_dim = hd;
     out.cfg.dense.intermediate_size = inter;
     out.cfg.dense.max_seq_len = ctx_len;
     out.cfg.dense.rms_norm_eps = get_flt("rms_norm_eps", 1e-6f);
     out.cfg.dense.rope_theta = rope_number("rope_theta", get_flt("rope_theta", 10000.0f));
     out.cfg.dense.partial_rotary_factor = rope_number("partial_rotary_factor", get_flt("partial_rotary_factor", 1.0f));
-    (void)out.cfg.dense.rotary_dims();
-    out.cfg.dense.rope_neox = (model_type != "llama_interleaved");
+    const int rot_dim_st = out.cfg.dense.rotary_dims();
+    out.cfg.dense.rope_neox = !(norm_arch == "glm4" || norm_arch == "deepseek2" || model_type == "llama_interleaved");
     out.cfg.dense.qk_norm = false;
     out.cfg.dense.weight_dtype = out.lm_head_w.bytes().empty() ? out.tok_embeddings.desc.dtype : out.lm_head_w.desc.dtype;
+
+    const float swa_rope_theta = swa_rope_parameters
+        ? obj_number(swa_rope_parameters, "rope_theta", get_flt("rope_local_base_freq", out.cfg.dense.rope_theta))
+        : get_flt("rope_local_base_freq", out.cfg.dense.rope_theta);
+    const float query_pre_attn_scale = lookup_value("query_pre_attn_scalar")
+        ? 1.0f / std::sqrt(std::max(1.0f, get_flt("query_pre_attn_scalar", static_cast<float>(hd))))
+        : 0.0f;
+
+    // Parse M-RoPE sections if present in rope_parameters or rope_scaling.
+    const JsonObject* rope_cfg_src = rope_scaling_obj ? rope_scaling_obj : rope_parameters;
+    if (const auto it = rope_cfg_src->find("mrope_section"); it != rope_cfg_src->end() && it->second.is_array()) {
+        const auto& arr = it->second.as_array();
+        if (arr.size() >= 3 && arr[0].is_int() && arr[1].is_int() && arr[2].is_int()) {
+            out.cfg.dense.mrope_sections = {static_cast<int>(arr[0].as_int()),
+                                            static_cast<int>(arr[1].as_int()),
+                                            static_cast<int>(arr[2].as_int())};
+        }
+    }
+
+    auto& mla = out.cfg.dense.mla;
+    if (is_mla) {
+        mla.query_rank = get_int("q_lora_rank", 0);
+        mla.latent_rank = get_int("kv_lora_rank", 0);
+        mla.rope_dims = get_int("qk_rope_head_dim", 0);
+        mla.value_dim = get_int("v_head_dim", hd);
+        mla.leading_dense_layers = get_int("first_k_dense_replace", 0);
+        if (mla.latent_rank <= 0 || mla.rope_dims < 2 || mla.rope_dims >= hd || mla.value_dim <= 0)
+            throw std::runtime_error("Invalid Safetensors DeepSeek MLA dimensions");
+        out.cfg.dense.partial_rotary_factor = static_cast<float>(mla.rope_dims) / static_cast<float>(hd);
+        const std::string rtype = obj_string(rope_cfg_src, "rope_type", obj_string(rope_cfg_src, "type", "default"));
+        const bool yarn = rtype == "yarn";
+        const double factor = (rtype == "linear" || yarn) ? obj_number(rope_cfg_src, "factor", 1.0f) : 1.0;
+        const double mscale = obj_number(rope_cfg_src, "mscale", 1.0f);
+        const double mscale_all = obj_number(rope_cfg_src, "mscale_all_dim", 0.0f);
+        const double original = obj_number(rope_cfg_src, "original_max_position_embeddings", static_cast<float>(ctx_len));
+        const double beta_fast = obj_number(rope_cfg_src, "beta_fast", 32.0f);
+        const double beta_slow = obj_number(rope_cfg_src, "beta_slow", 1.0f);
+        auto yarn_mscale = [](double f, double m) { return (f <= 1.0 || m <= 0.0) ? 1.0 : (0.1 * m * std::log(f) + 1.0); };
+        const double score_s = yarn ? (yarn_mscale(factor, mscale) / yarn_mscale(factor, mscale_all)) : 1.0;
+        mla.rope_amplitude = 1.0f;
+        mla.attention_scale = static_cast<float>(score_s * score_s / std::sqrt(static_cast<double>(hd)));
+        auto frequencies = HostTensor::create({mla.rope_dims / 2}, DType::F32);
+        auto correction = [&](double beta) {
+            return mla.rope_dims * std::log(original / (2.0 * std::numbers::pi * beta)) /
+                   (2.0 * std::log(static_cast<double>(out.cfg.dense.rope_theta)));
+        };
+        const double low = yarn ? std::max(0.0, std::floor(correction(beta_fast))) : 0.0;
+        const double high = yarn ? std::min(static_cast<double>(mla.rope_dims - 1), std::ceil(correction(beta_slow))) : 0.0;
+        for (int ri = 0; ri < mla.rope_dims / 2; ++ri) {
+            const double extrap = yarn ? (1.0 - std::clamp((ri - low) / std::max(high - low, 0.001), 0.0, 1.0)) : 0.0;
+            const double freq = std::pow(static_cast<double>(out.cfg.dense.rope_theta), -2.0 * ri / mla.rope_dims);
+            frequencies.data<float>()[ri] = static_cast<float>(freq * (extrap + (1.0 - extrap) / factor));
+        }
+        out.rope_factors = std::move(frequencies);
+    } else {
+        std::string rtype = obj_string(rope_cfg_src, "rope_type", obj_string(rope_cfg_src, "type", "default"));
+        if (rtype != "default" && rtype != "none" && rtype != "mrope") {
+            out.rope_factors = compute_gqa_rope_factors(
+                rtype, out.cfg.dense.rope_theta, rot_dim_st,
+                obj_number(rope_cfg_src, "factor", 1.0f),
+                obj_number(rope_cfg_src, "low_freq_factor", 1.0f),
+                obj_number(rope_cfg_src, "high_freq_factor", 4.0f),
+                obj_number(rope_cfg_src, "original_max_position_embeddings", static_cast<float>(ctx_len)),
+                obj_number(rope_cfg_src, "beta_fast", 32.0f),
+                obj_number(rope_cfg_src, "beta_slow", 1.0f),
+                out.cfg.dense.partial_rotary_factor);
+        }
+    }
 
     out.cfg.gdn.hidden_size = H;
     out.cfg.gdn.intermediate_size = inter;
     out.cfg.gdn.rms_norm_eps = out.cfg.dense.rms_norm_eps;
+    out.cfg.gdn.tiled_value_heads = false;  // HF Safetensors stores grouped value heads [kh * ratio + r].
     out.cfg.gdn.num_k_heads = get_int("linear_num_key_heads", nkv);
     out.cfg.gdn.num_v_heads = get_int("linear_num_value_heads", nq);
     out.cfg.gdn.head_k_dim = get_int("linear_key_head_dim", hd);
     out.cfg.gdn.head_v_dim = get_int("linear_value_head_dim", hd);
+    out.cfg.gdn.conv_kernel_size = get_int("linear_conv_kernel_dim", 4);
 
     out.cfg.moe.hidden_size = H;
     out.cfg.moe.intermediate_size = get_int("moe_intermediate_size", inter);
-    out.cfg.moe.num_experts = get_int("num_experts", get_int("num_local_experts", 0));
+    out.cfg.moe.num_experts = get_int("num_experts", get_int("num_local_experts", get_int("n_routed_experts", 0)));
     out.cfg.moe.top_k = get_int("num_experts_per_tok", 2);
-    if (const auto it = cobj.find("norm_topk_prob"); it != cobj.end() && !it->second.is_bool())
+    if (const auto* ntp = lookup_value("norm_topk_prob"); ntp && !ntp->is_bool())
         throw std::runtime_error("Invalid Safetensors norm_topk_prob");
-    out.cfg.moe.norm_topk_prob = get_bool("norm_topk_prob", false);
+    const bool default_norm_topk = (norm_arch == "mixtral" || norm_arch == "qwen35moe");
+    out.cfg.moe.norm_topk_prob = get_bool("norm_topk_prob", default_norm_topk);
+    if (const auto* sf_val = lookup_value("scoring_func"); sf_val && sf_val->is_string()) {
+        out.cfg.moe.sigmoid_router = sf_val->as_string() == "sigmoid";
+    }
+    const float rsf = get_flt("routed_scaling_factor", get_flt("expert_weights_scale", 1.0f));
+    out.cfg.moe.expert_weights_scale = (std::isfinite(rsf) && rsf > 0.0f) ? rsf : 1.0f;
+    if (const int ng = get_int("n_group", 0); ng > 1) {
+        out.cfg.moe.expert_groups = ng;
+        out.cfg.moe.expert_groups_used = get_int("topk_group", ng);
+    }
     out.cfg.moe.gpu_resident_experts = out.cfg.moe.num_experts;
     out.cfg.moe.rms_norm_eps = out.cfg.dense.rms_norm_eps;
 
@@ -2475,16 +2725,39 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     for (int i = 0; i < num_layers; ++i) {
         std::string pfx = base + "layers." + std::to_string(i) + ".";
         LoadedLayerRaw& L = out.layers[static_cast<size_t>(i)];
+        L.geglu = geglu_act;
+        L.attention_scale = query_pre_attn_scale;
+        const bool layer_is_swa = i < static_cast<int>(layer_types.size())
+            ? (layer_types[static_cast<size_t>(i)] == "sliding_attention")
+            : (global_sliding_window > 0);
+        L.sliding_window = layer_is_swa ? global_sliding_window : 0;
+        if (layer_is_swa && swa_rope_theta != out.cfg.dense.rope_theta) L.rope_theta = swa_rope_theta;
+
         const bool recurrent = sf.find_tensor(pfx + "linear_attn.conv1d.weight") != nullptr;
-        const auto load_norm = [&](const std::string& name) {
-            const auto key = pfx + name;
-            return to_f32_host(recurrent ? req(key) : req(key, {H}));
-        };
-        L.attn_norm = load_norm("input_layernorm.weight");
-        L.mlp_norm = load_norm("post_attention_layernorm.weight");
-        const auto* router = sf.find_tensor(pfx + "mlp.gate.weight");
+        const bool layer_mla = sf.find_tensor(pfx + "self_attn.kv_a_proj_with_mqa.weight") != nullptr;
+        L.attn_norm = load_st_norm(pfx + "input_layernorm.weight", recurrent ? 0 : H, unit_offset_norms);
+        if (sf.find_tensor(pfx + "pre_feedforward_layernorm.weight")) {
+            // Gemma 2/3/4 4-norm block
+            L.attn_post_norm = load_st_norm(pfx + "post_attention_layernorm.weight", H, unit_offset_norms);
+            L.mlp_norm = load_st_norm(pfx + "pre_feedforward_layernorm.weight", H, unit_offset_norms);
+            if (sf.find_tensor(pfx + "post_feedforward_layernorm.weight"))
+                L.ffn_post_norm = load_st_norm(pfx + "post_feedforward_layernorm.weight", H, unit_offset_norms);
+        } else if (sf.find_tensor(pfx + "post_self_attn_layernorm.weight")) {
+            // GLM-4 4-norm block
+            L.attn_post_norm = load_st_norm(pfx + "post_self_attn_layernorm.weight", H, false);
+            L.mlp_norm = load_st_norm(pfx + "post_attention_layernorm.weight", H, false);
+            if (sf.find_tensor(pfx + "post_mlp_layernorm.weight"))
+                L.ffn_post_norm = load_st_norm(pfx + "post_mlp_layernorm.weight", H, false);
+        } else {
+            L.mlp_norm = load_st_norm(pfx + "post_attention_layernorm.weight", recurrent ? 0 : H, unit_offset_norms);
+        }
+
+        const auto* mlp_router = sf.find_tensor(pfx + "mlp.gate.weight");
+        const auto* bsm_router = sf.find_tensor(pfx + "block_sparse_moe.gate.weight");
+        const auto* router = mlp_router ? mlp_router : bsm_router;
+        const bool is_bsm = !mlp_router && bsm_router != nullptr;
+
         if (recurrent) {
-            if (router) throw std::runtime_error("Unsupported Safetensors GDN with routed FFN: " + pfx);
             L.kind = 1;
             saw_gdn = true;
             L.qkv_proj = req(pfx + "linear_attn.in_proj_qkv.weight");
@@ -2499,35 +2772,66 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             L.dt_bias = to_f32_host(req(pfx + "linear_attn.dt_bias"));
             L.gdn_norm_w = to_f32_host(req(pfx + "linear_attn.norm.weight"));
             L.o_proj = req(pfx + "linear_attn.out_proj.weight");
+        } else if (layer_mla) {
+            L.kind = 0;
+            const int nope = hd - mla.rope_dims;
+            if (mla.query_rank > 0) {
+                L.mla_q_a = req(pfx + "self_attn.q_a_proj.weight", {mla.query_rank, H});
+                L.mla_q_a_norm = to_f32_host(req(pfx + "self_attn.q_a_layernorm.weight", {mla.query_rank}));
+                L.q_proj = req(pfx + "self_attn.q_b_proj.weight", {nq * hd, mla.query_rank});
+            } else {
+                L.q_proj = req(pfx + "self_attn.q_proj.weight", {nq * hd, H});
+            }
+            L.mla_kv_a = req(pfx + "self_attn.kv_a_proj_with_mqa.weight", {mla.latent_width(), H});
+            L.mla_kv_a_norm = to_f32_host(req(pfx + "self_attn.kv_a_layernorm.weight", {mla.latent_rank}));
+            L.mla_kv_b = req(pfx + "self_attn.kv_b_proj.weight", {nq * (nope + mla.value_dim), mla.latent_rank});
+            L.o_proj = req(pfx + "self_attn.o_proj.weight", {H, nq * mla.value_dim});
         } else {
             L.kind = 0;
-            L.q_proj = req(pfx + "self_attn.q_proj.weight", {nq * hd, H});
-            L.k_proj = req(pfx + "self_attn.k_proj.weight", {nkv * hd, H});
-            L.v_proj = req(pfx + "self_attn.v_proj.weight", {nkv * hd, H});
-            if (L.q_proj.desc.dtype != L.k_proj.desc.dtype || L.q_proj.desc.dtype != L.v_proj.desc.dtype) {
-                L.q_proj = to_f32_host(L.q_proj);
-                L.k_proj = to_f32_host(L.k_proj);
-                L.v_proj = to_f32_host(L.v_proj);
+            const int q_dim = nq * hd;
+            const int kv_dim = nkv * hd;
+            if (has_weight(pfx + "self_attn.qkv_proj.weight")) {
+                L.qkv_proj = req(pfx + "self_attn.qkv_proj.weight", {q_dim + 2 * kv_dim, H});
+                L.q_proj = L.qkv_proj.slice_dim0(0, q_dim);
+                L.k_proj = L.qkv_proj.slice_dim0(q_dim, kv_dim);
+                L.v_proj = L.qkv_proj.slice_dim0(q_dim + kv_dim, kv_dim);
+            } else {
+                const auto* q_entry = sf.find_tensor(pfx + "self_attn.q_proj.weight");
+                if (!q_entry) q_entry = sf.find_tensor(pfx + "self_attn.q_proj.weight_packed");
+                L.gated_q_attn = q_entry && !q_entry->shape.empty() && q_entry->shape[0] == static_cast<int64_t>(2 * q_dim);
+                if (L.gated_q_attn) out.cfg.dense.gated_q_attn = true;
+                L.q_proj = req(pfx + "self_attn.q_proj.weight", {L.gated_q_attn ? 2 * q_dim : q_dim, H});
+                L.k_proj = req(pfx + "self_attn.k_proj.weight", {kv_dim, H});
+                L.v_proj = req(pfx + "self_attn.v_proj.weight", {kv_dim, H});
+                if (L.q_proj.desc.dtype != L.k_proj.desc.dtype || L.q_proj.desc.dtype != L.v_proj.desc.dtype) {
+                    L.q_proj = to_f32_host(L.q_proj);
+                    L.k_proj = to_f32_host(L.k_proj);
+                    L.v_proj = to_f32_host(L.v_proj);
+                }
             }
-            const auto optional_vector = [&](const char* name, int width) {
+            const auto optional_vector = [&](const char* name, int width, bool apply_offset = false) {
                 const auto key = pfx + name;
-                return has_weight(key) ? to_f32_host(req(key, {width})) : HostTensor{};
+                return has_weight(key) ? load_st_norm(key, width, apply_offset) : HostTensor{};
             };
-            L.q_bias = optional_vector("self_attn.q_proj.bias", nq * hd);
-            L.k_bias = optional_vector("self_attn.k_proj.bias", nkv * hd);
-            L.v_bias = optional_vector("self_attn.v_proj.bias", nkv * hd);
-            L.q_norm = optional_vector("self_attn.q_norm.weight", hd);
-            L.k_norm = optional_vector("self_attn.k_norm.weight", hd);
+            L.q_bias = optional_vector("self_attn.q_proj.bias", L.gated_q_attn ? 2 * q_dim : q_dim);
+            L.k_bias = optional_vector("self_attn.k_proj.bias", kv_dim);
+            L.v_bias = optional_vector("self_attn.v_proj.bias", kv_dim);
+            L.q_norm = optional_vector("self_attn.q_norm.weight", hd, unit_offset_norms);
+            L.k_norm = optional_vector("self_attn.k_norm.weight", hd, unit_offset_norms);
             if (L.q_norm.bytes().empty() != L.k_norm.bytes().empty())
                 throw std::runtime_error("Incomplete Safetensors Q/K normalization: " + pfx);
             out.cfg.dense.qk_norm |= !L.q_norm.bytes().empty();
-            L.o_proj = req(pfx + "self_attn.o_proj.weight", {H, nq * hd});
+            L.o_proj = req(pfx + "self_attn.o_proj.weight", {H, q_dim});
         }
 
         if (router) {
-            if (model_type != "qwen2_moe" && model_type != "qwen3_moe" && model_type != "qwen4_moe")
+            const bool supported_moe = norm_arch == "qwen2moe" || norm_arch == "qwen3moe" ||
+                                       norm_arch == "qwen35moe" || norm_arch == "qwen4exp" ||
+                                       norm_arch == "mixtral" || norm_arch == "deepseek2";
+            if (!supported_moe)
                 throw std::runtime_error("Unsupported Safetensors MoE model_type: " + model_type);
-            if (has_weight(pfx + "mlp.gate.bias"))
+            const std::string moe_pfx = is_bsm ? (pfx + "block_sparse_moe.") : (pfx + "mlp.");
+            if (has_weight(moe_pfx + "gate.bias"))
                 throw std::runtime_error("Unsupported Safetensors expert router bias: " + pfx);
             saw_moe = true;
             const auto experts = router->shape[0];
@@ -2536,22 +2840,25 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                 out.cfg.moe.top_k <= 0 || out.cfg.moe.top_k > experts)
                 throw std::runtime_error("Invalid Safetensors MoE router geometry: " + pfx);
             const int E = static_cast<int>(experts);
-            auto router_t = req(pfx + "mlp.gate.weight", {E, H});
+            auto router_t = req(moe_pfx + "gate.weight", {E, H});
             L.router_w = router_t.desc.dtype == DType::BF16 ? std::move(router_t) : to_f32_host(router_t);
-            const auto packed_gate_name = pfx + "mlp.experts.gate_up_proj";
-            const auto packed_down_name = pfx + "mlp.experts.down_proj";
+            if (has_weight(moe_pfx + "gate.e_score_correction_bias"))
+                L.router_bias = to_f32_host(req(moe_pfx + "gate.e_score_correction_bias", {E}));
+            const auto packed_gate_name = moe_pfx + "experts.gate_up_proj";
+            const auto packed_down_name = moe_pfx + "experts.down_proj";
             const auto* packed_gate = sf.find_tensor(packed_gate_name);
             const bool packed_down = sf.find_tensor(packed_down_name) != nullptr;
             if ((packed_gate != nullptr) != packed_down)
                 throw std::runtime_error("Incomplete packed Safetensors expert weights: " + pfx);
             if (!packed_gate && experts > static_cast<int64_t>(sf.size()) / 3)
                 throw std::runtime_error("Incomplete Safetensors expert weights: " + pfx);
+            const bool mixtral_names = !packed_gate && sf.find_tensor(moe_pfx + "experts.0.w1.weight") != nullptr;
             int64_t inferred_width = 0;
             if (packed_gate) {
                 if (packed_gate->shape.size() == 3 && packed_gate->shape[1] % 2 == 0)
                     inferred_width = packed_gate->shape[1] / 2;
             } else {
-                const auto first_gate_name = pfx + "mlp.experts.0.gate_proj.weight";
+                const auto first_gate_name = moe_pfx + (mixtral_names ? "experts.0.w1.weight" : "experts.0.gate_proj.weight");
                 const auto* first_gate = sf.find_tensor(first_gate_name);
                 if (!first_gate) first_gate = sf.find_tensor(first_gate_name + "_packed");
                 if (first_gate) inferred_width = first_gate->shape[0];
@@ -2567,13 +2874,13 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             if (packed_gate) {
                 L.experts_gate_up = req(packed_gate_name, {E, 2 * inter_e, H});
                 L.experts_down = req(packed_down_name, {E, H, inter_e});
-            } else if (!map_experts || !map_safetensors_experts(sf, pfx + "mlp.experts.", E, H, inter_e, L, workers)) {
+            } else if (mixtral_names || !map_experts || !map_safetensors_experts(sf, moe_pfx + "experts.", E, H, inter_e, L, workers)) {
                 std::vector<HostTensor> gates, ups, downs;
                 for (int e = 0; e < E; ++e) {
-                    const auto ep = pfx + "mlp.experts." + std::to_string(e) + ".";
-                    gates.push_back(req(ep + "gate_proj.weight", {inter_e, H}));
-                    ups.push_back(req(ep + "up_proj.weight", {inter_e, H}));
-                    downs.push_back(req(ep + "down_proj.weight", {H, inter_e}));
+                    const auto ep = moe_pfx + "experts." + std::to_string(e) + ".";
+                    gates.push_back(req(ep + (mixtral_names ? "w1.weight" : "gate_proj.weight"), {inter_e, H}));
+                    ups.push_back(req(ep + (mixtral_names ? "w3.weight" : "up_proj.weight"), {inter_e, H}));
+                    downs.push_back(req(ep + (mixtral_names ? "w2.weight" : "down_proj.weight"), {H, inter_e}));
                 }
                 const auto expert_tensor = [&](std::vector<HostTensor> weights, int64_t rows, int64_t cols) {
                     auto result = combine(std::move(weights));
@@ -2596,25 +2903,36 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                 }
                 L.experts_down = expert_tensor(std::move(downs), H, inter_e);
             }
-            const auto shared_gate_key = pfx + "mlp.shared_expert.gate_proj.weight";
-            const auto* shared_gate = sf.find_tensor(shared_gate_key);
-            if (!shared_gate) shared_gate = sf.find_tensor(shared_gate_key + "_packed");
-            if (!shared_gate && model_type == "qwen2_moe")
+            const auto shared_pfx = sf.find_tensor(pfx + "mlp.shared_expert.gate_proj.weight") ||
+                                    sf.find_tensor(pfx + "mlp.shared_expert.gate_proj.weight_packed")
+                ? (pfx + "mlp.shared_expert.")
+                : (sf.find_tensor(pfx + "mlp.shared_experts.gate_proj.weight") ||
+                   sf.find_tensor(pfx + "mlp.shared_experts.gate_proj.weight_packed")
+                    ? (pfx + "mlp.shared_experts.")
+                    : std::string{});
+            if (shared_pfx.empty() && norm_arch == "qwen2moe")
                 throw std::runtime_error("Safetensors Qwen2 MoE requires the shared expert: " + pfx);
-            if (shared_gate) {
+            if (!shared_pfx.empty()) {
+                const auto shared_gate_key = shared_pfx + "gate_proj.weight";
+                const auto* shared_gate = sf.find_tensor(shared_gate_key);
+                if (!shared_gate) shared_gate = sf.find_tensor(shared_gate_key + "_packed");
                 const auto width = shared_gate->shape[0];
-                if (width <= 0 || width > INT_MAX / 2 ||
-                    width != get_int("shared_expert_intermediate_size", static_cast<int>(width)))
+                const int expected_sh = get_int("shared_expert_intermediate_size", static_cast<int>(width));
+                if (width <= 0 || width > INT_MAX / 2 || (shared_pfx.ends_with("shared_expert.") && width != expected_sh))
                     throw std::runtime_error("Invalid Safetensors shared expert geometry: " + pfx);
                 L.has_shared = true;
                 out.cfg.moe.has_shared_expert = true;
                 L.shared_gate_up = combine({
                     req(shared_gate_key, {width, H}),
-                    req(pfx + "mlp.shared_expert.up_proj.weight", {width, H})});
-                L.shared_down = req(pfx + "mlp.shared_expert.down_proj.weight", {H, width});
+                    req(shared_pfx + "up_proj.weight", {width, H})});
+                L.shared_down = req(shared_pfx + "down_proj.weight", {H, width});
                 out.cfg.moe.shared_intermediate_size = static_cast<int>(L.shared_down.desc.shape[1]);
-                L.shared_gate = to_f32_host(req(pfx + "mlp.shared_expert_gate.weight", {1, H}));
+                if (has_weight(pfx + "mlp.shared_expert_gate.weight"))
+                    L.shared_gate = to_f32_host(req(pfx + "mlp.shared_expert_gate.weight", {1, H}));
             }
+        } else if (has_weight(pfx + "mlp.gate_up_proj.weight")) {
+            L.gate_up = req(pfx + "mlp.gate_up_proj.weight", {2 * inter, H});
+            L.down = req(pfx + "mlp.down_proj.weight", {H, inter});
         } else {
             L.gate_up = combine({req(pfx + "mlp.gate_proj.weight", {inter, H}), req(pfx + "mlp.up_proj.weight", {inter, H})});
             L.down = req(pfx + "mlp.down_proj.weight", {H, inter});

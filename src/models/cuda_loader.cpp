@@ -1044,7 +1044,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             if (lr.rotary_dims > 0) L.cfg.partial_rotary_factor = static_cast<float>(lr.rotary_dims) / L.cfg.head_dim;
             if (!lr.down.bytes().empty() && lr.down.desc.ndim == 2)
                 L.cfg.intermediate_size = static_cast<int>(lr.down.desc.shape[1]);
-            if (L.sliding_window == 0) L.rope_factors = rope_factors;
+            if (L.sliding_window == 0 || L.cfg.rope_theta == cfg_out.dense.rope_theta) L.rope_factors = rope_factors;
             if (!lr.attn_norm.bytes().empty()) L.attn_norm_w = upload_cuda_weight(ctx, arena, lr.attn_norm);
             if (!lr.attn_post_norm.bytes().empty()) L.attn_post_norm_w = upload_cuda_weight(ctx, arena, lr.attn_post_norm);
             if (!lr.ffn_post_norm.bytes().empty()) L.ffn_post_norm_w = upload_cuda_weight(ctx, arena, lr.ffn_post_norm);

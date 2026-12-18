@@ -792,7 +792,14 @@ void test_safetensors_moe_attention() {
     write_config("unknown_moe");
     expect_reject("Unsupported Safetensors MoE model_type");
     write_config("qwen3_moe", R"(,"sliding_window":16)");
-    expect_reject("sliding-window attention");
+    {
+        model_io::LoadedModelRaw swa;
+        if (!model_io::parse_safetensors_model_raw(path, 32, swa, &error) || swa.layers.empty() ||
+            swa.layers.front().sliding_window != 16)
+            throw std::runtime_error("Safetensors sliding_window should propagate to layers: " + error);
+    }
+    write_config("qwen3_moe", R"(,"sliding_window":-4)");
+    expect_reject("sliding_window");
     write_config("qwen3_moe", R"(,"partial_rotary_factor":2)");
     expect_reject("Invalid attention RoPE geometry");
     write_config("qwen3_moe", R"(,"partial_rotary_factor":0.01)");

@@ -653,7 +653,7 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
             L.ple_post_norm = upload_f32(lr.ple_post_norm);
             L.dense_post_norm = upload_f32(lr.dense_post_norm);
             L.routed_post_norm = upload_f32(lr.routed_post_norm);
-            if (!L.sliding_window) L.rope_factors = rope_factors;
+            if (!L.sliding_window || L.cfg.rope_theta == cfg.dense.rope_theta) L.rope_factors = rope_factors;
             if (lr.kv_source_layer >= 0) {
                 const auto source = static_cast<size_t>(lr.kv_source_layer);
                 if (source >= layer_indices_.size() || layer_kinds_[source] != 0)
