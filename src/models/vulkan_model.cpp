@@ -299,10 +299,10 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     int pos = start_pos + cached + prefilled;
     int gen_count = 0;
     int decode_steps = 0;
-    bool in_thought = !json && options.open_thought && options.thinking_budget > 0 && options.think_close_id >= 0;
+    bool in_thought = options.open_thought && options.think_close_id >= 0 && (json || options.thinking_budget > 0);
     int thinking_tokens = 0;
     const auto should_force_think_close = [&] {
-        return in_thought && thinking_tokens >= options.thinking_budget;
+        return in_thought && options.thinking_budget > 0 && thinking_tokens >= options.thinking_budget;
     };
     bool cancelled = cached + prefilled < prompt_len || cancel();
     if (!cancelled && options.on_prefill) cancelled = !options.on_prefill(prompt_len, cached);
@@ -311,7 +311,9 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
     const auto emit = [&](int32_t id) {
         cancelled = cancel();
         if (cancelled) return false;
-        if (json && !json->accept(grammar, id)) throw std::logic_error("Sampled a token outside the JSON grammar");
+        const bool was_in_thought = in_thought;
+        if (json && !was_in_thought && !json->accept(grammar, id))
+            throw std::logic_error("Sampled a token outside the JSON grammar");
         tokens.push_back(id);
         ++gen_count;
         if (in_thought) {
@@ -322,10 +324,10 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         const bool callback_stop = !eos && options.on_token && !options.on_token(id);
         cancelled = cancel();
         return !eos && !callback_stop && !cancelled && remaining() &&
-            (!json || (!grammar.sealed() && !json->is_end(id)));
+            (!json || was_in_thought || (!grammar.sealed() && !json->is_end(id)));
     };
     const auto choose = [&](std::span<float> row, const Sampler::Distribution* q, int32_t proposal) {
-        if (json) json->mask(row, grammar, remaining());
+        if (json && !in_thought) json->mask(row, grammar, remaining());
         if (!stochastic && options.sampling.presence_penalty == 0.f) return Sampler::argmax(row.data(), cfg.vocab_size);
         if (!q) return Sampler::sample(row.data(), cfg.vocab_size, tokens, options.sampling, rng);
         const auto p = Sampler::distribution(row.data(), cfg.vocab_size, tokens, options.sampling);
@@ -370,7 +372,8 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
         }
         const int start = pos;
         int limit = std::min(remaining() - 1, batch_limit - 1);
-        if (in_thought) limit = std::min(limit, std::max(0, options.thinking_budget - thinking_tokens - 1));
+        if (in_thought && options.thinking_budget > 0)
+            limit = std::min(limit, std::max(0, options.thinking_budget - thinking_tokens - 1));
         if (auto_depth) limit = controller.choose_depth(limit, std::max(0, start - mtp_pos));
         std::vector<int32_t> input{tokens.back()};
         std::vector<Sampler::Distribution> draft_probs;
@@ -508,7 +511,8 @@ std::vector<int32_t> VulkanExecutor::generate_vulkan(VkContext& ctx, const std::
             auto row_history = tokens;
             for (int i = 0; i <= proposed; ++i) {
                 const bool bonus = i == proposed;
-                if (bonus && in_thought && (thinking_tokens + proposed) >= options.thinking_budget) {
+                if (bonus && in_thought && options.thinking_budget > 0 &&
+                    (thinking_tokens + proposed) >= options.thinking_budget) {
                     target_dists.push_back({{1.0, options.think_close_id}});
                 } else {
                     const auto row_span = std::span(logits).subspan(static_cast<size_t>(i) * cfg.vocab_size, cfg.vocab_size);

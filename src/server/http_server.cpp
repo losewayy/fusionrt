@@ -478,7 +478,7 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
         generation.thinking_budget = rendered.thinking_budget;
         auto task = generate(backend, tokenizer, prompt, generation, limit,
             [&](const std::string& text) {
-                if (constraint) response.text(text);
+                if (constraint && !rendered.open_thought) response.text(text);
                 else parser.push(text);
                 return response.connected();
             }, constraint, embeds, speculation, cancelled, completion, turn, [&](int input_tokens, int cached_tokens) {
@@ -486,7 +486,7 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
                 else response.set_input_usage(input_tokens, cached_tokens);
                 return response.connected();
             }, system_prefix_tokens, rendered.open_thought, rendered.think_close_id,
-            [&] { return !constraint && parser.in_thought(); }, sse_keepalive, watchdog);
+            [&] { return (!constraint || rendered.open_thought) && parser.in_thought(); }, sse_keepalive, watchdog);
         for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
         if (!response.connected() || completion.finish == agent::Finish::cancelled) co_return;
         // Reasoning close recovery: if the model emitted EOS inside an unclosed
@@ -600,6 +600,38 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
     auto reasoning = agent::reasoning_capabilities(tokenizer);
     if (backend.diffusion_block) reasoning["supports_budget"] = false;
     std::map<JsonRoot, JsonConstraint> json_constraints;
+    // Preserve KV prefix cache when Agent clients shuffle identical tool definitions across turns.
+    std::mutex tool_order_mutex;
+    std::list<std::pair<std::vector<std::string>, std::vector<std::string>>> tool_order_lru;
+    auto stabilize_tools = [&](std::vector<agent::ToolDef>& tools) {
+        if (tools.size() < 2) return;
+        std::vector<std::string> sorted_names;
+        sorted_names.reserve(tools.size());
+        for (const auto& t : tools) sorted_names.push_back(t.name);
+        std::sort(sorted_names.begin(), sorted_names.end());
+        std::lock_guard lock(tool_order_mutex);
+        for (auto it = tool_order_lru.begin(); it != tool_order_lru.end(); ++it) {
+            if (it->first == sorted_names) {
+                const auto canonical = it->second;
+                tool_order_lru.splice(tool_order_lru.begin(), tool_order_lru, it);
+                std::vector<agent::ToolDef> reordered;
+                reordered.reserve(tools.size());
+                for (const auto& name : canonical) {
+                    auto found = std::find_if(tools.begin(), tools.end(), [&](const agent::ToolDef& t) {
+                        return t.name == name;
+                    });
+                    if (found != tools.end()) reordered.push_back(std::move(*found));
+                }
+                if (reordered.size() == tools.size()) tools = std::move(reordered);
+                return;
+            }
+        }
+        std::vector<std::string> order;
+        order.reserve(tools.size());
+        for (const auto& t : tools) order.push_back(t.name);
+        tool_order_lru.emplace_front(std::move(sorted_names), std::move(order));
+        if (tool_order_lru.size() > 64) tool_order_lru.pop_back();
+    };
     std::mutex health_mutex;
     JsonObject snapshot;
     auto refresh_health = [&] {
@@ -640,7 +672,8 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         const auto active_spec = backend.active_speculation ? backend.active_speculation() : speculation;
         if (protocol) {
             auto input = agent::parse_request(obj, *protocol, vision);
-            const auto rendered = agent::render_prompt(input, tokenizer, preset_images);
+            stabilize_tools(input.tools);
+            const auto rendered = agent::render_prompt(input, tokenizer, preset_images, &backend.behavior);
             agent::apply_sampling_defaults(input.generation.sampling, obj, rendered, tokenizer.sampling_defaults(),
                                            &backend.behavior);
             parsed = JsonValue{};

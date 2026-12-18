@@ -574,20 +574,30 @@ JsonObject build_jinja_context(const AgentRequest& req, const BpeTokenizer& toke
     else if (req.generation.thinking_mode == ThinkingMode::enabled) ctx["enable_thinking"] = true;
     else if (prompt.thinking_enabled) ctx["enable_thinking"] = true;
     if (!req.generation.reasoning_effort.empty()) ctx["reasoning_effort"] = req.generation.reasoning_effort;
+    if (req.generation.preserve_thinking.has_value()) {
+        ctx["preserve_thinking"] = *req.generation.preserve_thinking;
+        ctx["preserve_reasoning"] = *req.generation.preserve_thinking;
+        ctx["clear_thinking"] = !*req.generation.preserve_thinking;
+    }
+    for (const auto& [k, v] : req.generation.extra_template_kwargs) {
+        if (!ctx.contains(k)) ctx[k] = v;
+    }
     return ctx;
 }
 
-std::string qwen4_assistant(const Message& msg) {
+std::string qwen4_assistant(const Message& msg, bool strip_thought) {
     std::string thought, content, calls;
     for (const auto& block : msg.content) {
-        if (const auto* t = std::get_if<Thought>(&block)) thought += t->text;
+        if (const auto* t = std::get_if<Thought>(&block)) {
+            if (!strip_thought) thought += t->text;
+        }
         else if (const auto* text = std::get_if<std::string>(&block)) content += *text;
         else if (const auto* call = std::get_if<ToolCall>(&block))
             calls += dump_call(*call, ToolSyntax::tagged_xml, true);
         else throw std::invalid_argument("Invalid Qwen4 assistant block");
     }
     const auto answer = trim(content);
-    if (answer.starts_with(think_open) && answer.find(think_close) != answer.npos)
+    if (!strip_thought && answer.starts_with(think_open) && answer.find(think_close) != answer.npos)
         return std::string(answer) + calls;
     std::string body(trim(thought));
     if (!is_wrapped_think(body)) body = "<think>" + body + "</think>";
@@ -631,12 +641,13 @@ std::vector<const ToolResult*> qwen4_results(const AgentRequest& req) {
 }  // namespace
 
 AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer,
-                           std::span<const Image> preset_images) {
+                           std::span<const Image> preset_images,
+                           const ServeBehaviorDefaults* server_defaults) {
     const auto format = tokenizer.chat_format();
     const bool llama = format == ChatFormat::llama;
     std::vector<ChatMessage> messages;
     AgentPrompt prompt;
-    const auto reasoning = prepare_reasoning(req, tokenizer, prompt);
+    const auto reasoning = prepare_reasoning(req, tokenizer, prompt, server_defaults);
     const bool qwen4 = prompt.reasoning_template == ReasoningTemplate::qwen4;
     const bool qwen38 = prompt.reasoning_template == ReasoningTemplate::qwen38;
     const bool gemma = prompt.reasoning_template == ReasoningTemplate::gemma4 ||
@@ -697,8 +708,16 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
     const auto ordered_results = qwen4 ? qwen4_results(req) : std::vector<const ToolResult*>{};
     size_t result_index = 0;
     bool last_was_result = false;
+    const bool strip_old_thoughts = req.generation.preserve_thinking.has_value() && !*req.generation.preserve_thinking;
+    size_t last_user_idx = 0;
+    if (strip_old_thoughts) {
+        for (size_t i = req.messages.size(); i > 0; --i) {
+            if (req.messages[i - 1].role == Role::user) { last_user_idx = i - 1; break; }
+        }
+    }
     for (size_t msg_idx = 0; msg_idx < req.messages.size(); ++msg_idx) {
         const auto& msg = req.messages[msg_idx];
+        const bool strip_this_thought = strip_old_thoughts && msg.role == Role::assistant && msg_idx < last_user_idx;
         if (msg.role == Role::system) {
             // Qwen4's native effort/tools turn precedes the caller's system turns.
             // For other templates, leading system turns were merged above while
@@ -712,13 +731,13 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
             continue;
         }
         if (qwen4 && msg.role == Role::assistant) {
-            messages.push_back({"assistant", qwen4_assistant(msg)});
+            messages.push_back({"assistant", qwen4_assistant(msg, strip_this_thought)});
             continue;
         }
         std::string content;
         std::vector<size_t> image_offsets;
         bool pending = false;
-        const bool skip_thought = msg.role == Role::assistant && has_inline_think(msg, gemma);
+        const bool skip_thought = strip_this_thought || (msg.role == Role::assistant && has_inline_think(msg, gemma));
         bool rendered_thought = skip_thought;
         auto add_image = [&](const Image& image) {
             image_offsets.push_back(content.size());

@@ -286,11 +286,16 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     if (!greedy) rng.seed(options.sampling.seed);
     std::mt19937_64 draft_rng(options.sampling.seed ^ UINT64_C(0x9e3779b97f4a7c15));
     auto grammar = json ? json->initial_state() : JsonGrammarState{};
+    bool in_thought = options.open_thought && options.think_close_id >= 0 && (json || options.thinking_budget > 0);
+    int thinking_tokens = 0;
+    const auto should_force_think_close = [&] {
+        return in_thought && options.thinking_budget > 0 && thinking_tokens >= options.thinking_budget;
+    };
     OpTrace prefill_profile;
     if (options.op_trace) prefill_profile.mode = "prefill";
 
     auto sample_cpu = [&](float* row, int remaining) {
-        if (json) json->mask({row, static_cast<size_t>(cfg_.vocab_size)}, grammar, remaining);
+        if (json && !in_thought) json->mask({row, static_cast<size_t>(cfg_.vocab_size)}, grammar, remaining);
         return Sampler::sample(row, cfg_.vocab_size, tokens, options.sampling, rng);
     };
 
@@ -363,11 +368,6 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     int spec_proposed = 0, spec_accepted = 0, speculative_verifications = 0;
     int sam_verify_graph_steps = 0;
     GenerationStats mtp_stats;
-    bool in_thought = !json && options.open_thought && options.thinking_budget > 0 && options.think_close_id >= 0;
-    int thinking_tokens = 0;
-    const auto should_force_think_close = [&] {
-        return in_thought && thinking_tokens >= options.thinking_budget;
-    };
     auto request = executor_->begin_decode(use_fused, options.op_trace, max_new_tokens > 1, rope_offset, kv_end,
                                             modes == 0 && embeds.empty() && !options.layer_trace);
     if (options.op_trace && max_new_tokens > 1) options.op_trace->mode = "decode";
@@ -383,11 +383,13 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         tokens.push_back(token);
         presence_mask.mark(ctx, token);
         ++gen_count;
+        const bool was_in_thought = in_thought;
         if (in_thought) {
             if (token == options.think_close_id) in_thought = false;
             else ++thinking_tokens;
         }
-        if (json && !json->accept(grammar, token)) throw std::logic_error("Sampled a token outside the JSON grammar");
+        if (json && !was_in_thought && !json->accept(grammar, token))
+            throw std::logic_error("Sampled a token outside the JSON grammar");
         if (stop_eos_id >= 0 && token == stop_eos_id) return false;
         if (options.on_token) {
             if (stats) {
@@ -398,7 +400,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             }
             if (!options.on_token(token)) return false;
         }
-        return gen_count < max_new_tokens && !(json && (grammar.sealed() || json->is_end(token)));
+        return gen_count < max_new_tokens && !(json && !was_in_thought && (grammar.sealed() || json->is_end(token)));
     };
     auto td0 = std::chrono::high_resolution_clock::now();
     const bool device_ar = greedy && use_graph && executor_->can_use_cuda_graph() && !options.on_token && !options.cancel &&
@@ -566,7 +568,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             const int start = pos;
             int limit = std::min({remaining - 1, batch_limit - 1, (draft || native_mtp || provider) ? draft_cap :
                                   sam ? options.spec_ngram : 0});
-            if (in_thought) limit = std::min(limit, std::max(0, options.thinking_budget - thinking_tokens - 1));
+            if (in_thought && options.thinking_budget > 0)
+                limit = std::min(limit, std::max(0, options.thinking_budget - thinking_tokens - 1));
             if (auto_mtp_depth) limit = depth_controller.choose_depth(limit);
             input.assign(1, tokens.back());
             draft_probs.clear();
@@ -860,7 +863,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 if (!gpu_topk) row_history = tokens;
                 for (int i = 0; i <= proposed; ++i) {
                     const bool bonus = i == proposed;
-                    if (bonus && in_thought && (thinking_tokens + proposed) >= options.thinking_budget) {
+                    if (bonus && in_thought && options.thinking_budget > 0 &&
+                        (thinking_tokens + proposed) >= options.thinking_budget) {
                         target_dists.push_back({{1.0, options.think_close_id}});
                     } else if (gpu_topk) {
                         const auto scores = std::span<const float>(verify_topk_vals).subspan(
@@ -928,7 +932,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                                                verify_sample(p, {{1.0, proposal}}, proposal, rng);
                         }
                     }
-                } else if (json_gpu_topk) {
+                } else if (json_gpu_topk && !in_thought) {
                     const auto scores = std::span<const float>(verify_topk_vals).subspan(
                         static_cast<size_t>(i) * static_cast<size_t>(verify_k), static_cast<size_t>(verify_k));
                     const auto cand_ids = std::span<const int32_t>(verify_topk_ids).subspan(
@@ -966,7 +970,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     auto* row = rows.data() + static_cast<size_t>(i) * cfg_.vocab_size;
                     if (!stochastic || bonus) next_tok = sample_cpu(row, max_new_tokens - gen_count);
                     else {
-                        if (json) json->mask({row, static_cast<size_t>(cfg_.vocab_size)}, grammar, max_new_tokens - gen_count);
+                        if (json && !in_thought) json->mask({row, static_cast<size_t>(cfg_.vocab_size)}, grammar, max_new_tokens - gen_count);
                         const auto p = Sampler::distribution(row, cfg_.vocab_size, tokens, options.sampling);
                         const auto proposal = input[i + 1];
                         next_tok = (i < static_cast<int>(draft_probs.size())) ? verify_sample(p, draft_probs[i], proposal, rng) :

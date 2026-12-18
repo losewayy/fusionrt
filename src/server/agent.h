@@ -60,6 +60,8 @@ struct GenerationParams {
     ThinkingMode thinking_mode = ThinkingMode::auto_default;
     int thinking_budget = 0;  // Explicit token cap only. An effort never implies a token count.
     std::string reasoning_effort;  // Original spelling; resolved after selecting the chat template.
+    std::optional<bool> preserve_thinking;  // nullopt = keep history thoughts (KV-cache friendly); false = strip pre-last-user thoughts.
+    JsonObject extra_template_kwargs;
 };
 
 struct AgentRequest {
@@ -115,7 +117,8 @@ int generation_limit(const GenerationParams& params, int context, size_t prompt_
 AgentRequest parse_request(const JsonObject& obj, Protocol protocol, bool allow_images = false);
 JsonObject reasoning_capabilities(const BpeTokenizer& tokenizer);
 AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer,
-                           std::span<const Image> preset_images = {});
+                           std::span<const Image> preset_images = {},
+                           const ServeBehaviorDefaults* server_defaults = nullptr);
 
 class ToolParser {
 public:

@@ -198,8 +198,25 @@ void chat_messages(AgentRequest& req, const JsonValue& input, ImageBudget& budge
         }
         const auto& content = field(o, "content");
         if (msg.role == Role::tool) {
-            msg.content.emplace_back(ToolResult{identifier(o, "tool_call_id"), optional_string(o, "name"),
-                                                text_content(content)});
+            ToolResult result{identifier(o, "tool_call_id"), optional_string(o, "name"), {}};
+            if (content.is_string()) {
+                result.content = content.as_string();
+            } else if (!content.is_null()) {
+                for (const auto& entry : array(content, "content")) {
+                    const auto& block = object(entry, "content block");
+                    const auto type = identifier(block, "type");
+                    if (type == "text" || type == "input_text" || type == "output_text") {
+                        result.content += string(field(block, "text"), "text");
+                    } else if (type == "image_url") {
+                        budget.check(Role::user);
+                        const auto& image = object(field(block, "image_url"), "image_url");
+                        result.images.push_back({result.content.size(), budget.decode(image, "url", true)});
+                    } else {
+                        throw std::invalid_argument("Unsupported tool content block: " + type);
+                    }
+                }
+            }
+            msg.content.emplace_back(std::move(result));
         } else if (!content.is_null() || msg.role != Role::assistant) {
             openai_content(msg, content, Protocol::chat, budget);
         }
@@ -284,6 +301,9 @@ void anthropic_messages(AgentRequest& req, const JsonValue& input, ImageBudget& 
                     append_thought(msg, string(field(b, "thinking"), "thinking"));
                     continue;
                 }
+                if (type == "redacted_thinking" && msg.role == Role::assistant) {
+                    continue;
+                }
                 if (type == "text") {
                     msg.content.emplace_back(string(field(b, "text"), "text"));
                 } else if (type == "image") {
@@ -358,6 +378,10 @@ void parse_thinking_controls(const JsonObject& obj, Protocol protocol, Generatio
     const auto effort = [&](const JsonObject& options, const char* key) {
         if (field(options, key).is_null()) return;
         auto value = string(field(options, key), key);
+        std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (value == "disabled" || value == "no_think") value = "off";
         const bool off = value == "none" || value == "off";
         if (!off && value != "on" && value != "minimal" && value != "low" && value != "medium" &&
             value != "high" && value != "xhigh" && value != "max")
@@ -372,36 +396,68 @@ void parse_thinking_controls(const JsonObject& obj, Protocol protocol, Generatio
     const auto toggle = [&](const JsonObject& options, const char* key) {
         if (!field(options, key).is_null()) enabled = boolean(options, key);
     };
-
-    // The protocol's own effort spelling takes precedence over compatibility fields.
-    const auto& kwargs = field(obj, "chat_template_kwargs");
-    if (!kwargs.is_null()) {
-        const auto& kw = object(kwargs, "chat_template_kwargs");
-        effort(kw, "reasoning_effort");
-        toggle(kw, "enable_thinking");
-    }
-    effort(obj, "reasoning_effort");
-    for (const char* key : {"thinking_budget", "thinking_token_budget", "thinking_budget_tokens"})
-        budget(obj, key);
-    if (protocol == Protocol::messages) {
-        const auto& thinking = field(obj, "thinking");
-        if (!thinking.is_null()) {
-            const auto& t = object(thinking, "thinking");
-            effort(t, "effort");
+    const auto preserve = [&](const JsonObject& options) {
+        if (!field(options, "preserve_thinking").is_null())
+            params.preserve_thinking = boolean(options, "preserve_thinking");
+        if (!field(options, "preserve_reasoning").is_null())
+            params.preserve_thinking = boolean(options, "preserve_reasoning");
+        if (!field(options, "preserved_thinking").is_null())
+            params.preserve_thinking = boolean(options, "preserved_thinking");
+        if (!field(options, "clear_thinking").is_null())
+            params.preserve_thinking = !boolean(options, "clear_thinking");
+        if (!field(options, "drop_thinking").is_null())
+            params.preserve_thinking = !boolean(options, "drop_thinking");
+    };
+    const auto parse_thinking_object = [&](const JsonObject& t) {
+        effort(t, "effort");
+        const auto& type_v = field(t, "type");
+        if (!type_v.is_null()) {
             const auto type = identifier(t, "type");
             if (type == "disabled") enabled = false;
             else if (type == "enabled" || type == "adaptive") {
                 enabled = true;
                 budget(t, "budget_tokens");
             } else throw std::invalid_argument("Unsupported thinking type: " + type);
+        } else {
+            budget(t, "budget_tokens");
+            toggle(t, "enabled");
         }
+    };
+
+    // The protocol's own effort spelling takes precedence over compatibility fields.
+    const auto& kwargs = field(obj, "chat_template_kwargs");
+    if (!kwargs.is_null()) {
+        const auto& kw = object(kwargs, "chat_template_kwargs");
+        effort(kw, "thinking_effort");
+        effort(kw, "reasoning_effort");
+        toggle(kw, "enable_thinking");
+        toggle(kw, "thinking");
+        preserve(kw);
+        for (const auto& [k, v] : kw) {
+            if (k != "reasoning_effort" && k != "thinking_effort" && k != "enable_thinking" &&
+                k != "thinking" && k != "preserve_thinking" && k != "preserve_reasoning" &&
+                k != "preserved_thinking" && k != "clear_thinking" && k != "drop_thinking") {
+                params.extra_template_kwargs[k] = v;
+            }
+        }
+    }
+    preserve(obj);
+    effort(obj, "reasoning_effort");
+    for (const char* key : {"thinking_budget", "thinking_token_budget", "thinking_budget_tokens"})
+        budget(obj, key);
+    if (protocol == Protocol::messages) {
+        const auto& thinking = field(obj, "thinking");
+        if (!thinking.is_null()) parse_thinking_object(object(thinking, "thinking"));
         const auto& output = field(obj, "output_config");
         if (!output.is_null()) effort(object(output, "output_config"), "effort");
-    } else if (!field(obj, "reasoning").is_null()) {
-        const auto& reasoning = object(field(obj, "reasoning"), "reasoning");
-        effort(reasoning, "effort");
-        budget(reasoning, "budget_tokens");
-        toggle(reasoning, "enabled");
+    } else {
+        if (!field(obj, "thinking").is_null()) parse_thinking_object(object(field(obj, "thinking"), "thinking"));
+        if (!field(obj, "reasoning").is_null()) {
+            const auto& reasoning = object(field(obj, "reasoning"), "reasoning");
+            effort(reasoning, "effort");
+            budget(reasoning, "budget_tokens");
+            toggle(reasoning, "enabled");
+        }
     }
     toggle(obj, "enable_thinking");
     // A positive cap alone enables the thought. It must never silently turn

@@ -441,6 +441,69 @@ inline void test_native_reasoning() {
               unknown_tok.chat_template_source() == ChatTemplateSource::cli_file &&
               render_prompt(chat(), unknown_tok).text == "[user]Q[asst]",
               "--chat-template-file renders external Jinja template cleanly");
+
+        // 6. Extended thinking controls, preserve_thinking/clear_thinking, server defaults, redacted_thinking & protocol-aware JSON.
+        const auto ci_req = parse(R"({"messages":[{"role":"user","content":"Q"}],"reasoning_effort":"High"})");
+        check(ci_req.generation.reasoning_effort == "high" && ci_req.generation.thinking_mode == ThinkingMode::enabled,
+              "case-insensitive reasoning_effort normalization");
+        const auto nt_req = parse(R"({"messages":[{"role":"user","content":"Q"}],"chat_template_kwargs":{"thinking_effort":"no_think"}})");
+        check(nt_req.generation.reasoning_effort == "off" && nt_req.generation.thinking_mode == ThinkingMode::disabled,
+              "no_think alias and chat_template_kwargs.thinking_effort");
+        const auto chat_thinking_obj = parse(R"({"messages":[{"role":"user","content":"Q"}],"thinking":{"type":"enabled","budget_tokens":200}})");
+        check(chat_thinking_obj.generation.thinking_mode == ThinkingMode::enabled && chat_thinking_obj.generation.thinking_budget == 200,
+              "Anthropic-style thinking object accepted on OpenAI Chat");
+
+        // Server CLI reasoning default vs client override.
+        ServeBehaviorDefaults srv_think;
+        srv_think.reasoning_effort = "low";
+        const auto srv_default_prompt = render_prompt(chat(), qwen4, {}, &srv_think);
+        check(srv_default_prompt.reasoning.at("effective_effort").as_string() == "low" &&
+              srv_default_prompt.reasoning.at("source").as_string() == "server_cli",
+              "server CLI reasoning_effort applies when request omits effort");
+        const auto cli_override_prompt = render_prompt(chat("xhigh"), qwen4, {}, &srv_think);
+        check(cli_override_prompt.reasoning.at("effective_effort").as_string() == "xhigh" &&
+              cli_override_prompt.reasoning.at("source").as_string() == "effort",
+              "client reasoning_effort wins over server CLI default");
+
+        // preserve_thinking=false / clear_thinking=true strips assistant thoughts strictly before the last user message.
+        const auto clear_req = parse(R"({
+            "messages":[
+                {"role":"user","content":"U1"},
+                {"role":"assistant","reasoning_content":"OLD_THOUGHT","content":"A1"},
+                {"role":"user","content":"U2"},
+                {"role":"assistant","reasoning_content":"NEW_THOUGHT","content":"A2"}
+            ],
+            "chat_template_kwargs":{"clear_thinking":true}
+        })");
+        const auto clear_prompt = render_prompt(clear_req, qwen4);
+        check(clear_prompt.text.find("OLD_THOUGHT") == std::string::npos &&
+              clear_prompt.text.find("NEW_THOUGHT") != std::string::npos,
+              "clear_thinking=true strips pre-last-user reasoning while retaining post-last-user reasoning");
+
+        // Protocol-aware JSON thinking: DeepSeek keeps open_thought=true (think-aware JsonConstraint).
+        const auto ds_json = render_prompt(parse(R"({"messages":[{"role":"user","content":"Q"}],"response_format":{"type":"json_object"}})"), ds_tok);
+        check(ds_json.open_thought && ds_json.think_close_id >= 0,
+              "DeepSeek retains native open thought with think-aware JSON constraint");
+
+        // Anthropic redacted_thinking + OpenAI Chat array tool content accepted cleanly.
+        const auto redacted = parse(R"({
+            "messages":[
+                {"role":"user","content":"hi"},
+                {"role":"assistant","content":[{"type":"redacted_thinking","data":"abc"},{"type":"text","text":"ok"}]},
+                {"role":"user","content":"next"}
+            ]
+        })", Protocol::messages);
+        check(redacted.messages.size() == 3, "Anthropic redacted_thinking skipped cleanly without 400");
+        const auto arr_tool = parse(R"({
+            "messages":[
+                {"role":"user","content":"go"},
+                {"role":"assistant","content":null,"tool_calls":[{"type":"function","id":"t1","function":{"name":"f","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"t1","content":[{"type":"text","text":"part1"},{"type":"text","text":"part2"}]}
+            ],
+            "tools":[{"type":"function","function":{"name":"f"}}]
+        })");
+        check(std::get<ToolResult>(arr_tool.messages.back().content.front()).content == "part1part2",
+              "OpenAI Chat array tool result content concatenated cleanly");
     }
 }
 

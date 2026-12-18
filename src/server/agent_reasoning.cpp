@@ -28,6 +28,7 @@ struct Profile {
     const char* default_effort = "none";
     int32_t close_id = -1;
     std::string_view low_instruction{}, xhigh_instruction{};
+    bool can_disable_thinking = true;
 };
 
 // Qwen3.8 derivatives share the Qwen3.5 tokenizer. Use the model's literal
@@ -54,28 +55,28 @@ Profile profile(const BpeTokenizer& tokenizer) {
         const auto ds_close = tokenizer.token_id("</think>");
         if (tokenizer.token_id("<think>") >= 0 && ds_close >= 0 &&
             (tmpl.empty() || has("<think>") || has("thinking"))) {
-            return {ReasoningTemplate::deepseek, "deepseek", "on", ds_close};
+            return {ReasoningTemplate::deepseek, "deepseek", "on", ds_close, {}, {}, false};
         }
         return {};
     }
     if (format == ChatFormat::mistral) {
         const auto m_close = tokenizer.token_id("[/THINK]");
         if (tokenizer.token_id("[THINK]") >= 0 && m_close >= 0) {
-            return {ReasoningTemplate::mistral, "mistral", "on", m_close};
+            return {ReasoningTemplate::mistral, "mistral", "on", m_close, {}, {}, true};
         }
         return {};
     }
     if (format == ChatFormat::glm) {
         const auto g_close = tokenizer.token_id("</think>");
         if (tokenizer.token_id("<think>") >= 0 && g_close >= 0 && (tmpl.empty() || has("<think>"))) {
-            return {ReasoningTemplate::glm, "glm", "on", g_close};
+            return {ReasoningTemplate::glm, "glm", "on", g_close, {}, {}, true};
         }
         return {};
     }
     if (format == ChatFormat::harmony) {
         const auto h_close = tokenizer.token_id("<|end|>");
         if (tokenizer.token_id("<|channel|>") >= 0 && h_close >= 0) {
-            return {ReasoningTemplate::harmony, "harmony", "medium", h_close};
+            return {ReasoningTemplate::harmony, "harmony", "medium", h_close, {}, {}, false};
         }
         return {};
     }
@@ -311,31 +312,47 @@ JsonObject reasoning_capabilities(const BpeTokenizer& tokenizer) {
             {"default_effort", model.default_effort}, {"supports_budget", model.close_id >= 0}};
 }
 
-ReasoningPlan prepare_reasoning(const AgentRequest& request, const BpeTokenizer& tokenizer, AgentPrompt& prompt) {
+ReasoningPlan prepare_reasoning(const AgentRequest& request, const BpeTokenizer& tokenizer, AgentPrompt& prompt,
+                                const ServeBehaviorDefaults* server_defaults) {
     const auto model = profile(tokenizer);
     const auto& params = request.generation;
-    const auto& requested = params.reasoning_effort;
+    std::string requested = params.reasoning_effort;
+    ThinkingMode mode = params.thinking_mode;
+    bool from_server_default = false;
+    if (mode == ThinkingMode::auto_default && server_defaults) {
+        if (server_defaults->enable_thinking.has_value()) {
+            mode = *server_defaults->enable_thinking ? ThinkingMode::enabled : ThinkingMode::disabled;
+            from_server_default = true;
+        }
+        if (!server_defaults->reasoning_effort.empty()) {
+            requested = server_defaults->reasoning_effort;
+            if (requested == "off" || requested == "none") mode = ThinkingMode::disabled;
+            else if (mode != ThinkingMode::disabled) mode = ThinkingMode::enabled;
+            from_server_default = true;
+        }
+    }
     const bool forced_tool = request.choice == Choice::required || request.choice == Choice::named;
     std::string_view effective = model.default_effort;
     const char* source = "default";
     if (model.kind == ReasoningTemplate::generic) {
         source = "unsupported";
-    } else if (params.json || forced_tool) {
+    } else if ((params.json || forced_tool) && model.can_disable_thinking) {
         effective = "off";
         source = params.json ? "json" : "forced_tool";
-    } else if (params.thinking_mode == ThinkingMode::disabled) {
+    } else if (mode == ThinkingMode::disabled) {
         effective = "off";
-        source = requested == "off" || requested == "none" ? "effort" : "toggle";
-    } else if (params.thinking_mode == ThinkingMode::enabled) {
+        source = from_server_default ? "server_cli" : (requested == "off" || requested == "none" ? "effort" : "toggle");
+    } else if (mode == ThinkingMode::enabled) {
         effective = enabled_effort(model, requested);
-        if (!requested.empty()) source = requested == effective ? "effort" : "alias";
+        if (from_server_default) source = "server_cli";
+        else if (!requested.empty()) source = requested == effective ? "effort" : "alias";
         else source = params.thinking_budget ? "budget" : "toggle";
     }
 
     const bool enabled = effective != "off" && effective != "none";
     const char* fallback = "auto";
-    if (params.thinking_mode == ThinkingMode::disabled) fallback = "off";
-    if (params.thinking_mode == ThinkingMode::enabled && !params.thinking_budget) fallback = "on";
+    if (mode == ThinkingMode::disabled) fallback = "off";
+    if (mode == ThinkingMode::enabled && !params.thinking_budget) fallback = "on";
     prompt.reasoning_template = model.kind;
     prompt.thinking_enabled = enabled;
     prompt.thinking_opt_in = std::string_view(model.default_effort) == "off";
@@ -384,7 +401,7 @@ ReasoningPlan prepare_reasoning(const AgentRequest& request, const BpeTokenizer&
             break;
         case ReasoningTemplate::harmony:
             plan.system_instruction = "Reasoning: " + std::string(effective);
-            prompt.open_thought = prompt.thinking_budget > 0;
+            prompt.open_thought = prompt.thinking_budget > 0 || params.json.has_value();
             if (prompt.open_thought) plan.generation_prefix = "<|channel|>analysis<|message|>";
             break;
         case ReasoningTemplate::generic:

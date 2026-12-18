@@ -24,8 +24,8 @@ struct ServeTurn : GenerationBatchItem {
               GenerationStats& stats_, GenerationOptions opts)
         : owner(owner_), tokens(prompt), max_new_tokens(limit), graph(graph_), stats(stats_), options(std::move(opts)),
           rng(options.sampling.seed), grammar(options.json_constraint ? options.json_constraint->initial_state() : JsonGrammarState{}),
-          in_thought(!options.json_constraint && options.open_thought && options.thinking_budget > 0 &&
-                     options.think_close_id >= 0) {}
+          in_thought(options.open_thought && options.think_close_id >= 0 &&
+                     (options.json_constraint != nullptr || options.thinking_budget > 0)) {}
 
     FusionModel& owner;
     std::vector<int32_t> tokens;
@@ -50,7 +50,7 @@ struct ServeTurn : GenerationBatchItem {
     std::exception_ptr fused_error;
 
     bool should_force_think_close() const {
-        return in_thought && thinking_tokens >= options.thinking_budget;
+        return in_thought && options.thinking_budget > 0 && thinking_tokens >= options.thinking_budget;
     }
 
     bool cancelled() const { return options.cancel && options.cancel->load(std::memory_order_relaxed); }
@@ -59,20 +59,21 @@ struct ServeTurn : GenerationBatchItem {
         return allow_fusion && slot && !prefilling && !done && options.inputs_embeds.empty() &&
                !fused_token && !fused_error && !cancelled();
     }
-    bool greedy() const { return options.sampling.greedy() && !options.json_constraint; }
+    bool json_active() const { return options.json_constraint != nullptr && !in_thought; }
+    bool greedy() const { return options.sampling.greedy() && !json_active(); }
     bool gpu_topk() const {
         const auto& p = options.sampling;
-        return !greedy() && !options.json_constraint && p.temperature > 0.0f && p.repeat_penalty == 1.0f &&
+        return !greedy() && !json_active() && p.temperature > 0.0f && p.repeat_penalty == 1.0f &&
                p.top_k > 0 && p.top_k <= cuda_ops::kTopKMax;
     }
     bool json_gpu_topk() const {
         const auto& p = options.sampling;
-        return options.json_constraint != nullptr && p.repeat_penalty == 1.0f &&
+        return json_active() && p.repeat_penalty == 1.0f &&
                (p.temperature <= 0.0f || (p.top_k > 0 && p.top_k <= cuda_ops::kTopKMax));
     }
     int32_t sample_cpu(float* row, int vocab) {
-        if (auto* json = options.json_constraint)
-            json->mask({row, static_cast<size_t>(vocab)}, grammar, max_new_tokens - stats.generated_tokens);
+        if (json_active())
+            options.json_constraint->mask({row, static_cast<size_t>(vocab)}, grammar, max_new_tokens - stats.generated_tokens);
         return Sampler::sample(row, vocab, tokens, options.sampling, rng);
     }
 };
@@ -169,14 +170,15 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
             turn.tokens.push_back(token);
             turn.presence_mask.mark(ctx, token);
             ++stats.generated_tokens;
+            const bool was_in_thought = turn.in_thought;
             if (turn.in_thought) {
                 if (token == opts.think_close_id) turn.in_thought = false;
                 else ++turn.thinking_tokens;
             }
-            if (json && !json->accept(turn.grammar, token))
+            if (json && !was_in_thought && !json->accept(turn.grammar, token))
                 throw std::logic_error("Sampled a token outside the JSON grammar");
             if ((opts.on_token && !opts.on_token(token)) || stats.generated_tokens == turn.max_new_tokens ||
-                (json && (turn.grammar.sealed() || json->is_end(token))))
+                (json && !was_in_thought && (turn.grammar.sealed() || json->is_end(token))))
                 return finish(turn.cancelled());
             return Progress::more;
         };

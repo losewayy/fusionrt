@@ -65,6 +65,7 @@ double parse_nonnegative_seconds(std::string_view option, std::string_view value
 void print_usage(std::string_view command = {}) {
     const auto show = [&](std::string_view name) { return command.empty() || command == name; };
     const auto sampling = "  [--temp N] [--top-k N] [--top-p N] [--min-p N] [--repeat-penalty N] [--presence-penalty N] [--seed N]\n"
+                          "  [--reasoning-effort off|low|medium|high|xhigh] [--enable-thinking|--no-thinking]\n"
                           "  [--chat-template auto|chatml|qwen35|qwen4|llama3|gemma|gemma4|deepseek|mistral|phi|glm|harmony|jinja|plain] [--chat-template-file PATH]\n";
     const auto placement = "  CUDA: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4|nvfp4|tq3] [--profile FILE|--no-profile] [--threads N] [--cpu-affinity auto|spread|none]\n"
                            "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB] [--nvme-kv-gb GiB] [--nvme-kv-dir PATH] [--kv-cache-dir PATH] [--kv-cache-gb GiB]\n"
@@ -561,6 +562,18 @@ bool parse_sampling(std::string_view option, const std::string& value, SamplingP
     return true;
 }
 
+std::string parse_reasoning_effort_cli(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (value == "disabled" || value == "no_think") value = "off";
+    if (value != "none" && value != "off" && value != "on" && value != "minimal" &&
+        value != "low" && value != "medium" && value != "high" && value != "xhigh" && value != "max") {
+        throw std::invalid_argument("Unsupported --reasoning-effort value: " + value);
+    }
+    return value;
+}
+
 #if defined(FUSIONRT_ENABLE_CUDA) || defined(FUSIONRT_ENABLE_VULKAN)
 void apply_chat_template_cli(BpeTokenizer& tok, const std::string& tmpl_name, const std::string& tmpl_file) {
     if (!tmpl_name.empty() && !tmpl_file.empty())
@@ -577,7 +590,7 @@ void apply_cli_model_sampling(const BpeTokenizer& tok, SamplingParams& sampling,
                               const ServeBehaviorDefaults& cli_explicit, bool has_images) {
     agent::AgentRequest probe_req;
     probe_req.messages.push_back({agent::Role::user, {std::string("Q")}});
-    auto probe = agent::render_prompt(probe_req, tok);
+    auto probe = agent::render_prompt(probe_req, tok, {}, &cli_explicit);
     if (has_images) probe.images.push_back(nullptr);
     agent::apply_sampling_defaults(sampling, {}, probe, tok.sampling_defaults(), &cli_explicit);
 }
@@ -901,6 +914,10 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             speculative.no_ngram = true;
             continue;
         }
+        if ((cmd == "chat" || cmd == "serve") && (arg == "--enable-thinking" || arg == "--no-thinking")) {
+            behavior_defaults.enable_thinking = (arg == "--enable-thinking");
+            continue;
+        }
         if (cmd == "inspect" && arg == "--device-memory") {
             inspect_device = true;
             continue;
@@ -939,6 +956,8 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         else if (cmd == "chat" && arg == "--max-tokens") steps = parse_integer(arg, value);
         else if ((cmd == "chat" || cmd == "serve") && arg == "--chat-template") chat_template_name = value;
         else if ((cmd == "chat" || cmd == "serve") && arg == "--chat-template-file") chat_template_file = value;
+        else if ((cmd == "chat" || cmd == "serve") && arg == "--reasoning-effort")
+            behavior_defaults.reasoning_effort = parse_reasoning_effort_cli(value);
         else if ((cmd == "chat" || cmd == "serve") && parse_sampling(arg, value, sampling, &behavior_defaults)) {
             if (cmd == "serve" && arg == "--seed")
                 throw std::invalid_argument("serve does not accept --seed (requests draw per-request seeds)");
@@ -1889,6 +1908,10 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--ignore-eos") ignore_eos = true;
         else if (a == "--chatml") use_chatml = true;
         else if (a == "--block-diffusion") block_diffusion = true;
+        else if (a == "--enable-thinking" || a == "--no-thinking")
+            cli_sampling_overrides.enable_thinking = (a == "--enable-thinking");
+        else if (a == "--reasoning-effort" && i + 1 < argc)
+            cli_sampling_overrides.reasoning_effort = parse_reasoning_effort_cli(argv[++i]);
         else if (a == "--chat-template" && i + 1 < argc) chat_template_name = argv[++i];
         else if (a == "--chat-template-file" && i + 1 < argc) chat_template_file = argv[++i];
         else if (i + 1 < argc && placement.parse(a, argv[i + 1])) ++i;
