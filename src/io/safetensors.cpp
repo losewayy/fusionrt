@@ -405,11 +405,8 @@ bool SafetensorsFile::load(const std::string& path, std::string* err) {
                 throw std::runtime_error("Invalid safetensors byte range for " + key);
             ranges.push_back({key, e.begin, e.end});
             if (!info.exposed) {
-                if (obj.at("dtype").as_string() == "I64" && !empty && elements <= (uint64_t{1} << 22)) {
-                    std::vector<int64_t> vals(elements);
-                    std::memcpy(vals.data(), loaded.mapping_.get() + loaded.data_offset_ + e.begin,
-                                static_cast<size_t>(elements * sizeof(int64_t)));
-                    loaded.i64_tensors_.emplace(key, std::move(vals));
+                if (obj.at("dtype").as_string() == "I64" && !empty) {
+                    loaded.i64_ranges_.emplace(key, I64Range{e.begin, e.end});
                 }
                 loaded.skipped_.insert(key);
                 continue;  // Bookkeeping sidecars stay out of the tensor map but still participate in range validation.
@@ -448,9 +445,26 @@ bool SafetensorsFile::has_entry(const std::string& name) const {
     return tensor_index_.contains(name) || skipped_.contains(name);
 }
 
-const std::vector<int64_t>* SafetensorsFile::find_i64(const std::string& name) const {
-    auto it = i64_tensors_.find(name);
-    return it == i64_tensors_.end() ? nullptr : &it->second;
+bool SafetensorsFile::has_i64(const std::string& name) const {
+    return i64_ranges_.contains(name);
+}
+
+std::vector<int64_t> SafetensorsFile::read_i64(const std::string& name) const {
+    const auto it = i64_ranges_.find(name);
+    if (it == i64_ranges_.end()) throw std::runtime_error("Safetensors I64 tensor not found: " + name);
+    const size_t nbytes = static_cast<size_t>(it->second.end - it->second.begin);
+    std::vector<int64_t> vals(nbytes / sizeof(int64_t));
+    if (nbytes > 0) {
+        std::memcpy(vals.data(), mapping_.get() + data_offset_ + it->second.begin, nbytes);
+    }
+    return vals;
+}
+
+std::vector<std::string> SafetensorsFile::i64_names() const {
+    std::vector<std::string> names;
+    names.reserve(i64_ranges_.size());
+    for (const auto& [k, _] : i64_ranges_) names.push_back(k);
+    return names;
 }
 
 HostTensor SafetensorsFile::read_tensor(const std::string& name) const {
@@ -573,7 +587,7 @@ bool SafetensorsCheckpoint::load(const std::string& path, std::string* err) try 
                 throw std::runtime_error("Safetensors shard does not contain indexed tensor: " + name);
             if (checkpoint.shards_[at].find_tensor(name))
                 checkpoint.locations_.emplace(name, at);
-            if (checkpoint.shards_[at].find_i64(name))
+            if (checkpoint.shards_[at].has_i64(name))
                 checkpoint.i64_locations_.emplace(name, at);
         }
         // Quantized checkpoints keep sibling scale tensors in the shard but do not
@@ -581,13 +595,13 @@ bool SafetensorsCheckpoint::load(const std::string& path, std::string* err) try 
         for (size_t shard = 0; shard < checkpoint.shards_.size(); ++shard) {
             for (const auto& tensor : checkpoint.shards_[shard].tensors())
                 checkpoint.locations_.emplace(tensor.name, shard);
-            for (const auto& [name, _] : checkpoint.shards_[shard].i64_tensors())
+            for (const auto& name : checkpoint.shards_[shard].i64_names())
                 checkpoint.i64_locations_.emplace(name, shard);
         }
     } else {
         load_shard(p);
         for (const auto& tensor : checkpoint.shards_.front().tensors()) checkpoint.locations_.emplace(tensor.name, 0);
-        for (const auto& [name, _] : checkpoint.shards_.front().i64_tensors()) checkpoint.i64_locations_.emplace(name, 0);
+        for (const auto& name : checkpoint.shards_.front().i64_names()) checkpoint.i64_locations_.emplace(name, 0);
     }
     *this = std::move(checkpoint);
     return true;
@@ -622,9 +636,7 @@ std::optional<SafetensorsCheckpoint::TensorLocation> SafetensorsCheckpoint::find
 std::vector<int64_t> SafetensorsCheckpoint::read_i64_array(const std::string& name) const {
     const auto it = i64_locations_.find(name);
     if (it == i64_locations_.end()) throw std::runtime_error("Safetensors I64 tensor not found: " + name);
-    const auto* vals = shards_[it->second].find_i64(name);
-    if (!vals) throw std::runtime_error("Safetensors I64 tensor not loaded: " + name);
-    return *vals;
+    return shards_[it->second].read_i64(name);
 }
 
 HostTensor SafetensorsCheckpoint::read_tensor(const std::string& name) const {

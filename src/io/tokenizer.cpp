@@ -1153,7 +1153,11 @@ std::string read_sibling_text(const std::filesystem::path& file) {
 
 float clean_sampling_float(double v) {
     const double snapped = std::round(v * 10000.0) / 10000.0;
-    if (std::abs(v - snapped) <= 1e-5) return static_cast<float>(snapped);
+    if ((v == 0.0 || snapped != 0.0) &&
+        (static_cast<float>(snapped) == static_cast<float>(v) ||
+         std::abs(v - snapped) <= 1e-6 * std::max(1.0, std::abs(v)))) {
+        return static_cast<float>(snapped);
+    }
     return static_cast<float>(v);
 }
 
@@ -1174,7 +1178,7 @@ std::string normalize_model_architecture(std::string_view raw) {
     if (lower == "gemma4_text") return "gemma4";
     if (lower == "gemma2" || lower == "gemma3" || lower == "gemma3_text" || lower == "gemma3n") return "gemma";
     if (lower == "phi4" || lower == "phi3_v" || lower == "phi4mm") return "phi3";
-    if (lower == "glm4_moe" || lower == "chatglm") return "glm4";
+    if (lower == "chatglm") return "glm4";
     if (lower == "mixtral" || lower == "mistral3" || lower == "ministral") return "mistral";
     return lower;
 }
@@ -1581,7 +1585,6 @@ bool BpeTokenizer::load_from_json(const std::string& path, std::string* err) {
         if (const auto* sample = std::get_if<bool>(&generation("do_sample").val)) {
             defaults.do_sample = *sample;
             if (!*sample) defaults.temperature = 0.f;
-            else if (!defaults.temperature) defaults.temperature = 1.f;
         }
         const auto tc = [&](const char* key) -> const JsonValue& {
             const auto it = local_tc.find(key);

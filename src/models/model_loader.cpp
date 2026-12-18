@@ -484,9 +484,9 @@ std::string normalize_hf_model_arch(std::string_view model_type, std::string_vie
     if (model_type == "qwen3_moe") return "qwen3moe";
     if (model_type == "qwen3_vl") return "qwen3vl";
     if (model_type == "qwen3_vl_moe") return "qwen3vlmoe";
-    if (model_type == "qwen3_5" || model_type == "qwen3_5_text") return "qwen35";
-    if (model_type == "qwen3_5_moe" || model_type == "qwen3_5_moe_text") return "qwen35moe";
-    if (model_type == "gemma3_text" || model_type == "gemma3") return "gemma3";
+    if (model_type == "qwen3_5" || model_type == "qwen3_5_text" || model_type == "qwen3_6" || model_type == "qwen36") return "qwen35";
+    if (model_type == "qwen3_5_moe" || model_type == "qwen3_5_moe_text" || model_type == "qwen3_6_moe" || model_type == "qwen36moe") return "qwen35moe";
+    if (model_type == "gemma3_text" || model_type == "gemma3" || model_type == "gemma3n") return "gemma3";
     if (model_type == "gemma4_text" || model_type == "gemma4") return "gemma4";
     if (model_type == "llama4" || model_type == "llama4_text") return "llama4";
     if (model_type == "deepseek_v2" || model_type == "deepseek_v3") return "deepseek2";
@@ -2073,10 +2073,15 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         out.cfg.model_architecture = "qwen4exp";
     }
 
+    const auto find_weight_entry = [&](const std::string& name) -> const SafetensorsEntry* {
+        if (const auto* e = sf.find_tensor(name)) return e;
+        if (const auto* e = sf.find_tensor(name + "_packed")) return e;
+        if (name.ends_with(".weight"))
+            return sf.find_tensor(name.substr(0, name.size() - 7) + "_blocks");
+        return nullptr;
+    };
     const auto has_weight = [&](const std::string& name) {
-        return sf.find_tensor(name) || sf.find_tensor(name + "_packed") ||
-               (name.ends_with(".weight") &&
-                sf.find_tensor(name.substr(0, name.size() - 7) + "_blocks") != nullptr);
+        return find_weight_entry(name) != nullptr;
     };
     const auto scaled_fp8 = [&](HostTensor weight, const std::string& name) {
         const auto* entry = sf.find_tensor(name + "_scale_inv");
@@ -2113,8 +2118,10 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         }
         if (row_block <= 0 || col_block <= 0) {
             if (entry->shape.size() == 2 && entry->shape[0] > 0 && entry->shape[1] > 0) {
-                row_block = (rows + entry->shape[0] - 1) / entry->shape[0];
-                col_block = (cols + entry->shape[1] - 1) / entry->shape[1];
+                if (rows % entry->shape[0] != 0 || cols % entry->shape[1] != 0)
+                    throw std::runtime_error("FP8 scale shape without weight_block_size must evenly divide weight shape: " + entry->name);
+                row_block = rows / entry->shape[0];
+                col_block = cols / entry->shape[1];
             } else {
                 row_block = 1;
                 col_block = cols;
@@ -2125,24 +2132,40 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         const bool standard_shape = entry->shape == std::vector<int64_t>{rs, cs} ||
                                     (cs == 1 && entry->shape == std::vector<int64_t>{rs});
         if (!standard_shape) {
-            bool matched_sharded = false;
+            int multi_block_matches = 0;
+            bool single_block_match = false;
+            int64_t single_g = 0, single_sr = 0;
             if (entry->shape.size() == 2 && entry->shape[1] == cs && entry->shape[0] > rs) {
-                for (int64_t g : {int64_t{2}, int64_t{4}, int64_t{8}, int64_t{16}, int64_t{32}}) {
+                for (int64_t g = 2; g <= 64; ++g) {
                     if (rows % g == 0) {
                         const int64_t sr = rows / g;
                         const int64_t srs = 1 + (sr - 1) / row_block;
                         if (g * srs == entry->shape[0]) {
-                            shard_groups = g;
-                            shard_rows = sr;
-                            shard_rs = srs;
-                            matched_sharded = true;
-                            break;
+                            if (srs >= 2) {
+                                shard_groups = g;
+                                shard_rows = sr;
+                                shard_rs = srs;
+                                ++multi_block_matches;
+                            } else {
+                                single_g = g;
+                                single_sr = sr;
+                                single_block_match = true;
+                            }
                         }
                     }
                 }
             }
-            if (!matched_sharded)
-                throw std::runtime_error("FP8 scale shape disagrees with weight_block_size: " + entry->name);
+            if (multi_block_matches > 1)
+                throw std::runtime_error("Ambiguous sharded FP8 scale layout: " + entry->name);
+            if (multi_block_matches == 0) {
+                if (single_block_match) {
+                    shard_groups = single_g;
+                    shard_rows = single_sr;
+                    shard_rs = 1;
+                } else {
+                    throw std::runtime_error("FP8 scale shape disagrees with weight_block_size: " + entry->name);
+                }
+            }
         }
         HostTensor scales;
         if (entry->is_e8m0) {
@@ -2666,10 +2689,9 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     if (norm_arch == "deepseek_v4") {
         const bool native_v4 = sf.find_tensor("embed.weight") != nullptr;
         const std::string dbase = native_v4 ? "" : "model.";
-        int ctx_len = get_int("max_position_embeddings", 4096);
-        if (ctx_len <= 0) ctx_len = 4096;
-        if (max_seq_override > 0) ctx_len = max_seq_override;
-        else ctx_len = std::min(ctx_len, 4096);
+        const int raw_max_pos = get_int("max_position_embeddings", 4096);
+        if (raw_max_pos <= 0) throw std::runtime_error("Invalid DeepSeek-V4 max_position_embeddings");
+        const int ctx_len = max_seq_override > 0 ? max_seq_override : std::min(raw_max_pos, 4096);
 
         out.cfg.model_architecture = "deepseek_v4";
         out.cfg.vocab_size = vocab;
@@ -2724,8 +2746,9 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         auto build_inv_freq = [&](const JsonObject* obj, double def_theta) {
             const double theta = obj_number(obj, "rope_theta", static_cast<float>(def_theta));
             const float local_prf = obj_number(obj, "partial_rotary_factor", prf);
-            const int rdim = static_cast<int>(hd * local_prf) & ~1;
-            const int pairs = std::max(1, rdim / 2);
+            const int rdim = static_cast<int>(std::floor(static_cast<double>(hd) * local_prf + 1e-4)) & ~1;
+            if (rdim < 2) throw std::runtime_error("Invalid DeepSeek-V4 RoPE dimension");
+            const int pairs = rdim / 2;
             const std::string rtype = obj_string(obj, "rope_type", obj_string(obj, "type", "default"));
             auto inv = HostTensor::create({pairs}, DType::F32);
             HostTensor factors;
@@ -2735,7 +2758,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                     obj_number(obj, "factor", 1.0f),
                     obj_number(obj, "low_freq_factor", 1.0f),
                     obj_number(obj, "high_freq_factor", 4.0f),
-                    obj_number(obj, "original_max_position_embeddings", static_cast<float>(ctx_len)),
+                    obj_number(obj, "original_max_position_embeddings", static_cast<float>(raw_max_pos)),
                     obj_number(obj, "beta_fast", 32.0f),
                     obj_number(obj, "beta_slow", 1.0f),
                     local_prf);
@@ -2752,7 +2775,10 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
 
         if (const auto* sf_val = lookup_value("scoring_func"); sf_val && sf_val->is_string()) {
             const auto& s = sf_val->as_string();
-            v4.scoring_mode = (s == "sigmoid") ? 1 : (s == "softmax" ? 2 : 0);
+            if (s == "sqrtsoftplus") v4.scoring_mode = 0;
+            else if (s == "sigmoid") v4.scoring_mode = 1;
+            else if (s == "softmax") v4.scoring_mode = 2;
+            else throw std::runtime_error("Unsupported DeepSeek-V4 scoring_func: " + s);
         } else {
             v4.scoring_mode = 0;  // sqrtsoftplus
         }
@@ -2782,7 +2808,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         out.cfg.moe.expert_weights_scale = get_flt("routed_scaling_factor", 1.5f);
         out.cfg.moe.swiglu_limit = get_flt("swiglu_limit", 10.0f);
         out.cfg.moe.rms_norm_eps = out.cfg.dense.rms_norm_eps;
-        out.cfg.moe.has_shared_expert = true;
+        out.cfg.moe.has_shared_expert = false;
         out.cfg.moe.shared_intermediate_size = moe_i;
 
         std::vector<std::string> mlp_types;
@@ -2815,8 +2841,11 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             L.dsv4.q_b_proj = req(apfx + (native_v4 ? "wq_b.weight" : "q_b_proj.weight"), {nq * hd, v4.q_lora_rank});
             L.dsv4.kv_proj = req(apfx + (native_v4 ? "wkv.weight" : "kv_proj.weight"), {hd, H});
             L.dsv4.kv_norm = to_f32_host(req(apfx + "kv_norm.weight", {hd}));
-            L.dsv4.o_a_proj = req(apfx + (native_v4 ? "wo_a.weight" : "o_a_proj.weight"),
-                                  {v4.o_groups * v4.o_lora_rank, (nq * hd) / v4.o_groups});
+            auto oa_t = req(apfx + (native_v4 ? "wo_a.weight" : "o_a_proj.weight"),
+                            {v4.o_groups * v4.o_lora_rank, (nq * hd) / v4.o_groups});
+            if (oa_t.desc.dtype != DType::F32 && oa_t.desc.dtype != DType::F16 && oa_t.desc.dtype != DType::BF16)
+                oa_t = to_f32_host(std::move(oa_t));
+            L.dsv4.o_a_proj = std::move(oa_t);
             L.dsv4.o_b_proj = req(apfx + (native_v4 ? "wo_b.weight" : "o_b_proj.weight"), {H, v4.o_groups * v4.o_lora_rank});
             L.dsv4.sinks = to_f32_host(req(apfx + (native_v4 ? "attn_sink" : "sinks"), {nq}));
 
@@ -2901,9 +2930,10 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             }
             const bool sh_w123 = has_weight(fpfx + "shared_experts.w1.weight");
             const std::string sh_gate_k = fpfx + (sh_w123 ? "shared_experts.w1.weight" : "shared_experts.gate_proj.weight");
-            if (has_weight(sh_gate_k)) {
-                const auto sh_w = sf.find_tensor(sh_gate_k)->shape[0];
+            if (const auto* sh_entry = find_weight_entry(sh_gate_k); sh_entry && !sh_entry->shape.empty()) {
+                const auto sh_w = sh_entry->shape[0];
                 L.has_shared = true;
+                out.cfg.moe.has_shared_expert = true;
                 L.shared_gate_up = combine({
                     req(sh_gate_k, {sh_w, H}),
                     req(fpfx + (sh_w123 ? "shared_experts.w3.weight" : "shared_experts.up_proj.weight"), {sh_w, H})});
@@ -2958,10 +2988,9 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         return false;
     }
 
-    int ctx_len = get_int("max_position_embeddings", get_int("model_max_length", 4096));
-    if (ctx_len <= 0) throw std::runtime_error("Invalid config.json context length");
-    if (max_seq_override > 0) ctx_len = max_seq_override;
-    else ctx_len = std::min(ctx_len, 4096);
+    const int raw_max_pos = get_int("max_position_embeddings", get_int("model_max_length", 4096));
+    if (raw_max_pos <= 0) throw std::runtime_error("Invalid config.json context length");
+    const int ctx_len = max_seq_override > 0 ? max_seq_override : std::min(raw_max_pos, 4096);
 
     out.cfg.vocab_size = vocab;
     out.cfg.num_layers = num_layers;
@@ -2973,15 +3002,17 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     out.cfg.dense.max_seq_len = ctx_len;
     out.cfg.dense.rms_norm_eps = get_flt("rms_norm_eps", get_flt("layernorm_epsilon", 1e-6f));
     out.cfg.dense.rope_theta = rope_number("rope_theta", get_flt("rope_theta", 10000.0f));
-    float default_prf = norm_arch == "mimo_v2_flash" ? 0.334f : 1.0f;
+    float default_prf = norm_arch == "mimo_v2_flash" ? (1.0f / 3.0f) : 1.0f;
     if (const int rdim = get_int("rotary_dim", 0); rdim > 0 && rdim < hd)
         default_prf = static_cast<float>(rdim) / static_cast<float>(hd);
     out.cfg.dense.partial_rotary_factor = rope_number("partial_rotary_factor", get_flt("partial_rotary_factor", default_prf));
     const int rot_dim_st = out.cfg.dense.rotary_dims();
-    out.cfg.dense.rope_neox = !(norm_arch == "glm4" || norm_arch == "deepseek2" || norm_arch == "glm4_moe_lite" ||
-                                norm_arch == "deepseek_v32" || norm_arch == "glm_moe_dsa" ||
-                                norm_arch == "ernie4_5_moe" || norm_arch == "llama4" ||
-                                model_type == "llama_interleaved" || get_bool("rope_interleave", false));
+    const bool default_interleave =
+        norm_arch == "glm4" || norm_arch == "deepseek2" || norm_arch == "glm4_moe_lite" ||
+        norm_arch == "deepseek_v32" || norm_arch == "glm_moe_dsa" ||
+        norm_arch == "ernie4_5_moe" || norm_arch == "llama4" ||
+        model_type == "llama_interleaved";
+    out.cfg.dense.rope_neox = !get_bool("rope_interleave", default_interleave);
     std::vector<int> no_rope_layers;
     if (const auto* nrl = lookup_value("no_rope_layers"); nrl && nrl->is_array()) {
         for (const auto& elem : nrl->as_array())
@@ -3001,18 +3032,36 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         ? obj_number(swa_rope_parameters, "partial_rotary_factor", out.cfg.dense.partial_rotary_factor)
         : out.cfg.dense.partial_rotary_factor;
     const int swa_nq = get_int("swa_num_attention_heads", nq);
-    const int swa_nkv = get_int("swa_num_key_value_heads", norm_arch == "mimo_v2_flash" ? nkv * 2 : nkv);
     const int swa_hd = get_int("swa_head_dim", hd);
+    int swa_nkv = get_int("swa_num_key_value_heads", 0);
+    if (swa_nkv <= 0) {
+        for (int li = 0; li < num_layers; ++li) {
+            const bool is_swa_l = li < static_cast<int>(layer_types.size())
+                ? (layer_types[static_cast<size_t>(li)] == "sliding_attention")
+                : (global_sliding_window > 0);
+            if (!is_swa_l) continue;
+            if (const auto* ke = find_weight_entry(base + "layers." + std::to_string(li) + ".self_attn.k_proj.weight");
+                ke && !ke->shape.empty() && swa_hd > 0 && ke->shape[0] % swa_hd == 0) {
+                swa_nkv = static_cast<int>(ke->shape[0] / swa_hd);
+                break;
+            }
+        }
+        if (swa_nkv <= 0) swa_nkv = nkv;
+    }
     const int full_vhd = get_int("v_head_dim", hd);
     const int swa_vhd = get_int("swa_v_head_dim", full_vhd);
     const float attn_value_scale = get_flt("attention_value_scale", 1.0f);
-    const bool llama4_qk_norm = norm_arch == "llama4" && get_bool("use_qk_norm", false);
-    const bool llama4_irope = norm_arch == "llama4" && get_bool("attn_temperature_tuning", false);
+    const bool llama4_qk_norm = get_bool("use_qk_norm", false);
+    const bool llama4_irope = get_bool("attn_temperature_tuning", false);
     const float llama4_attn_scale = get_flt("attn_scale", 0.1f);
     const float llama4_floor_scale = get_flt("floor_scale", 8192.0f);
-    const float query_pre_attn_scale = lookup_value("query_pre_attn_scalar")
-        ? 1.0f / std::sqrt(std::max(1.0f, get_flt("query_pre_attn_scalar", static_cast<float>(hd))))
-        : 0.0f;
+    float query_pre_attn_scale = 0.0f;
+    if (lookup_value("query_pre_attn_scalar")) {
+        const float qpas = get_flt("query_pre_attn_scalar", static_cast<float>(hd));
+        if (!std::isfinite(qpas) || qpas <= 0.0f)
+            throw std::runtime_error("Invalid config.json query_pre_attn_scalar");
+        query_pre_attn_scale = 1.0f / std::sqrt(qpas);
+    }
 
     // Parse M-RoPE sections if present in rope_parameters or rope_scaling.
     const JsonObject* rope_cfg_src = rope_scaling_obj ? rope_scaling_obj : rope_parameters;
@@ -3040,14 +3089,14 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         const double factor = (rtype == "linear" || yarn) ? obj_number(rope_cfg_src, "factor", 1.0f) : 1.0;
         const double mscale = obj_number(rope_cfg_src, "mscale", 1.0f);
         const double mscale_all = obj_number(rope_cfg_src, "mscale_all_dim", 0.0f);
-        const double original = obj_number(rope_cfg_src, "original_max_position_embeddings", static_cast<float>(ctx_len));
+        const double original = obj_number(rope_cfg_src, "original_max_position_embeddings", static_cast<float>(raw_max_pos));
         const double beta_fast = obj_number(rope_cfg_src, "beta_fast", 32.0f);
         const double beta_slow = obj_number(rope_cfg_src, "beta_slow", 1.0f);
         auto yarn_mscale = [](double f, double m) { return (f <= 1.0 || m <= 0.0) ? 1.0 : (0.1 * m * std::log(f) + 1.0); };
         const double score_s = yarn ? (yarn_mscale(factor, mscale) / yarn_mscale(factor, mscale_all)) : 1.0;
         mla.rope_amplitude = 1.0f;
         mla.attention_scale = static_cast<float>(score_s * score_s / std::sqrt(static_cast<double>(hd)));
-        if (norm_arch != "kimi_linear") {
+        if (!get_bool("mla_use_nope", norm_arch == "kimi_linear")) {
             auto frequencies = HostTensor::create({mla.rope_dims / 2}, DType::F32);
             auto correction = [&](double beta) {
                 return mla.rope_dims * std::log(original / (2.0 * std::numbers::pi * beta)) /
@@ -3070,7 +3119,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                 obj_number(rope_cfg_src, "factor", 1.0f),
                 obj_number(rope_cfg_src, "low_freq_factor", 1.0f),
                 obj_number(rope_cfg_src, "high_freq_factor", 4.0f),
-                obj_number(rope_cfg_src, "original_max_position_embeddings", static_cast<float>(ctx_len)),
+                obj_number(rope_cfg_src, "original_max_position_embeddings", static_cast<float>(raw_max_pos)),
                 obj_number(rope_cfg_src, "beta_fast", 32.0f),
                 obj_number(rope_cfg_src, "beta_slow", 1.0f),
                 out.cfg.dense.partial_rotary_factor);
@@ -3081,8 +3130,16 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     out.cfg.gdn.intermediate_size = inter;
     out.cfg.gdn.rms_norm_eps = out.cfg.dense.rms_norm_eps;
     out.cfg.gdn.tiled_value_heads = false;  // HF Safetensors stores grouped value heads [kh * ratio + r].
-    out.cfg.gdn.channel_decay = (norm_arch == "kimi_linear");
-    out.cfg.gdn.sigmoid_output_gate = (norm_arch == "kimi_linear");
+    bool has_kda_layers = false;
+    for (int i = 0; i < num_layers; ++i) {
+        const std::string lp = base + "layers." + std::to_string(i) + ".";
+        if (sf.find_tensor(lp + "self_attn.forget_gate.A_log") || sf.find_tensor(lp + "self_attn.A_log")) {
+            has_kda_layers = true;
+            break;
+        }
+    }
+    out.cfg.gdn.channel_decay = has_kda_layers;
+    out.cfg.gdn.sigmoid_output_gate = has_kda_layers;
     out.cfg.gdn.num_k_heads = get_int("linear_num_key_heads", get_int("linear_num_heads", nkv));
     out.cfg.gdn.num_v_heads = get_int("linear_num_value_heads", get_int("linear_num_heads", nq));
     out.cfg.gdn.head_k_dim = get_int("linear_key_head_dim", get_int("linear_head_dim", hd));
@@ -3126,7 +3183,6 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     }
     if (norm_arch == "llama4") {
         out.cfg.moe.scale_expert_input = true;
-        out.cfg.moe.norm_topk_prob = false;
     }
     if (norm_arch == "gpt_oss") {
         out.cfg.moe.swiglu_limit = get_flt("swiglu_limit", 7.0f);
@@ -3182,7 +3238,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         if (layer_nkv != nkv) L.kv_heads = layer_nkv;
         if (layer_hd != hd) L.head_dim = layer_hd;
         if (layer_is_swa && swa_partial_rotary != out.cfg.dense.partial_rotary_factor)
-            L.rotary_dims = static_cast<int>(layer_hd * swa_partial_rotary) & ~1;
+            L.rotary_dims = static_cast<int>(std::floor(static_cast<double>(layer_hd) * swa_partial_rotary + 1e-4)) & ~1;
 
         const bool kda_nested = sf.find_tensor(pfx + "self_attn.forget_gate.A_log") != nullptr;
         const bool kda_flat = sf.find_tensor(pfx + "self_attn.A_log") != nullptr;
@@ -3482,12 +3538,11 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             if (!packed_gate && !packed_mxfp4 && experts > static_cast<int64_t>(sf.size()) / 3)
                 throw std::runtime_error("Incomplete Safetensors expert weights: " + pfx);
             const bool mixtral_names = !packed_gate && !packed_mxfp4 && sf.find_tensor(moe_pfx + "experts.0.w1.weight") != nullptr;
-            // Transposed 3D experts [E, H, 2*I] / [E, I, H] are used by BF16 GPT-OSS and Llama 4.
+            // Transposed 3D experts [E, H, 2*I] / [E, I, H] (mathematically disjoint from [E, 2*I, H] / [E, H, I] for H > 0).
             const bool packed_transposed = packed_gate && packed_gate->shape.size() == 3 &&
                 packed_down_e->shape.size() == 3 &&
                 packed_gate->shape[1] == H && packed_down_e->shape[2] == H &&
-                packed_gate->shape[2] == 2 * packed_down_e->shape[1] &&
-                (norm_arch == "gpt_oss" || norm_arch == "llama4" || packed_gate->shape[2] != H);
+                packed_gate->shape[2] == 2 * packed_down_e->shape[1];
             int64_t inferred_width = 0;
             if (packed_mxfp4) {
                 if (mxfp4_gate_blocks->shape.size() == 4 && mxfp4_gate_blocks->shape[0] == E &&
@@ -3640,8 +3695,9 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                 if (has_weight(moe_pfx + "shared_expert_gate.weight"))
                     L.shared_gate = to_f32_host(req(moe_pfx + "shared_expert_gate.weight", {1, H}));
             }
-        } else if (has_weight(pfx + "feed_forward.gate_proj.weight")) {
-            const int ff_inter = static_cast<int>(sf.find_tensor(pfx + "feed_forward.gate_proj.weight")->shape[0]);
+        } else if (const auto* ff_entry = find_weight_entry(pfx + "feed_forward.gate_proj.weight");
+                   ff_entry && !ff_entry->shape.empty()) {
+            const int ff_inter = static_cast<int>(ff_entry->shape[0]);
             L.gate_up = combine({req(pfx + "feed_forward.gate_proj.weight", {ff_inter, H}),
                                  req(pfx + "feed_forward.up_proj.weight", {ff_inter, H})});
             L.down = req(pfx + "feed_forward.down_proj.weight", {H, ff_inter});

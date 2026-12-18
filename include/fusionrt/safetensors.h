@@ -29,12 +29,13 @@ public:
     const std::map<std::string, std::string>& metadata() const { return metadata_; }
     const std::vector<SafetensorsEntry>& tensors() const { return tensors_; }
     const SafetensorsEntry* find_tensor(const std::string& name) const;
-    const std::vector<int64_t>* find_i64(const std::string& name) const;
+    bool has_i64(const std::string& name) const;
+    std::vector<int64_t> read_i64(const std::string& name) const;
     // True for header entries parsed but not exposed as tensors (I64/U32/F64
     // bookkeeping sidecars), so an index weight_map entry for them still
     // validates against the shard.
     bool has_entry(const std::string& name) const;
-    const std::map<std::string, std::vector<int64_t>>& i64_tensors() const { return i64_tensors_; }
+    std::vector<std::string> i64_names() const;
     HostTensor read_tensor(const std::string& name) const;
     HostTensor view_tensor(const std::string& name) const;
     // Raw payload for any exposed rank, borrowed until the mapping is replaced or destroyed.
@@ -52,7 +53,8 @@ private:
     std::map<std::string, std::string> metadata_;
     std::vector<SafetensorsEntry> tensors_;
     std::map<std::string, size_t> tensor_index_;
-    std::map<std::string, std::vector<int64_t>> i64_tensors_;
+    struct I64Range { uint64_t begin = 0, end = 0; };
+    std::map<std::string, I64Range> i64_ranges_;
     std::set<std::string> skipped_;
 };
 

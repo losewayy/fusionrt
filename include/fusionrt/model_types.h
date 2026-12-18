@@ -54,8 +54,10 @@ struct DenseGQAConfig {
         if (head_dim <= 0 || !std::isfinite(partial_rotary_factor) || partial_rotary_factor < 0.0f ||
             partial_rotary_factor > 1.0f || !std::isfinite(rope_theta) || rope_theta <= 0.0f)
             throw std::invalid_argument("Invalid attention RoPE geometry");
-        const float width = head_dim * partial_rotary_factor;
-        const int dims = (width >= static_cast<double>(head_dim) ? head_dim : static_cast<int>(width)) & ~1;
+        const double width = static_cast<double>(head_dim) * static_cast<double>(partial_rotary_factor);
+        const int dims = (width >= static_cast<double>(head_dim)
+                              ? head_dim
+                              : static_cast<int>(std::floor(width + 1e-4))) & ~1;
         if (!dims && partial_rotary_factor != 0.0f)
             throw std::invalid_argument("Attention RoPE requires at least one pair when enabled");
         return dims;
