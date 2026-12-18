@@ -298,7 +298,8 @@ void CudaMoePool::release_pinned_l2() {
     if (readonly_cache) readonly_cache->set_direct_io_overflow(false);
 }
 
-void CudaMoePool::init_pinned_l2(CudaContext& ctx, int pin_l2_gib, int ram_reserve_mib) {
+void CudaMoePool::init_pinned_l2(CudaContext& ctx, int pin_l2_gib, int ram_reserve_mib,
+                                 size_t shared_budget_cap_bytes) {
     release_pinned_l2();
     const size_t unit = slot_weight_bytes();
     if (pin_l2_gib == 0 || !readonly_cache || layers.empty() || E <= 0 || unit == 0) return;
@@ -333,7 +334,7 @@ void CudaMoePool::init_pinned_l2(CudaContext& ctx, int pin_l2_gib, int ram_reser
     }
     pinned_l2.start(device_id, static_cast<int>(layers.size()), E,
                     unit_gate, unit_up, unit_down, pin_l2_gib, ram_reserve_mib,
-                    std::move(stores), std::move(cands));
+                    std::move(stores), std::move(cands), shared_budget_cap_bytes);
     if (readonly_cache) readonly_cache->set_direct_io_overflow(pinned_l2.enabled());
 }
 

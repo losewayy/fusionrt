@@ -198,7 +198,8 @@ struct CudaMoePool {
     ElasticPinnedL2 pinned_l2;
     mutable std::vector<int32_t> pin_l2_cpu_scratch_map_;
 
-    void init_pinned_l2(CudaContext& ctx, int pin_l2_gib, int ram_reserve_mib);
+    void init_pinned_l2(CudaContext& ctx, int pin_l2_gib, int ram_reserve_mib,
+                        size_t shared_budget_cap_bytes = 0);
     void release_pinned_l2();
     bool pin_l2_active() const noexcept { return pinned_l2.active(); }
     bool pin_l2_has(int pool_layer, int expert) const noexcept { return pinned_l2.has(pool_layer, expert); }

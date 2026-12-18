@@ -1363,15 +1363,47 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                 }
             }
             p->init_cuda_resources(ctx);
-            if (cfg_out.moe.pin_l2_gib != 0) {
-                p->init_pinned_l2(ctx, cfg_out.moe.pin_l2_gib, cfg_out.moe.ram_reserve_mib);
-            }
             // Chunk selection and archive keys consult this storage before the
             // first dispatch. Commit the arithmetic choice once, including fallback.
             if (p->preserve_ranks) {
                 p->preserve_ranks = !p->disjoint_l2 &&
                     ranked_moe::can_allocate(*p, ctx) && p->ensure_async_ring(ctx) &&
                     p->async_ring->device_ranks() != nullptr;
+            }
+        }
+        if (cfg_out.moe.pin_l2_gib != 0 && !built_pools.empty()) {
+            // Partition one shared host-RAM budget across all mixed-quant MoE
+            // pools so concurrent buckets cannot double-count avail - floor.
+            (void)elastic_host::reclaim_if_pressured(/*force=*/true);
+            const size_t avail = query_host_available_memory_bytes();
+            const size_t floor_bytes = compute_pin_l2_floor_bytes(cfg_out.moe.ram_reserve_mib);
+            size_t total_budget = (avail > floor_bytes) ? (avail - floor_bytes) : 0;
+            if (cfg_out.moe.pin_l2_gib > 0) {
+                total_budget = std::min(total_budget, static_cast<size_t>(cfg_out.moe.pin_l2_gib) << 30);
+            }
+            std::vector<size_t> demands(built_pools.size(), 0);
+            size_t total_demand = 0;
+            for (size_t bi = 0; bi < built_pools.size(); ++bi) {
+                const auto& p = built_pools[bi];
+                const size_t unit = p->slot_weight_bytes();
+                if (!p->readonly_cache || p->layers.empty() || p->E <= 0 || unit == 0) continue;
+                const size_t total_exps = p->layers.size() * static_cast<size_t>(p->E);
+                const size_t cold = total_exps > static_cast<size_t>(p->l1_slots)
+                    ? (total_exps - static_cast<size_t>(p->l1_slots)) : 0;
+                const size_t tail = static_cast<size_t>(std::max(0, p->l1_slots -
+                    compute_pin_l2_borrow_cover(p->l1_slots, p->E, unit,
+                        std::min(size_t{512} << 20, static_cast<size_t>(p->E) * 2 * unit))));
+                demands[bi] = (cold + tail) * unit;
+                total_demand += demands[bi];
+            }
+            for (size_t bi = 0; bi < built_pools.size(); ++bi) {
+                if (demands[bi] == 0) continue;
+                size_t cap = 0;
+                if (built_pools.size() > 1 && total_demand > 0) {
+                    const double share = static_cast<double>(demands[bi]) / static_cast<double>(total_demand);
+                    cap = std::min(demands[bi], static_cast<size_t>(static_cast<double>(total_budget) * share));
+                }
+                built_pools[bi]->init_pinned_l2(ctx, cfg_out.moe.pin_l2_gib, cfg_out.moe.ram_reserve_mib, cap);
             }
         }
         *out_pools = std::move(built_pools);

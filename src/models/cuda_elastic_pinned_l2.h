@@ -115,7 +115,8 @@ public:
                int pin_l2_gib,
                int ram_reserve_mib,
                std::vector<std::shared_ptr<const ExpertStore>> stores,
-               std::vector<PinL2Candidate> candidates) {
+               std::vector<PinL2Candidate> candidates,
+               size_t shared_budget_cap_bytes = 0) {
         release();
         const size_t unit = unit_gate + unit_up + unit_down;
         if (pin_l2_gib == 0 || num_layers <= 0 || num_experts <= 0 || unit == 0 || candidates.empty()) return;
@@ -129,6 +130,9 @@ public:
         if (pin_l2_gib > 0) {
             const size_t cap = static_cast<size_t>(pin_l2_gib) << 30;
             budget = std::min(budget, cap);
+        }
+        if (shared_budget_cap_bytes > 0) {
+            budget = std::min(budget, shared_budget_cap_bytes);
         }
         if (budget < unit) {
             std::clog << "MoE elastic pinned L2: skipped (avail_mib=" << (avail >> 20)
