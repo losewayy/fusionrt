@@ -22,6 +22,16 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace fusionrt {
 
 // Physical RAM floor for the elastic pinned L2 tier: respect both the OS-scaled
@@ -60,6 +70,7 @@ struct PinL2Candidate {
 class ElasticPinnedL2 {
 public:
     static constexpr int kSlabSlots = 64;
+    static constexpr int kTrickleSlabSlots = 16;
 
     struct Slab {
         int slot_begin = 0;
@@ -331,24 +342,63 @@ private:
         const size_t unit = unit_gate_ + unit_up_ + unit_down_;
         const unsigned hw = std::thread::hardware_concurrency();
         const unsigned pack_threads = std::clamp(hw >= 8 ? hw / 4 : 2u, 1u, 4u);
-        auto wait_while_foreground_busy = [&]() -> bool {
-            while (!stop.stop_requested() && foreground_busy_.load(std::memory_order_acquire) > 0) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        bool low_prio_active = false;
+        auto set_worker_low_priority = [&](bool low) {
+            if (low == low_prio_active) return;
+            low_prio_active = low;
+#ifdef _WIN32
+            (void)SetThreadPriority(GetCurrentThread(),
+                                    low ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_NORMAL);
+#endif
+        };
+
+        // Track continuous foreground busy duration so short bursts / cold prefill get
+        // 100% uncontended WDDM + NVMe, while long continuous Agent sessions still make
+        // steady low-priority trickle progress instead of starving warmup indefinitely.
+        constexpr auto kYieldGrace = std::chrono::milliseconds(1500);
+        constexpr auto kTrickleCooldown = std::chrono::milliseconds(120);
+        auto busy_since = std::chrono::steady_clock::time_point{};
+        bool was_busy = false;
+
+        auto acquire_pack_mode = [&]() -> int {
+            // Returns 0 if stopped, 1 for low-priority foreground trickle, 2 for full idle burst.
+            while (!stop.stop_requested()) {
+                if (foreground_busy_.load(std::memory_order_acquire) <= 0) {
+                    was_busy = false;
+                    set_worker_low_priority(false);
+                    return 2;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (!was_busy) {
+                    was_busy = true;
+                    busy_since = now;
+                }
+                if (now - busy_since >= kYieldGrace) {
+                    set_worker_low_priority(true);
+                    return 1;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
             }
-            return !stop.stop_requested();
+            return 0;
         };
 
         size_t cursor = 0;
         while (cursor < cands.size() && !stop.stop_requested()) {
-            // Pause background cudaHostAlloc, working-set trims, and SSD reads while
-            // foreground inference is active so cold-start requests pay zero WDDM/NVMe
-            // contention.
-            if (!wait_while_foreground_busy()) break;
+            const int mode = acquire_pack_mode();
+            if (mode == 0) break;
+            const bool trickle = (mode == 1);
 
-            const int cap = static_cast<int>(std::min<size_t>(kSlabSlots, cands.size() - cursor));
+            const int slab_limit = trickle ? kTrickleSlabSlots : kSlabSlots;
+            const int cap = static_cast<int>(std::min<size_t>(static_cast<size_t>(slab_limit), cands.size() - cursor));
             const size_t slab_bytes = static_cast<size_t>(cap) * unit;
             size_t avail = query_host_available_memory_bytes();
             if (avail > 0 && (avail <= floor_bytes_ || avail - floor_bytes_ < slab_bytes)) {
+                if (trickle) {
+                    // Never force a working-set trim while foreground inference is active;
+                    // wait briefly for idle headroom or request completion.
+                    std::this_thread::sleep_for(kTrickleCooldown);
+                    continue;
+                }
                 // Reclaim clean read-only mmap pages first so file cache does not
                 // masquerade as private desktop RAM pressure.
                 (void)elastic_host::reclaim_if_pressured(/*force=*/true);
@@ -358,8 +408,6 @@ private:
                     break;
                 }
             }
-
-            if (!wait_while_foreground_busy()) break;
 
             Slab slab;
             slab.slot_begin = static_cast<int>(cursor);
@@ -375,19 +423,36 @@ private:
 
             std::atomic<int> next_i{0};
             std::atomic<bool> aborted{false};
-            auto pack_worker = [&]() {
+            auto pack_worker = [&](unsigned tid, bool yield_on_fg) {
+                auto fg_mid_since = std::chrono::steady_clock::time_point{};
+                bool fg_mid_seen = false;
+                bool mid_trickle = false;
                 while (!aborted.load(std::memory_order_relaxed)) {
                     if (stop.stop_requested()) {
                         aborted.store(true, std::memory_order_relaxed);
                         break;
                     }
-                    // Yield politely mid-slab if a foreground request arrives.
-                    while (!stop.stop_requested() && foreground_busy_.load(std::memory_order_acquire) > 0) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                    }
-                    if (stop.stop_requested()) {
-                        aborted.store(true, std::memory_order_relaxed);
-                        break;
+                    // In idle burst mode, if a new foreground request arrives mid-slab,
+                    // yield for the grace window; if the request continues past grace,
+                    // drop helper threads (tid > 0) and let tid 0 finish gently at
+                    // low priority so mid-slab work can never starve indefinitely.
+                    if (yield_on_fg && foreground_busy_.load(std::memory_order_acquire) > 0) {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (!fg_mid_seen) {
+                            fg_mid_seen = true;
+                            fg_mid_since = now;
+                        }
+                        if (now - fg_mid_since < kYieldGrace) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                            continue;
+                        }
+                        if (tid > 0) break;
+                        if (!mid_trickle) {
+                            mid_trickle = true;
+                            set_worker_low_priority(true);
+                        }
+                    } else {
+                        fg_mid_seen = false;
                     }
                     const int i = next_i.fetch_add(1, std::memory_order_relaxed);
                     if (i >= cap) break;
@@ -401,16 +466,17 @@ private:
                         store.expert(1, c.e).pack(slab.up_host.get() + static_cast<size_t>(i) * unit_up_, 0, unit_up_);
                     if (unit_down_ > 0)
                         store.expert(2, c.e).pack(slab.down_host.get() + static_cast<size_t>(i) * unit_down_, 0, unit_down_);
+                    if (mid_trickle) std::this_thread::sleep_for(std::chrono::milliseconds(8));
                 }
             };
-            const unsigned n_threads = std::min<unsigned>(pack_threads, static_cast<unsigned>(cap));
+            const unsigned n_threads = trickle ? 1u : std::min<unsigned>(pack_threads, static_cast<unsigned>(cap));
             if (n_threads <= 1) {
-                pack_worker();
+                pack_worker(0u, /*yield_on_fg=*/!trickle);
             } else {
                 std::vector<std::thread> readers;
                 readers.reserve(n_threads - 1);
-                for (unsigned t = 1; t < n_threads; ++t) readers.emplace_back(pack_worker);
-                pack_worker();
+                for (unsigned t = 1; t < n_threads; ++t) readers.emplace_back(pack_worker, t, /*yield_on_fg=*/true);
+                pack_worker(0u, /*yield_on_fg=*/true);
                 for (auto& th : readers) th.join();
             }
             if (aborted.load(std::memory_order_relaxed)) break;
@@ -433,13 +499,26 @@ private:
             ready_slots_.fetch_add(cap, std::memory_order_release);
             cursor += static_cast<size_t>(cap);
 
-            // Periodically trim clean mmap source pages read during packing so
-            // they do not double-count against our newly pinned slabs.
-            if ((cursor / kSlabSlots) % 8 == 0) {
+            if (trickle) {
+                // Duty-cycle between micro-slabs during continuous foreground decode;
+                // wake early if foreground goes idle so burst mode resumes immediately.
+                const auto wake_at = std::chrono::steady_clock::now() + kTrickleCooldown;
+                while (!stop.stop_requested() &&
+                       foreground_busy_.load(std::memory_order_acquire) > 0 &&
+                       std::chrono::steady_clock::now() < wake_at) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                }
+            } else if ((cursor / kSlabSlots) % 8 == 0 &&
+                       foreground_busy_.load(std::memory_order_acquire) <= 0) {
+                // Periodically trim clean mmap source pages read during idle packing so
+                // they do not double-count against our newly pinned slabs.
                 (void)elastic_host::reclaim_if_pressured(/*force=*/false);
             }
         }
-        (void)elastic_host::reclaim_if_pressured(/*force=*/false);
+        set_worker_low_priority(false);
+        if (foreground_busy_.load(std::memory_order_acquire) <= 0) {
+            (void)elastic_host::reclaim_if_pressured(/*force=*/false);
+        }
         if (prev >= 0 && prev != device_id_) (void)cudaSetDevice(prev);
         packing_.store(false, std::memory_order_release);
 

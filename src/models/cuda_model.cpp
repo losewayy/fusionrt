@@ -467,10 +467,40 @@ CudaWarmupStatus FusionModel::cuda_warmup_status() const {
     return weights_ ? weights_->warmup_status() : CudaWarmupStatus{};
 }
 
+size_t FusionModel::cuda_moe_lifetime_observations() const {
+    const std::lock_guard lock(cuda_mutex_);
+    if (!weights_) return 0;
+    size_t max_obs = 0;
+    for (const auto& p : weights_->moe_pools()) {
+        if (p && p->lifetime_observations > 0)
+            max_obs = std::max(max_obs, static_cast<size_t>(p->lifetime_observations));
+    }
+    return max_obs;
+}
+
 bool FusionModel::save_moe_fprof_cuda(const std::string& path, size_t min_observations) const {
     if (path.empty()) return false;
     const std::lock_guard lock(cuda_mutex_);
     const auto fspath = std::filesystem::path(std::u8string(path.begin(), path.end()));
+    auto write_atomic = [&](const auto& arena, const std::string& pf) -> bool {
+        std::error_code ec;
+        if (fspath.has_parent_path()) std::filesystem::create_directories(fspath.parent_path(), ec);
+        auto tmp = fspath;
+        tmp += ".tmp";
+        if (!arena.save_fprof(tmp, pf)) return false;
+        std::filesystem::rename(tmp, fspath, ec);
+        if (ec) {
+            // Fallback for platforms/filesystems where rename does not replace existing targets.
+            std::filesystem::remove(fspath, ec);
+            ec.clear();
+            std::filesystem::rename(tmp, fspath, ec);
+            if (ec) {
+                std::filesystem::remove(tmp, ec);
+                return arena.save_fprof(fspath, pf);
+            }
+        }
+        return true;
+    };
     const auto prefetch = weights_->moe_prefetch() ? weights_->moe_prefetch()->fprof_section() : std::string{};
     const auto& pools = weights_->moe_pools();
     if (!pools.empty()) {
@@ -494,8 +524,6 @@ bool FusionModel::save_moe_fprof_cuda(const std::string& path, size_t min_observ
         }
         if (min_observations > 0 && max_observations < min_observations) return false;
         if (total_layers > 0 && experts > 0 && total_slots > 0 && total_slots < total_layers * experts) {
-            std::error_code ec;
-            if (fspath.has_parent_path()) std::filesystem::create_directories(fspath.parent_path(), ec);
             GlobalExpertArena::Config cfg{};
             cfg.num_layers = total_layers;
             cfg.experts_per_layer = experts;
@@ -517,14 +545,12 @@ bool FusionModel::save_moe_fprof_cuda(const std::string& path, size_t min_observ
                     merged.set_heat(lr.model_moe_index, layer_heat);
                 }
             }
-            return merged.save_fprof(fspath, prefetch);
+            return write_atomic(merged, prefetch);
         }
     }
     if (min_observations > 0) return false;
     if (const auto& prior = weights_->global_expert_arena(); prior && prior->initialized()) {
-        std::error_code ec;
-        if (fspath.has_parent_path()) std::filesystem::create_directories(fspath.parent_path(), ec);
-        return prior->save_fprof(fspath, prefetch);
+        return write_atomic(*prior, prefetch);
     }
     return false;
 }

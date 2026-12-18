@@ -84,6 +84,7 @@ struct CudaServeLifecycle {
     ServeIdlePolicy idle;
     std::function<void()> on_load;
     std::function<void()> on_unload;
+    std::function<void()> on_turn_complete;
     std::function<const VisionEncoder*()> vision;
     std::function<FusionModel*()> draft;
     std::function<bool()> has_vision;

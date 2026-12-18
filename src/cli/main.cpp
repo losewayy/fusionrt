@@ -1373,6 +1373,21 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         vision.reset();
         draft.reset();
     };
+    const std::string periodic_fprof_path = !placement.save_heat_profile.empty()
+        ? placement.save_heat_profile
+        : (!placement.no_heat_profile ? cli::default_fprof_cache_path(path) : std::string{});
+    size_t next_fprof_milestone = 256;
+    if (!periodic_fprof_path.empty()) {
+        lifecycle.on_turn_complete = [&model, periodic_fprof_path, &next_fprof_milestone] {
+            const size_t obs = model.cuda_moe_lifetime_observations();
+            if (obs < next_fprof_milestone) return;
+            if (model.save_moe_fprof_cuda(periodic_fprof_path, next_fprof_milestone)) {
+                std::clog << "auto-config: checkpointed MoE fprof (" << obs << " observations) -> "
+                          << periodic_fprof_path << '\n';
+                next_fprof_milestone = obs + 4096;
+            }
+        };
+    }
     if (!mmproj.empty()) {
         lifecycle.has_vision = [&] { return true; };
         lifecycle.vision = [&] { return vision.get(); };

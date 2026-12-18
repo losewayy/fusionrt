@@ -765,6 +765,9 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             auto task = post(enqueue, req, protocol, pipe->cancelled, *turn);
             for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
             turn->finish(pipe->cancelled.load(std::memory_order_relaxed) ? "cancelled" : "completed");
+            if (backend.on_turn_complete) {
+                try { backend.on_turn_complete(); } catch (...) {}
+            }
             co_return;
         } catch (const PromptContextError& e) {
             error(enqueue, "400 Bad Request", e.what(), protocol, "context_length_exceeded");
@@ -983,6 +986,7 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
     backend.backend_name = "cuda";
     backend.dashboard_port = lifecycle.dashboard_port;
     backend.behavior = lifecycle.behavior;
+    backend.on_turn_complete = lifecycle.on_turn_complete;
     backend.device_name = ctx.info().name;
     backend.max_context = model.cuda_is_loaded() ? std::min(cfg.dense.max_seq_len, model.cuda_max_active_tokens())
                                                  : cfg.dense.max_seq_len;
