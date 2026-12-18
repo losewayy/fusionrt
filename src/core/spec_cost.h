@@ -272,8 +272,12 @@ private:
                 // shallower conditional rate (weight 1.5) so a single unlucky miss at
                 // depth 2 cannot poison depths 2..7.
                 const double prior = k == 1 ? 0.5 : std::min(conditional, 0.90);
-                const double w_prior = k == 1 ? 1.0 : 3.0;
                 if (p.measured) {
+                    // Continuous probabilities (e.g. Rao-Blackwellized overlap) already
+                    // represent expected rates and do not need cold 0.5 shrinkage; binary
+                    // {0, 1} outcomes use hierarchical Beta shrinkage so one miss at depth 2
+                    // does not poison deeper widths.
+                    const double w_prior = p.has_continuous ? 0.0 : (k == 1 ? 1.0 : 3.0);
                     conditional = (w_prior * prior + p.samples * p.mean) / (w_prior + p.samples);
                 } else if (explore && !verify_[k].measured) {
                     conditional = std::min(prior, 0.5 * (prior + 0.5));
@@ -415,13 +419,16 @@ private:
     struct ConditionalRate {
         double mean = 0.5;
         bool measured = false;
+        bool has_continuous = false;
         double samples = 0;
         double observations = 0;
         void observe(double value) {
             if (!(value >= 0 && value <= 1)) return;
             // Continuous Rao-Blackwellized probabilities carry much lower variance
             // than binary accept/reject coin flips; give them slightly faster weight.
-            const double w = (value > 0.0 && value < 1.0) ? 1.5 : 1.0;
+            const bool is_cont = (value > 0.0 && value < 1.0);
+            if (is_cont) has_continuous = true;
+            const double w = is_cont ? 1.5 : 1.0;
             observations += w;
             const double next_samples = std::min(samples + w, 1.0 + std::sqrt(1.0 + observations));
             mean = measured ? (mean + (w / next_samples) * (value - mean)) : value;
