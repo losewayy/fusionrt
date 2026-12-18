@@ -2,10 +2,10 @@
 
 #include "fusionrt/cost_model.h"
 #include "fusionrt/elastic_host_memory.h"
+#include "expert_store.h"
 
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "fusionrt/cuda_backend.h"
-#include "expert_store.h"
 #include "../core/cpu_moe.h"
 #endif
 
@@ -14,10 +14,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <span>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -29,7 +33,19 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef PSAPI_VERSION
+#define PSAPI_VERSION 2
+#endif
 #include <windows.h>
+#include <psapi.h>
+#include <cwchar>
+#else
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <fstream>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace fusionrt {
@@ -49,6 +65,525 @@ inline int compute_pin_l2_borrow_cover(int l1_slots, int num_experts) noexcept {
     const int cover_width = std::max(0, num_experts) * 2;
     return std::max(0, l1_slots - cover_width);
 }
+
+// Page/sector-aligned reusable scratch buffer for OS-cache-bypassing file I/O.
+class AlignedBounceBuffer {
+public:
+    AlignedBounceBuffer() = default;
+    ~AlignedBounceBuffer() { reset(); }
+    AlignedBounceBuffer(const AlignedBounceBuffer&) = delete;
+    AlignedBounceBuffer& operator=(const AlignedBounceBuffer&) = delete;
+    AlignedBounceBuffer(AlignedBounceBuffer&& other) noexcept
+        : data_(std::exchange(other.data_, nullptr)),
+          capacity_(std::exchange(other.capacity_, 0)),
+          alignment_(std::exchange(other.alignment_, 0)) {}
+    AlignedBounceBuffer& operator=(AlignedBounceBuffer&& other) noexcept {
+        if (this != &other) {
+            reset();
+            data_ = std::exchange(other.data_, nullptr);
+            capacity_ = std::exchange(other.capacity_, 0);
+            alignment_ = std::exchange(other.alignment_, 0);
+        }
+        return *this;
+    }
+
+    uint8_t* ensure(size_t bytes, size_t alignment) noexcept {
+        if (bytes == 0) return nullptr;
+        const size_t align = std::max<size_t>(alignment, 4096u);
+        if ((align & (align - 1)) != 0) return nullptr;
+        const size_t gran = std::max<size_t>(align, 65536u);
+        if (bytes > std::numeric_limits<size_t>::max() - gran) return nullptr;
+        const size_t rounded = (bytes + gran - 1) & ~(gran - 1);
+        if (data_ && capacity_ >= rounded && alignment_ >= align) return data_;
+
+        reset();
+#ifdef _WIN32
+        void* p = VirtualAlloc(nullptr, rounded, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!p) return nullptr;
+        data_ = static_cast<uint8_t*>(p);
+        capacity_ = rounded;
+        alignment_ = std::max<size_t>(align, 65536u);
+#else
+        void* p = nullptr;
+        if (posix_memalign(&p, align, rounded) != 0 || !p) return nullptr;
+        data_ = static_cast<uint8_t*>(p);
+        capacity_ = rounded;
+        alignment_ = align;
+#endif
+        return data_;
+    }
+
+    void reset() noexcept {
+        if (!data_) return;
+#ifdef _WIN32
+        (void)VirtualFree(data_, 0, MEM_RELEASE);
+#else
+        std::free(data_);
+#endif
+        data_ = nullptr;
+        capacity_ = 0;
+        alignment_ = 0;
+    }
+
+    uint8_t* data() const noexcept { return data_; }
+    size_t capacity() const noexcept { return capacity_; }
+    size_t alignment() const noexcept { return alignment_; }
+
+private:
+    uint8_t* data_ = nullptr;
+    size_t capacity_ = 0;
+    size_t alignment_ = 0;
+};
+
+// Resolves read-only mmap weight views to their backing OS files and reads
+// requested spans directly without faulting mmap pages into the process
+// working set or polluting the OS page cache.
+//
+// - Windows: CreateFileW(FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN |
+//   FILE_FLAG_OVERLAPPED) + sector-aligned bounce buffer + positional ReadFile.
+// - Linux: pread + posix_fadvise(..., POSIX_FADV_DONTNEED).
+//
+// Synthetic/in-memory views, partial mappings, or volumes rejecting unbuffered
+// I/O return false/nullptr so callers transparently fall back to mapped pack().
+class DirectMappedReader {
+public:
+    struct ThreadScratch {
+        AlignedBounceBuffer values_buf;
+        AlignedBounceBuffer scales_buf;
+#ifdef _WIN32
+        HANDLE event = nullptr;
+        ThreadScratch() = default;
+        ~ThreadScratch() {
+            if (event) CloseHandle(event);
+        }
+        ThreadScratch(const ThreadScratch&) = delete;
+        ThreadScratch& operator=(const ThreadScratch&) = delete;
+        ThreadScratch(ThreadScratch&& other) noexcept
+            : values_buf(std::move(other.values_buf)),
+              scales_buf(std::move(other.scales_buf)),
+              event(std::exchange(other.event, nullptr)) {}
+        ThreadScratch& operator=(ThreadScratch&& other) noexcept {
+            if (this != &other) {
+                if (event) CloseHandle(event);
+                values_buf = std::move(other.values_buf);
+                scales_buf = std::move(other.scales_buf);
+                event = std::exchange(other.event, nullptr);
+            }
+            return *this;
+        }
+#endif
+    };
+
+    DirectMappedReader() = default;
+    DirectMappedReader(const DirectMappedReader&) = delete;
+    DirectMappedReader& operator=(const DirectMappedReader&) = delete;
+
+    const uint8_t* read_view(std::span<const uint8_t> view,
+                             AlignedBounceBuffer& buf,
+                             ThreadScratch& scratch) {
+        if (view.empty()) return nullptr;
+        auto entry = resolve_entry(view.data(), view.size());
+        if (!entry || entry->failed.load(std::memory_order_relaxed)) return nullptr;
+
+        const auto addr = reinterpret_cast<uintptr_t>(view.data());
+        const uint64_t rel = static_cast<uint64_t>(addr - entry->base);
+        if (rel > entry->span_size || view.size() > entry->span_size - rel) return nullptr;
+        const uint64_t file_offset = entry->map_offset + rel;
+        if (file_offset > entry->file_size || view.size() > entry->file_size - file_offset) return nullptr;
+
+#ifdef _WIN32
+        const size_t sector = entry->sector_size;
+        const uint64_t aligned_offset = file_offset & ~static_cast<uint64_t>(sector - 1);
+        const size_t prefix = static_cast<size_t>(file_offset - aligned_offset);
+        if (view.size() > std::numeric_limits<size_t>::max() - prefix - sector) return nullptr;
+        const size_t total_needed = prefix + view.size();
+        const size_t aligned_len = (total_needed + sector - 1) & ~(sector - 1);
+        uint8_t* dst = buf.ensure(aligned_len, sector);
+        if (!dst) return nullptr;
+        if (!scratch.event) scratch.event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!scratch.event) return nullptr;
+
+        constexpr size_t kMaxChunk = size_t{4} << 20;
+        size_t pos = 0;
+        while (pos < total_needed) {
+            const size_t chunk_aligned = std::min(kMaxChunk, aligned_len - pos);
+            const size_t chunk_needed = std::min(chunk_aligned, total_needed - pos);
+            const uint64_t cur_off = aligned_offset + pos;
+            if (!ResetEvent(scratch.event)) return nullptr;
+            OVERLAPPED ov{};
+            ov.hEvent = scratch.event;
+            ov.Offset = static_cast<DWORD>(cur_off & 0xffffffffull);
+            ov.OffsetHigh = static_cast<DWORD>(cur_off >> 32);
+            const BOOL ok = ReadFile(entry->file, dst + pos, static_cast<DWORD>(chunk_aligned), nullptr, &ov);
+            if (!ok && GetLastError() != ERROR_IO_PENDING) {
+                entry->failed.store(true, std::memory_order_relaxed);
+                return nullptr;
+            }
+            DWORD got = 0;
+            if (!GetOverlappedResult(entry->file, &ov, &got, TRUE) || got < chunk_needed) {
+                entry->failed.store(true, std::memory_order_relaxed);
+                return nullptr;
+            }
+            pos += chunk_aligned;
+        }
+        return dst + prefix;
+#else
+        (void)scratch;
+        uint8_t* dst = buf.ensure(view.size(), 4096u);
+        if (!dst) return nullptr;
+        size_t done = 0;
+        while (done < view.size()) {
+            const ssize_t n = ::pread(entry->fd, dst + done, view.size() - done,
+                                      static_cast<off_t>(file_offset + done));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                entry->failed.store(true, std::memory_order_relaxed);
+                return nullptr;
+            }
+            if (n == 0) {
+                entry->failed.store(true, std::memory_order_relaxed);
+                return nullptr;
+            }
+            done += static_cast<size_t>(n);
+        }
+#ifdef POSIX_FADV_DONTNEED
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        const size_t page = ps > 0 ? static_cast<size_t>(ps) : size_t{4096};
+        const uint64_t adv_off = file_offset & ~static_cast<uint64_t>(page - 1);
+        const uint64_t adv_end = (file_offset + view.size() + page - 1) & ~static_cast<uint64_t>(page - 1);
+        if (adv_end > adv_off) {
+            (void)::posix_fadvise(entry->fd, static_cast<off_t>(adv_off),
+                                  static_cast<off_t>(adv_end - adv_off), POSIX_FADV_DONTNEED);
+        }
+#endif
+        return dst;
+#endif
+    }
+
+    bool pack_backing(const ExpertStore::DirectBacking& backing,
+                      uint8_t* dst,
+                      size_t expected_bytes,
+                      ThreadScratch& scratch) {
+        if (!dst || expected_bytes == 0 || !backing.file_backed ||
+            backing.output_bytes != expected_bytes || backing.values.empty()) {
+            return false;
+        }
+        if (backing.encode) {
+            if (backing.block_bytes == 0 || (expected_bytes % backing.block_bytes) != 0) {
+                return false;
+            }
+            const uint8_t* vals = read_view(backing.values, scratch.values_buf, scratch);
+            if (!vals) return false;
+            const uint8_t* scales = nullptr;
+            if (!backing.scales.empty()) {
+                scales = read_view(backing.scales, scratch.scales_buf, scratch);
+                if (!scales) return false;
+            }
+            backing.encode(vals, scales, backing.global, dst, 0, expected_bytes / backing.block_bytes);
+            return true;
+        }
+        if (backing.values.size() != expected_bytes) return false;
+        const uint8_t* vals = read_view(backing.values, scratch.values_buf, scratch);
+        if (!vals) return false;
+        std::memcpy(dst, vals, expected_bytes);
+        return true;
+    }
+
+    bool pack_expert_plane(const ExpertStore& store,
+                           size_t plane,
+                           int expert_id,
+                           uint8_t* dst,
+                           size_t expected_bytes,
+                           ThreadScratch& scratch) {
+        return pack_backing(store.expert_direct_backing(plane, expert_id), dst, expected_bytes, scratch);
+    }
+
+    bool pack_expert_plane_or_fallback(const ExpertStore& store,
+                                       size_t plane,
+                                       int expert_id,
+                                       uint8_t* dst,
+                                       size_t expected_bytes,
+                                       ThreadScratch& scratch) {
+        if (pack_expert_plane(store, plane, expert_id, dst, expected_bytes, scratch)) {
+            return true;
+        }
+        store.expert(plane, expert_id).pack(dst, 0, expected_bytes);
+        return false;
+    }
+
+    size_t cached_file_count() const {
+        std::shared_lock lock(mu_);
+        size_t count = 0;
+        for (const auto& e : entries_) {
+            if (!e->failed.load(std::memory_order_relaxed) && e->has_open_handle()) ++count;
+        }
+        return count;
+    }
+
+private:
+    struct FileEntry {
+        uintptr_t base = 0;
+        uint64_t map_offset = 0;
+        size_t span_size = 0;
+        uint64_t file_size = 0;
+        size_t sector_size = 4096;
+        std::atomic<bool> failed{false};
+#ifdef _WIN32
+        HANDLE file = INVALID_HANDLE_VALUE;
+        bool has_open_handle() const noexcept { return file != INVALID_HANDLE_VALUE; }
+        ~FileEntry() {
+            if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        }
+#else
+        int fd = -1;
+        bool has_open_handle() const noexcept { return fd >= 0; }
+        ~FileEntry() {
+            if (fd >= 0) ::close(fd);
+        }
+#endif
+    };
+
+    std::shared_ptr<FileEntry> find_cached_locked(uintptr_t addr, size_t len, bool& matched) const {
+        matched = false;
+        for (const auto& e : entries_) {
+            if (addr >= e->base && addr - e->base < e->span_size) {
+                matched = true;
+                if (e->failed.load(std::memory_order_relaxed)) return nullptr;
+                if (len <= e->span_size - (addr - e->base)) return e;
+                return nullptr;
+            }
+        }
+        return nullptr;
+    }
+
+    std::shared_ptr<FileEntry> resolve_entry(const uint8_t* ptr, size_t len) {
+        const auto addr = reinterpret_cast<uintptr_t>(ptr);
+        {
+            std::shared_lock lock(mu_);
+            bool matched = false;
+            auto hit = find_cached_locked(addr, len, matched);
+            if (matched) return hit;
+        }
+
+#ifdef _WIN32
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return nullptr;
+        if (mbi.State != MEM_COMMIT || mbi.Type != MEM_MAPPED || !mbi.AllocationBase) return nullptr;
+        const auto alloc_base = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+
+        std::unique_lock lock(mu_);
+        {
+            bool matched = false;
+            auto hit = find_cached_locked(addr, len, matched);
+            if (matched) return hit;
+        }
+
+        size_t mapped_span = 0;
+        uintptr_t probe = alloc_base;
+        while (true) {
+            MEMORY_BASIC_INFORMATION seg{};
+            if (VirtualQuery(reinterpret_cast<const void*>(probe), &seg, sizeof(seg)) == 0) break;
+            if (seg.AllocationBase != mbi.AllocationBase || seg.State != MEM_COMMIT ||
+                seg.Type != MEM_MAPPED || seg.RegionSize == 0) {
+                break;
+            }
+            mapped_span += static_cast<size_t>(seg.RegionSize);
+            if (probe > std::numeric_limits<uintptr_t>::max() - static_cast<uintptr_t>(seg.RegionSize)) break;
+            probe += static_cast<uintptr_t>(seg.RegionSize);
+        }
+
+        auto record_failed = [&]() -> std::shared_ptr<FileEntry> {
+            auto bad = std::make_shared<FileEntry>();
+            bad->base = alloc_base;
+            bad->span_size = mapped_span;
+            bad->failed.store(true, std::memory_order_relaxed);
+            entries_.push_back(bad);
+            return nullptr;
+        };
+
+        std::wstring device_path;
+        size_t name_cap = 1024;
+        for (;;) {
+            device_path.resize(name_cap);
+            const DWORD n = GetMappedFileNameW(GetCurrentProcess(), mbi.AllocationBase,
+                                               device_path.data(), static_cast<DWORD>(name_cap));
+            if (n == 0) {
+                device_path.clear();
+                break;
+            }
+            if (n < name_cap - 1) {
+                device_path.resize(n);
+                break;
+            }
+            if (name_cap >= 32768) {
+                device_path.clear();
+                break;
+            }
+            name_cap *= 2;
+        }
+        if (device_path.empty()) return record_failed();
+
+        constexpr DWORD kShare = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        constexpr DWORD kFlags = FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OVERLAPPED;
+
+        std::wstring open_path = L"\\\\?\\GLOBALROOT";
+        open_path += device_path;
+        HANDLE h = CreateFileW(open_path.c_str(), GENERIC_READ, kShare, nullptr, OPEN_EXISTING, kFlags, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            wchar_t drives[512]{};
+            const DWORD dlen = GetLogicalDriveStringsW(static_cast<DWORD>(std::size(drives) - 1), drives);
+            for (const wchar_t* p = drives; p < drives + dlen && *p; p += std::wcslen(p) + 1) {
+                wchar_t letter[3] = {p[0], L':', L'\0'};
+                wchar_t target[1024]{};
+                const DWORD tlen = QueryDosDeviceW(letter, target, static_cast<DWORD>(std::size(target)));
+                if (tlen == 0) continue;
+                const size_t prefix_len = std::wcslen(target);
+                if (prefix_len > 0 && device_path.size() > prefix_len &&
+                    device_path.compare(0, prefix_len, target, prefix_len) == 0 &&
+                    device_path[prefix_len] == L'\\') {
+                    std::wstring dos_path = L"\\\\?\\";
+                    dos_path.append(letter, 2);
+                    dos_path.append(device_path, prefix_len, std::wstring::npos);
+                    h = CreateFileW(dos_path.c_str(), GENERIC_READ, kShare, nullptr, OPEN_EXISTING, kFlags, nullptr);
+                    if (h != INVALID_HANDLE_VALUE) break;
+                }
+            }
+        }
+        if (h == INVALID_HANDLE_VALUE) return record_failed();
+
+        LARGE_INTEGER fsz{};
+        // Require a whole-file mapping starting at offset 0 (matching map_readonly_file):
+        // mapped_span >= file_size guarantees the view covers the entire file from byte 0.
+        if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart <= 0 ||
+            mapped_span < static_cast<uint64_t>(fsz.QuadPart)) {
+            CloseHandle(h);
+            return record_failed();
+        }
+
+        size_t sector = 4096;
+#if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0602
+        FILE_STORAGE_INFO sinfo{};
+        if (GetFileInformationByHandleEx(h, FileStorageInfo, &sinfo, sizeof(sinfo))) {
+            auto consider = [&](DWORD v) {
+                if (v > sector && v <= 65536 && (v & (v - 1)) == 0) sector = static_cast<size_t>(v);
+            };
+            consider(sinfo.LogicalBytesPerSector);
+            consider(sinfo.PhysicalBytesPerSectorForAtomicity);
+        }
+#endif
+
+        auto entry = std::make_shared<FileEntry>();
+        entry->base = alloc_base;
+        entry->map_offset = 0;
+        entry->file_size = static_cast<uint64_t>(fsz.QuadPart);
+        entry->span_size = static_cast<size_t>(std::min<uint64_t>(mapped_span, entry->file_size));
+        entry->sector_size = sector;
+        entry->file = h;
+        entries_.push_back(entry);
+
+        if (addr >= entry->base && addr - entry->base < entry->span_size &&
+            len <= entry->span_size - (addr - entry->base)) {
+            return entry;
+        }
+        return nullptr;
+#else
+        std::unique_lock lock(mu_);
+        {
+            bool matched = false;
+            auto hit = find_cached_locked(addr, len, matched);
+            if (matched) return hit;
+        }
+
+        std::ifstream maps("/proc/self/maps");
+        if (!maps) return nullptr;
+        std::string line;
+        uintptr_t map_start = 0;
+        uintptr_t map_end = 0;
+        uint64_t map_off = 0;
+        std::string pathname;
+        bool in_range = false;
+        bool file_ok = false;
+
+        while (std::getline(maps, line)) {
+            const auto dash = line.find('-');
+            if (dash == std::string::npos) continue;
+            const auto sp1 = line.find(' ', dash + 1);
+            if (sp1 == std::string::npos) continue;
+            const uintptr_t s = static_cast<uintptr_t>(std::strtoull(line.c_str(), nullptr, 16));
+            const uintptr_t e = static_cast<uintptr_t>(std::strtoull(line.c_str() + dash + 1, nullptr, 16));
+            if (addr < s || addr >= e) continue;
+            in_range = true;
+            map_start = s;
+            map_end = e;
+
+            size_t pos = sp1 + 1;
+            const auto sp2 = line.find(' ', pos);
+            if (sp2 == std::string::npos || line[pos] != 'r') break;
+            pos = sp2 + 1;
+            const auto sp3 = line.find(' ', pos);
+            if (sp3 == std::string::npos) break;
+            map_off = static_cast<uint64_t>(std::strtoull(line.c_str() + pos, nullptr, 16));
+            pos = sp3 + 1;
+            const auto sp4 = line.find(' ', pos);  // dev
+            if (sp4 == std::string::npos) break;
+            pos = sp4 + 1;
+            const auto sp5 = line.find(' ', pos);  // inode
+            if (sp5 == std::string::npos) break;
+            pos = line.find_first_not_of(" \t", sp5 + 1);
+            if (pos == std::string::npos) break;
+            pathname = line.substr(pos);
+            if (pathname.empty() || pathname[0] != '/') break;
+            if (pathname.size() >= 10 &&
+                pathname.compare(pathname.size() - 10, 10, " (deleted)") == 0) {
+                break;
+            }
+            file_ok = true;
+            break;
+        }
+        if (!in_range) return nullptr;
+
+        auto record_failed = [&]() -> std::shared_ptr<FileEntry> {
+            auto bad = std::make_shared<FileEntry>();
+            bad->base = map_start;
+            bad->span_size = static_cast<size_t>(map_end - map_start);
+            bad->failed.store(true, std::memory_order_relaxed);
+            entries_.push_back(bad);
+            return nullptr;
+        };
+
+        if (!file_ok) return record_failed();
+
+        const int fd = ::open(pathname.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return record_failed();
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+            map_off > static_cast<uint64_t>(st.st_size)) {
+            ::close(fd);
+            return record_failed();
+        }
+#ifdef POSIX_FADV_SEQUENTIAL
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+        auto entry = std::make_shared<FileEntry>();
+        entry->base = map_start;
+        entry->map_offset = map_off;
+        entry->file_size = static_cast<uint64_t>(st.st_size);
+        entry->span_size = static_cast<size_t>(
+            std::min<uint64_t>(static_cast<uint64_t>(map_end - map_start), entry->file_size - map_off));
+        entry->fd = fd;
+        entries_.push_back(entry);
+
+        if (addr >= entry->base && addr - entry->base < entry->span_size &&
+            len <= entry->span_size - (addr - entry->base)) {
+            return entry;
+        }
+        return nullptr;
+#endif
+    }
+
+    mutable std::shared_mutex mu_;
+    std::vector<std::shared_ptr<FileEntry>> entries_;
+};
 
 #ifdef FUSIONRT_ENABLE_CUDA
 
@@ -342,6 +877,10 @@ private:
         const size_t unit = unit_gate_ + unit_up_ + unit_down_;
         const unsigned hw = std::thread::hardware_concurrency();
         const unsigned pack_threads = std::clamp(hw >= 8 ? hw / 4 : 2u, 1u, 4u);
+        DirectMappedReader direct_reader;
+        std::vector<DirectMappedReader::ThreadScratch> scratches(pack_threads);
+        std::atomic<uint64_t> direct_io_planes{0};
+        std::atomic<uint64_t> fallback_planes{0};
         bool low_prio_active = false;
         auto set_worker_low_priority = [&](bool low) {
             if (low == low_prio_active) return;
@@ -460,12 +999,21 @@ private:
                     if (c.pl < 0 || static_cast<size_t>(c.pl) >= stores.size() || !stores[static_cast<size_t>(c.pl)])
                         continue;
                     const auto& store = *stores[static_cast<size_t>(c.pl)];
+                    auto& scratch = scratches[tid];
+                    auto pack_plane = [&](size_t plane, uint8_t* dst, size_t unit_bytes) {
+                        if (unit_bytes == 0) return;
+                        if (direct_reader.pack_expert_plane_or_fallback(store, plane, c.e, dst, unit_bytes, scratch)) {
+                            direct_io_planes.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            fallback_planes.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    };
                     if (unit_gate_ > 0)
-                        store.expert(0, c.e).pack(slab.gate_host.get() + static_cast<size_t>(i) * unit_gate_, 0, unit_gate_);
+                        pack_plane(0, slab.gate_host.get() + static_cast<size_t>(i) * unit_gate_, unit_gate_);
                     if (unit_up_ > 0)
-                        store.expert(1, c.e).pack(slab.up_host.get() + static_cast<size_t>(i) * unit_up_, 0, unit_up_);
+                        pack_plane(1, slab.up_host.get() + static_cast<size_t>(i) * unit_up_, unit_up_);
                     if (unit_down_ > 0)
-                        store.expert(2, c.e).pack(slab.down_host.get() + static_cast<size_t>(i) * unit_down_, 0, unit_down_);
+                        pack_plane(2, slab.down_host.get() + static_cast<size_t>(i) * unit_down_, unit_down_);
                     if (mid_trickle) std::this_thread::sleep_for(std::chrono::milliseconds(8));
                 }
             };
@@ -526,7 +1074,9 @@ private:
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             std::clog << "MoE elastic pinned L2 ready: slots=" << cursor << "/" << cands.size()
                       << " pinned_mib=" << ((cursor * unit) >> 20)
-                      << " bg_pack_ms=" << ms << '\n';
+                      << " bg_pack_ms=" << ms
+                      << " direct_io_planes=" << direct_io_planes.load(std::memory_order_relaxed)
+                      << " fallback_planes=" << fallback_planes.load(std::memory_order_relaxed) << '\n';
         }
     }
 

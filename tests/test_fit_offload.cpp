@@ -6,9 +6,22 @@
 #include "../src/cuda/qwen4_prefill_policy.h"
 
 #include <array>
+#include <atomic>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <numeric>
+#include <thread>
 #include <utility>
+#include <vector>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 using fusionrt::DType;
 using namespace fusionrt::fit_offload;
@@ -499,6 +512,297 @@ void unified_cost_planner_tests() {
                 "Blackwell planner must prefer NVFP4 over K8V4 when F16/Q8_0 spill");
     }
 }
+
+struct TempMappedFile {
+    std::filesystem::path path;
+    std::shared_ptr<const uint8_t> mapping;
+    size_t size = 0;
+
+    static TempMappedFile create(const std::string& tag, const std::vector<uint8_t>& content) {
+        TempMappedFile out;
+        static std::atomic<uint64_t> seq{0};
+        const auto id = seq.fetch_add(1, std::memory_order_relaxed);
+#ifdef _WIN32
+        const auto pid = static_cast<uint64_t>(GetCurrentProcessId());
+#else
+        const auto pid = static_cast<uint64_t>(getpid());
+#endif
+        out.path = std::filesystem::temp_directory_path() /
+            ("fusionrt_l2_direct_io_" + tag + "_" + std::to_string(pid) + "_" + std::to_string(id) + ".bin");
+        {
+            std::ofstream ofs(out.path, std::ios::binary | std::ios::trunc);
+            require(static_cast<bool>(ofs), "Failed to create temporary direct-IO test file");
+            ofs.write(reinterpret_cast<const char*>(content.data()),
+                      static_cast<std::streamsize>(content.size()));
+            require(static_cast<bool>(ofs), "Failed to write temporary direct-IO test file");
+        }
+        out.size = content.size();
+#ifdef _WIN32
+        HANDLE fh = CreateFileW(out.path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        require(fh != INVALID_HANDLE_VALUE, "Failed to open temporary file for mapping");
+        HANDLE fm = CreateFileMappingW(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        CloseHandle(fh);
+        require(fm != nullptr, "Failed to create file mapping for direct-IO test");
+        const auto* view = static_cast<const uint8_t*>(MapViewOfFile(fm, FILE_MAP_READ, 0, 0, 0));
+        CloseHandle(fm);
+        require(view != nullptr, "Failed to map temporary file for direct-IO test");
+        out.mapping = std::shared_ptr<const uint8_t>(view, [](const uint8_t* p) { UnmapViewOfFile(p); });
+#else
+        const int fd = ::open(out.path.c_str(), O_RDONLY | O_CLOEXEC);
+        require(fd >= 0, "Failed to open temporary file for mmap");
+        void* view = ::mmap(nullptr, out.size, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        require(view != MAP_FAILED, "Failed to mmap temporary file for direct-IO test");
+        const size_t sz = out.size;
+        out.mapping = std::shared_ptr<const uint8_t>(static_cast<const uint8_t*>(view),
+                                                     [sz](const uint8_t* p) { ::munmap(const_cast<uint8_t*>(p), sz); });
+#endif
+        return out;
+    }
+
+    ~TempMappedFile() {
+        mapping.reset();
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    }
+    TempMappedFile() = default;
+    TempMappedFile(const TempMappedFile&) = delete;
+    TempMappedFile& operator=(const TempMappedFile&) = delete;
+    TempMappedFile(TempMappedFile&&) noexcept = default;
+    TempMappedFile& operator=(TempMappedFile&&) noexcept = default;
+};
+
+template <DType Format>
+void test_encode_nvfp4_blocks(const uint8_t* packed, const uint8_t* scales, float global,
+                              uint8_t* output, size_t first, size_t count) noexcept {
+    constexpr size_t stride = fusionrt::dtype_type_size(Format);
+    for (size_t b = first; b < first + count; ++b, output += stride) {
+        std::memcpy(output, scales + b * 4, 4);
+        for (int group = 0; group < 4; ++group) {
+            const uint8_t* src = packed + b * 32 + group * 8;
+            auto* dst = output + 4 + group * 8;
+            for (int i = 0; i < 4; ++i) {
+                dst[2 * i] = static_cast<uint8_t>((src[i] & 15u) | ((src[4 + i] & 15u) << 4));
+                dst[2 * i + 1] = static_cast<uint8_t>((src[i] >> 4) | (src[4 + i] & 0xf0u));
+            }
+        }
+        if constexpr (Format == DType::NVFP4_SCALED) {
+            std::memcpy(output + fusionrt::dtype_type_size(DType::NVFP4), &global, sizeof(global));
+        }
+    }
+}
+
+void direct_io_l2_reader_and_parity() {
+    using namespace fusionrt;
+
+    // 1. Sector-aligned / unaligned / non-sector-EOF direct reads + zero mmap working-set faults.
+    {
+        constexpr size_t kFileSize = 1048576 + 137;  // >1 MiB, intentionally non-sector-multiple EOF
+        std::vector<uint8_t> expected(kFileSize);
+        for (size_t i = 0; i < kFileSize; ++i) {
+            expected[i] = static_cast<uint8_t>((i * 131u + (i >> 8) * 17u + 0x5au) & 0xffu);
+        }
+        auto tmp = TempMappedFile::create("aligned", expected);
+
+        DirectMappedReader reader;
+        DirectMappedReader::ThreadScratch scratch;
+        const std::array<std::pair<size_t, size_t>, 6> slices{{
+            {0, 17},
+            {13, 4096},
+            {4096, 8192},
+            {kFileSize - 5000, 5000},
+            {kFileSize - 1, 1},
+            {37, kFileSize - 37},
+        }};
+        for (const auto [off, len] : slices) {
+            const uint8_t* got = reader.read_view({tmp.mapping.get() + off, len}, scratch.values_buf, scratch);
+            require(got != nullptr, "DirectMappedReader must read whole-file mapped spans via direct I/O");
+            require(std::memcmp(got, expected.data() + off, len) == 0,
+                    "DirectMappedReader bytes must match file contents bit-for-bit");
+        }
+        require(reader.cached_file_count() == 1, "DirectMappedReader must cache and reuse the open handle per mapping");
+
+#ifdef _WIN32
+        // Verify direct reads never faulted the untouched mmap view into our process working set.
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        const size_t page = si.dwPageSize ? static_cast<size_t>(si.dwPageSize) : size_t{4096};
+        const size_t num_pages = kFileSize / page;
+        std::vector<PSAPI_WORKING_SET_EX_INFORMATION> ws(num_pages);
+        for (size_t p = 0; p < num_pages; ++p) {
+            ws[p].VirtualAddress = const_cast<uint8_t*>(tmp.mapping.get() + p * page);
+        }
+        if (K32QueryWorkingSetEx(GetCurrentProcess(), ws.data(),
+                                 static_cast<DWORD>(ws.size() * sizeof(ws[0])))) {
+            size_t resident_pages = 0;
+            for (const auto& entry : ws) {
+                if (entry.VirtualAttributes.Valid) ++resident_pages;
+            }
+            require(resident_pages == 0,
+                    "Direct-IO reads must not fault untouched mmap pages into the process working set");
+        }
+#endif
+    }
+
+    // 2. Concurrent multi-thread raw GGUF-like ExpertStore direct packing parity.
+    {
+        constexpr int kExperts = 16;
+        constexpr size_t kHeaderPad = 96;  // Unaligned GGUF-style data offset
+        const auto desc = Tensor::make_contiguous({kExperts, 4, 256}, DType::Q4_K, Backend::CPU);
+        const size_t plane_bytes = desc.nbytes();
+        const size_t unit = plane_bytes / static_cast<size_t>(kExperts);
+        const size_t total_size = kHeaderPad + plane_bytes * 2 + 113;
+
+        std::vector<uint8_t> raw(total_size);
+        for (size_t i = 0; i < total_size; ++i) {
+            raw[i] = static_cast<uint8_t>((i * 73u + (i >> 5) * 29u + 7u) & 0xffu);
+        }
+        auto tmp = TempMappedFile::create("gguf_store", raw);
+
+        auto gate = HostTensor::mapped(desc, {tmp.mapping, tmp.mapping.get() + kHeaderPad}, plane_bytes);
+        auto down = HostTensor::mapped(desc, {tmp.mapping, tmp.mapping.get() + kHeaderPad + plane_bytes}, plane_bytes);
+        const auto store = ExpertStore::from_mapped(gate, {}, down);
+        require(static_cast<bool>(store), "File-backed GGUF-like ExpertStore must construct cleanly");
+
+        DirectMappedReader reader;
+        constexpr unsigned kThreads = 4;
+        std::vector<DirectMappedReader::ThreadScratch> scratches(kThreads);
+        std::vector<uint8_t> gate_slab(plane_bytes, 0);
+        std::vector<uint8_t> down_slab(plane_bytes, 0);
+        std::atomic<int> next_e{0};
+        std::atomic<int> direct_hits{0};
+
+        std::vector<std::thread> workers;
+        for (unsigned t = 0; t < kThreads; ++t) {
+            workers.emplace_back([&, t]() {
+                while (true) {
+                    const int e = next_e.fetch_add(1, std::memory_order_relaxed);
+                    if (e >= kExperts) break;
+                    if (reader.pack_expert_plane_or_fallback(*store, 0, e, gate_slab.data() + static_cast<size_t>(e) * unit,
+                                                             unit, scratches[t])) {
+                        direct_hits.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (reader.pack_expert_plane_or_fallback(*store, 2, e, down_slab.data() + static_cast<size_t>(e) * unit,
+                                                             unit, scratches[t])) {
+                        direct_hits.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (auto& th : workers) th.join();
+
+        require(direct_hits.load() == kExperts * 2,
+                "All file-backed GGUF ExpertStore planes must pack via direct I/O");
+        require(reader.cached_file_count() == 1,
+                "Concurrent worker threads must share one cached file handle per mapped shard");
+
+        std::vector<uint8_t> ref(unit);
+        for (int e = 0; e < kExperts; ++e) {
+            store->expert(0, e).pack(ref.data(), 0, unit);
+            require(std::memcmp(gate_slab.data() + static_cast<size_t>(e) * unit, ref.data(), unit) == 0,
+                    "Direct-IO packed gate plane must match ExpertStore::pack() bit-for-bit");
+            store->expert(2, e).pack(ref.data(), 0, unit);
+            require(std::memcmp(down_slab.data() + static_cast<size_t>(e) * unit, ref.data(), unit) == 0,
+                    "Direct-IO packed down plane must match ExpertStore::pack() bit-for-bit");
+        }
+    }
+
+    // 3. Safetensors NVFP4 / NVFP4_SCALED encoded triplet DirectBacking parity.
+    {
+        constexpr int64_t kRows = 16;
+        constexpr int64_t kCols = 256;
+        constexpr size_t kNumel = static_cast<size_t>(kRows * kCols);
+        constexpr size_t kValBytes = kNumel / 2;
+        constexpr size_t kScaleBytes = kNumel / 16;
+        constexpr size_t kValOff = 131;  // Intentionally unaligned Safetensors data offset
+        constexpr size_t kScaleOff = kValOff + kValBytes + 57;
+        const size_t file_bytes = kScaleOff + kScaleBytes + 91;
+
+        std::vector<uint8_t> raw(file_bytes);
+        for (size_t i = 0; i < file_bytes; ++i) {
+            raw[i] = static_cast<uint8_t>((i * 37u + 19u) & 0x7eu);  // Valid E4M3 scales (<127) & nibbles
+        }
+        auto tmp = TempMappedFile::create("nvfp4_triplet", raw);
+
+        DirectMappedReader reader;
+        DirectMappedReader::ThreadScratch scratch;
+        const std::span<const uint8_t> vals{tmp.mapping.get() + kValOff, kValBytes};
+        const std::span<const uint8_t> scales{tmp.mapping.get() + kScaleOff, kScaleBytes};
+
+        auto check_format = [&](DType fmt, float global, PackedWeightSource::Encode enc) {
+            const auto out_desc = Tensor::make_contiguous({kRows, kCols}, fmt, Backend::CPU);
+            const size_t out_bytes = out_desc.nbytes();
+            const size_t block_bytes = dtype_type_size(fmt);
+
+            ExpertStore::DirectBacking backing{vals, scales, out_bytes, block_bytes, global, enc, true};
+            std::vector<uint8_t> direct_out(out_bytes, 0);
+            const bool used_direct = reader.pack_backing(backing, direct_out.data(), out_bytes, scratch);
+            require(used_direct, "File-backed NVFP4 DirectBacking must pack via direct I/O");
+
+            PackedWeightSource ref_src{vals.data(), scales.data(), out_bytes, block_bytes, global, enc};
+            std::vector<uint8_t> ref_out(out_bytes, 0);
+            ref_src.pack(ref_out.data(), 0, out_bytes);
+            require(direct_out == ref_out,
+                    "Direct-IO NVFP4 encoded output must match PackedWeightSource::pack() bit-for-bit");
+        };
+
+        check_format(DType::NVFP4, 1.0f, test_encode_nvfp4_blocks<DType::NVFP4>);
+        check_format(DType::NVFP4_SCALED, 0.375f, test_encode_nvfp4_blocks<DType::NVFP4_SCALED>);
+    }
+
+    // 4. Synthetic in-memory ExpertStore automatic fallback parity.
+    {
+        const auto desc = Tensor::make_contiguous({4, 2, 256}, DType::Q4_K, Backend::CPU);
+        auto bytes = std::make_shared<std::vector<uint8_t>>(desc.nbytes());
+        for (size_t i = 0; i < bytes->size(); ++i) {
+            (*bytes)[i] = static_cast<uint8_t>((i * 53u + 11u) & 0xffu);
+        }
+        auto synth = HostTensor::mapped(desc, {bytes, bytes->data()}, bytes->size());
+        const auto store = ExpertStore::from_mapped(synth, {}, synth);
+        require(static_cast<bool>(store), "Synthetic mapped ExpertStore must construct cleanly");
+
+        const size_t unit = store->expert_bytes(0);
+        DirectMappedReader reader;
+        DirectMappedReader::ThreadScratch scratch;
+        std::vector<uint8_t> out(unit, 0);
+        std::vector<uint8_t> ref(unit, 0);
+
+        for (int e = 0; e < 4; ++e) {
+            const bool used_direct = reader.pack_expert_plane_or_fallback(*store, 0, e, out.data(), unit, scratch);
+            require(!used_direct, "Synthetic heap-backed views must cleanly fall back to mapped pack()");
+            store->expert(0, e).pack(ref.data(), 0, unit);
+            require(out == ref, "Fallback pack output must match ExpertStore::pack() bit-for-bit");
+        }
+        require(reader.cached_file_count() == 0, "Synthetic heap-backed views must open zero file handles");
+    }
+
+#ifdef _WIN32
+    // 5. Partial non-zero-offset MapViewOfFile must safely decline direct I/O and fall back.
+    {
+        constexpr size_t kPartialFileSize = 256 * 1024;
+        std::vector<uint8_t> raw(kPartialFileSize, 0x3cu);
+        auto tmp = TempMappedFile::create("partial_view", raw);
+        HANDLE fh = CreateFileW(tmp.path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        require(fh != INVALID_HANDLE_VALUE, "Failed to reopen file for partial view test");
+        HANDLE fm = CreateFileMappingW(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        CloseHandle(fh);
+        require(fm != nullptr, "Failed to create mapping for partial view test");
+        const auto* partial = static_cast<const uint8_t*>(MapViewOfFile(fm, FILE_MAP_READ, 0, 65536, 65536));
+        CloseHandle(fm);
+        require(partial != nullptr, "Failed to map partial view at offset 65536");
+
+        DirectMappedReader reader;
+        DirectMappedReader::ThreadScratch scratch;
+        const uint8_t* got = reader.read_view({partial, 4096}, scratch.values_buf, scratch);
+        UnmapViewOfFile(partial);
+        require(got == nullptr, "Partial non-zero-offset mapping must safely decline direct I/O");
+    }
+#endif
+}
 }  // namespace
 
 int main() {
@@ -514,7 +818,8 @@ int main() {
         cold_expert_sweeps();
         mapped_expert_backing();
         unified_cost_planner_tests();
-        std::cout << "Fit planner: 9 CPU test groups passed\n";
+        direct_io_l2_reader_and_parity();
+        std::cout << "Fit planner: 10 CPU test groups passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Fit planner test failed: " << e.what() << '\n';
