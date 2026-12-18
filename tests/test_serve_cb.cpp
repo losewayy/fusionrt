@@ -250,12 +250,13 @@ void test_telemetry() {
     stats.spec_accepted = 1;
     stats.speculative_active = true;
     stats.used_cuda_graph = true;
-    turn->token(stats);
+    turn->token(stats, 9);
     frame = counters.snapshot();
     const auto& decoding = frame.at("active").as_array().front().as_object();
     check(decoding.at("generated_tokens").as_int() == 2 && decoding.at("spec_proposed").as_int() == 7 &&
-          decoding.at("spec_accepted").as_int() == 1 && std::get<bool>(decoding.at("cuda_graph").val),
-          "Live telemetry counted unverified tokens or dropped acceleration state");
+          decoding.at("spec_accepted").as_int() == 1 && std::get<bool>(decoding.at("cuda_graph").val) &&
+          decoding.at("gpu_resident_experts").as_int() == 9,
+          "Live telemetry counted unverified tokens, dropped acceleration state, or kept stale expert residency");
     stats.prompt_tokens = 150;
     stats.prefilled_tokens = 50;
     stats.generated_tokens = 2;
@@ -268,7 +269,7 @@ void test_telemetry() {
     frame = counters.snapshot();
     const auto& ended = frame.at("recent").as_array().front().as_object();
     check(frame.at("active").as_array().empty() && ended.at("prefill_tok_s").as_double() == 2500 &&
-          ended.at("decode_tok_s").as_double() == 100 && ended.at("gpu_resident_experts").as_int() == 12 &&
+          ended.at("decode_tok_s").as_double() == 100 && ended.at("gpu_resident_experts").as_int() == 9 &&
           !ended.contains("prefill_partial"), "Final telemetry must use measured backend timings");
     auto interrupted = counters.enqueue();
     interrupted->prefilled(80, 60, 12);

@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -233,15 +234,23 @@ public:
                         }
                         if (!entered) continue;
 
-                        if (dynamic_mode_) {
-                            work_(job_, i, count);
-                        } else {
-                            const int64_t total = rows_;
-                            const int64_t chunk = chunk_size_;
-                            for (;;) {
-                                const int64_t b = next_row_.fetch_add(chunk, std::memory_order_relaxed);
-                                if (b >= total) break;
-                                work_(job_, b, std::min(b + chunk, total));
+                        try {
+                            if (dynamic_mode_) {
+                                work_(job_, i, count);
+                            } else {
+                                const int64_t total = rows_;
+                                const int64_t chunk = chunk_size_;
+                                for (;;) {
+                                    const int64_t b = next_row_.fetch_add(chunk, std::memory_order_relaxed);
+                                    if (b >= total) break;
+                                    work_(job_, b, std::min(b + chunk, total));
+                                }
+                            }
+                        } catch (...) {
+                            std::lock_guard exc_lock(exc_mutex_);
+                            if (!worker_exc_) {
+                                worker_exc_ = std::current_exception();
+                                has_worker_exc_.store(true, std::memory_order_release);
                             }
                         }
 
@@ -276,6 +285,8 @@ public:
         // work if any sibling is preempted, while preserving cache locality.
         chunk_size_ = std::max<int64_t>(1, rows / (c * 4));
         next_row_.store(0, std::memory_order_relaxed);
+        worker_exc_ = nullptr;
+        has_worker_exc_.store(false, std::memory_order_relaxed);
         const uint32_t epoch = publish();
         try {
             for (;;) {
@@ -285,9 +296,12 @@ public:
             }
         } catch (...) {
             close_and_wait(epoch);
+            worker_exc_ = nullptr;
+            has_worker_exc_.store(false, std::memory_order_relaxed);
             throw;
         }
         close_and_wait(epoch);
+        rethrow_worker_exception();
     }
 
     void run_dynamic(const void* job, Work work) {
@@ -297,14 +311,19 @@ public:
         job_ = job;
         work_ = work;
         dynamic_mode_ = true;
+        worker_exc_ = nullptr;
+        has_worker_exc_.store(false, std::memory_order_relaxed);
         const uint32_t epoch = publish();
         try {
             work(job, 0, count());
         } catch (...) {
             close_and_wait(epoch);
+            worker_exc_ = nullptr;
+            has_worker_exc_.store(false, std::memory_order_relaxed);
             throw;
         }
         close_and_wait(epoch);
+        rethrow_worker_exception();
     }
 
     int count() const { return static_cast<int>(workers_.size()) + 1; }
@@ -359,7 +378,19 @@ private:
         for (auto& worker : workers_) worker.join();
     }
 
+    void rethrow_worker_exception() {
+        if (has_worker_exc_.load(std::memory_order_acquire)) {
+            std::exception_ptr ex;
+            std::swap(ex, worker_exc_);
+            has_worker_exc_.store(false, std::memory_order_relaxed);
+            std::rethrow_exception(ex);
+        }
+    }
+
     std::mutex dispatch_;
+    std::mutex exc_mutex_;
+    std::exception_ptr worker_exc_;
+    std::atomic<bool> has_worker_exc_{false};
     const void* job_ = nullptr;
     Work work_ = nullptr;
     int64_t rows_ = 0;

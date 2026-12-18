@@ -4,6 +4,7 @@
 #include "fusionrt/weight_codec.h"
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -327,6 +328,47 @@ void test_repacked_prefill_cost() {
     require(plane.prefill_time_ns(7, 1024) == 24 * 1024., "wrong CPU full/tail cost");
 }
 
+void test_workers_dynamic(CpuWorkers& workers) {
+    // Rapid back-to-back epochs verify completion-driven gate transitions
+    // without stale workers racing into the next epoch.
+    for (int round = 0; round < 64; ++round) {
+        constexpr int n = 97;
+        std::vector<int> hits(n, 0);
+        workers.run(n, [&](int64_t begin, int64_t end) {
+            for (int64_t i = begin; i < end; ++i) hits[static_cast<size_t>(i)] += 1;
+        });
+        for (int h : hits) require(h == 1, "CpuWorkers::run must visit every index exactly once");
+
+        std::atomic<int> cursor{0};
+        std::vector<int> dyn_hits(n, 0);
+        workers.run_dynamic([&](int64_t worker_id, int64_t total_workers) {
+            require(worker_id >= 0 && worker_id < total_workers, "invalid dynamic worker id");
+            for (;;) {
+                const int i = cursor.fetch_add(1, std::memory_order_relaxed);
+                if (i >= n) break;
+                dyn_hits[static_cast<size_t>(i)] += 1;
+            }
+        });
+        for (int h : dyn_hits) require(h == 1, "CpuWorkers::run_dynamic must cover every task exactly once");
+    }
+    bool caught = false;
+    try {
+        workers.run(8, [](int64_t begin, int64_t end) {
+            for (int64_t i = begin; i < end; ++i)
+                if (i == 5) throw std::runtime_error("boom");
+        });
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    require(caught, "CpuWorkers::run must propagate worker exceptions");
+    // Pool must remain healthy after an exception.
+    std::atomic<int64_t> acc{0};
+    workers.run(16, [&](int64_t begin, int64_t end) {
+        for (int64_t i = begin; i < end; ++i) acc.fetch_add(i, std::memory_order_relaxed);
+    });
+    require(acc.load() == 120, "CpuWorkers must stay usable after exception");
+}
+
 void test_mapped_nvfp4_chunks(std::mt19937& rng) {
     const auto dot = cpu_moe_mapped_nvfp4_dot(CpuMoeMode::ParallelQ8_1);
     const auto gate_up = cpu_moe_mapped_nvfp4_gate_up_chunk(CpuMoeMode::ParallelQ8_1);
@@ -547,6 +589,7 @@ int main(int argc, char** argv) {
         }
         test_native_q8_1_moe(workers);
         test_repacked_prefill_cost();
+        test_workers_dynamic(workers);
         test_mapped_nvfp4_chunks(rng);
         test_block_nvfp4_chunks(rng);
         test_decode_pipeline(rng);

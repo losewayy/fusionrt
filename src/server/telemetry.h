@@ -28,7 +28,7 @@ public:
         void prefill(int prompt);
         void progress(int cached, int done, double partial);
         void prefilled(int prompt, int cached, int resident);
-        void token(const GenerationStats& live);
+        void token(const GenerationStats& live, int resident = -1);
         void result(const GenerationStats& stats, int reasoning_tokens);
         void finish(const char* phase);
     private:

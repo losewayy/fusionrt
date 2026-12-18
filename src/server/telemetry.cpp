@@ -73,7 +73,7 @@ void Telemetry::Turn::prefilled(int prompt, int cached, int resident) {
     row_->phase = "decode";
 }
 
-void Telemetry::Turn::token(const GenerationStats& live) {
+void Telemetry::Turn::token(const GenerationStats& live, int resident) {
     const auto now = Clock::now();
     std::lock_guard lock(owner_.mutex_);
     auto& r = *row_;
@@ -81,6 +81,7 @@ void Telemetry::Turn::token(const GenerationStats& live) {
         r.first = now;
         r.phase = "decode";
     }
+    if (resident >= 0) r.resident = resident;
     r.graph = live.used_cuda_graph;
     r.proposed = live.spec_proposed;
     r.accepted = live.spec_accepted;

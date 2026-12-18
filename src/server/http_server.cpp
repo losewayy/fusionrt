@@ -294,7 +294,7 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
         return connected && !cancelled.load(std::memory_order_relaxed);
     };
     opts.on_token = [&](int32_t id) {
-        turn.token(completion.stats);
+        turn.token(completion.stats, backend.resident_experts ? backend.resident_experts() : -1);
         if (tokenizer.is_end_of_generation(id)) {
             completion.finish = agent::Finish::stop;
             return false;
