@@ -26,8 +26,12 @@ public:
     static constexpr int max_depth = 7;
 
     // Acceptance at depth d is conditional on reaching that proposal.
-    void observe_acceptance(int depth, double probability) { acceptance_[depth - 1].add(probability, false); }
-    void observe_verify(int width, double ms) { verify_[width - 1].add(ms, true); }
+    void observe_acceptance(int depth, double probability) {
+        if (depth >= 1 && depth <= max_depth) acceptance_[depth - 1].add(probability, false);
+    }
+    void observe_verify(int width, double ms) {
+        if (width >= 1 && width <= max_depth + 1) verify_[width - 1].add(ms, true);
+    }
     void observe_draft(double ms) { draft_.add(ms, true); }
     void observe_draft_state(double ms) { draft_state_.add(ms, true); }
     void observe_catchup(int rows, double ms) { if (rows > 0) catchup_.add(ms / rows, true); }

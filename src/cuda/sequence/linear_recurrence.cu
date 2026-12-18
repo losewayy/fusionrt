@@ -1368,8 +1368,12 @@ void kda_forward_f32(const float* qkv_proj, int qkv_stride,
                      const float* A_log, const float* dt_bias, const float* norm_w,
                      float* conv_state, float* ssm_state, float* out,
                      int rows, int num_heads, int head_dim, float eps, bool bf16_state, cudaStream_t stream) {
-    const int threads = std::min(256, std::max(32, ((head_dim + 31) / 32) * 32));
+    if (rows <= 0 || num_heads <= 0 || head_dim <= 0)
+        throw std::invalid_argument("Invalid KDA recurrence dimensions");
     const size_t smem = (32 + 4 * static_cast<size_t>(head_dim)) * sizeof(float);
+    if (smem > 48u * 1024u)
+        throw std::invalid_argument("KDA head_dim exceeds static 48 KiB shared-memory budget");
+    const int threads = std::min(256, std::max(32, ((head_dim + 31) / 32) * 32));
     if (bf16_state) {
         k_kda_forward<true><<<num_heads, threads, smem, stream>>>(
             qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride,

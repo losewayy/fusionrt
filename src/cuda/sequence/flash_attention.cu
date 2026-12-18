@@ -48,7 +48,7 @@ int gqa_decode_split_capacity(const CostHardware& hw, int visible, int q_heads, 
 
 int gqa_paged_decode_row_splits(int q_heads, int kv_heads, int head_dim, int length,
                                int split_capacity, CudaKvView cache, int sliding_window) {
-    const int visible = sliding_window > 0 ? std::min(length, sliding_window) : length;
+    const int visible = length - attention_first_key(length, sliding_window);
     const int tile = gqa_decode_tile(q_heads / kv_heads, head_dim, visible, split_capacity, cache.dtype, cache);
     // A batch uses one tile shape, but has independent lengths and split counts.
     // Use the same capacities as the equivalent standalone launch.

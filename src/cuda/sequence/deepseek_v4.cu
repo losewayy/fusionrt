@@ -88,10 +88,12 @@ __global__ void k_dsv4_mhc_pre(const float* __restrict__ proj, const float* __re
                 for (int j = 0; j < hc_mult; ++j) s_comb[i * hc_mult + j] *= inv;
             }
         };
-        col_norm();
-        for (int it = 0; it < sinkhorn_iters - 1; ++it) {
-            row_norm();
+        if (sinkhorn_iters > 0) {
             col_norm();
+            for (int it = 0; it < sinkhorn_iters - 1; ++it) {
+                row_norm();
+                col_norm();
+            }
         }
         float* po = post_out + static_cast<int64_t>(row) * hc_mult;
         float* co = comb_out + static_cast<int64_t>(row) * hc_mult * hc_mult;
@@ -450,8 +452,9 @@ __global__ void k_dsv4_route(const float* __restrict__ logits, const float* __re
         float wsum = 0.0f;
         for (int k = 0; k < K; ++k) {
             const int eid = row_eids[k];
-            ids_out[k] = eid;
-            const float s = score_of(eid, mx, sm_sum);
+            const int safe_eid = (eid >= 0 && eid < E) ? eid : 0;
+            ids_out[k] = safe_eid;
+            const float s = (eid >= 0 && eid < E) ? score_of(safe_eid, mx, sm_sum) : 0.0f;
             w_out[k] = s;
             wsum += s;
         }
@@ -463,7 +466,7 @@ __global__ void k_dsv4_route(const float* __restrict__ logits, const float* __re
     // Top-K selection over score + bias
     float best_val[16];
     int best_idx[16];
-    for (int k = 0; k < K; ++k) { best_val[k] = -INFINITY; best_idx[k] = -1; }
+    for (int k = 0; k < K; ++k) { best_val[k] = -INFINITY; best_idx[k] = 0; }
     for (int e = 0; e < E; ++e) {
         const float s = score_of(e, mx, sm_sum) + (bias ? bias[e] : 0.0f);
         int min_k = 0;
@@ -517,6 +520,8 @@ void dsv4_unweighted_rmsnorm_f32(const float* x, float* out, int rows, int width
 void dsv4_mhc_pre_f32(const float* proj, const float* base, const float* scale, const float* streams,
                       float* collapsed, float* post_out, float* comb_out,
                       int rows, int hc_mult, int H, int sinkhorn_iters, float hc_eps, cudaStream_t stream) {
+    if (hc_mult < 1 || hc_mult > 16 || sinkhorn_iters < 0)
+        throw std::invalid_argument("DeepSeek-V4 mHC pre requires 1 <= hc_mult <= 16 and sinkhorn_iters >= 0");
     k_dsv4_mhc_pre<<<rows, 256, 0, stream>>>(proj, base, scale, streams, collapsed, post_out, comb_out,
                                              hc_mult, H, sinkhorn_iters, hc_eps);
 }
@@ -528,6 +533,8 @@ void dsv4_mhc_post_f32(const float* streams_in, const float* block_out, const fl
 
 void dsv4_mhc_head_f32(const float* mixes, const float* base, const float* scale, const float* streams,
                        float* out, int rows, int hc_mult, int H, float hc_eps, cudaStream_t stream) {
+    if (hc_mult < 1 || hc_mult > 16)
+        throw std::invalid_argument("DeepSeek-V4 mHC head requires 1 <= hc_mult <= 16");
     k_dsv4_mhc_head<<<rows, 256, 0, stream>>>(mixes, base, scale, streams, out, hc_mult, H, hc_eps);
 }
 
@@ -600,6 +607,8 @@ void dsv4_attention_f32(const float* q, const float* main_kv, const float* comp_
 
 void dsv4_grouped_linear_f32(const float* x, const Tensor& weight, float* out,
                              int rows, int o_groups, int in_per_group, int out_per_group, cudaStream_t stream) {
+    if (rows <= 0 || o_groups <= 0 || in_per_group <= 0 || out_per_group <= 0)
+        throw std::invalid_argument("Invalid DeepSeek-V4 grouped linear dimensions");
     const int blocks = rows * o_groups * out_per_group;
     if (weight.dtype == DType::F32) {
         k_dsv4_grouped_linear<float><<<blocks, 32, 0, stream>>>(x, weight.ptr<float>(), out, o_groups, in_per_group, out_per_group);
@@ -616,6 +625,8 @@ void dsv4_route_f32(const float* logits, const float* bias, const int32_t* tid2e
                     int32_t* topk_ids, float* topk_weights,
                     int rows, int num_experts, int top_k, int scoring_mode,
                     float routed_scaling_factor, cudaStream_t stream) {
+    if (top_k < 1 || top_k > 16 || num_experts < top_k)
+        throw std::invalid_argument("DeepSeek-V4 router requires 1 <= top_k <= 16 and num_experts >= top_k");
     k_dsv4_route<<<rows, 32, 0, stream>>>(logits, bias, tid2eid, token_ids, topk_ids, topk_weights,
                                           num_experts, top_k, scoring_mode, routed_scaling_factor);
 }

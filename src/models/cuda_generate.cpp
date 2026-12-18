@@ -258,8 +258,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     }
     const bool greedy = options.sampling.greedy() && !json;
     const bool stochastic = options.sampling.temperature > 0;
-    const bool repeat_gpu_ok = options.sampling.repeat_penalty <= 1.0f ||
-        options.sampling.repeat_last_n <= cuda_ops::kTopKMaxRepeatWindow;
+    const bool repeat_gpu_ok = options.sampling.repeat_penalty == 1.0f ||
+        (options.sampling.repeat_penalty > 1.0f &&
+         options.sampling.repeat_last_n <= cuda_ops::kTopKMaxRepeatWindow);
     const bool gpu_topk = !greedy && !json && repeat_gpu_ok &&
         (!stochastic || (options.sampling.top_k > 0 && options.sampling.top_k <= cuda_ops::kTopKMax));
     const bool json_gpu_topk = (json != nullptr) &&

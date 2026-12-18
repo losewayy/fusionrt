@@ -78,8 +78,11 @@ void execute_deepseek_v4_trunk_cuda(
         lin(x_norm, kv_proj, new_kv.ptr<float>(), rows);
         lin(x_norm, gate_proj, new_gate.ptr<float>(), rows);
 
+        if (ratio <= 0) throw std::invalid_argument("DeepSeek-V4 compressor requires positive compress_rate");
         const int total_toks = tail_count + rows;
         const int n_windows = total_toks / ratio;
+        if (n_windows > 0 && static_cast<int64_t>(entry_count) + n_windows > comp_kv.shape[0])
+            throw std::out_of_range("DeepSeek-V4 compressed KV buffer overflow");
         const int usable = n_windows * ratio;
         const int rem = total_toks - usable;
         const int first_win_pos = entry_count * ratio;
@@ -130,6 +133,8 @@ void execute_deepseek_v4_trunk_cuda(
     for (size_t li = 0; li < v4w.layers.size(); ++li) {
         const auto& L = v4w.layers[li];
         auto& st = state.layers[li];
+        if (start_pos < 0 || start_pos + rows > st.main_kv.shape[0])
+            throw std::out_of_range("DeepSeek-V4 main KV sequence length exceeded");
         if (start_pos == 0) {
             st.entry_count = 0;
             st.tail_count = 0;
@@ -226,6 +231,8 @@ void execute_deepseek_v4_trunk_cuda(
             cuda_ops::dsv4_trailing_rope_f32(attn_y.ptr<float>(), inv_freq, rows, nq, D, rope_dim, start_pos, -1.0f, s);
 
             // Grouped output projection: o_a_proj (grouped) -> o_b_proj
+            if (v4c.o_groups <= 0 || (nq * D) % v4c.o_groups != 0)
+                throw std::invalid_argument("DeepSeek-V4 requires o_groups > 0 dividing num_heads * head_dim");
             auto grouped = cuda_scratch(ctx, {rows, v4c.o_groups * v4c.o_lora_rank});
             const int in_per_grp = (nq * D) / v4c.o_groups;
             cuda_ops::dsv4_grouped_linear_f32(attn_y.ptr<float>(), L.o_a_proj, grouped.ptr<float>(),

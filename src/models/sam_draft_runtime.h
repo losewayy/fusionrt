@@ -27,9 +27,9 @@ public:
         gate_.advance();
         decision_ = {};
         if (limit <= 0) return 0;
-        const auto start = Clock::now();
         sync_history(history);
         maybe_build_shadows(history);
+        const auto start = Clock::now();
         const auto tail = history.last(std::min<size_t>(64, history.size()));
         const int dyn_min = std::max(SamDraftGate::min_match_dynamic, min_match_override);
         const int corp_min = std::max(SamDraftGate::min_match_corpus, min_match_override);

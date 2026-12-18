@@ -556,6 +556,10 @@ inline void launch_gqa_prefill_causal_typed(
             return;
         }
     }
+    if constexpr (kv_block_packed<Cache>) {
+        if (!cache.pages)
+            throw std::invalid_argument("Contiguous block-quantized KV does not support attention sinks or chunked attention; use paged KV");
+    }
     const int threads = std::min(1024, std::max(32, ((head_dim + 31) / 32) * 32));
     const size_t smem_bytes = (32 + static_cast<size_t>(head_dim)) * sizeof(float);
     const dim3 grid(num_q_heads, M);

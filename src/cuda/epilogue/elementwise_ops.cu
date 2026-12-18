@@ -806,6 +806,13 @@ void topk_batch_f32(const float* x, int rows, int n, int k, float* out_values, i
     if (rows <= 0 || n <= 0 || k <= 0 || k > kTopKMax) {
         throw std::invalid_argument("Invalid topk_batch_f32 dimensions");
     }
+    if (extra_seen_ids != nullptr &&
+        ((extra_seen_count > 8) || (extra_seen_count < 0 && rows - 1 > 8))) {
+        throw std::invalid_argument("topk_batch_f32 extra_seen_count exceeds 8");
+    }
+    if (repeat_penalty != 1.0f && repeat_window_size > kTopKMaxRepeatWindow) {
+        throw std::invalid_argument("topk_batch_f32 repeat_window_size exceeds kTopKMaxRepeatWindow");
+    }
     const bool has_extra = extra_seen_ids != nullptr && (extra_seen_count > 0 || (extra_seen_count < 0 && rows > 1));
     const bool has_presence = presence_penalty != 0.0f && (presence_mask != nullptr || has_extra);
     const bool has_repeat = repeat_penalty > 1.0f && repeat_window_size > 0 && (repeat_hist_len > 0 || has_extra);

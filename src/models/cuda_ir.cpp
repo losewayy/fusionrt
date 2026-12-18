@@ -537,8 +537,6 @@ void execute_ir_graph_cuda(
                             !(*ws.dsa_keys)[index].data)
                             throw std::invalid_argument("Invalid CUDA DSA indexer inputs or key cache");
                         const int score_stride = pos_dev ? d.max_seq_len : (start_pos + rows);
-                        auto q_rot = cuda_scratch(ctx, {rows, layer.dsa.n_heads, layer.dsa.head_dim});
-                        auto score_buf = cuda_scratch(ctx, {rows, score_stride});
                         Tensor local_topk;
                         if (dsa_shared_topk.data && topk <= max_shared_dsa_topk) {
                             topk_ptr = dsa_shared_topk.ptr<int32_t>();
@@ -546,16 +544,36 @@ void execute_ir_graph_cuda(
                             local_topk = cuda_scratch(ctx, {rows, topk}, DType::I32);
                             topk_ptr = local_topk.ptr<int32_t>();
                         }
-                        cuda_ops::dsa_indexer_topk_f32(
-                            bufs[node.inputs[2]].ptr<float>(), bufs[node.inputs[3]].ptr<float>(),
-                            layer.dsa.k_norm_w.ptr<float>(),
-                            layer.dsa.k_norm_b.data ? layer.dsa.k_norm_b.ptr<float>() : nullptr,
-                            bufs[node.inputs[4]].ptr<float>(), layer.rope_factors.ptr<float>(),
-                            q_rot.ptr<float>(), (*ws.dsa_keys)[index].ptr<float>(),
-                            score_buf.ptr<float>(), topk_ptr,
-                            rows, layer.dsa.n_heads, layer.dsa.head_dim, layer.dsa.rope_dims, topk,
-                            score_stride, start_pos, pos_dev, 1e-6f, mla.rope_amplitude,
-                            layer.dsa.rope_neox, ctx.stream());
+                        // Tile DSA indexer scoring over row sub-batches so 256K prefills never exhaust scratch.
+                        const size_t avail_bytes = scratch.capacity() > scratch.used() ? (scratch.capacity() - scratch.used()) : 0;
+                        const size_t per_row_bytes = (static_cast<size_t>(layer.dsa.n_heads) * layer.dsa.head_dim +
+                                                      static_cast<size_t>(score_stride)) * sizeof(float);
+                        const int max_tile = (!pos_dev && per_row_bytes > 0 && avail_bytes > 65536)
+                            ? std::max(1, static_cast<int>((avail_bytes / 2) / per_row_bytes))
+                            : rows;
+                        const int tile_rows = std::min(rows, max_tile);
+                        const auto dsa_mark = scratch.mark();
+                        auto q_rot = cuda_scratch(ctx, {tile_rows, layer.dsa.n_heads, layer.dsa.head_dim});
+                        auto score_buf = cuda_scratch(ctx, {tile_rows, score_stride});
+                        const int q_stride_dsa = layer.dsa.n_heads * layer.dsa.head_dim;
+                        const int k_stride_dsa = layer.dsa.head_dim;
+                        const int w_stride_dsa = layer.dsa.n_heads;
+                        for (int r0 = 0; r0 < rows; r0 += tile_rows) {
+                            const int chunk = std::min(tile_rows, rows - r0);
+                            cuda_ops::dsa_indexer_topk_f32(
+                                bufs[node.inputs[2]].ptr<float>() + static_cast<int64_t>(r0) * q_stride_dsa,
+                                bufs[node.inputs[3]].ptr<float>() + static_cast<int64_t>(r0) * k_stride_dsa,
+                                layer.dsa.k_norm_w.ptr<float>(),
+                                layer.dsa.k_norm_b.data ? layer.dsa.k_norm_b.ptr<float>() : nullptr,
+                                bufs[node.inputs[4]].ptr<float>() + static_cast<int64_t>(r0) * w_stride_dsa,
+                                layer.rope_factors.ptr<float>(),
+                                q_rot.ptr<float>(), (*ws.dsa_keys)[index].ptr<float>(),
+                                score_buf.ptr<float>(), topk_ptr + static_cast<int64_t>(r0) * topk,
+                                chunk, layer.dsa.n_heads, layer.dsa.head_dim, layer.dsa.rope_dims, topk,
+                                score_stride, start_pos + r0, pos_dev, node.norm_eps, mla.rope_amplitude,
+                                layer.dsa.rope_neox, ctx.stream());
+                        }
+                        scratch.reset(dsa_mark);
                     } else {
                         if (!dsa_shared_topk.data)
                             throw std::invalid_argument("Shared DSA layer missing prior indexer top-k indices");
@@ -868,6 +886,8 @@ void execute_ir_graph_cuda(
                     }
                     Tensor& gdn_out = quantize_gdn ? bufs[node.out] : get_out_buf(node.out, v_dim, rows);
                     if (cfg.channel_decay) {
+                        if (replay && rows > 1)
+                            throw std::invalid_argument("KDA channel-decay recurrence does not support read-only GDN replay");
                         cuda_ops::kda_forward_f32(
                             qkv_p, g.values[node.inputs[0]].cols,
                             z_p, g.values[node.inputs[1]].cols,

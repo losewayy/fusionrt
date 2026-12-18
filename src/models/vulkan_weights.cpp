@@ -321,13 +321,28 @@ void validate_vulkan_model(const model_io::LoadedModelRaw& raw) {
         throw std::invalid_argument("Unsupported Vulkan graph: MRoPE requires CUDA");
     if (cfg.deepstack_layers > 0)
         throw std::invalid_argument("Unsupported Vulkan graph: DeepStack requires CUDA");
+    if (cfg.deepseek_v4.enabled())
+        throw std::invalid_argument("Unsupported Vulkan graph: DeepSeek-V4 mHC/compressor requires CUDA");
+    if (cfg.gdn.channel_decay)
+        throw std::invalid_argument("Unsupported Vulkan GDN graph: KDA channel decay requires CUDA");
+    if (cfg.moe.swiglu_limit > 0.0f || cfg.moe.swiglu_alpha != 1.0f || cfg.moe.swiglu_up_bias != 0.0f ||
+        cfg.moe.scale_expert_input)
+        throw std::invalid_argument("Unsupported Vulkan MoE graph: custom SwiGLU/input-scaling requires CUDA");
     for (const auto& l : raw.layers) {
         if (l.kind < 0 || l.kind > 2)
             throw std::invalid_argument("Unsupported Vulkan layer kind");
         if (!l.qwen4.empty())
             throw std::invalid_argument("Unsupported Vulkan layer graph: qwen4exp extensions require CUDA");
-        if (l.kind == 1 && cfg.gdn.sigmoid_output_gate)
-            throw std::invalid_argument("Unsupported Vulkan GDN graph: sigmoid output gate requires CUDA");
+        if (l.kind == 1 && (cfg.gdn.sigmoid_output_gate || !l.a_a_proj.bytes().empty() || !l.z_a_proj.bytes().empty()))
+            throw std::invalid_argument("Unsupported Vulkan GDN graph: sigmoid/low-rank gates require CUDA");
+        if (!l.attn_sinks.bytes().empty() || !l.o_bias.bytes().empty() || l.sliding_window < 0 ||
+            l.irope_attn_scale != 0.0f)
+            throw std::invalid_argument("Unsupported Vulkan attention feature (sinks/o_bias/chunked/iRoPE) requires CUDA");
+        if (l.dsa.topk > 0 || l.dsa.shared)
+            throw std::invalid_argument("Unsupported Vulkan MLA feature: DSA Lightning Indexer requires CUDA");
+        if (!l.router_logit_bias.bytes().empty() || !l.experts_gate_up_bias.bytes().empty() ||
+            !l.experts_down_bias.bytes().empty())
+            throw std::invalid_argument("Unsupported Vulkan MoE feature: router/expert biases require CUDA");
         if (l.expert_store && l.expert_store->has_encoded_planes())
             throw std::invalid_argument("Unsupported Vulkan composite expert weights: encoded expert planes require packed weights or CUDA");
         if (!l.router_w.bytes().empty()) {

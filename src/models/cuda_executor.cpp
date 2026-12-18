@@ -1577,8 +1577,10 @@ CudaExecutor::Request<CudaExecutor::Verify> CudaExecutor::begin_verify(
         verify->mtp_rows = cuda_scratch(ctx, {batch_limit + 1, seed_cols});
     }
     if (native_mtp || sam_target || (record_draft_features && batch_limit > 1)) {
-        if (!weights_.gdn_layers().empty()) verify->replay.emplace(ctx, weights_.gdn_layers(), batch_limit);
-        if (layered) verify->layered_replay = make_layered_trunk_replay(ctx, weights_, batch_limit);
+        if (!weights_.gdn_layers().empty() && !weights_.config().gdn.channel_decay)
+            verify->replay.emplace(ctx, weights_.gdn_layers(), batch_limit);
+        if (layered && !weights_.config().deepseek_v4.enabled())
+            verify->layered_replay = make_layered_trunk_replay(ctx, weights_, batch_limit);
     }
     return verify;
 }
@@ -1796,7 +1798,7 @@ bool CudaExecutor::can_decode_batch() const {
     const auto& dense = weights_.dense_layers();
     return !dense.empty() && weights_.gdn_layers().empty() && !capture_mtp_hidden_ &&
         !weights_.ir(true).block_preview && std::none_of(dense.begin(), dense.end(), [](const auto& layer) {
-            return layer.cfg.mla.latent_rank > 0;
+            return layer.cfg.mla.latent_rank > 0 || layer.irope_attn_scale != 0.0f;
         });
 }
 
@@ -1842,7 +1844,9 @@ Tensor CudaExecutor::decode_batch(CudaContext& ctx, std::span<const DecodeBatchR
             const auto& c = layer.cfg;
             const auto& cache = kv[layer.kv_source_layer < 0 ? l : static_cast<size_t>(layer.kv_source_layer)];
             const int length = row.position + 1;
-            const int visible = layer.sliding_window > 0 ? std::min(length, layer.sliding_window) : length;
+            const int visible = layer.sliding_window > 0
+                ? std::min(length, layer.sliding_window)
+                : (layer.sliding_window < 0 && length > 0 ? (((length - 1) % (-layer.sliding_window)) + 1) : length);
             const int capacity = cuda_ops::gqa_decode_split_capacity(ctx.cost_hardware(), visible,
                 c.num_attention_heads, c.num_key_value_heads, c.head_dim, cache.dtype, kMaxDecodeSplits);
             const int splits = cuda_ops::gqa_paged_decode_row_splits(c.num_attention_heads, c.num_key_value_heads,
