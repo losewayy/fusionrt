@@ -905,14 +905,25 @@ bool CudaSessionManager::has_elastic_vmm_pools() const {
     });
 }
 
+size_t CudaSessionManager::elastic_kv_lookahead_pages() const {
+    const size_t per_page = cuda_kv_page_bytes();
+    if (!per_page) return 1;
+    // Budget roughly one VMM physical chunk (32 MiB) of near-term KV growth,
+    // clamped to [2 pages, 64 pages] so F16, Q8_0, and NVFP4 KV all reserve
+    // a comparable physical VRAM window instead of scaling by KV precision.
+    constexpr size_t kLookaheadBytes = size_t{32} << 20;
+    const size_t by_bytes = std::max<size_t>(2, kLookaheadBytes / per_page);
+    return std::min<size_t>(by_bytes, size_t{4096 / kKvPageTokens});
+}
+
 int CudaSessionManager::elastic_kv_lookahead_tokens(int current_tokens, int max_end_tokens) const {
     // VMM elastic pools reclaim VRAM lazily inside CudaKvPool::ensure() as KV
     // actually grows (and invalidate/recapture graphs cleanly). Do not pre-evict
     // hundreds of GPU-resident experts at turn start for hypothetical 256K
     // generations when max_tokens is omitted; reserve a near-term window instead.
-    constexpr int kElasticKvLookaheadTokens = 4096;
     if (max_end_tokens <= current_tokens || !has_elastic_vmm_pools()) return max_end_tokens;
-    const int64_t capped = static_cast<int64_t>(std::max(0, current_tokens)) + kElasticKvLookaheadTokens;
+    const int64_t lookahead_tokens = static_cast<int64_t>(elastic_kv_lookahead_pages()) * kKvPageTokens;
+    const int64_t capped = static_cast<int64_t>(std::max(0, current_tokens)) + lookahead_tokens;
     return static_cast<int>(std::min<int64_t>(max_end_tokens, capped));
 }
 
@@ -971,13 +982,14 @@ void CudaSessionManager::promote_cuda_expert_slabs(CudaContext& ctx, int budgete
             // GPU-resident experts while CudaKvPool::ensure reclaims on demand.
             size_t elastic_pages = lookahead_pages;
             if (num_leases_ > 1) {
+                const size_t other_lookahead = elastic_kv_lookahead_pages();
                 size_t active_other = 0;
                 for (size_t i = 0; i < cuda_slots_.size(); ++i) {
                     if (i != active_slot_ && cuda_slots_[i] && cuda_slots_[i]->leased_pages) {
                         const size_t cached_pages = cuda_slots_[i]->cached_tokens.empty()
                             ? size_t{0}
                             : (1 + (cuda_slots_[i]->cached_tokens.size() - 1) / kKvPageTokens);
-                        active_other += cached_pages + static_cast<size_t>(4096 / kKvPageTokens);
+                        active_other += cached_pages + other_lookahead;
                     }
                 }
                 elastic_pages = std::min(leased_pages_, lookahead_pages + active_other);

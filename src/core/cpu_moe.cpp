@@ -172,7 +172,6 @@ public:
     static constexpr uint64_t kActiveMask = (uint64_t{1} << 31) - 1;
     static constexpr uint64_t kClosedBit = uint64_t{1} << 31;
     static constexpr int kSpinBatchIters = 4096;
-    static constexpr int kMainSpinIters = 65536;
 
     State(int count, std::span<const PhysicalCore> cores) {
         workers_.reserve(count - 1);
@@ -343,9 +342,16 @@ private:
     void close_and_wait(uint32_t epoch) {
         const uint64_t prev = gate_.fetch_or(kClosedBit, std::memory_order_acq_rel);
         if ((prev & kActiveMask) == 0) return;
-        for (int spin = 0; spin < kMainSpinIters; ++spin) {
-            if ((gate_.load(std::memory_order_acquire) & kActiveMask) == 0) return;
-            cpu_pause();
+        // Time-bounded spin (decoupled from CPU clock / pause latency) before parking.
+        using Clock = std::chrono::steady_clock;
+        const auto spin_start = Clock::now();
+        constexpr auto kMaxMainSpin = std::chrono::microseconds(500);
+        for (;;) {
+            for (int spin = 0; spin < kSpinBatchIters; ++spin) {
+                if ((gate_.load(std::memory_order_acquire) & kActiveMask) == 0) return;
+                cpu_pause();
+            }
+            if (Clock::now() - spin_start >= kMaxMainSpin) break;
         }
         while ((gate_.load(std::memory_order_acquire) & kActiveMask) != 0) {
             main_sleeping_.store(true, std::memory_order_release);

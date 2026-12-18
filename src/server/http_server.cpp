@@ -323,9 +323,14 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
             completion.finish = agent::Finish::stop;
             return false;
         }
+        const std::string piece = tokenizer.decode_token(id);
         completion.emitted_tokens.push_back(id);
         if (id == last_token_id) {
-            if (++identical_run >= kMaxIdenticalTokenRun) {
+            const bool pure_ws = !piece.empty() && std::all_of(piece.begin(), piece.end(), [](unsigned char c) {
+                return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+            });
+            const int run_limit = pure_ws ? (kMaxIdenticalTokenRun * 4) : kMaxIdenticalTokenRun;
+            if (++identical_run >= run_limit) {
                 completion.finish = agent::Finish::length;
                 return false;
             }
@@ -334,7 +339,7 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
             identical_run = 1;
         }
         const bool was_thought = in_thought && in_thought();
-        connected = emit(stop.push(utf8.push(tokenizer.decode_token(id))));
+        connected = emit(stop.push(utf8.push(piece)));
         if (was_thought && in_thought && in_thought()) {
             ++completion.reasoning_tokens;
         }

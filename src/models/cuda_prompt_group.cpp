@@ -118,7 +118,7 @@ bool CudaPromptGroup::supported(CudaContext& ctx, const CudaModelWeights& weight
     const auto& trunk = weights.qwen4exp().layers;
     if (pools.size() != 1 || !pools.front() || layers.empty() || trunk.size() != layers.size() ||
         weights.streams_weights() || ctx.moe_timing || ctx.moe_route_trace ||
-        (ctx.kv_dtype() != DType::K4V4 && ctx.kv_dtype() != DType::NVFP4))
+        ctx.kv_dtype() == DType::F32)
         return false;
     const auto& pool = *pools.front();
     if (!ranked_moe::can_allocate(pool, ctx) || pool.prefetch || pool.prefill_active ||
