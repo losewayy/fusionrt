@@ -1981,6 +1981,7 @@ int cmd_run(int argc, char** argv) {
         options.json_constraint = constraint ? &*constraint : nullptr;
         options.spec_ngram = speculative.ngram;
         options.spec_corpus = speculative.load_corpus(tok, model.config().vocab_size);
+        options.spec_tokenizer = &tok;
         options.spec_mtp = speculative.mtp;
         options.spec_p_min = speculative.p_min;
         options.draft_model = draft.get();

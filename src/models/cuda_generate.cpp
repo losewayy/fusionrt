@@ -471,7 +471,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         }
         size_t sam_replay_bytes = 0;
         std::optional<SamDraftRuntime> sam;
-        if (sam_enabled) sam.emplace(options.spec_corpus);
+        if (sam_enabled) sam.emplace(options.spec_corpus, 0, options.spec_tokenizer, static_cast<size_t>(prompt_len));
         if (sam && device_ar) executor_->clear_invalid_token(ctx);
         // Hybrid DFlash 2 + SAM skip-draft fast path: when committed history has a
         // strong verbatim suffix match (>=8 tokens) and SamDraftGate predicts higher
@@ -482,7 +482,10 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         constexpr int kHybridSamMinMatch = 8;
         const bool hybrid_sam_enabled = provider && !sam_enabled && embeds.empty() && !json;
         std::optional<SamDraftRuntime> hybrid_sam;
-        if (hybrid_sam_enabled) hybrid_sam.emplace(options.spec_corpus, kHybridSamWindow);
+        if (hybrid_sam_enabled) {
+            hybrid_sam.emplace(options.spec_corpus, kHybridSamWindow, options.spec_tokenizer,
+                               static_cast<size_t>(prompt_len));
+        }
         int hybrid_sam_rounds = 0;
         const bool profile_verify = (native_mtp && std::getenv("FUSIONRT_MTP_PROFILE")) ||
                                     (provider && std::getenv("FUSIONRT_DFLASH2_PROFILE"));

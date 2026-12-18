@@ -1,6 +1,7 @@
 #include "../src/core/sam_draft.h"
 #include "../src/core/spec_cost.h"
 #include "../src/io/spec_corpus.h"
+#include "../src/models/sam_draft_runtime.h"
 #include "fusionrt/tokenizer.h"
 
 #include <array>
@@ -170,13 +171,59 @@ void test_corpus() {
     }
 }
 
+void test_shadow_sam() {
+    BpeTokenizer tokenizer;
+    tokenizer.init_byte_fallback(1024);
+    const std::string prompt_text =
+        "int compute_tile(int x) {\n"
+        "    const char* tag = \"hello_world\";\n"
+        "    return x + 42;\n"
+        "}\n";
+    auto history = tokenizer.encode(prompt_text, false);
+    const size_t prompt_len = history.size();
+    SamDraftRuntime runtime(nullptr, 0, &tokenizer, prompt_len);
+    runtime.observe_baseline(10.0, 1);
+
+    // Ordinary prose must NOT materialize any shadow index.
+    const auto prose = tokenizer.encode("Here is an explanation.", false);
+    history.insert(history.end(), prose.begin(), prose.end());
+    std::vector<int32_t> input{history.back()};
+    (void)runtime.propose(history, 7, input, nullptr, nullptr, 8, 7);
+    require(!runtime.has_json_shadow() && !runtime.has_diff_shadow(),
+            "ShadowSam must stay lazy before JSON/diff cues appear");
+
+    // Trigger JSON-escaped tool argument cue (\\n / \\") and verify match recovery.
+    const auto json_prefix = tokenizer.encode(
+        R"({"content":"int compute_tile(int x) {\n    const char* tag = \"hello)", false);
+    history.insert(history.end(), json_prefix.begin(), json_prefix.end());
+    input.assign(1, history.back());
+    const int json_w = runtime.propose(history, 7, input, nullptr, nullptr, 8, 7);
+    require(runtime.has_json_shadow() && json_w == 7,
+            "JSON ShadowSam did not materialize or recover escaped continuation");
+    std::string decoded_json;
+    for (int i = 1; i <= json_w; ++i) decoded_json += tokenizer.decode_token(input[static_cast<size_t>(i)]);
+    require(decoded_json == R"(_world\)", "JSON ShadowSam predicted wrong escaped continuation");
+
+    // Trigger unified-diff cue (\n@@ ) and verify +line match recovery.
+    const auto diff_prefix = tokenizer.encode("\n@@ -1,4 +1,4 @@\n+int compute_tile(int x) {\n+    const char* tag = ", false);
+    history.insert(history.end(), diff_prefix.begin(), diff_prefix.end());
+    input.assign(1, history.back());
+    const int diff_w = runtime.propose(history, 7, input, nullptr, nullptr, 8, 7);
+    require(runtime.has_diff_shadow() && diff_w == 7,
+            "Diff ShadowSam did not materialize or recover diff continuation");
+    std::string decoded_diff;
+    for (int i = 1; i <= diff_w; ++i) decoded_diff += tokenizer.decode_token(input[static_cast<size_t>(i)]);
+    require(decoded_diff == "\"hello_", "Diff ShadowSam predicted wrong continuation");
+}
+
 }  // namespace
 
 void test_sam_draft() {
     test_index();
     test_gate();
     test_corpus();
-    std::cout << "  [PASS] SAM suffix matching, corpus boundaries and measured verification gate\n";
+    test_shadow_sam();
+    std::cout << "  [PASS] SAM suffix matching, corpus boundaries, lazy JSON/diff shadow SAM and measured verification gate\n";
 }
 
 void micro_sam_draft() {

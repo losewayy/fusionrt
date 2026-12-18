@@ -32,6 +32,7 @@ struct EvalPplResult {
 };
 
 class FusionModel;
+class BpeTokenizer;
 class SamDraftIndex;
 
 struct GenerationOptions {
@@ -57,6 +58,7 @@ struct GenerationOptions {
     bool open_thought = false;       // Prompt already ended inside an open <think> block.
     int prefix_anchor_tokens = 0;    // Pin a GDN checkpoint at this token offset if >0.
     std::shared_ptr<const SamDraftIndex> spec_corpus;
+    const BpeTokenizer* spec_tokenizer = nullptr;  // Enables lazy JSON/diff shadow SAM on BPE-shifted copies.
     std::string dflash2_checkpoint;   // Optional HF draft using this target's embedding and head.
     std::optional<bool> adaptive_draft = std::nullopt;  // Opt in for greedy DFlash 2 on partially offloaded MoE.
     // New prompt rows only. Layer-major execution can report equivalent
