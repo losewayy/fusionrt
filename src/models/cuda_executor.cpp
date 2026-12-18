@@ -1352,7 +1352,8 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
             // An anchor-only round always commits its one input. Advance the
             // live state as in Decode; there is no verification prefix to fold.
             const bool record_prefix = rows > 1;
-            const bool verify_graph_pos = (rows == 8 || (adaptive_draft && AdaptiveDraft::bucket(rows))) &&
+            const bool verify_graph_pos = ((!draft && rows >= 2 && rows <= 8) || rows == 8 ||
+                                           (adaptive_draft && AdaptiveDraft::bucket(rows))) &&
                                           capture && capture->enabled && !capture->rope_offset && position != nullptr;
             const auto observation = draft ? std::optional(draft->observe(ctx, pos, rows)) : std::nullopt;
             execute_layered_trunk(ctx, weights_, sessions_,
@@ -1447,9 +1448,22 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
         auto* out_vals = static_cast<float*>(arena.alloc(total * sizeof(float)));
         auto* out_ids = static_cast<int32_t*>(arena.alloc(total * sizeof(int32_t)));
         void* scratch = vocab > 4096 ? arena.alloc(cuda_ops::topk_batch_scratch_bytes(rows, k)) : nullptr;
-        const int32_t* extra_seen = (rows > 1 && topk->presence_penalty != 0.0f) ? (ids.ptr<int32_t>() + 1) : nullptr;
+        const int32_t* extra_seen = (rows > 1 && (topk->presence_penalty != 0.0f || topk->repeat_penalty > 1.0f))
+            ? (ids.ptr<int32_t>() + 1) : nullptr;
+        int32_t* dev_repeat = nullptr;
+        int repeat_hist_len = 0;
+        const int repeat_win = topk->repeat_penalty > 1.0f ? std::min(topk->repeat_last_n, cuda_ops::kTopKMaxRepeatWindow) : 0;
+        if (repeat_win > 0 && !topk->repeat_history.empty()) {
+            repeat_hist_len = static_cast<int>(std::min(topk->repeat_history.size(), static_cast<size_t>(repeat_win)));
+            const auto tail = topk->repeat_history.last(static_cast<size_t>(repeat_hist_len));
+            dev_repeat = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(repeat_hist_len) * sizeof(int32_t)));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev_repeat, tail.data(),
+                                                static_cast<size_t>(repeat_hist_len) * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, ctx.stream()));
+        }
         cuda_ops::topk_batch_f32(batch_logits.ptr<float>(), rows, vocab, k, out_vals, out_ids,
-                                 ctx.stream(), scratch, topk->presence_mask, topk->presence_penalty, extra_seen);
+                                 ctx.stream(), scratch, topk->presence_mask, topk->presence_penalty, extra_seen,
+                                 -1, nullptr, dev_repeat, repeat_hist_len, repeat_win, topk->repeat_penalty);
         topk->values->resize(total);
         topk->indices->resize(total);
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(topk->values->data(), out_vals, total * sizeof(float),
@@ -1898,16 +1912,29 @@ bool CudaExecutor::try_sample_json_topk_gpu(CudaContext& ctx, const SamplingPara
 }
 
 int32_t CudaExecutor::sample_topk_gpu(CudaContext& ctx, const SamplingParams& params, std::mt19937_64& rng,
-                                    const Tensor* row, const uint8_t* presence_mask) {
+                                    const Tensor* row, const uint8_t* presence_mask,
+                                    std::span<const int32_t> repeat_history) {
     const int vocab_size = weights_.config().vocab_size;
-    const int k = std::min(vocab_size, params.top_k);
+    const int k = params.temperature <= 0.0f ? 1 : std::min(vocab_size, params.top_k);
     auto& arena = ctx.scratch_arena();
     auto rewind = arena.scoped_rewind();
     auto* out_values = static_cast<float*>(arena.alloc(static_cast<size_t>(k) * sizeof(float)));
     auto* out_indices = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(k) * sizeof(int32_t)));
     void* scratch = vocab_size > 4096 ? arena.alloc(cuda_ops::topk_batch_scratch_bytes(1, k)) : nullptr;
+    int32_t* dev_repeat = nullptr;
+    int repeat_hist_len = 0;
+    const int repeat_win = params.repeat_penalty > 1.0f ? std::min(params.repeat_last_n, cuda_ops::kTopKMaxRepeatWindow) : 0;
+    if (repeat_win > 0 && !repeat_history.empty()) {
+        repeat_hist_len = static_cast<int>(std::min(repeat_history.size(), static_cast<size_t>(repeat_win)));
+        const auto tail = repeat_history.last(static_cast<size_t>(repeat_hist_len));
+        dev_repeat = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(repeat_hist_len) * sizeof(int32_t)));
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev_repeat, tail.data(),
+                                            static_cast<size_t>(repeat_hist_len) * sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, ctx.stream()));
+    }
     cuda_ops::topk_batch_f32((row ? *row : work_.logits).ptr<float>(), 1, vocab_size, k, out_values, out_indices,
-                             ctx.stream(), scratch, presence_mask, params.presence_penalty, nullptr);
+                             ctx.stream(), scratch, presence_mask, params.presence_penalty, nullptr, -1, nullptr,
+                             dev_repeat, repeat_hist_len, repeat_win, params.repeat_penalty);
     std::array<float, cuda_ops::kTopKMax> scores{};
     std::array<int32_t, cuda_ops::kTopKMax> ids{};
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(scores.data(), out_values, static_cast<size_t>(k) * sizeof(float),
@@ -1916,6 +1943,7 @@ int32_t CudaExecutor::sample_topk_gpu(CudaContext& ctx, const SamplingParams& pa
                                        cudaMemcpyDeviceToHost, ctx.stream()));
     ctx.synchronize();
     weights_.finish_moe_async_step(ctx, false);
+    if (params.temperature <= 0.0f) return ids[0];
     return Sampler::sample_topk({scores.data(), static_cast<size_t>(k)}, {ids.data(), static_cast<size_t>(k)},
                                 params, rng);
 }
@@ -2147,7 +2175,8 @@ CudaExecutor::MtpSample CudaExecutor::read_mtp_stochastic(CudaContext& ctx, cons
     const int dvocab = mtp.draft_vocab > 0 ? mtp.draft_vocab : weights_.config().vocab_size;
     const bool has_d2t = !mtp.d2t_host.empty();
     Sampler::Distribution q;
-    if (params.top_k > 0 && params.top_k <= cuda_ops::kTopKMax && params.repeat_penalty == 1.0f) {
+    const bool repeat_gpu_ok = params.repeat_penalty <= 1.0f || params.repeat_last_n <= cuda_ops::kTopKMaxRepeatWindow;
+    if (params.top_k > 0 && params.top_k <= cuda_ops::kTopKMax && repeat_gpu_ok) {
         const int k = std::min(dvocab, params.top_k);
         auto& arena = ctx.scratch_arena();
         auto rewind = arena.scoped_rewind();
@@ -2155,16 +2184,28 @@ CudaExecutor::MtpSample CudaExecutor::read_mtp_stochastic(CudaContext& ctx, cons
         auto* out_ids = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(k) * sizeof(int32_t)));
         int32_t* dev_extra = nullptr;
         const int n_extra = static_cast<int>(std::min(extra_seen.size(), size_t{8}));
-        if (n_extra > 0 && params.presence_penalty != 0.0f) {
+        if (n_extra > 0 && (params.presence_penalty != 0.0f || params.repeat_penalty > 1.0f)) {
             dev_extra = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(n_extra) * sizeof(int32_t)));
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev_extra, extra_seen.data(),
                                                 static_cast<size_t>(n_extra) * sizeof(int32_t),
                                                 cudaMemcpyHostToDevice, ctx.stream()));
         }
+        int32_t* dev_repeat = nullptr;
+        int repeat_hist_len = 0;
+        const int repeat_win = params.repeat_penalty > 1.0f ? std::min(params.repeat_last_n, cuda_ops::kTopKMaxRepeatWindow) : 0;
+        if (repeat_win > 0 && !recent_tokens.empty()) {
+            repeat_hist_len = static_cast<int>(std::min(recent_tokens.size(), static_cast<size_t>(repeat_win)));
+            const int32_t* tail = recent_tokens.data() + (recent_tokens.size() - static_cast<size_t>(repeat_hist_len));
+            dev_repeat = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(repeat_hist_len) * sizeof(int32_t)));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev_repeat, tail,
+                                                static_cast<size_t>(repeat_hist_len) * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, ctx.stream()));
+        }
         void* scratch = dvocab > 4096 ? arena.alloc(cuda_ops::topk_batch_scratch_bytes(1, k)) : nullptr;
         cuda_ops::topk_batch_f32(work_.logits.ptr<float>(), 1, dvocab, k, out_vals, out_ids,
                                  ctx.stream(), scratch, presence_mask, params.presence_penalty,
-                                 dev_extra, n_extra, has_d2t ? mtp.d2t.ptr<int32_t>() : nullptr);
+                                 dev_extra, n_extra, has_d2t ? mtp.d2t.ptr<int32_t>() : nullptr,
+                                 dev_repeat, repeat_hist_len, repeat_win, params.repeat_penalty);
         std::array<float, cuda_ops::kTopKMax> scores{};
         std::array<int32_t, cuda_ops::kTopKMax> ids{};
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(scores.data(), out_vals, static_cast<size_t>(k) * sizeof(float),

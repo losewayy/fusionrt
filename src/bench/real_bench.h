@@ -90,6 +90,7 @@ struct RealBenchMeasureOptions {
     float spec_p_min = 0.1f;
     FusionModel* draft_model = nullptr;
     std::shared_ptr<const SamDraftIndex> spec_corpus;
+    const BpeTokenizer* spec_tokenizer = nullptr;
     bool report_token_ids = false;
     std::string dflash2_checkpoint;
     std::optional<bool> adaptive_draft = std::nullopt;

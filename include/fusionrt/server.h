@@ -58,7 +58,7 @@ struct ServeSpeculation {
         }
         if (embeds.empty()) {
             options.spec_ngram = ngram;
-            if (ngram > 0) options.spec_corpus = spec_corpus;
+            if (ngram > 0 || mtp || !dflash2_checkpoint.empty()) options.spec_corpus = spec_corpus;
             options.draft_model = draft;
         }
         return options;

@@ -258,17 +258,16 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
     }
     const bool greedy = options.sampling.greedy() && !json;
     const bool stochastic = options.sampling.temperature > 0;
-    const bool gpu_topk = !greedy && !json &&
-        options.sampling.temperature > 0.0f &&
-        options.sampling.repeat_penalty == 1.0f &&
-        options.sampling.top_k > 0 &&
-        options.sampling.top_k <= cuda_ops::kTopKMax;
+    const bool repeat_gpu_ok = options.sampling.repeat_penalty <= 1.0f ||
+        options.sampling.repeat_last_n <= cuda_ops::kTopKMaxRepeatWindow;
+    const bool gpu_topk = !greedy && !json && repeat_gpu_ok &&
+        (!stochastic || (options.sampling.top_k > 0 && options.sampling.top_k <= cuda_ops::kTopKMax));
     const bool json_gpu_topk = (json != nullptr) &&
         options.sampling.repeat_penalty == 1.0f &&
         (options.sampling.temperature <= 0.0f ||
          (options.sampling.top_k > 0 && options.sampling.top_k <= cuda_ops::kTopKMax));
     CudaPresenceMask presence_mask;
-    if ((gpu_topk || json_gpu_topk) && options.sampling.presence_penalty != 0.0f) {
+    if ((gpu_topk || json_gpu_topk || provider || native_mtp) && options.sampling.presence_penalty != 0.0f) {
         presence_mask.init(ctx, cfg_.vocab_size, true);
     }
     if (use_graph) {
@@ -448,7 +447,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 if (greedy) {
                     next_tok = executor_->download_argmax(ctx);
                 } else if (gpu_topk) {
-                    next_tok = executor_->sample_topk_gpu(ctx, options.sampling, rng, nullptr, presence_mask.device_ptr());
+                    next_tok = executor_->sample_topk_gpu(ctx, options.sampling, rng, nullptr, presence_mask.device_ptr(), tokens);
                 } else if (json_gpu_topk &&
                            executor_->try_sample_json_topk_gpu(ctx, options.sampling, rng, *json, grammar,
                                                                max_new_tokens - gen_count, next_tok, nullptr,
@@ -473,14 +472,14 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         std::optional<SamDraftRuntime> sam;
         if (sam_enabled) sam.emplace(options.spec_corpus, 0, options.spec_tokenizer, static_cast<size_t>(prompt_len));
         if (sam && device_ar) executor_->clear_invalid_token(ctx);
-        // Hybrid DFlash 2 + SAM skip-draft fast path: when committed history has a
-        // strong verbatim suffix match (>=8 tokens) and SamDraftGate predicts higher
-        // throughput than DFlash 2's rolling rate, skip the neural draft pass and
-        // verify SAM's exact point-mass proposals while still feeding target taps
-        // to keep DFlash 2's KV ring warm.
+        // Hybrid neural-draft (DFlash 2 / Native MTP / FastMTP) + SAM skip-draft fast path:
+        // when committed history has a strong verbatim suffix match (>=8 tokens) and
+        // SamDraftGate predicts higher throughput than the neural drafter's rolling rate,
+        // skip neural drafting and verify SAM's exact point-mass proposals while keeping
+        // draft KV/taps synchronized via verified trunk states.
         constexpr size_t kHybridSamWindow = 32768;
         constexpr int kHybridSamMinMatch = 8;
-        const bool hybrid_sam_enabled = provider && !sam_enabled && embeds.empty() && !json;
+        const bool hybrid_sam_enabled = (provider || native_mtp) && !sam_enabled && embeds.empty() && !json;
         std::optional<SamDraftRuntime> hybrid_sam;
         if (hybrid_sam_enabled) {
             hybrid_sam.emplace(options.spec_corpus, kHybridSamWindow, options.spec_tokenizer,
@@ -612,54 +611,67 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                         input.push_back(proposal);
                     }
                 }
-            } else if (native_mtp && limit > 0) {
-                executor_->ensure_kv(ctx, start, start + limit);
-                for (int i = 0; i < limit && !cancelled(); ++i) {
-                    const auto draft_start = (auto_mtp_depth || profile_verify) ? std::chrono::steady_clock::now() :
-                                                             std::chrono::steady_clock::time_point{};
-                    const bool mtp_stochastic = !greedy && stochastic && !json;
-                    const bool draft_used_graph = executor_->mtp_step(ctx, *mtp, start + i, input.back(), i != 0, use_fused, *verify, mtp_stochastic);
-                    if (draft_used_graph) ++mtp_stats.mtp_draft_graph_steps;
-                    if (i == 0) {
-                        // The pending token was seeded with the verified trunk row.
-                        pending_mtp_kv_written = true;
-                        ++mtp_stats.mtp_reused_kv_rows;
-                    } else {
-                        // Later rows used draft hidden states. Refresh them from verified seeds before reuse.
-                        ++mtp_stats.mtp_rewound_kv_rows;
+            } else if (native_mtp && (limit > 0 || (hybrid_sam && std::min({remaining - 1, batch_limit - 1, SamDraftGate::max_draft}) >= 4 && speculative_verifications > 0))) {
+                if (hybrid_sam) proposal_start = std::chrono::steady_clock::now();
+                const int sam_max = std::min({remaining - 1, batch_limit - 1, SamDraftGate::max_draft});
+                if (hybrid_sam && sam_max >= 4 && (!auto_mtp_depth || speculative_verifications > 0)) {
+                    const int sam_w = hybrid_sam->propose(tokens, sam_max, input, options.cancel,
+                                                          nullptr, kHybridSamMinMatch, sam_max);
+                    if (sam_w > 0) {
+                        round_used_hybrid_sam = true;
+                        ++hybrid_sam_rounds;
+                        executor_->ensure_kv(ctx, start, start + sam_w);
                     }
-                    int32_t proposal = -1;
-                    float confidence = 1.0f;
-                    Sampler::Distribution mtp_q;
-                    if (mtp_stochastic) {
-                        const std::span<const int32_t> intra_round(input.data() + 1, static_cast<size_t>(i));
-                        auto sample = executor_->read_mtp_stochastic(ctx, options.sampling, draft_rng, tokens,
-                                                                     presence_mask.device_ptr(), intra_round);
-                        proposal = sample.token;
-                        confidence = sample.confidence;
-                        mtp_q = std::move(sample.distribution);
-                    } else {
-                        std::tie(proposal, confidence) = executor_->read_mtp(ctx, *mtp);
-                    }
-                    if (auto_mtp_depth || profile_verify) {
-                        const double draft_ms = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - draft_start).count();
-                        if (auto_mtp_depth) {
-                            if (!draft_used_graph || draft_graph_warm) depth_controller.observe_draft(draft_ms);
-                            else draft_graph_warm = true;
+                }
+                if (!round_used_hybrid_sam && limit > 0) {
+                    executor_->ensure_kv(ctx, start, start + limit);
+                    for (int i = 0; i < limit && !cancelled(); ++i) {
+                        const auto draft_start = (auto_mtp_depth || profile_verify) ? std::chrono::steady_clock::now() :
+                                                                 std::chrono::steady_clock::time_point{};
+                        const bool mtp_stochastic = !greedy && stochastic && !json;
+                        const bool draft_used_graph = executor_->mtp_step(ctx, *mtp, start + i, input.back(), i != 0, use_fused, *verify, mtp_stochastic);
+                        if (draft_used_graph) ++mtp_stats.mtp_draft_graph_steps;
+                        if (i == 0) {
+                            // The pending token was seeded with the verified trunk row.
+                            pending_mtp_kv_written = true;
+                            ++mtp_stats.mtp_reused_kv_rows;
+                        } else {
+                            // Later rows used draft hidden states. Refresh them from verified seeds before reuse.
+                            ++mtp_stats.mtp_rewound_kv_rows;
                         }
-                        if (profile_verify) {
-                            ++draft_calls;
-                            draft_total_ms += draft_ms;
+                        int32_t proposal = -1;
+                        float confidence = 1.0f;
+                        Sampler::Distribution mtp_q;
+                        if (mtp_stochastic) {
+                            const std::span<const int32_t> intra_round(input.data() + 1, static_cast<size_t>(i));
+                            auto sample = executor_->read_mtp_stochastic(ctx, options.sampling, draft_rng, tokens,
+                                                                         presence_mask.device_ptr(), intra_round);
+                            proposal = sample.token;
+                            confidence = sample.confidence;
+                            mtp_q = std::move(sample.distribution);
+                        } else {
+                            std::tie(proposal, confidence) = executor_->read_mtp(ctx, *mtp);
                         }
+                        if (auto_mtp_depth || profile_verify) {
+                            const double draft_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - draft_start).count();
+                            if (auto_mtp_depth) {
+                                if (!draft_used_graph || draft_graph_warm) depth_controller.observe_draft(draft_ms);
+                                else draft_graph_warm = true;
+                            }
+                            if (profile_verify) {
+                                ++draft_calls;
+                                draft_total_ms += draft_ms;
+                            }
+                        }
+                        if (confidence < options.spec_p_min) {
+                            ++mtp_stats.mtp_cutoffs;
+                            break;
+                        }
+                        input.push_back(proposal);
+                        if (!mtp_q.empty()) draft_probs.push_back(std::move(mtp_q));
+                        ++mtp_stats.mtp_proposed_by_depth[i];
                     }
-                    if (confidence < options.spec_p_min) {
-                        ++mtp_stats.mtp_cutoffs;
-                        break;
-                    }
-                    input.push_back(proposal);
-                    if (!mtp_q.empty()) draft_probs.push_back(std::move(mtp_q));
-                    ++mtp_stats.mtp_proposed_by_depth[i];
                 }
             } else if (provider && limit > 0) {
                 if (profile_verify || window.enabled() || hybrid_sam) proposal_start = std::chrono::steady_clock::now();
@@ -732,7 +744,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     pending_on_device = greedy;
                     if (greedy) next_tok = executor_->download_argmax(ctx);
                     else if (sam && gpu_topk)
-                        next_tok = executor_->sample_topk_gpu(ctx, options.sampling, rng, nullptr, presence_mask.device_ptr());
+                        next_tok = executor_->sample_topk_gpu(ctx, options.sampling, rng, nullptr, presence_mask.device_ptr(), tokens);
                     else {
                         auto host = ctx.download(executor_->logits());
                         weights_->finish_moe_async_step(ctx, false);
@@ -764,18 +776,21 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             const auto retained_rows = (retain_rows || json_gpu_topk)
                 ? executor_->allocate_verify_logits(ctx, proposed + 1) : Tensor{};
             const int width = proposed + 1;
-            const bool layered_verify = provider && use_graph && !rope_offset && executor_->supports_split_cuda_graph() &&
-                                        AdaptiveDraft::bucket(width) && (window.enabled() || width == 8);
+            const bool layered_verify = (provider || native_mtp || sam) && use_graph && !rope_offset &&
+                                        executor_->supports_split_cuda_graph() &&
+                                        (provider ? (AdaptiveDraft::bucket(width) && (window.enabled() || width == 8))
+                                                  : (width >= 2 && width <= 8));
             if (layered_verify && !prepared_width[width]) {
                 prepare_layered_verification(ctx, *sessions_, width, start, kv_end);
                 prepared_width[width] = true;
             }
             const int json_needed = options.sampling.temperature <= 0.0f ? 1 : std::min(cfg_.vocab_size, options.sampling.top_k);
-            const int verify_k = gpu_topk ? std::min(cfg_.vocab_size, options.sampling.top_k)
+            const int verify_k = gpu_topk ? (stochastic ? std::min(cfg_.vocab_size, options.sampling.top_k) : 1)
                 : (json_gpu_topk ? std::min({cfg_.vocab_size, cuda_ops::kTopKMax, std::max(64, json_needed * 2)}) : 0);
             const CudaExecutor::VerifyTopK verify_topk_req{
                 verify_k, options.sampling.presence_penalty, presence_mask.device_ptr(),
-                &verify_topk_vals, &verify_topk_ids};
+                &verify_topk_vals, &verify_topk_ids,
+                options.sampling.repeat_penalty, options.sampling.repeat_last_n, tokens};
             const bool verify_used_graph = executor_->verify_cuda(ctx, input, start, use_fused, rows, row_ids, greedy,
                             reuse && !native_mtp && target_snapshot,
                              verify.get(), retained_rows.data ? &retained_rows : nullptr, provider, window.enabled(),
@@ -885,17 +900,21 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 } else if (greedy) {
                     next_tok = row_ids[i];
                 } else if (gpu_topk) {
-                    const auto scores = std::span<const float>(verify_topk_vals).subspan(
-                        static_cast<size_t>(i) * static_cast<size_t>(verify_k), static_cast<size_t>(verify_k));
-                    const auto cand_ids = std::span<const int32_t>(verify_topk_ids).subspan(
-                        static_cast<size_t>(i) * static_cast<size_t>(verify_k), static_cast<size_t>(verify_k));
-                    if (bonus) {
-                        next_tok = Sampler::sample_topk(scores, cand_ids, options.sampling, rng);
+                    if (!stochastic) {
+                        next_tok = verify_topk_ids[i];
                     } else {
-                        const auto p = Sampler::distribution_topk(scores, cand_ids, options.sampling);
-                        const auto proposal = input[i + 1];
-                        next_tok = (i < static_cast<int>(draft_probs.size())) ? verify_sample(p, draft_probs[i], proposal, rng) :
-                                           verify_sample(p, {{1.0, proposal}}, proposal, rng);
+                        const auto scores = std::span<const float>(verify_topk_vals).subspan(
+                            static_cast<size_t>(i) * static_cast<size_t>(verify_k), static_cast<size_t>(verify_k));
+                        const auto cand_ids = std::span<const int32_t>(verify_topk_ids).subspan(
+                            static_cast<size_t>(i) * static_cast<size_t>(verify_k), static_cast<size_t>(verify_k));
+                        if (bonus) {
+                            next_tok = Sampler::sample_topk(scores, cand_ids, options.sampling, rng);
+                        } else {
+                            const auto p = Sampler::distribution_topk(scores, cand_ids, options.sampling);
+                            const auto proposal = input[i + 1];
+                            next_tok = (i < static_cast<int>(draft_probs.size())) ? verify_sample(p, draft_probs[i], proposal, rng) :
+                                               verify_sample(p, {{1.0, proposal}}, proposal, rng);
+                        }
                     }
                 } else if (json_gpu_topk) {
                     const auto scores = std::span<const float>(verify_topk_vals).subspan(
@@ -948,7 +967,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 spec_accepted += accepted;
                 accepted_count += accepted;
                 checked_count += !bonus;
-                if (native_mtp && !bonus) {
+                if (native_mtp && !round_used_hybrid_sam && !bonus) {
                     ++mtp_stats.mtp_checked_by_depth[i];
                     mtp_stats.mtp_accepted_by_depth[i] += accepted;
                     if (auto_mtp_depth) depth_controller.observe_acceptance(i + 1, accepted);
@@ -1026,7 +1045,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 if (verify_calls[m]) std::clog << tag << " verify M=" << m << " calls=" << verify_calls[m]
                     << " mean_ms=" << verify_ms[m] / verify_calls[m] << '\n';
             }
-            if (provider) std::clog << tag << " rounds=" << speculative_verifications
+            if (provider || native_mtp) std::clog << tag << " rounds=" << speculative_verifications
                 << " graph_rounds=" << mtp_stats.mtp_verify_graph_steps
                 << " hybrid_sam_rounds=" << hybrid_sam_rounds
                 << " adaptive=" << started_adaptive << " fallback=" << (started_adaptive && !window.enabled()) << '\n';

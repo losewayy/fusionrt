@@ -664,7 +664,9 @@ __global__ void k_topk_f32(const float* __restrict__ in_v, const int32_t* __rest
                            int n, int k, float* __restrict__ out_v, int32_t* __restrict__ out_i,
                            const uint8_t* __restrict__ presence_mask, float presence_penalty,
                            const int32_t* __restrict__ extra_seen_ids, int extra_seen_override = -1,
-                           bool shared_row_map = false) {
+                           bool shared_row_map = false,
+                           const int32_t* __restrict__ repeat_ids = nullptr, int repeat_hist_len = 0,
+                           int repeat_window_size = 0, float repeat_penalty = 1.0f) {
     __shared__ float sv[512];
     __shared__ int32_t si[512];
     __shared__ int warp_cnt[8];
@@ -672,6 +674,8 @@ __global__ void k_topk_f32(const float* __restrict__ in_v, const int32_t* __rest
     __shared__ int batch_total;
     __shared__ int fill_count;
     __shared__ int32_t s_extra[8];
+    __shared__ int32_t s_repeat[kTopKMaxRepeatWindow];
+    __shared__ uint32_t s_rbloom[16];
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -679,6 +683,8 @@ __global__ void k_topk_f32(const float* __restrict__ in_v, const int32_t* __rest
     const int row = blockIdx.y;
     const int raw_extra = extra_seen_override >= 0 ? extra_seen_override : row;
     const int extra_count = (HasPenalty && extra_seen_ids && raw_extra > 0) ? (raw_extra < 8 ? raw_extra : 8) : 0;
+    const bool apply_presence = HasPenalty && presence_penalty != 0.0f && (presence_mask != nullptr || extra_count > 0);
+    int repeat_count = 0;
 
     sv[tid] = -INFINITY;
     si[tid] = -1;
@@ -687,6 +693,22 @@ __global__ void k_topk_f32(const float* __restrict__ in_v, const int32_t* __rest
     if (tid == 0) fill_count = 0;
     if constexpr (HasPenalty) {
         if (tid < extra_count) s_extra[tid] = extra_seen_ids[tid];
+        if (repeat_penalty > 1.0f && repeat_window_size > 0) {
+            if (tid < 16) s_rbloom[tid] = 0u;
+            const int eff_win = repeat_window_size < kTopKMaxRepeatWindow ? repeat_window_size : kTopKMaxRepeatWindow;
+            const int total_hist = repeat_hist_len + extra_count;
+            const int drop = total_hist > eff_win ? (total_hist - eff_win) : 0;
+            repeat_count = total_hist - drop;
+            __syncthreads();
+            if (tid < repeat_count) {
+                const int src_idx = drop + tid;
+                const int32_t tok = src_idx < repeat_hist_len
+                    ? (repeat_ids ? repeat_ids[src_idx] : -1)
+                    : s_extra[src_idx - repeat_hist_len];
+                s_repeat[tid] = tok;
+                if (tok >= 0) atomicOr(&s_rbloom[(tok & 511) >> 5], 1u << (tok & 31));
+            }
+        }
     }
     __syncthreads();
 
@@ -704,17 +726,27 @@ __global__ void k_topk_f32(const float* __restrict__ in_v, const int32_t* __rest
             id = FromPairs ? __ldg(row_i + idx) : idx;
             if (id >= 0 && !isnan(v) && v != -INFINITY) {
                 if constexpr (HasPenalty) {
-                    bool seen = presence_mask && (__ldg(presence_mask + id) != 0);
-                    if (!seen && extra_count > 0) {
-                        #pragma unroll
-                        for (int r = 0; r < 8; ++r) {
-                            if (r < extra_count && s_extra[r] == id) {
-                                seen = true;
+                    if (apply_presence) {
+                        bool seen = presence_mask && (__ldg(presence_mask + id) != 0);
+                        if (!seen && extra_count > 0) {
+                            #pragma unroll
+                            for (int r = 0; r < 8; ++r) {
+                                if (r < extra_count && s_extra[r] == id) {
+                                    seen = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (seen) v -= presence_penalty;
+                    }
+                    if (repeat_count > 0 && (s_rbloom[(id & 511) >> 5] & (1u << (id & 31)))) {
+                        for (int r = 0; r < repeat_count; ++r) {
+                            if (s_repeat[r] == id) {
+                                v = v < 0.0f ? v * repeat_penalty : v / repeat_penalty;
                                 break;
                             }
                         }
                     }
-                    if (seen) v -= presence_penalty;
                 }
                 pass = topk_better(v, id, sv[k - 1], si[k - 1]);
             }
@@ -768,18 +800,23 @@ void topk_batch_f32(const float* x, int rows, int n, int k, float* out_values, i
                     cudaStream_t stream, void* scratch,
                     const uint8_t* presence_mask, float presence_penalty,
                     const int32_t* extra_seen_ids, int extra_seen_count,
-                    const int32_t* row_map) {
+                    const int32_t* row_map,
+                    const int32_t* repeat_ids, int repeat_hist_len,
+                    int repeat_window_size, float repeat_penalty) {
     if (rows <= 0 || n <= 0 || k <= 0 || k > kTopKMax) {
         throw std::invalid_argument("Invalid topk_batch_f32 dimensions");
     }
     const bool has_extra = extra_seen_ids != nullptr && (extra_seen_count > 0 || (extra_seen_count < 0 && rows > 1));
-    const bool has_penalty = presence_penalty != 0.0f && (presence_mask != nullptr || has_extra);
+    const bool has_presence = presence_penalty != 0.0f && (presence_mask != nullptr || has_extra);
+    const bool has_repeat = repeat_penalty > 1.0f && repeat_window_size > 0 && (repeat_hist_len > 0 || has_extra);
+    const bool has_penalty = has_presence || has_repeat;
     auto launch_stage1 = [&](const dim3& g, float* dst_v, int32_t* dst_i) {
         if (row_map) {
             if (has_penalty)
                 k_topk_f32<true, true><<<g, 256, 0, stream>>>(
                     x, row_map, n, k, dst_v, dst_i, presence_mask, presence_penalty,
-                    extra_seen_ids, extra_seen_count, true);
+                    extra_seen_ids, extra_seen_count, true,
+                    repeat_ids, repeat_hist_len, repeat_window_size, repeat_penalty);
             else
                 k_topk_f32<true, false><<<g, 256, 0, stream>>>(
                     x, row_map, n, k, dst_v, dst_i, nullptr, 0.0f, nullptr, -1, true);
@@ -787,7 +824,8 @@ void topk_batch_f32(const float* x, int rows, int n, int k, float* out_values, i
             if (has_penalty)
                 k_topk_f32<false, true><<<g, 256, 0, stream>>>(
                     x, nullptr, n, k, dst_v, dst_i, presence_mask, presence_penalty,
-                    extra_seen_ids, extra_seen_count, false);
+                    extra_seen_ids, extra_seen_count, false,
+                    repeat_ids, repeat_hist_len, repeat_window_size, repeat_penalty);
             else
                 k_topk_f32<false, false><<<g, 256, 0, stream>>>(
                     x, nullptr, n, k, dst_v, dst_i, nullptr, 0.0f, nullptr, -1, false);

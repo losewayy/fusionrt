@@ -341,6 +341,7 @@ RealBenchStats measure_real_fixture(CudaContext& ctx, FusionModel& model, const 
     gen.sampling.validate();
     gen.spec_ngram = options.spec_ngram;
     gen.spec_corpus = options.spec_corpus;
+    gen.spec_tokenizer = options.spec_tokenizer;
     gen.spec_mtp = options.spec_mtp;
     gen.draft_model = options.draft_model;
     gen.dflash2_checkpoint = options.dflash2_checkpoint;

@@ -1013,7 +1013,7 @@ void execute_qwen4exp_trunk_cuda(
         std::vector<int32_t> chunk_history;
         auto history = std::span<const int32_t>(q4_state.ple_prev_tokens);
         ple_emb = cuda_scratch(ctx, {M, ple_in_dim});
-        if (draft_observation && verify && q4_replay && M > 1 && M <= chunk_limit && use_graph &&
+        if (verify && q4_replay && M > 1 && M <= chunk_limit && use_graph &&
             pos_dev && kv_len_dev && !group && !pp.on && !layer_trace && !ctx.moe_route_trace &&
             !mrope_positions && !rope_offset && !weights.streams_weights()) {
             while (first_ple < cfg.num_layers && !q4w.layers[static_cast<size_t>(first_ple)].has_ple)

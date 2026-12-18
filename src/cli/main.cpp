@@ -239,11 +239,13 @@ struct SpeculativeArgs : cli::SpeculativeArgs {
     int proposal_limit() const { return !dflash2_checkpoint.empty() && !draft_tokens_set ? 7 : draft_tokens; }
 
     void apply_corpus_default() {
-        if (!ngram_set && !no_ngram && !corpus_paths.empty()) ngram = 7;
+        if (!ngram_set && !no_ngram && !mtp && dflash2_checkpoint.empty() && draft_path.empty() && !corpus_paths.empty())
+            ngram = 7;
     }
 
     std::shared_ptr<const SamDraftIndex> load_corpus(const BpeTokenizer& tokenizer, int vocab_size) const {
-        return ngram > 0 ? load_spec_corpus(corpus_paths, tokenizer, vocab_size) : nullptr;
+        return (!corpus_paths.empty() && (ngram > 0 || mtp || !dflash2_checkpoint.empty()))
+            ? load_spec_corpus(corpus_paths, tokenizer, vocab_size) : nullptr;
     }
 
 #ifdef FUSIONRT_ENABLE_VULKAN
@@ -1591,6 +1593,7 @@ int cmd_bench_real(int argc, char** argv) {
     measure.spec_mtp = speculative.mtp;
     measure.spec_ngram = speculative.ngram;
     measure.spec_corpus = speculative.load_corpus(tokenizer, model.config().vocab_size);
+    measure.spec_tokenizer = &tokenizer;
     measure.report_token_ids = report_token_ids;
     measure.draft_model = draft.get();
     measure.dflash2_checkpoint = speculative.dflash2_checkpoint;

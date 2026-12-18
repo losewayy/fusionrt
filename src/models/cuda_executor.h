@@ -71,7 +71,7 @@ public:
     int32_t download_argmax(CudaContext&);
     int32_t sample_gpu(CudaContext&);
     int32_t sample_topk_gpu(CudaContext&, const SamplingParams&, std::mt19937_64&, const Tensor* row = nullptr,
-                            const uint8_t* presence_mask = nullptr);
+                            const uint8_t* presence_mask = nullptr, std::span<const int32_t> repeat_history = {});
     bool try_sample_json_topk_gpu(CudaContext&, const SamplingParams&, std::mt19937_64&,
                                   const JsonConstraint&, const JsonGrammarState&, int remaining_tokens,
                                   int32_t& out_token, const Tensor* row = nullptr,
@@ -115,6 +115,9 @@ public:
         const uint8_t* presence_mask = nullptr;
         std::vector<float>* values = nullptr;
         std::vector<int32_t>* indices = nullptr;
+        float repeat_penalty = 1.0f;
+        int repeat_last_n = 0;
+        std::span<const int32_t> repeat_history{};
     };
     bool verify_cuda(CudaContext&, const std::vector<int32_t>&, int pos, bool fused,
                      std::vector<float>&, std::vector<int32_t>&, bool greedy, bool retain_last_logits,

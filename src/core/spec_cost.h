@@ -70,10 +70,48 @@ public:
     int choose_depth(int cap, int catchup_rows = 0) {
         cap = std::clamp(cap, 0, max_depth);
         const auto round = rounds_++;
-        if (cap == 0 || round == 0) return 0;
-        if (round == 1) return 1;
-        // If round 1 skipped recording (e.g. initial CUDA graph capture), measure k=1 immediately on round 2.
-        if (round == 2 && !verify_[1].measured && cap >= 1) return 1;
+        if (cap == 0 || round == 0) {
+            last_probe_ = 0;
+            last_probe_retried_ = false;
+            return 0;
+        }
+        if (round == 1) {
+            last_probe_ = 1;
+            last_probe_retried_ = false;
+            return 1;
+        }
+        // If the previous probe skipped recording (e.g. initial CUDA Graph capture for that width),
+        // retry the exact same width once immediately to capture its warm steady-state latency.
+        if (last_probe_ > 0 && last_probe_ <= cap && !verify_[last_probe_].measured && !last_probe_retried_) {
+            last_probe_retried_ = true;
+            return last_probe_;
+        }
+        last_probe_ = -1;
+        last_probe_retried_ = false;
+        // Fast initial sweep of unmeasured widths while cumulative survival stays worthwhile,
+        // so auto-depth converges in ~10 rounds instead of starving wider depths for 60+ rounds.
+        if (!acceptance_[0].measured || acceptance_[0].mean >= 0.25) {
+            for (int k = 1; k <= cap; ++k) {
+                if (!verify_[k].measured) {
+                    double survival = 1.0;
+                    bool worth_sweeping = true;
+                    for (int d = 1; d < k; ++d) {
+                        if (acceptance_[d - 1].measured) survival *= acceptance_[d - 1].mean;
+                        if (survival < 0.15) {
+                            worth_sweeping = false;
+                            break;
+                        }
+                    }
+                    if (worth_sweeping) {
+                        last_probe_ = k;
+                        last_probe_retried_ = false;
+                        next_probe_ = (k + 1) % (cap + 1);
+                        return k;
+                    }
+                    break;
+                }
+            }
+        }
         const int best = best_depth(cap, catchup_rows);
         const unsigned exploration_interval =
             (round >= 8 && best == 0 && (!acceptance_[0].measured || acceptance_[0].mean >= 0.40)) ? 4u : 8u;
@@ -83,7 +121,9 @@ public:
         for (int offset = 0; offset <= cap; ++offset) {
             const int k = (next_probe_ + offset) % (cap + 1);
             if (!verify_[k].measured) {
-                next_probe_ = k + 1;
+                last_probe_ = k;
+                last_probe_retried_ = false;
+                next_probe_ = (k + 1) % (cap + 1);
                 return k;
             }
         }
@@ -126,6 +166,8 @@ private:
     Average typical_rewind_;
     uint64_t rounds_ = 0;
     int next_probe_ = 2;
+    int last_probe_ = -1;
+    bool last_probe_retried_ = false;
 };
 
 class SamDraftGate {
