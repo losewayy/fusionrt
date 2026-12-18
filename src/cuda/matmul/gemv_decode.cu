@@ -937,9 +937,15 @@ void launch_batched_q8_1(const void* x, const void* w, float* y, int M, int N, i
                 k_gemv_stream_q6_k_batched<Rows, kWarps><<<(N + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
                     static_cast<const BlockQ8_1*>(x), static_cast<const BlockQ6_K*>(w), y, M, N, K);
             };
-            if (M == 2) run_q6.template operator()<2>();
-            else if (M <= 4) run_q6.template operator()<4>();
-            else run_q6.template operator()<8>();
+            switch (M) {
+                case 2: run_q6.template operator()<2>(); break;
+                case 3: run_q6.template operator()<3>(); break;
+                case 4: run_q6.template operator()<4>(); break;
+                case 5: run_q6.template operator()<5>(); break;
+                case 6: run_q6.template operator()<6>(); break;
+                case 7: run_q6.template operator()<7>(); break;
+                default: run_q6.template operator()<8>(); break;
+            }
             return;
         }
     }
@@ -960,10 +966,16 @@ void launch_batched_q8_1(const void* x, const void* w, float* y, int M, int N, i
             else run.template operator()<1, false>();
         }
     };
-    if (M == 1) launch.template operator()<1>();
-    else if (M == 2) launch.template operator()<2>();
-    else if (M <= 4) launch.template operator()<4>();
-    else launch.template operator()<8>();
+    switch (M) {
+        case 1: launch.template operator()<1>(); break;
+        case 2: launch.template operator()<2>(); break;
+        case 3: launch.template operator()<3>(); break;
+        case 4: launch.template operator()<4>(); break;
+        case 5: launch.template operator()<5>(); break;
+        case 6: launch.template operator()<6>(); break;
+        case 7: launch.template operator()<7>(); break;
+        default: launch.template operator()<8>(); break;
+    }
 }
 
 template <int WARPS_PER_BLOCK, bool HAS_NORM, bool HAS_RES = false>
@@ -1359,7 +1371,7 @@ bool gemv_batched_q8_1(const void* x, const void* w, DType dtype, float* y, int 
     if (!x || !w || !y || M <= 0 || M > 8 || N <= 0 || K <= 0 || K % 32 != 0 ||
         ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 15) != 0) return false;
     if (K % 256 != 0 && dtype != DType::Q4_0 && dtype != DType::Q8_0) return false;
-    if (!cache_activations && geometry.rows_per_warp == 1 && M >= 4) {
+    if (!cache_activations && M >= 4) {
         const auto* in = static_cast<const BlockQ8_1*>(x);
         // Enough output tiles to amortize staging the weights in shared memory.
         if (dtype == DType::Q4_A && N % 16 == 0) {

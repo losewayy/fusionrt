@@ -126,10 +126,16 @@ void launch_packed_gemv(const BlockQ8_1* x, const uint8_t* w, float* y, int M, i
         if (geometry.rows_per_warp == 2) run.template operator()<2>();
         else run.template operator()<1>();
     };
-    if (M == 1) batch.template operator()<1>();
-    else if (M == 2) batch.template operator()<2>();
-    else if (M <= 4) batch.template operator()<4>();
-    else batch.template operator()<8>();
+    switch (M) {
+        case 1: batch.template operator()<1>(); break;
+        case 2: batch.template operator()<2>(); break;
+        case 3: batch.template operator()<3>(); break;
+        case 4: batch.template operator()<4>(); break;
+        case 5: batch.template operator()<5>(); break;
+        case 6: batch.template operator()<6>(); break;
+        case 7: batch.template operator()<7>(); break;
+        default: batch.template operator()<8>(); break;
+    }
 }
 
 }  // namespace

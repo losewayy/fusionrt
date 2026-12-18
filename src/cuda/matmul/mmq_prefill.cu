@@ -1553,11 +1553,65 @@ void mmq_q5_ka_q8_1(const void* x, const void* w, float* y, int M, int N, int K,
     launch_mmq<BlockQ5_KA>(x, w, y, M, N, K, stream, hw, nullptr);
 }
 
+template<int Rows>
+__global__ void k_q5_ka_gemv_batched(const BlockQ8_1* __restrict__ x, const BlockQ5_KA* __restrict__ w,
+                                     float* __restrict__ y, int N, int K) {
+    const int lane = threadIdx.x % 32;
+    const int col = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (col >= N) return;
+    const int groups = K / 32;
+    const auto* weights = w + static_cast<int64_t>(col) * (K / 256);
+    float sum[Rows]{};
+    for (int group = lane; group < groups; group += 32) {
+        const auto& b = weights[group / 8];
+        const int sub = group % 8;
+        const auto lo = __ldg(reinterpret_cast<const uint4*>(b.ql[sub]));
+        const auto hi = __ldg(reinterpret_cast<const uint4*>(b.qh[sub / 4]));
+        const unsigned scale_min = unpack_repacked_k_scales(b.scales, sub);
+        const float gain = half_bits_to_f32(b.d) * (scale_min & 63);
+        const float offset = -half_bits_to_f32(b.dmin) * (scale_min >> 6);
+        const uint4 q0 = make_uint4(unpack_q5_ka(lo.x, hi.x, sub, 0), unpack_q5_ka(lo.y, hi.y, sub, 0),
+                                    unpack_q5_ka(lo.z, hi.z, sub, 0), unpack_q5_ka(lo.w, hi.w, sub, 0));
+        const uint4 q1 = make_uint4(unpack_q5_ka(lo.x, hi.x, sub, 1), unpack_q5_ka(lo.y, hi.y, sub, 1),
+                                    unpack_q5_ka(lo.z, hi.z, sub, 1), unpack_q5_ka(lo.w, hi.w, sub, 1));
+        #pragma unroll
+        for (int m = 0; m < Rows; ++m) {
+            const auto& a = x[static_cast<int64_t>(m) * groups + group];
+            const auto aq0 = __ldg(reinterpret_cast<const uint4*>(a.qs));
+            const auto aq1 = __ldg(reinterpret_cast<const uint4*>(a.qs) + 1);
+            const int dot = dot_q8_words(q0, aq0) + dot_q8_words(q1, aq1);
+            sum[m] += (gain * __ldg(&a.d)) * dot + offset * __ldg(&a.s_all);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < Rows; ++m) {
+        const float total = warp_reduce_sum(sum[m]);
+        if (lane == 0) y[static_cast<int64_t>(m) * N + col] = total;
+    }
+}
+
 void gemv_batched_q5_ka_q8_1(const void* x, const void* w, float* y, int M, int N, int K,
                               cudaStream_t stream, GemvGeometry geometry) {
     if (M <= 0 || N <= 0) return;
     if (K <= 0 || K % 256 != 0) throw std::invalid_argument("Q5_KA GEMV requires complete K256 blocks");
     const int warps = geometry.warps > 0 ? std::min(geometry.warps, 16) : 4;
+    if (M >= 2 && M <= 8) {
+        const int blocks = (N + warps - 1) / warps;
+        const auto* qx = static_cast<const BlockQ8_1*>(x);
+        const auto* kw = static_cast<const BlockQ5_KA*>(w);
+        auto launch = [&]<int Rows>() {
+            k_q5_ka_gemv_batched<Rows><<<blocks, warps * 32, 0, stream>>>(qx, kw, y, N, K);
+        };
+        switch (M) {
+            case 2: launch.template operator()<2>(); return;
+            case 3: launch.template operator()<3>(); return;
+            case 4: launch.template operator()<4>(); return;
+            case 5: launch.template operator()<5>(); return;
+            case 6: launch.template operator()<6>(); return;
+            case 7: launch.template operator()<7>(); return;
+            default: launch.template operator()<8>(); return;
+        }
+    }
     k_q5_ka_gemv<true><<<matrix_grid(M, N, 1, warps), warps * 32, 0, stream>>>(
         x, static_cast<const BlockQ5_KA*>(w), y, N, K);
 }

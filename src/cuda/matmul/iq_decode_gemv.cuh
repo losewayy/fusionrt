@@ -125,40 +125,40 @@ __device__ __forceinline__ unsigned smem_load_aux(const uint8_t* b, int sub) {
 template<DType Type>
 __device__ __forceinline__ uint2 iq_decode_pair_smem(
     const uint8_t* b, int sub, int pair, unsigned aux,
-    const uint64_t* __restrict__ s_iq2s, const uint32_t* __restrict__ s_iq3s) {
+    const uint64_t* __restrict__ s_lut64, const uint32_t* __restrict__ s_lut32) {
     using iq_basis::signed_word;
     using namespace codec_detail;
     if constexpr (Type == DType::IQ2_S) {
         const int i = 4 * sub + pair;
         const unsigned idx = b[2 + i] | (((b[66 + sub] >> (2 * pair)) & 3u) << 8);
-        const uint64_t grid = s_iq2s[idx];
+        const uint64_t grid = s_lut64[idx];
         const unsigned signs = b[34 + i];
         return make_uint2(signed_word(static_cast<unsigned>(grid), signs),
                           signed_word(static_cast<unsigned>(grid >> 32), signs >> 4));
     } else if constexpr (Type == DType::IQ3_S) {
         const unsigned ids = smem_load_u16<Type>(b + 2 + 8 * sub + 2 * pair);
         const unsigned high = b[66 + sub] >> (2 * pair);
-        const unsigned lo = s_iq3s[(ids & 255u) | ((high & 1u) << 8)];
-        const unsigned hi = s_iq3s[(ids >> 8) | ((high & 2u) << 7)];
+        const unsigned lo = s_lut32[(ids & 255u) | ((high & 1u) << 8)];
+        const unsigned hi = s_lut32[(ids >> 8) | ((high & 2u) << 7)];
         const unsigned signs = b[74 + 4 * sub + pair];
         return make_uint2(signed_word(lo, signs), signed_word(hi, signs >> 4));
     } else {
         unsigned lo, hi, signs;
         if constexpr (Type == DType::IQ2_XXS) {
-            const uint64_t grid = __ldg(iq2xxs_grid + b[2 + 8 * sub + pair]);
+            const uint64_t grid = s_lut64[b[2 + 8 * sub + pair]];
             lo = static_cast<unsigned>(grid);
             hi = static_cast<unsigned>(grid >> 32);
         } else if constexpr (Type == DType::IQ2_XS) {
             const unsigned code = smem_load_u16<Type>(b + 2 + 8 * sub + 2 * pair);
-            const uint64_t grid = __ldg(iq2xs_grid + (code & 511u));
+            const uint64_t grid = s_lut64[code & 511u];
             lo = static_cast<unsigned>(grid);
             hi = static_cast<unsigned>(grid >> 32);
             signs = code >> 9;
         } else {
             static_assert(Type == DType::IQ3_XXS);
             const unsigned ids = smem_load_u16<Type>(b + 2 + 8 * sub + 2 * pair);
-            lo = __ldg(iq3xxs_grid + (ids & 255u));
-            hi = __ldg(iq3xxs_grid + (ids >> 8));
+            lo = s_lut32[ids & 255u];
+            hi = s_lut32[ids >> 8];
         }
         if constexpr (iq_basis::has_aux<Type>) signs = (aux >> (7 * pair)) & 127u;
         signs |= (__popc(signs) & 1u) << 7;
@@ -175,11 +175,13 @@ __global__ void k_iq_mma_verify(const BlockQ8_1* __restrict__ x, const uint8_t* 
     constexpr bool kScale16 = Codec::kMmqScaleSize == 16;
     constexpr int kWarps = 4;
     constexpr int kRowStride = ((kWarps * bytes + 15) / 16) * 16;
+    constexpr int kLut64Size = Type == DType::IQ2_S ? 1024 : (Type == DType::IQ2_XS ? 512 : (Type == DType::IQ2_XXS ? 256 : 1));
+    constexpr int kLut32Size = Type == DType::IQ3_S ? 512 : (Type == DType::IQ3_XXS ? 256 : 1);
     static_assert(Codec::kBlockSize == 256 && bytes % 2 == 0);
 
     struct Smem {
-        uint64_t iq2s[Type == DType::IQ2_S ? 1024 : 1];
-        uint32_t iq3s[Type == DType::IQ3_S ? 512 : 1];
+        uint64_t lut64[kLut64Size];
+        uint32_t lut32[kLut32Size];
         union {
             alignas(16) uint8_t w[2][16][kRowStride];
             float reduce[kWarps][16][8];
@@ -195,10 +197,19 @@ __global__ void k_iq_mma_verify(const BlockQ8_1* __restrict__ x, const uint8_t* 
 
     if constexpr (Type == DType::IQ2_S) {
         for (int i = tid; i < 1024; i += kWarps * 32)
-            smem.iq2s[i] = __ldg(codec_detail::iq2s_grid + i);
+            smem.lut64[i] = __ldg(codec_detail::iq2s_grid + i);
+    } else if constexpr (Type == DType::IQ2_XS) {
+        for (int i = tid; i < 512; i += kWarps * 32)
+            smem.lut64[i] = __ldg(codec_detail::iq2xs_grid + i);
+    } else if constexpr (Type == DType::IQ2_XXS) {
+        for (int i = tid; i < 256; i += kWarps * 32)
+            smem.lut64[i] = __ldg(codec_detail::iq2xxs_grid + i);
     } else if constexpr (Type == DType::IQ3_S) {
         for (int i = tid; i < 512; i += kWarps * 32)
-            smem.iq3s[i] = __ldg(codec_detail::iq3s_grid + i);
+            smem.lut32[i] = __ldg(codec_detail::iq3s_grid + i);
+    } else if constexpr (Type == DType::IQ3_XXS) {
+        for (int i = tid; i < 256; i += kWarps * 32)
+            smem.lut32[i] = __ldg(codec_detail::iq3xxs_grid + i);
     }
 
     const int base_n = blockIdx.x * 16;
@@ -285,8 +296,8 @@ __global__ void k_iq_mma_verify(const BlockQ8_1* __restrict__ x, const uint8_t* 
             for (int sub = 0; sub < 8; ++sub) {
                 const unsigned aux0 = smem_load_aux<Type>(b0, sub);
                 const unsigned aux1 = smem_load_aux<Type>(b1, sub);
-                const uint2 p0 = iq_decode_pair_smem<Type>(b0, sub, my_pair, aux0, smem.iq2s, smem.iq3s);
-                const uint2 p1 = iq_decode_pair_smem<Type>(b1, sub, my_pair, aux1, smem.iq2s, smem.iq3s);
+                const uint2 p0 = iq_decode_pair_smem<Type>(b0, sub, my_pair, aux0, smem.lut64, smem.lut32);
+                const uint2 p1 = iq_decode_pair_smem<Type>(b1, sub, my_pair, aux1, smem.lut64, smem.lut32);
                 const unsigned ex0 = __shfl_xor_sync(0xffffffffu, odd ? p0.x : p0.y, 1);
                 const unsigned ex1 = __shfl_xor_sync(0xffffffffu, odd ? p1.x : p1.y, 1);
                 const unsigned a0 = odd ? ex0 : p0.x;

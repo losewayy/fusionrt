@@ -286,11 +286,14 @@ static std::optional<GemvGeometry> select_packed_q8_1_geometry(
         !cuda_ops::supports_packed_gemv_q8_1(dtype) || K % dtype_block_size(dtype) != 0)
         return std::nullopt;
     const bool nibble_grid = dtype == DType::IQ4_NL || dtype == DType::IQ4_XS || dtype == DType::MXFP4;
-    if (nibble_grid && M > 4) return std::nullopt;
     if (prefer_decode_gemv_for_m1 && M == 1 &&
         (dtype == DType::Q2_K || dtype == DType::Q3_K || dtype == DType::Q4_1))
         return std::nullopt;
-    const int output_rows = nibble_grid || dtype == DType::Q4_1 || M >= 6 ? 2 : 1;
+    // Keep PRMT nibble-grid formats on packed_gemv across M=5..8 with Outputs=1 to avoid
+    // register spills and eliminate the M>4 fallback cliff into generic scalar LUT verify.
+    if (nibble_grid && M > 4) return GemvGeometry{4, 1};
+    const bool nvfp4 = dtype == DType::NVFP4 || dtype == DType::NVFP4_SCALED;
+    const int output_rows = nibble_grid || dtype == DType::Q4_1 || (nvfp4 && M >= 4) || M >= 6 ? 2 : 1;
     return GemvGeometry{nibble_grid ? 4 : 8, output_rows};
 }
 

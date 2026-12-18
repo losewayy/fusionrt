@@ -279,77 +279,124 @@ __global__ void k_quantize_verify_activations(const float* x, int* y, int m, int
     }
 }
 
-template<int Rows>
-__device__ __forceinline__ void load_verify_words(const int* p, int (&values)[Rows]) {
-    if constexpr (Rows == 2) {
+#if __CUDACC_VER_MAJOR__ >= 13 && __CUDA_ARCH__ >= 1000
+struct CodecVerifySector { int v[8]; };
+
+__device__ __forceinline__ CodecVerifySector load_codec_sector(const int* p) {
+    CodecVerifySector r;
+    asm("ld.global.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];" :
+        "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]),
+        "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7]) : "l"(p));
+    return r;
+}
+#endif
+
+template<int Pitch, int Tokens, bool Sector32 = true>
+__device__ __forceinline__ void load_verify_words(const int* p, int (&values)[Tokens]) {
+    if constexpr (Pitch == 2) {
         const auto v = __ldg(reinterpret_cast<const int2*>(p));
         values[0] = v.x;
-        values[1] = v.y;
-    } else {
-        #pragma unroll
-        for (int i = 0; i < Rows; i += 4) {
-            const auto v = __ldg(reinterpret_cast<const int4*>(p + i));
-            values[i + 0] = v.x;
-            values[i + 1] = v.y;
-            values[i + 2] = v.z;
-            values[i + 3] = v.w;
+        if constexpr (Tokens > 1) values[1] = v.y;
+    } else if constexpr (Pitch == 8) {
+#if __CUDACC_VER_MAJOR__ >= 13 && __CUDA_ARCH__ >= 1000
+        if constexpr (Sector32) {
+            const auto s = load_codec_sector(p);
+            #pragma unroll
+            for (int i = 0; i < Tokens; ++i) values[i] = s.v[i];
+            return;
         }
+#endif
+        const auto v0 = __ldg(reinterpret_cast<const int4*>(p));
+        values[0] = v0.x; values[1] = v0.y; values[2] = v0.z; values[3] = v0.w;
+        const auto v1 = __ldg(reinterpret_cast<const int4*>(p + 4));
+        if constexpr (Tokens > 4) values[4] = v1.x;
+        if constexpr (Tokens > 5) values[5] = v1.y;
+        if constexpr (Tokens > 6) values[6] = v1.z;
+        if constexpr (Tokens > 7) values[7] = v1.w;
+    } else {
+        const auto v = __ldg(reinterpret_cast<const int4*>(p));
+        values[0] = v.x;
+        if constexpr (Tokens > 1) values[1] = v.y;
+        if constexpr (Tokens > 2) values[2] = v.z;
+        if constexpr (Tokens > 3) values[3] = v.w;
     }
 }
 
-template<class Codec, int Rows>
+template<class Codec, int Tokens, int Outputs = 2, bool Sector32 = true>
 __global__ void k_codec_verify_q8_1(const int* __restrict__ x, const uint8_t* __restrict__ w,
-                                   float* __restrict__ out, int m, int n, int k) {
+                                   float* __restrict__ out, int n, int k) {
+    constexpr int Pitch = Tokens <= 2 ? 2 : (Tokens <= 4 ? 4 : 8);
     constexpr int groups = Codec::kBlockSize / 32;
     constexpr int lanes = Codec::kInt8BlockLanes;
-    const int col = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-    if (col >= n) return;
+    const int col0 = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * Outputs;
+    if (col0 >= n) return;
     const int lane = threadIdx.x % 32, word = lane % lanes;
     const int blocks = k / Codec::kBlockSize;
-    const auto* b = w + static_cast<int64_t>(col) * blocks * Codec::kBlockBytes;
-    float sums[Rows] = {};
+    const int64_t row_bytes = static_cast<int64_t>(blocks) * Codec::kBlockBytes;
+    const auto* b0 = w + static_cast<int64_t>(col0) * row_bytes;
+    float sums[Outputs][Tokens] = {};
     for (int block = lane / lanes; block < blocks; block += 32 / lanes) {
-        const auto* packed = b + block * Codec::kBlockBytes;
         if constexpr (Codec::kHasWarpInt8Block) {
-            const auto basis = Codec::load_int8_block(packed, word);
-            float inner[Rows] = {};
+            decltype(Codec::load_int8_block(b0, word)) basis[Outputs];
+            #pragma unroll
+            for (int r = 0; r < Outputs; ++r) {
+                if (col0 + r < n) basis[r] = Codec::load_int8_block(b0 + r * row_bytes + block * Codec::kBlockBytes, word);
+            }
+            float inner[Outputs][Tokens] = {};
             #pragma unroll
             for (int sub = 0; sub < groups; ++sub) {
-                const int lo = static_cast<int>(basis.word(sub, word));
-                const int hi = static_cast<int>(basis.word(sub, word + 4));
-                const int* a = x + (block * groups + sub) * 9 * Rows;
-                int alo[Rows], ahi[Rows], scale[Rows];
-                load_verify_words(a + word * Rows, alo);
-                load_verify_words(a + (word + 4) * Rows, ahi);
-                load_verify_words(a + 8 * Rows, scale);
+                const int* a = x + (block * groups + sub) * 9 * Pitch;
+                int alo[Tokens], ahi[Tokens], scale[Tokens];
+                load_verify_words<Pitch, Tokens, Sector32>(a + word * Pitch, alo);
+                load_verify_words<Pitch, Tokens, Sector32>(a + (word + 4) * Pitch, ahi);
+                load_verify_words<Pitch, Tokens, Sector32>(a + 8 * Pitch, scale);
                 #pragma unroll
-                for (int row = 0; row < Rows; ++row) {
-                    const int dot = __dp4a(hi, ahi[row], __dp4a(lo, alo[row], 0));
-                    inner[row] = fmaf(__int_as_float(scale[row]), dot, inner[row]);
+                for (int r = 0; r < Outputs; ++r) {
+                    if (col0 + r >= n) continue;
+                    const int lo = static_cast<int>(basis[r].word(sub, word));
+                    const int hi = static_cast<int>(basis[r].word(sub, word + 4));
+                    #pragma unroll
+                    for (int row = 0; row < Tokens; ++row) {
+                        const int dot = __dp4a(hi, ahi[row], __dp4a(lo, alo[row], 0));
+                        inner[r][row] = fmaf(__int_as_float(scale[row]), dot, inner[r][row]);
+                    }
                 }
             }
-            const float scale = basis.scale();
             #pragma unroll
-            for (int row = 0; row < Rows; ++row) sums[row] = fmaf(scale, inner[row], sums[row]);
+            for (int r = 0; r < Outputs; ++r) {
+                if (col0 + r >= n) continue;
+                const float scale = basis[r].scale();
+                #pragma unroll
+                for (int row = 0; row < Tokens; ++row) sums[r][row] = fmaf(scale, inner[r][row], sums[r][row]);
+            }
         } else {
             #pragma unroll
             for (int sub = 0; sub < groups; ++sub) {
-                const int q = static_cast<int>(Codec::int8_word(packed, sub, word));
-                const float scale = Codec::int8_scale(packed, sub);
-                const int* a = x + (block * groups + sub) * 9 * Rows;
-                int aq[Rows], ascale[Rows];
-                load_verify_words(a + word * Rows, aq);
-                load_verify_words(a + 8 * Rows, ascale);
+                const int* a = x + (block * groups + sub) * 9 * Pitch;
+                int aq[Tokens], ascale[Tokens];
+                load_verify_words<Pitch, Tokens, Sector32>(a + word * Pitch, aq);
+                load_verify_words<Pitch, Tokens, Sector32>(a + 8 * Pitch, ascale);
                 #pragma unroll
-                for (int row = 0; row < Rows; ++row)
-                    sums[row] = fmaf(scale * __int_as_float(ascale[row]), __dp4a(q, aq[row], 0), sums[row]);
+                for (int r = 0; r < Outputs; ++r) {
+                    if (col0 + r >= n) continue;
+                    const auto* packed = b0 + r * row_bytes + block * Codec::kBlockBytes;
+                    const int q = static_cast<int>(Codec::int8_word(packed, sub, word));
+                    const float scale = Codec::int8_scale(packed, sub);
+                    #pragma unroll
+                    for (int row = 0; row < Tokens; ++row)
+                        sums[r][row] = fmaf(scale * __int_as_float(ascale[row]), __dp4a(q, aq[row], 0), sums[r][row]);
+                }
             }
         }
     }
     #pragma unroll
-    for (int row = 0; row < Rows; ++row) {
-        const float value = warp_reduce_sum(sums[row]);
-        if (lane == 0 && row < m) out[static_cast<int64_t>(row) * n + col] = value;
+    for (int r = 0; r < Outputs; ++r) {
+        if (col0 + r >= n) continue;
+        #pragma unroll
+        for (int row = 0; row < Tokens; ++row) {
+            const float value = warp_reduce_sum(sums[r][row]);
+            if (lane == 0) out[static_cast<int64_t>(row) * n + col0 + r] = value;
+        }
     }
 }
 
@@ -1140,6 +1187,114 @@ bool supports_moe_q8_1(DType type) {
     }
 }
 
+// Multi-token hot MoE gate/up verify kernel with zero-workspace cross-token expert deduplication.
+// The first (token, k_slot) hitting a given expert acts as leader and reuses each weight block
+// across all tokens in the verify batch that selected the same expert; duplicate blocks exit immediately.
+template<DType Type, int Warps, int Alignment = 1>
+__global__ void k_moe_indexed_gate_up_swiglu_q8_1_grouped(
+    const BlockQ8_1* __restrict__ x_q8,
+    const int* __restrict__ topk_idx,
+    const uint8_t* __restrict__ gate_w,
+    const uint8_t* __restrict__ up_w,
+    float* __restrict__ scratch_inter,
+    int hidden, int inter, int top_k, int resident, int first_expert,
+    bool geglu, const float* __restrict__ gate_scale, const float* __restrict__ up_scale,
+    const int32_t* __restrict__ expert_to_slot, int rows)
+{
+    using Basis = IntegerWeightBasis<Type>;
+    constexpr int block_groups = Basis::kBlockSize / 32;
+    const int token = blockIdx.z;
+    const int k_slot = blockIdx.y;
+    const int c = blockIdx.x * Warps + (threadIdx.x >> 5);
+    const int my_route = token * top_k + k_slot;
+    const int eid = topk_idx[my_route];
+    if (eid < 0) return;
+    const int slot = (expert_to_slot ? expert_to_slot[eid] : eid) - first_expert;
+    if (slot < 0 || slot >= resident) return;
+
+    __shared__ int s_tok[8];
+    __shared__ int s_k[8];
+    __shared__ int s_cnt;
+    if (threadIdx.x == 0) {
+        bool is_leader = true;
+        for (int r = 0; r < my_route; ++r) {
+            if (topk_idx[r] == eid) { is_leader = false; break; }
+        }
+        int cnt = 0;
+        if (is_leader) {
+            const int total_routes = rows * top_k;
+            for (int r = my_route; r < total_routes; ++r) {
+                if (topk_idx[r] == eid) {
+                    if (cnt < 8) {
+                        s_tok[cnt] = r / top_k;
+                        s_k[cnt] = r % top_k;
+                    }
+                    ++cnt;
+                }
+            }
+        }
+        s_cnt = cnt;
+    }
+    __syncthreads();
+    const int total_matches = s_cnt;
+    if (total_matches == 0 || c >= inter) return;
+
+    const int lane = threadIdx.x & 31;
+    const int word = (lane % 4) * 2;
+    const int groups = hidden / 32;
+    const int64_t stride = static_cast<int64_t>(hidden / Basis::kBlockSize) * Basis::kBlockBytes;
+    const uint8_t* g_row = gate_w + (static_cast<int64_t>(up_w ? slot : 2 * slot) * inter + c) * stride;
+    const uint8_t* u_row = (up_w ? up_w : gate_w) +
+        (static_cast<int64_t>(up_w ? slot : (2 * slot + 1)) * inter + c) * stride;
+    const float g_scale_v = gate_scale ? gate_scale[eid] : 1.0f;
+    const float u_scale_v = up_scale ? up_scale[eid] : 1.0f;
+
+    const int chunk = total_matches <= 8 ? total_matches : 8;
+    float g_acc[8]{};
+    float u_acc[8]{};
+    for (int g = lane / 4; g < groups; g += 8) {
+        const int sub = g % block_groups;
+        const size_t blk_off = static_cast<size_t>(g / block_groups) * Basis::kBlockBytes;
+        const auto g_b = packed_gemv_basis<Type, Alignment>(g_row + blk_off, sub, word);
+        const auto u_b = packed_gemv_basis<Type, Alignment>(u_row + blk_off, sub, word);
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m >= chunk) break;
+            const BlockQ8_1* a = x_q8 + static_cast<int64_t>(s_tok[m]) * groups + g;
+            const int2 aq = __ldg(reinterpret_cast<const int2*>(a->qs + word));
+            const float d = __ldg(&a->d);
+            const int g_dot = __dp4a(g_b.q.y, aq.y, __dp4a(g_b.q.x, aq.x, 0));
+            const int u_dot = __dp4a(u_b.q.y, aq.y, __dp4a(u_b.q.x, aq.x, 0));
+            g_acc[m] = fmaf(g_b.p.scale * d, g_dot, g_acc[m]);
+            u_acc[m] = fmaf(u_b.p.scale * d, u_dot, u_acc[m]);
+            if constexpr (Basis::kAffine) {
+                if (word % (Basis::kMmqScaleSize / 4) == 0) {
+                    float s = 0.f;
+                    if constexpr (Basis::kMmqScaleSize == 16) {
+                        s = (word == 0) ? __ldg(&a->s_lo) : __ldg(&a->s_hi);
+                    } else {
+                        s = __ldg(&a->s_all);
+                    }
+                    g_acc[m] = fmaf(g_b.p.offset, s, g_acc[m]);
+                    u_acc[m] = fmaf(u_b.p.offset, s, u_acc[m]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m >= chunk) break;
+        const float g_sum = warp_reduce_sum(g_acc[m]);
+        const float u_sum = warp_reduce_sum(u_acc[m]);
+        if (lane == 0) {
+            const float gv = g_sum * g_scale_v;
+            const float uv = u_sum * u_scale_v;
+            scratch_inter[(static_cast<int64_t>(s_tok[m]) * top_k + s_k[m]) * inter + c] =
+                geglu ? gated_activation<true>(gv, uv) : gated_activation<false>(gv, uv);
+        }
+    }
+}
+
 template<DType Type>
 void launch_moe_gate_up_q8_1_typed(
     const BlockQ8_1* x_q8, const int* topk_idx, const uint8_t* gate_w, const uint8_t* up_w,
@@ -1147,6 +1302,26 @@ void launch_moe_gate_up_q8_1_typed(
     bool geglu, const float* gate_scale, const float* up_scale, const int32_t* expert_to_slot,
     int rows, cudaStream_t stream)
 {
+    if (rows >= 2 && rows <= 8) {
+        constexpr int UpWarps = 4;
+        const dim3 up_grid((inter + UpWarps - 1) / UpWarps, top_k, rows);
+        if constexpr ((Type == DType::NVFP4 || Type == DType::NVFP4_SCALED) &&
+                      IntegerWeightBasis<Type>::kBlockBytes % 4 == 0) {
+            if (reinterpret_cast<uintptr_t>(gate_w) % 4 == 0 &&
+                (!up_w || reinterpret_cast<uintptr_t>(up_w) % 4 == 0)) {
+                k_moe_indexed_gate_up_swiglu_q8_1_grouped<Type, UpWarps, 4>
+                    <<<up_grid, UpWarps * 32, 0, stream>>>(
+                        x_q8, topk_idx, gate_w, up_w, scratch_inter, hidden, inter, top_k, resident,
+                        first_expert, geglu, gate_scale, up_scale, expert_to_slot, rows);
+                return;
+            }
+        }
+        k_moe_indexed_gate_up_swiglu_q8_1_grouped<Type, UpWarps, 1>
+            <<<up_grid, UpWarps * 32, 0, stream>>>(
+                x_q8, topk_idx, gate_w, up_w, scratch_inter, hidden, inter, top_k, resident,
+                first_expert, geglu, gate_scale, up_scale, expert_to_slot, rows);
+        return;
+    }
     constexpr int UpWarps = 4, ChannelsPerWarp = 2;
     const dim3 up_grid((inter + UpWarps * ChannelsPerWarp - 1) / (UpWarps * ChannelsPerWarp), top_k, rows);
     const bool cache_x = (hidden / 32) <= 256;
@@ -1368,23 +1543,37 @@ void codec_gemv_q8_1(const void* x, const void* weight, DType dtype, float* out,
             const int blocks = (N + warps - 1) / warps;
             if (M >= 2 && M <= 8) {
                 if (!verification_scratch) throw std::invalid_argument("Multi-row WeightCodec GEMV requires scratch");
-                auto launch = [&]<int Rows>() {
+                auto launch = [&]<int Tokens>() {
+                    constexpr int Pitch = Tokens <= 2 ? 2 : (Tokens <= 4 ? 4 : 8);
                     constexpr int threads = 128;
-                    const int elements = K / 32 * 9 * Rows;
+                    const int elements = K / 32 * 9 * Pitch;
                     if (quantize_rows) {
-                        k_quantize_verify_activations<Codec, Rows><<<K / 32, Rows * 32, 0, stream>>>(
+                        k_quantize_verify_activations<Codec, Pitch><<<K / 32, Pitch * 32, 0, stream>>>(
                             quantize_rows, verification_scratch, M, K);
                     } else {
-                        k_pack_verify_activations<Codec, Rows><<<(elements + threads - 1) / threads, threads, 0, stream>>>(
+                        k_pack_verify_activations<Codec, Pitch><<<(elements + threads - 1) / threads, threads, 0, stream>>>(
                             qx, verification_scratch, M, K / 32);
                     }
-                    k_codec_verify_q8_1<Codec, Rows><<<blocks, warps * 32, 0, stream>>>(
-                        verification_scratch, w, out, M, N, K);
+                    constexpr int w_cta = Tokens >= 5 ? 2 : 4;
+                    constexpr int out_rows = 2;
+                    const int vblocks = (N + w_cta * out_rows - 1) / (w_cta * out_rows);
+                    if (Tokens <= 4 || (reinterpret_cast<uintptr_t>(verification_scratch) & 31u) == 0) {
+                        k_codec_verify_q8_1<Codec, Tokens, out_rows, true><<<vblocks, w_cta * 32, 0, stream>>>(
+                            verification_scratch, w, out, N, K);
+                    } else {
+                        k_codec_verify_q8_1<Codec, Tokens, out_rows, false><<<vblocks, w_cta * 32, 0, stream>>>(
+                            verification_scratch, w, out, N, K);
+                    }
                 };
-                if (M == 2) launch.template operator()<2>();
-                else if (M <= 4) launch.template operator()<4>();
-                else launch.template operator()<8>();
-                return;
+                switch (M) {
+                    case 2: launch.template operator()<2>(); return;
+                    case 3: launch.template operator()<3>(); return;
+                    case 4: launch.template operator()<4>(); return;
+                    case 5: launch.template operator()<5>(); return;
+                    case 6: launch.template operator()<6>(); return;
+                    case 7: launch.template operator()<7>(); return;
+                    default: launch.template operator()<8>(); return;
+                }
             }
             if constexpr (Codec::kHasWarpInt8Block) {
                 if (reuse_activation && M == 1 && try_ptq_gemv_cached(qx, w, out, N, K, stream)) return;
@@ -1405,12 +1594,25 @@ void ptq_gemv_packed_decode_q8(const int32_t* packed, const void* weights, float
     if (M < 2 || M > 8 || N <= 0 || K <= 0 || K % Codec::kBlockSize)
         throw std::invalid_argument("Invalid packed PTQ GEMV shape");
     const auto* w = static_cast<const uint8_t*>(weights);
-    const int blocks = (N + 3) / 4;
-    if (M == 2)
-        k_codec_verify_q8_1<Codec, 2><<<blocks, 128, 0, stream>>>(packed, w, out, M, N, K);
-    else if (M <= 4)
-        k_codec_verify_q8_1<Codec, 4><<<blocks, 128, 0, stream>>>(packed, w, out, M, N, K);
-    else k_codec_verify_q8_1<Codec, 8><<<blocks, 128, 0, stream>>>(packed, w, out, M, N, K);
+    auto launch = [&]<int Tokens>() {
+        constexpr int w_cta = Tokens >= 5 ? 2 : 4;
+        constexpr int out_rows = 2;
+        const int blocks = (N + w_cta * out_rows - 1) / (w_cta * out_rows);
+        if (Tokens <= 4 || (reinterpret_cast<uintptr_t>(packed) & 31u) == 0) {
+            k_codec_verify_q8_1<Codec, Tokens, out_rows, true><<<blocks, w_cta * 32, 0, stream>>>(packed, w, out, N, K);
+        } else {
+            k_codec_verify_q8_1<Codec, Tokens, out_rows, false><<<blocks, w_cta * 32, 0, stream>>>(packed, w, out, N, K);
+        }
+    };
+    switch (M) {
+        case 2: launch.template operator()<2>(); return;
+        case 3: launch.template operator()<3>(); return;
+        case 4: launch.template operator()<4>(); return;
+        case 5: launch.template operator()<5>(); return;
+        case 6: launch.template operator()<6>(); return;
+        case 7: launch.template operator()<7>(); return;
+        default: launch.template operator()<8>(); return;
+    }
 }
 
 void embed_lookup_f32(const void* emb_table, DType table_dtype,
