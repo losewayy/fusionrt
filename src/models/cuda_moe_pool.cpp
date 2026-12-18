@@ -295,6 +295,7 @@ void CudaMoePool::stage_readonly_upload(std::vector<ExpertUpload>& copies, const
 void CudaMoePool::release_pinned_l2() {
     pinned_l2.release();
     pin_l2_cpu_scratch_map_.clear();
+    if (readonly_cache) readonly_cache->set_direct_io_overflow(false);
 }
 
 void CudaMoePool::init_pinned_l2(CudaContext& ctx, int pin_l2_gib, int ram_reserve_mib) {
@@ -333,6 +334,7 @@ void CudaMoePool::init_pinned_l2(CudaContext& ctx, int pin_l2_gib, int ram_reser
     pinned_l2.start(device_id, static_cast<int>(layers.size()), E,
                     unit_gate, unit_up, unit_down, pin_l2_gib, ram_reserve_mib,
                     std::move(stores), std::move(cands));
+    if (readonly_cache) readonly_cache->set_direct_io_overflow(pinned_l2.enabled());
 }
 
 bool CudaMoePool::try_copy_expert_plane_from_pinned_l2(int pool_layer, int expert, size_t plane,

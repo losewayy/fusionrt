@@ -2,8 +2,10 @@
 
 #include "fusionrt/cuda_backend.h"
 #include "fusionrt/packed_weight_source.h"
+#include "../io/direct_mapped_reader.h"
 
 #include <array>
+#include <atomic>
 #include <vector>
 #include <mutex>
 #include <span>
@@ -31,6 +33,9 @@ public:
     ~CudaExpertCache();
 
     void retain_source(std::shared_ptr<const ExpertStore>);
+    void set_direct_io_overflow(bool enabled) noexcept {
+        direct_io_overflow_.store(enabled, std::memory_order_release);
+    }
     void upload(std::span<const ExpertUpload>, cudaStream_t, ExpertUploadPhase);
     void upload_resident(std::span<const ExpertUpload>, cudaStream_t, CpuWorkers&);
 
@@ -53,16 +58,19 @@ private:
     };
     struct Transfer {
         uint64_t bytes = 0;
+        uint64_t direct_io_bytes = 0;
         uint64_t pack_ns = 0;
         uint64_t wait_ns = 0;
         uint64_t submit_ns = 0;
     };
 
     Slot& acquire(Transfer&);
-    static void pack(std::span<const PackTask>) noexcept;
+    uint64_t pack(std::span<const PackTask>, bool use_direct) noexcept;
 
     CudaContext& ctx_;
     CUcontext context_;
+    DirectMappedReader direct_reader_;
+    std::atomic<bool> direct_io_overflow_{false};
     std::vector<std::shared_ptr<const ExpertStore>> sources_;
     std::mutex mutex_;
     std::array<Slot, slot_count> slots_;

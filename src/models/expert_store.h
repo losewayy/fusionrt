@@ -55,45 +55,8 @@ public:
         const auto stride = sizes_.at(index);
         if (!stride) return {};
         if (has_encoded_planes()) return encoded_[index][static_cast<size_t>(id)].source();
-        return planes_[index].bytes().subspan(static_cast<size_t>(id) * stride, stride);
-    }
-
-    // Immutable raw backing spans and optional block encoder for one expert
-    // plane, allowing OS-cache-bypassing direct-I/O readers to load source
-    // bytes without faulting mmap pages while invoking the exact same encoder.
-    struct DirectBacking {
-        std::span<const uint8_t> values;
-        std::span<const uint8_t> scales;
-        size_t output_bytes = 0;
-        size_t block_bytes = 1;
-        float global = 1.f;
-        PackedWeightSource::Encode encode = nullptr;
-        bool file_backed = false;
-    };
-
-    DirectBacking expert_direct_backing(size_t index, int id) const {
-        if (id < 0 || id >= planes_[0].desc.shape[0]) throw std::out_of_range("Expert ID exceeds backing");
-        const auto stride = sizes_.at(index);
-        if (!stride) return {};
-        if (has_encoded_planes()) {
-            const auto& m = encoded_[index][static_cast<size_t>(id)];
-            const bool scales_ok = m.block_scales.bytes().empty() || m.block_scales.is_file_backed();
-            return {m.values.bytes(),
-                    m.block_scales.bytes(),
-                    m.desc.nbytes(),
-                    dtype_type_size(m.desc.dtype),
-                    m.global,
-                    m.encode,
-                    m.values.is_file_backed() && scales_ok};
-        }
         const auto& p = planes_[index];
-        return {p.bytes().subspan(static_cast<size_t>(id) * stride, stride),
-                {},
-                stride,
-                1,
-                1.f,
-                nullptr,
-                p.is_file_backed()};
+        return PackedWeightSource{p.bytes().subspan(static_cast<size_t>(id) * stride, stride), p.is_file_backed()};
     }
 
     // Matrix and scale spans stay owned by the store, including while

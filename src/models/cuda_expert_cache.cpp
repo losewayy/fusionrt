@@ -45,6 +45,7 @@ CudaExpertCache::~CudaExpertCache() {
         const auto& s = stats_[i];
         if (!s.bytes) continue;
         std::clog << "MoE readonly uploads: phase=" << names[i] << " bytes=" << s.bytes
+                  << " direct_io_bytes=" << s.direct_io_bytes
                   << " mmap_pack_ns=" << s.pack_ns << " slot_wait_ns=" << s.wait_ns
                   << " submit_ns=" << s.submit_ns << " expert_d2h_bytes=0"
                   << " pageable_h2d_bytes=0\n";
@@ -55,10 +56,22 @@ void CudaExpertCache::retain_source(std::shared_ptr<const ExpertStore> source) {
     sources_.push_back(std::move(source));
 }
 
-void CudaExpertCache::pack(std::span<const PackTask> tasks) noexcept {
-    for (const auto& task : tasks) {
-        task.source.pack(task.destination, task.offset, task.size);
+uint64_t CudaExpertCache::pack(std::span<const PackTask> tasks, bool use_direct) noexcept {
+    uint64_t direct_bytes = 0;
+    if (use_direct) {
+        thread_local DirectMappedReader::ThreadScratch scratch;
+        for (const auto& task : tasks) {
+            if (direct_reader_.pack_source_or_fallback(
+                    task.source, task.destination, task.offset, task.size, scratch)) {
+                direct_bytes += task.size;
+            }
+        }
+    } else {
+        for (const auto& task : tasks) {
+            task.source.pack(task.destination, task.offset, task.size);
+        }
     }
+    return direct_bytes;
 }
 
 CudaExpertCache::Slot& CudaExpertCache::acquire(Transfer& transfer) {
@@ -100,6 +113,11 @@ void CudaExpertCache::upload_impl(std::span<const ExpertUpload> copies, cudaStre
     // The pool's issuer runs decode packing while the CPU team computes misses.
     // Other phases have that team to themselves and can pack each slice in parallel.
     const bool parallel_pack = phase != ExpertUploadPhase::Decode;
+    // Initial L1 resident load always bypasses the OS page cache (weights live in
+    // VRAM and need no host copy). Runtime overflow phases use direct I/O when
+    // pinned L2 is active so cold misses cannot bloat OS cache and evict L2.
+    const bool use_direct = (phase == ExpertUploadPhase::Load) ||
+                            direct_io_overflow_.load(std::memory_order_acquire);
     for (const auto& copy : copies) {
         const auto& src = copy.source;
         if (!copy.destination || !src.values || src.empty() || !src.block_bytes ||
@@ -117,6 +135,7 @@ void CudaExpertCache::upload_impl(std::span<const ExpertUpload> copies, cudaStre
         size_t count = 0, used = 0;
         slot.task_count = 0;
         const auto pack_start = Clock::now();
+        uint64_t direct_bytes = 0;
         while (entry < copies.size() && used < slot_bytes && count < max_copies) {
             const auto& copy = copies[entry];
             const size_t remaining = std::min(copy.source.size() - offset, slot_bytes - used);
@@ -125,6 +144,11 @@ void CudaExpertCache::upload_impl(std::span<const ExpertUpload> copies, cudaStre
             auto* host = slot.host.get() + used;
             if (parallel_pack) {
                 slot.tasks[slot.task_count++] = {copy.source, host, offset, len};
+            } else if (use_direct) {
+                thread_local DirectMappedReader::ThreadScratch scratch;
+                if (direct_reader_.pack_source_or_fallback(copy.source, host, offset, len, scratch)) {
+                    direct_bytes += len;
+                }
             } else {
                 copy.source.pack(host, offset, len);
             }
@@ -143,14 +167,19 @@ void CudaExpertCache::upload_impl(std::span<const ExpertUpload> copies, cudaStre
             // them before submitting DMA.
             const auto tasks = std::span<const PackTask>(slot.tasks).first(slot.task_count);
             if (tasks.size() > 1) {
+                std::atomic<uint64_t> par_direct{0};
                 auto& team = packers ? *packers : ctx_.cpu_workers();
                 team.run(static_cast<int64_t>(tasks.size()), [&](int64_t begin, int64_t end) {
-                    pack(tasks.subspan(static_cast<size_t>(begin), static_cast<size_t>(end - begin)));
+                    const uint64_t got = pack(
+                        tasks.subspan(static_cast<size_t>(begin), static_cast<size_t>(end - begin)), use_direct);
+                    if (got) par_direct.fetch_add(got, std::memory_order_relaxed);
                 });
+                direct_bytes += par_direct.load(std::memory_order_relaxed);
             } else {
-                pack(tasks);
+                direct_bytes += pack(tasks, use_direct);
             }
         }
+        transfer.direct_io_bytes += direct_bytes;
         transfer.pack_ns += elapsed_ns(pack_start);
         const auto submit = Clock::now();
         try {

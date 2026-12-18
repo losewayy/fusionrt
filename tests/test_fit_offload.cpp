@@ -739,16 +739,26 @@ void direct_io_l2_reader_and_parity() {
             const size_t out_bytes = out_desc.nbytes();
             const size_t block_bytes = dtype_type_size(fmt);
 
-            ExpertStore::DirectBacking backing{vals, scales, out_bytes, block_bytes, global, enc, true};
+            PackedWeightSource src{vals.data(), scales.data(), out_bytes, block_bytes, global, enc,
+                                   vals.size(), scales.size(), /*file_backed=*/true};
             std::vector<uint8_t> direct_out(out_bytes, 0);
-            const bool used_direct = reader.pack_backing(backing, direct_out.data(), out_bytes, scratch);
-            require(used_direct, "File-backed NVFP4 DirectBacking must pack via direct I/O");
+            const bool used_direct = reader.pack_source(src, direct_out.data(), 0, out_bytes, scratch);
+            require(used_direct, "File-backed NVFP4 PackedWeightSource must pack via direct I/O");
 
-            PackedWeightSource ref_src{vals.data(), scales.data(), out_bytes, block_bytes, global, enc};
             std::vector<uint8_t> ref_out(out_bytes, 0);
-            ref_src.pack(ref_out.data(), 0, out_bytes);
+            src.pack(ref_out.data(), 0, out_bytes);
             require(direct_out == ref_out,
                     "Direct-IO NVFP4 encoded output must match PackedWeightSource::pack() bit-for-bit");
+
+            // Also verify sliced block-boundary packing (used by CudaExpertCache staging slots).
+            const size_t split_blocks = (out_bytes / block_bytes) / 3;
+            const size_t split_off = split_blocks * block_bytes;
+            std::vector<uint8_t> sliced_out(out_bytes, 0);
+            require(reader.pack_source(src, sliced_out.data(), 0, split_off, scratch) &&
+                    reader.pack_source(src, sliced_out.data() + split_off, split_off, out_bytes - split_off, scratch),
+                    "Sliced Direct-IO NVFP4 pack_source must succeed across block boundaries");
+            require(sliced_out == ref_out,
+                    "Sliced Direct-IO NVFP4 output must match full PackedWeightSource::pack() bit-for-bit");
         };
 
         check_format(DType::NVFP4, 1.0f, test_encode_nvfp4_blocks<DType::NVFP4>);

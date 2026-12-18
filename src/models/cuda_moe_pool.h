@@ -197,9 +197,6 @@ struct CudaMoePool {
     // and trims tail slabs under OS RAM pressure.
     ElasticPinnedL2 pinned_l2;
     mutable std::vector<int32_t> pin_l2_cpu_scratch_map_;
-    const uint8_t** d_pin_l2_gate_ptrs = nullptr;
-    const uint8_t** d_pin_l2_up_ptrs = nullptr;
-    const uint8_t** d_pin_l2_down_ptrs = nullptr;
 
     void init_pinned_l2(CudaContext& ctx, int pin_l2_gib, int ram_reserve_mib);
     void release_pinned_l2();
@@ -215,7 +212,6 @@ struct CudaMoePool {
     bool fill_cpu_pinned_l2_slabs(int pool_layer, std::span<const int32_t> routes,
                                   const int32_t* mapping, std::span<const int32_t> offloaded,
                                   CpuMoeL2Slabs& out, bool allow_partial = false) const;
-    bool pin_l2_zc_ready() const noexcept { return false; }
 
     // Disjoint pinned L2 host tier (L1 U L2 bijection across all pool layers)
     bool disjoint_l2 = false;

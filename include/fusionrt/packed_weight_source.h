@@ -13,11 +13,14 @@ struct PackedWeightSource {
                             uint8_t* dst, size_t first_block, size_t blocks) noexcept;
 
     PackedWeightSource() = default;
-    PackedWeightSource(std::span<const uint8_t> raw) : values(raw.data()), bytes(raw.size()) {}
+    PackedWeightSource(std::span<const uint8_t> raw, bool file_backed = false)
+        : values(raw.data()), bytes(raw.size()), values_bytes(raw.size()), file_backed(file_backed) {}
     PackedWeightSource(const uint8_t* values, const uint8_t* scales, size_t bytes,
-                       size_t block_bytes, float global, Encode encode)
+                       size_t block_bytes, float global, Encode encode,
+                       size_t values_bytes = 0, size_t scales_bytes = 0, bool file_backed = false)
         : values(values), scales(scales), bytes(bytes), block_bytes(block_bytes),
-          global(global), encode(encode) {}
+          values_bytes(values_bytes), scales_bytes(scales_bytes), global(global), encode(encode),
+          file_backed(file_backed) {}
 
     size_t size() const { return bytes; }
     bool empty() const { return bytes == 0; }
@@ -32,8 +35,11 @@ struct PackedWeightSource {
     const uint8_t* scales = nullptr;
     size_t bytes = 0;
     size_t block_bytes = 1;
+    size_t values_bytes = 0;
+    size_t scales_bytes = 0;
     float global = 1.f;
     Encode encode = nullptr;
+    bool file_backed = false;
 };
 
 enum class MappedWeightLayout : uint8_t { Other, ModelOptNvfp4 };
@@ -49,8 +55,11 @@ struct MappedQuantizedMatrix {
     MappedWeightLayout layout = MappedWeightLayout::Other;
 
     PackedWeightSource source() const {
+        const bool scales_ok = block_scales.bytes().empty() || block_scales.is_file_backed();
         return {values.bytes().data(), block_scales.bytes().data(), desc.nbytes(),
-                dtype_type_size(desc.dtype), global, encode};
+                dtype_type_size(desc.dtype), global, encode,
+                values.bytes().size(), block_scales.bytes().size(),
+                values.is_file_backed() && scales_ok};
     }
 };
 
