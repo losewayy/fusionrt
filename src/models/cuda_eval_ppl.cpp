@@ -102,6 +102,7 @@ EvalPplResult FusionModel::eval_ppl_cuda(CudaContext& ctx, std::span<const int32
         const int batch_limit = std::min(executor_->prefill_batch_limit(ctx, true), 1 + draft_cap);
         auto verify = executor_->begin_verify(ctx, true, use_graph, batch_limit, 0, n);
         auto mtp = executor_->begin_mtp(ctx, spec_p_min > 0.f);
+        size_t shortlist_synced = 0;
         const bool replay_records = executor_->replay_records_active(*verify);
         const size_t target_ssm = replay_records ? 0 : sessions_->recurrent_bytes();
         CudaArena snapshots;
@@ -114,6 +115,12 @@ EvalPplResult FusionModel::eval_ppl_cuda(CudaContext& ctx, std::span<const int32
         std::vector<float> rows;
         int start = prompt_prefix;
         while (start + 1 < n) {
+            const size_t sync_end = static_cast<size_t>(start + 1);
+            if (shortlist_synced < sync_end) {
+                executor_->note_mtp_shortlist_tokens(
+                    *mtp, std::span<const int32_t>(tokens).subspan(shortlist_synced, sync_end - shortlist_synced));
+                shortlist_synced = sync_end;
+            }
             const int max_d = std::min(batch_limit - 1, std::max(0, (n - 2) - start));
             input.assign(1, tokens[static_cast<size_t>(start)]);
             bool pending_mtp_kv_written = false;

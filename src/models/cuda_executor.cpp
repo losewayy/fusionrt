@@ -2101,15 +2101,38 @@ void CudaExecutor::commit_mtp_rows(CudaContext& ctx, const Verify& verify, std::
 }
 
 struct CudaExecutor::MtpDraft {
+    static constexpr int kShortlistBase = 24576;
+    static constexpr int kShortlistDyn = 8192;
+    static constexpr int kShortlistCap = kShortlistBase + kShortlistDyn;
+
     CudaIRWorkspace ws;
     CudaSpecGraphEntry graph;
     Tensor args, seed, hidden, probability, mass;
+    Tensor shortlist_ids;
+    std::vector<int32_t> shortlist_host;
+    std::vector<uint8_t> shortlist_in_set;
+    uint64_t shortlist_cursor = 0;
+    int shortlist_dirty_lo = 0;
+    int shortlist_dirty_hi = 0;
+    int shortlist_len = 0;
     explicit MtpDraft(const MiniGraph& ir) : ws(ir) {}
 };
+
+static bool supports_indexed_mtp_head(const Tensor& h, int cols) {
+    if (!h.data || h.hadamard_block || cols <= 0 || cols % 32 != 0 ||
+        (reinterpret_cast<uintptr_t>(h.ptr()) & 15u) != 0) return false;
+    switch (h.dtype) {
+        case DType::Q4_0: case DType::Q8_0: return true;
+        case DType::Q4_K: case DType::Q4_KA: case DType::Q5_K: case DType::Q6_K:
+        case DType::Q4_A: case DType::Q6_A: case DType::Q8_A: return cols % 256 == 0;
+        default: return false;
+    }
+}
 
 CudaExecutor::Request<CudaExecutor::MtpDraft> CudaExecutor::begin_mtp(CudaContext& ctx, bool cutoff) {
     Request<MtpDraft> draft(new MtpDraft(weights_.mtp().graph), [](MtpDraft* p) { delete p; });
     const int H = weights_.config().dense.hidden_size;
+    const int vocab = weights_.config().vocab_size;
     const int seed_cols = CudaTrunkPolicy::from(weights_.config()).draft_seed_columns(H);
     draft->args = cuda_scratch(ctx, {3}, DType::I32);
     draft->seed = cuda_scratch(ctx, {1, seed_cols});
@@ -2118,7 +2141,47 @@ CudaExecutor::Request<CudaExecutor::MtpDraft> CudaExecutor::begin_mtp(CudaContex
         draft->probability = cuda_scratch(ctx, {1});
         draft->mass = cuda_scratch(ctx, {cuda_ops::kArgmaxParts});
     }
+    const auto& mtp = weights_.mtp();
+    const Tensor& head = mtp.draft_head_q4.data ? mtp.draft_head_q4 : mtp.head;
+    const bool has_static_d2t = mtp.draft_vocab > 0 && mtp.draft_vocab < vocab;
+    const char* no_sl = std::getenv("FUSIONRT_MTP_NO_SHORTLIST");
+    if (!has_static_d2t && vocab > MtpDraft::kShortlistCap * 2 && !(no_sl && no_sl[0] == '1') &&
+        supports_indexed_mtp_head(head, H)) {
+        draft->shortlist_len = MtpDraft::kShortlistCap;
+        draft->shortlist_ids = cuda_scratch(ctx, {MtpDraft::kShortlistCap}, DType::I32);
+        draft->shortlist_host.assign(static_cast<size_t>(MtpDraft::kShortlistCap), -1);
+        draft->shortlist_in_set.assign(static_cast<size_t>(vocab), 0);
+        for (int i = 0; i < MtpDraft::kShortlistBase; ++i) {
+            draft->shortlist_host[static_cast<size_t>(i)] = i;
+            draft->shortlist_in_set[static_cast<size_t>(i)] = 1;
+        }
+        draft->shortlist_dirty_lo = 0;
+        draft->shortlist_dirty_hi = MtpDraft::kShortlistCap;
+    }
     return draft;
+}
+
+void CudaExecutor::note_mtp_shortlist_tokens(MtpDraft& draft, std::span<const int32_t> tokens) {
+    if (draft.shortlist_len <= 0 || tokens.empty()) return;
+    const int vocab = static_cast<int>(draft.shortlist_in_set.size());
+    for (const int32_t tok : tokens) {
+        if (tok < MtpDraft::kShortlistBase || tok >= vocab) continue;
+        if (draft.shortlist_in_set[static_cast<size_t>(tok)]) continue;
+        const int slot = MtpDraft::kShortlistBase +
+            static_cast<int>(draft.shortlist_cursor % MtpDraft::kShortlistDyn);
+        ++draft.shortlist_cursor;
+        const int32_t prev = draft.shortlist_host[static_cast<size_t>(slot)];
+        if (prev >= 0 && prev < vocab) draft.shortlist_in_set[static_cast<size_t>(prev)] = 0;
+        draft.shortlist_host[static_cast<size_t>(slot)] = tok;
+        draft.shortlist_in_set[static_cast<size_t>(tok)] = 1;
+        if (draft.shortlist_dirty_lo >= draft.shortlist_dirty_hi) {
+            draft.shortlist_dirty_lo = slot;
+            draft.shortlist_dirty_hi = slot + 1;
+        } else {
+            draft.shortlist_dirty_lo = std::min(draft.shortlist_dirty_lo, slot);
+            draft.shortlist_dirty_hi = std::max(draft.shortlist_dirty_hi, slot + 1);
+        }
+    }
 }
 
 bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int32_t token,
@@ -2129,7 +2192,18 @@ bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int
     const int H = weights_.config().dense.hidden_size;
     const int seed_cols = trunk.draft_seed_columns(H);
     const auto& mtp = weights_.mtp();
-    const int dvocab = mtp.draft_vocab > 0 ? mtp.draft_vocab : weights_.config().vocab_size;
+    const bool use_shortlist = draft.shortlist_len > 0 && draft.shortlist_ids.data != nullptr;
+    if (use_shortlist && draft.shortlist_dirty_lo < draft.shortlist_dirty_hi) {
+        const int n = draft.shortlist_dirty_hi - draft.shortlist_dirty_lo;
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+            draft.shortlist_ids.ptr<int32_t>() + draft.shortlist_dirty_lo,
+            draft.shortlist_host.data() + draft.shortlist_dirty_lo,
+            static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, ctx.stream()));
+        draft.shortlist_dirty_lo = 0;
+        draft.shortlist_dirty_hi = 0;
+    }
+    const int dvocab = use_shortlist ? draft.shortlist_len
+                                     : (mtp.draft_vocab > 0 ? mtp.draft_vocab : weights_.config().vocab_size);
     const auto* seed = use_draft_hidden ? draft.hidden.ptr<float>() : mtp_seed_.ptr<float>();
     auto& spec_arena = ctx.scratch_arena();
     const auto mark = spec_arena.mark();
@@ -2144,15 +2218,26 @@ bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int
         if (layered) {
             execute_layered_draft(ctx, weights_, sessions_,
                 ids, draft.seed.ptr<float>(), draft.hidden.ptr<float>(), draft_logits,
-                position, token, use_draft_hidden, use_fused, verify.draft_graph_enabled);
+                position, token, use_draft_hidden, use_fused, verify.draft_graph_enabled,
+                use_shortlist ? draft.shortlist_ids.ptr<int32_t>() : nullptr,
+                use_shortlist ? draft.shortlist_len : 0);
         } else {
             auto projected = cuda_scratch(ctx, {1, H});
             const CudaIRVision vision{nullptr, verify.rope_offset, {}, 0};
             project_mtp_input(ctx, ids, draft.seed.ptr<float>(), projected.ptr<float>(), 1, false, use_fused, vision);
             execute_ir_graph_cuda(mtp.graph, draft.ws, ctx, projected, ids, draft_logits,
                 1, position, position, dev + 1, dev + 2, weights_.dense_layers(), weights_.gdn_layers(), sessions_.kv(),
-                sessions_.gdn(), weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, true, false,
+                sessions_.gdn(), weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, !use_shortlist, false,
                 nullptr, draft.hidden.ptr<float>(), nullptr, nullptr, vision);
+            if (use_shortlist) {
+                auto* q8 = spec_arena.alloc(row_nbytes(DType::Q8_1, H));
+                cuda_ops::quantize_x_q8_1(draft.hidden.ptr<float>(), nullptr, nullptr, nullptr, q8, 1, H, 0.0f, ctx.stream());
+                const Tensor& head = mtp.draft_head_q4.data ? mtp.draft_head_q4 : mtp.head;
+                if (!cuda_ops::gemv_batched_q8_1_indexed(q8, head.ptr(), head.dtype,
+                                                         draft.shortlist_ids.ptr<int32_t>(),
+                                                         draft_logits.ptr<float>(), 1, dvocab, H, ctx.stream()))
+                    throw std::logic_error("gemv_batched_q8_1_indexed declined shortlisted MTP head");
+            }
         }
         if (mtp.head_scale != 1.f)
             cuda_ops::scale_f32(draft_logits.ptr<float>(), dvocab, mtp.head_scale, ctx.stream());
@@ -2194,23 +2279,30 @@ std::pair<int32_t, float> CudaExecutor::read_mtp(CudaContext& ctx, const MtpDraf
                                            cudaMemcpyDeviceToHost, ctx.stream()));
     ctx.synchronize();
     if (proposal < 0) throw std::runtime_error("MTP draft found no selectable logits");
-    const auto& d2t = weights_.mtp().d2t_host;
-    if (!d2t.empty()) {
-        if (static_cast<size_t>(proposal) >= d2t.size())
-            throw std::runtime_error("MTP draft index out of d2t range");
-        proposal = d2t[static_cast<size_t>(proposal)];
+    const auto& row_map = draft.shortlist_len > 0 ? draft.shortlist_host : weights_.mtp().d2t_host;
+    if (!row_map.empty()) {
+        if (static_cast<size_t>(proposal) >= row_map.size())
+            throw std::runtime_error("MTP draft index out of row_map range");
+        proposal = row_map[static_cast<size_t>(proposal)];
+        if (proposal < 0) throw std::runtime_error("MTP draft selected an empty shortlist slot");
     }
     return {proposal, confidence};
 }
 
-CudaExecutor::MtpSample CudaExecutor::read_mtp_stochastic(CudaContext& ctx, const SamplingParams& params,
+CudaExecutor::MtpSample CudaExecutor::read_mtp_stochastic(CudaContext& ctx, const MtpDraft& draft,
+                                                          const SamplingParams& params,
                                                           std::mt19937_64& rng,
                                                           const std::vector<int32_t>& recent_tokens,
                                                           const uint8_t* presence_mask,
                                                           std::span<const int32_t> extra_seen) {
     const auto& mtp = weights_.mtp();
-    const int dvocab = mtp.draft_vocab > 0 ? mtp.draft_vocab : weights_.config().vocab_size;
-    const bool has_d2t = !mtp.d2t_host.empty();
+    const bool use_shortlist = draft.shortlist_len > 0 && draft.shortlist_ids.data != nullptr;
+    const int dvocab = use_shortlist ? draft.shortlist_len
+                                     : (mtp.draft_vocab > 0 ? mtp.draft_vocab : weights_.config().vocab_size);
+    const auto& host_map = use_shortlist ? draft.shortlist_host : mtp.d2t_host;
+    const int32_t* dev_map = use_shortlist ? draft.shortlist_ids.ptr<int32_t>()
+                                           : (!mtp.d2t_host.empty() ? mtp.d2t.ptr<int32_t>() : nullptr);
+    const bool has_map = !host_map.empty();
     Sampler::Distribution q;
     const bool repeat_gpu_ok = params.repeat_penalty <= 1.0f || params.repeat_last_n <= cuda_ops::kTopKMaxRepeatWindow;
     if (params.top_k > 0 && params.top_k <= cuda_ops::kTopKMax && repeat_gpu_ok) {
@@ -2241,7 +2333,7 @@ CudaExecutor::MtpSample CudaExecutor::read_mtp_stochastic(CudaContext& ctx, cons
         void* scratch = dvocab > 4096 ? arena.alloc(cuda_ops::topk_batch_scratch_bytes(1, k)) : nullptr;
         cuda_ops::topk_batch_f32(work_.logits.ptr<float>(), 1, dvocab, k, out_vals, out_ids,
                                  ctx.stream(), scratch, presence_mask, params.presence_penalty,
-                                 dev_extra, n_extra, has_d2t ? mtp.d2t.ptr<int32_t>() : nullptr,
+                                 dev_extra, n_extra, dev_map,
                                  dev_repeat, repeat_hist_len, repeat_win, params.repeat_penalty);
         std::array<float, cuda_ops::kTopKMax> scores{};
         std::array<int32_t, cuda_ops::kTopKMax> ids{};
@@ -2254,7 +2346,7 @@ CudaExecutor::MtpSample CudaExecutor::read_mtp_stochastic(CudaContext& ctx, cons
     } else {
         Tensor slice = dvocab == weights_.config().vocab_size ? work_.logits : work_.logits.slice_dim0(0, dvocab);
         auto host = ctx.download(slice);
-        if (!has_d2t) {
+        if (!has_map) {
             std::vector<int32_t> merged;
             const auto* hist = &recent_tokens;
             if (!extra_seen.empty()) {
@@ -2264,12 +2356,15 @@ CudaExecutor::MtpSample CudaExecutor::read_mtp_stochastic(CudaContext& ctx, cons
             }
             q = Sampler::distribution(host.data<float>(), dvocab, *hist, params);
         } else {
-            // Map draft logits to target IDs via d2t on host for full-vocab fallback.
+            // Map draft logits to target IDs via d2t/shortlist on host for full-vocab fallback.
             std::vector<float> scores(host.data<float>(), host.data<float>() + dvocab);
             if (params.repeat_penalty != 1.0f || params.presence_penalty != 0.0f) {
                 std::unordered_map<int32_t, int> id_to_draft;
                 id_to_draft.reserve(static_cast<size_t>(dvocab));
-                for (int i = 0; i < dvocab; ++i) id_to_draft[mtp.d2t_host[static_cast<size_t>(i)]] = i;
+                for (int i = 0; i < dvocab; ++i) {
+                    const int32_t tid = host_map[static_cast<size_t>(i)];
+                    if (tid >= 0) id_to_draft[tid] = i;
+                }
                 auto apply_seen = [&](std::span<const int32_t> seq, bool repeat_win) {
                     for (int32_t t : seq) {
                         auto it = id_to_draft.find(t);
@@ -2282,7 +2377,8 @@ CudaExecutor::MtpSample CudaExecutor::read_mtp_stochastic(CudaContext& ctx, cons
                     }
                 };
                 if (params.presence_penalty != 0.0f) {
-                    std::unordered_set<int32_t> uniq(recent_tokens.begin(), recent_tokens.end());
+                    const size_t p_off = std::min(recent_tokens.size(), params.prompt_tokens);
+                    std::unordered_set<int32_t> uniq(recent_tokens.begin() + p_off, recent_tokens.end());
                     uniq.insert(extra_seen.begin(), extra_seen.end());
                     std::vector<int32_t> uv(uniq.begin(), uniq.end());
                     apply_seen(uv, false);
@@ -2301,7 +2397,7 @@ CudaExecutor::MtpSample CudaExecutor::read_mtp_stochastic(CudaContext& ctx, cons
             no_pen.repeat_penalty = 1.0f;
             no_pen.presence_penalty = 0.0f;
             q = Sampler::distribution(scores.data(), dvocab, {}, no_pen);
-            for (auto& [prob, id] : q) id = mtp.d2t_host[static_cast<size_t>(id)];
+            for (auto& [prob, id] : q) id = host_map[static_cast<size_t>(id)];
         }
     }
     const float confidence = q.empty() ? 0.0f : static_cast<float>(q.front().first);

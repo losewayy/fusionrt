@@ -61,7 +61,8 @@ void append_layered_draft_kv(CudaContext&, const CudaModelWeights&, CudaSessionM
 
 void execute_layered_draft(CudaContext&, const CudaModelWeights&, CudaSessionManager&,
     const Tensor& id, const float* seed, float* next_hidden, Tensor& logits,
-    int position, int32_t host_token, bool use_draft_hidden, bool fused, bool use_graph);
+    int position, int32_t host_token, bool use_draft_hidden, bool fused, bool use_graph,
+    const int32_t* shortlist_ids = nullptr, int shortlist_len = 0);
 
 }  // namespace fusionrt
 #endif

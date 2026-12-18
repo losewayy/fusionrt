@@ -129,6 +129,7 @@ public:
     void commit_mtp_rows(CudaContext&, const Verify&, std::span<const int32_t>, int position,
                          bool pending_kv_written, bool fused);
     Request<MtpDraft> begin_mtp(CudaContext&, bool cutoff);
+    void note_mtp_shortlist_tokens(MtpDraft&, std::span<const int32_t>);
     bool mtp_step(CudaContext&, MtpDraft&, int position, int32_t token, bool use_draft_hidden, bool fused, Verify&,
                   bool skip_argmax = false);
     std::pair<int32_t, float> read_mtp(CudaContext&, const MtpDraft&);
@@ -137,7 +138,7 @@ public:
         float confidence = 1.0f;
         Sampler::Distribution distribution;
     };
-    MtpSample read_mtp_stochastic(CudaContext&, const SamplingParams&, std::mt19937_64&,
+    MtpSample read_mtp_stochastic(CudaContext&, const MtpDraft&, const SamplingParams&, std::mt19937_64&,
                                   const std::vector<int32_t>& recent_tokens,
                                   const uint8_t* presence_mask = nullptr,
                                   std::span<const int32_t> extra_seen = {});

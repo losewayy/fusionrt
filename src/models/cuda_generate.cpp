@@ -528,6 +528,13 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         std::vector<Sampler::Distribution> draft_probs;
         auto mtp = native_mtp ? executor_->begin_mtp(ctx, options.spec_p_min > 0.f) :
             CudaExecutor::Request<CudaExecutor::MtpDraft>{nullptr, nullptr};
+        size_t mtp_shortlist_synced = 0;
+        if (mtp) {
+            std::array<int32_t, 2> special_ids{options.think_close_id, stop_eos_id};
+            executor_->note_mtp_shortlist_tokens(*mtp, special_ids);
+            executor_->note_mtp_shortlist_tokens(*mtp, tokens);
+            mtp_shortlist_synced = tokens.size();
+        }
         const bool partial_offload = std::any_of(weights_->moe_layers().begin(), weights_->moe_layers().end(),
             [](const auto& ml) { return ml.cfg.gpu_resident_experts < ml.cfg.num_experts; });
         AdaptiveDraft window(options.adaptive_draft.value_or(stochastic && partial_offload) && use_graph &&
@@ -624,6 +631,11 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     }
                 }
                 if (!round_used_hybrid_sam && limit > 0) {
+                    if (mtp_shortlist_synced < tokens.size()) {
+                        executor_->note_mtp_shortlist_tokens(
+                            *mtp, std::span<const int32_t>(tokens).subspan(mtp_shortlist_synced));
+                        mtp_shortlist_synced = tokens.size();
+                    }
                     executor_->ensure_kv(ctx, start, start + limit);
                     for (int i = 0; i < limit && !cancelled(); ++i) {
                         const auto draft_start = (auto_mtp_depth || profile_verify) ? std::chrono::steady_clock::now() :
@@ -644,7 +656,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                         Sampler::Distribution mtp_q;
                         if (mtp_stochastic) {
                             const std::span<const int32_t> intra_round(input.data() + 1, static_cast<size_t>(i));
-                            auto sample = executor_->read_mtp_stochastic(ctx, options.sampling, draft_rng, tokens,
+                            auto sample = executor_->read_mtp_stochastic(ctx, *mtp, options.sampling, draft_rng, tokens,
                                                                          presence_mask.device_ptr(), intra_round);
                             proposal = sample.token;
                             confidence = sample.confidence;

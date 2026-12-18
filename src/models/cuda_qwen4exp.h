@@ -102,6 +102,8 @@ struct Qwen4ExpMtpGraphCache {
         const void* mixed = nullptr;
         const void* block_out = nullptr;
         const void* inject = nullptr;
+        const void* shortlist_ids = nullptr;
+        int shortlist_len = 0;
         size_t scratch_offset = 0;
         bool use_fused = true;
 
@@ -159,7 +161,7 @@ void execute_qwen4exp_mtp_step_cuda(
     const std::vector<CudaKvView>& kv_states, const Tensor& tok_id_dev,
     const float* seed_hc, float* next_hidden_out, Tensor& logits_buf,
     int position, int32_t host_token, bool use_draft_hidden, bool use_fused, bool use_graph = false,
-    int rope_offset = 0);
+    int rope_offset = 0, const int32_t* shortlist_ids = nullptr, int shortlist_len = 0);
 
 }  // namespace fusionrt
 #endif

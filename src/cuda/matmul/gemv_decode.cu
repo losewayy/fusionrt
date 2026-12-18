@@ -1424,6 +1424,8 @@ bool gemv_batched_q8_1_indexed(const void* x, const void* w, DType dtype, const 
         case DType::Q8_A: return launch.template operator()<BlockQ8_A>();
         case DType::Q4_A: return launch.template operator()<BlockQ4_A>();
         case DType::Q6_K: return launch.template operator()<BlockQ6_K>();
+        case DType::Q5_K: return launch.template operator()<BlockQ5_K>();
+        case DType::Q4_KA: return launch.template operator()<BlockQ4_KA>();
         case DType::Q4_K: return launch.template operator()<BlockQ4_K>();
         case DType::Q8_0: return launch.template operator()<BlockQ8_0>();
         case DType::Q4_0: return launch.template operator()<BlockQ4_0>();

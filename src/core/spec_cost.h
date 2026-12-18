@@ -146,6 +146,13 @@ private:
         bool measured = false;
         void add(double value, bool fast_warm_drop = false) {
             if (!std::isfinite(value) || value < 0) return;
+            // For binary 0/1 Bernoulli acceptance samples, initialize with a 1-sample
+            // Laplace prior (0.25 / 0.75) so one early miss cannot zero out deeper depths.
+            if (!measured && !fast_warm_drop && (value == 0.0 || value == 1.0)) {
+                mean = std::lerp(0.5, value, 0.5);
+                measured = true;
+                return;
+            }
             // Fast-recover when warm steady-state latency drops far below an earlier cold sample,
             // while damping isolated cold-miss spikes so they do not starve speculation.
             if (fast_warm_drop && measured && value < 0.65 * mean) {

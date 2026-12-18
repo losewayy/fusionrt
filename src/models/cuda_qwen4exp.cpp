@@ -1933,7 +1933,8 @@ void execute_qwen4exp_mtp_step_cuda(
     CudaContext& ctx, const CudaModelWeights& weights, CudaQwen4ExpState& q4_state,
     const std::vector<CudaKvView>& kv_states, const Tensor& tok_id_dev,
     const float* seed_hc, float* next_hidden_out, Tensor& logits_buf,
-    int position, int32_t host_token, bool use_draft_hidden, bool use_fused, bool use_graph, int rope_offset) {
+    int position, int32_t host_token, bool use_draft_hidden, bool use_fused, bool use_graph, int rope_offset,
+    const int32_t* shortlist_ids, int shortlist_len) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const auto& cfg = weights.config();
@@ -1977,6 +1978,8 @@ void execute_qwen4exp_mtp_step_cuda(
             key.mixed = mixed.ptr();
             key.block_out = block_out.ptr();
             key.inject = inject.ptr();
+            key.shortlist_ids = shortlist_ids;
+            key.shortlist_len = shortlist_len;
             key.scratch_offset = ctx.scratch_arena().used();
             key.use_fused = use_fused;
             if (!gc->initialized || !(gc->key == key)) {
@@ -2062,7 +2065,15 @@ void execute_qwen4exp_mtp_step_cuda(
                    q4w.mtp_hc_head_down, q4w.mtp_hc_head_up, empty,
                    final_h.ptr<float>(), nullptr, 1, hc, H, hc_lr, eps, use_fused, false);
         const Tensor& head = mtp.draft_head_q4.data ? mtp.draft_head_q4 : mtp.head;
-        dispatch_linear(ctx, final_h.ptr<float>(), head, logits_buf.ptr<float>(), 1, cfg.vocab_size, H, use_fused);
+        if (shortlist_ids && shortlist_len > 0) {
+            auto* q8 = ctx.scratch_arena().alloc(row_nbytes(DType::Q8_1, H));
+            cuda_ops::quantize_x_q8_1(final_h.ptr<float>(), nullptr, nullptr, nullptr, q8, 1, H, 0.0f, stream);
+            if (!cuda_ops::gemv_batched_q8_1_indexed(q8, head.ptr(), head.dtype, shortlist_ids,
+                                                     logits_buf.ptr<float>(), 1, shortlist_len, H, stream))
+                throw std::logic_error("gemv_batched_q8_1_indexed declined Qwen4Exp shortlisted MTP head");
+        } else {
+            dispatch_linear(ctx, final_h.ptr<float>(), head, logits_buf.ptr<float>(), 1, cfg.vocab_size, H, use_fused);
+        }
     });
 }
 
@@ -2156,7 +2167,8 @@ void append_layered_draft_kv(CudaContext& ctx, const CudaModelWeights& weights, 
 
 void execute_layered_draft(CudaContext& ctx, const CudaModelWeights& weights, CudaSessionManager& sessions,
     const Tensor& id, const float* seed, float* next_hidden, Tensor& logits,
-    int position, int32_t host_token, bool use_draft_hidden, bool fused, bool use_graph) {
+    int position, int32_t host_token, bool use_draft_hidden, bool fused, bool use_graph,
+    const int32_t* shortlist_ids, int shortlist_len) {
     auto& state = sessions.qwen4exp_state();
     if (state.draft_append_positions)
         throw std::logic_error("Qwen4 MTP draft cannot run before appending the MRoPE prefill chunk");
@@ -2169,7 +2181,8 @@ void execute_layered_draft(CudaContext& ctx, const CudaModelWeights& weights, Cu
         state.draft_last_mrope_row = -1;
     }
     execute_qwen4exp_mtp_step_cuda(ctx, weights, state, sessions.kv(), id,
-        seed, next_hidden, logits, position, host_token, use_draft_hidden, fused, use_graph, state.rope_offset);
+        seed, next_hidden, logits, position, host_token, use_draft_hidden, fused, use_graph, state.rope_offset,
+        shortlist_ids, shortlist_len);
 }
 
 }  // namespace fusionrt
