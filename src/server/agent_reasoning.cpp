@@ -1,7 +1,26 @@
 #include "agent_reasoning.h"
 
+#include <algorithm>
+#include <cctype>
+
 namespace fusionrt::agent {
 namespace {
+
+bool contains_ci(std::string_view haystack, std::string_view needle) {
+    if (needle.empty() || haystack.size() < needle.size()) return false;
+    auto eq = [](unsigned char a, unsigned char b) {
+        return std::tolower(a) == std::tolower(b);
+    };
+    return std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(), eq) != haystack.end();
+}
+
+bool model_name_contains_ci(const ModelSamplingDefaults& model, std::string_view needle) {
+    return contains_ci(model.name, needle) || contains_ci(model.basename, needle) || contains_ci(model.finetune, needle);
+}
+
+bool is_synthetic_arch(std::string_view arch) {
+    return arch.empty() || arch == "dense" || arch == "hybrid" || arch == "moe";
+}
 
 struct Profile {
     ReasoningTemplate kind = ReasoningTemplate::generic;
@@ -71,45 +90,176 @@ std::string_view enabled_effort(const Profile& model, std::string_view requested
 
 }  // namespace
 
-void apply_sampling_defaults(SamplingParams& s, const JsonObject& body, const AgentPrompt& prompt,
-                             const ModelSamplingDefaults& model) {
-    // A model file usually describes one mode. Use the model card for mode-specific
-    // choices that a single generation_config cannot express, then honor request overrides.
-    auto d = model;
+JsonObject SamplingResolution::to_json(const SamplingParams& s) const {
+    return {{"temperature", static_cast<double>(s.temperature)},
+            {"top_p", static_cast<double>(s.top_p)},
+            {"top_k", s.top_k},
+            {"min_p", static_cast<double>(s.min_p)},
+            {"presence_penalty", static_cast<double>(s.presence_penalty)},
+            {"repeat_penalty", static_cast<double>(s.repeat_penalty)},
+            {"source", source}};
+}
+
+SamplingResolution apply_sampling_defaults(SamplingParams& s, const JsonObject& body, const AgentPrompt& prompt,
+                                           const ModelSamplingDefaults& model,
+                                           const ServeBehaviorDefaults* server_overrides) {
+    // Precedence: client request > server CLI override > mode-aware model native config / family preset > safe fallback.
+    // A single generation_config.json or GGUF general.sampling.* describes one default mode. When the request
+    // stays in the default mode, native metadata takes priority per field and family presets fill gaps.
+    // When the request flips thinking or vision mode, mode-specific family presets adapt accordingly.
     const bool vision = !prompt.images.empty();
     const bool thinking = prompt.thinking_enabled;
-    const auto preset = [&](float temperature, float top_p, int top_k, float presence) {
-        d.temperature = temperature;
-        d.top_p = top_p;
-        d.top_k = top_k;
-        d.min_p = 0.f;
-        d.presence_penalty = presence;
-        d.repeat_penalty = 1.f;
+    const std::string_view arch = model.architecture;
+
+    ModelSamplingDefaults preset_d;
+    bool has_preset = false;
+    bool mode_switched = false;
+    const auto set_preset = [&](float temperature, float top_p, int top_k, float min_p, float presence, float repeat) {
+        preset_d.temperature = temperature;
+        preset_d.top_p = top_p;
+        preset_d.top_k = top_k;
+        preset_d.min_p = min_p;
+        preset_d.presence_penalty = presence;
+        preset_d.repeat_penalty = repeat;
+        has_preset = true;
     };
-    if (prompt.reasoning_template == ReasoningTemplate::qwen4) {
-        if (thinking) preset(1.f, 0.95f, 20, 0.f);
-        else preset(0.7f, 0.8f, 20, 1.5f);
-    } else if (model.architecture == "qwen3" && prompt.reasoning_template == ReasoningTemplate::qwen3) {
-        if (thinking && !model.temperature) preset(0.6f, 0.95f, 20, 0.f);
-        if (!thinking) preset(0.7f, 0.8f, 20, 0.f);
-    } else if (model.architecture == "qwen35" && prompt.thinking_opt_in && !model.temperature &&
-               prompt.reasoning_template == ReasoningTemplate::qwen35) {
-        if (thinking) preset(vision ? 0.6f : 1.f, 0.95f, 20, vision ? 0.f : 1.5f);
-        else if (vision) preset(0.7f, 0.8f, 20, 1.5f);
-        else preset(1.f, 1.f, 20, 2.f);
-    } else if (model.architecture == "qwen3vl" && !model.temperature &&
-               model.name.find("Instruct") != std::string::npos) {
-        if (vision) preset(0.7f, 0.8f, 20, 1.5f);
-        else preset(1.f, 1.f, 40, 2.f);
+
+    if (prompt.reasoning_template == ReasoningTemplate::qwen4 || arch == "qwen4exp") {
+        if (thinking) set_preset(1.0f, 0.95f, 20, 0.0f, 0.0f, 1.0f);
+        else {
+            set_preset(0.7f, 0.8f, 20, 0.0f, 1.5f, 1.0f);
+            mode_switched = true;
+        }
+    } else if (prompt.reasoning_template == ReasoningTemplate::qwen38) {
+        if (thinking) set_preset(1.0f, 0.95f, 20, 0.0f, 0.0f, 1.0f);
+        else {
+            set_preset(0.7f, 0.8f, 20, 0.0f, 1.5f, 1.0f);
+            mode_switched = true;
+        }
+    } else if (arch == "qwen35" || arch == "qwen35moe" || prompt.reasoning_template == ReasoningTemplate::qwen35) {
+        if (thinking) {
+            set_preset(vision ? 0.6f : 1.0f, 0.95f, 20, 0.0f, vision ? 0.0f : 1.5f, 1.0f);
+            mode_switched = prompt.thinking_opt_in || vision;
+        } else if (vision) {
+            set_preset(0.7f, 0.8f, 20, 0.0f, 1.5f, 1.0f);
+            mode_switched = true;
+        } else if (prompt.thinking_opt_in) {
+            set_preset(1.0f, 1.0f, 20, 0.0f, 2.0f, 1.0f);
+        } else {
+            set_preset(0.7f, 0.8f, 20, 0.0f, 1.5f, 1.0f);
+            mode_switched = true;
+        }
+    } else if (arch == "qwen3" || arch == "qwen3moe" || prompt.reasoning_template == ReasoningTemplate::qwen3) {
+        if (thinking) {
+            set_preset(0.6f, 0.95f, 20, 0.0f, 0.0f, 1.0f);
+        } else {
+            set_preset(0.7f, 0.8f, 20, 0.0f, 0.0f, 1.0f);
+            mode_switched = prompt.reasoning_template == ReasoningTemplate::qwen3;
+        }
+    } else if (arch == "qwen3vl" || arch == "qwen3vlmoe") {
+        if (model_name_contains_ci(model, "thinking") && thinking) {
+            set_preset(0.6f, 0.95f, 20, 0.0f, 0.0f, 1.0f);
+        } else {
+            if (vision) set_preset(0.7f, 0.8f, 20, 0.0f, 1.5f, 1.0f);
+            else set_preset(1.0f, 1.0f, 40, 0.0f, 2.0f, 1.0f);
+            mode_switched = vision;
+        }
+    } else if (arch == "qwen2" || arch == "qwen2moe" || arch == "qwen2vl") {
+        set_preset(0.7f, 0.8f, 20, 0.0f, 0.0f, 1.05f);
+    } else if (prompt.reasoning_template == ReasoningTemplate::gemma4 || arch == "gemma4" || arch == "gemma") {
+        set_preset(1.0f, 0.95f, 64, 0.0f, 0.0f, 1.0f);
+    } else if (arch == "deepseek2") {
+        set_preset(thinking ? 0.6f : 0.7f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
+    } else if (arch == "llama") {
+        set_preset(0.6f, 0.9f, 0, 0.0f, 0.0f, 1.0f);
+    } else if (arch == "mistral" || arch == "phi3") {
+        set_preset(0.7f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
+    } else if (arch == "glm4") {
+        set_preset(thinking ? 1.0f : 0.7f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
+    } else if (arch == "clover_moe") {
+        set_preset(1.0f, 1.0f, 0, 0.0f, 0.9f, 1.05f);
     }
-    if (d.temperature && field(body, "temperature").is_null()) s.temperature = *d.temperature;
-    if (d.top_k && field(body, "top_k").is_null()) s.top_k = *d.top_k;
-    if (d.top_p && field(body, "top_p").is_null()) s.top_p = *d.top_p;
-    if (d.min_p && field(body, "min_p").is_null()) s.min_p = *d.min_p;
-    if (d.presence_penalty && field(body, "presence_penalty").is_null()) s.presence_penalty = *d.presence_penalty;
-    if (d.repeat_penalty && field(body, "repeat_penalty").is_null() && field(body, "repetition_penalty").is_null())
-        s.repeat_penalty = *d.repeat_penalty;
-    if (d.repeat_last_n) s.repeat_last_n = *d.repeat_last_n;
+
+    ModelSamplingDefaults resolved;
+    std::string source = "engine_default";
+    const bool explicit_no_sample = model.do_sample.has_value() && !*model.do_sample && !mode_switched;
+    if (explicit_no_sample) {
+        resolved = model;
+        resolved.temperature = 0.0f;
+        source = "model_metadata";
+    } else if (mode_switched && has_preset) {
+        resolved = preset_d;
+        resolved.repeat_last_n = model.repeat_last_n;
+        source = "family_preset";
+    } else if (has_preset || model.has_any_sampling()) {
+        resolved = preset_d;
+        if (model.temperature) resolved.temperature = model.temperature;
+        if (model.top_p) resolved.top_p = model.top_p;
+        if (model.top_k) resolved.top_k = model.top_k;
+        if (model.min_p) resolved.min_p = model.min_p;
+        if (model.presence_penalty) resolved.presence_penalty = model.presence_penalty;
+        if (model.repeat_penalty) resolved.repeat_penalty = model.repeat_penalty;
+        if (model.repeat_last_n) resolved.repeat_last_n = model.repeat_last_n;
+        source = model.has_any_sampling() ? "model_metadata" : "family_preset";
+    } else if (!is_synthetic_arch(arch)) {
+        // Real model without sampling metadata or known family: avoid silent greedy collapse.
+        resolved.temperature = thinking ? 0.6f : 0.7f;
+        resolved.top_p = 0.95f;
+        resolved.top_k = 40;
+        resolved.min_p = thinking ? 0.0f : 0.05f;
+        resolved.presence_penalty = 0.0f;
+        resolved.repeat_penalty = 1.0f;
+        source = "fallback";
+    }
+
+    bool server_applied = false;
+    bool server_asks_greedy = false;
+    if (server_overrides) {
+        if (server_overrides->temperature) {
+            resolved.temperature = server_overrides->temperature;
+            server_applied = true;
+            server_asks_greedy = *server_overrides->temperature <= 0.0f;
+        }
+        if (server_overrides->top_k) { resolved.top_k = server_overrides->top_k; server_applied = true; }
+        if (server_overrides->top_p) { resolved.top_p = server_overrides->top_p; server_applied = true; }
+        if (server_overrides->min_p) { resolved.min_p = server_overrides->min_p; server_applied = true; }
+        if (server_overrides->presence_penalty) {
+            resolved.presence_penalty = server_overrides->presence_penalty;
+            server_applied = true;
+        }
+        if (server_overrides->repeat_penalty) {
+            resolved.repeat_penalty = server_overrides->repeat_penalty;
+            server_applied = true;
+        }
+        if (server_asks_greedy) {
+            if (!server_overrides->presence_penalty) resolved.presence_penalty = 0.0f;
+            if (!server_overrides->repeat_penalty) resolved.repeat_penalty = 1.0f;
+        }
+        if (server_applied) source = "server_cli";
+    }
+
+    const bool req_temp = !field(body, "temperature").is_null();
+    const bool req_top_k = !field(body, "top_k").is_null();
+    const bool req_top_p = !field(body, "top_p").is_null();
+    const bool req_min_p = !field(body, "min_p").is_null();
+    const bool req_pres = !field(body, "presence_penalty").is_null();
+    const bool req_rep = !field(body, "repeat_penalty").is_null() || !field(body, "repetition_penalty").is_null();
+    const bool req_asks_greedy = req_temp && s.temperature <= 0.0f;
+
+    if (resolved.temperature && !req_temp) s.temperature = *resolved.temperature;
+    if (resolved.top_k && !req_top_k) s.top_k = *resolved.top_k;
+    if (resolved.top_p && !req_top_p) s.top_p = *resolved.top_p;
+    if (resolved.min_p && !req_min_p) s.min_p = *resolved.min_p;
+    // Greedy safety: when the request explicitly selects temperature=0, do not inject default
+    // presence/repeat penalties from metadata or family presets unless explicitly requested.
+    if (resolved.presence_penalty && !req_pres && !req_asks_greedy) s.presence_penalty = *resolved.presence_penalty;
+    if (resolved.repeat_penalty && !req_rep && !req_asks_greedy) s.repeat_penalty = *resolved.repeat_penalty;
+    if (resolved.repeat_last_n) s.repeat_last_n = *resolved.repeat_last_n;
+
+    if (req_temp || req_top_k || req_top_p || req_min_p || req_pres || req_rep) {
+        source = (req_temp && (source == "engine_default" || req_asks_greedy)) ? "request" : ("request+" + source);
+    }
+    return {std::move(source)};
 }
 
 JsonObject reasoning_capabilities(const BpeTokenizer& tokenizer) {

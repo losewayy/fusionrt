@@ -3,6 +3,7 @@
 #include "fusionrt/json.h"
 #include "fusionrt/image.h"
 #include "fusionrt/sampler.h"
+#include "fusionrt/server.h"
 #include "fusionrt/tokenizer.h"
 
 #include <functional>
@@ -88,10 +89,16 @@ struct AgentPrompt {
     JsonObject reasoning;
 };
 
+struct SamplingResolution {
+    std::string source = "engine_default";
+    JsonObject to_json(const SamplingParams& s) const;
+};
+
 const JsonValue& field(const JsonObject& obj, const char* key);
 GenerationParams parse_generation(const JsonObject& obj, const char* limit_key);
-void apply_sampling_defaults(SamplingParams& sampling, const JsonObject& body, const AgentPrompt& prompt,
-                             const ModelSamplingDefaults& model = {});
+SamplingResolution apply_sampling_defaults(SamplingParams& sampling, const JsonObject& body, const AgentPrompt& prompt,
+                                           const ModelSamplingDefaults& model = {},
+                                           const ServeBehaviorDefaults* server_overrides = nullptr);
 int generation_limit(const GenerationParams& params, int context, size_t prompt_len);
 AgentRequest parse_request(const JsonObject& obj, Protocol protocol, bool allow_images = false);
 JsonObject reasoning_capabilities(const BpeTokenizer& tokenizer);

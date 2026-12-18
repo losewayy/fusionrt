@@ -1151,21 +1151,64 @@ std::string read_sibling_text(const std::filesystem::path& file) {
     return buffer.str();
 }
 
+float clean_sampling_float(double v) {
+    const double snapped = std::round(v * 10000.0) / 10000.0;
+    if (std::abs(v - snapped) <= 1e-5) return static_cast<float>(snapped);
+    return static_cast<float>(v);
+}
+
+std::string normalize_model_architecture(std::string_view raw) {
+    std::string lower(raw.size(), '\0');
+    std::transform(raw.begin(), raw.end(), lower.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (lower == "qwen3_5" || lower == "qwen3_5_text" || lower == "qwen3_6" || lower == "qwen36") return "qwen35";
+    if (lower == "qwen3_5_moe" || lower == "qwen3_5_moe_text" || lower == "qwen3_6_moe" || lower == "qwen36moe") return "qwen35moe";
+    if (lower == "qwen3_moe") return "qwen3moe";
+    if (lower == "qwen3_vl" || lower == "qwen3_vl_text") return "qwen3vl";
+    if (lower == "qwen3_vl_moe" || lower == "qwen3_vl_moe_text") return "qwen3vlmoe";
+    if (lower == "qwen4_moe" || lower == "qwen4") return "qwen4exp";
+    if (lower == "qwen2_moe") return "qwen2moe";
+    if (lower == "qwen2_vl" || lower == "qwen2_5_vl") return "qwen2vl";
+    if (lower == "deepseek_v2" || lower == "deepseek_v3" || lower == "deepseek3") return "deepseek2";
+    if (lower == "gemma4_text") return "gemma4";
+    if (lower == "gemma2" || lower == "gemma3" || lower == "gemma3_text" || lower == "gemma3n") return "gemma";
+    if (lower == "phi4" || lower == "phi3_v" || lower == "phi4mm") return "phi3";
+    if (lower == "glm4_moe" || lower == "chatglm") return "glm4";
+    if (lower == "mixtral" || lower == "mistral3" || lower == "ministral") return "mistral";
+    return lower;
+}
+
+std::string extract_json_chat_template(const JsonValue& value) {
+    if (value.is_string()) return value.as_string();
+    if (!value.is_array()) return {};
+    std::string first_valid;
+    for (const auto& entry : value.as_array()) {
+        if (!entry.is_object()) continue;
+        const auto& obj = entry.as_object();
+        const auto tmpl = json_text(field(obj, "template"));
+        if (tmpl.empty()) continue;
+        if (json_text(field(obj, "name")) == "default") return std::string(tmpl);
+        if (first_valid.empty()) first_valid.assign(tmpl);
+    }
+    return first_valid;
+}
+
 // Normalize the two formats at load time. Reject invalid optional fields individually.
 template<class Read>
 ModelSamplingDefaults read_sampling_defaults(Read read) {
     ModelSamplingDefaults d;
     const auto temperature = read("temperature", "temp");
     if (temperature >= 0 && temperature <= std::numeric_limits<float>::max())
-        d.temperature = static_cast<float>(temperature);
+        d.temperature = clean_sampling_float(temperature);
     const auto top_p = read("top_p", "top_p");
-    if (top_p > 0 && top_p <= 1 && static_cast<float>(top_p) > 0) d.top_p = static_cast<float>(top_p);
+    if (top_p > 0 && top_p <= 1 && static_cast<float>(top_p) > 0) d.top_p = clean_sampling_float(top_p);
     const auto min_p = read("min_p", "min_p");
-    if (min_p >= 0 && min_p <= 1) d.min_p = static_cast<float>(min_p);
+    if (min_p >= 0 && min_p <= 1) d.min_p = clean_sampling_float(min_p);
     const auto repeat = read("repetition_penalty", "penalty_repeat");
-    if (repeat >= 1 && repeat <= std::numeric_limits<float>::max()) d.repeat_penalty = static_cast<float>(repeat);
+    if (repeat >= 1 && repeat <= std::numeric_limits<float>::max()) d.repeat_penalty = clean_sampling_float(repeat);
     const auto presence = read("presence_penalty", "penalty_present");
-    if (presence >= -2 && presence <= 2) d.presence_penalty = static_cast<float>(presence);
+    if (presence >= -2 && presence <= 2) d.presence_penalty = clean_sampling_float(presence);
     const auto integer = [](double v) -> std::optional<int> {
         if (v >= 0 && v <= std::numeric_limits<int>::max() && v == std::floor(v)) return static_cast<int>(v);
         return std::nullopt;
@@ -1346,6 +1389,7 @@ void BpeTokenizer::init_byte_fallback(int vocab_size) {
     hf_added_index_.clear();
     hf_pipeline_ = {};
     chat_template_.clear();
+    chat_template_source_ = ChatTemplateSource::none;
     pretokenizer_.clear();
     end_ids_.clear();
     token_types_.clear();
@@ -1385,14 +1429,17 @@ bool BpeTokenizer::load_from_gguf(const GgufFile& gguf) {
     hf_added_index_.clear();
     hf_pipeline_ = {};
     chat_template_ = gguf.get_string("tokenizer.chat_template", gguf.get_string("tokenizer.chat_template.default"));
+    chat_template_source_ = chat_template_.empty() ? ChatTemplateSource::none : ChatTemplateSource::gguf;
     pretokenizer_ = gguf.get_string("tokenizer.ggml.pre");
     sampling_defaults_ = read_sampling_defaults([&](const char*, const char* suffix) {
         const auto key = std::string("general.sampling.") + suffix;
         const auto real = gguf.get_float(key, std::numeric_limits<double>::quiet_NaN());
         return std::isnan(real) ? static_cast<double>(gguf.get_int(key, INT64_MIN)) : real;
     });
-    sampling_defaults_.architecture = gguf.get_string("general.architecture");
+    sampling_defaults_.architecture = normalize_model_architecture(gguf.get_string("general.architecture"));
     sampling_defaults_.name = gguf.get_string("general.name");
+    sampling_defaults_.basename = gguf.get_string("general.basename");
+    sampling_defaults_.finetune = gguf.get_string("general.finetune");
     token_types_ = gguf.get_int_array("tokenizer.ggml.token_type");
     token_scores_ = gguf.get_float_array("tokenizer.ggml.scores");
     for (size_t i = 0; i < id_to_token_.size(); ++i) {
@@ -1420,7 +1467,8 @@ bool BpeTokenizer::load_from_gguf(const GgufFile& gguf) {
         const auto id = gguf.get_int(std::string("tokenizer.ggml.") + key, -1);
         if (id >= 0 && id < vocab_size()) end_ids_.push_back(static_cast<int32_t>(id));
     }
-    for (const char* marker : {"<|im_end|>", "<|eot_id|>", "<|eom_id|>", "<end_of_turn>", "<turn|>", "<|end|>"}) {
+    for (const char* marker : {"<|im_end|>", "<|eot_id|>", "<|eom_id|>", "<end_of_turn>", "<turn|>", "<|end|>",
+                               "<\xef\xbd\x9c" "end\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>", "<|return|>"}) {
         if (auto it = token_to_id_.find(marker); it != token_to_id_.end()) end_ids_.push_back(it->second);
     }
     add_bos_default_ = gguf.get_bool("tokenizer.ggml.add_bos_token", !gpt2_byte_bpe_ || pretokenizer_ == "llama-bpe");
@@ -1508,11 +1556,26 @@ bool BpeTokenizer::load_from_json(const std::string& path, std::string* err) {
             return root.is_null() ? field(local_gc, key) : root;
         };
         loaded.sampling_defaults_ = read_sampling_defaults([&](const char* key, const char*) {
-            return generation(key).as_double(std::numeric_limits<double>::quiet_NaN());
+            const auto& v = generation(key);
+            if (!v.is_null()) return v.as_double(std::numeric_limits<double>::quiet_NaN());
+            if (std::string_view(key) == "repetition_penalty")
+                return generation("repeat_penalty").as_double(std::numeric_limits<double>::quiet_NaN());
+            return std::numeric_limits<double>::quiet_NaN();
         });
         auto& defaults = loaded.sampling_defaults_;
-        defaults.architecture = json_text(field(model_config, "model_type"));
+        const JsonObject* text_config = field(model_config, "text_config").is_object()
+            ? &field(model_config, "text_config").as_object() : nullptr;
+        auto raw_model_type = std::string(json_text(field(model_config, "model_type")));
+        if (raw_model_type.empty() && text_config) raw_model_type = std::string(json_text(field(*text_config, "model_type")));
+        defaults.architecture = normalize_model_architecture(raw_model_type);
+        defaults.name = std::string(json_text(field(model_config, "name")));
+        if (defaults.name.empty()) defaults.name = std::string(json_text(field(model_config, "_name_or_path")));
+        if (defaults.name.empty() && !model_dir.filename().empty()) {
+            const auto u8 = model_dir.filename().u8string();
+            defaults.name.assign(u8.begin(), u8.end());
+        }
         if (const auto* sample = std::get_if<bool>(&generation("do_sample").val)) {
+            defaults.do_sample = *sample;
             if (!*sample) defaults.temperature = 0.f;
             else if (!defaults.temperature) defaults.temperature = 1.f;
         }
@@ -1520,13 +1583,16 @@ bool BpeTokenizer::load_from_json(const std::string& path, std::string* err) {
             const auto it = local_tc.find(key);
             return it != local_tc.end() ? it->second : field(root_tc, key);
         };
-        const auto load_template = [](const auto& config, const auto& directory) {
+        const auto load_template = [](const auto& config, const auto& directory) -> std::pair<std::string, ChatTemplateSource> {
             auto result = read_sibling_text(directory / "chat_template.jinja");
-            if (result.empty()) result = json_text(field(config, "chat_template"));
-            return result;
+            if (!result.empty()) return {std::move(result), ChatTemplateSource::jinja_file};
+            result = extract_json_chat_template(field(config, "chat_template"));
+            if (!result.empty()) return {std::move(result), ChatTemplateSource::tokenizer_config};
+            return {{}, ChatTemplateSource::none};
         };
-        loaded.chat_template_ = load_template(local_tc, dir);
-        if (loaded.chat_template_.empty() && compat) loaded.chat_template_ = load_template(root_tc, model_dir);
+        std::tie(loaded.chat_template_, loaded.chat_template_source_) = load_template(local_tc, dir);
+        if (loaded.chat_template_.empty() && compat)
+            std::tie(loaded.chat_template_, loaded.chat_template_source_) = load_template(root_tc, model_dir);
 
         auto tokenizer_class = json_text(tc("tokenizer_class"));
         if (tokenizer_class.empty() || tokenizer_class == "TokenizersBackend" ||
@@ -1534,7 +1600,7 @@ bool BpeTokenizer::load_from_json(const std::string& path, std::string* err) {
             const auto root_class = json_text(field(root_tc, "tokenizer_class"));
             if (!root_class.empty()) tokenizer_class = root_class;
         }
-        const auto model_type = json_text(field(model_config, "model_type"));
+        const auto& model_type = raw_model_type;
         const bool qwen4 = model_type.starts_with("qwen4") || tokenizer_class.starts_with("Qwen4");
         const bool qwen35 = model_type.starts_with("qwen3_5") || model_type.starts_with("qwen35") ||
             model_type.starts_with("qwen3_6") ||
@@ -1661,10 +1727,20 @@ bool BpeTokenizer::load_from_json(const std::string& path, std::string* err) {
         };
         if (!add_end_ids(field(root_gc, "eos_token_id")) && !add_end_ids(field(local_gc, "eos_token_id")) &&
             !add_end_ids(field(model_config, "eos_token_id")) &&
+            !(text_config && add_end_ids(field(*text_config, "eos_token_id"))) &&
             !add_end_ids(field(local_tc, "eos_token_id")) && !add_end_ids(field(root_tc, "eos_token_id")) &&
             !add_end_ids(field(local_tc, "eos_token")) && !add_end_ids(field(root_tc, "eos_token"))) {
             for (const auto* marker : {"<|im_end|>", "<|eot_id|>", "<|eom_id|>", "<end_of_turn>", "<turn|>",
                                        "<|end|>", "<|endoftext|>", "</s>", "<eos>"}) add_end_ids(JsonValue(marker));
+        }
+        // Always include turn-end markers referenced by the model's own chat template
+        // so generation cannot run past a turn boundary when generation_config only lists <|endoftext|>.
+        if (!loaded.chat_template_.empty()) {
+            for (const auto* marker : {"<|im_end|>", "<|eot_id|>", "<|eom_id|>", "<end_of_turn>", "<turn|>",
+                                       "<|end|>", "<\xef\xbd\x9c" "end\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>",
+                                       "<|return|>"}) {
+                if (loaded.chat_template_.find(marker) != std::string::npos) add_end_ids(JsonValue(marker));
+            }
         }
         if (!loaded.end_ids_.empty()) loaded.eos_id_ = loaded.end_ids_.front();
 

@@ -25,6 +25,17 @@ struct ServeIdlePolicy {
     double unload_seconds = 0.0;
 };
 
+struct ServeBehaviorDefaults {
+    std::optional<float> temperature, top_p, min_p, repeat_penalty, presence_penalty;
+    std::optional<int> top_k;
+    std::string reasoning_effort;
+    std::optional<bool> enable_thinking;
+
+    bool has_sampling_override() const {
+        return temperature || top_p || min_p || repeat_penalty || presence_penalty || top_k;
+    }
+};
+
 struct ServeSpeculation {
     int ngram = 0;
     FusionModel* draft = nullptr;
@@ -75,6 +86,7 @@ struct CudaServeLifecycle {
     std::function<FusionModel*()> draft;
     std::function<bool()> has_vision;
     int dashboard_port = 0;
+    ServeBehaviorDefaults behavior;
 };
 void serve_http(CudaContext& ctx, FusionModel& model, const BpeTokenizer& tokenizer,
                 const std::string& model_name, const std::string& host, int port, std::optional<bool> graph,
@@ -89,7 +101,8 @@ class VulkanVisionEncoder;
 void serve_http(VkContext& ctx, FusionModel& model, const BpeTokenizer& tokenizer,
                 const std::string& model_name, const std::string& host, int port,
                 const VulkanVisionEncoder* vision = nullptr, std::span<const Image> preset_images = {},
-                ServeSpeculation speculation = {}, std::stop_token shutdown = {}, int dashboard_port = 0);
+                ServeSpeculation speculation = {}, std::stop_token shutdown = {}, int dashboard_port = 0,
+                ServeBehaviorDefaults behavior = {});
 #endif
 
 }  // namespace fusionrt

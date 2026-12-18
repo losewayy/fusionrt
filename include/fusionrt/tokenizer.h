@@ -18,12 +18,18 @@ struct ChatMessage {
 
 enum class ChatFormat { plain, chatml, llama, turn };
 enum class ChatTemplateKind { generic, qwen35, qwen4, gemma4 };
+enum class ChatTemplateSource { none, gguf, jinja_file, tokenizer_config, cli_override, cli_file };
 
 // Only explicitly supplied metadata; missing fields must not override engine defaults.
 struct ModelSamplingDefaults {
     std::optional<float> temperature, top_p, min_p, repeat_penalty, presence_penalty;
     std::optional<int> top_k, repeat_last_n;
-    std::string architecture, name;
+    std::optional<bool> do_sample;
+    std::string architecture, name, basename, finetune;
+
+    bool has_any_sampling() const {
+        return temperature || top_p || min_p || repeat_penalty || presence_penalty || top_k || repeat_last_n || do_sample;
+    }
 };
 
 class BpeTokenizer {
@@ -53,7 +59,9 @@ public:
     const ModelSamplingDefaults& sampling_defaults() const { return sampling_defaults_; }
     ChatFormat chat_format() const;
     ChatTemplateKind chat_template_kind() const;
+    ChatTemplateSource chat_template_source() const { return chat_template_source_; }
     std::string_view chat_template() const { return chat_template_; }
+    std::string_view pretokenizer() const { return pretokenizer_; }
 
     int32_t bos_id() const { return bos_id_; }
     int32_t eos_id() const { return eos_id_; }
@@ -99,6 +107,7 @@ private:
     ModelSamplingDefaults sampling_defaults_;
     HfPipeline hf_pipeline_;
     std::string chat_template_;
+    ChatTemplateSource chat_template_source_ = ChatTemplateSource::none;
     std::string pretokenizer_;
     std::vector<int32_t> end_ids_;
     std::vector<int32_t> token_types_;

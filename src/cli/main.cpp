@@ -11,6 +11,7 @@
 #include "auto_defaults.h"
 #include "../bench/real_bench.h"
 #include "../io/spec_corpus.h"
+#include "../server/agent.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "fusionrt/cuda_backend.h"
 #include "../core/moe_route_trace.h"
@@ -97,7 +98,7 @@ void print_usage(std::string_view command = {}) {
         << "  CUDA: [--graph|--no-graph] [--block-diffusion] [--trace-moe-routes FILE]\n"
         << "        [--lazy] [--idle-sleep SEC] [--idle-unload SEC]\n"
         << "  CUDA GGUF: [--preflight] (report planned placement as JSON)\n"
-        << placement << vulkan << elastic << speculative;
+        << sampling << placement << vulkan << elastic << speculative;
     if (show("inspect")) std::cout << "fusionrt inspect --model PATH [--max-seq N] [--device-memory [--mmproj GGUF|--no-mmproj]]\n"
         << "  CUDA placement flags require --device-memory.\n" << placement;
     if (show("bench-model")) std::cout << "fusionrt bench-model --model PATH [--pp N] [--tg N] [--decode-prefix N]\n"
@@ -527,9 +528,11 @@ std::vector<int64_t> per_layer_integers(const GgufFile& file, const std::string&
     return {};
 }
 
-bool parse_sampling(std::string_view option, const std::string& value, SamplingParams& params) {
+bool parse_sampling(std::string_view option, const std::string& value, SamplingParams& params,
+                    ServeBehaviorDefaults* explicit_flags = nullptr) {
     if (option == "--top-k") {
         params.top_k = parse_integer(option, value);
+        if (explicit_flags) explicit_flags->top_k = params.top_k;
         return true;
     }
     if (option == "--seed") {
@@ -537,15 +540,36 @@ bool parse_sampling(std::string_view option, const std::string& value, SamplingP
         return true;
     }
     size_t end = 0;
-    if (option == "--temp") params.temperature = std::stof(value, &end);
-    else if (option == "--top-p") params.top_p = std::stof(value, &end);
-    else if (option == "--min-p") params.min_p = std::stof(value, &end);
-    else if (option == "--repeat-penalty") params.repeat_penalty = std::stof(value, &end);
-    else if (option == "--presence-penalty") params.presence_penalty = std::stof(value, &end);
-    else return false;
+    if (option == "--temp") {
+        params.temperature = std::stof(value, &end);
+        if (explicit_flags) explicit_flags->temperature = params.temperature;
+    } else if (option == "--top-p") {
+        params.top_p = std::stof(value, &end);
+        if (explicit_flags) explicit_flags->top_p = params.top_p;
+    } else if (option == "--min-p") {
+        params.min_p = std::stof(value, &end);
+        if (explicit_flags) explicit_flags->min_p = params.min_p;
+    } else if (option == "--repeat-penalty") {
+        params.repeat_penalty = std::stof(value, &end);
+        if (explicit_flags) explicit_flags->repeat_penalty = params.repeat_penalty;
+    } else if (option == "--presence-penalty") {
+        params.presence_penalty = std::stof(value, &end);
+        if (explicit_flags) explicit_flags->presence_penalty = params.presence_penalty;
+    } else return false;
     if (end != value.size()) throw std::invalid_argument("Invalid value for " + std::string(option));
     return true;
 }
+
+#if defined(FUSIONRT_ENABLE_CUDA) || defined(FUSIONRT_ENABLE_VULKAN)
+void apply_cli_model_sampling(const BpeTokenizer& tok, SamplingParams& sampling,
+                              const ServeBehaviorDefaults& cli_explicit, bool has_images) {
+    agent::AgentRequest probe_req;
+    probe_req.messages.push_back({agent::Role::user, {std::string("Q")}});
+    auto probe = agent::render_prompt(probe_req, tok);
+    if (has_images) probe.images.push_back(nullptr);
+    agent::apply_sampling_defaults(sampling, {}, probe, tok.sampling_defaults(), &cli_explicit);
+}
+#endif
 
 #if defined(FUSIONRT_ENABLE_CUDA) || defined(FUSIONRT_ENABLE_VULKAN)
 void load_tokenizer(BpeTokenizer& tok, const std::string& model_path, int* context_length = nullptr) {
@@ -725,6 +749,7 @@ int interactive_chat(CudaContext& ctx, FusionModel& model, const BpeTokenizer& t
         };
         GenerationOptions options;
         options.sampling = sampling;
+        options.sampling.prompt_tokens = prompt.size();
         options.reuse_prefix = true;
         options.warn_on_graph_fallback = graph.value_or(false);
         options.on_token = [&](int32_t id) {
@@ -815,9 +840,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     double idle_sleep = 0.0, idle_unload = 0.0;
     [[maybe_unused]] bool elastic_vram = true;
     SamplingParams sampling;
-    sampling.temperature = 0.7f;
-    sampling.top_p = 0.9f;
-    sampling.repeat_penalty = 1.1f;
+    ServeBehaviorDefaults behavior_defaults;
     std::optional<DType> kv_dtype;
     CudaPlacementOptions placement;
     SpeculativeArgs speculative;
@@ -902,7 +925,11 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         else if (cmd == "serve" && arg == "--idle-unload") idle_unload = parse_nonnegative_seconds(arg, value);
         else if (cmd == "chat" && arg == "--system") system = value;
         else if (cmd == "chat" && arg == "--max-tokens") steps = parse_integer(arg, value);
-        else if (cmd != "chat" || !parse_sampling(arg, value, sampling)) {
+        else if ((cmd == "chat" || cmd == "serve") && parse_sampling(arg, value, sampling, &behavior_defaults)) {
+            if (cmd == "serve" && arg == "--seed")
+                throw std::invalid_argument("serve does not accept --seed (requests draw per-request seeds)");
+            continue;
+        } else {
             throw std::invalid_argument("Unknown " + cmd + " option: " + arg);
         }
     }
@@ -1074,7 +1101,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             vk_spec.adaptive_draft = speculative.adaptive_draft;
             vk_spec.p_min = speculative.p_min;
             serve_http(ctx, model, tokenizer, model_filename(path), host, port, vision.get(), preset_images,
-                       vk_spec, {}, dashboard_port);
+                       vk_spec, {}, dashboard_port, behavior_defaults);
             return 0;
 #endif
         }
@@ -1218,7 +1245,14 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
                   << mem.persistent_bytes + mem.kv_reserved_bytes + mem.static_scratch_bytes + mmproj_bytes << '\n';
         return 0;
     }
-    if (cmd == "chat") return interactive_chat(ctx, model, tokenizer, system, sampling, steps, true, graph, true);
+    if (cmd == "chat") {
+        apply_cli_model_sampling(tokenizer, sampling, behavior_defaults, false);
+        if (!behavior_defaults.temperature && !tokenizer.sampling_defaults().has_any_sampling() && sampling.temperature == 0.0f) {
+            sampling.temperature = 0.7f;
+            sampling.top_p = 0.95f;
+        }
+        return interactive_chat(ctx, model, tokenizer, system, sampling, steps, true, graph, true);
+    }
     const auto preset_images = load_images(image_paths);
     std::unique_ptr<MoeRouteTrace> route_trace;
     if (!route_trace_path.empty()) route_trace = std::make_unique<MoeRouteTrace>(route_trace_path);
@@ -1229,6 +1263,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     CudaServeLifecycle lifecycle;
     lifecycle.idle = {idle_sleep, idle_unload};
     lifecycle.dashboard_port = dashboard_port;
+    lifecycle.behavior = behavior_defaults;
     lifecycle.on_load = load_cuda_assets;
     lifecycle.on_unload = [&] {
         vision.reset();
@@ -1787,6 +1822,7 @@ int cmd_run(int argc, char** argv) {
     std::optional<DType> kv_dtype;
     CudaPlacementOptions placement;
     SamplingParams sampling;
+    ServeBehaviorDefaults cli_sampling_overrides;
     std::string profile_ops, layer_trace, route_trace_path;
     ProfileSelection profile;
     bool stream = false, json_grammar = false, trace_moe = false, cpu_moe_f32 = false;
@@ -1838,7 +1874,7 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--chatml") use_chatml = true;
         else if (a == "--block-diffusion") block_diffusion = true;
         else if (i + 1 < argc && placement.parse(a, argv[i + 1])) ++i;
-        else if (i + 1 < argc && parse_sampling(a, argv[i + 1], sampling)) {
+        else if (i + 1 < argc && parse_sampling(a, argv[i + 1], sampling, &cli_sampling_overrides)) {
             ++i;
         } else throw std::invalid_argument("Unknown or incomplete run option: " + a);
     }
@@ -1958,8 +1994,10 @@ int cmd_run(int argc, char** argv) {
         const double load_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - load_start).count();
         if (chat_mode) {
+            if (!model_path.empty()) apply_cli_model_sampling(tok, sampling, cli_sampling_overrides, false);
             return interactive_chat(ctx, model, tok, "", sampling, steps, use_fused, graph_option, stop_on_eos);
         }
+        if (!model_path.empty()) apply_cli_model_sampling(tok, sampling, cli_sampling_overrides, !image_paths.empty());
 
         const auto final_prompt = format_run_prompt(prompt, tok, use_chatml, image_paths.size(),
                                                     model.config().model_architecture);
@@ -1985,6 +2023,7 @@ int cmd_run(int argc, char** argv) {
         if (json_grammar) constraint.emplace(tok, model.config().vocab_size);
         GenerationOptions options;
         options.sampling = sampling;
+        options.sampling.prompt_tokens = prompt_ids.size();
         options.json_constraint = constraint ? &*constraint : nullptr;
         options.spec_ngram = speculative.ngram;
         options.spec_corpus = speculative.load_corpus(tok, model.config().vocab_size);
@@ -2136,7 +2175,10 @@ int cmd_run(int argc, char** argv) {
         ctx.set_device_profile(profile.load(elastic_vram, ctx.device_identity()));
         model.set_moe_gpu_experts(ctx, placement.experts);
         model.enable_native_mtp(ctx, speculative.mtp);
-        if (!model_path.empty()) load_tokenizer(tok, model_path);
+        if (!model_path.empty()) {
+            load_tokenizer(tok, model_path);
+            apply_cli_model_sampling(tok, sampling, cli_sampling_overrides, !image_paths.empty());
+        }
         const auto draft = load_vulkan_draft(ctx, tok, speculative, max_seq);
         if (model_path.empty()) model.init_synthetic_vulkan(ctx, 42);
         else load_vulkan_model(ctx, model, model_path, max_seq);
@@ -2170,7 +2212,8 @@ int cmd_run(int argc, char** argv) {
                       << ", backend=vulkan:" << vk_dev << ", type 'exit' to quit)\n> " << std::flush;
             while (std::getline(std::cin, line)) {
                 if (line == "exit" || line == "quit") break;
-                auto p_ids = tok.encode(format_run_prompt(line, tok, true, 0, {}), cur_pos == 0);
+                auto p_ids = tok.encode(tok.format_chat_messages({{"user", line}}), cur_pos == 0);
+                options.sampling.prompt_tokens = p_ids.size();
                 GenerationStats st;
                 auto out_ids = model.generate_vulkan(ctx, p_ids, steps, &st, true, cur_pos, eos_stop, options);
                 finish_stream();
@@ -2203,6 +2246,7 @@ int cmd_run(int argc, char** argv) {
         if (prompt_ids.empty()) {
             prompt_ids.push_back(tok.bos_id() >= 0 ? tok.bos_id() : (tok.eos_id() >= 0 ? tok.eos_id() : 0));
         }
+        options.sampling.prompt_tokens = prompt_ids.size();
         GenerationStats st;
         auto out_ids = model.generate_vulkan(ctx, prompt_ids, steps, &st, false, 0, eos_stop, options);
         finish_stream();

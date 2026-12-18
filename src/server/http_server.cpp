@@ -641,7 +641,8 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         if (protocol) {
             auto input = agent::parse_request(obj, *protocol, vision);
             const auto rendered = agent::render_prompt(input, tokenizer, preset_images);
-            agent::apply_sampling_defaults(input.generation.sampling, obj, rendered, tokenizer.sampling_defaults());
+            agent::apply_sampling_defaults(input.generation.sampling, obj, rendered, tokenizer.sampling_defaults(),
+                                           &backend.behavior);
             parsed = JsonValue{};
             if (backend.diffusion_block && rendered.thinking_budget > 0)
                 throw std::invalid_argument("Explicit thinking budgets are unavailable with block diffusion");
@@ -673,7 +674,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             const auto& text = agent::field(obj, "prompt");
             if (!text.is_string()) throw std::invalid_argument("prompt must be a string");
             auto params = agent::parse_generation(obj, "max_tokens");
-            agent::apply_sampling_defaults(params.sampling, obj, {}, tokenizer.sampling_defaults());
+            agent::apply_sampling_defaults(params.sampling, obj, {}, tokenizer.sampling_defaults(), &backend.behavior);
             turn.configure(preset_images.empty() || active_spec.supports_images() ? active_spec.mode() : "none");
             if (!preset_images.empty()) turn.vision();
             ServePrompt prompt;
@@ -907,6 +908,7 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
     ServeBackend backend{};
     backend.backend_name = "cuda";
     backend.dashboard_port = lifecycle.dashboard_port;
+    backend.behavior = lifecycle.behavior;
     backend.device_name = ctx.info().name;
     backend.max_context = model.cuda_is_loaded() ? std::min(cfg.dense.max_seq_len, model.cuda_max_active_tokens())
                                                  : cfg.dense.max_seq_len;
@@ -1053,7 +1055,8 @@ void http::serve_cuda_http(CudaContext& ctx, FusionModel& model, const BpeTokeni
 void serve_http(VkContext& ctx, FusionModel& model, const BpeTokenizer& tokenizer,
                 const std::string& model_name, const std::string& host, int port,
                 const VulkanVisionEncoder* vision, std::span<const Image> preset_images,
-                ServeSpeculation speculation, std::stop_token shutdown, int dashboard_port) {
+                ServeSpeculation speculation, std::stop_token shutdown, int dashboard_port,
+                ServeBehaviorDefaults behavior) {
     if (!speculation.dflash2_checkpoint.empty())
         throw std::invalid_argument("DFlash2 speculative decoding requires CUDA");
     if (model.num_slots() > 1) {
@@ -1064,6 +1067,7 @@ void serve_http(VkContext& ctx, FusionModel& model, const BpeTokenizer& tokenize
     ServeBackend backend{};
     backend.backend_name = "vulkan";
     backend.dashboard_port = dashboard_port;
+    backend.behavior = std::move(behavior);
     backend.device_name = ctx.info().name;
     backend.max_context = cfg.dense.max_seq_len;
     backend.generate = [&](const auto& prompt, int limit, auto& stats, const GenerationOptions& options) {

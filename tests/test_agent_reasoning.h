@@ -200,6 +200,98 @@ inline void test_native_reasoning() {
     second.messages.push_back({Role::user, {std::string("Q2")}});
     check(text == "yes" && thought == "why\n" && render_prompt(second, gemma).text.starts_with(first.text + output),
           "Gemma4 split channel markers, parsing and replay");
+
+    // Unified sampling resolution: family presets, mode switches, precedence, greedy safety & HF/GGUF metadata normalization.
+    {
+        // Greedy safety (GREEDY_DROPS): explicit temperature=0 drops default presence/repeat penalties unless explicitly requested.
+        const auto off = render_prompt(chat("off"), qwen4);
+        const auto greedy_only = JsonValue::parse(R"({"temperature":0})").as_object();
+        auto greedy_s = parse_generation(greedy_only, "max_tokens").sampling;
+        const auto g_res = apply_sampling_defaults(greedy_s, greedy_only, off);
+        check(greedy_s.greedy() && greedy_s.presence_penalty == 0.f && greedy_s.repeat_penalty == 1.f &&
+              g_res.source == "request",
+              "explicit temperature=0 drops default penalties to remain pure greedy");
+
+        // Server CLI override beats family preset & model metadata, while client request still wins over server CLI.
+        ServeBehaviorDefaults srv;
+        srv.temperature = 0.55f;
+        srv.top_k = 12;
+        ModelSamplingDefaults gemma_meta;
+        gemma_meta.architecture = "gemma4";
+        gemma_meta.temperature = 1.0f;
+        gemma_meta.top_k = 64;
+        SamplingParams srv_s;
+        const auto srv_res = apply_sampling_defaults(srv_s, {}, {}, gemma_meta, &srv);
+        check(srv_s.temperature == 0.55f && srv_s.top_k == 12 && srv_s.top_p == 0.95f && srv_res.source == "server_cli",
+              "server CLI overrides model metadata while preserving unset metadata/preset fields");
+        const auto req_body = JsonValue::parse(R"({"temperature":0.25})").as_object();
+        auto req_s = parse_generation(req_body, "max_tokens").sampling;
+        apply_sampling_defaults(req_s, req_body, {}, gemma_meta, &srv);
+        check(req_s.temperature == 0.25f && req_s.top_k == 12, "client request wins over server CLI override");
+
+        // Family presets & safe non-greedy fallback when GGUF strips general.sampling.*.
+        auto check_family = [&](const char* arch, bool thinking, float exp_t, float exp_p, int exp_k, const char* src, const char* label) {
+            ModelSamplingDefaults m;
+            m.architecture = arch;
+            AgentPrompt p;
+            p.thinking_enabled = thinking;
+            SamplingParams s;
+            const auto r = apply_sampling_defaults(s, {}, p, m);
+            check(std::abs(s.temperature - exp_t) < 1e-4f && std::abs(s.top_p - exp_p) < 1e-4f &&
+                  s.top_k == exp_k && r.source == src, label);
+        };
+        check_family("gemma4", false, 1.0f, 0.95f, 64, "family_preset", "Gemma4 default sampling preset");
+        check_family("qwen3moe", true, 0.6f, 0.95f, 20, "family_preset", "Qwen3-MoE thinking preset");
+        check_family("qwen35moe", true, 1.0f, 0.95f, 20, "family_preset", "Qwen3.5-MoE thinking preset");
+        check_family("deepseek2", true, 0.6f, 0.95f, 0, "family_preset", "DeepSeek2 thinking preset");
+        check_family("llama", false, 0.6f, 0.9f, 0, "family_preset", "Llama3 preset");
+        check_family("mistral", false, 0.7f, 0.95f, 0, "family_preset", "Mistral preset");
+        check_family("phi3", false, 0.7f, 0.95f, 0, "family_preset", "Phi3/4 preset");
+        check_family("unknown_future_arch", false, 0.7f, 0.95f, 40, "fallback", "Unknown real arch non-greedy fallback");
+        check_family("unknown_future_arch", true, 0.6f, 0.95f, 40, "fallback", "Unknown real arch thinking fallback");
+
+        // Qwen3.8 preserves metadata in thinking mode (e.g. Bonsai min_p=0.05) and switches cleanly when thinking is off.
+        ModelSamplingDefaults bonsai_meta;
+        bonsai_meta.architecture = "qwen35";
+        bonsai_meta.temperature = 1.0f;
+        bonsai_meta.top_p = 0.95f;
+        bonsai_meta.top_k = 20;
+        bonsai_meta.min_p = 0.05f;
+        SamplingParams b_think, b_off;
+        apply_sampling_defaults(b_think, {}, render_prompt(chat("xhigh"), qwen38), bonsai_meta);
+        apply_sampling_defaults(b_off, {}, render_prompt(chat("off"), qwen38), bonsai_meta);
+        check(b_think.temperature == 1.0f && b_think.min_p == 0.05f && b_think.top_k == 20,
+              "Qwen3.8/Bonsai thinking preserves GGUF metadata fields");
+        check(b_off.temperature == 0.7f && b_off.top_p == 0.8f && b_off.presence_penalty == 1.5f && b_off.min_p == 0.f,
+              "Qwen3.8/Bonsai non-thinking switches to non-thinking preset");
+
+        // HF JSON metadata: text_config.model_type normalization, array chat_template, repeat_penalty alias, do_sample=false.
+        TestTempDirectory hf_tmp{"hf_sampling_meta"};
+        auto write_text = [](const std::filesystem::path& p, std::string_view content) {
+            std::ofstream out(p, std::ios::binary);
+            out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        };
+        write_text(hf_tmp.dir / "tokenizer.json", R"({
+            "version":"1.0",
+            "added_tokens":[{"id":0,"content":"<|endoftext|>","special":true},{"id":1,"content":"<|im_start|>","special":true},{"id":2,"content":"<|im_end|>","special":true}],
+            "model":{"type":"BPE","vocab":{"<|endoftext|>":0,"<|im_start|>":1,"<|im_end|>":2,"hi":3},"merges":[]}
+        })");
+        write_text(hf_tmp.dir / "config.json", R"({"text_config":{"model_type":"qwen3_5_moe","eos_token_id":0}})");
+        write_text(hf_tmp.dir / "generation_config.json", R"({"do_sample":false,"temperature":1.0,"repeat_penalty":1.05})");
+        write_text(hf_tmp.dir / "tokenizer_config.json", R"({
+            "chat_template":[{"name":"alt","template":"alt"},{"name":"default","template":"<|im_start|>user\n<|im_end|>"}]
+        })");
+        BpeTokenizer hf_tok;
+        std::string hf_err;
+        check(hf_tok.load_from_json((hf_tmp.dir / "tokenizer.json").string(), &hf_err), "HF metadata fixture loads");
+        const auto& hd = hf_tok.sampling_defaults();
+        check(hd.architecture == "qwen35moe" && !hd.name.empty() && hd.do_sample == false &&
+              hd.temperature == 0.0f && hd.repeat_penalty == 1.05f &&
+              hf_tok.chat_template_source() == ChatTemplateSource::tokenizer_config &&
+              hf_tok.chat_template().find("<|im_end|>") != std::string_view::npos &&
+              hf_tok.is_end_of_generation(0) && hf_tok.is_end_of_generation(2),
+              "HF metadata normalizes text_config arch, array chat_template, do_sample=false, and turn-end EOS");
+    }
 }
 
 }  // namespace fusionrt::test

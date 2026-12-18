@@ -36,6 +36,7 @@ struct ServeBackend {
     std::function<ServeSpeculation()> active_speculation;
     std::function<int()> resident_experts;
     int dashboard_port = 0;
+    ServeBehaviorDefaults behavior;
 };
 
 void serve_backend_http(const ServeBackend&, const HybridModelConfig&, const BpeTokenizer&, const std::string& model,
