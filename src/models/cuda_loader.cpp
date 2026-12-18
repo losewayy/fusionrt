@@ -1392,7 +1392,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                     ? (total_exps - static_cast<size_t>(p->l1_slots)) : 0;
                 const size_t tail = static_cast<size_t>(std::max(0, p->l1_slots -
                     compute_pin_l2_borrow_cover(p->l1_slots, p->E, unit,
-                        std::min(size_t{512} << 20, static_cast<size_t>(p->E) * 2 * unit))));
+                        static_cast<size_t>(p->l1_slots) * unit / 2)));
                 demands[bi] = (cold + tail) * unit;
                 total_demand += demands[bi];
             }

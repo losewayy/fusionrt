@@ -573,6 +573,11 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         return pos;
     };
     if (safe_boundary(prefix_anchor_tokens) != prefix_anchor_tokens) prefix_anchor_tokens = 0;
+    if (lean_checkpoints && count >= kWindowPrefillRows &&
+        prefix_anchor_tokens > start_pos && prefix_anchor_tokens < end &&
+        (prefix_anchor_tokens - start_pos) < kWindowPrefillRows / 2) {
+        prefix_anchor_tokens = 0;
+    }
     const int last_page_boundary = ((end - 1) / kKvPageTokens) * kKvPageTokens;
     // If the last image ends in the final page, keep one checkpoint that still
     // covers it when chat replay changes the prompt's trailing text/template.
@@ -619,9 +624,10 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             if (!layer_tile && begin > 0 && count - begin < tail_window_min) break;
             const int rows = rows_before(begin, boundary, limit);
             int tile = rows;
+            const bool layered_tiled = !layer_tile && layered && rows > kMoePrefillUntiledRows;
             if (layer_tile) tile = std::min(rows, layer_tile);
-            else if (layered && rows > kMoePrefillUntiledRows) tile = kMoePrefillLayerTileRows;
-            if (tile < minimum || (rows % tile && rows % tile < minimum)) return false;
+            else if (layered_tiled) tile = kMoePrefillLayerTileRows;
+            if (tile < minimum || (!layered_tiled && rows % tile && rows % tile < minimum)) return false;
             begin += rows;
             if (start_pos + begin == boundary && boundary < end) boundary = checkpoint_after(boundary, cursor);
         }

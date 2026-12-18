@@ -311,7 +311,7 @@ void CudaMoePool::init_pinned_l2(CudaContext& ctx, int pin_l2_gib, int ram_reser
     // Cover both the 2*E prefill double-window and the transient single-sweep
     // scratch + aux tail borrowed from the end of L1 (tier 2: lowest priority,
     // packed only into spare RAM above floor and trimmed first under pressure).
-    const size_t extra_borrow_bytes = std::min(size_t{512} << 20, static_cast<size_t>(E) * 2 * unit);
+    const size_t extra_borrow_bytes = static_cast<size_t>(l1_slots) * unit / 2;
     const int borrow_cover = compute_pin_l2_borrow_cover(l1_slots, E, unit, extra_borrow_bytes);
     for (size_t pl = 0; pl < layers.size(); ++pl) {
         const auto* ml = layers[pl].layer;

@@ -1742,8 +1742,13 @@ void execute_qwen4exp_trunk_cuda(
                 state_only->retire(moe, window, stream);
             } else {
                 const int projection = moe_detail::expert_projection_rows(ctx, moe, M, sub_cap, use_fused, route_pos);
+                const int min_tile = cuda_mmq_prefill_min_rows(ctx);
                 for (int row = 0; row < M;) {
-                    const int rows = M - row >= projection ? projection : std::min(sub_cap, M - row);
+                    const int rem = M - row;
+                    int rows = rem >= projection ? projection : std::min(sub_cap, rem);
+                    if (rows < rem && rem - rows < min_tile && rows > min_tile) {
+                        rows = std::min(sub_cap, std::max(min_tile, (rem / 2) & ~15));
+                    }
                     tile.source_rows = rows > sub_cap ? sub_cap : 0;
                     auto activations = mixed.slice_dim0(row, rows);
                     tile.last = !suffix && row + rows == M;
