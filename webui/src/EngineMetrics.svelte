@@ -65,6 +65,7 @@
       {#if placement && placement.total_experts > 0 && resident != null}
         <h3 class="mt-4">
           {t.expertResidency}
+          {#if row?.gpu_resident_experts != null}<small> · #{row.id} {t.afterPrefill}</small>{/if}
           {#if row?.gpu_resident_experts == null && health.gpu_resident_experts == null} · {t.plannedLabel}{/if}
         </h3>
         <ResidencyMap {t} known total={placement.total_experts} {resident} {tier3} />

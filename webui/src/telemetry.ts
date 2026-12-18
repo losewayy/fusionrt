@@ -31,11 +31,12 @@ export type RequestRow = {
   vram_hit_routes?: number
 }
 
-type Frame = { instance: string; active: RequestRow[]; recent?: RequestRow[] }
+type Frame = { totals?: { prompt: number; cached: number; completed: number; finished: number; generated: number; first_ms?: number; prefill?: number; decode?: number }; instance: string; active: RequestRow[]; recent?: RequestRow[] }
 const sampleLimit = 600
 export type Point = { ms: number; rate: number; partial?: boolean }
 export type Curves = { prefill: Point[]; decode: Point[] }
-export type Feed = Required<Frame> & {
+export type Feed = Frame & {
+  recent: RequestRow[]
   status: 'connecting' | 'online' | 'reconnecting' | 'offline' | 'paused'
   curves: Map<number, Curves>
 }
@@ -73,7 +74,8 @@ export function updateFeed(previous: Feed, frame: Frame): Feed {
       if (prior) curves.set(row.id, prior)
     }
   }
-  return { status: 'online', instance: frame.instance, active: frame.active, recent, curves }
+  const totals = frame.totals ?? (same ? previous.totals : undefined)
+  return { status: 'online', instance: frame.instance, active: frame.active, recent, curves, totals }
 }
 
 export function subscribeTelemetry(receive: (feed: Feed) => void) {
