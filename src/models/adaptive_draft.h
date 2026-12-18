@@ -29,6 +29,35 @@ public:
         accepted_ += (2.f / 9.f) * (static_cast<float>(accepted) - accepted_);
     }
 
+    // Calibrate confidence -> empirical per-position acceptance rate across
+    // 8 confidence buckets. In stochastic mode with block verification, raw
+    // top-1 confidence underestimates actual acceptance; online Beta-prior
+    // EWMA converges smoothly to true per-bucket acceptance while keeping
+    // raw confidence as the cold-start prior.
+    void observe_round(std::span<const float> confidences, int accepted) {
+        observe(accepted);
+        const int n = static_cast<int>(confidences.size());
+        const int checked = std::min(n, std::max(0, accepted) + 1);
+        constexpr float kDecay = 0.98f;
+        for (int i = 0; i < checked; ++i) {
+            const float c = confidences[static_cast<size_t>(i)];
+            if (!(c >= 0.f && c <= 1.f)) continue;
+            const int b = conf_bucket(c);
+            const float hit = (i < accepted) ? 1.f : 0.f;
+            bucket_hits_[b] = bucket_hits_[b] * kDecay + hit;
+            bucket_trials_[b] = bucket_trials_[b] * kDecay + 1.f;
+        }
+    }
+
+    float calibrated_prob(float conf) const {
+        const float clamped = std::clamp(conf, 0.f, 1.f);
+        const int b = conf_bucket(clamped);
+        const float trials = bucket_trials_[b];
+        if (trials <= 0.f) return clamped;
+        constexpr float kPriorWeight = 4.f;
+        return std::clamp((kPriorWeight * clamped + bucket_hits_[b]) / (kPriorWeight + trials), 0.f, 1.f);
+    }
+
     // Time from proposing through the target result, including any overlap.
     // Ignore first use of each shape (capture), then use the median of up to
     // three recent observations so an isolated stall does not price a shape.
@@ -45,38 +74,46 @@ public:
     }
 
     int proposals(std::span<const DraftToken> path, float l1_hit, bool sampling = false) {
-        const int count = choose(path, l1_hit);
-        if (!sampling && enabled_ && l1_hit < 1.f && count >= 3 && bucket(count + 1)) {
+        int selected = choose(path, l1_hit);
+        if (enabled_ && l1_hit < 1.f && selected >= 3 && bucket(selected + 1)) {
             // A high hit rate makes extra CPU transfers cheap, but does not
             // eliminate the work on GPU. Compare measured costs after the first replay.
-            const double full = costs_[(count + 1) / 2].median();
+            const double full = costs_[(selected + 1) / 2].median();
             if (full > 0) {
                 double prefix = 1, useful = 1, best = 0;
-                int selected = count;
-                for (int i = 1; i <= count; ++i) {
-                    const float p = path[i - 1].confidence;
-                    if (!(p >= 0.f && p <= 1.f)) return count;
-                    prefix *= p;
+                int timed = selected;
+                for (int i = 1; i <= selected; ++i) {
+                    const float raw = path[i - 1].confidence;
+                    if (!(raw >= 0.f && raw <= 1.f)) {
+                        timed = selected;
+                        break;
+                    }
+                    prefix *= calibrated_prob(raw);
                     useful += prefix;
                     if (!bucket(i + 1)) continue;
                     const double ms = i == 1 ? pair_ms() : costs_[(i + 1) / 2].median();
                     if (ms > 0 && useful / ms >= best) {
                         best = useful / ms;
-                        selected = i;
+                        timed = i;
                     }
                 }
-                return selected;
+                selected = timed;
             }
         }
         // A sampled path conditions later rows on earlier random draws. Using
-        // its confidence to truncate that same path would bias rejection sampling.
-        if (!sampling || !enabled_ || !(l1_hit < 1.f)) return count;
+        // its confidence to truncate that same path would bias rejection sampling,
+        // so apply both heuristic and measured-cost decisions with a 1-round lag.
+        if (!sampling || !enabled_ || !(l1_hit < 1.f)) return selected;
         const int previous = next_sample_count_;
-        next_sample_count_ = count;
+        next_sample_count_ = selected;
         return std::min(previous, static_cast<int>(path.size()));
     }
 
 private:
+    static int conf_bucket(float conf) {
+        return std::clamp(static_cast<int>(conf * 8.f), 0, 7);
+    }
+
     int choose(std::span<const DraftToken> path, float l1_hit) const {
         const int available = static_cast<int>(path.size());
         if (!enabled_ || available < 2 || available > 7 || !(l1_hit < 1.f)) return available;
@@ -89,9 +126,9 @@ private:
         float prefix = 1.f, useful = 1.f, best = 0.f;
         int count = 1;
         for (int k = 1; k <= available; ++k) {
-            const float p = path[k - 1].confidence;
-            if (!(p >= 0.f && p <= 1.f)) return available;
-            prefix *= p;
+            const float raw = path[k - 1].confidence;
+            if (!(raw >= 0.f && raw <= 1.f)) return available;
+            prefix *= calibrated_prob(raw);
             useful += prefix;
             if (!bucket(k + 1)) continue;
             const float gain = useful / (1.f + marginal * k);
@@ -134,6 +171,8 @@ private:
     bool enabled_;
     int next_sample_count_ = 7;
     float accepted_ = 3.f;
+    std::array<float, 8> bucket_hits_{};
+    std::array<float, 8> bucket_trials_{};
 };
 
 }  // namespace fusionrt

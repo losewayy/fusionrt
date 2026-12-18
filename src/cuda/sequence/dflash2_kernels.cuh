@@ -56,7 +56,8 @@ void dflash2_refresh_shortlist(DFlash2ShortlistCache cache, const int32_t* ids,
     int first, int count, int rank, const uint16_t* pred, const uint16_t* succ, cudaStream_t stream);
 
 // GPU candidate path selector (greedy when meta_dev[3]==0, stochastic when >0).
-// meta_dev[8] = {anchor, pos, ring_start, temp_bits, top_p_bits, draft_top_k, seed_lo, seed_hi}.
+// meta_dev[10] = {anchor, pos, ring_start, temp_bits, top_p_bits, draft_top_k,
+//                 seed_lo, seed_hi, presence_penalty_bits, min_p_bits}.
 // When out_probs != nullptr (stochastic), writes normalized conditional draft probabilities
 // [limit, top_k] aligned with top_ids.
 struct DFlash2Pick {
@@ -67,7 +68,8 @@ void dflash2_candidate_path_f32(
     const int32_t* top_ids, const float* top_vals, const float* projected,
     const uint16_t* pred_bf16, const uint16_t* succ_bf16,
     const int32_t* meta_dev, int limit, int top_k, int rank,
-    DFlash2Pick* picks, float* out_probs, cudaStream_t stream, DFlash2ShortlistCache cache = {});
+    DFlash2Pick* picks, float* out_probs, cudaStream_t stream, DFlash2ShortlistCache cache = {},
+    const uint8_t* presence_mask = nullptr);
 void dflash2_candidate_path_greedy_f32(
     const int32_t* top_ids, const float* top_vals, const float* projected,
     const uint16_t* pred_bf16, const uint16_t* succ_bf16,

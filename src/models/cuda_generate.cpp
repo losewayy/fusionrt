@@ -511,13 +511,13 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             return replayed;
         };
         std::vector<int32_t> input, row_ids, draft_history, verify_topk_ids;
-        std::vector<float> rows, verify_topk_vals;
+        std::vector<float> rows, verify_topk_vals, draft_confs;
         std::vector<Sampler::Distribution> draft_probs;
         auto mtp = native_mtp ? executor_->begin_mtp(ctx, options.spec_p_min > 0.f) :
             CudaExecutor::Request<CudaExecutor::MtpDraft>{nullptr, nullptr};
         const bool partial_offload = std::any_of(weights_->moe_layers().begin(), weights_->moe_layers().end(),
             [](const auto& ml) { return ml.cfg.gpu_resident_experts < ml.cfg.num_experts; });
-        AdaptiveDraft window(options.adaptive_draft.value_or(false) && use_graph &&
+        AdaptiveDraft window(options.adaptive_draft.value_or(stochastic && partial_offload) && use_graph &&
                              !weights_->streams_weights(), partial_offload, provider ? batch_limit - 1 : 0);
         const bool started_adaptive = window.enabled();
         bool prepared_width[9]{};
@@ -646,18 +646,18 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 }
             } else if (provider && limit > 0) {
                 if (profile_verify || window.enabled()) proposal_start = std::chrono::steady_clock::now();
-                // Align draft top_k/top_p truncation with target whenever no completion
-                // presence_penalty shifts target logits away from the unpenalized draft.
-                const bool align_draft_trunc = (options.sampling.presence_penalty == 0.0f);
                 auto path = provider->propose(ctx, input.front(), start, limit, options.sampling.temperature,
                                               draft_rng, pending_fold ? &commit : nullptr,
-                                              align_draft_trunc ? options.sampling.top_k : 0,
-                                              align_draft_trunc ? options.sampling.top_p : 1.0f);
+                                              options.sampling.top_k, options.sampling.top_p,
+                                              options.sampling.min_p, options.sampling.presence_penalty,
+                                              presence_mask.device_ptr());
                 const auto& hits = route_counters.counters;
                 const float hot = hits.total ? static_cast<float>(hits.vram) / static_cast<float>(hits.total) : 0.f;
                 path.resize(window.proposals(path, hot, stochastic));
+                draft_confs.clear();
                 for (auto& token : path) {
                     input.push_back(token.id);
+                    if (window.enabled()) draft_confs.push_back(token.confidence);
                     if (stochastic) draft_probs.push_back(std::move(token.probabilities));
                 }
                 if (profile_verify) {
@@ -929,7 +929,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 running = emit(next_tok);
                 if (!accepted || !running) break;
             }
-            if (window.enabled()) window.observe(accepted_count);
+            if (window.enabled()) window.observe_round(draft_confs, accepted_count);
             // The last emitted token is pending. Only earlier tokens belong to the live KV/SSM prefix.
             const int kept = start_pos + static_cast<int>(tokens.size()) - 1;
             if (retain_rows && retained_rows.data) executor_->retain_verified_logits(ctx, retained_rows, kept - start);

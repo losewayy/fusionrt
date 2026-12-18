@@ -50,7 +50,9 @@ public:
     virtual std::vector<DraftToken> propose(CudaContext&, int32_t anchor, int position,
                                            int limit, float temperature, std::mt19937_64&,
                                            const DraftCommit* pending = nullptr,
-                                           int top_k = 0, float top_p = 1.0f) = 0;
+                                           int top_k = 0, float top_p = 1.0f,
+                                           float min_p = 0.0f, float presence_penalty = 0.0f,
+                                           const uint8_t* presence_mask = nullptr) = 0;
 };
 
 }  // namespace fusionrt

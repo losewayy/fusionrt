@@ -91,7 +91,9 @@ static void test_adaptive_draft() {
         timed.observe_window(4, 10.0);
         timed.observe_window(8, 23.0);
         if (timed.proposals(likely, 0.99f) != 3 || timed.proposals(likely, 0.99f, true) != 7)
-            throw std::runtime_error("Measured throughput should shorten only greedy windows");
+            throw std::runtime_error("Measured throughput must apply immediately to greedy and lag 1 round for stochastic");
+        if (timed.proposals(likely, 0.99f, true) != 3)
+            throw std::runtime_error("Measured throughput must carry over to the following stochastic round");
         timed.observe_window(4, 500.0);
         timed.observe_window(4, 10.0);
         if (timed.proposals(likely, 0.99f) != 3)
@@ -134,6 +136,15 @@ static void test_adaptive_draft() {
     AdaptiveDraft smaller_cap(true, true, 3);
     if (!smaller_cap.enabled())
         throw std::runtime_error("AdaptiveDraft must enable for capacities in [2, 7]");
+    {
+        AdaptiveDraft cal(true, true, 7);
+        std::array<float, 7> low_confs{0.4f, 0.4f, 0.4f, 0.4f, 0.4f, 0.4f, 0.4f};
+        for (auto& token : path) token.confidence = 0.4f;
+        const int before = cal.proposals(path, 0.3f);
+        for (int r = 0; r < 12; ++r) cal.observe_round(low_confs, 7);
+        if (cal.calibrated_prob(0.4f) <= 0.8f || cal.proposals(path, 0.3f) <= before)
+            throw std::runtime_error("Empirical acceptance calibration did not lift pessimistic stochastic confidence");
+    }
 }
 
 void test_sampling_and_benchmark_gates() {

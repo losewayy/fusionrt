@@ -96,7 +96,7 @@ size_t device_storage_bytes(const DFlash2Weights& weights) {
     const int rows = g.width;
     const int d1 = std::max(1, g.width - 1);
     bytes += reserve(static_cast<size_t>(g.hidden) * sizeof(float));                        // mask_embed_
-    bytes += reserve(8 * sizeof(int32_t));                                                  // d_meta_
+    bytes += reserve(10 * sizeof(int32_t));                                                 // d_meta_
     bytes += reserve(static_cast<size_t>(d1) * sizeof(cuda_ops::DFlash2Pick));               // d_picks_
     bytes += reserve(static_cast<size_t>(d1) * g.selector_top_k * sizeof(float));            // d_probs_
     bytes += 4 * reserve(static_cast<size_t>(rows) * g.hidden * sizeof(float));             // x, norm, conv, out
@@ -130,7 +130,8 @@ public:
     void commit(CudaContext&, int position, int rows, std::span<const int32_t> tokens = {}) override;
     std::vector<DraftToken> propose(CudaContext&, int32_t anchor, int position,
                                   int limit, float temperature, std::mt19937_64&, const DraftCommit*,
-                                  int top_k, float top_p) override;
+                                  int top_k, float top_p, float min_p, float presence_penalty,
+                                  const uint8_t* presence_mask) override;
 
 private:
     void release_prefill_observed() noexcept {
@@ -151,7 +152,8 @@ private:
     void finish_proposal_conv(CudaContext&, const DraftProjection&, const Tensor& source,
                               const Tensor& delta, Tensor& residual) const;
     void emit_propose_body(CudaContext& ctx, int limit, bool embed_anchor_on_gpu,
-                           bool gpu_select, bool stochastic_gpu, bool use_shortlist, Tensor& logits) const;
+                           bool gpu_select, bool stochastic_gpu, bool use_shortlist, Tensor& logits,
+                           const uint8_t* presence_mask) const;
     void note_shortlist_tokens(std::span<const int32_t> tokens);
     void flush_shortlist_updates(cudaStream_t stream);
 
@@ -192,6 +194,7 @@ private:
     bool graph_embed_on_gpu_ = false;
     bool graph_shortlist_ = false;
     bool graph_stochastic_ = false;
+    const uint8_t* graph_presence_mask_ = nullptr;
 
     int frontier_ = 0;
     int ring_start_ = 0;
@@ -247,7 +250,7 @@ CudaDFlash2::CudaDFlash2(CudaContext& ctx, DFlash2Weights weights, const CudaMod
     const int rows = g().width;
     const int d1 = std::max(1, g().width - 1);
     mask_embed_ = arena_.alloc_tensor({g().hidden}, DType::F32);
-    d_meta_ = arena_.alloc_tensor({8}, DType::I32);
+    d_meta_ = arena_.alloc_tensor({10}, DType::I32);
     static_assert(sizeof(cuda_ops::DFlash2Pick) == 2 * sizeof(int32_t));
     d_picks_ = arena_.alloc_tensor({d1, 2}, DType::I32);
     d_probs_ = arena_.alloc_tensor({d1, g().selector_top_k}, DType::F32);
@@ -297,7 +300,7 @@ CudaDFlash2::CudaDFlash2(CudaContext& ctx, DFlash2Weights weights, const CudaMod
 
     // One pinned page for both directions (meta, picks, and stochastic top-k probs/ids).
     void* staging = nullptr;
-    constexpr size_t meta_bytes = 8 * sizeof(int32_t);
+    constexpr size_t meta_bytes = 10 * sizeof(int32_t);
     const size_t picks_bytes = d_picks_.nbytes();
     const size_t probs_bytes = d_probs_.nbytes();
     const size_t ids_bytes = d_top_ids_.nbytes();
@@ -593,7 +596,8 @@ void CudaDFlash2::finish_proposal_conv(CudaContext& ctx, const DraftProjection& 
 }
 
 void CudaDFlash2::emit_propose_body(CudaContext& ctx, int limit, bool embed_anchor_on_gpu,
-                                    bool gpu_select, bool stochastic_gpu, bool use_shortlist, Tensor& logits) const {
+                                    bool gpu_select, bool stochastic_gpu, bool use_shortlist, Tensor& logits,
+                                    const uint8_t* presence_mask) const {
     const auto stream = ctx.stream();
     const int rows = g().width, hidden = g().hidden, kv = kv_width();
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(g().head_dim));
@@ -678,7 +682,8 @@ void CudaDFlash2::emit_propose_body(CudaContext& ctx, int limit, bool embed_anch
             d_top_ids_.ptr<int32_t>(), d_top_vals_.ptr<float>(), d_projected_.ptr<float>(),
             pred_dev_, succ_dev_, d_meta_.ptr<int32_t>(), limit, g().selector_top_k, g().selector_rank,
             d_picks_.ptr<cuda_ops::DFlash2Pick>(), stochastic_gpu ? d_probs_.ptr<float>() : nullptr,
-            stream, use_shortlist ? shortlist_cache_ : cuda_ops::DFlash2ShortlistCache{});
+            stream, use_shortlist ? shortlist_cache_ : cuda_ops::DFlash2ShortlistCache{},
+            stochastic_gpu ? presence_mask : nullptr);
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
             h_picks_, d_picks_.ptr(), static_cast<size_t>(limit) * sizeof(cuda_ops::DFlash2Pick),
             cudaMemcpyDeviceToHost, stream));
@@ -694,7 +699,8 @@ void CudaDFlash2::emit_propose_body(CudaContext& ctx, int limit, bool embed_anch
 
 std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, int position, int limit,
                                            float temperature, std::mt19937_64& rng, const DraftCommit* pending,
-                                           int top_k, float top_p) {
+                                           int top_k, float top_p, float min_p, float presence_penalty,
+                                           const uint8_t* presence_mask) {
     if (position != frontier_ || limit < 1 || limit >= g().width || anchor < 0 || anchor >= g().vocab)
         throw std::invalid_argument("Invalid DFlash 2 proposal frontier, width, or anchor");
     auto rewind = ctx.scratch_arena().scoped_rewind();
@@ -725,14 +731,20 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
             flush_shortlist_updates(stream);
         }
         const float eff_temp = stochastic_gpu ? temperature : 0.0f;
+        const float eff_presence = (stochastic_gpu && presence_mask) ? presence_penalty : 0.0f;
+        const float eff_min_p = stochastic_gpu ? min_p : 0.0f;
+        const uint8_t* eff_mask = (eff_presence != 0.0f) ? presence_mask : nullptr;
         const uint64_t round_seed = stochastic_gpu ? rng() : 0ULL;
-        int32_t temp_bits = 0, top_p_bits = 0;
+        int32_t temp_bits = 0, top_p_bits = 0, pres_bits = 0, min_p_bits = 0;
         std::memcpy(&temp_bits, &eff_temp, sizeof(int32_t));
         std::memcpy(&top_p_bits, &top_p, sizeof(int32_t));
-        const int32_t meta_vals[8] = {
+        std::memcpy(&pres_bits, &eff_presence, sizeof(int32_t));
+        std::memcpy(&min_p_bits, &eff_min_p, sizeof(int32_t));
+        const int32_t meta_vals[10] = {
             anchor, position, ring_start_, temp_bits, top_p_bits, top_k,
             static_cast<int32_t>(static_cast<uint32_t>(round_seed & 0xffffffffULL)),
-            static_cast<int32_t>(static_cast<uint32_t>(round_seed >> 32))
+            static_cast<int32_t>(static_cast<uint32_t>(round_seed >> 32)),
+            pres_bits, min_p_bits
         };
         if (h_meta_) {
             std::memcpy(h_meta_, meta_vals, sizeof(meta_vals));
@@ -755,17 +767,19 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
                 graph_logits_ == logits.ptr() &&
                 graph_embed_on_gpu_ == embed_anchor_on_gpu &&
                 graph_shortlist_ == use_shortlist &&
-                graph_stochastic_ == stochastic_gpu;
+                graph_stochastic_ == stochastic_gpu &&
+                graph_presence_mask_ == eff_mask;
             if (!key_match) {
                 propose_graph_.reset();
                 try {
                     propose_graph_.capture(stream, [&]() {
-                        emit_propose_body(ctx, capacity, embed_anchor_on_gpu, true, stochastic_gpu, use_shortlist, logits);
+                        emit_propose_body(ctx, capacity, embed_anchor_on_gpu, true, stochastic_gpu, use_shortlist, logits, eff_mask);
                     });
                     graph_logits_ = logits.ptr();
                     graph_embed_on_gpu_ = embed_anchor_on_gpu;
                     graph_shortlist_ = use_shortlist;
                     graph_stochastic_ = stochastic_gpu;
+                    graph_presence_mask_ = eff_mask;
                 } catch (const std::exception& e) {
                     propose_graph_.reset();
                     graph_failed_ = true;
@@ -777,7 +791,7 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
         if (gpu_select && propose_graph_.valid()) {
             run_draft_graph(ctx, propose_graph_, observed_, observed_rows_ == 0 ? pending : nullptr);
         } else {
-            emit_propose_body(ctx, capacity, embed_anchor_on_gpu, gpu_select, stochastic_gpu, use_shortlist, logits);
+            emit_propose_body(ctx, capacity, embed_anchor_on_gpu, gpu_select, stochastic_gpu, use_shortlist, logits, eff_mask);
             if (gpu_select) FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
         }
         if (gpu_select) {

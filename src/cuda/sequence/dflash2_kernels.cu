@@ -526,10 +526,12 @@ k_dflash2_candidate_path(
     int limit, int top_k, int rank,
     DFlash2Pick* __restrict__ picks,
     float* __restrict__ out_probs,
-    const int32_t* __restrict__ column) {
+    const int32_t* __restrict__ column,
+    const uint8_t* __restrict__ presence_mask) {
     pdl_wait();
     __shared__ float s_scores[64];
     __shared__ int32_t s_prev;
+    __shared__ int32_t s_picked[16];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -540,6 +542,8 @@ k_dflash2_candidate_path(
 
     float temperature = 0.0f;
     float top_p = 1.0f;
+    float presence_penalty = 0.0f;
+    float min_p = 0.0f;
     int draft_top_k = 0;
     uint64_t seed = 0;
     if constexpr (Stochastic) {
@@ -548,6 +552,8 @@ k_dflash2_candidate_path(
         draft_top_k = meta_dev[5];
         seed = (static_cast<uint64_t>(static_cast<uint32_t>(meta_dev[7])) << 32) |
                static_cast<uint64_t>(static_cast<uint32_t>(meta_dev[6]));
+        presence_penalty = __uint_as_float(static_cast<unsigned>(meta_dev[8]));
+        min_p = __uint_as_float(static_cast<unsigned>(meta_dev[9]));
     }
 
     for (int p = 0; p < limit; ++p) {
@@ -571,7 +577,20 @@ k_dflash2_candidate_path(
                 dot = warp_sum(dot);
             }
             if (lane == 0) {
-                s_scores[k] = (cand >= 0) ? (dot + row_vals[k]) : -INFINITY;
+                float sc = (cand >= 0) ? (dot + row_vals[k]) : -INFINITY;
+                if constexpr (Stochastic) {
+                    if (cand >= 0 && presence_penalty != 0.0f) {
+                        bool present = presence_mask && presence_mask[cand] != 0;
+                        if (!present) {
+                            const int n_prev = p < 16 ? p : 16;
+                            for (int prev_p = 0; prev_p < n_prev; ++prev_p) {
+                                if (s_picked[prev_p] == cand) { present = true; break; }
+                            }
+                        }
+                        if (present) sc -= presence_penalty;
+                    }
+                }
+                s_scores[k] = sc;
             }
         }
         __syncthreads();
@@ -619,13 +638,13 @@ k_dflash2_candidate_path(
                 }
                 int kept = active;
                 double retained = total;
-                if (top_p > 0.0f && top_p < 1.0f && total > 0.0) {
-                    const double cutoff = total * static_cast<double>(top_p);
+                if (((top_p > 0.0f && top_p < 1.0f) || min_p > 0.0f) && total > 0.0) {
+                    const double cutoff = (top_p > 0.0f && top_p < 1.0f) ? (total * static_cast<double>(top_p)) : total;
                     kept = 0;
                     retained = 0.0;
                     do {
                         retained += static_cast<double>(w[kept++]);
-                    } while (kept < active && retained < cutoff);
+                    } while (kept < active && retained < cutoff && w[kept] >= min_p);
                 }
                 float* row_probs = out_probs + static_cast<size_t>(p) * top_k;
                 for (int k = 0; k < top_k; ++k) row_probs[k] = 0.0f;
@@ -645,6 +664,7 @@ k_dflash2_candidate_path(
                 const int32_t picked = row_ids[ord[chosen_i]];
                 const float top1_conf = kept > 0 ? row_probs[ord[0]] : 1.0f;
                 picks[p] = {picked, top1_conf};
+                if (p < 16) s_picked[p] = picked;
                 s_prev = picked;
             }
         }
@@ -754,7 +774,8 @@ void dflash2_candidate_path_f32(
     const int32_t* top_ids, const float* top_vals, const float* projected,
     const uint16_t* pred_bf16, const uint16_t* succ_bf16,
     const int32_t* meta_dev, int limit, int top_k, int rank,
-    DFlash2Pick* picks, float* out_probs, cudaStream_t stream, DFlash2ShortlistCache cache) {
+    DFlash2Pick* picks, float* out_probs, cudaStream_t stream, DFlash2ShortlistCache cache,
+    const uint8_t* presence_mask) {
     if (limit <= 0 || top_k <= 0 || top_k > 64 || rank <= 0)
         throw std::invalid_argument("Invalid dflash2_candidate_path_f32 dimensions");
     const uint16_t* pred_ptr = cache.column ? static_cast<const uint16_t*>(cache.pred) : pred_bf16;
@@ -763,11 +784,11 @@ void dflash2_candidate_path_f32(
     if (out_probs) {
         launch_pdl(k_dflash2_candidate_path<true>, dim3(1), dim3(256), 0, stream,
                    top_ids, top_vals, projected, pred_ptr, succ_ptr,
-                   meta_dev, limit, top_k, rank, picks, out_probs, col_ptr);
+                   meta_dev, limit, top_k, rank, picks, out_probs, col_ptr, presence_mask);
     } else {
         launch_pdl(k_dflash2_candidate_path<false>, dim3(1), dim3(256), 0, stream,
                    top_ids, top_vals, projected, pred_ptr, succ_ptr,
-                   meta_dev, limit, top_k, rank, picks, nullptr, col_ptr);
+                   meta_dev, limit, top_k, rank, picks, nullptr, col_ptr, nullptr);
     }
     FUSIONRT_CUDA_CHECK(cudaGetLastError());
 }
