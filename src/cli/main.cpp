@@ -80,7 +80,7 @@ void print_usage(std::string_view command = {}) {
                              "  [--spec-corpus FILE-OR-DIR ...] (run, serve, bench-real; defaults to --spec-ngram 7)\n"
                              "  Native MTP is opt-in. CUDA --fit, CUDA Graph, CPU affinity and companion --mmproj can be selected automatically.\n";
     if (command.empty()) std::cout << "fusionrt " << FUSIONRT_VERSION
-        << "\nUsage: fusionrt <info|run|chat|serve|inspect|bench-model|bench|bench-real|eval-ppl> [options]\n"
+        << "\nUsage: fusionrt <info|run|chat|serve|inspect|bench-model|bench|bench-real|eval-ppl|eval-logits> [options]\n"
         << "Use fusionrt <command> --help for details. generate is an alias for run.\n";
     if (show("run")) std::cout << "fusionrt run [--model PATH] [--arch dense|hybrid|moe] [--dtype f32|f16|bf16|q4|q8]\n"
         << "  [--ubatch N (CUDA prefill chunk limit)]\n"
@@ -116,6 +116,10 @@ void print_usage(std::string_view command = {}) {
         << "  [--graph|--no-graph] [--unfused]\n"
         << "  [--spec-mtp [--draft-tokens N|auto] [--spec-p-min N]]\n"
         << placement << "  Evaluate teacher-forced token perplexity over up to N tokens (CUDA).\n";
+    if (show("eval-logits")) std::cout << "fusionrt eval-logits --model PATH (--token-ids CSV | --prompt TEXT) [--output FILE]\n"
+        << "  [--backend cuda|vulkan] [--vk-device N] [--mode both|step|prefill] [--max-seq N]\n"
+        << "  [--graph|--no-graph] [--unfused] [--trace-layers FILE]\n"
+        << placement << vulkan << "  Dump raw FP32 logits and prefill/step/KV-reuse parity JSON for verification.\n";
     if (command == "info") std::cout << "fusionrt info\n";
 }
 
@@ -1837,6 +1841,272 @@ int cmd_eval_ppl(int argc, char** argv) {
 #endif
 }
 
+struct LogitDiffStats {
+    double max_abs = 0.0;
+    double rel_l2 = 0.0;
+    double cos = 1.0;
+    int32_t argmax_a = -1;
+    int32_t argmax_b = -1;
+};
+
+LogitDiffStats compare_logit_rows(const std::vector<float>& a, const std::vector<float>& b) {
+    LogitDiffStats s;
+    const size_t n = std::min(a.size(), b.size());
+    if (n == 0) return s;
+    double diff_sq = 0.0, a_sq = 0.0, b_sq = 0.0, dot = 0.0;
+    float best_a = -std::numeric_limits<float>::infinity();
+    float best_b = -std::numeric_limits<float>::infinity();
+    for (size_t i = 0; i < n; ++i) {
+        const double va = static_cast<double>(a[i]);
+        const double vb = static_cast<double>(b[i]);
+        const double d = std::abs(va - vb);
+        if (d > s.max_abs) s.max_abs = d;
+        diff_sq += d * d;
+        a_sq += va * va;
+        b_sq += vb * vb;
+        dot += va * vb;
+        if (a[i] > best_a) { best_a = a[i]; s.argmax_a = static_cast<int32_t>(i); }
+        if (b[i] > best_b) { best_b = b[i]; s.argmax_b = static_cast<int32_t>(i); }
+    }
+    s.rel_l2 = std::sqrt(diff_sq) / std::max(std::sqrt(a_sq), 1e-12);
+    s.cos = (a_sq > 0.0 && b_sq > 0.0) ? (dot / (std::sqrt(a_sq) * std::sqrt(b_sq))) : 0.0;
+    return s;
+}
+
+std::vector<int32_t> parse_token_id_csv(std::string_view csv) {
+    std::vector<int32_t> ids;
+    size_t pos = 0;
+    while (pos < csv.size()) {
+        size_t comma = csv.find(',', pos);
+        if (comma == std::string_view::npos) comma = csv.size();
+        auto part = csv.substr(pos, comma - pos);
+        while (!part.empty() && std::isspace(static_cast<unsigned char>(part.front()))) part.remove_prefix(1);
+        while (!part.empty() && std::isspace(static_cast<unsigned char>(part.back()))) part.remove_suffix(1);
+        if (!part.empty()) {
+            const int val = parse_integer("--token-ids", part);
+            if (val < 0) throw std::invalid_argument("Expected non-negative token ID in --token-ids");
+            ids.push_back(static_cast<int32_t>(val));
+        }
+        pos = comma + 1;
+    }
+    if (ids.empty()) throw std::invalid_argument("--token-ids requires at least one integer token ID");
+    return ids;
+}
+
+void write_logits_binary(const std::string& path, int32_t rows, int32_t vocab, const std::vector<float>& data) {
+    std::ofstream out(utf8_path(path), std::ios::binary);
+    if (!out) throw std::runtime_error("Cannot open --output file for writing: " + path);
+    const char magic[4] = {'F', 'R', 'L', 'G'};
+    out.write(magic, 4);
+    out.write(reinterpret_cast<const char*>(&rows), sizeof(rows));
+    out.write(reinterpret_cast<const char*>(&vocab), sizeof(vocab));
+    out.write(reinterpret_cast<const char*>(data.data()),
+              static_cast<std::streamsize>(data.size() * sizeof(float)));
+    if (!out) throw std::runtime_error("Failed writing logits binary: " + path);
+}
+
+int cmd_eval_logits(int argc, char** argv) {
+    std::string path, prompt, token_ids_csv, output_path, layer_trace;
+    std::string mode = "both";
+#if defined(FUSIONRT_ENABLE_VULKAN) && !defined(FUSIONRT_ENABLE_CUDA)
+    std::string backend = "vulkan";
+#else
+    std::string backend = "cuda";
+#endif
+    int vk_dev = 0, max_seq = 0;
+    bool use_fused = true;
+    bool elastic_vram = true;
+    std::optional<DType> kv_dtype;
+    std::optional<bool> graph_option;
+    ProfileSelection profile;
+    CudaPlacementOptions placement;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (placement.parse_flag(a)) continue;
+        if (a == "--no-profile") profile.disabled = true;
+        else if (a == "--graph" || a == "--no-graph") graph_option = a == "--graph";
+        else if (a == "--unfused") use_fused = false;
+        else if (a == "--elastic-vram") elastic_vram = true;
+        else if (a == "--no-elastic-vram") elastic_vram = false;
+        else if (a == "--model" && i + 1 < argc) path = argv[++i];
+        else if (a == "--backend" && i + 1 < argc) backend = argv[++i];
+        else if (a == "--vk-device" && i + 1 < argc) vk_dev = parse_integer(a, argv[++i]);
+        else if (a == "--token-ids" && i + 1 < argc) token_ids_csv = argv[++i];
+        else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
+        else if (a == "--mode" && i + 1 < argc) mode = argv[++i];
+        else if (a == "--output" && i + 1 < argc) output_path = argv[++i];
+        else if (a == "--trace-layers" && i + 1 < argc) layer_trace = argv[++i];
+        else if (a == "--max-seq" && i + 1 < argc) max_seq = parse_integer(a, argv[++i]);
+        else if (a == "--profile" && i + 1 < argc) profile.path = argv[++i];
+        else if ((a == "--kv-type" || a == "--kv-dtype") && i + 1 < argc) kv_dtype = parse_kv_type(argv[++i]);
+        else if (i + 1 < argc && placement.parse(a, argv[i + 1])) ++i;
+        else throw std::invalid_argument("Unknown or incomplete eval-logits option: " + a);
+    }
+    if (path.empty()) throw std::invalid_argument("eval-logits requires --model");
+    if (token_ids_csv.empty() && prompt.empty())
+        throw std::invalid_argument("eval-logits requires --token-ids or --prompt");
+    if (mode != "both" && mode != "step" && mode != "prefill")
+        throw std::invalid_argument("Expected --mode both|step|prefill");
+
+    std::vector<int32_t> tokens;
+    if (!token_ids_csv.empty()) {
+        tokens = parse_token_id_csv(token_ids_csv);
+    } else {
+        BpeTokenizer tok;
+        load_tokenizer(tok, path);
+        tokens = tok.encode(prompt, true);
+        if (tokens.empty()) throw std::invalid_argument("eval-logits prompt tokenized to 0 tokens");
+    }
+    const int context = max_seq > 0 ? max_seq : std::max(128, static_cast<int>(tokens.size()) + 16);
+
+    const auto emit_result = [&](const HybridModelConfig& cfg, std::string_view kv_dt_name, bool used_graph,
+                                 const std::vector<std::vector<float>>& step_rows,
+                                 const std::vector<float>& prefill_last,
+                                 const std::vector<float>& reuse_last) {
+        const int32_t vocab = cfg.vocab_size;
+        if (!output_path.empty()) {
+            std::vector<float> flat;
+            int32_t num_rows = 0;
+            if (!step_rows.empty()) {
+                num_rows = static_cast<int32_t>(step_rows.size());
+                flat.reserve(static_cast<size_t>(num_rows) * static_cast<size_t>(vocab));
+                for (const auto& r : step_rows) flat.insert(flat.end(), r.begin(), r.end());
+            } else if (!prefill_last.empty()) {
+                num_rows = 1;
+                flat = prefill_last;
+            }
+            write_logits_binary(output_path, num_rows, vocab, flat);
+        }
+        JsonObject out;
+        out["backend"] = backend;
+        out["arch"] = cfg.arch;
+        out["model_arch"] = cfg.model_architecture;
+        out["vocab_size"] = cfg.vocab_size;
+        out["num_layers"] = cfg.num_layers;
+        out["hidden_size"] = cfg.dense.hidden_size;
+        out["weight_dtype"] = std::string(dtype_name(cfg.dense.weight_dtype));
+        out["kv_dtype"] = std::string(kv_dt_name);
+        out["graph"] = used_graph;
+        out["fused"] = use_fused;
+        out["mode"] = mode;
+        JsonArray tok_arr;
+        for (int32_t id : tokens) tok_arr.push_back(static_cast<int64_t>(id));
+        out["tokens"] = std::move(tok_arr);
+        if (!step_rows.empty()) {
+            JsonArray argmax_arr;
+            for (const auto& r : step_rows) {
+                const auto it = std::max_element(r.begin(), r.end());
+                argmax_arr.push_back(static_cast<int64_t>(it - r.begin()));
+            }
+            out["step_argmax"] = std::move(argmax_arr);
+            out["step_rows"] = static_cast<int64_t>(step_rows.size());
+        }
+        if (!prefill_last.empty()) {
+            const auto it = std::max_element(prefill_last.begin(), prefill_last.end());
+            out["prefill_argmax"] = static_cast<int64_t>(it - prefill_last.begin());
+            if (!step_rows.empty()) {
+                const auto d = compare_logit_rows(step_rows.back(), prefill_last);
+                out["prefill_vs_step_max_abs"] = d.max_abs;
+                out["prefill_vs_step_rel_l2"] = d.rel_l2;
+                out["prefill_vs_step_cos"] = d.cos;
+            }
+        }
+        if (!reuse_last.empty() && !step_rows.empty()) {
+            const auto d = compare_logit_rows(step_rows.back(), reuse_last);
+            out["kv_reuse_argmax"] = static_cast<int64_t>(d.argmax_b);
+            out["kv_reuse_max_abs"] = d.max_abs;
+            out["kv_reuse_rel_l2"] = d.rel_l2;
+            out["kv_reuse_cos"] = d.cos;
+        }
+        if (!output_path.empty()) out["output"] = output_path;
+        std::cout << JsonValue(std::move(out)).dump(0) << '\n';
+    };
+
+    if (backend == "cuda") {
+#ifndef FUSIONRT_ENABLE_CUDA
+        throw std::runtime_error("CUDA backend was not enabled in this build");
+#else
+        profile.discover(argv[0]);
+        CudaContext ctx(0, 0, std::min<size_t>(cuda_prefill_scratch_mib(0), 128));
+        ctx.set_kv_dtype(kv_dtype);
+        FusionModel model(placement.configure());
+        placement.apply(ctx, model);
+        configure_cuda_model_profile(ctx, model, profile, elastic_vram, graph_option);
+        load_cuda_model(ctx, model, path, context);
+        const bool use_graph = graph_option.value_or(false);
+        std::vector<std::vector<float>> step_rows;
+        std::vector<float> prefill_last, reuse_last;
+        if (mode == "step" || mode == "both") {
+            model.reset_kv_and_state(ctx);
+            step_rows.reserve(tokens.size());
+            for (size_t i = 0; i < tokens.size(); ++i) {
+                step_rows.push_back(model.forward_token_cuda(ctx, tokens[i], static_cast<int>(i), use_fused, use_graph));
+            }
+        }
+        if (mode == "prefill" || mode == "both") {
+            model.reset_kv_and_state(ctx);
+            if (!layer_trace.empty()) {
+                LayerTrace trace;
+                int prefilled = 0;
+                prefill_last = model.prefill_cached_cuda(ctx, tokens, use_fused, &prefilled, &trace);
+                trace.write(layer_trace, model_filename(path));
+            } else {
+                prefill_last = model.forward_prefill_cuda(ctx, tokens, 0, use_fused);
+            }
+        }
+        if (mode == "both" && tokens.size() >= 2) {
+            const size_t split = std::max<size_t>(1, tokens.size() / 2);
+            model.reset_kv_and_state(ctx);
+            std::vector<int32_t> prefix(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(split));
+            (void)model.forward_prefill_cuda(ctx, prefix, 0, use_fused);
+            for (size_t i = split; i < tokens.size(); ++i) {
+                reuse_last = model.forward_token_cuda(ctx, tokens[i], static_cast<int>(i), use_fused, use_graph);
+            }
+        }
+        emit_result(model.config(), dtype_name(model.cuda_kv_dtype()), use_graph, step_rows, prefill_last, reuse_last);
+        return 0;
+#endif
+    } else if (backend == "vulkan") {
+#ifndef FUSIONRT_ENABLE_VULKAN
+        throw std::runtime_error("Vulkan backend was not enabled in this build");
+#else
+        if (vk_dev < 0) throw std::invalid_argument("Expected --vk-device >= 0");
+        VkContext ctx(static_cast<uint32_t>(vk_dev), 0, 0);
+        ctx.set_kv_dtype(kv_dtype);
+        ctx.set_device_profile(profile.load(elastic_vram, ctx.device_identity()));
+        FusionModel model(placement.configure());
+        model.set_moe_gpu_experts(ctx, placement.experts);
+        load_vulkan_model(ctx, model, path, context);
+        std::vector<std::vector<float>> step_rows;
+        std::vector<float> prefill_last, reuse_last;
+        if (mode == "step" || mode == "both") {
+            model.reset_kv_and_state_vulkan(ctx);
+            step_rows.reserve(tokens.size());
+            for (size_t i = 0; i < tokens.size(); ++i) {
+                step_rows.push_back(model.forward_token_vulkan(ctx, tokens[i], static_cast<int>(i)));
+            }
+        }
+        if (mode == "prefill" || mode == "both") {
+            model.reset_kv_and_state_vulkan(ctx);
+            prefill_last = model.forward_prefill_vulkan(ctx, tokens, 0);
+        }
+        if (mode == "both" && tokens.size() >= 2) {
+            const size_t split = std::max<size_t>(1, tokens.size() / 2);
+            model.reset_kv_and_state_vulkan(ctx);
+            std::vector<int32_t> prefix(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(split));
+            (void)model.forward_prefill_vulkan(ctx, prefix, 0);
+            for (size_t i = split; i < tokens.size(); ++i) {
+                reuse_last = model.forward_token_vulkan(ctx, tokens[i], static_cast<int>(i));
+            }
+        }
+        emit_result(model.config(), kv_dtype ? dtype_name(*kv_dtype) : "auto", false, step_rows, prefill_last, reuse_last);
+        return 0;
+#endif
+    } else {
+        throw std::invalid_argument("Unknown --backend: " + backend);
+    }
+}
+
 int cmd_run(int argc, char** argv) {
     std::string arch = "hybrid";
     std::string dtype_s = "f32";
@@ -2377,6 +2647,7 @@ int main(int argc, char** argv) {
         if (cmd == "bench-model") return cmd_bench_model(argc, argv);
         if (cmd == "bench-real") return cmd_bench_real(argc, argv);
         if (cmd == "eval-ppl") return cmd_eval_ppl(argc, argv);
+        if (cmd == "eval-logits") return cmd_eval_logits(argc, argv);
         if (cmd == "bench") {
             std::string suite = "all";
             std::string output = "bench_report.v1.json";

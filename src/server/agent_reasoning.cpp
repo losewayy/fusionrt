@@ -242,6 +242,13 @@ SamplingResolution apply_sampling_defaults(SamplingParams& s, const JsonObject& 
         if (model.presence_penalty) resolved.presence_penalty = model.presence_penalty;
         if (model.repeat_penalty) resolved.repeat_penalty = model.repeat_penalty;
         if (model.repeat_last_n) resolved.repeat_last_n = model.repeat_last_n;
+        if (!resolved.temperature && (!is_synthetic_arch(arch) || model.top_p || model.top_k || model.min_p ||
+                                      (model.do_sample.has_value() && *model.do_sample))) {
+            // Partial metadata on an unknown model (e.g. top_p or do_sample=true without temperature):
+            // avoid silently collapsing to greedy temperature=0.0.
+            resolved.temperature = (model.do_sample.has_value() && *model.do_sample)
+                ? 1.0f : (thinking ? 0.6f : 0.7f);
+        }
         source = model.has_any_sampling() ? "model_metadata" : "family_preset";
     } else if (!is_synthetic_arch(arch)) {
         // Real model without sampling metadata or known family: avoid silent greedy collapse.

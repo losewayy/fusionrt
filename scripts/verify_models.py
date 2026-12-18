@@ -1,0 +1,1509 @@
+#!/usr/bin/env python3
+"""Lightweight differential math verifier for FusionRT against official Hugging Face Transformers.
+
+Builds deterministic tiny full-architecture models AND real-dimension few-layer models
+directly from official `transformers` model classes, exports the exact same weights to
+GGUF v3 and/or Safetensors, runs `fusionrt eval-logits` across CUDA (eager / Graph /
+unfused / quantized KV / MoE offload) and Vulkan, and compares full float32 logits,
+probability distributions (KL divergence, cosine, rel L2, max abs, top-1/top-5),
+prefill-vs-step parity, and KV prefix reuse parity.
+
+Temporary model files live in a TemporaryDirectory and are deleted automatically.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+import torch
+from safetensors.torch import save_file as save_safetensors
+
+# Ensure official HF Transformers uses its pure-PyTorch reference ops on CPU (no Triton GPU-only hooks)
+sys.modules.setdefault("fla", None)  # type: ignore[arg-type]
+sys.modules.setdefault("causal_conv1d", None)  # type: ignore[arg-type]
+import transformers as tf
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python GGUF v3 writer (F32, F16, BF16, Q8_0, Q4_0) + exact dequantizer
+# ---------------------------------------------------------------------------
+
+GGUF_TYPE_UINT32 = 4
+GGUF_TYPE_INT32 = 5
+GGUF_TYPE_FLOAT32 = 6
+GGUF_TYPE_BOOL = 7
+GGUF_TYPE_STRING = 8
+GGUF_TYPE_ARRAY = 9
+
+GGML_TYPE_F32 = 0
+GGML_TYPE_F16 = 1
+GGML_TYPE_Q4_0 = 2
+GGML_TYPE_Q8_0 = 8
+GGML_TYPE_BF16 = 30
+
+
+def _gguf_str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack("<Q", len(b)) + b
+
+
+def _gguf_kv(k: str, v: Any) -> bytes:
+    out = _gguf_str(k)
+    if isinstance(v, bool):
+        return out + struct.pack("<IB", GGUF_TYPE_BOOL, 1 if v else 0)
+    if isinstance(v, int):
+        if v < 0:
+            return out + struct.pack("<Ii", GGUF_TYPE_INT32, v)
+        return out + struct.pack("<II", GGUF_TYPE_UINT32, v)
+    if isinstance(v, float):
+        return out + struct.pack("<If", GGUF_TYPE_FLOAT32, v)
+    if isinstance(v, str):
+        return out + struct.pack("<I", GGUF_TYPE_STRING) + _gguf_str(v)
+    if isinstance(v, (list, tuple)):
+        if not v:
+            return out + struct.pack("<IIQ", GGUF_TYPE_ARRAY, GGUF_TYPE_INT32, 0)
+        first = v[0]
+        if isinstance(first, bool):
+            elem_t, body = GGUF_TYPE_BOOL, b"".join(struct.pack("<B", 1 if x else 0) for x in v)
+        elif isinstance(first, int):
+            if any(x < 0 for x in v):
+                elem_t, body = GGUF_TYPE_INT32, b"".join(struct.pack("<i", int(x)) for x in v)
+            else:
+                elem_t, body = GGUF_TYPE_UINT32, b"".join(struct.pack("<I", int(x)) for x in v)
+        elif isinstance(first, float):
+            elem_t, body = GGUF_TYPE_FLOAT32, b"".join(struct.pack("<f", float(x)) for x in v)
+        elif isinstance(first, str):
+            elem_t, body = GGUF_TYPE_STRING, b"".join(_gguf_str(x) for x in v)
+        else:
+            raise TypeError(f"Unsupported GGUF array element type for {k}: {type(first)}")
+        return out + struct.pack("<IIQ", GGUF_TYPE_ARRAY, elem_t, len(v)) + body
+    raise TypeError(f"Unsupported GGUF metadata type for {k}: {type(v)}")
+
+
+def quantize_q8_0(arr: np.ndarray) -> tuple[bytes, np.ndarray]:
+    """Quantize float32 array (last dim % 32 == 0) to GGML Q8_0; return (raw_bytes, dequant_f32)."""
+    f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    shape = f32.shape
+    assert shape[-1] % 32 == 0, f"Q8_0 requires cols % 32 == 0, got {shape}"
+    blocks = f32.reshape(-1, 32)
+    amax = np.max(np.abs(blocks), axis=1, keepdims=True)
+    d_f32 = amax / 127.0
+    d_f16 = d_f32.astype(np.float16)
+    d = d_f16.astype(np.float32)
+    inv_d = np.where(d > 0.0, 1.0 / d, 0.0)
+    qs = np.clip(np.rint(blocks * inv_d), -127, 127).astype(np.int8)
+    # Pack 2-byte fp16 scale + 32 int8 bytes per block
+    n_blocks = blocks.shape[0]
+    buf = np.empty((n_blocks, 34), dtype=np.uint8)
+    buf[:, :2] = d_f16.view(np.uint8).reshape(n_blocks, 2)
+    buf[:, 2:] = qs.view(np.uint8)
+    dequant = (qs.astype(np.float32) * d).reshape(shape)
+    return buf.tobytes(), dequant
+
+
+def quantize_q4_0(arr: np.ndarray) -> tuple[bytes, np.ndarray]:
+    """Quantize float32 array (last dim % 32 == 0) to GGML Q4_0; return (raw_bytes, dequant_f32)."""
+    f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    shape = f32.shape
+    assert shape[-1] % 32 == 0, f"Q4_0 requires cols % 32 == 0, got {shape}"
+    blocks = f32.reshape(-1, 32)
+    # GGML Q4_0 chooses signed max abs element so scale = max_elem / -8
+    idx = np.argmax(np.abs(blocks), axis=1)
+    max_signed = blocks[np.arange(blocks.shape[0]), idx][:, None]
+    d_f16 = (max_signed / -8.0).astype(np.float16)
+    d = d_f16.astype(np.float32)
+    inv_d = np.where(d != 0.0, 1.0 / d, 0.0)
+    q = np.clip(np.trunc(blocks * inv_d + 8.5), 0, 15).astype(np.uint8)
+    lo = q[:, :16]
+    hi = q[:, 16:]
+    packed = lo | (hi << 4)
+    n_blocks = blocks.shape[0]
+    buf = np.empty((n_blocks, 18), dtype=np.uint8)
+    buf[:, :2] = d_f16.view(np.uint8).reshape(n_blocks, 2)
+    buf[:, 2:] = packed
+    dequant_q = np.concatenate([lo.astype(np.float32) - 8.0, hi.astype(np.float32) - 8.0], axis=1)
+    dequant = (dequant_q * d).reshape(shape)
+    return buf.tobytes(), dequant
+
+
+def encode_gguf_tensor(arr: np.ndarray, dtype: str) -> tuple[int, bytes, np.ndarray]:
+    f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    if dtype == "F32":
+        return GGML_TYPE_F32, f32.tobytes(), f32
+    if dtype == "F16":
+        f16 = f32.astype(np.float16)
+        return GGML_TYPE_F16, f16.tobytes(), f16.astype(np.float32)
+    if dtype == "BF16":
+        t = torch.from_numpy(f32).to(torch.bfloat16)
+        return GGML_TYPE_BF16, t.view(torch.uint16).numpy().tobytes(), t.to(torch.float32).numpy()
+    if dtype == "Q8_0":
+        raw, dq = quantize_q8_0(f32)
+        return GGML_TYPE_Q8_0, raw, dq
+    if dtype == "Q4_0":
+        raw, dq = quantize_q4_0(f32)
+        return GGML_TYPE_Q4_0, raw, dq
+    raise ValueError(f"Unsupported GGUF dtype: {dtype}")
+
+
+def write_gguf_v3(
+    path: Path,
+    metadata: dict[str, Any],
+    tensors: list[tuple[str, np.ndarray, str]],
+) -> dict[str, np.ndarray]:
+    """Write GGUF v3 file; returns dict of dequantized float32 tensors for reference comparison."""
+    align = 32
+    kv_bytes = b"".join(_gguf_kv(k, v) for k, v in metadata.items())
+    encoded: list[tuple[str, tuple[int, ...], int, bytes]] = []
+    dequant_map: dict[str, np.ndarray] = {}
+    for name, arr, dt in tensors:
+        ggml_t, payload, dq = encode_gguf_tensor(arr, dt)
+        encoded.append((name, tuple(arr.shape), ggml_t, payload))
+        dequant_map[name] = dq
+
+    offset = 0
+    tinfo = bytearray()
+    for name, shape, ggml_t, payload in encoded:
+        # GGUF stores dims reversed (ne0 = innermost)
+        dims = list(reversed(shape))
+        tinfo += _gguf_str(name)
+        tinfo += struct.pack("<I", len(dims))
+        for d in dims:
+            tinfo += struct.pack("<Q", int(d))
+        tinfo += struct.pack("<IQ", ggml_t, offset)
+        offset += len(payload)
+        pad = (align - (offset % align)) % align
+        offset += pad
+
+    header = struct.pack("<4sIQQ", b"GGUF", 3, len(encoded), len(metadata)) + kv_bytes + bytes(tinfo)
+    header_pad = (align - (len(header) % align)) % align
+    with open(path, "wb") as f:
+        f.write(header)
+        if header_pad:
+            f.write(b"\x00" * header_pad)
+        pos = 0
+        for _, _, _, payload in encoded:
+            f.write(payload)
+            pos += len(payload)
+            pad = (align - (pos % align)) % align
+            if pad:
+                f.write(b"\x00" * pad)
+                pos += pad
+    return dequant_map
+
+
+def permute_rope_interleaved(w: np.ndarray, n_heads: int, head_dim: int, rope_dim: int | None = None) -> np.ndarray:
+    """Convert HF half-split RoPE rows [n_heads * head_dim, ...] -> llama.cpp interleaved RoPE rows."""
+    rdim = head_dim if rope_dim is None else rope_dim
+    tail_shape = w.shape[1:]
+    v = w.reshape(n_heads, head_dim, *tail_shape)
+    if rdim == head_dim:
+        rot = v.reshape(n_heads, 2, head_dim // 2, *tail_shape).transpose(0, 2, 1, *range(3, 3 + len(tail_shape)))
+        return rot.reshape(n_heads * head_dim, *tail_shape).copy()
+    # Partial RoPE: permute only first rdim channels
+    rot = v[:, :rdim].reshape(n_heads, 2, rdim // 2, *tail_shape).transpose(0, 2, 1, *range(3, 3 + len(tail_shape)))
+    rot = rot.reshape(n_heads, rdim, *tail_shape)
+    out = np.concatenate([rot, v[:, rdim:]], axis=1)
+    return out.reshape(n_heads * head_dim, *tail_shape).copy()
+
+
+def hf_to_gguf_standard(
+    model: torch.nn.Module,
+    arch: str,
+    meta: dict[str, Any],
+    weight_dtype: str = "F32",
+    rope_interleaved: bool = False,
+    unit_offset_norms: bool = False,
+    q_heads: int = 0,
+    kv_heads: int = 0,
+    head_dim: int = 0,
+    rope_dim: int | None = None,
+    tie_embeddings: bool = False,
+) -> tuple[list[tuple[str, np.ndarray, str]], dict[str, np.ndarray]]:
+    """Map standard HF CausalLM state_dict -> GGUF tensors (supports dense, GQA, QK-norm, QKV bias,
+    4-norm Gemma/GLM, fused Phi3 QKV/GateUp, Mixtral/Qwen2/Qwen3 MoE, GDN, DeepSeek2 MLA)."""
+    sd = {k: v.detach().cpu().to(torch.float32).numpy() for k, v in model.state_dict().items()}
+    tensors: list[tuple[str, np.ndarray, str]] = []
+    # Also build a mapping from GGUF name back to HF state_dict key(s) for dequantized-weight verification
+    hf_dequant_override: dict[str, Any] = {}
+
+    def mat_dt(arr: np.ndarray, force_f32: bool = False) -> str:
+        if force_f32 or arr.ndim < 2 or weight_dtype == "F32":
+            return "F32"
+        if weight_dtype in ("Q8_0", "Q4_0") and (arr.shape[-1] % 32 != 0):
+            return "F16"
+        return weight_dtype
+
+    def norm_arr(key: str) -> np.ndarray:
+        a = sd[key].copy()
+        if unit_offset_norms:
+            a = a + 1.0
+        return a
+
+    def add(gguf_name: str, arr: np.ndarray, dt: str):
+        tensors.append((gguf_name, np.ascontiguousarray(arr, dtype=np.float32), dt))
+
+    # Embeddings & head
+    emb = sd["model.embed_tokens.weight"]
+    add("token_embd.weight", emb, mat_dt(emb, force_f32=(weight_dtype in ("Q8_0", "Q4_0") and emb.shape[-1] % 32 != 0)))
+    add("output_norm.weight", norm_arr("model.norm.weight"), "F32")
+    if not tie_embeddings and "lm_head.weight" in sd:
+        add("output.weight", sd["lm_head.weight"], mat_dt(sd["lm_head.weight"]))
+
+    # Discover layer count
+    n_layers = int(meta[f"{arch}.block_count"])
+    for i in range(n_layers):
+        hp = f"model.layers.{i}."
+        gp = f"blk.{i}."
+
+        # Pre-attention norm
+        add(gp + "attn_norm.weight", norm_arr(hp + "input_layernorm.weight"), "F32")
+
+        # Attention or Linear Attention (GDN)
+        if hp + "linear_attn.conv1d.weight" in sd:
+            # Qwen3.5 GDN layer
+            qkv = sd[hp + "linear_attn.in_proj_qkv.weight"]
+            z = sd[hp + "linear_attn.in_proj_z.weight"]
+            a = sd[hp + "linear_attn.in_proj_a.weight"]
+            b = sd[hp + "linear_attn.in_proj_b.weight"]
+            # Qwen3.5 GGUF tiles value heads [r * nk + kh] vs HF grouped [kh * ratio + r]
+            cfg = model.config
+            nk = getattr(cfg, "linear_num_key_heads", kv_heads)
+            nv = getattr(cfg, "linear_num_value_heads", q_heads)
+            dk = getattr(cfg, "linear_key_head_dim", head_dim)
+            dv = getattr(cfg, "linear_value_head_dim", head_dim)
+            ratio = nv // nk
+            perm = [r * nk + kh for r in range(ratio) for kh in range(nk)]
+            inv_perm_v = [kh * ratio + r for r in range(ratio) for kh in range(nk)]
+            # Wait: GGUF index g = r*nk + kh should hold HF head (kh*ratio + r)!
+            # So gguf_v[g] = hf_v[inv_perm_v[g]]
+            k_part = 2 * nk * dk
+            qkv_k = qkv[:k_part]
+            qkv_v = qkv[k_part:].reshape(nv, dv, -1)[inv_perm_v].reshape(nv * dv, -1)
+            z_t = z.reshape(nv, dv, -1)[inv_perm_v].reshape(nv * dv, -1)
+            a_t = a[inv_perm_v]
+            b_t = b[inv_perm_v]
+            conv_w = sd[hp + "linear_attn.conv1d.weight"]
+            if conv_w.ndim == 3:
+                conv_w = conv_w[:, 0, :]
+            conv_k = conv_w[:k_part]
+            conv_v = conv_w[k_part:].reshape(nv, dv, -1)[inv_perm_v].reshape(nv * dv, -1)
+            conv_t = np.concatenate([conv_k, conv_v], axis=0)
+            a_log = sd[hp + "linear_attn.A_log"][inv_perm_v]
+            # llama.cpp GGUF stores ssm_a = -exp(A_log) (always negative)
+            ssm_a = -np.exp(a_log)
+            dt_bias = sd[hp + "linear_attn.dt_bias"][inv_perm_v]
+            gdn_norm = sd[hp + "linear_attn.norm.weight"]
+            out_w = sd[hp + "linear_attn.out_proj.weight"]
+            out_w_t = out_w.reshape(out_w.shape[0], nv, dv)[:, inv_perm_v, :].reshape(out_w.shape[0], nv * dv)
+
+            add(gp + "attn_qkv.weight", np.concatenate([qkv_k, qkv_v], axis=0), mat_dt(qkv))
+            add(gp + "attn_gate.weight", z_t, mat_dt(z_t))
+            add(gp + "ssm_alpha.weight", a_t, "F32")
+            add(gp + "ssm_beta.weight", b_t, "F32")
+            add(gp + "ssm_conv1d.weight", conv_t, "F32")
+            add(gp + "ssm_a", ssm_a, "F32")
+            add(gp + "ssm_dt.bias", dt_bias, "F32")
+            add(gp + "ssm_norm.weight", gdn_norm, "F32")
+            add(gp + "ssm_out.weight", out_w_t, mat_dt(out_w_t))
+        elif hp + "self_attn.kv_a_proj_with_mqa.weight" in sd:
+            # DeepSeek2 MLA
+            cfg = model.config
+            nq_l = cfg.num_attention_heads
+            nope = cfg.qk_nope_head_dim
+            rdim = cfg.qk_rope_head_dim
+            dv = cfg.v_head_dim
+            q_rank = getattr(cfg, "q_lora_rank", None) or 0
+            if q_rank > 0:
+                add(gp + "attn_q_a.weight", sd[hp + "self_attn.q_a_proj.weight"], mat_dt(sd[hp + "self_attn.q_a_proj.weight"]))
+                add(gp + "attn_q_a_norm.weight", sd[hp + "self_attn.q_a_layernorm.weight"], "F32")
+                qb = sd[hp + "self_attn.q_b_proj.weight"]
+                add(gp + "attn_q_b.weight", qb, mat_dt(qb))
+            else:
+                q = sd[hp + "self_attn.q_proj.weight"]
+                add(gp + "attn_q.weight", q, mat_dt(q))
+            kv_a = sd[hp + "self_attn.kv_a_proj_with_mqa.weight"]
+            add(gp + "attn_kv_a_mqa.weight", kv_a, mat_dt(kv_a))
+            add(gp + "attn_kv_a_norm.weight", sd[hp + "self_attn.kv_a_layernorm.weight"], "F32")
+            add(gp + "attn_kv_b.weight", sd[hp + "self_attn.kv_b_proj.weight"], mat_dt(sd[hp + "self_attn.kv_b_proj.weight"]))
+            add(gp + "attn_output.weight", sd[hp + "self_attn.o_proj.weight"], mat_dt(sd[hp + "self_attn.o_proj.weight"]))
+        elif hp + "self_attn.qkv_proj.weight" in sd:
+            # Phi-3 fused QKV
+            add(gp + "attn_qkv.weight", sd[hp + "self_attn.qkv_proj.weight"], mat_dt(sd[hp + "self_attn.qkv_proj.weight"]))
+            add(gp + "attn_output.weight", sd[hp + "self_attn.o_proj.weight"], mat_dt(sd[hp + "self_attn.o_proj.weight"]))
+        else:
+            # Standard GQA (or Gemma4 shared KV / Qwen3.5 gated Q)
+            q = sd[hp + "self_attn.q_proj.weight"]
+            l_hd = head_dim
+            if hp + "self_attn.q_norm.weight" in sd:
+                l_hd = sd[hp + "self_attn.q_norm.weight"].shape[0]
+            l_nq = q_heads
+            l_nkv = kv_heads
+            if hp + "self_attn.k_proj.weight" in sd:
+                l_nkv = sd[hp + "self_attn.k_proj.weight"].shape[0] // l_hd
+            if rope_interleaved:
+                q = permute_rope_interleaved(q, l_nq, l_hd, rope_dim)
+            add(gp + "attn_q.weight", q, mat_dt(q))
+            if hp + "self_attn.k_proj.weight" in sd:
+                k = sd[hp + "self_attn.k_proj.weight"]
+                if rope_interleaved:
+                    k = permute_rope_interleaved(k, l_nkv, l_hd, rope_dim)
+                add(gp + "attn_k.weight", k, mat_dt(k))
+            if hp + "self_attn.v_proj.weight" in sd:
+                v = sd[hp + "self_attn.v_proj.weight"]
+                add(gp + "attn_v.weight", v, mat_dt(v))
+            if hp + "self_attn.q_proj.bias" in sd:
+                qb = sd[hp + "self_attn.q_proj.bias"]
+                if rope_interleaved:
+                    qb = permute_rope_interleaved(qb, l_nq, l_hd, rope_dim)
+                add(gp + "attn_q.bias", qb, "F32")
+            if hp + "self_attn.k_proj.bias" in sd:
+                kb = sd[hp + "self_attn.k_proj.bias"]
+                if rope_interleaved:
+                    kb = permute_rope_interleaved(kb, l_nkv, l_hd, rope_dim)
+                add(gp + "attn_k.bias", kb, "F32")
+            if hp + "self_attn.v_proj.bias" in sd:
+                add(gp + "attn_v.bias", sd[hp + "self_attn.v_proj.bias"], "F32")
+            if hp + "self_attn.q_norm.weight" in sd:
+                add(gp + "attn_q_norm.weight", norm_arr(hp + "self_attn.q_norm.weight"), "F32")
+            if hp + "self_attn.k_norm.weight" in sd:
+                add(gp + "attn_k_norm.weight", norm_arr(hp + "self_attn.k_norm.weight"), "F32")
+            add(gp + "attn_output.weight", sd[hp + "self_attn.o_proj.weight"], mat_dt(sd[hp + "self_attn.o_proj.weight"]))
+
+        # Post-attention / pre-FFN / post-FFN norms
+        if hp + "pre_feedforward_layernorm.weight" in sd:
+            # Gemma 2/3/4 4-norm layout
+            add(gp + "post_attention_norm.weight", norm_arr(hp + "post_attention_layernorm.weight"), "F32")
+            add(gp + "ffn_norm.weight", norm_arr(hp + "pre_feedforward_layernorm.weight"), "F32")
+            add(gp + "post_ffw_norm.weight", norm_arr(hp + "post_feedforward_layernorm.weight"), "F32")
+        elif hp + "post_self_attn_layernorm.weight" in sd:
+            # GLM-4 4-norm layout
+            add(gp + "post_attention_norm.weight", norm_arr(hp + "post_self_attn_layernorm.weight"), "F32")
+            add(gp + "ffn_norm.weight", norm_arr(hp + "post_attention_layernorm.weight"), "F32")
+            add(gp + "post_ffw_norm.weight", norm_arr(hp + "post_mlp_layernorm.weight"), "F32")
+        else:
+            add(gp + "ffn_norm.weight", norm_arr(hp + "post_attention_layernorm.weight"), "F32")
+
+        if hp + "layer_scalar" in sd:
+            add(gp + "layer_output_scale.weight", sd[hp + "layer_scalar"].reshape(1), "F32")
+
+        # FFN or MoE
+        if hp + "mlp.gate.weight" in sd or hp + "block_sparse_moe.gate.weight" in sd or hp + "mlp.router.proj.weight" in sd:
+            if hp + "block_sparse_moe.gate.weight" in sd:
+                # Mixtral
+                router = sd[hp + "block_sparse_moe.gate.weight"]
+                add(gp + "ffn_gate_inp.weight", router, "F32")
+                E = router.shape[0]
+                if hp + "block_sparse_moe.experts.gate_up_proj" in sd:
+                    gu = sd[hp + "block_sparse_moe.experts.gate_up_proj"]
+                    dn = sd[hp + "block_sparse_moe.experts.down_proj"]
+                    add(gp + "ffn_gate_up_exps.weight", gu, mat_dt(gu))
+                    add(gp + "ffn_down_exps.weight", dn, mat_dt(dn))
+                else:
+                    gs = np.stack([sd[f"{hp}block_sparse_moe.experts.{e}.w1.weight"] for e in range(E)], axis=0)
+                    us = np.stack([sd[f"{hp}block_sparse_moe.experts.{e}.w3.weight"] for e in range(E)], axis=0)
+                    ds = np.stack([sd[f"{hp}block_sparse_moe.experts.{e}.w2.weight"] for e in range(E)], axis=0)
+                    add(gp + "ffn_gate_exps.weight", gs, mat_dt(gs))
+                    add(gp + "ffn_up_exps.weight", us, mat_dt(us))
+                    add(gp + "ffn_down_exps.weight", ds, mat_dt(ds))
+            else:
+                router = sd[hp + "mlp.gate.weight"]
+                add(gp + "ffn_gate_inp.weight", router, "F32")
+                E = router.shape[0]
+                if hp + "mlp.experts.gate_up_proj" in sd:
+                    gu = sd[hp + "mlp.experts.gate_up_proj"]
+                    dn = sd[hp + "mlp.experts.down_proj"]
+                    add(gp + "ffn_gate_up_exps.weight", gu, mat_dt(gu))
+                    add(gp + "ffn_down_exps.weight", dn, mat_dt(dn))
+                else:
+                    gs = np.stack([sd[f"{hp}mlp.experts.{e}.gate_proj.weight"] for e in range(E)], axis=0)
+                    us = np.stack([sd[f"{hp}mlp.experts.{e}.up_proj.weight"] for e in range(E)], axis=0)
+                    ds = np.stack([sd[f"{hp}mlp.experts.{e}.down_proj.weight"] for e in range(E)], axis=0)
+                    add(gp + "ffn_gate_exps.weight", gs, mat_dt(gs))
+                    add(gp + "ffn_up_exps.weight", us, mat_dt(us))
+                    add(gp + "ffn_down_exps.weight", ds, mat_dt(ds))
+                if hp + "mlp.shared_expert.gate_proj.weight" in sd:
+                    add(gp + "ffn_gate_shexp.weight", sd[hp + "mlp.shared_expert.gate_proj.weight"], mat_dt(sd[hp + "mlp.shared_expert.gate_proj.weight"]))
+                    add(gp + "ffn_up_shexp.weight", sd[hp + "mlp.shared_expert.up_proj.weight"], mat_dt(sd[hp + "mlp.shared_expert.up_proj.weight"]))
+                    add(gp + "ffn_down_shexp.weight", sd[hp + "mlp.shared_expert.down_proj.weight"], mat_dt(sd[hp + "mlp.shared_expert.down_proj.weight"]))
+                elif hp + "mlp.shared_experts.gate_proj.weight" in sd:
+                    add(gp + "ffn_gate_shexp.weight", sd[hp + "mlp.shared_experts.gate_proj.weight"], mat_dt(sd[hp + "mlp.shared_experts.gate_proj.weight"]))
+                    add(gp + "ffn_up_shexp.weight", sd[hp + "mlp.shared_experts.up_proj.weight"], mat_dt(sd[hp + "mlp.shared_experts.up_proj.weight"]))
+                    add(gp + "ffn_down_shexp.weight", sd[hp + "mlp.shared_experts.down_proj.weight"], mat_dt(sd[hp + "mlp.shared_experts.down_proj.weight"]))
+                if hp + "mlp.shared_expert_gate.weight" in sd:
+                    add(gp + "ffn_gate_inp_shexp.weight", sd[hp + "mlp.shared_expert_gate.weight"].reshape(-1), "F32")
+        elif hp + "mlp.gate_up_proj.weight" in sd:
+            # Phi-3 fused gate_up_proj -> stored as ffn_up.weight [2*inter, H] in llama.cpp Phi3 GGUF
+            add(gp + "ffn_up.weight", sd[hp + "mlp.gate_up_proj.weight"], mat_dt(sd[hp + "mlp.gate_up_proj.weight"]))
+            add(gp + "ffn_down.weight", sd[hp + "mlp.down_proj.weight"], mat_dt(sd[hp + "mlp.down_proj.weight"]))
+        else:
+            add(gp + "ffn_gate.weight", sd[hp + "mlp.gate_proj.weight"], mat_dt(sd[hp + "mlp.gate_proj.weight"]))
+            add(gp + "ffn_up.weight", sd[hp + "mlp.up_proj.weight"], mat_dt(sd[hp + "mlp.up_proj.weight"]))
+            add(gp + "ffn_down.weight", sd[hp + "mlp.down_proj.weight"], mat_dt(sd[hp + "mlp.down_proj.weight"]))
+
+    return tensors, hf_dequant_override
+
+
+# ---------------------------------------------------------------------------
+# Deterministic weight initialization & Hugging Face reference runner
+# ---------------------------------------------------------------------------
+
+def init_deterministic_weights(model: torch.nn.Module, seed: int = 1234, unit_offset_norms: bool = False) -> None:
+    """Give every parameter well-conditioned, non-trivial deterministic values."""
+    gen = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if not p.is_floating_point():
+                continue
+            lname = name.lower()
+            if "norm" in lname and p.ndim == 1:
+                if unit_offset_norms:
+                    p.copy_(torch.randn(p.shape, generator=gen, dtype=torch.float32) * 0.1)
+                else:
+                    p.copy_(1.0 + torch.randn(p.shape, generator=gen, dtype=torch.float32) * 0.1)
+            elif "a_log" in lname:
+                p.copy_(torch.empty(p.shape, dtype=torch.float32).uniform_(-2.0, -0.3, generator=gen))
+            elif "dt_bias" in lname:
+                p.copy_(torch.randn(p.shape, generator=gen, dtype=torch.float32) * 0.2)
+            elif "layer_scalar" in lname:
+                p.fill_(0.85)
+            elif "bias" in lname:
+                p.copy_(torch.randn(p.shape, generator=gen, dtype=torch.float32) * 0.05)
+            elif p.ndim >= 2:
+                fan_in = max(1, p.shape[-1])
+                std = min(0.12, 0.8 / math.sqrt(fan_in))
+                p.copy_(torch.randn(p.shape, generator=gen, dtype=torch.float32) * std)
+            else:
+                p.copy_(torch.randn(p.shape, generator=gen, dtype=torch.float32) * 0.05)
+
+
+def _patch_triton_cpu_fallbacks(model: torch.nn.Module) -> None:
+    """Replace Triton-only fla.modules.FusedRMSNormGated with identical pure-PyTorch norm so CPU FP64 works."""
+    import torch.nn.functional as F
+
+    class _PureRmsNormGated(torch.nn.Module):
+        def __init__(self, orig: torch.nn.Module):
+            super().__init__()
+            self.weight = orig.weight
+            self.eps = float(getattr(orig, "eps", 1e-6))
+
+        def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+            dt = x.dtype
+            xf = x.to(torch.float64 if dt == torch.float64 else torch.float32)
+            gf = gate.to(xf.dtype)
+            wf = self.weight.to(xf.dtype)
+            y = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps) * wf
+            return (y * F.silu(gf)).to(dt)
+
+    for mod in model.modules():
+        if hasattr(mod, "norm") and mod.norm.__class__.__name__ == "FusedRMSNormGated":
+            mod.norm = _PureRmsNormGated(mod.norm)
+
+
+def run_hf_reference(model: torch.nn.Module, token_ids: list[int], use_fp64: bool = False) -> np.ndarray:
+    """Run official HF Transformers forward pass on CPU -> [T, vocab] float32 logits."""
+    model.eval()
+    _patch_triton_cpu_fallbacks(model)
+    inp = torch.tensor([token_ids], dtype=torch.long)
+    if use_fp64:
+        try:
+            ref_model = model.to(dtype=torch.float64)
+            with torch.no_grad():
+                out = ref_model(input_ids=inp, use_cache=False)
+                logits = out.logits[0].to(torch.float32).cpu().numpy()
+            model.to(dtype=torch.float32)
+            return logits
+        except Exception:
+            model.to(dtype=torch.float32)
+    with torch.no_grad():
+        out = model(input_ids=inp, use_cache=False)
+        return out.logits[0].to(torch.float32).cpu().numpy()
+
+
+def apply_quant_roundtrip_to_model(model: torch.nn.Module, weight_dtype: str) -> torch.nn.Module:
+    """Clone model and replace 2D/3D linear weights with exact quantized-then-dequantized values
+    so PyTorch isolates pure engine math error from quantization error."""
+    import copy
+    qmodel = copy.deepcopy(model)
+    with torch.no_grad():
+        for name, p in qmodel.named_parameters():
+            if not p.is_floating_point() or p.ndim < 2:
+                continue
+            if "norm" in name.lower() or "gate.weight" in name or "conv1d" in name or "a_log" in name:
+                continue
+            if "embed_tokens" in name and weight_dtype in ("Q8_0", "Q4_0") and p.shape[-1] % 32 != 0:
+                continue
+            arr = p.detach().cpu().to(torch.float32).numpy()
+            dt = weight_dtype
+            if dt in ("Q8_0", "Q4_0") and arr.shape[-1] % 32 != 0:
+                dt = "F16"
+            _, _, dq = encode_gguf_tensor(arr, dt)
+            p.copy_(torch.from_numpy(dq))
+    return qmodel
+
+
+# ---------------------------------------------------------------------------
+# FusionRT runner & numeric comparison metrics
+# ---------------------------------------------------------------------------
+
+def read_logits_binary(path: Path) -> np.ndarray:
+    data = path.read_bytes()
+    if len(data) < 12 or data[:4] != b"FRLG":
+        raise RuntimeError(f"Invalid FRLG binary header in {path}")
+    rows, vocab = struct.unpack("<ii", data[4:12])
+    arr = np.frombuffer(data, dtype=np.float32, offset=12)
+    if arr.size != rows * vocab:
+        raise RuntimeError(f"Logits size mismatch: expected {rows}x{vocab}, got {arr.size}")
+    return arr.reshape(rows, vocab).copy()
+
+
+def run_fusionrt_eval_logits(
+    exe: Path,
+    model_path: Path,
+    token_ids: list[int],
+    backend: str = "cuda",
+    extra_args: list[str] | None = None,
+    vk_icd: str | None = None,
+) -> tuple[dict[str, Any] | None, np.ndarray | None, str]:
+    with tempfile.NamedTemporaryFile(suffix=".frlg", delete=False) as tf_out:
+        out_bin = Path(tf_out.name)
+    try:
+        cmd = [
+            str(exe), "eval-logits",
+            "--model", str(model_path),
+            "--backend", backend,
+            "--token-ids", ",".join(str(x) for x in token_ids),
+            "--mode", "both",
+            "--no-profile",
+            "--output", str(out_bin),
+        ]
+        if extra_args:
+            cmd.extend(extra_args)
+        env = os.environ.copy()
+        if vk_icd and backend == "vulkan":
+            env["VK_ICD_FILENAMES"] = vk_icd
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=env)
+        if proc.returncode != 0:
+            err = (proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}").splitlines()
+            short_err = " | ".join(err[-3:])
+            return None, None, short_err
+        # Parse last JSON line on stdout
+        json_line = ""
+        for line in reversed(proc.stdout.splitlines()):
+            s = line.strip()
+            if s.startswith("{") and s.endswith("}"):
+                json_line = s
+                break
+        if not json_line:
+            return None, None, f"No JSON on stdout: {proc.stdout[:200]}"
+        meta = json.loads(json_line)
+        logits = read_logits_binary(out_bin)
+        return meta, logits, ""
+    finally:
+        out_bin.unlink(missing_ok=True)
+
+
+def compare_logits(ref: np.ndarray, got: np.ndarray) -> dict[str, Any]:
+    assert ref.shape == got.shape, f"Shape mismatch: ref={ref.shape} vs got={got.shape}"
+    T, V = ref.shape
+    diff = np.abs(ref.astype(np.float64) - got.astype(np.float64))
+    max_abs = float(np.max(diff))
+    rel_l2 = float(np.linalg.norm(ref - got) / max(np.linalg.norm(ref), 1e-12))
+
+    min_cos = 1.0
+    max_kl = 0.0
+    top1_hits = 0
+    top5_hits = 0
+    for t in range(T):
+        a = ref[t].astype(np.float64)
+        b = got[t].astype(np.float64)
+        na, nb = np.linalg.norm(a), np.linalg.norm(b)
+        cos = float(np.dot(a, b) / max(na * nb, 1e-12))
+        min_cos = min(min_cos, cos)
+        # KL(p_ref || p_got)
+        a_s = a - np.max(a)
+        b_s = b - np.max(b)
+        log_pa = a_s - np.log(np.sum(np.exp(a_s)))
+        log_pb = b_s - np.log(np.sum(np.exp(b_s)))
+        pa = np.exp(log_pa)
+        kl = float(np.sum(pa * (log_pa - log_pb)))
+        max_kl = max(max_kl, max(0.0, kl))
+        if int(np.argmax(a)) == int(np.argmax(b)):
+            top1_hits += 1
+        k = min(5, V)
+        ref_top1 = int(np.argmax(a))
+        got_topk = set(np.argsort(b)[-k:].tolist())
+        if ref_top1 in got_topk:
+            top5_hits += 1
+    return {
+        "max_abs": max_abs,
+        "rel_l2": rel_l2,
+        "min_cos": min_cos,
+        "max_kl": max_kl,
+        "top1": f"{top1_hits}/{T}",
+        "top1_ok": top1_hits == T,
+        "top5": f"{top5_hits}/{T}",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Model case definitions (Tiny full-arch + Real-dim few-layer)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CaseSpec:
+    name: str
+    scale: str  # "tiny" or "realdim"
+    formats: list[str]  # ["gguf", "st"]
+    weight_dtype: str = "F32"
+    builder: Callable[[], dict[str, Any]] = None  # type: ignore
+    backends: list[tuple[str, str, list[str]]] = field(default_factory=list)
+    # Tolerances against exact (or dequantized) reference
+    max_kl_tol: float = 1e-3
+    min_cos_tol: float = 0.999
+
+
+def _save_st_case(out_dir: Path, model: torch.nn.Module, extra_cfg: dict[str, Any] | None = None,
+                  st_dtype: torch.dtype = torch.float32) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cfg = model.config.to_dict()
+    if extra_cfg:
+        cfg.update(extra_cfg)
+    (out_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    sd = {}
+    for k, v in model.state_dict().items():
+        if v.is_floating_point():
+            # Keep 1D norms/biases in F32 if desired or match st_dtype
+            sd[k] = v.detach().cpu().to(st_dtype).contiguous()
+        else:
+            sd[k] = v.detach().cpu().contiguous()
+    # Handle tied weights cleanly
+    if cfg.get("tie_word_embeddings", False) and "lm_head.weight" in sd and "model.embed_tokens.weight" in sd:
+        del sd["lm_head.weight"]
+    save_safetensors(sd, str(out_dir / "model.safetensors"))
+    return out_dir
+
+
+def build_llama(realdim: bool = False, rope_llama3: bool = False, weight_dtype: str = "F32") -> dict[str, Any]:
+    if realdim:
+        H, L, nq, nkv, hd, inter, V = 1024, 2, 8, 2, 128, 2048, 256
+    else:
+        H, L, nq, nkv, hd, inter, V = 64, 2, 4, 2, 16, 128, 64
+    rope_params = {"rope_type": "default", "rope_theta": 500000.0 if rope_llama3 else 10000.0}
+    if rope_llama3:
+        rope_params = {
+            "rope_type": "llama3",
+            "rope_theta": 500000.0,
+            "factor": 8.0,
+            "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 128,
+        }
+    cfg = tf.LlamaConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv, head_dim=hd,
+        max_position_embeddings=256, rms_norm_eps=1e-5, tie_word_embeddings=False,
+        rope_parameters=rope_params,
+    )
+    model = tf.LlamaForCausalLM(cfg)
+    init_deterministic_weights(model, seed=101 if not rope_llama3 else 102)
+    meta: dict[str, Any] = {
+        "general.architecture": "llama",
+        "llama.block_count": L,
+        "llama.context_length": 256,
+        "llama.embedding_length": H,
+        "llama.feed_forward_length": inter,
+        "llama.attention.head_count": nq,
+        "llama.attention.head_count_kv": nkv,
+        "llama.attention.key_length": hd,
+        "llama.attention.layer_norm_rms_epsilon": 1e-5,
+        "llama.rope.freq_base": float(rope_params["rope_theta"]),
+        "llama.rope.dimension_count": hd,
+    }
+    tensors, _ = hf_to_gguf_standard(model, "llama", meta, weight_dtype=weight_dtype,
+                                     rope_interleaved=True, q_heads=nq, kv_heads=nkv, head_dim=hd)
+    if rope_llama3:
+        # Compute llama3 rope_freqs.weight divisors (matching llama.cpp convert_hf_to_gguf.py)
+        inv_freq = 1.0 / (500000.0 ** (np.arange(0, hd, 2, dtype=np.float64) / hd))
+        wavelen = 2.0 * math.pi / inv_freq
+        low_wl = 128.0 / 1.0
+        high_wl = 128.0 / 4.0
+        factors = np.ones(hd // 2, dtype=np.float32)
+        for i in range(hd // 2):
+            if wavelen[i] > low_wl:
+                factors[i] = 8.0
+            elif wavelen[i] > high_wl:
+                smooth = (128.0 / wavelen[i] - 1.0) / (4.0 - 1.0)
+                new_freq = (1.0 - smooth) * inv_freq[i] / 8.0 + smooth * inv_freq[i]
+                factors[i] = float(inv_freq[i] / new_freq)
+        tensors.append(("rope_freqs.weight", factors, "F32"))
+    return {
+        "model": model, "arch": "llama", "gguf_meta": meta, "gguf_tensors": tensors,
+        "tokens": [1, 5, 12, 3, 27, 8], "weight_dtype": weight_dtype,
+    }
+
+
+def build_qwen2() -> dict[str, Any]:
+    H, L, nq, nkv, hd, inter, V = 64, 2, 4, 2, 16, 128, 64
+    cfg = tf.Qwen2Config(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv, max_position_embeddings=256,
+        rms_norm_eps=1e-6, tie_word_embeddings=False, use_sliding_window=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 1000000.0},
+    )
+    model = tf.Qwen2ForCausalLM(cfg)
+    init_deterministic_weights(model, seed=103)
+    meta = {
+        "general.architecture": "qwen2",
+        "qwen2.block_count": L,
+        "qwen2.context_length": 256,
+        "qwen2.embedding_length": H,
+        "qwen2.feed_forward_length": inter,
+        "qwen2.attention.head_count": nq,
+        "qwen2.attention.head_count_kv": nkv,
+        "qwen2.attention.key_length": hd,
+        "qwen2.attention.layer_norm_rms_epsilon": 1e-6,
+        "qwen2.rope.freq_base": 1000000.0,
+        "qwen2.rope.dimension_count": hd,
+    }
+    tensors, _ = hf_to_gguf_standard(model, "qwen2", meta, rope_interleaved=False,
+                                     q_heads=nq, kv_heads=nkv, head_dim=hd)
+    return {"model": model, "arch": "qwen2", "gguf_meta": meta, "gguf_tensors": tensors, "tokens": [2, 9, 14, 1, 31, 7]}
+
+
+def build_qwen3(realdim: bool = False) -> dict[str, Any]:
+    if realdim:
+        H, L, nq, nkv, hd, inter, V = 1024, 2, 8, 2, 128, 2048, 256
+    else:
+        # Deliberately test head_dim (32) != H // nq (16) like real Qwen3-0.6B/4B!
+        H, L, nq, nkv, hd, inter, V = 64, 2, 4, 2, 32, 128, 64
+    cfg = tf.Qwen3Config(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv, head_dim=hd,
+        max_position_embeddings=256, rms_norm_eps=1e-6, tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 1000000.0},
+    )
+    model = tf.Qwen3ForCausalLM(cfg)
+    init_deterministic_weights(model, seed=104)
+    meta = {
+        "general.architecture": "qwen3",
+        "qwen3.block_count": L,
+        "qwen3.context_length": 256,
+        "qwen3.embedding_length": H,
+        "qwen3.feed_forward_length": inter,
+        "qwen3.attention.head_count": nq,
+        "qwen3.attention.head_count_kv": nkv,
+        "qwen3.attention.key_length": hd,
+        "qwen3.attention.layer_norm_rms_epsilon": 1e-6,
+        "qwen3.rope.freq_base": 1000000.0,
+        "qwen3.rope.dimension_count": hd,
+    }
+    tensors, _ = hf_to_gguf_standard(model, "qwen3", meta, rope_interleaved=False,
+                                     q_heads=nq, kv_heads=nkv, head_dim=hd)
+    return {
+        "model": model, "arch": "qwen3", "gguf_meta": meta, "gguf_tensors": tensors,
+        "tokens": [3, 11, 22, 4, 19, 6], "st_dtype": torch.bfloat16 if realdim else torch.float32,
+    }
+
+
+def build_qwen3_moe(realdim: bool = False, weight_dtype: str = "F32") -> dict[str, Any]:
+    if realdim:
+        H, L, nq, nkv, hd, inter, moe_i, E, K, V = 1024, 2, 8, 2, 128, 2048, 512, 8, 2, 256
+    else:
+        H, L, nq, nkv, hd, inter, moe_i, E, K, V = 64, 2, 4, 2, 16, 128, 32, 4, 2, 64
+    cfg = tf.Qwen3MoeConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, moe_intermediate_size=moe_i,
+        num_hidden_layers=L, num_attention_heads=nq, num_key_value_heads=nkv, head_dim=hd,
+        num_experts=E, num_experts_per_tok=K, norm_topk_prob=True,
+        max_position_embeddings=256, rms_norm_eps=1e-6, tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 1000000.0},
+    )
+    model = tf.Qwen3MoeForCausalLM(cfg)
+    init_deterministic_weights(model, seed=105)
+    meta = {
+        "general.architecture": "qwen3moe",
+        "qwen3moe.block_count": L,
+        "qwen3moe.context_length": 256,
+        "qwen3moe.embedding_length": H,
+        "qwen3moe.feed_forward_length": inter,
+        "qwen3moe.expert_feed_forward_length": moe_i,
+        "qwen3moe.expert_count": E,
+        "qwen3moe.expert_used_count": K,
+        "qwen3moe.norm_topk_prob": True,
+        "qwen3moe.attention.head_count": nq,
+        "qwen3moe.attention.head_count_kv": nkv,
+        "qwen3moe.attention.key_length": hd,
+        "qwen3moe.attention.layer_norm_rms_epsilon": 1e-6,
+        "qwen3moe.rope.freq_base": 1000000.0,
+        "qwen3moe.rope.dimension_count": hd,
+    }
+    tensors, _ = hf_to_gguf_standard(model, "qwen3moe", meta, weight_dtype=weight_dtype,
+                                     rope_interleaved=False, q_heads=nq, kv_heads=nkv, head_dim=hd)
+    return {
+        "model": model, "arch": "qwen3moe", "gguf_meta": meta, "gguf_tensors": tensors,
+        "tokens": [1, 7, 15, 2, 29, 10], "weight_dtype": weight_dtype,
+    }
+
+
+def build_qwen2_moe() -> dict[str, Any]:
+    H, L, nq, nkv, hd, inter, moe_i, sh_i, E, K, V = 64, 2, 4, 2, 16, 128, 32, 48, 4, 2, 64
+    cfg = tf.Qwen2MoeConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, moe_intermediate_size=moe_i,
+        shared_expert_intermediate_size=sh_i, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv,
+        num_experts=E, num_experts_per_tok=K, norm_topk_prob=False,
+        use_sliding_window=False, max_position_embeddings=256, rms_norm_eps=1e-6,
+        tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 1000000.0},
+    )
+    model = tf.Qwen2MoeForCausalLM(cfg)
+    init_deterministic_weights(model, seed=106)
+    meta = {
+        "general.architecture": "qwen2moe",
+        "qwen2moe.block_count": L,
+        "qwen2moe.context_length": 256,
+        "qwen2moe.embedding_length": H,
+        "qwen2moe.feed_forward_length": inter,
+        "qwen2moe.expert_feed_forward_length": moe_i,
+        "qwen2moe.expert_shared_feed_forward_length": sh_i,
+        "qwen2moe.expert_count": E,
+        "qwen2moe.expert_used_count": K,
+        "qwen2moe.expert_weights_norm": False,
+        "qwen2moe.attention.head_count": nq,
+        "qwen2moe.attention.head_count_kv": nkv,
+        "qwen2moe.attention.key_length": hd,
+        "qwen2moe.attention.layer_norm_rms_epsilon": 1e-6,
+        "qwen2moe.rope.freq_base": 1000000.0,
+        "qwen2moe.rope.dimension_count": hd,
+    }
+    tensors, _ = hf_to_gguf_standard(model, "qwen2moe", meta, rope_interleaved=False,
+                                     q_heads=nq, kv_heads=nkv, head_dim=hd)
+    return {"model": model, "arch": "qwen2moe", "gguf_meta": meta, "gguf_tensors": tensors, "tokens": [4, 13, 21, 5, 8, 17]}
+
+
+def build_qwen3_5() -> dict[str, Any]:
+    H, L, nq, nkv, hd, inter, V = 64, 2, 4, 2, 32, 128, 64
+    nk, nv, dk, dv = 2, 4, 16, 16
+    rot_dim = 16
+    cfg = tf.Qwen3_5TextConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv, head_dim=hd,
+        linear_conv_kernel_dim=4, linear_key_head_dim=dk, linear_value_head_dim=dv,
+        linear_num_key_heads=nk, linear_num_value_heads=nv,
+        layer_types=["linear_attention", "full_attention"],
+        max_position_embeddings=256, rms_norm_eps=1e-6, tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 1000000.0, "partial_rotary_factor": 0.5},
+    )
+    model = tf.Qwen3_5ForCausalLM(cfg)
+    init_deterministic_weights(model, seed=107, unit_offset_norms=True)
+    # GDN norm in Qwen3.5 is standard weight (NOT +1), restore around 1.0
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if "linear_attn.norm.weight" in name:
+                p.add_(1.0)
+    meta = {
+        "general.architecture": "qwen35",
+        "qwen35.block_count": L,
+        "qwen35.context_length": 256,
+        "qwen35.embedding_length": H,
+        "qwen35.feed_forward_length": inter,
+        "qwen35.attention.head_count": nq,
+        "qwen35.attention.head_count_kv": nkv,
+        "qwen35.attention.key_length": hd,
+        "qwen35.attention.layer_norm_rms_epsilon": 1e-6,
+        "qwen35.rope.freq_base": 1000000.0,
+        "qwen35.rope.dimension_count": rot_dim,
+        "qwen35.ssm.conv_kernel": 4,
+        "qwen35.ssm.state_size": dk,
+        "qwen35.ssm.group_count": nk,
+        "qwen35.ssm.time_step_rank": nv,
+        "qwen35.ssm.inner_size": nv * dv,
+    }
+    tensors, _ = hf_to_gguf_standard(model, "qwen35", meta, rope_interleaved=False,
+                                     unit_offset_norms=True, q_heads=nq, kv_heads=nkv, head_dim=hd)
+    return {"model": model, "arch": "qwen35", "gguf_meta": meta, "gguf_tensors": tensors, "tokens": [1, 8, 19, 3, 25, 11]}
+
+
+def build_qwen3_5_moe() -> dict[str, Any]:
+    H, L, nq, nkv, hd, moe_i, sh_i, E, K, V = 64, 2, 4, 2, 32, 32, 48, 4, 2, 64
+    nk, nv, dk, dv = 2, 4, 16, 16
+    rot_dim = 16
+    cfg = tf.Qwen3_5MoeTextConfig(
+        vocab_size=V, hidden_size=H, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv, head_dim=hd,
+        linear_conv_kernel_dim=4, linear_key_head_dim=dk, linear_value_head_dim=dv,
+        linear_num_key_heads=nk, linear_num_value_heads=nv,
+        moe_intermediate_size=moe_i, shared_expert_intermediate_size=sh_i,
+        num_experts=E, num_experts_per_tok=K,
+        layer_types=["linear_attention", "full_attention"],
+        max_position_embeddings=256, rms_norm_eps=1e-6, tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 1000000.0, "partial_rotary_factor": 0.5},
+    )
+    model = tf.Qwen3_5MoeForCausalLM(cfg)
+    init_deterministic_weights(model, seed=108, unit_offset_norms=True)
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if "linear_attn.norm.weight" in name:
+                p.add_(1.0)
+    meta = {
+        "general.architecture": "qwen35moe",
+        "qwen35moe.block_count": L,
+        "qwen35moe.context_length": 256,
+        "qwen35moe.embedding_length": H,
+        "qwen35moe.feed_forward_length": sh_i,
+        "qwen35moe.expert_feed_forward_length": moe_i,
+        "qwen35moe.expert_shared_feed_forward_length": sh_i,
+        "qwen35moe.expert_count": E,
+        "qwen35moe.expert_used_count": K,
+        "qwen35moe.attention.head_count": nq,
+        "qwen35moe.attention.head_count_kv": nkv,
+        "qwen35moe.attention.key_length": hd,
+        "qwen35moe.attention.layer_norm_rms_epsilon": 1e-6,
+        "qwen35moe.rope.freq_base": 1000000.0,
+        "qwen35moe.rope.dimension_count": rot_dim,
+        "qwen35moe.ssm.conv_kernel": 4,
+        "qwen35moe.ssm.state_size": dk,
+        "qwen35moe.ssm.group_count": nk,
+        "qwen35moe.ssm.time_step_rank": nv,
+        "qwen35moe.ssm.inner_size": nv * dv,
+    }
+    tensors, _ = hf_to_gguf_standard(model, "qwen35moe", meta, rope_interleaved=False,
+                                     unit_offset_norms=True, q_heads=nq, kv_heads=nkv, head_dim=hd)
+    return {"model": model, "arch": "qwen35moe", "gguf_meta": meta, "gguf_tensors": tensors, "tokens": [2, 6, 17, 9, 28, 4]}
+
+
+def build_mistral() -> dict[str, Any]:
+    # Sliding window = 4, prompt length = 8 so window masking is genuinely exercised!
+    H, L, nq, nkv, hd, inter, V = 64, 2, 4, 2, 16, 128, 64
+    cfg = tf.MistralConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv, head_dim=hd,
+        sliding_window=4, max_position_embeddings=256, rms_norm_eps=1e-5,
+        tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+    )
+    model = tf.MistralForCausalLM(cfg)
+    init_deterministic_weights(model, seed=109)
+    meta = {
+        "general.architecture": "mistral",
+        "mistral.block_count": L,
+        "mistral.context_length": 256,
+        "mistral.embedding_length": H,
+        "mistral.feed_forward_length": inter,
+        "mistral.attention.head_count": nq,
+        "mistral.attention.head_count_kv": nkv,
+        "mistral.attention.key_length": hd,
+        "mistral.attention.sliding_window": 4,
+        "mistral.attention.layer_norm_rms_epsilon": 1e-5,
+        "mistral.rope.freq_base": 10000.0,
+        "mistral.rope.dimension_count": hd,
+    }
+    tensors, _ = hf_to_gguf_standard(model, "mistral", meta, rope_interleaved=False,
+                                     q_heads=nq, kv_heads=nkv, head_dim=hd)
+    return {"model": model, "arch": "mistral", "gguf_meta": meta, "gguf_tensors": tensors, "tokens": [1, 4, 9, 16, 25, 36, 7, 13]}
+
+
+def build_mixtral() -> dict[str, Any]:
+    H, L, nq, nkv, hd, inter, E, K, V = 64, 2, 4, 2, 16, 64, 4, 2, 64
+    cfg = tf.MixtralConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv, head_dim=hd,
+        num_local_experts=E, num_experts_per_tok=K,
+        sliding_window=None, max_position_embeddings=256, rms_norm_eps=1e-5,
+        tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 1000000.0},
+    )
+    model = tf.MixtralForCausalLM(cfg)
+    init_deterministic_weights(model, seed=110)
+    # llama.cpp stores Mixtral under arch="llama"
+    meta = {
+        "general.architecture": "llama",
+        "llama.block_count": L,
+        "llama.context_length": 256,
+        "llama.embedding_length": H,
+        "llama.feed_forward_length": inter,
+        "llama.expert_feed_forward_length": inter,
+        "llama.expert_count": E,
+        "llama.expert_used_count": K,
+        "llama.attention.head_count": nq,
+        "llama.attention.head_count_kv": nkv,
+        "llama.attention.key_length": hd,
+        "llama.attention.layer_norm_rms_epsilon": 1e-5,
+        "llama.rope.freq_base": 1000000.0,
+        "llama.rope.dimension_count": hd,
+    }
+    tensors, _ = hf_to_gguf_standard(model, "llama", meta, rope_interleaved=True,
+                                     q_heads=nq, kv_heads=nkv, head_dim=hd)
+    return {"model": model, "arch": "mixtral", "gguf_meta": meta, "gguf_tensors": tensors, "tokens": [2, 8, 15, 22, 5, 11]}
+
+
+def build_phi3() -> dict[str, Any]:
+    H, L, nq, nkv, hd, inter, V = 64, 2, 4, 2, 16, 128, 64
+    cfg = tf.Phi3Config(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv,
+        sliding_window=4, max_position_embeddings=256, original_max_position_embeddings=256,
+        rms_norm_eps=1e-5, tie_word_embeddings=False,
+        pad_token_id=0, bos_token_id=1, eos_token_id=2,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+    )
+    model = tf.Phi3ForCausalLM(cfg)
+    init_deterministic_weights(model, seed=111)
+    meta = {
+        "general.architecture": "phi3",
+        "phi3.block_count": L,
+        "phi3.context_length": 256,
+        "phi3.embedding_length": H,
+        "phi3.feed_forward_length": inter,
+        "phi3.attention.head_count": nq,
+        "phi3.attention.head_count_kv": nkv,
+        "phi3.attention.key_length": hd,
+        "phi3.attention.sliding_window": 4,
+        "phi3.attention.layer_norm_rms_epsilon": 1e-5,
+        "phi3.rope.freq_base": 10000.0,
+        "phi3.rope.dimension_count": hd,
+    }
+    tensors, _ = hf_to_gguf_standard(model, "phi3", meta, rope_interleaved=False,
+                                     q_heads=nq, kv_heads=nkv, head_dim=hd)
+    return {"model": model, "arch": "phi3", "gguf_meta": meta, "gguf_tensors": tensors, "tokens": [1, 3, 7, 14, 23, 5, 18, 9]}
+
+
+def build_gemma() -> dict[str, Any]:
+    H, L, nq, nkv, hd, inter, V = 64, 2, 4, 2, 16, 128, 64
+    cfg = tf.GemmaConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv, head_dim=hd,
+        hidden_act="gelu_pytorch_tanh", max_position_embeddings=256,
+        rms_norm_eps=1e-6, tie_word_embeddings=True,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+    )
+    model = tf.GemmaForCausalLM(cfg)
+    init_deterministic_weights(model, seed=112, unit_offset_norms=True)
+    meta = {
+        "general.architecture": "gemma",
+        "gemma.block_count": L,
+        "gemma.context_length": 256,
+        "gemma.embedding_length": H,
+        "gemma.feed_forward_length": inter,
+        "gemma.attention.head_count": nq,
+        "gemma.attention.head_count_kv": nkv,
+        "gemma.attention.key_length": hd,
+        "gemma.attention.layer_norm_rms_epsilon": 1e-6,
+        "gemma.rope.freq_base": 10000.0,
+        "gemma.rope.dimension_count": hd,
+    }
+    tensors, _ = hf_to_gguf_standard(model, "gemma", meta, rope_interleaved=False,
+                                     unit_offset_norms=True, q_heads=nq, kv_heads=nkv, head_dim=hd,
+                                     tie_embeddings=True)
+    return {"model": model, "arch": "gemma", "gguf_meta": meta, "gguf_tensors": tensors, "tokens": [2, 5, 11, 19, 3, 27]}
+
+
+def build_gemma3(realdim: bool = False, weight_dtype: str = "F32") -> dict[str, Any]:
+    if realdim:
+        H, L, nq, nkv, hd, inter, V = 1024, 2, 8, 2, 128, 2048, 256
+    else:
+        H, L, nq, nkv, hd, inter, V = 64, 2, 4, 2, 32, 128, 64
+    cfg = tf.Gemma3TextConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv, head_dim=hd,
+        hidden_activation="gelu_pytorch_tanh", max_position_embeddings=256,
+        rms_norm_eps=1e-6, tie_word_embeddings=True,
+        query_pre_attn_scalar=hd, sliding_window=4,
+        layer_types=["sliding_attention", "full_attention"],
+        rope_parameters={
+            "full_attention": {"rope_type": "default", "rope_theta": 1000000.0},
+            "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+        },
+    )
+    model = tf.Gemma3ForCausalLM(cfg)
+    init_deterministic_weights(model, seed=113, unit_offset_norms=True)
+    meta = {
+        "general.architecture": "gemma3",
+        "gemma3.block_count": L,
+        "gemma3.context_length": 256,
+        "gemma3.embedding_length": H,
+        "gemma3.feed_forward_length": inter,
+        "gemma3.attention.head_count": nq,
+        "gemma3.attention.head_count_kv": nkv,
+        "gemma3.attention.key_length": hd,
+        "gemma3.attention.sliding_window": 4,
+        "gemma3.attention.sliding_window_pattern": [1, 0],
+        "gemma3.attention.layer_norm_rms_epsilon": 1e-6,
+        "gemma3.rope.freq_base": 1000000.0,
+        "gemma3.rope.freq_base_swa": 10000.0,
+        "gemma3.rope.dimension_count": hd,
+    }
+    tensors, _ = hf_to_gguf_standard(model, "gemma3", meta, weight_dtype=weight_dtype,
+                                     rope_interleaved=False, unit_offset_norms=True,
+                                     q_heads=nq, kv_heads=nkv, head_dim=hd, tie_embeddings=True)
+    return {
+        "model": model, "arch": "gemma3", "gguf_meta": meta, "gguf_tensors": tensors,
+        "tokens": [2, 6, 13, 21, 31, 4, 15, 9], "weight_dtype": weight_dtype,
+    }
+
+
+def build_gemma4() -> dict[str, Any]:
+    H, L, nq, nkv, hd_swa, hd_full, inter, V = 64, 4, 4, 2, 32, 64, 128, 64
+    cfg = tf.Gemma4TextConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv, head_dim=hd_swa, global_head_dim=hd_full,
+        hidden_activation="gelu_pytorch_tanh", max_position_embeddings=256,
+        rms_norm_eps=1e-6, tie_word_embeddings=True,
+        sliding_window=4,
+        layer_types=["sliding_attention", "full_attention", "sliding_attention", "full_attention"],
+        final_logit_softcapping=30.0,
+        hidden_size_per_layer_input=0,
+        num_kv_shared_layers=2,
+        attention_k_eq_v=False,
+        enable_moe_block=False,
+        rope_parameters={
+            "full_attention": {"rope_type": "proportional", "rope_theta": 1000000.0, "partial_rotary_factor": 0.5},
+            "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+        },
+    )
+    model = tf.Gemma4ForCausalLM(cfg)
+    init_deterministic_weights(model, seed=114, unit_offset_norms=False)
+    # Gemma 4 proportional RoPE encodes full_dim/2 factors with +inf on unrotated upper half
+    rope_factors = np.full(hd_full // 2, np.inf, dtype=np.float32)
+    rope_factors[: hd_full // 4] = 1.0
+    meta = {
+        "general.architecture": "gemma4",
+        "gemma4.block_count": L,
+        "gemma4.context_length": 256,
+        "gemma4.embedding_length": H,
+        "gemma4.feed_forward_length": inter,
+        "gemma4.attention.head_count": nq,
+        "gemma4.attention.head_count_kv": nkv,
+        "gemma4.attention.key_length": hd_full,
+        "gemma4.attention.key_length_swa": hd_swa,
+        "gemma4.attention.sliding_window": 4,
+        "gemma4.attention.sliding_window_pattern": [1, 0, 1, 0],
+        "gemma4.attention.shared_kv_layers": 2,
+        "gemma4.attention.layer_norm_rms_epsilon": 1e-6,
+        "gemma4.final_logit_softcapping": 30.0,
+        "gemma4.rope.freq_base": 1000000.0,
+        "gemma4.rope.freq_base_swa": 10000.0,
+        "gemma4.rope.dimension_count": hd_full,
+        "gemma4.rope.dimension_count_swa": hd_swa,
+    }
+    tensors, _ = hf_to_gguf_standard(model, "gemma4", meta, rope_interleaved=False,
+                                     unit_offset_norms=False, q_heads=nq, kv_heads=nkv, head_dim=hd_swa,
+                                     tie_embeddings=True)
+    tensors.append(("rope_freqs.weight", rope_factors, "F32"))
+    return {"model": model, "arch": "gemma4", "gguf_meta": meta, "gguf_tensors": tensors, "tokens": [2, 5, 10, 18, 29, 7, 14, 3]}
+
+
+def build_deepseek_v2() -> dict[str, Any]:
+    H, L, nq, inter, moe_i, E, K, V = 64, 2, 4, 128, 32, 4, 2, 64
+    q_rank, kv_rank, nope, rope_d, v_dim = 32, 24, 16, 16, 16
+    cfg = tf.DeepseekV2Config(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, moe_intermediate_size=moe_i,
+        num_hidden_layers=L, num_attention_heads=nq, num_key_value_heads=nq,
+        first_k_dense_replace=1, q_lora_rank=q_rank, kv_lora_rank=kv_rank,
+        qk_nope_head_dim=nope, qk_rope_head_dim=rope_d, v_head_dim=v_dim,
+        n_routed_experts=E, num_experts_per_tok=K, n_shared_experts=1,
+        routed_scaling_factor=1.5, norm_topk_prob=False,
+        max_position_embeddings=256, rms_norm_eps=1e-6, tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+    )
+    model = tf.DeepseekV2ForCausalLM(cfg)
+    init_deterministic_weights(model, seed=115)
+    meta = {
+        "general.architecture": "deepseek2",
+        "deepseek2.block_count": L,
+        "deepseek2.context_length": 256,
+        "deepseek2.embedding_length": H,
+        "deepseek2.feed_forward_length": inter,
+        "deepseek2.leading_dense_block_count": 1,
+        "deepseek2.expert_feed_forward_length": moe_i,
+        "deepseek2.expert_count": E,
+        "deepseek2.expert_used_count": K,
+        "deepseek2.expert_shared_count": 1,
+        "deepseek2.expert_gating_func": 1,
+        "deepseek2.expert_weights_scale": 1.5,
+        "deepseek2.expert_weights_norm": False,
+        "deepseek2.attention.head_count": nq,
+        "deepseek2.attention.head_count_kv": nq,
+        "deepseek2.attention.q_lora_rank": q_rank,
+        "deepseek2.attention.kv_lora_rank": kv_rank,
+        "deepseek2.attention.key_length_mla": nope + rope_d,
+        "deepseek2.attention.value_length_mla": v_dim,
+        "deepseek2.attention.layer_norm_rms_epsilon": 1e-6,
+        "deepseek2.rope.freq_base": 10000.0,
+        "deepseek2.rope.dimension_count": rope_d,
+    }
+    tensors, _ = hf_to_gguf_standard(model, "deepseek2", meta, rope_interleaved=True,
+                                     q_heads=nq, kv_heads=nq, head_dim=nope + rope_d)
+    return {"model": model, "arch": "deepseek2", "gguf_meta": meta, "gguf_tensors": tensors, "tokens": [1, 6, 14, 21, 9, 3]}
+
+
+def build_glm4() -> dict[str, Any]:
+    H, L, nq, nkv, hd, inter, V = 64, 2, 4, 2, 16, 128, 64
+    cfg = tf.Glm4Config(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv, head_dim=hd,
+        max_position_embeddings=256, rms_norm_eps=1e-5, tie_word_embeddings=False,
+        attention_bias=True, pad_token_id=0, bos_token_id=1, eos_token_id=2,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5},
+    )
+    model = tf.Glm4ForCausalLM(cfg)
+    init_deterministic_weights(model, seed=116)
+    meta = {
+        "general.architecture": "glm4",
+        "glm4.block_count": L,
+        "glm4.context_length": 256,
+        "glm4.embedding_length": H,
+        "glm4.feed_forward_length": inter,
+        "glm4.attention.head_count": nq,
+        "glm4.attention.head_count_kv": nkv,
+        "glm4.attention.key_length": hd,
+        "glm4.attention.layer_norm_rms_epsilon": 1e-5,
+        "glm4.rope.freq_base": 10000.0,
+        "glm4.rope.dimension_count": hd // 2,
+    }
+    tensors, _ = hf_to_gguf_standard(model, "glm4", meta, rope_interleaved=False,
+                                     q_heads=nq, kv_heads=nkv, head_dim=hd, rope_dim=hd // 2)
+    return {"model": model, "arch": "glm4", "gguf_meta": meta, "gguf_tensors": tensors, "tokens": [2, 9, 17, 4, 22, 11]}
+
+
+def discover_vk_icd() -> str | None:
+    if os.environ.get("VK_ICD_FILENAMES"):
+        return os.environ["VK_ICD_FILENAMES"]
+    repo = Path(r"C:\Windows\System32\DriverStore\FileRepository")
+    if repo.exists():
+        hits = sorted(repo.glob("nv*/nv-vk64.json"))
+        if hits:
+            return str(hits[-1])
+    return None
+
+
+def make_cases() -> list[CaseSpec]:
+    std_backends = [
+        ("cuda-eager", "cuda", ["--no-graph"]),
+        ("cuda-graph", "cuda", ["--graph"]),
+        ("vulkan", "vulkan", []),
+    ]
+    return [
+        # --- Tiny full-architecture cases ---
+        CaseSpec("llama", "tiny", ["gguf", "st"], "F32", lambda: build_llama(False, False), std_backends),
+        CaseSpec("llama3_rope", "tiny", ["gguf", "st"], "F32", lambda: build_llama(False, True), std_backends),
+        CaseSpec("qwen2", "tiny", ["gguf", "st"], "F32", build_qwen2, std_backends),
+        CaseSpec("qwen2_moe", "tiny", ["gguf", "st"], "F32", build_qwen2_moe, std_backends),
+        CaseSpec("qwen3", "tiny", ["gguf", "st"], "F32", lambda: build_qwen3(False), std_backends),
+        CaseSpec("qwen3_moe", "tiny", ["gguf", "st"], "F32", lambda: build_qwen3_moe(False), std_backends),
+        CaseSpec("qwen3_5", "tiny", ["gguf", "st"], "F32", build_qwen3_5, std_backends),
+        CaseSpec("qwen3_5_moe", "tiny", ["gguf", "st"], "F32", build_qwen3_5_moe, std_backends),
+        CaseSpec("mistral", "tiny", ["gguf", "st"], "F32", build_mistral, std_backends),
+        CaseSpec("mixtral", "tiny", ["gguf", "st"], "F32", build_mixtral, std_backends),
+        CaseSpec("phi3", "tiny", ["gguf", "st"], "F32", build_phi3, std_backends),
+        CaseSpec("gemma", "tiny", ["gguf", "st"], "F32", build_gemma, std_backends),
+        CaseSpec("gemma3", "tiny", ["gguf", "st"], "F32", lambda: build_gemma3(False), std_backends),
+        CaseSpec("gemma4", "tiny", ["gguf"], "F32", build_gemma4, std_backends),
+        CaseSpec("deepseek_v2", "tiny", ["gguf", "st"], "F32", build_deepseek_v2, std_backends),
+        CaseSpec("glm4", "tiny", ["gguf", "st"], "F32", build_glm4, std_backends),
+        # --- Real-dimension few-layer cases (head_dim=128, hidden=1024, quant/KV/offload kernels) ---
+        CaseSpec(
+            "llama_rd_q8_0", "realdim", ["gguf"], "Q8_0",
+            lambda: build_llama(True, False, "Q8_0"),
+            [
+                ("cuda-eager-f16kv", "cuda", ["--no-graph", "--kv-dtype", "f16"]),
+                ("cuda-graph-f16kv", "cuda", ["--graph", "--kv-dtype", "f16"]),
+                ("cuda-graph-q8kv", "cuda", ["--graph", "--kv-dtype", "q8_0"]),
+                ("cuda-graph-nvfp4kv", "cuda", ["--graph", "--kv-dtype", "nvfp4"]),
+                ("vulkan", "vulkan", []),
+            ],
+            max_kl_tol=5e-3, min_cos_tol=0.995,
+        ),
+        CaseSpec(
+            "llama_rd_q4_0", "realdim", ["gguf"], "Q4_0",
+            lambda: build_llama(True, False, "Q4_0"),
+            [
+                ("cuda-eager", "cuda", ["--no-graph", "--kv-dtype", "f16"]),
+                ("cuda-graph", "cuda", ["--graph", "--kv-dtype", "f16"]),
+                ("vulkan", "vulkan", []),
+            ],
+            max_kl_tol=5e-3, min_cos_tol=0.995,
+        ),
+        CaseSpec(
+            "qwen3_rd_bf16", "realdim", ["st"], "BF16",
+            lambda: build_qwen3(True),
+            [
+                ("cuda-eager", "cuda", ["--no-graph", "--kv-dtype", "bf16"]),
+                ("cuda-graph", "cuda", ["--graph", "--kv-dtype", "bf16"]),
+                ("vulkan", "vulkan", []),
+            ],
+            max_kl_tol=5e-3, min_cos_tol=0.995,
+        ),
+        CaseSpec(
+            "qwen3_moe_rd_q8_0", "realdim", ["gguf"], "Q8_0",
+            lambda: build_qwen3_moe(True, "Q8_0"),
+            [
+                ("cuda-allgpu", "cuda", ["--no-graph", "--kv-dtype", "f16"]),
+                ("cuda-offload2", "cuda", ["--no-graph", "--kv-dtype", "f16", "--moe-gpu-experts", "2"]),
+                ("vulkan", "vulkan", []),
+            ],
+            max_kl_tol=5e-3, min_cos_tol=0.995,
+        ),
+        CaseSpec(
+            "gemma3_rd_f16", "realdim", ["gguf"], "F16",
+            lambda: build_gemma3(True, "F16"),
+            [
+                ("cuda-eager", "cuda", ["--no-graph", "--kv-dtype", "f16"]),
+                ("cuda-graph", "cuda", ["--graph", "--kv-dtype", "f16"]),
+                ("vulkan", "vulkan", []),
+            ],
+            max_kl_tol=5e-3, min_cos_tol=0.995,
+        ),
+    ]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="FusionRT HF-Transformers differential math verifier")
+    ap.add_argument("--exe", default="build/next/wg/fusionrt.exe", help="Path to fusionrt executable")
+    ap.add_argument("--scale", choices=["tiny", "realdim", "all"], default="tiny")
+    ap.add_argument("--cases", default="", help="Comma-separated case names filter")
+    ap.add_argument("--formats", default="gguf,st", help="Comma-separated formats filter (gguf,st)")
+    ap.add_argument("--backends", default="", help="Comma-separated backend label substrings filter")
+    ap.add_argument("--json-out", default="", help="Optional JSON report path")
+    args = ap.parse_args()
+
+    exe = Path(args.exe)
+    if not exe.exists():
+        print(f"ERROR: fusionrt executable not found at {exe}", file=sys.stderr)
+        return 2
+
+    vk_icd = discover_vk_icd()
+    case_filter = {c.strip() for c in args.cases.split(",") if c.strip()}
+    fmt_filter = {f.strip() for f in args.formats.split(",") if f.strip()}
+    be_filter = [b.strip() for b in args.backends.split(",") if b.strip()]
+
+    cases = [c for c in make_cases() if (args.scale == "all" or c.scale == args.scale)]
+    if case_filter:
+        cases = [c for c in cases if c.name in case_filter]
+
+    results: list[dict[str, Any]] = []
+    t0 = time.perf_counter()
+
+    with tempfile.TemporaryDirectory(prefix="fusionrt_verify_") as tmp_str:
+        tmp = Path(tmp_str)
+        for spec in cases:
+            try:
+                built = spec.builder()
+            except Exception as e:
+                print(f"[BUILD_ERR] {spec.name}: {e}")
+                results.append({"case": spec.name, "status": "BUILD_ERR", "error": str(e)})
+                continue
+
+            model: torch.nn.Module = built["model"]
+            tokens: list[int] = built["tokens"]
+            wdt: str = built.get("weight_dtype", spec.weight_dtype)
+
+            # Reference logits: exact FP64 (for tiny) or FP32 + dequantized-weight reference (for quantized)
+            try:
+                ref_fp = run_hf_reference(model, tokens, use_fp64=(spec.scale == "tiny"))
+            except Exception as e:
+                print(f"[REF_ERR]   {spec.name}: {e}")
+                results.append({"case": spec.name, "status": "BUILD_ERR", "error": f"ref: {e}"})
+                continue
+            ref_dq = None
+            if wdt in ("Q8_0", "Q4_0", "F16", "BF16"):
+                dq_model = apply_quant_roundtrip_to_model(model, wdt)
+                ref_dq = run_hf_reference(dq_model, tokens, use_fp64=False)
+                quant_err = compare_logits(ref_fp, ref_dq)
+            else:
+                quant_err = None
+
+            for fmt in spec.formats:
+                if fmt not in fmt_filter:
+                    continue
+                if fmt == "gguf":
+                    model_path = tmp / f"{spec.name}.gguf"
+                    write_gguf_v3(model_path, built["gguf_meta"], built["gguf_tensors"])
+                elif fmt == "st":
+                    model_path = _save_st_case(
+                        tmp / f"{spec.name}_st", model,
+                        st_dtype=built.get("st_dtype", torch.float32),
+                    )
+                else:
+                    continue
+
+                for be_label, backend, extra in spec.backends:
+                    if be_filter and not any(f in be_label or f == backend for f in be_filter):
+                        continue
+                    meta, got, err = run_fusionrt_eval_logits(exe, model_path, tokens, backend, extra, vk_icd)
+                    rec: dict[str, Any] = {
+                        "case": spec.name, "scale": spec.scale, "fmt": fmt,
+                        "weight_dtype": wdt, "backend": be_label,
+                    }
+                    if err or got is None or meta is None:
+                        rec["status"] = "LOAD_ERR"
+                        rec["error"] = err
+                        print(f"[LOAD_ERR] {spec.name:18s} {fmt:4s} {be_label:18s} | {err}")
+                        results.append(rec)
+                        continue
+
+                    # Compare against dequantized-weight ref (isolates engine math!) when quantized
+                    cmp_target = ref_dq if (ref_dq is not None and fmt == "gguf") else (
+                        ref_dq if (ref_dq is not None and built.get("st_dtype") == torch.bfloat16) else ref_fp
+                    )
+                    m_eng = compare_logits(cmp_target, got)
+                    m_fp = compare_logits(ref_fp, got) if cmp_target is not ref_fp else m_eng
+
+                    # Relax tolerance slightly for low-bit KV cache (q8_0 / nvfp4)
+                    kl_tol = 0.08 if ("nvfp4" in be_label or "q8kv" in be_label) else spec.max_kl_tol
+                    cos_tol = 0.98 if ("nvfp4" in be_label or "q8kv" in be_label) else spec.min_cos_tol
+                    pf_cos = float(meta.get("prefill_vs_step_cos", 1.0))
+                    kv_cos = float(meta.get("kv_reuse_cos", 1.0))
+                    ok = (
+                        m_eng["min_cos"] >= cos_tol
+                        and m_eng["max_kl"] <= kl_tol
+                        and pf_cos >= cos_tol
+                        and kv_cos >= cos_tol
+                    )
+                    rec.update({
+                        "status": "PASS" if ok else "FAIL",
+                        "eng_max_abs": m_eng["max_abs"],
+                        "eng_cos": m_eng["min_cos"],
+                        "eng_kl": m_eng["max_kl"],
+                        "eng_top1": m_eng["top1"],
+                        "fp_cos": m_fp["min_cos"],
+                        "fp_kl": m_fp["max_kl"],
+                        "pf_cos": pf_cos,
+                        "kv_cos": kv_cos,
+                        "kv_dtype": meta.get("kv_dtype", ""),
+                    })
+                    if quant_err is not None:
+                        rec["quant_only_kl"] = quant_err["max_kl"]
+                    tag = "PASS" if ok else "FAIL"
+                    extra_q = f" (fp_kl={m_fp['max_kl']:.2e}, q_kl={quant_err['max_kl']:.2e})" if quant_err else ""
+                    print(
+                        f"[{tag:4s}]     {spec.name:18s} {fmt:4s} {be_label:18s} | "
+                        f"top1={m_eng['top1']} cos={m_eng['min_cos']:.6f} kl={m_eng['max_kl']:.2e} "
+                        f"max={m_eng['max_abs']:.2e} pf={pf_cos:.5f} kv={kv_cos:.5f}{extra_q}"
+                    )
+                    results.append(rec)
+
+    elapsed = time.perf_counter() - t0
+    passed = sum(1 for r in results if r["status"] == "PASS")
+    failed = sum(1 for r in results if r["status"] == "FAIL")
+    lerr = sum(1 for r in results if r["status"] == "LOAD_ERR")
+    berr = sum(1 for r in results if r["status"] == "BUILD_ERR")
+    print(f"\nSummary ({elapsed:.1f}s): total={len(results)} PASS={passed} FAIL={failed} LOAD_ERR={lerr} BUILD_ERR={berr}")
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps(results, indent=2), encoding="utf-8")
+    return 0 if (failed == 0 and lerr == 0 and berr == 0) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

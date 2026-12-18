@@ -251,6 +251,25 @@ inline void test_native_reasoning() {
         check_family("unknown_future_arch", false, 0.7f, 0.95f, 40, "fallback", "Unknown real arch non-greedy fallback");
         check_family("unknown_future_arch", true, 0.6f, 0.95f, 40, "fallback", "Unknown real arch thinking fallback");
 
+        // Partial sampling metadata on unknown arch (e.g. top_p only, or do_sample=true only) must not collapse to temp=0.
+        {
+            ModelSamplingDefaults partial_top_p;
+            partial_top_p.architecture = "unknown_future_arch";
+            partial_top_p.top_p = 0.9f;
+            SamplingParams ps;
+            const auto pr = apply_sampling_defaults(ps, {}, {}, partial_top_p);
+            check(std::abs(ps.temperature - 0.7f) < 1e-4f && std::abs(ps.top_p - 0.9f) < 1e-4f && pr.source == "model_metadata",
+                  "Partial metadata (top_p without temperature) avoids silent greedy collapse");
+
+            ModelSamplingDefaults partial_dosample;
+            partial_dosample.architecture = "unknown_future_arch";
+            partial_dosample.do_sample = true;
+            SamplingParams ds;
+            apply_sampling_defaults(ds, {}, {}, partial_dosample);
+            check(std::abs(ds.temperature - 1.0f) < 1e-4f,
+                  "Partial metadata (do_sample=true without temperature) defaults temperature to 1.0");
+        }
+
         // Qwen3.8 preserves metadata in thinking mode (e.g. Bonsai min_p=0.05) and switches cleanly when thinking is off.
         ModelSamplingDefaults bonsai_meta;
         bonsai_meta.architecture = "qwen35";
