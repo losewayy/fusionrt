@@ -4,7 +4,8 @@
 
 FusionRT adapts portions of Basalt's CPU and CUDA implementations for
 AVX-512 expert computation, MoE routing, NVFP4 expert kernels, CUDA
-programmatic dependent launch, and DFlash 2 candidate selection and attention.
+programmatic dependent launch, QSA BF16 indexer / partitioned Top-K
+selection, and DFlash 2 candidate selection and attention.
 
 MIT License
 

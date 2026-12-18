@@ -147,5 +147,150 @@ __global__ void k_qsa_max_magnitude(const float* queries, const float* keys,
     }
 }
 
+// Fast BF16 Tensor Core indexer scorer for long-context prefill (4 heads, dim 128).
+// Each CTA holds 32 queries (8 warps x 4 queries x 4 heads) permanently as BF16 A-fragments
+// in registers and streams 64-block key stages through double-buffered SMEM.
+// Adapted from NInfer (Apache-2.0) / Basalt (MIT) indexer_score_tile design.
+constexpr int kQsaBfQt = 32;
+constexpr int kQsaBfNb = 64;
+constexpr int kQsaBfDim = 128;
+constexpr int kQsaBfHeads = 4;
+constexpr int kQsaBfKs = kQsaBfDim + 8;  // 136 BF16 stride avoids SMEM bank conflicts
+constexpr int kQsaBfSmemBytes = 2 * kQsaBfNb * kQsaBfKs * static_cast<int>(sizeof(uint16_t));
+
+__device__ __forceinline__ uint32_t qsa_cvt_bf16x2(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t r;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+#else
+    (void)lo; (void)hi;
+    return 0u;
+#endif
+}
+
+__device__ __forceinline__ void qsa_mma_bf16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    (void)c; (void)a; (void)b0; (void)b1;
+#endif
+}
+
+__global__ void __launch_bounds__(256, 2)
+k_qsa_score_bf16(const float* __restrict__ queries, const float* __restrict__ keys,
+                 float* __restrict__ scores, int rows, int stride, int start_pos,
+                 int blocks, int top_k, float scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) uint16_t ksm[2 * kQsaBfNb * kQsaBfKs];
+    const int t = threadIdx.x;
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    const int gid = lane >> 2;
+    const int lid = lane & 3;
+
+    const int q0 = static_cast<int>(blockIdx.y) * kQsaBfQt;
+    const int q_last = min(q0 + kQsaBfQt, rows) - 1;
+    if (q_last < q0) return;
+    const int hi = min((start_pos + q_last) / kQsaBlockTokens, blocks);
+    const int first = static_cast<int>(blockIdx.x) * kQsaBfNb;
+    const int step = static_cast<int>(gridDim.x) * kQsaBfNb;
+    if (hi <= top_k || first >= hi) return;
+
+    // Load A fragments once per CTA: rows r = warp*16 + gid (+ 8) -> (query = q0 + r/4, head = r%4).
+    uint32_t qa[kQsaBfDim / 16][4];
+    int qrow[2];
+    int qelig[2];
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int r = warp * 16 + gid + half * 8;
+        const int qr = q0 + (r >> 2);
+        qrow[half] = qr;
+        qelig[half] = qr < rows ? min((start_pos + qr) / kQsaBlockTokens, blocks) : 0;
+        const float* qp = queries + (static_cast<size_t>(qr < rows ? qr : 0) * kQsaBfHeads + (r & 3)) * kQsaBfDim;
+        #pragma unroll
+        for (int k = 0; k < kQsaBfDim / 16; ++k) {
+            #pragma unroll
+            for (int col = 0; col < 2; ++col) {
+                float2 v = make_float2(0.0f, 0.0f);
+                if (qr < rows) {
+                    v = *reinterpret_cast<const float2*>(qp + k * 16 + lid * 2 + col * 8);
+                }
+                qa[k][half + 2 * col] = qsa_cvt_bf16x2(v.x, v.y);
+            }
+        }
+    }
+
+    constexpr int kPf = (kQsaBfNb * kQsaBfDim / 4) / 256;  // 8 float4 per thread per stage
+    float4 pf[kPf];
+    auto load_stage = [&](int b0) {
+        #pragma unroll
+        for (int i = 0; i < kPf; ++i) {
+            const int e = i * 256 + t;
+            const int row = e / (kQsaBfDim / 4);
+            const int col = (e % (kQsaBfDim / 4)) * 4;
+            pf[i] = (b0 + row < hi)
+                ? __ldg(reinterpret_cast<const float4*>(keys + static_cast<size_t>(b0 + row) * kQsaBfDim + col))
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    };
+    auto store_stage = [&](int buf) {
+        uint16_t* dst = ksm + buf * kQsaBfNb * kQsaBfKs;
+        #pragma unroll
+        for (int i = 0; i < kPf; ++i) {
+            const int e = i * 256 + t;
+            const int row = e / (kQsaBfDim / 4);
+            const int col = (e % (kQsaBfDim / 4)) * 4;
+            *reinterpret_cast<uint2*>(dst + row * kQsaBfKs + col) =
+                make_uint2(qsa_cvt_bf16x2(pf[i].x, pf[i].y), qsa_cvt_bf16x2(pf[i].z, pf[i].w));
+        }
+    };
+
+    load_stage(first);
+    store_stage(0);
+    __syncthreads();
+    int buf = 0;
+    for (int b0 = first; b0 < hi; b0 += step) {
+        const bool more = (b0 + step < hi);
+        if (more) load_stage(b0 + step);
+        const uint16_t* kbuf = ksm + buf * kQsaBfNb * kQsaBfKs;
+        float acc[kQsaBfNb / 8][4];
+        #pragma unroll
+        for (int n = 0; n < kQsaBfNb / 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < kQsaBfDim / 16; ++k) {
+            #pragma unroll
+            for (int n = 0; n < kQsaBfNb / 8; ++n) {
+                const uint16_t* kr = kbuf + (n * 8 + gid) * kQsaBfKs + k * 16 + lid * 2;
+                qsa_mma_bf16(acc[n], qa[k],
+                             *reinterpret_cast<const uint32_t*>(kr),
+                             *reinterpret_cast<const uint32_t*>(kr + 8));
+            }
+        }
+        #pragma unroll
+        for (int n = 0; n < kQsaBfNb / 8; ++n) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float v = fmaxf(acc[n][j], 0.0f);
+                v += __shfl_xor_sync(0xffffffffu, v, 4);
+                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                const int half = j >> 1;
+                const int b = b0 + n * 8 + lid * 2 + (j & 1);
+                if ((gid & 3) == 0 && qrow[half] < rows && qelig[half] > top_k && b < qelig[half]) {
+                    scores[static_cast<size_t>(qrow[half]) * stride + b] = v * scale;
+                }
+            }
+        }
+        if (more) store_stage(1 - buf);
+        __syncthreads();
+        buf = 1 - buf;
+    }
+#endif
+}
+
 }  // namespace
 }  // namespace fusionrt::cuda_ops

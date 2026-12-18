@@ -6,10 +6,22 @@
 namespace fusionrt::cuda_ops {
 
 inline constexpr int kQsaBlockTokens = 4;
+inline constexpr int kQsaTopkPartBlocks = 4096;
 inline constexpr size_t kQsaScoreMagnitudeBytes = 2 * sizeof(unsigned);
+inline constexpr size_t kQsaL2WindowBytes = 24ULL << 20;
 
 inline constexpr bool qsa_indexer_mma_shape(int rows, int heads, int dim) {
     return rows >= 16 && heads == 4 && dim == 128;
+}
+
+inline constexpr bool qsa_indexer_bf16_shape(int rows, int heads, int dim, int top_k, bool relu_scores) {
+    return rows >= 32 && heads == 4 && dim == 128 && top_k >= 64 && top_k <= 512 && relu_scores;
+}
+
+inline constexpr size_t qsa_indexer_part_scratch_bytes(int rows, int total_blocks, int top_k) {
+    if (rows <= 0 || total_blocks <= kQsaTopkPartBlocks || top_k <= 0) return 0;
+    const size_t parts = static_cast<size_t>((total_blocks + kQsaTopkPartBlocks - 1) / kQsaTopkPartBlocks);
+    return static_cast<size_t>(rows) * parts * static_cast<size_t>(top_k) * sizeof(uint64_t);
 }
 
 // 1. Pool complete 4-token micro-blocks of raw index keys [kv_len, index_dim] ->
@@ -43,7 +55,8 @@ void qsa_indexer_topk_f32(const float* index_q, const float* pooled_k,
                           int32_t* topk_blocks, int M, int index_heads, int index_dim,
                           int total_blocks, int start_pos, int top_k, float score_scale,
                           cudaStream_t stream, bool relu_scores = false, float* score_scratch = nullptr,
-                          unsigned* magnitude_scratch = nullptr, const int* pos_dev = nullptr);
+                          unsigned* magnitude_scratch = nullptr, const int* pos_dev = nullptr,
+                          uint64_t* part_scratch = nullptr, size_t part_scratch_bytes = 0);
 
 // 3. Sparse GQA Attention over contiguous F32 K/V or paged CudaKvView (F32 / F16 / BF16 / Q8_0 / K8V4 / K4V4):
 //    q: [M, q_heads, head_dim]

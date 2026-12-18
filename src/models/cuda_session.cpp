@@ -854,7 +854,18 @@ void CudaSessionManager::release_lease(size_t index, bool keep_prefix) {
 void CudaSessionManager::zero_cuda_gdn(CudaContext& ctx) {
     auto& slot = active();
     if (slot.ssm_bytes != 0) {
-        FUSIONRT_CUDA_CHECK(cudaMemsetAsync(slot.gdn_data, 0, slot.ssm_bytes, ctx.stream()));
+        const auto prev = cudaPeekAtLastError();
+        const auto st = cudaMemsetAsync(slot.gdn_data, 0, slot.ssm_bytes, ctx.stream());
+        if (st != cudaSuccess) {
+            size_t free_b = 0, total_b = 0;
+            const auto mi = cudaMemGetInfo(&free_b, &total_b);
+            std::clog << "zero_cuda_gdn cudaMemsetAsync failed: " << cudaGetErrorString(st)
+                      << " prev_err=" << cudaGetErrorString(prev)
+                      << " meminfo_err=" << cudaGetErrorString(mi)
+                      << " ssm_bytes=" << slot.ssm_bytes
+                      << " cuda_free=" << free_b << " cuda_total=" << total_b << '\n';
+            FUSIONRT_CUDA_CHECK(st);
+        }
     }
     slot.qwen4exp.ple_prev_tokens.clear();
     slot.qwen4exp.committed_tokens = 0;
@@ -1085,8 +1096,19 @@ void CudaSessionManager::promote_cuda_expert_slabs(CudaContext& ctx, int budgete
                 }
                 elastic_pages = std::min(leased_pages_, lookahead_pages + active_other);
             }
-            const auto elastic_required = std::max(cuda_kv_pool_.reserved_bytes(), per_page * elastic_pages);
-            const auto pending = elastic_required - cuda_kv_pool_.reserved_bytes();
+            size_t extra_qsa_vmm = 0;
+            for (const auto& s : cuda_slots_) {
+                if (!s) continue;
+                for (const auto& qs : s->qwen4exp.qsa) {
+                    if (qs.pooled_k_vmm && qs.pooled_k_vmm->initialized()) {
+                        const size_t base = qs.pooled_k_vmm->backing_for_cells(qs.pooled_k_vmm->config().fixed_cells);
+                        const size_t now = qs.pooled_k_vmm->backed_bytes();
+                        if (now > base) extra_qsa_vmm += now - base;
+                    }
+                }
+            }
+            const auto elastic_required = std::max(cuda_kv_pool_.reserved_bytes(), per_page * elastic_pages) + extra_qsa_vmm;
+            const auto pending = elastic_required - std::min(elastic_required, cuda_kv_pool_.reserved_bytes() + extra_qsa_vmm);
             const auto memory = sample_cuda_memory(ctx);
             const auto room = memory.expert_room(ctx.device_profile().elastic_vram, graph, pending);
             const auto now = std::chrono::steady_clock::now();
@@ -1216,18 +1238,37 @@ std::function<void(size_t, bool)> CudaSessionManager::kv_reclaimer(CudaContext& 
 void CudaSessionManager::ensure_cuda_kv(CudaContext& ctx, int first_write, int tokens) {
     if (nvme_blobs_) refresh_nvme_footprint();
     auto& slot = active();
+    const auto reclaim = kv_reclaimer(ctx);
     const int qsa_bt = weights_.config().qwen4exp.qsa_block_tokens;
     if (qsa_bt > 0 && !slot.qwen4exp.qsa.empty()) {
         // tokens is the exclusive end, including any cached prefix.
         const int need_pools = tokens > 0 ? 1 + (tokens - 1) / qsa_bt : 0;
+        size_t extra_qsa_now = 0;
+        size_t qsa_grow_bytes = 0;
+        for (const auto& qs : slot.qwen4exp.qsa) {
+            if (qs.pooled_k_vmm && qs.pooled_k_vmm->initialized()) {
+                const size_t base = qs.pooled_k_vmm->backing_for_cells(qs.pooled_k_vmm->config().fixed_cells);
+                const size_t now = qs.pooled_k_vmm->backed_bytes();
+                if (now > base) extra_qsa_now += now - base;
+                if (need_pools > qs.pooled_k_vmm->backed_cells()) {
+                    const size_t after = qs.pooled_k_vmm->backing_for_cells(need_pools);
+                    if (after > now) qsa_grow_bytes += after - now;
+                }
+            }
+        }
+        if (qsa_grow_bytes > 0 && reclaim) {
+            reclaim(cuda_kv_pool_.reserved_bytes() + extra_qsa_now + qsa_grow_bytes, false);
+        }
         for (auto& qs : slot.qwen4exp.qsa) {
             if (qs.pooled_k_vmm && qs.pooled_k_vmm->initialized() && need_pools > qs.pooled_k_vmm->backed_cells()) {
-                if (!qs.pooled_k_vmm->ensure_cells(need_pools))
-                    throw std::runtime_error("Failed to grow QSA pooled_k VMM backing");
+                if (!qs.pooled_k_vmm->ensure_cells(need_pools)) {
+                    if (reclaim) reclaim(cuda_kv_pool_.reserved_bytes() + extra_qsa_now + qsa_grow_bytes, true);
+                    if (!qs.pooled_k_vmm->ensure_cells(need_pools))
+                        throw std::runtime_error("Failed to grow QSA pooled_k VMM backing");
+                }
             }
         }
     }
-    const auto reclaim = kv_reclaimer(ctx);
     const bool evict_idle = may_evict_paused_cuda_slots_ || num_leases_ != 0;
     if (cuda_slots_.size() == 1) {
         for (;;) {

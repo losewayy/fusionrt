@@ -240,6 +240,35 @@ inline CudaMemoryBudget sample_cuda_memory(const CudaContext& ctx, bool required
     return sample;
 }
 
+// Query Windows WDDM shared GPU-mapped system memory (DXGI NON_LOCAL segment),
+// which backs cudaHostAlloc pinned buffers. Returns nullopt on Linux/TCC.
+inline std::optional<fit_offload::WddmMemory> query_wddm_nonlocal_memory(int device_id) {
+#ifdef _WIN32
+    cudaDeviceProp props{};
+    if (cudaGetDeviceProperties(&props, device_id) != cudaSuccess || props.tccDriver || !props.luidDeviceNodeMask)
+        return std::nullopt;
+    LUID luid{};
+    static_assert(sizeof(luid) == sizeof(props.luid));
+    std::memcpy(&luid, props.luid, sizeof(luid));
+    IDXGIFactory4* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return std::nullopt;
+    IDXGIAdapter3* adapter = nullptr;
+    const auto found = factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter));
+    factory->Release();
+    if (FAILED(found)) return std::nullopt;
+    DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+    const auto queried = adapter->QueryVideoMemoryInfo(std::countr_zero(props.luidDeviceNodeMask),
+        DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &memory);
+    adapter->Release();
+    if (SUCCEEDED(queried) && memory.Budget)
+        return fit_offload::WddmMemory{static_cast<size_t>(memory.Budget),
+                                       static_cast<size_t>(memory.CurrentUsage)};
+#else
+    (void)device_id;
+#endif
+    return std::nullopt;
+}
+
 #endif
 
 }  // namespace fusionrt

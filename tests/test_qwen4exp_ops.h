@@ -503,6 +503,52 @@ inline void test_qwen4exp_ops() {
                 check(actual.data<int32_t>()[m] == 1, "QSA Tensor Core near-tie refinement changed Top-K");
             }
         }
+        // Verify BF16 MMA + partitioned 1-pass Top-K across multi-partition depths (2, 5, 16 parts = 256K).
+        for (int blocks : {6000, 20000, 65536}) {
+            auto rewind = ctx.scratch_arena().scoped_rewind();
+            auto& arena = ctx.scratch_arena();
+            const int rows = 64, heads = 4, dim = 128, top_k = 512;
+            const int first = blocks * 4 - rows;
+            HostTensor h_q = rand_f32({rows, heads, dim}, rng, 0.25f);
+            HostTensor h_k = rand_f32({blocks, dim}, rng, 0.25f);
+            Tensor d_q = ctx.upload(h_q, false);
+            Tensor d_k = ctx.upload(h_k, false);
+            Tensor d_bf16 = arena.alloc_tensor({rows, top_k}, DType::I32);
+            qsa_indexer_topk_tiled(ctx, d_q.ptr<float>(), d_k.ptr<float>(), d_bf16.ptr<int32_t>(),
+                                   rows, heads, dim, blocks, first, top_k, 0.088388f, true);
+            HostTensor got = ctx.download(d_bf16);
+            // Reference via exact FP32 warp scorer + radix Top-K on first 8 and last 8 rows.
+            auto check_slice = [&](int row_off, int slice_rows) {
+                auto sw = arena.scoped_rewind();
+                Tensor d_ref = arena.alloc_tensor({slice_rows, top_k}, DType::I32);
+                Tensor d_sc = arena.alloc_tensor({slice_rows, blocks}, DType::F32);
+                cuda_ops::qsa_indexer_topk_f32(
+                    d_q.ptr<float>() + static_cast<size_t>(row_off) * heads * dim, d_k.ptr<float>(),
+                    d_ref.ptr<int32_t>(), slice_rows, heads, dim, blocks, first + row_off, top_k,
+                    0.088388f, ctx.stream(), true, d_sc.ptr<float>());
+                HostTensor ref = ctx.download(d_ref);
+                int matched = 0;
+                for (int r = 0; r < slice_rows; ++r) {
+                    const int elig = std::min((first + row_off + r) / 4, blocks);
+                    const int32_t* gr = got.data<int32_t>() + (row_off + r) * top_k;
+                    const int32_t* rr = ref.data<int32_t>() + r * top_k;
+                    for (int i = 0; i < top_k; ++i) {
+                        check(gr[i] >= 0 && gr[i] < elig, "QSA BF16 Top-K block out of causal bounds");
+                        if (i > 0) check(gr[i] > gr[i - 1], "QSA BF16 Top-K block IDs not strictly ascending");
+                    }
+                    int gi = 0, ri = 0;
+                    while (gi < top_k && ri < top_k) {
+                        if (gr[gi] == rr[ri]) { ++matched; ++gi; ++ri; }
+                        else if (gr[gi] < rr[ri]) ++gi;
+                        else ++ri;
+                    }
+                }
+                const double recall = static_cast<double>(matched) / static_cast<double>(slice_rows * top_k);
+                check(recall >= 0.99, "QSA BF16 Top-K recall below 99%: " + std::to_string(recall));
+            };
+            check_slice(0, 8);
+            check_slice(rows - 8, 8);
+        }
         // Verify multi-block warp scoring + radix Top-K + Split-K grouped sparse GQA at Qwen4-like dimensions.
         {
             auto rewind = ctx.scratch_arena().scoped_rewind();
