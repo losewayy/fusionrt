@@ -1,6 +1,7 @@
 #include "http_transport.h"
 #include "http_server.h"
 #include "inference_queue.h"
+#include "stall_watchdog.h"
 #include "telemetry.h"
 
 #include <array>
@@ -693,12 +694,33 @@ void test_idle_lifecycle() {
     server.join();
     outcome.get();
 }
+
+void test_stall_watchdog() {
+    StallWatchdog dog(1);
+    dog.begin(7, "prefill");
+    check(!dog.status().stalled, "Fresh turn must not be marked stalled");
+    const auto deadline = Clock::now() + 3s;
+    while (!dog.status().stalled && Clock::now() < deadline) {
+        std::this_thread::sleep_for(50ms);
+    }
+    const auto st = dog.status();
+    check(st.stalled && std::string_view(st.phase) == "prefill" && st.idle_seconds >= 1,
+          "StallWatchdog must flag an idle active turn");
+    dog.beat("decode", 42);
+    check(!dog.status().stalled && std::string_view(dog.status().phase) == "decode",
+          "StallWatchdog must clear stall immediately on progress beat");
+    dog.end();
+    check(StallWatchdog::is_fatal_device_error("CUDA error: an illegal memory access was encountered") &&
+          !StallWatchdog::is_fatal_device_error("Invalid sampling parameters"),
+          "Fatal device error classification mismatch");
+}
 } // namespace
 
 int main() {
     try {
         [[maybe_unused]] SocketRuntime sockets;
         test_telemetry();
+        test_stall_watchdog();
         test_interleaving();
         test_grammar_stop();
         test_capacity_wait();

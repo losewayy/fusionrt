@@ -5,6 +5,7 @@
 #include "agent.h"
 #include "http_request.h"
 #include "telemetry.h"
+#include "stall_watchdog.h"
 #include "dashboard.h"
 #ifdef FUSIONRT_ENABLE_CUDA
 #include "../models/cuda_placement.h"
@@ -272,7 +273,8 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
                        const ServeSpeculation& speculation, const std::atomic_bool& cancelled, Completion& completion,
                        Telemetry::Turn& turn, std::function<bool(int, int)> on_prefill = {},
                        int prefix_anchor_tokens = 0, bool open_thought = false, int32_t think_close_id = -1,
-                       std::function<bool()> in_thought = {}, std::function<bool()> on_keepalive = {}) {
+                       std::function<bool()> in_thought = {}, std::function<bool()> on_keepalive = {},
+                       StallWatchdog* watchdog = nullptr) {
     StopBuffer stop{params.stops, {}, nullptr};
     Utf8StreamDecoder utf8;
     bool connected = true;
@@ -300,12 +302,15 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
     opts.open_thought = open_thought;
     opts.prefix_anchor_tokens = prefix_anchor_tokens;
     turn.prefill(static_cast<int>(prompt.size()));
+    if (watchdog) watchdog->beat("prefill", static_cast<int64_t>(prompt.size()));
     opts.on_prefill_progress = [&](int cached, int done, double partial) {
         turn.progress(cached, done, partial);
+        if (watchdog) watchdog->beat("prefill", static_cast<int64_t>(done));
         maybe_keepalive();
     };
     opts.on_prefill = [&](int input_tokens, int cached_tokens) {
         turn.prefilled(input_tokens, cached_tokens, backend.resident_experts ? backend.resident_experts() : -1);
+        if (watchdog) watchdog->beat("decode", static_cast<int64_t>(input_tokens));
         completion.cached_tokens = cached_tokens;
         connected = !on_prefill || on_prefill(input_tokens, cached_tokens);
         last_wire = Clock::now();
@@ -313,6 +318,7 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
     };
     opts.on_token = [&](int32_t id) {
         turn.token(completion.stats, backend.resident_experts ? backend.resident_experts() : -1);
+        if (watchdog) watchdog->beat("decode", static_cast<int64_t>(completion.stats.generated_tokens));
         if (tokenizer.is_end_of_generation(id)) {
             completion.finish = agent::Finish::stop;
             return false;
@@ -372,7 +378,7 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
 InferenceTask complete(const Write& write, const ServeBackend& backend, const BpeTokenizer& tokenizer,
               const std::string& name, const std::vector<int32_t>& prompt, const agent::GenerationParams& params,
               int context, Telemetry::Turn& turn, std::span<const InputEmbedding> embeds,
-              const ServeSpeculation& speculation, const std::atomic_bool& cancelled) {
+              const ServeSpeculation& speculation, const std::atomic_bool& cancelled, StallWatchdog* watchdog = nullptr) {
     const int64_t created = std::time(nullptr);
     const std::string id = "cmpl-" + std::to_string(created) + "-" + std::to_string(turn.id());
     auto response = [&](JsonObject choice) {
@@ -393,7 +399,8 @@ InferenceTask complete(const Write& write, const ServeBackend& backend, const Bp
     };
     Completion completion;
     try {
-        auto task = generate(backend, tokenizer, prompt, params, limit, emit, nullptr, embeds, speculation, cancelled, completion, turn);
+        auto task = generate(backend, tokenizer, prompt, params, limit, emit, nullptr, embeds, speculation, cancelled, completion, turn,
+                             {}, 0, false, -1, {}, {}, watchdog);
         for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
     } catch (const std::exception& e) {
         if (!params.stream) throw;
@@ -422,7 +429,8 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
                     const std::string& name, agent::Protocol protocol, const agent::AgentRequest& request,
                     const agent::AgentPrompt& rendered, const std::vector<int32_t>& prompt,
                     int system_prefix_tokens, int context, Telemetry::Turn& turn, const JsonConstraint* constraint,
-                    std::span<const InputEmbedding> embeds, const ServeSpeculation& speculation, const std::atomic_bool& cancelled) {
+                    std::span<const InputEmbedding> embeds, const ServeSpeculation& speculation, const std::atomic_bool& cancelled,
+                    StallWatchdog* watchdog = nullptr) {
     const int64_t created = std::time(nullptr);
     const char* prefix = protocol == agent::Protocol::chat ? "chatcmpl-" :
                          protocol == agent::Protocol::responses ? "resp_" : "msg_";
@@ -472,7 +480,7 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
                 else response.set_input_usage(input_tokens, cached_tokens);
                 return response.connected();
             }, system_prefix_tokens, rendered.open_thought, rendered.think_close_id,
-            [&] { return !constraint && parser.in_thought(); }, sse_keepalive);
+            [&] { return !constraint && parser.in_thought(); }, sse_keepalive, watchdog);
         for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
         if (!response.connected() || completion.finish == agent::Finish::cancelled) co_return;
         // Reasoning close recovery: if the model emitted EOS inside an unclosed
@@ -497,7 +505,7 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
                     return response.connected();
                 }, nullptr, embeds, speculation, cancelled, retry_comp, turn, {},
                 system_prefix_tokens, false, rendered.think_close_id,
-                [&] { return parser.in_thought(); }, sse_keepalive);
+                [&] { return parser.in_thought(); }, sse_keepalive, watchdog);
             for (auto step = retry_task.advance(); step.progress != GenerationProgress::done; step = retry_task.advance()) co_yield step;
             if (!response.connected() || retry_comp.finish == agent::Finish::cancelled) co_return;
             completion.stats.generated_tokens += retry_comp.stats.generated_tokens;
@@ -580,6 +588,9 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         ? listen_on("127.0.0.1", backend.dashboard_port) : invalid_socket);
     StopHandler stop_handler;
     Telemetry telemetry;
+    StallWatchdog watchdog;
+    std::atomic<bool> fatal_gpu_fault{false};
+    std::string fatal_gpu_message;
     auto reasoning = agent::reasoning_capabilities(tokenizer);
     if (backend.diffusion_block) reasoning["supports_budget"] = false;
     std::map<JsonRoot, JsonConstraint> json_constraints;
@@ -650,7 +661,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                 constraint = &json_constraints.try_emplace(root, tokenizer, cfg.vocab_size, root).first->second;
             }
             auto task = complete_agent(write, backend, tokenizer, model_name, *protocol, input, rendered, prompt.tokens,
-                                       system_prefix_tokens, context, turn, constraint, prompt.inputs_embeds, active_spec, cancelled);
+                                       system_prefix_tokens, context, turn, constraint, prompt.inputs_embeds, active_spec, cancelled, &watchdog);
             for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
         } else {
             const auto& text = agent::field(obj, "prompt");
@@ -674,13 +685,18 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             }
             parsed = JsonValue{};
             auto task = complete(write, backend, tokenizer, model_name, prompt.tokens, params, context,
-                                 turn, prompt.inputs_embeds, active_spec, cancelled);
+                                 turn, prompt.inputs_embeds, active_spec, cancelled, &watchdog);
             for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
         }
     };
     auto execute = [&](std::shared_ptr<ResponsePipe> pipe, Request req, std::optional<agent::Protocol> protocol,
                        std::unique_ptr<Telemetry::Turn> turn) -> InferenceTask {
         const Write enqueue = [&](std::string_view bytes) { return pipe->write(bytes); };
+        struct WatchdogScope {
+            StallWatchdog& dog;
+            explicit WatchdogScope(StallWatchdog& d, uint64_t id) : dog(d) { dog.begin(id); }
+            ~WatchdogScope() { dog.end(); }
+        } guard(watchdog, turn->id());
         try {
             turn->prepare();
             auto task = post(enqueue, req, protocol, pipe->cancelled, *turn);
@@ -692,6 +708,14 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         } catch (const std::invalid_argument& e) {
             error(enqueue, "400 Bad Request", e.what(), protocol);
         } catch (const std::exception& e) {
+            if (StallWatchdog::is_fatal_device_error(e.what())) {
+                {
+                    std::lock_guard lock(health_mutex);
+                    fatal_gpu_message = e.what();
+                }
+                fatal_gpu_fault.store(true, std::memory_order_release);
+                std::clog << "ERR fatal GPU error latched: " << e.what() << '\n';
+            }
             error(enqueue, "500 Internal Server Error", e.what(), protocol);
         }
         turn->finish("failed");
@@ -765,11 +789,25 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                 write(std::string("HTTP/1.1 204 No Content\r\nConnection: close\r\n") + cors + "\r\n");
             } else if (req->method == "GET" && req->path == "/health") {
                 JsonObject health;
+                bool fatal = false;
                 {
                     std::lock_guard lock(health_mutex);
                     health = snapshot;
+                    fatal = fatal_gpu_fault.load(std::memory_order_acquire);
+                    if (fatal) {
+                        health["status"] = "error";
+                        health["lifecycle"] = "fatal_gpu_error";
+                        health["fatal_error"] = fatal_gpu_message;
+                    }
                 }
-                reply(write, "200 OK", health);
+                const auto ws = watchdog.status();
+                health["stalled"] = ws.stalled;
+                if (ws.stalled) {
+                    health["stall_phase"] = ws.phase;
+                    health["stall_detail"] = ws.detail;
+                    health["stall_seconds"] = ws.idle_seconds;
+                }
+                reply(write, fatal ? "503 Service Unavailable" : "200 OK", health);
             } else if (req->method == "GET" && req->path == "/v1/telemetry") {
                 reply(write, "200 OK", telemetry.snapshot());
             } else if (req->method == "GET" && req->path == "/v1/telemetry/stream") {
@@ -779,10 +817,14 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                       {"id", model_name}, {"object", "model"}, {"created", int64_t{0}}, {"owned_by", "fusionrt"},
                       {"reasoning", reasoning}}}}});
             } else if (req->method == "POST" && (protocol || req->path == "/v1/completions")) {
-                auto pipe = std::make_shared<ResponsePipe>();
-                const bool queued = queue.try_push({pipe, execute(pipe, std::move(*req), protocol, telemetry.enqueue())});
-                if (queued) pipe->flush(fd, stop);
-                else error(write, "503 Service Unavailable", "Inference queue is full", protocol);
+                if (fatal_gpu_fault.load(std::memory_order_acquire)) {
+                    error(write, "503 Service Unavailable", "Backend latched a fatal GPU error; restart required", protocol);
+                } else {
+                    auto pipe = std::make_shared<ResponsePipe>();
+                    const bool queued = queue.try_push({pipe, execute(pipe, std::move(*req), protocol, telemetry.enqueue())});
+                    if (queued) pipe->flush(fd, stop);
+                    else error(write, "503 Service Unavailable", "Inference queue is full", protocol);
+                }
             } else error(write, "404 Not Found", "Unknown route", protocol);
         } catch (const http::PayloadTooLarge& e) {
             error(write, http::PayloadTooLarge::status, e.what(), protocol);

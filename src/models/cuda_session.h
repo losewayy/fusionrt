@@ -274,6 +274,7 @@ private:
     std::vector<ExpertSlab> expert_slabs_;
     size_t expert_slab_bytes_ = 0;
     uint64_t expert_residency_gen_ = 0;
+    std::chrono::steady_clock::time_point last_elastic_yield_{};
 };
 
 }  // namespace fusionrt

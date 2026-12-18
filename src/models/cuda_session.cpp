@@ -986,10 +986,15 @@ void CudaSessionManager::promote_cuda_expert_slabs(CudaContext& ctx, int budgete
             const auto pending = elastic_required - cuda_kv_pool_.reserved_bytes();
             const auto memory = sample_cuda_memory(ctx);
             const auto room = memory.expert_room(ctx.device_profile().elastic_vram, graph, pending);
-            if (room.yield_bytes)
+            const auto now = std::chrono::steady_clock::now();
+            constexpr auto kRegrowQuietWindow = std::chrono::seconds(5);
+            if (room.yield_bytes) {
                 resized = CudaMoePool::yield_elastic_pools(ctx, elastic_pools, room.yield_bytes);
-            else
+                if (resized) last_elastic_yield_ = now;
+            } else if (last_elastic_yield_ == std::chrono::steady_clock::time_point{} ||
+                       now - last_elastic_yield_ >= kRegrowQuietWindow) {
                 resized = CudaMoePool::regrow_elastic_pools(ctx, elastic_pools, elastic_required, room.grow_bytes);
+            }
         }
         if (resized) {
             invalidate_graph_();
