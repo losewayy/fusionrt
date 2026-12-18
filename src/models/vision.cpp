@@ -506,6 +506,8 @@ VisionEncoder::VisionEncoder(CudaContext& ctx, const WeightPlan& plan, int text_
     const auto device = ctx.activate();
     auto& w = *weights_;
     w.streamed = streamed;
+    std::optional<CudaContext::WeightUploadBatch> load_batch;
+    if (!streamed) load_batch.emplace(ctx);
     auto store = [&](VisionTensor& dst, HostTensor src, std::vector<int64_t> shape, const std::string& name) {
         if (streamed) {
             src.desc.name = name;
@@ -904,6 +906,10 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
             linear(projected, down, out, n);
         }
     };
+    // Batch streamed vision weight uploads through the pinned double-buffered
+    // staging ring instead of stalling cudaStreamSynchronize on every projection.
+    std::optional<CudaContext::WeightUploadBatch> upload_batch;
+    if (w.streamed) upload_batch.emplace(ctx);
     Tensor hidden = frame(0);
     {
         auto temporary = scratch.scoped_rewind();
@@ -1124,7 +1130,8 @@ VisionEmbedding VisionEncoder::encode(CudaContext& ctx, const Image& image, int 
         std::swap(features, other);
     }
     project(features, other, w.projector, w.projector_down, output.rows);
-    ctx.synchronize();
+    if (upload_batch) upload_batch->finish();
+    else ctx.synchronize();
     if (w.streamed) {
 #ifdef _WIN32
         // The last DMA is complete. These are the only weights that won't be

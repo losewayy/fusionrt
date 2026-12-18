@@ -328,7 +328,8 @@ public:
     // Driver API module/device query helpers
     static std::vector<CudaDeviceInfo> enumerate_devices();
 
-private:
+    // Pinned double-buffered staging ring for batching host-to-device weight
+    // uploads across model loaders, draft heads, and streamed sidecar encoders.
     class WeightUploadBatch {
     public:
         explicit WeightUploadBatch(CudaContext& ctx);
@@ -353,6 +354,7 @@ private:
         bool finished_ = false;
     };
 
+private:
     void release_device_resources() noexcept;
     bool ensure_moe_doorbell();
     CUcontext context_ = nullptr;

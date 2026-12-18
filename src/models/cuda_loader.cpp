@@ -1587,16 +1587,25 @@ static void upload_mtp_weights(CudaContext& ctx, CudaArena& weights, const Loade
             (mtp_draft_head_mode == 2 || !streams_weights) &&
             aligned_used <= weights.capacity() && draft_bytes <= weights.capacity() - aligned_used;
         if (eligible) {
-            auto draft = HostTensor::create({rows, cols}, draft_dtype);
+            HostTensor shape_probe;
+            shape_probe.desc = Tensor::make_contiguous({rows, cols}, draft_dtype, Backend::CPU);
+            const DType target_dtype = draft_dtype == DType::Q4_0
+                ? cuda_matrix_dtype(ctx.cost_hardware(), shape_probe, /*is_vocab_head=*/true, /*keep_q8=*/false)
+                : draft_dtype;
+            const bool direct_q4_a = (draft_dtype == DType::Q4_0 && target_dtype == DType::Q4_A && cols % 256 == 0);
+            const DType alloc_dtype = direct_q4_a ? DType::Q4_A : draft_dtype;
+            auto draft = HostTensor::create({rows, cols}, alloc_dtype);
             const size_t src_row_bytes = row_nbytes(head_dtype, cols);
-            const size_t dst_row_bytes = row_nbytes(draft_dtype, cols);
+            const size_t dst_row_bytes = row_nbytes(alloc_dtype, cols);
+            const int64_t nsa = cols / 256;
             auto& workers = ctx.cpu_workers();
             workers.run(rows, [&](int64_t first, int64_t last) {
-                std::vector<float> buf(cols);
+                std::vector<float> buf(static_cast<size_t>(cols));
+                std::vector<BlockQ4_0> q4_tmp(direct_q4_a ? static_cast<size_t>(cols / 32) : size_t{0});
                 for (int64_t r = first; r < last; ++r) {
                     const auto* src = head_raw.bytes().data() + r * src_row_bytes;
                     switch (head_dtype) {
-                        case DType::F32: std::memcpy(buf.data(), src, cols * sizeof(float)); break;
+                        case DType::F32: std::memcpy(buf.data(), src, static_cast<size_t>(cols) * sizeof(float)); break;
                         case DType::F16: convert_f16_to_f32(reinterpret_cast<const uint16_t*>(src), buf.data(), cols); break;
                         case DType::BF16: convert_bf16_to_f32(reinterpret_cast<const uint16_t*>(src), buf.data(), cols); break;
                         case DType::Q8_0: dequantize_row_q8_0(reinterpret_cast<const BlockQ8_0*>(src), buf.data(), cols); break;
@@ -1606,16 +1615,21 @@ static void upload_mtp_weights(CudaContext& ctx, CudaArena& weights, const Loade
                         default: return;
                     }
                     auto* dst = draft.storage.data() + r * dst_row_bytes;
-                    if (draft_dtype == DType::Q2_0)
+                    if (draft_dtype == DType::Q2_0) {
                         quantize_row_q2_0_host(buf.data(), dst, cols);
-                    else
+                    } else if (direct_q4_a) {
+                        quantize_row_q4_0(buf.data(), q4_tmp.data(), cols);
+                        repack_q4_0_to_q4_a(q4_tmp.data(),
+                                            reinterpret_cast<BlockQ4_A*>(draft.storage.data()) + r * nsa, cols);
+                    } else {
                         quantize_row_q4_0(buf.data(), reinterpret_cast<BlockQ4_0*>(dst), cols);
+                    }
                 }
             });
-            mtp.draft_head_q4 = draft_dtype == DType::Q4_0
+            mtp.draft_head_q4 = (draft_dtype == DType::Q4_0 && !direct_q4_a)
                 ? upload_cuda_matrix(ctx, weights, draft, /*is_vocab_head=*/true, /*pack_native=*/false)
                 : upload_cuda_weight(ctx, weights, draft);
-            std::clog << "MTP draft head " << dtype_name(draft_dtype) << " quantized ("
+            std::clog << "MTP draft head " << dtype_name(alloc_dtype) << " quantized ("
                       << rows << "x" << cols << ", " << bpw << " -> " << draft_bpw << " bpw)\n";
         }
     }

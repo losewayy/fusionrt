@@ -8,6 +8,7 @@
 #include "model_loader.h"
 #include "fusionrt/cuda_host_memory.h"
 #include "fusionrt/cuda_pdl.cuh"
+#include "../core/cpu_moe.h"
 #include "../cuda/sequence/dflash2_kernels.cuh"
 #include "../cuda/sequence/dflash2_path_ext.h"
 #include "../cuda/sequence/dynamic_grouped_conv.h"
@@ -235,23 +236,27 @@ CudaDFlash2::CudaDFlash2(CudaContext& ctx, DFlash2Weights weights, const CudaMod
     const std::vector<int64_t> feature_shape{g().width, feature_width()};
     arena_.init(device_storage_bytes(weights_));
     observed_ = arena_.alloc_tensor(feature_shape, DType::F32);
-    context_projection_ = upload(ctx, weights_.context_projection, DType::BF16);
-    context_norm_ = upload(ctx, weights_.context_norm, DType::F32);
-    output_norm_ = upload(ctx, weights_.output_norm, DType::F32);
-    selector_projection_ = upload(ctx, weights_.selector_projection, DType::BF16);
-    const auto projection = [&](const DFlash2Projection& p, bool compact) {
-        return DraftProjection{upload(ctx, p.norm, DType::F32), upload(ctx, p.out, DType::BF16, compact),
-            upload(ctx, p.conv_projection, DType::BF16, false), upload(ctx, p.conv_kernel, DType::F32)};
-    };
-    layers_.reserve(weights_.layers.size());
-    for (const auto& layer : weights_.layers) {
-        layers_.push_back({projection(layer.attention, kCompactAttention), projection(layer.mlp, kCompactMlp),
-            upload(ctx, layer.q, DType::BF16, kCompactAttention),
-            upload(ctx, layer.k, DType::BF16, kCompactAttention),
-            upload(ctx, layer.v, DType::BF16, kCompactAttention), upload(ctx, layer.q_norm, DType::F32),
-            upload(ctx, layer.k_norm, DType::F32),
-            upload(ctx, layer.gate, DType::BF16, kCompactMlp), upload(ctx, layer.up, DType::BF16, kCompactMlp),
-            arena_.alloc_tensor(ring_shape, DType::BF16), arena_.alloc_tensor(ring_shape, DType::BF16)});
+    {
+        CudaContext::WeightUploadBatch upload_batch(ctx);
+        context_projection_ = upload(ctx, weights_.context_projection, DType::BF16);
+        context_norm_ = upload(ctx, weights_.context_norm, DType::F32);
+        output_norm_ = upload(ctx, weights_.output_norm, DType::F32);
+        selector_projection_ = upload(ctx, weights_.selector_projection, DType::BF16);
+        const auto projection = [&](const DFlash2Projection& p, bool compact) {
+            return DraftProjection{upload(ctx, p.norm, DType::F32), upload(ctx, p.out, DType::BF16, compact),
+                upload(ctx, p.conv_projection, DType::BF16, false), upload(ctx, p.conv_kernel, DType::F32)};
+        };
+        layers_.reserve(weights_.layers.size());
+        for (const auto& layer : weights_.layers) {
+            layers_.push_back({projection(layer.attention, kCompactAttention), projection(layer.mlp, kCompactMlp),
+                upload(ctx, layer.q, DType::BF16, kCompactAttention),
+                upload(ctx, layer.k, DType::BF16, kCompactAttention),
+                upload(ctx, layer.v, DType::BF16, kCompactAttention), upload(ctx, layer.q_norm, DType::F32),
+                upload(ctx, layer.k_norm, DType::F32),
+                upload(ctx, layer.gate, DType::BF16, kCompactMlp), upload(ctx, layer.up, DType::BF16, kCompactMlp),
+                arena_.alloc_tensor(ring_shape, DType::BF16), arena_.alloc_tensor(ring_shape, DType::BF16)});
+        }
+        upload_batch.finish();
     }
 
     const int rows = g().width;
@@ -351,6 +356,20 @@ CudaDFlash2::CudaDFlash2(CudaContext& ctx, DFlash2Weights weights, const CudaMod
             if (sm) (void)cuda_host_free(sm);
         }
     }
+
+    // All draft layer weights are now resident in GPU VRAM (and codebooks copied
+    // to mapped host memory when allocation succeeded). Drop the retained host
+    // tensor views so the DFlash 2 Safetensors file mappings can unmap immediately.
+    weights_.context_projection = {};
+    weights_.context_norm = {};
+    weights_.output_norm = {};
+    weights_.selector_projection = {};
+    weights_.layers.clear();
+    weights_.layers.shrink_to_fit();
+    if (pred_mapped_host_ && succ_mapped_host_) {
+        weights_.predecessor_codebook = {};
+        weights_.successor_codebook = {};
+    }
 }
 
 Tensor CudaDFlash2::upload(CudaContext& ctx, const HostTensor& host, DType dtype, bool compact_q4) {
@@ -362,8 +381,6 @@ Tensor CudaDFlash2::upload(CudaContext& ctx, const HostTensor& host, DType dtype
         const int64_t cols = host.desc.shape[1];
         auto quantized = HostTensor::create(shape, target_dt);
         const auto* src_bf16 = host.data<uint16_t>();
-        const int n_threads = std::max(1, std::min<int>(static_cast<int>(rows),
-            static_cast<int>(std::min<unsigned>(16u, std::max(1u, std::thread::hardware_concurrency())))));
         auto worker = [&](int64_t r0, int64_t r1) {
             std::vector<float> row_f32(static_cast<size_t>(cols));
             if (target_dt == DType::Q4_A) {
@@ -386,17 +403,10 @@ Tensor CudaDFlash2::upload(CudaContext& ctx, const HostTensor& host, DType dtype
                 }
             }
         };
-        if (n_threads <= 1 || rows < 64) {
+        if (rows < 64) {
             worker(0, rows);
         } else {
-            std::vector<std::thread> threads;
-            threads.reserve(static_cast<size_t>(n_threads));
-            for (int t = 0; t < n_threads; ++t) {
-                const int64_t r0 = rows * t / n_threads;
-                const int64_t r1 = rows * (t + 1) / n_threads;
-                threads.emplace_back(worker, r0, r1);
-            }
-            for (auto& th : threads) th.join();
+            ctx.cpu_workers().run(rows, worker);
         }
         ctx.upload_into(quantized, tensor);
     } else if (target_dt == DType::BF16) {
