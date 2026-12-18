@@ -1279,10 +1279,77 @@ int CudaExecutor::prefill_draft_cached(CudaContext& ctx, const std::vector<int32
     return prefix;
 }
 
-// Graphs are request-local. The device position, page-table addresses and scratch
-// layout stay valid across replays; admission and host copies stay outside capture.
+// Persistent cross-request speculative CUDA Graph cache with VRAM-aware LRU eviction.
+// Every captured device address (inputs, outputs, KV page tables, GDN states, replay
+// records, weights, scratch arena offset) and execution mode is hashed into
+// `CudaSpecGraphKey::layout_hash`; any address/mode change automatically recaptures,
+// `invalidate_capture()` clears all, and tight-VRAM models cap active verify graphs
+// so unused widths never push driver memory over the WDDM cliff.
+struct CudaExecutor::PersistentSpecGraphs {
+    std::array<CudaSpecGraphEntry, 9> verify;
+    std::array<uint64_t, 9> verify_last_use{};
+    uint64_t tick = 0;
+    CudaSpecGraphEntry mtp_draft;
+
+    void touch_verify(int rows) noexcept {
+        if (rows >= 0 && rows < 9) verify_last_use[static_cast<size_t>(rows)] = ++tick;
+    }
+
+    void trim_verify_before_capture(int keep_rows) {
+        size_t free_bytes = 0, total_bytes = 0;
+        (void)cudaMemGetInfo(&free_bytes, &total_bytes);
+        // Tight-VRAM models (<1 GiB free) keep the 4 hottest verify widths resident
+        // (e.g. M=2..5) so unused extreme widths never push driver memory over WDDM;
+        // roomy models keep up to 6.
+        const int max_resident = (free_bytes > 0 && free_bytes < (size_t{1024} << 20)) ? 4 : 6;
+        int resident = 0;
+        for (int i = 0; i < 9; ++i) {
+            if (i != keep_rows && verify[static_cast<size_t>(i)].graph.valid()) ++resident;
+        }
+        while (resident >= max_resident) {
+            int victim = -1;
+            uint64_t oldest = std::numeric_limits<uint64_t>::max();
+            for (int i = 0; i < 9; ++i) {
+                if (i == keep_rows || !verify[static_cast<size_t>(i)].graph.valid()) continue;
+                if (verify_last_use[static_cast<size_t>(i)] < oldest) {
+                    oldest = verify_last_use[static_cast<size_t>(i)];
+                    victim = i;
+                }
+            }
+            if (victim < 0) break;
+            verify[static_cast<size_t>(victim)].graph.reset();
+            verify[static_cast<size_t>(victim)].failed_key.reset();
+            verify_last_use[static_cast<size_t>(victim)] = 0;
+            --resident;
+        }
+    }
+};
+
+CudaExecutor::PersistentSpecGraphs& CudaExecutor::ensure_spec_graphs() {
+    if (!spec_graphs_) spec_graphs_ = std::make_shared<PersistentSpecGraphs>();
+    return *spec_graphs_;
+}
+
+void CudaExecutor::reset_spec_graphs() {
+    if (!spec_graphs_) return;
+    for (auto& g : spec_graphs_->verify) {
+        g.graph.reset();
+        g.failed_key.reset();
+    }
+    spec_graphs_->verify_last_use.fill(0);
+    spec_graphs_->mtp_draft.graph.reset();
+    spec_graphs_->mtp_draft.failed_key.reset();
+}
+
+static inline void mix_graph_hash(uint64_t& h, uint64_t v) noexcept {
+    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+}
+
+static inline void mix_graph_ptr(uint64_t& h, const void* p) noexcept {
+    mix_graph_hash(h, reinterpret_cast<uintptr_t>(p));
+}
+
 struct CudaExecutor::Verify {
-    std::array<CudaSpecGraphEntry, 9> graphs;
     std::optional<GdnReplay> replay;
     CudaTrunkReplayPtr layered_replay;
     Tensor mtp_rows;
@@ -1298,7 +1365,9 @@ struct CudaExecutor::Verify {
 
 bool launch_cuda_spec_graph(cudaStream_t stream, CudaSpecGraphEntry& entry, CudaSpecGraphKey key,
                             uint64_t residency_generation, bool eligible, const std::function<void()>& body,
-                            const std::function<void()>& prepare, CudaSpecGraphFallback* fallback) {
+                            const std::function<void()>& prepare, CudaSpecGraphFallback* fallback,
+                            bool* freshly_captured) {
+    if (freshly_captured) *freshly_captured = false;
     if (entry.residency_generation != residency_generation) {
         entry.graph.reset();
         entry.residency_generation = residency_generation;
@@ -1311,6 +1380,7 @@ bool launch_cuda_spec_graph(cudaStream_t stream, CudaSpecGraphEntry& entry, Cuda
             if (prepare) prepare();
             entry.graph.capture(stream, body);
             entry.key = key;
+            if (freshly_captured) *freshly_captured = true;
 #ifdef FUSIONRT_HAS_NVRTC
         } catch (const cuda_jit::JitDeviceError&) {
             throw;
@@ -1366,7 +1436,8 @@ CudaExecutor::VerifyHostStaging& CudaExecutor::ensure_verify_staging(CudaContext
 bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& input, int pos, bool use_fused,
                                std::vector<float>& logits, std::vector<int32_t>& argmax, bool greedy,
                                 bool retain_last_logits, Verify* capture, const Tensor* caller_logits, DraftProvider* draft,
-                                bool adaptive_draft, const VerifyTopK* topk) {
+                                bool adaptive_draft, const VerifyTopK* topk, bool* freshly_captured) {
+    if (freshly_captured) *freshly_captured = false;
     const int rows = static_cast<int>(input.size());
     if (input.empty() || (capture && (input.size() > static_cast<size_t>(capture->batch_limit) ||
         capture->batch_limit > MtpDepthController::max_depth + 1 || (capture->sam_target && rows < 2))))
@@ -1455,9 +1526,12 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
     };
     bool used_graph = false;
     if (layered) {
+        const bool was_ready = capture && capture->enabled && !capture->rope_offset && rows <= 8 &&
+            layered_trunk_graph_ready(sessions_, rows);
         body();
         if (capture && capture->enabled && !capture->rope_offset && rows <= 8) {
             used_graph = layered_trunk_graph_ready(sessions_, rows);
+            if (freshly_captured) *freshly_captured = used_graph && !was_ready;
         }
     } else if (capture && capture->enabled) {
         const auto& cfg = weights_.config().dense;
@@ -1490,13 +1564,51 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
                 if (p) p->begin_async_step(ctx, ctx.stream());
             }
         }
-        used_graph = launch_cuda_spec_graph(ctx.stream(), capture->graphs[rows],
-            {bucket, use_fused, split ? split->first : 0},
+        uint64_t layout_hash = 0xcbf29ce484222325ull;
+        mix_graph_ptr(layout_hash, ids.ptr());
+        mix_graph_ptr(layout_hash, hidden.ptr());
+        mix_graph_ptr(layout_hash, batch_logits.ptr());
+        mix_graph_ptr(layout_hash, positions.ptr());
+        mix_graph_ptr(layout_hash, nextn);
+        mix_graph_hash(layout_hash, static_cast<uint64_t>(arena.used()));
+        mix_graph_hash(layout_hash, (greedy ? 1ull : 0ull) | (verify_decode_math ? 2ull : 0ull) |
+                                    (static_cast<uint64_t>(capture->rope_offset) << 4));
+        mix_graph_ptr(layout_hash, weights_.embeddings().ptr());
+        mix_graph_ptr(layout_hash, weights_.lm_head().ptr());
+        mix_graph_hash(layout_hash, sessions_.kv().size());
+        for (const auto& kv : sessions_.kv()) {
+            mix_graph_ptr(layout_hash, kv.pages);
+            mix_graph_hash(layout_hash, static_cast<uint64_t>(kv.dtype));
+        }
+        mix_graph_hash(layout_hash, sessions_.gdn().size());
+        for (const auto& g : sessions_.gdn()) {
+            mix_graph_ptr(layout_hash, g.convolution.ptr());
+            mix_graph_ptr(layout_hash, g.recurrence.ptr());
+        }
+        if (capture->replay) {
+            mix_graph_ptr(layout_hash, capture->replay->commit.ptr());
+            mix_graph_hash(layout_hash, capture->replay->layers.size());
+            if (!capture->replay->layers.empty()) {
+                mix_graph_ptr(layout_hash, capture->replay->layers.front().khat.ptr());
+                mix_graph_ptr(layout_hash, capture->replay->layers.back().conv_record.ptr());
+            }
+        }
+        if (!sessions_.dsa_keys().empty()) {
+            mix_graph_hash(layout_hash, sessions_.dsa_keys().size());
+            mix_graph_ptr(layout_hash, sessions_.dsa_keys().front().ptr());
+            mix_graph_ptr(layout_hash, sessions_.dsa_keys().back().ptr());
+        }
+        auto& spec_cache = ensure_spec_graphs();
+        auto& graph_entry = spec_cache.verify[rows];
+        used_graph = launch_cuda_spec_graph(ctx.stream(), graph_entry,
+            {bucket, use_fused, split ? split->first : 0, layout_hash},
             sessions_.expert_residency_generation(), full || split.has_value(), graph_body,
             [&] {
-                sessions_.require_cuda_graph_headroom(ctx, capture->graphs[rows].graph, pos, capture->kv_end);
+                spec_cache.trim_verify_before_capture(rows);
+                sessions_.require_cuda_graph_headroom(ctx, graph_entry.graph, pos, capture->kv_end);
                 if (!verify_decode_math) prepare_cuda_ir_capture(ir, ctx, rows, use_fused, true);
-            }, &capture->fallback);
+            }, &capture->fallback, freshly_captured);
+        if (used_graph) spec_cache.touch_verify(rows);
         if (used_graph && split) {
             // The streamed tail runs eagerly with all W rows per layer upload.
             const auto [cut, boundary] = *split;
@@ -2246,7 +2358,6 @@ struct CudaExecutor::MtpDraft {
     static constexpr int kMaxChain = MtpDepthController::max_depth;
 
     CudaIRWorkspace ws;
-    CudaSpecGraphEntry graph;
     Tensor args, seed, hidden, probability, mass;
     Tensor chain_tokens, chain_confs;
     Tensor step_vals, step_ids, topk_scratch;
@@ -2476,9 +2587,31 @@ bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int
         const auto bucket = (static_cast<uint64_t>(
             decode_split_bucket(ctx, weights_.dense_layers().back().cfg, 1, position + 1, use_fused)) << 12) |
             (skip_argmax ? 1ull : 0ull) | (map_output ? 2ull : 0ull) | (static_cast<uint64_t>(graph_topk) << 3);
-        captured = verify.draft_graph_enabled && launch_cuda_spec_graph(ctx.stream(), draft.graph, {bucket, use_fused},
+        uint64_t draft_hash = 0xcbf29ce484222325ull;
+        mix_graph_ptr(draft_hash, draft.args.ptr());
+        mix_graph_ptr(draft_hash, draft.seed.ptr());
+        mix_graph_ptr(draft_hash, draft.hidden.ptr());
+        mix_graph_ptr(draft_hash, draft.probability.ptr());
+        mix_graph_ptr(draft_hash, draft.mass.ptr());
+        mix_graph_ptr(draft_hash, draft.step_vals.ptr());
+        mix_graph_ptr(draft_hash, draft.step_ids.ptr());
+        mix_graph_ptr(draft_hash, draft.topk_scratch.ptr());
+        mix_graph_ptr(draft_hash, dev_map);
+        mix_graph_ptr(draft_hash, work_.logits.ptr());
+        mix_graph_ptr(draft_hash, mtp.head.ptr());
+        mix_graph_ptr(draft_hash, mtp.draft_head_q4.ptr());
+        mix_graph_hash(draft_hash, static_cast<uint64_t>(dvocab));
+        mix_graph_hash(draft_hash, static_cast<uint64_t>(spec_arena.used()));
+        mix_graph_hash(draft_hash, (use_shortlist ? 1ull : 0ull) | (static_cast<uint64_t>(verify.rope_offset) << 2));
+        if (!sessions_.kv().empty()) {
+            mix_graph_ptr(draft_hash, sessions_.kv().back().pages);
+            mix_graph_hash(draft_hash, static_cast<uint64_t>(sessions_.kv().back().dtype));
+        }
+        auto& draft_graph = ensure_spec_graphs().mtp_draft;
+        captured = verify.draft_graph_enabled && launch_cuda_spec_graph(ctx.stream(), draft_graph,
+            {bucket, use_fused, 0, draft_hash},
             sessions_.expert_residency_generation(), true, body,
-            [&] { sessions_.require_cuda_graph_headroom(ctx, draft.graph.graph, position, verify.kv_end); },
+            [&] { sessions_.require_cuda_graph_headroom(ctx, draft_graph.graph, position, verify.kv_end); },
             &verify.fallback);
         if (!captured) {
             spec_arena.reset(mark);

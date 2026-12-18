@@ -33,6 +33,7 @@ public:
     void invalidate_graph() { work_.decode_graph.reset(); invalidate_capture(); }
     void invalidate_capture() {
         work_.graph_captured = false;
+        reset_spec_graphs();
         sessions_.invalidate_qwen4exp_graphs();
 #ifdef FUSIONRT_HAS_NVRTC
         if (megakernel_) megakernel_->invalidate();
@@ -135,7 +136,8 @@ public:
     bool verify_cuda(CudaContext&, const std::vector<int32_t>&, int pos, bool fused,
                      std::vector<float>&, std::vector<int32_t>&, bool greedy, bool retain_last_logits,
                      Verify* = nullptr, const Tensor* caller_logits = nullptr, DraftProvider* draft = nullptr,
-                     bool adaptive_draft = false, const VerifyTopK* topk = nullptr);
+                     bool adaptive_draft = false, const VerifyTopK* topk = nullptr,
+                     bool* freshly_captured = nullptr);
     // ReplaySSM: verify left the recurrent state untouched; fold the accepted prefix.
     bool replay_records_active(const Verify&) const;
     void fold_verified_recurrence(CudaContext&, const Verify&, int columns);
@@ -225,6 +227,10 @@ private:
     struct VerifyHostStaging;
     std::shared_ptr<VerifyHostStaging> verify_staging_;
     VerifyHostStaging& ensure_verify_staging(CudaContext&);
+    struct PersistentSpecGraphs;
+    std::shared_ptr<PersistentSpecGraphs> spec_graphs_;
+    PersistentSpecGraphs& ensure_spec_graphs();
+    void reset_spec_graphs();
     int32_t last_host_token_ = -1;
     bool capture_mtp_hidden_ = false;
     bool sizing_workspace_ = false;

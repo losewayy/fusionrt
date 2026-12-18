@@ -23,6 +23,7 @@ struct CudaSpecGraphKey {
     uint64_t bucket = 0;
     bool fused = false;
     int prefix_cut = 0;
+    uint64_t layout_hash = 0;
     bool operator==(const CudaSpecGraphKey&) const = default;
 };
 
@@ -41,7 +42,8 @@ struct CudaSpecGraphFallback {
 
 bool launch_cuda_spec_graph(cudaStream_t stream, CudaSpecGraphEntry& entry, CudaSpecGraphKey key,
                             uint64_t residency_generation, bool eligible, const std::function<void()>& body,
-                            const std::function<void()>& prepare = {}, CudaSpecGraphFallback* fallback = nullptr);
+                            const std::function<void()>& prepare = {}, CudaSpecGraphFallback* fallback = nullptr,
+                            bool* freshly_captured = nullptr);
 void prepare_cuda_ir_capture(const MiniGraph& graph, CudaContext& ctx, int rows, bool use_fused, bool verify);
 
 int mla_attention_splits(const CostHardware& hw, const DenseGQAConfig& cfg, int rows, int visible);

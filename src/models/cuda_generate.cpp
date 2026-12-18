@@ -498,7 +498,6 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         double block_rescue_bias = 0.0;
         bool block_rescue_init = false;
         bool draft_graph_warm = false;
-        std::array<bool, 9> verify_graph_warm{};
         std::array<int, 9> verify_calls{};
         std::array<double, 9> verify_ms{};
         int draft_calls = 0;
@@ -910,10 +909,11 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 verify_k, options.sampling.presence_penalty, presence_mask.device_ptr(),
                 &verify_topk_vals, &verify_topk_ids,
                 options.sampling.repeat_penalty, options.sampling.repeat_last_n, tokens};
+            bool verify_freshly_captured = false;
             const bool verify_used_graph = executor_->verify_cuda(ctx, input, start, use_fused, rows, row_ids, greedy,
                             reuse && !native_mtp && target_snapshot,
                              verify.get(), retained_rows.data ? &retained_rows : nullptr, provider, window.enabled(),
-                             (gpu_topk || json_gpu_topk) ? &verify_topk_req : nullptr);
+                             (gpu_topk || json_gpu_topk) ? &verify_topk_req : nullptr, &verify_freshly_captured);
             // Image-relative positions deliberately use eager verification.
             // Keep adapting to the measured window cost on this path.
             const bool eager_positions = provider && rope_offset != 0;
@@ -947,10 +947,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 const double ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - verify_start).count();
                 if (auto_mtp_depth) {
-                    if (!verify_used_graph || verify_graph_warm[proposed + 1]) {
+                    if (!verify_used_graph || !verify_freshly_captured) {
                         depth_controller.observe_verify(proposed + 1, ms);
                     } else {
-                        verify_graph_warm[proposed + 1] = true;
                         depth_controller.retry_probe(proposed);
                     }
                 }
