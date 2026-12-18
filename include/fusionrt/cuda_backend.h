@@ -119,7 +119,8 @@ public:
     void init(size_t capacity_bytes);
     void release();
 
-    void* alloc(size_t bytes, size_t alignment = 256);
+    static constexpr size_t default_alignment = 256;
+    void* alloc(size_t bytes, size_t alignment = default_alignment);
     Tensor alloc_tensor(const std::vector<int64_t>& shape, DType dt, const std::string& name = "");
 
     using Mark = detail::ArenaMarks<size_t>::Mark;

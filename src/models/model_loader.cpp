@@ -14,6 +14,7 @@
 #include "fusionrt/json.h"
 #include "fusionrt/safetensors.h"
 #include <algorithm>
+#include <numeric>
 #include <cmath>
 #include <climits>
 #include <cstring>
@@ -2136,8 +2137,10 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             bool single_block_match = false;
             int64_t single_g = 0, single_sr = 0;
             if (entry->shape.size() == 2 && entry->shape[1] == cs && entry->shape[0] > rs) {
-                for (int64_t g = 2; g <= 64; ++g) {
-                    if (rows % g == 0) {
+                // Both the weight and scale rows are split into equal groups.
+                const auto groups = std::gcd(rows, entry->shape[0]);
+                const auto consider = [&](int64_t g) {
+                    if (g > 1) {
                         const int64_t sr = rows / g;
                         const int64_t srs = 1 + (sr - 1) / row_block;
                         if (g * srs == entry->shape[0]) {
@@ -2153,6 +2156,11 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                             }
                         }
                     }
+                };
+                for (int64_t d = 1; d <= groups / d; ++d) {
+                    if (groups % d != 0) continue;
+                    consider(d);
+                    if (d != groups / d) consider(groups / d);
                 }
             }
             if (multi_block_matches > 1)

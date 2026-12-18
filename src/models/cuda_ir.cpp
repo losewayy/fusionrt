@@ -544,14 +544,19 @@ void execute_ir_graph_cuda(
                             local_topk = cuda_scratch(ctx, {rows, topk}, DType::I32);
                             topk_ptr = local_topk.ptr<int32_t>();
                         }
-                        // Tile DSA indexer scoring over row sub-batches so 256K prefills never exhaust scratch.
-                        const size_t avail_bytes = scratch.capacity() > scratch.used() ? (scratch.capacity() - scratch.used()) : 0;
-                        const size_t per_row_bytes = (static_cast<size_t>(layer.dsa.n_heads) * layer.dsa.head_dim +
-                                                      static_cast<size_t>(score_stride)) * sizeof(float);
-                        const int max_tile = (!pos_dev && per_row_bytes > 0 && avail_bytes > 65536)
-                            ? std::max(1, static_cast<int>((avail_bytes / 2) / per_row_bytes))
-                            : rows;
-                        const int tile_rows = std::min(rows, max_tile);
+                        // q_rot and score_buf are the only live allocations before rewind.
+                        // Account for arena alignment instead of reserving half the scratch.
+                        int tile_rows = rows;
+                        if (!pos_dev) {
+                            const auto first = detail::checked_align_up(scratch.used(), CudaArena::default_alignment);
+                            const auto available = scratch.capacity() - std::min(first, scratch.capacity());
+                            const auto query_bytes = static_cast<size_t>(layer.dsa.n_heads) * layer.dsa.head_dim * sizeof(float);
+                            const auto score_bytes = static_cast<size_t>(score_stride) * sizeof(float);
+                            auto fit = std::min<size_t>(rows, available / (query_bytes + score_bytes));
+                            while (fit && detail::checked_align_up(fit * query_bytes, CudaArena::default_alignment)
+                                              > available - fit * score_bytes) --fit;
+                            tile_rows = std::max(1, static_cast<int>(fit));
+                        }
                         const auto dsa_mark = scratch.mark();
                         auto q_rot = cuda_scratch(ctx, {tile_rows, layer.dsa.n_heads, layer.dsa.head_dim});
                         auto score_buf = cuda_scratch(ctx, {tile_rows, score_stride});

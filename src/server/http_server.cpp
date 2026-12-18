@@ -335,7 +335,7 @@ InferenceTask generate(const ServeBackend& backend, const BpeTokenizer& tokenize
                 const bool pure_ws = !piece.empty() && std::all_of(piece.begin(), piece.end(), [](unsigned char c) {
                     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
                 });
-                const int run_limit = pure_ws ? (max_identical_run * 4) : max_identical_run;
+                const int64_t run_limit = pure_ws ? (int64_t{4} * max_identical_run) : max_identical_run;
                 if (++identical_run >= run_limit) {
                     std::clog << "warning: aborting generation after " << identical_run
                               << " identical consecutive tokens (token_id=" << id
