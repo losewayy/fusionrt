@@ -1,5 +1,6 @@
 #include "fusionrt/cuda_backend.h"
 #include "fusionrt/cuda_kernels.h"
+#include "fusionrt/sampler.h"
 #include "fusionrt/types.h"
 #include "core/spec_cost.h"
 #include "cuda/sequence/qsa_attention.h"
@@ -87,7 +88,108 @@ void test_mtp_depth_warm_recovery() {
         }
     }
     require(visited_k3, "MtpDepthController exploration must revisit k=3 to recover from cold spikes");
-    std::cout << "[PASS] MtpDepthController warm recovery & deep-width re-probing\n";
+
+    // Simulate CUDA Graph capture skipping observe_verify on the first call of every width k=1..5.
+    MtpDepthController sweep;
+    sweep.observe_draft(1.0);
+    std::array<bool, 6> warm{};
+    const double lat[6] = {24.0, 26.0, 30.0, 31.0, 33.0, 35.0};
+    for (int r = 0; r < 16; ++r) {
+        const int k = sweep.choose_depth(5);
+        if (k == 0 || warm[k]) {
+            sweep.observe_verify(k + 1, lat[k]);
+            for (int d = 1; d <= k; ++d) sweep.observe_acceptance(d, 0.78);
+        } else {
+            warm[k] = true;
+        }
+    }
+    require(sweep.best_depth(5) >= 4, "MtpDepthController fast sweep must converge past k=1 within 16 rounds despite graph captures");
+    std::cout << "[PASS] MtpDepthController warm recovery, fast capture sweep & deep-width re-probing\n";
+}
+
+void test_gpu_topk_repeat_and_presence_parity(CudaContext& ctx) {
+    constexpr int rows = 4;
+    constexpr int vocab = 8192;
+    constexpr int k = 20;
+    constexpr int repeat_win = 8;
+    std::mt19937 rng(20261218u);
+    std::normal_distribution<float> dist(0.0f, 3.0f);
+    std::vector<float> h_logits(static_cast<size_t>(rows) * vocab);
+    for (float& v : h_logits) v = dist(rng);
+
+    std::vector<int32_t> base_tokens = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
+    const size_t prompt_tokens = 2;  // Tokens [2..9] belong to completion presence_mask.
+    std::vector<int32_t> extra_seen = {111, 222, 333};
+    std::vector<uint8_t> h_presence(vocab, 0);
+    for (size_t i = prompt_tokens; i < base_tokens.size(); ++i) h_presence[base_tokens[i]] = 1;
+
+    // Make penalized tokens compete at the very top of every row.
+    for (int r = 0; r < rows; ++r) {
+        float* row = h_logits.data() + static_cast<size_t>(r) * vocab;
+        row[30] = 12.0f;   // Slides out of repeat window on row >= 1!
+        row[40] = 11.8f;   // Slides out of repeat window on row >= 2!
+        row[100] = 12.2f;  // Both presence & repeat penalized on all rows.
+        row[111] = 12.1f;  // Extra seen starting at row >= 1.
+        row[222] = -2.0f;  // Negative logit repeat_penalty path.
+    }
+
+    std::vector<int32_t> repeat_tail(base_tokens.end() - repeat_win, base_tokens.end());
+
+    auto& arena = ctx.scratch_arena();
+    auto rewind = arena.scoped_rewind();
+    auto* d_logits = static_cast<float*>(arena.alloc(h_logits.size() * sizeof(float)));
+    auto* d_presence = static_cast<uint8_t*>(arena.alloc(h_presence.size()));
+    auto* d_extra = static_cast<int32_t*>(arena.alloc(extra_seen.size() * sizeof(int32_t)));
+    auto* d_repeat = static_cast<int32_t*>(arena.alloc(repeat_tail.size() * sizeof(int32_t)));
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_logits, h_logits.data(), h_logits.size() * sizeof(float),
+                                        cudaMemcpyHostToDevice, ctx.stream()));
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_presence, h_presence.data(), h_presence.size(),
+                                        cudaMemcpyHostToDevice, ctx.stream()));
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_extra, extra_seen.data(), extra_seen.size() * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, ctx.stream()));
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_repeat, repeat_tail.data(), repeat_tail.size() * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, ctx.stream()));
+
+    auto* d_vals = static_cast<float*>(arena.alloc(static_cast<size_t>(rows) * k * sizeof(float)));
+    auto* d_ids = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(rows) * k * sizeof(int32_t)));
+    void* scratch = arena.alloc(cuda_ops::topk_batch_scratch_bytes(rows, k));
+
+    SamplingParams sp;
+    sp.temperature = 1.0f;
+    sp.top_k = k;
+    sp.top_p = 1.0f;
+    sp.min_p = 0.0f;
+    sp.presence_penalty = 1.5f;
+    sp.repeat_penalty = 1.25f;
+    sp.repeat_last_n = repeat_win;
+    sp.prompt_tokens = prompt_tokens;
+
+    cuda_ops::topk_batch_f32(d_logits, rows, vocab, k, d_vals, d_ids, ctx.stream(), scratch,
+                             d_presence, sp.presence_penalty, d_extra, -1, nullptr,
+                             d_repeat, repeat_win, repeat_win, sp.repeat_penalty);
+    std::vector<float> gpu_vals(static_cast<size_t>(rows) * k);
+    std::vector<int32_t> gpu_ids(static_cast<size_t>(rows) * k);
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(gpu_vals.data(), d_vals, gpu_vals.size() * sizeof(float),
+                                        cudaMemcpyDeviceToHost, ctx.stream()));
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(gpu_ids.data(), d_ids, gpu_ids.size() * sizeof(int32_t),
+                                        cudaMemcpyDeviceToHost, ctx.stream()));
+    ctx.synchronize();
+
+    std::vector<int32_t> hist = base_tokens;
+    for (int r = 0; r < rows; ++r) {
+        const auto cpu_dist = Sampler::distribution(h_logits.data() + static_cast<size_t>(r) * vocab, vocab, hist, sp);
+        const auto gpu_dist = Sampler::distribution_topk(
+            {gpu_vals.data() + static_cast<size_t>(r) * k, static_cast<size_t>(k)},
+            {gpu_ids.data() + static_cast<size_t>(r) * k, static_cast<size_t>(k)}, sp);
+        require(cpu_dist.size() == gpu_dist.size(), "GPU repeat/presence top-k size mismatch");
+        for (size_t i = 0; i < cpu_dist.size(); ++i) {
+            require(cpu_dist[i].second == gpu_dist[i].second, "GPU repeat/presence top-k token ID mismatch");
+            require(std::fabs(cpu_dist[i].first - gpu_dist[i].first) < 1e-5,
+                    "GPU repeat/presence top-k probability mismatch");
+        }
+        if (r < static_cast<int>(extra_seen.size())) hist.push_back(extra_seen[r]);
+    }
+    std::cout << "[PASS] GPU batched topk repeat_penalty + presence_penalty sliding-window parity (rows=4)\n";
 }
 
 void test_tq3_attention_accuracy(CudaContext& ctx, int hd) {
@@ -242,6 +344,7 @@ int main() {
         test_tq3_byte_layout();
         test_mtp_depth_warm_recovery();
         CudaContext ctx(0, 64, 64);
+        test_gpu_topk_repeat_and_presence_parity(ctx);
         test_tq3_attention_accuracy(ctx, 128);
         test_tq3_attention_accuracy(ctx, 256);
         std::cout << "ALL TQ3 KV & MTP TESTS PASSED!\n";

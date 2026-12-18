@@ -1082,7 +1082,10 @@ void CudaGraphExec::capture(cudaStream_t stream, const std::function<void()>& fn
             (void)cudaGetLastError(); // Do not carry a discarded capture's error into eager fallback.
         return status;
     };
-    FUSIONRT_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    // Use ThreadLocal capture mode so unrelated background threads (e.g. async
+    // pinned-L2 packing, MoE prefetch/swap, or HTTP workers) calling cudaHostAlloc
+    // or cudaMemcpy on other streams cannot poison graph capture on this thread.
+    FUSIONRT_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
     try {
         fn();
     } catch (...) {
