@@ -311,8 +311,16 @@ public:
     // above floor_bytes_ (or all slabs are freed).
     size_t trim_if_pressured(size_t simulated_avail_bytes = 0, bool force_simulated = false) {
         if (!enabled()) return 0;
-        const size_t avail = force_simulated ? simulated_avail_bytes : query_host_available_memory_bytes();
+        size_t avail = force_simulated ? simulated_avail_bytes : query_host_available_memory_bytes();
         if (avail == 0 || avail >= floor_bytes_) return 0;
+        if (!force_simulated) {
+            // Reclaim clean read-only mmap working-set pages (e.g. PLE, embeddings,
+            // streamed weights) back to the OS standby list before evicting pinned L2
+            // slabs for apparent RAM pressure.
+            (void)elastic_host::reclaim_if_pressured(/*force=*/true);
+            avail = query_host_available_memory_bytes();
+            if (avail == 0 || avail >= floor_bytes_) return 0;
+        }
 
         // Stop background population before mutating slabs_ so no new slabs are pushed.
         stop_worker();
