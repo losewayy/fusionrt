@@ -339,6 +339,8 @@ if(FUSIONRT_ENABLE_CUDA)
         src/models/cuda_deepseek_v4.cpp
         src/models/cuda_trace.cpp
         src/models/cuda_executor.cpp
+        src/models/cuda_executor_spec.cpp
+        src/models/cuda_executor_bench.cpp
         src/models/cuda_eval_ppl.cpp
         src/models/cuda_dflash2.cpp
         src/models/cuda_generate.cpp
