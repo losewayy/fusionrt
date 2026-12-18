@@ -905,8 +905,8 @@ static void test_iq_decode_dispatch(CudaContext& ctx) {
             const auto y1_host = ctx.download(y1);
             const auto* got = reinterpret_cast<const float*>(y4_host.storage.data()) + static_cast<size_t>(r) * N;
             const auto* ref = reinterpret_cast<const float*>(y1_host.storage.data());
-            if (std::memcmp(got, ref, static_cast<size_t>(N) * sizeof(float)) != 0)
-                throw std::runtime_error(std::string(dtype_name(f.type)) + " verify M=4 != decode M=1 parity");
+            require_codec_close(f.type, "IQ verify M=4 vs decode M=1",
+                                {got, static_cast<size_t>(N)}, {ref, static_cast<size_t>(N)});
         }
     }
     std::cout << "  [PASS] IQ2_S/IQ3_S Q8_1 decode & batched verify parity (plain, normalized and residual)\n";

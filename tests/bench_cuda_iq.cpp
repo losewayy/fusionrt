@@ -101,6 +101,18 @@ void bench(DType type, bool only_prefill, bool only_single, const CostHardware& 
                 cuda_ops::quantize_x_q8_1(static_cast<float*>(x.ptr), nullptr, nullptr, nullptr, q.ptr, 1, K, 0.0f, stream);
                 decode(i);
             });
+            for (int vm : {2, 3, 4, 5, 8}) {
+                char lbl[32];
+                std::snprintf(lbl, sizeof(lbl), "DP4A M=%d", vm);
+                measure(stream, matrices, 24, double(bytes), lbl, [&](int i) {
+                    if (!cuda_ops::packed_gemv_q8_1(q.ptr, weight(i), type, out, vm, N, K, stream, {8, 1}))
+                        throw std::runtime_error("Packed GEMV not available");
+                });
+                std::snprintf(lbl, sizeof(lbl), "MMQ M=%d", vm);
+                measure(stream, matrices, 24, double(bytes), lbl, [&](int i) {
+                    cuda_ops::codec_mmq_q8_1(q.ptr, weight(i), type, out, vm, N, K, stream, hw);
+                });
+            }
         }
         if (!only_single)
             measure(stream, matrices, 4, double(bytes), "MMQ M=512", [&](int i) {
