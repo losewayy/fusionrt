@@ -1,10 +1,12 @@
 #include "agent.h"
 #include "agent_reasoning.h"
+#include "jinja_template.h"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstdio>
+#include <iostream>
 #include <stdexcept>
 
 namespace fusionrt::agent {
@@ -13,6 +15,20 @@ namespace {
 constexpr std::string_view tool_open = "<tool_call>", tool_close = "</tool_call>";
 constexpr std::string_view think_open = "<think>", think_close = "</think>";
 constexpr std::string_view channel_open = "<|channel>thought\n", channel_close = "<channel|>";
+constexpr std::string_view mistral_think_open = "[THINK]", mistral_think_close = "[/THINK]";
+constexpr std::string_view harmony_think_open = "<|channel|>analysis<|message|>", harmony_think_close = "<|end|>";
+constexpr std::string_view gemma_call_open = "<|tool_call>", gemma_call_close = "<tool_call|>";
+constexpr std::string_view gemma_quote = "<|\"|>";
+constexpr std::string_view ds_calls_open = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "begin\xef\xbd\x9c>";
+constexpr std::string_view ds_calls_close = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "end\xef\xbd\x9c>";
+constexpr std::string_view ds_call_open = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "begin\xef\xbd\x9c>";
+constexpr std::string_view ds_call_close = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>";
+constexpr std::string_view ds_sep = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "sep\xef\xbd\x9c>";
+constexpr std::string_view ds_outs_open = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "outputs\xe2\x96\x81" "begin\xef\xbd\x9c>";
+constexpr std::string_view ds_outs_close = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "outputs\xe2\x96\x81" "end\xef\xbd\x9c>";
+constexpr std::string_view ds_out_open = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "output\xe2\x96\x81" "begin\xef\xbd\x9c>";
+constexpr std::string_view ds_out_close = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "output\xe2\x96\x81" "end\xef\xbd\x9c>";
+constexpr std::string_view mistral_calls_open = "[TOOL_CALLS]";
 constexpr std::string_view python_tag = "<|python_tag|>";
 constexpr std::string_view function_open = "<function=", function_close = "</function>";
 constexpr std::string_view parameter_open = "<parameter=", parameter_close = "</parameter>";
@@ -272,8 +288,170 @@ size_t partial_suffix(std::string_view s, std::string_view marker) {
     return 0;
 }
 
+std::string format_gemma4_value(const JsonValue& val, bool escape_keys) {
+    if (val.is_string()) return std::string(gemma_quote) + val.as_string() + std::string(gemma_quote);
+    if (val.is_bool()) return std::get<bool>(val.val) ? "true" : "false";
+    if (val.is_null()) return "null";
+    if (val.is_int() || val.is_number()) return val.dump(0);
+    if (val.is_array()) {
+        std::string out = "[";
+        const auto& arr = val.as_array();
+        for (size_t i = 0; i < arr.size(); ++i) {
+            if (i) out += ',';
+            out += format_gemma4_value(arr[i], escape_keys);
+        }
+        return out + ']';
+    }
+    if (val.is_object()) {
+        std::string out = "{";
+        bool first = true;
+        for (const auto& [k, v] : val.as_object()) {
+            if (!first) out += ',';
+            first = false;
+            if (escape_keys) out += std::string(gemma_quote) + k + std::string(gemma_quote);
+            else out += k;
+            out += ':';
+            out += format_gemma4_value(v, escape_keys);
+        }
+        return out + '}';
+    }
+    return "null";
+}
+
+std::string format_gemma4_schema(const JsonObject& obj) {
+    // Match Gemma 4's format_parameters (uppercase type names, unquoted schema keys, <|"|> string values).
+    std::string out = "{";
+    bool first = true;
+    for (const auto& [k, v] : obj) {
+        if (!first) out += ',';
+        first = false;
+        out += k + ':';
+        if (k == "type" && v.is_string()) {
+            std::string up = v.as_string();
+            for (char& c : up) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            out += std::string(gemma_quote) + up + std::string(gemma_quote);
+        } else if (k == "properties" && v.is_object()) {
+            out += '{';
+            bool pfirst = true;
+            for (const auto& [pk, pv] : v.as_object()) {
+                if (!pfirst) out += ',';
+                pfirst = false;
+                out += pk + ':';
+                if (pv.is_object()) out += format_gemma4_schema(pv.as_object());
+                else out += format_gemma4_value(pv, false);
+            }
+            out += '}';
+        } else if (v.is_object()) {
+            out += format_gemma4_schema(v.as_object());
+        } else {
+            out += format_gemma4_value(v, false);
+        }
+    }
+    return out + '}';
+}
+
+std::optional<JsonValue> parse_gemma4_value(std::string_view& s) {
+    skip_space(s);
+    if (s.empty()) return {};
+    if (s.starts_with(gemma_quote)) {
+        s.remove_prefix(gemma_quote.size());
+        const auto end = s.find(gemma_quote);
+        if (end == s.npos) return {};
+        std::string val(s.substr(0, end));
+        s.remove_prefix(end + gemma_quote.size());
+        return JsonValue(std::move(val));
+    }
+    if (s.front() == '"') {
+        size_t i = 1;
+        bool esc = false;
+        while (i < s.size()) {
+            if (esc) { esc = false; ++i; continue; }
+            if (s[i] == '\\') { esc = true; ++i; continue; }
+            if (s[i] == '"') break;
+            ++i;
+        }
+        if (i >= s.size()) return {};
+        auto parsed = parse_json(s.substr(0, i + 1));
+        if (!parsed) return {};
+        s.remove_prefix(i + 1);
+        return parsed;
+    }
+    if (s.front() == '{') {
+        s.remove_prefix(1);
+        JsonObject obj;
+        skip_space(s);
+        if (!s.empty() && s.front() == '}') { s.remove_prefix(1); return JsonValue(std::move(obj)); }
+        while (!s.empty()) {
+            skip_space(s);
+            std::string key;
+            if (s.starts_with(gemma_quote)) {
+                auto kv = parse_gemma4_value(s);
+                if (!kv || !kv->is_string()) return {};
+                key = kv->as_string();
+            } else if (s.front() == '"') {
+                auto kv = parse_gemma4_value(s);
+                if (!kv || !kv->is_string()) return {};
+                key = kv->as_string();
+            } else {
+                const auto colon = s.find(':');
+                if (colon == s.npos) return {};
+                key = std::string(trim(s.substr(0, colon)));
+                s.remove_prefix(colon);
+            }
+            skip_space(s);
+            if (s.empty() || s.front() != ':') return {};
+            s.remove_prefix(1);
+            auto val = parse_gemma4_value(s);
+            if (!val) return {};
+            obj[std::move(key)] = std::move(*val);
+            skip_space(s);
+            if (!s.empty() && s.front() == ',') { s.remove_prefix(1); continue; }
+            if (!s.empty() && s.front() == '}') { s.remove_prefix(1); return JsonValue(std::move(obj)); }
+            return {};
+        }
+        return {};
+    }
+    if (s.front() == '[') {
+        s.remove_prefix(1);
+        JsonArray arr;
+        skip_space(s);
+        if (!s.empty() && s.front() == ']') { s.remove_prefix(1); return JsonValue(std::move(arr)); }
+        while (!s.empty()) {
+            auto item = parse_gemma4_value(s);
+            if (!item) return {};
+            arr.push_back(std::move(*item));
+            skip_space(s);
+            if (!s.empty() && s.front() == ',') { s.remove_prefix(1); continue; }
+            if (!s.empty() && s.front() == ']') { s.remove_prefix(1); return JsonValue(std::move(arr)); }
+            return {};
+        }
+        return {};
+    }
+    size_t end = 0;
+    while (end < s.size() && s[end] != ',' && s[end] != '}' && s[end] != ']' &&
+           whitespace.find(s[end]) == whitespace.npos) ++end;
+    const auto tok = s.substr(0, end);
+    s.remove_prefix(end);
+    if (tok == "true") return JsonValue(true);
+    if (tok == "false") return JsonValue(false);
+    if (tok == "null") return JsonValue(nullptr);
+    return parse_json(tok);
+}
+
 std::string dump_call(const ToolCall& call, ToolSyntax syntax, bool literal = false) {
     const bool llama = syntax == ToolSyntax::llama_json;
+    if (syntax == ToolSyntax::gemma4) {
+        return std::string(gemma_call_open) + "call:" + call.name +
+               format_gemma4_value(JsonValue(call.arguments), false) + std::string(gemma_call_close);
+    }
+    if (syntax == ToolSyntax::deepseek) {
+        return std::string(ds_call_open) + "function" + std::string(ds_sep) + call.name + "\n```json\n" +
+               JsonValue(call.arguments).dump(0) + "\n```" + std::string(ds_call_close);
+    }
+    if (syntax == ToolSyntax::mistral) {
+        return std::string(mistral_calls_open) +
+               JsonValue(JsonArray{JsonObject{{"name", call.name}, {"arguments", call.arguments}}}).dump(0);
+    }
     if (syntax == ToolSyntax::tagged_xml) {
         if (!valid_tag_name(call.name)) throw std::invalid_argument("Invalid XML tool name");
         std::string out = "<tool_call>\n<function=" + call.name + ">\n";
@@ -292,6 +470,26 @@ std::string dump_call(const ToolCall& call, ToolSyntax syntax, bool literal = fa
 std::string tool_instructions(const AgentRequest& req, ToolSyntax syntax, bool qwen4) {
     const bool llama = syntax == ToolSyntax::llama_json;
     if (req.tools.empty() || req.choice == Choice::none) return {};
+    if (syntax == ToolSyntax::gemma4) {
+        std::string out;
+        for (const auto& tool : req.tools) {
+            out += "<|tool>declaration:" + tool.name + "{description:" + std::string(gemma_quote) +
+                   tool.description + std::string(gemma_quote);
+            if (!tool.parameters.empty()) out += ",parameters:" + format_gemma4_schema(tool.parameters);
+            out += "}<tool|>";
+        }
+        return out;
+    }
+    if (syntax == ToolSyntax::mistral) {
+        JsonArray arr;
+        for (const auto& tool : req.tools) {
+            arr.emplace_back(JsonObject{{"type", "function"},
+                                        {"function", JsonObject{{"name", tool.name},
+                                                                {"description", tool.description},
+                                                                {"parameters", tool.parameters}}}});
+        }
+        return "[AVAILABLE_TOOLS]" + JsonValue(std::move(arr)).dump(0) + "[/AVAILABLE_TOOLS]";
+    }
     std::string tools;
     for (const auto& tool : req.tools) {
         JsonObject def{{"name", tool.name}, {"description", tool.description}, {"parameters", tool.parameters}};
@@ -303,6 +501,12 @@ std::string tool_instructions(const AgentRequest& req, ToolSyntax syntax, bool q
                "arguments that best answers the given prompt.\n\n"
                "Respond in the format {\"name\": function name, \"parameters\": dictionary of argument name "
                "and its value}.Do not use variables.\n\n" + tools;
+    }
+    if (syntax == ToolSyntax::deepseek) {
+        return "## Tools\n\nYou have access to the following tools:\n" + tools +
+               "\nTo call a tool, respond with:\n" + std::string(ds_calls_open) + std::string(ds_call_open) +
+               "function" + std::string(ds_sep) + "<tool_name>\n```json\n<arguments_json>\n```" +
+               std::string(ds_call_close) + std::string(ds_calls_close);
     }
     const auto header = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
                         "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n" +
@@ -321,6 +525,56 @@ std::string tool_instructions(const AgentRequest& req, ToolSyntax syntax, bool q
     return header + "For each function call, return a json object with function name and arguments "
                     "within <tool_call></tool_call> XML tags:\n<tool_call>\n"
                     "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
+}
+
+JsonObject build_jinja_context(const AgentRequest& req, const BpeTokenizer& tokenizer, const AgentPrompt& prompt) {
+    JsonArray jmsgs;
+    for (const auto& msg : req.messages) {
+        JsonObject jm;
+        jm["role"] = msg.role == Role::system ? "system"
+                   : msg.role == Role::user ? "user"
+                   : msg.role == Role::assistant ? "assistant" : "tool";
+        std::string text, thought;
+        JsonArray calls;
+        for (const auto& blk : msg.content) {
+            if (const auto* t = std::get_if<Thought>(&blk)) thought += t->text;
+            else if (const auto* s = std::get_if<std::string>(&blk)) text += *s;
+            else if (const auto* c = std::get_if<ToolCall>(&blk)) {
+                calls.emplace_back(JsonObject{
+                    {"id", c->id}, {"type", "function"},
+                    {"function", JsonObject{{"name", c->name}, {"arguments", c->arguments}}}});
+            } else if (const auto* r = std::get_if<ToolResult>(&blk)) {
+                jm["role"] = "tool";
+                jm["tool_call_id"] = r->call_id;
+                if (!r->name.empty()) jm["name"] = r->name;
+                if (r->is_error) text += "Tool error: ";
+                text += r->content;
+            }
+        }
+        jm["content"] = std::move(text);
+        if (!thought.empty()) jm["reasoning_content"] = std::move(thought);
+        if (!calls.empty()) jm["tool_calls"] = std::move(calls);
+        jmsgs.emplace_back(std::move(jm));
+    }
+    JsonArray jtools;
+    if (req.choice != Choice::none) {
+        for (const auto& t : req.tools) {
+            jtools.emplace_back(JsonObject{
+                {"type", "function"},
+                {"function", JsonObject{{"name", t.name}, {"description", t.description}, {"parameters", t.parameters}}}});
+        }
+    }
+    JsonObject ctx;
+    ctx["messages"] = std::move(jmsgs);
+    if (!jtools.empty()) ctx["tools"] = std::move(jtools);
+    ctx["add_generation_prompt"] = true;
+    ctx["bos_token"] = tokenizer.bos_id() >= 0 ? tokenizer.decode_token(tokenizer.bos_id()) : std::string{};
+    ctx["eos_token"] = tokenizer.eos_id() >= 0 ? tokenizer.decode_token(tokenizer.eos_id()) : std::string{};
+    if (req.generation.thinking_mode == ThinkingMode::disabled) ctx["enable_thinking"] = false;
+    else if (req.generation.thinking_mode == ThinkingMode::enabled) ctx["enable_thinking"] = true;
+    else if (prompt.thinking_enabled) ctx["enable_thinking"] = true;
+    if (!req.generation.reasoning_effort.empty()) ctx["reasoning_effort"] = req.generation.reasoning_effort;
+    return ctx;
 }
 
 std::string qwen4_assistant(const Message& msg) {
@@ -385,11 +639,41 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
     const auto reasoning = prepare_reasoning(req, tokenizer, prompt);
     const bool qwen4 = prompt.reasoning_template == ReasoningTemplate::qwen4;
     const bool qwen38 = prompt.reasoning_template == ReasoningTemplate::qwen38;
-    const bool gemma = prompt.reasoning_template == ReasoningTemplate::gemma4;
+    const bool gemma = prompt.reasoning_template == ReasoningTemplate::gemma4 ||
+                       tokenizer.chat_template_kind() == ChatTemplateKind::gemma4;
+    const bool deepseek = format == ChatFormat::deepseek;
+    const bool mistral = format == ChatFormat::mistral;
     const auto tmpl = tokenizer.chat_template();
     const bool forced_tool = req.choice == Choice::required || req.choice == Choice::named;
-    prompt.tool_syntax = qwen4 || (tmpl.find(function_open) != tmpl.npos && tmpl.find(parameter_close) != tmpl.npos)
-        ? ToolSyntax::tagged_xml : llama ? ToolSyntax::llama_json : ToolSyntax::tagged_json;
+    if (gemma && tokenizer.token_id("<|tool_call>") >= 0 && tokenizer.token_id("<tool_call|>") >= 0) {
+        prompt.tool_syntax = ToolSyntax::gemma4;
+    } else if (deepseek && (tmpl.find(ds_calls_open) != tmpl.npos || tokenizer.token_id(ds_calls_open) >= 0)) {
+        prompt.tool_syntax = ToolSyntax::deepseek;
+    } else if (mistral && (tmpl.find(mistral_calls_open) != tmpl.npos || tokenizer.token_id(mistral_calls_open) >= 0)) {
+        prompt.tool_syntax = ToolSyntax::mistral;
+    } else if (qwen4 || (tmpl.find(function_open) != tmpl.npos && tmpl.find(parameter_close) != tmpl.npos)) {
+        prompt.tool_syntax = ToolSyntax::tagged_xml;
+    } else if (llama) {
+        prompt.tool_syntax = ToolSyntax::llama_json;
+    } else {
+        prompt.tool_syntax = ToolSyntax::tagged_json;
+    }
+    if (format == ChatFormat::jinja && !tmpl.empty()) {
+        try {
+            prompt.text = render_jinja_template(tmpl, build_jinja_context(req, tokenizer, prompt));
+            if (prompt.text.ends_with("<think>\n") || prompt.text.ends_with("<think>")) {
+                prompt.open_thought = true;
+                prompt.thinking_enabled = true;
+            }
+            return prompt;
+        } catch (const JinjaError& e) {
+            if (tokenizer.chat_template_source() == ChatTemplateSource::cli_file ||
+                tokenizer.chat_template_source() == ChatTemplateSource::cli_override) {
+                throw std::invalid_argument(std::string("Failed rendering chat template: ") + e.what());
+            }
+            std::clog << "chat_template: Jinja rendering failed (" << e.what() << "); falling back to plain format\n";
+        }
+    }
     const auto instructions = tool_instructions(req, prompt.tool_syntax, qwen4);
     const bool llama_tools_in_user = llama && tmpl.find("tools_in_user_message") != std::string_view::npos;
     bool has_system = !reasoning.system_instruction.empty();
@@ -509,12 +793,55 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
             } else if (const auto* image = std::get_if<Image>(&block)) {
                 add_image(*image);
             } else if (const auto* call = std::get_if<ToolCall>(&block)) {
-                if (!content.empty() && content.back() != '\n') content += '\n';
-                content += dump_call(*call, prompt.tool_syntax);
+                if (prompt.tool_syntax == ToolSyntax::deepseek) {
+                    if (content.find(ds_calls_open) == std::string::npos) content += ds_calls_open;
+                    content += dump_call(*call, prompt.tool_syntax);
+                } else {
+                    if (!content.empty() && content.back() != '\n' && prompt.tool_syntax != ToolSyntax::gemma4)
+                        content += '\n';
+                    content += dump_call(*call, prompt.tool_syntax);
+                }
                 pending = true;
             } else if (const auto* result = std::get_if<ToolResult>(&block)) {
+                if (prompt.tool_syntax == ToolSyntax::deepseek && content.find(ds_calls_open) != std::string::npos &&
+                    !content.ends_with(ds_calls_close)) {
+                    content += ds_calls_close;
+                }
                 flush();
                 if (qwen4) result = ordered_results.at(result_index++);
+                if (prompt.tool_syntax == ToolSyntax::gemma4) {
+                    std::string body_str = (result->is_error ? "Tool error: " : "") + result->content;
+                    std::string resp = "<|tool_response>response:" + (result->name.empty() ? std::string("unknown") : result->name);
+                    if (auto parsed_obj = parse_json(body_str); parsed_obj && parsed_obj->is_object()) {
+                        resp += format_gemma4_value(*parsed_obj, false);
+                    } else {
+                        resp += "{value:" + format_gemma4_value(JsonValue(body_str), false) + "}";
+                    }
+                    resp += "<tool_response|>";
+                    if (last_was_result && !messages.empty()) messages.back().content += resp;
+                    else messages.push_back({"user", std::move(resp)});
+                    last_was_result = true;
+                    continue;
+                }
+                if (prompt.tool_syntax == ToolSyntax::deepseek) {
+                    std::string item = std::string(ds_out_open) + (result->is_error ? "Tool error: " : "") +
+                                       result->content + std::string(ds_out_close);
+                    if (last_was_result && !messages.empty() && messages.back().content.ends_with(ds_outs_close)) {
+                        auto& prev = messages.back().content;
+                        prev.insert(prev.size() - ds_outs_close.size(), item);
+                    } else {
+                        messages.push_back({"user", std::string(ds_outs_open) + item + std::string(ds_outs_close)});
+                    }
+                    last_was_result = true;
+                    continue;
+                }
+                if (prompt.tool_syntax == ToolSyntax::mistral) {
+                    JsonObject entry{{"call_id", result->call_id},
+                                     {"content", (result->is_error ? "Tool error: " : "") + result->content}};
+                    messages.push_back({"tool", "[TOOL_RESULTS]" + JsonValue(JsonArray{std::move(entry)}).dump(0) + "[/TOOL_RESULTS]"});
+                    last_was_result = true;
+                    continue;
+                }
                 ChatMessage reply{qwen4 ? "tool" : llama ? "ipython" : "user",
                                   qwen4 ? "" : llama ? "\"" : "<tool_response>\n"};
                 auto append_text = [&](std::string_view text) {
@@ -543,6 +870,10 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
                 } else messages.push_back(std::move(reply));
                 last_was_result = true;
             }
+        }
+        if (prompt.tool_syntax == ToolSyntax::deepseek && content.find(ds_calls_open) != std::string::npos &&
+            !content.ends_with(ds_calls_close)) {
+            content += ds_calls_close;
         }
         flush();
     }
@@ -592,20 +923,32 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
         prompt.text.resize(prompt.text.size() - opening.size());
     prompt.text += reasoning.generation_prefix;
     if (forced_tool) {
-        const bool bare_json = prompt.tool_syntax == ToolSyntax::llama_json;
-        if (!bare_json) prompt.call_prefix = "<tool_call>\n";
-        if (prompt.tool_syntax == ToolSyntax::tagged_xml) {
-            // '=' can merge with the first letters of the name. With an
-            // unknown tool, stop at the same boundary used by history replay.
-            if (req.choice == Choice::named) {
-                if (!valid_tag_name(req.tool_name)) throw std::invalid_argument("Invalid XML tool name");
-                prompt.call_prefix += function_open;
-                prompt.call_prefix += req.tool_name + ">\n";
-            }
-        } else if (req.choice == Choice::named) {
-            prompt.call_prefix += "{\"name\":" + JsonValue(req.tool_name).dump(0) +
-                                  (bare_json ? ",\"parameters\":" : ",\"arguments\":");
-        } else if (bare_json) prompt.call_prefix = "{";
+        if (prompt.tool_syntax == ToolSyntax::gemma4) {
+            prompt.call_prefix = std::string(gemma_call_open) + "call:";
+            if (req.choice == Choice::named) prompt.call_prefix += req.tool_name + "{";
+        } else if (prompt.tool_syntax == ToolSyntax::deepseek) {
+            prompt.call_prefix = std::string(ds_calls_open) + std::string(ds_call_open) + "function" + std::string(ds_sep);
+            if (req.choice == Choice::named) prompt.call_prefix += req.tool_name + "\n```json\n";
+        } else if (prompt.tool_syntax == ToolSyntax::mistral) {
+            prompt.call_prefix = std::string(mistral_calls_open) + "[";
+            if (req.choice == Choice::named)
+                prompt.call_prefix += "{\"name\":" + JsonValue(req.tool_name).dump(0) + ",\"arguments\":";
+        } else {
+            const bool bare_json = prompt.tool_syntax == ToolSyntax::llama_json;
+            if (!bare_json) prompt.call_prefix = "<tool_call>\n";
+            if (prompt.tool_syntax == ToolSyntax::tagged_xml) {
+                // '=' can merge with the first letters of the name. With an
+                // unknown tool, stop at the same boundary used by history replay.
+                if (req.choice == Choice::named) {
+                    if (!valid_tag_name(req.tool_name)) throw std::invalid_argument("Invalid XML tool name");
+                    prompt.call_prefix += function_open;
+                    prompt.call_prefix += req.tool_name + ">\n";
+                }
+            } else if (req.choice == Choice::named) {
+                prompt.call_prefix += "{\"name\":" + JsonValue(req.tool_name).dump(0) +
+                                      (bare_json ? ",\"parameters\":" : ",\"arguments\":");
+            } else if (bare_json) prompt.call_prefix = "{";
+        }
         prompt.text += prompt.call_prefix;
     }
     return prompt;
@@ -685,6 +1028,93 @@ bool ToolParser::emit_call(std::string_view raw) {
         return match;
     };
     skip_space(raw);
+    if (syntax_ == ToolSyntax::gemma4 && raw.starts_with("call:")) {
+        raw.remove_prefix(5);
+        const auto brace = raw.find('{');
+        if (brace == raw.npos) return false;
+        const auto name = trim(raw.substr(0, brace));
+        const auto* tool = find_tool(name);
+        if (!tool) return false;
+        std::string_view args_sv = raw.substr(brace);
+        auto parsed = parse_gemma4_value(args_sv);
+        skip_space(args_sv);
+        if (!parsed || !parsed->is_object() || !args_sv.empty()) return false;
+        call.name = tool->name;
+        call.arguments = std::move(std::get<JsonObject>(parsed->val));
+        call_(std::move(call));
+        return true;
+    }
+    if (syntax_ == ToolSyntax::deepseek && raw.find(ds_call_open) != raw.npos) {
+        size_t pos = 0;
+        bool any = false;
+        while (true) {
+            const auto open_p = raw.find(ds_call_open, pos);
+            if (open_p == raw.npos) break;
+            const auto close_p = raw.find(ds_call_close, open_p + ds_call_open.size());
+            if (close_p == raw.npos) break;
+            auto body = raw.substr(open_p + ds_call_open.size(), close_p - (open_p + ds_call_open.size()));
+            pos = close_p + ds_call_close.size();
+            const auto sep = body.find(ds_sep);
+            if (sep == body.npos) continue;
+            auto rest = body.substr(sep + ds_sep.size());
+            const auto nl = rest.find('\n');
+            if (nl == rest.npos) continue;
+            const auto name = trim(rest.substr(0, nl));
+            const auto* tool = find_tool(name);
+            if (!tool) continue;
+            auto payload = trim(rest.substr(nl + 1));
+            if (payload.starts_with("```json")) payload.remove_prefix(7);
+            else if (payload.starts_with("```")) payload.remove_prefix(3);
+            if (payload.ends_with("```")) payload.remove_suffix(3);
+            payload = trim(payload);
+            auto parsed = parse_json(payload);
+            if (!parsed || !parsed->is_object()) continue;
+            ToolCall c;
+            c.name = tool->name;
+            c.arguments = std::move(std::get<JsonObject>(parsed->val));
+            call_(std::move(c));
+            any = true;
+        }
+        return any;
+    }
+    if (syntax_ == ToolSyntax::mistral) {
+        // Support both Mistral JSON array [{"name":...,"arguments":...}] and Devstral name[ARGS]{...}
+        if (raw.starts_with('[')) {
+            auto parsed = parse_json(raw);
+            if (!parsed || !parsed->is_array()) return false;
+            bool any = false;
+            for (const auto& entry : parsed->as_array()) {
+                if (!entry.is_object()) continue;
+                const auto& obj = entry.as_object();
+                const auto& name = field(obj, "name");
+                const auto* tool = name.is_string() ? find_tool(name.as_string()) : nullptr;
+                if (!tool) continue;
+                auto args = field(obj, "arguments");
+                if (args.is_string()) {
+                    if (auto p = parse_json(args.as_string())) args = std::move(*p);
+                }
+                if (!args.is_object()) continue;
+                ToolCall c;
+                c.name = tool->name;
+                c.arguments = std::move(std::get<JsonObject>(args.val));
+                call_(std::move(c));
+                any = true;
+            }
+            return any;
+        }
+        const auto args_tag = raw.find("[ARGS]");
+        if (args_tag != raw.npos) {
+            const auto name = trim(raw.substr(0, args_tag));
+            const auto* tool = find_tool(name);
+            if (!tool) return false;
+            auto parsed = parse_json(trim(raw.substr(args_tag + 6)));
+            if (!parsed || !parsed->is_object()) return false;
+            call.name = tool->name;
+            call.arguments = std::move(std::get<JsonObject>(parsed->val));
+            call_(std::move(call));
+            return true;
+        }
+    }
     if (syntax_ == ToolSyntax::tagged_xml &&
         (raw.starts_with(function_open) || raw.starts_with("<function:") || raw.starts_with("<="))) {
         const auto name = read_xml_function_name(raw);
@@ -758,10 +1188,14 @@ bool ToolParser::emit_call(std::string_view raw) {
 }
 
 void ToolParser::drain(bool final) {
-    const bool gemma = reasoning_template_ == ReasoningTemplate::gemma4;
-    const auto open = gemma ? channel_open : think_open;
-    const auto close = gemma ? channel_close : think_close;
-    const std::array markers{open, close, tool_open, tool_close, python_tag};
+    const auto open = reasoning_template_ == ReasoningTemplate::gemma4 ? channel_open
+                    : reasoning_template_ == ReasoningTemplate::mistral ? mistral_think_open
+                    : reasoning_template_ == ReasoningTemplate::harmony ? harmony_think_open : think_open;
+    const auto close = reasoning_template_ == ReasoningTemplate::gemma4 ? channel_close
+                     : reasoning_template_ == ReasoningTemplate::mistral ? mistral_think_close
+                     : reasoning_template_ == ReasoningTemplate::harmony ? harmony_think_close : think_close;
+    const std::array markers{open, close, tool_open, tool_close, python_tag,
+                             gemma_call_open, ds_calls_open, mistral_calls_open};
     while (!pending_.empty()) {
         const std::string_view view(pending_);
         if (mode_ == Mode::thought) {
@@ -774,6 +1208,66 @@ void ToolParser::drain(bool final) {
             }
             pending_.erase(0, end + close.size());
             mode_ = Mode::text;
+            continue;
+        }
+        if (mode_ == Mode::gemma4_call || mode_ == Mode::deepseek_call) {
+            const auto close_tag = mode_ == Mode::gemma4_call ? gemma_call_close : ds_calls_close;
+            const auto found = view.find(close_tag, payload_start_);
+            if (found == view.npos && !final) return;
+            const size_t payload_end = found != view.npos ? found : view.size();
+            const size_t end = found != view.npos ? found + close_tag.size() : view.size();
+            if (found == view.npos) truncated_call_ = true;
+            const bool call = payload_end > payload_start_ &&
+                emit_call(view.substr(payload_start_, payload_end - payload_start_));
+            if (!call && end > injected_) emit_text(view.substr(injected_, end - injected_));
+            consume(end);
+            mode_ = Mode::text;
+            scanned_ = payload_start_ = 0;
+            continue;
+        }
+        if (mode_ == Mode::mistral_call) {
+            // Buffer until matching JSON array ']' or next [TOOL_CALLS] or final EOF.
+            auto tail = view.substr(payload_start_);
+            skip_space(tail);
+            if (!final && tail.empty()) return;
+            if (!tail.empty() && tail.front() == '[') {
+                size_t end = 0, payload_end = 0;
+                for (; scanned_ < view.size(); ++scanned_) {
+                    const char c = view[scanned_];
+                    if (quoted_) {
+                        if (escape_) escape_ = false;
+                        else if (c == '\\') escape_ = true;
+                        else if (c == '"') quoted_ = false;
+                        continue;
+                    }
+                    if (c == '"') quoted_ = true;
+                    else if (c == '[') ++depth_;
+                    else if (c == ']' && --depth_ == 0) {
+                        end = payload_end = scanned_ + 1;
+                        break;
+                    }
+                }
+                if (!end && !final) return;
+                if (!end) { end = view.size(); truncated_call_ = true; }
+                const bool call = payload_end > payload_start_ &&
+                    emit_call(view.substr(payload_start_, payload_end - payload_start_));
+                if (!call && end > injected_) emit_text(view.substr(injected_, end - injected_));
+                consume(end);
+                mode_ = Mode::text;
+                scanned_ = payload_start_ = 0;
+                depth_ = 0;
+                quoted_ = escape_ = false;
+                continue;
+            }
+            const auto next_call = view.find(mistral_calls_open, payload_start_);
+            if (next_call == view.npos && !final) return;
+            const size_t end = next_call != view.npos ? next_call : view.size();
+            const bool call = end > payload_start_ &&
+                emit_call(view.substr(payload_start_, end - payload_start_));
+            if (!call && end > injected_) emit_text(view.substr(injected_, end - injected_));
+            consume(end);
+            mode_ = Mode::text;
+            scanned_ = payload_start_ = 0;
             continue;
         }
         if (mode_ == Mode::tagged || mode_ == Mode::json) {
@@ -884,12 +1378,25 @@ void ToolParser::drain(bool final) {
             return;
         }
         emit_text(view.substr(0, offset));
-        if (!in_code_fence_ && (marker == tool_open || marker == python_tag) && request_.choice != Choice::none && !request_.tools.empty()) {
+        const bool tools_enabled = !in_code_fence_ && request_.choice != Choice::none && !request_.tools.empty();
+        if (tools_enabled && (marker == tool_open || marker == python_tag)) {
             consume(offset);
             mode_ = marker == tool_open ? Mode::tagged : Mode::json;
             scanned_ = payload_start_ = marker.size();
+        } else if (tools_enabled && syntax_ == ToolSyntax::gemma4 && marker == gemma_call_open) {
+            consume(offset);
+            mode_ = Mode::gemma4_call;
+            scanned_ = payload_start_ = marker.size();
+        } else if (tools_enabled && syntax_ == ToolSyntax::deepseek && marker == ds_calls_open) {
+            consume(offset);
+            mode_ = Mode::deepseek_call;
+            scanned_ = payload_start_ = marker.size();
+        } else if (tools_enabled && syntax_ == ToolSyntax::mistral && marker == mistral_calls_open) {
+            consume(offset);
+            mode_ = Mode::mistral_call;
+            scanned_ = payload_start_ = marker.size();
         } else {
-            if (marker == tool_close || marker == tool_open || marker == python_tag) emit_text(marker);
+            if (marker != open && marker != close) emit_text(marker);
             consume(offset + marker.size());
             if (marker == open) mode_ = Mode::thought;
         }

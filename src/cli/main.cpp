@@ -64,7 +64,8 @@ double parse_nonnegative_seconds(std::string_view option, std::string_view value
 
 void print_usage(std::string_view command = {}) {
     const auto show = [&](std::string_view name) { return command.empty() || command == name; };
-    const auto sampling = "  [--temp N] [--top-k N] [--top-p N] [--min-p N] [--repeat-penalty N] [--presence-penalty N] [--seed N]\n";
+    const auto sampling = "  [--temp N] [--top-k N] [--top-p N] [--min-p N] [--repeat-penalty N] [--presence-penalty N] [--seed N]\n"
+                          "  [--chat-template auto|chatml|qwen35|qwen4|llama3|gemma|gemma4|deepseek|mistral|phi|glm|harmony|jinja|plain] [--chat-template-file PATH]\n";
     const auto placement = "  CUDA: [--kv-dtype auto|f32|f16|bf16|fp8|q8_0|k8v4|k4v4|nvfp4|tq3] [--profile FILE|--no-profile] [--threads N] [--cpu-affinity auto|spread|none]\n"
                            "  CUDA: [--fit|--no-fit] [--kv-vram-mb MiB] [--host-kv-mb MiB] [--nvme-kv-gb GiB] [--nvme-kv-dir PATH] [--kv-cache-dir PATH] [--kv-cache-gb GiB]\n"
                            "        [--kv-cache-min-tokens N] [--gdn-state-dtype fp32|bf16]\n"
@@ -561,6 +562,17 @@ bool parse_sampling(std::string_view option, const std::string& value, SamplingP
 }
 
 #if defined(FUSIONRT_ENABLE_CUDA) || defined(FUSIONRT_ENABLE_VULKAN)
+void apply_chat_template_cli(BpeTokenizer& tok, const std::string& tmpl_name, const std::string& tmpl_file) {
+    if (!tmpl_name.empty() && !tmpl_file.empty())
+        throw std::invalid_argument("--chat-template and --chat-template-file cannot be combined");
+    std::string err;
+    if (!tmpl_file.empty()) {
+        if (!tok.set_chat_template_override(tmpl_file, true, &err)) throw std::invalid_argument(err);
+    } else if (!tmpl_name.empty()) {
+        if (!tok.set_chat_template_override(tmpl_name, false, &err)) throw std::invalid_argument(err);
+    }
+}
+
 void apply_cli_model_sampling(const BpeTokenizer& tok, SamplingParams& sampling,
                               const ServeBehaviorDefaults& cli_explicit, bool has_images) {
     agent::AgentRequest probe_req;
@@ -822,7 +834,7 @@ VulkanDraft load_vulkan_draft(VkContext& ctx, const BpeTokenizer& target, const 
 #endif
 
 int cmd_daily(const std::string& cmd, int argc, char** argv) {
-    std::string path, system, host = "127.0.0.1";
+    std::string path, system, host = "127.0.0.1", chat_template_name, chat_template_file;
     ProfileSelection profile;
 #if defined(FUSIONRT_ENABLE_VULKAN) && !defined(FUSIONRT_ENABLE_CUDA)
     std::string backend = "vulkan";
@@ -925,6 +937,8 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
         else if (cmd == "serve" && arg == "--idle-unload") idle_unload = parse_nonnegative_seconds(arg, value);
         else if (cmd == "chat" && arg == "--system") system = value;
         else if (cmd == "chat" && arg == "--max-tokens") steps = parse_integer(arg, value);
+        else if ((cmd == "chat" || cmd == "serve") && arg == "--chat-template") chat_template_name = value;
+        else if ((cmd == "chat" || cmd == "serve") && arg == "--chat-template-file") chat_template_file = value;
         else if ((cmd == "chat" || cmd == "serve") && parse_sampling(arg, value, sampling, &behavior_defaults)) {
             if (cmd == "serve" && arg == "--seed")
                 throw std::invalid_argument("serve does not accept --seed (requests draw per-request seeds)");
@@ -1083,6 +1097,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
             model.enable_native_mtp(ctx, speculative.mtp);
             BpeTokenizer tokenizer;
             load_tokenizer(tokenizer, path);
+            apply_chat_template_cli(tokenizer, chat_template_name, chat_template_file);
             const auto draft = load_vulkan_draft(ctx, tokenizer, speculative, max_seq);
             load_vulkan_model(ctx, model, path, max_seq);
             const auto corpus = speculative.load_corpus(tokenizer, model.config().vocab_size);
@@ -1205,6 +1220,7 @@ int cmd_daily(const std::string& cmd, int argc, char** argv) {
     };
     if (cmd != "serve" || !lazy) load_cuda_assets();
     if (vocabulary.valid()) vocabulary.get();
+    if (cmd == "serve" || cmd == "chat") apply_chat_template_cli(tokenizer, chat_template_name, chat_template_file);
     if (cmd == "inspect") {
         WeightSummary sizes;
         std::string err;
@@ -1823,7 +1839,7 @@ int cmd_run(int argc, char** argv) {
     CudaPlacementOptions placement;
     SamplingParams sampling;
     ServeBehaviorDefaults cli_sampling_overrides;
-    std::string profile_ops, layer_trace, route_trace_path;
+    std::string profile_ops, layer_trace, route_trace_path, chat_template_name, chat_template_file;
     ProfileSelection profile;
     bool stream = false, json_grammar = false, trace_moe = false, cpu_moe_f32 = false;
     bool use_fused = true;
@@ -1873,6 +1889,8 @@ int cmd_run(int argc, char** argv) {
         else if (a == "--ignore-eos") ignore_eos = true;
         else if (a == "--chatml") use_chatml = true;
         else if (a == "--block-diffusion") block_diffusion = true;
+        else if (a == "--chat-template" && i + 1 < argc) chat_template_name = argv[++i];
+        else if (a == "--chat-template-file" && i + 1 < argc) chat_template_file = argv[++i];
         else if (i + 1 < argc && placement.parse(a, argv[i + 1])) ++i;
         else if (i + 1 < argc && parse_sampling(a, argv[i + 1], sampling, &cli_sampling_overrides)) {
             ++i;
@@ -1956,6 +1974,7 @@ int cmd_run(int argc, char** argv) {
         const auto vision_plan = VisionEncoder::plan_weights(model_path.empty() ? std::string{} : mmproj);
         if (!model_path.empty()) {
             load_tokenizer(tok, model_path);
+            apply_chat_template_cli(tok, chat_template_name, chat_template_file);
             if (image_paths.empty() && !chat_mode) {
                 text_ids = tok.encode(format_run_prompt(prompt, tok, use_chatml, 0, {}), true);
                 auto requested = std::max(size_t{1}, text_ids.size()) + std::max(steps, warmup);
@@ -2177,6 +2196,7 @@ int cmd_run(int argc, char** argv) {
         model.enable_native_mtp(ctx, speculative.mtp);
         if (!model_path.empty()) {
             load_tokenizer(tok, model_path);
+            apply_chat_template_cli(tok, chat_template_name, chat_template_file);
             apply_cli_model_sampling(tok, sampling, cli_sampling_overrides, !image_paths.empty());
         }
         const auto draft = load_vulkan_draft(ctx, tok, speculative, max_seq);

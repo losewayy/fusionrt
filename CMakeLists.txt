@@ -287,6 +287,7 @@ set(FUSIONRT_SOURCES
     src/server/agent_reasoning.cpp
     src/server/agent_template.cpp
     src/server/agent_response.cpp
+    src/server/jinja_template.cpp
     src/server/http_request.cpp
     src/server/dashboard.cpp
     src/server/telemetry.cpp

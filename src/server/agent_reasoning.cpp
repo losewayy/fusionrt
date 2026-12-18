@@ -50,6 +50,35 @@ Profile profile(const BpeTokenizer& tokenizer) {
         tokenizer.token_id("<channel|>") >= 0) {
         return {ReasoningTemplate::gemma4, "gemma4", "off", tokenizer.token_id("<channel|>")};
     }
+    if (format == ChatFormat::deepseek) {
+        const auto ds_close = tokenizer.token_id("</think>");
+        if (tokenizer.token_id("<think>") >= 0 && ds_close >= 0 &&
+            (tmpl.empty() || has("<think>") || has("thinking"))) {
+            return {ReasoningTemplate::deepseek, "deepseek", "on", ds_close};
+        }
+        return {};
+    }
+    if (format == ChatFormat::mistral) {
+        const auto m_close = tokenizer.token_id("[/THINK]");
+        if (tokenizer.token_id("[THINK]") >= 0 && m_close >= 0) {
+            return {ReasoningTemplate::mistral, "mistral", "on", m_close};
+        }
+        return {};
+    }
+    if (format == ChatFormat::glm) {
+        const auto g_close = tokenizer.token_id("</think>");
+        if (tokenizer.token_id("<think>") >= 0 && g_close >= 0 && (tmpl.empty() || has("<think>"))) {
+            return {ReasoningTemplate::glm, "glm", "on", g_close};
+        }
+        return {};
+    }
+    if (format == ChatFormat::harmony) {
+        const auto h_close = tokenizer.token_id("<|end|>");
+        if (tokenizer.token_id("<|channel|>") >= 0 && h_close >= 0) {
+            return {ReasoningTemplate::harmony, "harmony", "medium", h_close};
+        }
+        return {};
+    }
     if (format != ChatFormat::chatml) return {};
     const auto close_id = tokenizer.token_id("</think>");
     if (kind == ChatTemplateKind::qwen4 && tokenizer.token_id("<think>") >= 0 && close_id >= 0)
@@ -81,6 +110,11 @@ Profile profile(const BpeTokenizer& tokenizer) {
 }
 
 std::string_view enabled_effort(const Profile& model, std::string_view requested) {
+    if (model.kind == ReasoningTemplate::harmony) {
+        if (requested == "low" || requested == "minimal") return "low";
+        if (requested == "high" || requested == "xhigh" || requested == "max") return "high";
+        return "medium";
+    }
     if (model.kind != ReasoningTemplate::qwen4 && model.kind != ReasoningTemplate::qwen38) return "on";
     if (requested == "low" || requested == "minimal") return "low";
     if (requested == "xhigh" || requested == "max") return "xhigh";
@@ -269,6 +303,7 @@ JsonObject reasoning_capabilities(const BpeTokenizer& tokenizer) {
     switch (model.kind) {
         case ReasoningTemplate::qwen4: efforts = {"off", "low", "high", "xhigh"}; break;
         case ReasoningTemplate::qwen38: efforts = {"off", "low", "medium", "xhigh"}; break;
+        case ReasoningTemplate::harmony: efforts = {"low", "medium", "high"}; break;
         case ReasoningTemplate::generic: mode = "none"; break;
         default: mode = "toggle"; efforts = {"off", "on"}; break;
     }
@@ -337,6 +372,20 @@ ReasoningPlan prepare_reasoning(const AgentRequest& request, const BpeTokenizer&
             if (enabled) plan.system_instruction = "<|think|>\n";
             prompt.open_thought = prompt.thinking_budget > 0;
             if (prompt.open_thought) plan.generation_prefix = "<|channel>thought\n";
+            break;
+        case ReasoningTemplate::deepseek:
+        case ReasoningTemplate::glm:
+            prompt.open_thought = enabled;
+            plan.generation_prefix = enabled ? "<think>\n" : "<think>\n\n</think>\n";
+            break;
+        case ReasoningTemplate::mistral:
+            prompt.open_thought = enabled && prompt.thinking_budget > 0;
+            if (prompt.open_thought) plan.generation_prefix = "[THINK]";
+            break;
+        case ReasoningTemplate::harmony:
+            plan.system_instruction = "Reasoning: " + std::string(effective);
+            prompt.open_thought = prompt.thinking_budget > 0;
+            if (prompt.open_thought) plan.generation_prefix = "<|channel|>analysis<|message|>";
             break;
         case ReasoningTemplate::generic:
             break;

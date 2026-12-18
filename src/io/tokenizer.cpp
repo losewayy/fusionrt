@@ -1390,6 +1390,8 @@ void BpeTokenizer::init_byte_fallback(int vocab_size) {
     hf_pipeline_ = {};
     chat_template_.clear();
     chat_template_source_ = ChatTemplateSource::none;
+    chat_format_override_.reset();
+    chat_kind_override_.reset();
     pretokenizer_.clear();
     end_ids_.clear();
     token_types_.clear();
@@ -1430,6 +1432,8 @@ bool BpeTokenizer::load_from_gguf(const GgufFile& gguf) {
     hf_pipeline_ = {};
     chat_template_ = gguf.get_string("tokenizer.chat_template", gguf.get_string("tokenizer.chat_template.default"));
     chat_template_source_ = chat_template_.empty() ? ChatTemplateSource::none : ChatTemplateSource::gguf;
+    chat_format_override_.reset();
+    chat_kind_override_.reset();
     pretokenizer_ = gguf.get_string("tokenizer.ggml.pre");
     sampling_defaults_ = read_sampling_defaults([&](const char*, const char* suffix) {
         const auto key = std::string("general.sampling.") + suffix;
@@ -2117,27 +2121,130 @@ bool BpeTokenizer::is_end_of_generation(int32_t id) const {
 }
 
 ChatFormat BpeTokenizer::chat_format() const {
-    if (pretokenizer_ == "gemma4" && token_to_id_.contains("<|turn>") && token_to_id_.contains("<turn|>"))
+    if (chat_format_override_) return *chat_format_override_;
+    const bool has_tmpl = !chat_template_.empty();
+    const auto tmpl_has = [&](std::string_view marker) { return chat_template_.find(marker) != std::string::npos; };
+    const auto has_tok = [&](const char* tok) { return token_to_id_.contains(tok); };
+    const std::string_view arch = sampling_defaults_.architecture;
+
+    // 1. Explicit template-driven detection first so an unused <|im_start|> in vocab
+    //    never hijacks a model whose real chat_template uses another protocol.
+    if (has_tmpl) {
+        if ((pretokenizer_ == "gemma4" || tmpl_has("<|turn>")) && has_tok("<|turn>") && has_tok("<turn|>"))
+            return ChatFormat::turn;
+        if (tmpl_has("<|start|>") && tmpl_has("<|message|>")) return ChatFormat::harmony;
+        if (tmpl_has("[gMASK]") && tmpl_has("<|user|>")) return ChatFormat::glm;
+        if (tmpl_has("<\xef\xbd\x9c" "User\xef\xbd\x9c>") || tmpl_has("<\xef\xbd\x9c" "Assistant\xef\xbd\x9c>"))
+            return ChatFormat::deepseek;
+        if (tmpl_has("[INST]") && tmpl_has("[/INST]")) return ChatFormat::mistral;
+        if (tmpl_has("<|user|>") && tmpl_has("<|assistant|>") && tmpl_has("<|end|>")) return ChatFormat::phi;
+        if (tmpl_has("<|im_start|>") && has_chatml()) return ChatFormat::chatml;
+        if (tmpl_has("<|start_header_id|>") && has_tok("<|start_header_id|>") &&
+            has_tok("<|end_header_id|>") && has_tok("<|eot_id|>")) return ChatFormat::llama;
+        if (tmpl_has("<start_of_turn>") && has_tok("<start_of_turn>") && has_tok("<end_of_turn>"))
+            return ChatFormat::turn;
+        // Model carries a complete Jinja conversation template in an unrecognized format:
+        // render it via Jinja rather than silently degrading to plain "user: / assistant: ".
+        if (tmpl_has("messages") && (tmpl_has("{{") || tmpl_has("{%"))) return ChatFormat::jinja;
+    }
+
+    // 2. Template missing (e.g. stripped during GGUF conversion): infer from pretokenizer, architecture, and vocab.
+    if ((pretokenizer_ == "gemma4" || arch == "gemma4") && has_tok("<|turn>") && has_tok("<turn|>"))
         return ChatFormat::turn;
-    const bool has_known_template = chat_template_.find("<|im_start|>") != std::string::npos ||
-                                    chat_template_.find("<|start_header_id|>") != std::string::npos ||
-                                    chat_template_.find("<start_of_turn>") != std::string::npos;
-    auto uses = [&](const char* marker) {
-        return token_to_id_.contains(marker) &&
-               (!has_known_template || chat_template_.find(marker) != std::string::npos);
-    };
-    if (uses("<|im_start|>") && has_chatml()) return ChatFormat::chatml;
-    if (uses("<|start_header_id|>") && token_to_id_.contains("<|end_header_id|>") &&
-        token_to_id_.contains("<|eot_id|>")) return ChatFormat::llama;
-    if (uses("<start_of_turn>") && token_to_id_.contains("<end_of_turn>")) return ChatFormat::turn;
+    if (has_tok("<|start|>") && has_tok("<|message|>") && has_tok("<|channel|>") && has_tok("<|return|>"))
+        return ChatFormat::harmony;
+    if (has_tok("[gMASK]") && has_tok("<sop>") && has_tok("<|user|>") && has_tok("<|assistant|>"))
+        return ChatFormat::glm;
+    if (has_tok("<\xef\xbd\x9c" "User\xef\xbd\x9c>") && has_tok("<\xef\xbd\x9c" "Assistant\xef\xbd\x9c>"))
+        return ChatFormat::deepseek;
+    if ((arch == "mistral" || pretokenizer_ == "tekken") && has_tok("[INST]") && has_tok("[/INST]"))
+        return ChatFormat::mistral;
+    if (arch == "phi3" && has_tok("<|user|>") && has_tok("<|assistant|>") && has_tok("<|end|>"))
+        return ChatFormat::phi;
+    if (has_chatml()) return ChatFormat::chatml;
+    if (has_tok("<|start_header_id|>") && has_tok("<|end_header_id|>") && has_tok("<|eot_id|>"))
+        return ChatFormat::llama;
+    if (has_tok("<start_of_turn>") && has_tok("<end_of_turn>")) return ChatFormat::turn;
+    if (has_tok("[INST]") && has_tok("[/INST]")) return ChatFormat::mistral;
+    if (has_tok("<|user|>") && has_tok("<|assistant|>") && has_tok("<|end|>")) return ChatFormat::phi;
     return ChatFormat::plain;
 }
 
 ChatTemplateKind BpeTokenizer::chat_template_kind() const {
-    if (pretokenizer_ == "gemma4") return ChatTemplateKind::gemma4;
-    if (pretokenizer_ == "qwen35") return ChatTemplateKind::qwen35;
-    if (pretokenizer_ == "qwen4") return ChatTemplateKind::qwen4;
-    return ChatTemplateKind::generic;
+    if (chat_kind_override_) return *chat_kind_override_;
+    const std::string_view arch = sampling_defaults_.architecture;
+    if (pretokenizer_ == "gemma4" || (arch == "gemma4" && token_to_id_.contains("<|turn>")))
+        return ChatTemplateKind::gemma4;
+    if (pretokenizer_ == "qwen4" || arch == "qwen4exp") return ChatTemplateKind::qwen4;
+    if (pretokenizer_ == "qwen35" || arch == "qwen35" || arch == "qwen35moe" || arch == "clover_moe")
+        return ChatTemplateKind::qwen35;
+    switch (chat_format()) {
+        case ChatFormat::deepseek: return ChatTemplateKind::deepseek;
+        case ChatFormat::mistral: return ChatTemplateKind::mistral;
+        case ChatFormat::phi: return ChatTemplateKind::phi;
+        case ChatFormat::glm: return ChatTemplateKind::glm;
+        case ChatFormat::harmony: return ChatTemplateKind::harmony;
+        default: return ChatTemplateKind::generic;
+    }
+}
+
+bool BpeTokenizer::set_chat_template_override(std::string_view spec, bool is_file, std::string* err) {
+    if (is_file) {
+        const std::filesystem::path file(std::u8string(spec.begin(), spec.end()));
+        const auto text = read_sibling_text(file);
+        if (text.empty()) {
+            if (err) *err = "Cannot read chat template file (missing or empty): " + std::string(spec);
+            return false;
+        }
+        chat_template_ = text;
+        chat_template_source_ = ChatTemplateSource::cli_file;
+        chat_format_override_ = ChatFormat::jinja;
+        chat_kind_override_.reset();
+        return true;
+    }
+    std::string lower(spec.size(), '\0');
+    std::transform(spec.begin(), spec.end(), lower.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (lower.empty() || lower == "auto") {
+        chat_format_override_.reset();
+        chat_kind_override_.reset();
+        return true;
+    }
+    chat_kind_override_.reset();
+    if (lower == "chatml" || lower == "qwen") chat_format_override_ = ChatFormat::chatml;
+    else if (lower == "qwen35") { chat_format_override_ = ChatFormat::chatml; chat_kind_override_ = ChatTemplateKind::qwen35; }
+    else if (lower == "qwen4") { chat_format_override_ = ChatFormat::chatml; chat_kind_override_ = ChatTemplateKind::qwen4; }
+    else if (lower == "llama" || lower == "llama3") chat_format_override_ = ChatFormat::llama;
+    else if (lower == "gemma" || lower == "turn") chat_format_override_ = ChatFormat::turn;
+    else if (lower == "gemma4") { chat_format_override_ = ChatFormat::turn; chat_kind_override_ = ChatTemplateKind::gemma4; }
+    else if (lower == "deepseek" || lower == "deepseek2") { chat_format_override_ = ChatFormat::deepseek; chat_kind_override_ = ChatTemplateKind::deepseek; }
+    else if (lower == "mistral") { chat_format_override_ = ChatFormat::mistral; chat_kind_override_ = ChatTemplateKind::mistral; }
+    else if (lower == "phi" || lower == "phi3" || lower == "phi4") { chat_format_override_ = ChatFormat::phi; chat_kind_override_ = ChatTemplateKind::phi; }
+    else if (lower == "glm" || lower == "glm4") { chat_format_override_ = ChatFormat::glm; chat_kind_override_ = ChatTemplateKind::glm; }
+    else if (lower == "harmony" || lower == "gpt-oss") { chat_format_override_ = ChatFormat::harmony; chat_kind_override_ = ChatTemplateKind::harmony; }
+    else if (lower == "plain") chat_format_override_ = ChatFormat::plain;
+    else if (lower == "jinja") {
+        if (chat_template_.empty()) {
+            if (err) *err = "--chat-template jinja requires an embedded chat_template or --chat-template-file";
+            return false;
+        }
+        chat_format_override_ = ChatFormat::jinja;
+    } else {
+        if (err) *err = "Unsupported --chat-template value: " + std::string(spec) +
+                        " (expected auto|chatml|qwen35|qwen4|llama3|gemma|gemma4|deepseek|mistral|phi|glm|harmony|jinja|plain)";
+        return false;
+    }
+    chat_template_source_ = ChatTemplateSource::cli_override;
+    return true;
+}
+
+std::string BpeTokenizer::chat_template_warning() const {
+    if (chat_format() == ChatFormat::plain && chat_template_source_ != ChatTemplateSource::cli_override) {
+        return "No chat template found and vocabulary did not match a known protocol; falling back to plain 'role: content' formatting. "
+               "Pass --chat-template <name> or --chat-template-file <path.jinja> to specify the model's native format.";
+    }
+    return {};
 }
 
 std::string BpeTokenizer::format_chat_messages(const std::vector<ChatMessage>& msgs,
@@ -2165,7 +2272,7 @@ std::string BpeTokenizer::format_chat_messages(const std::vector<ChatMessage>& m
         }
         if (add_generation_prompt) {
             out += "<|im_start|>assistant\n";
-            if (pretokenizer_ == "qwen35" &&
+            if (chat_template_kind() == ChatTemplateKind::qwen35 &&
                 (chat_template_.find("enable_thinking is true") != std::string::npos ||
                  chat_template_.find("'<think>\\n'") != std::string::npos ||
                  chat_template_.find("\"<think>\\n\"") != std::string::npos)) {
@@ -2190,7 +2297,7 @@ std::string BpeTokenizer::format_chat_messages(const std::vector<ChatMessage>& m
         }
         if (add_generation_prompt) out += header("assistant");
     } else if (format == ChatFormat::turn) {
-        if (pretokenizer_ == "gemma4") {
+        if (chat_template_kind() == ChatTemplateKind::gemma4) {
             for (const auto& msg : msgs) {
                 out += std::string("<|turn>") + (msg.role == "assistant" ? "model" : msg.role) +
                        "\n";
@@ -2213,6 +2320,77 @@ std::string BpeTokenizer::format_chat_messages(const std::vector<ChatMessage>& m
             system.clear();
         }
         if (add_generation_prompt) out += "<start_of_turn>model\n";
+    } else if (format == ChatFormat::deepseek) {
+        constexpr std::string_view ds_bos = "<\xef\xbd\x9c" "begin\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>";
+        constexpr std::string_view ds_eos = "<\xef\xbd\x9c" "end\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>";
+        constexpr std::string_view ds_user = "<\xef\xbd\x9c" "User\xef\xbd\x9c>";
+        constexpr std::string_view ds_asst = "<\xef\xbd\x9c" "Assistant\xef\xbd\x9c>";
+        if (!add_bos_default_ && token_to_id_.contains(std::string(ds_bos))) out += ds_bos;
+        for (const auto& msg : msgs) {
+            if (msg.role == "system") {
+                append_content(msg);
+                if (!msg.content.empty() && msg.content.back() != '\n') out += "\n\n";
+            } else if (msg.role == "assistant") {
+                out += ds_asst;
+                append_content(msg);
+                out += ds_eos;
+            } else {
+                out += ds_user;
+                append_content(msg);
+            }
+        }
+        if (add_generation_prompt) out += ds_asst;
+    } else if (format == ChatFormat::mistral) {
+        const bool has_sys_tags = token_to_id_.contains("[SYSTEM_PROMPT]") && token_to_id_.contains("[/SYSTEM_PROMPT]");
+        std::string pending_sys;
+        for (const auto& msg : msgs) {
+            if (msg.role == "system") {
+                if (has_sys_tags) {
+                    out += "[SYSTEM_PROMPT]";
+                    append_content(msg);
+                    out += "[/SYSTEM_PROMPT]";
+                } else {
+                    if (!pending_sys.empty()) pending_sys += "\n\n";
+                    pending_sys += msg.content;
+                }
+            } else if (msg.role == "user") {
+                out += "[INST]";
+                if (!pending_sys.empty()) {
+                    out += pending_sys + "\n\n";
+                    pending_sys.clear();
+                }
+                append_content(msg);
+                out += "[/INST]";
+            } else if (msg.role == "tool") {
+                append_content(msg);
+            } else {
+                append_content(msg);
+                if (token_to_id_.contains("</s>")) out += "</s>";
+            }
+        }
+    } else if (format == ChatFormat::phi) {
+        for (const auto& msg : msgs) {
+            out += "<|" + msg.role + "|>\n";
+            append_content(msg);
+            out += "<|end|>\n";
+        }
+        if (add_generation_prompt) out += "<|assistant|>\n";
+    } else if (format == ChatFormat::glm) {
+        if (!add_bos_default_ && token_to_id_.contains("[gMASK]") && token_to_id_.contains("<sop>"))
+            out += "[gMASK]<sop>";
+        for (const auto& msg : msgs) {
+            const std::string role_tag = msg.role == "tool" ? "observation" : msg.role;
+            out += "<|" + role_tag + "|>\n";
+            append_content(msg);
+        }
+        if (add_generation_prompt) out += "<|assistant|>\n";
+    } else if (format == ChatFormat::harmony) {
+        for (const auto& msg : msgs) {
+            out += "<|start|>" + msg.role + "<|message|>";
+            append_content(msg);
+            out += "<|end|>";
+        }
+        if (add_generation_prompt) out += "<|start|>assistant";
     } else {
         for (const auto& msg : msgs) {
             out += msg.role + ": ";

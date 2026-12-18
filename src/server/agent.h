@@ -49,7 +49,7 @@ struct Message {
 
 enum class Choice { automatic, none, required, named };
 enum class ThinkingMode { auto_default, disabled, enabled };
-enum class ReasoningTemplate { generic, qwen3, qwen35, qwen38, qwen4, gemma4 };
+enum class ReasoningTemplate { generic, qwen3, qwen35, qwen38, qwen4, gemma4, deepseek, mistral, glm, harmony };
 
 struct GenerationParams {
     int max_tokens = std::numeric_limits<int>::max();
@@ -71,7 +71,19 @@ struct AgentRequest {
     bool stream_usage = false;
 };
 
-enum class ToolSyntax { tagged_json, tagged_xml, llama_json };
+enum class ToolSyntax { tagged_json, tagged_xml, llama_json, gemma4, deepseek, mistral };
+
+inline const char* tool_syntax_name(ToolSyntax s) {
+    switch (s) {
+        case ToolSyntax::tagged_json: return "tagged_json";
+        case ToolSyntax::tagged_xml: return "tagged_xml";
+        case ToolSyntax::llama_json: return "llama_json";
+        case ToolSyntax::gemma4: return "gemma4";
+        case ToolSyntax::deepseek: return "deepseek";
+        case ToolSyntax::mistral: return "mistral";
+    }
+    return "tagged_json";
+}
 
 struct AgentPrompt {
     std::string text;
@@ -117,7 +129,7 @@ public:
     bool in_thought() const { return mode_ == Mode::thought; }
 
 private:
-    enum class Mode { text, thought, tagged, json };
+    enum class Mode { text, thought, tagged, json, gemma4_call, deepseek_call, mistral_call };
     void emit_text(std::string_view text);
     bool emit_call(std::string_view payload);
     void consume(size_t bytes);

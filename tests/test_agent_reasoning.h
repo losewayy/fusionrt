@@ -1,6 +1,7 @@
 #pragma once
 
 #include "agent.h"
+#include "jinja_template.h"
 #include "test_temp_directory.h"
 
 #include <algorithm>
@@ -291,6 +292,155 @@ inline void test_native_reasoning() {
               hf_tok.chat_template().find("<|im_end|>") != std::string_view::npos &&
               hf_tok.is_end_of_generation(0) && hf_tok.is_end_of_generation(2),
               "HF metadata normalizes text_config arch, array chat_template, do_sample=false, and turn-end EOS");
+    }
+
+    // Multi-family chat templates, Gemma4/DeepSeek/Mistral native tools, Jinja2 engine & overrides.
+    {
+        auto make_tok = [](std::string arch, std::string pre, std::string tmpl, std::vector<std::string> extra_toks) {
+            TestTempDirectory tmp{"family_tok"};
+            const auto path = (tmp.dir / "m.gguf").string();
+            std::vector<std::string> tokens{"<pad>", "<bos>", "<eos>"};
+            for (auto& t : extra_toks) tokens.push_back(std::move(t));
+            for (int b = 33; b <= 126; ++b) tokens.emplace_back(1, static_cast<char>(b));
+            const std::map<std::string, GgufMetaValue> meta{
+                {"general.architecture", arch},
+                {"tokenizer.ggml.model", std::string(pre == "gemma4" ? "gemma4" : "gpt2")},
+                {"tokenizer.ggml.pre", pre},
+                {"tokenizer.ggml.tokens", tokens},
+                {"tokenizer.ggml.bos_token_id", uint32_t{1}},
+                {"tokenizer.ggml.eos_token_id", uint32_t{2}},
+                {"tokenizer.chat_template", tmpl}};
+            GgufFile gguf;
+            BpeTokenizer tok;
+            std::string err;
+            if (!GgufFile::write_v3(path, meta, {}, &err) || !gguf.load(path, &err) || !tok.load_from_gguf(gguf))
+                throw std::runtime_error("Family tokenizer: " + err);
+            return tok;
+        };
+
+        // 1. Gemma 4 native tool declarations, streaming <|tool_call>call:... parsing, and <|tool_response> replay.
+        const auto gemma_tools_tok = make_tok("gemma4", "gemma4", "<|turn>model\n",
+            {"<|turn>", "<turn|>", "<|think|>", "<|channel>", "<channel|>",
+             "<|tool>", "<tool|>", "<|tool_call>", "<tool_call|>", "<|tool_response>", "<tool_response|>", "<|\"|>"});
+        const auto g4_req = parse(R"({
+            "messages":[{"role":"user","content":"Weather in Paris?"},
+                        {"role":"assistant","content":null,"tool_calls":[{"type":"function","id":"c1","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\",\"days\":3}"}}]},
+                        {"role":"tool","tool_call_id":"c1","content":"{\"temp\":22}"}],
+            "tools":[{"type":"function","function":{"name":"get_weather","description":"Fetch weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}}}]
+        })");
+        const auto g4_prompt = render_prompt(g4_req, gemma_tools_tok);
+        check(g4_prompt.tool_syntax == ToolSyntax::gemma4 &&
+              g4_prompt.text.find("<|tool>declaration:get_weather{description:<|\"|>Fetch weather<|\"|>") != std::string::npos &&
+              g4_prompt.text.find("<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>,days:3}<tool_call|>") != std::string::npos &&
+              g4_prompt.text.find("<|tool_response>response:get_weather{temp:22}<tool_response|>") != std::string::npos,
+              "Gemma 4 native tool declarations, calls, and responses");
+        std::vector<ToolCall> g4_calls;
+        ToolParser g4_parser(g4_req, g4_prompt, [](std::string_view) {}, [&](ToolCall c) { g4_calls.push_back(std::move(c)); });
+        const std::string g4_stream = "<|tool_call>call:get_weather{city:<|\"|>Tokyo<|\"|>,days:2,flags:[true,null]}<tool_call|>";
+        for (char c : g4_stream) g4_parser.push(std::string_view(&c, 1));
+        g4_parser.finish();
+        check(g4_calls.size() == 1 && g4_calls[0].name == "get_weather" &&
+              g4_calls[0].arguments.at("city").as_string() == "Tokyo" &&
+              g4_calls[0].arguments.at("days").as_int() == 2 &&
+              g4_calls[0].arguments.at("flags").as_array().size() == 2,
+              "Gemma 4 streaming <|tool_call> parser handles <|\"> strings, ints, arrays");
+
+        // 2. DeepSeek R1/V3 detection (even if <|im_start|> sits unused in vocab!) + native tool calls.
+        const auto ds_tok = make_tok("deepseek2", "deepseek-v3",
+            "{{ '<\xef\xbd\x9c" "User\xef\xbd\x9c><\xef\xbd\x9c" "Assistant\xef\xbd\x9c><think>' }}",
+            {"<|im_start|>", "<|im_end|>",
+             "<\xef\xbd\x9c" "begin\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>",
+             "<\xef\xbd\x9c" "end\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>",
+             "<\xef\xbd\x9c" "User\xef\xbd\x9c>", "<\xef\xbd\x9c" "Assistant\xef\xbd\x9c>",
+             "<think>", "</think>",
+             "<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "begin\xef\xbd\x9c>",
+             "<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "end\xef\xbd\x9c>"});
+        check(ds_tok.chat_format() == ChatFormat::deepseek && ds_tok.chat_template_kind() == ChatTemplateKind::deepseek,
+              "DeepSeek template is never hijacked by unused <|im_start|> in vocab");
+        const auto ds_prompt = render_prompt(g4_req, ds_tok);
+        check(ds_prompt.tool_syntax == ToolSyntax::deepseek && ds_prompt.reasoning_template == ReasoningTemplate::deepseek &&
+              ds_prompt.text.find("<\xef\xbd\x9c" "User\xef\xbd\x9c>Weather in Paris?") != std::string::npos &&
+              ds_prompt.text.ends_with("<\xef\xbd\x9c" "Assistant\xef\xbd\x9c><think>\n"),
+              "DeepSeek native turns and open <think> generation prefix");
+        std::vector<ToolCall> ds_calls;
+        ToolParser ds_parser(g4_req, ds_prompt, [](std::string_view) {}, [&](ToolCall c) { ds_calls.push_back(std::move(c)); });
+        ds_parser.push("thinking</think><\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "begin\xef\xbd\x9c>"
+                       "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "begin\xef\xbd\x9c>function"
+                       "<\xef\xbd\x9c" "tool\xe2\x96\x81" "sep\xef\xbd\x9c>get_weather\n```json\n{\"city\":\"Rome\"}\n```"
+                       "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>"
+                       "<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "end\xef\xbd\x9c>");
+        ds_parser.finish();
+        check(ds_calls.size() == 1 && ds_calls[0].arguments.at("city").as_string() == "Rome",
+              "DeepSeek streaming native tool call parser");
+
+        // 3. Mistral native [INST] / [THINK] / [AVAILABLE_TOOLS] / [TOOL_CALLS] (JSON array & [ARGS]).
+        const auto mis_tok = make_tok("mistral", "tekken", "[INST] [/INST] [TOOL_CALLS]",
+            {"[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "</s>"});
+        check(mis_tok.chat_format() == ChatFormat::mistral, "Mistral format detection");
+        const auto mis_prompt = render_prompt(g4_req, mis_tok);
+        check(mis_prompt.tool_syntax == ToolSyntax::mistral && mis_prompt.reasoning_template == ReasoningTemplate::mistral &&
+              mis_prompt.text.find("[AVAILABLE_TOOLS]") != std::string::npos &&
+              mis_prompt.text.find("[INST]Weather in Paris?[/INST]") != std::string::npos,
+              "Mistral native turns and tool definitions");
+        std::vector<ToolCall> mis_calls;
+        std::string mis_thought;
+        ToolParser mis_parser(g4_req, mis_prompt, [](std::string_view) {},
+                              [&](ToolCall c) { mis_calls.push_back(std::move(c)); },
+                              [&](std::string_view t) { mis_thought += t; });
+        mis_parser.push("[THINK]plan[/THINK][TOOL_CALLS][{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Berlin\"}}]");
+        mis_parser.finish();
+        check(mis_thought == "plan" && mis_calls.size() == 1 && mis_calls[0].arguments.at("city").as_string() == "Berlin",
+              "Mistral [THINK] and [TOOL_CALLS] JSON array parser");
+
+        // 4. Phi-3/4, GLM-4, Harmony detection & fallback warning + CLI override.
+        const auto phi_tok = make_tok("phi3", "", "", {"<|system|>", "<|user|>", "<|assistant|>", "<|end|>"});
+        check(phi_tok.chat_format() == ChatFormat::phi &&
+              phi_tok.format_chat_messages({{"user", "hi"}}) == "<|user|>\nhi<|end|>\n<|assistant|>\n",
+              "Phi-3/4 architecture+vocab inference when template missing");
+        const auto glm_tok = make_tok("glm4", "", "", {"[gMASK]", "<sop>", "<|user|>", "<|assistant|>", "<think>", "</think>"});
+        check(glm_tok.chat_format() == ChatFormat::glm &&
+              glm_tok.format_chat_messages({{"user", "hi"}}).find("<|user|>\nhi<|assistant|>\n") != std::string::npos,
+              "GLM-4 format inference");
+        const auto har_tok = make_tok("gptoss", "", "", {"<|start|>", "<|message|>", "<|channel|>", "<|end|>", "<|return|>"});
+        check(har_tok.chat_format() == ChatFormat::harmony &&
+              reasoning_capabilities(har_tok).at("efforts").dump(0) == R"(["low","medium","high"])",
+              "Harmony format and effort levels");
+        auto unknown_tok = make_tok("custom", "", "", {});
+        check(unknown_tok.chat_format() == ChatFormat::plain && !unknown_tok.chat_template_warning().empty(),
+              "Unknown model warns clearly on plain fallback");
+        std::string ov_err;
+        check(unknown_tok.set_chat_template_override("chatml", false, &ov_err) &&
+              unknown_tok.chat_format() == ChatFormat::chatml && unknown_tok.chat_template_warning().empty(),
+              "Explicit --chat-template override switches format and clears warning");
+
+        // 5. Sandboxed C++20 Jinja2 engine (macros, namespace, loops, filters, tojson, custom .jinja file).
+        const std::string jinja_src = R"jinja(
+{%- macro tag(role, body) -%}<{{ role|upper }}>{{ body|trim }}</{{ role|upper }}>{%- endmacro -%}
+{%- set ns = namespace(seen=0) -%}
+{%- for m in messages -%}
+{%- set ns.seen = ns.seen + 1 -%}
+{{- tag(m.role, m.content) -}}
+{%- if not loop.last %}\n{% endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt and enable_thinking is defined and enable_thinking is true -%}<THINK>{%- endif -%}
+)jinja";
+        JsonObject jctx{
+            {"messages", JsonArray{JsonObject{{"role", "user"}, {"content", "  hello  "}}}},
+            {"add_generation_prompt", true},
+            {"enable_thinking", true}};
+        check(render_jinja_template(jinja_src, jctx) == "<USER>hello</USER><THINK>",
+              "Jinja2 evaluator handles macros, namespace, loops, filters, and conditionals");
+        TestTempDirectory jtmp{"jinja_override"};
+        const auto jfile = jtmp.dir / "custom.jinja";
+        {
+            std::ofstream jf(jfile, std::ios::binary);
+            jf << "{%- for m in messages -%}[{{ m.role }}]{{ m.content }}{%- endfor -%}{% if add_generation_prompt %}[asst]{% endif %}";
+        }
+        check(unknown_tok.set_chat_template_override(jfile.string(), true, &ov_err) &&
+              unknown_tok.chat_format() == ChatFormat::jinja &&
+              unknown_tok.chat_template_source() == ChatTemplateSource::cli_file &&
+              render_prompt(chat(), unknown_tok).text == "[user]Q[asst]",
+              "--chat-template-file renders external Jinja template cleanly");
     }
 }
 
