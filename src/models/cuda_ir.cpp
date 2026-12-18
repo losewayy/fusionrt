@@ -2,6 +2,7 @@
 #include "../cuda/epilogue/elementwise_ops.h"
 #include "../cuda/sequence/block_diffusion.h"
 #include "../cuda/sequence/flash_attention.h"
+#include "../cuda/sequence/gdn_output.h"
 #include "cuda_trace.h"
 #include "cuda_profile.h"
 #include "../core/moe_route_trace.h"
@@ -357,7 +358,10 @@ void execute_ir_graph_cuda(
                         }
                     }
                 }
-                if (node.share_quantized_activation && (rows == 1 || decode_math || rows <= 8 || rows >= ctx.mmq_crossover_m())) {
+                const bool allow_shared_q8 = node.share_quantized_activation &&
+                    (ctx.info().sm_major >= 8 || rows >= ctx.mmq_crossover_m()) &&
+                    (rows == 1 || decode_math || rows <= 8 || rows >= ctx.mmq_crossover_m());
+                if (allow_shared_q8) {
                     bufs[node.out] = ctx.scratch_arena().alloc_tensor({rows, node.input_cols}, DType::Q8_1);
                     non_carry_busy_until = std::max(non_carry_busy_until, last_use[node.out]);
                     const auto quantize = decode_math ? cuda_ops::quantize_decode_rows_q8_1 : cuda_ops::quantize_x_q8_1;
@@ -397,16 +401,21 @@ void execute_ir_graph_cuda(
                                 dispatch_linear(ctx, in_p, w, out, rows, cols, node.input_cols, use_fused, verify, linear,
                                                 decode_math, jit);
                             }
-                        } else if (rows == 1 || decode_math || rows < ctx.mmq_crossover_m()) {
+                        } else if ((rows == 1 || decode_math || (rows <= 8 && rows < ctx.mmq_crossover_m())) &&
+                                   (decode_gemv(w.dtype) || ctx.info().sm_major >= 8 || has_weight_codec_int8(w.dtype))) {
 #ifdef FUSIONRT_HAS_NVRTC
                             if (jit && jit->spec.op == cuda_jit::DecodeOp::gemv &&
                                 try_decode_jit(ctx, jit, {in_p, w.ptr(), out}, linear)) return;
 #endif
                             dispatch_q8_1_decode_rows(ctx, in_p, w, out, rows, cols, node.input_cols, linear);
-                        } else {
+                        } else if (prefill_mmq(w.dtype)) {
                             if constexpr (Observe) CudaLinearObservation::record(linear, CudaLinearExecution::Int8Tensor);
                             cuda_ops::mmq_tuned_q8_1(in_p, w.ptr(), w.dtype, out, rows, cols, node.input_cols,
                                                     ctx.stream(), ctx.cost_hardware(), verify ? nullptr : &scratch);
+                        } else {
+                            if constexpr (Observe) CudaLinearObservation::record(linear, CudaLinearExecution::Int8Tensor);
+                            cuda_ops::codec_mmq_q8_1(in_p, w.ptr(), w.dtype, out, rows, cols, node.input_cols,
+                                                    ctx.stream(), ctx.cost_hardware());
                         }
                     };
                     const Tensor& w = *node.weight;
@@ -572,10 +581,13 @@ void execute_ir_graph_cuda(
                         q_stride = q_dim;
                     }
                     const auto* next = ni + 1 < num_nodes ? &g.nodes[ni + 1] : nullptr;
+                    const bool next_q8 = next && next->alive && next->op == OpKind::LINEAR &&
+                        next->inputs[0] == node.out && last_use[node.out] == ni + 1 &&
+                        (decode_gemv(next->weight->dtype) ||
+                         (ctx.info().sm_major >= 8 && supports_ir_q8_1_weight(next->weight)));
                     const bool quantize_output = !compacted && !g.block_preview && use_fused &&
-                        (rows == 1 || decode_math) && hd % 32 == 0 && hd <= 256 &&
-                        next && next->alive && next->op == OpKind::LINEAR && next->inputs[0] == node.out &&
-                        last_use[node.out] == ni + 1 && decode_gemv(next->weight->dtype);
+                        (rows == 1 || decode_math || (pos_dev && rows <= 8 && rows < ctx.mmq_crossover_m())) &&
+                        hd % 32 == 0 && hd <= 256 && next_q8;
                     if (quantize_output) {
                         bufs[node.out] = cuda_scratch(ctx, {rows, q_dim}, DType::Q8_1);
                         non_carry_busy_until = std::max(non_carry_busy_until, last_use[node.out]);
@@ -748,7 +760,20 @@ void execute_ir_graph_cuda(
                     const float* z_p = bufs[node.inputs[1]].ptr<float>() + node.input_offsets[1];
                     const float* a_p = bufs[node.inputs[2]].ptr<float>() + node.input_offsets[2];
                     const float* b_p = bufs[node.inputs[3]].ptr<float>() + node.input_offsets[3];
-                    Tensor& gdn_out = get_out_buf(node.out, v_dim, rows);
+                    const auto* next = ni + 1 < num_nodes ? &g.nodes[ni + 1] : nullptr;
+                    const bool next_q8 = next && next->alive && next->op == OpKind::LINEAR &&
+                        next->inputs[0] == node.out && last_use[node.out] == ni + 1 &&
+                        (decode_gemv(next->weight->dtype) ||
+                         (ctx.info().sm_major >= 8 && supports_ir_q8_1_weight(next->weight)));
+                    const bool quantize_gdn = !(replay && rows > 1) && use_fused &&
+                        ((rows == 1 && dv >= 64 && (dk == 64 || dk == 128)) ||
+                         (rows >= ctx.mmq_crossover_m() && supports_cuda_mmq_prefill(next ? next->weight->dtype : DType::F32))) &&
+                        cuda_ops::gdn_can_pack_output(rows, dk, dv, bf16_state) && next_q8;
+                    if (quantize_gdn) {
+                        bufs[node.out] = cuda_scratch(ctx, {rows, v_dim}, DType::Q8_1);
+                        non_carry_busy_until = std::max(non_carry_busy_until, last_use[node.out]);
+                    }
+                    Tensor& gdn_out = quantize_gdn ? bufs[node.out] : get_out_buf(node.out, v_dim, rows);
                     if (replay && rows > 1) {
                         const std::array<int, 4> strides{g.values[node.inputs[0]].cols, g.values[node.inputs[1]].cols,
                             g.values[node.inputs[2]].cols, g.values[node.inputs[3]].cols};
@@ -761,12 +786,23 @@ void execute_ir_graph_cuda(
                             if (dv >= 64 && (dk == 64 || dk == 128)) {
                                 scratch = cuda_scratch(ctx, {conv_dim + v_dim + 2 * nv}).ptr<float>();
                             }
-                            cuda_ops::fused_gated_deltanet_step_f32(
-                                qkv_p, z_p, a_p, b_p,
-                                L.conv_w.ptr<float>(), L.conv_bias.ptr<float>(), L.A_log.ptr<float>(), L.dt_bias.ptr<float>(),
-                                L.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
-                                gdn_out.ptr<float>(), nk, nv, dk, dv, node.norm_eps, q_scale, ctx.stream(), scratch,
-                                cfg.tiled_value_heads, L.cfg.conv_kernel_size, bf16_state);
+                            if (quantize_gdn) {
+                                cuda_ops::GdnOutput gdn_y;
+                                gdn_y.q8_1 = gdn_out.ptr<BlockQ8_1>();
+                                cuda_ops::fused_gated_deltanet_step(
+                                    qkv_p, z_p, a_p, b_p,
+                                    L.conv_w.ptr<float>(), L.conv_bias.ptr<float>(), L.A_log.ptr<float>(), L.dt_bias.ptr<float>(),
+                                    L.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
+                                    gdn_y, nk, nv, dk, dv, node.norm_eps, q_scale, ctx.stream(), scratch,
+                                    cfg.tiled_value_heads, L.cfg.conv_kernel_size, bf16_state, L.cfg.sigmoid_output_gate);
+                            } else {
+                                cuda_ops::fused_gated_deltanet_step_f32(
+                                    qkv_p, z_p, a_p, b_p,
+                                    L.conv_w.ptr<float>(), L.conv_bias.ptr<float>(), L.A_log.ptr<float>(), L.dt_bias.ptr<float>(),
+                                    L.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
+                                    gdn_out.ptr<float>(), nk, nv, dk, dv, node.norm_eps, q_scale, ctx.stream(), scratch,
+                                    cfg.tiled_value_heads, L.cfg.conv_kernel_size, bf16_state, L.cfg.sigmoid_output_gate);
+                            }
                         } else {
                             Tensor sqkv = cuda_scratch(ctx, {conv_dim});
                             Tensor sy = cuda_scratch(ctx, {v_dim});
@@ -776,7 +812,7 @@ void execute_ir_graph_cuda(
                                 L.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
                                 gdn_out.ptr<float>(), sqkv.ptr<float>(), sy.ptr<float>(),
                                 nk, nv, dk, dv, node.norm_eps, q_scale, ctx.stream(), cfg.tiled_value_heads, L.cfg.conv_kernel_size,
-                                bf16_state);
+                                bf16_state, L.cfg.sigmoid_output_gate);
                         }
                     } else {
                         int s_qkv = g.values[node.inputs[0]].cols;
@@ -785,13 +821,16 @@ void execute_ir_graph_cuda(
                         int s_b = g.values[node.inputs[3]].cols;
                         Tensor gdn_ws = cuda_scratch(ctx, {static_cast<int64_t>(
                             cuda_ops::gated_deltanet_prefill_scratch_floats(rows, nk, nv, dk, dv))});
-                        const int tile = cuda_ops::fused_gated_deltanet_prefill_f32(
+                        cuda_ops::GdnOutput gdn_y;
+                        if (quantize_gdn) gdn_y.q8_1 = gdn_out.ptr<BlockQ8_1>();
+                        else gdn_y.f32 = gdn_out.ptr<float>();
+                        const int tile = cuda_ops::fused_gated_deltanet_prefill(
                             qkv_p, s_qkv, z_p, s_z, a_p, s_a, b_p, s_b,
                             L.conv_w.ptr<float>(), L.conv_bias.ptr<float>(), L.A_log.ptr<float>(), L.dt_bias.ptr<float>(),
                             L.norm_w.ptr<float>(), state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
-                            gdn_out.ptr<float>(), rows, nk, nv, dk, dv, node.norm_eps, q_scale, ctx.stream(),
+                            gdn_y, rows, nk, nv, dk, dv, node.norm_eps, q_scale, ctx.stream(),
                             gdn_ws.ptr<float>(), gdn_ws.numel(), cfg.tiled_value_heads, L.cfg.conv_kernel_size,
-                            ctx.cost_hardware().sm_count, bf16_state);
+                            ctx.cost_hardware().sm_count, bf16_state, L.cfg.sigmoid_output_gate);
                         if (observed) observed->gdn_state_tile = tile;
                     }
                 };
@@ -897,11 +936,13 @@ void execute_ir_graph_cuda(
                     (geglu ? cuda_ops::geglu_interleaved_f32 : cuda_ops::swiglu_interleaved_f32)(gate_up, act.ptr<float>(), rows, node.input_cols, ctx.stream());
                     dispatch_linear(ctx, act.ptr<float>(), w, out, rows, node.output_cols, node.input_cols,
                                     use_fused, verify, linear, decode_math);
-                } else if (rows == 1 || decode_math) {
+                } else if ((rows == 1 || decode_math || (rows <= 8 && rows < ctx.mmq_crossover_m())) &&
+                           (decode_gemv(node.weight->dtype) || ctx.info().sm_major >= 8 ||
+                            has_weight_codec_int8(node.weight->dtype))) {
                     void* q8 = arena.alloc(static_cast<size_t>(rows) * row_nbytes(DType::Q8_1, node.input_cols));
                     quantize(gate_up, q8, rows, node.input_cols, ctx.stream());
                     dispatch_q8_1_decode_rows(ctx, q8, *node.weight, out, rows, node.output_cols, node.input_cols, linear);
-                } else if (rows >= ctx.mmq_crossover_m() && prefill_mmq(node.weight->dtype)) {
+                } else if (rows >= ctx.mmq_crossover_m() && supports_cuda_mmq_prefill(node.weight->dtype)) {
                     if constexpr (Observe) CudaLinearObservation::record(linear, CudaLinearExecution::Int8Tensor);
                     const void* q8 = input.ptr();
                     if (input.dtype != DType::Q8_1) {
@@ -909,8 +950,12 @@ void execute_ir_graph_cuda(
                         quantize(gate_up, quantized, rows, node.input_cols, ctx.stream());
                         q8 = quantized;
                     }
-                    cuda_ops::mmq_tuned_q8_1(q8, node.weight->ptr(), node.weight->dtype, out, rows, node.output_cols,
-                        node.input_cols, ctx.stream(), ctx.cost_hardware(), verify ? nullptr : &arena);
+                    if (prefill_mmq(node.weight->dtype))
+                        cuda_ops::mmq_tuned_q8_1(q8, node.weight->ptr(), node.weight->dtype, out, rows, node.output_cols,
+                            node.input_cols, ctx.stream(), ctx.cost_hardware(), verify ? nullptr : &arena);
+                    else
+                        cuda_ops::codec_mmq_q8_1(q8, node.weight->ptr(), node.weight->dtype, out, rows, node.output_cols,
+                            node.input_cols, ctx.stream(), ctx.cost_hardware());
                 } else {
                     Tensor act = cuda_scratch(ctx, {rows, node.input_cols});
                     (geglu ? cuda_ops::geglu_interleaved_f32 : cuda_ops::swiglu_interleaved_f32)(gate_up, act.ptr<float>(), rows, node.input_cols, ctx.stream());

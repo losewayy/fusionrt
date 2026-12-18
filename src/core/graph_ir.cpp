@@ -43,9 +43,9 @@ bool linear_weight(const Tensor* w, int64_t rows, int cols) {
 }
 
 bool gated_linear_weight(const Tensor* w) {
-    return w && (supports_q8_1_decode(w->dtype) ||
-                 (w->dtype == DType::PTQ1_0 && w->hadamard_block == 1024 &&
-                  w->ndim == 2 && w->shape[1] % w->hadamard_block == 0));
+    return supports_ir_q8_1_weight(w) ||
+           (w && w->dtype == DType::PTQ1_0 && w->hadamard_block == 1024 &&
+            w->ndim == 2 && w->shape[1] % w->hadamard_block == 0);
 }
 
 bool norm_weight(const Tensor* w, int cols) {
@@ -106,7 +106,7 @@ void MiniGraph::validate() const {
             require(offset >= 0 && offset < values[input].cols && (offsets || offset == 0));
             if (packed[input]) {
                 require((node.op == OpKind::LINEAR || node.op == OpKind::SHARED_Q8_PROJECTIONS) &&
-                        node.weight && supports_q8_1_decode(node.weight->dtype));
+                        supports_ir_q8_1_weight(node.weight));
             }
         }
         const auto fits = [&](size_t j, int64_t width) {
@@ -346,7 +346,7 @@ void optimize_graph(MiniGraph& g) {
         for (const auto& node : g.nodes) {
             if (!node.alive || std::find(node.inputs.begin(), node.inputs.end(), norm.out) == node.inputs.end()) continue;
             ++consumers;
-            supported &= node.op == OpKind::LINEAR && node.weight && supports_q8_1_decode(node.weight->dtype);
+            supported &= node.op == OpKind::LINEAR && supports_ir_q8_1_weight(node.weight);
         }
         norm.share_quantized_activation = supported && consumers > 1;
     }

@@ -157,6 +157,21 @@ inline constexpr bool supports_q8_1_decode(DType dtype) {
            dtype == DType::Q4_KA || dtype == DType::Q5_KA || dtype == DType::Q6_A;
 }
 
+inline constexpr bool supports_q8_1_packed_decode(DType dtype) {
+    return dtype == DType::IQ2_XXS || dtype == DType::IQ2_XS || dtype == DType::IQ2_S ||
+           dtype == DType::IQ3_XXS || dtype == DType::IQ3_S ||
+           dtype == DType::IQ4_NL || dtype == DType::IQ4_XS || dtype == DType::MXFP4;
+}
+
+inline bool supports_ir_q8_1_weight(const Tensor* w) {
+    if (!w || w->hadamard_block) return false;
+    if (supports_q8_1_decode(w->dtype)) return true;
+    if (!supports_q8_1_packed_decode(w->dtype) || w->ndim != 2) return false;
+    const int64_t N = w->shape[0], K = w->shape[1];
+    return K > 0 && (K % dtype_block_size(w->dtype) == 0) && N > 0 &&
+           static_cast<size_t>(N) * row_nbytes(w->dtype, K) >= (size_t{1} << 20);
+}
+
 // Compiler optimization passes:
 // 1. Horizontal merge of sibling LINEAR ops sharing a normalized activation and packed weight
 // 2. Vertical fusion of RMSNORM -> LINEAR into FUSED_RMSNORM_LINEAR

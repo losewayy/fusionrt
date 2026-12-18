@@ -283,7 +283,32 @@ bool cuda_moe_device_plan(CudaContext& ctx, CudaModelWeights& weights, int layer
 void dispatch_q8_1_decode_rows(CudaContext& ctx, const void* q8, const Tensor& w, float* y,
                                 int M, int N, int K, CudaLinearObservation* observed) {
     const auto gemv = decode_gemv(w.dtype);
-    if (!gemv) throw std::invalid_argument("Weight does not support Q8_1 decode");
+    if (!gemv) {
+        if (cuda_ops::supports_packed_gemv_q8_1(w.dtype) && K > 0 && K % dtype_block_size(w.dtype) == 0 &&
+            M >= 1 && M <= 8) {
+            const bool nibble_grid = w.dtype == DType::IQ4_NL || w.dtype == DType::IQ4_XS || w.dtype == DType::MXFP4;
+            if ((!nibble_grid || M <= 4) && ctx.info().sm_major >= 8) {
+                const int output_rows = nibble_grid || w.dtype == DType::Q4_1 || M >= 6 ? 2 : 1;
+                if (cuda_ops::packed_gemv_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(),
+                                               {nibble_grid ? 4 : 8, output_rows})) {
+                    CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
+                    if (observed) observed->batched = M > 1;
+                    return;
+                }
+            }
+            if (has_weight_codec_int8(w.dtype)) {
+                auto& arena = ctx.scratch_arena();
+                auto rewind = arena.scoped_rewind();
+                const size_t bytes = cuda_ops::codec_verify_scratch_bytes(M, K);
+                auto* vscratch = bytes ? static_cast<int*>(arena.alloc(bytes)) : nullptr;
+                cuda_ops::codec_gemv_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), vscratch);
+                CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
+                if (observed) observed->batched = M > 1;
+                return;
+            }
+        }
+        throw std::invalid_argument("Weight does not support Q8_1 decode");
+    }
     const auto geometry = ctx.preferred_gemv_geometry();
     bool batched = false, used_mma = false;
     if (M > 1) {
