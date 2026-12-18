@@ -733,6 +733,18 @@ public:
     bool packing() const noexcept { return packing_.load(std::memory_order_acquire); }
     void begin_foreground() noexcept { foreground_busy_.fetch_add(1, std::memory_order_release); }
     void end_foreground() noexcept { foreground_busy_.fetch_sub(1, std::memory_order_release); }
+
+    // Re-ranks remaining unpacked L2 candidates using freshly observed prefill
+    // route heat (e.g., zero-.fprof first launch) so the hottest cold experts
+    // jump immediately to the front of the background packing queue.
+    void reprioritize_unpacked(std::span<const double> lifetime_heat) {
+        if (!packing_.load(std::memory_order_acquire) || lifetime_heat.empty()) return;
+        {
+            std::lock_guard lock(heat_mu_);
+            pending_heat_.assign(lifetime_heat.begin(), lifetime_heat.end());
+        }
+        heat_dirty_.store(true, std::memory_order_release);
+    }
     int ready_slots() const noexcept { return ready_slots_.load(std::memory_order_acquire); }
     int target_slots() const noexcept { return target_slots_; }
     size_t ready_bytes() const noexcept {
@@ -874,7 +886,7 @@ private:
 
     void populate_loop(std::stop_token stop,
                        const std::vector<std::shared_ptr<const ExpertStore>>& stores,
-                       const std::vector<PinL2Candidate>& cands) {
+                       std::vector<PinL2Candidate> cands) {
         const auto t0 = std::chrono::steady_clock::now();
         int prev = -1;
         (void)cudaGetDevice(&prev);
@@ -931,6 +943,31 @@ private:
         while (cursor < cands.size() && !stop.stop_requested()) {
             const int mode = acquire_pack_mode();
             if (mode == 0) break;
+            if (heat_dirty_.exchange(false, std::memory_order_acq_rel)) {
+                std::vector<double> heat_snap;
+                {
+                    std::lock_guard lock(heat_mu_);
+                    heat_snap.swap(pending_heat_);
+                }
+                if (!heat_snap.empty()) {
+                    for (size_t idx = cursor; idx < cands.size(); ++idx) {
+                        auto& c = cands[idx];
+                        const size_t gid = static_cast<size_t>(c.pl) * static_cast<size_t>(E_) +
+                                           static_cast<size_t>(c.e);
+                        if (gid < heat_snap.size() && heat_snap[gid] > c.heat) {
+                            c.heat = heat_snap[gid];
+                        }
+                    }
+                    std::sort(cands.begin() + static_cast<std::ptrdiff_t>(cursor), cands.end(),
+                              [](const PinL2Candidate& a, const PinL2Candidate& b) {
+                                  if (a.tier != b.tier) return a.tier < b.tier;
+                                  if (a.heat != b.heat) return a.heat > b.heat;
+                                  if (a.l1_slot != b.l1_slot) return a.l1_slot > b.l1_slot;
+                                  if (a.pl != b.pl) return a.pl < b.pl;
+                                  return a.e < b.e;
+                              });
+                }
+            }
             const bool trickle = (mode == 1);
 
             const int slab_limit = trickle ? kTrickleSlabSlots : kSlabSlots;
@@ -1103,6 +1140,9 @@ private:
     size_t map_size_ = 0;
 
     mutable std::mutex mu_;
+    mutable std::mutex heat_mu_;
+    std::vector<double> pending_heat_;
+    std::atomic<bool> heat_dirty_{false};
     std::vector<Slab> slabs_;
     std::vector<const uint8_t*> gate_ptrs_;
     std::vector<const uint8_t*> up_ptrs_;

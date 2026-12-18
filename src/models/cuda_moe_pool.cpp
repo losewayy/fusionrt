@@ -1687,6 +1687,20 @@ void CudaMoePool::end_prefill(CudaContext& ctx) {
         restored_tail_begin_ = std::min(restored_tail_begin_, std::max(1, host_copy_begin));
     }
 #endif
+    if (!fprof_seeded && !has_decoded_) {
+        promote_cold_start_from_prefill(ctx);
+    }
+}
+
+void CudaMoePool::promote_cold_start_from_prefill(CudaContext& ctx) {
+    (void)ctx;
+    if (fprof_seeded || has_decoded_ || cold_start_promoted_ || lifetime_counts.empty()) return;
+    cold_start_promoted_ = true;
+
+    // Re-rank any remaining unpacked L2 candidates using first-prefill route heat
+    // with zero TTFT stall or swap_in_flight contention; L1 promotion is already
+    // handled smoothly by early_fast_tick during the opening decode steps.
+    pinned_l2.reprioritize_unpacked(lifetime_counts);
 }
 
 bool CudaMoePool::ensure_async_ring(CudaContext& ctx) {

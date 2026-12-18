@@ -914,7 +914,14 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                 else if (need_draft_chunk) draft->commit(ctx, position, rows, host_tokens);
                 else draft->skip_prefill(position, rows, host_tokens);
             }
-            if (group) group->publish();
+            if (group) {
+                group->publish();
+                for (const auto& pool : weights_.moe_pools()) {
+                    if (pool && !pool->fprof_seeded && !pool->has_decoded()) {
+                        pool->promote_cold_start_from_prefill(ctx);
+                    }
+                }
+            }
         } else if (layer_tile) {
             execute_cuda_layer_prefill(ctx, ws, sessions_, layer_plan, hidden, ids, work_.logits,
                 position, rows, layer_tile, last && compute_logits, cancel, progress);

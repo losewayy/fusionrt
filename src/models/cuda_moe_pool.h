@@ -111,6 +111,9 @@ struct CudaMoePool {
     bool swap_in_flight = false;
     bool has_decoded_ = false;
     bool fprof_seeded = false;
+    bool cold_start_promoted_ = false;
+    bool has_decoded() const noexcept { return has_decoded_; }
+    void promote_cold_start_from_prefill(CudaContext& ctx);
     std::vector<PendingCommit> pending_commits;
     int64_t decode_ticks = 0;
     int64_t window_routes = 0;
