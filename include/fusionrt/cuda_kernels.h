@@ -149,6 +149,8 @@ void split_q_gate_f32(const float* q_full, float* q_out, float* gate_out, int M,
 void apply_row_sigmoid_gate_f32(float* values, const float* gate, int rows, int cols, cudaStream_t stream);
 void scale_moe_routes_f32(float* weights, const int* indices, const float* scales, int n, cudaStream_t stream);
 void apply_sigmoid_gate_f32(float* attn_out, const float* gate, int n, cudaStream_t stream);
+void scale_query_irope_f32(float* q, int rows, int q_dim, int q_stride, int start_pos, const int* pos_dev,
+                           float attn_scale, float floor_scale, cudaStream_t stream);
 
 inline constexpr int kArgmaxParts = 128;
 inline constexpr size_t kArgmaxScratchBytes = kArgmaxParts * (sizeof(float) + sizeof(int32_t));
@@ -495,7 +497,7 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
     const int* kv_len_dev, int kv_len_host, int max_seq,
     float scale, int max_splits, cudaStream_t stream, bool fixed_splits = false,
     DType kv_dtype = DType::F32, BlockQ8_1* q8_out = nullptr, const float* gate = nullptr, CudaKvView cache = {},
-    int sliding_window = 0, CudaPagedDecodeBatch batch = {});
+    int sliding_window = 0, CudaPagedDecodeBatch batch = {}, const float* attn_sinks = nullptr);
 
 // Batch launch uses max(length) and max(effective splits) for its grid. Each
 // row uses its own split count and length to bound reads and reduce partials.
@@ -511,7 +513,7 @@ void gqa_prefill_causal_f32(
     int M, int num_q_heads, int num_kv_heads, int head_dim,
     int start_pos, int max_seq, float scale, cudaStream_t stream,
     int q_row_stride = 0, DType kv_dtype = DType::F32, CudaKvView cache = {}, int sliding_window = 0,
-    bool causal = true, const int* image_bounds = nullptr);
+    bool causal = true, const int* image_bounds = nullptr, const float* attn_sinks = nullptr);
 
 // Online prefill with FP32 softmax and output accumulation.
 // Optional device-side image ranges are [start, end) in absolute KV positions, with -1 for text rows.
@@ -544,13 +546,27 @@ void moe_topk_router_f32(const float* logits, int* topk_idx, float* topk_weight,
                         const float* selection_bias = nullptr, bool sigmoid = false, float scale = 1.0f,
                         int groups = 1, int groups_used = 1, int rows = 1);
 
+struct MoeExpertOptions {
+    float swiglu_limit = 0.0f;
+    float swiglu_alpha = 1.0f;
+    float swiglu_up_bias = 0.0f;
+    bool scale_input = false;
+    const float* gate_up_bias = nullptr;  // [E, 2 * inter]
+    const float* down_bias = nullptr;     // [E, hidden]
+
+    bool active() const {
+        return swiglu_limit > 0.0f || swiglu_alpha != 1.0f || swiglu_up_bias != 0.0f ||
+               scale_input || gate_up_bias != nullptr || down_bias != nullptr;
+    }
+};
+
 void moe_indexed_swiglu_gemv(
     const float* x, const int* topk_idx, const void* gate_w, DType gate_type,
     const void* up_w, DType up_type, const void* down_w, DType down_type,
     const float* topk_weight, float* out, float* scratch_inter,
     int hidden, int inter, int top_k, int resident, cudaStream_t stream, int first_expert = 0, bool geglu = false,
     const float* gate_scale = nullptr, const float* up_scale = nullptr, const int32_t* expert_to_slot = nullptr,
-    int rows = 1, CudaArena* arena = nullptr);
+    int rows = 1, CudaArena* arena = nullptr, MoeExpertOptions expert_opts = {});
 void moe_gather_rows(const float* x, const int32_t* routes, float* gathered,
                      int rows, int width, int top_k, cudaStream_t stream);
 void moe_merge_residual_f32(const float* gpu, const float* cpu, float* residual, int n,

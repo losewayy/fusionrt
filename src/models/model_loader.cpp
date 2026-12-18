@@ -475,6 +475,7 @@ std::string normalize_hf_model_arch(std::string_view model_type, std::string_vie
     if (model_type == "qwen3_5_moe" || model_type == "qwen3_5_moe_text") return "qwen35moe";
     if (model_type == "gemma3_text" || model_type == "gemma3") return "gemma3";
     if (model_type == "gemma4_text" || model_type == "gemma4") return "gemma4";
+    if (model_type == "llama4" || model_type == "llama4_text") return "llama4";
     if (model_type == "deepseek_v2" || model_type == "deepseek_v3") return "deepseek2";
     if (model_type == "llama_interleaved") return "llama";
     return model_type.empty() ? std::string("llama") : std::string(model_type);
@@ -2001,17 +2002,23 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     };
     int global_sliding_window = 0;
     if (!qwen4_moe) {
-        if (const auto* sw_val = lookup_value("sliding_window"); sw_val && !sw_val->is_null()) {
+        const auto* sw_val = lookup_value("sliding_window");
+        if (!sw_val) sw_val = lookup_value("sliding_window_size");
+        if (sw_val && !sw_val->is_null()) {
             const bool use_swa = !lookup_value("use_sliding_window") || get_bool("use_sliding_window", true);
             if (!sw_val->is_int() || sw_val->as_int() < 0 || sw_val->as_int() > INT_MAX)
                 throw std::runtime_error("Invalid Safetensors sliding_window");
             if (use_swa) global_sliding_window = static_cast<int>(sw_val->as_int());
         }
     }
+    const int attn_chunk_size = get_int("attention_chunk_size", 0);
     std::vector<std::string> layer_types;
     if (const auto* lt_val = lookup_value("layer_types"); lt_val && lt_val->is_array()) {
         for (const auto& elem : lt_val->as_array())
             if (elem.is_string()) layer_types.push_back(elem.as_string());
+    } else if (const auto* hlp = lookup_value("hybrid_layer_pattern"); hlp && hlp->is_array()) {
+        for (const auto& elem : hlp->as_array())
+            if (elem.is_int()) layer_types.push_back(elem.as_int() != 0 ? "sliding_attention" : "full_attention");
     }
     int H = get_int("hidden_size", 0);
     int num_layers = get_int("num_hidden_layers", 0);
@@ -2615,14 +2622,14 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     out.cfg.dense.max_seq_len = ctx_len;
     out.cfg.dense.rms_norm_eps = get_flt("rms_norm_eps", 1e-6f);
     out.cfg.dense.rope_theta = rope_number("rope_theta", get_flt("rope_theta", 10000.0f));
-    float default_prf = 1.0f;
+    float default_prf = norm_arch == "mimo_v2_flash" ? 0.334f : 1.0f;
     if (const int rdim = get_int("rotary_dim", 0); rdim > 0 && rdim < hd)
         default_prf = static_cast<float>(rdim) / static_cast<float>(hd);
     out.cfg.dense.partial_rotary_factor = rope_number("partial_rotary_factor", get_flt("partial_rotary_factor", default_prf));
     const int rot_dim_st = out.cfg.dense.rotary_dims();
     out.cfg.dense.rope_neox = !(norm_arch == "glm4" || norm_arch == "deepseek2" || norm_arch == "glm4_moe_lite" ||
-                                norm_arch == "ernie4_5_moe" || model_type == "llama_interleaved" ||
-                                get_bool("rope_interleave", false));
+                                norm_arch == "ernie4_5_moe" || norm_arch == "llama4" ||
+                                model_type == "llama_interleaved" || get_bool("rope_interleave", false));
     std::vector<int> no_rope_layers;
     if (const auto* nrl = lookup_value("no_rope_layers"); nrl && nrl->is_array()) {
         for (const auto& elem : nrl->as_array())
@@ -2636,8 +2643,21 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     out.cfg.dense.weight_dtype = out.lm_head_w.bytes().empty() ? out.tok_embeddings.desc.dtype : out.lm_head_w.desc.dtype;
 
     const float swa_rope_theta = swa_rope_parameters
-        ? obj_number(swa_rope_parameters, "rope_theta", get_flt("rope_local_base_freq", out.cfg.dense.rope_theta))
-        : get_flt("rope_local_base_freq", out.cfg.dense.rope_theta);
+        ? obj_number(swa_rope_parameters, "rope_theta", get_flt("rope_local_base_freq", get_flt("swa_rope_theta", out.cfg.dense.rope_theta)))
+        : get_flt("rope_local_base_freq", get_flt("swa_rope_theta", out.cfg.dense.rope_theta));
+    const float swa_partial_rotary = swa_rope_parameters
+        ? obj_number(swa_rope_parameters, "partial_rotary_factor", out.cfg.dense.partial_rotary_factor)
+        : out.cfg.dense.partial_rotary_factor;
+    const int swa_nq = get_int("swa_num_attention_heads", nq);
+    const int swa_nkv = get_int("swa_num_key_value_heads", norm_arch == "mimo_v2_flash" ? nkv * 2 : nkv);
+    const int swa_hd = get_int("swa_head_dim", hd);
+    const int full_vhd = get_int("v_head_dim", hd);
+    const int swa_vhd = get_int("swa_v_head_dim", full_vhd);
+    const float attn_value_scale = get_flt("attention_value_scale", 1.0f);
+    const bool llama4_qk_norm = norm_arch == "llama4" && get_bool("use_qk_norm", false);
+    const bool llama4_irope = norm_arch == "llama4" && get_bool("attn_temperature_tuning", false);
+    const float llama4_attn_scale = get_flt("attn_scale", 0.1f);
+    const float llama4_floor_scale = get_flt("floor_scale", 8192.0f);
     const float query_pre_attn_scale = lookup_value("query_pre_attn_scalar")
         ? 1.0f / std::sqrt(std::max(1.0f, get_flt("query_pre_attn_scalar", static_cast<float>(hd))))
         : 0.0f;
@@ -2723,12 +2743,25 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     const bool default_norm_topk = (norm_arch == "mixtral" || norm_arch == "qwen35moe" ||
                                     norm_arch == "qwen3_next" || norm_arch == "glm4_moe" ||
                                     norm_arch == "glm4_moe_lite" || norm_arch == "minimax_m2" ||
-                                    norm_arch == "ernie4_5_moe");
+                                    norm_arch == "ernie4_5_moe" || norm_arch == "gpt_oss" ||
+                                    norm_arch == "mimo_v2_flash");
     out.cfg.moe.norm_topk_prob = get_bool("norm_topk_prob", default_norm_topk);
     if (const auto* sf_val = lookup_value("scoring_func"); sf_val && sf_val->is_string()) {
         out.cfg.moe.sigmoid_router = sf_val->as_string() == "sigmoid";
-    } else if (norm_arch == "glm4_moe" || norm_arch == "glm4_moe_lite" || norm_arch == "minimax_m2") {
+    } else if (norm_arch == "glm4_moe" || norm_arch == "glm4_moe_lite" || norm_arch == "minimax_m2" ||
+               norm_arch == "mimo_v2_flash" || norm_arch == "llama4") {
         out.cfg.moe.sigmoid_router = true;
+    }
+    if (norm_arch == "llama4") {
+        out.cfg.moe.scale_expert_input = true;
+        out.cfg.moe.norm_topk_prob = false;
+    }
+    if (norm_arch == "gpt_oss") {
+        out.cfg.moe.swiglu_limit = get_flt("swiglu_limit", 7.0f);
+        out.cfg.moe.swiglu_alpha = 1.702f;
+        out.cfg.moe.swiglu_up_bias = 1.0f;
+    } else if (const float sl = get_flt("swiglu_limit", 0.0f); sl > 0.0f) {
+        out.cfg.moe.swiglu_limit = sl;
     }
     const float rsf = get_flt("routed_scaling_factor", get_flt("expert_weights_scale", 1.0f));
     out.cfg.moe.expert_weights_scale = (std::isfinite(rsf) && rsf > 0.0f) ? rsf : 1.0f;
@@ -2754,6 +2787,21 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         if (layer_is_swa && swa_rope_theta != out.cfg.dense.rope_theta) L.rope_theta = swa_rope_theta;
         if (i < static_cast<int>(no_rope_layers.size()) && no_rope_layers[static_cast<size_t>(i)] == 0)
             L.no_rope = true;
+        if (!L.no_rope && attn_chunk_size > 0 && L.sliding_window == 0)
+            L.sliding_window = -attn_chunk_size;
+        if (L.no_rope && llama4_irope) {
+            L.irope_attn_scale = llama4_attn_scale;
+            L.irope_floor_scale = llama4_floor_scale;
+        }
+        const int layer_nq = layer_is_swa ? swa_nq : nq;
+        const int layer_nkv = layer_is_swa ? swa_nkv : nkv;
+        const int layer_hd = layer_is_swa ? swa_hd : hd;
+        const int layer_vhd = layer_is_swa ? swa_vhd : full_vhd;
+        if (layer_nq != nq) L.query_heads = layer_nq;
+        if (layer_nkv != nkv) L.kv_heads = layer_nkv;
+        if (layer_hd != hd) L.head_dim = layer_hd;
+        if (layer_is_swa && swa_partial_rotary != out.cfg.dense.partial_rotary_factor)
+            L.rotary_dims = static_cast<int>(layer_hd * swa_partial_rotary) & ~1;
 
         const bool recurrent = sf.find_tensor(pfx + "linear_attn.conv1d.weight") != nullptr;
         const bool layer_mla = sf.find_tensor(pfx + "self_attn.kv_a_proj_with_mqa.weight") != nullptr;
@@ -2785,9 +2833,13 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         }
 
         const auto* mlp_router = sf.find_tensor(pfx + "mlp.gate.weight");
+        const auto* mlp_router2 = sf.find_tensor(pfx + "mlp.router.weight");
+        const auto* ff_router = sf.find_tensor(pfx + "feed_forward.router.weight");
         const auto* bsm_router = sf.find_tensor(pfx + "block_sparse_moe.gate.weight");
-        const auto* router = mlp_router ? mlp_router : bsm_router;
-        const bool is_bsm = !mlp_router && bsm_router != nullptr;
+        const auto* router = mlp_router ? mlp_router : (mlp_router2 ? mlp_router2 : (ff_router ? ff_router : bsm_router));
+        const std::string moe_pfx = mlp_router || mlp_router2 ? (pfx + "mlp.")
+            : (ff_router ? (pfx + "feed_forward.") : (pfx + "block_sparse_moe."));
+        const std::string router_name = (mlp_router2 || ff_router) ? "router" : "gate";
 
         if (recurrent) {
             L.kind = 1;
@@ -2855,8 +2907,10 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             L.o_proj = req(pfx + "self_attn.o_proj.weight", {H, nq * mla.value_dim});
         } else {
             L.kind = 0;
-            const int q_dim = nq * hd;
-            const int kv_dim = nkv * hd;
+            const int q_dim = layer_nq * layer_hd;
+            const int kv_dim = layer_nkv * layer_hd;
+            const int v_dim_raw = layer_nkv * layer_vhd;
+            const int o_dim_raw = layer_nq * layer_vhd;
             if (has_weight(pfx + "self_attn.qkv_proj.weight")) {
                 L.qkv_proj = req(pfx + "self_attn.qkv_proj.weight", {q_dim + 2 * kv_dim, H});
                 L.q_proj = L.qkv_proj.slice_dim0(0, q_dim);
@@ -2869,7 +2923,26 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                 if (L.gated_q_attn) out.cfg.dense.gated_q_attn = true;
                 L.q_proj = req(pfx + "self_attn.q_proj.weight", {L.gated_q_attn ? 2 * q_dim : q_dim, H});
                 L.k_proj = req(pfx + "self_attn.k_proj.weight", {kv_dim, H});
-                L.v_proj = req(pfx + "self_attn.v_proj.weight", {kv_dim, H});
+                L.v_proj = req(pfx + "self_attn.v_proj.weight", {v_dim_raw, H});
+                if (attn_value_scale != 1.0f || layer_vhd != layer_hd) {
+                    auto vf = to_f32_host(L.v_proj);
+                    if (attn_value_scale != 1.0f) {
+                        for (int64_t idx = 0; idx < vf.desc.numel(); ++idx) vf.data<float>()[idx] *= attn_value_scale;
+                    }
+                    if (layer_vhd < layer_hd) {
+                        auto vp = make_zeros_f32({kv_dim, H});
+                        for (int h = 0; h < layer_nkv; ++h) {
+                            std::memcpy(vp.data<float>() + static_cast<size_t>(h) * layer_hd * H,
+                                        vf.data<float>() + static_cast<size_t>(h) * layer_vhd * H,
+                                        static_cast<size_t>(layer_vhd) * H * sizeof(float));
+                        }
+                        L.v_proj = std::move(vp);
+                    } else if (layer_vhd == layer_hd) {
+                        L.v_proj = std::move(vf);
+                    } else {
+                        throw std::runtime_error("Unsupported v_head_dim > head_dim: " + pfx);
+                    }
+                }
                 if (L.q_proj.desc.dtype != L.k_proj.desc.dtype || L.q_proj.desc.dtype != L.v_proj.desc.dtype) {
                     L.q_proj = to_f32_host(L.q_proj);
                     L.k_proj = to_f32_host(L.k_proj);
@@ -2883,26 +2956,41 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             L.q_bias = optional_vector("self_attn.q_proj.bias", L.gated_q_attn ? 2 * q_dim : q_dim);
             L.k_bias = optional_vector("self_attn.k_proj.bias", kv_dim);
             L.v_bias = optional_vector("self_attn.v_proj.bias", kv_dim);
+            L.o_bias = optional_vector("self_attn.o_proj.bias", H);
+            L.attn_sinks = optional_vector("self_attn.sinks", layer_nq);
             const auto* qn_entry = sf.find_tensor(pfx + "self_attn.q_norm.weight");
             const auto* kn_entry = sf.find_tensor(pfx + "self_attn.k_norm.weight");
             if (qn_entry && kn_entry) {
                 const bool full_qk = qn_entry->shape.size() == 1 && kn_entry->shape.size() == 1 &&
                                      qn_entry->shape[0] == q_dim && kn_entry->shape[0] == kv_dim &&
-                                     (nq > 1 || nkv > 1);
+                                     (layer_nq > 1 || layer_nkv > 1);
                 L.full_qk_norm = full_qk;
-                L.q_norm = load_st_norm(pfx + "self_attn.q_norm.weight", full_qk ? q_dim : hd, unit_offset_norms);
-                L.k_norm = load_st_norm(pfx + "self_attn.k_norm.weight", full_qk ? kv_dim : hd, unit_offset_norms);
+                L.q_norm = load_st_norm(pfx + "self_attn.q_norm.weight", full_qk ? q_dim : layer_hd, unit_offset_norms);
+                L.k_norm = load_st_norm(pfx + "self_attn.k_norm.weight", full_qk ? kv_dim : layer_hd, unit_offset_norms);
                 if (!full_qk) out.cfg.dense.qk_norm = true;
             } else if ((qn_entry != nullptr) != (kn_entry != nullptr)) {
                 throw std::runtime_error("Incomplete Safetensors Q/K normalization: " + pfx);
+            } else if (llama4_qk_norm && !L.no_rope) {
+                L.q_norm = make_ones_f32({layer_hd});
+                L.k_norm = make_ones_f32({layer_hd});
+                out.cfg.dense.qk_norm = true;
             }
-            L.o_proj = req(pfx + "self_attn.o_proj.weight", {H, q_dim});
+            L.o_proj = req(pfx + "self_attn.o_proj.weight", {H, o_dim_raw});
+            if (layer_vhd < layer_hd) {
+                auto of = to_f32_host(L.o_proj);
+                auto op = make_zeros_f32({H, q_dim});
+                for (int r = 0; r < H; ++r) {
+                    for (int h = 0; h < layer_nq; ++h) {
+                        std::memcpy(op.data<float>() + static_cast<size_t>(r) * q_dim + static_cast<size_t>(h) * layer_hd,
+                                    of.data<float>() + static_cast<size_t>(r) * o_dim_raw + static_cast<size_t>(h) * layer_vhd,
+                                    static_cast<size_t>(layer_vhd) * sizeof(float));
+                    }
+                }
+                L.o_proj = std::move(op);
+            }
         }
 
         if (router) {
-            const std::string moe_pfx = is_bsm ? (pfx + "block_sparse_moe.") : (pfx + "mlp.");
-            if (has_weight(moe_pfx + "gate.bias"))
-                throw std::runtime_error("Unsupported Safetensors expert router bias: " + pfx);
             saw_moe = true;
             const auto experts = router->shape[0];
             if (experts <= 0 || experts > INT_MAX ||
@@ -2910,8 +2998,11 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                 out.cfg.moe.top_k <= 0 || out.cfg.moe.top_k > experts)
                 throw std::runtime_error("Invalid Safetensors MoE router geometry: " + pfx);
             const int E = static_cast<int>(experts);
-            auto router_t = req(moe_pfx + "gate.weight", {E, H});
+            auto router_t = req(moe_pfx + router_name + ".weight", {E, H});
             L.router_w = router_t.desc.dtype == DType::BF16 ? std::move(router_t) : to_f32_host(router_t);
+            if (has_weight(moe_pfx + router_name + ".bias")) {
+                L.router_logit_bias = to_f32_host(req(moe_pfx + router_name + ".bias", {E}));
+            }
             if (has_weight(moe_pfx + "gate.e_score_correction_bias")) {
                 L.router_bias = to_f32_host(req(moe_pfx + "gate.e_score_correction_bias", {E}));
             } else if (has_weight(moe_pfx + "e_score_correction_bias")) {
@@ -2925,15 +3016,23 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             const auto packed_gate_name = moe_pfx + "experts.gate_up_proj";
             const auto packed_down_name = moe_pfx + "experts.down_proj";
             const auto* packed_gate = sf.find_tensor(packed_gate_name);
-            const bool packed_down = sf.find_tensor(packed_down_name) != nullptr;
+            const auto* packed_down_e = sf.find_tensor(packed_down_name);
+            const bool packed_down = packed_down_e != nullptr;
             if ((packed_gate != nullptr) != packed_down)
                 throw std::runtime_error("Incomplete packed Safetensors expert weights: " + pfx);
             if (!packed_gate && experts > static_cast<int64_t>(sf.size()) / 3)
                 throw std::runtime_error("Incomplete Safetensors expert weights: " + pfx);
             const bool mixtral_names = !packed_gate && sf.find_tensor(moe_pfx + "experts.0.w1.weight") != nullptr;
+            // Transposed 3D experts [E, H, 2*I] / [E, I, H] are used by GPT-OSS and Llama 4.
+            const bool packed_transposed = packed_gate && packed_gate->shape.size() == 3 &&
+                packed_down_e->shape.size() == 3 &&
+                packed_gate->shape[1] == H && packed_down_e->shape[2] == H &&
+                packed_gate->shape[2] == 2 * packed_down_e->shape[1] &&
+                (norm_arch == "gpt_oss" || norm_arch == "llama4" || packed_gate->shape[2] != H);
             int64_t inferred_width = 0;
             if (packed_gate) {
-                if (packed_gate->shape.size() == 3 && packed_gate->shape[1] % 2 == 0)
+                if (packed_transposed) inferred_width = packed_down_e->shape[1];
+                else if (packed_gate->shape.size() == 3 && packed_gate->shape[1] % 2 == 0)
                     inferred_width = packed_gate->shape[1] / 2;
             } else {
                 const auto first_gate_name = moe_pfx + (mixtral_names ? "experts.0.w1.weight" : "experts.0.gate_proj.weight");
@@ -2949,7 +3048,52 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             out.cfg.moe.num_experts = E;
             out.cfg.moe.gpu_resident_experts = E;
             out.cfg.moe.intermediate_size = static_cast<int>(inter_e);
-            if (packed_gate) {
+            if (packed_gate && packed_transposed) {
+                const bool interleaved_gu = norm_arch == "gpt_oss";
+                auto gu_raw = to_f32_host(req(packed_gate_name, {E, H, 2 * inter_e}));
+                auto dn_raw = to_f32_host(req(packed_down_name, {E, inter_e, H}));
+                auto gu_out = HostTensor::create({E, 2 * inter_e, H}, DType::F32);
+                auto dn_out = HostTensor::create({E, H, inter_e}, DType::F32);
+                for (int e = 0; e < E; ++e) {
+                    const float* sgu = gu_raw.data<float>() + static_cast<size_t>(e) * H * (2 * inter_e);
+                    float* dgu = gu_out.data<float>() + static_cast<size_t>(e) * (2 * inter_e) * H;
+                    for (int64_t r = 0; r < inter_e; ++r) {
+                        const int64_t g_col = interleaved_gu ? (2 * r) : r;
+                        const int64_t u_col = interleaved_gu ? (2 * r + 1) : (inter_e + r);
+                        for (int64_t c = 0; c < H; ++c) {
+                            dgu[r * H + c] = sgu[c * (2 * inter_e) + g_col];
+                            dgu[(inter_e + r) * H + c] = sgu[c * (2 * inter_e) + u_col];
+                        }
+                    }
+                    const float* sdn = dn_raw.data<float>() + static_cast<size_t>(e) * inter_e * H;
+                    float* ddn = dn_out.data<float>() + static_cast<size_t>(e) * H * inter_e;
+                    for (int64_t r = 0; r < H; ++r)
+                        for (int64_t c = 0; c < inter_e; ++c)
+                            ddn[r * inter_e + c] = sdn[c * H + r];
+                }
+                L.experts_gate_up = std::move(gu_out);
+                L.experts_down = std::move(dn_out);
+                if (has_weight(moe_pfx + "experts.gate_up_proj_bias")) {
+                    auto gb_raw = to_f32_host(req(moe_pfx + "experts.gate_up_proj_bias", {E, 2 * inter_e}));
+                    if (interleaved_gu) {
+                        auto gb_out = HostTensor::create({E, 2 * inter_e}, DType::F32);
+                        for (int e = 0; e < E; ++e) {
+                            const float* sb = gb_raw.data<float>() + static_cast<size_t>(e) * (2 * inter_e);
+                            float* db = gb_out.data<float>() + static_cast<size_t>(e) * (2 * inter_e);
+                            for (int64_t r = 0; r < inter_e; ++r) {
+                                db[r] = sb[2 * r];
+                                db[inter_e + r] = sb[2 * r + 1];
+                            }
+                        }
+                        L.experts_gate_up_bias = std::move(gb_out);
+                    } else {
+                        L.experts_gate_up_bias = std::move(gb_raw);
+                    }
+                }
+                if (has_weight(moe_pfx + "experts.down_proj_bias")) {
+                    L.experts_down_bias = to_f32_host(req(moe_pfx + "experts.down_proj_bias", {E, H}));
+                }
+            } else if (packed_gate) {
                 L.experts_gate_up = req(packed_gate_name, {E, 2 * inter_e, H});
                 L.experts_down = req(packed_down_name, {E, H, inter_e});
             } else if (mixtral_names || !map_experts || !map_safetensors_experts(sf, moe_pfx + "experts.", E, H, inter_e, L, workers)) {
@@ -2981,12 +3125,12 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                 }
                 L.experts_down = expert_tensor(std::move(downs), H, inter_e);
             }
-            const auto shared_pfx = sf.find_tensor(pfx + "mlp.shared_expert.gate_proj.weight") ||
-                                    sf.find_tensor(pfx + "mlp.shared_expert.gate_proj.weight_packed")
-                ? (pfx + "mlp.shared_expert.")
-                : (sf.find_tensor(pfx + "mlp.shared_experts.gate_proj.weight") ||
-                   sf.find_tensor(pfx + "mlp.shared_experts.gate_proj.weight_packed")
-                    ? (pfx + "mlp.shared_experts.")
+            const auto shared_pfx = sf.find_tensor(moe_pfx + "shared_expert.gate_proj.weight") ||
+                                    sf.find_tensor(moe_pfx + "shared_expert.gate_proj.weight_packed")
+                ? (moe_pfx + "shared_expert.")
+                : (sf.find_tensor(moe_pfx + "shared_experts.gate_proj.weight") ||
+                   sf.find_tensor(moe_pfx + "shared_experts.gate_proj.weight_packed")
+                    ? (moe_pfx + "shared_experts.")
                     : std::string{});
             if (shared_pfx.empty() && norm_arch == "qwen2moe")
                 throw std::runtime_error("Safetensors Qwen2 MoE requires the shared expert: " + pfx);
@@ -3005,9 +3149,14 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                     req(shared_pfx + "up_proj.weight", {width, H})});
                 L.shared_down = req(shared_pfx + "down_proj.weight", {H, width});
                 out.cfg.moe.shared_intermediate_size = static_cast<int>(L.shared_down.desc.shape[1]);
-                if (has_weight(pfx + "mlp.shared_expert_gate.weight"))
-                    L.shared_gate = to_f32_host(req(pfx + "mlp.shared_expert_gate.weight", {1, H}));
+                if (has_weight(moe_pfx + "shared_expert_gate.weight"))
+                    L.shared_gate = to_f32_host(req(moe_pfx + "shared_expert_gate.weight", {1, H}));
             }
+        } else if (has_weight(pfx + "feed_forward.gate_proj.weight")) {
+            const int ff_inter = static_cast<int>(sf.find_tensor(pfx + "feed_forward.gate_proj.weight")->shape[0]);
+            L.gate_up = combine({req(pfx + "feed_forward.gate_proj.weight", {ff_inter, H}),
+                                 req(pfx + "feed_forward.up_proj.weight", {ff_inter, H})});
+            L.down = req(pfx + "feed_forward.down_proj.weight", {H, ff_inter});
         } else if (has_weight(pfx + "mlp.gate_up_proj.weight")) {
             L.gate_up = req(pfx + "mlp.gate_up_proj.weight", {2 * inter, H});
             L.down = req(pfx + "mlp.down_proj.weight", {H, inter});

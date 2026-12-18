@@ -925,7 +925,7 @@ void route_moe(CudaContext& ctx, const CudaSparseMoELayer& layer, const Tensor& 
     }
     auto* ids = indices.ptr<int32_t>();
     auto* probs = weights.ptr<float>();
-    if (coreset_top_p == 0.0f && cfg.expert_groups_used >= cfg.expert_groups &&
+    if (coreset_top_p == 0.0f && !layer.router_logit_bias.data && cfg.expert_groups_used >= cfg.expert_groups &&
         cuda_ops::try_fast_moe_router_f32(
             input.ptr<float>(), layer.router_w.ptr(), layer.router_w.dtype,
             logits.ptr<float>(), ids, probs, rows, E, cfg.hidden_size, K,
@@ -939,6 +939,9 @@ void route_moe(CudaContext& ctx, const CudaSparseMoELayer& layer, const Tensor& 
     } else {
         cuda_ops::linear_f32(input.ptr<float>(), layer.router_w.ptr<float>(), logits.ptr<float>(),
                              rows, E, cfg.hidden_size, stream);
+    }
+    if (layer.router_logit_bias.data) {
+        cuda_ops::add_bias_f32(logits.ptr<float>(), layer.router_logit_bias.ptr<float>(), rows, E, E, stream);
     }
     if (coreset_top_p > 0.0f) {
         cuda_ops::moe_topk_router_f32(logits.ptr<float>(), ids, probs, E, K, false, stream,
@@ -1538,10 +1541,14 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     if (ranked) {
         resident_ranks = ranked->project(arena, x_norm.ptr<float>(), stream);
     } else if (gpu_E > 0 || elastic_ring_prepared) {
+        const cuda_ops::MoeExpertOptions expert_opts{
+            cfg.swiglu_limit, cfg.swiglu_alpha, cfg.swiglu_up_bias, cfg.scale_expert_input,
+            experts_gate_up_bias.data ? experts_gate_up_bias.ptr<float>() : nullptr,
+            experts_down_bias.data ? experts_down_bias.ptr<float>() : nullptr};
         auto run_hot = [&](const Tensor& gate, const Tensor& up, const Tensor& down, Tensor& out,
                            int first, int count, const int32_t* indices) {
 #ifdef FUSIONRT_NVFP4_SM120
-            if (use_fused && M >= 1 && M <= 8 &&
+            if (!expert_opts.active() && use_fused && M >= 1 && M <= 8 &&
                 cuda_ops::try_nvfp4_moe_tile_decode(
                     x_norm.ptr<float>(), indices, gate.ptr(), gate.dtype,
                     up.data ? up.ptr() : nullptr, up.dtype, down.ptr(), down.dtype,
@@ -1566,13 +1573,13 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                     up.data ? up.ptr() : nullptr, up.dtype, down.ptr(), down.dtype, topk_w.ptr<float>() + route_offset,
                     out.ptr<float>() + hidden_offset, inter, H, I, K, count, stream, first,
                     geglu, gate_scale.ptr<float>(), up_scale.ptr<float>(), hot_map,
-                    std::min(batch, M - row), ctx.cpu_moe_q8() ? &arena : nullptr);
+                    std::min(batch, M - row), ctx.cpu_moe_q8() ? &arena : nullptr, expert_opts);
             }
         };
         int last_grouped_batch = 0;
         const auto run_grouped = [&](const Tensor& gate, const Tensor& up, const Tensor& down, Tensor& out, int first) {
-            if (!allow_device_grouping || !supports_grouped_moe(gate) || !supports_grouped_moe(down) ||
-                (up.data && !supports_grouped_moe(up))) return false;
+            if (expert_opts.active() || !allow_device_grouping || !supports_grouped_moe(gate) ||
+                !supports_grouped_moe(down) || (up.data && !supports_grouped_moe(up))) return false;
             int batch = M;
             const auto launch = [&](int begin, int count) {
                 const auto row = static_cast<size_t>(begin);

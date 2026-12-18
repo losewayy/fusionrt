@@ -23,7 +23,8 @@ int norm(MiniGraph& graph, int input, const Tensor& weight, int width, float eps
 }
 
 int linear(MiniGraph& graph, int input, const Tensor& weight, const std::string& tag,
-           const Tensor* packed_weight = nullptr, bool output_logits = false, bool ple_projection = false) {
+           const Tensor* packed_weight = nullptr, bool output_logits = false, bool ple_projection = false,
+           const Tensor* bias = nullptr) {
     const int output = graph.new_value(static_cast<int>(weight.shape[0]), tag);
     IRNode node;
     node.inputs = {input};
@@ -32,6 +33,7 @@ int linear(MiniGraph& graph, int input, const Tensor& weight, const std::string&
     node.output_cols = static_cast<int>(weight.shape[0]);
     node.weight = &weight;
     node.packed_weight = packed_weight;
+    node.bias = bias;
     node.output_logits = output_logits;
     node.ple_projection = ple_projection;
     node.tag = tag;
@@ -165,7 +167,8 @@ int append_dense(MiniGraph& graph, int input, int index, const CudaDenseGQALayer
     node.norm_eps = cfg.rms_norm_eps;
     node.tag = prefix + (mla ? "mla" : "gqa");
     graph.add_node(std::move(node));
-    int projected = linear(graph, output, layer.o_proj, prefix + "o");
+    int projected = linear(graph, output, layer.o_proj, prefix + "o", nullptr, false, false,
+                           layer.o_bias.data ? &layer.o_bias : nullptr);
     if (layer.attn_post_norm_w.data) {
         projected = norm(graph, projected, layer.attn_post_norm_w, graph.hidden_size, cfg.rms_norm_eps,
                          prefix + "attn_post_norm", prefix + "attn_post_norm");

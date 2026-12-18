@@ -51,7 +51,7 @@ void k_gqa_decode_tiles(const float* q, float* out, float* partial_ml,
         kv_len = kv_len_dev ? kv_len_dev[row_idx] : (kv_len_host - (batch.count - 1 - row_idx));
         q += static_cast<int64_t>(row_idx) * batch.q_stride;
     } else kv_len = kv_len_dev ? *kv_len_dev : kv_len_host;
-    const int first = sliding_window > 0 ? max(0, kv_len - sliding_window) : 0;
+    const int first = attention_first_key(kv_len, sliding_window);
     const int begin = attention_split_tile<Tile>(first, kv_len, split, split_count);
     const int end = attention_split_tile<Tile>(first, kv_len, split + 1, split_count);
     const int local_head = (head_block % groups_per_head) * Warps + warp;

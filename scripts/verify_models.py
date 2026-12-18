@@ -1415,6 +1415,60 @@ def build_smollm3() -> dict[str, Any]:
     return {"model": model, "arch": "smollm3", "tokens": [1, 7, 14, 22, 9, 30]}
 
 
+def build_gpt_oss() -> dict[str, Any]:
+    H, L, nq, nkv, hd, inter, E, K, V = 64, 2, 4, 2, 16, 64, 4, 2, 64
+    cfg = tf.GptOssConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv, head_dim=hd,
+        num_local_experts=E, num_experts_per_tok=K,
+        sliding_window=4, layer_types=["sliding_attention", "full_attention"],
+        attention_bias=True, swiglu_alpha=1.702, swiglu_limit=7.0,
+        max_position_embeddings=256, rms_norm_eps=1e-5, tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 150000.0},
+    )
+    model = tf.GptOssForCausalLM(cfg)
+    init_deterministic_weights(model, seed=210)
+    return {"model": model, "arch": "gpt_oss", "tokens": [2, 5, 11, 19, 27, 8, 14, 31]}
+
+
+def build_mimo_v2_flash() -> dict[str, Any]:
+    H, L, nq, nkv, hd, vhd, inter, moe_i, E, K, V = 64, 2, 4, 1, 24, 16, 128, 32, 4, 2, 64
+    cfg = tf.MiMoV2FlashConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, moe_intermediate_size=moe_i,
+        num_hidden_layers=L, num_attention_heads=nq, num_key_value_heads=nkv,
+        head_dim=hd, v_head_dim=vhd, attention_value_scale=0.707,
+        sliding_window=4, layer_types=["sliding_attention", "full_attention"],
+        mlp_layer_types=["dense", "sparse"],
+        n_routed_experts=E, num_experts_per_tok=K, n_group=2, topk_group=1,
+        norm_topk_prob=True, routed_scaling_factor=1.5,
+        max_position_embeddings=256, rms_norm_eps=1e-5, tie_word_embeddings=False,
+        rope_parameters={
+            "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+            "full_attention": {"rope_type": "default", "rope_theta": 500000.0},
+        },
+    )
+    model = tf.MiMoV2FlashForCausalLM(cfg)
+    init_deterministic_weights(model, seed=211)
+    return {"model": model, "arch": "mimo_v2_flash", "tokens": [1, 6, 13, 21, 28, 9, 17, 4]}
+
+
+def build_llama4() -> dict[str, Any]:
+    H, L, nq, nkv, hd, inter, mlp_inter, E, K, V = 64, 2, 4, 2, 16, 32, 96, 4, 2, 64
+    cfg = tf.Llama4TextConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, intermediate_size_mlp=mlp_inter,
+        num_hidden_layers=L, num_attention_heads=nq, num_key_value_heads=nkv, head_dim=hd,
+        num_local_experts=E, num_experts_per_tok=K,
+        interleave_moe_layer_step=2, moe_layers=[1],
+        no_rope_layers=[1, 0], attention_chunk_size=4,
+        use_qk_norm=True, attn_temperature_tuning=True, floor_scale=4, attn_scale=0.1,
+        max_position_embeddings=256, rms_norm_eps=1e-5, tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 500000.0},
+    )
+    model = tf.Llama4ForCausalLM(cfg)
+    init_deterministic_weights(model, seed=212)
+    return {"model": model, "arch": "llama4", "tokens": [3, 9, 16, 22, 5, 12, 29, 7]}
+
+
 def discover_vk_icd() -> str | None:
     if os.environ.get("VK_ICD_FILENAMES"):
         return os.environ["VK_ICD_FILENAMES"]
@@ -1431,6 +1485,10 @@ def make_cases() -> list[CaseSpec]:
         ("cuda-eager", "cuda", ["--no-graph"]),
         ("cuda-graph", "cuda", ["--graph"]),
         ("vulkan", "vulkan", []),
+    ]
+    cuda_backends = [
+        ("cuda-eager", "cuda", ["--no-graph"]),
+        ("cuda-graph", "cuda", ["--graph"]),
     ]
     return [
         # --- Tiny full-architecture cases ---
@@ -1460,6 +1518,10 @@ def make_cases() -> list[CaseSpec]:
         CaseSpec("olmo3", "tiny", ["st"], "F32", build_olmo3, std_backends),
         CaseSpec("ernie4_5_moe", "tiny", ["st"], "F32", build_ernie4_5_moe, std_backends),
         CaseSpec("smollm3", "tiny", ["st"], "F32", build_smollm3, std_backends),
+        # --- 2026 Wave B architectures (sinks, chunked attn, iRoPE, MoE biases/QuickGELU-GLU/input-scale) ---
+        CaseSpec("gpt_oss", "tiny", ["st"], "F32", build_gpt_oss, cuda_backends),
+        CaseSpec("mimo_v2_flash", "tiny", ["st"], "F32", build_mimo_v2_flash, cuda_backends),
+        CaseSpec("llama4", "tiny", ["st"], "F32", build_llama4, cuda_backends),
         # --- Real-dimension few-layer cases (head_dim=128, hidden=1024, quant/KV/offload kernels) ---
         CaseSpec(
             "llama_rd_q8_0", "realdim", ["gguf"], "Q8_0",

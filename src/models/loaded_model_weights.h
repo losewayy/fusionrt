@@ -54,9 +54,11 @@ struct LoadedAttentionWeights {
     int query_heads = 0, kv_heads = 0, head_dim = 0, rotary_dims = 0;
     float rope_theta = 0.0f;
     float attention_scale = 0.0f;  // 0 selects 1 / sqrt(head_dim).
+    float irope_attn_scale = 0.0f;
+    float irope_floor_scale = 0.0f;
     HostTensor attn_norm, attn_post_norm;
     HostTensor q_proj, k_proj, v_proj, qkv_proj, q_norm, k_norm, o_proj;
-    HostTensor q_bias, k_bias, v_bias;
+    HostTensor q_bias, k_bias, v_bias, o_bias, attn_sinks;
 };
 
 struct LoadedMlaWeights {
@@ -75,7 +77,8 @@ struct LoadedGdnWeights {
 struct LoadedMoeWeights {
     HostTensor router_w, experts_gate_up, experts_up, experts_down, shared_gate_up, shared_down;
     std::shared_ptr<const ExpertStore> expert_store;
-    HostTensor router_bias, shared_gate, router_scale, expert_gate_scale, expert_up_scale, expert_down_scale;
+    HostTensor router_bias, router_logit_bias, shared_gate, router_scale, expert_gate_scale, expert_up_scale, expert_down_scale;
+    HostTensor experts_gate_up_bias, experts_down_bias;
     HostTensor routed_norm, dense_post_norm, routed_post_norm;
     bool has_shared = false;
 };

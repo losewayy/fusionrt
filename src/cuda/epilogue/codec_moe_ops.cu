@@ -424,7 +424,8 @@ __global__ void k_moe_indexed_gate_up_swiglu(
     const void* up_w, DType up_type,
     float* __restrict__ scratch_inter,
     int hidden, int inter, int top_k, int resident, int first_expert,
-    bool geglu, const float* gate_scale, const float* up_scale, const int32_t* expert_to_slot)
+    bool geglu, const float* gate_scale, const float* up_scale, const int32_t* expert_to_slot,
+    const float* topk_weight, MoeExpertOptions opts)
 {
     int wid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
@@ -434,6 +435,7 @@ __global__ void k_moe_indexed_gate_up_swiglu(
     const auto token = static_cast<int64_t>(blockIdx.y);
     x += token * hidden;
     topk_idx += token * top_k;
+    if (topk_weight) topk_weight += token * top_k;
     scratch_inter += token * total_rows;
     int k_slot = wid / inter;
     int c = wid % inter;
@@ -448,8 +450,26 @@ __global__ void k_moe_indexed_gate_up_swiglu(
     if (lane == 0) {
         float gate = g_acc, up = u_acc;
         if constexpr (ExpertOps) {
+            if (opts.scale_input && topk_weight) {
+                const float rw = topk_weight[k_slot];
+                gate *= rw;
+                up *= rw;
+            }
             if (gate_scale) gate *= gate_scale[eid];
             if (up_scale) up *= up_scale[eid];
+            if (opts.gate_up_bias) {
+                gate += opts.gate_up_bias[static_cast<int64_t>(eid) * (2 * inter) + c];
+                up += opts.gate_up_bias[static_cast<int64_t>(eid) * (2 * inter) + inter + c];
+            }
+            if (opts.swiglu_limit > 0.0f) {
+                gate = fminf(gate, opts.swiglu_limit);
+                up = fminf(fmaxf(up, -opts.swiglu_limit), opts.swiglu_limit);
+            }
+            if (opts.swiglu_limit > 0.0f || opts.swiglu_alpha != 1.0f || opts.swiglu_up_bias != 0.0f) {
+                const float glu = gate / (1.0f + expf(-opts.swiglu_alpha * gate));
+                scratch_inter[k_slot * inter + c] = glu * (up + opts.swiglu_up_bias);
+                return;
+            }
         }
         scratch_inter[k_slot * inter + c] = ExpertOps && geglu ?
             gated_activation<true>(gate, up) : gated_activation<false>(gate, up);
@@ -463,7 +483,8 @@ __global__ void k_moe_indexed_down_combine(
     const void* __restrict__ down_w, DType down_type,
     const float* __restrict__ topk_weight,
     float* __restrict__ out,
-    int hidden, int inter, int top_k, int resident, int first_expert, const int32_t* expert_to_slot)
+    int hidden, int inter, int top_k, int resident, int first_expert, const int32_t* expert_to_slot,
+    MoeExpertOptions opts)
 {
     int wid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
@@ -480,8 +501,10 @@ __global__ void k_moe_indexed_down_combine(
         if constexpr (MappedSlots) { if (eid < 0) continue; }
         const int e = (MappedSlots ? expert_to_slot[eid] : eid) - first_expert;
         if (e < 0 || e >= resident) continue;
-        total += moe_warp_dot<CodecWeights>(scratch_inter + k_slot * inter, down_w, down_type,
-                              e * hidden + wid, inter) * topk_weight[k_slot];
+        float d = moe_warp_dot<CodecWeights>(scratch_inter + k_slot * inter, down_w, down_type,
+                              e * hidden + wid, inter);
+        if (opts.down_bias) d += opts.down_bias[static_cast<int64_t>(eid) * hidden + wid];
+        total += opts.scale_input ? d : (d * topk_weight[k_slot]);
     }
     if (lane == 0) out[wid] = total;
 }
@@ -1209,11 +1232,12 @@ void moe_indexed_swiglu_gemv(
     const float* topk_weight, float* out, float* scratch_inter,
     int hidden, int inter, int top_k, int resident, cudaStream_t stream, int first_expert,
     bool geglu, const float* gate_scale, const float* up_scale, const int32_t* expert_to_slot, int rows,
-    CudaArena* arena)
+    CudaArena* arena, MoeExpertOptions expert_opts)
 {
     if (rows <= 0 || rows > 65535) throw std::invalid_argument("Invalid indexed MoE batch size");
+    const bool custom_ops = expert_opts.active();
     const bool up_matches = !up_w || up_type == gate_type;
-    if (arena && top_k > 0 && top_k <= 32 && up_matches &&
+    if (!custom_ops && arena && top_k > 0 && top_k <= 32 && up_matches &&
         supports_moe_q8_1(gate_type) && supports_moe_q8_1(down_type) &&
         hidden > 0 && hidden % dtype_block_size(gate_type) == 0 && hidden % 32 == 0 &&
         inter > 0 && inter % dtype_block_size(down_type) == 0 && inter % 32 == 0) {
@@ -1244,10 +1268,10 @@ void moe_indexed_swiglu_gemv(
         auto gate_up = [&]<bool CodecWeights, bool ExpertOps>() {
             k_moe_indexed_gate_up_swiglu<CodecWeights, ExpertOps, MappedSlots><<<up_blocks, WARPS * 32, 0, stream>>>(
                 x, topk_idx, gate_w, gate_type, up_w, up_type, scratch_inter, hidden, inter, top_k, resident,
-                first_expert, geglu, gate_scale, up_scale, expert_to_slot);
+                first_expert, geglu, gate_scale, up_scale, expert_to_slot, topk_weight, expert_opts);
         };
         const bool codec = is_weight_codec_dtype(gate_type) || (up_w && is_weight_codec_dtype(up_type));
-        const bool transforms = geglu || gate_scale || up_scale;
+        const bool transforms = geglu || gate_scale || up_scale || custom_ops;
         if (codec) {
             if (transforms) gate_up.template operator()<true, true>();
             else gate_up.template operator()<true, false>();
@@ -1257,14 +1281,14 @@ void moe_indexed_swiglu_gemv(
         }
         const dim3 down_blocks((hidden + WARPS - 1) / WARPS, rows);
         auto down = [&]<bool CodecWeights>() {
-            if (rows == 1 && top_k >= 4 && top_k <= 32 && resident > 1) {
+            if (!custom_ops && rows == 1 && top_k >= 4 && top_k <= 32 && resident > 1) {
                 k_moe_decode_down_parallel<CodecWeights, MappedSlots><<<(hidden + 1) / 2, 256, 0, stream>>>(
                     scratch_inter, topk_idx, down_w, down_type, topk_weight, out, hidden, inter, top_k, resident,
                     first_expert, expert_to_slot);
             } else {
                 k_moe_indexed_down_combine<CodecWeights, MappedSlots><<<down_blocks, WARPS * 32, 0, stream>>>(
                     scratch_inter, topk_idx, down_w, down_type, topk_weight, out, hidden, inter, top_k, resident,
-                    first_expert, expert_to_slot);
+                    first_expert, expert_to_slot, expert_opts);
             }
         };
         if (is_weight_codec_dtype(down_type)) down.template operator()<true>();

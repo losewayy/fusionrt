@@ -995,6 +995,9 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
         L.cpu_gate_scale = std::move(lr.expert_gate_scale);
         L.cpu_up_scale = std::move(lr.expert_up_scale);
         if (!lr.router_bias.bytes().empty()) L.router_bias = upload_cuda_weight(ctx, arena, lr.router_bias);
+        if (!lr.router_logit_bias.bytes().empty()) L.router_logit_bias = upload_cuda_weight(ctx, arena, lr.router_logit_bias);
+        if (!lr.experts_gate_up_bias.bytes().empty()) L.experts_gate_up_bias = upload_cuda_weight(ctx, arena, lr.experts_gate_up_bias);
+        if (!lr.experts_down_bias.bytes().empty()) L.experts_down_bias = upload_cuda_weight(ctx, arena, lr.experts_down_bias);
         // Expert slots are independently managed by the session, including while other layers run.
         L.expert_store = std::move(lr.expert_store);
         upload_expert_weights(ctx, resident_arena, L, lr.experts_gate_up, lr.experts_up, lr.experts_down,
@@ -1039,6 +1042,8 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             L.full_qk_norm = lr.full_qk_norm;
             L.cfg.qk_norm = !lr.q_norm.bytes().empty() && !lr.full_qk_norm;
             L.attention_scale = lr.attention_scale;
+            L.irope_attn_scale = lr.irope_attn_scale;
+            L.irope_floor_scale = lr.irope_floor_scale;
             if (lr.query_heads > 0) L.cfg.num_attention_heads = lr.query_heads;
             if (lr.kv_heads > 0) L.cfg.num_key_value_heads = lr.kv_heads;
             if (lr.head_dim > 0) L.cfg.head_dim = lr.head_dim;
@@ -1079,6 +1084,8 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             if (!lr.q_bias.bytes().empty()) L.q_bias = upload_cuda_weight(ctx, arena, lr.q_bias);
             if (!lr.k_bias.bytes().empty()) L.k_bias = upload_cuda_weight(ctx, arena, lr.k_bias);
             if (!lr.v_bias.bytes().empty()) L.v_bias = upload_cuda_weight(ctx, arena, lr.v_bias);
+            if (!lr.o_bias.bytes().empty()) L.o_bias = upload_cuda_weight(ctx, arena, lr.o_bias);
+            if (!lr.attn_sinks.bytes().empty()) L.attn_sinks = upload_cuda_weight(ctx, arena, lr.attn_sinks);
             if ((L.cfg.qk_norm || L.full_qk_norm) && !lr.q_norm.bytes().empty()) {
                 L.q_norm_w = upload_cuda_weight(ctx, arena, lr.q_norm);
                 if (!lr.k_norm.bytes().empty()) L.k_norm_w = upload_cuda_weight(ctx, arena, lr.k_norm);

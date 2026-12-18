@@ -437,6 +437,10 @@ void execute_ir_graph_cuda(
                         project(other, extra, cols, secondary_jit);
                     }
                     project(w, out_t.ptr<float>(), node.output_cols, primary_jit);
+                    if (node.bias && node.bias->data) {
+                        cuda_ops::add_bias_f32(out_t.ptr<float>(), node.bias->ptr<float>(), rows,
+                                               node.output_cols, node.output_cols, ctx.stream());
+                    }
                 };
                 if (pa.enabled && is_lm_head && M > 1) pa.lm_ms += time_cuda_fn(ctx.stream(), fn);
                 else fn();
@@ -617,6 +621,19 @@ void execute_ir_graph_cuda(
                             q_stride, k_stride, v_stride, rotary, state.dtype, state, L.v_norm, pos_dev, mrope,
                             decode ? decode->rows : nullptr);
                     }
+                    if (L.irope_attn_scale != 0.0f && L.irope_floor_scale > 0.0f) {
+                        cuda_ops::scale_query_irope_f32(q_p, rows, q_dim, q_stride, start_pos, pos_dev,
+                                                        L.irope_attn_scale, L.irope_floor_scale, ctx.stream());
+                    }
+                    const float* sinks_p = L.attn_sinks.data ? L.attn_sinks.ptr<float>() : nullptr;
+                    const auto window_visible = [&](int length) {
+                        if (L.sliding_window > 0) return std::min(length, L.sliding_window);
+                        if (L.sliding_window < 0) {
+                            const int chunk = -L.sliding_window;
+                            return length > 0 ? ((length - 1) % chunk) + 1 : 0;
+                        }
+                        return length;
+                    };
                     auto record_gqa = [&]([[maybe_unused]] const char* execution,
                                           [[maybe_unused]] const char* compute_class = "fp32") {
                         if (observed) {
@@ -642,15 +659,15 @@ void execute_ir_graph_cuda(
                             decode_batch->max_length, cfg.max_context, scale, decode->max_splits,
                             ctx.stream(), true, state.dtype,
                             quantize_output ? attn_out.ptr<BlockQ8_1>() : nullptr, gate_p, state, L.sliding_window,
-                            {decode->rows, rows, q_stride});
+                            {decode->rows, rows, q_stride}, sinks_p);
                     } else if (g.block_preview) {
                         record_gqa("cuda_gqa_prefix_and_block");
                         cuda_ops::gqa_prefill_causal_f32(q_p, nullptr, nullptr, attn_out.ptr<float>(),
                             rows, nq, nkv, hd, start_pos, cfg.max_context, scale, ctx.stream(),
-                            q_stride, state.dtype, state, 0, false);
+                            q_stride, state.dtype, state, 0, false, nullptr, sinks_p);
                     } else if (rows == 1 && !compacted) {
                         record_gqa(quantize_output ? "cuda_gqa_decode_q8_1" : "cuda_gqa_decode");
-                        const int visible = L.sliding_window > 0 ? std::min(pos_host + 1, L.sliding_window) : pos_host + 1;
+                        const int visible = window_visible(pos_host + 1);
                         const int splits = cuda_ops::gqa_decode_split_capacity(ctx.cost_hardware(), visible,
                             nq, nkv, hd, state.dtype, kMaxDecodeSplits);
                         Tensor part_out = cuda_scratch(ctx, {nq, splits, hd});
@@ -661,7 +678,8 @@ void execute_ir_graph_cuda(
                             attn_out.ptr<float>(), part_out.ptr<float>(), part_ml.ptr<float>(),
                             nq, nkv, hd, kv_len_dev, pos_host + 1, cfg.max_context,
                             scale, splits, ctx.stream(), true, state.dtype,
-                            quantize_output ? attn_out.ptr<BlockQ8_1>() : nullptr, gate_p, state, L.sliding_window);
+                            quantize_output ? attn_out.ptr<BlockQ8_1>() : nullptr, gate_p, state, L.sliding_window,
+                            {}, sinks_p);
                         record_splits(launch, quantize_output);
                     } else {
                         if (pos_dev) {
@@ -670,7 +688,7 @@ void execute_ir_graph_cuda(
                             // batched launch whenever scratch holds the split partials.
                             const auto mark = ctx.scratch_arena().mark();
                             const int max_len = start_pos + rows;
-                            const int max_visible = L.sliding_window > 0 ? std::min(max_len, L.sliding_window) : max_len;
+                            const int max_visible = window_visible(max_len);
                             const int batch_splits = cuda_ops::gqa_decode_split_capacity(ctx.cost_hardware(), max_visible,
                                 nq, nkv, hd, state.dtype, kMaxDecodeSplits);
                             const size_t batch_need = static_cast<size_t>(rows) * nq * batch_splits * (hd + 2) * sizeof(float) + 4096;
@@ -683,13 +701,13 @@ void execute_ir_graph_cuda(
                                     part_out.ptr<float>(), part_ml.ptr<float>(), nq, nkv, hd, kv_len_dev,
                                     max_len, cfg.max_context, scale, batch_splits, ctx.stream(), true, state.dtype,
                                     quantize_output ? attn_out.ptr<BlockQ8_1>() : nullptr, gate_p, state,
-                                    L.sliding_window, {nullptr, rows, q_stride});
+                                    L.sliding_window, {nullptr, rows, q_stride}, sinks_p);
                                 record_splits(launch, quantize_output);
                                 ctx.scratch_arena().reset(mark);
                             } else {
                                 for (int i = 0; i < rows; ++i) {
                                     const int length = start_pos + i + 1;
-                                    const int visible = L.sliding_window > 0 ? std::min(length, L.sliding_window) : length;
+                                    const int visible = window_visible(length);
                                     const int splits = cuda_ops::gqa_decode_split_capacity(ctx.cost_hardware(), visible,
                                         nq, nkv, hd, state.dtype, kMaxDecodeSplits);
                                     auto part_out = cuda_scratch(ctx, {nq, splits, hd});
@@ -700,12 +718,13 @@ void execute_ir_graph_cuda(
                                         start_pos + i + 1, cfg.max_context, scale, splits, ctx.stream(), true, state.dtype,
                                         quantize_output ? attn_out.ptr<BlockQ8_1>() + static_cast<size_t>(i) * (q_dim / 32) : nullptr,
                                         gate_p ? gate_p + static_cast<size_t>(i) * q_dim : nullptr,
-                                        state, L.sliding_window);
+                                        state, L.sliding_window, {}, sinks_p);
                                     record_splits(launch, quantize_output);
                                     ctx.scratch_arena().reset(mark);
                                 }
                             }
-                        } else if ((hd == 64 || hd == 128 || hd == 256 || hd == 512) &&
+                        } else if (!sinks_p && L.sliding_window >= 0 &&
+                                   (hd == 64 || hd == 128 || hd == 256 || hd == 512) &&
                                    (state.dtype == DType::F16 || state.dtype == DType::Q8_0 ||
                                     state.dtype == DType::K8V4 || state.dtype == DType::K4V4 ||
                                     state.dtype == DType::NVFP4 || state.dtype == DType::TQ3 ||
@@ -735,7 +754,7 @@ void execute_ir_graph_cuda(
                             record_gqa(image_bounds ? "cuda_gqa_prefill_image_mask" : "cuda_gqa_prefill_causal");
                             cuda_ops::gqa_prefill_causal_f32(q_p, nullptr, nullptr, attn_out.ptr<float>(),
                                 rows, nq, nkv, hd, start_pos, cfg.max_context, scale, ctx.stream(),
-                                q_stride, state.dtype, state, L.sliding_window, true, image_bounds);
+                                q_stride, state.dtype, state, L.sliding_window, true, image_bounds, sinks_p);
                         }
                     }
                     if (node.attention.gated && !quantize_output) {

@@ -83,6 +83,10 @@ struct MoEConfig {
     int top_k = 2;
     bool norm_topk_prob = true;
     bool sigmoid_router = false;
+    bool scale_expert_input = false;
+    float swiglu_limit = 0.0f;
+    float swiglu_alpha = 1.0f;
+    float swiglu_up_bias = 0.0f;
     float expert_weights_scale = 1.0f;
     int expert_groups = 1;
     int expert_groups_used = 1;
@@ -352,6 +356,8 @@ struct CudaDenseGQALayer {
     int sliding_window = 0;
     float attention_scale = 0.0f;  // 0 selects 1 / sqrt(head_dim).
     float output_scale = 1.0f;
+    float irope_attn_scale = 0.0f;
+    float irope_floor_scale = 0.0f;
     bool v_norm = false;
     bool geglu = false;
     bool full_qk_norm = false;
@@ -361,7 +367,7 @@ struct CudaDenseGQALayer {
     Tensor k_proj;          // [kv_dim, hidden]
     Tensor v_proj;          // [kv_dim, hidden]
     std::array<Tensor, 3> projection_packs;
-    Tensor q_bias, k_bias, v_bias;
+    Tensor q_bias, k_bias, v_bias, o_bias, attn_sinks;
     Tensor mla_q_a, mla_q_a_norm, mla_kv_a, mla_kv_a_norm, mla_k_b, mla_v_b;
     Tensor q_norm_w;        // [head_dim] (optional)
     Tensor k_norm_w;        // [head_dim] (optional)
@@ -413,6 +419,9 @@ struct CudaSparseMoELayer {
     Tensor norm_w;                // [hidden]
     Tensor router_w;              // [num_experts, hidden]
     Tensor router_bias;           // Optional correction for expert selection.
+    Tensor router_logit_bias;     // Optional additive bias on router logits before softmax/topk.
+    Tensor experts_gate_up_bias;  // Optional [E, 2*inter] expert gate/up bias.
+    Tensor experts_down_bias;     // Optional [E, hidden] expert down bias.
     Tensor router_scale, shared_gate_w, gate_scale, up_scale, down_scale;
     HostTensor cpu_gate_scale, cpu_up_scale;
     bool geglu = false;

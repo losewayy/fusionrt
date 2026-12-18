@@ -71,7 +71,7 @@ __global__ void k_gqa_splitk_part1(
     }
     __syncthreads();
 
-    const int first_key = sliding_window > 0 ? max(0, kv_len - sliding_window) : 0;
+    const int first_key = attention_first_key(kv_len, sliding_window);
     const int visible = kv_len - first_key;
     const int t_start = first_key + static_cast<int>(static_cast<int64_t>(visible) * split_id / split_count);
     const int t_end = first_key + static_cast<int>(static_cast<int64_t>(visible) * (split_id + 1) / split_count);
@@ -120,7 +120,8 @@ __global__ void k_gqa_prefill_causal(
     const Cache* __restrict__ v_cache,
     float* __restrict__ out,
     int M, int num_q_heads, int num_kv_heads, int head_dim,
-    int start_pos, float scale, CudaKvView cache, int sliding_window, bool causal, const int* image_bounds)
+    int start_pos, float scale, CudaKvView cache, int sliding_window, bool causal, const int* image_bounds,
+    const float* attn_sinks = nullptr)
 {
     extern __shared__ float smem[];
     float* red_buf = smem;
@@ -142,7 +143,7 @@ __global__ void k_gqa_prefill_causal(
     __syncthreads();
 
     int kv_end = start_pos + (causal ? m + 1 : M);
-    int first_key = sliding_window > 0 ? max(0, kv_end - sliding_window) : 0;
+    int first_key = attention_first_key(kv_end, sliding_window);
     if constexpr (ImageMask) {
         if (image_bounds[2 * m] >= 0) {
             kv_end = image_bounds[2 * m + 1];
@@ -165,6 +166,14 @@ __global__ void k_gqa_prefill_causal(
             o_j = o_j * update.x + update.y * kv_value<true>(values, cache, t, kvh, head_dim, tid);
         }
         __syncthreads();
+    }
+
+    if (attn_sinks) {
+        const float s = attn_sinks[qh];
+        const float m_new = fmaxf(m_i, s);
+        const float alpha = expf(m_i - m_new);
+        o_j *= alpha;
+        l_i = l_i * alpha + expf(s - m_new);
     }
 
     if (tid < head_dim) {
@@ -493,56 +502,59 @@ template <typename Cache>
 inline void launch_gqa_prefill_causal_typed(
     const float* q, int qs, const void* k_cache, const void* v_cache, float* out,
     int M, int num_q_heads, int num_kv_heads, int head_dim, int start_pos, float scale,
-    CudaKvView cache, int sliding_window, bool causal, const int* image_bounds, cudaStream_t stream) {
+    CudaKvView cache, int sliding_window, bool causal, const int* image_bounds, cudaStream_t stream,
+    const float* attn_sinks = nullptr) {
     const auto* keys = static_cast<const Cache*>(k_cache);
     const auto* values = static_cast<const Cache*>(v_cache);
-    if constexpr (std::is_same_v<Cache, float>) {
-        if (head_dim == 72 && !causal && !image_bounds && !cache.pages) {
+    if (!attn_sinks && sliding_window >= 0) {
+        if constexpr (std::is_same_v<Cache, float>) {
+            if (head_dim == 72 && !causal && !image_bounds && !cache.pages) {
+                const int group = num_q_heads / num_kv_heads;
+                const dim3 grid(static_cast<unsigned>((int64_t{M} * group + 7) / 8), num_kv_heads);
+                k_gqa_prefill_tiled<72, Cache, 8, false, false, false><<<grid, 256, 0, stream>>>(
+                    q, qs, keys, values, out, M, num_q_heads, num_kv_heads, start_pos, scale, cache);
+                return;
+            }
+        }
+        if (head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512) {
             const int group = num_q_heads / num_kv_heads;
             const dim3 grid(static_cast<unsigned>((int64_t{M} * group + 7) / 8), num_kv_heads);
-            k_gqa_prefill_tiled<72, Cache, 8, false, false, false><<<grid, 256, 0, stream>>>(
-                q, qs, keys, values, out, M, num_q_heads, num_kv_heads, start_pos, scale, cache);
-            return;
-        }
-    }
-    if (head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512) {
-        const int group = num_q_heads / num_kv_heads;
-        const dim3 grid(static_cast<unsigned>((int64_t{M} * group + 7) / 8), num_kv_heads);
-        auto tiled = [&]<int HD>() {
-            if (image_bounds) {
-                k_gqa_prefill_tiled<HD, Cache, 8, false, true, true, true><<<grid, 256, 0, stream>>>(
-                    q, qs, keys, values, out, M, num_q_heads, num_kv_heads, start_pos, scale,
-                    cache, sliding_window, image_bounds);
-                return;
-            }
-            if (!causal) {
-                k_gqa_prefill_tiled<HD, Cache, 8, false, false, false><<<grid, 256, 0, stream>>>(
-                    q, qs, keys, values, out, M, num_q_heads, num_kv_heads, start_pos, scale,
-                    cache);
-                return;
-            }
-            if (sliding_window > 0) {
-                k_gqa_prefill_tiled<HD, Cache, 8, false, true><<<grid, 256, 0, stream>>>(
-                    q, qs, keys, values, out, M, num_q_heads, num_kv_heads, start_pos, scale,
-                    cache, sliding_window);
-                return;
-            }
-            if constexpr (std::is_same_v<Cache, float> || std::is_same_v<Cache, half>) {
-                if (cache.pages && start_pos + M <= kKvPageTokens) {
-                    k_gqa_prefill_tiled<HD, Cache, 8, true><<<grid, 256, 0, stream>>>(
+            auto tiled = [&]<int HD>() {
+                if (image_bounds) {
+                    k_gqa_prefill_tiled<HD, Cache, 8, false, true, true, true><<<grid, 256, 0, stream>>>(
+                        q, qs, keys, values, out, M, num_q_heads, num_kv_heads, start_pos, scale,
+                        cache, sliding_window, image_bounds);
+                    return;
+                }
+                if (!causal) {
+                    k_gqa_prefill_tiled<HD, Cache, 8, false, false, false><<<grid, 256, 0, stream>>>(
                         q, qs, keys, values, out, M, num_q_heads, num_kv_heads, start_pos, scale,
                         cache);
                     return;
                 }
-            }
-            k_gqa_prefill_tiled<HD><<<grid, 256, 0, stream>>>(
-                q, qs, keys, values, out, M, num_q_heads, num_kv_heads, start_pos, scale, cache);
-        };
-        if (head_dim == 64) tiled.template operator()<64>();
-        else if (head_dim == 128) tiled.template operator()<128>();
-        else if (head_dim == 256) tiled.template operator()<256>();
-        else tiled.template operator()<512>();
-        return;
+                if (sliding_window > 0) {
+                    k_gqa_prefill_tiled<HD, Cache, 8, false, true><<<grid, 256, 0, stream>>>(
+                        q, qs, keys, values, out, M, num_q_heads, num_kv_heads, start_pos, scale,
+                        cache, sliding_window);
+                    return;
+                }
+                if constexpr (std::is_same_v<Cache, float> || std::is_same_v<Cache, half>) {
+                    if (cache.pages && start_pos + M <= kKvPageTokens) {
+                        k_gqa_prefill_tiled<HD, Cache, 8, true><<<grid, 256, 0, stream>>>(
+                            q, qs, keys, values, out, M, num_q_heads, num_kv_heads, start_pos, scale,
+                            cache);
+                        return;
+                    }
+                }
+                k_gqa_prefill_tiled<HD><<<grid, 256, 0, stream>>>(
+                    q, qs, keys, values, out, M, num_q_heads, num_kv_heads, start_pos, scale, cache);
+            };
+            if (head_dim == 64) tiled.template operator()<64>();
+            else if (head_dim == 128) tiled.template operator()<128>();
+            else if (head_dim == 256) tiled.template operator()<256>();
+            else tiled.template operator()<512>();
+            return;
+        }
     }
     const int threads = std::min(1024, std::max(32, ((head_dim + 31) / 32) * 32));
     const size_t smem_bytes = (32 + static_cast<size_t>(head_dim)) * sizeof(float);
@@ -550,11 +562,11 @@ inline void launch_gqa_prefill_causal_typed(
     if (image_bounds) {
         k_gqa_prefill_causal<Cache, true><<<grid, threads, smem_bytes, stream>>>(
             q, qs, keys, values, out, M, num_q_heads, num_kv_heads, head_dim, start_pos, scale,
-            cache, sliding_window, true, image_bounds);
+            cache, sliding_window, true, image_bounds, attn_sinks);
     } else {
         k_gqa_prefill_causal<Cache><<<grid, threads, smem_bytes, stream>>>(
             q, qs, keys, values, out, M, num_q_heads, num_kv_heads, head_dim, start_pos, scale,
-            cache, causal ? sliding_window : 0, causal, nullptr);
+            cache, causal ? sliding_window : 0, causal, nullptr, attn_sinks);
     }
 }
 
@@ -570,6 +582,7 @@ void gqa_splitk_part1_quant(
 void gqa_prefill_causal_quant(
     DType kv_dtype, const float* q, int qs, const void* k_cache, const void* v_cache, float* out,
     int M, int num_q_heads, int num_kv_heads, int head_dim, int start_pos, float scale,
-    CudaKvView cache, int sliding_window, bool causal, const int* image_bounds, cudaStream_t stream);
+    CudaKvView cache, int sliding_window, bool causal, const int* image_bounds, cudaStream_t stream,
+    const float* attn_sinks = nullptr);
 
 }  // namespace fusionrt::cuda_ops::flash_detail

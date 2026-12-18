@@ -40,13 +40,25 @@ __device__ __forceinline__ int attention_split_tile(int first, int last, int spl
     return (first / Tile + static_cast<int>(static_cast<int64_t>(tiles) * split / splits)) * Tile;
 }
 
+// Positive window_spec selects sliding window [max(0, kv_len - W), kv_len).
+// Negative window_spec encodes chunked attention with chunk = -window_spec.
+__device__ __host__ __forceinline__ int attention_first_key(int kv_len, int window_spec) {
+    if (window_spec > 0) return kv_len > window_spec ? kv_len - window_spec : 0;
+    if (window_spec < 0) {
+        const int chunk = -window_spec;
+        return kv_len > 0 ? ((kv_len - 1) / chunk) * chunk : 0;
+    }
+    return 0;
+}
+
 // One lane per split evaluates its weight. The whole warp shares those weights
 // while each lane accumulates a different output channel.
 __device__ __forceinline__ float attention_merge_splits(const float* out, const float* ml,
-                                                         int col, int width, int splits) {
+                                                         int col, int width, int splits,
+                                                         float sink = -INFINITY) {
     constexpr unsigned mask = 0xffffffffu;
     const int lane = threadIdx.x & 31;
-    float peak = -INFINITY;
+    float peak = sink;
     for (int s = lane; s < splits; s += 32) {
         if (ml[2 * s + 1] > 0.0f) peak = fmaxf(peak, ml[2 * s]);
     }
@@ -67,6 +79,7 @@ __device__ __forceinline__ float attention_merge_splits(const float* out, const 
         }
     }
     mass = __shfl_sync(mask, warp_reduce_sum(mass), 0);
+    if (isfinite(sink)) mass += expf(sink - peak);
     return mass > 0.0f ? acc / mass : 0.0f;
 }
 

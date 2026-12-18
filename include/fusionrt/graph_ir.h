@@ -94,6 +94,7 @@ struct IRNode {
     float norm_eps = 1e-6f;
     const Tensor* weight = nullptr;
     const Tensor* norm_weight = nullptr;
+    const Tensor* bias = nullptr;
     bool share_quantized_activation = false;
     bool output_logits = false;
     bool ple_projection = false;

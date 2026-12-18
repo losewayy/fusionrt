@@ -322,7 +322,7 @@ void optimize_graph(MiniGraph& g) {
             for (size_t j = i + 1; j < g.nodes.size(); ++j) {
                 IRNode& lin = g.nodes[j];
                 if (!lin.alive || lin.op != OpKind::LINEAR) continue;
-                if (lin.weight_stage == norm.weight_stage && lin.inputs.size() == 1 && lin.inputs[0] == norm_out) {
+                if (lin.weight_stage == norm.weight_stage && !lin.bias && lin.inputs.size() == 1 && lin.inputs[0] == norm_out) {
                     lin.op = OpKind::FUSED_RMSNORM_LINEAR;
                     lin.inputs[0] = norm.inputs[0];
                     lin.norm_weight = norm.norm_weight;

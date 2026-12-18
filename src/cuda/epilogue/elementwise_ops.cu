@@ -960,4 +960,22 @@ void apply_sigmoid_gate_f32(float* attn_out, const float* gate, int n, cudaStrea
     k_apply_sigmoid_gate_f32<<<(n + 255) / 256, 256, 0, stream>>>(attn_out, gate, n);
 }
 
+__global__ void k_scale_query_irope_f32(float* q, int rows, int q_dim, int q_stride,
+                                        int start_pos, const int* pos_dev, float attn_scale, float floor_scale) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.y;
+    if (col >= q_dim || row >= rows) return;
+    const int pos = pos_dev ? pos_dev[row] : (start_pos + row);
+    const float s = log1pf(floorf((static_cast<float>(pos) + 1.0f) / floor_scale)) * attn_scale + 1.0f;
+    q[static_cast<int64_t>(row) * q_stride + col] *= s;
+}
+
+void scale_query_irope_f32(float* q, int rows, int q_dim, int q_stride, int start_pos, const int* pos_dev,
+                           float attn_scale, float floor_scale, cudaStream_t stream) {
+    if (rows <= 0 || q_dim <= 0 || attn_scale == 0.0f || floor_scale <= 0.0f) return;
+    const int stride = q_stride > 0 ? q_stride : q_dim;
+    const dim3 grid((q_dim + 255) / 256, rows);
+    k_scale_query_irope_f32<<<grid, 256, 0, stream>>>(q, rows, q_dim, stride, start_pos, pos_dev, attn_scale, floor_scale);
+}
+
 }  // namespace fusionrt::cuda_ops
