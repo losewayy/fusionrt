@@ -26,6 +26,7 @@ struct StDtypeInfo {
     DType dtype;
     size_t bytes;
     bool exposed;
+    bool is_e8m0 = false;
 };
 
 StDtypeInfo str_to_st_dtype(const std::string& s) {
@@ -34,6 +35,7 @@ StDtypeInfo str_to_st_dtype(const std::string& s) {
     if (s == "BF16") return {DType::BF16, 2, true};
     if (s == "F8_E4M3") return {DType::F8_E4M3, 1, true};
     if (s == "F8_E5M2") return {DType::F8_E5M2, 1, true};
+    if (s == "F8_E8M0") return {DType::U8, 1, true, true};
     if (s == "I32") return {DType::I32, 4, true};
     if (s == "U8") return {DType::U8, 1, true};
     if (s == "I8") return {DType::I8, 1, true};
@@ -264,6 +266,67 @@ HostTensor pack_nvfp4_triplet_host(const SafetensorsCheckpoint& checkpoint,
     return out;
 }
 
+float e8m0_to_f32(uint8_t exponent) noexcept {
+    if (exponent == 255u) return std::numeric_limits<float>::quiet_NaN();
+    const uint32_t bits = exponent == 0u ? 0x00400000u : (static_cast<uint32_t>(exponent) << 23);
+    float value = 0.0f;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+HostTensor pack_mxfp4_matrix_host(std::span<const uint8_t> blocks,
+                                  std::span<const uint8_t> scales,
+                                  std::initializer_list<int64_t> out_shape,
+                                  bool deinterleave_gate_up) {
+    std::vector<int64_t> shape(out_shape);
+    if ((shape.size() != 2 && shape.size() != 3) ||
+        std::any_of(shape.begin(), shape.end(), [](int64_t d) { return d <= 0; }))
+        throw std::runtime_error("MXFP4 packing requires a positive 2D or 3D shape");
+    const int64_t cols = shape.back();
+    if (cols % 32 != 0)
+        throw std::runtime_error("MXFP4 requires columns to be a multiple of 32");
+    const int64_t experts = shape.size() == 3 ? shape[0] : 1;
+    const int64_t rows = shape.size() == 3 ? shape[1] : shape[0];
+    if (deinterleave_gate_up && (rows % 2 != 0))
+        throw std::runtime_error("MXFP4 gate/up de-interleave requires an even row count");
+    const size_t blocks_per_row = static_cast<size_t>(cols / 32);
+    const size_t total_blocks = static_cast<size_t>(experts) * static_cast<size_t>(rows) * blocks_per_row;
+    if (scales.size() != total_blocks || blocks.size() != total_blocks * 16)
+        throw std::runtime_error("MXFP4 blocks/scales byte size disagrees with matrix dimensions");
+
+    auto out = HostTensor::create(out_shape, DType::MXFP4);
+    const size_t row_dst_bytes = blocks_per_row * 17;
+    const int64_t half_rows = rows / 2;
+    auto pack_row = [&](size_t src_row_idx, size_t dst_row_idx) {
+        const uint8_t* src_b = blocks.data() + src_row_idx * blocks_per_row * 16;
+        const uint8_t* src_s = scales.data() + src_row_idx * blocks_per_row;
+        uint8_t* dst = out.storage.data() + dst_row_idx * row_dst_bytes;
+        for (size_t b = 0; b < blocks_per_row; ++b, src_b += 16, dst += 17) {
+            if (src_s[b] == 255u) throw std::runtime_error("Invalid NaN E8M0 MXFP4 scale");
+            dst[0] = src_s[b];
+            // HF/OpenAI/DeepSeek pair adjacent nibbles [2k, 2k+1]; native DType::MXFP4 splits
+            // the 32 elements into low nibbles [0..15] and high nibbles [16..31].
+            for (int i = 0; i < 8; ++i) {
+                dst[1 + 2 * i] = (src_b[i] & 0x0fu) | ((src_b[8 + i] & 0x0fu) << 4);
+                dst[1 + 2 * i + 1] = (src_b[i] >> 4) | (src_b[8 + i] & 0xf0u);
+            }
+        }
+    };
+    for (int64_t e = 0; e < experts; ++e) {
+        const size_t row_base = static_cast<size_t>(e) * static_cast<size_t>(rows);
+        if (deinterleave_gate_up) {
+            for (int64_t r = 0; r < half_rows; ++r) {
+                pack_row(row_base + static_cast<size_t>(2 * r), row_base + static_cast<size_t>(r));
+                pack_row(row_base + static_cast<size_t>(2 * r + 1), row_base + static_cast<size_t>(half_rows + r));
+            }
+        } else {
+            for (int64_t r = 0; r < rows; ++r)
+                pack_row(row_base + static_cast<size_t>(r), row_base + static_cast<size_t>(r));
+        }
+    }
+    return out;
+}
+
 bool SafetensorsFile::load(const std::string& path, std::string* err) {
     try {
         SafetensorsFile loaded;
@@ -317,6 +380,7 @@ bool SafetensorsFile::load(const std::string& path, std::string* err) {
             SafetensorsEntry e;
             e.name = key;
             e.dtype = info.dtype;
+            e.is_e8m0 = info.is_e8m0;
             const auto& dims = obj.at("shape").as_array();
             if (dims.size() > 8) throw std::runtime_error("Safetensors rank exceeds limit for " + key);
             if (dims.empty()) e.shape.push_back(1); // Scalar sidecars use the runtime's one-element view.

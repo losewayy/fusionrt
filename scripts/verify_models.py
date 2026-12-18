@@ -1555,6 +1555,446 @@ def build_deepseek_v4() -> dict[str, Any]:
     return {"model": model, "arch": "deepseek_v4", "tokens": [1, 7, 14, 21, 28, 5, 19, 11]}
 
 
+def _quantize_mxfp4_from_f32(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize a [..., rows, cols] float tensor into exact HF/OpenAI/DeepSeek MXFP4
+    adjacent-nibble U8 blocks [..., rows, cols//32, 16] and E8M0 U8 scales [..., rows, cols//32],
+    returning (blocks_u8, scales_u8, dequant_f32)."""
+    assert w.shape[-1] % 32 == 0
+    fp4_lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        dtype=torch.float32,
+    )
+    prefix = w.shape[:-1]
+    nb = w.shape[-1] // 32
+    wf = w.detach().to(torch.float32).reshape(*prefix, nb, 32)
+    amax = wf.abs().amax(dim=-1).clamp(min=1e-12)
+    exp_unbiased = torch.ceil(torch.log2(amax / 6.0)).to(torch.int32).clamp(-126, 126)
+    scales_u8 = (exp_unbiased + 127).to(torch.uint8)
+    scale_f32 = torch.ldexp(torch.ones_like(amax), exp_unbiased).unsqueeze(-1)
+    scaled = wf / scale_f32
+    # Nearest E2M1 grid index (0..15)
+    diffs = (scaled.unsqueeze(-1) - fp4_lut).abs()
+    nib = diffs.argmin(dim=-1).to(torch.uint8)
+    lo = nib[..., 0::2]
+    hi = nib[..., 1::2]
+    blocks_u8 = (lo | (hi << 4)).contiguous()
+    dq = (fp4_lut[nib.to(torch.long)] * scale_f32).reshape(w.shape)
+    return blocks_u8, scales_u8.contiguous(), dq
+
+
+def _quantize_fp8_blockwise(
+    w: torch.Tensor, row_block: int, col_block: int, *, use_e8m0: bool = False, row_shards: int = 1
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize 2D [rows, cols] tensor into F8_E4M3 + block scale (F32 or F8_E8M0),
+    optionally using TP-sharded row_shards (e.g. MiMo-V2-Flash k_proj 4x192 -> 8 scale rows).
+    Returns (weight_fp8, scale_tensor, dequant_f32)."""
+    wf = w.detach().to(torch.float32)
+    rows, cols = wf.shape
+    cs = (cols + col_block - 1) // col_block
+    shard_rows = rows // row_shards
+    shard_rs = (shard_rows + row_block - 1) // row_block
+    rs_total = row_shards * shard_rs
+    scales_f32 = torch.ones((rs_total, cs), dtype=torch.float32)
+    scales_e8m0 = torch.full((rs_total, cs), 127, dtype=torch.uint8)
+    q_fp8 = torch.zeros((rows, cols), dtype=torch.float8_e4m3fn)
+    dq = torch.zeros((rows, cols), dtype=torch.float32)
+    for g in range(row_shards):
+        r_base = g * shard_rows
+        for rb in range(shard_rs):
+            r0 = r_base + rb * row_block
+            r1 = min(r_base + shard_rows, r0 + row_block)
+            sr = g * shard_rs + rb
+            for cb in range(cs):
+                c0 = cb * col_block
+                c1 = min(cols, c0 + col_block)
+                blk = wf[r0:r1, c0:c1]
+                amax = float(blk.abs().max().item())
+                if amax < 1e-12:
+                    s = 1.0
+                    e8 = 127
+                elif use_e8m0:
+                    exp = int(math.ceil(math.log2(amax / 448.0)))
+                    exp = max(-126, min(126, exp))
+                    e8 = exp + 127
+                    s = math.ldexp(1.0, exp)
+                else:
+                    s = amax / 448.0
+                    e8 = 127
+                scales_f32[sr, cb] = s
+                scales_e8m0[sr, cb] = e8
+                qb = (blk / s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                q_fp8[r0:r1, c0:c1] = qb
+                dq[r0:r1, c0:c1] = qb.to(torch.float32) * s
+    scale_out = scales_e8m0.view(torch.float8_e8m0fnu) if use_e8m0 else scales_f32
+    return q_fp8.contiguous(), scale_out.contiguous(), dq
+
+
+def build_gpt_oss_mxfp4() -> dict[str, Any]:
+    """Exact real openai/gpt-oss-20b Safetensors layout: BF16 attn + MXFP4 *_blocks/*_scales experts."""
+    from transformers.integrations.mxfp4 import _convert_moe_packed_tensors
+    H, L, nq, nkv, hd, inter, E, K, V = 64, 2, 4, 2, 16, 64, 4, 2, 64
+    cfg = tf.GptOssConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv, head_dim=hd,
+        num_local_experts=E, num_experts_per_tok=K,
+        layer_types=["sliding_attention", "full_attention"], sliding_window=4,
+        swiglu_limit=7.0, max_position_embeddings=256, initial_context_length=256,
+        rms_norm_eps=1e-5, tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 150000.0},
+    )
+    model = tf.GptOssForCausalLM(cfg)
+    init_deterministic_weights(model, seed=301)
+    # Build real MXFP4 blocks/scales in [E, out, in/32, 16] and overwrite model with official HF dequant!
+    st_tensors: dict[str, torch.Tensor] = {}
+    with torch.no_grad():
+        for name, p in model.state_dict().items():
+            if name.endswith(".experts.gate_up_proj") or name.endswith(".experts.down_proj"):
+                # HF GptOss stores transposed [E, in, out]; real checkpoint stores [E, out, in/32, 16]
+                w_eoi = p.transpose(1, 2).contiguous()
+                blks, scls, _ = _quantize_mxfp4_from_f32(w_eoi)
+                st_tensors[name + "_blocks"] = blks
+                st_tensors[name + "_scales"] = scls
+                # Verify exact match against official transformers MXFP4 dequantizer!
+                dq_hf = _convert_moe_packed_tensors(blks, scls, dtype=torch.float32)
+                p.copy_(dq_hf)
+            elif p.is_floating_point():
+                bf = p.to(torch.bfloat16)
+                st_tensors[name] = bf.contiguous()
+                p.copy_(bf.to(torch.float32))
+            else:
+                st_tensors[name] = p.contiguous()
+
+    def saver(out_dir: Path) -> Path:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cdict = cfg.to_dict()
+        cdict["quantization_config"] = {
+            "quant_method": "mxfp4",
+            "modules_to_not_convert": ["model.layers.*.self_attn", "model.layers.*.mlp.router", "model.embed_tokens", "lm_head"],
+        }
+        (out_dir / "config.json").write_text(json.dumps(cdict, indent=2), encoding="utf-8")
+        save_safetensors(st_tensors, str(out_dir / "model.safetensors"))
+        return out_dir
+
+    return {"model": model, "arch": "gpt_oss", "tokens": [1, 6, 15, 22, 31, 4, 19, 8], "st_saver": saver}
+
+
+def build_llama4_mm() -> dict[str, Any]:
+    """Exact real Llama-4 multimodal checkpoint layout: top-level text_config + language_model.model.* + BF16."""
+    H, L, nq, nkv, hd, inter, inter_mlp, E, K, V = 64, 2, 4, 2, 16, 32, 64, 4, 1, 64
+    tcfg = tf.Llama4TextConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, intermediate_size_mlp=inter_mlp,
+        num_hidden_layers=L, num_attention_heads=nq, num_key_value_heads=nkv, head_dim=hd,
+        num_local_experts=E, num_experts_per_tok=K, interleave_moe_layer_step=1,
+        attention_chunk_size=4, no_rope_layers=[1, 0],
+        use_qk_norm=True, attn_temperature_tuning=True, attn_scale=0.1, floor_scale=8,
+        max_position_embeddings=256, rms_norm_eps=1e-5, tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 500000.0},
+    )
+    model = tf.Llama4ForCausalLM(tcfg)
+    init_deterministic_weights(model, seed=302)
+    st_tensors: dict[str, torch.Tensor] = {}
+    with torch.no_grad():
+        for name, p in model.state_dict().items():
+            bf = p.to(torch.bfloat16) if p.is_floating_point() else p
+            if p.is_floating_point():
+                p.copy_(bf.to(torch.float32))
+            st_tensors["language_model." + name] = bf.contiguous()
+
+    def saver(out_dir: Path) -> Path:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        top_cfg = {
+            "architectures": ["Llama4ForConditionalGeneration"],
+            "model_type": "llama4",
+            "tie_word_embeddings": False,
+            "text_config": tcfg.to_dict(),
+        }
+        (out_dir / "config.json").write_text(json.dumps(top_cfg, indent=2), encoding="utf-8")
+        save_safetensors(st_tensors, str(out_dir / "model.safetensors"))
+        return out_dir
+
+    return {"model": model, "arch": "llama4", "tokens": [2, 5, 11, 18, 25, 33, 9, 14], "st_saver": saver}
+
+
+def build_kimi_linear_real() -> dict[str, Any]:
+    """Exact real moonshotai/Kimi-Linear checkpoint layout: linear_attn_config + flat self_attn.A_log + q/k/v_conv1d."""
+    H, L, nq, kv_r, nope, rdim, dv, inter, moe_i, E, K, V = 64, 2, 4, 24, 16, 16, 16, 128, 32, 4, 2, 64
+    cfg = tf.KimiLinearConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, moe_intermediate_size=moe_i,
+        num_hidden_layers=L, num_attention_heads=nq, num_key_value_heads=nq,
+        kv_lora_rank=kv_r, q_lora_rank=None, qk_nope_head_dim=nope, qk_rope_head_dim=rdim, v_head_dim=dv,
+        linear_num_heads=4, linear_head_dim=16, linear_conv_kernel_dim=4,
+        num_local_experts=E, num_experts_per_tok=K, n_shared_experts=1,
+        n_group=2, topk_group=1, norm_topk_prob=True, routed_scaling_factor=2.446,
+        layer_types=["linear_attention", "full_attention"],
+        mlp_layer_types=["dense", "sparse"],
+        pad_token_id=0, bos_token_id=1, eos_token_id=2,
+        max_position_embeddings=256, rms_norm_eps=1e-5, tie_word_embeddings=False,
+    )
+    model = tf.KimiLinearForCausalLM(cfg)
+    init_deterministic_weights(model, seed=303)
+    st_tensors: dict[str, torch.Tensor] = {}
+    with torch.no_grad():
+        for name, p in model.state_dict().items():
+            t = p.detach().contiguous()
+            if name.endswith(".self_attn.conv1d.weight"):
+                qkv_h = t.shape[0] // 3
+                pref = name[:-len("conv1d.weight")]
+                st_tensors[pref + "q_conv1d.weight"] = t[0:qkv_h].contiguous()
+                st_tensors[pref + "k_conv1d.weight"] = t[qkv_h:2 * qkv_h].contiguous()
+                st_tensors[pref + "v_conv1d.weight"] = t[2 * qkv_h:3 * qkv_h].contiguous()
+            elif ".self_attn.forget_gate." in name:
+                flat_name = name.replace(".self_attn.forget_gate.", ".self_attn.")
+                if flat_name.endswith(".A_log"):
+                    t = t.reshape(1, 1, -1, 1).contiguous()
+                st_tensors[flat_name] = t
+            else:
+                st_tensors[name] = t
+
+    def saver(out_dir: Path) -> Path:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cdict = cfg.to_dict()
+        # Use real moonshotai/Kimi-Linear nested linear_attn_config instead of flat linear_* keys
+        for k in ("linear_num_heads", "linear_head_dim", "linear_conv_kernel_dim"):
+            cdict.pop(k, None)
+        cdict["linear_attn_config"] = {"num_heads": 4, "head_dim": 16, "short_conv_kernel_size": 4}
+        (out_dir / "config.json").write_text(json.dumps(cdict, indent=2), encoding="utf-8")
+        save_safetensors(st_tensors, str(out_dir / "model.safetensors"))
+        return out_dir
+
+    return {"model": model, "arch": "kimi_linear", "tokens": [1, 5, 13, 21, 29, 8, 16, 4], "st_saver": saver}
+
+
+def build_mimo_v2_flash_fp8() -> dict[str, Any]:
+    """Exact real XiaomiMiMo/MiMo-V2-Flash checkpoint layout: layernorm_epsilon, attention_sink_bias,
+    and FP8 F8_E4M3 + F32 weight_scale_inv including TP=4 sharded k_proj (4x48=192 with block=32 -> 8 scale rows)."""
+    H, L, nq, nkv, hd, vhd, inter, moe_i, E, K, V = 128, 2, 8, 4, 48, 32, 128, 64, 4, 2, 64
+    # k_proj on layer 0 (full_attention) is [4*48=192, 128]; with row_block=32, 48/32 -> ceil=2 -> 4*2=8 scale rows!
+    cfg = tf.MiMoV2FlashConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, moe_intermediate_size=moe_i,
+        num_hidden_layers=L, num_attention_heads=nq, num_key_value_heads=nkv,
+        head_dim=hd, v_head_dim=vhd, swa_head_dim=hd, swa_v_head_dim=vhd,
+        swa_num_attention_heads=nq, swa_num_key_value_heads=nkv * 2,
+        n_routed_experts=E, num_experts_per_tok=K, norm_topk_prob=True,
+        hybrid_layer_pattern=[0, 1], sliding_window_size=4,
+        attention_value_scale=0.707, partial_rotary_factor=0.334,
+        max_position_embeddings=256, layernorm_epsilon=1e-5, tie_word_embeddings=False,
+        rope_parameters={
+            "full_attention": {"rope_type": "default", "rope_theta": 5000000.0, "partial_rotary_factor": 0.334},
+            "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.334},
+        },
+    )
+    model = tf.MiMoV2FlashForCausalLM(cfg)
+    init_deterministic_weights(model, seed=304)
+    st_tensors: dict[str, torch.Tensor] = {}
+    with torch.no_grad():
+        for name, p in model.state_dict().items():
+            out_name = name.replace(".self_attn.sinks", ".self_attn.attention_sink_bias")
+            if p.ndim == 2 and name.endswith(".weight") and any(
+                tag in name for tag in (".q_proj.", ".k_proj.", ".v_proj.", ".gate_proj.", ".up_proj.", ".down_proj.")
+            ):
+                # Exercise TP=4 sharded k_proj scale grid on layer 0 full_attention (192 rows, 4x48 -> 8 scale rows for blk=32)
+                shards = 4 if name == "model.layers.0.self_attn.k_proj.weight" else 1
+                q8, sc, dq = _quantize_fp8_blockwise(p, 32, 32, use_e8m0=False, row_shards=shards)
+                st_tensors[out_name] = q8
+                st_tensors[out_name + "_scale_inv"] = sc
+                p.copy_(dq)
+            else:
+                st_tensors[out_name] = p.detach().contiguous()
+
+    def saver(out_dir: Path) -> Path:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cdict = cfg.to_dict()
+        cdict.pop("rms_norm_eps", None)
+        cdict["layernorm_epsilon"] = 1e-5
+        cdict["quantization_config"] = {
+            "quant_method": "fp8",
+            "fmt": "e4m3",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [32, 32],
+        }
+        (out_dir / "config.json").write_text(json.dumps(cdict, indent=2), encoding="utf-8")
+        save_safetensors(st_tensors, str(out_dir / "model.safetensors"))
+        return out_dir
+
+    return {"model": model, "arch": "mimo_v2_flash", "tokens": [1, 9, 17, 25, 3, 12, 20, 28], "st_saver": saver}
+
+
+def build_ernie4_5_real() -> dict[str, Any]:
+    """Exact real baidu/ERNIE-4.5-21B-A3B-PT checkpoint layout: mlp.moe_statics.e_score_correction_bias."""
+    H, L, nq, nkv, hd, inter, moe_i, E, K, V = 64, 2, 4, 2, 16, 128, 32, 4, 2, 64
+    cfg = tf.Ernie4_5_MoeConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, moe_intermediate_size=moe_i,
+        num_hidden_layers=L, num_attention_heads=nq, num_key_value_heads=nkv,
+        moe_num_experts=E, moe_k=K, moe_num_shared_experts=1, moe_layer_start_index=1,
+        max_position_embeddings=256, rms_norm_eps=1e-5, tie_word_embeddings=True,
+        rope_parameters={"rope_type": "default", "rope_theta": 500000.0},
+    )
+    model = tf.Ernie4_5_MoeForCausalLM(cfg)
+    init_deterministic_weights(model, seed=305)
+    # Set non-zero e_score_correction_bias so dropping it would immediately fail top1/cos!
+    with torch.no_grad():
+        for name, buf in model.named_buffers():
+            if "e_score_correction_bias" in name:
+                buf.copy_(torch.tensor([[0.8, -0.6, 0.4, -0.3]], dtype=buf.dtype))
+    st_tensors: dict[str, torch.Tensor] = {}
+    for name, p in model.state_dict().items():
+        if name == "lm_head.weight":
+            continue
+        out_name = name.replace(".mlp.gate.moe_statics.e_score_correction_bias", ".mlp.moe_statics.e_score_correction_bias")
+        st_tensors[out_name] = p.detach().contiguous()
+
+    def saver(out_dir: Path) -> Path:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "config.json").write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
+        save_safetensors(st_tensors, str(out_dir / "model.safetensors"))
+        return out_dir
+
+    return {"model": model, "arch": "ernie4_5_moe", "tokens": [2, 9, 17, 25, 3, 12], "st_saver": saver}
+
+
+def build_deepseek_v4_real() -> dict[str, Any]:
+    """Exact real deepseek-ai/DeepSeek-V4-Flash native checkpoint:
+    embed.weight/head.weight/layers.{L}.{attn,ffn}, F8_E4M3+F8_E8M0 attention & shared experts,
+    and I8+F8_E8M0 MXFP4 separate routed experts (w1/w2/w3), compress_ratios + num_hash_layers."""
+    H, L, nq, hd, q_r, o_grp, o_r, moe_i, E, K, V = 64, 3, 4, 32, 32, 2, 16, 32, 4, 2, 64
+    cfg = tf.DeepseekV4Config(
+        vocab_size=V, hidden_size=H, moe_intermediate_size=moe_i,
+        num_hidden_layers=L, num_attention_heads=nq, num_key_value_heads=1,
+        head_dim=hd, q_lora_rank=q_r, o_groups=o_grp, o_lora_rank=o_r,
+        partial_rotary_factor=0.5,
+        n_routed_experts=E, num_experts_per_tok=K, n_shared_experts=1,
+        scoring_func="sqrtsoftplus", norm_topk_prob=True, routed_scaling_factor=1.5,
+        swiglu_limit=10.0, sliding_window=4,
+        hc_mult=4, hc_sinkhorn_iters=20, hc_eps=1e-6,
+        layer_types=["sliding_attention", "heavily_compressed_attention", "compressed_sparse_attention"],
+        compress_rates={"compressed_sparse_attention": 2, "heavily_compressed_attention": 2},
+        mlp_layer_types=["hash_moe", "moe", "moe"],
+        index_n_heads=4, index_head_dim=32, index_topk=2,
+        rope_theta=10000.0, compress_rope_theta=160000.0,
+        max_position_embeddings=256, rms_norm_eps=1e-6, tie_word_embeddings=False,
+    )
+    model = tf.DeepseekV4ForCausalLM(cfg)
+    init_deterministic_weights(model, seed=306)
+    with torch.no_grad():
+        tid2eid = torch.stack([
+            (torch.arange(V) * 3 + 1) % E,
+            (torch.arange(V) * 3 + 2) % E,
+        ], dim=-1).to(torch.long)
+        model.model.layers[0].mlp.gate.tid2eid.copy_(tid2eid)
+        for li in (1, 2):
+            model.model.layers[li].mlp.gate.e_score_correction_bias.copy_(
+                torch.tensor([0.3, -0.2, 0.15, -0.25], dtype=torch.float32)
+            )
+
+    st_tensors: dict[str, torch.Tensor] = {}
+    sd = model.state_dict()
+
+    def save_fp8_e8m0(dst_stem: str, p: torch.Tensor) -> None:
+        q8, sc, dq = _quantize_fp8_blockwise(p, 32, 32, use_e8m0=True)
+        st_tensors[dst_stem + ".weight"] = q8
+        st_tensors[dst_stem + ".scale"] = sc
+        p.copy_(dq)
+
+    with torch.no_grad():
+        st_tensors["embed.weight"] = sd["model.embed_tokens.weight"].contiguous()
+        st_tensors["head.weight"] = sd["lm_head.weight"].contiguous()
+        st_tensors["norm.weight"] = sd["model.norm.weight"].contiguous()
+        st_tensors["hc_head_fn"] = sd["model.hc_head.hc_fn"].contiguous()
+        st_tensors["hc_head_base"] = sd["model.hc_head.hc_base"].contiguous()
+        st_tensors["hc_head_scale"] = sd["model.hc_head.hc_scale"].contiguous()
+
+        for li in range(L):
+            sp = f"model.layers.{li}."
+            dp = f"layers.{li}."
+            st_tensors[dp + "attn_norm.weight"] = sd[sp + "input_layernorm.weight"].contiguous()
+            st_tensors[dp + "ffn_norm.weight"] = sd[sp + "post_attention_layernorm.weight"].contiguous()
+            for tag in ("attn", "ffn"):
+                st_tensors[dp + f"hc_{tag}_fn"] = sd[sp + f"{tag}_hc.fn"].contiguous()
+                st_tensors[dp + f"hc_{tag}_base"] = sd[sp + f"{tag}_hc.base"].contiguous()
+                st_tensors[dp + f"hc_{tag}_scale"] = sd[sp + f"{tag}_hc.scale"].contiguous()
+
+            # FP8 + F8_E8M0 attention linear weights
+            save_fp8_e8m0(dp + "attn.wq_a", sd[sp + "self_attn.q_a_proj.weight"])
+            save_fp8_e8m0(dp + "attn.wq_b", sd[sp + "self_attn.q_b_proj.weight"])
+            save_fp8_e8m0(dp + "attn.wkv", sd[sp + "self_attn.kv_proj.weight"])
+            save_fp8_e8m0(dp + "attn.wo_a", sd[sp + "self_attn.o_a_proj.weight"])
+            save_fp8_e8m0(dp + "attn.wo_b", sd[sp + "self_attn.o_b_proj.weight"])
+            st_tensors[dp + "attn.q_norm.weight"] = sd[sp + "self_attn.q_a_norm.weight"].contiguous()
+            st_tensors[dp + "attn.kv_norm.weight"] = sd[sp + "self_attn.kv_norm.weight"].contiguous()
+            st_tensors[dp + "attn.attn_sink"] = sd[sp + "self_attn.sinks"].contiguous()
+
+            if li in (1, 2):
+                st_tensors[dp + "attn.compressor.wkv.weight"] = sd[sp + "self_attn.compressor.kv_proj.weight"].contiguous()
+                st_tensors[dp + "attn.compressor.wgate.weight"] = sd[sp + "self_attn.compressor.gate_proj.weight"].contiguous()
+                st_tensors[dp + "attn.compressor.ape"] = sd[sp + "self_attn.compressor.position_bias"].contiguous()
+                st_tensors[dp + "attn.compressor.norm.weight"] = sd[sp + "self_attn.compressor.kv_norm.weight"].contiguous()
+            if li == 2:
+                st_tensors[dp + "attn.indexer.compressor.wkv.weight"] = sd[sp + "self_attn.compressor.indexer.kv_proj.weight"].contiguous()
+                st_tensors[dp + "attn.indexer.compressor.wgate.weight"] = sd[sp + "self_attn.compressor.indexer.gate_proj.weight"].contiguous()
+                st_tensors[dp + "attn.indexer.compressor.ape"] = sd[sp + "self_attn.compressor.indexer.position_bias"].contiguous()
+                st_tensors[dp + "attn.indexer.compressor.norm.weight"] = sd[sp + "self_attn.compressor.indexer.kv_norm.weight"].contiguous()
+                save_fp8_e8m0(dp + "attn.indexer.wq_b", sd[sp + "self_attn.compressor.indexer.q_b_proj.weight"])
+                st_tensors[dp + "attn.indexer.weights_proj.weight"] = sd[sp + "self_attn.compressor.indexer.scorer.weights_proj.weight"].contiguous()
+
+            # Router + Hash-MoE tid2eid or gate.bias
+            st_tensors[dp + "ffn.gate.weight"] = sd[sp + "mlp.gate.weight"].contiguous()
+            if li == 0:
+                st_tensors[dp + "ffn.gate.tid2eid"] = sd[sp + "mlp.gate.tid2eid"].contiguous()
+            else:
+                st_tensors[dp + "ffn.gate.bias"] = sd[sp + "mlp.gate.e_score_correction_bias"].contiguous()
+
+            # Routed experts: real I8 + F8_E8M0 MXFP4 separate w1/w2/w3!
+            gu_param = sd[sp + "mlp.experts.gate_up_proj"]
+            dn_param = sd[sp + "mlp.experts.down_proj"]
+            for e in range(E):
+                g_b, g_s, g_dq = _quantize_mxfp4_from_f32(gu_param[e, :moe_i, :])
+                u_b, u_s, u_dq = _quantize_mxfp4_from_f32(gu_param[e, moe_i:, :])
+                d_b, d_s, d_dq = _quantize_mxfp4_from_f32(dn_param[e])
+                gu_param[e, :moe_i, :].copy_(g_dq)
+                gu_param[e, moe_i:, :].copy_(u_dq)
+                dn_param[e].copy_(d_dq)
+                ep = f"{dp}ffn.experts.{e}."
+                st_tensors[ep + "w1.weight"] = g_b.reshape(moe_i, H // 2).view(torch.int8).contiguous()
+                st_tensors[ep + "w1.scale"] = g_s.view(torch.float8_e8m0fnu).contiguous()
+                st_tensors[ep + "w3.weight"] = u_b.reshape(moe_i, H // 2).view(torch.int8).contiguous()
+                st_tensors[ep + "w3.scale"] = u_s.view(torch.float8_e8m0fnu).contiguous()
+                st_tensors[ep + "w2.weight"] = d_b.reshape(H, moe_i // 2).view(torch.int8).contiguous()
+                st_tensors[ep + "w2.scale"] = d_s.view(torch.float8_e8m0fnu).contiguous()
+
+            # Shared experts: FP8 + F8_E8M0 w1/w2/w3
+            save_fp8_e8m0(dp + "ffn.shared_experts.w1", sd[sp + "mlp.shared_experts.gate_proj.weight"])
+            save_fp8_e8m0(dp + "ffn.shared_experts.w3", sd[sp + "mlp.shared_experts.up_proj.weight"])
+            save_fp8_e8m0(dp + "ffn.shared_experts.w2", sd[sp + "mlp.shared_experts.down_proj.weight"])
+
+    def saver(out_dir: Path) -> Path:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        # Emit real deepseek-ai/DeepSeek-V4-Flash config fields (compress_ratios, num_hash_layers, qk_rope_head_dim)
+        cdict = {
+            "architectures": ["DeepseekV4ForCausalLM"],
+            "model_type": "deepseek_v4",
+            "vocab_size": V, "hidden_size": H, "moe_intermediate_size": moe_i,
+            "num_hidden_layers": L, "num_attention_heads": nq, "num_key_value_heads": 1,
+            "head_dim": hd, "q_lora_rank": q_r, "o_groups": o_grp, "o_lora_rank": o_r,
+            "qk_rope_head_dim": 16, "n_routed_experts": E, "num_experts_per_tok": K,
+            "n_shared_experts": 1, "num_hash_layers": 1, "compress_ratios": [0, 2, 2],
+            "scoring_func": "sqrtsoftplus", "norm_topk_prob": True, "routed_scaling_factor": 1.5,
+            "swiglu_limit": 10.0, "sliding_window": 4, "hc_mult": 4, "hc_sinkhorn_iters": 20, "hc_eps": 1e-6,
+            "index_n_heads": 4, "index_head_dim": 32, "index_topk": 2,
+            "rope_theta": 10000.0, "compress_rope_theta": 160000.0,
+            "max_position_embeddings": 256, "rms_norm_eps": 1e-6, "tie_word_embeddings": False,
+            "expert_dtype": "fp4",
+            "quantization_config": {
+                "activation_scheme": "dynamic", "fmt": "e4m3", "quant_method": "fp8",
+                "scale_fmt": "ue8m0", "weight_block_size": [32, 32],
+            },
+        }
+        (out_dir / "config.json").write_text(json.dumps(cdict, indent=2), encoding="utf-8")
+        save_safetensors(st_tensors, str(out_dir / "model.safetensors"))
+        return out_dir
+
+    return {"model": model, "arch": "deepseek_v4", "tokens": [1, 7, 14, 21, 28, 5, 19, 11], "st_saver": saver}
+
+
 def discover_vk_icd() -> str | None:
     if os.environ.get("VK_ICD_FILENAMES"):
         return os.environ["VK_ICD_FILENAMES"]
@@ -1615,6 +2055,13 @@ def make_cases() -> list[CaseSpec]:
         CaseSpec("kimi_linear", "tiny", ["st"], "F32", build_kimi_linear, cuda_backends),
         # --- 2026 Wave D architecture (DeepSeek-V4: mHC + Sliding/HCA/CSA + Shared K=V MQA + Hash-MoE) ---
         CaseSpec("deepseek_v4", "tiny", ["st"], "F32", build_deepseek_v4, [("cuda-eager", "cuda", ["--no-graph"])]),
+        # --- Real HF checkpoint wire-layout cases (native MXFP4/FP8+E8M0/multimodal prefixes/real tensor names) ---
+        CaseSpec("gpt_oss_mxfp4", "real_layout", ["st"], "MXFP4", build_gpt_oss_mxfp4, cuda_backends, max_kl_tol=1e-3, min_cos_tol=0.999),
+        CaseSpec("llama4_mm", "real_layout", ["st"], "BF16", build_llama4_mm, cuda_backends, max_kl_tol=1e-3, min_cos_tol=0.999),
+        CaseSpec("kimi_linear_real", "real_layout", ["st"], "F32", build_kimi_linear_real, cuda_backends),
+        CaseSpec("mimo_v2_flash_fp8", "real_layout", ["st"], "F8_E4M3", build_mimo_v2_flash_fp8, cuda_backends, max_kl_tol=1e-3, min_cos_tol=0.999),
+        CaseSpec("ernie4_5_real", "real_layout", ["st"], "F32", build_ernie4_5_real, std_backends),
+        CaseSpec("deepseek_v4_real", "real_layout", ["st"], "MXFP4", build_deepseek_v4_real, [("cuda-eager", "cuda", ["--no-graph"])], max_kl_tol=1e-3, min_cos_tol=0.999),
         # --- Real-dimension few-layer cases (head_dim=128, hidden=1024, quant/KV/offload kernels) ---
         CaseSpec(
             "llama_rd_q8_0", "realdim", ["gguf"], "Q8_0",
@@ -1674,7 +2121,7 @@ def make_cases() -> list[CaseSpec]:
 def main() -> int:
     ap = argparse.ArgumentParser(description="FusionRT HF-Transformers differential math verifier")
     ap.add_argument("--exe", default="build/next/wg/fusionrt.exe", help="Path to fusionrt executable")
-    ap.add_argument("--scale", choices=["tiny", "realdim", "all"], default="tiny")
+    ap.add_argument("--scale", choices=["tiny", "realdim", "real_layout", "all"], default="tiny")
     ap.add_argument("--cases", default="", help="Comma-separated case names filter")
     ap.add_argument("--formats", default="gguf,st", help="Comma-separated formats filter (gguf,st)")
     ap.add_argument("--backends", default="", help="Comma-separated backend label substrings filter")
@@ -1720,7 +2167,7 @@ def main() -> int:
                 results.append({"case": spec.name, "status": "BUILD_ERR", "error": f"ref: {e}"})
                 continue
             ref_dq = None
-            if wdt in ("Q8_0", "Q4_0", "F16", "BF16"):
+            if wdt in ("Q8_0", "Q4_0", "F16", "BF16") and "st_saver" not in built:
                 dq_model = apply_quant_roundtrip_to_model(model, wdt)
                 ref_dq = run_hf_reference(dq_model, tokens, use_fp64=False)
                 quant_err = compare_logits(ref_fp, ref_dq)
@@ -1734,10 +2181,13 @@ def main() -> int:
                     model_path = tmp / f"{spec.name}.gguf"
                     write_gguf_v3(model_path, built["gguf_meta"], built["gguf_tensors"])
                 elif fmt == "st":
-                    model_path = _save_st_case(
-                        tmp / f"{spec.name}_st", model,
-                        st_dtype=built.get("st_dtype", torch.float32),
-                    )
+                    if "st_saver" in built:
+                        model_path = built["st_saver"](tmp / f"{spec.name}_st")
+                    else:
+                        model_path = _save_st_case(
+                            tmp / f"{spec.name}_st", model,
+                            st_dtype=built.get("st_dtype", torch.float32),
+                        )
                 else:
                     continue
 

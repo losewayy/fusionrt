@@ -1,5 +1,6 @@
 #include "test_temp_directory.h"
 #include "test_support.h"
+#include "fusionrt/weight_codec.h"
 #include "test_moe_residency.h"
 #include "test_cuda_static_moe_heat.h"
 #include "../src/core/unified_cost_planner.h"
@@ -815,6 +816,40 @@ void test_safetensors_moe_attention() {
         if (!model_io::parse_safetensors_model_raw(path, 32, no_rope, &error) ||
             no_rope.cfg.dense.rotary_dims() != 0 || no_rope.cfg.dense.rope_theta != 12345.0f)
             throw std::runtime_error("A zero rotary factor must disable RoPE");
+    }
+    {
+        // Verify e8m0_to_f32 and pack_mxfp4_matrix_host (2D + 3D deinterleave) bit-for-bit against WeightCodec<MXFP4>.
+        if (std::abs(e8m0_to_f32(127) - 1.0f) > 0.0f || std::abs(e8m0_to_f32(128) - 2.0f) > 0.0f ||
+            std::abs(e8m0_to_f32(126) - 0.5f) > 0.0f || !std::isnan(e8m0_to_f32(255)))
+            throw std::runtime_error("e8m0_to_f32 failed exponent boundary check");
+        constexpr float fp4_lut[16] = {
+            0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+            -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+        };
+        std::vector<uint8_t> blks(4 * 16), scls(4);
+        for (size_t r = 0; r < 4; ++r) {
+            scls[r] = static_cast<uint8_t>(125 + r);
+            for (size_t b = 0; b < 16; ++b)
+                blks[r * 16 + b] = static_cast<uint8_t>(((r * 3 + b * 2) & 15u) | ((((r * 5 + b * 2 + 1) & 15u)) << 4));
+        }
+        const auto packed = pack_mxfp4_matrix_host(blks, scls, {1, 4, 32}, true);
+        if (packed.desc.dtype != DType::MXFP4 || packed.storage.size() != 4 * 17)
+            throw std::runtime_error("pack_mxfp4_matrix_host unexpected shape or size");
+        // Interleaved source rows [0, 1, 2, 3] -> deinterleaved destination rows [0, 2, 1, 3].
+        constexpr int src_for_dst[4] = {0, 2, 1, 3};
+        for (int dr = 0; dr < 4; ++dr) {
+            const int sr = src_for_dst[dr];
+            const float expected_scale = e8m0_to_f32(scls[static_cast<size_t>(sr)]);
+            const uint8_t* dst_blk = packed.storage.data() + static_cast<size_t>(dr) * 17;
+            for (int col = 0; col < 32; ++col) {
+                const uint8_t byte = blks[static_cast<size_t>(sr) * 16 + static_cast<size_t>(col / 2)];
+                const int nib = (col & 1) ? (byte >> 4) : (byte & 15);
+                const float expected = fp4_lut[nib] * expected_scale;
+                const float got = WeightCodec<DType::MXFP4>::value(dst_blk, col);
+                if (std::abs(got - expected) > 1e-6f)
+                    throw std::runtime_error("pack_mxfp4_matrix_host decoded value mismatch");
+            }
+        }
     }
     write_config("qwen3_moe");
 #if defined(FUSIONRT_ENABLE_CUDA) || defined(FUSIONRT_ENABLE_VULKAN)

@@ -2074,27 +2074,34 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     }
 
     const auto has_weight = [&](const std::string& name) {
-        return sf.find_tensor(name) || sf.find_tensor(name + "_packed");
+        return sf.find_tensor(name) || sf.find_tensor(name + "_packed") ||
+               (name.ends_with(".weight") &&
+                sf.find_tensor(name.substr(0, name.size() - 7) + "_blocks") != nullptr);
     };
     const auto scaled_fp8 = [&](HostTensor weight, const std::string& name) {
         const auto* entry = sf.find_tensor(name + "_scale_inv");
         if (!entry) entry = sf.find_tensor(name + "_scale");
+        if (!entry && name.ends_with(".weight"))
+            entry = sf.find_tensor(name.substr(0, name.size() - 7) + ".scale");
         if (!entry) return weight;
         const auto sidecar = sf.view_tensor(entry->name);
         if (sidecar.desc.numel() == 1) {
-            const float scale = checkpoint_scale(sidecar);
+            const float scale = entry->is_e8m0 ? e8m0_to_f32(sidecar.bytes()[0]) : checkpoint_scale(sidecar);
+            if (!std::isfinite(scale) || scale <= 0.0f)
+                throw std::runtime_error("Invalid FP8 weight scale: " + entry->name);
             if (scale == 1.f) return weight;
             auto f32 = to_f32_host(weight);
             for (int64_t i = 0; i < f32.desc.numel(); ++i) f32.data<float>()[i] *= scale;
             return f32;
         }
         if (weight.desc.ndim != 2 ||
-            (sidecar.desc.dtype != DType::F32 && sidecar.desc.dtype != DType::BF16 && sidecar.desc.dtype != DType::F16))
+            (!entry->is_e8m0 && sidecar.desc.dtype != DType::F32 &&
+             sidecar.desc.dtype != DType::BF16 && sidecar.desc.dtype != DType::F16))
             throw std::runtime_error("Invalid FP8 scale tensor: " + entry->name);
         const auto rows = weight.desc.shape[0], cols = weight.desc.shape[1];
-        int64_t row_block = 1, col_block = cols;
-        if (const auto q = cobj.find("quantization_config"); q != cobj.end() && q->second.is_object()) {
-            const auto& config = q->second.as_object();
+        int64_t row_block = 0, col_block = 0;
+        if (const auto* q = lookup_value("quantization_config"); q && q->is_object()) {
+            const auto& config = q->as_object();
             if (const auto it = config.find("weight_block_size"); it != config.end()) {
                 const auto& block = it->second.as_array();
                 if (block.size() != 2 || !block[0].is_int() || !block[1].is_int() ||
@@ -2104,25 +2111,99 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                 col_block = block[1].as_int();
             }
         }
+        if (row_block <= 0 || col_block <= 0) {
+            if (entry->shape.size() == 2 && entry->shape[0] > 0 && entry->shape[1] > 0) {
+                row_block = (rows + entry->shape[0] - 1) / entry->shape[0];
+                col_block = (cols + entry->shape[1] - 1) / entry->shape[1];
+            } else {
+                row_block = 1;
+                col_block = cols;
+            }
+        }
         const int64_t rs = 1 + (rows - 1) / row_block, cs = 1 + (cols - 1) / col_block;
-        if (entry->shape != std::vector<int64_t>{rs, cs} &&
-            !(cs == 1 && entry->shape == std::vector<int64_t>{rs}))
-            throw std::runtime_error("FP8 scale shape disagrees with weight_block_size: " + entry->name);
-        const auto scales = to_f32_host(sidecar);
+        int64_t shard_groups = 1, shard_rows = rows, shard_rs = rs;
+        const bool standard_shape = entry->shape == std::vector<int64_t>{rs, cs} ||
+                                    (cs == 1 && entry->shape == std::vector<int64_t>{rs});
+        if (!standard_shape) {
+            bool matched_sharded = false;
+            if (entry->shape.size() == 2 && entry->shape[1] == cs && entry->shape[0] > rs) {
+                for (int64_t g : {int64_t{2}, int64_t{4}, int64_t{8}, int64_t{16}, int64_t{32}}) {
+                    if (rows % g == 0) {
+                        const int64_t sr = rows / g;
+                        const int64_t srs = 1 + (sr - 1) / row_block;
+                        if (g * srs == entry->shape[0]) {
+                            shard_groups = g;
+                            shard_rows = sr;
+                            shard_rs = srs;
+                            matched_sharded = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!matched_sharded)
+                throw std::runtime_error("FP8 scale shape disagrees with weight_block_size: " + entry->name);
+        }
+        HostTensor scales;
+        if (entry->is_e8m0) {
+            scales = HostTensor::create({sidecar.desc.numel()}, DType::F32);
+            const auto raw_bytes = sidecar.bytes();
+            for (int64_t i = 0; i < sidecar.desc.numel(); ++i)
+                scales.data<float>()[i] = e8m0_to_f32(raw_bytes[static_cast<size_t>(i)]);
+        } else {
+            scales = to_f32_host(sidecar);
+        }
         for (int64_t i = 0; i < scales.desc.numel(); ++i) {
             const float value = scales.data<float>()[i];
             if (!std::isfinite(value) || value <= 0) throw std::runtime_error("Invalid FP8 weight scale: " + entry->name);
         }
         auto f32 = to_f32_host(weight);
-        for (int64_t r = 0; r < rows; ++r)
+        for (int64_t r = 0; r < rows; ++r) {
+            const int64_t sr_idx = shard_groups == 1
+                ? (r / row_block)
+                : ((r / shard_rows) * shard_rs + (r % shard_rows) / row_block);
             for (int64_t c = 0; c < cols; ++c)
-                f32.data<float>()[r * cols + c] *= scales.data<float>()[r / row_block * cs + c / col_block];
+                f32.data<float>()[r * cols + c] *= scales.data<float>()[sr_idx * cs + c / col_block];
+        }
         return f32;
     };
     const auto req = [&](const std::string& name, std::initializer_list<int64_t> dimensions = {}) {
         const auto* entry = sf.find_tensor(name);
         const auto* packed = entry ? entry : sf.find_tensor(name + "_packed");
+        if (!packed && name.ends_with(".weight")) {
+            const auto stem = name.substr(0, name.size() - 7);
+            const auto* blk = sf.find_tensor(stem + "_blocks");
+            const auto* scl = sf.find_tensor(stem + "_scales");
+            if (blk && scl && blk->dtype == DType::U8 && scl->dtype == DType::U8 &&
+                blk->shape.size() == 3 && scl->shape.size() == 2 &&
+                blk->shape[0] == scl->shape[0] && blk->shape[1] == scl->shape[1] && blk->shape[2] == 16) {
+                const int64_t rows = blk->shape[0], cols = blk->shape[1] * 32;
+                if (dimensions.size() == 2 &&
+                    (*dimensions.begin() != rows || *(dimensions.begin() + 1) != cols))
+                    throw std::runtime_error("MXFP4 shape disagrees with config.json: " + name);
+                auto mxfp4 = pack_mxfp4_matrix_host(sf.view_tensor_bytes(blk->name),
+                                                    sf.view_tensor_bytes(scl->name), {rows, cols});
+                mxfp4.desc.name = name;
+                return mxfp4;
+            }
+        }
         if (packed && (packed->dtype == DType::U8 || packed->dtype == DType::I8)) {
+            const int64_t rows = dimensions.size() == 2 ? *dimensions.begin()
+                : (packed->shape.size() == 2 ? packed->shape[0] : 0);
+            const int64_t cols = dimensions.size() == 2 ? *(dimensions.begin() + 1)
+                : (packed->shape.size() == 2 && packed->shape[1] <= INT64_MAX / 2 ? 2 * packed->shape[1] : 0);
+            if (name.ends_with(".weight") && packed->shape.size() == 2 &&
+                rows > 0 && cols > 0 && cols % 32 == 0 &&
+                packed->shape[0] == rows && packed->shape[1] * 2 == cols) {
+                const auto* mxfp4_scale = sf.find_tensor(name.substr(0, name.size() - 7) + ".scale");
+                if (mxfp4_scale && mxfp4_scale->is_e8m0 &&
+                    mxfp4_scale->shape == std::vector<int64_t>{rows, cols / 32}) {
+                    auto mxfp4 = pack_mxfp4_matrix_host(sf.view_tensor_bytes(packed->name),
+                                                        sf.view_tensor_bytes(mxfp4_scale->name), {rows, cols});
+                    mxfp4.desc.name = name;
+                    return mxfp4;
+                }
+            }
             if (dimensions.size() == 2)
                 return pack_safetensors_nvfp4(sf, name, packed->name, *dimensions.begin(), *(dimensions.begin() + 1));
             if (dimensions.size() != 0 || packed->shape.size() != 2 || packed->shape[1] > INT64_MAX / 2)
@@ -2583,7 +2664,8 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     }
 
     if (norm_arch == "deepseek_v4") {
-        const std::string dbase = "model.";
+        const bool native_v4 = sf.find_tensor("embed.weight") != nullptr;
+        const std::string dbase = native_v4 ? "" : "model.";
         int ctx_len = get_int("max_position_embeddings", 4096);
         if (ctx_len <= 0) ctx_len = 4096;
         if (max_seq_override > 0) ctx_len = max_seq_override;
@@ -2621,11 +2703,18 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             if (auto it = cro.find("heavily_compressed_attention"); it != cro.end() && it->second.is_int())
                 v4.hca_compress_rate = static_cast<int>(it->second.as_int());
         }
-        const float prf = get_flt("partial_rotary_factor", 64.0f / 512.0f);
+        std::vector<int> compress_ratios;
+        if (const auto* cr_arr = lookup_value("compress_ratios"); cr_arr && cr_arr->is_array()) {
+            for (const auto& elem : cr_arr->as_array())
+                if (elem.is_int()) compress_ratios.push_back(static_cast<int>(elem.as_int()));
+        }
+        const int qk_rope_d = get_int("qk_rope_head_dim", 0);
+        const float def_prf = qk_rope_d > 0 ? (static_cast<float>(qk_rope_d) / static_cast<float>(hd)) : (64.0f / 512.0f);
+        const float prf = get_flt("partial_rotary_factor", def_prf);
         v4.rope_dim = static_cast<int>(hd * prf) & ~1;
         out.cfg.dense.partial_rotary_factor = static_cast<float>(v4.rope_dim) / static_cast<float>(hd);
 
-        const JsonObject* rp_main = nullptr;
+        const JsonObject* rp_main = rope_scaling_obj;
         const JsonObject* rp_comp = nullptr;
         if (const auto* rp = lookup_value("rope_parameters"); rp && rp->is_object()) {
             const auto& rpo = rp->as_object();
@@ -2668,20 +2757,22 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             v4.scoring_mode = 0;  // sqrtsoftplus
         }
 
-        out.tok_embeddings = req(dbase + "embed_tokens.weight", {vocab, H});
+        out.tok_embeddings = req(native_v4 ? "embed.weight" : (dbase + "embed_tokens.weight"), {vocab, H});
         out.final_norm_w = to_f32_host(req(dbase + "norm.weight", {H}));
-        if (has_weight("lm_head.weight")) out.lm_head_w = req("lm_head.weight", {vocab, H});
+        if (has_weight("head.weight")) out.lm_head_w = req("head.weight", {vocab, H});
+        else if (has_weight("lm_head.weight")) out.lm_head_w = req("lm_head.weight", {vocab, H});
         else if (!get_bool("tie_word_embeddings", false))
             throw std::runtime_error("DeepSeek-V4 Safetensors missing lm_head.weight");
         out.cfg.dense.weight_dtype = out.lm_head_w.bytes().empty() ? out.tok_embeddings.desc.dtype : out.lm_head_w.desc.dtype;
 
-        out.dsv4.hc_head_fn = req(dbase + "hc_head.hc_fn", {v4.hc_mult, v4.hc_mult * H});
-        out.dsv4.hc_head_base = to_f32_host(req(dbase + "hc_head.hc_base", {v4.hc_mult}));
-        out.dsv4.hc_head_scale = to_f32_host(req(dbase + "hc_head.hc_scale", {1}));
+        out.dsv4.hc_head_fn = req(native_v4 ? "hc_head_fn" : (dbase + "hc_head.hc_fn"), {v4.hc_mult, v4.hc_mult * H});
+        out.dsv4.hc_head_base = to_f32_host(req(native_v4 ? "hc_head_base" : (dbase + "hc_head.hc_base"), {v4.hc_mult}));
+        out.dsv4.hc_head_scale = to_f32_host(req(native_v4 ? "hc_head_scale" : (dbase + "hc_head.hc_scale"), {1}));
 
         const int E = get_int("n_routed_experts", get_int("num_local_experts", 256));
         const int K = get_int("num_experts_per_tok", 6);
         const int moe_i = get_int("moe_intermediate_size", inter);
+        const int num_hash_layers = get_int("num_hash_layers", 0);
         out.cfg.moe.hidden_size = H;
         out.cfg.moe.intermediate_size = moe_i;
         out.cfg.moe.num_experts = E;
@@ -2705,95 +2796,139 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         out.layers.resize(static_cast<size_t>(num_layers));
         for (int i = 0; i < num_layers; ++i) {
             const std::string pfx = dbase + "layers." + std::to_string(i) + ".";
+            const std::string apfx = pfx + (native_v4 ? "attn." : "self_attn.");
+            const std::string fpfx = pfx + (native_v4 ? "ffn." : "mlp.");
             auto& L = out.layers[static_cast<size_t>(i)];
             L.kind = 2;  // MoE layer; attention/KV owned by DeepSeek-V4 state
-            L.attn_norm = to_f32_host(req(pfx + "input_layernorm.weight", {H}));
-            L.mlp_norm = to_f32_host(req(pfx + "post_attention_layernorm.weight", {H}));
+            L.attn_norm = to_f32_host(req(pfx + (native_v4 ? "attn_norm.weight" : "input_layernorm.weight"), {H}));
+            L.mlp_norm = to_f32_host(req(pfx + (native_v4 ? "ffn_norm.weight" : "post_attention_layernorm.weight"), {H}));
 
-            L.dsv4.attn_hc_fn = req(pfx + "attn_hc.fn", {hc_proj_rows, hc_in_cols});
-            L.dsv4.attn_hc_base = to_f32_host(req(pfx + "attn_hc.base", {hc_proj_rows}));
-            L.dsv4.attn_hc_scale = to_f32_host(req(pfx + "attn_hc.scale", {3}));
-            L.dsv4.ffn_hc_fn = req(pfx + "ffn_hc.fn", {hc_proj_rows, hc_in_cols});
-            L.dsv4.ffn_hc_base = to_f32_host(req(pfx + "ffn_hc.base", {hc_proj_rows}));
-            L.dsv4.ffn_hc_scale = to_f32_host(req(pfx + "ffn_hc.scale", {3}));
+            L.dsv4.attn_hc_fn = req(pfx + (native_v4 ? "hc_attn_fn" : "attn_hc.fn"), {hc_proj_rows, hc_in_cols});
+            L.dsv4.attn_hc_base = to_f32_host(req(pfx + (native_v4 ? "hc_attn_base" : "attn_hc.base"), {hc_proj_rows}));
+            L.dsv4.attn_hc_scale = to_f32_host(req(pfx + (native_v4 ? "hc_attn_scale" : "attn_hc.scale"), {3}));
+            L.dsv4.ffn_hc_fn = req(pfx + (native_v4 ? "hc_ffn_fn" : "ffn_hc.fn"), {hc_proj_rows, hc_in_cols});
+            L.dsv4.ffn_hc_base = to_f32_host(req(pfx + (native_v4 ? "hc_ffn_base" : "ffn_hc.base"), {hc_proj_rows}));
+            L.dsv4.ffn_hc_scale = to_f32_host(req(pfx + (native_v4 ? "hc_ffn_scale" : "ffn_hc.scale"), {3}));
 
-            L.dsv4.q_a_proj = req(pfx + "self_attn.q_a_proj.weight", {v4.q_lora_rank, H});
-            L.dsv4.q_a_norm = to_f32_host(req(pfx + "self_attn.q_a_norm.weight", {v4.q_lora_rank}));
-            L.dsv4.q_b_proj = req(pfx + "self_attn.q_b_proj.weight", {nq * hd, v4.q_lora_rank});
-            L.dsv4.kv_proj = req(pfx + "self_attn.kv_proj.weight", {hd, H});
-            L.dsv4.kv_norm = to_f32_host(req(pfx + "self_attn.kv_norm.weight", {hd}));
-            L.dsv4.o_a_proj = req(pfx + "self_attn.o_a_proj.weight", {v4.o_groups * v4.o_lora_rank, (nq * hd) / v4.o_groups});
-            L.dsv4.o_b_proj = req(pfx + "self_attn.o_b_proj.weight", {H, v4.o_groups * v4.o_lora_rank});
-            L.dsv4.sinks = to_f32_host(req(pfx + "self_attn.sinks", {nq}));
+            L.dsv4.q_a_proj = req(apfx + (native_v4 ? "wq_a.weight" : "q_a_proj.weight"), {v4.q_lora_rank, H});
+            L.dsv4.q_a_norm = to_f32_host(req(apfx + (native_v4 ? "q_norm.weight" : "q_a_norm.weight"), {v4.q_lora_rank}));
+            L.dsv4.q_b_proj = req(apfx + (native_v4 ? "wq_b.weight" : "q_b_proj.weight"), {nq * hd, v4.q_lora_rank});
+            L.dsv4.kv_proj = req(apfx + (native_v4 ? "wkv.weight" : "kv_proj.weight"), {hd, H});
+            L.dsv4.kv_norm = to_f32_host(req(apfx + "kv_norm.weight", {hd}));
+            L.dsv4.o_a_proj = req(apfx + (native_v4 ? "wo_a.weight" : "o_a_proj.weight"),
+                                  {v4.o_groups * v4.o_lora_rank, (nq * hd) / v4.o_groups});
+            L.dsv4.o_b_proj = req(apfx + (native_v4 ? "wo_b.weight" : "o_b_proj.weight"), {H, v4.o_groups * v4.o_lora_rank});
+            L.dsv4.sinks = to_f32_host(req(apfx + (native_v4 ? "attn_sink" : "sinks"), {nq}));
 
-            const std::string lt = i < static_cast<int>(layer_types.size()) ? layer_types[static_cast<size_t>(i)] : "sliding_attention";
-            if (lt == "heavily_compressed_attention") {
+            int layer_kind = 0;  // 0 = sliding, 1 = HCA, 2 = CSA
+            int layer_cr = 0;
+            if (i < static_cast<int>(layer_types.size())) {
+                const auto& lt = layer_types[static_cast<size_t>(i)];
+                if (lt == "heavily_compressed_attention") { layer_kind = 1; layer_cr = v4.hca_compress_rate; }
+                else if (lt == "compressed_sparse_attention") { layer_kind = 2; layer_cr = v4.csa_compress_rate; }
+            } else if (i < static_cast<int>(compress_ratios.size()) && compress_ratios[static_cast<size_t>(i)] > 0) {
+                layer_cr = compress_ratios[static_cast<size_t>(i)];
+                const bool has_idx = has_weight(apfx + (native_v4 ? "indexer.wq_b.weight" : "compressor.indexer.q_b_proj.weight"));
+                layer_kind = has_idx ? 2 : 1;
+            }
+            if (layer_kind == 1) {
                 L.dsv4.attn_kind = 1;
-                L.dsv4.compress_rate = v4.hca_compress_rate;
-                L.dsv4.comp_kv_proj = req(pfx + "self_attn.compressor.kv_proj.weight", {hd, H});
-                L.dsv4.comp_gate_proj = req(pfx + "self_attn.compressor.gate_proj.weight", {hd, H});
-                L.dsv4.comp_pos_bias = to_f32_host(req(pfx + "self_attn.compressor.position_bias", {v4.hca_compress_rate, hd}));
-                L.dsv4.comp_kv_norm = to_f32_host(req(pfx + "self_attn.compressor.kv_norm.weight", {hd}));
-            } else if (lt == "compressed_sparse_attention") {
+                L.dsv4.compress_rate = layer_cr;
+                L.dsv4.comp_kv_proj = req(apfx + (native_v4 ? "compressor.wkv.weight" : "compressor.kv_proj.weight"), {hd, H});
+                L.dsv4.comp_gate_proj = req(apfx + (native_v4 ? "compressor.wgate.weight" : "compressor.gate_proj.weight"), {hd, H});
+                L.dsv4.comp_pos_bias = to_f32_host(req(apfx + (native_v4 ? "compressor.ape" : "compressor.position_bias"), {layer_cr, hd}));
+                L.dsv4.comp_kv_norm = to_f32_host(req(apfx + (native_v4 ? "compressor.norm.weight" : "compressor.kv_norm.weight"), {hd}));
+            } else if (layer_kind == 2) {
                 L.dsv4.attn_kind = 2;
-                L.dsv4.compress_rate = v4.csa_compress_rate;
-                L.dsv4.comp_kv_proj = req(pfx + "self_attn.compressor.kv_proj.weight", {2 * hd, H});
-                L.dsv4.comp_gate_proj = req(pfx + "self_attn.compressor.gate_proj.weight", {2 * hd, H});
-                L.dsv4.comp_pos_bias = to_f32_host(req(pfx + "self_attn.compressor.position_bias", {v4.csa_compress_rate, 2 * hd}));
-                L.dsv4.comp_kv_norm = to_f32_host(req(pfx + "self_attn.compressor.kv_norm.weight", {hd}));
+                L.dsv4.compress_rate = layer_cr;
+                L.dsv4.comp_kv_proj = req(apfx + (native_v4 ? "compressor.wkv.weight" : "compressor.kv_proj.weight"), {2 * hd, H});
+                L.dsv4.comp_gate_proj = req(apfx + (native_v4 ? "compressor.wgate.weight" : "compressor.gate_proj.weight"), {2 * hd, H});
+                L.dsv4.comp_pos_bias = to_f32_host(req(apfx + (native_v4 ? "compressor.ape" : "compressor.position_bias"), {layer_cr, 2 * hd}));
+                L.dsv4.comp_kv_norm = to_f32_host(req(apfx + (native_v4 ? "compressor.norm.weight" : "compressor.kv_norm.weight"), {hd}));
                 const int id = v4.index_head_dim;
-                L.dsv4.idx_kv_proj = req(pfx + "self_attn.compressor.indexer.kv_proj.weight", {2 * id, H});
-                L.dsv4.idx_gate_proj = req(pfx + "self_attn.compressor.indexer.gate_proj.weight", {2 * id, H});
-                L.dsv4.idx_pos_bias = to_f32_host(req(pfx + "self_attn.compressor.indexer.position_bias", {v4.csa_compress_rate, 2 * id}));
-                L.dsv4.idx_kv_norm = to_f32_host(req(pfx + "self_attn.compressor.indexer.kv_norm.weight", {id}));
-                L.dsv4.idx_q_b_proj = req(pfx + "self_attn.compressor.indexer.q_b_proj.weight", {v4.index_n_heads * id, v4.q_lora_rank});
-                L.dsv4.idx_weights_proj = req(pfx + "self_attn.compressor.indexer.scorer.weights_proj.weight", {v4.index_n_heads, H});
+                const std::string ipfx = apfx + (native_v4 ? "indexer." : "compressor.indexer.");
+                L.dsv4.idx_kv_proj = req(ipfx + (native_v4 ? "compressor.wkv.weight" : "kv_proj.weight"), {2 * id, H});
+                L.dsv4.idx_gate_proj = req(ipfx + (native_v4 ? "compressor.wgate.weight" : "gate_proj.weight"), {2 * id, H});
+                L.dsv4.idx_pos_bias = to_f32_host(req(ipfx + (native_v4 ? "compressor.ape" : "position_bias"), {layer_cr, 2 * id}));
+                L.dsv4.idx_kv_norm = to_f32_host(req(ipfx + (native_v4 ? "compressor.norm.weight" : "kv_norm.weight"), {id}));
+                L.dsv4.idx_q_b_proj = req(ipfx + (native_v4 ? "wq_b.weight" : "q_b_proj.weight"), {v4.index_n_heads * id, v4.q_lora_rank});
+                L.dsv4.idx_weights_proj = req(ipfx + (native_v4 ? "weights_proj.weight" : "scorer.weights_proj.weight"), {v4.index_n_heads, H});
             }
 
             // MoE weights (Hash-MoE or TopK-MoE)
-            auto router_t = req(pfx + "mlp.gate.weight", {E, H});
+            auto router_t = req(fpfx + "gate.weight", {E, H});
             L.router_w = router_t.desc.dtype == DType::BF16 ? std::move(router_t) : to_f32_host(router_t);
-            const bool is_hash = (i < static_cast<int>(mlp_types.size()) && mlp_types[static_cast<size_t>(i)] == "hash_moe");
+            const bool is_hash = (i < static_cast<int>(mlp_types.size()) && mlp_types[static_cast<size_t>(i)] == "hash_moe") ||
+                                 (mlp_types.empty() && i < num_hash_layers);
             L.dsv4.is_hash_moe = is_hash;
             if (is_hash) {
-                const auto vals = sf.read_i64_array(pfx + "mlp.gate.tid2eid");
+                const auto vals = sf.read_i64_array(fpfx + "gate.tid2eid");
                 if (vals.size() != static_cast<size_t>(vocab) * static_cast<size_t>(K))
                     throw std::runtime_error("Invalid DeepSeek-V4 tid2eid shape: " + pfx);
                 auto t32 = HostTensor::create({vocab, K}, DType::I32);
                 for (size_t j = 0; j < vals.size(); ++j) t32.data<int32_t>()[j] = static_cast<int32_t>(vals[j]);
                 L.dsv4.tid2eid = std::move(t32);
-            } else if (has_weight(pfx + "mlp.gate.e_score_correction_bias")) {
-                L.router_bias = to_f32_host(req(pfx + "mlp.gate.e_score_correction_bias", {E}));
+            } else if (has_weight(fpfx + "gate.e_score_correction_bias")) {
+                L.router_bias = to_f32_host(req(fpfx + "gate.e_score_correction_bias", {E}));
+            } else if (has_weight(fpfx + "gate.bias")) {
+                L.router_bias = to_f32_host(req(fpfx + "gate.bias", {E}));
             }
-            L.experts_gate_up = req(pfx + "mlp.experts.gate_up_proj", {E, 2 * moe_i, H});
-            L.experts_down = req(pfx + "mlp.experts.down_proj", {E, H, moe_i});
-            if (has_weight(pfx + "mlp.shared_experts.gate_proj.weight")) {
-                const auto sh_w = sf.find_tensor(pfx + "mlp.shared_experts.gate_proj.weight")->shape[0];
+            if (has_weight(fpfx + "experts.gate_up_proj")) {
+                L.experts_gate_up = req(fpfx + "experts.gate_up_proj", {E, 2 * moe_i, H});
+                L.experts_down = req(fpfx + "experts.down_proj", {E, H, moe_i});
+            } else {
+                const bool w123 = has_weight(fpfx + "experts.0.w1.weight");
+                std::vector<HostTensor> gates, ups, downs;
+                gates.reserve(static_cast<size_t>(E));
+                ups.reserve(static_cast<size_t>(E));
+                downs.reserve(static_cast<size_t>(E));
+                for (int e = 0; e < E; ++e) {
+                    const auto ep = fpfx + "experts." + std::to_string(e) + ".";
+                    gates.push_back(req(ep + (w123 ? "w1.weight" : "gate_proj.weight"), {moe_i, H}));
+                    ups.push_back(req(ep + (w123 ? "w3.weight" : "up_proj.weight"), {moe_i, H}));
+                    downs.push_back(req(ep + (w123 ? "w2.weight" : "down_proj.weight"), {H, moe_i}));
+                }
+                std::vector<HostTensor> interleaved;
+                interleaved.reserve(static_cast<size_t>(E) * 2);
+                for (int e = 0; e < E; ++e) {
+                    interleaved.push_back(std::move(gates[static_cast<size_t>(e)]));
+                    interleaved.push_back(std::move(ups[static_cast<size_t>(e)]));
+                }
+                L.experts_gate_up = combine(std::move(interleaved));
+                L.experts_gate_up.desc = Tensor::from_shape({E, 2 * moe_i, H}, L.experts_gate_up.desc.dtype, Backend::CPU);
+                L.experts_down = combine(std::move(downs));
+                L.experts_down.desc = Tensor::from_shape({E, H, moe_i}, L.experts_down.desc.dtype, Backend::CPU);
+            }
+            const bool sh_w123 = has_weight(fpfx + "shared_experts.w1.weight");
+            const std::string sh_gate_k = fpfx + (sh_w123 ? "shared_experts.w1.weight" : "shared_experts.gate_proj.weight");
+            if (has_weight(sh_gate_k)) {
+                const auto sh_w = sf.find_tensor(sh_gate_k)->shape[0];
                 L.has_shared = true;
                 L.shared_gate_up = combine({
-                    req(pfx + "mlp.shared_experts.gate_proj.weight", {sh_w, H}),
-                    req(pfx + "mlp.shared_experts.up_proj.weight", {sh_w, H})});
-                L.shared_down = req(pfx + "mlp.shared_experts.down_proj.weight", {H, sh_w});
+                    req(sh_gate_k, {sh_w, H}),
+                    req(fpfx + (sh_w123 ? "shared_experts.w3.weight" : "shared_experts.up_proj.weight"), {sh_w, H})});
+                L.shared_down = req(fpfx + (sh_w123 ? "shared_experts.w2.weight" : "shared_experts.down_proj.weight"), {H, sh_w});
                 out.cfg.moe.shared_intermediate_size = static_cast<int>(sh_w);
             }
         }
         out.cfg.arch = "moe";
         return true;
     }
-    // Multimodal checkpoints may wrap the decoder as model.language_model.
-    const std::string base = (sf.find_tensor("model.layers.0.input_layernorm.weight") ||
-                              sf.find_tensor("model.layers.0.linear_attn.conv1d.weight") ||
-                              sf.find_tensor("model.layers.0.self_attn.q_proj.weight") ||
-                              sf.find_tensor("model.layers.0.self_attn.qkv_proj.weight") ||
-                              sf.find_tensor("model.layers.0.self_attn.kv_a_proj_with_mqa.weight"))
-        ? "model."
-        : (sf.find_tensor("model.language_model.layers.0.input_layernorm.weight") ||
-           sf.find_tensor("model.language_model.layers.0.linear_attn.conv1d.weight") ||
-           sf.find_tensor("model.language_model.layers.0.self_attn.q_proj.weight") ||
-           sf.find_tensor("model.language_model.layers.0.self_attn.qkv_proj.weight") ||
-           sf.find_tensor("model.language_model.layers.0.self_attn.kv_a_proj_with_mqa.weight"))
-            ? "model.language_model."
-            : "model.";
+    // Multimodal checkpoints may wrap the decoder under model.language_model. or language_model.model.
+    std::string base = "model.";
+    for (const char* cand : {"model.", "model.language_model.", "language_model.model.", "language_model.", ""}) {
+        const std::string pref(cand);
+        if (sf.find_tensor(pref + "embed_tokens.weight") ||
+            sf.find_tensor(pref + "layers.0.input_layernorm.weight") ||
+            sf.find_tensor(pref + "layers.0.post_attention_layernorm.weight") ||
+            sf.find_tensor(pref + "layers.0.linear_attn.conv1d.weight") ||
+            sf.find_tensor(pref + "layers.0.self_attn.q_proj.weight") ||
+            sf.find_tensor(pref + "layers.0.self_attn.qkv_proj.weight") ||
+            sf.find_tensor(pref + "layers.0.self_attn.kv_a_proj_with_mqa.weight")) {
+            base = pref;
+            break;
+        }
+    }
     const bool unit_offset_norms = norm_arch == "gemma" || norm_arch == "gemma2" || norm_arch == "gemma3" ||
                                    norm_arch == "qwen35" || norm_arch == "qwen35moe" || norm_arch == "qwen3_next";
     const auto load_st_norm = [&](const std::string& key, int width, bool apply_offset) {
@@ -2814,6 +2949,10 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         out.lm_head_w = req("lm_head.weight", {vocab, H});
     } else if (has_weight(base + "lm_head.weight")) {
         out.lm_head_w = req(base + "lm_head.weight", {vocab, H});
+    } else if (has_weight("language_model.lm_head.weight")) {
+        out.lm_head_w = req("language_model.lm_head.weight", {vocab, H});
+    } else if (has_weight("model.language_model.lm_head.weight")) {
+        out.lm_head_w = req("model.language_model.lm_head.weight", {vocab, H});
     } else if (!get_bool("tie_word_embeddings", true)) {
         if (err) *err = "Safetensors missing lm_head.weight (and tie_word_embeddings=false)";
         return false;
@@ -2832,7 +2971,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     out.cfg.dense.head_dim = hd;
     out.cfg.dense.intermediate_size = inter;
     out.cfg.dense.max_seq_len = ctx_len;
-    out.cfg.dense.rms_norm_eps = get_flt("rms_norm_eps", 1e-6f);
+    out.cfg.dense.rms_norm_eps = get_flt("rms_norm_eps", get_flt("layernorm_epsilon", 1e-6f));
     out.cfg.dense.rope_theta = rope_number("rope_theta", get_flt("rope_theta", 10000.0f));
     float default_prf = norm_arch == "mimo_v2_flash" ? 0.334f : 1.0f;
     if (const int rdim = get_int("rotary_dim", 0); rdim > 0 && rdim < hd)
@@ -2949,6 +3088,20 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     out.cfg.gdn.head_k_dim = get_int("linear_key_head_dim", get_int("linear_head_dim", hd));
     out.cfg.gdn.head_v_dim = get_int("linear_value_head_dim", get_int("linear_head_dim", hd));
     out.cfg.gdn.conv_kernel_size = get_int("linear_conv_kernel_dim", 4);
+    if (const auto* lac = lookup_value("linear_attn_config"); lac && lac->is_object()) {
+        const auto& laco = lac->as_object();
+        if (auto it = laco.find("num_heads"); it != laco.end() && it->second.is_int()) {
+            out.cfg.gdn.num_k_heads = static_cast<int>(it->second.as_int());
+            out.cfg.gdn.num_v_heads = static_cast<int>(it->second.as_int());
+        }
+        if (auto it = laco.find("head_dim"); it != laco.end() && it->second.is_int()) {
+            out.cfg.gdn.head_k_dim = static_cast<int>(it->second.as_int());
+            out.cfg.gdn.head_v_dim = static_cast<int>(it->second.as_int());
+        }
+        if (auto it = laco.find("short_conv_kernel_size"); it != laco.end() && it->second.is_int()) {
+            out.cfg.gdn.conv_kernel_size = static_cast<int>(it->second.as_int());
+        }
+    }
 
     out.cfg.moe.hidden_size = H;
     out.cfg.moe.intermediate_size = get_int("moe_intermediate_size", inter);
@@ -3031,7 +3184,9 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         if (layer_is_swa && swa_partial_rotary != out.cfg.dense.partial_rotary_factor)
             L.rotary_dims = static_cast<int>(layer_hd * swa_partial_rotary) & ~1;
 
-        const bool kda_recurrent = sf.find_tensor(pfx + "self_attn.forget_gate.A_log") != nullptr;
+        const bool kda_nested = sf.find_tensor(pfx + "self_attn.forget_gate.A_log") != nullptr;
+        const bool kda_flat = sf.find_tensor(pfx + "self_attn.A_log") != nullptr;
+        const bool kda_recurrent = kda_nested || kda_flat;
         const bool recurrent = kda_recurrent || sf.find_tensor(pfx + "linear_attn.conv1d.weight") != nullptr;
         const bool layer_mla = sf.find_tensor(pfx + "self_attn.kv_a_proj_with_mqa.weight") != nullptr;
         const bool pure_post_norm = !sf.find_tensor(pfx + "input_layernorm.weight") &&
@@ -3077,21 +3232,39 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                 const int kh = out.cfg.gdn.num_v_heads;
                 const int kd = out.cfg.gdn.head_k_dim;
                 const int qkv_h = kh * kd;
+                const std::string fg_pfx = kda_nested ? (pfx + "self_attn.forget_gate.") : (pfx + "self_attn.");
                 L.qkv_proj = concat_rows_same_dtype({
                     req(pfx + "self_attn.q_proj.weight", {qkv_h, H}),
                     req(pfx + "self_attn.k_proj.weight", {qkv_h, H}),
                     req(pfx + "self_attn.v_proj.weight", {qkv_h, H})});
-                L.conv_w = to_f32_host(req(pfx + "self_attn.conv1d.weight"));
+                if (sf.find_tensor(pfx + "self_attn.conv1d.weight")) {
+                    L.conv_w = to_f32_host(req(pfx + "self_attn.conv1d.weight"));
+                } else {
+                    auto qc = to_f32_host(req(pfx + "self_attn.q_conv1d.weight"));
+                    auto kc = to_f32_host(req(pfx + "self_attn.k_conv1d.weight"));
+                    auto vc = to_f32_host(req(pfx + "self_attn.v_conv1d.weight"));
+                    if (qc.desc.ndim != 3 || kc.desc.ndim != 3 || vc.desc.ndim != 3 ||
+                        qc.desc.shape[0] != qkv_h || kc.desc.shape[0] != qkv_h || vc.desc.shape[0] != qkv_h ||
+                        qc.desc.shape[1] != 1 || kc.desc.shape[1] != 1 || vc.desc.shape[1] != 1 ||
+                        qc.desc.shape[2] != kc.desc.shape[2] || qc.desc.shape[2] != vc.desc.shape[2])
+                        throw std::runtime_error("Invalid KDA q/k/v_conv1d shapes: " + pfx);
+                    const int64_t kw = qc.desc.shape[2];
+                    L.conv_w = HostTensor::create({3 * qkv_h, 1, kw}, DType::F32);
+                    const size_t part_bytes = static_cast<size_t>(qkv_h * kw) * sizeof(float);
+                    std::memcpy(L.conv_w.storage.data(), qc.bytes().data(), part_bytes);
+                    std::memcpy(L.conv_w.storage.data() + part_bytes, kc.bytes().data(), part_bytes);
+                    std::memcpy(L.conv_w.storage.data() + 2 * part_bytes, vc.bytes().data(), part_bytes);
+                }
                 L.conv_bias = sf.find_tensor(pfx + "self_attn.conv1d.bias")
                     ? to_f32_host(sf.view_tensor(pfx + "self_attn.conv1d.bias"))
                     : make_zeros_f32({L.conv_w.desc.shape[0]});
-                auto alog = to_f32_host(req(pfx + "self_attn.forget_gate.A_log"));
+                auto alog = to_f32_host(req(fg_pfx + "A_log"));
                 if (alog.desc.numel() != kh) throw std::runtime_error("Invalid KDA A_log shape: " + pfx);
                 alog.desc = alog.desc.view({kh});
                 L.A_log = std::move(alog);
-                L.dt_bias = to_f32_host(req(pfx + "self_attn.forget_gate.dt_bias", {qkv_h}));
-                L.a_a_proj = req(pfx + "self_attn.forget_gate.f_a_proj.weight", {kd, H});
-                L.a_proj = req(pfx + "self_attn.forget_gate.f_b_proj.weight", {qkv_h, kd});
+                L.dt_bias = to_f32_host(req(fg_pfx + "dt_bias", {qkv_h}));
+                L.a_a_proj = req(fg_pfx + "f_a_proj.weight", {kd, H});
+                L.a_proj = req(fg_pfx + "f_b_proj.weight", {qkv_h, kd});
                 L.b_proj = req(pfx + "self_attn.b_proj.weight", {kh, H});
                 L.z_a_proj = req(pfx + "self_attn.g_a_proj.weight", {kd, H});
                 L.z_proj = req(pfx + "self_attn.g_b_proj.weight", {qkv_h, kd});
@@ -3233,6 +3406,8 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             L.v_bias = optional_vector("self_attn.v_proj.bias", kv_dim);
             L.o_bias = optional_vector("self_attn.o_proj.bias", H);
             L.attn_sinks = optional_vector("self_attn.sinks", layer_nq);
+            if (L.attn_sinks.bytes().empty())
+                L.attn_sinks = optional_vector("self_attn.attention_sink_bias", layer_nq);
             const auto* qn_entry = sf.find_tensor(pfx + "self_attn.q_norm.weight");
             const auto* kn_entry = sf.find_tensor(pfx + "self_attn.k_norm.weight");
             if (qn_entry && kn_entry) {
@@ -3282,8 +3457,12 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                 L.router_bias = to_f32_host(req(moe_pfx + "gate.e_score_correction_bias", {E}));
             } else if (has_weight(moe_pfx + "e_score_correction_bias")) {
                 L.router_bias = to_f32_host(req(moe_pfx + "e_score_correction_bias", {E}));
-            } else if (has_weight(moe_pfx + "gate.moe_statics.e_score_correction_bias")) {
-                auto rb = to_f32_host(req(moe_pfx + "gate.moe_statics.e_score_correction_bias"));
+            } else if (has_weight(moe_pfx + "moe_statics.e_score_correction_bias") ||
+                       has_weight(moe_pfx + "gate.moe_statics.e_score_correction_bias")) {
+                const std::string key = has_weight(moe_pfx + "moe_statics.e_score_correction_bias")
+                    ? (moe_pfx + "moe_statics.e_score_correction_bias")
+                    : (moe_pfx + "gate.moe_statics.e_score_correction_bias");
+                auto rb = to_f32_host(req(key));
                 if (rb.desc.numel() != E) throw std::runtime_error("Invalid ERNIE router correction bias: " + pfx);
                 rb.desc = rb.desc.view({E});
                 L.router_bias = std::move(rb);
@@ -3292,20 +3471,29 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             const auto packed_down_name = moe_pfx + "experts.down_proj";
             const auto* packed_gate = sf.find_tensor(packed_gate_name);
             const auto* packed_down_e = sf.find_tensor(packed_down_name);
+            const auto* mxfp4_gate_blocks = sf.find_tensor(packed_gate_name + "_blocks");
+            const auto* mxfp4_gate_scales = sf.find_tensor(packed_gate_name + "_scales");
+            const auto* mxfp4_down_blocks = sf.find_tensor(packed_down_name + "_blocks");
+            const auto* mxfp4_down_scales = sf.find_tensor(packed_down_name + "_scales");
+            const bool packed_mxfp4 = mxfp4_gate_blocks && mxfp4_gate_scales && mxfp4_down_blocks && mxfp4_down_scales;
             const bool packed_down = packed_down_e != nullptr;
             if ((packed_gate != nullptr) != packed_down)
                 throw std::runtime_error("Incomplete packed Safetensors expert weights: " + pfx);
-            if (!packed_gate && experts > static_cast<int64_t>(sf.size()) / 3)
+            if (!packed_gate && !packed_mxfp4 && experts > static_cast<int64_t>(sf.size()) / 3)
                 throw std::runtime_error("Incomplete Safetensors expert weights: " + pfx);
-            const bool mixtral_names = !packed_gate && sf.find_tensor(moe_pfx + "experts.0.w1.weight") != nullptr;
-            // Transposed 3D experts [E, H, 2*I] / [E, I, H] are used by GPT-OSS and Llama 4.
+            const bool mixtral_names = !packed_gate && !packed_mxfp4 && sf.find_tensor(moe_pfx + "experts.0.w1.weight") != nullptr;
+            // Transposed 3D experts [E, H, 2*I] / [E, I, H] are used by BF16 GPT-OSS and Llama 4.
             const bool packed_transposed = packed_gate && packed_gate->shape.size() == 3 &&
                 packed_down_e->shape.size() == 3 &&
                 packed_gate->shape[1] == H && packed_down_e->shape[2] == H &&
                 packed_gate->shape[2] == 2 * packed_down_e->shape[1] &&
                 (norm_arch == "gpt_oss" || norm_arch == "llama4" || packed_gate->shape[2] != H);
             int64_t inferred_width = 0;
-            if (packed_gate) {
+            if (packed_mxfp4) {
+                if (mxfp4_gate_blocks->shape.size() == 4 && mxfp4_gate_blocks->shape[0] == E &&
+                    mxfp4_gate_blocks->shape[1] % 2 == 0)
+                    inferred_width = mxfp4_gate_blocks->shape[1] / 2;
+            } else if (packed_gate) {
                 if (packed_transposed) inferred_width = packed_down_e->shape[1];
                 else if (packed_gate->shape.size() == 3 && packed_gate->shape[1] % 2 == 0)
                     inferred_width = packed_gate->shape[1] / 2;
@@ -3323,51 +3511,56 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             out.cfg.moe.num_experts = E;
             out.cfg.moe.gpu_resident_experts = E;
             out.cfg.moe.intermediate_size = static_cast<int>(inter_e);
-            if (packed_gate && packed_transposed) {
-                const bool interleaved_gu = norm_arch == "gpt_oss";
-                auto gu_raw = to_f32_host(req(packed_gate_name, {E, H, 2 * inter_e}));
-                auto dn_raw = to_f32_host(req(packed_down_name, {E, inter_e, H}));
-                auto gu_out = HostTensor::create({E, 2 * inter_e, H}, DType::F32);
-                auto dn_out = HostTensor::create({E, H, inter_e}, DType::F32);
-                for (int e = 0; e < E; ++e) {
-                    const float* sgu = gu_raw.data<float>() + static_cast<size_t>(e) * H * (2 * inter_e);
-                    float* dgu = gu_out.data<float>() + static_cast<size_t>(e) * (2 * inter_e) * H;
-                    for (int64_t r = 0; r < inter_e; ++r) {
-                        const int64_t g_col = interleaved_gu ? (2 * r) : r;
-                        const int64_t u_col = interleaved_gu ? (2 * r + 1) : (inter_e + r);
-                        for (int64_t c = 0; c < H; ++c) {
-                            dgu[r * H + c] = sgu[c * (2 * inter_e) + g_col];
-                            dgu[(inter_e + r) * H + c] = sgu[c * (2 * inter_e) + u_col];
-                        }
-                    }
-                    const float* sdn = dn_raw.data<float>() + static_cast<size_t>(e) * inter_e * H;
-                    float* ddn = dn_out.data<float>() + static_cast<size_t>(e) * H * inter_e;
-                    for (int64_t r = 0; r < H; ++r)
-                        for (int64_t c = 0; c < inter_e; ++c)
-                            ddn[r * inter_e + c] = sdn[c * H + r];
-                }
-                L.experts_gate_up = std::move(gu_out);
-                L.experts_down = std::move(dn_out);
-                if (has_weight(moe_pfx + "experts.gate_up_proj_bias")) {
-                    auto gb_raw = to_f32_host(req(moe_pfx + "experts.gate_up_proj_bias", {E, 2 * inter_e}));
-                    if (interleaved_gu) {
-                        auto gb_out = HostTensor::create({E, 2 * inter_e}, DType::F32);
-                        for (int e = 0; e < E; ++e) {
-                            const float* sb = gb_raw.data<float>() + static_cast<size_t>(e) * (2 * inter_e);
-                            float* db = gb_out.data<float>() + static_cast<size_t>(e) * (2 * inter_e);
-                            for (int64_t r = 0; r < inter_e; ++r) {
-                                db[r] = sb[2 * r];
-                                db[inter_e + r] = sb[2 * r + 1];
+            const bool interleaved_gu = norm_arch == "gpt_oss";
+            if (packed_mxfp4) {
+                if (H % 32 != 0 || inter_e % 32 != 0 ||
+                    mxfp4_gate_blocks->dtype != DType::U8 || mxfp4_gate_scales->dtype != DType::U8 ||
+                    mxfp4_down_blocks->dtype != DType::U8 || mxfp4_down_scales->dtype != DType::U8 ||
+                    mxfp4_gate_blocks->shape != std::vector<int64_t>{E, 2 * inter_e, H / 32, 16} ||
+                    mxfp4_gate_scales->shape != std::vector<int64_t>{E, 2 * inter_e, H / 32} ||
+                    mxfp4_down_blocks->shape != std::vector<int64_t>{E, H, inter_e / 32, 16} ||
+                    mxfp4_down_scales->shape != std::vector<int64_t>{E, H, inter_e / 32})
+                    throw std::runtime_error("Invalid Safetensors MXFP4 expert geometry: " + pfx);
+                L.experts_gate_up = pack_mxfp4_matrix_host(
+                    sf.view_tensor_bytes(mxfp4_gate_blocks->name),
+                    sf.view_tensor_bytes(mxfp4_gate_scales->name),
+                    {E, 2 * inter_e, H}, interleaved_gu);
+                L.experts_down = pack_mxfp4_matrix_host(
+                    sf.view_tensor_bytes(mxfp4_down_blocks->name),
+                    sf.view_tensor_bytes(mxfp4_down_scales->name),
+                    {E, H, inter_e}, false);
+            } else if (packed_gate && packed_transposed) {
+                auto gu_raw = req(packed_gate_name, {E, H, 2 * inter_e});
+                auto dn_raw = req(packed_down_name, {E, inter_e, H});
+                const auto transpose_3d = [&](const HostTensor& src, int64_t out_rows, int64_t out_cols, bool deinterleave) {
+                    const DType dt = (src.desc.dtype == DType::BF16 || src.desc.dtype == DType::F16) ? src.desc.dtype : DType::F32;
+                    HostTensor in = (dt == src.desc.dtype) ? src : to_f32_host(src);
+                    HostTensor dst = HostTensor::create({E, out_rows, out_cols}, dt);
+                    const size_t elem = dtype_type_size(dt);
+                    const int64_t half_r = out_rows / 2;
+                    for (int e = 0; e < E; ++e) {
+                        const uint8_t* sp = in.bytes().data() + static_cast<size_t>(e) * static_cast<size_t>(out_cols * out_rows) * elem;
+                        uint8_t* dp = dst.storage.data() + static_cast<size_t>(e) * static_cast<size_t>(out_rows * out_cols) * elem;
+                        if (deinterleave) {
+                            for (int64_t r = 0; r < half_r; ++r) {
+                                for (int64_t c = 0; c < out_cols; ++c) {
+                                    std::memcpy(dp + static_cast<size_t>(r * out_cols + c) * elem,
+                                                sp + static_cast<size_t>(c * out_rows + 2 * r) * elem, elem);
+                                    std::memcpy(dp + static_cast<size_t>((half_r + r) * out_cols + c) * elem,
+                                                sp + static_cast<size_t>(c * out_rows + 2 * r + 1) * elem, elem);
+                                }
                             }
+                        } else {
+                            for (int64_t r = 0; r < out_rows; ++r)
+                                for (int64_t c = 0; c < out_cols; ++c)
+                                    std::memcpy(dp + static_cast<size_t>(r * out_cols + c) * elem,
+                                                sp + static_cast<size_t>(c * out_rows + r) * elem, elem);
                         }
-                        L.experts_gate_up_bias = std::move(gb_out);
-                    } else {
-                        L.experts_gate_up_bias = std::move(gb_raw);
                     }
-                }
-                if (has_weight(moe_pfx + "experts.down_proj_bias")) {
-                    L.experts_down_bias = to_f32_host(req(moe_pfx + "experts.down_proj_bias", {E, H}));
-                }
+                    return dst;
+                };
+                L.experts_gate_up = transpose_3d(gu_raw, 2 * inter_e, H, interleaved_gu);
+                L.experts_down = transpose_3d(dn_raw, H, inter_e, false);
             } else if (packed_gate) {
                 L.experts_gate_up = req(packed_gate_name, {E, 2 * inter_e, H});
                 L.experts_down = req(packed_down_name, {E, H, inter_e});
@@ -3399,6 +3592,26 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                     L.experts_up = expert_tensor(std::move(ups), inter_e, H);
                 }
                 L.experts_down = expert_tensor(std::move(downs), H, inter_e);
+            }
+            if (has_weight(moe_pfx + "experts.gate_up_proj_bias")) {
+                auto gb_raw = to_f32_host(req(moe_pfx + "experts.gate_up_proj_bias", {E, 2 * inter_e}));
+                if (interleaved_gu) {
+                    auto gb_out = HostTensor::create({E, 2 * inter_e}, DType::F32);
+                    for (int e = 0; e < E; ++e) {
+                        const float* sb = gb_raw.data<float>() + static_cast<size_t>(e) * (2 * inter_e);
+                        float* db = gb_out.data<float>() + static_cast<size_t>(e) * (2 * inter_e);
+                        for (int64_t r = 0; r < inter_e; ++r) {
+                            db[r] = sb[2 * r];
+                            db[inter_e + r] = sb[2 * r + 1];
+                        }
+                    }
+                    L.experts_gate_up_bias = std::move(gb_out);
+                } else {
+                    L.experts_gate_up_bias = std::move(gb_raw);
+                }
+            }
+            if (has_weight(moe_pfx + "experts.down_proj_bias")) {
+                L.experts_down_bias = to_f32_host(req(moe_pfx + "experts.down_proj_bias", {E, H}));
             }
             const auto shared_pfx = sf.find_tensor(moe_pfx + "shared_expert.gate_proj.weight") ||
                                     sf.find_tensor(moe_pfx + "shared_expert.gate_proj.weight_packed")
@@ -3439,7 +3652,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             L.gate_up = combine({req(pfx + "mlp.gate_proj.weight", {inter, H}), req(pfx + "mlp.up_proj.weight", {inter, H})});
             L.down = req(pfx + "mlp.down_proj.weight", {H, inter});
         }
-        if (recurrent) validate_gdn_layer(L, get_int("linear_conv_kernel_dim", 4), out.cfg.gdn, pfx);
+        if (recurrent) validate_gdn_layer(L, out.cfg.gdn.conv_kernel_size, out.cfg.gdn, pfx);
     }
     if (saw_gdn) out.cfg.arch = "hybrid";
     else if (saw_moe) out.cfg.arch = "moe";

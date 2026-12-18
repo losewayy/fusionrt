@@ -17,6 +17,7 @@ struct SafetensorsEntry {
     std::vector<int64_t> shape;
     uint64_t begin = 0;
     uint64_t end = 0;
+    bool is_e8m0 = false;
 };
 
 class SafetensorsFile {
@@ -114,5 +115,17 @@ MappedQuantizedMatrix map_nvfp4_triplet(const SafetensorsCheckpoint&, const Nvfp
 // DType::NVFP4_SCALED when the global scale is not one) without expanding to F32.
 HostTensor pack_nvfp4_triplet_host(const SafetensorsCheckpoint& checkpoint,
                                    const Nvfp4Triplet& triplet);
+
+// Decodes an unsigned E8M0 exponent byte (float8_e8m0fnu: 2^(e - 127), 255 = NaN).
+float e8m0_to_f32(uint8_t exponent) noexcept;
+
+// Packs Hugging Face / OpenAI / DeepSeek MXFP4 adjacent-nibble E2M1 blocks (16B per 32 elements)
+// and per-32-element E8M0 scale bytes into FusionRT's native DType::MXFP4 (17B per 32 elements).
+// Supports 2D {rows, cols} and 3D {experts, rows, cols}; when deinterleave_gate_up is true on a
+// 3D {E, 2*I, K} tensor, remaps interleaved [gate_0, up_0, ...] rows to contiguous [gate, up].
+HostTensor pack_mxfp4_matrix_host(std::span<const uint8_t> blocks,
+                                  std::span<const uint8_t> scales,
+                                  std::initializer_list<int64_t> out_shape,
+                                  bool deinterleave_gate_up = false);
 
 }  // namespace fusionrt

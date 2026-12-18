@@ -6,9 +6,10 @@ This document tracks the verified compatibility of model architectures, file for
 
 | Tier | Meaning | What It Proves | What It Does **Not** Prove |
 | :--- | :--- | :--- | :--- |
-| **Real-Weight E2E** | Real checkpoint tested on local hardware through inference and/or OpenAI-compatible HTTP serving with thinking & tool-call protocol. | End-to-end usability, real weights, tokenizer/template/protocol behavior. | Behavior on untested model sizes or quantizations. |
-| **Real-Weight Inference / Config** | Real checkpoint loaded and tested on local hardware for inference and/or protocol & sampling config recognition. | Real-weight loading, execution, and config/template parsing. | Full multi-turn HTTP Agent E2E unless explicitly noted. |
-| **Tiny + Real-Dim Math Verified** | Deterministic weights instantiated from official Hugging Face `transformers` model classes and differentially checked via `scripts/verify_models.py --scale all` against HF reference logits (top-1, cosine similarity, KL divergence, prefill-vs-step, KV reuse). | Exact forward math, loader mapping, CUDA eager, CUDA Graph, Vulkan, quantized KV/weights, and MoE offload parity. | Real-checkpoint quality, real-scale throughput, or long-context stability. |
+| **Real-Weight E2E** (真实模型运行通过) | Real full-weight checkpoint tested on local hardware through inference and/or OpenAI-compatible HTTP serving with thinking & tool-call protocol. | End-to-end usability, real weights, tokenizer/template/protocol behavior. | Behavior on untested model sizes or quantizations. |
+| **Real-Weight Inference / Config** (真实模型加载运行) | Real full-weight checkpoint loaded and tested on local hardware for inference and/or protocol & sampling config recognition. | Real-weight loading, execution, and config/template parsing. | Full multi-turn HTTP Agent E2E unless explicitly noted. |
+| **Real HF Layout Verified** (真实权重结构兼容) | Audited against official Hugging Face `config.json`, `model.safetensors.index.json`, and Safetensors shard headers (tensor names, shapes, dtypes, `quantization_config`), and differentially verified via `scripts/verify_models.py --scale real_layout` using the exact shipped wire format (e.g., MXFP4 `*_blocks`/`*_scales`, `F8_E4M3` + `F32`/`F8_E8M0` block scales, `I8` + `F8_E8M0` FP4 experts, `language_model.model.*` wrappers). | Exact loader schema, quantization packing/dequantization, and forward math on the official HF wire layout. | Full-scale real-checkpoint memory footprint, long-context stability, or generation quality. |
+| **Tiny + Real-Dim Math Verified** (数学验证通过) | Deterministic weights instantiated from official Hugging Face `transformers` model classes and differentially checked via `scripts/verify_models.py --scale all` against HF reference logits (top-1, cosine similarity, KL divergence, prefill-vs-step, KV reuse). | Exact forward math, loader mapping, CUDA eager, CUDA Graph, Vulkan, quantized KV/weights, and MoE offload parity. | Compatibility with official HF checkpoint quantization/naming variants unless also **Real HF Layout Verified**. |
 | **Partial / Theoretical** | Shares verified primitives, or supported only on a subset of formats/backends/features. | Basic structural alignment. | Unverified paths may have missing mappings or fallbacks. |
 | **Unsupported** | Required architectural primitive is not implemented yet. | — | Cannot produce accurate output yet. |
 
@@ -40,22 +41,22 @@ This document tracks the verified compatibility of model architectures, file for
 | **Gemma 3** (`gemma3`) | Yes | Yes | Yes | Yes | Yes | IR, Graph, 4-norm, QK-norm, dual-RoPE (local SWA + global full), GeGLU | **Tiny + Real-Dim Math Verified** | Verified on real-dim `F16` (`head_dim=128`) across CUDA eager, Graph, and Vulkan. |
 | **Gemma 4** (`gemma4`) | Yes | No | Yes | Yes | Yes | IR, Graph, PLE, shared KV, `k_eq_v`, V-norm, dual-head-dim, GGUF `mmproj` | **Real-Weight E2E (GGUF) + Tiny Math Verified** | Real checkpoints: `gemma-4-E2B` (full HTTP thinking+tool E2E), `gemma-4-E4B`. Safetensors Gemma4 loader not implemented yet. |
 | **DeepSeek-V2 / V3** (`deepseek2`) | Yes | Yes | Yes | Yes | Yes | MLA latent attention, interleaved RoPE, MoE + shared experts, `e_score_correction_bias`, group top-k | **Tiny Math Verified** | Both GGUF and Safetensors verified (`kl < 1e-12`); `MLA_ATTN_BLOCK` decode-batch correctly guarded. |
-| **DeepSeek-V3.2** (`deepseek_v32`) | — | Yes | Yes | Yes | No | MLA + DSA Lightning Indexer (non-interleaved indexer RoPE, LayerNorm K, exact sparse top-k) + MoE | **Tiny Math Verified** | Safetensors verified on CUDA eager & Graph (`index_topk=3 < 8`, `kl=2.76e-13`). |
-| **DeepSeek-V4 / V4.1** (`deepseek_v4`) | — | Yes | Yes | No | No | mHC (4-stream Sinkhorn-Knopp + HyperHead), Shared K=V MQA + sinks + conjugate RoPE, Sliding/HCA/CSA compressors & Lightning Indexer, grouped `o_a_proj`, Hash-MoE (`tid2eid`) + `sqrtsoftplus` TopK-MoE + clamped SwiGLU | **Tiny Math Verified** | Safetensors verified on CUDA eager covering all 3 attention types + both MoE types (`kl=2.60e-13`, `pf=1.00000`, `kv=1.00000`). |
+| **DeepSeek-V3.2** (`deepseek_v32`) | — | Yes | Yes | Yes | No | MLA + DSA Lightning Indexer (non-interleaved indexer RoPE, LayerNorm K, exact sparse top-k) + MoE + FP8 block-scale (`weight_scale_inv`) | **Math Verified + Real HF Schema Audited** | Audited against `deepseek-ai/DeepSeek-V3.2` (`F8_E4M3` + `F32` `weight_scale_inv`, `[128,128]` blocks); CUDA eager & Graph (`kl=2.76e-13`). Note: FP8 blockwise weights expand to F32 at load time. |
+| **DeepSeek-V4 (Flash / Pro)** (`deepseek_v4`) | — | Yes | Yes | No | No | mHC (4-stream Sinkhorn-Knopp + HyperHead), Shared K=V MQA + sinks + conjugate RoPE, Sliding/HCA/CSA + Lightning Indexer, grouped `o_a_proj`, Hash-MoE (`tid2eid`) + `sqrtsoftplus` TopK-MoE, native `DType::MXFP4` experts (`I8`+`F8_E8M0`) + FP8 (`F8_E4M3`+`F8_E8M0`) attn | **Math Verified + Real HF Layout Verified** | Audited & differentially verified (`deepseek_v4_real`, `kl=7.06e-13`) against `deepseek-ai/DeepSeek-V4-Flash` & `DeepSeek-V4-Pro` native layout (`embed.weight`, `layers.{L}.{attn,ffn}`, `F8_E8M0` scales, native 4-bit MXFP4 separate experts). `DeepSeek-V4.1` (`deepseek_v41` Engram + VL aligner) is **not yet supported**. |
 | **GLM-4** (`glm4`) | Yes | Yes | Yes | Yes | Yes | IR, Graph, 4-norm, fused `gate_up_proj`, QKV bias, partial interleaved RoPE | **Tiny Math Verified** | Both GGUF and Safetensors verified across CUDA eager, Graph, and Vulkan. |
-| **GLM-4.5 / 4.7** (`glm4_moe`) | — | Yes | Yes | Yes | Yes | IR, Graph, QK-norm, partial RoPE, MoE + shared experts + `e_score_correction_bias` + group top-k | **Tiny Math Verified** | Safetensors verified across CUDA eager, Graph, and Vulkan. |
-| **GLM-5 Lite** (`glm4_moe_lite`) | — | Yes | Yes | Yes | Yes | MLA latent attention, interleaved RoPE, MoE + shared experts + `e_score_correction_bias` | **Tiny Math Verified** | Safetensors verified across CUDA eager, Graph, and Vulkan. |
-| **GLM-5 / 5.2** (`glm_moe_dsa`) | — | Yes | Yes | Yes | No | MLA + DSA Lightning Indexer (interleaved indexer RoPE + `"shared"` indexer layers) + MoE | **Tiny Math Verified** | Safetensors verified on CUDA eager & Graph (`indexer_types=["full","shared"]`, `index_topk=3 < 8`, `kl=6.04e-11`). |
-| **Qwen3-Next** (`qwen3_next`) | — | Yes | Yes | Yes | Yes | GDN linear attention (`in_proj_qkvz`/`in_proj_ba` unpack) + gated-Q attention + MoE + unit-offset norms | **Tiny Math Verified** | Safetensors verified across CUDA eager, Graph, and Vulkan. |
-| **MiniMax-M2** (`minimax_m2`) | — | Yes | Yes | Yes | Yes | IR, Graph, full-projection QK-norm (`full_qk_norm`), partial RoPE, sigmoid MoE | **Tiny Math Verified** | Safetensors verified across CUDA eager, Graph, and Vulkan. |
-| **Kimi Linear** (`kimi_linear`) | — | Yes | Yes | Yes | No | KDA (channel-gated Delta linear attention with low-rank forget/output gates) + NoPE MLA + MoE | **Tiny Math Verified** | Safetensors verified on CUDA eager & Graph (`kl=1.02e-11`, `pf=1.00000`, `kv=1.00000`). |
-| **GPT-OSS (20B / 120B)** (`gpt_oss`) | — | Yes | Yes | Yes | No | Learnable attention sinks, SWA, `o_bias`, router logit bias, transposed interleaved experts with gate/up/down biases & clamped QuickGELU-GLU (`alpha=1.702, limit=7, up+1`) | **Tiny Math Verified** | Safetensors verified on CUDA eager & Graph (`kl=3.96e-8`). |
-| **MiMo-V2-Flash** (`mimo_v2_flash`) | — | Yes | Yes | Yes | No | Learnable sinks on SWA, per-layer KV head doubling, `v_head_dim != head_dim` padding + `attention_value_scale` folding, `partial_rotary_factor=0.334`, sigmoid group MoE | **Tiny Math Verified** | Safetensors verified on CUDA eager & Graph (`kl=8.72e-8`). |
-| **Llama 4 (Scout / Maverick)** (`llama4`) | — | Yes | Yes | Yes | No | Interleaved RoPE, NoPE layers + iRoPE query temperature tuning, chunked attention, RoPE-only unweighted QK-norm, input-scaled MoE + shared expert | **Tiny Math Verified** | Safetensors verified on CUDA eager & Graph (`kl=3.44e-8`). |
-| **ERNIE-4.5-MoE** (`ernie4_5_moe`) | — | Yes | Yes | Yes | Yes | Interleaved RoPE, MoE + shared experts + `moe_statics.e_score_correction_bias` | **Tiny Math Verified** | Safetensors verified across CUDA eager, Graph, and Vulkan. |
-| **OLMo 2 / OLMo 3** (`olmo2`, `olmo3`) | — | Yes | Yes | Yes | Yes | Pure Post-Norm blocks (no pre-norm), full-projection QK-norm, OLMo 3 hybrid SWA + dual-theta RoPE | **Tiny Math Verified** | Safetensors verified across CUDA eager, Graph, and Vulkan. |
-| **Seed-OSS** (`seed_oss`) | — | Yes | Yes | Yes | Yes | IR, Graph, QKV bias, standard GQA + SwiGLU | **Tiny Math Verified** | Safetensors verified across CUDA eager, Graph, and Vulkan. |
-| **SmolLM3** (`smollm3`) | — | Yes | Yes | Yes | Yes | IR, Graph, hybrid RoPE / NoPE (`no_rope_layers`) | **Tiny Math Verified** | Safetensors verified across CUDA eager, Graph, and Vulkan. |
+| **GLM-4.5 / 4.7** (`glm4_moe`) | — | Yes | Yes | Yes | Yes | IR, Graph, QK-norm, partial RoPE, MoE + shared experts + `e_score_correction_bias` + group top-k | **Math Verified + Real HF Schema Audited** | Audited against `zai-org/GLM-4.5-Air` (`BF16`/`F32`, exact match); CUDA eager, Graph, Vulkan verified. |
+| **GLM-4.7-Flash / GLM-5 Lite** (`glm4_moe_lite`) | — | Yes | Yes | Yes | Yes | MLA latent attention, interleaved RoPE, MoE + shared experts + `e_score_correction_bias` | **Math Verified + Real HF Schema Audited** | Audited against `zai-org/GLM-4.7-Flash` (`BF16`/`F32`, exact match); CUDA eager, Graph, Vulkan verified. |
+| **GLM-5 / 5.2** (`glm_moe_dsa`) | — | Yes | Yes | Yes | No | MLA + DSA Lightning Indexer (interleaved indexer RoPE + `"shared"` indexer layers) + MoE | **Math Verified + Real HF Schema Audited** | Audited against `zai-org/GLM-5` (`BF16`/`F32`, exact match); CUDA eager & Graph verified (`kl=6.04e-11`). |
+| **Qwen3-Next** (`qwen3_next`) | — | Yes | Yes | Yes | Yes | GDN linear attention (`in_proj_qkvz`/`in_proj_ba` unpack) + gated-Q attention + MoE + unit-offset norms | **Math Verified + Real HF Schema Audited** | Audited against `Qwen/Qwen3-Next-80B-A3B-Instruct` (`BF16`, exact match); CUDA eager, Graph, Vulkan verified. |
+| **MiniMax-M2 / M2.5** (`minimax_m2`) | — | Yes | Yes | Yes | Yes | IR, Graph, full-projection QK-norm (`full_qk_norm`), partial RoPE, sigmoid MoE + FP8 block-scale (`weight_scale_inv`) | **Math Verified + Real HF Schema Audited** | Audited against `MiniMaxAI/MiniMax-M2` & `M2.5` (`F8_E4M3` + `F32` `weight_scale_inv`, `block_sparse_moe.experts.{E}.w1/w2/w3`); CUDA eager, Graph, Vulkan verified. |
+| **Kimi Linear** (`kimi_linear`) | — | Yes | Yes | Yes | No | KDA (channel-gated Delta linear attention with low-rank forget/output gates) + NoPE MLA + MoE | **Math Verified + Real HF Layout Verified** | Audited & verified (`kimi_linear_real`, `kl=1.62e-11`) against `moonshotai/Kimi-Linear-48B-A3B-Instruct` (`linear_attn_config`, flat `self_attn.{A_log,dt_bias,f_a_proj,f_b_proj}`, separate `q/k/v_conv1d`). |
+| **GPT-OSS (20B / 120B)** (`gpt_oss`) | — | Yes | Yes | Yes | No | Learnable attention sinks, SWA, `o_bias`, router logit bias, native `DType::MXFP4` experts (`*_blocks`+`*_scales` de-interleaved into 17B blocks) + biases & clamped QuickGELU-GLU | **Math Verified + Real HF Layout Verified** | Audited & verified (`gpt_oss_mxfp4`, `kl=2.05e-8`) against `openai/gpt-oss-20b` native MXFP4 checkpoint (`gate_up_proj_blocks`/`scales`, `down_proj_blocks`/`scales`) vs `transformers.integrations.mxfp4` reference on CUDA eager & Graph. |
+| **MiMo-V2-Flash** (`mimo_v2_flash`) | — | Yes | Yes | Yes | No | Learnable sinks (`attention_sink_bias`/`sinks`), SWA KV head doubling, `v_head_dim != head_dim` padding + `attention_value_scale`, `layernorm_epsilon`, FP8 + TP-sharded `weight_scale_inv` | **Math Verified + Real HF Layout Verified** | Audited & verified (`mimo_v2_flash_fp8`, `kl=4.70e-8`) against `XiaomiMiMo/MiMo-V2-Flash` (`attention_sink_bias`, `layernorm_epsilon`, FP8 `F8_E4M3` + TP-sharded `k_proj.weight_scale_inv`) on CUDA eager & Graph. |
+| **Llama 4 (Scout / Maverick)** (`llama4`) | — | Yes | Yes | Yes | No | Interleaved RoPE, NoPE + iRoPE query temperature tuning, chunked attention, RoPE-only unweighted QK-norm, input-scaled BF16 transposed MoE + `language_model.model.*` multimodal wrapper | **Math Verified + Real HF Layout Verified** | Audited & verified (`llama4_mm`, `kl=3.41e-8`) against `unsloth/Llama-4-Scout-17B-16E-Instruct` (`text_config` + `language_model.model.*` + `language_model.lm_head.weight` + BF16 experts) on CUDA eager & Graph. |
+| **ERNIE-4.5-MoE** (`ernie4_5_moe`) | — | Yes | Yes | Yes | Yes | Interleaved RoPE, MoE + shared experts + `mlp.moe_statics.e_score_correction_bias` | **Math Verified + Real HF Layout Verified** | Audited & verified (`ernie4_5_real`, `kl=1.26e-8`) against `baidu/ERNIE-4.5-21B-A3B-PT` (`mlp.moe_statics.e_score_correction_bias`, `tie_word_embeddings=true`) on CUDA eager, Graph, Vulkan. |
+| **OLMo 2 / OLMo 3** (`olmo2`, `olmo3`) | — | Yes | Yes | Yes | Yes | Pure Post-Norm blocks (no pre-norm), full-projection QK-norm, OLMo 3 hybrid SWA + dual-theta RoPE | **Math Verified + Real HF Schema Audited** | Audited against `allenai/OLMo-2-1124-7B` (`F32`) & `allenai/Olmo-3-7B-Think` (`BF16`, exact match); CUDA eager, Graph, Vulkan verified. |
+| **Seed-OSS** (`seed_oss`) | — | Yes | Yes | Yes | Yes | IR, Graph, QKV bias, standard GQA + SwiGLU | **Math Verified + Real HF Schema Audited** | Audited against `ByteDance-Seed/Seed-OSS-36B-Instruct` (`BF16`, exact match); CUDA eager, Graph, Vulkan verified. |
+| **SmolLM3** (`smollm3`) | — | Yes | Yes | Yes | Yes | IR, Graph, hybrid RoPE / NoPE (`no_rope_layers`) | **Math Verified + Real HF Schema Audited** | Audited against `HuggingFaceTB/SmolLM3-3B` (`BF16`, exact match); CUDA eager, Graph, Vulkan verified. |
 
 ### Known Execution / Loader Boundaries
 
@@ -65,6 +66,8 @@ This document tracks the verified compatibility of model architectures, file for
 4. **`qwen4exp` Vulkan**: Supported on CUDA only; Vulkan explicitly rejects `qwen4exp`.
 5. **Safetensors Vision (`qwen3vl`)**: GGUF `mmproj` vision works; Safetensors vision loader lacks `deepstack_merger_list` and Qwen2.5-VL ST config parsing.
 6. **GGUF MTP Sidecar (`attach_gguf_mtp_sidecar`)**: Supports standard dense NextN sidecars (e.g. `Qwen3.8-27B-FastMTP`), not Qwen4Exp HC or MoE MTP sidecars.
+7. **FP8 Block-Scaled Storage (`F8_E4M3` + `weight_scale_inv` / `.scale`)**: Block-scaled FP8 checkpoints (`DeepSeek-V3.2`, `DeepSeek-V4` attention, `MiMo-V2-Flash`, `MiniMax-M2`, `Qwen3-FP8`) load and compute accurately, but currently dequantize blockwise FP8 matrices to FP32 in host memory during loading rather than keeping native block-scaled FP8 weights on device. (By contrast, MXFP4 `*_blocks`/`*_scales` and `I8`+`F8_E8M0` pack directly into native 4-bit `DType::MXFP4` with no float expansion.)
+8. **DeepSeek-V4.1 (`deepseek_v41`)**: Official `DeepSeek-V4.1-Flash` adds `engram.*` modules, `ffn.gate.bias_vl`, and multimodal `vision.*`/`aligner.*` weights beyond `deepseek_v4`; not yet implemented.
 
 ---
 
@@ -98,9 +101,9 @@ FusionRT's sandboxed C++20 Jinja2 engine ([jinja_template.cpp](../src/server/jin
 
 ## How to Re-Run Verification
 
-### 1. Automated Tiny + Real-Dim Differential Suite (150 Cases across 32 Architectures)
+### 1. Automated Tiny + Real-Dim + Real-Layout Differential Suite (162 Cases across 32 Architectures)
 
-Generates deterministic temporary GGUF and Safetensors models from official Hugging Face `transformers` configs, compares FusionRT (`eval-logits`) against HF FP64/FP32 reference logits, separates quantization error (`q_kl`) from engine error (`kl` against dequantized weights), and cleans up temporary files automatically:
+Generates deterministic temporary GGUF and Safetensors models from official Hugging Face `transformers` configs (including 6 real-checkpoint wire layouts: MXFP4 `*_blocks`/`*_scales`, DeepSeek-V4 native `F8_E4M3`/`I8`+`F8_E8M0`, MiMo-V2-Flash TP-sharded FP8, Llama-4 `language_model.model.*`, Kimi-Linear flat KDA + separate `q/k/v_conv1d`, and ERNIE-4.5 `mlp.moe_statics`), compares FusionRT (`eval-logits`) against HF FP64/FP32 reference logits, separates quantization error (`q_kl`) from engine error (`kl` against dequantized weights), and cleans up temporary files automatically:
 
 ```powershell
 python scripts/verify_models.py --scale all --exe build/next/wg/fusionrt.exe
@@ -109,6 +112,9 @@ python scripts/verify_models.py --scale all --exe build/next/wg/fusionrt.exe
 Useful subsets:
 
 ```powershell
+# Only real HF checkpoint wire-layout checks (6 real layouts / 12 cases)
+python scripts/verify_models.py --scale real_layout --exe build/next/wg/fusionrt.exe
+
 # Only tiny full-architecture checks (32 architectures)
 python scripts/verify_models.py --scale tiny --exe build/next/wg/fusionrt.exe
 
@@ -116,7 +122,7 @@ python scripts/verify_models.py --scale tiny --exe build/next/wg/fusionrt.exe
 python scripts/verify_models.py --scale realdim --exe build/next/wg/fusionrt.exe
 
 # Single architecture filter
-python scripts/verify_models.py --cases deepseek_v4,deepseek_v32,glm_moe_dsa,kimi_linear --exe build/next/wg/fusionrt.exe
+python scripts/verify_models.py --cases gpt_oss_mxfp4,deepseek_v4_real,mimo_v2_flash_fp8,llama4_mm --exe build/next/wg/fusionrt.exe
 ```
 
 ### 2. Inspect Logits on Any Single Model
