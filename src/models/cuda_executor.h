@@ -2,6 +2,7 @@
 #include "cuda_decode_jit.h"
 #include "cuda_megakernel.h"
 
+#include "../core/spec_cost.h"
 #include "cuda_session.h"
 #include "cuda_weights.h"
 #include "fusionrt/sampler.h"
@@ -88,6 +89,7 @@ public:
     // These request handles own transient graph and execution state.
     struct Decode;
     struct Verify;
+    MtpDepthController& mtp_costs(bool greedy, bool graph) { return mtp_costs_[greedy][graph]; }
     struct MtpDraft;
     struct Bench;
     template<class T> using Request = std::unique_ptr<T, void(*)(T*)>;
@@ -186,6 +188,7 @@ private:
         uint64_t graph_jit_generation = 0;
 #endif
     } work_;
+    MtpDepthController mtp_costs_[2][2];
     Tensor mtp_seed_;
     struct DecodeBatchWorkspace;
     std::shared_ptr<DecodeBatchWorkspace> decode_batch_;

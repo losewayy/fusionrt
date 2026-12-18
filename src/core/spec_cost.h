@@ -27,10 +27,20 @@ public:
 
     // Acceptance at depth d is conditional on reaching that proposal.
     void observe_acceptance(int depth, double probability) {
-        if (depth >= 1 && depth <= max_depth) acceptance_[depth - 1].add(probability, false);
+        if (depth >= 1 && depth <= max_depth) acceptance_[depth - 1].observe(probability);
     }
     void observe_verify(int width, double ms) {
-        if (width >= 1 && width <= max_depth + 1) verify_[width - 1].add(ms, true);
+        if (width < 1 || width > max_depth + 1 || !std::isfinite(ms) || ms <= 0) return;
+        auto& cost = verify_[width - 1];
+        // A width switch can include graph preparation. Replace its provisional
+        // estimate with the first consecutive replay, then track steady state.
+        if (previous_width_ == width && !replayed_[width - 1]) {
+            cost = {ms, true};
+            replayed_[width - 1] = true;
+        } else if (!replayed_[width - 1] || previous_width_ == width) {
+            cost.add(ms, true);
+        }
+        previous_width_ = width;
     }
     void observe_draft(double ms) { draft_.add(ms, true); }
     void observe_draft_state(double ms) { draft_state_.add(ms, true); }
@@ -47,11 +57,13 @@ public:
         int best = 0;
         double best_rate = 0;
         double survival = 1;
+        double conditional = 0;
         double accepted = 0;
         double expected_rewind = 0;
         for (int k = 0; k <= cap; ++k) {
             if (k > 0) {
-                const double next_survival = survival * acceptance_[k - 1].mean;
+                if (acceptance_[k - 1].measured) conditional = acceptance_[k - 1].mean;
+                const double next_survival = survival * conditional;
                 const auto& rewind = rewind_[k];
                 expected_rewind += (survival - next_survival) * (rewind.measured ? rewind.mean : typical_rewind_.mean);
                 survival = next_survival;
@@ -71,74 +83,49 @@ public:
         return best;
     }
 
+    // Only numeric device costs survive a request. Acceptance depends on the
+    // new prompt; use the measured shallower conditional rate until checked.
+    void begin_request() {
+        acceptance_ = {};
+        previous_width_ = 0;
+        replayed_.fill(false);
+        pending_ = -1;
+        attempted_.fill(false);
+    }
+
     int choose_depth(int cap, int catchup_rows = 0) {
         cap = std::clamp(cap, 0, max_depth);
-        const auto round = rounds_++;
-        if (cap == 0 || round == 0) {
-            last_probe_ = 0;
-            last_probe_retried_ = false;
-            return 0;
-        }
-        if (round == 1) {
-            last_probe_ = 1;
-            last_probe_retried_ = false;
-            return 1;
-        }
-        // If the previous probe skipped recording (e.g. initial CUDA Graph capture for that width),
-        // retry the exact same width once immediately to capture its warm steady-state latency.
-        if (last_probe_ > 0 && last_probe_ <= cap && !verify_[last_probe_].measured && !last_probe_retried_) {
-            last_probe_retried_ = true;
-            return last_probe_;
-        }
-        last_probe_ = -1;
-        last_probe_retried_ = false;
-        // Fast initial sweep of unmeasured widths while cumulative survival stays worthwhile,
-        // so auto-depth converges in ~10 rounds instead of starving wider depths for 60+ rounds.
-        if (!acceptance_[0].measured || acceptance_[0].mean >= 0.25) {
-            for (int k = 1; k <= cap; ++k) {
-                if (!verify_[k].measured) {
-                    double survival = 1.0;
-                    bool worth_sweeping = true;
-                    for (int d = 1; d < k; ++d) {
-                        if (acceptance_[d - 1].measured) survival *= acceptance_[d - 1].mean;
-                        if (survival < 0.15) {
-                            worth_sweeping = false;
-                            break;
-                        }
-                    }
-                    if (worth_sweeping) {
-                        last_probe_ = k;
-                        last_probe_retried_ = false;
-                        next_probe_ = (k + 1) % (cap + 1);
-                        return k;
-                    }
-                    break;
-                }
-            }
-        }
+        if (!cap) return 0;
+        ++rounds_;
+        // A first call may capture a graph. Retry once, but never spin on
+        // unreachable widths when the draft confidence cutoff fires.
+        const int retry = pending_;
+        pending_ = -1;
+        if (retry >= 0 && retry <= cap && !verify_[retry].measured) return retry;
+        auto probe = [&](int k) {
+            attempted_[k] = true;
+            pending_ = k;
+            return k;
+        };
+        if (!verify_[0].measured && !attempted_[0]) return probe(0);
+        if (!acceptance_[0].measured && !attempted_[1]) return probe(1);
+
         const int best = best_depth(cap, catchup_rows);
-        const unsigned exploration_interval =
-            (round >= 8 && best == 0 && (!acceptance_[0].measured || acceptance_[0].mean >= 0.40)) ? 4u : 8u;
-        if (round % exploration_interval != 0) return best;
-        // Visit unmeasured widths even when a local optimum borders a slow width.
-        // A confidence cutoff can prevent a width from being measured on a probe.
-        for (int offset = 0; offset <= cap; ++offset) {
-            const int k = (next_probe_ + offset) % (cap + 1);
-            if (!verify_[k].measured) {
-                last_probe_ = k;
-                last_probe_retried_ = false;
+        // Expand the profitable frontier. Once wider verification costs
+        // more than the extra accepted tokens buy, stop the cold sweep.
+        if (best > 0 && previous_width_ == best + 1 && !replayed_[best]) return best;
+        if (best < cap && !verify_[best + 1].measured && !attempted_[best + 1])
+            return probe(best + 1);
+        // Sparse independent probes can discover a second optimum beyond
+        // a latency cliff. Back off as the timing table fills.
+        if (rounds_ >= refresh_at_) {
+            refresh_at_ = rounds_ + refresh_interval_;
+            refresh_interval_ = std::min(refresh_interval_ * 2, max_depth * max_depth);
+            for (int offset = 0; offset <= cap; ++offset) {
+                const int k = (next_probe_ + offset) % (cap + 1);
+                if (k == best || (attempted_[k] && !verify_[k].measured)) continue;
                 next_probe_ = (k + 1) % (cap + 1);
-                return k;
-            }
-        }
-        // Re-probe across all candidate widths (not just best +/- 1) so a cold-start
-        // spike on depth k=2..cap cannot permanently starve wider warm verify batches.
-        if (cap == 0) return 0;
-        for (int offset = 0; offset <= cap; ++offset) {
-            const int k = (next_probe_ + offset) % (cap + 1);
-            if (k != best) {
-                next_probe_ = (k + 1) % (cap + 1);
-                return k;
+                return probe(k);
             }
         }
         return best;
@@ -150,13 +137,6 @@ private:
         bool measured = false;
         void add(double value, bool fast_warm_drop = false) {
             if (!std::isfinite(value) || value < 0) return;
-            // For binary 0/1 Bernoulli acceptance samples, initialize with a 1-sample
-            // Laplace prior (0.25 / 0.75) so one early miss cannot zero out deeper depths.
-            if (!measured && !fast_warm_drop && (value == 0.0 || value == 1.0)) {
-                mean = std::lerp(0.5, value, 0.5);
-                measured = true;
-                return;
-            }
             // Fast-recover when warm steady-state latency drops far below an earlier cold sample,
             // while damping isolated cold-miss spikes so they do not starve speculation.
             if (fast_warm_drop && measured && value < 0.65 * mean) {
@@ -168,7 +148,21 @@ private:
             measured = true;
         }
     };
-    std::array<Average, max_depth> acceptance_{};
+    struct ConditionalRate {
+        double mean = 0.5;
+        bool measured = false;
+        double samples = 1;
+        double observations = 0;
+        void observe(double value) {
+            if (!(value >= 0 && value <= 1)) return;
+            if (!measured && value > 0 && value < 1) samples = 0;
+            measured = true;
+            // Discount old evidence as the content changes during a long answer.
+            samples = std::min(samples + 1, 1.0 + std::sqrt(1.0 + observations++));
+            mean += (value - mean) / samples;
+        }
+    };
+    std::array<ConditionalRate, max_depth> acceptance_{};
     std::array<Average, max_depth + 1> verify_{};
     Average draft_;
     Average draft_state_;
@@ -177,8 +171,12 @@ private:
     Average typical_rewind_;
     uint64_t rounds_ = 0;
     int next_probe_ = 2;
-    int last_probe_ = -1;
-    bool last_probe_retried_ = false;
+    int previous_width_ = 0;
+    std::array<bool, max_depth + 1> replayed_{};
+    int pending_ = -1;
+    std::array<bool, max_depth + 1> attempted_{};
+    uint64_t refresh_at_ = max_depth + 1;
+    int refresh_interval_ = max_depth + 1;
 };
 
 class SamDraftGate {

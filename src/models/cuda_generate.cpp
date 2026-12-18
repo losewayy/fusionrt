@@ -492,7 +492,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         const bool profile_verify = (native_mtp && std::getenv("FUSIONRT_MTP_PROFILE")) ||
                                     (provider && std::getenv("FUSIONRT_DFLASH2_PROFILE"));
         const bool time_verify = profile_verify || auto_mtp_depth;
-        MtpDepthController depth_controller;
+        auto& depth_controller = executor_->mtp_costs(greedy, use_graph);
+        if (auto_mtp_depth) depth_controller.begin_request();
         bool draft_graph_warm = false;
         std::array<bool, 9> verify_graph_warm{};
         std::array<int, 9> verify_calls{};
@@ -545,8 +546,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         const bool started_adaptive = window.enabled();
         bool prepared_width[9]{};
         bool retried_width[9]{};
-        const int auto_cap = (native_mtp && partial_offload) ? 3 : MtpDepthController::max_depth;
-        const int draft_cap = options.draft_tokens > 0 ? options.draft_tokens : auto_cap;
+        // The executor's batch limit bounds memory; measured costs price offload.
+        const int draft_cap = options.draft_tokens > 0 ? options.draft_tokens : MtpDepthController::max_depth;
         bool pending_on_device = greedy, reset_decode_position = true;
         // Draft conditioning is committed immediately. Target recurrence
         // consumes the same live replay records only before the next verify.

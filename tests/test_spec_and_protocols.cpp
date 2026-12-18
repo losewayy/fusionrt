@@ -296,6 +296,26 @@ void test_device_profile_and_cost_model() {
     int next = 0;
     for (int step = 0; step < 256 && !next; ++step) next = probe.choose_depth(7);
     check(next > 0 && next <= 7 && next != first, "MTP did not eventually explore another legal depth");
+
+    MtpDepthController warm;
+    warm.observe_draft(1);
+    warm.observe_verify(1, 20);
+    warm.observe_verify(2, 21);
+    warm.observe_verify(3, 38); // first replay after switching
+    warm.observe_verify(3, 23);
+    warm.observe_verify(4, 46);
+    warm.begin_request();
+    check(warm.choose_depth(7) == 1, "Warm MTP must reuse device costs without rerunning baseline");
+    warm.observe_acceptance(1, true);
+    check(warm.choose_depth(7) == 2, "Warm MTP must prefer a profitable consecutive replay");
+    warm.begin_request();
+    for (int i = 0; i < 32; ++i) warm.observe_acceptance(1, false);
+    check(warm.best_depth(7) == 0, "MTP must discard previous prompt acceptance");
+    MtpDepthController cutoff;
+    cutoff.observe_verify(1, 20);
+    for (int i = 0; i < 2; ++i) check(cutoff.choose_depth(7) == 1, "MTP must allow graph warmup");
+    check(cutoff.choose_depth(7) == 0, "MTP must not continuously retry a cutoff");
+
 }
 
 void test_agent_protocols() {
