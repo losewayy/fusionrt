@@ -473,6 +473,17 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         std::optional<SamDraftRuntime> sam;
         if (sam_enabled) sam.emplace(options.spec_corpus);
         if (sam && device_ar) executor_->clear_invalid_token(ctx);
+        // Hybrid DFlash 2 + SAM skip-draft fast path: when committed history has a
+        // strong verbatim suffix match (>=8 tokens) and SamDraftGate predicts higher
+        // throughput than DFlash 2's rolling rate, skip the neural draft pass and
+        // verify SAM's exact point-mass proposals while still feeding target taps
+        // to keep DFlash 2's KV ring warm.
+        constexpr size_t kHybridSamWindow = 32768;
+        constexpr int kHybridSamMinMatch = 8;
+        const bool hybrid_sam_enabled = provider && !sam_enabled && embeds.empty() && !json;
+        std::optional<SamDraftRuntime> hybrid_sam;
+        if (hybrid_sam_enabled) hybrid_sam.emplace(options.spec_corpus, kHybridSamWindow);
+        int hybrid_sam_rounds = 0;
         const bool profile_verify = (native_mtp && std::getenv("FUSIONRT_MTP_PROFILE")) ||
                                     (provider && std::getenv("FUSIONRT_DFLASH2_PROFILE"));
         const bool time_verify = profile_verify || auto_mtp_depth;
@@ -552,6 +563,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             draft_probs.clear();
             std::chrono::steady_clock::time_point proposal_start{};
             bool pending_mtp_kv_written = false;
+            bool round_used_hybrid_sam = false;
             if (draft_sessions && !draft_cutoff && limit > 0) {
                 if (start >= draft_end) {
                     draft_cutoff = draft_end;
@@ -645,25 +657,35 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     ++mtp_stats.mtp_proposed_by_depth[i];
                 }
             } else if (provider && limit > 0) {
-                if (profile_verify || window.enabled()) proposal_start = std::chrono::steady_clock::now();
-                auto path = provider->propose(ctx, input.front(), start, limit, options.sampling.temperature,
-                                              draft_rng, pending_fold ? &commit : nullptr,
-                                              options.sampling.top_k, options.sampling.top_p,
-                                              options.sampling.min_p, options.sampling.presence_penalty,
-                                              presence_mask.device_ptr());
-                const auto& hits = route_counters.counters;
-                const float hot = hits.total ? static_cast<float>(hits.vram) / static_cast<float>(hits.total) : 0.f;
-                path.resize(window.proposals(path, hot, stochastic));
-                draft_confs.clear();
-                for (auto& token : path) {
-                    input.push_back(token.id);
-                    if (window.enabled()) draft_confs.push_back(token.confidence);
-                    if (stochastic) draft_probs.push_back(std::move(token.probabilities));
+                if (profile_verify || window.enabled() || hybrid_sam) proposal_start = std::chrono::steady_clock::now();
+                if (hybrid_sam && limit >= SamDraftGate::max_draft) {
+                    const int sam_w = hybrid_sam->propose(tokens, SamDraftGate::max_draft, input, options.cancel,
+                                                          nullptr, kHybridSamMinMatch, SamDraftGate::max_draft);
+                    if (sam_w > 0) {
+                        round_used_hybrid_sam = true;
+                        ++hybrid_sam_rounds;
+                    }
                 }
-                if (profile_verify) {
-                    ++draft_calls;
-                    draft_total_ms += std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - proposal_start).count();
+                if (!round_used_hybrid_sam) {
+                    auto path = provider->propose(ctx, input.front(), start, limit, options.sampling.temperature,
+                                                  draft_rng, pending_fold ? &commit : nullptr,
+                                                  options.sampling.top_k, options.sampling.top_p,
+                                                  options.sampling.min_p, options.sampling.presence_penalty,
+                                                  presence_mask.device_ptr());
+                    const auto& hits = route_counters.counters;
+                    const float hot = hits.total ? static_cast<float>(hits.vram) / static_cast<float>(hits.total) : 0.f;
+                    path.resize(window.proposals(path, hot, stochastic));
+                    draft_confs.clear();
+                    for (auto& token : path) {
+                        input.push_back(token.id);
+                        if (window.enabled()) draft_confs.push_back(token.confidence);
+                        if (stochastic) draft_probs.push_back(std::move(token.probabilities));
+                    }
+                    if (profile_verify) {
+                        ++draft_calls;
+                        draft_total_ms += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - proposal_start).count();
+                    }
                 }
             } else if (sam) {
                 sam->propose(tokens, limit, input, options.cancel);
@@ -756,7 +778,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             // Image-relative positions deliberately use eager verification.
             // Keep adapting to the measured window cost on this path.
             const bool eager_positions = provider && rope_offset != 0;
-            if (window.enabled() && (verify_used_graph || eager_positions) &&
+            if (!round_used_hybrid_sam && window.enabled() && (verify_used_graph || eager_positions) &&
                 proposal_start != std::chrono::steady_clock::time_point{})
                 window.observe_window(width, std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - proposal_start).count());
@@ -911,7 +933,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                         if (json) json->mask({row, static_cast<size_t>(cfg_.vocab_size)}, grammar, max_new_tokens - gen_count);
                         const auto p = Sampler::distribution(row, cfg_.vocab_size, tokens, options.sampling);
                         const auto proposal = input[i + 1];
-                        next_tok = (draft || provider) ? verify_sample(p, draft_probs[i], proposal, rng) :
+                        next_tok = (i < static_cast<int>(draft_probs.size())) ? verify_sample(p, draft_probs[i], proposal, rng) :
                                            verify_sample(p, {{1.0, proposal}}, proposal, rng);
                     }
                 }
@@ -929,7 +951,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 running = emit(next_tok);
                 if (!accepted || !running) break;
             }
-            if (window.enabled()) window.observe_round(draft_confs, accepted_count);
+            if (!round_used_hybrid_sam && window.enabled()) window.observe_round(draft_confs, accepted_count);
             // The last emitted token is pending. Only earlier tokens belong to the live KV/SSM prefix.
             const int kept = start_pos + static_cast<int>(tokens.size()) - 1;
             if (retain_rows && retained_rows.data) executor_->retain_verified_logits(ctx, retained_rows, kept - start);
@@ -977,6 +999,14 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             if (sam) {
                 ctx.synchronize();
                 sam->observe_verify(verify_start, accepted_count, checked_count);
+            } else if (hybrid_sam && proposal_start != std::chrono::steady_clock::time_point{}) {
+                if (round_used_hybrid_sam) {
+                    hybrid_sam->observe_verify(proposal_start, accepted_count, checked_count);
+                } else {
+                    const double round_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - proposal_start).count();
+                    hybrid_sam->observe_baseline(round_ms / std::max(1, 1 + accepted_count), 1 + accepted_count);
+                }
             }
         }
         finish_fold();  // Cancellation between windows.
@@ -992,7 +1022,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     << " mean_ms=" << verify_ms[m] / verify_calls[m] << '\n';
             }
             if (provider) std::clog << tag << " rounds=" << speculative_verifications
-                << " graph_rounds=" << mtp_stats.mtp_verify_graph_steps << " adaptive=" << started_adaptive << " fallback=" << (started_adaptive && !window.enabled()) << '\n';
+                << " graph_rounds=" << mtp_stats.mtp_verify_graph_steps
+                << " hybrid_sam_rounds=" << hybrid_sam_rounds
+                << " adaptive=" << started_adaptive << " fallback=" << (started_adaptive && !window.enabled()) << '\n';
         }
     }
     target_step.finish(true);
