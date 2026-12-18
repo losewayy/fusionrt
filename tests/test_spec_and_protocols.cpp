@@ -145,6 +145,35 @@ static void test_adaptive_draft() {
         if (cal.calibrated_prob(0.4f) <= 0.8f || cal.proposals(path, 0.3f) <= before)
             throw std::runtime_error("Empirical acceptance calibration did not lift pessimistic stochastic confidence");
     }
+    {
+        // Cold topic-swap spike recovery: M=4/6/8 poisoned at 58..110ms while L1 hit is 0.55;
+        // once L1 warms to 0.90, AdaptiveDraft must re-probe wider buckets and escape M=2 lock-in.
+        AdaptiveDraft cold_recover(true, true, 7);
+        auto high_conf = path;
+        for (auto& token : high_conf) token.confidence = 0.85f;
+        for (int i = 0; i < 2; ++i) {
+            cold_recover.observe_window(2, 18.0, 0.55f);
+            cold_recover.observe_window(4, 58.0, 0.55f);
+            cold_recover.observe_window(6, 85.0, 0.55f);
+            cold_recover.observe_window(8, 110.0, 0.55f);
+        }
+        // Initially stuck at M=2 while L1 is cold.
+        if (cold_recover.proposals(high_conf, 0.55f) != 1)
+            throw std::runtime_error("AdaptiveDraft should start narrow during cold-swap spikes");
+        // Advance 5 warm rounds at L1=0.90; M=4 should be re-probed and snap to warm 19ms.
+        bool reprobed_wider = false;
+        for (int r = 0; r < 10; ++r) {
+            const int chosen = cold_recover.proposals(high_conf, 0.90f);
+            if (chosen >= 3) {
+                reprobed_wider = true;
+                cold_recover.observe_window(chosen + 1, 19.5, 0.90f);
+                break;
+            }
+            cold_recover.observe_window(2, 18.0, 0.90f);
+        }
+        if (!reprobed_wider || cold_recover.proposals(high_conf, 0.90f) < 3)
+            throw std::runtime_error("AdaptiveDraft failed to re-probe and recover after L1 warmed");
+    }
 }
 
 void test_sampling_and_benchmark_gates() {

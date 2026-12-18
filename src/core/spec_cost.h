@@ -208,6 +208,116 @@ inline double prefix_copy_ms(std::size_t bytes, std::size_t copies, double gbps,
     return static_cast<double>(bytes) / (gbps * 1e6) + copies * latency_us / 1000;
 }
 
+// Unified steady-state verification latency estimator shared across MTP, FastMTP,
+// DFlash 2, and External Draft. Distinguishes transient resource waits (cold expert
+// swaps, SSD page faults, CUDA Graph capture, GPU clock ramp) from steady-state
+// compute cost:
+//   - Compute latency has a physical lower bound, whereas resource stalls are
+//     one-sided upward outliers -> fast downward recovery, Huber-clamped upward
+//     spike damping (a single stall shifts steady state by <=4%, while sustained
+//     slower timings still converge).
+//   - Tracks sample age (round) and optional L1 hit fraction so stale measurements
+//     from a colder phase or earlier request automatically rescale / re-probe.
+struct SteadyLatencyEstimator {
+    double mean = 0.0;
+    bool measured = false;
+    bool stale = false;
+    uint64_t last_round = 0;
+    float last_l1_hit = -1.f;
+    std::array<double, 3> recent{};
+    int recent_count = 0;
+    int consecutive_high = 0;
+
+    void reset() noexcept { *this = {}; }
+
+    void mark_stale() noexcept {
+        if (measured) stale = true;
+    }
+
+    void rescale(double factor) noexcept {
+        if (!measured || !(factor > 0.0) || !std::isfinite(factor)) return;
+        mean *= factor;
+        const int n = std::min(recent_count, 3);
+        for (int i = 0; i < n; ++i) recent[static_cast<size_t>(i)] *= factor;
+    }
+
+    void observe(double ms, uint64_t round = 0, float l1_hit = -1.f, bool fast_warm_drop = true) noexcept {
+        if (!std::isfinite(ms) || ms <= 0.0) return;
+        const bool was_stale = stale || (measured && round > last_round + 20);
+        const bool l1_warmed = measured && l1_hit >= 0.f && last_l1_hit >= 0.f &&
+                               (l1_hit - last_l1_hit >= 0.08f);
+
+        if (!measured || (fast_warm_drop && (was_stale || l1_warmed) && (ms <= mean || l1_warmed))) {
+            mean = ms;
+            recent = {ms, 0.0, 0.0};
+            recent_count = 1;
+            consecutive_high = 0;
+            measured = true;
+            stale = false;
+            last_round = round;
+            if (l1_hit >= 0.f) last_l1_hit = l1_hit;
+            return;
+        }
+
+        recent[2] = recent[1];
+        recent[1] = recent[0];
+        recent[0] = ms;
+        recent_count = std::min(recent_count + 1, 3);
+
+        if (was_stale) {
+            const double clamped = std::min(ms, 2.0 * mean);
+            const double alpha = (ms > 1.8 * mean) ? 0.12 : 0.40;
+            mean = std::lerp(mean, clamped, alpha);
+            consecutive_high = (ms > 1.5 * mean) ? 1 : 0;
+        } else if (fast_warm_drop && ms < mean) {
+            consecutive_high = 0;
+            if (ms < 0.55 * mean) {
+                mean = ms;
+            } else {
+                const double alpha = (ms < 0.72 * mean) ? 0.75 : 0.45;
+                mean = std::lerp(mean, ms, alpha);
+            }
+        } else if (ms > 1.50 * mean) {
+            ++consecutive_high;
+            if (consecutive_high == 1) {
+                // Isolated transient stall (e.g. cold expert swap or OS hiccup):
+                // Huber-clamp influence so one spike cannot blacklist a width.
+                const double clamped = std::min(ms, 2.0 * mean);
+                mean = std::lerp(mean, clamped, 0.04);
+            } else {
+                mean = std::lerp(mean, ms, 0.28);
+            }
+        } else {
+            consecutive_high = 0;
+            mean = std::lerp(mean, ms, 0.22);
+        }
+        stale = false;
+        last_round = round;
+        if (l1_hit >= 0.f) last_l1_hit = l1_hit;
+    }
+
+    double estimate() const noexcept {
+        if (!measured) return 0.0;
+        if (recent_count >= 3) {
+            const double med = std::clamp(recent[0], std::min(recent[1], recent[2]),
+                                          std::max(recent[1], recent[2]));
+            return std::min(mean, med) * 0.5 + mean * 0.5;
+        }
+        return mean;
+    }
+
+    bool needs_reprobe(uint64_t round, float l1_hit = -1.f, uint64_t max_age = 20) const noexcept {
+        if (!measured) return false;
+        if (stale) return true;
+        if (round > last_round + max_age) return true;
+        if (l1_hit >= 0.f && last_l1_hit >= 0.f && (l1_hit - last_l1_hit >= 0.08f) &&
+            round >= last_round + 4) {
+            return true;
+        }
+        return false;
+    }
+};
+
 class MtpDepthController {
 public:
     static constexpr int max_depth = 7;
@@ -222,21 +332,16 @@ public:
         // A width switch can include graph preparation. Replace its provisional
         // estimate with the first consecutive replay, then track steady state.
         if (previous_width_ == width && !replayed_[width - 1]) {
-            cost = {ms, true};
+            const double old_mean = cost.measured ? cost.mean : 0.0;
+            cost.reset();
+            cost.observe(ms, rounds_);
             replayed_[width - 1] = true;
+            if (old_mean > 0.0) rescale_other_widths(width - 1, ms / old_mean);
         } else if (!replayed_[width - 1] || previous_width_ == width) {
-            // Track laptop GPU clock / thermal drift proportionally across all
-            // cached widths so relative verify ratios stay valid across requests.
-            if (replayed_[width - 1] && previous_width_ == width && cost.measured && cost.mean > 0) {
-                const double ratio = std::clamp(ms / cost.mean, 0.80, 1.25);
-                if (std::abs(ratio - 1.0) > 0.03) {
-                    const double scale = std::lerp(1.0, ratio, 0.12);
-                    for (int j = 0; j <= max_depth; ++j) {
-                        if (j != width - 1 && verify_[j].measured) verify_[j].mean *= scale;
-                    }
-                }
-            }
-            cost.add(ms, true);
+            const double old_mean = (replayed_[width - 1] && previous_width_ == width && cost.measured)
+                ? cost.mean : 0.0;
+            cost.observe(ms, rounds_);
+            if (old_mean > 0.0) rescale_other_widths(width - 1, ms / old_mean);
         }
         previous_width_ = width;
     }
@@ -255,6 +360,17 @@ public:
     }
 
 private:
+    void rescale_other_widths(int updated_idx, double raw_ratio) noexcept {
+        if (!std::isfinite(raw_ratio) || !(raw_ratio > 0.0)) return;
+        const double ratio = std::clamp(raw_ratio, 0.55, 1.50);
+        if (std::abs(ratio - 1.0) <= 0.03) return;
+        const double warm_scale = std::lerp(1.0, std::clamp(ratio, 0.80, 1.25), 0.12);
+        const double stale_scale = std::lerp(1.0, ratio, 0.65);
+        for (int j = 0; j <= max_depth; ++j) {
+            if (j == updated_idx || !verify_[j].measured) continue;
+            verify_[j].rescale(verify_[j].stale ? stale_scale : warm_scale);
+        }
+    }
     int select(int cap, int catchup_rows, bool explore) const {
         cap = std::clamp(cap, 0, max_depth);
         int best = 0;
@@ -299,7 +415,7 @@ private:
             // and rewind cost so non-monotonic optima are discovered in 1 probe.
             double target_ms = 0;
             if (verify_[k].measured) {
-                target_ms = verify_[k].mean;
+                target_ms = verify_[k].estimate();
                 min_target_ms = std::min(min_target_ms, target_ms);
             } else if (explore && !attempted_[k] && std::isfinite(min_target_ms) && min_target_ms > 0) {
                 target_ms = min_target_ms;
@@ -321,15 +437,23 @@ private:
 
 public:
     // Only numeric device costs survive a request. Acceptance depends on the
-    // new prompt; use the measured shallower conditional rate until checked.
+    // new prompt; mark cached verify latencies stale so the first warm replay
+    // on the new request snaps cleanly and clock shifts rescale stale widths.
     void begin_request(bool predict_widths = false) {
         predict_widths_ = predict_widths;
         acceptance_ = {};
+        bool any_replayed = false;
+        for (int i = 0; i <= max_depth; ++i) {
+            verify_[i].mark_stale();
+            any_replayed = any_replayed || replayed_[i];
+        }
         previous_width_ = 0;
         incumbent_ = -1;
         pending_ = -1;
         pending_force_ = false;
         attempted_.fill(false);
+        refresh_interval_ = any_replayed ? (max_depth + 1) * 2 : (max_depth + 1);
+        refresh_at_ = rounds_ + refresh_interval_;
     }
 
     bool is_probing(int depth) const { return depth >= 0 && pending_ == depth; }
@@ -385,15 +509,19 @@ public:
             incumbent_ = best;
         }
         // Sparse independent probes can discover a second optimum beyond
-        // a latency cliff. Back off as the timing table fills.
+        // a latency cliff or refresh widths poisoned by a cold phase.
         if (rounds_ >= refresh_at_) {
             refresh_at_ = rounds_ + refresh_interval_;
             refresh_interval_ = std::min(refresh_interval_ * 2, max_depth * max_depth);
-            for (int offset = 0; offset <= cap; ++offset) {
-                const int k = (next_probe_ + offset) % (cap + 1);
-                if (k == best || (attempted_[k] && !verify_[k].measured)) continue;
-                next_probe_ = (k + 1) % (cap + 1);
-                return probe(k, /*force_confirm=*/true);
+            // Prefer stale/unmeasured widths (especially interior gaps like M=3) first.
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int offset = 0; offset <= cap; ++offset) {
+                    const int k = (next_probe_ + offset) % (cap + 1);
+                    if (k == best || (attempted_[k] && !verify_[k].measured)) continue;
+                    if (pass == 0 && !verify_[k].needs_reprobe(rounds_, -1.f, 24)) continue;
+                    next_probe_ = (k + 1) % (cap + 1);
+                    return probe(k, /*force_confirm=*/true);
+                }
             }
         }
         return best;
@@ -437,7 +565,7 @@ private:
         }
     };
     std::array<ConditionalRate, max_depth> acceptance_{};
-    std::array<Average, max_depth + 1> verify_{};
+    std::array<SteadyLatencyEstimator, max_depth + 1> verify_{};
     Average draft_;
     Average draft_state_;
     Average catchup_;

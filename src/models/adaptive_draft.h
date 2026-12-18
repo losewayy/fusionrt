@@ -1,9 +1,11 @@
 #pragma once
 
+#include "../core/spec_cost.h"
 #include "draft_provider.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <optional>
 #include <span>
 
@@ -59,21 +61,21 @@ public:
     }
 
     // Time from proposing through the target result, including any overlap.
-    // Ignore first use of each shape (capture), then use the median of up to
-    // three recent observations so an isolated stall does not price a shape.
-    void observe_window(int width, double ms) {
+    // Ignore first use of each shape (capture), then track steady-state latency
+    // via SteadyLatencyEstimator so isolated cold-expert swaps cannot poison a
+    // bucket and warmer L1 phases snap down cleanly on re-probe.
+    void observe_window(int width, double ms, float l1_hit = -1.f) {
         if (!enabled_ || !bucket(width) || !std::isfinite(ms) || ms <= 0) return;
         auto& cost = costs_[width / 2];
         if (!cost.warm) {
             cost.warm = true;
             return;
         }
-        cost.samples[2] = cost.samples[1];
-        cost.samples[1] = cost.samples[0];
-        cost.samples[0] = ms;
+        cost.est.observe(ms, round_, l1_hit);
     }
 
     int proposals(std::span<const DraftToken> path, float l1_hit, bool sampling = false) {
+        ++round_;
         int selected = choose(path, l1_hit);
         if (enabled_ && l1_hit < 1.f && selected >= 3 && bucket(selected + 1)) {
             // A high hit rate makes extra CPU transfers cheap, but does not
@@ -95,6 +97,26 @@ public:
                     if (ms > 0 && useful / ms >= best) {
                         best = useful / ms;
                         timed = i;
+                    }
+                }
+                // If timed pricing picked a narrower bucket than the L1-aware heuristic
+                // because a wider bucket was priced during a colder phase (e.g. initial
+                // topic expert swap), schedule a single bounded re-probe once L1 warms
+                // or the stale measurement ages out.
+                if (timed < selected && round_ >= last_reprobe_round_ + 4) {
+                    for (int i = timed + 2; i <= selected; i += 2) {
+                        if (!bucket(i + 1)) continue;
+                        const size_t idx = static_cast<size_t>((i + 1) / 2);
+                        auto& c = costs_[idx];
+                        if (c.est.measured &&
+                            c.est.needs_reprobe(round_, l1_hit, /*max_age=*/20) &&
+                            round_ >= reprobe_sent_round_[idx] + 16) {
+                            c.est.mark_stale();
+                            reprobe_sent_round_[idx] = round_;
+                            last_reprobe_round_ = round_;
+                            timed = i;
+                            break;
+                        }
                     }
                 }
                 selected = timed;
@@ -142,15 +164,13 @@ private:
 
     struct WindowCost {
         bool warm = false;
-        std::array<double, 3> samples{};
-        double median() const {
-            const auto [a, b, c] = samples;
-            if (!b) return a;
-            if (!c) return (a + b) * 0.5;
-            return std::clamp(a, std::min(b, c), std::max(b, c));
-        }
+        SteadyLatencyEstimator est;
+        double median() const { return est.estimate(); }
     };
     std::array<WindowCost, 5> costs_{};
+    std::array<uint64_t, 5> reprobe_sent_round_{};
+    uint64_t round_ = 0;
+    uint64_t last_reprobe_round_ = 0;
     // A two-row graph normally runs just at the tail and may never see
     // a second use. Bootstrap it from the nearest measured slope, bounding
     // the initial estimate by proportional work. Once replayed, only actual

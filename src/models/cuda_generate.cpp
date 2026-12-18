@@ -917,9 +917,12 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             // Keep adapting to the measured window cost on this path.
             const bool eager_positions = provider && rope_offset != 0;
             if (!round_used_hybrid_sam && window.enabled() && (verify_used_graph || eager_positions) &&
-                proposal_start != std::chrono::steady_clock::time_point{})
+                proposal_start != std::chrono::steady_clock::time_point{}) {
+                const auto& hits = route_counters.counters;
+                const float cur_hot = hits.total ? static_cast<float>(hits.vram) / static_cast<float>(hits.total) : -1.f;
                 window.observe_window(width, std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - proposal_start).count());
+                    std::chrono::steady_clock::now() - proposal_start).count(), cur_hot);
+            }
             // Losing one graph to temporary pressure does not make the other
             // widths unusable, nor does it make longer guesses cheaper.
             if (!verify_used_graph && !eager_positions && AdaptiveDraft::bucket(width)) {
