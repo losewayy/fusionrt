@@ -663,25 +663,45 @@ void execute_ir_graph_cuda(
                         record_splits(launch, quantize_output);
                     } else {
                         if (pos_dev) {
-                            record_gqa("cuda_gqa_verify_decode");
-                            // Verification uses the decode reduction for every row, with weights already projected in batch.
+                            record_gqa(quantize_output ? "cuda_gqa_verify_decode_q8_1" : "cuda_gqa_verify_decode");
+                            // Verification uses the decode reduction across all rows in one L2-shared
+                            // batched launch whenever scratch holds the split partials.
                             const auto mark = ctx.scratch_arena().mark();
-                            for (int i = 0; i < rows; ++i) {
-                                const int length = start_pos + i + 1;
-                                const int visible = L.sliding_window > 0 ? std::min(length, L.sliding_window) : length;
-                                const int splits = cuda_ops::gqa_decode_split_capacity(ctx.cost_hardware(), visible,
-                                    nq, nkv, hd, state.dtype, kMaxDecodeSplits);
-                                auto part_out = cuda_scratch(ctx, {nq, splits, hd});
-                                auto part_ml = cuda_scratch(ctx, {nq, splits, 2});
-                                const auto launch = cuda_ops::gqa_splitk_decode_f32(q_p + static_cast<size_t>(i) * q_stride,
-                                    nullptr, nullptr, quantize_output ? nullptr : attn_out.ptr<float>() + static_cast<size_t>(i) * q_dim,
-                                    part_out.ptr<float>(), part_ml.ptr<float>(), nq, nkv, hd, kv_len_dev + i,
-                                    start_pos + i + 1, cfg.max_context, scale, splits, ctx.stream(), true, state.dtype,
-                                    quantize_output ? attn_out.ptr<BlockQ8_1>() + static_cast<size_t>(i) * (q_dim / 32) : nullptr,
-                                    gate_p ? gate_p + static_cast<size_t>(i) * q_dim : nullptr,
-                                    state, L.sliding_window);
+                            const int max_len = start_pos + rows;
+                            const int max_visible = L.sliding_window > 0 ? std::min(max_len, L.sliding_window) : max_len;
+                            const int batch_splits = cuda_ops::gqa_decode_split_capacity(ctx.cost_hardware(), max_visible,
+                                nq, nkv, hd, state.dtype, kMaxDecodeSplits);
+                            const size_t batch_need = static_cast<size_t>(rows) * nq * batch_splits * (hd + 2) * sizeof(float) + 4096;
+                            if (rows >= 2 && !state.latent &&
+                                ctx.scratch_arena().used() + batch_need <= ctx.scratch_arena().capacity()) {
+                                auto part_out = cuda_scratch(ctx, {rows, nq, batch_splits, hd});
+                                auto part_ml = cuda_scratch(ctx, {rows, nq, batch_splits, 2});
+                                const auto launch = cuda_ops::gqa_splitk_decode_f32(
+                                    q_p, nullptr, nullptr, quantize_output ? nullptr : attn_out.ptr<float>(),
+                                    part_out.ptr<float>(), part_ml.ptr<float>(), nq, nkv, hd, kv_len_dev,
+                                    max_len, cfg.max_context, scale, batch_splits, ctx.stream(), true, state.dtype,
+                                    quantize_output ? attn_out.ptr<BlockQ8_1>() : nullptr, gate_p, state,
+                                    L.sliding_window, {nullptr, rows, q_stride});
                                 record_splits(launch, quantize_output);
                                 ctx.scratch_arena().reset(mark);
+                            } else {
+                                for (int i = 0; i < rows; ++i) {
+                                    const int length = start_pos + i + 1;
+                                    const int visible = L.sliding_window > 0 ? std::min(length, L.sliding_window) : length;
+                                    const int splits = cuda_ops::gqa_decode_split_capacity(ctx.cost_hardware(), visible,
+                                        nq, nkv, hd, state.dtype, kMaxDecodeSplits);
+                                    auto part_out = cuda_scratch(ctx, {nq, splits, hd});
+                                    auto part_ml = cuda_scratch(ctx, {nq, splits, 2});
+                                    const auto launch = cuda_ops::gqa_splitk_decode_f32(q_p + static_cast<size_t>(i) * q_stride,
+                                        nullptr, nullptr, quantize_output ? nullptr : attn_out.ptr<float>() + static_cast<size_t>(i) * q_dim,
+                                        part_out.ptr<float>(), part_ml.ptr<float>(), nq, nkv, hd, kv_len_dev + i,
+                                        start_pos + i + 1, cfg.max_context, scale, splits, ctx.stream(), true, state.dtype,
+                                        quantize_output ? attn_out.ptr<BlockQ8_1>() + static_cast<size_t>(i) * (q_dim / 32) : nullptr,
+                                        gate_p ? gate_p + static_cast<size_t>(i) * q_dim : nullptr,
+                                        state, L.sliding_window);
+                                    record_splits(launch, quantize_output);
+                                    ctx.scratch_arena().reset(mark);
+                                }
                             }
                         } else if ((hd == 64 || hd == 128 || hd == 256 || hd == 512) &&
                                    (state.dtype == DType::F16 || state.dtype == DType::Q8_0 ||

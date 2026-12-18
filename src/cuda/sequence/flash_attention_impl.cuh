@@ -41,21 +41,27 @@ __global__ void k_gqa_splitk_part1(
     float* red_buf = smem;       // [32]
     float* q_sh = red_buf + 32;  // [head_dim]
 
-    int qh = blockIdx.x;
+    const bool shared_verify = Batched && !batch.rows && batch.count > 1;
+    const int row_idx = Batched ? (shared_verify ? (blockIdx.x % batch.count) : blockIdx.z) : 0;
+    const int qh = shared_verify ? (blockIdx.x / batch.count) : blockIdx.x;
     int split_id = blockIdx.y;
     int tid = threadIdx.x;
     int split_count = num_splits;
     int kv_len;
     if constexpr (Batched) {
-        const auto row = batch.rows[blockIdx.z];
-        if (split_id >= row.splits) return;
-        split_count = row.splits;
-        kv_len = row.length;
-        cache.pages = row.pages;
-        q += static_cast<int64_t>(blockIdx.z) * batch.q_stride;
+        if (batch.rows) {
+            const auto row = batch.rows[row_idx];
+            if (split_id >= row.splits) return;
+            split_count = row.splits;
+            kv_len = row.length;
+            cache.pages = row.pages;
+        } else {
+            kv_len = kv_len_dev ? kv_len_dev[row_idx] : (kv_len_host - (batch.count - 1 - row_idx));
+        }
+        q += static_cast<int64_t>(row_idx) * batch.q_stride;
     } else kv_len = kv_len_dev ? *kv_len_dev : kv_len_host;
     if (qh >= num_q_heads) return;
-    const int64_t row = static_cast<int64_t>(Batched ? blockIdx.z : 0) * num_q_heads + qh;
+    const int64_t row = static_cast<int64_t>(row_idx) * num_q_heads + qh;
 
     int group_size = num_q_heads / num_kv_heads;
     int kvh = qh / group_size;
@@ -437,8 +443,14 @@ inline void launch_gqa_splitk_part1_typed(
     const int group = num_q_heads / num_kv_heads;
     if constexpr (!std::is_same_v<Cache, float>) {
         if (grouped_kernel) {
+            const bool shared_verify = !batch.rows && batch.count > 1;
             auto tiled = [&]<int HD, int Warps, int Tile>() {
-                const dim3 grid(num_kv_heads * ((group + Warps - 1) / Warps), num_splits, batch.count);
+                const int head_blocks = num_kv_heads * ((group + Warps - 1) / Warps);
+                // Put verify rows adjacent in blockIdx.x so all M rows of the same
+                // (kv_head, split) execute in one wave and share KV pages in L2.
+                const dim3 grid(shared_verify ? head_blocks * batch.count : head_blocks,
+                                num_splits,
+                                shared_verify ? 1 : batch.count);
                 k_gqa_decode_tiles<HD, Cache, Warps, Tile><<<grid, Warps * 32, 0, stream>>>(
                     q, dst, stats, num_q_heads, num_kv_heads, kv_len_dev, kv_len_host,
                     scale, num_splits, source, sliding_window, batch);
@@ -467,7 +479,10 @@ inline void launch_gqa_splitk_part1_typed(
     if constexpr (kv_block_packed<Cache>) {
         if (!cache.pages) throw std::invalid_argument("Contiguous packed KV requires a tiled GQA head dimension");
     }
-    const dim3 grid(num_q_heads, num_splits, batch.count);
+    const bool shared_verify = Batched && !batch.rows && batch.count > 1;
+    const dim3 grid(shared_verify ? num_q_heads * batch.count : num_q_heads,
+                    num_splits,
+                    shared_verify ? 1 : batch.count);
     const size_t smem_bytes = (32 + static_cast<size_t>(head_dim)) * sizeof(float);
     k_gqa_splitk_part1<Cache, Batched><<<grid, threads, smem_bytes, stream>>>(
         q, static_cast<const Cache*>(k_cache), static_cast<const Cache*>(v_cache), dst, stats,

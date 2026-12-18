@@ -78,8 +78,8 @@ void launch_packed_gemv(const BlockQ8_1* x, const uint8_t* w, float* y, int M, i
             const int kblocks = K / WeightCodec<Type>::kBlockSize;
             const bool aligned2 = reinterpret_cast<uintptr_t>(w) % 2 == 0;
             // On low-bpw IQ formats (IQ2_*), Tensor Core MMA overtakes SIMT DP4A
-            // at M>=4; on higher-bpw IQ3_*, SIMT stays bandwidth-bound up to M=5.
-            constexpr int kMmaMinM = (Type == DType::IQ3_S || Type == DType::IQ3_XXS) ? 6 : 4;
+            // at M>=3; on higher-bpw IQ3_*, SIMT stays bandwidth-bound up to M=5.
+            constexpr int kMmaMinM = (Type == DType::IQ3_S || Type == DType::IQ3_XXS) ? 6 : 3;
             if (M < kMmaMinM) {
                 const int blocks = 1 + (N - 1) / warps;
                 auto run_iq = [&]<int Batch>() {

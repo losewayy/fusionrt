@@ -16,7 +16,7 @@ __global__ void k_gqa_splitk_reduce(
 
     const int64_t head = static_cast<int64_t>(Batched ? blockIdx.y : 0) * num_q_heads + qh;
     const int64_t row = head * num_splits;
-    const int split_count = Batched ? batch.rows[blockIdx.y].splits : num_splits;
+    const int split_count = (Batched && batch.rows) ? batch.rows[blockIdx.y].splits : num_splits;
     float value = attention_merge_splits(partial_out + row * head_dim,
         partial_ml + 2 * row, j, head_dim, split_count);
     if (j >= head_dim) return;
@@ -62,17 +62,22 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
     float scale, int max_splits, cudaStream_t stream, bool fixed_splits, DType kv_dtype,
     BlockQ8_1* q8_out, const float* gate, CudaKvView cache, int sliding_window, CudaPagedDecodeBatch batch)
 {
+    const bool shared_verify = !batch.rows && batch.count >= 2;
     if (batch.rows && (batch.count < 2 || batch.q_stride < int64_t{num_q_heads} * head_dim || !cache.pages ||
         cache.latent || kv_len_dev || (!q8_out && !out) || !partial_out || !partial_ml || max_splits < 1))
         throw std::invalid_argument("Invalid batched paged GQA decode binding");
+    if (shared_verify && (batch.q_stride < int64_t{num_q_heads} * head_dim || cache.latent ||
+        (!q8_out && !out) || !partial_out || !partial_ml || max_splits < 1))
+        throw std::invalid_argument("Invalid batched verify GQA decode binding");
+    const bool is_batched = batch.rows != nullptr || shared_verify;
     const int group = num_q_heads / num_kv_heads;
     const int visible = sliding_window > 0 ? std::min(kv_len_host, sliding_window) : kv_len_host;
     const bool grouped_kernel = gqa_tile_shape(head_dim) && gqa_tile_dtype(kv_dtype);
     const int tile = grouped_kernel ? gqa_decode_tile(group, head_dim, visible, max_splits, kv_dtype, cache) : 1;
-    const int num_splits = batch.rows ? max_splits : gqa_effective_decode_splits(visible, num_kv_heads, max_splits,
+    const int num_splits = is_batched ? max_splits : gqa_effective_decode_splits(visible, num_kv_heads, max_splits,
         fixed_splits || kv_len_dev || q8_out, tile, kv_len_host);
-    if (!batch.rows) batch.count = 1;
-    const bool write_partials = num_splits > 1 || q8_out || batch.rows;
+    if (!is_batched) batch.count = 1;
+    const bool write_partials = num_splits > 1 || q8_out || is_batched;
     const int threads = std::min(1024, std::max(32, ((head_dim + 31) / 32) * 32));
     const KvTileSource source{cache, k_cache, v_cache, int64_t{max_seq} * num_kv_heads * head_dim};
     auto* dst = write_partials ? partial_out : out;
@@ -97,9 +102,9 @@ GqaDecodeLaunch gqa_splitk_decode_f32(
             launch_gqa_splitk_part1_typed<Batched, float>(grouped_kernel, tile, num_splits, threads, q, k_cache, v_cache, dst, stats,
                 num_q_heads, num_kv_heads, head_dim, kv_len_dev, kv_len_host, scale, cache, source, sliding_window, batch, stream);
     };
-    if (batch.rows) dispatch_fp.template operator()<true>();
+    if (is_batched) dispatch_fp.template operator()<true>();
     else dispatch_fp.template operator()<false>();
-    if (batch.rows) {
+    if (is_batched) {
         const dim3 grid(num_q_heads, batch.count);
         if (q8_out) {
             k_gqa_splitk_reduce<true, true><<<grid, threads, 0, stream>>>(

@@ -34,21 +34,27 @@ void k_gqa_decode_tiles(const float* q, float* out, float* partial_ml,
     alignas(16) __shared__ Scalar smem[Async ? 2 : 1][2 * Tile * HD];
     const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
     const int group = nq / nkv, groups_per_head = (group + Warps - 1) / Warps;
-    const int head = blockIdx.x / groups_per_head, split = blockIdx.y;
+    const bool shared_verify = !batch.rows && batch.count > 1;
+    const int row_idx = shared_verify ? (blockIdx.x % batch.count) : blockIdx.z;
+    const int head_block = shared_verify ? (blockIdx.x / batch.count) : blockIdx.x;
+    const int head = head_block / groups_per_head, split = blockIdx.y;
     int split_count = splits;
     int kv_len;
     if (batch.rows) {
-        const auto row = batch.rows[blockIdx.z];
+        const auto row = batch.rows[row_idx];
         if (split >= row.splits) return;
         split_count = row.splits;
         kv_len = row.length;
         source.cache.pages = row.pages;
-        q += static_cast<int64_t>(blockIdx.z) * batch.q_stride;
+        q += static_cast<int64_t>(row_idx) * batch.q_stride;
+    } else if (shared_verify) {
+        kv_len = kv_len_dev ? kv_len_dev[row_idx] : (kv_len_host - (batch.count - 1 - row_idx));
+        q += static_cast<int64_t>(row_idx) * batch.q_stride;
     } else kv_len = kv_len_dev ? *kv_len_dev : kv_len_host;
     const int first = sliding_window > 0 ? max(0, kv_len - sliding_window) : 0;
     const int begin = attention_split_tile<Tile>(first, kv_len, split, split_count);
     const int end = attention_split_tile<Tile>(first, kv_len, split + 1, split_count);
-    const int local_head = (blockIdx.x % groups_per_head) * Warps + warp;
+    const int local_head = (head_block % groups_per_head) * Warps + warp;
     const bool active = local_head < group;
     const int qh = head * group + local_head;
     float2 query[HD / KeyChunk];
@@ -141,7 +147,7 @@ void k_gqa_decode_tiles(const float* q, float* out, float* partial_ml,
         }
     }
     if (active) {
-        const int64_t row = (static_cast<int64_t>(blockIdx.z) * nq + qh) * splits + split;
+        const int64_t row = (static_cast<int64_t>(row_idx) * nq + qh) * splits + split;
         float inv = 1.f;
         if (partial_ml) {
             if (lane == 0) {
