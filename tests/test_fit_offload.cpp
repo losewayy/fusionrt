@@ -494,6 +494,8 @@ void unified_cost_planner_tests() {
                 "Pinned L2 floor must honor larger explicit --ram-reserve-mib");
         require(compute_pin_l2_borrow_cover(5000, 256) == 5000 - 512,
                 "Pinned L2 borrow cover must derive from 2*E rather than hardcoded 1500");
+        require(compute_pin_l2_borrow_cover(5000, 256, 2 * mib, 512 * mib) == 5000 - (512 + 256),
+                "Pinned L2 borrow cover must account for extra single-sweep scratch borrow bytes");
         require(compute_pin_l2_borrow_cover(300, 256) == 0,
                 "Pinned L2 borrow cover must clamp cleanly to 0 for small pools");
     }

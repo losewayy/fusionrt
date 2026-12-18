@@ -59,11 +59,18 @@ inline size_t compute_pin_l2_floor_bytes(int ram_reserve_mib,
 }
 
 // Physical prefill-borrow tail width: double-buffered prefill borrows up to ~2*E
-// slots from the tail of L1, replacing the legacy hardcoded 1500-slot constant.
-inline int compute_pin_l2_borrow_cover(int l1_slots, int num_experts) noexcept {
+// slots for its two cold-expert windows plus any transient single-sweep scratch
+// and aux tail borrowed from the end of L1.
+inline int compute_pin_l2_borrow_cover(int l1_slots, int num_experts,
+                                       size_t unit_bytes = 0,
+                                       size_t extra_borrow_bytes = 0) noexcept {
     if (l1_slots <= 0) return 0;
-    const int cover_width = std::max(0, num_experts) * 2;
-    return std::max(0, l1_slots - cover_width);
+    size_t cover_width = static_cast<size_t>(std::max(0, num_experts)) * 2;
+    if (unit_bytes > 0 && extra_borrow_bytes > 0) {
+        cover_width += (extra_borrow_bytes + unit_bytes - 1) / unit_bytes;
+    }
+    const size_t slots = static_cast<size_t>(l1_slots);
+    return cover_width >= slots ? 0 : static_cast<int>(slots - cover_width);
 }
 
 // Page/sector-aligned reusable scratch buffer for OS-cache-bypassing file I/O.

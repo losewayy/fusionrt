@@ -538,18 +538,23 @@ void CudaSharedExpertPrefill::prefetch_mmap_loop() {
         if (entry.weights && entry.weights->expert_store && entry.weights->global_pool) {
             const auto& pool = *entry.weights->global_pool;
             const int pl = entry.weights->pool_layer_index;
-            bool need_mmap = (entry.streamed_layout == MappedWeightLayout::ModelOptNvfp4) || !pool.pin_l2_active();
-            if (!need_mmap && pl >= 0) {
-                for (int e = 0; e < pool.E; ++e) {
-                    if (entry.host_locations[e] < 0 && !pool.pin_l2_has(pl, e)) {
-                        need_mmap = true;
-                        break;
-                    }
-                }
-            }
-            if (need_mmap) {
+            if (entry.streamed_layout == MappedWeightLayout::ModelOptNvfp4 || !pool.pin_l2_active() || pl < 0) {
                 entry.weights->expert_store->prefetch_cold(
                     {entry.host_locations, static_cast<size_t>(pool.E)});
+            } else {
+                // Only prefetch cold experts missing from pinned L2; never fault
+                // already-pinned experts back into the OS page cache.
+                std::vector<int32_t> unpinned_locs(static_cast<size_t>(pool.E), 0);
+                bool any_unpinned = false;
+                for (int e = 0; e < pool.E; ++e) {
+                    if (entry.host_locations[e] < 0 && !pool.pin_l2_has(pl, e)) {
+                        unpinned_locs[static_cast<size_t>(e)] = entry.host_locations[e];
+                        any_unpinned = true;
+                    }
+                }
+                if (any_unpinned) {
+                    entry.weights->expert_store->prefetch_cold(unpinned_locs);
+                }
             }
         }
     }
@@ -793,11 +798,31 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
     if (job >= windows_.size()) FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(stream, window.used.get(), 0));
 
     const int pl = layer.pool_layer_index;
+    static const bool pprof = []() {
+        const char* e = std::getenv("FUSIONRT_PREFILL_PROFILE");
+        return e && e[0] == '1';
+    }();
+    const auto t_up0 = pprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    size_t l2_experts = 0;
+    size_t l2_calls = 0;
+    size_t l2_bytes = 0;
     std::vector<ExpertUpload> uploads;
     const bool native = entry.streamed_layout == MappedWeightLayout::ModelOptNvfp4;
     uploads.reserve(static_cast<size_t>(pool.E) * stride.size() * (native ? 2 : 1));
     for (size_t p = 0; p < stride.size(); ++p) {
         if (!stride[p]) continue;
+        uint8_t* run_dst = nullptr;
+        const uint8_t* run_src = nullptr;
+        size_t run_bytes = 0;
+        auto flush_l2 = [&]() {
+            if (!run_bytes) return;
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(run_dst, run_src, run_bytes, cudaMemcpyHostToDevice, stream));
+            ++l2_calls;
+            l2_bytes += run_bytes;
+            run_dst = nullptr;
+            run_src = nullptr;
+            run_bytes = 0;
+        };
         for (int e = 0; e < pool.E; ++e) {
             if (!selected.empty() && !selected[e]) continue;
             const int slot = entry.host_locations[e];
@@ -805,7 +830,15 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
             uint8_t* dst = window.planes[p] + static_cast<size_t>(~slot) * stride[p];
             if (!native && pl >= 0) {
                 if (const uint8_t* src = pool.pin_l2_ptr(pl, e, p)) {
-                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, src, stride[p], cudaMemcpyHostToDevice, stream));
+                    ++l2_experts;
+                    if (run_bytes && dst == run_dst + run_bytes && src == run_src + run_bytes) {
+                        run_bytes += stride[p];
+                    } else {
+                        flush_l2();
+                        run_dst = dst;
+                        run_src = src;
+                        run_bytes = stride[p];
+                    }
                     continue;
                 }
             }
@@ -821,6 +854,7 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
                 uploads.push_back({dst, layer.expert_store->expert(p, e)});
             }
         }
+        flush_l2();
     }
     if (!uploads.empty()) {
         pool.readonly_cache->upload(uploads, stream, ExpertUploadPhase::Prefill);
@@ -830,6 +864,12 @@ void CudaSharedExpertPrefill::upload_layer(size_t job, std::span<const uint8_t> 
     const auto status = cudaEventQuery(window.ready.get());
     if (status == cudaErrorNotReady) (void)cudaGetLastError();
     else FUSIONRT_CUDA_CHECK(status);
+    if (pprof && (job == 0 || job == layers_.size() / 2 || job + 1 == layers_.size())) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_up0).count();
+        std::fprintf(stderr, "[PP_UPLOAD job=%zu] l2_planes=%zu l2_calls=%zu l2_mib=%.1f fallback_planes=%zu host_ms=%.2f\n",
+                     job, l2_experts, l2_calls, static_cast<double>(l2_bytes) / (1024.0 * 1024.0),
+                     uploads.size(), ms);
+    }
 }
 
 int CudaSharedExpertPrefill::retained_slots(const CudaMoePool& pool) const {
