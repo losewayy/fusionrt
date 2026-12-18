@@ -9,9 +9,14 @@ namespace {
 template <typename T>
 __device__ void rotate_pair(const float* x, T* y, int pair, int pos,
                             const float* frequencies, float amplitude) {
+    const int i = 2 * pair;
+    if (!frequencies) {
+        y[i] = static_cast<T>(x[i] * amplitude);
+        y[i + 1] = static_cast<T>(x[i + 1] * amplitude);
+        return;
+    }
     float s, c;
     sincosf(pos * frequencies[pair], &s, &c);
-    const int i = 2 * pair;
     y[i] = static_cast<T>((x[i] * c - x[i + 1] * s) * amplitude);
     y[i + 1] = static_cast<T>((x[i] * s + x[i + 1] * c) * amplitude);
 }

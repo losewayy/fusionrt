@@ -191,7 +191,7 @@ void MiniGraph::validate() const {
             const int64_t k = int64_t{r.key_heads} * r.key_dim;
             const int64_t v = int64_t{r.value_heads} * r.value_dim;
             require(k <= INT_MAX && v == node.output_cols && fits(0, 2 * k + v) &&
-                    fits(1, v) && (preview || (fits(2, r.value_heads) && fits(3, r.value_heads))));
+                    fits(1, v) && (preview || (fits(2, r.channel_decay ? v : r.value_heads) && fits(3, r.value_heads))));
             break;
         }
         case OpKind::MOE_FFN_BLOCK:

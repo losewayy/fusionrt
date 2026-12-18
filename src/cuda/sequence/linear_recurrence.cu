@@ -1,4 +1,5 @@
 #include "../cuda_common.cuh"
+#include "fusionrt/cuda_ext_kernels.h"
 #include "../../core/gdn_shape.h"
 #include "../epilogue/q8_1_store.cuh"
 #include "gdn_output.h"
@@ -1257,6 +1258,129 @@ int fused_gated_deltanet_prefill_f32(
         conv_w, conv_bias, A_log, dt_bias, norm_w, conv_state, ssm_state, {out}, M,
         num_k_heads, num_v_heads, dk, dv, eps, q_scale, stream, scratch, scratch_floats,
         tiled_value_heads, conv_kernel, sm_count, bf16_state, sigmoid_output_gate);
+}
+
+namespace {
+
+template <bool BF16>
+__global__ void k_kda_forward(
+    const float* __restrict__ qkv_proj, int qkv_stride,
+    const float* __restrict__ z, int z_stride,
+    const float* __restrict__ a, int a_stride,
+    const float* __restrict__ b, int b_stride,
+    const float* __restrict__ conv_w, const float* __restrict__ conv_bias,
+    const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+    const float* __restrict__ norm_w,
+    float* __restrict__ conv_state, float* __restrict__ ssm_state, float* __restrict__ out,
+    int rows, int num_heads, int D, float eps)
+{
+    extern __shared__ float smem[];
+    float* red = smem;            // [32]
+    float* q_sh = red + 32;       // [D]
+    float* k_sh = q_sh + D;       // [D]
+    float* v_sh = k_sh + D;       // [D]
+    float* g_sh = v_sh + D;       // [D]
+
+    const int h = blockIdx.x;
+    if (h >= num_heads) return;
+    const int tid = threadIdx.x;
+    const int qkv_h_dim = num_heads * D;
+    const float q_scale = rsqrtf(static_cast<float>(D));
+    const float decay_rate = expf(A_log[h]);
+    const int64_t s_base = static_cast<int64_t>(h) * D * D;
+
+    auto conv_silu_step = [&](const float* row_qkv, int ch) -> float {
+        float* cs = conv_state + static_cast<size_t>(ch) * 3;
+        const float* cw = conv_w + static_cast<size_t>(ch) * 4;
+        const float cur = row_qkv[ch];
+        float acc = cs[0] * cw[0] + cs[1] * cw[1] + cs[2] * cw[2] + cur * cw[3];
+        if (conv_bias) acc += conv_bias[ch];
+        cs[0] = cs[1];
+        cs[1] = cs[2];
+        cs[2] = cur;
+        return silu_f(acc);
+    };
+
+    for (int t = 0; t < rows; ++t) {
+        const float* row_qkv = qkv_proj + static_cast<size_t>(t) * qkv_stride;
+        const float* row_z = z + static_cast<size_t>(t) * z_stride;
+        const float* row_a = a + static_cast<size_t>(t) * a_stride;
+        const float* row_b = b + static_cast<size_t>(t) * b_stride;
+        float* row_out = out + static_cast<size_t>(t) * qkv_h_dim;
+
+        float q_sq = 0.0f, k_sq = 0.0f;
+        for (int i = tid; i < D; i += blockDim.x) {
+            const float qv = conv_silu_step(row_qkv, h * D + i);
+            const float kv = conv_silu_step(row_qkv, qkv_h_dim + h * D + i);
+            const float vv = conv_silu_step(row_qkv, 2 * qkv_h_dim + h * D + i);
+            q_sh[i] = qv;
+            k_sh[i] = kv;
+            v_sh[i] = vv;
+            q_sq += qv * qv;
+            k_sq += kv * kv;
+            g_sh[i] = expf(-decay_rate * softplus_f(row_a[h * D + i] + dt_bias[h * D + i]));
+        }
+        const float q_inv = rsqrtf(block_reduce_sum(q_sq, red) + 1e-6f) * q_scale;
+        __syncthreads();
+        const float k_inv = rsqrtf(block_reduce_sum(k_sq, red) + 1e-6f);
+        for (int i = tid; i < D; i += blockDim.x) {
+            q_sh[i] *= q_inv;
+            k_sh[i] *= k_inv;
+        }
+        __syncthreads();
+
+        const float beta = 1.0f / (1.0f + expf(-row_b[h]));
+        float y_sq = 0.0f;
+        for (int j = tid; j < D; j += blockDim.x) {
+            float kv_mem = 0.0f;
+            for (int i = 0; i < D; ++i) {
+                const float s_val = gdn_state_load(ssm_state, s_base + static_cast<int64_t>(i) * D + j, BF16) * g_sh[i];
+                kv_mem = fmaf(s_val, k_sh[i], kv_mem);
+            }
+            const float delta = (v_sh[j] - kv_mem) * beta;
+            float y_j = 0.0f;
+            for (int i = 0; i < D; ++i) {
+                const float s_val = gdn_state_load(ssm_state, s_base + static_cast<int64_t>(i) * D + j, BF16) * g_sh[i];
+                const float s_new = fmaf(k_sh[i], delta, s_val);
+                gdn_state_store(ssm_state, s_base + static_cast<int64_t>(i) * D + j, s_new, BF16);
+                y_j = fmaf(s_new, q_sh[i], y_j);
+            }
+            v_sh[j] = y_j;
+            y_sq += y_j * y_j;
+        }
+        const float y_inv = rsqrtf(block_reduce_sum(y_sq, red) / static_cast<float>(D) + eps);
+        __syncthreads();
+        for (int j = tid; j < D; j += blockDim.x) {
+            const float z_val = row_z[h * D + j];
+            row_out[h * D + j] = (v_sh[j] * y_inv * norm_w[j]) * (1.0f / (1.0f + expf(-z_val)));
+        }
+        __syncthreads();
+    }
+}
+
+}  // namespace
+
+void kda_forward_f32(const float* qkv_proj, int qkv_stride,
+                     const float* z, int z_stride,
+                     const float* a, int a_stride,
+                     const float* b, int b_stride,
+                     const float* conv_w, const float* conv_bias,
+                     const float* A_log, const float* dt_bias, const float* norm_w,
+                     float* conv_state, float* ssm_state, float* out,
+                     int rows, int num_heads, int head_dim, float eps, bool bf16_state, cudaStream_t stream) {
+    const int threads = std::min(256, std::max(32, ((head_dim + 31) / 32) * 32));
+    const size_t smem = (32 + 4 * static_cast<size_t>(head_dim)) * sizeof(float);
+    if (bf16_state) {
+        k_kda_forward<true><<<num_heads, threads, smem, stream>>>(
+            qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride,
+            conv_w, conv_bias, A_log, dt_bias, norm_w, conv_state, ssm_state, out,
+            rows, num_heads, head_dim, eps);
+    } else {
+        k_kda_forward<false><<<num_heads, threads, smem, stream>>>(
+            qkv_proj, qkv_stride, z, z_stride, a, a_stride, b, b_stride,
+            conv_w, conv_bias, A_log, dt_bias, norm_w, conv_state, ssm_state, out,
+            rows, num_heads, head_dim, eps);
+    }
 }
 
 }  // namespace fusionrt::cuda_ops

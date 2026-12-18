@@ -237,6 +237,14 @@ int append_recurrent(MiniGraph& graph, int input, int index, const CudaGatedDelt
     if (preview) {
         node.inputs = projections<2>(graph, normalized, {&layer.qkv_proj, &layer.z_proj},
                                       layer.projection_packs, {prefix + "qkvz", prefix + "z"});
+    } else if (layer.z_a_proj.data || layer.a_a_proj.data) {
+        const int qkv = linear(graph, normalized, layer.qkv_proj, prefix + "qkv");
+        const int z_in = layer.z_a_proj.data ? linear(graph, normalized, layer.z_a_proj, prefix + "z_a") : normalized;
+        const int z = linear(graph, z_in, layer.z_proj, prefix + "z");
+        const int a_in = layer.a_a_proj.data ? linear(graph, normalized, layer.a_a_proj, prefix + "a_a") : normalized;
+        const int a = linear(graph, a_in, layer.a_proj, prefix + "a");
+        const int b = linear(graph, normalized, layer.b_proj, prefix + "b");
+        node.inputs = {qkv, z, a, b};
     } else {
         node.inputs = projections<4>(graph, normalized, {&layer.qkv_proj, &layer.z_proj, &layer.a_proj, &layer.b_proj},
                                       layer.projection_packs, {prefix + "qkvzab", prefix + "z", prefix + "a", prefix + "b"});
@@ -244,7 +252,8 @@ int append_recurrent(MiniGraph& graph, int input, int index, const CudaGatedDelt
     node.out = output;
     node.output_cols = output_cols;
     node.layer_index = index;
-    node.recurrent = {cfg.num_k_heads, cfg.num_v_heads, cfg.head_k_dim, cfg.head_v_dim, cfg.tiled_value_heads};
+    node.recurrent = {cfg.num_k_heads, cfg.num_v_heads, cfg.head_k_dim, cfg.head_v_dim,
+                      cfg.tiled_value_heads, cfg.channel_decay};
     node.norm_eps = cfg.rms_norm_eps;
     node.tag = prefix + "gdn";
     graph.add_node(std::move(node));

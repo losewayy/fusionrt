@@ -74,6 +74,7 @@ struct GatedDeltaNetConfig {
     DType weight_dtype = DType::F32;
     bool tiled_value_heads = false;
     bool sigmoid_output_gate = false;
+    bool channel_decay = false;
 };
 
 struct MoEConfig {
@@ -401,8 +402,10 @@ struct CudaGatedDeltaNetLayer {
     int moe_index = -1;
     Tensor attn_norm_w;     // [hidden]
     Tensor qkv_proj;        // [conv_dim, hidden]
-    Tensor z_proj;          // [nv*dv, hidden]
-    Tensor a_proj;          // [nv, hidden]
+    Tensor z_a_proj;        // [dv, hidden] (optional low-rank KDA gate)
+    Tensor z_proj;          // [nv*dv, hidden or dv]
+    Tensor a_a_proj;        // [dk, hidden] (optional low-rank KDA forget gate)
+    Tensor a_proj;          // [nv or nv*dk, hidden or dk]
     Tensor b_proj;          // [nv, hidden]
     std::array<Tensor, 4> projection_packs;
     Tensor conv_w;          // [conv_dim, 4]

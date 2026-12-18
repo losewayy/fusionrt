@@ -79,7 +79,7 @@ struct LoadedFfnWeights {
 };
 
 struct LoadedGdnWeights {
-    HostTensor z_proj, a_proj, b_proj, conv_w, conv_bias, A_log, dt_bias, gdn_norm_w;
+    HostTensor z_a_proj, z_proj, a_a_proj, a_proj, b_proj, conv_w, conv_bias, A_log, dt_bias, gdn_norm_w;
     GdnPreviewWeights<HostTensor> preview;
 };
 

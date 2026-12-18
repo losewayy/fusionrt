@@ -1128,7 +1128,14 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             CudaGatedDeltaNetLayer L;
             L.cfg = cfg_out.gdn;
             if (!lr.attn_norm.bytes().empty()) L.attn_norm_w = upload_cuda_weight(ctx, arena, lr.attn_norm);
-            if (cfg_out.block_diffusion.block_size) {
+            if (!lr.z_a_proj.bytes().empty() || !lr.a_a_proj.bytes().empty()) {
+                L.qkv_proj = matrix(lr.qkv_proj);
+                if (!lr.z_a_proj.bytes().empty()) L.z_a_proj = matrix(lr.z_a_proj);
+                L.z_proj = matrix(lr.z_proj);
+                if (!lr.a_a_proj.bytes().empty()) L.a_a_proj = matrix(lr.a_a_proj);
+                L.a_proj = matrix(lr.a_proj);
+                L.b_proj = matrix(lr.b_proj);
+            } else if (cfg_out.block_diffusion.block_size) {
                 // Preview needs QKV and Z without materializing the causal decay projections.
                 std::array<Tensor, 2> qkv_z, ab;
                 upload_projections(ctx, arena, {&lr.qkv_proj, &lr.z_proj}, {&L.qkv_proj, &L.z_proj}, qkv_z, pack_native);

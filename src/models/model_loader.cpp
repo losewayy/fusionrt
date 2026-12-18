@@ -56,11 +56,24 @@ static void validate_gdn_layer(const LoadedLayerRaw& layer, int64_t taps, const 
     else check("conv_w", layer.conv_w, {channels, taps});
     check("conv_bias", layer.conv_bias, {channels});
     check("A_log", layer.A_log, {heads});
-    check("dt_bias", layer.dt_bias, {heads});
+    check("dt_bias", layer.dt_bias, {cfg.channel_decay ? value_width : heads});
     check("gdn_norm_w", layer.gdn_norm_w, {cfg.head_v_dim});
     check("qkv_proj", layer.qkv_proj, {channels, hidden});
-    check("z_proj", layer.z_proj, {value_width, hidden});
-    check("a_proj", layer.a_proj, {heads, hidden});
+    if (!layer.z_a_proj.bytes().empty()) {
+        const int64_t z_rank = layer.z_a_proj.desc.shape[0];
+        check("z_a_proj", layer.z_a_proj, {z_rank, hidden});
+        check("z_proj", layer.z_proj, {value_width, z_rank});
+    } else {
+        check("z_proj", layer.z_proj, {value_width, hidden});
+    }
+    const int64_t a_rows = cfg.channel_decay ? value_width : heads;
+    if (!layer.a_a_proj.bytes().empty()) {
+        const int64_t a_rank = layer.a_a_proj.desc.shape[0];
+        check("a_a_proj", layer.a_a_proj, {a_rank, hidden});
+        check("a_proj", layer.a_proj, {a_rows, a_rank});
+    } else {
+        check("a_proj", layer.a_proj, {a_rows, hidden});
+    }
     check("b_proj", layer.b_proj, {heads, hidden});
     check("o_proj", layer.o_proj, {hidden, value_width});
     if (!allow_missing_norms) {
@@ -2174,7 +2187,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         q4.residual_streams = static_cast<int>(hc);
         q4.hc_low_rank = static_cast<int>(hc_lr);
 
-        int ctx_len = get_int("max_position_embeddings", 4096);
+        int ctx_len = get_int("max_position_embeddings", get_int("model_max_length", 4096));
         if (ctx_len <= 0) throw std::runtime_error("Invalid config.json context length");
         if (max_seq_override > 0) ctx_len = max_seq_override;
         else ctx_len = std::min(ctx_len, 4096);
@@ -2607,7 +2620,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         return false;
     }
 
-    int ctx_len = get_int("max_position_embeddings", 4096);
+    int ctx_len = get_int("max_position_embeddings", get_int("model_max_length", 4096));
     if (ctx_len <= 0) throw std::runtime_error("Invalid config.json context length");
     if (max_seq_override > 0) ctx_len = max_seq_override;
     else ctx_len = std::min(ctx_len, 4096);
@@ -2696,19 +2709,21 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         const double score_s = yarn ? (yarn_mscale(factor, mscale) / yarn_mscale(factor, mscale_all)) : 1.0;
         mla.rope_amplitude = 1.0f;
         mla.attention_scale = static_cast<float>(score_s * score_s / std::sqrt(static_cast<double>(hd)));
-        auto frequencies = HostTensor::create({mla.rope_dims / 2}, DType::F32);
-        auto correction = [&](double beta) {
-            return mla.rope_dims * std::log(original / (2.0 * std::numbers::pi * beta)) /
-                   (2.0 * std::log(static_cast<double>(out.cfg.dense.rope_theta)));
-        };
-        const double low = yarn ? std::max(0.0, std::floor(correction(beta_fast))) : 0.0;
-        const double high = yarn ? std::min(static_cast<double>(mla.rope_dims - 1), std::ceil(correction(beta_slow))) : 0.0;
-        for (int ri = 0; ri < mla.rope_dims / 2; ++ri) {
-            const double extrap = yarn ? (1.0 - std::clamp((ri - low) / std::max(high - low, 0.001), 0.0, 1.0)) : 0.0;
-            const double freq = std::pow(static_cast<double>(out.cfg.dense.rope_theta), -2.0 * ri / mla.rope_dims);
-            frequencies.data<float>()[ri] = static_cast<float>(freq * (extrap + (1.0 - extrap) / factor));
+        if (norm_arch != "kimi_linear") {
+            auto frequencies = HostTensor::create({mla.rope_dims / 2}, DType::F32);
+            auto correction = [&](double beta) {
+                return mla.rope_dims * std::log(original / (2.0 * std::numbers::pi * beta)) /
+                       (2.0 * std::log(static_cast<double>(out.cfg.dense.rope_theta)));
+            };
+            const double low = yarn ? std::max(0.0, std::floor(correction(beta_fast))) : 0.0;
+            const double high = yarn ? std::min(static_cast<double>(mla.rope_dims - 1), std::ceil(correction(beta_slow))) : 0.0;
+            for (int ri = 0; ri < mla.rope_dims / 2; ++ri) {
+                const double extrap = yarn ? (1.0 - std::clamp((ri - low) / std::max(high - low, 0.001), 0.0, 1.0)) : 0.0;
+                const double freq = std::pow(static_cast<double>(out.cfg.dense.rope_theta), -2.0 * ri / mla.rope_dims);
+                frequencies.data<float>()[ri] = static_cast<float>(freq * (extrap + (1.0 - extrap) / factor));
+            }
+            out.rope_factors = std::move(frequencies);
         }
-        out.rope_factors = std::move(frequencies);
     } else {
         std::string rtype = obj_string(rope_cfg_src, "rope_type", obj_string(rope_cfg_src, "type", "default"));
         if (rtype != "default" && rtype != "none" && rtype != "mrope") {
@@ -2728,17 +2743,19 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     out.cfg.gdn.intermediate_size = inter;
     out.cfg.gdn.rms_norm_eps = out.cfg.dense.rms_norm_eps;
     out.cfg.gdn.tiled_value_heads = false;  // HF Safetensors stores grouped value heads [kh * ratio + r].
-    out.cfg.gdn.num_k_heads = get_int("linear_num_key_heads", nkv);
-    out.cfg.gdn.num_v_heads = get_int("linear_num_value_heads", nq);
-    out.cfg.gdn.head_k_dim = get_int("linear_key_head_dim", hd);
-    out.cfg.gdn.head_v_dim = get_int("linear_value_head_dim", hd);
+    out.cfg.gdn.channel_decay = (norm_arch == "kimi_linear");
+    out.cfg.gdn.sigmoid_output_gate = (norm_arch == "kimi_linear");
+    out.cfg.gdn.num_k_heads = get_int("linear_num_key_heads", get_int("linear_num_heads", nkv));
+    out.cfg.gdn.num_v_heads = get_int("linear_num_value_heads", get_int("linear_num_heads", nq));
+    out.cfg.gdn.head_k_dim = get_int("linear_key_head_dim", get_int("linear_head_dim", hd));
+    out.cfg.gdn.head_v_dim = get_int("linear_value_head_dim", get_int("linear_head_dim", hd));
     out.cfg.gdn.conv_kernel_size = get_int("linear_conv_kernel_dim", 4);
 
     out.cfg.moe.hidden_size = H;
     out.cfg.moe.intermediate_size = get_int("moe_intermediate_size", inter);
     out.cfg.moe.num_experts = get_int("num_experts", get_int("num_local_experts",
         get_int("n_routed_experts", get_int("moe_num_experts", 0))));
-    out.cfg.moe.top_k = get_int("num_experts_per_tok", get_int("moe_k", 2));
+    out.cfg.moe.top_k = get_int("num_experts_per_tok", get_int("num_experts_per_token", get_int("moe_k", 2)));
     if (const auto* ntp = lookup_value("norm_topk_prob"); ntp && !ntp->is_bool())
         throw std::runtime_error("Invalid Safetensors norm_topk_prob");
     const bool default_norm_topk = (norm_arch == "mixtral" || norm_arch == "qwen35moe" ||
@@ -2746,13 +2763,13 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                                     norm_arch == "glm4_moe_lite" || norm_arch == "minimax_m2" ||
                                     norm_arch == "ernie4_5_moe" || norm_arch == "gpt_oss" ||
                                     norm_arch == "mimo_v2_flash" || norm_arch == "deepseek_v32" ||
-                                    norm_arch == "glm_moe_dsa");
-    out.cfg.moe.norm_topk_prob = get_bool("norm_topk_prob", default_norm_topk);
+                                    norm_arch == "glm_moe_dsa" || norm_arch == "kimi_linear");
+    out.cfg.moe.norm_topk_prob = get_bool("norm_topk_prob", get_bool("moe_renormalize", default_norm_topk));
     if (const auto* sf_val = lookup_value("scoring_func"); sf_val && sf_val->is_string()) {
         out.cfg.moe.sigmoid_router = sf_val->as_string() == "sigmoid";
     } else if (norm_arch == "glm4_moe" || norm_arch == "glm4_moe_lite" || norm_arch == "minimax_m2" ||
                norm_arch == "mimo_v2_flash" || norm_arch == "llama4" ||
-               norm_arch == "deepseek_v32" || norm_arch == "glm_moe_dsa") {
+               norm_arch == "deepseek_v32" || norm_arch == "glm_moe_dsa" || norm_arch == "kimi_linear") {
         out.cfg.moe.sigmoid_router = true;
     }
     if (norm_arch == "llama4") {
@@ -2768,7 +2785,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     }
     const float rsf = get_flt("routed_scaling_factor", get_flt("expert_weights_scale", 1.0f));
     out.cfg.moe.expert_weights_scale = (std::isfinite(rsf) && rsf > 0.0f) ? rsf : 1.0f;
-    if (const int ng = get_int("n_group", 0); ng > 1) {
+    if (const int ng = get_int("n_group", get_int("num_expert_group", 0)); ng > 1) {
         out.cfg.moe.expert_groups = ng;
         out.cfg.moe.expert_groups_used = get_int("topk_group", ng);
     }
@@ -2815,7 +2832,8 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         if (layer_is_swa && swa_partial_rotary != out.cfg.dense.partial_rotary_factor)
             L.rotary_dims = static_cast<int>(layer_hd * swa_partial_rotary) & ~1;
 
-        const bool recurrent = sf.find_tensor(pfx + "linear_attn.conv1d.weight") != nullptr;
+        const bool kda_recurrent = sf.find_tensor(pfx + "self_attn.forget_gate.A_log") != nullptr;
+        const bool recurrent = kda_recurrent || sf.find_tensor(pfx + "linear_attn.conv1d.weight") != nullptr;
         const bool layer_mla = sf.find_tensor(pfx + "self_attn.kv_a_proj_with_mqa.weight") != nullptr;
         const bool pure_post_norm = !sf.find_tensor(pfx + "input_layernorm.weight") &&
                                     !sf.find_tensor(pfx + "pre_feedforward_layernorm.weight") &&
@@ -2856,7 +2874,31 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         if (recurrent) {
             L.kind = 1;
             saw_gdn = true;
-            if (has_weight(pfx + "linear_attn.in_proj_qkvz.weight") && has_weight(pfx + "linear_attn.in_proj_ba.weight")) {
+            if (kda_recurrent) {
+                const int kh = out.cfg.gdn.num_v_heads;
+                const int kd = out.cfg.gdn.head_k_dim;
+                const int qkv_h = kh * kd;
+                L.qkv_proj = concat_rows_same_dtype({
+                    req(pfx + "self_attn.q_proj.weight", {qkv_h, H}),
+                    req(pfx + "self_attn.k_proj.weight", {qkv_h, H}),
+                    req(pfx + "self_attn.v_proj.weight", {qkv_h, H})});
+                L.conv_w = to_f32_host(req(pfx + "self_attn.conv1d.weight"));
+                L.conv_bias = sf.find_tensor(pfx + "self_attn.conv1d.bias")
+                    ? to_f32_host(sf.view_tensor(pfx + "self_attn.conv1d.bias"))
+                    : make_zeros_f32({L.conv_w.desc.shape[0]});
+                auto alog = to_f32_host(req(pfx + "self_attn.forget_gate.A_log"));
+                if (alog.desc.numel() != kh) throw std::runtime_error("Invalid KDA A_log shape: " + pfx);
+                alog.desc = alog.desc.view({kh});
+                L.A_log = std::move(alog);
+                L.dt_bias = to_f32_host(req(pfx + "self_attn.forget_gate.dt_bias", {qkv_h}));
+                L.a_a_proj = req(pfx + "self_attn.forget_gate.f_a_proj.weight", {kd, H});
+                L.a_proj = req(pfx + "self_attn.forget_gate.f_b_proj.weight", {qkv_h, kd});
+                L.b_proj = req(pfx + "self_attn.b_proj.weight", {kh, H});
+                L.z_a_proj = req(pfx + "self_attn.g_a_proj.weight", {kd, H});
+                L.z_proj = req(pfx + "self_attn.g_b_proj.weight", {qkv_h, kd});
+                L.gdn_norm_w = to_f32_host(req(pfx + "self_attn.o_norm.weight", {kd}));
+                L.o_proj = req(pfx + "self_attn.o_proj.weight", {H, qkv_h});
+            } else if (has_weight(pfx + "linear_attn.in_proj_qkvz.weight") && has_weight(pfx + "linear_attn.in_proj_ba.weight")) {
                 // Qwen3-Next packs [Q, K, V, Z] per key-head group in in_proj_qkvz and [b, a] in in_proj_ba.
                 const int nk = out.cfg.gdn.num_k_heads;
                 const int nv = out.cfg.gdn.num_v_heads;
@@ -2895,14 +2937,16 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
                 L.a_proj = req(pfx + "linear_attn.in_proj_a.weight");
                 L.b_proj = req(pfx + "linear_attn.in_proj_b.weight");
             }
-            L.conv_w = to_f32_host(req(pfx + "linear_attn.conv1d.weight"));
-            L.conv_bias = sf.find_tensor(pfx + "linear_attn.conv1d.bias")
-                ? to_f32_host(sf.view_tensor(pfx + "linear_attn.conv1d.bias"))
-                : make_zeros_f32({L.conv_w.desc.shape[0]});
-            L.A_log = to_f32_host(req(pfx + "linear_attn.A_log"));
-            L.dt_bias = to_f32_host(req(pfx + "linear_attn.dt_bias"));
-            L.gdn_norm_w = to_f32_host(req(pfx + "linear_attn.norm.weight"));
-            L.o_proj = req(pfx + "linear_attn.out_proj.weight");
+            if (!kda_recurrent) {
+                L.conv_w = to_f32_host(req(pfx + "linear_attn.conv1d.weight"));
+                L.conv_bias = sf.find_tensor(pfx + "linear_attn.conv1d.bias")
+                    ? to_f32_host(sf.view_tensor(pfx + "linear_attn.conv1d.bias"))
+                    : make_zeros_f32({L.conv_w.desc.shape[0]});
+                L.A_log = to_f32_host(req(pfx + "linear_attn.A_log"));
+                L.dt_bias = to_f32_host(req(pfx + "linear_attn.dt_bias"));
+                L.gdn_norm_w = to_f32_host(req(pfx + "linear_attn.norm.weight"));
+                L.o_proj = req(pfx + "linear_attn.out_proj.weight");
+            }
         } else if (layer_mla) {
             L.kind = 0;
             const int nope = hd - mla.rope_dims;

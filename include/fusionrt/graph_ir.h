@@ -80,6 +80,7 @@ struct RecurrentParams {
     int key_dim = 0;
     int value_dim = 0;
     bool tiled_value_heads = false;
+    bool channel_decay = false;
 };
 
 struct IRNode {

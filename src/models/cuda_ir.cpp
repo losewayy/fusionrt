@@ -858,7 +858,7 @@ void execute_ir_graph_cuda(
                         next->inputs[0] == node.out && last_use[node.out] == ni + 1 &&
                         (decode_gemv(next->weight->dtype) ||
                          (ctx.info().sm_major >= 8 && supports_ir_q8_1_weight(next->weight)));
-                    const bool quantize_gdn = !(replay && rows > 1) && use_fused &&
+                    const bool quantize_gdn = !cfg.channel_decay && !(replay && rows > 1) && use_fused &&
                         ((rows == 1 && dv >= 64 && (dk == 64 || dk == 128)) ||
                          (rows >= ctx.mmq_crossover_m() && supports_cuda_mmq_prefill(next ? next->weight->dtype : DType::F32))) &&
                         cuda_ops::gdn_can_pack_output(rows, dk, dv, bf16_state) && next_q8;
@@ -867,7 +867,17 @@ void execute_ir_graph_cuda(
                         non_carry_busy_until = std::max(non_carry_busy_until, last_use[node.out]);
                     }
                     Tensor& gdn_out = quantize_gdn ? bufs[node.out] : get_out_buf(node.out, v_dim, rows);
-                    if (replay && rows > 1) {
+                    if (cfg.channel_decay) {
+                        cuda_ops::kda_forward_f32(
+                            qkv_p, g.values[node.inputs[0]].cols,
+                            z_p, g.values[node.inputs[1]].cols,
+                            a_p, g.values[node.inputs[2]].cols,
+                            b_p, g.values[node.inputs[3]].cols,
+                            L.conv_w.ptr<float>(), L.conv_bias.ptr<float>(),
+                            L.A_log.ptr<float>(), L.dt_bias.ptr<float>(), L.norm_w.ptr<float>(),
+                            state.convolution.ptr<float>(), state.recurrence.ptr<float>(),
+                            gdn_out.ptr<float>(), rows, nv, dk, node.norm_eps, bf16_state, ctx.stream());
+                    } else if (replay && rows > 1) {
                         const std::array<int, 4> strides{g.values[node.inputs[0]].cols, g.values[node.inputs[1]].cols,
                             g.values[node.inputs[2]].cols, g.values[node.inputs[3]].cols};
                         // Read-only verify: S0 stays intact; the accepted prefix is folded later.

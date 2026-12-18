@@ -28,5 +28,15 @@ void mla_attention_dsa_f32(const float* q, const float* kv, const float* kv_norm
                            int rows, int heads, int head_dim, int start_pos, const int* pos_dev,
                            float eps, float scale, float rotary_amplitude, cudaStream_t stream);
 
+// Kimi Delta Attention (KDA): channel-gated Gated Delta Net (per-channel decay along head_dim).
+void kda_forward_f32(const float* qkv_proj, int qkv_stride,
+                     const float* z, int z_stride,
+                     const float* a, int a_stride,
+                     const float* b, int b_stride,
+                     const float* conv_w, const float* conv_bias,
+                     const float* A_log, const float* dt_bias, const float* norm_w,
+                     float* conv_state, float* ssm_state, float* out,
+                     int rows, int num_heads, int head_dim, float eps, bool bf16_state, cudaStream_t stream);
+
 }  // namespace fusionrt::cuda_ops
 #endif

@@ -1506,6 +1506,25 @@ def build_glm_moe_dsa() -> dict[str, Any]:
     return {"model": model, "arch": "glm_moe_dsa", "tokens": [2, 8, 15, 24, 31, 6, 20, 12]}
 
 
+def build_kimi_linear() -> dict[str, Any]:
+    H, L, nq, kv_r, nope, rdim, dv, inter, moe_i, E, K, V = 64, 2, 4, 24, 16, 16, 16, 128, 32, 4, 2, 64
+    cfg = tf.KimiLinearConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, moe_intermediate_size=moe_i,
+        num_hidden_layers=L, num_attention_heads=nq, num_key_value_heads=nq,
+        kv_lora_rank=kv_r, q_lora_rank=None, qk_nope_head_dim=nope, qk_rope_head_dim=rdim, v_head_dim=dv,
+        linear_num_heads=4, linear_head_dim=16, linear_conv_kernel_dim=4,
+        num_local_experts=E, num_experts_per_tok=K, n_shared_experts=1,
+        n_group=2, topk_group=1, norm_topk_prob=True, routed_scaling_factor=2.446,
+        layer_types=["linear_attention", "full_attention"],
+        mlp_layer_types=["dense", "sparse"],
+        pad_token_id=0, bos_token_id=1, eos_token_id=2,
+        max_position_embeddings=256, rms_norm_eps=1e-5, tie_word_embeddings=False,
+    )
+    model = tf.KimiLinearForCausalLM(cfg)
+    init_deterministic_weights(model, seed=215)
+    return {"model": model, "arch": "kimi_linear", "tokens": [1, 5, 13, 21, 29, 8, 16, 4]}
+
+
 def discover_vk_icd() -> str | None:
     if os.environ.get("VK_ICD_FILENAMES"):
         return os.environ["VK_ICD_FILENAMES"]
@@ -1562,6 +1581,8 @@ def make_cases() -> list[CaseSpec]:
         # --- 2026 Wave C architectures (DSA Lightning Indexer + MLA) ---
         CaseSpec("deepseek_v32", "tiny", ["st"], "F32", build_deepseek_v32, cuda_backends),
         CaseSpec("glm_moe_dsa", "tiny", ["st"], "F32", build_glm_moe_dsa, cuda_backends),
+        # --- 2026 Wave E architecture (KDA channel-gated linear attention + NoPE MLA + MoE) ---
+        CaseSpec("kimi_linear", "tiny", ["st"], "F32", build_kimi_linear, cuda_backends),
         # --- Real-dimension few-layer cases (head_dim=128, hidden=1024, quant/KV/offload kernels) ---
         CaseSpec(
             "llama_rd_q8_0", "realdim", ["gguf"], "Q8_0",
