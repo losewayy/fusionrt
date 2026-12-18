@@ -790,6 +790,16 @@ inline void test_qwen4exp_ops() {
                 const auto packed = ctx.download(d_out_paged);
                 check(std::memcmp(packed.data<float>(), got_flat.data<float>(), got_f.size() * sizeof(float)) == 0,
                       "QSA transposed MMA differs from flat FP16");
+                // Verify incremental cell packing produces bit-identical output to full repacking.
+                int packed_cells = sp4 / 4;
+                check(cuda_ops::qsa_try_cells(cache, cells, cells + plane_bytes, d_q.ptr<float>(),
+                    d_topk.ptr<int32_t>(), d_out_paged.ptr<float>(), M4, qh4, kvh4, hd4, tk4, sp4,
+                    0.0625f, qh4 * hd4, ctx.stream(), &packed_cells),
+                    "Incremental packed QSA path rejected");
+                check(packed_cells == kvl4 / 4, "Incremental packed_cells did not advance to kvl4 / 4");
+                const auto got_inc = ctx.download(d_out_paged);
+                check(std::memcmp(got_inc.data<float>(), got_flat.data<float>(), got_f.size() * sizeof(float)) == 0,
+                      "Incremental QSA cell packing differs from full packing");
             }
         };
         check_dequant(DType::K4V4, 16, 128);

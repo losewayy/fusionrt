@@ -8,8 +8,8 @@ namespace {
 //   - NVFP4: 4 x FP8 E4M3 sub-block scales (lo/hi for token A, lo/hi for token B) in uint2.y.
 // Expand it only in registers, in the original MMA operand order.
 template <bool Nvfp4>
-__global__ void qsa_pack_cells(CudaKvView cache, uint2* keys, uint2* values) {
-    const int b = blockIdx.x * 4 + threadIdx.x / 32;
+__global__ void qsa_pack_cells(CudaKvView cache, uint2* keys, uint2* values, int cell_begin) {
+    const int b = cell_begin * 16 + blockIdx.x * 4 + threadIdx.x / 32;
     const int cell = b / 16, kvh = (b / 8) & 1, chunk = b & 7;
     const int l = threadIdx.x & 15;
     const bool is_value = (threadIdx.x & 16) != 0;
@@ -319,7 +319,8 @@ qsa_register_attention(const float* __restrict__ q, const uint2* __restrict__ k,
 
 bool qsa_try_cells(CudaKvView cache, void* keys, void* values, const float* q, const int32_t* ids,
                    float* out, int m, int nq, int nkv, int hd, int blocks, int pos,
-                   float scale, int stride, cudaStream_t stream) {
+                   float scale, int stride, cudaStream_t stream,
+                   int* packed_cells) {
     if (!cache.pages || (cache.dtype != DType::K4V4 && cache.dtype != DType::NVFP4) ||
         nq != 16 || nkv != 2 || hd != 256 ||
         m < 64 || pos < 0 || pos > INT_MAX / 4 - m || (pos + m) % 4 || blocks < 8 || blocks > 512 || blocks % 8 ||
@@ -328,16 +329,22 @@ bool qsa_try_cells(CudaKvView cache, void* keys, void* values, const float* q, c
           reinterpret_cast<uintptr_t>(q)) & 15u)) return false;
     auto* k = static_cast<uint2*>(keys);
     auto* v = static_cast<uint2*>(values);
+    const int cell_end = (pos + m) / 4;
+    const int cell_begin = packed_cells ? std::clamp(std::min(*packed_cells, pos / 4), 0, cell_end) : 0;
     auto run = [&]<bool Nvfp4>() {
-        qsa_pack_cells<Nvfp4><<<pos + m, 128, 0, stream>>>(cache, k, v);
+        if (cell_end > cell_begin) {
+            qsa_pack_cells<Nvfp4><<<(cell_end - cell_begin) * 4, 128, 0, stream>>>(cache, k, v, cell_begin);
+        }
         if (m >= 512) {
             qsa_register_attention<2, Nvfp4><<<dim3((m + 1) / 2, 2), 64, 0, stream>>>(
                 q, k, v, ids, out, stride, pos, blocks, scale, m);
         } else {
-            qsa_cell_attention<Nvfp4><<<dim3(m, 2), 64, 0, stream>>>(q, k, v, ids, out, stride, pos, blocks, scale);
+            qsa_cell_attention<Nvfp4><<<dim3(m, 2), 64, 0, stream>>>(
+                q, k, v, ids, out, stride, pos, blocks, scale);
         }
     };
     if (cache.dtype == DType::NVFP4) run.template operator()<true>();
     else run.template operator()<false>();
+    if (packed_cells) *packed_cells = std::max(*packed_cells, cell_end);
     return true;
 }

@@ -553,13 +553,21 @@ void run_qwen4_gdn(CudaContext& ctx, const CudaGatedDeltaNetLayer& L, const Cuda
     });
 }
 
+struct QsaHoistedCells {
+    void* keys = nullptr;
+    void* values = nullptr;
+    int capacity_tokens = 0;
+    int packed_cells = 0;
+};
+
 void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4ExpLayer& q4l,
                    const Qwen4ExpConfig& q4, const CudaKvView& kv_state, CudaQwen4ExpState& q4_state,
                    const float* attn_in, float* attn_out, int M, int start_pos,
                    bool use_fused, bool verify, Qwen4ExpReplay* q4_replay,
                    const int* pos_dev = nullptr, const int* kv_len_dev = nullptr, int qsa_cap = 0,
                    const int32_t* mrope_positions = nullptr, int rope_offset = 0,
-                   CudaQsaIndexerState* indexer_state = nullptr) {
+                   CudaQsaIndexerState* indexer_state = nullptr,
+                   QsaHoistedCells* hoisted_cells = nullptr) {
     auto rewind = ctx.scratch_arena().scoped_rewind();
     const auto stream = ctx.stream();
     const auto& c = L.cfg;
@@ -601,6 +609,18 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
     const auto kv_projection = kv_only ? L.projection_packs[0].slice_dim0(q_proj_rows, 2 * kv_dim) : Tensor{};
     const Tensor& qkv_projection = kv_only ? kv_projection : L.projection_packs[0];
     const int projection_width = kv_only ? 2 * kv_dim : total_qkv;
+    // When gated Q attention splits Q and gate into dedicated buffers, allocate the
+    // attention-live buffers first so dead QKV/indexer projections (~38.5 MiB at M=1024)
+    // rewind cleanly before sparse attention executes.
+    const bool release_proj_early = attn_out != nullptr && c.gated_q_attn;
+    Tensor q_split, gate_split, attn_raw, topk_blocks;
+    if (release_proj_early) {
+        q_split = cuda_scratch(ctx, {M, q_dim});
+        gate_split = cuda_scratch(ctx, {M, q_dim});
+        attn_raw = cuda_scratch(ctx, {M, q_dim});
+        if (use_sparse) topk_blocks = cuda_scratch(ctx, {M, q4.qsa_top_k}, DType::I32);
+    }
+    const auto proj_mark = ctx.scratch_arena().mark();
     Tensor k_idx_raw, q_idx, packed_qkv, q_full_t, k_t, v_t;
     float* q_full_p = nullptr;
     float* k_p = nullptr;
@@ -683,10 +703,7 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
 
     float* q_p = q_full_p;
     float* gate_p = nullptr;
-    Tensor q_split, gate_split;
     if (attn_out && c.gated_q_attn) {
-        q_split = cuda_scratch(ctx, {M, q_dim});
-        gate_split = cuda_scratch(ctx, {M, q_dim});
         cuda_ops::split_q_gate_f32(q_full_p, q_split.ptr<float>(), gate_split.ptr<float>(), M, nq, hd, stream, q_stride);
         q_p = q_split.ptr<float>();
         gate_p = gate_split.ptr<float>();
@@ -703,7 +720,10 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
     // state are complete. No caller observes the gated attention output.
     if (!attn_out) return;
     // 3. Attention: sparse QSA when eligible blocks exceed top_k, otherwise exact dense GQA
-    auto attn_raw = cuda_scratch(ctx, {M, q_dim});
+    if (!release_proj_early) {
+        attn_raw = cuda_scratch(ctx, {M, q_dim});
+        if (use_sparse) topk_blocks = cuda_scratch(ctx, {M, q4.qsa_top_k}, DType::I32);
+    }
     // A verify batch can straddle the sparse cutoff. Use the decode
     // reduction for its dense prefix and for short ungated prompt tails.
     // Gated prompts must retain their original prefill reduction order.
@@ -717,7 +737,6 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
                                        nq, nkv, hd, start_pos, capacity, c.max_seq_len, scale, kMaxDecodeSplits);
     }
     if (use_sparse) {
-        auto topk_blocks = cuda_scratch(ctx, {M, q4.qsa_top_k}, DType::I32);
         pp_inner_time(g_pp_inner.qsa_idx, stream, [&]() {
             if (!shared_qsa_ok) {
                 dispatch_linear(ctx, proj_in, q4l.indexer_q_proj, q_idx.ptr<float>(), proj_rows, idx_h * idx_d, H, use_fused, verify);
@@ -732,6 +751,8 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
                 topk_blocks.ptr<int32_t>(), M, idx_h, idx_d, total_blocks, start_pos,
                 q4.qsa_top_k, idx_scale, /*relu_scores=*/true, qsa_graph ? pos_dev : nullptr);
         });
+        // Reclaim dead packed_qkv + k_idx_raw + q_idx (~38.5 MiB) before QSA attention.
+        if (release_proj_early) ctx.scratch_arena().reset(proj_mark);
         pp_inner_time(g_pp_inner.qsa_attn, stream, [&]() {
             const auto rewind_split = ctx.scratch_arena().scoped_rewind();
             const bool dequant_f16 = !qwen4_prefill::active && !qsa_graph && M >= 64 && kv_state.pages != nullptr &&
@@ -746,14 +767,23 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
             // Try packed cells before allocating split_scratch (which qsa_try_cells never uses).
             constexpr size_t headroom = 8ULL << 20;
             bool packed = false;
-            if (dequant_f16 && (kv_state.dtype == DType::K4V4 || kv_state.dtype == DType::NVFP4) && hd == 256 &&
-                f16_plane_bytes + headroom <= avail_scratch) {
-                auto rewind_cells = ctx.scratch_arena().scoped_rewind();
-                auto cells = cuda_scratch(ctx, {total_kv_toks, nkv, hd}, DType::F16);
-                auto* keys = cells.ptr<uint8_t>();
-                packed = cuda_ops::qsa_try_cells(kv_state, keys, keys + f16_plane_bytes / 2, q_p,
-                                                  topk_blocks.ptr<int32_t>(), attn_raw.ptr<float>(),
-                                                  M, nq, nkv, hd, q4.qsa_top_k, start_pos, scale, q_stride, stream);
+            if (dequant_f16 && (kv_state.dtype == DType::K4V4 || kv_state.dtype == DType::NVFP4) && hd == 256) {
+                if (hoisted_cells && hoisted_cells->keys && hoisted_cells->values &&
+                    total_kv_toks <= hoisted_cells->capacity_tokens) {
+                    packed = cuda_ops::qsa_try_cells(
+                        kv_state, hoisted_cells->keys, hoisted_cells->values, q_p,
+                        topk_blocks.ptr<int32_t>(), attn_raw.ptr<float>(),
+                        M, nq, nkv, hd, q4.qsa_top_k, start_pos, scale, q_stride, stream,
+                        &hoisted_cells->packed_cells);
+                } else if (f16_plane_bytes + headroom <= avail_scratch) {
+                    auto rewind_cells = ctx.scratch_arena().scoped_rewind();
+                    auto cells = cuda_scratch(ctx, {total_kv_toks, nkv, hd}, DType::F16);
+                    auto* keys = cells.ptr<uint8_t>();
+                    packed = cuda_ops::qsa_try_cells(
+                        kv_state, keys, keys + f16_plane_bytes / 2, q_p,
+                        topk_blocks.ptr<int32_t>(), attn_raw.ptr<float>(),
+                        M, nq, nkv, hd, q4.qsa_top_k, start_pos, scale, q_stride, stream);
+                }
             }
             if (!packed) {
                 const int sparse_rows = M - dense_rows;
@@ -792,6 +822,7 @@ void run_qwen4_qsa(CudaContext& ctx, const CudaDenseGQALayer& L, const CudaQwen4
             }
         });
     } else if (dense_rows) {
+        if (release_proj_early) ctx.scratch_arena().reset(proj_mark);
         if (c.gated_q_attn)
             cuda_ops::apply_sigmoid_gate_f32(attn_raw.ptr<float>(), gate_p, M * q_dim, stream);
     } else if (M == 1) {
@@ -1636,6 +1667,36 @@ void execute_qwen4exp_trunk_cuda(
         }
 #endif
         auto* state_only = il + 1 == cfg.num_layers ? state_only_tail : nullptr;
+        // Hoist packed QSA K4V4/NVFP4 cells once per QSA layer sweep so sub-tiles only
+        // incrementally pack newly appended KV cells instead of repacking [0..pos+m) on every tile.
+        QsaHoistedCells hoisted_cells{};
+        if (q4l.kind != 1 && !state_only && !verify && !qwen4_prefill::active &&
+            !q4_replay && !pos_dev && M > sub_cap && sub_cap >= 64) {
+            const auto& dl = dense_layers[q4l.sub_index];
+            const auto& kv_st = kv_states[q4l.sub_index];
+            const int bt = q4l.qsa_compress_ratio > 0 ? q4l.qsa_compress_ratio : q4.qsa_block_tokens;
+            const bool sparse_any = q4l.qsa_index >= 0 && q4l.indexer_k_proj.data != nullptr &&
+                bt > 0 && q4.qsa_top_k >= 8 && q4.qsa_top_k <= 512 && (q4.qsa_top_k % 8 == 0) &&
+                ((start_pos + M - 1) / bt) > q4.qsa_top_k;
+            if (sparse_any && kv_st.pages != nullptr &&
+                (kv_st.dtype == DType::K4V4 || kv_st.dtype == DType::NVFP4) &&
+                dl.cfg.num_attention_heads == 16 && dl.cfg.num_key_value_heads == 2 && dl.cfg.head_dim == 256) {
+                const int cap_toks = ((start_pos + M) + 3) & ~3;
+                const size_t plane_bytes = static_cast<size_t>(cap_toks) * 2u * 256u * sizeof(uint16_t);
+                const size_t avail = ctx.scratch_arena().capacity() > ctx.scratch_arena().used()
+                    ? (ctx.scratch_arena().capacity() - ctx.scratch_arena().used()) : 0;
+                // Reserve headroom for one QSA sub-tile's projections, Q/gate/out, and 24 MiB L2 indexer window.
+                constexpr size_t qsa_tile_reserve = 144ULL << 20;
+                if (plane_bytes + qsa_tile_reserve <= avail) {
+                    auto cells = cuda_scratch(ctx, {cap_toks, 2, 256}, DType::F16);
+                    auto* base = cells.ptr<uint8_t>();
+                    hoisted_cells.keys = base;
+                    hoisted_cells.values = base + plane_bytes / 2;
+                    hoisted_cells.capacity_tokens = cap_toks;
+                    hoisted_cells.packed_cells = 0;
+                }
+            }
+        }
         size_t last_release = 0;
         for (int sub = 0; sub < M; sub += span) {
             const int sm = std::min(span, M - sub);
@@ -1687,7 +1748,8 @@ void execute_qwen4exp_trunk_cuda(
                         run_qwen4_qsa(ctx, dense_layers[q4l.sub_index], q4l, q4, kv_states[q4l.sub_index], q4_state,
                                       sub_mixed + r * H, state_only ? nullptr : block_out.ptr<float>() + r * H, std::min(sub_cap, sm - r),
                                       start_pos + sub + r, use_fused, verify, q4_replay, nullptr, nullptr, 0,
-                                      mrope_positions ? mrope_positions + 4 * (sub + r) : nullptr, rope_offset);
+                                      mrope_positions ? mrope_positions + 4 * (sub + r) : nullptr, rope_offset,
+                                      nullptr, hoisted_cells.keys ? &hoisted_cells : nullptr);
                     }
                 });
                 if (le) {

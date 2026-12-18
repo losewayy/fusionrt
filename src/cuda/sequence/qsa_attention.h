@@ -74,10 +74,13 @@ size_t qsa_sparse_gqa_split_floats(int M, int q_heads, int kv_heads, int head_di
 void qsa_dequant_kv_to_f16(CudaKvView kv_view, void* k_f16, void* v_f16,
                            int num_tokens, int kv_heads, int head_dim, cudaStream_t stream);
 
-// Compact K4V4 cells: one byte per element per plane, with the same FP16 MMA operands.
+// Compact K4V4/NVFP4 cells: one byte per element per plane, with the same FP16 MMA operands.
+// Optional packed_cells tracks already-packed 4-token cells across consecutive tiles so long
+// prefill sweeps pack each prefix cell once instead of repacking [0..pos+m) on every tile.
 bool qsa_try_cells(CudaKvView cache, void* keys, void* values, const float* q, const int32_t* ids,
                    float* out, int m, int nq, int nkv, int hd, int blocks, int pos,
-                   float scale, int stride, cudaStream_t stream);
+                   float scale, int stride, cudaStream_t stream,
+                   int* packed_cells = nullptr);
 
 // q_stride is the distance between Q rows in floats. Zero means
 // contiguous. A packed projection stores K and V after each Q row.
