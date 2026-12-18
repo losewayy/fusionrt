@@ -110,7 +110,7 @@ public:
                         auto& c = costs_[idx];
                         if (c.est.measured &&
                             c.est.needs_reprobe(round_, l1_hit, /*max_age=*/20) &&
-                            round_ >= reprobe_sent_round_[idx] + 16) {
+                            (reprobe_sent_round_[idx] == 0 || round_ >= reprobe_sent_round_[idx] + 16)) {
                             c.est.mark_stale();
                             reprobe_sent_round_[idx] = round_;
                             last_reprobe_round_ = round_;
