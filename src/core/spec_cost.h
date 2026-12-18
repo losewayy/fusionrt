@@ -53,6 +53,11 @@ public:
     }
 
     int best_depth(int cap, int catchup_rows = 0) const {
+        return select(cap, catchup_rows, false);
+    }
+
+private:
+    int select(int cap, int catchup_rows, bool explore) const {
         cap = std::clamp(cap, 0, max_depth);
         int best = 0;
         double best_rate = 0;
@@ -60,19 +65,27 @@ public:
         double conditional = 0;
         double accepted = 0;
         double expected_rewind = 0;
+        double target_ms = 0;
         for (int k = 0; k <= cap; ++k) {
             if (k > 0) {
-                if (acceptance_[k - 1].measured) conditional = acceptance_[k - 1].mean;
+                const auto& p = acceptance_[k - 1];
+                if (p.measured) conditional = p.mean;
+                else if (explore && !verify_[k].measured) conditional = std::min(p.mean, conditional);
                 const double next_survival = survival * conditional;
                 const auto& rewind = rewind_[k];
                 expected_rewind += (survival - next_survival) * (rewind.measured ? rewind.mean : typical_rewind_.mean);
                 survival = next_survival;
                 accepted += survival;
             }
-            if (!verify_[k].measured || (k > 0 && !draft_.measured)) continue;
+            if (k && !draft_.measured) break;
+            // A shared weight read can cover several proposals. Predict the
+            // best untried width at flat verification cost, charging every
+            // draft step and discounting the yield by prefix survival.
+            if (verify_[k].measured) target_ms = verify_[k].mean;
+            else if (!explore || attempted_[k] || target_ms <= 0) continue;
             const double draft_ms = k > 0 ? k * draft_.mean + catchup_rows * catchup_.mean +
                 (k > 1 ? draft_state_.mean : 0.0) : 0.0;
-            const double ms = draft_ms + verify_[k].mean + expected_rewind;
+            const double ms = draft_ms + target_ms + expected_rewind;
             if (ms <= 0) continue;
             const double rate = (1 + accepted) / ms;
             if (rate > best_rate) {
@@ -83,12 +96,15 @@ public:
         return best;
     }
 
+public:
     // Only numeric device costs survive a request. Acceptance depends on the
     // new prompt; use the measured shallower conditional rate until checked.
-    void begin_request() {
+    void begin_request(bool predict_widths = false) {
+        predict_widths_ = predict_widths;
+        if (!predict_widths_) replayed_.fill(false);
         acceptance_ = {};
         previous_width_ = 0;
-        replayed_.fill(false);
+        incumbent_ = -1;
         pending_ = -1;
         attempted_.fill(false);
     }
@@ -110,12 +126,26 @@ public:
         if (!verify_[0].measured && !attempted_[0]) return probe(0);
         if (!acceptance_[0].measured && !attempted_[1]) return probe(1);
 
-        const int best = best_depth(cap, catchup_rows);
-        // Expand the profitable frontier. Once wider verification costs
-        // more than the extra accepted tokens buy, stop the cold sweep.
-        if (best > 0 && previous_width_ == best + 1 && !replayed_[best]) return best;
-        if (best < cap && !verify_[best + 1].measured && !attempted_[best + 1])
-            return probe(best + 1);
+        const int best = select(cap, catchup_rows, predict_widths_);
+        if (!predict_widths_) {
+            // Sampled verification also pays for distribution construction
+            // and rejection sampling. Retain incremental calibration there.
+            if (best > 0 && previous_width_ == best + 1 && !replayed_[best]) return best;
+            if (best < cap && !verify_[best + 1].measured && !attempted_[best + 1])
+                return probe(best + 1);
+        } else {
+            if (!verify_[best].measured) return probe(best);
+            // A one-step change in the posterior should not cause a round
+            // trip through another CUDA graph. Confirm a switch on the next
+            // decision; never extend a proposal past the outstanding budget.
+            const int current = previous_width_ - 1;
+            if (current > 0 && current <= cap && best > 0 && best != current &&
+                retry < 0 && incumbent_ == current) {
+                incumbent_ = best;
+                return current;
+            }
+            incumbent_ = best;
+        }
         // Sparse independent probes can discover a second optimum beyond
         // a latency cliff. Back off as the timing table fills.
         if (rounds_ >= refresh_at_) {
@@ -171,6 +201,8 @@ private:
     Average typical_rewind_;
     uint64_t rounds_ = 0;
     int next_probe_ = 2;
+    bool predict_widths_ = false;
+    int incumbent_ = -1;
     int previous_width_ = 0;
     std::array<bool, max_depth + 1> replayed_{};
     int pending_ = -1;

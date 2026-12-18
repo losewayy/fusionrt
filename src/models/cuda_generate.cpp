@@ -493,7 +493,7 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                                     (provider && std::getenv("FUSIONRT_DFLASH2_PROFILE"));
         const bool time_verify = profile_verify || auto_mtp_depth;
         auto& depth_controller = executor_->mtp_costs(greedy, use_graph);
-        if (auto_mtp_depth) depth_controller.begin_request();
+        if (auto_mtp_depth) depth_controller.begin_request(greedy);
         bool draft_graph_warm = false;
         std::array<bool, 9> verify_graph_warm{};
         std::array<int, 9> verify_calls{};

@@ -316,6 +316,25 @@ void test_device_profile_and_cost_model() {
     for (int i = 0; i < 2; ++i) check(cutoff.choose_depth(7) == 1, "MTP must allow graph warmup");
     check(cutoff.choose_depth(7) == 0, "MTP must not continuously retry a cutoff");
 
+    MtpDepthController cheap;
+    cheap.begin_request(true);
+    cheap.observe_verify(1, 20);
+    cheap.observe_draft(1);
+    cheap.observe_acceptance(1, 0.9);
+    const int first_profitable = cheap.choose_depth(7);
+    check(first_profitable > 1, "MTP should skip intermediate widths when the draft is cheap");
+    check(cheap.choose_depth(1) <= 1, "MTP must honor the remaining output budget");
+    cheap.begin_request(false);
+    cheap.observe_acceptance(1, 0.9);
+    check(cheap.choose_depth(7) == 1, "Sampled MTP must retain incremental calibration");
+
+    MtpDepthController expensive;
+    expensive.begin_request(true);
+    expensive.observe_draft(21);
+    expensive.observe_verify(1, 20);
+    expensive.observe_acceptance(1, true);
+    check(expensive.choose_depth(4) == 0, "MTP must price extra draft work before expanding");
+
 }
 
 void test_agent_protocols() {
