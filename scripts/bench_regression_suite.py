@@ -34,7 +34,7 @@ def discover_models(root: Path) -> dict[str, str | None]:
                 "Qwen4-35B-A3B-NVFP4/*dflash2*",
                 "Qwen4-35B-A3B-Dflash2*",
             ],
-        ) or find_first(Path(r"C:\Projects\Experiments\_scratch"), ["*Dflash2*", "*dflash2*"]),
+        ),
         "qwen4_gguf": find_first(root, ["Qwen4-35B-A3B/UD-Q4_K_M/*.gguf", "Qwen4-35B-A3B/*.gguf"]),
         "qwen38_27b_iq2": find_first(root, ["Qwen3.8-27B-CRACK-IQ2_M/*.gguf", "*Qwen3.8-27B*IQ2*.gguf"]),
         "qwen38_27b_mtp": find_first(root, ["Qwen3.8-27B-FastMTP/*.gguf", "*FastMTP*/*.gguf"]),
@@ -208,7 +208,7 @@ def summarize_bench_real(payload: dict) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True, help="Path to fusionrt executable")
-    ap.add_argument("--models-root", default=os.environ.get("FUSIONRT_MODELS_DIR", r"D:\Models"))
+    ap.add_argument("--models-root", default=os.environ.get("FUSIONRT_MODELS_DIR", str(Path(__file__).resolve().parents[1] / "models")))
     ap.add_argument("--dflash2", default=os.environ.get("FUSIONRT_DFLASH2_DIR"), help="Explicit path to DFlash2 checkpoint")
     ap.add_argument("--filter", default=None, help="Regex filter on case names")
     ap.add_argument("--quick", action="store_true", help="Short smoke matrix (skip 28K/64K long prefill)")
