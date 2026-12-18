@@ -1841,6 +1841,7 @@ int cmd_eval_ppl(int argc, char** argv) {
 #endif
 }
 
+#if defined(FUSIONRT_ENABLE_CUDA) || defined(FUSIONRT_ENABLE_VULKAN)
 struct LogitDiffStats {
     double max_abs = 0.0;
     double rel_l2 = 0.0;
@@ -2106,6 +2107,11 @@ int cmd_eval_logits(int argc, char** argv) {
         throw std::invalid_argument("Unknown --backend: " + backend);
     }
 }
+#else
+int cmd_eval_logits(int, char**) {
+    throw std::runtime_error("eval-logits requires a CUDA or Vulkan build");
+}
+#endif
 
 int cmd_run(int argc, char** argv) {
     std::string arch = "hybrid";
