@@ -180,6 +180,7 @@ private:
         int graph_split_bucket = 0;
         int graph_prefix_cut = 0;
         int graph_rope_offset = 0;
+        uint64_t graph_residency_generation = 0;
 #ifdef FUSIONRT_HAS_NVRTC
         uint64_t graph_jit_generation = 0;
 #endif

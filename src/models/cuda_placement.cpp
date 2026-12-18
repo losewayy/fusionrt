@@ -431,7 +431,7 @@ CudaWeightPlacement plan_cuda_placement(CudaContext& ctx, LoadedModelRaw& raw, i
             cands.push_back(c);
         }
         if (!cands.empty()) {
-            const size_t best_idx = select_unified_kv_candidate(cands, ctx.cost_hardware());
+            const size_t best_idx = select_unified_kv_candidate(cands, ctx.cost_hardware(), 0.5, prefer_nvfp4_kv);
             if (cands[best_idx].fits) select_kv_dtype(cands[best_idx].dtype);
         }
     }

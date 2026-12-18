@@ -28,7 +28,7 @@ public:
         size_t extra_scratch_bytes = 0, size_t extra_aux_scratch_bytes = 0);
     ~CudaSharedExpertPrefill();
 
-    void start(int tokens = 0);
+    void start(int tokens = 0, bool allow_hybrid_share = true);
     void begin_chunk(bool has_next);
     int prepare(const CudaSparseMoELayer&, cudaStream_t, std::span<const int32_t> device_routes = {});
     int prepare_selected(const CudaSparseMoELayer&, cudaStream_t, std::span<const uint8_t> selected);
@@ -141,7 +141,7 @@ public:
 
     bool enter(int tokens, bool enable, std::span<const CudaSparseMoELayer> ordered_layers,
                size_t grouped_workspace, bool require_shared = false, size_t extra_scratch_bytes = 0,
-               size_t extra_aux_scratch_bytes = 0);
+               size_t extra_aux_scratch_bytes = 0, bool allow_hybrid_share = true);
     void begin_chunk(bool has_next);
     void finish();
     void* borrowed_scratch() const { return shared_ ? shared_->borrowed_scratch() : nullptr; }

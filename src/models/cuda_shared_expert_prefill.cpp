@@ -262,7 +262,7 @@ void CudaSharedExpertPrefill::open_stream() {
     }
 }
 
-void CudaSharedExpertPrefill::start(int tokens) {
+void CudaSharedExpertPrefill::start(int tokens, bool allow_hybrid_share) {
     open_stream();
     size_t entries = 0;
     for (const auto& entry : layers_) entries += entry.weights->expert_to_slot.size();
@@ -303,7 +303,7 @@ void CudaSharedExpertPrefill::start(int tokens) {
     }
     const char* share_env = std::getenv("FUSIONRT_PREFILL_CPU_SHARE");
     const bool share_disabled = share_env && share_env[0] == '0';
-    if (!share_disabled && tokens > 0 && tokens <= 2048 && layers_.size() >= 6) {
+    if (allow_hybrid_share && !share_disabled && tokens > 0 && tokens <= 2048 && layers_.size() >= 6) {
         const auto& l0 = *layers_.front().weights;
         const bool all_cpu_ready = std::ranges::all_of(layers_, [](const Layer& e) {
             const auto& w = *e.weights;
@@ -868,7 +868,7 @@ CudaSharedExpertPrefill::~CudaSharedExpertPrefill() {
 
 bool CudaExpertPrefillPhase::enter(int tokens, bool enable, std::span<const CudaSparseMoELayer> ordered_layers,
                                   size_t grouped_workspace, bool require_shared, size_t extra_scratch_bytes,
-                                  size_t extra_aux_scratch_bytes) {
+                                  size_t extra_aux_scratch_bytes, bool allow_hybrid_share) {
     if (!enable || pools_.empty()) return false;
     for (const auto& pool : pools_) {
         if (pool->prefill_restore_failed)
@@ -885,7 +885,7 @@ bool CudaExpertPrefillPhase::enter(int tokens, bool enable, std::span<const Cuda
         ++opened_;  // Setup itself may throw after changing a pool's state.
         pool->begin_prefill(ctx_, tokens, shared_.get());
     }
-    if (shared_) shared_->start(tokens);
+    if (shared_) shared_->start(tokens, allow_hybrid_share);
     if (measure) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         std::cerr << "[PP_GUARD begin M=" << tokens << "] " << ms << "ms\n";

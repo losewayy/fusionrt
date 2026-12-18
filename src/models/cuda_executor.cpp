@@ -77,6 +77,21 @@ static bool all_experts_resident(const std::vector<CudaSparseMoELayer>& layers) 
     });
 }
 
+static bool moe_layer_graph_eligible(CudaContext* ctx, const CudaSparseMoELayer& layer) {
+    if (layer.cfg.gpu_resident_experts == layer.cfg.num_experts) return true;
+    auto* pool = layer.global_pool.get();
+    if (!pool || layer.pool_layer_index < 0 || pool->prefill_active) return false;
+    if (layer.cfg.top_k > cuda_ops::kMoeAsyncMaxK) return false;
+    if (!ctx) return pool->l1_slots > 0 && pool->d_slot_map.data != nullptr;
+    return ctx->cpu_moe_q8() && !ctx->moe_route_trace && pool->ensure_async_ring(*ctx);
+}
+
+static bool all_experts_graph_eligible(CudaContext* ctx, const std::vector<CudaSparseMoELayer>& layers) {
+    return std::all_of(layers.begin(), layers.end(), [&](const auto& layer) {
+        return moe_layer_graph_eligible(ctx, layer);
+    });
+}
+
 static auto resident_graph_prefix(const MiniGraph& graph, const std::vector<CudaSparseMoELayer>& layers,
                                   CudaIRWorkspace* ws = nullptr) {
     return find_cuda_graph_prefix(graph, [&](const IRNode& node) {
@@ -160,7 +175,9 @@ static bool run_forward_token_step_cuda(
     };
 
     use_graph &= !capture_failed;
-    if (use_graph && !(ws.weights && ws.weights->streams_weights()) && all_experts_resident(moe_layers)) {
+    const bool all_resident = all_experts_resident(moe_layers);
+    const bool async_graph = !all_resident && !timer && !trace && all_experts_graph_eligible(&ctx, moe_layers);
+    if (use_graph && !(ws.weights && ws.weights->streams_weights()) && (all_resident || async_graph)) {
         // The generation graph advances both counters after it writes the next token.
         if (first_step || !with_argmax || !graph_captured || graph_prefix_cut != 0) {
             int kv_len = pos + 1;
@@ -178,10 +195,15 @@ static bool run_forward_token_step_cuda(
             graph_split_bucket = bucket;
             graph_prefix_cut = 0;
         }
+        if (async_graph && ws.weights) {
+            for (const auto& p : ws.weights->moe_pools()) {
+                if (p) p->begin_async_step(ctx, ctx.stream());
+            }
+        }
         decode_graph.launch(ctx.stream());
         // Replays skip the host MoE dispatch, so account their fully resident
         // routes here (the capture body already counted the first step).
-        if (!recapture && ctx.moe_route_counters) {
+        if (!recapture && all_resident && ctx.moe_route_counters) {
             for (const auto& node : ir.nodes) {
                 if (!node.alive || node.op != OpKind::MOE_FFN_BLOCK) continue;
                 const int k = moe_layers[node.layer_index].cfg.top_k;
@@ -511,8 +533,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     const double cpu_bw = std::max(1.0, ctx.cost_hardware().cpu_q4_gemv_gbps);
     const double pcie_bw = std::max(1.0, ctx.cost_hardware().pcie_h2d_gbps);
     const int cpu_passes = group_width > 0 ? (1 + (count - 1) / group_width) : 2;
-    const bool shared_text_window = layered && inputs_embeds.empty() && !rope_offset &&
-        ((cpu_passes > 1) || (pcie_bw > cpu_bw)) && count >= minimum &&
+    const bool shared_text_window = inputs_embeds.empty() && !rope_offset &&
+        (!layered || (cpu_passes > 1) || (pcie_bw > cpu_bw)) && count >= minimum &&
         !pools.empty() && std::ranges::all_of(pools, [](const auto& p) { return p && p->readonly_cache; });
     const bool allow_prefill_windows = (count >= kWindowPrefillRows || image_window || shared_text_window) &&
         !ctx.moe_route_trace && (!cancel || !cancel->load(std::memory_order_relaxed));
@@ -701,7 +723,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             }
             const bool rows_ok = grouped_rows_fit(target_rows, 0);
             if (rows_ok && prefill_pool_guard.enter(count, true, ordered_layers, kBorrowedGroupedFloor, true,
-                                                    need_scratch, res_hc_bytes) &&
+                                                    need_scratch, res_hc_bytes, target_rows <= kMoePrefillUntiledRows) &&
                 prefill_pool_guard.borrowed_scratch() != nullptr) {
                 // Only the final unreserved tile after an explicit checkpoint
                 // can share this sweep. Leave the live logits row untouched.
@@ -730,7 +752,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         };
         const auto try_sweep = [&](int target_rows) { return try_sweep_impl(target_rows, true, true); };
         if (weights_.config().qwen4exp.enabled() && ctx.kv_dtype() != DType::F32 &&
-            checkpoint == end && (prefix_anchor_tokens <= start_pos || prefix_anchor_tokens >= end)) {
+            (checkpoint == end || (lean_checkpoints && start_pos == 0)) &&
+            (prefix_anchor_tokens <= start_pos || prefix_anchor_tokens >= end)) {
             const int suffix = !draft ? 0 : draft->window_size() > 0 ? draft->window_size() : -1;
             qwen4_prefill::try_wider_sweep(count, baseline_rows, kMoePrefillUbatchMax,
                 kMoePrefillLayerTileRows, kMoePrefillUntiledRows, suffix, try_sweep);
@@ -770,7 +793,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                     }
                     if (grouped_rows_fit(target_rows, target_tile) &&
                         prefill_pool_guard.enter(count, true, ordered_layers, kBorrowedGroupedFloor, true,
-                                                 need_scratch, 0) &&
+                                                 need_scratch, 0, false) &&
                         prefill_pool_guard.borrowed_scratch() != nullptr) {
                         borrowed_scratch_scope.attach(ctx.scratch_arena(), prefill_pool_guard.borrowed_scratch(),
                                                       prefill_pool_guard.borrowed_scratch_bytes());
@@ -804,7 +827,7 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
                 const size_t frame_bytes = static_cast<size_t>(logical_rows) * (H * sizeof(float) + sizeof(int32_t)) + 512;
                 const auto tiled = prefill_workspace(ctx, false, target_tile, frame_bytes);
                 if (grouped_rows_fit(logical_rows, tiled.rows) &&
-                    prefill_pool_guard.enter(count, true, ordered_layers, tiled.grouped_bytes, true)) {
+                    prefill_pool_guard.enter(count, true, ordered_layers, tiled.grouped_bytes, true, 0, 0, false)) {
                     capacity = logical_rows;
                     layer_tile = tiled.rows;
                     pool_entered = true;
@@ -821,7 +844,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         // GEMV tile; preserve the ordinary per-pool path for such requests.
         if (!ordered_layers.empty() && !grouped_rows_fit(capacity, 0)) ordered_layers = {};
         prefill_pool_guard.enter(count, allow_prefill_windows, ordered_layers, eager.grouped_bytes,
-                                 /*require_shared=*/count < kWindowPrefillRows);
+                                 /*require_shared=*/count < kWindowPrefillRows, 0, 0,
+                                 !(layered && capacity > kMoePrefillUntiledRows));
     }
     bool route_tail = false;
     for (int begin = 0; begin < count;) {
@@ -1392,7 +1416,10 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
             for (int i = 0; i < rows; ++i)
                 bucket = bucket * (2 * kMaxDecodeSplits) + decode_split_bucket(ctx, cfg, 1, pos + i + 1, use_fused);
         }
-        const bool full = can_use_cuda_graph();
+        const bool all_resident = all_experts_resident(weights_.moe_layers());
+        const bool async_graph = !all_resident && rows <= cuda_ops::kMoeAsyncMaxM &&
+            all_experts_graph_eligible(&ctx, weights_.moe_layers());
+        const bool full = can_use_cuda_graph() && (all_resident || async_graph);
         const auto split = full ? std::nullopt : resident_graph_prefix(ir, weights_.moe_layers(), &ws);
         const auto graph_body = [&] {
             if (!split) { body(); return; }
@@ -1406,6 +1433,11 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
                 sessions_.gdn(), weights_.moe_layers(), use_fused, nullptr, nullptr, nullptr, false, true, &prefix,
                 nullptr, capture->replay ? &*capture->replay : nullptr, nullptr, vision);
         };
+        if (full && async_graph) {
+            for (const auto& p : weights_.moe_pools()) {
+                if (p) p->begin_async_step(ctx, ctx.stream());
+            }
+        }
         used_graph = launch_cuda_spec_graph(ctx.stream(), capture->graphs[rows],
             {bucket, use_fused, split ? split->first : 0},
             sessions_.expert_residency_generation(), full || split.has_value(), graph_body,
@@ -1554,7 +1586,7 @@ void CudaExecutor::fold_verified_recurrence(CudaContext& ctx, const Verify& veri
 
 bool CudaExecutor::can_use_cuda_graph() const {
     return !CudaTrunkPolicy::from(weights_.config()).is_layered() && weights_.embeddings().data != nullptr &&
-        !weights_.streams_weights() && all_experts_resident(weights_.moe_layers());
+        !weights_.streams_weights() && all_experts_graph_eligible(nullptr, weights_.moe_layers());
 }
 
 bool CudaExecutor::has_graph_prefix(bool fused) const {
@@ -1666,6 +1698,11 @@ bool CudaExecutor::decode(CudaContext& ctx, Decode& r, int pos, bool graph, bool
     if (work_.graph_rope_offset != r.rope_offset) {
         work_.graph_captured = false;
         work_.graph_rope_offset = r.rope_offset;
+    }
+    const auto residency_gen = sessions_.expert_residency_generation();
+    if (work_.graph_residency_generation != residency_gen) {
+        work_.graph_captured = false;
+        work_.graph_residency_generation = residency_gen;
     }
     const MoeDecodeScope moe_decode(&ctx);
     if (CudaTrunkPolicy::from(weights_.config()).is_layered()) {
@@ -2319,8 +2356,10 @@ void CudaExecutor::prepare_bench_decode(CudaContext& ctx, Bench& b, bool allow_m
 
 bool CudaExecutor::bench_prefill_prefers_eager(CudaContext& ctx, int pp) const {
     // Production uses the eager IR prefill. Prefer it over capture or prefix replay
-    // when either skipping a non-final chunk or compacting a single chunk saves work.
+    // when either skipping a non-final chunk or compacting a single chunk saves work,
+    // or when MoE experts are partially offloaded (only decode/verify uses async_ring graphs).
     if (pp <= 1) return false;
+    if (!all_experts_resident(weights_.moe_layers())) return true;
     const auto prune = prefill_row_prune(ctx, weights_, weights_.fused_ir(), capture_mtp_hidden_);
     return prune.tail && (prune.compact_last || pp > prefill_batch_limit(ctx));
 }
@@ -2419,6 +2458,7 @@ void CudaExecutor::capture_bench(CudaContext& ctx, Bench& b, int size_or_pos, bo
     if (prof_acc().enabled) throw std::runtime_error("FUSIONRT_PROFILE uses event timing outside CUDA Graph capture");
     sessions_.require_cuda_graph_headroom(ctx, b.graph);
     if (prefill) prepare_cuda_ir_capture(weights_.fused_ir(), ctx, size_or_pos, true, false);
+    else if (!all_experts_resident(weights_.moe_layers())) (void)all_experts_graph_eligible(&ctx, weights_.moe_layers());
     const auto capture = [&] {
         if (prefill) bench_prefill(ctx, b, size_or_pos);
         else bench_decode(ctx, b, size_or_pos, true);
@@ -2438,7 +2478,14 @@ void CudaExecutor::capture_bench(CudaContext& ctx, Bench& b, int size_or_pos, bo
     if (!prefill) b.decode_bucket = decode_split_bucket(ctx, weights_.config().dense, 1, size_or_pos + 1, true);
 }
 
-void CudaExecutor::launch_bench(CudaContext& ctx, Bench& b) { b.graph.launch(ctx.stream()); }
+void CudaExecutor::launch_bench(CudaContext& ctx, Bench& b) {
+    if (!all_experts_resident(weights_.moe_layers())) {
+        for (const auto& p : weights_.moe_pools()) {
+            if (p) p->begin_async_step(ctx, ctx.stream());
+        }
+    }
+    b.graph.launch(ctx.stream());
+}
 
 void CudaExecutor::clear_bench_graph(Bench& b) {
     b.graph.reset();
