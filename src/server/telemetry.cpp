@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -101,6 +102,29 @@ void Telemetry::Turn::finish(const char* phase) {
     std::lock_guard lock(owner_.mutex_);
     row_->end = Clock::now();
     row_->phase = phase;
+    auto& totals = owner_.totals_;
+    ++totals.finished;
+    if (std::string_view(phase) == "completed") {
+        ++totals.completed;
+        if (row_->cached >= 0 && row_->cached <= row_->prompt) {
+            totals.prompt += row_->prompt;
+            totals.cached += row_->cached;
+        }
+        if (row_->first != Time{}) {
+            totals.first_ms += ms(row_->first - row_->admitted);
+            ++totals.first_count;
+        }
+        const auto& stats = row_->stats;
+        totals.generated += stats ? stats->generated_tokens : row_->generated;
+        if (stats && stats->prefilled_tokens > 0 && stats->prefill_ms > 0) {
+            totals.prefill_ms += stats->prefill_ms;
+            totals.prefill_work += stats->prefill_tok_per_s * stats->prefill_ms;
+        }
+        if (stats && stats->generated_tokens > 1 && stats->decode_ms > 0) {
+            totals.decode_ms += stats->decode_ms;
+            totals.decode_work += stats->decode_tok_per_s * stats->decode_ms;
+        }
+    }
     owner_.recent_.splice(owner_.recent_.begin(), owner_.active_, row_);
     if (owner_.recent_.size() > 50) owner_.recent_.pop_back();
     finished_ = true;
@@ -179,6 +203,7 @@ JsonObject Telemetry::Row::json(Time now) const {
 JsonObject Telemetry::snapshot(std::optional<uint64_t>& seen, bool& busy, uint64_t& epoch) const {
     std::vector<Row> live, history;
     bool include;
+    Totals totals;
     Time now;
     {
         std::lock_guard lock(mutex_);
@@ -187,6 +212,7 @@ JsonObject Telemetry::snapshot(std::optional<uint64_t>& seen, bool& busy, uint64
         live.assign(active_.begin(), active_.end());
         include = seen != revision_;
         if (include) history.assign(recent_.begin(), recent_.end());
+        if (include) totals = totals_;
         seen = revision_;
         epoch = epoch_;
     }
@@ -194,6 +220,12 @@ JsonObject Telemetry::snapshot(std::optional<uint64_t>& seen, bool& busy, uint64
     for (const auto& row : live) active.emplace_back(row.json(now));
     JsonObject data{{"instance", instance_}, {"active", std::move(active)}};
     if (include) {
+        JsonObject summary{{"completed", totals.completed}, {"finished", totals.finished},
+                           {"prompt", totals.prompt}, {"cached", totals.cached}, {"generated", totals.generated}};
+        if (totals.first_count) summary["first_ms"] = totals.first_ms / static_cast<double>(totals.first_count);
+        if (totals.prefill_ms > 0) summary["prefill"] = totals.prefill_work / totals.prefill_ms;
+        if (totals.decode_ms > 0) summary["decode"] = totals.decode_work / totals.decode_ms;
+        data["totals"] = std::move(summary);
         JsonArray recent;
         for (const auto& row : history) recent.emplace_back(row.json(now));
         data["recent"] = std::move(recent);

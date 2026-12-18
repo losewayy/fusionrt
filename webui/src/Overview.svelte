@@ -1,9 +1,8 @@
 <script lang="ts">
   import type { Copy } from './i18n'
-  import { duration, grouped, phaseLabel, speed, type RequestRow } from './telemetry'
+  import { duration, grouped, phaseLabel, speed, ratio, percent, type Feed, type RequestRow } from './telemetry'
 
-  let { t, rows, inspect }: { t: Copy; rows: RequestRow[]; inspect: (id: number) => void } = $props()
-  let limit = $state(50)
+  let { t, rows, inspect, totals }: { totals: Feed['totals']; t: Copy; rows: RequestRow[]; inspect: (id: number) => void } = $props()
   let hover = $state<number>()
   let focusedGroup = $state<string>()
   let focused = $state<number>()
@@ -18,37 +17,32 @@
       target.focus()
     }
   }
-  const history = $derived(rows.slice(0, limit).reverse())
+  const history = $derived(rows.slice().reverse())
   const selected = $derived(history.find(r => r.id === (hover ?? focused)))
-  const done = $derived(history.filter(r => r.phase === 'completed'))
-  const ttft = $derived(done.flatMap(r => r.first_token_ms ?? []))
   const channels = $derived([
     { key: 'prefill', title: t.meanPrefill, color: 'var(--signal-blue)' },
     { key: 'decode', title: t.meanDecode, color: 'var(--accent)' },
   ] as const)
   function series(key: 'prefill' | 'decode') {
-    let time = 0, work = 0, peak = 0
+    let peak = 0
     const bars = history.map(r => {
       const rate = r[key === 'decode' ? 'decode_tok_s' : 'prefill_tok_s']
       const ms = r[key === 'decode' ? 'decode_ms' : 'prefill_ms']
       if (r.phase !== 'completed' || rate == null || !ms) return { id: r.id, rate: undefined }
-      time += ms
-      work += ms * rate
       peak = Math.max(peak, rate)
       return { id: r.id, rate }
     })
-    return { bars, average: time ? work / time : undefined, peak }
+    return { bars, average: totals?.[key], peak }
   }
 </script>
 
 <section class="overview surface-card rounded-xl" aria-label={t.overview}>
   <div class="range">
-    <select class="btn-instrument rounded-md px-2 py-1" aria-label={t.overview} bind:value={limit}>
-      {#each [5, 20, 50] as n}
-        <option value={n}>{t.recentWindow.replace('{n}', String(n))}</option>
-      {/each}
-    </select>
-    <small>{t.successCount} {done.length} / {history.length}</small>
+    <strong>{t.sinceStart}</strong>
+    <small>{t.successCount} {grouped(totals?.completed)} / {grouped(totals?.finished)}</small>
+    <span title={grouped(totals?.cached) + ' / ' + grouped(totals?.prompt) + ' tok'}>
+      {t.cumulativeHit} <strong>{percent(ratio(totals?.cached, totals?.prompt))}</strong>
+    </span>
   </div>
   {#each channels as channel}
     {@const data = series(channel.key)}
@@ -70,8 +64,8 @@
       </div>
     </div>
   {/each}
-  <div><span>{t.meanFirst}</span><b>{duration(ttft.length ? ttft.reduce((a,b) => a+b,0) / ttft.length : undefined)}</b></div>
-  <div><span>{t.totalOutput}</span><b>{grouped(done.reduce((s,r) => s + r.generated_tokens, 0))}</b></div>
+  <div><span>{t.meanFirst}</span><b>{duration(totals?.first_ms)}</b></div>
+  <div><span>{t.totalOutput}</span><b>{grouped(totals?.generated)}</b></div>
   {#if selected}
     <div class="readout">
       <span>#{selected.id} · {phaseLabel(t,selected.phase)}</span>
@@ -108,7 +102,7 @@
   }
   @media(max-width:700px) {
     .overview { grid-template-columns:repeat(2,minmax(0,1fr)); padding:14px; gap:10px 14px; }
-    .range { grid-area:1/1/2/3; display:flex; align-items:center; justify-content:space-between; }
+    .range { grid-area:1/1/2/3; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; }
     .metric { display:block; }
     .bars { height:24px; margin-top:4px; justify-content:start; }
   }

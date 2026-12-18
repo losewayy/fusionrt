@@ -117,6 +117,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../public/licenses') -Destination $bundle -Recurse
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../dist/THIRD_PARTY_LICENSES.txt') -Destination (Join-Path $bundle 'licenses/webui.txt')
     Copy-Item -LiteralPath (Join-Path $engineSourceDirectory 'LICENSE') -Destination (Join-Path $bundle 'licenses/fusionrt.txt')
+    Copy-Item -LiteralPath (Join-Path $engineSourceDirectory 'THIRD_PARTY_NOTICES.md') -Destination (Join-Path $bundle 'licenses/THIRD_PARTY_NOTICES.md')
     Copy-Item -LiteralPath (Join-Path $cuda 'EULA.txt') -Destination (Join-Path $bundle 'licenses/nvidia-cuda.txt')
     if ($cache -contains 'FUSIONRT_ENABLE_VULKAN:BOOL=ON') {
         Copy-Item -LiteralPath (Join-Path $engineDirectory 'shaders') -Destination $bundle -Recurse

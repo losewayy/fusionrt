@@ -72,32 +72,35 @@
 }} />
 
 <section class="monitor space-y-4" aria-label={t.telemetry}>
-  <Overview {t} {inspect} rows={feed.recent} />
+  <Overview totals={feed.totals} {t} {inspect} rows={feed.recent} />
   <div class="surface-card rounded-xl">
     <div class="request-bar flex flex-wrap items-center justify-between gap-2 hairline-b px-4 sm:px-6">
       <div class="flex flex-wrap items-center gap-3">
         <h2 class="text-sm font-semibold">{row ? active ? t.currentRequest : t.lastRequest : notice}</h2>
         {#if row}
-          {#if feed.active.length > 1}
-            <select class="model-select font-mono-num rounded-md px-2 py-1 text-xs" value={row.id} aria-label={t.currentRequest}
-              onchange={(event) => (selection = { instance: feed.instance, id: Number(event.currentTarget.value) })}>
-              {#each feed.active as item (item.id)}
-                <option value={item.id}>#{item.id} {phaseLabel(t, item.phase)}</option>
-              {/each}
-            </select>
-            {#if queued}<span class="muted">{t.queued} {queued}</span>{/if}
-          {:else}
+          {#if queued}<span class="muted">{t.queued} {queued}</span>{/if}
             <span class="font-mono-num muted">#{row.id}</span>
             <span class="phase" data-phase={row.phase} role="status">
               {#if active}<span class="pulse-dot busy"></span>{/if}
               {phaseLabel(t, row.phase)}
             </span>
-          {/if}
         {/if}
       </div>
-      <span class="muted">{t.requestTime} <b class="font-mono-num">{duration(row?.elapsed_ms)}</b></span>
+      <span class="muted ml-auto">{t.requestTime} <b class="font-mono-num">{duration(row?.elapsed_ms)}</b></span>
     </div>
 
+    {#if row && feed.active.length > 1}
+      <div class="flex gap-2 overflow-x-auto px-4 py-2" role="group" aria-label={t.currentRequest}>
+        {#each feed.active as item (item.id)}
+          <button type="button" class="seg-btn shrink-0 rounded-md px-3 py-2 text-xs" class:active={row.id === item.id}
+            aria-pressed={row.id === item.id} onclick={() => selection = { instance: feed.instance, id: item.id }}>
+            #{item.id} · {phaseLabel(t, item.phase)}
+            {#if item.phase === 'decode'} · {grouped(item.generated_tokens)} tok · {speed(item.decode_tok_s)} tok/s
+            {:else if item.phase === 'prefill'} · {percent(prefillProgress(item), 0)}{/if}
+          </button>
+        {/each}
+      </div>
+    {/if}
     <div class="grid grid-cols-1 sm:grid-cols-2">
       <section class="channel prefill" aria-label={t.kpiPrefill}>
         <div class="channel-head">
@@ -201,7 +204,7 @@
         {/if}
       </div>
       {#if panel === 'requests'}
-        <span class="muted">{t.requestCount} <b class="font-mono-num">{feed.recent.length}</b></span>
+        <span class="muted">{t.recentWindow.replace('{n}', String(feed.recent.length))}</span>
       {/if}
     </div>
     {#if panel === 'requests'}

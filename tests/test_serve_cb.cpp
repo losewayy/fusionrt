@@ -270,7 +270,20 @@ void test_telemetry() {
     check(frame.at("active").as_array().empty() && ended.at("prefill_tok_s").as_double() == 2500 &&
           ended.at("decode_tok_s").as_double() == 100 && ended.at("gpu_resident_experts").as_int() == 12 &&
           !ended.contains("prefill_partial"), "Final telemetry must use measured backend timings");
+    auto interrupted = counters.enqueue();
+    interrupted->prefilled(80, 60, 12);
+    interrupted->finish("cancelled");
+    auto miss = counters.enqueue();
+    miss->prefilled(50, 0, 12);
+    miss->finish("completed");
+    miss->finish("completed");
     for (int i = 0; i < 55; ++i) counters.enqueue().reset();
+    const auto totals = counters.snapshot().at("totals").as_object();
+    check(totals.at("completed").as_int() == 2 && totals.at("finished").as_int() == 58 &&
+          totals.at("generated").as_int() == 2 && totals.at("decode").as_double() == 100 &&
+          totals.at("prefill").as_double() == 2500, "Startup totals must survive history eviction");
+    check(totals.at("prompt").as_int() == 200 && totals.at("cached").as_int() == 100,
+          "Cache totals must survive eviction and count each successful request once");
     frame = counters.snapshot();
     check(frame.at("active").as_array().empty() && frame.at("recent").as_array().size() == 50 &&
           frame.at("recent").as_array().front().as_object().at("phase").as_string() == "cancelled",

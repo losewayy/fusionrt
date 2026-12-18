@@ -69,6 +69,10 @@ private:
     mutable std::mutex mutex_;
     mutable std::condition_variable_any changed_;
     uint64_t last_id_ = 0, revision_ = 0, epoch_ = 0;
+    struct Totals {
+        int64_t completed = 0, finished = 0, prompt = 0, cached = 0, generated = 0, first_count = 0;
+        double first_ms = 0, prefill_ms = 0, decode_ms = 0, prefill_work = 0, decode_work = 0;
+    } totals_;
     std::list<Row> active_, recent_;
 };
 
