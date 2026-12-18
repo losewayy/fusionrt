@@ -1290,6 +1290,12 @@ void ptq_gemv_planar_q8(const int32_t* packed, const void* weights, float* out,
                         int M, int N, int K, cudaStream_t stream, GemvGeometry geometry) {
     if (M < 2 || M > 8 || N <= 0 || K <= 0 || K % 128)
         throw std::invalid_argument("Invalid planar PTQ GEMV shape");
+    // The arena guarantees sector alignment. External 16-byte aligned
+    // buffers can still use the portable packed verifier.
+    if (M > 4 && (reinterpret_cast<uintptr_t>(packed) & 31u)) {
+        ptq_gemv_packed_decode_q8(packed, weights, out, M, N, K, stream);
+        return;
+    }
     const auto* w = static_cast<const uint8_t*>(weights);
     const int warps = geometry.warps == 8 ? 8 : geometry.warps == 2 ? 2 : 4;
     auto launch = [&]<int Tokens, int Outputs, bool Even> {
