@@ -532,16 +532,45 @@ std::string tool_instructions(const AgentRequest& req, ToolSyntax syntax, bool q
                     "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
 }
 
+std::string special_token_text(const BpeTokenizer& tokenizer, int32_t id) {
+    if (id < 0) return {};
+    static constexpr std::array<std::string_view, 17> kKnownSpecials{
+        "<|begin_of_text|>", "<s>", "<bos>", "<|startoftext|>",
+        "<\xef\xbd\x9c" "begin\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>",
+        "[gMASK]", "</s>", "<eos>", "<|im_end|>", "<|eot_id|>", "<|eom_id|>",
+        "<|endoftext|>", "<|end|>", "<end_of_turn>", "<turn|>",
+        "<\xef\xbd\x9c" "end\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>",
+        "<|return|>"
+    };
+    for (const auto cand : kKnownSpecials) {
+        if (tokenizer.token_id(cand) == id) return std::string(cand);
+    }
+    return tokenizer.decode_token(id);
+}
+
 JsonObject build_jinja_context(const AgentRequest& req, const BpeTokenizer& tokenizer, const AgentPrompt& prompt,
                                const ServeBehaviorDefaults* server_defaults) {
     JsonArray jmsgs;
     for (const auto& msg : req.messages) {
-        JsonObject jm;
-        jm["role"] = msg.role == Role::system ? "system"
-                   : msg.role == Role::user ? "user"
-                   : msg.role == Role::assistant ? "assistant" : "tool";
+        const char* role_name = msg.role == Role::system ? "system"
+                              : msg.role == Role::user ? "user"
+                              : msg.role == Role::assistant ? "assistant" : "tool";
         std::string text, thought;
         JsonArray calls;
+        bool emitted_any = false;
+        auto flush_msg = [&](bool force) {
+            if (!force && text.empty() && thought.empty() && calls.empty()) return;
+            JsonObject jm;
+            jm["role"] = role_name;
+            jm["content"] = std::move(text);
+            if (!thought.empty()) jm["reasoning_content"] = std::move(thought);
+            if (!calls.empty()) jm["tool_calls"] = std::move(calls);
+            jmsgs.emplace_back(std::move(jm));
+            text.clear();
+            thought.clear();
+            calls.clear();
+            emitted_any = true;
+        };
         for (const auto& blk : msg.content) {
             if (const auto* t = std::get_if<Thought>(&blk)) thought += t->text;
             else if (const auto* s = std::get_if<std::string>(&blk)) text += *s;
@@ -550,17 +579,17 @@ JsonObject build_jinja_context(const AgentRequest& req, const BpeTokenizer& toke
                     {"id", c->id}, {"type", "function"},
                     {"function", JsonObject{{"name", c->name}, {"arguments", c->arguments}}}});
             } else if (const auto* r = std::get_if<ToolResult>(&blk)) {
-                jm["role"] = "tool";
-                jm["tool_call_id"] = r->call_id;
-                if (!r->name.empty()) jm["name"] = r->name;
-                if (r->is_error) text += "Tool error: ";
-                text += r->content;
+                flush_msg(false);
+                JsonObject tm;
+                tm["role"] = "tool";
+                tm["tool_call_id"] = r->call_id;
+                if (!r->name.empty()) tm["name"] = r->name;
+                tm["content"] = (r->is_error ? "Tool error: " : "") + r->content;
+                jmsgs.emplace_back(std::move(tm));
+                emitted_any = true;
             }
         }
-        jm["content"] = std::move(text);
-        if (!thought.empty()) jm["reasoning_content"] = std::move(thought);
-        if (!calls.empty()) jm["tool_calls"] = std::move(calls);
-        jmsgs.emplace_back(std::move(jm));
+        flush_msg(!emitted_any);
     }
     JsonArray jtools;
     if (req.choice != Choice::none) {
@@ -574,8 +603,8 @@ JsonObject build_jinja_context(const AgentRequest& req, const BpeTokenizer& toke
     ctx["messages"] = std::move(jmsgs);
     if (!jtools.empty()) ctx["tools"] = std::move(jtools);
     ctx["add_generation_prompt"] = true;
-    ctx["bos_token"] = tokenizer.bos_id() >= 0 ? tokenizer.decode_token(tokenizer.bos_id()) : std::string{};
-    ctx["eos_token"] = tokenizer.eos_id() >= 0 ? tokenizer.decode_token(tokenizer.eos_id()) : std::string{};
+    ctx["bos_token"] = special_token_text(tokenizer, tokenizer.bos_id());
+    ctx["eos_token"] = special_token_text(tokenizer, tokenizer.eos_id());
     if (req.generation.thinking_mode == ThinkingMode::disabled) ctx["enable_thinking"] = false;
     else if (req.generation.thinking_mode == ThinkingMode::enabled) ctx["enable_thinking"] = true;
     else if (server_defaults && server_defaults->enable_thinking.has_value())
@@ -712,14 +741,25 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
     if (format == ChatFormat::jinja && !tmpl.empty()) {
         try {
             prompt.text = render_jinja_template(tmpl, build_jinja_context(req, tokenizer, prompt, server_defaults));
-            const bool opens_thought =
-                prompt.text.ends_with("<think>\n") || prompt.text.ends_with("<think>") ||
-                prompt.text.ends_with("<|channel>thought\n") || prompt.text.ends_with("<|channel>thought") ||
-                prompt.text.ends_with("[THINK]\n") || prompt.text.ends_with("[THINK]") ||
-                prompt.text.ends_with("<|channel|>analysis<|message|>");
-            if (opens_thought) {
+            const bool opens_think = prompt.text.ends_with("<think>\n") || prompt.text.ends_with("<think>");
+            const bool opens_gemma = prompt.text.ends_with("<|channel>thought\n") || prompt.text.ends_with("<|channel>thought");
+            const bool opens_mistral = prompt.text.ends_with("[THINK]\n") || prompt.text.ends_with("[THINK]");
+            const bool opens_harmony = prompt.text.ends_with("<|channel|>analysis<|message|>");
+            if (opens_think || opens_gemma || opens_mistral || opens_harmony) {
                 prompt.open_thought = true;
                 prompt.thinking_enabled = true;
+                if (opens_gemma) {
+                    prompt.reasoning_template = ReasoningTemplate::gemma4;
+                    if (prompt.think_close_id < 0) prompt.think_close_id = tokenizer.token_id("<channel|>");
+                } else if (opens_mistral) {
+                    prompt.reasoning_template = ReasoningTemplate::mistral;
+                    if (prompt.think_close_id < 0) prompt.think_close_id = tokenizer.token_id("[/THINK]");
+                } else if (opens_harmony) {
+                    prompt.reasoning_template = ReasoningTemplate::harmony;
+                    if (prompt.think_close_id < 0) prompt.think_close_id = tokenizer.token_id("<|end|>");
+                } else if (prompt.think_close_id < 0) {
+                    prompt.think_close_id = tokenizer.token_id("</think>");
+                }
             }
             if (!prompt.open_thought) append_forced_tool_prefix();
             return prompt;
@@ -983,7 +1023,7 @@ AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer
     if (format == ChatFormat::chatml && prompt.text.ends_with(opening))
         prompt.text.resize(prompt.text.size() - opening.size());
     prompt.text += reasoning.generation_prefix;
-    append_forced_tool_prefix();
+    if (!prompt.open_thought) append_forced_tool_prefix();
     return prompt;
 }
 

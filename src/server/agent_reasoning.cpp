@@ -222,6 +222,7 @@ SamplingResolution apply_sampling_defaults(SamplingParams& s, const JsonObject& 
         set_preset(1.0f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
     } else if (arch == "deepseek2") {
         set_preset(thinking ? 0.6f : 0.7f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
+        mode_switched = !thinking && prompt.reasoning_template == ReasoningTemplate::deepseek;
     } else if (arch == "gpt_oss" || prompt.reasoning_template == ReasoningTemplate::harmony) {
         set_preset(1.0f, 1.0f, 0, 0.0f, 0.0f, 1.0f);
     } else if (arch == "minimax_m2") {
@@ -240,6 +241,7 @@ SamplingResolution apply_sampling_defaults(SamplingParams& s, const JsonObject& 
         set_preset(0.7f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
     } else if (arch == "glm4" || arch == "glm4_moe" || arch == "glm4_moe_lite" || arch == "glm_moe_dsa") {
         set_preset(thinking ? 1.0f : 0.7f, 0.95f, 0, 0.0f, 0.0f, 1.0f);
+        mode_switched = !thinking && prompt.reasoning_template == ReasoningTemplate::glm;
     }
 
     ModelSamplingDefaults resolved;

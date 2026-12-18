@@ -688,6 +688,560 @@ void test_agent_protocols() {
     std::cout << "[agent] Request replay, tool extraction, and SSE completion passed\n";
 }
 
+static void test_model_behavior_and_jinja_edge_cases() {
+    using namespace agent;
+    const auto check = [](bool ok, const char* label) {
+        if (!ok) throw std::runtime_error(std::string("Model behavior/Jinja edge case: ") + label);
+    };
+    const auto parse = [](const char* json, Protocol protocol = Protocol::chat) {
+        return parse_request(JsonValue::parse(json).as_object(), protocol);
+    };
+    auto make_family_tok = [](std::string arch, std::string pre, std::string tmpl,
+                              std::vector<std::string> specials,
+                              uint32_t bos_id = 1, uint32_t eos_id = 2,
+                              std::map<std::string, GgufMetaValue> extra_meta = {}) {
+        TestTempDirectory tmp{"model_edge"};
+        const auto path = (tmp.dir / "m.gguf").string();
+        std::vector<std::string> tokens = std::move(specials);
+        for (int b = 33; b <= 126; ++b) tokens.emplace_back(1, static_cast<char>(b));
+        std::map<std::string, GgufMetaValue> meta{
+            {"general.architecture", std::move(arch)},
+            {"tokenizer.ggml.model", std::string(pre == "gemma4" ? "gemma4" : "gpt2")},
+            {"tokenizer.ggml.pre", std::move(pre)},
+            {"tokenizer.ggml.tokens", std::move(tokens)},
+            {"tokenizer.ggml.bos_token_id", bos_id},
+            {"tokenizer.ggml.eos_token_id", eos_id},
+            {"tokenizer.chat_template", std::move(tmpl)},
+        };
+        for (auto& [k, v] : extra_meta) meta[k] = std::move(v);
+        GgufFile gguf;
+        BpeTokenizer tok;
+        std::string err;
+        if (!GgufFile::write_v3(path, meta, {}, &err) || !gguf.load(path, &err) || !tok.load_from_gguf(gguf))
+            throw std::runtime_error("Family edge fixture failed: " + err);
+        return tok;
+    };
+
+    // 1. Partial sampling metadata & partial request override coverage.
+    {
+        // Partial metadata (top_p / min_p / top_k without temperature) on unknown & omitted architectures.
+        {
+            ModelSamplingDefaults top_p_unknown;
+            top_p_unknown.architecture = "future_arch_v2";
+            top_p_unknown.top_p = 0.88f;
+            SamplingParams s_off, s_think;
+            AgentPrompt p_think;
+            p_think.thinking_enabled = true;
+            const auto r_off = apply_sampling_defaults(s_off, {}, {}, top_p_unknown);
+            const auto r_think = apply_sampling_defaults(s_think, {}, p_think, top_p_unknown);
+            check(std::abs(s_off.temperature - 0.7f) < 1e-4f && std::abs(s_off.top_p - 0.88f) < 1e-4f &&
+                  s_off.top_k == 40 && std::abs(s_off.min_p - 0.05f) < 1e-4f && r_off.source == "model_metadata",
+                  "Unknown arch top_p-only metadata fills non-thinking fallback cleanly");
+            check(std::abs(s_think.temperature - 0.6f) < 1e-4f && std::abs(s_think.top_p - 0.88f) < 1e-4f &&
+                  s_think.top_k == 40 && std::abs(s_think.min_p - 0.0f) < 1e-4f && r_think.source == "model_metadata",
+                  "Unknown arch top_p-only metadata adapts temperature and min_p when thinking is enabled");
+
+            ModelSamplingDefaults top_p_omitted_arch;
+            top_p_omitted_arch.top_p = 0.9f;
+            SamplingParams s_syn;
+            apply_sampling_defaults(s_syn, {}, {}, top_p_omitted_arch);
+            check(std::abs(s_syn.temperature - 0.7f) < 1e-4f && std::abs(s_syn.top_p - 0.9f) < 1e-4f,
+                  "Omitted-arch top_p-only metadata still avoids greedy collapse");
+
+            ModelSamplingDefaults min_p_only;
+            min_p_only.architecture = "future_arch_v2";
+            min_p_only.min_p = 0.08f;
+            SamplingParams s_minp;
+            apply_sampling_defaults(s_minp, {}, {}, min_p_only);
+            check(std::abs(s_minp.temperature - 0.7f) < 1e-4f && std::abs(s_minp.min_p - 0.08f) < 1e-4f &&
+                  std::abs(s_minp.top_p - 0.95f) < 1e-4f && s_minp.top_k == 40,
+                  "min_p-only metadata avoids greedy collapse and preserves min_p");
+
+            ModelSamplingDefaults explicit_zero_temp;
+            explicit_zero_temp.architecture = "future_arch_v2";
+            explicit_zero_temp.temperature = 0.0f;
+            explicit_zero_temp.top_p = 0.9f;
+            SamplingParams s_zero;
+            apply_sampling_defaults(s_zero, {}, {}, explicit_zero_temp);
+            check(s_zero.temperature == 0.0f && std::abs(s_zero.top_p - 0.9f) < 1e-4f,
+                  "Explicit metadata temperature=0.0 is preserved without fallback overwrite");
+        }
+
+        // Partial HTTP request (top_p without temperature) across all 6 target families.
+        struct FamilyPartialCase {
+            const char* arch;
+            bool thinking;
+            float expected_temp;
+            int expected_top_k;
+        };
+        const auto partial_req_body = JsonValue::parse(R"({"top_p":0.85})").as_object();
+        for (const auto& fc : std::array<FamilyPartialCase, 6>{{
+                 {"gemma4", false, 1.0f, 64},
+                 {"deepseek_v4", true, 1.0f, 0},
+                 {"llama", false, 0.6f, 0},
+                 {"mistral", false, 0.7f, 0},
+                 {"phi3", false, 0.7f, 0},
+                 {"glm_moe_dsa", true, 1.0f, 0},
+             }}) {
+            ModelSamplingDefaults m;
+            m.architecture = fc.arch;
+            AgentPrompt p;
+            p.thinking_enabled = fc.thinking;
+            auto s = parse_generation(partial_req_body, "max_tokens").sampling;
+            const auto res = apply_sampling_defaults(s, partial_req_body, p, m);
+            check(std::abs(s.temperature - fc.expected_temp) < 1e-4f && std::abs(s.top_p - 0.85f) < 1e-4f &&
+                  s.top_k == fc.expected_top_k && res.source == "request+family_preset",
+                  "Partial client top_p request preserves each family's native temperature");
+        }
+
+        // Server CLI partial override (top_p without temperature) preserves family temperature.
+        {
+            ServeBehaviorDefaults srv;
+            srv.top_p = 0.92f;
+            ModelSamplingDefaults llama_m;
+            llama_m.architecture = "llama";
+            SamplingParams s;
+            const auto res = apply_sampling_defaults(s, {}, {}, llama_m, &srv);
+            check(std::abs(s.temperature - 0.6f) < 1e-4f && std::abs(s.top_p - 0.92f) < 1e-4f &&
+                  res.source == "server_cli",
+                  "Server CLI partial top_p override preserves family temperature");
+        }
+
+        // GLM4 & DeepSeek2 thinking-off mode switch overrides thinking metadata with non-thinking preset.
+        {
+            ModelSamplingDefaults glm_meta;
+            glm_meta.architecture = "glm4";
+            glm_meta.temperature = 1.0f;
+            AgentPrompt glm_off;
+            glm_off.reasoning_template = ReasoningTemplate::glm;
+            glm_off.thinking_enabled = false;
+            SamplingParams s_glm;
+            const auto r_glm = apply_sampling_defaults(s_glm, {}, glm_off, glm_meta);
+            check(std::abs(s_glm.temperature - 0.7f) < 1e-4f && r_glm.source == "family_preset",
+                  "GLM4 disabling thinking switches away from thinking metadata to 0.7 preset");
+
+            ModelSamplingDefaults ds_meta;
+            ds_meta.architecture = "deepseek2";
+            ds_meta.temperature = 0.6f;
+            AgentPrompt ds_off;
+            ds_off.reasoning_template = ReasoningTemplate::deepseek;
+            ds_off.thinking_enabled = false;
+            SamplingParams s_ds;
+            const auto r_ds = apply_sampling_defaults(s_ds, {}, ds_off, ds_meta);
+            check(std::abs(s_ds.temperature - 0.7f) < 1e-4f && r_ds.source == "family_preset",
+                  "DeepSeek2 disabling thinking switches away from thinking metadata to 0.7 preset");
+        }
+
+        // HF generation_config.json with top_p only (no temperature) loaded from disk avoids greedy collapse.
+        {
+            TestTempDirectory hf_partial{"hf_partial_top_p"};
+            auto write_file = [](const std::filesystem::path& p, std::string_view body) {
+                std::ofstream out(p, std::ios::binary);
+                out.write(body.data(), static_cast<std::streamsize>(body.size()));
+            };
+            write_file(hf_partial.dir / "tokenizer.json", R"({
+                "version":"1.0",
+                "added_tokens":[{"id":0,"content":"<|begin_of_text|>","special":true},{"id":1,"content":"<|eot_id|>","special":true}],
+                "model":{"type":"BPE","vocab":{"<|begin_of_text|>":0,"<|eot_id|>":1,"hi":2},"merges":[]}
+            })");
+            write_file(hf_partial.dir / "config.json", R"({"model_type":"custom_unseen_llm","eos_token_id":1})");
+            write_file(hf_partial.dir / "generation_config.json", R"({"top_p":0.91})");
+            BpeTokenizer tok;
+            std::string err;
+            check(tok.load_from_json((hf_partial.dir / "tokenizer.json").string(), &err), "HF partial fixture loads");
+            SamplingParams s;
+            const auto res = apply_sampling_defaults(s, {}, {}, tok.sampling_defaults());
+            check(std::abs(s.temperature - 0.7f) < 1e-4f && std::abs(s.top_p - 0.91f) < 1e-4f &&
+                  s.top_k == 40 && res.source == "model_metadata",
+                  "HF generation_config.json with top_p only resolves non-greedy fallback");
+        }
+    }
+
+    // 2. Multi-family native protocol, forced-tool, and reasoning edge cases (Gemma4, DeepSeek-V4, Llama3, Mistral, Phi, GLM).
+    {
+        // Gemma4: thinking + system + tools + parallel <|tool_call> + named forced tool + error tool_response.
+        const auto gemma_tok = make_family_tok("gemma4", "gemma4", "<|turn>model\n",
+            {"<pad>", "<bos>", "<turn|>", "<|turn>", "<|think|>", "<|channel>", "<channel|>",
+             "<|tool>", "<tool|>", "<|tool_call>", "<tool_call|>", "<|tool_response>", "<tool_response|>", "<|\"|>"});
+        const auto g4_req = parse(R"({
+            "messages":[
+                {"role":"system","content":"Be precise."},
+                {"role":"user","content":"Check weather and time"},
+                {"role":"assistant","content":null,"tool_calls":[
+                    {"type":"function","id":"c1","function":{"name":"weather","arguments":"{\"city\":\"Paris, FR\"}"}},
+                    {"type":"function","id":"c2","function":{"name":"clock","arguments":"{\"tz\":\"UTC\"}"}}
+                ]},
+                {"role":"tool","tool_call_id":"c1","content":"{\"temp\":21}"},
+                {"role":"tool","tool_call_id":"c2","content":"12:00"}
+            ],
+            "tools":[
+                {"type":"function","function":{"name":"weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}},
+                {"type":"function","function":{"name":"clock","description":"Get time","parameters":{"type":"object","properties":{"tz":{"type":"string"}}}}}
+            ],
+            "enable_thinking":true
+        })");
+        const auto g4_prompt = render_prompt(g4_req, gemma_tok);
+        check(g4_prompt.text.starts_with("<|turn>system\n<|think|>\nBe precise.") &&
+              g4_prompt.text.find("<|tool>declaration:weather") != std::string::npos &&
+              g4_prompt.text.find("<|tool_response>response:weather{temp:21}<tool_response|>"
+                                  "<|tool_response>response:clock{value:<|\"|>12:00<|\"|>}<tool_response|>") != std::string::npos,
+              "Gemma4 merges thinking tag, system prompt, tools, and consecutive tool responses");
+
+        auto g4_named = g4_req;
+        g4_named.choice = Choice::named;
+        g4_named.tool_name = "weather";
+        const auto g4_named_prompt = render_prompt(g4_named, gemma_tok);
+        check(!g4_named_prompt.open_thought &&
+              g4_named_prompt.text.ends_with("<|tool_call>call:weather{"),
+              "Gemma4 named tool_choice disables thinking and prefills call prefix");
+        std::vector<ToolCall> g4_calls;
+        ToolParser g4_named_parser(g4_named, g4_named_prompt, [](std::string_view) {},
+                                   [&](ToolCall c) { g4_calls.push_back(std::move(c)); });
+        g4_named_parser.push("city:<|\"|>Lyon, FR: 69000<|\"|>}<tool_call|>");
+        g4_named_parser.finish();
+        check(g4_calls.size() == 1 && g4_calls[0].name == "weather" &&
+              g4_calls[0].arguments.at("city").as_string() == "Lyon, FR: 69000",
+              "Gemma4 named forced-tool parser handles commas/colons inside <|\"> strings");
+
+        // DeepSeek-V4: forced tool must NOT inject tool prefix into open <think>\n; disabling thinking enables forced prefix.
+        const auto dsv4_tok = make_family_tok("deepseek_v4", "deepseek-v3",
+            "{{ '<\xef\xbd\x9c" "User\xef\xbd\x9c><\xef\xbd\x9c" "Assistant\xef\xbd\x9c><think>' }}",
+            {"<pad>", "<\xef\xbd\x9c" "begin\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>",
+             "<\xef\xbd\x9c" "end\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>",
+             "<\xef\xbd\x9c" "User\xef\xbd\x9c>", "<\xef\xbd\x9c" "Assistant\xef\xbd\x9c>",
+             "<think>", "</think>",
+             "<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "begin\xef\xbd\x9c>",
+             "<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "end\xef\xbd\x9c>",
+             "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "begin\xef\xbd\x9c>",
+             "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>",
+             "<\xef\xbd\x9c" "tool\xe2\x96\x81" "sep\xef\xbd\x9c>"});
+        const auto ds_req_open = parse(R"({
+            "messages":[{"role":"user","content":"Run lookup"}],
+            "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],
+            "tool_choice":{"type":"function","function":{"name":"lookup"}}
+        })");
+        const auto ds_open_prompt = render_prompt(ds_req_open, dsv4_tok);
+        check(ds_open_prompt.open_thought && ds_open_prompt.call_prefix.empty() &&
+              ds_open_prompt.text.ends_with("<\xef\xbd\x9c" "Assistant\xef\xbd\x9c><think>\n"),
+              "DeepSeek-V4 open thought never injects forced tool prefix inside <think>");
+        const auto ds_req_off = parse(R"({
+            "messages":[{"role":"user","content":"Run lookup"}],
+            "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],
+            "tool_choice":{"type":"function","function":{"name":"lookup"}},
+            "enable_thinking":false
+        })");
+        const auto ds_off_prompt = render_prompt(ds_req_off, dsv4_tok);
+        check(!ds_off_prompt.open_thought && !ds_off_prompt.call_prefix.empty() &&
+              ds_off_prompt.text.find("<think>\n\n</think>\n<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "begin\xef\xbd\x9c>") != std::string::npos,
+              "DeepSeek-V4 with thinking explicitly disabled injects forced tool prefix after closed thought");
+        std::vector<ToolCall> ds_calls;
+        ToolParser ds_forced_parser(ds_req_off, ds_off_prompt, [](std::string_view) {},
+                                    [&](ToolCall c) { ds_calls.push_back(std::move(c)); });
+        ds_forced_parser.push("{\"id\":7}\n```<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>"
+                              "<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "end\xef\xbd\x9c>");
+        ds_forced_parser.finish();
+        check(ds_calls.size() == 1 && ds_calls[0].name == "lookup" && ds_calls[0].arguments.at("id").as_int() == 7,
+              "DeepSeek-V4 forced-tool continuation parses cleanly");
+
+        // Llama3: Cutting Knowledge Date + tools_in_user_message + ipython tool replay + <|python_tag|> call.
+        const auto llama3_tok = make_family_tok("llama", "llama-bpe",
+            "<|start_header_id|> Cutting Knowledge Date: December 2023 tools_in_user_message",
+            {"<pad>", "<|begin_of_text|>", "<|eot_id|>", "<|start_header_id|>", "<|end_header_id|>", "<|python_tag|>"});
+        const auto l3_req = parse(R"({
+            "messages":[
+                {"role":"user","content":"Find docs"},
+                {"role":"assistant","content":null,"tool_calls":[{"type":"function","id":"t1","function":{"name":"search","arguments":"{\"q\":\"kv\"}"}}]},
+                {"role":"tool","tool_call_id":"t1","content":"line1\n\"ok\""}
+            ],
+            "tools":[{"type":"function","function":{"name":"search","description":"Search","parameters":{"type":"object"}}}]
+        })");
+        const auto l3_prompt = render_prompt(l3_req, llama3_tok);
+        check(llama3_tok.chat_format() == ChatFormat::llama && l3_prompt.tool_syntax == ToolSyntax::llama_json &&
+              l3_prompt.text.find("Environment: ipython\nCutting Knowledge Date: December 2023") != std::string::npos &&
+              l3_prompt.text.find("<|start_header_id|>user<|end_header_id|>\n\nGiven the following functions") != std::string::npos &&
+              l3_prompt.text.find("<|start_header_id|>ipython<|end_header_id|>\n\n\"line1\\n\\\"ok\\\"\"<|eot_id|>") != std::string::npos,
+              "Llama3 injects Environment: ipython, places tools in user turn, and JSON-escapes ipython tool results");
+        std::vector<ToolCall> l3_calls;
+        ToolParser l3_parser(l3_req, l3_prompt, [](std::string_view) {}, [&](ToolCall c) { l3_calls.push_back(std::move(c)); });
+        l3_parser.push("<|python_tag|>{\"name\":\"search\",\"parameters\":{\"q\":\"rope\"}}");
+        l3_parser.finish();
+        check(l3_calls.size() == 1 && l3_calls[0].name == "search" && l3_calls[0].arguments.at("q").as_string() == "rope",
+              "Llama3 <|python_tag|> function call parses parameters cleanly");
+
+        // Mistral: Devstral name[ARGS]{...} sequential calls + stringified JSON array arguments.
+        const auto mis_tok = make_family_tok("mistral", "tekken", "[INST] [/INST] [TOOL_CALLS]",
+            {"<pad>", "<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
+             "[THINK]", "[/THINK]", "[TOOL_CALLS]"});
+        const auto mis_req = parse(R"({
+            "messages":[{"role":"user","content":"Do two calls"}],
+            "tools":[
+                {"type":"function","function":{"name":"alpha","parameters":{"type":"object"}}},
+                {"type":"function","function":{"name":"beta","parameters":{"type":"object"}}}
+            ]
+        })");
+        const auto mis_prompt = render_prompt(mis_req, mis_tok);
+        std::vector<ToolCall> mis_calls;
+        ToolParser mis_parser(mis_req, mis_prompt, [](std::string_view) {}, [&](ToolCall c) { mis_calls.push_back(std::move(c)); });
+        mis_parser.push("[TOOL_CALLS]alpha[ARGS]{\"x\":1}[TOOL_CALLS]beta[ARGS]{\"y\":\"two\"}");
+        mis_parser.finish();
+        check(mis_calls.size() == 2 && mis_calls[0].name == "alpha" && mis_calls[0].arguments.at("x").as_int() == 1 &&
+              mis_calls[1].name == "beta" && mis_calls[1].arguments.at("y").as_string() == "two",
+              "Mistral/Devstral sequential name[ARGS]{...} tool calls parse cleanly");
+
+        // Phi & GLM native summaries + GLM clear_thinking / observation role.
+        const auto phi_tok = make_family_tok("phi3", "", "",
+            {"<pad>", "<|endoftext|>", "<|end|>", "<|system|>", "<|user|>", "<|assistant|>"});
+        const auto phi_summary = model_behavior_summary(phi_tok);
+        check(phi_summary.at("chat_format").as_string() == "phi" &&
+              phi_summary.at("template_kind").as_string() == "phi" &&
+              std::abs(phi_summary.at("sampling_defaults").as_object().at("temperature").as_double() - 0.7) < 1e-4,
+              "Phi model behavior summary reports phi format/kind and 0.7 temperature");
+
+        const auto glm_tok = make_family_tok("glm4", "", "[gMASK]<sop><|user|><think></think>",
+            {"<pad>", "[gMASK]", "<|endoftext|>", "<sop>", "<|user|>", "<|assistant|>", "<|observation|>", "<think>", "</think>"});
+        const auto glm_req = parse(R"({
+            "messages":[
+                {"role":"user","content":"U1"},
+                {"role":"assistant","reasoning_content":"OLD_GLM","content":"A1"},
+                {"role":"user","content":"U2"}
+            ],
+            "chat_template_kwargs":{"clear_thinking":true},
+            "enable_thinking":false
+        })");
+        const auto glm_prompt = render_prompt(glm_req, glm_tok);
+        check(glm_tok.chat_format() == ChatFormat::glm &&
+              glm_prompt.text.find("OLD_GLM") == std::string::npos &&
+              glm_prompt.text.ends_with("<|assistant|>\n<think>\n\n</think>\n"),
+              "GLM4 honors clear_thinking=true and closes thought when thinking is disabled");
+    }
+
+    // 3. Complex Jinja2 template edge cases across Gemma4, DeepSeek-V4, Llama3, Mistral, Phi, GLM.
+    {
+        // 3a. bos_token & eos_token in Jinja context resolve to literal special token strings (not empty).
+        struct BosEosCase {
+            const char *arch, *bos, *eos;
+        };
+        for (const auto& [arch, bos, eos] : std::array<BosEosCase, 4>{{
+                 {"llama", "<|begin_of_text|>", "<|eot_id|>"},
+                 {"mistral", "<s>", "</s>"},
+                 {"deepseek_v4", "<\xef\xbd\x9c" "begin\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>",
+                                 "<\xef\xbd\x9c" "end\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>"},
+                 {"gemma4", "<bos>", "<turn|>"},
+             }}) {
+            auto tok = make_family_tok(arch, "", "", {"<pad>", bos, eos});
+            TestTempDirectory jdir{"jinja_bos_eos"};
+            const auto jpath = jdir.dir / "bos_eos.jinja";
+            {
+                std::ofstream jf(jpath, std::ios::binary);
+                jf << "{{ bos_token }}{%- for m in messages -%}[{{ m.role }}:{{ m.content }}]{{ eos_token }}{%- endfor -%}";
+            }
+            std::string err;
+            check(tok.set_chat_template_override(jpath.string(), true, &err), "Set bos/eos Jinja override");
+            const auto req = parse(R"({"messages":[{"role":"user","content":"ping"}]})");
+            const auto rendered = render_prompt(req, tok);
+            check(rendered.text == std::string(bos) + "[user:ping]" + eos,
+                  "Jinja context exposes literal bos_token and eos_token strings");
+        }
+
+        // 3b. Custom Jinja templates opening Gemma4/Mistral/Harmony/DeepSeek thoughts set reasoning_template & think_close_id.
+        struct JinjaThoughtCase {
+            const char* close_tok;
+            const char* open_tag;
+            const char* model_out;
+            ReasoningTemplate expected_tmpl;
+        };
+        for (const auto& tc : std::array<JinjaThoughtCase, 4>{{
+                 {"<channel|>", "<|channel>thought\n", "pondering<channel|>final4", ReasoningTemplate::gemma4},
+                 {"[/THINK]", "[THINK]", "steps[/THINK]doneM", ReasoningTemplate::mistral},
+                 {"<|end|>", "<|channel|>analysis<|message|>", "analyze<|end|>ansH", ReasoningTemplate::harmony},
+                 {"</think>", "<think>\n", "reason</think>ansD", ReasoningTemplate::generic},
+             }}) {
+            auto tok = make_family_tok("custom", "", "", {"<pad>", "<bos>", "<eos>", tc.close_tok});
+            TestTempDirectory jdir{"jinja_thought"};
+            const auto jpath = jdir.dir / "thought.jinja";
+            {
+                std::ofstream jf(jpath, std::ios::binary);
+                jf << "{%- for m in messages -%}{{ m.content }}{%- endfor -%}" << tc.open_tag;
+            }
+            std::string err;
+            check(tok.set_chat_template_override(jpath.string(), true, &err), "Set thought Jinja override");
+            const auto req = parse(R"({"messages":[{"role":"user","content":"Q"}]})");
+            const auto prompt = render_prompt(req, tok);
+            check(prompt.open_thought && prompt.thinking_enabled &&
+                  prompt.reasoning_template == tc.expected_tmpl &&
+                  prompt.think_close_id == tok.token_id(tc.close_tok),
+                  "Jinja thought opening tag sets matching reasoning_template and think_close_id");
+            std::string thought, answer;
+            ToolParser parser(req, prompt, [&](std::string_view s) { answer += s; }, [](ToolCall) {},
+                              [&](std::string_view s) { thought += s; });
+            for (char c : std::string_view(tc.model_out)) parser.push(std::string_view(&c, 1));
+            parser.finish();
+            check(!thought.empty() && !answer.empty() && !parser.in_thought(),
+                  "ToolParser cleanly closes Jinja-opened thought on family-specific delimiter");
+        }
+
+        // 3c. Anthropic multi-tool_result in a single user message expands into distinct tool messages for Jinja.
+        {
+            auto tok = make_family_tok("custom", "", "", {"<pad>", "<bos>", "<eos>"});
+            TestTempDirectory jdir{"jinja_multi_tool"};
+            const auto jpath = jdir.dir / "multi_tool.jinja";
+            {
+                std::ofstream jf(jpath, std::ios::binary);
+                jf << "{%- for m in messages -%}"
+                      "[{{ m.role }}"
+                      "{%- if m.tool_call_id is defined %}:{{ m.tool_call_id }}:{{ m.name|default('') }}{% endif -%}"
+                      "={{ m.content }}]"
+                      "{%- endfor -%}";
+            }
+            std::string err;
+            check(tok.set_chat_template_override(jpath.string(), true, &err), "Set multi-tool Jinja override");
+            const auto req = parse(R"({
+                "messages":[
+                    {"role":"user","content":"run two"},
+                    {"role":"assistant","content":[
+                        {"type":"tool_use","id":"id1","name":"f1","input":{}},
+                        {"type":"tool_use","id":"id2","name":"f2","input":{}}
+                    ]},
+                    {"role":"user","content":[
+                        {"type":"tool_result","tool_use_id":"id1","content":"r1"},
+                        {"type":"tool_result","tool_use_id":"id2","content":"r2","is_error":true},
+                        {"type":"text","text":"follow-up"}
+                    ]}
+                ]
+            })", Protocol::messages);
+            const auto rendered = render_prompt(req, tok);
+            check(rendered.text.find("[tool:id1:f1=r1][tool:id2:f2=Tool error: r2][user=follow-up]") != std::string::npos,
+                  "Anthropic multi-tool_result user message expands into separate tool entries in Jinja context");
+        }
+
+        // 3d. Gemma4-style recursive macro + items + sort + extra_template_kwargs.
+        {
+            const std::string gemma_macro_tmpl = R"jinja(
+{%- macro fmt_val(v) -%}
+{%- if v is string -%}<|"|>{{ v }}<|"|>
+{%- elif v is mapping -%}{
+{%- for k, val in v | items -%}
+{%- if not loop.first %},{% endif -%}{{ k }}:{{ fmt_val(val) }}
+{%- endfor -%}}
+{%- elif v is sequence -%}[
+{%- for item in v -%}
+{%- if not loop.first %},{% endif -%}{{ fmt_val(item) }}
+{%- endfor -%}]
+{%- else -%}{{ v | tojson }}
+{%- endif -%}
+{%- endmacro -%}
+{{- tag_prefix|default('') -}}
+{%- for t in tools -%}
+declaration:{{ t.function.name }}{{ fmt_val(t.function.parameters) }}
+{%- endfor -%}
+)jinja";
+            auto tok = make_family_tok("gemma4", "gemma4", "", {"<pad>", "<bos>", "<turn|>"});
+            TestTempDirectory jdir{"jinja_gemma_macro"};
+            const auto jpath = jdir.dir / "gemma_macro.jinja";
+            {
+                std::ofstream jf(jpath, std::ios::binary);
+                jf << gemma_macro_tmpl;
+            }
+            std::string err;
+            check(tok.set_chat_template_override(jpath.string(), true, &err), "Set Gemma macro Jinja override");
+            const auto req = parse(R"({
+                "messages":[{"role":"user","content":"go"}],
+                "tools":[{"type":"function","function":{"name":"calc","parameters":{"type":"object","required":["a","b"]}}}],
+                "chat_template_kwargs":{"tag_prefix":"<|tool>"}
+            })");
+            const auto rendered = render_prompt(req, tok);
+            check(rendered.text == "<|tool>declaration:calc{required:[<|\"|>a<|\"|>,<|\"|>b<|\"|>],type:<|\"|>object<|\"|>}",
+                  "Recursive Jinja macro formats nested schema objects, arrays, and extra_template_kwargs");
+        }
+
+        // 3e. DeepSeek-V4 / GLM-style last_user_idx namespace + clear_thinking + generation block + tojson.
+        {
+            const std::string ds_glm_tmpl = R"jinja(
+{%- set ns = namespace(last_user=-1) -%}
+{%- for m in messages -%}
+{%- if m.role == 'user' -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}
+{%- endfor -%}
+{%- for m in messages -%}
+{%- if m.role == 'assistant' -%}
+{%- generation -%}
+{%- if m.reasoning_content is defined and (not clear_thinking|default(false) or loop.index0 > ns.last_user) -%}
+<think>{{ m.reasoning_content }}</think>
+{%- endif -%}
+{{ m.content }}
+{%- if m.tool_calls is defined -%}
+{%- for tc in m.tool_calls -%}[CALL:{{ tc.function.name }}={{ tc.function.arguments | tojson }}]{%- endfor -%}
+{%- endif -%}
+{%- endgeneration -%}
+{%- else -%}[{{ m.role }}:{{ m.content }}]{%- endif -%}
+{%- endfor -%}
+)jinja";
+            const JsonObject ctx{
+                {"messages", JsonArray{
+                    JsonObject{{"role", "user"}, {"content", "u1"}},
+                    JsonObject{{"role", "assistant"}, {"reasoning_content", "old"}, {"content", "a1"}},
+                    JsonObject{{"role", "user"}, {"content", "u2"}},
+                    JsonObject{{"role", "assistant"}, {"reasoning_content", "new"}, {"content", "a2"},
+                               {"tool_calls", JsonArray{JsonObject{{"function", JsonObject{{"name", "fn"}, {"arguments", JsonObject{{"k", 1}}}}}}}}}
+                }},
+                {"clear_thinking", true},
+            };
+            const auto out = render_jinja_template(ds_glm_tmpl, ctx);
+            check(out == "[user:u1]a1[user:u2]<think>new</think>a2[CALL:fn={\"k\":1}]",
+                  "DeepSeek/GLM Jinja template strips old reasoning, keeps post-last-user reasoning, and handles generation+tojson");
+        }
+
+        // 3f. Llama3/Mistral/Phi Jinja features: strftime_now, slice messages[1:], selectattr/rejectattr/map/join,
+        //     block {% set %}, default(boolean=true), break/continue, and raise_exception error propagation.
+        {
+            const std::string complex_tmpl = R"jinja(
+{%- set year = strftime_now('%Y') -%}
+{%- set header -%}SYS:{{ messages[0].content if messages[0].role == 'system' else 'none' }}{%- endset -%}
+{%- set rest = messages[1:] if messages[0].role == 'system' else messages -%}
+{%- set users = rest | selectattr('role', 'equalto', 'user') | map(attribute='content') | join('+') -%}
+{%- set non_sys = messages | rejectattr('role', 'equalto', 'system') | length -%}
+{%- set ns = namespace(seen='') -%}
+{%- for m in rest -%}
+{%- if m.role == 'assistant' -%}{%- continue -%}{%- endif -%}
+{%- set ns.seen = ns.seen ~ (m.content | default('empty', boolean=true)) ~ ',' -%}
+{%- if m.content == 'stop' -%}{%- break -%}{%- endif -%}
+{%- endfor -%}
+{{ year|length }}|{{ header }}|{{ users }}|{{ non_sys }}|{{ ns.seen -}}
+)jinja";
+            const JsonObject ctx{
+                {"messages", JsonArray{
+                    JsonObject{{"role", "system"}, {"content", "S"}},
+                    JsonObject{{"role", "user"}, {"content", ""}},
+                    JsonObject{{"role", "assistant"}, {"content", "skip"}},
+                    JsonObject{{"role", "user"}, {"content", "stop"}},
+                    JsonObject{{"role", "user"}, {"content", "after"}},
+                }}
+            };
+            const auto out = render_jinja_template(complex_tmpl, ctx);
+            check(out == "4|SYS:S|+stop+after|4|empty,stop,",
+                  "Complex Jinja covers strftime_now, block set, slice, selectattr/rejectattr/map/join, default(boolean), break/continue");
+
+            auto err_tok = make_family_tok("custom", "", "", {"<pad>", "<bos>", "<eos>"});
+            TestTempDirectory jdir{"jinja_raise"};
+            const auto jpath = jdir.dir / "raise.jinja";
+            {
+                std::ofstream jf(jpath, std::ios::binary);
+                jf << "{%- if messages[0].role != 'system' -%}{{ raise_exception('system required') }}{%- endif -%}";
+            }
+            std::string err;
+            check(err_tok.set_chat_template_override(jpath.string(), true, &err), "Set raise_exception Jinja override");
+            bool threw = false;
+            try {
+                (void)render_prompt(parse(R"({"messages":[{"role":"user","content":"hi"}]})"), err_tok);
+            } catch (const std::invalid_argument& e) {
+                threw = std::string_view(e.what()).find("system required") != std::string_view::npos;
+            }
+            check(threw, "Jinja raise_exception propagates cleanly as std::invalid_argument");
+        }
+    }
+
+    std::cout << "  [PASS] Model behavior, partial sampling metadata, and 6-family Jinja edge cases\n";
+}
+
 void test_agent_reasoning() {
     using namespace agent;
     test_native_reasoning();
@@ -1232,6 +1786,7 @@ void test_agent_reasoning() {
         check(broken_calls == 0 && !broken_parser.truncated_call() && broken_text.find("unquoted") != std::string::npos,
               "Irrecoverable malformed JSON inside closed <tool_call> must emit raw text cleanly");
     }
+    test_model_behavior_and_jinja_edge_cases();
     std::cout << "[agent] Thinking tags, reasoning streaming and non-streaming for all three protocols passed\n";
 }
 
