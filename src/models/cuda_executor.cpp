@@ -1327,6 +1327,42 @@ bool launch_cuda_spec_graph(cudaStream_t stream, CudaSpecGraphEntry& entry, Cuda
     return true;
 }
 
+struct CudaExecutor::VerifyHostStaging {
+    static constexpr int kMaxRows = MtpDepthController::max_depth + 1;
+    std::unique_ptr<void, decltype(&cuda_host_free)> block{nullptr, cuda_host_free};
+    int32_t* ids = nullptr;
+    int32_t* positions = nullptr;
+    int32_t* argmax = nullptr;
+    int32_t* repeat = nullptr;
+    float* topk_vals = nullptr;
+    int32_t* topk_ids = nullptr;
+
+    void init(CudaContext& ctx) {
+        if (block) return;
+        const auto device = ctx.activate();
+        const size_t topk_elems = static_cast<size_t>(kMaxRows) * cuda_ops::kTopKMax;
+        const size_t bytes =
+            (16 + 16 + 16 + cuda_ops::kTopKMaxRepeatWindow + topk_elems) * sizeof(int32_t) +
+            topk_elems * sizeof(float);
+        void* raw = nullptr;
+        if (cudaHostAlloc(&raw, bytes, cudaHostAllocDefault) != cudaSuccess) return;
+        block.reset(raw);
+        auto* p32 = static_cast<int32_t*>(raw);
+        ids = p32; p32 += 16;
+        positions = p32; p32 += 16;
+        argmax = p32; p32 += 16;
+        repeat = p32; p32 += cuda_ops::kTopKMaxRepeatWindow;
+        topk_ids = p32; p32 += topk_elems;
+        topk_vals = reinterpret_cast<float*>(p32);
+    }
+};
+
+CudaExecutor::VerifyHostStaging& CudaExecutor::ensure_verify_staging(CudaContext& ctx) {
+    if (!verify_staging_) verify_staging_ = std::make_shared<VerifyHostStaging>();
+    verify_staging_->init(ctx);
+    return *verify_staging_;
+}
+
 bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& input, int pos, bool use_fused,
                                std::vector<float>& logits, std::vector<int32_t>& argmax, bool greedy,
                                 bool retain_last_logits, Verify* capture, const Tensor* caller_logits, DraftProvider* draft,
@@ -1338,6 +1374,8 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
     const auto device = ctx.activate();
     auto& arena = ctx.scratch_arena();
     auto restore = arena.scoped_rewind();
+    auto& staging = ensure_verify_staging(ctx);
+    const bool use_pinned = staging.block != nullptr && rows <= VerifyHostStaging::kMaxRows;
     const int vocab = weights_.config().vocab_size;
     validate_token_ids(input, pos, vocab);
     const int H = static_cast<int>(weights_.embeddings().shape[1]);
@@ -1354,11 +1392,17 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
     if (capture && (capture->native_mtp || capture->enabled || verify_decode_math)) {
         positions = cuda_scratch(ctx, {rows + 1}, DType::I32);
         if (capture->mtp_rows.data) nextn = capture->mtp_rows.slice_dim0(1, rows).ptr<float>();
-        std::iota(base.begin(), base.begin() + rows + 1, pos);
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(positions.ptr(), base.data(), positions.nbytes(),
+        int* pos_src = use_pinned ? staging.positions : base.data();
+        std::iota(pos_src, pos_src + rows + 1, pos);
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(positions.ptr(), pos_src, positions.nbytes(),
                                             cudaMemcpyHostToDevice, ctx.stream()));
     }
-    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.ptr(), input.data(), rows * sizeof(int32_t),
+    const int32_t* ids_src = input.data();
+    if (use_pinned) {
+        std::memcpy(staging.ids, input.data(), static_cast<size_t>(rows) * sizeof(int32_t));
+        ids_src = staging.ids;
+    }
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.ptr(), ids_src, rows * sizeof(int32_t),
                                         cudaMemcpyHostToDevice, ctx.stream()));
     const auto& ir = use_fused ? weights_.fused_ir() : weights_.raw_ir();
     CudaIRWorkspace ws(ir, &weights_);
@@ -1479,8 +1523,11 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
     }
     if (greedy) {
         argmax.resize(rows);
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(argmax.data(), ids.ptr(), rows * sizeof(int32_t),
+        int32_t* dst = use_pinned ? staging.argmax : argmax.data();
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, ids.ptr(), rows * sizeof(int32_t),
                                             cudaMemcpyDeviceToHost, ctx.stream()));
+        ctx.synchronize();
+        if (use_pinned) std::memcpy(argmax.data(), staging.argmax, static_cast<size_t>(rows) * sizeof(int32_t));
     } else if (topk && topk->k > 0 && topk->k <= cuda_ops::kTopKMax && topk->values && topk->indices) {
         const int k = std::min(vocab, topk->k);
         const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(k);
@@ -1497,7 +1544,12 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
             repeat_hist_len = static_cast<int>(std::min(topk->repeat_history.size(), static_cast<size_t>(repeat_win)));
             const auto tail = topk->repeat_history.last(static_cast<size_t>(repeat_hist_len));
             dev_repeat = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(repeat_hist_len) * sizeof(int32_t)));
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev_repeat, tail.data(),
+            const int32_t* rep_src = tail.data();
+            if (use_pinned) {
+                std::memcpy(staging.repeat, tail.data(), static_cast<size_t>(repeat_hist_len) * sizeof(int32_t));
+                rep_src = staging.repeat;
+            }
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev_repeat, rep_src,
                                                 static_cast<size_t>(repeat_hist_len) * sizeof(int32_t),
                                                 cudaMemcpyHostToDevice, ctx.stream()));
         }
@@ -1506,16 +1558,23 @@ bool CudaExecutor::verify_cuda(CudaContext& ctx, const std::vector<int32_t>& inp
                                  -1, nullptr, dev_repeat, repeat_hist_len, repeat_win, topk->repeat_penalty);
         topk->values->resize(total);
         topk->indices->resize(total);
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(topk->values->data(), out_vals, total * sizeof(float),
+        float* val_dst = use_pinned ? staging.topk_vals : topk->values->data();
+        int32_t* id_dst = use_pinned ? staging.topk_ids : topk->indices->data();
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(val_dst, out_vals, total * sizeof(float),
                                             cudaMemcpyDeviceToHost, ctx.stream()));
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(topk->indices->data(), out_ids, total * sizeof(int32_t),
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(id_dst, out_ids, total * sizeof(int32_t),
                                             cudaMemcpyDeviceToHost, ctx.stream()));
+        ctx.synchronize();
+        if (use_pinned) {
+            std::memcpy(topk->values->data(), staging.topk_vals, total * sizeof(float));
+            std::memcpy(topk->indices->data(), staging.topk_ids, total * sizeof(int32_t));
+        }
     } else {
         logits.resize(static_cast<size_t>(rows) * vocab);
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(logits.data(), batch_logits.ptr(), logits.size() * sizeof(float),
                                             cudaMemcpyDeviceToHost, ctx.stream()));
+        ctx.synchronize();
     }
-    ctx.synchronize();
     weights_.finish_moe_async_step(ctx, false);
     return used_graph;
 }
@@ -1967,6 +2026,8 @@ int32_t CudaExecutor::sample_topk_gpu(CudaContext& ctx, const SamplingParams& pa
     const int k = params.temperature <= 0.0f ? 1 : std::min(vocab_size, params.top_k);
     auto& arena = ctx.scratch_arena();
     auto rewind = arena.scoped_rewind();
+    auto& staging = ensure_verify_staging(ctx);
+    const bool use_pinned = staging.block != nullptr;
     auto* out_values = static_cast<float*>(arena.alloc(static_cast<size_t>(k) * sizeof(float)));
     auto* out_indices = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(k) * sizeof(int32_t)));
     void* scratch = vocab_size > 4096 ? arena.alloc(cuda_ops::topk_batch_scratch_bytes(1, k)) : nullptr;
@@ -1977,7 +2038,12 @@ int32_t CudaExecutor::sample_topk_gpu(CudaContext& ctx, const SamplingParams& pa
         repeat_hist_len = static_cast<int>(std::min(repeat_history.size(), static_cast<size_t>(repeat_win)));
         const auto tail = repeat_history.last(static_cast<size_t>(repeat_hist_len));
         dev_repeat = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(repeat_hist_len) * sizeof(int32_t)));
-        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev_repeat, tail.data(),
+        const int32_t* rep_src = tail.data();
+        if (use_pinned) {
+            std::memcpy(staging.repeat, tail.data(), static_cast<size_t>(repeat_hist_len) * sizeof(int32_t));
+            rep_src = staging.repeat;
+        }
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev_repeat, rep_src,
                                             static_cast<size_t>(repeat_hist_len) * sizeof(int32_t),
                                             cudaMemcpyHostToDevice, ctx.stream()));
     }
@@ -1986,15 +2052,76 @@ int32_t CudaExecutor::sample_topk_gpu(CudaContext& ctx, const SamplingParams& pa
                              dev_repeat, repeat_hist_len, repeat_win, params.repeat_penalty);
     std::array<float, cuda_ops::kTopKMax> scores{};
     std::array<int32_t, cuda_ops::kTopKMax> ids{};
-    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(scores.data(), out_values, static_cast<size_t>(k) * sizeof(float),
+    float* val_dst = use_pinned ? staging.topk_vals : scores.data();
+    int32_t* id_dst = use_pinned ? staging.topk_ids : ids.data();
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(val_dst, out_values, static_cast<size_t>(k) * sizeof(float),
                                        cudaMemcpyDeviceToHost, ctx.stream()));
-    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ids.data(), out_indices, static_cast<size_t>(k) * sizeof(int32_t),
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(id_dst, out_indices, static_cast<size_t>(k) * sizeof(int32_t),
                                        cudaMemcpyDeviceToHost, ctx.stream()));
     ctx.synchronize();
     weights_.finish_moe_async_step(ctx, false);
-    if (params.temperature <= 0.0f) return ids[0];
-    return Sampler::sample_topk({scores.data(), static_cast<size_t>(k)}, {ids.data(), static_cast<size_t>(k)},
+    if (params.temperature <= 0.0f) return id_dst[0];
+    return Sampler::sample_topk({val_dst, static_cast<size_t>(k)}, {id_dst, static_cast<size_t>(k)},
                                 params, rng);
+}
+
+CudaExecutor::TopKDistributionSample CudaExecutor::sample_topk_distribution_gpu(
+    CudaContext& ctx, const SamplingParams& params, std::mt19937_64& rng,
+    const Tensor* row, const uint8_t* presence_mask,
+    std::span<const int32_t> repeat_history, float draft_temp_scale) {
+    const int vocab_size = weights_.config().vocab_size;
+    const int k = params.temperature <= 0.0f ? 1 : std::min(vocab_size, params.top_k);
+    auto& arena = ctx.scratch_arena();
+    auto rewind = arena.scoped_rewind();
+    auto& staging = ensure_verify_staging(ctx);
+    const bool use_pinned = staging.block != nullptr;
+    auto* out_values = static_cast<float*>(arena.alloc(static_cast<size_t>(k) * sizeof(float)));
+    auto* out_indices = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(k) * sizeof(int32_t)));
+    void* scratch = vocab_size > 4096 ? arena.alloc(cuda_ops::topk_batch_scratch_bytes(1, k)) : nullptr;
+    int32_t* dev_repeat = nullptr;
+    int repeat_hist_len = 0;
+    const int repeat_win = params.repeat_penalty > 1.0f ? std::min(params.repeat_last_n, cuda_ops::kTopKMaxRepeatWindow) : 0;
+    if (repeat_win > 0 && !repeat_history.empty()) {
+        repeat_hist_len = static_cast<int>(std::min(repeat_history.size(), static_cast<size_t>(repeat_win)));
+        const auto tail = repeat_history.last(static_cast<size_t>(repeat_hist_len));
+        dev_repeat = static_cast<int32_t*>(arena.alloc(static_cast<size_t>(repeat_hist_len) * sizeof(int32_t)));
+        const int32_t* rep_src = tail.data();
+        if (use_pinned) {
+            std::memcpy(staging.repeat, tail.data(), static_cast<size_t>(repeat_hist_len) * sizeof(int32_t));
+            rep_src = staging.repeat;
+        }
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev_repeat, rep_src,
+                                            static_cast<size_t>(repeat_hist_len) * sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, ctx.stream()));
+    }
+    cuda_ops::topk_batch_f32((row ? *row : work_.logits).ptr<float>(), 1, vocab_size, k, out_values, out_indices,
+                             ctx.stream(), scratch, presence_mask, params.presence_penalty, nullptr, -1, nullptr,
+                             dev_repeat, repeat_hist_len, repeat_win, params.repeat_penalty);
+    std::array<float, cuda_ops::kTopKMax> scores{};
+    std::array<int32_t, cuda_ops::kTopKMax> ids{};
+    float* val_dst = use_pinned ? staging.topk_vals : scores.data();
+    int32_t* id_dst = use_pinned ? staging.topk_ids : ids.data();
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(val_dst, out_values, static_cast<size_t>(k) * sizeof(float),
+                                       cudaMemcpyDeviceToHost, ctx.stream()));
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(id_dst, out_indices, static_cast<size_t>(k) * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, ctx.stream()));
+    ctx.synchronize();
+    weights_.finish_moe_async_step(ctx, false);
+
+    SamplingParams eff = params;
+    if (eff.temperature > 0.0f && draft_temp_scale > 0.0f && draft_temp_scale != 1.0f)
+        eff.temperature = std::max(1e-4f, eff.temperature * draft_temp_scale);
+    auto q = Sampler::distribution_topk({val_dst, static_cast<size_t>(k)}, {id_dst, static_cast<size_t>(k)}, eff);
+    const float conf = q.empty() ? 0.0f : static_cast<float>(q.front().first);
+    const int32_t tok = params.temperature > 0.0f ? Sampler::draw(q, rng) : q.front().second;
+    std::sort(q.begin(), q.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+    TopKDistributionSample out;
+    out.token = tok;
+    out.confidence = conf;
+    out.distribution = std::move(q);
+    out.topk_vals.assign(val_dst, val_dst + k);
+    out.topk_ids.assign(id_dst, id_dst + k);
+    return out;
 }
 
 size_t CudaExecutor::inspect_scratch(CudaContext& ctx) {
@@ -2116,10 +2243,27 @@ struct CudaExecutor::MtpDraft {
     static constexpr int kShortlistBase = 24576;
     static constexpr int kShortlistDyn = 8192;
     static constexpr int kShortlistCap = kShortlistBase + kShortlistDyn;
+    static constexpr int kMaxChain = MtpDepthController::max_depth;
 
     CudaIRWorkspace ws;
     CudaSpecGraphEntry graph;
     Tensor args, seed, hidden, probability, mass;
+    Tensor chain_tokens, chain_confs;
+    Tensor step_vals, step_ids, topk_scratch;
+    Tensor chain_vals, chain_ids, chain_probs, repeat_hist;
+    int topk_cap = 0;
+
+    // Single pinned host block for zero-sync device-chained drafting.
+    std::unique_ptr<void, decltype(&cuda_host_free)> pinned{nullptr, cuda_host_free};
+    int32_t* h_args0 = nullptr;       // [3]: anchor, pos0, pos0+1
+    int32_t* h_step_pos = nullptr;    // [kMaxChain * 2]: pos_i, pos_i+1 per step
+    int32_t* h_tokens = nullptr;      // [kMaxChain]
+    float* h_confs = nullptr;         // [kMaxChain]
+    int32_t* h_repeat = nullptr;      // [kTopKMaxRepeatWindow]
+    float* h_vals = nullptr;          // [kMaxChain * topk_cap]
+    int32_t* h_ids = nullptr;         // [kMaxChain * topk_cap]
+    float* h_probs = nullptr;         // [kMaxChain * topk_cap]
+
     Tensor shortlist_ids;
     std::vector<int32_t> shortlist_host;
     std::vector<uint8_t> shortlist_in_set;
@@ -2141,7 +2285,14 @@ static bool supports_indexed_mtp_head(const Tensor& h, int cols) {
     }
 }
 
-CudaExecutor::Request<CudaExecutor::MtpDraft> CudaExecutor::begin_mtp(CudaContext& ctx, bool cutoff) {
+bool CudaExecutor::can_device_chain_mtp() const {
+    const bool layered = CudaTrunkPolicy::from(weights_.config()).is_layered();
+    if (layered) return weights_.mtp().embedding.data != nullptr;
+    return weights_.mtp().embedding.data != nullptr;
+}
+
+CudaExecutor::Request<CudaExecutor::MtpDraft> CudaExecutor::begin_mtp(CudaContext& ctx, bool cutoff,
+                                                                      int stochastic_top_k) {
     Request<MtpDraft> draft(new MtpDraft(weights_.mtp().graph), [](MtpDraft* p) { delete p; });
     const int H = weights_.config().dense.hidden_size;
     const int vocab = weights_.config().vocab_size;
@@ -2149,6 +2300,8 @@ CudaExecutor::Request<CudaExecutor::MtpDraft> CudaExecutor::begin_mtp(CudaContex
     draft->args = cuda_scratch(ctx, {3}, DType::I32);
     draft->seed = cuda_scratch(ctx, {1, seed_cols});
     draft->hidden = cuda_scratch(ctx, {1, seed_cols});
+    draft->chain_tokens = cuda_scratch(ctx, {MtpDraft::kMaxChain}, DType::I32);
+    draft->chain_confs = cuda_scratch(ctx, {MtpDraft::kMaxChain});
     if (cutoff) {
         draft->probability = cuda_scratch(ctx, {1});
         draft->mass = cuda_scratch(ctx, {cuda_ops::kArgmaxParts});
@@ -2169,6 +2322,44 @@ CudaExecutor::Request<CudaExecutor::MtpDraft> CudaExecutor::begin_mtp(CudaContex
         }
         draft->shortlist_dirty_lo = 0;
         draft->shortlist_dirty_hi = MtpDraft::kShortlistCap;
+    }
+    const int dvocab = draft->shortlist_len > 0 ? draft->shortlist_len
+                                                : (mtp.draft_vocab > 0 ? mtp.draft_vocab : vocab);
+    const int k_cap = (stochastic_top_k > 0 && stochastic_top_k <= cuda_ops::kTopKMax)
+        ? std::min(dvocab, stochastic_top_k) : 0;
+    draft->topk_cap = k_cap;
+    if (k_cap > 0) {
+        draft->step_vals = cuda_scratch(ctx, {k_cap});
+        draft->step_ids = cuda_scratch(ctx, {k_cap}, DType::I32);
+        draft->chain_vals = cuda_scratch(ctx, {MtpDraft::kMaxChain, k_cap});
+        draft->chain_ids = cuda_scratch(ctx, {MtpDraft::kMaxChain, k_cap}, DType::I32);
+        draft->chain_probs = cuda_scratch(ctx, {MtpDraft::kMaxChain, k_cap});
+        draft->repeat_hist = cuda_scratch(ctx, {cuda_ops::kTopKMaxRepeatWindow}, DType::I32);
+        if (dvocab > 4096) {
+            const size_t sb = cuda_ops::topk_batch_scratch_bytes(1, k_cap);
+            draft->topk_scratch = cuda_scratch(ctx, {static_cast<int64_t>((sb + 3) / 4)});
+        }
+    }
+    {
+        const auto device = ctx.activate();
+        const size_t k_elems = static_cast<size_t>(MtpDraft::kMaxChain) * static_cast<size_t>(k_cap);
+        const size_t bytes =
+            (4 + MtpDraft::kMaxChain * 2 + MtpDraft::kMaxChain + cuda_ops::kTopKMaxRepeatWindow + k_elems) * sizeof(int32_t) +
+            (MtpDraft::kMaxChain + 2 * k_elems) * sizeof(float);
+        void* raw = nullptr;
+        if (cudaHostAlloc(&raw, bytes, cudaHostAllocDefault) == cudaSuccess) {
+            draft->pinned.reset(raw);
+            auto* p32 = static_cast<int32_t*>(raw);
+            draft->h_args0 = p32; p32 += 4;
+            draft->h_step_pos = p32; p32 += MtpDraft::kMaxChain * 2;
+            draft->h_tokens = p32; p32 += MtpDraft::kMaxChain;
+            draft->h_repeat = p32; p32 += cuda_ops::kTopKMaxRepeatWindow;
+            draft->h_ids = p32; p32 += k_elems;
+            auto* pf = reinterpret_cast<float*>(p32);
+            draft->h_confs = pf; pf += MtpDraft::kMaxChain;
+            draft->h_vals = pf; pf += k_elems;
+            draft->h_probs = pf;
+        }
     }
     return draft;
 }
@@ -2197,7 +2388,8 @@ void CudaExecutor::note_mtp_shortlist_tokens(MtpDraft& draft, std::span<const in
 }
 
 bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int32_t token,
-    bool use_draft_hidden, bool use_fused, Verify& verify, bool skip_argmax) {
+    bool use_draft_hidden, bool use_fused, Verify& verify, bool skip_argmax,
+    bool token_on_device, bool map_output, int in_graph_topk_k) {
     const auto device = ctx.activate();
     const auto trunk = CudaTrunkPolicy::from(weights_.config());
     const bool layered = trunk.is_layered();
@@ -2216,16 +2408,26 @@ bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int
     }
     const int dvocab = use_shortlist ? draft.shortlist_len
                                      : (mtp.draft_vocab > 0 ? mtp.draft_vocab : weights_.config().vocab_size);
+    const int32_t* dev_map = use_shortlist ? draft.shortlist_ids.ptr<int32_t>()
+                                           : (!mtp.d2t_host.empty() ? mtp.d2t.ptr<int32_t>() : nullptr);
     const auto* seed = use_draft_hidden ? draft.hidden.ptr<float>() : mtp_seed_.ptr<float>();
     auto& spec_arena = ctx.scratch_arena();
     const auto mark = spec_arena.mark();
-    const int32_t args[] = {token, position, position + 1};
     auto* dev = draft.args.ptr<int32_t>();
-    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev, args, sizeof(args), cudaMemcpyHostToDevice, ctx.stream()));
+    if (!token_on_device) {
+        const int32_t args[] = {token, position, position + 1};
+        if (draft.h_args0) {
+            std::memcpy(draft.h_args0, args, sizeof(args));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev, draft.h_args0, sizeof(args), cudaMemcpyHostToDevice, ctx.stream()));
+        } else {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev, args, sizeof(args), cudaMemcpyHostToDevice, ctx.stream()));
+        }
+    }
     FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft.seed.ptr(), seed, static_cast<size_t>(seed_cols) * sizeof(float),
                                         cudaMemcpyDeviceToDevice, ctx.stream()));
     auto ids = draft.args.slice_dim0(0, 1);
     Tensor draft_logits = dvocab == weights_.config().vocab_size ? work_.logits : work_.logits.slice_dim0(0, dvocab);
+    const int graph_topk = (skip_argmax && in_graph_topk_k > 0 && in_graph_topk_k <= draft.topk_cap) ? in_graph_topk_k : 0;
     auto body = [&] {
         if (layered) {
             execute_layered_draft(ctx, weights_, sessions_,
@@ -2258,6 +2460,12 @@ bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int
             if (draft.probability.data)
                 cuda_ops::argmax_probability_f32(draft_logits.ptr<float>(), dvocab, dev,
                     draft.probability.ptr<float>(), draft.mass.ptr<float>(), ctx.stream());
+            if (map_output && dev_map)
+                cuda_ops::map_token_id_i32(dev, dev_map, dvocab, nullptr, ctx.stream());
+        } else if (graph_topk > 0) {
+            cuda_ops::topk_batch_f32(draft_logits.ptr<float>(), 1, dvocab, graph_topk,
+                                     draft.step_vals.ptr<float>(), draft.step_ids.ptr<int32_t>(),
+                                     ctx.stream(), draft.topk_scratch.ptr(), nullptr, 0.0f, nullptr, -1, dev_map);
         }
     };
     bool captured = false;
@@ -2266,8 +2474,8 @@ bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int
         captured = verify.draft_graph_enabled && layered_draft_graph_ready(sessions_);
     } else {
         const auto bucket = (static_cast<uint64_t>(
-            decode_split_bucket(ctx, weights_.dense_layers().back().cfg, 1, position + 1, use_fused)) << 1) |
-            (skip_argmax ? 1ull : 0ull);
+            decode_split_bucket(ctx, weights_.dense_layers().back().cfg, 1, position + 1, use_fused)) << 12) |
+            (skip_argmax ? 1ull : 0ull) | (map_output ? 2ull : 0ull) | (static_cast<uint64_t>(graph_topk) << 3);
         captured = verify.draft_graph_enabled && launch_cuda_spec_graph(ctx.stream(), draft.graph, {bucket, use_fused},
             sessions_.expert_residency_generation(), true, body,
             [&] { sessions_.require_cuda_graph_headroom(ctx, draft.graph.graph, position, verify.kv_end); },
@@ -2279,6 +2487,186 @@ bool CudaExecutor::mtp_step(CudaContext& ctx, MtpDraft& draft, int position, int
     }
     spec_arena.reset(mark);
     return captured;
+}
+
+CudaExecutor::MtpChainResult CudaExecutor::mtp_draft_chain(
+    CudaContext& ctx, MtpDraft& draft, Verify& verify, int start_pos, int32_t anchor,
+    int limit, bool fused, bool stochastic, float spec_p_min,
+    const SamplingParams& params, std::mt19937_64& rng,
+    std::span<const int32_t> recent_tokens, const uint8_t* presence_mask,
+    float draft_temp_scale) {
+    MtpChainResult out;
+    if (limit <= 0) return out;
+    limit = std::min(limit, MtpDraft::kMaxChain);
+    const auto device = ctx.activate();
+    const auto stream = ctx.stream();
+    const auto& mtp = weights_.mtp();
+    const int vocab = weights_.config().vocab_size;
+    const bool use_shortlist = draft.shortlist_len > 0 && draft.shortlist_ids.data != nullptr;
+    const int dvocab = use_shortlist ? draft.shortlist_len
+                                     : (mtp.draft_vocab > 0 ? mtp.draft_vocab : vocab);
+    const int32_t* dev_map = use_shortlist ? draft.shortlist_ids.ptr<int32_t>()
+                                           : (!mtp.d2t_host.empty() ? mtp.d2t.ptr<int32_t>() : nullptr);
+
+    const int k = stochastic ? std::min(dvocab, std::min(params.top_k, draft.topk_cap)) : 0;
+    const int repeat_win = (stochastic && params.repeat_penalty > 1.0f)
+        ? std::min(params.repeat_last_n, cuda_ops::kTopKMaxRepeatWindow) : 0;
+    const bool has_presence = stochastic && params.presence_penalty != 0.0f &&
+        (presence_mask != nullptr || limit > 1);
+    const bool has_repeat = stochastic && repeat_win > 0 && (!recent_tokens.empty() || limit > 1);
+    const bool has_penalty = has_presence || has_repeat;
+
+    int repeat_hist_len = 0;
+    if (has_repeat && !recent_tokens.empty()) {
+        repeat_hist_len = static_cast<int>(std::min(recent_tokens.size(), static_cast<size_t>(repeat_win)));
+        const auto tail = recent_tokens.last(static_cast<size_t>(repeat_hist_len));
+        const int32_t* rep_src = tail.data();
+        if (draft.h_repeat) {
+            std::memcpy(draft.h_repeat, tail.data(), static_cast<size_t>(repeat_hist_len) * sizeof(int32_t));
+            rep_src = draft.h_repeat;
+        }
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft.repeat_hist.ptr(), rep_src,
+                                            static_cast<size_t>(repeat_hist_len) * sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, stream));
+    }
+
+    std::array<uint64_t, MtpDraft::kMaxChain> step_seeds{};
+    if (stochastic) {
+        for (int i = 0; i < limit; ++i) step_seeds[static_cast<size_t>(i)] = rng();
+    }
+    const float eff_temp = (stochastic && params.temperature > 0.0f)
+        ? std::max(1e-4f, params.temperature * (draft_temp_scale > 0.0f ? draft_temp_scale : 1.0f))
+        : 0.0f;
+
+    auto* dev = draft.args.ptr<int32_t>();
+    std::array<int32_t, 3> stack_args0{anchor, start_pos, start_pos + 1};
+    std::array<int32_t, MtpDraft::kMaxChain * 2> stack_step_pos{};
+    for (int i = 0; i < limit; ++i) {
+        if (i == 0) {
+            int32_t* src = draft.h_args0 ? draft.h_args0 : stack_args0.data();
+            src[0] = anchor;
+            src[1] = start_pos;
+            src[2] = start_pos + 1;
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev, src, 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        } else {
+            int32_t* src = draft.h_step_pos ? (draft.h_step_pos + i * 2) : (stack_step_pos.data() + i * 2);
+            src[0] = start_pos + i;
+            src[1] = start_pos + i + 1;
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev + 1, src, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        }
+        const int in_graph_topk = (stochastic && !has_penalty) ? k : 0;
+        const bool used_graph = mtp_step(ctx, draft, start_pos + i, anchor, i != 0, fused, verify,
+                                         stochastic, /*token_on_device=*/true, /*map_output=*/!stochastic,
+                                         in_graph_topk);
+        if (used_graph) ++out.graph_steps;
+        ++out.steps_executed;
+
+        if (!stochastic) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft.chain_tokens.ptr<int32_t>() + i, dev, sizeof(int32_t),
+                                                cudaMemcpyDeviceToDevice, stream));
+            if (draft.probability.data) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft.chain_confs.ptr<float>() + i, draft.probability.ptr<float>(),
+                                                    sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            }
+        } else {
+            if (has_penalty) {
+                cuda_ops::topk_batch_f32(
+                    work_.logits.ptr<float>(), 1, dvocab, k,
+                    draft.step_vals.ptr<float>(), draft.step_ids.ptr<int32_t>(), stream,
+                    draft.topk_scratch.ptr(), presence_mask, params.presence_penalty,
+                    i > 0 ? draft.chain_tokens.ptr<int32_t>() : nullptr, i, dev_map,
+                    repeat_hist_len > 0 ? draft.repeat_hist.ptr<int32_t>() : nullptr,
+                    repeat_hist_len, repeat_win, params.repeat_penalty);
+            }
+            const size_t off = static_cast<size_t>(i) * static_cast<size_t>(k);
+            cuda_ops::sample_from_topk_f32(
+                draft.step_vals.ptr<float>(), draft.step_ids.ptr<int32_t>(), k,
+                eff_temp, params.top_p, params.min_p, step_seeds[static_cast<size_t>(i)],
+                draft.chain_probs.ptr<float>() + off,
+                draft.chain_tokens.ptr<int32_t>() + i,
+                dev,
+                draft.chain_confs.ptr<float>() + i,
+                stream);
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft.chain_vals.ptr<float>() + off, draft.step_vals.ptr<float>(),
+                                                static_cast<size_t>(k) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft.chain_ids.ptr<int32_t>() + off, draft.step_ids.ptr<int32_t>(),
+                                                static_cast<size_t>(k) * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
+        }
+    }
+
+    std::array<int32_t, MtpDraft::kMaxChain> stack_tokens{};
+    std::array<float, MtpDraft::kMaxChain> stack_confs{};
+    std::vector<float> stack_probs, stack_vals;
+    std::vector<int32_t> stack_ids;
+    int32_t* h_toks = draft.h_tokens ? draft.h_tokens : stack_tokens.data();
+    float* h_cfs = draft.h_confs ? draft.h_confs : stack_confs.data();
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(h_toks, draft.chain_tokens.ptr(),
+                                        static_cast<size_t>(limit) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    const bool read_confs = stochastic || draft.probability.data != nullptr;
+    if (read_confs) {
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(h_cfs, draft.chain_confs.ptr(),
+                                            static_cast<size_t>(limit) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    }
+    float* h_pr = nullptr;
+    float* h_vl = nullptr;
+    int32_t* h_id = nullptr;
+    const size_t total_k = static_cast<size_t>(limit) * static_cast<size_t>(k);
+    if (stochastic && total_k > 0) {
+        if (draft.h_probs && draft.h_vals && draft.h_ids) {
+            h_pr = draft.h_probs;
+            h_vl = draft.h_vals;
+            h_id = draft.h_ids;
+        } else {
+            stack_probs.resize(total_k);
+            stack_vals.resize(total_k);
+            stack_ids.resize(total_k);
+            h_pr = stack_probs.data();
+            h_vl = stack_vals.data();
+            h_id = stack_ids.data();
+        }
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(h_pr, draft.chain_probs.ptr(), total_k * sizeof(float),
+                                            cudaMemcpyDeviceToHost, stream));
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(h_vl, draft.chain_vals.ptr(), total_k * sizeof(float),
+                                            cudaMemcpyDeviceToHost, stream));
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(h_id, draft.chain_ids.ptr(), total_k * sizeof(int32_t),
+                                            cudaMemcpyDeviceToHost, stream));
+    }
+    ctx.synchronize();
+
+    out.tokens.reserve(static_cast<size_t>(limit));
+    out.confidences.reserve(static_cast<size_t>(limit));
+    if (stochastic) {
+        out.topk_k = k;
+        out.distributions.reserve(static_cast<size_t>(limit));
+        out.topk_vals.reserve(total_k);
+        out.topk_ids.reserve(total_k);
+    }
+    for (int i = 0; i < limit; ++i) {
+        const int32_t tok = h_toks[i];
+        if (tok < 0 || tok >= vocab) throw std::runtime_error("MTP draft found no selectable logits");
+        const float conf = read_confs ? h_cfs[i] : 1.0f;
+        if (spec_p_min > 0.0f && conf < spec_p_min) {
+            out.cutoff = true;
+            break;
+        }
+        out.tokens.push_back(tok);
+        out.confidences.push_back(conf);
+        if (stochastic) {
+            const size_t off = static_cast<size_t>(i) * static_cast<size_t>(k);
+            Sampler::Distribution dist;
+            dist.reserve(static_cast<size_t>(k));
+            for (int j = 0; j < k; ++j) {
+                const int32_t id = h_id[off + static_cast<size_t>(j)];
+                const float pr = h_pr[off + static_cast<size_t>(j)];
+                if (id >= 0 && pr > 0.0f) dist.emplace_back(static_cast<double>(pr), id);
+            }
+            std::sort(dist.begin(), dist.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+            out.distributions.push_back(std::move(dist));
+            out.topk_vals.insert(out.topk_vals.end(), h_vl + off, h_vl + off + k);
+            out.topk_ids.insert(out.topk_ids.end(), h_id + off, h_id + off + k);
+        }
+    }
+    return out;
 }
 
 std::pair<int32_t, float> CudaExecutor::read_mtp(CudaContext& ctx, const MtpDraft& draft) {

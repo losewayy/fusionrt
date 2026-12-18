@@ -857,6 +857,116 @@ void topk_f32(const float* x, int n, int k, float* out_values, int32_t* out_indi
     topk_batch_f32(x, 1, n, k, out_values, out_indices, stream, scratch);
 }
 
+__global__ void k_map_token_id_i32(int32_t* dev_token, const int32_t* __restrict__ row_map,
+                                   int map_len, int32_t* out_slot) {
+    int32_t tok = *dev_token;
+    if (row_map) {
+        tok = (tok >= 0 && tok < map_len) ? row_map[tok] : -1;
+        *dev_token = tok;
+    }
+    if (out_slot) *out_slot = tok;
+}
+
+void map_token_id_i32(int32_t* dev_token, const int32_t* row_map, int map_len,
+                      int32_t* out_slot, cudaStream_t stream) {
+    if (!dev_token) throw std::invalid_argument("map_token_id_i32 requires dev_token");
+    k_map_token_id_i32<<<1, 1, 0, stream>>>(dev_token, row_map, map_len, out_slot);
+}
+
+__device__ __forceinline__ double splitmix64_unit(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    x ^= (x >> 31);
+    return static_cast<double>(x >> 11) * (1.0 / 9007199254740992.0);
+}
+
+__global__ void k_sample_from_topk_f32(const float* __restrict__ in_vals,
+                                       const int32_t* __restrict__ in_ids,
+                                       int k, float temperature, float top_p, float min_p,
+                                       uint64_t seed, float* __restrict__ out_probs,
+                                       int32_t* __restrict__ out_token,
+                                       int32_t* __restrict__ out_next_arg,
+                                       float* __restrict__ out_conf) {
+    // k <= kTopKMax (256), typically 20..64. Match Sampler::distribution_topk
+    // exact FP64 softmax, nucleus top_p, and min_p truncation on device.
+    double w[kTopKMax];
+    int32_t ids[kTopKMax];
+    int valid = 0;
+    for (int i = 0; i < k; ++i) {
+        if (out_probs) out_probs[i] = 0.0f;
+        const int32_t id = in_ids[i];
+        const float sc = in_vals[i];
+        if (id >= 0 && !isnan(sc) && sc != -INFINITY) {
+            w[valid] = static_cast<double>(sc);
+            ids[valid] = id;
+            ++valid;
+        }
+    }
+    if (valid == 0) {
+        if (out_token) *out_token = -1;
+        if (out_next_arg) *out_next_arg = -1;
+        if (out_conf) *out_conf = 0.0f;
+        return;
+    }
+    if (valid == 1 || temperature <= 0.0f) {
+        if (out_probs) out_probs[0] = 1.0f;
+        if (out_token) *out_token = ids[0];
+        if (out_next_arg) *out_next_arg = ids[0];
+        if (out_conf) *out_conf = 1.0f;
+        return;
+    }
+    const double best = w[0];
+    const double inv_t = 1.0 / static_cast<double>(temperature);
+    double mass = 0.0;
+    for (int i = 0; i < valid; ++i) {
+        w[i] = (w[i] == best) ? 1.0 : exp((w[i] - best) * inv_t);
+        mass += w[i];
+    }
+    const double cutoff = mass * static_cast<double>(top_p);
+    int kept = 0;
+    double retained = 0.0;
+    do {
+        retained += w[kept++];
+    } while (kept < valid && retained < cutoff && w[kept] >= static_cast<double>(min_p));
+
+    const double inv_retained = retained > 0.0 ? (1.0 / retained) : 0.0;
+    if (out_probs) {
+        int vi = 0;
+        for (int i = 0; i < k && vi < kept; ++i) {
+            const int32_t id = in_ids[i];
+            const float sc = in_vals[i];
+            if (id >= 0 && !isnan(sc) && sc != -INFINITY) {
+                out_probs[i] = static_cast<float>(w[vi] * inv_retained);
+                ++vi;
+            }
+        }
+    }
+    double u = splitmix64_unit(seed) * retained;
+    int chosen = kept - 1;
+    for (int i = 0; i < kept; ++i) {
+        u -= w[i];
+        if (u < 0.0) {
+            chosen = i;
+            break;
+        }
+    }
+    const int32_t picked = ids[chosen];
+    if (out_token) *out_token = picked;
+    if (out_next_arg) *out_next_arg = picked;
+    if (out_conf) *out_conf = static_cast<float>(w[0] * inv_retained);
+}
+
+void sample_from_topk_f32(const float* in_vals, const int32_t* in_ids, int k,
+                          float temperature, float top_p, float min_p, uint64_t seed,
+                          float* out_probs, int32_t* out_token, int32_t* out_next_arg,
+                          float* out_conf, cudaStream_t stream) {
+    if (!in_vals || !in_ids || k <= 0 || k > kTopKMax)
+        throw std::invalid_argument("Invalid sample_from_topk_f32 arguments");
+    k_sample_from_topk_f32<<<1, 1, 0, stream>>>(
+        in_vals, in_ids, k, temperature, top_p, min_p, seed, out_probs, out_token, out_next_arg, out_conf);
+}
+
 void add_rmsnorm_f32(const float* a, const float* b, const float* norm_w,
                      float* res_out, float* norm_out, int rows, int cols, float eps, cudaStream_t stream) {
     int threads = std::min(1024, std::max(32, ((cols + 31) / 32) * 32));

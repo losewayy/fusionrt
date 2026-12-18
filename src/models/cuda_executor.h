@@ -73,6 +73,17 @@ public:
     int32_t sample_gpu(CudaContext&);
     int32_t sample_topk_gpu(CudaContext&, const SamplingParams&, std::mt19937_64&, const Tensor* row = nullptr,
                             const uint8_t* presence_mask = nullptr, std::span<const int32_t> repeat_history = {});
+    struct TopKDistributionSample {
+        int32_t token = -1;
+        float confidence = 1.0f;
+        Sampler::Distribution distribution;
+        std::vector<float> topk_vals;
+        std::vector<int32_t> topk_ids;
+    };
+    TopKDistributionSample sample_topk_distribution_gpu(
+        CudaContext&, const SamplingParams&, std::mt19937_64&, const Tensor* row = nullptr,
+        const uint8_t* presence_mask = nullptr, std::span<const int32_t> repeat_history = {},
+        float draft_temp_scale = 1.0f);
     bool try_sample_json_topk_gpu(CudaContext&, const SamplingParams&, std::mt19937_64&,
                                   const JsonConstraint&, const JsonGrammarState&, int remaining_tokens,
                                   int32_t& out_token, const Tensor* row = nullptr,
@@ -130,10 +141,29 @@ public:
     void fold_verified_recurrence(CudaContext&, const Verify&, int columns);
     void commit_mtp_rows(CudaContext&, const Verify&, std::span<const int32_t>, int position,
                          bool pending_kv_written, bool fused);
-    Request<MtpDraft> begin_mtp(CudaContext&, bool cutoff);
+    Request<MtpDraft> begin_mtp(CudaContext&, bool cutoff, int stochastic_top_k = 0);
     void note_mtp_shortlist_tokens(MtpDraft&, std::span<const int32_t>);
+    bool can_device_chain_mtp() const;
     bool mtp_step(CudaContext&, MtpDraft&, int position, int32_t token, bool use_draft_hidden, bool fused, Verify&,
-                  bool skip_argmax = false);
+                  bool skip_argmax = false, bool token_on_device = false, bool map_output = false,
+                  int in_graph_topk_k = 0);
+    struct MtpChainResult {
+        std::vector<int32_t> tokens;
+        std::vector<float> confidences;
+        std::vector<Sampler::Distribution> distributions;
+        std::vector<float> topk_vals;   // [tokens.size() * topk_k] when stochastic
+        std::vector<int32_t> topk_ids;  // [tokens.size() * topk_k] when stochastic
+        int topk_k = 0;
+        int steps_executed = 0;
+        int graph_steps = 0;
+        bool cutoff = false;
+    };
+    MtpChainResult mtp_draft_chain(CudaContext&, MtpDraft&, Verify&, int start_pos, int32_t anchor,
+                                   int limit, bool fused, bool stochastic, float spec_p_min,
+                                   const SamplingParams& params, std::mt19937_64& rng,
+                                   std::span<const int32_t> recent_tokens,
+                                   const uint8_t* presence_mask = nullptr,
+                                   float draft_temp_scale = 1.0f);
     std::pair<int32_t, float> read_mtp(CudaContext&, const MtpDraft&);
     struct MtpSample {
         int32_t token = -1;
@@ -192,6 +222,9 @@ private:
     Tensor mtp_seed_;
     struct DecodeBatchWorkspace;
     std::shared_ptr<DecodeBatchWorkspace> decode_batch_;
+    struct VerifyHostStaging;
+    std::shared_ptr<VerifyHostStaging> verify_staging_;
+    VerifyHostStaging& ensure_verify_staging(CudaContext&);
     int32_t last_host_token_ = -1;
     bool capture_mtp_hidden_ = false;
     bool sizing_workspace_ = false;

@@ -183,6 +183,17 @@ void topk_batch_f32(const float* x, int rows, int n, int k, float* out_values, i
                     const int32_t* row_map = nullptr,
                     const int32_t* repeat_ids = nullptr, int repeat_hist_len = 0,
                     int repeat_window_size = 0, float repeat_penalty = 1.0f);
+// Maps *dev_token through optional row_map[0..map_len-1] in place on device and
+// optionally records the mapped token into *out_slot (for device-chained drafting).
+void map_token_id_i32(int32_t* dev_token, const int32_t* row_map, int map_len,
+                      int32_t* out_slot, cudaStream_t stream);
+// Computes normalized post-chain distribution (temperature, top_p, min_p) from
+// descending top-k scores/ids on device, draws one token with SplitMix64(seed),
+// writes out_probs[0..k-1], *out_token, optional *out_next_arg, and optional *out_conf.
+void sample_from_topk_f32(const float* in_vals, const int32_t* in_ids, int k,
+                          float temperature, float top_p, float min_p, uint64_t seed,
+                          float* out_probs, int32_t* out_token, int32_t* out_next_arg,
+                          float* out_conf, cudaStream_t stream);
 
 // GPU embedding lookup supporting F32, F16, BF16, Q8_0, Q4_0 tables -> F32 [M, hidden]
 void blockwise_hadamard_f32(const float* x, const int8_t* signs, float* out, int rows, int cols,
