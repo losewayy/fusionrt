@@ -116,6 +116,10 @@ SamplingResolution apply_sampling_defaults(SamplingParams& sampling, const JsonO
 int generation_limit(const GenerationParams& params, int context, size_t prompt_len);
 AgentRequest parse_request(const JsonObject& obj, Protocol protocol, bool allow_images = false);
 JsonObject reasoning_capabilities(const BpeTokenizer& tokenizer);
+JsonObject model_behavior_summary(const BpeTokenizer& tokenizer,
+                                  const ServeBehaviorDefaults* server_defaults = nullptr,
+                                  bool block_diffusion = false);
+std::string format_behavior_banner(const JsonObject& behavior);
 AgentPrompt render_prompt(const AgentRequest& req, const BpeTokenizer& tokenizer,
                            std::span<const Image> preset_images = {},
                            const ServeBehaviorDefaults* server_defaults = nullptr);

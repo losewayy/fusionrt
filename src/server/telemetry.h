@@ -24,7 +24,7 @@ public:
         uint64_t id() const;
         void prepare();
         void vision();
-        void configure(const char* mode, const JsonObject& reasoning = {});
+        void configure(const char* mode, const JsonObject& reasoning = {}, const JsonObject& sampling = {});
         void prefill(int prompt);
         void progress(int cached, int done, double partial);
         void prefilled(int prompt, int cached, int resident);
@@ -51,6 +51,7 @@ private:
         const char* phase = "queued";
         const char* mode = "none";
         std::shared_ptr<const JsonObject> reasoning;
+        std::shared_ptr<const JsonObject> sampling;
         Time admitted = Clock::now(), started{}, prefill{}, decoded{}, first{}, end{};
         int prompt = -1, cached = -1, done = 0, generated = 0;
         double partial = 0;

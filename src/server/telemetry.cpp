@@ -42,10 +42,11 @@ void Telemetry::Turn::vision() {
     row_->phase = "vision";
 }
 
-void Telemetry::Turn::configure(const char* mode, const JsonObject& reasoning) {
+void Telemetry::Turn::configure(const char* mode, const JsonObject& reasoning, const JsonObject& sampling) {
     std::lock_guard lock(owner_.mutex_);
     row_->mode = mode;
     if (!reasoning.empty()) row_->reasoning = std::make_shared<const JsonObject>(reasoning);
+    if (!sampling.empty()) row_->sampling = std::make_shared<const JsonObject>(sampling);
 }
 
 void Telemetry::Turn::prefill(int prompt) {
@@ -140,6 +141,7 @@ JsonObject Telemetry::Row::json(Time now) const {
                    {"queue_ms", ms((started == Time{} ? at : started) - admitted)}, {"generated_tokens", generated},
                    {"speculative_mode", mode}};
     if (reasoning) out["reasoning"] = *reasoning;
+    if (sampling) out["sampling"] = *sampling;
     if (resident >= 0) out["gpu_resident_experts"] = resident;
     if (first != Time{}) out["first_token_ms"] = ms(first - admitted);
     if (prefill != Time{}) {

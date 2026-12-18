@@ -506,15 +506,52 @@ void test_thinking_and_prefix_anchor() {
         return read(client);
     };
 
+    const auto get = [&](std::string_view route) {
+        Socket client(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(static_cast<unsigned short>(port));
+        check(connect(client.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "Connect failed");
+        check(set_nonblocking(client.get()), "Nonblocking failed");
+        auto req = "GET " + std::string(route) + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        check(send_all(client.get(), req, Clock::now() + 2s, {}), "Send failed");
+        return read(client);
+    };
+    const auto health_raw = get("/health");
+    const auto models_raw = get("/v1/models");
+
     const auto chat_off = post(chat_route, R"({"messages":[{"role":"system","content":"Sys"},{"role":"user","content":"Q"}],"reasoning_effort":"none","max_tokens":32})");
     const auto chat_min_sse = post(chat_route, R"({"messages":[{"role":"system","content":"Sys"},{"role":"user","content":"Q"}],"reasoning_effort":"minimal","max_tokens":32,"stream":true,"stream_options":{"include_usage":true}})");
     const auto resp_low = post("/v1/responses", R"({"instructions":"Sys","input":"Q","reasoning":{"effort":"low"},"max_output_tokens":32})");
     const auto msg_budget = post("/v1/messages", R"({"system":"Sys","messages":[{"role":"user","content":"Q"}],"thinking":{"type":"enabled","budget_tokens":333},"max_tokens":32})");
     const auto close_retry = post(chat_route, R"({"messages":[{"role":"user","content":"Q"}],"reasoning_effort":"low","max_tokens":64})");
+    const auto telemetry_raw = get("/v1/telemetry");
 
     server.request_stop();
     server.join();
     outcome.get();
+
+    {
+        const auto h_json = JsonValue::parse(health_raw.substr(health_raw.find("\r\n\r\n") + 4)).as_object();
+        const auto& hb = h_json.at("behavior").as_object();
+        check(hb.at("chat_format").as_string() == "chatml" && hb.contains("sampling_defaults") &&
+              hb.contains("tool_syntax") && hb.contains("template_source"),
+              "/health exposes behavior transparency summary");
+        const auto m_json = JsonValue::parse(models_raw.substr(models_raw.find("\r\n\r\n") + 4)).as_object();
+        const auto& m0 = m_json.at("data").as_array().front().as_object();
+        check(m0.contains("behavior") && m0.at("behavior").as_object().contains("sampling_defaults"),
+              "/v1/models exposes behavior summary");
+        const auto t_json = JsonValue::parse(telemetry_raw.substr(telemetry_raw.find("\r\n\r\n") + 4)).as_object();
+        const auto& recent0 = t_json.at("recent").as_array().front().as_object();
+        check(recent0.contains("sampling") && recent0.at("sampling").as_object().contains("source"),
+              "/v1/telemetry exposes effective per-request sampling and source");
+        const auto off_json = JsonValue::parse(chat_off.substr(chat_off.find("\r\n\r\n") + 4)).as_object();
+        const auto& diag = off_json.at("fusionrt_diagnostics").as_object();
+        check(diag.contains("sampling") && diag.contains("template") &&
+              diag.at("template").as_object().at("format").as_string() == "chatml",
+              "fusionrt_diagnostics exposes effective sampling and template");
+    }
 
     check(captured.size() == 6, "Expected 4 baseline calls + 2 calls for reasoning_close_retry");
     {

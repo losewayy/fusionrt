@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 
 namespace fusionrt::agent {
 namespace {
@@ -310,6 +311,55 @@ JsonObject reasoning_capabilities(const BpeTokenizer& tokenizer) {
     }
     return {{"template", model.name}, {"mode", mode}, {"efforts", std::move(efforts)},
             {"default_effort", model.default_effort}, {"supports_budget", model.close_id >= 0}};
+}
+
+JsonObject model_behavior_summary(const BpeTokenizer& tokenizer,
+                                  const ServeBehaviorDefaults* server_defaults,
+                                  bool block_diffusion) {
+    auto reasoning = reasoning_capabilities(tokenizer);
+    if (block_diffusion) reasoning["supports_budget"] = false;
+    AgentRequest probe_req;
+    probe_req.messages.push_back({Role::user, {std::string("Q")}});
+    const auto probe = render_prompt(probe_req, tokenizer, {}, server_defaults);
+    SamplingParams default_sampling;
+    const auto sampling_res = apply_sampling_defaults(default_sampling, {}, probe, tokenizer.sampling_defaults(), server_defaults);
+    JsonObject out{
+        {"chat_format", chat_format_name(tokenizer.chat_format())},
+        {"template_kind", chat_template_kind_name(tokenizer.chat_template_kind())},
+        {"template_source", chat_template_source_name(tokenizer.chat_template_source())},
+        {"tool_syntax", tool_syntax_name(probe.tool_syntax)},
+        {"reasoning", std::move(reasoning)},
+        {"effective_default_reasoning", probe.reasoning.at("effective_effort")},
+        {"effective_default_reasoning_source", probe.reasoning.at("source")},
+        {"sampling_defaults", sampling_res.to_json(default_sampling)},
+    };
+    const auto warn = tokenizer.chat_template_warning();
+    if (!warn.empty()) out["template_warning"] = warn;
+    return out;
+}
+
+std::string format_behavior_banner(const JsonObject& behavior) {
+    const auto& sd = behavior.at("sampling_defaults").as_object();
+    const auto& rc = behavior.at("reasoning").as_object();
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+        "behavior: format=%s kind=%s source=%s tools=%s reasoning=%s(%s/%s) "
+        "sampling=temp=%.2g top_p=%.2g top_k=%lld min_p=%.2g pres=%.2g rep=%.2g (source=%s)",
+        behavior.at("chat_format").as_string().c_str(),
+        behavior.at("template_kind").as_string().c_str(),
+        behavior.at("template_source").as_string().c_str(),
+        behavior.at("tool_syntax").as_string().c_str(),
+        rc.at("template").as_string().c_str(),
+        behavior.at("effective_default_reasoning").as_string().c_str(),
+        behavior.at("effective_default_reasoning_source").as_string().c_str(),
+        sd.at("temperature").as_double(),
+        sd.at("top_p").as_double(),
+        static_cast<long long>(sd.at("top_k").as_int()),
+        sd.at("min_p").as_double(),
+        sd.at("presence_penalty").as_double(),
+        sd.at("repeat_penalty").as_double(),
+        sd.at("source").as_string().c_str());
+    return buf;
 }
 
 ReasoningPlan prepare_reasoning(const AgentRequest& request, const BpeTokenizer& tokenizer, AgentPrompt& prompt,

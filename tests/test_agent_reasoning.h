@@ -504,6 +504,20 @@ inline void test_native_reasoning() {
         })");
         check(std::get<ToolResult>(arr_tool.messages.back().content.front()).content == "part1part2",
               "OpenAI Chat array tool result content concatenated cleanly");
+
+        // 7. Model behavior transparency summary & banner.
+        const auto q4_summary = model_behavior_summary(qwen4);
+        check(q4_summary.at("chat_format").as_string() == "chatml" &&
+              q4_summary.at("template_kind").as_string() == "qwen4" &&
+              q4_summary.at("tool_syntax").as_string() == "tagged_xml" &&
+              q4_summary.at("effective_default_reasoning").as_string() == "high" &&
+              q4_summary.at("sampling_defaults").as_object().at("temperature").as_double() == 1.0 &&
+              format_behavior_banner(q4_summary).find("tools=tagged_xml") != std::string::npos,
+              "model_behavior_summary and banner expose Qwen4 format, tools, reasoning, and sampling");
+        const auto g4_summary = model_behavior_summary(gemma_tools_tok);
+        check(g4_summary.at("tool_syntax").as_string() == "gemma4" &&
+              g4_summary.at("sampling_defaults").as_object().at("top_k").as_int() == 64,
+              "model_behavior_summary exposes Gemma4 native tool syntax and top_k=64");
     }
 }
 

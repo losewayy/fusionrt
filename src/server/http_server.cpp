@@ -436,7 +436,7 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
                     const agent::AgentPrompt& rendered, const std::vector<int32_t>& prompt,
                     int system_prefix_tokens, int context, Telemetry::Turn& turn, const JsonConstraint* constraint,
                     std::span<const InputEmbedding> embeds, const ServeSpeculation& speculation, const std::atomic_bool& cancelled,
-                    StallWatchdog* watchdog = nullptr) {
+                    StallWatchdog* watchdog = nullptr, JsonObject sampling_info = {}) {
     const int64_t created = std::time(nullptr);
     const char* prefix = protocol == agent::Protocol::chat ? "chatcmpl-" :
                          protocol == agent::Protocol::responses ? "resp_" : "msg_";
@@ -531,6 +531,12 @@ InferenceTask complete_agent(const Write& write, const ServeBackend& backend, co
             ? agent::Finish::truncated_tool_call : completion.finish;
         auto details = diagnostics(completion, speculation, !embeds.empty());
         details["reasoning"] = rendered.reasoning;
+        if (!sampling_info.empty()) details["sampling"] = std::move(sampling_info);
+        details["template"] = JsonObject{
+            {"format", chat_format_name(tokenizer.chat_format())},
+            {"kind", chat_template_kind_name(tokenizer.chat_template_kind())},
+            {"tool_syntax", agent::tool_syntax_name(rendered.tool_syntax)},
+        };
         response.finish(reason, completion.stats.generated_tokens, completion.stop_sequence,
                         std::move(details), completion.reasoning_tokens);
         if (!request.generation.stream) reply(write, "200 OK", response.body(), turn.id());
@@ -597,8 +603,8 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
     StallWatchdog watchdog;
     std::atomic<bool> fatal_gpu_fault{false};
     std::string fatal_gpu_message;
-    auto reasoning = agent::reasoning_capabilities(tokenizer);
-    if (backend.diffusion_block) reasoning["supports_budget"] = false;
+    const auto behavior = agent::model_behavior_summary(tokenizer, &backend.behavior, backend.diffusion_block != 0);
+    const auto reasoning = behavior.at("reasoning").as_object();
     std::map<JsonRoot, JsonConstraint> json_constraints;
     // Preserve KV prefix cache when Agent clients shuffle identical tool definitions across turns.
     std::mutex tool_order_mutex;
@@ -640,6 +646,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
         health["engine_version"] = FUSIONRT_VERSION;
         health["api_port"] = port;
         health["reasoning"] = reasoning;
+        health["behavior"] = behavior;
         health["device"] = backend.device_name;
         health["vision"] = vision;
         health["block_diffusion"] = backend.diffusion_block != 0;
@@ -674,12 +681,14 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             auto input = agent::parse_request(obj, *protocol, vision);
             stabilize_tools(input.tools);
             const auto rendered = agent::render_prompt(input, tokenizer, preset_images, &backend.behavior);
-            agent::apply_sampling_defaults(input.generation.sampling, obj, rendered, tokenizer.sampling_defaults(),
-                                           &backend.behavior);
+            const auto sampling_res = agent::apply_sampling_defaults(input.generation.sampling, obj, rendered,
+                                                                     tokenizer.sampling_defaults(), &backend.behavior);
+            const auto sampling_json = sampling_res.to_json(input.generation.sampling);
             parsed = JsonValue{};
             if (backend.diffusion_block && rendered.thinking_budget > 0)
                 throw std::invalid_argument("Explicit thinking budgets are unavailable with block diffusion");
-            turn.configure(rendered.images.empty() || active_spec.supports_images() ? active_spec.mode() : "none", rendered.reasoning);
+            turn.configure(rendered.images.empty() || active_spec.supports_images() ? active_spec.mode() : "none",
+                           rendered.reasoning, sampling_json);
             if (!rendered.images.empty()) turn.vision();
             ServePrompt prompt;
             if (rendered.images.empty()) prompt.tokens = http::encode_prompt(tokenizer, rendered.text, context);
@@ -701,14 +710,17 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
                 constraint = &json_constraints.try_emplace(root, tokenizer, cfg.vocab_size, root).first->second;
             }
             auto task = complete_agent(write, backend, tokenizer, model_name, *protocol, input, rendered, prompt.tokens,
-                                       system_prefix_tokens, context, turn, constraint, prompt.inputs_embeds, active_spec, cancelled, &watchdog);
+                                       system_prefix_tokens, context, turn, constraint, prompt.inputs_embeds, active_spec,
+                                       cancelled, &watchdog, sampling_json);
             for (auto step = task.advance(); step.progress != GenerationProgress::done; step = task.advance()) co_yield step;
         } else {
             const auto& text = agent::field(obj, "prompt");
             if (!text.is_string()) throw std::invalid_argument("prompt must be a string");
             auto params = agent::parse_generation(obj, "max_tokens");
-            agent::apply_sampling_defaults(params.sampling, obj, {}, tokenizer.sampling_defaults(), &backend.behavior);
-            turn.configure(preset_images.empty() || active_spec.supports_images() ? active_spec.mode() : "none");
+            const auto sampling_res = agent::apply_sampling_defaults(params.sampling, obj, {}, tokenizer.sampling_defaults(),
+                                                                     &backend.behavior);
+            turn.configure(preset_images.empty() || active_spec.supports_images() ? active_spec.mode() : "none",
+                           {}, sampling_res.to_json(params.sampling));
             if (!preset_images.empty()) turn.vision();
             ServePrompt prompt;
             if (preset_images.empty()) prompt.tokens = http::encode_prompt(tokenizer, text.as_string(), context);
@@ -855,7 +867,7 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
             } else if (req->method == "GET" && req->path == "/v1/models") {
                 reply(write, "200 OK", JsonObject{{"object", "list"}, {"data", JsonArray{JsonObject{
                       {"id", model_name}, {"object", "model"}, {"created", int64_t{0}}, {"owned_by", "fusionrt"},
-                      {"reasoning", reasoning}}}}});
+                      {"reasoning", reasoning}, {"behavior", behavior}}}}});
             } else if (req->method == "POST" && (protocol || req->path == "/v1/completions")) {
                 if (fatal_gpu_fault.load(std::memory_order_acquire)) {
                     error(write, "503 Service Unavailable", "Backend latched a fatal GPU error; restart required", protocol);
@@ -883,7 +895,11 @@ void http::serve_backend_http(const ServeBackend& backend, const HybridModelConf
     };
     std::vector<Connection> connections;
     std::cout << "fusionrt listening on " << host << ':' << port << " max_seq=" << cfg.dense.max_seq_len
-              << " backend=" << backend.backend_name << " kv_type=" << snapshot.at("kv_dtype").as_string() << '\n' << std::flush;
+              << " backend=" << backend.backend_name << " kv_type=" << snapshot.at("kv_dtype").as_string() << '\n'
+              << agent::format_behavior_banner(behavior) << '\n' << std::flush;
+    if (behavior.contains("template_warning")) {
+        std::clog << "WARNING: " << behavior.at("template_warning").as_string() << '\n' << std::flush;
+    }
     if (dashboard.available()) std::cout << "FusionRT dashboard: http://"
         << (monitor.get() == invalid_socket ? host : "127.0.0.1") << ':'
         << (backend.dashboard_port ? backend.dashboard_port : port) << "/dashboard\n" << std::flush;
