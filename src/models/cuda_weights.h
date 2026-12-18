@@ -14,6 +14,7 @@ namespace fusionrt {
 class Qwen4PleTable;
 class PinnedPleHost;
 class CudaMoePrefetch;
+namespace model_io { struct LoadedModelRaw; }
 
 struct CudaQwen4ExpLayer {
     int kind = 0;         // 0=QSA, 1=GDN
@@ -162,6 +163,9 @@ private:
     NativeMtp mtp_;
     MiniGraph raw_ir_graph_, fused_ir_graph_, preview_ir_graph_, preview_fused_ir_graph_;
     CudaArena& select_load_arena(CudaContext& ctx, bool private_weights, bool& resize);
+    bool finalize_load(CudaContext& ctx, model_io::LoadedModelRaw& raw, bool own_weights, bool allow_pack_native,
+                       bool safetensors_mapped_reads, CudaLoadSettings settings, const CudaLoadHooks& hooks,
+                       CudaPlacementReport* preflight, void* win_mapped_reads = nullptr);
     std::shared_ptr<int> weight_arena_owner_ = std::make_shared<int>(0);
     std::shared_ptr<void> mapped_tok_embeddings_;
     std::optional<CudaPlacementReport> placement_;

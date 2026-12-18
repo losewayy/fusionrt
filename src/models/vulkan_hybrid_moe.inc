@@ -25,7 +25,7 @@ void append_hybrid_moe(VkContext& ctx, VulkanDispatch::Batch& batch, const Vulka
         const auto start = std::chrono::steady_clock::now();
         const int count = cpu_moe_accumulate_layer(workers.get(), workspace, layer.cpu_gate, layer.cpu_up,
             layer.cpu_down, indices, weights.data<float>(), 0, 0, rows, layer.cfg.top_k,
-            normalized.data<float>(), cold.data<float>(), CpuMoeMode::ParallelQ8, layer.router_scale.vk_buffer != 0,
+            normalized.data<float>(), cold.data<float>(), CpuMoeMode::ParallelQ8_1, layer.router_scale.vk_buffer != 0,
             layer.cpu_gate_scale.data<float>(), layer.cpu_up_scale.data<float>(),
             layer.expert_to_slot.empty() ? nullptr : layer.expert_to_slot.data());
         if (layer.cache && layer.cache_hardware.cpu_q4_gemv_gbps <= 0) {

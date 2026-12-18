@@ -1675,18 +1675,10 @@ CudaArena& CudaModelWeights::select_load_arena(CudaContext& ctx, bool private_we
     return arena;
 }
 
-bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std::string* err,
-                            int max_seq_override, bool own_weights, CudaLoadSettings settings,
-                            const CudaLoadHooks& hooks, CudaPlacementReport* preflight) {
-    LoadedModelRaw raw;
-    raw.cfg.qwen4exp.ngram_table_path = cfg_.qwen4exp.ngram_table_path;
-    if (!parse_gguf_model_raw(path, max_seq_override, raw, err)) return false;
-    if (!mtp_sidecar_path_.empty() && !attach_gguf_mtp_sidecar(mtp_sidecar_path_, raw, err)) return false;
-    if (load_mtp_ && raw.mtp_projection.bytes().empty()) {
-        if (err) *err = "--spec-mtp requires a Qwen GGUF with an integrated NextN block";
-        return false;
-    }
-    if (!load_mtp_) raw.layers.resize(raw.cfg.num_layers);
+bool CudaModelWeights::finalize_load(CudaContext& ctx, LoadedModelRaw& raw, bool own_weights, bool allow_pack_native,
+                                     bool safetensors_mapped_reads, CudaLoadSettings settings,
+                                     const CudaLoadHooks& hooks, CudaPlacementReport* preflight,
+                                     void* win_mapped_reads) {
     bool resize = false;
     auto& weights = select_load_arena(ctx, own_weights, resize);
     const bool private_weights = &weights == &gguf_weights_;
@@ -1708,12 +1700,11 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     fit_offload::Plan fit;
     auto* plan = auto_fit_ ? &fit : nullptr;
     std::vector<size_t> trunk_bytes(plan ? raw.cfg.num_layers : 0);
-    settings.mapped_expert_source = true;
     size_t prev_vmm_bytes = 0;
     for (const auto& p : moe_pools_) if (p) prev_vmm_bytes += p->elastic_vram_bytes();
     const auto weight_placement = plan_cuda_placement(ctx, raw, moe_gpu_experts_override_, settings, kv_dtype, resize,
         settings.releasable_session_bytes + stage_.capacity() + prev_vmm_bytes + (resize ? weights.capacity() : 0),
-        placement, &pack_native, plan, trunk_bytes, preflight == nullptr);
+        placement, allow_pack_native ? &pack_native : nullptr, plan, trunk_bytes, preflight == nullptr);
     if (preflight) {
         *preflight = weight_placement.report;
         return true;
@@ -1726,8 +1717,6 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     {
         const auto& report = weight_placement.report;
         const size_t host_available = query_host_available_memory_bytes() + raw_heap_storage_bytes(raw);
-        // Explicit per-layer overrides keep their lazy mapped complement, so the
-        // eager resident copy is limited to the automatic arena placement.
         if (cfg_.moe.global_arena && moe_gpu_experts_override_ < 0 && report.moe_global_arena &&
             host_available >= (size_t{4} << 30) && report.l2_pinned_bytes > 0) {
             l2_host.enabled = true;
@@ -1763,6 +1752,14 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     if (stage_.capacity()) std::clog << "Fit streaming async_h2d=" << stage_.overlaps() << '\n';
     auto readonly_cache = weight_placement.readonly_expert_cache
         ? std::make_shared<CudaExpertCache>(ctx) : nullptr;
+#ifdef _WIN32
+    auto* reads = static_cast<io_detail::MappedReads*>(win_mapped_reads);
+    if (reads && (!readonly_cache || stage_.capacity())) reads->disable();
+    std::optional<io_detail::PackedWeights> packed;
+    if (reads) packed.emplace(*reads);
+#else
+    (void)win_mapped_reads;
+#endif
     CudaContext::WeightUploadBatch uploads(ctx);
     if (upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
                                     qwen4exp_, hooks,
@@ -1777,6 +1774,10 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     } else {
         return false;
     }
+#ifdef _WIN32
+    if (packed) packed->finish();
+    if (reads) reads->disable();
+#endif
     if (load_mtp_) {
         upload_mtp_weights(ctx, weights, raw, cfg_, pack_native, mtp_draft_head_mode_, hooks,
                            tok_embeddings_, final_norm_w_, lm_head_w_, qwen4exp_, mtp_, streams_weights());
@@ -1794,8 +1795,33 @@ bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std:
     sync_loaded_moe_placement(*placement_, *this);
     if (auto* w = ctx.moe_window(); w && w->enabled()) w->register_layers(ctx, moe_layers_);
     sync_moe_device_dispatch(ctx);
+#ifdef _WIN32
+    if (safetensors_mapped_reads && moe_pools_.size() == 1 && moe_pools_.front()->host_copy_begin >= 0) {
+        if (elastic_host::host_memory_healthy() && query_host_available_memory_bytes()) return true;
+        moe_pools_.front()->host_copy_begin = -1;
+    }
+#else
+    (void)safetensors_mapped_reads;
+#endif
     elastic_host::reclaim_if_pressured(/*force=*/true);
     return true;
+}
+
+bool CudaModelWeights::load_gguf(CudaContext& ctx, const std::string& path, std::string* err,
+                            int max_seq_override, bool own_weights, CudaLoadSettings settings,
+                            const CudaLoadHooks& hooks, CudaPlacementReport* preflight) {
+    LoadedModelRaw raw;
+    raw.cfg.qwen4exp.ngram_table_path = cfg_.qwen4exp.ngram_table_path;
+    if (!parse_gguf_model_raw(path, max_seq_override, raw, err)) return false;
+    if (!mtp_sidecar_path_.empty() && !attach_gguf_mtp_sidecar(mtp_sidecar_path_, raw, err)) return false;
+    if (load_mtp_ && raw.mtp_projection.bytes().empty()) {
+        if (err) *err = "--spec-mtp requires a Qwen GGUF with an integrated NextN block";
+        return false;
+    }
+    if (!load_mtp_) raw.layers.resize(raw.cfg.num_layers);
+    settings.mapped_expert_source = true;
+    return finalize_load(ctx, raw, own_weights, /*allow_pack_native=*/true, /*safetensors_mapped_reads=*/false,
+                         settings, hooks, preflight, nullptr);
 }
 
 bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& path, std::string* err, int max_seq_override,
@@ -1821,136 +1847,23 @@ bool CudaModelWeights::load_safetensors(CudaContext& ctx, const std::string& pat
         for (size_t li = static_cast<size_t>(raw.cfg.num_layers); li < raw.layers.size(); ++li) {
             auto& ml = raw.layers[li];
             if (settings.mapped_expert_source) {
-                // Encode mapped BF16 draft experts compactly (Q4_0 default, Q2_0 with --mtp-draft-q2)
-                // instead of Q8_A so pinning layer 40 does not starve trunk L1 MoE slots on 12 GB GPUs.
                 map_bf16_experts_quant(ml, mtp_expert_dt);
                 if (!ml.expert_store && mtp_expert_dt != DType::Q4_0) map_bf16_experts_quant(ml, DType::Q4_0);
                 if (!ml.expert_store) map_bf16_experts_quant(ml, DType::Q8_A);
             } else {
-                // Preserve the existing policy for non-mapped draft experts.
                 ml.experts_gate_up = quantize_3d_host(ctx.cpu_workers(), ml.experts_gate_up, mtp_expert_dt);
                 ml.experts_up = quantize_3d_host(ctx.cpu_workers(), ml.experts_up, mtp_expert_dt);
                 ml.experts_down = quantize_3d_host(ctx.cpu_workers(), ml.experts_down, mtp_expert_dt);
             }
         }
     }
-    bool resize = false;
-    auto& weights = select_load_arena(ctx, false, resize);
-    const bool private_weights = &weights == &gguf_weights_;
-    if (!private_weights) settings.releasable_session_bytes += gguf_weights_.capacity();
-    raw.cfg.moe.route_profile = cfg_.moe.route_profile;
-    raw.cfg.moe.dynamic_cache = cfg_.moe.dynamic_cache;
-    raw.cfg.moe.global_arena = cfg_.moe.global_arena;
-    raw.cfg.moe.heat_profile = cfg_.moe.heat_profile;
-    raw.cfg.moe.vram_reserve_mib = cfg_.moe.vram_reserve_mib;
-    raw.cfg.moe.ram_reserve_mib = cfg_.moe.ram_reserve_mib;
-    raw.cfg.moe.pin_l2_gib = cfg_.moe.pin_l2_gib;
-    raw.cfg.moe.mtp_draft_q2 = cfg_.moe.mtp_draft_q2;
-    raw.cfg.qwen4exp.hc8 = cfg_.qwen4exp.hc8;
-    if (raw.cfg.qwen4exp.ngram_table_path.empty())
-        raw.cfg.qwen4exp.ngram_table_path = cfg_.qwen4exp.ngram_table_path;
-    DType kv_dtype;
-    MoePlacement placement;
-    fit_offload::Plan fit;
-    auto* plan = auto_fit_ ? &fit : nullptr;
-    std::vector<size_t> trunk_bytes(plan ? raw.cfg.num_layers : 0);
-    size_t prev_vmm_bytes = 0;
-    for (const auto& p : moe_pools_) if (p) prev_vmm_bytes += p->elastic_vram_bytes();
-    const auto weight_placement = plan_cuda_placement(ctx, raw, moe_gpu_experts_override_, settings, kv_dtype, resize,
-        settings.releasable_session_bytes + stage_.capacity() + prev_vmm_bytes + (resize ? weights.capacity() : 0),
-        placement, nullptr, plan, trunk_bytes, true);
-    global_expert_arena_ = weight_placement.global_arena;
-    const auto budget = weight_placement.commitment;
-    L2HostBudget l2_host;
-    {
-        const auto& report = weight_placement.report;
-        const size_t host_available = query_host_available_memory_bytes() + raw_heap_storage_bytes(raw);
-        // Explicit per-layer overrides keep their lazy mapped complement, so the
-        // eager resident copy is limited to the automatic arena placement.
-        if (cfg_.moe.global_arena && moe_gpu_experts_override_ < 0 && report.moe_global_arena &&
-            host_available >= (size_t{4} << 30) && report.l2_pinned_bytes > 0) {
-            l2_host.enabled = true;
-            l2_host.pinned_remaining = report.l2_pinned_bytes;
-            l2_host.owned_remaining = report.l2_pinned_bytes + report.l2_pageable_bytes;
-            std::clog << "MoE L2 host complement resident_bytes=" << l2_host.owned_remaining
-                      << " pinned_bytes=" << l2_host.pinned_remaining << '\n';
-        }
-    }
-    const bool use_vmm_moe = weight_placement.elastic_vmm_min_slots > 0 && weight_placement.readonly_expert_cache;
-    const size_t bytes = resize ? cuda_model_arena_bytes(raw, ctx.cost_hardware(), raw.cfg.gpu_experts, false, plan, {},
-        weight_placement.offload_tok_embeddings, use_vmm_moe, placement.ranked_experts) : 0;
-    ctx.synchronize();
-    hooks.release_sessions();
-    stage_.init(ctx, {}, 0);
-    gdn_stages_.clear();
-    mtp_ = {};
-    moe_prefetch_.reset();
-    for (auto& pool : moe_pools_) pool->release_cuda_resources();
-    moe_pools_.clear();
-    mapped_tok_embeddings_.reset();
-    if (!private_weights) gguf_weights_.release();
-    hooks.set_placement(kv_dtype, budget);
-    if (resize) {
-        if (weights.capacity() != bytes) weights.init(bytes);
-        else weights.reset();
-        if (!private_weights) {
-            ctx.weight_arena_owner_ = weight_arena_owner_;
-            ctx.owned_weight_end_ = weights.used();
-        }
-    }
-    stage_.init(ctx, fit, raw.cfg.num_layers);
-    if (stage_.capacity()) std::clog << "Fit streaming async_h2d=" << stage_.overlaps() << '\n';
-    auto readonly_cache = weight_placement.readonly_expert_cache
-        ? std::make_shared<CudaExpertCache>(ctx) : nullptr;
 #ifdef _WIN32
-    if (!readonly_cache || stage_.capacity()) reads.disable();
-    io_detail::PackedWeights packed(reads);
+    void* reads_ptr = &reads;
+#else
+    void* reads_ptr = nullptr;
 #endif
-    CudaContext::WeightUploadBatch uploads(ctx);
-    if (upload_raw_model_to_cuda(ctx, weights, raw, cfg_, tok_embeddings_, final_norm_w_, lm_head_w_, gemma_inputs_,
-                                    qwen4exp_, hooks,
-                                    layer_kinds_, layer_indices_, dense_layers_, gdn_layers_, moe_layers_,
-                                    placement.ranked_experts, false, stage_, trunk_bytes, moe_prefetch_, gdn_stages_, &l2_host,
-                                    &moe_pools_, global_expert_arena_.get(),
-                                    weight_placement.offload_tok_embeddings, &mapped_tok_embeddings_, readonly_cache,
-                                    weight_placement.gather_tok_embeddings,
-                                    use_vmm_moe ? weight_placement.elastic_vmm_min_slots : 0,
-                                    use_vmm_moe ? weight_placement.elastic_kv_floor_bytes : 0)) {
-        for (auto& pool : moe_pools_) pool->fprof_seeded = weight_placement.fprof_seeded;
-    } else {
-        return false;
-    }
-#ifdef _WIN32
-    packed.finish();
-    reads.disable();
-#endif
-    if (load_mtp_) {
-        upload_mtp_weights(ctx, weights, raw, cfg_, false, mtp_draft_head_mode_, hooks,
-                           tok_embeddings_, final_norm_w_, lm_head_w_, qwen4exp_, mtp_, streams_weights());
-    }
-    uploads.finish();
-    if (moe_prefetch_) moe_prefetch_->attach(*this);
-    rebuild_ir();
-    if (l2_host.enabled)
-        std::clog << "MoE L2 host complement copied_bytes=" << l2_host.owned_bytes
-                  << " pinned_bytes=" << l2_host.pinned_bytes << '\n';
-    const bool borrow = resize && moe_gpu_experts_override_ < 0 && budget.kv_bytes && !mapped_moe_slots(cfg_.moe);
-    hooks.start_sessions(kv_dtype, borrow ? moe_layers_.size() : 0);
-    if (!private_weights && resize) ctx.owned_weight_end_ = weights.used();
-    placement_ = weight_placement.report;
-    sync_loaded_moe_placement(*placement_, *this);
-    if (auto* w = ctx.moe_window(); w && w->enabled()) w->register_layers(ctx, moe_layers_);
-    sync_moe_device_dispatch(ctx);
-#ifdef _WIN32
-    if (moe_pools_.size() == 1 && moe_pools_.front()->host_copy_begin >= 0) {
-        // A valid page plan already retired surplus duplicate values.
-        // Trimming the entire process here would undo that selection.
-        if (elastic_host::host_memory_healthy() && query_host_available_memory_bytes()) return true;
-        moe_pools_.front()->host_copy_begin = -1;
-    }
-#endif
-    elastic_host::reclaim_if_pressured(/*force=*/true);
-    return true;
+    return finalize_load(ctx, raw, /*own_weights=*/false, /*allow_pack_native=*/false, /*safetensors_mapped_reads=*/true,
+                         settings, hooks, nullptr, reads_ptr);
 }
 
 void CudaModelWeights::set_device_profile(CudaContext& ctx, const DeviceProfile& profile) {

@@ -557,10 +557,14 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
         // per chunk. A graph segment or reordered graph cannot borrow it.
         const auto& routed = weights_.moe_layers();
         size_t seen = 0;
-        const bool ordered_ir = layered ? !weights_.has_native_mtp() : (std::ranges::all_of(ir.nodes, [&](const auto& node) {
-            return !node.alive || node.op != OpKind::MOE_FFN_BLOCK || node.layer_index == static_cast<int>(seen++);
-        }) && seen == routed.size());
-        if (ordered_ir) ordered_layers = routed;
+        if (layered) {
+            if (!weights_.has_native_mtp()) ordered_layers = routed;
+        } else {
+            const bool ordered_ir = std::ranges::all_of(ir.nodes, [&](const auto& node) {
+                return !node.alive || node.op != OpKind::MOE_FFN_BLOCK || node.layer_index == static_cast<int>(seen++);
+            }) && seen > 0 && seen <= routed.size();
+            if (ordered_ir) ordered_layers = std::span(routed).first(seen);
+        }
     }
     // Keep the nearest page boundaries and space earlier ones further apart, plus any pinned prefix anchor.
     // When elastic PCIe streaming is active, avoid splitting the tail into 4 extra chunks that each re-stream L2.

@@ -280,17 +280,28 @@ bool cuda_moe_device_plan(CudaContext& ctx, CudaModelWeights& weights, int layer
     return weights.moe_device_dispatch().launch(layer, d_routed_ids, d_routed_weights, T, K, ctx.stream());
 }
 
+static std::optional<GemvGeometry> select_packed_q8_1_geometry(
+    const CudaContext& ctx, DType dtype, int M, int K, bool prefer_decode_gemv_for_m1) {
+    if (M < 1 || M > 8 || K <= 0 || ctx.info().sm_major < 8 ||
+        !cuda_ops::supports_packed_gemv_q8_1(dtype) || K % dtype_block_size(dtype) != 0)
+        return std::nullopt;
+    const bool nibble_grid = dtype == DType::IQ4_NL || dtype == DType::IQ4_XS || dtype == DType::MXFP4;
+    if (nibble_grid && M > 4) return std::nullopt;
+    if (prefer_decode_gemv_for_m1 && M == 1 &&
+        (dtype == DType::Q2_K || dtype == DType::Q3_K || dtype == DType::Q4_1))
+        return std::nullopt;
+    const int output_rows = nibble_grid || dtype == DType::Q4_1 || M >= 6 ? 2 : 1;
+    return GemvGeometry{nibble_grid ? 4 : 8, output_rows};
+}
+
 void dispatch_q8_1_decode_rows(CudaContext& ctx, const void* q8, const Tensor& w, float* y,
                                 int M, int N, int K, CudaLinearObservation* observed) {
     const auto gemv = decode_gemv(w.dtype);
     if (!gemv) {
         if (cuda_ops::supports_packed_gemv_q8_1(w.dtype) && K > 0 && K % dtype_block_size(w.dtype) == 0 &&
             M >= 1 && M <= 8) {
-            const bool nibble_grid = w.dtype == DType::IQ4_NL || w.dtype == DType::IQ4_XS || w.dtype == DType::MXFP4;
-            if ((!nibble_grid || M <= 4) && ctx.info().sm_major >= 8) {
-                const int output_rows = nibble_grid || w.dtype == DType::Q4_1 || M >= 6 ? 2 : 1;
-                if (cuda_ops::packed_gemv_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(),
-                                               {nibble_grid ? 4 : 8, output_rows})) {
+            if (const auto geom = select_packed_q8_1_geometry(ctx, w.dtype, M, K, false)) {
+                if (cuda_ops::packed_gemv_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), *geom)) {
                     CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
                     if (observed) observed->batched = M > 1;
                     return;
@@ -340,9 +351,7 @@ bool dispatch_shared_q8_1_linears(CudaContext& ctx, const float* x, int M, int K
         const DType dt = t.w->dtype;
         const bool ok_gemv = decode_gemv(dt) != nullptr &&
             (M == 1 || K % 256 == 0 || dt == DType::Q4_0 || dt == DType::Q8_0);
-        const bool ok_packed = ctx.info().sm_major >= 8 &&
-            cuda_ops::supports_packed_gemv_q8_1(dt) && K % dtype_block_size(dt) == 0 &&
-            (M <= 4 || (dt != DType::IQ4_NL && dt != DType::IQ4_XS && dt != DType::MXFP4));
+        const bool ok_packed = select_packed_q8_1_geometry(ctx, dt, M, K, true).has_value();
         if (!ok_gemv && !ok_packed) return false;
     }
     auto& arena = ctx.scratch_arena();
@@ -351,11 +360,8 @@ bool dispatch_shared_q8_1_linears(CudaContext& ctx, const float* x, int M, int K
     cuda_ops::quantize_x_q8_1(x, nullptr, nullptr, nullptr, q8, M, K, 0.0f, ctx.stream());
     for (const auto& t : targets) {
         const int N = static_cast<int>(t.w->shape[0]);
-        if (cuda_ops::supports_packed_gemv_q8_1(t.w->dtype)) {
-            const bool nibble_grid = t.w->dtype == DType::MXFP4 || t.w->dtype == DType::Q4_0 || t.w->dtype == DType::Q4_1;
-            const int output_rows = nibble_grid || t.w->dtype == DType::Q4_1 || M >= 6 ? 2 : 1;
-            if (!cuda_ops::packed_gemv_q8_1(q8, t.w->ptr(), t.w->dtype, t.y, M, N, K, ctx.stream(),
-                                            {nibble_grid ? 4 : 8, output_rows})) {
+        if (const auto geom = select_packed_q8_1_geometry(ctx, t.w->dtype, M, K, true)) {
+            if (!cuda_ops::packed_gemv_q8_1(q8, t.w->ptr(), t.w->dtype, t.y, M, N, K, ctx.stream(), *geom)) {
                 return false;
             }
         } else {
@@ -546,46 +552,19 @@ static bool try_packed_q8_1_linear(CudaContext& ctx, const float* x, const float
                                     CudaLinearObservation* observed, const float* residual = nullptr,
                                     float* residual_out = nullptr) {
     (void)verify;
-    if (!use_fused || w.hadamard_block || M < 1 || M > 8 || ctx.info().sm_major < 8)
-        return false;
-    bool nibble_grid = false;
-    switch (w.dtype) {
-        case DType::IQ4_NL:
-        case DType::IQ4_XS:
-        case DType::MXFP4:
-            if (M > 4) return false;
-            nibble_grid = true;
-            break;
-        case DType::Q2_K:
-        case DType::Q3_K:
-        case DType::Q4_1:
-            if (M == 1) return false;
-            break;
-        // IQ2_M is a GGUF quantization preset, not a tensor dtype. Its IQ2_S
-        // and IQ3_S tensors use the same packed path as the other IQ grids.
-        case DType::IQ2_XXS:
-        case DType::IQ2_XS:
-        case DType::IQ2_S:
-        case DType::IQ3_XXS:
-        case DType::IQ3_S:
-        case DType::NVFP4:
-        case DType::NVFP4_SCALED:
-            break;
-        default: return false;
-    }
+    if (!use_fused || w.hadamard_block || N <= 0) return false;
+    const auto geom = select_packed_q8_1_geometry(ctx, w.dtype, M, K, true);
+    if (!geom) return false;
     // The separate activation pack pays for itself on large cold projections,
     // and on sub-1MiB NVFP4 projections where generic F32 codebook decode is slow.
     const size_t min_bytes = (w.dtype == DType::NVFP4 || w.dtype == DType::NVFP4_SCALED)
         ? size_t{1u << 15} : size_t{1u << 20};
-    if (K <= 0 || K % dtype_block_size(w.dtype) || N <= 0 ||
-        static_cast<size_t>(N) * row_nbytes(w.dtype, K) < min_bytes) return false;
+    if (static_cast<size_t>(N) * row_nbytes(w.dtype, K) < min_bytes) return false;
     auto& arena = ctx.scratch_arena();
     const auto mark = arena.mark();
     auto* q8 = arena.alloc(static_cast<size_t>(M) * row_nbytes(DType::Q8_1, K));
     cuda_ops::quantize_x_q8_1(x, residual, norm, residual_out, q8, M, K, eps, ctx.stream());
-    const int output_rows = nibble_grid || w.dtype == DType::Q4_1 || M >= 6 ? 2 : 1;
-    const bool launched = cuda_ops::packed_gemv_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(),
-                                                       {nibble_grid ? 4 : 8, output_rows});
+    const bool launched = cuda_ops::packed_gemv_q8_1(q8, w.ptr(), w.dtype, y, M, N, K, ctx.stream(), *geom);
     if (launched) {
         CudaLinearObservation::record(observed, CudaLinearExecution::Dp4a);
         if (observed) observed->batched = M > 1;
