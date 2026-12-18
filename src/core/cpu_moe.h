@@ -164,6 +164,7 @@ using CpuMoeBlockNvfp4DownChunk = void (*)(
     int row_begin, int row_end,
     float* const* outs);
 CpuMoeBlockNvfp4GateUpChunk cpu_moe_block_nvfp4_gate_up_chunk(CpuMoeMode mode);
+CpuMoeBlockNvfp4GateUpChunk cpu_moe_block_nvfp4_ranked_gate_up(CpuMoeMode mode);
 CpuMoeBlockNvfp4DownChunk cpu_moe_block_nvfp4_down_chunk(CpuMoeMode mode);
 
 // Routes are token-major and ordered by the router within each token.
@@ -220,6 +221,7 @@ CpuMoeMappedNvfp4::GateUpChunk cpu_moe_avx512_mapped_nvfp4_gate_up_chunk();
 CpuMoeMappedNvfp4::GateUpChunk cpu_moe_avx512_ranked_gate_up();
 CpuMoeMappedNvfp4::DownChunk cpu_moe_avx512_mapped_nvfp4_down_chunk();
 CpuMoeBlockNvfp4GateUpChunk cpu_moe_avx512_block_nvfp4_gate_up_chunk();
+CpuMoeBlockNvfp4GateUpChunk cpu_moe_avx512_block_nvfp4_ranked_gate_up();
 CpuMoeBlockNvfp4DownChunk cpu_moe_avx512_block_nvfp4_down_chunk();
 CpuMoeQ8Dot cpu_moe_avx512_q8_dot(DType dtype, bool wide);
 CpuMoeQ8Rows cpu_moe_avx512_q8_rows(DType dtype);

@@ -416,7 +416,7 @@ void avx512_down_chunk_impl(
     }
 }
 
-template <int NT>
+template <int NT, bool Ranked = false>
 void avx512_block_nvfp4_gate_up_chunk_impl(
     const uint8_t* g_blk, const uint8_t* u_blk,
     const CpuQ8Small* const* inputs, int cols,
@@ -441,8 +441,8 @@ void avx512_block_nvfp4_gate_up_chunk_impl(
                 u_blk + rr * v_stride, u_blk + (rr + 1) * v_stride
             };
             mapped_rows_dot_packed<4, NT, true>(wp, nullptr, nullptr, nb, sc, res);
-            acts[0][r] = activate_glu(res[0][0], res[2][0], geglu, g_proj_scale, u_proj_scale);
-            acts[0][r + 1] = activate_glu(res[1][0], res[3][0], geglu, g_proj_scale, u_proj_scale);
+            acts[0][r] = activate_mapped_glu<Ranked>(res[0][0], res[2][0], geglu, g_proj_scale, u_proj_scale);
+            acts[0][r + 1] = activate_mapped_glu<Ranked>(res[1][0], res[3][0], geglu, g_proj_scale, u_proj_scale);
         }
     }
     if constexpr (NT <= 4) {
@@ -456,7 +456,7 @@ void avx512_block_nvfp4_gate_up_chunk_impl(
             const uint8_t* wp[2] = {g_blk + rr * v_stride, u_blk + rr * v_stride};
             mapped_rows_dot_packed<2, NT, true>(wp, nullptr, nullptr, nb, sc, res2);
             for (int t = 0; t < NT; ++t) {
-                acts[t][r] = activate_glu(res2[0][t], res2[1][t], geglu, g_proj_scale, u_proj_scale);
+                acts[t][r] = activate_mapped_glu<Ranked>(res2[0][t], res2[1][t], geglu, g_proj_scale, u_proj_scale);
             }
         }
     } else {
@@ -469,7 +469,7 @@ void avx512_block_nvfp4_gate_up_chunk_impl(
             mapped_rows_dot_packed<1, NT, true>(wpg, nullptr, nullptr, nb, sc, resg);
             mapped_rows_dot_packed<1, NT, true>(wpu, nullptr, nullptr, nb, sc, resu);
             for (int t = 0; t < NT; ++t) {
-                acts[t][r] = activate_glu(resg[0][t], resu[0][t], geglu, g_proj_scale, u_proj_scale);
+                acts[t][r] = activate_mapped_glu<Ranked>(resg[0][t], resu[0][t], geglu, g_proj_scale, u_proj_scale);
             }
         }
     }
@@ -533,7 +533,8 @@ void avx512_block_nvfp4_down_chunk_impl(
 }
 }  // namespace
 
-CpuMoeBlockNvfp4GateUpChunk cpu_moe_avx512_block_nvfp4_gate_up_chunk() {
+template <bool Ranked>
+static CpuMoeBlockNvfp4GateUpChunk block_nvfp4_gate_up() {
     return [](const uint8_t* g_blk, const uint8_t* u_blk,
               const CpuQ8Small* const* inputs, int cols, int count,
               int row_begin, int row_end,
@@ -543,18 +544,26 @@ CpuMoeBlockNvfp4GateUpChunk cpu_moe_avx512_block_nvfp4_gate_up_chunk() {
         for (int i = 0; i < count;) {
             const int n = std::min(kMappedMaxT, count - i);
             switch (n) {
-                case 1: avx512_block_nvfp4_gate_up_chunk_impl<1>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
-                case 2: avx512_block_nvfp4_gate_up_chunk_impl<2>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
-                case 3: avx512_block_nvfp4_gate_up_chunk_impl<3>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
-                case 4: avx512_block_nvfp4_gate_up_chunk_impl<4>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
-                case 5: avx512_block_nvfp4_gate_up_chunk_impl<5>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
-                case 6: avx512_block_nvfp4_gate_up_chunk_impl<6>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
-                case 7: avx512_block_nvfp4_gate_up_chunk_impl<7>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
-                default: avx512_block_nvfp4_gate_up_chunk_impl<8>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 1: avx512_block_nvfp4_gate_up_chunk_impl<1, Ranked>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 2: avx512_block_nvfp4_gate_up_chunk_impl<2, Ranked>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 3: avx512_block_nvfp4_gate_up_chunk_impl<3, Ranked>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 4: avx512_block_nvfp4_gate_up_chunk_impl<4, Ranked>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 5: avx512_block_nvfp4_gate_up_chunk_impl<5, Ranked>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 6: avx512_block_nvfp4_gate_up_chunk_impl<6, Ranked>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                case 7: avx512_block_nvfp4_gate_up_chunk_impl<7, Ranked>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
+                default: avx512_block_nvfp4_gate_up_chunk_impl<8, Ranked>(g_blk, u_blk, inputs + i, cols, row_begin, row_end, geglu, g_proj_scale, u_proj_scale, acts + i); break;
             }
             i += n;
         }
     };
+}
+
+CpuMoeBlockNvfp4GateUpChunk cpu_moe_avx512_block_nvfp4_gate_up_chunk() {
+    return block_nvfp4_gate_up<false>();
+}
+
+CpuMoeBlockNvfp4GateUpChunk cpu_moe_avx512_block_nvfp4_ranked_gate_up() {
+    return block_nvfp4_gate_up<true>();
 }
 
 CpuMoeBlockNvfp4DownChunk cpu_moe_avx512_block_nvfp4_down_chunk() {

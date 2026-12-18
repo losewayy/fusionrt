@@ -445,8 +445,10 @@ void test_mapped_nvfp4_chunks(std::mt19937& rng) {
 void test_block_nvfp4_chunks(std::mt19937& rng) {
     const auto dot = cpu_moe_basis_q8_dot(DType::NVFP4);
     const auto gate_up = cpu_moe_block_nvfp4_gate_up_chunk(CpuMoeMode::ParallelQ8_1);
+    const auto ranked_gate_up = cpu_moe_block_nvfp4_ranked_gate_up(CpuMoeMode::ParallelQ8_1);
+    const auto mapped_ranked = cpu_moe_ranked_gate_up(CpuMoeMode::ParallelQ8_1);
     const auto down = cpu_moe_block_nvfp4_down_chunk(CpuMoeMode::ParallelQ8_1);
-    if (!dot || !gate_up || !down) return;
+    if (!dot || !gate_up || !ranked_gate_up || !mapped_ranked || !down) return;
 
     constexpr int rows = 16;
     constexpr int cols = 256;
@@ -468,9 +470,42 @@ void test_block_nvfp4_chunks(std::mt19937& rng) {
         }
         return buf;
     };
+    auto unpack_to_mapped = [&](const std::vector<uint8_t>& blk_buf,
+                                std::vector<uint8_t>& vals, std::vector<uint8_t>& scales) {
+        vals.assign(static_cast<size_t>(rows) * (cols / 2), 0);
+        scales.assign(static_cast<size_t>(rows) * (cols / 16), 0);
+        for (int r = 0; r < rows; ++r) {
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t* blk = blk_buf.data() + static_cast<size_t>(r) * row_bytes + static_cast<size_t>(b) * 36;
+                uint8_t* sv = scales.data() + static_cast<size_t>(r) * (cols / 16) + static_cast<size_t>(b) * 4;
+                uint8_t* vv = vals.data() + static_cast<size_t>(r) * (cols / 2) + static_cast<size_t>(b) * 32;
+                for (int g = 0; g < 4; ++g) {
+                    sv[g] = blk[g];
+                    const uint8_t* gb = blk + 4 + g * 8;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t lo0 = gb[j] & 0x0Fu;
+                        const uint8_t hi0 = (gb[j] >> 4) & 0x0Fu;
+                        // BlockNvfp4 stores elements 0..7 in low nibbles and 8..15 in high nibbles.
+                        const int elem_lo = j;
+                        const int elem_hi = j + 8;
+                        auto set_nib = [&](int e, uint8_t nib) {
+                            uint8_t& dst = vv[g * 8 + (e >> 1)];
+                            if ((e & 1) == 0) dst = static_cast<uint8_t>((dst & 0xF0u) | nib);
+                            else dst = static_cast<uint8_t>((dst & 0x0Fu) | (nib << 4));
+                        };
+                        set_nib(elem_lo, lo0);
+                        set_nib(elem_hi, hi0);
+                    }
+                }
+            }
+        }
+    };
     const auto g_blk = make_blocks();
     const auto u_blk = make_blocks();
     const auto d_blk = make_blocks();
+    std::vector<uint8_t> g_vals, g_scales, u_vals, u_scales;
+    unpack_to_mapped(g_blk, g_vals, g_scales);
+    unpack_to_mapped(u_blk, u_vals, u_scales);
 
     std::vector<CpuQ8Small> q_in(8 * small_blocks);
     std::vector<float> f_in(cols);
@@ -482,18 +517,32 @@ void test_block_nvfp4_chunks(std::mt19937& rng) {
     for (int nt : {1, 2, 4, 5, 8}) {
         std::vector<const CpuQ8Small*> in_ptrs(static_cast<size_t>(nt));
         std::vector<std::vector<float>> got_gu(static_cast<size_t>(nt), std::vector<float>(rows, 0.f));
+        std::vector<std::vector<float>> got_rk(static_cast<size_t>(nt), std::vector<float>(rows, 0.f));
+        std::vector<std::vector<float>> exp_rk(static_cast<size_t>(nt), std::vector<float>(rows, 0.f));
         std::vector<std::vector<float>> got_dn(static_cast<size_t>(nt), std::vector<float>(rows, 0.f));
-        std::vector<float*> gu_ptrs(static_cast<size_t>(nt)), dn_ptrs(static_cast<size_t>(nt));
+        std::vector<float*> gu_ptrs(static_cast<size_t>(nt)), rk_ptrs(static_cast<size_t>(nt)),
+                            exp_rk_ptrs(static_cast<size_t>(nt)), dn_ptrs(static_cast<size_t>(nt));
         for (int t = 0; t < nt; ++t) {
             in_ptrs[static_cast<size_t>(t)] = q_in.data() + static_cast<size_t>(t) * small_blocks;
             gu_ptrs[static_cast<size_t>(t)] = got_gu[static_cast<size_t>(t)].data();
+            rk_ptrs[static_cast<size_t>(t)] = got_rk[static_cast<size_t>(t)].data();
+            exp_rk_ptrs[static_cast<size_t>(t)] = exp_rk[static_cast<size_t>(t)].data();
             dn_ptrs[static_cast<size_t>(t)] = got_dn[static_cast<size_t>(t)].data();
         }
         for (bool geglu : {false, true}) {
             gate_up(g_blk.data(), u_blk.data(), in_ptrs.data(), cols, nt, 0, rows,
                     geglu, 0.85f, 1.15f, gu_ptrs.data());
+            ranked_gate_up(g_blk.data(), u_blk.data(), in_ptrs.data(), cols, nt, 0, rows,
+                           geglu, 0.85f, 1.15f, rk_ptrs.data());
+            mapped_ranked(g_vals.data(), g_scales.data(), 1.0f,
+                          u_vals.data(), u_scales.data(), 1.0f,
+                          in_ptrs.data(), cols, nt, 0, rows, 0,
+                          geglu, 0.85f, 1.15f, exp_rk_ptrs.data());
             for (int r = 0; r < rows; ++r) {
                 for (int t = 0; t < nt; ++t) {
+                    if (got_rk[t][r] != exp_rk[t][r]) {
+                        throw std::runtime_error("block_nvfp4_ranked_gate_up mismatch vs mapped_ranked_gate_up");
+                    }
                     const float gv = 0.85f * dot(g_blk.data() + static_cast<size_t>(r) * row_bytes, in_ptrs[t], cols);
                     const float uv = 1.15f * dot(u_blk.data() + static_cast<size_t>(r) * row_bytes, in_ptrs[t], cols);
                     const float exp = geglu

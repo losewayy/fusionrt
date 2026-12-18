@@ -774,6 +774,14 @@ CpuMoeBlockNvfp4GateUpChunk cpu_moe_block_nvfp4_gate_up_chunk(CpuMoeMode mode) {
     return nullptr;
 }
 
+CpuMoeBlockNvfp4GateUpChunk cpu_moe_block_nvfp4_ranked_gate_up(CpuMoeMode mode) {
+    if (mode != CpuMoeMode::ParallelQ8_1) return nullptr;
+#ifdef FUSIONRT_CPU_MOE_AVX512
+    if (use_avx512_vnni()) return cpu_moe_avx512_block_nvfp4_ranked_gate_up();
+#endif
+    return nullptr;
+}
+
 CpuMoeBlockNvfp4DownChunk cpu_moe_block_nvfp4_down_chunk(CpuMoeMode mode) {
     if (mode != CpuMoeMode::ParallelQ8_1) return nullptr;
 #ifdef FUSIONRT_CPU_MOE_AVX512
@@ -955,7 +963,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     constexpr int kPipelinedMappedMaxRoutes = MappedRankWorkspace::routes;
     constexpr size_t kPipelinedMappedDotLimit = MappedRankWorkspace::bytes;
     if (!rank_output.empty() &&
-        (!mapped || !mapped.rows || !mapped.down_chunk || l2_slabs || !workers || workers->count() < 2 ||
+        (!mapped || !mapped.rows || !mapped.down_chunk || !workers || workers->count() < 2 ||
          rows < 2 || rows > kPipelinedMappedMaxRows || top_k < 1 || top_k > 8 ||
          rows * top_k > kPipelinedMappedMaxRoutes || hidden <= 0 || inter <= 0 || inter > 16384 ||
          (rows > 8 && rank_output.size_bytes() > kPipelinedMappedDotLimit) ||
@@ -1120,10 +1128,14 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
     const auto gate_codec = mapped || gate_q8 || gate_small ? nullptr : f32_rows(gate.desc.dtype, rows, mode);
     const auto up_codec = packed ? gate_codec : mapped || up_q8 || up_small ? nullptr : f32_rows(up.desc.dtype, rows, mode);
     const auto down_codec = mapped || down_q8 || down_small ? nullptr : f32_rows(down.desc.dtype, rows, mode);
+    const bool ranked_glu = !rank_output.empty() ||
+        (mapped && mapped.gate_up_chunk && mapped.gate_up_chunk == cpu_moe_ranked_gate_up(mode));
     const auto block_gu_chunk = ((!mapped || use_l2) && !repacked_gate && !repacked_up &&
         gate.desc.dtype == DType::NVFP4 && (packed || up.desc.dtype == DType::NVFP4) &&
         hidden <= 16384 && (hidden % 64 == 0))
-        ? cpu_moe_block_nvfp4_gate_up_chunk(mode) : nullptr;
+        ? (ranked_glu ? cpu_moe_block_nvfp4_ranked_gate_up(mode)
+                      : cpu_moe_block_nvfp4_gate_up_chunk(mode))
+        : nullptr;
     const auto block_dn_chunk = ((!mapped || use_l2) && !repacked_down &&
         down.desc.dtype == DType::NVFP4 &&
         inter <= 16384 && (inter % 64 == 0))

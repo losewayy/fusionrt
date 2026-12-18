@@ -295,11 +295,19 @@ void CudaPromptGroup::forward(CudaContext& ctx, const CudaSparseMoELayer& layer,
     constexpr auto mode = CpuMoeMode::ParallelQ8_1;
     auto mapped = layer.expert_store->cpu_mapped_nvfp4(mode);
     mapped.gate_up_chunk = cpu_moe_ranked_gate_up(mode);
+    CpuMoeL2Slabs l2s{};
+    const CpuMoeL2Slabs* l2_ptr = nullptr;
+    if (layer.pool_layer_index >= 0 &&
+        pool_.fill_cpu_pinned_l2_slabs(layer.pool_layer_index,
+                                       std::span<const int32_t>(indices, routes),
+                                       layer.expert_to_slot.data(), {}, l2s, /*allow_partial=*/true)) {
+        l2_ptr = &l2s;
+    }
     const int misses = cpu_moe_accumulate_layer(&ctx.cpu_workers(), ctx.cpu_moe_workspace(),
         layer.cpu_gate_up_w, layer.cpu_up_w, layer.cpu_down_w, indices, scores,
         cfg.gpu_resident_experts, 0, rows_, k, features, ranks, mode, layer.geglu,
         layer.cpu_gate_scale.data<float>(), layer.cpu_up_scale.data<float>(), layer.expert_to_slot.data(),
-        layer.cpu_prepared_w.get(), nullptr, {}, nullptr, mapped, std::span<float>(ranks, elements));
+        layer.cpu_prepared_w.get(), nullptr, {}, l2_ptr, mapped, std::span<float>(ranks, elements));
     // The reduction reads only nonresident ranks. With a mapped transfer
     // buffer it can skip a full H2D packet. The next layer cannot overwrite
     // these ranks until its input event on this same stream has completed.

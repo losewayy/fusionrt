@@ -763,29 +763,35 @@ public:
         return nullptr;
     }
 
-    // Populates `out` only when EVERY cold routed expert in `routes` is already
-    // resident in pinned L2. Returns false otherwise so callers seamlessly fall
-    // back to on-demand staging while background slabs populate or after trim.
+    // Populates `out` for cold routed experts resident in pinned L2.
+    // When `allow_partial` is false, requires EVERY cold expert in `routes` to be
+    // resident (for callers without per-expert fallback); when `allow_partial` is
+    // true (e.g. mapped NVFP4 with per-expert fallback), returns true if at least
+    // one cold expert is pinned so pinned hits read locked RAM without faulting mmap.
     bool fill_cpu_slabs(int pool_layer, std::span<const int32_t> routes,
                         const int32_t* mapping, std::span<const int32_t> offloaded,
-                        std::vector<int32_t>& scratch_map, CpuMoeL2Slabs& out) const {
+                        std::vector<int32_t>& scratch_map, CpuMoeL2Slabs& out,
+                        bool allow_partial = false) const {
         if (!active() || pool_layer < 0 || pool_layer >= num_layers_ || routes.empty()) return false;
         const size_t base = static_cast<size_t>(pool_layer) * static_cast<size_t>(E_);
         if (base + static_cast<size_t>(E_) > map_size_) return false;
         scratch_map.assign(static_cast<size_t>(E_), -1);
-        bool any_cold = false;
+        bool any_hit = false;
         for (const int32_t e : routes) {
             if (e < 0 || e >= E_) continue;
             const bool is_resident = mapping
                 ? (mapping[e] >= 0 && (offloaded.empty() || offloaded[static_cast<size_t>(e)] >= 0))
                 : false;
             if (is_resident) continue;
-            any_cold = true;
             const int32_t s = map_[base + static_cast<size_t>(e)].load(std::memory_order_acquire);
-            if (s < 0) return false;
+            if (s < 0) {
+                if (!allow_partial) return false;
+                continue;
+            }
+            any_hit = true;
             scratch_map[static_cast<size_t>(e)] = s;
         }
-        if (!any_cold) return false;
+        if (!any_hit) return false;
         out.slab_slots = 1;
         out.unit_gate = unit_gate_;
         out.unit_up = unit_up_;

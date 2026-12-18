@@ -74,9 +74,29 @@ void copy_experts_to_pool_slots(const CudaSparseMoELayer& layer, int pool_layer,
         std::vector<ExpertUpload> copies;
         copies.reserve(expert_ids.size() * 3);
         for (int k = 0; k < n; ++k) {
-            pool.append_readonly_upload(copies, layer, expert_ids[static_cast<size_t>(k)], dst_slot_start + k);
+            const int eid = expert_ids[static_cast<size_t>(k)];
+            const int dst_slot = dst_slot_start + k;
+            if (pool_layer >= 0 && pool.pin_l2_has(pool_layer, eid)) {
+                if (pool.unit_gate > 0) {
+                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                        const_cast<uint8_t*>(pool.gpu_gate_up_w.ptr<uint8_t>()) + static_cast<size_t>(dst_slot) * pool.unit_gate,
+                        pool.pin_l2_ptr(pool_layer, eid, 0), pool.unit_gate, cudaMemcpyHostToDevice, stream));
+                }
+                if (pool.unit_up > 0) {
+                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                        const_cast<uint8_t*>(pool.gpu_up_w.ptr<uint8_t>()) + static_cast<size_t>(dst_slot) * pool.unit_up,
+                        pool.pin_l2_ptr(pool_layer, eid, 1), pool.unit_up, cudaMemcpyHostToDevice, stream));
+                }
+                if (pool.unit_down > 0) {
+                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                        const_cast<uint8_t*>(pool.gpu_down_w.ptr<uint8_t>()) + static_cast<size_t>(dst_slot) * pool.unit_down,
+                        pool.pin_l2_ptr(pool_layer, eid, 2), pool.unit_down, cudaMemcpyHostToDevice, stream));
+                }
+            } else {
+                pool.append_readonly_upload(copies, layer, eid, dst_slot);
+            }
         }
-        pool.readonly_cache->upload(copies, stream, ExpertUploadPhase::Prefill);
+        if (!copies.empty()) pool.readonly_cache->upload(copies, stream, ExpertUploadPhase::Prefill);
         return;
     }
 
@@ -328,8 +348,9 @@ void CudaMoePool::init_pinned_l2(CudaContext& ctx, int pin_l2_gib, int ram_reser
 
 bool CudaMoePool::fill_cpu_pinned_l2_slabs(int pool_layer, std::span<const int32_t> routes,
                                            const int32_t* mapping, std::span<const int32_t> offloaded,
-                                           CpuMoeL2Slabs& out) const {
-    return pinned_l2.fill_cpu_slabs(pool_layer, routes, mapping, offloaded, pin_l2_cpu_scratch_map_, out);
+                                           CpuMoeL2Slabs& out, bool allow_partial) const {
+    return pinned_l2.fill_cpu_slabs(pool_layer, routes, mapping, offloaded,
+                                    pin_l2_cpu_scratch_map_, out, allow_partial);
 }
 
 bool CudaMoePool::init_disjoint_l2(int cold_slots, int spare_slots) {
@@ -1956,7 +1977,7 @@ bool CudaMoePool::poll_async_layer(int l) {
         if (layer->expert_store && layer->expert_store->has_encoded_planes()) {
             mapped = layer->expert_store->cpu_mapped_nvfp4(cpu_mode);
         }
-        if (!m->keep_ranks && fill_cpu_pinned_l2_slabs(l, routes, mapping, {}, l2s)) {
+        if (fill_cpu_pinned_l2_slabs(l, routes, mapping, {}, l2s, /*allow_partial=*/static_cast<bool>(mapped))) {
             l2_ptr = &l2s;
         } else if (layer->expert_store && layer->expert_store->has_encoded_planes() && !mapped) {
             layer->expert_store->stage_cold(async_cpu_workers_, *async_cpu_ws_,
@@ -1968,7 +1989,7 @@ bool CudaMoePool::poll_async_layer(int l) {
         }
         if (m->keep_ranks) {
             mapped.gate_up_chunk = cpu_moe_ranked_gate_up(cpu_mode);
-            if (!mapped || !mapped.gate_up_chunk || !mapped.down_chunk || l2_ptr ||
+            if (!mapped || !mapped.gate_up_chunk || !mapped.down_chunk ||
                 !async_cpu_workers_ || async_cpu_workers_->count() < 2)
                 throw std::logic_error("Mapped expert execution changed during inference");
         }
