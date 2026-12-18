@@ -1018,7 +1018,7 @@ static int accumulate_layer(CpuWorkers* workers, CpuMoeWorkspace& scratch,
                         continue;
                     }
                 }
-                if (!mapped) continue;
+                if (!mapped && !gate_data) continue;
             }
             if (mapped) {
                 jobs.push_back({route, nullptr, nullptr, nullptr});

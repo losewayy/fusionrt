@@ -92,8 +92,24 @@ void PromptReadAhead::start(const CudaModelWeights& weights) {
     try {
         sources_.reserve(layers.size());
         for (const auto& layer : layers) {
-            if (layer.expert_store)
+            if (!layer.expert_store) continue;
+            const auto* pool = layer.global_pool.get();
+            const int pl = layer.pool_layer_index;
+            if (pool && pool->pin_l2_active() && pl >= 0) {
+                std::vector<int32_t> unpinned = layer.expert_to_slot;
+                bool any_unpinned = false;
+                for (size_t e = 0; e < unpinned.size(); ++e) {
+                    if (unpinned[e] >= 0) continue;
+                    if (pool->pin_l2_has(pl, static_cast<int>(e))) {
+                        unpinned[e] = 0;  // already locked in pinned L2 RAM; skip mmap read-ahead
+                    } else {
+                        any_unpinned = true;
+                    }
+                }
+                if (any_unpinned) sources_.push_back({layer.expert_store, std::move(unpinned)});
+            } else {
                 sources_.push_back({layer.expert_store, layer.expert_to_slot});
+            }
         }
         // Keep one read outstanding beyond the current file-backed layer.
         constexpr size_t depth = 2;

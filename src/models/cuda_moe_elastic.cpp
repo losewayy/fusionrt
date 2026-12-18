@@ -259,7 +259,9 @@ size_t CudaMoePool::regrow_elastic_vram(CudaContext& ctx, size_t kv_reserved_byt
         const int e = gid % E;
         if (pl < 0 || static_cast<size_t>(pl) >= layers.size() || !layers[pl].layer)
             throw std::logic_error("Unknown layer during expert regrowth");
-        stage_readonly_upload(uploads, *layers[pl].layer, e, slot, actual_slots);
+        if (!try_copy_expert_from_pinned_l2(pl, e, slot, actual_slots, ctx.stream())) {
+            stage_readonly_upload(uploads, *layers[pl].layer, e, slot, actual_slots);
+        }
     }
     if (!uploads.empty()) readonly_cache->upload(uploads, ctx.stream(), ExpertUploadPhase::Restore);
     FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));

@@ -1738,10 +1738,18 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                 mapped = expert_store->cpu_mapped_nvfp4(cpu_mode);
             }
             const std::span<const int32_t> offloaded_span(hybrid_offloaded);
-            if (expert_store && expert_store->has_encoded_planes() && !mapped) {
+            const bool can_partial_l2 = static_cast<bool>(mapped) || !cpu_gate_up_w.bytes().empty();
+            if (pool && pool_layer_index >= 0 &&
+                pool->fill_cpu_pinned_l2_slabs(pool_layer_index, {hybrid_host_ids, static_cast<size_t>(M) * K},
+                                               nullptr, offloaded_span, l2s, /*allow_partial=*/can_partial_l2)) {
+                l2_ptr = &l2s;
+            } else if (expert_store && expert_store->has_encoded_planes() && !mapped) {
                 expert_store->stage_cold(&ctx.cpu_workers(), workspace,
                     {hybrid_host_ids, static_cast<size_t>(M) * K}, 0, nullptr, offloaded_span, l2s);
                 l2_ptr = &l2s;
+            } else if (pool && pool->disjoint_l2 && pool_layer_index >= 0) {
+                pool->await_inflight_evict_if_needed(pool_layer_index, {hybrid_host_ids, static_cast<size_t>(M) * K});
+                if (pool->fill_cpu_l2_slabs(pool_layer_index, l2s)) l2_ptr = &l2s;
             }
             const int cold = cpu_moe_accumulate_layer(&ctx.cpu_workers(), workspace, cpu_gate_up_w,
                 cpu_up_w, cpu_down_w, hybrid_host_ids, hybrid_host_w, 0, 0, M, K, hybrid_host_x, hybrid_host_out,
@@ -1901,9 +1909,10 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
         if (expert_store && expert_store->has_encoded_planes()) {
             mapped = expert_store->cpu_mapped_nvfp4(cpu_mode);
         }
+        const bool can_partial_l2 = static_cast<bool>(mapped) || !cpu_gate_up_w.bytes().empty();
         if (pool && pool_layer_index >= 0 &&
             pool->fill_cpu_pinned_l2_slabs(pool_layer_index, {host_indices, static_cast<size_t>(M) * K},
-                                           mapping, offloaded, l2s)) {
+                                           mapping, offloaded, l2s, /*allow_partial=*/can_partial_l2)) {
             l2_ptr = &l2s;
         } else if (expert_store && expert_store->has_encoded_planes() && !mapped) {
             expert_store->stage_cold(&ctx.cpu_workers(), workspace,

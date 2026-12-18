@@ -791,9 +791,9 @@ public:
         bool any_hit = false;
         for (const int32_t e : routes) {
             if (e < 0 || e >= E_) continue;
-            const bool is_resident = mapping
-                ? (mapping[e] >= 0 && (offloaded.empty() || offloaded[static_cast<size_t>(e)] >= 0))
-                : false;
+            const bool is_resident = (mapping && mapping[e] >= 0) ||
+                                     (!offloaded.empty() && static_cast<size_t>(e) < offloaded.size() &&
+                                      offloaded[static_cast<size_t>(e)] >= 0);
             if (is_resident) continue;
             const int32_t s = map_[base + static_cast<size_t>(e)].load(std::memory_order_acquire);
             if (s < 0) {

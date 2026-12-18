@@ -73,26 +73,11 @@ void copy_experts_to_pool_slots(const CudaSparseMoELayer& layer, int pool_layer,
     if (pool.readonly_cache) {
         std::vector<ExpertUpload> copies;
         copies.reserve(expert_ids.size() * 3);
+        const int cap = pool.l1_slots + pool.prefetch_slots;
         for (int k = 0; k < n; ++k) {
             const int eid = expert_ids[static_cast<size_t>(k)];
             const int dst_slot = dst_slot_start + k;
-            if (pool_layer >= 0 && pool.pin_l2_has(pool_layer, eid)) {
-                if (pool.unit_gate > 0) {
-                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
-                        const_cast<uint8_t*>(pool.gpu_gate_up_w.ptr<uint8_t>()) + static_cast<size_t>(dst_slot) * pool.unit_gate,
-                        pool.pin_l2_ptr(pool_layer, eid, 0), pool.unit_gate, cudaMemcpyHostToDevice, stream));
-                }
-                if (pool.unit_up > 0) {
-                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
-                        const_cast<uint8_t*>(pool.gpu_up_w.ptr<uint8_t>()) + static_cast<size_t>(dst_slot) * pool.unit_up,
-                        pool.pin_l2_ptr(pool_layer, eid, 1), pool.unit_up, cudaMemcpyHostToDevice, stream));
-                }
-                if (pool.unit_down > 0) {
-                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
-                        const_cast<uint8_t*>(pool.gpu_down_w.ptr<uint8_t>()) + static_cast<size_t>(dst_slot) * pool.unit_down,
-                        pool.pin_l2_ptr(pool_layer, eid, 2), pool.unit_down, cudaMemcpyHostToDevice, stream));
-                }
-            } else {
+            if (!pool.try_copy_expert_from_pinned_l2(pool_layer, eid, dst_slot, cap, stream)) {
                 pool.append_readonly_upload(copies, layer, eid, dst_slot);
             }
         }
@@ -344,6 +329,45 @@ void CudaMoePool::init_pinned_l2(CudaContext& ctx, int pin_l2_gib, int ram_reser
     pinned_l2.start(device_id, static_cast<int>(layers.size()), E,
                     unit_gate, unit_up, unit_down, pin_l2_gib, ram_reserve_mib,
                     std::move(stores), std::move(cands));
+}
+
+bool CudaMoePool::try_copy_expert_plane_from_pinned_l2(int pool_layer, int expert, size_t plane,
+                                                       void* dst, cudaStream_t stream) const {
+    if (!dst || pool_layer < 0) return false;
+    const std::array<size_t, 3> strides{unit_gate, unit_up, unit_down};
+    if (plane >= strides.size() || strides[plane] == 0) return true;
+    const uint8_t* src = pin_l2_ptr(pool_layer, expert, plane);
+    if (!src) return false;
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dst, src, strides[plane], cudaMemcpyHostToDevice, stream));
+    return true;
+}
+
+bool CudaMoePool::try_copy_expert_from_pinned_l2(int pool_layer, int expert, int dst_slot,
+                                                 int capacity, cudaStream_t stream) const {
+    if (pool_layer < 0 || dst_slot < 0 || dst_slot >= capacity || !pin_l2_has(pool_layer, expert))
+        return false;
+    if (unit_gate > 0) {
+        const uint8_t* src = pin_l2_ptr(pool_layer, expert, 0);
+        if (!src) return false;
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+            const_cast<uint8_t*>(gpu_gate_up_w.ptr<uint8_t>()) + static_cast<size_t>(dst_slot) * unit_gate,
+            src, unit_gate, cudaMemcpyHostToDevice, stream));
+    }
+    if (unit_up > 0) {
+        const uint8_t* src = pin_l2_ptr(pool_layer, expert, 1);
+        if (!src) return false;
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+            const_cast<uint8_t*>(gpu_up_w.ptr<uint8_t>()) + static_cast<size_t>(dst_slot) * unit_up,
+            src, unit_up, cudaMemcpyHostToDevice, stream));
+    }
+    if (unit_down > 0) {
+        const uint8_t* src = pin_l2_ptr(pool_layer, expert, 2);
+        if (!src) return false;
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+            const_cast<uint8_t*>(gpu_down_w.ptr<uint8_t>()) + static_cast<size_t>(dst_slot) * unit_down,
+            src, unit_down, cudaMemcpyHostToDevice, stream));
+    }
+    return true;
 }
 
 bool CudaMoePool::fill_cpu_pinned_l2_slabs(int pool_layer, std::span<const int32_t> routes,
@@ -1044,24 +1068,9 @@ void CudaMoePool::issue_decode_upload() {
     // The issuer runs independently of verification. A global graph capture
     // forbids even querying our staging-slot events from this thread.
     const std::lock_guard submission(cuda_graph_submission_mutex());
+    const int cap = l1_slots + prefetch_slots;
     for (const auto& c : pending_commits) {
-        if (pin_l2_has(c.pool_layer, c.expert)) {
-            if (unit_gate > 0) {
-                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
-                    gpu_gate_up_w.ptr<uint8_t>() + static_cast<size_t>(c.slot) * unit_gate,
-                    pin_l2_ptr(c.pool_layer, c.expert, 0), unit_gate, cudaMemcpyHostToDevice, swap_stream));
-            }
-            if (unit_up > 0) {
-                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
-                    gpu_up_w.ptr<uint8_t>() + static_cast<size_t>(c.slot) * unit_up,
-                    pin_l2_ptr(c.pool_layer, c.expert, 1), unit_up, cudaMemcpyHostToDevice, swap_stream));
-            }
-            if (unit_down > 0) {
-                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
-                    gpu_down_w.ptr<uint8_t>() + static_cast<size_t>(c.slot) * unit_down,
-                    pin_l2_ptr(c.pool_layer, c.expert, 2), unit_down, cudaMemcpyHostToDevice, swap_stream));
-            }
-        } else {
+        if (!try_copy_expert_from_pinned_l2(c.pool_layer, c.expert, c.slot, cap, swap_stream)) {
             append_readonly_upload(copies, *layers[static_cast<size_t>(c.pool_layer)].layer, c.expert, c.slot);
         }
     }
@@ -1991,7 +2000,8 @@ bool CudaMoePool::poll_async_layer(int l) {
         if (layer->expert_store && layer->expert_store->has_encoded_planes()) {
             mapped = layer->expert_store->cpu_mapped_nvfp4(cpu_mode);
         }
-        if (fill_cpu_pinned_l2_slabs(l, routes, mapping, {}, l2s, /*allow_partial=*/static_cast<bool>(mapped))) {
+        const bool can_partial_l2 = static_cast<bool>(mapped) || !layer->cpu_gate_up_w.bytes().empty();
+        if (fill_cpu_pinned_l2_slabs(l, routes, mapping, {}, l2s, /*allow_partial=*/can_partial_l2)) {
             l2_ptr = &l2s;
         } else if (layer->expert_store && layer->expert_store->has_encoded_planes() && !mapped) {
             layer->expert_store->stage_cold(async_cpu_workers_, *async_cpu_ws_,

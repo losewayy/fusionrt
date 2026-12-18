@@ -276,18 +276,29 @@ void CudaSharedExpertPrefill::start(int tokens, bool allow_hybrid_share) {
         const auto stride = strides(pool);
         auto* loc = pool.prefill_pinned_maps[0].get() + static_cast<size_t>(layer.pool_layer_index) * pool.E;
         int cold = 0;
+        int pinned_cold = 0;
+        const int pl = layer.pool_layer_index;
         for (int e = 0; e < pool.E; ++e) {
             const int slot = layer.expert_to_slot[static_cast<size_t>(e)];
-            loc[e] = slot >= 0 && slot < cutoff ? slot : ~cold++;
+            if (slot >= 0 && slot < cutoff) {
+                loc[e] = slot;
+            } else {
+                loc[e] = ~cold++;
+                if (pl >= 0 && pool.pin_l2_has(pl, e)) ++pinned_cold;
+            }
         }
         for (size_t p = 0; p < stride.size(); ++p) {
             if (static_cast<size_t>(cold) * stride[p] > plane_bytes_[p])
                 throw std::logic_error("Expert residency changed after sizing shared windows");
         }
-        // The SM120 matrix instruction consumes the original adjacent
-        // nibbles. Keep mapped codes and scales contiguous in each cold
-        // slot; resident and pinned experts keep their canonical codec.
-        if (layer.expert_store->mapped_layout() == MappedWeightLayout::ModelOptNvfp4 &&
+        // When the cold complement is already locked in pinned L2 RAM (canonical
+        // BlockNvfp4), keep streamed_layout = Other so upload_layer DMAs directly
+        // from pinned RAM with zero mmap faults, zero CPU encode, and zero OS
+        // page-cache bloat. Only use split ModelOptNvfp4 streaming when cold
+        // experts must be read directly from file mmap.
+        const bool prefer_pinned_l2 = (cold > 0 && pinned_cold * 2 >= cold);
+        if (!prefer_pinned_l2 &&
+            layer.expert_store->mapped_layout() == MappedWeightLayout::ModelOptNvfp4 &&
             layer.gpu_gate_up_w.dtype == DType::NVFP4 && layer.gpu_up_w.data &&
             layer.gpu_up_w.dtype == DType::NVFP4 && layer.gpu_down_w.dtype == DType::NVFP4 &&
             layer.gate_scale.data && layer.up_scale.data && cuda_ops::native_fp4_moe(DType::NVFP4) &&
@@ -568,6 +579,12 @@ void CudaSharedExpertPrefill::restore_retired_window(size_t last_job) {
 
     // Logical windows may occupy different physical banks or pools. Keep clean
     // planes in place. A straddling plane always waits for the later reader.
+    struct DirectL2Copy {
+        void* dst;
+        const uint8_t* src;
+        size_t bytes;
+    };
+    std::vector<DirectL2Copy> early_l2, copies_l2;
     std::vector<ExpertUpload> early, copies;
     std::vector<std::vector<RestoredSlot>> per_donor(donors_.size());
     for (size_t di = 0; di < donors_.size(); ++di) {
@@ -604,8 +621,12 @@ void CudaSharedExpertPrefill::restore_retired_window(size_t last_job) {
                 if (in_retired || in_active) {
                     int l = -1, e = -1;
                     GlobalExpertArena::split_id(slot.gid, pool.E, &l, &e);
-                    const auto& layer = *pool.layers.at(static_cast<size_t>(l)).layer;
-                    (in_retired ? copies : early).push_back({dst, layer.expert_store->expert(p, e)});
+                    if (const uint8_t* src = pool.pin_l2_ptr(l, e, p)) {
+                        (in_retired ? copies_l2 : early_l2).push_back({dst, src, stride[p]});
+                    } else {
+                        const auto& layer = *pool.layers.at(static_cast<size_t>(l)).layer;
+                        (in_retired ? copies : early).push_back({dst, layer.expert_store->expert(p, e)});
+                    }
                 }
                 slot.ready[p] = true;
             }
@@ -615,10 +636,16 @@ void CudaSharedExpertPrefill::restore_retired_window(size_t last_job) {
     if (idle) {
         // The previous use of the idle window was fenced before publishing
         // its ready event. Reuse those bytes during the penultimate FFN.
+        for (const auto& c : early_l2) {
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(c.dst, c.src, c.bytes, cudaMemcpyHostToDevice, copy_.get()));
+        }
         if (!early.empty()) cache->upload(early, copy_.get(), ExpertUploadPhase::Restore);
         if (!wait_previous()) return;
     }
     FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(copy_.get(), retired.used.get(), 0));
+    for (const auto& c : copies_l2) {
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(c.dst, c.src, c.bytes, cudaMemcpyHostToDevice, copy_.get()));
+    }
     if (!copies.empty()) cache->upload(copies, copy_.get(), ExpertUploadPhase::Restore);
     for (size_t di = 0; di < donors_.size(); ++di) {
         donors_[di].restored = std::move(per_donor[di]);
@@ -668,22 +695,34 @@ void CudaSharedExpertPrefill::restore_aux_prefix(const CudaSparseMoELayer& layer
         if (stopping_ || donor->restored.size() != tail) return;
     }
     const size_t complete = bytes / step;
+    struct DirectL2Aux {
+        void* dst;
+        const uint8_t* src;
+    };
+    std::vector<DirectL2Aux> direct_l2;
     std::vector<ExpertUpload> batch;
     for (size_t i = 0; i < complete; ++i) {
         const auto& slot = donor->restored[tail - count + i];
         if (slot.gid < 0 || slot.ready[p]) continue;
         int l = -1, e = -1;
         GlobalExpertArena::split_id(slot.gid, pool.E, &l, &e);
-        const auto& weights = *pool.layers.at(static_cast<size_t>(l)).layer;
-        batch.push_back({base + i * step, weights.expert_store->expert(p, e)});
+        if (const uint8_t* src = pool.pin_l2_ptr(l, e, p)) {
+            direct_l2.push_back({base + i * step, src});
+        } else {
+            const auto& weights = *pool.layers.at(static_cast<size_t>(l)).layer;
+            batch.push_back({base + i * step, weights.expert_store->expert(p, e)});
+        }
     }
-    if (batch.empty()) return;
+    if (direct_l2.empty() && batch.empty()) return;
     cudaEvent_t raw{};
     FUSIONRT_CUDA_CHECK(cudaEventCreateWithFlags(&raw, cudaEventDisableTiming));
     decltype(windows_[0].used) done(raw, cudaEventDestroy);
     FUSIONRT_CUDA_CHECK(cudaEventRecord(done.get(), stream));
     FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(copy_.get(), done.get(), 0));
-    pool.readonly_cache->upload(batch, copy_.get(), ExpertUploadPhase::Restore);
+    for (const auto& c : direct_l2) {
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(c.dst, c.src, step, cudaMemcpyHostToDevice, copy_.get()));
+    }
+    if (!batch.empty()) pool.readonly_cache->upload(batch, copy_.get(), ExpertUploadPhase::Restore);
     // end_prefill still checks the original owner and a clean stream drain.
     for (size_t i = 0; i < complete; ++i)
         donor->restored[tail - count + i].ready[p] = true;

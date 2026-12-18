@@ -621,6 +621,61 @@ void benchmark(int threads) {
         });
     }
 }
+void test_partial_l2_gguf_fallback(CpuWorkers& workers, std::mt19937& rng) {
+    constexpr int E = 4, hidden = 256, inter = 256, rows = 2, top_k = 2;
+    auto gate = fixture({E, inter, hidden}, DType::Q4_K, rng);
+    auto up = fixture({E, inter, hidden}, DType::Q4_K, rng);
+    auto down = fixture({E, hidden, inter}, DType::Q4_K, rng);
+    const size_t unit_g = gate.bytes().size() / static_cast<size_t>(E);
+    const size_t unit_u = up.bytes().size() / static_cast<size_t>(E);
+    const size_t unit_d = down.bytes().size() / static_cast<size_t>(E);
+
+    std::vector<float> x(rows * hidden), out_ref(rows * hidden, 0.f), out_partial(rows * hidden, 0.f);
+    fill_activations(x, rng);
+    const std::array<int32_t, rows * top_k> routes{0, 2, 1, 3};
+    const std::array<float, rows * top_k> weights{0.6f, 0.4f, 0.7f, 0.3f};
+    const std::array<int32_t, E> mapping{-1, -1, -1, -1};
+
+    CpuMoeWorkspace ws;
+    const int ref_cold = cpu_moe_accumulate_layer(
+        &workers, ws, gate, up, down, routes.data(), weights.data(), 0, 0, rows, top_k,
+        x.data(), out_ref.data(), CpuMoeMode::ParallelQ8_1, false, nullptr, nullptr, mapping.data());
+
+    // Pin ONLY experts 0 and 3 in L2 slabs; experts 1 and 2 must fall back cleanly to raw HostTensor.
+    std::vector<uint8_t> g_slab(2 * unit_g), u_slab(2 * unit_u), d_slab(2 * unit_d);
+    std::memcpy(g_slab.data(), gate.bytes().data() + 0 * unit_g, unit_g);
+    std::memcpy(u_slab.data(), up.bytes().data() + 0 * unit_u, unit_u);
+    std::memcpy(d_slab.data(), down.bytes().data() + 0 * unit_d, unit_d);
+    std::memcpy(g_slab.data() + unit_g, gate.bytes().data() + 3 * unit_g, unit_g);
+    std::memcpy(u_slab.data() + unit_u, up.bytes().data() + 3 * unit_u, unit_u);
+    std::memcpy(d_slab.data() + unit_d, down.bytes().data() + 3 * unit_d, unit_d);
+
+    std::array<const uint8_t*, 2> g_ptrs{g_slab.data(), g_slab.data() + unit_g};
+    std::array<const uint8_t*, 2> u_ptrs{u_slab.data(), u_slab.data() + unit_u};
+    std::array<const uint8_t*, 2> d_ptrs{d_slab.data(), d_slab.data() + unit_d};
+    std::array<int32_t, E> e2l2{0, -1, -1, 1};
+    CpuMoeL2Slabs l2s{};
+    l2s.slab_slots = 1;
+    l2s.unit_gate = unit_g;
+    l2s.unit_up = unit_u;
+    l2s.unit_down = unit_d;
+    l2s.gate_slabs = g_ptrs;
+    l2s.up_slabs = u_ptrs;
+    l2s.down_slabs = d_ptrs;
+    l2s.expert_to_l2_slot = e2l2.data();
+    l2s.num_experts = E;
+
+    const int partial_cold = cpu_moe_accumulate_layer(
+        &workers, ws, gate, up, down, routes.data(), weights.data(), 0, 0, rows, top_k,
+        x.data(), out_partial.data(), CpuMoeMode::ParallelQ8_1, false, nullptr, nullptr, mapping.data(),
+        nullptr, nullptr, {}, &l2s);
+    if (partial_cold != ref_cold || partial_cold != rows * top_k)
+        throw std::runtime_error("Partial GGUF L2 fallback dropped unpinned experts");
+    for (size_t i = 0; i < out_ref.size(); ++i) {
+        if (std::abs(out_partial[i] - out_ref[i]) > 1e-5f * (1.0f + std::abs(out_ref[i])))
+            throw std::runtime_error("Partial GGUF L2 fallback numerical mismatch");
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -644,6 +699,7 @@ int main(int argc, char** argv) {
         test_decode_pipeline(rng);
         test_layer(workers, rng, true, false);
         test_layer(workers, rng, false, true);
+        test_partial_l2_gguf_fallback(workers, rng);
         std::cout << "CPU repack parity: AVX2=" << (cpu_moe_repacked_q8_dot(DType::Q4_K, CpuMoeRepackIsa::Avx2) != nullptr)
                   << " VNNI=" << (cpu_moe_repacked_q8_dot(DType::Q4_K, CpuMoeRepackIsa::Vnni) != nullptr)
                   << "\nALL TESTS PASSED!\n";

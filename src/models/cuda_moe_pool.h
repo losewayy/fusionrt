@@ -208,6 +208,10 @@ struct CudaMoePool {
     const uint8_t* pin_l2_ptr(int pool_layer, int expert, size_t plane) const noexcept {
         return pinned_l2.ptr(pool_layer, expert, plane);
     }
+    bool try_copy_expert_plane_from_pinned_l2(int pool_layer, int expert, size_t plane,
+                                              void* dst, cudaStream_t stream) const;
+    bool try_copy_expert_from_pinned_l2(int pool_layer, int expert, int dst_slot,
+                                        int capacity, cudaStream_t stream) const;
     bool fill_cpu_pinned_l2_slabs(int pool_layer, std::span<const int32_t> routes,
                                   const int32_t* mapping, std::span<const int32_t> offloaded,
                                   CpuMoeL2Slabs& out, bool allow_partial = false) const;

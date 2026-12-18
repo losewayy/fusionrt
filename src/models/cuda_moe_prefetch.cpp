@@ -258,8 +258,9 @@ struct CudaMoePrefetch::State {
     void submit(int target, Slot& slot) {
         auto& layer = layers[target];
         auto& pool = *layer.pool;
+        const bool from_pinned_l2 = pool.readonly_cache && pool.pin_l2_has(layer.local, slot.expert);
         std::vector<ExpertUpload> packed;
-        if (pool.readonly_cache) {
+        if (pool.readonly_cache && !from_pinned_l2) {
             packed.reserve(3);
             pool.append_readonly_upload(packed, *pool.layers[layer.local].layer,
                                         slot.expert, pool.l1_slots + slot.relative);
@@ -290,7 +291,14 @@ struct CudaMoePrefetch::State {
             layer.issued = layer.generation;
         }
 
-        if (pool.readonly_cache) {
+        if (from_pinned_l2) {
+            const int dst_slot = pool.l1_slots + slot.relative;
+            if (!pool.try_copy_expert_from_pinned_l2(layer.local, slot.expert, dst_slot,
+                                                     pool.l1_slots + pool.prefetch_slots, copy)) {
+                drop();
+                return;
+            }
+        } else if (pool.readonly_cache) {
             size_t offset = 0;
             for (const auto& upload : packed) {
                 const auto bytes = upload.source.size();
