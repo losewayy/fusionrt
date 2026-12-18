@@ -815,8 +815,11 @@ void CudaSessionManager::require_cuda_graph_headroom(CudaContext& ctx, CudaGraph
         }
         // Use the turn's remaining allocations, not the model's context budget.
         // The live sample already accounts for resident slabs; free pages in the
-        // pool can be used without a new allocation.
-        const auto pending_kv = cuda_kv_pool_.pending_growth_bytes(active().pages, first_write, end);
+        // pool can be used without a new allocation. When elastic VMM expert
+        // pools are active, CudaKvPool::ensure reclaims chunks on demand as KV
+        // actually grows, so only budget a bounded near-term decode window.
+        const int horizon = elastic_kv_lookahead_tokens(first_write, end);
+        const auto pending_kv = cuda_kv_pool_.pending_growth_bytes(active().pages, first_write, horizon);
         if (!memory.has_graph_headroom(ctx.device_profile().elastic_vram, pending_kv)) {
             throw CudaGraphHeadroomError("insufficient WDDM headroom for CUDA Graph (free=" +
                 std::to_string(memory.headroom()) + " bytes, pending KV=" + std::to_string(pending_kv) + " bytes)");
@@ -896,11 +899,29 @@ size_t CudaSessionManager::yield_expert_memory(CudaContext& ctx, size_t bytes) {
     return freed;
 }
 
+bool CudaSessionManager::has_elastic_vmm_pools() const {
+    return std::ranges::any_of(weights_.moe_pools(), [](const auto& pool) {
+        return pool && pool->has_elastic_vmm();
+    });
+}
+
+int CudaSessionManager::elastic_kv_lookahead_tokens(int current_tokens, int max_end_tokens) const {
+    // VMM elastic pools reclaim VRAM lazily inside CudaKvPool::ensure() as KV
+    // actually grows (and invalidate/recapture graphs cleanly). Do not pre-evict
+    // hundreds of GPU-resident experts at turn start for hypothetical 256K
+    // generations when max_tokens is omitted; reserve a near-term window instead.
+    constexpr int kElasticKvLookaheadTokens = 4096;
+    if (max_end_tokens <= current_tokens || !has_elastic_vmm_pools()) return max_end_tokens;
+    const int64_t capped = static_cast<int64_t>(std::max(0, current_tokens)) + kElasticKvLookaheadTokens;
+    return static_cast<int>(std::min<int64_t>(max_end_tokens, capped));
+}
+
 // Only called outside capture. A draft may create its own executable after
 // prefill, so check live residency again at the first use of each verifier.
 void CudaSessionManager::prepare_cuda_graph_memory(CudaContext& ctx, int first_write, int end) {
 #ifdef _WIN32
-    const auto pending = cuda_kv_pool_.pending_growth_bytes(active().pages, first_write, end);
+    const int horizon = elastic_kv_lookahead_tokens(first_write, end);
+    const auto pending = cuda_kv_pool_.pending_growth_bytes(active().pages, first_write, horizon);
     for (const auto& pool : weights_.moe_pools()) {
         if (!pool || !pool->has_elastic_vmm()) continue;
         const auto memory = sample_cuda_memory(ctx);
@@ -931,7 +952,8 @@ void CudaSessionManager::promote_cuda_expert_slabs(CudaContext& ctx, int budgete
         cuda_kv_pool_.release_empty_slabs(owners);
     }
     const auto per_page = cuda_kv_page_bytes();
-    const auto pages = std::max(leased_pages_, static_cast<size_t>(1 + std::max(0, budgeted_tokens - 1) / kKvPageTokens));
+    const auto lookahead_pages = static_cast<size_t>(1 + std::max(0, budgeted_tokens - 1) / kKvPageTokens);
+    const auto pages = std::max(leased_pages_, lookahead_pages);
     const auto required = std::max(cuda_kv_pool_.reserved_bytes(), per_page * pages);
     {
         std::vector<CudaMoePool*> elastic_pools;
@@ -943,15 +965,31 @@ void CudaSessionManager::promote_cuda_expert_slabs(CudaContext& ctx, int budgete
         }
         bool resized = false;
         if (!elastic_pools.empty()) {
-            // The first page has no pool metadata yet. Use the actual request
-            // extent, accounting only for pages not backed by the current pool.
-            const auto pending = required - cuda_kv_pool_.reserved_bytes();
+            // For elastic VMM pools, do not charge the worst-case admission lease
+            // (leased_pages_ covers max_seq for concurrent admission control). Use
+            // the live/lookahead KV footprint so unused context stays invested in
+            // GPU-resident experts while CudaKvPool::ensure reclaims on demand.
+            size_t elastic_pages = lookahead_pages;
+            if (num_leases_ > 1) {
+                size_t active_other = 0;
+                for (size_t i = 0; i < cuda_slots_.size(); ++i) {
+                    if (i != active_slot_ && cuda_slots_[i] && cuda_slots_[i]->leased_pages) {
+                        const size_t cached_pages = cuda_slots_[i]->cached_tokens.empty()
+                            ? size_t{0}
+                            : (1 + (cuda_slots_[i]->cached_tokens.size() - 1) / kKvPageTokens);
+                        active_other += cached_pages + static_cast<size_t>(4096 / kKvPageTokens);
+                    }
+                }
+                elastic_pages = std::min(leased_pages_, lookahead_pages + active_other);
+            }
+            const auto elastic_required = std::max(cuda_kv_pool_.reserved_bytes(), per_page * elastic_pages);
+            const auto pending = elastic_required - cuda_kv_pool_.reserved_bytes();
             const auto memory = sample_cuda_memory(ctx);
             const auto room = memory.expert_room(ctx.device_profile().elastic_vram, graph, pending);
             if (room.yield_bytes)
                 resized = CudaMoePool::yield_elastic_pools(ctx, elastic_pools, room.yield_bytes);
             else
-                resized = CudaMoePool::regrow_elastic_pools(ctx, elastic_pools, required, room.grow_bytes);
+                resized = CudaMoePool::regrow_elastic_pools(ctx, elastic_pools, elastic_required, room.grow_bytes);
         }
         if (resized) {
             invalidate_graph_();

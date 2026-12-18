@@ -49,7 +49,8 @@ struct CudaPromptSuffix {
         if (h <= 0 || n <= 0 || n > max_rows || !q4.enabled() || q4.residual_streams != 4 || q4.qsa_block_tokens != 4 ||
             !q4.has_ple() || !trunk.ple_table || !trunk.ple_upload || !live.ple_conv_state.data ||
             !trunk.host_token_embeddings.is_file_backed() || weights.streams_weights() ||
-            ctx.moe_timing || !cuda_ops::native_fp4_moe(DType::NVFP4) || ctx.kv_dtype() != DType::K4V4 ||
+            ctx.moe_timing || !cuda_ops::native_fp4_moe(DType::NVFP4) ||
+            (ctx.kv_dtype() != DType::K4V4 && ctx.kv_dtype() != DType::NVFP4) ||
             weights.moe_layers().size() != trunk.layers.size() ||
             static_cast<size_t>(config.num_layers) != trunk.layers.size()) return {};
         const int ple_cols = trunk.ple_table->config().output_dim();

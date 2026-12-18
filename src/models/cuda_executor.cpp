@@ -503,8 +503,13 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
     const int minimum = cuda_mmq_prefill_min_rows(ctx);
     const int tail_window_min = std::max(minimum, kWindowPrefillRows / 2);
     const bool image_window = layered && !inputs_embeds.empty() && count >= tail_window_min;
-    const bool allow_prefill_windows = (count >= kWindowPrefillRows || image_window) && !ctx.moe_route_trace &&
-        (!cancel || !cancel->load(std::memory_order_relaxed));
+    // Once a layered prompt exceeds one CudaPromptGroup pass (320 rows), CPU cold-expert
+    // replay would sweep cold weights 2-4x; one GPU shared-window sweep is faster.
+    const bool shared_text_window = layered && inputs_embeds.empty() && !rope_offset &&
+        count > CudaPromptGroup::max_rows && count >= minimum &&
+        !pools.empty() && std::ranges::all_of(pools, [](const auto& p) { return p && p->readonly_cache; });
+    const bool allow_prefill_windows = (count >= kWindowPrefillRows || image_window || shared_text_window) &&
+        !ctx.moe_route_trace && (!cancel || !cancel->load(std::memory_order_relaxed));
     const bool ranked_chunks = layered && use_fused && !allow_prefill_windows && !sizing_workspace_ &&
         !ctx.moe_route_trace && !replay && inputs_embeds.empty() && !rope_offset && !layer_trace && !op_trace &&
         ranked_prompt_ready(weights_);
@@ -718,7 +723,8 @@ void CudaExecutor::execute_prefill_chunks(CudaContext& ctx, const int32_t* token
             return pool_entered;
         };
         const auto try_sweep = [&](int target_rows) { return try_sweep_impl(target_rows, true, true); };
-        if (weights_.config().qwen4exp.enabled() && ctx.kv_dtype() == DType::K4V4 &&
+        if (weights_.config().qwen4exp.enabled() &&
+            (ctx.kv_dtype() == DType::K4V4 || ctx.kv_dtype() == DType::NVFP4) &&
             checkpoint == end && (prefix_anchor_tokens <= start_pos || prefix_anchor_tokens >= end)) {
             const int suffix = !draft ? 0 : draft->window_size() > 0 ? draft->window_size() : -1;
             qwen4_prefill::try_wider_sweep(count, baseline_rows, kMoePrefillUbatchMax,
@@ -1076,7 +1082,8 @@ std::vector<float> CudaExecutor::prefill_cuda_impl(CudaContext& ctx, const int32
     }
     // Once a windowed prompt reaches a checkpoint, replay its unaligned
     // tail like live decode, including when no disk archive is configured.
-    const bool canonical = weights_.config().qwen4exp.enabled() && ctx.kv_dtype() == DType::K4V4 &&
+    const bool canonical = weights_.config().qwen4exp.enabled() &&
+        (ctx.kv_dtype() == DType::K4V4 || ctx.kv_dtype() == DType::NVFP4) &&
         use_fused && !layer_trace && !op_trace && inputs_embeds.empty() && !rope_offset &&
         (qwen4_prefill::enabled() || (!ctx.moe_route_trace &&
          static_cast<int64_t>(start_pos) + count >= kWindowPrefillRows && ranked_prompt_ready(weights_)));

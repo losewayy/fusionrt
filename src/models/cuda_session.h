@@ -125,6 +125,8 @@ public:
     void validate_cuda_kv_capacity(int tokens) const;
     size_t generation_reserve_bytes() const;
     size_t transient_vision_reserve_bytes() const;
+    bool has_elastic_vmm_pools() const;
+    int elastic_kv_lookahead_tokens(int current_tokens, int max_end_tokens) const;
     void promote_cuda_expert_slabs(CudaContext&, int budgeted_tokens, std::span<CudaSparseMoELayer>, bool graph = false);
     void prepare_cuda_graph_memory(CudaContext&, int first_write, int end);
     size_t yield_expert_memory(CudaContext&, size_t bytes);

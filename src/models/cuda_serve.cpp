@@ -193,7 +193,9 @@ GenerationStep FusionModel::serve_cuda_steps(CudaContext& ctx, const std::vector
                 turn.presence_mask.init(ctx, cfg_.vocab_size, true);
             }
             sessions_->adjust_elasticity(ctx);
-            sessions_->promote_cuda_expert_slabs(ctx, stats.prompt_tokens + turn.max_new_tokens, weights_->borrowable_experts());
+            sessions_->promote_cuda_expert_slabs(
+                ctx, sessions_->elastic_kv_lookahead_tokens(stats.prompt_tokens, stats.prompt_tokens + turn.max_new_tokens),
+                weights_->borrowable_experts());
             if (turn.reuse()) {
                 turn.pos = sessions_->prepare_prefix(ctx, turn.tokens, true, CudaSessionManager::PrefixOutput::cached_logits,
                                                     executor_->logits(), nullptr, true, *turn.images).length;
