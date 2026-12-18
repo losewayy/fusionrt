@@ -15,10 +15,13 @@ FusionRT 会按硬件与权重自动把能开的最优能力全部打开，只�
 | **硬件画像（`--profile`）** | 依次检查 `FUSIONRT_DEVICE_PROFILE`、`./device_profile.json`、`<可执行文件目录>/device_profile.json`、`~/.fusionrt/device_profile.json`。CUDA 以 UUID 匹配，自动发现的画像不匹配时记录原因 | `--profile FILE` 指定文件，不匹配时退出。`--no-profile` 禁用环境变量和自动发现 |
 | **CUDA Graph** | 跟随硬件画像推荐；`--fit` 分层时可回放符合条件的 GPU 常驻前缀，Vulkan 不支持 | `--graph` / `--no-graph` |
 | **弹性显存（`--elastic-vram`）** | 默认开启，空闲显存自动借给热专家，KV 增长时自动归还 | `--no-elastic-vram` |
-| **KV Cache 精度（`--kv-dtype`）** | 默认 `auto`，**加载模型时一次性定死**，整个运行期绝不中途切换或清空前缀缓存 | `--kv-dtype f16\|bf16\|fp8\|q8_0\|k8v4\|k4v4\|f32` |
+| **KV Cache 精度（`--kv-dtype`）** | 默认 `auto`，**加载模型时一次性定死**，整个运行期绝不中途切换或清空前缀缓存。CUDA 额外支持 `nvfp4`（Blackwell 原生 4-bit）与 `tq3` | `--kv-dtype f16\|bf16\|fp8\|q8_0\|k8v4\|k4v4\|nvfp4\|tq3\|f32` |
+| **弹性主机锁页二级缓存（`--pin-l2`）** | 默认 `auto`（CUDA 混合 MoE）；按实时可用内存比例自动锁定热专家至主机锁页内存并走 Direct I/O，不撑爆系统页面缓存，内存承压时自动弹性回收 | `--pin-l2 GiB`、`--pin-l2 0` 或 `--no-pin-l2` |
+| **MoE 热度表（`--moe-fprof`）** | 自动发现同目录 `<模型名>.fprof` 或 `~/.fusionrt/fprof/<模型名>.fprof`；未命中时按首次预填热度实时重排常驻顺序 | `--moe-fprof FILE`、`--save-moe-fprof FILE` 或 `--no-moe-fprof` |
 | **超显存自动分层（`--fit`）** | 默认开启（仅 CUDA）；显存装得下时零开销且保持 CUDA Graph，装不下时自动把溢出层流式卸载到内存 | `--no-fit`（超显存时直接拒载） |
 | **混合 MoE 物理核亲和性** | 默认 `auto`（存在 CPU 冷专家时优先分散到不同物理核，减少超线程争抢；全 GPU 模型不启动 CPU 线程池） | `--cpu-affinity none` 或 `--threads N` |
-| **原生 MTP 投机解码** | 默认关闭。模型含原生 MTP / NextN 权重且未开启互斥模式时，可用 `--spec-mtp` 启用 | `--draft-tokens N` 固定深度，或用 `--draft-tokens auto` 自适应 |
+| **采样参数与聊天模板** | 自动读取模型 `generation_config.json` / GGUF `general.sampling.*` 元数据与内置 Jinja2 / 家族模板；客户端未传参数时遵循模型官方推荐配置 | `--temp` / `--top-p` / `--top-k` / `--chat-template` / `--chat-template-file` |
+| **原生 MTP / FastMTP 投机解码** | 默认关闭。模型自带原生 MTP / NextN 权重可用 `--spec-mtp`（CUDA 12.4+ 自动启用设备侧 Conditional `WHILE` Graph 早停），也可通过 `--mtp-model GGUF` 挂载外部 FastMTP 权重 | `--draft-tokens N` 固定深度，`--draft-tokens auto` 自适应，`--mtp-draft-head auto\|native\|q4` |
 | **多模态视觉投影（`--mmproj`）** | `serve`（非块扩散）、`run --image` 和 `inspect --device-memory` 扫描同目录的 `mmproj*.gguf`，按模型身份和输出宽度匹配。CUDA 将投影权重计入显存预算 | `--mmproj FILE` 指定文件，或 `--no-mmproj` 禁用 |
 | **IR 融合与共享 KV 尾部裁剪** | 默认全部开启（`row-prune=last`） | `--unfused` / `FUSIONRT_PREFILL_ROW_PRUNE=off` |
 
@@ -47,7 +50,7 @@ FusionRT 会按硬件与权重自动把能开的最优能力全部打开，只�
 | `--profile FILE` / `--no-profile` | 自动发现 | 加载 `inferpeak` 导出的硬件画像（GPU/CPU/PCIe 实测带宽与 Graph 推荐） | 强烈建议运行一次 `inferpeak` 并将结果放到 `~/.fusionrt/device_profile.json` |
 | `--graph` / `--no-graph` | 自动开启 | 强制开启或关闭 CUDA Graph | 流式 `--fit` 只回放符合条件的常驻前缀，Vulkan 不支持 |
 | `--elastic-vram` / `--no-elastic-vram` | 开启 | WDDM 下使用实时 DXGI/CUDA 余量规划；支持弹性显存 Slab 借用与回收 | 关闭时保留保守的 WDDM 预留 |
-| `--kv-dtype` | `auto` | KV Cache 格式：`auto`、`f32`、`f16`、`bf16`、`fp8`、`q8_0`、`k8v4`、`k4v4` | 加载时一次性定死，运行期不切换；长上下文推荐启动时显式指定 `q8_0` 或 `k8v4` |
+| `--kv-dtype` | `auto` | KV Cache 格式：`auto`、`f32`、`f16`、`bf16`、`fp8`、`q8_0`、`k8v4`、`k4v4`；CUDA 额外支持 `nvfp4`、`tq3` | 加载时一次性定死，运行期不切换；Blackwell 跑 256K 长上下文推荐 `nvfp4`，通用显卡推荐 `q8_0` 或 `k8v4` |
 | `--fit` / `--no-fit` | 开启（CUDA） | 稠密大模型超显存时自动分层流式卸载 | 显存足够时不流式上传；分层时预算允许则采用双缓冲异步预取，否则使用单缓冲 |
 | `--kv-vram-mb` / `--host-kv-mb` | `0`（自动） | 手动限制显存 KV 预算 / 主机分页 KV 预算（MiB） | 仅 CUDA，进阶调优用。`serve` 未显式传 `--host-kv-mb` 时按空闲内存自适应：扣除 CPU 常驻权重与安全余量 `max(4 GiB, 15% 总内存)` 后，取剩余的一半（上限 12 GiB）作主机缓存，按 75%/25% 分给 KV 溢出与递归状态检查点；锁页内存不超过可用内存的 25%，超出部分回落为可分页内存。显式 `--host-kv-mb` 优先级最高，完全绕过自适应 |
 | `--gdn-state-dtype` | `fp32` | GDN 递归状态存储精度：`fp32`、`bf16` | 仅 CUDA。`bf16` 把递归状态显存砍半（多槽并发收益翻倍）；内部递推仍严格 FP32 累加，仅写回时单次 RNE 舍入。BF16 状态下预填走逐 token 通用路径（chunked 快路径与 r1 寄存器路径自动禁用），与 `--block-diffusion` 互斥。长程数值质量建议先用 `kernprobe quality-diff` 对拍后再启用 |
@@ -60,6 +63,8 @@ FusionRT 会按硬件与权重自动把能开的最优能力全部打开，只�
 | `--cpu-affinity auto\|spread\|none` | `auto`（物理核分散） | Windows 为线程指定首选物理核，繁忙时允许系统调度到其他核；Linux 分散绑定物理核 | `auto` 与 `spread` 等价，日常保持默认即可 |
 | `--moe-gpu-experts N` | `-1`（自动规划） | 手动指定每层驻留 GPU 的热专家数量 | 日常交给规划器即可 |
 | `--moe-dynamic-cache` | 关闭 | 运行期按热度动态把冷专家换入 GPU | 未配 `--moe-route-profile` 时会改为各层均衡分配而非前缀全 GPU，按实测决定是否开启 |
+| `--moe-fprof FILE` / `--no-moe-fprof` / `--save-moe-fprof FILE` | 自动发现 | 加载或保存二进制 MoE 热度分布表（`.fprof`），启动时直接按热度排布 GPU L1 与主机 L2 专家 | 默认自动查找模型旁及 `~/.fusionrt/fprof/` 缓存；多桶混合量化共享主机锁页内存预算 |
+| `--pin-l2 auto\|0\|GiB` / `--no-pin-l2` | `auto` | 控制 CUDA 混合 MoE 的弹性主机锁页二级缓存（Direct I/O 直读权重，绕开 OS 文件缓存膨胀） | `0` 或 `--no-pin-l2` 关闭；`auto` 随可用物理内存动态调整与回收 |
 | `--moe-route-profile FILE` | 空 | 加载离线采集的路由热度表优化专家排布 | 配合 `--trace-moe-routes` 生成 |
 | `--trace-moe-routes FILE` | 空 | 导出运行期 MoE 路由轨迹，summary 行含路由熵 `H`、`unique_experts` 与 `expert_coverage` | 仅离线采样用，开启会关闭连续合批。采集热度表务必配合采样解码（`run` 传 `--temp 1.0`，`serve` 请求带 `temperature 1.0`）：默认 greedy（temp 0）会循环复读，制造假高命中率误导 `--moe-route-profile` 排布；temp 0 时 CLI 会打印提示 |
 
@@ -69,19 +74,20 @@ FusionRT 会按硬件与权重自动把能开的最优能力全部打开，只�
 |---|---|---|---|
 | `--mmproj GGUF` / `--no-mmproj` | 自动发现（`serve` 与 `run --image`） | 挂载视觉投影权重 | 与 `--block-diffusion` 互斥 |
 | `--image PATH` | 空 | 传入图片路径（可重复） | 支持非交错 8-bit PNG、24/32-bit 未压缩 BMP、PPM、PGM |
-| `--spec-mtp` / `--no-spec-mtp` | 默认关闭 | 启用原生 MTP / NextN 投机解码 | 与 `--spec-ngram`、`--draft-model`、`--block-diffusion` 互斥；`serve` 下开启会退出 `--slots > 1` 连续合批 |
-| `--draft-tokens N\|auto` | 显式启用 MTP 时默认为 `auto`；其他投机模式默认 `4` | 投机草稿长度，`auto`为动态深度 | `auto` 仅支持 `--spec-mtp` |
-| `--dflash2 HF_DIR` | 关闭 | 为支持导出草稿特征的 CUDA 主模型加载匹配的 DFlash 2 权重 | 支持 `run`、`serve`、`bench-real`；与其他投机模式互斥 |
-| `--adaptive-draft` / `--no-adaptive-draft` | 关闭 | 根据草稿置信度和近期接受情况调整每轮验证的候选数 | 必须配合 `--dflash2`。使用 `--draft-tokens 7`、贪心解码和 CUDA Graph；适用于部分专家在 CPU 上且模型层不分批加载的配置。不满足条件时保留固定宽度。 |
-| `--spec-p-min F` | `0.1` | MTP 草稿概率截断阈值（0–1） | 仅配合 `--spec-mtp` |
-| `--draft-model GGUF` / `--spec-ngram K` | 关闭 | 外挂小模型草稿投机 / N-gram 投机 | 适用于无原生 MTP 的模型，三类投机互斥 |
+| `--spec-mtp` / `--mtp-model GGUF` / `--no-spec-mtp` | 默认关闭 | 启用原生 MTP / NextN 或外置 FastMTP 投机解码 | 与 `--spec-ngram`、`--draft-model`、`--block-diffusion` 互斥；`serve` 下开启会退出 `--slots > 1` 连续合批；可选 `--mtp-draft-head auto\|native\|q4`、`--mtp-draft-q2` |
+| `--draft-tokens N\|auto` | 显式启用 MTP 时默认为 `auto`；其他投机模式默认 `4` | 投机草稿长度，`auto` 为动态深度 | `auto` 支持 `--spec-mtp`、`--mtp-model` 与 `--draft-model` |
+| `--dflash2 HF_DIR` | 关闭 | 为支持导出草稿特征的 CUDA 主模型加载匹配的 DFlash 2 权重（协同 ShadowSAM 后缀匹配） | 支持 `run`、`serve`、`bench-real`；与其他投机模式互斥 |
+| `--adaptive-draft` / `--no-adaptive-draft` | 关闭 | 根据草稿置信度、历史条件接受率与硬件实测耗时动态调整每轮验证宽度 | 配合 `--dflash2` 使用，覆盖贪心解码与随机采样（随机采样下通过截断与修正保持目标分布无损） |
+| `--spec-p-min F` | `0.1` | MTP 草稿概率截断阈值（0–1） | 仅配合 `--spec-mtp` / `--mtp-model` |
+| `--draft-model GGUF` / `--spec-ngram K` / `--spec-corpus PATH` | 关闭 | 外挂小模型草稿投机 / SAM 后缀匹配投机（可挂载静态语料目录） | 适用于无原生 MTP 的模型，`--spec-corpus` 默认配 `--spec-ngram 7` |
 | `--block-diffusion` | 关闭 | 启用 Clover 预览版 GGUF 块扩散解码 | 仅 CUDA + Clover；与 `--mmproj`、投机解码、路由跟踪、连续合批全互斥 |
 
 CUDA 服务可复用包含相同图片的提示前缀；更换图片后，不会复用该图片及其后续 token 的缓存。`serve` 可在图片预填充后继续使用原生 MTP 或匹配的 DFlash 2。`run --image` 不支持 DFlash 2。DFlash 2 使用主模型读图后的特征，每个候选均由主模型验证。带图片位置偏移的验证直接执行，无需为每种图片尺寸捕获 CUDA Graph。独立文本草稿模型（`--draft-model`）和 N-gram 在带图请求中仍会停用。
 
 ### 5. 采样与纯调试开关
 
-- **采样参数**：`--temp`、`--top-k`、`--top-p`、`--min-p`、`--repeat-penalty`、`--seed`、`--json`（JSON 语法约束）。
+- **采样与模板参数**：`--temp`、`--top-k`、`--top-p`、`--min-p`、`--repeat-penalty`、`--presence-penalty`、`--seed`、`--json`（JSON 语法约束）、`--reasoning-effort off|low|medium|high|xhigh`、`--enable-thinking` / `--no-thinking`、`--chat-template auto|chatml|qwen35|qwen4|llama3|gemma|gemma4|deepseek|mistral|phi|glm|harmony|jinja|plain`、`--chat-template-file PATH`。
+- **服务循环保护**：`--max-identical-token-run N`（连续输出同一 token 达 `N` 次时主动止损，默认 `256`，`0` 关闭）。流式连接仅在网络持续写阻塞时超时，不再对正常长思考施加固定总时长限制。
 - **调试与基准**：`--unfused`（关 IR 融合）、`--cpu-moe-f32`（关 CPU MoE Q8 激活）、`--profile-ops FILE`、`--trace-layers FILE`、`--trace-moe`、`--warmup N`。
   - CUDA benchmark 的 `traced_wall_ms` 是额外采样轮次的墙钟时间（包含采集开销），不要用吞吐测试的墙钟时间减去 trace 的 `total_ms` 来反推 CPU 时间。CUDA event 的区间也可能包含 GPU 等待主机提交的空档。
 
