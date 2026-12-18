@@ -1277,6 +1277,144 @@ def build_glm4() -> dict[str, Any]:
     return {"model": model, "arch": "glm4", "gguf_meta": meta, "gguf_tensors": tensors, "tokens": [2, 9, 17, 4, 22, 11]}
 
 
+def build_glm4_moe() -> dict[str, Any]:
+    H, L, nq, nkv, hd, inter, moe_i, E, K, V = 64, 2, 4, 2, 16, 128, 64, 4, 2, 64
+    cfg = tf.Glm4MoeConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, moe_intermediate_size=moe_i,
+        num_hidden_layers=L, num_attention_heads=nq, num_key_value_heads=nkv, head_dim=hd,
+        n_routed_experts=E, num_experts_per_tok=K, n_shared_experts=1,
+        n_group=2, topk_group=1, first_k_dense_replace=1,
+        norm_topk_prob=True, routed_scaling_factor=1.5, use_qk_norm=True,
+        max_position_embeddings=256, rms_norm_eps=1e-5, tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5},
+    )
+    model = tf.Glm4MoeForCausalLM(cfg)
+    init_deterministic_weights(model, seed=201)
+    return {"model": model, "arch": "glm4_moe", "tokens": [2, 7, 13, 21, 5, 19]}
+
+
+def build_glm4_moe_lite() -> dict[str, Any]:
+    H, L, nq, nope, rdim, dv, kv_r, q_r, inter, moe_i, E, K, V = 64, 2, 4, 8, 8, 16, 16, 24, 128, 64, 4, 2, 64
+    cfg = tf.Glm4MoeLiteConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, moe_intermediate_size=moe_i,
+        num_hidden_layers=L, num_attention_heads=nq, num_key_value_heads=nq,
+        q_lora_rank=q_r, kv_lora_rank=kv_r, qk_nope_head_dim=nope, qk_rope_head_dim=rdim, v_head_dim=dv,
+        n_routed_experts=E, num_experts_per_tok=K, n_shared_experts=1,
+        n_group=2, topk_group=1, norm_topk_prob=True, routed_scaling_factor=1.8,
+        rope_interleave=True, max_position_embeddings=256, rms_norm_eps=1e-5, tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+    )
+    model = tf.Glm4MoeLiteForCausalLM(cfg)
+    init_deterministic_weights(model, seed=202)
+    return {"model": model, "arch": "glm4_moe_lite", "tokens": [3, 9, 15, 22, 6, 11]}
+
+
+def build_qwen3_next() -> dict[str, Any]:
+    H, L, nq, nkv, hd, moe_i, sh_i, E, K, V = 64, 2, 4, 2, 16, 64, 64, 4, 2, 64
+    nk, nv, dk, dv = 2, 4, 16, 16
+    cfg = tf.Qwen3NextConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=128, moe_intermediate_size=moe_i,
+        shared_expert_intermediate_size=sh_i, num_experts=E, num_experts_per_tok=K,
+        norm_topk_prob=True, num_hidden_layers=L, num_attention_heads=nq, num_key_value_heads=nkv,
+        head_dim=hd, linear_conv_kernel_dim=4, linear_key_head_dim=dk, linear_value_head_dim=dv,
+        linear_num_key_heads=nk, linear_num_value_heads=nv,
+        layer_types=["linear_attention", "full_attention"],
+        max_position_embeddings=256, rms_norm_eps=1e-6, tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5},
+    )
+    model = tf.Qwen3NextForCausalLM(cfg)
+    init_deterministic_weights(model, seed=203, unit_offset_norms=True)
+    return {"model": model, "arch": "qwen3_next", "tokens": [2, 6, 14, 23, 8, 17]}
+
+
+def build_minimax_m2() -> dict[str, Any]:
+    H, L, nq, nkv, hd, inter, E, K, V = 64, 2, 4, 2, 16, 64, 4, 2, 64
+    cfg = tf.MiniMaxM2Config(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv, head_dim=hd,
+        num_local_experts=E, num_experts_per_tok=K,
+        max_position_embeddings=256, rms_norm_eps=1e-6, tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 5000000.0, "partial_rotary_factor": 0.5},
+    )
+    model = tf.MiniMaxM2ForCausalLM(cfg)
+    init_deterministic_weights(model, seed=204)
+    return {"model": model, "arch": "minimax_m2", "tokens": [1, 8, 19, 27, 4, 12]}
+
+
+def build_seed_oss() -> dict[str, Any]:
+    H, L, nq, nkv, hd, inter, V = 64, 2, 4, 2, 16, 128, 64
+    cfg = tf.SeedOssConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv, head_dim=hd,
+        attention_bias=True, attention_out_bias=False, mlp_bias=False,
+        max_position_embeddings=256, rms_norm_eps=1e-6, tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+    )
+    model = tf.SeedOssForCausalLM(cfg)
+    init_deterministic_weights(model, seed=205)
+    return {"model": model, "arch": "seed_oss", "tokens": [2, 5, 11, 23, 7, 16]}
+
+
+def build_olmo2() -> dict[str, Any]:
+    H, L, nq, nkv, hd, inter, V = 64, 2, 4, 2, 16, 128, 64
+    cfg = tf.Olmo2Config(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv,
+        max_position_embeddings=256, rms_norm_eps=1e-5, tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+    )
+    model = tf.Olmo2ForCausalLM(cfg)
+    init_deterministic_weights(model, seed=206)
+    return {"model": model, "arch": "olmo2", "tokens": [3, 10, 18, 25, 6, 14]}
+
+
+def build_olmo3() -> dict[str, Any]:
+    H, L, nq, nkv, hd, inter, V = 64, 2, 4, 2, 16, 128, 64
+    cfg = tf.Olmo3Config(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv,
+        sliding_window=4, layer_types=["sliding_attention", "full_attention"],
+        max_position_embeddings=256, rms_norm_eps=1e-5, tie_word_embeddings=False,
+        rope_parameters={
+            "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+            "full_attention": {"rope_type": "default", "rope_theta": 500000.0},
+        },
+    )
+    model = tf.Olmo3ForCausalLM(cfg)
+    init_deterministic_weights(model, seed=207)
+    return {"model": model, "arch": "olmo3", "tokens": [2, 9, 17, 24, 5, 13, 31, 7]}
+
+
+def build_ernie4_5_moe() -> dict[str, Any]:
+    H, L, nq, nkv, hd, inter, moe_i, E, K, V = 64, 2, 4, 2, 16, 128, 64, 4, 2, 64
+    cfg = tf.Ernie4_5_MoeConfig(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, moe_intermediate_size=moe_i,
+        num_hidden_layers=L, num_attention_heads=nq, num_key_value_heads=nkv,
+        moe_num_experts=E, moe_k=K, moe_num_shared_experts=1,
+        moe_layer_start_index=1, moe_layer_end_index=1, moe_layer_interval=1,
+        max_position_embeddings=256, rms_norm_eps=1e-5, tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 500000.0},
+    )
+    model = tf.Ernie4_5_MoeForCausalLM(cfg)
+    init_deterministic_weights(model, seed=208)
+    return {"model": model, "arch": "ernie4_5_moe", "tokens": [2, 6, 15, 29, 4, 18]}
+
+
+def build_smollm3() -> dict[str, Any]:
+    H, L, nq, nkv, hd, inter, V = 64, 2, 4, 2, 16, 128, 64
+    cfg = tf.SmolLM3Config(
+        vocab_size=V, hidden_size=H, intermediate_size=inter, num_hidden_layers=L,
+        num_attention_heads=nq, num_key_value_heads=nkv,
+        no_rope_layer_interval=2, no_rope_layers=[1, 0],
+        pad_token_id=0, bos_token_id=1, eos_token_id=2,
+        max_position_embeddings=256, rms_norm_eps=1e-6, tie_word_embeddings=False,
+        rope_parameters={"rope_type": "default", "rope_theta": 2000000.0},
+    )
+    model = tf.SmolLM3ForCausalLM(cfg)
+    init_deterministic_weights(model, seed=209)
+    return {"model": model, "arch": "smollm3", "tokens": [1, 7, 14, 22, 9, 30]}
+
+
 def discover_vk_icd() -> str | None:
     if os.environ.get("VK_ICD_FILENAMES"):
         return os.environ["VK_ICD_FILENAMES"]
@@ -1312,6 +1450,16 @@ def make_cases() -> list[CaseSpec]:
         CaseSpec("gemma4", "tiny", ["gguf"], "F32", build_gemma4, std_backends),
         CaseSpec("deepseek_v2", "tiny", ["gguf", "st"], "F32", build_deepseek_v2, std_backends),
         CaseSpec("glm4", "tiny", ["gguf", "st"], "F32", build_glm4, std_backends),
+        # --- 2026 Wave A architectures ---
+        CaseSpec("glm4_moe", "tiny", ["st"], "F32", build_glm4_moe, std_backends),
+        CaseSpec("glm4_moe_lite", "tiny", ["st"], "F32", build_glm4_moe_lite, std_backends),
+        CaseSpec("qwen3_next", "tiny", ["st"], "F32", build_qwen3_next, std_backends),
+        CaseSpec("minimax_m2", "tiny", ["st"], "F32", build_minimax_m2, std_backends),
+        CaseSpec("seed_oss", "tiny", ["st"], "F32", build_seed_oss, std_backends),
+        CaseSpec("olmo2", "tiny", ["st"], "F32", build_olmo2, std_backends),
+        CaseSpec("olmo3", "tiny", ["st"], "F32", build_olmo3, std_backends),
+        CaseSpec("ernie4_5_moe", "tiny", ["st"], "F32", build_ernie4_5_moe, std_backends),
+        CaseSpec("smollm3", "tiny", ["st"], "F32", build_smollm3, std_backends),
         # --- Real-dimension few-layer cases (head_dim=128, hidden=1024, quant/KV/offload kernels) ---
         CaseSpec(
             "llama_rd_q8_0", "realdim", ["gguf"], "Q8_0",

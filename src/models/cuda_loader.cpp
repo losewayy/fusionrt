@@ -1036,15 +1036,19 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             L.output_scale = lr.output_scale;
             L.geglu = lr.geglu;
             L.v_norm = lr.v_norm;
+            L.full_qk_norm = lr.full_qk_norm;
+            L.cfg.qk_norm = !lr.q_norm.bytes().empty() && !lr.full_qk_norm;
             L.attention_scale = lr.attention_scale;
             if (lr.query_heads > 0) L.cfg.num_attention_heads = lr.query_heads;
             if (lr.kv_heads > 0) L.cfg.num_key_value_heads = lr.kv_heads;
             if (lr.head_dim > 0) L.cfg.head_dim = lr.head_dim;
             if (lr.rope_theta > 0.0f) L.cfg.rope_theta = lr.rope_theta;
-            if (lr.rotary_dims > 0) L.cfg.partial_rotary_factor = static_cast<float>(lr.rotary_dims) / L.cfg.head_dim;
+            if (lr.no_rope) L.cfg.partial_rotary_factor = 0.0f;
+            else if (lr.rotary_dims > 0) L.cfg.partial_rotary_factor = static_cast<float>(lr.rotary_dims) / L.cfg.head_dim;
             if (!lr.down.bytes().empty() && lr.down.desc.ndim == 2)
                 L.cfg.intermediate_size = static_cast<int>(lr.down.desc.shape[1]);
-            if (L.sliding_window == 0 || L.cfg.rope_theta == cfg_out.dense.rope_theta) L.rope_factors = rope_factors;
+            if (!lr.no_rope && (L.sliding_window == 0 || L.cfg.rope_theta == cfg_out.dense.rope_theta))
+                L.rope_factors = rope_factors;
             if (!lr.attn_norm.bytes().empty()) L.attn_norm_w = upload_cuda_weight(ctx, arena, lr.attn_norm);
             if (!lr.attn_post_norm.bytes().empty()) L.attn_post_norm_w = upload_cuda_weight(ctx, arena, lr.attn_post_norm);
             if (!lr.ffn_post_norm.bytes().empty()) L.ffn_post_norm_w = upload_cuda_weight(ctx, arena, lr.ffn_post_norm);
@@ -1075,7 +1079,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
             if (!lr.q_bias.bytes().empty()) L.q_bias = upload_cuda_weight(ctx, arena, lr.q_bias);
             if (!lr.k_bias.bytes().empty()) L.k_bias = upload_cuda_weight(ctx, arena, lr.k_bias);
             if (!lr.v_bias.bytes().empty()) L.v_bias = upload_cuda_weight(ctx, arena, lr.v_bias);
-            if (L.cfg.qk_norm && !lr.q_norm.bytes().empty()) {
+            if ((L.cfg.qk_norm || L.full_qk_norm) && !lr.q_norm.bytes().empty()) {
                 L.q_norm_w = upload_cuda_weight(ctx, arena, lr.q_norm);
                 if (!lr.k_norm.bytes().empty()) L.k_norm_w = upload_cuda_weight(ctx, arena, lr.k_norm);
             }
@@ -1088,7 +1092,7 @@ static bool upload_raw_model_to_cuda(CudaContext& ctx, CudaArena& resident_arena
                 }
             }
             if (L.moe_index < 0 || L.dense_post_norm_w.data) {
-                L.mlp_norm_w = upload_cuda_weight(ctx, arena, lr.mlp_norm);
+                if (!lr.mlp_norm.bytes().empty()) L.mlp_norm_w = upload_cuda_weight(ctx, arena, lr.mlp_norm);
                 if (!lr.gate_up.bytes().empty()) {
                     L.gate_up_proj = matrix(lr.gate_up);
                 } else {

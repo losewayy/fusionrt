@@ -59,7 +59,8 @@ bool fits_bf16_exactly(const HostTensor& tensor) {
 }
 
 bool pack_vk_qkv(const model_io::LoadedAttentionWeights& l) {
-    return !l.gated_q_attn && !l.k_proj.bytes().empty() && !l.v_proj.bytes().empty() &&
+    return !l.gated_q_attn && !l.full_qk_norm && !l.attn_norm.bytes().empty() &&
+           !l.k_proj.bytes().empty() && !l.v_proj.bytes().empty() &&
            l.q_bias.bytes().empty() && l.k_bias.bytes().empty() && l.v_bias.bytes().empty() &&
            l.q_proj.desc.dtype == l.k_proj.desc.dtype && l.q_proj.desc.dtype == l.v_proj.desc.dtype &&
            same_weight_basis(l.q_proj, l.k_proj) && same_weight_basis(l.q_proj, l.v_proj);
@@ -68,12 +69,13 @@ bool pack_vk_qkv(const model_io::LoadedAttentionWeights& l) {
 DenseGQAConfig dense_config(const HybridModelConfig& cfg, const LoadedLayerRaw& l) {
     auto d = cfg.dense;
     d.gated_q_attn = l.gated_q_attn;
-    d.qk_norm = !l.q_norm.bytes().empty();
+    d.qk_norm = !l.q_norm.bytes().empty() && !l.full_qk_norm;
     if (l.query_heads > 0) d.num_attention_heads = l.query_heads;
     if (l.kv_heads > 0) d.num_key_value_heads = l.kv_heads;
     if (l.head_dim > 0) d.head_dim = l.head_dim;
     if (l.rope_theta > 0.0f) d.rope_theta = l.rope_theta;
-    if (l.rotary_dims > 0) d.partial_rotary_factor = static_cast<float>(l.rotary_dims) / d.head_dim;
+    if (l.no_rope) d.partial_rotary_factor = 0.0f;
+    else if (l.rotary_dims > 0) d.partial_rotary_factor = static_cast<float>(l.rotary_dims) / d.head_dim;
     if (!l.down.bytes().empty() && l.down.desc.ndim == 2) d.intermediate_size = static_cast<int>(l.down.desc.shape[1]);
     return d;
 }
@@ -642,6 +644,7 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
             L.cfg = dense_config(cfg, lr);
             L.geglu = lr.geglu;
             L.v_norm = lr.v_norm;
+            L.full_qk_norm = lr.full_qk_norm;
             L.attention_scale = lr.attention_scale;
             L.sliding_window = lr.sliding_window;
             L.output_scale = lr.output_scale;
@@ -653,7 +656,7 @@ void VulkanModelWeights::upload(VkContext& ctx, const LoadedModelRaw& raw, const
             L.ple_post_norm = upload_f32(lr.ple_post_norm);
             L.dense_post_norm = upload_f32(lr.dense_post_norm);
             L.routed_post_norm = upload_f32(lr.routed_post_norm);
-            if (!L.sliding_window || L.cfg.rope_theta == cfg.dense.rope_theta) L.rope_factors = rope_factors;
+            if (!lr.no_rope && (!L.sliding_window || L.cfg.rope_theta == cfg.dense.rope_theta)) L.rope_factors = rope_factors;
             if (lr.kv_source_layer >= 0) {
                 const auto source = static_cast<size_t>(lr.kv_source_layer);
                 if (source >= layer_indices_.size() || layer_kinds_[source] != 0)

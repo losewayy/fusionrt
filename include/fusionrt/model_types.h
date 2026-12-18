@@ -354,6 +354,7 @@ struct CudaDenseGQALayer {
     float output_scale = 1.0f;
     bool v_norm = false;
     bool geglu = false;
+    bool full_qk_norm = false;
     Tensor attn_post_norm_w, ffn_post_norm_w, dense_post_norm_w, routed_post_norm_w;
     Tensor attn_norm_w;     // [hidden]
     Tensor q_proj;          // [q_dim, hidden]

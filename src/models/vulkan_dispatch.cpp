@@ -321,8 +321,12 @@ void VulkanDispatch::append_dense(Batch& batch, const VulkanDenseWeights& layer,
         append_norm_linear(batch, input, layer.attn_norm_w, layer.qkv_proj_fused,
                            scratch.normalized, scratch.qkv, rows, qkv_dim, hidden, cfg.rms_norm_eps);
     } else {
-        append(batch, "rmsnorm.comp", rows, {input, layer.attn_norm_w, scratch.normalized},
-               vk_ops::PushRmsNorm{rows, hidden, cfg.rms_norm_eps});
+        const Tensor* attn_in = &input;
+        if (layer.attn_norm_w.vk_buffer) {
+            append(batch, "rmsnorm.comp", rows, {input, layer.attn_norm_w, scratch.normalized},
+                   vk_ops::PushRmsNorm{rows, hidden, cfg.rms_norm_eps});
+            attn_in = &scratch.normalized;
+        }
         const int q_width = cfg.gated_q_attn ? 2 * q_dim : q_dim;
         const auto align = batch.ctx.info().min_storage_offset_align;
         // A one-row projection can write into the packed QKV row directly.
@@ -335,14 +339,14 @@ void VulkanDispatch::append_dense(Batch& batch, const VulkanDenseWeights& layer,
         auto key = direct ? packed(q_dim, kv_dim) : scratch.key;
         auto value = direct ? packed(q_dim + kv_dim, kv_dim) : scratch.value;
         auto& q = cfg.gated_q_attn ? scratch.query_full : query;
-        append_linear(batch, scratch.normalized, layer.q_proj, q, rows, q_width, hidden);
+        append_linear(batch, *attn_in, layer.q_proj, q, rows, q_width, hidden);
         if (append_heads) {
-            append_linear(batch, scratch.normalized, layer.k_proj, key, rows, kv_dim, hidden);
+            append_linear(batch, *attn_in, layer.k_proj, key, rows, kv_dim, hidden);
             if (layer.v_proj.vk_buffer)
-                append_linear(batch, scratch.normalized, layer.v_proj, value, rows, kv_dim, hidden);
+                append_linear(batch, *attn_in, layer.v_proj, value, rows, kv_dim, hidden);
         }
         const bool pack = append_heads && !direct;
-        if (!pack || cfg.gated_q_attn) {
+        if (!pack || cfg.gated_q_attn || layer.full_qk_norm) {
             append_bias(batch, layer.q_bias, q, scratch.bias, rows, q_width);
         }
         if (cfg.gated_q_attn) {
@@ -350,14 +354,20 @@ void VulkanDispatch::append_dense(Batch& batch, const VulkanDenseWeights& layer,
             append(batch, "split_query_gate.comp", element_groups(rows * q_dim),
                    {q, query, scratch.query_gate}, push);
         }
+        if (layer.full_qk_norm && layer.q_norm_w.vk_buffer && layer.k_norm_w.vk_buffer) {
+            if (pack) append_bias(batch, layer.k_bias, key, scratch.bias, rows, kv_dim);
+            append_norm(batch, query, layer.q_norm_w, query, rows, q_dim, cfg.rms_norm_eps);
+            if (append_heads) append_norm(batch, key, layer.k_norm_w, key, rows, kv_dim, cfg.rms_norm_eps);
+        }
         if (pack) {
-            const Tensor query_bias = cfg.gated_q_attn ? Tensor{} : layer.q_bias;
+            const Tensor query_bias = (cfg.gated_q_attn || layer.full_qk_norm) ? Tensor{} : layer.q_bias;
+            const Tensor key_bias = layer.full_qk_norm ? Tensor{} : layer.k_bias;
             const int pack_flags = (query_bias.vk_buffer ? vk_ops::PushPackQkv::query_bias : 0) |
-                (layer.k_bias.vk_buffer ? vk_ops::PushPackQkv::key_bias : 0) |
+                (key_bias.vk_buffer ? vk_ops::PushPackQkv::key_bias : 0) |
                 (layer.v_bias.vk_buffer ? vk_ops::PushPackQkv::value_bias : 0) |
                 (shared_value ? vk_ops::PushPackQkv::shared_value : 0);
             append(batch, "epilogue/pack_qkv.spv", element_groups(qkv_dim),
-                   {query, key, value, query_bias, layer.k_bias, layer.v_bias, scratch.qkv},
+                   {query, key, value, query_bias, key_bias, layer.v_bias, scratch.qkv},
                    vk_ops::PushPackQkv{q_dim, kv_dim, pack_flags}, rows);
             batch.ops.back().compute_class = "bandwidth";
         } else {
@@ -597,9 +607,10 @@ void VulkanDispatch::append_ffn(Batch& batch, const Tensor& norm, const Tensor& 
         else
             append_linear(batch, scratch.activated, down, scratch.down, rows, hidden, inter);
     };
+    const Tensor& ffn_in = norm.vk_buffer ? normalized : activation;
     if (vk_ops::can_fuse_decode_glu(batch.ctx, gate_up, rows, inter, hidden)) {
-        append_norm(batch, activation, norm, normalized, rows, hidden, eps);
-        vk_ops::append_decode_glu(batch.ops, batch.ctx, normalized, gate_up, scratch.activated, inter, hidden,
+        if (norm.vk_buffer) append_norm(batch, activation, norm, normalized, rows, hidden, eps);
+        vk_ops::append_decode_glu(batch.ops, batch.ctx, ffn_in, gate_up, scratch.activated, inter, hidden,
                                   geglu, batch.push);
         append_down();
         return;
@@ -607,19 +618,23 @@ void VulkanDispatch::append_ffn(Batch& batch, const Tensor& norm, const Tensor& 
     const int prefill_width = rows > 0 && batch.prefill_input.vk_buffer
         ? static_cast<int>(batch.prefill_input.shape[0] / rows) : 0;
     if (vk_ops::can_fuse_tensor_glu(batch.ctx, gate_up, rows, inter, hidden, prefill_width)) {
-        append_norm(batch, activation, norm, normalized, rows, hidden, eps);
-        vk_ops::append_tensor_glu(batch.ops, normalized, gate_up, scratch.activated, rows, inter, hidden, geglu,
+        if (norm.vk_buffer) append_norm(batch, activation, norm, normalized, rows, hidden, eps);
+        vk_ops::append_tensor_glu(batch.ops, ffn_in, gate_up, scratch.activated, rows, inter, hidden, geglu,
                                   batch.push, &batch.ctx);
         append_down();
         return;
     }
     if (gate_up.vk_buffer) {
-        append_norm_linear(batch, activation, norm, gate_up, normalized, scratch.gate_up,
-                           rows, 2 * inter, hidden, eps);
+        if (norm.vk_buffer) {
+            append_norm_linear(batch, activation, norm, gate_up, normalized, scratch.gate_up,
+                               rows, 2 * inter, hidden, eps);
+        } else {
+            append_linear(batch, activation, gate_up, scratch.gate_up, rows, 2 * inter, hidden);
+        }
     } else {
-        append_norm(batch, activation, norm, normalized, rows, hidden, eps);
-        append_linear(batch, normalized, gate, scratch.gate, rows, inter, hidden);
-        append_linear(batch, normalized, up, scratch.up, rows, inter, hidden);
+        if (norm.vk_buffer) append_norm(batch, activation, norm, normalized, rows, hidden, eps);
+        append_linear(batch, ffn_in, gate, scratch.gate, rows, inter, hidden);
+        append_linear(batch, ffn_in, up, scratch.up, rows, inter, hidden);
         if (!geglu) {
             append_pack_rows(batch, scratch.gate, scratch.gate_up, rows, inter, 2 * inter, 0);
             append_pack_rows(batch, scratch.up, scratch.gate_up, rows, inter, 2 * inter, inter);

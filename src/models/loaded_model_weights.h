@@ -47,6 +47,8 @@ struct LoadedAttentionWeights {
     bool gated_q_attn = false;
     bool geglu = false;
     bool v_norm = false;
+    bool no_rope = false;
+    bool full_qk_norm = false;
     int kv_source_layer = -1;
     int sliding_window = 0;
     int query_heads = 0, kv_heads = 0, head_dim = 0, rotary_dims = 0;

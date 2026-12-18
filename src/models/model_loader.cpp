@@ -2576,7 +2576,7 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             ? "model.language_model."
             : "model.";
     const bool unit_offset_norms = norm_arch == "gemma" || norm_arch == "gemma2" || norm_arch == "gemma3" ||
-                                   norm_arch == "qwen35" || norm_arch == "qwen35moe";
+                                   norm_arch == "qwen35" || norm_arch == "qwen35moe" || norm_arch == "qwen3_next";
     const auto load_st_norm = [&](const std::string& key, int width, bool apply_offset) {
         auto t = width > 0 ? req(key, {width}) : req(key);
         return apply_offset ? unit_offset_norm_host(std::move(t)) : to_f32_host(std::move(t));
@@ -2615,9 +2615,23 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
     out.cfg.dense.max_seq_len = ctx_len;
     out.cfg.dense.rms_norm_eps = get_flt("rms_norm_eps", 1e-6f);
     out.cfg.dense.rope_theta = rope_number("rope_theta", get_flt("rope_theta", 10000.0f));
-    out.cfg.dense.partial_rotary_factor = rope_number("partial_rotary_factor", get_flt("partial_rotary_factor", 1.0f));
+    float default_prf = 1.0f;
+    if (const int rdim = get_int("rotary_dim", 0); rdim > 0 && rdim < hd)
+        default_prf = static_cast<float>(rdim) / static_cast<float>(hd);
+    out.cfg.dense.partial_rotary_factor = rope_number("partial_rotary_factor", get_flt("partial_rotary_factor", default_prf));
     const int rot_dim_st = out.cfg.dense.rotary_dims();
-    out.cfg.dense.rope_neox = !(norm_arch == "glm4" || norm_arch == "deepseek2" || model_type == "llama_interleaved");
+    out.cfg.dense.rope_neox = !(norm_arch == "glm4" || norm_arch == "deepseek2" || norm_arch == "glm4_moe_lite" ||
+                                norm_arch == "ernie4_5_moe" || model_type == "llama_interleaved" ||
+                                get_bool("rope_interleave", false));
+    std::vector<int> no_rope_layers;
+    if (const auto* nrl = lookup_value("no_rope_layers"); nrl && nrl->is_array()) {
+        for (const auto& elem : nrl->as_array())
+            if (elem.is_int()) no_rope_layers.push_back(static_cast<int>(elem.as_int()));
+    } else if (const int interval = get_int("no_rope_layer_interval", 0); interval > 0) {
+        no_rope_layers.resize(static_cast<size_t>(num_layers), 1);
+        for (int li = 0; li < num_layers; ++li)
+            if ((li + 1) % interval == 0) no_rope_layers[static_cast<size_t>(li)] = 0;
+    }
     out.cfg.dense.qk_norm = false;
     out.cfg.dense.weight_dtype = out.lm_head_w.bytes().empty() ? out.tok_embeddings.desc.dtype : out.lm_head_w.desc.dtype;
 
@@ -2701,14 +2715,20 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
 
     out.cfg.moe.hidden_size = H;
     out.cfg.moe.intermediate_size = get_int("moe_intermediate_size", inter);
-    out.cfg.moe.num_experts = get_int("num_experts", get_int("num_local_experts", get_int("n_routed_experts", 0)));
-    out.cfg.moe.top_k = get_int("num_experts_per_tok", 2);
+    out.cfg.moe.num_experts = get_int("num_experts", get_int("num_local_experts",
+        get_int("n_routed_experts", get_int("moe_num_experts", 0))));
+    out.cfg.moe.top_k = get_int("num_experts_per_tok", get_int("moe_k", 2));
     if (const auto* ntp = lookup_value("norm_topk_prob"); ntp && !ntp->is_bool())
         throw std::runtime_error("Invalid Safetensors norm_topk_prob");
-    const bool default_norm_topk = (norm_arch == "mixtral" || norm_arch == "qwen35moe");
+    const bool default_norm_topk = (norm_arch == "mixtral" || norm_arch == "qwen35moe" ||
+                                    norm_arch == "qwen3_next" || norm_arch == "glm4_moe" ||
+                                    norm_arch == "glm4_moe_lite" || norm_arch == "minimax_m2" ||
+                                    norm_arch == "ernie4_5_moe");
     out.cfg.moe.norm_topk_prob = get_bool("norm_topk_prob", default_norm_topk);
     if (const auto* sf_val = lookup_value("scoring_func"); sf_val && sf_val->is_string()) {
         out.cfg.moe.sigmoid_router = sf_val->as_string() == "sigmoid";
+    } else if (norm_arch == "glm4_moe" || norm_arch == "glm4_moe_lite" || norm_arch == "minimax_m2") {
+        out.cfg.moe.sigmoid_router = true;
     }
     const float rsf = get_flt("routed_scaling_factor", get_flt("expert_weights_scale", 1.0f));
     out.cfg.moe.expert_weights_scale = (std::isfinite(rsf) && rsf > 0.0f) ? rsf : 1.0f;
@@ -2732,24 +2752,36 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             : (global_sliding_window > 0);
         L.sliding_window = layer_is_swa ? global_sliding_window : 0;
         if (layer_is_swa && swa_rope_theta != out.cfg.dense.rope_theta) L.rope_theta = swa_rope_theta;
+        if (i < static_cast<int>(no_rope_layers.size()) && no_rope_layers[static_cast<size_t>(i)] == 0)
+            L.no_rope = true;
 
         const bool recurrent = sf.find_tensor(pfx + "linear_attn.conv1d.weight") != nullptr;
         const bool layer_mla = sf.find_tensor(pfx + "self_attn.kv_a_proj_with_mqa.weight") != nullptr;
-        L.attn_norm = load_st_norm(pfx + "input_layernorm.weight", recurrent ? 0 : H, unit_offset_norms);
-        if (sf.find_tensor(pfx + "pre_feedforward_layernorm.weight")) {
-            // Gemma 2/3/4 4-norm block
-            L.attn_post_norm = load_st_norm(pfx + "post_attention_layernorm.weight", H, unit_offset_norms);
-            L.mlp_norm = load_st_norm(pfx + "pre_feedforward_layernorm.weight", H, unit_offset_norms);
-            if (sf.find_tensor(pfx + "post_feedforward_layernorm.weight"))
-                L.ffn_post_norm = load_st_norm(pfx + "post_feedforward_layernorm.weight", H, unit_offset_norms);
-        } else if (sf.find_tensor(pfx + "post_self_attn_layernorm.weight")) {
-            // GLM-4 4-norm block
-            L.attn_post_norm = load_st_norm(pfx + "post_self_attn_layernorm.weight", H, false);
-            L.mlp_norm = load_st_norm(pfx + "post_attention_layernorm.weight", H, false);
-            if (sf.find_tensor(pfx + "post_mlp_layernorm.weight"))
-                L.ffn_post_norm = load_st_norm(pfx + "post_mlp_layernorm.weight", H, false);
+        const bool pure_post_norm = !sf.find_tensor(pfx + "input_layernorm.weight") &&
+                                    !sf.find_tensor(pfx + "pre_feedforward_layernorm.weight") &&
+                                    sf.find_tensor(pfx + "post_attention_layernorm.weight") &&
+                                    sf.find_tensor(pfx + "post_feedforward_layernorm.weight");
+        if (pure_post_norm) {
+            // OLMo 2/3 pure post-norm block (no pre-attention or pre-FFN norm)
+            L.attn_post_norm = load_st_norm(pfx + "post_attention_layernorm.weight", H, false);
+            L.ffn_post_norm = load_st_norm(pfx + "post_feedforward_layernorm.weight", H, false);
         } else {
-            L.mlp_norm = load_st_norm(pfx + "post_attention_layernorm.weight", recurrent ? 0 : H, unit_offset_norms);
+            L.attn_norm = load_st_norm(pfx + "input_layernorm.weight", recurrent ? 0 : H, unit_offset_norms);
+            if (sf.find_tensor(pfx + "pre_feedforward_layernorm.weight")) {
+                // Gemma 2/3/4 4-norm block
+                L.attn_post_norm = load_st_norm(pfx + "post_attention_layernorm.weight", H, unit_offset_norms);
+                L.mlp_norm = load_st_norm(pfx + "pre_feedforward_layernorm.weight", H, unit_offset_norms);
+                if (sf.find_tensor(pfx + "post_feedforward_layernorm.weight"))
+                    L.ffn_post_norm = load_st_norm(pfx + "post_feedforward_layernorm.weight", H, unit_offset_norms);
+            } else if (sf.find_tensor(pfx + "post_self_attn_layernorm.weight")) {
+                // GLM-4 4-norm block
+                L.attn_post_norm = load_st_norm(pfx + "post_self_attn_layernorm.weight", H, false);
+                L.mlp_norm = load_st_norm(pfx + "post_attention_layernorm.weight", H, false);
+                if (sf.find_tensor(pfx + "post_mlp_layernorm.weight"))
+                    L.ffn_post_norm = load_st_norm(pfx + "post_mlp_layernorm.weight", H, false);
+            } else {
+                L.mlp_norm = load_st_norm(pfx + "post_attention_layernorm.weight", recurrent ? 0 : H, unit_offset_norms);
+            }
         }
 
         const auto* mlp_router = sf.find_tensor(pfx + "mlp.gate.weight");
@@ -2760,10 +2792,45 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
         if (recurrent) {
             L.kind = 1;
             saw_gdn = true;
-            L.qkv_proj = req(pfx + "linear_attn.in_proj_qkv.weight");
-            L.z_proj = req(pfx + "linear_attn.in_proj_z.weight");
-            L.a_proj = req(pfx + "linear_attn.in_proj_a.weight");
-            L.b_proj = req(pfx + "linear_attn.in_proj_b.weight");
+            if (has_weight(pfx + "linear_attn.in_proj_qkvz.weight") && has_weight(pfx + "linear_attn.in_proj_ba.weight")) {
+                // Qwen3-Next packs [Q, K, V, Z] per key-head group in in_proj_qkvz and [b, a] in in_proj_ba.
+                const int nk = out.cfg.gdn.num_k_heads;
+                const int nv = out.cfg.gdn.num_v_heads;
+                const int dk = out.cfg.gdn.head_k_dim;
+                const int dv = out.cfg.gdn.head_v_dim;
+                if (nk <= 0 || nv <= 0 || nv % nk != 0 || dk <= 0 || dv <= 0)
+                    throw std::runtime_error("Invalid Qwen3-Next GDN dimensions: " + pfx);
+                const int ratio = nv / nk;
+                const int v_blk = ratio * dv;
+                const int grp_qkvz = 2 * dk + 2 * v_blk;
+                auto qkvz = req(pfx + "linear_attn.in_proj_qkvz.weight", {static_cast<int64_t>(nk) * grp_qkvz, H});
+                auto ba = req(pfx + "linear_attn.in_proj_ba.weight", {static_cast<int64_t>(nk) * 2 * ratio, H});
+                std::vector<HostTensor> q_parts, k_parts, v_parts, z_parts, b_parts, a_parts;
+                for (int kh = 0; kh < nk; ++kh) {
+                    const int64_t off = static_cast<int64_t>(kh) * grp_qkvz;
+                    q_parts.push_back(qkvz.slice_dim0(off, dk));
+                    k_parts.push_back(qkvz.slice_dim0(off + dk, dk));
+                    v_parts.push_back(qkvz.slice_dim0(off + 2 * dk, v_blk));
+                    z_parts.push_back(qkvz.slice_dim0(off + 2 * dk + v_blk, v_blk));
+                    const int64_t ba_off = static_cast<int64_t>(kh) * 2 * ratio;
+                    b_parts.push_back(ba.slice_dim0(ba_off, ratio));
+                    a_parts.push_back(ba.slice_dim0(ba_off + ratio, ratio));
+                }
+                std::vector<HostTensor> qkv_all;
+                qkv_all.reserve(q_parts.size() + k_parts.size() + v_parts.size());
+                for (auto& t : q_parts) qkv_all.push_back(std::move(t));
+                for (auto& t : k_parts) qkv_all.push_back(std::move(t));
+                for (auto& t : v_parts) qkv_all.push_back(std::move(t));
+                L.qkv_proj = concat_rows_same_dtype(qkv_all);
+                L.z_proj = concat_rows_same_dtype(z_parts);
+                L.b_proj = concat_rows_same_dtype(b_parts);
+                L.a_proj = concat_rows_same_dtype(a_parts);
+            } else {
+                L.qkv_proj = req(pfx + "linear_attn.in_proj_qkv.weight");
+                L.z_proj = req(pfx + "linear_attn.in_proj_z.weight");
+                L.a_proj = req(pfx + "linear_attn.in_proj_a.weight");
+                L.b_proj = req(pfx + "linear_attn.in_proj_b.weight");
+            }
             L.conv_w = to_f32_host(req(pfx + "linear_attn.conv1d.weight"));
             L.conv_bias = sf.find_tensor(pfx + "linear_attn.conv1d.bias")
                 ? to_f32_host(sf.view_tensor(pfx + "linear_attn.conv1d.bias"))
@@ -2816,20 +2883,23 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             L.q_bias = optional_vector("self_attn.q_proj.bias", L.gated_q_attn ? 2 * q_dim : q_dim);
             L.k_bias = optional_vector("self_attn.k_proj.bias", kv_dim);
             L.v_bias = optional_vector("self_attn.v_proj.bias", kv_dim);
-            L.q_norm = optional_vector("self_attn.q_norm.weight", hd, unit_offset_norms);
-            L.k_norm = optional_vector("self_attn.k_norm.weight", hd, unit_offset_norms);
-            if (L.q_norm.bytes().empty() != L.k_norm.bytes().empty())
+            const auto* qn_entry = sf.find_tensor(pfx + "self_attn.q_norm.weight");
+            const auto* kn_entry = sf.find_tensor(pfx + "self_attn.k_norm.weight");
+            if (qn_entry && kn_entry) {
+                const bool full_qk = qn_entry->shape.size() == 1 && kn_entry->shape.size() == 1 &&
+                                     qn_entry->shape[0] == q_dim && kn_entry->shape[0] == kv_dim &&
+                                     (nq > 1 || nkv > 1);
+                L.full_qk_norm = full_qk;
+                L.q_norm = load_st_norm(pfx + "self_attn.q_norm.weight", full_qk ? q_dim : hd, unit_offset_norms);
+                L.k_norm = load_st_norm(pfx + "self_attn.k_norm.weight", full_qk ? kv_dim : hd, unit_offset_norms);
+                if (!full_qk) out.cfg.dense.qk_norm = true;
+            } else if ((qn_entry != nullptr) != (kn_entry != nullptr)) {
                 throw std::runtime_error("Incomplete Safetensors Q/K normalization: " + pfx);
-            out.cfg.dense.qk_norm |= !L.q_norm.bytes().empty();
+            }
             L.o_proj = req(pfx + "self_attn.o_proj.weight", {H, q_dim});
         }
 
         if (router) {
-            const bool supported_moe = norm_arch == "qwen2moe" || norm_arch == "qwen3moe" ||
-                                       norm_arch == "qwen35moe" || norm_arch == "qwen4exp" ||
-                                       norm_arch == "mixtral" || norm_arch == "deepseek2";
-            if (!supported_moe)
-                throw std::runtime_error("Unsupported Safetensors MoE model_type: " + model_type);
             const std::string moe_pfx = is_bsm ? (pfx + "block_sparse_moe.") : (pfx + "mlp.");
             if (has_weight(moe_pfx + "gate.bias"))
                 throw std::runtime_error("Unsupported Safetensors expert router bias: " + pfx);
@@ -2842,8 +2912,16 @@ bool parse_safetensors_model_raw(const std::string& path, int max_seq_override, 
             const int E = static_cast<int>(experts);
             auto router_t = req(moe_pfx + "gate.weight", {E, H});
             L.router_w = router_t.desc.dtype == DType::BF16 ? std::move(router_t) : to_f32_host(router_t);
-            if (has_weight(moe_pfx + "gate.e_score_correction_bias"))
+            if (has_weight(moe_pfx + "gate.e_score_correction_bias")) {
                 L.router_bias = to_f32_host(req(moe_pfx + "gate.e_score_correction_bias", {E}));
+            } else if (has_weight(moe_pfx + "e_score_correction_bias")) {
+                L.router_bias = to_f32_host(req(moe_pfx + "e_score_correction_bias", {E}));
+            } else if (has_weight(moe_pfx + "gate.moe_statics.e_score_correction_bias")) {
+                auto rb = to_f32_host(req(moe_pfx + "gate.moe_statics.e_score_correction_bias"));
+                if (rb.desc.numel() != E) throw std::runtime_error("Invalid ERNIE router correction bias: " + pfx);
+                rb.desc = rb.desc.view({E});
+                L.router_bias = std::move(rb);
+            }
             const auto packed_gate_name = moe_pfx + "experts.gate_up_proj";
             const auto packed_down_name = moe_pfx + "experts.down_proj";
             const auto* packed_gate = sf.find_tensor(packed_gate_name);

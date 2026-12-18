@@ -74,8 +74,10 @@ template <typename Layer>
 int append_ffn(MiniGraph& graph, int input, const Layer& layer, const std::string& prefix,
                const Tensor* post_norm = nullptr, bool geglu = false, float scale = 1.0f,
                bool add_residual = true) {
-    const int normalized = norm(graph, input, layer.mlp_norm_w, graph.hidden_size,
-                                layer.cfg.rms_norm_eps, prefix + "n2", prefix + "mnorm");
+    const int normalized = layer.mlp_norm_w.data
+        ? norm(graph, input, layer.mlp_norm_w, graph.hidden_size, layer.cfg.rms_norm_eps,
+               prefix + "n2", prefix + "mnorm")
+        : input;
     const int width = layer.cfg.intermediate_size;
     const int activated = graph.new_value(width, prefix + "sw");
     IRNode swiglu;
@@ -114,8 +116,10 @@ int append_moe(MiniGraph& graph, int input, int index, const std::string& prefix
 int append_dense(MiniGraph& graph, int input, int index, const CudaDenseGQALayer& layer,
                  const std::string& prefix) {
     const auto& cfg = layer.cfg;
-    const int normalized = norm(graph, input, layer.attn_norm_w, graph.hidden_size, cfg.rms_norm_eps,
-                                prefix + "n1", prefix + "anorm");
+    const int normalized = layer.attn_norm_w.data
+        ? norm(graph, input, layer.attn_norm_w, graph.hidden_size, cfg.rms_norm_eps,
+               prefix + "n1", prefix + "anorm")
+        : input;
     const bool mla = cfg.mla.latent_rank > 0;
     const int output_cols = cfg.num_attention_heads * (mla ? cfg.mla.value_dim : cfg.head_dim);
     const int output = graph.new_value(output_cols, prefix + "attn");
@@ -139,14 +143,23 @@ int append_dense(MiniGraph& graph, int input, int index, const CudaDenseGQALayer
         node.inputs = projections<3>(graph, normalized, {&layer.q_proj, &layer.k_proj, &layer.v_proj},
                                   layer.projection_packs, {prefix + "qkv", prefix + "k", prefix + "v"});
     }
+    if (!mla && layer.full_qk_norm && layer.q_norm_w.data && layer.k_norm_w.data && node.inputs.size() >= 2) {
+        const int q_dim = cfg.num_attention_heads * cfg.head_dim;
+        const int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        node.inputs[0] = norm(graph, node.inputs[0], layer.q_norm_w, q_dim, cfg.rms_norm_eps,
+                              prefix + "q_full_norm", prefix + "q_full_norm");
+        node.inputs[1] = norm(graph, node.inputs[1], layer.k_norm_w, kv_dim, cfg.rms_norm_eps,
+                              prefix + "k_full_norm", prefix + "k_full_norm");
+    }
     node.out = output;
     node.output_cols = output_cols;
     node.layer_index = index;
+    const bool per_head_qk = !layer.full_qk_norm;
     node.attention = {cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
                       cfg.rotary_dims(),
                       cfg.max_seq_len, cfg.rope_theta, cfg.gated_q_attn, cfg.rope_neox,
-                      layer.q_norm_w.data ? &layer.q_norm_w : nullptr,
-                      layer.k_norm_w.data ? &layer.k_norm_w : nullptr,
+                      (per_head_qk && layer.q_norm_w.data) ? &layer.q_norm_w : nullptr,
+                      (per_head_qk && layer.k_norm_w.data) ? &layer.k_norm_w : nullptr,
                       layer.rope_factors.data ? &layer.rope_factors : nullptr,
                       mla ? cfg.mla.latent_width() : 0};
     node.norm_eps = cfg.rms_norm_eps;
@@ -205,8 +218,10 @@ int append_dense(MiniGraph& graph, int input, int index, const CudaDenseGQALayer
 int append_recurrent(MiniGraph& graph, int input, int index, const CudaGatedDeltaNetLayer& layer,
                      const std::string& prefix, bool preview) {
     const auto& cfg = layer.cfg;
-    const int normalized = norm(graph, input, layer.attn_norm_w, graph.hidden_size, cfg.rms_norm_eps,
-                                prefix + "n1", prefix + "anorm");
+    const int normalized = layer.attn_norm_w.data
+        ? norm(graph, input, layer.attn_norm_w, graph.hidden_size, cfg.rms_norm_eps,
+               prefix + "n1", prefix + "anorm")
+        : input;
     const int output_cols = cfg.num_v_heads * cfg.head_v_dim;
     const int output = graph.new_value(output_cols, prefix + "gdn");
     IRNode node;
