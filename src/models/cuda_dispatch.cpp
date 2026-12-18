@@ -1418,6 +1418,18 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
     }
     int elastic_ring_parity = -1;
     bool elastic_ring_prepared = false;
+    bool hybrid_prefill_active = false;
+    double hybrid_cpu_ms = 0.0;
+    int hybrid_cpu_experts = 0;
+    int hybrid_gpu_experts = 0;
+    size_t hybrid_layer_idx = 0;
+    Clock::time_point hybrid_layer_t0{};
+    Tensor hybrid_gpu_ids;
+    std::vector<int32_t> hybrid_offloaded;
+    float* hybrid_host_x = nullptr;
+    float* hybrid_host_w = nullptr;
+    int32_t* hybrid_host_ids = nullptr;
+    float* hybrid_host_out = nullptr;
     double l_prep_w = 0, l_grp_w = 0, l_done_w = 0, l_sh_w = 0;
     const auto wall_call = [&](double& l_acc, double& g_acc, auto&& fn) {
         if (!moe_subprof) { fn(); return; }
@@ -1434,7 +1446,71 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                 elastic_ring_parity = tile->window;
                 elastic_ring_prepared = true;
             } else {
-                if (shared_prefill) {
+                if (shared_prefill && shared_prefill->hybrid_cpu_share() && !tile && !observed && !timing && !ranked) {
+                    hybrid_prefill_active = true;
+                    hybrid_layer_idx = static_cast<size_t>(std::max(0, pool_layer_index));
+                    const bool measure_layer = (hybrid_layer_idx < 4) || ((hybrid_layer_idx & 3u) == 0);
+                    if (measure_layer) hybrid_layer_t0 = Clock::now();
+                    const auto locs = shared_prefill->host_locations(*this);
+                    const size_t x_bytes = x_norm.nbytes();
+                    const size_t w_bytes = topk_w.nbytes();
+                    const size_t i_bytes = topk_idx.nbytes();
+                    hybrid_host_x = ctx.moe_transfer_buffer(x_bytes + w_bytes + i_bytes + i_bytes + x_bytes);
+                    hybrid_host_w = hybrid_host_x + x_norm.numel();
+                    hybrid_host_ids = reinterpret_cast<int32_t*>(hybrid_host_w + topk_w.numel());
+                    auto* hybrid_masked_ids = hybrid_host_ids + topk_idx.numel();
+                    hybrid_host_out = reinterpret_cast<float*>(hybrid_masked_ids + topk_idx.numel());
+                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(hybrid_host_x, x_norm.ptr(), x_bytes, cudaMemcpyDeviceToHost, stream));
+                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(hybrid_host_w, topk_w.ptr(), w_bytes, cudaMemcpyDeviceToHost, stream));
+                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(hybrid_host_ids, topk_idx.ptr(), i_bytes, cudaMemcpyDeviceToHost, stream));
+                    FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+                    std::vector<int> counts(static_cast<size_t>(E), 0);
+                    const int total_routes = M * K;
+                    for (int r = 0; r < total_routes; ++r) {
+                        const int id = hybrid_host_ids[r];
+                        if (id >= 0 && id < E) ++counts[static_cast<size_t>(id)];
+                    }
+                    std::vector<std::pair<int, int>> cold_routed;
+                    cold_routed.reserve(static_cast<size_t>(E));
+                    for (int e = 0; e < E; ++e) {
+                        if (locs[static_cast<size_t>(e)] < 0 && counts[static_cast<size_t>(e)] > 0) {
+                            cold_routed.emplace_back(counts[static_cast<size_t>(e)], e);
+                        }
+                    }
+                    std::sort(cold_routed.begin(), cold_routed.end());
+                    const double share = shared_prefill->next_hybrid_share(hybrid_layer_idx);
+                    const int avg_rows = std::max(1, (M * K + E - 1) / std::max(1, E));
+                    const int max_cpu_rows = std::max(8, 2 * avg_rows);
+                    const int target_cpu = share > 0.0
+                        ? static_cast<int>(std::lround(share * static_cast<double>(cold_routed.size()))) : 0;
+
+                    std::vector<uint8_t> gpu_selected(static_cast<size_t>(E), 0);
+                    std::vector<uint8_t> cpu_mask(static_cast<size_t>(E), 0);
+                    hybrid_offloaded.assign(static_cast<size_t>(E), 0);
+                    for (const auto& [cnt, e] : cold_routed) {
+                        if (hybrid_cpu_experts < target_cpu && cnt <= max_cpu_rows) {
+                            cpu_mask[static_cast<size_t>(e)] = 1;
+                            hybrid_offloaded[static_cast<size_t>(e)] = -1;
+                            ++hybrid_cpu_experts;
+                        } else {
+                            gpu_selected[static_cast<size_t>(e)] = 1;
+                            ++hybrid_gpu_experts;
+                        }
+                    }
+                    if (hybrid_cpu_experts > 0) {
+                        for (int r = 0; r < total_routes; ++r) {
+                            const int id = hybrid_host_ids[r];
+                            hybrid_masked_ids[r] =
+                                (id >= 0 && id < E && cpu_mask[static_cast<size_t>(id)]) ? -1 : id;
+                        }
+                        hybrid_gpu_ids = cuda_scratch(ctx, {M, K}, DType::I32);
+                        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(hybrid_gpu_ids.ptr(), hybrid_masked_ids,
+                                                            i_bytes, cudaMemcpyHostToDevice, stream));
+                    }
+                    elastic_ring_parity = shared_prefill->prepare_selected(*this, stream, gpu_selected);
+                    elastic_ring_prepared = true;
+                } else if (shared_prefill) {
                     // A multi-tile window must cover routes not computed yet.
                     const auto routes = (!tile || tile->last)
                         ? std::span<const int32_t>(topk_idx.ptr<int32_t>(), static_cast<size_t>(M) * K)
@@ -1495,8 +1571,10 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
             const auto launch = [&](int begin, int count) {
                 const auto row = static_cast<size_t>(begin);
                 if (shared_prefill) {
+                    const int32_t* active_ids = hybrid_gpu_ids.data ? hybrid_gpu_ids.ptr<int32_t>()
+                                                                    : topk_idx.ptr<int32_t>();
                     return cuda_ops::moe_grouped_window_mmq_f32(x_norm.ptr<float>() + row * H,
-                        topk_idx.ptr<int32_t>() + row * K, topk_w.ptr<float>() + row * K, gate, up, down,
+                        active_ids + row * K, topk_w.ptr<float>() + row * K, gate, up, down,
                         shared_prefill->bank(*this, elastic_ring_parity), out.ptr<float>() + row * H,
                         count, H, I, K, E, geglu, arena, stream, projection_scales);
                 }
@@ -1574,6 +1652,46 @@ void CudaSparseMoELayer::forward_prefill_cuda(CudaContext& ctx, Tensor& x_in_out
                 run_shared_expert(ctx, *this, x_norm, moe_out, M, use_fused, gpu_E > 0 && !ranked);
             }
         });
+    }
+    if (hybrid_prefill_active) {
+        if (hybrid_cpu_experts > 0) {
+            ctx.submit_moe_gpu_work();
+            const auto cpu_t0 = Clock::now();
+            const auto cpu_mode = ctx.cpu_moe_q8() ? CpuMoeMode::ParallelQ8_1 : CpuMoeMode::ParallelF32;
+            auto& workspace = ctx.cpu_moe_workspace();
+            CpuMoeL2Slabs l2s{};
+            const CpuMoeL2Slabs* l2_ptr = nullptr;
+            CpuMoeMappedNvfp4 mapped;
+            if (expert_store && expert_store->has_encoded_planes()) {
+                mapped = expert_store->cpu_mapped_nvfp4(cpu_mode);
+            }
+            const std::span<const int32_t> offloaded_span(hybrid_offloaded);
+            if (expert_store && expert_store->has_encoded_planes() && !mapped) {
+                expert_store->stage_cold(&ctx.cpu_workers(), workspace,
+                    {hybrid_host_ids, static_cast<size_t>(M) * K}, 0, nullptr, offloaded_span, l2s);
+                l2_ptr = &l2s;
+            }
+            const int cold = cpu_moe_accumulate_layer(&ctx.cpu_workers(), workspace, cpu_gate_up_w,
+                cpu_up_w, cpu_down_w, hybrid_host_ids, hybrid_host_w, 0, 0, M, K, hybrid_host_x, hybrid_host_out,
+                cpu_mode, geglu,
+                cpu_gate_scale.bytes().empty() ? nullptr : cpu_gate_scale.data<float>(),
+                cpu_up_scale.bytes().empty() ? nullptr : cpu_up_scale.data<float>(), nullptr,
+                cpu_prepared_w.get(), nullptr, offloaded_span, l2_ptr, mapped);
+            hybrid_cpu_ms = std::chrono::duration<double, std::milli>(Clock::now() - cpu_t0).count();
+            if (cold > 0) {
+                auto cpu_dev = cuda_scratch(ctx, {M, H});
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(cpu_dev.ptr(), hybrid_host_out, cpu_dev.nbytes(),
+                                                    cudaMemcpyHostToDevice, stream));
+                cuda_ops::add_residual_f32(moe_out.ptr<float>(), cpu_dev.ptr<float>(),
+                                           moe_out.ptr<float>(), M * H, stream);
+            }
+        }
+        if (hybrid_layer_t0 != Clock::time_point{}) {
+            FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
+            const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - hybrid_layer_t0).count();
+            shared_prefill->observe_hybrid_layer(hybrid_layer_idx, hybrid_cpu_experts, hybrid_gpu_experts,
+                                                 hybrid_cpu_ms, total_ms);
+        }
     }
     const auto t_moe_post = moe_subprof ? Clock::now() : Clock::time_point{};
     if (dp_layer) FUSIONRT_CUDA_CHECK(cudaEventRecord(dp_layer->moe_hot, stream));

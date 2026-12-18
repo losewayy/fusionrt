@@ -262,7 +262,7 @@ void CudaSharedExpertPrefill::open_stream() {
     }
 }
 
-void CudaSharedExpertPrefill::start() {
+void CudaSharedExpertPrefill::start(int tokens) {
     open_stream();
     size_t entries = 0;
     for (const auto& entry : layers_) entries += entry.weights->expert_to_slot.size();
@@ -301,10 +301,32 @@ void CudaSharedExpertPrefill::start() {
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(entry.device_locations, loc,
             static_cast<size_t>(pool.E) * sizeof(int32_t), cudaMemcpyHostToDevice, copy_.get()));
     }
-    reserved_ = layers_.size();
+    const char* share_env = std::getenv("FUSIONRT_PREFILL_CPU_SHARE");
+    const bool share_disabled = share_env && share_env[0] == '0';
+    if (!share_disabled && tokens > 0 && tokens <= 2048 && layers_.size() >= 6) {
+        const auto& l0 = *layers_.front().weights;
+        const bool all_cpu_ready = std::ranges::all_of(layers_, [](const Layer& e) {
+            const auto& w = *e.weights;
+            return !w.cpu_down_w.bytes().empty() || (w.expert_store && w.expert_store->has_encoded_planes());
+        });
+        const int avg_rows = std::max(1, (tokens * l0.cfg.top_k + l0.cfg.num_experts - 1) /
+                                         std::max(1, l0.cfg.num_experts));
+        const bool native_fp4 = (l0.gpu_gate_up_w.dtype == DType::NVFP4);
+        const double init_share = select_moe_prefill_cpu_share(ctx_.cost_hardware(), native_fp4, avg_rows);
+        if (all_cpu_ready && init_share >= 0.20) {
+            hybrid_cpu_share_ = true;
+            hybrid_share_ = std::clamp(init_share, 0.15, 0.70);
+        }
+    }
     upload_job_.store(0, std::memory_order_release);
-    issuer_ = std::thread([this] { issue_uploads(); });
-    prefetcher_ = std::thread([this] { prefetch_mmap_loop(); });
+    if (hybrid_cpu_share_) {
+        reserved_ = 0;
+        prefetcher_ = std::thread([this] { prefetch_mmap_loop(); });
+    } else {
+        reserved_ = layers_.size();
+        issuer_ = std::thread([this] { issue_uploads(); });
+        prefetcher_ = std::thread([this] { prefetch_mmap_loop(); });
+    }
     started_ = true;
     size_t borrowed_slots = 0;
     size_t borrowed_bytes = 0;
@@ -316,6 +338,7 @@ void CudaSharedExpertPrefill::start() {
     std::clog << "MoE readonly prefill: shared double window layers=" << layers_.size()
               << " borrowed_slots=" << borrowed_slots
               << " borrowed_bytes=" << borrowed_bytes;
+    if (hybrid_cpu_share_) std::clog << " hybrid_cpu_share=" << hybrid_share_;
     if (donors_.size() > 1) std::clog << " donor_pools=" << donors_.size();
     std::clog << '\n';
 }
@@ -335,11 +358,60 @@ void CudaSharedExpertPrefill::mark_state_only_tail(const CudaSparseMoELayer& lay
 }
 
 void CudaSharedExpertPrefill::begin_chunk(bool has_next) {
+    if (hybrid_cpu_share_) return;
     {
         std::lock_guard lock(mutex_);
         reserved_ = consumed_ + layers_.size() * (has_next ? 2 : 1);
     }
     cv_.notify_all();
+}
+
+std::span<const int32_t> CudaSharedExpertPrefill::host_locations(const CudaSparseMoELayer& layer) const {
+    const auto& entry = current_layer(layer);
+    return {entry.host_locations, static_cast<size_t>(layer.global_pool->E)};
+}
+
+double CudaSharedExpertPrefill::next_hybrid_share(size_t layer_index) const {
+    if (!hybrid_cpu_share_ || hybrid_share_ <= 0.0) return 0.0;
+    // Self-verifying A/B gate on the first two layer pairs: layers 0 and 2 run
+    // GPU-only (still skipping unrouted experts), layers 1 and 3 run hybrid.
+    if (layer_index == 0 || layer_index == 2) return 0.0;
+    return hybrid_share_;
+}
+
+void CudaSharedExpertPrefill::observe_hybrid_layer(size_t layer_index, int cpu_experts, int gpu_experts,
+                                                   double cpu_ms, double total_ms) {
+    if (!hybrid_cpu_share_ || !(total_ms > 0.0) || !std::isfinite(total_ms)) return;
+    if (layer_index == 0 || layer_index == 2) {
+        ab_gpu_ms_ += total_ms;
+    } else if (layer_index == 1 || layer_index == 3) {
+        ab_hyb_ms_ += total_ms;
+        if (layer_index == 3 && ab_gpu_ms_ > 0.0 && ab_hyb_ms_ >= ab_gpu_ms_ * 0.98) {
+            hybrid_share_ = 0.0;
+            return;
+        }
+    }
+    if (cpu_experts > 0 && gpu_experts > 0 && cpu_ms > 0.0) {
+        const double c = cpu_ms / static_cast<double>(cpu_experts);
+        const double g = total_ms / static_cast<double>(gpu_experts);
+        constexpr double kAlpha = 0.25;
+        ema_cpu_ms_per_exp_ = ema_cpu_ms_per_exp_ > 0.0 ? std::lerp(ema_cpu_ms_per_exp_, c, kAlpha) : c;
+        ema_gpu_ms_per_exp_ = ema_gpu_ms_per_exp_ > 0.0 ? std::lerp(ema_gpu_ms_per_exp_, g, kAlpha) : g;
+        if (ema_cpu_ms_per_exp_ + ema_gpu_ms_per_exp_ > 0.0) {
+            hybrid_share_ = std::clamp(ema_gpu_ms_per_exp_ / (ema_cpu_ms_per_exp_ + ema_gpu_ms_per_exp_), 0.10, 0.75);
+        }
+    }
+}
+
+int CudaSharedExpertPrefill::prepare_selected(const CudaSparseMoELayer& layer, cudaStream_t stream,
+                                              std::span<const uint8_t> selected) {
+    current_layer(layer);
+    const auto i = consumed_ % windows_.size();
+    upload_job_.store(consumed_, std::memory_order_release);
+    cv_.notify_all();
+    upload_layer(consumed_, selected);
+    FUSIONRT_CUDA_CHECK(cudaStreamWaitEvent(stream, windows_[i].ready.get(), 0));
+    return static_cast<int>(i);
 }
 
 const CudaSharedExpertPrefill::Layer& CudaSharedExpertPrefill::current_layer(const CudaSparseMoELayer& layer) const {
@@ -813,7 +885,7 @@ bool CudaExpertPrefillPhase::enter(int tokens, bool enable, std::span<const Cuda
         ++opened_;  // Setup itself may throw after changing a pool's state.
         pool->begin_prefill(ctx_, tokens, shared_.get());
     }
-    if (shared_) shared_->start();
+    if (shared_) shared_->start(tokens);
     if (measure) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         std::cerr << "[PP_GUARD begin M=" << tokens << "] " << ms << "ms\n";
