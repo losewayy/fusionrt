@@ -882,13 +882,11 @@ __device__ __forceinline__ double splitmix64_unit(uint64_t x) {
     return static_cast<double>(x >> 11) * (1.0 / 9007199254740992.0);
 }
 
-__global__ void k_sample_from_topk_f32(const float* __restrict__ in_vals,
-                                       const int32_t* __restrict__ in_ids,
-                                       int k, float temperature, float top_p, float min_p,
-                                       uint64_t seed, float* __restrict__ out_probs,
-                                       int32_t* __restrict__ out_token,
-                                       int32_t* __restrict__ out_next_arg,
-                                       float* __restrict__ out_conf) {
+__device__ __forceinline__ void sample_from_topk_device_impl(
+    const float* __restrict__ in_vals, const int32_t* __restrict__ in_ids,
+    int k, float temperature, float top_p, float min_p, uint64_t seed,
+    float* __restrict__ out_probs, int32_t* __restrict__ out_token,
+    int32_t* __restrict__ out_next_arg, float* __restrict__ out_conf) {
     // k <= kTopKMax (256), typically 20..64. Match Sampler::distribution_topk
     // exact FP64 softmax, nucleus top_p, and min_p truncation on device.
     double w[kTopKMax];
@@ -958,6 +956,17 @@ __global__ void k_sample_from_topk_f32(const float* __restrict__ in_vals,
     if (out_conf) *out_conf = static_cast<float>(w[0] * inv_retained);
 }
 
+__global__ void k_sample_from_topk_f32(const float* __restrict__ in_vals,
+                                       const int32_t* __restrict__ in_ids,
+                                       int k, float temperature, float top_p, float min_p,
+                                       uint64_t seed, float* __restrict__ out_probs,
+                                       int32_t* __restrict__ out_token,
+                                       int32_t* __restrict__ out_next_arg,
+                                       float* __restrict__ out_conf) {
+    sample_from_topk_device_impl(in_vals, in_ids, k, temperature, top_p, min_p, seed,
+                                 out_probs, out_token, out_next_arg, out_conf);
+}
+
 void sample_from_topk_f32(const float* in_vals, const int32_t* in_ids, int k,
                           float temperature, float top_p, float min_p, uint64_t seed,
                           float* out_probs, int32_t* out_token, int32_t* out_next_arg,
@@ -967,6 +976,129 @@ void sample_from_topk_f32(const float* in_vals, const int32_t* in_ids, int k,
     k_sample_from_topk_f32<<<1, 1, 0, stream>>>(
         in_vals, in_ids, k, temperature, top_p, min_p, seed, out_probs, out_token, out_next_arg, out_conf);
 }
+
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+__global__ void k_mtp_chain_while_init(cudaGraphConditionalHandle handle, MtpChainControl* ctrl,
+                                       int32_t* dev_args, const float* __restrict__ mtp_seed_src,
+                                       float* __restrict__ draft_seed_dst, int seed_cols) {
+    if (mtp_seed_src && draft_seed_dst) {
+        for (int i = threadIdx.x; i < seed_cols; i += blockDim.x) {
+            draft_seed_dst[i] = mtp_seed_src[i];
+        }
+    }
+    if (threadIdx.x == 0) {
+        dev_args[0] = ctrl->anchor;
+        dev_args[1] = ctrl->start_pos;
+        dev_args[2] = ctrl->start_pos + 1;
+        ctrl->step = 0;
+        ctrl->executed = 0;
+        cudaGraphSetConditional(handle, ctrl->limit > 0 ? 1u : 0u);
+    }
+}
+
+__global__ void k_mtp_chain_while_advance_greedy(
+    cudaGraphConditionalHandle handle, MtpChainControl* ctrl, int32_t* dev_args,
+    const float* __restrict__ draft_prob, const float* __restrict__ draft_hidden,
+    float* __restrict__ draft_seed, int seed_cols,
+    int32_t* __restrict__ chain_tokens, float* __restrict__ chain_confs) {
+    __shared__ int s_keep;
+    if (threadIdx.x == 0) {
+        const int i = ctrl->step;
+        const int32_t tok = dev_args[0];
+        const float conf = draft_prob ? draft_prob[0] : 1.0f;
+        chain_tokens[i] = tok;
+        if (chain_confs) chain_confs[i] = conf;
+        const int next_step = i + 1;
+        ctrl->step = next_step;
+        ctrl->executed = next_step;
+        dev_args[1] = ctrl->start_pos + next_step;
+        dev_args[2] = ctrl->start_pos + next_step + 1;
+        const bool keep = (next_step < ctrl->limit) &&
+                          (tok >= 0) &&
+                          !(ctrl->spec_p_min > 0.0f && conf < ctrl->spec_p_min);
+        s_keep = keep ? 1 : 0;
+        cudaGraphSetConditional(handle, keep ? 1u : 0u);
+    }
+    __syncthreads();
+    if (s_keep && draft_hidden && draft_seed) {
+        for (int idx = threadIdx.x; idx < seed_cols; idx += blockDim.x) {
+            draft_seed[idx] = draft_hidden[idx];
+        }
+    }
+}
+
+__global__ void k_mtp_chain_while_sample_and_advance_stoch(
+    cudaGraphConditionalHandle handle, MtpChainControl* ctrl, int32_t* dev_args,
+    const float* __restrict__ step_vals, const int32_t* __restrict__ step_ids, int k,
+    const float* __restrict__ draft_hidden, float* __restrict__ draft_seed, int seed_cols,
+    float* __restrict__ chain_probs, float* __restrict__ chain_vals, int32_t* __restrict__ chain_ids,
+    int32_t* __restrict__ chain_tokens, float* __restrict__ chain_confs) {
+    __shared__ int s_keep;
+    __shared__ int s_step;
+    if (threadIdx.x == 0) {
+        const int i = ctrl->step;
+        s_step = i;
+        const size_t off = static_cast<size_t>(i) * static_cast<size_t>(k);
+        float conf = 0.0f;
+        int32_t picked = -1;
+        sample_from_topk_device_impl(step_vals, step_ids, k,
+                                     ctrl->eff_temp, ctrl->top_p, ctrl->min_p,
+                                     ctrl->seeds[i],
+                                     chain_probs + off, &picked, dev_args, &conf);
+        chain_tokens[i] = picked;
+        if (chain_confs) chain_confs[i] = conf;
+        const int next_step = i + 1;
+        ctrl->step = next_step;
+        ctrl->executed = next_step;
+        dev_args[1] = ctrl->start_pos + next_step;
+        dev_args[2] = ctrl->start_pos + next_step + 1;
+        const bool keep = (next_step < ctrl->limit) &&
+                          (picked >= 0) &&
+                          !(ctrl->spec_p_min > 0.0f && conf < ctrl->spec_p_min);
+        s_keep = keep ? 1 : 0;
+        cudaGraphSetConditional(handle, keep ? 1u : 0u);
+    }
+    __syncthreads();
+    const size_t off = static_cast<size_t>(s_step) * static_cast<size_t>(k);
+    for (int j = threadIdx.x; j < k; j += blockDim.x) {
+        chain_vals[off + static_cast<size_t>(j)] = step_vals[j];
+        chain_ids[off + static_cast<size_t>(j)] = step_ids[j];
+    }
+    if (s_keep && draft_hidden && draft_seed) {
+        for (int idx = threadIdx.x; idx < seed_cols; idx += blockDim.x) {
+            draft_seed[idx] = draft_hidden[idx];
+        }
+    }
+}
+
+void mtp_chain_while_init(cudaGraphConditionalHandle handle, MtpChainControl* ctrl,
+                          int32_t* dev_args, const float* mtp_seed_src, float* draft_seed_dst,
+                          int seed_cols, cudaStream_t stream) {
+    k_mtp_chain_while_init<<<1, 256, 0, stream>>>(handle, ctrl, dev_args, mtp_seed_src, draft_seed_dst, seed_cols);
+}
+
+void mtp_chain_while_advance_greedy(cudaGraphConditionalHandle handle, MtpChainControl* ctrl,
+                                    int32_t* dev_args, const float* draft_prob,
+                                    const float* draft_hidden, float* draft_seed, int seed_cols,
+                                    int32_t* chain_tokens, float* chain_confs, cudaStream_t stream) {
+    k_mtp_chain_while_advance_greedy<<<1, 256, 0, stream>>>(
+        handle, ctrl, dev_args, draft_prob, draft_hidden, draft_seed, seed_cols, chain_tokens, chain_confs);
+}
+
+void mtp_chain_while_sample_and_advance_stoch(
+    cudaGraphConditionalHandle handle, MtpChainControl* ctrl, int32_t* dev_args,
+    const float* step_vals, const int32_t* step_ids, int k,
+    const float* draft_hidden, float* draft_seed, int seed_cols,
+    float* chain_probs, float* chain_vals, int32_t* chain_ids,
+    int32_t* chain_tokens, float* chain_confs, cudaStream_t stream) {
+    if (!step_vals || !step_ids || k <= 0 || k > kTopKMax)
+        throw std::invalid_argument("Invalid mtp_chain_while_sample_and_advance_stoch arguments");
+    k_mtp_chain_while_sample_and_advance_stoch<<<1, 256, 0, stream>>>(
+        handle, ctrl, dev_args, step_vals, step_ids, k,
+        draft_hidden, draft_seed, seed_cols,
+        chain_probs, chain_vals, chain_ids, chain_tokens, chain_confs);
+}
+#endif
 
 void add_rmsnorm_f32(const float* a, const float* b, const float* norm_w,
                      float* res_out, float* norm_out, int rows, int cols, float eps, cudaStream_t stream) {

@@ -2214,12 +2214,162 @@ static void test_nvfp4_mxfp4_narrow_verify_tc(CudaContext& ctx) {
               << "worst_rel_l2=" << worst_rel_l2 << " min_cos=" << worst_cos << "\n";
 }
 
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+static void test_mtp_conditional_while_graph(CudaContext& ctx) {
+    auto& arena = ctx.scratch_arena();
+    const auto mark = arena.mark();
+    const auto stream = ctx.stream();
+    constexpr int vocab = 64, seed_cols = 32, max_chain = 6, k = 8;
+
+    auto ctrl_dev = arena.alloc_tensor({static_cast<int64_t>((sizeof(cuda_ops::MtpChainControl) + 3) / 4)}, DType::I32);
+    auto dev_args = arena.alloc_tensor({3}, DType::I32);
+    auto mtp_seed = arena.alloc_tensor({seed_cols}, DType::F32);
+    auto draft_seed = arena.alloc_tensor({seed_cols}, DType::F32);
+    auto draft_hidden = arena.alloc_tensor({seed_cols}, DType::F32);
+    auto logits = arena.alloc_tensor({vocab}, DType::F32);
+    auto prob = arena.alloc_tensor({1}, DType::F32);
+    auto mass = arena.alloc_tensor({cuda_ops::kArgmaxParts}, DType::F32);
+    auto chain_toks = arena.alloc_tensor({max_chain}, DType::I32);
+    auto chain_confs = arena.alloc_tensor({max_chain}, DType::F32);
+
+    auto h_seed = HostTensor::create({seed_cols}, DType::F32);
+    auto h_hid = HostTensor::create({seed_cols}, DType::F32);
+    for (int i = 0; i < seed_cols; ++i) {
+        h_seed.data<float>()[i] = 1.0f + static_cast<float>(i);
+        h_hid.data<float>()[i] = 2.0f + static_cast<float>(i);
+    }
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(mtp_seed.ptr(), h_seed.bytes().data(), h_seed.bytes().size(), cudaMemcpyHostToDevice, stream));
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft_hidden.ptr(), h_hid.bytes().data(), h_hid.bytes().size(), cudaMemcpyHostToDevice, stream));
+
+    auto* ctrl_ptr = reinterpret_cast<cuda_ops::MtpChainControl*>(ctrl_dev.ptr());
+    CudaGraphExec while_graph;
+    while_graph.capture_while(
+        stream,
+        [&](cudaGraphConditionalHandle handle) {
+            cuda_ops::mtp_chain_while_init(handle, ctrl_ptr, dev_args.ptr<int32_t>(),
+                                           mtp_seed.ptr<float>(), draft_seed.ptr<float>(), seed_cols, stream);
+        },
+        [&](cudaGraphConditionalHandle handle) {
+            cuda_ops::argmax_f32(logits.ptr<float>(), vocab, dev_args.ptr<int32_t>(), stream);
+            cuda_ops::argmax_probability_f32(logits.ptr<float>(), vocab, dev_args.ptr<int32_t>(),
+                                             prob.ptr<float>(), mass.ptr<float>(), stream);
+            cuda_ops::mtp_chain_while_advance_greedy(
+                handle, ctrl_ptr, dev_args.ptr<int32_t>(), prob.ptr<float>(),
+                draft_hidden.ptr<float>(), draft_seed.ptr<float>(), seed_cols,
+                chain_toks.ptr<int32_t>(), chain_confs.ptr<float>(), stream);
+        });
+
+    auto run_case = [&](float peak_logit, int limit, float p_min, int expected_exec) {
+        auto h_logits = HostTensor::create({vocab}, DType::F32);
+        std::fill_n(h_logits.data<float>(), vocab, 0.0f);
+        h_logits.data<float>()[7] = peak_logit;
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(logits.ptr(), h_logits.bytes().data(), h_logits.bytes().size(), cudaMemcpyHostToDevice, stream));
+
+        cuda_ops::MtpChainControl ctrl{};
+        ctrl.anchor = 11;
+        ctrl.start_pos = 100;
+        ctrl.limit = limit;
+        ctrl.spec_p_min = p_min;
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ctrl_ptr, &ctrl, sizeof(ctrl), cudaMemcpyHostToDevice, stream));
+        while_graph.launch(stream);
+        cuda_ops::MtpChainControl out_ctrl{};
+        FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(&out_ctrl, ctrl_ptr, sizeof(out_ctrl), cudaMemcpyDeviceToHost, stream));
+        ctx.synchronize();
+        if (out_ctrl.executed != expected_exec) {
+            throw std::runtime_error("MTP conditional WHILE graph executed=" + std::to_string(out_ctrl.executed) +
+                                     " expected=" + std::to_string(expected_exec));
+        }
+        const auto got_toks = ctx.download(chain_toks);
+        for (int i = 0; i < expected_exec; ++i) {
+            if (got_toks.data<int32_t>()[i] != 7)
+                throw std::runtime_error("MTP conditional WHILE graph token mismatch");
+        }
+    };
+
+    run_case(10.0f, 5, 0.50f, 5);
+    run_case(0.5f, 5, 0.50f, 1);
+    run_case(0.5f, 3, 0.0f, 3);
+
+    auto step_vals = arena.alloc_tensor({k}, DType::F32);
+    auto step_ids = arena.alloc_tensor({k}, DType::I32);
+    auto chain_probs = arena.alloc_tensor({max_chain, k}, DType::F32);
+    auto chain_vals = arena.alloc_tensor({max_chain, k}, DType::F32);
+    auto chain_ids = arena.alloc_tensor({max_chain, k}, DType::I32);
+    auto ref_probs = arena.alloc_tensor({k}, DType::F32);
+    auto ref_tok = arena.alloc_tensor({1}, DType::I32);
+    auto ref_conf = arena.alloc_tensor({1}, DType::F32);
+
+    auto hv = HostTensor::create({k}, DType::F32);
+    auto hi = HostTensor::create({k}, DType::I32);
+    for (int j = 0; j < k; ++j) {
+        hv.data<float>()[j] = 3.0f - 0.35f * static_cast<float>(j);
+        hi.data<int32_t>()[j] = 100 + j * 3;
+    }
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(step_vals.ptr(), hv.bytes().data(), hv.bytes().size(), cudaMemcpyHostToDevice, stream));
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(step_ids.ptr(), hi.bytes().data(), hi.bytes().size(), cudaMemcpyHostToDevice, stream));
+
+    const uint64_t seed0 = 0x123456789abcdef0ull;
+    cuda_ops::sample_from_topk_f32(step_vals.ptr<float>(), step_ids.ptr<int32_t>(), k,
+                                   0.8f, 0.95f, 0.02f, seed0,
+                                   ref_probs.ptr<float>(), ref_tok.ptr<int32_t>(), nullptr, ref_conf.ptr<float>(), stream);
+
+    CudaGraphExec stoch_graph;
+    stoch_graph.capture_while(
+        stream,
+        [&](cudaGraphConditionalHandle handle) {
+            cuda_ops::mtp_chain_while_init(handle, ctrl_ptr, dev_args.ptr<int32_t>(),
+                                           mtp_seed.ptr<float>(), draft_seed.ptr<float>(), seed_cols, stream);
+        },
+        [&](cudaGraphConditionalHandle handle) {
+            cuda_ops::mtp_chain_while_sample_and_advance_stoch(
+                handle, ctrl_ptr, dev_args.ptr<int32_t>(),
+                step_vals.ptr<float>(), step_ids.ptr<int32_t>(), k,
+                draft_hidden.ptr<float>(), draft_seed.ptr<float>(), seed_cols,
+                chain_probs.ptr<float>(), chain_vals.ptr<float>(), chain_ids.ptr<int32_t>(),
+                chain_toks.ptr<int32_t>(), chain_confs.ptr<float>(), stream);
+        });
+    cuda_ops::MtpChainControl sctrl{};
+    sctrl.anchor = 11;
+    sctrl.start_pos = 10;
+    sctrl.limit = 4;
+    sctrl.spec_p_min = 0.99f;
+    sctrl.eff_temp = 0.8f;
+    sctrl.top_p = 0.95f;
+    sctrl.min_p = 0.02f;
+    sctrl.seeds[0] = seed0;
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(ctrl_ptr, &sctrl, sizeof(sctrl), cudaMemcpyHostToDevice, stream));
+    stoch_graph.launch(stream);
+    cuda_ops::MtpChainControl sout{};
+    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(&sout, ctrl_ptr, sizeof(sout), cudaMemcpyDeviceToHost, stream));
+    ctx.synchronize();
+    if (sout.executed != 1) throw std::runtime_error("Stochastic MTP WHILE graph failed early exit");
+    const auto got_st_tok = ctx.download(chain_toks).data<int32_t>()[0];
+    const auto exp_st_tok = ctx.download(ref_tok).data<int32_t>()[0];
+    const auto got_st_conf = ctx.download(chain_confs).data<float>()[0];
+    const auto exp_st_conf = ctx.download(ref_conf).data<float>()[0];
+    if (got_st_tok != exp_st_tok || got_st_conf != exp_st_conf)
+        throw std::runtime_error("Stochastic MTP WHILE graph mismatch vs sample_from_topk_f32");
+    const auto got_pr = ctx.download(chain_probs);
+    const auto exp_pr = ctx.download(ref_probs);
+    for (int j = 0; j < k; ++j) {
+        if (got_pr.data<float>()[j] != exp_pr.data<float>()[j])
+            throw std::runtime_error("Stochastic MTP WHILE graph probability mismatch");
+    }
+
+    arena.reset(mark);
+    std::cout << "  [PASS] CUDA 12.4+ Conditional WHILE Graph MTP early exit & stochastic parity\n";
+}
+#endif
+
 void test_review_cuda_kernels(CudaContext& ctx) {
     test_nvfp4_mxfp4_narrow_verify_tc(ctx);
     test_dense_upload(ctx);
     test_wave_d_fused_projection(ctx);
     test_wave_d_mla(ctx);
     test_gqa_dispatch_trace(ctx);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    test_mtp_conditional_while_graph(ctx);
+#endif
     auto& arena = ctx.scratch_arena();
     const auto mark = arena.mark();
     auto buffer = arena.alloc_tensor({4}, DType::F32);

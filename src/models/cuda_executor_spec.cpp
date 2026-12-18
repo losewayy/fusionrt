@@ -36,6 +36,7 @@ struct CudaExecutor::PersistentSpecGraphs {
     std::array<uint64_t, 9> verify_last_use{};
     uint64_t tick = 0;
     CudaSpecGraphEntry mtp_draft;
+    CudaSpecGraphEntry mtp_chain_while;
 
     void touch_verify(int rows) noexcept {
         if (rows >= 0 && rows < 9) verify_last_use[static_cast<size_t>(rows)] = ++tick;
@@ -85,6 +86,8 @@ void CudaExecutor::reset_spec_graphs() {
     spec_graphs_->verify_last_use.fill(0);
     spec_graphs_->mtp_draft.graph.reset();
     spec_graphs_->mtp_draft.failed_key.reset();
+    spec_graphs_->mtp_chain_while.graph.reset();
+    spec_graphs_->mtp_chain_while.failed_key.reset();
 }
 
 static inline void mix_graph_hash(uint64_t& h, uint64_t v) noexcept {
@@ -581,6 +584,10 @@ struct CudaExecutor::MtpDraft {
     Tensor chain_tokens, chain_confs;
     Tensor step_vals, step_ids, topk_scratch;
     Tensor chain_vals, chain_ids, chain_probs, repeat_hist;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    Tensor chain_ctrl;
+    cuda_ops::MtpChainControl* h_chain_ctrl = nullptr;
+#endif
     int topk_cap = 0;
 
     // Single pinned host block for zero-sync device-chained drafting.
@@ -632,6 +639,11 @@ CudaExecutor::Request<CudaExecutor::MtpDraft> CudaExecutor::begin_mtp(CudaContex
     draft->hidden = cuda_scratch(ctx, {1, seed_cols});
     draft->chain_tokens = cuda_scratch(ctx, {MtpDraft::kMaxChain}, DType::I32);
     draft->chain_confs = cuda_scratch(ctx, {MtpDraft::kMaxChain});
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    static_assert(MtpDraft::kMaxChain <= 8, "MtpChainControl::seeds must cover MtpDraft::kMaxChain");
+    draft->chain_ctrl = cuda_scratch(
+        ctx, {static_cast<int64_t>((sizeof(cuda_ops::MtpChainControl) + 3) / 4)}, DType::I32);
+#endif
     if (cutoff) {
         draft->probability = cuda_scratch(ctx, {1});
         draft->mass = cuda_scratch(ctx, {cuda_ops::kArgmaxParts});
@@ -673,13 +685,23 @@ CudaExecutor::Request<CudaExecutor::MtpDraft> CudaExecutor::begin_mtp(CudaContex
     {
         const auto device = ctx.activate();
         const size_t k_elems = static_cast<size_t>(MtpDraft::kMaxChain) * static_cast<size_t>(k_cap);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+        const size_t ctrl_bytes = ((sizeof(cuda_ops::MtpChainControl) + 15) / 16) * 16;
+#else
+        const size_t ctrl_bytes = 0;
+#endif
         const size_t bytes =
+            ctrl_bytes +
             (4 + MtpDraft::kMaxChain * 2 + MtpDraft::kMaxChain + cuda_ops::kTopKMaxRepeatWindow + k_elems) * sizeof(int32_t) +
             (MtpDraft::kMaxChain + 2 * k_elems) * sizeof(float);
         void* raw = nullptr;
         if (cudaHostAlloc(&raw, bytes, cudaHostAllocDefault) == cudaSuccess) {
             draft->pinned.reset(raw);
-            auto* p32 = static_cast<int32_t*>(raw);
+            auto* base_u8 = static_cast<uint8_t*>(raw);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+            draft->h_chain_ctrl = reinterpret_cast<cuda_ops::MtpChainControl*>(base_u8);
+#endif
+            auto* p32 = reinterpret_cast<int32_t*>(base_u8 + ctrl_bytes);
             draft->h_args0 = p32; p32 += 4;
             draft->h_step_pos = p32; p32 += MtpDraft::kMaxChain * 2;
             draft->h_tokens = p32; p32 += MtpDraft::kMaxChain;
@@ -891,58 +913,232 @@ CudaExecutor::MtpChainResult CudaExecutor::mtp_draft_chain(
         : 0.0f;
 
     auto* dev = draft.args.ptr<int32_t>();
-    std::array<int32_t, 3> stack_args0{anchor, start_pos, start_pos + 1};
-    std::array<int32_t, MtpDraft::kMaxChain * 2> stack_step_pos{};
-    for (int i = 0; i < limit; ++i) {
-        if (i == 0) {
-            int32_t* src = draft.h_args0 ? draft.h_args0 : stack_args0.data();
-            src[0] = anchor;
-            src[1] = start_pos;
-            src[2] = start_pos + 1;
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev, src, 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        } else {
-            int32_t* src = draft.h_step_pos ? (draft.h_step_pos + i * 2) : (stack_step_pos.data() + i * 2);
-            src[0] = start_pos + i;
-            src[1] = start_pos + i + 1;
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev + 1, src, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        }
-        const int in_graph_topk = (stochastic && !has_penalty) ? k : 0;
-        const bool used_graph = mtp_step(ctx, draft, start_pos + i, anchor, i != 0, fused, verify,
-                                         stochastic, /*token_on_device=*/true, /*map_output=*/!stochastic,
-                                         in_graph_topk);
-        if (used_graph) ++out.graph_steps;
-        ++out.steps_executed;
+    int executed_limit = limit;
+    bool used_while_graph = false;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    cuda_ops::MtpChainControl stack_ctrl{};
+#endif
 
-        if (!stochastic) {
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft.chain_tokens.ptr<int32_t>() + i, dev, sizeof(int32_t),
-                                                cudaMemcpyDeviceToDevice, stream));
-            if (draft.probability.data) {
-                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft.chain_confs.ptr<float>() + i, draft.probability.ptr<float>(),
-                                                    sizeof(float), cudaMemcpyDeviceToDevice, stream));
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    static const bool cond_graph_disabled = []() {
+        const char* e = std::getenv("FUSIONRT_MTP_NO_COND_GRAPH");
+        return e && e[0] == '1';
+    }();
+    const auto trunk = CudaTrunkPolicy::from(weights_.config());
+    const bool layered = trunk.is_layered();
+    const bool same_bucket = !layered && !weights_.dense_layers().empty() &&
+        decode_split_bucket(ctx, weights_.dense_layers().back().cfg, 1, start_pos + 1, fused) ==
+        decode_split_bucket(ctx, weights_.dense_layers().back().cfg, 1, start_pos + limit, fused);
+    if (!cond_graph_disabled && !layered && verify.draft_graph_enabled && !has_penalty &&
+        same_bucket && draft.chain_ctrl.data != nullptr && (!stochastic || k > 0)) {
+        if (use_shortlist && draft.shortlist_dirty_lo < draft.shortlist_dirty_hi) {
+            const int n = draft.shortlist_dirty_hi - draft.shortlist_dirty_lo;
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                draft.shortlist_ids.ptr<int32_t>() + draft.shortlist_dirty_lo,
+                draft.shortlist_host.data() + draft.shortlist_dirty_lo,
+                static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            draft.shortlist_dirty_lo = 0;
+            draft.shortlist_dirty_hi = 0;
+        }
+        const int H = weights_.config().dense.hidden_size;
+        const int seed_cols = trunk.draft_seed_columns(H);
+        const int graph_topk = stochastic ? k : 0;
+        auto& spec_arena = ctx.scratch_arena();
+        const auto mark = spec_arena.mark();
+        auto ids = draft.args.slice_dim0(0, 1);
+        Tensor draft_logits = dvocab == vocab ? work_.logits : work_.logits.slice_dim0(0, dvocab);
+        auto* ctrl_dev = reinterpret_cast<cuda_ops::MtpChainControl*>(draft.chain_ctrl.ptr());
+
+        const auto bucket = (static_cast<uint64_t>(
+            decode_split_bucket(ctx, weights_.dense_layers().back().cfg, 1, start_pos + 1, fused)) << 12) |
+            (stochastic ? 1ull : 0ull) | (static_cast<uint64_t>(graph_topk) << 3);
+        uint64_t chain_hash = 0xcbf29ce484222325ull;
+        mix_graph_ptr(chain_hash, ctrl_dev);
+        mix_graph_ptr(chain_hash, draft.args.ptr());
+        mix_graph_ptr(chain_hash, mtp_seed_.ptr());
+        mix_graph_ptr(chain_hash, draft.seed.ptr());
+        mix_graph_ptr(chain_hash, draft.hidden.ptr());
+        mix_graph_ptr(chain_hash, draft.probability.ptr());
+        mix_graph_ptr(chain_hash, draft.mass.ptr());
+        mix_graph_ptr(chain_hash, draft.chain_tokens.ptr());
+        mix_graph_ptr(chain_hash, draft.chain_confs.ptr());
+        mix_graph_ptr(chain_hash, draft.step_vals.ptr());
+        mix_graph_ptr(chain_hash, draft.step_ids.ptr());
+        mix_graph_ptr(chain_hash, draft.chain_probs.ptr());
+        mix_graph_ptr(chain_hash, draft.chain_vals.ptr());
+        mix_graph_ptr(chain_hash, draft.chain_ids.ptr());
+        mix_graph_ptr(chain_hash, draft.topk_scratch.ptr());
+        mix_graph_ptr(chain_hash, dev_map);
+        mix_graph_ptr(chain_hash, work_.logits.ptr());
+        mix_graph_ptr(chain_hash, mtp.head.ptr());
+        mix_graph_ptr(chain_hash, mtp.draft_head_q4.ptr());
+        mix_graph_hash(chain_hash, static_cast<uint64_t>(dvocab));
+        mix_graph_hash(chain_hash, static_cast<uint64_t>(seed_cols));
+        mix_graph_hash(chain_hash, static_cast<uint64_t>(spec_arena.used()));
+        mix_graph_hash(chain_hash, (use_shortlist ? 1ull : 0ull) | (static_cast<uint64_t>(verify.rope_offset) << 2));
+        if (!sessions_.kv().empty()) {
+            mix_graph_ptr(chain_hash, sessions_.kv().back().pages);
+            mix_graph_hash(chain_hash, static_cast<uint64_t>(sessions_.kv().back().dtype));
+        }
+
+        const CudaSpecGraphKey key{bucket, fused, 0, chain_hash};
+        auto& entry = ensure_spec_graphs().mtp_chain_while;
+        const uint64_t gen = sessions_.expert_residency_generation();
+        if (entry.residency_generation != gen) {
+            entry.graph.reset();
+            entry.residency_generation = gen;
+            entry.failed_key.reset();
+        }
+        bool ready = entry.graph.valid() && entry.key == key;
+        if (!ready && (!entry.failed_key || *entry.failed_key != key)) {
+            auto init_fn = [&](cudaGraphConditionalHandle handle) {
+                cuda_ops::mtp_chain_while_init(
+                    handle, ctrl_dev, dev, mtp_seed_.ptr<float>(), draft.seed.ptr<float>(), seed_cols, stream);
+            };
+            auto body_fn = [&](cudaGraphConditionalHandle handle) {
+                const auto body_mark = spec_arena.mark();
+                auto projected = cuda_scratch(ctx, {1, H});
+                const CudaIRVision vision{nullptr, verify.rope_offset, {}, 0};
+                project_mtp_input(ctx, ids, draft.seed.ptr<float>(), projected.ptr<float>(), 1, false, fused, vision);
+                execute_ir_graph_cuda(mtp.graph, draft.ws, ctx, projected, ids, draft_logits,
+                    1, start_pos, start_pos, dev + 1, dev + 2, weights_.dense_layers(), weights_.gdn_layers(),
+                    sessions_.kv(), sessions_.gdn(), weights_.moe_layers(), fused, nullptr, nullptr, nullptr,
+                    !use_shortlist, false, nullptr, draft.hidden.ptr<float>(), nullptr, nullptr, vision);
+                if (use_shortlist) {
+                    auto* q8 = spec_arena.alloc(row_nbytes(DType::Q8_1, H));
+                    cuda_ops::quantize_x_q8_1(draft.hidden.ptr<float>(), nullptr, nullptr, nullptr, q8, 1, H, 0.0f, stream);
+                    const Tensor& head = mtp.draft_head_q4.data ? mtp.draft_head_q4 : mtp.head;
+                    if (!cuda_ops::gemv_batched_q8_1_indexed(q8, head.ptr(), head.dtype,
+                                                             draft.shortlist_ids.ptr<int32_t>(),
+                                                             draft_logits.ptr<float>(), 1, dvocab, H, stream))
+                        throw std::logic_error("gemv_batched_q8_1_indexed declined shortlisted MTP head");
+                }
+                if (mtp.head_scale != 1.f)
+                    cuda_ops::scale_f32(draft_logits.ptr<float>(), dvocab, mtp.head_scale, stream);
+                if (!stochastic) {
+                    decode_argmax(ctx, draft_logits, ids, dvocab);
+                    if (draft.probability.data) {
+                        cuda_ops::argmax_probability_f32(draft_logits.ptr<float>(), dvocab, dev,
+                            draft.probability.ptr<float>(), draft.mass.ptr<float>(), stream);
+                    }
+                    if (dev_map) cuda_ops::map_token_id_i32(dev, dev_map, dvocab, nullptr, stream);
+                    cuda_ops::mtp_chain_while_advance_greedy(
+                        handle, ctrl_dev, dev,
+                        draft.probability.data ? draft.probability.ptr<float>() : nullptr,
+                        draft.hidden.ptr<float>(), draft.seed.ptr<float>(), seed_cols,
+                        draft.chain_tokens.ptr<int32_t>(),
+                        draft.probability.data ? draft.chain_confs.ptr<float>() : nullptr,
+                        stream);
+                } else {
+                    cuda_ops::topk_batch_f32(draft_logits.ptr<float>(), 1, dvocab, graph_topk,
+                                             draft.step_vals.ptr<float>(), draft.step_ids.ptr<int32_t>(),
+                                             stream, draft.topk_scratch.ptr(), nullptr, 0.0f, nullptr, -1, dev_map);
+                    cuda_ops::mtp_chain_while_sample_and_advance_stoch(
+                        handle, ctrl_dev, dev,
+                        draft.step_vals.ptr<float>(), draft.step_ids.ptr<int32_t>(), graph_topk,
+                        draft.hidden.ptr<float>(), draft.seed.ptr<float>(), seed_cols,
+                        draft.chain_probs.ptr<float>(), draft.chain_vals.ptr<float>(),
+                        draft.chain_ids.ptr<int32_t>(), draft.chain_tokens.ptr<int32_t>(),
+                        draft.chain_confs.ptr<float>(), stream);
+                }
+                spec_arena.reset(body_mark);
+            };
+            try {
+                sessions_.require_cuda_graph_headroom(ctx, entry.graph, start_pos, verify.kv_end);
+                entry.graph.capture_while(stream, init_fn, body_fn);
+                entry.key = key;
+                ready = true;
+            } catch (const CudaGraphHeadroomError&) {
+                entry.graph.reset();
+                entry.failed_key = key;
+                spec_arena.reset(mark);
+            } catch (const std::runtime_error&) {
+                entry.graph.reset();
+                entry.failed_key = key;
+                spec_arena.reset(mark);
             }
-        } else {
-            if (has_penalty) {
-                cuda_ops::topk_batch_f32(
-                    work_.logits.ptr<float>(), 1, dvocab, k,
-                    draft.step_vals.ptr<float>(), draft.step_ids.ptr<int32_t>(), stream,
-                    draft.topk_scratch.ptr(), presence_mask, params.presence_penalty,
-                    i > 0 ? draft.chain_tokens.ptr<int32_t>() : nullptr, i, dev_map,
-                    repeat_hist_len > 0 ? draft.repeat_hist.ptr<int32_t>() : nullptr,
-                    repeat_hist_len, repeat_win, params.repeat_penalty);
+        }
+        spec_arena.reset(mark);
+
+        if (ready) {
+            auto* h_ctrl = draft.h_chain_ctrl ? draft.h_chain_ctrl : &stack_ctrl;
+            h_ctrl->anchor = anchor;
+            h_ctrl->start_pos = start_pos;
+            h_ctrl->limit = limit;
+            h_ctrl->step = 0;
+            h_ctrl->executed = 0;
+            h_ctrl->spec_p_min = spec_p_min;
+            h_ctrl->eff_temp = eff_temp;
+            h_ctrl->top_p = params.top_p;
+            h_ctrl->min_p = params.min_p;
+            h_ctrl->pad = 0;
+            for (int i = 0; i < limit; ++i) h_ctrl->seeds[i] = step_seeds[static_cast<size_t>(i)];
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                ctrl_dev, h_ctrl, sizeof(cuda_ops::MtpChainControl), cudaMemcpyHostToDevice, stream));
+            entry.graph.launch(stream);
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
+                &h_ctrl->executed,
+                reinterpret_cast<const uint8_t*>(ctrl_dev) + offsetof(cuda_ops::MtpChainControl, executed),
+                sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            used_while_graph = true;
+        }
+    }
+#endif
+
+    if (!used_while_graph) {
+        std::array<int32_t, 3> stack_args0{anchor, start_pos, start_pos + 1};
+        std::array<int32_t, MtpDraft::kMaxChain * 2> stack_step_pos{};
+        for (int i = 0; i < limit; ++i) {
+            if (i == 0) {
+                int32_t* src = draft.h_args0 ? draft.h_args0 : stack_args0.data();
+                src[0] = anchor;
+                src[1] = start_pos;
+                src[2] = start_pos + 1;
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev, src, 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            } else {
+                int32_t* src = draft.h_step_pos ? (draft.h_step_pos + i * 2) : (stack_step_pos.data() + i * 2);
+                src[0] = start_pos + i;
+                src[1] = start_pos + i + 1;
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(dev + 1, src, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
             }
-            const size_t off = static_cast<size_t>(i) * static_cast<size_t>(k);
-            cuda_ops::sample_from_topk_f32(
-                draft.step_vals.ptr<float>(), draft.step_ids.ptr<int32_t>(), k,
-                eff_temp, params.top_p, params.min_p, step_seeds[static_cast<size_t>(i)],
-                draft.chain_probs.ptr<float>() + off,
-                draft.chain_tokens.ptr<int32_t>() + i,
-                dev,
-                draft.chain_confs.ptr<float>() + i,
-                stream);
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft.chain_vals.ptr<float>() + off, draft.step_vals.ptr<float>(),
-                                                static_cast<size_t>(k) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft.chain_ids.ptr<int32_t>() + off, draft.step_ids.ptr<int32_t>(),
-                                                static_cast<size_t>(k) * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
+            const int in_graph_topk = (stochastic && !has_penalty) ? k : 0;
+            const bool used_graph = mtp_step(ctx, draft, start_pos + i, anchor, i != 0, fused, verify,
+                                             stochastic, /*token_on_device=*/true, /*map_output=*/!stochastic,
+                                             in_graph_topk);
+            if (used_graph) ++out.graph_steps;
+            ++out.steps_executed;
+
+            if (!stochastic) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft.chain_tokens.ptr<int32_t>() + i, dev, sizeof(int32_t),
+                                                    cudaMemcpyDeviceToDevice, stream));
+                if (draft.probability.data) {
+                    FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft.chain_confs.ptr<float>() + i, draft.probability.ptr<float>(),
+                                                        sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                }
+            } else {
+                if (has_penalty) {
+                    cuda_ops::topk_batch_f32(
+                        work_.logits.ptr<float>(), 1, dvocab, k,
+                        draft.step_vals.ptr<float>(), draft.step_ids.ptr<int32_t>(), stream,
+                        draft.topk_scratch.ptr(), presence_mask, params.presence_penalty,
+                        i > 0 ? draft.chain_tokens.ptr<int32_t>() : nullptr, i, dev_map,
+                        repeat_hist_len > 0 ? draft.repeat_hist.ptr<int32_t>() : nullptr,
+                        repeat_hist_len, repeat_win, params.repeat_penalty);
+                }
+                const size_t off = static_cast<size_t>(i) * static_cast<size_t>(k);
+                cuda_ops::sample_from_topk_f32(
+                    draft.step_vals.ptr<float>(), draft.step_ids.ptr<int32_t>(), k,
+                    eff_temp, params.top_p, params.min_p, step_seeds[static_cast<size_t>(i)],
+                    draft.chain_probs.ptr<float>() + off,
+                    draft.chain_tokens.ptr<int32_t>() + i,
+                    dev,
+                    draft.chain_confs.ptr<float>() + i,
+                    stream);
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft.chain_vals.ptr<float>() + off, draft.step_vals.ptr<float>(),
+                                                    static_cast<size_t>(k) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(draft.chain_ids.ptr<int32_t>() + off, draft.step_ids.ptr<int32_t>(),
+                                                    static_cast<size_t>(k) * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
+            }
         }
     }
 
@@ -984,16 +1180,24 @@ CudaExecutor::MtpChainResult CudaExecutor::mtp_draft_chain(
                                             cudaMemcpyDeviceToHost, stream));
     }
     ctx.synchronize();
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    if (used_while_graph) {
+        const auto* h_ctrl = draft.h_chain_ctrl ? draft.h_chain_ctrl : &stack_ctrl;
+        executed_limit = std::clamp(h_ctrl->executed, 0, limit);
+        out.steps_executed = executed_limit;
+        out.graph_steps = executed_limit;
+    }
+#endif
 
-    out.tokens.reserve(static_cast<size_t>(limit));
-    out.confidences.reserve(static_cast<size_t>(limit));
+    out.tokens.reserve(static_cast<size_t>(executed_limit));
+    out.confidences.reserve(static_cast<size_t>(executed_limit));
     if (stochastic) {
         out.topk_k = k;
-        out.distributions.reserve(static_cast<size_t>(limit));
-        out.topk_vals.reserve(total_k);
-        out.topk_ids.reserve(total_k);
+        out.distributions.reserve(static_cast<size_t>(executed_limit));
+        out.topk_vals.reserve(static_cast<size_t>(executed_limit) * static_cast<size_t>(k));
+        out.topk_ids.reserve(static_cast<size_t>(executed_limit) * static_cast<size_t>(k));
     }
-    for (int i = 0; i < limit; ++i) {
+    for (int i = 0; i < executed_limit; ++i) {
         const int32_t tok = h_toks[i];
         if (tok < 0 || tok >= vocab) throw std::runtime_error("MTP draft found no selectable logits");
         const float conf = read_confs ? h_cfs[i] : 1.0f;

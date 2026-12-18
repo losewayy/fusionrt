@@ -97,6 +97,39 @@ void sample_from_topk_f32(const float* in_vals, const int32_t* in_ids, int k,
                           float* out_probs, int32_t* out_token, int32_t* out_next_arg,
                           float* out_conf, cudaStream_t stream);
 
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+// Device control block for CUDA 12.4+ Conditional WHILE Graph native MTP drafting.
+struct MtpChainControl {
+    int32_t anchor;
+    int32_t start_pos;
+    int32_t limit;
+    int32_t step;
+    int32_t executed;
+    float spec_p_min;
+    float eff_temp;
+    float top_p;
+    float min_p;
+    uint32_t pad;
+    uint64_t seeds[8];
+};
+
+void mtp_chain_while_init(cudaGraphConditionalHandle handle, MtpChainControl* ctrl,
+                          int32_t* dev_args, const float* mtp_seed_src, float* draft_seed_dst,
+                          int seed_cols, cudaStream_t stream);
+
+void mtp_chain_while_advance_greedy(cudaGraphConditionalHandle handle, MtpChainControl* ctrl,
+                                    int32_t* dev_args, const float* draft_prob,
+                                    const float* draft_hidden, float* draft_seed, int seed_cols,
+                                    int32_t* chain_tokens, float* chain_confs, cudaStream_t stream);
+
+void mtp_chain_while_sample_and_advance_stoch(
+    cudaGraphConditionalHandle handle, MtpChainControl* ctrl, int32_t* dev_args,
+    const float* step_vals, const int32_t* step_ids, int k,
+    const float* draft_hidden, float* draft_seed, int seed_cols,
+    float* chain_probs, float* chain_vals, int32_t* chain_ids,
+    int32_t* chain_tokens, float* chain_confs, cudaStream_t stream);
+#endif
+
 void blockwise_hadamard_f32(const float* x, const int8_t* signs, float* out, int rows, int cols,
                             int block, cudaStream_t stream, bool inverse = false,
                             int head_dim = 0, int key_heads = 0);

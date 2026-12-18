@@ -1101,6 +1101,73 @@ void CudaGraphExec::capture(cudaStream_t stream, const std::function<void()>& fn
     std::swap(exec_, next.exec_);
 }
 
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+void CudaGraphExec::capture_while(cudaStream_t stream,
+                                  const std::function<void(cudaGraphConditionalHandle)>& init_fn,
+                                  const std::function<void(cudaGraphConditionalHandle)>& body_fn) {
+    const auto context = stream_context(stream);
+    if (context_ && context_ != context) throw std::invalid_argument("CUDA graph belongs to a different context");
+    const CudaDeviceGuard device(context);
+    CudaGraphExec next;
+    next.context_ = context;
+    const std::lock_guard capture_guard(cuda_graph_submission_mutex());
+    const auto end_capture = [stream](cudaGraph_t* graph) {
+        const auto status = cudaStreamEndCapture(stream, graph);
+        if (status == cudaErrorStreamCaptureInvalidated && cudaPeekAtLastError() == status)
+            (void)cudaGetLastError();
+        return status;
+    };
+
+    FUSIONRT_CUDA_CHECK(cudaGraphCreate(&next.graph_, 0));
+    cudaGraphConditionalHandle handle{};
+    FUSIONRT_CUDA_CHECK(cudaGraphConditionalHandleCreate(&handle, next.graph_, 0u, cudaGraphCondAssignDefault));
+
+    // Capture init graph and attach as predecessor of the WHILE conditional node.
+    cudaGraph_t init_graph = nullptr;
+    FUSIONRT_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    try {
+        init_fn(handle);
+    } catch (...) {
+        cudaGraph_t aborted = nullptr;
+        (void)end_capture(&aborted);
+        if (aborted) cudaGraphDestroy(aborted);
+        throw;
+    }
+    FUSIONRT_CUDA_CHECK(end_capture(&init_graph));
+    cudaGraphNode_t init_node = nullptr;
+    const cudaError_t add_init_err = cudaGraphAddChildGraphNode(&init_node, next.graph_, nullptr, 0, init_graph);
+    cudaGraphDestroy(init_graph);
+    FUSIONRT_CUDA_CHECK(add_init_err);
+
+    // Add WHILE conditional node dependent on init_node, then capture body directly into its embedded graph.
+    cudaGraphNodeParams cond_params{};
+    cond_params.type = cudaGraphNodeTypeConditional;
+    cond_params.conditional.handle = handle;
+    cond_params.conditional.type = cudaGraphCondTypeWhile;
+    cond_params.conditional.size = 1;
+    cudaGraphNode_t while_node = nullptr;
+    FUSIONRT_CUDA_CHECK(cudaGraphAddNode(&while_node, next.graph_, &init_node, nullptr, 1, &cond_params));
+    cudaGraph_t body_graph = cond_params.conditional.phGraph_out[0];
+
+    FUSIONRT_CUDA_CHECK(cudaStreamBeginCaptureToGraph(
+        stream, body_graph, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+    try {
+        body_fn(handle);
+    } catch (...) {
+        cudaGraph_t aborted = nullptr;
+        (void)end_capture(&aborted);
+        throw;
+    }
+    cudaGraph_t captured_body = nullptr;
+    FUSIONRT_CUDA_CHECK(end_capture(&captured_body));
+
+    FUSIONRT_CUDA_CHECK(instantiate_(&next.exec_, next.graph_));
+    std::swap(context_, next.context_);
+    std::swap(graph_, next.graph_);
+    std::swap(exec_, next.exec_);
+}
+#endif
+
 void CudaGraphExec::launch(cudaStream_t stream) {
     if (!exec_) throw std::runtime_error("CudaGraphExec::launch called before capture");
     if (stream_context(stream) != context_) throw std::invalid_argument("CUDA graph belongs to a different context");

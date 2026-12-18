@@ -215,6 +215,11 @@ public:
     CudaGraphExec& operator=(const CudaGraphExec&) = delete;
 
     void capture(cudaStream_t stream, const std::function<void()>& fn);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    void capture_while(cudaStream_t stream,
+                       const std::function<void(cudaGraphConditionalHandle)>& init_fn,
+                       const std::function<void(cudaGraphConditionalHandle)>& body_fn);
+#endif
     void launch(cudaStream_t stream);
     void reset();
     bool valid() const { return exec_ != nullptr; }
