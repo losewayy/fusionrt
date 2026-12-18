@@ -46,10 +46,17 @@ class ModelConfig:
     description: str
 
 
+_MODELS_DIR = Path(os.environ.get("FUSIONRT_MODELS_DIR", "models"))
+_DFLASH2_DIR = os.environ.get(
+    "FUSIONRT_DFLASH2_DIR",
+    str(_MODELS_DIR / "RadixArk-Qwen4-35B-A3B-Dflash2"),
+)
+
+
 BUILTIN_CONFIGS: dict[str, ModelConfig] = {
     "bonsai_mtp": ModelConfig(
         name="bonsai_mtp",
-        model_path=r"D:\Models\Ternary-Bonsai-2.5-27B\Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+        model_path=str(_MODELS_DIR / "Ternary-Bonsai-2.5-27B" / "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf"),
         serve_args=(
             "--no-mmproj",
             "--max-seq", "16384",
@@ -71,7 +78,7 @@ BUILTIN_CONFIGS: dict[str, ModelConfig] = {
     ),
     "qwen38_fastmtp": ModelConfig(
         name="qwen38_fastmtp",
-        model_path=r"D:\Models\Qwen3.8-27B-CRACK-IQ2_M\Qwen3.8-27B-CRACK-IQ2_M.gguf",
+        model_path=str(_MODELS_DIR / "Qwen3.8-27B-CRACK-IQ2_M" / "Qwen3.8-27B-CRACK-IQ2_M.gguf"),
         serve_args=(
             "--no-mmproj",
             "--max-seq", "8192",
@@ -79,7 +86,7 @@ BUILTIN_CONFIGS: dict[str, ModelConfig] = {
             "--kv-dtype", "q8_0",
             "--graph",
             "--mtp-model",
-            r"D:\Models\Qwen3.8-27B-FastMTP\Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-FastMTP-32K.gguf",
+            str(_MODELS_DIR / "Qwen3.8-27B-FastMTP" / "Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-FastMTP-32K.gguf"),
             "--draft-tokens", "auto",
         ),
         ar_args=(
@@ -94,7 +101,7 @@ BUILTIN_CONFIGS: dict[str, ModelConfig] = {
     ),
     "qwen4_dflash2": ModelConfig(
         name="qwen4_dflash2",
-        model_path=r"D:\Models\Qwen4-35B-A3B-NVFP4",
+        model_path=str(_MODELS_DIR / "Qwen4-35B-A3B-NVFP4"),
         serve_args=(
             "--no-mmproj",
             "--max-seq", "16384",
@@ -102,7 +109,7 @@ BUILTIN_CONFIGS: dict[str, ModelConfig] = {
             "--kv-dtype", "nvfp4",
             "--graph",
             "--dflash2",
-            r"C:\Projects\Experiments\_scratch\RadixArk-Qwen4-35B-A3B-Dflash2",
+            _DFLASH2_DIR,
         ),
         ar_args=(
             "--no-mmproj",

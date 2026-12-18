@@ -71,7 +71,7 @@ This document tracks the verified compatibility of model architectures, file for
 
 ---
 
-## Local Real-Checkpoint Validation Status (`D:\Models`)
+## Local Real-Checkpoint Validation Status
 
 To avoid overstating coverage, the table below records what was actually tested on each local checkpoint:
 
