@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../cuda_common.cuh"
+#include "fusionrt/cuda/matmul_kernels.h"
 #include "fusionrt/weight_codec.h"
 #include "iq_weight_pair.cuh"
 #include "ptq_decode_digits.cuh"

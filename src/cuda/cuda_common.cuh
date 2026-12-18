@@ -1,6 +1,8 @@
 #pragma once
 
-#include "fusionrt/cuda_kernels.h"
+#include "fusionrt/cuda_backend.h"
+#include "fusionrt/quant_basis.h"
+#include "fusionrt/tensor.h"
 #include "kv_turboquant.cuh"
 #include "kv_nvfp4.cuh"
 
@@ -10,6 +12,7 @@
 
 #include <cmath>
 #include <type_traits>
+#include <utility>
 
 namespace fusionrt::cuda_ops {
 

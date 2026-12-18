@@ -1,6 +1,6 @@
 #include "fusionrt/dit_ops.h"
 
-#include "fusionrt/cuda_kernels.h"
+#include "fusionrt/cuda/matmul_kernels.h"
 #include "fusionrt/weight_codec.h"
 #include "../epilogue/epilogue_common.cuh"
 

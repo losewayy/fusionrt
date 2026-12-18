@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../cuda_common.cuh"
+#include "fusionrt/cuda/matmul_kernels.h"
 #include "moe_grouped_mmq.cuh"
 #include "fusionrt/packed_weight_source.h"
 

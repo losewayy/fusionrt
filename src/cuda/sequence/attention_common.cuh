@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../cuda_common.cuh"
+#include "fusionrt/cuda/sequence_kernels.h"
 
 namespace fusionrt::cuda_ops {
 namespace {

@@ -1,6 +1,7 @@
 #include "gated_residual.h"
 #include "q8_1_store.cuh"
 #include "../cuda_common.cuh"
+#include "fusionrt/cuda/epilogue_kernels.h"
 
 #include <algorithm>
 #include <cmath>

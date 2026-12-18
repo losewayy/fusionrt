@@ -3,7 +3,7 @@
 #include "nvfp4_sm120.cuh"
 #include "../epilogue/epilogue_common.cuh"
 #include "../epilogue/q8_1_store.cuh"
-#include "fusionrt/cuda_kernels.h"
+#include "fusionrt/cuda/matmul_kernels.h"
 
 #include <algorithm>
 #include <array>

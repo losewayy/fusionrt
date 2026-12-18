@@ -1,4 +1,5 @@
 #include "../cuda_common.cuh"
+#include "fusionrt/cuda/sequence_kernels.h"
 #include "fusionrt/cuda_ext_kernels.h"
 #include "../../core/gdn_shape.h"
 #include "../epilogue/q8_1_store.cuh"

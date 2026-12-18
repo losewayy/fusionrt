@@ -1,4 +1,6 @@
 #include "epilogue_common.cuh"
+#include "fusionrt/cuda/epilogue_kernels.h"
+#include "fusionrt/cuda/matmul_kernels.h"
 #include "fusionrt/hadamard.h"
 
 namespace fusionrt::cuda_ops {

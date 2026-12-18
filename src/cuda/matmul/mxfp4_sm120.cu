@@ -1,4 +1,4 @@
-#include "fusionrt/cuda_kernels.h"
+#include "fusionrt/cuda/matmul_kernels.h"
 #include "fusionrt/weight_codec.h"
 #include "mxfp4_scale.h"
 #include "nvfp4_verify_tc.cuh"

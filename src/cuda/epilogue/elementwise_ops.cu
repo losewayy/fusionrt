@@ -1,6 +1,7 @@
 #include "epilogue_common.cuh"
 #include "elementwise_ops.h"
-#include "fusionrt/cuda_kernels.h"
+#include "fusionrt/cuda/epilogue_kernels.h"
+#include "fusionrt/cuda/sequence_kernels.h"
 
 #include <algorithm>
 #include <stdexcept>

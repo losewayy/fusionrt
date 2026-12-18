@@ -1,4 +1,5 @@
 #include "epilogue_common.cuh"
+#include "fusionrt/cuda/epilogue_kernels.h"
 #include "q8_1_store.cuh"
 #include "../matmul/packed_gemv_basis.cuh"
 #include "../matmul/weight_tiles.cuh"

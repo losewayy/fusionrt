@@ -1,5 +1,6 @@
 #include "block_diffusion.h"
 #include "../cuda_common.cuh"
+#include "fusionrt/cuda/sequence_kernels.h"
 #include "fusionrt/model_types.h"
 #include <algorithm>
 #include <stdexcept>
