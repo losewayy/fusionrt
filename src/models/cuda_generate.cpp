@@ -527,9 +527,11 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             draft_moe_step->finish(true);
             return replayed;
         };
-        std::vector<int32_t> input, row_ids, draft_history, verify_topk_ids;
-        std::vector<float> rows, verify_topk_vals, draft_confs;
+        std::vector<int32_t> input, row_ids, draft_history, verify_topk_ids, draft_topk_ids;
+        std::vector<float> rows, verify_topk_vals, draft_confs, draft_topk_vals;
+        int draft_topk_k = 0;
         std::vector<Sampler::Distribution> draft_probs;
+        DraftTemperatureAdapter draft_temp;
         const int mtp_stoch_k = (!greedy && stochastic && !json && repeat_gpu_ok &&
                                  options.sampling.top_k > 0 && options.sampling.top_k <= cuda_ops::kTopKMax)
             ? options.sampling.top_k : 0;
@@ -578,6 +580,10 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
             if (auto_mtp_depth) limit = depth_controller.choose_depth(limit);
             input.assign(1, tokens.back());
             draft_probs.clear();
+            draft_topk_vals.clear();
+            draft_topk_ids.clear();
+            draft_topk_k = 0;
+            const float cur_draft_temp_scale = stochastic ? draft_temp.scale() : 1.0f;
             std::chrono::steady_clock::time_point proposal_start{};
             bool pending_mtp_kv_written = false;
             bool round_used_hybrid_sam = false;
@@ -619,14 +625,23 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                         int32_t proposal = -1;
                         if (draft_gpu_topk) {
                             auto sample = draft->executor_->sample_topk_distribution_gpu(
-                                ctx, options.sampling, draft_rng, nullptr, presence_mask.device_ptr(), draft_history);
+                                ctx, options.sampling, draft_rng, nullptr, presence_mask.device_ptr(),
+                                draft_history, cur_draft_temp_scale);
                             draft_moe_step->finish(false);
                             proposal = sample.token;
                             draft_probs.push_back(std::move(sample.distribution));
+                            if (draft_topk_k == 0) draft_topk_k = static_cast<int>(sample.topk_vals.size());
+                            if (static_cast<int>(sample.topk_vals.size()) == draft_topk_k) {
+                                draft_topk_vals.insert(draft_topk_vals.end(), sample.topk_vals.begin(), sample.topk_vals.end());
+                                draft_topk_ids.insert(draft_topk_ids.end(), sample.topk_ids.begin(), sample.topk_ids.end());
+                            }
                         } else {
                             auto host = ctx.download(draft->executor_->logits());
                             draft_moe_step->finish(false);
-                            auto q = Sampler::distribution(host.data<float>(), cfg_.vocab_size, draft_history, options.sampling);
+                            SamplingParams eff_sp = options.sampling;
+                            if (stochastic && cur_draft_temp_scale > 0.0f && cur_draft_temp_scale != 1.0f)
+                                eff_sp.temperature = std::max(1e-4f, eff_sp.temperature * cur_draft_temp_scale);
+                            auto q = Sampler::distribution(host.data<float>(), cfg_.vocab_size, draft_history, eff_sp);
                             proposal = stochastic ? Sampler::draw(q, draft_rng) : q.front().second;
                             if (stochastic) {
                                 std::sort(q.begin(), q.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
@@ -664,7 +679,8 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                                                                  std::chrono::steady_clock::time_point{};
                         auto chain = executor_->mtp_draft_chain(
                             ctx, *mtp, *verify, start, input.back(), limit, use_fused, mtp_stochastic,
-                            options.spec_p_min, options.sampling, draft_rng, tokens, presence_mask.device_ptr());
+                            options.spec_p_min, options.sampling, draft_rng, tokens, presence_mask.device_ptr(),
+                            cur_draft_temp_scale);
                         mtp_stats.mtp_draft_graph_steps += chain.graph_steps;
                         if (chain.steps_executed > 0) {
                             pending_mtp_kv_written = true;
@@ -688,6 +704,9 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                                 draft_total_ms += total_ms;
                             }
                         }
+                        draft_topk_k = chain.topk_k;
+                        draft_topk_vals = std::move(chain.topk_vals);
+                        draft_topk_ids = std::move(chain.topk_ids);
                         for (size_t i = 0; i < chain.tokens.size(); ++i) {
                             input.push_back(chain.tokens[i]);
                             if (i < chain.distributions.size() && !chain.distributions[i].empty())
@@ -752,11 +771,21 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     }
                 }
                 if (!round_used_hybrid_sam) {
-                    auto path = provider->propose(ctx, input.front(), start, limit, options.sampling.temperature,
+                    const float df_temp = stochastic
+                        ? std::max(1e-4f, options.sampling.temperature * cur_draft_temp_scale)
+                        : options.sampling.temperature;
+                    std::span<const int32_t> df_repeat;
+                    if (stochastic && options.sampling.repeat_penalty > 1.0f && options.sampling.repeat_last_n > 0 && !tokens.empty()) {
+                        const size_t n_rep = std::min({tokens.size(), static_cast<size_t>(options.sampling.repeat_last_n),
+                                                       static_cast<size_t>(cuda_ops::kTopKMaxRepeatWindow)});
+                        df_repeat = std::span<const int32_t>(tokens).last(n_rep);
+                    }
+                    auto path = provider->propose(ctx, input.front(), start, limit, df_temp,
                                                   draft_rng, pending_fold ? &commit : nullptr,
                                                   options.sampling.top_k, options.sampling.top_p,
                                                   options.sampling.min_p, options.sampling.presence_penalty,
-                                                  presence_mask.device_ptr());
+                                                  presence_mask.device_ptr(),
+                                                  options.sampling.repeat_penalty, df_repeat);
                     const auto& hits = route_counters.counters;
                     const float hot = hits.total ? static_cast<float>(hits.vram) / static_cast<float>(hits.total) : 0.f;
                     path.resize(window.proposals(path, hot, stochastic));
@@ -764,7 +793,16 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                     for (auto& token : path) {
                         input.push_back(token.id);
                         if (window.enabled()) draft_confs.push_back(token.confidence);
-                        if (stochastic) draft_probs.push_back(std::move(token.probabilities));
+                        if (stochastic) {
+                            draft_probs.push_back(std::move(token.probabilities));
+                            if (!token.topk_vals.empty() && token.topk_vals.size() == token.topk_ids.size()) {
+                                if (draft_topk_k == 0) draft_topk_k = static_cast<int>(token.topk_vals.size());
+                                if (static_cast<int>(token.topk_vals.size()) == draft_topk_k) {
+                                    draft_topk_vals.insert(draft_topk_vals.end(), token.topk_vals.begin(), token.topk_vals.end());
+                                    draft_topk_ids.insert(draft_topk_ids.end(), token.topk_ids.begin(), token.topk_ids.end());
+                                }
+                            }
+                        }
                     }
                     if (profile_verify) {
                         ++draft_calls;
@@ -934,6 +972,22 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
                 const auto bv = verify_block_sample(
                     target_dists, draft_probs,
                     std::span<const int32_t>(input).subspan(1, static_cast<size_t>(proposed)), rng);
+                // Update counterfactual draft temperature adapter on verified positions (1-round lag -> unbiased).
+                const int verified_positions = std::min(proposed, bv.accepted + 1);
+                for (int i = 0; i < verified_positions; ++i) {
+                    std::span<const float> dscores;
+                    std::span<const int32_t> dids;
+                    if (draft_topk_k > 0) {
+                        const size_t off = static_cast<size_t>(i) * static_cast<size_t>(draft_topk_k);
+                        if (off + static_cast<size_t>(draft_topk_k) <= draft_topk_vals.size() &&
+                            off + static_cast<size_t>(draft_topk_k) <= draft_topk_ids.size()) {
+                            dscores = std::span<const float>(draft_topk_vals).subspan(off, static_cast<size_t>(draft_topk_k));
+                            dids = std::span<const int32_t>(draft_topk_ids).subspan(off, static_cast<size_t>(draft_topk_k));
+                        }
+                    }
+                    draft_temp.observe(target_dists[static_cast<size_t>(i)], draft_probs[static_cast<size_t>(i)],
+                                       options.sampling, dscores, dids);
+                }
                 for (int i = 0; i < bv.accepted; ++i) {
                     if (cancelled()) break;
                     const int32_t tok = input[static_cast<size_t>(i) + 1];
@@ -1108,7 +1162,12 @@ std::vector<int32_t> FusionModel::generate_cuda(CudaContext& ctx, const std::vec
         if (profile_verify) {
             const char* tag = provider ? "DFlash 2" : "MTP";
             if (draft_calls) std::clog << tag << " draft calls=" << draft_calls
-                << " mean_ms=" << draft_total_ms / draft_calls << '\n';
+                << " mean_ms=" << draft_total_ms / draft_calls
+                << (stochastic && draft_temp.observations() > 0
+                    ? (" draft_temp_scale=" + std::to_string(draft_temp.scale()) +
+                       " overlap=" + std::to_string(draft_temp.expected_overlap()))
+                    : std::string())
+                << '\n';
             for (size_t m = 1; m < verify_calls.size(); ++m) {
                 if (verify_calls[m]) std::clog << tag << " verify M=" << m << " calls=" << verify_calls[m]
                     << " mean_ms=" << verify_ms[m] / verify_calls[m] << '\n';

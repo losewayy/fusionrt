@@ -8,8 +8,195 @@
 #include <limits>
 
 #include "sam_draft.h"
+#include "fusionrt/sampler.h"
+#include <span>
+#include <vector>
 
 namespace fusionrt {
+
+// Exact lossless single-token speculative acceptance probability sum_x min(P(x), Q(x)).
+// Precondition: `draft` is sorted ascending by token ID (second).
+inline double distribution_overlap(const Sampler::Distribution& target,
+                                   const Sampler::Distribution& draft) {
+    if (target.empty() || draft.empty()) return 0.0;
+    double overlap = 0.0;
+    for (const auto& [pw, id] : target) {
+        if (!(pw > 0.0)) continue;
+        const auto it = std::lower_bound(
+            draft.begin(), draft.end(), id,
+            [](const auto& entry, int32_t tok) { return entry.second < tok; });
+        if (it != draft.end() && it->second == id && it->first > 0.0) {
+            overlap += std::min(pw, it->first);
+        }
+    }
+    return std::clamp(overlap, 0.0, 1.0);
+}
+
+// Online counterfactual draft temperature adapter for lossless stochastic speculative decoding.
+// Evaluates exact overlap sum_x min(P(x), Q_tau(x)) across candidate temperature scales on
+// verified target positions (updated after verification -> 1-round lag -> zero bias to P).
+class DraftTemperatureAdapter {
+public:
+    static constexpr size_t kNumScales = 7;
+    static constexpr std::array<float, kNumScales> kScales = {
+        0.30f, 0.45f, 0.60f, 0.75f, 0.88f, 1.00f, 1.15f
+    };
+    static constexpr size_t kNeutralIndex = 5;  // 1.00f
+
+    void reset() {
+        mean_overlap_.fill(0.0);
+        observations_ = 0;
+        active_ = kNeutralIndex;
+        challenger_ = kNeutralIndex;
+    }
+
+    float scale() const { return kScales[active_]; }
+    size_t observations() const { return observations_; }
+    double expected_overlap() const { return observations_ > 0 ? mean_overlap_[active_] : 0.0; }
+
+    // Observe a verified position using exact pre-softmax top-k draft logits when available,
+    // or rescaled post-chain draft probabilities otherwise. Returns realized overlap sum min(P, Q_active).
+    double observe(const Sampler::Distribution& target,
+                   const Sampler::Distribution& active_draft,
+                   const SamplingParams& target_params,
+                   std::span<const float> draft_scores = {},
+                   std::span<const int32_t> draft_ids = {}) {
+        const double realized = distribution_overlap(target, active_draft);
+        if (target.empty() || !(target_params.temperature > 0.0f)) return realized;
+
+        const bool have_logits = !draft_scores.empty() && draft_scores.size() == draft_ids.size();
+        const float active_scale = kScales[active_];
+
+        auto target_prob = [&](int32_t id) -> double {
+            for (const auto& [pw, tid] : target) {
+                if (tid == id) return pw;
+            }
+            return 0.0;
+        };
+
+        std::array<double, kNumScales> step_overlap{};
+        if (have_logits) {
+            const size_t k = std::min(draft_scores.size(), size_t{256});
+            std::array<std::pair<double, int32_t>, 256> cand{};
+            size_t valid = 0;
+            for (size_t i = 0; i < k; ++i) {
+                const int32_t id = draft_ids[i];
+                const float sc = draft_scores[i];
+                if (id >= 0 && std::isfinite(sc)) {
+                    cand[valid++] = {static_cast<double>(sc), id};
+                }
+            }
+            if (valid == 0) return realized;
+            std::sort(cand.begin(), cand.begin() + valid,
+                      [](const auto& a, const auto& b) {
+                          return a.first != b.first ? a.first > b.first : a.second < b.second;
+                      });
+            if (target_params.top_k > 0)
+                valid = std::min(valid, static_cast<size_t>(target_params.top_k));
+            const double best = cand[0].first;
+            std::array<double, 256> w{};
+            for (size_t s = 0; s < kNumScales; ++s) {
+                const double eff_t = std::max(1e-4, static_cast<double>(target_params.temperature) * kScales[s]);
+                const double inv_t = 1.0 / eff_t;
+                double mass = 0.0;
+                for (size_t i = 0; i < valid; ++i) {
+                    w[i] = (cand[i].first == best) ? 1.0 : std::exp((cand[i].first - best) * inv_t);
+                    mass += w[i];
+                }
+                const double cutoff = mass * static_cast<double>(target_params.top_p);
+                size_t kept = 0;
+                double retained = 0.0;
+                do {
+                    retained += w[kept++];
+                } while (kept < valid && retained < cutoff && w[kept] >= static_cast<double>(target_params.min_p));
+                double ov = 0.0;
+                if (retained > 0.0) {
+                    const double inv_r = 1.0 / retained;
+                    for (size_t i = 0; i < kept; ++i) {
+                        const double p = target_prob(cand[i].second);
+                        if (p > 0.0) ov += std::min(p, w[i] * inv_r);
+                    }
+                }
+                step_overlap[s] = std::clamp(ov, 0.0, 1.0);
+            }
+        } else {
+            if (active_draft.empty()) return realized;
+            const size_t n = std::min(active_draft.size(), size_t{256});
+            std::array<std::pair<double, int32_t>, 256> sorted{};
+            size_t valid = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (active_draft[i].first > 0.0) sorted[valid++] = active_draft[i];
+            }
+            if (valid == 0) return realized;
+            std::sort(sorted.begin(), sorted.begin() + valid,
+                      [](const auto& a, const auto& b) {
+                          return a.first != b.first ? a.first > b.first : a.second < b.second;
+                      });
+            const double q0 = sorted[0].first;
+            std::array<double, 256> w{};
+            for (size_t s = 0; s < kNumScales; ++s) {
+                if (s == active_) {
+                    step_overlap[s] = realized;
+                    continue;
+                }
+                const double beta = static_cast<double>(active_scale) / static_cast<double>(kScales[s]);
+                double mass = 0.0;
+                for (size_t i = 0; i < valid; ++i) {
+                    w[i] = std::pow(sorted[i].first / q0, beta);
+                    mass += w[i];
+                }
+                const double cutoff = mass * static_cast<double>(target_params.top_p);
+                size_t kept = 0;
+                double retained = 0.0;
+                do {
+                    retained += w[kept++];
+                } while (kept < valid && retained < cutoff && w[kept] >= static_cast<double>(target_params.min_p));
+                double ov = 0.0;
+                if (retained > 0.0) {
+                    const double inv_r = 1.0 / retained;
+                    for (size_t i = 0; i < kept; ++i) {
+                        const double p = target_prob(sorted[i].second);
+                        if (p > 0.0) ov += std::min(p, w[i] * inv_r);
+                    }
+                }
+                step_overlap[s] = std::clamp(ov, 0.0, 1.0);
+            }
+        }
+
+        ++observations_;
+        const double alpha = observations_ <= 12 ? (1.0 / static_cast<double>(observations_)) : 0.08;
+        for (size_t s = 0; s < kNumScales; ++s) {
+            mean_overlap_[s] = observations_ == 1 ? step_overlap[s]
+                                                  : std::lerp(mean_overlap_[s], step_overlap[s], alpha);
+        }
+        if (observations_ >= 3) {
+            size_t best_s = active_;
+            double best_v = mean_overlap_[active_];
+            for (size_t s = 0; s < kNumScales; ++s) {
+                if (mean_overlap_[s] > best_v) {
+                    best_v = mean_overlap_[s];
+                    best_s = s;
+                }
+            }
+            if (best_s != active_ && best_v > mean_overlap_[active_] + 0.004) {
+                if (challenger_ == best_s) {
+                    active_ = best_s;
+                } else {
+                    challenger_ = best_s;
+                }
+            } else {
+                challenger_ = active_;
+            }
+        }
+        return realized;
+    }
+
+private:
+    std::array<double, kNumScales> mean_overlap_{};
+    size_t observations_ = 0;
+    size_t active_ = kNeutralIndex;
+    size_t challenger_ = kNeutralIndex;
+};
 
 inline bool prefix_restore_worthwhile(double restore_ms, double recompute_ms) {
     return restore_ms >= 0 && std::isfinite(recompute_ms) && restore_ms < recompute_ms;

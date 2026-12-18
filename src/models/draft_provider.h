@@ -20,7 +20,10 @@ struct DraftToken {
     int32_t id;
     // Actual conditional proposal probabilities, sorted by token ID for verification.
     Sampler::Distribution probabilities;
-    float confidence = 1.f;  // Shortlist posterior, not the greedy sampling probability.
+    float confidence = 1.f;  // Shortlist posterior (unscaled T=1), not the greedy sampling probability.
+    // Optional pre-softmax top-k candidate scores/ids for online draft temperature calibration.
+    std::vector<float> topk_vals;
+    std::vector<int32_t> topk_ids;
 };
 
 struct DraftObservation {
@@ -52,7 +55,9 @@ public:
                                            const DraftCommit* pending = nullptr,
                                            int top_k = 0, float top_p = 1.0f,
                                            float min_p = 0.0f, float presence_penalty = 0.0f,
-                                           const uint8_t* presence_mask = nullptr) = 0;
+                                           const uint8_t* presence_mask = nullptr,
+                                           float repeat_penalty = 1.0f,
+                                           std::span<const int32_t> repeat_history = {}) = 0;
 };
 
 }  // namespace fusionrt

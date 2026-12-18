@@ -9,6 +9,7 @@
 #include "fusionrt/cuda_host_memory.h"
 #include "fusionrt/cuda_pdl.cuh"
 #include "../cuda/sequence/dflash2_kernels.cuh"
+#include "../cuda/sequence/dflash2_path_ext.h"
 #include "../cuda/sequence/dynamic_grouped_conv.h"
 
 #include <algorithm>
@@ -99,6 +100,8 @@ size_t device_storage_bytes(const DFlash2Weights& weights) {
     bytes += reserve(10 * sizeof(int32_t));                                                 // d_meta_
     bytes += reserve(static_cast<size_t>(d1) * sizeof(cuda_ops::DFlash2Pick));               // d_picks_
     bytes += reserve(static_cast<size_t>(d1) * g.selector_top_k * sizeof(float));            // d_probs_
+    bytes += reserve(static_cast<size_t>(d1) * g.selector_top_k * sizeof(float));            // d_scores_
+    bytes += reserve(static_cast<size_t>(cuda_ops::kTopKMaxRepeatWindow) * sizeof(int32_t)); // d_repeat_
     bytes += 4 * reserve(static_cast<size_t>(rows) * g.hidden * sizeof(float));             // x, norm, conv, out
     bytes += reserve(static_cast<size_t>(rows) * conv_w * sizeof(float));                   // delta
     bytes += reserve(static_cast<size_t>(rows) * g.hidden * sizeof(float));                 // q
@@ -131,7 +134,8 @@ public:
     std::vector<DraftToken> propose(CudaContext&, int32_t anchor, int position,
                                   int limit, float temperature, std::mt19937_64&, const DraftCommit*,
                                   int top_k, float top_p, float min_p, float presence_penalty,
-                                  const uint8_t* presence_mask) override;
+                                  const uint8_t* presence_mask,
+                                  float repeat_penalty, std::span<const int32_t> repeat_history) override;
 
 private:
     void release_prefill_observed() noexcept {
@@ -153,7 +157,7 @@ private:
                               const Tensor& delta, Tensor& residual) const;
     void emit_propose_body(CudaContext& ctx, int limit, bool embed_anchor_on_gpu,
                            bool gpu_select, bool stochastic_gpu, bool use_shortlist, Tensor& logits,
-                           const uint8_t* presence_mask) const;
+                           const uint8_t* presence_mask, float repeat_penalty) const;
     void note_shortlist_tokens(std::span<const int32_t> tokens);
     void flush_shortlist_updates(cudaStream_t stream);
 
@@ -168,13 +172,15 @@ private:
 
     // Ring-native + CUDA Graph persistent state
     int ring_cap_ = 0;
-    Tensor mask_embed_, d_meta_, d_picks_, d_probs_;
+    Tensor mask_embed_, d_meta_, d_picks_, d_probs_, d_scores_, d_repeat_;
     Tensor d_x_, d_norm_, d_conv_, d_delta_, d_q_, d_k_, d_v_, d_out_, d_gate_, d_up_;
     Tensor d_attn_part_, d_projected_, d_top_ids_, d_top_vals_, d_topk_part_vals_, d_topk_part_ids_;
     int32_t* h_meta_ = nullptr;
     cuda_ops::DFlash2Pick* h_picks_ = nullptr;
     float* h_probs_ = nullptr;
+    float* h_scores_ = nullptr;
     int32_t* h_top_ids_ = nullptr;
+    int32_t* h_repeat_ = nullptr;
     Tensor d_shortlist_ids_;
     int32_t* h_shortlist_ = nullptr;
     std::vector<uint8_t> shortlist_in_set_;
@@ -195,6 +201,7 @@ private:
     bool graph_shortlist_ = false;
     bool graph_stochastic_ = false;
     const uint8_t* graph_presence_mask_ = nullptr;
+    float graph_repeat_penalty_ = 1.0f;
 
     int frontier_ = 0;
     int ring_start_ = 0;
@@ -254,6 +261,8 @@ CudaDFlash2::CudaDFlash2(CudaContext& ctx, DFlash2Weights weights, const CudaMod
     static_assert(sizeof(cuda_ops::DFlash2Pick) == 2 * sizeof(int32_t));
     d_picks_ = arena_.alloc_tensor({d1, 2}, DType::I32);
     d_probs_ = arena_.alloc_tensor({d1, g().selector_top_k}, DType::F32);
+    d_scores_ = arena_.alloc_tensor({d1, g().selector_top_k}, DType::F32);
+    d_repeat_ = arena_.alloc_tensor({cuda_ops::kTopKMaxRepeatWindow}, DType::I32);
     d_x_ = arena_.alloc_tensor({rows, g().hidden}, DType::F32);
     d_norm_ = arena_.alloc_tensor({rows, g().hidden}, DType::F32);
     d_conv_ = arena_.alloc_tensor({rows, g().hidden}, DType::F32);
@@ -298,18 +307,23 @@ CudaDFlash2::CudaDFlash2(CudaContext& ctx, DFlash2Weights weights, const CudaMod
         }
     }
 
-    // One pinned page for both directions (meta, picks, and stochastic top-k probs/ids).
+    // One pinned page for both directions (meta, picks, repeat window, and stochastic top-k probs/scores/ids).
     void* staging = nullptr;
     constexpr size_t meta_bytes = 10 * sizeof(int32_t);
     const size_t picks_bytes = d_picks_.nbytes();
     const size_t probs_bytes = d_probs_.nbytes();
+    const size_t scores_bytes = d_scores_.nbytes();
     const size_t ids_bytes = d_top_ids_.nbytes();
-    if (cuda_host_alloc(&staging, meta_bytes + picks_bytes + probs_bytes + ids_bytes, cudaHostAllocDefault) == cudaSuccess) {
+    const size_t repeat_bytes = d_repeat_.nbytes();
+    if (cuda_host_alloc(&staging, meta_bytes + picks_bytes + probs_bytes + scores_bytes + ids_bytes + repeat_bytes,
+                        cudaHostAllocDefault) == cudaSuccess) {
         auto* base = static_cast<uint8_t*>(staging);
         h_meta_ = reinterpret_cast<int32_t*>(base);
         h_picks_ = reinterpret_cast<cuda_ops::DFlash2Pick*>(base + meta_bytes);
         h_probs_ = reinterpret_cast<float*>(base + meta_bytes + picks_bytes);
-        h_top_ids_ = reinterpret_cast<int32_t*>(base + meta_bytes + picks_bytes + probs_bytes);
+        h_scores_ = reinterpret_cast<float*>(base + meta_bytes + picks_bytes + probs_bytes);
+        h_top_ids_ = reinterpret_cast<int32_t*>(base + meta_bytes + picks_bytes + probs_bytes + scores_bytes);
+        h_repeat_ = reinterpret_cast<int32_t*>(base + meta_bytes + picks_bytes + probs_bytes + scores_bytes + ids_bytes);
     } else {
         (void)cudaGetLastError();
     }
@@ -597,7 +611,7 @@ void CudaDFlash2::finish_proposal_conv(CudaContext& ctx, const DraftProjection& 
 
 void CudaDFlash2::emit_propose_body(CudaContext& ctx, int limit, bool embed_anchor_on_gpu,
                                     bool gpu_select, bool stochastic_gpu, bool use_shortlist, Tensor& logits,
-                                    const uint8_t* presence_mask) const {
+                                    const uint8_t* presence_mask, float repeat_penalty) const {
     const auto stream = ctx.stream();
     const int rows = g().width, hidden = g().hidden, kv = kv_width();
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(g().head_dim));
@@ -678,12 +692,18 @@ void CudaDFlash2::emit_propose_body(CudaContext& ctx, int limit, bool embed_anch
             d_topk_part_vals_.ptr<float>(), d_topk_part_ids_.ptr<int32_t>(), stream);
     }
     if (gpu_select) {
-        cuda_ops::dflash2_candidate_path_f32(
+        const bool use_repeat = stochastic_gpu && repeat_penalty > 1.0f && d_repeat_.data != nullptr;
+        cuda_ops::dflash2_candidate_path_scores_f32(
             d_top_ids_.ptr<int32_t>(), d_top_vals_.ptr<float>(), d_projected_.ptr<float>(),
             pred_dev_, succ_dev_, d_meta_.ptr<int32_t>(), limit, g().selector_top_k, g().selector_rank,
-            d_picks_.ptr<cuda_ops::DFlash2Pick>(), stochastic_gpu ? d_probs_.ptr<float>() : nullptr,
+            d_picks_.ptr<cuda_ops::DFlash2Pick>(),
+            stochastic_gpu ? d_probs_.ptr<float>() : nullptr,
+            stochastic_gpu ? d_scores_.ptr<float>() : nullptr,
             stream, use_shortlist ? shortlist_cache_ : cuda_ops::DFlash2ShortlistCache{},
-            stochastic_gpu ? presence_mask : nullptr);
+            stochastic_gpu ? presence_mask : nullptr,
+            use_repeat ? d_repeat_.ptr<int32_t>() : nullptr,
+            use_repeat ? cuda_ops::kTopKMaxRepeatWindow : 0,
+            use_repeat ? repeat_penalty : 1.0f);
         FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(
             h_picks_, d_picks_.ptr(), static_cast<size_t>(limit) * sizeof(cuda_ops::DFlash2Pick),
             cudaMemcpyDeviceToHost, stream));
@@ -691,6 +711,10 @@ void CudaDFlash2::emit_propose_body(CudaContext& ctx, int limit, bool embed_anch
             const size_t n_cand = static_cast<size_t>(limit) * static_cast<size_t>(g().selector_top_k);
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(h_probs_, d_probs_.ptr(), n_cand * sizeof(float),
                                                 cudaMemcpyDeviceToHost, stream));
+            if (h_scores_) {
+                FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(h_scores_, d_scores_.ptr(), n_cand * sizeof(float),
+                                                    cudaMemcpyDeviceToHost, stream));
+            }
             FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(h_top_ids_, d_top_ids_.ptr(), n_cand * sizeof(int32_t),
                                                 cudaMemcpyDeviceToHost, stream));
         }
@@ -700,7 +724,8 @@ void CudaDFlash2::emit_propose_body(CudaContext& ctx, int limit, bool embed_anch
 std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, int position, int limit,
                                            float temperature, std::mt19937_64& rng, const DraftCommit* pending,
                                            int top_k, float top_p, float min_p, float presence_penalty,
-                                           const uint8_t* presence_mask) {
+                                           const uint8_t* presence_mask,
+                                           float repeat_penalty, std::span<const int32_t> repeat_history) {
     if (position != frontier_ || limit < 1 || limit >= g().width || anchor < 0 || anchor >= g().vocab)
         throw std::invalid_argument("Invalid DFlash 2 proposal frontier, width, or anchor");
     auto rewind = ctx.scratch_arena().scoped_rewind();
@@ -760,6 +785,19 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
 
         // The graph and its scratch addresses do not depend on the target's
         // remaining output budget or adaptive verification bucket.
+        const float eff_repeat = (stochastic_gpu && repeat_penalty > 1.0f) ? repeat_penalty : 1.0f;
+        if (eff_repeat > 1.0f && d_repeat_.data && h_repeat_) {
+            const size_t n_copy = std::min(repeat_history.size(), static_cast<size_t>(cuda_ops::kTopKMaxRepeatWindow));
+            if (n_copy > 0) {
+                std::memcpy(h_repeat_, repeat_history.data() + (repeat_history.size() - n_copy),
+                            n_copy * sizeof(int32_t));
+            }
+            for (size_t i = n_copy; i < static_cast<size_t>(cuda_ops::kTopKMaxRepeatWindow); ++i) {
+                h_repeat_[i] = -1;
+            }
+            FUSIONRT_CUDA_CHECK(cudaMemcpyAsync(d_repeat_.ptr(), h_repeat_, d_repeat_.nbytes(),
+                                                cudaMemcpyHostToDevice, stream));
+        }
         const int capacity = proposal_capacity();
         auto logits = cuda_scratch(ctx, {capacity, use_shortlist ? shortlist_len_ : g().vocab});
         if (gpu_select && !graph_failed_) {
@@ -768,18 +806,20 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
                 graph_embed_on_gpu_ == embed_anchor_on_gpu &&
                 graph_shortlist_ == use_shortlist &&
                 graph_stochastic_ == stochastic_gpu &&
-                graph_presence_mask_ == eff_mask;
+                graph_presence_mask_ == eff_mask &&
+                graph_repeat_penalty_ == eff_repeat;
             if (!key_match) {
                 propose_graph_.reset();
                 try {
                     propose_graph_.capture(stream, [&]() {
-                        emit_propose_body(ctx, capacity, embed_anchor_on_gpu, true, stochastic_gpu, use_shortlist, logits, eff_mask);
+                        emit_propose_body(ctx, capacity, embed_anchor_on_gpu, true, stochastic_gpu, use_shortlist, logits, eff_mask, eff_repeat);
                     });
                     graph_logits_ = logits.ptr();
                     graph_embed_on_gpu_ = embed_anchor_on_gpu;
                     graph_shortlist_ = use_shortlist;
                     graph_stochastic_ = stochastic_gpu;
                     graph_presence_mask_ = eff_mask;
+                    graph_repeat_penalty_ = eff_repeat;
                 } catch (const std::exception& e) {
                     propose_graph_.reset();
                     graph_failed_ = true;
@@ -791,7 +831,7 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
         if (gpu_select && propose_graph_.valid()) {
             run_draft_graph(ctx, propose_graph_, observed_, observed_rows_ == 0 ? pending : nullptr);
         } else {
-            emit_propose_body(ctx, capacity, embed_anchor_on_gpu, gpu_select, stochastic_gpu, use_shortlist, logits, eff_mask);
+            emit_propose_body(ctx, capacity, embed_anchor_on_gpu, gpu_select, stochastic_gpu, use_shortlist, logits, eff_mask, eff_repeat);
             if (gpu_select) FUSIONRT_CUDA_CHECK(cudaStreamSynchronize(stream));
         }
         if (gpu_select) {
@@ -803,7 +843,7 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
                 if (id < 0 || id >= g().vocab)
                     throw std::runtime_error("DFlash 2 GPU path produced an invalid candidate ID");
                 if (!stochastic_gpu) {
-                    result.push_back({id, {{1.0, id}}, confidence});
+                    result.push_back({id, {{1.0, id}}, confidence, {}, {}});
                 } else {
                     Sampler::Distribution dist;
                     dist.reserve(static_cast<size_t>(sk));
@@ -813,7 +853,13 @@ std::vector<DraftToken> CudaDFlash2::propose(CudaContext& ctx, int32_t anchor, i
                         if (ri[k] >= 0 && rp[k] > 0.0f) dist.emplace_back(static_cast<double>(rp[k]), ri[k]);
                     }
                     std::sort(dist.begin(), dist.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
-                    result.push_back({id, std::move(dist), confidence});
+                    DraftToken tok{id, std::move(dist), confidence, {}, {}};
+                    if (h_scores_) {
+                        const float* rs = h_scores_ + static_cast<size_t>(i) * static_cast<size_t>(sk);
+                        tok.topk_vals.assign(rs, rs + sk);
+                        tok.topk_ids.assign(ri, ri + sk);
+                    }
+                    result.push_back(std::move(tok));
                 }
             }
             return result;

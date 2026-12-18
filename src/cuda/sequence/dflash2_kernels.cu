@@ -4,6 +4,7 @@
 //   src/kernels/cuda/gqa_attn.cu (ring-native Split-K window attention)
 
 #include "dflash2_kernels.cuh"
+#include "dflash2_path_ext.h"
 #include "fusionrt/cuda_backend.h"
 #include "fusionrt/cuda_pdl.cuh"
 
@@ -527,7 +528,11 @@ k_dflash2_candidate_path(
     DFlash2Pick* __restrict__ picks,
     float* __restrict__ out_probs,
     const int32_t* __restrict__ column,
-    const uint8_t* __restrict__ presence_mask) {
+    const uint8_t* __restrict__ presence_mask,
+    float* __restrict__ out_scores,
+    const int32_t* __restrict__ repeat_ids,
+    int repeat_hist_len,
+    float repeat_penalty) {
     pdl_wait();
     __shared__ float s_scores[64];
     __shared__ int32_t s_prev;
@@ -589,6 +594,20 @@ k_dflash2_candidate_path(
                         }
                         if (present) sc -= presence_penalty;
                     }
+                    if (cand >= 0 && repeat_penalty > 1.0f) {
+                        bool repeated = false;
+                        for (int r = 0; r < repeat_hist_len; ++r) {
+                            if (repeat_ids[r] == cand) { repeated = true; break; }
+                        }
+                        if (!repeated) {
+                            const int n_prev = p < 16 ? p : 16;
+                            for (int prev_p = 0; prev_p < n_prev; ++prev_p) {
+                                if (s_picked[prev_p] == cand) { repeated = true; break; }
+                            }
+                        }
+                        if (repeated) sc = sc < 0.0f ? (sc * repeat_penalty) : (sc / repeat_penalty);
+                    }
+                    if (out_scores) out_scores[static_cast<size_t>(p) * top_k + k] = sc;
                 }
                 s_scores[k] = sc;
             }
@@ -662,7 +681,15 @@ k_dflash2_candidate_path(
                     }
                 }
                 const int32_t picked = row_ids[ord[chosen_i]];
-                const float top1_conf = kept > 0 ? row_probs[ord[0]] : 1.0f;
+                // Keep confidence on an unscaled (T=1) scale so draft temperature
+                // shaping never biases AdaptiveDraft's confidence buckets.
+                float unscaled_mass = 0.0f;
+                for (int i = 0; i < active; ++i) {
+                    const int idx = ord[i];
+                    const float sc = s_scores[idx];
+                    if (row_ids[idx] >= 0 && isfinite(sc)) unscaled_mass += expf(sc - best_s);
+                }
+                const float top1_conf = unscaled_mass > 0.0f ? (1.0f / unscaled_mass) : 1.0f;
                 picks[p] = {picked, top1_conf};
                 if (p < 16) s_picked[p] = picked;
                 s_prev = picked;
@@ -770,12 +797,15 @@ void dflash2_refresh_shortlist(DFlash2ShortlistCache cache, const int32_t* ids,
     FUSIONRT_CUDA_CHECK(cudaGetLastError());
 }
 
-void dflash2_candidate_path_f32(
+void dflash2_candidate_path_scores_f32(
     const int32_t* top_ids, const float* top_vals, const float* projected,
     const uint16_t* pred_bf16, const uint16_t* succ_bf16,
     const int32_t* meta_dev, int limit, int top_k, int rank,
-    DFlash2Pick* picks, float* out_probs, cudaStream_t stream, DFlash2ShortlistCache cache,
-    const uint8_t* presence_mask) {
+    DFlash2Pick* picks, float* out_probs, float* out_scores,
+    cudaStream_t stream, DFlash2ShortlistCache cache,
+    const uint8_t* presence_mask,
+    const int32_t* repeat_ids, int repeat_hist_len,
+    float repeat_penalty) {
     if (limit <= 0 || top_k <= 0 || top_k > 64 || rank <= 0)
         throw std::invalid_argument("Invalid dflash2_candidate_path_f32 dimensions");
     const uint16_t* pred_ptr = cache.column ? static_cast<const uint16_t*>(cache.pred) : pred_bf16;
@@ -784,13 +814,26 @@ void dflash2_candidate_path_f32(
     if (out_probs) {
         launch_pdl(k_dflash2_candidate_path<true>, dim3(1), dim3(256), 0, stream,
                    top_ids, top_vals, projected, pred_ptr, succ_ptr,
-                   meta_dev, limit, top_k, rank, picks, out_probs, col_ptr, presence_mask);
+                   meta_dev, limit, top_k, rank, picks, out_probs, col_ptr, presence_mask,
+                   out_scores, repeat_ids, repeat_hist_len, repeat_penalty);
     } else {
         launch_pdl(k_dflash2_candidate_path<false>, dim3(1), dim3(256), 0, stream,
                    top_ids, top_vals, projected, pred_ptr, succ_ptr,
-                   meta_dev, limit, top_k, rank, picks, nullptr, col_ptr, nullptr);
+                   meta_dev, limit, top_k, rank, picks, nullptr, col_ptr, nullptr,
+                   nullptr, nullptr, 0, 1.0f);
     }
     FUSIONRT_CUDA_CHECK(cudaGetLastError());
+}
+
+void dflash2_candidate_path_f32(
+    const int32_t* top_ids, const float* top_vals, const float* projected,
+    const uint16_t* pred_bf16, const uint16_t* succ_bf16,
+    const int32_t* meta_dev, int limit, int top_k, int rank,
+    DFlash2Pick* picks, float* out_probs, cudaStream_t stream, DFlash2ShortlistCache cache,
+    const uint8_t* presence_mask) {
+    dflash2_candidate_path_scores_f32(top_ids, top_vals, projected, pred_bf16, succ_bf16,
+                                      meta_dev, limit, top_k, rank, picks, out_probs, nullptr,
+                                      stream, cache, presence_mask, nullptr, 0, 1.0f);
 }
 
 void dflash2_candidate_path_greedy_f32(

@@ -335,6 +335,40 @@ void test_device_profile_and_cost_model() {
     expensive.observe_acceptance(1, true);
     check(expensive.choose_depth(4) == 0, "MTP must price extra draft work before expanding");
 
+    // Verify DraftTemperatureAdapter counterfactual overlap maximization.
+    {
+        SamplingParams sp{};
+        sp.temperature = 1.0f;
+        sp.top_k = 4;
+        sp.top_p = 1.0f;
+        sp.min_p = 0.0f;
+        // Sharp target P vs flatter draft logits (needs sharpening, scale < 1.0).
+        const Sampler::Distribution target_sharp = {{0.85, 10}, {0.10, 20}, {0.03, 30}, {0.02, 40}};
+        const std::array<float, 4> flat_scores = {2.0f, 1.4f, 1.0f, 0.8f};
+        const std::array<int32_t, 4> ids = {10, 20, 30, 40};
+        Sampler::Distribution flat_q = Sampler::distribution_topk(flat_scores, ids, sp);
+        std::sort(flat_q.begin(), flat_q.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+        DraftTemperatureAdapter adapt;
+        check(adapt.scale() == 1.0f, "DraftTemperatureAdapter must start neutral at 1.0");
+        const double base_ov = distribution_overlap(target_sharp, flat_q);
+        for (int i = 0; i < 8; ++i) {
+            const double ov = adapt.observe(target_sharp, flat_q, sp, flat_scores, ids);
+            check(std::abs(ov - base_ov) < 1e-9, "observe must return realized overlap");
+        }
+        check(adapt.scale() < 0.7f, "Adapter must sharpen draft temperature when draft is flatter than target");
+        check(adapt.expected_overlap() > base_ov + 0.15, "Sharpened draft must strictly improve overlap");
+
+        // Rescaled-distribution fallback (no raw logits, e.g. DFlash 2) should also sharpen.
+        DraftTemperatureAdapter adapt_probs;
+        for (int i = 0; i < 8; ++i) adapt_probs.observe(target_sharp, flat_q, sp);
+        check(adapt_probs.scale() < 0.7f, "Probability-only adapter must also sharpen when draft is flatter");
+
+        // Already-matched target == draft should stay at neutral 1.0.
+        DraftTemperatureAdapter matched;
+        for (int i = 0; i < 8; ++i) matched.observe(flat_q, flat_q, sp, flat_scores, ids);
+        check(matched.scale() == 1.0f, "Matched draft/target distributions must stay at neutral scale 1.0");
+    }
+
 }
 
 void test_agent_protocols() {
